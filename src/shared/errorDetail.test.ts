@@ -11,11 +11,13 @@ import { describe, expect, it } from 'vitest';
 import {
   ERROR_RAW_HARD_MAX,
   buildErrorDetail,
+  errorActualTypeOf,
   errorCardView,
   normalizeErrorCode,
   normalizeErrorRaw,
   normalizeErrorRawIdempotent,
   normalizeErrorSource,
+  normalizeErrorMessage,
   normalizeErrorStatus,
   redactErrorRaw,
 } from './errorDetail';
@@ -461,5 +463,111 @@ describe('二次归一幂等性（防截断标记被洗掉）', () => {
     const out = buildErrorDetail({ raw: '  api_key=sk-live-abcdef  ' })!;
     expect(out.raw?.text).not.toContain('sk-live-abcdef');
     expect(out.raw?.truncated).toBe(false);
+  });
+});
+
+describe('标准错误事实（cause/impact/phase/evidence）', () => {
+  it('cause 存在而 source 缺失时按不变式派生 source，旧客户端仍能显示徽标', () => {
+    const d = buildErrorDetail({ cause: 'engine-config', impact: 'blocking', phase: 'config' })!;
+    expect(d.source).toBe('engine');
+    expect(d.cause).toBe('engine-config');
+    expect(errorCardView(d).badgeKey).toBe('errCauseEngineConfig');
+    expect(errorCardView(d).badgeKind).toBe('cause');
+  });
+
+  it('evidence 只保留事实字段，非法 line/column 被丢弃且合法 actualType 保留', () => {
+    const d = buildErrorDetail({
+      cause: 'app',
+      evidence: {
+        sourceId: 'claude.settings',
+        locator: 'file',
+        displayPath: '~/.claude/settings.json',
+        keyPath: 'env.CLAUDE_CODE_SKILL_PROPOSALS',
+        line: 0,
+        column: 3,
+        actualType: 'number',
+      },
+    })!;
+    expect(d.evidence).toEqual({
+      sourceId: 'claude.settings',
+      locator: 'file',
+      displayPath: '~/.claude/settings.json',
+      keyPath: 'env.CLAUDE_CODE_SKILL_PROPOSALS',
+      actualType: 'number',
+    });
+  });
+
+  it('actualType 合法联合值全部保留', () => {
+    const values = ['string', 'number', 'boolean', 'object', 'array', 'null', 'undefined', 'unknown'] as const;
+    for (const actualType of values) {
+      const d = buildErrorDetail({
+        evidence: { sourceId: 'claude.settings', locator: 'file', actualType },
+      })!;
+      expect(d.evidence?.actualType).toBe(actualType);
+    }
+  });
+
+  it('actualType 非法、空或非字符串一律丢弃', () => {
+    const values: unknown[] = ['', '   ', 'Number', 'integer', 0, false, null, undefined, {}, []];
+    for (const actualType of values) {
+      const d = buildErrorDetail({
+        evidence: { sourceId: 'claude.settings', locator: 'file', actualType },
+      })!;
+      expect(d.evidence?.actualType, String(actualType)).toBeUndefined();
+    }
+  });
+
+  it('运行时 actualType 映射沿用同一联合口径', () => {
+    expect(errorActualTypeOf('x')).toBe('string');
+    expect(errorActualTypeOf(1)).toBe('number');
+    expect(errorActualTypeOf(true)).toBe('boolean');
+    expect(errorActualTypeOf({})).toBe('object');
+    expect(errorActualTypeOf([])).toBe('array');
+    expect(errorActualTypeOf(null)).toBe('null');
+    expect(errorActualTypeOf(undefined)).toBe('undefined');
+    expect(errorActualTypeOf(() => undefined)).toBe('undefined');
+  });
+
+  it('cause 优先 source；旧 source 仍保留为 fallback；未知 cause 不渲染', () => {
+    const d = buildErrorDetail({ source: 'client', cause: 'engine-config', impact: 'degraded', phase: 'config' })!;
+    const v = errorCardView(d);
+    expect(v.badgeKey).toBe('errCauseEngineConfig');
+    expect(v.sourceKey).toBe('errSourceClient');
+    expect(errorCardView({ source: 'engine' }).badgeKey).toBe('errSourceEngine');
+    expect(errorCardView({ cause: 'nope' as never }).badgeKey).toBeUndefined();
+  });
+
+  it('messageKey/params 透传；非法 params 丢弃', () => {
+    const d = buildErrorDetail({ messageKey: 'errMsgConfigParse', messageParams: { path: 'x', n: 1, bad: {} } })!;
+    expect(d.messageKey).toBe('errMsgConfigParse');
+    expect(d.messageParams).toEqual({ path: 'x', n: 1 });
+    expect(errorCardView(d).messageKey).toBe('errMsgConfigParse');
+  });
+});
+
+
+describe('normalizeErrorMessage', () => {
+  it('单行化 + 脱敏 + 1000 字上限', () => {
+    const raw = 'line1\nline2 token=sk-live-SECRET ' + 'x'.repeat(2_000);
+    const out = normalizeErrorMessage(raw)!;
+    expect(out).not.toContain('\n');
+    expect(out).not.toContain('sk-live-SECRET');
+    expect(out.length).toBeLessThanOrEqual(1_000);
+  });
+});
+
+describe('短凭据值脱敏（≤8 字符不得保留原值）', () => {
+  it.each(['password=abc', 'token=abc', 'api_key=1234', 'secret=xy'])('%s 全遮', (input) => {
+    const out = redactErrorRaw(input);
+    expect(out).not.toContain('abc');
+    expect(out).not.toContain('1234');
+    expect(out).not.toContain('xy');
+    expect(out).toContain('*');
+  });
+
+  it('Authorization: Bearer 方案词不被二次打码，token 仍遮', () => {
+    const out = redactErrorRaw('Authorization: Bearer abc');
+    expect(out).toContain('Bearer');
+    expect(out).not.toContain('abc');
   });
 });

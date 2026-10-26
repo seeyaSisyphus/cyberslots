@@ -1366,13 +1366,13 @@ export type UnifiedMessage =
       /** 纯 API/模型耗时（墙钟 − 工具执行 − 审批等待）；旧口径，保留给会话耗时类指标。 */
       apiDurationMs?: number;
       /** LLM 实际输出流的耗时（首 token → 末 token，多段求和；不含首 token
-       *  等待 / 工具执行 / 审批等待）。t/s 优先用此值；缺省依次退回
-       *  apiDurationMs / durationMs。 */
+       *  等待 / 工具执行 / 审批等待）。t/s 优先用此值；0 = 本回合存在不可测
+       *  输出区间，双端不得回退墙钟冒算；旧消息缺省才退回 apiDurationMs / durationMs。 */
       outputDurationMs?: number;
-      /** 本回合**派生模型流**（异步子代理等）的实测生成时长合计（ms；适配器经
-       *  `usage.subagent-duration` 上报、主进程 outputDuration tracker 累计）。
-       *  与 outputDurationMs 的关系：后者 = 父级输出流 + 本字段（tip 口径不变）；
-       *  面板「本对话累计」的 LLM 行/速率分母（genMs）= llmMs + 本字段。
+      /** 本回合**派生模型流**（异步子代理等）的实测生成/墙钟时长合计（ms；
+       *  只服务 LLM 耗时展示，可能含 TTFT 与工具区间，严禁充当纯输出速率分母）。
+       *  面板 LLM 行（genMs）= llmMs + 本字段；存在派生 token 但没有同集合的
+       *  纯输出区间时 outputDurationMs=0，分子分母一起退出速率样本。
        *  缺省 = 本回合无派生流时长（无子代理 / 引擎无真值来源，只向少计容错）。 */
       subagentDurationMs?: number;
       /** 回合结束时刻的引擎/模型快照 —— 回答信息 tooltip 用；旧消息文件
@@ -1867,13 +1867,14 @@ export interface SessionUsageCost {
   byModel: SessionModelCost[];
   /** 台账兜底回合的用量合计（费用已含在 costUsd / byModel 内，勿重复计价）。
    *  渲染层把它并进请求次数 / token 合计，面板口径即与全局统计对齐。
-   *  `genMs` = 台账行携带的派生流生成时长合计（速率分母的台账段；旧行缺省 = 0）。 */
-  ledger: { calls: number; input: number; output: number; cached: number; genMs: number; toolCalls: number };
+   *  `genMs` = 台账行携带的派生流生成时长合计；`rateMs` / `rateOutput` 是
+   *  有可信输出时长的速率样本（旧快照缺省，消费端按 genMs 兼容回退）。 */
+  ledger: { calls: number; input: number; output: number; cached: number; genMs: number; toolCalls: number; rateMs?: number; rateOutput?: number };
   /** 赛马归并：本对话作为宿主发起的全部赛马的角色会话消耗合计（展示层归并，
    *  全局用量统计按会话各自聚合、不受影响）。其 costUsd 已并入上方总额与
    *  byModel；渲染层把 calls/token 并进面板合计，并把 costUsd 拆行展示。
-   *  `genMs` = 角色会话同口径生成时长合计（速率分母的赛马段）。 */
-  race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean; genMs: number };
+   *  `genMs` = 角色会话 LLM 耗时；`rateMs` / `rateOutput` 是纯输出速率样本。 */
+  race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean; genMs: number; rateMs?: number; rateOutput?: number };
   /** **legacy-only**（ACP 时代 omp 会话的存量回算）：当前主进程不再产出
    *  （omp ACP 已移除，omp 走实时采集），仅旧快照可能携带该字段。
    *  语义保留仅为旧数据可读：只进速率分母、不进分子；新快照恒 undefined。 */
@@ -2511,6 +2512,9 @@ export type EngineEvent =
     | { type: 'turn.retry.exhausted'; turnId: number; retryId: string; attempts: number; message?: string; source?: 'client' | 'engine' | 'provider' }
     | { type: 'turn.retry.cancelled'; turnId: number; retryId: string }
   | { type: 'error'; turnId?: number; message: string; source: 'client' | 'engine' | 'provider'; quotaExhausted?: boolean;
+      /** 标准错误事实（cause/impact/phase/evidence/messageKey）。新适配器优先填它；
+       *  旧适配器仍可只填 source/code/status/raw，fold 会兜底归一。 */
+      detail?: ErrorDetail;
       /** **语言无关**的英文原文或引擎错误码。自动重试分类只看它，`message` 降级为兜底。
        *  缘由：`message` 经 `L(zh,en)` 本地化后才喂重试正则，同一故障在中英文界面下
        *  判定相反 —— 例如 codex 进程退出，中文 `进程意外退出` 不含英文特征词
@@ -2838,8 +2842,13 @@ export interface KimiConfigProvider {
  *  两者按 id 各自命中：目录条目给「未在 config 里声明过」的模型补上展示名 /
  *  思考档位 / 上下文窗口；config 条目继续兜住用户自建别名。 */
 export interface KimiCatalogModel {
-  /** 下发/计费键（引擎 `modelCatalogItemSchema.model`）。 */
+  /** 下发/计费键（引擎 `modelCatalogItemSchema.model`）。**可能是 config.toml 的
+   *  用户别名键**（`GLM 5.3` 这类可含空格、可无 `/` 前缀），故不能拿它的前缀当
+   *  provider —— provider 只认下面的 `provider` 字段。 */
   model: string;
+  /** 引擎权威 provider（`modelCatalogItemSchema.provider`，wire 上恒非空；旧 CLI
+   *  未下发时缺省）。模型列表分组用它，手机端经 `models.providers` 消费。 */
+  provider?: string;
   /** 引擎权威展示名；缺省 = 引擎未声明（消费端回落原始 id）。 */
   displayName?: string;
   maxContextSize?: number;
@@ -3310,6 +3319,9 @@ export interface EngineCliVersionInfo {
   updateMethod?: 'npm' | 'self';
   /** 将执行的升级命令（仅展示；执行时主进程重新解析）。 */
   updateCommand?: string;
+  /** 该形态支持「可续传直连下载」（原生单 exe + 目标版本已知 + 官方 release
+   *  提供 size/digest）。仅用于 UI 提示；真正走哪条通道由主进程按实测速度决定。 */
+  resumable?: boolean;
 }
 
 /** 升级计划（确认弹窗展示用）。真正执行时主进程会重新解析一遍 ——
@@ -3330,6 +3342,41 @@ export interface EngineCliUpdatePlan {
   command: string;
 }
 
+/** 引擎 CLI 升级的阶段（主 → 渲染的进度推送用）。 */
+export type EngineCliUpdatePhase =
+  | 'preparing'
+  | 'stopping'
+  | 'downloading'
+  | 'verifying'
+  | 'installing'
+  | 'done';
+
+/**
+ * 单次升级的实时进度。
+ *
+ * 字节/速度只在**能观测到**时出现：
+ *   · 直连下载（`via: 'direct'`）—— 逐块精确；
+ *   · 厂商自带更新器（`via: 'updater'`）—— 轮询它写盘的临时文件大小；
+ *     omp 下载期间一行输出都没有，文件大小是唯一可信来源。
+ * 观测不到时字段缺省，UI 走不确定态（不能编造百分比）。
+ */
+export interface EngineCliUpdateProgress {
+  engine: EngineId;
+  phase: EngineCliUpdatePhase;
+  /** 下载通道：引擎自带更新器 / 本程序直连（可续传）。 */
+  via?: 'updater' | 'direct';
+  receivedBytes?: number;
+  totalBytes?: number;
+  bytesPerSec?: number;
+  /** 预计剩余毫秒（速度样本不足时缺省）。 */
+  etaMs?: number;
+  /** 本次尝试开始时的续传起点（0 = 从零开始）。 */
+  resumedFrom?: number;
+  /** 本次升级开始时间（主进程用它标识代次；渲染层可据此忽略迟到的旧事件）。 */
+  startedAt: number;
+  updatedAt: number;
+}
+
 /** 引擎 CLI 升级结果（IPC 返回值）。
  *  `queued: true` = 该引擎当时有对话在跑，已**入队等空闲**（不是失败）。 */
 export interface EngineCliUpdateResult {
@@ -3339,7 +3386,9 @@ export interface EngineCliUpdateResult {
   to?: string;
   /** 失败类别：busy 忙闸拒绝 / not-upgradable 位置不可升级 / not-outdated 已最新 /
    *  npm-failed npm 安装失败 / updater-failed 自带更新器失败 / updater-manual
-   *  更新器要求手动升级 / version-unchanged 命令成功但版本未变（被别处遮蔽）。 */
+   *  更新器要求手动升级 / version-unchanged 命令成功但版本未变（被别处遮蔽）/
+   *  updater-timeout 更新器超时（含其自身硬上限）/ download-failed 直连下载失败 /
+   *  cancelled 用户取消（已下载分片保留）。 */
   code?:
     | 'busy'
     | 'not-upgradable'
@@ -3347,13 +3396,22 @@ export interface EngineCliUpdateResult {
     | 'npm-failed'
     | 'updater-failed'
     | 'updater-manual'
-    | 'version-unchanged';
+    | 'version-unchanged'
+    | 'updater-timeout'
+    | 'download-failed'
+    | 'cancelled';
   /** 失败详情（npm/更新器输出末尾若干行，或主进程已本地化的原因）。 */
   message?: string;
   /** 已入队等空闲（引擎忙）。UI 显示「N 个对话结束后自动升级」并给取消入口。 */
   queued?: boolean;
   /** 入队时挡着的会话数。 */
   blockers?: number;
+  /** 失败时仍可续传（分片已保留）：UI 给「继续下载」而不是只能重试。 */
+  resumable?: boolean;
+  /** 已落盘的续传字节数（失败时）。 */
+  partialBytes?: number;
+  /** 资产总字节数（失败时）。 */
+  totalBytes?: number;
 }
 
 /** 「引擎版本」Section 的整表快照。 */
@@ -3877,6 +3935,10 @@ export interface CronTask {
   serial?: boolean;
   /** 派发前把每个目标切到该引擎（lazy fork + 绑定自动迁移）；缺省 = 跟随各对话。 */
   switchEngine?: EngineId;
+  /** dsh agent preset（standard/minimal/ptc/cordis…）。
+   *  仅在选定 dsh 引擎时生效（独立任务 engine==='dsh' 或换引擎 switchEngine==='dsh'）；
+   *  缺省 = 跟随 settings.engineDefaults.dsh.agentPreset 或 dsh 侧默认兜底。 */
+  agentPreset?: string;
   /** 自动换引擎时的上下文交接策略（用户配置时选定，运行时不决策）：
    *  auto（缺省）= 全量装得下则全量，装不下走「正文全留」（keep-prose，保住正文与
    *  子代理结论，只裁早期工具输出的原文）并留账披露；

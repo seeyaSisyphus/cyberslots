@@ -1,0 +1,20 @@
+{
+  "desktopMethods": 153,
+  "desktopEvents": 23,
+  "mobileMethods": 148,
+  "mobileEventsAsserted": 22,
+  "unresolvedCalls": 0,
+  "staleTimeoutKeys": 0,
+  "missingMethods": [],
+  "missingEvents": [],
+  "history": [
+    {
+      "date": "2026-10-25",
+      "reason": "初始基线",
+      "desktopMethods": 153,
+      "desktopEvents": 23,
+      "mobileMethods": 148,
+      "mobileEventsAsserted": 22
+    }
+  ]
+}

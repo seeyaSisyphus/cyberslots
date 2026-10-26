@@ -63,6 +63,7 @@ import {
   type RemoteTurnUsageCost,
   type RemoteProjectEntry,
   type RemoteQueuedItem,
+  type RemoteSteerQueuedResult,
   type RemoteSessionWorkspaceUpdateResult,
   type RemoteWorkspaceCreateResult,
   type RemoteWorkspaceEntry,
@@ -105,6 +106,7 @@ import { buildSessionExportContent, exportFormatExtension, safeFileName } from '
 import { assertFsEditAllowed } from '../fs/guard';
 import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import type { SessionManager } from '../engine/SessionManager';
+import { RemoteQueueAckTimeoutError } from '../engine/session/remoteQueueAckTracker';
 import { sharesWorktree, WorktreeError, worktreeService } from '../worktree/WorktreeService';
 import { buildCommitPrompt, buildConflictResolutionPrompt } from '@shared/worktreeMergePrompt';
 import type { RaceManager } from '../race/RaceManager';
@@ -2754,7 +2756,7 @@ export class RpcHandler {
    *  注入降级队首），故不做忙碌前置校验；本机队列项（桌面不知道）忙碌时直接
    *  走 SessionManager.steer 注入运行中回合，返回 steered 供手机端决定移除或
    *  降级队首。空闲回 4005，手机端降级直发。 */
-  private async sessionSteerQueued(params: Record<string, unknown>): Promise<{ ok: true; steered?: boolean }> {
+  private async sessionSteerQueued(params: Record<string, unknown>): Promise<RemoteSteerQueuedResult> {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
     const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
@@ -2767,10 +2769,15 @@ export class RpcHandler {
     if (params.synced === true) {
       if (!id) throw new RemoteError(-32602, 'invalid_params: id');
       // 等渲染层应用回执；未命中队列项/渲染帧不可用 → 抛错让手机端清 steering
-      // 并拉权威快照对账，不再「toast 已请求引导但桌面从未收到」。
+      // 并拉权威快照对账，不再「toast 已请求引导但桌面从未收到」。超窗只代表
+      // 本次 RPC 不再等待：原操作可能仍在途，返回 pending，迟到 ack 不改已回结果。
       try {
         await sessions.steerRemoteQueued(meta.id, id, text);
       } catch (err) {
+        if (err instanceof RemoteQueueAckTimeoutError) {
+          log.info(SCOPE, 'queued steer renderer ack pending', { sessionId: meta.id });
+          return { ok: true, pending: true };
+        }
         log.warn(SCOPE, 'queued steer renderer ack failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
         throw new RemoteError(-32000, 'desktop_queue_unavailable');
       }
@@ -2788,15 +2795,6 @@ export class RpcHandler {
     return { ok: true, steered };
   }
 
-  /** session.removeQueued：手机端删除排队项（含已委托桌面的 synced 项）——转发
-   *  渲染层按 id 出队桌面队列；未命中（本机项桌面本无对应）幂等视为已删。
-   *  等渲染层应用回执后才返回 ok，失败抛错由手机端拉权威快照回滚。 */
-  private async sessionRemoveQueued(params: Record<string, unknown>): Promise<{ ok: true }> {
-    const sessions = this.deps.sessions;
-    const meta = requireRemoteSession(sessions, params.sessionId);
-    const id = str(params.id, 'id', 64);
-    try {
-      await sessions.removeRemoteQueued(meta.id, id);
   /** session.cancelSteer：手机端撤回一条已受理、尚未消费的 steer。
    *  返回引擎裁决（cancelled/consumed/unsupported/unknown）；手机端按结果清
    *  steering 或如实提示，不静默删除队列项。 */
@@ -2810,6 +2808,15 @@ export class RpcHandler {
     return { ok: true, result };
   }
 
+  /** session.removeQueued：手机端删除排队项（含已委托桌面的 synced 项）——转发
+   *  渲染层按 id 出队桌面队列；未命中（本机项桌面本无对应）幂等视为已删。
+   *  等渲染层应用回执后才返回 ok，失败抛错由手机端拉权威快照回滚。 */
+  private async sessionRemoveQueued(params: Record<string, unknown>): Promise<{ ok: true }> {
+    const sessions = this.deps.sessions;
+    const meta = requireRemoteSession(sessions, params.sessionId);
+    const id = str(params.id, 'id', 64);
+    try {
+      await sessions.removeRemoteQueued(meta.id, id);
     } catch (err) {
       log.warn(SCOPE, 'queued remove renderer ack failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
       throw new RemoteError(-32000, 'desktop_queue_unavailable');

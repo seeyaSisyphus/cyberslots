@@ -223,7 +223,7 @@ export function registerIpc(
       webDebugCard: req.webDebugCard,
       raceResult: req.raceResult,
       displayText: req.displayText,
-    }),
+    }, req.ack),
   );
   handle(IPC.sessionCancel, (_e, sessionId: string) => sessions.cancel(sessionId));
   handle(IPC.sessionCancelSubagents, (_e, sessionId: string, subagentIds: string[]) =>

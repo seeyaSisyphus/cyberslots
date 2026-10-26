@@ -19,6 +19,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
 import SessionPage from './SessionPage';
 import { useRemoteStore, type QueuedMessage } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
+import { RpcError } from '../rpc/client';
 import type { SessionRuntimeView, SessionSummary } from '../rpc/protocol';
 
 const SID = 'sess-steer-cancel';
@@ -202,5 +203,74 @@ describe('SessionPage · 引导中可撤回 steer', () => {
     const item = useRemoteStore.getState().queues[SID]?.find((q) => q.id === QID);
     expect(item!.steering, 'unsupported 时不得静默删除或清标记').toBe(true);
     expect(useRemoteStore.getState().toast?.message).toBe('当前引擎不支持撤回引导');
+  });
+
+  it('服务端 pending：保留未决态，不谎报失败也不冒设 steerAcked', async () => {
+    seed({ synced: true, steering: false, steerAcked: false });
+    const base = callSpy.getMockImplementation()!;
+    callSpy.mockImplementation((method: string, ...args: unknown[]) => {
+      if (method === 'session.steerQueued') return Promise.resolve({ ok: true, pending: true });
+      return base(method, ...args);
+    });
+    await renderPage();
+
+    await act(async () => {
+      findButton('引导')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+
+    const item = useRemoteStore.getState().queues[SID]?.find((q) => q.id === QID);
+    expect(item).toMatchObject({ steering: true, steerAcked: false });
+    expect(useRemoteStore.getState().toast?.message).toBe('已请求引导');
+    expect(callSpy.mock.calls.filter(([method]) => method === 'session.steerQueued')).toHaveLength(1);
+  });
+
+  it('RPC 自身 timeout：同样按未决对账，不清 steering、不报引导失败', async () => {
+    seed({ synced: true, steering: false, steerAcked: false });
+    const base = callSpy.getMockImplementation()!;
+    callSpy.mockImplementation((method: string, ...args: unknown[]) => {
+      if (method === 'session.steerQueued') return Promise.reject(new RpcError(-32000, 'timeout'));
+      return base(method, ...args);
+    });
+    await renderPage();
+
+    await act(async () => {
+      findButton('引导')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+
+    const item = useRemoteStore.getState().queues[SID]?.find((q) => q.id === QID);
+    expect(item).toMatchObject({ steering: true, steerAcked: false });
+    expect(useRemoteStore.getState().toast?.message).toBe('已请求引导');
+    expect(useRemoteStore.getState().toast?.message).not.toBe('引导失败，请重试');
+  });
+
+  it('空闲 sent 窗口：快照未回前不设 steerAcked，快照消费后队列才移除', async () => {
+    seed({ synced: true, steering: false, steerAcked: false });
+    const base = callSpy.getMockImplementation()!;
+    let holdSnapshot = false;
+    let releaseSnapshot!: () => void;
+    callSpy.mockImplementation((method: string, ...args: unknown[]) => {
+      if (method === 'session.steerQueued') return Promise.resolve({ ok: true });
+      if (method === 'session.getQueued' && holdSnapshot) {
+        return new Promise<{ sessionId: string; items: never[] }>((resolve) => {
+          releaseSnapshot = () => resolve({ sessionId: SID, items: [] });
+        });
+      }
+      return base(method, ...args);
+    });
+    await renderPage();
+
+    holdSnapshot = true;
+    await act(async () => {
+      findButton('引导')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+
+    const item = useRemoteStore.getState().queues[SID]?.find((q) => q.id === QID);
+    expect(item, '快照未回前队列仍保留').toMatchObject({ steering: true, steerAcked: false });
+    releaseSnapshot();
+    await flush();
+    expect(useRemoteStore.getState().queues[SID] ?? []).toHaveLength(0);
   });
 });

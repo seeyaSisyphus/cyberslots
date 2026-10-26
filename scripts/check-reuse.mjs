@@ -124,6 +124,10 @@ const REPEAT_DENYLIST = [
   'buildPoints',
   // 文本
   'escapeHtml',
+  // 行内敏感值掩码与错误证据类型归一（shared 单源化后禁止再抄）
+  'maskSensitiveInlineText',
+  'normalizeErrorActualType',
+  'errorActualTypeOf',
   // 可见性谓词 / 围栏检测（shared 单源化后禁止再抄）
   'hasUnclosedFence',
   // 可见性谓词 / 围栏检测（shared 单源化后禁止再抄）
@@ -288,8 +292,9 @@ const PARITY_PAIRS = [
 /**
  * R3 allowlist：已登记的分叉（每条都要有理由）。
  * `debt: true` = 已知债（应当收敛但目前未收敛，属待办而非设计决策）。
- * 2026-09-20 现状：11 条全部字段集一致，差异集中在「移端放宽联合类型」与书写形式；
- * 两条真债见下（移端补齐后可删条目）。
+ * 2026-10-23 现状：10 条全部字段集一致，差异集中在「移端放宽联合类型」与书写形式；
+ * 两条真债见下（移端补齐后可删条目）。赛马 wire 类型已整体改为 @shared 再导出，
+ * 原 RemoteRaceGroup / RemoteRaceDefaults 豁免随副本一并删除。
  */
 const PARITY_ALLOWLIST = [
   { symbol: 'SessionSummary', debt: true, reason: '移端自持平面投影缺 lastMessagePreview（canonical 有）' },
@@ -303,8 +308,10 @@ const PARITY_ALLOWLIST = [
   // 新增字段请依赖 tsc 而非 R3。
   { symbol: 'RemoteMessage', reason: '类型放宽与注释差异；字段集一致性由两端 tsc 兜底（R3 对本条整体豁免）' },
   { symbol: 'RemoteNotificationItem', reason: '移端放宽 kind: string（canonical 为 NotificationKind 联合）' },
-  { symbol: 'RemoteRaceDefaults', reason: '字段集一致，仅类型放宽' },
-  { symbol: 'RemoteRaceGroup', reason: '字段集一致，仅类型放宽' },
+  {
+    symbol: 'RemoteRaceRoleConfig',
+    reason: '移端把 engine 放宽为 string（wire 上引擎 id 不参与判别，实测夹具可含 EngineId 联合外的 id）；其余字段经 Omit 继承 canonical，新增字段自动跟随',
+  },
   { symbol: 'RemoteScreencastPauseReason', reason: '仅书写形式差异（移端无前导 |），语义等价' },
   { symbol: 'RemoteUndoResult', reason: '移端 selections 放宽为 unknown[]（不消费该字段）' },
   { symbol: 'SessionRuntimeView', reason: '字段集一致，仅类型放宽' },

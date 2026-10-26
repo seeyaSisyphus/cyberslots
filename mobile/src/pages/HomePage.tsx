@@ -24,14 +24,15 @@ import { mobileRaceHintForSession, raceHostSignals } from '../components/RaceSta
 import { appendEmptyPositionGroups, groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
+import { EnginePicker } from '../components/EnginePicker';
 import { PlanetOrbit } from '../components/PlanetOrbit';
 import { SearchSheet } from '../components/SearchSheet';
 import { FolderBrowser } from '../components/FolderBrowser';
 import { WorkspaceCreateSheet } from '../components/WorkspaceCreateSheet';
 import { WorktreeToggle } from '../components/WorktreeToggle';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { Sheet } from '../components/Sheet';
 import { HomeConnectState } from '../components/ConnectionRecoveryCard';
+import { Sheet } from '../components/Sheet';
 import { Segmented } from '../components/Segmented';
 import { starPath, BrandHero } from '../components/BrandHero';
 import { BrandMark } from '../components/BrandMark';
@@ -39,7 +40,7 @@ import { Ic } from '../components/TurnParts';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useI18nStore, useT, type MobileMsgKey } from '../i18n';
-import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
+import { dshPresetDisplay, dshPresetLabel, resolveEffectiveDshPreset } from '@shared/dshPresets';
 import { haptics } from '../services/haptics';
 
 const SORT_OPTION_KEYS: Array<{ key: SessionSortKey; msgKey: MobileMsgKey }> = [
@@ -1365,14 +1366,12 @@ export default function HomePage(): JSX.Element {
     setSortOpen(opening);
     if (opening) setSearchOpen(false);
   };
-  // 选中 dsh 时按需拉模式清单（engine.settingsCatalog 的 dsh 分支带 presets）。
-  // 拉到后默认选中引擎默认项（isDefault），用户手动选过则不再被覆盖。
-  const presetTouchedRef = useRef(false);
+  // 选中 dsh 时按需拉模式清单；默认值（设置默认 → roster isDefault → 首项）由
+  // resolveEffectiveDshPreset 在渲染/提交时统一算出，状态只存用户手选。
   useEffect(() => {
     if (engineId !== 'dsh') {
       setDshPresets([]);
       setAgentPreset('');
-      presetTouchedRef.current = false;
       return;
     }
     if (dshPresets.length > 0) return;
@@ -1380,15 +1379,14 @@ export default function HomePage(): JSX.Element {
       .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false })
       .then((cat) => {
         const list = cat?.dsh?.presets ?? [];
-        if (!Array.isArray(list)) return;
-        setDshPresets(list);
-        if (!presetTouchedRef.current) {
-          const def = list.find((p) => p.isDefault) ?? list[0];
-          if (def) setAgentPreset(def.id);
-        }
+        if (Array.isArray(list)) setDshPresets(list);
       })
       .catch(() => undefined);
   }, [engineId, dshPresets.length]);
+  // 生效模式（显示与 session.create 同源）：手选/设置默认 → roster 默认。
+  const dshDefaultPreset = useRemoteStore((s) => s.settings?.engineDefaults?.dsh?.agentPreset);
+  const effectiveAgentPreset =
+    engineId === 'dsh' ? resolveEffectiveDshPreset(dshPresets, agentPreset || dshDefaultPreset) : undefined;
   const createSession = async (
     opts: { cwd?: string; workspaceId?: string; worktree?: boolean; agentPreset?: string },
     targetLabel?: string,
@@ -1399,10 +1397,9 @@ export default function HomePage(): JSX.Element {
     const name = targetLabel || (opts.cwd ? opts.cwd.split(/[\\/]/).filter(Boolean).pop() : undefined);
     setCreatingTarget({ kind, id, name });
     try {
-      // dsh agent preset：调用点未显式传时用新建页当前选择（页面级状态）；
-      // 仅 dsh 且非空才带 → 否则主进程按 engineDefaults.dsh.agentPreset
-      // → dsh 侧 roster 默认 回退。
-      const preset = opts.agentPreset ?? (engineId === 'dsh' ? agentPreset : '');
+      // dsh agent preset：未显式传时用新建页已解析的生效值（与附翼显示同源）；
+      // 仅 dsh 且非空才带 → 否则主进程按 settings → roster 默认回退。
+      const preset = opts.agentPreset ?? (engineId === 'dsh' ? effectiveAgentPreset : '');
       const { agentPreset: _ignored, ...rest } = opts;
       const r = await client.call<SessionCreateResult>(
         'session.create',
@@ -2258,12 +2255,9 @@ export default function HomePage(): JSX.Element {
               engines={engines}
               engineId={engineId}
               onSelect={setEngineId}
-              agentPreset={agentPreset}
+              agentPreset={effectiveAgentPreset}
               dshPresets={dshPresets}
-              onSelectPreset={(id) => {
-                presetTouchedRef.current = true;
-                setAgentPreset(id);
-              }}
+              onSelectPreset={setAgentPreset}
             />
           )}
         </div>
@@ -2527,12 +2521,9 @@ export default function HomePage(): JSX.Element {
               engines={engines}
               engineId={engineId}
               onSelect={setEngineId}
-              agentPreset={agentPreset}
+              agentPreset={effectiveAgentPreset}
               dshPresets={dshPresets}
-              onSelectPreset={(id) => {
-                presetTouchedRef.current = true;
-                setAgentPreset(id);
-              }}
+              onSelectPreset={setAgentPreset}
             />
           )}
         </div>
@@ -2799,137 +2790,6 @@ function CollapsibleGroup({ open, children }: { open: boolean; children: ReactNo
   return (
     <div className={`collapsible ${open && mounted ? 'open' : ''}`}>
       <div>{mounted ? children : null}</div>
-    </div>
-  );
-}
-
-/** 引擎分段选择器（含 DSH 模式一体化附翼）：大底槽卡片 + 内层滑动胶囊 + DSH 模式微细线附翼。 */
-function EnginePicker({
-  engines,
-  engineId,
-  onSelect,
-  agentPreset,
-  dshPresets,
-  onSelectPreset,
-}: {
-  engines: EngineInfo[];
-  engineId: string;
-  onSelect: (id: string) => void;
-  agentPreset?: string;
-  dshPresets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
-  onSelectPreset?: (presetId: string) => void;
-}): JSX.Element {
-  const t = useT();
-  const locale = useI18nStore((s) => s.locale);
-  const availableEngines = useMemo(() => engines.filter((e) => e.available), [engines]);
-  const options = useMemo(
-    () =>
-      availableEngines.map((e) => ({
-        id: e.id,
-        label: engineLabel(e.id as EngineId, { short: true }),
-        icon: <EngineIcon engine={e.id} size={14} />,
-      })),
-    [availableEngines],
-  );
-
-  const btnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const [pill, setPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
-
-  useLayoutEffect(() => {
-    const el = btnRefs.current[engineId];
-    if (!el) {
-      setPill(null);
-      return;
-    }
-    setPill({ left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight });
-  }, [engineId, options]);
-
-  // 锁存最后一次非空的 presets，避免在折叠离场动画期间内容突变成空白。
-  const lastPresetsRef = useRef(dshPresets);
-  if (dshPresets && dshPresets.length > 0) {
-    lastPresetsRef.current = dshPresets;
-  }
-  const showDshPreset = engineId === 'dsh' && !!dshPresets && dshPresets.length > 0;
-  const presetsToRender = showDshPreset ? dshPresets : lastPresetsRef.current;
-
-  return (
-    <div
-      className="relative flex w-full flex-col overflow-hidden rounded-2xl select-none"
-      style={{
-        background: 'var(--bg-panel)',
-        border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
-      }}
-    >
-      {/* 引擎网格（上半区） */}
-      <div className="relative inline-flex max-w-full flex-wrap items-center gap-0.5 p-1">
-        {pill && (
-          <div
-            className="pointer-events-none absolute rounded-xl bg-bg transition-all duration-240 ease-[cubic-bezier(0.32,0.72,0,1)]"
-            style={{
-              left: pill.left,
-              top: pill.top,
-              width: pill.width,
-              height: pill.height,
-              boxShadow: '0 1px 4px rgba(0,0,0,.18)',
-            }}
-          />
-        )}
-        {options.map((o) => {
-          const active = o.id === engineId;
-          return (
-            <button
-              key={o.id}
-              type="button"
-              ref={(el) => {
-                btnRefs.current[o.id] = el;
-              }}
-              onClick={() => {
-                haptics.selection();
-                onSelect(o.id);
-              }}
-              className={`relative z-10 flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
-                active ? 'text-ink' : 'text-ink-soft'
-              }`}
-            >
-              {o.icon && <span className="shrink-0 self-center">{o.icon}</span>}
-              <span className="whitespace-nowrap">{o.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* DSH 模式附翼（下半区）：仅在选中 dsh 且有可用预设时平滑展开 */}
-      <CollapsibleGroup open={showDshPreset}>
-        <div
-          className="flex flex-wrap items-center gap-2.5 px-3 py-2"
-          style={{
-            borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)',
-          }}
-        >
-          <div className="flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium" style={{ color: 'var(--ink-soft)' }}>
-            <EngineIcon engine="dsh" size={12} className="shrink-0 text-accent" />
-            <span>{t('agentPreset')}</span>
-          </div>
-          {presetsToRender && presetsToRender.length > 0 && onSelectPreset && (
-            <div className="flex min-w-0 flex-1 flex-col gap-1">
-              <Segmented
-                size="sm"
-                value={agentPreset ?? ''}
-                options={presetsToRender.map((p) => ({ id: p.id, label: dshPresetLabel(p, locale) }))}
-                onChange={onSelectPreset}
-                className="shrink-0"
-              />
-              {/* 选中模式的一句话描述：手机端没有 hover，描述必须外显，否则用户只看到
-                  「PTC / 创造」两个词、不知道它们是什么（dsh 内置四档在 roster 里无描述）。 */}
-              {(() => {
-                const sel = presetsToRender.find((p) => p.id === (agentPreset ?? ''));
-                const desc = sel ? dshPresetDisplay(sel, locale).description : undefined;
-                return desc ? <span className="px-0.5 text-[11px] leading-4 text-ink-faint">{desc}</span> : null;
-              })()}
-            </div>
-          )}
-        </div>
-      </CollapsibleGroup>
     </div>
   );
 }

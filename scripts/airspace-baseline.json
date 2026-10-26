@@ -65,15 +65,6 @@
       "reviewBy": "2026-11-20"
     },
     {
-      "signature": "src/renderer/src/components/HtmlPreviewZoom.tsx|B|overlay#b4b33d2441",
-      "file": "src/renderer/src/components/HtmlPreviewZoom.tsx",
-      "rule": "B",
-      "count": 1,
-      "snippet": "createPortal(overlay, host ?? document.body)",
-      "reason": "HTML 预览灯箱 portal（有 host 时 absolute 进 host，仅无 host 才落 body）。",
-      "reviewBy": "2026-11-20"
-    },
-    {
       "signature": "src/renderer/src/components/Select.tsx|A|fixed inset-0 z-[60] overlay-out overlay-in",
       "file": "src/renderer/src/components/Select.tsx",
       "rule": "A",
@@ -98,15 +89,6 @@
       "count": 1,
       "snippet": "<div className=\"fixed inset-0 z-30 cursor-default\" onClick={onClose} />",
       "reason": "输入框选区 chip 菜单的透明 fixed 遮罩；位于会话列内。",
-      "reviewBy": "2026-11-20"
-    },
-    {
-      "signature": "src/renderer/src/components/SessionUsageChip.tsx|B|<div ref={panelRef} className={`fixed z-50 w-64 rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'p#4534a7793b",
-      "file": "src/renderer/src/components/SessionUsageChip.tsx",
-      "rule": "B",
-      "count": 1,
-      "snippet": "createPortal( <div ref={panelRef} className={`fixed z-50 w-64 rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'pop-out pointer-events-none' : 'pop-in'}`} styl…",
-      "reason": "用量明细浮卡 portal；卡片位于会话列内。",
       "reviewBy": "2026-11-20"
     },
     {
@@ -173,39 +155,12 @@
       "reviewBy": "2026-11-20"
     },
     {
-      "signature": "src/renderer/src/components/workspace/FilePreview.tsx|A|fixed inset-0 z-40 flex items-center justify-center bg-black/30 leaving overlay-fade-out overlay-fade-in",
-      "file": "src/renderer/src/components/workspace/FilePreview.tsx",
-      "rule": "A",
-      "count": 1,
-      "snippet": "<div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={onCancel} >",
-      "reason": "工作区文件预览的菜单遮罩/灯箱 portal；工作区面板与网页 tab 互斥。",
-      "reviewBy": "2026-11-20"
-    },
-    {
       "signature": "src/renderer/src/components/workspace/FilePreview.tsx|B|<button style={{ position: 'fixed', top: editSelBtn.top, left: editSelBtn.left, zIndex: 9999 }} onMouseDown={(e) => e.pr#82812b714d",
       "file": "src/renderer/src/components/workspace/FilePreview.tsx",
       "rule": "B",
       "count": 1,
       "snippet": "createPortal( <button style={{ position: 'fixed', top: editSelBtn.top, left: editSelBtn.left, zIndex: 9999 }} onMouseDown={(e) => e.preventDefault()} onClick={() => { addSelection(…",
       "reason": "工作区文件预览的菜单遮罩/灯箱 portal；工作区面板与网页 tab 互斥。",
-      "reviewBy": "2026-11-20"
-    },
-    {
-      "signature": "src/renderer/src/components/workspace/FilePreview.tsx|B|<div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-o#eea42b76e4",
-      "file": "src/renderer/src/components/workspace/FilePreview.tsx",
-      "rule": "B",
-      "count": 1,
-      "snippet": "createPortal( <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={onCancel} …",
-      "reason": "工作区文件预览的菜单遮罩/灯箱 portal；工作区面板与网页 tab 互斥。",
-      "reviewBy": "2026-11-20"
-    },
-    {
-      "signature": "src/renderer/src/components/workspace/FileTree.tsx|A|fixed inset-0 z-40 flex items-center justify-center bg-black/30 leaving overlay-fade-out overlay-fade-in",
-      "file": "src/renderer/src/components/workspace/FileTree.tsx",
-      "rule": "A",
-      "count": 1,
-      "snippet": "<div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={handleClose} >",
-      "reason": "工作区文件树菜单遮罩/弹窗 portal；工作区面板与网页 tab 互斥。",
       "reviewBy": "2026-11-20"
     },
     {
@@ -223,15 +178,6 @@
       "rule": "B",
       "count": 1,
       "snippet": "createPortal( <> <div className={`fixed inset-0 z-50 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={closeMenu} onContextMenu={(e) => { e.preventDefault(); closeMenu(); }} /> …",
-      "reason": "工作区文件树菜单遮罩/弹窗 portal；工作区面板与网页 tab 互斥。",
-      "reviewBy": "2026-11-20"
-    },
-    {
-      "signature": "src/renderer/src/components/workspace/FileTree.tsx|B|<div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-o#4ecaddecfc",
-      "file": "src/renderer/src/components/workspace/FileTree.tsx",
-      "rule": "B",
-      "count": 1,
-      "snippet": "createPortal( <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={handleClos…",
       "reason": "工作区文件树菜单遮罩/弹窗 portal；工作区面板与网页 tab 互斥。",
       "reviewBy": "2026-11-20"
     }
@@ -290,6 +236,26 @@
         "src/renderer/src/components/NotificationCenterButton.tsx|A|no-drag fixed inset-0 z-10"
       ],
       "reason": "prune stale baseline entries"
+    },
+    {
+      "date": "2026-10-22",
+      "action": "prune",
+      "signatures": [
+        "src/renderer/src/components/HtmlPreviewZoom.tsx|B|overlay#b4b33d2441"
+      ],
+      "reason": "prune stale baseline entries"
+    },
+    {
+      "date": "2026-10-25",
+      "action": "prune",
+      "signatures": [
+        "src/renderer/src/components/SessionUsageChip.tsx|B|<div ref={panelRef} className={`fixed z-50 w-64 rounded-xl border border-line bg-bg-input p-3.5 shadow-lg ${leaving ? 'p#4534a7793b",
+        "src/renderer/src/components/workspace/FilePreview.tsx|A|fixed inset-0 z-40 flex items-center justify-center bg-black/30 leaving overlay-fade-out overlay-fade-in",
+        "src/renderer/src/components/workspace/FilePreview.tsx|B|<div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-o#eea42b76e4",
+        "src/renderer/src/components/workspace/FileTree.tsx|A|fixed inset-0 z-40 flex items-center justify-center bg-black/30 leaving overlay-fade-out overlay-fade-in",
+        "src/renderer/src/components/workspace/FileTree.tsx|B|<div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-o#4ecaddecfc"
+      ],
+      "reason": "清理已迁移/删除浮层的 5 条失效基线；保留并追加历史"
     }
   ]
 }

@@ -1,0 +1,174 @@
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { EngineId } from '@shared/types';
+import { engineLabel } from '@shared/types';
+import type { EngineInfo } from '../rpc/protocol';
+import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
+import { useI18nStore, useT } from '../i18n';
+import { haptics } from '../services/haptics';
+import { EngineIcon } from './EngineIcon';
+import { Segmented } from './Segmented';
+
+function CollapsibleGroup({ open, children }: { open: boolean; children: ReactNode }): JSX.Element | null {
+  const [mounted, setMounted] = useState(open);
+  useLayoutEffect(() => {
+    if (open) {
+      setMounted(true);
+      return;
+    }
+    const timer = setTimeout(() => setMounted(false), 240);
+    return () => clearTimeout(timer);
+  }, [open]);
+  return (
+    <div className={`collapsible ${open && mounted ? 'open' : ''}`}>
+      <div>{mounted ? children : null}</div>
+    </div>
+  );
+}
+
+export interface EnginePickerProps {
+  engines: EngineInfo[];
+  engineId: string;
+  onSelect: (id: string) => void;
+  agentPreset?: string;
+  dshPresets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
+  onSelectPreset?: (presetId: string) => void;
+  className?: string;
+}
+
+/**
+ * 引擎分段选择器（含 DSH 模式一体化附翼）：
+ * 复合卡片（rounded-2xl bg-bg-panel）+ 上半区引擎网格滑动高亮胶囊 + 下半区 DSH 模式微细线附翼（契约 265）。
+ * 双端同构与公共组件复用：新建对话（HomePage）与自动任务（CronSheet）共用同一实现。
+ */
+export function EnginePicker({
+  engines,
+  engineId,
+  onSelect,
+  agentPreset,
+  dshPresets,
+  onSelectPreset,
+  className = '',
+}: EnginePickerProps): JSX.Element {
+  const t = useT();
+  const locale = useI18nStore((s) => s.locale);
+  const availableEngines = useMemo(() => engines.filter((e) => e.available), [engines]);
+  const options = useMemo(
+    () =>
+      availableEngines.map((e) => ({
+        id: e.id,
+        label: engineLabel(e.id as EngineId, { short: true }),
+        icon: <EngineIcon engine={e.id} size={14} />,
+      })),
+    [availableEngines],
+  );
+
+  const btnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [pill, setPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const el = btnRefs.current[engineId];
+    if (!el) {
+      setPill(null);
+      return;
+    }
+    setPill({ left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight });
+  }, [engineId, options]);
+
+  // 锁存最后一次非空的 presets，避免在折叠离场动画期间内容突变成空白（契约 265）。
+  const lastPresetsRef = useRef(dshPresets);
+  if (dshPresets && dshPresets.length > 0) {
+    lastPresetsRef.current = dshPresets;
+  }
+  const showDshPreset = engineId === 'dsh' && !!dshPresets && dshPresets.length > 0;
+  const presetsToRender = showDshPreset ? dshPresets : lastPresetsRef.current;
+
+  return (
+    <div
+      className={`relative flex w-full flex-col overflow-hidden rounded-2xl select-none ${className}`}
+      style={{
+        background: 'var(--bg-panel)',
+        border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
+      }}
+    >
+      {/* 引擎网格（上半区） */}
+      <div className="relative inline-flex max-w-full flex-wrap items-center gap-0.5 p-1">
+        {pill && (
+          <div
+            className="pointer-events-none absolute rounded-xl bg-bg transition-all duration-240 ease-[cubic-bezier(0.32,0.72,0,1)]"
+            style={{
+              left: pill.left,
+              top: pill.top,
+              width: pill.width,
+              height: pill.height,
+              boxShadow: '0 1px 4px rgba(0,0,0,.18)',
+            }}
+          />
+        )}
+        {options.map((o) => {
+          const active = o.id === engineId;
+          return (
+            <button
+              key={o.id}
+              type="button"
+              ref={(el) => {
+                btnRefs.current[o.id] = el;
+              }}
+              onClick={() => {
+                haptics.selection();
+                onSelect(o.id);
+              }}
+              className={`relative z-10 flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
+                active ? 'text-ink' : 'text-ink-soft'
+              }`}
+            >
+              {o.icon && <span className="shrink-0 self-center">{o.icon}</span>}
+              <span className="whitespace-nowrap">{o.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* DSH 模式附翼（下半区）：仅在选中 dsh 且有可用预设时平滑展开 */}
+      <CollapsibleGroup open={showDshPreset}>
+        <div
+          className="flex flex-wrap items-center gap-2.5 px-3 py-2"
+          style={{
+            borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)',
+          }}
+        >
+          <div className="flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium" style={{ color: 'var(--ink-soft)' }}>
+            <EngineIcon engine="dsh" size={12} className="shrink-0 text-accent" />
+            <span>{t('agentPreset')}</span>
+          </div>
+          {presetsToRender && presetsToRender.length > 0 && onSelectPreset && (
+            <div className="flex min-w-0 flex-1 flex-col gap-1">
+              {(() => {
+                // 显示只认父级传入的**已解析**生效值：默认项（roster isDefault /
+                // settings.engineDefaults / 用户手选）由父级经
+                // resolveEffectiveDshPreset 统一算出 —— 这里再自行兜底会与提交载荷
+                // 各算一套，出现「界面显示 A、保存 B」。
+                const activePresetId = agentPreset ?? '';
+                const sel = presetsToRender.find((p) => p.id === activePresetId);
+                const desc = sel ? dshPresetDisplay(sel, locale).description : undefined;
+                return (
+                  <>
+                    <Segmented
+                      size="sm"
+                      value={activePresetId}
+                      options={presetsToRender.map((p) => ({ id: p.id, label: dshPresetLabel(p, locale) }))}
+                      onChange={onSelectPreset}
+                      className="shrink-0"
+                    />
+                    {/* 选中模式的一句话描述：手机端没有 hover，描述必须外显，否则用户只看到
+                        「PTC / 创造」两个词、不知道它们是什么（dsh 内置四档在 roster 里无描述）。 */}
+                    {desc && <span className="px-0.5 text-[11px] leading-4 text-ink-faint">{desc}</span>}
+                  </>
+                );
+              })()}
+            </div>
+          )}
+        </div>
+      </CollapsibleGroup>
+    </div>
+  );
+}

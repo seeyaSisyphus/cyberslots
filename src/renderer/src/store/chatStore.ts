@@ -95,6 +95,7 @@ import { resolveEffectiveEffort } from '../effort';
 import { applyOpsTolerant, messagesDigest } from '@shared/messageOps';
 import { buildRaceResultReport } from '@shared/raceResultReport';
 import { rlog } from '../log/logger';
+import { handleRemoteSteerAck } from './remoteSteerAck';
 import { useTrustStore } from './trustStore';
 import { gateWebSend, scanTextSensitive } from './webSendGateStore';
 import { useWebAcceptStore } from './webAcceptStore';
@@ -653,6 +654,7 @@ interface ChatState {
     selections?: ChatSelection[],
     webDebugCard?: WebDebugCard,
     origin?: PromptOrigin,
+    ack?: 'dispatch',
   ): Promise<void>;
   /** 赛马结果汇报：向宿主对话发一条特殊 user 消息（UI 渲染为卡片），
    *  同时把完整赛马结果（最终方案 + 执行结果）发给引擎，使 AI 上下文
@@ -1255,6 +1257,9 @@ export function applySessionDispatchAborted(
     mutateUi(set, sessionId, (u) => ({ ...u, messages: u.messages.filter((m) => m.id !== messageId) }));
   }
   if (!target || target.kind !== 'user') return;
+  // 队列来源的空闲引导在投递前被中止时，原队列项仍保留；再回填输入框会造成
+  // 同文双份，用户发输入框后队列又自动补发一次。此时只撤乐观气泡，保留队列真源。
+  if ((get().queues[sessionId] ?? []).some((q) => q.text === target.text && !q.steering)) return;
   set((s) => ({
     composerDrafts: {
       ...s.composerDrafts,
@@ -1402,6 +1407,7 @@ function flushQueueSync(get: () => ChatState): void {
       text: q.text,
       ...projectQueuedAttachments(q.attachments),
       steering: q.steering || undefined,
+      steerAcked: q.steerAcked === false ? false : undefined,
       goal: q.goal || undefined,
     })),
   }));
@@ -3534,7 +3540,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     await get().sendPromptTo(activeSessionId, text, attachments, undefined, selections);
   },
 
-  async sendPromptTo(sessionId, text, attachments, enginePrefix, selections, webDebugCard, origin = 'user') {
+  async sendPromptTo(sessionId, text, attachments, enginePrefix, selections, webDebugCard, origin = 'user', ack?: 'dispatch') {
     const { efforts } = get();
     // 用户主动发新消息 = 解除「停止」态 — 消账，免得回合已结束后
     // 才点的停止残留标记，误伤下个正常回合的队列派发。
@@ -3634,7 +3640,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       await maybePreCheckAgyAccount(get, sessionId);
     }
     try {
-      await window.cyberslots.sessionPrompt({
+      const delivery = await window.cyberslots.sessionPrompt({
         sessionId,
         text: finalText,
         // 气泡/落库用显示文本（用户真正打的那段）：引擎信封与只读护栏只随
@@ -3645,6 +3651,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         effort: effectiveEffort && effectiveEffort.explicit ? effectiveEffort.value : undefined,
         userMessageId: userMsg.id,
         origin,
+        ack,
         // 用户消息完整字段随调用下发：主进程权威消息库据此落库（渲染层只是视图）。
         selections: userMsg.selections,
         webDebugCard: userMsg.webDebugCard,
@@ -3654,11 +3661,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
         if (String(err?.message ?? err).includes('UNTRUSTED_WORKSPACE')) {
           const m = get().sessions.find((x) => x.id === sessionId);
           mutateUi(set, sessionId, (ui) => ({ ...ui, messages: ui.messages.filter((x) => x.id !== userMsg.id) }));
+          // dispatch ack 的调用方必须知道「尚未投递」；steerQueued 会把恢复动作
+          // 接回自身，避免这里吞掉信任等待并误删队列项。
+          if (ack === 'dispatch') throw err;
           if (m?.cwd) {
             useTrustStore.getState().requestTrust({
               engine: m.engine,
               cwd: m.cwd,
-              resume: () => get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections, undefined, origin),
+              resume: () => get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections, undefined, origin, ack),
             });
           }
           return;
@@ -3677,6 +3687,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
         throw err;
       });
+      if (ack === 'dispatch' && delivery?.delivered === false) throw new Error('prompt not delivered');
     } finally {
       set((s) => ({ sending: { ...s.sending, [sessionId]: false } }));
     }
@@ -4221,7 +4232,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   async steerLive(sessionId, text, attachments, selections) {
     const status = get().sessions.find((m) => m.id === sessionId)?.status;
     // 空闲/出错会话没有可注入的回合 — 直接作为新提问发送。
-    if (status !== 'running' && status !== 'awaiting' && !get().sending[sessionId]) {
+    if (status !== 'running' && status !== 'awaiting' && !get().sending[sessionId] && !get().dispatching[sessionId]) {
       void get()
         // 与 steerQueued 的空闲分支同口径：附件与选区一并直发，不能只发正文
         //（Composer 已清空本地草稿，丢了就找不回）。
@@ -4301,12 +4312,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const idx = list.findIndex((q) => q.id === id);
     const item = idx >= 0 ? list[idx] : undefined;
     if (!item) return 'none';
+    if (item.steering) return 'steering';
     const status = get().sessions.find((m) => m.id === sessionId)?.status;
     // 空闲/出错会话没有可注入的回合 — 与 steerLive 对齐：直接作为新提问发送，
-    // 不再误报「当前引擎不支持即时引导」。
-    if (status !== 'running' && status !== 'awaiting' && !get().sending[sessionId]) {
+    // 不再误报「当前引擎不支持即时引导」。只有真到 dispatch 才摘队列；启动、
+    // 信任门与投递前中止都保留原项，绝不能把「已发起调用」冒认成「已发送」。
+    if (status !== 'running' && status !== 'awaiting' && !get().sending[sessionId] && !get().dispatching[sessionId]) {
+      try {
+        await get().sendPromptTo(sessionId, item.text, item.attachments, undefined, item.selections, undefined, 'user', 'dispatch');
+      } catch (err) {
+        const m = get().sessions.find((x) => x.id === sessionId);
+        if (String(err instanceof Error ? err.message : err).includes('UNTRUSTED_WORKSPACE') && m?.cwd) {
+          useTrustStore.getState().requestTrust({
+            engine: m.engine,
+            cwd: m.cwd,
+            resume: () => get().steerQueued(sessionId, id).then(() => undefined),
+          });
+        } else {
+          rlog.error('chat', 'queued steer idle dispatch failed', { sessionId }, err);
+        }
+        return 'none';
+      }
       get().removeQueued(sessionId, id);
-      void get().sendPromptTo(sessionId, item.text, item.attachments, undefined, item.selections);
       return 'sent';
     }
     let ok = false;
@@ -5638,14 +5665,8 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       return;
     }
     case 'remote.steer': {
-      // 手机端引导已委托桌面的排队消息（session.steerQueued RPC 转发）——按 id
-      // 命中队列项（旧镜像无同源 id 时回退文本匹配）后走 steerQueued 全语义
-      // （steering 标记 / user.echo 确认移除 / 不可注入降级队首）；未命中回执
-      // ok=false，RPC 层转错误让手机端清 steering 并拉快照对账。
-      const list = get().queues[sessionId] ?? [];
-      const item = list.find((q) => q.id === event.id) ?? list.find((q) => q.text === event.text);
-      if (item) void get().steerQueued(sessionId, item.id);
-      if (event.opId) void window.cyberslots.remoteQueueOpAck(event.opId, !!item);
+      // ack 等真实 sessionSteer 受理的完整逻辑在叶子模块（契约 448，避免 chatStore 体量上涨）。
+      handleRemoteSteerAck(get, sessionId, event);
       return;
     }
     case 'remote.remove': {

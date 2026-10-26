@@ -21,6 +21,7 @@ import type {
   ChatSelection,
   DshCatalog,
   EngineConfigsSnapshot,
+  EngineCliUpdateProgress,
   EngineCliUpdateResult,
   EngineCliVersionsSnapshot,
   EngineEventEnvelope,
@@ -34,6 +35,7 @@ import type {
   OmpQuota,
   PermissionMode,
   PricingSourceEntry,
+  PromptDeliveryResult,
   PromptOrigin,
   ProviderQuotaInfo,
   QueuedMessage,
@@ -223,10 +225,12 @@ export const IPC = {
   engineCliVersionsGet: 'engine-cli:versions-get',
   /** 引擎 CLI 一键升级（忙闸 + 停引擎 + npm 锚定安装 + 版本校验）。 */
   engineCliUpdate: 'engine-cli:update',
-  /** 取消排队中的引擎 CLI 升级。 */
+  /** 取消排队中的升级，或中止正在进行的升级（校验/安装阶段不可取消）。 */
   engineCliUpdateCancel: 'engine-cli:update-cancel',
   /** 排队升级的终态推送（主 → 渲染）：排队期用户可能已离开设置页。 */
   engineCliUpdateDone: 'engine-cli:update-done',
+  /** 升级实时进度（主 → 渲染）：阶段 / 字节 / 速度 / ETA（节流推送）。 */
+  engineCliUpdateProgress: 'engine-cli:update-progress',
   opencodeCatalogGet: 'opencode:catalog-get',
   ompCatalogGet: 'omp:catalog-get',
   antigravityCatalogGet: 'antigravity:catalog-get',
@@ -855,6 +859,8 @@ export interface SessionPromptRequest {
   /** user = 用户界面主动发送；auto = 定时/赛马/自动续跑等程序代发。
    *  auto 在会话 running/awaiting 时会被主进程投递安全门拦截。 */
   origin?: PromptOrigin;
+  /** dispatch = 到达引擎投递点即返回；完整回合仍由主进程 continuation 收尾。 */
+  ack?: 'dispatch';
   /** 渲染层组装的用户消息完整字段（选区魔法贴/网页调试卡/赛马结果卡）——
    *  主进程权威消息库据此把用户消息落库（渲染层只是视图，不再落盘）。 */
   selections?: ChatSelection[];
@@ -1647,7 +1653,7 @@ export interface CyberSlotsApi {
   /** workspaceTrust：用户确认信任 — 写本程序记录 + 传播引擎原生状态。 */
   trustConfirm(req: TrustConfirmRequest): Promise<TrustConfirmResult>;
   sessionList(): Promise<SessionMeta[]>;
-  sessionPrompt(req: SessionPromptRequest): Promise<void>;
+  sessionPrompt(req: SessionPromptRequest): Promise<PromptDeliveryResult>;
   sessionCancel(sessionId: string): Promise<CancelSessionResult>;
   /** 单独取消运行中的后台子代理（不打断主回合）。引擎对已结束/未知 id 返回 no-op
    *  成功（cancelled=0/noop>0）；部分失败不拖累其余 id。 */
@@ -1892,10 +1898,12 @@ export interface CyberSlotsApi {
   /** 一键升级某个引擎的 CLI。主进程重新解析升级目标（不信任渲染层回传）；
    *  引擎忙时**入队等空闲**（返回 queued: true），不打断在跑的回合。 */
   engineCliUpdate(engine: EngineId): Promise<EngineCliUpdateResult>;
-  /** 取消排队中的升级。返回是否确有排队项被取消。 */
+  /** 取消排队中的升级，或中止正在进行的升级。返回是否确有动作被取消。 */
   engineCliUpdateCancel(engine: EngineId): Promise<boolean>;
   /** 订阅排队升级的终态（主进程在回合收尾后自动执行完推送）。 */
   onEngineCliUpdateDone(listener: (result: EngineCliUpdateResult) => void): () => void;
+  /** 订阅升级实时进度（节流后推送；无进度可观测时不推）。 */
+  onEngineCliUpdateProgress(listener: (progress: EngineCliUpdateProgress) => void): () => void;
   /** opencode 模型目录（主进程代理 /config/providers，按需启动 server）。 */
   opencodeCatalogGet(force?: boolean): Promise<OpencodeCatalog>;
   /** omp 模型目录（主进程代理 `omp models --json`，带缓存）。 */

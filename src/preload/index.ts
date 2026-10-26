@@ -7,7 +7,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 import type { CyberSlotsApi, DataDirMigrateProgress, HtmlPreviewPublishRequest, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView, WindowChromeState } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineCliUpdateResult, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
+import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineCliUpdateProgress, EngineCliUpdateResult, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebDownloadItem, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState, WebNotifyEvent } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
@@ -194,6 +194,11 @@ const api: CyberSlotsApi = {
     const wrapped = (_e: Electron.IpcRendererEvent, result: EngineCliUpdateResult): void => listener(result);
     ipcRenderer.on(IPC.engineCliUpdateDone, wrapped);
     return () => ipcRenderer.removeListener(IPC.engineCliUpdateDone, wrapped);
+  },
+  onEngineCliUpdateProgress: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, progress: EngineCliUpdateProgress): void => listener(progress);
+    ipcRenderer.on(IPC.engineCliUpdateProgress, wrapped);
+    return () => ipcRenderer.removeListener(IPC.engineCliUpdateProgress, wrapped);
   },
   opencodeCatalogGet: (force) => ipcRenderer.invoke(IPC.opencodeCatalogGet, force),
   ompCatalogGet: (force) => ipcRenderer.invoke(IPC.ompCatalogGet, force),

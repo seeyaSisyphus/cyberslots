@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
-import type { UnifiedMessage, UsageInfo } from './types';
+import type { EngineEvent, UnifiedMessage, UsageInfo } from './types';
+import { foldMessages } from './messageFold';
 import { isInheritedTurnEnd, mergeSessionUsageTotals, normalizeTurnUsage, summarizeMessages, summarizeTurnMetrics, type UsageSummarizableMessage } from './usageSummary';
+import { TurnOutputDurationTracker } from '../main/engine/outputDuration';
 
 describe('normalizeTurnUsage', () => {
   it('无 usage → calls 按 1 兜底并标 estimated', () => {
@@ -166,7 +168,7 @@ describe('summarizeMessages 耗时/性能口径', () => {
       createdAt: 1_700_000_000_000 + turnId * 60_000 + 60_000,
     }) as UnifiedMessage;
 
-  it('纯文本回合：墙钟即 LLM，tok/s 按输出/LLM 计算', () => {
+  it('纯文本回合：墙钟即 LLM，tok/s 按 output/genMs 计算', () => {
     const s = summarizeMessages([user(1, 0), at(1, 5), end(1, { inputTokens: 10, outputTokens: 100 }, 50_000)]);
     expect(s.llmMs).toBe(50_000);
     expect(s.toolMs).toBe(0);
@@ -174,7 +176,7 @@ describe('summarizeMessages 耗时/性能口径', () => {
     expect(s.firstTokenAvgMs).toBe(5_000);
   });
 
-  it('速率分母 = llmMs + 派生流时长（genMs），不消费 outputDurationMs（第三只钟）；无派生流时 genMs 退化为 llmMs', () => {
+  it('速率分母 = genMs，outputDurationMs 只是单回合 tip 字段', () => {
     const s = summarizeMessages([
       user(1, 0),
       at(1, 5),
@@ -182,26 +184,34 @@ describe('summarizeMessages 耗时/性能口径', () => {
     ]);
     expect(s.llmMs).toBe(40_000);
     expect(s.subagentMs).toBe(0);
-    expect(s.genMs).toBe(40_000); // 无派生流 → genMs 退化为 llmMs（既有会话四项数字逐位不变）
-    // 100 tokens / 40s LLM（旧口径混用 outputDurationMs=10s ⇒ 10 tok/s，与 LLM 栏对不上；
-    // outputDurationMs 含主线时长，面板消费它会与 llmMs 双计 —— 面板永不读它）
+    expect(s.genMs).toBe(40_000);
+    expect(s.rateMs).toBe(40_000);
+    expect(s.rateOutput).toBe(100);
     expect(s.tokensPerSec).toBe(2.5);
   });
 
-  it('★ 1620 t/s 事故锚点：分子含子代理分账 ⇒ 分母必须含同一批派生流时长（退回 llmMs 即红）', () => {
-    // 事故现场（2026-10-16 omp 异步子代理）：↓ 246.5 万已含子代理分账，父级 llmMs 仅
-    // 1521s ⇒ 旧口径 2_465_000 / 1521 ≈ 1620.9 t/s（恒等式「速率 × LLM = ↓」破裂）；
-    // 派生流实测时长 30_000s 经 turn_end.subagentDurationMs 同批入账后回落到 ~78 t/s。
+  it('面板速率按 output/genMs，原始 outputDurationMs 不改变该口径', () => {
+    const s = summarizeMessages([
+      end(1, { inputTokens: 10, outputTokens: 9_000 }, 20_000, 20_000, 0),
+      end(2, { inputTokens: 10, outputTokens: 200 }, 20_000, 20_000, 4_000),
+    ]);
+    expect(s.output).toBe(9_200);
+    expect(s.genMs).toBe(40_000);
+    expect(s.rateMs).toBe(40_000);
+    expect(s.rateOutput).toBe(9_200);
+    expect(s.tokensPerSec).toBe(230);
+  });
+
+  it('★ 1620 t/s 事故锚点：派生流时长必须随 token 同批进入 genMs', () => {
     const s = summarizeMessages([
       end(1, { inputTokens: 10, outputTokens: 2_465_000 }, 1_600_000, 1_521_000, undefined, 30_000_000),
     ]);
-    expect(s.llmMs).toBe(1_521_000); // 父级主线口径不动
+    expect(s.llmMs).toBe(1_521_000);
     expect(s.subagentMs).toBe(30_000_000);
-    expect(s.genMs).toBe(31_521_000); // 面板「LLM 耗时」与速率分母读这只钟
-    expect(s.tokensPerSec).toBeCloseTo(2_465_000 / 31_521, 6); // ≈78.2；退回 llmMs（≈1620.9）即红
-    expect(s.tokensPerSec!).toBeLessThan(100); // 从 ~1620 回落到 tip 量级
-    // 面板恒等式：速率 × LLM 耗时（genMs）= ↓ 下行
-    expect(s.tokensPerSec! * (s.genMs / 1000)).toBeCloseTo(2_465_000, 6);
+    expect(s.genMs).toBe(31_521_000);
+    expect(s.tokensPerSec).toBeCloseTo(2_465_000 / 31_521, 6);
+    expect(s.tokensPerSec!).toBeLessThan(100);
+    expect(s.tokensPerSec! * (s.genMs / 1000)).toBeCloseTo(s.rateOutput, 6);
   });
 
   it('父级拆分不可靠（llmMs=0）但派生流时长在 → 该回合凭 genMs 进入速率（子代理生成也是生成）', () => {
@@ -525,7 +535,7 @@ describe('summarizeMessages toolCallsCount 与通用消息兼容', () => {
         kind: 'turn_end',
         turnId: 1,
         durationMs: 1800,
-        outputDurationMs: 1000,
+        outputDurationMs: 1,
         usage: { inputTokens: 100, outputTokens: 50 },
         createdAt: 2000,
       },
@@ -533,9 +543,7 @@ describe('summarizeMessages toolCallsCount 与通用消息兼容', () => {
     const s = summarizeMessages(msgs);
     expect(s.toolCallsCount).toBe(2);
     expect(s.toolMs).toBe(800);
-    // 速率分母 = LLM 耗时（1800 − 800 = 1000ms）；outputDurationMs 只是消息字段，
-    // 面板聚合不再用它（见 tokensPerSec 注释）。
-    expect(s.tokensPerSec).toBe(50); // 50 tokens / 1s
+    expect(s.tokensPerSec).toBe(50); // 50 / ((1800 − 800) / 1000)，不是 50 / 0.001
   });
 });
 
@@ -683,12 +691,12 @@ describe('M3 计时口径回归（工具区间并集 / 代级 totals / 首 token
     expect(summarizeMessages(msgs).firstTokenAvgMs).toBe(3_000);
   });
 
-  it('复现 C：速率分母统一为 LLM 耗时（旧实现混口径 66.67 红）', () => {
+  it('复现 C：合并样本统一使用 output/genMs，原始计时字段不另起速率口径', () => {
     const msgs: UnifiedMessage[] = [
       end(1, 'te-1', T + 20_000, {
         durationMs: 20_000,
         apiDurationMs: 20_000,
-        outputDurationMs: 10_000, // 第三只钟：面板聚合不再采用
+        outputDurationMs: 0,
         usage: { inputTokens: 10, outputTokens: 1_000 },
       }),
       end(2, 'te-2', T + 40_000, {
@@ -697,7 +705,10 @@ describe('M3 计时口径回归（工具区间并集 / 代级 totals / 首 token
         usage: { inputTokens: 10, outputTokens: 1_000 },
       }),
     ];
-    expect(summarizeMessages(msgs).tokensPerSec).toBe(50); // 2000 tokens / 40s LLM
+    const s = summarizeMessages(msgs);
+    expect(s.rateMs).toBe(40_000);
+    expect(s.rateOutput).toBe(2_000);
+    expect(s.tokensPerSec).toBe(50);
   });
 
   it('速率分子分母同 scope：无 LLM 耗时的回合不进分子也不进分母', () => {
@@ -774,7 +785,7 @@ describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜�
         usage: { inputTokens: 1_000, outputTokens: 500, cachedInputTokens: 400 },
       }),
     ]);
-  const ledgerOf = (o: Partial<{ calls: number; input: number; output: number; cached: number; genMs: number; toolCalls: number }> = {}) => ({
+  const ledgerOf = (o: Partial<{ calls: number; input: number; output: number; cached: number; genMs: number; toolCalls: number; rateMs: number; rateOutput: number }> = {}) => ({
     calls: 0,
     input: 0,
     output: 0,
@@ -783,7 +794,7 @@ describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜�
     toolCalls: 0,
     ...o,
   });
-  const raceOf = (o: Partial<{ sessions: number; calls: number; input: number; output: number; cached: number; genMs: number }> = {}) => ({
+  const raceOf = (o: Partial<{ sessions: number; calls: number; input: number; output: number; cached: number; genMs: number; rateMs: number; rateOutput: number }> = {}) => ({
     sessions: 1,
     calls: 1,
     input: 50,
@@ -826,17 +837,36 @@ describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜�
     expect(t.fresh).toBe(0);
   });
 
-  it('速率分子取**合并集**下行 ÷ 合并集 genMs —— 回退成 summary.tokensPerSec（只算自有回合）即红', () => {
+  it('合并样本 = 三源 output / 三源 genMs；无 genMs 的下行仍保留在分子', () => {
     const s = ownSummary();
-    expect(s.tokensPerSec).toBe(50); // 自有：500 / 10s
-    expect(s.genMs).toBe(10_000); // 无派生流 → 退化为 llmMs
+    expect(s.tokensPerSec).toBe(50);
     const t = mergeSessionUsageTotals(s, {
       ledger: ledgerOf({ calls: 2, input: 300, output: 100 }),
       race: raceOf(),
     });
-    expect(t.tokensPerSec).toBe(62.5); // (500 + 100 + 25) / 10s
-    // 面板可逐位验算的口径：速率 × LLM 耗时（genMs 栏）= 「↓ 下行」行本身
+    expect(t.output).toBe(625);
+    expect(t.tokensPerSec).toBe(62.5);
     expect(t.tokensPerSec! * (t.genMs / 1000)).toBe(t.output);
+  });
+
+  it('rateMs/rateOutput 快照字段保留但不替代 output/genMs 面板口径', () => {
+    const t = mergeSessionUsageTotals(ownSummary(), {
+      ledger: ledgerOf({ output: 100, genMs: 1_000, rateMs: 100, rateOutput: 20 }),
+      race: raceOf({ genMs: 500, rateMs: 500, rateOutput: 5 }),
+    });
+    expect(t.output).toBe(625);
+    expect(t.genMs).toBe(11_500);
+    expect(t.tokensPerSec).toBeCloseTo(625 / 11.5, 6);
+    expect(t.tokensPerSec! * (t.genMs / 1000)).toBeCloseTo(t.output, 6);
+  });
+
+  it('显式 rateMs=0 的快照也不改变三源 output/genMs 合并', () => {
+    const t = mergeSessionUsageTotals(ownSummary(), {
+      race: raceOf({ genMs: 1_000, rateMs: 0, rateOutput: 0 }),
+    });
+    expect(t.output).toBe(525);
+    expect(t.genMs).toBe(11_000);
+    expect(t.tokensPerSec).toBeCloseTo(525 / 11, 6);
   });
 
   it('台账判据：只有下行/缓存的台账行也算「有量」（旧手机端判据 calls>0||input>0 判无 → 红）', () => {
@@ -853,7 +883,7 @@ describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜�
     expect(mergeSessionUsageTotals(ownSummary(), { race: null }).raceActive).toBe(false);
   });
 
-  it('耗时三栏恒等于本会话口径；genMs 额外并入台账/赛马段（面板 LLM 栏与速率分母读它）', () => {
+  it('耗时三栏恒等于本会话口径；genMs 额外并入台账/赛马段供 LLM 栏展示', () => {
     const s = ownSummary();
     const t = mergeSessionUsageTotals(s, {
       ledger: ledgerOf({ calls: 2, input: 300, output: 100, genMs: 2_000 }),
@@ -862,10 +892,9 @@ describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜�
     expect(t.wallMs).toBe(s.wallMs);
     expect(t.llmMs).toBe(s.llmMs);
     expect(t.toolMs).toBe(s.toolMs);
-    // genMs = 本会话 10s + 台账 2s + 赛马 0.5s = 12.5s（625 / 12.5s = 50 逐位整除）
     expect(t.genMs).toBe(12_500);
     expect(t.tokensPerSec).toBe(50);
-    expect(t.tokensPerSec! * (t.genMs / 1000)).toBe(t.output);
+    expect(t.output).toBe(625);
   });
 
   it('存量回算 backfillGenMs 只进分母不进分子（↓ 行不变），负值按 0 容错（只向少计容错）', () => {
@@ -890,5 +919,44 @@ describe('mergeSessionUsageTotals（面板三源合并：本会话 + 台账兜�
       end(1, 'te-1', T + 20_000, { durationMs: 20_000, apiDurationMs: 10_000, usage: { inputTokens: 10 } }),
     ]);
     expect(mergeSessionUsageTotals(noOutput).tokensPerSec).toBeUndefined();
+  });
+});
+
+describe('tracker → turn_end → 面板汇总集成', () => {
+  it('派生流经 subagentDurationMs 进入 genMs，面板不采用 tracker 的 outputDurationMs', () => {
+    let now = 0;
+    const tracker = new TurnOutputDurationTracker(() => now);
+    tracker.observe({ type: 'turn.started', turnId: 1 });
+    now = 3_000;
+    tracker.observe({ type: 'text.delta', turnId: 1, text: 'done' });
+    tracker.observeUsageSubagentDuration({ type: 'usage.subagent-duration', turnId: 1, durationMs: 12_000 });
+    tracker.observeUsageSubagentDuration({ type: 'usage.subagent-duration', turnId: 1, durationMs: 8_000 });
+    now = 5_000;
+    const ended: EngineEvent = {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      durationMs: 5_000,
+      usage: { inputTokens: 100, outputTokens: 2_300 },
+    };
+    const messages = foldMessages([], tracker.observe(ended));
+    const turnEnd = messages.find((m) => m.kind === 'turn_end');
+    expect(turnEnd).toMatchObject({ outputDurationMs: 23_000, subagentDurationMs: 20_000 });
+
+    const summary = summarizeMessages(messages);
+    expect(summary.llmMs).toBe(5_000);
+    expect(summary.subagentMs).toBe(20_000);
+    expect(summary.genMs).toBe(25_000);
+    expect(summary.rateMs).toBe(25_000);
+    expect(summary.rateOutput).toBe(2_300);
+    expect(summary.tokensPerSec).toBe(92); // 2300 / 25s；若用 outputDurationMs 则得 100
+
+    const panel = mergeSessionUsageTotals(summary, {
+      ledger: { calls: 0, input: 0, output: 200, cached: 0, genMs: 5_000, toolCalls: 0, rateMs: 1, rateOutput: 1 },
+    });
+    expect(panel.genMs).toBe(30_000);
+    expect(panel.output).toBe(2_500);
+    expect(panel.tokensPerSec).toBeCloseTo(2_500 / 30, 6);
+    expect(panel.tokensPerSec! * (panel.genMs / 1000)).toBeCloseTo(panel.output, 6);
   });
 });

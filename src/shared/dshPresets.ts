@@ -129,3 +129,38 @@ export function dshPresetLabel(preset: DshPresetSource, lang: DshPresetLang): st
 export function isBuiltInDshPreset(id: string): boolean {
   return Object.prototype.hasOwnProperty.call(BUILT_IN_COPY, id);
 }
+
+/** 解析生效 preset 所需的最小 roster 读取面。 */
+export interface DshPresetChoice {
+  id: string;
+  /** 引擎侧标记的默认项（`agentPresets/list` 的 `isDefault`）。 */
+  isDefault?: boolean;
+}
+
+/**
+ * 解析**实际会生效**的 preset id —— 显示与提交必须共用本函数的结果。
+ *
+ * 判据（顺序即契约，别就地另写一份）：
+ *   1. `configured` **在 roster 里** → 用它（用户手选 / 编辑既有值 / 设置默认值
+ *      都由此一路进入；目录后到也绝不覆盖它）；
+ *   2. 否则 roster 的 `isDefault` 项；
+ *   3. 否则 roster 首项；
+ *   4. roster 为空（目录未到 / 拉取失败 / 引擎无 preset）→ `undefined`
+ *      （= 不带该字段，由主进程回退链决定，**绝不编造 id**）。
+ *
+ * 为什么 configured 不在 roster 时不能直接返回它：主进程/dsh 侧会因
+ * `agent-preset/not-found` 降级重建会话，UI 若继续显示那个失效值就是撒谎；
+ * 这里与降级后的实际结果对齐。
+ *
+ * @param presets `agentPresets/list`（`DshCatalog.presets` / 手机端镜像均可）。
+ * @param configured 已配置的 preset id（用户手选、任务既有值或设置默认值）。
+ * @returns 生效 preset id；无可用 roster 时为 `undefined`。
+ */
+export function resolveEffectiveDshPreset(
+  presets: readonly DshPresetChoice[] | null | undefined,
+  configured: string | undefined,
+): string | undefined {
+  if (!presets || presets.length === 0) return undefined;
+  if (configured && presets.some((p) => p.id === configured)) return configured;
+  return presets.find((p) => p.isDefault)?.id ?? presets[0]?.id;
+}

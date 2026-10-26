@@ -1,6 +1,9 @@
 /**
  * 协议类型 — src/shared/remote.ts 的同构精简拷贝（无 Electron/Node 依赖）。
  * 修改桌面端协议时同步此文件（字段只增不改语义）。
+ *
+ * 赛马（race.*）wire 类型不再手抄：词表/投影直接 `export type … from '@shared/race'`
+ * 与 `'@shared/remote'` 再导出（唯一放宽是角色配置的 `engine`，见下方注释）。
  */
 
 import type { BackgroundTaskKind, BackgroundTaskStatus } from '@shared/backgroundTask';
@@ -71,12 +74,19 @@ export interface RemoteQueuedItem {
   fileAttachments?: string[];
   /** 引导已注入运行中回合、等待引擎消费（user.echo）。 */
   steering?: boolean;
-  /** 该队列项按 Goal 提交（回合结束后桌面派发走 setGoal 而非普通回合）。 */
-  goal?: boolean;
-}
   /** steer 是否已被引擎受理：false = 仍在途/尚未受理（只显示 spinner，不显示撤回入口）；
    *  缺省（旧快照）= 已受理。 */
   steerAcked?: boolean;
+  /** 该队列项按 Goal 提交（回合结束后桌面派发走 setGoal 而非普通回合）。 */
+  goal?: boolean;
+}
+
+export interface RemoteSteerQueuedResult {
+  ok: true;
+  steered?: boolean;
+  /** 桌面回执超窗，操作仍未决；以队列快照对账，不按失败处理。 */
+  pending?: boolean;
+}
 
 /** 队列项被桌面派发消费的通知载荷（session.queueConsumed 推送；桌面
  *  shared/remote.ts RemoteQueueConsumedItem 同构拷贝）。仅派发消费时推送，
@@ -1206,7 +1216,17 @@ export interface SessionRuntimeView {
    *  选择/下发真值恒为 current/available，labels 只影响显示。
    *  pending：`available` 是启动期暂定兜底（引擎握手未完成，主进程只能拿
    *  meta.modelId 顶一条）→ 选择器应显示加载中而不是把兜底当真。缺省 = 权威列表。 */
-  models: { current: string; available: string[]; labels?: Record<string, string>; pending?: boolean };
+  models: {
+    current: string;
+    available: string[];
+    labels?: Record<string, string>;
+    /** providers：`模型 id → 引擎权威 provider`（当前仅 kimi 投影 KAP 目录的
+     *  `provider`）。kimi 的模型 id 是 config.toml 的用户别名键（`GLM 5.3` 这类
+     *  可无 `/` 前缀），按 id 前缀分组会把同一 provider 拆成「无组头的中间块」；
+     *  有本表时分组以它为准，缺条目才回落 slug 前缀。缺省 = 引擎未提供。 */
+    providers?: Record<string, string>;
+    pending?: boolean;
+  };
   /** 引擎后台任务计数（bgAlive/bgPending）：手机端「后台运行中」徽标与输入占位
    *  的数据源，与桌面 chatStore.bgPending 同源投影。缺省 = 无后台任务。 */
   bg?: { alive: number; pending: number };
@@ -1976,11 +1996,12 @@ export interface SessionUsageCost {
   costUsd: number;
   costPartial: boolean;
   byModel: SessionModelCost[];
-  /** genMs = 台账行携带的派生流生成时长合计（速率分母的台账段；旧行缺省 = 0）。 */
-  ledger: { calls: number; input: number; output: number; cached: number; genMs: number; toolCalls: number };
+  /** genMs = 台账行携带的派生流生成时长；rateMs / rateOutput = 可信输出速率样本。 */
+  ledger: { calls: number; input: number; output: number; cached: number; genMs: number; toolCalls: number; rateMs?: number; rateOutput?: number };
   /** 赛马归并（与桌面 SessionUsageCost 同构）：本对话作为宿主的全部赛马角色
-   *  会话消耗合计；costUsd 已并入总额与 byModel。genMs = 角色会话同口径生成时长。 */
-  race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean; genMs: number };
+   *  会话消耗合计；costUsd 已并入总额与 byModel。genMs = LLM 耗时，
+   *  rateMs / rateOutput = 纯输出速率样本（旧快照缺省）。 */
+  race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean; genMs: number; rateMs?: number; rateOutput?: number };
   /** 存量回算的派生流生成时长（历史字段：ACP 时代 omp 会话只读回算；当前主进程
    *  不再产出，仅旧快照可能携带；只进速率分母不进分子）。 */
   backfillGenMs?: number;

@@ -171,8 +171,14 @@ const MEASURE = `(() => {
   };
   const scrollerRect = rectOf(P.scroller);
   const cs = getComputedStyle(P.scroller);
-  const contentRight = scrollerRect.right - parseFloat(cs.paddingRight);
-  const contentLeft = scrollerRect.left + parseFloat(cs.paddingLeft);
+  // clientLeft/clientWidth 以实际 client box 为准，排除 scrollbar-gutter；border-box 的
+  // rect.right 会把预留槽算进内容坐标，导致次行绝对基线多出真实 gutter。
+  const scrollerClientLeft = scrollerRect.left + P.scroller.clientLeft;
+  const scrollerClientRight = scrollerClientLeft + P.scroller.clientWidth;
+  const borderRight = parseFloat(cs.borderRightWidth) || 0;
+  const gutterPx = +(scrollerRect.right - scrollerClientRight - borderRight).toFixed(2);
+  const contentRight = scrollerClientRight - parseFloat(cs.paddingRight);
+  const contentLeft = scrollerClientLeft + parseFloat(cs.paddingLeft);
   const firstRow = P.agentBtn.firstElementChild;
   const rowWrapRect = rectOf(P.rowWrap);
   const titleRowRect = rectOf(firstRow);
@@ -228,6 +234,7 @@ const MEASURE = `(() => {
   return {
     contentLeft: +contentLeft.toFixed(2),
     contentRight: +contentRight.toFixed(2),
+    gutterPx,
     phaseArrow: box(P.phaseArrow),
     iconSlot: box(P.iconSlot),
     title: box(P.title),

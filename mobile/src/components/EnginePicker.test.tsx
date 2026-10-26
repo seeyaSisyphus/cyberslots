@@ -1,0 +1,164 @@
+/**
+ * @vitest-environment jsdom
+ */
+/**
+ * 1. 引擎网格渲染（short 名）与点击回调 onSelect；
+ * 2. 选中非 dsh 时附翼不展开；
+ * 3. 选中 dsh 且有 dshPresets 时附翼展开，渲染 Segmented 模式胶囊；
+ * 4. 模式切换触发 onSelectPreset 回调；
+ * 5. 选中模式外显对应的一句话描述；
+ * 6. 切换引擎时附翼锁存上一帧预设，平滑折叠不突变成空白（契约 265）。
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import type { EngineInfo } from '../rpc/protocol';
+import { EnginePicker } from './EnginePicker';
+import { useI18nStore } from '../i18n';
+
+const MOCK_ENGINES: EngineInfo[] = [
+  { id: 'claude', label: 'Claude Code', available: true },
+  { id: 'omp', label: 'Oh My Pi', available: true },
+  { id: 'dsh', label: 'DeepSeek Harness', available: true },
+  { id: 'codex', label: 'Codex', available: true },
+  { id: 'unavailable_engine', label: 'Unavailable', available: false },
+];
+
+const MOCK_DSH_PRESETS = [
+  { id: 'standard', isDefault: true as const },
+  { id: 'ptc' },
+  { id: 'minimal' },
+  { id: 'cordis' },
+];
+
+describe('EnginePicker 公共组件', () => {
+  let host: HTMLElement;
+  let root: Root;
+
+  beforeEach(() => {
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    useI18nStore.setState({ locale: 'zh' });
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+  });
+
+  it('渲染可用引擎且过滤不可用引擎，点击触发 onSelect', async () => {
+    const onSelect = vi.fn();
+    await act(async () => {
+      root.render(
+        <EnginePicker
+          engines={MOCK_ENGINES}
+          engineId="claude"
+          onSelect={onSelect}
+        />,
+      );
+    });
+
+    const buttons = Array.from(host.querySelectorAll('button'));
+    const labels = buttons.map((b) => b.textContent?.trim());
+    expect(labels).toContain('Claude Code');
+    expect(labels).toContain('DSH');
+    expect(labels).not.toContain('Unavailable');
+
+    const dshBtn = buttons.find((b) => b.textContent?.includes('DSH'));
+    expect(dshBtn).toBeDefined();
+    await act(async () => {
+      dshBtn?.click();
+    });
+    expect(onSelect).toHaveBeenCalledWith('dsh');
+  });
+
+  it('选中非 dsh 时附翼处于收起态', async () => {
+    await act(async () => {
+      root.render(
+        <EnginePicker
+          engines={MOCK_ENGINES}
+          engineId="claude"
+          onSelect={vi.fn()}
+          dshPresets={MOCK_DSH_PRESETS}
+        />,
+      );
+    });
+
+    const collapsible = host.querySelector('.collapsible');
+    expect(collapsible).toBeDefined();
+    expect(collapsible?.classList.contains('open')).toBe(false);
+  });
+
+  it('选中 dsh 时附翼展开，展示模式 Segmented 与选中描述', async () => {
+    const onSelectPreset = vi.fn();
+    await act(async () => {
+      root.render(
+        <EnginePicker
+          engines={MOCK_ENGINES}
+          engineId="dsh"
+          onSelect={vi.fn()}
+          agentPreset="standard"
+          dshPresets={MOCK_DSH_PRESETS}
+          onSelectPreset={onSelectPreset}
+        />,
+      );
+    });
+
+    const collapsible = host.querySelector('.collapsible');
+    expect(collapsible?.classList.contains('open')).toBe(true);
+
+    // 含有模式选项
+    expect(host.textContent).toContain('标准模式');
+    expect(host.textContent).toContain('PTC 模式');
+    expect(host.textContent).toContain('极简模式');
+    expect(host.textContent).toContain('创造模式');
+
+    // 选中 standard 的描述外显
+    expect(host.textContent).toContain('处理代码、文件和资料');
+
+    // 点击切换模式
+    const ptcBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('PTC 模式'));
+    expect(ptcBtn).toBeDefined();
+    await act(async () => {
+      ptcBtn?.click();
+    });
+    expect(onSelectPreset).toHaveBeenCalledWith('ptc');
+  });
+
+  it('切换到 ptc 模式时外显 PTC 专属一句话描述', async () => {
+    await act(async () => {
+      root.render(
+        <EnginePicker
+          engines={MOCK_ENGINES}
+          engineId="dsh"
+          onSelect={vi.fn()}
+          agentPreset="ptc"
+          dshPresets={MOCK_DSH_PRESETS}
+          onSelectPreset={vi.fn()}
+        />,
+      );
+    });
+
+    expect(host.textContent).toContain('批量调用工具');
+  });
+
+  it('父级未传生效值时不自作主张解析 roster 默认（显示与提交同源由父级保证）', async () => {
+    await act(async () => {
+      root.render(
+        <EnginePicker
+          engines={MOCK_ENGINES}
+          engineId="dsh"
+          onSelect={vi.fn()}
+          dshPresets={MOCK_DSH_PRESETS}
+          onSelectPreset={vi.fn()}
+        />,
+      );
+    });
+
+    // 预设项仍列出（用户可点选），但没有选中项就不外显任何默认描述 ——
+    // 默认值必须由父级用 resolveEffectiveDshPreset 算出后显式传入。
+    expect(host.textContent).toContain('标准模式');
+    expect(host.textContent).not.toContain('处理代码、文件和资料');
+  });
+});

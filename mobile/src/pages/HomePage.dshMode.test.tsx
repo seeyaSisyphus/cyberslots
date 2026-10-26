@@ -74,6 +74,7 @@ describe('HomePage 新建对话 DSH 模式一体化附翼测试', () => {
       races: [],
       toast: null,
       sessionsLoaded: true,
+      settings: { engineDefaults: {} } as never,
       refreshSessions: vi.fn().mockResolvedValue(undefined),
       refreshRaces: vi.fn().mockResolvedValue(undefined),
     });
@@ -187,6 +188,68 @@ describe('HomePage 新建对话 DSH 模式一体化附翼测试', () => {
     expect(createParams).not.toBeNull();
     expect(createParams!.engineId).toBe('codex');
     expect(createParams!.agentPreset).toBeUndefined();
+
+    await act(async () => root.unmount());
+  });
+
+  it('设置默认 minimal 与 roster 默认 standard 不一致：附翼显示 minimal，新建携带 minimal', async () => {
+    useRemoteStore.setState({ settings: { engineDefaults: { dsh: { agentPreset: 'minimal' } } } as never });
+    const root = await openCreateSheet();
+
+    const dshBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'DSH') ?? null;
+    expect(dshBtn).not.toBeNull();
+    await click(dshBtn);
+
+    // 设置默认值在 roster 内 → 显示它的描述（而不是 roster isDefault 的 standard）
+    expect(host.textContent).toContain('只能使用终端工具');
+
+    const chatBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Chat')) ?? null;
+    await click(chatBtn);
+
+    expect(createParams).not.toBeNull();
+    expect(createParams!.engineId).toBe('dsh');
+    expect(createParams!.agentPreset).toBe('minimal');
+
+    await act(async () => root.unmount());
+  });
+
+  it('用户手选 standard 不被设置默认 minimal 覆盖，新建携带手选值', async () => {
+    useRemoteStore.setState({ settings: { engineDefaults: { dsh: { agentPreset: 'minimal' } } } as never });
+    const root = await openCreateSheet();
+
+    const dshBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'DSH') ?? null;
+    await click(dshBtn);
+    expect(host.textContent).toContain('只能使用终端工具');
+
+    const standardBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '标准模式') ?? null;
+    expect(standardBtn).not.toBeNull();
+    await click(standardBtn);
+    expect(host.textContent).toContain('检索、编辑、终端、子代理等工具按需使用');
+
+    const chatBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Chat')) ?? null;
+    await click(chatBtn);
+
+    expect(createParams).not.toBeNull();
+    expect(createParams!.agentPreset).toBe('standard');
+
+    await act(async () => root.unmount());
+  });
+
+  it('设置默认不在 roster（cordis 未发布）→ 显示与新建都落回 roster 默认 standard', async () => {
+    useRemoteStore.setState({ settings: { engineDefaults: { dsh: { agentPreset: 'cordis' } } } as never });
+    const root = await openCreateSheet();
+
+    const dshBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'DSH') ?? null;
+    await click(dshBtn);
+
+    expect(host.textContent).toContain('检索、编辑、终端、子代理等工具按需使用');
+    expect(host.textContent).not.toContain('让模型编写插件');
+
+    const chatBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Chat')) ?? null;
+    await click(chatBtn);
+
+    expect(createParams).not.toBeNull();
+    expect(createParams!.agentPreset).toBe('standard');
 
     await act(async () => root.unmount());
   });

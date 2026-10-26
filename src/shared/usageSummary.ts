@@ -17,17 +17,11 @@
  *   回合墙钟窗口内的部分（并行卡不叠加、跨回合的 background/子代理卡不吃掉
  *   LLM 栏）；totals 与 byTurn 同源（同一份**代级**中间态），面板与单回合 tip
  *   不再打架；速率分子分母同 scope，并另暴露 wallMs 供面板交叉验算。
- * - 生成口径 genMs（2026-10-16，契约 412）：面板的「LLM 耗时」与「生成速率」
- *   分母 = **本对话全部模型流**的实测生成时长 = 父级回合 `llmMs` + 各回合派生流
- *   时长 `subagentDurationMs`（异步子代理等，适配器经 `usage.subagent-duration`
- *   上报）+ 台账行 `genMs` + 赛马角色会话同口径 genMs + 存量回算。派生流按
- *   串行累加进分母（并行流总和可超墙钟）；分子（↓ 下行）一个 token 不削 ——
- *   「速率 × LLM 耗时 = ↓ 下行」在面板内部逐位成立。`outputDurationMs` 面板
- *   **不消费**（其含主线时长，与 llmMs 双计），单回合 tip 仍直读消息字段。
- * - 面板合计出口 mergeSessionUsageTotals（文件末）：本会话自有回合 + 台账兜底
- *   （中断/回退）+ 赛马归并三源合并的**唯一算术**，桌面 SessionUsageChip 与
- *   手机端 SessionUsageSheet 共用；速率在合并集上重算，分子与面板「↓ 下行」
- *   同一集合、分母与面板「LLM」栏同一只钟（genMs）。
+ * - 面板 LLM 耗时与生成速率共用 output / genMs：genMs = 父级 `llmMs` + 各回合
+ *   `subagentDurationMs` + 台账行 / 赛马 genMs + 存量回算；派生流按串行累加，
+ *   并行流总和可超墙钟。`outputDurationMs` 只供单回合 tip，不作面板分母。
+ * - rateMs / rateOutput 保留聚合快照字段形状；面板合计出口
+ *   mergeSessionUsageTotals 仍直接合并三源 output 与 genMs 后重算速率。
  */
 
 import type { SessionUsageCost, UnifiedMessage, UsageInfo } from './types';
@@ -119,8 +113,8 @@ export interface SessionUsageSummary {
   /** 派生模型流（异步子代理等）的实测生成时长合计（ms）：Σ turn_end.subagentDurationMs
    * （只累计对应回合有 token 入账的行 —— 时长与 token 同集合）。 */
   subagentMs: number;
-  /** 面板「LLM 耗时」与生成速率的分母钟：`llmMs + subagentMs`（本对话全部模型流
-   *  的实测生成时长；无派生流时退化为 llmMs）。含台账/赛马/回算段的合并版见
+  /** 面板「LLM 耗时」分母钟：`llmMs + subagentMs`（本对话全部模型流；
+   *  无派生流时退化为 llmMs）。含台账/赛马/回算段的合并版见
    *  `SessionUsageTotals.genMs`。 */
   genMs: number;
   /** 工具调用耗时合计。优先工具卡 durationMs 的**区间并集**（并行工具卡不叠加，
@@ -131,10 +125,11 @@ export interface SessionUsageSummary {
   /** 首 token 平均耗时（ms）。仅统计同时有回合起点与首个文本/思考输出的
    *  可计 token 回合；缺省 = 无样本。 */
   firstTokenAvgMs?: number;
-  /** 下行 token / 生成秒。**分子分母同 scope**：分子只累计同时贡献了生成时长的
-   *  那些回合（分母 = 这些回合的逐回合 genMs = `llmMs + subagentDurationMs`，与
-   *  面板 LLM 栏同一只钟），故「生成速率 × 生成时长 ≈ ↓ 输出」可被用户逐项验算；
-   *  分母为 0 的回合（数据不足以拆分）整回合不进分子也不进分母。 */
+  /** 会话内速率样本分母：逐回合 genMs 之和（保留字段形状供快照消费）。 */
+  rateMs: number;
+  /** 与 rateMs 同回合集合的下行 token。 */
+  rateOutput: number;
+  /** 会话内生成速率 = rateOutput / (rateMs / 1000)；无生成样本时缺省。 */
   tokensPerSec?: number;
 }
 
@@ -152,6 +147,8 @@ export const EMPTY_SESSION_USAGE: SessionUsageSummary = {
   genMs: 0,
   toolMs: 0,
   toolCallsCount: 0,
+  rateMs: 0,
+  rateOutput: 0,
 };
 
 /** 具有统计必要字段的最小消息抽象，兼容 UnifiedMessage 与移动端 RemoteMessage。
@@ -162,9 +159,8 @@ export type UsageSummarizableMessage = {
   turnId: number;
   durationMs?: number;
   apiDurationMs?: number;
-  /** 引擎/主进程 tracker 给的输出流区间（**含主线时长**）。**面板聚合不消费它**
-   * （速率分母 = 逐回合 genMs = llmMs + subagentDurationMs，见 tokensPerSec）；
-   * 消费端单回合 tip 直接用消息字段。 */
+  /** 引擎/主进程 tracker 给的输出流区间（含主线与派生流），只供单回合 tip；
+   *  面板聚合不消费它，避免与 llmMs 重复计算主线时长。 */
   outputDurationMs?: number;
   /** 本回合派生模型流（异步子代理等）的实测生成时长（ms；主进程 outputDuration
    *  tracker 透出）。genMs = llmMs + 本字段的逐回合合计；缺省 = 无派生流。 */
@@ -432,9 +428,6 @@ function accumulate(
 
   let firstTokenSum = 0;
   let firstTokenTurns = 0;
-  /** t/s：分子（下行 token）与分母（生成时长 genMs）取自**同一批回合** —— 见 tokensPerSec 注释。 */
-  let rateMs = 0;
-  let rateOutput = 0;
   for (const { end: m, agg } of closures) {
     s.turns += 1;
     const toolCalls = agg.toolCalls;
@@ -473,14 +466,11 @@ function accumulate(
     s.toolMs += Math.max(0, split.toolMs);
     const subMs = Math.max(0, m.subagentDurationMs ?? 0);
     s.subagentMs += subMs;
-    // 速率分母 = 本回合 genMs（llmMs + 派生流时长，与面板 LLM 栏同一只钟）：
-    // 分子含子代理分账（output 一个 token 不削），分母必须含同一批派生流的
-    // 时长，否则「速率 × LLM 耗时 = ↓」静默破裂（omp 异步子代理 1620 t/s 事故）。
-    // 不消费 outputDurationMs（其含主线时长，与 llmMs 双计）；无派生流退化为 llmMs。
     const genMs = llmMs + subMs;
-    if (genMs > 0) {
-      rateMs += genMs;
-      rateOutput += row.output;
+    // 面板速率与下行共用 genMs（契约 391）；outputDurationMs 只供单回合提示。
+    if (genMs > 0 && row.output > 0) {
+      s.rateMs += genMs;
+      s.rateOutput += row.output;
     }
 
     // ---- 首 token 平均：本代回合起点（上一个非 LLM 边界之后）→ 首个文本/思考块 ----
@@ -493,7 +483,7 @@ function accumulate(
   }
   if (firstTokenTurns > 0) s.firstTokenAvgMs = firstTokenSum / firstTokenTurns;
   s.genMs = s.llmMs + s.subagentMs;
-  if (rateMs > 0 && rateOutput > 0) s.tokensPerSec = rateOutput / (rateMs / 1000);
+  if (s.rateMs > 0 && s.rateOutput > 0) s.tokensPerSec = s.rateOutput / (s.rateMs / 1000);
   return { totals: s, byTurn };
 }
 
@@ -540,24 +530,15 @@ export interface SessionUsageTotals {
   /** LLM/API 纯模型耗时合计（仅本会话引擎回合的**父级主线**，同 wallMs 的边界；
    *  派生流时长不在此列 —— 面板「LLM 耗时」栏读 genMs，不读本字段）。 */
   llmMs: number;
-  /** 面板「LLM 耗时」栏与速率分母钟：本会话 genMs（llmMs + 派生流时长）+
-   *  台账行 genMs + 赛马角色会话 genMs + 存量回算。派生流按串行累加进分母，
-   *  并行流总和可超墙钟；无派生流会话退化为 llmMs。 */
+  /** 面板「LLM 耗时」栏：本会话 genMs（llmMs + 派生流时长）+ 台账行 genMs +
+   *  赛马角色会话 genMs + 存量回算。派生流按串行累加，并行流总和可超墙钟。 */
   genMs: number;
   /** 工具调用耗时合计（仅本会话引擎回合）。 */
   toolMs: number;
   /** 工具调用次数合计：本会话回合行（父级工具卡 + 子会话补读）+ 台账段。
    *  面板「工具调用」格读本字段（不再是 summary.toolCallsCount —— 那样会漏台账段）。 */
   toolCalls: number;
-  /** 生成速率（tok/s）：分子 = 面板「↓ 下行」**同一集合**（本会话自有回合 +
-   *  台账补账 + 赛马归并，一个 token 不削），分母 = 面板「LLM」栏同一只钟
-   *  （genMs = 父级 llmMs + 派生流实测时长）。故「速率 × LLM 耗时 = ↓ 行」在
-   *  面板上可逐位验算 —— 这正是本条口径存在的理由（M2 用户实测：速率与 ↓
-   *  各自只覆盖一部分回合，两行数字互相验算不上，「接近但不吻合」被读成算错；
-   *  2026-10-16 omp 异步子代理事故：分子已含子代理分账而分母缺其时长，
-   *  速率虚高到 1620 t/s）。拿不到真值时长的来源只向少计容错（旧台账行、
-   *  无时间戳转写），速率残差偏高但绝不按 token 反推伪造。分母或分子为 0
-   *  时缺省（无样本）。 */
+  /** 生成速率（tok/s）：合并后的 output / (genMs / 1000)，与面板下行和 LLM 栏同集合。 */
   tokensPerSec?: number;
   /** 台账兜底是否有量：面板据此决定是否披露「其中台账补账」行（任一项 > 0）。 */
   ledgerActive: boolean;
@@ -567,16 +548,8 @@ export interface SessionUsageTotals {
 
 /**
  * 面板合计的唯一算术（桌面 SessionUsageChip 与手机端 SessionUsageSheet 共用）。
- *
- * 三个来源的合并**只在这里发生**：两端各自内联求和必然漂移（手机端旧判据只看
- * ledger.calls/input，桌面端还看 output/cached，同一份台账在两端一个显示一个不显示）。
- *
- * 边界：台账兜底行（中断/已回退回合）与赛马归并（本对话作为宿主的角色会话
- * 消耗）的计数与 token **全量并入分子**；耗时侧台账行带 genMs（异步批次时长随
- * token 同批入账）、赛马角色会话按同口径回合计 genMs，二者连同存量回算一并
- * 并入分母 —— 「速率 × LLM 耗时 = ↓ 下行」在合并集上仍逐位成立。wallMs /
- * llmMs / toolMs 仍仅是本会话引擎回合的口径（台账/赛马无逐回合墙钟与工具
- * 耗时），面板 LLM 栏读合并后的 genMs。
+ * 三源 output 与 genMs 各自合并后重算速率；rateMs / rateOutput 仅保留快照字段
+ * 形状，不参与面板计算。wallMs / llmMs / toolMs 仍仅是本会话引擎回合口径。
  */
 export function mergeSessionUsageTotals(
   summary: SessionUsageSummary,

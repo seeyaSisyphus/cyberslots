@@ -69,6 +69,26 @@ function normalizeCronEngine(
   }
   return undefined;
 }
+/**
+ * 校验并清理定时任务的 agentPreset 字段（唯一真源）：
+ * 仅当有效执行引擎为 dsh 时（独立任务 engine==='dsh' 或换引擎 switchEngine==='dsh'），
+ * 且值为合法非空字符串时保留（trim 并限制最大 64 字符）；其余场景一律规整为 undefined。
+ */
+export function sanitizeCronAgentPreset(task: {
+  engine?: unknown;
+  switchEngine?: unknown;
+  sessionId?: unknown;
+  sessionIds?: unknown;
+  agentPreset?: unknown;
+}): string | undefined {
+  const isBound = Boolean(task.sessionId || (Array.isArray(task.sessionIds) && task.sessionIds.length > 0));
+  const effectiveEngine = isBound ? task.switchEngine : task.engine;
+  if (effectiveEngine !== 'dsh') return undefined;
+  if (typeof task.agentPreset !== 'string') return undefined;
+  const trimmed = task.agentPreset.trim();
+  return trimmed ? trimmed.slice(0, 64) : undefined;
+}
+
 
 /** 进行中 run 的内存控制器：取消标记随进程存活，不落盘（重启后 zombie run
  *  在加载时按中断 reconciled）。 */
@@ -255,14 +275,21 @@ export class CronService {
       stopOnError: task.stopOnError === true ? true : undefined,
       // 写入侧引擎闸口：旧 id omp-rpc 归一为 omp（旧客户端/存量对象），其余非法值
       // 显式拒绝并留痕 —— 静默回落会让任务悄悄跑到别的引擎上。
-      engine: (() => {
+      ...(() => {
         const engine = normalizeCronEngine(task.engine, 'engine', task, 'upsert');
         if (!engine) {
           throw new Error(L(`未知引擎: ${String(task.engine)}`, `Unknown engine: ${String(task.engine)}`));
         }
-        return engine;
+        const switchEngine = normalizeCronEngine(task.switchEngine, 'switchEngine', task, 'upsert');
+        const agentPreset = sanitizeCronAgentPreset({
+          engine,
+          switchEngine,
+          sessionId: task.sessionId,
+          sessionIds: task.sessionIds,
+          agentPreset: task.agentPreset,
+        });
+        return { engine, switchEngine, agentPreset };
       })(),
-      switchEngine: normalizeCronEngine(task.switchEngine, 'switchEngine', task, 'upsert'),
       // 交接口径归一化走唯一真源（rpcHandler 信任边界共用同一份）：桌面 IPC
       // 是直通路径、没有白名单，脏值（如手改 json 的 recent:1e9）必须在这里
       // 夹住，否则会落库再流转到手机端。
@@ -601,8 +628,8 @@ export class CronService {
     }
     // 仅重跑指定目标（失败重试）；过滤后为空 = 无事可做。
     const bound = opts.onlySessionIds?.length ? boundAll.filter((id) => opts.onlySessionIds!.includes(id)) : boundAll;
-    // 多目标路径：合并后 >1 或任务带 sessionIds 字段（单元素也走台账口径）。
-    const isMulti = bound.length > 1 || (task.sessionIds?.length ?? 0) > 0;
+    // 多目标路径：合并后 >1 或任务带 sessionIds 字段（单元素也走台账口径）；带 switchEngine 的任务同样走 runMulti（复用 switchTargetEngine、台账与 lazy fork 全生命周期）
+    const isMulti = bound.length > 1 || (task.sessionIds?.length ?? 0) > 0 || Boolean(task.switchEngine);
     if (isMulti && !bound.length) {
       log.info('cron', 'run skipped: no matching targets', { taskId: task.id, name: task.name });
       return;
@@ -707,14 +734,16 @@ export class CronService {
         // 绑定会话已被删除（正常路径会级联清理，这里是兜底）：降级为独立任务。
         log.warn('cron', 'bound session gone, falling back to fresh session', { taskId: task.id, sessionId: singleBound });
       }
-      // 独立任务：新建无头会话。
+      // 独立任务：新建无头会话（兜底时优先继承 switchEngine）。
+      const effectiveEngine = (singleBound ? task.switchEngine : undefined) ?? task.engine;
       const meta = await this.sessions.create({
-        engine: task.engine,
+        engine: effectiveEngine,
         cwd: task.cwd,
         modelId: task.modelId || undefined,
         effort: task.effort || undefined,
         workspaceId: task.workspaceId,
         title: `⏰ ${task.name}`,
+        agentPreset: sanitizeCronAgentPreset({ ...task, engine: effectiveEngine, switchEngine: undefined, sessionId: undefined, sessionIds: undefined }),
       });
       this.current(task).lastSessionId = meta.id;
       runSessionId = meta.id;
@@ -1022,6 +1051,18 @@ export class CronService {
       return false;
     }
     if (meta.engine === target) {
+      // DSH 的 agent preset 是**会话身份**（首回合后 `agent-preset/locked`，无事后切换入口）。
+      // 同引擎但 preset 不同时绝不能早退「照常执行」：任务卡显示 minimal、实际跑在
+      // standard 会话里，用户看到的模式是假的。没有合法的原地换 preset 链，明确拒绝。
+      if (target === 'dsh' && task.agentPreset && meta.agentPreset !== task.agentPreset) {
+        this.setItem(runRec, item, 'error', {
+          error: L(
+            `会话模式为 ${meta.agentPreset ?? '未记录'}，任务要求 ${task.agentPreset}；DSH 模式创建后不可更改，请新建会话或改用匹配模式的任务`,
+            `Session preset is ${meta.agentPreset ?? 'unrecorded'}, but the task requires ${task.agentPreset}; DSH presets are fixed after creation — create a new session or use a matching task`,
+          ),
+        });
+        return false;
+      }
       if (task.modelId && meta.modelId !== task.modelId) {
         try {
           await this.sessions.setModel(item.sessionId, task.modelId);
@@ -1087,6 +1128,7 @@ export class CronService {
         effort: task.effort || undefined,
         // 全量档不传 handover（缺省即全量）：保持与既有调用完全一致的入参形状。
         ...(handover ? { handover } : {}),
+        ...(task.agentPreset ? { agentPreset: task.agentPreset } : {}),
       });
       // 台账记账**优先取主进程的瞬时交接回执**（SessionManager.handoverReceipt）：
       // 它带 serializeHistoryWithStats 的实测统计（turns / droppedTurns /
@@ -1655,7 +1697,8 @@ export class CronService {
           });
         }
         const switchEngine = normalizeCronEngine(t.switchEngine, 'switchEngine', t, 'load');
-        if (engine !== t.engine || switchEngine !== t.switchEngine) engineMigrated = true;
+        const agentPreset = sanitizeCronAgentPreset({ ...t, engine, switchEngine });
+        if (engine !== t.engine || switchEngine !== t.switchEngine || agentPreset !== t.agentPreset) engineMigrated = true;
         // id 形态**读时也收敛**（与 save 同策略）：历史落库值可能早于写入侧闸口
         // （手改 json / 旧版本），脏 id 会让 `attachDirFor` 拼出坍缩到托管根的路径。
         // 同 save：**不安全则换新 UUID** 而非 sanitize —— 两个不同脏 id（如 `.` 与
@@ -1673,9 +1716,9 @@ export class CronService {
             this.legacyAttachDirsToSweep.add(this.attachDirFor(t.id));
           }
           const rewritten = (t.attachments ?? []).map((p) => (typeof p === 'string' ? this.rebaseAttachPath(p, t.id, safeId) : p));
-          return { ...t, id: safeId, engine, switchEngine, attachments: rewritten.length ? rewritten : undefined, handover: n.value };
+          return { ...t, id: safeId, engine, switchEngine, agentPreset, attachments: rewritten.length ? rewritten : undefined, handover: n.value };
         }
-        return { ...t, id: safeId, engine, switchEngine, handover: n.value };
+        return { ...t, id: safeId, engine, switchEngine, agentPreset, handover: n.value };
       });
       // 引擎迁移立即落盘（幂等）：否则每次启动都重复归一 + 留痕，且磁盘上永远
       // 留着已移除的引擎名。落盘失败由 persist 内部 reportPersistError 兜底。

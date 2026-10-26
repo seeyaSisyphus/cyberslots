@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vite
 import type { SessionMeta } from '@shared/types';
 
 import { applyEnvelope, useChatStore } from './chatStore';
+import { useTrustStore } from './trustStore';
 
 const SID = 's-cancel-steer';
 
@@ -42,13 +43,22 @@ const session = (over: Partial<SessionMeta> = {}): SessionMeta => ({
 let cancelMock: Mock;
 let outboxSave: Mock;
 let queueSync: Mock;
+let promptMock: Mock;
 
 beforeEach(() => {
   cancelMock = vi.fn().mockResolvedValue('cancelled');
   outboxSave = vi.fn().mockResolvedValue(undefined);
   queueSync = vi.fn();
+  promptMock = vi.fn().mockResolvedValue({ delivered: true });
+  useTrustStore.setState({ pendingTrust: null });
   window.cyberslots = {
     sessionCancelSteer: cancelMock,
+    sessionPrompt: promptMock,
+    trustConfirm: vi.fn().mockResolvedValue({}),
+    sessionMarkRead: vi.fn().mockResolvedValue(undefined),
+    sessionMessagesGet: vi.fn().mockResolvedValue([]),
+    sessionModelSet: vi.fn().mockResolvedValue(undefined),
+    sessionModeSet: vi.fn().mockResolvedValue(undefined),
     outboxSave,
     remoteQueueSync: queueSync,
   } as never;
@@ -62,12 +72,20 @@ beforeEach(() => {
         { id: 'q3', text: '第三条' },
       ],
     },
+    sending: {},
+    efforts: {},
+    kimiModels: [],
+    codexCatalog: [],
+    opencodeCatalog: null,
+    ompCatalog: null,
+    dshCatalog: null,
     activeSessionId: SID,
     settings: { language: 'zh' } as never,
   } as never);
 });
 
 afterEach(() => {
+  useTrustStore.setState({ pendingTrust: null });
   vi.clearAllMocks();
 });
 
@@ -152,6 +170,13 @@ describe('chatStore.steerQueued · steerAcked（受理后才允许撤回）', ()
       resolveSteer = res;
     });
     (window.cyberslots as unknown as { sessionSteer: Mock }).sessionSteer = vi.fn(() => pending);
+    useChatStore.setState({
+      queues: {
+        [SID]: (useChatStore.getState().queues[SID] ?? []).map((q) =>
+          q.id === 'q2' ? { ...q, steering: false, steerAcked: false } : q,
+        ),
+      },
+    });
 
     const run = useChatStore.getState().steerQueued(SID, 'q2');
     await Promise.resolve();
@@ -161,6 +186,82 @@ describe('chatStore.steerQueued · steerAcked（受理后才允许撤回）', ()
     resolveSteer(true);
     await expect(run).resolves.toBe('steering');
     expect(queueItem('q2')).toMatchObject({ steering: true, steerAcked: true });
+  });
+});
+
+describe('chatStore.steerQueued · 空闲直发必须等待真实 dispatch', () => {
+  function idleQueue(): void {
+    useChatStore.setState({
+      sessions: [session({ status: 'idle' })],
+      queues: {
+        [SID]: [
+          { id: 'q1', text: '第一条' },
+          { id: 'q2', text: '空闲引导', steering: false, steerAcked: false },
+          { id: 'q3', text: '第三条' },
+        ],
+      },
+    });
+  }
+
+  it('dispatch 未返回前保留队列；成功后才删除且只调用一次', async () => {
+    idleQueue();
+    let resolvePrompt!: (value: { delivered: true }) => void;
+    promptMock.mockImplementation(() => new Promise<{ delivered: true }>((resolve) => {
+      resolvePrompt = resolve;
+    }));
+
+    const run = useChatStore.getState().steerQueued(SID, 'q2');
+    expect(promptMock).toHaveBeenCalledTimes(1);
+    expect(promptMock.mock.calls[0]![0].ack).toBe('dispatch');
+    expect(queueItem('q2')).toBeTruthy();
+
+    resolvePrompt({ delivered: true });
+    await expect(run).resolves.toBe('sent');
+    expect(queueIds()).toEqual(['q1', 'q3']);
+    expect(promptMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('delivered:false 不是成功：保留队列并返回非 sent', async () => {
+    idleQueue();
+    promptMock.mockResolvedValue({ delivered: false, reason: 'aborted' });
+
+    await expect(useChatStore.getState().steerQueued(SID, 'q2')).resolves.toBe('none');
+    expect(queueIds()).toEqual(['q1', 'q2', 'q3']);
+    expect(promptMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('dispatch 显式失败：保留队列且不重复发送', async () => {
+    idleQueue();
+    promptMock.mockRejectedValue(new Error('dispatch failed'));
+
+    await expect(useChatStore.getState().steerQueued(SID, 'q2')).resolves.toBe('none');
+    expect(queueIds()).toEqual(['q1', 'q2', 'q3']);
+    expect(promptMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('信任 resume 回到同一 steerQueued：确认后挂起仍保队列，最终只发一次', async () => {
+    idleQueue();
+    promptMock.mockRejectedValueOnce(new Error('UNTRUSTED_WORKSPACE'));
+    let resolveSecond!: (value: { delivered: true }) => void;
+    promptMock.mockImplementationOnce(() => new Promise<{ delivered: true }>((resolve) => {
+      resolveSecond = resolve;
+    }));
+
+    await expect(useChatStore.getState().steerQueued(SID, 'q2')).resolves.toBe('none');
+    expect(promptMock).toHaveBeenCalledTimes(1);
+    expect(queueItem('q2')).toBeTruthy();
+    expect(useTrustStore.getState().pendingTrust).not.toBeNull();
+
+    const confirming = useTrustStore.getState().confirmTrust();
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    expect(promptMock).toHaveBeenCalledTimes(2);
+    expect(queueItem('q2')).toBeTruthy();
+
+    resolveSecond({ delivered: true });
+    await confirming;
+    expect(promptMock).toHaveBeenCalledTimes(2);
+    expect(queueIds()).toEqual(['q1', 'q3']);
+    expect(useTrustStore.getState().pendingTrust).toBeNull();
   });
 });
 

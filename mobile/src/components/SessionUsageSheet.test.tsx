@@ -98,9 +98,9 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
     expect(host.textContent).toContain('首 Token 响应');
     expect(host.textContent).toContain('平均响应');
     expect(host.textContent).toContain('LLM 耗时');
-    // 速率分子与「↓ 下行」同一集合（2100 自有 + 200 台账）/ 3.3s genMs = 697.0
-    // —— 回退成 summary.tokensPerSec（只算自有回合的 636.4）即红
+    // 合并 output = 2100 自有 + 200 台账，genMs = 3.3s ⇒ 697.0 t/s。
     expect(host.textContent).toContain('697.0 t/s');
+    expect(host.textContent).not.toContain('636.4 t/s');
     expect(host.textContent).toContain('生成速率');
     expect(host.textContent).not.toMatch(/总 \d+/);
     expect(host.textContent).toContain('工具调用');
@@ -245,9 +245,9 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
     host.remove();
   });
 
-  it('LLM 耗时与速率分母读 genMs（父级 llmMs + 派生流 + 台账）：退回 llmMs 即红', async () => {
-    // genMs = 本会话 3.3s + 派生流 4s（turn_end.subagentDurationMs）+ 台账 0.7s = 8s；
-    // ↓ = 2100 + 200 = 2300 ⇒ 287.5 t/s。恒等式：287.5 t/s × 8s = 2300 = ↓ 行。
+  it('LLM 耗时与速率分母读 genMs（父级 + 派生流 + 台账）', async () => {
+    // genMs = 本会话 3.3s + 派生流 4s + 台账 0.7s = 8s；
+    // 合并 output = 2300 ⇒ 287.5 t/s。
     vi.spyOn(client, 'call').mockResolvedValue({
       costUsd: 0.01,
       costPartial: false,

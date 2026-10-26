@@ -8,11 +8,8 @@
  *  ② 「其中今日」行（含今日费用）不再渲染，面板也不再调 `turnUsageCosts` 算今日价；
  *  ③ 「其中台账补账」行与其两条说明文字不再渲染；
  *  ④ 「首 token 平均」「生成速率」标签后的括号小字去掉，两行本身保留。
- * 但**算术不回退**：台账/赛马归并仍进合计，「生成速率」分子仍与「↓ 下行」同一集合。
- *
- * 「能红」自检（2026-10-10 实测，2026-10-11 沿用）：把 mergeSessionUsageTotals 的
- * 速率分子从合并集 `output` 改回只取 `summary.output` 后重跑本文件 —— 用例 ② 期望
- * '150 tok/s' 实得 '100 tok/s' 转红；还原实现后本文件全绿。
+ * 台账/赛马归并仍完整进入总用量；生成速率 = 合并 output / 合并 genMs，
+ * 与面板「↓ 下行」及「LLM 耗时」同集合。
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -146,21 +143,17 @@ describe('SessionUsageChip 行集合（2026-10-11 用户裁决：披露面移除
     expect(text).toContain('预估费用');
   });
 
-  it('生成速率与「↓ 下行」同集合：分子含台账补账下行（150 = (1000 + 500) / 10s）', async () => {
+  it('生成速率 = 合并 output / genMs：台账下行与面板分子同集合', async () => {
     await openPanel();
     const text = panelText();
-    // 只算自有回合是 1000 / 10s = 100 tok/s —— 那正是用户「两行数字对不上」的旧口径
-    expect(text).toContain('150 tok/s');
+    expect(text).toContain('150 tok/s'); // (1000 + 500) / 10s
     expect(text).not.toContain('100 tok/s');
-    // 面板 ↓ 行含台账补账的 500（自有 1000 + 台账 500 = 1.5k）
     expect(text).toContain('↓ 下行');
     expect(text).toContain('1.5k');
   });
 
-  it('LLM 行与速率分母读 genMs（父级 llmMs + 派生流 + 台账 + 存量回算）：退回 llmMs 即红', async () => {
-    // genMs = 本会话 10s（apiDuration）+ 派生流 30s（turn_end.subagentDurationMs）
-    //       + 台账 5s + 存量回算 5s = 50s；↓ = 1000 + 500 = 1.5k ⇒ 30 tok/s。
-    // 面板恒等式逐位成立：30 tok/s × 50s = 1500 = ↓ 1.5k。
+  it('LLM 行与速率分母读 genMs（父级 + 派生流 + 台账 + 存量回算）', async () => {
+    // genMs = 10s + 30s + 5s + 5s = 50s；合并 output = 1500 ⇒ 30 tok/s。
     (window as unknown as { cyberslots: unknown }).cyberslots = {
       sessionUsageCost: vi.fn(async () => ({
         ...COST,
@@ -181,9 +174,9 @@ describe('SessionUsageChip 行集合（2026-10-11 用户裁决：披露面移除
     } as never);
     await openPanel();
     const text = panelText();
-    expect(text).toContain('50s'); // LLM 行 = genMs（退回 llmMs 的 10s 即红）
-    expect(text).toContain('30 tok/s'); // 1500 / 50s（退回 llmMs 得 150 tok/s 即红）
+    expect(text).toContain('50s');
+    expect(text).toContain('30 tok/s');
     expect(text).not.toContain('150 tok/s');
-    expect(text).toContain('1.5k'); // ↓ 行分子一个 token 不动
+    expect(text).toContain('1.5k');
   });
 });

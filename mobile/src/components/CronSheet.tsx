@@ -18,6 +18,8 @@ import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import AttachmentChip from './AttachmentChip';
 import { HiddenAttachmentInput } from './AttachmentDraftRow';
+import { EnginePicker } from './EnginePicker';
+import { dshPresetLabel, resolveEffectiveDshPreset } from '@shared/dshPresets';
 import { EngineIcon } from './EngineIcon';
 import { FolderBrowser } from './FolderBrowser';
 import { MobileSelect } from './SelectSheet';
@@ -531,6 +533,11 @@ function TaskRow({
             {engineDisplayLabel(task.switchEngine ?? task.engine)}
           </span>
         )}
+        {(task.switchEngine ?? task.engine) === 'dsh' && task.agentPreset && (
+          <span className="shrink-0 rounded px-1.5 py-0.5" style={{ background: 'var(--bg-active)' }}>
+            {dshPresetLabel({ id: task.agentPreset }, isZh ? 'zh' : 'en')}
+          </span>
+        )}
         {task.modelId && (
           <span className="shrink-0 rounded px-1.5 py-0.5" style={{ background: 'var(--bg-active)' }}>
             {task.modelId}
@@ -750,6 +757,7 @@ function TaskForm({
   // 引擎方式：跟随各对话 / 统一切换到（switchEngine）。本地模式态与字段解耦——
   // 选「统一切换到」但还没点引擎时也是合法的中间态（保存校验拦截）。
   const [engineMode, setEngineMode] = useState<'follow' | 'switch'>(() => (task.switchEngine ? 'switch' : 'follow'));
+  const dshPresets = catalog?.dsh?.presets;
   const crons = task.crons?.length ? task.crons : [task.cron];
   const onceAt = task.onceAt;
   const [atts, setAtts] = useState<CronDraftAttachment[]>(() => initCronAtts(task.attachments));
@@ -904,6 +912,14 @@ function TaskForm({
   // 模型/思考深度目录：绑定模式选「统一切换到」时跟随 switchEngine，无头任务跟随 engine。
   // （绑定模式「跟随各对话」不配置引擎/模型/思考深度，沿用各会话自身状态）。
   const effectiveEngine: EngineId | undefined = bound ? (engineMode === 'switch' ? task.switchEngine : undefined) : task.engine;
+  // dsh 模式：**显示与提交共用同一解析结果**。configured 优先序 = 用户手选/编辑既有值
+  // （task.agentPreset）→ settings 默认值；两者都只在 roster 内才生效，否则取 roster
+  // isDefault → 首项。目录后到不覆盖手选，切离 dsh 一律得到 undefined（提交即清除）。
+  const dshPresetFor = (engine: EngineId | undefined, configured: string | undefined): string | undefined =>
+    engine === 'dsh'
+      ? resolveEffectiveDshPreset(dshPresets, configured || settings?.engineDefaults?.dsh?.agentPreset)
+      : undefined;
+  const effectiveDshPreset = dshPresetFor(effectiveEngine, task.agentPreset);
   const seg = effectiveEngine ? catalog[effectiveEngine] : undefined;
   // 段是否可用：桌面按「段不可得 → 不下发该键」的载荷契约投影，故 undefined 即
   // 「这次没拿到」（在途/失败/该引擎段被预算放弃），与「目录确实为空」是两回事。
@@ -1028,6 +1044,10 @@ function TaskForm({
         sessionId: undefined,
         sessionIds: targets,
         switchEngine: engineMode === 'switch' ? currentTask.switchEngine : undefined,
+        agentPreset: dshPresetFor(
+          engineMode === 'switch' ? currentTask.switchEngine : undefined,
+          currentTask.agentPreset,
+        ),
         // 交接策略只在真的切引擎时才有意义：未选引擎/跟随各对话一律清除（auto 档即缺省，不落库）。
         // 取界面可见值（含未落定的 N 草稿）——见 submitHandover 注释。
         handover: engineMode === 'switch' && currentTask.switchEngine ? submitHandover() : undefined,
@@ -1037,7 +1057,16 @@ function TaskForm({
         stopOnError: currentTask.serial && currentTask.stopOnError ? true : undefined,
       };
     }
-    return { ...scheduled, sessionId: undefined, sessionIds: undefined, switchEngine: undefined, handover: undefined, serial: undefined, stopOnError: undefined };
+    return {
+      ...scheduled,
+      sessionId: undefined,
+      sessionIds: undefined,
+      switchEngine: undefined,
+      agentPreset: dshPresetFor(currentTask.engine, currentTask.agentPreset),
+      handover: undefined,
+      serial: undefined,
+      stopOnError: undefined,
+    };
   };
 
   const handleSubmit = (): void => {
@@ -1148,20 +1177,24 @@ function TaskForm({
             )}
             {engineMode === 'switch' && (
               <>
-                <MobileSelect
-                  title={t('cronSelectEngine')}
-                  value={task.switchEngine ?? ''}
-                  options={engines.map((e) => ({ value: e.id, label: e.label, disabled: !e.available }))}
-                  onChange={(val) =>
+                <EnginePicker
+                  engines={engines}
+                  engineId={task.switchEngine ?? ''}
+                  onSelect={(val) => {
+                    const eng = (val || undefined) as EngineId | undefined;
                     onChange({
                       ...task,
-                      switchEngine: (val || undefined) as EngineId | undefined,
+                      switchEngine: eng,
+                      // 切入 dsh 即按设置默认 + roster 解析出生效值（与显示/提交同一函数）；
+                      // 切离 dsh 一律清除。
+                      agentPreset: eng === 'dsh' ? dshPresetFor('dsh', task.agentPreset) : undefined,
                       modelId: undefined,
                       effort: undefined,
-                    })
-                  }
-                  placeholder={t('cronSelectEngine')}
-                  className="w-full"
+                    });
+                  }}
+                  agentPreset={effectiveDshPreset}
+                  dshPresets={dshPresets}
+                  onSelectPreset={(p) => onChange({ ...task, agentPreset: p })}
                 />
                 <div className="text-[10.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>{t('cronSwitchEngineHint')}</div>
                 {/* 交接策略（选定目标引擎后才露出）：auto = 装得下全量 / 装不下改为
@@ -1290,27 +1323,23 @@ function TaskForm({
       {!bound && (
         <>
           <Field label="引擎">
-            <div className="flex flex-wrap gap-1">
-              {engines.length === 0 ? (
-                <span className="rounded-lg px-2.5 py-1.5 text-[12px]" style={{ color: 'var(--ink-faint)' }}>正在获取引擎…</span>
-              ) : (
-                engines.filter((e) => e.available).map((e) => (
-                  <button
-                    key={e.id}
-                    onClick={() => onChange({ ...task, engine: e.id, modelId: undefined, effort: undefined })}
-                    className="flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-[12px] transition"
-                    style={{
-                      borderColor: task.engine === e.id ? 'var(--accent)' : 'var(--line)',
-                      background: task.engine === e.id ? 'var(--accent-soft)' : 'var(--bg-active)',
-                      color: task.engine === e.id ? 'var(--accent)' : 'var(--ink-soft)',
-                    }}
-                  >
-                    <EngineIcon engine={e.id} size={13} />
-                    {e.label}
-                  </button>
-                ))
-              )}
-            </div>
+            <EnginePicker
+              engines={engines}
+              engineId={task.engine}
+              onSelect={(id) => {
+                const eng = id as EngineId;
+                onChange({
+                  ...task,
+                  engine: eng,
+                  agentPreset: eng === 'dsh' ? dshPresetFor('dsh', task.agentPreset) : undefined,
+                  modelId: undefined,
+                  effort: undefined,
+                });
+              }}
+              agentPreset={effectiveDshPreset}
+              dshPresets={dshPresets}
+              onSelectPreset={(p) => onChange({ ...task, agentPreset: p })}
+            />
           </Field>
 
           <Field label={t('cronFieldModel')}>

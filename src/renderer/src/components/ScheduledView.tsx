@@ -31,6 +31,7 @@ import { SessionPickerModal } from './cron/SessionPickerModal';
 import { RunDetailModal } from './cron/RunDetailModal';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
 import { modelDisplayLabel, useRoleCatalogs } from './race/modelCatalogs';
+import { dshPresetLabel, resolveEffectiveDshPreset } from '@shared/dshPresets';
 import { FolderBrowserModal } from './FolderBrowserModal';
 import { Select } from './Select';
 
@@ -554,9 +555,12 @@ function TaskForm({
   const workspaces = useChatStore((s) => s.settings?.workspaces) ?? [];
   const availability = useChatStore((s) => s.engineAvailability);
   const sessions = useChatStore((s) => s.sessions);
+  const dshDefaultPreset = useChatStore((s) => s.settings?.engineDefaults?.dsh?.agentPreset);
   const engines = useEngineOrder();
   // 赛马配置同款目录数据源：引擎→模型→思考档位（懒加载 opencode/omp 目录）。
   const role = useRoleCatalogs(true);
+  // dsh 模式清单（与赛马面板同源；目录未到为空数组 = 不渲染模式行）。
+  const dshPresets = role.dshCatalog?.presets ?? [];
 
   // 执行目标：无头运行（每次新建无头会话）/ 绑定对话（单目标=会话内任务，
   // 多目标=批量任务）。编辑态按现有绑定初判；目标列表读取合并
@@ -628,6 +632,8 @@ function TaskForm({
         sessionId: undefined,
         sessionIds: targets,
         switchEngine: engineMode === 'switch' ? task.switchEngine : undefined,
+        // dsh 模式随目标引擎收敛：非 dsh（含跟随各对话）一律清除，dsh 写生效值。
+        agentPreset: dshPresetFor(engineMode === 'switch' ? task.switchEngine : undefined, task.agentPreset),
         modelId: engineMode === 'switch' ? task.modelId || undefined : undefined,
         effort: engineMode === 'switch' ? task.effort || undefined : undefined,
         // 交接策略只在真发生换引擎时才有意义：未选引擎（或跟随各对话）一律清除。
@@ -641,6 +647,7 @@ function TaskForm({
       sessionId: undefined,
       sessionIds: undefined,
       switchEngine: undefined,
+      agentPreset: dshPresetFor(task.engine, task.agentPreset),
       handover: undefined,
       serial: undefined,
       stopOnError: undefined,
@@ -744,6 +751,11 @@ function TaskForm({
 
   // 目标引擎：无头模式为 task.engine，绑定模式切换引擎时为 task.switchEngine。
   const targetEngine: EngineId | undefined = bound ? (engineMode === 'switch' ? task.switchEngine : undefined) : task.engine;
+  // dsh 模式：显示与提交共用同一解析结果（configured = 用户手选/编辑既有值 → 设置默认，
+  // 且必须落在 roster 内；否则 roster isDefault → 首项）。切离 dsh 一律 undefined。
+  const dshPresetFor = (engine: EngineId | undefined, configured: string | undefined): string | undefined =>
+    engine === 'dsh' ? resolveEffectiveDshPreset(dshPresets, configured || dshDefaultPreset) : undefined;
+  const effectiveDshPreset = dshPresetFor(targetEngine, task.agentPreset);
 
   // 模型选项（含持久化但已从目录消失的 modelId — 保持回显不至于误导「引擎默认」）。
   const modelOptions = useMemo(() => {
@@ -765,7 +777,15 @@ function TaskForm({
 
   const switchEngine = (engine: EngineId): void => {
     if (engine === task.engine) return;
-    onChange({ ...task, engine, modelId: '', effort: undefined });
+    // 切入 dsh：按设置默认 + roster 解析出生效值（与显示/提交同一函数）；
+    // 切离 dsh：清除（非 dsh 不携带该字段）。
+    onChange({
+      ...task,
+      engine,
+      agentPreset: dshPresetFor(engine, task.agentPreset),
+      modelId: '',
+      effort: undefined,
+    });
   };
   const pickModel = (id: string): void => {
     // 换模型后若已选的思考档不在新模型支持列表，重置为跟随默认。
@@ -883,8 +903,29 @@ function TaskForm({
                       tip: `${ENGINE_LABELS[engine]}${unavailable ? ` · ${t('engineNotInstalled')}` : ''}`,
                     };
                   })}
-                  onChange={(id) => onChange({ ...task, switchEngine: id as EngineId, modelId: '', effort: undefined })}
+                  onChange={(id) => {
+                    const engine = id as EngineId;
+                    onChange({
+                      ...task,
+                      switchEngine: engine,
+                      agentPreset: dshPresetFor(engine, task.agentPreset),
+                      modelId: '',
+                      effort: undefined,
+                    });
+                  }}
                 />
+                {/* dsh 模式（仅统一切换到 dsh 时露出）：与无头表单同一套胶囊与解析口径。 */}
+                {task.switchEngine === 'dsh' && dshPresets.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                    <span className="shrink-0 text-[12px] text-ink-faint">{t('agentPreset')}</span>
+                    <SlideTabs
+                      small
+                      value={effectiveDshPreset ?? ''}
+                      options={dshPresets.map((p) => ({ id: p.id, label: dshPresetLabel(p, lang) }))}
+                      onChange={(id) => onChange({ ...task, agentPreset: id })}
+                    />
+                  </div>
+                )}
                 <div className="text-[11px] leading-relaxed text-ink-faint">{t('cronSwitchEngineHint')}</div>
                 {/* 交接策略：仅在已选定目标引擎后露出（没选引擎时它没有对象）。
                     两档沿用本文件既有胶囊分段范式；自动档就地给一句行为说明。 */}
@@ -1022,6 +1063,18 @@ function TaskForm({
           })}
           onChange={(id) => switchEngine(id as EngineId)}
         />
+        {/* dsh 模式（无头任务；与绑定「统一切换到」表单同一套胶囊与解析口径）。 */}
+        {task.engine === 'dsh' && dshPresets.length > 0 && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+            <span className="shrink-0 text-[12px] text-ink-faint">{t('agentPreset')}</span>
+            <SlideTabs
+              small
+              value={effectiveDshPreset ?? ''}
+              options={dshPresets.map((p) => ({ id: p.id, label: dshPresetLabel(p, lang) }))}
+              onChange={(id) => onChange({ ...task, agentPreset: id })}
+            />
+          </div>
+        )}
       </Field>
 
       {/* 模型 → 思考深度（一行排开：滑块与模型选择器纵向居中） */}

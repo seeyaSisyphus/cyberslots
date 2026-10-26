@@ -244,6 +244,89 @@ describe('OpencodeAdapter v2 信封与事件路由', () => {
     await a.adapter.dispose();
   });
 
+  /**
+   * 引擎内重试（`session.retry.scheduled`）**不是回合失败**：投影成 turn.retry.*
+   * 状态，绝不产错误卡。
+   *
+   * 回归背景（2026-10-25 实测）：qoder 代理在 10605 门控关闭时每 600s 回一次
+   * 429，opencode 每轮重试都发这个事件 —— 旧实现每轮 emit 一张红卡，长排队时
+   * 消息流每 10 分钟多一张「上游重试中」。omp 的同类事件走 turn.retry.scheduled
+   * （状态条），dsh/claude 只发一条公告，故本用例锁住「OC 不再产错误卡」。
+   */
+  it('★ session.retry.scheduled → turn.retry.scheduled（零错误卡），step.started 结算 recovered', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+    const at = Date.now() + 30_000;
+    a.as.onSse(
+      sse(
+        'session.retry.scheduled',
+        withSid({
+          assistantMessageID: 'm1',
+          attempt: 2,
+          at,
+          error: {
+            type: 'provider.rate-limit',
+            message: 'upstream queue wait exceeded hard budget; ticket preserved for 300s',
+          },
+        }),
+      ),
+    );
+    // 关键断言：**零错误卡**（旧实现这里会是 1 条 error）
+    expect(of(a.events, 'error')).toHaveLength(0);
+    const scheduled = of(a.events, 'turn.retry.scheduled');
+    expect(scheduled).toHaveLength(1);
+    expect(scheduled[0]).toMatchObject({
+      attempt: 2,
+      nextAt: at,
+      message: 'upstream queue wait exceeded hard budget; ticket preserved for 300s',
+    });
+    expect(scheduled[0]!.maxAttempts).toBeGreaterThanOrEqual(2);
+    // 引擎重新产出步骤 = 重试成功
+    a.as.onSse(sse('session.step.started', withSid({ assistantMessageID: 'm1' })));
+    expect(of(a.events, 'turn.retry.recovered')).toHaveLength(1);
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    // 恢复事件只发一次（execution.succeeded 的结算幂等）
+    expect(of(a.events, 'turn.retry.recovered')).toHaveLength(1);
+    expect(turnEnded(a.events)[0]!.stopReason).toBe('end_turn');
+    await a.adapter.dispose();
+  });
+
+  it('★ 重试耗尽：execution.failed 落一张错误卡 + exhausted 脚注（顺序：卡先、脚注后）', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+    a.as.onSse(
+      sse(
+        'session.retry.scheduled',
+        withSid({
+          assistantMessageID: 'm1',
+          attempt: 5,
+          at: Date.now() + 10_000,
+          error: { type: 'provider.rate-limit', message: 'still queued' },
+        }),
+      ),
+    );
+    a.as.onSse(
+      sse(
+        'session.execution.failed',
+        withSid({ error: { type: 'provider.rate-limit', message: 'queue wait exceeded hard budget' } }),
+      ),
+    );
+    await p;
+    expect(of(a.events, 'error')).toHaveLength(1);
+    const exhausted = of(a.events, 'turn.retry.exhausted');
+    expect(exhausted).toHaveLength(1);
+    expect(exhausted[0]).toMatchObject({ attempts: 5 });
+    const types = a.events.map((e) => e.type);
+    expect(types.lastIndexOf('error')).toBeLessThan(types.lastIndexOf('turn.retry.exhausted'));
+    expect(turnEnded(a.events)[0]!.stopReason).toBe('error');
+    await a.adapter.dispose();
+  });
+
   it('★ 增量式正文：v2 的 delta 直接转发，不再需要按 partID 自算', async () => {
     const a = makeAdapter();
     (a.adapter as unknown as { sessionID: string }).sessionID = S;

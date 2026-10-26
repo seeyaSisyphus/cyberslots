@@ -18,6 +18,7 @@ vi.mock('../log/logger', () => ({
 }));
 
 import type { AppSettings, SessionMeta, SteerCancelResult } from '@shared/types';
+import { RemoteQueueAckTimeoutError } from '../engine/session/remoteQueueAckTracker';
 import { RpcHandler, type RpcCtx } from './rpcHandler';
 
 const ctx: RpcCtx = { connId: 'c1', deviceId: 'd1' };
@@ -47,6 +48,8 @@ function makeRpc(opts: { result?: SteerCancelResult; isUndoing?: boolean } = {})
     isDispatching: vi.fn(() => false),
     cancelSteer: vi.fn(async () => opts.result ?? 'cancelled'),
     steer: vi.fn(async () => true),
+    steerRemoteQueued: vi.fn(async () => true),
+    enqueueRemote: vi.fn(async () => true),
     announceUser: vi.fn(),
     prompt: vi.fn(async () => undefined),
     autoTitleRemote: vi.fn(),
@@ -112,5 +115,33 @@ describe('rpcHandler · session.cancelSteer', () => {
       rpc.handle('session.steerQueued', { sessionId: 's1', id: 'q1', text: 'hi' }, ctx),
     ).resolves.toEqual({ ok: true, steered: true });
     expect(sessions.steer).toHaveBeenCalledWith('s1', 'hi', undefined, 'q1');
+  });
+
+  it('synced steer 的 ack timeout 返回 pending，不伪装成明确失败', async () => {
+    const { rpc, sessions } = makeRpc();
+    sessions.steerRemoteQueued.mockRejectedValue(new RemoteQueueAckTimeoutError());
+
+    await expect(
+      rpc.handle('session.steerQueued', { sessionId: 's1', id: 'q1', text: 'hi', synced: true }, ctx),
+    ).resolves.toEqual({ ok: true, pending: true });
+    expect(sessions.steerRemoteQueued).toHaveBeenCalledWith('s1', 'q1', 'hi');
+  });
+
+  it('synced steer 明确拒绝仍返回 desktop_queue_unavailable', async () => {
+    const { rpc, sessions } = makeRpc();
+    sessions.steerRemoteQueued.mockRejectedValue(new Error('renderer rejected'));
+
+    await expect(
+      rpc.handle('session.steerQueued', { sessionId: 's1', id: 'q1', text: 'hi', synced: true }, ctx),
+    ).rejects.toMatchObject({ code: -32000, message: 'desktop_queue_unavailable' });
+  });
+
+  it('普通 enqueue 遇到同类 timeout 仍按失败处理，不返回 pending', async () => {
+    const { rpc, sessions } = makeRpc();
+    sessions.enqueueRemote.mockRejectedValue(new RemoteQueueAckTimeoutError());
+
+    await expect(
+      rpc.handle('session.enqueue', { sessionId: 's1', text: 'queued', clientId: 'q1' }, ctx),
+    ).rejects.toMatchObject({ code: -32000, message: 'desktop_queue_unavailable' });
   });
 });

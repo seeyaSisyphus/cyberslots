@@ -95,6 +95,17 @@ export function legacyBadgeVisibility<R, M, T>(input: {
   return { role, model, retry, metadataRow: !!(role || model || retry) || input.execBadge !== 'none' };
 }
 
+/** 卡头标题块纵向对齐（移动端 TaskCard）：`self-start` 仅在「有徽标行」或「有 ⤢ 放大
+ *  按钮」时生效 —— ① 有徽标行时本块最高（42.25px > 24px 图标圈），标题从内容盒顶
+ *  （py-2 = 8px）起排，中心 18px 与 ⤢ 严格同轴；② 无徽标行但有 ⤢ 时保持顶对齐，标题
+ *  行中心仍 18px 与 ⤢ 同轴（契约 381）；③ 纯单行且无 ⤢ 放大入口时（如后台等待任务卡）
+ *  必须居中：中心 20px 与左侧 24px 图标圈同心，上下留白各 10px，严禁挂 `self-start`
+ *  导致文字上偏 2px。判据收在此处（契约 202），宿主 JSX 不再散落三元
+ *  （arch-budget-guard 棘轮）。 */
+export function taskTitleAlignClass(hasMetadataRow: boolean, hasZoom: boolean): 'self-start' | 'self-center' {
+  return hasMetadataRow || hasZoom ? 'self-start' : 'self-center';
+}
+
 /** 放大抽屉入参：legacy 只认**该成员自己的**转录/任务书，屏蔽卡级 last-writer 字段。 */
 export function taskSheetProps(input: LegacyTaskCardInput): {
   title: string;

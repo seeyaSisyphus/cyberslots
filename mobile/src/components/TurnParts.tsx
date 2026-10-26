@@ -32,7 +32,7 @@ import { fmtCostNative, fmtDurationShort, fmtElapsed, fmtInt, fmtTokens } from '
 import { toolGroupSummary } from '@shared/turnFold';
 import { findingLine, REVIEW_OUTCOME_LABEL_KEY } from '@shared/reviewFindings';
 import { copyText } from '../services/clipboard';
-import { ChevronDown, ChevronRight, Circle, CircleAlert, CircleCheck, Copy, Infinity, Radar } from 'lucide-react';
+import { ChevronDown, ChevronRight, CircleAlert, CircleCheck, Copy, Infinity, Radar } from 'lucide-react';
 import { WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { normalizeInputTokens, type TurnMetrics } from '@shared/usageSummary';
 import { subagentRoleBadge } from '@shared/subagentPresets';
@@ -75,7 +75,7 @@ import { SubagentLivenessChip } from './SubagentLivenessChip';
 import { SubagentStats } from './SubagentStats';
 import { haptics } from '../services/haptics';
 import { TaskLegacyMembers } from './TaskLegacyMembers';
-import { legacyBadgeVisibility, taskCardTitle, taskSheetProps, taskTranscriptNotice } from './taskCardLegacy';
+import { legacyBadgeVisibility, taskCardTitle, taskSheetProps, taskTitleAlignClass, taskTranscriptNotice } from './taskCardLegacy';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { Md } from './MdBody';
 import { SubagentResultSummary, SubagentTranscript, SubagentTranscriptSheet } from './SubagentTranscript';
@@ -89,6 +89,7 @@ import { SkillProposalCard } from './SkillProposalCard';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { RowIconSlot } from './RowIconSlot';
 import { ThinkingRevealWindow } from './ThinkingRevealWindow';
+import { WorkflowAgentRow } from './WorkflowAgentRow';
 
 // ------------------------------------------------------------------ 图标
 
@@ -466,20 +467,6 @@ const CARD_STATUS_CLASS: Record<WorkflowStatusTone, string> = {
   neutral: 'text-ink-faint',
 };
 
-/** 查找消息滚动容器：优先 `[data-session-scroll]`（手机主消息流稳定标记），
- *  大窗 / 抽屉等非主消息流场景回退向上找 `overflow-y: auto|scroll` 的祖先。 */
-function findScrollContainer(target: HTMLElement): HTMLElement | null {
-  const marked = target.closest<HTMLElement>('[data-session-scroll]');
-  if (marked) return marked;
-  let el = target.parentElement;
-  while (el) {
-    const overflowY = getComputedStyle(el).overflowY;
-    if (overflowY === 'auto' || overflowY === 'scroll') return el;
-    el = el.parentElement;
-  }
-  return null;
-}
-
 /** 动态工作流聚合卡（桌面 WorkflowCard 手机口径）：一次 Workflow 工具调用下的大量子代理
  *  按 phase 分组展示，不拆成几十张 TaskCard。数据经主进程 toRemoteWorkflowView 投影
  *  （契约 76：投影不得剥离，否则手机端把工作流降级成一行普通工具明细）。 */
@@ -518,25 +505,6 @@ export function WorkflowCard({
   // 说明揭示态：**瞬态 UI 用本地态**（与展开偏好相反 —— 那是跨卸载要保留的用户选择，故进
   // 共享 store；说明是「看一眼就关」的浮层，契约 306「瞬态 UI 反馈禁持久化」同精神）。
   const [descOpen, setDescOpen] = useState(false);
-  // 卡内就地展开 / 收起的「贴底全程钉距底量」：说明条 / 阶段行 / 失败原因都在卡头与
-  // 下方正文之间增删内容，且 `Collapsible` 的 `grid-template-rows` 过渡要 220ms ——
-  // 只同帧补首帧高度不够，动画剩余帧靠 ResizeObserver 逐拍补底，任一拍被合并就会
-  // 闪「先下坠再上移」。点击瞬间记下**距底量**，同帧先钉一次，再在过渡窗口内逐帧
-  // 钉回同一距底量，动画结束即撤钩。
-  // 口径必须是距底量而不是高度差：收起时浏览器已把 scrollTop 钳到新 maxScroll，
-  // 再减一次差值会多滚一屏（表现为「先往下顶一下再复位」）；距底量写法在增长时
-  // 等于补到新底部、在收缩时等于「原地不动」，且不做绝对底部写（贴底误判也不会
-  // 把离底阅读拽到底）。
-  const scrollPinRef = useRef<{ container: HTMLElement; bottomGap: number } | null>(null);
-  const rememberScrollPin = (target: HTMLElement): void => {
-    const container = findScrollContainer(target);
-    if (!container) {
-      scrollPinRef.current = null;
-      return;
-    }
-    const bottomGap = container.scrollHeight - container.scrollTop - container.clientHeight;
-    scrollPinRef.current = bottomGap <= 80 ? { container, bottomGap } : null;
-  };
   const wf = msg.workflow;
   // 在途判据与状态语义一律走共享访问器：端内再写一份三元就是 failed 在两端变成
   // 「转圈」与「已完成」两种结论的根因（契约 202/206）。
@@ -581,49 +549,6 @@ export function WorkflowCard({
   // 箭头 / aria-expanded 必须反映**此刻真正生效的展开态**：失败原因与 step 列表是两个
   // 不同的可见性来源，各写一份就会出现「箭头朝下但内容是收起的」。
   const headerExpanded = isWorkflowHeaderExpanded(cardState, failure.headerIntent);
-  // 卡内就地展开 / 收起的贴底钉距底量（配合 `scrollPinRef`）：
-  // ① 同帧先钉一次（`Collapsible` 挂载即满内容高度，此时 scrollHeight 已含全文）；
-  // ② 再在过渡窗口内逐帧钉回同一距底量 —— `grid-template-rows` 动画的每一帧
-  //    scrollHeight 都在涨，单靠 ResizeObserver 逐拍补底任一拍被合并就会闪。
-  // 写入是纯正向的（把 scrollTop 抬向新距底量，绝不往下拽）；收缩期浏览器先钳
-  // scrollTop，本式写回同值 ⇒ 幂等不动，与收缩钳位正交、不会叠加。窗口结束即撤钩，
-  // 流式增长照常交回 ResizeObserver。离底阅读不采样 ⇒ 零写入。
-  useLayoutEffect(() => {
-    const pin = scrollPinRef.current;
-    scrollPinRef.current = null; // 一次性消费：流式更新与用户滚动不得复用
-    if (!pin || !pin.container.isConnected) return;
-    const container = pin.container;
-    const pinIt = (): void => {
-      if (!container.isConnected) return;
-      container.scrollTop = container.scrollHeight - container.clientHeight - pin.bottomGap;
-    };
-    pinIt(); // 同帧钉一次
-    let raf = 0;
-    let elapsed = 0;
-    let last = performance.now();
-    const step = (now: number): void => {
-      pinIt();
-      elapsed += now - last;
-      last = now;
-      // 260ms ≈ Collapsible 过渡（220ms）+ 一拍余量；流式也在增长时此期间用户手指
-      // 仍在屏上由 touchActive 兜住（pinIt 不往下拽，只会把贴底保持住）。
-      if (elapsed < 260) raf = requestAnimationFrame(step);
-    };
-    raf = requestAnimationFrame(step);
-    // 窗口内用户一旦上手（触摸/滚轮）立即撤钩：钉底只服务「没人动时」，
-    // 顶回正在进行的用户滚动 260ms 比双跳更糟。
-    const detach = (): void => {
-      cancelAnimationFrame(raf);
-      raf = 0;
-    };
-    container.addEventListener('touchstart', detach, { once: true, passive: true });
-    container.addEventListener('wheel', detach, { once: true, passive: true });
-    return () => {
-      cancelAnimationFrame(raf);
-      container.removeEventListener('touchstart', detach);
-      container.removeEventListener('wheel', detach);
-    };
-  }, [descOpen, cardState]);
 
   /** 结局分解 → 文案（`成功 39 · 失败 2`）。段序与键名由共享件定，此处只做拼接。 */
   const outcomeText = (segments: readonly WorkflowOutcomeSegment[]): string =>
@@ -636,10 +561,8 @@ export function WorkflowCard({
     return t('workflowAgents', { n: render.total });
   };
 
-  /** 卡头胶囊（窄屏只留计数与「N 个子代理」：阶段数在手机端挤不下，旧式亦然）。 */
-  const headerCount = summary.kind === 'progress'
-    ? `${countText(summary)} · ${t('workflowAgents', { n: summary.total })}`
-    : countText(summary);
+  /** 卡头胶囊（窄屏只留计数：进度态 `done/total` 分母已含子代理总数，不再重复追加「N 个子代理」）。 */
+  const headerCount = countText(summary);
 
   /** 阶段行计数（同一口径）：运行态 `2/3`、终态该阶段结局分解。 */
   const phaseCountText = (phase: RemoteWorkflowPhaseView): string => countText(workflowSummaryRender({
@@ -671,6 +594,14 @@ export function WorkflowCard({
   // 不再续排** —— 永久性失败（如守卫拒绝）会让轮询每 3s 必败空转，关掉抽屉重开即可重试。
   // 泳道（赛马角色会话）经 `useWorkflowTranscriptFetcher` 覆盖走 race.workflowTranscript。
   const [execAgent, setExecAgent] = useState<{ id: string; label: string } | null>(null);
+  const toggleAgent = useCallback((agentId: string, nextOpen: boolean): void => {
+    haptics.impact('light');
+    setWorkflowAgentOpen(cardKey, agentId, nextOpen);
+  }, [cardKey]);
+  const openExecAgent = useCallback((id: string, label: string): void => {
+    haptics.impact('light');
+    setExecAgent({ id, label });
+  }, []);
   // execData 打上归属标记（forId）：切换查看对象时旧 agent 的转录**绝不在新标题下闪现**
   // （拉取在途期间 execView 为 null，而非上一位的内容）。
   const [execData, setExecData] = useState<{ forId: string; data: RemoteWorkflowAgentTranscript } | null>(null);
@@ -769,11 +700,9 @@ export function WorkflowCard({
           type="button"
           data-workflow-header="1"
           disabled={!collapsible || failure.headerIntent === 'none'}
-          onClick={(e) => {
+          onClick={() => {
             // 禁用的卡头不再发触觉：没有可兑现的意图却震动一下，等于告诉用户「有反应」。
             if (!collapsible || failure.headerIntent === 'none') return;
-
-            rememberScrollPin(e.currentTarget);
 
             haptics.impact('light');
             toggleWorkflowCardHeader(cardKey, failure.headerIntent);
@@ -819,9 +748,7 @@ export function WorkflowCard({
             aria-label={t('workflowDescLabel')}
             aria-expanded={descOpen}
             aria-controls={wfDescId}
-            onClick={(e) => {
-              rememberScrollPin(e.currentTarget);
-
+            onClick={() => {
               haptics.impact('light');
               setDescOpen((v) => !v);
             }}
@@ -839,9 +766,7 @@ export function WorkflowCard({
             type="button"
             data-workflow-header-arrow="1"
             data-expanded={headerExpanded}
-            onClick={(e) => {
-              rememberScrollPin(e.currentTarget);
-
+            onClick={() => {
               haptics.impact('light');
               toggleWorkflowCardHeader(cardKey, failure.headerIntent);
             }}
@@ -870,9 +795,7 @@ export function WorkflowCard({
                   type="button"
                   aria-expanded={cardState.reasonOpen}
                   aria-controls={wfFailureId}
-                  onClick={(e) => {
-                    rememberScrollPin(e.currentTarget);
-
+                  onClick={() => {
                     haptics.impact('light');
                     toggleWorkflowCardHeader(cardKey, 'reason');
                   }}
@@ -976,17 +899,16 @@ export function WorkflowCard({
           // 阶段多状态细分判据：
           // - isPhaseRunning：活跃卡中存在 running 子代理，折叠态与展开态均由金边/微背景/BrandSpinner 强显
           // - isPhaseFailed：存在失败子代理且无重跑中成员（终态或阻断态）
-          // - isPhaseDone：全部子代理完成且无失败（契约 374：图形信号由 CircleCheck 承担）
+          // - isPhaseDone：全部子代理完成且无失败、无取消（契约 374：图形信号由 CircleCheck 承担，仅全成功出绿对号）
           // - isPhaseEmpty：预置步骤但尚未注入任何子代理（如 0/0 阶段）
           const totalAgents = phase.agents.length;
           const runningAgents = phase.agents.filter((a) => a.state === 'running').length;
           const doneAgents = phase.agents.filter((a) => a.state === 'done').length;
           const failedAgents = phase.agents.filter((a) => a.state === 'failed').length;
-          const cancelledAgents = phase.agents.filter((a) => a.state === 'cancelled').length;
 
           const isPhaseRunning = active && runningAgents > 0;
           const isPhaseFailed = failedAgents > 0 && !isPhaseRunning;
-          const isPhaseDone = totalAgents > 0 && (doneAgents + cancelledAgents === totalAgents) && failedAgents === 0;
+          const isPhaseDone = totalAgents > 0 && doneAgents === totalAgents;
           const isPhaseEmpty = totalAgents === 0;
 
           // 箭头与 aria 反映**此刻是否真的看得见**（卡级折叠 ∧ 阶段折叠，契约 385）
@@ -999,8 +921,7 @@ export function WorkflowCard({
                   在途信号完全收敛于右侧胶囊（BrandSpinner 动效 + 计数），折叠态一目了然且版面通透克制。 */}
               <button
                 type="button"
-                onClick={(e) => {
-                  rememberScrollPin(e.currentTarget);
+                onClick={() => {
                   haptics.impact('light');
                   toggleWorkflowPhase(cardKey, phase.title);
                 }}
@@ -1051,182 +972,22 @@ export function WorkflowCard({
                 </span>
               </button>
 
-              {/* 子代理列表：1px 轻量半透明微导轨（同轴于上方 14px 箭头插槽中心 x=7px，仅 8px 紧凑内缩，方案 B）*/}
+              {/* 成员行与阶段箭头、内容区同轴；不占布局的额外缩进。 */}
               <Collapsible open={phaseVisible}>
-                <div className="ml-[6px] border-l border-line/40 pl-2 space-y-1 pt-0.5 pb-1">
-                {phase.agents.map((agent) => {
-                  const durText =
-                    agent.state === 'running' && agent.startedAt != null && agent.lastProgressAt != null
-                      ? fmtDurationShort(
-                          Math.max(
-                            0,
-                            (active ? nowTick : agent.lastProgressAt) - agent.startedAt,
-                          ),
-                        )
-                      : agent.durationMs != null
-                        ? fmtDurationShort(agent.durationMs)
-                        : '';
-
-                  const expandable = !!(agent.promptPreview || agent.resultPreview);
-
-                  return (
-                    <div key={agent.id} className="group">
-                      {/* 放大按钮**只占首行**（绝对定位于首行右端，见下方注释）：行容器因此必须是
-                          定位上下文。此前 ⤢ 是 `alignSelf: stretch` 的弹性子项，纵向贯穿两行 ——
-                          次行的「执行过程预览 / 模型名 / tokens / 耗时」被它恒定吃掉 27px
-                          （用户 2026-10-08 截图裁决「放大按钮提到标题那行水平对齐，不占用第二行
-                          空间」）。 */}
-                      <div className="relative flex items-stretch rounded-lg">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            if (!expandable) return;
-                            rememberScrollPin(e.currentTarget);
-                            haptics.impact('light');
-                            setWorkflowAgentOpen(cardKey, agent.id, !agentOpen[agent.id]);
-                          }}
-                          aria-expanded={expandable ? !!agentOpen[agent.id] : undefined}
-                          className={`min-w-0 flex-1 text-left py-1.5 pr-2 ${expandable ? 'cursor-pointer' : 'cursor-default'}`}
-                        >
-                          {/* 首行：状态图标 (14px 图标槽) + 完整任务标题（弹性独占，零压缩零截断）。
-                              行尾**不挂**展开箭头（用户 2026-10-07 裁决，与子代理任务卡 TaskCard 的
-                              「动作去重」同款，契约 236）：整行点击即展开/收起，箭头既冗余又吃掉
-                              标题空间；开合态由展开卡片的出现本身表达，`aria-expanded` 照旧对外暴露。
-                              左内边距由 px-2 收敛为 0：图标槽与阶段行箭头同列起排（见上方容器注释）。
-                              `min-h-5`（20px 最小高）把首行钉成定高带：⤢ 的命中盒 `top-0
-                              h-[30px]`（0..30px）+ `pt-0.5` ⇒ 内容盒 2..30，图标中心 16px 与
-                              标题行同心，下缘 30px 正好与次行顶缘（6 + 20 + mt-1 4 = 30）齐平 ——
-                              既不越入次行，也不必把行撑高。**刻意用 `min-h-5` 而非 `h-5`**：
-                              字号/文本缩放把行盒顶高时行跟着长高（不向 mt-1 的 4px 间隙外溢）。
-                              `pr-5`（20px）+ 按钮 `pr-2`（8px）= 28px，正好等于 ⤢ 命中盒宽：
-                              标题内容右缘与热区左缘严格齐平（残差 0px），标题绝不钻到图标底下；
-                              次行不加任何右让位，故贯穿到按钮内容右缘。 */}
-                          <div className="flex min-h-5 items-center gap-2 min-w-0 pr-5">
-                            <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center text-ink-faint">
-                              {agent.state === 'running' ? (
-                                <BrandSpinner size={11} />
-                              ) : agent.state === 'done' ? (
-                                <CircleCheck size={11} className="text-ink-faint" />
-                              ) : agent.state === 'failed' ? (
-                                <CircleAlert size={11} className="text-err" />
-                              ) : (
-                                <Circle size={9} className="text-ink-faint" />
-                              )}
-                            </span>
-                            <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink">
-                              {agent.label}
-                            </span>
-                            {agent.error && (
-                              <span className="shrink-0 max-w-[90px] truncate text-[9.5px] text-err font-medium">{agent.error}</span>
-                            )}
-                          </div>
-
-                          {/* 次行：对齐于文字首列（pl-[22px]，契约 11 / 236）。
-                              左右两段分流（与桌面同构）：左侧承载身份与在途工具（弹性截断），
-                              右侧承载 Tokens 用量与耗时时长（恒定右对齐，消除在途与终态左右跳变）。 */}
-                          <div className="mt-1 flex items-center justify-between gap-1.5 pl-[22px] font-mono text-[9.5px] text-ink-faint">
-                            {/* 左侧：子代理类别（先于模型名，光学对齐）+ 模型名 + 复用微标（移动端不展示残片在途命令，空间归还模型，由 ⤢ 抽屉承载） */}
-                            <div className="min-w-0 flex-1 flex items-center gap-1.5 overflow-hidden">
-                              {agent.agentType && (
-                                <span className="shrink-0 rounded bg-bg-active/80 px-1 py-px text-[9px] text-ink-soft font-mono -ml-1">
-                                  {agent.agentType}
-                                </span>
-                              )}
-                              {agent.model && (
-                                <span className="min-w-0 flex-1 truncate text-ink-soft font-mono">
-                                  {agent.model}
-                                </span>
-                              )}
-                              {agent.cached && (
-                                <span className="shrink-0 text-accent font-sans">{t('workflowCached')}</span>
-                              )}
-                            </div>
-
-                            {/* 右侧：Tokens 用量 + 耗时时长（恒定右对齐至放大按钮下方，与右上操作区垂直同轴） */}
-                            {(agent.tokens != null && agent.tokens > 0 || durText) && (
-                              <div className="shrink-0 flex items-center gap-1.5 tabular-nums">
-                                {agent.tokens != null && agent.tokens > 0 && (
-                                  <span>{fmtTokens(agent.tokens)}</span>
-                                )}
-                                {durText && (
-                                  <span className="text-right min-w-[32px]">{durText}</span>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        </button>
-
-                        {/* 过程流抽屉直达入口：幽灵放大图标（与 TaskCard 卡头同构，契约 236）。
-                            **绝对定位于首行右端**（不再是纵向贯穿的弹性子项）—— 与首行标题水平
-                            对齐：首行 `min-h-5` 20px、起点 py-1.5 6px ⇒ 行心 16px。
-                            **命中盒在「下缘不得越过次行顶缘（30px）」这条硬约束内取满**：
-                            `top-0 h-[30px]`（0..30px）+ `pt-0.5` ⇒ 内容盒 2..30（28px），图标
-                            中心 2 + 14 = 16px（残差 0.0px），命中盒拿到 **28×30** 而非只 28×28
-                            —— 触控面积是「上提」的固有代价，能在约束内补回的必须补满。
-                            与行按钮平级非嵌套；点击打开全屏贴底大抽屉。 */}
-                        <button
-                          type="button"
-                          aria-label={t('workflowViewProcess')}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            haptics.impact('light');
-                            setExecAgent({ id: agent.id, label: agent.label });
-                          }}
-                          className="absolute right-0 top-0 flex h-[30px] w-7 items-center justify-center pt-0.5 text-ink-faint active:text-accent active:scale-95"
-                        >
-                          <Ic name="maximize" size={11} />
-                        </button>
-                      </div>
-
-                      {/* 结构化展开卡片（契约 43 几何同心圆角） */}
-                      {agentOpen[agent.id] && (agent.promptPreview || agent.resultPreview) && (
-                        <div className="ml-5 my-2 space-y-2 rounded-2xl border border-line/50 bg-bg-canvas/50 p-2">
-                          {agent.promptPreview && (
-                            <div>
-                              <div className="mb-1 flex items-center gap-1.5 text-[9px] font-semibold uppercase tracking-wider text-ink-faint">
-                                <span className="h-1.5 w-1.5 rounded-full bg-accent/70" />
-                                {t('workflowShowPrompt')}
-                              </div>
-                              <div className="rounded-lg border border-line/20 bg-bg-panel/80 p-2 text-[11px] font-sans leading-relaxed text-ink-soft whitespace-pre-wrap max-h-36 overflow-y-auto scroll-quiet">
-                                {agent.promptPreview}
-                              </div>
-                            </div>
-                          )}
-                          {agent.resultPreview && (
-                            <div>
-                              <div className="mb-1 flex items-center gap-1.5 text-[9px] font-semibold uppercase tracking-wider text-ink-faint">
-                                <span className="h-1.5 w-1.5 rounded-full bg-ok/70" />
-                                {t('workflowShowResult')}
-                              </div>
-                              <div className="rounded-lg border border-line/20 bg-bg-panel/80 p-2 text-[11px] font-sans leading-relaxed text-ink-soft whitespace-pre-wrap max-h-36 overflow-y-auto scroll-quiet">
-                                {agent.resultPreview}
-                              </div>
-                            </div>
-                          )}
-                          <div className="flex items-center justify-between pt-0.5">
-                            <span className="font-mono text-[9px] text-ink-faint/60 truncate max-w-[120px]">
-                              {agent.id}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                haptics.impact('light');
-                                setExecAgent({ id: agent.id, label: agent.label });
-                              }}
-                              className="flex items-center gap-1 rounded-lg border border-line bg-bg-panel px-2 py-0.5 text-[10px] font-medium text-ink active:scale-95"
-                            >
-                              <Ic name="maximize" size={10} />
-                              {t('workflowViewProcess')}
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-                  </div>
-                </Collapsible>
+                <div className="space-y-1 pt-0.5 pb-1">
+                  {phase.agents.map((agent) => (
+                    <WorkflowAgentRow
+                      key={agent.id}
+                      agent={agent}
+                      active={active}
+                      nowTick={active && agent.state === 'running' ? nowTick : 0}
+                      open={!!agentOpen[agent.id]}
+                      onToggle={toggleAgent}
+                      onOpenProcess={openExecAgent}
+                    />
+                  ))}
+                </div>
+              </Collapsible>
               </div>
             );
           })}
@@ -1829,14 +1590,10 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           {active && !wait && <AgentOrbitRing />}
         </span>
         {/* 标题（第一行独占空间）+ 自适应元数据（有角色/模型时出第二行，无则纯净单行）。
-            `self-start` 仅在「有徽标行」或「有 ⤢ 放大按钮」时生效：
-            ① 有徽标行时本块最高（42.25px > 24px 图标圈），标题从内容盒顶（py-2 = 8px）起排，
-               中心 18px 与 ⤢ 严格同轴；
-            ② 无徽标行但有 ⤢ 时，保持 self-start 使标题行中心 18px 与 ⤢ 同轴（契约 381）；
-            ③ 纯单行且无 ⤢ 放大入口时（如后台等待任务卡 wait 或无放大入口的普通单行卡），
-               必须 `self-center` 在卡片内部纵向居中（中心 20px，与左侧 24px 图标圈同心，
-               上下留白各留 10px 完全对称），严禁挂 self-start 导致文字上偏 2px 破视觉居中。 */}
-        <div className={`min-w-0 flex-1 ${badges.metadataRow || hasZoom ? 'self-start' : 'self-center'}`}>
+            对齐判据收在 taskCardLegacy.taskTitleAlignClass（几何细节见该函数 JSDoc）：
+            有徽标行或 ⤢ 时顶对齐、标题行中心与 ⤢ 同轴（契约 381）；纯单行且无放大入口时
+            卡内居中、与 24px 图标圈同心。 */}
+        <div className={`min-w-0 flex-1 ${taskTitleAlignClass(badges.metadataRow, !!hasZoom)}`}>
           {/* `min-h-5`（20px 最小高）把标题行钉成定高带（与 Workflow 子代理行同款）：⤢ 的命中盒
               `top-0 h-8`（0..32px）+ `pt-1` ⇒ 内容盒 4..32，图标中心 18px 与标题行同心；
               下缘 32px 正好落在徽标行顶缘（8 + 20 + mt-1 4 = 32），故不占徽标行任何空间。
@@ -2302,6 +2059,8 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
           <Ic name="terminalSquare" size={13} />
         </span>
+        {/* 契约 270：单行 truncate 的纵向裁剪已由全局 .truncate 轴向解耦（overflow-x: clip /
+            overflow-y: visible，见 ui-guard U5/U6）物理解除；此处保留紧凑行高且不得同元素混用 overflow-* */}
         <span className="min-w-0 flex-1 truncate font-mono text-[12px] leading-[1.2]" style={{ color: 'var(--ink-soft)' }}>
           {msg.title}
         </span>

@@ -398,12 +398,12 @@ export class WorkspaceMissingError extends Error {
     super(
       reason === 'file'
         ? L(
-            `工作目录路径被文件占用（不是文件夹）：${cwd}。请移除该文件，或重新指定工作区目录后重试。`,
-            `Working directory path is occupied by a file (not a folder): ${cwd}. Remove that file or reassign the workspace folder and retry.`,
+            `工作目录路径被文件占用（不是文件夹）：${cwd}`,
+            `Working directory path is occupied by a file (not a folder): ${cwd}`,
           )
         : L(
-            `工作目录不存在（可能已删除或移动）：${cwd}。请在会话菜单中重新指定工作区目录，或恢复该目录后重试。`,
-            `Working directory does not exist (deleted or moved?): ${cwd}. Reassign the workspace folder from the conversation menu, or restore the folder and retry.`,
+            `工作目录不存在（可能已删除或移动）：${cwd}`,
+            `Working directory does not exist (deleted or moved?): ${cwd}`,
           ),
     );
     this.name = 'WorkspaceMissingError';
@@ -2054,7 +2054,9 @@ export class SessionManager {
   /** 投递在途事件包装：cron/赛马/回退重放等主进程来源的 prompt 没有渲染层
    *  sending 标记 —— 收到消息到真正下发引擎之间隔着引擎启动与视觉转写
    *（数十秒），期间会话状态一片死寂（用户实测「还以为没触发 agent」）。
-   *  进入即置位、任何出口（成功下发/报错/提前 return）清除。 */
+   *  进入即置位、任何出口（成功下发/报错/提前 return）清除。
+   *  ack='dispatch' 只让调用方在 markDispatched 提前返回；完整回合仍由原 continuation
+   *  持有，dispatching 与 abort 台账也仍等它收尾，绝不随提前返回一起结算。 */
   async prompt(
     sessionId: string,
     text: string,
@@ -2065,6 +2067,7 @@ export class SessionManager {
     /** 渲染层组装的完整用户消息字段（选区魔法贴/网页调试卡/赛马结果卡）——主进程据此把
      *  用户消息落库（渲染层不再负责落盘）。 */
     userMsgExtras?: { selections?: ChatSelection[]; webDebugCard?: WebDebugCard; raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult']; displayText?: string },
+    ack?: 'dispatch',
   ): Promise<PromptDeliveryResult> {
     if (this.undoingSessions.has(sessionId)) {
       throw new Error(L('会话正在回退，请稍候再发送', 'Session is being rolled back — please wait'));
@@ -2088,6 +2091,7 @@ export class SessionManager {
     this.trackHistoryVisionSkip(sessionId, historySkip);
     this.dispatchingBegin(sessionId);
     let dispatched = false;
+    let notifyDispatchAck: (() => void) | undefined;
     // 投递阶段账本：中止分支要靠它区分「从未落库」与「已落库未送达」两种子形态
     //（此前两者在日志里完全同形，判别只能靠 changes 台账反推）。
     let persisted = false;
@@ -2106,55 +2110,83 @@ export class SessionManager {
       // 否则 cancel() 会误把下一次 prompt 或正常收尾当成投递期取消吞掉。
       dispatched = true;
       this.untrackPendingDispatchAbort(sessionId, ctrl);
+      notifyDispatchAck?.();
     };
-    let result: PromptDeliveryResult = { delivered: true };
-    try {
-      await this.promptInner(sessionId, text, attachments, effort, userMessageId, origin, ctrl.signal, markDispatched, historySkip.signal, userMsgExtras, dispatchState);
-    } catch (err) {
-      // 投递期被用户中止 = 预期取消：不再把 rejection 抛给渲染层记 error。
-      if (ctrl.signal.aborted && !dispatched) {
-        // 引擎**必然没收到**这条消息（markDispatched 未执行 ⟹ adapter.prompt 未被
-        // 调用）。已落库的要回滚 —— 否则库里留下一条「发了没人理」的提问：气泡
-        // 是真的、undo 也能成功，但回合永远不会开始，且没有任何 turn.ended/错误
-        // 提示。回滚语义与 setGoal 失败回滚同款（见 setGoalInner 的 catch）。
-        let rolledBack = false;
-        if (persisted && userMessageId) {
-          try {
-            rolledBack = this.messageStore.remove(sessionId, userMessageId);
-          } catch (e) {
-            log.warn('session', 'rollback of aborted prompt message failed', { sessionId, userMessageId }, e instanceof Error ? e : undefined);
+    const run = async (): Promise<PromptDeliveryResult> => {
+      let result: PromptDeliveryResult = { delivered: true };
+      try {
+        await this.promptInner(sessionId, text, attachments, effort, userMessageId, origin, ctrl.signal, markDispatched, historySkip.signal, userMsgExtras, dispatchState);
+      } catch (err) {
+        // 投递期被用户中止 = 预期取消：不再把 rejection 抛给渲染层记 error。
+        if (ctrl.signal.aborted && !dispatched) {
+          // 引擎**必然没收到**这条消息（markDispatched 未执行 ⟹ adapter.prompt 未被
+          // 调用）。已落库的要回滚 —— 否则库里留下一条「发了没人理」的提问：气泡
+          // 是真的、undo 也能成功，但回合永远不会开始，且没有任何 turn.ended/错误
+          // 提示。回滚语义与 setGoal 失败回滚同款（见 setGoalInner 的 catch）。
+          let rolledBack = false;
+          if (persisted && userMessageId) {
+            try {
+              rolledBack = this.messageStore.remove(sessionId, userMessageId);
+            } catch (e) {
+              log.warn('session', 'rollback of aborted prompt message failed', { sessionId, userMessageId }, e instanceof Error ? e : undefined);
+            }
           }
+          log.info('session', 'prompt dispatch cancelled before reaching engine', {
+            sessionId,
+            userMessageId,
+            persisted,
+            rolledBack,
+            phase,
+            origin,
+          });
+          // 如实告知渲染层（乐观气泡的唯一收敛信号）：撤气泡 + 内容回填输入框。
+          // 不带 messageId 时（cron/race 等主进程来源，无渲染层乐观气泡）事件仍是
+          // 有效信号，渲染层按 id 找不到即幂等跳过。
+          this.forward(sessionId, {
+            type: 'session.dispatchAborted',
+            ...(userMessageId ? { messageId: userMessageId } : {}),
+            origin,
+            persisted,
+            phase,
+          });
+          // 如实回报调用方（程序化来源据此记账，不再假报成功；IPC 侧忽略返回值，
+          // 渲染层的收敛走上面的 session.dispatchAborted 事件）。
+          result = { delivered: false, reason: 'aborted', persisted, phase };
+        } else {
+          throw err;
         }
-        log.info('session', 'prompt dispatch cancelled before reaching engine', {
-          sessionId,
-          userMessageId,
-          persisted,
-          rolledBack,
-          phase,
-          origin,
-        });
-        // 如实告知渲染层（乐观气泡的唯一收敛信号）：撤气泡 + 内容回填输入框。
-        // 不带 messageId 时（cron/race 等主进程来源，无渲染层乐观气泡）事件仍是
-        // 有效信号，渲染层按 id 找不到即幂等跳过。
-        this.forward(sessionId, {
-          type: 'session.dispatchAborted',
-          ...(userMessageId ? { messageId: userMessageId } : {}),
-          origin,
-          persisted,
-          phase,
-        });
-        // 如实回报调用方（程序化来源据此记账，不再假报成功；IPC 侧忽略返回值，
-        // 渲染层的收敛走上面的 session.dispatchAborted 事件）。
-        result = { delivered: false, reason: 'aborted', persisted, phase };
-      } else {
-        throw err;
+      } finally {
+        this.untrackPendingDispatchAbort(sessionId, ctrl);
+        this.untrackHistoryVisionSkip(sessionId, historySkip);
+        this.dispatchingEnd(sessionId);
       }
-    } finally {
-      this.untrackPendingDispatchAbort(sessionId, ctrl);
-      this.untrackHistoryVisionSkip(sessionId, historySkip);
-      this.dispatchingEnd(sessionId);
-    }
-    return result;
+      return result;
+    };
+    if (ack !== 'dispatch') return run();
+    return new Promise<PromptDeliveryResult>((resolve, reject) => {
+      let settled = false;
+      notifyDispatchAck = () => {
+        if (settled) return;
+        settled = true;
+        resolve({ delivered: true });
+      };
+      void run().then(
+        (result) => {
+          if (settled) return;
+          settled = true;
+          resolve(result);
+        },
+        (err: unknown) => {
+          if (!settled) {
+            settled = true;
+            reject(err);
+            return;
+          }
+          // 提前 ack 已不可翻案；后续错误只留痕，原 continuation 的 finally 已照常清理。
+          log.error('session', 'prompt failed after dispatch acknowledgement', { sessionId, userMessageId, origin }, err);
+        },
+      );
+    });
   }
 
   /** 自动发送门：running/awaiting 拒绝，并记录结构化日志（不落消息正文）。 */
@@ -5251,6 +5283,8 @@ export class SessionManager {
     let result: SteerCancelResult;
     // 在途标记必须先于 adapter 调用：adapter 可能在 Promise 兑现前同步 emit
     // `steer.cancelled`，forward 据此记录「事件已下发」，避免下面重复 forward。
+    // 并发撤回同一 messageId 复用同一 marker（引用计数），否则后一次覆盖前一次
+    // 会让先到者在 finally 后重复 forward，同一撤回出两帧。
     const inFlightKey = this.steerCancelKey(sessionId, messageId);
     const marker = this.steerCancelInFlight.get(inFlightKey) ?? { forwarded: false, refs: 0 };
     marker.refs += 1;
@@ -5379,8 +5413,6 @@ export class SessionManager {
     return true;
   }
 
-    // 并发撤回同一 messageId 复用同一 marker（引用计数），否则后一次覆盖前一次
-    // 会让先到者在 finally 后重复 forward，同一撤回出两帧。
   /** 登记待确认的 steer 回显（实现与超时兜底语义见
    *  session/steerEchoTracker.ts）。 */
   private trackPendingSteerEcho(
@@ -8203,7 +8235,7 @@ export class SessionManager {
       costUsd: 0,
       costPartial: false,
       byModel: [],
-      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0 },
+      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0 },
       race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
     };
     const meta = this.sessions.get(sessionId)?.meta;
@@ -8232,9 +8264,9 @@ export class SessionManager {
       out.race.input += sub.rows.input;
       out.race.output += sub.rows.output;
       out.race.cached += sub.rows.cached;
-      // 角色会话同口径 genMs（其 summarizeMessages.genMs + 台账/回算段）——
-      // 面板速率分母的赛马段，与 token 归并同集合。
       out.race.genMs += sub.genMs;
+      out.race.rateMs = (out.race.rateMs ?? 0) + sub.rateMs;
+      out.race.rateOutput = (out.race.rateOutput ?? 0) + sub.rateOutput;
       out.race.costUsd += sub.cost.costUsd;
       out.race.costPartial = out.race.costPartial || sub.cost.costPartial;
       out.costUsd += sub.cost.costUsd;
@@ -8283,7 +8315,13 @@ export class SessionManager {
    *  回合的检查点残行不双计）；回退台账先于检查点扫描。台账行 token/请求
    *  合计单列返回（out.ledger），渲染层并入面板数字；费用直接并入总额。
    *  rows = 消息文件行 + 台账行的全部 token/请求合计（赛马归并的展示口径）。 */
-  private ownUsageCost(sessionId: string): { cost: SessionUsageCost; rows: { calls: number; input: number; output: number; cached: number }; genMs: number } | null {
+  private ownUsageCost(sessionId: string): {
+    cost: SessionUsageCost;
+    rows: { calls: number; input: number; output: number; cached: number };
+    genMs: number;
+    rateMs: number;
+    rateOutput: number;
+  } | null {
     const meta = this.sessions.get(sessionId)?.meta;
     if (!meta) return null;
     const cnyRate = this.settings.get().cnyRate;
@@ -8291,7 +8329,7 @@ export class SessionManager {
       costUsd: 0,
       costPartial: false,
       byModel: [],
-      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0 },
+      ledger: { calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0 },
       race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
     };
     const rows = { calls: 0, input: 0, output: 0, cached: 0 };
@@ -8347,9 +8385,12 @@ export class SessionManager {
           out.ledger.input += r0.input;
           out.ledger.output += r0.output;
           out.ledger.cached += r0.cached;
-          // 台账行的派生流时长（异步批次/中断回合的 genMs）：与 token 同批同行，
-          // 去重让位口径与 token 完全一致 —— 分子分母天然同集合。
           out.ledger.genMs += r0.genMs ?? 0;
+          const ms = Math.max(0, r0.outputDurationMs ?? 0);
+          if (ms > 0 && r0.output > 0) {
+            out.ledger.rateMs! += ms;
+            out.ledger.rateOutput! += r0.output;
+          }
           // 子会话工具调用次数（dsh 补读行）：同一让位口径，只作面板统计列。
           out.ledger.toolCalls += r0.toolCalls ?? 0;
           rows.calls += r0.calls;
@@ -8369,27 +8410,29 @@ export class SessionManager {
       out.byModel.push({
         model: v.model,
         costUsd: v.costUsd,
-        input: v.input,
-        output: v.output,
-        cached: v.cached,
+        input: v.inputTokens,
+        output: v.outputTokens,
+        cached: v.cachedTokens,
         ...(v.priced ? {} : { unpriced: true }),
         ...(v.costPartial ? { costPartial: true } : {}),
       });
     }
     // 排序：有费用的按费用降序在前，无费率的按 token 量排在后面（两者都保留）。
     out.byModel.sort((a, b) => (b.costUsd - a.costUsd) || (b.input + b.output - (a.input + a.output)));
-    // 本会话自有 genMs（= 消息行同口径 summarizeMessages.genMs + 台账 genMs）：
-    // 赛马归并的角色会话时长从这里取（面板分母的赛马段）；消息取 messageStore
-    // 既有驻留（上方 usageRows 已走同一条读路径，零新增加载）。
-    let summaryGenMs = 0;
+    // 消息取 messageStore 既有驻留（上方 usageRows 已走同一条读路径，零新增加载）。
+    let summary = { genMs: 0, rateMs: 0, rateOutput: 0 };
     try {
-      summaryGenMs = summarizeMessages(
-        this.getMessages(sessionId).filter((m) => !isInheritedTurnEnd(m, meta.createdAt)),
-      ).genMs;
+      summary = summarizeMessages(this.getMessages(sessionId).filter((m) => !isInheritedTurnEnd(m, meta.createdAt)));
     } catch {
-      summaryGenMs = 0;
+      summary = { genMs: 0, rateMs: 0, rateOutput: 0 };
     }
-    return { cost: out, rows, genMs: summaryGenMs + out.ledger.genMs };
+    return {
+      cost: out,
+      rows,
+      genMs: summary.genMs + out.ledger.genMs,
+      rateMs: summary.rateMs + out.ledger.rateMs!,
+      rateOutput: summary.rateOutput + out.ledger.rateOutput!,
+    };
   }
 
   /** 单条回答（turn_end 统计行）费用估算：渲染层传当前消息快照批量计算，
@@ -8950,8 +8993,9 @@ export class SessionManager {
           // 跳过二次差分（否则增量会被当成累计再差一次）。
           ...(m.usageRepaired ? { usageRepaired: true as const } : {}),
           ...(byModel ? { byModel } : {}),
+          outputDurationMs: m.outputDurationMs,
           // 派生模型流生成时长随行带出（= turn_end.subagentDurationMs 原值）：undo/删除
-          // 沉淀台账后面板分母的派生流段不丢，存量回算的 accounted 也由此求和。
+          // 沉淀台账后 LLM 耗时的派生流段不丢，存量回算的 accounted 也由此求和。
           // 纯数据列 —— 不进 merge 键/内容指纹（否则历史副本双计）。
           ...(m.subagentDurationMs !== undefined && m.subagentDurationMs > 0
             ? { genMs: Math.max(0, m.subagentDurationMs) }
@@ -9708,6 +9752,7 @@ export class SessionManager {
     /** 本行内**子会话**工具调用次数（dsh 子代理/workflow 成员补读）。同样只作数据列，
      *  严禁进 merge 键/内容指纹。 */
     toolCalls?: number,
+    outputDurationMs?: number,
   ): UsageRow {
     return {
       ts,
@@ -9728,6 +9773,7 @@ export class SessionManager {
       ...(byModel?.length ? { byModel: byModel.map((s) => ({ ...s })) } : {}),
       ...(genMs !== undefined && genMs > 0 ? { genMs } : {}),
       ...(toolCalls !== undefined && toolCalls > 0 ? { toolCalls } : {}),
+      outputDurationMs,
     };
   }
 
@@ -9848,11 +9894,11 @@ export class SessionManager {
     const usable = u != null && u.approx !== true && (u.inputTokens ?? 0) + (u.outputTokens ?? 0) + (u.cachedInputTokens ?? 0) > 0;
     let row: UsageRow | null = null;
     if (usable && u) {
-      row = this.checkpointRow(inflight.turnId, event.resolvedModel || inflight.model, u.apiCalls || 1, u.inputTokens ?? 0, u.outputTokens ?? 0, u.cachedInputTokens ?? 0, u.contextUsed, Date.now(), inflight.engine, u.byModel, u.durationMs, u.toolCalls);
+      row = this.checkpointRow(inflight.turnId, event.resolvedModel || inflight.model, u.apiCalls || 1, u.inputTokens ?? 0, u.outputTokens ?? 0, u.cachedInputTokens ?? 0, u.contextUsed, Date.now(), inflight.engine, u.byModel, u.durationMs, u.toolCalls, event.outputDurationMs);
     } else {
       const snap = s.adapter?.snapshotInFlightUsage?.();
       if (snap && snap.inputTokens + snap.outputTokens + snap.cachedInputTokens > 0) {
-        row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel, snap.durationMs, snap.toolCalls);
+        row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel, snap.durationMs, snap.toolCalls, event.outputDurationMs);
       }
     }
     // row 为 null = 事件与快照皆无真数据 → 保留既有检查点行（它是最好数据），

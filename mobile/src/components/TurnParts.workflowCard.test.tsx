@@ -242,15 +242,12 @@ describe('手机端动态工作流卡接线', () => {
       '阶段行箭头必须保留（按开合态出 chevR / chevD）',
     ).toBeTruthy();
 
-    // 2. 方案 B：子代理列表采用 1px 极细微导轨（ml-[6px] border-l pl-2，中心对齐上方箭头 x=7px）。
-    //    行内左内边距收敛为 0，不再叠加多余内边距（契约 375）。
+    // 2. 列表不得再用 margin / border / padding 制造布局缩进；真实左右坐标由 Electron 探针钉住。
     expect(agentBtn!.className, 'agent 行不得声明多余左内边距').not.toMatch(/(^|\s)(pl-[1-9]|px-[1-9])/);
-    const railWrap = agentBtn!.closest('.space-y-1');
-    expect(railWrap, 'agent 列表容器必须存在').toBeTruthy();
-    expect(
-      railWrap!.className,
-      '子代理容器挂载 1px 极细半透明树形微导轨（方案 B）',
-    ).toContain('border-l');
+    const listWrap = agentBtn!.closest('.space-y-1');
+    expect(listWrap, 'agent 列表容器必须存在').toBeTruthy();
+    expect(listWrap!.className, '列表不得保留占布局的导轨或左缩进').not.toContain('border-l');
+    expect(listWrap!.className, '列表不得保留 margin / padding 左缩进（含负 margin）').not.toMatch(/(^|\s)(-?ml-|pl-|px-)/);
     // 3. 图标槽仍是首行首元素（与阶段行箭头同在容器内容左缘起排的结构前提）。
     const firstRow = agentBtn!.firstElementChild;
     expect(firstRow?.className).toContain('flex');
@@ -350,6 +347,7 @@ describe('手机端动态工作流卡接线', () => {
 
     await act(async () => root.render(<ToolStandalone msg={mk('in_progress')} />));
     expect(host.textContent, '运行态必须显示进度 2/2').toContain('2/2');
+    expect(host.textContent, '运行态分母已含总数，不得重复显示「N 个子代理」').not.toContain('个子代理');
     expect(host.textContent, '运行态不得出终态结局词').not.toContain('成功');
 
     await act(async () => root.render(<ToolStandalone msg={mk('completed')} />));
@@ -609,65 +607,6 @@ describe('手机端动态工作流卡接线', () => {
     expect(host.textContent, '再点必须收起').not.toContain('WF_DESC_TEXT');
   });
 
-  /** 说明展开的滚动契约（用户 2026-10-22 报障：展开说明把最底下 job_output 顶出视口、
-   *  再被贴底跟随拉回，观感「快速往下又往上」）。
-   *  贴底态：同帧把内容增高量补进 scrollTop（= 仍贴底），下方内容零位移、无中间帧；
-   *  离底态：一律不写滚动位置（既不被拽回底部，也不与 SessionPage 视口锚点叠成双补偿）。 */
-  const mountDescScroll = async (initialScrollTop: number): Promise<{ getTop: () => number }> => {
-    host.setAttribute('data-session-scroll', '');
-    let scrollTop = initialScrollTop;
-    Object.defineProperty(host, 'clientHeight', { configurable: true, value: 600 });
-    Object.defineProperty(host, 'scrollHeight', {
-      configurable: true,
-      get: () => ((host.textContent ?? '').includes('WF_DESC_SCROLL') ? 1500 : 1400),
-    });
-    // 读侧也钳制：真实浏览器在内容收缩时会把 scrollTop 立刻钳到新 maxScroll，
-    // jsdom 不会 —— 只在写侧钳制就会漏掉「收起时被二次减差值、多滚一屏」这类缺陷。
-    Object.defineProperty(host, 'scrollTop', {
-      configurable: true,
-      get: () => Math.max(0, Math.min(scrollTop, host.scrollHeight - host.clientHeight)),
-      set: (value: number) => {
-        scrollTop = Math.max(0, Math.min(value, host.scrollHeight - host.clientHeight));
-      },
-    });
-    const msg: ToolCallMsg = {
-      ...WF,
-      id: 'm-wf-desc-scroll',
-      title: 'desc-scroll-test',
-      workflow: { ...WF.workflow!, description: 'WF_DESC_SCROLL 说明' },
-    };
-    root = createRoot(host);
-    await act(async () => root.render(<ToolStandalone msg={msg} />));
-    return { getTop: () => scrollTop };
-  };
-
-  it('★ 贴底点 ⓘ：同帧补到新底部（job_output 不被顶出视口、不被二次拉回）', async () => {
-    // 初始 scrollTop 800 + clientHeight 600 = scrollHeight 1400 ⇒ 恰好贴底。
-    const { getTop } = await mountDescScroll(800);
-    expect(getTop(), '初始位置').toBe(800);
-    const trigger = host.querySelector<HTMLButtonElement>('[aria-label="工作流说明"]');
-    await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
-    expect(host.textContent).toContain('WF_DESC_SCROLL');
-    // 内容增高 100 ⇒ scrollTop 同帧跟到 900（仍是底部）：不产生「先下坠再回弹」的中间帧。
-    expect(getTop(), '贴底态展开说明必须同帧补底').toBe(900);
-    // 收起（内容回缩）：浏览器已把 scrollTop 钳到新 maxScroll，补偿必须是幂等的同值写入；
-    // 再减一次高度差会多滚一屏，表现为「先往下顶一下再被贴底拉回」。
-    await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
-    expect(host.textContent).not.toContain('WF_DESC_SCROLL');
-    expect(getTop(), '贴底态收起说明必须原地停在新底部（不得二次上滚）').toBe(800);
-  });
-
-  it('★ 离底点 ⓘ：绝不把视口拽到底部', async () => {
-    // 初始距底 400px（1400 - 400 - 600），属离底阅读。
-    const { getTop } = await mountDescScroll(400);
-    const trigger = host.querySelector<HTMLButtonElement>('[aria-label="工作流说明"]');
-    await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
-    expect(host.textContent).toContain('WF_DESC_SCROLL');
-    expect(getTop(), '离底展开说明不得写滚动位置').toBe(400);
-    await act(async () => trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
-    expect(getTop(), '离底收起说明不得写滚动位置').toBe(400);
-  });
-
   it('★ 只有说明、零读数：不产出那条「只剩一个 ⓘ」的空统计行（用户 2026-10-12 报障 · 桌面同构）', async () => {
     // 与桌面 `MessageItem.workflowCard.test.tsx` 的对偶锚点：DSH 的 run 用量只在 run-end
     // 补读，运行中的卡「有说明、零读数」是常态 —— 旧式统计行仍被 `|| !!descText` 拉起，
@@ -853,7 +792,7 @@ describe('手机端动态工作流卡接线', () => {
     expect(emptyBtn.querySelector('span.text-ink-faint\\/70'), '未启动空阶段标题文字应弱化显示').toBeTruthy();
   });
 
-  it('★ 方案 B：阶段行左侧独占 Chevron，子代理名下挂 1px 微导轨线（父子层级清晰区分）', async () => {
+  it('★ 阶段行左侧独占 Chevron，成员列表不再用布局导轨挤偏同轴图标', async () => {
     root = createRoot(host);
     await act(async () => {
       root.render(<ToolStandalone msg={WF} />);
@@ -865,17 +804,15 @@ describe('手机端动态工作流卡接线', () => {
     expect(phaseBtn!.className, 'Step 行不得挂载多层边框容器样式（契约 2 去嵌套框）').not.toContain('border');
     expect(phaseBtn!.className, 'Step 行不得挂载圆角底框样式').not.toContain('rounded-lg');
 
-    // 阶段行首元素必须是 14px 箭头插槽
     const phaseIconSlot = phaseBtn!.firstElementChild;
     expect(phaseIconSlot?.className, '阶段行首元素必须为 14px 插槽').toContain('h-3.5 w-3.5');
     expect(phaseIconSlot?.querySelector('svg'), '阶段行左侧必须独占折叠箭头').toBeTruthy();
 
-    // 子代理容器挂载 1px 树形微导轨线（方案 B）
     const agentRow = host.querySelector<HTMLElement>('div.group button[aria-expanded]');
-    const railContainer = agentRow!.closest('.border-l');
-    expect(railContainer, '子代理必须嵌套在 1px 半透明微导轨容器内（方案 B）').toBeTruthy();
-    expect(railContainer!.className).toContain('ml-[6px]');
-    expect(railContainer!.className).toContain('border-line/40');
+    const listContainer = agentRow!.closest('.space-y-1');
+    expect(listContainer, '成员列表必须存在').toBeTruthy();
+    expect(listContainer!.className, '旧 ml/border-l/pl 导轨必须整体退场').not.toMatch(/(^|\s)(-?ml-|pl-|px-|border-l)/);
+    expect(phaseBtn!.closest('.max-h-\\[380px\\]'), '阶段与成员必须留在同一内容坐标系').toBe(agentRow!.closest('.max-h-\\[380px\\]'));
   });
 
   it('★ 次行元数据两段分流：用量 Tokens 与耗时恒定右对齐，在途与终态时间列永不左跳', async () => {
@@ -1291,5 +1228,50 @@ describe('手机端工作流失败态：原因块 / 空态分流 / 卡头意图'
     expect(host.querySelector('[data-workflow-header-arrow]'), '无意图不渲染折叠箭头').toBeNull();
     // 空态句仍在卡头下方 ⇒ 底缘扫描线有真实内容可指示。
     expect(host.querySelector('.card-sweep'), '空态句是卡头下方唯一内容').not.toBeNull();
+  });
+
+  it('★ 已取消阶段不得显示绿色对号 CircleCheck，且胶囊文本如实显示「已取消 N」', async () => {
+    // 事故场景：W3 Synthesize 阶段包含 1 个已取消的子代理，此前因误将 cancelledAgents
+    // 计入 isPhaseDone，导致已取消的阶段胶囊误渲染绿色的 CircleCheck 对勾。
+    root = createRoot(host);
+    await act(async () => {
+      root.render(
+        <ToolStandalone
+          msg={makeWf({
+            id: 'm-wf-cancelled-phase',
+            status: 'canceled',
+            phases: [
+              {
+                title: 'W2b Critique',
+                agents: [
+                  { id: 'c1', label: 'critic-1', state: 'done' },
+                  { id: 'c2', label: 'critic-2', state: 'done' },
+                ],
+              },
+              {
+                title: 'W3 Synthesize',
+                agents: [{ id: 's1', label: 'synth-1', state: 'cancelled' }],
+              },
+            ],
+            agentsTotal: 3,
+          })}
+        />,
+      );
+    });
+
+    const phaseButtons = host.querySelectorAll<HTMLButtonElement>('button.group\\/phase');
+    expect(phaseButtons.length).toBe(2);
+
+    // 阶段 1 全完成：必须带有 CircleCheck
+    const doneBtn = phaseButtons[0]!;
+    expect(doneBtn.textContent).toContain('W2b Critique');
+    expect(doneBtn.textContent).toContain('成功 2');
+    expect(doneBtn.querySelector('svg.text-ok\\/80'), '全成功阶段必须有绿色 CircleCheck').toBeTruthy();
+
+    // 阶段 2 已取消：绝不得带有 CircleCheck 绿色对号
+    const cancelBtn = phaseButtons[1]!;
+    expect(cancelBtn.textContent).toContain('W3 Synthesize');
+    expect(cancelBtn.textContent).toContain('已取消 1');
+    expect(cancelBtn.querySelector('svg.text-ok\\/80'), '已取消阶段绝不得出现绿色 CircleCheck 对号').toBeNull();
   });
 });

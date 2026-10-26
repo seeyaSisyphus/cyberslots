@@ -1153,7 +1153,18 @@ export interface SessionRuntimeView {
    *  pending：`available` 是**启动期暂定兜底**（引擎握手未完成、目录尚未回推，
    *  主进程只能拿 meta.modelId 顶一条）—— 手机端不持引擎目录，缺此标记时
    *  启动期会把兜底列表当真、显示成「该引擎只有一个模型」。缺省 = 权威列表。 */
-  models: { current: string; available: string[]; labels?: Record<string, string>; pending?: boolean };
+  models: {
+    current: string;
+    available: string[];
+    labels?: Record<string, string>;
+    /** providers：`模型 id → 引擎权威 provider`（当前仅 kimi 投影 KAP 目录的
+     *  `provider`）。kimi 的模型 id 是 config.toml 的用户别名键（`GLM 5.3` 这类
+     *  可无 `/` 前缀），手机端按 id 前缀分组会把同一 provider 拆成「无组头的中间
+     *  块」；有本表时分组以它为准，缺条目才回落 slug 前缀。值域 = 当前可见集合
+     *  （控帧体积）。缺省 = 引擎未提供（其余引擎 slug 自带 provider 前缀，无需投影）。 */
+    providers?: Record<string, string>;
+    pending?: boolean;
+  };
   /** 引擎后台任务计数（bgAlive/bgPending）：手机端「后台运行中」徽标与输入占位
    *  的数据源，与桌面 chatStore.bgPending 同源投影。缺省 = 无后台任务。 */
   bg?: { alive: number; pending: number };
@@ -1429,6 +1440,13 @@ export interface RemoteQueuedItem {
   goal?: boolean;
 }
 
+export interface RemoteSteerQueuedResult {
+  ok: true;
+  steered?: boolean;
+  /** 渲染层回执超窗，原操作仍未决；迟到回执不翻案，客户端以队列快照对账。 */
+  pending?: boolean;
+}
+
 /** 队列项被派发消费的外发通知（remote:queue-consumed → session.queueConsumed 推送）：
  *  只有 dispatchNextQueued 消费（回合结束自动派发）才发，与「手动删除/编辑出队」精确
  *  区分——手机端据此把消失的队列行桥接成消息流 pending 气泡，消除「队列行已消失、
@@ -1601,6 +1619,8 @@ export interface RemoteCronTask {
   stopOnError?: boolean;
   /** 派发前把每个目标切到该引擎（lazy fork + 绑定自动迁移）；缺省 = 跟随各对话。 */
   switchEngine?: EngineId;
+  /** dsh agent preset（仅 dsh 消费）。 */
+  agentPreset?: string;
   /** 自动换引擎时的上下文交接策略（桌面 CronTask.handover 同构）：auto（缺省）=
    *  全量装得下则全量、装不下走「正文全留」（keep-prose）并留账；full-or-fail = 装不下即
    *  item 失败。**历史值 `{recent:N}` 已于 2026-09-27 删除**（归一化为 auto）。 */

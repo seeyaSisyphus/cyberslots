@@ -13,7 +13,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, EngineEventEnvelope } from '@shared/types';
-import { REMOTE_QUEUE_ACK_TIMEOUT_MS, RemoteQueueAckTracker, type RemoteQueueEvent } from './remoteQueueAckTracker';
+import { REMOTE_QUEUE_ACK_TIMEOUT_MS, RemoteQueueAckTimeoutError, RemoteQueueAckTracker, type RemoteQueueEvent } from './remoteQueueAckTracker';
 
 function envelope(sessionId: string, event: EngineEvent): EngineEventEnvelope {
   return { sessionId, event, ts: 0 };
@@ -156,12 +156,15 @@ describe('RemoteQueueAckTracker', () => {
     expect(REMOTE_QUEUE_ACK_TIMEOUT_MS).toBe(5_000);
     const tracker = new RemoteQueueAckTracker({ isTargetUsable: () => true, send: vi.fn(), newId: () => 'op-1' });
     const p = tracker.forward('s1', { type: 'remote.move', id: 'q1', to: 0 });
-    const assertion = expect(p).rejects.toThrow('renderer ack timeout');
+    const assertions = [
+      expect(p).rejects.toBeInstanceOf(RemoteQueueAckTimeoutError),
+      expect(p).rejects.toThrow('renderer ack timeout'),
+    ];
 
     await vi.advanceTimersByTimeAsync(REMOTE_QUEUE_ACK_TIMEOUT_MS - 1);
     expect(vi.getTimerCount()).toBe(1);
     await vi.advanceTimersByTimeAsync(1);
-    await assertion;
+    await Promise.all(assertions);
     expect(vi.getTimerCount()).toBe(0);
     // 超时后迟到的 ack 是 no-op（不会二次 settle）。
     expect(() => tracker.ack('op-1', true)).not.toThrow();

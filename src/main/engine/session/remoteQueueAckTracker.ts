@@ -19,8 +19,15 @@ export interface RemoteQueueAckHost {
   ackTimeoutMs?: number;
 }
 
-/** 渲染层回执超时：超过即视为未应用（RPC 转错误，手机端走本机兜底/对账）。 */
+/** 渲染层回执超时：普通队列操作按未应用失败；remote.steer 由 RPC 分流为未决。 */
 export const REMOTE_QUEUE_ACK_TIMEOUT_MS = 5_000;
+
+export class RemoteQueueAckTimeoutError extends Error {
+  constructor() {
+    super('renderer ack timeout');
+    this.name = 'RemoteQueueAckTimeoutError';
+  }
+}
 
 export class RemoteQueueAckTracker {
   /** 远程队列操作（enqueue/remove/move/steer）的渲染层回执台账：opId → 待命
@@ -46,8 +53,8 @@ export class RemoteQueueAckTracker {
     pending.settle(ok);
   }
 
-  /** 转发远程队列指令并等待渲染层应用回执；渲染帧不可用/超时/应用失败均
-   *  reject，由 RPC 层转成错误码让手机端走本机兜底/对账（绝不假成功）。 */
+  /** 转发远程队列指令并等待渲染层应用回执；渲染帧不可用/应用失败均 reject。
+   *  超时用具名错误：普通操作由 RPC 转错误，remote.steer 分流为 pending 并对账。 */
   forward(sessionId: string, event: RemoteQueueEvent): Promise<boolean> {
     return new Promise<boolean>((resolve, reject) => {
       if (!this.host.isTargetUsable()) {
@@ -57,7 +64,7 @@ export class RemoteQueueAckTracker {
       const opId = this.newId();
       const timer = setTimeout(() => {
         this.ops.delete(opId);
-        reject(new Error('renderer ack timeout'));
+        reject(new RemoteQueueAckTimeoutError());
       }, this.ackTimeoutMs);
       this.ops.set(opId, {
         timer,

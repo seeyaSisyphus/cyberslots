@@ -139,4 +139,18 @@ describe('UsageLedger', () => {
     expect(usageRowFpVariants(fpA)).toEqual(usageRowFpVariants(fpB));
     expect(usageRowFpVariants(fpC)).toEqual(usageRowFpVariants(fpD));
   });
+
+  it('outputDurationMs 独立落盘且保留 0；merge 键与内容指纹不随它变化', async () => {
+    const { ledger, file } = makeLedger();
+    await ledger.append('s1', 'omp', [row({ turnId: 1, output: 50, outputDurationMs: 4_500 })], { merge: true });
+    expect(readEntries(file)[0]!.rows[0]!.outputDurationMs).toBe(4_500);
+    await ledger.append('s1', 'omp', [row({ turnId: 1, ts: 2_000, output: 50, outputDurationMs: 0 })], { merge: true });
+    const rows = ledger.entries().find((e) => e.sessionId === 's1')!.rows;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.outputDurationMs).toBe(0);
+    const base = { ts: 5_000, model: 'deepseek-chat', calls: 1, input: 10, output: 50, cached: 0 };
+    const fpA: UsageRow = { ...base, outputDurationMs: 1 };
+    const fpB: UsageRow = { ...base, outputDurationMs: 9_999 };
+    expect(usageRowFpVariants(fpA)).toEqual(usageRowFpVariants(fpB));
+  });
 });

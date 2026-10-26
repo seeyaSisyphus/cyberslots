@@ -18,6 +18,7 @@ import { assert, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { EngineAdapter, InFlightUsageSnapshot } from './EngineAdapter';
 import type { EngineEvent, EngineId, SessionMeta, UnifiedMessage, UsageInfo, UsageStatsQuery } from '@shared/types';
 import { estimateRowCost, estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
+import { mergeSessionUsageTotals, summarizeMessages } from '@shared/usageSummary';
 import { serializeHistory } from './historySeed';
 import { SessionManager } from './SessionManager';
 
@@ -40,7 +41,15 @@ beforeEach(() => {
  *  （workspaces 空表：构造期的 sweepWorktreeWorkspaceEntities 会读它。） */
 function makeSM(): SessionManager {
   const sm = new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
+    {
+      get: () => ({
+        cnyRate: 7.2,
+        workspaces: [],
+        errorRetry: { enabled: false },
+        notifications: {},
+        vision: { enabled: false, targets: [], deadlineMs: 90_000, timeoutMs: 45_000 },
+      }),
+    } as never,
     {} as never,
     {} as never,
     {} as never,
@@ -150,11 +159,11 @@ describe('SessionManager 在途兜底记账', () => {
     holder.value = null; // 终账时刻快照槽已清（模拟收尾前最后一次取样即兜底源）
     track(sm, 's1', { type: 'turn.started', turnId: 3 });
     holder.value = { inputTokens: 55, outputTokens: 66, cachedInputTokens: 0, apiCalls: 2 };
-    track(sm, 's1', { type: 'turn.ended', turnId: 3, stopReason: 'error' });
+    track(sm, 's1', { type: 'turn.ended', turnId: 3, stopReason: 'error', outputDurationMs: 12_345 });
     await flushLedger(sm);
     const rows = checkpointRows(sm, 's1');
     expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({ turnId: 3, input: 55, output: 66, calls: 2 });
+    expect(rows[0]).toMatchObject({ turnId: 3, input: 55, output: 66, calls: 2, outputDurationMs: 12_345 });
   });
 
   it('★ claude 台账行带 usageRepaired 标（写路径闭合，P0 同病）', async () => {
@@ -422,7 +431,7 @@ describe('SessionManager 在途兜底记账', () => {
     // 明细行名忠实于引擎上报（`gateway/` 供应商前缀保留）—— 归一裸名只用于查费率。
     expect(cost.byModel.find((m) => m.model === 'gateway/deepseek-v4-pro')?.costUsd).toBeCloseTo(cpCost, 12);
     // ledger 合计只含台账行（检查点 4 次 + 回退 2 次），不含消息文件行与残行。
-    expect(cost.ledger).toEqual({ calls: 6, input: 1500, output: 440, cached: 850, genMs: 0, toolCalls: 0 });
+    expect(cost.ledger).toEqual({ calls: 6, input: 1500, output: 440, cached: 850, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0 });
     expect(cost.costPartial).toBe(false);
   });
 
@@ -1089,7 +1098,7 @@ describe('fork/换引擎继承行不计入统计（用户裁决 2026-09-24）', 
     const sumIn = (c: { byModel: Array<{ input: number }> }): number => c.byModel.reduce((a, m) => a + m.input, 0);
     const cost = sm.sessionUsageCost('child');
     expect(sumIn(cost)).toBe(300_388); // 只算子会话自己的回合
-    expect(cost.ledger).toEqual({ calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0 });
+    expect(cost.ledger).toEqual({ calls: 0, input: 0, output: 0, cached: 0, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0 });
     // 父会话不受影响：仍是它自己的两个回合
     const parent = sm.sessionUsageCost('parent');
     expect(sumIn(parent)).toBe(11_000_000);
@@ -1435,7 +1444,7 @@ describe('SessionManager 未入账后台用量冲账', () => {
     // 消费点①：全局统计聚合。
     expect(statsOf(sm).totals.inputTokens).toBe(204_951);
     // 消费点②：会话费用条（台账行并入 ledger 合计）。
-    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 2, input: 204_951, output: 28, cached: 1000, genMs: 0, toolCalls: 0 });
+    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 2, input: 204_951, output: 28, cached: 1000, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0 });
   });
 
   it('★ 幂等与不覆盖：取出即空（第二次不建行）；两次真冲账各成一行（ts 单调）', async () => {
@@ -1602,7 +1611,7 @@ describe('SessionManager 未入账后台用量冲账', () => {
     await flushLedger(sm);
     expect(checkpointRows(sm, 's1')).toHaveLength(1);
     // 消费点①：会话费用条 —— 台账行照常并入（没被当幻影剔掉）。
-    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 4, input: 300, output: 100, cached: 50, genMs: 0, toolCalls: 0 });
+    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 4, input: 300, output: 100, cached: 50, genMs: 0, toolCalls: 0, rateMs: 0, rateOutput: 0 });
     // 消费点②：全局统计聚合 —— 权威行 + 冲账行**各自计一次**（它们是两笔真实消耗：
     // 一个来自父会话的回合，一个来自后台子代理；五元组相同纯属本用例刻意构造）。
     expect(statsOf(sm).totals.inputTokens).toBe(600);
@@ -1622,7 +1631,7 @@ describe('SessionManager 未入账后台用量冲账', () => {
 });
 
 describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-10-16）', () => {
-  it('lossy 终账：turn.ended.usage.durationMs 随 token 同批落台账，并计入 ledger.genMs 聚合', async () => {
+  it('lossy 终账：outputDurationMs 独立落台账，rate 不认 genMs', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'omp', stubAdapter({ value: null }));
     track(sm, 's1', { type: 'turn.started', turnId: 5 });
@@ -1630,15 +1639,15 @@ describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-1
       type: 'turn.ended',
       turnId: 5,
       stopReason: 'error',
+      outputDurationMs: 4_500,
       usage: { inputTokens: 100, outputTokens: 50, apiCalls: 2, durationMs: 45_000 },
     });
     await flushLedger(sm);
-    // 时长与 token 同批次、同入口：哪批 token 进哪个回合，其时长就进哪个回合。
-    expect(checkpointRows(sm, 's1')[0]!.genMs).toBe(45_000);
-    expect(sm.sessionUsageCost('s1').ledger.genMs).toBe(45_000);
+    expect(checkpointRows(sm, 's1')[0]).toMatchObject({ genMs: 45_000, outputDurationMs: 4_500 });
+    expect(sm.sessionUsageCost('s1').ledger).toMatchObject({ genMs: 45_000, rateMs: 4_500, rateOutput: 50 });
   });
 
-  it('快照兜底：snapshotInFlightUsage.durationMs 落台账（无 usage 事件的回合）', async () => {
+  it('快照只有生成/墙钟时长时保留 genMs，但速率样本显式为 0', async () => {
     const sm = makeSM();
     const holder = {
       value: { inputTokens: 70, outputTokens: 80, cachedInputTokens: 0, apiCalls: 2, durationMs: 8_000 } as InFlightUsageSnapshot,
@@ -1648,10 +1657,10 @@ describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-1
     track(sm, 's1', { type: 'turn.ended', turnId: 6, stopReason: 'error' });
     await flushLedger(sm);
     expect(checkpointRows(sm, 's1')[0]!.genMs).toBe(8_000);
-    expect(sm.sessionUsageCost('s1').ledger.genMs).toBe(8_000);
+    expect(sm.sessionUsageCost('s1').ledger).toMatchObject({ genMs: 8_000, rateMs: 0, rateOutput: 0 });
   });
 
-  it('后台冲账：携带池 durationMs 落成无 turnId 台账行并聚合（异步批次的唯一通道）', async () => {
+  it('后台冲账：携带池 durationMs 只进 LLM 耗时，不拼出纯输出速率', async () => {
     const sm = makeSM();
     let pending: UsageInfo | undefined = { inputTokens: 100, outputTokens: 50, apiCalls: 1, durationMs: 12_000 };
     const adapter = {
@@ -1668,7 +1677,31 @@ describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-1
     const rows = checkpointRows(sm, 's1');
     expect(rows).toHaveLength(1);
     expect(rows[0]!.genMs).toBe(12_000);
-    expect(sm.sessionUsageCost('s1').ledger.genMs).toBe(12_000);
+    expect(sm.sessionUsageCost('s1').ledger).toMatchObject({ genMs: 12_000, rateMs: 0, rateOutput: 0 });
+  });
+
+  it('新台账快照：output-only 行 + duration-only 行也不得按聚合 genMs 回退冒算', async () => {
+    const sm = makeSM();
+    const pending: UsageInfo[] = [
+      { inputTokens: 100, outputTokens: 50, apiCalls: 1 },
+      { inputTokens: 0, outputTokens: 0, apiCalls: 0, durationMs: 12_000 },
+    ];
+    const adapter = {
+      takeBackgroundUsage: () => pending.shift(),
+      dispose: async () => {},
+    } as unknown as EngineAdapter;
+    injectSession(sm, 's1', 'dsh', adapter);
+    const flush = (sm as unknown as { flushBackgroundUsage: (s: string) => void });
+    flush.flushBackgroundUsage('s1');
+    flush.flushBackgroundUsage('s1');
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's1')).toHaveLength(2);
+    const ledger = sm.sessionUsageCost('s1').ledger;
+    expect(ledger).toMatchObject({ output: 50, genMs: 12_000, rateMs: 0, rateOutput: 0 });
+    const totals = mergeSessionUsageTotals(summarizeMessages([]), { ledger });
+    expect(totals.output).toBe(50);
+    expect(totals.genMs).toBe(12_000);
+    expect(totals.tokensPerSec).toBe(50 / 12);
   });
 
   it('赛马归并：角色会话 genMs（父级 llmMs + 派生流时长）并入宿主 race.genMs', () => {
@@ -1702,13 +1735,14 @@ describe('genMs（派生流生成时长）入账链（契约 412 扩面，2026-1
           modelId: 'deepseek-chat',
           apiDurationMs: 4_000,
           subagentDurationMs: 7_000,
+          outputDurationMs: 0,
         },
       ]),
       'utf8',
     );
     const cost = sm.sessionUsageCost('host');
-    // 赛马段分母 = 角色会话同口径 genMs（4000 + 7000）；与 token 归并同集合。
     expect(cost.race.genMs).toBe(11_000);
+    expect(cost.race).toMatchObject({ rateMs: 11_000, rateOutput: 200 });
     // 宿主自身无时长字段：台账段与赛马段之外的存量不受影响（零影响口径）。
     expect(cost.ledger.genMs).toBe(0);
     expect(cost.backfillGenMs).toBeUndefined();
@@ -1825,5 +1859,70 @@ describe('SessionManager 引擎正名迁移（omp-rpc → omp）', () => {
     await (sm as unknown as { metaWriteChain: Promise<void> }).metaWriteChain;
     const onDisk = JSON.parse(readFileSync(join(state.dir, 'sessions.json'), 'utf8')) as SessionMeta[];
     expect(onDisk.find((m) => m.id === 'acp-caps')!.capabilities).toBeUndefined();
+  });
+});
+
+describe('SessionManager.prompt · dispatch ack continuation', () => {
+  function adapterWithPrompt(prompt: () => Promise<void>): EngineAdapter {
+    return {
+      prompt: vi.fn(prompt),
+      snapshotInFlightUsage: () => null,
+      dispose: vi.fn(async () => undefined),
+    } as unknown as EngineAdapter;
+  }
+
+  it('默认仍等完整回合，函数 arity 不变', async () => {
+    const sm = makeSM();
+    let finish!: () => void;
+    const adapter = adapterWithPrompt(() => new Promise<void>((resolve) => {
+      finish = resolve;
+    }));
+    injectSession(sm, 's1', 'codex', adapter);
+    const pending = sm.prompt('s1', '默认等待', undefined, undefined, 'default-1', 'user');
+    let settled = false;
+    void pending.then(() => {
+      settled = true;
+    });
+
+    await vi.waitFor(() => expect(adapter.prompt).toHaveBeenCalledTimes(1));
+    expect(sm.prompt.length).toBe(5);
+    expect(settled).toBe(false);
+    expect(sm.isDispatching('s1')).toBe(true);
+
+    finish();
+    await expect(pending).resolves.toMatchObject({ delivered: true });
+    expect(sm.isDispatching('s1')).toBe(false);
+    await sm.disposeAll();
+  });
+
+  it('dispatch 提前返回后，回合失败仍完成清理且不产生未处理 rejection', async () => {
+    const sm = makeSM();
+    let failTurn!: (err: Error) => void;
+    const adapter = adapterWithPrompt(() => new Promise<void>((_resolve, reject) => {
+      failTurn = reject;
+    }));
+    injectSession(sm, 's1', 'codex', adapter);
+
+    const result = await sm.prompt('s1', '提前回执', undefined, undefined, 'dispatch-1', 'user', undefined, 'dispatch');
+    expect(result).toEqual({ delivered: true });
+    expect(adapter.prompt).toHaveBeenCalledTimes(1);
+    expect(sm.isDispatching('s1')).toBe(true);
+
+    failTurn(new Error('turn failed after dispatch'));
+    await vi.waitFor(() => expect(sm.isDispatching('s1')).toBe(false));
+    expect(adapter.prompt).toHaveBeenCalledTimes(1);
+    await sm.disposeAll();
+  });
+
+  it('dispatch 前失败照常 reject，adapter 未被调用且 dispatching 不提前结束伪装', async () => {
+    const sm = makeSM();
+    const adapter = adapterWithPrompt(async () => undefined);
+    injectSession(sm, 's1', 'codex', adapter);
+    (sm as unknown as { ensureRuntime: () => Promise<void> }).ensureRuntime = () => Promise.reject(new Error('runtime start failed'));
+
+    await expect(sm.prompt('s1', '启动失败', undefined, undefined, 'pre-dispatch-1', 'user', undefined, 'dispatch')).rejects.toThrow('runtime start failed');
+    expect(adapter.prompt).not.toHaveBeenCalled();
+    expect(sm.isDispatching('s1')).toBe(false);
+    await sm.disposeAll();
   });
 });

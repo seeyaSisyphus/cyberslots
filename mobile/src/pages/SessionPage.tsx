@@ -10,8 +10,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, FileText, Flame, GitBranch, GitFork, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, MonitorSmartphone, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
+import { useQueueDrag } from '../hooks/useQueueDrag';
 import { useVoiceInput } from '../hooks/useVoiceInput';
-import type { ForkChatResult, RemoteEngineSettingsCatalog, RemoteEngineSwitchHandover, RemoteEngineSwitchPlan, RemoteMessage, RemoteQueuedItem, RemoteSelectionRef, RemoteSessionChangeEntry, RemoteTowerInboxView, RemoteTowerSnapshot, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
+import type { ForkChatResult, RemoteEngineSettingsCatalog, RemoteEngineSwitchHandover, RemoteEngineSwitchPlan, RemoteMessage, RemoteQueuedItem, RemoteSelectionRef, RemoteSessionChangeEntry, RemoteSteerQueuedResult, RemoteTowerInboxView, RemoteTowerSnapshot, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { PROBE_ALIVE_TIMEOUT_MS, RpcError } from '../rpc/client';
 import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, fetchOlderRange, learnPageBytes, loadRuntime, loadTailWindow, refreshAllOnNavigate, scheduleAutoRefreshAll, useRemoteStore, workspaceFileRefs, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
 import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
@@ -972,9 +973,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [queueExpanded, setQueueExpanded] = useState(true);
   /** 正在请求引导的队列项（行内 spinner/禁用操作，桌面 QueuePanel 同口径）。 */
   const [steeringId, setSteeringId] = useState<string | null>(null);
-  /** steer 桥接排除表：steer 撞空闲降级直发（4005）时 doSend 已自建乐观气泡，
   /** 正在撤回的队列项（撤回 RPC 往返期间按钮显示 spinner）。 */
   const [cancellingId, setCancellingId] = useState<string | null>(null);
+  /** steer 桥接排除表：steer 撞空闲降级直发（4005）时 doSend 已自建乐观气泡，
    *  队列移除观察者不得再为该 id 补桥接气泡（防双泡）。id 一次性使用，无需清理。 */
   const steerBridgeSkipRef = useRef<Set<string>>(new Set());
   // ── 队列框进/离场状态机（同桌面 QueuePanel 动效口径）──
@@ -1326,11 +1327,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       ? dshPresetLabel(dshPresets.find((p) => p.id === session.agentPreset) ?? { id: session.agentPreset }, locale)
       : '';
   const runtime = runtimeBySession[sessionId];
+  /** 「引导中可撤回」能力位：桌面 claude/opencode/dsh 为 true；旧快照缺省 = false。 */
+  const steerCancelCapable = runtime?.capabilities?.steerCancel === true;
   const isPlan = !!(runtime?.modes?.planMode ?? session?.planMode);
 
   const handleArchivedRestore = async (): Promise<void> => {
-  /** 「引导中可撤回」能力位：桌面 claude/opencode/dsh 为 true；旧快照缺省 = false。 */
-  const steerCancelCapable = runtime?.capabilities?.steerCancel === true;
     if (archivedBusy) return;
     setArchivedBusy(true);
     const ok = await restoreArchivedSession(sessionId);
@@ -1369,16 +1370,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 缺这道门时手机端会渲染一个永远无效的开关（点了走完 60s 往返只弹「不支持」toast）。
   const planCapable = session ? planModeSupported(session.engine as EngineId, session.agentPreset) : false;
   useEffect(() => setGoalMode(false), [sessionId]);
-  useEffect(() => {
-    if (!goalMode) setShowGoalTip(false);
-  }, [goalMode]);
-
-  // ── Goal 状态横条（桌面 GoalBar 同构）：引擎真实 goal 状态经 session.runtime
   // 撤回在途状态是组件态：切会话必须复位，否则新会话的 X 会被上一会话的
   // cancellingId 单槽守卫静默吞掉。
   useEffect(() => {
     setCancellingId(null);
   }, [sessionId]);
+  useEffect(() => {
+    if (!goalMode) setShowGoalTip(false);
+  }, [goalMode]);
+
+  // ── Goal 状态横条（桌面 GoalBar 同构）：引擎真实 goal 状态经 session.runtime
   //  投影（goal.update 事件喂值），与 Plan 互斥——plan 激活时隐藏（codex 同款）。
   const activeGoal = runtime?.goal ?? null;
   const showGoalPill = !!activeGoal && !isPlan;
@@ -2985,6 +2986,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     let lastX: number | null = null;
     let lastY: number | null = null;
     let touchDyAccum = 0;
+    /** 本手势是否越过点按容差（相对起点 8px）：越过即为拖动，结束后走惯性宽限。 */
+    let movedBeyondTap = false;
     const finishTouch = (e: TouchEvent): void => {
       const el = listRef.current;
       const wasActive = touchActiveRef.current;
@@ -3000,11 +3003,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       // 即使 touchmove 被原生滚动/touchcancel 吞掉，也依据手势起点/终点的
       // 坐标差与 scrollTop 净变化补判方向（后者只在触摸期间抑制了自动钉底
       // 时可信，因此上面的 RO/layoutEffect 都已禁止触摸中写 scrollTop）。
+      let tapped = false;
       if (start) {
         const t = e.changedTouches[0] ?? e.touches[0];
         if (t) {
           const dy = t.clientY - start.y;
-          const dominant = Math.abs(dy) > Math.abs(t.clientX - start.x);
+          const dx = t.clientX - start.x;
+          const dominant = Math.abs(dy) > Math.abs(dx);
+          tapped = e.type === 'touchend' && !movedBeyondTap && Math.abs(dx) <= 8 && Math.abs(dy) <= 8;
           if (dy > 8 && dominant) {
             applyUpwardInterrupt();
           } else if (dy < -8 && dominant) {
@@ -3026,6 +3032,19 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       }
       start = null;
       upwardGestureRef.current = false; // 手势结束；粘性打断保留（惯性/后续钉底仍尊重）
+      // 点按（tap）不是滚动手势：零位移就没有惯性，下面的 80ms 宽限只服务拖动 / 甩动。
+      // 点按后紧跟的 click 常就地展开卡片（子代理 / 工具卡 / Thinking / Workflow ……）：
+      // 宽限期内 touchActive 仍为 true，RO 钉底被整段拒写 —— 展开过渡的头 80ms 把底部
+      // 内容顶出视口、定时器到点再一把拉回，就是「先下坠再上浮」的闪动（契约 467）。
+      // 故点按同步释放触摸态并补齐按压期的流式漂移，随后 click 引起的任何高度变化都由
+      // RO 在同一帧钉底：滚动容器是唯一写入方，卡片不写滚动位置。
+      if (tapped && el && startedAt != null && Math.abs(el.scrollTop - startedAt) <= 1) {
+        touchActiveRef.current = false;
+        if (stickToBottomRef.current && !userInterruptRef.current && startedNearBottom) {
+          el.scrollTop = el.scrollHeight;
+        }
+        return;
+      }
       // iOS/Android 可能先派 touchend、后落 final scrollTop/momentum。这里先保持
       // touchActive=true 一小段时间，继续禁止 RO/layoutEffect 钉底；等原生滚动
       // 走一拍后再补判 scrollTop 净变化。无向上打断且起点本来贴底才补钉底。
@@ -3064,6 +3083,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         lastX = t.clientX;
         lastY = t.clientY;
         touchDyAccum = 0;
+        movedBeyondTap = false;
         touchEpochRef.current += 1;
         touchActiveRef.current = false;
         touchStartTopRef.current = null;
@@ -3075,6 +3095,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         lastX = null;
         lastY = null;
         touchDyAccum = 0;
+        movedBeyondTap = false;
         touchEpochRef.current += 1;
         touchActiveRef.current = false;
         touchStartTopRef.current = null;
@@ -3085,6 +3106,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       lastX = t.clientX;
       lastY = t.clientY;
       touchDyAccum = 0;
+      movedBeyondTap = false;
       touchEpochRef.current += 1;
       touchActiveRef.current = true;
       touchStartTopRef.current = el.scrollTop;
@@ -3100,6 +3122,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       if (jumpLockRef.current.active) cancelJumpRef.current('user-intent');
       const t = e.touches[0];
       if (!t) return;
+      if (start && (Math.abs(t.clientX - start.x) > 8 || Math.abs(t.clientY - start.y) > 8)) movedBeyondTap = true;
       const frameDx = t.clientX - lastX;
       const frameDy = t.clientY - lastY;
       lastX = t.clientX;
@@ -4801,8 +4824,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     setQueuedSteering(sessionId, q.id, true, false);
     try {
       if (q.synced) {
-        await client.call('session.steerQueued', { sessionId, id: q.id, text: q.text, synced: true }, 120_000);
+        const r = await client.call<RemoteSteerQueuedResult>('session.steerQueued', { sessionId, id: q.id, text: q.text, synced: true }, 120_000);
+        if (r?.pending) {
+          // 超窗不是拒绝：保留 steering + steerAcked=false，等权威快照收敛。
+          showToast('已请求引导');
+          void refreshQueuedSnapshot();
+          return;
+        }
+        // steering/steerAcked 只认桌面快照；空闲 sent 会随快照消失，不在本地冒设受理态。
         showToast('已请求引导');
+        void refreshQueuedSnapshot();
         return;
       }
       if (connState !== 'ready') {
@@ -4815,10 +4846,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       }
       const attachments = mergeAttachmentPayload(q.imageDatas, q.documentDatas);
       const fileRefs = workspaceFileRefs(q.fileAttachments);
-        // 桌面转发链路在返回前已 await 真正的 sessionSteer（含引擎受理），
-        // 此处可安全标为已受理；后续桌面快照会继续对账。
-        setQueuedSteering(sessionId, q.id, true, true);
-      const r = await client.call<{ ok: true; steered?: boolean }>(
+      const r = await client.call<RemoteSteerQueuedResult>(
         'session.steerQueued',
         { sessionId, id: q.id, text: q.text, ...(attachments ? { attachments } : {}), ...(fileRefs?.length ? { fileAttachments: fileRefs } : {}) },
         120_000,
@@ -4841,8 +4869,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         }
       }
     } catch (err) {
-      setQueuedSteering(sessionId, q.id, false);
-      if (err instanceof RpcError && err.code === 4005) {
+      const rpcPending = q.synced && err instanceof RpcError && err.code === -32000 && err.message === 'timeout';
+      if (!rpcPending) setQueuedSteering(sessionId, q.id, false);
+      if (rpcPending) {
+        // RPC 自己超窗同样无法判定成败：不按失败清态，先用快照对账。
+        showToast('已请求引导');
+        void refreshQueuedSnapshot();
+      } else if (err instanceof RpcError && err.code === 4005) {
         // 本机项 steer 时桌面刚好空闲：与桌面 steerQueued 同语义，直接发送。
         // doSend 自建乐观气泡 → 入桥接排除表，防移除观察者补出双泡。
         steerBridgeSkipRef.current.add(q.id);
@@ -4863,22 +4896,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }
   };
 
-  // 附件（相册选图）闸口/压缩逻辑抽在 services/images.ts，与 SideChatOverlay 共用。
-
-  // ── 队列拖拽排序（触屏版拖拽手柄，桌面 moveQueued 同语义）──
-  // 手柄 touchstart 记录锚点；move 中手指落在某行范围内即实时本地换位（锚点
-  // 随之重置防位移累计失控）；松手时若移动的是 synced 项，按最终位置转发桌面，
-  // 桌面快照随后广播回本机做最终对账。
-  const dragRef = useRef<{ index: number; startY: number; id: string; from: number } | null>(null);
-  const [dragIndex, setDragIndex] = useState<number | null>(null);
-  const [dragDy, setDragDy] = useState(0);
-  const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
-  const onGripTouchStart = (e: React.TouchEvent, index: number): void => {
-    const t = e.touches[0]!;
-    const q = displayQueue[index];
-    if (!q || leavingIds.has(q.id) || leavingIds.size > 0) return;
-    haptics.selection();
-    const fromList = q.synced
   /** 撤回一条「引导中」的 steer（桌面 Composer 同语义）：成功只清 steering 标记、
    *  队列项保留原位；consumed/unsupported/unknown 如实提示，不静默删除。 */
   const cancelQueuedItem = async (q: QueuedMessage): Promise<void> => {
@@ -4915,53 +4932,31 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }
   };
 
-      ? (useRemoteStore.getState().queues[sessionId] ?? []).filter((x) => x.synced)
-      : [];
-    const from = q.synced ? Math.max(0, fromList.findIndex((x) => x.id === q.id)) : index;
-    dragRef.current = { index, startY: t.clientY, id: q.id, from };
-    setDragIndex(index);
-    setDragDy(0);
-  };
-  const onQueueTouchMove = (e: React.TouchEvent): void => {
-    const d = dragRef.current;
-    if (!d) return;
-    const t = e.touches[0]!;
-    setDragDy(t.clientY - d.startY);
-    let target = d.index;
-    for (let i = 0; i < rowRefs.current.length; i++) {
-      const rect = rowRefs.current[i]?.getBoundingClientRect();
-      if (rect && t.clientY >= rect.top && t.clientY <= rect.bottom) {
-        target = i;
-        break;
-      }
-    }
-    if (target !== d.index) {
-      haptics.selection();
-      moveQueued(sessionId, d.index, target);
-      dragRef.current = { ...d, index: target, startY: t.clientY };
-      setDragIndex(target);
-      setDragDy(0);
-    }
-  };
-  const onQueueTouchEnd = (): void => {
-    const d = dragRef.current;
-    dragRef.current = null;
-    setDragIndex(null);
-    setDragDy(0);
-    if (!d || !session) return;
-    const list = useRemoteStore.getState().queues[sessionId] ?? [];
-    // 桌面只拥有 synced 段：换算成 synced 相对下标，本机未委托条目不参与远端重排。
-    const syncedList = list.filter((q) => q.synced);
-    const finalIndex = syncedList.findIndex((q) => q.id === d.id);
-    const item = finalIndex >= 0 ? syncedList[finalIndex] : undefined;
-    if (!item || !item.synced || connState !== 'ready' || finalIndex === d.from) return;
-    void client
-      .call('session.moveQueued', { sessionId, id: item.id, to: finalIndex })
-      .catch(() => {
-        showToast('排序未能同步到桌面');
-        void refreshQueuedSnapshot();
-      });
-  };
+  // 附件（相册选图）闸口/压缩逻辑抽在 services/images.ts，与 SideChatOverlay 共用。
+
+  // ── 队列拖拽排序（触屏版拖拽手柄，桌面 moveQueued 同语义）──
+  // 锚点/行命中换位/synced 相对下标/松手转发桌面整段状态机收在 useQueueDrag
+  // （契约 452：搬迁逻辑不抬高本页体量）；本页只接线并把 refs 交给行渲染。
+  const {
+    dragIndex,
+    dragDy,
+    rowRefs,
+    onGripTouchStart,
+    onQueueTouchMove,
+    onQueueTouchEnd,
+    onQueueTouchCancel,
+  } = useQueueDrag({
+    sessionId,
+    displayQueue,
+    leavingIds,
+    getQueue: () => useRemoteStore.getState().queues[sessionId] ?? [],
+    hasSession: !!session,
+    connState,
+    moveQueued,
+    call: (method, params, timeoutMs) => client.call(method, params, timeoutMs),
+    showToast,
+    refreshQueuedSnapshot,
+  });
 
   // ── 展示列表构建（必须在早退分支之前：useRef/useMemo/useTurnTexts 都是
   // hooks，放在条件返回之后会在「列表未加载→加载完成」翻转时钩数变化崩溃
@@ -5364,9 +5359,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         </button>
       </div>
 
-      {/* 消息区（relative 容器：承载「回到底部」悬浮钮；min-h-0：flex 子项收缩到
-          剩余高度，内部滚动不撑破整页；overscroll-behavior: contain：滚到顶/底
-          不再连锁触发浏览器下拉刷新） */}
+      {/* 消息区（relative 承载「回到底部」钮；min-h-0 让内部滚动不撑破整页；overscroll
+          由 .session-scroll 管控；滚动条 no-scrollbar 槽位恒 0，气泡宽度不随内容突变） */}
       <div className="relative min-h-0 min-w-0 w-full flex-1">
           {syncVis.mounted && (
             <div className={`pointer-events-none absolute inset-x-0 top-2 z-20 flex justify-center px-4 ${syncVis.leaving ? 'sync-pill-out' : 'sync-pill-in'}`}>
@@ -5400,7 +5394,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onScroll={onListScroll}
           onPointerDown={onListUserIntent}
           onWheel={onListWheel}
-          className="session-scroll h-full overflow-y-auto overflow-x-hidden px-4 pt-2.5 pb-3"
+          className="session-scroll no-scrollbar h-full overflow-y-auto overflow-x-hidden px-4 pt-2.5 pb-3"
           style={{
             WebkitMaskImage: hasScrolledTop
               ? 'linear-gradient(to bottom, transparent 0px, #000 36px, #000 100%)'
@@ -5619,7 +5613,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             </div>
             <div className={`collapsible ${queueExpanded ? 'open' : ''}`}>
               <div>
-                <div className="max-h-40 overflow-y-auto px-3 pb-0.5" onTouchMove={onQueueTouchMove} onTouchEnd={onQueueTouchEnd} onTouchCancel={onQueueTouchEnd}>
+                <div className="max-h-40 overflow-y-auto px-3 pb-0.5" onTouchMove={onQueueTouchMove} onTouchEnd={onQueueTouchEnd} onTouchCancel={onQueueTouchCancel}>
                   {displayQueue.map((q, i) => {
                     const isLeaving = leavingIds.has(q.id) || !curQueueIds.has(q.id);
                     const isDispatched = dispatchedIdsRef.current.has(q.id);

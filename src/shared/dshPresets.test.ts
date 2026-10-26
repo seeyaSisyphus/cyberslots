@@ -14,7 +14,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { dshPresetDisplay, dshPresetLabel, isBuiltInDshPreset } from './dshPresets';
+import { dshPresetDisplay, dshPresetLabel, isBuiltInDshPreset, resolveEffectiveDshPreset } from './dshPresets';
 
 describe('dshPresetDisplay · 内置四档（roster 无 name）走本字典', () => {
   it('四个内置 id 都有中文名与描述，且不是裸 id', () => {
@@ -87,5 +87,38 @@ describe('isBuiltInDshPreset', () => {
     expect(isBuiltInDshPreset('ghost')).toBe(false);
     // 用 hasOwnProperty 而非 `in`：`in` 会把 'toString' 这类原型链属性判成内置。
     expect(isBuiltInDshPreset('toString')).toBe(false);
+  });
+});
+
+describe('resolveEffectiveDshPreset · 显示与提交共用的生效值', () => {
+  const roster = [{ id: 'standard', isDefault: true }, { id: 'ptc' }, { id: 'minimal' }];
+
+  it('未配置 → roster 的 isDefault', () => {
+    expect(resolveEffectiveDshPreset(roster, undefined)).toBe('standard');
+  });
+
+  it('未配置且 roster 无 isDefault → 首项', () => {
+    expect(resolveEffectiveDshPreset([{ id: 'ptc' }, { id: 'minimal' }], undefined)).toBe('ptc');
+  });
+
+  it('用户手选（configured 在 roster 内）恒优先，即使另一项是 isDefault', () => {
+    // 「目录后到不覆盖手选」的核心：解析只读 roster 与 configured，不读「谁是默认」。
+    expect(resolveEffectiveDshPreset(roster, 'minimal')).toBe('minimal');
+    expect(resolveEffectiveDshPreset(roster, 'ptc')).toBe('ptc');
+  });
+
+  it('设置默认与 roster 不一致：configured 不在 roster → 落回 roster 默认（不撒谎显示失效值）', () => {
+    // 设置 engineDefaults.dsh.agentPreset = 'cordis'，但 roster 只有 standard/ptc/minimal。
+    expect(resolveEffectiveDshPreset(roster, 'cordis')).toBe('standard');
+  });
+
+  it('roster 为空 / 未到 / 拉取失败 → undefined（绝不返回失效 configured，也不编造）', () => {
+    expect(resolveEffectiveDshPreset([], 'minimal')).toBeUndefined();
+    expect(resolveEffectiveDshPreset(undefined, 'minimal')).toBeUndefined();
+    expect(resolveEffectiveDshPreset(null, undefined)).toBeUndefined();
+  });
+
+  it('空串 configured 等同未配置', () => {
+    expect(resolveEffectiveDshPreset(roster, '')).toBe('standard');
   });
 });
