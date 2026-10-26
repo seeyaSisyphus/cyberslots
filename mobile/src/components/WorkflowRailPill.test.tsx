@@ -357,6 +357,10 @@ describe('WorkflowRailPill', () => {
     });
 
     const drawer = document.body.querySelector('.pb-safe');
+    const sheetCard = drawer?.parentElement;
+    expect(sheetCard?.classList.contains('h-[520px]'), '抽屉定高必须贴合 380px 内容区（h-[520px] + max-h-[82vh]），消除 82vh 底部大块空白').toBe(true);
+    expect(sheetCard?.classList.contains('max-h-[82vh]')).toBe(true);
+    expect(sheetCard?.classList.contains('h-[82vh]')).toBe(false);
     const card = drawer?.querySelector('[data-workflow-card]');
     expect(card, '抽屉内必须挂载主对话同款 WorkflowCard').not.toBeNull();
     const header = card?.querySelector<HTMLButtonElement>('[data-workflow-header]');

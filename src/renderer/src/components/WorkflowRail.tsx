@@ -171,14 +171,14 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
           mode="window"
           z="z-40"
           source="workflow.rail"
-          className="flex items-center justify-center bg-black/50 backdrop-blur-sm p-8"
+          className="flex items-center justify-center modal-backdrop p-8"
           onClick={() => {
             setModalOpen(false);
             setShowListOverview(false);
           }}
         >
             <div
-              className="relative flex max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-line bg-bg-panel shadow-2xl"
+              className="relative flex h-[600px] max-h-[85vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-line bg-bg-panel shadow-2xl"
               onClick={(e) => e.stopPropagation()}
             >
               {/* HUD 顶栏 */}
@@ -267,7 +267,7 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
 
               {/* 沉浸窗体主体：支持「全量工作流列表总览」与「单个工作流卡片详情」自由切换 */}
               {showListOverview ? (
-                <div className="flex-1 overflow-y-auto p-4 space-y-2">
+                <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-2">
                   <div className="flex items-center justify-between px-2 pb-1 text-xs text-ink-faint border-b border-line/40 font-medium">
                     <span>全部工作流清单 ({state.allWorkflows.length})</span>
                     <span>点击任意工作流直接查看详情卡片</span>
@@ -330,7 +330,7 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
                   })}
                 </div>
               ) : (
-                <div className="flex-1 overflow-y-auto p-4">
+                <div className="flex-1 min-h-0 overflow-y-auto p-4">
                   {currentMsg ? (
                     <WorkflowCard msg={currentMsg} sessionId={sessionId} />
                   ) : (

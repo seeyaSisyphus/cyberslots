@@ -127,6 +127,8 @@ describe('WorkflowRail 桌面端', () => {
     // 大窗渲染在 document.body 中
     const modal = document.body.querySelector('.fixed.inset-0.z-40');
     expect(modal).not.toBeNull();
+    expect(modal?.className).toContain('modal-backdrop');
+    expect(modal?.className).not.toContain('bg-black/');
     expect(modal?.textContent).toContain('desktop-build-workflow');
 
     // 大窗内直接挂载了真实的 WorkflowCard 内容（包含 Phase 1）
@@ -189,6 +191,9 @@ describe('WorkflowRail 桌面端', () => {
 
     const modal = document.body.querySelector('.fixed.inset-0.z-40');
     expect(modal).not.toBeNull();
+    const modalCard = modal?.firstElementChild as HTMLElement | null;
+    expect(modalCard?.className, '桌面大窗必须采用 h-[600px] + max-h-[85vh] 固定高度，展开工作流清单时弹窗高度不变').toContain('h-[600px]');
+    expect(modalCard?.className).toContain('max-h-[85vh]');
     expect(modal?.textContent).toContain('beta-workflow');
 
     // 顶栏上一项切换按钮
@@ -207,7 +212,8 @@ describe('WorkflowRail 桌面端', () => {
     act(() => {
       listToggleBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
-
+    // 展开全量清单总览时，弹窗高度类名保持恒定（不坍缩）
+    expect(modalCard?.className).toContain('h-[600px]');
     // 清单内包含全部工作流
     expect(modal?.textContent).toContain('全部工作流清单');
     expect(modal?.textContent).toContain('alpha-workflow');

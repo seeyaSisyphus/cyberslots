@@ -192,7 +192,7 @@ export default function WorkflowRailPill({
         }}
         dock
         portal
-        cardClassName="h-[82vh]"
+        cardClassName="h-[520px]"
       >
         <div className="flex flex-col h-full pb-safe">
           {/* 吸顶 Header：类别名 + 多工作流切换分段器 + 关闭按钮（去硬线、去重复标题与状态） */}

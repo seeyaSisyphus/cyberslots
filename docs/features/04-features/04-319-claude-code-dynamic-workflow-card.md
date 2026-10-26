@@ -1095,3 +1095,75 @@ const isPhaseDone = totalAgents > 0 && (doneAgents + cancelledAgents === totalAg
 1. 在移动端或桌面端打开包含取消任务的工作流卡片。
 2. 展开工作流，观察存在已取消（cancelled）子代理的阶段分类行（如 `W3 Synthesize`）。
 3. 验证阶段标题右侧胶囊：仅显示中性灰色文本（如「已取消 1」），**绝不再带有绿色的 `CircleCheck` 对号图标**；全成功的阶段（如「成功 4」）保持绿对号。
+
+---
+
+# 4.319.19 双端 WorkflowRail 展开定高消除留白与卡头运行态子代理数量去重（移动端抽屉贴合消除 240px 底部空洞 · 桌面端大窗切换列表高度恒定 · 运行态卡头分母去重 · 契约 374）
+
+## 1. 背景与诉求
+
+用户附手机端实拍截图提请四点：
+1. 「手机 workflow rail 展开，固定高度没问题，但下面空白那么大没必要吧？」
+2. 「桌面端也要移动端相同逻辑，wk 列表展开时弹窗高度不变」
+3. 「桌面端应该弹窗还是原地展开呢？」
+4. 「卡 header 里 4/5 · 5 个子代理，前面有子代理数量后面也有，重复了，怎么设计」
+
+## 2. 判据结论与设计决策
+
+- **移动端抽屉底部大空白**：属**功能设计遗漏与样式收口**。抽屉此前以 `cardClassName="h-[82vh]"` 定高（长屏手机高约 720–780px），而 2026-10-23 将工作流卡改为复用主对话可折叠模式后，其内容滚动区带有 `max-h-[380px]` 限高，整卡满高仅约 452px，加抽屉顶栏 48px 与边距 20px 仅约 520px。抽屉高度未随之重新校准，导致满高滚动时底部仍悬空 200–260px。
+- **桌面端工作流列表展开高度坍塌**：属**双端交互口径不一致（收口）**。桌面端大窗此前仅声明 `max-h-[85vh]`，从单卡详情（约 600px）切到多工作流概览清单（`1/N ▾`）时，若仅 2 条工作流会瞬间坍缩至 200px 矮条，破坏视觉稳定性。
+- **桌面端形态决策（弹窗 vs 原地展开）**：`WorkflowCard` 为四层嵌套纵深结构（清单 ↔ 卡头/用量 → 阶段 → 子代理 → 执行预览），同行包含多列数据指标，内容区限高 440px。若在输入框上方 TopRails 原地展开会严重挤压对话主视口并造成嵌套滚动条，违反 `WorkflowRail`「只看不跳、零视口破坏」的设计心智；故严格保留居中大弹窗（`OverlaySurface mode="window"`）。
+- **卡头 `4/5 · 5 个子代理` 重复设计收口**：运行态（`summary.kind === 'progress'`）下 `countText(summary)` 输出完成度分数 `done/total`（分母即已分配的子代理总数），旧实现额外拼接 `· ${t('workflowAgents', { n: total })}` 导致同一数字在相邻位置重复出现两次。收口为运行态直接显示进度分数，不重复追加子代理词条；契约 374 补充分母已含总数约束。
+
+## 3. 落地细节
+
+### 3.1 移动端抽屉定高贴合（`mobile/src/components/WorkflowRailPill.tsx`）
+- `<Sheet>` 的 `cardClassName` 从 `"h-[82vh]"` 改为 `"h-[520px]"`：配合 `Sheet` 组件内置的 `max-h-[82vh]`，实际高度为 $\min(520\text{px}, 82\text{vh})$。既彻底消除了卡片下方的 240px 留白，又维持了定高特性——点击 `1/N ▾` 展开工作流清单时抽屉不发生高度跳变。
+
+### 3.2 桌面端大窗切换定高（`src/renderer/src/components/WorkflowRail.tsx`）
+- 弹窗根容器从 `max-h-[85vh]` 补充固定高度变为 `h-[600px] max-h-[85vh]`，贴合桌面端 HUD 顶栏 + 内边距 + WorkflowCard（`max-h-[440px]`）的完整高度。
+- 清单视图与单卡详情视图两个 `flex-1 overflow-y-auto` 容器均补充 `min-h-0`，确保 flex 子项不溢出撑破定高容器。
+
+### 3.3 双端卡头子代理数量去重（`WorkflowCard.tsx` / `TurnParts.tsx` / 契约 374）
+- **桌面端 `WorkflowCard.tsx`**：
+  ```ts
+  const phaseText = phaseCount > 0 ? ` · ${t('workflowPhases', { n: phaseCount })}` : '';
+  const headerCount = `${countText(summary)}${phaseText}`;
+  ```
+  运行态从 `4/5 · 5 个子代理 · 2 个阶段` 精简为 `4/5 · 2 个阶段`；终态继续为 `成功 4 · 失败 1 · 2 个阶段`；0 成员终态兜底仍为 `0 个子代理`。
+- **移动端 `TurnParts.tsx`**：
+  ```ts
+  const headerCount = countText(summary);
+  ```
+  运行态从 `4/5 · 5 个子代理` 精简为 `4/5`，与阶段行 `2/3` 及行条右侧完成度口径统一。
+- **契约 374**：补充「分母已含子代理总数，胶囊内严禁再追加『N 个子代理』导致同数字重复拼接」。
+
+## 4. 关键文件与改动
+
+| 文件 | 改动 |
+|---|---|
+| `mobile/src/components/WorkflowRailPill.tsx` | 抽屉定高由 `h-[82vh]` 调整为 `h-[520px]`，贴合内容区消除留白 |
+| `src/renderer/src/components/WorkflowRail.tsx` | 弹窗容器定高 `h-[600px] max-h-[85vh]`，补齐 `min-h-0` 防坍缩 |
+| `src/renderer/src/components/WorkflowCard.tsx` | 运行态卡头去重 `· N 个子代理`，保留 `done/total` + 阶段数 |
+| `mobile/src/components/TurnParts.tsx` | 移动端运行态卡头去重 `· N 个子代理`，直出 `done/total` |
+| `mobile/src/components/WorkflowRailPill.test.tsx` | 新增抽屉定高类名断言（`h-[520px]` + `max-h-[82vh]` 且不含裸 `h-[82vh]`） |
+| `src/renderer/src/components/WorkflowRail.test.tsx` | 新增切换清单时弹窗高度恒定 `h-[600px]` 断言 |
+| `src/renderer/src/components/MessageItem.workflowCard.test.tsx` | 新增运行态卡头不得出现重复「个子代理」断言 |
+| `mobile/src/components/TurnParts.workflowCard.test.tsx` | 移动端同步断言运行态卡头不含「个子代理」 |
+| `docs/agents/ui.md` | 契约 374 补充分母去重约束 |
+
+## 5. 验证
+
+- 定向测试：`npx vitest run mobile/src/components/WorkflowRailPill.test.tsx src/renderer/src/components/WorkflowRail.test.tsx src/renderer/src/components/MessageItem.workflowCard.test.tsx mobile/src/components/TurnParts.workflowCard.test.tsx src/shared/workflowOutcome.test.ts`（5 文件 / 85 例全绿）。
+- **能红自检（契约 203）**：
+  - 抽屉断言 `h-[82vh]` 为 false：还原为 `h-[82vh]` 时即刻报错转红。
+  - 运行态断言 `not.toContain('个子代理')`：还原旧拼接串时即刻报错转红。
+- 静态检查：`npm run typecheck:web`、`npm run typecheck:mobile` 通过；`oxlint` 8 个涉事文件 0 违规；`node scripts/agents-md.mjs check` 通过（455 条契约）。
+- 按契约 417 未跑全量。
+
+## 6. 待用户实测
+
+1. **移动端**：打开包含工作流的会话，点击输入框上方 Workflow rail 展开全景抽屉。确认抽屉底部紧贴工作流卡片内容，不再有大片灰色空白；点击顶栏 `1/N ▾` 展开多工作流总览清单，确认抽屉高度保持恒定不跳变。
+2. **桌面端**：点击输入框上方 Workflow rail 打开大窗，点击顶栏 `1/N ▾` 切换全量清单与卡片详情，确认弹窗高度保持 600px，绝不因列表项较少而坍缩成矮条。
+3. **双端卡头**：观察运行中的工作流卡片顶部胶囊，确认移动端显示 `4/5`、桌面端显示 `4/5 · N 个阶段`，数字不再重复。
+
