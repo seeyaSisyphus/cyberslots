@@ -21,6 +21,7 @@ export function Segmented({
   onChange,
   size = 'sm',
   variant = 'default',
+  fullWidth = false,
   className = '',
 }: {
   value: string;
@@ -28,6 +29,7 @@ export function Segmented({
   onChange: (id: string) => void;
   size?: 'sm' | 'md';
   variant?: 'default' | 'accent';
+  fullWidth?: boolean;
   className?: string;
 }): JSX.Element {
   const btnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -36,8 +38,20 @@ export function Segmented({
   useLayoutEffect(() => {
     const el = btnRefs.current[value];
     if (!el) return;
-    setPill({ left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight });
-  }, [value, options]);
+    const sync = (): void => {
+      const next = { left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight };
+      setPill((prev) =>
+        prev && prev.left === next.left && prev.top === next.top && prev.width === next.width && prev.height === next.height
+          ? prev
+          : next,
+      );
+    };
+    sync();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [value, options, fullWidth]);
 
   const isMd = size === 'md';
   const isAccent = variant === 'accent';
@@ -52,7 +66,7 @@ export function Segmented({
 
   return (
     <div
-      className={`relative inline-flex max-w-full flex-wrap items-center gap-0.5 select-none ${containerRadiusCls} ${className}`}
+      className={`relative ${fullWidth ? 'flex w-full' : 'inline-flex max-w-full flex-wrap'} items-center gap-0.5 select-none ${containerRadiusCls} ${className}`}
       style={{
         background: containerBg,
         border: !isAccent && isMd ? '1px solid color-mix(in srgb, var(--line) 65%, transparent)' : undefined,
@@ -78,6 +92,7 @@ export function Segmented({
           <button
             key={o.id}
             type="button"
+            aria-pressed={active}
             ref={(el) => {
               btnRefs.current[o.id] = el;
             }}
@@ -85,7 +100,7 @@ export function Segmented({
               haptics.selection();
               onChange(o.id);
             }}
-            className={`relative z-10 flex items-center gap-1.5 ${innerRadiusCls} ${btnPaddingCls} ${
+            className={`relative z-10 flex ${fullWidth ? 'flex-1 justify-center' : ''} items-center gap-1.5 ${innerRadiusCls} ${btnPaddingCls} ${
               active && isAccent ? 'font-semibold' : 'font-medium'
             } transition active:scale-[0.98] ${active ? (isAccent ? 'text-accent' : 'text-ink') : 'text-ink-soft'}`}
           >

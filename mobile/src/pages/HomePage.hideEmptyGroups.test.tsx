@@ -145,9 +145,11 @@ describe('HomePage 隐藏无对话的工作区与项目', () => {
     await click(filterButton());
     const toggle = hideToggle();
     expect(toggle).toBeTruthy();
-    expect(toggle!.getAttribute('aria-pressed')).toBe('true');
+    expect(toggle!.getAttribute('role')).toBe('switch');
+    expect(toggle!.getAttribute('aria-checked')).toBe('true');
 
     await click(toggle);
+    expect(toggle!.getAttribute('aria-checked')).toBe('false');
     expect(headerByLabel('empty-workspace')).toBeTruthy();
     expect(headerByLabel('old')).toBeTruthy();
     expect(localStorage.getItem(HIDE_KEY)).toBe('0');

@@ -33,7 +33,7 @@ import { WorktreeToggle } from '../components/WorktreeToggle';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { HomeConnectState } from '../components/ConnectionRecoveryCard';
 import { Sheet } from '../components/Sheet';
-import { Segmented } from '../components/Segmented';
+import { HomeFilterSheet, useHomeFilterPrefs } from '../components/HomeFilterSheet';
 import { starPath, BrandHero } from '../components/BrandHero';
 import { BrandMark } from '../components/BrandMark';
 import { Ic } from '../components/TurnParts';
@@ -43,13 +43,6 @@ import { useI18nStore, useT, type MobileMsgKey } from '../i18n';
 import { resolveEffectiveDshPreset } from '@shared/dshPresets';
 import { haptics } from '../services/haptics';
 
-const SORT_OPTION_KEYS: Array<{ key: SessionSortKey; msgKey: MobileMsgKey }> = [
-  { key: 'updatedAt', msgKey: 'sortRecent' },
-  { key: 'updatedAtAsc', msgKey: 'sortOldest' },
-  { key: 'title', msgKey: 'sortTitle' },
-  { key: 'status', msgKey: 'sortStatus' },
-  { key: 'unread', msgKey: 'sortUnread' },
-];
 const STAGE_KEYS: Record<string, MobileMsgKey> = {
   planning: 'raceStagePlanning',
   rebuttal: 'raceStageRebuttal',
@@ -108,62 +101,9 @@ function stageLabelForRace(
   return t(STAGE_KEYS[race.stage] ?? 'raceStagePlanning');
 }
 
-const SORT_STORAGE_KEY = 'cs.mobile.home.sort';
-const GROUP_STORAGE_KEY = 'cs.mobile.home.groupByProject';
 const COLLAPSED_STORAGE_KEY = 'cs.mobile.home.collapsedProjects';
-const HIDE_EMPTY_GROUPS_STORAGE_KEY = 'cs.mobile.home.hideEmptyGroups';
 
 const PINNED_GROUP_KEY = '__pinned__';
-function readStoredSort(): SessionSortKey {
-  try {
-    const v = localStorage.getItem(SORT_STORAGE_KEY);
-    return SORT_OPTION_KEYS.some((o) => o.key === v) ? (v as SessionSortKey) : 'updatedAt';
-  } catch {
-    return 'updatedAt';
-  }
-}
-
-function readStoredGroup(): boolean {
-  try {
-    return localStorage.getItem(GROUP_STORAGE_KEY) !== '0';
-  } catch {
-    return true;
-  }
-}
-
-function writeStoredSort(key: SessionSortKey): void {
-  try {
-    localStorage.setItem(SORT_STORAGE_KEY, key);
-  } catch {
-    /* 隐私模式等不可写场景静默忽略 */
-  }
-}
-
-function writeStoredGroup(value: boolean): void {
-  try {
-    localStorage.setItem(GROUP_STORAGE_KEY, value ? '1' : '0');
-  } catch {
-    /* 隐私模式等不可写场景静默忽略 */
-  }
-}
-
-/** 「隐藏无对话的工作区与项目」默认开启：显式存 '0' 才显示空组。 */
-function readStoredHideEmptyGroups(): boolean {
-  try {
-    return localStorage.getItem(HIDE_EMPTY_GROUPS_STORAGE_KEY) !== '0';
-  } catch {
-    return true;
-  }
-}
-
-function writeStoredHideEmptyGroups(value: boolean): void {
-  try {
-    localStorage.setItem(HIDE_EMPTY_GROUPS_STORAGE_KEY, value ? '1' : '0');
-  } catch {
-    /* 隐私模式等不可写场景静默忽略 */
-  }
-}
-
 function readStoredCollapsed(): Record<string, boolean> {
   try {
     const raw = localStorage.getItem(COLLAPSED_STORAGE_KEY);
@@ -1089,9 +1029,14 @@ export default function HomePage(): JSX.Element {
   const [searchOpen, setSearchOpen] = useState(false);
   // 首页会话整理：按项目分组 + 排序（默认与桌面侧栏一致：项目分组、最近更新）
   // 初始值从 localStorage 恢复，用户选择后写回，下次进入首页保持同一视图偏好。
-  const [groupByProject, setGroupByProject] = useState<boolean>(readStoredGroup);
-  const [sortKey, setSortKey] = useState<SessionSortKey>(readStoredSort);
-  const [hideEmptyGroups, setHideEmptyGroups] = useState<boolean>(readStoredHideEmptyGroups);
+  const {
+    groupByProject,
+    setGroupByProject,
+    sortKey,
+    setSortKey,
+    hideEmptyGroups,
+    setHideEmptyGroups,
+  } = useHomeFilterPrefs();
   const [sortOpen, setSortOpen] = useState(false);
   // 「仅看待合流」开关：内存级 remoteStore 持有 —— 进会话页再回来（组件卸载重挂）
   // 开关与快照都不丢；应用退出即消失（用户决策：不持久化）。
@@ -1125,15 +1070,6 @@ export default function HomePage(): JSX.Element {
   const setActiveSwipeId = useRemoteStore((s) => s.setActiveSwipeId);
   const renameWorkspace = useRemoteStore((s) => s.renameWorkspace);
   const renameInputRef = useRef<HTMLInputElement>(null);
-  useEffect(() => {
-    writeStoredSort(sortKey);
-  }, [sortKey]);
-  useEffect(() => {
-    writeStoredGroup(groupByProject);
-  }, [groupByProject]);
-  useEffect(() => {
-    writeStoredHideEmptyGroups(hideEmptyGroups);
-  }, [hideEmptyGroups]);
   useEffect(() => {
     writeStoredCollapsed(collapsedGroups);
   }, [collapsedGroups]);
@@ -2125,7 +2061,7 @@ export default function HomePage(): JSX.Element {
     {/* 🎛️ 筛选/排序按钮 */}
     <button
       onClick={toggleSort}
-      aria-label="排序与视图"
+      aria-label={t('sortAndView')}
       aria-expanded={sortOpen}
       className="relative flex h-9 w-9 items-center justify-center rounded-full transition-transform active:scale-90"
       style={{
@@ -2406,91 +2342,25 @@ export default function HomePage(): JSX.Element {
       </Sheet>
 
       {/* 排序/筛选弹层：点击右侧筛选图标弹出，复用桌面 FilterMenu 的轻量交互 */}
-      <Sheet open={sortOpen} onClose={() => setSortOpen(false)}>
-        <div className="mb-2 flex items-center justify-between text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
-          <span>{t('sortAndView')}</span>
-          <button
-            type="button"
-            onClick={() => setSortOpen(false)}
-            aria-label={t('close')}
-            className="flex h-6 w-6 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
-          >
-            <X size={15} />
-          </button>
-        </div>
-        <div className="space-y-0.5">
-          {SORT_OPTION_KEYS.map((opt) => {
-            const active = opt.key === sortKey;
-            return (
-              <button
-                key={opt.key}
-                onClick={() => setSortKey(opt.key)}
-                className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[12.5px] transition active:scale-[0.98]"
-                style={{ background: active ? 'var(--accent-soft)' : 'transparent', color: active ? 'var(--accent)' : 'var(--ink)' }}
-              >
-                <span className="min-w-0 flex-1">{t(opt.msgKey)}</span>
-                {active && <Ic name="check" size={14} />}
-              </button>
-            );
-          })}
-        </div>
-        <div className="mb-1 mt-3 text-[10.5px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
-          视图
-        </div>
-        <div className="flex rounded-xl p-0.5" style={{ background: 'var(--bg-active)' }}>
-          <button
-            onClick={() => setGroupByProject(true)}
-            aria-pressed={groupByProject}
-            className="flex flex-1 items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 text-[12px] font-medium"
-            style={groupByProject ? { background: 'var(--bg-panel)', color: 'var(--ink)' } : { color: 'var(--ink-faint)' }}
-          >
-            <Ic name="folder" size={13} />
-            按项目
-          </button>
-          <button
-            onClick={() => setGroupByProject(false)}
-            aria-pressed={!groupByProject}
-            className="flex flex-1 items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 text-[12px] font-medium"
-            style={!groupByProject ? { background: 'var(--bg-panel)', color: 'var(--ink)' } : { color: 'var(--ink-faint)' }}
-          >
-            <Ic name="list" size={13} />
-            平铺
-          </button>
-        </div>
-        {/* 视图修饰项：紧贴分组分段器下方；平铺视图无组可隐藏，置灰但保留状态。 */}
-        <button
-          type="button"
-          onClick={() => setHideEmptyGroups(!hideEmptyGroups)}
-          aria-pressed={hideEmptyGroups}
-          disabled={!groupByProject}
-          className="mt-1.5 flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[12.5px] transition active:scale-[0.98]"
-          style={{
-            background: groupByProject && hideEmptyGroups ? 'var(--accent-soft)' : 'transparent',
-            color: groupByProject && hideEmptyGroups ? 'var(--accent)' : 'var(--ink)',
-            opacity: groupByProject ? 1 : 0.4,
-          }}
-        >
-          <span className="min-w-0 flex-1">{t('hideEmptyGroups')}</span>
-          {groupByProject && hideEmptyGroups && <Ic name="check" size={14} />}
-        </button>
-        <div className="mb-1 mt-3 text-[10.5px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
-          {t('filterMerge')}
-        </div>
-        {/* 「仅看待合流」开关行：整行可点，勾选态与上方排序列表项同构（accent-soft 底 + accent 字 + 右侧对勾）。 */}
-        <button
-          type="button"
-          onClick={() => setPendingOnly(!pendingOnly)}
-          aria-pressed={pendingOnly}
-          className="flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-[12.5px] transition active:scale-[0.98]"
-          style={{ background: pendingOnly ? 'var(--accent-soft)' : 'transparent', color: pendingOnly ? 'var(--accent)' : 'var(--ink)' }}
-        >
-          <span className="min-w-0 flex-1">{t('pendingMergeOnly')}</span>
-          {pendingOnly && <Ic name="check" size={14} />}
-        </button>
-        <div className="mt-2 text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
-          分组视图下，项目组按组内最新会话顺排；平铺视图按当前排序直接排列。
-        </div>
-      </Sheet>
+      <HomeFilterSheet
+        open={sortOpen}
+        onClose={() => setSortOpen(false)}
+        groupByProject={groupByProject}
+        onGroupByProjectChange={setGroupByProject}
+        sortKey={sortKey}
+        onSortKeyChange={setSortKey}
+        pendingOnly={pendingOnly}
+        onPendingOnlyChange={setPendingOnly}
+        hideEmptyGroups={hideEmptyGroups}
+        onHideEmptyGroupsChange={setHideEmptyGroups}
+        filterActive={filterActive}
+        onReset={() => {
+          setGroupByProject(true);
+          setSortKey('updatedAt');
+          setPendingOnly(false);
+          setHideEmptyGroups(true);
+        }}
+      />
 
       {/* 新建对话（同桌面 NewSessionView：引擎分段选择器 → Chat/Project/Workspace 卡 + 已有列表）——
           Sheet dock 贴底抽屉：遮罩淡入 + 整程滑入，关闭反向播放完才卸载 */}

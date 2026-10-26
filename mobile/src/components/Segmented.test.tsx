@@ -115,4 +115,23 @@ describe('Segmented 移动端分段选择器', () => {
     expect(pill.style.boxShadow).toBe('none');
     expect(pill.style.background).toBe('var(--accent-soft)');
   });
+
+  it('fullWidth 开启时轨道满宽 flex w-full，各选项按钮 flex-1 等分居中且携带 aria-pressed', async () => {
+    const onChange = vi.fn();
+    const { container } = await mount(
+      <Segmented value="title" options={options} onChange={onChange} fullWidth />,
+    );
+
+    const track = container.firstElementChild as HTMLElement;
+    expect(track.className).toContain('flex');
+    expect(track.className).toContain('w-full');
+    expect(track.className).not.toContain('inline-flex');
+
+    const buttons = Array.from(container.querySelectorAll('button'));
+    expect(buttons.map((b) => b.getAttribute('aria-pressed'))).toEqual(['false', 'true', 'false']);
+    buttons.forEach((btn) => {
+      expect(btn.className).toContain('flex-1');
+      expect(btn.className).toContain('justify-center');
+    });
+  });
 });
