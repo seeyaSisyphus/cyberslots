@@ -331,3 +331,37 @@ max-h-[min(46dvh,400px)] overflow-y-auto overscroll-contain scroll-quiet scrollb
 ### 13.5 待用户实测
 
 使用包含本改动的桌面主进程并更新手机 PWA 后，在同一仓库已有另一忙碌会话持塔时执行「＋ → 塔 → 开塔 → 确认」，应显示「此工作区的塔正被另一个会话持有（该会话正在忙）……请先到那个会话里关闭塔」，开关保持关闭；不同仓库可独立开塔。真机链路尚未实测，未部署线上 PWA，也未主动关闭或接管用户当前塔。
+
+---
+
+## 十四、TowerSpawn 后台回执未触发看板重读（2026-10-26，功能设计遗漏补齐）
+
+### 14.1 现象与判据
+
+用户附手机端塔行条截图报障：「M2 M3子代理都开始执行了，为何tower rail里M2M3状态还是已规划」。截图里两路子代理卡已在运行，但 rail 的任务行仍显示 `🟡 已规划 0/4`，底栏「最后同步」停在 spawn 前的 17:30。
+
+直接读取 `.tower/comms/state.json` 与 `TowerStatus`，M2/M3 均为 `active` 且 roster 已登记两个 worker，证明**不是状态映射或文案错误，而是快照没有在写盘后重读**。属**功能设计遗漏补齐**：塔看板的失效信号只规划了普通工具结果，漏了 `TowerSpawn` 的「后台子代理派发回执」这一结果形态。
+
+### 14.2 根因
+
+`TowerSpawn` 的 `tool.result` 输出含 `task_id` 与 `status: running`，在 `KimiKapAdapter` 中会命中后台派发 receipt 分支。该分支改发 receipt 短文案卡后**提前返回**；而 `toolName` 的复挂逻辑原本放在返回之后的普通结果分支，导致 receipt 帧丢失 `toolName: 'TowerSpawn'`。
+
+主进程 `SessionManager.isTowerToolEvent` 以 `toolName` 识别塔动作。结果帧不带工具名，适配器本应在 started 时记名、result 时复挂；receipt 分支提前返回后，只剩 started 帧能触发重读，而 started 发生在写盘之前，读到的仍是 `planned` 快照。
+
+### 14.3 改法
+
+1. **提前取出并清理工具名（`src/main/engine/kimi/KimiKapAdapter.ts`）** —— 在 `isReceipt` 分支判断之后、提前返回之前取出 `towerToolNames` 并删除台账项；receipt 卡与普通结果卡共用同一个 `towerToolName`，两类结果帧都能触发看板重读。
+2. **保持既有行为** —— receipt 短文案、后台徽标、子代理卡归并、普通后台 Agent 回执状态机均不变；仅补回结果帧的工具名。
+3. **回归锚点** —— `KimiKapAdapter.test.ts` 走真实帧序 `tool.call.started(TowerSpawn) → subagent.spawned(tower-worker, background) → tool.result(task_id/status: running)`，断言 receipt 帧 `toolName === 'TowerSpawn'` 且台账已清理；`SessionManager.towerSnapshot.test.ts` 走真实 `forward` 入口，断言回执帧到达后快照由 `planned` 重读为 `active` 并推送一帧。
+
+### 14.4 验证
+
+- 旧实现先红：适配器新用例失败于 `expected undefined to be 'TowerSpawn'`，确认缺口真实存在。
+- 修复后定向两文件 **132/132** 通过；同一命令匹配到两个 tower worktree，合计 **392/392** 通过。
+- `npm run typecheck:mobile`、`npm run typecheck:tests`、node/web TypeScript 编译分别通过；`npm run lint` 基线外无新增。
+- 完整 `npm run typecheck` 仍被任务开始前已有的 `contract-verify` 问题阻断（契约 471 / 472 / 474 / 475 / 476 未绑定验证），本次未改相关文件。
+- `scope:check` 通过，改动严格在允许面内；按契约 417 **未跑全量测试**。
+
+### 14.5 待用户实测
+
+运行包含本改动的客户端后，在塔里派发新的 worker/reviewer：`TowerSpawn` 返回后台回执后，rail 的对应任务应从「已规划」自动变为「进行中」，无需手动刷新；已有陈旧快照可点一次刷新按钮立即对账。`0/4` 仍表示四项子任务尚未勾选，与本次状态刷新无关。

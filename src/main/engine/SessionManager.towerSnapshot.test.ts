@@ -85,7 +85,7 @@ function internals(sm: SessionManager): SmInternals {
 }
 
 /** 造一个「已驻留、cwd 指向塔仓库」的会话 + 捕获 forward 帧。 */
-function setup(cwd: string): { sm: SessionManager; frames: EngineEvent[] } {
+function setup(cwd: string): { sm: SessionManager; frames: EngineEvent[]; forwardEvent: (event: EngineEvent) => void } {
   const sm = new SessionManager(
     { get: () => ({ cnyRate: 7.2, workspaces: [], errorRetry: { enabled: false }, notifications: { taskComplete: false, error: false } }) } as never,
     {} as never,
@@ -119,10 +119,11 @@ function setup(cwd: string): { sm: SessionManager; frames: EngineEvent[] } {
     bgPending: 0,
   });
   const frames: EngineEvent[] = [];
+  const forward = internals(sm).forward;
   internals(sm).forward = (_id, event) => {
     frames.push(event);
   };
-  return { sm, frames };
+  return { sm, frames, forwardEvent: (event) => forward.call(sm, 'app-session', event) };
 }
 
 /** 只数 `tower.snapshot` 帧（其它事件与本用例无关）。 */
@@ -172,6 +173,29 @@ describe('SessionManager · 塔快照重读的推送去重', () => {
     const pushed = snapFrames(frames);
     expect(pushed).toHaveLength(1);
     expect(sm.towerSnapshotFor('app-session')!.missions[0]!.status).toBe('merged');
+  });
+
+  it('③b TowerSpawn 后台派发回执帧到达后立即重读并推送 active', async () => {
+    const repo = makeRepo();
+    writeState(repo, [mission('M2', 'planned')]);
+    const { sm, frames, forwardEvent } = setup(repo);
+    await sm.refreshTowerSnapshot('app-session');
+    frames.length = 0;
+
+    writeState(repo, [mission('M2', 'active')]);
+    forwardEvent({
+      type: 'tool.upsert',
+      turnId: 0,
+      toolCallId: 'tc-tower-spawn',
+      toolName: 'TowerSpawn',
+      status: 'completed',
+      content: { receipt: true },
+    });
+
+    await vi.waitFor(() => {
+      expect(sm.towerSnapshotFor('app-session')!.missions[0]!.status).toBe('active');
+      expect(snapFrames(frames)).toHaveLength(1);
+    });
   });
 
   it('④ 在途期间到达的手动刷新不被单飞吞掉（仍推帧）', async () => {

@@ -510,6 +510,28 @@ describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
     await adapter.dispose();
   });
 
+  it('★ TowerSpawn 后台派发回执仍复挂工具名（receipt 提前返回不得吞掉看板重读信号）', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', { toolCallId: 'tc-tower-spawn', name: 'TowerSpawn' });
+    as.onEvent('subagent.spawned', {
+      subagentId: 'agent-4',
+      subagentName: 'tower-worker',
+      description: 'M2 pi-protocol-scout: Pi protocol reconnaissance P0',
+      parentToolCallId: 'tc-tower-spawn',
+      runInBackground: true,
+    });
+    as.onEvent('tool.result', {
+      toolCallId: 'tc-tower-spawn',
+      output: 'name: pi-protocol-scout\nagent_id: agent-4\ntask_id: task-4\nstatus: running',
+    });
+
+    const receipt = upserts(events).find((e) => e.toolCallId === 'tc-tower-spawn' && e.content?.receipt === true);
+    expect(receipt, 'TowerSpawn 结果必须走真实 receipt 分支').toBeTruthy();
+    expect(receipt?.toolName, '结果帧必须复挂工具名，SessionManager 才会重读 active 快照').toBe('TowerSpawn');
+    expect((as as unknown as { towerToolNames: Map<string, string> }).towerToolNames.has('tc-tower-spawn')).toBe(false);
+    await adapter.dispose();
+  });
+
   it('★ 帧序对调（回执先于 spawned）仍只一张卡：回执不清 agentToolCalls（对抗评审 M5）', async () => {
     // 事故形态：回执支路曾删 `agentToolCalls` 里的 parentTc → 迟到的 spawned 判不出 adopt
     // → 另开 `subagent:<id>` 卡 → 用户报障的「两张卡」原样复发。注释自证该时序真实存在

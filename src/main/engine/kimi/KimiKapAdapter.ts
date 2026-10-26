@@ -2247,6 +2247,10 @@ export class KimiKapAdapter implements EngineAdapter {
           p.isError !== true &&
           (registeredReceipt ||
             (wasAgentCall && text != null && /^\s*task_id\s*:/m.test(text) && /\bstatus:\s*running\b/.test(text)));
+        // 必须在 receipt 提前返回之前复挂：TowerSpawn 的结果正是后台派发回执，
+        // 漏掉 toolName 会让 SessionManager 只读到 spawn 前的 planned 快照。
+        const towerToolName = this.towerToolNames.get(toolCallId);
+        if (towerToolName !== undefined) this.towerToolNames.delete(toolCallId);
         if (isReceipt) {
           const taskId = text == null ? undefined : /task_id:\s*(\S+)/.exec(text)?.[1];
           const brief = taskId
@@ -2266,6 +2270,7 @@ export class KimiKapAdapter implements EngineAdapter {
             turnId,
             toolCallId,
             status: merged ? 'in_progress' : 'completed',
+            toolName: towerToolName,
             content: buildToolContent({ receipt: true, text: brief, ...(merged ? { background: true } : {}) }),
           });
           if (card) this.emit(card);
@@ -2276,11 +2281,6 @@ export class KimiKapAdapter implements EngineAdapter {
           return;
         }
         this.agentToolCalls.delete(toolCallId);
-        // 塔工具结果帧**复挂工具名**：结果帧本身不带 name（见 towerToolNames 注释），
-        // 而 SessionManager 的 isTowerToolEvent 按 toolName 认塔动作 —— 不复挂则
-        // 看板永不刷新（只有 started 帧命中，而那是写盘之前的信号）。
-        const towerToolName = this.towerToolNames.get(toolCallId);
-        if (towerToolName !== undefined) this.towerToolNames.delete(toolCallId);
         const card = buildToolCard({
           turnId,
           toolCallId,
