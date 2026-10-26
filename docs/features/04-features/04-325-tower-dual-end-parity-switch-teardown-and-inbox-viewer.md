@@ -274,3 +274,24 @@ max-h-[min(46dvh,400px)] overflow-y-auto overscroll-contain scroll-quiet scrollb
 ### 11.9 待用户实测
 
 两端需重新构建。验收：展开塔行条 → 底栏只有一行（左「最后同步 HH:MM + ↻」，右「汇报 / 收尾」）；点 ↻ 图标转动后时间点前移、看板重读；看板最高约 388px（大屏 400px）即停住并**内部滚动**，底栏恒定可见，滚到底不带动消息流；有成员在跑时点「收尾」→ 置灰但可点，弹 toast 说明原因、不弹确认框。
+
+---
+
+## 十二、塔底栏「收尾」文案去省略号收口（2026-10-26，功能设计收口）
+
+**用户诉求**：用户针对手机端塔行条提出文案与排版疑问：「汇报，收尾和上面通过，可合并对齐？收尾也不要后面省略号」。
+
+### 12.1 根因与设计决策
+1. **文案去省略号**：原词条 `towerTeardown` 无论在行条触发按钮还是二次确认弹窗（`ConfirmDialog`）中均带末尾省略号（`收尾…` / `Tear down…`），导致弹窗内最终确认键也显示为「收尾…」，文案冗余且影响底栏紧凑排版。统一去除尾部省略号，收敛为纯净文本「收尾」/「Tear down」。
+2. **对齐机制判据**：
+   - **业务列对齐解耦**：上方「通过 · 可合并」属于任务看板内动态「评审闸门」列表项，无待审分支时整行消失，多分支时长短不一；底栏「汇报」「收尾」属于常驻控制工具栏，两者生命周期与结构不同，严禁强行做业务表格列绑定。
+   - **视觉基线分析**：实测原图宽 922px，上方列表文字右边缘均锁定在统一垂直基线 $x=810$；下方「收尾」因按钮自带 `px-2.5`（10px padding）与滚动槽位差，文字向内缩进约 16.5px CSS（$x=771$），形成凹陷错觉。保持独立流式右对齐，兼顾触屏安全点击热区。
+
+### 12.2 涉及文件
+- `mobile/src/i18n/zh.ts` / `mobile/src/i18n/en.ts`：更新 `towerTeardown` 词条。
+- `src/renderer/src/i18n/domains/misc.ts`：桌面中英双语 `towerTeardown` 词条对齐。
+- `mobile/src/components/TowerPill.test.tsx`：更新断言对齐无省略号规范。
+
+### 12.3 验证
+- `npx vitest run mobile/src/components/TowerPill.test.tsx src/renderer/src/components/TowerRail.test.tsx --exclude '.tower/**'`：2 套件 28 例全绿通过。
+- `npm run typecheck:mobile`：类型检查 0 错误。

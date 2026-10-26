@@ -474,7 +474,7 @@ export const zh: MobileTranslations = {
   ctxOverflowCompacting: '压缩中…',
   ctxOverflowSwitch: '换大模型',
 
-  // 塔（Tower，kimi 多 Agent 编排）—— 手机端只读展示（开关在桌面）。
+  // 塔（Tower，kimi 多 Agent 编排）—— 状态、写动作与失败原因。
   towerRailTitle: '塔',
   towerRailMissions: '{n} 任务',
   towerRailRunning: '{n} 在跑',
@@ -519,7 +519,7 @@ export const zh: MobileTranslations = {
   // **纯文本**（ConfirmDialog 不渲染 Markdown，写 ** 会原样显示）。
   towerEnter: '开塔',
   towerExit: '关塔',
-  towerTeardown: '收尾…',
+  towerTeardown: '收尾',
   towerBusyHint: '塔在跑，暂不可收尾',
   // 开关行的状态胶囊（与 Plan / Goal 开关行同构：显示状态而非动作）。
   towerSwitchOn: '已开启',
@@ -545,6 +545,11 @@ export const zh: MobileTranslations = {
   "towerDegrade_version-mismatch": '塔的协议文件版本与本程序不兼容（本程序支持 v1）。可能是 kimi 引擎升级后改了磁盘格式 —— 请更新本程序。',
   "towerDegrade_malformed": '塔的协议文件不可读（内容损坏）。看板无法显示，但塔本身仍在运行。',
   "towerDegrade_unreadable": '读取塔的协议文件失败（权限或磁盘问题）。看板无法显示，但塔本身仍在运行。',
+  towerErrExperimentOff: '塔是 kimi 的实验特性：请在 ~/.kimi-code/config.toml 的 [experimental] 下写 tower = true（或设环境变量 KIMI_CODE_EXPERIMENTAL_TOWER=1），然后重启引擎。',
+  towerErrNotAssembled: '刚打开塔的实验开关：塔的工具集需要重启 kimi 引擎后才会装配。请重启引擎再试。',
+  towerErrOwned: '此工作区的塔正被另一个会话持有（该会话正在忙）。塔是工作区级单例 —— 请先到那个会话里关闭塔。',
+  towerErrNotMain: '只有主 agent 能进入塔模式。',
+  towerErrGeneric: '开启塔失败：{detail}',
   compacting: '正在压缩上下文…',
   contextCompacted: '已压缩上下文',
   contextAutoCompacted: '已自动压缩上下文',
@@ -1239,6 +1244,16 @@ export const zh: MobileTranslations = {
     raceStageShortDone: '统计',
     raceStageDone: '完成',
     raceStageStats: '统计',
+    settingsRace: '赛马',
+    raceLineup: '参赛阵容',
+    raceEnableCDefault: '默认启用第三选手（选手 C）',
+    raceEnableCHint: '选手 A/B 必选；C 可选，发起面板里也可临时开关',
+    raceRoleDefaults: '各角色默认（引擎 / 模型 / 思考深度）',
+    raceFollowEngineDefault: '跟随引擎默认',
+    raceEffortDefaultMax: '默认（最大档）',
+    racePaneHint: '这里是发起赛马时的预填默认；每场赛马仍可在发起面板里临时调整。',
+    racePreJudgeDefaultMode: 'AI 初审默认模式',
+    racePreJudgeDefaultModeHint: '发令面板预填此项；每场仍可临时调',
     raceRoleRacerA: '选手 A',
     raceRoleRacerB: '选手 B',
     raceRoleRacerC: '选手 C',

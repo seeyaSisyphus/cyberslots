@@ -473,7 +473,7 @@ export const en: MobileTranslations = {
   ctxOverflowCompacting: 'Compacting…',
   ctxOverflowSwitch: 'Switch model',
 
-  // Tower (kimi multi-agent orchestration) — read-only on mobile (toggle lives on desktop).
+  // Tower (kimi multi-agent orchestration) — status, write actions, and failure reasons.
   towerRailTitle: 'Tower',
   towerRailMissions: '{n} missions',
   towerRailRunning: '{n} running',
@@ -519,7 +519,7 @@ export const en: MobileTranslations = {
   // not render Markdown.
   towerEnter: 'Turn on',
   towerExit: 'Turn off',
-  towerTeardown: 'Tear down…',
+  towerTeardown: 'Tear down',
   towerBusyHint: 'Tower busy — teardown unavailable',
   // Switch-row state pill (isomorphic with the Plan / Goal switch rows: state, not action).
   towerSwitchOn: 'ON',
@@ -545,6 +545,11 @@ export const en: MobileTranslations = {
   "towerDegrade_version-mismatch": "The tower's protocol file version is not compatible with this app (v1 supported). The kimi engine may have changed its on-disk format — update this app.",
   "towerDegrade_malformed": "The tower's protocol file is unreadable (corrupted). The board cannot be shown, but the tower itself is still running.",
   "towerDegrade_unreadable": "Reading the tower's protocol file failed (permissions or disk). The board cannot be shown, but the tower itself is still running.",
+  towerErrExperimentOff: 'The tower is an experimental kimi feature: set tower = true under [experimental] in ~/.kimi-code/config.toml (or set KIMI_CODE_EXPERIMENTAL_TOWER=1), then restart the engine.',
+  towerErrNotAssembled: 'The tower experiment was just enabled: its toolset is assembled after the kimi engine restarts. Restart the engine and retry.',
+  towerErrOwned: "This workspace's tower is held by another session (which is busy). A tower is a workspace-level singleton — turn it off in that session first.",
+  towerErrNotMain: 'Only the main agent can enter tower mode.',
+  towerErrGeneric: 'Failed to turn on the tower: {detail}',
   compacting: 'Compacting context…',
   contextCompacted: 'Context compacted',
   contextAutoCompacted: 'Context auto-compacted',
@@ -1236,6 +1241,16 @@ export const en: MobileTranslations = {
     raceStageShortDone: 'Stats',
     raceStageDone: 'Done',
     raceStageStats: 'Stats',
+    settingsRace: 'Race',
+    raceLineup: 'Lineup',
+    raceEnableCDefault: 'Enable the third racer (Racer C) by default',
+    raceEnableCHint: 'Racers A/B are required; C is optional and can be toggled per race',
+    raceRoleDefaults: 'Per-role defaults (engine / model / effort)',
+    raceFollowEngineDefault: 'Engine default',
+    raceEffortDefaultMax: 'Default (max)',
+    racePaneHint: 'Prefill defaults for starting a race; each race can still be adjusted in the launch panel.',
+    racePreJudgeDefaultMode: 'AI pre-judge default mode',
+    racePreJudgeDefaultModeHint: 'Prefilled in the race setup dialog; adjustable per race',
     raceRoleRacerA: 'Racer A',
     raceRoleRacerB: 'Racer B',
     raceRoleRacerC: 'Racer C',

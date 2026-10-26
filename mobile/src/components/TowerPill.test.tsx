@@ -231,7 +231,7 @@ describe('TowerPill · 与桌面 TowerRail 的同构面', () => {
     // 同一个容器里 —— 旧实现是「新鲜度行 + 动作行 + 忙碌提示行」三行各占高度。
     const row = btn.parentElement!;
     expect(row.textContent).toContain('最后同步');
-    expect(row.textContent).toContain('收尾…');
+    expect(row.textContent).toContain('收尾');
     // 右对齐：靠 flex-1 撑开器把动作推到右缘（与桌面同一手法）
     expect([...row.children].some((el) => el.className.includes('flex-1'))).toBe(true);
   });
@@ -295,7 +295,7 @@ describe('TowerPill · 写动作与二次确认', () => {
   it('★ 塔忙（有成员在跑）时收尾置灰但**仍可点**，点按如实解释原因', async () => {
     const onTeardown = vi.fn();
     const host = await render(vi.fn(), snap(), { onTeardown, runningMembers: 2 });
-    const btn = buttonByText(host, '收尾…')!;
+    const btn = buttonByText(host, '收尾')!;
     // `aria-disabled` 而非 `disabled`：触屏没有 hover，真 disabled 会让「为什么
     // 点不动」彻底失去出口；而常驻一行解释又太占纵向空间（用户报障原话）。
     expect(btn.getAttribute('aria-disabled')).toBe('true');
@@ -316,7 +316,7 @@ describe('TowerPill · 写动作与二次确认', () => {
   it('★ 空闲时收尾可点，且同样要过二次确认', async () => {
     const onTeardown = vi.fn();
     const host = await render(vi.fn(), snap(), { onTeardown });
-    const btn = buttonByText(host, '收尾…')!;
+    const btn = buttonByText(host, '收尾')!;
     expect(btn.disabled).toBe(false);
 
     await act(async () => {
@@ -325,7 +325,7 @@ describe('TowerPill · 写动作与二次确认', () => {
     expect(onTeardown).not.toHaveBeenCalled();
 
     await act(async () => {
-      buttonByText(dialogWith('收尾（拆除塔）？'), '收尾…')!.click();
+      buttonByText(dialogWith('收尾（拆除塔）？'), '收尾')!.click();
     });
     expect(onTeardown).toHaveBeenCalledTimes(1);
   });
