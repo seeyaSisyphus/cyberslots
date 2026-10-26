@@ -1,0 +1,539 @@
+/**
+ * dataTools（get_console / get_network / get_storage 的纯整形与脱敏）单测。
+ *
+ * 只测从 BrowserService 搬出的纯函数：切片口径、脱敏（URL/header/postData/正文
+ * 内嵌 URL）、includeBody 的 base64 解码与截断、values 开关。接线（采集/取体/
+ * 落盘/日志）留在 BrowserService，由既有 BrowserService.test.ts 覆盖。
+ *
+ * 「能红」纪律（契约 203）：每个用例注释写明变异点与预期红。
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import type { WebConsoleEntry, WebNetworkEntry } from '@shared/webBrowser';
+
+import {
+  NETWORK_BODY_UNAVAILABLE_TEXT,
+  formatConsoleResult,
+  formatErrorEntriesResult,
+  formatNetworkResult,
+  formatStorageResult,
+  type NetworkBodyOutcome,
+} from './dataTools';
+import { BUDGET } from './policy';
+
+function consoleEntry(over: Partial<WebConsoleEntry> = {}): WebConsoleEntry {
+  return { id: 1, level: 'info', text: 'hello', ts: 1, ...over };
+}
+
+function netEntry(over: Partial<WebNetworkEntry> = {}): WebNetworkEntry {
+  return {
+    id: 'n1',
+    method: 'GET',
+    url: 'https://a.example/api',
+    type: 'XHR',
+    status: 200,
+    reqHeaders: {},
+    resHeaders: {},
+    ts: 1,
+    ...over,
+  };
+}
+
+describe('formatConsoleResult', () => {
+  it('取最近 limit 条（slice(-limit)），count 与 JSON count 同步', () => {
+    // 变异点：`snap.console.slice(-limit)` 改成 `slice(0, limit)`
+    // → entries 变成 [0,1,2] → 预期红。
+    const console = Array.from({ length: 10 }, (_, i) => consoleEntry({ id: i, ts: i }));
+    const out = formatConsoleResult({ url: 'https://a.example/', title: 't', console }, 3);
+    expect(out.count).toBe(3);
+    const parsed = JSON.parse(out.text) as { count: number; entries: Array<{ id: number }> };
+    expect(parsed.count).toBe(3);
+    expect(parsed.entries.map((e) => e.id)).toEqual([7, 8, 9]);
+  });
+
+  it('正文内嵌 URL 打码敏感 query 并剥 hash；source 同口径；snap.url 同口径', () => {
+    // 变异点：删掉 redactTextUrls / redactUrlForTool（原样透传）
+    // → SECRET 出现在回执里 → 预期红。
+    // 变异点：换成 stripUrlSensitive（整段剥 query）→ `token=***` 断言红。
+    const out = formatConsoleResult(
+      {
+        url: 'https://a.example/?session=S1#frag',
+        title: 't',
+        console: [
+          consoleEntry({
+            id: 5,
+            text: 'boom https://a.example/p?token=SECRET#frag',
+            source: 'https://b.example/x?api_key=K&q=1#h',
+          }),
+        ],
+      },
+      10,
+    );
+    expect(out.text).not.toContain('SECRET');
+    expect(out.text).not.toContain('#frag');
+    const parsed = JSON.parse(out.text) as {
+      url: string;
+      entries: Array<{ text: string; source?: string }>;
+    };
+    expect(parsed.url).toContain('session=***');
+    expect(parsed.url).not.toContain('#frag');
+    expect(parsed.entries[0]!.text).toContain('token=***');
+    expect(parsed.entries[0]!.source).toContain('api_key=***');
+    expect(parsed.entries[0]!.source).toContain('q=1');
+    expect(parsed.entries[0]!.source).not.toContain('#h');
+  });
+
+  it('无 source 的条目保持 undefined（JSON 不出现 source 键）', () => {
+    const out = formatConsoleResult(
+      { url: 'https://a.example/', title: 't', console: [consoleEntry()] },
+      10,
+    );
+    expect(out.text).not.toContain('"source"');
+  });
+});
+
+describe('formatConsoleResult：正文行内密钥掩码', () => {
+  it('console text 的 password / Bearer 打码，URL 仍按 full 档打码 query 并剥 hash', () => {
+    // 变异点：只保留 redactTextUrls、不接 maskSensitiveInlineText
+    // → hunter2 / Bearer 全量透出 → 预期红。
+    const out = formatConsoleResult(
+      {
+        url: 'https://a.example/',
+        title: 't',
+        console: [
+          consoleEntry({
+            text:
+              'login failed password=hunter2 Authorization: Bearer abcdefghijkl ' +
+              'https://a.example/p?token=URLSECRET#frag',
+          }),
+        ],
+      },
+      10,
+    );
+    const text = (JSON.parse(out.text) as { entries: Array<{ text: string }> }).entries[0]!.text;
+    expect(text).not.toContain('hunter2');
+    expect(text).not.toContain('Bearer abcdefghijkl');
+    expect(text).not.toContain('URLSECRET');
+    expect(text).not.toContain('#frag');
+    expect(text).toContain('Bearer abcd'); // 首四位保留（可辨认是哪把 key）
+    expect(text).toContain('token=***');
+  });
+});
+
+describe('formatErrorEntriesResult', () => {
+  it('console/network 错误共用 20 条上限与脱敏出口（变异点：不截断或原样透传 → count/敏感断言红）', () => {
+    const out = formatErrorEntriesResult(
+      { url: 'https://a.example/x?token=URLSECRET#frag', title: 't' },
+      Array.from({ length: 21 }, (_, index) =>
+        `err-${index} password=hunter2 https://a.example/y?api_key=SECRET#h`,
+      ),
+    );
+    const parsed = JSON.parse(out.text) as {
+      url: string;
+      count: number;
+      entries: string[];
+    };
+    expect(out.count).toBe(20);
+    expect(parsed.count).toBe(20);
+    expect(parsed.entries[0]).toContain('err-1');
+    expect(parsed.entries[19]).toContain('err-20');
+    expect(out.text).not.toContain('hunter2');
+    expect(out.text).not.toContain('URLSECRET');
+    expect(out.text).not.toContain('api_key=SECRET');
+    expect(out.text).not.toContain('#frag');
+  });
+});
+
+describe('formatNetworkResult：脱敏', () => {
+  it('Authorization / Set-Cookie 恒打码；postData 敏感键打码；URL 敏感 query 打码', () => {
+    // 变异点：reqHeaders/resHeaders 不脱敏 → "Bearer T" 出现 → 预期红；
+    // 变异点：postData 不脱敏 → hunter2 出现 → 预期红。
+    const out = formatNetworkResult(
+      {
+        url: 'https://a.example/page?token=T',
+        title: 't',
+        network: [
+          netEntry({
+            url: 'https://a.example/api?token=Q',
+            reqHeaders: { Authorization: 'Bearer T', Accept: 'application/json' },
+            resHeaders: { 'Set-Cookie': 'a=1' },
+            postData: JSON.stringify({ password: 'hunter2', q: '1' }),
+          }),
+        ],
+      },
+      10,
+      false,
+    );
+    expect(out.text).not.toContain('Bearer T');
+    expect(out.text).not.toContain('hunter2');
+    const parsed = JSON.parse(out.text) as {
+      entries: Array<{
+        url: string;
+        reqHeaders: Record<string, string>;
+        resHeaders: Record<string, string>;
+        postData?: string;
+      }>;
+    };
+    const e = parsed.entries[0]!;
+    expect(e.url).toContain('token=***');
+    expect(e.reqHeaders.Authorization).toBe('***');
+    expect(e.reqHeaders.Accept).toBe('application/json');
+    expect(e.resHeaders['Set-Cookie']).toBe('***');
+    expect(e.postData).toContain('"password":"***"');
+    expect(e.postData).toContain('"q":"1"');
+  });
+
+  it('includeBody=false：条目不挂 body / bodyUnavailable', () => {
+    // 变异点：无条件挂 bodyUnavailable → `"body" in entry` 断言红。
+    const out = formatNetworkResult(
+      { url: 'https://a.example/', title: 't', network: [netEntry()] },
+      10,
+      false,
+    );
+    const parsed = JSON.parse(out.text) as { entries: Array<Record<string, unknown>> };
+    expect('body' in parsed.entries[0]!).toBe(false);
+    expect('bodyUnavailable' in parsed.entries[0]!).toBe(false);
+  });
+
+  it('limit 取最近 N 条：3 条缓冲 + limit=2 → 最终 JSON 只含最后两条', () => {
+    // 变异点：`snap.network.slice(-limit)` 改成 `slice(0, limit)` → id 断言红；
+    // 变异点：count 用缓冲全量而非切片长度 → 两处 count 断言红。
+    const network = [
+      netEntry({ id: 'n1', ts: 1 }),
+      netEntry({ id: 'n2', ts: 2 }),
+      netEntry({ id: 'n3', ts: 3 }),
+    ];
+    const out = formatNetworkResult(
+      { url: 'https://a.example/', title: 't', network },
+      2,
+      false,
+    );
+    const parsed = JSON.parse(out.text) as {
+      count: number;
+      entries: Array<{ id: string }>;
+    };
+    expect(out.count).toBe(2);
+    expect(parsed.count).toBe(2);
+    expect(parsed.entries.map((e) => e.id)).toEqual(['n2', 'n3']);
+  });
+
+  it('includeBody=false 的最终 JSON 也不泄露：敏感头名整值打码 + 头内行内凭据/URL query + postData 兜底', () => {
+    // 变异点：redactHeaders 只认 authorization/cookie/set-cookie → X-Api-Key 等四条断言红；
+    // 变异点：普通头值原样透传 → X-Note / Referer 断言红；
+    // 变异点：redactPostDataLike 不再做行内兜底 → postData 里的 Bearer/ghp_/POSTSECRET 断言红。
+    const out = formatNetworkResult(
+      {
+        url: 'https://a.example/',
+        title: 't',
+        network: [
+          netEntry({
+            url: 'https://a.example/api?token=URLSECRET#frag',
+            reqHeaders: {
+              'X-Api-Key': 'sk-live-abcdefghij',
+              'Proxy-Authorization': 'Basic dXNlcjpwYXNz',
+              'X-Auth-Token': 'tok-1234567890',
+              'X-CSRF-Token': 'csrf-1234567890',
+              'X-Note': 'Authorization: Bearer abcdefghijkl',
+              Referer: 'https://a.example/from?token=REFSECRET&q=1#frag',
+              Accept: 'application/json',
+            },
+            resHeaders: { 'Set-Cookie': 'sid=1', 'X-Request-Id': 'req-1' },
+            postData:
+              'raw Bearer abcdefghijkl ghp_abcdefghij https://a.example/p?token=POSTSECRET#frag',
+          }),
+        ],
+      },
+      10,
+      false,
+    );
+    const parsed = JSON.parse(out.text) as {
+      entries: Array<{
+        url: string;
+        reqHeaders: Record<string, string>;
+        resHeaders: Record<string, string>;
+        postData?: string;
+      }>;
+    };
+    const e = parsed.entries[0]!;
+    expect(e.reqHeaders['X-Api-Key']).toBe('***');
+    expect(e.reqHeaders['Proxy-Authorization']).toBe('***');
+    expect(e.reqHeaders['X-Auth-Token']).toBe('***');
+    expect(e.reqHeaders['X-CSRF-Token']).toBe('***');
+    expect(e.reqHeaders.Accept).toBe('application/json');
+    expect(e.reqHeaders['X-Note']).not.toContain('Bearer abcdefghijkl');
+    expect(e.reqHeaders.Referer).not.toContain('REFSECRET');
+    expect(e.reqHeaders.Referer).not.toContain('#frag');
+    expect(e.reqHeaders.Referer).toContain('q=1');
+    expect(e.resHeaders['X-Request-Id']).toBe('req-1');
+    expect(e.url).toContain('token=***');
+    expect(e.postData).not.toContain('Bearer abcdefghijkl');
+    expect(e.postData).not.toContain('ghp_abcdefghij');
+    expect(e.postData).not.toContain('POSTSECRET');
+    expect(e.postData).not.toContain('#frag');
+    expect(e.postData).toContain('token=***');
+    // 最终 JSON 全文（而非单字段）逐条核对：任何密钥/URL 敏感值都不得出现
+    for (const secret of [
+      'sk-live-abcdefghij',
+      'dXNlcjpwYXNz',
+      'tok-1234567890',
+      'csrf-1234567890',
+      'abcdefghijkl',
+      'ghp_abcdefghij',
+      'REFSECRET',
+      'POSTSECRET',
+      'URLSECRET',
+      '#frag',
+    ]) {
+      expect(out.text).not.toContain(secret);
+    }
+    expect('body' in e).toBe(false);
+  });
+});
+
+describe('formatNetworkResult：includeBody 正文', () => {
+  it('base64 正文就地解码 + 超预算截断并重算 bodyTruncated', () => {
+    // 变异点：跳过 Buffer.from(base64) 解码 → body 是 base64 串 → 前缀断言红；
+    // 变异点：不重算 bodyTruncated（沿用条目原值 false）→ 断言红。
+    const text = 'y'.repeat(BUDGET.networkBodyMaxChars + 1_000);
+    const bodies = new Map<string, NetworkBodyOutcome>([
+      ['n1', { body: Buffer.from(text, 'utf8').toString('base64'), base64Encoded: true }],
+    ]);
+    const out = formatNetworkResult(
+      { url: 'https://a.example/', title: 't', network: [netEntry({ bodyTruncated: false })] },
+      10,
+      true,
+      bodies,
+    );
+    const e = (JSON.parse(out.text) as { entries: Array<{ body: string; bodyTruncated: boolean }> })
+      .entries[0]!;
+    expect(e.body.startsWith('y'.repeat(BUDGET.networkBodyMaxChars))).toBe(true);
+    expect(e.body).toContain(`…[已截断 1000 字符]`);
+    expect(e.bodyTruncated).toBe(true);
+  });
+
+  it('恰好等于预算不截断（边界是 >，不是 >=）', () => {
+    // 变异点：`text.length > BUDGET.networkBodyMaxChars` 改成 `>=`
+    // → 追加截断标记且 bodyTruncated 变 true → 预期红。
+    const text = 'z'.repeat(BUDGET.networkBodyMaxChars);
+    const bodies = new Map<string, NetworkBodyOutcome>([
+      ['n1', { body: text, base64Encoded: false }],
+    ]);
+    const out = formatNetworkResult(
+      { url: 'https://a.example/', title: 't', network: [netEntry()] },
+      10,
+      true,
+      bodies,
+    );
+    const e = (JSON.parse(out.text) as { entries: Array<{ body: string; bodyTruncated: boolean }> })
+      .entries[0]!;
+    expect(e.body).toBe(text);
+    expect(e.bodyTruncated).toBe(false);
+  });
+
+  it('取体失败给明确原因；未提供 outcome 回落既有兜底文案', () => {
+    // 变异点：忽略 outcome.unavailable（一律用兜底文案）→ 首条断言红。
+    const bodies = new Map<string, NetworkBodyOutcome>([
+      ['n1', { unavailable: '请求仍在加载（未收到 loadingFinished）' }],
+    ]);
+    const out = formatNetworkResult(
+      {
+        url: 'https://a.example/',
+        title: 't',
+        network: [netEntry({ id: 'n1' }), netEntry({ id: 'n2' })],
+      },
+      10,
+      true,
+      bodies,
+    );
+    const entries = (JSON.parse(out.text) as {
+      entries: Array<{ bodyUnavailable?: string }>;
+    }).entries;
+    expect(entries[0]!.bodyUnavailable).toBe('请求仍在加载（未收到 loadingFinished）');
+    expect(entries[1]!.bodyUnavailable).toBe(NETWORK_BODY_UNAVAILABLE_TEXT);
+  });
+});
+
+describe('formatNetworkResult：正文脱敏（断言最终 JSON）', () => {
+  it('body 同时做行内密钥掩码与 URL query/hash 脱敏', () => {
+    // 变异点：body 只截断不脱敏（或只做 URL 脱敏）→ hunter2 / Bearer 全量 /
+    // ghp_ 全量 / URLSECRET / #frag 出现在最终 JSON → 预期红。
+    const text = [
+      'Authorization: Bearer abcdefghijkl',
+      'password=hunter2',
+      '{"token":"ghp_abcdefghij"}',
+      'https://a.example/p?token=URLSECRET&q=1#frag',
+    ].join('\n');
+    const bodies = new Map<string, NetworkBodyOutcome>([
+      ['n1', { body: text, base64Encoded: false }],
+    ]);
+    const out = formatNetworkResult(
+      { url: 'https://a.example/', title: 't', network: [netEntry()] },
+      10,
+      true,
+      bodies,
+    );
+    const e = (JSON.parse(out.text) as {
+      entries: Array<{ body: string; bodyTruncated: boolean }>;
+    }).entries[0]!;
+    expect(e.body).not.toContain('Bearer abcdefghijkl');
+    expect(e.body).not.toContain('hunter2');
+    expect(e.body).not.toContain('ghp_abcdefghij');
+    expect(e.body).not.toContain('URLSECRET');
+    expect(e.body).not.toContain('#frag');
+    expect(e.body).toContain('Bearer abcd'); // 首四位保留
+    expect(e.body).toContain('token=***'); // 敏感 query 打码
+    expect(e.body).toContain('q=1'); // 非敏感 query 保留
+    expect(e.bodyTruncated).toBe(false);
+  });
+
+  it('先脱敏后截断：bodyTruncated 仍按原文真实长度（脱敏缩短不掩盖超预算）', () => {
+    // 变异点：先 truncate 再脱敏 → 原 URL 的 token 明文留在正文里 → 预期红；
+    // 变异点：bodyTruncated 改用脱敏后长度 → 脱敏后已回到预算内 → false → 预期红。
+    const base = `https://a.example/p?token=${'S'.repeat(200)}#frag`;
+    const text = base + 'x'.repeat(BUDGET.networkBodyMaxChars + 1 - base.length);
+    expect(text.length).toBe(BUDGET.networkBodyMaxChars + 1);
+    const bodies = new Map<string, NetworkBodyOutcome>([
+      ['n1', { body: text, base64Encoded: false }],
+    ]);
+    const out = formatNetworkResult(
+      { url: 'https://a.example/', title: 't', network: [netEntry()] },
+      10,
+      true,
+      bodies,
+    );
+    const e = (JSON.parse(out.text) as {
+      entries: Array<{ body: string; bodyTruncated: boolean }>;
+    }).entries[0]!;
+    expect(e.bodyTruncated).toBe(true); // 原文 4001 > 预算
+    expect(e.body).not.toContain('SSSS');
+    expect(e.body).not.toContain('#frag');
+    expect(e.body).toContain('token=***');
+    expect(e.body).not.toContain('…[已截断'); // 脱敏后长度已回到预算内
+  });
+
+  it('error 与 bodyUnavailable 同走 redactErrorEntry 出口（行内掩码 + 剥 query/hash + 限长）', () => {
+    // 变异点：error 原样透传 → ERRSECRET / hunter2 / Bearer 全量出现 → 预期红；
+    // 变异点：bodyUnavailable 只做 redactTextUrls → Bearer 全量出现 → 预期红。
+    const bodies = new Map<string, NetworkBodyOutcome>([
+      [
+        'n1',
+        {
+          unavailable:
+            '取体失败 https://a.example/y?api_key=KEYSECRET#h ' +
+            'Authorization: Bearer abcdefghijkl password=hunter2',
+        },
+      ],
+    ]);
+    const out = formatNetworkResult(
+      {
+        url: 'https://a.example/',
+        title: 't',
+        network: [
+          netEntry({
+            error:
+              'net::ERR https://a.example/x?token=ERRSECRET#frag ' +
+              'password=hunter2 Authorization: Bearer abcdefghijkl',
+          }),
+        ],
+      },
+      10,
+      true,
+      bodies,
+    );
+    const e = (JSON.parse(out.text) as {
+      entries: Array<{ error?: string; bodyUnavailable?: string }>;
+    }).entries[0]!;
+    expect(e.error).not.toContain('ERRSECRET');
+    expect(e.error).not.toContain('#frag');
+    expect(e.error).not.toContain('hunter2');
+    expect(e.error).not.toContain('Bearer abcdefghijkl');
+    expect(e.error).toContain('https://a.example/x'); // 剥 query 但保留 URL 主体
+    expect(e.bodyUnavailable).not.toContain('KEYSECRET');
+    expect(e.bodyUnavailable).not.toContain('#h');
+    expect(e.bodyUnavailable).not.toContain('hunter2');
+    expect(e.bodyUnavailable).not.toContain('Bearer abcdefghijkl');
+    expect(e.bodyUnavailable).toContain('取体失败');
+  });
+
+  it('error 超长按 errorEntryMaxChars 截断（限长与掩码同一出口）', () => {
+    // 变异点：error 不截断 → 全长 E 串与 500 上限断言红。
+    const out = formatNetworkResult(
+      {
+        url: 'https://a.example/',
+        title: 't',
+        network: [netEntry({ error: 'E'.repeat(BUDGET.errorEntryMaxChars + 50) })],
+      },
+      10,
+      false,
+    );
+    const e = (JSON.parse(out.text) as { entries: Array<{ error?: string }> }).entries[0]!;
+    expect(e.error!.startsWith('E'.repeat(BUDGET.errorEntryMaxChars))).toBe(true);
+    expect(e.error).toContain('…[已截断 50 字符]');
+  });
+});
+
+describe('formatNetworkResult：结构化 postData 敏感键', () => {
+  it('支付字段与数字 token 也按敏感键打码，普通数字字段保留', () => {
+    const out = formatNetworkResult(
+      {
+        url: 'https://a.example/',
+        title: 't',
+        network: [
+          netEntry({
+            postData: JSON.stringify({
+              cardNumber: '4111111111111111',
+              cvv: 123,
+              token: 987654321,
+              amount: 42,
+            }),
+          }),
+        ],
+      },
+      10,
+      false,
+    );
+    const text = (JSON.parse(out.text) as { entries: Array<{ postData: string }> }).entries[0]!.postData;
+    expect(text).not.toContain('4111111111111111');
+    expect(text).not.toContain('987654321');
+    expect(text).toContain('"cvv":"***"');
+    expect(text).toContain('"token":"***"');
+    expect(text).toContain('"amount":42');
+  });
+});
+
+describe('formatStorageResult', () => {
+  const snap = {
+    origin: 'https://a.example',
+    entries: [
+      ['token', 'abcd1234', 8],
+      ['k', 'v', 1],
+    ] as Array<[string, string, number]>,
+  };
+
+  it('values=true：回传 value 且保留 chars', () => {
+    // 变异点：`...(values ? { value } : {})` 改成恒不带 value → 断言红。
+    const out = formatStorageResult(snap, true);
+    expect(out.count).toBe(2);
+    const parsed = JSON.parse(out.text) as {
+      origin: string;
+      values: boolean;
+      entries: Array<{ key: string; chars: number; value?: string }>;
+    };
+    expect(parsed.origin).toBe('https://a.example');
+    expect(parsed.values).toBe(true);
+    expect(parsed.entries[0]).toEqual({ key: 'token', chars: 8, value: 'abcd1234' });
+  });
+
+  it('values=false：条目无 value 键（只给 key/chars），values 标记为 false', () => {
+    // 变异点：无条件带 value → `"value" in entry` 断言红。
+    const out = formatStorageResult(snap, false);
+    const parsed = JSON.parse(out.text) as {
+      values: boolean;
+      entries: Array<Record<string, unknown>>;
+    };
+    expect(parsed.values).toBe(false);
+    expect('value' in parsed.entries[0]!).toBe(false);
+    expect(parsed.entries[0]).toMatchObject({ key: 'token', chars: 8 });
+  });
+});

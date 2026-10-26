@@ -2,7 +2,7 @@
  * BrowserService 日常浏览器模式单测：宿主按 settings.browserUseMode 切换、
  * 只认领空白页（不抢用户正在用的标签）、select_page 接续用户标签、回收时不
  * 关闭用户原有页面（本会话新建的标签才关）。electron / playwright-core /
- * hostFactory / logger 全部 mock，page 层用轻量 fake。
+ * hostFactory / logger 全部 mock，page 层用共享替身（__fixtures__/fakePage.ts）。
  */
 
 import { mkdtempSync } from 'node:fs';
@@ -33,62 +33,14 @@ vi.mock('../log/logger', () => ({
 }));
 
 import { BrowserService } from './BrowserService';
+// 共享 Page 替身（契约 204）：原手抄 FakePage 已收敛到 __fixtures__/fakePage.ts。
+import { FakePage } from './__fixtures__/fakePage';
 
 type Send = ReturnType<typeof vi.fn>;
 
 interface ToolResultWire {
   content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>;
   isError?: boolean;
-}
-
-class FakePage {
-  closed = false;
-  readonly gotoCalls: string[] = [];
-  closeCalls = 0;
-  private readonly handlers = new Map<string, () => void>();
-
-  constructor(
-    readonly tag: string,
-    readonly currentUrl: string,
-  ) {}
-
-  isClosed(): boolean {
-    return this.closed;
-  }
-  url(): string {
-    return this.currentUrl;
-  }
-  async title(): Promise<string> {
-    return `${this.tag}-title`;
-  }
-  on(ev: string, cb: () => void): void {
-    this.handlers.set(ev, cb);
-  }
-  off(): void {}
-  async goto(url: string): Promise<void> {
-    this.gotoCalls.push(url);
-  }
-  async setViewportSize(): Promise<void> {}
-  async screenshot(): Promise<Buffer> {
-    return Buffer.from('jpeg-bytes');
-  }
-  async evaluate(): Promise<unknown> {
-    return undefined;
-  }
-  waitForNavigation(): Promise<never> {
-    return new Promise(() => {});
-  }
-  readonly mouse = { wheel: async (): Promise<void> => {} };
-  async click(): Promise<void> {}
-  async fill(): Promise<void> {}
-  async $eval(): Promise<null> {
-    return null;
-  }
-  async close(): Promise<void> {
-    this.closeCalls++;
-    this.closed = true;
-    this.handlers.get('close')?.();
-  }
 }
 
 interface Harness {
@@ -104,7 +56,7 @@ function harness(initial: FakePage[] = []): Harness {
   (svc as unknown as { status: string }).status = 'running';
   const pages = [...initial];
   const newPage = vi.fn(async () => {
-    const p = new FakePage(`P${pages.length + 1}`, 'about:blank');
+    const p = new FakePage(`P${pages.length + 1}`);
     pages.push(p);
     return p;
   });
@@ -132,8 +84,8 @@ describe('日常浏览器模式（browserUseMode=everyday）', () => {
   });
 
   it('只认领空白页：用户正在用的标签绝不被抢，回收时认领的空白页也不关', async () => {
-    const userTab = new FakePage('user', 'https://u.example/');
-    const blankTab = new FakePage('blank', 'about:blank');
+    const userTab = new FakePage('user', { url: 'https://u.example/' });
+    const blankTab = new FakePage('blank');
     const { svc, newPage } = harness([userTab, blankTab]);
 
     await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
@@ -149,7 +101,7 @@ describe('日常浏览器模式（browserUseMode=everyday）', () => {
   });
 
   it('只有用户非空白标签时直接新开（绝不抢），新开的标签回收时关闭', async () => {
-    const userTab = new FakePage('user', 'https://u.example/');
+    const userTab = new FakePage('user', { url: 'https://u.example/' });
     const { svc, pages, newPage } = harness([userTab]);
 
     await svc.execute('s1', 'navigate_page', { url: 'https://b.example/' });
@@ -163,21 +115,28 @@ describe('日常浏览器模式（browserUseMode=everyday）', () => {
   });
 
   it('select_page 接续用户标签：切换后回收不关用户页，会话自建页先关闭', async () => {
-    const userTab = new FakePage('user', 'https://u.example/');
+    const userTab = new FakePage('user', { url: 'https://u.example/' });
     const { svc, pages, newPage } = harness([userTab]);
 
     await svc.execute('s1', 'navigate_page', { url: 'https://b.example/' });
     const agentTab = pages.find((p) => p !== userTab)!;
 
-    // 非法/越界参数给引导文案
+    type Listed = { pageId: string; url: string; active: boolean; owner: string };
+    const listed = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Listed[];
+    const userPageId = listed.find((e) => e.url === 'https://u.example/')!.pageId;
+    expect(listed.find((e) => e.owner === 'self')).toBeTruthy();
+    expect(listed.find((e) => e.url === 'https://u.example/')).toMatchObject({ owner: 'unclaimed' });
+
+    // 非法/不存在参数给可行动文案（index 已移除）
     const bad1 = await svc.execute('s1', 'select_page', {});
     expect(bad1.isError).toBe(true);
-    expect(textOf(bad1)).toContain('index');
-    const bad2 = await svc.execute('s1', 'select_page', { index: 5 });
+    expect(textOf(bad1)).toContain('pageId');
+    const bad2 = await svc.execute('s1', 'select_page', { pageId: 'p-missing-0' });
     expect(bad2.isError).toBe(true);
+    expect(textOf(bad2)).toContain('不可用');
 
-    // 切换到用户标签（index=0）
-    const ok = await svc.execute('s1', 'select_page', { index: 0 });
+    // 按 pageId 切换到用户标签
+    const ok = await svc.execute('s1', 'select_page', { pageId: userPageId });
     expect(ok.isError).toBeUndefined();
     expect(textOf(ok)).toContain('user-title');
     expect(agentTab.closed).toBe(true); // 会话自建标签在切换时关闭
@@ -190,5 +149,40 @@ describe('日常浏览器模式（browserUseMode=everyday）', () => {
 
     await svc.releaseSession('s1');
     expect(userTab.closed).toBe(false); // 接管的用户标签回收不关
+  });
+
+  it('everyday close_page：接管的用户标签拒绝关闭，本会话自建页可关', async () => {
+    const userTab = new FakePage('user', { url: 'https://u.example/' });
+    const { svc, pages } = harness([userTab]);
+
+    await svc.execute('s1', 'navigate_page', { url: 'https://b.example/' });
+    type Listed = { pageId: string; url: string; owned: boolean; owner: string };
+    const first = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Listed[];
+    const userPageId = first.find((e) => e.url === 'https://u.example/')!.pageId;
+
+    // 认领用户页 → 自建页在切换时关闭；再 new_page 得到一个自建页（用户页不关）。
+    const sel = await svc.execute('s1', 'select_page', { pageId: userPageId });
+    expect(sel.isError).toBeUndefined();
+    const beforeNew = new Set(pages);
+    const created = await svc.execute('s1', 'new_page', { url: 'https://c.example/' });
+    expect(created.isError).toBeUndefined();
+    // 必须取**本次 new_page 新增的页**：旧实现取 pages.find(p => p !== userTab)
+    // 会拿到 select_page 时已关闭的旧自建页，close 断言恒真（假绿）。
+    const agentTab = pages.find((p) => !beforeNew.has(p));
+    expect(agentTab).toBeDefined();
+
+    const listed = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Listed[];
+    const agentPageId = listed.find((e) => e.owned)!.pageId;
+    expect(listed.find((e) => e.pageId === userPageId)).toMatchObject({ owned: false });
+
+    // 用户原有标签：即使已被本会话认领，也不允许 agent 关闭。
+    const denied = await svc.execute('s1', 'close_page', { pageId: userPageId });
+    expect(denied.isError).toBe(true);
+    expect(textOf(denied)).toContain('用户原有标签页受保护');
+    expect(userTab.closed).toBe(false);
+
+    const closed = await svc.execute('s1', 'close_page', { pageId: agentPageId });
+    expect(closed.isError).toBeUndefined();
+    expect(agentTab!.closed).toBe(true);
   });
 });

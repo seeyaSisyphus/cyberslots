@@ -8,14 +8,19 @@
  * - select_page 拒绝（控制范围只到活动 tab）；list_pages 只列本会话 tab；
  * - policy 三档闸口与受管模式同约束：白名单外 navigate 强制审批（approve 通道），
  *   白名单内直通。
- * electron / playwright-core / hostFactory / logger 全部 mock，page 层用轻量 fake。
+ * electron / playwright-core / hostFactory / logger 全部 mock，page 层用共享替身
+ * （__fixtures__/fakePage.ts）。
  */
 
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 vi.mock('electron', () => ({
   app: { getPath: () => mkdtempSync(join(tmpdir(), 'cyberslots-browser-builtin-test-')) },
@@ -26,7 +31,7 @@ vi.mock('playwright-core', () => ({ chromium: { connectOverCDP: vi.fn() } }));
 const ensureAgentTab = vi.fn<(sessionId: string, root: string) => Promise<{ targetId: string } | null>>();
 const agentViewReady = vi.fn<(sessionId: string) => boolean>();
 const onAgentViewReady = vi.fn<(sessionId: string, cb: () => void) => () => void>();
-const agentListTabs = vi.fn<(sessionId: string) => Array<{ targetId: string; tabId: string; sessionId: string; webContentsId: number; url: string; title: string; owner: 'user' | 'agent'; active: boolean }>>();
+const agentListTabs = vi.fn<(sessionId: string) => Array<{ targetId: string; tabId: string; epoch: number; sessionId: string; webContentsId: number; url: string; title: string; owner: 'user' | 'agent'; active: boolean }>>();
 const agentNewTab = vi.fn<(sessionId: string, root: string) => Promise<{ targetId: string; tabId: string } | null>>();
 const agentCloseTab = vi.fn<(sessionId: string, tabId: string) => Promise<boolean>>();
 const closeAgentTabs = vi.fn<(sessionId: string) => void>();
@@ -57,7 +62,8 @@ vi.mock('../log/logger', () => ({
 }));
 
 import { BrowserService } from './BrowserService';
-import { log } from '../log/logger';
+import { probeNavigatedDocument } from './navProbe';
+import { FakePage, fakeCdpSession } from './__fixtures__/fakePage';
 
 type Send = ReturnType<typeof vi.fn>;
 
@@ -66,76 +72,26 @@ interface ToolResultWire {
   isError?: boolean;
 }
 
-class FakePage {
-  closed = false;
-  readonly gotoCalls: string[] = [];
-  readonly clickCalls: Array<{ selector?: string; options?: { force?: boolean } }> = [];
-  closeCalls = 0;
-  private readonly handlers = new Map<string, () => void>();
+// 共享 Page 替身（契约 204）：原手抄 FakePage/LostLifecyclePage 已收敛到
+// __fixtures__/fakePage.ts。差异用 options 显式声明（evaluate / goto 语义）。
 
-  constructor(
-    readonly targetId: string,
-    readonly currentUrl: string,
-  ) {}
-
-  isClosed(): boolean {
-    return this.closed;
-  }
-  url(): string {
-    return this.currentUrl;
-  }
-  async title(): Promise<string> {
-    return `${this.targetId}-title`;
-  }
-  on(ev: string, cb: () => void): void {
-    this.handlers.set(ev, cb);
-  }
-  off(): void {}
-  async goto(url: string): Promise<void> {
-    this.gotoCalls.push(url);
-  }
-  async setViewportSize(): Promise<void> {}
-  async screenshot(): Promise<Buffer> {
-    return Buffer.from('jpeg-bytes');
-  }
-  async evaluate(): Promise<unknown> {
-    return true; // builtin 页可用性探测（isPageOperational）
-  }
-  waitForNavigation(): Promise<never> {
-    return new Promise(() => {});
-  }
-  readonly mouse = { wheel: async (): Promise<void> => {} };
-  async click(selector?: string, options?: { force?: boolean }): Promise<void> {
-    this.clickCalls.push({ selector, options });
-  }
-  async fill(): Promise<void> {}
-  async $eval(): Promise<null> {
-    return null;
-  }
-  async close(): Promise<void> {
-    this.closeCalls++;
-    this.closed = true;
-    this.handlers.get('close')?.();
-  }
+/** 内置宿主页面：evaluate 恒 true（isPageOperational 的页可用性探测）。 */
+function builtinPage(tag: string, url = 'about:blank'): FakePage {
+  return new FakePage(tag, { url, evaluate: () => true });
 }
 
 /** goto 永不 settle 的页面：模拟内置宿主跨域重定向链丢 Page.lifecycleEvent ——
  *  playwright 的 domcontentloaded 档位永远不满足（2026-08-22 sample-web 会话回归）。 */
-class LostLifecyclePage extends FakePage {
-  constructor(targetId: string) {
-    super(targetId, 'https://slow.example/ui');
-  }
-  override goto(url: string): Promise<void> {
-    this.gotoCalls.push(url);
-    return new Promise<void>(() => {}); // 永不 settle：domcontentloaded 档位永远不满足
-  }
-  override async evaluate(script?: string): Promise<unknown> {
-    if (typeof script === 'string' && script.includes('readyState')) {
-      // 文档就绪探针：新文档已落在目标 host 且 complete
-      return { href: 'https://slow.example/ui/', rs: 'complete', ageMs: 0 };
-    }
-    return true; // builtin 页可用性探测（isPageOperational）
-  }
+function lostLifecyclePage(tag: string): FakePage {
+  return new FakePage(tag, {
+    url: 'https://slow.example/ui',
+    goto: 'hang',
+    evaluate: (pageFunction) =>
+      typeof pageFunction === 'string' && pageFunction.includes('readyState')
+        ? // 文档就绪探针：新文档已落在目标 host 且 complete
+          { href: 'https://slow.example/ui/', rs: 'complete', ageMs: 0 }
+        : true, // builtin 页可用性探测（isPageOperational）
+  });
 }
 
 interface Harness {
@@ -144,16 +100,8 @@ interface Harness {
   pages: FakePage[];
   ctx: { pages: () => FakePage[]; newPage: Send; newCDPSession: (p: FakePage) => Promise<unknown> };
 }
-/** 页面级 CDP 会话 fake：Target.getTargetInfo 回读该页的桥 targetId（映射唯一通道）。 */
-function fakeCdpFor(page: FakePage): { send: (m: string) => Promise<unknown>; detach: () => Promise<void> } {
-  return {
-    send: async (m: string) => (m === 'Target.getTargetInfo' ? { targetInfo: { targetId: page.targetId } } : {}),
-    detach: async () => {},
-  };
-}
-
-function harness(): Harness {
-  const store = { get: () => ({ browserUse: { enabled: true, mode: 'builtin', warmStart: true, navWhitelist: [], agentTabs: true, devtoolsReadPolicy: 'ask' }, claudeMcpConfig: '' }) };
+function harness(opts: { agentTabs?: boolean } = {}): Harness {
+  const store = { get: () => ({ browserUse: { enabled: true, mode: 'builtin', warmStart: true, navWhitelist: [], agentTabs: opts.agentTabs ?? true, devtoolsReadPolicy: 'ask' }, claudeMcpConfig: '' }) };
   const svc = new BrowserService(store as never, undefined);
   (svc as unknown as { status: string }).status = 'running';
   const pages: FakePage[] = [];
@@ -162,7 +110,7 @@ function harness(): Harness {
     newPage: vi.fn(async () => {
       throw new Error('builtin 模式绝不应 newPage（Target.createTarget 桥层恒拒）');
     }),
-    newCDPSession: async (p: FakePage) => fakeCdpFor(p),
+    newCDPSession: async (p: FakePage) => fakeCdpSession(p),
   };
   (svc as unknown as { pwBrowser: unknown }).pwBrowser = {
     isConnected: () => true,
@@ -213,17 +161,38 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
     expect(svc.getState().mode).toBe('builtin');
   });
 
+  it('无 PageRef 的 inspect host 只读 agentListTabs metadata，不绑定或创建页面', async () => {
+    const { svc, ctx } = harness();
+    agentListTabs.mockReturnValue([
+      { targetId: 'background', tabId: 'tab-a', epoch: 1, sessionId: 's1', webContentsId: 1, url: 'https://background.example/', title: '', owner: 'agent', active: false },
+      { targetId: 'active', tabId: 'tab-b', epoch: 1, sessionId: 's1', webContentsId: 2, url: 'https://Active.Example/path', title: '', owner: 'user', active: true },
+    ]);
+    const syncBuiltinPage = vi.fn();
+    (svc as unknown as { syncBuiltinPage: unknown }).syncBuiltinPage = syncBuiltinPage;
+
+    const host = await (svc as unknown as {
+      inspectContextHost: (id: string) => Promise<string>;
+    }).inspectContextHost('s1');
+
+    expect(host).toBe('active.example');
+    expect(syncBuiltinPage).not.toHaveBeenCalled();
+    expect(ensureAgentTab).not.toHaveBeenCalled();
+    expect(ctx.newPage).not.toHaveBeenCalled();
+    expect((svc as unknown as { pages: Map<string, unknown> }).pages.size).toBe(0);
+  });
+
   it('面板不可见 → 静默改用 agent 后台 tab（不请求面板、不等待视图）', async () => {
     const { svc, pages } = harness();
     agentViewReady.mockReturnValue(false);
     agentListTabs.mockReturnValue([]);
     agentNewTab.mockImplementation(async (sessionId: string) => {
-      const p = new FakePage(`builtin-agent-${sessionId}`, 'about:blank');
+      const p = builtinPage(`builtin-agent-${sessionId}`, 'about:blank');
       pages.push(p);
       agentListTabs.mockReturnValue([
         {
           targetId: p.targetId,
           tabId: 'tab-agent',
+          epoch: 1,
           sessionId,
           webContentsId: 31,
           url: 'about:blank',
@@ -249,12 +218,13 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
   it('面板不可见且已有 agent 后台 tab → 复用，不新建、不碰用户活动 tab', async () => {
     const { svc, pages } = harness();
     agentViewReady.mockReturnValue(false);
-    const agentPage = new FakePage('builtin-agent-s1', 'https://agent.example/');
+    const agentPage = builtinPage('builtin-agent-s1', 'https://agent.example/');
     pages.push(agentPage);
     agentListTabs.mockReturnValue([
       {
         targetId: 'builtin-agent-s1',
         tabId: 'tab-agent',
+        epoch: 1,
         sessionId: 's1',
         webContentsId: 11,
         url: 'https://agent.example/',
@@ -277,12 +247,13 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
     agentViewReady.mockReturnValue(false);
     agentListTabs.mockReturnValue([]);
     agentNewTab.mockImplementation(async (sessionId: string) => {
-      const p = new FakePage(`builtin-agent-${sessionId}`, 'about:blank');
+      const p = builtinPage(`builtin-agent-${sessionId}`, 'about:blank');
       pages.push(p);
       agentListTabs.mockReturnValue([
         {
           targetId: p.targetId,
           tabId: 'tab-agent',
+          epoch: 1,
           sessionId,
           webContentsId: 31,
           url: 'about:blank',
@@ -306,11 +277,12 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
 
   it('面板中途收起 → 用户活动页静默转 agent 后台页并携带原 URL', async () => {
     const { svc, pages } = harness();
-    const userPage = new FakePage('builtin-user-s1', 'https://user.example/start');
+    const userPage = builtinPage('builtin-user-s1', 'https://user.example/start');
     pages.push(userPage);
     const userTarget = {
       targetId: userPage.targetId,
       tabId: 'tab-user',
+      epoch: 1,
       sessionId: 's1',
       webContentsId: 21,
       url: userPage.currentUrl,
@@ -326,7 +298,7 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
 
     // 面板收起：用户页转 0×0 不可继续 → 下一次动作静默转 agent 后台页
     agentViewReady.mockReturnValue(false);
-    const agentPage = new FakePage('builtin-agent-s1', 'about:blank');
+    const agentPage = builtinPage('builtin-agent-s1', 'about:blank');
     agentNewTab.mockImplementation(async () => {
       pages.push(agentPage);
       agentListTabs.mockReturnValue([
@@ -334,6 +306,7 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
         {
           targetId: agentPage.targetId,
           tabId: 'tab-agent',
+          epoch: 1,
           sessionId: 's1',
           webContentsId: 22,
           url: 'about:blank',
@@ -362,12 +335,13 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
     agentViewReady.mockReturnValue(false);
     agentListTabs.mockReturnValue([]);
     agentNewTab.mockImplementation(async (sessionId: string) => {
-      const p = new FakePage(`builtin-agent-${sessionId}`, 'about:blank');
+      const p = builtinPage(`builtin-agent-${sessionId}`, 'about:blank');
       pages.push(p);
       agentListTabs.mockReturnValue([
         {
           targetId: p.targetId,
           tabId: 'tab-agent',
+          epoch: 1,
           sessionId,
           webContentsId: 41,
           url: 'about:blank',
@@ -401,7 +375,7 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
     const { svc, pages } = harness();
     // 桥把「s1 的活动 tab」暴露为 playwright 页面（ensureAgentTab 后出现）
     ensureAgentTab.mockImplementation(async (sessionId: string) => {
-      const p = new FakePage(`builtin-wc-${sessionId}`, 'about:blank');
+      const p = builtinPage(`builtin-wc-${sessionId}`, 'about:blank');
       pages.push(p);
       return { targetId: p.targetId };
     });
@@ -417,7 +391,7 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
     const { svc, pages } = harness();
     ensureAgentTab.mockImplementation(async (sessionId: string) => ({ targetId: `builtin-wc-${sessionId}` }));
     // 两个会话的内置 tab 都已暴露（模拟另一会话先有工具活动）
-    pages.push(new FakePage('builtin-wc-s1', 'about:blank'), new FakePage('builtin-wc-s2', 'about:blank'));
+    pages.push(builtinPage('builtin-wc-s1', 'about:blank'), builtinPage('builtin-wc-s2', 'about:blank'));
 
     await svc.execute('s1', 'navigate_page', { url: 'https://one.example/' });
     await svc.execute('s2', 'navigate_page', { url: 'https://two.example/' });
@@ -431,7 +405,7 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
   it('内置 tab 是用户资产：releaseSession 不关页面（ownsPage 恒 false）', async () => {
     const { svc, pages } = harness();
     ensureAgentTab.mockImplementation(async (sessionId: string) => ({ targetId: `builtin-wc-${sessionId}` }));
-    pages.push(new FakePage('builtin-wc-s1', 'about:blank'));
+    pages.push(builtinPage('builtin-wc-s1', 'about:blank'));
 
     await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
     await svc.releaseSession('s1');
@@ -442,7 +416,7 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
 
     it('turnEnded 也关闭本会话 agent tabs（用户 tab 不触碰）', async () => {
       const { svc, pages } = harness();
-      const user = new FakePage('builtin-wc-user', 'about:blank');
+      const user = builtinPage('builtin-wc-user', 'about:blank');
       pages.push(user);
       ensureAgentTab.mockImplementation(async () => ({ targetId: 'builtin-wc-user' }));
 
@@ -454,21 +428,52 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
       expect(user.closeCalls).toBe(0);
     });
 
-
-      it('select_page 只切 agent CDP 动作目标页；list_pages 列出 agent tabs + 用户活动 tab', async () => {
+    it('builtin.turn-ended-stale：turnEnded 后旧 agent pageId select → 已失效（用户 tab 不受影响）', async () => {
       const { svc, pages } = harness();
-      const user = new FakePage('builtin-wc-user', 'about:blank');
-      const agent = new FakePage('builtin-wc-agent', 'about:blank');
+      const user = builtinPage('builtin-wc-user', 'about:blank');
+      const agent = builtinPage('builtin-wc-agent', 'about:blank');
       pages.push(user, agent);
       ensureAgentTab.mockImplementation(async () => ({ targetId: 'builtin-wc-user' }));
       agentListTabs.mockReturnValue([
-        { targetId: 'builtin-wc-agent', tabId: 'tab-agent', sessionId: 's1', webContentsId: 2, url: 'about:blank', title: 'agent-tab', owner: 'agent', active: false },
-        { targetId: 'builtin-wc-user', tabId: 'tab-user', sessionId: 's1', webContentsId: 1, url: 'about:blank', title: 'user-tab', owner: 'user', active: true },
+        { targetId: 'builtin-wc-agent', tabId: 'tab-agent', epoch: 1, sessionId: 's1', webContentsId: 2, url: 'about:blank', title: 'agent-tab', owner: 'agent', active: false },
+        { targetId: 'builtin-wc-user', tabId: 'tab-user', epoch: 1, sessionId: 's1', webContentsId: 1, url: 'about:blank', title: 'user-tab', owner: 'user', active: true },
+      ]);
+
+      await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+      type Listed = { pageId?: string; tabId: string };
+      const before = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Listed[];
+      const agentId = before.find((e) => e.tabId === 'tab-agent')!.pageId!;
+
+      svc.turnEnded('s1');
+      expect(closeAgentTabs).toHaveBeenCalledWith('s1');
+
+      const stale = await svc.execute('s1', 'select_page', { pageId: agentId });
+      expect(stale.isError).toBe(true);
+      expect(textOf(stale)).toContain('已失效');
+      expect(user.closed).toBe(false);
+    });
+
+
+      it('select_page 只切 agent CDP 动作目标页；list_pages 列出 agent tabs + 用户活动 tab', async () => {
+      const { svc, pages } = harness();
+      const user = builtinPage('builtin-wc-user', 'about:blank');
+      const agent = builtinPage('builtin-wc-agent', 'about:blank');
+      pages.push(user, agent);
+      ensureAgentTab.mockImplementation(async () => ({ targetId: 'builtin-wc-user' }));
+      agentListTabs.mockReturnValue([
+        { targetId: 'builtin-wc-agent', tabId: 'tab-agent', epoch: 1, sessionId: 's1', webContentsId: 2, url: 'about:blank', title: 'agent-tab', owner: 'agent', active: false },
+        { targetId: 'builtin-wc-user', tabId: 'tab-user', epoch: 1, sessionId: 's1', webContentsId: 1, url: 'about:blank', title: 'user-tab', owner: 'user', active: true },
       ]);
 
       await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
 
-      const sel = await svc.execute('s1', 'select_page', { index: 0 });
+      type Listed = { pageId?: string; tabId: string; url: string; active: boolean; visible: boolean; owner: string; ready: boolean };
+      const listed = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Listed[];
+      const agentPageId = listed.find((e) => e.owner === 'agent')!.pageId!;
+      expect(listed.every((e) => typeof e.pageId === 'string')).toBe(true);
+      expect(listed.every((e) => e.ready)).toBe(true);
+
+      const sel = await svc.execute('s1', 'select_page', { pageId: agentPageId });
       expect(sel.isError).toBeUndefined();
       expect(textOf(sel)).toContain('已切换动作目标');
 
@@ -479,31 +484,224 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
       expect(list).toContain('"origin": "builtin"');
       });
 
-    it('new_page 创建后台 agent tab；close_page 只关 agent tab、用户 tab 受保护', async () => {
+    it('builtin.list-pure：list_pages 不 mount/不建页；未绑定目标 ready:false 且无 pageId', async () => {
       const { svc, pages } = harness();
-      const user = new FakePage('builtin-wc-user', 'about:blank');
-      const agent = new FakePage('builtin-wc-agent', 'about:blank');
+      pages.push(builtinPage('builtin-wc-agent', 'about:blank')); // 页面存在但尚未绑定
+      agentListTabs.mockReturnValue([
+        { targetId: 'builtin-wc-agent', tabId: 'tab-agent', epoch: 1, sessionId: 's1', webContentsId: 2, url: 'https://a.example/', title: 'agent-tab', owner: 'agent', active: true },
+      ]);
+
+      type Listed = { pageId?: string; tabId: string; ready: boolean };
+      const list = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Listed[];
+      expect(list).toHaveLength(1);
+      expect(list[0]).toMatchObject({ tabId: 'tab-agent', ready: false });
+      expect(list[0]!.pageId).toBeUndefined();
+      expect(agentMountZeroBounds).not.toHaveBeenCalled();
+    });
+
+    it('单页模式（agentTabs=false）：select_page/close_page/new_page 明确拒绝', async () => {
+      const { svc } = harness({ agentTabs: false });
+      const sel = await svc.execute('s1', 'select_page', { pageId: 'p0000-1' });
+      expect(sel.isError).toBe(true);
+      expect(textOf(sel)).toContain('单页模式');
+      const close = await svc.execute('s1', 'close_page', { pageId: 'p0000-1' });
+      expect(close.isError).toBe(true);
+      expect(textOf(close)).toContain('单页模式');
+      const created = await svc.execute('s1', 'new_page', {});
+      expect(created.isError).toBe(true);
+      expect(textOf(created)).toContain('单页模式');
+    });
+
+    it('单页模式（agentTabs=false）list_pages：只列本会话活动 tab 一行，不建页/不 mount', async () => {
+      // 变异点：runListPages 无条件走 runBuiltinListPages（旧实现）→ 把 agent+user
+      // 全量目标列出（本用例行数/owner 断言红）。
+      const { svc, pages } = harness({ agentTabs: false });
+      const user = builtinPage('builtin-wc-user', 'https://user.example/');
+      pages.push(user);
+      ensureAgentTab.mockImplementation(async () => ({ targetId: 'builtin-wc-user' }));
+      agentListTabs.mockReturnValue([
+        { targetId: 'builtin-wc-agent', tabId: 'tab-agent', epoch: 1, sessionId: 's1', webContentsId: 2, url: 'https://agent.example/', title: 'agent-tab', owner: 'agent', active: false },
+        { targetId: 'builtin-wc-user', tabId: 'tab-user', epoch: 1, sessionId: 's1', webContentsId: 1, url: 'https://user.example/', title: 'user-tab', owner: 'user', active: true },
+      ]);
+
+      await svc.execute('s1', 'navigate_page', { url: 'https://user.example/' });
+      const mountBefore = agentMountZeroBounds.mock.calls.length;
+
+      type Listed = { tabId: string; url: string; active: boolean; owner: string; ready: boolean; pageId?: string };
+      const list = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Listed[];
+      expect(list).toHaveLength(1);
+      expect(list[0]).toMatchObject({ tabId: 'tab-user', active: true, owner: 'user', ready: true });
+      expect(list[0]!.pageId).toBeTruthy();
+      // list 本身零 mount：导航可能已 mount 过一次，这里只断言 list 没有新增调用。
+      expect(agentMountZeroBounds.mock.calls.length).toBe(mountBefore);
+    });
+
+    it('builtin.tab-recreate：同一 tab 的 Page 换代后 pageId 不变，select 可重解析', async () => {
+      const { svc, pages } = harness();
+      const user = builtinPage('builtin-wc-user', 'about:blank');
+      const agent = builtinPage('builtin-wc-agent', 'about:blank');
       pages.push(user, agent);
       ensureAgentTab.mockImplementation(async () => ({ targetId: 'builtin-wc-user' }));
       agentListTabs.mockReturnValue([
-        { targetId: 'builtin-wc-agent', tabId: 'tab-agent', sessionId: 's1', webContentsId: 2, url: 'about:blank', title: 'agent-tab', owner: 'agent', active: false },
-        { targetId: 'builtin-wc-user', tabId: 'tab-user', sessionId: 's1', webContentsId: 1, url: 'about:blank', title: 'user-tab', owner: 'user', active: true },
+        { targetId: 'builtin-wc-agent', tabId: 'tab-agent', epoch: 1, sessionId: 's1', webContentsId: 2, url: 'about:blank', title: 'agent-tab', owner: 'agent', active: false },
+        { targetId: 'builtin-wc-user', tabId: 'tab-user', epoch: 1, sessionId: 's1', webContentsId: 1, url: 'about:blank', title: 'user-tab', owner: 'user', active: true },
+      ]);
+
+      await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+      type Listed = { pageId?: string; tabId: string; ready: boolean };
+      const before = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Listed[];
+      const agentId = before.find((e) => e.tabId === 'tab-agent')!.pageId!;
+
+      // 跨进程导航：旧 Page 销毁、桥在同一 tab 上重建 Page（同 targetId/tabId）。
+      agent.emitClose();
+      const dormant = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Listed[];
+      // Page 暂缺也必须保留 pageId：否则 agent 再也无法 select 这个仍存在的 tab。
+      expect(dormant.find((e) => e.tabId === 'tab-agent')).toMatchObject({ pageId: agentId, ready: false });
+      pages.push(builtinPage('builtin-wc-agent', 'about:blank'));
+
+      const sel = await svc.execute('s1', 'select_page', { pageId: agentId });
+      expect(sel.isError).toBeUndefined();
+      expect(textOf(sel)).toContain(`pageId=${agentId}`);
+
+      const after = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Listed[];
+      expect(after.find((e) => e.tabId === 'tab-agent')).toMatchObject({ pageId: agentId, ready: true });
+    });
+
+    it('builtin.epoch-rebuild：组重建（epoch 递增）后同号 tabId 不复用旧 pageId；旧 id select/close 已失效', async () => {
+      // 变异点：账本键用 per-session 常量而非宿主 epoch（或 list/resolve 只按 tabId 匹配）
+      // → 组重建后新 Page 命中旧休眠键复用旧 pageId，且旧 id 仍可 select/close 到新 tab。
+      const { svc, pages } = harness();
+      const user = builtinPage('builtin-wc-user', 'about:blank');
+      const agent = builtinPage('builtin-wc-agent', 'about:blank');
+      pages.push(user, agent);
+      ensureAgentTab.mockImplementation(async () => ({ targetId: 'builtin-wc-user' }));
+      const targets = (epoch: number, agentTargetId = 'builtin-wc-agent') => [
+        { targetId: agentTargetId, tabId: 'tab-agent', epoch, sessionId: 's1', webContentsId: 2, url: 'about:blank', title: 'agent-tab', owner: 'agent' as const, active: false },
+        { targetId: 'builtin-wc-user', tabId: 'tab-user', epoch, sessionId: 's1', webContentsId: 1, url: 'about:blank', title: 'user-tab', owner: 'user' as const, active: true },
+      ];
+      agentListTabs.mockReturnValue(targets(1));
+
+      await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+      type Listed = { pageId?: string; tabId: string; ready: boolean };
+      const before = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Listed[];
+      const oldAgentId = before.find((e) => e.tabId === 'tab-agent')!.pageId!;
+      expect(oldAgentId).toBeTruthy();
+
+      // 组换代但旧 Page 尚未销毁：list 不得把旧 pageId 挂到新组同号 tab 上。
+      agentListTabs.mockReturnValue(targets(2, 'builtin-wc-agent-2'));
+      const mismatch = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Listed[];
+      expect(mismatch.find((e) => e.tabId === 'tab-agent')).toMatchObject({ ready: false });
+      expect(mismatch.find((e) => e.tabId === 'tab-agent')!.pageId).toBeUndefined();
+
+      // 旧 id 指向已作废的组：必须报已失效，绝不重解析到新组同号 tab。
+      const staleSel = await svc.execute('s1', 'select_page', { pageId: oldAgentId });
+      expect(staleSel.isError).toBe(true);
+      expect(textOf(staleSel)).toContain('已失效');
+
+      // 真实组重建：旧 Page 全部销毁，新组同 targetId/tabId 重新暴露。
+      agent.emitClose();
+      user.emitClose();
+      pages.push(builtinPage('builtin-wc-agent-2', 'about:blank'), builtinPage('builtin-wc-user', 'about:blank'));
+      agentNewTab.mockImplementation(async () => ({ targetId: 'builtin-wc-agent-2', tabId: 'tab-agent' }));
+      agentCloseTab.mockResolvedValue(true);
+
+      const created = await svc.execute('s1', 'new_page', {});
+      expect(created.isError).toBeUndefined();
+      const after = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Listed[];
+      const newAgentId = after.find((e) => e.tabId === 'tab-agent')!.pageId!;
+      expect(newAgentId).toBeTruthy();
+      expect(newAgentId).not.toBe(oldAgentId);
+
+      // 旧 id 的 close 也必须失效，绝不关掉新组同号 agent tab。
+      const staleClose = await svc.execute('s1', 'close_page', { pageId: oldAgentId });
+      expect(staleClose.isError).toBe(true);
+      expect(textOf(staleClose)).toContain('已失效');
+      expect(agentCloseTab).not.toHaveBeenCalled();
+    });
+
+    it('agentNewTab 在 turnEnded 后迟到：新建 agent tab 必须关闭，不留孤儿', async () => {
+      const { svc } = harness();
+      let resolveCreate!: (value: { targetId: string; tabId: string }) => void;
+      agentNewTab.mockImplementation(() => new Promise((resolve) => {
+        resolveCreate = resolve;
+      }));
+      agentCloseTab.mockResolvedValue(true);
+      const pending = svc.execute('s1', 'new_page', {});
+      await vi.waitFor(() => expect(agentNewTab).toHaveBeenCalledTimes(1));
+
+      svc.turnEnded('s1');
+      resolveCreate({ targetId: 'late-target', tabId: 'tab-late' });
+      await vi.waitFor(() => expect(agentCloseTab).toHaveBeenCalledWith('s1', 'tab-late'));
+      expect((await pending).isError).toBe(true);
+    });
+
+    it('agent tab 已创建但 CDP 绑定失败：回收新建 tab 后再报错', async () => {
+      const { svc } = harness();
+      agentNewTab.mockResolvedValue({ targetId: 'unbound-target', tabId: 'tab-unbound' });
+      agentCloseTab.mockResolvedValue(true);
+      (svc as unknown as { syncBuiltinPage: unknown }).syncBuiltinPage = vi.fn(async () => undefined);
+
+      const result = await svc.execute('s1', 'new_page', {});
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain('CDP 桥未暴露目标');
+      expect(agentCloseTab).toHaveBeenCalledWith('s1', 'tab-unbound');
+    });
+
+    it('agentNewTab 超时后迟到结果也必须关闭，不能留孤儿 tab', async () => {
+      vi.useFakeTimers();
+      const { svc } = harness();
+      let resolveCreate!: (value: { targetId: string; tabId: string }) => void;
+      agentNewTab.mockImplementation(() => new Promise((resolve) => {
+        resolveCreate = resolve;
+      }));
+      agentCloseTab.mockResolvedValue(true);
+      const pending = svc.execute('s1', 'new_page', {});
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect((await pending).isError).toBe(true);
+
+      resolveCreate({ targetId: 'late-timeout', tabId: 'tab-timeout' });
+      await vi.waitFor(() => expect(agentCloseTab).toHaveBeenCalledWith('s1', 'tab-timeout'));
+    });
+
+    it('new_page 非法 URL 在创建前拒绝，不留下新 tab', async () => {
+      const { svc } = harness();
+      const result = await svc.execute('s1', 'new_page', { url: 'file:///tmp/a.txt' });
+      expect(result.isError).toBe(true);
+      expect(textOf(result)).toContain('仅允许 http(s)');
+      expect(agentNewTab).not.toHaveBeenCalled();
+    });
+
+    it('new_page 创建后台 agent tab；close_page 只关 agent tab、用户 tab 受保护', async () => {
+      const { svc, pages } = harness();
+      const user = builtinPage('builtin-wc-user', 'about:blank');
+      const agent = builtinPage('builtin-wc-agent', 'about:blank');
+      pages.push(user, agent);
+      ensureAgentTab.mockImplementation(async () => ({ targetId: 'builtin-wc-user' }));
+      agentListTabs.mockReturnValue([
+        { targetId: 'builtin-wc-agent', tabId: 'tab-agent', epoch: 1, sessionId: 's1', webContentsId: 2, url: 'about:blank', title: 'agent-tab', owner: 'agent', active: false },
+        { targetId: 'builtin-wc-user', tabId: 'tab-user', epoch: 1, sessionId: 's1', webContentsId: 1, url: 'about:blank', title: 'user-tab', owner: 'user', active: true },
       ]);
       agentNewTab.mockImplementation(async () => ({ targetId: 'builtin-wc-agent', tabId: 'tab-agent' }));
       agentCloseTab.mockResolvedValue(true);
 
       await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+      type Listed = { pageId?: string; tabId: string; url: string; owner: string };
+      const listed = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Listed[];
+      const agentPageId = listed.find((e) => e.owner === 'agent')!.pageId!;
+      const userPageId = listed.find((e) => e.owner === 'user')!.pageId!;
+
       const created = await svc.execute('s1', 'new_page', { url: 'https://agent.example/' });
       expect(created.isError).toBeUndefined();
       expect(textOf(created)).toContain('已新建后台 agent 标签页');
+      expect(textOf(created)).toContain('pageId=');
 
-      const closed = await svc.execute('s1', 'close_page', { index: 0 });
+      const closed = await svc.execute('s1', 'close_page', { pageId: agentPageId });
       expect(closed.isError).toBeUndefined();
       expect(agentCloseTab).toHaveBeenCalledWith('s1', 'tab-agent');
       expect(user.closed).toBe(false);
 
-      // 用户 tab index=1：close_page 必须报错保护。
-      const protectedRes = await svc.execute('s1', 'close_page', { index: 1 });
+      // 用户 tab：close_page 必须报错保护。
+      const protectedRes = await svc.execute('s1', 'close_page', { pageId: userPageId });
       expect(protectedRes.isError).toBe(true);
       expect(textOf(protectedRes)).toContain('仅允许关闭 agent 标签页');
     });
@@ -519,16 +717,16 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
         {
           pages: () => pages.filter((p) => !p.closed),
           newPage: vi.fn(),
-          newCDPSession: async (p: FakePage) => fakeCdpFor(p),
+          newCDPSession: async (p: FakePage) => fakeCdpSession(p),
         },
       ],
       close: async () => {},
     };
     const send = vi.fn();
     svc.attach({ send, isDestroyed: () => false } as never);
-    svc.bindSessionResolver(((id: string) => ({ engine: 'kimi', root: '' })) as never);
+    svc.bindSessionResolver((() => ({ engine: 'kimi', root: '' })) as never);
     ensureAgentTab.mockImplementation(async (sessionId: string) => {
-      const p = new FakePage(`builtin-wc-${sessionId}`, 'about:blank');
+      const p = builtinPage(`builtin-wc-${sessionId}`, 'about:blank');
       pages.push(p);
       return { targetId: p.targetId };
     });
@@ -551,8 +749,8 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
   it('navigate：生命周期事件丢失（goto 永不 settle）时经文档就绪探针收口为成功', async () => {
     const { svc, pages } = harness();
     ensureAgentTab.mockImplementation(async (sessionId: string) => {
-      const p = new LostLifecyclePage(`builtin-wc-${sessionId}`);
-      pages.push(p); // LostLifecyclePage extends FakePage，无需 cast
+      const p = lostLifecyclePage(`builtin-wc-${sessionId}`);
+      pages.push(p); // 共享替身：无需 cast
       return { targetId: p.targetId };
     });
 
@@ -565,7 +763,7 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
 
   it('new_page：生命周期事件丢失（goto 永不 settle）时经文档就绪探针收口为成功', async () => {
     const { svc, pages } = harness();
-    const p = new LostLifecyclePage('builtin-wc-agent');
+    const p = lostLifecyclePage('builtin-wc-agent');
     pages.push(p);
     agentNewTab.mockImplementation(async () => ({ targetId: p.targetId, tabId: 'tab-agent' }));
 
@@ -578,13 +776,9 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
   });
 
   it('就绪探针三条件：异 host / 未就绪 / 旧文档 / 异形返回值一律不认', async () => {
-    const { svc } = harness();
-    // 私有探针的测试缝（结构受本文件与实现共同控制，非外部输入）
-    const internals = svc as unknown as {
-      probeNavigatedDocument: (page: unknown, host: string, elapsedMs: number) => Promise<boolean>;
-    };
+    // 探针已下沉 navProbe.ts（C-4 减法）：直接测叶子函数，判据与内置导航同源。
     const probe = (payload: unknown, elapsedMs = 5_000) =>
-      internals.probeNavigatedDocument({ evaluate: async () => payload }, 'slow.example', elapsedMs);
+      probeNavigatedDocument({ evaluate: async () => payload } as never, 'slow.example', elapsedMs);
 
     // 命中：目标 host + complete + 新文档（age 远小于 elapsed）
     expect(await probe({ href: 'https://slow.example/ui/', rs: 'complete', ageMs: 100 })).toBe(true);
@@ -596,5 +790,49 @@ describe('内置浏览器模式（browserUseMode=builtin）', () => {
     expect(await probe({ href: 'https://slow.example/ui/', rs: 'complete', ageMs: 4_900 })).toBe(false);
     // 形状不对（isPageOperational 的罐装 true 等）
     expect(await probe(true)).toBe(false);
+  });
+
+  it('action.builtin-swap：动作中途 Page 销毁（reject）→ 只报结果未知，不宣称已重建', async () => {
+    // 变异点：builtinHost + pageClosed 返回 ok:true 或「已重建」→ isError/中性文案断言红。
+    const { svc, pages } = harness();
+    const user = builtinPage('builtin-wc-user', 'about:blank');
+    pages.push(user);
+    ensureAgentTab.mockImplementation(async () => ({ targetId: 'builtin-wc-user' }));
+    agentListTabs.mockReturnValue([
+      { targetId: 'builtin-wc-user', tabId: 'tab-user', epoch: 1, sessionId: 's1', webContentsId: 1, url: 'about:blank', title: 'user-tab', owner: 'user', active: true },
+    ]);
+    user.click = async () => {
+      user.emitClose(); // 跨进程导航：旧 Page 销毁重建
+      throw new Error('Target closed');
+    };
+
+    const res = await svc.execute('s1', 'click', { selector: '#login' });
+
+    expect(res.isError).toBe(true);
+    const text = textOf(res);
+    expect(text).toContain('动作结果未知');
+    expect(text).toContain('页面已关闭/崩溃');
+    expect(text).not.toContain('已重建');
+  });
+
+  it('action.builtin-swap-resolve：动作返回成功但 Page 已销毁 → 结果未知且不宣称重建', async () => {
+    // 变异点：pageClosed 返回 ok:true 或补「已重建」→ isError/notContain 断言红。
+    const { svc, pages } = harness();
+    const user = builtinPage('builtin-wc-user', 'about:blank');
+    pages.push(user);
+    ensureAgentTab.mockImplementation(async () => ({ targetId: 'builtin-wc-user' }));
+    agentListTabs.mockReturnValue([
+      { targetId: 'builtin-wc-user', tabId: 'tab-user', epoch: 1, sessionId: 's1', webContentsId: 1, url: 'about:blank', title: 'user-tab', owner: 'user', active: true },
+    ]);
+    user.click = async () => {
+      user.emitClose();
+    };
+
+    const res = await svc.execute('s1', 'click', { selector: '#login' });
+
+    expect(res.isError).toBe(true);
+    expect(textOf(res)).toContain('动作结果未知');
+    expect(textOf(res)).toContain('页面已关闭/崩溃');
+    expect(textOf(res)).not.toContain('已重建');
   });
 });

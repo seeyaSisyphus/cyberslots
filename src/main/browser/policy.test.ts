@@ -10,6 +10,7 @@ import {
   BUDGET,
   GRANT_MEMORY_MAX,
   GrantMemory,
+  approvalSummary,
   decideGate,
   grantKey,
   hostMatchesWhitelist,
@@ -21,6 +22,7 @@ import {
   maskSensitiveStorageValue,
   redactErrorEntry,
   redactHeaders,
+  redactPostDataLike,
   redactUrlForTool,
   stripUrlSensitive,
   summarizeArgs,
@@ -237,6 +239,82 @@ describe('数据出口脱敏（先于授权的硬约束）', () => {
     });
   });
 
+  it('敏感头名扩展：X-Api-Key / Proxy-Authorization / X-Auth-Token / X-CSRF-Token 整值打码，普通头不误伤', () => {
+    // 变异点：头名判据退回 `^(authorization|cookie|set-cookie)$` → 前四条断言全红
+    // （真机实测 X-Api-Key 是最高频的凭据载体）。
+    const redacted = redactHeaders({
+      'X-Api-Key': 'sk-live-abcdefghij',
+      'Proxy-Authorization': 'Basic dXNlcjpwYXNz',
+      'X-Auth-Token': 'tok-1234567890',
+      'X-CSRF-Token': 'csrf-1234567890',
+      'X-Request-Id': 'req-1',
+      'Content-Type': 'application/json; charset=utf-8',
+      'Access-Control-Allow-Credentials': 'true',
+    });
+    expect(redacted['X-Api-Key']).toBe('***');
+    expect(redacted['Proxy-Authorization']).toBe('***');
+    expect(redacted['X-Auth-Token']).toBe('***');
+    expect(redacted['X-CSRF-Token']).toBe('***');
+    // 普通头（含名字里带 credentials 的 CORS 布尔开关）不得被误伤成 `***`
+    expect(redacted['X-Request-Id']).toBe('req-1');
+    expect(redacted['Content-Type']).toBe('application/json; charset=utf-8');
+    expect(redacted['Access-Control-Allow-Credentials']).toBe('true');
+  });
+
+  it('普通头的值仍做行内凭据掩码与 URL 敏感 query 脱敏（凭据常藏在自定义头/Referer）', () => {
+    // 变异点：只按头名白名单打码、其余值原样透传 → Bearer 全量 / REFSECRET 出现 → 预期红。
+    const redacted = redactHeaders({
+      'X-Note': 'Authorization: Bearer abcdefghijkl',
+      Referer: 'https://a.example/from?token=REFSECRET&q=1#frag',
+      Accept: '*/*',
+    });
+    expect(redacted['X-Note']).not.toContain('Bearer abcdefghijkl');
+    expect(redacted['X-Note']).toContain('Bearer abcd'); // 首四位保留（可辨认是哪把 key）
+    expect(redacted.Referer).not.toContain('REFSECRET');
+    expect(redacted.Referer).not.toContain('#frag');
+    expect(redacted.Referer).toContain('token=***');
+    expect(redacted.Referer).toContain('q=1');
+    expect(redacted.Accept).toBe('*/*');
+  });
+
+  it('redactPostDataLike：结构化分支按键名打码且保持载荷结构', () => {
+    // 变异点：删掉 JSON 分支的 walk → hunter2 原样透出 → 预期红；
+    // 变异点：删掉 urlencoded 分支 → 第二段 hunter2 断言红。
+    const json = redactPostDataLike(JSON.stringify({ password: 'hunter2', q: '1' }));
+    expect(json).toContain('"password":"***"');
+    expect(json).toContain('"q":"1"');
+    expect(json).not.toContain('hunter2');
+    const form = redactPostDataLike('password=hunter2&q=1');
+    expect(form).toContain('password=***');
+    expect(form).toContain('q=1');
+    expect(form).not.toContain('hunter2');
+  });
+
+  it('redactPostDataLike 行内兜底：裸 Bearer / sk- / ghp_ / Authorization / URL 敏感 query 都不漏', () => {
+    // 变异点：结构化分支之后不再过 maskSensitiveInlineText + redactTextUrls
+    // → 纯文本 postData 的凭据与 URL query 原样透出 → 预期红。
+    const raw = redactPostDataLike(
+      'sent Bearer abcdefghijkl key=sk-live-abcdefghij ghp_abcdefghij ' +
+        'Authorization: Bearer zzzzzzzzzz https://a.example/p?token=URLSECRET&q=1#frag',
+    )!;
+    expect(raw).not.toContain('Bearer abcdefghijkl');
+    expect(raw).not.toContain('sk-live-abcdefghij');
+    expect(raw).not.toContain('ghp_abcdefghij');
+    expect(raw).not.toContain('Bearer zzzzzzzzzz');
+    expect(raw).not.toContain('URLSECRET');
+    expect(raw).not.toContain('#frag');
+    expect(raw).toContain('token=***');
+    expect(raw).toContain('q=1');
+
+    // JSON 里的「值形态」凭据（键名不含敏感词，结构化分支覆盖不到）同样由兜底收口
+    const nested = redactPostDataLike(
+      JSON.stringify({ note: 'Authorization: Bearer abcdefghijkl', n: 1 }),
+    )!;
+    expect(nested).not.toContain('Bearer abcdefghijkl');
+    expect(nested).toContain('"n":1');
+    expect(() => JSON.parse(nested)).not.toThrow(); // 兜底不得破坏 JSON 结构
+  });
+
   it('敏感 localStorage key 命中并掩码（保留长度 + 首四位）', () => {
     expect(isSensitiveStorageKey('accessToken')).toBe(true);
     expect(isSensitiveStorageKey('user_name')).toBe(false);
@@ -250,11 +328,9 @@ describe('数据出口脱敏（先于授权的硬约束）', () => {
     expect(s.length).toBeLessThanOrEqual(500);
   });
 
-  it('行内 token/auth/secret/session/key 等敏感值按长度+首四位打码', () => {
+  it('行内敏感值 ≤8 全遮，更长值只保留首四位', () => {
     const s = maskSensitiveInlineText('error token=abcdefghij session: xyzw123 Bearer ABCDEFGH');
-    expect(s).toContain('token=abcd******');
-    expect(s).toContain('session: xyzw***');
-    expect(s).toContain('Bearer ABCD****');
+    expect(s).toBe('error token=abcd****** session: ******* Bearer ********');
     expect(s).not.toContain('abcdefghij');
   });
 
@@ -311,6 +387,63 @@ describe('摘要防泄漏与预算', () => {
     const t = truncate(long, BUDGET.evalResultMaxChars);
     expect(t.length).toBeLessThan(long.length);
     expect(t).toContain('已截断');
+  });
+});
+
+// S5-WD 上传准入：审计面（summarizeArgs）路径无关，审批面（approvalSummary）
+// 只多一个 basename —— 完整路径不出主进程（手机端 browserAction.summary 是
+// 第二条外发通道，title 与 summary 必须同源脱敏）。
+describe('上传面文案：审计面路径无关 / 审批面只露 basename', () => {
+  const POSIX_PATH = '/home/alice/secret-workspace/private/证件-2026.pdf';
+  const WIN_PATH = 'C:\\Users\\alice\\secret-workspace\\证件-2026.pdf';
+
+  it('summarizeArgs(upload_file) 只带路径长度与目标，不含任何路径片段（变异点：把 path 拼回摘要 → 本用例红）', () => {
+    const s = summarizeArgs('upload_file', { selector: '#file', path: POSIX_PATH });
+    expect(s).toContain(String(POSIX_PATH.length));
+    expect(s).toContain('#file');
+    expect(s).not.toContain('alice');
+    expect(s).not.toContain('secret-workspace');
+    expect(s).not.toContain('证件-2026.pdf');
+  });
+
+  it('approvalSummary(upload_file) 给 basename + 长度，完整路径不下发（变异点：退回含路径的摘要 → 本用例红）', () => {
+    const s = approvalSummary('upload_file', { selector: '#file', path: POSIX_PATH });
+    expect(s).toContain('证件-2026.pdf');
+    expect(s).toContain(String(POSIX_PATH.length));
+    expect(s).toContain('#file');
+    expect(s).not.toContain('/home/alice');
+    expect(s).not.toContain('secret-workspace');
+  });
+
+  it('approvalSummary 的 basename 跨平台（Windows 反斜杠路径在 POSIX 侧也只露文件名；变异点：改用 node:path.basename → 本用例红）', () => {
+    const s = approvalSummary('upload_file', { selector: '#file', path: WIN_PATH });
+    expect(s).toContain('证件-2026.pdf');
+    expect(s).not.toContain('Users');
+    expect(s).not.toContain('secret-workspace');
+  });
+
+  it('approvalSummary 对非 upload 工具与审计面完全同源（pageId 文案不漂移；变异点：另写一套文案 → 本用例红）', () => {
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ['click', { selector: '#a' }],
+      ['fill', { selector: '#a', value: 'secret-value' }],
+      ['select_page', { pageId: 'pab12-3' }],
+      ['close_page', { pageId: 'pab12-3' }],
+      ['get_network', { limit: 5 }],
+      ['navigate_page', { url: 'https://example.com/x' }],
+    ];
+    for (const [name, args] of cases) {
+      expect(approvalSummary(name, args)).toBe(summarizeArgs(name, args));
+    }
+  });
+
+  it('upload_file schema 明示授权范围与「仅普通文件」（变异点：删掉描述里的约束 → 本用例红）', () => {
+    const def = toolDef('upload_file')!;
+    expect(def.description).toMatch(/workspace/i);
+    expect(def.description).toMatch(/downloads/i);
+    expect(def.description).toMatch(/symbolic link/i);
+    const props = def.inputSchema.properties as Record<string, { description?: string }>;
+    expect(props.path?.description).toMatch(/absolute/i);
+    expect(props.path?.description).toMatch(/workspace/i);
   });
 });
 

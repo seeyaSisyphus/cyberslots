@@ -28,6 +28,10 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
   readonly mode: BrowserUseMode = 'builtin';
   private bridge: BuiltinCdpBridge | undefined;
   private ensuring: Promise<number> | undefined;
+  /** 宿主代次：`stop()` 自增。在途 `ensure()` 在 await 后复读它 —— 不符则关掉刚建好的
+   *  桥并抛错，绝不写 `this.bridge`。否则「stop 期间在途 start」会把桥又挂回来：
+   *  agent 侧看到 `running=true`，但目标监听已被摘除、工具调用永久超时（I10 宿主侧）。 */
+  private lifecycle = 0;
 
   /** webBrowser 缺省 = 装配层未接线（理论不可达；ensure 时报清晰错误而非静默回落）。 */
   constructor(private readonly webBrowser: WebBrowserService | undefined) {}
@@ -44,24 +48,36 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
   ensure(): Promise<number> {
     if (this.bridge) return Promise.resolve(this.bridge.listeningPort);
     if (!this.ensuring) {
-      this.ensuring = (async () => {
+      const gen = this.lifecycle;
+      const ensuring = (async () => {
         const webBrowser = this.webBrowser;
         if (!webBrowser) throw new Error('内置浏览器宿主未接线（WebBrowserService 缺失），无法使用 builtin 模式');
         const bridge = new BuiltinCdpBridge(new WebBridgeBackend(webBrowser));
         const port = await bridge.start();
+        if (gen !== this.lifecycle) {
+          // stop() 在 await 期间发生：桥不能留、监听不能装、this.bridge 不能写。
+          await bridge.stop().catch(() => undefined);
+          throw new Error('内置浏览器宿主已停止（启动期间收到 stop）');
+        }
         webBrowser.setAgentTargetsListener(() => bridge.notifyTargetsChanged());
         this.bridge = bridge;
         log.info('browser', 'builtin cdp bridge ready', { port });
         return port;
       })().finally(() => {
-        this.ensuring = undefined;
+        // 身份比较：stop() 会作废 ensuring 并允许新一代立刻 ensure —— 旧 finally
+        // 不得把新代的 ensuring 清掉（否则会重复建桥、留下孤儿监听）。
+        if (this.ensuring === ensuring) this.ensuring = undefined;
       });
+      this.ensuring = ensuring;
     }
     return this.ensuring;
   }
 
   /** 关停（幂等）：断 ws（playwright disconnected → BrowserService 清场）+ 摘目标监听。 */
   stop(): void {
+    this.lifecycle++;
+    // 作废在途 ensure：stop 后立即 ensure 必须建立新代，而不是复用即将抛错的旧 promise。
+    this.ensuring = undefined;
     const bridge = this.bridge;
     this.bridge = undefined;
     this.webBrowser?.setAgentTargetsListener(null);

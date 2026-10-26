@@ -6,7 +6,8 @@
  * onChromeGone 只清受管桶、releaseSession/stop 断开连接但不关应用窗口、
  * list_pages 的 origin 标注、app 页面上 snapshot 走页面自己的连接上下文。
  * electron / playwright-core / BrowserHost / logger 全部 mock，chromium.connectOverCDP
- * 按用例返回 fake app browser（fakeCdp 罐装数据风格对齐 BrowserServiceSessions.test.ts）。
+ * 按用例返回 fake app browser（CDP 罐装数据与 Sessions 用例同源：__fixtures__/fakePage.ts 的
+ * fakeCdpSession）。
  */
 
 import { mkdtempSync } from 'node:fs';
@@ -42,6 +43,8 @@ vi.mock('../log/logger', () => ({
 import { chromium } from 'playwright-core';
 
 import { BrowserService } from './BrowserService';
+import { FakePage, fakeCdpSession } from './__fixtures__/fakePage';
+import type { FakeCdp } from './__fixtures__/fakePage';
 
 type Send = ReturnType<typeof vi.fn>;
 
@@ -62,10 +65,26 @@ function internals(svc: BrowserService): {
       appLabel: string | undefined;
       appPages: Set<unknown>;
       pageUrl: string | undefined;
+      screenshot: string | undefined;
+      screenshotAt: number;
+      snapPage: unknown;
+      lastSnapshotText: string | undefined;
+      domInfo: unknown;
+      domInfoLoaders: string | undefined;
+      sensitiveUids: Set<number>;
+      builtinPageMeta: Map<unknown, unknown>;
       uidRegistry: { size: number };
     }
   >;
-  cdpApps: Map<number, { sessionId: string; port: number; pid: number | undefined }>;
+  cdpApps: Map<
+    number,
+    {
+      sessionId: string;
+      port: number;
+      pid: number | undefined;
+      browser: { isConnected(): boolean };
+    }
+  >;
 } {
   return svc as unknown as ReturnType<typeof internals>;
 }
@@ -75,97 +94,15 @@ function internals(svc: BrowserService): {
 interface FakeContext {
   pages: () => FakePage[];
   newPage: () => Promise<FakePage>;
-  newCDPSession: (page: FakePage) => { send: Send; detach: Send };
+  newCDPSession: (page: FakePage) => FakeCdp;
   on: (ev: string, cb: (page: FakePage) => void) => void;
   off: (ev: string, cb: (page: FakePage) => void) => void;
 }
 
-class FakePage {
-  currentUrl: string;
-  closed = false;
-  readonly gotoCalls: string[] = [];
-  closeCalls = 0;
-  ctx: FakeContext | undefined;
-  private readonly handlers = new Map<string, () => void>();
-
-  constructor(
-    readonly tag: string,
-    url = 'about:blank',
-  ) {
-    this.currentUrl = url;
-  }
-
-  isClosed(): boolean {
-    return this.closed;
-  }
-  async setViewportSize(): Promise<void> {}
-  on(ev: string, cb: () => void): void {
-    this.handlers.set(ev, cb);
-  }
-  async goto(url: string): Promise<void> {
-    this.gotoCalls.push(url);
-    this.currentUrl = url;
-  }
-  url(): string {
-    return this.currentUrl;
-  }
-  async title(): Promise<string> {
-    return `${this.tag}-title`;
-  }
-  /** 归属连接的上下文（snapshot/uid 回指的 newCDPSession 走这里，而非受管 context）。 */
-  context(): FakeContext {
-    return this.ctx!;
-  }
-  async screenshot(): Promise<Buffer> {
-    return Buffer.from('jpeg-bytes');
-  }
-  async evaluate(): Promise<unknown> {
-    return undefined;
-  }
-  waitForNavigation(): Promise<never> {
-    return new Promise(() => {});
-  }
-  readonly mouse = { wheel: async (): Promise<void> => {} };
-  async close(): Promise<void> {
-    this.closeCalls++;
-    this.emitClose();
-  }
-  /** 模拟用户手关应用窗口/渲染进程崩溃（不经 playwright close 调用）。 */
-  emitClose(): void {
-    this.closed = true;
-    this.handlers.get('close')?.();
-  }
-}
-
-/** 罐装 AX/DOM/FrameTree（tag 派生 loaderId/按钮名，断言互不串扰）。 */
-function fakeCdp(page: FakePage): { send: Send; detach: Send } {
-  return {
-    send: vi.fn(async (method: string) => {
-      switch (method) {
-        case 'Accessibility.getFullAXTree':
-          return {
-            nodes: [
-              { nodeId: '1', role: { value: 'RootWebArea' }, name: { value: '' }, childIds: ['2'], backendDOMNodeId: 10 },
-              { nodeId: '2', role: { value: 'button' }, name: { value: `${page.tag}-btn` }, backendDOMNodeId: 11 },
-            ],
-          };
-        case 'DOM.getDocument':
-          return {
-            root: {
-              nodeName: '#document',
-              backendNodeId: 1,
-              frameId: 'F1',
-              children: [{ nodeName: 'HTML', backendNodeId: 10, children: [{ nodeName: 'BUTTON', backendNodeId: 11 }] }],
-            },
-          };
-        case 'Page.getFrameTree':
-          return { frameTree: { frame: { id: 'F1', loaderId: `L-${page.tag}` } } };
-        default:
-          return {};
-      }
-    }),
-    detach: vi.fn(async () => {}),
-  };
+// 共享 Page 替身 + CDP 罐装（契约 204）：原手抄 FakePage/fakeCdp 已收敛到
+// __fixtures__/fakePage.ts。goto='navigate' 保留原手抄件语义（goto 同步更新 currentUrl）。
+function fakePage(tag: string, url = 'about:blank'): FakePage {
+  return new FakePage(tag, { url, goto: 'navigate' });
 }
 
 /** fake CDP 接管连接（connectOverCDP 的返回物）：pagesProvider 支持页面晚到场景。 */
@@ -182,7 +119,7 @@ class FakeAppBrowser {
       newPage: async () => {
         throw new Error('app 连接不提供 newPage');
       },
-      newCDPSession: (page: FakePage) => fakeCdp(page),
+      newCDPSession: (page: FakePage) => fakeCdpSession(page),
       on: (ev: string, cb: (page: FakePage) => void) => {
         const list = this.ctxHandlers.get(ev) ?? [];
         list.push(cb);
@@ -249,12 +186,12 @@ function harness(): Harness {
   const managedCtx: FakeContext = {
     pages: () => managedPages.filter((p) => !p.closed),
     newPage: async () => {
-      const p = new FakePage(`M${managedPages.length + 1}`);
+      const p = fakePage(`M${managedPages.length + 1}`);
       p.ctx = managedCtx;
       managedPages.push(p);
       return p;
     },
-    newCDPSession: (page: FakePage) => fakeCdp(page),
+    newCDPSession: (page: FakePage) => fakeCdpSession(page),
     on: () => {}, // 受管 context 不挂 page 监听（only app 连接用），占位满足接口
     off: () => {},
   };
@@ -271,7 +208,7 @@ function harness(): Harness {
 
 /** 预置一次成功接管（port=9922、sessionId=s1、APP 页 file:// 链接）。 */
 async function attached(svc: BrowserService): Promise<{ appPage: FakePage; appBrowser: FakeAppBrowser }> {
-  const appPage = new FakePage('APP', 'file:///myapp/index.html');
+  const appPage = fakePage('APP', 'file:///myapp/index.html');
   const appBrowser = new FakeAppBrowser(() => [appPage]).own(appPage);
   connectOverCDP.mockResolvedValue(appBrowser);
   const res = await svc.attachCdpApp({ port: 9922, label: 'MyApp.exe', pid: 4242, sessionId: 's1' });
@@ -284,7 +221,7 @@ function textOf(result: ToolResultWire): string {
   return c && c.type === 'text' ? c.text : '';
 }
 
-type ListedPage = { index: number; url: string; title: string; active: boolean; origin: string; label?: string };
+type ListedPage = { pageId: string; url: string; title: string; active: boolean; origin: string; label?: string };
 
 async function listPages(svc: BrowserService, sessionId: string): Promise<ListedPage[]> {
   return JSON.parse(textOf(await svc.execute(sessionId, 'list_pages', {}))) as ListedPage[];
@@ -325,8 +262,8 @@ describe('attachCdpApp 接管', () => {
 
   it('多窗口应用：attach 时 context 全部 page 入桶（首个为活动页），list_pages 全列出', async () => {
     const { svc } = harness();
-    const main = new FakePage('MAIN', 'file:///myapp/index.html');
-    const aux = new FakePage('AUX', 'file:///myapp/aux.html');
+    const main = fakePage('MAIN', 'file:///myapp/index.html');
+    const aux = fakePage('AUX', 'file:///myapp/aux.html');
     connectOverCDP.mockResolvedValue(new FakeAppBrowser(() => [main, aux]).own(main).own(aux));
     expect(await svc.attachCdpApp({ port: 9922, label: 'MyApp.exe', pid: 4242, sessionId: 's1' })).toEqual({ ok: true });
 
@@ -347,7 +284,7 @@ describe('attachCdpApp 接管', () => {
     const { appPage, appBrowser } = await attached(svc);
     expect(appBrowser.pageListenerCount()).toBe(1); // context 'page' 监听已挂
 
-    const popup = new FakePage('POP', 'file:///myapp/pop.html');
+    const popup = fakePage('POP', 'file:///myapp/pop.html');
     appBrowser.emitPage(popup);
 
     const ref = internals(svc).pages.get('s1');
@@ -375,7 +312,7 @@ describe('attachCdpApp 接管', () => {
     const other = new FakeAppBrowser(() => []);
     connectOverCDP.mockResolvedValue(other);
     expect(await svc.attachCdpApp({ port: 9933, label: 'Other', sessionId: 's2' })).toEqual({ ok: false, error: '未找到可接管页面' });
-    const page2 = new FakePage('B2');
+    const page2 = fakePage('B2');
     connectOverCDP.mockResolvedValue(new FakeAppBrowser(() => [page2]).own(page2));
     expect(await svc.attachCdpApp({ port: 9933, label: 'Other', sessionId: 's2' })).toEqual({ ok: true });
     expect(internals(svc).cdpApps.size).toBe(2);
@@ -383,7 +320,7 @@ describe('attachCdpApp 接管', () => {
 
   it('同端口并发 attach 共享同一次连接建立', async () => {
     const { svc } = harness();
-    const appPage = new FakePage('A1');
+    const appPage = fakePage('A1');
     const appBrowser = new FakeAppBrowser(() => [appPage]).own(appPage);
     connectOverCDP.mockImplementation(async () => {
       await new Promise((r) => setTimeout(r, 30));
@@ -415,7 +352,7 @@ describe('attachCdpApp 接管', () => {
   it('窗口晚到：重试期间 page 出现则接管成功', async () => {
     const { svc } = harness();
     (svc as unknown as { appAttachWaitMs: number }).appAttachWaitMs = 2_000;
-    const appPage = new FakePage('LATE');
+    const appPage = fakePage('LATE');
     let polls = 0;
     connectOverCDP.mockResolvedValue(new FakeAppBrowser(() => (++polls >= 3 ? [appPage] : [])).own(appPage));
 
@@ -436,6 +373,16 @@ describe('attachCdpApp 接管', () => {
     expect(connectOverCDP).not.toHaveBeenCalled();
   });
 
+  it('CDP 连接失败：返回端口错误且不建桶/不登记连接', async () => {
+    const { svc } = harness();
+    connectOverCDP.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    const res = await svc.attachCdpApp({ port: 9922, label: 'bad', sessionId: 's1' });
+    expect(res.ok).toBe(false);
+    expect((res as { error: string }).error).toContain('9922');
+    expect(internals(svc).cdpApps.size).toBe(0);
+    expect(internals(svc).pages.has('s1')).toBe(false);
+  });
+
   it('app 页面上 read 工具直接工作：snapshot 走页面自己的连接上下文', async () => {
     const { svc } = harness();
     await attached(svc);
@@ -444,15 +391,83 @@ describe('attachCdpApp 接管', () => {
     expect(text).toContain('APP-btn');
   });
 
-  it('list_pages 混合展示：受管标签页 origin=browser + app 页 origin=app（active 在 app 页）', async () => {
+  it('app.attach-clears-old：接管前旧桶 UID/快照/DOM/敏感/截图/appPages 全清', async () => {
+    // 变异点：只覆写 ref.page（旧实现）→ 旧 uid/快照/截图/旧 appPages 残留；
+    // 下面各条 toBe(0)/toBeUndefined 断言同时红，旧 uid 还会在 app 页误解析。
+    const { svc } = harness();
+    await svc.execute('s1', 'navigate_page', { url: 'https://managed.example/' });
+    await svc.execute('s1', 'snapshot', {});
+
+    const oldAppPage = fakePage('OLDAPP', 'file:///old/index.html');
+    connectOverCDP.mockResolvedValueOnce(new FakeAppBrowser(() => [oldAppPage]).own(oldAppPage));
+    expect(await svc.attachCdpApp({ port: 9911, label: 'OldApp', sessionId: 's1' })).toEqual({ ok: true });
+
+    // 旧 app 桶产生 UID/快照后再接管另一个应用：这些状态必须全部作废。
+    const snap = textOf(await svc.execute('s1', 'snapshot', {}));
+    const uid = Number(/uid=(\d+)/.exec(snap)?.[1]);
+    expect(uid).toBeGreaterThan(0);
+    let ref = internals(svc).pages.get('s1')!;
+    expect(ref.uidRegistry.size).toBeGreaterThan(0);
+    expect(ref.lastSnapshotText).toBeDefined();
+    ref.screenshot = 'data:image/jpeg;base64,OLD';
+    ref.screenshotAt = Date.now();
+    ref.sensitiveUids.add(uid);
+
+    const newAppPage = fakePage('NEWAPP', 'file:///new/index.html');
+    connectOverCDP.mockResolvedValueOnce(new FakeAppBrowser(() => [newAppPage]).own(newAppPage));
+    expect(await svc.attachCdpApp({ port: 9922, label: 'NewApp', sessionId: 's1' })).toEqual({ ok: true });
+
+    ref = internals(svc).pages.get('s1')!;
+    expect(ref.origin).toBe('app');
+    expect(oldAppPage.listenerCount('close')).toBe(0); // 换 app 必须摘旧页监听，反复 attach 不累积
+    expect([...ref.appPages]).toEqual([newAppPage]); // 旧 appPages 不混入
+    expect(ref.uidRegistry.size).toBe(0);
+    expect(ref.snapPage).toBeUndefined();
+    expect(ref.lastSnapshotText).toBeUndefined();
+    expect(ref.domInfo).toBeUndefined();
+    expect(ref.domInfoLoaders).toBeUndefined();
+    expect(ref.sensitiveUids.size).toBe(0);
+    expect(ref.screenshot).toBeUndefined();
+    expect(ref.screenshotAt).toBe(0);
+
+    // 旧 uid 不得在 app 页上误解析（backendNodeId 空间按文档独立）。
+    const click = await svc.execute('s1', 'click', { uid });
+    expect(click.isError).toBe(true);
+    expect(textOf(click)).toContain('重新调用 snapshot');
+  });
+
+  it('list_pages 只列本会话 app 页（不暴露其他会话受管页），pageId 稳定', async () => {
     const { svc } = harness();
     await attached(svc);
     await svc.execute('s2', 'navigate_page', { url: 'https://a.example/' }); // 另一会话开受管标签页
 
     const list = await listPages(svc, 's1');
-    expect(list).toHaveLength(2);
-    expect(list.find((e) => e.origin === 'browser')).toMatchObject({ url: 'https://a.example/', active: false });
-    expect(list.find((e) => e.origin === 'app')).toMatchObject({ url: 'file:///myapp/index.html', active: true, label: 'MyApp.exe' });
+    expect(list).toHaveLength(1);
+    expect(list[0]).toMatchObject({ url: 'file:///myapp/index.html', active: true, origin: 'app', label: 'MyApp.exe' });
+    expect(list[0]!.pageId).toMatch(/^p[0-9a-f]{32}-\d+$/);
+  });
+
+  it('app.new-page-reject：app 接管会话 new_page 明确拒绝，origin 不变', async () => {
+    const { svc } = harness();
+    await attached(svc);
+    const res = await svc.execute('s1', 'new_page', {});
+    expect(res.isError).toBe(true);
+    expect(textOf(res)).toContain('不支持 new_page');
+    expect(internals(svc).pages.get('s1')?.origin).toBe('app');
+    expect(internals(svc).pages.get('s1')?.page).toBeTruthy();
+  });
+
+  it('app.select-close-reject：app 接管会话 select_page/close_page 明确拒绝，不关应用窗口', async () => {
+    const { svc } = harness();
+    const { appPage } = await attached(svc);
+    const id = (await listPages(svc, 's1'))[0]!.pageId;
+    const sel = await svc.execute('s1', 'select_page', { pageId: id });
+    expect(sel.isError).toBe(true);
+    expect(textOf(sel)).toContain('不支持切换/关闭页面');
+    const close = await svc.execute('s1', 'close_page', { pageId: id });
+    expect(close.isError).toBe(true);
+    expect(textOf(close)).toContain('不支持切换/关闭页面');
+    expect(appPage.closeCalls).toBe(0);
   });
 });
 
@@ -462,7 +477,7 @@ describe('CDP 接管生命周期', () => {
   it('disconnected：清连接与 app 桶（全部 page）、摘除 page 监听、面板推送；下次调用回落受管标签页', async () => {
     const { svc, send } = harness();
     const { appPage, appBrowser } = await attached(svc);
-    const popup = new FakePage('POP', 'file:///myapp/pop.html');
+    const popup = fakePage('POP', 'file:///myapp/pop.html');
     appBrowser.emitPage(popup);
     expect(internals(svc).pages.get('s1')?.appPages.size).toBe(2);
     expect(appBrowser.pageListenerCount()).toBe(1);
@@ -479,16 +494,182 @@ describe('CDP 接管生命周期', () => {
     expect(popup.closeCalls).toBe(0);
     expect(send).toHaveBeenCalled();
 
-    // 桶已重置：list_pages 不再含 app 条目，惰性重建为受管标签页
+    // 桶已重置：纯 list 不建页，app 条目为零（不允许用空数组 every 恒真代替判据）。
     const list = await listPages(svc, 's1');
-    expect(list.every((e) => e.origin === 'browser')).toBe(true);
+    expect(list).toEqual([]);
+  });
+
+  it('app.stale-disconnect-race：旧连接迟到 disconnected 不删同端口新接管', async () => {
+    // 变异点：onCdpAppGone 只按 port 查表（不校验 browser 身份）→ 旧事件把新 appRef
+    // 删掉并 resetRef：cdpApps 空、桶 origin 丢失、UID 清空，三条断言同时红。
+    const { svc } = harness();
+    const oldPage = fakePage('OLD', 'file:///old/index.html');
+    const oldBrowser = new FakeAppBrowser(() => [oldPage]).own(oldPage);
+    connectOverCDP.mockResolvedValueOnce(oldBrowser);
+    expect(await svc.attachCdpApp({ port: 9922, label: 'Old', sessionId: 's1' })).toEqual({ ok: true });
+
+    // 旧连接已断但 disconnected 事件尚未投递：同端口允许重新接管。
+    oldBrowser.connected = false;
+    const newPage = fakePage('NEW', 'file:///new/index.html');
+    const newBrowser = new FakeAppBrowser(() => [newPage]).own(newPage);
+    connectOverCDP.mockResolvedValueOnce(newBrowser);
+    expect(await svc.attachCdpApp({ port: 9922, label: 'New', sessionId: 's1' })).toEqual({ ok: true });
+
+    // 新桶产生 UID 后，旧连接的迟到 disconnected 不得清场。
+    await svc.execute('s1', 'snapshot', {});
+    const uidSize = internals(svc).pages.get('s1')!.uidRegistry.size;
+    expect(uidSize).toBeGreaterThan(0);
+
+    oldBrowser.emitDisconnected();
+
+    expect(internals(svc).cdpApps.get(9922)?.browser).toBe(newBrowser);
+    const ref = internals(svc).pages.get('s1')!;
+    expect(ref.origin).toBe('app');
+    expect(ref.page).toBe(newPage);
+    expect([...ref.appPages]).toEqual([newPage]);
+    expect(ref.uidRegistry.size).toBe(uidSize);
+  });
+
+  it('app.attach-late-stop：stop 后迟到 attach 不得建桶/注册连接/返回 ok，迟到连接只清理自身', async () => {
+    // 变异点：doAttachCdpApp 在 connect/等窗口后不复核生命周期（旧实现）→ stop 后
+    // 迟到连接仍建桶、注册 cdpApps、返回 ok；四条断言同时红。
+    const { svc } = harness();
+    const appPage = fakePage('LATE', 'file:///late/index.html');
+    const appBrowser = new FakeAppBrowser(() => [appPage]).own(appPage);
+    let resolveConnect!: (b: FakeAppBrowser) => void;
+    connectOverCDP.mockImplementation(
+      () =>
+        new Promise<FakeAppBrowser>((resolve) => {
+          resolveConnect = resolve;
+        }),
+    );
+
+    const pending = svc.attachCdpApp({
+      port: 9922,
+      label: 'Late',
+      sessionId: 's1',
+    });
+    await vi.waitFor(() => expect(connectOverCDP).toHaveBeenCalledTimes(1));
+    await svc.stop();
+    resolveConnect(appBrowser);
+    const res = await pending;
+
+    expect(res.ok).toBe(false);
+    expect(appBrowser.closeCalls).toBe(1); // 只清理本次 attempt 自己的连接
+    expect(appBrowser.pageListenerCount()).toBe(0);
+    expect(internals(svc).cdpApps.size).toBe(0);
+    expect(internals(svc).pages.has('s1')).toBe(false);
+  });
+
+  it('app.attach-late-release：releaseSession 后迟到 attach 不得建桶/注册连接/返回 ok', async () => {
+    // 变异点：只按服务 stop 判代次、不判会话代次 → release 后迟到 attach 仍返回 ok。
+    const { svc } = harness();
+    const appPage = fakePage('LATE2', 'file:///late2/index.html');
+    const appBrowser = new FakeAppBrowser(() => [appPage]).own(appPage);
+    let resolveConnect!: (b: FakeAppBrowser) => void;
+    connectOverCDP.mockImplementation(
+      () =>
+        new Promise<FakeAppBrowser>((resolve) => {
+          resolveConnect = resolve;
+        }),
+    );
+
+    const pending = svc.attachCdpApp({
+      port: 9922,
+      label: 'Late2',
+      sessionId: 's1',
+    });
+    await vi.waitFor(() => expect(connectOverCDP).toHaveBeenCalledTimes(1));
+    await svc.releaseSession('s1');
+    resolveConnect(appBrowser);
+    const res = await pending;
+
+    expect(res.ok).toBe(false);
+    expect(appBrowser.closeCalls).toBe(1);
+    expect(appBrowser.pageListenerCount()).toBe(0);
+    expect(internals(svc).cdpApps.size).toBe(0);
+    expect(internals(svc).pages.has('s1')).toBe(false);
+  });
+
+  it('app.cross-port-old-disconnect：异端口 OldApp 的迟到 disconnected 不清同会话 NewApp 桶', async () => {
+    // 变异点：onCdpAppGone 只按 port 查表、不校验连接身份/会话桶归属（旧实现）→
+    // 旧连接断开把新桶 resetRef、清 app 账本、abort 新会话；四条断言红。
+    const { svc } = harness();
+    const oldPage = fakePage('OLD', 'file:///old/index.html');
+    const oldBrowser = new FakeAppBrowser(() => [oldPage]).own(oldPage);
+    connectOverCDP.mockResolvedValueOnce(oldBrowser);
+    expect(
+      await svc.attachCdpApp({
+        port: 9922,
+        label: 'Old',
+        sessionId: 's1',
+      }),
+    ).toEqual({ ok: true });
+
+    const newPage = fakePage('NEW', 'file:///new/index.html');
+    const newBrowser = new FakeAppBrowser(() => [newPage]).own(newPage);
+    connectOverCDP.mockResolvedValueOnce(newBrowser);
+    expect(
+      await svc.attachCdpApp({
+        port: 9933,
+        label: 'New',
+        sessionId: 's1',
+      }),
+    ).toEqual({ ok: true });
+
+    // 同会话换 app：先摘旧连接监听并关闭旧连接（不关应用窗口），只保留新连接。
+    expect(oldBrowser.pageListenerCount()).toBe(0);
+    expect(oldBrowser.closeCalls).toBe(1);
+    expect(oldPage.closeCalls).toBe(0);
+    expect(internals(svc).cdpApps.size).toBe(1);
+    expect(internals(svc).cdpApps.get(9933)?.browser).toBe(newBrowser);
+
+    await svc.execute('s1', 'snapshot', {});
+    const uidSize = internals(svc).pages.get('s1')!.uidRegistry.size;
+    expect(uidSize).toBeGreaterThan(0);
+
+    oldBrowser.emitDisconnected();
+
+    expect(internals(svc).cdpApps.get(9933)?.browser).toBe(newBrowser);
+    const ref = internals(svc).pages.get('s1')!;
+    expect(ref.origin).toBe('app');
+    expect(ref.page).toBe(newPage);
+    expect([...ref.appPages]).toEqual([newPage]);
+    expect(ref.uidRegistry.size).toBe(uidSize); // 新桶的 uid 不被旧连接清掉
+  });
+
+  it('app.old-popup-after-replace：旧连接迟到 popup 绝不入同会话新桶', async () => {
+    // 变异点：换 app 只 resetRef 不摘旧 context 'page' 监听（旧实现）→ 旧连接 popup
+    // 被 adoptAppPage 收进新桶（origin=app 且同会话）；appPages 断言红。
+    const { svc } = harness();
+    const oldPage = fakePage('OLD', 'file:///old/index.html');
+    const oldBrowser = new FakeAppBrowser(() => [oldPage]).own(oldPage);
+    connectOverCDP.mockResolvedValueOnce(oldBrowser);
+    expect(
+      await svc.attachCdpApp({ port: 9922, label: 'Old', sessionId: 's1' }),
+    ).toEqual({ ok: true });
+
+    const newPage = fakePage('NEW', 'file:///new/index.html');
+    const newBrowser = new FakeAppBrowser(() => [newPage]).own(newPage);
+    connectOverCDP.mockResolvedValueOnce(newBrowser);
+    expect(
+      await svc.attachCdpApp({ port: 9933, label: 'New', sessionId: 's1' }),
+    ).toEqual({ ok: true });
+
+    const stalePopup = fakePage('STALE', 'file:///old/pop.html');
+    oldBrowser.emitPage(stalePopup);
+
+    const ref = internals(svc).pages.get('s1')!;
+    expect(ref.page).toBe(newPage);
+    expect([...ref.appPages]).toEqual([newPage]); // 旧连接 popup 不入新桶
+    expect(stalePopup.closeCalls).toBe(0);
   });
 
   it('page close 出桶：非活动页只出桶；活动页被关落位剩余页（uid/快照随换页重置）；桶空整桶重置', async () => {
     const { svc } = harness();
-    const main = new FakePage('MAIN', 'file:///myapp/index.html');
-    const aux = new FakePage('AUX', 'file:///myapp/aux.html');
-    const pop = new FakePage('POP', 'file:///myapp/pop.html');
+    const main = fakePage('MAIN', 'file:///myapp/index.html');
+    const aux = fakePage('AUX', 'file:///myapp/aux.html');
+    const pop = fakePage('POP', 'file:///myapp/pop.html');
     connectOverCDP.mockResolvedValue(new FakeAppBrowser(() => [main, aux, pop]).own(main).own(aux).own(pop));
     expect(await svc.attachCdpApp({ port: 9922, label: 'MyApp.exe', sessionId: 's1' })).toEqual({ ok: true });
 
@@ -505,8 +686,11 @@ describe('CDP 接管生命周期', () => {
     expect(ref?.uidRegistry.size).toBeGreaterThan(0);
     expect(textOf(await svc.execute('s1', 'find', { query: 'MAIN-btn' }))).toContain('MAIN-btn');
 
-    // 活动页被关：落位桶内剩余页，uid/快照底稿随换页清空，面板信息换到新页
+    const oldCdp = (ref as unknown as { cdp?: { detachCalls: number } }).cdp;
+    expect(oldCdp).toBeDefined();
+    // 活动页被关：落位桶内剩余页，uid/快照底稿随换页清空，旧 CDP 必须 detach。
     main.emitClose();
+    expect(oldCdp!.detachCalls).toBe(1);
     ref = internals(svc).pages.get('s1');
     expect([...(ref?.appPages ?? [])]).toEqual([pop]);
     expect(ref?.page).toBe(pop);
@@ -541,7 +725,7 @@ describe('CDP 接管生命周期', () => {
   it('releaseSession：断开 CDP 连接但不关应用窗口（不杀目标进程），全部 app 页清场', async () => {
     const { svc } = harness();
     const { appPage, appBrowser } = await attached(svc);
-    const popup = new FakePage('POP', 'file:///myapp/pop.html');
+    const popup = fakePage('POP', 'file:///myapp/pop.html');
     appBrowser.emitPage(popup);
     await svc.releaseSession('s1');
     expect(appBrowser.closeCalls).toBe(1); // CDP 连接断开
@@ -555,7 +739,7 @@ describe('CDP 接管生命周期', () => {
   it('stop：断开全部 CDP 接管连接（page 监听摘除，不关应用窗口）', async () => {
     const { svc } = harness();
     const { appPage, appBrowser } = await attached(svc);
-    const popup = new FakePage('POP', 'file:///myapp/pop.html');
+    const popup = fakePage('POP', 'file:///myapp/pop.html');
     appBrowser.emitPage(popup);
     await svc.stop();
     expect(appBrowser.closeCalls).toBe(1);
@@ -564,5 +748,98 @@ describe('CDP 接管生命周期', () => {
     expect(popup.closeCalls).toBe(0);
     expect(internals(svc).cdpApps.size).toBe(0);
     expect(internals(svc).pages.size).toBe(0);
+  });
+
+  it('同端口已被其他会话接管：不得对当前会话返回 ok 或建错桶', async () => {
+    const { svc } = harness();
+    await attached(svc);
+    const res = await svc.attachCdpApp({ port: 9922, label: 'Other', sessionId: 's2' });
+    expect(res.ok).toBe(false);
+    expect((res as { error: string }).error).toContain('其他会话');
+    expect(internals(svc).pages.has('s2')).toBe(false);
+  });
+
+  it('同端口在途 attach 也不跨会话共享 task', async () => {
+    const { svc } = harness();
+    const appPage = fakePage('INFLIGHT');
+    const appBrowser = new FakeAppBrowser(() => [appPage]).own(appPage);
+    let resolveConnect!: (browser: FakeAppBrowser) => void;
+    connectOverCDP.mockImplementation(() => new Promise<FakeAppBrowser>((resolve) => {
+      resolveConnect = resolve;
+    }));
+    const first = svc.attachCdpApp({ port: 9922, label: 'A', sessionId: 's1' });
+    const second = await svc.attachCdpApp({ port: 9922, label: 'B', sessionId: 's2' });
+    expect(second.ok).toBe(false);
+    resolveConnect(appBrowser);
+    expect(await first).toEqual({ ok: true });
+    expect(internals(svc).pages.has('s2')).toBe(false);
+  });
+
+  it('attach 提交前重读活页：title 等待期间的新窗口也入桶', async () => {
+    const { svc } = harness();
+    const main = fakePage('MAIN-LATE');
+    const late = fakePage('POP-LATE');
+    const live = [main];
+    const appBrowser = new FakeAppBrowser(() => live).own(main).own(late);
+    const title = vi.fn(() => new Promise<string>((resolve) => {
+      (main as unknown as { __resolveTitle?: (title: string) => void }).__resolveTitle = resolve;
+    }));
+    (main as unknown as { title: unknown }).title = title;
+    connectOverCDP.mockResolvedValue(appBrowser);
+    const pending = svc.attachCdpApp({ port: 9922, label: 'App', sessionId: 's1' });
+    await vi.waitFor(() => expect(title).toHaveBeenCalledTimes(1));
+
+    live.push(late);
+    (main as unknown as { __resolveTitle?: (title: string) => void }).__resolveTitle?.('main-title');
+    expect(await pending).toEqual({ ok: true });
+    const ref = internals(svc).pages.get('s1');
+    expect(ref?.page).toBe(main);
+    expect([...(ref?.appPages ?? [])]).toEqual([main, late]);
+  });
+
+  it('attach 等待期间断线：不得提交死连接或返回 ok', async () => {
+    const { svc } = harness();
+    const main = fakePage('DEAD');
+    const appBrowser = new FakeAppBrowser(() => [main]).own(main);
+    let resolveTitle!: (title: string) => void;
+    (main as unknown as { title: unknown }).title = () => new Promise<string>((resolve) => {
+      resolveTitle = resolve;
+    });
+    connectOverCDP.mockResolvedValue(appBrowser);
+    const pending = svc.attachCdpApp({ port: 9922, label: 'Dead', sessionId: 's1' });
+    await vi.waitFor(() => expect(resolveTitle).toBeTypeOf('function'));
+
+    appBrowser.emitDisconnected();
+    resolveTitle('dead-title');
+    const res = await pending;
+    expect(res.ok).toBe(false);
+    expect(internals(svc).cdpApps.size).toBe(0);
+    expect(internals(svc).pages.has('s1')).toBe(false);
+  });
+
+  it('新 attach 期间旧 app 断开：只清旧连接，不取消新 attempt', async () => {
+    const { svc } = harness();
+    const oldPage = fakePage('OLD-APP');
+    const oldBrowser = new FakeAppBrowser(() => [oldPage]).own(oldPage);
+    connectOverCDP.mockResolvedValueOnce(oldBrowser);
+    expect(await svc.attachCdpApp({ port: 9911, label: 'Old', sessionId: 's1' })).toEqual({ ok: true });
+
+    const newPage = fakePage('NEW-APP');
+    const newBrowser = new FakeAppBrowser(() => [newPage]).own(newPage);
+    let resolveTitle!: (title: string) => void;
+    (newPage as unknown as { title: unknown }).title = () => new Promise<string>((resolve) => {
+      resolveTitle = resolve;
+    });
+    connectOverCDP.mockResolvedValueOnce(newBrowser);
+    const pending = svc.attachCdpApp({ port: 9922, label: 'New', sessionId: 's1' });
+    await vi.waitFor(() => expect(resolveTitle).toBeTypeOf('function'));
+    const epoch = (svc as unknown as { sessionGate: { epochOf: (id: string) => number } }).sessionGate.epochOf('s1');
+
+    oldBrowser.emitDisconnected();
+    expect((svc as unknown as { sessionGate: { epochOf: (id: string) => number } }).sessionGate.epochOf('s1')).toBe(epoch);
+    resolveTitle('new-title');
+    expect(await pending).toEqual({ ok: true });
+    expect(internals(svc).pages.get('s1')?.page).toBe(newPage);
+    expect(internals(svc).cdpApps.get(9922)).toBeDefined();
   });
 });

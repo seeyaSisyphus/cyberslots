@@ -5,7 +5,7 @@
  * —— run/probeActionSensitive 按用例 stub，审批走真实 requestApproval 通道。
  */
 
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -35,14 +35,20 @@ vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+import { log } from '../log/logger';
+import { bodyFailureText } from '../webbrowser/netBodyFetch';
 import { BrowserService } from './BrowserService';
+import { NETWORK_BODY_UNAVAILABLE_TEXT } from './dataTools';
+// 共享 Page 替身（契约 204）：原手抄 fakeStatePage/fakeWritePage 与内联写动作页已收敛。
+import { FakePage } from './__fixtures__/fakePage';
 
 type Send = ReturnType<typeof vi.fn>;
 
 interface PermRequest {
   requestId: string;
   options: Array<{ optionId: string; name: string; kind: string }>;
-  browserAction?: { sensitive?: boolean };
+  title?: string;
+  browserAction?: { sensitive?: boolean; summary?: string };
 }
 
 function harness(settings?: Record<string, unknown>): { svc: BrowserService; send: Send } {
@@ -55,6 +61,12 @@ function harness(settings?: Record<string, unknown>): { svc: BrowserService; sen
   const send = vi.fn();
   svc.attach({ send, isDestroyed: () => false } as never);
   return { svc, send };
+}
+
+/** 审批路径只读现有页（spec C6）：把活动页放进会话桶，不再 stub sessionPage。 */
+function seedPage(svc: BrowserService, page: FakePage): FakePage {
+  (svc as unknown as { refFor: (id: string) => { page: unknown } }).refFor('s1').page = page;
+  return page;
 }
 
 /** 已发出的 permission.request 事件（按发送顺序）。 */
@@ -194,12 +206,199 @@ describe('uid 敏感目标（password/支付字段）', () => {
   });
 });
 
+describe('审批前只读解析现有页（R2b 敏感探测回归）', () => {
+  /** 已存在的 password 页：$eval 返回敏感属性（真实页面属性快照的最小替身）。 */
+  function passwordPage(): FakePage {
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    (page as unknown as { $eval: () => Promise<Record<string, string | null>> }).$eval =
+      async () => ({
+        type: 'password',
+        name: 'pwd',
+        id: 'pwd',
+        autocomplete: 'current-password',
+        'aria-label': null,
+        placeholder: null,
+      });
+    return page;
+  }
+
+  /** 空桶 + 已存在未认领页：yolo 直通档，执行段 run 用真实实现。 */
+  function existingPageHarness(): {
+    svc: BrowserService;
+    send: Send;
+    page: FakePage;
+    newPage: Send;
+  } {
+    const { svc, send } = harness();
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+    const page = passwordPage();
+    const newPage = vi.fn(async () => {
+      throw new Error('探测路径不得建页');
+    });
+    const ctx = { pages: () => [page], newPage, newCDPSession: vi.fn() };
+    (svc as unknown as { pwBrowser: unknown }).pwBrowser = {
+      isConnected: () => true,
+      contexts: () => [ctx],
+    };
+    const anySvc = svc as unknown as Record<string, unknown>;
+    anySvc.run = (BrowserService.prototype as unknown as Record<string, unknown>).run;
+    return { svc, send, page, newPage };
+  }
+
+  it('yolo + 空桶 + 已存在 password 页（selector）：仍触发敏感审批，审批前不 fill', async () => {
+    // 变异点：probeSensitive 只读 ref.page（R2 旧实现）→ 空桶恒 false，yolo 直通
+    // 直接 fill；本用例「审批卡 1 张 / sensitive 高亮 / fill 0 次」三处断言红。
+    const { svc, send, newPage } = existingPageHarness();
+    const anySvc = svc as unknown as Record<string, unknown>;
+    const fill = vi.fn(async () => undefined);
+    anySvc.fillBySelector = fill;
+
+    const p = svc.execute('s1', 'fill', { selector: '#pwd', value: 'secret' });
+    await waitRequests(send, 1);
+    const req = requests(send)[0]!;
+    expect(req.browserAction?.sensitive).toBe(true);
+    expect(fill).not.toHaveBeenCalled();
+    expect(newPage).not.toHaveBeenCalled();
+
+    svc.answerPermission(req.requestId, 'reject');
+    const r = await p;
+    expect(r.isError).toBe(true);
+    expect(fill).not.toHaveBeenCalled();
+  });
+
+  it('首次敏感审批等待期间导航：批准后不得写入新 URL', async () => {
+    const { svc, send, page } = existingPageHarness();
+    const anySvc = svc as unknown as Record<string, unknown>;
+    const fill = vi.fn(async () => undefined);
+    anySvc.fillBySelector = fill;
+
+    const pending = svc.execute('s1', 'fill', { selector: '#pwd', value: 'secret' });
+    await waitRequests(send, 1);
+    await page.goto('https://new.example/');
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+    const result = await pending;
+
+    expect(result.isError).toBe(true);
+    expect(resultText(result)).toContain('页面已变化');
+    expect(fill).not.toHaveBeenCalled();
+  });
+
+  it('执行段发现敏感：锁外补一次审批，拒绝后零写入', async () => {
+    const { svc, send, page } = existingPageHarness();
+    const anySvc = svc as unknown as Record<string, unknown>;
+    seedPage(svc, page);
+    anySvc.sessionPage = vi.fn(async () => page);
+    anySvc.probeActionSensitive = vi.fn(async () => false);
+    anySvc.captureJpeg = vi.fn(async () => undefined);
+    const fill = vi.fn(async () => undefined);
+    anySvc.fillBySelector = fill;
+
+    const pending = svc.execute('s1', 'fill', { selector: '#pwd', value: 'secret' });
+    await waitRequests(send, 1);
+    expect(fill).not.toHaveBeenCalled();
+    svc.answerPermission(requests(send)[0]!.requestId, 'reject');
+    const r = await pending;
+
+    expect(r.isError).toBe(true);
+    expect(fill).not.toHaveBeenCalled();
+    expect(requests(send)).toHaveLength(1);
+  });
+
+  it('执行段敏感审批允许：同一 Page 至多重试一次，写入一次且不重弹审批', async () => {
+    const { svc, send, page } = existingPageHarness();
+    const anySvc = svc as unknown as Record<string, unknown>;
+    seedPage(svc, page);
+    const sessionPage = vi.fn(async () => page);
+    anySvc.sessionPage = sessionPage;
+    anySvc.probeActionSensitive = vi.fn(async () => false);
+    anySvc.captureJpeg = vi.fn(async () => undefined);
+    const fill = vi.fn(async () => undefined);
+    anySvc.fillBySelector = fill;
+
+    const pending = svc.execute('s1', 'fill', { selector: '#pwd', value: 'secret' });
+    await waitRequests(send, 1);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+    const r = await pending;
+
+    expect(r.isError).toBeUndefined();
+    expect(fill).toHaveBeenCalledTimes(1);
+    expect(sessionPage).toHaveBeenCalledTimes(2);
+    expect(requests(send)).toHaveLength(1);
+  });
+
+  it('执行段敏感审批不持锁：等待期间后续 snapshot 可执行', async () => {
+    const { svc, send, page } = existingPageHarness();
+    const anySvc = svc as unknown as Record<string, unknown>;
+    seedPage(svc, page);
+    anySvc.sessionPage = vi.fn(async () => page);
+    anySvc.probeActionSensitive = vi.fn(async () => false);
+    anySvc.captureJpeg = vi.fn(async () => undefined);
+    const snapshotResilient = vi.fn(async () => 'snapshot-ok');
+    anySvc.snapshotResilient = snapshotResilient;
+    const fill = vi.fn(async () => undefined);
+    anySvc.fillBySelector = fill;
+
+    const pending = svc.execute('s1', 'fill', { selector: '#pwd', value: 'secret' });
+    await waitRequests(send, 1);
+    const snapshot = svc.execute('s1', 'snapshot', {});
+    await vi.waitFor(() => expect(snapshotResilient).toHaveBeenCalledTimes(1));
+    expect((await snapshot).isError).toBeUndefined();
+    expect(fill).not.toHaveBeenCalled();
+
+    svc.answerPermission(requests(send)[0]!.requestId, 'reject');
+    expect((await pending).isError).toBe(true);
+    expect(fill).not.toHaveBeenCalled();
+  });
+
+  it('敏感审批等待期间 Page 更换：允许后也不重试、不写入', async () => {
+    const { svc, send, page } = existingPageHarness();
+    const anySvc = svc as unknown as Record<string, unknown>;
+    seedPage(svc, page);
+    anySvc.sessionPage = vi.fn(async () => page);
+    anySvc.probeActionSensitive = vi.fn(async () => false);
+    anySvc.captureJpeg = vi.fn(async () => undefined);
+    const fill = vi.fn(async () => undefined);
+    anySvc.fillBySelector = fill;
+
+    const pending = svc.execute('s1', 'fill', { selector: '#pwd', value: 'secret' });
+    await waitRequests(send, 1);
+    seedPage(svc, new FakePage('replacement', { url: 'https://replacement.example/' }));
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+    const r = await pending;
+
+    expect(r.isError).toBe(true);
+    expect(resultText(r)).toContain('页面已变化');
+    expect(fill).not.toHaveBeenCalled();
+  });
+
+  it('敏感审批等待期间 epoch/abort 变化：允许后仍零写入', async () => {
+    const { svc, send, page } = existingPageHarness();
+    const anySvc = svc as unknown as Record<string, unknown>;
+    seedPage(svc, page);
+    anySvc.sessionPage = vi.fn(async () => page);
+    anySvc.probeActionSensitive = vi.fn(async () => false);
+    anySvc.captureJpeg = vi.fn(async () => undefined);
+    const fill = vi.fn(async () => undefined);
+    anySvc.fillBySelector = fill;
+
+    const pending = svc.execute('s1', 'fill', { selector: '#pwd', value: 'secret' });
+    await waitRequests(send, 1);
+    svc.turnEnded('s1');
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+    const r = await pending;
+
+    expect(r.isError).toBe(true);
+    expect(resultText(r)).toContain('会话已回收或回合已结束');
+    expect(fill).not.toHaveBeenCalled();
+  });
+});
+
 describe('inspect 档数据访问审批（E.2 验收矩阵）', () => {
   it('default：本次允许 → 再次弹卡 → 本会话允许该域 → 同域直通 → stop 后重弹', async () => {
     const { svc, send } = harness();
     svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'default' })) as never);
     const anySvc = svc as unknown as Record<string, unknown>;
-    anySvc.sessionPage = vi.fn(async () => ({ url: () => 'https://a.example/' }));
+    seedPage(svc, new FakePage('a', { url: 'https://a.example/' }));
     anySvc.captureJpeg = vi.fn(async () => undefined);
 
     const p1 = svc.execute('s1', 'get_console', { limit: 10 });
@@ -231,7 +430,7 @@ describe('inspect 档数据访问审批（E.2 验收矩阵）', () => {
     const { svc, send } = harness();
     svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'auto' })) as never);
     const anySvc = svc as unknown as Record<string, unknown>;
-    anySvc.sessionPage = vi.fn(async () => ({ url: () => 'https://a.example/' }));
+    seedPage(svc, new FakePage('a', { url: 'https://a.example/' }));
     anySvc.captureJpeg = vi.fn(async () => undefined);
 
     expect((await svc.execute('s1', 'get_console', { limit: 10 })).isError).toBeUndefined();
@@ -255,8 +454,7 @@ describe('inspect 档数据访问审批（E.2 验收矩阵）', () => {
     const { svc, send } = harness();
     svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'default' })) as never);
     const anySvc = svc as unknown as Record<string, unknown>;
-    let pageUrl = 'https://a.example/';
-    anySvc.sessionPage = vi.fn(async () => ({ url: () => pageUrl }));
+    const page = seedPage(svc, new FakePage('a', { url: 'https://a.example/' }));
     anySvc.captureJpeg = vi.fn(async () => undefined);
 
     // 首次：弹卡 → 选「本会话允许所有 network」
@@ -277,7 +475,7 @@ describe('inspect 档数据访问审批（E.2 验收矩阵）', () => {
     expect((await p3).isError).toBeUndefined();
 
     // 异域：记忆不跨 host
-    pageUrl = 'https://b.example/';
+    page.currentUrl = 'https://b.example/';
     const p4 = svc.execute('s1', 'get_network', { limit: 5, includeBody: true });
     await waitRequests(send, 3);
     svc.answerPermission(requests(send)[2]!.requestId, 'allow');
@@ -308,7 +506,7 @@ describe('数据采集域名白名单（devtoolsWhitelist）豁免', () => {
     const { svc, send } = harness({ browserUse: { enabled: true, mode: 'builtin', warmStart: true, navWhitelist: [], devtoolsWhitelist, agentTabs: true, devtoolsReadPolicy: 'ask' } });
     svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'default' })) as never);
     const anySvc = svc as unknown as Record<string, unknown>;
-    anySvc.sessionPage = vi.fn(async () => ({ url: () => 'https://example.com/' }));
+    seedPage(svc, new FakePage('a', { url: 'https://example.com/' }));
     anySvc.captureJpeg = vi.fn(async () => undefined);
     return { svc, send };
   }
@@ -375,15 +573,17 @@ describe('免审批档直通（auto/yolo）', () => {
       const anySvc = svc as unknown as Record<string, unknown>;
       // harness 把 run 整体 stub 了；本用例要测真实执行体的 evaluate 预算，换回原型实现。
       anySvc.run = (BrowserService.prototype as unknown as Record<string, unknown>).run;
-      const page = {
-        evaluate: vi
-          .fn()
-          .mockImplementationOnce(() => new Promise(() => undefined)) // 永不 settle（页内轮询条件永不成立类脚本）
-          .mockImplementationOnce(async () => 'done'),
-        url: () => 'https://a.example/',
-      };
+      // 首次脚本求值永不 settle；其余 evaluate（第二次脚本 + ActionScope 的 settle 探针）
+      // 立即返回 —— 用共享替身而不是裸对象：ActionScope 需要 on/off/mainFrame。
+      let evaluateCalls = 0;
+      const page = new FakePage('a', {
+        url: 'https://a.example/',
+        evaluate: () => {
+          evaluateCalls++;
+          return evaluateCalls === 1 ? new Promise(() => undefined) : 'done';
+        },
+      });
       anySvc.sessionPage = vi.fn(async () => page);
-      anySvc.waitAfterAction = vi.fn(async () => undefined);
       anySvc.maybeAppendSnapshot = vi.fn(async (_ref: unknown, _page: unknown, base: string) => base);
 
       const first = svc.execute('s1', 'evaluate_script', { script: 'await new Promise(()=>{})' });
@@ -395,7 +595,10 @@ describe('免审批档直通（auto/yolo）', () => {
 
       // 关键回归点：会话串行锁随超时收口放行，同会话后续调用不再排队挂死
       // （2026-08-21 jira 会话：evaluate 未回 → navigate 排队 126s 被用户打断）。
-      const r2 = await svc.execute('s1', 'evaluate_script', { script: '1+1' });
+      // 假时钟下动作后还有 500ms 延迟导航观察窗（press/evaluate 档），需同步推进。
+      const second = svc.execute('s1', 'evaluate_script', { script: '1+1' });
+      await vi.advanceTimersByTimeAsync(600);
+      const r2 = await second;
       const t2 = r2.content[0];
       expect(r2.isError).toBeUndefined();
       expect(t2?.type === 'text' ? t2.text : '').toContain('done');
@@ -458,8 +661,9 @@ describe('answerPermission optionId 路径', () => {
 describe('Chrome 进程退出自愈（用户手关受管浏览器）', () => {
   it('exit 钩子：状态回 off、桶/焦点清场、面板推送', async () => {
     const { svc, send } = harness();
-    // 造一个会话桶与焦点，模拟运行中状态
-    (svc as unknown as { pages: Map<string, unknown> }).pages.set('s1', {});
+    // 造一个会话桶与焦点，模拟运行中状态（真实 PageRef：清场会 resetRef）。
+    const anySvc = svc as unknown as Record<string, unknown>;
+    (anySvc.refFor as (sid: string) => unknown).call(svc, 's1');
     (svc as unknown as { focusSessionId: string }).focusSessionId = 's1';
     send.mockClear();
 
@@ -529,7 +733,7 @@ describe('大载荷落盘（extract_content / get_console / get_network）', () 
     const { svc } = harness();
     const anySvc = realRun(svc);
     const big = '正文'.repeat(40_000); // 80k 字符 > 60k 落盘阈值
-    const page = { evaluate: vi.fn(async () => big), url: () => 'https://a.example/' };
+    const page = new FakePage('a', { url: 'https://a.example/', evaluate: async () => big });
     anySvc.sessionPage = vi.fn(async () => page);
 
     const r = await svc.execute('s1', 'extract_content', {});
@@ -547,7 +751,7 @@ describe('大载荷落盘（extract_content / get_console / get_network）', () 
   it('extract_content 介于截断与落盘阈值之间：既有截断行为不变（不落盘）', async () => {
     const { svc } = harness();
     const anySvc = realRun(svc);
-    const page = { evaluate: vi.fn(async () => 'x'.repeat(30_000)), url: () => 'https://a.example/' };
+    const page = new FakePage('a', { url: 'https://a.example/', evaluate: async () => 'x'.repeat(30_000) });
     anySvc.sessionPage = vi.fn(async () => page);
 
     const text = resultText(await svc.execute('s1', 'extract_content', {}));
@@ -558,7 +762,7 @@ describe('大载荷落盘（extract_content / get_console / get_network）', () 
   it('落盘写文件失败：回落既有截断兜底，不硬错', async () => {
     const { svc } = harness();
     const anySvc = realRun(svc);
-    const page = { evaluate: vi.fn(async () => 'x'.repeat(80_000)), url: () => 'https://a.example/' };
+    const page = new FakePage('a', { url: 'https://a.example/', evaluate: async () => 'x'.repeat(80_000) });
     anySvc.sessionPage = vi.fn(async () => page);
     anySvc.spillPayload = vi.fn(() => undefined); // 模拟磁盘写失败
 
@@ -588,13 +792,167 @@ describe('大载荷落盘（extract_content / get_console / get_network）', () 
   });
 });
 
-describe('snapshot 降级链（CDP 采集失败/超时绝不硬错）', () => {
-  function fakeStatePage(): Record<string, unknown> {
+describe('get_network includeBody 批量取体（S4：委托宿主 agentNetworkBodies）', () => {
+  type RunGetNetwork = (
+    sessionId: string,
+    ref: unknown,
+    page: unknown,
+    args: Record<string, unknown>,
+  ) => Promise<{ content: Array<{ type: string; text?: string }>; isError?: boolean }>;
+
+  /** 网络条目最小面（formatNetworkResult 只读这些字段）。 */
+  function netEntry(id: string): Record<string, unknown> {
     return {
-      url: () => 'https://a.example/',
-      title: async () => 'a-title',
-      evaluate: vi.fn(async () => ({ url: 'https://a.example/', title: 'a-title', readyState: 'complete' })),
+      id,
+      method: 'GET',
+      url: `https://a.example/${id}`,
+      type: 'XHR',
+      status: 200,
+      reqHeaders: {},
+      resHeaders: {},
+      ts: 1,
     };
+  }
+
+  /** builtin 宿主替身：快照 + 批量取体（S4-WB 的 agentNetworkBodies 单一入口）。 */
+  function networkHost(
+    network: Array<Record<string, unknown>>,
+    bodies: ReadonlyMap<string, unknown> | null,
+  ): { wb: Record<string, unknown>; batch: ReturnType<typeof vi.fn> } {
+    const batch = vi.fn(async (_sid: string, _tab: string, _ids: readonly string[]) => bodies);
+    const wb = {
+      agentDebugSnapshot: async () => ({ url: 'https://a.example/', title: 't', network }),
+      agentNetworkBodies: batch,
+    };
+    return { wb, batch };
+  }
+
+  function mount(svc: BrowserService, wb: Record<string, unknown>): void {
+    const anySvc = svc as unknown as Record<string, unknown>;
+    anySvc.builtinWebBrowser = () => wb;
+    anySvc.builtinTabIdForPage = async () => 'tab-1';
+  }
+
+  function run(svc: BrowserService, args: Record<string, unknown>): Promise<{ content: Array<{ type: string; text?: string }>; isError?: boolean }> {
+    return (svc as unknown as { runGetNetwork: RunGetNetwork }).runGetNetwork('s1', {}, {}, args);
+  }
+
+  function lastNetworkLog(): Record<string, unknown> | undefined {
+    const calls = vi.mocked(log.info).mock.calls.filter(([, msg]) => msg === 'network buffer exported');
+    return calls.at(-1)?.[2] as Record<string, unknown> | undefined;
+  }
+
+  it('一次批量取体：缓冲 / CDP / 失败三态落到回执，失败码只进日志摘要', async () => {
+    // 变异点：退回逐条串行（旧 agentNetworkBody 路径已删除）→ batch 调用 0 次（本用例红）；
+    // 忽略 outcome.code → failures 断言红；丢掉 batch 返回的正文 → body 断言红。
+    const { svc } = harness();
+    const { wb, batch } = networkHost(
+      [netEntry('e1'), netEntry('e2'), netEntry('e3')],
+      new Map<string, unknown>([
+        ['e1', { body: 'BUFFERED', base64Encoded: false }],
+        ['e2', { body: '{"ok":true}', base64Encoded: false }],
+        ['e3', { unavailable: bodyFailureText({ code: 'still-loading' }), code: 'still-loading' }],
+      ]),
+    );
+    mount(svc, wb);
+
+    const r = await run(svc, { limit: 10, includeBody: true });
+    expect(r.isError).toBeUndefined();
+    const parsed = JSON.parse(resultText(r)) as { entries: Array<Record<string, unknown>> };
+    expect(batch).toHaveBeenCalledTimes(1);
+    expect(batch.mock.calls[0]![2]).toEqual(['e1', 'e2', 'e3']);
+    expect(parsed.entries[0]!.body).toBe('BUFFERED');
+    expect(parsed.entries[1]!.body).toBe('{"ok":true}');
+    expect(parsed.entries[2]!.bodyUnavailable).toBe(bodyFailureText({ code: 'still-loading' }));
+    expect(lastNetworkLog()).toMatchObject({ count: 3, includeBody: true, failures: { 'still-loading': 1 } });
+  });
+
+  it('base64 正文就地解码（文本 mime 的 base64 是编码，不是二进制）', async () => {
+    // 变异点：不做 base64 解码 → body 变成 base64 串（断言红）。
+    const { svc } = harness();
+    const { wb } = networkHost(
+      [netEntry('e1')],
+      new Map([['e1', { body: Buffer.from('你好', 'utf8').toString('base64'), base64Encoded: true }]]),
+    );
+    mount(svc, wb);
+
+    const parsed = JSON.parse(resultText(await run(svc, { includeBody: true }))) as {
+      entries: Array<{ body?: string }>;
+    };
+    expect(parsed.entries[0]!.body).toBe('你好');
+  });
+
+  it('includeBody=false：不触发批量取体，条目不挂 body / bodyUnavailable', async () => {
+    // 变异点：无条件取体 → batch 调用 1 次（断言红）。
+    const { svc } = harness();
+    const { wb, batch } = networkHost([netEntry('e1')], new Map());
+    mount(svc, wb);
+
+    const parsed = JSON.parse(resultText(await run(svc, { limit: 10 }))) as {
+      entries: Array<Record<string, unknown>>;
+    };
+    expect(batch).not.toHaveBeenCalled();
+    expect('body' in parsed.entries[0]!).toBe(false);
+    expect('bodyUnavailable' in parsed.entries[0]!).toBe(false);
+  });
+
+  it('limit 取最近 N 条且 id 顺序与快照一致（批量入参不重排）', async () => {
+    // 变异点：对 ids 排序/去重/传全量 → 入参断言红。
+    const { svc } = harness();
+    const { wb, batch } = networkHost(
+      ['e1', 'e2', 'e3', 'e4', 'e5'].map(netEntry),
+      new Map([['e4', { body: 'D', base64Encoded: false }], ['e5', { body: 'E', base64Encoded: false }]]),
+    );
+    mount(svc, wb);
+
+    const parsed = JSON.parse(resultText(await run(svc, { limit: 2, includeBody: true }))) as {
+      count: number;
+      entries: Array<{ id: string; body?: string }>;
+    };
+    expect(batch.mock.calls[0]![2]).toEqual(['e4', 'e5']);
+    expect(parsed.count).toBe(2);
+    expect(parsed.entries.map((e) => e.id)).toEqual(['e4', 'e5']);
+  });
+
+  it('宿主返回 null（tab 已关 / 组缺失）：全部给兜底文案，不抛错', async () => {
+    // 变异点：直接 `.get` 不做 null 守卫 → 用例抛 TypeError 红。
+    const { svc } = harness();
+    const { wb } = networkHost([netEntry('e1')], null);
+    mount(svc, wb);
+
+    const r = await run(svc, { includeBody: true });
+    expect(r.isError).toBeUndefined();
+    const parsed = JSON.parse(resultText(r)) as { entries: Array<{ bodyUnavailable?: string }> };
+    expect(parsed.entries[0]!.bodyUnavailable).toBe(NETWORK_BODY_UNAVAILABLE_TEXT);
+    expect(lastNetworkLog()?.failures).toBeUndefined();
+  });
+
+  it('失败码按 code 聚合（两类各一条），成功条目不计入', async () => {
+    // 变异点：只记总数不分类 / 把成功也计入 → failures 断言红。
+    const { svc } = harness();
+    const { wb } = networkHost(
+      [netEntry('e1'), netEntry('e2'), netEntry('e3')],
+      new Map<string, unknown>([
+        ['e1', { unavailable: bodyFailureText({ code: 'timeout' }), code: 'timeout' }],
+        ['e2', { unavailable: bodyFailureText({ code: 'timeout' }), code: 'timeout' }],
+        ['e3', { body: 'ok', base64Encoded: false }],
+      ]),
+    );
+    mount(svc, wb);
+
+    await run(svc, { includeBody: true });
+    expect(lastNetworkLog()?.failures).toEqual({ timeout: 2 });
+  });
+});
+
+describe('snapshot 降级链（CDP 采集失败/超时绝不硬错）', () => {
+  /** 结构态页：evaluate 回 url/title/readyState（快照降级链的兜底数据源）。 */
+  function fakeStatePage(): FakePage {
+    return new FakePage('a', {
+      url: 'https://a.example/',
+      title: 'a-title',
+      evaluate: async () => ({ url: 'https://a.example/', title: 'a-title', readyState: 'complete' }),
+    });
   }
 
   it('有最近一次成功快照 → 标注 stale 返回缓存（不抛硬错误）', async () => {
@@ -637,9 +995,9 @@ describe('snapshot 降级链（CDP 采集失败/超时绝不硬错）', () => {
     try {
       const { svc } = harness();
       const anySvc = realRun(svc);
-      const page = {
-        ...fakeStatePage(),
-        context: () => ({ newCDPSession: async () => ({ send: () => new Promise(() => undefined), detach: async () => {} }) }),
+      const page = fakeStatePage();
+      page.ctx = {
+        newCDPSession: async () => ({ send: () => new Promise(() => undefined), detach: async () => {} }),
       };
       anySvc.sessionPage = vi.fn(async () => page);
 
@@ -661,43 +1019,53 @@ describe('snapshot 降级链（CDP 采集失败/超时绝不硬错）', () => {
 });
 
 describe('写动作 settle（回执前有上限 DOM 静默）', () => {
-  function fakeWritePage(evaluateImpl?: () => Promise<unknown>): { page: Record<string, unknown>; evaluate: ReturnType<typeof vi.fn> } {
-    const evaluate = vi.fn(evaluateImpl ?? (async () => undefined));
-    return {
-      evaluate,
-      page: {
-        url: () => 'https://a.example/',
-        title: async () => 't',
-        keyboard: { press: vi.fn(async () => undefined) },
-        waitForNavigation: () => new Promise(() => undefined), // 不触发导航：80ms 监听窗口放行
-        evaluate,
-      },
-    };
+  /** 写动作页：settle 探针走 evaluate；动作后先等 500ms 延迟导航观察窗（press_key
+   *  档），假时钟下必须同步推进，否则 afterAction 的 grace 定时器永不触发。 */
+  function fakeWritePage(evaluateImpl?: () => Promise<unknown>): FakePage {
+    return new FakePage('a', {
+      url: 'https://a.example/',
+      title: 't',
+      evaluate: evaluateImpl ?? (async () => undefined),
+    });
   }
 
   it('press_key 回执前跑 DOM 静默探针（MutationObserver 脚本）', async () => {
-    const { svc } = harness();
-    const anySvc = realRun(svc);
-    const { page, evaluate } = fakeWritePage();
-    anySvc.sessionPage = vi.fn(async () => page);
+    vi.useFakeTimers();
+    try {
+      const { svc } = harness();
+      const anySvc = realRun(svc);
+      const page = fakeWritePage();
+      anySvc.sessionPage = vi.fn(async () => page);
 
-    const r = await svc.execute('s1', 'press_key', { keys: 'Enter' });
-    expect(r.isError).toBeUndefined();
-    expect(resultText(r)).toContain('已按键 Enter');
-    expect(evaluate).toHaveBeenCalled();
-    const script = evaluate.mock.calls[0]?.[0];
-    expect(typeof script === 'string' && script.includes('MutationObserver')).toBe(true);
+      const pending = svc.execute('s1', 'press_key', { keys: 'Enter' });
+      await vi.advanceTimersByTimeAsync(600); // 500ms grace + settle 探针
+      const r = await pending;
+      expect(r.isError).toBeUndefined();
+      expect(resultText(r)).toContain('已按键 Enter');
+      expect(page.evaluateCalls.length).toBeGreaterThan(0);
+      const script = page.evaluateCalls[0]?.pageFunction;
+      expect(typeof script === 'string' && script.includes('MutationObserver')).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('settle 探针抛错（导航中途等）不阻塞回执', async () => {
-    const { svc } = harness();
-    const anySvc = realRun(svc);
-    const { page } = fakeWritePage(async () => { throw new Error('执行上下文已销毁'); });
-    anySvc.sessionPage = vi.fn(async () => page);
+    vi.useFakeTimers();
+    try {
+      const { svc } = harness();
+      const anySvc = realRun(svc);
+      const page = fakeWritePage(async () => { throw new Error('执行上下文已销毁'); });
+      anySvc.sessionPage = vi.fn(async () => page);
 
-    const r = await svc.execute('s1', 'press_key', { keys: 'Tab' });
-    expect(r.isError).toBeUndefined();
-    expect(resultText(r)).toContain('已按键 Tab');
+      const pending = svc.execute('s1', 'press_key', { keys: 'Tab' });
+      await vi.advanceTimersByTimeAsync(600);
+      const r = await pending;
+      expect(r.isError).toBeUndefined();
+      expect(resultText(r)).toContain('已按键 Tab');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -755,5 +1123,248 @@ describe('挂起审批的回收收尾（stop / releaseSession，委托 ApprovalB
     svc.answerPermission(requests(send)[1]!.requestId, 'allow');
     expect((await p2).isError).toBeUndefined();
     expect(requests(send).length).toBe(2);
+  });
+});
+
+// ------------------------------------------------------------ upload_file 上传准入（spec §5.8）
+
+/** 上传夹具：工作区（含 sub/ 目录与普通文件）+ 工作区外的诱饵文件。 */
+function uploadFixture(): { ws: string; realFile: string; outside: string } {
+  const ws = mkdtempSync(join(tmpdir(), 'cyberslots-upload-ws-'));
+  mkdirSync(join(ws, 'sub'));
+  const file = join(ws, 'sub', 'doc.txt');
+  writeFileSync(file, 'hello');
+  const outside = join(mkdtempSync(join(tmpdir(), 'cyberslots-upload-out-')), 'secret.txt');
+  writeFileSync(outside, 'secret');
+  return { ws, realFile: realpathSync(file), outside };
+}
+
+/** 上传用例 harness：真实 run + 会话工作区根（yolo 直通 / default 走审批）。 */
+function uploadHarness(
+  fx: { ws: string },
+  opts: { mode?: 'yolo' | 'default' } = {},
+): { svc: BrowserService; send: Send; anySvc: Record<string, unknown>; page: FakePage } {
+  const { svc, send } = harness();
+  svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: opts.mode ?? 'yolo', root: fx.ws })) as never);
+  const anySvc = svc as unknown as Record<string, unknown>;
+  anySvc.run = (BrowserService.prototype as unknown as Record<string, unknown>).run;
+  const page = new FakePage('a', { url: 'https://a.example/' });
+  anySvc.sessionPage = vi.fn(async () => page);
+  anySvc.captureJpeg = vi.fn(async () => undefined);
+  return { svc, send, anySvc, page };
+}
+
+describe('upload_file 上传准入接线（P0-5）', () => {
+  it('合法路径：setInputFiles 收到准入返回的 realpath（执行段传原串即红）', async () => {
+    // 变异点：run 里改用 String(args.path) 而不是 uploadRealPath → files 保留 `..`，
+    // 与 realpath 断言不等；回执字符数同步变红。
+    const fx = uploadFixture();
+    const { svc, page } = uploadHarness(fx);
+    const raw = `${fx.ws}/sub/../sub/doc.txt`;
+    const r = await svc.execute('s1', 'upload_file', { selector: '#file', path: raw });
+
+    expect(r.isError).toBeUndefined();
+    expect(page.uploadCalls).toHaveLength(1);
+    expect(page.uploadCalls[0]!.files).toBe(fx.realFile);
+    expect(page.uploadCalls[0]!.files).not.toBe(raw);
+    const text = resultText(r);
+    expect(text).toContain(`${fx.realFile.length} 字符路径`);
+    expect(text).not.toContain(fx.ws); // 回执路径无关
+  });
+
+  it('setInputFiles 抛带路径的错：回执/动作历史/日志三处都不含路径（用 err.message 即红）', async () => {
+    // 变异点：catch 直接沿用 err.message → 回执、动作历史 error、日志 error 三处
+    // 同时出现真实路径，三处断言同时红。
+    const fx = uploadFixture();
+    const { svc, page } = uploadHarness(fx);
+    page.setInputFiles = async () => {
+      throw new Error(`EACCES: permission denied, open '${fx.realFile}'`);
+    };
+    vi.mocked(log.info).mockClear();
+
+    const r = await svc.execute('s1', 'upload_file', { selector: '#file', path: fx.realFile });
+
+    expect(r.isError).toBe(true);
+    const text = resultText(r);
+    expect(text).toContain('上传失败：文件不可读或已被移动');
+    expect(text).toContain(`${fx.realFile.length} 字符路径`);
+    expect(text).not.toContain(fx.realFile);
+    const rec = svc.getState().actions[0]!;
+    expect(rec.ok).toBe(false);
+    expect(rec.error).toBe(text); // 审计面与回执同一脱敏值
+    expect(JSON.stringify(rec)).not.toContain(fx.realFile);
+    expect(JSON.stringify(vi.mocked(log.info).mock.calls)).not.toContain(fx.realFile);
+  });
+
+  it('审批卡 title 与 preview.summary 只给 basename；日志/动作历史摘要不含完整路径', async () => {
+    // 变异点：requestApproval 继续用 summarizeArgs（upload 分支曾含完整路径）→
+    // title / browserAction.summary 断言红（手机端 ActionPreview 是第二条外发通道）。
+    const fx = uploadFixture();
+    const { svc, send } = uploadHarness(fx, { mode: 'default' });
+    vi.mocked(log.info).mockClear();
+
+    const p = svc.execute('s1', 'upload_file', { selector: '#file', path: fx.realFile });
+    await waitRequests(send, 1);
+    const req = requests(send)[0]!;
+    expect(req.title).toContain('doc.txt');
+    expect(req.title).not.toContain(fx.ws);
+    expect(req.browserAction?.summary).toContain('doc.txt');
+    expect(req.browserAction?.summary).not.toContain(fx.ws);
+
+    svc.answerPermission(req.requestId, 'allow');
+    expect((await p).isError).toBeUndefined();
+    // 审计面（动作历史 + 日志）：只给路径字符数，不出现工作区根/文件名全路径。
+    const rec = svc.getState().actions[0]!;
+    expect(rec.summary).toBe(`上传文件（${fx.realFile.length} 字符路径）→ #file`);
+    expect(JSON.stringify(vi.mocked(log.info).mock.calls)).not.toContain(fx.ws);
+  });
+
+  it('工作区外路径：准入先拒（不触发 ensure/sessionPage）、回执路径无关、动作历史 ok:false', async () => {
+    // 变异点：把准入挪到 ensure 之后（或拒绝分支早退不 recordAction）→
+    // ensureCalls 非 0 / 动作历史缺记录，两处断言同时红。
+    const fx = uploadFixture();
+    const { svc, anySvc } = uploadHarness(fx);
+    (svc as unknown as { status: string }).status = 'off';
+    const ensureCalls: number[] = [];
+    anySvc.ensure = vi.fn(async () => {
+      ensureCalls.push(1);
+    });
+    vi.mocked(log.warn).mockClear();
+
+    const r = await svc.execute('s1', 'upload_file', { selector: '#file', path: fx.outside });
+
+    expect(r.isError).toBe(true);
+    const text = resultText(r);
+    expect(text).toContain('上传被拒绝');
+    expect(text).not.toContain(fx.outside);
+    expect(ensureCalls).toHaveLength(0);
+    expect(anySvc.sessionPage).not.toHaveBeenCalled();
+    const rec = svc.getState().actions[0]!;
+    expect(rec).toMatchObject({ tool: 'upload_file', ok: false });
+    expect(rec.summary).toBe('上传被拒绝（outside）');
+    expect(rec.error).toBeUndefined();
+    const warned = vi.mocked(log.warn).mock.calls.find((c) => c[1] === 'upload path denied');
+    expect(warned).toBeTruthy();
+    expect(JSON.stringify(warned)).toContain('outside');
+    expect(JSON.stringify(warned)).not.toContain(fx.outside);
+  });
+
+  it('合法上传仍走 write 审批（审批前不执行）；yolo 直通语义不变（不弹卡）', async () => {
+    // 变异点：上传跳过审批 → 审批前 uploadCalls 断言红；yolo 也弹卡 → 请求数断言红。
+    const fx = uploadFixture();
+
+    const ask = uploadHarness(fx, { mode: 'default' });
+    const p = ask.svc.execute('s1', 'upload_file', { selector: '#file', path: fx.realFile });
+    await waitRequests(ask.send, 1);
+    expect(ask.page.uploadCalls).toHaveLength(0);
+    ask.svc.answerPermission(requests(ask.send)[0]!.requestId, 'allow');
+    expect((await p).isError).toBeUndefined();
+    expect(ask.page.uploadCalls).toHaveLength(1);
+
+    const yolo = uploadHarness(fx, { mode: 'yolo' });
+    const r = await yolo.svc.execute('s1', 'upload_file', { selector: '#file', path: fx.realFile });
+    expect(r.isError).toBeUndefined();
+    expect(requests(yolo.send)).toHaveLength(0);
+    expect(yolo.page.uploadCalls).toHaveLength(1);
+  });
+
+  it('ensure() 抛错时 upload_file 不得报「文件不可读」：回落通用执行失败并保留原始错误', async () => {
+    // 变异点：uploadPathChars 仍按 def.name 无条件传入（旧实现）→ 任何异常都被改写成
+    // 「上传失败：文件不可读或已被移动」，本用例两处断言同时红。
+    const fx = uploadFixture();
+    const { svc, anySvc } = uploadHarness(fx);
+    (svc as unknown as { status: string }).status = 'off';
+    anySvc.ensure = vi.fn(async () => {
+      throw new Error('Chrome 启动失败：spawn EACCES');
+    });
+
+    const r = await svc.execute('s1', 'upload_file', { selector: '#file', path: fx.realFile });
+
+    expect(r.isError).toBe(true);
+    const text = resultText(r);
+    expect(text).toContain('执行失败：Chrome 启动失败');
+    expect(text).not.toContain('文件不可读');
+    // 审计面保留原始错误（不是被 upload 脱敏改写的文案）。
+    const rec = svc.getState().actions[0]!;
+    expect(rec.error).toContain('Chrome 启动失败');
+  });
+});
+
+describe('审批路径不建页（spec C6）', () => {
+  /** 空会话 harness：真实 pwBrowser 上下文 + newPage/claim 探针，run 不执行（审批被拒）。 */
+  function emptySessionHarness(): {
+    svc: BrowserService;
+    send: Send;
+    newPage: Send;
+    claim: Send;
+    captureJpeg: Send;
+  } {
+    const { svc, send } = harness();
+    const anySvc = svc as unknown as Record<string, unknown>;
+    const newPage = vi.fn(async () => {
+      throw new Error('审批路径不得建页');
+    });
+    const ctx = { pages: () => [], newPage, newCDPSession: vi.fn() };
+    anySvc.pwBrowser = { isConnected: () => true, contexts: () => [ctx] };
+    const claim = vi.fn(() => undefined);
+    anySvc.claimFirstUnclaimed = claim;
+    const captureJpeg = vi.fn(async () => undefined);
+    anySvc.captureJpeg = captureJpeg;
+    return { svc, send, newPage, claim, captureJpeg };
+  }
+
+  it('空会话写动作（click）被拒：newPage/claim/captureJpeg 均 0 次，桶也不建', async () => {
+    // 变异点：buildPreview 走 sessionPage（旧实现）→ newPage 被调用、桶被创建；
+    // 拒绝后页面已存在（失败改状态）。本用例三处断言同时红。
+    const { svc, send, newPage, claim, captureJpeg } = emptySessionHarness();
+    const p = svc.execute('s1', 'click', { uid: 1 });
+    await waitRequests(send, 1);
+    expect(requests(send)[0]!.browserAction?.summary).toContain('点击');
+    svc.answerPermission(requests(send)[0]!.requestId, 'reject');
+    const r = await p;
+
+    expect(r.isError).toBe(true);
+    expect(newPage).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
+    expect(captureJpeg).not.toHaveBeenCalled();
+    expect((svc as unknown as { pages: Map<string, unknown> }).pages.size).toBe(0);
+  });
+
+  it('空会话 inspect 动作（get_console）被拒：inspectContextHost 返回空 host，不建页', async () => {
+    // 变异点：inspectContextHost 走 sessionPage（旧实现）→ 审批前建页；
+    // 回执 host 归域也会落到空会话的空白页。
+    const { svc, send, newPage, claim, captureJpeg } = emptySessionHarness();
+    const host = await (svc as unknown as { inspectContextHost: (id: string) => Promise<string> }).inspectContextHost('s1');
+    expect(host).toBe('');
+
+    const p = svc.execute('s1', 'get_console', { limit: 10 });
+    await waitRequests(send, 1);
+    svc.answerPermission(requests(send)[0]!.requestId, 'reject');
+    const r = await p;
+
+    expect(r.isError).toBe(true);
+    expect(newPage).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
+    expect(captureJpeg).not.toHaveBeenCalled();
+    expect((svc as unknown as { pages: Map<string, unknown> }).pages.size).toBe(0);
+  });
+
+  it('无 PageRef 但 managed 已有页面：只读解析 host，不建桶、不认领、不建页', async () => {
+    const { svc, newPage, claim } = emptySessionHarness();
+    const page = new FakePage('existing', { url: 'https://Existing.Example/path?q=1' });
+    const anySvc = svc as unknown as Record<string, unknown>;
+    anySvc.pwBrowser = {
+      isConnected: () => true,
+      contexts: () => [{ pages: () => [page], newPage }],
+    };
+
+    const host = await (svc as unknown as {
+      inspectContextHost: (id: string) => Promise<string>;
+    }).inspectContextHost('s1');
+
+    expect(host).toBe('existing.example');
+    expect(newPage).not.toHaveBeenCalled();
+    expect(claim).not.toHaveBeenCalled();
+    expect((svc as unknown as { pages: Map<string, unknown> }).pages.size).toBe(0);
   });
 });

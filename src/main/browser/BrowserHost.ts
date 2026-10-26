@@ -24,6 +24,8 @@ import { resolveChromePath } from './chromePaths';
 import type { BrowserHostLike } from './hostTypes';
 
 const READY_TIMEOUT_MS = 30_000;
+/** 启动期间收到 stop 的拒绝文案（ensure 调用方据此识别「已作废」而非真失败）。 */
+const STOPPED_DURING_START = '受管浏览器宿主已停止（启动期间收到 stop）';
 /** 受管页固定视口（兼作截图降分辨率手段，见 policy.BUDGET）。 */
 const WINDOW_SIZE = '--window-size=1280,800';
 
@@ -32,6 +34,10 @@ export class BrowserHost implements BrowserHostLike {
   private child: ChildProcess | undefined;
   private starting: Promise<number> | undefined;
   private debugPort = 0;
+  /** 宿主代次：`stop()` 自增。start 在每个 await（取端口 / 就绪探测）之后复读它 ——
+   *  不符则绝不 spawn、绝不写 debugPort，已 spawn 的子进程一律杀掉，避免「stop 期间
+   *  在途启动」留下孤儿 Chrome（agent 侧也会连到已停的端口）。 */
+  private lifecycle = 0;
   /** 进程退出钩子（BrowserService 注入：同步 off + 会话桶清场，下次调用自动重拉）。 */
   private exitHook: (() => void) | undefined;
 
@@ -52,15 +58,24 @@ export class BrowserHost implements BrowserHostLike {
   ensure(): Promise<number> {
     if (this.child && this.debugPort) return Promise.resolve(this.debugPort);
     if (this.starting) return this.starting;
-    this.starting = this.start().finally(() => {
-      this.starting = undefined;
+    const starting = this.start().finally(() => {
+      // 身份比较：stop() 会作废 starting 并允许新一代立刻启动 —— 旧 finally
+      // 不得把新代的 starting 清掉（否则并发 ensure 会重复 spawn Chrome）。
+      if (this.starting === starting) this.starting = undefined;
     });
-    return this.starting;
+    this.starting = starting;
+    return starting;
   }
 
   private async start(): Promise<number> {
+    const gen = this.lifecycle;
     const exe = resolveChromePath();
     const port = await findFreePort();
+    if (gen !== this.lifecycle) {
+      // stop() 在取端口期间发生：返回后不得再 spawn（否则就是 stop 杀不到的孤儿）。
+      log.info('browser.host', 'chrome start abandoned before spawn', { port });
+      throw new Error(STOPPED_DURING_START);
+    }
     const profileDir = join(app.getPath('userData'), 'browser-profile');
     const args = [
       `--remote-debugging-port=${port}`,
@@ -95,11 +110,13 @@ export class BrowserHost implements BrowserHostLike {
     });
     child.once('exit', (code) => {
       log.warn('browser.host', 'chrome exited', { code, port: this.debugPort });
+      // exitHook 必须在身份判断**内**：旧子进程迟到的 exit 事件不得清掉新一代宿主
+      // 的连接/会话桶（syncHost 换宿主后旧进程才死是常态，红队 B2/A7）。
       if (this.child === child) {
         this.child = undefined;
         this.debugPort = 0;
+        this.exitHook?.();
       }
-      this.exitHook?.();
     });
     child.once('error', (err) => {
       log.error('browser.host', 'chrome spawn failed', { exe }, err);
@@ -116,6 +133,14 @@ export class BrowserHost implements BrowserHostLike {
       log.error('browser.host', 'devtools port not ready', { port, stderrTail: stderrTail.slice(-500) }, err);
       throw err;
     }
+    if (gen !== this.lifecycle) {
+      // stop() 在就绪等待期间发生：子进程已 spawn 但宿主已换代 —— 必须杀掉，
+      // 且绝不能写 debugPort（否则 running=true 却指向被停的端口）。
+      if (this.child === child) this.child = undefined;
+      killEngineTree(child);
+      log.info('browser.host', 'chrome start abandoned after spawn', { port, pid: child.pid });
+      throw new Error(STOPPED_DURING_START);
+    }
     this.debugPort = port;
     log.info('browser.host', 'devtools ready', { port });
     return port;
@@ -123,6 +148,9 @@ export class BrowserHost implements BrowserHostLike {
 
   /** 关停受管 Chrome（幂等）。 */
   stop(): void {
+    this.lifecycle++;
+    // 作废在途启动：stop 后立即 ensure 必须建立新代，而不是复用即将抛错的旧 promise。
+    this.starting = undefined;
     const child = this.child;
     this.child = undefined;
     this.debugPort = 0;

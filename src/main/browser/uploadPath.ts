@@ -1,0 +1,172 @@
+/**
+ * 上传准入（P0-5，spec §5.8）—— 纯判定叶子模块，零 electron / 零 playwright。
+ *
+ * 边界（契约 448）：本模块只回答「这个绝对路径能不能当 upload_file 的输入」，
+ * 不拉起 Chrome、不进审批、不写动作历史（那是 BrowserService 的接线）。真实
+ * 路径由本模块**一次**定身份后交回调用方 —— 执行段必须直接用它，禁止再
+ * realpath 一次（spec §5.0「上传真实路径」单一真源），否则判定与执行不同源。
+ *
+ * 授权集由调用方注入（会话工作区根 + 应用下载目录）：纯聊天会话的根就是应用
+ * 自管 `scratch/<id>`（SessionManager 侧提供），本模块**不**硬编码 scratch，
+ * 以免长出第二份授权真源。
+ *
+ * 判定顺序不可换（spec §5.8）：no-root → not-absolute → stat-failed / not-file
+ * → outside → guard-denied。每步 fail-closed，**绝不**回落 process.cwd()。
+ *
+ * 已知边界（spec §7.3 接受，与 fsService 同口径）：硬链接不改变 lstat 类型，
+ * 「工作区内硬链接指向界外内容」不在本闸口能力内。
+ */
+
+import { lstatSync, statSync } from "node:fs";
+import { isAbsolute, relative, sep } from "node:path";
+
+import type { FsGuardRule } from "@shared/types";
+
+import { assertFsEditAllowed, realpathResolved } from "../fs/guard";
+
+export type UploadDenyReason =
+  | "no-root"
+  | "not-absolute"
+  | "outside"
+  | "not-file"
+  | "stat-failed"
+  | "guard-denied";
+
+export type UploadVerdict =
+  | { ok: true; realPath: string }
+  | { ok: false; reason: UploadDenyReason };
+
+export interface UploadAdmissionDeps {
+  /** 会话工作区根 + 应用下载目录（显式授权集）；空串/不存在/非目录一律跳过。 */
+  roots: readonly string[];
+  /** fsGuard 规则（用户 deny 规则必须同样约束上传）。 */
+  guardRules?: FsGuardRule[];
+}
+
+/**
+ * 有效根：非空 + 绝对 + 存在且为目录，随后 realpath 一次对齐身份。
+ *
+ * 为什么根也要 realpath：路径包含判定必须是**真实路径**（不解析符号链接的
+ * 纯词法归一会被父级链接逃逸绕过），而候选文件在下一步会被 realpath。根若
+ * 自身含符号链接段（macOS `os.tmpdir()` 的 `/var → /private/var`、用户把
+ * 工作区放在链接目录下），词法根与真实文件路径必然不等，合法上传会被一律
+ * 误拒。根是调用方给的可信输入，canonical 化只影响「同一目录的两种写法」，
+ * 不放宽授权面。
+ */
+function validRoots(roots: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of roots) {
+    if (typeof raw !== "string" || !raw || !isAbsolute(raw)) continue;
+    try {
+      if (!statSync(raw).isDirectory()) continue;
+    } catch {
+      continue; // 不存在 / 不可访问：跳过（fail-closed，绝不回落到别处）
+    }
+    const real = realpathResolved(raw);
+    if (seen.has(real)) continue;
+    seen.add(real);
+    out.push(real);
+  }
+  return out;
+}
+
+/**
+ * 严格包含判定：用 `path.relative` 逐段比较，**只在 Windows 忽略大小写**。
+ *
+ * 不能复用 `@shared/localLinks.isPathInside`：它对所有平台无条件 `.toLowerCase()`，
+ * 在大小写敏感的 Linux 上会把 `/tmp/Root` 与 `/tmp/root` 当成同一根，导致界外
+ * 文件被放行。`path.win32.relative` 自身按 Windows 语义忽略大小写，POSIX
+ * `path.relative` 保持精确大小写 —— 正好满足平台差异。
+ */
+function isInsideRoot(path: string, root: string): boolean {
+  const rel = relative(root, path);
+  if (rel === "") return true;
+  return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
+}
+
+/**
+ * 上传准入判定（spec §5.8 七步，顺序不可换）。
+ *
+ * `raw` 必须是用户/agent 原样给的绝对路径；返回的 `realPath` 是本次判定采用的
+ * 唯一身份（含 `..` / 符号链接父段的合法路径会被归一成真实路径）。
+ */
+export function admitUploadPath(
+  raw: string,
+  deps: UploadAdmissionDeps,
+): UploadVerdict {
+  // 1) 有效根全空 → no-root。fail-closed：绝不拿 process.cwd() 兜底。
+  const roots = validRoots(deps.roots ?? []);
+  if (!roots.length) return { ok: false, reason: "no-root" };
+
+  // 2) 只收绝对路径：相对路径按 cwd 解析会让「授权根」失去意义。
+  if (typeof raw !== "string" || !raw || !isAbsolute(raw)) {
+    return { ok: false, reason: "not-absolute" };
+  }
+
+  // 3) lstat 定类型：必须存在（抛错 = stat-failed）且是**普通文件**。
+  //    策略明示：符号链接一律拒绝，即使它指向授权根内的文件（spec §7.2
+  //    upload.symlink-inside）—— 用 stat 会把链接当目标文件放行。
+  let info: ReturnType<typeof lstatSync>;
+  try {
+    info = lstatSync(raw);
+  } catch {
+    return { ok: false, reason: "stat-failed" };
+  }
+  if (!info.isFile() || info.isSymbolicLink()) {
+    return { ok: false, reason: "not-file" };
+  }
+
+  // 4) realpath 一次定身份（realpathResolved 自带「祖先 realpath + 拼回尾段」
+  //    兜底，正常不抛；仍保留 stat-failed 出口守竞态/权限异常）。
+  let real: string;
+  try {
+    real = realpathResolved(raw);
+  } catch {
+    return { ok: false, reason: "stat-failed" };
+  }
+
+  // 5) 真实路径必须落在某个有效根内（realpath 后比对，`..`/父级链接逃逸无效）。
+  //    严格按 path.relative 逐段判定，Linux 大小写敏感；Windows 由 win32 语义忽略大小写。
+  if (!roots.some((root) => isInsideRoot(real, root))) {
+    return { ok: false, reason: "outside" };
+  }
+
+  // 6) fsGuard 只认 deny：上传不是「面板编辑」，approve 档（强制人工审批）在
+  //    本工具没有对应通道，阻断它只会让合法上传莫名失败（spec §5.8「approve 档
+  //    不阻断」）。先滤出 deny 再交给 assertFsEditAllowed —— 命中即抛 = 拒绝，
+  //    且同路径上的 deny 优先于 approve（安全方向 fail-closed）。
+  const denyRules = (deps.guardRules ?? []).filter(
+    (r): r is FsGuardRule => !!r && r.effect === "deny",
+  );
+  if (denyRules.length) {
+    try {
+      assertFsEditAllowed(denyRules, real);
+    } catch {
+      return { ok: false, reason: "guard-denied" };
+    }
+  }
+
+  return { ok: true, realPath: real };
+}
+
+/**
+ * 拒绝文案（**路径无关**）：细分原因码只进日志/动作历史，回执给 agent 的是
+ * 可行动指引 —— 任何路径片段、文件名、根目录绝对路径都不出现。
+ */
+export function uploadDeniedText(reason: UploadDenyReason): string {
+  switch (reason) {
+    case "no-root":
+      return "上传被拒绝：当前会话没有可用的授权目录（会话工作区或应用下载目录）。";
+    case "not-absolute":
+      return "上传被拒绝：path 必须是绝对路径。";
+    case "outside":
+      return "上传被拒绝：该路径不在允许范围内（只允许会话工作区或应用下载目录内的文件）。";
+    case "not-file":
+      return "上传被拒绝：只允许普通文件（不接受目录或符号链接）。";
+    case "stat-failed":
+      return "上传被拒绝：无法读取该文件（不存在或不可访问）。";
+    case "guard-denied":
+      return "上传被拒绝：该路径被用户的受保护目录规则禁止访问。";
+  }
+}

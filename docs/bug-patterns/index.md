@@ -26,6 +26,9 @@
 | BP-RACE-001 | 双端赛马终局/续跑判据各自手写，同一场次两端结论相反 | 1 | race | 判据收口 `@shared/race` + `raceRoleState` | ✅ 契约 250 | 2026-10-22 |
 | BP-RACE-002 | 墙钟敏感断言在负载下随机假红，CI 红得没有信息量 | 1 | race | 假时钟 `vi.setSystemTime` + 确定性推进 | ✅ 单测锚点 | 2026-10-22 |
 | BP-BROWSER-001 | 工具服务 body 上限按域不同，vision dataUrl 被 64KB 拦截 | 1 | browser | 每域 `maxBodyBytes`（vision 32MB / 其余 64KB） | ✅ 单测锚点 | 2026-10-22 |
+| BP-BROWSER-002 | 串行化 registry 的 transition 内重入自身，失败清理变永久死锁 | 1 | browser | 失败清理走 `stopCurrent`，禁止 transition 内重入；补 start reject 重试用例 | ✅ 单测锚点 | 2026-10-26 |
+| BP-BROWSER-003 | response 先到 request 迟到被误判重定向，响应面被清空 | 1 | browser | `partial` + 无 `redirectResponse` 走同跳补全，不递增 hop | ✅ 单测锚点 | 2026-10-26 |
+| BP-BROWSER-004 | 重定向同 requestId 只按 id 记结束/正文，新 hop 继承旧状态 | 1 | browser | 结束标记与异步回填按 `(id,hop)`，续跳整幅替换 | ✅ 单测锚点 | 2026-10-26 |
 | BP-UI-001 | early return/条件块内调用 Hook，React #310 整树黑屏 | 1 | ui | Hook 顶层无条件执行 + `hooks-guard` | ✅ 静态守卫 | 2026-08-27 |
 | BP-PROC-001 | 门禁 selftest 写了但没接进 CI，门禁瞎了没人知道 | 3 | process | run-gates 派生式可达性判据 + 摘除反例 | ✅ 静态守卫 | 2026-10-22 |
 | BP-UI-002 | 文件选择器 accept 用扩展名 token，`.ts`→video/mp2t 触发 Android 相册 | 1 | ui | accept 只列 MIME（共享表 + `text/*` 兜底），禁扩展名 token | ✅ 单测锚点 | 2026-10-22 |

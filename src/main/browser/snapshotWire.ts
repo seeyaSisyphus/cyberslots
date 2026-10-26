@@ -1,0 +1,155 @@
+/**
+ * 快照 CDP 线型 + 纯参数工具（从 BrowserService 搬出的减法叶子，契约 448/452）。
+ *
+ * 为什么单独成文件：`BrowserService.ts` 是 arch-budget 零余量的热文件；这些函数
+ * 零 electron 运行时依赖（Page 仅 type），只做 DOM/AX 线型折算与入参夹取 —— 放成
+ * 叶子既让热文件净减，又能被 vitest 直测。
+ */
+
+import type { Page } from "playwright-core";
+
+/** DOM 信息缓存项：backendNodeId → 所属 frame loaderId + 是否 password 输入。 */
+export interface DomInfoEntry {
+  loaderId?: string;
+  password: boolean;
+}
+
+/** CDP Accessibility.AXNode 的最小线型（只取用到的字段）。 */
+export interface AxNodeWire {
+  nodeId: string;
+  ignored?: boolean;
+  role?: { value?: unknown };
+  name?: { value?: unknown };
+  value?: { value?: unknown };
+  properties?: Array<{ name: string; value?: { value?: unknown } }>;
+  childIds?: string[];
+  backendDOMNodeId?: number;
+}
+
+/** CDP DOM.Node 的最小线型（pierce:true 后含 contentDocument/shadowRoots）。 */
+export interface DomNodeWire {
+  nodeName: string;
+  backendNodeId: number;
+  /** 文档节点携带 frameId（loaderId 折算的依据）。 */
+  frameId?: string;
+  /** 扁平 [name, value, ...] 数组。 */
+  attributes?: string[];
+  children?: DomNodeWire[];
+  contentDocument?: DomNodeWire;
+  shadowRoots?: DomNodeWire[];
+  templateContent?: DomNodeWire;
+}
+
+/** CDP Page.FrameTree 的最小线型。 */
+export interface FrameTreeWire {
+  frame: { id: string; loaderId: string };
+  childFrames?: FrameTreeWire[];
+}
+
+export function axValueText(v: { value?: unknown } | undefined): string {
+  const raw = v?.value;
+  return raw === undefined || raw === null ? "" : String(raw);
+}
+
+/** frameId → loaderId（Page.getFrameTree 递归）。 */
+export function collectFrameLoaders(
+  tree: FrameTreeWire,
+  out = new Map<string, string>(),
+): Map<string, string> {
+  out.set(tree.frame.id, tree.frame.loaderId);
+  for (const c of tree.childFrames ?? []) collectFrameLoaders(c, out);
+  return out;
+}
+
+/** frame 树 loader 签名：frameId+loaderId 全量排序拼串 —— iframe 加载/主帧导航都会变。 */
+export function loaderSignature(loaders: Map<string, string>): string {
+  return [...loaders.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([frameId, loaderId]) => frameId + ":" + loaderId)
+    .join("|");
+}
+
+/** 走 pierce 后的 DOM 树：backendNodeId → loaderId（文档节点携带 frameId，
+ *  子节点继承；根 #document 在新版 Chrome 下可能缺 frameId —— 调用侧传入
+ *  主帧 loaderId 兜底）与 password 标记（input type=password 的 value 必须剥离）。 */
+export function collectDomInfo(
+  node: DomNodeWire,
+  inheritedLoader: string | undefined,
+  loaderByFrame: Map<string, string>,
+  out: Map<number, DomInfoEntry>,
+): void {
+  let loader = inheritedLoader;
+  if (
+    node.nodeName === "#document" &&
+    node.frameId &&
+    loaderByFrame.has(node.frameId)
+  ) {
+    loader = loaderByFrame.get(node.frameId);
+  }
+  let password = false;
+  if (node.nodeName.toUpperCase() === "INPUT" && node.attributes) {
+    for (let i = 0; i + 1 < node.attributes.length; i += 2) {
+      if (
+        node.attributes[i]?.toLowerCase() === "type" &&
+        node.attributes[i + 1]?.toLowerCase() === "password"
+      ) {
+        password = true;
+        break;
+      }
+    }
+  }
+  out.set(node.backendNodeId, { loaderId: loader, password });
+  for (const c of node.children ?? [])
+    collectDomInfo(c, loader, loaderByFrame, out);
+  if (node.contentDocument)
+    collectDomInfo(node.contentDocument, loader, loaderByFrame, out);
+  for (const sr of node.shadowRoots ?? [])
+    collectDomInfo(sr, loader, loaderByFrame, out);
+  if (node.templateContent)
+    collectDomInfo(node.templateContent, loader, loaderByFrame, out);
+}
+
+/** 空白/新标签页判定（日常模式只认领这类页，绝不抢用户正在用的标签）。 */
+export function isBlankPage(page: Page): boolean {
+  const u = page.url();
+  return (
+    !u ||
+    u === "about:blank" ||
+    u.startsWith("chrome://newtab") ||
+    u.startsWith("edge://newtab")
+  );
+}
+
+/** 坐标参数归一：非有限数回落 0（validateArgs 已拦硬错，这里是防御）。 */
+export function numArg(v: unknown, dflt: number): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : dflt;
+}
+
+/** 整数入参夹取：非有限数回落 fallback，结果夹在 [1, max]。 */
+export function clampInt(v: unknown, max: number, fallback: number): number {
+  const n =
+    typeof v === "number" && Number.isFinite(v) ? Math.floor(v) : fallback;
+  return Math.max(1, Math.min(n, max));
+}
+
+/** 日志摘要用：URL → 小写 host；非法 URL 返回空。 */
+export function hostOf(raw: string): string {
+  try {
+    return new URL(raw).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+/** wait_for 超时预算：夹在 500ms 与调用方上限（工具预算）之间。 */
+export function clampWaitMs(v: unknown, max: number): number {
+  const n =
+    typeof v === "number" && Number.isFinite(v) ? Math.round(v) : 10_000;
+  return Math.max(500, Math.min(n, max));
+}
+
+/** extract_content 字符预算：夹在 500 与上限之间。 */
+export function clampChars(v: unknown, max: number): number {
+  const n = typeof v === "number" && Number.isFinite(v) ? Math.round(v) : max;
+  return Math.max(500, Math.min(n, max));
+}

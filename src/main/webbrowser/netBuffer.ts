@@ -6,17 +6,35 @@
  * 吃穿 —— 所以正文单独设预算，超预算时**只丢正文、条目保留**：
  * 用户要的是「看得见确实发过这条请求」（URL/状态/头都还在，重发一次即可），
  * 而请求从列表里消失意味着永远查不到（这正是旧实现的问题）。
+ *
+ * **记账口径**：`netBodyBytes` 是**真实 UTF-8 字节数**（`Buffer.byteLength`），不是
+ * UTF-16 码元数 —— 中文 3 字节/字、emoji 4 字节/码点，按 `.length` 记账会让 8MB
+ * 预算实际装进 24~32MB 正文。
  */
 
 /** 网络条目上限（原 100 条）。 */
 export const NET_LOG_CAP = 1000;
 /** 网络正文（响应体 / WS 帧 / SSE 事件）总预算。 */
 export const NET_BODY_BUDGET = 8 * 1024 * 1024;
+/** 单条请求体（postData）保留上限：只是展示/排障用，不占正文预算。 */
+export const POST_DATA_MAX = 8192;
 
 export interface NetBudgetEntry {
   id: string;
   body?: string;
   bodyTruncated?: boolean;
+}
+
+/**
+ * 正文记账口径：**真实 UTF-8 字节数**（`Buffer.byteLength`），不是 UTF-16 码元数。
+ *
+ * 为什么不能用 `.length`：预算是内存预算，`'中'.length === 1` 实际占 3 字节、
+ * emoji（代理对）`.length === 2` 实际占 4 字节 —— 按码元记账会让 8MB 预算实际
+ * 装进 24~32MB 正文，长连接/大响应能把常驻内存顶穿。所有增加/扣减/滑出/清理
+ * 路径都必须过这里，口径才能自洽。
+ */
+function bodyBytesOf(body: string | undefined): number {
+  return body ? Buffer.byteLength(body, 'utf8') : 0;
 }
 
 /**
@@ -33,12 +51,12 @@ export function appendBodyLine(
   prevTotal: number,
   maxLen: number,
 ): number {
-  const prev = e.body?.length ?? 0;
+  const prev = bodyBytesOf(e.body);
   const full = `${e.body ?? ''}${line}\n`;
   const start = Math.max(0, full.length - maxLen);
   e.body = full.slice(start);
   e.bodyTruncated = e.bodyTruncated || start > 0;
-  return Math.max(0, prevTotal - prev + e.body.length);
+  return Math.max(0, prevTotal - prev + bodyBytesOf(e.body));
 }
 
 /**
@@ -59,10 +77,41 @@ export function applyResponseBody(
   stillBuffered: boolean,
 ): number {
   if (!stillBuffered) return prevTotal;
-  const prev = e.body?.length ?? 0;
+  const prev = bodyBytesOf(e.body);
   e.body = text.slice(0, maxLen);
   e.bodyTruncated = text.length > maxLen;
-  return Math.max(0, prevTotal - prev + e.body.length);
+  return Math.max(0, prevTotal - prev + bodyBytesOf(e.body));
+}
+
+/**
+ * 清空单条响应正文并同步扣减正文总量 —— **重定向续跳等场景的唯一出口**。
+ * 只清 `body` 不扣 `netBodyBytes` 会让预算永久虚高（旧正文没有条目可扣），
+ * 之后该 tab 的后续正文会被持续误判超预算而丢弃（契约 209 / 审核 P1）。
+ */
+export function clearResponseBody(e: NetBudgetEntry, prevTotal: number): number {
+  const prev = bodyBytesOf(e.body);
+  e.body = undefined;
+  e.bodyTruncated = undefined;
+  return Math.max(0, prevTotal - prev);
+}
+
+/**
+ * 异步取请求体回填（`Network.getRequestPostData`）：**守卫内建** —— 只有仍确认条目还在
+ * 缓冲里（`stillBuffered`）才写入并返回 `true`；否则原样返回 `false`、绝不改条目。
+ *
+ * 为什么与 `applyResponseBody` 同形：`getRequestPostData` 同样是 await 出来的，期间条目
+ * 可能已被淘汰（churn 超上限）或被清空（主帧导航 / 抽屉清空 / view 销毁）。postData 不进
+ * `netBodyBytes` 记账（预算是响应正文/流式正文的），所以这里只做「还在不在」的守卫，
+ * 不做字节加减；返回 boolean 让调用方据此决定是否推送 —— 否则会推一条已消失条目的幽灵更新。
+ */
+export function applyPostData(
+  e: { postData?: string },
+  postData: string | undefined,
+  stillBuffered: boolean,
+): boolean {
+  if (!stillBuffered || typeof postData !== 'string') return false;
+  e.postData = postData.slice(0, POST_DATA_MAX);
+  return true;
 }
 
 /**
@@ -81,13 +130,13 @@ export function trimNetBuffer(
     const gone = entries.shift();
     if (!gone) break;
     evicted.push(gone.id);
-    bytes -= gone.body?.length ?? 0;
+    bytes -= bodyBytesOf(gone.body);
   }
   if (bytes <= budget) return { evicted, bodyBytes: Math.max(0, bytes) };
   for (const e of entries) {
     if (bytes <= budget) break;
     if (!e.body) continue;
-    bytes -= e.body.length;
+    bytes -= bodyBytesOf(e.body);
     e.body = undefined;
     // 标记为截断：面板据此显示「正文已丢弃（缓冲预算）」，而不是假装没有响应体
     e.bodyTruncated = true;

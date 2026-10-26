@@ -1,0 +1,177 @@
+/**
+ * BuiltinBrowserHost 宿主契约单测（S1-WC：builtin 稳定身份 epoch + 桥关停）。
+ *
+ * 为什么锁这里：`epoch` 是 builtin 页面 pageId 稳定身份键的一半
+ * （`(epoch, tabId)`，供 PageLedger 的 byBuiltin 反查），宿主是它离开
+ * WebBrowserService 后的唯一透传口；`stop()` 是桥终态结算的唯一宿主入口
+ * （桥自身负责 flush 与代次防复活，宿主只负责「叫它」）。
+ *
+ * 变异点与预期红（契约 203）：
+ * - `agentListTabs` 改成手工挑字段（漏 epoch）→ 用例 1 红（epoch undefined）。
+ * - `stop()` 只置 `this.bridge = undefined`、不调 `bridge.stop()` → 用例 2 红。
+ * - `stop()` 不摘目标监听（`setAgentTargetsListener(null)`）→ 用例 2 第二断言红。
+ */
+
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('../log/logger', () => ({
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+/** 桥替身：ensure 测试要能卡住 `bridge.start()`，观察 stop 期间在途启动的收口。 */
+const bridgeMock = vi.hoisted(() => ({
+  starts: [] as Array<Promise<number>>,
+  instances: [] as Array<{
+    listeningPort: number;
+    start: ReturnType<typeof vi.fn>;
+    stop: ReturnType<typeof vi.fn>;
+    notifyTargetsChanged: ReturnType<typeof vi.fn>;
+  }>,
+}));
+
+vi.mock('./builtinCdpBridge', () => ({
+  BuiltinCdpBridge: class {
+    listeningPort = 0;
+    start = vi.fn(() => {
+      const next = bridgeMock.starts.shift();
+      if (!next) return Promise.resolve(this.listeningPort);
+      return next.then((port) => {
+        this.listeningPort = port;
+        return port;
+      });
+    });
+    stop = vi.fn(async () => undefined);
+    notifyTargetsChanged = vi.fn();
+    constructor() {
+      bridgeMock.instances.push(this);
+    }
+  },
+}));
+
+import { BuiltinBrowserHost } from './BuiltinBrowserHost';
+import type { BuiltinAgentTabTarget } from './hostTypes';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/** 取第 n 个桥替身（noUncheckedIndexedAccess 下显式收窄，避免 `!` 掩盖真实缺失）。 */
+function bridgeAt(index: number) {
+  const bridge = bridgeMock.instances[index];
+  if (!bridge) throw new Error(`bridge #${index} 未创建`);
+  return bridge;
+}
+
+/** WebBrowserService 的最小公开面（宿主只经这些方法与内置浏览器内核交互）。 */
+function fakeWebBrowser(targets: BuiltinAgentTabTarget[]) {
+  return {
+    agentListTabs: vi.fn((sessionId: string) => targets.filter((t) => t.sessionId === sessionId)),
+    setAgentTargetsListener: vi.fn(),
+  };
+}
+
+/** 显式标注类型：epoch 若从 BuiltinAgentTabTarget 移除，这里先编译期报红。 */
+const target: BuiltinAgentTabTarget = {
+  targetId: 'frame-1',
+  tabId: 'tab-1',
+  epoch: 7,
+  sessionId: 's1',
+  webContentsId: 42,
+  url: 'https://a.example/',
+  title: 'A',
+  owner: 'agent',
+  active: true,
+};
+
+describe('BuiltinBrowserHost · builtin 稳定身份与桥关停', () => {
+  it('agentListTabs 原样透传 epoch（(epoch, tabId) 是 pageId 稳定身份键）', () => {
+    const webBrowser = fakeWebBrowser([target]);
+    const host = new BuiltinBrowserHost(webBrowser as never);
+
+    expect(host.agentListTabs('s1')).toEqual([target]);
+    // 会话隔离仍由 WebBrowserService 过滤：宿主不得二次筛选/改字段。
+    expect(host.agentListTabs('s2')).toEqual([]);
+  });
+
+  it('stop() 调桥关停并摘目标监听（桥负责终态帧结算与代次防复活）', () => {
+    const webBrowser = fakeWebBrowser([]);
+    const host = new BuiltinBrowserHost(webBrowser as never);
+    const bridge = { stop: vi.fn(async () => undefined) };
+    (host as unknown as { bridge: typeof bridge }).bridge = bridge;
+
+    host.stop();
+
+    expect(bridge.stop).toHaveBeenCalledTimes(1);
+    expect(webBrowser.setAgentTargetsListener).toHaveBeenCalledWith(null);
+    expect(host.running).toBe(false);
+    expect((host as unknown as { bridge?: unknown }).bridge).toBeUndefined();
+  });
+});
+
+describe('BuiltinBrowserHost · ensure/stop 代次', () => {
+  beforeEach(() => {
+    bridgeMock.starts.length = 0;
+    bridgeMock.instances.length = 0;
+  });
+
+  it('ensure 期间 stop：桥被关停、不写 bridge、不注册目标监听', async () => {
+    const start = deferred<number>();
+    bridgeMock.starts.push(start.promise);
+    const webBrowser = fakeWebBrowser([]);
+    const host = new BuiltinBrowserHost(webBrowser as never);
+
+    const pending = host.ensure();
+    const assertion = expect(pending).rejects.toThrow(/已停止/);
+    expect(bridgeMock.instances).toHaveLength(1);
+
+    host.stop();
+    start.resolve(50001);
+
+    await assertion;
+    expect(bridgeAt(0).stop).toHaveBeenCalledTimes(1);
+    expect(host.running).toBe(false);
+    // 只有 stop 自己摘监听（null）；在途 ensure 不得把新一代 listener 挂回去。
+    expect(webBrowser.setAgentTargetsListener).toHaveBeenCalledTimes(1);
+    expect(webBrowser.setAgentTargetsListener).toHaveBeenCalledWith(null);
+  });
+
+  it('stop 后立即 ensure 建立新代，不复用已作废 promise，旧 finally 不清新代', async () => {
+    const first = deferred<number>();
+    const second = deferred<number>();
+    bridgeMock.starts.push(first.promise, second.promise);
+    const webBrowser = fakeWebBrowser([]);
+    const host = new BuiltinBrowserHost(webBrowser as never);
+
+    const p1 = host.ensure();
+    const p1Assertion = expect(p1).rejects.toThrow(/已停止/);
+
+    host.stop();
+    const p2 = host.ensure();
+    expect(p2).not.toBe(p1);
+    // 新代确实新建了桥，而不是复用已作废的启动。
+    expect(bridgeMock.instances).toHaveLength(2);
+
+    first.resolve(50002);
+    await p1Assertion;
+
+    // 旧代 finally 已执行：新代 ensuring 必须仍在，否则再 ensure 会重复建桥。
+    expect(host.ensure()).toBe(p2);
+
+    second.resolve(50003);
+    await expect(p2).resolves.toBe(50003);
+    expect(host.running).toBe(true);
+    // stop 摘监听（null）+ 新代注册一次 listener 函数；旧代不得注册。
+    expect(webBrowser.setAgentTargetsListener).toHaveBeenCalledTimes(2);
+    const calls = webBrowser.setAgentTargetsListener.mock.calls;
+    const [detachArg] = calls[0] ?? [];
+    const [attachArg] = calls[1] ?? [];
+    expect(detachArg).toBeNull();
+    expect(typeof attachArg).toBe('function');
+  });
+});

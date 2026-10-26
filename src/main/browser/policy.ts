@@ -15,12 +15,18 @@
 
 import type { BrowserToolTier, PermissionMode } from "@shared/types";
 import { GrantMemory, GRANT_MEMORY_MAX, isAutoApproveMode } from "../infra/approvalGate";
+// 展示基名单一真源（契约 185）：审批卡里的 upload basename 不得手写 split/pop。
+import { pathBaseName } from "@shared/remote";
+import { maskSensitiveInlineText } from '@shared/sensitiveText';
+import { redactTextUrls, redactUrlForTool, stripUrlSensitive } from '../util/urlRedact';
 import { truncate } from "@shared/text";
 
 // 审批闸口原语与文本截断的实现已下沉（GrantMemory / GRANT_MEMORY_MAX /
 // isAutoApproveMode → main/infra/approvalGate，truncate → @shared/text），
 // 本文件保留同名 re-export，既有导入点（BrowserService 的 20 处调用）零改动。
 export { GrantMemory, GRANT_MEMORY_MAX, isAutoApproveMode, truncate };
+// URL 策略在 main/util/urlRedact；行内敏感值掩码在 @shared/sensitiveText。
+export { maskSensitiveInlineText, redactTextUrls, redactUrlForTool, stripUrlSensitive };
 
 // ---------------------------------------------------------- 上下文预算
 
@@ -287,16 +293,16 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "close_page",
     tier: "write",
     description:
-      "Close a page by index from list_pages. In builtin mode only agent tabs owned by this session can be closed; user tabs are protected. The last open page cannot be closed.",
+      "Close a page by pageId from list_pages. Managed mode: any page claimed by this session (the session's last page cannot be closed). Everyday mode: only tabs created by this session; user tabs are protected. Builtin mode: only agent tabs. CDP app-takeover sessions cannot close pages.",
     inputSchema: {
       type: "object",
       properties: {
-        index: {
-          type: "number",
-          description: "Page index from list_pages (0-based).",
+        pageId: {
+          type: "string",
+          description: "Stable opaque page id from list_pages.",
         },
       },
-      required: ["index"],
+      required: ["pageId"],
     },
   },
   {
@@ -388,7 +394,9 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "upload_file",
     tier: "write",
     description:
-      "Upload a local file into a file input located by CSS selector.",
+      "Upload a local file into a file input located by CSS selector. " +
+      "Only regular files (no directories, no symbolic links) inside the session workspace " +
+      "or the app downloads directory are accepted; any other path is rejected.",
     inputSchema: {
       type: "object",
       properties: {
@@ -398,7 +406,8 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
         },
         path: {
           type: "string",
-          description: "Absolute local path of the file to upload.",
+          description:
+            "Absolute local path of the file to upload (must resolve inside the session workspace or the app downloads directory; regular files only).",
         },
         includeSnapshot: INCLUDE_SNAPSHOT_PROP,
       },
@@ -542,25 +551,26 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
     name: "list_pages",
     tier: "read",
     description:
-      'List pages of this session (index, url, title, active, origin): managed browser tabs (origin="browser") ' +
-      'plus CDP-attached desktop app windows (origin="app", with app label).',
+      'List pages of this session by pageId (url, title, active, owned, origin, owner): managed browser tabs (origin="browser", owner="self"|"unclaimed"), ' +
+      'CDP-attached desktop app windows (origin="app", with app label), or builtin tabs (origin="builtin", with tabId/ready). No global index.',
     inputSchema: { type: "object", properties: {} },
   },
   {
     name: "select_page",
     tier: "read",
     description:
-      "Select a page by index from list_pages as the target of subsequent tools. " +
-      "Adopted existing pages are never closed on session release; pages created by this session are closed.",
+      "Select a page by pageId from list_pages as the target of subsequent tools. " +
+      "Managed/everyday: adopts the page (adopted pages are never closed on session release; pages created by this session are). " +
+      "Builtin: switches the CDP action target only, never the user-visible tab.",
     inputSchema: {
       type: "object",
       properties: {
-        index: {
-          type: "number",
-          description: "Page index from list_pages (0-based).",
+        pageId: {
+          type: "string",
+          description: "Stable opaque page id from list_pages.",
         },
       },
-      required: ["index"],
+      required: ["pageId"],
     },
   },
 ];
@@ -621,9 +631,12 @@ export function validateArgs(
     }
     case "select_page":
     case "close_page": {
-      const index = args.index;
-      if (typeof index !== "number" || !Number.isInteger(index) || index < 0) {
-        return def.name + " 需要非负整数 index 参数（来自 list_pages）";
+      const pageId = args.pageId;
+      if (typeof pageId !== "string" || !pageId.trim()) {
+        return (
+          def.name +
+          " 需要 pageId 参数（先 list_pages 获取；index 已移除）"
+        );
       }
       return undefined;
     }
@@ -886,88 +899,74 @@ export function isSensitiveTarget(
 
 /** localStorage 敏感键名（扩展版）：命中即自动掩码，作为 key-first 梯度的二级兜底。 */
 const SENSITIVE_KEY_RE =
-  /token|auth|secret|session|key|password|passwd|pwd|credential|cookie|jwt|api[_-]?key|access[_-]?token|refresh[_-]?token/i;
-
-/** URL query 中需要打码的参数名。 */
-const SENSITIVE_QUERY_RE =
-  /token|auth|secret|session|key|password|passwd|pwd|credential|cookie|jwt|api[_-]?key/i;
+  /token|auth|secret|session|key|password|passwd|pwd|credential|cookie|jwt|api[_-]?key|access[_-]?token|refresh[_-]?token|card|cc[-_]|cvv|cvc|iban|account|pay(ment)?/i;
 
 export function isSensitiveStorageKey(key: string): boolean {
   return SENSITIVE_KEY_RE.test(key);
 }
 
-/** 错误级 URL 脱敏：剥 query/hash。 */
-export function stripUrlSensitive(raw: string): string {
-  try {
-    const u = new URL(raw);
-    if (u.protocol !== "http:" && u.protocol !== "https:") return raw;
-    u.username = "";
-    u.password = "";
-    u.search = "";
-    u.hash = "";
-    return u.toString();
-  } catch {
-    return raw;
-  }
+/** 敏感头名的**段**判据（按 `-` / `_` 切段后任一段命中）：
+ *  `Authorization` / `Cookie` / `Set-Cookie` / `X-Api-Key` / `Proxy-Authorization` /
+ *  `X-Auth-Token` / `X-CSRF-Token` / `X-Amz-Security-Token` / `X-Goog-Api-Key` …
+ *
+ *  ⚠ 只收「整段」形态：`Accept` / `Content-Type` / `Referer` / `X-Request-Id` 这些
+ *  普通头里没有任何一段命中，因此不会被误伤。 */
+const SENSITIVE_HEADER_SEGMENTS = new Set([
+  "authorization",
+  "auth",
+  "cookie",
+  "cookies",
+  "token",
+  "secret",
+  "session",
+  "key",
+  "apikey",
+  "password",
+  "passwd",
+  "pwd",
+  "credential",
+  "jwt",
+  "csrf",
+  "xsrf",
+  "signature",
+]);
+
+/** 粘连形态兜底（`SetCookie` / `XApiKey` / `AuthToken` 这类没有分隔符的头名）。 */
+const SENSITIVE_HEADER_SUBSTR_RE =
+  /authorization|cookie|token|secret|credential|password|passwd|api[-_]?key|apikey|session[-_]?id|csrf|xsrf|jwt/i;
+
+/** 名字里带敏感词但**不是凭据**的标准头：CORS 的 allow-credentials 只是布尔开关，
+ *  整值打码会把普通响应头误伤成 `***`（信噪比下降且与真实脱敏混淆）。 */
+const NON_SECRET_HEADER_NAMES = new Set(["access-control-allow-credentials"]);
+
+/** 头名是否属于「值恒为凭据」的敏感头（get_network 出口打码判据）。 */
+export function isSensitiveHeaderName(name: string): boolean {
+  const lower = name.trim().toLowerCase();
+  if (NON_SECRET_HEADER_NAMES.has(lower)) return false;
+  const segments = lower.split(/[^a-z0-9]+/).filter(Boolean);
+  if (segments.some((s) => SENSITIVE_HEADER_SEGMENTS.has(s))) return true;
+  return SENSITIVE_HEADER_SUBSTR_RE.test(lower);
 }
 
-/** inspect 档 URL 脱敏：query 中敏感参数打码并剥 hash（防御令牌藏在 fragment）。 */
-export function redactUrlForTool(raw: string): string {
-  try {
-    const u = new URL(raw);
-    if (u.protocol !== "http:" && u.protocol !== "https:") return raw;
-    u.username = "";
-    u.password = "";
-    for (const key of [...u.searchParams.keys()]) {
-      if (SENSITIVE_QUERY_RE.test(key)) u.searchParams.set(key, "***");
-    }
-    u.hash = "";
-    return u.toString();
-  } catch {
-    return raw;
-  }
-}
-
-/** 请求/响应头脱敏：Authorization / Cookie / Set-Cookie 恒打码。 */
+/** 请求/响应头脱敏（get_network 出口的单一真源）：
+ *  - 敏感头名**整值**打码（Authorization / Cookie / Set-Cookie / X-Api-Key /
+ *    Proxy-Authorization / X-Auth-Token / X-CSRF-Token …）；
+ *  - 其余头的值仍过一遍行内密钥掩码 + URL 敏感 query 脱敏 —— 凭据经常藏在
+ *    自定义头（`X-Note: Authorization: Bearer …`）或 Referer 的 query 里，
+ *    只按头名白名单会整条漏出；
+ *  - 普通值（`application/json`、通配 `Accept`、`req-1`）原样保留，不误伤。 */
 export function redactHeaders(
   headers: Record<string, string> | undefined,
 ): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers ?? {})) {
-    out[k] = /^(authorization|cookie|set-cookie)$/i.test(k) ? "***" : v;
+    out[k] = isSensitiveHeaderName(k)
+      ? "***"
+      : typeof v === "string"
+        ? redactTextUrls(maskSensitiveInlineText(v), "full")
+        : "***";
   }
   return out;
-}
-
-/** 文本中出现的 http(s) URL 统一脱敏（错误摘要剥 query/hash；全量数据打码敏感 query）。 */
-export function redactTextUrls(text: string, mode: "error" | "full"): string {
-  const redact = mode === "error" ? stripUrlSensitive : redactUrlForTool;
-  return text.replace(/https?:\/\/[^\s"'<>()[\]]+/gi, (u) => redact(u));
-}
-
-/** 文本行内敏感值掩码（错误摘要 read 直通的必要前提）：token/auth/secret/session/key
- *  等 key=value / key:value / JSON 字段 / Bearer token 命中时按「长度 + 首四位」打码。 */
-export function maskSensitiveInlineText(text: string): string {
-  const maskValue = (value: string): string => {
-    if (!value) return value;
-    const prefix = value.slice(0, 4);
-    return `${prefix}${"*".repeat(Math.max(0, value.length - prefix.length))}`;
-  };
-  const sensitiveName =
-    "token|auth|secret|session|key|password|passwd|pwd|credential|cookie|jwt|api[_-]?key|access[_-]?token|refresh[_-]?token";
-  return text
-    .replace(
-      new RegExp(`(\\b(?:${sensitiveName})\\s*[:=]\\s*)([^\\s,;"'}&]+)`, "gi"),
-      (_m, p1: string, p2: string) => `${p1}${maskValue(p2)}`,
-    )
-    .replace(
-      new RegExp(`("(?:${sensitiveName})"\\s*:\\s*")([^"]*)(")`, "gi"),
-      (_m, p1: string, p2: string, p3: string) => `${p1}${maskValue(p2)}${p3}`,
-    )
-    .replace(
-      /(\bBearer\s+)([A-Za-z0-9._~+/=-]+)/gi,
-      (_m, p1: string, p2: string) => `${p1}${maskValue(p2)}`,
-    );
 }
 
 /** 错误摘要出口：先做行内敏感掩码，再剥 URL query/hash，最后堆栈截断。 */
@@ -986,13 +985,31 @@ export function maskSensitiveStorageValue(key: string, value: string): string {
   return `${prefix}${"*".repeat(Math.max(0, value.length - prefix.length))}`;
 }
 
-/** urlencoded/JSON 常见敏感键值打码（get_network postData 的兜底脱敏）。 */
+/** urlencoded/JSON 常见敏感键值打码 + 行内凭据兜底（get_network postData 的脱敏）。
+ *
+ *  两段式：
+ *  1. 结构化分支（JSON / urlencoded）按键名打码 —— 能保住载荷结构，便于 agent 读懂；
+ *  2. 之后**一律**再走 `maskSensitiveInlineText` + `redactTextUrls` 兜底 ——
+ *     裸 `Bearer …` / `sk-…` / `ghp_…` / `Authorization: …`、GraphQL 变量、上游回显
+ *     这类「没有可识别键名」的凭据，以及正文里 URL 的敏感 query 都在这里收口。
+ *     任何形态（结构化 / 纯文本 / multipart 片段）都不漏。
+ *
+ *  兜底不会破坏 JSON：结构化分支已把敏感键的值换成 `***`，行内规则对 `***`
+ *  是幂等的（长度 ≤8 全遮仍是 `***`），数字值也不被 JSON 形态规则命中。 */
 export function redactPostDataLike(
   text: string | undefined,
 ): string | undefined {
   if (typeof text !== "string" || !text) return text;
-  const mask = (key: string, value: string): string =>
-    isSensitiveStorageKey(key) ? "***" : value;
+  return redactTextUrls(
+    maskSensitiveInlineText(redactStructuredPostData(text) ?? text),
+    "full",
+  );
+}
+
+/** postData 结构化分支：按键名打码（识别不出结构返回 undefined，交给行内兜底）。 */
+function redactStructuredPostData(text: string): string | undefined {
+  const mask = (key: string, value: unknown): string =>
+    isSensitiveStorageKey(key) ? "***" : String(value);
   try {
     const parsed = JSON.parse(text) as unknown;
     if (parsed && typeof parsed === "object") {
@@ -1002,7 +1019,10 @@ export function redactPostDataLike(
           const out: Record<string, unknown> = {};
           for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
             out[k] =
-              typeof val === "string" && isSensitiveStorageKey(k)
+              (typeof val === "string" ||
+                typeof val === "number" ||
+                typeof val === "boolean") &&
+              isSensitiveStorageKey(k)
                 ? mask(k, val)
                 : walk(val);
           }
@@ -1015,6 +1035,10 @@ export function redactPostDataLike(
   } catch {
     /* 非 JSON 走 urlencoded */
   }
+  // urlencoded 体里不可能出现**裸空白**（空格会被编码成 `+` / `%20`）：带空白的自由文本
+  // 若也丢进 URLSearchParams，会把 `Bearer abc` 这类行内凭据编码成 `Bearer+abc`
+  // （后续行内掩码的 `\s+` 规则再也匹配不到），属于「脱敏把凭据弄成难辨但可还原」的坑。
+  if (/\s/.test(text)) return undefined;
   try {
     const params = new URLSearchParams(text);
     let changed = false;
@@ -1029,13 +1053,14 @@ export function redactPostDataLike(
   } catch {
     /* 原样返回 */
   }
-  return text;
+  return undefined;
 }
 
-// ---------------------------------------------------------- 摘要（日志/审批卡共用）
+// ---------------------------------------------------------- 摘要（审计面 / 审批面）
 
-/** 动作的人类可读摘要 —— 输入文本只给长度，绝不携带内容（日志与审批卡
- *  共用同一摘要，天然满足「正文不落盘」。 */
+/** 动作的人类可读摘要（**审计面**：日志/面板/动作历史）—— 输入文本只给长度，
+ *  绝不携带内容，天然满足「正文不落盘」；upload 的路径同样只给字符数。
+ *  审批面用 `approvalSummary`（唯一差异：upload 多一个 basename）。 */
 export function summarizeArgs(
   tool: string,
   args: Record<string, unknown>,
@@ -1088,7 +1113,7 @@ export function summarizeArgs(
         ? `新建标签页并导航 ${args.url}`
         : "新建标签页";
     case "close_page":
-      return `关闭标签页 index=${typeof args.index === "number" ? args.index : "(无效)"}`;
+      return `关闭标签页 pageId=${typeof args.pageId === "string" ? args.pageId : "(无效)"}`;
     case "wait_for": {
       const target =
         typeof args.selector === "string" && args.selector
@@ -1104,8 +1129,11 @@ export function summarizeArgs(
       return `悬停 ${target}`;
     case "press_key":
       return `按键 ${typeof args.keys === "string" ? args.keys : "(无按键)"}`;
-    case "upload_file":
-      return `上传文件 ${typeof args.path === "string" ? args.path : "(无路径)"} → ${formatTarget(args)}`;
+    case "upload_file": {
+      // 审计面：只给路径字符数，完整路径不进日志/面板/回执（spec §5.8）。
+      const len = typeof args.path === "string" ? args.path.length : 0;
+      return `上传文件（${len} 字符路径）→ ${formatTarget(args)}`;
+    }
     case "scroll_to_text": {
       const len = typeof args.text === "string" ? args.text.length : 0;
       return `滚动到文本（${len} 字符）`;
@@ -1143,10 +1171,30 @@ export function summarizeArgs(
     case "list_pages":
       return "列出标签页";
     case "select_page":
-      return `切换标签页 index=${typeof args.index === "number" ? args.index : "(无效)"}`;
+      return `切换标签页 pageId=${typeof args.pageId === "string" ? args.pageId : "(无效)"}`;
     default:
       return tool;
   }
+}
+
+/**
+ * 审批面摘要（spec §5.8）：与 `summarizeArgs`（审计面）同源，唯一差异是
+ * `upload_file` 多给一个 basename —— 审批卡需要「传的是哪个文件」的知情同意，
+ * 但完整路径仍不出主进程（手机端 `browserAction.summary` 是第二条外发通道，
+ * 因此这里与 title 用同一个值）。其余工具两个面完全相同。
+ *
+ * basename 走 `pathBaseName`（契约 185）而不是 `path.basename`：审批面不依赖
+ * 宿主平台分隔符（`C:\a\b.pdf` 在 POSIX 侧也要只露 `b.pdf`），且盘根/尾分隔符
+ * 不会退化成空串。
+ */
+export function approvalSummary(
+  tool: string,
+  args: Record<string, unknown>,
+): string {
+  if (tool !== "upload_file") return summarizeArgs(tool, args);
+  const rawPath = typeof args.path === "string" ? args.path : "";
+  const name = rawPath ? pathBaseName(rawPath) : "(无路径)";
+  return `上传文件 ${name}（${rawPath.length} 字符路径）→ ${formatTarget(args)}`;
 }
 
 /** 动作目标摘要：uid 或 selector（uid 优先，与执行语义一致）。 */

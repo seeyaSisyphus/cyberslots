@@ -1,0 +1,148 @@
+/**
+ * 页面级 CDP 缓存与页面信息刷新（契约 448 叶子）：所有异步结果在写回前
+ * 复核「会话桶 + 代次 + Page + pageId」，旧代 session 立即 detach。
+ */
+
+import type { CDPSession, Page } from "playwright-core";
+
+import { withTimeout } from "../util/async";
+import type { PageLedger } from "./pageIdentity";
+import type { PageRef } from "./pageRef";
+import type { SessionGate } from "./sessionGate";
+
+/** BrowserService 的页面运行时宿主面（只读状态 + 面板推送）。 */
+export interface PageRuntimeHost {
+  readonly pages: Map<string, PageRef>;
+  readonly ledger: PageLedger;
+  readonly sessionGate: SessionGate;
+  readonly focusSessionId: string | undefined;
+  pushState(): void;
+}
+
+interface PageSession {
+  id: string;
+  epoch: number;
+}
+
+function sessionOf(host: PageRuntimeHost, ref: PageRef): PageSession | undefined {
+  for (const [id, candidate] of host.pages) {
+    if (candidate === ref) return { id, epoch: host.sessionGate.epochOf(id) };
+  }
+  return undefined;
+}
+
+function current(
+  host: PageRuntimeHost,
+  ref: PageRef,
+  page: Page,
+  session: PageSession | undefined,
+  expectedId: string | undefined,
+): boolean {
+  return !!session &&
+    host.pages.get(session.id) === ref &&
+    host.sessionGate.epochOf(session.id) === session.epoch &&
+    ref.page === page &&
+    !page.isClosed() &&
+    host.ledger.idOf(page) === expectedId;
+}
+
+function staleError(): Error {
+  return new Error("页面已切换、关闭或会话已回收，CDP 结果已丢弃");
+}
+
+/** detach 并失效缓存会话（幂等；detach 失败不阻断后续新建）。 */
+export async function dropPageCdp(ref: PageRef): Promise<void> {
+  const cdp = ref.cdp;
+  ref.cdp = undefined;
+  ref.cdpForPage = undefined;
+  if (cdp)
+    await withTimeout(cdp.detach(), 3_000, "CDP detach timed out").catch(
+      () => undefined,
+    );
+}
+
+/** 同 Page 创建单飞：调用方可并发截图/快照，但只允许一个 newCDPSession 在途。 */
+const cdpCreating = new WeakMap<
+  PageRef,
+  { page: Page; promise: Promise<CDPSession> }
+>();
+
+/** 页面级 CDP 会话缓存：复用当前 Page；任何迟到创建都不能覆盖新页缓存。 */
+export async function getPageCdp(
+  host: PageRuntimeHost,
+  ref: PageRef,
+  page: Page,
+): Promise<CDPSession> {
+  const session = sessionOf(host, ref);
+  const expectedId = host.ledger.idOf(page);
+  if (ref.cdp && ref.cdpForPage === page) {
+    if (current(host, ref, page, session, expectedId)) return ref.cdp;
+    await dropPageCdp(ref);
+    throw staleError();
+  }
+  if (!current(host, ref, page, session, expectedId)) throw staleError();
+  const pending = cdpCreating.get(ref);
+  if (pending) {
+    if (pending.page !== page) throw staleError();
+    const shared = await pending.promise;
+    if (ref.cdp !== shared || !current(host, ref, page, session, expectedId))
+      throw staleError();
+    return shared;
+  }
+  const creating = (async (): Promise<CDPSession> => {
+    await dropPageCdp(ref);
+    const cdp = await page.context().newCDPSession(page);
+    if (!current(host, ref, page, session, expectedId)) {
+      await cdp.detach().catch(() => undefined);
+      throw staleError();
+    }
+    ref.cdp = cdp;
+    ref.cdpForPage = page;
+    return cdp;
+  })();
+  cdpCreating.set(ref, { page, promise: creating });
+  try {
+    const cdp = await creating;
+    if (ref.cdp !== cdp || !current(host, ref, page, session, expectedId))
+      throw staleError();
+    return cdp;
+  } finally {
+    if (cdpCreating.get(ref)?.promise === creating) cdpCreating.delete(ref);
+  }
+}
+
+/** 完整刷新：title await 后仍属同一代才写回；陈旧结果静默丢弃。 */
+export async function refreshPageInfo(
+  host: PageRuntimeHost,
+  ref: PageRef,
+  page: Page,
+): Promise<void> {
+  const session = sessionOf(host, ref);
+  const expectedId = host.ledger.idOf(page);
+  const title = await page.title().catch(() => "");
+  if (!current(host, ref, page, session, expectedId)) return;
+  ref.pageUrl = page.url();
+  ref.pageTitle = title;
+}
+
+/** 快速路径只同步 URL，标题异步补；旧标题不得覆盖换页后的桶。 */
+export function refreshPageInfoAsync(
+  host: PageRuntimeHost,
+  ref: PageRef,
+  page: Page,
+  sessionId: string,
+): void {
+  if (host.pages.get(sessionId) !== ref) return;
+  const session = { id: sessionId, epoch: host.sessionGate.epochOf(sessionId) };
+  const expectedId = host.ledger.idOf(page);
+  if (!current(host, ref, page, session, expectedId)) return;
+  ref.pageUrl = page.url();
+  void page
+    .title()
+    .then((title) => {
+      if (!current(host, ref, page, session, expectedId)) return;
+      ref.pageTitle = title;
+      if (host.focusSessionId === sessionId) host.pushState();
+    })
+    .catch(() => undefined);
+}

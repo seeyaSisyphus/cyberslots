@@ -23,12 +23,17 @@ import { everydayBrowserTargets, profileMtimeMs, type BrowserSpec } from './chro
 import type { BrowserHostLike } from './hostTypes';
 
 const READY_TIMEOUT_MS = 30_000;
+/** 启动期间收到 stop 的拒绝文案（ensure 调用方据此识别「已作废」而非真失败）。 */
+const STOPPED_DURING_START = '日常浏览器宿主已停止（启动期间收到 stop）';
 
 export class EverydayBrowserHost implements BrowserHostLike {
   readonly mode: BrowserUseMode = 'everyday';
   private child: ChildProcess | undefined;
   private starting: Promise<number> | undefined;
   private debugPort = 0;
+  /** 宿主代次：`stop()` 自增。attach/launch 在每个 await 之后复读它 ——
+   *  不符则绝不写 debugPort、绝不 spawn，避免「stop 期间在途启动」把新连接挂回来。 */
+  private lifecycle = 0;
   private exitHook: (() => void) | undefined;
 
   setExitHook(fn: () => void): void {
@@ -49,32 +54,43 @@ export class EverydayBrowserHost implements BrowserHostLike {
     if (this.debugPort) {
       // 附加模式下没有子进程 exit 事件：用户手关 Chrome 后端口会静默失效。
       // 每次 ensure 先探活，失效即清态重来（attach/launch 自动续接）。
-      return isCdpReady(this.debugPort).then((alive) => {
-        if (alive) return this.debugPort;
-        log.warn('browser.host', 'everyday cdp endpoint stale, re-ensuring', { port: this.debugPort });
+      const gen = this.lifecycle;
+      const port = this.debugPort;
+      return isCdpReady(port).then((alive) => {
+        // stop() 在探活期间发生：不得回写 0（会踩掉新一代刚拿到的端口）。
+        if (gen !== this.lifecycle) throw new Error(STOPPED_DURING_START);
+        if (alive) return port;
+        log.warn('browser.host', 'everyday cdp endpoint stale, re-ensuring', { port });
         this.debugPort = 0;
         return this.ensure();
       });
     }
     if (this.starting) return this.starting;
-    this.starting = this.start().finally(() => {
-      this.starting = undefined;
+    const starting = this.start().finally(() => {
+      // 身份比较：stop() 作废 starting 后新一代可能已启动，旧 finally 不得清新代。
+      if (this.starting === starting) this.starting = undefined;
     });
-    return this.starting;
+    this.starting = starting;
+    return starting;
   }
 
   private async start(): Promise<number> {
-    const attached = await this.attachRunning();
+    const gen = this.lifecycle;
+    const attached = await this.attachRunning(gen);
+    if (gen !== this.lifecycle) throw new Error(STOPPED_DURING_START);
     if (attached !== undefined) return attached;
-    return this.launch(this.pickLaunchTarget());
+    return this.launch(this.pickLaunchTarget(), gen);
   }
 
   /** 逐候选读 DevToolsActivePort（Chrome/Edge 双装都会探测），端口活着即附加。 */
-  private async attachRunning(): Promise<number | undefined> {
+  private async attachRunning(gen: number): Promise<number | undefined> {
     for (const target of everydayBrowserTargets()) {
+      if (gen !== this.lifecycle) throw new Error(STOPPED_DURING_START);
       const port = readDevToolsPort(target.profileDir);
       if (port === undefined) continue;
       if (await isCdpReady(port)) {
+        // stop() 在探活期间发生：不得写 debugPort / 不得留这条新连接。
+        if (gen !== this.lifecycle) throw new Error(STOPPED_DURING_START);
         this.debugPort = port;
         log.info('browser.host', 'everyday chrome attached', {
           label: target.label,
@@ -103,8 +119,13 @@ export class EverydayBrowserHost implements BrowserHostLike {
     return targets.reduce((best, t) => (profileMtimeMs(t.profileDir) > profileMtimeMs(best.profileDir) ? t : best));
   }
 
-  private async launch(target: BrowserSpec): Promise<number> {
+  private async launch(target: BrowserSpec, gen: number): Promise<number> {
     const port = await findFreePort();
+    if (gen !== this.lifecycle) {
+      // stop() 在取端口期间发生：返回后不得再 spawn。
+      log.info('browser.host', 'everyday start abandoned before spawn', { port });
+      throw new Error(STOPPED_DURING_START);
+    }
     const args = [
       `--remote-debugging-port=${port}`,
       '--remote-allow-origins=*',
@@ -140,11 +161,13 @@ export class EverydayBrowserHost implements BrowserHostLike {
     });
     child.once('exit', (code) => {
       log.warn('browser.host', 'everyday chrome exited', { code, port: this.debugPort });
+      // 与受管宿主同一纪律：exitHook 只在「仍是当前子进程」时触发，旧代迟到事件
+      // 不得清掉新宿主的连接/会话桶（syncHost 换宿主后旧进程才死是常态）。
       if (this.child === child) {
         this.child = undefined;
         this.debugPort = 0;
+        this.exitHook?.();
       }
-      this.exitHook?.();
     });
     child.once('error', (err) => {
       log.error('browser.host', 'everyday chrome spawn failed', { exe: target.exe }, err);
@@ -155,17 +178,29 @@ export class EverydayBrowserHost implements BrowserHostLike {
       const deadline = Date.now() + READY_TIMEOUT_MS;
       for (;;) {
         if (await isCdpReady(port)) {
+          // stop() 在就绪等待期间发生：日常宿主不 kill 用户浏览器，但绝不能
+          // 写 debugPort —— 那会把一条「宿主已停」的连接重新挂回来。
+          if (gen !== this.lifecycle) {
+            if (this.child === child) this.child = undefined;
+            log.info('browser.host', 'everyday start abandoned after spawn', { port, pid: child.pid });
+            throw new Error(STOPPED_DURING_START);
+          }
           this.debugPort = port;
           log.info('browser.host', 'everyday devtools ready', { port });
           return port;
         }
+        if (gen !== this.lifecycle) {
+          if (this.child === child) this.child = undefined;
+          log.info('browser.host', 'everyday start abandoned while waiting', { port, pid: child.pid });
+          throw new Error(STOPPED_DURING_START);
+        }
         if (child.exitCode !== null || child.signalCode !== null) {
-          this.child = undefined;
+          if (this.child === child) this.child = undefined;
           throw new Error(launchHint(target, stderrTail));
         }
         if (Date.now() > deadline) {
           killEngineTree(child);
-          this.child = undefined;
+          if (this.child === child) this.child = undefined;
           throw new Error(`日常浏览器调试端口 ${port} ${READY_TIMEOUT_MS}ms 内未就绪`);
         }
         await sleep(250);
@@ -179,6 +214,9 @@ export class EverydayBrowserHost implements BrowserHostLike {
   /** 只断开：不 kill 用户日常浏览器（即使由本类拉起）。下次 ensure 会经
    *  DevToolsActivePort 重新附加到仍开着的浏览器。 */
   stop(): void {
+    this.lifecycle++;
+    // 作废在途启动：stop 后立即 ensure 必须建立新代，而不是复用即将抛错的旧 promise。
+    this.starting = undefined;
     const launched = this.child !== undefined;
     this.child = undefined;
     this.debugPort = 0;

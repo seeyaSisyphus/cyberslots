@@ -33,8 +33,12 @@
  */
 
 import { createServer, type Server } from 'node:http';
+import type { Socket } from 'node:net';
 
-import { WebSocketServer, type WebSocket } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
+
+import { log } from '../log/logger';
+import { withTimeout } from '../util/async';
 
 /** 桥暴露的单个 CDP 目标 = 某会话内置浏览器的活动 tab（targetId 稳定绑定当前主 frame）。 */
 export interface BuiltinBridgeTarget {
@@ -81,6 +85,62 @@ interface CdpError {
   message: string;
 }
 
+/** 在途 RPC：入站即登记，终态帧（成功/失败/超时/关停）只发一次。 */
+interface PendingRpc {
+  /** 该命令所属 CDP 会话（root / browser 级为 undefined）。 */
+  sessionId: string | undefined;
+  method: string;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/**
+ * 回包错误文案白名单。**绝不透传 `err.message`**：后端错误里可能带 URL（含 SSO token）、
+ * 页面正文或本地路径 —— 桥是 agent 可见通道，落进 tool result 就是泄漏面（契约 415）。
+ * 细节（method / 原始 message）只进桥自身日志，且日志也只记 method（不记正文）。
+ */
+const ERR_TARGET_CLOSED = 'Target closed';
+const ERR_SESSION_DETACHED = 'Session detached';
+const ERR_DISPOSED = 'Bridge disposed';
+const ERR_COMMAND_FAILED = 'Command failed';
+
+/** 工具级预算（BrowserService 的 TOOL_TIMEOUT_MS = 30s）：单条 CDP 命令不得比工具本身活得久。 */
+const TOOL_BUDGET_MS = 30_000;
+const RPC_TIMEOUT_DEFAULT_MS = 10_000;
+
+/**
+ * 单命令超时表（表驱动，禁止在调用点硬编码 10s）：值 = 该命令允许的在途上限。
+ * - Runtime.*：工具预算 + 5s（BrowserService 的 evaluate/uid 动作整段 ≤30s）；
+ * - 截图：走桥内 capturePage，20s（受管模式最小化挂起的历史实测）；
+ * - 导航 / 大页文档：15s；
+ * - 其余：默认 10s。
+ */
+const RPC_TIMEOUT_MS: Record<string, number> = {
+  'Runtime.callFunctionOn': TOOL_BUDGET_MS + 5_000,
+  'Runtime.evaluate': TOOL_BUDGET_MS + 5_000,
+  'Page.captureScreenshot': 20_000,
+  'Page.navigate': 15_000,
+  'Page.reload': 15_000,
+  'DOM.getDocument': 15_000,
+  'Accessibility.getFullAXTree': 15_000,
+};
+
+/** 单命令超时上限（导出供测试钉表；调用点不得另写档位）。 */
+export function rpcTimeoutMs(method: string): number {
+  return RPC_TIMEOUT_MS[method] ?? RPC_TIMEOUT_DEFAULT_MS;
+}
+
+/**
+ * 状态类命令：超时后会话状态不确定（可能半挂接 / 半 enable）。除回超时错误外必须
+ * 额外 detach 该会话，让 playwright 收到 detachedFromTarget 并重建，而不是在一个
+ * 状态不明的会话上继续发命令（发出去只会挂到下一个超时）。
+ */
+const STATE_CLASS_METHODS = new Set([
+  'Target.attachToTarget',
+  'Target.attachToBrowserTarget',
+  'Target.setAutoAttach',
+  'Runtime.enable',
+]);
+
 /** 一个挂接会话（flatten 模型）：browser = 浏览器级（可再 attach 目标）；page = 页面级（转发到 tab）。 */
 interface BridgeSession {
   id: string;
@@ -96,12 +156,19 @@ interface BridgeSession {
 /** 单条 playwright WS 连接的完整协议状态。 */
 class BridgeConn {
   private readonly sessions = new Map<string, BridgeSession>();
+  /** 在途 RPC（id → 记录）：保证每个 id 恰好一个终态帧，且超时/关停有出口。 */
+  private readonly pending = new Map<number, PendingRpc>();
   /** auto-attach 已开启（setAutoAttach 后新目标自动 attachedToTarget）。 */
   private autoAttach = false;
   /** 本连接已 auto-attach 的目标（targetId → 其 page 会话 id）。 */
   private readonly autoAttached = new Map<string, string>();
   private seq = 0;
-  private alive = true;
+  /** 是否还接新命令（flush 开始即关闸：关停后迟到的帧一律丢弃）。 */
+  private accepting = true;
+  /** 是否还能发帧：**flush 期间必须仍为真**，先 alive=false 再 flush 会把自己刚写的
+   *  终态帧打掉（P1 实测：close(1001) 能把已 send 的帧全部送达）。 */
+  private sendable = true;
+  private closing: Promise<void> | undefined;
 
   constructor(
     private readonly bridge: BuiltinCdpBridge,
@@ -110,6 +177,7 @@ class BridgeConn {
 
   /** playwright 根会话 id 约定：root 消息不带 sessionId 字段。 */
   handle(raw: string): void {
+    if (!this.accepting) return;
     let msg: { id?: number; method?: string; params?: Record<string, unknown>; sessionId?: string };
     try {
       msg = JSON.parse(raw) as typeof msg;
@@ -118,33 +186,40 @@ class BridgeConn {
     }
     if (typeof msg.id !== 'number' || typeof msg.method !== 'string') return;
     const { id, method, params = {}, sessionId } = msg;
+    // 同 id 在途重复帧（协议违规）：丢弃，否则 beginRpc 会覆盖记录并泄漏旧 timer。
+    if (this.pending.has(id)) return;
+    // 入站即登记（含同步应答的浏览器级命令）：respond 幂等的前提是「无 pending = 已结算」。
+    this.beginRpc(id, sessionId, method);
     if (sessionId !== undefined) {
       const ses = this.sessions.get(sessionId);
       if (!ses) {
         this.respond(id, undefined, { code: -32000, message: 'Session with given id not found' }, sessionId);
         return;
       }
-      void this.handleSession(ses, id, method, params).catch(() => undefined);
+      void this.handleSession(ses, id, method, params)
+        .catch(() => this.respond(id, undefined, { code: -32000, message: ERR_COMMAND_FAILED }, sessionId));
       return;
     }
-    void this.handleBrowser(undefined, id, method, params).catch(() => undefined);
+    void this.handleBrowser(undefined, id, method, params)
+      .catch(() => this.respond(id, undefined, { code: -32000, message: ERR_COMMAND_FAILED }));
   }
 
   /** 目标集变化（bridge.notifyTargetsChanged 扇出）：新目标 auto-attach、消失目标 detach。 */
   onTargets(added: BuiltinBridgeTarget[], removed: BuiltinBridgeTarget[], infoChanged: BuiltinBridgeTarget[]): void {
-    if (!this.alive) return;
+    if (!this.accepting) return;
     for (const t of removed) {
-      // auto-attach 的页面会话：先发 detachedFromTarget（playwright 据此关闭 Page 对象）
+      // auto-attach 的页面会话：先结算在途命令（Target closed），再发 detachedFromTarget
+      // （playwright 据此关闭 Page 对象；不结算会让该页的在途 evaluate 挂到超时）。
       const autoSesId = this.autoAttached.get(t.targetId);
       if (autoSesId !== undefined) {
         this.autoAttached.delete(t.targetId);
-        this.dropSession(autoSesId);
+        this.dropSession(autoSesId, ERR_TARGET_CLOSED);
         this.send({ method: 'Target.detachedFromTarget', params: { sessionId: autoSesId, targetId: t.targetId } });
       }
       // 手动 attach（newCDPSession）的页面会话：逐个在父会话上发 detachedFromTarget
       for (const ses of [...this.sessions.values()]) {
         if (ses.kind !== 'page' || ses.targetId !== t.targetId) continue;
-        this.dropSession(ses.id);
+        this.dropSession(ses.id, ERR_TARGET_CLOSED);
         this.send({
           method: 'Target.detachedFromTarget',
           params: { sessionId: ses.id, targetId: t.targetId },
@@ -160,8 +235,59 @@ class BridgeConn {
     }
   }
 
+  /**
+   * 终态结算（幂等）：关闸停止接新命令，把全部在途 RPC 以固定文案回包。
+   * **同步写出**（ws.send 排队），调用方必须 flush 完再 close —— 顺序不可换。
+   */
+  flushPending(reason: string): void {
+    this.accepting = false;
+    for (const [id, p] of [...this.pending]) {
+      this.respond(id, undefined, { code: -32000, message: reason }, p.sessionId);
+    }
+  }
+
+  /**
+   * flush 后关 WS：close(1001) → 等对端 close（≤250ms）→ terminate 兜底。
+   * 顺序依据（P1 实测）：有活跃客户端时只 `wss.close()+http.close()` 永不回调，
+   * 立刻 terminate 又会打掉刚 flush 的帧；close(1001) 能先把已 send 的帧全部送达。
+   */
+  closeAfterFlush(): Promise<void> {
+    if (this.closing) return this.closing;
+    this.flushPending(ERR_DISPOSED);
+    this.sendable = false;
+    const ws = this.ws;
+    this.closing = (async () => {
+      await new Promise<void>((resolve) => {
+        if (ws.readyState === WebSocket.CLOSED) {
+          resolve();
+          return;
+        }
+        let done = false;
+        const finish = (): void => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          try { ws.terminate(); } catch { /* 已断 */ }
+          finish();
+        }, 250);
+        timer.unref?.();
+        ws.once('close', finish);
+        try { ws.close(1001, 'bridge stopped'); } catch { finish(); }
+      });
+      this.dispose();
+    })();
+    return this.closing;
+  }
+
+  /** socket 已断后的就地清理（不发任何帧）：幂等。 */
   dispose(): void {
-    this.alive = false;
+    this.accepting = false;
+    this.sendable = false;
+    for (const p of this.pending.values()) clearTimeout(p.timer);
+    this.pending.clear();
     for (const ses of this.sessions.values()) ses.unsub?.();
     this.sessions.clear();
     this.autoAttached.clear();
@@ -247,7 +373,7 @@ class BridgeConn {
     if (ses.kind === 'browser') return this.handleBrowser(ses.id, id, method, params);
     const target = this.bridge.currentTargets().find((t) => t.targetId === ses.targetId);
     if (!target) {
-      this.respond(id, undefined, { code: -32000, message: 'Target closed' }, ses.id);
+      this.respond(id, undefined, { code: -32000, message: ERR_TARGET_CLOSED }, ses.id);
       return;
     }
     if (method === 'Target.getTargetInfo') {
@@ -276,8 +402,9 @@ class BridgeConn {
         await this.bridge.forward(target.webContentsId, 'Runtime.disable', {});
         const result = await this.bridge.forward(target.webContentsId, 'Runtime.enable', params);
         this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
-      } catch (err) {
-        this.respond(id, undefined, { code: -32000, message: errMessage(err) }, ses.id);
+      } catch {
+        log.warn('browser.host', 'cdp command failed', { method: 'Runtime.enable' });
+        this.respond(id, undefined, { code: -32000, message: ERR_COMMAND_FAILED }, ses.id);
       }
       return;
     }
@@ -290,16 +417,19 @@ class BridgeConn {
         const quality = typeof params.quality === 'number' ? params.quality : 50;
         const data = await this.bridge.capture(target.webContentsId, quality);
         this.respond(id, { data }, undefined, ses.id);
-      } catch (err) {
-        this.respond(id, undefined, { code: -32000, message: errMessage(err) }, ses.id);
+      } catch {
+        log.warn('browser.host', 'cdp command failed', { method: 'Page.captureScreenshot' });
+        this.respond(id, undefined, { code: -32000, message: ERR_COMMAND_FAILED }, ses.id);
       }
       return;
     }
     try {
       const result = await this.bridge.forward(target.webContentsId, method, params);
       this.respond(id, (result ?? {}) as Record<string, unknown>, undefined, ses.id);
-    } catch (err) {
-      this.respond(id, undefined, { code: -32000, message: errMessage(err) }, ses.id);
+    } catch {
+      // 细节（method）只进桥自身日志；回包一律白名单文案（不透传 err.message）。
+      log.warn('browser.host', 'cdp command failed', { method });
+      this.respond(id, undefined, { code: -32000, message: ERR_COMMAND_FAILED }, ses.id);
     }
   }
 
@@ -315,7 +445,7 @@ class BridgeConn {
   private attachTarget(target: BuiltinBridgeTarget, parentId: string | undefined, announce = true): BridgeSession {
     const ses = this.newSession('page', target.targetId, parentId);
     ses.unsub = this.bridge.subscribe(target.webContentsId, (method, params) => {
-      if (this.alive) this.send({ method, params, sessionId: ses.id });
+      if (this.sendable) this.send({ method, params, sessionId: ses.id });
     });
     if (announce) {
       this.autoAttached.set(target.targetId, ses.id);
@@ -327,22 +457,61 @@ class BridgeConn {
     return ses;
   }
 
-  private dropSession(sessionId: string): void {
+  /** 摘会话：先结算该会话全部在途命令（reason 区分「target 消失」与「主动 detach」）。 */
+  private dropSession(sessionId: string, reason = ERR_SESSION_DETACHED): void {
     const ses = this.sessions.get(sessionId);
     if (!ses) return;
+    this.settleSession(sessionId, reason);
     ses.unsub?.();
     this.sessions.delete(sessionId);
     if (ses.targetId && this.autoAttached.get(ses.targetId) === sessionId) this.autoAttached.delete(ses.targetId);
   }
 
+  /** 入站登记 + 单命令超时 timer（表驱动档位，见 rpcTimeoutMs）。 */
+  private beginRpc(id: number, sessionId: string | undefined, method: string): void {
+    const timeout = rpcTimeoutMs(method);
+    const timer = setTimeout(() => {
+      this.respond(id, undefined, { code: -32000, message: `${method} timed out after ${timeout}ms` }, sessionId);
+      // 状态类命令超时 = 会话状态不确定：额外 detach（否则 playwright 会继续在一个
+      // 半初始化会话上发命令，每次都撞同一个超时）。
+      if (STATE_CLASS_METHODS.has(method) && sessionId !== undefined) this.detachAfterTimeout(sessionId);
+    }, timeout);
+    timer.unref?.();
+    this.pending.set(id, { sessionId, method, timer });
+  }
+
+  /** 状态类命令超时后的会话收口：摘会话并在父会话上补发 detachedFromTarget。 */
+  private detachAfterTimeout(sessionId: string): void {
+    const ses = this.sessions.get(sessionId);
+    if (!ses) return;
+    this.dropSession(sessionId);
+    this.send({
+      method: 'Target.detachedFromTarget',
+      params: { sessionId },
+      ...(ses.parentId ? { sessionId: ses.parentId } : {}),
+    });
+  }
+
+  /** 该会话全部在途命令 → 固定文案终态帧（无 pending 则空转）。 */
+  private settleSession(sessionId: string, message: string): void {
+    for (const [id, p] of [...this.pending]) {
+      if (p.sessionId === sessionId) this.respond(id, undefined, { code: -32000, message }, sessionId);
+    }
+  }
+
+  /** 终态回包：**幂等**（无 pending = 已结算/已超时/已关停），先删再发保证每 id 一帧。 */
   private respond(id: number, result?: Record<string, unknown>, error?: CdpError, sessionId?: string): void {
-    if (!this.alive) return;
+    const pending = this.pending.get(id);
+    if (!pending) return;
+    this.pending.delete(id);
+    clearTimeout(pending.timer);
     this.send(error
       ? { id, error, ...(sessionId !== undefined ? { sessionId } : {}) }
       : { id, result: result ?? {}, ...(sessionId !== undefined ? { sessionId } : {}) });
   }
 
   private send(payload: Record<string, unknown>): void {
+    if (!this.sendable) return;
     try {
       this.ws.send(JSON.stringify(payload));
     } catch {
@@ -358,6 +527,18 @@ export class BuiltinCdpBridge {
   /** 上次 notifyTargetsChanged 时的目标集（diff 基线）。 */
   private known = new Map<string, BuiltinBridgeTarget>();
   private port = 0;
+  /** 生命周期代次：`stop()` 自增。在途 `start()` 在 listen 成功后复读它 ——
+   *  不符即关闭刚建好的端点并抛错，绝不写入 `this.http/wss/port`（I10：迟到桥不得复活）。 */
+  private lifecycle = 0;
+  /** 并发 start 单飞：两次冷启动不得各建一套 server（后写覆盖前写 = 端口泄漏）。 */
+  private starting: Promise<number> | undefined;
+  /** stop 进行中（**入口同步置位**，先于任何 await）：升级/连接一律拒收。
+   *  否则关停窗口（flush + close 握手 ≤250ms + http.close ≤1s）里被接进来的 WS
+   *  不在 stop 的连接快照里，stop 返回时它就是一条无人收尾的活动连接。 */
+  private stopping: Promise<void> | undefined;
+  /** 监听套接字的全部 TCP 连接（含尚未完成升级的裸 socket）：stop 收尾兜底销毁，
+   *  保证「stop 返回即无活动残留」不依赖 wss 是否认得这条连接。 */
+  private readonly sockets = new Set<Socket>();
 
   constructor(private readonly backend: BuiltinBridgeBackend) {}
 
@@ -389,9 +570,31 @@ export class BuiltinCdpBridge {
 
   /** 启动 HTTP(/json/version) + WS(/cdp) 端点（127.0.0.1 随机端口；幂等）。 */
   async start(): Promise<number> {
+    // stop 进行中：必须先等它收尾。否则 `this.http/this.port` 还是将死的那一套，
+    // 这里会把「马上要被 close 的旧端口」当成启动结果返回（调用方拿着它连不上）。
+    while (this.stopping) await this.stopping.catch(() => undefined);
     if (this.http && this.port) return this.port;
-    this.wss = new WebSocketServer({ noServer: true });
-    this.wss.on('connection', (ws) => {
+    if (this.starting) return this.starting;
+    const gen = this.lifecycle;
+    const p = this.doStart(gen).finally(() => {
+      if (this.starting === p) this.starting = undefined;
+    });
+    this.starting = p;
+    return p;
+  }
+
+  private async doStart(gen: number): Promise<number> {
+    /** 本代 server 是否已作废（stop 自增 lifecycle）或正在作废（stopping 已置位）。 */
+    const stale = (): boolean => gen !== this.lifecycle || this.stopping !== undefined;
+    const wss = new WebSocketServer({ noServer: true });
+    wss.on('connection', (ws) => {
+      if (stale()) {
+        // 升级与 connection 事件之间 stop 已经开始：**不得纳管**。纳管就等于把这条
+        // 连接加进 stop 快照之外的 conns —— 没人 flush、没人 close，stop 返回后
+        // 仍是一条活动连接（负例：stop 窗口新 WS）。
+        try { ws.terminate(); } catch { /* 已断 */ }
+        return;
+      }
       const conn = new BridgeConn(this, ws);
       this.conns.add(conn);
       ws.on('message', (data: Buffer | string) => conn.handle(typeof data === 'string' ? data : data.toString('utf8')));
@@ -404,7 +607,7 @@ export class BuiltinCdpBridge {
         this.conns.delete(conn);
       });
     });
-    this.http = createServer((req, res) => {
+    const http = createServer((req, res) => {
       const url = req.url ?? '';
       if (req.method === 'GET' && url.startsWith('/json/version')) {
         res.writeHead(200, { 'content-type': 'application/json' }).end(
@@ -425,15 +628,50 @@ export class BuiltinCdpBridge {
       }
       res.writeHead(404).end();
     });
-    this.http.on('upgrade', (req, socket, head) => {
-      if ((req.url ?? '').startsWith('/cdp')) this.wss!.handleUpgrade(req, socket, head, (ws) => this.wss!.emit('connection', ws, req));
-      else socket.destroy();
+    // 裸 TCP 连接全量纳管：stop 收尾时统一销毁，杜绝「未完成升级 / 未纳管」的残留。
+    http.on('connection', (socket) => {
+      this.sockets.add(socket);
+      socket.once('close', () => this.sockets.delete(socket));
     });
-    await new Promise<void>((resolve, reject) => {
-      this.http!.once('error', reject);
-      this.http!.listen(0, '127.0.0.1', () => resolve());
+    http.on('upgrade', (req, socket, head) => {
+      // stop 窗口内（或本代 server 已作废）一律拒收：先关闸再 flush，顺序不可换。
+      if (stale()) {
+        socket.destroy();
+        return;
+      }
+      if (!(req.url ?? '').startsWith('/cdp')) {
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        // handleUpgrade 与 connection 回调之间仍可能被 stop 追上：再过一道闸。
+        if (stale()) {
+          try { ws.terminate(); } catch { /* 已断 */ }
+          return;
+        }
+        wss.emit('connection', ws, req);
+      });
     });
-    const address = this.http.address();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        http.once('error', reject);
+        http.listen(0, '127.0.0.1', () => resolve());
+      });
+    } catch (err) {
+      wss.close();
+      http.close();
+      throw err;
+    }
+    if (gen !== this.lifecycle) {
+      // stop() 已在 listen 期间发生：关闭刚建好的端点，**不写 this.***（防复活）。
+      wss.close();
+      await withTimeout(new Promise<void>((r) => http.close(() => r())), 1_000, 'bridge start aborted')
+        .catch(() => undefined);
+      throw new Error('BuiltinCdpBridge start aborted: bridge stopped during startup');
+    }
+    const address = http.address();
+    this.http = http;
+    this.wss = wss;
     this.port = typeof address === 'object' && address ? address.port : 0;
     return this.port;
   }
@@ -462,18 +700,64 @@ export class BuiltinCdpBridge {
     for (const conn of this.conns) conn.onTargets(added, removed, infoChanged);
   }
 
-  /** 关停（幂等）：断全部连接（playwright 侧触发 disconnected → BrowserService 清场）。 */
+  /**
+   * 关停（幂等）。顺序不可换（P1 实测）：
+   * **入口同步进入 stopping（先拒新连接）** → `lifecycle++`（防在途 start 复活）→
+   * 逐连接 flush 终态帧 → close(1001) + 等对端 close（≤250ms，超时 terminate 兜底）→
+   * 销毁残留裸 socket → wss.close() → http.close（≤1s 回调）。
+   * 反过来先 terminate 会把自己刚 flush 的帧打掉；只 `wss.close()+http.close()` 在
+   * 有活跃客户端时永不回调（1500ms 实测）；而「先 flush 后关闸」会让关停窗口里新接进来
+   * 的 WS 落在连接快照之外 —— stop 返回后它仍活着（负例：stop 窗口新 WS）。
+   */
   async stop(): Promise<void> {
-    for (const conn of this.conns) conn.dispose();
+    // 并发 stop 共用同一次收尾（第二个调用者等第一个落定，不重复拆两遍）。
+    if (this.stopping) return this.stopping;
+    this.lifecycle++;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // **同步置位**：从这一行起升级/连接一律拒收，之后才开始 flush（顺序不可换）。
+    this.stopping = gate;
+    try {
+      await this.doStop();
+    } finally {
+      this.stopping = undefined;
+      release();
+    }
+  }
+
+  private async doStop(): Promise<void> {
+    // 1) flush 当前连接：终态帧必须早于 close 写出（sendable 仍为真）。
+    const conns = [...this.conns];
     this.conns.clear();
     this.known.clear();
+    for (const conn of conns) conn.flushPending(ERR_DISPOSED);
+    // 2) close(1001) + 等对端 close（≤250ms，超时 terminate 兜底）。
+    await Promise.all(conns.map((c) => c.closeAfterFlush()));
+    // 3) 兜底：关停窗口内被纳入 / close 事件迟到的连接就地收口，conns 必须清空。
+    for (const conn of [...this.conns]) conn.dispose();
+    this.conns.clear();
+    // 4) 兜底：销毁残留 TCP（含只完成 TCP 连接、升级被拒的裸 socket）——
+    //    「stop 返回即无活动残留」不依赖 wss 是否认得这条连接。
+    for (const socket of [...this.sockets]) {
+      try { socket.destroy(); } catch { /* 已断 */ }
+    }
+    this.sockets.clear();
     const wss = this.wss;
     this.wss = undefined;
-    wss?.close();
     const http = this.http;
     this.http = undefined;
     this.port = 0;
-    if (http) await new Promise<void>((r) => http.close(() => r()));
+    wss?.close();
+    if (http) {
+      await withTimeout(new Promise<void>((r) => http.close(() => r())), 1_000, 'bridge http close timeout')
+        .catch(() => undefined);
+    }
+    // 在途 start 自己收口（gen 不符 → 关闭刚建端点并抛错）；这里等它落定，避免 stop
+    // 返回后仍有监听套接字存活（「结束后桥不复活」的判据是 listeningPort 恒 0）。
+    const starting = this.starting;
+    if (starting) await starting.catch(() => undefined);
   }
 }
 
@@ -504,8 +788,4 @@ function versionPayload(userAgent: string): Record<string, unknown> {
     userAgent,
     jsVersion: process.versions.v8 ?? '',
   };
-}
-
-function errMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
 }

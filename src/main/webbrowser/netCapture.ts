@@ -1,0 +1,720 @@
+/**
+ * 网络采集事件处理 + 批量正文取体（S4 从 `WebBrowserService` 搬出的叶子模块）。
+ *
+ * 为什么独立：`WebBrowserService.ts` 的 arch budget 已零余量（§4.4：与基线逐项相等），
+ * S4 的取体接线必须先做减法换空间 —— 本文件就是 §4.4 指定的 P0-4 落点（`netCapture.ts`）。
+ *
+ * 边界：入参是 tab 的最小结构面（`NetCaptureTab`）与条目推送回调，**不** import
+ * WebBrowserService、不持有 Electron 实例（只用类型）；事件语义与原实现逐行等价，
+ * 除 §5.7 明确裁决的四点：
+ *   1. 复合 id 反解改用 `cdpRefOf(entry)` —— 按条目自身 `sessionId` 路由，不查可变的
+ *      `netSessions`（detach 会清登记，条目却可能还在缓冲里；I15）；
+ *   2. postData 回填走 `netBuffer.applyPostData`（守卫内建，不再直接写；I16/契约 209⑤）；
+ *   3. `netFinished` 记录结束事件（`still-loading` 判据；shared `WebNetworkEntry` 不可加字段），
+ *      **键按 (id, hop)**：续跳复用 requestId，只按 id 记会让 await 中的续跳把新 hop 误判已结束；
+ *   4. `netMime` 不再在 finish/fail 时删除（取体分类要用），交 `trimNetLog`/`clearNetBuffers` 统一回收。
+ *
+ * 网络采集的时序纪律（本文件的核心难点，改这里前先读）：
+ *  - **单跳语义**：status / resHeaders 永远只属于当前 hop。续跳整幅替换，不跨跳合并；
+ *  - **ExtraInfo 按 hop 归属**：请求侧早到暂存/续跳重放，响应侧一律等到本跳 responseReceived
+ *    用 statusCode 对账再并入（上一跳迟到的头就地丢弃，绝不污染新 hop）；
+ *  - **异步回填统一复核**：任何 await 之后写条目/取响应体之前都要复核「条目仍在缓冲 + hop 未变」。
+ */
+
+import { maskSensitiveInlineText } from '@shared/sensitiveText';
+import type { WebNetworkEntry } from '../../shared/webBrowser';
+import { withDeadline } from '../util/async';
+import { redactTextUrls } from '../util/urlRedact';
+import {
+  NET_LOG_CAP, POST_DATA_MAX, appendBodyLine, applyPostData, applyResponseBody, clearResponseBody, trimNetBuffer,
+} from './netBuffer';
+import { cdpRefOf, entryScope } from './netEntryId';
+import {
+  bodyFailureText, isTextMime, planNetBodyFetch, runNetBodyFetch, shouldAutoFetchBody,
+  type NetBodyFailureCode, type NetBodyFetchOptions, type NetBodyPlanItem,
+} from './netBodyFetch';
+import { wsClosedText, wsFrameErrorText, wsFrameText } from './wsFrameFormat';
+
+/** WebSocket/SSE 单条目正文缓冲上限：完整保存最新数据，超限丢最旧。 */
+const STREAM_BODY_MAX = 2 * 1024 * 1024;
+/** 响应正文单条上限（与既有口径一致：64KB）。 */
+const RESPONSE_BODY_MAX = 65536;
+/** 子 target `Network.enable` / 放行的等待上限：CDP 命令悬挂时也必须走到 finally 放行
+ *  （子 target 带 waitForDebuggerOnStart，不放行 = worker/iframe 永久卡死）。 */
+export const SUBTARGET_ENABLE_TIMEOUT_MS = 5_000;
+/** ExtraInfo 记账上限：条目缓冲（`NET_LOG_CAP`）+ 还没建条目的早到头。 */
+const EXTRA_RECORD_MAX = NET_LOG_CAP + 256;
+
+/** ExtraInfo 暂存与 hop 归属记账（按条目 id）。
+ *
+ *  - `req` / `res`：**还没落到任何一跳**的早到头（建条目 / 续跳 / 本跳 responseReceived
+ *    时重放或结算）；
+ *  - `reqHop` / `resHop`：暂存头所属的 hop 代次 —— 续跳只重放**本跳**的，旧 hop 迟到的
+ *    头直接丢（不得污染新 hop）；
+ *  - `resStatus`：响应侧 ExtraInfo 的 `statusCode`，与 `responseReceived.status` 对账；
+ *    不符 = 上一跳迟到 → 丢弃；
+ *  - `resSeenHop`：已收到 `responseReceived` 的 hop 代次 —— 决定 loadingFinished 兜底时
+ *    能否用 `status` 对账（没收到响应时 status 只是上一跳的 redirect 基线，不能当判据）；
+ *  - `appliedReqHop`：已吸收请求侧 ExtraInfo 的 hop 代次。同一跳再来一条在 CDP 里不正常，
+ *    实际都是**下一跳早到**（续跳的 requestWillBeSent 还没处理）→ 暂存给 hop+1。 */
+export interface NetExtraRecord {
+  req?: Record<string, string>;
+  res?: Record<string, string>;
+  reqHop?: number;
+  resHop?: number;
+  resStatus?: number;
+  resSeenHop?: number;
+  appliedReqHop?: number;
+}
+
+/** 网络正文取体结果（与 `browser/dataTools.NetworkBodyOutcome` 结构兼容，可直接喂给
+ *  `formatNetworkResult`；失败文案的单一真源是 `netBodyFetch.bodyFailureText`）。
+ *  `code` 供工具日志摘要 `failures:{code:n}` 计数（`countNetworkBodyFailures` 只认它）。 */
+export type NetBodyOutcome =
+  | { body: string; base64Encoded: boolean }
+  | { unavailable: string; code?: NetBodyFailureCode };
+
+/** net 采集所需的最小 tab 面（`WebTab` 结构满足它；测试可直造字面量）。 */
+export interface NetCaptureTab {
+  netLog: WebNetworkEntry[];
+  netMime: Map<string, string>;
+  netExtra: Map<string, NetExtraRecord>;
+  netSessions: Map<string, string>;
+  netDisabledSessions: Set<string>;
+  /** 已结束标记：键是 `finishedKey(id, hop)` —— **必须按 (id, hop) 记账**（见 `finishedKey`）。 */
+  netFinished: Set<string>;
+  /** requestId → 重定向 hop 代次：续跳时递增，异步回填必须核对代次（旧跳迟到结果不得覆盖新跳）。 */
+  netHop: Map<string, number>;
+  netBodyBytes: number;
+  netNavPending: boolean;
+  captureReady: boolean;
+  dbg: Electron.Debugger | null;
+}
+
+/** 条目增量推送（调用方绑定到 debugPush 的 network 分支）。 */
+export type NetEntryPush = (entry: WebNetworkEntry) => void;
+
+/** 消费「导航开始」标记：只挂在导航后的第一条条目上（页面自己的 document 请求）。 */
+export function takeNavMark(tab: NetCaptureTab): boolean | undefined {
+  if (!tab.netNavPending) return undefined;
+  tab.netNavPending = false;
+  return true;
+}
+
+/** 结束标记的记账键：**按 (id, hop)** 记账。
+ *
+ * 为什么不能只按 id：重定向续跳复用同一个 requestId。`onNetFinished` 在 `await`
+ * （postData / getResponseBody）期间若发生续跳，只按 id 记的「已结束」会被新 hop
+ * 继承 —— 取体规划据此把还没生成正文的新 hop 判成可取，拿回上一跳的旧正文。
+ * 用不可打印分隔符拼键，避免与 requestId / 复合 id 里的字符撞车。 */
+export function finishedKey(id: string, hop: number): string {
+  return `${id}\u0000${hop}`;
+}
+
+/** 当前 hop 代次（无续跳记录 = 0）。 */
+const hopOf = (tab: NetCaptureTab, id: string): number => tab.netHop.get(id) ?? 0;
+
+const isFinished = (tab: NetCaptureTab, id: string, hop: number): boolean =>
+  tab.netFinished.has(finishedKey(id, hop));
+
+const markFinished = (tab: NetCaptureTab, id: string, hop: number): void => {
+  tab.netFinished.add(finishedKey(id, hop));
+};
+
+/** 摘掉某条目全部 hop 的结束标记（淘汰 / 续跳换 hop 时用）。 */
+function clearFinishedOf(tab: NetCaptureTab, id: string): void {
+  const prefix = `${id}\u0000`;
+  for (const key of tab.netFinished) if (key.startsWith(prefix)) tab.netFinished.delete(key);
+}
+
+/** ExtraInfo 记账（懒建 + 定界）：条目被淘汰/清空时随 `trimNetLog` / `clearNetBuffers` 回收。 */
+function extraRecord(tab: NetCaptureTab, id: string): NetExtraRecord {
+  const existing = tab.netExtra.get(id);
+  if (existing) return existing;
+  if (tab.netExtra.size >= EXTRA_RECORD_MAX) {
+    const oldest = tab.netExtra.keys().next();
+    if (!oldest.done) tab.netExtra.delete(oldest.value);
+  }
+  const rec: NetExtraRecord = {};
+  tab.netExtra.set(id, rec);
+  return rec;
+}
+
+/** 把**本跳**早到的请求侧 ExtraInfo 重放进 `reqHeaders`（extra 是网络栈真发的头，覆盖近似值）。 */
+function replayPendingReq(tab: NetCaptureTab, entry: WebNetworkEntry, hop: number): boolean {
+  const rec = tab.netExtra.get(entry.id);
+  if (!rec?.req || (rec.reqHop ?? 0) !== hop) return false;
+  entry.reqHeaders = { ...entry.reqHeaders, ...rec.req };
+  delete rec.req;
+  delete rec.reqHop;
+  rec.appliedReqHop = hop;
+  return true;
+}
+
+/** 取走本跳暂存的响应侧 ExtraInfo（Set-Cookie / 网络栈真发头的唯一来源）。
+ *
+ * 归属判据：暂存 hop 必须是**本跳**；`verified` 时用 `statusCode` 与真实响应状态对账
+ * （不符 = 上一跳迟到 → 丢弃）；未 `verified`（本跳 responseReceived 缺失）时只有连
+ * `status` 都未知才敢采用 —— 有 status 说明它是上一跳的 redirect 基线，无法归属，
+ * **宁丢头也不污染新 hop**。 */
+function takePendingRes(
+  tab: NetCaptureTab,
+  id: string,
+  hop: number,
+  status: number | undefined,
+  verified: boolean,
+): Record<string, string> | undefined {
+  const rec = tab.netExtra.get(id);
+  if (!rec?.res) return undefined;
+  const hopMatches = (rec.resHop ?? 0) === hop;
+  const attributable = hopMatches && (
+    verified
+      ? rec.resStatus === undefined || status === undefined || rec.resStatus === status
+      : status === undefined
+  );
+  const headers = attributable ? rec.res : undefined;
+  delete rec.res;
+  delete rec.resHop;
+  delete rec.resStatus;
+  return headers;
+}
+
+/** 续跳换 hop：旧 hop 的暂存头一律作废（旧 hop 迟到的 ExtraInfo 不得重放进新 hop）。
+ *  请求侧只有**本跳**早到的那条（`reqHop === hop`）保留 —— 重定向第二跳起 Cookie
+ *  概率性丢失的根因就是它在续跳时被整幅覆盖掉。响应侧新 hop 的响应还没发生，一律丢。 */
+function dropStaleExtras(tab: NetCaptureTab, id: string, hop: number): void {
+  const rec = tab.netExtra.get(id);
+  if (!rec) return;
+  if ((rec.reqHop ?? 0) !== hop) {
+    delete rec.req;
+    delete rec.reqHop;
+  }
+  delete rec.res;
+  delete rec.resHop;
+  delete rec.resStatus;
+}
+
+/** 网络缓冲淘汰（策略见 netBuffer 纯模块）：条目数超上限丢最旧 + 正文超预算只丢正文。
+ *  被丢 id 的附属登记（mime / ExtraInfo 暂存 / 结束标记 / hop）一并摘除 —— 漏删会让 preserve
+ *  长挂的会话里这些 Map/Set 单调增长。 */
+export function trimNetLog(tab: NetCaptureTab): void {
+  const r = trimNetBuffer(tab.netLog, tab.netBodyBytes);
+  for (const id of r.evicted) {
+    tab.netMime.delete(id);
+    tab.netExtra.delete(id);
+    clearFinishedOf(tab, id);
+    tab.netHop.delete(id);
+  }
+  tab.netBodyBytes = r.bodyBytes;
+}
+
+/** 清网络缓冲：条目、mime 暂存、ExtraInfo 暂存、结束标记、**正文字节记账**一起清。
+ *  三处调用点（导航清空 / 抽屉清空 / 视图销毁）都必须走这里 —— 漏清 netBodyBytes 会让
+ *  正文预算永久误判（陈旧字节没有对应条目可扣），之后每条响应都被当成超预算丢掉。
+ *  `netSessions` / `netDisabledSessions`（子 target 登记）**不在此列**：清的是条目缓冲，
+ *  不是存活 target 的登记。 */
+export function clearNetBuffers(tab: NetCaptureTab): void {
+  tab.netLog = [];
+  tab.netBodyBytes = 0;
+  tab.netMime.clear();
+  tab.netExtra.clear();
+  tab.netFinished.clear();
+  tab.netHop.clear();
+}
+
+export function onNetRequest(tab: NetCaptureTab, params: Record<string, unknown>, push: NetEntryPush): void {
+  const p = params as {
+    requestId?: string;
+    type?: string;
+    redirectResponse?: { status?: number; headers?: Record<string, string> };
+    request?: { method?: string; url?: string; headers?: Record<string, string>; postData?: string };
+  };
+  if (!p.requestId || !p.request?.url) return;
+  const existing = tab.netLog.find((e) => e.id === p.requestId);
+  if (existing) {
+    const redirect = p.redirectResponse;
+    // 同跳补全（**不是**续跳）：`responseReceived` 先于 `requestWillBeSent` 到达时，
+    // onNetResponse 建了一条 `partial` stub；随后到的 request 事件属于**同一跳**，
+    // 没有 redirectResponse 就绝不能按续跳处理 —— 那会把刚采集到的 status / resHeaders /
+    // mime / 正文全部清掉，并把 hop+1 让结束标记与取体规划错位（真机：极端时序下
+    // 响应面整条丢失，面板显示「未收到响应」）。这里只补请求面，响应面一个字节都不动。
+    if (!redirect && existing.partial) {
+      const sameHop = hopOf(tab, p.requestId);
+      // stub 的 reqHeaders 里可能已并入早到的请求侧 ExtraInfo（Cookie / Sec-Fetch-*）：
+      // 与正常建条目同序 —— request.headers 为底、ExtraInfo 覆盖，不得整幅覆盖丢掉 Cookie。
+      existing.reqHeaders = {
+        ...(p.request.headers ?? {}),
+        ...(existing.reqHeaders ?? {}),
+      };
+      existing.method = p.request.method ?? existing.method;
+      existing.url = p.request.url;
+      if (p.type) existing.type = p.type;
+      replayPendingReq(tab, existing, sameHop);
+      delete existing.partial; // 真方法/真头已到，stub 的「未采集」标记不再成立
+      push({ ...existing });
+      return;
+    }
+    // redirectResponse 场景：同 requestId 续发新一跳。
+    // **单跳语义**：status / resHeaders 整幅让位给本跳（本事件带的 redirectResponse 是
+    // 本跳能拿到的那一份），绝不与上一跳已合并的 resHeaders 叠加 —— 那会把上一跳的
+    // Set-Cookie / Location 残留到新一跳；本跳自己的响应等本跳 responseReceived 到达再填。
+    const hop = hopOf(tab, p.requestId) + 1;
+    tab.netHop.set(p.requestId, hop);
+    clearFinishedOf(tab, p.requestId); // 上一跳的结束标记不随新 hop 存活
+    // 续跳是同一 requestId 的新 hop：上一跳的正文/请求体/mime/错误必须清空，
+    // 否则新一跳仍在加载时会缓冲命中旧正文，POST→303 GET 也会把旧 POST 留在 GET 上。
+    tab.netBodyBytes = clearResponseBody(existing, tab.netBodyBytes);
+    existing.postData = undefined;
+    existing.error = undefined;
+    tab.netMime.delete(p.requestId);
+    existing.method = p.request.method ?? existing.method;
+    existing.url = p.request.url;
+    if (p.type) existing.type = p.type;
+    existing.reqHeaders = p.request.headers ?? {};
+    // 旧 hop 的暂存头作废后，把**本跳**早到的 ExtraInfo 重放回来：重定向链第二跳起
+    // Cookie / Sec-Fetch-* 概率性丢失，就是它在整幅覆盖 reqHeaders 时被抹掉的。
+    dropStaleExtras(tab, p.requestId, hop);
+    replayPendingReq(tab, existing, hop);
+    delete existing.partial; // 续跳带来了真方法/真头，stub 的「未采集」标记不再成立
+    if (typeof p.request.postData === 'string') existing.postData = p.request.postData.slice(0, POST_DATA_MAX);
+    existing.status = redirect?.status;
+    existing.resHeaders = redirect?.headers ? { ...redirect.headers } : undefined;
+    existing.ts = Date.now();
+    push({ ...existing });
+    return;
+  }
+  const entry: WebNetworkEntry = {
+    id: p.requestId,
+    method: p.request.method ?? 'GET',
+    url: p.request.url,
+    type: p.type ?? '',
+    reqHeaders: p.request.headers ?? {},
+    postData: typeof p.request.postData === 'string' ? p.request.postData.slice(0, POST_DATA_MAX) : undefined,
+    ts: Date.now(),
+    navStart: takeNavMark(tab),
+    ...entryScope(tab.netSessions, p.requestId),
+  };
+  // ExtraInfo 可能早于本次事件到达：建条目时把暂存的请求头并进来（Cookie/Sec-Fetch-* 在那边）。
+  replayPendingReq(tab, entry, hopOf(tab, p.requestId));
+  tab.netLog.push(entry);
+  trimNetLog(tab);
+  push({ ...entry });
+}
+
+/**
+ * ExtraInfo 头合并（缺陷：「请求头里永远没有 Cookie」的根因）。
+ *
+ * CDP 的 `requestWillBeSent.request.headers` 只带 UA 等少数头，**Cookie、Sec-Fetch-*、
+ * Accept-*、Host、Connection、Priority 这些由网络栈后加的头只在 ExtraInfo 里**，
+ * 响应侧的 Set-Cookie 同理只在 `responseReceivedExtraInfo`。而且 ExtraInfo **可能早于**
+ * 对应事件到达（真机实测：先来的那一条 requestId 还没建条目），所以两侧都要兜：
+ * 条目不在就暂存进 `tab.netExtra`，建条目 / 续跳 / 本跳 responseReceived 时重放或结算。
+ *
+ * **归属按 hop 记账**（`NetExtraRecord` 的注释）：续跳只重放本跳早到的头；响应侧一律
+ * 暂存到「本跳 responseReceived」时用 `statusCode` 对账结算 —— 上一跳迟到的 ExtraInfo
+ * 状态码对不上，就地丢弃，绝不把旧 hop 的 Set-Cookie 并进新 hop。
+ */
+export function onNetExtraInfo(
+  tab: NetCaptureTab,
+  params: Record<string, unknown>,
+  side: 'req' | 'res',
+  push: NetEntryPush,
+): void {
+  const p = params as { requestId?: string; headers?: Record<string, string>; statusCode?: number };
+  if (!p.requestId || !p.headers) return;
+  const id = p.requestId;
+  const hop = hopOf(tab, id);
+  const e = tab.netLog.find((x) => x.id === id);
+  const rec = extraRecord(tab, id);
+  if (side === 'req') {
+    if (e && rec.appliedReqHop !== hop) {
+      // 本跳第一次请求侧 ExtraInfo：并入（extra 是网络栈真发的头，覆盖近似值）。
+      e.reqHeaders = { ...e.reqHeaders, ...p.headers };
+      rec.appliedReqHop = hop;
+      push({ ...e });
+      return;
+    }
+    // 条目缺席（早于 requestWillBeSent）或本跳已吸收过一条：暂存给「将要到来的那一跳」。
+    // 同跳出现第二条请求侧 ExtraInfo 在 CDP 里不正常，实际都是**下一跳早到**
+    // （续跳的 requestWillBeSent 还没被处理）—— 暂存到 hop+1，续跳时由 replayPendingReq 重放。
+    rec.req = { ...(rec.req ?? {}), ...p.headers };
+    rec.reqHop = e ? hop + 1 : hop;
+    return;
+  }
+  // 响应侧：**不直接并**。迟到与否只能由 statusCode 与真实响应状态对账判定，而真实状态
+  // 要到本跳 responseReceived（或 loadingFinished 兜底）才知道。
+  rec.res = { ...(rec.res ?? {}), ...p.headers };
+  rec.resHop = hop;
+  rec.resStatus = p.statusCode;
+}
+
+/**
+ * 子 target 挂载（OOPIF / Worker）：给它 enable Network 域，然后**无条件放行**。
+ * 因为 `Target.setAutoAttach` 带了 `waitForDebuggerOnStart`，此刻子 target 正暂停在
+ * 第一个脚本之前；只 enable 不放行 = worker/iframe 永久卡死（页面直接坏掉），
+ * 所以放行放在 finally，且失败也要继续尝试放行。
+ * `Runtime.runIfWaitingForDebugger` 对未暂停的 target 是 no-op，重复调用安全。
+ *
+ * enable / 放行都带 **deadline**：CDP 命令可能永不 settle（空 target / 半死会话），
+ * 没有 deadline 时 `finally` 永远不会被执行 —— 暂停中的 target 就永久卡住。
+ * enable 失败（或没有 dbg 可发）的 session 记进 `netDisabledSessions`：取体时给
+ * `session-unsupported`，而不是拿它去发一条注定失败的 CDP 命令；**不允许**静默留成
+ * 「看起来已启用」的错误状态。
+ */
+export async function onAttachedToTarget(tab: NetCaptureTab, params: Record<string, unknown>): Promise<void> {
+  const p = params as { sessionId?: string; targetInfo?: { type?: string } };
+  if (!p.sessionId) return;
+  const sid = p.sessionId;
+  tab.netSessions.set(sid, p.targetInfo?.type ?? 'unknown');
+  const dbg = tab.dbg;
+  if (!dbg) {
+    // 无 dbg：既不能 enable 也不能放行。如实登记为不可取体（下游给出可行动文案），
+    // 而不是静默返回让状态停在「未知」。
+    tab.netDisabledSessions.add(sid);
+    return;
+  }
+  try {
+    await withDeadline(
+      dbg.sendCommand('Network.enable', {}, sid),
+      SUBTARGET_ENABLE_TIMEOUT_MS,
+      () => new Error('Network.enable 超时'),
+    );
+    tab.netDisabledSessions.delete(sid);
+  } catch {
+    /* 该 target 无 Network 域（如 pure worker 的某些类型）/ enable 悬挂：登记为不可取体，仍然要放行 */
+    tab.netDisabledSessions.add(sid);
+  } finally {
+    try {
+      await withDeadline(
+        dbg.sendCommand('Runtime.runIfWaitingForDebugger', {}, sid),
+        SUBTARGET_ENABLE_TIMEOUT_MS,
+        () => new Error('runIfWaitingForDebugger 超时'),
+      );
+    } catch { /* 未暂停：no-op */ }
+  }
+}
+
+export function onNetResponse(tab: NetCaptureTab, params: Record<string, unknown>, push: NetEntryPush): void {
+  const p = params as {
+    requestId?: string;
+    type?: string;
+    response?: { url?: string; status?: number; headers?: Record<string, string>; mimeType?: string };
+  };
+  if (!p.requestId || !p.response) return;
+  const id = p.requestId;
+  const hop = hopOf(tab, id);
+  let e = tab.netLog.find((x) => x.id === id);
+  if (!e && p.response.url) {
+    // 兜底：极端时序下 responseReceived 先于 requestWillBeSent 被收到
+    // （或 request 事件漏采）——用响应侧信息建一条 stub，避免状态码/响应头永久缺失。
+    // partial 标记让面板能如实说明「请求头未采集」，而不是让用户以为抓包失效。
+    e = {
+      id,
+      method: '?',
+      url: p.response.url,
+      type: p.type ?? '',
+      status: p.response.status,
+      reqHeaders: {},
+      partial: true,
+      ts: Date.now(),
+      navStart: takeNavMark(tab),
+      ...entryScope(tab.netSessions, id),
+    };
+    // 请求事件漏采时，早到的请求侧 ExtraInfo 仍要显示（Cookie/Sec-Fetch-* 只在那边）。
+    replayPendingReq(tab, e, hop);
+    tab.netLog.push(e);
+    trimNetLog(tab);
+  }
+  if (!e) return;
+  if (p.response.status !== undefined) e.status = p.response.status;
+  // **单跳语义**：本事件是「本跳响应」的真源 —— resHeaders 整幅替换（上一跳 redirectResponse
+  // 的头 / 上一跳的 Set-Cookie 不得残留），再把本跳暂存的 ExtraInfo 按 statusCode 对账并入
+  // （响应侧 ExtraInfo 是 Set-Cookie 的唯一来源，绝不能被 responseReceived 覆盖）。
+  const pendingRes = takePendingRes(tab, id, hop, p.response.status, true);
+  const base = p.response.headers;
+  e.resHeaders = (base || pendingRes) ? { ...(base ?? {}), ...(pendingRes ?? {}) } : undefined;
+  // 本跳 response 已到：记下来，供 loadingFinished 兜底判断「status 是不是真响应状态」。
+  extraRecord(tab, id).resSeenHop = hop;
+  if (p.type) e.type = p.type;
+  if (typeof p.response.mimeType === 'string') tab.netMime.set(id, p.response.mimeType);
+  push({ ...e });
+}
+
+export async function onNetFinished(
+  tab: NetCaptureTab,
+  params: Record<string, unknown>,
+  push: NetEntryPush,
+): Promise<void> {
+  const p = params as { requestId?: string };
+  const id = p.requestId;
+  const e = id ? tab.netLog.find((x) => x.id === id) : undefined;
+  if (!e || !id) return;
+  const hop = hopOf(tab, id);
+  // 结束标记必须在任何 await 之前落：取体规划用它判 still-loading（晚落 = 并发工具调用误报）。
+  // 键按 (id, hop) 记：await 期间续跳时，新 hop 绝不能继承上一跳的「已结束」。
+  markFinished(tab, id, hop);
+  // responseReceived 缺失时，响应侧 ExtraInfo 会一直停在暂存里：这里按本跳兜底结算。
+  // 只有本跳响应确实到过才敢用 status 对账；否则 status 只是上一跳的 redirect 基线，
+  // 无法归属 → takePendingRes 会丢（宁丢头也不污染新 hop）。
+  const responseSeen = tab.netExtra.get(id)?.resSeenHop === hop;
+  const lateRes = takePendingRes(tab, id, hop, e.status, responseSeen);
+  if (lateRes) {
+    e.resHeaders = { ...(e.resHeaders ?? {}), ...lateRes };
+    push({ ...e });
+  }
+  // CDP 的 requestWillBeSent 未必带 postData：非 GET 请求在此兜底补拉一次。
+  if (!e.postData && e.method !== 'GET') {
+    // 异步回填的复核口径统一：await 之后、写之前必须确认「条目仍在缓冲 + hop 未变」。
+    const stillCurrent = (): boolean => hopOf(tab, id) === hop && tab.netLog.includes(e);
+    try {
+      const ref = cdpRefOf(e);
+      const pd = await tab.dbg?.sendCommand('Network.getRequestPostData', { requestId: ref.requestId }, ref.sessionId) as
+        { postData?: string } | undefined;
+      // 守卫：await 期间条目可能被淘汰/清空，或同 requestId 已续跳到新 hop —— 都不写、不推。
+      if (!stillCurrent()) return;
+      if (applyPostData(e, pd?.postData, tab.netLog.includes(e))) push({ ...e });
+    } catch {
+      /* 请求体已不可取：交给下面的统一复核决定是否继续取响应体 */
+    }
+  }
+  // 统一复核（postData 成功/失败之后、响应取体之前）：条目必须仍在缓冲里、hop 未变。
+  if (hopOf(tab, id) !== hop || !tab.netLog.includes(e)) return;
+  // 不删 netMime：取体分类（binary / 文本）还要用；交 trimNetLog / clearNetBuffers 统一回收。
+  const mime = tab.netMime.get(id) ?? '';
+  // 自动取体准入是 netBodyFetch.shouldAutoFetchBody 的单一真源：类型不在取体面、
+  // 或**mime 已知非文本**时，一条 getResponseBody 都不发；只有缺 mime 的 XHR/Fetch 才探取。
+  if (!shouldAutoFetchBody(e.type, mime)) return;
+  try {
+    const ref = cdpRefOf(e);
+    const res = await tab.dbg?.sendCommand('Network.getResponseBody', { requestId: ref.requestId }, ref.sessionId) as
+      { body?: string; base64Encoded?: boolean } | undefined;
+    if (typeof res?.body !== 'string') return;
+    // 续跳代次复核：上一跳的迟到正文绝不能写进新 hop。
+    if (hopOf(tab, id) !== hop) return;
+    // **取体是异步的**：await 期间条目可能已被淘汰（>1000 条 churn）或被清空
+    // （主帧导航 / 抽屉清空 / view 销毁 —— 「页面还在加载时用户点链接」是日常动作）。
+    // 此时再写 netBodyBytes 就是对着一份不存在的正文加减：清空场景净虚增（最多 64KB/次）、
+    // 淘汰场景双向漂移，且陈旧字节没有条目可扣 → 永久虚高 → 累计越过预算后该 tab
+    // 所有后续正文都被误判超预算丢掉。所以触摸字节计数前必须先确认条目还在缓冲里。
+    // base64 只在**文本 mime** 时解码；缺失 mime + base64 视为二进制，绝不按 UTF-8
+    // 解码（与 netBodyFetch.classify 的判据同源）。
+    if (res.base64Encoded && !isTextMime(mime)) return;
+    const encoded = res.base64Encoded ? res.body.slice(0, RESPONSE_BODY_MAX * 2) : res.body;
+    const text = res.base64Encoded ? Buffer.from(encoded, 'base64').toString('utf8') : encoded;
+    // 守卫内建在 applyResponseBody 里（stillBuffered=false 时一个字节都不动）。
+    tab.netBodyBytes = applyResponseBody(e, text, tab.netBodyBytes, RESPONSE_BODY_MAX, tab.netLog.includes(e));
+    if (!tab.netLog.includes(e)) return; // 条目已消失：不推事件（快照口径里它已经不该存在）
+    trimNetLog(tab);
+    push({ ...e });
+  } catch { /* body 已不可取（缓存淘汰/导航）静默 */ }
+}
+
+export function onNetFailed(tab: NetCaptureTab, params: Record<string, unknown>, push: NetEntryPush): void {
+  const p = params as { requestId?: string; errorText?: string };
+  const e = p.requestId ? tab.netLog.find((x) => x.id === p.requestId) : undefined;
+  if (!e || !p.requestId) return;
+  // 结束标记先落（与 onNetFinished 同一判据，同样按 (id, hop) 记账）；
+  // ERR_ABORTED 是主动取消/导航覆盖，不是错误。
+  markFinished(tab, p.requestId, hopOf(tab, p.requestId));
+  if (p.errorText === 'net::ERR_ABORTED') return;
+  // 失败正文可能夹带完整 URL（含 query token）与行内凭据（Authorization/Bearer/token=…）：
+  // 与取体出口（netBodyFetch 的 cdp-error）同一套真源 —— 先剥 URL query/hash，再掩码密钥。
+  e.error = maskSensitiveInlineText(redactTextUrls(p.errorText ?? 'failed', 'error'));
+  push({ ...e });
+}
+
+function pushNetEntry(tab: NetCaptureTab, entry: WebNetworkEntry, push: NetEntryPush): void {
+  tab.netLog.push(entry);
+  trimNetLog(tab);
+  push({ ...entry });
+}
+
+/** WS 建连：创建 type=WebSocket 的条目；后续握手/帧事件按 requestId 更新。 */
+export function onNetWebSocketCreated(tab: NetCaptureTab, params: Record<string, unknown>, push: NetEntryPush): void {
+  const p = params as { requestId?: string; url?: string };
+  if (!p.requestId || !p.url) return;
+  const entry: WebNetworkEntry = {
+    id: p.requestId,
+    method: 'WS',
+    url: p.url,
+    type: 'WebSocket',
+    reqHeaders: {},
+    ts: Date.now(),
+    navStart: takeNavMark(tab),
+    ...entryScope(tab.netSessions, p.requestId),
+  };
+  pushNetEntry(tab, entry, push);
+}
+
+export function onNetWebSocketHandshakeRequest(
+  tab: NetCaptureTab,
+  params: Record<string, unknown>,
+  push: NetEntryPush,
+): void {
+  const p = params as { requestId?: string; request?: { headers?: Record<string, string> } };
+  const e = tab.netLog.find((x) => x.id === p.requestId);
+  if (!e || !p.requestId) return;
+  e.reqHeaders = p.request?.headers ?? {};
+  push({ ...e });
+}
+
+export function onNetWebSocketHandshakeResponse(
+  tab: NetCaptureTab,
+  params: Record<string, unknown>,
+  push: NetEntryPush,
+): void {
+  const p = params as { requestId?: string; response?: { status?: number; headers?: Record<string, string> } };
+  const e = tab.netLog.find((x) => x.id === p.requestId);
+  if (!e || !p.requestId) return;
+  e.status = p.response?.status;
+  e.resHeaders = p.response?.headers;
+  push({ ...e });
+}
+
+/** WS/SSE 完整正文追加：单帧/单事件不截断；单条缓冲 2MB 上限，超限丢最旧、保留最新
+ *  （Chrome 同样保留完整帧，只是有总量上限）。**tab 必填**：漏传会让字节记账与真实正文脱钩。 */
+function appendStreamBody(tab: NetCaptureTab, e: WebNetworkEntry, line: string): void {
+  tab.netBodyBytes = appendBodyLine(e, line, tab.netBodyBytes, STREAM_BODY_MAX);
+  trimNetLog(tab);
+}
+
+/** WS 帧：完整 payload 追加进正文（格式规则见 wsFrameFormat：Text/Binary/Ping/Pong/Close 标签、
+ *  二进制按解码后字节数标注 base64、Close 帧解出状态码与原因）。 */
+export function onNetWebSocketFrame(
+  tab: NetCaptureTab,
+  params: Record<string, unknown>,
+  dir: 'sent' | 'received',
+  push: NetEntryPush,
+): void {
+  const p = params as { requestId?: string; response?: { opcode?: number; payloadData?: string } };
+  const e = tab.netLog.find((x) => x.id === p.requestId);
+  if (!e || !p.requestId) return;
+  appendStreamBody(tab, e, wsFrameText(dir, p.response?.opcode, p.response?.payloadData ?? ''));
+  push({ ...e });
+}
+
+/** WS 帧错误（协议/分片错误）：补一行错误，**不动 status/error** —— 那是连接级失败的口径，
+ *  帧错误对齐 Chrome：行仍显示 101，错误只在 Frames/流里呈现。 */
+export function onNetWebSocketFrameError(
+  tab: NetCaptureTab,
+  params: Record<string, unknown>,
+  push: NetEntryPush,
+): void {
+  const p = params as { requestId?: string; errorMessage?: string };
+  const e = tab.netLog.find((x) => x.id === p.requestId);
+  if (!e || !p.requestId) return;
+  appendStreamBody(tab, e, wsFrameErrorText(p.errorMessage));
+  push({ ...e });
+}
+
+/** WS 关闭：CDP 该事件只给 requestId/timestamp（关闭码在 Close 帧里，已由帧行呈现），
+ *  这里补一行存活时长，让"什么时候断的"在流里有落点；同时记结束标记（取体判据）。 */
+export function onNetWebSocketClosed(tab: NetCaptureTab, params: Record<string, unknown>, push: NetEntryPush): void {
+  const p = params as { requestId?: string };
+  const e = tab.netLog.find((x) => x.id === p.requestId);
+  if (!e || !p.requestId) return;
+  markFinished(tab, p.requestId, hopOf(tab, p.requestId));
+  appendStreamBody(tab, e, wsClosedText(Date.now() - e.ts));
+  push({ ...e });
+}
+
+/** SSE 事件：完整 event + data。 */
+export function onNetEventSourceMessage(tab: NetCaptureTab, params: Record<string, unknown>, push: NetEntryPush): void {
+  const p = params as { requestId?: string; eventName?: string; data?: string };
+  const e = tab.netLog.find((x) => x.id === p.requestId);
+  if (!e || !p.requestId) return;
+  const name = p.eventName || 'message';
+  appendStreamBody(tab, e, `SSE ${name}\n${String(p.data ?? '')}`);
+  push({ ...e });
+}
+
+/** 条目已滑出缓冲 / 已不在采集面时的统一结果。 */
+const evictedOutcome = (): NetBodyOutcome => ({
+  unavailable: bodyFailureText({ code: 'entry-evicted' }),
+  code: 'entry-evicted',
+});
+
+/** 规划项 → 取体结果（失败码文案单一真源 `bodyFailureText`；code 供日志摘要计数）。 */
+function outcomeOf(item: NetBodyPlanItem): NetBodyOutcome {
+  return item.failure
+    ? { unavailable: bodyFailureText(item.failure), code: item.failure.code }
+    : { body: item.body ?? '', base64Encoded: false };
+}
+
+/**
+ * 批量取正文（§5.7 / I14-I16）：缓冲优先 → 失败分类 → 有界并发取体 → 末次存活复核。
+ *
+ * **不**调用 `ensureDebugger`：采集未就绪是确定性失败码（`capture-not-ready`），
+ * 在工具调用里再等一次冷启动只会把会话锁拖长（§5.7 步骤 5）。
+ * 返回 Map 与入参 id 一一对应（重复 id 去重；缺失/取体期间被清 → `entry-evicted`）。
+ */
+export async function collectNetworkBodies(
+  tab: NetCaptureTab | undefined,
+  ids: readonly string[],
+  opts?: NetBodyFetchOptions,
+): Promise<Map<string, NetBodyOutcome>> {
+  const out = new Map<string, NetBodyOutcome>();
+  if (!tab) {
+    for (const id of ids) out.set(id, evictedOutcome());
+    return out;
+  }
+  const index = new Map(tab.netLog.map((e) => [e.id, e]));
+  const present: WebNetworkEntry[] = [];
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const e = index.get(id);
+    if (e) present.push(e);
+    else out.set(id, evictedOutcome());
+  }
+  if (present.length > 0) {
+    const plan = planNetBodyFetch(present, {
+      liveSessions: new Set(tab.netSessions.keys()),
+      disabledSessions: tab.netDisabledSessions,
+      mimeOf: (e) => tab.netMime.get(e.id),
+      // 结束判据按 (id, hop)：续跳后的新 hop 不继承上一跳的结束标记。
+      isFinished: (e) => isFinished(tab, e.id, hopOf(tab, e.id)),
+      captureReady: tab.captureReady,
+    });
+    let items: NetBodyPlanItem[] = plan.items;
+    if (plan.viaCdp.length > 0) {
+      const dbg = tab.captureReady ? tab.dbg : null;
+      if (dbg?.isAttached()) {
+        const liveDbg = dbg;
+        items = await runNetBodyFetch(plan, async (entry) => {
+          const ref = cdpRefOf(entry);
+          const hop = hopOf(tab, entry.id);
+          const res = await liveDbg.sendCommand('Network.getResponseBody', { requestId: ref.requestId }, ref.sessionId) as
+            { body?: string; base64Encoded?: boolean } | undefined;
+          // 取体期间条目被清空/淘汰：类型化 entry-evicted（不是「协议异常」cdp-error）。
+          if (!tab.netLog.includes(entry)) return { body: '', failure: { code: 'entry-evicted' } };
+          // 取体期间同 requestId 续跳到新 hop：旧正文作废，**新 hop 还在加载** ——
+          // 类型化 still-loading（而不是 cdp-error / 把上一跳正文回传给 agent）。
+          if (hopOf(tab, entry.id) !== hop) return { body: '', failure: { code: 'still-loading' } };
+          if (typeof res?.body !== 'string') return undefined;
+          const mime = tab.netMime.get(entry.id) ?? '';
+          // CDP 返回后再次分类：base64 且 mime 非文本（含缺失）= 二进制，绝不 UTF-8 解码。
+          if (res.base64Encoded && !isTextMime(mime))
+            return { body: '', binary: true, mime };
+          // 文本 mime 的 base64 是编码而非二进制（classify 已按 mime 放行）：就地解码，
+          // 否则回执会把 base64 文本当正文吐给 agent。
+          const encoded = res.base64Encoded ? res.body.slice(0, RESPONSE_BODY_MAX * 2) : res.body;
+          return { body: res.base64Encoded ? Buffer.from(encoded, 'base64').toString('utf8') : encoded };
+        }, opts);
+      } else {
+        // 采集未就绪 / dbg 已 detach：不发命令（不 ensure），全部给确定性失败码。
+        items = plan.items.map((it): NetBodyPlanItem => (
+          it.source === 'cdp'
+            ? { id: it.id, source: 'failed', failure: { code: 'capture-not-ready' } }
+            : it
+        ));
+      }
+    }
+    for (const item of items) out.set(item.id, outcomeOf(item));
+  }
+  // 末次存活复核（跨 await）：buffer 命中也要复核 —— 它在取体期间同样可能被清空。
+  const live = new Set(tab.netLog.map((e) => e.id));
+  for (const id of out.keys()) if (!live.has(id)) out.set(id, evictedOutcome());
+  return out;
+}

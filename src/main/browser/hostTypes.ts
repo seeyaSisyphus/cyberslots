@@ -5,6 +5,8 @@
 
 import type { BrowserUseMode } from '@shared/types';
 
+import { withTimeout } from '../util/async';
+
 export interface BrowserHostLike {
   readonly mode: BrowserUseMode;
   /** 是否已就绪（ensure 成功后为 true；进程/连接退出后为 false）。 */
@@ -25,6 +27,10 @@ export interface BrowserHostLike {
 export interface BuiltinAgentTabTarget {
   targetId: string;
   tabId: string;
+  /** 组代次（`WebGroup.epoch`）：与 `tabId` 组成稳定身份键 `(epoch, tabId)`。
+   *  同一 tab 的 Playwright Page 可因跨进程导航销毁重建（tabId 在组内自增、
+   *  组重建即换代），故该键在 tab 生命周期内稳定、跨组重建不复用。 */
+  epoch: number;
   sessionId: string;
   webContentsId: number;
   url: string;
@@ -58,4 +64,45 @@ export interface BuiltinBrowserHostLike extends BrowserHostLike {
 
 export function isBuiltinHost(host: BrowserHostLike): host is BuiltinBrowserHostLike {
   return host.mode === 'builtin';
+}
+
+export interface BuiltinNewTab {
+  targetId: string;
+  tabId: string;
+}
+
+/** agentNewTab 超时只放弃等待时，迟到结果也必须由 closer 回收，不能留孤儿 tab。 */
+export async function agentNewTabWithCleanup(
+  host: BuiltinBrowserHostLike,
+  sessionId: string,
+  root: string,
+  timeoutMs: number,
+  timeoutText: string,
+): Promise<BuiltinNewTab | null> {
+  let abandoned = false;
+  const pending = host.agentNewTab(sessionId, root);
+  const raced = withTimeout(pending, timeoutMs, timeoutText).catch((err) => {
+    abandoned = true;
+    throw err;
+  });
+  void pending.then((created) => {
+    if (abandoned && created)
+      void Promise.resolve(host.agentCloseTab(sessionId, created.tabId)).catch(
+        () => false,
+      );
+  });
+  return raced;
+}
+
+/** builtin 动作目标选择单一真源：可见时用活动 tab；隐藏时只用 agent 后台 tab，
+ *  与 ensureBuiltinBackgroundPage / 审批前只读探测共用，避免审批归域到用户另一站点。 */
+export function selectBuiltinActionTarget(
+  host: BuiltinBrowserHostLike,
+  sessionId: string,
+): BuiltinAgentTabTarget | undefined {
+  const targets = host.agentListTabs(sessionId);
+  if (host.agentViewReady(sessionId))
+    return targets.find((target) => target.active) ?? targets[0];
+  const agents = targets.filter((target) => target.owner === 'agent');
+  return agents.find((target) => target.active) ?? agents[agents.length - 1];
 }

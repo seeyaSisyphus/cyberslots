@@ -1,0 +1,651 @@
+/**
+ * BrowserService × ActionScope 接线单测（spec §7.2 action.fill-form-abort /
+ * action.uid-nav / action.evaluate-timeout-skips-settle / action.snapshot-uses-active）。
+ *
+ * electron / playwright-core / BrowserHost / logger 全部 mock；页面走共享替身
+ * （__fixtures__/fakePage.ts），真实执行体 + 真实 ActionScope，不拉浏览器。
+ * 每条用例注释写「变异点 + 预期红」（契约 203）；等待类用假时钟，不靠测试超时。
+ */
+
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('electron', () => ({
+  app: { getPath: () => mkdtempSync(join(tmpdir(), 'cyberslots-browser-scope-test-')) },
+}));
+
+vi.mock('playwright-core', () => ({ chromium: { connectOverCDP: vi.fn() } }));
+
+vi.mock('./BrowserHost', () => ({
+  BrowserHost: class {
+    running = true;
+    exitHook: (() => void) | undefined;
+    setExitHook(fn: () => void): void {
+      this.exitHook = fn;
+    }
+    async ensure(): Promise<number> {
+      return 0;
+    }
+    stop(): void {}
+  },
+}));
+
+vi.mock('../log/logger', () => ({
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+import { BrowserService } from './BrowserService';
+import { FakePage } from './__fixtures__/fakePage';
+
+type ToolResultWire = {
+  content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }>;
+  isError?: boolean;
+};
+
+function resultText(r: ToolResultWire): string {
+  const c = r.content[0];
+  return c && c.type === 'text' ? c.text : '';
+}
+
+/** 受管模式 harness：yolo 免审批直通 + 真实 run 执行体（同 BrowserService.test.ts 口径）。 */
+function harness(): { svc: BrowserService; anySvc: Record<string, unknown> } {
+  const store = {
+    get: () => ({
+      browserUse: {
+        enabled: true,
+        mode: 'managed',
+        warmStart: true,
+        navWhitelist: [],
+        agentTabs: true,
+        devtoolsReadPolicy: 'ask',
+      },
+      claudeMcpConfig: '',
+    }),
+  };
+  const svc = new BrowserService(store as never);
+  const anySvc = svc as unknown as Record<string, unknown>;
+  (svc as unknown as { status: string }).status = 'running';
+  // execute() 的 CDP 活性检查：测试不拉真实浏览器，假装连接健康。
+  anySvc.pwBrowser = { isConnected: () => true, contexts: () => [] };
+  svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+  svc.attach({ send: vi.fn(), isDestroyed: () => false } as never);
+  anySvc.run = (BrowserService.prototype as unknown as Record<string, unknown>).run;
+  return { svc, anySvc };
+}
+
+/** settle 探针是否跑过（ActionScope 的 afterAction 用同一脚本）。 */
+function settleProbeCalls(page: FakePage): number {
+  return page.evaluateCalls.filter(
+    (c) =>
+      typeof c.pageFunction === 'string' &&
+      c.pageFunction.includes('MutationObserver'),
+  ).length;
+}
+
+describe('BrowserService 动作作用域接线', () => {
+  it('uid click 触发导航：不把「元素失效」吞成成功，回执带结果未知与已观察 URL', async () => {
+    // 变异点：uid 错误 + 导航时吞错改写「已点击」（旧实现）→ isError 断言红；
+    // 直接 return 不跑 afterAction → settle 探针 0 次，第二处断言红。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    anySvc.sessionPage = vi.fn(async () => page);
+    anySvc.clickByUid = vi.fn(async () => {
+      page.emitNavigate('https://new.example/');
+      return 'uid=1 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid';
+    });
+    anySvc.maybeAppendSnapshot = vi.fn(
+      async (_ref: unknown, _page: unknown, base: string) => base,
+    );
+
+    const r = await svc.execute('s1', 'click', { uid: 1 });
+
+    expect(r.isError).toBe(true);
+    const text = resultText(r);
+    expect(text).toContain('失效');
+    expect(text).not.toContain('已点击 uid=1');
+    expect(text).toContain('https://new.example/');
+    expect(settleProbeCalls(page)).toBeGreaterThan(0);
+  });
+
+  it('uid fill 失败：错误回执保留，但仍跑 afterAction（提前 return 即红）', async () => {
+    // 变异点：fill uid 错误直接 return → settle 探针 0 次（旧实现如此）。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    anySvc.sessionPage = vi.fn(async () => page);
+    anySvc.fillByUid = vi.fn(
+      async () => 'uid=2 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid',
+    );
+
+    const r = await svc.execute('s1', 'fill', { uid: 2, value: 'x' });
+
+    expect(r.isError).toBe(true);
+    expect(resultText(r)).toContain('失效');
+    expect(settleProbeCalls(page)).toBeGreaterThan(0);
+  });
+
+  it('fill_form 逐项中止：第 1 个字段触发导航 → 第 2 个不填，回执 1/2（被导航中止）', async () => {
+    // 变异点：删掉循环里的 scope.interrupted 判据 → 填 2 个字段、回执 2/2。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    anySvc.sessionPage = vi.fn(async () => page);
+    const fill = vi.fn(async (_ref: unknown, _page: unknown, uid: number) => {
+      if (uid === 1) page.emitNavigate('https://step2.example/');
+      return undefined;
+    });
+    anySvc.fillByUid = fill;
+    anySvc.maybeAppendSnapshot = vi.fn(
+      async (_ref: unknown, _page: unknown, base: string) => base,
+    );
+
+    const r = await svc.execute('s1', 'fill_form', {
+      fields: [
+        { uid: 1, value: 'a' },
+        { uid: 2, value: 'b' },
+      ],
+    });
+
+    expect(r.isError).toBe(true);
+    expect(fill).toHaveBeenCalledTimes(1);
+    const text = resultText(r);
+    expect(text).toContain('1/2');
+    expect(text).toContain('成功 1 个，失败 0 个，未尝试 1 个');
+    expect(text).toContain('被导航中止');
+  });
+
+  it('fill_form 逐项中止：第 1 个字段弹窗 → 第 2 个不填，回执标明剩余未填', async () => {
+    // 变异点：批处理判据只用 scope.interrupted（不含 dialog）→ 填 2 个字段、回执 2/2。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    anySvc.sessionPage = vi.fn(async () => page);
+    const fill = vi.fn(async (_ref: unknown, _page: unknown, uid: number) => {
+      if (uid === 1) page.emitDialog('confirm');
+      return undefined;
+    });
+    anySvc.fillByUid = fill;
+    anySvc.maybeAppendSnapshot = vi.fn(
+      async (_ref: unknown, _page: unknown, base: string) => base,
+    );
+
+    const r = await svc.execute('s1', 'fill_form', {
+      fields: [
+        { uid: 1, value: 'a' },
+        { uid: 2, value: 'b' },
+      ],
+    });
+
+    expect(r.isError).toBe(true);
+    expect(fill).toHaveBeenCalledTimes(1);
+    const text = resultText(r);
+    expect(text).toContain('1/2');
+    expect(text).toContain('成功 1 个，失败 0 个，未尝试 1 个');
+    expect(text).toContain('被弹窗中止');
+    expect(text).toContain('剩余 1 个未填');
+  });
+
+  it('evaluate_script 动作超时：skipWait，导航等待/settle 0 次（仍进 settle 即红）', async () => {
+    // 变异点：afterAction 不看 skipWait → settle 被调用 1 次；本用例断言 0 次。
+    vi.useFakeTimers();
+    try {
+      const { svc, anySvc } = harness();
+      const page = new FakePage('a', {
+        url: 'https://a.example/',
+        evaluate: () => new Promise(() => undefined),
+      });
+      anySvc.sessionPage = vi.fn(async () => page);
+      const settle = vi.fn(async () => undefined);
+      anySvc.settleDomQuiet = settle;
+      const waitNav = vi.fn(async () => undefined);
+      anySvc.waitActionNavigated = waitNav;
+
+      const pending = svc.execute('s1', 'evaluate_script', {
+        script: 'await new Promise(()=>{})',
+      });
+      await vi.advanceTimersByTimeAsync(30_000);
+      // 变异（忽略 skipWait）时 afterAction 会挂 500ms grace 定时器：把它推完，
+      // 让失败落在下面的断言上，而不是靠 vitest 60s 测试超时（契约 203）。
+      await vi.advanceTimersByTimeAsync(600);
+      const r = await pending;
+
+      expect(r.isError).toBe(true);
+      expect(resultText(r)).toContain('脚本执行超时');
+      expect(settle).not.toHaveBeenCalled();
+      expect(waitNav).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['fill', 'fill_form'] as const)('%s 后 80ms 延迟导航：100ms grace 内等待并回传新 URL', async (tool) => {
+    // 变异点：fill/fillForm 仍用 grace=0 → afterAction 已 settle 返回，回执无新 URL。
+    vi.useFakeTimers();
+    try {
+      const { svc, anySvc } = harness();
+      const page = new FakePage('a', { url: 'https://a.example/' });
+      anySvc.sessionPage = vi.fn(async () => page);
+      anySvc.fillBySelector = vi.fn(async () => {
+        setTimeout(() => page.emitNavigate('https://fill-late.example/'), 80);
+      });
+      anySvc.maybeAppendSnapshot = vi.fn(
+        async (_ref: unknown, _page: unknown, base: string) => base,
+      );
+      const args = tool === 'fill'
+        ? { selector: '#x', value: 'v' }
+        : { fields: [{ selector: '#x', value: 'v' }] };
+
+      const pending = svc.execute('s1', tool, args);
+      await vi.advanceTimersByTimeAsync(80);
+      const r = await pending;
+
+      expect(r.isError).toBeUndefined();
+      expect(resultText(r)).toContain('已导航到 https://fill-late.example/');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('click 后 80ms 延迟导航：100ms grace 内等待并给新 URL', async () => {
+    // 变异点：navGraceMs 回退成 0/50ms → 80ms 的导航错过观察窗，回执无新 URL。
+    vi.useFakeTimers();
+    try {
+      const { svc, anySvc } = harness();
+      const page = new FakePage('a', { url: 'https://a.example/' });
+      page.click = async () => {
+        setTimeout(() => page.emitNavigate('https://late.example/'), 80);
+      };
+      anySvc.sessionPage = vi.fn(async () => page);
+      anySvc.maybeAppendSnapshot = vi.fn(
+        async (_ref: unknown, _page: unknown, base: string) => base,
+      );
+
+      const pending = svc.execute('s1', 'click', { selector: '#go' });
+      await vi.advanceTimersByTimeAsync(80);
+      const r = await pending;
+
+      expect(r.isError).toBeUndefined();
+      expect(resultText(r)).toContain('已导航到 https://late.example/');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('click 期间 confirm()：回执含 dialog:confirm，dismiss 恰一次', async () => {
+    // 变异点：删 dialog 监听 → 回执无 dialog 附注、dismissCalls=0（页面自行 dismiss）。
+    vi.useFakeTimers();
+    try {
+      const { svc, anySvc } = harness();
+      const page = new FakePage('a', { url: 'https://a.example/' });
+      let dialog: ReturnType<FakePage['emitDialog']> | undefined;
+      page.click = async () => {
+        dialog = page.emitDialog('confirm', 'sure?');
+      };
+      anySvc.sessionPage = vi.fn(async () => page);
+      anySvc.maybeAppendSnapshot = vi.fn(
+        async (_ref: unknown, _page: unknown, base: string) => base,
+      );
+
+      const pending = svc.execute('s1', 'click', { selector: '#confirm' });
+      await vi.advanceTimersByTimeAsync(500); // click 档 500ms grace
+      const r = await pending;
+
+      expect(r.isError).toBeUndefined();
+      expect(resultText(r)).toContain('dialog:confirm');
+      expect(dialog?.dismissCalls).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('popup 认领后 includeSnapshot 的快照作用页是 popup（用入参页即红）', async () => {
+    // 变异点：maybeAppendSnapshot 传 page（入参页）而不是 scope.activePage → 快照 URL 仍是旧页。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    const popup = new FakePage('pop', { url: 'https://popup.example/' });
+    page.click = async () => {
+      page.emitPopup(popup);
+    };
+    anySvc.sessionPage = vi.fn(async () => page);
+    const snap = vi.fn(
+      async (_ref: unknown, p: { url(): string }, base: string) =>
+        `${base}\nSNAP:${p.url()}`,
+    );
+    anySvc.maybeAppendSnapshot = snap;
+
+    const r = await svc.execute('s1', 'click', {
+      selector: '#open',
+      includeSnapshot: true,
+    });
+
+    expect(r.isError).toBeUndefined();
+    expect(snap).toHaveBeenCalledTimes(1);
+    expect(snap.mock.calls[0]?.[1]).toBe(popup);
+    const text = resultText(r);
+    expect(text).toContain('SNAP:https://popup.example/');
+    expect(text).toContain('pageId=');
+  });
+
+  it('navigate_page 动作期 dialog：回执含 dialog:type、dismiss 恰一次、监听已摘', async () => {
+    // 变异点：导航档不建 ActionScope（旧实现只由 Playwright 默认 auto-dismiss）→
+    // 回执无 dialog 附注、dismissCalls=0；监听未摘则 listenerCount>0。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    let dialog: ReturnType<FakePage['emitDialog']> | undefined;
+    page.goto = async (url: string) => {
+      page.currentUrl = url;
+      page.emitNavigate(url);
+      dialog = page.emitDialog('beforeunload');
+    };
+    anySvc.sessionPage = vi.fn(async () => page);
+
+    const r = await svc.execute('s1', 'navigate_page', {
+      url: 'https://b.example/',
+    });
+
+    expect(r.isError).toBeUndefined();
+    const text = resultText(r);
+    expect(text).toContain('已导航到 https://b.example/');
+    expect(text).toContain('dialog:beforeunload');
+    expect(dialog?.dismissCalls).toBe(1);
+    expect(page.listenerCount('dialog')).toBe(0);
+  });
+
+  it('turnEnded 中途打断动作等待：回执带来源 warning（abortSource 丢失即红）', async () => {
+    // 变异点：registry.abort 只 dispose、ActionScopeOutcome 无 abortSource（旧实现）→
+    // 回执没有任何「回合已结束」说明，本用例第二处断言红。
+    vi.useFakeTimers();
+    try {
+      const { svc, anySvc } = harness();
+      const page = new FakePage('a', { url: 'https://a.example/' });
+      anySvc.sessionPage = vi.fn(async () => page);
+      anySvc.maybeAppendSnapshot = vi.fn(
+        async (_ref: unknown, _page: unknown, base: string) => base,
+      );
+
+      const pending = svc.execute('s1', 'click', { selector: '#go' });
+      await vi.advanceTimersByTimeAsync(0);
+      const scopes = anySvc.actionScopes as {
+        get: (sid: string) => ReadonlySet<{
+          signal: AbortSignal;
+          actionSettled: Promise<void>;
+        }> | undefined;
+      };
+      const scope = [...scopes.get('s1')!][0]!;
+      await scope.actionSettled;
+      await vi.advanceTimersByTimeAsync(0); // 进入 100ms afterAction grace
+      expect(scope.signal.aborted).toBe(false);
+      svc.turnEnded('s1');
+      await vi.advanceTimersByTimeAsync(10);
+      const r = await pending;
+
+      expect(r.isError, resultText(r)).toBeUndefined();
+      const text = resultText(r);
+      expect(text).toContain('已点击 #go');
+      expect(text).toContain('回合已结束，动作等待已中断');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('go_back 动作期 dialog：回执含 dialog:type、dismiss 恰一次、监听已摘', async () => {
+    // 变异点：go_back 不建 ActionScope（旧实现）→ 无 dialog 监听、dismiss 0 次、回执无附注。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    let dialog: ReturnType<FakePage['emitDialog']> | undefined;
+    (page as unknown as { goBack: () => Promise<unknown> }).goBack = async () => {
+      page.emitNavigate('https://back.example/');
+      dialog = page.emitDialog('beforeunload');
+      return null;
+    };
+    anySvc.sessionPage = vi.fn(async () => page);
+
+    const r = await svc.execute('s1', 'go_back', {});
+
+    expect(r.isError).toBeUndefined();
+    const text = resultText(r);
+    expect(text).toContain('已后退到 https://back.example/');
+    expect(text).toContain('dialog:beforeunload');
+    expect(dialog?.dismissCalls).toBe(1);
+    expect(page.listenerCount('dialog')).toBe(0);
+  });
+
+  it('go_forward 动作期 dialog：回执含 dialog:type、dismiss 恰一次、监听已摘', async () => {
+    // 变异点：go_forward 不建 ActionScope → 无 dialog 监听、dismiss 0 次、回执无附注。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    let dialog: ReturnType<FakePage['emitDialog']> | undefined;
+    (page as unknown as { goForward: () => Promise<unknown> }).goForward = async () => {
+      page.emitNavigate('https://forward.example/');
+      dialog = page.emitDialog('confirm');
+      return null;
+    };
+    anySvc.sessionPage = vi.fn(async () => page);
+
+    const r = await svc.execute('s1', 'go_forward', {});
+
+    expect(r.isError).toBeUndefined();
+    const text = resultText(r);
+    expect(text).toContain('已前进到 https://forward.example/');
+    expect(text).toContain('dialog:confirm');
+    expect(dialog?.dismissCalls).toBe(1);
+    expect(page.listenerCount('dialog')).toBe(0);
+  });
+
+  it('reload 动作期 dialog：回执含 dialog:type、dismiss 恰一次、监听已摘', async () => {
+    // 变异点：reload 不建 ActionScope → 无 dialog 监听、dismiss 0 次、回执无附注。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    let dialog: ReturnType<FakePage['emitDialog']> | undefined;
+    (page as unknown as { reload: () => Promise<unknown> }).reload = async () => {
+      page.emitNavigate('https://reload.example/');
+      dialog = page.emitDialog('alert');
+      return null;
+    };
+    anySvc.sessionPage = vi.fn(async () => page);
+
+    const r = await svc.execute('s1', 'reload', {});
+
+    expect(r.isError).toBeUndefined();
+    const text = resultText(r);
+    expect(text).toContain('已刷新 https://reload.example/');
+    expect(text).toContain('dialog:alert');
+    expect(dialog?.dismissCalls).toBe(1);
+    expect(page.listenerCount('dialog')).toBe(0);
+  });
+
+  it('new_page 动作期 dialog：回执含 dialog:type、dismiss 恰一次、监听已摘', async () => {
+    // 变异点：runNewPageScoped 不建 ActionScope / 不拼 actionOutcomeSuffix →
+    // 无 dialog 监听、dismiss 0 次、回执无 dialog 附注。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    let dialog: ReturnType<FakePage['emitDialog']> | undefined;
+    (anySvc.refFor as (sid: string) => { page: unknown }).call(
+      svc,
+      's1',
+    ).page = page;
+    anySvc.runNewPage = vi.fn(async () => {
+      dialog = page.emitDialog('confirm');
+      return { content: [{ type: 'text', text: '已新建标签页 pageId=p1' }] };
+    });
+
+    const r = await svc.execute('s1', 'new_page', {});
+
+    expect(r.isError).toBeUndefined();
+    const text = resultText(r);
+    expect(text).toContain('已新建标签页 pageId=p1');
+    expect(text).toContain('dialog:confirm');
+    expect(dialog?.dismissCalls).toBe(1);
+    expect(page.listenerCount('dialog')).toBe(0);
+  });
+
+  it('外部 abort（turnEnded）期间 uid 失效：仍按错误回执，不误判成「导航带走元素」（interrupted 含 abortSource 即红）', async () => {
+    // 变异点：interrupted 把 abortSource 也算中断 → uidErr 被吞、回执变成
+    // 「已点击 uid=1」成功文案；本用例 isError / 文案两处断言同时红。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    anySvc.sessionPage = vi.fn(async () => page);
+    anySvc.clickByUid = vi.fn(async () => {
+      svc.turnEnded('s1'); // 动作在途时外部收口（abortSource=turnEnded）
+      return 'uid=1 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid';
+    });
+
+    const r = await svc.execute('s1', 'click', { uid: 1 });
+
+    expect(r.isError).toBe(true);
+    const text = resultText(r);
+    // 外部 abort 与 uid 失效同时发生：两者都是错误出口，绝不能改写成成功。
+    expect(text).toMatch(/失效|动作已被中断/);
+    expect(text).not.toContain('已点击 uid=1');
+  });
+
+  it('managed 页面关闭 + 动作 reject：失败回执附「页面已关闭/崩溃」，不是裸 Target closed', async () => {
+    // 变异点：scoped 失败不把 scope 交给 execute catch（旧实现）→ 回执只有
+    // 「执行失败：Target closed」，页面关闭出口丢失。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    page.click = async () => {
+      page.emitClose();
+      throw new Error('Target closed');
+    };
+    anySvc.sessionPage = vi.fn(async () => page);
+
+    const r = await svc.execute('s1', 'click', { selector: '#gone' });
+
+    expect(r.isError).toBe(true);
+    const text = resultText(r);
+    expect(text).toContain('Target closed');
+    expect(text).toContain('页面已关闭/崩溃');
+  });
+
+  it('fill_form 部分完成：成功/失败/未尝试分列，任何未完成都 isError', async () => {
+    // 变异点：isError 仍用 filled===0 → 本用例会假成功；未跟踪 attempted → 未尝试数错。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    anySvc.sessionPage = vi.fn(async () => page);
+    const fill = vi.fn(async (_page: unknown, selector: string) => {
+      if (selector === '#bad') {
+        page.emitNavigate('https://form-next.example/');
+        throw new Error('invalid field');
+      }
+      return undefined;
+    });
+    anySvc.fillBySelector = fill;
+    anySvc.maybeAppendSnapshot = vi.fn(
+      async (_ref: unknown, _page: unknown, base: string) => base,
+    );
+
+    const r = await svc.execute('s1', 'fill_form', {
+      fields: [
+        { selector: '#good', value: 'a' },
+        { selector: '#bad', value: 'b' },
+        { selector: '#later', value: 'c' },
+      ],
+    });
+
+    expect(r.isError).toBe(true);
+    expect(fill.mock.calls.map((call) => call[1])).toEqual(['#good', '#bad']);
+    const text = resultText(r);
+    expect(text).toContain('1/3');
+    expect(text).toContain('成功 1 个，失败 1 个，未尝试 1 个');
+    expect(text).toContain('invalid field');
+  });
+
+  it('deferred 敏感探测在 turnEnded 后返回：复查父 epoch/signal，不再写值', async () => {
+    // 变异点：sensitiveWriteBlocked 后直接 beginActionScope → fill 被调用，本用例红。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    let resolveProbe!: (value: null) => void;
+    const probe = new Promise<null>((resolve) => {
+      resolveProbe = resolve;
+    });
+    const probeFn = vi.fn(() => probe);
+    page.$eval = probeFn;
+    anySvc.sessionPage = vi.fn(async () => page);
+    anySvc.probeActionSensitive = vi.fn(async () => false);
+    const fill = vi.fn(async () => undefined);
+    anySvc.fillBySelector = fill;
+
+    const pending = svc.execute('s1', 'fill', { selector: '#pwd', value: 'x' });
+    await vi.waitFor(() => expect(probeFn).toHaveBeenCalledTimes(1));
+    svc.turnEnded('s1');
+    resolveProbe(null);
+    const r = await pending;
+
+    expect(r.isError).toBe(true);
+    expect(resultText(r)).toMatch(/会话已回收或回合已结束|动作已被中断/);
+    expect(fill).not.toHaveBeenCalled();
+  });
+
+  it('remoteInput 取页等待期间 release：epoch/signal 复核阻止迟到输入', async () => {
+    // 变异点：取页 await 后不查 epoch/signal → mouse.click 被调用，本用例红。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    let resolvePage!: (value: FakePage) => void;
+    const pageGate = new Promise<FakePage>((resolve) => {
+      resolvePage = resolve;
+    });
+    const sessionPage = vi.fn(() => pageGate);
+    anySvc.sessionPage = sessionPage;
+    const click = vi.fn(async () => undefined);
+    page.mouse.click = click;
+
+    const pending = svc.remoteInput('s1', { kind: 'click', x: 1, y: 2 });
+    await vi.waitFor(() => expect(sessionPage).toHaveBeenCalledTimes(1));
+    const released = svc.releaseSession('s1');
+    resolvePage(page);
+
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    await released;
+    expect(click).not.toHaveBeenCalled();
+  });
+
+  it('remoteInput 排队后 release：在途 abort 立即回错，排队动作不执行', async () => {
+    // 变异点：remoteInput 不注册父 abort → 两个调用都等底层闸门，本用例无法得到回执。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    anySvc.sessionPage = vi.fn(async () => page);
+    let releaseClick!: () => void;
+    const clickGate = new Promise<void>((resolve) => {
+      releaseClick = resolve;
+    });
+    const click = vi.fn(() => clickGate);
+    page.mouse.click = click;
+
+    const first = svc.remoteInput('s1', { kind: 'click', x: 1, y: 2 });
+    await vi.waitFor(() => expect(click).toHaveBeenCalledTimes(1));
+    const second = svc.remoteInput('s1', { kind: 'key', key: 'Enter' });
+    const firstResult = first.catch((err: unknown) => err);
+    const secondResult = second.catch((err: unknown) => err);
+    const released = svc.releaseSession('s1');
+    const [firstError, secondError] = await Promise.all([firstResult, secondResult]);
+    await released;
+
+    expect(firstError).toBeInstanceOf(Error);
+    expect(secondError).toBeInstanceOf(Error);
+    expect(click).toHaveBeenCalledTimes(1);
+    releaseClick();
+  });
+
+  it('scroll_to_text 正负例：真实 FakePage locator 命中成功、未命中报错', async () => {
+    // 变异点：getByText 恒 resolve → 负例红；恒 reject → 正例红。
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', {
+      url: 'https://a.example/',
+      text: 'Hello scroll target',
+    });
+    anySvc.sessionPage = vi.fn(async () => page);
+
+    const hit = await svc.execute('s1', 'scroll_to_text', { text: 'scroll' });
+    const miss = await svc.execute('s1', 'scroll_to_text', { text: 'absent' });
+
+    expect(hit.isError).toBeUndefined();
+    expect(resultText(hit)).toContain('已滚动到文本');
+    expect(miss.isError).toBe(true);
+    expect(resultText(miss)).toContain('未找到文本');
+    expect(page.scrollToTextCalls).toEqual([
+      { text: 'scroll', exact: false },
+      { text: 'absent', exact: false },
+    ]);
+  });
+});

@@ -1,43 +1,11 @@
 /**
- * BrowserService —— browser use 工具服务层（方案 Phase 1+2 的主体）。
- *
- * 职责：
- * 1. 经 BrowserHost 托管独立 profile 的 Chrome，playwright-core 走 CDP 驱动；
- * 2. 工具原语（policy.BROWSER_TOOLS）的执行 + 上下文预算硬约束；
- * 3. 客户端出口统一钩子：所有工具调用（含 MCP 转发来的）必经本类的
- *    分级闸口 —— read 放行 / navigate 白名单分级 / write 强制审批，不依赖
- *    引擎主动发起审批；审批频次精简：审批卡「本会话允许」记忆（write 按
- *    工具粒度、白名单外导航按 host 粒度）与 auto/yolo 免审批档直通可跳过
- *    审批，password/支付等敏感目标不吃记忆与直通（逐次审批底线）；
- * 4. 审批建模为 permission.request（origin:'browser'）复用 PermissionSheet
- *    通道，应答由 SessionManager 按 requestId 前缀 `browser:` 路由回本类；
- * 5. 以 stdio MCP server（零依赖脚本物化到 userData）形式向引擎暴露能力，
- *    工具调用经 loopback HTTP（Bearer token）回本类执行；
- * 6. 审计：只记摘要（动作类型/选择器或坐标/耗时/成功否）到 scope `browser`，
- *    截图、DOM、输入文本内容绝不落盘；compat-audit 通道不混用。
- *
- * 多会话隔离（sessionId → PageRef 分桶）：
- * - 每会话独立标签页：同一 BrowserContext 内惰性 newPage，A navigate 不再
- *   拽走 B 的页面；uid 注册表与快照底稿按会话分桶，A 导航不影响 B 的 uid；
- * - 调用串行化：会话串行锁只包执行段（同会话整串排队、跨会话并发），审批
- *   等待在锁外（A 等审批时 B 的同会话调用不被饿死）；
- * - 生命周期：page close/crash 只清本桶；releaseSession(sessionId) 供
- *   SessionManager 会话关闭时回收（关页/清桶/清授权记忆键/清锁残留）；
- * - CDP 应用接管（computer launch cdp:true 委托）：attachCdpApp 经独立
- *   connectOverCDP 连接把目标 Electron 应用 default context 的全部 page
- *   注册进会话桶（origin='app'：首个 page 为活动页，其余窗口与后开 popup
- *   经 context 'page' 事件自动入桶；page close 出桶，活动页被关落位剩余
- *   page），与受管 Chrome 生命周期解耦；连接 disconnected 清场、
- *   releaseSession/stop 断开连接但不杀目标应用进程；
- * - getState 的页面信息/截图取「最近一次有工具活动的会话」的桶
- *   （focusSessionId），面板据此给非当前会话的页面打标签。
- *
- * 回滚：全部代码集中在 src/main/browser/，settings.browserUse=false 时
- * ensure() 直接抛错、引擎侧不注册 MCP —— 零侵入。
+ * BrowserService —— browser use 工具服务层：受管 Chrome / 日常浏览器 / CDP 应用接管 /
+ * 内置浏览器四宿主统一入口。分级闸口（read/navigate/write/inspect）、审批卡、MCP
+ * loopback、动作审计与多会话 PageRef 分桶都在本类；具体页面编排见 pageTools.ts，
+ * 动作作用域见 actionScope.ts，会话锁/代次见 sessionGate.ts。
  */
 
-import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 
 import { app, nativeImage, type WebContents } from "electron";
@@ -53,10 +21,8 @@ import type { McpServerStdio } from "@agentclientprotocol/sdk";
 import { IPC } from "@shared/ipc";
 import type {
   BrowserActionPreview,
-  BrowserActionRecord,
   BrowserPanelState,
   BrowserServiceStatus,
-  BrowserToolTier,
   EngineEventEnvelope,
   EngineId,
   PermissionMode,
@@ -72,8 +38,90 @@ import { ApprovalBroker } from "../infra/approvalBroker";
 import { MCP_CALL_BODY_MAX, McpLoopback } from "../infra/mcpLoopback";
 import { BROWSER_MCP as MCP_SERVER } from "../infra/mcpServerScript";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
+import {
+  actionConfirmationText,
+  actionFailureReceipt,
+  actionOutcomeSuffix,
+  createActionScope,
+  livePageOf,
+  refreshActivePage,
+  runTrackedAction,
+  shouldWatchPopups,
+  type ActionAbortSource,
+  type ActionKind,
+  type ActionScope,
+} from "./actionScope";
+import { ActionScopeRegistry } from "./actionScopeRegistry";
+import { BrowserActionHistory } from "./actionHistory";
+import { SessionGate, type ExecutionContext } from "./sessionGate";
+import { settleDomQuiet } from "./domQuiet";
+import {
+  buildActionPreview,
+  type ActionPreviewHost,
+} from "./actionPreview";
+import { runRemoteInput, type RemoteInputHost } from "./remoteInput";
+import { BrowserScreenshot } from "./screenshot";
+import { approvalDenial } from "./approvalText";
 import { createBrowserHost } from "./hostFactory";
-import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
+import { agentNewTabWithCleanup, isBuiltinHost, selectBuiltinActionTarget, type BrowserHostLike } from "./hostTypes";
+import {
+  NAV_READY_POLL_MS,
+  gotoResolvingLostLifecycle,
+  probeNavigatedDocument,
+} from "./navProbe";
+import { newPageLedger, type PageRecord } from "./pageIdentity";
+import type { AttachCdpRequest, AttachCdpResult, BuiltinPageMeta, CdpAppRef, PageRef } from "./pageRef";
+import {
+  dropPageCdp as dropRuntimePageCdp,
+  getPageCdp as getRuntimePageCdp,
+  refreshPageInfo as refreshRuntimePageInfo,
+  refreshPageInfoAsync as refreshRuntimePageInfoAsync,
+  type PageRuntimeHost,
+} from "./pageRuntime";
+import {
+  probeActionSensitive,
+  probeContextHost,
+  probeSensitiveSelector,
+  resolveProbePage,
+  sensitiveWriteBlocked,
+  SensitiveWriteApprovalRequired,
+  type ActionSensitiveHost,
+  type ProbePageHost,
+} from "./probePage";
+import {
+  axValueText,
+  clampChars,
+  clampInt,
+  clampWaitMs,
+  collectDomInfo,
+  collectFrameLoaders,
+  hostOf,
+  isBlankPage,
+  loaderSignature,
+  numArg,
+  type AxNodeWire,
+  type DomInfoEntry,
+  type DomNodeWire,
+  type FrameTreeWire,
+} from "./snapshotWire";
+import {
+  runClosePage,
+  runListPages,
+  runNewPage,
+  runSelectPage,
+  textResult,
+  type PageExecutionGuard,
+  type PageToolHost,
+} from "./pageTools";
+import { admitUploadPath, uploadDeniedText } from "./uploadPath";
+import {
+  countNetworkBodyFailures,
+  formatConsoleResult,
+  formatErrorEntriesResult,
+  formatNetworkResult,
+  formatStorageResult,
+} from "./dataTools";
+import { createPayloadSpiller, writePayloadFile } from "./payloadSpill";
 import {
   BUDGET,
   BROWSER_TOOLS,
@@ -82,15 +130,8 @@ import {
   grantKey,
   isAutoApproveMode,
   isDevtoolsWhitelisted,
-  isSensitiveTarget,
-  maskSensitiveInlineText,
-  redactErrorEntry,
-  redactHeaders,
-  redactPostDataLike,
-  redactTextUrls,
-  redactUrlForTool,
-  stripUrlSensitive,
   summarizeArgs,
+  approvalSummary,
   toolDef,
   truncate,
   validateArgs,
@@ -104,13 +145,11 @@ import {
   searchSnapshot,
   type SnapNode,
 } from "./snapshot";
-import { BrowserScreencast, jpegSize, type ScreencastFrameOut, type ScreencastProfile, type ScreencastStateOut } from "./browserScreencast";
+import { BrowserScreencast, jpegSize, redactUrlForMeta, type ScreencastFrameOut, type ScreencastProfile, type ScreencastStateOut } from "./browserScreencast";
+import { ScreencastRegistry } from "./screencastRegistry";
 
 const APPROVAL_TIMEOUT_MS = 120_000;
-const ACTION_HISTORY_MAX = 100;
 const TOOL_TIMEOUT_MS = 30_000;
-/** 审批卡复用最近截图的窗口（连续 write 免重复截屏）。 */
-const PREVIEW_SCREENSHOT_REUSE_MS = 2_500;
 
 /** CDP 接管：等待应用窗口出现的上限/轮询间隔（窗口未就绪时应用可能仍在加载）。 */
 const APP_ATTACH_WAIT_MS = 5_000;
@@ -121,45 +160,30 @@ const BUILTIN_TAB_ENSURE_TIMEOUT_MS = 10_000;
 const BUILTIN_CDP_PROBE_TIMEOUT_MS = 1_000;
 const BUILTIN_CDP_DETACH_TIMEOUT_MS = 250;
 
-/** 写动作后等待策略：导航监听窗口 → domcontentloaded 封顶 → DOM 静默。禁用 networkidle。
- *  导航监听窗口恒有（80ms 内触发导航则等 domcontentloaded，封顶 10s）；此后一律
- *  跑一次有上限的 DOM 静默稳定等待（settle）——消除「click 后立刻 snapshot 拿到
- *  中间态」；includeSnapshot=true 的回灌档用完整 1.2s 静默预算，普通回执档封顶
- *  600ms。等待失败/超时一律不阻塞结果返回。 */
-const NAV_WATCH_MS = 80;
+/** 动作后等待策略（spec §5.1 ActionScope）：动作**前**装监听 → 动作后有界收敛
+ *  （延迟导航观察窗 → 导航文档就绪 → DOM 静默 settle；dialog 一律 dismiss），
+ *  总预算 4s 到点 abort。禁用 networkidle；等待失败/超时一律不阻塞结果返回。 */
+// 统一短观察窗：覆盖动作完成后的延迟导航，长延迟仍由 wait_for 明确等待。
+const ACT_NAV_GRACE_MS = 100;
+const ACT_TOTAL_POST_CAP_MS = 4_000;
+const ACT_DIALOG_CAP_MS = 2_000;
+/** 需要「延迟导航」观察窗的动作；fill/fillForm 同样不能漏掉迟发导航。 */
+const ACT_GRACE_KINDS: ReadonlySet<ActionKind> = new Set<ActionKind>([
+  "click",
+  "clickAt",
+  "fill",
+  "fillForm",
+  "pressKey",
+  "evaluate",
+  "upload",
+]);
 const NAV_LOAD_CAP_MS = 10_000;
-const DOM_QUIET_MS = 80;
 const DOM_QUIET_CAP_MS = 1_200;
-/** 普通写动作回执前的 settle 封顶（≤600ms，见 waitAfterAction/settleDomQuiet）。 */
+/** 普通写动作回执前的 settle 封顶（≤600ms，见 ActionScope/settleDomQuiet）。 */
 const SETTLE_QUIET_CAP_MS = 600;
-/** DOM 静默探针脚本：MutationObserver 静默 DOM_QUIET_MS 即 resolve（字符串形式，
- *  tsconfig.node 无 DOM lib；quietMs 为常量注入）。waitAfterAction/settleDomQuiet 共用。 */
-const DOM_QUIET_SCRIPT = `new Promise((resolve) => {
-  let timer;
-  const done = () => { observer.disconnect(); resolve(undefined); };
-  const observer = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(done, ${DOM_QUIET_MS}); });
-  timer = setTimeout(done, ${DOM_QUIET_MS});
-  observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
-})`;
-/** 导航就绪探针的轮询间隔与「新文档」年龄余量（见 gotoResolvingLostLifecycle）。 */
-const NAV_READY_POLL_MS = 500;
-const NAV_READY_FRESH_MS = 250;
+/** 导航就绪探针（轮询间隔/新文档余量/两原语）已下沉 navProbe.ts（C-4 减法）。 */
 /** snapshot 单次 CDP 采集（AX 树/FrameTree/DOM.getDocument）的硬预算：超时走降级链。 */
 const SNAPSHOT_COLLECT_TIMEOUT_MS = 10_000;
-/** 大载荷落盘目录每会话保留份数（超量按 mtime 淘汰最旧，best-effort）。 */
-const PAYLOAD_KEEP_PER_SESSION = 20;
-
-/** 观测帧 URL 元数据脱敏：剥 query/hash/凭据，仅 http(s) 外发（about:blank 等缺省）。 */
-function redactUrlForMeta(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
-  try {
-    const u = new URL(raw);
-    if (u.protocol !== "http:" && u.protocol !== "https:") return undefined;
-  } catch {
-    return undefined;
-  }
-  return stripUrlSensitive(raw);
-}
 
 /** MCP 工具调用结果（MCP content 数组形状，脚本侧原样透传）。 */
 interface ToolResult {
@@ -183,100 +207,8 @@ type SessionInfoResolver = (
     }
   | undefined;
 
-/**
- * 会话标签页桶（sessionId → PageRef）：每会话独立的页面句柄 + 页面信息 +
- * uid 注册表/快照底稿。多会话并发时 A 导航不再拽走 B 的页面、B 的 uid 不失效。
- * 惰性创建（首个工具调用时在同一 BrowserContext newPage），releaseSession 回收。
- * origin='app'（CDP 接管）时桶内持有多页（appPages）：ref.page 始终是「活动页」
- * —— 面板截图/页面状态与全部工具动作都作用于它；活动页被关时落位桶内剩余页。
- */
-/** DOM 信息缓存项：backendNodeId → 所属 frame loaderId + 是否 password 输入。 */
-interface DomInfoEntry {
-  loaderId?: string;
-  password: boolean;
-}
-
-/** builtin 多页桶里的单页元数据（来自 WebBrowserService.agentListTargets）。 */
-interface BuiltinPageMeta {
-  targetId: string;
-  tabId: string;
-  owner: "user" | "agent";
-  active: boolean;
-  url: string;
-  title: string;
-}
-
 /** 内置模式页面解析策略：create = 工具动作可静默建后台页；reuse = 观测旁路只复用已有页。 */
 type BuiltinBackgroundMode = "create" | "reuse";
-
-interface PageRef {
-  page: Page | undefined;
-  /** 惰性创建去重：并发首个调用共享同一次 newPage()（防重复开页）。 */
-  creating: Promise<Page> | undefined;
-  pageUrl: string | undefined;
-  pageTitle: string | undefined;
-  screenshot: string | undefined;
-  /** 最近一次截图写入时间（审批卡复用与面板新鲜度判定）。 */
-  screenshotAt: number;
-  /** 最近一次截图像素尺寸 → 页面 CSS 视口尺寸（click_at/hover 坐标反算）。 */
-  shotScale?: { shotW: number; shotH: number; cssW: number; cssH: number };
-  /** 页面级 CDP 会话缓存（快照/uid 回指/离屏截图共用；换页/清桶时 detach）。 */
-  cdp?: CDPSession;
-  /** 缓存 CDP 会话绑定的页面（防换页后误用旧会话）。 */
-  cdpForPage?: Page;
-  /** backendNodeId → loaderId/password 的 DOM 信息缓存（loader 集不变时跨快照复用，
-   *  避免每轮 snapshot 都整树 DOM.getDocument；SPA 新节点出现时自动补采）。 */
-  domInfo?: Map<number, DomInfoEntry>;
-  /** domInfo 对应的 loaderId 签名（frame 树变化 = 签名变化 = 缓存失效）。 */
-  domInfoLoaders?: string;
-  /** 最近快照中判定为敏感（password/支付）的 uid 集合，审批豁免判定用。 */
-  readonly sensitiveUids: Set<number>;
-  /** 页面来源：'browser' = 受管 Chrome 标签页（默认）；'app' = CDP 接管的桌面应用窗口。 */
-  origin: "browser" | "app" | "builtin" | undefined;
-  /** 当前页面是否由本服务新建（true = 会话回收时关掉；false = 用户原有
-   *  标签/接管页面，回收时只摘监听绝不关闭）。 */
-  ownsPage: boolean;
-  /** 摘除当前页 close/crash 监听（select_page 换页 / releaseSession 回收用）。 */
-  offPage?: () => void;
-  /** origin='app' 时的应用名（launch 目标 basename；list_pages/日志标注用）。 */
-  appLabel: string | undefined;
-  /** origin='app' 时接管连接 context 内的全部页面（含活动页）：attach 时
-   *  contexts()[0].pages() 全量入桶，应用新开窗口/popup 经 context 'page'
-   *  事件自动入桶，page close/crash 出桶；断开/回收时整桶清空。
-   *  受管桶（origin='browser'）恒为空集 —— 单页语义不变。 */
-  readonly appPages: Set<Page>;
-  /** builtin 模式复用 appPages 多页桶：Page → 桥目标/归属 tab 元数据。 */
-  readonly builtinPageMeta: Map<Page, BuiltinPageMeta>;
-  /** uid ↔ `${loaderId}_${backendNodeId}` 注册表（按会话分桶，跨快照稳定，每轮快照 prune；
-   *  绑定活动页 —— 活动页切换即清表，见 repointAppPage）。 */
-  readonly uidRegistry: UidRegistry;
-  /** 最近一次快照的页面（换页即重置桶内注册表与快照文本）。 */
-  snapPage: Page | undefined;
-  /** 最近一次 snapshot 文本（find 的搜索底稿，按会话存）。 */
-  lastSnapshotText: string | undefined;
-}
-
-/** CDP 接管的桌面应用连接（port 归一桶：cdpApps 的 key=调试端口，同端口重复 attach 幂等）。 */
-interface CdpAppRef {
-  browser: Browser;
-  sessionId: string;
-  port: number;
-  label: string;
-  pid: number | undefined;
-  /** context 'page' 监听摘除（disconnected/releaseSession/stop 时调用，防监听泄漏）。 */
-  offPage: () => void;
-}
-
-/** attachCdpApp 入参契约（ComputerService.attachCdpApp 委托的调用形状）。 */
-interface AttachCdpRequest {
-  port: number;
-  label: string;
-  pid?: number;
-  sessionId: string;
-}
-
-/** attachCdpApp 返回契约（与 ComputerService.attachCdpApp 委托签名对齐）。 */
-type AttachCdpResult = { ok: true } | { ok: false; error: string };
 
 export class BrowserService {
   private host: BrowserHostLike;
@@ -285,22 +217,50 @@ export class BrowserService {
   private error: string | undefined;
 
   private pwBrowser: Browser | undefined;
+  /** 连接代次（spec §5.4）：写状态前复读 epoch + 宿主身份。 */
+  private connEpoch = 0;
+  /** 生命周期代次：只在 stop() 递增。ensure 在首个 await 前捕获它 —— stop 在
+   *  await 窗口内发生时，旧调用不得再领取新 epoch（否则会把服务复活成 running）。 */
+  private lifecycle = 0;
+  /** CDP 接管连接代次 id 发号器（进程内单调，永不复用）。 */
+  private cdpConnSeq = 0;
+  /** 建连单飞（host→pw→mcp 全链）；必须绑定 epoch，stop/换代后旧 attempt 不得复用。 */
+  private ensurePromise?: Promise<BrowserPanelState>;
+  private ensurePromiseEpoch = -1;
+  /** 清场单飞（ensure 先等它收口再建连）。 */
+  private teardownPromise?: Promise<void>;
+  /** 当前 pwBrowser 的调试端口（快速复用判据；身份恒为对象比较）。 */
+  private connectedPort = 0;
+  private readonly actionScopes = new ActionScopeRegistry();
+  /** 失败动作的作用域（execute catch 附注/页面重建出口用；错误对象为键，弱引用防泄漏）。 */
+  private readonly failedScopes = new WeakMap<object, ActionScope>();
+  /** 上传执行段（setInputFiles）抛出的错误：只有这些错误走路径无关脱敏文案，
+   *  ensure/审批/snapshot 等前置失败不得被误报成「文件不可读」。 */
+  private readonly uploadExecErrors = new WeakSet<object>();
   /** sessionId → 标签页桶（页面/uid/快照全按会话隔离）。 */
   private readonly pages = new Map<string, PageRef>();
+  /** 页面身份账本（P0-2）：pageId/owner/builtin 键唯一真源；PageRef 不新增身份字段。 */
+  private readonly ledger = newPageLedger();
   /** CDP 接管的桌面应用连接（调试端口 → 连接；与受管 Chrome 的 pwBrowser 相互独立）。 */
   private readonly cdpApps = new Map<number, CdpAppRef>();
-  /** 进行中的接管（同端口并发 attach 去重，共享同一次连接建立）。 */
-  private readonly attachingCdp = new Map<number, Promise<AttachCdpResult>>();
+  /** 进行中的接管（同端口 + 同生命周期并发 attach 去重，共享同一次连接建立）。 */
+  private readonly attachingCdp = new Map<
+    number,
+    { life: number; sessionId: string; task: Promise<AttachCdpResult> }
+  >();
   /** attach 时等待应用窗口出现的上限（可测接缝：测试覆写缩短/清零）。 */
   private appAttachWaitMs = APP_ATTACH_WAIT_MS;
   /** 最近一次有工具活动的会话（getState 的页面信息/截图取自它的桶）。 */
   private focusSessionId: string | undefined;
-  /** 会话串行锁（promise 链尾）：同会话工具执行整串排队，跨会话并发放行。 */
-  private readonly locks = new Map<string, Promise<void>>();
+  /** 会话串行锁 / 代次 / 在途 abort / 动作阶段（叶子模块，BrowserService 只接线）。 */
+  private readonly sessionGate = new SessionGate();
+  /** 测试探针：锁表归 SessionGate（internals 只读断言用）。 */
+  private get locks(): Map<string, Promise<void>> {
+    return this.sessionGate.locks;
+  }
   /** 进行中工具执行账本（跨会话并发 + 回合结束可强制作废僵尸执行）。 */
   private readonly acting = new ActingLedger(() => this.pushState());
-  private actions: BrowserActionRecord[] = [];
-  private seq = 0;
+  private readonly actionHistory = new BrowserActionHistory(() => this.pushState());
 
   /** MCP loopback 出口与注册面（token/端口/endpoint.json/脚本物化状态唯一持有者）。 */
   private readonly mcp = new McpLoopback({
@@ -329,6 +289,24 @@ export class BrowserService {
   });
   private sessionInfo: SessionInfoResolver | undefined;
 
+  /** 大载荷落盘（判定/写盘/剪枝全在 payloadSpill.ts 叶子模块，这里只持实例）。
+   *  write 走实例方法 = 保留「磁盘写失败 → 回落既有出口」的测试注入点。 */
+  private readonly payloadSpill = createPayloadSpiller({
+    write: (sessionId, tool, text) => this.spillPayload(sessionId, tool, text),
+  });
+  /** 截图实现与离屏偏好归叶子；Electron 图像解码与 CDP 由宿主注入。 */
+  private readonly screenshot = new BrowserScreenshot(
+    {
+      getPageCdp: (ref, page) => this.getPageCdp(ref, page),
+      readImageSize: (buffer) => nativeImage.createFromBuffer(buffer).getSize(),
+      isCurrent: (ref, page) =>
+        [...this.pages.values()].includes(ref) &&
+        ref.page === page &&
+        !page.isClosed(),
+    },
+    BUILTIN_CDP_PROBE_TIMEOUT_MS,
+  );
+
   /** 远程控制事件旁路（docs/远程控制实施规格.md §4.6 #2）：审批直发点在既有
    *  target 路径上同步旁路 tap；!target 的 fail-closed 拒绝逻辑原样保留。 */
   private actionTap?: (envelope: EngineEventEnvelope) => void;
@@ -344,9 +322,13 @@ export class BrowserService {
     private readonly webBrowser?: WebBrowserService,
   ) {
     this.host = createBrowserHost(settings, webBrowser);
-    // Chrome 进程退出（用户手关窗口/崩溃）→ 状态同步 off + 会话桶清场；
-    // 下一次工具调用由 execute() 的 ensure 自动重拉，无需用户手动点开关。
-    this.host.setExitHook(() => this.onChromeGone());
+    // 退出钩子绑定宿主身份：换宿主后旧宿主的迟到退出不得清新连接。
+    this.installExitHook(this.host);
+  }
+
+  /** 装退出钩子（捕获宿主做身份判定）。 */
+  private installExitHook(host: BrowserHostLike): void {
+    host.setExitHook(() => this.onChromeGone(host));
   }
 
   attach(target: WebContents): void {
@@ -375,7 +357,7 @@ export class BrowserService {
       pageTitle: focus?.pageTitle,
       pageUrl: focus?.pageUrl,
       screenshot: focus?.screenshot,
-      actions: [...this.actions].reverse(),
+      actions: this.actionHistory.list(),
       acting: this.acting.active,
       ...(this.remoteObservers > 0 ? { remoteObservers: this.remoteObservers } : {}),
       error: this.error,
@@ -404,12 +386,33 @@ export class BrowserService {
   }
 
   /** 回合结束（SessionManager 接线）：强制清掉该会话仍悬挂的执行计数。
-   *  僵尸执行晚到的 finally 不会误扣新回合，其他会话的指示不受影响。 */
-  turnEnded(sessionId: string): void {
+   *  僵尸执行晚到的 finally 不会误扣新回合，其他会话的指示不受影响。
+   *  source 供 ActionScope 回执标注打断来源（releaseSession 传 sessionReleased）。 */
+  turnEnded(
+    sessionId: string,
+    source: ActionAbortSource = "turnEnded",
+  ): void {
     if (!sessionId) return;
+    this.sessionGate.abort(sessionId); // 代次 +1 + 中止全部在途 execute（含锁等待者）
+    this.actionScopes.abort(sessionId, source); // 本会话在途动作立即收口（不等自身超时）
     this.acting.reset(sessionId);
     // 回合结束回收该会话的 agent tab（用户手动打开的 tab 永不触碰）。
-    if (isBuiltinHost(this.host)) this.host.closeAgentTabs(sessionId);
+    if (isBuiltinHost(this.host)) {
+      // 先捕获 pageId 快照并标 stale，再关 tab：账本 markStale 已摘活页，close
+      // 事件不会把记录降级成休眠 id（否则旧 id 可能被下一轮 tab 复用）。
+      const agents = this.ledger
+        .liveRecords()
+        .filter(
+          (r) =>
+            r.origin === "builtin" &&
+            r.ownsPage &&
+            r.owner === sessionId,
+        );
+      for (const rec of agents) {
+        this.ledger.markStale(rec.id, "回合结束，agent 标签页已回收");
+      }
+      this.host.closeAgentTabs(sessionId);
+    }
     // reset 在聚合计数未归零时不触发 onEdge —— 显式补推让远程 acting 投影收口。
     this.pushState();
   }
@@ -420,8 +423,11 @@ export class BrowserService {
   private readonly stateListeners = new Set<(state: BrowserPanelState, acting: ReadonlyMap<string, number>) => void>();
   /** 正在观测画面流的手机设备数（面板知悉徽标）。 */
   private remoteObservers = 0;
-  /** 进行中的推流（sessionId → 流；同会话重复订阅先停旧流）。 */
-  private readonly screencasts = new Map<string, BrowserScreencast>();
+  /** 推流注册表：cast 映射与 start/stop transition 单一持有。 */
+  private readonly castRegistry = new ScreencastRegistry();
+  private get screencasts(): Map<string, BrowserScreencast> {
+    return this.castRegistry.casts;
+  }
 
   onStateChange(cb: (state: BrowserPanelState, acting: ReadonlyMap<string, number>) => void): () => void {
     this.stateListeners.add(cb);
@@ -444,38 +450,42 @@ export class BrowserService {
     profile: ScreencastProfile,
     cbs: { onFrame: (f: ScreencastFrameOut) => void; onState: (s: ScreencastStateOut) => void },
   ): Promise<{ stop: () => Promise<void> }> {
-    await this.stopScreencast(sessionId);
-    await this.ensure();
-    const ref = this.refFor(sessionId);
-    await this.sessionPage(sessionId, ref, "reuse");
-    const cast = new BrowserScreencast(
-      {
-        resolvePage: async () => this.sessionPage(sessionId, ref, "reuse"),
-        getMeta: () => ({ title: ref.pageTitle, url: redactUrlForMeta(ref.pageUrl) }),
-      },
-      profile,
-      cbs.onFrame,
-      cbs.onState,
-    );
-    this.screencasts.set(sessionId, cast);
-    const stop = async (): Promise<void> => {
-      if (this.screencasts.get(sessionId) === cast) this.screencasts.delete(sessionId);
-      await cast.stop();
-    };
-    try {
-      await cast.start();
-    } catch (err) {
-      await stop();
-      throw err;
-    }
-    return { stop };
+    await this.stopCasts([sessionId]);
+    return this.castRegistry.transition(sessionId, async () => {
+      // 并发 start 也要先等旧 cast 真正停止，旧 stop 不得晚于新 start。
+      await this.castRegistry.stopCurrent(sessionId);
+      await this.ensure();
+      const ref = this.refFor(sessionId);
+      await this.sessionPage(sessionId, ref, "reuse");
+      const cast = new BrowserScreencast(
+        {
+          resolvePage: async () => this.sessionPage(sessionId, ref, "reuse"),
+          getMeta: () => ({ title: ref.pageTitle, url: redactUrlForMeta(ref.pageUrl) }),
+          overlay: {
+            origin: ref.origin,
+            uidBox: (page, uid) => this.rectByUid(ref, page, uid),
+            point: (args) => this.pointerCoords(ref, args),
+          },
+        },
+        profile,
+        cbs.onFrame,
+        cbs.onState,
+      );
+      this.screencasts.set(sessionId, cast);
+      const stop = async (): Promise<void> =>
+        this.castRegistry.stop(sessionId, cast);
+      try {
+        await cast.start();
+      } catch (err) {
+        await this.castRegistry.stopCurrent(sessionId);
+        throw err;
+      }
+      return { stop };
+    });
   }
 
   async stopScreencast(sessionId: string): Promise<void> {
-    const cast = this.screencasts.get(sessionId);
-    if (!cast) return;
-    this.screencasts.delete(sessionId);
-    await cast.stop();
+    await this.castRegistry.stop(sessionId);
   }
 
   /** 手动高质量单帧（手机端下拉刷新兜底）：复用工具链截图路径（含离屏回退）。 */
@@ -489,130 +499,189 @@ export class BrowserService {
     return { data: b64, width: size?.width ?? 0, height: size?.height ?? 0 };
   }
 
-  /**
-   * 远程用户触控注入（用户亲自操作通道）：不产生审批（操作者即用户本人），
-   * 与 AI 工具共用会话串行锁互斥；坐标为 CSS 视口像素（hub 已从帧坐标反算）。
-   * 审计只记摘要，文本内容只记长度。
-   */
+  /** 远程用户触控注入：实现在 remoteInput.ts 叶子，公共签名不变。 */
   async remoteInput(sessionId: string, action: RemoteInputAction): Promise<void> {
-    await this.ensure();
-    const t0 = Date.now();
-    await this.withLock(sessionId, async () => {
-      const ref = this.refFor(sessionId);
-      const page = await this.sessionPage(sessionId, ref, "reuse");
-      const gen = this.beginActing(sessionId);
-      try {
-        switch (action.kind) {
-          case "click":
-            await page.mouse.click(action.x, action.y);
-            break;
-          case "rightClick":
-            await page.mouse.click(action.x, action.y, { button: "right" });
-            break;
-          case "wheel":
-            await page.mouse.move(action.x, action.y);
-            await page.mouse.wheel(0, action.deltaY);
-            break;
-          case "key":
-            await page.keyboard.press(action.key);
-            break;
-          case "text":
-            await page.keyboard.insertText(action.text);
-            break;
-        }
-        log.info("browser", "remote input injected", {
-          kind: action.kind,
-          sessionId,
-          durationMs: Date.now() - t0,
-          ok: true,
-          ...(action.kind === "text" ? { textLength: action.text.length } : {}),
-        });
-      } catch (err) {
-        log.warn("browser", "remote input failed", { kind: action.kind, sessionId, error: err instanceof Error ? err.message : String(err) });
-        throw err;
-      } finally {
-        this.endActing(sessionId, gen);
-      }
-    });
+    return runRemoteInput(this as unknown as RemoteInputHost, sessionId, action);
   }
 
   // ------------------------------------------------------------ 生命周期
 
-  /** 设置切换（受管 ↔ 日常 ↔ 内置）后的宿主换血：停旧宿主、换新实现并清空旧连接
-   *  的会话桶；下次工具调用经 ensure 自动重启。 */
-  private syncHost(): void {
-    const mode = this.settings.get().browserUse.mode ?? "managed";
-    if ((this.host.mode ?? "managed") === mode) return;
-    this.host.stop();
-    this.host = createBrowserHost(this.settings, this.webBrowser);
-    this.pwBrowser = undefined;
-    this.clearManagedBuckets();
-    log.info("browser", "host mode switched", { mode });
+  /** 宿主换血（spec §5.4）：清场复用 scheduleTeardown，换实现后重装 exitHook。 */
+  private async syncHost(): Promise<void> {
+    return this.sessionGate.withLock("$host", async () => {
+      const mode = this.settings.get().browserUse.mode ?? "managed";
+      if ((this.host.mode ?? "managed") === mode) return;
+      await this.scheduleTeardown("宿主模式已切换");
+      this.host.stop();
+      this.host = createBrowserHost(this.settings, this.webBrowser);
+      this.installExitHook(this.host);
+      log.info("browser", "host mode switched", { mode });
+      this.pushState();
+    });
   }
 
-  /** 懒启动：Chrome + CDP 连接 + loopback HTTP 出口 + MCP 脚本物化（幂等）。 */
+  /** 懒启动单飞；running 早退零 RTT（不做宿主探活，spec R1-2）。
+   *
+   *  生命周期判据必须在**首个 await 前**捕获：`ensure(); stop()` 紧接执行时，
+   *  旧调用 resume 后不得再 `++connEpoch` 领取新代（旧实现会在 stop 后把服务
+   *  复活成 starting/running）。stop 后全新 ensure 捕获新代，照常启动。 */
   async ensure(): Promise<BrowserPanelState> {
-    this.syncHost();
-    if (!this.settings.get().browserUse.enabled) {
+    const life = this.lifecycle;
+    const stale = (): boolean => life !== this.lifecycle;
+    await this.syncHost();
+    // stop 已发生：本调用有界结算为当前（off）状态，不碰任何新代资源。
+    if (stale()) return this.getState();
+    if (this.teardownPromise) await this.teardownPromise; // 先清场再建连
+    if (stale()) return this.getState();
+    if (!this.settings.get().browserUse.enabled)
       throw new Error(
         "browser use 未开启（settings.browserUse=false）。请在设置中打开后重试。",
       );
-    }
-    if (this.status === "running" && this.host.running) return this.getState();
-    if (this.status === "starting") {
-      // 等待进行中的启动收敛（host 内部已去重，这里只做状态对齐）。
-      await this.host.ensure().catch(() => undefined);
+    if (this.status === "running" && this.host.running && this.pwBrowser?.isConnected())
       return this.getState();
-    }
+    if (this.ensurePromise && this.ensurePromiseEpoch === this.connEpoch)
+      return this.ensurePromise;
+    const epoch = ++this.connEpoch;
+    const p = this.doEnsure(epoch, life).finally(() => {
+      if (this.ensurePromise === p) {
+        this.ensurePromise = undefined;
+        this.ensurePromiseEpoch = -1;
+      }
+    });
+    this.ensurePromise = p;
+    this.ensurePromiseEpoch = epoch;
+    return p;
+  }
+
+  /** 建连主体：每个 await 后复读令牌，迟到 attempt 不写状态。 */
+  private async doEnsure(
+    epoch: number,
+    life: number,
+  ): Promise<BrowserPanelState> {
+    const host = this.host;
     this.status = "starting";
     this.error = undefined;
     this.pushState();
     try {
-      const port = await this.host.ensure();
-      await this.ensurePw(port);
+      const port = await host.ensure();
+      this.assertCurrent(epoch, host, life);
+      await this.ensurePw(port, epoch, host, life);
+      this.assertCurrent(epoch, host, life);
       await this.mcp.ensure();
+      this.assertCurrent(epoch, host, life);
       this.status = "running";
-      log.info("browser", "service ready", {
-        debugPort: port,
-        httpPort: this.mcp.port,
-      });
+      log.info("browser", "service ready", { debugPort: port, httpPort: this.mcp.port });
     } catch (err) {
-      this.status = "error";
-      this.error = err instanceof Error ? err.message : String(err);
-      log.error("browser", "service start failed", {}, err);
+      if (epoch === this.connEpoch && host === this.host && life === this.lifecycle) {
+        this.status = "error";
+        this.error = err instanceof Error ? err.message : String(err);
+        log.error("browser", "service start failed", {}, err);
+      }
     }
     this.pushState();
     return this.getState();
   }
 
-  /** 受管 Chrome 进程退出（用户手关窗口/崩溃）：CDP 与全部会话桶清场、状态回
-   *  off，面板即时反映；下一次 execute() 经 ensure 自动重拉。stop() 路径已清场
-   *  时早退（幂等）。 */
-  private onChromeGone(): void {
-    if (!this.pwBrowser && this.status !== "running") return;
-    log.warn(
-      "browser",
-      "managed chrome exited; reset to off (auto-relaunch on next call)",
-      {},
-    );
-    this.pwBrowser = undefined;
-    this.clearManagedBuckets();
-    this.acting.clear();
-    if (this.status === "running") this.status = "off";
-    this.error = undefined;
-    this.pushState();
+  /** 令牌复读：代次/生命周期/宿主任一变了即被取代。 */
+  private assertCurrent(
+    epoch: number,
+    host: BrowserHostLike,
+    life: number,
+  ): void {
+    if (epoch === this.connEpoch && host === this.host && life === this.lifecycle)
+      return;
+    const err = new Error("浏览器连接建立已被新一轮生命周期取代");
+    err.name = "AbortError";
+    throw err;
   }
 
-  /** 关停（幂等）：拒掉挂起审批 → 断 CDP → 全部会话桶/锁清场 → 关 HTTP → 树杀 Chrome。 */
+  /** 宿主退出：同步清场 + off；旧代宿主退出忽略（身份）。 */
+  private onChromeGone(sourceHost?: BrowserHostLike): void {
+    if (sourceHost !== undefined && sourceHost !== this.host) return;
+    if (!this.pwBrowser && this.status !== "running") return; // stop 后幂等
+    log.warn("browser", "managed chrome exited; reset to off", {});
+    void this.scheduleTeardown("浏览器已关闭").catch(() => undefined);
+  }
+
+  /** 断连清场单飞：先断引用，同步段落清场 + off，再异步收推流/关连接。 */
+  private scheduleTeardown(reason: string): Promise<void> {
+    if (this.teardownPromise) return this.teardownPromise;
+    this.connEpoch++;
+    this.ensurePromise = undefined;
+    this.ensurePromiseEpoch = -1;
+    const browser = this.pwBrowser;
+    this.pwBrowser = undefined;
+    this.connectedPort = 0;
+    const p = this.teardownMain(reason, browser).finally(() => {
+      if (this.teardownPromise === p) this.teardownPromise = undefined;
+    });
+    this.teardownPromise = p;
+    return p;
+  }
+
+  /** 关连接（3s 上限，失败只记摘要）。 */
+  private async closeQuietly(browser: Browser | undefined, what: string): Promise<void> {
+    if (!browser) return;
+    try {
+      await withTimeout(browser.close(), 3_000, "browser close timed out");
+    } catch (err) {
+      log.warn("browser", "browser close failed", { what }, err);
+    }
+  }
+
+  /** 停推流（每路 2s 上限；调用即摘表）。 */
+  private stopCasts(sids: Iterable<string>): Promise<void> {
+    const stops: Promise<void>[] = [];
+    for (const sid of sids)
+      stops.push(withTimeout(this.stopScreencast(sid), 2_000, "screencast stop timed out").catch(() => undefined));
+    return Promise.all(stops).then(() => undefined);
+  }
+
+  /** 非 app 精确清场（app 走独立连接，绝不误伤）；同步段落即时可见。 */
+  private async teardownMain(reason: string, browser: Browser | undefined): Promise<void> {
+    const sessions = this.nonAppSessions();
+    const stops = this.stopCasts([...sessions].filter((sid) => this.screencasts.has(sid)));
+    for (const sid of sessions) {
+      this.broker.rejectSession(sid); // 断连结算（文案在 execute 侧映射）
+      this.acting.reset(sid);
+      this.sessionGate.abort(sid);
+      this.actionScopes.abort(sid, "disconnected");
+    }
+    for (const [sid, ref] of [...this.pages]) {
+      if (ref.origin === "app") continue;
+      // 在途 execute 可能仍持有该 ref：先标 stale + 清 page/uid/快照/DOM 缓存，
+      // 迟到回调只写孤儿 ref，不会复活已断开的页面状态。
+      this.resetRef(ref, reason);
+      this.pages.delete(sid);
+    }
+    this.ledger.clearWhere((r) => r.origin !== "app", reason);
+    this.ledger.clearDormantBuiltin();
+    if (this.focusSessionId !== undefined && !this.pages.has(this.focusSessionId))
+      this.focusSessionId = undefined;
+    this.status = "off";
+    this.error = undefined;
+    this.pushState();
+    await stops;
+    await this.closeQuietly(browser, "teardown");
+  }
+
+  /** 关停（幂等）：abort/停推流/拒审批/断 CDP/清桶锁/关 HTTP/停宿主 → off。 */
   async stop(): Promise<void> {
+    // 生命周期代次先于任何 await 递增：在途 ensure 的 syncHost/teardown 窗口
+    // 恢复后即知自己已作废，绝不再领取新 epoch。
+    this.lifecycle++;
+    this.connEpoch++;
+    this.ensurePromise = undefined;
+    this.ensurePromiseEpoch = -1;
+    this.sessionGate.abortAll();
+    this.actionScopes.abort();
+    await this.stopCasts([...this.screencasts.keys()]);
     this.broker.rejectAll();
     this.grants.clear();
-    try {
-      await this.pwBrowser?.close();
-    } catch {
-      /* 已断开 */
-    }
+    const browser = this.pwBrowser;
     this.pwBrowser = undefined;
+    this.connectedPort = 0;
+    await this.closeQuietly(browser, "stop");
     // CDP 接管的 app 连接一并断开（connectOverCDP 的 close 只拆 WebSocket
     // 连接，不杀目标应用进程 —— 见 attachCdpApp 注释）；context 'page' 监听随摘。
     for (const [port, appRef] of this.cdpApps) {
@@ -624,13 +693,16 @@ export class BrowserService {
       [...this.pages.values()].map((ref) => this.dropPageCdp(ref)),
     );
     this.pages.clear();
+    this.ledger.clearWhere(() => true, "服务已停止");
+    this.ledger.clearDormantBuiltin();
     this.focusSessionId = undefined;
-    // 在途执行段随浏览器关闭自然失败收尾；链尾自愈清理有恒等守卫，直接清场无残留。
-    this.locks.clear();
+    // 在途执行段随浏览器关闭自然失败收尾；未终态写屏障仍由 SessionGate 保留。
+    this.sessionGate.clearAll();
     await this.mcp.close();
     this.host.stop();
     this.acting.clear();
     this.status = "off";
+    this.error = undefined;
     log.info("browser", "service stopped");
     this.pushState();
   }
@@ -638,12 +710,12 @@ export class BrowserService {
   /**
    * 会话回收（SessionManager 会话关闭时接线调用；幂等）：
    * 拒掉该会话挂起审批 → 清它的「本会话允许」记忆键 → 关闭该会话标签页并清
-   * uid/快照桶 → 等串行锁在途段收尾后清残留。其他会话的页面与授权不受影响。
+   * uid/快照桶 → 清理锁登记（不等待锁尾）。其他会话的页面与授权不受影响。
    */
   async releaseSession(sessionId: string): Promise<void> {
     if (!sessionId) return;
     // 0) 会话关闭先把边缘光账本收口：执行段可能已悬挂，不能等它自然结束。
-    this.turnEnded(sessionId);
+    this.turnEnded(sessionId, "sessionReleased");
     // 0.5) 远程观测流随会话回收（手机侧页面已销毁/会话不可见）。
     await this.stopScreencast(sessionId);
     // 1) 挂起审批按拒绝收尾（卡片不再悬置；对应 execute 走拒绝路径退出）。
@@ -659,13 +731,37 @@ export class BrowserService {
       let page = ref.page;
       if (!page && ref.creating)
         page = await ref.creating.catch(() => undefined);
-      const appOwned = ref.origin === "app";
-      const ours = ref.origin === "browser" && ref.ownsPage;
+      // await 后复读令牌（spec §5.0）：在途 newPage 的收尾可能刚写入
+      // origin='browser'/ownsPage=true —— 在 await 前取值会把该页漏成无人认领页。
+      const refOwns = ref.origin === "browser" && ref.ownsPage;
       ref.offPage?.();
       this.resetRef(ref);
-      if (ours && page && !page.isClosed())
+      if (refOwns && page && !page.isClosed())
         await page.close().catch(() => undefined);
     }
+    // creating 已等待结束：首轮 turnEnded 之后才落地的 agent tab 也必须再清一次。
+    if (isBuiltinHost(this.host)) this.host.closeAgentTabs(sessionId);
+    // 先清桶再捕获其余 owned 页（popup/历史页；await 期间新建的页也已入账）。
+    const owned = this.ledger
+      .liveRecords()
+      .filter(
+        (r) => r.owner === sessionId && r.origin === "browser" && r.ownsPage,
+      );
+    for (const rec of owned) {
+      const page = rec.page as Page;
+      this.ledger.markStale(rec.id, "会话已回收");
+      if (!page.isClosed()) await page.close().catch(() => undefined);
+      this.ledger.release(page);
+    }
+    // 其余记录（用户页/app/builtin 用户 tab）只摘账本，不关页面；builtin agent tab
+    // 已由 turnEnded → closeAgentTabs 回收。
+    for (const rec of this.ledger.liveRecords()) {
+      if (rec.owner !== sessionId) continue;
+      if (rec.origin === "browser")
+        this.ledger.markStale(rec.id, "会话已回收");
+      this.ledger.release(rec.page);
+    }
+    this.ledger.clearDormantBuiltin(sessionId);
     // 3b) 该会话的 CDP 接管连接随会话回收：断开连接但不杀目标应用进程
     //     （context 'page' 监听随摘；桶内全部 app 页句柄随上面 pages.delete 失效）。
     for (const [port, appRef] of this.cdpApps) {
@@ -677,25 +773,65 @@ export class BrowserService {
     // 3c) claude --mcp-config 按会话物化文件随会话一并清理（重复开合不堆积）。
     this.mcp.forgetSession(sessionId);
     if (this.focusSessionId === sessionId) this.focusSessionId = undefined;
-    // 4) 串行锁残留：等在途执行段收尾后清链尾（无在途即无操作）。
-    const tail = this.locks.get(sessionId);
-    if (tail) {
-      await tail;
-      if (this.locks.get(sessionId) === tail) this.locks.delete(sessionId);
-    }
+    // 4) 串行锁：不在这里等待在途执行段；清锁登记不等于取消底层动作，
+    //    未终态页面屏障仍由 SessionGate 持有到 actionSettled。
+    this.sessionGate.clearSession(sessionId);
     log.info("browser", "session released", { sessionId });
     this.pushState();
   }
 
-  private async ensurePw(port: number): Promise<void> {
-    if (this.pwBrowser?.isConnected()) return;
-    this.pwBrowser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`);
-    // 重连后旧标签页全灭：受管会话桶失效（uid 随旧页面一并作废）；app 桶走独立连接不受影响。
-    this.clearManagedBuckets();
+  /** 建/复用 CDP 连接（spec §5.4）：先关旧连接，复读令牌后装监听、最后赋值。 */
+  private async ensurePw(
+    port: number,
+    epoch: number,
+    host: BrowserHostLike,
+    life: number,
+  ): Promise<void> {
+    if (this.pwBrowser?.isConnected() && this.connectedPort === port) return;
+    const old = this.pwBrowser;
+    this.pwBrowser = undefined;
+    this.connectedPort = 0;
+    await this.closeQuietly(old, "reconnect");
+    const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, {
+      timeout: 10_000,
+    });
+    try {
+      this.assertCurrent(epoch, host, life);
+    } catch (err) {
+      await this.closeQuietly(browser, "stale-connect"); // 迟到旧连接：丢弃
+      throw err;
+    }
+    // 监听先于赋值（断开事件不得落在空窗）；身份不符的迟到旧连接忽略。
+    browser?.on("disconnected", () => {
+      if (browser !== this.pwBrowser) return;
+      log.warn("browser", "cdp disconnected; reset to off", {});
+      void this.scheduleTeardown("浏览器连接已断开").catch(() => undefined);
+    });
+    this.pwBrowser = browser;
+    this.connectedPort = port;
+    this.clearManagedBuckets("浏览器连接已换代"); // 旧标签页全灭，app 桶不受影响
   }
 
-  /** 单桶重置：标签页关闭/崩溃/换连接时调用（uid 注册表 + find 底稿 + app 多页一并清）。 */
-  private resetRef(ref: PageRef): void {
+  /** 摘账本活记录：ref 当前持有的页（活动页 + app/builtin 多页）全部标 stale。 */
+  private releaseRefPages(ref: PageRef, reason: string): void {
+    const pages = new Set<Page>();
+    if (ref.page) pages.add(ref.page);
+    for (const p of ref.appPages) pages.add(p);
+    for (const p of pages) {
+      const rec = this.ledger.recordOf(p);
+      if (!rec) continue;
+      this.ledger.markStale(rec.id, reason);
+      this.ledger.release(p);
+    }
+  }
+
+  /** 单桶重置：标签页关闭/崩溃/换连接时调用（uid 注册表 + find 底稿 + app 多页一并清）。
+   *  reason 透传账本 stale 文案（断连/会话回收各自的失效说明）。 */
+  private resetRef(
+    ref: PageRef,
+    reason = "页面已关闭或连接已换代",
+  ): void {
+    this.releaseRefPages(ref, reason);
     ref.offPage?.();
     void this.dropPageCdp(ref);
     ref.page = undefined;
@@ -709,6 +845,8 @@ export class BrowserService {
     ref.ownsPage = false;
     ref.offPage = undefined;
     ref.appLabel = undefined;
+    ref.appConnId = undefined;
+    for (const off of [...(ref.appPageOff?.values() ?? [])]) off();
     ref.appPages.clear();
     ref.builtinPageMeta.clear();
     ref.uidRegistry.clear();
@@ -719,24 +857,13 @@ export class BrowserService {
     ref.sensitiveUids.clear();
   }
 
-  /** 页面级 CDP 会话缓存（单页复用，换页/清桶/断连时 detach）：
-   *  快照的 3 条 CDP 命令、uid 回指、离屏截图都走它，省掉每轮
-   *  newCDPSession + detach 的双向握手。 */
+  /** 页面级 CDP 缓存与 freshness：实现在 pageRuntime.ts 叶子。 */
   private async getPageCdp(ref: PageRef, page: Page): Promise<CDPSession> {
-    if (ref.cdp && ref.cdpForPage === page) return ref.cdp;
-    await this.dropPageCdp(ref);
-    const cdp = await page.context().newCDPSession(page);
-    ref.cdp = cdp;
-    ref.cdpForPage = page;
-    return cdp;
+    return getRuntimePageCdp(this as unknown as PageRuntimeHost, ref, page);
   }
 
-  /** detach 并失效缓存会话（幂等；detach 失败不阻断后续新建）。 */
   private async dropPageCdp(ref: PageRef): Promise<void> {
-    const cdp = ref.cdp;
-    ref.cdp = undefined;
-    ref.cdpForPage = undefined;
-    if (cdp) await cdp.detach().catch(() => undefined);
+    return dropRuntimePageCdp(ref);
   }
 
   /** 取/建会话桶（只建数据结构不开页；page 由 sessionPage 惰性创建）。 */
@@ -753,6 +880,7 @@ export class BrowserService {
         origin: undefined,
         ownsPage: false,
         appLabel: undefined,
+        appConnId: undefined,
         appPages: new Set(),
         builtinPageMeta: new Map(),
         uidRegistry: new UidRegistry(),
@@ -765,19 +893,57 @@ export class BrowserService {
     return ref;
   }
 
-  /** 取该会话的活动标签页：桶内有活页复用，否则认领未被占用的已开页
-   *  （受管模式任意页可认领，如初始空白页；日常模式只认领空白页 —— 绝不抢
-   *  用户正在用的标签，接续现有标签必须走 select_page），都没有则在同一
-   *  BrowserContext newPage；并发首个调用共享同一次创建。
-   *  受管页固定视口兼作截图降分辨率；日常模式尊重用户窗口/页面尺寸。
-   *  app 桶（origin='app'）活动页已关但 close 事件未投递（竞态）时，先落位
-   *  桶内剩余活页 —— 不直接回落受管标签页，保持接管语义。 */
+  /** 挂当前活动页 close/crash 监听（替换旧监听；app/builtin 多页各自挂）。 */
+  private watchPage(sessionId: string, ref: PageRef, page: Page): void {
+    ref.offPage?.();
+    const onGone = () => this.onPageGone(sessionId, ref, page);
+    page.on("close", onGone);
+    page.on("crash", onGone);
+    ref.offPage = () => {
+      page.off?.("close", onGone);
+      page.off?.("crash", onGone);
+    };
+  }
+
+  /** 同步认领首个未被占用的已开页（spec §5.3）：候选扫描 + claim + ref.page 写入
+   *  在同一个同步块内完成，无 await 窗口；两会话同 tick 竞争时后到者看到 owner
+   *  已变，跳过继续找。 */
+  private claimFirstUnclaimed(
+    sessionId: string,
+    ref: PageRef,
+  ): Page | undefined {
+    if (ref.page) this.resetRef(ref); // 已关未发事件：先清旧桶（含 stale 标记）
+    for (const p of this.context().pages()) {
+      if (p.isClosed() || this.sessionGate.isPageBlocked(p)) continue;
+      const rec = this.ledger.recordOf(p);
+      if (rec?.owner && rec.owner !== sessionId) continue;
+      if (this.host.mode === "everyday" && !isBlankPage(p)) continue;
+      if (rec) {
+        if (rec.owner === undefined && !this.ledger.claim(rec.id, sessionId))
+          continue;
+      } else {
+        const r = this.ledger.bind(p, { origin: "browser", ownsPage: false });
+        if (!this.ledger.claim(r.id, sessionId)) continue;
+      }
+      this.watchPage(sessionId, ref, p);
+      ref.page = p;
+      ref.origin = "browser";
+      ref.ownsPage = rec?.ownsPage ?? false;
+      return p;
+    }
+    return undefined;
+  }
+
+  /** 解析会话活动页：先复用/认领，再按宿主建页；并发创建共享 ref.creating。
+   *  everyday 只认领空白页，app 优先落位桶内活页。 */
   private async sessionPage(
     sessionId: string,
     ref: PageRef,
     builtinBackground: BuiltinBackgroundMode = "create",
   ): Promise<Page> {
     if (ref.page && !ref.page.isClosed()) {
+      if (this.sessionGate.isPageBlocked(ref.page))
+        throw new Error("页面上一动作仍在收口，请待其真实终态后重试");
       // 面板在回合中途收起/被遮挡：先前绑定的用户活动 tab 转为 0×0 后页面级 CDP
       // 不可靠；静默转本会话 agent 后台页并把原 URL 带过去，绝不切用户可视 tab。
       if (isBuiltinHost(this.host) && !this.host.agentViewReady(sessionId)) {
@@ -805,34 +971,44 @@ export class BrowserService {
     // 或经 Target.createTarget 报错）。
     if (isBuiltinHost(this.host))
       return this.builtinSessionPage(sessionId, ref, builtinBackground);
+    // 首个 await 前捕获代次；回收后迟到页不得交付或导航。
+    const epoch = this.sessionGate.epochOf(sessionId);
+    const life = this.lifecycle;
     if (!ref.creating) {
+      const claimed = this.claimFirstUnclaimed(sessionId, ref);
+      if (claimed) {
+        if (this.host.mode !== "everyday")
+          await claimed.setViewportSize(BUDGET.viewport).catch(() => undefined);
+        // viewport 是 await：期间会话可能已回收/换代，绝不再把该页交给调用方。
+        if (!this.sessionCurrent(sessionId, ref, epoch))
+          throw this.staleSessionError();
+        return claimed;
+      }
       ref.creating = (async () => {
-        const claimed = new Set<Page>();
-        for (const r of this.pages.values()) {
-          if (r.page) claimed.add(r.page);
-          for (const p of r.appPages) claimed.add(p);
+        const page = await this.context().newPage();
+        // newPage 返回后立即同步认领；他人 owner 不写桶、不返回、不关页。
+        const rec = this.ledger.bind(page, {
+          origin: "browser",
+          ownsPage: true,
+          owner: sessionId,
+        });
+        if (rec.owner !== undefined && rec.owner !== sessionId)
+          throw new Error("页面已被其他会话认领，拒绝绑定");
+        if (rec.owner === undefined && !this.ledger.claim(rec.id, sessionId))
+          throw new Error("页面已被其他会话认领，拒绝绑定");
+        // await 后代次失效：安全丢弃迟到页。
+        if (!this.sessionCurrent(sessionId, ref, epoch)) {
+          await this.discardLatePage(sessionId, page, life !== this.lifecycle);
+          throw this.staleSessionError();
         }
-        const existing = this.context()
-          .pages()
-          .find(
-            (p) =>
-              !p.isClosed() &&
-              !claimed.has(p) &&
-              (this.host.mode !== "everyday" || isBlankPage(p)),
-          );
-        const page = existing ?? (await this.context().newPage());
+        this.bindRefPage(sessionId, ref, page, true);
         if (this.host.mode !== "everyday")
           await page.setViewportSize(BUDGET.viewport).catch(() => undefined);
-        const onGone = () => this.onPageGone(sessionId, ref, page);
-        page.on("close", onGone);
-        page.on("crash", onGone);
-        ref.offPage = () => {
-          page.off?.("close", onGone);
-          page.off?.("crash", onGone);
-        };
-        ref.page = page;
-        ref.origin = "browser";
-        ref.ownsPage = !existing;
+        // viewport 后再次复核代次。
+        if (!this.sessionCurrent(sessionId, ref, epoch)) {
+          await this.discardLatePage(sessionId, page, life !== this.lifecycle);
+          throw this.staleSessionError();
+        }
         return page;
       })().finally(() => {
         ref.creating = undefined;
@@ -841,14 +1017,43 @@ export class BrowserService {
     return ref.creating;
   }
 
-  /**
-   * 内置浏览器模式的会话页解析（静默后台优先）。
-   * - 面板可见：沿用既有语义 —— 操作该会话当前用户活动 tab（用户可实时观看）；
-   * - 面板收起/不可见（含窗口最小化、隐藏）：不请求展开面板、不切换会话、不抢
-   *   焦点，改用该会话 agent 自有后台 tab（零 bounds 保活）承接动作；用户主动
-   *   打开面板时可从标签栏点开后台页观测。
-   * - backgroundMode='reuse'（远程观测等旁路）：只复用已有后台页，不静默建页。
-   */
+  /** 当前桶与会话代次是否仍属于本次执行。 */
+  private sessionCurrent(
+    sessionId: string,
+    ref: PageRef,
+    epoch: number,
+  ): boolean {
+    return (
+      this.pages.get(sessionId) === ref &&
+      this.sessionGate.epochOf(sessionId) === epoch
+    );
+  }
+
+  /** 会话已回收/回合已结束的统一错误（AbortError：execute 侧按中断口径收尾）。 */
+  private staleSessionError(): Error {
+    const err = new Error("会话已回收或回合已结束，动作未执行");
+    err.name = "AbortError";
+    return err;
+  }
+
+  /** 迟到页丢弃：他人页绝不关；stop 强制清，turnEnded 保留当前桶页。 */
+  private async discardLatePage(
+    sessionId: string,
+    page: Page,
+    force = false,
+  ): Promise<void> {
+    const rec = this.ledger.recordOf(page);
+    if (rec && rec.owner !== undefined && rec.owner !== sessionId) return;
+    const ref = this.pages.get(sessionId);
+    // 桶仍在且仍指向该页：新回合可能已经接管，旧守卫不得清桶或关页。
+    if (!force && ref && ref.page === page) return;
+    if (ref && ref.page === page) this.resetRef(ref, "会话已回收");
+    else if (rec) this.ledger.release(page);
+    if (!page.isClosed()) await page.close().catch(() => undefined);
+  }
+
+  /** builtin：可见操作用户活动 tab；不可见改用 agent 后台 tab（零 bounds）。
+   *  reuse 只复用已有页，create 才允许建后台页。 */
   private builtinSessionPage(
     sessionId: string,
     ref: PageRef,
@@ -856,19 +1061,27 @@ export class BrowserService {
     carryUrl?: string,
   ): Promise<Page> {
     if (!ref.creating) {
+      const epoch = this.sessionGate.epochOf(sessionId);
       ref.creating = (async () => {
         const host = this.host;
         if (!isBuiltinHost(host)) throw new Error("宿主非内置浏览器模式");
         const root = this.sessionInfo?.(sessionId)?.root ?? "";
-        if (host.agentViewReady(sessionId))
-          return this.ensureBuiltinVisiblePage(sessionId, ref, root);
-        return this.ensureBuiltinBackgroundPage(
-          sessionId,
-          ref,
-          root,
-          backgroundMode,
-          carryUrl,
-        );
+        const result = host.agentViewReady(sessionId)
+          ? { page: await this.ensureBuiltinVisiblePage(sessionId, ref, root) }
+          : await this.ensureBuiltinBackgroundPage(
+              sessionId,
+              ref,
+              root,
+              backgroundMode,
+              carryUrl,
+            );
+        if (!this.sessionCurrent(sessionId, ref, epoch)) {
+          // 只回收本 attempt 新建的 tab，绝不清掉新回合已经接管的 tab。
+          if (result.createdTabId)
+            await host.agentCloseTab(sessionId, result.createdTabId);
+          throw this.staleSessionError();
+        }
+        return result.page;
       })().finally(() => {
         ref.creating = undefined;
       });
@@ -906,15 +1119,12 @@ export class BrowserService {
     root: string,
     mode: BuiltinBackgroundMode,
     carryUrl?: string,
-  ): Promise<Page> {
+  ): Promise<{ page: Page; createdTabId?: string }> {
     const host = this.host;
     if (!isBuiltinHost(host)) throw new Error("宿主非内置浏览器模式");
-    const agentTabs = host
-      .agentListTabs(sessionId)
-      .filter((t) => t.owner === "agent");
-    const existing =
-      agentTabs.find((t) => t.active) ?? agentTabs[agentTabs.length - 1];
+    const existing = selectBuiltinActionTarget(host, sessionId);
     let page: Page | undefined;
+    let createdTabId: string | undefined;
     let reused = false;
     if (existing) {
       page = await this.syncBuiltinPage(sessionId, ref, existing.targetId);
@@ -925,8 +1135,10 @@ export class BrowserService {
       throw new Error("内置浏览器面板未展开，且该会话没有后台页面可观测");
     }
     if (!page) {
-      const created = await withTimeout(
-        host.agentNewTab(sessionId, root),
+      const created = await agentNewTabWithCleanup(
+        host,
+        sessionId,
+        root,
         BUILTIN_TAB_ENSURE_TIMEOUT_MS,
         "内置浏览器后台标签页创建超时（agentNewTab 未在预算内返回）",
       );
@@ -934,14 +1146,17 @@ export class BrowserService {
         throw new Error(
           "内置浏览器后台标签页创建失败（标签页数量已达上限或页面初始化失败）",
         );
+      createdTabId = created.tabId;
       page = await this.syncBuiltinPage(sessionId, ref, created.targetId);
-      if (!page)
+      if (!page) {
+        await host.agentCloseTab(sessionId, created.tabId);
         throw new Error("内置浏览器后台标签页接入超时（CDP 桥未暴露该目标）");
+      }
     }
     this.applyBuiltinBackgroundViewport(sessionId, ref, page);
     await this.carryBuiltinBackgroundUrl(sessionId, ref, page, carryUrl);
     log.info("browser", "builtin background page ready", { sessionId, reused });
-    return page;
+    return { page, createdTabId };
   }
 
   /** 后台 agent 页判定：内置模式下动作页是 agent tab 且当前不在可视活动位
@@ -993,8 +1208,8 @@ export class BrowserService {
     const current = page.url();
     if (current && current !== "about:blank") return;
     try {
-      await this.gotoResolvingLostLifecycle(page, carryUrl, TOOL_TIMEOUT_MS);
-      await this.settleDomQuiet(page);
+      await gotoResolvingLostLifecycle(page, carryUrl, TOOL_TIMEOUT_MS);
+      await settleDomQuiet(page);
       await this.refreshPageInfo(ref, page);
     } catch {
       log.warn("browser", "builtin background handoff navigation failed", {
@@ -1081,6 +1296,16 @@ export class BrowserService {
     if (this.pages.get(sessionId) !== ref || page.isClosed()) return;
     const meta = target ?? this.builtinMetaForTarget(sessionId, targetId);
     if (!meta) return;
+    const rec = this.ledger.bind(page, {
+      origin: "builtin",
+      ownsPage: meta.owner === "agent",
+      owner: sessionId,
+      // 稳定身份键 = 宿主组代次 + tabId（组重建 epoch 递增 ⇒ 同号 tabId 不复用旧 pageId）。
+      builtin: { epoch: meta.epoch, tabId: meta.tabId },
+    });
+    // 账本已归他人（理论不可达：键含会话级组代次）：绝不把页面挪进本会话桶。
+    if (rec.owner !== undefined && rec.owner !== sessionId) return;
+    if (rec.owner === undefined) this.ledger.claim(rec.id, sessionId);
     if (ref.appPages.has(page)) {
       ref.builtinPageMeta.set(page, { ...meta });
       return;
@@ -1105,6 +1330,7 @@ export class BrowserService {
       ? {
           targetId: t.targetId,
           tabId: t.tabId,
+          epoch: t.epoch,
           owner: t.owner,
           active: t.active,
           url: t.url,
@@ -1204,23 +1430,41 @@ export class BrowserService {
     }
   }
 
-  /** app 页入桶（attach 全量入桶与 context 'page' 事件自动入桶共用）：挂
-   *  close/crash 出桶监听。桶已回收/已非 app 接管（断开/回收竞态）、重复页、
-   *  已关页一律忽略；入桶不挪动活动页指针。 */
-  private adoptAppPage(sessionId: string, ref: PageRef, page: Page): boolean {
+  /** app 页入桶：校验桶/connId/活页，挂 close/crash；不挪活动页。 */
+  private adoptAppPage(
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+    connId: number,
+  ): boolean {
     if (this.pages.get(sessionId) !== ref || ref.origin !== "app") return false;
+    // 连接身份单一真源：同会话换 app 后，旧连接迟到的 page 事件绝不入新桶。
+    if (ref.appConnId !== connId) return false;
     if (page.isClosed() || ref.appPages.has(page)) return false;
+    const rec = this.ledger.bind(page, {
+      origin: "app",
+      ownsPage: false,
+      owner: sessionId,
+    });
+    if (rec.owner !== undefined && rec.owner !== sessionId) return false;
+    if (rec.owner === undefined) this.ledger.claim(rec.id, sessionId);
     ref.appPages.add(page);
-    page.on("close", () => this.onPageGone(sessionId, ref, page));
-    page.on("crash", () => this.onPageGone(sessionId, ref, page));
+    const off = (): void => {
+      page.off("close", gone);
+      page.off("crash", gone);
+      ref.appPageOff?.delete(page);
+    };
+    const gone = (): void => {
+      off();
+      this.onPageGone(sessionId, ref, page);
+    };
+    (ref.appPageOff ??= new Map()).set(page, off);
+    page.on("close", gone);
+    page.on("crash", gone);
     return true;
   }
 
-  /** app 桶活动页落位：清出已关页，活动页缺失/已关时指针落到桶内剩余活页。
-   *  换页即清 uid 注册表与快照底稿 —— uid 回指（clickByUid/fillByUid）走当前
-   *  活动页的 CDP 会话 resolveNode，只有对活动页产生快照时分配的 uid 才有效；
-   *  多页并存时各页 backendNodeId 空间独立，换页不清表会跨页误解析。
-   *  返回落位后的活动页；桶空返回 undefined（调用侧整桶重置/惰性回落）。 */
+  /** app 活动页落位：清已关页并换页清 UID/快照；桶空返回 undefined。 */
   private repointAppPage(sessionId: string, ref: PageRef): Page | undefined {
     for (const p of [...ref.appPages]) {
       if (!p.isClosed()) continue;
@@ -1259,6 +1503,17 @@ export class BrowserService {
    *  该页清出桶，活动页被关时落位剩余页，桶空才整桶重置（语义同单页：下次
    *  调用回落受管标签页）。焦点桶变动时推送面板。 */
   private onPageGone(sessionId: string, ref: PageRef, page: Page): void {
+    const rec = this.ledger.recordOf(page);
+    if (rec) {
+      if (rec.origin === "builtin") {
+        // 跨进程导航会销毁旧 Page 但 tab 仍在：只 release（id 休眠），tab 真消失
+        // 时由 resolvePage/list 的 host 探测 markStale。
+        this.ledger.release(page);
+      } else {
+        this.ledger.markStale(rec.id, "页面已关闭");
+        this.ledger.release(page);
+      }
+    }
     if (ref.origin === "app" || ref.origin === "builtin") {
       const wasActive = ref.page === page;
       if (!ref.appPages.delete(page)) return; // 不在桶内：桶已回收/竞态已清，旧事件忽略
@@ -1288,25 +1543,6 @@ export class BrowserService {
       this.pushState();
   }
 
-  /**
-   * 会话串行锁（promise 链）：同会话执行段整串排队，跨会话各有链条并发放行。
-   * 只包执行段 —— 审批等待在锁外（A 等审批时 B 的同会话调用不被饿死）。
-   * 链尾吞错保链条不断、自愈清理（无排队的会话不留残留条目）。
-   */
-  private withLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.locks.get(sessionId) ?? Promise.resolve();
-    const run = prev.then(fn);
-    const tail = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    this.locks.set(sessionId, tail);
-    void tail.then(() => {
-      if (this.locks.get(sessionId) === tail) this.locks.delete(sessionId);
-    });
-    return run;
-  }
-
   private context(): BrowserContext {
     if (!this.pwBrowser) throw new Error("CDP 未连接");
     const ctx = this.pwBrowser.contexts()[0];
@@ -1316,20 +1552,8 @@ export class BrowserService {
 
   // ------------------------------------------------------------ CDP 应用接管（computer launch cdp:true 委托）
 
-  /**
-   * computer use launch cdp:true 的 CDP 接管委托（index.ts 装配区接线）：
-   * connectOverCDP 连到目标 Electron 应用的调试端口，把 default context 的
-   * 全部 page 注册进请求会话的页面桶（origin='app'：首个 page 保持「主 page」
-   * 活动页语义，其余窗口同桶；应用后续新开窗口/popup 经 context 'page' 事件
-   * 自动入桶）——此后该会话的 browser 工具
-   * （snapshot/find/click/fill/evaluate_script/take_screenshot 等）
-   * 直接作用于应用窗口，复用现有按页分发逻辑。
-   *
-   * 信任边界：本方法不校验调用者 —— port 只来自用户会话里显式的 launch
-   * cdp:true 动作（ComputerService 选空闲端口并给目标进程追加
-   * --remote-debugging-port 启动），且只连 127.0.0.1 loopback，不接受任意地址。
-   * 幂等：同端口已接管且连接健在时直接 ok（不重复建连、不动页面桶）。
-   */
+  /** CDP 应用接管：仅连 127.0.0.1，default context 全页入 app 桶；后续 popup 自动入桶。
+   *  同端口连接健在时幂等；关闭只拆 WebSocket，不杀目标应用。 */
   async attachCdpApp(req: AttachCdpRequest): Promise<AttachCdpResult> {
     if (!req.sessionId) return { ok: false, error: "缺少 sessionId" };
     if (!this.settings.get().browserUse.enabled) {
@@ -1339,25 +1563,65 @@ export class BrowserService {
           "browser use 未开启（settings.browserUse=false）：CDP 接管依赖 browser 工具集，请在设置中打开后重试",
       };
     }
+    // 首个 await 前捕获服务生命周期 + 会话代次：stop/releaseSession 在连接/等窗口
+    // 窗口内发生时，迟到的 attach 绝不能再建桶/注册连接/返回 ok。
+    const life = this.lifecycle;
+    const sessionEpoch = this.sessionGate.epochOf(req.sessionId);
     const existing = this.cdpApps.get(req.port);
-    if (existing && existing.browser.isConnected()) return { ok: true };
+    if (existing && existing.browser.isConnected()) {
+      if (existing.sessionId !== req.sessionId)
+        return { ok: false, error: "该 CDP 端口已由其他会话接管" };
+      return { ok: true };
+    }
     if (existing) {
       existing.offPage(); // 断线残留：旧 context 'page' 监听随摘，重接走下面全新建立
       this.cdpApps.delete(req.port);
     }
-    // 同端口并发 attach 共享同一次连接建立（computer 侧重试/重复触发去重）。
+    // 同端口 + 同生命周期的并发 attach 共享同一次连接建立（computer 侧重试/重复
+    // 触发去重）；跨生命周期的在途 attempt 绝不复用（stop 后必须重新建连）。
     const inflight = this.attachingCdp.get(req.port);
-    if (inflight) return inflight;
-    const task = this.doAttachCdpApp(req).finally(() =>
-      this.attachingCdp.delete(req.port),
-    );
-    this.attachingCdp.set(req.port, task);
+    if (inflight && inflight.life === life) {
+      if (inflight.sessionId !== req.sessionId)
+        return { ok: false, error: "该 CDP 端口正在由其他会话接管" };
+      return inflight.task;
+    }
+    const task: Promise<AttachCdpResult> = this.doAttachCdpApp(
+      req,
+      life,
+      sessionEpoch,
+    ).finally(() => {
+      const cur = this.attachingCdp.get(req.port);
+      if (cur?.task === task) this.attachingCdp.delete(req.port);
+    });
+    this.attachingCdp.set(req.port, { life, sessionId: req.sessionId, task });
     return task;
   }
 
   private async doAttachCdpApp(
     req: AttachCdpRequest,
+    life: number,
+    sessionEpoch: number,
   ): Promise<AttachCdpResult> {
+    /** 当前 attach 是否仍有效；取消时只关闭本 attempt 的连接。 */
+    const current = (): boolean =>
+      life === this.lifecycle &&
+      this.sessionGate.epochOf(req.sessionId) === sessionEpoch;
+    const cancelled = async (
+      appBrowser: Browser | undefined,
+      stage: string,
+    ): Promise<AttachCdpResult> => {
+      await this.closeQuietly(appBrowser, "stale-attach");
+      log.info("browser", "cdp app attach cancelled by lifecycle", {
+        port: req.port,
+        label: req.label,
+        sessionId: req.sessionId,
+        stage,
+      });
+      return {
+        ok: false,
+        error: "CDP 接管已取消（会话已回收或服务已停止）",
+      };
+    };
     let appBrowser: Browser;
     try {
       appBrowser = await chromium.connectOverCDP(
@@ -1376,14 +1640,22 @@ export class BrowserService {
         error: `CDP 连接失败（127.0.0.1:${req.port}）：${err instanceof Error ? err.message : String(err)}`,
       };
     }
-    // default context 的全部 page 都纳入接管：首个 page 保持「主 page」（活动页）
-    // 语义，多窗口应用的其余 page 同桶同 origin='app'；窗口未就绪（应用仍在
-    // 加载）时轮询重试，上限 ~5s。
+    // 断线监听必须在任何等待之前安装：等待期间退出不得再提交死连接。
+    let disconnected = false;
+    appBrowser.on("disconnected", () => {
+      disconnected = true;
+      this.onCdpAppGone(req.port, appBrowser);
+    });
+    const connected = (): boolean =>
+      current() && !disconnected && appBrowser.isConnected();
+    if (!connected()) return cancelled(appBrowser, "connect");
+    // default context 全页入桶；窗口未就绪时轮询，等待中持续复核生命周期。
     const deadline = Date.now() + this.appAttachWaitMs;
     let ctx = appBrowser.contexts()[0];
     let bucketPages = ctx?.pages().filter((p) => !p.isClosed()) ?? [];
     while (!bucketPages.length && Date.now() < deadline) {
       await sleep(APP_ATTACH_POLL_MS);
+      if (!connected()) return cancelled(appBrowser, "wait-pages");
       ctx = appBrowser.contexts()[0];
       bucketPages = ctx?.pages().filter((p) => !p.isClosed()) ?? [];
     }
@@ -1398,22 +1670,50 @@ export class BrowserService {
       return { ok: false, error: "未找到可接管页面" };
     }
 
-    const ref = this.refFor(req.sessionId);
     // 与在途的受管标签页创建串行化，避免桶内页面被晚到的 newPage 覆写。
-    if (ref.creating) await ref.creating.catch(() => undefined);
-    await this.dropPageCdp(ref);
+    const pendingRef = this.pages.get(req.sessionId);
+    if (pendingRef?.creating)
+      await pendingRef.creating.catch(() => undefined);
+    if (!connected()) return cancelled(appBrowser, "wait-creating");
     const main = bucketPages[0]!;
-    ref.page = main;
+    const title = (await main.title().catch(() => "")) || req.label;
+    if (!connected()) return cancelled(appBrowser, "title");
+
+    // 换 app：先摘并关闭同会话旧连接；旧事件按 connId 隔离。
+    const replaced: CdpAppRef[] = [];
+    for (const [port, appRef] of [...this.cdpApps]) {
+      if (appRef.sessionId !== req.sessionId) continue;
+      this.cdpApps.delete(port);
+      appRef.offPage();
+      replaced.push(appRef);
+    }
+    for (const old of replaced) await old.browser.close().catch(() => undefined);
+    if (!connected()) return cancelled(appBrowser, "replace-old");
+    // 提交前最后读取一次活页：等待期间的新窗口一并入桶，已关闭的主页不再提交。
+    bucketPages = ctx.pages().filter((p) => !p.isClosed());
+    if (!connected()) return cancelled(appBrowser, "commit");
+    if (!bucketPages.length) {
+      await appBrowser.close().catch(() => undefined);
+      return { ok: false, error: "未找到可接管页面" };
+    }
+    const committedMain = bucketPages[0]!;
+
+    const connId = ++this.cdpConnSeq;
+    const ref = this.refFor(req.sessionId);
+    // 接管前清旧桶与缓存；应用/用户窗口一律不关。
+    this.resetRef(ref);
+    ref.page = committedMain;
     ref.origin = "app";
     ref.appLabel = req.label;
-    ref.pageUrl = main.url();
-    ref.pageTitle = (await main.title().catch(() => "")) || req.label;
+    ref.appConnId = connId;
+    ref.pageUrl = committedMain.url();
+    ref.pageTitle = committedMain === main ? title : committedMain.url();
     // 注意：不 setViewportSize —— 应用窗口尺寸归用户/应用自己管。
-    for (const p of bucketPages) this.adoptAppPage(req.sessionId, ref, p);
-    // 应用后续新开窗口/popup 自动入桶（同 origin='app'，同会话，不抢活动页）；
-    // 断开/回收时经 CdpAppRef.offPage 摘除，防监听泄漏。
+    for (const p of bucketPages)
+      this.adoptAppPage(req.sessionId, ref, p, connId);
+    // 后续 popup 自动入桶；断开/回收时经 offPage 摘监听。
     const onCtxPage = (p: Page) => {
-      if (this.adoptAppPage(req.sessionId, ref, p)) {
+      if (this.adoptAppPage(req.sessionId, ref, p, connId)) {
         log.info("browser", "cdp app new page adopted", {
           port: req.port,
           label: req.label,
@@ -1422,13 +1722,14 @@ export class BrowserService {
       }
     };
     ctx.on("page", onCtxPage);
-    appBrowser.on("disconnected", () => this.onCdpAppGone(req.port));
+    // 断线监听已在首个等待前安装；这里只登记当前连接，不重复挂监听。
     this.cdpApps.set(req.port, {
       browser: appBrowser,
       sessionId: req.sessionId,
       port: req.port,
       label: req.label,
       pid: req.pid,
+      connId,
       offPage: () => ctx.off("page", onCtxPage),
     });
     this.focusSessionId = req.sessionId;
@@ -1443,15 +1744,40 @@ export class BrowserService {
     return { ok: true };
   }
 
-  /** CDP 接管连接断开（目标应用退出/调试端口被关）：摘 context 'page' 监听、
-   *  清连接与归属会话的 app 桶（桶内全部 app 页）、面板推送。清场模式比照
-   *  onChromeGone，但只及该连接归属的会话桶 —— 受管 Chrome 与其他会话不受
-   *  影响。releaseSession/stop 已清场时早退（幂等）。 */
-  private onCdpAppGone(port: number): void {
+  /** app 断连：只清当前连接的桶与监听；旧代/换代事件不误伤新连接。 */
+  private onCdpAppGone(port: number, browser: Browser): void {
     const appRef = this.cdpApps.get(port);
     if (!appRef) return;
+    // 身份校验：端口会复用，只认「当前登记的那条连接」发来的断开事件。
+    if (appRef.browser !== browser) return;
+    // 同会话已换 app（异端口新连接）：旧连接迟到断开只清理它自己 —— 绝不 abort
+    // 新会话执行段、绝不清新桶/新账本（连接身份单一真源 = PageRef.appConnId）。
+    const sessionRef = this.pages.get(appRef.sessionId);
+    if (
+      sessionRef &&
+      sessionRef.origin === "app" &&
+      sessionRef.appConnId !== appRef.connId
+    )
+      return;
+    // 新 attach 尚未提交时旧连接断开：只摘旧连接，不把新 attempt 的 epoch 也打断。
+    const replacing = [...this.attachingCdp.values()].some(
+      (attempt) => attempt.sessionId === appRef.sessionId,
+    );
+    if (replacing && sessionRef?.appConnId === appRef.connId) {
+      this.cdpApps.delete(port);
+      appRef.offPage();
+      return;
+    }
     this.cdpApps.delete(port);
     appRef.offPage();
+    this.broker.rejectSession(appRef.sessionId); // 只该会话收口
+    this.sessionGate.abort(appRef.sessionId);
+    this.actionScopes.abort(appRef.sessionId, "disconnected");
+    this.acting.reset(appRef.sessionId);
+    this.ledger.clearWhere(
+      (r) => r.origin === "app" && r.owner === appRef.sessionId,
+      "桌面应用连接已断开",
+    );
     const ref = this.pages.get(appRef.sessionId);
     if (ref && ref.origin === "app") this.resetRef(ref);
     log.warn("browser", "cdp app disconnected", {
@@ -1462,22 +1788,39 @@ export class BrowserService {
     this.pushState();
   }
 
-  /** 受管 Chrome 断连/重连时的桶清场：只清受管页面桶 —— CDP 接管的 app 页面
-   *  走独立连接，不受受管 Chrome 生命周期影响；焦点桶被清时焦点让位。 */
-  private clearManagedBuckets(): void {
-    const drops: Promise<void>[] = [];
+  /** 桶清场：只清非 app（app 走独立连接）；焦点桶被清时焦点让位。
+   *  删桶前对每个非 app ref 调 resetRef：在途 execute 持有的孤儿 ref 不得保留
+   *  页面/uid/快照/DOM 缓存（迟到回调只写孤儿 ref）。 */
+  private clearManagedBuckets(reason = "浏览器连接已断开或已换代"): void {
     for (const [sid, ref] of this.pages) {
       if (ref.origin === "app") continue;
-      drops.push(this.dropPageCdp(ref));
+      this.resetRef(ref, reason);
       this.pages.delete(sid);
     }
-    void Promise.all(drops);
+    this.ledger.clearWhere((r) => r.origin !== "app", reason);
+    this.ledger.clearDormantBuiltin();
     if (
       this.focusSessionId !== undefined &&
       !this.pages.has(this.focusSessionId)
     )
       this.focusSessionId = undefined;
   }
+
+  /** 非 app 会话集合：页面桶/执行/锁/推流/作用域并集去 app（审批等待在建页之前）。 */
+  private nonAppSessions(): Set<string> {
+    const app = new Set<string>();
+    for (const [sid, ref] of this.pages) if (ref.origin === "app") app.add(sid);
+    for (const appRef of this.cdpApps.values()) app.add(appRef.sessionId);
+    const all = [
+      ...this.pages.keys(),
+      ...this.acting.activeByKey.keys(),
+      ...this.locks.keys(),
+      ...this.screencasts.keys(),
+      ...this.actionScopes.sessions(),
+    ];
+    return new Set(all.filter((sid) => !app.has(sid)));
+  }
+
 
   // ------------------------------------------------------------ MCP 注册面
 
@@ -1586,8 +1929,36 @@ export class BrowserService {
     const argError = validateArgs(def, args);
     if (argError) return textResult(argError, true);
 
+    // P0-5 上传准入（spec §5.8）：先判后执行 —— 被拒路径不拉起 Chrome、不进审批，
+    // 但仍进动作历史（ok:false）；realPath 是执行段唯一身份（判定与执行同源）。
+    let uploadRealPath: string | undefined;
+    if (def.name === "upload_file") {
+      const verdict = admitUploadPath(String(args.path), {
+        roots: this.uploadRoots(sessionId),
+        guardRules: this.settings.get().fsGuard,
+      });
+      if (!verdict.ok) {
+        log.warn("browser", "upload path denied", { sessionId, reason: verdict.reason, pathChars: String(args.path).length });
+        this.recordAction(def, `上传被拒绝（${verdict.reason}）`, 0, false, undefined, sessionId);
+        return textResult(uploadDeniedText(verdict.reason), true);
+      }
+      uploadRealPath = verdict.realPath;
+    }
+
     const startedAt = Date.now();
     const summary = summarizeArgs(name, args);
+    const sessionEpoch = this.sessionGate.epochOf(sessionId);
+    const abortCtl = new AbortController();
+    this.sessionGate.trackAbort(sessionId, abortCtl);
+    const execution = this.sessionGate.beginPhase(
+      sessionId,
+      def.tier === "write" ||
+        def.tier === "navigate" ||
+        def.name === "select_page",
+    );
+    const assertWriteAllowed = (): void => {
+      this.sessionGate.assertWriteAllowed(sessionId);
+    };
     let ok = false;
     let error: string | undefined;
     let actingGeneration: number | undefined;
@@ -1601,12 +1972,15 @@ export class BrowserService {
         return textResult(error, true);
       }
       actingGeneration = this.beginActing(sessionId);
+      /** 本次动作是否已按敏感目标逐次审批（执行段 fail-closed 复核用）。 */
+      let sensitiveApproved = false;
 
       const sessInfo = this.sessionInfo?.(sessionId);
       const autoMode = isAutoApproveMode(
         sessInfo?.permissionMode,
         sessInfo?.planMode,
       );
+      let retryTarget: { page: Page; url: string } | undefined;
       const gate = decideGate(
         def,
         args,
@@ -1639,10 +2013,11 @@ export class BrowserService {
         // 数据采集白名单例外：命中站点的深读档（values/includeBody）视作用户
         // 预授权，优先于逐次审批底线（settings 页文案与工具描述同口径）。
         const networkBody = def.name === "get_network" && args.includeBody === true;
+        const sensitive = await this.probeActionSensitive(sessionId, def, args);
         if (
           (devtoolsBypass ||
             (!forcedApproval && ((autoMode && !networkBody) || remembered))) &&
-          !(await this.probeActionSensitive(sessionId, def, args))
+          !sensitive
         ) {
           if (autoMode || devtoolsBypass) {
             log.info("browser", "免审批直通：跳过审批直接执行", {
@@ -1659,18 +2034,26 @@ export class BrowserService {
             });
           }
         } else {
+          if (sensitive && (def.name === "fill" || def.name === "fill_form")) {
+            retryTarget = await this.resolveProbePage(sessionId).then((page) =>
+              page ? { page, url: page.url() } : undefined,
+            );
+          }
           const approved = await this.requestApproval(
             sessionId,
             def,
             args,
-            summary,
             gate.reason,
             memKey,
           );
           if (!approved) {
-            error = "用户拒绝或审批超时";
-            return textResult(`动作被拒绝：${summary}`, true);
+            const denied = this.deniedByApproval(summary);
+            error = denied.error;
+            return denied.result;
           }
+          // 只有「审批时已识别为敏感目标」才算敏感审批：审批后执行段复核到
+          // 敏感字段时不得复用普通写审批放行。
+          sensitiveApproved = sensitive;
         }
       } else if (
         def.tier === "write" &&
@@ -1678,46 +2061,145 @@ export class BrowserService {
       ) {
         // decideGate 已按 auto/yolo 放行 write；但 password/支付目标仍要拉回审批。
         if (await this.probeActionSensitive(sessionId, def, args)) {
+          retryTarget = await this.resolveProbePage(sessionId).then((page) =>
+            page ? { page, url: page.url() } : undefined,
+          );
           const approved = await this.requestApproval(
             sessionId,
             def,
             args,
-            summary,
             "敏感字段（password/支付）必须逐次审批",
             grantKey(sessionId, def, args),
           );
           if (!approved) {
-            error = "用户拒绝或审批超时";
-            return textResult(`动作被拒绝：${summary}`, true);
+            const denied = this.deniedByApproval(summary);
+            error = denied.error;
+            return denied.result;
           }
+          sensitiveApproved = true;
         }
       } // 执行段持会话串行锁：同会话整串排队、跨会话并发；审批等待在锁外。
-      const result = await this.withLock(sessionId, async () => {
-        if (sessionId) this.focusSessionId = sessionId;
-        return this.run(sessionId, def, args);
-      });
-      ok = !result.isError;
-      if (!ok)
-        error =
-          result.content[0]?.type === "text"
-            ? result.content[0].text
-            : "执行失败";
-      return result;
-    } catch (err) {
-      error = err instanceof Error ? err.message : String(err);
-      // 断连分级：浏览器进程没了（用户手关 Chrome 等）→ 全部会话桶失效；
-      // 单标签页关闭/崩溃 → 只清该会话桶，下次调用惰性重建。
-      if (/closed|disconnected|crash/i.test(error)) {
-        if (!this.pwBrowser?.isConnected()) {
-          this.pwBrowser = undefined;
-          this.clearManagedBuckets();
-        } else {
-          const ref = this.pages.get(sessionId);
-          if (ref) this.resetRef(ref);
+      let sensitiveRetried = false;
+      const retryPageCurrent = (page: Page): boolean => {
+        const expectedUrl = retryTarget?.url ?? Reflect.get(page, Symbol.for("cs_probe_url"));
+        return (
+          !abortCtl.signal.aborted &&
+          this.sessionGate.epochOf(sessionId) === sessionEpoch &&
+          !page.isClosed() &&
+          this.pages.get(sessionId)?.page === page &&
+          expectedUrl !== undefined &&
+          page.url() === expectedUrl
+        );
+      };
+      while (true) {
+        assertWriteAllowed();
+        try {
+          const result = await this.sessionGate.withLock(sessionId, async () => {
+            if (
+              abortCtl.signal.aborted ||
+              this.sessionGate.epochOf(sessionId) !== sessionEpoch
+            )
+              return textResult("会话已回收或回合已结束，动作未执行", true);
+            if (retryTarget && !retryPageCurrent(retryTarget.page))
+              return textResult("敏感审批后页面已变化，未执行写入；请重新核对后再试", true);
+            assertWriteAllowed();
+            if (sessionId) this.focusSessionId = sessionId;
+            return this.run(
+              sessionId,
+              def,
+              args,
+              uploadRealPath,
+              sensitiveApproved,
+              sessionEpoch,
+              abortCtl.signal,
+              execution,
+              retryTarget?.page,
+            );
+          }, abortCtl.signal, execution);
+          const actionOutcome = execution.outcome;
+
+          if (!result.isError && actionOutcome?.pageClosed) {
+            error = "动作结果未知：页面已关闭/崩溃，请重新核对页面状态后再试";
+            return textResult(error, true);
+          }
+          ok = !result.isError;
+          if (!ok)
+            error =
+              result.content[0]?.type === "text"
+                ? result.content[0].text
+                : "执行失败";
+          return result;
+        } catch (err) {
+          if (
+            !(err instanceof SensitiveWriteApprovalRequired) ||
+            sensitiveApproved ||
+            sensitiveRetried
+          )
+            throw err;
+          sensitiveRetried = true;
+          if (
+            abortCtl.signal.aborted ||
+            this.sessionGate.epochOf(sessionId) !== sessionEpoch
+          ) {
+            error = "会话已回收或回合已结束，动作未执行";
+            return textResult(error, true);
+          }
+          if (!retryPageCurrent(err.page)) {
+            error = "敏感审批前页面已变化，未执行写入；请重新核对后再试";
+            return textResult(error, true);
+          }
+          // run 已抛出内部信号并退出锁；等待用户期间其他动作可以正常执行。
+          const approved = await this.requestApproval(
+            sessionId,
+            def,
+            args,
+            "敏感字段（password/支付）必须逐次审批",
+            grantKey(sessionId, def, args),
+          );
+          if (!approved) {
+            const denied = this.deniedByApproval(summary);
+            error = denied.error;
+            return denied.result;
+          }
+          if (!retryPageCurrent(err.page)) {
+            error = abortCtl.signal.aborted ||
+              this.sessionGate.epochOf(sessionId) !== sessionEpoch
+              ? "会话已回收或回合已结束，动作未执行"
+              : "敏感审批后页面已变化，未执行写入；请重新核对后再试";
+            return textResult(error, true);
+          }
+          sensitiveApproved = true;
+          retryTarget = { page: err.page, url: err.page.url() };
         }
       }
-      return textResult(`执行失败：${error}`, true);
+    } catch (err) {
+      const rawError = err instanceof Error ? err.message : String(err);
+      // 失败出口也收敛已观察事件（spec §5.1）：upload 脱敏 / builtin 页面重建成功 /
+      // 其余失败附导航·dialog·页面关闭（判据与文案在 actionScope 叶子，热文件零增长）。
+      // 只有 setInputFiles 执行段抛出的错误才走 upload 脱敏：ensure/审批/快照失败
+      // 若被改写成「文件不可读」会误导用户，且原始错误不落日志。
+      const uploadExecFailed =
+        def.name === "upload_file" &&
+        err !== null &&
+        typeof err === "object" &&
+        this.uploadExecErrors.has(err);
+      const receipt = actionFailureReceipt({
+        err,
+        failed: this.failedScopes,
+        error: rawError,
+        uploadPathChars: uploadExecFailed
+          ? String(args.path).length
+          : undefined,
+        suffix: (scope) => actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p)),
+        builtinHost: isBuiltinHost(this.host),
+      });
+      error = receipt.error;
+      if (receipt.ok) ok = true;
+      return textResult(receipt.text, receipt.isError);
     } finally {
+      this.sessionGate.finishPhase(execution);
+      this.sessionGate.untrackAbort(sessionId, abortCtl);
+
       if (actingGeneration !== undefined)
         this.endActing(sessionId, actingGeneration);
       this.recordAction(
@@ -1731,35 +2213,60 @@ export class BrowserService {
     }
   }
 
+  /** 上传授权集（spec §5.8）：会话工作区根 + 应用下载目录（应用自建自写，常量
+   *  授权，无需 UI；空串/不存在由准入侧跳过，绝不回落 cwd）。 */
+  private uploadRoots(sessionId: string): string[] {
+    return [this.sessionInfo?.(sessionId)?.root ?? "", join(app.getPath("downloads"), "CyberSlots")];
+  }
+
   /** playwright 执行体 —— 每个分支只做动作 + 返回预算内回执，页面正文仅经
-   *  snapshot（压缩可访问性树）有限下发。页面/uid/快照全走该会话的桶。 */
+   *  snapshot（压缩可访问性树）有限下发。页面/uid/快照全走该会话的桶。
+   *  uploadRealPath = 准入判定的真实路径（禁止在执行段再 realpath）。 */
   private async run(
     sessionId: string,
     def: BrowserToolDef,
     args: Record<string, unknown>,
+    uploadRealPath?: string,
+    sensitiveApproved = false,
+    sessionEpoch?: number,
+    signal?: AbortSignal,
+    execution: ExecutionContext = { write: true },
+    expectedPage?: Page,
   ): Promise<ToolResult> {
-    // select_page 是「换活动页」而非「在活动页上动作」：在取页前分流，
-    // 避免先 sessionPage 创建/认领一个页面再立刻换掉。
-    if (def.name === "select_page") return this.runSelectPage(sessionId, args);
-    if (isBuiltinHost(this.host) && this.settings.get().browserUse.agentTabs) {
-      if (def.name === "new_page")
-        return this.runBuiltinNewPage(
-          sessionId,
-          this.refFor(sessionId),
-          args,
-          TOOL_TIMEOUT_MS,
-        );
-      if (def.name === "close_page")
-        return this.runBuiltinClosePage(
-          sessionId,
-          this.refFor(sessionId),
-          args,
-        );
-      if (def.name === "list_pages")
-        return this.runBuiltinListPages(sessionId, this.refFor(sessionId));
-    }
+    execution.actionScope = undefined;
+    execution.actionSettled = false;
+    execution.outcome = undefined;
+    const stale = (): boolean =>
+      signal?.aborted === true ||
+      (sessionEpoch !== undefined && this.sessionGate.epochOf(sessionId) !== sessionEpoch);
+    if (stale()) return textResult("会话已回收或回合已结束，动作未执行", true);
+    this.sessionGate.assertWriteAllowed(sessionId);
+    // 页面身份类工具在取页前分流：list 不建页；select/close/new 按 pageId 解析。
+    // 执行守卫把「会话代次 + 桶身份 + abort」带进叶子：每个 await 后与副作用前
+    // 复核，releaseSession/stop 后迟到页绝不入账/导航。
+    const guard = this.pageGuard(sessionId, sessionEpoch, signal, execution);
+    if (def.name === "list_pages") return this.runListPages(sessionId);
+    if (def.name === "select_page")
+      return this.runSelectPage(sessionId, args, guard);
+    if (def.name === "close_page")
+      return this.runClosePage(sessionId, args, guard);
+    if (def.name === "new_page")
+      return this.runNewPageScoped(sessionId, args, execution, guard);
     const ref = this.refFor(sessionId);
     const page = await this.sessionPage(sessionId, ref);
+    // 取页可能等待 newPage/桥绑定：await 后复读会话代次，已回收则绝不执行动作。
+    if (stale()) return textResult("会话已回收或回合已结束，动作未执行", true);
+    if (
+      expectedPage &&
+      (page !== expectedPage ||
+        expectedPage.isClosed() ||
+        this.pages.get(sessionId)?.page !== expectedPage)
+    )
+      return textResult("敏感审批后页面已变化，未执行写入；请重新核对后再试", true);
+    // 手机端画面观测：仅当该会话正在推流时在 cast 页画空间标注；
+    // cast 内部有 150ms cap + 全吞异常，绝不改变动作回执。fill 的注入被叶子
+    // 阶段门挡下（敏感检查在 fill case 内），审批通过后由 W3 以 committed 画一次。
+    await this.screencasts.get(sessionId)?.annotate(page, def.name, args);
     const timeout = TOOL_TIMEOUT_MS;
     switch (def.name) {
       case "navigate_page": {
@@ -1769,13 +2276,29 @@ export class BrowserService {
             "仅允许 http(s) 导航（file:/javascript: 等被禁止）",
             true,
           );
-        await this.gotoResolvingLostLifecycle(page, url, timeout);
+        const scope = this.beginActionScope(
+          sessionId,
+          ref,
+          page,
+          "navigate",
+          false,
+          false,
+        );
+        await this.scoped(
+          sessionId,
+          ref,
+          scope,
+          execution,
+          () => gotoResolvingLostLifecycle(page, url, timeout),
+          { skipWait: () => true },
+        );
         // load 等待后补一次有上限 DOM 静默：消除「导航完立刻 snapshot 拿到中间态」。
-        await this.settleDomQuiet(page);
+        await settleDomQuiet(page);
         await this.refreshPageInfo(ref, page);
         return textResult(
-          truncate(
+          actionConfirmationText(
             `已导航到 ${page.url()}（${ref.pageTitle ?? ""}）`,
+            actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p), { skipNav: true }),
             BUDGET.confirmMaxChars,
           ),
         );
@@ -1809,7 +2332,7 @@ export class BrowserService {
           if (!text) return textResult("extract_content：目标区域没有可见文本");
           // 大载荷落盘：远超预算时完整内容写文件，结果只回头部摘录+路径；
           // 写文件失败回落既有截断兜底。
-          const spilled = this.spillPayloadResult(
+          const spilled = this.payloadSpill.spillPayloadResult(
             sessionId,
             "extract_content",
             text,
@@ -1851,30 +2374,37 @@ export class BrowserService {
         const selector = String(args.selector ?? "");
         if (uid === undefined && !selector)
           return textResult("click 需要 uid 或 selector 参数", true);
-        const tabsBefore =
-          ref.origin === "app"
-            ? new Set<Page>()
-            : new Set(this.context().pages());
-        if (uid !== undefined) {
-          const err = await this.clickByUid(ref, page, uid);
-          if (err) return textResult(err, true);
-        } else {
-          await page.click(selector, {
-            timeout: 10_000,
-            force: this.isBackgroundAgentPage(sessionId, ref, page),
-          });
-        }
-        await this.waitAfterAction(
+        const scope = this.beginActionScope(
+          sessionId,
           ref,
           page,
-          sessionId,
+          "click",
           args.includeSnapshot === true,
         );
+        const uidErr =
+          uid !== undefined
+            ? await this.scoped(sessionId, ref, scope, execution, () => this.clickByUid(ref, page, uid))
+            : undefined;
+        if (uid === undefined) {
+          await this.scoped(sessionId, ref, scope, execution, () =>
+            page.click(selector, {
+              timeout: 10_000,
+              force: this.isBackgroundAgentPage(sessionId, ref, page),
+            }),
+          );
+        }
+        // 导航与 uid 失效同时发生，不能证明点击已执行：保留错误，附已观察
+        // 事件供核对（旧实现把「导航带走元素」当成功是假成功）。
+        if (uidErr)
+          return textResult(
+            `${uidErr}${actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p))}`,
+            true,
+          );
         const base =
           (uid !== undefined ? `已点击 uid=${uid}` : `已点击 ${selector}`) +
-          this.followNewTab(sessionId, ref, tabsBefore);
+          actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p));
         return textResult(
-          await this.maybeAppendSnapshot(ref, page, base, args),
+          await this.maybeAppendSnapshot(ref, scope.activePage, base, args),
         );
       }
       case "fill": {
@@ -1883,22 +2413,46 @@ export class BrowserService {
         const value = String(args.value ?? "");
         if (uid === undefined && !selector)
           return textResult("fill 需要 uid 或 selector 参数", true);
-        if (uid !== undefined) {
-          const err = await this.fillByUid(ref, page, uid, value);
-          if (err) return textResult(err, true);
-        } else {
-          const err = await this.fillBySelector(page, selector, value);
-          if (err) return textResult(err, true);
-        }
-        await this.waitAfterAction(
+        // 执行段 fail-closed：审批前探测可能漏判；真正写值前用实际 page 复核，
+        // 命中敏感且本次未经敏感审批 → 写入前抛出内部信号，由 execute 锁外补审批。
+        const sensitiveBlocked = await sensitiveWriteBlocked(
+          page,
+          def.name,
+          args,
+          sensitiveApproved,
+        );
+        if (stale())
+          return textResult("会话已回收或回合已结束，动作未执行", true);
+        if (sensitiveBlocked) throw new SensitiveWriteApprovalRequired(page, page.url());
+        // 敏感复核通过后才画：W2 对 fill 以未提交阶段调用，被叶子阶段门挡下；
+        // 审批通过后的第二次 run 在这里恰好画一次（spec §4.2 W3 / I35）。
+        await this.screencasts.get(sessionId)?.annotate(page, "fill", args, "committed");
+        const scope = this.beginActionScope(
+          sessionId,
           ref,
           page,
-          sessionId,
+          "fill",
           args.includeSnapshot === true,
         );
+        const uidErr =
+          uid !== undefined
+            ? await this.scoped(sessionId, ref, scope, execution, () => this.fillByUid(ref, page, uid, value))
+            : await this.scoped(sessionId, ref, scope, execution, () =>
+                this.fillBySelector(page, selector, value),
+              );
+        if (uidErr)
+          return textResult(
+            `${uidErr}${actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p))}`,
+            true,
+          );
         const base = `已输入 ${uid !== undefined ? `uid=${uid}` : selector}（${value.length} 字符）`;
         return textResult(
-          await this.maybeAppendSnapshot(ref, page, base, args),
+          await this.maybeAppendSnapshot(
+            ref,
+            scope.activePage,
+            base + actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p)),
+            args,
+          ),
         );
       }
       case "fill_form": {
@@ -1907,52 +2461,85 @@ export class BrowserService {
           : [];
         if (!fields.length)
           return textResult("fill_form 需要非空 fields 数组", true);
-        let filled = 0;
-        const failures: string[] = [];
-        for (const field of fields) {
-          const value = String(field?.value ?? "");
-          const uid = typeof field?.uid === "number" ? field.uid : undefined;
-          const selector =
-            typeof field?.selector === "string" ? field.selector : "";
-          if (uid !== undefined) {
-            const err = await this.fillByUid(ref, page, uid, value);
-            if (err) {
-              failures.push(err);
-              continue;
-            }
-          } else if (selector) {
-            try {
-              const err = await this.fillBySelector(page, selector, value);
-              if (err) {
-                failures.push(err);
-                continue;
-              }
-            } catch (err) {
-              failures.push(
-                `${selector}：${err instanceof Error ? err.message : String(err)}`,
-              );
-              continue;
-            }
-          } else {
-            failures.push("字段缺少 uid/selector");
-            continue;
-          }
-          filled++;
-        }
-        await this.waitAfterAction(
+        // 执行段 fail-closed：任一 selector 命中敏感且未经敏感审批 → 整批暂停在写入前。
+        const sensitiveBlocked = await sensitiveWriteBlocked(
+          page,
+          def.name,
+          args,
+          sensitiveApproved,
+        );
+        if (stale())
+          return textResult("会话已回收或回合已结束，动作未执行", true);
+        if (sensitiveBlocked) throw new SensitiveWriteApprovalRequired(page, page.url());
+        const scope = this.beginActionScope(
+          sessionId,
           ref,
           page,
-          sessionId,
+          "fillForm",
           args.includeSnapshot === true,
         );
+        const { filled, failures, unattempted } = await this.scoped(sessionId, ref, scope, execution, async () => {
+          let done = 0;
+          let attempted = 0;
+          const failed: string[] = [];
+          for (const field of fields) {
+            // 逐项中止判据：导航/弹窗/关页/外部 abort → 后续字段不再填。
+            // dialog 是用户确认边界：首个字段弹窗后继续填会越过用户意图。
+            if (scope.batchInterrupted) break;
+            attempted++;
+            const value = String(field?.value ?? "");
+            const uid =
+              typeof field?.uid === "number" ? field.uid : undefined;
+            const selector =
+              typeof field?.selector === "string" ? field.selector : "";
+            if (uid !== undefined) {
+              const err = await this.fillByUid(ref, page, uid, value);
+              if (err) {
+                failed.push(err);
+                continue;
+              }
+            } else if (selector) {
+              try {
+                const err = await this.fillBySelector(page, selector, value);
+                if (err) {
+                  failed.push(err);
+                  continue;
+                }
+              } catch (err) {
+                failed.push(
+                  `${selector}：${err instanceof Error ? err.message : String(err)}`,
+                );
+                continue;
+              }
+            } else {
+              failed.push("字段缺少 uid/selector");
+              continue;
+            }
+            done++;
+          }
+          return {
+            filled: done,
+            failures: failed,
+            unattempted: fields.length - attempted,
+          };
+        });
         const base =
           `已批量填写 ${filled}/${fields.length} 个字段` +
+          `（成功 ${filled} 个，失败 ${failures.length} 个，未尝试 ${unattempted} 个）` +
+          (scope.batchInterrupted
+            ? scope.interrupted
+              ? `（被导航中止，剩余 ${unattempted} 个未填）`
+              : scope.outcome.dialogTypes.length > 0
+                ? `（被弹窗中止，剩余 ${unattempted} 个未填）`
+                : `（被中断中止，剩余 ${unattempted} 个未填）`
+            : "") +
           (failures.length
-            ? `；失败 ${failures.length} 个（首个：${truncate(failures[0] ?? "", 120)}）`
-            : "");
+            ? `；首个失败：${truncate(failures[0] ?? "", 120)}`
+            : "") +
+          actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p));
         return textResult(
-          await this.maybeAppendSnapshot(ref, page, base, args),
-          filled === 0,
+          await this.maybeAppendSnapshot(ref, scope.activePage, base, args),
+          failures.length > 0 || unattempted > 0 || filled === 0,
         );
       }
       case "scroll_page": {
@@ -1969,153 +2556,116 @@ export class BrowserService {
             : args.direction === "down" || !args.direction
               ? amount
               : 0;
-        await page.mouse.wheel(dx, dy);
-        await this.waitAfterAction(
+        const scope = this.beginActionScope(
+          sessionId,
           ref,
           page,
-          sessionId,
+          "scroll",
           args.includeSnapshot === true,
         );
-        const base = `已滚动 ${String(args.direction ?? "down")} ${amount}px`;
+        await this.scoped(sessionId, ref, scope, execution, () => page.mouse.wheel(dx, dy));
+        const base =
+          `已滚动 ${String(args.direction ?? "down")} ${amount}px` +
+          actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p));
         return textResult(
-          await this.maybeAppendSnapshot(ref, page, base, args),
+          await this.maybeAppendSnapshot(ref, scope.activePage, base, args),
         );
       }
       case "go_back": {
+        const scope = this.beginActionScope(
+          sessionId,
+          ref,
+          page,
+          "history",
+          false,
+          false,
+        );
         try {
-          await page.goBack({ waitUntil: "domcontentloaded", timeout });
+          await this.scoped(
+            sessionId,
+            ref,
+            scope,
+            execution,
+            () => page.goBack({ waitUntil: "domcontentloaded", timeout }),
+            { skipWait: () => true },
+          );
         } catch (err) {
           return textResult(
-            `后退失败（可能没有历史）：${err instanceof Error ? err.message : String(err)}`,
+            `后退失败（可能没有历史）：${err instanceof Error ? err.message : String(err)}${actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p))}`,
             true,
           );
         }
         await this.refreshPageInfo(ref, page);
         return textResult(
-          truncate(
+          actionConfirmationText(
             `已后退到 ${page.url()}（${ref.pageTitle ?? ""}）`,
+            actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p), { skipNav: true }),
             BUDGET.confirmMaxChars,
           ),
         );
       }
       case "go_forward": {
+        const scope = this.beginActionScope(
+          sessionId,
+          ref,
+          page,
+          "history",
+          false,
+          false,
+        );
         try {
-          await page.goForward({ waitUntil: "domcontentloaded", timeout });
+          await this.scoped(
+            sessionId,
+            ref,
+            scope,
+            execution,
+            () => page.goForward({ waitUntil: "domcontentloaded", timeout }),
+            { skipWait: () => true },
+          );
         } catch (err) {
           return textResult(
-            `前进失败（可能没有历史）：${err instanceof Error ? err.message : String(err)}`,
+            `前进失败（可能没有历史）：${err instanceof Error ? err.message : String(err)}${actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p))}`,
             true,
           );
         }
         await this.refreshPageInfo(ref, page);
         return textResult(
-          truncate(
+          actionConfirmationText(
             `已前进到 ${page.url()}（${ref.pageTitle ?? ""}）`,
+            actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p), { skipNav: true }),
             BUDGET.confirmMaxChars,
           ),
         );
       }
       case "reload": {
-        await page.reload({ waitUntil: "domcontentloaded", timeout });
-        await this.settleDomQuiet(page);
+        const scope = this.beginActionScope(
+          sessionId,
+          ref,
+          page,
+          "reload",
+          false,
+          false,
+        );
+        await this.scoped(
+          sessionId,
+          ref,
+          scope,
+          execution,
+          () => page.reload({ waitUntil: "domcontentloaded", timeout }),
+          { skipWait: () => true },
+        );
+        await settleDomQuiet(page);
         await this.refreshPageInfo(ref, page);
         return textResult(
-          truncate(
+          actionConfirmationText(
             `已刷新 ${page.url()}（${ref.pageTitle ?? ""}）`,
-            BUDGET.confirmMaxChars,
-          ),
-        );
-      }
-      case "new_page": {
-        if (isBuiltinHost(this.host)) {
-          if (!this.settings.get().browserUse.agentTabs) {
-            return textResult(
-              "内置浏览器单页模式不支持 new_page：agent 复用本会话后台页（可在设置开启多页签能力）",
-              true,
-            );
-          }
-          return this.runBuiltinNewPage(sessionId, ref, args, timeout);
-        }
-        if (ref.creating) await ref.creating.catch(() => undefined);
-        if (ref.page && !ref.page.isClosed() && ref.ownsPage)
-          await ref.page.close().catch(() => undefined);
-        const np = await this.context().newPage();
-        if (this.host.mode !== "everyday")
-          await np.setViewportSize(BUDGET.viewport).catch(() => undefined);
-        this.bindRefPage(sessionId, ref, np, true);
-        const url =
-          typeof args.url === "string" && args.url.trim()
-            ? args.url.trim()
-            : "";
-        if (url) {
-          if (!/^https?:\/\//i.test(url)) {
-            await np.close().catch(() => undefined);
-            return textResult("new_page 的 url 仅允许 http(s)", true);
-          }
-          await np.goto(url, { waitUntil: "domcontentloaded", timeout });
-          // 带 url 的新页：load 后补有上限 DOM 静默（空白页天然稳定，不白等）。
-          await this.settleDomQuiet(np);
-        }
-        await this.refreshPageInfo(ref, np);
-        return textResult(
-          truncate(
-            `已新建标签页（${np.url()}；请 list_pages 确认 index）`,
-            BUDGET.confirmMaxChars,
-          ),
-        );
-      }
-      case "close_page": {
-        if (isBuiltinHost(this.host)) {
-          if (!this.settings.get().browserUse.agentTabs) {
-            return textResult(
-              "内置浏览器单页模式不支持 close_page：后台页由回合结束统一回收",
-              true,
-            );
-          }
-          return this.runBuiltinClosePage(sessionId, ref, args);
-        }
-        const index = args.index;
-        if (
-          typeof index !== "number" ||
-          !Number.isInteger(index) ||
-          index < 0
-        ) {
-          return textResult(
-            "close_page 需要非负整数 index 参数（来自 list_pages）",
-            true,
-          );
-        }
-        const candidates = this.context()
-          .pages()
-          .filter((p) => !p.isClosed());
-        if (candidates.length <= 1)
-          return textResult("最后一个标签页不能关闭", true);
-        const targetPage = candidates[index];
-        if (!targetPage)
-          return textResult(
-            `index=${index} 超出范围（当前 ${candidates.length} 个页面）`,
-            true,
-          );
-        const title =
-          (await targetPage.title().catch(() => "")) || targetPage.url();
-        const wasActive = targetPage === page;
-        await targetPage.close();
-        if (wasActive) {
-          this.resetRef(ref);
-        } else {
-          // 关后台页（典型如 popup 关闭联动 opener DOM 变化）：对活动页做有上限静默。
-          // wasActive 时桶已 reset、无页可等，跳过。
-          await this.settleDomQuiet(page);
-        }
-        return textResult(
-          truncate(
-            `已关闭标签页 index=${index}（${title}）`,
+            actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p), { skipNav: true }),
             BUDGET.confirmMaxChars,
           ),
         );
       }
       case "wait_for": {
-        const timeoutMs = clampWaitMs(args.timeoutMs);
+        const timeoutMs = clampWaitMs(args.timeoutMs, TOOL_TIMEOUT_MS);
         try {
           if (typeof args.selector === "string" && args.selector) {
             await page.waitForSelector(args.selector, {
@@ -2142,23 +2692,20 @@ export class BrowserService {
         }
       }
       case "click_at": {
-        const tabsBefore =
-          ref.origin === "app"
-            ? new Set<Page>()
-            : new Set(this.context().pages());
         const point = this.pointerCoords(ref, args);
-        await page.mouse.click(point.x, point.y);
-        await this.waitAfterAction(
+        const scope = this.beginActionScope(
+          sessionId,
           ref,
           page,
-          sessionId,
+          "clickAt",
           args.includeSnapshot === true,
         );
+        await this.scoped(sessionId, ref, scope, execution, () => page.mouse.click(point.x, point.y));
         const base =
           `已点击坐标 (${args.x},${args.y})` +
-          this.followNewTab(sessionId, ref, tabsBefore);
+          actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p));
         return textResult(
-          await this.maybeAppendSnapshot(ref, page, base, args),
+          await this.maybeAppendSnapshot(ref, scope.activePage, base, args),
         );
       }
 
@@ -2168,84 +2715,115 @@ export class BrowserService {
           typeof args.selector === "string" && args.selector
             ? args.selector
             : undefined;
-        if (uid !== undefined) {
-          const rect = await this.rectByUid(ref, page, uid);
-          if (!rect)
-            return textResult(
-              `uid=${uid} 元素已失效，请重新调用 snapshot`,
-              true,
+        const scope = this.beginActionScope(sessionId, ref, page, "hover", false);
+        const err = await this.scoped(sessionId, ref, scope, execution, async (): Promise<
+          string | undefined
+        > => {
+          if (uid !== undefined) {
+            const rect = await this.rectByUid(ref, page, uid);
+            if (!rect)
+              return `uid=${uid} 元素已失效，请重新调用 snapshot`;
+            await page.mouse.move(
+              rect.x + rect.width / 2,
+              rect.y + rect.height / 2,
             );
-          await page.mouse.move(
-            rect.x + rect.width / 2,
-            rect.y + rect.height / 2,
-          );
-        } else if (selector) {
-          await page.hover(selector, {
-          timeout: 10_000,
-          force: this.isBackgroundAgentPage(sessionId, ref, page),
+          } else if (selector) {
+            await page.hover(selector, {
+              timeout: 10_000,
+              force: this.isBackgroundAgentPage(sessionId, ref, page),
+            });
+          } else {
+            const point = this.pointerCoords(ref, args);
+            await page.mouse.move(point.x, point.y);
+          }
+          return undefined;
         });
-        } else {
-          const point = this.pointerCoords(ref, args);
-          await page.mouse.move(point.x, point.y);
-        }
-        return textResult("已悬停");
+        if (err) return textResult(err, true);
+        return textResult("已悬停" + actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p)));
       }
       case "upload_file": {
-        const selector = String(args.selector ?? "");
-        const path = String(args.path ?? "");
-        if (!selector || !path)
-          return textResult("upload_file 需要 selector 和 path 参数", true);
-        await page.setInputFiles(selector, path, { timeout: 10_000 });
-        await this.waitAfterAction(
+        // selector/path 已过 validateArgs + 准入；执行身份只能是准入返回的 realPath
+        // （删除原串兜底：任何新调用绕过准入都必须在执行段显式失败）。
+        const selector = String(args.selector);
+        if (!uploadRealPath)
+          return textResult("上传执行缺少准入路径（内部错误）", true);
+        const file = uploadRealPath;
+        const scope = this.beginActionScope(
+          sessionId,
           ref,
           page,
-          sessionId,
+          "upload",
           args.includeSnapshot === true,
         );
-        const base = `已上传文件（${path.length} 字符路径）到 ${selector}`;
+        await this.scoped(sessionId, ref, scope, execution, async () => {
+          try {
+            await page.setInputFiles(selector, file, { timeout: 10_000 });
+          } catch (err) {
+            // 显式标记「执行段失败」：execute catch 只对这类错误做路径无关脱敏。
+            if (err !== null && typeof err === "object")
+              this.uploadExecErrors.add(err);
+            throw err;
+          }
+        });
+        const base =
+          `已上传文件（${file.length} 字符路径）到 ${selector}` +
+          actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p));
         return textResult(
-          await this.maybeAppendSnapshot(ref, page, base, args),
+          await this.maybeAppendSnapshot(ref, scope.activePage, base, args),
         );
       }
 
       case "press_key": {
         const keys = String(args.keys ?? "");
         if (!keys) return textResult("press_key 需要 keys 参数", true);
-        await page.keyboard.press(keys);
-        await this.waitAfterAction(
+        const scope = this.beginActionScope(
+          sessionId,
           ref,
           page,
-          sessionId,
+          "pressKey",
           args.includeSnapshot === true,
         );
-        return textResult(truncate(`已按键 ${keys}`, BUDGET.confirmMaxChars));
+        await this.scoped(sessionId, ref, scope, execution, () => page.keyboard.press(keys));
+        return textResult(
+          truncate(
+            `已按键 ${keys}` + actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p)),
+            BUDGET.confirmMaxChars,
+          ),
+        );
       }
       case "scroll_to_text": {
         const text = String(args.text ?? "");
+        const scope = this.beginActionScope(
+          sessionId,
+          ref,
+          page,
+          "scroll",
+          args.includeSnapshot === true,
+        );
         try {
-          await page
-            .getByText(text, { exact: false })
-            .first()
-            .scrollIntoViewIfNeeded({ timeout: 10_000 });
+          await this.scoped(sessionId, ref, scope, execution, () =>
+            page
+              .getByText(text, { exact: false })
+              .first()
+              .scrollIntoViewIfNeeded({ timeout: 10_000 }),
+          );
         } catch (err) {
           return textResult(
             `未找到文本：${err instanceof Error ? err.message : String(err)}`,
             true,
           );
         }
-        await this.waitAfterAction(
-          ref,
-          page,
-          sessionId,
-          args.includeSnapshot === true,
-        );
-        const base = `已滚动到文本（${text.length} 字符）`;
+        const base =
+          `已滚动到文本（${text.length} 字符）` +
+          actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p));
         return textResult(
-          await this.maybeAppendSnapshot(ref, page, base, args),
+          await this.maybeAppendSnapshot(ref, scope.activePage, base, args),
         );
       }
 
       case "take_screenshot": {
+        // 截图给模型前瞬时隐藏标注：ring/box 不得进模型视觉输入（spec §4.6 #16）。
+        await this.screencasts.get(sessionId)?.hideOverlay();
         const data = await this.captureJpeg(ref, page);
         if (!data) return textResult("截图超出预算上限，已丢弃", true);
         ref.screenshot = `data:image/jpeg;base64,${data}`;
@@ -2269,89 +2847,45 @@ export class BrowserService {
         // 工具跟着排队挂死（2026-08-21 jira 会话实测：evaluate 未回 → navigate
         // 排队 126s 被用户打断）。超时按失败收口、锁链放行；被放弃的求值留在页面
         // 侧自生自灭（CDP 并发，不阻塞后续命令）——withTimeout 的既定用途。
-        const value: unknown = await withTimeout(
-          page.evaluate(script),
-          TOOL_TIMEOUT_MS,
-          `脚本执行超时（${TOOL_TIMEOUT_MS / 1000}s 未返回；脚本内可能有永不 resolve 的 await/轮询）`,
-        );
-        await this.waitAfterAction(
+        const timeoutText = `脚本执行超时（${TOOL_TIMEOUT_MS / 1000}s 未返回；脚本内可能有永不 resolve 的 await/轮询）`;
+        const scope = this.beginActionScope(
+          sessionId,
           ref,
           page,
-          sessionId,
+          "evaluate",
           args.includeSnapshot === true,
+        );
+        let actionTimedOut = false;
+        const value = await this.scoped(
+          sessionId,
+          ref,
+          scope,
+          execution,
+          () =>
+            withTimeout(
+              page.evaluate(script),
+              TOOL_TIMEOUT_MS,
+              timeoutText,
+            ).catch((err: unknown) => {
+              // 动作本身超时 → 不做动作后等待（skipWait），只清 dialog。
+              actionTimedOut =
+                (err instanceof Error ? err.message : String(err)) ===
+                timeoutText;
+              throw err;
+            }),
+          { skipWait: () => actionTimedOut },
         );
         const text =
           typeof value === "string" ? value : JSON.stringify(value ?? null);
         return textResult(
           await this.maybeAppendSnapshot(
             ref,
-            page,
-            truncate(text, BUDGET.evalResultMaxChars),
+            scope.activePage,
+            truncate(text, BUDGET.evalResultMaxChars) +
+              actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p)),
             args,
           ),
         );
-      }
-      case "list_pages": {
-        if (isBuiltinHost(this.host)) {
-          if (this.settings.get().browserUse.agentTabs)
-            return this.runBuiltinListPages(sessionId, ref);
-          // 关闭多页签 flag：恢复单活动 tab 语义。
-          const list: Array<Record<string, unknown>> = [
-            {
-              index: 0,
-              url: page.url(),
-              title: await page.title().catch(() => ""),
-              active: true,
-              owned: false,
-              origin: "builtin",
-            },
-          ];
-          return textResult(JSON.stringify(list, null, 2));
-        }
-        // 内置浏览器模式：只列本会话的活动 tab（别的会话的 tab 不归本 agent 动，
-        // 也不在工具面暴露 —— 与「只动活动 tab」的控制范围一致）。
-        if (isBuiltinHost(this.host)) {
-          const list: Array<Record<string, unknown>> = [
-            {
-              index: 0,
-              url: page.url(),
-              title: await page.title().catch(() => ""),
-              active: true,
-              owned: false,
-              origin: "builtin",
-            },
-          ];
-          return textResult(JSON.stringify(list, null, 2));
-        }
-        const pages = this.context().pages();
-        const titles = await Promise.all(
-          pages.map((p) => p.title().catch(() => "")),
-        );
-        const list: Array<Record<string, unknown>> = pages.map((p, i) => ({
-          index: i,
-          url: p.url(),
-          title: titles[i] ?? "",
-          active: p === page,
-          owned: p === page && ref.ownsPage,
-          origin: "browser",
-        }));
-        // 本会话 CDP 接管的桌面应用页面一并列出（桶内全部 page，不止活动页）：
-        // origin 'app' 标注桌面应用（区别于受管浏览器标签页），label 为应用名；
-        // active 标出当前选定页。
-        if (ref.origin === "app" || ref.origin === "builtin") {
-          for (const p of [...ref.appPages]) {
-            if (p.isClosed()) continue;
-            list.push({
-              index: list.length,
-              url: p.url(),
-              title: await p.title().catch(() => ""),
-              active: p === page,
-              origin: "app",
-              label: ref.appLabel ?? "",
-            });
-          }
-        }
-        return textResult(JSON.stringify(list, null, 2));
       }
       case "get_console_errors":
         return this.runGetConsoleErrors(sessionId, ref, page);
@@ -2368,242 +2902,144 @@ export class BrowserService {
     }
   }
 
-  /** select_page：把某会话的活动页切换到 list_pages 给出的既有标签（接续用户
-   *  半截任务）。切换后该页标记为「接管页」—— releaseSession 只摘监听绝不关闭；
-   *  会话此前自己新建的标签页会被关掉（属本会话资源）。 */
-  private async runSelectPage(
+  /** PageToolHost 结构注入：未终态页面在跨会话 list/claim/select 中隔离。 */
+  private pageActionPending(page: Page, exceptSessionId?: string): boolean {
+    return this.sessionGate.isPageBlocked(page, exceptSessionId);
+  }
+
+  /** 页面工具编排已下沉 pageTools.ts（热文件零增长，契约 452）；这里只保留结构注入包装。 */
+  private runListPages(sessionId: string): Promise<ToolResult> {
+    return runListPages(this as unknown as PageToolHost, sessionId);
+  }
+
+  private runSelectPage(
     sessionId: string,
     args: Record<string, unknown>,
+    guard?: PageExecutionGuard,
   ): Promise<ToolResult> {
-    const index = args.index;
-    if (typeof index !== "number" || !Number.isInteger(index) || index < 0) {
-      return textResult(
-        "select_page 需要非负整数 index 参数（来自 list_pages）",
-        true,
-      );
-    }
+    return runSelectPage(
+      this as unknown as PageToolHost,
+      sessionId,
+      args,
+      guard,
+    );
+  }
+
+  /** new_page 只观察旧页 dialog；旧页由动作主动关闭，close/crash 不得 abort 自己。 */
+  private async runNewPageScoped(
+    sessionId: string,
+    args: Record<string, unknown>,
+    execution: ExecutionContext,
+    guard?: PageExecutionGuard,
+  ): Promise<ToolResult> {
     const ref = this.refFor(sessionId);
-    if (ref.origin === "app")
-      return textResult("桌面应用接管会话不支持切换页面", true);
-    if (isBuiltinHost(this.host)) {
-      if (!this.settings.get().browserUse.agentTabs) {
-        return textResult(
-          "内置浏览器单页模式不支持 select_page：工具固定操作本会话后台页",
-          true,
-        );
-      }
-      return this.runBuiltinSelectPage(sessionId, ref, index);
-    }
-    if (ref.creating) await ref.creating.catch(() => undefined);
-
-    const candidates = this.context()
-      .pages()
-      .filter((p) => !p.isClosed());
-    const target = candidates[index];
-    if (!target)
-      return textResult(
-        `index=${index} 超出范围（当前 ${candidates.length} 个页面）`,
-        true,
+    try {
+      const page = livePageOf(ref.page);
+      if (!page) return await this.runNewPage(sessionId, args, guard);
+      const scope = this.beginActionScope(
+        sessionId,
+        ref,
+        page,
+        "newPage",
+        false,
+        false,
+        false,
       );
-
-    // 摘旧页监听；旧页若是本会话新建的标签则关掉（用户原有标签一律不碰）。
-    ref.offPage?.();
-    if (ref.page && !ref.page.isClosed() && ref.ownsPage)
-      await ref.page.close().catch(() => undefined);
-
-    const onGone = () => this.onPageGone(sessionId, ref, target);
-    target.on("close", onGone);
-    target.on("crash", onGone);
-    ref.offPage = () => {
-      target.off?.("close", onGone);
-      target.off?.("crash", onGone);
-    };
-    void this.dropPageCdp(ref);
-    ref.page = target;
-    ref.origin = "browser";
-    ref.ownsPage = false; // 用户原有标签：会话回收不关
-    ref.screenshot = undefined;
-    ref.screenshotAt = 0;
-    ref.shotScale = undefined;
-    ref.uidRegistry.clear();
-    ref.snapPage = undefined;
-    ref.lastSnapshotText = undefined;
-    ref.domInfo = undefined;
-    ref.domInfoLoaders = undefined;
-    ref.sensitiveUids.clear();
-    // 切到的既有页可能仍在加载/渲染中：有上限 DOM 静默后再回执。
-    await this.settleDomQuiet(target);
-    await this.refreshPageInfo(ref, target);
-    const title = (await target.title().catch(() => "")) || target.url();
-    return textResult(
-      truncate(
-        `已切换到标签页 index=${index}（${title}）`,
-        BUDGET.confirmMaxChars,
-      ),
-    );
+      const result = await this.scoped(
+        sessionId,
+        ref,
+        scope,
+        execution,
+        () => this.runNewPage(sessionId, args, guard),
+        { skipWait: () => true },
+      );
+      // 动作后事件（dialog 等）与其余工具同一出口；无事件时原样返回（文案零变化）。
+      const suffix = actionOutcomeSuffix(scope.outcome, isBuiltinHost(this.host), (p) => this.ledger.idOf(p));
+      const first = result.content[0];
+      if (!suffix || first?.type !== "text") return result;
+      return {
+        ...result,
+        content: [
+          { type: "text", text: first.text + suffix },
+          ...result.content.slice(1),
+        ],
+      };
+    } finally {
+      guard?.finish?.();
+    }
   }
 
-  // ------------------------------------------------------------ builtin 多页签
-
-  private async runBuiltinNewPage(
+  private runNewPage(
     sessionId: string,
-    ref: PageRef,
     args: Record<string, unknown>,
-    timeout: number,
+    guard?: PageExecutionGuard,
   ): Promise<ToolResult> {
-    const host = this.host;
-    if (!isBuiltinHost(host)) return textResult("宿主非内置浏览器模式", true);
-    const root = this.sessionInfo?.(sessionId)?.root ?? "";
-    const created = await withTimeout(
-      host.agentNewTab(sessionId, root),
+    return runNewPage(
+      this as unknown as PageToolHost,
+      sessionId,
+      args,
+      TOOL_TIMEOUT_MS,
+      BUDGET.viewport,
       BUILTIN_TAB_ENSURE_TIMEOUT_MS,
-      "内置浏览器 agent tab 创建超时",
-    );
-    if (!created)
-      return textResult(
-        "内置浏览器 agent tab 创建失败（tab 上限或视图不可用）",
-        true,
-      );
-    const page = await this.syncBuiltinPage(sessionId, ref, created.targetId);
-    if (!page)
-      return textResult("内置浏览器 agent tab 已创建但 CDP 桥未暴露目标", true);
-    this.setBuiltinActionPage(sessionId, ref, page);
-    this.applyBuiltinBackgroundViewport(sessionId, ref, page);
-    const url =
-      typeof args.url === "string" && args.url.trim() ? args.url.trim() : "";
-    if (url) {
-      if (!/^https?:\/\//i.test(url))
-        return textResult("new_page 的 url 仅允许 http(s)", true);
-      // 与 navigate_page 同用「导航就绪探针」：内置桥在跨域重定向链上会丢
-      // Page.lifecycleEvent，raw page.goto 的 domcontentloaded 档位可能永远
-      // 不满足（2026-08-23 sample-web 会话实测：web.nav did-finish-load 已触发、
-      // goto 仍 30s 超时误报）。探针确认目标 host 新文档已 ready 即视为成功。
-      await this.gotoResolvingLostLifecycle(page, url, timeout);
-      await this.settleDomQuiet(page);
-    }
-    await this.refreshPageInfo(ref, page);
-    return textResult(
-      truncate(
-        `已新建后台 agent 标签页（${page.url()}；请 list_pages 确认 index）`,
-        BUDGET.confirmMaxChars,
-      ),
+      guard,
     );
   }
 
-  private async runBuiltinClosePage(
+  private runClosePage(
     sessionId: string,
-    ref: PageRef,
     args: Record<string, unknown>,
+    guard?: PageExecutionGuard,
   ): Promise<ToolResult> {
-    const host = this.host;
-    if (!isBuiltinHost(host)) return textResult("宿主非内置浏览器模式", true);
-    const index = args.index;
-    if (typeof index !== "number" || !Number.isInteger(index) || index < 0) {
-      return textResult(
-        "close_page 需要非负整数 index 参数（来自 list_pages）",
-        true,
-      );
-    }
-    const targets = await this.orderedBuiltinTargets(sessionId, ref);
-    const target = targets[index];
-    if (!target)
-      return textResult(
-        `index=${index} 超出范围（当前 ${targets.length} 个页面）`,
-        true,
-      );
-    if (target.owner !== "agent") {
-      return textResult(
-        "close_page 仅允许关闭 agent 标签页；用户手动打开的标签页不能由 agent 关闭",
-        true,
-      );
-    }
-    const ok = await host.agentCloseTab(sessionId, target.tabId);
-    if (!ok) return textResult(`关闭 agent 标签页失败：${target.tabId}`, true);
-    // 关 tab 可能联动剩余页（opener 关系等）：活动页仍在则做有上限静默。
-    const cur = ref.page;
-    if (cur && !cur.isClosed()) await this.settleDomQuiet(cur);
-    return textResult(
-      truncate(
-        `已关闭 agent 标签页 index=${index}（${target.title || target.url}）`,
-        BUDGET.confirmMaxChars,
-      ),
+    return runClosePage(
+      this as unknown as PageToolHost,
+      sessionId,
+      args,
+      guard,
     );
   }
 
-  private async runBuiltinSelectPage(
+  /** 页面工具执行守卫：会话代次 + 桶身份 + abort 三判据（只读判据，不持状态）。 */
+  private pageGuard(
     sessionId: string,
-    ref: PageRef,
-    index: number,
-  ): Promise<ToolResult> {
-    const targets = await this.orderedBuiltinTargets(sessionId, ref);
-    const target = targets[index];
-    if (!target)
-      return textResult(
-        `index=${index} 超出范围（当前 ${targets.length} 个页面）`,
-        true,
-      );
-    const page = await this.syncBuiltinPage(sessionId, ref, target.targetId);
-    if (!page)
-      return textResult(
-        "目标内置浏览器标签页尚未就绪（CDP 桥未暴露目标）",
-        true,
-      );
-    // 只切 CDP 动作目标页；用户可视活动 tab 不变。
-    this.setBuiltinActionPage(sessionId, ref, page);
-    // 切到的既有页可能仍在加载/渲染中：有上限 DOM 静默后再回执。
-    await this.settleDomQuiet(page);
-    const title = (await page.title().catch(() => "")) || page.url();
-    return textResult(
-      truncate(
-        `已切换动作目标到内置浏览器标签页 index=${index}（${title}）`,
-        BUDGET.confirmMaxChars,
-      ),
-    );
+    epoch: number | undefined,
+    signal?: AbortSignal,
+    execution?: ExecutionContext,
+  ): PageExecutionGuard {
+    const life = this.lifecycle;
+    const finishers: Array<() => void> = [];
+    return {
+      alive: (ref) =>
+        signal?.aborted !== true &&
+        (epoch === undefined ||
+          this.sessionGate.epochOf(sessionId) === epoch) &&
+        this.pages.get(sessionId) === ref,
+      discard: (page) =>
+        this.discardLatePage(sessionId, page, life !== this.lifecycle),
+      track: (page) => {
+        if (execution?.actionScope) this.sessionGate.trackPage(sessionId, page);
+        else finishers.push(this.sessionGate.trackPageBarrier(sessionId, page));
+      },
+      finish: () => {
+        for (const finish of finishers.splice(0)) finish();
+      },
+    };
   }
 
-  private async runBuiltinListPages(
-    sessionId: string,
-    ref: PageRef,
-  ): Promise<ToolResult> {
-    const current = ref.page;
-    const targets = await this.orderedBuiltinTargets(sessionId, ref);
-    const list = await Promise.all(
-      targets.map(async (t, i) => {
-        const p = await this.syncBuiltinPage(sessionId, ref, t.targetId);
-        return {
-          index: i,
-          tabId: t.tabId,
-          url: p?.url() ?? t.url,
-          title: (await p?.title().catch(() => "")) || t.title,
-          active: p === current,
-          visible: t.active,
-          owner: t.owner,
-          origin: "builtin",
-        };
-      }),
-    );
-    return textResult(JSON.stringify(list, null, 2));
+  /** PageToolHost 结构注入：DOM 静默等待（实现在 domQuiet.ts 叶子）。 */
+  private settleDomQuiet(
+    page: Page,
+    capMs = SETTLE_QUIET_CAP_MS,
+  ): Promise<void> {
+    return settleDomQuiet(page, capMs);
   }
 
-  /** list_pages/close_page/select_page 的稳定顺序：agent tabs（创建序）在前 + 当前用户活动 tab 收尾。 */
-  private async orderedBuiltinTargets(
-    sessionId: string,
-    ref: PageRef,
-  ): Promise<BuiltinPageMeta[]> {
-    const host = this.host;
-    if (!isBuiltinHost(host)) return [];
-    await this.syncBuiltinPages(sessionId, ref);
-    const raw = host.agentListTabs(sessionId);
-    const agents = raw.filter((t) => t.owner === "agent");
-    const user = raw.filter((t) => t.owner === "user");
-    return [...agents, ...user].map((t) => ({
-      targetId: t.targetId,
-      tabId: t.tabId,
-      owner: t.owner,
-      active: t.active,
-      url: t.url,
-      title: t.title,
-    }));
+  /** PageToolHost 结构注入（new_page 的 carryUrl 导航）：实现在 navProbe.ts 叶子。 */
+  private gotoResolvingLostLifecycle(
+    page: Page,
+    url: string,
+    timeout: number,
+  ): Promise<void> {
+    return gotoResolvingLostLifecycle(page, url, timeout);
   }
 
   // ------------------------------------------------------------ 数据采集工具（只读出口接入既有采集缓冲）
@@ -2643,15 +3079,9 @@ export class BrowserService {
     }
   }
 
+  /** 审批前 host 归域：只读解析在 probePage.ts 叶子。 */
   private async inspectContextHost(sessionId: string): Promise<string> {
-    try {
-      const ref = this.refFor(sessionId);
-      const page = await this.sessionPage(sessionId, ref);
-      const url = new URL(page.url());
-      return url.hostname.toLowerCase();
-    } catch {
-      return "";
-    }
+    return probeContextHost(this as unknown as ProbePageHost, sessionId);
   }
 
   private async runGetConsoleErrors(
@@ -2669,21 +3099,7 @@ export class BrowserService {
       .agentDebugSnapshot(sessionId, tabId)
       .catch(() => null);
     if (!snap) return textResult("目标标签页采集缓冲不可用", true);
-    const entries = snap.consoleErrors
-      .slice(-20)
-      .map((e) => redactErrorEntry(e));
-    return textResult(
-      JSON.stringify(
-        {
-          url: stripUrlSensitive(snap.url),
-          title: snap.title,
-          count: entries.length,
-          entries,
-        },
-        null,
-        2,
-      ),
-    );
+    return textResult(formatErrorEntriesResult(snap, snap.consoleErrors).text);
   }
 
   private async runGetNetworkErrors(
@@ -2701,19 +3117,7 @@ export class BrowserService {
       .agentDebugSnapshot(sessionId, tabId)
       .catch(() => null);
     if (!snap) return textResult("目标标签页采集缓冲不可用", true);
-    const entries = snap.netErrors.slice(-20).map((e) => redactErrorEntry(e));
-    return textResult(
-      JSON.stringify(
-        {
-          url: stripUrlSensitive(snap.url),
-          title: snap.title,
-          count: entries.length,
-          entries,
-        },
-        null,
-        2,
-      ),
-    );
+    return textResult(formatErrorEntriesResult(snap, snap.netErrors).text);
   }
 
   private async runGetConsole(
@@ -2737,37 +3141,21 @@ export class BrowserService {
       .agentDebugSnapshot(sessionId, tabId)
       .catch(() => null);
     if (!snap) return textResult("目标标签页采集缓冲不可用", true);
-    const entries = snap.console.slice(-limit).map((e) => ({
-      id: e.id,
-      level: e.level,
-      text: redactTextUrls(e.text, "full"),
-      source:
-        typeof e.source === "string" ? redactUrlForTool(e.source) : undefined,
-      ts: e.ts,
-    }));
+    // 整形/脱敏在 dataTools.ts（纯函数）；采集与落盘接线留在本类。
+    const out = formatConsoleResult(snap, limit);
     log.info("browser", "console buffer exported", {
       sessionId,
       origin: hostOf(snap.url),
-      count: entries.length,
+      count: out.count,
     });
-    const full = JSON.stringify(
-      {
-        url: redactUrlForTool(snap.url),
-        title: snap.title,
-        count: entries.length,
-        entries,
-      },
-      null,
-      2,
-    );
     // 大载荷落盘；写文件失败/未超阈值 → 原样返回（既有行为兜底）。
     return textResult(
-      this.spillPayloadResult(
+      this.payloadSpill.spillPayloadResult(
         sessionId,
         "get_console",
-        full,
+        out.text,
         BUDGET.payloadHeadMaxChars,
-      ) ?? full,
+      ) ?? out.text,
     );
   }
 
@@ -2789,62 +3177,26 @@ export class BrowserService {
       .agentDebugSnapshot(sessionId, tabId)
       .catch(() => null);
     if (!snap) return textResult("目标标签页采集缓冲不可用", true);
-    const entries = [];
-    for (const e of snap.network.slice(-limit)) {
-      const entry: Record<string, unknown> = {
-        id: e.id,
-        method: e.method,
-        url: redactUrlForTool(e.url),
-        type: e.type,
-        status: e.status,
-        error: e.error,
-        reqHeaders: redactHeaders(e.reqHeaders),
-        resHeaders: redactHeaders(e.resHeaders),
-        postData: redactPostDataLike(e.postData),
-        bodyTruncated: e.bodyTruncated,
-        ts: e.ts,
-      };
-      if (includeBody) {
-        const body = await wb
-          .agentNetworkBody(sessionId, tabId, e.id)
-          .catch(() => null);
-        if (!body) {
-          entry.bodyUnavailable =
-            "request 已滑出 network 缓冲窗口或已被 Chromium 缓存淘汰，无法现取 body";
-        } else {
-          const text = body.base64Encoded
-            ? Buffer.from(body.body, "base64").toString("utf8")
-            : body.body;
-          entry.body = truncate(text, BUDGET.networkBodyMaxChars);
-          entry.bodyTruncated = text.length > BUDGET.networkBodyMaxChars;
-        }
-      }
-      entries.push(entry);
-    }
+    // includeBody：批量取体（缓冲优先/超时/熔断/OOPIF 路由在宿主侧）。
+    const bodies = includeBody
+      ? await wb.agentNetworkBodies(sessionId, tabId, snap.network.slice(-limit).map((e) => e.id))
+      : undefined;
+    const out = formatNetworkResult(snap, limit, includeBody, bodies);
     log.info("browser", "network buffer exported", {
       sessionId,
       origin: hostOf(snap.url),
-      count: entries.length,
+      count: out.count,
       includeBody,
+      failures: countNetworkBodyFailures(bodies),
     });
-    const full = JSON.stringify(
-      {
-        url: redactUrlForTool(snap.url),
-        title: snap.title,
-        count: entries.length,
-        entries,
-      },
-      null,
-      2,
-    );
     // 大载荷落盘；写文件失败/未超阈值 → 原样返回（既有行为兜底）。
     return textResult(
-      this.spillPayloadResult(
+      this.payloadSpill.spillPayloadResult(
         sessionId,
         "get_network",
-        full,
+        out.text,
         BUDGET.payloadHeadMaxChars,
-      ) ?? full,
+      ) ?? out.text,
     );
   }
 
@@ -2874,117 +3226,60 @@ export class BrowserService {
         "localStorage 不可用（非 http(s) 页或 CDP DOMStorage 域失败）",
         true,
       );
-    const entries = snap.entries.map(([key, value, chars]) => ({
-      key,
-      chars,
-      ...(values ? { value } : {}),
-    }));
+    // 整形在 dataTools.ts（values=false 时不回传 value，只给 key/chars）。
+    const out = formatStorageResult(snap, values);
     log.info("browser", "localStorage exported", {
       sessionId,
       origin: snap.origin,
-      count: entries.length,
+      count: out.count,
       values,
       keys: keys?.length ?? 0,
     });
-    return textResult(
-      JSON.stringify(
-        { origin: snap.origin, count: entries.length, values, entries },
-        null,
-        2,
-      ),
-    );
+    return textResult(out.text);
   }
 
   // ------------------------------------------------------------ 大载荷落盘
 
-  /** 大载荷落盘判定：输出超 BUDGET.payloadSpillMinChars 时完整内容写文件，
-   *  返回「头部摘录 + 文件路径 + 总字符数 + 分页提示」；未超阈值或写文件失败
-   *  返回 undefined，由调用方走既有出口（截断/原样）兜底。 */
-  private spillPayloadResult(
-    sessionId: string,
-    tool: string,
-    text: string,
-    headMaxChars: number,
-  ): string | undefined {
-    if (text.length <= BUDGET.payloadSpillMinChars) return undefined;
-    const file = this.spillPayload(sessionId, tool, text);
-    if (!file) return undefined;
-    const head = text.slice(0, headMaxChars);
-    return (
-      `${head}\n\n[已落盘] 完整内容共 ${text.length} 字符（本结果只含开头 ${head.length} 字符摘录），已写入文件：\n${file}\n` +
-      `请用文件读取工具按行/偏移分页查看该文件；不要重复调用本工具取全量。`
-    );
-  }
-
-  /** 完整载荷写 userData/browser-payloads/<sessionId>/<tool>-<时间戳>.txt；
-   *  成功返回绝对路径，失败返回 undefined。只记路径/字符数摘要，payload 正文
-   *  绝不入日志（scope browser 红线）。 */
+  /** 完整载荷写盘（fs 实现在 payloadSpill.ts）：独立成实例方法 = 保留「磁盘写
+   *  失败 → 调用方回落既有出口」的测试注入点（BrowserService.test.ts）。 */
   private spillPayload(
     sessionId: string,
     tool: string,
     text: string,
   ): string | undefined {
-    try {
-      const dir = join(
-        app.getPath("userData"),
-        "browser-payloads",
-        sessionId.replace(/[^A-Za-z0-9_-]/g, "_") || "anon",
-      );
-      mkdirSync(dir, { recursive: true });
-      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-      const file = join(dir, `${tool}-${stamp}-${randomBytes(2).toString("hex")}.txt`);
-      writeFileSync(file, text, "utf8");
-      this.prunePayloadDir(dir);
-      log.info("browser", "payload spilled to file", {
-        sessionId,
-        tool,
-        chars: text.length,
-        file,
-      });
-      return file;
-    } catch (err) {
-      log.warn("browser", "payload 落盘失败，调用方回落既有出口", {
-        sessionId,
-        tool,
-        chars: text.length,
-        error: err instanceof Error ? err.message : String(err),
-      });
-      return undefined;
-    }
-  }
-
-  /** 落盘目录只保留最近 PAYLOAD_KEEP_PER_SESSION 份（mtime 淘汰最旧，防无限堆积；
-   *  best-effort，失败不影响主流程）。 */
-  private prunePayloadDir(dir: string): void {
-    try {
-      const files = readdirSync(dir)
-        .filter((f) => f.endsWith(".txt"))
-        .map((f) => ({ f, mtime: statSync(join(dir, f)).mtimeMs }))
-        .sort((a, b) => b.mtime - a.mtime);
-      for (const old of files.slice(PAYLOAD_KEEP_PER_SESSION))
-        rmSync(join(dir, old.f), { force: true });
-    } catch {
-      /* best-effort 清理，不阻塞 */
-    }
+    return writePayloadFile(sessionId, tool, text);
   }
 
   /** 把页面绑定为会话活动页（new_page 等新建/切换路径共用）：摘旧监听、失效
-   *  旧 CDP 会话与 uid/敏感缓存；不负责关闭旧页（调用方按 ownsPage 决定）。 */
+   *  旧 CDP 会话与 uid/敏感缓存；不负责关闭旧页（调用方按 ownsPage 决定）。
+   *  openerId 仅动作作用域认领 popup 时传入（落账本，供后续落位使用）。 */
   private bindRefPage(
     sessionId: string,
     ref: PageRef,
     page: Page,
     ownsPage: boolean,
-  ): void {
-    ref.offPage?.();
+    openerId?: string,
+  ): PageRecord {
+    // 桶身份守卫：会话已回收/已换代（pages 里的桶不再是这个 ref）时绝不写桶，
+    // 否则迟到绑定会把页面挂到已释放会话上（迟到 newPage 的主要漏口）。
+    if (this.pages.get(sessionId) !== ref)
+      throw new Error("会话页面桶已回收，拒绝绑定");
+    if (this.sessionGate.isPageBlocked(page))
+      throw new Error("页面上一动作仍在收口，暂不可认领");
+    // 先同步认领/复核归属，再写 ref/watch：任何 await 之后其他会话可能已认领
+    // 同一 Page（TOCTOU）。ledger 已归他人时绝不把 ref.page 指过去。
+    const rec = this.ledger.bind(page, {
+      origin: "browser",
+      ownsPage,
+      owner: sessionId,
+      openerId,
+    });
+    if (rec.owner !== undefined && rec.owner !== sessionId)
+      throw new Error("页面已被其他会话认领，拒绝绑定");
+    if (rec.owner === undefined && !this.ledger.claim(rec.id, sessionId))
+      throw new Error("页面已被其他会话认领，拒绝绑定");
+    this.watchPage(sessionId, ref, page);
     void this.dropPageCdp(ref);
-    const onGone = () => this.onPageGone(sessionId, ref, page);
-    page.on("close", onGone);
-    page.on("crash", onGone);
-    ref.offPage = () => {
-      page.off?.("close", onGone);
-      page.off?.("crash", onGone);
-    };
     ref.page = page;
     ref.origin = "browser";
     ref.ownsPage = ownsPage;
@@ -2997,27 +3292,7 @@ export class BrowserService {
     ref.domInfo = undefined;
     ref.domInfoLoaders = undefined;
     ref.sensitiveUids.clear();
-  }
-
-  /** 点击后检测 target=_blank / window.open 产生的新标签并自动切换（managed
-   *  mode 下新页归本服务，release 时关闭；everyday 下只接管不关闭）。 */
-  private followNewTab(
-    sessionId: string,
-    ref: PageRef,
-    before: Set<Page>,
-  ): string {
-    if (ref.origin === "app" || isBuiltinHost(this.host)) return "";
-    const fresh = this.context()
-      .pages()
-      .find((p) => !p.isClosed() && !before.has(p));
-    if (!fresh) return "";
-    this.bindRefPage(sessionId, ref, fresh, this.host.mode === "managed");
-    void this.refreshPageInfo(ref, fresh);
-    log.info("browser", "new tab auto-followed after click", {
-      sessionId,
-      url: fresh.url(),
-    });
-    return `；检测到新标签页并已切换（${truncate(fresh.url(), 80)}）`;
+    return rec;
   }
 
   /** 页面坐标归一：默认把「最近截图像素坐标」换算回 CSS 视口；space='css' 原样。 */
@@ -3071,53 +3346,153 @@ export class BrowserService {
     }
   }
 
-  // ------------------------------------------------------------ 写后等待策略
+  // ------------------------------------------------------------ 动作作用域
 
-  /**
-   * 写动作后的统一等待。明确禁用 networkidle（长连接/轮询页面永不收敛）。
-   * - 导航窗口恒有（80ms 内触发导航则等 domcontentloaded，封顶 10s）；
-   * - 之后一律跑 DOM 静默 settle：settle=true（回执附快照）用完整 1.2s 预算，
-   *   settle=false（默认）封顶 600ms —— 消除「动作后立刻 snapshot 拿到中间态」，
-   *   等待失败/超时静默不阻塞回执。
-   */
-  private async waitAfterAction(
+  /** 创建动作作用域（spec §5.1）：监听先于动作装好，动作后由 afterAction 有界收敛。
+   *  快照作用页随 popup 认领切换（scope.activePage），不回落入参页。 */
+  private beginActionScope(
+    sessionId: string,
     ref: PageRef,
     page: Page,
-    sessionId: string,
-    settle: boolean,
-  ): Promise<void> {
-    try {
-      const nav = page
-        .waitForNavigation({
-          waitUntil: "domcontentloaded",
-          timeout: NAV_LOAD_CAP_MS,
-        })
-        .then(() => true)
-        .catch(() => false);
-      const triggered = await Promise.race([
-        nav,
-        sleep(NAV_WATCH_MS).then(() => false as const),
-      ]);
-      if (triggered) await nav;
-    } catch {
-      /* 页面在动作中关闭等，不阻塞回执 */
-    }
-    await this.settleDomQuiet(page, settle ? DOM_QUIET_CAP_MS : SETTLE_QUIET_CAP_MS);
-    if (!settle) {
-      this.refreshPageInfoAsync(ref, page, sessionId);
-      return;
-    }
-    await this.refreshPageInfo(ref, page);
+    kind: ActionKind,
+    includeSnapshot: boolean,
+    allowPopups = true,
+    pageLifecycle = true,
+  ): ActionScope {
+    const startedAt = Date.now();
+    const timings = {
+      navGraceMs: ACT_GRACE_KINDS.has(kind) ? ACT_NAV_GRACE_MS : 0,
+      navLoadCapMs: NAV_LOAD_CAP_MS,
+      settleCapMs: includeSnapshot ? DOM_QUIET_CAP_MS : SETTLE_QUIET_CAP_MS,
+      totalCapMs: ACT_TOTAL_POST_CAP_MS,
+      dialogCapMs: ACT_DIALOG_CAP_MS,
+    };
+    const scope = createActionScope(page, timings, {
+      waitNavigated: (p, signal) =>
+        this.waitActionNavigated(p, startedAt, timings.navLoadCapMs, signal),
+      settle: (p, capMs, signal) => settleDomQuiet(p, capMs, signal),
+      claimPopup: (popup, activate) => this.claimActionPopup(sessionId, ref, popup, activate),
+      // builtin 桥无 openerId（静态不可能有 Playwright popup）；app 页由 context 纳管；
+      // 导航/新建页档按 spec §5.2 不装 popup（只负责 dialog）。
+      popups: shouldWatchPopups(allowPopups, ref.origin, isBuiltinHost(this.host)),
+      pageLifecycle,
+    });
+    // 登记本会话在途作用域：turnEnded/releaseSession/断连可立即 abort（spec Δ7）。
+    this.actionScopes.add(sessionId, scope);
+    return scope;
   }
 
-  /** 有上限 DOM 静默稳定等待（自带 load 等待的写动作复用：navigate/reload/
-   *  new_page/select_page 等）：MutationObserver 静默 80ms 即返回，capMs 封顶；
-   *  evaluate 失败/超时一律静默吞掉，绝不阻塞动作回执。 */
-  private async settleDomQuiet(page: Page, capMs = SETTLE_QUIET_CAP_MS): Promise<void> {
+  /** 动作体统一收口：outcome 只写本 execute 的上下文；页面屏障等真实 actionSettled。 */
+  private async scoped<T>(
+    sessionId: string,
+    ref: PageRef,
+    scope: ActionScope,
+    execution: ExecutionContext,
+    action: () => Promise<T>,
+    opts?: { skipWait?: () => boolean },
+  ): Promise<T> {
+    execution.actionScope = scope;
+    execution.actionSettled = false;
+    void scope.actionSettled.then(() => {
+      if (execution.actionScope === scope) execution.actionSettled = true;
+    });
+    if (execution.write) this.sessionGate.trackWrite(sessionId, scope);
     try {
-      await Promise.race([page.evaluate(DOM_QUIET_SCRIPT), sleep(capMs)]);
+      return await runTrackedAction(scope, action, this.failedScopes);
+    } finally {
+      this.sessionGate.recordOutcome(execution, scope.outcome);
+      try {
+        await scope.afterAction({ skipWait: opts?.skipWait?.() === true });
+      } finally {
+        // 只在作用页仍是活动页时刷新（new_page 等动作会把 ref.page 换成新页）。
+        refreshActivePage(ref.page, scope, (page) =>
+          this.refreshPageInfoAsync(ref, page, sessionId),
+        );
+        await scope.dispose();
+        this.actionScopes.remove(sessionId, scope);
+      }
+    }
+  }
+
+  /** popup 事件回调内的同步认领（spec §5.1）：绑账本/桶 + 挂 close/crash；无 await 窗口。 */
+  private claimActionPopup(
+    sessionId: string,
+    ref: PageRef,
+    popup: Page,
+    activate: boolean,
+  ): void {
+    // 会话桶已被回收/换代：迟到 popup 绝不入账（更不得写回已释放会话）。
+    if (this.pages.get(sessionId) !== ref) return;
+    const openerId = this.ledger.idOf(ref.page);
+    if (activate) {
+      this.bindRefPage(
+        sessionId,
+        ref,
+        popup,
+        this.host.mode === "managed",
+        openerId,
+      );
+    } else {
+      // 后续 popup：只入账 + 挂 close/crash，不抢 ref.page；关闭时释放账本。
+      const rec = this.ledger.bind(popup, {
+        origin: "browser",
+        ownsPage: this.host.mode === "managed",
+        owner: sessionId,
+        openerId,
+      });
+      // popup 也可能已被其他会话先认领：绝不把对方页面挂进本会话监听。
+      if (rec.owner !== undefined && rec.owner !== sessionId) return;
+      if (rec.owner === undefined) this.ledger.claim(rec.id, sessionId);
+      const onGone = (): void => {
+        this.ledger.markStale(rec.id, "页面已关闭");
+        this.ledger.release(popup);
+      };
+      popup.once("close", onGone);
+      popup.once("crash", onGone);
+    }
+    this.sessionGate.trackPage(sessionId, popup);
+    void this.refreshPageInfo(ref, popup);
+    log.info("browser", "popup claimed during action", {
+      sessionId,
+      pageId: this.ledger.idOf(popup),
+    });
+  }
+
+  /** 等本次动作的文档就绪：managed/everyday 用 waitForLoadState（导航已 commit 时
+   *  立即返回，P3-D）；builtin 桥在跨域重定向链丢 Page.lifecycleEvent，改轮询文档
+   *  探针（同 gotoResolvingLostLifecycle 的兜底，但不要「文档年龄」判据 —— 动作期
+   *  已观察到导航，见 probeNavigatedDocument 的 requireFresh）。 */
+  private async waitActionNavigated(
+    page: Page,
+    startedAt: number,
+    capMs: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (!isBuiltinHost(this.host)) {
+      await page.waitForLoadState("domcontentloaded", {
+        signal,
+        timeout: capMs,
+      });
+      return;
+    }
+    let targetHost = "";
+    try {
+      targetHost = new URL(page.url()).hostname.toLowerCase();
     } catch {
-      /* 导航中途 evaluate 失败等，不阻塞回执 */
+      return; // 不可解析（about:blank 等）：没有可等的文档
+    }
+    const deadline = startedAt + capMs;
+    while (!signal.aborted && Date.now() < deadline) {
+      if (
+        await probeNavigatedDocument(
+          page,
+          targetHost,
+          Date.now() - startedAt,
+          false,
+        )
+      )
+        return;
+      await sleep(NAV_READY_POLL_MS);
     }
   }
 
@@ -3539,7 +3914,6 @@ export class BrowserService {
     sessionId: string,
     def: BrowserToolDef,
     args: Record<string, unknown>,
-    summary: string,
     reason: string,
     memKey?: string,
   ): Promise<boolean> {
@@ -3551,7 +3925,10 @@ export class BrowserService {
       );
       return false;
     }
-    const preview = await this.buildPreview(def, args, summary, sessionId);
+    // 审批面摘要（title + preview.summary）与审计面分离：upload 只给 basename，
+    // 完整路径不出主进程（手机端 ActionPreview 渲染 summary，spec §5.8）。
+    const approvalText = approvalSummary(def.name, args);
+    const preview = await this.buildPreview(def, args, approvalText, sessionId);
     const forcedApproval =
       def.name === "get_storage" && args.values === true;
     const approvalOptions: Array<{
@@ -3583,7 +3960,7 @@ export class BrowserService {
         turnId: 0,
         requestId,
         isQuestion: false,
-        title: `${L('[浏览器]', '[Browser]')} ${summary}`,
+        title: `${L('[浏览器]', '[Browser]')} ${approvalText}`,
         body: reason,
         options: approvalOptions,
         origin: "browser",
@@ -3609,6 +3986,12 @@ export class BrowserService {
     });
     return approved;
   }
+  /** 审批未通过出口（断连/拒绝文案见 approvalText.ts）。 */
+  private deniedByApproval(summary: string): { error: string; result: ToolResult } {
+    const d = approvalDenial(summary, !!this.pwBrowser?.isConnected());
+    return { error: d.error, result: textResult(d.text, true) };
+  }
+
   /** SessionManager 应答路由的落点（requestId 前缀 `browser:` 已被拦截判定）。
    *  'allow'/'allow_session' 判通过；'allow_session' 额外把本动作写入「本会话
    *  允许」记忆（有 memKey 可归键时）。 */
@@ -3616,399 +3999,85 @@ export class BrowserService {
     this.broker.answer(requestId, optionId);
   }
 
-  /** 审批卡动作回放素材：该会话标签页截图 + fill 敏感字段探测 + 外发知悉。 */
+  /** 审批卡动作回放素材：实现在 actionPreview.ts 叶子，门面签名不变。 */
   private async buildPreview(
     def: BrowserToolDef,
     args: Record<string, unknown>,
     summary: string,
     sessionId: string,
   ): Promise<BrowserActionPreview> {
-    const preview: BrowserActionPreview = {
-      tool: def.name,
-      tier: def.tier,
+    return buildActionPreview(
+      this as unknown as ActionPreviewHost,
+      def,
+      args,
       summary,
-    };
-    if (typeof args.selector === "string") preview.selector = args.selector;
-    if (typeof args.x === "number") preview.x = args.x;
-    if (typeof args.y === "number") preview.y = args.y;
-
-    if (await this.probeActionSensitive(sessionId, def, args))
-      preview.sensitive = true;
-
-    try {
-      const ref = this.refFor(sessionId);
-      const page = await this.sessionPage(sessionId, ref);
-      // 同一页面 2.5s 内已有截图则直接复用：连续写动作的审批卡不必每次现截。
-      if (
-        ref.screenshot &&
-        ref.screenshotAt > 0 &&
-        Date.now() - ref.screenshotAt < PREVIEW_SCREENSHOT_REUSE_MS
-      ) {
-        preview.previewImage = ref.screenshot;
-      } else {
-        const data = await this.captureJpeg(ref, page);
-        if (data) {
-          ref.screenshot = `data:image/jpeg;base64,${data}`;
-          ref.screenshotAt = Date.now();
-          preview.previewImage = ref.screenshot;
-        }
-      }
-      if (def.tier === "inspect") {
-        const wb = this.builtinWebBrowser();
-        const tabId = wb
-          ? await this.builtinTabIdForPage(sessionId, ref, page)
-          : undefined;
-        if (wb && tabId) {
-          const snap = await wb
-            .agentDebugSnapshot(sessionId, tabId)
-            .catch(() => null);
-          const category =
-            def.name === "get_console" || def.name === "get_console_errors"
-              ? "console"
-              : def.name === "get_network" || def.name === "get_network_errors"
-                ? "network"
-                : "localStorage";
-          const count =
-            def.name === "get_console" || def.name === "get_network"
-              ? clampInt(
-                  args.limit,
-                  BUDGET.devtoolsMaxLimit,
-                  BUDGET.devtoolsDefaultLimit,
-                )
-              : undefined;
-          preview.dataAccess = {
-            category,
-            title:
-              snap?.title ??
-              ((await page.title().catch(() => "")) || page.url()),
-            url: redactUrlForTool(snap?.url ?? page.url()),
-            count,
-            values: def.name === "get_storage" && args.values === true,
-            includeBody:
-              def.name === "get_network" && args.includeBody === true,
-          };
-          if (category === "localStorage") {
-            const storage = await wb
-              .agentStorageSnapshot(sessionId, tabId, false)
-              .catch(() => null);
-            const requestedKeys = Array.isArray(args.keys)
-              ? (args.keys as unknown[])
-                  .filter(
-                    (k): k is string => typeof k === "string" && !!k.trim(),
-                  )
-                  .map((k) => k.trim())
-              : undefined;
-            const allKeys = storage?.entries.map(([key]) => key) ?? [];
-            preview.dataAccess.count = requestedKeys
-              ? requestedKeys.length
-              : allKeys.length;
-            preview.dataAccess.keys = (requestedKeys ?? allKeys).slice(0, 12);
-          }
-        }
-      }
-    } catch {
-      /* 截图失败不阻塞审批 */
-    }
-
-    const engine = this.sessionInfo?.(sessionId)?.engine;
-    preview.outbound = {
-      captures:
-        def.tier === "inspect"
-          ? preview.dataAccess?.category === "localStorage"
-            ? "内置浏览器目标页 localStorage 键清单/键值（经脱敏兜底）"
-            : `内置浏览器目标页 ${preview.dataAccess?.category ?? "console/network"} 缓冲摘要`
-          : "当前页面截图与动作结果（回执文本/截图）",
-      endpoint: engine ? `${engine} 引擎的模型端点` : "当前会话引擎的模型端点",
-    };
-    return preview;
+      sessionId,
+    );
   }
 
   /** fill/fill_form 敏感目标探测（password/支付字段）：直通豁免判定与审批卡
    *  高亮共用同一份逻辑。uid 走最近快照重建的 sensitiveUids 集合（零 CDP 开销），
-   *  selector 走元素属性快照。 */
+   *  selector 走「只读解析现有页」探测（含未认领页 / builtin 活动 tab，不建页）。 */
   private async probeActionSensitive(
     sessionId: string,
     def: BrowserToolDef,
     args: Record<string, unknown>,
   ): Promise<boolean> {
-    const ref = this.refFor(sessionId);
-    if (def.name === "fill") {
-      if (typeof args.uid === "number" && ref.sensitiveUids.has(args.uid))
-        return true;
-      if (
-        typeof args.selector === "string" &&
-        (await this.probeSensitive(sessionId, args.selector))
-      )
-        return true;
-    }
-    if (def.name === "fill_form" && Array.isArray(args.fields)) {
-      for (const field of args.fields as Array<Record<string, unknown>>) {
-        if (typeof field?.uid === "number" && ref.sensitiveUids.has(field.uid))
-          return true;
-        if (
-          typeof field?.selector === "string" &&
-          field.selector &&
-          (await this.probeSensitive(sessionId, field.selector))
-        )
-          return true;
-      }
-    }
-    return false;
+    return probeActionSensitive(
+      this as unknown as ActionSensitiveHost,
+      sessionId,
+      def,
+      args,
+    );
   }
 
-  /** fill/fill_form 敏感字段探测：取目标元素属性快照走 isSensitiveTarget，失败不强求。 */
+  /** 审批前只读页面解析（实现与 fail-closed 探测在 probePage.ts 叶子）。 */
+  private resolveProbePage(sessionId: string): Promise<Page | undefined> {
+    return resolveProbePage(this as unknown as ProbePageHost, sessionId);
+  }
+
+  /** fill/fill_form 敏感字段探测：只读解析现有页后探测；无页返回 false。 */
   private async probeSensitive(
     sessionId: string,
     selector: string,
   ): Promise<boolean> {
     try {
-      const page = await this.sessionPage(sessionId, this.refFor(sessionId));
-      const attrs = await page
-        .$eval(selector, (el) => ({
-          type: el.getAttribute("type"),
-          name: el.getAttribute("name"),
-          id: el.getAttribute("id"),
-          autocomplete: el.getAttribute("autocomplete"),
-          "aria-label": el.getAttribute("aria-label"),
-          placeholder: el.getAttribute("placeholder"),
-        }))
-        .catch(() => null);
-      return !!attrs && isSensitiveTarget(attrs);
+      const page = await this.resolveProbePage(sessionId);
+      return page ? await probeSensitiveSelector(page, selector) : false;
     } catch {
       return false;
     }
   }
 
-  /** 截图压缩唯一出口：固定视口 + JPEG 质量，超预算丢弃（返回 undefined）。
-   *  8s 显式超时 + 关动画 —— 页面繁忙时默认 30s 超时会让引擎干等（线上日志实测）。
-   *  超时兜底：headed 受管 Chrome 被最小化/完全遮挡时 compositor 停止产帧，
-   *  默认 captureScreenshot（fromSurface:true）会等到超时（2026-08-13 线上连续
-   *  8s 超时实测：字体已加载、其余 CDP 动作全部正常，唯独截图挂起；探针
-   *  scripts/probe-screenshot-minimized.mjs 复现并验证兜底）；此时降级为直连
-   *  CDP `fromSurface:false` 离屏捕获（不依赖窗口可见状态，自带 6s 超时），
-   *  兜底也失败才抛原始错误。
-   *  路径自适应：兜底成功一次后改走「离屏优先」（最小化阶段不再每次白等 8s），
-   *  正常路径成功即切回（窗口恢复后回归等字体/关动画的高质量路径）。 */
-  private screenshotPreferOffscreen = false;
-
+  /** 截图与离屏降级：实现在 screenshot.ts 叶子，测试注入点签名不变。 */
   private async captureJpeg(
     ref: PageRef,
     page: Page,
   ): Promise<string | undefined> {
-    let buf: Buffer | undefined;
-    if (this.screenshotPreferOffscreen) {
-      buf = await this.captureJpegOffscreen(ref, page).catch(() => undefined);
-    }
-    if (!buf) {
-      try {
-        buf = await page.screenshot({
-          type: "jpeg",
-          quality: BUDGET.screenshotQuality,
-          timeout: 8_000,
-          animations: "disabled",
-        });
-        this.screenshotPreferOffscreen = false;
-      } catch (primaryErr) {
-        const fallback = await this.captureJpegOffscreen(ref, page).catch(
-          () => undefined,
-        );
-        if (!fallback) throw primaryErr;
-        if (!this.screenshotPreferOffscreen)
-          log.info(
-            "browser",
-            "screenshot recovered via offscreen CDP fallback",
-          );
-        this.screenshotPreferOffscreen = true;
-        buf = fallback;
-      }
-    }
-    const b64 = buf.toString("base64");
-    if (b64.length > BUDGET.screenshotDataUrlMaxChars) {
-      log.warn("browser", "screenshot exceeds budget, dropped", {
-        chars: b64.length,
-      });
-      return undefined;
-    }
-    // 记录截图像素 → CSS 视口映射：高 DPI 下两者不等，click_at/hover 需要反算。
-    try {
-      const shot = nativeImage.createFromBuffer(buf).getSize();
-      if (shot.width > 0 && shot.height > 0) {
-        let vp = page.viewportSize();
-        if (!vp || !vp.width || !vp.height) {
-          const inner = (await withTimeout(
-            page.evaluate('window.innerWidth + "," + window.innerHeight'),
-            BUILTIN_CDP_PROBE_TIMEOUT_MS,
-            "viewport query timed out",
-          ).catch(() => "")) as string;
-          const parts = inner.split(",").map(Number);
-          if (parts.length === 2 && parts[0]! > 0 && parts[1]! > 0)
-            vp = { width: parts[0]!, height: parts[1]! };
-        }
-        if (vp?.width && vp.height) {
-          ref.shotScale = {
-            shotW: shot.width,
-            shotH: shot.height,
-            cssW: vp.width,
-            cssH: vp.height,
-          };
-        }
-      }
-    } catch {
-      /* 映射失败只影响坐标反算，不阻塞截图 */
-    }
-    return b64;
+    return this.screenshot.captureJpeg(ref, page);
   }
 
-  /** 离屏截图兜底（captureJpeg 专用）：`fromSurface:false` 让 Chromium 离屏渲染
-   *  出帧，窗口最小化/被遮挡也能截图；6s 自超时（CDP send 本身无超时参数）。 */
-  private async captureJpegOffscreen(
-    ref: PageRef,
-    page: Page,
-  ): Promise<Buffer | undefined> {
-    const session = await this.getPageCdp(ref, page);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const res = await Promise.race([
-        session.send("Page.captureScreenshot", {
-          format: "jpeg",
-          quality: BUDGET.screenshotQuality,
-          fromSurface: false,
-        }),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error("offscreen screenshot timed out")),
-            6_000,
-          );
-        }),
-      ]);
-      return Buffer.from(res.data, "base64");
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
-  }
-
-  /** 导航与「文档就绪探针」赛跑。内置宿主（CDP 外接 Electron webContents）在跨域
-   *  重定向链上会丢 Page.lifecycleEvent —— playwright 的 domcontentloaded 档位永远
-   *  不满足，goto 必然等满超时并误报失败（2026-08-22 sample-web 会话实测：web.nav
-   *  did-finish-load +0.2~1.6s，goto 四连 30s 超时；独立浏览器与 connectOverCDP
-   *  探针均 <750ms 排除服务器慢）。探针走 page.evaluate 读当前文档状态 ——
-   *  execution context 不依赖生命周期事件（同会话 goto 超时后 evaluate 秒回）。
-   *  三条件齐备判「本次导航已完成」：
-   *    1) 已落在目标 host —— 重定向中间跳的短暂 complete 被此挡住；
-   *    2) readyState interactive/complete；
-   *    3) 当前文档年龄 < goto 已耗时-余量 —— 文档须在本次导航开始后才出现，
-   *       防同 host 慢导航时旧文档误判（前两条它同样满足）。
-   *  探针命中即放弃 goto 的 promise；goto 自身先 settle 则以它为准 —— 真实网络
-   *  错误照常抛出。 */
-  private async gotoResolvingLostLifecycle(
-    page: Page,
-    url: string,
-    timeoutMs: number,
-  ): Promise<void> {
-    let targetHost = "";
-    try {
-      targetHost = new URL(url).hostname.toLowerCase();
-    } catch {
-      targetHost = ""; // 不可解析 → 探针恒 false，交回 goto 自行报错
-    }
-    const startedAt = Date.now();
-    const gotoPromise = page.goto(url, {
-      waitUntil: "domcontentloaded",
-      timeout: timeoutMs,
-    });
-    const gotoSettled = gotoPromise.then(
-      () => true as const,
-      () => true as const,
-    );
-    for (;;) {
-      const settled = await Promise.race([
-        gotoSettled,
-        sleep(NAV_READY_POLL_MS).then(() => false as const),
-      ]);
-      if (settled) break;
-      if (
-        await this.probeNavigatedDocument(
-          page,
-          targetHost,
-          Date.now() - startedAt,
-        )
-      ) {
-        gotoPromise.catch(() => undefined); // 早退后其超时错误无人接 —— 显式吞掉防 unhandled rejection
-        return;
-      }
-    }
-    await gotoPromise;
-  }
-
-  /** 文档就绪探针：evaluate 挂了/超时/条件不齐一律视为「未就绪」（false）。 */
-  private async probeNavigatedDocument(
-    page: Page,
-    targetHost: string,
-    elapsedMs: number,
-  ): Promise<boolean> {
-    if (!targetHost) return false;
-    try {
-      const st = (await withTimeout(
-        page.evaluate(
-          `(() => { const nav = performance.getEntriesByType('navigation')[0];` +
-            ` return { href: location.href, rs: document.readyState,` +
-            ` ageMs: nav ? Math.round(performance.now() - nav.startTime) : null }; })()`,
-        ),
-        BUILTIN_CDP_PROBE_TIMEOUT_MS,
-        "导航就绪探针超时",
-      )) as { href?: unknown; rs?: unknown; ageMs?: unknown } | undefined;
-      if (!st || typeof st.href !== "string" || typeof st.rs !== "string")
-        return false;
-      let host = "";
-      try {
-        host = new URL(st.href).hostname.toLowerCase();
-      } catch {
-        return false;
-      }
-      if (host !== targetHost) return false;
-      if (st.rs !== "interactive" && st.rs !== "complete") return false;
-      if (
-        typeof st.ageMs !== "number" ||
-        st.ageMs > elapsedMs - NAV_READY_FRESH_MS
-      )
-        return false;
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  /** 页面信息刷新：写该会话的桶（面板经 focusSessionId 取焦点桶展示）。 */
+  /** 页面信息刷新：实现在 pageRuntime.ts 叶子，迟到结果不写回。 */
   private async refreshPageInfo(ref: PageRef, page: Page): Promise<void> {
-    ref.pageUrl = page.url();
-    ref.pageTitle = await page.title().catch(() => "");
+    return refreshRuntimePageInfo(this as unknown as PageRuntimeHost, ref, page);
   }
 
-  /** 快速路径只同步 URL，标题异步补（title() 是一次 CDP 往返，动作回执不等它）。 */
   private refreshPageInfoAsync(
     ref: PageRef,
     page: Page,
     sessionId: string,
   ): void {
-    ref.pageUrl = page.url();
-    void page
-      .title()
-      .then((title) => {
-        ref.pageTitle = title;
-        if (
-          this.pages.get(sessionId) === ref &&
-          ref.page === page &&
-          this.focusSessionId === sessionId
-        )
-          this.pushState();
-      })
-      .catch(() => undefined);
+    return refreshRuntimePageInfoAsync(
+      this as unknown as PageRuntimeHost,
+      ref,
+      page,
+      sessionId,
+    );
   }
 
   // ------------------------------------------------------------ 审计
 
-  /** 动作历史 + 日志：只记摘要（动作类型/目标选择器或坐标/耗时/成功否）；
-   *  截图、页面 DOM、输入文本内容绝不落盘。 */
+  /** 动作历史：实现在 actionHistory.ts 叶子，门面签名不变。 */
   private recordAction(
     def: BrowserToolDef,
     summary: string,
@@ -4017,178 +4086,6 @@ export class BrowserService {
     error?: string,
     sessionId?: string,
   ): void {
-    const record: BrowserActionRecord = {
-      sessionId,
-      id: `ba-${++this.seq}`,
-      tool: def.name,
-      tier: def.tier as BrowserToolTier,
-      summary,
-      at: Date.now(),
-      durationMs,
-      ok,
-      error,
-    };
-    this.actions.push(record);
-    if (this.actions.length > ACTION_HISTORY_MAX)
-      this.actions.splice(0, this.actions.length - ACTION_HISTORY_MAX);
-    log.info("browser", "tool executed", {
-      tool: def.name,
-      tier: def.tier,
-      summary,
-      durationMs,
-      ok,
-      ...(error ? { error: truncate(error, 200) } : {}),
-    });
-    this.pushState();
+    return this.actionHistory.record(def, summary, durationMs, ok, error, sessionId);
   }
-}
-
-// ------------------------------------------------------------ helpers
-
-/** CDP Accessibility.AXNode 的最小线型（只取用到的字段）。 */
-interface AxNodeWire {
-  nodeId: string;
-  ignored?: boolean;
-  role?: { value?: unknown };
-  name?: { value?: unknown };
-  value?: { value?: unknown };
-  properties?: Array<{ name: string; value?: { value?: unknown } }>;
-  childIds?: string[];
-  backendDOMNodeId?: number;
-}
-
-/** CDP DOM.Node 的最小线型（pierce:true 后含 contentDocument/shadowRoots）。 */
-interface DomNodeWire {
-  nodeName: string;
-  backendNodeId: number;
-  /** 文档节点携带 frameId（loaderId 折算的依据）。 */
-  frameId?: string;
-  /** 扁平 [name, value, ...] 数组。 */
-  attributes?: string[];
-  children?: DomNodeWire[];
-  contentDocument?: DomNodeWire;
-  shadowRoots?: DomNodeWire[];
-  templateContent?: DomNodeWire;
-}
-
-/** CDP Page.FrameTree 的最小线型。 */
-interface FrameTreeWire {
-  frame: { id: string; loaderId: string };
-  childFrames?: FrameTreeWire[];
-}
-
-function axValueText(v: { value?: unknown } | undefined): string {
-  const raw = v?.value;
-  return raw === undefined || raw === null ? "" : String(raw);
-}
-
-/** frameId → loaderId（Page.getFrameTree 递归）。 */
-function collectFrameLoaders(
-  tree: FrameTreeWire,
-  out = new Map<string, string>(),
-): Map<string, string> {
-  out.set(tree.frame.id, tree.frame.loaderId);
-  for (const c of tree.childFrames ?? []) collectFrameLoaders(c, out);
-  return out;
-}
-
-/** frame 树 loader 签名：frameId+loaderId 全量排序拼串 —— iframe 加载/主帧导航都会变。 */
-function loaderSignature(loaders: Map<string, string>): string {
-  return [...loaders.entries()]
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([frameId, loaderId]) => frameId + ":" + loaderId)
-    .join("|");
-}
-
-/** 走 pierce 后的 DOM 树：backendNodeId → loaderId（文档节点携带 frameId，
- *  子节点继承；根 #document 在新版 Chrome 下可能缺 frameId —— 调用侧传入
- *  主帧 loaderId 兜底）与 password 标记（input type=password 的 value 必须剥离）。 */
-function collectDomInfo(
-  node: DomNodeWire,
-  inheritedLoader: string | undefined,
-  loaderByFrame: Map<string, string>,
-  out: Map<number, DomInfoEntry>,
-): void {
-  let loader = inheritedLoader;
-  if (
-    node.nodeName === "#document" &&
-    node.frameId &&
-    loaderByFrame.has(node.frameId)
-  ) {
-    loader = loaderByFrame.get(node.frameId);
-  }
-  let password = false;
-  if (node.nodeName.toUpperCase() === "INPUT" && node.attributes) {
-    for (let i = 0; i + 1 < node.attributes.length; i += 2) {
-      if (
-        node.attributes[i]?.toLowerCase() === "type" &&
-        node.attributes[i + 1]?.toLowerCase() === "password"
-      ) {
-        password = true;
-        break;
-      }
-    }
-  }
-  out.set(node.backendNodeId, { loaderId: loader, password });
-  for (const c of node.children ?? [])
-    collectDomInfo(c, loader, loaderByFrame, out);
-  if (node.contentDocument)
-    collectDomInfo(node.contentDocument, loader, loaderByFrame, out);
-  for (const sr of node.shadowRoots ?? [])
-    collectDomInfo(sr, loader, loaderByFrame, out);
-  if (node.templateContent)
-    collectDomInfo(node.templateContent, loader, loaderByFrame, out);
-}
-
-function textResult(text: string, isError = false): ToolResult {
-  return {
-    content: [{ type: "text", text }],
-    ...(isError ? { isError: true } : {}),
-  };
-}
-
-/** 空白/新标签页判定（日常模式只认领这类页，绝不抢用户正在用的标签）。 */
-function isBlankPage(page: Page): boolean {
-  const u = page.url();
-  return (
-    !u ||
-    u === "about:blank" ||
-    u.startsWith("chrome://newtab") ||
-    u.startsWith("edge://newtab")
-  );
-}
-
-/* withTimeout / sleep 已下沉 util/async（全仓唯一实现）。 */
-
-/** 坐标参数归一：非有限数回落 0（validateArgs 已拦硬错，这里是防御）。 */
-function numArg(v: unknown, dflt: number): number {
-  return typeof v === "number" && Number.isFinite(v) ? v : dflt;
-}
-
-/** wait_for 超时预算：夹在 500ms 与 TOOL_TIMEOUT_MS 之间。 */
-function clampInt(v: unknown, max: number, fallback: number): number {
-  const n =
-    typeof v === "number" && Number.isFinite(v) ? Math.floor(v) : fallback;
-  return Math.max(1, Math.min(n, max));
-}
-
-/** 日志摘要用：URL → 小写 host；非法 URL 返回空。 */
-function hostOf(raw: string): string {
-  try {
-    return new URL(raw).hostname.toLowerCase();
-  } catch {
-    return "";
-  }
-}
-
-function clampWaitMs(v: unknown): number {
-  const n =
-    typeof v === "number" && Number.isFinite(v) ? Math.round(v) : 10_000;
-  return Math.max(500, Math.min(n, TOOL_TIMEOUT_MS));
-}
-
-/** extract_content 字符预算：夹在 500 与上限之间。 */
-function clampChars(v: unknown, max: number): number {
-  const n = typeof v === "number" && Number.isFinite(v) ? Math.round(v) : max;
-  return Math.max(500, Math.min(n, max));
 }

@@ -4,12 +4,38 @@
  * 依赖的握手面（Browser.getVersion / setAutoAttach 重放 / attachedToTarget /
  * getTargetInfo 回读 targetId）、页面会话命令转发与事件扇出、两个桥层拦截
  * （captureScreenshot → capturePage 原语；closeTarget 恒拒）、目标消失事件。
+ *
+ * S3-WC 追加（§5.5 / I10 / I11）：
+ *  - 在途 RPC 表：单命令超时（表驱动档位）、同 id 只发一个终态帧（respond 幂等）；
+ *  - 关停顺序：先 flush 终态帧（Bridge disposed）再 close(1001)，1s 内完成；
+ *  - 目标消失 / 会话 detach 必须结算该会话在途命令（Target closed / Session detached）；
+ *  - 错误文案白名单：后端 err.message（可能带 URL/路径）绝不透传；
+ *  - stop 期间在途 start 不得复活（lifecycle 代次）。
+ *
+ * 变异点与预期红（契约 203，已逐个实测变红再还原）：
+ *  - 删掉 beginRpc 的 timer → 「单命令超时」用例在 9999ms 处得到 resolved（该用例用假时钟
+ *    + Promise.race 判 pending，不靠「测试超时」当信号）；
+ *  - respond 不先删 pending → 「迟到应答」用例同 id 收到 2 帧（期望 1）；
+ *  - stop 跳过 flush（直接 dispose）→ stop-pending 用例收不到「Bridge disposed」；
+ *  - stop 只 wss.close()+http.close()（旧实现）→ stop-pending 用例 1s 内不返回（P1 实测挂）；
+ *  - dropSession/onTargets 不结算 pending → target-closed / session-detached 用例 1s 内
+ *    得到 'no-terminal-frame'（bounded 兜底，不挂 60s）；
+ *  - 状态类命令超时不额外 detach → state-timeout 用例收不到 detachedFromTarget；
+ *  - 透传 err.message → whitelist 用例拿到带 secret 路径的原文即红；
+ *  - 去掉 lifecycle 代次复读 → resurrect 用例 start 成功（不 reject）且 listeningPort 非 0；
+ *  - rpcTimeout 表退回单档 10s → timeout-table 用例红。
+ *  - stop 不做「入口同步关闸」（upgrade/connection 不查代次与 stopping）→ stop-window
+ *    用例里晚到的 WS 收到 101、stop 返回时仍未关闭（未纳管活动连接）；
+ *  - start 不等 stopping → start-during-stop 用例 start 早于 stop 落定，拿到将死旧端口。
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import net, { type Socket } from 'node:net';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import WebSocket from 'ws';
 
-import { BuiltinCdpBridge, type BuiltinBridgeTarget } from './builtinCdpBridge';
+import { BuiltinCdpBridge, rpcTimeoutMs, type BuiltinBridgeTarget } from './builtinCdpBridge';
+import { BuiltinBrowserHost } from './BuiltinBrowserHost';
 
 /** 测试用 targetId（真实环境 = tab 主 frame 的 CDP frame id；桥对 id 不透明，任意串即可）。 */
 const tid = (wc: number) => `frame-${wc}`;
@@ -18,20 +44,36 @@ vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-/** fake backend：目标集可变，命令回显，事件手动注入。 */
+/** fake backend：目标集可变，命令回显，事件手动注入；可挂起/抛错指定方法（超时与白名单用例）。 */
 function fakeBackend(initial: BuiltinBridgeTarget[] = []) {
   const state = {
     targets: [...initial],
     sent: [] as Array<{ wc: number; method: string; params: Record<string, unknown> }>,
     eventSubs: new Map<number, Set<(m: string, p: unknown) => void>>(),
     captures: [] as Array<{ wc: number; quality: number }>,
+    /** 这些方法的命令永不自行 settle（模拟 CDP 挂起）。 */
+    hang: new Set<string>(),
+    /** 这些方法直接抛错（模拟后端失败，错误文案可能带敏感信息）。 */
+    fail: new Map<string, Error>(),
+    /** 被挂起的命令（release 时按方法兑现）。 */
+    held: [] as Array<{ method: string; resolve: (v: unknown) => void; reject: (e: unknown) => void }>,
+    /** 命令到达桥侧的通知（假时钟用例不能用 setTimeout 轮询）。 */
+    onSend: undefined as ((method: string) => void) | undefined,
   };
   const backend = {
     listTargets: () => state.targets,
-    sendCdp: vi.fn(async (wc: number, method: string, params: Record<string, unknown>) => {
+    sendCdp: vi.fn((wc: number, method: string, params: Record<string, unknown>) => {
       state.sent.push({ wc, method, params });
-      if (method === 'Runtime.evaluate') return { result: { value: `echo:${String(params.expression)}` } };
-      return {};
+      state.onSend?.(method);
+      const failure = state.fail.get(method);
+      if (failure) return Promise.reject(failure);
+      if (state.hang.has(method)) {
+        return new Promise<unknown>((resolve, reject) => {
+          state.held.push({ method, resolve, reject });
+        });
+      }
+      if (method === 'Runtime.evaluate') return Promise.resolve({ result: { value: `echo:${String(params.expression)}` } });
+      return Promise.resolve({});
     }),
     onCdpEvent: (wc: number, cb: (m: string, p: unknown) => void) => {
       let set = state.eventSubs.get(wc);
@@ -53,6 +95,11 @@ function fakeBackend(initial: BuiltinBridgeTarget[] = []) {
     emit(wc: number, method: string, params: unknown): void {
       for (const cb of state.eventSubs.get(wc) ?? []) cb(method, params);
     },
+    /** 兑现被挂起的命令（验证「超时后迟到应答不得再发第二帧」）。 */
+    release(method: string, value: unknown = {}): void {
+      const i = state.held.findIndex((h) => h.method === method);
+      if (i >= 0) state.held.splice(i, 1)[0]!.resolve(value);
+    },
   };
   return { state, backend };
 }
@@ -68,10 +115,15 @@ class CdpClient {
   private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   readonly events: Array<{ method: string; params: Record<string, unknown>; sessionId?: string }> = [];
   /** 全部命令应答的原始 id/sessionId（按 id/sessionId 路由断言用）。 */
-  readonly responses: Array<{ id: number; sessionId?: string }> = [];
+  readonly responses: Array<{ id: number; sessionId?: string; error?: { message: string } }> = [];
+  /** 本端发出的命令（断言「哪个 id 收到几帧」用）。 */
+  readonly sent: Array<{ id: number; method: string; sessionId?: string }> = [];
+  /** 服务端关帧的 close code（stop 用例断言 1001）。 */
+  readonly closeCode: Promise<number>;
 
   private constructor(ws: WebSocket) {
     this.ws = ws;
+    this.closeCode = new Promise<number>((resolve) => ws.once('close', (code) => resolve(code)));
     ws.on('message', (data: Buffer | string) => {
       const msg = JSON.parse(String(data)) as {
         id?: number;
@@ -82,7 +134,7 @@ class CdpClient {
         sessionId?: string;
       };
       if (msg.id !== undefined) {
-        this.responses.push({ id: msg.id, sessionId: msg.sessionId });
+        this.responses.push({ id: msg.id, sessionId: msg.sessionId, error: msg.error });
         const p = this.pending.get(msg.id);
         if (!p) return;
         this.pending.delete(msg.id);
@@ -105,6 +157,7 @@ class CdpClient {
 
   send(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<unknown> {
     const id = ++this.seq;
+    this.sent.push({ id, method, sessionId });
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       this.ws.send(JSON.stringify({ id, method, params, ...(sessionId !== undefined ? { sessionId } : {}) }));
@@ -122,6 +175,7 @@ class CdpClient {
   }
 
   close(): Promise<void> {
+    if (this.ws.readyState === WebSocket.CLOSED) return Promise.resolve();
     return new Promise((resolve) => {
       this.ws.once('close', () => resolve());
       this.ws.close();
@@ -129,23 +183,42 @@ class CdpClient {
   }
 }
 
-async function withBridge(
-  initial: BuiltinBridgeTarget[],
-  fn: (ctx: { bridge: BuiltinCdpBridge; client: CdpClient; fb: ReturnType<typeof fakeBackend> }) => Promise<void>,
-): Promise<void> {
+async function connectBridge(initial: BuiltinBridgeTarget[]) {
   const fb = fakeBackend(initial);
   const bridge = new BuiltinCdpBridge(fb.backend);
   const port = await bridge.start();
   const res = await fetch(`http://127.0.0.1:${port}/json/version`);
   const meta = (await res.json()) as { webSocketDebuggerUrl?: string };
   const client = await CdpClient.connect(meta.webSocketDebuggerUrl!);
+  return { fb, bridge, client };
+}
+
+async function teardown(ctx: { bridge: BuiltinCdpBridge; client: CdpClient }): Promise<void> {
+  await ctx.client.close().catch(() => undefined);
+  await ctx.bridge.stop();
+}
+
+/**
+ * 收尾顺序：**先 stop 再 close 客户端**（旧 helper 是反的）。
+ * 反着来会先触发 ws close → conn.dispose 清空 pending，于是 flush 路径永远测不到
+ * （bridge.stop-pending / bridge.dispose-sendable 都会假绿）。
+ */
+async function withBridge(
+  initial: BuiltinBridgeTarget[],
+  fn: (ctx: { bridge: BuiltinCdpBridge; client: CdpClient; fb: ReturnType<typeof fakeBackend> }) => Promise<void>,
+): Promise<void> {
+  const ctx = await connectBridge(initial);
   try {
-    await fn({ bridge, client, fb });
+    await fn(ctx);
   } finally {
-    await client.close().catch(() => undefined);
-    await bridge.stop();
+    await ctx.bridge.stop();
+    await ctx.client.close().catch(() => undefined);
   }
 }
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe('BuiltinCdpBridge 协议面', () => {
   it('握手：Browser.getVersion 报内嵌 Chromium 版本；setAutoAttach 重放既有目标（targetInfo 带 browserContextId）', async () => {
@@ -321,5 +394,383 @@ describe('BuiltinCdpBridge 协议面', () => {
       // 消失后该目标命令直接报错（快速失败，不挂起）
       await expect(client.send('Runtime.evaluate', { expression: '1' }, autoSes)).rejects.toThrow();
     });
+  });
+});
+
+/** 等到命令在桥侧登记（backend 收到）后再做下一步：避免竞态导致的假绿/假红。
+ *  **不用 setTimeout 轮询**：假时钟用例里 setTimeout 被冻结，轮询会永远等不到。 */
+async function sentTo(fb: ReturnType<typeof fakeBackend>, method: string): Promise<void> {
+  if (fb.state.sent.some((s) => s.method === method)) return;
+  await new Promise<void>((resolve) => {
+    fb.state.onSend = (m) => {
+      if (m === method) resolve();
+    };
+  });
+}
+
+/** 让出事件循环（不依赖 setTimeout：假时钟用例里照样能用）。 */
+function yieldIo(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+/** 轮询等待某个条件成立（1s 封顶）：真实 WS/socket 事件是异步的，不能靠「立刻读」。 */
+async function waitFor(pred: () => boolean, ms = 1_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!pred()) {
+    if (Date.now() > deadline) throw new Error('condition not met in time');
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+/**
+ * 裸 TCP 客户端 + 手工 WS 升级请求（只用 HTTP 101 判「被接纳」，不进 ws 帧层）。
+ *
+ * 用途有二：
+ *  1) 造「已纳管但**不回 close 帧**」的连接 —— 服务端 stop 的 close 握手因此落到
+ *     250ms terminate 兜底，这段窗口里真实 HTTP server 仍在监听，正是要考的关停窗口；
+ *  2) 造「关停窗口内新来的升级请求」—— 断言它永远看不到 101，且 stop 返回时已关闭。
+ * `state` 是可变快照（事件异步到达），断言前用 waitFor 收敛。
+ */
+function rawConnect(port: number): {
+  socket: Socket;
+  state: { connected: boolean; saw101: boolean; closed: boolean };
+  connectedP: Promise<void>;
+} {
+  const socket = net.connect(port, '127.0.0.1');
+  const state = { connected: false, saw101: false, closed: false };
+  const connectedP = new Promise<void>((resolve, reject) => {
+    socket.once('connect', () => {
+      state.connected = true;
+      resolve();
+    });
+    socket.once('error', reject);
+  });
+  // 连上即发升级请求（服务端接受 → 101；关停窗口内 → 直接被 destroy）。
+  void connectedP
+    .then(() => {
+      socket.write(
+        'GET /cdp HTTP/1.1\r\n' +
+          `Host: 127.0.0.1:${port}\r\n` +
+          'Upgrade: websocket\r\n' +
+          'Connection: Upgrade\r\n' +
+          'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+          'Sec-WebSocket-Version: 13\r\n\r\n',
+      );
+    })
+    .catch(() => undefined);
+  socket.on('data', (d: Buffer) => {
+    if (d.toString('utf8').includes('101 Switching Protocols')) state.saw101 = true;
+  });
+  socket.on('close', () => {
+    state.closed = true;
+  });
+  // 关停窗口内被拒 = ECONNRESET / socket hang up，属预期：必须有人消费，否则 unhandled。
+  socket.on('error', () => undefined);
+  return { socket, state, connectedP };
+}
+
+/** 给「应立刻结算」的断言加上限：实现漏结算时 1s 内红，而不是挂到 60s 测试超时。 */
+function bounded<T>(promise: Promise<T>, fallback: string, ms = 1_000): Promise<T | string> {
+  return Promise.race([promise, new Promise<string>((resolve) => setTimeout(() => resolve(fallback), ms))]);
+}
+
+describe('BuiltinCdpBridge · RPC 结算与关停（S3-WC）', () => {
+  it('单命令超时表：Runtime.* 35s / 截图 20s / 导航与大页 15s / 其余 10s', () => {
+    expect(rpcTimeoutMs('Runtime.callFunctionOn')).toBe(35_000);
+    expect(rpcTimeoutMs('Runtime.evaluate')).toBe(35_000);
+    expect(rpcTimeoutMs('Page.captureScreenshot')).toBe(20_000);
+    expect(rpcTimeoutMs('Page.navigate')).toBe(15_000);
+    expect(rpcTimeoutMs('Page.reload')).toBe(15_000);
+    expect(rpcTimeoutMs('DOM.getDocument')).toBe(15_000);
+    expect(rpcTimeoutMs('Accessibility.getFullAXTree')).toBe(15_000);
+    expect(rpcTimeoutMs('Network.enable')).toBe(10_000);
+  });
+
+  it('后端永不 resolve：假时钟到档位上限即回 -32000「timed out after Nms」，迟到应答不再发第二帧', async () => {
+    const ctx = await connectBridge([target(42)]);
+    try {
+      await ctx.client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+      await ctx.client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+      const ses = ctx.client.events[0]!.params.sessionId as string;
+      // 用默认档（10s）的方法：同时证明「其余方法走默认上限」而不是某条特例档。
+      ctx.fb.state.hang.add('Network.enable');
+
+      // 切换到假时钟只覆盖 bridge 的 pending timer（ws 已建连，握手不受影响）。
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const id = ctx.client.sent.length + 1;
+      const outcome = ctx.client
+        .send('Network.enable', {}, ses)
+        .then(() => 'resolved', (e: Error) => e.message);
+      await sentTo(ctx.fb, 'Network.enable');
+
+      // 未到档位：不得提前回包（否则用例会看到 pending → 说明「没有 timer」）。
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(await Promise.race([outcome, Promise.resolve('pending')])).toBe('pending');
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await outcome).toBe('Network.enable timed out after 10000ms');
+      expect(vi.getTimerCount()).toBe(0);
+
+      // 迟到应答（超时后才 resolve）不得再发终态帧：同 id 恰好一帧。
+      ctx.fb.backend.release('Network.enable', {});
+      await yieldIo();
+      await yieldIo();
+      expect(ctx.client.responses.filter((r) => r.id === id)).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+      await teardown(ctx);
+    }
+  });
+
+  it('状态类命令超时：除超时错误外额外 detach 会话（半初始化会话不得继续接命令）', async () => {
+    const ctx = await connectBridge([target(42)]);
+    try {
+      await ctx.client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+      await ctx.client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+      const ses = ctx.client.events[0]!.params.sessionId as string;
+      // Runtime.enable 是桥层拦截命令（先 disable 再 enable）：第二条 forward 挂住。
+      ctx.fb.state.hang.add('Runtime.enable');
+
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const outcome = ctx.client
+        .send('Runtime.enable', {}, ses)
+        .then(() => 'resolved', (e: Error) => e.message);
+      await sentTo(ctx.fb, 'Runtime.enable');
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(await outcome).toBe('Runtime.enable timed out after 10000ms');
+      // 会话被摘：父会话（root）收到 detachedFromTarget；再用该 session 发命令 → not found。
+      await yieldIo();
+      expect(ctx.client.events.some((e) => e.method === 'Target.detachedFromTarget' && e.params.sessionId === ses)).toBe(true);
+      await expect(ctx.client.send('Runtime.evaluate', { expression: '1' }, ses)).rejects.toThrow(/not found/i);
+    } finally {
+      vi.useRealTimers();
+      await teardown(ctx);
+    }
+  });
+
+  it('stop 有在途命令：先收到该 id 的「Bridge disposed」终态帧，再收 close(1001)，1s 内完成', async () => {
+    const ctx = await connectBridge([target(42)]);
+    await ctx.client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+    await ctx.client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+    const ses = ctx.client.events[0]!.params.sessionId as string;
+    ctx.fb.state.hang.add('Runtime.evaluate');
+
+    const outcome = ctx.client
+      .send('Runtime.evaluate', { expression: '1' }, ses)
+      .then(() => 'resolved', (e: Error) => e.message);
+    await sentTo(ctx.fb, 'Runtime.evaluate');
+
+    const t0 = Date.now();
+    await ctx.bridge.stop();
+    const elapsed = Date.now() - t0;
+    expect(await bounded(outcome, 'no-terminal-frame')).toBe('Bridge disposed');
+    expect(elapsed).toBeLessThan(1_000);
+    // flush 的帧必须早于 close 送达（先 alive=false 再 flush 会丢帧）。
+    await expect(ctx.client.closeCode).resolves.toBe(1001);
+    expect(ctx.bridge.listeningPort).toBe(0);
+  });
+
+  it('目标消失：该会话在途命令回「Target closed」，并补发 detachedFromTarget', async () => {
+    await withBridge([target(42)], async ({ bridge, client, fb }) => {
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+      await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+      const ses = client.events[0]!.params.sessionId as string;
+      fb.state.hang.add('Runtime.evaluate');
+
+      const outcome = client.send('Runtime.evaluate', { expression: '1' }, ses).then(
+        () => 'resolved',
+        (e: Error) => e.message,
+      );
+      await sentTo(fb, 'Runtime.evaluate');
+
+      fb.state.targets = fb.state.targets.filter((t) => t.webContentsId !== 42);
+      bridge.notifyTargetsChanged();
+
+      expect(await bounded(outcome, 'no-terminal-frame')).toBe('Target closed');
+      await client.waitEvent((e) => e.method === 'Target.detachedFromTarget' && e.params.sessionId === ses);
+    });
+  });
+
+  it('会话 detach：该会话在途命令回「Session detached」（不是 Target closed）', async () => {
+    await withBridge([target(42)], async ({ client, fb }) => {
+      const { sessionId: manualSes } = (await client.send('Target.attachToTarget', { targetId: tid(42), flatten: true })) as {
+        sessionId: string;
+      };
+      fb.state.hang.add('Runtime.evaluate');
+
+      const outcome = client.send('Runtime.evaluate', { expression: '1' }, manualSes).then(
+        () => 'resolved',
+        (e: Error) => e.message,
+      );
+      await sentTo(fb, 'Runtime.evaluate');
+
+      await client.send('Target.detachFromTarget', { sessionId: manualSes });
+      expect(await bounded(outcome, 'no-terminal-frame')).toBe('Session detached');
+    });
+  });
+
+  it('错误文案白名单：后端 err.message 带路径/query 时回包只给「Command failed」', async () => {
+    await withBridge([target(42)], async ({ client, fb }) => {
+      await client.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+      await client.waitEvent((e) => e.method === 'Target.attachedToTarget');
+      const ses = client.events[0]!.params.sessionId as string;
+      fb.state.fail.set(
+        'Runtime.evaluate',
+        new Error("ENOENT: no such file or directory, stat '/home/u/secret/project/.env?token=abc'"),
+      );
+
+      const message = await client
+        .send('Runtime.evaluate', { expression: '1' }, ses)
+        .then(() => '', (e: Error) => e.message);
+      expect(message).toBe('Command failed');
+      expect(message).not.toContain('secret');
+      expect(message).not.toContain('token');
+    });
+  });
+
+  it('stop 期间在途 start：start 拒绝、listeningPort 归 0（桥不复活）', async () => {
+    const fb = fakeBackend([target(42)]);
+    const bridge = new BuiltinCdpBridge(fb.backend);
+
+    const started = bridge.start();
+    const stopped = bridge.stop();
+
+    await expect(started).rejects.toThrow(/aborted/i);
+    await stopped;
+    expect(bridge.listeningPort).toBe(0);
+  });
+
+  it('重复 stop 幂等：无连接时立即返回，不抛错', async () => {
+    const fb = fakeBackend();
+    const bridge = new BuiltinCdpBridge(fb.backend);
+    await bridge.start();
+    await bridge.stop();
+    await expect(bridge.stop()).resolves.toBeUndefined();
+    expect(bridge.listeningPort).toBe(0);
+  });
+});
+
+describe('BuiltinCdpBridge · 关停窗口与重启（lifecycle 负例）', () => {
+  it('stop 窗口内的新 WS 不得被接纳：入口同步关闸，stop 返回时无未纳管活动连接', async () => {
+    const fb = fakeBackend([target(42)]);
+    const bridge = new BuiltinCdpBridge(fb.backend);
+    const port = await bridge.start();
+
+    // 已纳管连接：裸客户端完成升级后**不回 close 帧** → stop 的 close 握手落到 250ms
+    // terminate 兜底。这段窗口里 http 仍在监听，下面的「新 WS」才真的落在 stop 窗口内
+    // （否则测到的只是「端口已关」，对未纳管残留毫无判别力）。
+    const managed = rawConnect(port);
+    await managed.connectedP;
+    await waitFor(() => managed.state.saw101);
+    expect(managed.state.saw101).toBe(true);
+
+    const stopping = bridge.stop();
+    // stop 入口已同步进入 stopping：此刻发起的升级请求必须被拒。
+    const late = rawConnect(port);
+    await late.connectedP;
+    expect(late.state.connected).toBe(true); // TCP 确实连到了仍在监听的 server
+
+    await stopping;
+
+    // 关键断言一（与事件到达时序无关）：晚到的升级从未被接纳 —— 没有 101。
+    expect(late.state.saw101).toBe(false);
+    // 关键断言二：stop 返回这一刻它已是关闭态（无未纳管活动连接）。
+    expect(late.state.closed).toBe(true);
+    expect(bridge.listeningPort).toBe(0);
+    // 已纳管的旧连接同样被收尾（flush → close → terminate 兜底）。
+    await waitFor(() => managed.state.closed);
+    managed.socket.destroy();
+
+    // stop 之后：旧端口不再接纳任何新连接（连接直接被拒，绝无 101）。
+    const after = rawConnect(port);
+    const outcome = await after.connectedP.then(
+      () => 'connected' as const,
+      () => 'refused' as const,
+    );
+    expect(outcome).toBe('refused');
+    expect(after.state.saw101).toBe(false);
+    after.socket.destroy();
+  });
+
+  it('stop 进行中调用 start：等 stopping 落定后才起新端点，不返回将死旧端口', async () => {
+    const fb = fakeBackend([target(42)]);
+    const bridge = new BuiltinCdpBridge(fb.backend);
+    const oldPort = await bridge.start();
+    // 撑开关停窗口（同上：不回 close 帧 → 250ms 兜底）。
+    const managed = rawConnect(oldPort);
+    await managed.connectedP;
+    await waitFor(() => managed.state.saw101);
+
+    const stopping = bridge.stop();
+    let stopDone = false;
+    void stopping.then(() => {
+      stopDone = true;
+    });
+    const starting = bridge.start();
+    const newPort = await starting;
+
+    // 顺序证据：start 必须等 stop 收尾之后才落定（旧实现会立刻返回旧端口 = 将死端口）。
+    expect(stopDone).toBe(true);
+    expect(newPort).toBeGreaterThan(0);
+    expect(bridge.listeningPort).toBe(newPort);
+
+    // 新端点真的可用：握手 + 命令往返都通（拿将死端口的话这里必然连不上）。
+    const client = await CdpClient.connect(`ws://127.0.0.1:${newPort}/cdp`);
+    const version = (await client.send('Browser.getVersion')) as { protocolVersion: string };
+    expect(version.protocolVersion).toBe('1.3');
+
+    await client.close();
+    await bridge.stop();
+    expect(bridge.listeningPort).toBe(0);
+    managed.socket.destroy();
+  });
+
+  it('stop 后 restart 再连接：新连接可用，旧连接不复活', async () => {
+    const fb = fakeBackend([target(42)]);
+    const bridge = new BuiltinCdpBridge(fb.backend);
+    const p1 = await bridge.start();
+    const c1 = await CdpClient.connect(`ws://127.0.0.1:${p1}/cdp`);
+
+    await bridge.stop();
+    await expect(c1.closeCode).resolves.toBe(1001);
+    expect(bridge.listeningPort).toBe(0);
+
+    const p2 = await bridge.start();
+    expect(p2).toBeGreaterThan(0);
+    expect(bridge.listeningPort).toBe(p2);
+    const c2 = await CdpClient.connect(`ws://127.0.0.1:${p2}/cdp`);
+    const version = (await c2.send('Browser.getVersion')) as { protocolVersion: string };
+    expect(version.protocolVersion).toBe('1.3');
+    // 新连接按新代走完整握手面（目标重放），桥状态没有跨代残留。
+    await c2.send('Target.setAutoAttach', { autoAttach: true, flatten: true });
+    await c2.waitEvent((e) => e.method === 'Target.attachedToTarget');
+
+    await bridge.stop();
+    await c2.close().catch(() => undefined);
+    expect(bridge.listeningPort).toBe(0);
+  });
+});
+
+describe('BuiltinBrowserHost · stop 期间在途 ensure 不复活桥（host.builtin-stop-resurrect）', () => {
+  it('stop 后迟到的 ensure 必须拒绝：桥不挂回宿主、目标监听不注册', async () => {
+    const listeners: Array<(() => void) | null> = [];
+    const webBrowser = {
+      setAgentTargetsListener: vi.fn((fn: (() => void) | null) => listeners.push(fn)),
+      agentListTargets: () => [],
+      agentCdpSend: async () => ({}),
+      agentCdpOn: () => () => undefined,
+      agentCaptureJpeg: async () => '',
+      browserUserAgent: () => 'UA',
+    };
+    const host = new BuiltinBrowserHost(webBrowser as never);
+
+    const ensuring = host.ensure();
+    host.stop(); // 在 ensure 的 bridge.start() await 期间叫停
+
+    await expect(ensuring).rejects.toThrow(/已停止/);
+    expect(host.running).toBe(false);
+    // 宿主从未采纳桥：没有注册过任何目标监听（注册了就等于桥复活、agent 侧仍有 running）。
+    // stop() 自己会以 null 摘监听，故这里只看「非空监听」。
+    expect(listeners.filter((fn) => fn !== null)).toEqual([]);
   });
 });

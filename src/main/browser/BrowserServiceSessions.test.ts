@@ -2,8 +2,8 @@
  * BrowserService 多会话隔离单测：每会话独立标签页（PageRef 分桶）、uid 注册表
  * 与快照底稿按会话隔离、focusSessionId 焦点、标签页关闭事件清桶、会话串行锁
  * （同会话排队/跨会话并发/审批等待不持锁）、releaseSession 资源清理、stop 清场。
- * electron / playwright-core / BrowserHost / logger 全部 mock，page 层用 fake
- * （goto/url/title/screenshot/evaluate/waitForNavigation/CDP send 罐装数据）。
+ * electron / playwright-core / BrowserHost / logger 全部 mock，page 层用共享替身
+ * （__fixtures__/fakePage.ts：goto/url/title/screenshot/evaluate/waitForNavigation + CDP 罐装数据）。
  */
 
 import { mkdtempSync } from 'node:fs';
@@ -37,6 +37,8 @@ vi.mock('../log/logger', () => ({
 }));
 
 import { BrowserService } from './BrowserService';
+// 共享 Page 替身 + CDP 罐装（契约 204）：原手抄 FakePage/fakeCdp 已收敛到 __fixtures__/fakePage.ts。
+import { FakePage, fakeCdpSession } from './__fixtures__/fakePage';
 import type { GrantMemory } from './policy';
 
 type Send = ReturnType<typeof vi.fn>;
@@ -59,109 +61,7 @@ function internals(svc: BrowserService): {
   return svc as unknown as ReturnType<typeof internals>;
 }
 
-// ------------------------------------------------------------ fake page 层
-
-/** 罐装 AX/DOM/FrameTree：每个 fake page 一个 tag（loaderId=L-<tag>、按钮名 <tag>-btn），
- *  两页产生的 uid 键天然不同，便于断言分桶互不串扰。 */
-class FakePage {
-  currentUrl = 'about:blank';
-  closed = false;
-  readonly gotoCalls: string[] = [];
-  closeCalls = 0;
-  /** 归属连接的上下文（实现的 snapshot/uid 回指经 page.context() 取 newCDPSession）。 */
-  ctx: { newCDPSession: (page: FakePage) => { send: Send; detach: Send } } | undefined;
-  private readonly handlers = new Map<string, () => void>();
-
-  constructor(readonly tag: string) {}
-
-  isClosed(): boolean {
-    return this.closed;
-  }
-  /** page.context()：归属 playwright 连接的 context。 */
-  context(): { newCDPSession: (page: FakePage) => { send: Send; detach: Send } } {
-    return this.ctx!;
-  }
-  async setViewportSize(): Promise<void> {}
-  on(ev: string, cb: () => void): void {
-    this.handlers.set(ev, cb);
-  }
-  async goto(url: string): Promise<void> {
-    this.gotoCalls.push(url);
-    this.currentUrl = url;
-  }
-  url(): string {
-    return this.currentUrl;
-  }
-  async title(): Promise<string> {
-    return `${this.tag}-title`;
-  }
-  async screenshot(): Promise<Buffer> {
-    return Buffer.from('jpeg-bytes');
-  }
-  async evaluate(): Promise<unknown> {
-    return undefined;
-  }
-  /** 永不导航：waitAfterAction 的 100ms 监听窗口自然超时放行。 */
-  waitForNavigation(): Promise<never> {
-    return new Promise(() => {});
-  }
-  readonly mouse = { wheel: async (): Promise<void> => {} };
-  async click(): Promise<void> {}
-  async fill(): Promise<void> {}
-  async $eval(): Promise<null> {
-    return null;
-  }
-  async close(): Promise<void> {
-    this.closeCalls++;
-    this.emitClose();
-  }
-  /** 模拟用户手关标签页/渲染进程崩溃。 */
-  emitClose(): void {
-    this.closed = true;
-    this.handlers.get('close')?.();
-  }
-}
-
-function fakeCdp(page: FakePage): { send: Send; detach: Send } {
-  return {
-    send: vi.fn(async (method: string) => {
-      switch (method) {
-        case 'Accessibility.getFullAXTree':
-          return {
-            nodes: [
-              {
-                nodeId: '1',
-                role: { value: 'RootWebArea' },
-                name: { value: '' },
-                childIds: ['2'],
-                backendDOMNodeId: 10,
-              },
-              { nodeId: '2', role: { value: 'button' }, name: { value: `${page.tag}-btn` }, backendDOMNodeId: 11 },
-            ],
-          };
-        case 'DOM.getDocument':
-          return {
-            root: {
-              nodeName: '#document',
-              backendNodeId: 1,
-              frameId: 'F1',
-              children: [{ nodeName: 'HTML', backendNodeId: 10, children: [{ nodeName: 'BUTTON', backendNodeId: 11 }] }],
-            },
-          };
-        case 'Page.getFrameTree':
-          return { frameTree: { frame: { id: 'F1', loaderId: `L-${page.tag}` } } };
-        case 'Page.captureScreenshot':
-          // captureJpeg 离屏兜底通道（fromSurface:false）。
-          return { data: Buffer.from('cdp-jpeg-bytes').toString('base64') };
-        case 'DOM.resolveNode':
-          return { object: { objectId: `obj-${page.tag}` } };
-        default:
-          return {};
-      }
-    }),
-    detach: vi.fn(async () => {}),
-  };
-}
+// ------------------------------------------------------------ fake page 层（共享替身）
 
 interface Harness {
   svc: BrowserService;
@@ -177,7 +77,8 @@ function harness(): Harness {
   (svc as unknown as { status: string }).status = 'running';
   const pages: FakePage[] = [];
   const newPage = vi.fn(async () => {
-    const p = new FakePage(`P${pages.length + 1}`);
+    // goto='navigate'：原手抄件语义（goto 同步更新 currentUrl，getState/list_pages 依赖它）。
+    const p = new FakePage(`P${pages.length + 1}`, { goto: 'navigate' });
     p.ctx = ctx;
     pages.push(p);
     return p;
@@ -185,7 +86,7 @@ function harness(): Harness {
   const ctx = {
     pages: () => pages.filter((p) => !p.closed),
     newPage,
-    newCDPSession: (page: FakePage) => fakeCdp(page),
+    newCDPSession: (page: FakePage) => fakeCdpSession(page),
   };
   (svc as unknown as { pwBrowser: unknown }).pwBrowser = {
     isConnected: () => true,
@@ -301,6 +202,29 @@ describe('每会话独立标签页（PageRef 分桶）', () => {
     expect(internals(svc).pages.get('s2')?.page).toBe(pages[1]);
     expect(pages[1]!.closed).toBe(false);
   });
+
+  it('pageClosed + reject 后 snapshot/list_pages 只消费本次执行事实', async () => {
+    // 变异点：恢复会话级 lastOutcome → 新页 snapshot 被前次 pageClosed 改写成结果未知。
+    const { svc, pages, newPage } = harness();
+    await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+    const oldPage = pages[0]!;
+    oldPage.click = async () => {
+      oldPage.emitClose();
+      throw new Error('Target closed');
+    };
+    const failed = await svc.execute('s1', 'click', { selector: '#gone' });
+    expect(failed.isError).toBe(true);
+    expect(textOf(failed)).toContain('结果未知');
+
+    const snapshot = await svc.execute('s1', 'snapshot', {});
+    expect(snapshot.isError).toBeUndefined();
+    expect(textOf(snapshot)).toContain('P2-btn');
+    expect(textOf(snapshot)).not.toContain('结果未知');
+    const listed = JSON.parse(textOf(await svc.execute('s1', 'list_pages', {}))) as Array<{ url: string }>;
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.url).toBe('about:blank');
+    expect(newPage).toHaveBeenCalledTimes(2);
+  });
 });
 
 // ------------------------------------------------------------ 会话串行锁
@@ -405,6 +329,31 @@ describe('releaseSession 会话回收', () => {
     expect((await svc.execute('s2', 'snapshot', {})).isError).toBeUndefined();
   });
 
+  it('pageid.release-owned-popups：click 开 popup 后 releaseSession 关 opener+popup（managed）', async () => {
+    // 变异点：releaseSession 只关 ref.page（popup）→ opener 漏关、成为无人认领页；
+    // 本用例 opener.closed 断言红。
+    const { svc, pages } = harness();
+    // managed 桶：popup 认领按 host.mode 判 ownsPage（mock 宿主未带 mode，显式补齐）。
+    (svc as unknown as { host: { mode: string } }).host.mode = 'managed';
+    await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+    const opener = pages[0]!;
+    const popup = new FakePage('POP', { goto: 'navigate', url: 'https://popup.example/' });
+    pages.push(popup);
+    opener.click = async () => {
+      opener.emitPopup(popup);
+    };
+
+    const clicked = await svc.execute('s1', 'click', { selector: '#open' });
+    expect(clicked.isError).toBeUndefined();
+    expect(internals(svc).pages.get('s1')?.page).toBe(popup);
+
+    await svc.releaseSession('s1');
+
+    expect(opener.closed).toBe(true);
+    expect(popup.closed).toBe(true);
+    expect(internals(svc).pages.has('s1')).toBe(false);
+  });
+
   it('挂起审批按拒绝收尾；串行锁在途段收尾后清残留', async () => {
     const { svc, send, order, gates } = lockHarness();
     svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'default' })) as never);
@@ -418,14 +367,42 @@ describe('releaseSession 会话回收', () => {
       released = true;
     });
     expect((await p1).isError).toBe(true); // 挂起审批被按拒绝收尾
-    // 在途执行段未收尾前 releaseSession 不返回
-    await new Promise((r) => setTimeout(r, 20));
-    expect(released).toBe(false);
+    // 新语义：releaseSession 不再无限等待在途执行段；快照调用被会话代次中止并
+    // 立即返回错误，锁尾随 run 释放（旧实现会一直等 gates[0]）。
+    await vi.waitFor(() => expect(released).toBe(true));
+    // p2 的 run 是测试桩（不响应 ActionScope）：放行桩后锁尾自然清理。
     gates[0]!();
-    await rel;
-    expect(released).toBe(true);
-    expect(internals(svc).locks.has('s1')).toBe(false); // 锁残留清掉
     await p2;
+    await rel;
+    await vi.waitFor(() => expect(internals(svc).locks.has('s1')).toBe(false));
+  });
+
+  it('在途 newPage 期间 releaseSession：收尾页被关闭，不留无人认领页（await 前取 ownsPage 即红）', async () => {
+    // 变异点：refOwns/owned 在 `await ref.creating` 之前取值（旧实现）→ 新页只被
+    // 标 stale/release 而不 close，成为其他会话 list 可见的无人认领页。
+    const { svc, pages, newPage } = harness();
+    let resolveNew!: (p: FakePage) => void;
+    newPage.mockImplementationOnce(
+      () => new Promise<FakePage>((resolve) => { resolveNew = resolve; }),
+    );
+
+    const pending = svc.execute('s1', 'navigate_page', { url: 'https://late.example/' });
+    await vi.waitFor(() => expect(newPage).toHaveBeenCalledTimes(1));
+
+    const rel = svc.releaseSession('s1');
+    const late = new FakePage('LATE', { goto: 'navigate' });
+    pages.push(late);
+    resolveNew(late);
+    await rel;
+    await pending.catch(() => undefined);
+
+    expect(late.closed).toBe(true);
+    expect(late.closeCalls).toBe(1);
+    expect(internals(svc).pages.has('s1')).toBe(false);
+
+    // 其他会话 list 不到该页（若漏关，listBrowserPages 会把它当未认领页列出）。
+    const list = textOf(await svc.execute('s2', 'list_pages', {}));
+    expect(list).not.toContain('late.example');
   });
 
   it('幂等：重复 release 不抛错；空 sessionId 直接返回', async () => {
@@ -434,6 +411,91 @@ describe('releaseSession 会话回收', () => {
     await svc.releaseSession('s1');
     await expect(svc.releaseSession('s1')).resolves.toBeUndefined();
     await expect(svc.releaseSession('')).resolves.toBeUndefined();
+  });
+});
+
+describe('迟到页面与执行守卫（release/stop 在 await 窗口内发生）', () => {
+  it('sessionPage.viewport-race：newPage 返回后 viewport 期间 stop → 迟到页安全关闭、不入桶、不导航', async () => {
+    // 变异点：viewport 之后再 bind/claim 或不做代次复核（旧实现）→ 迟到页留在
+    // 已清场的会话桶里继续导航；closed/gotoCalls/pages.size 三处红。
+    const { svc, pages, newPage } = harness();
+    let releaseViewport!: () => void;
+    const viewportGate = new Promise<void>((resolve) => {
+      releaseViewport = resolve;
+    });
+    newPage.mockImplementationOnce(async () => {
+      const p = new FakePage('LATE', { goto: 'navigate' });
+      p.setViewportSize = () => viewportGate;
+      pages.push(p);
+      return p;
+    });
+
+    const pending = svc.execute('s1', 'navigate_page', {
+      url: 'https://late.example/',
+    });
+    await vi.waitFor(() => expect(newPage).toHaveBeenCalledTimes(1));
+    // bindRefPage 已把迟到页写进桶（viewport 前完成）—— 证明复核点在 viewport 之后。
+    await vi.waitFor(() =>
+      expect(internals(svc).pages.get('s1')?.page).toBe(pages[0]),
+    );
+    const late = pages[0]!;
+
+    const stopping = svc.stop();
+    releaseViewport();
+    await stopping;
+    const result = await pending;
+
+    await vi.waitFor(() => expect(late.closed).toBe(true));
+    expect(result.isError).toBe(true);
+    // 调用方可能先收到 abort 竞速回执（stop 中止在途执行），两者都表示未执行。
+    expect(textOf(result)).toMatch(/动作已被中断|会话已回收或回合已结束/);
+    expect(late.closeCalls).toBe(1); // 只关一次（不重复关/不漏关）
+    expect(late.gotoCalls).toEqual([]); // 绝不导航
+    expect(internals(svc).pages.size).toBe(0); // 不入账
+  });
+
+  it('pageTools.new-page-release-race：new_page 在途 release 后迟到页被安全丢弃，不留已释放会话页面', async () => {
+    // 变异点：runNewPage 在 newPage 返回后不复核执行上下文（旧实现）→ 迟到页被
+    // bind 进已释放会话、继续 goto，其他会话 list 也能看到它；三处红。
+    const { svc, pages, newPage } = harness();
+    await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+    let resolveNew!: (p: FakePage) => void;
+    newPage.mockImplementationOnce(
+      () =>
+        new Promise<FakePage>((resolve) => {
+          resolveNew = resolve;
+        }),
+    );
+
+    const pending = svc.execute('s1', 'new_page', {
+      url: 'https://late.example/',
+    });
+    await vi.waitFor(() => expect(newPage).toHaveBeenCalledTimes(2));
+    const rel = svc.releaseSession('s1');
+    const late = new FakePage('LATE2', { goto: 'navigate' });
+    pages.push(late);
+    resolveNew(late);
+
+    await rel;
+    const result = await pending;
+    await vi.waitFor(() => expect(late.closed).toBe(true));
+
+    expect(result.isError).toBe(true);
+    expect(late.closeCalls).toBe(1);
+    expect(late.gotoCalls).toEqual([]); // 已释放会话的迟到页绝不导航
+    expect(internals(svc).pages.has('s1')).toBe(false);
+    const list = textOf(await svc.execute('s2', 'list_pages', {}));
+    expect(list).not.toContain('late.example');
+  });
+
+  it('pageTools.new-page-twice：连续两次 new_page 仍都成功（守卫不误杀同回合第二次建页）', async () => {
+    const { svc, pages } = harness();
+    await svc.execute('s1', 'navigate_page', { url: 'https://a.example/' });
+    const first = await svc.execute('s1', 'new_page', {});
+    const second = await svc.execute('s1', 'new_page', {});
+    expect(first.isError).toBeUndefined();
+    expect(second.isError).toBeUndefined();
+    expect(internals(svc).pages.get('s1')?.page).toBe(pages[2]);
   });
 });
 

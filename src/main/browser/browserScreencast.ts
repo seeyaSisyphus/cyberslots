@@ -16,8 +16,27 @@
 import type { CDPSession, Page } from "playwright-core";
 
 import { log } from "../log/logger";
+import { withTimeout } from "../util/async";
+import { stripUrlSensitive } from "./policy";
+import {
+  ActionOverlay,
+  type ActionOverlayDeps,
+  type OverlayPhase,
+} from "./actionOverlay";
 
 const SCOPE = "browser";
+
+/** 观测帧 URL 元数据脱敏：剥 query/hash/凭据，仅 http(s) 外发。 */
+export function redactUrlForMeta(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return undefined;
+  } catch {
+    return undefined;
+  }
+  return stripUrlSensitive(raw);
+}
 
 /** 推流画质档位（hub 按网络反馈逐档降级/回升）。 */
 export interface ScreencastProfile {
@@ -54,8 +73,12 @@ export interface BrowserScreencastDeps {
   resolvePage: () => Promise<Page>;
   /** 每帧读取标题/URL（已脱敏）。 */
   getMeta: () => { title?: string; url?: string };
+  /** 动作标注几何；缺省 = 该 cast 不注入（computer/测试路径）。 */
+  overlay?: ActionOverlayDeps;
 }
 
+/** CDP 启停/分离的单命令预算：目标页挂起时不得把 start/stop/release 永久拖住。 */
+const CDP_OP_TIMEOUT_MS = 3_000;
 /** cast 启动后迟迟无帧的看门狗窗口（超时切 poll 兜底）。 */
 const CAST_WATCHDOG_MS = 2500;
 /** cast 曾有帧后停流的判停窗口（最小化/遮挡 → 切 poll 继续出图）。 */
@@ -99,6 +122,8 @@ export class BrowserScreencast {
   private pollInFlight = false;
   private pollFails = 0;
   private pausedEmitted = false;
+  /** 动作标注句柄（per-cast；start 末尾 attach，stop 首部 detach）。 */
+  private overlay: ActionOverlay | undefined;
   private readonly onPageGone = (): void => {
     this.onState({ paused: true, reason: "error", message: "page closed" });
     void this.stop();
@@ -109,13 +134,20 @@ export class BrowserScreencast {
     private readonly profile: ScreencastProfile,
     private readonly onFrame: (f: ScreencastFrameOut) => void,
     private readonly onState: (s: ScreencastStateOut) => void,
-  ) {}
+  ) {
+    // 只建对象、不绑页：attach 在 start() 末尾（stop-during-start 不会 attach-after-stop）。
+    if (this.deps.overlay) this.overlay = new ActionOverlay(this.deps.overlay);
+  }
 
   async start(): Promise<void> {
     const page = await this.deps.resolvePage();
     if (this.stopped) return;
     this.page = page;
-    const cdp = await page.context().newCDPSession(page);
+    const cdp = await withTimeout(
+      Promise.resolve(page.context().newCDPSession(page)),
+      CDP_OP_TIMEOUT_MS,
+      "newCDPSession timed out",
+    );
     if (this.stopped) {
       await cdp.detach().catch(() => undefined);
       return;
@@ -127,20 +159,62 @@ export class BrowserScreencast {
     page.once("close", this.onPageGone);
     page.once("crash", this.onPageGone);
     try {
-      await cdp.send("Page.startScreencast", {
-        format: "jpeg",
-        quality: this.profile.quality,
-        maxWidth: this.profile.maxWidth,
-        maxHeight: this.profile.maxHeight,
-        everyNthFrame: 1,
-      });
+      await withTimeout(
+        cdp.send("Page.startScreencast", {
+          format: "jpeg",
+          quality: this.profile.quality,
+          maxWidth: this.profile.maxWidth,
+          maxHeight: this.profile.maxHeight,
+          everyNthFrame: 1,
+        }),
+        CDP_OP_TIMEOUT_MS,
+        "Page.startScreencast timed out",
+      );
+      // send 等待期间可能已 stop：不得再 armWatchdog/attach（审计 minor）。
+      if (this.stopped) return;
       this.armWatchdog();
       log.info(SCOPE, "screencast started", { quality: this.profile.quality, maxWidth: this.profile.maxWidth });
     } catch (err) {
       // 命令本身被拒（极端：桥/内核版本差异）→ 直接 poll 兜底，不判死刑。
       log.warn(SCOPE, "startScreencast rejected; entering poll mode", { error: err instanceof Error ? err.message : String(err) });
+      if (this.stopped) return;
       this.enterPoll();
     }
+    // 所有 await 之后、且 stop-during-start 已早退时才绑页：避免 attach-after-stop。
+    if (this.stopped) return;
+    this.overlay?.attach(page);
+  }
+
+  /** 动作前标注：page 必须是本 cast 的页；stopped/closed 直接返回；绝不 reject。 */
+  async annotate(
+    page: Page,
+    name: string,
+    args: Record<string, unknown>,
+    phase?: OverlayPhase,
+  ): Promise<void> {
+    try {
+      if (!this.overlay || this.stopped || !this.page || page !== this.page || page.isClosed())
+        return;
+      await this.overlay.announce(name, args, this.effectiveIntervalMs(), phase);
+    } catch {
+      /* 绝不冒泡：标注失败不得改变动作回执 */
+    }
+  }
+
+  /** 截图前隐藏；无 overlay 时 O(1)；绝不阻塞截图。 */
+  async hideOverlay(): Promise<void> {
+    try {
+      await this.overlay?.hide();
+    } catch {
+      /* 绝不阻塞截图 */
+    }
+  }
+
+  /** cast=intervalMs；poll=max(intervalMs, 800)（截图是主动抓取，比 cast 贵）。 */
+  private effectiveIntervalMs(): number {
+    return this.mode === "poll"
+      ? Math.max(this.profile.intervalMs, POLL_MIN_INTERVAL_MS)
+      : this.profile.intervalMs;
   }
 
   private armWatchdog(): void {
@@ -252,7 +326,17 @@ export class BrowserScreencast {
           timer = setTimeout(() => reject(new Error("poll screenshot timed out")), 6000);
         }),
       ]);
+      // 截图 await 期间可能已 stop：迟到的 poll 帧不得再写入（审计 major）。
+      if (this.stopped || !this.cdp) return;
+      const recovering = this.pollFails > 0;
       this.pollFails = 0;
+      if (recovering && this.pollTimer) {
+        clearInterval(this.pollTimer);
+        this.pollTimer = setInterval(
+          () => void this.pollTick(),
+          Math.max(this.profile.intervalMs, POLL_MIN_INTERVAL_MS),
+        );
+      }
       const buf = Buffer.from(res.data, "base64");
       const size = jpegSize(buf);
       const vp = this.page && !this.page.isClosed() ? this.page.viewportSize() : null;
@@ -269,6 +353,7 @@ export class BrowserScreencast {
         ...(meta.url ? { url: meta.url } : {}),
       });
     } catch (err) {
+      if (this.stopped) return;
       this.pollFails++;
       if (this.pollFails >= POLL_FAIL_THRESHOLD && !this.pausedEmitted) {
         this.pausedEmitted = true;
@@ -295,6 +380,10 @@ export class BrowserScreencast {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    // 先置 stopped 再 detach：detach 是同步 fire-and-forget，不阻塞 CDP stop；
+    // 期间迟到的 annotate 因 stopped=true 直接返回，不会在停流后注入。
+    this.overlay?.detach();
+    this.overlay = undefined;
     if (this.watchdog) clearTimeout(this.watchdog);
     if (this.stallTimer) clearTimeout(this.stallTimer);
     if (this.pendingTimer) clearTimeout(this.pendingTimer);
@@ -307,8 +396,15 @@ export class BrowserScreencast {
     const cdp = this.cdp;
     this.cdp = undefined;
     if (cdp) {
-      if (this.mode === "cast") await cdp.send("Page.stopScreencast").catch(() => undefined);
-      await cdp.detach().catch(() => undefined);
+      if (this.mode === "cast")
+        await withTimeout(
+          cdp.send("Page.stopScreencast"),
+          CDP_OP_TIMEOUT_MS,
+          "Page.stopScreencast timed out",
+        ).catch(() => undefined);
+      await withTimeout(cdp.detach(), CDP_OP_TIMEOUT_MS, "CDP detach timed out").catch(
+        () => undefined,
+      );
     }
   }
 }
