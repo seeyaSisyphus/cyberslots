@@ -29,6 +29,11 @@ import {
   OMP_BASE_EFFORTS,
   planModeSupported,
 } from '@shared/types';
+import {
+  isPermissionModeSupported,
+  normalizePermissionMode,
+  permissionModesFor,
+} from '@shared/permissionModes';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { isVirtualPath } from '@shared/virtualPath';
 import { SUBAGENT_CAPABLE_ENGINES, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
@@ -1533,7 +1538,12 @@ export class SessionManager {
       // antigravity 冻结：远端行为保持现状，不套用该兜底。
       effort: req.effort || (req.engine === 'antigravity' ? undefined : settings.engineDefaults?.[req.engine]?.effort) || undefined,
       // antigravity headless 无法交互式审批 → 默认自动放行（否则工作区外读写/shell 均被软拒）。
-      permissionMode: req.permissionMode ?? (req.engine === 'antigravity' ? 'auto' : settings.defaultPermissionMode),
+      // 其余引擎的候选档必须经权限能力真源收敛：全局 defaultPermissionMode=auto/yolo
+      // 时，Pi（无权限面）只能是 default，否则 adapter 启动前会投影出不可用的档。
+      permissionMode: normalizePermissionMode(
+        req.engine,
+        req.permissionMode ?? (req.engine === 'antigravity' ? 'auto' : settings.defaultPermissionMode),
+      ),
       // dsh 会话按 preset 分档：minimal 未挂载 plan-mode，恒不进 Plan；
       // 其余档位尊重请求/全局默认的 Plan 开关（dsh 的 /plan 通道已接通，见
       // DshAdapter.setPlanMode）。非 dsh 引擎按矩阵判定。
@@ -3664,7 +3674,9 @@ export class SessionManager {
       agentPreset: src.meta.agentPreset,
         subagentOverrides: src.meta.subagentOverrides,
 
-      permissionMode: src.meta.permissionMode,
+      // fork 沿源会话引擎：权限档也要经能力真源收敛（旧盘 Pi 会话可能残留
+      // auto/yolo，直接复制会让分支在 adapter 启动前继续投影出不可用的档）。
+      permissionMode: normalizePermissionMode(src.meta.engine, src.meta.permissionMode),
       planMode: planModeSupported(src.meta.engine, src.meta.agentPreset) ? src.meta.planMode : false,
       engineSessionId: fileFork.engineSessionId ?? native?.engineSessionId, // undefined → fresh session on revive
       forkPendingFromId: fileFork.forkPendingFromId ?? lazyFork?.threadId,
@@ -4551,7 +4563,12 @@ export class SessionManager {
         //（按钮已按新 preset 隐藏，但态本身是错的）。
         src.meta.planMode = src.meta.planMode === true && planModeSupported(engine, targetPreset);
       }
-      src.meta.permissionMode = engine === 'antigravity' ? 'auto' : src.meta.permissionMode;
+      // 目标引擎的权限值域：antigravity 保持既有 headless auto；其余沿用源档，
+      // 但必须按目标引擎能力收敛（codex auto → Pi 只能 default）。
+      src.meta.permissionMode = normalizePermissionMode(
+        engine,
+        engine === 'antigravity' ? 'auto' : src.meta.permissionMode,
+      );
       // 上下文窗口**必须随引擎一起换**：旧引擎的窗口对新引擎是错的 —— 留着不只是
       // 显示错，还会被 `replaySeedBudgetFor` / `startRuntimeInner` 的 knownWindow
       // 拿去给新引擎算种子预算，旁路 40k 地板保护。解析到就写目标窗口，解析不到
@@ -4746,8 +4763,12 @@ export class SessionManager {
       // dsh agent preset：由 resolveSwitchTarget 单一真源解析（非 dsh 目标恒
       // undefined，故切到 claude 等不会残带）。
       agentPreset: targetPreset,
-      // antigravity headless 默认自动放行（同 create；无法交互式审批）。
-      permissionMode: engine === 'antigravity' ? 'auto' : src.meta.permissionMode,
+      // antigravity headless 默认自动放行（同 create；无法交互式审批）；其余目标
+      // 沿用源档但按目标引擎能力收敛（codex auto → Pi 只能 default）。
+      permissionMode: normalizePermissionMode(
+        engine,
+        engine === 'antigravity' ? 'auto' : src.meta.permissionMode,
+      ),
       planMode: planModeSupported(engine, targetPreset) ? src.meta.planMode : false,
       // 上下文窗口：目标引擎 + 目标模型（切换后）的窗口 —— 分支会话没有它就没有
       // 上下文环（2026-10-02 报障）。解析不到（目录未就绪 / 引擎不报）保持诚实
@@ -6091,8 +6112,20 @@ export class SessionManager {
     log.info('session', 'session effort set', { sessionId, effort: next });
   }
 
+  /** 权限档写入口。值域由 `@shared/permissionModes` 单一真源判定 —— 即便 adapter
+   *  尚未启动（无 setMode 可调）也不得把不支持的档写进 meta：否则手机端在会话
+   *  启动前就能发起 setMode，adapter 启动后再报错/回弹（M6 审查）。 */
   async setMode(sessionId: string, mode: PermissionMode): Promise<PermissionMode> {
     const s = this.require(sessionId);
+    if (!isPermissionModeSupported(s.meta.engine, mode)) {
+      const available = permissionModesFor(s.meta.engine).join('/');
+      throw new Error(
+        L(
+          `${ENGINE_LABELS[s.meta.engine]} 不支持权限模式 ${mode}（可用：${available}）`,
+          `${ENGINE_LABELS[s.meta.engine]} does not support permission mode "${mode}" (available: ${available})`,
+        ),
+      );
+    }
     if (s.starting) await s.starting;
     await s.adapter?.setMode(mode);
     s.meta.permissionMode = mode;
@@ -11227,6 +11260,7 @@ export class SessionManager {
       if (!existsSync(this.metaFile)) return;
       const metas = JSON.parse(readFileSync(this.metaFile, 'utf8')) as SessionMeta[];
       let engineMigrated = false;
+      let permissionModeMigrated = false;
       for (const meta of metas) {
         // 引擎正名迁移（幂等）：旧 id `omp-rpc` → `omp`（2026-10-21）。
         // 必须先于 planModeSupported：omp 无 plan 轴（PLAN_MODE_SUPPORT=false）。
@@ -11270,6 +11304,14 @@ export class SessionManager {
           meta.permissionMode = 'default';
           meta.planMode = true;
         }
+        // 权限档迁移：旧全局默认（auto/yolo）可能给 Pi 留下其不支持的档 —— Pi 核心
+        // 没有权限面，值域只有 default。载入即收敛并落盘，否则重启后 adapter 未启动
+        // 的窗口期会继续把不可用档投影给双端（M6 审查：手机端可发起不支持的 setMode）。
+        const normalizedPermissionMode = normalizePermissionMode(meta.engine, meta.permissionMode);
+        if (normalizedPermissionMode !== meta.permissionMode) {
+          meta.permissionMode = normalizedPermissionMode;
+          permissionModeMigrated = true;
+        }
         meta.planMode = meta.planMode === true && planModeSupported(meta.engine, meta.agentPreset);
         // 旧数据迁移：锁定字段缺省 = 未锁定。
         meta.locked = meta.locked === true;
@@ -11310,7 +11352,7 @@ export class SessionManager {
           bgPending: 0,
         });
       }
-      if (engineMigrated) this.persistMetas();
+      if (engineMigrated || permissionModeMigrated) this.persistMetas();
       log.info('session', 'persisted sessions restored', { count: this.sessions.size });
     } catch (err) {
       log.error('session', 'load sessions.json failed', undefined, err);

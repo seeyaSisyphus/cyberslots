@@ -415,6 +415,9 @@ export interface SessionMeta {
    *  引擎配置/目录默认解析链）。与 renderer `efforts` 内存态同源，持久化
    *  到 sessions.json，重启后据此回填 —— codex 引擎会话档不跨进程保留。 */
   effort?: string;
+  /** 权限档（审批轴）。`PermissionMode` 是统一枚举，但**每引擎可用值域不同**
+   *  （Pi 核心无权限面，只有 default）—— 创建/恢复/投影一律经
+   *  `@shared/permissionModes` 的纯函数收敛，禁止在消费点写 engine 特判。 */
   permissionMode: PermissionMode;
   /** 计划模式独立开关 — 与 permissionMode 正交（进/出 plan 不再改权限档）。 */
   planMode: boolean;
