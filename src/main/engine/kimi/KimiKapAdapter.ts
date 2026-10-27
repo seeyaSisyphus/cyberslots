@@ -49,6 +49,7 @@ import { formatCompactionTitle } from '../compactionFormat';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import type { KapServerHost, KapServerInfo } from './KapServerHost';
+import { TOWER_WORKER_PROFILE, TowerBackground } from './towerBackground';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 
 type Json = Record<string, unknown>;
@@ -266,10 +267,6 @@ const BG_PENDING_TIMEOUT_MS = 30_000;
  *  等待卡标题改名（task id → 可读名）与 bgWait 标记共用，避免两处口径漂移。 */
 const BG_WAIT_TITLE_RE = /[Ww]aiting up to [\d.]+\s*s for task (\S+)/;
 
-/** 塔 worker/reviewer 的引擎内部 profile slug（`subagent.spawned.subagentName` 恒为此值）。
- *  见 `onSubagentLifecycle` 的标题改写：换成可读词，其余原样保留。 */
-const TOWER_WORKER_PROFILE = 'tower-worker';
-
 interface SubagentView {
   toolCallId: string;
   title: string;
@@ -404,11 +401,15 @@ export class KimiKapAdapter implements EngineAdapter {
   /** 会话可用 skill 名（斜杠命令拦截用；/name 命中则走 :activate）。 */
   private skillNames = new Set<string>();
   private mainAgentId: string | undefined;
-  /** 塔成员台账（agentId → 是否仍在跑）。**「N 在跑」的唯一真源**：
-   *  按 `subagent.spawned` 的 `subagentName === 'tower-worker'` 登记，按终态事件
-   *  减记。刻意不数卡标题 —— 标题经 `L()` 本地化，渲染层按字面量匹配会在另一种
-   *  语言下恒为 0（向用户撒谎），且卡会被回合折叠影响。 */
+  /** 塔成员 Map 由 `towerBackground` 统一维护：spawned / task.started 登记，
+   *  终态减记；alive/pending 仍由 BackgroundLedger 独占。绝不按本地化卡标题计数。 */
   private readonly towerMembers = new Map<string, boolean>();
+  private readonly towerBackground = new TowerBackground({
+    bg: this.bg,
+    members: this.towerMembers,
+    emitMembers: (running, total) => this.emit({ type: 'tower.members', running, total }),
+    cancel: (agentId) => this.onSubagentLifecycle('subagent.cancelled', { subagentId: agentId }),
+  });
   /** 在途塔工具的原始工具名（toolCallId → name）。见 `tool.result` 分支的用法：
    *  结果帧不带 name，但塔看板的失效信号**必须**挂在结果帧上（否则恒滞后一步）。 */
   private readonly towerToolNames = new Map<string, string>();
@@ -973,35 +974,16 @@ export class KimiKapAdapter implements EngineAdapter {
     if (active && base && base.trim()) agentConfig.tower_base = base.trim();
     await this.api('POST', `/sessions/${this.sessionId}/profile`, { agent_config: agentConfig });
     this.curTower = active;
-    // 关塔时台账归零（塔关了就没有成员在跑的概念）；开塔不动台账（由生命周期重建）。
-    if (!active) this.towerMembers.clear();
     this.emit({ type: 'tower.update', active });
-    if (!active) this.emitTowerMembers();
-  }
-
-  /** 广播塔成员台账快照（只在**计数变化**时发，避免噪声）。 */
-  private emitTowerMembers(): void {
-    const { running, total } = this.towerMemberCounts();
-    if (this.lastTowerMembers?.running === running && this.lastTowerMembers.total === total) return;
-    this.lastTowerMembers = { running, total };
-    this.emit({ type: 'tower.members', running, total });
-  }
-
-  /** 在跑 / 总数（台账读数的单一出口：事件与补拉共用，杜绝两处各算一遍）。 */
-  private towerMemberCounts(): { running: number; total: number } {
-    let running = 0;
-    for (const alive of this.towerMembers.values()) if (alive) running += 1;
-    return { running, total: this.towerMembers.size };
+    // 关塔只清成员展示计数；后台 alive/pending 仍由任务终态或代际 reset 结算。
+    if (!active) this.towerBackground.clearMembers();
   }
 
   /** 补拉通道（SessionManager.towerRunningFor → 手机 runtime 投影）：
    *  手机冷启动/重连后事件已过去，必须能主动问一次当前在跑数。 */
   towerRunningCount(): number {
-    return this.towerMemberCounts().running;
+    return this.towerBackground.counts().running;
   }
-
-  /** 最近一次广播的塔成员计数（去重用）。 */
-  private lastTowerMembers: { running: number; total: number } | undefined;
 
   /** Native mid-turn steer：排队 prompt + prompts:steer 并入活跃回合。 */
   async steer(text: string, attachments?: string[]): Promise<boolean> {
@@ -1889,14 +1871,13 @@ export class KimiKapAdapter implements EngineAdapter {
     // 后台台账/塔/swarm 都是会话级状态：终态后没有事件能结算它们，必须清零，
     // 否则 prompt 收尾会带 backgroundPending:true 让 SessionManager 永久延迟完成，
     // 且塔/群开关会以「仍开启」的假状态留在 UI。
-    this.bg.rollback();
+    this.towerBackground.reset();
     if (this.curSwarm) {
       this.curSwarm = false;
       this.emit({ type: 'swarm.update', active: false });
     }
     if (this.curTower) {
       this.curTower = false;
-      this.towerMembers.clear();
       this.emit({ type: 'tower.update', active: false });
     }
     this.emitGoal(null);
@@ -2225,6 +2206,8 @@ export class KimiKapAdapter implements EngineAdapter {
           if (notifyCard) this.emit(notifyCard);
           return;
         }
+        const towerToolName = this.towerToolNames.get(toolCallId);
+        this.towerBackground.revoke(toolCallId, p.isError === true);
         const wasAgentCall = this.agentToolCalls.has(toolCallId);
         const text = stringifyOutput(p.output);
         // 后台派发回执里的 task_id 配对可读名（回执 description 段优先，
@@ -2249,7 +2232,6 @@ export class KimiKapAdapter implements EngineAdapter {
             (wasAgentCall && text != null && /^\s*task_id\s*:/m.test(text) && /\bstatus:\s*running\b/.test(text)));
         // 必须在 receipt 提前返回之前复挂：TowerSpawn 的结果正是后台派发回执，
         // 漏掉 toolName 会让 SessionManager 只读到 spawn 前的 planned 快照。
-        const towerToolName = this.towerToolNames.get(toolCallId);
         if (towerToolName !== undefined) this.towerToolNames.delete(toolCallId);
         if (isReceipt) {
           const taskId = text == null ? undefined : /task_id:\s*(\S+)/.exec(text)?.[1];
@@ -2521,16 +2503,21 @@ export class KimiKapAdapter implements EngineAdapter {
       // 让塔的成员卡在对话流里可读、且与行条看板的 mission id 对得上。
       const rawName = String(p.subagentName ?? L('子代理', 'subagent'));
       // 塔的 worker/reviewer 在对话流里显示为「塔任务 · <mission id> <名字>: <标题>」。
-      // ⚠ 「在跑几个」**不从这里数**：卡标题经 `L()` 按主进程语言生成，渲染层按
-      // 字面量匹配会在切英文后恒为 0（等于向用户撒谎）。实时计数走 adapter 自己的
-      // 台账（`towerMembers` → `tower.members` 事件），语言无关且更准。
+      // ⚠ 「在跑几个」**不从这里数**：卡标题经 `L()` 本地化，按字面量匹配会在
+      // 另一种语言下恒为 0。实时计数由 `towerBackground` 经 `tower.members` 投影。
       const name = rawName === TOWER_WORKER_PROFILE ? L('塔任务', 'Tower task') : rawName;
       const desc = p.description == null ? '' : String(p.description);
-      // 塔成员台账登记（**语言无关**的实时计数真源，见 tower.members 事件注释）。
-      if (rawName === TOWER_WORKER_PROFILE) {
-        this.towerMembers.set(id, true);
-        this.emitTowerMembers();
-      }
+      const parentTc = String(p.parentToolCallId ?? '');
+      // 引擎先 emitAgentRunSpawned、后 registerTask；后台账本必须在 spawned 当场入账。
+      const spawnResult = this.towerBackground.spawn({
+        agentId: id,
+        profile: rawName,
+        parentToolCallId: parentTc,
+        runInBackground: p.runInBackground === true,
+        title: desc || name,
+      });
+      if (spawnResult === 'duplicate') return;
+      const spawnAccepted = spawnResult === 'accepted';
       const title = `${idx == null ? '' : `#${String(idx + 1).padStart(2, '0')} `}${name}${desc ? ` · ${desc}` : ''}`;
       // 归并：前台、非 swarm 成员的子代理与发起它的 Agent 工具卡是同一件事
       // （spawned 携 parentToolCallId 直指父调用，时序上必在 tool.result 之前）。
@@ -2540,10 +2527,9 @@ export class KimiKapAdapter implements EngineAdapter {
       // 长跑，收编会让已完结的卡复活）、swarm 成员（N 子代理共享同一
       // parentToolCallId，需各自一卡）、嵌套子代理（父调用在另一子代理内部，
       // 主时间线无此卡）、旧引擎（spawned 无 parentToolCallId）。
-      const parentTc = String(p.parentToolCallId ?? '');
       // 后台派发登记（与 adopt 判定无关）：父工具调用的 tool.result 是派发
       // 回执而非执行结果，届时改发 receipt 短文案卡（见 tool.result 分支）。
-      if (p.runInBackground === true && parentTc !== '') this.bgReceiptToolCalls.add(parentTc);
+      if (spawnAccepted && p.runInBackground === true && parentTc !== '') this.bgReceiptToolCalls.add(parentTc);
       // 归并（adopt）：前台与**后台**派发都归并到发起它的 Agent 工具卡 —— 一个子代理
       // **一张卡**（派发 → 后台运行中 → 过程流 → 结果），与 claude 的形态对齐（claude 的
       // 卡 key 就是 Agent 工具调用 id，转发帧的 `parent_tool_use_id` 正是它）。
@@ -2568,7 +2554,12 @@ export class KimiKapAdapter implements EngineAdapter {
           emit: (frame) => this.emitSubagentProgress(toolCallId, frame),
         }),
       };
-      this.subagents.set(id, view);
+      if (spawnAccepted) {
+        this.subagents.set(id, view);
+      } else {
+        this.subagents.get(id)?.stream.close();
+        this.subagents.delete(id);
+      }
       // 归并成功即摘掉 agentToolCalls 条目：它的使命（供 adopt 判定）已完成，留着会让
       // 后台派发的条目在会话生命周期里只增不减（后台派发的回执就是该 toolCallId 唯一的
       // `tool.result`，"真实结果支路"永远不会替它清；对抗评审次2）。
@@ -2577,8 +2568,7 @@ export class KimiKapAdapter implements EngineAdapter {
       // 使 `adopt` 为 false → 重试**另开一张独立卡**。重试是新的执行，另开卡不谎报；换来的是
       // 不必为「重新归并」把条目永久留存（那正是次2 要消灭的无界增长）。
       if (adopt) this.agentToolCalls.delete(parentTc);
-      // 终态一律由引擎后续 subagent.completed/failed 驱动（见本方法末段）——
-      // turn.ended 兜底不得提前收敛。
+      // 未被失败回执提前判死的卡，终态由后续 subagent.completed/failed 驱动。
       const card = buildToolCard(
         {
           turnId,
@@ -2586,13 +2576,13 @@ export class KimiKapAdapter implements EngineAdapter {
           title,
           toolName: 'subagent',
           toolKind: 'task',
-          status: 'in_progress',
+          status: spawnAccepted ? 'in_progress' : 'canceled',
           // background 三态：**后台派发一律 true**（不论是否归并 —— 它跨回合存活，
           // turn.ended 兜底据此不收它，等子代理自己的终态帧）；其余独立卡（swarm /
           // 嵌套 / 旧引擎）也 true；前台归并卡与父调用同生命周期，不建键。
           content: buildToolContent({
             subagent: p.model == null ? undefined : { model: String(p.model) },
-            background: p.runInBackground === true || !adopt ? true : undefined,
+            background: spawnAccepted ? (p.runInBackground === true || !adopt ? true : undefined) : false,
           }),
         },
         { cwd: this.opts.cwd },
@@ -2612,10 +2602,7 @@ export class KimiKapAdapter implements EngineAdapter {
     view.stream.close();
     this.subagents.delete(id);
     // 塔成员台账减记（终态 = 不再在跑；条目保留以便「共 N 个」仍有总数）。
-    if (this.towerMembers.has(id)) {
-      this.towerMembers.set(id, false);
-      this.emitTowerMembers();
-    }
+    this.towerBackground.settleMember(id);
     // 三态终态映射：cancelled 的载荷只有 `subagentId`（无 error/resultSummary），
     // 故它没有正文可落 —— 状态位本身就是全部信息（用户中止或引擎取消）。
     const terminal: ToolCallStatus =
@@ -2738,31 +2725,24 @@ export class KimiKapAdapter implements EngineAdapter {
   // -------------------------------------------------- 后台任务挂起账本
   // background.task.*（KAP 精确链路）→ 共享账本（`../backgroundLedger`）的存活 /
   // 待接续计数；「消停」判定与完成语义延迟的契约见 types.ts background.status /
-  // turn.ended.backgroundPending。KAP 不做按 id 幂等（引擎侧事件唯一），故
-  // register/settle 一律不传 key；终态走下溢补偿档（见 backgroundLedger.settle）。
+  // turn.ended.backgroundPending。普通任务沿用引擎事件唯一性与终态下溢补偿；
+  // 塔另有 spawned 提前帧，必须按本次执行的 key 配对，避免提前入账后双计。
 
   /** started → register（alive+1）；terminated → settle（alive−1，已为 0 也照记
    *  pending —— 引擎重启遗留的幽灵任务等 terminated 没有对应 started，事件本身
    *  就是「有任务存在过」的证据）。计数变化由账本各自广播快照。 */
   private onBackgroundTask(type: string, p: Json): void {
+    const info = (p.info ?? {}) as Json;
+    const title = info.description == null ? undefined : String(info.description);
+    const taskId = info.taskId == null ? '' : String(info.taskId);
+    const towerHandled = this.towerBackground.handleTask(type, info, title);
     if (type === 'background.task.started') {
-      // 不传 key / title：KAP 的 started 快照原本不带 title（引擎侧事件唯一，
-      // 无需去重），标题另有 bgTaskNames 这条与账本无关的链路。
-      this.bg.register();
-      // 载荷 { info: TaskInfo }（kimi-code taskInfoSchema 核实）——登记
+      if (!towerHandled) this.bg.register();
       // taskId → description，等待卡标题据此把裸 id 换成可读名。
-      const start = (p.info ?? {}) as Json;
-      if (start.taskId != null && start.description != null) {
-        this.bgTaskNames.set(String(start.taskId), String(start.description));
-      }
+      if (taskId && title !== undefined) this.bgTaskNames.set(taskId, title);
       return;
     }
-    // 载荷 { info: TaskInfo }（kimi-code taskInfoSchema 核实）——description 作标题。
-    const info = (p.info ?? {}) as Json;
-    this.bg.settle({
-      title: info.description == null ? undefined : String(info.description),
-      onUnderflow: 'compensate',
-    });
+    if (!towerHandled) this.bg.settle({ title, onUnderflow: 'compensate' });
   }
 
   /** 账本归零并广播 reset 自愈渲染层（rollback 只发 reset，无发 terminated 的能力
@@ -2774,12 +2754,7 @@ export class KimiKapAdapter implements EngineAdapter {
    *（引擎重连后若塔仍在跑，后续 subagent 事件会重建；已终结的不会重复上报），
    * 故一并归零并广播 —— 宁可暂时少计（下次事件即修正），绝不多计（卡死假态）。 */
   private resetBackgroundLedger(): void {
-    this.bg.rollback();
-    if (this.towerMembers.size > 0) {
-      this.towerMembers.clear();
-      this.lastTowerMembers = undefined;
-      this.emitTowerMembers();
-    }
+    this.towerBackground.reset();
   }
 
   /** 回合收尾快照：引擎侧仍有未完结的后台工作（存活 / 已完成待接续）。 */
@@ -2867,10 +2842,9 @@ export class KimiKapAdapter implements EngineAdapter {
     // 塔成员计数同属「状态类推送」——**必须有补拉**（F4）：`tower.members` 只在计数
     // **变化**时发，而塔成员的存活期可能横跨整个重连窗口；不在这里补一发，桌面端
     // 重连/重载后「N 在跑」归 0 而手机端（有 runtime 回落）显示正确 ⇒ 双端口径分裂。
-    // 强制广播（跳过 lastTowerMembers 去重）：水合语义是「把权威值重新告诉 UI」，
+    // 强制广播（跳过去重）：水合语义是「把权威值重新告诉 UI」，
     // 渲染层可能刚重启、内存里并没有这个值。
-    this.lastTowerMembers = undefined;
-    this.emitTowerMembers();
+    this.towerBackground.refreshMembers();
     const used = Number(s.context_tokens ?? 0);
     const size = Number(s.max_context_tokens ?? 0);
     if (size > 0) {

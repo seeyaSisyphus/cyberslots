@@ -723,6 +723,203 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
     await adapter.dispose();
   });
 
+  it('塔 worker：spawned 立即入账，task.started 按 agentId 去重，重复终态不双计', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    const info = {
+      ...taskInfo,
+      taskId: 'agent-task-4',
+      kind: 'agent',
+      agentId: 'agent-4',
+      subagentType: 'tower-worker',
+      description: 'M4 review: feat/pi-core',
+    };
+    as.onEvent('subagent.spawned', {
+      subagentId: 'agent-4',
+      subagentName: 'tower-worker',
+      parentToolCallId: 'tc-tower-spawn',
+      runInBackground: true,
+      description: 'M4 review: feat/pi-core',
+    });
+    expect(bgStatuses(events).map((e) => [e.change, e.alive, e.pending])).toEqual([['started', 1, 0]]);
+    expect(adapter.towerRunningCount()).toBe(1);
+
+    as.onEvent('background.task.started', { info });
+    expect(bgStatuses(events).map((e) => [e.change, e.alive, e.pending])).toEqual([['started', 1, 0]]);
+
+    as.onEvent('subagent.completed', { subagentId: 'agent-4', resultSummary: '审查完成' });
+    expect(as.towerMembers.get('agent-4')).toBe(false);
+    expect(adapter.towerRunningCount()).toBe(0);
+    as.onEvent('background.task.terminated', { info: { ...info, status: 'completed', endedAt: 2 } });
+    as.onEvent('background.task.terminated', { info: { ...info, status: 'completed', endedAt: 2 } });
+    expect(bgStatuses(events).map((e) => [e.change, e.alive, e.pending])).toEqual([
+      ['started', 1, 0],
+      ['terminated', 0, 1],
+    ]);
+    await adapter.dispose();
+  });
+
+  it('塔 worker：task.started 先到也不与 spawned 双计；未知孤儿终态仍保留下溢补偿', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    const info = {
+      ...taskInfo,
+      taskId: 'agent-task-5',
+      kind: 'agent',
+      agentId: 'agent-5',
+      subagentType: 'tower-worker',
+    };
+    as.onEvent('background.task.started', { info });
+    as.onEvent('subagent.spawned', {
+      subagentId: 'agent-5',
+      subagentName: 'tower-worker',
+      parentToolCallId: 'tc-tower-spawn',
+      runInBackground: true,
+    });
+    expect(bgStatuses(events).map((e) => [e.change, e.alive, e.pending])).toEqual([['started', 1, 0]]);
+
+    as.onEvent('background.task.terminated', {
+      info: { ...info, taskId: 'agent-orphan', agentId: 'agent-orphan', status: 'completed', endedAt: 2 },
+    });
+    expect(bgStatuses(events).at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 1 });
+    await adapter.dispose();
+  });
+
+  it('塔 worker：started/terminated 均先于 spawned 时按旧任务回放忽略，不重新起账', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    const info = {
+      ...taskInfo,
+      taskId: 'agent-task-late-card',
+      kind: 'agent',
+      agentId: 'agent-late-card',
+      subagentType: 'tower-worker',
+    };
+    as.onEvent('background.task.started', { info });
+    as.onEvent('background.task.terminated', { info: { ...info, status: 'completed', endedAt: 2 } });
+    const statusCount = bgStatuses(events).length;
+    const cardCount = upserts(events).length;
+
+    as.onEvent('subagent.spawned', {
+      subagentId: 'agent-late-card',
+      subagentName: 'tower-worker',
+      parentToolCallId: 'tc-late-card',
+      runInBackground: true,
+    });
+    expect(bgStatuses(events)).toHaveLength(statusCount);
+    expect(upserts(events)).toHaveLength(cardCount);
+    expect(adapter.towerRunningCount()).toBe(0);
+    await adapter.dispose();
+  });
+
+  it('塔 worker：同一 agent 复跑使用新执行 key，不被上一代 tombstone 吞掉', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    const spawn = (parentToolCallId: string): void => {
+      as.onEvent('subagent.spawned', {
+        subagentId: 'agent-resume',
+        subagentName: 'tower-worker',
+        parentToolCallId,
+        runInBackground: true,
+      });
+    };
+    const info = (taskId: string): Json => ({
+      ...taskInfo,
+      taskId,
+      kind: 'agent',
+      agentId: 'agent-resume',
+      subagentType: 'tower-worker',
+    });
+    spawn('tc-run-1');
+    as.onEvent('background.task.started', { info: info('task-run-1') });
+    as.onEvent('background.task.terminated', { info: { ...info('task-run-1'), status: 'completed', endedAt: 2 } });
+
+    spawn('tc-run-2');
+    expect(bgStatuses(events).at(-1)).toMatchObject({ change: 'started', alive: 1, pending: 1 });
+    as.onEvent('background.task.started', { info: info('task-run-2') });
+    expect(bgStatuses(events).filter((e) => e.change === 'started')).toHaveLength(2);
+    as.onEvent('background.task.terminated', { info: { ...info('task-run-2'), status: 'completed', endedAt: 3 } });
+    expect(bgStatuses(events).at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 2 });
+    await adapter.dispose();
+  });
+
+  it('塔 worker：spawn 后启动失败必须撤销提前入账并收卡，不留假后台', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    as.onEvent('tool.call.started', { toolCallId: 'tc-tower-failed', name: 'TowerSpawn' });
+    as.onEvent('subagent.spawned', {
+      subagentId: 'agent-6',
+      subagentName: 'tower-worker',
+      parentToolCallId: 'tc-tower-failed',
+      runInBackground: true,
+      description: 'M6 worker: failed launch',
+    });
+    expect(bgStatuses(events).at(-1)).toMatchObject({ change: 'started', alive: 1, pending: 0 });
+
+    as.onEvent('tool.result', { toolCallId: 'tc-tower-failed', isError: true, output: 'tower spawn failed: no slot' });
+    expect(bgStatuses(events).at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+    expect(as.towerMembers.get('agent-6')).toBe(false);
+    expect(upserts(events).filter((e) => e.toolCallId === 'subagent:agent-6').at(-1)?.status).toBe('canceled');
+    await adapter.dispose();
+  });
+
+  it('塔 worker：失败 result 先于 spawned 也不复活后台、成员或回执登记', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    const spawned = (): void => {
+      as.onEvent('subagent.spawned', {
+        subagentId: 'agent-reverse-failed',
+        subagentName: 'tower-worker',
+        parentToolCallId: 'tc-reverse-failed',
+        runInBackground: true,
+      });
+    };
+    as.onEvent('tool.call.started', { toolCallId: 'tc-reverse-failed', name: 'TowerSpawn' });
+    as.onEvent('tool.result', { toolCallId: 'tc-reverse-failed', isError: true, output: 'tower spawn failed' });
+    spawned();
+    spawned();
+
+    expect(bgStatuses(events)).toHaveLength(0);
+    expect(as.towerMembers.get('agent-reverse-failed')).not.toBe(true);
+    expect(upserts(events).filter((e) => e.toolCallId === 'subagent:agent-reverse-failed').at(-1)?.status).toBe('canceled');
+    expect(
+      (as as unknown as { bgReceiptToolCalls: Set<string> }).bgReceiptToolCalls.has('tc-reverse-failed'),
+    ).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('塔 worker：同 parent 的 live/retired 重复 spawned 整帧忽略，不改卡、不丢终态结算', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    const spawned = (): void => {
+      as.onEvent('subagent.spawned', {
+        subagentId: 'agent-replay',
+        subagentName: 'tower-worker',
+        parentToolCallId: 'tc-replay',
+        runInBackground: true,
+      });
+    };
+    const info = {
+      ...taskInfo,
+      taskId: 'task-replay',
+      kind: 'agent',
+      agentId: 'agent-replay',
+      subagentType: 'tower-worker',
+    };
+    spawned();
+    as.onEvent('background.task.started', { info });
+    as.onEvent('subagent.completed', { subagentId: 'agent-replay', resultSummary: '完成' });
+
+    const beforeLiveReplay = upserts(events).length;
+    spawned();
+    expect(upserts(events)).toHaveLength(beforeLiveReplay);
+    expect(as.towerMembers.get('agent-replay')).toBe(false);
+
+    as.onEvent('background.task.terminated', { info: { ...info, status: 'completed', endedAt: 2 } });
+    const beforeRetiredReplay = upserts(events).length;
+    spawned();
+    expect(upserts(events)).toHaveLength(beforeRetiredReplay);
+    expect(bgStatuses(events).map((e) => [e.change, e.alive, e.pending])).toEqual([
+      ['started', 1, 0],
+      ['terminated', 0, 1],
+    ]);
+    expect(upserts(events).filter((e) => e.toolCallId === 'subagent:agent-replay').at(-1)?.status).toBe('completed');
+    await adapter.dispose();
+  });
+
   it('terminated 下溢补偿：alive 已为 0 不减（不变负），pending 照加', async () => {
     const { adapter, as, events } = makeBgAdapter();
     // 无对应 started 的 terminated（引擎重启遗留幽灵任务）。
@@ -807,8 +1004,9 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
       as.onEvent('turn.started', { turnId: 31 }); // 自发回合认领，pending 1→0，定时器拆除
       as.onEvent('turn.ended', { turnId: 31, reason: 'completed' });
       await vi.advanceTimersByTimeAsync(60_000);
-      // 只有 terminated 那一次快照，没有 timeout。
-      expect(bgStatuses(events).map((e) => e.change)).toEqual(['terminated']);
+      // 认领到 0 必须广播 reset 清远端镜像；定时器到点不再补 timeout。
+      expect(bgStatuses(events).map((e) => e.change)).toEqual(['terminated', 'reset']);
+      expect(bgStatuses(events).at(-1)).toMatchObject({ alive: 0, pending: 0 });
       await adapter.dispose();
     } finally {
       vi.useRealTimers();

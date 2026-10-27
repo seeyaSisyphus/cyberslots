@@ -7,8 +7,8 @@
  *     「父回合内 wait_agent 消费完子代理」时踩过（2026-09-11 初审死锁）；
  *     omp 在带内收账路径踩过（2026-09-13 挂一整夜）；
  *   · **减记下溢 / 重复减记**：地板写法三种（`Math.max(0,x-1)` / `if(x>0)x-=1` /
- *     `if(x<=0)return`），KAP 至今没有按 id 的幂等（重复 terminated 会重复减，
- *     只有地板挡负）；
+ *     `if(x<=0)return`）；KAP 普通任务历史上不按 id 幂等（重复 terminated 会重复减，
+ *     只有地板挡负），塔任务的双通道事件则必须按执行 key 配对；
  *   · **清账不发事件 → 渲染层徽章与主进程镜像永久滞留**：claude 初版如此
  *     （见 `04-45`）；复位该发 `reset` 还是 `terminated` 还踩出过「假报喜」
  *     （回滚发 terminated 会播一次「后台任务已完成」公告）；
@@ -142,7 +142,7 @@ export class BackgroundLedger {
    *   1. 该 key 已存活 —— 同一帧重复到达（`tool_call` / `part.updated` 多次快照）；
    *   2. 该 key 已结算（tombstone）—— 迟到残帧，登记了就是一笔永远等不到
    *      终态的假账（典型形态：结果早已随原调用前台返回，running 回执此刻才到）；
-   *   3. 无 key —— 调用方不需要去重时（KAP 等引擎靠引擎侧事件唯一性）。
+   *   3. 无 key —— 调用方不需要去重时（KAP 普通任务靠事件唯一性；塔任务按执行 key 配对）。
    */
   register(key?: string, opts?: { title?: string }): boolean {
     if (key !== undefined) {
@@ -243,14 +243,16 @@ export class BackgroundLedger {
   }
 
   /**
-   * 认领一个待接续结果（KAP 口径）：`pending −1` 护 0，归 0 时拆保鲜定时器。
-   * **不发快照** —— 认领本身不改变对外可见的存活语义，本次退避的公告已由
-   * `terminated` 那次播过。
+   * 认领一个待接续结果（KAP 口径）：`pending −1` 护 0，中间档保持静默；
+   * 归 0 时拆保鲜定时器并补发 `reset`，让只认快照的双端镜像与队列及时放行。
    */
   claimPending(): void {
     if (this.pendingCount <= 0) return;
     this.pendingCount -= 1;
-    if (this.pendingCount === 0) this.clearPendingTimer();
+    if (this.pendingCount === 0) {
+      this.clearPendingTimer();
+      this.host.emit(this.snapshot('reset'));
+    }
   }
 
   /**

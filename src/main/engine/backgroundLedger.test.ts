@@ -193,14 +193,19 @@ describe('backgroundLedger 动词语义', () => {
     expect(changes()).toEqual(['started:1:0', 'terminated:0:0']);
   });
 
-  it('claimPending：只减 pending 不发快照（KAP 口径）', () => {
+  it('claimPending：中间档保持静默，pending 归零必须补发 reset（KAP 徽章不滞留）', () => {
     const { ledger, events } = makeLedger({ pendingChannel: true });
     ledger.register('a');
     ledger.settle({ key: 'a', onUnderflow: 'compensate' });
+    ledger.register('b');
+    ledger.settle({ key: 'b', onUnderflow: 'compensate' });
     events.length = 0;
     ledger.claimPending();
+    expect(ledger.pending).toBe(1);
     expect(events).toHaveLength(0);
+    ledger.claimPending();
     expect(ledger.pending).toBe(0);
+    expect(events).toEqual([expect.objectContaining({ change: 'reset', alive: 0, pending: 0 })]);
   });
 
   it('无 pending 通道时 pending 恒 0（codex / opencode）', () => {
@@ -269,7 +274,7 @@ describe('backgroundLedger A 级迁移等价判据', () => {
     ledger.settle({ key: 'a', onUnderflow: 'compensate' });
     ledger.claimPending();
     vi.advanceTimersByTime(60_000);
-    expect(changes()).toEqual(['started:1:0', 'terminated:0:1']);
+    expect(changes()).toEqual(['started:1:0', 'terminated:0:1', 'reset:0:0']);
   });
 
   it('pending TTL：每次终态重挂窗口（不看首次起算）', () => {

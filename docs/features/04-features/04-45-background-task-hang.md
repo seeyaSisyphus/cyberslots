@@ -242,6 +242,29 @@
 
 - claude 会话发一个触发 Workflow 工具的任务，主回合结束后卡仍在跑：应出现「后台运行中」徽标、10 分钟以上无操作**不再出现** `suspending engine adapter` / `killEngineTree`、workflow 完成时才播「后台任务已完成」；dsh 会话同验；kimi 会话后台任务在跑时断网重连（同 server）徽标应不清零。
 
+## 2026-10-27 补充（Kimi Tower spawned 即时入账与 pending 归零收口）
+
+> **判据为功能设计遗漏**：初版后台账本把 `background.task.started` 当作唯一入口，而 KAP `TowerSpawn` 的引擎时序是 `emitAgentRunSpawned` 先于 `registerTask` —— 塔任务卡与 `tower.members` 已显示「1 在跑」，`runtime.bg` 与输入框后台占位却要等后一帧 `background.task.started`。手机端截图正落在两帧之间，后一帧到达即恢复，并非状态随机丢失。同一生命周期上还存在「接续回合把 `pending` 认领到 0 时不广播」的旧缺口，会让镜像与队列继续停在后台态。
+
+### 1. Tower 双通道配对账（`src/main/engine/kimi/towerBackground.ts` 新增）
+
+- `subagent.spawned` 当场按 `tower:<agentId>:<parentToolCallId>` 登记 `BackgroundLedger`；`background.task.started` 按 agentId/taskId 找到同一代并复用 key，正反帧序都不双计。
+- 同一 agent 复跑使用含 parentToolCallId/taskId 的新 key；live/retired 重复 spawned 整帧忽略，不改卡、不复活成员、不丢后续终态结算。
+- 失败回执无论先于或晚于 spawned 都按 parent 撤销提前入账并发 `reset`（不播完成），收 canceled 卡；失败 parent 标记在代际内有界保留（64 条），`reset()` 清理。
+- 成员 Map 与成员计数去重广播收口到叶子模块；`KimiKapAdapter.towerRunningCount()` 门面保持不变。`background.status` 的 alive/pending 仍由共享 `BackgroundLedger` 独占，不另造第二份计数。
+
+### 2. pending 归零广播（`src/main/engine/backgroundLedger.ts`）
+
+- `claimPending()` 的中间档（pending > 1 → pending−1）继续保持静默；从 1 认领到 0 时拆除保鲜定时器并补发 `background.status{change:'reset', alive:0, pending:0}`。
+- 选 `reset` 而非 `terminated`：完成公告已由 `terminated` 那拍播过，`reset` 只做计数自愈，双端镜像、侧栏徽标与 `chatStore` 排队放行据此及时收敛。
+
+### 3. 验证与待实测
+
+- `KimiKapAdapter.test.ts` **142/142**、`backgroundLedger.test.ts` **29/29** 通过；覆盖 spawned→started→completed→terminated、started 先到、started/terminated 均先到、同 agent 复跑、失败正逆序、live/retired 重复 spawned 与 pending 2→1→0 帧序，新增用例均先红后绿。
+- node/web/mobile 直接 `tsc` 通过；Kimi 架构指标 **774 分支 / 1530 语句 / 171724 字节**，低于原基线（778 / 1543 / 172977）。
+- 完整 `npm run typecheck` 仍被其他并发会话在 `settings.ts` / `SettingsView.tsx` 的 5 条架构违规阻断；`scope:check` 的 14 个越界文件均属其他会话，本任务 5 个文件在声明面内；按契约 417 **未跑全量**。
+- **待用户实测**：派发塔 worker，在「1 在跑」出现时让主回合收尾，输入框应立即显示「后台任务运行中（可继续输入）」；worker 与接续回合全部结束后恢复普通占位；启动失败的塔 worker 不得留下后台徽标或常驻卡。
+
 ## 相关
 
 - §4.3 对话流（完成语义 deferral 与挂起回合处理）
