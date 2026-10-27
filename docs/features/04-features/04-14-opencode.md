@@ -82,4 +82,14 @@
 
 **待用户实测**：本项目无法在此环境真机验收。最小复现：opencode 会话派多路子代理（如「派多路子代理对抗审核」）→ 运行中每张子代理卡应在 `general` 旁出现模型 chip，不再等结束；结束后 chip 保持、展开 stats 正常；手机端第二行元数据不空行/不跳行。
 
+## 4sexies. 追加：opencode 2.1.x 对接兼容收尾（2026-10-27，功能设计遗漏补齐 + 安全不变量锚点）
+
+**背景**：上游 checkout 由 v2.0.31+dev 更新到 v2.1.4 之后的 dev（916 提交，v2.1.0–v2.1.4）。逐项核对 v2.1.0 的破坏性变更：`providerState`/`state`/`resultState` 统一改名 `native`、`Compaction.Completed.recent`/`providerContext` 删除、`session.compacted` 事件删除 —— 全部不在本端读取面（全仓 grep 零引用）；`session.archived`/`unarchived`、`time.archived` 本端不消费（归档自持权威，避免双真源）；`experimental.location_idle_timeout` 默认 60 分钟的 location 驱逐由既有 `/api/model` 503 重试与「旧目录保留」路径覆盖。真正需要补的是两处：
+
+- **① serve Basic 用户名钉住（`src/main/engine/opencode/OpencodeServerHost.ts`）** —— v2.1.4 之后的开发版起，`serve`（default 模式）开始采纳 `OPENCODE_SERVER_USERNAME`（默认 `opencode`），而本端 Basic 头固定 `opencode:<password>`（`headers()`）；父环境若设过自定义用户名，升级后所有请求会被打成 401。spawn env 显式写 `OPENCODE_SERVER_USERNAME: 'opencode'`（与密码双写同因，防父环境劫持），Windows 大小写变体清理从两个名字扩到三个。2.1.3 及更早版本忽略该变量，零副作用。属**功能设计遗漏补齐**：接入时只按「用户名固定 opencode」规划，未规划上游把用户名做成可配置。
+- **② 目录凭据不外泄不变量（同文件 + `OpencodeServerHost.test.ts`）** —— 实测 2.1.3 的 `GET /api/model` 条目带 `settings`（含 API key 明文）与 `headers`（可能含 Authorization）；`normalizeCatalog` 的白名单构造本来就不泄露，但此前只有「不读 `/api/config`」的口头约定。现把「`settings`/`headers` 属敏感字段、归一必须白名单构造、原始 body 不得入日志/审计/RPC」写进 `getCatalog`/`normalizeCatalog` 注释，并新增回归用例：构造带 `apiKey`/`Authorization` 的目录响应，断言 `OpencodeCatalog` 全文无密钥、条目无 `settings`/`headers`。
+- **③ 未采纳的上游能力（明确不做）** —— 原生归档（本端归档自持权威）、`/api/event?types=` 过滤（会破坏未知事件 compatAudit 漂移防御）、媒体 blob / 模型类型 / 用量上限（未发布且默认安全，按需再接）。
+
+**验证**：`OpencodeServerHost.test.ts` 22 例全绿（新增 2 例）；变异自检：把 `normalizeCatalog` 改成 spread、删掉用户名钉住 → 两例精准转红，还原后 sha256 一致再复绿；`npm run typecheck:node` 通过、`oxlint` 两文件 0 告警；本机 `opencode v2.1.3` 真机探针：带 `OPENCODE_SERVER_USERNAME=opencode` 启动 serve，`opencode:<PASSWORD>` 返回 200、`custom:<PASSWORD>` 返回 401（2.1.3 忽略该变量，钉住无副作用；后续版本才生效）。按契约 417 **未跑全量**。**待用户实测**：升级到采纳该变量的 opencode 版本后启动会话，能正常拉模型/发消息，不出现 401。
+
 > [← 返回总览](../index.md)

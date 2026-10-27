@@ -149,12 +149,18 @@ export class OpencodeServerHost {
     const spec = resolveOpencodeCli(['serve', '--hostname', '127.0.0.1', '--port', String(port)]);
     // Windows 环境变量名大小写不敏感：父环境可能已有 `OpenCode_Password` 等变体，
     // 与显式大写键形成重复项（子进程环境块重复名解析未定义）。先按大写比较清掉
-    // 两个名字的所有变体，再写入本次生成的密码。
+    // 三个名字的所有变体，再写入本次生成的凭据。
     const env: NodeJS.ProcessEnv = { ...process.env };
     if (process.platform === 'win32') {
       for (const key of Object.keys(env)) {
         const upper = key.toUpperCase();
-        if (upper === 'OPENCODE_PASSWORD' || upper === 'OPENCODE_SERVER_PASSWORD') delete env[key];
+        if (
+          upper === 'OPENCODE_PASSWORD' ||
+          upper === 'OPENCODE_SERVER_PASSWORD' ||
+          upper === 'OPENCODE_SERVER_USERNAME'
+        ) {
+          delete env[key];
+        }
       }
     }
     const child = spawn(spec.command, spec.args, {
@@ -171,6 +177,11 @@ export class OpencodeServerHost {
         // 本端所有 Basic 请求随即 401。双写 = 无论走哪个名字都是本次生成的密码。
         OPENCODE_SERVER_PASSWORD: this.password,
         OPENCODE_PASSWORD: this.password,
+        // v2.1.4+ 的 `serve`（default 模式）开始采纳 `OPENCODE_SERVER_USERNAME`（默认
+        // `opencode`）；本端 Basic 头固定 `opencode:<password>`（见 `headers()`），
+        // 父环境若设过自定义用户名，升级后所有请求会被打成 401。显式钉住 —— 与密码
+        // 双写同因（防父环境劫持），2.1.3 及更早版本忽略该变量，无副作用。
+        OPENCODE_SERVER_USERNAME: 'opencode',
         ...(this.subagentConfig?.content ? { OPENCODE_CONFIG_CONTENT: this.subagentConfig.content } : {}),
       },
     });
@@ -288,6 +299,9 @@ export class OpencodeServerHost {
    *
    * **为何不用 `/api/config`**：其响应**明文含用户 API key**（实测 `sk-or-v1-…`）；
    * 且用它的 `enabled_providers` 当声明集会在「声明了但永不出现」的 provider 上死等。
+   * ⚠ `/api/model` 的条目同样带敏感字段：`settings`（实测含 `apiKey` 明文）与
+   * `headers`（可能含 Authorization）。`normalizeCatalog` **只挑白名单展示字段**，
+   * 原始 body 绝不可入日志 / 审计 / RPC（见下方 normalize 注释与回归用例）。
    *
    * ⚠ **`force` 会重启进程**（语义是「用户显式点 ↻」）—— **目录刷新事件绝不能传它**：
    * 那些事件会在回合进行中到达，重启会把在跑的回合连同子进程一起杀掉
@@ -514,6 +528,12 @@ export class OpencodeServerHost {
  *   · 窗口：`limit:{context,input,output}`（v1 `limit.context`）
  *   · 档位：`variants:[{id,settings}]`（v1 `variants` 的**键**）
  *   · 定价：`cost:[{input,output,cache:{read,write},tier?}]`（v1 扁平 `cost.{input,output}`）
+ *
+ * ⚠ **安全不变量**：条目还带 `settings`（实测含 `apiKey` 明文）与 `headers`（可能含
+ * Authorization）。本函数是**白名单构造** —— 只把下面显式列出的展示字段搬进
+ * `OpencodeModelEntry`，绝不 spread 原条目、绝不把 `settings`/`headers` 带出去；
+ * 调用方也绝不把原始 body 写日志/审计/RPC。回归锚点见
+ * `OpencodeServerHost.test.ts` 的「目录凭据不外泄」用例。
  */
 function normalizeCatalog(body: Json): OpencodeCatalog {
   const rows = Array.isArray(body.data) ? (body.data as Json[]) : [];

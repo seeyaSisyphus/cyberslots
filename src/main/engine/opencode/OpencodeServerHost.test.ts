@@ -145,6 +145,23 @@ describe('OpencodeServerHost 共享 server 配置语义', () => {
       else process.env.OPENCODE_PASSWORD = prev;
     }
   });
+
+  it('★ spawn 钉住 OPENCODE_SERVER_USERNAME=opencode（覆盖父环境自定义用户名）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41238));
+    const host = new OpencodeServerHost();
+    const prev = process.env.OPENCODE_SERVER_USERNAME;
+    process.env.OPENCODE_SERVER_USERNAME = 'CUSTOM-USER';
+    try {
+      await host.ensure();
+
+      // v2.1.4+ 的 serve 采纳该变量；本端 Basic 头固定 `opencode:<password>`，
+      // 父环境若设过自定义用户名，升级后所有请求会被打成 401。必须显式压过。
+      expect(spawnEnvOf(0).OPENCODE_SERVER_USERNAME).toBe('opencode');
+    } finally {
+      if (prev === undefined) delete process.env.OPENCODE_SERVER_USERNAME;
+      else process.env.OPENCODE_SERVER_USERNAME = prev;
+    }
+  });
 });
 
 /**
@@ -231,6 +248,31 @@ describe('OpencodeServerHost 模型目录（v2 冷启动 + force 语义）', () 
     expect(state.spawn.mock.calls.length).toBe(spawnsBefore);
     // 不走缓存：确实又拉了一次。
     expect(state.fetchWithTimeout.mock.calls.length).toBeGreaterThan(callsBefore);
+  });
+
+  /**
+   * **凭据不外泄不变量**（2026-10-27，opencode 2.1.3 真机探针）：`GET /api/model`
+   * 的条目带 `settings`（实测含 `apiKey` 明文）与 `headers`（可能含 Authorization）。
+   * `normalizeCatalog` 必须保持白名单构造 —— 一旦有人改成 `{...m}` 或把原始 body
+   * 记进日志/审计，用户密钥就会进磁盘与跨端 RPC（契约 36 红线）。
+   */
+  it('★ 目录条目的 settings/headers（含 apiKey）不得进入 OpencodeCatalog', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41261));
+    const sensitive = {
+      ...model('m1', 'p'),
+      settings: { apiKey: 'sk-SECRET-KEY', baseURL: 'https://example.invalid' },
+      headers: { Authorization: 'Bearer SECRET-TOKEN' },
+    };
+    stubEndpoints({ modelSeq: [[sensitive], [sensitive]], pluginSeq: [PLUGINS_ON, PLUGINS_ON] });
+    const host = new OpencodeServerHost(...FAST);
+
+    const cat = await host.getCatalog();
+
+    expect(cat.models.map((m) => m.slug)).toEqual(['p/m1']);
+    // 整个返回体都不许出现密钥原文（防未来某天有人把条目 spread 进来）。
+    expect(JSON.stringify(cat)).not.toContain('SECRET');
+    expect(cat.models[0]).not.toHaveProperty('settings');
+    expect(cat.models[0]).not.toHaveProperty('headers');
   });
 });
 
