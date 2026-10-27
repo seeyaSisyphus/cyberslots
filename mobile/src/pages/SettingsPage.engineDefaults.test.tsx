@@ -208,6 +208,49 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     expect(updateSettings).toHaveBeenLastCalledWith({ engineDefaults: { codex: { modelId: '', effort: '' } } });
   });
 
+  it('Pi：默认模型/思考档消费主进程目录投影，子代理区按能力表整体隐藏', async () => {
+    useRemoteStore.setState({
+      settings: baseSettings({
+        engineOrder: ['pi'],
+        engineDefaults: { pi: { modelId: 'anthropic/claude-sonnet', effort: 'high' } },
+        // 故意残留一行 Pi 角色：能力表 none 时也不得出入口（防「空表才隐藏」的假门禁）
+        subagentRoles: {
+          pi: [{ slug: 'legacy-role', displayName: '遗留角色', description: '', prompt: '', model: 'inherit' }],
+        },
+      }),
+    });
+    callSpy.mockResolvedValue({
+      pi: {
+        models: [
+          {
+            value: 'anthropic/claude-sonnet',
+            label: 'anthropic / Claude Sonnet',
+            efforts: ['low', 'high', 'max'],
+          },
+        ],
+        defaultEfforts: [],
+      },
+    });
+    await openEngines();
+
+    // 模型行显示主进程投影的展示名（去掉与组头重复的 provider 前缀）
+    expect(buttonsIn(host, 'Claude Sonnet')[0]).toBeTruthy();
+    expect(host.textContent).not.toContain('anthropic / Claude Sonnet');
+
+    // 思考档来自所选模型的目录声明（不本地编造值域）
+    const effortLabelEl = Array.from(host.querySelectorAll('div')).find(
+      (d) => d.children.length === 0 && (d.textContent ?? '').trim() === '思考深度',
+    );
+    const effortTrigger = effortLabelEl?.parentElement?.parentElement?.querySelector('button') as HTMLButtonElement | undefined;
+    expect(effortTrigger).toBeTruthy();
+    await click(effortTrigger);
+    expect(sheetButtons('思考深度', 'max')[0]).toBeTruthy();
+
+    // 能力表 none → 即使 settings.subagentRoles.pi 有行也不渲染子代理区
+    expect(host.textContent).not.toContain('子代理角色');
+    expect(host.textContent).not.toContain('遗留角色');
+  });
+
   it('子代理角色卡：列出内置角色，改模型只提交该引擎且过滤 inherit 行', async () => {
     callSpy.mockResolvedValue(CATALOG);
     await openEngines();

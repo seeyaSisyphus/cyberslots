@@ -18,7 +18,7 @@ import { BRAND_LOGOS, brandSpecFor as sharedBrandSpecFor, brandSpecForFilename a
 import { EngineIcon } from './EngineIcon';
 import { BrandLogoGlyph, FileTypeIcon, brandSpecFor, brandSpecForFilename, type BrandSpec } from './fileBrandLogos';
 
-const ENGINE_IDS = ['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'] as const;
+const ENGINE_IDS = ['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi'] as const;
 
 /** 挂载组件并返回渲染出的根元素（jsdom 环境）。 */
 function mount(node: ReactElement): { el: Element; unmount: () => void } {
@@ -91,7 +91,7 @@ describe('品牌字形壳 → @shared/fileBrandLogos（唯一真源贯通）', (
 
 
 describe('引擎字形壳 → @shared/engineGlyphs（唯一真源贯通）', () => {
-  it('6 个引擎 id 渲染出的字形 / 渐变与真源逐字节一致', () => {
+  it('8 个引擎 id 渲染出的字形 / 渐变与真源逐字节一致', () => {
     for (const id of ENGINE_IDS) {
       const { el, unmount } = mount(createElement(EngineIcon, { engine: id }));
       expect(el.tagName.toLowerCase()).toBe('svg');
@@ -124,6 +124,16 @@ describe('引擎字形壳 → @shared/engineGlyphs（唯一真源贯通）', () 
       }
       unmount();
     }
+  });
+
+  it('★ Pi：π 字形真实渲染，path 与 shared 真源逐字节一致', () => {
+    const { el, unmount } = mount(createElement(EngineIcon, { engine: 'pi' }));
+    expect(el.tagName.toLowerCase()).toBe('svg');
+    expect(el.getAttribute('viewBox')).toBe('0 0 24 24');
+    expect(el.getAttribute('fill')).toBe('currentColor');
+    expect(el.querySelector('path')?.getAttribute('d')).toBe(ENGINE_GLYPH_PATHS.pi);
+    expect(el.querySelectorAll('stop')).toHaveLength(0);
+    unmount();
   });
 
   it('★ 退役 id omp-rpc 展示层归一到 omp：字形与「Oh My Pi」逐字节一致', () => {

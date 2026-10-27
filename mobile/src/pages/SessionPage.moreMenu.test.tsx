@@ -35,6 +35,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
 import SessionPage from './SessionPage';
 import { useRemoteStore, client } from '../store/remoteStore';
 import { translate, useI18nStore } from '../i18n';
+import { normalizePermissionMode } from '@shared/permissionModes';
 
 const callMock = vi.spyOn(client, 'call');
 const SID = 's-more-anchor';
@@ -52,29 +53,36 @@ function waitDelay(ms: number): Promise<void> {
   return new Promise<void>((resolve) => setTimeout(resolve, ms));
 }
 
-function seedSession(id: string): void {
+function seedSession(
+  id: string,
+  over: { engine?: string; modelId?: string; runtime?: Record<string, unknown> } = {},
+): void {
+  const engine = over.engine ?? 'codex';
+  const modelId = over.modelId ?? 'gpt-5';
   useRemoteStore.setState({
     connState: 'ready',
     sessionsLoaded: true,
     sessions: [
-      { id, title: '测试会话', engine: 'codex', status: 'idle', cwd: 'D:/proj', updatedAt: now, createdAt: now } as never,
+      { id, title: '测试会话', engine, status: 'idle', cwd: 'D:/proj', updatedAt: now, createdAt: now } as never,
     ],
     settings: {} as never,
     streamBySession: {},
   });
   callMock.mockImplementation((method: string) => {
     if (method === 'session.getMeta') {
-      return Promise.resolve({ id, title: '测试会话', engine: 'codex', status: 'idle', cwd: 'D:/proj', modelId: 'gpt-5', createdAt: now, updatedAt: now });
+      return Promise.resolve({ id, title: '测试会话', engine, status: 'idle', cwd: 'D:/proj', modelId, createdAt: now, updatedAt: now });
     }
     if (method === 'session.getMessages' || method === 'session.getMessagesTail') {
       return Promise.resolve({ messages: [], total: 0, items: [] });
     }
     if (method === 'session.getRuntime') {
-      return Promise.resolve({
-        models: { current: 'gpt-5', available: ['gpt-5'] },
-        modes: { current: 'default', available: ['default', 'auto', 'yolo'], planMode: false },
-        thinking: { current: 'medium', available: ['low', 'medium', 'high'] },
-      });
+      return Promise.resolve(
+        over.runtime ?? {
+          models: { current: modelId, available: [modelId] },
+          modes: { current: 'default', available: ['default', 'auto', 'yolo'], planMode: false },
+          thinking: { current: 'medium', available: ['low', 'medium', 'high'] },
+        },
+      );
     }
     return Promise.resolve({});
   });
@@ -265,5 +273,68 @@ describe('SessionPage ＋ 菜单锚点冻结（弹出后横向抖动回归）', 
     });
 
     expectPositionFrozen(card!, findMoreMenuCard(container), moreBtn, opened);
+  });
+
+  it('Pi：无原生能力的入口整体隐藏，权限只提供 default', async () => {
+    // 旧盘/全局默认 auto 经真实归一（@shared/permissionModes，主进程投影同源）
+    // → 手机端拿到的 current/available 只能是 default。
+    const fallbackMode = normalizePermissionMode('pi', 'auto');
+    seedSession(SID, {
+      engine: 'pi',
+      modelId: 'anthropic/claude-sonnet',
+      runtime: {
+        models: {
+          current: 'anthropic/claude-sonnet',
+          available: ['anthropic/claude-sonnet'],
+          labels: { 'anthropic/claude-sonnet': 'Claude Sonnet' },
+        },
+        modes: { current: fallbackMode, available: [fallbackMode], planMode: false },
+        thinking: { current: 'high', available: ['off', 'low', 'medium', 'high', 'max'] },
+        capabilities: {
+          goal: false,
+          steer: true,
+          fork: true,
+          compact: true,
+          swarm: false,
+          goalLiveEdit: false,
+          tower: false,
+          steerCancel: false,
+        },
+      },
+    });
+    const moreBtn = await mountSession();
+    await act(async () => {
+      moreBtn.click();
+    });
+
+    const menuCard = findMoreMenuCard(container);
+    expect(menuCard).not.toBeNull();
+    const menuText = menuCard!.textContent ?? '';
+    expect(menuText).not.toContain('计划模式');
+    expect(menuText).not.toContain('目标模式');
+    expect(menuText).not.toContain('塔');
+
+    // 权限入口仍在，但可选值只有主进程投影的 default（Pi 无权限面）
+    const permTrigger = Array.from(container.querySelectorAll('button')).find(
+      (b) => (b.textContent ?? '').trim() === '手动审批',
+    );
+    expect(permTrigger).toBeTruthy();
+    await act(async () => {
+      permTrigger!.click();
+    });
+    const options = Array.from(document.body.querySelectorAll('button')).map((b) => (b.textContent ?? '').trim());
+    expect(options).toContain('手动审批');
+    expect(options).not.toContain('全自动');
+    expect(options).not.toContain('YOLO');
+
+    // 算力抽屉：模型名走主进程 labels 投影；无子代理能力 → 子代理入口整块隐藏
+    const modelTrigger = container.querySelector('button[aria-label^="模型:"]') as HTMLButtonElement | null;
+    expect(modelTrigger).toBeTruthy();
+    await act(async () => {
+      modelTrigger!.click();
+    });
+    const drawerText = document.body.textContent ?? '';
+    expect(drawerText).toContain('Claude Sonnet');
+    expect(drawerText).not.toContain('子代理模型');
   });
 });

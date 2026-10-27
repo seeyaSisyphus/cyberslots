@@ -864,6 +864,9 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   const engineEfforts = selectedModel
     ? selectedModel.efforts
     : catalog?.[selectedEngine]?.defaultEfforts ?? [];
+  // 引擎级子代理配置面：能力表单一真源（per-role / unified / none）。
+  // `none`（含 Pi）整块不渲染 —— 即使设置里残留了该引擎的角色行也不出入口。
+  const subagentLevel = subagentCapability(selectedEngine)?.level;
   // dsh 模式清单（仅 dsh 有）。isDefault 项 = 本程序未配时实际生效的那个，
   // 故「跟随引擎默认」这一档要如实带上它的名字（用户要求看到实际值）。
   const enginePresets = catalog?.[selectedEngine]?.presets ?? [];
@@ -1354,9 +1357,11 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
             )}
 
             {/* 子代理角色（引擎级作用域）：与桌面设置页同源同形 —— 只提供模型覆盖，
-                其余字段（prompt/tools/description）原样回传不丢。 */}
-            {selectedEngine === 'kimi' && <KimiSubagentSection models={engineModels} />}
-            {selectedEngine !== 'kimi' && (selectedEngine === 'claude' || (!catalogLoading && catalog)) && (
+                其余字段（prompt/tools/description）原样回传不丢。入口显隐走
+                `subagentCapability` 单一真源：unified（kimi）出统一模型卡，
+                per-role 出角色列表，none（如 Pi）整块隐藏。 */}
+            {subagentLevel === 'unified' && <KimiSubagentSection models={engineModels} />}
+            {subagentLevel === 'per-role' && (selectedEngine === 'claude' || (!catalogLoading && catalog)) && (
               <SubagentRolesSection
                 key={selectedEngine}
                 engine={selectedEngine}

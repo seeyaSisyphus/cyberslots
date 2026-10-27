@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { EngineInfo } from '../rpc/protocol';
+import { ENGINE_GLYPH_PATHS } from '@shared/engineGlyphs';
 import { EnginePicker } from './EnginePicker';
 import { useI18nStore } from '../i18n';
 
@@ -21,6 +22,7 @@ const MOCK_ENGINES: EngineInfo[] = [
   { id: 'omp', label: 'Oh My Pi', available: true },
   { id: 'dsh', label: 'DeepSeek Harness', available: true },
   { id: 'codex', label: 'Codex', available: true },
+  { id: 'pi', label: 'Pi', available: true },
   { id: 'unavailable_engine', label: 'Unavailable', available: false },
 ];
 
@@ -71,6 +73,21 @@ describe('EnginePicker 公共组件', () => {
       dshBtn?.click();
     });
     expect(onSelect).toHaveBeenCalledWith('dsh');
+  });
+
+  it('Pi：出现在引擎网格，字形来自 shared 真源，点击回调 pi', async () => {
+    const onSelect = vi.fn();
+    await act(async () => {
+      root.render(<EnginePicker engines={MOCK_ENGINES} engineId="codex" onSelect={onSelect} />);
+    });
+
+    const piBtn = Array.from(host.querySelectorAll('button')).find((b) => (b.textContent ?? '').trim() === 'Pi');
+    expect(piBtn).toBeDefined();
+    expect(piBtn?.querySelector('path')?.getAttribute('d')).toBe(ENGINE_GLYPH_PATHS.pi);
+    await act(async () => {
+      piBtn?.click();
+    });
+    expect(onSelect).toHaveBeenCalledWith('pi');
   });
 
   it('选中非 dsh 时附翼处于收起态', async () => {
