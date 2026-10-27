@@ -43,7 +43,7 @@
     "src/main/engine/SessionManager.ts": {
       "branches": 2251,
       "statements": 5113,
-      "bytes": 685059
+      "bytes": 685384
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 842,
@@ -128,7 +128,7 @@
     "src/renderer/src/store/chatStore.ts": {
       "branches": 1194,
       "statements": 2677,
-      "bytes": 333671
+      "bytes": 333862
     },
     "src/shared/types.ts": {
       "branches": 8,
@@ -2248,6 +2248,38 @@
         "bytes": 101185
       },
       "reason": "M10 Pi 思考档远端水合（目录兜底 + 模型归属基准）与扩展 UI placeholder/prefill 全链透传（由 --update-baseline 生成指标）"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2251,
+        "statements": 5113,
+        "bytes": 685059
+      },
+      "to": {
+        "branches": 2251,
+        "statements": 5113,
+        "bytes": 685384
+      },
+      "reason": "M10 answeredNote 原值收口：SessionManager 落库 / chatStore 乐观回显不再裁剪自由文本（由 --update-baseline 生成指标）"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1194,
+        "statements": 2677,
+        "bytes": 333671
+      },
+      "to": {
+        "branches": 1194,
+        "statements": 2677,
+        "bytes": 333862
+      },
+      "reason": "M10 answeredNote 原值收口：SessionManager 落库 / chatStore 乐观回显不再裁剪自由文本（由 --update-baseline 生成指标）"
     }
   ],
   "policyHistory": []

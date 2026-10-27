@@ -6151,6 +6151,9 @@ export class SessionManager {
     // 工具服务层（browser use）审批应答按 requestId 前缀路由，不进引擎通道。
     //（数组只会来自引擎提问卡；拦截器恒单值 — 防御性取首项。）
     if (this.permissionInterceptor?.(requestId, Array.isArray(optionId) ? optionId[0] : optionId)) return;
+    // 原文留档：`cleanNote` 只做空值判定（纯空白不算回答），**落库值用原文** ——
+    // 与移动端/桌面提交值、PiAdapter 的 `extension_ui_response.value` 同源，首尾
+    // 空白与 editor 多行正文不得被二次裁剪（回显、回灌模型读的都是这一份）。
     const cleanNote = note?.trim();
     if (cleanNote || optionId !== undefined) {
       try {
@@ -6167,7 +6170,7 @@ export class SessionManager {
               ? m
               : {
                   ...m,
-                  answeredNote: cleanNote || m.answeredNote,
+                  answeredNote: cleanNote ? note : m.answeredNote,
                   answeredOptionId:
                     (Array.isArray(optionId) ? optionId[0] : optionId) ??
                     (cleanNote ? (m.answeredOptionId && m.answeredOptionId !== '__cancelled__' ? m.answeredOptionId : '__note__') : '__cancelled__'),
