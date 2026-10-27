@@ -95,12 +95,51 @@ export function selectBoardSessions(sessions: SessionMeta[]): SessionMeta[] {
   return collapseChainedAncestors(sessions.filter((s) => !s.archived && !s.raceId && !s.sidechat));
 }
 
+/** 引擎后台任务计数快照（`background.status` 的 alive/pending）。 */
+export interface BackgroundCounts {
+  alive: number;
+  pending: number;
+}
+
+/**
+ * 回合已收尾、但引擎侧仍有后台任务存活或待接续 —— 双端「后台运行中」的唯一门槛。
+ *
+ * 只有 `idle` / `closed` 才有这个语义：`running` / `awaiting` 由会话自身状态表达，
+ * `starting` 只是引擎生命周期（冷启动不是任务在跑），`error` 优先显示错误；
+ * 投递在途（`dispatching`）也不算 —— 那一拍主进程正在起回合。
+ *
+ * 调用点可再叠加自有优先级（手机端赛马 `raceAwaiting` 等），但**不得另写计数门槛**
+ * （此前桌面看板/侧栏筛选/萌宠/手机端排序各写一份，`bgPending` 一处漏读就让
+ * 「后台运行中」的会话掉进「最近完成」或沉到列表末尾）。
+ */
+export function isBackgroundRunning(
+  status: SessionMeta['status'],
+  bg: BackgroundCounts | undefined,
+  dispatching = false,
+): boolean {
+  if (dispatching) return false;
+  if (status !== 'idle' && status !== 'closed') return false;
+  return !!bg && bg.alive + bg.pending > 0;
+}
+
+/**
+ * 看板泳道归属。`backgroundRunning` 由调用点按 {@link isBackgroundRunning} 算好
+ * （需要读该会话的 `bgPending`，本模块不持有 UI 状态）。
+ *
+ * **后台任务在跑 = 进行中**：主进程在 `turn.ended` 带 `backgroundPending` 时刻意不盖
+ * `completedAt`、不发完成通知，看板若只看 `completedAt` 就会把仍在跑后台任务的会话
+ * 塞进「最近完成」（旧轮次的时间戳还在），首轮即派发的会话甚至从看板消失。
+ *
+ * 被打断仍优先于后台存活：那是用户唯一能看到「继续执行」入口的泳道，且卡面徽章
+ * 仍按 bg 显示「后台运行中」—— 两处语义不冲突（一个决定卡片放哪、一个决定卡面文案）。
+ */
 export function boardSessionLane(
   session: SessionMeta,
   dispatching = false,
+  backgroundRunning = false,
 ): 'inbox' | 'interrupted' | 'running' | 'done' | null {
   if (session.status === 'awaiting' || session.status === 'error') return 'inbox';
   if (session.interrupted) return 'interrupted';
-  if (session.status === 'running' || dispatching) return 'running';
+  if (session.status === 'running' || dispatching || backgroundRunning) return 'running';
   return session.completedAt != null ? 'done' : null;
 }

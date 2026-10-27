@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { SessionMeta } from '@shared/types';
 
-import { boardSessionLane, collapseChainedAncestors, selectBoardSessions } from '@shared/boardSessions';
+import { boardSessionLane, collapseChainedAncestors, isBackgroundRunning, selectBoardSessions } from '@shared/boardSessions';
 
 const meta = (id: string, parentId?: string, chained?: boolean): SessionMeta => ({
   id,
@@ -40,6 +40,34 @@ describe('任务面板共享展示集', () => {
     const session = { ...meta('starting'), status: 'starting' as const };
     expect(boardSessionLane(session)).toBeNull();
     expect(boardSessionLane(session, true)).toBe('running');
+  });
+
+  it('后台任务仍存活/待接续 → 进行中（有历史 completedAt 也不进已完成）', () => {
+    const withHistory = { ...meta('bg'), status: 'idle' as const, completedAt: 500 };
+    expect(boardSessionLane(withHistory)).toBe('done');
+    expect(boardSessionLane(withHistory, false, true)).toBe('running');
+  });
+
+  it('被打断优先于后台存活：保留「继续执行」入口的泳道', () => {
+    const interrupted = {
+      ...meta('i'),
+      status: 'idle' as const,
+      interrupted: { at: 1 },
+      completedAt: 500,
+    };
+    expect(boardSessionLane(interrupted, false, true)).toBe('interrupted');
+  });
+
+  it('isBackgroundRunning 只在回合已收尾且计数非零时为真', () => {
+    expect(isBackgroundRunning('idle', { alive: 1, pending: 0 })).toBe(true);
+    expect(isBackgroundRunning('closed', { alive: 0, pending: 2 })).toBe(true);
+    expect(isBackgroundRunning('idle', { alive: 0, pending: 0 })).toBe(false);
+    expect(isBackgroundRunning('idle', undefined)).toBe(false);
+    // 投递在途 = 主进程正在起回合，不算后台挂起
+    expect(isBackgroundRunning('idle', { alive: 1, pending: 0 }, true)).toBe(false);
+    for (const status of ['running', 'starting', 'awaiting', 'error'] as const) {
+      expect(isBackgroundRunning(status, { alive: 1, pending: 1 })).toBe(false);
+    }
   });
 
   it('keeps a running parent visible after returning from older engine-switch branches', () => {

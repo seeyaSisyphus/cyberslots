@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionMeta } from '@shared/types';
 import type { RaceGroup } from '@shared/race';
 import { useChatStore } from '../../store/chatStore';
+import type { SessionUiState } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import MissionControl from './MissionControl';
 
@@ -21,6 +22,16 @@ async function mount(ui: React.ReactElement): Promise<{ container: HTMLDivElemen
   });
   return { container, root };
 }
+
+/** 最小合法 SessionUiState：ui 条目缺 `modes` 会让 seedMetaMode 在异步 setState
+ *  里抛 TypeError（unhandled rejection 会把退出码打成 1）。 */
+const uiWithBg = (bg: { alive: number; pending: number }): SessionUiState => ({
+  messages: [],
+  models: { current: '', available: [] },
+  modes: { current: 'default', available: [], planMode: false },
+  commands: [],
+  bgPending: bg,
+});
 
 const mockMeta = (id: string, overrides?: Partial<SessionMeta>): SessionMeta => ({
   id,
@@ -58,6 +69,7 @@ describe('MissionControl 顶栏与全局条带布局', () => {
       sessions: [mockMeta('s1')],
       sending: {},
       dispatching: {},
+      ui: {},
       cronRuns: [],
       cronTasks: [],
     });
@@ -315,6 +327,57 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     expect(runningCards.length).toBe(2);
     expect(runningCards[0]!.getAttribute('data-mc-card')).toBe('s3');
     expect(runningCards[1]!.getAttribute('data-mc-card')).toBe('s4');
+  });
+
+  it('后台任务仍在跑的会话留在活跃工作台，不因历史 completedAt 掉进「最近完成」', async () => {
+    useChatStore.setState({
+      sessions: [
+        mockMeta('s1', { status: 'idle', completedAt: 1500, title: '后台仍在跑' }),
+        mockMeta('s2', { status: 'idle', completedAt: 1500, title: '已完成任务' }),
+      ],
+      ui: { s1: uiWithBg({ alive: 1, pending: 0 }) },
+    });
+
+    const { container } = await mount(<MissionControl />);
+    const board = container.querySelector('[data-mc-board]')!;
+    const runningGrid = board.querySelector('[data-mc-running-grid]');
+    expect(runningGrid).not.toBeNull();
+    expect(runningGrid!.querySelector('[data-mc-card]')?.getAttribute('data-mc-card')).toBe('s1');
+    // 卡面徽章如实显示「后台运行中」（不是 done 列的成果摘要）
+    expect(runningGrid!.textContent).toContain('后台运行中');
+
+    const doneCards = board.children[1]!.querySelectorAll('[data-mc-card]');
+    expect(doneCards.length).toBe(1);
+    expect(doneCards[0]!.getAttribute('data-mc-card')).toBe('s2');
+  });
+
+  it('「全部停止」只计真实回合：后台任务挂起不计入、也不会被一键中止', async () => {
+    const cancel = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({
+      sessions: [
+        mockMeta('s1', { status: 'running', title: '执行中任务' }),
+        mockMeta('s2', { status: 'idle', completedAt: 1500, title: '后台任务挂起' }),
+      ],
+      ui: { s2: uiWithBg({ alive: 1, pending: 0 }) },
+      cancelSession: cancel,
+    });
+
+    const { container } = await mount(<MissionControl />);
+    const activeHeader = container.querySelector('[data-mc-board]')!.children[0]!;
+    // 只有 1 个真实回合 → 文案为「停止」（而非「全部停止 (2)」）
+    const stopBtn = [...activeHeader.querySelectorAll('button')].find((b) => b.textContent?.trim() === '停止');
+    expect(stopBtn).toBeDefined();
+
+    await act(async () => {
+      stopBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const confirmBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === '全部停止');
+    expect(confirmBtn).toBeDefined();
+    await act(async () => {
+      confirmBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(cancel).toHaveBeenCalledWith('s1');
   });
 
   it('赛马条带被打断行内继续按钮点击直接调用 resumeRaceById 且不打开赛场弹窗，批量按钮并行唤醒', async () => {

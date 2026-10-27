@@ -13,6 +13,7 @@ import type { EngineInfo, RemoteEngineSettingsCatalog, RemoteProjectEntry, Remot
 import { RpcError } from '../rpc/client';
 import { client, refreshAllOnNavigate } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
+import { useBackgroundRunningIds } from '../hooks/useBackgroundRunningIds';
 import { SessionCard } from '../components/SessionCard';
 import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, BranchRailWrapper, computeMobileRailProps, sortSessions, type SessionSortKey } from '../components/sessionTree';
 import { baseName, timeAgo } from '@shared/format';
@@ -322,6 +323,7 @@ function PositionGroupHeader({
   onNewChat,
   swipeOpen,
   onSwipeOpenChange,
+  bgRunning,
 }: {
   group: ProjectGroup<SessionSummary>;
   collapsed: boolean;
@@ -333,6 +335,8 @@ function PositionGroupHeader({
   /** 展开停留态（全局单行互斥，由父级 activeSwipeId 持有）。 */
   swipeOpen?: boolean;
   onSwipeOpenChange?: (open: boolean) => void;
+  /** 后台任务仍存活/待接续的会话集（折叠态星轨与行图标同口径）。 */
+  bgRunning?: ReadonlySet<string>;
 }): JSX.Element {
   const t = useT();
   const isWorkspace = group.kind === 'workspace';
@@ -350,14 +354,16 @@ function PositionGroupHeader({
   const dispatching = useRemoteStore((s) => s.dispatching);
   const races = useRemoteStore((s) => s.races);
 
-  // 折叠态且组内存在在跑会话（running / 投递在途 dispatching / 赛马在跑）时激活左侧图标天体星轨
+  // 折叠态且组内存在在跑会话（running / 投递在途 dispatching / 后台任务仍存活待接续 /
+  // 赛马在跑）时激活左侧图标天体星轨 —— 与行图标（StatusBadge/轨道环）同口径。
   const isRunning = useMemo(() => {
     return group.sessions.some((s) => {
       if (s.status === 'running' || Boolean(dispatching[s.id])) return true;
+      if (bgRunning?.has(s.id)) return true;
       if (races && mobileRaceHintForSession(races, s.id) === 'running') return true;
       return false;
     });
-  }, [group.sessions, dispatching, races]);
+  }, [group.sessions, dispatching, races, bgRunning]);
   const orbitActive = collapsed && isRunning;
 
   const trackRef = useRef<HTMLDivElement>(null);
@@ -1454,9 +1460,12 @@ export default function HomePage(): JSX.Element {
   // 赛马信号：角色会话不在手机端宇宙内，用投影合成家族节点补链 + 空闲宿主
   // 按赛马状态接管「进行中优先」梯队（与卡片状态图标同源）。
   const raceSignals = useMemo(() => raceHostSignals(races), [races]);
+  // 引擎后台任务仍存活/待接续的会话：回合已收尾但工作没结束，「进行中优先」
+  // 必须与前台在跑同梯队（桌面看板 / 侧栏筛选同口径）。
+  const bgRunning = useBackgroundRunningIds();
   const visible = useMemo(
-    () => sortSessions(sessions, sortKey, dispatching, treeUniverse, raceSignals),
-    [sessions, sortKey, dispatching, treeUniverse, raceSignals],
+    () => sortSessions(sessions, sortKey, dispatching, treeUniverse, raceSignals, bgRunning),
+    [sessions, sortKey, dispatching, treeUniverse, raceSignals, bgRunning],
   );
   // 「仅看待合流」：只留有待合流（merging / ahead>0 / dirty 未提交改动）的
   // worktree 会话；快照缺失（null）/会话无条目一律滤掉（视为无待合流）。
@@ -2000,6 +2009,7 @@ export default function HomePage(): JSX.Element {
                         onNewChat={actionTarget ? () => openGroupNewChat(actionTarget) : undefined}
                         swipeOpen={activeSwipeId === swipeKey}
                         onSwipeOpenChange={(open) => setActiveSwipeId(open ? swipeKey : null)}
+                        bgRunning={bgRunning}
                       />
                     );
                   })()}

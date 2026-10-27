@@ -75,7 +75,10 @@ it('left deep swipe requires confirmation, cancel retains card and confirmation 
 });
 it('archive membership removes stale hits and rollback restores them without clearing query', async () => {
   await act(async () => useRemoteStore.setState({ archivedSessions: [] }));
-  expect(document.body.textContent).toContain('未找到');
+  // 直接断言「陈旧命中已消失」——不再依赖空态文案（归档页的空态是
+  // archivedEmpty「暂无已归档会话」，`noSessionsFound` 只属于 SearchSheet；
+  // 钉文案会让本用例在文案调整时假红，且并未真正验证「命中被移除」）。
+  expect(document.body.textContent).not.toContain('subagent');
   expect(document.querySelector('input')?.value).toBe('subagent');
   await act(async () => useRemoteStore.setState({ archivedSessions: [session] }));
   expect(searchCard().textContent).toContain('subagent');

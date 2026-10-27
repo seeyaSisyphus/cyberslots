@@ -21,7 +21,7 @@ import { app, BrowserWindow, ipcMain, screen } from 'electron';
 import { join } from 'node:path';
 import { IPC } from '@shared/ipc';
 import type { PetBubblePayload, PetMode, PetMood, PetTaskItem } from '@shared/types';
-import { boardSessionLane, selectBoardSessions } from '@shared/boardSessions';
+import { boardSessionLane, isBackgroundRunning, selectBoardSessions } from '@shared/boardSessions';
 import type { SettingsStore } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
 import { notificationCenter } from '../notify/NotificationCenter';
@@ -158,7 +158,11 @@ export class PetWindow {
     const tasks: PetTaskItem[] = [];
 
     for (const s of list) {
-      const lane = boardSessionLane(s, this.sessions?.isDispatching(s.id));
+      const lane = boardSessionLane(
+        s,
+        this.sessions?.isDispatching(s.id),
+        isBackgroundRunning(s.status, this.sessions?.remoteBackgroundCounts(s.id)),
+      );
       if (lane === null || lane === 'done') continue;
       if (lane === 'inbox' && s.status === 'awaiting') {
         tasks.push({
@@ -261,7 +265,11 @@ export class PetWindow {
     const list = selectBoardSessions(this.sessions.list());
     let nextMood: PetMood = 'idle';
     for (const s of list) {
-      const lane = boardSessionLane(s, this.sessions.isDispatching(s.id));
+      const lane = boardSessionLane(
+        s,
+        this.sessions.isDispatching(s.id),
+        isBackgroundRunning(s.status, this.sessions.remoteBackgroundCounts(s.id)),
+      );
       if (lane === 'inbox' && s.status === 'awaiting') {
         nextMood = 'awaiting';
         break;

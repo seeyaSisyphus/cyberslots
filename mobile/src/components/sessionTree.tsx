@@ -97,6 +97,11 @@ export function raceFamilyUniverse(
  * 赛马宿主：角色会话不在手机端宇宙内，经 raceFamilyUniverse 合成家族节点补链；
  * 「进行中优先」下宿主自身空闲（idle/closed/starting）时由名下赛马信号接管梯队
  * （与卡片状态图标/桌面 RowIndicator 同口径，自身有明确状态时不越权）。
+ *
+ * `bgRunning`：回合已收尾但引擎侧后台任务仍存活/待接续的会话集（调用点按
+ * `@shared/boardSessions.isBackgroundRunning` 投影）。它们与前台在跑同属
+ * 「进行中」梯队 —— 主进程不盖 `completedAt`、不发完成通知，排序若只看自身
+ * status 会把正在干活的会话沉到「已完成」堆里。
  */
 export function sortSessions(
   list: SessionSummary[],
@@ -104,6 +109,7 @@ export function sortSessions(
   dispatching: Record<string, boolean> = {},
   universe: SessionSummary[] = list,
   raceSignals: ReadonlyMap<string, RaceSortSignal> = EMPTY_RACE_SIGNALS,
+  bgRunning?: ReadonlySet<string>,
 ): SessionSummary[] {
   const arr = [...list];
   const familyTimes = computeFamilyTimestamps(raceFamilyUniverse(universe, raceSignals));
@@ -111,6 +117,9 @@ export function sortSessions(
   const rankOf = (s: SessionSummary): number => {
     const own = statusRank(s.status, dispatching[s.id]);
     if (own < SESSION_STATUS_RANK.idle) return own;
+    // 自身已是 running/awaiting/error 时以自身为准（上面已早退）；只有空闲梯队
+    // 才由后台任务接管 —— 与赛马信号的越权规则同构。
+    if (bgRunning?.has(s.id)) return SESSION_STATUS_RANK.running;
     const hint = raceSignals.get(s.id)?.hint;
     if (hint === 'running') return SESSION_STATUS_RANK.running;
     if (hint === 'awaiting') return SESSION_STATUS_RANK.awaiting;

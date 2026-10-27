@@ -1,11 +1,14 @@
 /**
  * @vitest-environment jsdom
  *
- * 手机端「后台运行中」徽标（与桌面 Sidebar / mission SessionCard 对齐）：
- * 门槛照抄桌面 —— 仅当会话不在跑/未启动/无需行动/未出错、且非投递在途时，
- * digest.bg 计数非零才显示；raceAwaiting 与 error 优先；bg 盖过 interrupted。
+ * 手机端「后台运行中」态表达（方案 1，用户拍板）：回合已收尾但引擎侧后台任务
+ * 仍存活/待接续时，动效收归**左侧引擎圆片的星芒公转轨道**（与前台在跑同一个
+ * 动效位），标题行不再另挂 BrandSpinner —— 后者会把标题右推、破坏标题列左对齐。
+ *
+ * 门槛唯一真源：`@shared/boardSessions.isBackgroundRunning`（桌面 Sidebar /
+ * mission SessionCard / 看板分桶 / 萌宠同源）。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -34,11 +37,14 @@ function sessionOf(status: SessionStatus, interrupted = false): SessionSummary {
   } as SessionSummary;
 }
 
-const badge = (host: HTMLElement): HTMLElement | null => host.querySelector('[role="img"][aria-label="后台运行中"]');
+/** 左侧引擎圆片的公转星轨（AgentOrbitRing 的动效钩子，index.css 依赖该 class）。 */
+const orbit = (host: HTMLElement): Element | null => host.querySelector('g.engine-orbit-ring');
+/** 标题行的 BrandSpinner（`svg[aria-label="loading"]`）—— 方案 1 下必须绝迹。 */
+const titleSpinner = (host: HTMLElement): Element | null => host.querySelector('svg[aria-label="loading"]');
 
-describe('手机端后台任务徽标（与桌面同门槛）', () => {
+describe('手机端后台任务态：收归左侧引擎圆片（方案 1）', () => {
   let host: HTMLDivElement;
-  let root: ReturnType<typeof createRoot>;
+  let root: Root;
 
   beforeEach(() => {
     host = document.createElement('div');
@@ -61,34 +67,49 @@ describe('手机端后台任务徽标（与桌面同门槛）', () => {
     });
   }
 
-  it('idle + 后台任务存活 → 显示「后台运行中」徽标', async () => {
+  it('idle + 后台任务存活 → 左侧圆片亮星轨，标题行无 spinner', async () => {
     await render(sessionOf('idle'), { alive: 1, pending: 0 });
-    expect(badge(host)).toBeTruthy();
+    expect(orbit(host)).not.toBeNull();
+    expect(titleSpinner(host)).toBeNull();
   });
 
-  it('idle + 待接续（alive 0 / pending 1）同样显示', async () => {
+  it('idle + 待接续（alive 0 / pending 1）同样点亮', async () => {
     await render(sessionOf('idle'), { alive: 0, pending: 1 });
-    expect(badge(host)).toBeTruthy();
+    expect(orbit(host)).not.toBeNull();
+    expect(titleSpinner(host)).toBeNull();
   });
 
-  it('idle + 计数归零 → 不显示', async () => {
+  it('idle + 计数归零 → 无星轨、无 spinner', async () => {
     await render(sessionOf('idle'), { alive: 0, pending: 0 });
-    expect(badge(host)).toBeNull();
+    expect(orbit(host)).toBeNull();
+    expect(titleSpinner(host)).toBeNull();
   });
 
-  it.each(['running', 'starting', 'awaiting', 'error'] as const)('门槛：%s 会话不显示后台徽标（由自身状态表达）', async (status) => {
-    await render(sessionOf(status), { alive: 2, pending: 1 });
-    expect(badge(host)).toBeNull();
+  it.each(['starting', 'awaiting', 'error'] as const)(
+    '门槛：%s 会话不点亮后台星轨（由自身状态表达）',
+    async (status) => {
+      await render(sessionOf(status), { alive: 2, pending: 1 });
+      expect(orbit(host)).toBeNull();
+      expect(titleSpinner(host)).toBeNull();
+    },
+  );
+
+  it('running 会话 + 后台计数 → 星轨来自前台在跑，标题行仍无 spinner', async () => {
+    await render(sessionOf('running'), { alive: 1, pending: 0 });
+    expect(orbit(host)).not.toBeNull();
+    expect(titleSpinner(host)).toBeNull();
   });
 
-  it('投递在途（dispatching）时不显示', async () => {
+  it('投递在途（dispatching）→ 星轨来自前台投递，不计后台态', async () => {
     useRemoteStore.setState({ dispatching: { [SID]: true } });
     await render(sessionOf('idle'), { alive: 1, pending: 0 });
-    expect(badge(host)).toBeNull();
+    expect(orbit(host)).not.toBeNull();
+    expect(titleSpinner(host)).toBeNull();
   });
 
-  it('优先级：bg 盖过 interrupted（与桌面同序）', async () => {
+  it('优先级：bg 盖过 interrupted（与桌面同序），星轨点亮', async () => {
     await render(sessionOf('idle', true), { alive: 1, pending: 0 });
-    expect(badge(host)).toBeTruthy();
+    expect(orbit(host)).not.toBeNull();
+    expect(titleSpinner(host)).toBeNull();
   });
 });

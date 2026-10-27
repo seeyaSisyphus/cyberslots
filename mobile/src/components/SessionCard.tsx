@@ -10,6 +10,7 @@ import { Ic } from './TurnParts';
 import { mobileRaceHintForSession } from './RaceStatusPill';
 import { haptics } from '../services/haptics';
 import { baseName, splitPrefixEmoji } from '@shared/format';
+import { isBackgroundRunning } from '@shared/boardSessions';
 import { useI18nStore, useT } from '../i18n';
 
 /**
@@ -107,15 +108,12 @@ export function SessionCard({
   const engineStarting = session.status === 'starting' && !conversationBusy;
   const busy = conversationBusy || raceHint === 'running';
   const raceAwaiting = raceHint === 'awaiting' && !busy && session.status !== 'error';
-  // 后台任务运行中（回合已收尾但引擎侧仍有存活/待接续的后台任务）：与桌面
-  // Sidebar/SessionCard 同门槛同优先级（bg 盖过 interrupted，raceAwaiting/error 在前）。
+  // 后台任务运行中（回合已收尾但引擎侧仍有存活/待接续的后台任务）：门槛唯一真源
+  // `@shared/boardSessions.isBackgroundRunning`（桌面 Sidebar/SessionCard 同源）。
+  // 自身 running/awaiting/error/starting 与投递在途由自身状态表达；赛马待决策优先
+  // （raceAwaiting/error 在前），与桌面卡面顺序一致。
   const bgRunning =
-    !busy &&
-    !engineStarting &&
-    !raceAwaiting &&
-    session.status !== 'awaiting' &&
-    session.status !== 'error' &&
-    (digest?.bg?.alive ?? 0) + (digest?.bg?.pending ?? 0) > 0;
+    !busy && !engineStarting && !raceAwaiting && isBackgroundRunning(session.status, digest?.bg, dispatching);
   // 归档拦截口径与桌面一致（archiveBlockedRace）：赛马在进行即算在档（含等决策/定稿），
   // 与会话自身忙碌同等对待；引擎启动中同样不归档，但它是引擎态、不并入对话 busy；
   // locked 走独立分支，勿并入。
@@ -531,16 +529,19 @@ export function SessionCard({
                   transitionDuration: '200ms',
                 }}
               >
-                {/* 引擎图标圆片：执行态外圈星芒公转轨道绕转 */}
+                {/* 引擎图标圆片：执行态外圈星芒公转轨道绕转。
+                    后台任务挂起（bgRunning）与前台在跑共用同一个左侧动效位 ——
+                    标题行不再另挂 spinner（那会把标题右推、破坏标题列左对齐），
+                    与前台的区分交给「正在做什么」行是否流光（conversationBusy）。 */}
                 <span
                   className={`relative flex ${branchActive ? 'h-8 w-8' : 'h-10 w-10'} shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
-                    busy ? 'ring-1.5 ring-accent/35 shadow-sm' : ''
+                    busy || bgRunning ? 'ring-1.5 ring-accent/35 shadow-sm' : ''
                   }`}
                   style={{ background: 'var(--bg-hover)' }}
                   aria-hidden
                 >
                   <EngineIcon engine={session.engine} size={branchActive ? 14 : 17} />
-                  {busy && (
+                  {(busy || bgRunning) && (
                     <AgentOrbitRing
                       size={48}
                       radius={21.5}
@@ -555,15 +556,11 @@ export function SessionCard({
                   <span className="flex items-baseline gap-1.5">
                     {/* 引擎启动态（starting）不在手机列表出指示图标：移动端没人关注引擎握手
                         进度（用户决策）。归档拦截仍由 archiveBlocked / archiveStartingToast 承担。 */}
-                    {/* 后台任务徽标门槛照抄桌面（mission/SessionCard.tsx:264-267）：
-                        会话已不在跑/未启动/无需行动/未出错、且非投递在途时，
-                        bg 计数非零即显示「后台运行中」（品牌三星）。
-                        raceAwaiting 优先于 bg（与桌面 default 分支的顺序一致）。 */}
+                    {/* 后台任务挂起不再在标题行挂 BrandSpinner（会顶开标题列）——
+                        统一由左侧引擎圆片的星轨环表达（见上方圆片注释）。 */}
                     <StatusBadge
                       status={raceAwaiting ? 'awaiting' : session.status}
                       interrupted={!!session.interrupted}
-                      bg={bgRunning}
-                      label={t('statusBgRunning')}
                     />
                     <span className="min-w-0 flex-1 truncate text-[14px] font-medium" style={{ color: 'var(--ink)' }}>
                       {session.title}

@@ -33,6 +33,7 @@ import { useRaceStore } from '../../store/raceStore';
 import { raceStageKey, useT } from '../../i18n';
 import SessionCard, { defaultAllowOption, findPendingRequest } from './SessionCard';
 import { boardSessionLane, selectBoardSessions } from '@shared/boardSessions';
+import { useBackgroundRunningIds } from '../../hooks/useBackgroundRunningIds';
 import { RunDetailModal } from '../cron/RunDetailModal';
 import { BrandHero, BrandSpinner } from '../brand';
 import { RaceHorse } from '../RaceHorse';
@@ -90,8 +91,8 @@ export function byCompletionDesc(a: SessionMeta, b: SessionMeta): number {
 }
 
 /** 看板原始分桶（排序前）。starting 是引擎生命周期状态，不是对话回合在途：
- *  只有 running 或发送/主进程投递在途才进 running 桶；其余会话须有完成记录
- *  才进 done 桶，空对话不属于任务看板的任何泳道。 */
+ *  只有 running、发送/主进程投递在途，或引擎侧后台任务仍存活/待接续（`bgRunning`）
+ *  才进 running 桶；其余会话须有完成记录才进 done 桶，空对话不属于任务看板的任何泳道。 */
 export interface BoardPartition {
   running: SessionMeta[];
   inbox: SessionMeta[];
@@ -99,17 +100,20 @@ export interface BoardPartition {
   done: SessionMeta[];
 }
 
+const EMPTY_BG: ReadonlySet<string> = new Set();
+
 export function partitionBoardSessions(
   sessions: SessionMeta[],
   sending: Record<string, boolean>,
   dispatching: Record<string, boolean>,
+  bgRunning: ReadonlySet<string> = EMPTY_BG,
 ): BoardPartition {
   const running: SessionMeta[] = [];
   const inbox: SessionMeta[] = [];
   const interrupted: SessionMeta[] = [];
   const done: SessionMeta[] = [];
   for (const s of sessions) {
-    const lane = boardSessionLane(s, sending[s.id] || dispatching[s.id]);
+    const lane = boardSessionLane(s, sending[s.id] || dispatching[s.id], bgRunning.has(s.id));
     if (lane === 'inbox') inbox.push(s);
     else if (lane === 'interrupted') interrupted.push(s);
     else if (lane === 'running') running.push(s);
@@ -125,6 +129,9 @@ export default function MissionControl(): JSX.Element {
   // 主进程侧投递在途（cron/赛马等来源无 sending）——同样归入「进行中」泳道。
   const dispatching = useChatStore((s) => s.dispatching);
   const cancelling = useChatStore((s) => s.cancelling);
+  // 引擎侧后台任务仍存活/待接续的会话：回合已收尾但工作没结束，看板必须留在
+  // 「活跃工作台」（主进程同样不盖 completedAt、不发完成通知，见 SessionManager）。
+  const bgRunning = useBackgroundRunningIds();
   const races = useRaceStore((s) => s.races);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [confirmStopAll, setConfirmStopAll] = useState(false);
@@ -132,7 +139,7 @@ export default function MissionControl(): JSX.Element {
   const [resumeAllBusy, setResumeAllBusy] = useState(false);
   // ------------------------------------------------------------ grouping
 
-  // 切引擎 chained 分支「接管」父会话：沿 parentId 链折叠，只显示链上最新叶子，
+  // 切引擎 chained 分支「接管」父会话：沿 parentId 链折叠，优先显示活动中成员，
   // 否则父子同标题会在看板平铺两张卡。（updatedAt 冒泡已改为排序期家族推导，
   // 见 computeFamilyTimestamps；折叠保留纯为去重展示。）
   const visible = useMemo(
@@ -148,7 +155,7 @@ export default function MissionControl(): JSX.Element {
   // 新成员才置顶、老成员不动（避免并行会话每回合开跑把卡片重新洗牌）。
   const runningOrderRef = useRef<SessionMeta[]>([]);
   const columns = useMemo(() => {
-    const { running, inbox, interrupted, done } = partitionBoardSessions(visible, sending, dispatching);
+    const { running, inbox, interrupted, done } = partitionBoardSessions(visible, sending, dispatching, bgRunning);
     // 家族时间戳：子分支活动把整棵树浮上来，但父卡自身时间保持真实。
     // 必须基于全量 sessions 计算 —— 看板已折叠 chained 祖先、滤掉赛马角色/
     // sidechat/归档成员，这些不可见子孙的活动仍应把父卡顶到最新（与侧栏/
@@ -164,11 +171,18 @@ export default function MissionControl(): JSX.Element {
     interrupted.sort(byUpdated);
     done.sort(byCompletionDesc);
     return { running, inbox, interrupted, done: done.slice(0, 30) };
-  }, [visible, sending, dispatching, sessions]);
+  }, [visible, sending, dispatching, bgRunning, sessions]);
+  // 「全部停止」只认真实回合（running / 发送或主进程投递在途）：后台任务挂起的会话
+  // 主回合已收尾，对它调 cancel 停不掉引擎侧后台工作，反而会留下 userStopPending /
+  // cancelRequested 挂账，误杀随后的自动接续回合（ClaudeAdapter.cancel 空窗期记账语义）。
+  const cancellable = useMemo(
+    () => columns.running.filter((s) => s.status === 'running' || sending[s.id] || dispatching[s.id]),
+    [columns.running, sending, dispatching],
+  );
   // 任一 running 会话的中止请求在途 → 全部停止按钮进入进行中态。
   const stopAllBusy = useMemo(
-    () => columns.running.some((s) => cancelling[s.id]),
-    [columns.running, cancelling],
+    () => cancellable.some((s) => cancelling[s.id]),
+    [cancellable, cancelling],
   );
 
   /** 一键续跑所有被打断的会话。 */
@@ -307,7 +321,7 @@ export default function MissionControl(): JSX.Element {
                 </button>
               </Tip>
             )}
-            {columns.running.length > 0 && (
+            {cancellable.length > 0 && (
               <Tip content={stopAllBusy ? t('stopping') : t('mcStopAllConfirmTitle')} side="bottom">
                 <button
                   disabled={stopAllBusy}
@@ -315,8 +329,8 @@ export default function MissionControl(): JSX.Element {
                   className="flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-ink-faint transition hover:bg-err/15 hover:text-err disabled:opacity-40"
                 >
                   {stopAllBusy ? <BrandSpinner size={11} color="var(--err)" /> : <OctagonX size={11} />}
-                  {columns.running.length > 1
-                    ? t('mcStopRunning', { n: columns.running.length })
+                  {cancellable.length > 1
+                    ? t('mcStopRunning', { n: cancellable.length })
                     : t('mcStop')}
                 </button>
               </Tip>
@@ -388,7 +402,7 @@ export default function MissionControl(): JSX.Element {
       {confirmStopAll && (
         <div
           data-airspace-safe="mission-control-overlay"
-          className="fixed inset-0 z-40 flex items-center justify-center bg-black/30"
+          className="fixed inset-0 z-40 flex items-center justify-center modal-backdrop"
           onClick={() => setConfirmStopAll(false)}
         >
           <div
@@ -410,7 +424,7 @@ export default function MissionControl(): JSX.Element {
               <button
                 onClick={() => {
                   setConfirmStopAll(false);
-                  for (const s of columns.running) void useChatStore.getState().cancelSession(s.id);
+                  for (const s of cancellable) void useChatStore.getState().cancelSession(s.id);
                 }}
                 className="flex items-center gap-1.5 rounded-lg bg-err px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
               >

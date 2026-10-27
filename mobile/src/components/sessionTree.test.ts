@@ -160,6 +160,36 @@ describe('sessionTree 移动端树形编排算法', () => {
     expect(sortSessions([host, finished], 'updatedAt', {}, [host, finished]).map((s) => s.id)).toEqual(['F', 'H']);
   });
 
+  it('sortSessions「进行中优先」：后台任务仍在跑的会话与前台在跑同梯队', () => {
+    // 场景回归：回合已收尾（idle）但引擎侧后台任务仍在跑 —— 主进程不盖 completedAt、
+    // 不发完成通知，排序若只看自身 status 会把它沉到已完成堆里。
+    const bg = makeSession('BG', { status: 'idle', updatedAt: 1000 });
+    const running = makeSession('RUN', { status: 'running', updatedAt: 2000 });
+    const awaiting = makeSession('WAIT', { status: 'awaiting', updatedAt: 3000 });
+    const idle = makeSession('IDLE', { status: 'idle', updatedAt: 9000 });
+    const list = [idle, awaiting, running, bg];
+    // 未接入 bg 集合：BG 与 IDLE 同为 idle 梯队（3），按家族时间 IDLE 先
+    expect(sortSessions(list, 'status', {}, list).map((s) => s.id)).toEqual(['RUN', 'WAIT', 'IDLE', 'BG']);
+    // 接入后与前台在跑同梯队（0），按家族时间混排：RUN(2000) 先于 BG(1000)
+    expect(sortSessions(list, 'status', {}, list, undefined, new Set(['BG'])).map((s) => s.id)).toEqual([
+      'RUN',
+      'BG',
+      'WAIT',
+      'IDLE',
+    ]);
+  });
+
+  it('sortSessions 后台任务不越权：awaiting/error 自身状态优先', () => {
+    const awaiting = makeSession('WAIT', { status: 'awaiting', updatedAt: 1000 });
+    const errored = makeSession('ERR', { status: 'error', updatedAt: 2000 });
+    const bg = makeSession('BG', { status: 'idle', updatedAt: 9000 });
+    const list = [bg, awaiting, errored];
+    // 若实现把集合无条件当 0 梯队，WAIT/ERR 会被拉成 0 并按时间重排（BG, ERR, WAIT）
+    expect(
+      sortSessions(list, 'status', {}, list, undefined, new Set(['WAIT', 'ERR', 'BG'])).map((s) => s.id),
+    ).toEqual(['BG', 'WAIT', 'ERR']);
+  });
+
   it('sortSessions「进行中优先」：宿主自身空闲时由赛马信号接管梯队', () => {
     // 场景回归：赛马在跑的宿主自身 status=idle（回合都发生在角色会话里），
     // 旧实现落 idle 梯队；必须按名下赛马信号进 running/awaiting 梯队。
