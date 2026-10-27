@@ -7,8 +7,8 @@
  * 产物正文的全屏查看统一交给 RacePage 的 RaceArtifactSheet（onViewArtifact）。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Maximize2, PenLine, RefreshCw, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Check, ChevronRight, Maximize2, PenLine, RefreshCw, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
@@ -16,7 +16,7 @@ import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
 import { ConfirmDialog } from './ConfirmDialog';
 import { MdShell } from './MdBody';
-import type { RemoteMessage, RemoteRaceAdoptStrategy, RemoteRaceArtifactKind, RemoteRaceGroup } from '../rpc/protocol';
+import type { RemoteRaceAdoptStrategy, RemoteRaceArtifactKind, RemoteRaceGroup } from '../rpc/protocol';
 
 const STRATEGY_KEY: Record<RemoteRaceAdoptStrategy, MobileMsgKey> = {
   adoptA: 'raceAdoptAdoptA',
@@ -32,44 +32,6 @@ const RACER_LETTERS = [
   { role: 'racerB', letter: 'B' },
   { role: 'racerC', letter: 'C' },
 ] as const;
-
-/** 取 preJudge 最新一条正文/思考内容：与桌面 JudgePanel.AdoptStep 同口径。 */
-function latestPreJudgeText(messages: RemoteMessage[]): string {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (!m) continue;
-    if (m.kind === 'text' && m.text.trim()) return m.text;
-    if (m.kind === 'thinking' && m.text.trim()) return m.text;
-  }
-  return '';
-}
-
-function WaitingCard({ text, preview }: { text: string; preview?: string }): JSX.Element {
-  const scrollRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [preview]);
-  return (
-    <div
-      className="mb-3 flex flex-col items-center gap-2 rounded-2xl px-3 py-3 text-[12.5px]"
-      style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
-    >
-      <div className="flex items-center justify-center gap-2">
-        <BrandSpinner size={14} color="var(--accent)" /> {text}
-      </div>
-      {preview && (
-        <div
-          ref={scrollRef}
-          className="w-full overflow-y-auto font-mono text-[11px] leading-[16px]"
-          style={{ maxHeight: 48, color: 'var(--ink-faint)' }}
-        >
-          <p className="whitespace-pre-wrap break-all">{preview}</p>
-        </div>
-      )}
-    </div>
-  );
-}
 
 /** AI 初审意见横幅（结论一行 + 详情 + 可选采纳/忽略）。
  *
@@ -94,31 +56,50 @@ function PreJudgeBanner({
   busy?: boolean;
 }): JSX.Element {
   const t = useT();
-  return (
-    <div
-      className="flex items-center gap-1.5 rounded-xl px-2.5 py-2 text-[11.5px]"
-      style={{ border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)', background: 'var(--accent-soft)' }}
-    >
-      <span className="shrink-0 text-[12px]">⚡</span>
+  const stripStyle = { background: 'color-mix(in srgb, var(--accent) 10%, var(--bg-panel))' };
+  const summaryNode = (
+    <>
+      <span className="shrink-0 select-none text-[12px]" aria-hidden>⚡</span>
       <span className="min-w-0 flex-1 truncate" style={{ color: 'var(--ink-soft)' }}>
         <span className="font-medium" style={{ color: 'var(--ink)' }}>{t('racePreJudgeRec')}：</span>
         {t(STRATEGY_KEY[preJudge.strategy])}
         {preJudge.summary ? <span style={{ color: 'var(--ink-faint)' }}> · {preJudge.summary}</span> : null}
       </span>
+      <ChevronRight size={13} className="shrink-0" style={{ color: 'var(--ink-faint)' }} aria-hidden />
+    </>
+  );
+
+  // 只读态（定稿评审 / 出方案等待）：无框软底条，整条可点查看初审详情（契约 2 / 49 / 356）。
+  if (!onAccept && !onDismiss) {
+    return (
       <button
         type="button"
         onClick={onDetail}
-        className="shrink-0 rounded-lg px-1.5 py-0.5 text-[10.5px]"
-        style={{ border: '1px solid var(--line)', color: 'var(--ink-soft)' }}
+        aria-label={t('racePreJudgeDetail')}
+        className="flex w-full items-center gap-1.5 rounded-xl px-3 py-2 text-left text-[11.5px] transition active:scale-[0.99]"
+        style={stripStyle}
       >
-        {t('racePreJudgeExpand')}
+        {summaryNode}
+      </button>
+    );
+  }
+
+  return (
+    <div className="flex items-center gap-1.5 rounded-xl px-3 py-2 text-[11.5px]" style={stripStyle}>
+      <button
+        type="button"
+        onClick={onDetail}
+        aria-label={t('racePreJudgeDetail')}
+        className="flex min-w-0 flex-1 items-center gap-1.5 text-left transition active:opacity-75"
+      >
+        {summaryNode}
       </button>
       {onAccept && (
         <button
           type="button"
           disabled={busy}
           onClick={onAccept}
-          className="shrink-0 rounded-lg px-2 py-0.5 text-[10.5px] font-semibold text-white disabled:opacity-40"
+          className="shrink-0 rounded-lg px-2.5 py-1 text-[10.5px] font-semibold text-white transition active:scale-95 disabled:opacity-40"
           style={{ background: 'var(--accent)' }}
         >
           {t('racePreJudgeAccept')}
@@ -129,7 +110,7 @@ function PreJudgeBanner({
           type="button"
           disabled={busy}
           onClick={onDismiss}
-          className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md disabled:opacity-40"
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition active:scale-90 disabled:opacity-40"
           style={{ color: 'var(--ink-faint)' }}
           aria-label={t('close')}
         >
@@ -160,8 +141,6 @@ export default function RaceDecisionCard({
   const loadRaceArtifact = useRemoteStore((s) => s.loadRaceArtifact);
   const showToast = useRemoteStore((s) => s.showToast);
   const planText = useRemoteStore((s) => s.raceArtifacts[`${race.id}:finalPlan`]);
-  const raceMessages = useRemoteStore((s) => s.raceMessages);
-  const loadRaceMessages = useRemoteStore((s) => s.loadRaceMessages);
 
   const [strategy, setStrategy] = useState<RemoteRaceAdoptStrategy | null>(null);
   const [comment, setComment] = useState('');
@@ -173,27 +152,40 @@ export default function RaceDecisionCard({
   const [restartBusy, setRestartBusy] = useState(false);
   const [seenVersion, setSeenVersion] = useState(race.finalPlanVersion);
 
+  const planScrollRef = useRef<HTMLDivElement | null>(null);
+  const [planHasMoreDown, setPlanHasMoreDown] = useState(false);
+
+  const syncPlanScrollFade = useCallback((): void => {
+    const el = planScrollRef.current;
+    if (!el) {
+      setPlanHasMoreDown(false);
+      return;
+    }
+    setPlanHasMoreDown(el.scrollHeight - el.clientHeight - el.scrollTop > 4);
+  }, []);
+
   // AI 初审推荐到达时自动选中推荐策略（用户可改；与桌面 AdoptStep 同行为）。
   const preJudgeStrategy = race.preJudgeRecommendation?.strategy;
   useEffect(() => {
     if (preJudgeStrategy && !strategy) setStrategy(preJudgeStrategy);
   }, [preJudgeStrategy, strategy]);
 
-  // AI 初审评审中：2s 拉取 preJudge 消息尾巴，播放一行正在输出的正文/思考。
-  // 会话尚未创建或旧桌面不支持 preJudge 消息时，降级用投影里的 activity 摘要。
-  const preJudgeMessages = raceMessages[`${race.id}:preJudge`] ?? [];
-  const preJudgePreview = useMemo(() => latestPreJudgeText(preJudgeMessages), [preJudgeMessages]);
-  useEffect(() => {
-    if (!race.preJudgeReviewing) return;
-    void loadRaceMessages(race.id, 'preJudge');
-    const timer = window.setInterval(() => void loadRaceMessages(race.id, 'preJudge'), 2000);
-    return () => window.clearInterval(timer);
-  }, [race.id, race.preJudgeReviewing, loadRaceMessages]);
-
   // 定稿评审卡：按版本拉取/重拉最终方案正文。
   useEffect(() => {
     if (race.awaitingFinalize) void loadRaceArtifact(race.id, 'finalPlan');
   }, [race.id, race.awaitingFinalize, race.finalPlanVersion, loadRaceArtifact]);
+  useEffect(() => {
+    if (!race.awaitingFinalize || !planText) {
+      setPlanHasMoreDown(false);
+      return;
+    }
+    syncPlanScrollFade();
+    const el = planScrollRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => syncPlanScrollFade());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [race.awaitingFinalize, planText, race.finalPlanVersion, syncPlanScrollFade]);
 
   // 修订/重出等待态解除：版本号前进（新方案到达）/ 裁判出错 / 赛马被打断。
   const judgeStatus = race.roleViews.judge?.status;
@@ -212,10 +204,10 @@ export default function RaceDecisionCard({
   }, [judgeStatus, race.interrupted]);
 
   if (race.stage !== 'judging' || race.interrupted) return null;
-  if (race.preJudgeReviewing) {
-    const preview = preJudgePreview || race.roleViews.preJudge?.activity;
-    return <WaitingCard text={t('racePreJudgeReviewing')} preview={preview} />;
-  }
+  // AI 初审评审中**不再另起顶部等待卡**（2026-10-27 用户裁决）：执行过程统一由
+  // `裁决与实施` 区的 preJudge 角色卡承载（实时活动行 + 点开 RaceLaneSheet 完整流），
+  // 决策卡只负责「需要人拍板」的关口，避免同屏两张卡播同一会话。
+  if (race.preJudgeReviewing) return null;
 
   // ④a 采纳决策
   if (race.awaitingDecision) {
@@ -255,13 +247,10 @@ export default function RaceDecisionCard({
       if (!ok) showToast(t('raceDecisionError'));
     };
     return (
-      <div className="mb-3 rounded-2xl px-3 py-3" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>
-        <div className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{t('raceDecisionTitle')}</div>
-        <div className="mt-0.5 text-[11px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>{t('raceDecisionDesc')}</div>
-
-        {/* AI 初审推荐横幅（与桌面 AdoptStep 同语义）：结论一行 + 详情 / 采纳 / 忽略 */}
+      <>
+        {/* AI 初审推荐外提至卡片上方（与桌面 AdoptStep 同构，去卡内套框） */}
         {preJudge && (
-          <div className="mt-2">
+          <div className="mb-2">
             <PreJudgeBanner
               preJudge={preJudge}
               onDetail={() => onViewArtifact('preJudgeDetail', t('racePreJudgeDetail'))}
@@ -271,77 +260,85 @@ export default function RaceDecisionCard({
             />
           </div>
         )}
-        <div className="mt-2 grid grid-cols-2 gap-1.5">
-          {strategies.map((st) => {
-            const selected = strategy === st;
-            return (
-              <button
-                key={st}
-                type="button"
-                onClick={() => setStrategy(st)}
-                className={`rounded-xl px-2 py-2 text-[12px] transition ${selected ? 'font-semibold' : ''}`}
-                style={{
-                  border: `1px solid ${selected ? 'var(--accent)' : 'var(--line)'}`,
-                  background: selected ? 'var(--accent-soft)' : 'var(--bg-input)',
-                  color: selected ? 'var(--accent)' : 'var(--ink-soft)',
-                }}
-              >
-                {t(STRATEGY_KEY[st])}
-              </button>
-            );
-          })}
-        </div>
-        <textarea
-          value={comment}
-          onChange={(e) => setComment(e.target.value)}
-          rows={2}
-          placeholder={t('raceDecisionCommentPh')}
-          className="mt-2 w-full resize-none rounded-xl px-2.5 py-1.5 text-[12.5px] outline-none"
-          style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
-        />
-        <button
-          type="button"
-          disabled={!strategy || sending}
-          onClick={() => void submitAdopt()}
-          className="mt-2 flex h-9 w-full items-center justify-center gap-1.5 rounded-xl text-[13px] font-semibold text-white transition active:scale-[0.99] disabled:opacity-40"
-          style={{ background: 'var(--accent)' }}
-        >
-          {sending && <BrandSpinner size={13} color="#fff" />}
-          {t('raceDecisionSubmit')}
-        </button>
+        <div className="mb-3 rounded-2xl px-3.5 py-3" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>
+          <div className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{t('raceDecisionTitle')}</div>
+          <div className="mt-0.5 text-[11px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>{t('raceDecisionDesc')}</div>
 
-        {/* 次级操作：对方案不满意可重跑规划（确认后清空方案/反驳回炉）；或先调整选手再决策 */}
-        <div className="mt-2 flex gap-2">
+          <div className="mt-2.5 grid grid-cols-2 gap-1.5">
+            {strategies.map((st) => {
+              const selected = strategy === st;
+              return (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setStrategy(st)}
+                  className={`rounded-xl px-2.5 py-2 text-[12px] transition ${selected ? 'font-semibold' : ''}`}
+                  style={{
+                    border: `1px solid ${selected ? 'color-mix(in srgb, var(--accent) 45%, transparent)' : 'transparent'}`,
+                    background: selected
+                      ? 'color-mix(in srgb, var(--accent) 12%, var(--bg-panel))'
+                      : 'color-mix(in srgb, var(--bg-hover) 80%, var(--bg-panel))',
+                    color: selected ? 'var(--accent)' : 'var(--ink-soft)',
+                  }}
+                >
+                  {t(STRATEGY_KEY[st])}
+                </button>
+              );
+            })}
+          </div>
+          <textarea
+            value={comment}
+            onChange={(e) => setComment(e.target.value)}
+            rows={2}
+            placeholder={t('raceDecisionCommentPh')}
+            className="no-scrollbar mt-2.5 w-full resize-none rounded-xl px-3 py-2 text-[12.5px] leading-snug outline-none transition placeholder:text-ink-faint focus:ring-1 focus:ring-accent/40"
+            style={{ background: 'color-mix(in srgb, var(--bg-hover) 80%, var(--bg-panel))', color: 'var(--ink)' }}
+          />
           <button
             type="button"
-            disabled={sending}
-            onClick={() => setConfirmRestart(true)}
-            className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] transition active:scale-[0.98] disabled:opacity-40"
-            style={{ border: '1px solid color-mix(in srgb, var(--warn) 30%, var(--line))', background: 'var(--bg-input)', color: 'var(--warn)' }}
+            disabled={!strategy || sending}
+            onClick={() => void submitAdopt()}
+            className="mt-2.5 flex h-9 w-full items-center justify-center gap-1.5 rounded-xl text-[13px] font-semibold text-white transition active:scale-[0.99] disabled:opacity-40"
+            style={{ background: 'var(--accent)' }}
           >
-            <RotateCcw size={12} /> {t('raceRestartPlanning')}
+            {sending && <BrandSpinner size={13} color="#fff" />}
+            {t('raceDecisionSubmit')}
           </button>
-          <button
-            type="button"
-            disabled={sending}
-            onClick={onTune}
-            className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] transition active:scale-[0.98] disabled:opacity-40"
-            style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
-          >
-            <SlidersHorizontal size={12} /> {t('raceTuneAdjust')}
-          </button>
-        </div>
 
-        <ConfirmDialog
-          open={confirmRestart}
-          title={t('raceRestartPlanningConfirmTitle')}
-          message={t('raceRestartPlanningConfirmMsg')}
-          confirmLabel={t('raceRestartPlanning')}
-          busy={restartBusy}
-          onClose={() => setConfirmRestart(false)}
-          onConfirm={() => void submitRestartPlanning()}
-        />
-      </div>
+          {/* 次级操作：无边框幽灵按钮行（契约 14 / 94） */}
+          <div className="mt-1.5 flex items-center justify-center gap-2">
+            <button
+              type="button"
+              disabled={sending}
+              onClick={() => setConfirmRestart(true)}
+              className="flex h-8 items-center justify-center gap-1 rounded-lg px-2.5 text-[11.5px] transition active:scale-[0.98] active:bg-bg-hover disabled:opacity-40"
+              style={{ color: 'var(--warn)' }}
+            >
+              <RotateCcw size={12} /> {t('raceRestartPlanning')}
+            </button>
+            <span className="select-none text-[11px]" style={{ color: 'var(--line)' }} aria-hidden>·</span>
+            <button
+              type="button"
+              disabled={sending}
+              onClick={onTune}
+              className="flex h-8 items-center justify-center gap-1 rounded-lg px-2.5 text-[11.5px] transition active:scale-[0.98] active:bg-bg-hover disabled:opacity-40"
+              style={{ color: 'var(--ink-faint)' }}
+            >
+              <SlidersHorizontal size={12} /> {t('raceTuneAdjust')}
+            </button>
+          </div>
+
+          <ConfirmDialog
+            open={confirmRestart}
+            title={t('raceRestartPlanningConfirmTitle')}
+            message={t('raceRestartPlanningConfirmMsg')}
+            confirmLabel={t('raceRestartPlanning')}
+            busy={restartBusy}
+            onClose={() => setConfirmRestart(false)}
+            onConfirm={() => void submitRestartPlanning()}
+          />
+        </div>
+      </>
     );
   }
 
@@ -379,10 +376,17 @@ export default function RaceDecisionCard({
       }
       setPendingRework(true);
     };
+    const hasNote = note.trim().length > 0;
+    const planMaskStyle = planHasMoreDown
+      ? {
+          WebkitMaskImage: 'linear-gradient(to bottom, #000 calc(100% - 28px), transparent 100%)',
+          maskImage: 'linear-gradient(to bottom, #000 calc(100% - 28px), transparent 100%)',
+        }
+      : undefined;
     return (
-      <div className="mb-3 rounded-2xl px-3 py-3" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>
-        {/* AI 初审意见（只读）：采纳后它不再是「待决策提示」而是本场产出物之一。
-            此前只活在采纳分支里，auto 模式下一采纳就再也看不到（2026-09-30 报障）。 */}
+      <>
+        {/* AI 初审意见（只读）外提至方案卡上方（与桌面 JudgePanel 同构，契约 281）：
+            独立无框软底条，整条点按打开初审详情，不再在方案卡内套边框盒。 */}
         {race.preJudgeRecommendation && (
           <div className="mb-2">
             <PreJudgeBanner
@@ -391,125 +395,127 @@ export default function RaceDecisionCard({
             />
           </div>
         )}
-        <div className="flex items-center gap-1.5">
-          <span className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{t('raceFinalPlanTitle')}</span>
-          <span className="rounded-md px-1.5 py-0.5 font-mono text-[10px]" style={{ border: '1px solid var(--line)', color: 'var(--ink-faint)' }}>
-            v{race.finalPlanVersion}
-          </span>
-          {race.adoptStrategy && (
-            <span className="min-w-0 flex-1 truncate text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-              {t('raceStrategyLabel', { strategy: t(STRATEGY_KEY[race.adoptStrategy]) })}
+        <div className="mb-3 rounded-2xl px-3.5 py-3" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>
+          <div className="flex items-baseline gap-1.5">
+            <span className="shrink-0 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{t('raceFinalPlanTitle')}</span>
+            <span
+              className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px]"
+              style={{ background: 'var(--bg-hover)', color: 'var(--ink-soft)' }}
+            >
+              v{race.finalPlanVersion}
             </span>
-          )}
-          <button
-            type="button"
-            onClick={() => onViewArtifact('finalPlan', t('raceFinalPlanTitle'))}
-            className="ml-auto flex h-6 w-6 items-center justify-center rounded-lg"
-            style={{ color: 'var(--ink-faint)' }}
-            aria-label={t('raceFinalPlanTitle')}
-          >
-            <Maximize2 size={13} />
-          </button>
-        </div>
+            {race.adoptStrategy && (
+              <span className="min-w-0 flex-1 truncate text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                {t('raceStrategyLabel', { strategy: t(STRATEGY_KEY[race.adoptStrategy]) })}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => onViewArtifact('finalPlan', t('raceFinalPlanTitle'))}
+              className="ml-auto flex h-7 w-7 shrink-0 self-center items-center justify-center rounded-lg transition active:scale-90 active:bg-bg-hover"
+              style={{ color: 'var(--ink-faint)' }}
+              aria-label={t('raceFinalPlanTitle')}
+            >
+              <Maximize2 size={13} />
+            </button>
+          </div>
 
-        <div className="mt-2 max-h-56 overflow-y-auto rounded-xl px-2.5 py-2" style={{ background: 'var(--bg-input)' }}>
-          {planText ? (
-            // 走唯一渲染壳（归一在壳内）。本页（RacePage）没有文件预览能力，
-            // 本地链接不外跳（不接 onOpenFile）。
-            <MdShell text={planText} className="md-body text-[12px] leading-relaxed" />
-          ) : (
-            <div className="flex justify-center py-4">
-              <BrandSpinner size={16} color="var(--accent)" />
+          <div
+            ref={planScrollRef}
+            onScroll={syncPlanScrollFade}
+            className="no-scrollbar mt-2.5 max-h-60 overflow-y-auto overscroll-contain"
+            style={planMaskStyle}
+          >
+            {planText ? (
+              // 走唯一渲染壳（归一在壳内），直接平铺在卡片底色上（去白底嵌套框，契约 2 / 53 / 66）。
+              <MdShell text={planText} className="md-body text-[12.5px] leading-relaxed" />
+            ) : (
+              <div className="flex justify-center py-4">
+                <BrandSpinner size={16} color="var(--accent)" />
+              </div>
+            )}
+          </div>
+
+          {race.lastAnnotation && !pendingRevise && (
+            <div
+              className="mt-2.5 border-l-2 pl-2.5 text-[11.5px] leading-relaxed"
+              style={{ borderColor: 'var(--warn)', color: 'var(--ink-soft)' }}
+            >
+              {race.lastAnnotation}
             </div>
           )}
-        </div>
 
-        {race.lastAnnotation && !pendingRevise && (
-          <div
-            className="mt-2 rounded-r-lg px-2.5 py-1.5 text-[11.5px]"
-            style={{ borderLeft: '2px solid var(--warn)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
-          >
-            {race.lastAnnotation}
-          </div>
-        )}
-
-        {pendingRevise || pendingRework ? (
-          <div className="mt-2 flex items-center justify-center gap-1.5 py-1 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-            <BrandSpinner size={13} color="var(--accent)" /> {pendingRevise ? t('raceRevising') : t('raceRerunJudgeWorking')}
-          </div>
-        ) : (
-          <>
-            <textarea
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              rows={2}
-              placeholder={t('raceAnnotatePh')}
-              className="mt-2 w-full resize-none rounded-xl px-2.5 py-1.5 text-[12.5px] outline-none"
-              style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink)' }}
-            />
-            <div className="mt-2 flex gap-2">
-              <button
-                type="button"
-                disabled={!note.trim() || sending}
-                onClick={() => void submitRevise()}
-                className="flex h-9 flex-1 items-center justify-center gap-1 rounded-xl text-[12.5px] transition active:scale-[0.99] disabled:opacity-40"
-                style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
-              >
-                <PenLine size={13} /> {t('raceReviseSubmit')}
-              </button>
+          {pendingRevise || pendingRework ? (
+            <div className="mt-2.5 flex items-center justify-center gap-1.5 py-1 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
+              <BrandSpinner size={13} color="var(--accent)" /> {pendingRevise ? t('raceRevising') : t('raceRerunJudgeWorking')}
+            </div>
+          ) : (
+            <>
+              <textarea
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                rows={2}
+                placeholder={t('raceAnnotatePh')}
+                className="no-scrollbar mt-3 w-full resize-none rounded-xl px-3 py-2 text-[12.5px] leading-snug outline-none transition placeholder:text-ink-faint focus:ring-1 focus:ring-accent/40"
+                style={{ background: 'color-mix(in srgb, var(--bg-hover) 80%, var(--bg-panel))', color: 'var(--ink)' }}
+              />
+              {/* 主按钮单槽态切换：有批注文字 → 提交批注修订；空输入 → 定稿并执行 */}
               <button
                 type="button"
                 disabled={sending}
-                onClick={() => void submitFinalize()}
-                className="flex h-9 flex-1 items-center justify-center gap-1 rounded-xl text-[12.5px] font-semibold text-white transition active:scale-[0.99] disabled:opacity-40"
+                onClick={() => void (hasNote ? submitRevise() : submitFinalize())}
+                className="mt-2.5 flex h-9 w-full items-center justify-center gap-1.5 rounded-xl text-[13px] font-semibold text-white transition active:scale-[0.99] disabled:opacity-40"
                 style={{ background: 'var(--accent)' }}
               >
-                <Check size={14} /> {t('raceFinalizeSubmit')}
+                {sending ? (
+                  <BrandSpinner size={13} color="#fff" />
+                ) : hasNote ? (
+                  <PenLine size={13} />
+                ) : (
+                  <Check size={14} />
+                )}
+                {hasNote ? t('raceReviseSubmit') : t('raceFinalizeSubmit')}
               </button>
-            </div>
-            {/* 次级操作：不满意方案可让裁判白纸重出（v+1 覆盖）；或先调整裁判/选手再重出 */}
-            <div className="mt-2 flex gap-2">
-              <button
-                type="button"
-                disabled={sending}
-                onClick={() => void submitRerunJudge()}
-                className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] transition active:scale-[0.98] disabled:opacity-40"
-                style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
-              >
-                <RefreshCw size={12} /> {t('raceRerunJudge')}
-              </button>
-              <button
-                type="button"
-                disabled={sending}
-                onClick={onTune}
-                className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] transition active:scale-[0.98] disabled:opacity-40"
-                style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
-              >
-                <SlidersHorizontal size={12} /> {t('raceTuneAdjust')}
-              </button>
-            </div>
-          </>
-        )}
-      </div>
+              {/* 次级操作：无边框幽灵按钮行（契约 14 / 94 / 352） */}
+              <div className="mt-1.5 flex items-center justify-center gap-2">
+                <button
+                  type="button"
+                  disabled={sending}
+                  onClick={() => void submitRerunJudge()}
+                  className="flex h-8 items-center justify-center gap-1 rounded-lg px-2.5 text-[11.5px] transition active:scale-[0.98] active:bg-bg-hover disabled:opacity-40"
+                  style={{ color: 'var(--ink-faint)' }}
+                >
+                  <RefreshCw size={12} /> {t('raceRerunJudge')}
+                </button>
+                <span className="select-none text-[11px]" style={{ color: 'var(--line)' }} aria-hidden>·</span>
+                <button
+                  type="button"
+                  disabled={sending}
+                  onClick={onTune}
+                  className="flex h-8 items-center justify-center gap-1 rounded-lg px-2.5 text-[11.5px] transition active:scale-[0.98] active:bg-bg-hover disabled:opacity-40"
+                  style={{ color: 'var(--ink-faint)' }}
+                >
+                  <SlidersHorizontal size={12} /> {t('raceTuneAdjust')}
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      </>
     );
   }
 
-  // 已采纳待出稿窗口（裁判回合进行中）：lane 卡也在播，但给一张明确的等待卡。
-  // 反悔（重选策略）入口与桌面一致放在错误横幅上（裁判被中止/报错时出现）。
-  // 初审意见与桌面 Working 窗口同口径保留（采纳后它仍是本场产出物）。
+  // 已采纳待出稿窗口（裁判回合进行中）：执行过程由 `裁判` 角色卡承载（实时活动行 +
+  // 点开执行过程抽屉），这里只保留初审意见横幅（产出物，桌面 Working 窗口同口径）。
   if (race.adoptStrategy && !race.hasFinalPlan) {
+    if (!race.preJudgeRecommendation) return null;
     return (
-      <>
-        {race.preJudgeRecommendation && (
-          <div className="mb-2">
-            <PreJudgeBanner
-              preJudge={race.preJudgeRecommendation}
-              onDetail={() => onViewArtifact('preJudgeDetail', t('racePreJudgeDetail'))}
-            />
-          </div>
-        )}
-        <WaitingCard text={t('raceJudgeWorkingMobile')} />
-      </>
+      <div className="mb-2">
+        <PreJudgeBanner
+          preJudge={race.preJudgeRecommendation}
+          onDetail={() => onViewArtifact('preJudgeDetail', t('racePreJudgeDetail'))}
+        />
+      </div>
     );
   }
   return null;

@@ -1,5 +1,14 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-10-27 追加（移动端赛马裁判方案卡去嵌套框与视觉层级收敛 —— AI 初审推荐外提去框 · 正文直铺羽化 · 常驻轻底槽批注与主按钮单槽态切换 · 次级幽灵化，功能设计与视觉交互收口，详见 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附手机端实拍截图报障「赛马裁判方案卡，一个边框套一个边框，层层叠叠太多了，怎么设计」。排查确认根因：在浅色模式下 `RaceDecisionCard` 形成了 `--bg` 白底 → `--bg-panel` 灰卡带框 → `--bg-input` 多个白盒带框的层叠反转，单卡内叠放了 10 个盒体与 8 道边框，严重违反契约 1（去硬线）、契约 2（去嵌套框）、契约 14（幽灵控件流）、契约 53（禁灰底套白盒）与契约 66（计划评审操作收口）。属**功能设计与视觉交互收口**。
+> - **① AI 初审推荐外提至卡上方并去框（`mobile/src/components/RaceDecisionCard.tsx`）** —— 移出最终方案卡主体（对齐桌面 `JudgePanel` 同构），去掉外层实线框与内嵌「详情」小方框；只读态（定稿评审/出方案等待）改为无框软底整行条，整条点按直达 `preJudgeDetail` 全文抽屉（契约 281/356）；决策态（采纳）左半区点按看详情、右半区保留采纳与关闭。
+> - **② 方案正文直铺卡底与超限高底部羽化** —— 方案卡保留唯一外层圆角卡片边界，剥离 Markdown 正文外层的 `bg-input` 纯白内衬盒；标题行 `vN` 微标去边框并与标题基线对齐；正文直接平铺在卡片底色上（释放 20px 宽度）；滚动区挂载 `.no-scrollbar` 与超限高底部 28px 动态线性羽化遮罩（触底自动退去），消除文字腰斩硬边；历史批注引用去除白底块仅保留左侧 2px 警示线。
+> - **③ 常驻轻底槽批注与主按钮单槽态切换（做法 A）** —— 批注 `textarea` 改用无边框轻底槽（浅色 `bg-bg-hover/80`、深色 `bg-bg-panel`，`focus` 微环）；输入为空时通栏金色主按钮显示「定稿并执行」，一旦输入非空批注就地切换为「提交批注」（清空立即恢复），彻底消除常驻置灰占位的半宽「提交批注」白框。
+> - **④ 次级操作幽灵化与采纳决策卡同构** —— 「重新出方案 · 调整角色」（及选策略关口的「重跑规划 · 调整角色」、策略选项与评语框）去除 `bg-input` 白底与实线边框，收拢为无边框幽灵按钮行（契约 14/94/352）。
+> - **⑤ 验证** —— 定向运行 `mobile/src/components/RaceDecisionCard.test.tsx` 与 `mobile/src/pages/RacePage.test.tsx` 2 套件 **37 例全绿**（补充初审外提兄弟节点与无内嵌详情框断言、批注空/有/清空/提交修订及版本推进全链路状态机断言）；`typecheck:mobile` / `typecheck:tests` / `typecheck:node` / `typecheck:web`（TSC）零错误；`oxlint` 零告警；`mobile` 生产构建 `vite build` 成功；按契约 417 **未跑全量**。**待用户实测**：手机端在赛马裁判阶段查看初审推荐条与最终方案卡，确认无多层白框嵌套、批注框输入文字即时切换主按钮、点击初审条整行直接打开详情抽屉。
+>
+> 最后更新：2026-10-27（**移动端赛马裁判方案卡去嵌套框与视觉层级收敛（功能设计与视觉交互收口）** —— 初审条外提去框可点 · 方案正文直铺卡底加羽化遮罩 · 常驻轻底槽批注与主操作单槽态切换 · 次级按钮幽灵化 · 定向 37 例全绿、vite 生产构建成功，待用户实测）
+>
 > 🆕 **2026-10-27 追加（kimi-code 2.3.x 对接收口 —— plan_review 多方案与 plan 状态交接 · 锁持有方展示名 · 2.3.2 行为文案，功能设计遗漏补齐，详见 [04-features/04-26-kimi-kap.md](04-features/04-26-kimi-kap.md) 的 2026-10-27 对接收口与 [00-changelog.md](00-changelog.md) 同日条目）**：用户要求 pull kimi code 最新代码、核对更新并处理适配层跟进。`engines/kimi-code` 从 2.3.0 基线 `44cdf8f40` 快进到 main `93137cad2`（24 个提交，已发布 tag 2.3.3）。协议面结论：WS 事件字面量零增删，REST 仅移除 terminals 路由，现有适配器不会编译期坏；真正缺口在消费面，属**功能设计遗漏补齐/收口**：plan_review 只接计划全文未接方案选项；plan 回声把「开启尚未生效」与「生效后的正常退出」混为一谈；40931 持有者未展示上游客户端名。
 > - **① plan_review 多方案（`src/main/engine/kimi/KimiKapAdapter.ts` / `kapApprovalDisplay.ts` / `src/shared/types.ts` / `src/main/remote/approvalTracker.ts`）** —— 引擎 `tool_input_display.options[{label,description}]` 映射为稳定的 `plan:<i>`，label 保留原文，批准时回传 `selected_label`；桌面 `PermissionSheet` 与手机 `ApprovalCard` 同时展示 label/description，手机只按 `plan:*` 识别方案、按 `kind` 识别拒绝，避免方案名「跳过」误走 reject；无人值守优先回传 `(Recommended)`、无标记取首项，且仍先投 `plan.document`。
 > - **② plan 状态交接（`KimiKapAdapter.syncModeFromEngine`）** —— `planActiveAck` 只认引擎 `plan:true` 回声；plan 分支先于权限回声处理，权限重断言不再把刚退出的 plan 写回 true；计划批准先清除客户端开启意图，未收到 true 回声也不会重开。修复「评审通过后又自动进入 plan」与「旧 false 快照被误当退出」两个方向的竞态。
