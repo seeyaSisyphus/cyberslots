@@ -23,7 +23,7 @@ vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 // 目录解析不可用：本文件只考权限档，窗口恒 0（fork/切引擎走「诚实未知」分支）。
 vi.mock('./modelContextWindow', () => ({ resolveModelContextWindow: async () => 0 }));
 
-import type { SessionMeta } from '@shared/types';
+import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { SessionManager } from './SessionManager';
 
 const dirs: string[] = [];
@@ -132,16 +132,27 @@ function injectSession(sm: SessionManager, meta: SessionMeta, adapter?: unknown)
   return live;
 }
 
+/** 历史直接写进 messageStore（不落盘、不跑 reconcile）：带历史切引擎走新建分支路径。 */
+function seedMessages(sm: SessionManager, id: string, messages: UnifiedMessage[]): void {
+  const store = (sm as unknown as { messageStore: { append: (s: string, m: UnifiedMessage) => void } }).messageStore;
+  for (const m of messages) store.append(id, m);
+}
+
 describe('创建：全局 auto/yolo 下的 Pi 会话', () => {
-  it('全局 defaultPermissionMode=auto → Pi meta 收敛为 default', async () => {
-    const sm = makeSM({ defaultPermissionMode: 'auto' });
-    stubNoSpawn(sm);
+  // 原始事故场景：**不传** permissionMode，纯走 settings.defaultPermissionMode。
+  // 不能把显式参数混进来 —— 那会遮蔽全局默认，让回归失去意义（R1 P2）。
+  it.each(['auto', 'yolo'] as const)(
+    '全局 defaultPermissionMode=%s 且不传 permissionMode → Pi meta 收敛为 default',
+    async (defaultMode) => {
+      const sm = makeSM({ defaultPermissionMode: defaultMode });
+      stubNoSpawn(sm);
 
-    const meta = await sm.create({ engine: 'pi', cwd: '' });
+      const meta = await sm.create({ engine: 'pi', cwd: '' });
 
-    expect(meta.permissionMode).toBe('default');
-    expect(sm.list().find((m) => m.id === meta.id)?.permissionMode).toBe('default');
-  });
+      expect(meta.permissionMode).toBe('default');
+      expect(sm.list().find((m) => m.id === meta.id)?.permissionMode).toBe('default');
+    },
+  );
 
   it('全局 defaultPermissionMode=yolo + 显式 permissionMode=auto → 仍收敛为 default', async () => {
     const sm = makeSM({ defaultPermissionMode: 'yolo' });
@@ -261,6 +272,38 @@ describe('fork / 切引擎：按目标引擎值域收敛', () => {
     const switched = await sm.forkToEngine('s1', 'kimi');
 
     expect(switched.id).toBe('s1');
+    expect(switched.permissionMode).toBe('auto');
+  });
+
+  it('带历史 codex(auto) → Pi：新建分支（非原地）且 permissionMode=default', async () => {
+    const sm = makeSM({ engineDefaults: { pi: { modelId: 'pi/model' } } });
+    injectSession(sm, metaOf('s1', 'codex', { permissionMode: 'auto', modelId: 'gpt-x' }));
+    seedMessages(sm, 's1', [
+      { kind: 'user', id: 'u1', turnId: 1, text: '第一问', createdAt: 1 },
+      { kind: 'text', id: 'a1', turnId: 1, text: '第一答', streaming: false, createdAt: 2 },
+    ]);
+
+    const switched = await sm.forkToEngine('s1', 'pi');
+
+    // 有历史 → 必须走新建分支路径；空白会话的原地换引擎分支不覆盖这段权限归一。
+    expect(switched.id).not.toBe('s1');
+    expect(switched.parentId).toBe('s1');
+    expect(switched.engine).toBe('pi');
+    expect(switched.permissionMode).toBe('default');
+  });
+
+  it('对照：带历史 codex(auto) → kimi 新建分支仍保留 auto', async () => {
+    const sm = makeSM({ engineDefaults: { kimi: { modelId: 'kimi-k2' } } });
+    injectSession(sm, metaOf('s1', 'codex', { permissionMode: 'auto', modelId: 'gpt-x' }));
+    seedMessages(sm, 's1', [
+      { kind: 'user', id: 'u1', turnId: 1, text: '第一问', createdAt: 1 },
+      { kind: 'text', id: 'a1', turnId: 1, text: '第一答', streaming: false, createdAt: 2 },
+    ]);
+
+    const switched = await sm.forkToEngine('s1', 'kimi');
+
+    expect(switched.id).not.toBe('s1');
+    expect(switched.engine).toBe('kimi');
     expect(switched.permissionMode).toBe('auto');
   });
 });
