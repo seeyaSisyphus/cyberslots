@@ -19,19 +19,20 @@ import { describe, expect, it } from 'vitest';
 import {
   buildTowerRailView,
   countMissions,
+  formatTowerSummaryItem,
   missionTerminal,
   reviewGateClean,
   rosterUnexpectedDeath,
   towerDegradeKey,
   towerDegradeReason,
   towerRailSignature,
+  towerRailSummary,
   towerRailVisible,
   towerMissionStatusKey,
   towerReviewMergeKey,
   towerReviewStatusKey,
   towerRosterKindKey,
   towerStatusEmoji,
-  towerStatusSegments,
   type TowerDegradeReason,
 } from './towerRail';
 import type { TowerSnapshot } from './types';
@@ -141,13 +142,79 @@ describe('towerRail · 计数与分段', () => {
     expect(counts.other).toBe(2);
   });
 
-  it('⑦ 分段只列非零槽，且 other 以 `?` 标注（不是中性点 ⚪ —— 那看着像真状态）', () => {
-    const segs = towerStatusSegments(countMissions(snap({ missions: [mission('M1', 'merged'), mission('M2', 'zzz')] })));
-    expect(segs.map((s) => s.status)).toEqual(['merged', 'other']);
+  it('⑦ 展开面板任务行 emoji：other 以 `?` 标注，真未知给中性点 ⚪', () => {
     expect(towerStatusEmoji('other')).toBe('?');
-    // 已知 status 仍走官方映射；真·未知 status 才给中性点。
     expect(towerStatusEmoji('merged')).toBe('✅');
     expect(towerStatusEmoji('never-seen')).toBe('⚪');
+  });
+
+  it('⑦b 收起态态势段（方案 A）：剔除 abandoned 算有效分母，按「阻塞 · 在跑 · 合并进度」分流', () => {
+    // 真实截图场景：11 任务 = 7 已合并 + 1 进行中 + 1 已规划 + 1 已完成 + 1 已放弃
+    const mixed = snap({
+      missions: [
+        ...Array.from({ length: 7 }, (_, i) => mission(`M${i + 1}`, 'merged')),
+        mission('M8', 'active'),
+        mission('M9', 'planned'),
+        mission('M10', 'completed'),
+        mission('M11', 'abandoned'),
+      ],
+    });
+    const v1 = buildTowerRailView({ active: true, snapshot: mixed, runningMembers: 0 })!;
+    expect(v1.summary).toEqual([{ kind: 'mergedProgress', merged: 7, total: 10, tone: 'soft' }]);
+
+    // 叠加阻塞与实时在跑：阻塞置首（err），在跑次之（accent），进度殿后（soft）
+    const withBlocked = countMissions(
+      snap({ missions: [...mixed.missions, mission('M12', 'blocked')] }),
+    );
+    expect(towerRailSummary({ counts: withBlocked, runningMembers: 2, hasBoard: true })).toEqual([
+      { kind: 'blocked', n: 1, tone: 'err' },
+      { kind: 'running', n: 2, tone: 'accent' },
+      { kind: 'mergedProgress', merged: 7, total: 11, tone: 'soft' },
+    ]);
+
+    // 有效任务全部合并（含已放弃）：收敛为 ✓ 已合并 N（不再停在 10/11）
+    const allDone = countMissions(
+      snap({
+        missions: [
+          ...Array.from({ length: 10 }, (_, i) => mission(`M${i + 1}`, 'merged')),
+          mission('M11', 'abandoned'),
+        ],
+      }),
+    );
+    expect(towerRailSummary({ counts: allDone, runningMembers: 0, hasBoard: true })).toEqual([
+      { kind: 'allMerged', n: 10, tone: 'ok' },
+    ]);
+
+    // 全部已放弃兜底：如实报 allAbandoned，不编造 0/0
+    const allAband = countMissions(snap({ missions: [mission('M1', 'abandoned'), mission('M2', 'abandoned')] }));
+    expect(towerRailSummary({ counts: allAband, runningMembers: 0, hasBoard: true })).toEqual([
+      { kind: 'allAbandoned', n: 2, tone: 'faint' },
+    ]);
+
+    // 未知新状态（other）计入有效分母，绝不误判为「全部已合并」
+    const withOther = countMissions(snap({ missions: [mission('M1', 'merged'), mission('M2', 'future_state')] }));
+    expect(towerRailSummary({ counts: withOther, runningMembers: 0, hasBoard: true })).toEqual([
+      { kind: 'mergedProgress', merged: 1, total: 2, tone: 'soft' },
+    ]);
+
+    // 尚无看板：有在跑只出 running，无在跑出 idle
+    const empty = countMissions(undefined);
+    expect(towerRailSummary({ counts: empty, runningMembers: 3, hasBoard: false })).toEqual([
+      { kind: 'running', n: 3, tone: 'accent' },
+    ]);
+    expect(towerRailSummary({ counts: empty, runningMembers: 0, hasBoard: false })).toEqual([
+      { kind: 'idle', tone: 'faint' },
+    ]);
+
+    // 文案格式化映射全覆盖
+    const fakeT = (k: string, p?: Record<string, string | number>): string =>
+      `${k}:${JSON.stringify(p ?? {})}`;
+    expect(formatTowerSummaryItem({ kind: 'mergedProgress', merged: 7, total: 10, tone: 'soft' }, fakeT)).toBe(
+      'towerRailMergedProgress:{"merged":7,"total":10}',
+    );
+    expect(formatTowerSummaryItem({ kind: 'allMerged', n: 10, tone: 'ok' }, fakeT)).toBe(
+      'towerRailAllMerged:{"n":10}',
+    );
   });
 
   it('⑧ 无快照时计数全 0（绝不因缺数据而抛错）', () => {

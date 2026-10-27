@@ -30,14 +30,15 @@
  *    = 引擎用当前分支，安全），与官方 TUI `/tower on`、Web 🗼 同口径；桌面那份
  *    分支下拉留在桌面，手机端不引入第二个选择面。确认框把后果讲清。
  *  · 成员死亡的长解释（`towerRosterDiedHint` / `towerRosterStoppedHint`）桌面挂
- *    hover Tip，手机端改为**点按标签弹出**（触屏没有 hover，解释必须另有出口）。
+ *    hover Tip，手机端改为**点按左侧图标弹出**（契约 356：图形信号充足即去同义文字，
+ *    右侧不再堆叠文本破坏表格对齐）。
  *  · 任务列表**不设上限**：展开区自身可滚动，长列表交给滚动而不是隐藏。
  *
  * 样式遵循 rails 行条范式（ShadowGitPill / ContextOverflowPill 同款）：20px 定宽
  * 居中图标槽 + gap-1.5，整行点按展开，左滑隐藏（SwipeRail）。
  */
 
-import { useState, type ReactNode } from 'react';
+import { Fragment, useState, type ReactNode } from 'react';
 import { ChevronRight, RefreshCw, X } from 'lucide-react';
 
 import {
@@ -51,7 +52,8 @@ import {
   towerReviewStatusKey,
   towerRosterKindKey,
   towerStatusEmoji,
-  towerStatusSegments,
+  formatTowerSummaryItem,
+  type TowerRailSummaryTone,
 } from '@shared/towerRail';
 import { stampLabel } from '@shared/dates';
 import type { RemoteTowerInboxView, RemoteTowerSnapshot } from '../rpc/protocol';
@@ -61,6 +63,14 @@ import { SwipeRail } from './SwipeRail';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Sheet } from './Sheet';
 import { haptics } from '../services/haptics';
+
+const SUMMARY_TONE_COLOR: Record<TowerRailSummaryTone, string> = {
+  err: 'var(--err)',
+  accent: 'var(--accent)',
+  ok: 'var(--ok)',
+  soft: 'var(--ink-soft)',
+  faint: 'var(--ink-faint)',
+};
 
 /** 行条可见性（SessionPage 参与 rails 容器空壳守卫）：塔开着且未被关闭。
  *  **关闭态折进这里** —— 只看 `tower` 会让 SessionPage 在「本 pill 为唯一可见
@@ -143,7 +153,6 @@ export function TowerPill({
 
   const degrade = towerDegradeReason(snapshot);
   const counts = view.counts;
-  const segments = towerStatusSegments(counts);
   // 精确时间点（不是相对年龄）：相对时间没有主语，用户会读成「任务跑了 10 分钟」，
   // 且每秒变化会把整块看板拖着每秒重渲染。跨日自动补 `MM-DD`。
   const stamp = snapshot?.status === 'ok' ? stampLabel(snapshot.readAt) : null;
@@ -200,28 +209,24 @@ export function TowerPill({
             </span>
             {snapshot?.base && (
               <span
-                className="shrink-0 truncate rounded-md px-1.5 font-mono text-[10.5px] leading-[16px]"
+                className="min-w-0 truncate rounded-md px-1.5 font-mono text-[10.5px] leading-[16px]"
                 style={{ border: '1px solid var(--line)', color: 'var(--ink-soft)' }}
               >
                 {snapshot.base}
               </span>
             )}
-            <span className="min-w-0 flex-1 truncate leading-[20px]">
-              {/* 与桌面同口径：任务计数分段 + **在跑数**。
-                  在跑数是实时的（tower.members 事件），必须显示 —— 否则「塔在跑着
-                  worker 而手机说『尚无任务』」与桌面同一时刻互相矛盾（那是向用户撒谎）。
-                  空闲文案只在**真的既无任务又无在跑**时才用。 */}
-              {counts.total > 0 ? (
-                <>
-                  {t('towerRailMissions', { n: counts.total })}
-                  {segments.length > 0 && ` · ${segments.map((s) => `${towerStatusEmoji(s.status)}${String(s.n)}`).join(' ')}`}
-                  {runningMembers > 0 && ` · ${t('towerRailRunning', { n: runningMembers })}`}
-                </>
-              ) : runningMembers > 0 ? (
-                t('towerRailRunning', { n: runningMembers })
-              ) : (
-                t('towerRailIdle')
-              )}
+            <span className="min-w-0 flex-1" />
+            {/* 收起态右侧态势（方案 A）：与桌面同源（`view.summary`），去 7 态彩球密码串，
+                只出「阻塞预警 · 实时在跑 · 有效合并进度」，右边缘与下方变更条齐平（契约 49）。 */}
+            <span data-tower-rail-summary="1" className="shrink-0 text-[11px] leading-[20px] tabular-nums">
+              {view.summary.map((item, idx) => (
+                <Fragment key={item.kind}>
+                  {idx > 0 && <span style={{ color: 'var(--ink-faint)' }}> · </span>}
+                  <span style={{ color: SUMMARY_TONE_COLOR[item.tone] }}>
+                    {formatTowerSummaryItem(item, t)}
+                  </span>
+                </Fragment>
+              ))}
             </span>
             <span className="flex h-5 w-5 shrink-0 items-center justify-center">
               <ChevronRight size={12} className={`transition-transform ${open ? 'rotate-90' : ''}`} />
@@ -303,9 +308,23 @@ export function TowerPill({
                           // 同任务行：等宽 + 无衬线混排走基线对齐。
                           return (
                             <div key={r.name} className="flex items-baseline gap-1.5">
-                              <span className="w-3.5 shrink-0 text-center">
-                                {r.died ? (r.stoppedByUser ? '🛑' : '💀') : '●'}
-                              </span>
+                              {/* 死亡性质：左侧图标即状态与解释入口（契约 356：图形信号充足即去同义文字）。
+                                  右侧不再堆叠「意外死亡」/「已停止」文本破坏对齐；触屏点按图标出解释。 */}
+                              {r.died ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    haptics.impact('light');
+                                    setExplain(unexpected ? 'died' : 'stopped');
+                                  }}
+                                  aria-label={unexpected ? t('towerRosterDied') : t('towerRosterStopped')}
+                                  className="w-3.5 shrink-0 text-center active:opacity-60"
+                                >
+                                  {r.stoppedByUser ? '🛑' : '💀'}
+                                </button>
+                              ) : (
+                                <span className="w-3.5 shrink-0 text-center">●</span>
+                              )}
                               <span className="min-w-0 flex-1 truncate font-mono text-[11px]" style={{ color: 'var(--ink)' }}>
                                 {r.name}
                               </span>
@@ -313,35 +332,6 @@ export function TowerPill({
                               <span className="min-w-0 flex-1 truncate text-right text-[11px]">
                                 {r.missionId ?? r.reviewTarget ?? '—'}
                               </span>
-                              {/* 死亡性质：短标签 + **点按出解释**。桌面用 hover Tip，
-                                  触屏没有 hover —— 解释必须另有出口，否则手机上只剩一个
-                                  看不懂的词（契约 346：触屏动作必须常驻可达）。 */}
-                              {unexpected && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    haptics.impact('light');
-                                    setExplain('died');
-                                  }}
-                                  className="shrink-0 text-[10.5px] underline decoration-dotted underline-offset-2 active:opacity-60"
-                                  style={{ color: 'var(--warn)' }}
-                                >
-                                  {t('towerRosterDied')}
-                                </button>
-                              )}
-                              {r.stoppedByUser && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    haptics.impact('light');
-                                    setExplain('stopped');
-                                  }}
-                                  className="shrink-0 text-[10.5px] underline decoration-dotted underline-offset-2 active:opacity-60"
-                                  style={{ color: 'var(--ink-faint)' }}
-                                >
-                                  {t('towerRosterStopped')}
-                                </button>
-                              )}
                             </div>
                           );
                         })}

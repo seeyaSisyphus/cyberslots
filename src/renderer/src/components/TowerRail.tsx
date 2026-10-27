@@ -24,7 +24,7 @@
  * 唯一可见行条 + 已关闭」时留下一道零子节点的带边框空壳（2026-09-30 审核实测）。
  */
 
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { ChevronRight, RefreshCw, X } from 'lucide-react';
 
 import {
@@ -38,7 +38,8 @@ import {
   towerReviewStatusKey,
   towerRosterKindKey,
   towerStatusEmoji,
-  towerStatusSegments,
+  formatTowerSummaryItem,
+  type TowerRailSummaryTone,
   type TowerRailView,
 } from '@shared/towerRail';
 import { stampLabel } from '@shared/dates';
@@ -50,8 +51,16 @@ import { BrandSpinner } from './brand';
  *  避免两处画两个版本导致视觉漂移。 */
 import TowerGlyph from './TowerGlyph';
 import { CollapsibleGroup } from './CollapsibleGroup';
-import DialogFrame from './DialogFrame';
+import DialogFrame, { COLUMN_DIALOG_WIDTH } from './DialogFrame';
 import { Tip } from './Tip';
+
+const SUMMARY_TONE_CLASS: Record<TowerRailSummaryTone, string> = {
+  err: 'text-err',
+  accent: 'text-accent',
+  ok: 'text-ok',
+  soft: 'text-ink-soft',
+  faint: 'text-ink-faint',
+};
 
 /** 行条可见性（由 TopRails 调用，参与容器空壳守卫）。
  *  **必须把关闭态折进这里**：行条自身在关闭态返回 null，若守卫只看 `tower`，
@@ -112,7 +121,6 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
   // 且每秒变化会把整块看板拖着每秒重渲染。跨日自动补 `MM-DD`。
   const stamp = snapshot?.status === 'ok' ? stampLabel(snapshot.readAt) : null;
   const counts = view.counts;
-  const segments = towerStatusSegments(counts);
 
   /** 手动刷新（底栏按钮）：重读 `.tower/comms/state.json` 并把新快照落 store。
    *  **用户主动点 = 要最新**，故即使内容无实质变化也要把 `readAt` 归零 ——
@@ -173,25 +181,22 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
           </span>
           <span className="shrink-0 font-medium leading-[19px] text-ink">{t('towerRailTitle')}</span>
           {snapshot?.base && (
-            <span className="shrink-0 self-center rounded-md border border-line bg-bg-input px-1.5 font-mono text-[10.5px] leading-[16px] text-ink-soft">
+            <span className="min-w-0 truncate self-center rounded-md border border-line bg-bg-input px-1.5 font-mono text-[10.5px] leading-[16px] text-ink-soft">
               {snapshot.base}
             </span>
           )}
-          {/* 摘要：任务计数分段 + 在跑数。**只显示真实的**：没有快照就只显示在跑数，
-              绝不为「看起来完整」而编造 mission 计数。 */}
-          <span className="min-w-0 flex-1 truncate leading-[19px] text-ink-faint">
-            {counts.total > 0 && (
-              <>
-                {t('towerRailMissions', { n: counts.total })}
-                {segments.length > 0 && ' · '}
-                {segments.map((s) => `${towerStatusEmoji(s.status)}${String(s.n)}`).join(' ')}
-                {view.runningMembers > 0 && ' · '}
-              </>
-            )}
-            {view.runningMembers > 0 && (
-              <span className="text-accent">{t('towerRailRunning', { n: view.runningMembers })}</span>
-            )}
-            {counts.total === 0 && view.runningMembers === 0 && t('towerRailIdle')}
+          <span className="min-w-0 flex-1" />
+          {/* 收起态右侧态势（方案 A）：去 7 态彩球密码串，只出「阻塞预警 · 实时在跑 · 有效合并进度」，
+              与同组 PlanWidget / WorkflowRail / ChangesBar 对齐贯通。 */}
+          <span data-tower-rail-summary="1" className="shrink-0 leading-[19px] tabular-nums">
+            {view.summary.map((item, idx) => (
+              <Fragment key={item.kind}>
+                {idx > 0 && <span className="text-ink-faint"> · </span>}
+                <span className={SUMMARY_TONE_CLASS[item.tone]}>
+                  {formatTowerSummaryItem(item, t)}
+                </span>
+              </Fragment>
+            ))}
           </span>
         </button>
         <Tip content={t('towerRailDismissHint')}>
@@ -277,9 +282,17 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
                     // 同任务行：等宽 + 无衬线混排必须走基线对齐（见上方长注释）。
                     return (
                       <div key={r.name} className="flex items-baseline gap-2 py-0.5">
-                        <span className="flex w-3.5 shrink-0 justify-center self-center text-[11px]">
-                          {r.died ? (r.stoppedByUser ? '🛑' : '💀') : '●'}
-                        </span>
+                        {/* 死亡性质：左侧图标即状态与悬浮解释（契约 356：图形信号充足即去同义文字）。
+                            右侧不再堆叠「意外死亡」/「已停止」文本破坏对齐。 */}
+                        {r.died ? (
+                          <Tip content={unexpected ? t('towerRosterDiedHint') : t('towerRosterStoppedHint')}>
+                            <span className="flex w-3.5 shrink-0 cursor-help justify-center self-center text-[11px]">
+                              {r.stoppedByUser ? '🛑' : '💀'}
+                            </span>
+                          </Tip>
+                        ) : (
+                          <span className="flex w-3.5 shrink-0 justify-center self-center text-[11px]">●</span>
+                        )}
                         <Tip content={r.name} onlyOverflow>
                           <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-[18px] text-ink">
                             {r.name}
@@ -291,20 +304,6 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
                             {r.missionId ?? r.reviewTarget ?? '—'}
                           </span>
                         </Tip>
-                        {unexpected && (
-                          <Tip content={t('towerRosterDiedHint')}>
-                            <span className="shrink-0 cursor-help text-[10.5px] leading-[18px] text-warn">
-                              {t('towerRosterDied')}
-                            </span>
-                          </Tip>
-                        )}
-                        {r.stoppedByUser && (
-                          <Tip content={t('towerRosterStoppedHint')}>
-                            <span className="shrink-0 cursor-help text-[10.5px] leading-[18px] text-ink-faint">
-                              {t('towerRosterStopped')}
-                            </span>
-                          </Tip>
-                        )}
                       </div>
                     );
                   })}
@@ -429,7 +428,7 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
         onClose={() => setInboxOpen(false)}
         closeOnBackdrop
         ariaLabel={t('towerInboxTitle')}
-        className="flex max-h-[76vh] w-[560px] flex-col rounded-2xl border border-line bg-bg p-4 shadow-2xl"
+        className={`flex max-h-[76vh] ${COLUMN_DIALOG_WIDTH} flex-col rounded-2xl border border-line bg-bg p-4 shadow-2xl`}
       >
         <div className="mb-2 flex items-center gap-2">
           <span className="shrink-0 text-accent">

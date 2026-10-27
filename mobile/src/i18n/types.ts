@@ -19,6 +19,7 @@ export interface MobileTranslations {
   fullLoadRttHint: string;
   relayActiveBadge: string;
   relaySwitchDone: string;
+  relayAutoSwitching: string;
   // 中继故障恢复（方案 §5.6；12 键均无占位符，复用 retry/unpairBtn/unpairConfirm/close/cancel）
   connWaitingDesktop: string;
   connSyncingSessions: string;
@@ -139,6 +140,20 @@ export interface MobileTranslations {
   filterMerge: string;
   pendingMergeOnly: string;
   hideEmptyGroups: string;
+  sessionsTitle: string;
+  collapseAllGroups: string;
+  expandAllGroups: string;
+  filteredBadge: string;
+  clearTemporaryFilters: string;
+  renameChat: string;
+  archiveChat: string;
+  resizeSidebar: string;
+  hideOldGroups: string;
+  recentLocations: string;
+  olderGroups: string;
+  showMoreChats: string;
+  newChatShort: string;
+  searchChats: string;
   pin: string;
   unpin: string;
   pinnedChats: string;
@@ -1194,6 +1209,16 @@ export interface MobileTranslations {
     raceStageShortDone: string;
     raceStageDone: string;
     raceStageStats: string;
+    settingsRace: string;
+    raceLineup: string;
+    raceEnableCDefault: string;
+    raceEnableCHint: string;
+    raceRoleDefaults: string;
+    raceFollowEngineDefault: string;
+    raceEffortDefaultMax: string;
+    racePaneHint: string;
+    racePreJudgeDefaultMode: string;
+    racePreJudgeDefaultModeHint: string;
     raceRoleRacerA: string;
     raceRoleRacerB: string;
     raceRoleRacerC: string;
@@ -1272,6 +1297,7 @@ export interface MobileTranslations {
     // Race page
     racePageBack: string;
     racePageStop: string;
+    raceStopRole: string;
     racePageResume: string;
     racePageEmpty: string;
     racePageLoading: string;
@@ -1466,8 +1492,11 @@ export interface MobileTranslations {
   // 塔（Tower，kimi 多 Agent 编排）—— 状态、写动作与失败原因。
   // 与桌面同名 key 的**占位符集合必须一致**（test/i18nParity.test.ts 强制）。
   towerRailTitle: string;
-  towerRailMissions: string;
+  towerRailBlocked: string;
   towerRailRunning: string;
+  towerRailMergedProgress: string;
+  towerRailAllMerged: string;
+  towerRailAllAbandoned: string;
   towerRailIdle: string;
   towerRailNoBoard: string;
   towerInboxCount: string;

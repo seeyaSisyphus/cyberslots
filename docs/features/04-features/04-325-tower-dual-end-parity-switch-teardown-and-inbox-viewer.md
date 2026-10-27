@@ -365,3 +365,59 @@ max-h-[min(46dvh,400px)] overflow-y-auto overscroll-contain scroll-quiet scrollb
 ### 14.5 待用户实测
 
 运行包含本改动的客户端后，在塔里派发新的 worker/reviewer：`TowerSpawn` 返回后台回执后，rail 的对应任务应从「已规划」自动变为「进行中」，无需手动刷新；已有陈旧快照可点一次刷新按钮立即对账。`0/4` 仍表示四项子任务尚未勾选，与本次状态刷新无关。
+
+---
+
+## 十五、塔行条收起态去 7 态彩球 Emoji 密码串 · 右对齐有效合并进度（2026-10-27，功能设计与视觉交互收口）
+
+### 15.1 用户诉求与判据
+
+用户附手机端截图反馈：「kimi引擎tower rail里那排颜色图标和数字我觉得很不清晰直观，怎么设计」。
+
+截图内塔行条在主行显示 `11 任务 · ✅7 🔵1 🟡1 🟢1 🚫1`：
+1. **符号无形状自解释性且颜色冲突**：`🔵 🟡 🟢 🔴` 四个纯色圆球毫无形状语义，必须背诵映射表；`✅`（已合并）与 `🟢`（已交卷待合流，非终态）双绿并列不可辨识；`🟡` 在通用心智中为警告，实际却是尚未派发的 `planned`；
+2. **收起态越界承载明细**：收起态首要回答的是「当前总进度到哪 + 此刻谁在跑 / 有无阻塞卡住」，7 个细分流转桶属于展开面板后的看板层；
+3. **排版格式与同组行条割裂**：正下方的 `ChangesStatusPill`（`+175 −32`）、`PlanWidget`（`3/5`）、`WorkflowRailPill`（`✓ 4/7`）均为「左主语 + 中间弹性留白 + 右侧态势指标」，而旧版 `TowerPill` / `TowerRail` 把计数串塞在左侧，分支名稍长或叠加末尾 `· N 在跑` 时反而先把最重要的实时在跑数截断。
+
+用户裁决采纳 **方案 A**（右对齐「阻塞预警 · 实时在跑 · 有效合并进度」）。属**功能设计与视觉交互收口**。
+
+### 15.2 改法
+
+1. **单一真源归约（`src/shared/towerRail.ts`）** —— 移除收起态旧 `towerStatusSegments` 分段，新增 `towerRailSummary({ counts, runningMembers, hasBoard })` 与 `formatTowerSummaryItem`，随 `buildTowerRailView` 同源产出 `view.summary: TowerRailSummaryItem[]`：
+   - **阻塞置首**（`counts.blocked > 0`）：唯一需人工介入的异常信号，红色预警 `阻塞 N`（`err`）；
+   - **实时在跑**（`runningMembers > 0`）：实时层活跃子代理成员数，金色高亮 `N 在跑`（`accent`）；
+   - **有效合并进度**：
+     - 有未合并有效任务：`已合并 {merged}/{total}`（分母自动剔除 `abandoned`，防止全部完赛后因已放弃分支永久卡在 `10/11`；未知新状态 `other` 计入分母防假满，`soft`）；
+     - 全部有效任务已合并：`✓ 已合并 {n}`（`ok` 绿）；
+     - 全部任务已放弃兜底：`已放弃 {n}`（`faint` 兜底，不编造 `0/0`）；
+     - 尚无看板且无在跑：`已开启 · 尚无任务`（`faint`）。
+2. **双端行条排版同构（`src/renderer/src/components/TowerRail.tsx` / `mobile/src/components/TowerPill.tsx`）** ——
+   - 主行改为主语 `🗼 塔 [base]` + `flex-1` 弹性留白 + 右侧 `[data-tower-rail-summary="1"]`；
+   - base 分支胶囊支持 `min-w-0 truncate`，超长分支名自适应截断，右侧态势优先保全；
+   - 态势各段按 `summary.tone` 语义着色，右边缘对齐下方变更条与折叠箭头（手机端契约 49，桌面端契约 441 `pr-8`）；
+   - 展开面板内部的逐任务行保留原对应引擎的标识，本次保持现状不变。
+3. **双端 i18n 词条四处对齐（契约 206）** —— 下架 `towerRailMissions`，补齐 `towerRailBlocked` / `towerRailMergedProgress` / `towerRailAllMerged` / `towerRailAllAbandoned`，中英文占位符集合双向对齐。
+
+### 15.3 涉及文件
+
+- `src/shared/towerRail.ts`：新增 `towerRailSummary`、`formatTowerSummaryItem`、`TowerRailSummaryItem`、`TowerRailSummaryKey` 及 `view.summary` 注入。
+- `src/shared/towerRail.test.ts`：新增有效分母剔除、阻塞/在跑/合并完结全流转及格式化单测。
+- `src/renderer/src/components/TowerRail.tsx`：收起态切换为右对齐态势，接入 `view.summary`。
+- `src/renderer/src/components/TowerRail.test.tsx`：增加收起态去 Emoji 密码串及右对齐进度断言。
+- `mobile/src/components/TowerPill.tsx`：收起态切换为右对齐态势，接入 `view.summary`。
+- `mobile/src/components/TowerPill.test.tsx`：增加真实截图数据（7/1/1/1/1）右对齐 `已合并 7/10` 零彩球断言。
+- `src/renderer/src/i18n/domains/misc.ts` / `mobile/src/i18n/types.ts` / `mobile/src/i18n/zh.ts` / `mobile/src/i18n/en.ts`：双端中英词条增补对齐。
+
+### 15.4 验证
+
+1. **定向单测全绿**：`npx vitest run src/shared/towerRail.test.ts src/renderer/src/components/TowerRail.test.tsx mobile/src/components/TowerPill.test.tsx test/i18nParity.test.ts mobile/src/components/SessionToolbar.towerSwitch.test.tsx --exclude '**/.tower/**'` → **5 文件 61 例全绿**。
+2. **契约 203 能红自检**：临时回退 `effectiveTotal` 中的 `counts.abandoned` 剔除逻辑，3 个测试套件中 5 处断言精准转红（`7/11` vs `7/10`、`1/2` vs `✓ 已合并 1`），复原后全绿。
+3. **静态门禁与代码质量**：`npx oxlint` 在 10 个修改文件上 0 错误；`check-reuse`、`hooks-guard`、`airspace-guard`、`ui-guard`、`verify:artifacts` 全部通过；`scope-guard` 确认本任务 10 个文件 100% 在声明面内；按契约 417 未跑全量。
+
+### 15.5 待用户实测
+
+重新构建桌面端或部署移动端后，在开塔会话中观察输入框上方塔行条：
+1. 包含多种任务状态时，收起态主行不再展示彩球 Emoji 密码串，右侧清晰显示 `已合并 M/N`（放弃项不计入分母）；
+2. 有在跑成员或阻塞任务时，右侧前置出现金色 `N 在跑`、红色 `阻塞 N`；
+3. 全部有效任务合并完成时，右侧显示绿色 `✓ 已合并 N`。
+展开面板后任务行状态与操作功能保持正常。

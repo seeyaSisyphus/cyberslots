@@ -49,6 +49,8 @@ export interface TowerRailView {
   counts: TowerMissionCounts;
   /** 是否有任何快照数据可展示（决定展开区显看板还是降级提示）。 */
   hasBoard: boolean;
+  /** 收起态主行右侧态势段（与视图同源算出，双端一律直接渲染 `view.summary`）。 */
+  summary: readonly TowerRailSummaryItem[];
   /** 关闭签名 —— **与视图同源算出**（`buildTowerRailView` 内），双端一律用
    *  `view.signature` 落关闭记忆。严禁在组件里再调一次 `towerRailSignature`：
    *  两处各算一遍 = 判据分叉（项目契约「可点性与点击目标同源」同型风险）。 */
@@ -122,12 +124,14 @@ export function buildTowerRailView(input: TowerRailInput): TowerRailView | null 
   const snapshot = input.snapshot;
   const counts = countMissions(snapshot);
   const runningMembers = Math.max(0, input.runningMembers ?? 0);
+  const hasBoard = snapshot?.status === 'ok' && counts.total > 0;
   return {
     active: true,
     snapshot,
     runningMembers,
     counts,
-    hasBoard: snapshot?.status === 'ok' && counts.total > 0,
+    hasBoard,
+    summary: towerRailSummary({ counts, runningMembers, hasBoard }),
     // 与视图同源：调用方直接用这个，不要再自己调 towerRailSignature。
     signature: towerRailSignature({ ...input, runningMembers }),
   };
@@ -162,7 +166,7 @@ export function towerRailSignature(input: TowerRailInput): string {
   return parts.join('|');
 }
 
-/** mission 状态 → emoji（与引擎 `TowerStatus` 自己的映射同口径，便于用户对照官方输出）。 */
+/** 展开面板任务行状态 → emoji（与引擎 `TowerStatus` 自己的映射同口径，便于对照官方输出；收起态主行不用彩球）。 */
 export const TOWER_STATUS_EMOJI: Record<string, string> = {
   planned: '🟡',
   active: '🔵',
@@ -183,20 +187,100 @@ export function towerStatusEmoji(status: string): string {
   return TOWER_STATUS_EMOJI[status] ?? '⚪';
 }
 
+/** 收起态态势段的语义着色令牌（双端映射到各自的主题色样式，不在组件内再做状态判断）。 */
+export type TowerRailSummaryTone = 'err' | 'accent' | 'ok' | 'soft' | 'faint';
+
 /**
- * 折叠态摘要的**状态计数分段**（供两端拼同一串，避免双端口径漂移）。
+ * 收起态主行右侧态势段（方案 A 单一真源，双端共用同一组段序与判据）。
  *
- * 只列**非零**槽位，且按「终态在前」排（用户最关心做完了多少）；
- * `other` 排最后并以 `?` 标注（未知状态如实暴露，不混进已知桶）。
+ * 为什么弃用 7 态 Emoji 密码串（`✅7 🔵1 🟡1 🟢1 🚫1`）：
+ *   ① 4 个纯色圆球无形状语义，`✅`（已合并）与 `🟢`（交卷待合流）双绿撞车，`🟡`（已规划）误导为警告；
+ *   ② 收起态只需回答「有无卡住 / 谁在跑 / 有效合并进度」，7 个细桶归属展开后的任务看板；
+ *   ③ 与同组行条（PlanWidget / WorkflowRail / ChangesBar）统一为「左主语 + 右对齐态势」。
+ *
+ * 段序（仅出命中的段，消费端以 ` · ` 连接并按 `tone` 着色）：
+ *   1. `blocked`（`hasBoard && counts.blocked > 0`）：唯一需人工介入的异常信号，置首红色预警；
+ *   2. `running`（`runningMembers > 0`）：实时层在跑成员数，金色高亮；
+ *   3. 进度主段（互斥完备）：
+ *      · `allMerged`：有效任务（剔除 `abandoned`）已全部合并 → `✓ 已合并 N`；
+ *      · `mergedProgress`：尚有未合并有效任务 → `已合并 M/N`（分母剔除 `abandoned`，防卡在 `10/11`）；
+ *      · `allAbandoned`：看板内全部任务均为 `abandoned` → `已放弃 N`（如实兜底，不编造 0/0）；
+ *      · `idle`：尚无看板任务且无在跑成员 → `已开启 · 尚无任务`。
  */
-export function towerStatusSegments(counts: TowerMissionCounts): Array<{ status: string; n: number }> {
-  const order = ['merged', 'active', 'blocked', 'planned', 'completed', 'paused', 'abandoned', 'other'];
-  const out: Array<{ status: string; n: number }> = [];
-  for (const key of order) {
-    const n = counts[key as keyof TowerMissionCounts];
-    if (typeof n === 'number' && n > 0) out.push({ status: key, n });
+export type TowerRailSummaryItem =
+  | { readonly kind: 'blocked'; readonly n: number; readonly tone: 'err' }
+  | { readonly kind: 'running'; readonly n: number; readonly tone: 'accent' }
+  | { readonly kind: 'allMerged'; readonly n: number; readonly tone: 'ok' }
+  | { readonly kind: 'mergedProgress'; readonly merged: number; readonly total: number; readonly tone: 'soft' }
+  | { readonly kind: 'allAbandoned'; readonly n: number; readonly tone: 'faint' }
+  | { readonly kind: 'idle'; readonly tone: 'faint' };
+
+/** 收起态态势段关联的双端共享 i18n 键（漏配任一端即触发编译期类型错误）。 */
+export type TowerRailSummaryKey =
+  | 'towerRailBlocked'
+  | 'towerRailRunning'
+  | 'towerRailAllMerged'
+  | 'towerRailMergedProgress'
+  | 'towerRailAllAbandoned'
+  | 'towerRailIdle';
+
+/** 计算收起态主行的态势段（纯函数，双端共用）。 */
+export function towerRailSummary(input: {
+  counts: TowerMissionCounts;
+  runningMembers: number;
+  hasBoard: boolean;
+}): TowerRailSummaryItem[] {
+  const { counts, hasBoard } = input;
+  const running = Math.max(0, input.runningMembers);
+  const items: TowerRailSummaryItem[] = [];
+
+  if (hasBoard && counts.blocked > 0) {
+    items.push({ kind: 'blocked', n: counts.blocked, tone: 'err' });
   }
-  return out;
+  if (running > 0) {
+    items.push({ kind: 'running', n: running, tone: 'accent' });
+  }
+
+  if (hasBoard) {
+    const effectiveTotal = Math.max(0, counts.total - counts.abandoned);
+    if (effectiveTotal === 0) {
+      items.push({ kind: 'allAbandoned', n: counts.abandoned, tone: 'faint' });
+    } else if (counts.merged >= effectiveTotal) {
+      items.push({ kind: 'allMerged', n: counts.merged, tone: 'ok' });
+    } else {
+      items.push({
+        kind: 'mergedProgress',
+        merged: counts.merged,
+        total: effectiveTotal,
+        tone: 'soft',
+      });
+    }
+  } else if (running === 0) {
+    items.push({ kind: 'idle', tone: 'faint' });
+  }
+
+  return items;
+}
+
+/** 将单个态势段格式化为本地化文案（双端共用，消除组件内重复 switch）。 */
+export function formatTowerSummaryItem(
+  item: TowerRailSummaryItem,
+  t: (key: TowerRailSummaryKey, params?: Record<string, string | number>) => string,
+): string {
+  switch (item.kind) {
+    case 'blocked':
+      return t('towerRailBlocked', { n: item.n });
+    case 'running':
+      return t('towerRailRunning', { n: item.n });
+    case 'allMerged':
+      return t('towerRailAllMerged', { n: item.n });
+    case 'mergedProgress':
+      return t('towerRailMergedProgress', { merged: item.merged, total: item.total });
+    case 'allAbandoned':
+      return t('towerRailAllAbandoned', { n: item.n });
+    case 'idle':
+      return t('towerRailIdle');
+  }
 }
 
 /**

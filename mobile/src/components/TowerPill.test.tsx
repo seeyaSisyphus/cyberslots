@@ -330,7 +330,7 @@ describe('TowerPill · 写动作与二次确认', () => {
     expect(onTeardown).toHaveBeenCalledTimes(1);
   });
 
-  it('★ 成员死亡解释：点标签弹出（触屏无 hover，旧实现无任何出口）', async () => {
+  it('★ 成员死亡解释：点左侧图标弹出（契约 356：图形信号充足去同义文字，保右对齐）', async () => {
     const s = snap({
       roster: [
         { name: 'survey-dead', kind: 'worker', missionId: 'M1', died: true, stoppedByUser: false },
@@ -338,16 +338,24 @@ describe('TowerPill · 写动作与二次确认', () => {
       ],
     });
     const host = await render(vi.fn(), s);
-    expect(host.textContent).toContain('意外死亡');
+    // 右侧不再堆叠破坏对齐的「意外死亡」/「已停止」文本
+    expect(host.textContent).not.toContain('意外死亡');
+    expect(host.textContent).not.toContain('已停止');
 
+    // 点击骷髅图标弹出意外死亡解释
     await act(async () => {
-      buttonByText(host, '意外死亡')!.click();
+      buttonByText(host, '💀')!.click();
     });
-    // 正文与桌面 Tip 同一份文案（towerRosterDiedHint）
     expect(dialogWith('盲目复活会再次失败并破坏现场')).toBeTruthy();
 
+    // 关闭弹层
     await act(async () => {
-      buttonByText(host, '已停止')!.click();
+      buttonByText(document.body, '关闭')!.click();
+    });
+
+    // 点击停止图标弹出用户停止解释
+    await act(async () => {
+      buttonByText(host, '🛑')!.click();
     });
     expect(dialogWith('不会自动复活它')).toBeTruthy();
   });
@@ -514,5 +522,79 @@ describe('TowerPill · 任务状态与角色国际化（契约 24/206）', () =>
     const host = await render(vi.fn(), s);
     expect(host.textContent).toContain('merged');
     expect(host.textContent).toContain('worker');
+  });
+});
+
+describe('TowerPill · 收起态右侧态势（方案 A：去彩球密码串 + 右对齐有效进度）', () => {
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ towerDismissed: {} });
+  });
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) {
+      act(() => {
+        root.unmount();
+      });
+    }
+    document.body.innerHTML = '';
+  });
+
+  it('★ 用户截图同款数据（7 合并/1 进行/1 规划/1 完成/1 放弃）：主行右对齐显示「已合并 7/10」，零彩球', async () => {
+    const mk = (id: string, status: string) => ({
+      id, title: `t-${id}`, kind: 'build' as const, status,
+      branch: `b-${id}`, worktree: `wt-${id}`, deps: [], tasksDone: 0, tasksTotal: 0, tasksDropped: 0, blockerCount: 0,
+    });
+    const host = await render(
+      vi.fn(),
+      snap({
+        missions: [
+          ...Array.from({ length: 7 }, (_, i) => mk(`M${i + 1}`, 'merged')),
+          mk('M8', 'active'),
+          mk('M9', 'planned'),
+          mk('M10', 'completed'),
+          mk('M11', 'abandoned'),
+        ],
+      }),
+    );
+    const summary = host.querySelector('[data-tower-rail-summary="1"]') as HTMLElement | null;
+    expect(summary).not.toBeNull();
+    expect(summary!.textContent).toBe('已合并 7/10');
+    for (const emoji of ['✅', '🔵', '🟡', '🟢', '🚫', '🔴']) {
+      expect(summary!.textContent).not.toContain(emoji);
+    }
+    // 契约 49 右对齐：summary 前置 flex-1 弹性留白，紧邻右侧 h-5 w-5 折叠箭头槽
+    expect(summary!.previousElementSibling?.className).toContain('flex-1');
+    expect(summary!.nextElementSibling?.className).toContain('w-5');
+  });
+
+  it('★ 阻塞预警 + 实时在跑 + 全部已合并着色与英文切换同构', async () => {
+    const mk = (id: string, status: string) => ({
+      id, title: `t-${id}`, kind: 'build' as const, status,
+      branch: `b-${id}`, worktree: `wt-${id}`, deps: [], tasksDone: 0, tasksTotal: 0, tasksDropped: 0, blockerCount: 0,
+    });
+    const host = await render(
+      vi.fn(),
+      snap({ missions: [mk('M1', 'blocked'), mk('M2', 'active')] }),
+      { runningMembers: 2 },
+    );
+    const summary = host.querySelector('[data-tower-rail-summary="1"]') as HTMLElement;
+    expect(summary.textContent).toBe('阻塞 1 · 2 在跑 · 已合并 0/2');
+    const spans = [...summary.querySelectorAll('span')];
+    expect(spans.find((s) => s.textContent === '阻塞 1')?.style.color).toBe('var(--err)');
+    expect(spans.find((s) => s.textContent === '2 在跑')?.style.color).toBe('var(--accent)');
+
+    act(() => {
+      useI18nStore.setState({ locale: 'en' });
+    });
+    const doneHost = await render(
+      vi.fn(),
+      snap({ missions: [mk('M1', 'merged'), mk('M2', 'merged'), mk('M3', 'abandoned')] }),
+    );
+    const doneSummary = doneHost.querySelector('[data-tower-rail-summary="1"]') as HTMLElement;
+    expect(doneSummary.textContent).toBe('✓ 2 merged');
+    expect(
+      [...doneSummary.querySelectorAll('span')].find((s) => s.textContent === '✓ 2 merged')?.style.color,
+    ).toBe('var(--ok)');
   });
 });

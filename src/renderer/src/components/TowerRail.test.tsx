@@ -359,4 +359,90 @@ describe('TowerRail · 任务状态与角色国际化（契约 24/206）', () =>
     expect(container.textContent).toContain('merged');
     expect(container.textContent).toContain('worker');
   });
+
+  it('★ 成员死亡与停止：左侧图标展示 💀 与 🛑，右侧不再堆叠文本保对齐（契约 356）', () => {
+    const s: TowerSnapshot = {
+      ...snap(),
+      roster: [
+        { name: 'worker-dead', kind: 'worker', missionId: 'M1', died: true, stoppedByUser: false },
+        { name: 'reviewer-stopped', kind: 'reviewer', missionId: 'M2', died: true, stoppedByUser: true },
+      ],
+    };
+    setSession('idle', { towerSnapshot: s });
+    const { container } = mount();
+    const toggle = container.querySelector('button');
+    act(() => {
+      toggle!.click();
+    });
+    // 图标在场
+    expect(container.textContent).toContain('💀');
+    expect(container.textContent).toContain('🛑');
+    // 右侧不再堆叠「意外死亡」/「已停止」文本破坏对齐
+    expect(container.textContent).not.toContain('意外死亡');
+    expect(container.textContent).not.toContain('已停止');
+  });
+});
+
+describe('TowerRail · 收起态右侧态势（方案 A：去彩球密码串 + 右对齐有效进度）', () => {
+  beforeEach(() => {
+    SID = `s-tower-rail-summary-${++sidSeq}`;
+    useChatStore.setState({ settings: { language: 'zh' } as never, sessions: [], ui: {}, dismissedTower: {} });
+  });
+
+  afterEach(() => {
+    for (const root of roots.splice(0)) act(() => root.unmount());
+    document.body.innerHTML = '';
+  });
+
+  it('★ 混合多态看板：收起态主行右对齐显示「已合并 7/10」，不含任何彩球 Emoji 与「N 任务」', () => {
+    const mk = (id: string, status: string) => ({
+      id, title: `t-${id}`, kind: 'build' as const, status,
+      branch: `b-${id}`, worktree: `wt-${id}`, deps: [], tasksDone: 0, tasksTotal: 0, tasksDropped: 0, blockerCount: 0,
+    });
+    const s: TowerSnapshot = {
+      ...snap(),
+      missions: [
+        ...Array.from({ length: 7 }, (_, i) => mk(`M${i + 1}`, 'merged')),
+        mk('M8', 'active'),
+        mk('M9', 'planned'),
+        mk('M10', 'completed'),
+        mk('M11', 'abandoned'),
+      ],
+    };
+    setSession('idle', { towerSnapshot: s });
+    const { container } = mount();
+    const summary = container.querySelector('[data-tower-rail-summary="1"]') as HTMLElement | null;
+    expect(summary).not.toBeNull();
+    expect(summary!.textContent).toBe('已合并 7/10');
+    for (const emoji of ['✅', '🔵', '🟡', '🟢', '🚫', '🔴']) {
+      expect(summary!.textContent).not.toContain(emoji);
+    }
+    // 右对齐：主行按钮内 summary 前必须有 flex-1 弹性留白撑开器
+    expect(summary!.previousElementSibling?.className).toContain('flex-1');
+  });
+
+  it('★ 阻塞 + 实时在跑并存：按「阻塞 1 · 2 在跑 · 已合并 0/2」着色输出，全部合并出绿色 ✓', () => {
+    const mk = (id: string, status: string) => ({
+      id, title: `t-${id}`, kind: 'build' as const, status,
+      branch: `b-${id}`, worktree: `wt-${id}`, deps: [], tasksDone: 0, tasksTotal: 0, tasksDropped: 0, blockerCount: 0,
+    });
+    setSession('running', {
+      towerRunning: 2,
+      towerSnapshot: { ...snap(), missions: [mk('M1', 'blocked'), mk('M2', 'active')] },
+    });
+    const { container } = mount();
+    const summary = container.querySelector('[data-tower-rail-summary="1"]')!;
+    expect(summary.textContent).toBe('阻塞 1 · 2 在跑 · 已合并 0/2');
+    expect(summary.querySelector('.text-err')?.textContent).toBe('阻塞 1');
+    expect(summary.querySelector('.text-accent')?.textContent).toBe('2 在跑');
+
+    act(() => {
+      setSession('idle', {
+        towerRunning: 0,
+        towerSnapshot: { ...snap(), missions: [mk('M1', 'merged'), mk('M2', 'abandoned')] },
+      });
+    });
+    expect(summary.textContent).toBe('✓ 已合并 1');
+    expect(summary.querySelector('.text-ok')?.textContent).toBe('✓ 已合并 1');
+  });
 });
