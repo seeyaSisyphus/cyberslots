@@ -56,7 +56,7 @@ export class ApprovalTracker {
       ...(ev.placeholder ? { placeholder: ev.placeholder } : {}),
       ...(ev.prefill ? { prefill: ev.prefill } : {}),
       toolCallId: ev.toolCallId,
-      options: ev.options.map((o) => ({ optionId: o.optionId, name: o.name, kind: o.kind })),
+      options: ev.options.map((o) => ({ optionId: o.optionId, name: o.name, kind: o.kind, description: o.description })),
       origin: ev.origin ?? 'engine',
       browserAction: ev.browserAction,
       computerAction: ev.computerAction,

@@ -1431,7 +1431,8 @@ export interface PlanEntry {
 export interface PermissionOptionView {
   optionId: string;
   name: string;
-  kind: string; // allow_once | allow_always | reject_once | reject_always
+  kind: string; // allow_* | reject_*
+  description?: string;
 }
 
 /** 提问卡「回上一题」的保留 optionId（跨 IPC/适配器的魔数单点定义）：

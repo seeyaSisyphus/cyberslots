@@ -9,7 +9,7 @@ import { Lightbox } from './Lightbox';
 import { useT, useI18nStore } from '../i18n';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { haptics } from '../services/haptics';
-import { KIND_MAIN, isRejectOption } from '@shared/approvalOptions';
+import { KIND_MAIN, isRejectKind, isRejectOption } from '@shared/approvalOptions';
 import {
   buildAnnotationList,
   clampedQuote,
@@ -136,7 +136,7 @@ export function ApprovalCard({
     const all: PlanAnnotation[] = pendingText ? [...annotations, { id: '__draft__', selectedText: '', comment: pendingText }] : annotations;
     if (all.length === 0) return;
     const prompt = t('planReviewPrompt', { annotations: buildAnnotationList(all) });
-    const rejectOpt = card.options.find(isRejectOption);
+    const rejectOpt = card.options.find((o) => isRejectKind(o.kind));
     const engine = host?.engine;
     // 一次投递即完成的引擎：批注随「拒绝」原文进模型（note 通道），不做二次发送。
     //   claude   → deny message（control_response.behavior=deny, message=note）
@@ -213,7 +213,7 @@ export function ApprovalCard({
 
   if (isPlan) {
     const allowAlwaysOpt = card.options.find((o) => o.kind === 'allow_always' || o.optionId.includes('always'));
-    const rejectOpt = card.options.find(isRejectOption);
+    const rejectOpt = card.options.find((o) => isRejectKind(o.kind));
     const primaryApproveOpt =
       card.options.find(
         (o) => (KIND_MAIN[o.kind] || /^approve/i.test(o.optionId) || o.optionId === 'true') && o !== allowAlwaysOpt,
@@ -221,6 +221,8 @@ export function ApprovalCard({
     const otherSecondaryOptions = card.options.filter(
       (o) => o !== primaryApproveOpt && o !== allowAlwaysOpt && o !== rejectOpt,
     );
+    const alternatePlanOptions = card.planReview === true ? otherSecondaryOptions.filter((o) => o.optionId.startsWith('plan:')) : [];
+    const secondaryOptions = otherSecondaryOptions.filter((o) => !o.optionId.startsWith('plan:'));
 
     const primaryBtnText =
       primaryApproveOpt && (primaryApproveOpt.name === '允许' || primaryApproveOpt.name === 'Allow')
@@ -446,14 +448,31 @@ export function ApprovalCard({
                 <button
                   disabled={busy}
                   onClick={() => void respond(primaryApproveOpt.optionId)}
-                  className="flex w-full items-center justify-center gap-2 rounded-full py-2.5 text-[13.5px] font-semibold text-white shadow-sm transition active:scale-[0.99]"
+                  className={`flex w-full items-center justify-center gap-2 py-2.5 text-[13.5px] font-semibold text-white shadow-sm transition active:scale-[0.99] ${card.planReview === true && primaryApproveOpt.optionId.startsWith('plan:') ? 'rounded-2xl px-4' : 'rounded-full'}`}
                   style={{ background: 'var(--accent)', opacity: busy ? 0.5 : 1 }}
                 >
                   <Play size={14} fill="currentColor" />
-                  <span>{primaryBtnText}</span>
+                  <span className="min-w-0 text-left">
+                    <span className="block">{primaryBtnText}</span>
+                    {primaryApproveOpt.description?.trim() && (
+                      <span className="mt-0.5 block text-[11px] font-normal leading-4 text-white/80">{primaryApproveOpt.description}</span>
+                    )}
+                  </span>
                 </button>
               )}
-              {(rejectOpt || allowAlwaysOpt || otherSecondaryOptions.length > 0) && (
+              {alternatePlanOptions.map((o) => (
+                <button
+                  key={o.optionId}
+                  disabled={busy}
+                  onClick={() => void respond(o.optionId)}
+                  className="w-full rounded-xl border border-line bg-bg-panel px-3 py-2 text-left text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-[0.99]"
+                  style={{ opacity: busy ? 0.5 : 1 }}
+                >
+                  <span className="block">{o.name}</span>
+                  {o.description?.trim() && <span className="mt-0.5 block text-[11px] font-normal leading-4 text-ink-faint">{o.description}</span>}
+                </button>
+              ))}
+              {(rejectOpt || allowAlwaysOpt || secondaryOptions.length > 0) && (
                 <div className="flex gap-2">
                   {rejectOpt && (
                     <button
@@ -475,7 +494,7 @@ export function ApprovalCard({
                       {allowAlwaysOpt.name}
                     </button>
                   )}
-                  {otherSecondaryOptions.map((o) => (
+                  {secondaryOptions.map((o) => (
                     <button
                       key={o.optionId}
                       disabled={busy}

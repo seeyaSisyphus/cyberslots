@@ -118,4 +118,52 @@ describe("桌面计划评审卡批注层（planReviewIntent）", () => {
     root.unmount();
     host.remove();
   });
+
+  it("★ kimi plan_review 多方案：label/description 同显，点击回传本地 optionId", async () => {
+    const calls: unknown[] = [];
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots = {
+      ...((window as unknown as { cyberslots?: Record<string, unknown> }).cyberslots ?? {}),
+      sessionAnswerPermission: vi.fn(async (payload: unknown) => { calls.push(payload); }),
+    };
+    const sessionId = "test-kimi-plan-options";
+    const requestId = "req-kimi-plan-options";
+    const msg: UnifiedMessage = {
+      id: "permission-kimi-plan-options",
+      kind: "permission",
+      createdAt: Date.now(),
+      turnId: 1,
+      requestId,
+      title: "ExitPlanMode",
+      body: "# 两种实施方案",
+      planReview: true,
+      options: [
+        { optionId: "plan:0", name: "方案 A（推荐）", kind: "allow_once", description: "复用现有适配层，改动最小" },
+        { optionId: "plan:1", name: "方案 B", kind: "allow_once", description: "新增独立通道，隔离更彻底" },
+        { optionId: "reject", name: "拒绝", kind: "reject_once" },
+      ],
+    };
+    useChatStore.setState({
+      sessions: [{ id: sessionId, title: "test", cwd: "/tmp/test", chatMode: "work", engine: "kimi", status: "awaiting", createdAt: Date.now(), updatedAt: Date.now() } as unknown as SessionMeta],
+      ui: {
+        [sessionId]: {
+          messages: [msg],
+          models: { current: "kimi", available: [] },
+          modes: { current: "default", available: ["default"], planMode: true },
+          commands: [],
+        },
+      },
+      snoozedDecisions: {},
+      queues: {},
+    });
+    const { host, root } = await render(sessionId);
+    expect(host.textContent).toContain("复用现有适配层，改动最小");
+    expect(host.textContent).toContain("新增独立通道，隔离更彻底");
+    const optionB = Array.from(host.querySelectorAll("button")).find((b) => b.textContent?.includes("方案 B"));
+    expect(optionB).toBeTruthy();
+    expect(optionB?.className).toContain("w-full");
+    await act(async () => { optionB!.click(); });
+    expect(calls[0]).toMatchObject({ sessionId, requestId, optionId: "plan:1" });
+    root.unmount();
+    host.remove();
+  });
 });

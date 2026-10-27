@@ -28,7 +28,7 @@ type AdapterInternals = {
 
 type ApiCall = { method: string; path: string; body?: Json };
 
-function makeAdapter(opts?: { unattended?: boolean }): {
+function makeAdapter(opts?: { unattended?: boolean; planMode?: boolean }): {
   adapter: KimiKapAdapter;
   as: AdapterInternals;
   events: EngineEvent[];
@@ -37,7 +37,7 @@ function makeAdapter(opts?: { unattended?: boolean }): {
   const events: EngineEvent[] = [];
   const calls: ApiCall[] = [];
   const adapter = new KimiKapAdapter(
-    { host: {} as KapServerHost, cwd: '.', unattended: opts?.unattended },
+    { host: {} as KapServerHost, cwd: '.', unattended: opts?.unattended, planMode: opts?.planMode },
     (e) => events.push(e),
   );
   const internals = adapter as unknown as AdapterInternals;
@@ -111,6 +111,48 @@ describe('KimiKapAdapter 模式两轴正交', () => {
     expect(calls[0]?.method).toBe('POST');
     expect(calls[0]?.path).toBe('/sessions/sess-1/profile');
     expect(calls[0]?.body).toEqual({ agent_config: { permission_mode: 'yolo', plan_mode: true } });
+    await adapter.dispose();
+  });
+
+  it('plan 开启未生效时重断言；引擎确认后的 false 是正常退出、不得重新打开', async () => {
+    const { adapter, as, events, calls } = makeAdapter({ planMode: true });
+    expect(as.syncModeFromEngine({ plan: false })).toBe(false);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.body).toEqual({ agent_config: { permission_mode: 'manual', plan_mode: true } });
+
+    as.syncModeFromEngine({ plan: true });
+    calls.length = 0;
+    expect(as.syncModeFromEngine({ plan: false })).toBe(true);
+    expect(calls).toHaveLength(0);
+    expect(modes(events).at(-1)?.planMode).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('setPlanMode 后只认 true 回声为生效确认，避免把开启前的 stale false 当退出', async () => {
+    const { adapter, as, events, calls } = makeAdapter();
+    await adapter.setPlanMode(true);
+    calls.length = 0;
+    expect(as.syncModeFromEngine({ plan: false })).toBe(false);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.body).toEqual({ agent_config: { permission_mode: 'manual', plan_mode: true } });
+
+    as.syncModeFromEngine({ plan: true });
+    calls.length = 0;
+    expect(as.syncModeFromEngine({ plan: false })).toBe(true);
+    expect(calls).toHaveLength(0);
+    expect(modes(events).at(-1)?.planMode).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('同帧权限不一致 + plan 已退出：先顺从 plan=false，权限重断言不得把 plan 写回 true', async () => {
+    const { adapter, as, calls } = makeAdapter();
+    await adapter.setMode('yolo');
+    await adapter.setPlanMode(true);
+    as.syncModeFromEngine({ plan: true });
+    calls.length = 0;
+    as.syncModeFromEngine({ perm: 'default', plan: false });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.body).toEqual({ agent_config: { permission_mode: 'yolo', plan_mode: false } });
     await adapter.dispose();
   });
 });
@@ -1405,6 +1447,18 @@ describe('KimiKapAdapter 回合用量口径', () => {
     void adapter.dispose();
   });
 
+  it('被停止子代理的半截正文保留在转录中，卡按 canceled 而非 completed 收尾', () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('subagent.spawned', { subagentId: 'agent-partial', subagentName: 'coder', runInBackground: true });
+    as.onEvent('assistant.delta', { agentId: 'agent-partial', delta: '尚未完成且未验证的半截方案' });
+    as.onEvent('subagent.cancelled', { subagentId: 'agent-partial' });
+    const cards = upserts(events).filter((e) => e.toolCallId === 'subagent:agent-partial');
+    expect(cards.at(-1)?.status).toBe('canceled');
+    expect(cards.at(-1)?.content?.receipt).toBe(false);
+    expect(transcripts(events).map((entry) => String(entry.text ?? '')).join('|')).toContain('尚未完成且未验证的半截方案');
+    void adapter.dispose();
+  });
+
   it('子代理无逐步 usage 时终态 cumulative 兜底并入（calls 仍不增）', () => {
     const { adapter, as } = makeEventAdapter();
     as.onEvent('subagent.spawned', { subagentId: 'sa-1', subagentName: 'explore' });
@@ -1529,6 +1583,73 @@ describe('KimiKapAdapter plan_review 计划全文（无人值守）', () => {
     expect(reqs).toHaveLength(1);
     expect(reqs[0]!.planReview).toBe(true);
     expect(reqs[0]!.body).toBe(PLAN);
+    expect(reqs[0]!.options.map((o) => o.optionId)).toEqual(['approve', 'approve_session', 'reject']);
+    await adapter.dispose();
+  });
+
+  it('多方案 plan_review：保留原始 label/description，选中后回传 selected_label', async () => {
+    const { adapter, as, events, calls } = makeAdapter();
+    as.surfaceApproval({
+      ...planItem,
+      approval_id: 'ap-options',
+      tool_input_display: {
+        kind: 'plan_review',
+        plan: PLAN,
+        options: [
+          { label: '方案 A (Recommended)', description: '复用现有适配层' },
+          { label: ' 方案 B  ', description: '新增独立通道' },
+        ],
+      },
+    });
+    const req = events.find((e): e is Extract<EngineEvent, { type: 'permission.request' }> => e.type === 'permission.request');
+    expect(req?.options).toEqual([
+      { optionId: 'plan:0', name: '方案 A (Recommended)', kind: 'allow_once', description: '复用现有适配层' },
+      { optionId: 'plan:1', name: ' 方案 B  ', kind: 'allow_once', description: '新增独立通道' },
+      { optionId: 'reject', name: '拒绝', kind: 'reject_once' },
+    ]);
+    adapter.answerPermission(req!.requestId, 'plan:1');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(calls.find((c) => c.path.includes('/approvals/'))?.body).toEqual({ decision: 'approved', selected_label: ' 方案 B  ' });
+    await adapter.dispose();
+  });
+
+  it('计划批准后即使尚未收到 true 回声，false 也不再触发重开', async () => {
+    const { adapter, as, events, calls } = makeAdapter();
+    await adapter.setPlanMode(true);
+    const planItem = {
+      approval_id: 'ap-plan-intent',
+      tool_name: 'ExitPlanMode',
+      action: 'plan_review',
+      tool_input_display: { kind: 'plan_review', plan: '# 方案' },
+    };
+    as.surfaceApproval(planItem);
+    const req = events.find((e): e is Extract<EngineEvent, { type: 'permission.request' }> => e.type === 'permission.request');
+    adapter.answerPermission(req!.requestId, 'approve');
+    calls.length = 0;
+    as.syncModeFromEngine({ plan: false });
+    expect(calls).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('无人值守多方案：优先回传引擎标记的 Recommended，plan.document 仍照常投递', async () => {
+    const { adapter, as, events, calls } = makeAdapter({ unattended: true, planMode: true });
+    as.surfaceApproval({
+      ...planItem,
+      approval_id: 'ap-unattended-options',
+      tool_input_display: {
+        kind: 'plan_review',
+        plan: PLAN,
+        options: [
+          { label: '方案 A', description: '普通方案' },
+          { label: '方案 B (Recommended)', description: '推荐方案' },
+        ],
+      },
+    });
+    expect(events.some((e) => e.type === 'plan.document')).toBe(true);
+    expect(calls.find((c) => c.path.includes('/approvals/'))?.body).toEqual({ decision: 'approved', selected_label: '方案 B (Recommended)' });
+    calls.length = 0;
+    as.syncModeFromEngine({ plan: false });
+    expect(calls).toHaveLength(0);
     await adapter.dispose();
   });
 });
@@ -1911,6 +2032,17 @@ describe('实测漂移集：不再落 unknown-event（compat-audit 对齐锚点�
       spy.mockRestore();
     }
   });
+
+  it('plan.revision 是计划版本快照，不作为未知事件审计（2026-10-26 真链路观测）', () => {
+    const spy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    try {
+      const { as } = makeEventAdapter();
+      as.onEvent('plan.revision', { key: 'plan/demo/v1.md', sha256: 'abc', bytes: 128 });
+      expect(spy.mock.calls.filter((c) => c[1] === 'unknown-event' && c[2] === 'kap:plan.revision')).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
 
 describe('交互推送通道（event.approval.requested / event.question.requested）', () => {
@@ -2161,6 +2293,7 @@ describe('KimiKapAdapter KapApiError / 40931 退避', () => {
             hostname: 'box-a',
             startedAt: 1_700_000_000_000,
             clientIdentity: 'kimi-web',
+            clientDisplayName: 'Kimi Code Web',
           },
         }),
       ),
@@ -2176,12 +2309,13 @@ describe('KimiKapAdapter KapApiError / 40931 退避', () => {
     expect(e.httpStatus).toBe(200);
     expect(e.requestId).toBe('req-1');
     expect(e.sessionId).toBe('sess-1');
-    expect(e.holder).toMatchObject({ pid: 4242, hostname: 'box-a', clientIdentity: 'kimi-web' });
+    expect(e.holder).toMatchObject({ pid: 4242, hostname: 'box-a', clientIdentity: 'kimi-web', clientDisplayName: 'Kimi Code Web' });
     expect(e.message).toBe('KAP POST /sessions/sess-1/prompts → err 40931 (code 40931)');
     const label = e.holderLabel() ?? '';
+    expect(label).toContain('Kimi Code Web');
     expect(label).toContain('pid 4242');
     expect(label).toContain('box-a');
-    expect(label).toContain('kimi-web');
+    expect(label).not.toContain('kimi-web');
     expect(label).toContain('2023-11-14T22:13:20.000Z');
     expect(label).not.toContain('tok-secret');
     await adapter.dispose();

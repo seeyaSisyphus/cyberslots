@@ -49,6 +49,7 @@ import { formatCompactionTitle } from '../compactionFormat';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import type { KapServerHost, KapServerInfo } from './KapServerHost';
+import { displayBody, planReviewChoices, recommendedPlanLabel } from './kapApprovalDisplay';
 import { TOWER_WORKER_PROFILE, TowerBackground } from './towerBackground';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 
@@ -93,6 +94,7 @@ export interface KapLockHolder {
   hostname?: string;
   startedAt?: number;
   clientIdentity?: string;
+  clientDisplayName?: string;
 }
 
 /** KAP REST 信封错误。消息保持既有的 `KAP <method> <path> → … (code …)` 形状，
@@ -138,18 +140,20 @@ export class KapApiError extends Error {
       ...(typeof h.hostname === 'string' ? { hostname: h.hostname } : {}),
       ...(num(h.startedAt) !== undefined ? { startedAt: num(h.startedAt) } : {}),
       ...(typeof h.clientIdentity === 'string' ? { clientIdentity: h.clientIdentity } : {}),
+      ...(typeof h.clientDisplayName === 'string' ? { clientDisplayName: h.clientDisplayName } : {}),
     };
   }
 
-  /** 人类可读的持有者标签（pid / hostname / clientIdentity / startedAt）；
+  /** 人类可读的持有者标签（上游展示名 / pid / hostname / startedAt）；
    *  永远不包含 token。 */
   holderLabel(): string | undefined {
     const h = this.holder;
     if (!h) return undefined;
     const parts: string[] = [];
+    if (h.clientDisplayName) parts.push(h.clientDisplayName);
     if (h.pid !== undefined) parts.push(`pid ${h.pid}`);
     if (h.hostname) parts.push(`@ ${h.hostname}`);
-    if (h.clientIdentity) parts.push(`(${h.clientIdentity})`);
+    if (!h.clientDisplayName && h.clientIdentity) parts.push(`(${h.clientIdentity})`);
     if (h.startedAt !== undefined) {
       const at = new Date(h.startedAt);
       if (!Number.isNaN(at.getTime())) parts.push(`since ${at.toISOString()}`);
@@ -254,6 +258,8 @@ const KNOWN_IGNORED_EVENTS = new Set([
   // 的卡片消解仍未接线，属既有缺口，非本次引入。
   'event.approval.resolved',
   'event.question.answered',
+  // 计划修订快照只有 key/sha/bytes，正文由 plan_review 审批卡承载。
+  'plan.revision',
 ]);
 
 /** 单条工具入参 / 工具结果的截断上限（展开区可读即可，全量进消息会撑爆落盘）。 */
@@ -338,17 +344,11 @@ export class KimiKapAdapter implements EngineAdapter {
   private disposed = false;
   private mode: PermissionMode;
   private plan: boolean;
-  /**
-   * 客户端权威档位（两轴正交：desiredMode = 权限档、desiredPlan = plan 开关；
-   * 最后 setMode/setPlanMode 目标 / 启动注入）——与 this.mode/this.plan（回声
-   * 同步值）分离。强制档（race/headless 的 auto/yolo）与 plan 以客户端为准：
-   * KAP 新会话初始回声恒为 manual/非 plan，顺从回声降级会被 SessionManager
-   * 持久化覆盖请求档，重启/resume 后 start() 因 desired 缺省而跳过断言，会
-   * 话永远 manual —— 2026-08-03 赛马 kimi 选手卡 "Waiting for approval" 25
-   * 分钟事故，引擎侧实测 permission=manual。回声矛盾 = 引擎未应用 → 重新断言。
-   */
+  /** desired* 是客户端目标，mode/plan 是引擎回声。权限强制档与尚未生效的
+   *  plan 需重断言；planActiveAck 后的 false 是评审通过/他端退出等权威事实。 */
   private desiredMode: PermissionMode;
   private desiredPlan: boolean;
+  private planActiveAck = false;
   private lastReassertAt = 0;
   /** reassertMode 失败的 system.notice 节流（60s）—— 防每个 status 回声都刷一条。 */
   private lastModeNoticeAt = 0;
@@ -436,6 +436,8 @@ export class KimiKapAdapter implements EngineAdapter {
   private readonly globalRefreshPayloads = new Map<string, Json>();
 
   private readonly pendingApprovals = new Set<string>();
+  /** plan_review 的本地 optionId → 引擎原始 label（selected_label 回传用）。 */
+  private readonly planOptionLabels = new Map<string, Map<string, string>>();
   /** 待答问题流：一个 question_id 可携 1-4 个子问题，逐问出卡收集，
    *  答案最后一次性合并 POST（KAP 协议要求整体提交）。 */
   private readonly questionFlows = new Map<string, QuestionFlow>();
@@ -874,6 +876,7 @@ export class KimiKapAdapter implements EngineAdapter {
     // plan 轴：KAP 独立开关 plan_mode，与 permission_mode 正交 —— 只写
     // plan_mode，不动权限档（进/出 plan 不得改变权限档）。
     this.desiredPlan = active;
+    this.planActiveAck = false;
     await this.api('POST', `/sessions/${this.sessionId}/profile`, {
       agent_config: { plan_mode: active },
     });
@@ -881,16 +884,27 @@ export class KimiKapAdapter implements EngineAdapter {
     this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: active });
   }
 
-  /**
-   * 引擎回声（status/profile 热同步）→ 客户端档位。权限/plan 两轴各自独立
-   * 执行「强制档锚定 / 顺从回声」逻辑（缺某轴则不动该轴）；有变化只 emit
-   * 一次。返回任一轴是否有锚定/变化。
-   * 强制档（权限非 default / plan 开启）以客户端为权威：回声矛盾 = 引擎未
-   * 应用/丢了档位 → 重新断言引擎侧并锚住 UI，不顺从降级（对齐 OmpAdapter
-   * 的折叠防御）。
-   */
+  /** 引擎回声同步权限/plan；plan 仅在开启未确认时重断言，
+   *  planActiveAck 只认引擎 true 回声，其后的退出是权威事实。 */
   private syncModeFromEngine(reported: { perm?: PermissionMode; plan?: boolean }): boolean {
     let changed = false;
+    if (reported.plan !== undefined) {
+      if (reported.plan) this.planActiveAck = true;
+      if (this.desiredPlan && !reported.plan && !this.planActiveAck) {
+        if (!this.plan) {
+          this.plan = true;
+          changed = true;
+        }
+        this.reassertMode();
+      } else if (reported.plan !== this.plan) {
+        this.plan = reported.plan;
+        if (!reported.plan) {
+          this.desiredPlan = false;
+          this.planActiveAck = false;
+        }
+        changed = true;
+      }
+    }
     if (reported.perm !== undefined) {
       if (this.desiredMode !== 'default' && reported.perm !== this.desiredMode) {
         if (this.mode !== this.desiredMode) {
@@ -900,18 +914,6 @@ export class KimiKapAdapter implements EngineAdapter {
         this.reassertMode();
       } else if (reported.perm !== this.mode) {
         this.mode = reported.perm;
-        changed = true;
-      }
-    }
-    if (reported.plan !== undefined) {
-      if (this.desiredPlan && !reported.plan) {
-        if (!this.plan) {
-          this.plan = true;
-          changed = true;
-        }
-        this.reassertMode();
-      } else if (reported.plan !== this.plan) {
-        this.plan = reported.plan;
         changed = true;
       }
     }
@@ -1254,6 +1256,12 @@ export class KimiKapAdapter implements EngineAdapter {
     this.turnWatchdog.resume();
     if (this.pendingApprovals.has(requestId)) {
       this.pendingApprovals.delete(requestId);
+      if (this.planOptionLabels.has(requestId) && optionId !== undefined && optionId !== 'reject') {
+        this.desiredPlan = false;
+        this.planActiveAck = false;
+      }
+      const selectedLabel = typeof optionId === 'string' ? this.planOptionLabels.get(requestId)?.get(optionId) : undefined;
+      this.planOptionLabels.delete(requestId);
       // note 是引擎原生的 reject feedback 通道（KAP approvals schema 的
       // `feedback`）：附了 feedback 的 rejected 会让引擎**不 stopTurn**，
       // 把「User rejected the plan. Feedback: …」作为 tool result 喂回同一回合
@@ -1267,7 +1275,9 @@ export class KimiKapAdapter implements EngineAdapter {
             ? { decision: 'rejected', ...(feedback ? { feedback } : {}) }
             : optionId === 'approve_session'
               ? { decision: 'approved', scope: 'session' }
-              : { decision: 'approved' };
+              : selectedLabel !== undefined
+                ? { decision: 'approved', selected_label: selectedLabel }
+                : { decision: 'approved' };
       void this.api('POST', `/sessions/${this.sessionId}/approvals/${requestId}`, body).catch((err) =>
         compatAudit.record('kimi', 'rejected-method', 'kap approvals resolve', errorMessage(err)),
       );
@@ -1325,6 +1335,7 @@ export class KimiKapAdapter implements EngineAdapter {
       this.emit({ type: 'permission.resolved', requestId });
     }
     this.pendingApprovals.clear();
+    this.planOptionLabels.clear();
     for (const requestId of this.questionSteps.keys()) {
       this.emit({ type: 'permission.resolved', requestId });
     }
@@ -1355,6 +1366,8 @@ export class KimiKapAdapter implements EngineAdapter {
       item.tool_input_display != null && typeof item.tool_input_display === 'object'
         ? String((item.tool_input_display as Json).kind ?? '')
         : '';
+    const planChoices = displayKind === 'plan_review' ? planReviewChoices(item.tool_input_display) : undefined;
+    if (displayKind === 'plan_review') this.planOptionLabels.set(requestId, planChoices?.labels ?? new Map());
     // 无人值守（赛马角色会话）：自动批准，防角色会话死锁（对齐 claude
     // unattended）；引擎侧 permission_mode 尚未生效期间的最后一道保险。
     if (this.opts.unattended) {
@@ -1366,21 +1379,30 @@ export class KimiKapAdapter implements EngineAdapter {
       // 无 questionRequestId：kimi 计划无 plan_exit 挂起提问，带 id 会让手机端
       // 合成一张永不可答的评审卡（见 remoteService plan.document 分支守卫）。
       if (displayKind === 'plan_review') {
+        this.desiredPlan = false;
+        this.planActiveAck = false;
         const plan = displayBody(item.tool_input_display);
         if (plan) this.emit({ type: 'plan.document', turnId: this.currentTurn(), text: plan });
       }
       const title = [toolName, action, display && display.slice(0, 120)].filter(Boolean).join(' · ');
       log.debug('engine.kimi', 'unattended auto-approve (kap)', { requestId, title: title.slice(0, 80) });
-      void this.api('POST', `/sessions/${this.sessionId}/approvals/${requestId}`, { decision: 'approved' }).catch((err) =>
+      const selectedLabel = recommendedPlanLabel(planChoices?.labels);
+      this.planOptionLabels.delete(requestId);
+      void this.api('POST', `/sessions/${this.sessionId}/approvals/${requestId}`, {
+        decision: 'approved',
+        ...(selectedLabel !== undefined ? { selected_label: selectedLabel } : {}),
+      }).catch((err) =>
         compatAudit.record('kimi', 'rejected-method', 'kap approvals auto-approve', errorMessage(err)),
       );
       return;
     }
-    const options: PermissionOptionView[] = [
-      { optionId: 'approve', name: L('允许', 'Allow'), kind: 'allow_once' },
-      { optionId: 'approve_session', name: L('本会话总是允许', 'Always allow in this session'), kind: 'allow_always' },
-      { optionId: 'reject', name: L('拒绝', 'Reject'), kind: 'reject_once' },
-    ];
+    const options: PermissionOptionView[] = planChoices
+      ? [...planChoices.options, { optionId: 'reject', name: L('拒绝', 'Reject'), kind: 'reject_once' }]
+      : [
+          { optionId: 'approve', name: L('允许', 'Allow'), kind: 'allow_once' },
+          { optionId: 'approve_session', name: L('本会话总是允许', 'Always allow in this session'), kind: 'allow_always' },
+          { optionId: 'reject', name: L('拒绝', 'Reject'), kind: 'reject_once' },
+        ];
     this.emit({
       type: 'permission.request',
       turnId: this.currentTurn(),
@@ -2455,7 +2477,8 @@ export class KimiKapAdapter implements EngineAdapter {
         plan: p.planMode != null ? p.planMode === true : undefined,
       });
     }
-    // swarm 回声：含引擎自发退出（auto-exit）与模型经 AgentSwarm 工具自行进入。
+    // swarm 回声：含引擎自发退出（auto-exit）与他端/旧版状态变化；
+    // 2.3.2+ 只能由用户显式开启，模型不能自行调用 AgentSwarm 进入。
     if (p.swarmMode != null && (p.swarmMode === true) !== this.curSwarm) {
       this.curSwarm = p.swarmMode === true;
       this.emit({ type: 'swarm.update', active: this.curSwarm });
@@ -3253,34 +3276,6 @@ function displayView(display: Json | undefined): {
     default:
       return {};
   }
-}
-
-/** display 块的富确认正文（审批卡可滚动区）：计划全文 / Goal objective /
- *  多行长命令 / diff 摘要。短内容不出正文（标题已够）。 */
-function displayBody(raw: unknown): string | undefined {
-  if (raw == null || typeof raw !== 'object') return undefined;
-  const d = raw as Json;
-  const kind = String(d.kind ?? '');
-  if (kind === 'plan_review') {
-    const plan = String(d.plan ?? '');
-    return plan || undefined;
-  }
-  if (kind === 'goal_start') {
-    const objective = cleanGoalObjective(String(d.objective ?? ''));
-    const criterion = d.completionCriterion == null ? '' : String(d.completionCriterion);
-    const body = criterion ? `${objective}\n\n${L('完成判据：', 'Completion criterion: ')}${criterion}` : objective;
-    return body || undefined;
-  }
-  if (kind === 'command') {
-    const command = String(d.command ?? '');
-    // 短单行命令标题里已完整展示，只有长/多行命令才值得开正文区。
-    return command.length > 120 || command.includes('\n') ? command : undefined;
-  }
-  if (kind === 'diff' || (kind === 'file_io' && (d.before != null || d.after != null))) {
-    const path = String(d.path ?? '');
-    return `${L('将编辑文件：', 'Will edit file: ')}${path}`;
-  }
-  return undefined;
 }
 
 /** display 块的单行摘要（审批卡标题用）。 */

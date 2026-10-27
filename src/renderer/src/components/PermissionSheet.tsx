@@ -811,11 +811,12 @@ function ApprovalCard({
       <div className="flex flex-wrap gap-2 px-4 pb-3.5 pt-2">
         {msg.options.map((o, i) => {
           const rejecting = isRejectKind(o.kind);
+          const described = o.description !== undefined;
           return (
             <button
               key={o.optionId}
               onClick={() => onAnswer(o.optionId)}
-              className={`flex items-baseline gap-1.5 rounded-lg border px-3.5 py-1.5 text-ui font-medium transition ${rejecting
+              className={`flex gap-1.5 rounded-lg border px-3.5 py-1.5 text-ui font-medium transition ${described ? 'w-full items-start' : 'items-baseline'} ${rejecting
                   ? 'border-line text-ink-soft hover:border-err/60 hover:text-err'
                   : 'border-accent/50 bg-accent text-white hover:opacity-90'
                 }`}
@@ -831,7 +832,14 @@ function ApprovalCard({
                   {i + 1}
                 </kbd>
               )}
-              {o.name}
+              <span className="min-w-0 text-left">
+                <span className="block">{o.name}</span>
+                {described && o.description!.trim() && (
+                  <span className={`mt-0.5 block text-[11px] font-normal leading-4 ${rejecting ? 'text-ink-faint' : 'text-white/80'}`}>
+                    {o.description}
+                  </span>
+                )}
+              </span>
             </button>
           );
         })}

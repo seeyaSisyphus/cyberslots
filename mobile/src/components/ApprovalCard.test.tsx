@@ -272,6 +272,49 @@ describe('ApprovalCard 计划评审专属大抽屉与主次操作布局', () => 
     host.remove();
   });
 
+  it('planReview 多方案：保留 label/description，备选方案也可直接作答', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const card: PendingApproval = {
+      sessionId: 'ses-plan-options',
+      requestId: 'req-plan-options',
+      isQuestion: false,
+      planReview: true,
+      dangerous: false,
+      title: 'ExitPlanMode',
+      body: '## 两种实施方案',
+      createdAt: 1000,
+      options: [
+        { optionId: 'plan:0', name: '方案 A（推荐）', kind: 'allow_once', description: '复用现有适配层' },
+        { optionId: 'plan:1', name: '方案 B', kind: 'allow_once', description: '新增独立通道' },
+        { optionId: 'reject', name: '拒绝', kind: 'reject_once' },
+      ],
+    };
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<ApprovalCard card={card} dock onDone={() => undefined} showSession={false} />);
+    });
+    expect(host.textContent).toContain('复用现有适配层');
+    expect(host.textContent).toContain('新增独立通道');
+    const optionB = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('方案 B'));
+    expect(optionB).toBeTruthy();
+    expect(optionB?.className).toContain('w-full');
+    await act(async () => {
+      optionB!.click();
+      await delay(10);
+    });
+    expect(callSpy).toHaveBeenCalledWith('approval.respond', {
+      sessionId: 'ses-plan-options',
+      requestId: 'req-plan-options',
+      optionId: 'plan:1',
+      note: undefined,
+    });
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+
   it('planDocument 模式下：渲染按此计划实施按钮，点击以 Yes 应答', async () => {
     const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
 
@@ -435,6 +478,32 @@ describe('ApprovalCard 计划评审批注重审', () => {
       note: expect.stringContaining('默认一律保活'),
     }));
     expect(callSpy, 'kimi note 即反馈，不得再补发 prompt').not.toHaveBeenCalledWith('session.send', expect.anything(), expect.anything());
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+
+  it('kimi：方案名即使叫「跳过」，批注仍只走真正的 reject 选项', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const { useRemoteStore } = await import('../store/remoteStore');
+    useRemoteStore.setState({ sessions: [{ id: 'ses-skip-label', engine: 'kimi', title: '计划中' } as never] });
+    const card: PendingApproval = {
+      sessionId: 'ses-skip-label', requestId: 'req-skip-label', isQuestion: false, planReview: true,
+      dangerous: false, title: '计划评审', body: '# 方案', createdAt: 1000,
+      options: [
+        { optionId: 'plan:0', name: '跳过', kind: 'allow_once', description: '这是方案名，不是拒绝动作' },
+        { optionId: 'reject', name: '拒绝', kind: 'reject_once' },
+      ],
+    };
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => { root.render(<ApprovalCard card={card} onDone={() => undefined} showSession={false} />); });
+    await typeAndSubmit(host);
+    expect(callSpy).toHaveBeenCalledWith('approval.respond', expect.objectContaining({
+      sessionId: 'ses-skip-label', requestId: 'req-skip-label', optionId: 'reject', note: expect.stringContaining('默认一律保活'),
+    }));
+    expect(callSpy).not.toHaveBeenCalledWith('approval.respond', expect.objectContaining({ optionId: 'plan:0' }));
     callSpy.mockRestore();
     root.unmount();
     host.remove();

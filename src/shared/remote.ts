@@ -1416,7 +1416,7 @@ export interface PendingApproval {
    *  提问卡自由输入行的初始值；缺省 = 空（旧卡/其它引擎不带）。 */
   prefill?: string;
   toolCallId?: string;
-  options: { optionId: string; name: string; kind: string }[];
+  options: { optionId: string; name: string; kind: string; description?: string }[];
   origin?: 'engine' | 'browser' | 'computer';
   browserAction?: BrowserActionPreview;
   computerAction?: ComputerActionPreview;
