@@ -170,6 +170,8 @@ export interface RelayFailoverDeps {
   publish(patch: RelayFailoverPatch): void;
   /** ready 后才调用：把胜者提交为持久化偏好。 */
   commitRelay(url: string): void;
+  /** 自动换腿真正兑现时给用户的提示（5s；手动切换由 switchRelay 自己 toast）。 */
+  announceAutoSwitch(): void;
   now(): number;
   log(event: string, data: Record<string, unknown>): void;
 }
@@ -370,6 +372,8 @@ interface RemoteStore extends PersistedState {
   loadRace: (raceId: string) => Promise<void>;
   loadRaceMessages: (raceId: string, role: RemoteRaceRole) => Promise<boolean>;
   stopRace: (raceId: string) => Promise<void>;
+  /** 单角色停止：只中止该角色当前回合（race.stopRole；不终止整场赛马）。 */
+  stopRaceRole: (raceId: string, role: RemoteRaceRole) => Promise<boolean>;
   resumeRace: (raceId: string) => Promise<void>;
   /** 裁判决策：选定采纳策略（+可选评语）→ 裁判出最终方案。失败返回 false（状态门槛不满足/网络错误）。 */
   adoptRace: (raceId: string, strategy: RemoteRaceAdoptStrategy, comment?: string) => Promise<boolean>;
@@ -1128,6 +1132,17 @@ export const useRemoteStore = create<RemoteStore>()(
       stopRace: async (raceId) => {
         await client.call('race.stop', { raceId }, 15_000);
         await get().loadRace(raceId);
+      },
+
+      stopRaceRole: async (raceId, role) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.stopRole', { raceId, role }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          // 无在飞回合 / 旧桌面无此方法：如实返回失败，卡片据此报错而不是装成功。
+          return false;
+        }
       },
 
       resumeRace: async (raceId) => {
@@ -2138,6 +2153,10 @@ export class RelayFailover {
   private startedAt = 0;
   /** 探测批次在跑（不等于 phase==='probing'：胜者/取消后批次即结束）。 */
   private probing = false;
+  /** 当前腿是否已被确认失败：false 时探测胜者只挂起，绝不打断可能成功的在途连接。 */
+  private legFailed = false;
+  /** 已探测到可达、但当前腿尚未确认失败 → 挂起，等失败时兑现（2026-10-26 用户裁决）。 */
+  private pendingWinner: { url: string; ms: number } | null = null;
   private timers: Partial<Record<RelayTimerKey, ReturnType<typeof setTimeout>>> = {};
   private probes = new Set<AbortController>();
   private unsubs: Array<() => void> = [];
@@ -2171,6 +2190,9 @@ export class RelayFailover {
     if (this.started) return; // A-13：多次接线/多次 init 只起一轮
     this.started = true;
     this.startedAt = this.deps.now();
+    // 新一轮尝试先给当前腿机会：探测胜者只挂起，等它真的连不上再换。
+    this.legFailed = false;
+    this.pendingWinner = null;
     if (reason === 'cold') this.downSince = this.deps.now();
     this.downSince ??= this.deps.now();
     this.publish({ connRecovery: 'waiting', connRecoveryReason: null, connDownSince: this.downSince });
@@ -2236,6 +2258,9 @@ export class RelayFailover {
     this.started = true;
     this.startedAt = this.deps.now();
     this.activeAttemptUrl = url;
+    // 手动腿同样先给机会：胜者只挂起，等它真的连不上再换（不抢跑用户意图）。
+    this.legFailed = false;
+    this.pendingWinner = null;
     this.phase = 'head-start';
     this.publish({
       connRecovery: 'waiting',
@@ -2266,6 +2291,9 @@ export class RelayFailover {
     this.clearAllTimers();
     this.started = true;
     this.startedAt = this.deps.now();
+    // 重试同样先给当前腿机会：胜者挂起，等重试真的连不上再换。
+    this.legFailed = false;
+    this.pendingWinner = null;
     this.phase = 'head-start';
     this.publish({
       connRecovery: 'waiting',
@@ -2304,6 +2332,8 @@ export class RelayFailover {
     this.hiddenDurationMs = 0;
     this.visibleAt = null;
     this.activeAttemptUrl = '';
+    this.legFailed = false;
+    this.pendingWinner = null;
     this.tried.clear();
     this.probeResults = [];
     this.publish({
@@ -2348,6 +2378,8 @@ export class RelayFailover {
     this.hiddenDurationMs = 0;
     this.tried.clear();
     this.probeResults = [];
+    this.legFailed = false;
+    this.pendingWinner = null;
     this.phase = 'idle';
     // 自动尝试绝不提前落库：只有 ready 后才把胜者提交为持久化偏好（I1/I3）。
     if (url) this.deps.commitRelay(url);
@@ -2366,6 +2398,9 @@ export class RelayFailover {
       // 外部 forceReconnect / 手动刷新 / 回前台建连：接管观察，不重复 connect（A-16）。
       this.started = true;
       this.startedAt = this.deps.now();
+      // 外部新建连同样先给当前腿机会；旧探测胜者不得抢跑。
+      this.legFailed = false;
+      this.pendingWinner = null;
       this.absorbHiddenOutage();
       const snap = this.deps.snapshot();
       // 优先当前 client 目标（可能是未落库的自动尝试），其次持久化偏好/候选。
@@ -2387,6 +2422,8 @@ export class RelayFailover {
   }
 
   private onLost(): void {
+    // 单次 WebSocket 瞬断不等于当前线路持续不可用：Wi-Fi 仍在时也可能出现 1006。
+    // 只有 3.5s 自愈宽限或 12s 恢复预算耗尽才置 legFailed，避免挂起胜者抢跑。
     if (this.phase === 'grace') return; // grace 内只等（A-5）
     if (!this.started) {
       if (!this.wasReady) return;
@@ -2400,7 +2437,8 @@ export class RelayFailover {
       return;
     }
     this.clearTimer('headStart');
-    this.clearTimer('attempt');
+    // 保留 attempt deadline 作为当前腿的恢复预算；已有胜者时只等预算或 ready，不重复探测。
+    if (this.pendingWinner) return;
     // 让 client 自身 1s/2s 同址重试跑；探测并行找其它候选。
     this.startProbes();
   }
@@ -2478,19 +2516,18 @@ export class RelayFailover {
           if (result.status === 'reachable') {
             const from = this.activeAttemptUrl;
             this.cancelProbes();
-            this.armAttempt();
-            this.activeAttemptUrl = result.url;
-            this.phase = 'connecting';
-            if (!this.deps.applyAttempt(result.url, 'relay-rotate')) {
-              this.activeAttemptUrl = from;
-              this.onAttemptFailed('unreachable');
+            // 当前腿还没确认失败：胜者先挂起，绝不打断可能成功的在途连接
+            // （用户 2026-10-26 裁决：只有一方连接不上时才自动切换）。
+            if (!this.legFailed) {
+              this.pendingWinner = { url: result.url, ms: result.ms };
+              this.deps.log('probe-hold', {
+                fromHost: hostOfRelayUrl(from),
+                toHost: hostOfRelayUrl(result.url),
+                ms: result.ms,
+              });
               return;
             }
-            this.deps.log('probe-win', {
-              fromHost: hostOfRelayUrl(from),
-              toHost: hostOfRelayUrl(result.url),
-              ms: result.ms,
-            });
+            this.switchTo(result.url, from, result.ms);
             return;
           }
           this.lastFailure = recoveryReasonOf(result.status) ?? this.lastFailure;
@@ -2514,17 +2551,52 @@ export class RelayFailover {
     this.probes.clear();
   }
 
+  /** 兑现一次自动换腿：只有当前腿确认失败后才会走到这里（手动换腿走 switchRelay）。 */
+  private switchTo(url: string, from: string, ms: number): void {
+    this.pendingWinner = null;
+    // 新当前腿独立判定：旧腿的失败状态不得让它的一次瞬断立即触发再次换腿。
+    this.legFailed = false;
+    this.clearTimer('attempt');
+    this.activeAttemptUrl = url;
+    this.phase = 'connecting';
+    if (!this.deps.applyAttempt(url, 'relay-rotate')) {
+      this.activeAttemptUrl = from;
+      this.onAttemptFailed('unreachable');
+      return;
+    }
+    this.armAttempt();
+    // 自动换腿是用户可感知的连接变更：给 5s 浮动提示（手动切换由 switchRelay 自己 toast）。
+    this.deps.announceAutoSwitch();
+    this.deps.log('probe-win', {
+      fromHost: hostOfRelayUrl(from),
+      toHost: hostOfRelayUrl(url),
+      ms,
+    });
+  }
+
+  private switchToPending(): void {
+    const winner = this.pendingWinner;
+    if (!winner) return;
+    this.switchTo(winner.url, this.activeAttemptUrl, winner.ms);
+  }
+
   private armAttempt(): void {
     this.clearTimer('attempt');
     const gen = ++this.attemptGen;
     this.timers.attempt = setTimeout(() => {
       if (gen !== this.attemptGen || this.halted()) return;
+      // 12s 网络预算耗尽 = 当前腿连不上（黑洞兜底），探测胜者从此可以兑现。
+      this.legFailed = true;
       this.lastFailure = 'timeout';
       this.publish({ connRecoveryReason: 'timeout' });
       this.deps.log('attempt-timeout', {
         reason: 'timeout',
         elapsedMs: Math.max(0, this.deps.now() - this.startedAt),
       });
+      if (this.pendingWinner) {
+        this.switchToPending();
+        return;
+      }
       this.scheduleRound();
     }, RELAY_ATTEMPT_DEADLINE_MS);
   }
@@ -2542,6 +2614,12 @@ export class RelayFailover {
       this.started = true;
       this.startedAt = this.deps.now();
       this.phase = 'connecting';
+      // 已 ready 过的腿掉线后，3.5s 内没有恢复才算确认失败；在此之前绝不换腿。
+      this.legFailed = true;
+      if (this.pendingWinner) {
+        this.switchToPending();
+        return;
+      }
       // 刷新当前腿：同址也必须真重开（client 可能停在 connecting/authenticating 忙态）。
       this.deps.applyAttempt(active, 'relay-rotate', true);
       this.armAttempt();
@@ -2596,8 +2674,13 @@ export class RelayFailover {
   }
 
   private onAttemptFailed(reason: ConnRecoveryReason): void {
+    this.legFailed = true;
     this.lastFailure = reason ?? 'unreachable';
     this.publish({ connRecoveryReason: this.lastFailure });
+    if (this.pendingWinner) {
+      this.switchToPending();
+      return;
+    }
     this.scheduleRound();
   }
 
@@ -2606,6 +2689,8 @@ export class RelayFailover {
     this.cancelProbes();
     this.clearAllTimers();
     this.started = false;
+    this.legFailed = false;
+    this.pendingWinner = null;
     this.phase = 'recovering';
     this.downSince ??= this.deps.now();
     this.lastFailure = 'unreachable';
@@ -2626,6 +2711,8 @@ export class RelayFailover {
       this.hiddenAt = now;
       this.visibleAt = null;
       this.cancelProbes();
+      // 隐藏期网络可能已变：挂起的胜者作废，回前台重新探测。
+      this.pendingWinner = null;
       this.clearTimer('headStart');
       this.clearTimer('attempt');
       this.clearTimer('grace');
@@ -2829,6 +2916,10 @@ function ensureClientWiring(): void {
       subscribeVisibility: subscribeRelayVisibility,
       publish: (patch) => useRemoteStore.setState(patch),
       commitRelay: commitRelaySuccess,
+      // 自动换腿是用户可感知的连接变更：5s 浮动提示（手动切换由 switchRelay 自己 toast）。
+      announceAutoSwitch: () => {
+        useRemoteStore.getState().showToast(t('relayAutoSwitching'), { duration: 5_000 });
+      },
       now: () => Date.now(),
       // 只记 host/枚举/耗时：mlog 没有按 key 打码，完整 URL/query/token/hostId 绝不入参。
       log: (event, data) => mlog.warn('relay.failover', event, data),

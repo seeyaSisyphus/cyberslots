@@ -3,9 +3,12 @@
  *
  * 中继故障自动切换（PTC + D）定向回归 —— 方案 §7.2 T2 全量用例。
  *
+ * 守 契约 472：探测胜者只挂起，当前腿确认失败后才自动换腿（健康/在途连接绝不抢跑），
+ * 换腿时给 5s 浮动提示；自动尝试不落库，ready 后才提交偏好。
+ *
  * 两组断言，各自证明不同的东西：
- *  1. **RelayFailover 状态机**（fake deps）：head start / 探测胜者 / 8s 墙钟 / 3.5s
- *     grace / 退避轮 / 隐藏页 / 回前台补卡 / 计时器幂等。deps 全部可观察，所以每条
+ *  1. **RelayFailover 状态机**（fake deps）：head start / 探测胜者挂起与兑现 / 8s 墙钟 /
+ *     3.5s grace / 退避轮 / 隐藏页 / 回前台补卡 / 计时器幂等。deps 全部可观察，所以每条
  *     断言都能被「改坏实现」打红（契约 203）。
  *  2. **store 接线**（mock RpcClient + 可注入探测）：bootstrap / switchRelay 端点所有权
  *     / 同址 no-op / 非法 URL / onRevoked / 配对态静默 / auth 窗口刷新守卫。
@@ -68,6 +71,7 @@ import {
   type RelayFailoverPatch,
   type RelayFailoverSnapshot,
 } from './remoteStore';
+import { translate } from '../i18n';
 import type { ClientState, ReconnectCause, RelayProbeResult, RelayProbeStatus } from '../rpc/client';
 
 const VPS = 'wss://vps.example/ws';
@@ -123,6 +127,8 @@ function makeHarness(opts: HarnessOptions = {}) {
   /** 与 applied 同序：本次 applyAttempt 是否要求「强制重建」（同址忙态也不得早退）。 */
   const appliedForce: boolean[] = [];
   const committed: string[] = [];
+  /** 自动换腿的 5s 提示被触发的时刻（每条 = 一次真实换腿）。 */
+  const announcements: number[] = [];
   const logs: Array<{ event: string; data: Record<string, unknown> }> = [];
   const probes: PendingProbe[] = [];
   const visibility: Array<(visible: boolean) => void> = [];
@@ -146,6 +152,7 @@ function makeHarness(opts: HarnessOptions = {}) {
     },
     publish: (patch) => patches.push(patch),
     commitRelay: (url) => committed.push(url),
+    announceAutoSwitch: () => announcements.push(clock),
     now: () => clock,
     log: (event, data) => logs.push({ event, data }),
   };
@@ -158,6 +165,7 @@ function makeHarness(opts: HarnessOptions = {}) {
     applied,
     appliedForce,
     committed,
+    announcements,
     logs,
     probes,
     visibility,
@@ -200,8 +208,8 @@ describe('RelayFailover 状态机（T2 fake deps）', () => {
     h1.failover.dispose();
   });
 
-  it('T2-2 探测胜者切腿：applyAttempt(LAN, relay-rotate)；ready 前不落库（T2-12）', async () => {
-    // 改坏：探测胜者前先 set({relayUrl}) → committed/state.relayUrl 断言红（M5）。
+  it('T2-2 单次 reconnecting 不算确认失败：当前腿 12s 恢复预算到点才兑现挂起胜者', async () => {
+    // 改坏：onLost 直接置 legFailed → reconnecting 后 applied 断言立刻红（21:58 真机误切）。
     const h1 = makeHarness({ candidates: [VPS, LAN, LAN2] });
     h1.failover.start('cold');
     await h1.tick(400);
@@ -210,15 +218,93 @@ describe('RelayFailover 状态机（T2 fake deps）', () => {
     h1.probes[1]!.resolve(probeResult(LAN2, 'reachable', 20));
     await h1.tick(0);
 
-    expect(h1.applied.at(-1)).toEqual({ url: LAN2, cause: 'relay-rotate' });
+    expect(h1.applied, '在途连接绝不被探测抢跑').toEqual([{ url: VPS, cause: null }]);
+    expect(h1.announcements, '未换腿不弹提示').toHaveLength(0);
     expect(h1.probes[0]!.signal.aborted, '胜者产生即取消其它探测').toBe(true);
     expect(h1.committed, 'ready 前绝不提交持久化偏好').toEqual([]);
     expect(h1.state.relayUrl, '自动尝试只改 client 目标').toBe(VPS);
+
+    // 一次 WebSocket 瞬断 ≠ 当前线路持续不可用；先保留当前腿恢复预算。
+    h1.emit('reconnecting');
+    await h1.tick(0);
+    expect(h1.applied, '单次 reconnecting 不得立即换腿').toEqual([{ url: VPS, cause: null }]);
+    expect(h1.announcements).toHaveLength(0);
+    await h1.tick(11_999);
+    expect(h1.applied, '恢复预算未到仍不换腿').toEqual([{ url: VPS, cause: null }]);
+    await h1.tick(1);
+    expect(h1.applied.at(-1)).toEqual({ url: LAN2, cause: 'relay-rotate' });
+    expect(h1.announcements, '确认持续失败并换腿时弹 5s 提示').toHaveLength(1);
+    expect(h1.committed).toEqual([]);
 
     // 迟到结果（旧世代）不得覆盖胜者。
     h1.probes[0]!.resolve(probeResult(LAN, 'reachable', 30));
     await h1.tick(0);
     expect(h1.applied.filter((a) => a.cause === 'relay-rotate')).toHaveLength(1);
+    h1.failover.dispose();
+  });
+
+  it('T2-2b 挂起期间当前腿瞬断后 ready：胜者作废、零换腿零提示', async () => {
+    // 改坏：onLost 立即兑现 pendingWinner → ready 前 applied/announcements 断言红。
+    const h1 = makeHarness({ candidates: [VPS, LAN] });
+    h1.failover.start('cold');
+    await h1.tick(400);
+    h1.probes[0]!.resolve(probeResult(LAN, 'reachable', 10));
+    await h1.tick(0);
+    expect(h1.applied).toHaveLength(1);
+
+    h1.emit('reconnecting');
+    await h1.tick(1_000);
+    expect(h1.applied, 'Wi-Fi 仍在、WebSocket 瞬断也不立即切 VPS').toHaveLength(1);
+    expect(h1.announcements).toHaveLength(0);
+    h1.emit('ready');
+    await h1.tick(0);
+    expect(h1.applied, '当前腿自愈就不换').toHaveLength(1);
+    expect(h1.announcements).toHaveLength(0);
+    expect(h1.committed).toEqual([VPS]);
+    h1.failover.dispose();
+  });
+
+  it('T2-2c 当前腿黑洞（无 lost 事件）：12s 预算到点才兑现挂起的胜者', async () => {
+    // 改坏：探测胜者绕过 attempt deadline → 11.999s 断言红（在途连接被抢跑）。
+    const h1 = makeHarness({ candidates: [VPS, LAN] });
+    h1.failover.start('cold');
+    await h1.tick(400);
+    h1.probes[0]!.resolve(probeResult(LAN, 'reachable', 10));
+    await h1.tick(0);
+    expect(h1.applied, '当前腿仍在连接：胜者挂起').toHaveLength(1);
+    expect(h1.announcements).toHaveLength(0);
+
+    await h1.tick(11_999);
+    expect(h1.applied, '12s 预算未到不换腿').toHaveLength(1);
+    await h1.tick(1);
+    expect(h1.applied.at(-1), '预算到点才兑现').toEqual({ url: LAN, cause: 'relay-rotate' });
+    expect(h1.announcements).toHaveLength(1);
+    h1.failover.dispose();
+  });
+
+  it('T2-2d 换到备用后，新当前腿单次瞬断也重新获得 12s 恢复预算', async () => {
+    // 改坏：switchTo 不重置 legFailed → 备用的一次瞬断会立即再切走（本用例红）。
+    const h1 = makeHarness({ candidates: [VPS, LAN] });
+    h1.failover.start('cold');
+    await h1.tick(400);
+    h1.probes[0]!.resolve(probeResult(LAN, 'reachable', 10));
+    await h1.tick(12_000);
+    expect(h1.applied.at(-1)).toEqual({ url: LAN, cause: 'relay-rotate' });
+
+    h1.emit('reconnecting');
+    await h1.tick(0);
+    const probe = h1.probes.at(-1)!;
+    expect(probe.url).toBe(VPS);
+    probe.resolve(probeResult(VPS, 'reachable', 12));
+    await h1.tick(0);
+    expect(h1.applied.filter((a) => a.cause === 'relay-rotate'), '新腿不能被旧失败状态立刻切走').toHaveLength(1);
+    expect(h1.announcements).toHaveLength(1);
+
+    await h1.tick(11_999);
+    expect(h1.applied.filter((a) => a.cause === 'relay-rotate')).toHaveLength(1);
+    await h1.tick(1);
+    expect(h1.applied.at(-1)).toEqual({ url: VPS, cause: 'relay-rotate' });
+    expect(h1.announcements).toHaveLength(2);
     h1.failover.dispose();
   });
 
@@ -286,6 +372,10 @@ describe('RelayFailover 状态机（T2 fake deps）', () => {
     await h1.tick(1);
     expect(h1.applied[0]).toEqual({ url: VPS, cause: 'relay-rotate' });
     expect(h1.probes.map((p) => p.url)).toEqual([LAN]);
+    h1.probes[0]!.resolve(probeResult(LAN, 'reachable', 8));
+    await h1.tick(0);
+    expect(h1.applied.at(-1), '3.5s 自愈宽限耗尽后才允许换腿').toEqual({ url: LAN, cause: 'relay-rotate' });
+    expect(h1.announcements).toHaveLength(1);
     h1.failover.dispose();
   });
 
@@ -334,8 +424,8 @@ describe('RelayFailover 状态机（T2 fake deps）', () => {
     h1.failover.dispose();
   });
 
-  it('T2-9 手动切换：1.5s head start、无 60s 否决、失败仍自动换；已断线时立即探测', async () => {
-    // 改坏：加 MANUAL_OVERRIDE_MS=60s → 探测胜者后不 applyAttempt（用例红）。
+  it('T2-9 手动切换：1.5s head start；手动腿连不上才自动换；已断线时立即探测', async () => {
+    // 改坏：手动腿仍在连接就兑现胜者 → applied/announcements 断言红。
     const h1 = makeHarness({ connState: 'connecting', candidates: [VPS, LAN] });
     h1.failover.onManualSwitch(LAN);
     expect(h1.lastPatch()?.connRecovery).toBe('waiting');
@@ -348,15 +438,31 @@ describe('RelayFailover 状态机（T2 fake deps）', () => {
 
     h1.probes[0]!.resolve(probeResult(VPS, 'reachable', 5));
     await h1.tick(0);
-    expect(h1.applied.at(-1), '手动选错也能自动换（无时间否决）').toEqual({
+    expect(h1.applied, '手动腿仍在连接：胜者只挂起').toHaveLength(0);
+    expect(h1.announcements).toHaveLength(0);
+
+    h1.emit('reconnecting');
+    await h1.tick(0);
+    expect(h1.applied, '手动腿单次瞬断也不立即换').toHaveLength(0);
+    await h1.tick(12_000);
+    expect(h1.applied.at(-1), '手动腿持续恢复失败后才自动换').toEqual({
       url: VPS,
       cause: 'relay-rotate',
     });
+    expect(h1.announcements).toHaveLength(1);
     h1.failover.dispose();
 
     const h2 = makeHarness({ connState: 'reconnecting', candidates: [VPS, LAN] });
     h2.failover.onManualSwitch(LAN);
     expect(h2.probes.map((p) => p.url), '已断线的手动腿不再等 1.5s').toEqual([VPS]);
+    h2.probes[0]!.resolve(probeResult(VPS, 'reachable', 5));
+    await h2.tick(0);
+    expect(h2.applied, '已断线也不抢跑：先等当前尝试失败').toHaveLength(0);
+    h2.emit('reconnecting');
+    await h2.tick(0);
+    expect(h2.applied, '重复 lost 事件仍不兑现').toHaveLength(0);
+    await h2.tick(12_000);
+    expect(h2.applied.at(-1)).toEqual({ url: VPS, cause: 'relay-rotate' });
     h2.failover.dispose();
   });
 
@@ -430,6 +536,12 @@ describe('RelayFailover 状态机（T2 fake deps）', () => {
     await h1.tick(400);
     h1.probes[0]!.resolve(probeResult(LAN, 'reachable', 5));
     await h1.tick(0);
+    expect(h1.applied, '当前腿未失败：胜者只挂起').toHaveLength(1);
+
+    h1.emit('reconnecting');
+    await h1.tick(0);
+    expect(h1.applied, '单次瞬断仍保留当前腿').toHaveLength(1);
+    await h1.tick(12_000);
     expect(h1.applied.at(-1)).toEqual({ url: LAN, cause: 'relay-rotate' });
     expect(h1.appliedForce.at(-1), '探测胜者换址不强制（地址已不同）').toBe(false);
 
@@ -485,8 +597,11 @@ describe('RelayFailover 状态机（T2 fake deps）', () => {
     h1.failover.start('cold');
     await h1.tick(400);
     h1.probes[1]!.resolve(probeResult(LAN2, 'reachable', 9));
-    await h1.tick(0); // probe-win
-    await h1.tick(12_000); // attempt-timeout
+    await h1.tick(0); // 胜者挂起
+    h1.emit('reconnecting');
+    await h1.tick(0); // 单次瞬断仍不换腿
+    await h1.tick(12_000); // 恢复预算耗尽 → probe-win
+    await h1.tick(12_000); // 新腿 attempt-timeout
     h1.failover.retryNow();
     h1.failover.onManualSwitch(VPS);
     h1.failover.stop();
@@ -560,6 +675,7 @@ function resetStore(): void {
     connFailureAttempts: 0,
     sessionsLoaded: false,
     sessions: [],
+    toast: null,
   });
 }
 
@@ -603,17 +719,40 @@ describe('remoteStore 中继故障接线（T2 store）', () => {
     location.hash = '';
   });
 
-  it('T2-3 探测胜者 → ready 后才提交 relayUrl/候选，partialize 仍 10 键（T2-12 同测）', async () => {
-    // 改坏：applyRelayAttempt 先 set({relayUrl}) → ready 前断言红（M5）。
+  it('T2-3 单次瞬断不换腿，持续恢复失败才换腿并弹 5s 提示；ready 后才提交偏好，persist 仍 10 键', async () => {
+    // 改坏：onLost 立即 applyRelayAttempt → 瞬断后的 forceReconnect 计数断言红。
     expect(useRemoteStore.getState().connRecovery, 'bootstrap 进入等待态').toBe('waiting');
     expect(useRemoteStore.getState().relayUrl).toBe(VPS);
 
     h.probeImpl = (url) => Promise.resolve({ url, status: 'reachable', ms: 12 });
     await vi.advanceTimersByTimeAsync(400);
     expect(h.probeCalls, '只探非活跃候选').toEqual([LAN]);
+    expect(mc.configure, '当前腿未失败前绝不切到胜者').not.toHaveBeenLastCalledWith(
+      LAN,
+      'host-1',
+      'tok-1',
+      'dev-1',
+    );
+
+    // 真机误切形态：备用可达已挂起，当前 LAN 仅出现一次 reconnecting。
+    const reconnectsBefore = mc.forceReconnect.mock.calls.length;
+    mc.state = 'reconnecting';
+    emitClientState('reconnecting');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mc.forceReconnect, '单次瞬断不得立刻切到 VPS').toHaveBeenCalledTimes(reconnectsBefore);
+    expect(useRemoteStore.getState().toast).toBeNull();
+
+    await vi.advanceTimersByTimeAsync(12_000);
     expect(mc.configure).toHaveBeenLastCalledWith(LAN, 'host-1', 'tok-1', 'dev-1');
     expect(mc.forceReconnect).toHaveBeenLastCalledWith('relay-rotate');
     expect(useRemoteStore.getState().relayUrl, '自动换腿 ready 前不落库').toBe(VPS);
+
+    const toast = useRemoteStore.getState().toast;
+    expect(toast?.message, '自动换腿必须给 5s 浮动提示').toBe(translate('relayAutoSwitching'));
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(useRemoteStore.getState().toast, '5s 内保持').not.toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(useRemoteStore.getState().toast, '5s 到点清空').toBeNull();
 
     mc.state = 'ready';
     emitClientState('ready');
