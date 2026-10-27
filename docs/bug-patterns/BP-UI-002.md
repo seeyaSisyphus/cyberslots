@@ -22,4 +22,4 @@
   ```
 - **回归锚点/守卫**：`mobile/src/services/attachments.test.ts` 断言 accept 不含任何以 `.` 开头的 token、不含 `image/` `video/` `mp2t`；`AttachmentDraftRow.test.tsx` 同断言。破坏性自检：改回扩展名派生 → 1 例立即转红。
 - **已知代价**：`.ts` 源码在 Android 上被系统标成视频，文档选择器里可能置灰（平台映射问题，不能靠写回 `video/mp2t` 解决）。
-- **相关模式**：契约 466（`docs/agents/mobile.md`）。
+- **相关模式**：契约 468（`docs/agents/mobile.md`）。

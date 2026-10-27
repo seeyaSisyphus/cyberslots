@@ -96,7 +96,7 @@ function readVirtualKeyboardHeight(vk: VirtualKeyboardLike): number {
    - 运行 `npx vitest run`：移动端全量 116 个测试文件、507 项单元测试 100% 绿灯通过；
    - 运行 `npx tsc --noEmit -p tsconfig.json`：TypeScript 类型检查 0 错误。
 3. **全端全量构建与部署对账**：
-   - 运行 `npm run deploy:all`，完成本地局域网免重启热生效与香港云端 VPS 原子部署；
+   - 运行 `npm run deploy:all`，完成本地局域网免重启热生效与云端 VPS 原子部署；
    - 生产线上 bundle 核验通过，确认线上 CSS 包含 `data-kb-takeover` 规则，线上 JS 包含 `overlaysContent`、`geometrychange` 与 `env(keyboard-inset-height)` 探针。
 4. **真机体验测试**：
    - 在开启 `chrome://flags/#web-app-short-edges-cutout-mode` 的 Android 沉浸式独立 PWA 窗口中实测，点按输入框时键盘与输入条紧密咬合、逐帧贴合上滑，输入框始终清晰暴露在键盘顶端；收起键盘时同步贴底，彻底消除迟滞与卡顿。

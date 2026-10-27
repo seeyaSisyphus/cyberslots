@@ -34,7 +34,7 @@ info reconnect scheduled     {"leg":"r0","attempt":57,"delayMs":32169}
 ① 代理软件开 fake-ip DNS（enhanced-mode: fake-ip）
       ↓  中继域名 <RELAY_IP>.sslip.io 在客户端就被换成 198.18.x.x 假地址
 ② 连接经 TUN 交给代理内核，内核要替这条 DIRECT 出站解析真实 IP
-      ↓  中继是 GCP 的**美国** IP，命中 fallback-filter.geoip-code: CN 的反面
+      ↓  中继是 GCP 的**非 CN** IP，命中 fallback-filter.geoip-code: CN 的反面
 ③ 内核必须等 fallback DoH（dns.google / cloudflare-dns.com）返回才敢用结果
       ↓  实测这两个 fallback 经该链路**单次要 5.3 秒**
       撞死 relayLeg.ts 的 10 秒握手超时 → 「TLS 建立前 socket 就断了」

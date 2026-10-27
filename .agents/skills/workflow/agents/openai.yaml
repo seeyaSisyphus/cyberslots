@@ -1,0 +1,6 @@
+interface:
+  display_name: "Adversarial Workflow"
+  short_description: "手动触发的重要任务多路对抗评审与实施审核工作流"
+  default_prompt: "请按 workflow 技能执行前置探针取证、多路独立方案评审与对抗定稿、受控实施及多角度红队代码审核。"
+policy:
+  allow_implicit_invocation: false

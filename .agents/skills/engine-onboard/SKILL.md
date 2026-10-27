@@ -38,10 +38,12 @@ description: 仅斜线命令触发（禁止 AI 自动触发）。把一个新引
     `subagentTranscript` / **`turnUsage` / `backgroundLedger` / `subagentStream` / `cliVersionProbe`** 等共享件
     已覆盖的能力，**适配器里不许再写第二遍**；也不要新增手写引擎数组
     （用 `Record<EngineId, …>` 或 `satisfies` 让编译器兜住）。
-    **门禁会拦**：`test/engineParity.guard.ts` 的 `DENY_RULES` 已覆盖 **11** 条
+    **门禁会拦**：`test/engineParity.guard.ts` 的 `DENY_RULES` 已覆盖 **17** 条
     （虚拟路径正则 / `chars÷1.7` 估算 / `cached > input` 嗅探 / 本地用量算术 /
     裸计数账本 / 本地 `emitBackgroundStatus` / 转录下标记账 / 本地转录节流器 /
-    **手写版本探测状态机** / **转录上限同值重声明**）。
+    **手写版本探测状态机** / **转录上限同值重声明** / **显示层窗口/阈值数字重写** /
+    **本地 `buildToolCard` / `shellCommandTitle` / `TurnWatchdog` / `captureTaskPrompt` /
+    `answeredLabel` / `toolResultBody` 定义**）。
     新引擎**不许**把这些形态带回来 —— 命中即门禁红。
 12. **禁假绿**：不许为让门禁过而把矩阵格子改 `waived`、写弱理由、或把锚点堆在文件头充数。
     **「绿」的三种假象（都实测过，看到就先怀疑）**：
@@ -195,4 +197,4 @@ P3 结束即「好用」；P4/P5 是「对齐」；P6 是「不返工」。
 | `src/shared/subagentTranscript.ts` | 子代理转录文本口径：`truncateMiddle`（头+…+尾）、正文 8KB 上限、**工具入参与输出上限（2000 / 4000）**、任务书捕获与 `TASK_PROMPT_MAX` | 适配器 / 远端投影 / SessionManager |
 | `src/main/engine/turnRetry.ts` | 回合错误分类与可重试判定（**声明位 `error.code` / `error.transient` 优先于文本嗅探**） | SessionManager 唯一入口 |
 
-配套强制：`test/engineParity.guard.ts` 的 `DENY_RULES`（**11** 条，见红线 11）+ `test/engineParity.test.ts` 的自检（注入合成样本断言 11 条规则真会拦、正例零误报）+ `scripts/check-reuse.mjs` 的 R1（跨端/基础设施唯一真源）与 R3（移动端投影 parity）+ `test/skillDocCounts.test.ts`（**本册与 references 的活计数对账**：门禁条数 / 红线数 / 元坑数 / 矩阵面数 / 转录上限 —— 改规则或加面时它会替你发现文档里的旧数字；**只对账「数字与清单长度」**，删条目/改结论不在其覆盖内）。
+配套强制：`test/engineParity.guard.ts` 的 `DENY_RULES`（**17** 条，见红线 11）+ `test/engineParity.test.ts` 的自检（注入合成样本断言 17 条规则真会拦、正例零误报）+ `scripts/check-reuse.mjs` 的 R1（跨端/基础设施唯一真源）与 R3（移动端投影 parity）+ `test/skillDocCounts.test.ts`（**本册与 references 的活计数对账**：门禁条数 / 红线数 / 元坑数 / 矩阵面数 / 转录上限 —— 改规则或加面时它会替你发现文档里的旧数字；**只对账「数字与清单长度」**，删条目/改结论不在其覆盖内）。
