@@ -35,6 +35,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
 import SessionPage from './SessionPage';
 import { useRemoteStore, client } from '../store/remoteStore';
 import { translate, useI18nStore } from '../i18n';
+import { normalizePermissionMode } from '@shared/permissionModes';
 
 const callMock = vi.spyOn(client, 'call');
 const SID = 's-more-anchor';
@@ -275,6 +276,9 @@ describe('SessionPage ＋ 菜单锚点冻结（弹出后横向抖动回归）', 
   });
 
   it('Pi：无原生能力的入口整体隐藏，权限只提供 default', async () => {
+    // 旧盘/全局默认 auto 经真实归一（@shared/permissionModes，主进程投影同源）
+    // → 手机端拿到的 current/available 只能是 default。
+    const fallbackMode = normalizePermissionMode('pi', 'auto');
     seedSession(SID, {
       engine: 'pi',
       modelId: 'anthropic/claude-sonnet',
@@ -284,7 +288,7 @@ describe('SessionPage ＋ 菜单锚点冻结（弹出后横向抖动回归）', 
           available: ['anthropic/claude-sonnet'],
           labels: { 'anthropic/claude-sonnet': 'Claude Sonnet' },
         },
-        modes: { current: 'default', available: ['default'], planMode: false },
+        modes: { current: fallbackMode, available: [fallbackMode], planMode: false },
         thinking: { current: 'high', available: ['off', 'low', 'medium', 'high', 'max'] },
         capabilities: {
           goal: false,
