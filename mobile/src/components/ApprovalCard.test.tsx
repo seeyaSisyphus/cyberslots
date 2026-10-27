@@ -481,3 +481,100 @@ describe('ApprovalCard 计划评审批注重审', () => {
   });
 
 });
+
+/**
+ * Pi 扩展 UI 的原生形态（`input.placeholder` / `editor.prefill`）——与桌面
+ * PermissionSheet.QuestionCard 同口径：prefill 作自由输入行初始值、placeholder
+ * 作占位提示；旧卡缺字段回落默认（行为与改动前一致）。
+ */
+describe('ApprovalCard 扩展 UI 提问卡（Pi placeholder / prefill）', () => {
+  const baseCard = (extra: Partial<PendingApproval>): PendingApproval => ({
+    sessionId: 'ses-pi',
+    requestId: 'req-pi',
+    isQuestion: true,
+    dangerous: false,
+    title: '扩展请求',
+    createdAt: 1000,
+    // Pi 的 input/editor 没有预设选项（作答只走自由文本）。
+    options: [],
+    ...extra,
+  });
+
+  const render = async (card: PendingApproval, onClose?: () => void): Promise<{ host: HTMLDivElement; root: ReturnType<typeof createRoot> }> => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<ApprovalCard card={card} onDone={() => undefined} onClose={onClose} showSession={false} />);
+    });
+    return { host, root };
+  };
+
+  it('★ editor 预填正文成为输入框初始值，可直接提交（原样作为自由文本回答）', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const { host, root } = await render(baseCard({ prefill: 'Draft answer' }));
+
+    const input = host.querySelector('input') as HTMLInputElement;
+    expect(input.value).toBe('Draft answer');
+
+    // 预填非空 → 发送按钮直接可用（与桌面 note 预填后出 Send 同形）。
+    const sendBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('发送') || b.textContent?.includes('Send'),
+    );
+    expect(sendBtn).toBeDefined();
+    await act(async () => {
+      sendBtn?.click();
+      await delay(10);
+    });
+
+    expect(callSpy).toHaveBeenCalledWith('approval.respond', {
+      sessionId: 'ses-pi',
+      requestId: 'req-pi',
+      optionId: null,
+      note: 'Draft answer',
+    });
+
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+
+  it('input 占位提示取引擎原生 placeholder；旧卡缺字段回落默认文案', async () => {
+    const withPlaceholder = await render(baseCard({ placeholder: 'type your name' }));
+    const input = withPlaceholder.host.querySelector('input') as HTMLInputElement;
+    expect(input.placeholder).toBe('type your name');
+    withPlaceholder.root.unmount();
+    withPlaceholder.host.remove();
+
+    const legacy = await render(baseCard({}));
+    const legacyInput = legacy.host.querySelector('input') as HTMLInputElement;
+    expect(['或输入自定义回答…', 'Or type custom reply…']).toContain(legacyInput.placeholder);
+    // 旧卡无 prefill → 初始值为空（行为与改动前一致）。
+    expect(legacyInput.value).toBe('');
+    legacy.root.unmount();
+    legacy.host.remove();
+  });
+
+  it('取消 ≠ 作答：✕ 只走 onClose，绝不把 prefill 当回答提交', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const onClose = vi.fn();
+    const { host, root } = await render(baseCard({ prefill: 'Draft answer' }), onClose);
+
+    const closeBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => (b.getAttribute('aria-label') ?? '').includes('取消该提问') || (b.getAttribute('aria-label') ?? '').includes('cancels this question'),
+    );
+    expect(closeBtn).toBeDefined();
+    await act(async () => {
+      closeBtn?.click();
+      await delay(10);
+    });
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    // 组件自身不发应答：prefill 不得经取消通道漏成「已回答」。
+    expect(callSpy).not.toHaveBeenCalledWith('approval.respond', expect.objectContaining({ note: 'Draft answer' }));
+
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+});

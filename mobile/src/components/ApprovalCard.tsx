@@ -52,7 +52,11 @@ export function ApprovalCard({
   const t = useT();
   const [busy, setBusy] = useState(false);
   const [checked, setChecked] = useState<string[]>([]);
-  const [note, setNote] = useState('');
+  // 引擎扩展 UI 的原生形态：`editor` 的 prefill 作为初始值、`input` 的 placeholder
+  // 作为占位提示（Pi `extension_ui_request`）；缺省 = 空 / 客户端默认文案。
+  // 与桌面 PermissionSheet.QuestionCard 同口径（旧卡缺字段 → 行为不变）。
+  // 卡片由调用方以 requestId 作 key 挂载，切卡即重建，不会把上一张的 prefill 带过来。
+  const [note, setNote] = useState(() => card.prefill ?? '');
   // 复制反馈统一走 useCopyFeedback（成功/失败都有触觉反馈、定时器随卸载清理）。
   const { isCopied, copy } = useCopyFeedback();
   const [answered, setAnswered] = useState<string | null>(null);
@@ -655,7 +659,7 @@ export function ApprovalCard({
                   void respond(null, note.trim());
                 }
               }}
-              placeholder={isZh ? '或输入自定义回答…' : 'Or type custom reply…'}
+              placeholder={card.placeholder ?? (isZh ? '或输入自定义回答…' : 'Or type custom reply…')}
               className="min-w-0 flex-1 rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink outline-none shadow-sm placeholder:text-ink-faint focus:border-accent"
             />
             {note.trim() ? (
