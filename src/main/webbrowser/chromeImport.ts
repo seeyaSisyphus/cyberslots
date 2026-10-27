@@ -15,7 +15,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile } from '@shared/webBrowser';
-import { browserProfileRoots } from '../browser/chromePaths';
+import { browserProfileRoots } from '../util/chromeProfiles';
 import { log } from '../log/logger';
 import { importChromeBookmarks, listBookmarks } from './bookmarks';
 import { listChromeHistory, mergeChromeHistory } from './chromeHistoryStore';

@@ -77,7 +77,13 @@ async function fire(trigger: ReturnType<typeof createDiagnosisTrigger>): Promise
 }
 
 describe('createDiagnosisTrigger', () => {
+  // 采集链本身是 **Windows 专属**（PowerShell 进程枚举，非 win32 直接 return null）。
+  // 被测的是节流/单飞/失败退位这些与平台无关的语义，故在任意宿主上按 Windows 语义跑；
+  // 不钉平台的话，这组用例在 Linux/macOS 上拿到的是 null 触发器（断言全红且毫无信息）。
+  const realPlatform = process.platform;
+
   beforeEach(() => {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
     vi.useFakeTimers();
     execFile.mockReset();
     logWarn.mockReset();
@@ -85,6 +91,7 @@ describe('createDiagnosisTrigger', () => {
   });
 
   afterEach(() => {
+    Object.defineProperty(process, 'platform', { value: realPlatform, configurable: true });
     vi.useRealTimers();
   });
 

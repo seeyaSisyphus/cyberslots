@@ -16,6 +16,11 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 const userDataRoot = mkdtempSync(join(tmpdir(), 'cyberslots-merge-test-'));
 
+/** 分隔符归一：git porcelain 输出正斜杠、宿主 `join` 在 Windows 用反斜杠 ——
+ *  比较路径前统一成正斜杠，断言不再绑定宿主平台（此前写死把 `/` 换成 `\`，
+ *  POSIX 上必然把 `/tmp/…` 变成 `\tmp\…`）。 */
+const toPosix = (p: string): string => p.split('\\').join('/');
+
 vi.mock('electron', () => ({
   app: { getPath: () => userDataRoot },
 }));
@@ -107,7 +112,7 @@ describe('合流：基线未动（纯 ff 路径）', () => {
     expect(row.commitsAhead).toBe(1);
     expect(row.baseMoved).toBe(false);
     expect(row.conflictFiles).toEqual([]); // 基线未动 = 无冲突可能
-    expect(row.baseCheckedOutAt?.replace(/\//g, '\\')).toBe(repo); // main 检出在源仓（porcelain 输出正斜杠）
+    expect(toPosix(row.baseCheckedOutAt ?? '')).toBe(toPosix(repo)); // main 检出在源仓（porcelain 输出正斜杠）
     expect(row.mergeInProgress).toBe(false);
 
     const applied = await worktreeService.mergeApply(wt);
@@ -478,7 +483,7 @@ describe('fork 降级：父任务分支已被删除（契约 369）', () => {
     expect(readFileSync(join(feb.path, 'a.txt'), 'utf8')).toBe('hello');
     // 恰好一条降级警告且点名 B 仓（repoRoot 取自 git porcelain 输出 = 正斜杠口径）
     expect(fk.warnings).toHaveLength(1);
-    expect(fk.warnings[0]!.replace(/\//g, '\\')).toContain(repoB);
+    expect(toPosix(fk.warnings[0]!)).toContain(toPosix(repoB));
     // pathMap 两仓齐备
     expect(fk.pathMap).toHaveLength(2);
     await worktreeService.cleanup(fk.worktree);

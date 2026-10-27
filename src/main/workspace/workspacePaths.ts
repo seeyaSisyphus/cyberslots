@@ -8,18 +8,19 @@
  */
 
 import { existsSync, realpathSync } from 'node:fs';
-import { isAbsolute, normalize, resolve, sep } from 'node:path';
+import { isAbsolute, normalize, resolve } from 'node:path';
 
 import type { WorkspaceInfo } from '@shared/types';
 import { workspaceDisplayName } from '@shared/workspaceName';
 
 import { L } from '../i18n';
+import { pathKeyOf } from '../util/pathFlavor';
 
-/** 跨平台路径比较键：resolve + 正斜杠 + 去尾 slash；Windows 不区分大小写。 */
+/** 跨平台路径比较键：resolve + 正斜杠 + 去尾 slash；Windows 语义不区分大小写。
+ *  语义按**路径形态**选（见 util/pathFlavor）：`D:\…` 在 Linux 宿主上也按 win32
+ *  折叠大小写 —— 同一目录的两种写法不该因为跑在哪个平台而判成两个工作区。 */
 export function workspacePathKey(p: string): string {
-  let s = resolve(p).split(sep).join('/');
-  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
-  return process.platform === 'win32' ? s.toLowerCase() : s;
+  return pathKeyOf(p);
 }
 
 /** 两个绝对路径是否指向同一目录（符号链接需先经 canonicalWorkspaceRoot）。 */

@@ -14,10 +14,19 @@
 import type { CronTask, QueuedMessage, SessionMeta, UnifiedMessage } from '@shared/types';
 import type { RaceGroup } from '@shared/race';
 
-/** 路径比较键：分隔符统一；Windows 大小写不敏感（与 changeTracker.dirKey 同规则）。 */
+import { isWindowsPath } from '../util/pathFlavor';
+
+/** 该路径是否按 Windows 语义比较（宿主 Windows，或路径本身是 Windows 形态）。
+ *  后者让 `D:\…` 这类**持久化数据里嵌的跨平台路径**在 Linux 宿主上也能正确改写
+ *  （迁移可能在另一平台执行；语义只看字符串，不看宿主）。 */
+function winLike(p: string): boolean {
+  return process.platform === 'win32' || isWindowsPath(p);
+}
+
+/** 路径比较键：分隔符统一；Windows 语义下大小写不敏感（与 changeTracker.dirKey 同规则）。 */
 function pathKey(p: string): string {
   const key = p.split('/').join('\\');
-  return process.platform === 'win32' ? key.toLowerCase() : key;
+  return winLike(p) ? key.toLowerCase() : key;
 }
 
 /** 前缀命中时替换目录段，保留余下部分原分隔符形态；非命中原样返回。 */
@@ -47,7 +56,7 @@ function findPrefixEnd(p: string, oldRoot: string): number {
       a === b ||
       (a === '\\' && b === '/') ||
       (a === '/' && b === '\\') ||
-      (process.platform === 'win32' && a.toLowerCase() === b.toLowerCase());
+      (winLike(p) && a.toLowerCase() === b.toLowerCase());
     if (!same) break;
     i += 1;
     j += 1;
