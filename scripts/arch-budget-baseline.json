@@ -41,9 +41,9 @@
       "bytes": 78224
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2248,
-      "statements": 5102,
-      "bytes": 682601
+      "branches": 2251,
+      "statements": 5113,
+      "bytes": 685059
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 842,
@@ -87,8 +87,8 @@
     },
     "src/main/remote/remoteService.ts": {
       "branches": 490,
-      "statements": 1040,
-      "bytes": 99256
+      "statements": 1042,
+      "bytes": 99766
     },
     "src/main/remote/rpcHandler.ts": {
       "branches": 1272,
@@ -133,7 +133,7 @@
     "src/shared/types.ts": {
       "branches": 8,
       "statements": 235,
-      "bytes": 221846
+      "bytes": 222131
     }
   },
   "history": [
@@ -2184,6 +2184,54 @@
         "bytes": 221846
       },
       "reason": "Pi 引擎注册（M4）在新 main 上的真实增长：rpcHandler 新增 Pi 目录/模型/会话投影分支（branches/statements 实为下降，bytes +1264），SessionManager / Composer / chatStore / shared/types 为 EngineId 穷举、Pi 注册接线与 snap.pi 防御所必需。非 Pi 条目一律保持 main 基线，不沿用旧快照的 foreign lower。"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2248,
+        "statements": 5102,
+        "bytes": 682601
+      },
+      "to": {
+        "branches": 2251,
+        "statements": 5113,
+        "bytes": 685059
+      },
+      "reason": "M9 受控 rebase 到 main：按 main 上的实测指标重算本任务 scoped 文件体量（丢弃 snapshot foreign 指标）"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "accept",
+      "from": {
+        "branches": 490,
+        "statements": 1040,
+        "bytes": 99256
+      },
+      "to": {
+        "branches": 490,
+        "statements": 1042,
+        "bytes": 99766
+      },
+      "reason": "M9 受控 rebase 到 main：按 main 上的实测指标重算本任务 scoped 文件体量（丢弃 snapshot foreign 指标）"
+    },
+    {
+      "date": "2026-10-26",
+      "path": "src/shared/types.ts",
+      "action": "accept",
+      "from": {
+        "branches": 8,
+        "statements": 235,
+        "bytes": 221846
+      },
+      "to": {
+        "branches": 8,
+        "statements": 235,
+        "bytes": 222131
+      },
+      "reason": "M9 受控 rebase 到 main：按 main 上的实测指标重算本任务 scoped 文件体量（丢弃 snapshot foreign 指标）"
     }
   ],
   "policyHistory": []
