@@ -15,7 +15,9 @@
  *   · 子代理卡 8 字段抽样 + `<task-result>` 匹配键 = id；task 工具卡工具名取自帧 `toolName`
  *     （**不是** `rawInput.name` 实例名 —— omp ACP 已知坑）；
  *   · 宿主工具桥回合制往返与未注册时的显式 isError；
- *   · 审批 select → `permission.request`（2 档 Approve/Deny）与应答回填。
+ *   · 审批 select → `permission.request`（2 档 Approve/Deny）与应答回填；
+ *   · `message_end` 里 `narration:true` 的思考块 → `thinking.promote`（倒序、带 messageId）；
+ *   · `prompt_result.error` 的 `retryable`/`code`/`httpStatus` 原样进错误事件。
  */
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -885,5 +887,119 @@ describe('OmpAdapter conformance fixture 来源锚点', () => {
     as.handleFrame({ type: 'thinking_level_changed' });
     expect(events.filter((e) => e.type === 'thinking.update').length).toBe(t.length);
     void adapter.dispose();
+  });
+});
+
+// ------------------------------------------------------- narration / 失败分类
+
+type Promote = Extract<EngineEvent, { type: 'thinking.promote' }>;
+type ErrEvent = Extract<EngineEvent, { type: 'error' }>;
+
+const promotes = (events: EngineEvent[]): Promote[] => events.filter((e): e is Promote => e.type === 'thinking.promote');
+const errorEvents = (events: EngineEvent[]): ErrEvent[] => events.filter((e): e is ErrEvent => e.type === 'error');
+
+/** 一条 `message_end`（`content` 由用例给定；usage 可省 —— `accountUsage` 有守卫）。 */
+const assistantEnd = (messageId: string, content: Json[]): Json => ({
+  type: 'message_end',
+  messageId,
+  message: { role: 'assistant', stopReason: 'toolUse', content },
+});
+
+describe('★ narration：引擎把「写给用户的正文」当思考块返回', () => {
+  it('message_end 里 narration:true 的思考块 → 下发 thinking.promote（带 messageId 供折叠层命中）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame({ type: 'agent_start' });
+    as.handleFrame(
+      assistantEnd('msg-1', [
+        { type: 'thinking', thinking: '先想想…' },
+        { type: 'thinking', thinking: '这是答复', narration: true },
+        { type: 'toolCall', id: 'c1', name: 'read', arguments: {} },
+      ]),
+    );
+    expect(promotes(events)).toEqual([
+      { type: 'thinking.promote', turnId: 1, text: '这是答复', messageId: 'msg-1' },
+    ]);
+    void adapter.dispose();
+  });
+
+  it('不带 narration 的思考块一律不动（推理保持折叠）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame({ type: 'agent_start' });
+    as.handleFrame(assistantEnd('msg-1', [{ type: 'thinking', thinking: '纯推理' }]));
+    expect(promotes(events)).toEqual([]);
+    void adapter.dispose();
+  });
+
+  it('相邻两个 narration 块按**倒序**下发（折叠层靠后缀依次切开，最终正文顺序不变）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame({ type: 'agent_start' });
+    as.handleFrame(
+      assistantEnd('msg-1', [
+        { type: 'thinking', thinking: '推理' },
+        { type: 'thinking', thinking: '第一段', narration: true },
+        { type: 'thinking', thinking: '第二段', narration: true },
+      ]),
+    );
+    expect(promotes(events).map((e) => e.text)).toEqual(['第二段', '第一段']);
+    void adapter.dispose();
+  });
+
+  it('空文本的 narration 块不下发（不产生空正文段）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame({ type: 'agent_start' });
+    as.handleFrame(assistantEnd('msg-1', [{ type: 'thinking', thinking: '', narration: true }]));
+    expect(promotes(events)).toEqual([]);
+    void adapter.dispose();
+  });
+});
+
+describe('★ prompt_result 结构化失败字段（retryable / code / httpStatus）', () => {
+  const failPrompt = async (error: Json): Promise<EngineEvent[]> => {
+    const { adapter, as, events, transport } = makeAdapter();
+    const p = adapter.prompt('x');
+    await flush();
+    const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
+    as.handleFrame({
+      type: 'prompt_result',
+      id: promptId,
+      agentInvoked: true,
+      status: 'error',
+      sessionSettled: true,
+      error,
+    });
+    await p;
+    void adapter.dispose();
+    return events;
+  };
+
+  it('retryable:false + code:cost_cap → 显式 transient:false（终态失败不得被当瞬时错误自动重试）', async () => {
+    const events = await failPrompt({
+      message: 'Cost cap reached: this session spent $1.00 of its $1.00 cap',
+      retryable: false,
+      code: 'cost_cap',
+    });
+    expect(errorEvents(events).at(-1)).toMatchObject({
+      source: 'provider',
+      code: 'cost_cap',
+      transient: false,
+      message: 'Cost cap reached: this session spent $1.00 of its $1.00 cap',
+    });
+  });
+
+  it('retryable:true + httpStatus → transient:true 且状态码进错误卡', async () => {
+    const events = await failPrompt({ message: 'upstream 529', retryable: true, httpStatus: 529 });
+    expect(errorEvents(events).at(-1)).toMatchObject({
+      source: 'provider',
+      transient: true,
+      status: 529,
+    });
+  });
+
+  it('旧引擎不带这些字段 → 形状不变（不写 transient 键，交回文本兜底）', async () => {
+    const events = await failPrompt({ message: 'boom' });
+    const err = errorEvents(events).at(-1);
+    expect(err?.message).toBe('boom');
+    expect(err?.code).toBe('omp-prompt-error');
+    expect(err !== undefined && 'transient' in err).toBe(false);
   });
 });

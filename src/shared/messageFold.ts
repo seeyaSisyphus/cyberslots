@@ -467,6 +467,45 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       return out;
     }
 
+    case 'thinking.promote': {
+      // 引擎把「写给用户的正文」当思考块返回（omp `ThinkingContent.narration`：
+      // Claude Opus 5.5 在工具调用之间写的答复，上游以 signed thinking 块下发）。
+      // 流式期宿主只能按 thinking 落地，`message_end` 才带该标志 —— 这里把已落地的
+      // 思考段改判为正文，否则答复会折进「思考」块，回合结束后从正文里消失。
+      //
+      // 命中判据刻意从紧：同回合 + 同 messageId + **文本后缀**。思考段可能是
+      // 「推理 + 正文」的拼接（相邻 thinking 块在流里没有边界），后缀命中即按边界
+      // 切开；命不中一律原样返回 —— 宁可少改，绝不把推理内容错当正文塞给用户。
+      if (!event.text) return messages;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i]!;
+        if (m.kind !== 'thinking' || m.turnId !== event.turnId) continue;
+        if (event.messageId !== undefined && m.messageId !== event.messageId) continue;
+        if (!m.text.endsWith(event.text)) return messages;
+        const head = m.text.slice(0, m.text.length - event.text.length);
+        const promoted: UnifiedMessage = {
+          kind: 'text',
+          id: uuid(),
+          turnId: m.turnId,
+          text: event.text,
+          streaming: m.streaming,
+          createdAt: m.createdAt,
+          ...(m.messageId !== undefined ? { messageId: m.messageId } : {}),
+        };
+        const next = messages.slice();
+        if (head) {
+          // 推理前缀留在思考段（该块已结束），正文单独成段插在其后。
+          next[i] = { ...m, text: head, streaming: false, durationMs: m.durationMs ?? now - m.createdAt };
+          next.splice(i + 1, 0, promoted);
+        } else {
+          // 整段就是正文：原位换 kind，保住 id（journal 走 put 原位替换）。
+          next[i] = { ...promoted, id: m.id };
+        }
+        return next;
+      }
+      return messages;
+    }
+
     case 'tool.upsert': {
       // 既有工具卡的就地刷新（状态/进度更新）不插入新块 —— 不得动尾部文本段的
       // streaming：kimi 在正文流式输出途中会对仍在跑的工具高频推 tool_call_update，

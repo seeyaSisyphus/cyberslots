@@ -2348,6 +2348,15 @@ export type EngineEvent =
   | { type: 'remote.move'; id: string; to: number; opId?: string }
   | { type: 'text.delta'; turnId: number; text: string; messageId?: string }
   | { type: 'thinking.delta'; turnId: number; text: string; durationMs?: number; messageId?: string }
+  /** 把已落地的思考段改判为**正文**（omp `ThinkingContent.narration`：模型在工具调用
+   *  之间写给用户的答复，上游以 signed thinking 块返回，语义是「当正文显示」）。
+   *
+   *  为什么必须单开一条事件：流式期宿主拿不到该标志（RPC delta 过滤剥掉
+   *  `assistantMessageEvent.partial`），只有 `message_end` 的完整 message 带；而此时
+   *  正文早已按 `thinking.delta` 落进消息列表。`text` = 该块全文，折叠层按「思考段
+   *  文本的**后缀**」命中并切分；命中不了就原样返回 —— 宁可不动，绝不把推理内容
+   *  错当正文塞给用户。 */
+  | { type: 'thinking.promote'; turnId: number; text: string; messageId?: string }
   | {
       type: 'tool.upsert';
       turnId: number;

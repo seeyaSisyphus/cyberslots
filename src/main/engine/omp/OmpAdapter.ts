@@ -1885,6 +1885,7 @@ export class OmpAdapter implements EngineAdapter {
     }
     if (message.role !== 'assistant') return;
     this.toolPlaceholders.end(this.turnId, message);
+    this.promoteNarration(this.turnId, str(frame.messageId), message);
     this.accountUsage(message);
     // 实时帧是 `errorId` 的唯一来源（prompt_result / get_messages 事后都不含）——
     // 从实时帧捕获位掩码判据（语言无关，红线 9）。
@@ -1896,6 +1897,37 @@ export class OmpAdapter implements EngineAdapter {
         code: errorId !== undefined ? `omp-errorId-${errorId}` : 'omp-message-error',
         status: num(message.errorStatus),
       };
+    }
+  }
+
+  /**
+   * 把「写给用户的正文」从思考段里改判出来（omp `ThinkingContent.narration`）。
+   *
+   * Claude Opus 5.5 在工具调用之间写给用户的答复，Anthropic 以 signed thinking 块
+   * 返回（签名头 kind=`narration`），wire 上带 `narration: true` 且注明「当正文显示」。
+   * **流式期宿主拿不到该标志**：`set_event_filter{messageUpdates:"delta"}` 会剥掉
+   * `assistantMessageEvent.partial`（omp `rpc-session-events.withoutPartial`），只有
+   * `message_end` 的完整 `message.content` 带 —— 故在这里按块下发改判事件；不改判
+   * 的话，答复会折进「思考」块，回合结束后从正文里消失。
+   *
+   * **倒序**遍历：相邻多个 narration 块在流里已拼进同一思考段，倒序让每个块各自
+   * 命中该段的后缀并依次切开，最终正文顺序仍与内容数组一致。
+   * 不带 `narration` 的思考块一律不动（推理保持折叠）。
+   */
+  private promoteNarration(turnId: number, messageId: string | undefined, message: Record<string, unknown>): void {
+    const content = message.content;
+    if (!Array.isArray(content)) return;
+    for (let i = content.length - 1; i >= 0; i--) {
+      const block = content[i];
+      if (!isRecord(block) || block.type !== 'thinking' || block.narration !== true) continue;
+      const text = str(block.thinking);
+      if (text === undefined) continue;
+      this.emit({
+        type: 'thinking.promote',
+        turnId,
+        text,
+        ...(messageId !== undefined ? { messageId } : {}),
+      });
     }
   }
 
@@ -3767,7 +3799,16 @@ export class OmpAdapter implements EngineAdapter {
     const error = isRecord(frame.error) ? frame.error : undefined;
     if (status === 'error' || error) {
       const message = (error ? str(error.message) : undefined) ?? this.turnFailure?.message ?? L('回合失败', 'Turn failed');
-      this.emitError('provider', message, this.turnFailure?.code ?? 'omp-prompt-error', this.turnFailure?.status);
+      // 引擎的结构化分类优先于本端的文本嗅探（omp wire `PromptError`）：
+      //   · `retryable` = 「重提交可能成功」（omp 自己的重试已耗尽）—— 显式 false
+      //     必须下传成 `transient:false`，否则 `cost_cap` 这类**终态**失败会被
+      //     当瞬时错误自动重试，每轮立刻再被拒（重试风暴 + 用户看到假故障）；
+      //   · `code`（如 `cost_cap`）与 `httpStatus` 直接进错误卡。
+      // 缺省（旧引擎不带这些字段）沿用既有文本兜底，行为不变。
+      const retryable = error && typeof error.retryable === 'boolean' ? error.retryable : undefined;
+      const code = (error ? str(error.code) : undefined) ?? this.turnFailure?.code ?? 'omp-prompt-error';
+      const httpStatus = (error ? num(error.httpStatus) : undefined) ?? this.turnFailure?.status;
+      this.emitError('provider', message, code, httpStatus, retryable);
     }
     const sessionSettled = frame.sessionSettled !== false;
     const stopReason = status === 'aborted' ? 'cancelled' : status === 'error' ? 'error' : 'end_turn';
@@ -4978,7 +5019,7 @@ export class OmpAdapter implements EngineAdapter {
       message,
       ...(code ? { code } : {}),
       ...(status !== undefined ? { status } : {}),
-      ...(transient === true ? { transient: true } : {}),
+      ...(transient !== undefined ? { transient } : {}),
       ...(retry?.text ? { retryText: retry.text } : {}),
       ...(retry?.displayText ? { retryDisplayText: retry.displayText } : {}),
       ...(retry?.maxAttempts !== undefined ? { retryMaxAttempts: retry.maxAttempts } : {}),

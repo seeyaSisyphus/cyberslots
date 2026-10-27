@@ -817,3 +817,65 @@ describe('★ turn_end 持久化后台任务链终态判据（多阶段 Worked f
     expect('backgroundKind' in (row ?? {})).toBe(false);
   });
 });
+
+describe('★ thinking.promote —— 引擎把「写给用户的正文」当思考块返回（omp narration）', () => {
+  const think = (
+    id: string,
+    turnId: number,
+    t: string,
+    extra?: Partial<Extract<UnifiedMessage, { kind: 'thinking' }>>,
+  ): UnifiedMessage =>
+    ({ kind: 'thinking', id, turnId, text: t, streaming: true, createdAt: NOW, ...extra }) as UnifiedMessage;
+  const promote = (turnId: number, t: string, messageId?: string): EngineEvent =>
+    ({ type: 'thinking.promote', turnId, text: t, ...(messageId !== undefined ? { messageId } : {}) }) as EngineEvent;
+
+  it('整段即正文：原位换 kind 并保住 id（journal 走 put 原位替换，不新增气泡）', () => {
+    const seg = think('th1', 1, '这是答复', { messageId: 'm1' });
+    const out = fold([seg], promote(1, '这是答复', 'm1'), ctx);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ kind: 'text', id: 'th1', text: '这是答复', messageId: 'm1' });
+  });
+
+  it('推理+正文拼接：按后缀切开，推理留在思考段、正文成段且顺序在后', () => {
+    const seg = think('th1', 1, '先想想…这是答复', { messageId: 'm1' });
+    const out = fold([seg], promote(1, '这是答复', 'm1'), ctx);
+    expect(out.map((m) => m.kind)).toEqual(['thinking', 'text']);
+    expect((out[0] as { text: string }).text).toBe('先想想…');
+    expect((out[1] as { text: string }).text).toBe('这是答复');
+    // 思考段已收尾（该块结束），正文段继承原段的流式态。
+    expect((out[0] as { streaming: boolean }).streaming).toBe(false);
+    expect((out[1] as { streaming: boolean }).streaming).toBe(true);
+  });
+
+  it('相邻两个 narration 块（适配器倒序下发）：两段正文仍按内容顺序落位', () => {
+    const seg = think('th1', 1, '推理第一段答复第二段', { messageId: 'm1' });
+    let out = fold([seg], promote(1, '答复第二段', 'm1'), ctx);
+    out = fold(out, promote(1, '第一段', 'm1'), ctx);
+    expect(out.map((m) => ((m.kind === 'text' || m.kind === 'thinking') ? m.text : ''))).toEqual([
+      '推理',
+      '第一段',
+      '答复第二段',
+    ]);
+  });
+
+  it('后缀命不中 → 原样返回同一引用（绝不把推理内容错当正文）', () => {
+    const msgs = [think('th1', 1, '纯推理', { messageId: 'm1' })];
+    expect(fold(msgs, promote(1, '答复', 'm1'), ctx)).toBe(msgs);
+  });
+
+  it('messageId 不同 → 不动（同回合另一条消息的思考段不得被改判）', () => {
+    const msgs = [think('th1', 1, '答复', { messageId: 'm1' })];
+    expect(fold(msgs, promote(1, '答复', 'm2'), ctx)).toBe(msgs);
+  });
+
+  it('turnId 不同 → 不动（跨回合不误改历史思考段）', () => {
+    const msgs = [think('th1', 1, '答复', { messageId: 'm1' })];
+    expect(fold(msgs, promote(2, '答复', 'm1'), ctx)).toBe(msgs);
+  });
+
+  it('幂等：同一块重复下发不重复切段（第二次已无思考段可命中）', () => {
+    const seg = think('th1', 1, '这是答复', { messageId: 'm1' });
+    const once = fold([seg], promote(1, '这是答复', 'm1'), ctx);
+    expect(fold(once, promote(1, '这是答复', 'm1'), ctx)).toBe(once);
+  });
+});
