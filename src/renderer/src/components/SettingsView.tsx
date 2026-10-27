@@ -3130,12 +3130,14 @@ function StorageUsageCard(): JSX.Element {
 
 function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngine: (id: EngineId) => void }): JSX.Element {
   const t = useT();
-  const refreshEngineConfigs = useChatStore((s) => s.refreshEngineConfigs);
+  const refreshEngineConfigsTracked = useChatStore((s) => s.refreshEngineConfigsTracked);
   const availability = useChatStore((s) => s.engineAvailability);
   const [snap, setSnap] = useState<EngineConfigsSnapshot | null>(null);
   useEffect(() => {
-    void refreshEngineConfigs().then(setSnap);
-  }, [refreshEngineConfigs]);
+    void refreshEngineConfigsTracked().then((next) => {
+      if (!next.stale) setSnap(next.snap);
+    });
+  }, [refreshEngineConfigsTracked]);
 
   // 引擎列表顺序：拖拽排序 — 拖动中实时预览重排（FLIP 位移动画），
   // 松手提交完整序列；取消（Esc/拖出）则弹回原序。
@@ -3325,7 +3327,7 @@ const SUBAGENT_CARD: Partial<Record<SubagentCapabilityLevel, (engine: EngineId) 
 
 function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
   const t = useT();
-  const refreshEngineConfigs = useChatStore((s) => s.refreshEngineConfigs);
+  const refreshEngineConfigsTracked = useChatStore((s) => s.refreshEngineConfigsTracked);
   const reloadCatalog = useEngineCatalogReload(engine);
   const [snap, setSnap] = useState<EngineConfigsSnapshot | null>(null);
   // ↻ 刷新进行中 — 图标按钮 busy 态换 BrandSpinner（完成即停，回到 ↻）。
@@ -3337,7 +3339,11 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
   const reload = (forceCatalog?: boolean): void => {
     setReloadBusy(true);
     // 显式点击刷新 → force 跳过主进程短 TTL 缓存，确保改完配置立刻可见。
-    const jobs: Promise<unknown>[] = [refreshEngineConfigs(true).then(setSnap)];
+    const jobs: Promise<unknown>[] = [
+      refreshEngineConfigsTracked(true).then((next) => {
+        if (!next.stale) setSnap(next.snap);
+      }),
+    ];
     if (forceCatalog) jobs.push(reloadCatalog(true));
     void Promise.allSettled(jobs).then(() => setReloadBusy(false));
   };

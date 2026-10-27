@@ -97,6 +97,7 @@ import { applyOpsTolerant, messagesDigest } from '@shared/messageOps';
 import { buildRaceResultReport } from '@shared/raceResultReport';
 import { rlog } from '../log/logger';
 import { loadPiCatalogAction } from './piCatalogLoader';
+import { refreshEngineConfigsTrackedAction, type EngineConfigsRefreshResult } from './engineConfigsRefresh';
 import { handleRemoteSteerAck } from './remoteSteerAck';
 import { useTrustStore } from './trustStore';
 import { gateWebSend, scanTextSensitive } from './webSendGateStore';
@@ -446,6 +447,9 @@ interface ChatState {
   /** 重读引擎配置快照并同步 codex 目录/默认档；返回快照供调用方复用（一次 IPC 两处受益）。
    *  force = 跳过主进程短 TTL 缓存（设置页显式刷新用）。 */
   refreshEngineConfigs(force?: boolean): Promise<EngineConfigsSnapshot>;
+  /** 同上，但带请求代际：`stale=true` 表示该响应已被更新的请求超越，调用方
+   *  **不得**把它写回本地快照（EnginePane/SettingsPi/useRoleCatalogs 用）。 */
+  refreshEngineConfigsTracked(force?: boolean): Promise<EngineConfigsRefreshResult>;
   /** 选择器展开等非显式场景的懒刷新：TTL 节流，避免每次展开都重读配置。 */
   maybeRefreshEngineConfigs(): Promise<void>;
   /** 各引擎本机可用性（CLI 安装/配置存在）：null = 尚未探测（不置灰）。
@@ -1108,8 +1112,6 @@ async function withIpcTimeout<T>(p: Promise<T>, label: string, ms: number = SESS
 /** loadOmpCatalog 的 in-flight 标记（模块级，不入 store）。 */
 let ompCatalogLoading = false;
 
-/** refreshEngineConfigs 的 in-flight 去重（并发调用汇合到同一次 IPC）。 */
-let engineConfigsRefresh: Promise<EngineConfigsSnapshot> | null = null;
 /** 选择器展开触发的懒刷新节流 — 展开重读的意图是「改完 catalog 无需重启
  *  即可看到新模型」，60s 节流足够新，又不至于每次展开都卡主进程。 */
 const ENGINE_CONFIGS_LAZY_TTL = 60_000;
@@ -1762,48 +1764,44 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   /** 配置文件是磁盘上的活物（主进程带短 TTL 缓存现读）— 这里是渲染层唯一的重读入口。 */
+  async refreshEngineConfigsTracked(force) {
+    return refreshEngineConfigsTrackedAction({
+      force,
+      getSnap: () => window.cyberslots.engineConfigsGet(!!force),
+      apply: (snap) => {
+        set({
+          codexCatalog: snap.codex.catalogModels ?? [],
+          codexDefaultEffort: snap.codex.reasoningEffort,
+          codexDefaultModel: snap.codex.model,
+          codexMultiAgentV2: snap.codex.multiAgentV2,
+          codexMultiAgentCollab: snap.codex.multiAgent,
+          codexAgentsEnabled: snap.codex.agentsEnabled,
+          kimiModels: (snap.kimi.providers ?? []).flatMap((p) => p.models),
+          claudeModelLabels: snap.claude.modelLabels ?? null,
+          // Pi 目录由活会话/懒探针写入；snap.pi 可能 undefined（防御性可选链）。
+          piModels: snap.pi?.models ?? [],
+          // 可用性：opencode/omp/antigravity/claude 有真实 CLI 探测；kimi/codex 用配置存在性
+          // 近似（装过并登录/初始化过才会有 config.toml）。
+          engineAvailability: {
+            kimi: snap.kimi.exists,
+            codex: snap.codex.exists,
+            opencode: snap.opencode.installed,
+            // omp 的安装态取自 oh-my-pi 快照（readEngineConfigs 未单开段）。
+            'omp': snap['omp'].installed,
+            antigravity: snap.antigravity.installed,
+            claude: snap.claude.installed,
+            // dsh 默认启用：可用性只认安装态（与主进程 availabilityFromSnap 同口径）。
+            dsh: snap.dsh.installed,
+            pi: !!snap.pi?.installed,
+          },
+        });
+      },
+    });
+  },
+
   async refreshEngineConfigs(force) {
-    const applySnapshot = (snap: EngineConfigsSnapshot): EngineConfigsSnapshot => {
-      set({
-        codexCatalog: snap.codex.catalogModels ?? [],
-        codexDefaultEffort: snap.codex.reasoningEffort,
-        codexDefaultModel: snap.codex.model,
-        codexMultiAgentV2: snap.codex.multiAgentV2,
-        codexMultiAgentCollab: snap.codex.multiAgent,
-        codexAgentsEnabled: snap.codex.agentsEnabled,
-        kimiModels: (snap.kimi.providers ?? []).flatMap((p) => p.models),
-        claudeModelLabels: snap.claude.modelLabels ?? null,
-        // Pi 目录由活会话/懒探针写入；snap.pi 可能 undefined（防御性可选链）。
-        piModels: snap.pi?.models ?? [],
-        // 可用性：opencode/omp/antigravity/claude 有真实 CLI 探测；kimi/codex 用配置存在性
-        // 近似（装过并登录/初始化过才会有 config.toml）。
-        engineAvailability: {
-          kimi: snap.kimi.exists,
-          codex: snap.codex.exists,
-          opencode: snap.opencode.installed,
-          // omp 的安装态取自 oh-my-pi 快照（readEngineConfigs 未单开段）。
-          'omp': snap['omp'].installed,
-          antigravity: snap.antigravity.installed,
-          claude: snap.claude.installed,
-          // dsh 默认启用：可用性只认安装态（与主进程 availabilityFromSnap 同口径）。
-          dsh: snap.dsh.installed,
-          pi: !!snap.pi?.installed,
-        },
-      });
-      return snap;
-    };
-    // 显式 force 不走 in-flight 合并 — 设置页「刷新」必须拿到本次读取的新结果。
-    if (force) {
-      const snap = await window.cyberslots.engineConfigsGet(true);
-      return applySnapshot(snap);
-    }
-    engineConfigsRefresh ??= window.cyberslots
-      .engineConfigsGet(false)
-      .then(applySnapshot)
-      .finally(() => {
-        engineConfigsRefresh = null;
-      });
-    return engineConfigsRefresh;
+    const { snap } = await get().refreshEngineConfigsTracked(force);
+    return snap;
   },
 
   /** 选择器展开等非显式场景的懒刷新：TTL 内直接复用现有缓存（不发 IPC）。 */

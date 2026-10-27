@@ -154,6 +154,12 @@ describe('Composer · Pi 冷目录键盘', () => {
     expect(useChatStore.getState().ui[SID]!.models.current).toBe('anthropic/faux-a');
   });
 
+  it('★ 冷目录首次直接 Ctrl+E（不先按 M）：目录默认 max → off', () => {
+    expect(useChatStore.getState().efforts[SID]).toBeUndefined();
+    press('e');
+    expect(useChatStore.getState().efforts[SID]).toBe('off');
+  });
+
   it('★ Ctrl+E 用同一份 piModels 解析档位：默认 max → off', () => {
     press('m');
     expect(useChatStore.getState().ui[SID]!.models.current).toBe('anthropic/faux-a');

@@ -79,9 +79,19 @@ export function nodeVersionSupported(version: string): boolean {
 /** 已校验过的 node 路径（避免每次解析都 spawn 一次 `node --version`）。 */
 const nodeVersionOk = new Map<string, boolean>();
 
+/** Node 版本探测超出调用方预算（与「版本过低」区分：这是可重试的超时）。 */
+export class NodeVersionProbeTimeout extends Error {
+  readonly code = 'ETIMEDOUT';
+  constructor() {
+    super('Pi Node version probe timed out');
+    this.name = 'NodeVersionProbeTimeout';
+  }
+}
+
 /** 启动前置校验：系统 Node 版本低于 22.19 时给可行动错误（否则 Pi 会在启动期炸出
- *  难读的语法/API 错误，用户以为是「Pi 坏了」）。探测失败（拿不到版本）不阻断。 */
-function assertNodeVersion(node: string): void {
+ *  难读的语法/API 错误，用户以为是「Pi 坏了」）。探测失败（拿不到版本）不阻断；
+ *  但调用方给了预算且 `spawnSync` 被预算杀掉时必须抛超时，不得继续 spawn 引擎。 */
+function assertNodeVersion(node: string, timeoutMs = 5_000): void {
   const cached = nodeVersionOk.get(node);
   if (cached === true) return;
   if (cached === false) {
@@ -92,14 +102,17 @@ function assertNodeVersion(node: string): void {
       ),
     );
   }
+  const timeout = Math.max(1, Math.floor(timeoutMs));
   try {
-    const res = spawnSync(node, ['--version'], { encoding: 'utf8', timeout: 5_000, windowsHide: true });
+    const res = spawnSync(node, ['--version'], { encoding: 'utf8', timeout, killSignal: 'SIGKILL', windowsHide: true });
+    if (res.error && (res.error as NodeJS.ErrnoException).code === 'ETIMEDOUT') throw new NodeVersionProbeTimeout();
     const version = (res.stdout ?? '').trim();
     if (!version) return; // 探测失败不阻断（交给 Pi 自己报错）
     const ok = nodeVersionSupported(version);
     nodeVersionOk.set(node, ok);
-    if (!ok) assertNodeVersion(node);
-  } catch {
+    if (!ok) assertNodeVersion(node, timeout);
+  } catch (err) {
+    if (err instanceof NodeVersionProbeTimeout) throw err;
     /* 探测失败不阻断 */
   }
 }
@@ -159,7 +172,7 @@ function findSiblingCliJs(dir: string): string | undefined {
 }
 
 /** 系统 Node + JS 入口（Pi 1.4 要求 Node ≥22.19；Electron 内置 Node 不可用）。 */
-function nodeSpec(jsPath: string, entry: string): ResolvedEntry {
+function nodeSpec(jsPath: string, entry: string, timeoutMs?: number): ResolvedEntry {
   const node = resolveSystemNode('PI_NODE');
   if (!node) {
     throw new Error(
@@ -169,7 +182,7 @@ function nodeSpec(jsPath: string, entry: string): ResolvedEntry {
       ),
     );
   }
-  assertNodeVersion(node);
+  assertNodeVersion(node, timeoutMs);
   return { command: node, args: [jsPath], label: `node ${jsPath}`, installType: 'npm', entry };
 }
 
@@ -179,7 +192,7 @@ function nodeSpec(jsPath: string, entry: string): ResolvedEntry {
  *  · `.cmd/.bat/.ps1` → 解析 shim 里的 cli.js（或同目录 npm 布局）→ node + cli.js；
  *  · 原生可执行（`.exe` / 无扩展名的二进制）→ 直接执行（argv 原样传递）。
  *  解析不出返回 undefined（调用方报可行动错误，**绝不回落 `shell:true`**）。 */
-export function resolvePiEntry(entryPath: string): ResolvedEntry | undefined {
+export function resolvePiEntry(entryPath: string, timeoutMs?: number): ResolvedEntry | undefined {
   let target = entryPath;
   try {
     target = realpathSync(entryPath);
@@ -187,16 +200,16 @@ export function resolvePiEntry(entryPath: string): ResolvedEntry | undefined {
     /* 非符号链接/不可读：按原路径继续判断 */
   }
   const ext = extname(target).toLowerCase();
-  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') return nodeSpec(target, entryPath);
+  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') return nodeSpec(target, entryPath, timeoutMs);
   if (ext === '.cmd' || ext === '.bat' || ext === '.ps1') {
     const js = parsePiShimEntry(entryPath) ?? findSiblingCliJs(dirname(entryPath));
-    if (js) return nodeSpec(js, entryPath);
+    if (js) return nodeSpec(js, entryPath, timeoutMs);
     if (ext === '.ps1') {
       // PowerShell shim 旁边通常有同名 .cmd（npm 生成两者）—— 再解析一次。
       const cmd = `${entryPath.slice(0, -4)}.cmd`;
       if (isFile(cmd)) {
         const jsFromCmd = parsePiShimEntry(cmd) ?? findSiblingCliJs(dirname(cmd));
-        if (jsFromCmd) return nodeSpec(jsFromCmd, cmd);
+        if (jsFromCmd) return nodeSpec(jsFromCmd, cmd, timeoutMs);
       }
     }
     return undefined;
@@ -224,7 +237,7 @@ export function findPiOnPath(env: NodeJS.ProcessEnv = process.env): string | und
  *  每条路径都先解析成「node + cli.js」或原生二进制；解析不出就抛可行动错误
  *  （指向 cli.js / 重装），**绝不**用 `shell:true` 兜底（契约 408：参数边界）。
  *  刻意**不**读 `~/.pi` 的任何文件：本程序只经官方 CLI 面与 Pi 交互。 */
-export function resolvePiCli(extraArgs: string[], explicitPath?: string): PiSpawnSpec {
+export function resolvePiCli(extraArgs: string[], explicitPath?: string, opts?: { timeoutMs?: number }): PiSpawnSpec {
   const explicit = explicitPath?.trim();
   if (explicit) {
     if (!isFile(explicit)) {
@@ -232,7 +245,7 @@ export function resolvePiCli(extraArgs: string[], explicitPath?: string): PiSpaw
         L(`Pi CLI 路径不存在或不是可执行文件：${explicit}`, `Pi CLI path does not exist or is not an executable file: ${explicit}`),
       );
     }
-    const spec = resolvePiEntry(explicit);
+    const spec = resolvePiEntry(explicit, opts?.timeoutMs);
     if (!spec) {
       throw new Error(
         L(
@@ -247,7 +260,7 @@ export function resolvePiCli(extraArgs: string[], explicitPath?: string): PiSpaw
   // 只查 npm 根会让一个未被 PATH 引用的旧全局安装遮住更新的 PATH 入口（版本门误拒）。
   const onPath = findPiOnPath();
   if (onPath) {
-    const spec = resolvePiEntry(onPath);
+    const spec = resolvePiEntry(onPath, opts?.timeoutMs);
     if (spec) {
       return {
         ...spec,
@@ -261,7 +274,7 @@ export function resolvePiCli(extraArgs: string[], explicitPath?: string): PiSpaw
   if (hit) {
     const cliJs = join(hit.packageRoot, 'dist', 'bundle', 'cli.js');
     if (isFile(cliJs)) {
-      const spec = nodeSpec(cliJs, cliJs);
+      const spec = nodeSpec(cliJs, cliJs, opts?.timeoutMs);
       return { ...spec, args: [...spec.args, ...extraArgs] };
     }
   }
@@ -275,10 +288,11 @@ export function resolvePiCli(extraArgs: string[], explicitPath?: string): PiSpaw
 
 /** 设置页快照用的可执行路径（找不到返回 undefined；不 spawn）。
  *  返回**实际入口**（npm 形态是 cli.js，原生形态是二进制），不是 node 运行时。 */
-export function findPiBinary(explicitPath?: string): string | undefined {
+export function findPiBinary(explicitPath?: string, opts?: { timeoutMs?: number }): string | undefined {
   try {
-    return resolvePiCli([], explicitPath).entry;
-  } catch {
+    return resolvePiCli([], explicitPath, opts).entry;
+  } catch (err) {
+    if (err instanceof NodeVersionProbeTimeout) throw err;
     return undefined;
   }
 }
@@ -286,8 +300,8 @@ export function findPiBinary(explicitPath?: string): string | undefined {
 /** 目录缓存/探针/快照共用的 CLI 身份键：**解析后的实际入口**（npm = cli.js，
  *  原生 = 二进制）。解析失败回落显式请求路径（空 = 自动探测）——绝不让
  *  「请求路径」与「解析入口」成为两个不同键。 */
-export function piCliIdentity(explicitPath?: string): string {
-  return findPiBinary(explicitPath) ?? explicitPath?.trim() ?? '';
+export function piCliIdentity(explicitPath?: string, opts?: { timeoutMs?: number }): string {
+  return findPiBinary(explicitPath, opts) ?? explicitPath?.trim() ?? '';
 }
 
 /** spawn 环境：透传用户环境（含其 Pi 凭据/配置路径）。

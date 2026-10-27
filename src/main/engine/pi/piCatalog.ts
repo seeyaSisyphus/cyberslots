@@ -40,7 +40,17 @@ export interface PiCatalog {
   cliIdentity: string;
 }
 
-let cached: PiCatalog | undefined;
+/** 按 CLI 身份共存的目录缓存（不再单槽）：活会话 A 的迟到写入不能挤掉 B。 */
+const cached = new Map<string, PiCatalog>();
+/** 无 identity 读取的**权威路径**：由探针请求设置（settings.piCliPath 解析入口）；
+ *  从未跑过探针时由第一个活会话写入者建立。活会话迟到写入不得改写它。 */
+let authority: string | undefined;
+const MAX_CACHED_IDENTITIES = 8;
+
+/** 设置无 identity 读取的权威 CLI（探针请求时调用；不删除其它身份缓存）。 */
+export function setPiCatalogAuthority(cliIdentity: string): void {
+  authority = cliIdentity;
+}
 
 /** 把一次 `get_available_models` 的结果归一进缓存（适配器/探针调用）。
  *  `cliIdentity` 必须是 resolver 产出的**实际入口**（不是原始请求路径）——
@@ -64,16 +74,26 @@ export function rememberPiCatalog(models: PiModel[], cliIdentity: string): PiCat
       cost: m.cost,
     });
   }
-  cached = { models: out, cliIdentity };
-  return cached;
+  const entry = { models: out, cliIdentity };
+  cached.set(cliIdentity, entry);
+  if (authority === undefined) authority = cliIdentity;
+  // 身份数量有界（多 CLI 路径共存时不无限增长）；只淘汰非权威项。
+  if (cached.size > MAX_CACHED_IDENTITIES) {
+    for (const key of cached.keys()) {
+      if (key !== authority) {
+        cached.delete(key);
+        break;
+      }
+    }
+  }
+  return entry;
 }
 
-/** 只读缓存（undefined = 尚无会话拉过目录 / 传入 identity 不匹配 —— 调用方必须
- *  如实回落，不得编造）。不传 identity = 读当前缓存（无路径上下文的消费方）。 */
+/** 只读缓存（undefined = 该身份尚无目录 —— 调用方必须如实回落，不得编造）。
+ *  不传 identity = 读**权威路径**（探针设置 / 首个写入者），绝不随机返回别的 CLI。 */
 export function getPiCatalog(cliIdentity?: string): PiCatalog | undefined {
-  if (!cached) return undefined;
-  if (cliIdentity !== undefined && cached.cliIdentity !== cliIdentity) return undefined;
-  return cached;
+  const key = cliIdentity ?? authority;
+  return key === undefined ? undefined : cached.get(key);
 }
 
 /** 某模型的档位值域（供 `SessionManager.engineEffortsFor`）。 */
@@ -90,7 +110,13 @@ export function piEffortsForModel(
   return { efforts: [...entry.thinkingLevels], defaultEffort: entry.defaultEffort };
 }
 
-/** 清空缓存（测试 / CLI 换代自愈）。传 identity 只清匹配项；不传清全部。 */
+/** 清空缓存（测试 / CLI 换代自愈）。传 identity 只清该身份；不传清全部。
+ *  按身份清理不改变 authority —— 无 identity 读取仍指向当前配置路径（即使为空）。 */
 export function clearPiCatalog(cliIdentity?: string): void {
-  if (cliIdentity === undefined || cached?.cliIdentity === cliIdentity) cached = undefined;
+  if (cliIdentity === undefined) {
+    cached.clear();
+    authority = undefined;
+    return;
+  }
+  cached.delete(cliIdentity);
 }

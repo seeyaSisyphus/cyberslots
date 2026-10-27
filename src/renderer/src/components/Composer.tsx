@@ -564,14 +564,12 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 全局 window 级（焦点不在输入框也生效）；无可用列表 / 无思考档位面时
   // 静默无动作，不打扰。
   useEffect(() => {
-    const cycleModel = (dir: 1 | -1): void => {
-      const s = useChatStore.getState();
-      const meta = s.sessions.find((m) => m.id === sessionId);
-      if (!meta || meta.archived) return;
+    type ChatSnapshot = ReturnType<typeof useChatStore.getState>;
+    /** ModelPicker / Ctrl+M / Ctrl+E 的唯一目录 fallback（含 Pi 探针目录、omp 运行时
+     *  provider、黑名单）。快捷键不得复制第二份解析（R2/R3 P2）。 */
+    const fallbackFor = (s: ChatSnapshot, meta: ChatSnapshot['sessions'][number]) => {
       const uiModels = s.ui[sessionId]?.models;
-      // 与 ModelPicker 共用同一目录 fallback（含 Pi 探针目录 / omp 运行时 provider /
-      // 黑名单过滤）；快捷键不再复制第二份解析（R2 P2）。
-      const { current, available } = modelPickerFallback({
+      return modelPickerFallback({
         engine: meta.engine,
         current: uiModels?.current || meta.modelId || '',
         runtimeAvailable: uiModels?.available ?? [],
@@ -581,6 +579,13 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
         piModels: s.piModels,
         hidden: hiddenModelSlugs(s.settings, meta.engine),
       });
+    };
+
+    const cycleModel = (dir: 1 | -1): void => {
+      const s = useChatStore.getState();
+      const meta = s.sessions.find((m) => m.id === sessionId);
+      if (!meta || meta.archived) return;
+      const { current, available } = fallbackFor(s, meta);
       if (available.length < 2) return;
       const idx = available.indexOf(current);
       const next =
@@ -593,7 +598,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       const meta = s.sessions.find((m) => m.id === sessionId);
       if (!meta || meta.archived) return;
       const ui = s.ui[sessionId];
-      const activeModel = ui?.models?.current || ui?.models?.available[0] || meta.modelId || '';
+      // 与 ModelPicker 的 activeId 同源：current || 目录首个（冷目录 Pi 也能直接 E）。
+      const { current, available } = fallbackFor(s, meta);
+      const activeModel = current || available[0] || meta.modelId || '';
       const resolved = resolveEffectiveEffort({
         engine: meta.engine,
         override: s.efforts[sessionId],

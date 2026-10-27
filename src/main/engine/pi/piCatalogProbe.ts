@@ -27,10 +27,10 @@ import { join } from 'node:path';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import { compareVersions } from '../npmGlobal';
-import { getPiCatalog, rememberPiCatalog, clearPiCatalog } from './piCatalog';
+import { getPiCatalog, rememberPiCatalog, setPiCatalogAuthority } from './piCatalog';
 import type { PiModel } from './piProtocol';
 import { PiProcessTransport, type PiChannel, type PiTransportOptions } from './PiTransport';
-import { PI_MIN_VERSION, piCliIdentity, piSpawnEnv, probePiVersionAsync, resolvePiCli } from './resolvePi';
+import { NodeVersionProbeTimeout, PI_MIN_VERSION, piCliIdentity, piSpawnEnv, probePiVersionAsync, resolvePiCli } from './resolvePi';
 
 /** 探针硬上界：控制面命令，正常 1–3s；超时即收尾，绝不悬挂设置页。 */
 export const PI_CATALOG_PROBE_TIMEOUT_MS = 15_000;
@@ -90,11 +90,32 @@ function cachedResult(cliIdentity: string): PiCatalogProbeResult {
 
 /** 一次性探针（单飞 + 失败短 TTL + 代数隔离；全部按 CLI 身份键）。 */
 export function warmPiCatalog(opts: PiCatalogProbeOptions = {}): Promise<PiCatalogProbeResult> {
-  const cliIdentity = piCliIdentity(opts.explicitPath);
-  // 单槽缓存：请求的 CLI 身份与当前缓存不一致 → 先作废旧路径目录（活会话直写
-  // 缓存时没有经过探针，这里必须兜住）。之后再按 identity 读缓存。
-  const current = getPiCatalog();
-  if (current && current.cliIdentity !== cliIdentity) clearPiCatalog();
+  // **deadline 必须在身份解析之前建立**：piCliIdentity → resolvePiCli → assertNodeVersion
+  // 的 Node 版本探测也是本次探针的一部分，必须共享同一预算（否则可再叠加 5s）。
+  const timeoutMs = Math.max(1, opts.timeoutMs ?? PI_CATALOG_PROBE_TIMEOUT_MS);
+  const deadline = Date.now() + timeoutMs;
+  const remaining = (): number => Math.max(0, deadline - Date.now());
+  let cliIdentity: string;
+  try {
+    cliIdentity = piCliIdentity(opts.explicitPath, { timeoutMs: remaining() });
+  } catch (err) {
+    const timedOut = err instanceof NodeVersionProbeTimeout || remaining() <= 0;
+    if (timedOut) {
+      recordProbeTimeout('identity', err instanceof Error ? err : new Error(String(err)));
+      return Promise.resolve({
+        ok: false,
+        models: 0,
+        skipped: 'timeout',
+        error: 'Pi catalog probe identity timed out',
+      });
+    }
+    const message = err instanceof Error ? err.message : String(err);
+    log.warn('engine.pi', 'catalog probe identity failed', { error: message });
+    return Promise.resolve({ ok: false, models: 0, error: message });
+  }
+  // 无 identity 的消费方以本次请求的 CLI 为权威路径；其它身份的目录仍可共存，
+  // 旧活会话的迟到写入不会挤掉本次请求的缓存。
+  setPiCatalogAuthority(cliIdentity);
   const cached = getPiCatalog(cliIdentity)?.models.length ?? 0;
   if (cached > 0 && !opts.force) return Promise.resolve(cachedResult(cliIdentity));
   // 同入口的非 force 单飞；force 必须取代在途请求（不能吞掉强制刷新）。
@@ -111,7 +132,7 @@ export function warmPiCatalog(opts: PiCatalogProbeOptions = {}): Promise<PiCatal
   }
   const generation = ++probeGeneration;
   let run: Promise<PiCatalogProbeResult>;
-  run = probeOnce(opts, generation, cliIdentity)
+  run = probeOnce(opts, generation, cliIdentity, deadline)
     .then((result) => {
       if (!result.ok) failedAt.set(cliIdentity, Date.now());
       else failedAt.delete(cliIdentity);
@@ -133,7 +154,7 @@ export function resetPiCatalogProbe(): void {
 
 /** 总 deadline 超时（phase = version / request / dispose）。 */
 class PiCatalogProbeTimeout extends Error {
-  constructor(readonly phase: 'version' | 'request' | 'dispose') {
+  constructor(readonly phase: 'identity' | 'version' | 'request' | 'dispose') {
     super(`Pi catalog probe ${phase} timed out`);
   }
 }
@@ -167,14 +188,12 @@ async function probeOnce(
   opts: PiCatalogProbeOptions,
   generation: number,
   cliIdentity: string,
+  deadline: number,
 ): Promise<PiCatalogProbeResult> {
   const startedAt = Date.now();
   const explicitPath = opts.explicitPath?.trim() || undefined;
   const probeVersion = opts.probeVersion ?? probePiVersionAsync;
-  // **15s 是整个 warmPiCatalog 的墙钟上界**：版本门、RPC、必要 dispose/kill 共用
-  // 同一 deadline；任何一段超时都立即收尾，不允许 10s + 15s + 7s 叠加。
-  const timeoutMs = Math.max(1, opts.timeoutMs ?? PI_CATALOG_PROBE_TIMEOUT_MS);
-  const deadline = Date.now() + timeoutMs;
+  // deadline 由 warmPiCatalog 在身份解析前建立；版本门/RPC/dispose 共用剩余预算。
   const remaining = (): number => Math.max(0, deadline - Date.now());
   let tempCwd: string | undefined;
   let channel: PiChannel | undefined;
@@ -205,7 +224,7 @@ async function probeOnce(
     tempCwd = opts.cwd ?? mkdtempSync(join(tmpdir(), 'cyberslots-pi-catalog-'));
     const spawn = opts.resolveSpawn
       ? opts.resolveSpawn([...PI_CATALOG_PROBE_ARGS], explicitPath)
-      : resolvePiCli([...PI_CATALOG_PROBE_ARGS], explicitPath);
+      : resolvePiCli([...PI_CATALOG_PROBE_ARGS], explicitPath, { timeoutMs: remaining() });
     // 同步解析（PATH/npm 根扫描）不可中断，但解析完已过 deadline 就不再 spawn。
     if (remaining() <= 0) {
       const err = new PiCatalogProbeTimeout('request');

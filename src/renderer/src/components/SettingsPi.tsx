@@ -33,7 +33,7 @@ export function PiConfigCard({
   const t = useT();
   const settings = useChatStore((s) => s.settings);
   const saveSettings = useChatStore((s) => s.saveSettings);
-  const refreshEngineConfigs = useChatStore((s) => s.refreshEngineConfigs);
+  const refreshEngineConfigsTracked = useChatStore((s) => s.refreshEngineConfigsTracked);
   const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
   const storeModels = useChatStore((s) => s.piModels);
   const [catalogError, setCatalogError] = useState<string | null>(null);
@@ -71,9 +71,12 @@ export function PiConfigCard({
         // 路径变了：旧目录不再代表新入口 —— 先清展示态，再重拉快照/目录。
         // 主进程侧 warmPiCatalog 也会按路径键作废旧缓存（防旧模型冒充新路径）。
         useChatStore.setState({ piModels: [] });
-        const nextSnap = await refreshEngineConfigs(true);
-        onSnap?.(nextSnap);
+        // 配置快照与目录探针**并行**发起：新路径的 force 目录请求不得等旧配置快照。
+        const configPromise = refreshEngineConfigsTracked(true);
         refreshCatalog(true);
+        const next = await configPromise;
+        // 迟到的旧 A 快照不得回写 CLI/版本行；只有最新代际才 onSnap。
+        if (!next.stale) onSnap?.(next.snap);
       })
       .catch(() => undefined);
   };

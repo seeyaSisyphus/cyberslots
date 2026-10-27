@@ -8,7 +8,7 @@
  *  ④ 失败：短 TTL 冷却 + `force` 绕过，避免设置页每次重开都白起进程。
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -122,6 +122,44 @@ describe('warmPiCatalog', () => {
     expect(getPiCatalog()).toBeUndefined();
   });
 
+  it('★ 总 deadline 覆盖初始 Node 版本探测：600ms 慢 Node + timeout 60ms 必须按时失败且不发 RPC', async () => {
+    const slowNode = join(cwd, 'slow-node.sh');
+    writeFileSync(slowNode, '#!/bin/sh\nsleep 0.6\necho v22.19.0\n', 'utf8');
+    chmodSync(slowNode, 0o755);
+    const piJs = join(cwd, 'pi.js');
+    writeFileSync(piJs, '// fake pi entry; identity resolution must fail before spawn\n', 'utf8');
+    const oldNode = process.env.PI_NODE;
+    process.env.PI_NODE = slowNode;
+    let spawned = false;
+    let versionProbed = false;
+    try {
+      const started = Date.now();
+      const result = await warmPiCatalog({
+        cwd,
+        explicitPath: piJs,
+        timeoutMs: 60,
+        probeVersion: async () => {
+          versionProbed = true;
+          return '1.4.0';
+        },
+        resolveSpawn: () => ({ command: 'fake-pi', args: [] }),
+        createChannel: () => {
+          spawned = true;
+          return new FakePiChannel();
+        },
+      });
+      expect(Date.now() - started).toBeLessThan(500);
+      expect(result.ok).toBe(false);
+      expect(result.skipped).toBe('timeout');
+      expect(result.error).toContain('identity timed out');
+      expect(spawned).toBe(false);
+      expect(versionProbed).toBe(false);
+    } finally {
+      if (oldNode === undefined) delete process.env.PI_NODE;
+      else process.env.PI_NODE = oldNode;
+    }
+  });
+
   it('★ 总 deadline 覆盖版本门：版本探测 hanging 时也在上界内返回（不 spawn）', async () => {
     let spawned = false;
     const started = Date.now();
@@ -231,8 +269,9 @@ describe('warmPiCatalog', () => {
     expect(probes).toBe(1);
     expect(result.ok).toBe(true);
     expect(getPiCatalog(piCliIdentity('/opt/pi-b'))?.models.map((m) => m.slug)).toEqual(['anthropic/faux-b']);
-    // 旧 A 缓存已被单槽作废，不冒充 B。
-    expect(getPiCatalog(piCliIdentity('/opt/pi-a'))).toBeUndefined();
+    // 身份缓存共存：A 仍可按 A 读取，但无 identity 的权威读取必须是 B（不冒充）。
+    expect(getPiCatalog(piCliIdentity('/opt/pi-a'))?.models.length).toBe(PI_TEST_MODELS.length);
+    expect(getPiCatalog()?.cliIdentity).toBe(piCliIdentity('/opt/pi-b'));
   });
 
   it('★ 活会话直写缓存 A → B force 失败必须清掉 A（getPiCatalog() 不再返回旧目录）', async () => {
@@ -249,6 +288,42 @@ describe('warmPiCatalog', () => {
     expect(result.ok).toBe(false);
     expect(getPiCatalog()).toBeUndefined();
     expect(getPiCatalog(piCliIdentity('/opt/pi-b'))).toBeUndefined();
+  });
+
+  it('★ B 成功 dispose 窗口内旧活会话 A 迟到写入：B 仍在且无 identity 读 B', async () => {
+    const identityA = piCliIdentity('/opt/pi-a');
+    const identityB = piCliIdentity('/opt/pi-b');
+    const bModel = { id: 'faux-b', provider: 'anthropic', name: 'Faux B', reasoning: false, input: ['text'] };
+    const channel: PiChannel = {
+      write: () => undefined,
+      request: () =>
+        Promise.resolve({
+          type: 'response',
+          command: 'get_available_models',
+          success: true,
+          data: { models: [bModel] },
+        }),
+      dispose: () => {
+        // B 已成功、正在 dispose：旧 CLI 的活会话 A 迟到 refreshModels 写入。
+        rememberPiCatalog(PI_TEST_MODELS, identityA);
+        return Promise.resolve();
+      },
+      exited: false,
+      stderrTail: '',
+      pid: 1,
+    };
+    const result = await warmPiCatalog({
+      cwd,
+      explicitPath: '/opt/pi-b',
+      probeVersion: okVersion,
+      resolveSpawn: () => ({ command: 'fake-pi', args: [] }),
+      createChannel: () => channel,
+    });
+    expect(result.ok).toBe(true);
+    // 共存：A 迟到写入不挤掉 B；无 identity 的权威路径仍是 B。
+    expect(getPiCatalog(identityB)?.models.map((m) => m.slug)).toEqual(['anthropic/faux-b']);
+    expect(getPiCatalog()?.cliIdentity).toBe(identityB);
+    expect(getPiCatalog(identityA)?.models.length).toBe(PI_TEST_MODELS.length);
   });
 
   it('★ 同路径 force 取代在途探针：旧迟到结果不得覆盖新结果', async () => {
