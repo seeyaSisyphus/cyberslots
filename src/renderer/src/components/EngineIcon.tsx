@@ -13,7 +13,7 @@ import { Tip } from './Tip';
 import { TriangleAlert } from 'lucide-react';
 import { useId, useMemo } from 'react';
 
-import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS } from '@shared/engineGlyphs';
+import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, type EngineGlyphId } from '@shared/engineGlyphs';
 import type { EngineId } from '@shared/types';
 import { ENGINE_LABELS, ENGINE_SHORT_LABELS, coerceEngineId, engineLabel } from '@shared/types';
 import { enginePseudoWsKey, useT } from '../i18n';
@@ -58,8 +58,9 @@ export function useEngineOrder(): EngineId[] {
 }
 
 // 字形 path / 渐变色标真源在 @shared/engineGlyphs（桌面 / 移动唯一一份），
-// 本文件只保留渲染壳；这里的键完整性类型约束（除 antigravity 外全覆盖）原样保留。
-const ENGINE_PATHS: Record<Exclude<EngineId, 'antigravity'>, string> = ENGINE_GLYPH_PATHS;
+// 本文件只保留渲染壳；单 path 表的键完整性由 EngineGlyphId 约束
+// （antigravity 走拱线、pi 走官方三色多 path，均不在本表）。
+const ENGINE_PATHS: Record<EngineGlyphId, string> = ENGINE_GLYPH_PATHS;
 
 export function EngineIcon({
   engine,
@@ -100,6 +101,16 @@ export function EngineIcon({
           </linearGradient>
         </defs>
         <path d={ENGINE_PATHS['omp']} />
+      </svg>
+    );
+  }
+  // pi：官方三色像素 π（logo-auto.svg 原样内联），固定品牌色不随主题。
+  if (id === 'pi') {
+    return (
+      <svg width={size} height={size} viewBox={PI_MARK_VIEWBOX} aria-hidden="true" className={className}>
+        {PI_MARK_PATHS.map((p) => (
+          <path key={p.d} d={p.d} fill={p.fill} />
+        ))}
       </svg>
     );
   }

@@ -18,6 +18,8 @@
 
 - **双端与远端**：桌面注册引擎图标、提示、设置页 Pi 卡（CLI 路径 / 版本 / 目录刷新 / 空态说明）、模型与思考档、赛马与定时任务目录；移动端复用 `ENGINE_LABELS` / `ENGINE_SHORT_LABELS` / `ENGINE_GLYPH_PATHS` 与主进程 `SessionRuntimeView` 投影，权限只出现 `default`，模型显示名与 provider 分组同源。远端 `fallbackThinking` 采用 Pi 目录值域并按 `meta.modelId` 归属，旧模型迟到的 `thinking.update` 不覆盖新模型；扩展 UI 的 `placeholder` / `prefill` 经 `approval.new` / `approval.list` 全链到达移动提问卡。
 
+- **品牌图标（2026-10-27 收口）**：`@shared/engineGlyphs` 内联 pi.dev 官方 `logo-auto.svg` 的 800×800 三色像素 π（`PI_MARK_PATHS`：珊瑚 `#F09082` 顶横、蓝 `#4D9ABF` 左腿、黄 `#F1BE58` 右足），双端 `EngineIcon` 走 `id === 'pi'` 专用多 path 分支、固定品牌色不随主题；单 path 的 `ENGINE_GLYPH_PATHS` 不再收录 pi（`EngineGlyphId` 同步收窄），parity 矩阵 `registry.engineGlyphs` 以机制理由登记 waived。官方 SVG 与本端渲染在 800×800 下逐像素一致（ImageMagick AE=0 / RMSE=0），定向 5 文件 52 例全绿。
+
 - **验证**：真实 Pi 1.4 子进程（隔离 HOME / 目录，本地 loopback 假 provider，无真实凭据与付费调用）通过核心 RPC 20/20 步、adapter direct/codemode/deferred 3/3、普通回合、工具、fork/switch-back、steer、cancel、compact、MCP 与扩展 UI；真实 smoke 确认 `estimatedTokensAfter` 与原文回显。终态独立审查分支的 `npm run test:full` 中 Pi / capability 相关 **536/536** 通过，**0 个 Pi 引入失败、0 个 Pi 未处理错误**；`build:mobile` 与 `typecheck:mobile` 在该分支通过。全量仍余 85 个失败，归因于 Linux/Windows 路径差异、主分支既有 overlay/i18n 基线与在途改动，不能宣称全绿。
 
 - **待用户实测**：① 设置 → Pi 选择 Pi ≥1.4 CLI，刷新模型目录，确认默认思考档为 `max`；② 新建 Pi 会话发送消息，确认流式正文、工具卡、用量、无 Goal/Swarm/子代理/Plan/auto-yolo 入口；③ 启用 browser/computer 后确认 MCP 工具可用；④ 触发扩展 `input` / `editor`，确认 placeholder/prefill 与多行原文提交；⑤ 小会话与大上下文各压缩一次，确认上下文环使用压缩后估算值且小会话为中性提示；⑥ fork 后确认源会话不被切走、分支工具在目标 cwd 执行；⑦ 手机 PWA 验证模型/档位、权限仅 `default`、提问预填与取消语义。真实 Electron 视觉、真机设备、真实供应商鉴权和 Windows 全量仍需人工验收。

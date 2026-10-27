@@ -202,3 +202,5 @@
 473. **引擎内联思考标签残片必须在渲染层兜底且只摘整行契约（强制）**：引擎把推理内联在正文流里时（opencode / omp 等），主进程 `ThinkSplitter` 只负责分流；渲染层**必须**对漏出的残片兜底，唯一实现是 `@shared/thinkTagResidue.stripThinkTagResidue`（桌面 `MdRender` / 手机 `MdShell` / 共享 `ThinkingRevealWindow` 三处接线），且**只摘「整行仅由 `<think>` / `</think>` 组成」的行**（≤3 空格缩进、围栏外）。**严禁**用无条件正则全量剥离 —— 那会删空行内代码与围栏代码块里的引用，重演 2026-09-18「正文/引用被当真标签」事故；围栏判定必须复用 `@shared/mdFence.analyzeFences`，不得另写第二判据。
 
 477. **目录型引擎缓存身份隔离与扩展 UI 自由文本原文保真契约（强制）**：目录型引擎的模型缓存必须以**真实 CLI identity** 为键共存，并维护明确权威入口；无 identity 的失败结果不得回落旧 authority，配置快照必须用单调 revision 对账，空段或旧 revision 不得清空已成功的新目录。扩展 UI 的 `input` / `editor` 自由文本必须在输入、传输、适配器回喂、落库、fold、乐观回显与远端投影全链逐字节保留；`trim` 只可服务于空值/肯定词判断，严禁改写提交值，取消必须与作答分流。
+
+478. **引擎品牌字形必须使用官方 mark 原样内联契约（强制）**：引擎图标必须取官方 logo 的 path / 多 path / 品牌色原样内联，**严禁自绘近似字形**；多 path 或固定品牌色的引擎走 `EngineIcon` 专用分支（数据仍由 `@shared/engineGlyphs` 单一真源提供），`ENGINE_GLYPH_PATHS` 只收单 path 且随 `currentColor` 的引擎，`EngineGlyphId` 与键集同步收窄。新引擎接入时 parity 矩阵 `registry.engineGlyphs` 必须如实登记：走专用分支的引擎写 `waived` + 机制级理由，不得以「已注册」冒充单 path 覆盖。

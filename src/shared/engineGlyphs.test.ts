@@ -1,7 +1,8 @@
 /**
- * @shared/engineGlyphs 真源守门测试：6 个引擎字形 path + 3 组渐变 + 拱线
- * 逐一比对**迁移前指纹**（FNV-1a 64），并钉死键集合 = EngineId 去掉 antigravity
- * （antigravity 走 AGY_ARCH_PATH 的 stroke 分支，不在单 path 表内）。
+ * @shared/engineGlyphs 真源守门测试：6 个单 path 引擎字形 + pi 官方三色 mark
+ * + 3 组渐变 + 拱线逐一比对**迁移前指纹**（FNV-1a 64），并钉死键集合 =
+ * EngineId 去掉 antigravity / pi（antigravity 走 AGY_ARCH_PATH 的 stroke 分支，
+ * pi 走 PI_MARK_PATHS 的多 path 分支，均不在单 path 表内）。
  *
  * 指纹用本地纯函数而非 node:crypto —— src/shared/** 受 check-reuse R2「零平台依赖」门禁约束。
  */
@@ -9,7 +10,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { EngineId } from './types';
-import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, type EngineGlyphId } from './engineGlyphs';
+import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, type EngineGlyphId } from './engineGlyphs';
 
 function fingerprint(input: string): string {
   let h = 0xcbf29ce484222325n;
@@ -28,8 +29,6 @@ const PATH_FINGERPRINTS: Record<EngineGlyphId, string> = {
   'omp': '24a47fcf8ac395a9',
   claude: '28f2999d9f995a7c',
   dsh: 'ee2dbb84f81fb75b',
-  // pi：自绘 π 字形（新增引擎，无迁移前指纹 —— 首次登记即当前值）。
-  pi: '90e05e4267a1369e',
 };
 
 /** 迁移前录制的拱线 / 渐变指纹（JSON 序列化串）。 */
@@ -41,16 +40,23 @@ const STOP_FINGERPRINTS = {
 };
 
 describe('@shared/engineGlyphs 字形数据真源', () => {
-  it('键集合 = EngineId 去掉 antigravity（无缺无多）', () => {
-    const expected: Array<Exclude<EngineId, 'antigravity'>> = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh', 'pi'];
+  it('键集合 = EngineId 去掉 antigravity / pi（无缺无多）', () => {
+    const expected: Array<Exclude<EngineId, 'antigravity' | 'pi'>> = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh'];
     expect([...Object.keys(ENGINE_GLYPH_PATHS)].sort()).toEqual([...expected].sort());
   });
 
-  it('7 个引擎 path 字节未漂移', () => {
+  it('6 个引擎 path 字节未漂移', () => {
     for (const [id, expected] of Object.entries(PATH_FINGERPRINTS)) {
       const d = ENGINE_GLYPH_PATHS[id as EngineGlyphId];
       expect({ id, fp: fingerprint(d) }, `引擎 ${id} 字形漂移：${fingerprint(d)} ≠ ${expected}`).toEqual({ id, fp: expected });
     }
+  });
+
+  it('pi 官方三色 mark 字节未漂移（logo-auto.svg 原样）', () => {
+    expect(PI_MARK_VIEWBOX).toBe('0 0 800 800');
+    expect(fingerprint(JSON.stringify(PI_MARK_PATHS))).toBe('51b1afa59f52464f');
+    expect(PI_MARK_PATHS.map((p) => p.fill)).toEqual(['#F09082', '#4D9ABF', '#F1BE58']);
+    for (const p of PI_MARK_PATHS) expect(p.fill).toMatch(/^#[0-9a-f]{6}$/i);
   });
 
   it('antigravity 拱线 + 三组品牌渐变字节未漂移', () => {

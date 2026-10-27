@@ -12,7 +12,7 @@ import { act, createElement, type ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
 
-import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS } from '@shared/engineGlyphs';
+import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX } from '@shared/engineGlyphs';
 import { BRAND_LOGOS, brandSpecFor as sharedBrandSpecFor, brandSpecForFilename as sharedBrandSpecForFilename, type BrandLogoKey } from '@shared/fileBrandLogos';
 
 import { EngineIcon } from './EngineIcon';
@@ -107,7 +107,13 @@ describe('引擎字形壳 → @shared/engineGlyphs（唯一真源贯通）', () 
       expect(el.tagName.toLowerCase()).toBe('svg');
       expect(el.getAttribute('aria-hidden')).toBe('true');
       expect(el.getAttribute('width')).toBe('14');
-      if (id === 'antigravity') {
+      if (id === 'pi') {
+        expect(el.getAttribute('viewBox')).toBe(PI_MARK_VIEWBOX);
+        expect([...el.querySelectorAll('path')].map((p) => [p.getAttribute('d'), p.getAttribute('fill')])).toEqual(
+          PI_MARK_PATHS.map((p) => [p.d, p.fill]),
+        );
+        expect(el.querySelectorAll('stop')).toHaveLength(0);
+      } else if (id === 'antigravity') {
         expect(el.getAttribute('viewBox')).toBe('0 0 24 24');
         expect(el.getAttribute('fill')).toBe('none');
         const path = el.querySelector('path');

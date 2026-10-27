@@ -1,13 +1,14 @@
 /**
  * EngineIcon — 引擎品牌字形 React 壳（codex=OpenAI 结、kimi=K 字、
- * opencode=块状光标、omp=π 渐变、claude=珊瑚橙星、dsh=鲸鱼、antigravity=渐变拱线）。
+ * opencode=块状光标、omp=π 渐变、claude=珊瑚橙星、dsh=鲸鱼、antigravity=渐变拱线、
+ * pi=官方三色像素 π）。
  * path / 渐变色标真源在 @shared/engineGlyphs（桌面 / 移动唯一一份），改字形只改 shared；
  * 本文件只保留渲染分支。
  */
 
 import { useId } from 'react';
 
-import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS } from '@shared/engineGlyphs';
+import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX } from '@shared/engineGlyphs';
 import { coerceEngineId } from '@shared/types';
 
 type EngineId = string;
@@ -56,6 +57,16 @@ export function EngineIcon({
           </linearGradient>
         </defs>
         <path d={ENGINE_PATHS['omp']} />
+      </svg>
+    );
+  }
+  // pi：官方三色像素 π（logo-auto.svg 原样内联），固定品牌色不随主题。
+  if (id === 'pi') {
+    return (
+      <svg width={size} height={size} viewBox={PI_MARK_VIEWBOX} aria-hidden="true" className={className}>
+        {PI_MARK_PATHS.map((p) => (
+          <path key={p.d} d={p.d} fill={p.fill} />
+        ))}
       </svg>
     );
   }

@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { EngineInfo } from '../rpc/protocol';
-import { ENGINE_GLYPH_PATHS } from '@shared/engineGlyphs';
+import { PI_MARK_PATHS } from '@shared/engineGlyphs';
 import { EnginePicker } from './EnginePicker';
 import { useI18nStore } from '../i18n';
 
@@ -83,7 +83,9 @@ describe('EnginePicker 公共组件', () => {
 
     const piBtn = Array.from(host.querySelectorAll('button')).find((b) => (b.textContent ?? '').trim() === 'Pi');
     expect(piBtn).toBeDefined();
-    expect(piBtn?.querySelector('path')?.getAttribute('d')).toBe(ENGINE_GLYPH_PATHS.pi);
+    expect([...(piBtn?.querySelectorAll('path') ?? [])].map((p) => [p.getAttribute('d'), p.getAttribute('fill')])).toEqual(
+      PI_MARK_PATHS.map((p) => [p.d, p.fill]),
+    );
     await act(async () => {
       piBtn?.click();
     });

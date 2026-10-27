@@ -385,7 +385,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     antigravity: W('表按 Exclude<EngineId, "antigravity"> 收窄：agy 走专用 AGY_ARCH_PATH 描边分支，刻意不在本表'),
     claude: R,
     dsh: R,
-    pi: R,
+    pi: W('pi 品牌 mark 走 PI_MARK_PATHS 官方三色多 path 分支（表按 Exclude 收窄，刻意不在单 path 表内），图标仍由 EngineIcon 渲染'),
   },
   'registry.engineHintKeys': { kimi: R, codex: R, opencode: R, 'omp': R, antigravity: R, claude: R, dsh: R,   pi: R,
   },
