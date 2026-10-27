@@ -33,6 +33,8 @@ import { createPortal } from 'react-dom';
 
 import { isPointInRect, pickAnchorRectIndex, type AnchorPointLike, type AnchorRectLike } from '@shared/tooltipAnchor';
 
+import { useAirspaceIntersection } from '../hooks/useAirspaceIntersection';
+
 type Side = 'top' | 'bottom' | 'left' | 'right';
 type Align = 'start' | 'center' | 'end';
 
@@ -66,6 +68,23 @@ interface TipProps {
    */
   interactive?: boolean;
   children: ReactElement;
+}
+
+/**
+ * interactive 浮层的 airspace 登记（契约 445）：只有内容型浮层（可滚动目录卡等）
+ * 可能伸进右侧原生网页视图区域，此时需要登记 popover reason 让原生 view 让位。
+ * 普通文本提示 `pointer-events:none` 且面积极小，**不订阅**（否则每个 tooltip 都挂
+ * 一份 store 订阅，密集列表里成本不可接受）。单独成组件正是为了条件挂载。
+ */
+function InteractiveTipAirspace({
+  tipRef,
+  active,
+}: {
+  tipRef: React.RefObject<HTMLDivElement | null>;
+  active: boolean;
+}): null {
+  useAirspaceIntersection(tipRef, active, 'popover', 'tip.interactive');
+  return null;
 }
 
 /** 计算 tooltip 位置，返回 { top, left, actualSide, arrowOffset } */
@@ -511,6 +530,7 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
   return (
     <>
       {trigger}
+      {mounted && interactive && <InteractiveTipAirspace tipRef={tipRef} active={visible} />}
       {mounted && createPortal(
         <div
           ref={tipRef}

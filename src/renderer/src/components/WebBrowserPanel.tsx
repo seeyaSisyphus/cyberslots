@@ -30,6 +30,7 @@ import WebErrorReportReview from './WebErrorReportReview';
 import WebRecordingReview from './WebRecordingReview';
 import PopoverSurface from './PopoverSurface';
 import { useChatStore } from '../store/chatStore';
+import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { useAirspaceHidden, useAirspaceLayer } from '../store/airspaceStore';
 import { useWebAcceptStore } from '../store/webAcceptStore';
 import { useWebExternalAnnotateStore } from '../store/webExternalAnnotateStore';
@@ -100,6 +101,9 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   // 布局同步通道的唤起源之一：侧栏收展是 300ms 纯位移动画（ResizeObserver 接不住），
   // 仅作 effect 依赖触发重跑，组件体内不直接消费。
   const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
+  // 侧栏可拖拽调宽（224~420）：拖拽期每一帧都会改变 dock 的屏幕矩形，必须作为
+  // bounds 同步 effect 的唤起源逐帧重报，否则原生 WebContentsView 会滞后/穿模。
+  const sidebarWidth = useSidebarLayoutStore((s) => s.sidebarWidth);
   // 右侧 panel 开合：DockReveal 收窄/展开期间子树仍挂载，但 WebBrowserPanel
   // 自身 width 不变、ResizeObserver 不触发 —— 把 open 作为唤起源，逐帧跟上
   // 裁剪矩形，WCV 才能与 panel 动画同步收放（否则动画结束卸载时才突然消失）。
@@ -304,7 +308,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
       window.removeEventListener('resize', wake);
       if (raf) cancelAnimationFrame(raf);
     };
-  }, [sessionId, hasView, hidden, popped, sidebarCollapsed, panelOpen]);
+  }, [sessionId, hasView, hidden, popped, sidebarCollapsed, sidebarWidth, panelOpen]);
 
   // 卸载/切走：确保 view 归零（单可见不变量由主进程兜底，这里主动报 null 更干净）。
   useEffect(() => () => {

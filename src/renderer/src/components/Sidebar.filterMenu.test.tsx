@@ -24,7 +24,7 @@ describe('FilterMenu 筛选菜单浮层规范与交互测试', () => {
     document.body.innerHTML = '';
   });
 
-  it('点击筛选按钮：弹层通过 createPortal 渲染到 document.body，且使用 fixed 定位与右锚定', async () => {
+  it('点击筛选按钮：弹层经 PopoverSurface 渲染到 document.body（airspace 宿主 + fixed + z-50 + 同心圆角）', async () => {
     const root = createRoot(container);
     roots.push(root);
     await act(async () => {
@@ -48,8 +48,15 @@ describe('FilterMenu 筛选菜单浮层规范与交互测试', () => {
 
     const menuInBody = document.body.querySelector('.w-52') as HTMLDivElement | null;
     expect(menuInBody).not.toBeNull();
-    expect(menuInBody!.style.position).toBe('fixed');
-    expect(menuInBody!.style.zIndex).toBe('50');
+    // 迁移到 PopoverSurface 后（契约 445）：定位由原语统一承担 —— 面板带
+    // data-airspace-popover 宿主标记与 fixed 类，不再写内联 position/zIndex；
+    // 层叠仍由调用点显式透传（z-50 面板 / z-40 遮罩）。
+    expect(menuInBody!.hasAttribute('data-airspace-popover')).toBe(true);
+    expect(menuInBody!.className).toContain('fixed');
+    expect(menuInBody!.className).toContain('z-50');
+    // 契约 259：外框 18px 同心圆角 + p-1.5 内边距（内项 rounded-xl）。
+    expect(menuInBody!.className).toContain('rounded-[18px]');
+    expect(menuInBody!.className).toContain('p-1.5');
 
     // 验证包含核心筛选项
     expect(menuInBody!.textContent).toContain('更新时间');

@@ -16,6 +16,7 @@ import { Bot, ChevronDown, FileDiff, FolderTree, Globe, MessagesSquare, Monitor,
 
 import type { SessionMeta } from '@shared/types';
 import { useChatStore, type TerminalTab } from '../store/chatStore';
+import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { useWebAcceptStore } from '../store/webAcceptStore';
 import { useT } from '../i18n';
 import { activeFirstRoots, sessionWorkspaceRoots } from '../workspaceContext';
@@ -180,10 +181,11 @@ export default function RightDock({
 
   // 网页调试模式（chatStore.dockFocus）：进入时记住当前面板宽度并拉到「窗口宽 - 420」，
   // 退出时按记忆恢复；settings 里的用户宽度全程不动。
-  // 放大期间用户手动展开侧栏时，必须把侧栏 256px 从可用宽度里扣掉：否则 panel 仍按
+  // 放大期间用户手动展开侧栏时，必须把侧栏实际宽度从可用宽度里扣掉：否则 panel 仍按
   // 侧栏收起时的宽布局，DockReveal 只能裁边，面板看起来像被对话区盖住。
   const dockFocus = useChatStore((s) => s.dockFocus);
   const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
+  const sidebarWidth = useSidebarLayoutStore((s) => s.sidebarWidth);
   const panelWidthRef = useRef(panelWidth);
   panelWidthRef.current = panelWidth;
 
@@ -206,14 +208,15 @@ export default function RightDock({
     const applyFocusWidth = (): void => {
       // 进入放大前只记一次原始宽度；侧栏展开/窗口 resize 都不得覆盖它。
       if (dockFocusRestoreWidth === null) dockFocusRestoreWidth = panelWidthRef.current;
-      // 420 = 中间对话区保底 340 + 右 rail/margin；侧栏展开时再让出 256。
-      const sidebar = sidebarCollapsed ? 0 : 256;
+      // 420 = 中间对话区保底 340 + 右 rail/margin；侧栏展开时再让出其当前宽度
+      // （可拖拽调宽 224~420，硬编码 256 会在扩宽后把对话区挤没）。
+      const sidebar = sidebarCollapsed ? 0 : sidebarWidth;
       setPanelWidth(clampPanelWidth(window.innerWidth - 420 - sidebar));
     };
     applyFocusWidth();
     window.addEventListener('resize', applyFocusWidth);
     return () => window.removeEventListener('resize', applyFocusWidth);
-  }, [dockFocus, sidebarCollapsed]);
+  }, [dockFocus, sidebarCollapsed, sidebarWidth]);
 
   // tab 描述集中生成（顺序 = 展示顺序）。
   const tabs: TabDesc[] = [];

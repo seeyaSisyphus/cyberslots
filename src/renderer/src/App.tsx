@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 
 import { useChatStore } from './store/chatStore';
+import { SIDEBAR_WIDTH_DEFAULT, useSidebarLayoutStore } from './store/sidebarLayoutStore';
 import { useRaceStore } from './store/raceStore';
 import { useNotificationStore } from './store/notificationStore';
 import type { ResolvedMode, ThemeMode } from '@shared/types';
@@ -44,6 +45,8 @@ import { useAirspaceAudit } from './hooks/useAirspaceAudit';
 import { MOTION_OVERLAY, resolveMotionMs } from './lib/motionTokens';
 import { IconButton } from './components/IconButton';
 import ConfirmActionDialog from './components/ConfirmActionDialog';
+import LayerRoot from './layers/LayerRoot';
+import { anyOverlayOpen } from './layers/layerStore';
 
 /** system 模式按 OS 明暗实时解析（监听 prefers-color-scheme 变化）。 */
 function useResolvedMode(mode: ThemeMode): ResolvedMode {
@@ -111,6 +114,12 @@ export default function App(): JSX.Element {
   const motionPack = useChatStore((s) => s.settings?.motionPack);
   const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useChatStore((s) => s.toggleSidebar);
+  // 侧栏可拖拽调宽：宽度真源在 sidebarLayoutStore（localStorage cs.sidebarWidth 持久化），
+  // 这里只负责外层占位与右缘拖拽条；收起仍走动态负 margin-left（严禁 transform，见下方注释）。
+  const sidebarWidth = useSidebarLayoutStore((s) => s.sidebarWidth);
+  const setSidebarWidth = useSidebarLayoutStore((s) => s.setSidebarWidth);
+  const resizeDrag = useRef<{ startX: number; startWidth: number } | null>(null);
+  const [resizing, setResizing] = useState(false);
   const searchOpen = useChatStore((s) => s.sidebarSearchOpen);
   const [peek, setPeek] = useState(false);
   const [bootPhase, setBootPhase] = useState<'boot' | 'leaving' | 'done'>('boot');
@@ -192,6 +201,8 @@ export default function App(): JSX.Element {
       // Ctrl+F 文件内搜索兜底（含焦点在文件树行上的场景），不误开侧栏会话搜索。
       // 焦点在其他可编辑区（如聊天输入框）时维持全局行为不动。
       if (key === 'f' && !isEditableTarget(el) && document.querySelector('[data-file-preview-ready]')) return;
+      // 浮层打开时 Ctrl+F 不再生成一个被盖住的不可见搜索框；已打开搜索框时仍允许关闭。
+      if (key === 'f' && anyOverlayOpen() && !useChatStore.getState().sidebarSearchOpen) return;
       if (key === 'd') {
         e.preventDefault();
         void useChatStore.getState().openDashboard();
@@ -244,6 +255,31 @@ export default function App(): JSX.Element {
       .webSyncSessions(sessions.map((s) => ({ id: s.id, root: s.cwd ?? '', archived: !!s.archived })))
       .catch(() => undefined);
   }, [sessions]);
+
+  // 侧栏右缘拖拽调宽：逐帧只写内存（persist:false），松手才落盘 localStorage；
+  // 拖拽期关闭 margin-left 过渡（60fps 跟手）。双击精确复位默认 256px。
+  const onResizeDown = (e: React.PointerEvent<HTMLDivElement>): void => {
+    e.preventDefault();
+    resizeDrag.current = { startX: e.clientX, startWidth: sidebarWidth };
+    setResizing(true);
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+  const onResizeMove = (e: React.PointerEvent<HTMLDivElement>): void => {
+    const d = resizeDrag.current;
+    if (!d) return;
+    setSidebarWidth(d.startWidth + (e.clientX - d.startX), { persist: false });
+  };
+  const onResizeUp = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (!resizeDrag.current) return;
+    resizeDrag.current = null;
+    setResizing(false);
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    // 松手落盘本次最终宽度（拖拽期只改内存，避免每帧同步 IO）。
+    setSidebarWidth(useSidebarLayoutStore.getState().sidebarWidth);
+  };
+  const onResizeReset = (): void => {
+    setSidebarWidth(SIDEBAR_WIDTH_DEFAULT);
+  };
 
   // 折叠态：悬停左缘热区 → 浮出侧栏；移开延迟收起；常驻展开走标题栏固定按钮。
   const peekEnter = (): void => {
@@ -328,10 +364,26 @@ export default function App(): JSX.Element {
             不用 overflow/transform 容器 — 它们会裁剪越界弹层（齿轮菜单子菜单）、
             劫持 fixed 定位（菜单点击关闭背景、工作区对话框）。 */}
         <div
-          className={`flex h-full shrink-0 transition-[margin-left] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] ${sidebarCollapsed ? '-ml-64' : 'ml-0'
-            }`}
+          style={{ marginLeft: sidebarCollapsed ? -sidebarWidth : 0 }}
+          className={`relative flex h-full shrink-0 ${
+            resizing ? '' : 'transition-[margin-left] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)]'
+          }`}
         >
           <Sidebar />
+          {/* 右缘隐形拖拽条（复用 RightDock 的 setPointerCapture 模式）：hover 显淡金线，
+              双击精确复位 256px。收起态不渲染（此时侧栏不可见，拖拽条也无意义）。 */}
+          {!sidebarCollapsed && (
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={t('resizeSidebar')}
+              onPointerDown={onResizeDown}
+              onPointerMove={onResizeMove}
+              onPointerUp={onResizeUp}
+              onDoubleClick={onResizeReset}
+              className="absolute inset-y-0 -right-[3px] z-20 w-1.5 cursor-col-resize touch-none transition-colors duration-150 hover:bg-accent/40 active:bg-accent/60"
+            />
+          )}
         </div>
 
         {sidebarCollapsed && (
@@ -342,8 +394,10 @@ export default function App(): JSX.Element {
             <div
               onMouseEnter={peekEnter}
               onMouseLeave={peekLeave}
-              className={`absolute bottom-0 left-0 top-0 z-30 shadow-2xl transition-[margin-left,opacity] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] ${peek ? 'ml-0 opacity-100' : '-ml-64 opacity-0'
-                }`}
+              style={{ marginLeft: peek ? 0 : -sidebarWidth }}
+              className={`absolute bottom-0 left-0 top-0 z-30 shadow-2xl transition-[margin-left,opacity] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] ${
+                peek ? 'opacity-100' : 'opacity-0'
+              }`}
             >
               <Sidebar overlay />
             </div>
@@ -371,6 +425,7 @@ export default function App(): JSX.Element {
         <UsageView />
       </div>
 
+      <LayerRoot scope="window" />
       <ScheduledView />
       <WorktreeDeleteDialog />
       <WorktreeMergePanel />

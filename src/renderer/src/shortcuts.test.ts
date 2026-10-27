@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import type { SessionMeta } from '@shared/types';
 
 import { DEFAULT_FILTER, useChatStore } from './store/chatStore';
+import { useSidebarLayoutStore } from './store/sidebarLayoutStore';
 import { installGlobalShortcuts, orderedSessionIds } from './shortcuts';
 
 const meta = (id: string, patch: Partial<SessionMeta> = {}): SessionMeta => ({
@@ -127,6 +128,204 @@ describe('快捷键 Alt+W / Alt+P · 二级工作区与项目全量展开折叠'
     } finally {
       uninstall();
       useChatStore.setState(prev);
+    }
+  });
+});
+
+describe('快捷键 Alt 导航 · 与侧栏真实渲染树序同源', () => {
+  it('Pinned → Workspaces → Projects → Chats（组内走分支序），折叠态整段让位', () => {
+    const prev = useChatStore.getState();
+    const ws = { id: 'ws-1', name: 'W', folders: ['D:\\w'], createdAt: 10 };
+    try {
+      useChatStore.setState({
+        sessions: [
+          meta('chat', { updatedAt: 1 }),
+          meta('proj', { cwd: 'D:\\proj\\one', chatMode: 'work', updatedAt: 2 }),
+          meta('ws-sess', { workspaceId: 'ws-1', chatMode: 'work', updatedAt: 3 }),
+          meta('pin', { pinned: true, updatedAt: 4 }),
+        ],
+        settings: { ...prev.settings!, workspaces: [ws] },
+        filter: DEFAULT_FILTER,
+        worktreePending: {},
+        wsCollapsed: false,
+        projCollapsed: false,
+        collapsedWorkspaces: {},
+        collapsedProjects: {},
+      });
+      // 旧实现按「单层时间排序」会给 ['pin'?] 之外的跨组乱序；现在严格按渲染树序。
+      expect(orderedSessionIds()).toEqual(['pin', 'ws-sess', 'proj', 'chat']);
+
+      // 一级 Workspaces 折叠 → 组内会话退出导航序列（与眼睛看到的顺序一致）。
+      useChatStore.setState({ wsCollapsed: true });
+      expect(orderedSessionIds()).toEqual(['pin', 'proj', 'chat']);
+
+      // 二级工作区折叠同理。
+      useChatStore.setState({ wsCollapsed: false, collapsedWorkspaces: { 'ws-1': true } });
+      expect(orderedSessionIds()).toEqual(['pin', 'proj', 'chat']);
+    } finally {
+      useChatStore.setState({
+        sessions: prev.sessions,
+        settings: prev.settings,
+        filter: prev.filter,
+        worktreePending: prev.worktreePending,
+        wsCollapsed: prev.wsCollapsed,
+        projCollapsed: prev.projCollapsed,
+        collapsedWorkspaces: prev.collapsedWorkspaces,
+        collapsedProjects: prev.collapsedProjects,
+      });
+    }
+  });
+});
+
+describe('快捷键 F2 · 选中会话原位重命名信号', () => {
+  it('F2 广播 sidebarRenameRequest（不切走会话）；无选中会话时静默', () => {
+    const prev = useChatStore.getState();
+    const uninstall = installGlobalShortcuts();
+    try {
+      useChatStore.setState({
+        sessions: [meta('a')],
+        activeSessionId: 'a',
+        settingsOpen: false,
+        usageOpen: false,
+        cronOpen: false,
+        archivedOpen: false,
+        sidebarSearchOpen: false,
+        agySwitchFor: null,
+      });
+      useSidebarLayoutStore.setState({ sidebarRenameRequest: null });
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F2', bubbles: true }));
+      expect(useSidebarLayoutStore.getState().sidebarRenameRequest).toMatchObject({ sessionId: 'a' });
+      expect(useChatStore.getState().activeSessionId).toBe('a');
+
+      // 无选中会话：不产生请求（nonce 保持不变）。
+      const nonce = useSidebarLayoutStore.getState().sidebarRenameRequest!.nonce;
+      useChatStore.setState({ activeSessionId: null });
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F2', bubbles: true }));
+      expect(useSidebarLayoutStore.getState().sidebarRenameRequest!.nonce).toBe(nonce);
+    } finally {
+      uninstall();
+      useChatStore.setState({
+        sessions: prev.sessions,
+        activeSessionId: prev.activeSessionId,
+        settings: prev.settings,
+        settingsOpen: prev.settingsOpen,
+        usageOpen: prev.usageOpen,
+        cronOpen: prev.cronOpen,
+        archivedOpen: prev.archivedOpen,
+        sidebarSearchOpen: prev.sidebarSearchOpen,
+        agySwitchFor: prev.agySwitchFor,
+      });
+    }
+  });
+});
+
+describe('快捷键 Alt 导航 · 折叠/分页/分支折叠的会话不可达（可见性同源）', () => {
+  it('一级 Pinned / Chats 折叠后不进入序列；再展开恢复', () => {
+    const prev = useChatStore.getState();
+    try {
+      useChatStore.setState({
+        sessions: [meta('pin', { pinned: true, updatedAt: 9 }), meta('chat', { updatedAt: 8 })],
+        settings: { ...prev.settings!, workspaces: [] },
+        filter: DEFAULT_FILTER,
+        worktreePending: {},
+        wsCollapsed: false,
+        projCollapsed: false,
+        collapsedWorkspaces: {},
+        collapsedProjects: {},
+      });
+      useSidebarLayoutStore.setState({ pinnedCollapsed: false, chatsCollapsed: false, collapsedBranches: new Set(), groupVisibleLimits: {} });
+      expect(orderedSessionIds()).toEqual(['pin', 'chat']);
+
+      useSidebarLayoutStore.setState({ pinnedCollapsed: true });
+      expect(orderedSessionIds()).toEqual(['chat']);
+
+      useSidebarLayoutStore.setState({ pinnedCollapsed: false, chatsCollapsed: true });
+      expect(orderedSessionIds()).toEqual(['pin']);
+    } finally {
+      useSidebarLayoutStore.setState({ pinnedCollapsed: false, chatsCollapsed: false, collapsedBranches: new Set(), groupVisibleLimits: {} });
+      useChatStore.setState({
+        sessions: prev.sessions,
+        settings: prev.settings,
+        filter: prev.filter,
+        worktreePending: prev.worktreePending,
+        wsCollapsed: prev.wsCollapsed,
+        projCollapsed: prev.projCollapsed,
+        collapsedWorkspaces: prev.collapsedWorkspaces,
+        collapsedProjects: prev.collapsedProjects,
+      });
+    }
+  });
+
+  it('组内「展开更多」分页遮住的会话不进入序列；放大上限后才可达', () => {
+    const prev = useChatStore.getState();
+    const w = { id: 'ws-many', name: 'Many', folders: ['D:\\many'], createdAt: 10 };
+    const many = Array.from({ length: 12 }, (_, i) =>
+      meta(`m${i}`, { workspaceId: 'ws-many', chatMode: 'work', updatedAt: 1000 - i, createdAt: i }),
+    );
+    try {
+      useChatStore.setState({
+        sessions: many,
+        settings: { ...prev.settings!, workspaces: [w] },
+        filter: DEFAULT_FILTER,
+        worktreePending: {},
+        wsCollapsed: false,
+        projCollapsed: false,
+        collapsedWorkspaces: {},
+        collapsedProjects: {},
+      });
+      useSidebarLayoutStore.setState({ pinnedCollapsed: false, chatsCollapsed: false, collapsedBranches: new Set(), groupVisibleLimits: {} });
+      expect(orderedSessionIds()).toEqual(many.slice(0, 10).map((m) => m.id));
+
+      useSidebarLayoutStore.setState({ groupVisibleLimits: { 'ws:ws-many': 12 } });
+      expect(orderedSessionIds()).toEqual(many.map((m) => m.id));
+    } finally {
+      useSidebarLayoutStore.setState({ groupVisibleLimits: {}, collapsedBranches: new Set() });
+      useChatStore.setState({
+        sessions: prev.sessions,
+        settings: prev.settings,
+        filter: prev.filter,
+        worktreePending: prev.worktreePending,
+        wsCollapsed: prev.wsCollapsed,
+        projCollapsed: prev.projCollapsed,
+        collapsedWorkspaces: prev.collapsedWorkspaces,
+        collapsedProjects: prev.collapsedProjects,
+      });
+    }
+  });
+
+  it('嵌套分支折叠后后代不进入序列', () => {
+    const prev = useChatStore.getState();
+    try {
+      useChatStore.setState({
+        sessions: [
+          meta('p', { updatedAt: 20 }),
+          meta('c', { parentId: 'p', updatedAt: 10 }),
+        ],
+        settings: { ...prev.settings!, workspaces: [] },
+        filter: DEFAULT_FILTER,
+        worktreePending: {},
+        wsCollapsed: false,
+        projCollapsed: false,
+        collapsedWorkspaces: {},
+        collapsedProjects: {},
+      });
+      useSidebarLayoutStore.setState({ pinnedCollapsed: false, chatsCollapsed: false, collapsedBranches: new Set(), groupVisibleLimits: {} });
+      expect(orderedSessionIds()).toEqual(['p', 'c']);
+
+      useSidebarLayoutStore.setState({ collapsedBranches: new Set(['p']) });
+      expect(orderedSessionIds()).toEqual(['p']);
+    } finally {
+      useSidebarLayoutStore.setState({ collapsedBranches: new Set(), groupVisibleLimits: {} });
+      useChatStore.setState({
+        sessions: prev.sessions,
+        settings: prev.settings,
+        filter: prev.filter,
+        worktreePending: prev.worktreePending,
+        wsCollapsed: prev.wsCollapsed,
+        projCollapsed: prev.projCollapsed,
+        collapsedWorkspaces: prev.collapsedWorkspaces,
+        collapsedProjects: prev.collapsedProjects,
+      });
     }
   });
 });

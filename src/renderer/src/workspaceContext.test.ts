@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { activeFirstRoots, pathBaseName, pathKey, sessionProjectKey, sessionWorkspaceRoots, worktreeDisplayRoot } from './workspaceContext';
+import { activeFirstRoots, liveProjectKeys, pathBaseName, pathKey, sessionProjectKey, sessionWorkspaceRoots, worktreeDisplayRoot } from './workspaceContext';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 
 const meta = (cwd: string, roots?: string[], workspaceId?: string): SessionMeta => ({
@@ -89,5 +89,39 @@ describe('workspaceContext', () => {
     expect(pathBaseName('C:/Users/me/proj/')).toBe('proj');
     expect(pathBaseName('C:\\proj')).toBe('proj');
     expect(pathBaseName('')).toBe('');
+  });
+});
+
+describe('liveProjectKeys · 全组折叠动作目标集合（文案与动作单一真源）', () => {
+  const ws = (id: string): WorkspaceInfo => ({ id, name: id, folders: [`C:\\${id}`], createdAt: 0 });
+  const proj = (id: string, patch: Partial<SessionMeta> = {}): SessionMeta => ({
+    ...meta('C:\\proj\\one'),
+    id,
+    chatMode: 'work',
+    ...patch,
+  });
+
+  it('归档会话、工作区归属会话不进入目标集合；项目键 pathKey 归一化', () => {
+    const keys = liveProjectKeys(
+      [
+        proj('live', { cwd: 'D:\\Live\\Active' }),
+        proj('dup', { cwd: 'd:/live/active' }),
+        proj('old', { cwd: 'D:\\Old\\Archived', archived: true }),
+        proj('ws', { cwd: 'D:\\Ws\\Inside', workspaceId: 'ws-1' }),
+        proj('chat', { cwd: 'D:\\Chat\\Only', chatMode: 'chat' }),
+        // 非侧栏成员（赛马角色 / sidechat 分支）与置顶会话：项目组里根本不渲染它们，
+        // 目标集合必须同口径排除，否则隐藏项目会左右「全部折叠/展开」的文案。
+        proj('race', { cwd: 'D:\\Hidden\\Race', raceId: 'r1' }),
+        proj('side', { cwd: 'D:\\Hidden\\Side', sidechat: true }),
+        proj('pin', { cwd: 'D:\\Hidden\\Pin', pinned: true }),
+        proj('none', { cwd: '' }),
+      ],
+      [ws('ws-1')],
+    );
+    expect([...keys]).toEqual(['d:/live/active']);
+  });
+
+  it('项目集合为空（全是归档会话）时返回空集，供 UI 隐藏「全部折叠/展开」入口', () => {
+    expect(liveProjectKeys([proj('old', { cwd: 'D:\\Old', archived: true })], [])).toEqual(new Set());
   });
 });

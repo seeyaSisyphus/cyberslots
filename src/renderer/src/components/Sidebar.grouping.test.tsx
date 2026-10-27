@@ -191,6 +191,17 @@ describe('applyFilter · 引擎启动态不归入「进行中」状态筛选', (
   });
 });
 
+describe('applyFilter · 后台任务仍在跑的会话归「进行中」', () => {
+  it('running 筛选包含 bg 会话；done 筛选排除它（互斥，同一会话不得两处都在）', () => {
+    const bg = meta('bg', { status: 'idle' });
+    const bgSet = new Set(['bg']);
+    expect(applyFilter([bg], { ...DEFAULT_FILTER, status: 'running' }, {}, [bg], bgSet).map((s) => s.id)).toEqual(['bg']);
+    expect(applyFilter([bg], { ...DEFAULT_FILTER, status: 'done' }, {}, [bg], bgSet).map((s) => s.id)).toEqual([]);
+    // 无 bg 集合时行为不变（旧调用点/单测不受影响）
+    expect(applyFilter([bg], { ...DEFAULT_FILTER, status: 'done' }, {}).map((s) => s.id)).toEqual(['bg']);
+  });
+});
+
 describe('RowIndicator · 引擎启动态不显示任何图标（防误判未读小黄点）', () => {
   it('starting 单独出现时不渲染任何状态圆点或图标，仅渲染时间文本', async () => {
     const host = document.createElement('div');
@@ -493,7 +504,10 @@ describe('filterEmptyGroups · 隐藏无对话的工作区/项目', () => {
     const archivedProject = meta('arch', { cwd: 'C:\\old-project', chatMode: 'work', archived: true, updatedAt: 1 });
     const g = groupSessions([live], [emptyWs, liveWs], [live, archivedProject]);
 
-    expect(g.workspaces.map((x) => x.workspace.id)).toEqual(['empty', 'live']);
+    // 工作区按家族活跃度动态排序（受 filter.sort 控制）：live 组内有最近活动
+    // （updatedAt 3）→ 排在只有空实体的 empty 之前；切「创建时间」才恢复创建序
+    // （见下方「工作区动态活跃排序」用例）。
+    expect(g.workspaces.map((x) => x.workspace.id)).toEqual(['live', 'empty']);
     expect(g.projects.map((x) => x.name)).toEqual(['old-project']);
 
     const hidden = filterEmptyGroups(g, true);
@@ -502,12 +516,12 @@ describe('filterEmptyGroups · 隐藏无对话的工作区/项目', () => {
 
     const shown = filterEmptyGroups(g, false);
     expect(shown).toBe(g);
-    expect(shown.workspaces.map((x) => x.workspace.id)).toEqual(['empty', 'live']);
+    expect(shown.workspaces.map((x) => x.workspace.id)).toEqual(['live', 'empty']);
     expect(shown.projects.map((x) => x.name)).toEqual(['old-project']);
 
     // 刚创建的空工作区临时豁免，避免创建后立即从侧栏消失。
     const kept = filterEmptyGroups(g, true, new Set([emptyWs.id]));
-    expect(kept.workspaces.map((x) => x.workspace.id)).toEqual(['empty', 'live']);
+    expect(kept.workspaces.map((x) => x.workspace.id)).toEqual(['live', 'empty']);
     expect(kept.projects).toEqual([]);
   });
 });

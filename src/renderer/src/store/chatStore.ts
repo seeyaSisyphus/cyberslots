@@ -75,7 +75,7 @@ import { buildRecordingSelectionText } from '@shared/selectionChips';
 import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/dismissedRails';
 import { isContextOverflow } from '@shared/contextWindowNotice';
 import type { WebAnnotation, WebAnnotationEvent, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalAnnotationPayload, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
-import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
+import { liveProjectKeys, pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { ABS_PATH_RE, isPathInsideAnyRoot } from '@shared/localLinks';
 import { rootAffinityOf, sessionRootsOf } from '@shared/sessionRoots';
 import { type ChipDraftSnapshot } from '../chipMarkers';
@@ -2646,14 +2646,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   toggleAllProjectsCollapse() {
     const s = get();
-    const wsIds = new Set((s.settings?.workspaces ?? []).map((w) => w.id));
-    const projectKeys = new Set<string>();
-    for (const m of s.sessions) {
-      if (m.archived) continue;
-      if (m.workspaceId && wsIds.has(m.workspaceId)) continue;
-      const raw = sessionProjectKey(m);
-      if (raw) projectKeys.add(pathKey(raw));
-    }
+    // 目标集合与侧栏按钮文案判据共用同一真源（workspaceContext.liveProjectKeys）：
+    // 排除归档会话与工作区归属会话，保证「看到什么就折叠/展开什么」。
+    const projectKeys = liveProjectKeys(s.sessions, s.settings?.workspaces ?? []);
     if (projectKeys.size === 0) return;
     const allExpanded = Array.from(projectKeys).every((k) => !s.collapsedProjects[k]);
     const nextCollapsed = allExpanded;

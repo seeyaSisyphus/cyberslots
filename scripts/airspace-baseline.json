@@ -92,51 +92,6 @@
       "reviewBy": "2026-11-20"
     },
     {
-      "signature": "src/renderer/src/components/Sidebar.tsx|A|fixed inset-0 z-10",
-      "file": "src/renderer/src/components/Sidebar.tsx",
-      "rule": "A",
-      "count": 1,
-      "snippet": "<div className=\"fixed inset-0 z-10\" onClick={() => setOpen(false)} />",
-      "reason": "侧栏引擎/筛选/设置菜单的透明 fixed 遮罩 + body portal；位于左栏，够不到右侧 dock。",
-      "reviewBy": "2026-11-20"
-    },
-    {
-      "signature": "src/renderer/src/components/Sidebar.tsx|A|fixed inset-0 z-10 overlay-out overlay-in",
-      "file": "src/renderer/src/components/Sidebar.tsx",
-      "rule": "A",
-      "count": 1,
-      "snippet": "<div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />",
-      "reason": "侧栏引擎/筛选/设置菜单的透明 fixed 遮罩 + body portal；位于左栏，够不到右侧 dock。",
-      "reviewBy": "2026-11-20"
-    },
-    {
-      "signature": "src/renderer/src/components/Sidebar.tsx|A|fixed inset-0 z-40 overlay-out overlay-in",
-      "file": "src/renderer/src/components/Sidebar.tsx",
-      "rule": "A",
-      "count": 1,
-      "snippet": "<div className={`fixed inset-0 z-40 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />",
-      "reason": "侧栏引擎/筛选/设置菜单的透明 fixed 遮罩 + body portal；位于左栏，够不到右侧 dock。",
-      "reviewBy": "2026-11-20"
-    },
-    {
-      "signature": "src/renderer/src/components/Sidebar.tsx|B|<> <div className=\"fixed inset-0 z-10\" onClick={() => setOpen(false)} /> <div style={dropStyle()} className={`z-20 max-h#a603d0eac7",
-      "file": "src/renderer/src/components/Sidebar.tsx",
-      "rule": "B",
-      "count": 1,
-      "snippet": "createPortal( <> <div className=\"fixed inset-0 z-10\" onClick={() => setOpen(false)} /> <div style={dropStyle()} className={`z-20 max-h-[70vh] overflow-y-auto ${worktreeTarget ? 'w-…",
-      "reason": "侧栏引擎/筛选/设置菜单的透明 fixed 遮罩 + body portal；位于左栏，够不到右侧 dock。",
-      "reviewBy": "2026-11-20"
-    },
-    {
-      "signature": "src/renderer/src/components/Sidebar.tsx|B|<> <div className={`fixed inset-0 z-40 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} /> <di#dfb2f12533",
-      "file": "src/renderer/src/components/Sidebar.tsx",
-      "rule": "B",
-      "count": 1,
-      "snippet": "createPortal( <> <div className={`fixed inset-0 z-40 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} /> <div style={dropStyle()} className={`w-52 max-h-[…",
-      "reason": "侧栏引擎/筛选/设置菜单的透明 fixed 遮罩 + body portal；位于左栏，够不到右侧 dock。",
-      "reviewBy": "2026-11-20"
-    },
-    {
       "signature": "src/renderer/src/components/Tip.tsx|B|<div ref={tipRef} role=\"tooltip\" className={leaving ? 'tip-out' : 'tip-in'} {...(interactive ? { onPointerEnter: () => {#3750a5f1bc",
       "file": "src/renderer/src/components/Tip.tsx",
       "rule": "B",
@@ -256,6 +211,18 @@
         "src/renderer/src/components/workspace/FileTree.tsx|B|<div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-o#4ecaddecfc"
       ],
       "reason": "清理已迁移/删除浮层的 5 条失效基线；保留并追加历史"
+    },
+    {
+      "date": "2026-10-27",
+      "action": "prune",
+      "signatures": [
+        "src/renderer/src/components/Sidebar.tsx|A|fixed inset-0 z-10",
+        "src/renderer/src/components/Sidebar.tsx|A|fixed inset-0 z-10 overlay-out overlay-in",
+        "src/renderer/src/components/Sidebar.tsx|A|fixed inset-0 z-40 overlay-out overlay-in",
+        "src/renderer/src/components/Sidebar.tsx|B|<> <div className=\"fixed inset-0 z-10\" onClick={() => setOpen(false)} /> <div style={dropStyle()} className={`z-20 max-h#a603d0eac7",
+        "src/renderer/src/components/Sidebar.tsx|B|<> <div className={`fixed inset-0 z-40 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} /> <di#dfb2f12533"
+      ],
+      "reason": "prune stale baseline entries"
     }
   ]
 }

@@ -14,9 +14,16 @@
 
 import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from './store/chatStore';
+import { useSidebarLayoutStore } from './store/sidebarLayoutStore';
 import { useRaceStore } from './store/raceStore';
 import { useWebSendGateStore } from './store/webSendGateStore';
-import { applyFilter, isSidebarMember } from './components/Sidebar';
+import {
+  applyFilter,
+  filterEmptyGroups,
+  flattenVisibleSidebarIds,
+  groupSessions,
+  isSidebarMember,
+} from './components/sidebar/sidebarModel';
 
 // ------------------------------------------------------------ 守卫 predicate
 
@@ -56,13 +63,38 @@ export const focusComposer = (): void => composerHandler?.focus();
 
 // ------------------------------------------------------------ 会话导航
 
-/** 侧栏可见顺序的会话 id 序列（复用侧栏 applyFilter：排序/筛选口径一致）。
+/** 侧栏可见顺序的会话 id 序列（与侧栏真实渲染树序同源，`flattenVisibleSidebarIds`
+ *  单一真源）：Pinned → Workspaces → Projects → Chats，组内走 arrange 分支序，
+ *  折叠态（一级分类 / 二级工作区项目）与展示集合同源 —— 消除 Alt+↑/↓ 跨组乱跳。
  *  成员口径必须与 Sidebar 展示集同源：不入侧栏的 sidechat 分支与赛马角色会话
- *  不能进序列，否则 Alt+↑/↓、Alt+N 会跳进侧栏里根本不存在的对话；
- *  家族宇宙同样传全量，保证与侧栏同一时刻的冒泡排序一致。export：单测断言导航序列用。 */
+ *  不能进序列，否则会跳进侧栏里根本不存在的对话；家族宇宙同样传全量，
+ *  保证与侧栏同一时刻的冒泡排序一致。export：单测断言导航序列用。 */
 export const orderedSessionIds = (): string[] => {
   const s = useChatStore.getState();
-  return applyFilter(s.sessions.filter(isSidebarMember), s.filter, s.worktreePending, s.sessions).map((m) => m.id);
+  const bgRunning = new Set<string>();
+  for (const [id, ui] of Object.entries(s.ui)) {
+    const bg = ui.bgPending;
+    if (bg && bg.alive + bg.pending > 0) bgRunning.add(id);
+  }
+  const visible = applyFilter(s.sessions.filter(isSidebarMember), s.filter, s.worktreePending, s.sessions, bgRunning);
+  const groups = filterEmptyGroups(
+    groupSessions(visible, s.settings?.workspaces ?? [], s.sessions, s.filter.sort),
+    s.filter.hideEmptyGroups,
+  );
+  // 可见性态（一级 Pinned/Chats 折叠、二级分页上限、嵌套分支折叠）与渲染同源：
+  // 全部住在 sidebarLayoutStore，折叠/分页遮住的会话不会被 Alt+↑/↓ 命中。
+  const layout = useSidebarLayoutStore.getState();
+  return flattenVisibleSidebarIds(groups, {
+    pinnedCollapsed: layout.pinnedCollapsed,
+    chatCollapsed: layout.chatsCollapsed,
+    wsCollapsed: s.wsCollapsed,
+    projCollapsed: s.projCollapsed,
+    collapsedWorkspaces: s.collapsedWorkspaces,
+    collapsedProjects: s.collapsedProjects,
+    groupVisibleLimits: layout.groupVisibleLimits,
+    collapsedBranches: layout.collapsedBranches,
+    allSessions: s.sessions,
+  });
 };
 
 const cycleSession = (dir: 1 | -1): void => {
@@ -252,6 +284,21 @@ export function installGlobalShortcuts(): () => void {
         e.preventDefault();
         focusComposer();
       }
+      return;
+    }
+
+    // F2：选中会话原位重命名（不切走会话；输入框内按下同样生效）。
+    // 请求经 store 广播给 SessionRow，由命中行把标题切成紧凑输入框。
+    if (e.key === 'F2' && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+      if (inTerminal(target) || inCodeMirror(target)) return;
+      if (anyOverlayOpen() || useRaceStore.getState().activeRaceId) return;
+      const s = useChatStore.getState();
+      const id = s.activeSessionId;
+      if (!id) return;
+      const meta = s.sessions.find((m) => m.id === id);
+      if (!meta || meta.archived) return;
+      e.preventDefault();
+      useSidebarLayoutStore.getState().requestSidebarRename(id);
       return;
     }
 

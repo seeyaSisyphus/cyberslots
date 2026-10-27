@@ -16,18 +16,27 @@
  * **z / backdropZ 由调用点显式透传**：迁移不得改变层叠。
  */
 
-import { useLayoutEffect, useRef, useState, type CSSProperties, type RefObject, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
 import { useAirspaceIntersection, useLayoutWake } from '../hooks/useAirspaceIntersection';
 import { useDismissOnAncestorScroll } from '../hooks/useDismissOnAncestorScroll';
 
-export type PopoverAlign = 'bottom-start' | 'bottom-end' | 'top-start' | 'top-end' | 'left-end';
+export type PopoverAlign =
+  | 'bottom-start'
+  | 'bottom-end'
+  | 'top-start'
+  | 'top-end'
+  | 'left-end'
+  | 'right-start'
+  | 'right-end';
 
 const POSITION_POLL_MS = 250;
 const EDGE_GAP = 8;
 
-function computePosition(anchor: DOMRect, align: PopoverAlign, gap: number): CSSProperties {
+type AnchorRect = { left: number; top: number; right: number; bottom: number };
+
+function computePosition(anchor: AnchorRect, align: PopoverAlign, gap: number): CSSProperties {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   switch (align) {
@@ -42,6 +51,12 @@ function computePosition(anchor: DOMRect, align: PopoverAlign, gap: number): CSS
     case 'left-end':
       // 向左展开：菜单右缘贴在锚点左缘再留 gap。
       return { top: anchor.top, right: Math.max(EDGE_GAP, vw - anchor.left + gap) };
+    case 'right-start':
+      // 向右展开（dsh 模式子菜单 / 齿轮二级菜单）：菜单左缘贴锚点右缘，顶边对齐。
+      return { top: anchor.top, left: anchor.right + gap };
+    case 'right-end':
+      // 向右展开且底边对齐（齿轮「主题」这类向下压的二级菜单）。
+      return { bottom: vh - anchor.bottom + gap, left: anchor.right + gap };
   }
 }
 
@@ -62,12 +77,15 @@ export default function PopoverSurface({
   backdropClassName = '',
   leaving = false,
   animated = true,
+  fitViewport = false,
+  flipMinBelow = 0,
   onDismiss,
   source = 'popover',
   children,
 }: {
   /** 传动画值（open || leaving），让 reason 与离场动画都活到面板卸载。 */
   open: boolean;
+  /** 元素锚点（按钮 / 行 / 行卡片）。 */
   anchorRef: RefObject<HTMLElement | null>;
   align?: PopoverAlign;
   gap?: number;
@@ -82,6 +100,17 @@ export default function PopoverSurface({
   leaving?: boolean;
   /** 默认 true；无动效调用点传 false（或自带动效类）。 */
   animated?: boolean;
+  /**
+   * 视口自适应：面板测量后若向下越出视口、且上方空间更宽裕则翻转到锚点上方；
+   * 水平方向同样按面板实测宽度夹进视口。默认关闭（迁移既有调用点不改行为）。
+   */
+  fitViewport?: boolean;
+  /**
+   * 与 fitViewport 配合的「翻转阈值」：锚点下方可用高度低于该值、且上方更宽裕时
+   * 强制向上翻转（契约「上下文浮层防遮挡」要求右键菜单下方不足 430px 即 Flip-Up，
+   * 而不是等菜单真的放不下才翻）。
+   */
+  flipMinBelow?: number;
   /** 提供时渲染透明遮罩并点击关闭。 */
   onDismiss?: () => void;
   source?: string;
@@ -91,16 +120,40 @@ export default function PopoverSurface({
   const wake = useLayoutWake();
   const [position, setPosition] = useState<CSSProperties>({ top: EDGE_GAP, right: EDGE_GAP });
 
+  const measure = useCallback((): void => {
+    const anchor: AnchorRect | null = anchorRef.current ? anchorRef.current.getBoundingClientRect() : null;
+    if (!anchor) {
+      // 锚点缺失只发生在瞬时挂载：放右上角，绝不落在 (0,0)。
+      setPosition((prev) => (samePosition(prev, { top: EDGE_GAP, right: EDGE_GAP }) ? prev : { top: EDGE_GAP, right: EDGE_GAP }));
+      return;
+    }
+    let next = computePosition(anchor, align, gap);
+    const panel = popRef.current;
+    if (fitViewport && panel) {
+      const vh = window.innerHeight;
+      const vw = window.innerWidth;
+      const h = panel.offsetHeight;
+      const w = panel.offsetWidth;
+      if (next.top !== undefined) {
+        const below = vh - EDGE_GAP - (anchor.bottom + gap);
+        const needsFlip = h > below || (flipMinBelow > 0 && below < flipMinBelow);
+        if (needsFlip) {
+          const above = anchor.top - gap - EDGE_GAP;
+          if (above > below) {
+            next = { ...next, top: undefined, bottom: vh - anchor.top + gap };
+          }
+        }
+      }
+      if (next.left !== undefined && w > 0) {
+        const left = Number(next.left);
+        next = { ...next, left: Math.max(EDGE_GAP, Math.min(left, vw - EDGE_GAP - w)) };
+      }
+    }
+    setPosition((prev) => (samePosition(prev, next) ? prev : next));
+  }, [anchorRef, align, gap, fitViewport, flipMinBelow]);
+
   useLayoutEffect(() => {
     if (!open) return;
-    const measure = (): void => {
-      const anchor = anchorRef.current;
-      // 锚点缺失只发生在瞬时挂载：放右上角，绝不落在 (0,0)。
-      const next = anchor
-        ? computePosition(anchor.getBoundingClientRect(), align, gap)
-        : { top: EDGE_GAP, right: EDGE_GAP };
-      setPosition((prev) => (samePosition(prev, next) ? prev : next));
-    };
     measure();
     // 侧栏/dock 的 300ms 纯位移动画没有 resize 事件，靠 transition/animation
     // 结束事件 + 轮询把位置追上；wake 变化（effect 重跑）即时对齐。
@@ -113,7 +166,14 @@ export default function PopoverSurface({
       document.removeEventListener('animationend', onMotionEnd, true);
       window.clearInterval(timer);
     };
-  }, [open, align, gap, anchorRef, wake]);
+  }, [open, measure, wake]);
+
+  // fitViewport 需要面板实测尺寸才能决定翻转：每次提交后再量一次（samePosition
+  // 守卫使其收敛，不会自激）。未开启时零额外成本。
+  useLayoutEffect(() => {
+    if (!open || !fitViewport) return;
+    measure();
+  });
 
   // 只在自身矩形真的伸进 dock 原生 view 区域时隐藏网页。
   useAirspaceIntersection(popRef, open, 'popover', source);
