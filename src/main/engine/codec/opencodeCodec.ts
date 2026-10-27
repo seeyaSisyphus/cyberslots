@@ -42,6 +42,7 @@ import { sleep } from '../../util/async';
 import { subagentGoalText, subagentResultText, tallySubagentCard, type SubagentTally } from './subagentCard';
 import { NativeInjectFailure, type NativeCodec, type NativeCodecContext, type NativeCodecStats } from './types';
 import { DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES, inlineImages, type InlineImageData } from './inlineImages';
+import { answeredLabel, toolResultBody } from './nativeShared';
 
 /** 未完成/失败工具的 output 前置标记（与 claudeCodec / codexCodec / ompCodec **同口径**）。 */
 const UNFINISHED_MARK = '（未完成/被中断）';
@@ -161,25 +162,6 @@ export function opencodeV2ToolCall(
       // 编造更具体的工具名反而会误导）。
       return { name: 'shell', input: { command: m.title } };
   }
-}
-
-/** 工具结果正文：IR 的 `content.text` / `content.patch` **全文，不截断**（本档相对
- *  文本种子的核心增益）。两者都在时并列；都不在时返回空串（调用方给占位）。
- *  **子代理卡不走这里**：它用 `./subagentCard` 的 `subagentResultText`。 */
-function toolResultBody(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): string {
-  const parts: string[] = [];
-  const text = m.content?.text?.trim();
-  const patch = m.content?.patch?.trim();
-  if (text) parts.push(text);
-  if (patch && patch !== text) parts.push(patch);
-  return parts.join('\n\n');
-}
-
-/** 权限/提问的作答标签（与另四个 codec **同口径**、各自独立）。 */
-function answeredLabel(options: { optionId: string; name: string }[], id?: string): string {
-  if (!id) return '未回答';
-  if (id === '__cancelled__') return '未回答（已取消）';
-  return options.find((o) => o.optionId === id)?.name ?? id;
 }
 
 /**

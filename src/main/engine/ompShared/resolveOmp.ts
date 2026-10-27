@@ -145,6 +145,18 @@ export function readOmpSnapshotAsync(explicitPath?: string): Promise<OmpConfigSn
   return probeVersionAsync(explicitPath).then((version) => buildOmpSnapshot(explicitPath, version));
 }
 
+/** 从 OMP stderr 提取根因行：前 7 行常是 Bun 压缩源码/栈，真正的 `error:` 在后面。
+ *  只保留事实行，避免把整段源码 dump 塞进错误卡或日志。 */
+export function extractOmpErrorLine(stderr: string): string {
+  const lines = stderr
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/^\d+\s*\|/.test(line) && !line.startsWith('file://') && !line.startsWith('at ') && !line.startsWith('Node.js'));
+  const root = lines.find((line) => /^(?:error:|Warning:|Schema error:|Failed to load config file)/i.test(line));
+  const picked = root ?? lines[lines.length - 1] ?? '';
+  return picked.slice(0, 1_000);
+}
+
 /** 拉取模型目录（`omp models --json --no-extensions`）并归一化。
  *  无凭据时目录为空（probe-omp-findings §4）— 调用方用「引擎默认」兑底。
  *  兼容多种输出形态（数组 / {models} / {providers:{models}}），字段宽松解析。
@@ -184,7 +196,7 @@ export function fetchOmpCatalog(explicitPath?: string): Promise<OmpCatalog> {
 		try {
 			done({ models: normalizeCatalog(JSON.parse(out)) });
 		} catch {
-			done({ error: err.trim().slice(0, 300) || L('模型目录解析失败（可能未登录/无凭据）', 'Failed to parse the model catalog (possibly not logged in / no credentials)') });
+			done({ error: extractOmpErrorLine(err) || L('模型目录解析失败（可能未登录/无凭据）', 'Failed to parse the model catalog (possibly not logged in / no credentials)') });
 		}
 	});
 	return promise;

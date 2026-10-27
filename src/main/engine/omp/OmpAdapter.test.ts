@@ -33,6 +33,7 @@ vi.mock('./identity', async (importOriginal) => {
 });
 
 import type { EngineEvent, PermissionMode } from '@shared/types';
+import { parseCompaction } from '@shared/compaction';
 
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
@@ -886,6 +887,114 @@ describe('OmpAdapter conformance fixture 来源锚点', () => {
     // 无 thinkingLevel 的帧不臆断：不产事件（宁缺勿猜）。
     as.handleFrame({ type: 'thinking_level_changed' });
     expect(events.filter((e) => e.type === 'thinking.update').length).toBe(t.length);
+    void adapter.dispose();
+  });
+});
+
+// ---------------------------------------------------------- 压缩卡标准指标形态
+//
+// 2026-10-26 用户报障：omp 的压缩卡只剩「已压缩上下文（压缩前 310210 tokens）」——
+// 既没有 `before (pct) → after (pct)` 前后对比行，也没有右侧「−X 已释放」，与
+// claude / kimi / codex 的标准形态不一致。根因：omp 两条压缩回执都**只带
+// `tokensBefore`**（手动 `CompactionResult` / 自动 `auto_compaction_end.result`，
+// 32 报告 §06c + 28 号 §5），旧实现直接把「压缩前 N」写成自由文案，双端
+// `CompactionCardView` 的 `parseCompaction` 认不出指标 → 落无指标兜底。
+// 修法：压缩后补读一次 `contextUsage`（28 号 §5 的展示口径）当 after，
+// 再走共享 `formatCompactionTitle` 出标准形态。
+
+describe('OmpAdapter 压缩卡标准指标形态', () => {
+  const compactCards = (events: EngineEvent[]): ToolUpsert[] =>
+    events.filter((e): e is ToolUpsert => e.type === 'tool.upsert' && e.toolKind === 'compact');
+
+  it('★ 手动压缩：回执 tokensBefore + 压缩后 contextUsage → before (pct) → after (pct) · 释放 X', async () => {
+    const { adapter, events, transport } = makeAdapter();
+    transport.request = async (cmd) => {
+      transport.requests.push(cmd);
+      if (cmd.type === 'compact') return { success: true, data: { tokensBefore: 310_210 } };
+      if (cmd.type === 'get_session_stats') {
+        // 压缩后真值（引擎在压缩边界立即重算；28 号 §5：与 entry.tokensAfter 精确相等或差几十）。
+        return { success: true, data: { contextUsage: { tokens: 41_893, contextWindow: 1_000_000 } } };
+      }
+      return { success: true, data: {} };
+    };
+    await adapter.compact();
+    const card = compactCards(events).at(-1);
+    expect(card?.status).toBe('completed');
+    expect(card?.title).toBe('已压缩上下文：310k (31.0%) → 41.9k (4.2%) · 释放 268k (26.8%)');
+    // 卡面能出「前后对比行 / 已释放」全靠 parseCompaction 认得这些指标 —— 标题形态即契约。
+    expect(parseCompaction(card?.title)).toMatchObject({
+      status: 'completed',
+      isAuto: false,
+      beforeTokens: '310k',
+      beforePct: '31.0%',
+      afterTokens: '41.9k',
+      afterPct: '4.2%',
+      savedTokens: '268k',
+      savedPct: '26.8%',
+    });
+    // 压缩后水位同时回灌占用环（卡面说释放了，环不能停在压缩前高位）。
+    expect(events.filter((e) => e.type === 'usage.update').at(-1)).toMatchObject({
+      used: 41_893,
+      size: 1_000_000,
+    });
+    void adapter.dispose();
+  });
+
+  it('★ 压缩后水位补读失败：只报前值、绝不编造 after（不冒认「释放」）', async () => {
+    const { adapter, events, transport } = makeAdapter();
+    transport.request = async (cmd) => {
+      transport.requests.push(cmd);
+      if (cmd.type === 'compact') return { success: true, data: { tokensBefore: 310_210 } };
+      return { success: false, error: 'stats unavailable' };
+    };
+    await adapter.compact();
+    const card = compactCards(events).at(-1);
+    expect(card?.status).toBe('completed');
+    // 只报前值：不得出现「→ N」「释放 X」，否则就是拿不存在的读数编造收益。
+    expect(card?.title).toBe('已压缩上下文（压缩前 310k tokens）');
+    const parsed = parseCompaction(card?.title);
+    expect(parsed?.beforeTokens).toBeUndefined();
+    expect(parsed?.afterTokens).toBeUndefined();
+    expect(parsed?.savedTokens).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('★ 自动压缩：auto_compaction_end 同样补读后值（标准自动压缩形态，收卡在补读之后）', async () => {
+    const { adapter, as, events, transport } = makeAdapter();
+    transport.request = async (cmd) => {
+      transport.requests.push(cmd);
+      if (cmd.type === 'get_session_stats') {
+        return { success: true, data: { contextUsage: { tokens: 6_733, contextWindow: 200_000 } } };
+      }
+      return { success: true, data: {} };
+    };
+    as.handleFrame({ type: 'auto_compaction_start', reason: 'overflow', action: 'context-full' });
+    as.handleFrame({ type: 'auto_compaction_end', aborted: false, willRetry: true, result: { tokensBefore: 49_796 } });
+    // 收卡排在补读之后（异步）→ 让补读链路跑完再断言。
+    await flush();
+    const card = compactCards(events).at(-1);
+    expect(card?.status).toBe('completed');
+    expect(card?.title).toBe('已自动压缩上下文：49.8k (24.9%) → 6.7k (3.4%) · 释放 43.1k (21.5%)');
+    void adapter.dispose();
+  });
+
+  it('★ 失败回合的自动压缩（实拍 tokensBefore:0）：不拿 0 当前值编造「0 → N」', async () => {
+    const { adapter, as, events, transport } = makeAdapter();
+    transport.request = async (cmd) => {
+      transport.requests.push(cmd);
+      if (cmd.type === 'get_session_stats') {
+        return { success: true, data: { contextUsage: { tokens: 7_531, contextWindow: 16_384 } } };
+      }
+      return { success: true, data: {} };
+    };
+    // 28 号 §4 附注：失败回合 usage 全 0 → result.tokensBefore 恒为 0。
+    as.handleFrame({ type: 'auto_compaction_start', reason: 'overflow', action: 'context-full' });
+    as.handleFrame({ type: 'auto_compaction_end', aborted: false, willRetry: true, result: { tokensBefore: 0 } });
+    await flush();
+    const card = compactCards(events).at(-1);
+    expect(card?.status).toBe('completed');
+    // 0 是「未知」而非「压了 0」→ 退化为纯标记（卡面不铺自相矛盾的前后对比）。
+    expect(card?.title).toBe('已自动压缩上下文');
     void adapter.dispose();
   });
 });

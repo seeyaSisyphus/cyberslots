@@ -27,6 +27,7 @@ import { app } from 'electron';
 import type { OpencodeCatalog, OpencodeModelEntry } from '@shared/types';
 import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
+import { EngineStartError } from '../engineError';
 import { log } from '../../log/logger';
 import { findFreePort } from '../../util/net';
 import { resolveOpencodeCli, rejectNonV2, probeOpencodeVersion } from './resolveOpencode';
@@ -140,7 +141,18 @@ export class OpencodeServerHost {
   private async start(): Promise<string> {
     // v1 CLI 会被 v2 路径静默喂成「零事件」——启动前显式拒绝，给出可行动文案。
     const bad = rejectNonV2(probeCliVersion());
-    if (bad) throw new Error(bad);
+    if (bad) {
+      throw new EngineStartError(
+        {
+          source: 'engine',
+          cause: 'engine',
+          impact: 'blocking',
+          phase: 'version-gate',
+          code: 'opencode.protocol-unsupported',
+        },
+        bad,
+      );
+    }
 
     const port = await findFreePort();
     this.password = randomBytes(16).toString('hex');

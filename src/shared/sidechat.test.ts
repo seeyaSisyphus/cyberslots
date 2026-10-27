@@ -17,7 +17,9 @@ import { SIDECHAT_GUARD, sidechatIsolation, sidechatNeedsGuard } from './sidecha
 // @ts-expect-error vite/client 类型不在 tsconfig.node 的 types 中；vitest 运行时提供 import.meta.glob
 const SIDECHAT_CONSUMERS = import.meta.glob(
   [
-    '/src/renderer/src/store/chatStore.ts',
+    // 路由（plan/guard/none）的唯一判点：分支创建期在主进程收口
+    // （`applySidechatDefaults`）。e5dc05cf 起渲染层不再自行判路由。
+    '/src/main/engine/SessionManager.ts',
     '/src/main/remote/rpcHandler.ts',
     '/src/renderer/src/components/SideChatPanel.tsx',
   ],
@@ -53,9 +55,12 @@ describe('sidechatIsolation（引擎级三态，判路由）', () => {
 });
 
 describe('双端消费点源码断言（保留的 4 处源码断言之一）', () => {
-  it('★ 桌面 chatStore 与主进程 rpcHandler 都调用 sidechatIsolation（改回硬编码即红）', () => {
+  it('★ 主进程 SessionManager 判路由调用 sidechatIsolation（改回硬编码即红）', () => {
+    // 「路由」谓词的真实消费点：e5dc05cf 把 plan 隔离收口到分支创建期
+    // （`SessionManager.applySidechatDefaults`）。chatStore / rpcHandler 不再自行判
+    // 路由 —— 断言跟着搬，避免钉住已删除的旧消费点（那是假红，不是护栏）。
     expect(Object.keys(SIDECHAT_CONSUMERS).length, '?raw 源码导入失败').toBe(3);
-    for (const rel of ['/src/renderer/src/store/chatStore.ts', '/src/main/remote/rpcHandler.ts']) {
+    for (const rel of ['/src/main/engine/SessionManager.ts']) {
       const src = SIDECHAT_CONSUMERS[rel];
       if (src === undefined) throw new Error(`?raw 源码导入失败：${rel}`);
       expect(src, `${rel} 未调用 sidechatIsolation`).toContain('sidechatIsolation(');

@@ -89,6 +89,8 @@ import { OpencodeAdapter } from './opencode/OpencodeAdapter';
 import { fetchOmpCatalogCached } from './ompShared/resolveOmp';
 import { reconcileOmpToolPlaceholderHistory } from './ompShared/toolPlaceholder';
 import { isModelNotFoundError, pickReplacementModel } from './modelHeal';
+import { attributeStartupError } from './engineError';
+import { redactErrorRaw } from '@shared/errorDetail';
 import { OmpAdapter, OMP_GOAL_OVERLAY_YAML } from './omp/OmpAdapter';
 import { resolveOmpResumeTarget, sameOmpSessionRef } from './omp/resumeTarget';
 import type { HostMcpServerSpec } from './omp/hostToolsBridge';
@@ -2752,7 +2754,7 @@ export class SessionManager {
       // 回退事务中静默收尾（error 红卡会污染已回退干净的会话）；已删除的
       // 会话无宿主直接放行。其余情况给出准确错误（侧栏 error 态 + 错误卡）。
       if (this.sessions.get(s.meta.id) === s && !this.undoingSessions.has(s.meta.id)) {
-        this.reportRuntimeStartFailure(s.meta, Date.now() - startTs, err);
+        this.reportRuntimeStartFailure(s.meta, Date.now() - startTs, err, 'preflight');
       }
       throw err;
     }
@@ -3033,30 +3035,44 @@ export class SessionManager {
       }
       this.flushBackgroundUsage(s.meta.id, adapter ?? s.adapter);
       s.adapter = undefined;
-      this.reportRuntimeStartFailure(s.meta, Date.now() - startTs, err);
+      this.reportRuntimeStartFailure(s.meta, Date.now() - startTs, err, adapter ? 'start' : 'build');
       if (adapter) await adapter.dispose().catch(() => undefined);
       throw err;
     }
   }
 
   /** 运行时启动失败的统一收尾（inner catch 与 spawn 前置闸口共用）：
-   *  error 状态 + 日志 + 渲染层双事件。目录缺失错误 message 已是人话直出，
-   *  其余错误保留「会话启动失败：」前缀标注失败阶段。 */
-  private reportRuntimeStartFailure(meta: SessionMeta, ms: number, err: unknown): void {
+   *  error 状态 + 日志 + 渲染层双事件。归因走 `attributeStartupError()`，
+   *  不再硬编码 source:'client'。 */
+  private reportRuntimeStartFailure(
+    meta: SessionMeta,
+    ms: number,
+    err: unknown,
+    stage: 'preflight' | 'build' | 'start' | 'unknown',
+  ): void {
     meta.status = 'error';
     this.persistMetas();
-    log.error(
-      'session',
-      'engine runtime start failed',
-      { sessionId: meta.id, engine: meta.engine, ms },
-      err,
-    );
-    const raw = err instanceof Error ? err.message : String(err);
     this.forward(meta.id, { type: 'session.status', status: 'error' });
+    const attribution = attributeStartupError(err, stage);
+    const stack = err instanceof Error && err.stack ? redactErrorRaw(err.stack).slice(0, 4_000) : undefined;
+    log.error('session', 'engine runtime start failed', {
+      sessionId: meta.id,
+      engine: meta.engine,
+      ms,
+      cause: attribution.detail.cause,
+      impact: attribution.detail.impact,
+      phase: attribution.detail.phase,
+      code: attribution.detail.code,
+      errorName: err instanceof Error ? err.name : typeof err,
+      message: attribution.message,
+      ...(stack ? { stack } : {}),
+    });
     this.forward(meta.id, {
       type: 'error',
-      source: 'client',
-      message: err instanceof WorkspaceMissingError ? raw : `${L('会话启动失败', 'Session failed to start')}: ${raw}`,
+      source: attribution.detail.source ?? 'client',
+      message: attribution.message,
+      detail: attribution.detail,
+      transient: false,
     });
   }
 

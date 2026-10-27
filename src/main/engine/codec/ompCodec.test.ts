@@ -163,7 +163,8 @@ describe('id 原语：UUIDv7 前 48bit = 毫秒时间戳', () => {
   it('★ 文件名时间戳与 id 的前 48bit 同源（探针实证的合成范式）', () => {
     const { artifact } = encodeOmpTranscript([userMsg('hi')], ctx());
     const path = materializeOmpTranscript(artifact, ctx());
-    const base = path.slice(path.lastIndexOf('\\') + 1);
+    // 分隔符由宿主的 path.join 决定（Windows `\` / POSIX `/`）—— 只取末段，不假定形态。
+    const base = path.slice(Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/')) + 1);
     expect(base).toBe(`${ompSessionFileName(SID, NOW)}`);
     const idInName = base.slice(base.lastIndexOf('_') + 1, -'.jsonl'.length);
     expect(idInName).toBe(SID);

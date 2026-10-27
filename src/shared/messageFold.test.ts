@@ -520,6 +520,40 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(card.detail?.raw?.text).toContain('bad temperature');
   });
 
+  it('error：标准 detail 的 cause/impact/phase/evidence 全量透传（新管线锚点）', () => {
+    const out = fold(
+      [],
+      {
+        type: 'error',
+        turnId: 1,
+        message: 'Claude Code 读取配置失败：/home/u/.claude.json JSON 解析错误',
+        source: 'engine',
+        detail: {
+          source: 'engine',
+          cause: 'engine-config',
+          impact: 'blocking',
+          phase: 'config',
+          configStage: 'parse',
+          evidence: { sourceId: 'claude.state', locator: 'file', displayPath: '~/.claude.json' },
+          messageKey: 'errMsgConfigParse',
+          code: 'claude.config.corrupt',
+        },
+      },
+      ctx,
+    );
+    const detail = (out[0] as Extract<UnifiedMessage, { kind: 'error' }>).detail;
+    expect(detail).toMatchObject({
+      source: 'engine',
+      cause: 'engine-config',
+      impact: 'blocking',
+      phase: 'config',
+      configStage: 'parse',
+      messageKey: 'errMsgConfigParse',
+      code: 'claude.config.corrupt',
+      evidence: { sourceId: 'claude.state', locator: 'file', displayPath: '~/.claude.json' },
+    });
+  });
+
   it('error：完全无诊断信息时不产出 detail（卡面维持旧观感）', () => {
     // 只有 message（引擎未给任何分层字段）—— 例如旧适配器/无诊断信息的错误
     const bare = fold([], { type: 'error', message: 'boom', source: 'engine' }, ctx);
@@ -668,6 +702,29 @@ describe('foldMessages · 原 applyEnvelope 包裹层分支', () => {
     // 无卡可打 → 原样
     const none = fold([], { type: 'turn.retry.scheduled', turnId: 1, retryId: 'r', attempt: 1, maxAttempts: 3, delayMs: 1, nextAt: 1, message: 'm' }, ctx);
     expect(none).toHaveLength(0);
+  });
+
+  it('turn.retry.*：带真实回合号不跨回合改旧卡；-1 卡仍可被认领', () => {
+    const ev = {
+      type: 'turn.retry.scheduled' as const,
+      turnId: 4,
+      retryId: 'r',
+      attempt: 2,
+      maxAttempts: 11,
+      delayMs: 1,
+      nextAt: 1,
+      message: 'm',
+    };
+    // 上一回合的旧错误卡：不得被本回合的重试事件「复活」成「重试中」
+    const old = [err('e-old', 3, '旧错误')];
+    expect(fold(old, ev, ctx)).toBe(old);
+    // 适配器没给回合号（落 -1）的卡：维持历史口径，可被真实回合号认领
+    const legacy = [err('e-legacy', -1, '旧适配器错误')];
+    const adopted = fold(legacy, ev, ctx);
+    expect((adopted[0] as Extract<UnifiedMessage, { kind: 'error' }>).retry).toMatchObject({ attempt: 2, maxAttempts: 11 });
+    // 事件自身也没有回合号（-1）→ 仍取最近一张错误卡（旧行为）
+    const noTurn = fold([err('e5', 5, 'x')], { ...ev, turnId: -1 }, ctx);
+    expect((noTurn[0] as Extract<UnifiedMessage, { kind: 'error' }>).retry).toMatchObject({ attempt: 2 });
   });
 
   it('不处理的事件原样返回（同引用）', () => {

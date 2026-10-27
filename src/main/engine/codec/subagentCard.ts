@@ -19,6 +19,8 @@
 
 import type { UnifiedMessage } from '@shared/types';
 
+import { toolResultBody } from './nativeShared';
+
 /** 子代理卡在 IR 里的形态（各 codec 内部的同名别名都指它）。 */
 export type SubagentCardMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
 
@@ -82,12 +84,8 @@ export function subagentGoalText(m: SubagentCardMsg): string {
  *  文本种子（工具输出 700 字符预览）的核心增益）。两者都在时并列（text 常是
  *  「已编辑」这类短标签，patch 才是真 diff），都不在时返回空串。 */
 export function subagentResultBody(m: SubagentCardMsg): string {
-  const parts: string[] = [];
-  const text = m.content?.text?.trim();
-  const patch = m.content?.patch?.trim();
-  if (text) parts.push(text);
-  if (patch && patch !== text) parts.push(patch);
-  return parts.join('\n\n');
+  // 单一真源：与普通工具卡共用 `./nativeShared.toolResultBody`（契约 202）。
+  return toolResultBody(m);
 }
 
 /**

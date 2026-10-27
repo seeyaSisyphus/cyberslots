@@ -1,0 +1,38 @@
+/**
+ * nativeShared — 原生 transcript codec 的共享纯函数（唯一真源）。
+ *
+ * claude / codex / dsh / omp / opencode 五个 codec 曾各持一份**逐字节相同**的
+ * `answeredLabel` / `toolResultBody`。按契约 202（公共件提取禁止半迁移），实现只在
+ * 本文件一份，codec 一律 `import { … } from './nativeShared'`；`engineParity` 的
+ * `deny.local-answered-label` / `deny.local-tool-result-body` 拦 codec 里的本地
+ * **定义形**复活（`function answeredLabel` / `function toolResultBody`）。
+ */
+
+import type { UnifiedMessage } from '@shared/types';
+
+/** 工具调用消息（IR）。 */
+type ToolCallMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
+
+/** 工具结果正文：IR 的 `content.text` / `content.patch` **全文，不截断** —— 这正是
+ *  原生 transcript 档相对文本种子（工具输出 700 字符预览）的核心增益。两者都在时并列
+ *  （text 常是「已编辑」这类短标签，patch 才是真 diff），都不在时返回空串（调用方给占位）。
+ *  **子代理卡不走这里**：它用 `./subagentCard` 的 `subagentResultText`（多一条
+ *  「派发回执 ≠ 结果」的标注），普通工具卡的口径与它逐字一致。 */
+export function toolResultBody(m: ToolCallMsg): string {
+  const parts: string[] = [];
+  const text = m.content?.text?.trim();
+  const patch = m.content?.patch?.trim();
+  if (text) parts.push(text);
+  if (patch && patch !== text) parts.push(patch);
+  return parts.join('\n\n');
+}
+
+/** 权限/提问的作答标签。**与 historySeed 的私有 formatter（`optionName`）同口径**：
+ *  文本种子与原生 codec 对同一次决策必须给同一句话。该 formatter 模块私有、未导出，
+ *  故 codec 侧以本函数为唯一真源（改口径只改这里）。
+ *  id 缺省 → 未回答；`__cancelled__` → 未回答（已取消）；命中 → 选项名；未命中 → 原 id。 */
+export function answeredLabel(options: { optionId: string; name: string }[], id?: string): string {
+  if (!id) return '未回答';
+  if (id === '__cancelled__') return '未回答（已取消）';
+  return options.find((o) => o.optionId === id)?.name ?? id;
+}

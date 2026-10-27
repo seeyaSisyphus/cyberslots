@@ -20,12 +20,15 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+import { errorActualTypeOf } from '@shared/errorDetail';
 import type { ClaudeConfigSnapshot } from '@shared/types';
 import type { SpawnSpec } from '../kimi/resolveKimi';
 import { builtinAgentEnvOverrides } from '@shared/subagentPresets';
 import { stripModelVariantSuffix } from '@shared/modelName';
 import { classifyEntry } from '../cliInstallType';
 import { newestNpmPackage } from '../npmGlobal';
+import { EngineStartError } from '../engineError';
+import { L } from '../../i18n';
 
 /** 判定入口是否为 JS 脚本（需用 Node 直跑）。 */
 function isJsEntry(p: string): boolean {
@@ -119,9 +122,11 @@ export const SKILL_PROPOSALS_ENV = 'CLAUDE_CODE_SKILL_PROPOSALS';
 export const REMOTE_ENV_TYPE_ENV = 'CLAUDE_CODE_REMOTE_ENVIRONMENT_TYPE';
 const INHERITED_CLAUDE_MARKERS = ['CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION'] as const;
 
-/** 环境开关的真值判定（空串 / 0 / false / off / no = 关闭；其余非空 = 开启）。 */
-function envSwitchOn(value: string | undefined): boolean {
-  if (value === undefined) return false;
+/** 环境开关的真值判定（空串 / 0 / false / off / no = 关闭；其余非空 = 开启）。
+ *  非字符串（用户把 "1" 写成数字 1 / 布尔 / null）一律按「未开启」防御，
+ *  绝不让 `.trim()` 把会话启动炸成 TypeError。 */
+function envSwitchOn(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
   const v = value.trim().toLowerCase();
   return v !== '' && v !== '0' && v !== 'false' && v !== 'off' && v !== 'no';
 }
@@ -134,12 +139,39 @@ function deleteEnvKey(env: NodeJS.ProcessEnv, key: string): void {
   }
 }
 
+/**
+ * Claude Code 本身对 settings.json 的 env 值比较宽容（数字会被字符串化），
+ * 但本程序当前按字符串消费；遇到非字符串时抛类型化错误，让统一处理器出一张
+ * 「本程序读取 Claude Code 配置失败」的卡，而不是裸 TypeError。
+ */
+function throwClaudeEnvType(key: string, value: unknown): never {
+  const type = errorActualTypeOf(value);
+  throw new EngineStartError(
+    {
+      source: 'client',
+      cause: 'app',
+      impact: 'blocking',
+      phase: 'config',
+      configStage: 'shape',
+      code: 'claude.config.type',
+      evidence: {
+        sourceId: 'claude.settings',
+        locator: 'file',
+        displayPath: '~/.claude/settings.json',
+        keyPath: `env.${key}`,
+        actualType: type,
+      },
+    },
+    L(`本程序读取 Claude Code 配置失败：env.${key} 的值类型是 ${type}`, `CyberSlots failed to read Claude Code config: env.${key} has type ${type}`),
+  );
+}
+
 /** 供探针/状态 UI 复用的同一套读取与真值谓词（契约 450：单一真源）。 */
 export function pickSkillProposalEnv(env: Record<string, string | undefined>): string | undefined {
   return pickEnv(env, SKILL_PROPOSALS_ENV);
 }
 
-export function isSkillProposalEnvOn(value: string | undefined): boolean {
+export function isSkillProposalEnvOn(value: unknown): boolean {
   return envSwitchOn(value);
 }
 
@@ -162,7 +194,10 @@ export function applyClaudeSkillProposalPassthrough(
   effectiveEnv: Record<string, string | undefined>,
   settingEnabled = false,
 ): NodeJS.ProcessEnv {
-  const proposalSwitch = pickEnv(effectiveEnv, SKILL_PROPOSALS_ENV);
+  const proposalSwitch: unknown = pickEnv(effectiveEnv, SKILL_PROPOSALS_ENV);
+  if (proposalSwitch !== undefined && typeof proposalSwitch !== 'string') {
+    throwClaudeEnvType(SKILL_PROPOSALS_ENV, proposalSwitch);
+  }
   const userExplicit = proposalSwitch !== undefined;
   // 用户显式关闭优先于应用设置：必须把 spawnEnv 里继承的同名键也删掉，
   // 否则 process.env 的 1 会继续被 CLI 看到（settings env 对该变量不生效）。
@@ -172,9 +207,12 @@ export function applyClaudeSkillProposalPassthrough(
   }
   const enabled = (userExplicit && envSwitchOn(proposalSwitch)) || (!userExplicit && settingEnabled);
   if (!enabled) return spawnEnv;
-  spawnEnv[SKILL_PROPOSALS_ENV] = userExplicit ? (proposalSwitch ?? '1') : '1';
-  const remoteType = pickEnv(effectiveEnv, REMOTE_ENV_TYPE_ENV);
-  if (remoteType && remoteType.trim()) spawnEnv[REMOTE_ENV_TYPE_ENV] = remoteType;
+  spawnEnv[SKILL_PROPOSALS_ENV] = userExplicit ? (proposalSwitch as string) : '1';
+  const remoteType: unknown = pickEnv(effectiveEnv, REMOTE_ENV_TYPE_ENV);
+  if (remoteType !== undefined && typeof remoteType !== 'string') {
+    throwClaudeEnvType(REMOTE_ENV_TYPE_ENV, remoteType);
+  }
+  if (typeof remoteType === 'string' && remoteType.trim()) spawnEnv[REMOTE_ENV_TYPE_ENV] = remoteType;
   else if (settingEnabled) spawnEnv[REMOTE_ENV_TYPE_ENV] = 'local';
   for (const key of INHERITED_CLAUDE_MARKERS) delete spawnEnv[key];
   return spawnEnv;
@@ -346,6 +384,14 @@ function pickEnv(env: Record<string, string | undefined>, key: string): string |
   return hit ? env[hit] : undefined;
 }
 
+/** 读取侧安全字符串化：数字/布尔按 CLI 语义转字符串；null/object 视为未配置。
+ *  这样 `ANTHROPIC_MODEL: 123` 不会在 `.trim()` 处炸掉会话。 */
+function asString(value: unknown): string | undefined {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return undefined;
+}
+
 /** readClaudeEnv 的 settings.env mtime 缓存：settings.json 未变时复用上次解析，
  *  避免用量聚合/视觉匹配等路径逐行重复读盘（resolveClaudeActualModelId 在
  *  usageRows 里按行调用）。进程环境每次现读，保证运行期 env 变化即时生效。 */
@@ -395,7 +441,7 @@ export function readClaudeEnv(): Record<string, string | undefined> {
 /** 自定义模型槽位实际模型 id：只取 ANTHROPIC_CUSTOM_MODEL_OPTION（NAME 仅用于展示，
  *  不下发）；未配置则无 custom 槽位。 */
 export function resolveClaudeCustomModelId(): string | undefined {
-  const id = pickEnv(readClaudeEnv(), 'ANTHROPIC_CUSTOM_MODEL_OPTION')?.trim();
+  const id = asString(pickEnv(readClaudeEnv(), 'ANTHROPIC_CUSTOM_MODEL_OPTION'))?.trim();
   return id || undefined;
 }
 
@@ -420,17 +466,17 @@ export function readClaudeAliasModelMap(): Record<string, ClaudeAliasModelMappin
   const env = readClaudeEnv();
   const out: Record<string, ClaudeAliasModelMapping> = {};
   for (const [alias, key] of CLAUDE_ALIAS_KEYS) {
-    const model = pickEnv(env, `ANTHROPIC_DEFAULT_${key}_MODEL`)?.trim();
+    const model = asString(pickEnv(env, `ANTHROPIC_DEFAULT_${key}_MODEL`))?.trim();
     // 映射回别名自身（如 haiku→haiku）= 未自定义，不出展示名。
     out[alias] =
       model && model !== alias
-        ? { actualId: model, label: pickEnv(env, `ANTHROPIC_DEFAULT_${key}_MODEL_NAME`) || model }
+        ? { actualId: model, label: asString(pickEnv(env, `ANTHROPIC_DEFAULT_${key}_MODEL_NAME`)) || model }
         : { actualId: alias };
   }
   // custom 槽位：存在性/下发值只看 OPTION；展示名 NAME 优先，回退 OPTION。
-  const custom = pickEnv(env, 'ANTHROPIC_CUSTOM_MODEL_OPTION')?.trim();
-  if (custom) out.custom = { actualId: custom, label: pickEnv(env, 'ANTHROPIC_CUSTOM_MODEL_OPTION_NAME')?.trim() || custom };
-  const def = pickEnv(env, 'ANTHROPIC_MODEL')?.trim() || pickEnv(env, 'ANTHROPIC_DEFAULT_MODEL')?.trim();
+  const custom = asString(pickEnv(env, 'ANTHROPIC_CUSTOM_MODEL_OPTION'))?.trim();
+  if (custom) out.custom = { actualId: custom, label: asString(pickEnv(env, 'ANTHROPIC_CUSTOM_MODEL_OPTION_NAME'))?.trim() || custom };
+  const def = asString(pickEnv(env, 'ANTHROPIC_MODEL'))?.trim() || asString(pickEnv(env, 'ANTHROPIC_DEFAULT_MODEL'))?.trim();
   if (def) {
     // default 档若与某别名/custom 指向同一模型（或直接写着别名名 = 跟随该档），复用其展示名。
     const hit = Object.entries(out).find(([a, m]) => m.actualId === def || a === def);

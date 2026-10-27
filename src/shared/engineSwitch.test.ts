@@ -165,6 +165,9 @@ describe('engineSwitch', () => {
     });
   });
 
+  // 契约 469：fullHandoverBlocked 是「全量交接是否必须被拒」的唯一出口判据（主进程硬闸 /
+  // 桌面预检 / 手机预检三端同源）；原生 over 只有估算 > 模型窗口本身才放行，切后由超窗
+  // 行条按 used>size 兜底，(0.75W, W] 预留带仍拒绝。
   describe('fullHandoverBlocked（全量档唯一出口判据）', () => {
     const plan = (over: Partial<{ tier: 'ok' | 'tight' | 'over' | 'unknown'; nativeCapable: boolean; window: number; estTokens: number }> = {}) => ({
       tier: 'over' as const,

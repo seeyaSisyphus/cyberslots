@@ -16,8 +16,8 @@
  *   · **审批是 `extension_ui_request{method:"select"}`**（2 档 Approve/Deny、无
  *     `toolCallId`、无 always 记忆）——能力面如实表态「审批面净回退」，UI 走 2 选项
  *     映射 + `title` 解析 + **帧 id 路由**。
- *   · **RPC 无 `locations` 字段** → 虚拟路径过滤责任回到适配器（本适配器不产
- *     `locations`，`buildToolCard` 内的 `filterLocations` 已兜底）。
+ *   · **RPC 无 `locations` 字段** → start 不凭 args 自拼；终态 `result.details.path`
+ *     可补为 `locations`，统一由 `buildToolCard` 的 `filterLocations` 拦截虚拟路径。
  *   · **上下文水位无事件通道**：`contextUsage` 只在 `get_state` / `get_session_stats`
  *     的响应里 → `usage.update` 由回合收尾后**主动拉取**驱动（非事件驱动）。
  *
@@ -60,6 +60,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { BackgroundLedger } from '../backgroundLedger';
+import { compactionCardTitleText } from '../compactionFormat';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { TurnUsageAccumulator } from '../turnUsage';
@@ -70,7 +71,8 @@ import {
   syntheticCardId,
   type ToolCardContentInput,
 } from '../toolCard';
-import { partitionOmpAttachments, withAttachmentNotes } from './attachmentNotes';
+import { prepareOmpPromptFrame, prepareOmpSteerFrame } from './outboundPayload';
+import { resultText, toolResultLocationsFor } from './toolResult';
 import {
   TOOL_APPROVAL_APPROVE,
   TOOL_APPROVAL_DENY,
@@ -102,6 +104,17 @@ const CONTROL_REQUEST_TIMEOUT_MS = 60_000;
 
 /** 模型目录拉取超时（`get_available_models` 实测 1.65MB / 7 片，比特大但仍是控制面调用）。 */
 const CATALOG_REQUEST_TIMEOUT_MS = 45_000;
+
+/**
+ * 压缩收尾补读「压缩后水位」的上界（`get_session_stats`）。
+ *
+ * omp 的两条压缩回执都只带 `tokensBefore`（手动 `CompactionResult` 无 `tokensAfter`、
+ * 自动 `auto_compaction_end.result` 同 —— 32 报告 §06c / 28 号 §5），压缩后读数只能靠
+ * 压缩边界之后的一次 `contextUsage` 补读。**不能沿用控制面 60s**：补读挡在「收卡」与
+ * 「压缩回合收尾」之前，引擎半死时会让卡片一直转圈 —— 读不到就退化（标题只报前值），
+ * 绝不拿超时换一张卡在 in_progress 的僵尸卡（契约 349）。
+ */
+const COMPACT_AFTER_READ_TIMEOUT_MS = 10_000;
 
 /**
  * 后台账「异步工作」合成 key（`rpc:async:<gen>`）的**绝对生命周期上界**（红线 2：任何
@@ -587,21 +600,6 @@ export function parseTaskResultEnvelopes(text: string): TaskResultEnvelope[] {
     });
   }
   return out;
-}
-
-/** 从工具结果/进度载荷里抽纯文本（`content[]` 的 text 段拼接）。 */
-function resultText(value: unknown): string | undefined {
-  if (typeof value === 'string') return value || undefined;
-  if (!isRecord(value)) return undefined;
-  const content = value.content;
-  if (!Array.isArray(content)) return undefined;
-  const parts: string[] = [];
-  for (const item of content) {
-    if (!isRecord(item)) continue;
-    const text = str(item.text);
-    if (text) parts.push(text);
-  }
-  return parts.length > 0 ? parts.join('\n') : undefined;
 }
 
 /** 从 `tool_execution_start.args` 取命令原文 / 写文件内容（各工具入参形态不同）。 */
@@ -1223,17 +1221,17 @@ export class OmpAdapter implements EngineAdapter {
     // 思考档：RPC 有 `set_thinking_level`（会话级热切，无需重启）—— 见 `applyThinkingLevel`。
     if (effort) await this.applyThinkingLevel(effort);
 
-    const { images, notes } = partitionOmpAttachments(attachments);
-    // 非图片附件以 `[附件] path` 附注进正文：OMP 协议无文件块，不注记等于丢弃。
-    const message = withAttachmentNotes(text, notes);
-    if (!message.trim() && images.length === 0) {
-      // 红线 8：空载荷会被上游拒且污染历史（omp 侧要求 blocks >= 1）。此处前置拦截。
-      // 纯文档消息经上面的注记后 message 非空，不再被这条红线误伤。
-      throw new Error(L('空消息：无正文且无可用图片，已拒绝发送', 'Empty message: no text and no usable image — refused'));
-    }
+    const promptId = transport.newId();
+    const frame = prepareOmpPromptFrame(
+      promptId,
+      text,
+      attachments,
+      transport.maxOutboundBytes,
+      frameBytes,
+      (detail) => this.emitError('client', detail, 'omp-prompt-send-failed'),
+    );
 
     const turnId = this.openTurn(true);
-    const promptId = transport.newId();
     const settled = new Promise<void>((resolve, reject) => {
       this.pendingPrompt = { id: promptId, turnId, resolve, reject };
     });
@@ -1241,14 +1239,15 @@ export class OmpAdapter implements EngineAdapter {
     // prompt 的 ack（首个 response）与回合终局（prompt_result）分离：被拒 prompt 会
     // 发双 response，只认 prompt_result 才是终局（32 报告 §A2/M9）。
     const ack = await transport
-      .request(
-        { type: 'prompt', id: promptId, message, ...(images.length ? { images } : {}) },
-        { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS },
-      )
+      .request(frame, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS })
       .catch((err: unknown) => {
         this.pendingPrompt = undefined;
         const detail = err instanceof Error ? err.message : String(err);
-        this.emitError('client', L('omp 消息发送失败', 'omp prompt failed'), 'omp-prompt-send-failed');
+        this.emitError(
+          'client',
+          L(`omp 消息发送失败：${detail}`, `omp prompt failed: ${detail}`),
+          'omp-prompt-send-failed',
+        );
         this.settleTurn('error', { backgroundPending: false });
         throw new Error(detail);
       });
@@ -1579,13 +1578,13 @@ export class OmpAdapter implements EngineAdapter {
       return;
     }
     const before = num(isRecord(res.data) ? res.data.tokensBefore : undefined);
-    const title =
-      before !== undefined
-        ? L(`已压缩上下文（压缩前 ${before} tokens）`, `Context compacted (before ${before} tokens)`)
-        : L('已压缩上下文', 'Context compacted');
-    this.emitCompactCard(turnId, cardId, 'completed', title);
+    // 压缩后水位**必须补读**：回执只有 `tokensBefore`，不补读卡面就只剩「压缩前 N」，
+    // 双端标准的 `before (pct) → after (pct) · 释放 X` 与右侧「−X 已释放」全部缺席。
+    // compact 是串行阻塞命令（28 号 §1.3：响应到达即压缩已提交），紧随其后的
+    // `contextUsage` 就是压缩后真值（28 号 §5：与 entry.tokensAfter 精确相等或差几十）。
+    const after = await this.refreshContextUsage(undefined, COMPACT_AFTER_READ_TIMEOUT_MS);
+    this.emitCompactCard(turnId, cardId, 'completed', this.compactionCardTitle(before, after, false));
     closeTurn();
-    void this.refreshContextUsage(undefined);
   }
 
   /**
@@ -1605,13 +1604,18 @@ export class OmpAdapter implements EngineAdapter {
   async steer(text: string, attachments?: string[], _messageId?: string): Promise<boolean> {
     const transport = this.transport;
     if (!transport || this.disposed) return false;
-    const { images, notes } = partitionOmpAttachments(attachments);
-    // 与 prompt 同口径：非图片附件注记为 `[附件] path`，纯文档 steer 不再被判空。
-    const message = withAttachmentNotes(text, notes);
-    if (!message.trim() && images.length === 0) return false;
     const id = transport.newId();
+    const frame = prepareOmpSteerFrame(
+      id,
+      text,
+      attachments,
+      transport.maxOutboundBytes,
+      frameBytes,
+      (detail) => log.warn('engine.omp', 'steer payload preparation failed', { detail }),
+    );
+    if (!frame) return false;
     const res = await transport
-      .request({ type: 'steer', id, message, ...(images.length ? { images } : {}) }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS })
+      .request(frame, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS })
       .catch((err: unknown) => {
         ompAudit('rejected-method', 'steer', String(err));
         return undefined;
@@ -2147,6 +2151,7 @@ export class OmpAdapter implements EngineAdapter {
     this.turnWatchdog.releaseTool(toolCallId);
     const toolName = str(frame.toolName) ?? '';
     const text = resultText(frame.result);
+    const locations = toolResultLocationsFor(toolName, frame.result);
     if (text !== undefined) this.scanToolResultText(toolCallId, toolName, text, 'end');
     // wait/jobs/read agent:// 的 details.jobs[] / results[]：按 id 回填结果/模型
     //（只回填，不结算 rail —— 419/363）。
@@ -2184,6 +2189,7 @@ export class OmpAdapter implements EngineAdapter {
       ...(title !== undefined ? { title } : {}),
       status,
       ...(content !== undefined ? { content } : {}),
+      ...(locations !== undefined ? { locations } : {}),
     });
     // 卡已收口：标题账本按 toolCallId 释放（长会话不随工具调用数增长）。
     this.toolTitles.delete(toolCallId);
@@ -2500,7 +2506,7 @@ export class OmpAdapter implements EngineAdapter {
     toolCallId: string,
     toolName: string,
     args: Record<string, unknown> | undefined,
-    extra: { title?: string; status?: ToolCallStatus; content?: ToolCallContent },
+    extra: { title?: string; status?: ToolCallStatus; content?: ToolCallContent; locations?: readonly string[] },
   ): void {
     // N>1 批量 task 的父派发卡抑制：正文只显示子代理卡（用户裁定方案 B）。
     if (this.batchTaskParents.has(toolCallId)) return;
@@ -2530,6 +2536,7 @@ export class OmpAdapter implements EngineAdapter {
         ...(toolName ? { toolName } : {}),
         ...(extra.status !== undefined ? { status: extra.status } : {}),
         ...(content !== undefined ? { content } : {}),
+        ...(extra.locations !== undefined ? { locations: extra.locations } : {}),
       },
       { cwd: this.opts.cwd, settled: this.settledTools },
     );
@@ -3923,16 +3930,20 @@ export class OmpAdapter implements EngineAdapter {
     const before = result ? num(result.tokensBefore) : undefined;
     if (frame.aborted === true) {
       this.emitCompactCard(turnId, cardId, 'canceled', L('自动压缩已中止', 'Auto-compaction aborted'));
-    } else if (str(frame.errorMessage)) {
-      this.emitCompactCard(turnId, cardId, 'failed', str(frame.errorMessage)!);
-    } else {
-      const title =
-        before !== undefined
-          ? L(`已自动压缩上下文（压缩前 ${before} tokens）`, `Auto-compacted context (before ${before} tokens)`)
-          : L('已自动压缩上下文', 'Auto-compacted context');
-      this.emitCompactCard(turnId, cardId, 'completed', title);
+      void this.refreshContextUsage(undefined);
+      return;
     }
-    void this.refreshContextUsage(undefined);
+    if (str(frame.errorMessage)) {
+      this.emitCompactCard(turnId, cardId, 'failed', str(frame.errorMessage)!);
+      void this.refreshContextUsage(undefined);
+      return;
+    }
+    // 成功：先补读压缩后水位再收卡（`auto_compaction_end.result` 同样只有 tokensBefore）。
+    // 收卡用**帧到达时**的 turnId/cardId —— 补读期间回合可能已被下一帧推进。
+    void (async () => {
+      const after = await this.refreshContextUsage(undefined, COMPACT_AFTER_READ_TIMEOUT_MS);
+      this.emitCompactCard(turnId, cardId, 'completed', this.compactionCardTitle(before, after, true));
+    })();
   }
 
   private compactionTurnId(): number {
@@ -4871,27 +4882,40 @@ export class OmpAdapter implements EngineAdapter {
 
   // ---------------------------------------------------------------- 辅助
 
-  private async getState(): Promise<Record<string, unknown>> {
-    const res = await this.requireTransport().request({ type: 'get_state' });
+  private async getState(timeoutMs?: number): Promise<Record<string, unknown>> {
+    const res = await this.requireTransport().request(
+      { type: 'get_state' },
+      timeoutMs === undefined ? undefined : { timeoutMs },
+    );
     if (res.success !== true || !isRecord(res.data)) {
       throw new Error(str(res.error) ?? L('omp get_state 失败', 'omp get_state failed'));
     }
     return res.data;
   }
 
-  /** 主动拉上下文水位并发 `usage.update`（RPC 无事件通道，见文件头）。失败静默降级。 */
-  private async refreshContextUsage(origin: 'model-switch' | undefined): Promise<void> {
+  /**
+   * 主动拉上下文水位并发 `usage.update`（RPC 无事件通道，见文件头）。失败静默降级。
+   *
+   * 返回**本次真读到的上下文占用**（`contextUsage.tokens`，不是 `lastUsage` 的兜底值）——
+   * 压缩卡收尾用它当 after；读不到即 `undefined`，调用方必须按「无指标」退化，
+   * 绝不拿上一次的旧读数冒充压缩后水位。
+   */
+  private async refreshContextUsage(
+    origin: 'model-switch' | undefined,
+    timeoutMs?: number,
+  ): Promise<number | undefined> {
     const transport = this.transport;
-    if (!transport || this.disposed) return;
+    if (!transport || this.disposed) return undefined;
+    const reqOpts = timeoutMs === undefined ? undefined : { timeoutMs };
     let context: Record<string, unknown> | undefined;
     try {
-      const res = await transport.request({ type: 'get_session_stats' });
+      const res = await transport.request({ type: 'get_session_stats' }, reqOpts);
       context = isRecord(res.data) && isRecord(res.data.contextUsage) ? res.data.contextUsage : undefined;
     } catch (err: unknown) {
       // get_session_stats 老版本缺席 → 回落 get_state（Paseo ompGetStateFallback 同款）。
       // 两条都失败才是真异常：此时上下文水位将**静默缺失**（ContextRing 停摆却无解释）→
       // 记账（红线 1），绝不无声吞掉。仅 fallback 成功（老版本常态）时不记账，防刷屏。
-      const state = await this.getState().catch((fallbackErr: unknown) => {
+      const state = await this.getState(timeoutMs).catch((fallbackErr: unknown) => {
         ompAudit('protocol-mismatch', 'context-usage-unavailable', {
           primary: err instanceof Error ? err.message : String(err),
           fallback: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
@@ -4900,12 +4924,12 @@ export class OmpAdapter implements EngineAdapter {
       });
       context = state && isRecord(state.contextUsage) ? state.contextUsage : undefined;
     }
-    if (!context) return;
+    if (!context) return undefined;
     const tokens = num(context.tokens);
     const window = num(context.contextWindow);
     if (window !== undefined && window > 0) this.engineContextWindow = window;
     const size = this.engineContextWindow || this.fallbackContextWindow || 0;
-    if (tokens === undefined && size === 0) return;
+    if (tokens === undefined && size === 0) return undefined;
     this.lastUsage = { used: tokens ?? this.lastUsage?.used ?? 0, size };
     this.emit({
       type: 'usage.update',
@@ -4913,6 +4937,7 @@ export class OmpAdapter implements EngineAdapter {
       size,
       ...(origin ? { origin } : {}),
     });
+    return tokens;
   }
 
   /** 拉模型目录（RPC `get_available_models`，实测 1.65MB / 7 片 v2 分片，异步、失败只记账）
@@ -4976,6 +5001,25 @@ export class OmpAdapter implements EngineAdapter {
     this.emit({ type: 'modes.update', current: this.mode, available: AVAILABLE_MODES, planMode: false });
   }
 
+  /**
+   * 压缩卡标题 —— 双端 `CompactionCard` 认的**标准指标形态**
+   * （`已压缩上下文：310k (31.0%) → 24.3k (2.4%) · 释放 286k (28.6%)`）。
+   *
+   * 旧实现只写「压缩前 N tokens」：`parseCompaction` 拿不到 before/after 就落无指标
+   * 兜底 —— 卡面既没有「−X 已释放」也没有前后对比行，兜底正文还会把标题再铺一遍
+   * （2026-10-26 用户报障：omp 压缩卡只剩「已压缩上下文（压缩前 310210 tokens）」，
+   * 与其它引擎的标准形态不一致）。定型策略（含 after 缺席 / `tokensBefore:0` 的退化）
+   * 在共享叶子模块 `compactionCardTitleText`，本处只补引擎自己的窗口口径。
+   */
+  private compactionCardTitle(before: number | undefined, after: number | undefined, isAuto: boolean): string {
+    return compactionCardTitleText(
+      before,
+      after,
+      this.engineContextWindow || this.fallbackContextWindow || undefined,
+      isAuto,
+    );
+  }
+
   private emitCompactCard(
     turnId: number,
     cardId: string,
@@ -5004,6 +5048,10 @@ export class OmpAdapter implements EngineAdapter {
     return id;
   }
 
+  /** 发错误事件。`transient` 是**三态**：true = 显式可重试，false = 显式**不可**重试
+   *  （引擎已判定的终态失败，如 `cost_cap`），undefined = 交给分类器的文本兜底。
+   *  旧实现只透传 `true`，导致「显式不可重试」被降级成「没声明」→ 文本嗅探把终态
+   *  失败当瞬时故障自动重试。 */
   private emitError(
     source: 'client' | 'engine' | 'provider',
     message: string,

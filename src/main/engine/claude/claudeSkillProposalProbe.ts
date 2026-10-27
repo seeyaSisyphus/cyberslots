@@ -50,17 +50,17 @@ export function readSkillProposalEnvState(
   settingsEnv: Record<string, string | undefined>,
   processEnv: Record<string, string | undefined>,
 ): ClaudeSkillProposalsProbeResult['envState'] {
-  const settingsSwitch = pickSkillProposalEnv(settingsEnv);
-  const processSwitch = pickSkillProposalEnv(processEnv);
-  const settingsRemote = pickRemoteEnvironmentType(settingsEnv);
-  const processRemote = pickRemoteEnvironmentType(processEnv);
-  const settingsRemoteEmpty = settingsRemote !== undefined && !settingsRemote.trim();
+  const settingsSwitch: unknown = pickSkillProposalEnv(settingsEnv);
+  const processSwitch: unknown = pickSkillProposalEnv(processEnv);
+  const settingsRemote: unknown = pickRemoteEnvironmentType(settingsEnv);
+  const processRemote: unknown = pickRemoteEnvironmentType(processEnv);
+  const settingsRemoteEmpty = typeof settingsRemote === 'string' && !settingsRemote.trim();
   const effectiveSwitch = settingsSwitch ?? processSwitch;
   const effectiveRemote = settingsRemote ?? processRemote;
   if (effectiveSwitch !== undefined && !isSkillProposalEnvOn(effectiveSwitch)) return 'off';
   if (settingsRemoteEmpty) return 'remote-empty';
   if (effectiveSwitch === undefined) return 'unset';
-  if (!effectiveRemote || !effectiveRemote.trim()) return 'incomplete';
+  if (typeof effectiveRemote !== 'string' || !effectiveRemote.trim()) return 'incomplete';
   return 'on';
 }
 

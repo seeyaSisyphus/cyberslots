@@ -153,11 +153,13 @@ describe('delete — scratch 目录清理（末引用判定）', () => {
     expect(existsSync(userDir)).toBe(true);
   });
 
-  it('cwd 路径大小写/斜杠差异仍判定为同引用（workspacePathKey 归一）', async () => {
+  it('cwd 路径写法差异（大小写/冗余段/分隔符）仍判定为同引用（workspacePathKey 归一）', async () => {
     const sm = makeSM();
     const a = scratchMeta('a');
-    // 同一路径的另一种写法（Windows 大小写不敏感）。
-    const b = metaOf('b', { cwd: a.cwd.toUpperCase(), chatMode: 'chat' });
+    // 同一路径的另一种写法：Windows 大小写不敏感 → 大写即可；POSIX 大小写敏感，
+    // 大写会指向**另一个真实目录**（断言就变成假的），改用能被 resolve 折叠的冗余段。
+    const variant = process.platform === 'win32' ? a.cwd.toUpperCase() : `${a.cwd}/.`;
+    const b = metaOf('b', { cwd: variant, chatMode: 'chat' });
     inject(sm, a);
     inject(sm, b);
 

@@ -65,7 +65,7 @@ function makeRpc(extra: Partial<AppSettings> = {}): RpcHandler {
     cron: {} as never,
     registry: {} as never,
     tracker: {} as never,
-    service: { push: vi.fn() } as never,
+    service: { push: vi.fn(), setModelProviderNames: vi.fn() } as never,
     webPush: {} as never,
     onSettingsChanged: vi.fn(),
   } as never);

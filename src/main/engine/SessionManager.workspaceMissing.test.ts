@@ -154,6 +154,14 @@ describe('工作目录缺失：spawn 前置预检', () => {
     expect(message).not.toContain('ENOENT');
     expect(message).not.toContain('无法启动'); // 「CLI 缺失」误导彻底消失
     expect(message).not.toContain('会话启动失败：'); // 前缀噪音：类型化错误原文直出
+    expect(message).not.toMatch(/请|建议|重试/); // 事实卡只写事实，不写修复建议
+    expect(errorCard?.type === 'error' ? errorCard.detail : undefined).toMatchObject({
+      source: 'client',
+      cause: 'app',
+      impact: 'blocking',
+      phase: 'config',
+      code: 'workspace.missing',
+    });
     expect(events.some((e) => e.type === 'session.status' && e.status === 'error')).toBe(true);
   });
 

@@ -69,7 +69,7 @@ async function makeRpc(deps: { dshCatalog?: unknown; opencodeHost?: unknown } = 
     cron: {} as never,
     registry: {} as never,
     tracker: {} as never,
-    service: { push: vi.fn() } as never,
+    service: { push: vi.fn(), setModelProviderNames: vi.fn() } as never,
     webPush: {} as never,
     onSettingsChanged: vi.fn(),
     ...deps,
@@ -280,7 +280,7 @@ describe('engine.settingsCatalog — 黑名单变更的缓存作废', () => {
       cron: {} as never,
       registry: {} as never,
       tracker: {} as never,
-      service: { push: vi.fn(), pushRuntimeFor: vi.fn() } as never,
+      service: { push: vi.fn(), pushRuntimeFor: vi.fn(), setModelProviderNames: vi.fn() } as never,
       webPush: {} as never,
       onSettingsChanged: vi.fn(),
     } as never);
@@ -350,7 +350,7 @@ describe('engine.settingsCatalog — 黑名单变更的缓存作废', () => {
       cron: {} as never,
       registry: {} as never,
       tracker: {} as never,
-      service: { push: vi.fn() } as never,
+      service: { push: vi.fn(), setModelProviderNames: vi.fn() } as never,
       webPush: {} as never,
       onSettingsChanged: vi.fn(),
     } as never);
@@ -433,7 +433,7 @@ describe('engine.settingsCatalog — omp 黑名单变更的缓存作废（端到
       cron: {} as never,
       registry: {} as never,
       tracker: {} as never,
-      service: { push: vi.fn(), pushRuntimeFor: vi.fn() } as never,
+      service: { push: vi.fn(), pushRuntimeFor: vi.fn(), setModelProviderNames: vi.fn() } as never,
       webPush: {} as never,
       onSettingsChanged: vi.fn(),
     } as never);

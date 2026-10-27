@@ -70,6 +70,7 @@ import {
 } from '../turnUsage';
 import { L } from '../../i18n';
 import { killEngineTree, awaitEngineTreeExit } from '../killTree';
+import { EngineStartError } from '../engineError';
 import { mcpServerNamesFromCodexArgs } from '../mcpServerNames';
 import { tomlScalar } from '../../extension/mcpProjection';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
@@ -394,6 +395,8 @@ export class CodexAdapter implements EngineAdapter {
 
   private child: ChildProcessWithoutNullStreams | undefined;
   private rpc: NdjsonRpc | undefined;
+  /** spawn 'error' 的原始错误：统一由 start() 抛 EngineStartError，避免适配器卡 + 兜底卡双卡。 */
+  private spawnError: Error | undefined;
   private threadId = '';
   private activeCodexTurnId = '';
   /** 已注入、等待引擎确认消费的 client_user_message_id 集合。 */
@@ -659,7 +662,8 @@ export class CodexAdapter implements EngineAdapter {
     child.on('error', (err) => {
       if (this.disposed) return;
       log.error('engine.codex', 'engine spawn failed', { command: spec.command }, err);
-      this.emit({ type: 'error', source: 'client', message: `${L('无法启动 codex CLI', 'Failed to launch the codex CLI')}: ${err.message}` });
+      this.spawnError = err;
+      this.rpc?.close('spawn failed');
       this.emit({ type: 'session.status', status: 'error', detail: 'spawn-failed' });
     });
 
@@ -671,15 +675,33 @@ export class CodexAdapter implements EngineAdapter {
       this.onNotification.bind(this),
       this.onServerRequest.bind(this),
     );
-    await withTimeout(
-      this.rpc.request('initialize', {
-        clientInfo: { name: 'cyberslots', title: 'CyberSlots', version: '0.1.0' },
-        // thread/settings/update（setMode 热同步线程策略）属实验面 API，需显式 opt-in。
-        capabilities: { experimentalApi: true },
-      }),
-      INIT_TIMEOUT_MS,
-      timeoutMsg('codex initialize', INIT_TIMEOUT_MS),
-    );
+    if (this.spawnError) {
+      throw new EngineStartError(
+        { source: 'client', cause: 'environment', impact: 'blocking', phase: 'spawn', code: 'cli.not-found' },
+        `${L('无法启动 codex CLI', 'Failed to launch the codex CLI')}: ${this.spawnError.message}`,
+      );
+    }
+
+    try {
+      await withTimeout(
+        this.rpc.request('initialize', {
+          clientInfo: { name: 'cyberslots', title: 'CyberSlots', version: '0.1.0' },
+          // thread/settings/update（setMode 热同步线程策略）属实验面 API，需显式 opt-in。
+          capabilities: { experimentalApi: true },
+        }),
+        INIT_TIMEOUT_MS,
+        timeoutMsg('codex initialize', INIT_TIMEOUT_MS),
+      );
+    } catch (err) {
+      const spawnError = this.spawnError as Error | undefined;
+      if (spawnError) {
+        throw new EngineStartError(
+          { source: 'client', cause: 'environment', impact: 'blocking', phase: 'spawn', code: 'cli.not-found' },
+          `${L('无法启动 codex CLI', 'Failed to launch the codex CLI')}: ${spawnError.message}`,
+        );
+      }
+      throw err;
+    }
     this.rpc.notify('initialized');
 
     const policies = resolvePolicies(this.mode, this.plan);
@@ -833,6 +855,18 @@ export class CodexAdapter implements EngineAdapter {
         }
         const { threadId: _drop, excludeTurns: _dropExclude, ...rest } = params;
         return this.openThread('thread/start', rest);
+      }
+      if (method === 'thread/start' && /No models are available/i.test(errorMessage(err))) {
+        throw new EngineStartError(
+          {
+            source: 'engine',
+            cause: 'engine-config',
+            impact: 'blocking',
+            phase: 'handshake',
+            code: 'codex.no-models',
+          },
+          L('Codex 无法创建会话：没有可用模型', 'Codex could not create a session: no models available'),
+        );
       }
       throw err;
     }

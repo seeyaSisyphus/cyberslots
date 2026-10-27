@@ -402,11 +402,11 @@ describe('锚点 · omp 元坑 6（显式 undefined 擦键 / 浅合并）', () =
 // =============================================== 元坑 7 虚拟协议路径污染
 
 describe('锚点 · omp 元坑 7（虚拟协议路径污染变更台账）', () => {
-  it('【元坑7】适配器不产 locations；一旦要产必须过 toolCard 的 filterLocations 真源', async () => {
+  it('【元坑7】start 不凭 args 拼 locations；终态真实路径也必须过 filterLocations 真源', async () => {
     // 防的坑（04-pitfalls §一.7）：`agent://` `pr://` `xd://` 等虚拟命名空间会自然
     // 出现在工具 locations / 编辑路径里，漏过滤 = 「改了 0 个文件却多出一条变更」。
     // RPC 面无 `locations` 字段（32 报告 §06n：0 命中）→ **过滤责任回到适配器**：
-    // 适配器不许凭 `args.path` 自己拼 locations（那会绕过唯一真源）。
+    // start 不许凭 `args.path` 自己拼 locations；终态仅认 result.details.path，同走共享过滤。
     const { adapter, as, events } = makeAdapter();
     as.handleFrame({ type: 'tool_execution_start', toolCallId: 'c9', toolName: 'write', args: { path: 'agent://x', content: 'hi' } });
     as.handleFrame({ type: 'tool_execution_start', toolCallId: 'c10', toolName: 'edit', args: { path: '/tmp/a.ts', oldText: 'a', newText: 'b' } });
@@ -424,19 +424,34 @@ describe('锚点 · omp 元坑 7（虚拟协议路径污染变更台账）', () 
 // ====================================================== 元坑 8 空内容被拒
 
 describe('锚点 · omp 元坑 8（发空内容 → 上游拒且污染整段历史）', () => {
-  it('【元坑8】按「有效载荷」判空：空白文本 + 不可用附件仍拒发（不是按 attachments.length）', async () => {
+  it('【元坑8】按「最终载荷」判空：无正文且无可用图片才拒发；不可用附件降级为路径注记后照发（契约 465）', async () => {
     // 防的坑（04-pitfalls §一.8）：空 text 块会被上游 400 拒且**污染之后每一轮**。
-    // 不变量是「最终载荷非空」（blocks >= 1）。附件不可读（非白名单格式 / 读失败）
-    // 等于**没有载荷** —— 若判据写成 `attachments?.length`，这种消息就会带着
-    // `blocks.length === 0` 发出去。
+    // 不变量是「最终载荷非空」（blocks >= 1）——判据必须是**最终载荷**，而不是
+    // `attachments?.length`（后者会让「附件全不可用」的消息带着 0 个块发出去）。
+    //
+    // 契约 465 的交互（2026-10 起）：非图片 / 读不出的附件一律降级为正文里的
+    // `[附件] <path>` 注记（引擎能用自己的文件工具按路径读）。因此「空白文本 +
+    // 不可用附件」的最终载荷**非空** → 照发，而不是拒发；拒发的只剩「空白文本 +
+    // 无附件」（或附件降级后仍无任何字节）这一种。
     const { adapter, as, events, transport } = makeAdapter();
-    await expect(adapter.prompt('   ', ['/nonexistent/not-an-image.png'])).rejects.toThrow();
+
+    // ① 空白文本 + 无附件 → 最终载荷为空 → 拒发，且不建回合。
+    await expect(adapter.prompt('   ', [])).rejects.toThrow();
     expect(transport.requests.some((r) => r.type === 'prompt')).toBe(false);
     expect(events.some((e) => e.type === 'turn.started')).toBe(false);
-    // 对照组：有正文时照常下发（同一次断言里证明「拒的是空载荷」而不是「一律拒发」）。
+
+    // ② 空白文本 + 不可用附件 → 附件降级为路径注记（不丢附件），载荷非空 → 照发。
+    const withBrokenAttachment = adapter.prompt('   ', ['/nonexistent/not-an-image.png']);
+    await flush();
+    const first = transport.requests.find((r) => r.type === 'prompt')!;
+    expect(String(first.message)).toContain('[附件] /nonexistent/not-an-image.png');
+    as.handleFrame(promptResultOk(String(first.id)));
+    await withBrokenAttachment;
+
+    // ③ 对照组：有正文时照常下发（证明「拒的是空载荷」而不是「一律拒发」）。
     const ok = adapter.prompt(' 你好 ');
     await flush();
-    const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
+    const promptId = String(transport.requests.filter((r) => r.type === 'prompt').at(-1)!.id);
     as.handleFrame(promptResultOk(promptId));
     await ok;
     expect(transport.requests.some((r) => r.type === 'prompt')).toBe(true);

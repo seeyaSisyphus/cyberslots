@@ -33,6 +33,7 @@ import { log } from '../../log/logger';
 import { findFreePort } from '../../util/net';
 import { compatAudit } from '../compatAudit';
 import { killEngineTree } from '../killTree';
+import { EngineStartError } from '../engineError';
 import {
   DSH_EVENTS_ENDPOINT,
   DSH_EVENTS_OPEN_PAYLOAD,
@@ -95,6 +96,13 @@ type DshFollowTarget =
 const followKey = (t: DshFollowTarget): string => (t.kind === 'session' ? t.sessionId : `sub:${t.childId}`);
 /** 事件标签（`normalizeFollowItem` 的 sessionId 位）：子流用 childId，如实归属。 */
 const followLabel = (t: DshFollowTarget): string => (t.kind === 'session' ? t.sessionId : t.childId);
+
+/** 把 dsh stderr 压成「根因首行 + 末 6 行栈尾」；纯函数，便于单测。 */
+export function formatDshStderrTail(lines: readonly string[]): string {
+  const tail = lines.slice(-6);
+  const head = lines.find((line) => /^(?:Error:|error:|YAMLException)|EACCES|ENOTDIR|failed to (?:parse|read) overlay/.test(line));
+  return head && !tail.includes(head) ? [head, ...tail].join('\n') : tail.join('\n');
+}
 
 export class DshServerHost {
   private child: ChildProcess | undefined;
@@ -219,7 +227,7 @@ export class DshServerHost {
       }
     });
     child.once('exit', (code) => {
-      log.warn('dsh.host', 'dsh web exited', { code, stderrTail: this.stderrTail.slice(-6).join(' | ') });
+      log.warn('dsh.host', 'dsh web exited', { code, stderrTail: this.stderrHeadTail().replace(/\n/g, ' | ') });
       if (this.child === child) this.reset();
     });
 
@@ -243,18 +251,45 @@ export class DshServerHost {
     return this.info;
   }
 
-  /** 等 stdout 就绪行并取 token；提前退出/超时抛可读错误（附 stderr 尾）。 */
+  /** 失败正文：保留根因首行 + 末 6 行栈尾，避免长 Node stack 把 `failed to parse overlay` 丢掉。 */
+  private stderrHeadTail(): string {
+    return formatDshStderrTail(this.stderrTail);
+  }
+
+  /** 等 stdout 就绪行并取 token；提前退出/超时抛可读错误（附 stderr 根因+栈尾）。 */
   private waitReadyLine(child: ChildProcess): Promise<string> {
     return new Promise((resolve, reject) => {
       const deadline = Date.now() + READY_TIMEOUT_MS;
       let buf = '';
       let settled = false;
+      const timer = setInterval(() => {
+        if (Date.now() > deadline) fail(L('dsh web 启动超时', 'dsh web startup timed out'));
+      }, 500);
+      timer.unref?.();
       const fail = (msg: string): void => {
         if (settled) return;
         settled = true;
         clearInterval(timer);
-        reject(new Error(`${msg}\n${this.stderrTail.slice(-6).join('\n')}`));
+        reject(new Error(`${msg}\n${this.stderrHeadTail()}`));
       };
+      const onError = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        clearInterval(timer);
+        reject(
+          new EngineStartError(
+            {
+              source: 'client',
+              cause: 'environment',
+              impact: 'blocking',
+              phase: 'spawn',
+              code: err.message.includes('EACCES') ? 'cli.not-executable' : 'cli.not-found',
+            },
+            L(`无法启动 dsh CLI：${err.message}`, `Failed to launch the dsh CLI: ${err.message}`),
+          ),
+        );
+      };
+      child.once('error', onError);
       const onData = (d: string): void => {
         // 就绪后保持消费（排水）：stdout 无消费者时 pipe 缓冲积满会卡住子进程。
         if (settled) return;
@@ -279,10 +314,6 @@ export class DshServerHost {
       child.stdout!.setEncoding('utf8');
       child.stdout!.on('data', onData);
       child.once('exit', () => fail(L('dsh web 提前退出', 'dsh web exited early')));
-      const timer = setInterval(() => {
-        if (Date.now() > deadline) fail(L('dsh web 启动超时', 'dsh web startup timed out'));
-      }, 500);
-      timer.unref?.();
     });
   }
 

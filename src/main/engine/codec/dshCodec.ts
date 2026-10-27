@@ -143,13 +143,15 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import type { UnifiedMessage } from '@shared/types';
 
+import { isAbsolutePath } from '../../util/pathFlavor';
 import { dshHome, dshNativeHandoverAvailable, dshNativeHandoverRefusal, peekDshVersion, MIN_DSH_VERSION_FOR_NATIVE_HANDOVER } from '../dsh/resolveDsh';
 import { collectNativeImages, parseRasterImage, publishContentAddressedFile, type NativeImagePayload } from './imagePayload';
 import { DEFAULT_MAX_IMAGES } from './inlineImages';
+import { answeredLabel, toolResultBody } from './nativeShared';
 // 子代理卡的**判据与随行文案**（跨引擎单一真源，见该文件头）。dsh 的落位是**降级
 // 形态**（无子代理工具 → 注记 + 命令文本 + 配对回执），见 dshSubagentCommand 与
 // dshSubagentNoteText 的注释；判据与目标/结果的标注口径仍与其余四个引擎共用一份。
@@ -578,27 +580,6 @@ function dshSubagentNoteText(m: SubagentCardMsg): string {
   ].join('\n');
 }
 
-/** 工具结果正文：IR 的 `content.text` / `content.patch` **全文，不截断**（本档相对
- *  文本种子的核心增益）。两者都在时并列，都不在时返回空串（调用方给占位）。
- *  **子代理卡不走这里**：它用 `./subagentCard` 的 `subagentResultText`（多一条
- *  「派发回执 ≠ 结果」的标注），普通工具卡的口径与它逐字一致。 */
-function toolResultBody(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): string {
-  const parts: string[] = [];
-  const text = m.content?.text?.trim();
-  const patch = m.content?.patch?.trim();
-  if (text) parts.push(text);
-  if (patch && patch !== text) parts.push(patch);
-  return parts.join('\n\n');
-}
-
-/** 权限/提问的作答标签（与另三个 codec 的 answeredLabel **同口径**、各自独立：
- *  几处若分叉，以「各引擎对同一次决策给同一句话」为准）。 */
-function answeredLabel(options: { optionId: string; name: string }[], id?: string): string {
-  if (!id) return '未回答';
-  if (id === '__cancelled__') return '未回答（已取消）';
-  return options.find((o) => o.optionId === id)?.name ?? id;
-}
-
 // ─────────────────────────────── id 仲裁 ───────────────────────────────
 
 /** 会话目录（与 dsh 源码 `sessionDir(root, cwd, id)` 同构）。 */
@@ -870,7 +851,7 @@ export function encodeDshSessionLog(
   // header 写盘前的**形状自检**：`cwd` 非绝对路径会被 `isHeaderLine` 判 corrupt
   // （整个分片目录变非法 → 拖垮 session/list）。与其写一份引擎读不了的文件，
   // 不如现在抛错让调用方回落文本种子（**不静默**：compatAudit + log.warn）。
-  if (!isAbsolute(ctx.cwd)) {
+  if (!isAbsolutePath(ctx.cwd)) {
     throw new Error(`dsh session cwd must be an absolute path: ${ctx.cwd}`);
   }
   // 附件实体目录与会话目录**同源**（同一个 home 值；不一致直接抛错，见闸门注释）。
@@ -1338,7 +1319,7 @@ export function writeDshSessionLog(artifact: string, ctx: DshCodecContext): stri
   if (!artifact) throw new Error('empty dsh session artifact (no encodable history)');
   const packed = Buffer.from(artifact, 'base64');
   if (!packed.length) throw new Error('empty dsh session artifact (no encodable history)');
-  if (!isAbsolute(ctx.cwd)) throw new Error(`dsh session cwd must be an absolute path: ${ctx.cwd}`);
+  if (!isAbsolutePath(ctx.cwd)) throw new Error(`dsh session cwd must be an absolute path: ${ctx.cwd}`);
   // 与 encode 走**同一个** home（含同一道一致性闸门）—— 会话目录、附件实体目录、
   // 幂等判断三处一旦分家，引用就指向引擎解析不到的实体（砖化，见闸门注释）。
   const home = assertDshHomeConsistent(ctx);

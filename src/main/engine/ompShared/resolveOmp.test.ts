@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { resolveOmpCli } from './resolveOmp';
+import { extractOmpErrorLine, resolveOmpCli } from './resolveOmp';
 
 describe('resolveOmpCli — 安装形态（升级定位用）', () => {
   const original = {
@@ -67,5 +67,34 @@ describe('resolveOmpCli — 安装形态（升级定位用）', () => {
     const spec = resolveOmpCli([]);
     expect(spec.command).toBe('omp');
     expect(spec.installType).toBe('path');
+  });
+});
+
+
+describe('extractOmpErrorLine — Bun 源码噪声中提取根因', () => {
+  it('跳过前 7 行 Bun dump，取 ^error: 根因行', () => {
+    const stderr = [
+      '61929 | `)){let{promise:se,resolve:pe}=Promise.withResolvers()...',
+      '61930 | ',
+      '61931 | `),source:"user"};return Hpe(w,{id:s.id...',
+      '61932 | `);throw new L(`multiple windows match ...',
+      '61933 | ${u}`)}return s(l[0])...',
+      '61934 | `),loader:"js"}})}})}function Skp(){Fwi()}...',
+      '',
+      'error: Settings config is invalid: /tmp/x/config.yml (moved to /tmp/x/config.yml.broken-1): SyntaxError: YAML Parse error: Unexpected token',
+      '    at #Me (file:///cli.js:61934:38999)',
+    ].join('\n');
+    const out = extractOmpErrorLine(stderr);
+    expect(out).toBe(
+      'error: Settings config is invalid: /tmp/x/config.yml (moved to /tmp/x/config.yml.broken-1): SyntaxError: YAML Parse error: Unexpected token',
+    );
+    expect(out).not.toContain('61929');
+    expect(out).not.toContain('file://');
+  });
+
+  it('没有 error: 时取最后一个非栈行', () => {
+    expect(extractOmpErrorLine('a\n    at foo (file:///x)\nWarning: models.yml validation failed')).toBe(
+      'Warning: models.yml validation failed',
+    );
   });
 });

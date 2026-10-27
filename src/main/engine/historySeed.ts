@@ -24,6 +24,7 @@ import { type PermissionOptionView, type UnifiedMessage } from '@shared/types';
 // 子代理/任务卡的判据（五引擎单一真源）—— 「结果永远保留」档要按它挑出不参与回填的卡。
 // 单向依赖：本模块只认 IR，subagentCard 也只 import @shared/types（无环，见其文件头）。
 import { isSubagentCard } from './codec/subagentCard';
+import { answeredLabel } from './codec/nativeShared';
 import type { HistoryImageOutcome } from './visionBridge';
 
 export const SEED_MAX_CHARS = 40_000; // 总预算（≈ 1–2 万 token，六引擎窗口均 ≥128k）
@@ -138,9 +139,8 @@ export function estimateSeedTokens(chars: number): number {
 }
 
 function optionName(options: PermissionOptionView[], id?: string): string {
-  if (!id) return '未回答';
-  if (id === '__cancelled__') return '未回答（已取消）';
-  return options.find((o) => o.optionId === id)?.name ?? id;
+  // 单一真源：与原生 codec 共用 `./codec/nativeShared.answeredLabel`（契约 202）。
+  return answeredLabel(options, id);
 }
 
 /** 单条消息 → transcript 片段；null = 不入种子。lastPlanId：只保留最终计划快照。

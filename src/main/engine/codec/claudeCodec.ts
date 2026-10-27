@@ -50,6 +50,7 @@ import { join } from 'node:path';
 import type { UnifiedMessage } from '@shared/types';
 
 import { DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES, inlineImages } from './inlineImages';
+import { answeredLabel, toolResultBody } from './nativeShared';
 // 子代理卡判据：**唯一实现在 `./subagentCard`**（原先 claude / codex 各持一份逐字相同的
 // 副本，注释里写着「两处必须逐字同源」—— 本轮把子代理接进 omp/opencode/dsh 后复用点
 // 变五处，故抽成共享件，五处一律从那里导入）。判据本身的论证（三条各命中什么、第三条
@@ -245,28 +246,6 @@ function nativeSubagentCall(m: ToolCallMsg): { name: string; input: Record<strin
   };
 }
 
-/** 工具结果正文：IR 的 `content.text` / `content.patch` **全文，不截断** —— 这正是
- *  本档相对文本种子（工具输出 700 字符预览）的核心增益。两者都在时并列（text 常是
- *  「已编辑」这类短标签，patch 才是真 diff），都不在时返回空串（调用方给占位）。 */
-function toolResultBody(m: ToolCallMsg): string {
-  const parts: string[] = [];
-  const text = m.content?.text?.trim();
-  const patch = m.content?.patch?.trim();
-  if (text) parts.push(text);
-  if (patch && patch !== text) parts.push(patch);
-  return parts.join('\n\n');
-}
-
-/** 权限/提问的作答标签。**刻意与 historySeed 的私有 formatter 同口径但各自独立**：
- *  该函数（`historySeed.ts` 的 `optionName`）是模块私有、未导出，本任务不改该文件；
- *  两处口径若将来分叉，以「文本种子与原生 codec 对同一决策给同一句话」为准。
- *  id 缺省 → 未回答；`__cancelled__` → 未回答（已取消）。 */
-function answeredLabel(options: { optionId: string; name: string }[], id?: string): string {
-  if (!id) return '未回答';
-  if (id === '__cancelled__') return '未回答（已取消）';
-  return options.find((o) => o.optionId === id)?.name ?? id;
-}
-
 /**
  * IR → claude 原生 transcript（JSONL）。纯函数：只**读**图片附件，不写盘
  * （写盘走 writeClaudeTranscript，路径由调用方给）。读盘失败不抛（图片退化为
@@ -425,7 +404,7 @@ export function encodeClaudeTranscript(
         if (m.id !== lastPlanId) break; // 中间态计划快照：被取代，跳过
         const box = { pending: '[ ]', in_progress: '[~]', completed: '[x]' } as const;
         // 框形与文本种子同口径（该 formatter 同样是 historySeed 私有未导出；
-        // 两处必须说同一件事，见 answeredLabel 的注释）。
+        // 两处必须说同一件事，见 ./nativeShared 的 answeredLabel 注释）。
         const text = `【计划】\n${m.entries.map((e) => `  ${box[e.status]} ${e.content}`).join('\n')}`;
         emit('user', { isMeta: true, message: userTextMsg(text) });
         break;

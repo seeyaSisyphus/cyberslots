@@ -67,6 +67,7 @@ import type {
   WorkflowRunView,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
+import { normalizeErrorRaw } from '@shared/errorDetail';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { subagentDefsKey } from '@shared/subagentCapabilities';
 import { builtinAgentEnvOverrides, builtinAgentSwitchKey, engineBuiltinAgent, engineBuiltinAgents } from '@shared/subagentPresets';
@@ -928,6 +929,34 @@ export class ClaudeAdapter implements EngineAdapter {
           message: `${L('claude 进程意外退出', 'claude process exited unexpectedly')} (code=${code} signal=${signal ?? 'none'})\n${tail}`.trim(),
         });
         this.finishTurn('error');
+      } else {
+        // 首个 prompt 前退出：start() 是乐观返回，promptActive=false 不会进上面的
+        // 分支；若 stderr 明确是 ~/.claude.json 损坏，必须补一张标准错误卡，
+        // 否则用户只看到 session.status=error、没有任何原因。
+        const fullTail = this.stderrTail.join('\n');
+        const config = parseClaudeConfigCorruption(fullTail);
+        if (config) {
+          const raw = normalizeErrorRaw(fullTail);
+          this.emit({
+            type: 'error',
+            source: 'engine',
+            code: 'claude.config.corrupt',
+            message: L(
+              `Claude Code 读取配置失败：${config.path} JSON 解析错误`,
+              `Claude Code failed to read config: ${config.path} JSON parse error`,
+            ),
+            detail: {
+              source: 'engine',
+              cause: 'engine-config',
+              impact: 'blocking',
+              phase: 'config',
+              configStage: 'parse',
+              evidence: { sourceId: 'claude.state', locator: 'file', displayPath: config.path },
+              code: 'claude.config.corrupt',
+              ...(raw ? { raw } : {}),
+            },
+          });
+        }
       }
     this.emit({ type: 'session.status', status: 'error', detail: 'engine-exited' });
     this.child = undefined;
@@ -6767,6 +6796,13 @@ function normalizeTodoStatus(s: string): PlanEntry['status'] {
   if (s === 'in_progress') return 'in_progress';
   if (s === 'completed') return 'completed';
   return 'pending';
+}
+
+function parseClaudeConfigCorruption(tail: string): { path: string } | undefined {
+  const m =
+    /Claude configuration file at (.+?) is corrupted: JSON Parse error/i.exec(tail) ??
+    /Configuration error in (.+?): JSON Parse error/i.exec(tail);
+  return m ? { path: m[1]!.trim() } : undefined;
 }
 
 function classifyExit(tail: string): 'client' | 'engine' | 'provider' {

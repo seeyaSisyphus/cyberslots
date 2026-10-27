@@ -24,7 +24,7 @@ import type {
 } from './types';
 import { planModeSupported } from './types';
 import { pendingQuestionInsertIndex } from './messageOrder';
-import { buildErrorDetail } from './errorDetail';
+import { buildErrorDetail, normalizeErrorMessage } from './errorDetail';
 import { healWorkflowCardMessage, isTerminalToolStatus, workflowViewHasActiveMembers } from './workflowSettle';
 
 /** 折叠上下文：回合/会话级快照，由调用方（主进程 messageStore）按事件时刻构建。 */
@@ -296,8 +296,13 @@ function lastErrorCardIndex(messages: UnifiedMessage[], turnId: number): number 
     const m = messages[i];
     if (m?.kind === 'error' && m.turnId === turnId) return i;
   }
+  // 第二遍只认「没有回合号」的错误卡（落 -1），或事件自身也没有回合号。
+  // 带真实 turnId 的事件**不得跨回合**改旧卡：opencode 的引擎内重试现在投影成
+  // turn.retry.*（本回合没有错误卡），若仍回退到任意旧卡，会把上一回合早已结束
+  // 的红卡改成「第 N 次重试中 / 已自动恢复」—— 凭空复活一条旧错误。
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i]?.kind === 'error') return i;
+    const m = messages[i];
+    if (m?.kind === 'error' && (turnId < 0 || m.turnId === -1)) return i;
   }
   return -1;
 }
@@ -826,15 +831,22 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
     }
 
     case 'error': {
-      // 分层诊断信息（source/code/status/raw）在此透传 —— 旧实现只取 message，
-      // 把适配层已经发出的 source/code 全丢了，导致卡面无法区分「你的 key 错了」
-      // 与「引擎崩了」。原文的脱敏与截断在适配层出口完成（见 @shared/errorDetail），
+      // 标准错误事实（detail）优先；旧适配器仍只发 source/code/status/raw，
+      // 这里兜底归一。原文的脱敏与截断在适配层出口完成（见 @shared/errorDetail），
       // 此处只做形状归一；全空则不带 detail（卡面维持现状，不渲染空 meta 行）。
+      const d = event.detail;
       const detail = buildErrorDetail({
-        source: event.source,
-        code: event.code,
-        status: event.status,
-        raw: event.raw,
+        source: d?.source ?? event.source,
+        cause: d?.cause,
+        impact: d?.impact,
+        phase: d?.phase,
+        configStage: d?.configStage,
+        evidence: d?.evidence,
+        messageKey: d?.messageKey,
+        messageParams: d?.messageParams,
+        code: d?.code ?? event.code,
+        status: d?.status ?? event.status,
+        raw: d?.raw ?? event.raw,
       });
       return [
         ...messages,
@@ -842,7 +854,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
           kind: 'error',
           id: uuid(),
           turnId: event.turnId ?? -1,
-          message: event.message,
+          message: normalizeErrorMessage(event.message) ?? event.message,
           ...(detail ? { detail } : {}),
           createdAt: now,
         },

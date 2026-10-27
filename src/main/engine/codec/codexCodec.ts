@@ -42,6 +42,7 @@ import type { UnifiedMessage } from '@shared/types';
 import { codexHomeDir } from '../codex/codexHome';
 import { newestNpmPackage } from '../npmGlobal';
 import { DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES, inlineImages } from './inlineImages';
+import { answeredLabel, toolResultBody } from './nativeShared';
 // 子代理卡判据：**唯一实现在 `./subagentCard`**（原先 codex / claude 各持一份逐字相同的
 // 副本 ——「两处必须逐字同源」靠人工抄写，本轮复用点变五处后抽成共享件；判据的三条命中
 // 点与「第三条不可省」的论证随实现一起搬了过去）。本轮**只**换导入，其余逻辑未动。
@@ -162,25 +163,6 @@ function nativeSubagentCall(
   const firstLine = (m.title ?? '').split(/\r?\n/, 1)[0]?.trim() ?? '';
   const taskName = (firstLine || m.content?.subagent?.agentType?.trim() || 'subagent').slice(0, 60);
   return { name: 'spawn_agent', args: { task_name: taskName, message } };
-}
-
-/** 工具结果正文：IR 的 `content.text` / `content.patch` **全文，不截断**（本档
- *  相对文本种子的核心增益）。两者都在时并列，都不在时返回空串（调用方给占位）。 */
-function toolResultBody(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): string {
-  const parts: string[] = [];
-  const text = m.content?.text?.trim();
-  const patch = m.content?.patch?.trim();
-  if (text) parts.push(text);
-  if (patch && patch !== text) parts.push(patch);
-  return parts.join('\n\n');
-}
-
-/** 权限/提问的作答标签（与 claudeCodec 的 answeredLabel **同口径**、各自独立：
- *  两处若分叉，以「两个引擎对同一次决策给同一句话」为准）。 */
-function answeredLabel(options: { optionId: string; name: string }[], id?: string): string {
-  if (!id) return '未回答';
-  if (id === '__cancelled__') return '未回答（已取消）';
-  return options.find((o) => o.optionId === id)?.name ?? id;
 }
 
 // ─────────────────────────── id：全新 + 未占用 ───────────────────────────

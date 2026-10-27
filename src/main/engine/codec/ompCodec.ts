@@ -73,13 +73,15 @@
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, relative } from 'node:path';
+import { join } from 'node:path';
 
 import type { UnifiedMessage } from '@shared/types';
 
+import { isAbsolutePath, relativePath } from '../../util/pathFlavor';
 import { ompSessionStorage } from '../ompShared/ompHome';
 import { collectNativeImages, publishContentAddressedFile, type NativeImagePayload } from './imagePayload';
 import { DEFAULT_MAX_IMAGE_BYTES } from './inlineImages';
+import { answeredLabel, toolResultBody } from './nativeShared';
 // 子代理卡的**判据与随行文案**（跨引擎单一真源）：判据五处共用一份（见该文件头），
 // 目标/结果的如实拼装（缺失/截断/回执标注）也走同一实现 —— 五个引擎对同一张卡
 // 必须说同一句话。
@@ -170,7 +172,7 @@ export function ompSessionSlug(cwd: string, homeDir: string, tempDir: string): s
     // 两个否决条件缺一不可（与 omp 源码同款）：① `..` 开头 = 在 root 之外；
     // ② 仍然绝对 = **跨盘符**（Windows 上 `path.relative('C:\\x','D:\\y')` 不抛，
     //   而是原样返回 `D:\y` —— 只判 `..` 会把跨盘路径当成「在 home 下」）。
-    return r === undefined || r.startsWith('..') || isAbsolute(r) ? undefined : r;
+    return r === undefined || r.startsWith('..') || isAbsolutePath(r) ? undefined : r;
   };
   const homeRel = rel(homePath);
   if (homeRel !== undefined) return encodeRelative('-', homeRel);
@@ -197,13 +199,10 @@ function encodeRelative(prefix: string, relative: string): string {
 
 /** `path.relative` 的宽松包装：不可比（不同盘符）时返回 undefined 而**不抛**
  *  （Windows 上跨盘符会让 `path.relative` 抛错 —— 那种情况本就该落到「绝对路径」
- *  分支，绝不能把异常冒到调用方）。 */
+ *  分支，绝不能把异常冒到调用方）。路径语义按**字符串形态**选（见 util/pathFlavor）：
+ *  合成/测试里的 `D:\…` 在 Linux 宿主上也必须按 win32 算，否则 slug 与引擎对不上。 */
 function safeRelative(root: string, target: string): string | undefined {
-  try {
-    return relative(root, target);
-  } catch {
-    return undefined;
-  }
+  return relativePath(root, target);
 }
 
 // ─────────────────────────────── id 原语 ───────────────────────────────
@@ -314,27 +313,6 @@ export function ompToolCall(
       // 事实；编造更具体的工具名反而会误导）。
       return { name: 'bash', args: { command: m.title, cwd } };
   }
-}
-
-/** 工具结果正文：IR 的 `content.text` / `content.patch` **全文，不截断**（本档相对
- *  文本种子的核心增益）。两者都在时并列，都不在时返回空串（调用方给占位）。
- *  **子代理卡不走这里**：它用 `./subagentCard` 的 `subagentResultText`（多一条
- *  「派发回执 ≠ 结果」的标注），普通工具卡的口径与它逐字一致。 */
-function toolResultBody(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): string {
-  const parts: string[] = [];
-  const text = m.content?.text?.trim();
-  const patch = m.content?.patch?.trim();
-  if (text) parts.push(text);
-  if (patch && patch !== text) parts.push(patch);
-  return parts.join('\n\n');
-}
-
-/** 权限/提问的作答标签（与 claudeCodec / codexCodec 的 answeredLabel **同口径**、
- *  各自独立：几处若分叉，以「各引擎对同一次决策给同一句话」为准）。 */
-function answeredLabel(options: { optionId: string; name: string }[], id?: string): string {
-  if (!id) return '未回答';
-  if (id === '__cancelled__') return '未回答（已取消）';
-  return options.find((o) => o.optionId === id)?.name ?? id;
 }
 
 // ─────────────────────────── 子代理卡 → omp `task` 工具 ───────────────────────────
