@@ -16,11 +16,13 @@ import { getPiCatalogRevision, setPiCatalogRevision } from './piCatalogRevision'
  *   · 快照无 revision（旧主进程/旧缓存形态）→ 只在当前完全没有目录时接受；
  *   · 快照 revision 落后 → 保留当前目录（最新请求也可能带探针前的旧内容）；
  *   · 快照 revision 相同或更新 → 采用（同 revision 内容同源，不会倒退）。 */
-export function piModelsPatchFromSnapshot(snap: EngineConfigsSnapshot): { piModels?: PiConfigModelView[] } {
-  const models = snap.pi?.models ?? [];
+export function piModelsPatchFromSnapshot(snap: EngineConfigsSnapshot | undefined): { piModels?: PiConfigModelView[] } {
+  // 快照缺失（IPC 异常/旧代理返回 undefined）不是「空目录」：直接放弃本次补丁，
+  // 由独立目录加载继续持有现值（下面空目录同样不参与覆盖）。
+  const models = snap?.pi?.models ?? [];
   if (models.length === 0) return {};
   const currentRevision = getPiCatalogRevision();
-  const incoming = snap.pi?.modelsRevision;
+  const incoming = snap?.pi?.modelsRevision;
   if (incoming === undefined) {
     return currentRevision > 0 ? {} : { piModels: models };
   }

@@ -32,6 +32,10 @@ import { RemoteService, type RemoteServiceDeps } from './remoteService';
 const SONNET = 'anthropic/claude-sonnet-4';
 const HAIKU = 'anthropic/claude-haiku-4';
 const TEXT_ONLY = 'local/text-only';
+/** 目录写入的 CLI 身份键（resolver 产出的实际入口形态）。生产侧适配器/探针
+ *  写入后由 `getPiCatalog()` / `piEffortsForModel()` 走同一权威路径读回 ——
+ *  测试必须用同一个稳定身份，否则目录进不了权威槽，水合全部落空。 */
+const PI_CLI_IDENTITY = '/opt/pi/@earendil-works/pi-coding-agent/dist/bundle/cli.js';
 
 const SONNET_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 const HAIKU_LEVELS = ['off', 'minimal', 'low', 'medium', 'high'];
@@ -126,7 +130,7 @@ afterEach(() => {
 
 describe('RemoteService Pi 思考档目录水合', () => {
   it('目录就绪 → 采用目录值域与默认档（默认 max，不再缺档）', () => {
-    rememberPiCatalog(PI_MODELS);
+    rememberPiCatalog(PI_MODELS, PI_CLI_IDENTITY);
     const h = makeService(piMeta(SONNET));
     hydrateFromCatalog(h.svc, SONNET);
 
@@ -144,7 +148,7 @@ describe('RemoteService Pi 思考档目录水合', () => {
   });
 
   it('非思考模型（目录仅 off）→ 控件隐藏（与桌面 effort.ts < 2 档同口径）', () => {
-    rememberPiCatalog(PI_MODELS);
+    rememberPiCatalog(PI_MODELS, PI_CLI_IDENTITY);
     const h = makeService(piMeta(TEXT_ONLY));
     hydrateFromCatalog(h.svc, TEXT_ONLY);
 
@@ -152,7 +156,7 @@ describe('RemoteService Pi 思考档目录水合', () => {
   });
 
   it('会话显式选档在值域内 → current 用显式值；值域外的陈旧档按未选处理', () => {
-    rememberPiCatalog(PI_MODELS);
+    rememberPiCatalog(PI_MODELS, PI_CLI_IDENTITY);
     const h = makeService(piMeta(HAIKU));
     hydrateFromCatalog(h.svc, HAIKU);
 
@@ -163,7 +167,7 @@ describe('RemoteService Pi 思考档目录水合', () => {
   });
 
   it('目录按模型归属：切模型后取新模型的档位，不沿用上一个模型', () => {
-    rememberPiCatalog(PI_MODELS);
+    rememberPiCatalog(PI_MODELS, PI_CLI_IDENTITY);
     const h = makeService(piMeta(SONNET));
     hydrateFromCatalog(h.svc, SONNET);
     hydrateFromCatalog(h.svc, HAIKU);
@@ -173,7 +177,7 @@ describe('RemoteService Pi 思考档目录水合', () => {
   });
 
   it('runtime thinking.update 权威优先（同模型）：值域与当前档取引擎事件', () => {
-    rememberPiCatalog(PI_MODELS);
+    rememberPiCatalog(PI_MODELS, PI_CLI_IDENTITY);
     const h = makeService(piMeta(SONNET));
     hydrateFromCatalog(h.svc, SONNET);
     // 引擎权威面（get_available_thinking_levels 归一）比目录映射更窄 → 以事件为准。
@@ -183,7 +187,7 @@ describe('RemoteService Pi 思考档目录水合', () => {
   });
 
   it('旧模型的迟到 thinking.update 不得覆盖新模型（切模型在途窗口）', () => {
-    rememberPiCatalog(PI_MODELS);
+    rememberPiCatalog(PI_MODELS, PI_CLI_IDENTITY);
     const h = makeService(piMeta(SONNET));
     hydrateFromCatalog(h.svc, SONNET);
     hydrateFromCatalog(h.svc, HAIKU);
@@ -200,7 +204,7 @@ describe('RemoteService Pi 思考档目录水合', () => {
   });
 
   it('到达顺序无关：事件先到 → 目录后到不覆盖；目录先到 → 事件后到接管', () => {
-    rememberPiCatalog(PI_MODELS);
+    rememberPiCatalog(PI_MODELS, PI_CLI_IDENTITY);
 
     // ① 事件先到（目录还没水合）：直接可见，不被「目录未就绪」抹掉。
     const first = makeService(piMeta(SONNET));

@@ -16,7 +16,7 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { OmpCatalog } from '@shared/types';
+import type { EngineConfigsSnapshot, OmpCatalog } from '@shared/types';
 
 import { useChatStore } from '../../store/chatStore';
 import { useRoleCatalogs, type RoleCatalogs } from './modelCatalogs';
@@ -32,6 +32,21 @@ const OMP_CATALOG: OmpCatalog = {
 const roots: Root[] = [];
 /** 渲染期回填最新一次 hook 返回值（宿主组件本身不渲染 DOM）。 */
 const holder: { current: RoleCatalogs | null } = { current: null };
+
+/** 配置快照的最小真实形态（空目录）。`refreshEngineConfigsTracked` 的真实返回是
+ *  `{ snap, stale }`，hook 只在非 stale 时 setSnap —— 测试替身必须同型；否则真实
+ *  action 会拿假 `window.cyberslots`（Proxy 一律返回 undefined）去跑，快照为空
+ *  时既炸 `snap.pi` 又留下未捕获 rejection。 */
+const CONFIG_SNAPSHOT = {
+  kimi: { exists: true, providers: [] },
+  codex: { exists: true, catalogModels: [], model: '', reasoningEffort: '', multiAgentV2: false, multiAgent: false, agentsEnabled: false },
+  opencode: { installed: true },
+  omp: { installed: true },
+  antigravity: { installed: true },
+  claude: { installed: true },
+  dsh: { installed: true },
+  pi: { installed: true },
+} as unknown as EngineConfigsSnapshot;
 
 function Host(): null {
   holder.current = useRoleCatalogs(true);
@@ -56,7 +71,9 @@ function seedStore(settings: Record<string, unknown>): void {
     opencodeCatalog: null,
     dshCatalog: null,
     // hook 激活期的四个拉取动作：桩掉，只测目录 → 列表/默认值的纯投影口径。
-    refreshEngineConfigs: vi.fn(async () => null) as never,
+    // 真实 hook 调的是 **tracked** 版本（返回 `{snap, stale}`），替身按真实返回型
+    // 给非 stale 快照 —— 不 stub 会让真实 action 打到 Proxy 假 API 上。
+    refreshEngineConfigsTracked: vi.fn(async () => ({ snap: CONFIG_SNAPSHOT, stale: false })) as never,
     loadOpencodeCatalog: vi.fn(async () => undefined) as never,
     loadOmpCatalog: vi.fn(async () => undefined) as never,
     loadDshCatalog: vi.fn(async () => undefined) as never,

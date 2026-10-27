@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineConfigsSnapshot, PiConfigModelView } from '@shared/types';
 import { useChatStore } from './chatStore';
-import { resetEngineConfigsRequestStateForTest } from './engineConfigsRefresh';
+import { piModelsPatchFromSnapshot, resetEngineConfigsRequestStateForTest } from './engineConfigsRefresh';
 import { resetPiCatalogLoaderForTest } from './piCatalogLoader';
 import { getPiCatalogRevision, resetPiCatalogRevision } from './piCatalogRevision';
 
@@ -136,5 +136,12 @@ describe('refreshEngineConfigsTracked × Pi 目录', () => {
     await useChatStore.getState().refreshEngineConfigsTracked(false);
     expect(useChatStore.getState().piModels.map((m) => m.slug)).toEqual(['anthropic/faux-b']);
     expect(getPiCatalogRevision()).toBe(9);
+  });
+
+  it('★ 快照缺失（IPC 返回 undefined）→ 空补丁，不抛也不推进 revision', () => {
+    // 真实场景：主进程/旧代理在异常路径上可能回 undefined；此前直接 `snap.pi`
+    // 抛 TypeError，把刷新打成未捕获 rejection。缺失 ≠ 空目录，故不写补丁。
+    expect(piModelsPatchFromSnapshot(undefined)).toEqual({});
+    expect(getPiCatalogRevision()).toBe(0);
   });
 });

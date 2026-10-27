@@ -19,7 +19,7 @@
     "src/main/ipc.ts": 8,
     "src/main/race/RaceManager.ts": 3,
     "src/main/remote/raceProjection.ts": 1,
-    "src/main/remote/remoteService.ts": 10,
+    "src/main/remote/remoteService.ts": 11,
     "src/main/remote/rpcHandler.ts": 33,
     "src/main/slash/slashService.ts": 9,
     "src/main/trust/trustService.ts": 7,
@@ -81,6 +81,13 @@
       "reason": "Pi R1 返工：六格渲染层兜底面真实接线（Composer 档位 pick / SettingEffectToast 权限文案 / 赛马目录 / effort 解析 / chatStore 窗口）带来的引擎字面量比较；均为注册面分派，能力判定仍走 @shared/engineCapabilities。",
       "total": 330,
       "up": 5,
+      "down": 0
+    },
+    {
+      "date": "2026-10-27",
+      "reason": "Pi 目录分派（P7 收口）：remoteService.fallbackThinking 的 switch(meta.engine) 新增 case 'pi'（档位值域只认活会话目录，未水合/非思考模型即隐藏控件）。属引擎注册面必需的分派语义，能力判定仍走 @shared/engineCapabilities；本次仅登记该文件，不夹带其他在途文件的字面量变动。（rebase 到 main：main 基线 counts=327，其上一条 history 的 total=330 为历史口径残留；本条按实际合计 328 记）",
+      "total": 328,
+      "up": 1,
       "down": 0
     }
   ]
