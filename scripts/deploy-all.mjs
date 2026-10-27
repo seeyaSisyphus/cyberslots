@@ -4,9 +4,9 @@
  * 一键执行：
  * 1. 移动端 PWA 全量构建（高清图标/TS检查/Vite打包/Brotli预压缩）
  * 2. 部署至本地局域网（resources/relay-server/mobile + dist/win-unpacked）
- * 3. 部署至配置的云端中继 VPS（目标来自 .dev/deploy-targets.local.json，已忽略）：
+ * 3. 部署至配置的云端中继 VPS（节点、地址与凭据来自 .dev/deploy-targets.local.json，已忽略）：
  *    PWA 产物 + **中继本体 relay.js**
- * 4. 双端线上版本与接口核验
+ * 4. 各端线上版本与接口核验
  *
  * 为什么必须部署 relay.js：中继与 PWA 是两套独立部署物。历史上这里只覆盖 PWA
  * 目录，relay.js 的改动永远到不了线上 —— 2026-09-24 手机端「一直重连」事故就是

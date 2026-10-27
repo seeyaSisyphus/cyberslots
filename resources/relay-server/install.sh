@@ -60,8 +60,13 @@ systemctl enable --now relay
 
 # 第二台中继实例（第二台电脑专用；Caddy 经 /ws2 反代到 :9091）。
 # 与 relay.service 完全独立 —— 每台电脑的中继各自重启 / 换 secret 互不影响。
+# 注意：**不能整份照抄 /etc/relay.env** —— 它带着 `RELAY_PORT=9090`，而 systemd 的
+# EnvironmentFile 优先级高于 unit 里的 `Environment=RELAY_PORT=9091`，relay2 会去抢
+# 9090 并以 EADDRINUSE 崩溃、被 Restart=always 拉成无限重启循环（2026-10-26 实测：
+# 新机 relay2 一直 activating）。端口只由 unit 声明，env 文件只留 secret。
 if [ ! -f /etc/relay2.env ]; then
-  install -o root -g root -m 600 /etc/relay.env /etc/relay2.env
+  install -o root -g root -m 600 /dev/null /etc/relay2.env
+  grep -E '^RELAY_HOST_SECRET=' /etc/relay.env > /etc/relay2.env
 fi
 cat > /etc/systemd/system/relay2.service <<'UNIT2'
 [Unit]
