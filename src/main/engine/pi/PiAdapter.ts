@@ -464,9 +464,12 @@ export class PiAdapter implements EngineAdapter {
    *  **取消 ≠ 作答**：`cancelled` 只在调用方明确取消时发送；这里对未知 requestId
    *  只留痕不猜（不向引擎发一条错 id 的应答）。
    *
-   *  `note`（自由文本）：`select`/`input`/`editor` 原样作为 `value` 回喂；
-   *  `confirm` 只能回布尔 —— note 非空时按「肯定词」判定，判不出则 `confirmed:false`
-   *  并留痕（如实，不假装消费了自由文本）。 */
+   *  `note`（自由文本）：`select`/`input`/`editor` **原值**作为 `value` 回喂 ——
+   *  不 trim：`editor` 可能是多行/带缩进的正文，裁首尾空白即改写用户输入（"原值
+   *  提交"）。空白判定另用 trim 副本：无正文时才回落到 option / 取消。
+   *  `confirm` 只能回布尔 —— note 有正文时按「肯定词」判定（**单独**用 trim +
+   *  小写副本匹配），判不出则 `confirmed:false` 并留痕（如实，不假装消费了
+   *  自由文本）。 */
   answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
     const pending = this.pendingUi.get(requestId);
     if (!pending) {
@@ -475,14 +478,18 @@ export class PiAdapter implements EngineAdapter {
     }
     if (pending.timer) clearTimeout(pending.timer);
     this.pendingUi.delete(requestId);
-    const noteText = note?.trim() ?? '';
+    const rawNote = note ?? '';
+    // 只用于「有没有正文」与 confirm 的肯定词识别；回喂值一律用原文。
+    const noteHasText = rawNote.trim().length > 0;
     const option = Array.isArray(optionId) ? optionId[0] : optionId;
     let response: PiExtensionUIResponse;
     if (pending.method === 'confirm') {
-      const value = noteText ? /^(y|yes|ok|true|confirm|允许|是|确定)/i.test(noteText) : option === 'confirm' || option === 'allow';
+      const value = noteHasText
+        ? /^(y|yes|ok|true|confirm|允许|是|确定)/.test(rawNote.trim().toLowerCase())
+        : option === 'confirm' || option === 'allow';
       response = { type: 'extension_ui_response', id: requestId, confirmed: value };
     } else {
-      const value = noteText || option || '';
+      const value = noteHasText ? rawNote : option || '';
       if (!value) {
         // 空作答 = 取消（Pi 对 select/input/editor 的取消语义就是 undefined）。
         response = { type: 'extension_ui_response', id: requestId, cancelled: true };
@@ -491,7 +498,7 @@ export class PiAdapter implements EngineAdapter {
       }
     }
     this.requireChannel().write(response);
-    this.emit({ type: 'permission.resolved', requestId, optionId, note: noteText || undefined });
+    this.emit({ type: 'permission.resolved', requestId, optionId, note: noteHasText ? rawNote : undefined });
     if (this.pendingUi.size === 0) this.resumeWatchdog('ui');
     if (this.turnActive) {
       this.emit({ type: 'session.status', status: 'running' });

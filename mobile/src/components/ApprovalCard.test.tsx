@@ -577,4 +577,85 @@ describe('ApprovalCard 扩展 UI 提问卡（Pi placeholder / prefill）', () =>
     root.unmount();
     host.remove();
   });
+
+  it('★ 首尾空白原值提交：note 不裁，approval.respond 收到原文', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const { host, root } = await render(baseCard({ prefill: '  Draft answer  ' }));
+
+    const input = host.querySelector('input') as HTMLInputElement;
+    expect(input.value).toBe('  Draft answer  ');
+
+    const sendBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => (b.textContent?.includes('发送') || b.textContent?.includes('Send')) && !b.hasAttribute('disabled'),
+    );
+    await act(async () => {
+      sendBtn?.click();
+      await delay(10);
+    });
+
+    expect(callSpy).toHaveBeenCalledWith('approval.respond', {
+      sessionId: 'ses-pi',
+      requestId: 'req-pi',
+      optionId: null,
+      // 原文逐字节上送（不得裁成 "Draft answer"）。
+      note: '  Draft answer  ',
+    });
+
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+
+  it('★ 纯空白不算作答：不发 approval.respond（也不会被裁成空串上送）', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const { host, root } = await render(baseCard({ prefill: '   ' }));
+
+    const input = host.querySelector('input') as HTMLInputElement;
+    expect(input.value).toBe('   ');
+    // 必填校验走 trim 副本：没有正文 → 只有禁用态占位按钮，不出现可点的发送。
+    const enabledSend = Array.from(host.querySelectorAll('button')).find(
+      (b) => (b.textContent?.includes('发送') || b.textContent?.includes('Send')) && !b.hasAttribute('disabled'),
+    );
+    expect(enabledSend).toBeUndefined();
+
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await delay(10);
+    });
+    expect(callSpy, '纯空白不得被当作回答提交').not.toHaveBeenCalled();
+
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+
+  it('★ editor 多行 prefill：多行框承载原文，提交逐字节保真', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const prefill = 'Line 1\n  indented line 2\n\nLine 4\n';
+    const { host, root } = await render(baseCard({ prefill }));
+
+    // 单行 input 的 value 清洗会吞掉换行 → 多行内容必须用多行框（与桌面同规则）。
+    const field = host.querySelector('textarea') as HTMLTextAreaElement;
+    expect(field, '多行 prefill 必须渲染 textarea').toBeTruthy();
+    expect(field.value).toBe(prefill);
+
+    const sendBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => (b.textContent?.includes('发送') || b.textContent?.includes('Send')) && !b.hasAttribute('disabled'),
+    );
+    await act(async () => {
+      sendBtn?.click();
+      await delay(10);
+    });
+
+    expect(callSpy).toHaveBeenCalledWith('approval.respond', {
+      sessionId: 'ses-pi',
+      requestId: 'req-pi',
+      optionId: null,
+      note: prefill,
+    });
+
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
 });
