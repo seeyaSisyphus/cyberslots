@@ -446,15 +446,15 @@ export default function UsageStatsTab(): JSX.Element {
             <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
               <div className="mb-2.5 flex items-center justify-between">
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <h2 className="text-[13px] font-semibold shrink-0" style={{ color: 'var(--ink)' }}>{t('usageByModel')}</h2>
+                  <h2 className="text-[13px] font-semibold leading-5 shrink-0" style={{ color: 'var(--ink)' }}>{t('usageByModel')}</h2>
                   {usageGroupingEnabled && (
-                    <span className="relative shrink-0 self-center">
+                    <span className="relative shrink-0 inline-flex items-center">
                       <button
                         ref={groupingChipRef}
                         type="button"
                         aria-expanded={groupingTipOpen}
                         onClick={() => setGroupingTipOpen((v) => !v)}
-                        className="rounded px-1.5 py-0.5 text-[10px] transition active:scale-95"
+                        className="inline-flex items-center rounded px-1.5 py-0.5 text-[10px] leading-4 transition active:scale-95"
                         style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                       >
                         {t('usageAutoGrouped')}
@@ -471,7 +471,7 @@ export default function UsageStatsTab(): JSX.Element {
                     </span>
                   )}
                   {!usageGroupingEnabled && (
-                    <span className="text-[10.5px] truncate" style={{ color: 'var(--ink-faint)' }}>
+                    <span className="text-[10.5px] leading-5 truncate" style={{ color: 'var(--ink-faint)' }}>
                       {t('usageMergedByName')}
                     </span>
                   )}

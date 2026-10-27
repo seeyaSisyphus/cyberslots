@@ -104,6 +104,11 @@ describe('UsageStatsTab 自动合并只读状态', () => {
     expect(host.textContent).not.toContain('按渠道 + 模型合并');
     const chip = Array.from(host.querySelectorAll('button')).find((b) => b.textContent === '已自动合并');
     expect(chip).toBeTruthy();
+    expect(chip!.className).toContain('inline-flex');
+    expect(chip!.className).toContain('items-center');
+    expect(chip!.className).toContain('leading-4');
+    expect(chip!.parentElement?.className).toContain('inline-flex');
+    expect(chip!.parentElement?.className).toContain('items-center');
     await act(async () => chip!.click());
     expect(host.textContent).toContain('按渠道 + 模型合并');
     // 行级三态（totals.costPartial=false，页面唯一的「≥」只能来自行级分支）。

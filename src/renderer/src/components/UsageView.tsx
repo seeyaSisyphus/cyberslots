@@ -296,7 +296,7 @@ export default function UsageView(): JSX.Element | null {
                   <h2 className="text-[15px] font-semibold text-ink">{t('usageByModel')}</h2>
                   {usageGroupingEnabled && (
                     <Tip content={t('usageAutoGroupedHint')}>
-                      <span className="shrink-0 self-center rounded bg-accent/10 px-1.5 py-0.5 text-[10px] leading-4 text-accent">
+                      <span className="inline-flex shrink-0 items-center self-center rounded bg-accent/10 px-1.5 py-0.5 text-[10px] leading-4 text-accent">
                         {t('usageAutoGrouped')}
                       </span>
                     </Tip>

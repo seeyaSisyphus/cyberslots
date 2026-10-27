@@ -119,6 +119,9 @@ describe('UsageView 按模型自动合并', () => {
     expect(container.textContent).not.toContain('按渠道 + 模型合并');
     const chip = Array.from(container.querySelectorAll('span')).find((s) => s.textContent === '已自动合并');
     expect(chip).toBeTruthy();
+    expect(chip!.className).toContain('inline-flex');
+    expect(chip!.className).toContain('items-center');
+    expect(chip!.className).toContain('leading-4');
     await act(async () => {
       chip!.dispatchEvent(new MouseEvent('pointerover', { bubbles: true, clientX: 10, clientY: 10 }));
       await new Promise((resolve) => setTimeout(resolve, 500));
