@@ -1330,7 +1330,7 @@ export interface RemoteRaceGroup {
   activeAt?: number;
 }
 
-/** 手机端赛马默认配置（race.defaults 响应与 settings 公开投影共用）。 */
+/** 手机端发令面板的赛马默认配置（race.defaults 响应）。 */
 export interface RemoteRaceRoleDefault {
   engine: EngineId;
   modelId: string;
@@ -1416,7 +1416,7 @@ export interface PendingApproval {
    *  提问卡自由输入行的初始值；缺省 = 空（旧卡/其它引擎不带）。 */
   prefill?: string;
   toolCallId?: string;
-  options: { optionId: string; name: string; kind: string; description?: string }[];
+  options: { optionId: string; name: string; kind: string }[];
   origin?: 'engine' | 'browser' | 'computer';
   browserAction?: BrowserActionPreview;
   computerAction?: ComputerActionPreview;
@@ -1525,8 +1525,6 @@ export interface PublicSettings {
   defaultPermissionMode: PermissionMode;
   defaultPlanMode: boolean;
   engineOrder: EngineId[];
-  /** 赛马默认阵容与角色配置；与 race.defaults 共用同一白名单投影。 */
-  race: RemoteRaceDefaults;
   /** 命名多目录工作区实体（id/名称/目录数；目录路径不外发）——手机端首页工作区
    *  分组与创建抽屉共用，桌面改名/移除经 settings.updated 实时同步。 */
   workspaces: RemoteWorkspaceEntry[];
