@@ -591,6 +591,8 @@ export function hasInFlightTurn<T extends StreamMsg>(messages: T[]): boolean {
   const closedTurns = new Set<number>();
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]!;
+    // 会话公告可以在 turn_end 后到达，但它不开启新回合。
+    if (m.kind === 'system') continue;
     if (m.kind === 'turn_end') {
       closedTurns.add(m.turnId);
       continue;

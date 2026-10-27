@@ -142,33 +142,87 @@ describe('SessionPage 流尾 Working…：准入判据与尾行残影重绘保�
     expect(hasWorkingText()).toBe(false);
   });
 
+  const captureAnimationFrames = () => {
+    const callbacks: FrameRequestCallback[] = [];
+    let nextId = 1;
+    const spy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
+      callbacks.push(callback);
+      return nextId++;
+    });
+    return {
+      callbacks,
+      flush: async (): Promise<void> => {
+        await act(async () => {
+          for (const callback of callbacks.splice(0)) callback(performance.now());
+        });
+      },
+      restore: (): void => {
+        spy.mockRestore();
+      },
+    };
+  };
+
+  it('turn_end 后只有会话公告追加到流尾 → 不重新打开 Working…', async () => {
+    await mountWith([
+      user(1),
+      readTool(1),
+      turnEnd(1, 'cancelled'),
+      { kind: 'system', id: 'notice', turnId: -1, text: '后台任务已完成', createdAt: 1_300 } as Msg,
+    ]);
+    expect(scrollEl()?.textContent ?? '').toContain('已停止');
+    expect(hasWorkingText()).toBe(false);
+  });
+
+  it('仅 turnBusy 先回落、消息流判据尚未变化时，卸载 Working… 也必须重绘', async () => {
+    await mountWith([user(1), readTool(1)]);
+    const el = scrollEl()!;
+    const frames = captureAnimationFrames();
+    try {
+      await act(async () => {
+        seedSession('idle');
+      });
+      expect(hasWorkingText()).toBe(false);
+      expect(frames.callbacks.length).toBeGreaterThan(0);
+      expect(el.style.opacity).toBe('0.999');
+      await frames.flush();
+      expect(el.style.opacity).toBe('');
+    } finally {
+      frames.restore();
+    }
+  });
+
   it('尾行消失 / 本回合收口时触发一帧渲染面重建（残影重绘保护），随后自动复原', async () => {
     await mountWith([user(1), readTool(1)]);
     const el = scrollEl();
     expect(el).toBeTruthy();
     // 首帧不是「卸载」帧：不得无端重建渲染面。
     expect(el!.style.opacity).toBe('');
+    const frames = captureAnimationFrames();
 
-    // 收口：消息流落下 turn_end（内容整体替换的那一帧）。三段式 refetch 首跳 300ms，
-    // 断言前必须等它落地（否则是在断言「旧内容 + 新门控」的中间态）。
-    await act(async () => {
-      callSpy.mockImplementation((method: string) => {
-        if (method === 'session.getMessagesTail')
-          return Promise.resolve({ items: [user(1), readTool(1), turnEnd(1, 'cancelled')], total: 3 });
-        return Promise.resolve({});
+    try {
+      // 收口：消息流落下 turn_end（内容整体替换的那一帧）。三段式 refetch 首跳 300ms，
+      // 断言前必须等它落地（否则是在断言「旧内容 + 新门控」的中间态）。
+      await act(async () => {
+        callSpy.mockImplementation((method: string) => {
+          if (method === 'session.getMessagesTail')
+            return Promise.resolve({ items: [user(1), readTool(1), turnEnd(1, 'cancelled')], total: 3 });
+          return Promise.resolve({});
+        });
+        // 触发一次尾部对账（与 turnEnded 推送等价的入口）。
+        useRemoteStore.getState().invalidateMessages(SID);
       });
-      // 触发一次尾部对账（与 turnEnded 推送等价的入口）。
-      useRemoteStore.getState().invalidateMessages(SID);
-    });
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 450));
-    });
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 450));
+      });
 
-    expect(hasWorkingText()).toBe(false);
-    // rAF 复原由下一帧执行 —— 断言它确实被挂上并已自动清掉（不残留合成状态）。
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 60));
-    });
-    expect(scrollEl()!.style.opacity).toBe('');
+      expect(hasWorkingText()).toBe(false);
+      // 必须真的进入 0.999 重绘帧；只断言最终复原会让「完全没重绘」也假绿。
+      expect(frames.callbacks.length).toBeGreaterThan(0);
+      expect(el!.style.opacity).toBe('0.999');
+      await frames.flush();
+      expect(el!.style.opacity).toBe('');
+    } finally {
+      frames.restore();
+    }
   });
 });

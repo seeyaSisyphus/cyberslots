@@ -2974,6 +2974,18 @@ describe('turnFold 共享真源（录制 golden 对拍）', () => {
       expect(shouldShowWorkingTail(nextTurn)).toBe(true);
     });
 
+    it('turn_end 后的会话公告不构成新回合；进行中原有回合不受公告影响', () => {
+      const notice = { kind: 'system', id: 'notice', turnId: -1, text: '后台任务已完成', createdAt: 4 };
+      const stoppedWithNotice = [user(1), doneTool(1), turnEnd(1, 'cancelled'), notice];
+      expect(hasInFlightTurn(stoppedWithNotice)).toBe(false);
+      expect(shouldShowWorkingTail(stoppedWithNotice)).toBe(false);
+
+      const runningWithNotice = [user(1), doneTool(1), notice];
+      expect(hasInFlightTurn(runningWithNotice)).toBe(true);
+      expect(shouldShowWorkingTail(runningWithNotice)).toBe(true);
+      expect(hasInFlightTurn([...stoppedWithNotice, user(2)])).toBe(true);
+    });
+
     it('流内已有可见进行态时一律静默（不与思考/工具/正文的进行态标签重复）', () => {
       const streaming = [
         user(1),

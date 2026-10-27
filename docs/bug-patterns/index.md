@@ -11,7 +11,7 @@
 | BP-UI-005 | 弹窗遮罩手写 bg-black/*，浅色模式呈水泥灰/泥浆黑脏块 | 5 | ui | LayerSurface 作用域默认遮罩 + ui-guard U8 静态零容忍门禁 |
 | BP-PROC-001 | 门禁 selftest 写了但没接进 CI，门禁瞎了没人知道 | 3 | process | run-gates 派生式可达性判据 + 摘除反例 |
 | BP-ENG-005 | 版本缓存作废后在途探测迟到写回，升级后仍显示「未安装」 | 2 | engine | 作废代数 + 在途结果不写回（`cliVersionProbe` / `engineConfigs`） |
-| BP-ENG-001 | 合成 toolCallId 用局部计数器/墙钟，跨适配器代并进历史旧卡 | 1 | engine | 一律 `toolCard.syntheticCardId(randomUUID)` |
+| BP-UI-007 | 中止后已停止下方残留半截 Working…，公告又误开在途 | 2 | ui | 尾行重绘与渲染共用真实可见性；会话公告不重开在途 |
 
 ## 活跃模式
 
@@ -39,6 +39,7 @@
 | BP-UI-004 | 目录/清单未就绪时按空集回写配置，已存值被静默抹掉 | 1 | ui | 目录不可用时原样保留已存值，只有就绪才做有效性收敛 | ✅ 单测锚点 | 2026-10-26 |
 | BP-UI-005 | 弹窗遮罩手写 bg-black/*，浅色模式呈水泥灰/泥浆黑脏块 | 5 | ui | LayerSurface 作用域默认遮罩 + ui-guard U8 静态零容忍门禁 | ✅ 静态守卫 | 2026-10-24 |
 | BP-UI-006 | 弹层卡片自身 transform 动画结束，整片重光栅闪一下 | 1 | ui | 位移迁全视口常驻 will-change:transform 轨道，卡片只保 opacity | ✅ 结构锚点/CDP | 2026-10-26 |
+| BP-UI-007 | 中止后已停止下方残留半截 Working…，公告又误开在途 | 2 | ui | 尾行重绘与渲染共用真实可见性；会话公告不重开在途 | ✅ 单测锚点 | 2026-10-27 |
 
 ## 归档
 

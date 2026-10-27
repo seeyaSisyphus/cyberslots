@@ -5064,16 +5064,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       if (listRef.current === el) el.style.opacity = '';
     });
   }, []);
-  const prevTailOpenRef = useRef(tailState.open);
-  const prevShowWorkingRef = useRef(tailState.showWorking);
-  useLayoutEffect(() => {
-    const tailClosed = prevTailOpenRef.current && !tailState.open;
-    const workingGone = prevShowWorkingRef.current && !tailState.showWorking;
-    prevTailOpenRef.current = tailState.open;
-    prevShowWorkingRef.current = tailState.showWorking;
-    if (tailClosed || workingGone) repaintScrollStrip();
-  }, [tailState, repaintScrollStrip]);
-
   // 历史用户消息图片懒加载：只对「有 imageCount 且还没有本地预览/缓存」的消息请求。
   const missingUserImageIds = useMemo(() => {
     const ids: string[] = [];
@@ -5103,6 +5093,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [shown, taskRunSettled, activeGoal?.status, runtime?.retry, msgWindow.gap],
   );
+
+  const tailVisible =
+    tailLoaded && items.length > 0 && !hasVisibleActivity(shown) && (sending || enqueuing || (turnBusy && tailState.showWorking));
+  const prevTailRef = useRef({ open: tailState.open, visible: tailVisible });
+  useLayoutEffect(() => {
+    const tailClosed = prevTailRef.current.open && !tailState.open;
+    const indicatorGone = prevTailRef.current.visible && !tailVisible;
+    prevTailRef.current = { open: tailState.open, visible: tailVisible };
+    if (tailClosed || indicatorGone) repaintScrollStrip();
+  }, [tailVisible, tailState.open, repaintScrollStrip]);
+
   /** gap 回填锚点：缺口右侧（tail 段）第一条渲染项；折叠后也按消息 id 定位。 */
   const gapAnchorKey = useMemo(() => {
     const gap = msgWindow.gap;
@@ -5508,7 +5509,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 Working… 只在桌面侧出现 dispatching / running / awaiting 后显示，
                 且必须「流尾确有未收尾回合」（tailState.showWorking，契约 8）——
                 只按会话状态投影门控会在推送迟到/丢帧时给出虚假进行态。 */}
-            {tailLoaded && items.length > 0 && !hasVisibleActivity(shown) && (sending || enqueuing || tailState.showWorking) && (
+            {tailVisible && (
               sending || enqueuing ? (
                 <div className="flex items-center gap-1.5 text-[13px]">
                   <BrandSpinner size={14} color="var(--accent)" />
@@ -5516,14 +5517,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     {enqueuing ? '排队中…' : '派发中…'}
                   </span>
                 </div>
-              ) : turnBusy ? (
+              ) : (
                 <div className="flex items-center gap-1.5 text-[13px]">
                   <BrandSpinner size={14} color="var(--accent)" />
                   <span className="activity-text font-medium" data-text="Working…">
                     Working…
                   </span>
                 </div>
-              ) : null
+              )
             )}
           </div>
         </div>
