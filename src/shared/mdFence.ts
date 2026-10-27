@@ -1151,6 +1151,56 @@ function stripMisplacedOuterFence(text: string): string {
  */
 const GLUED_OPENER_LINE_RE = /^(.*?)(`{3,}|~{3,})([A-Za-z0-9#+._-]{1,24})[ \t]*\r?$/;
 
+/**
+ * 形态 F：**未闭合的 ```reasoning 独白块**（模型把思考当正文写）。
+ *
+ * 事故原文（2026-10-22 会话 `14e2371a…`，omp + gemini-3.8-flash，手机端截图
+ * 「看这个对话日志，还有问题」）：模型把「Let's inspect … / Let's search …」
+ * 写成 ```reasoning 围栏正文，同回合 6 处、全部**未闭合**（消息库逐字节复核：
+ * 开栏后没有闭栏行）。引擎已有 `thinking` 通道承载推理，正文里的 reasoning
+ * 围栏是冗余污染，渲染成灰色代码卡后把用户的正式回答夹在中间。
+ *
+ * 修法：**只摘开栏行**，正文段落原样保留为普通文本。判据刻意收窄：
+ *   ① info 必须精确为 `reasoning`（不扩展 thinking/think，那些是合法语言标识）；
+ *   ② 该开栏必须是未配对者（已闭合的 reasoning 块可能是合法示例，不动）；
+ *   ③ 开栏行前一行必须是空行或文首（行内提及 `用 ```reasoning` 不动）。
+ * 渲染期修复，不落库、不改字符内容。
+ */
+function stripUnclosedReasoningFence(text: string): string {
+  if (!text.includes('`')) return text;
+  const analysis = analyzeFences(text);
+  // 快速早退：没有未配对围栏时不可能有未闭合 reasoning。
+  if (analysis.unpaired.length === 0) return text;
+  const lines = text.split('\n');
+  let changed = 0;
+  for (const u of analysis.unpaired) {
+    if (u.info.trim().toLowerCase() !== 'reasoning') continue;
+    // 开栏前一行必须为空或文首（行内提及的 ` ```reasoning ` 不动）。
+    if (u.index > 0 && (lines[u.index - 1] ?? '').trim() !== '') return text;
+    const line = lines[u.index]!;
+    const m = FENCE_LINE_RE.exec(line);
+    if (!m) continue;
+    // 开栏行只有「围栏 + info」时整行删除（不残留裸 `reasoning` 词）；
+    // 行内还有其他内容时只摘围栏标记本身。
+    const afterFence = line.slice(u.col + u.len);
+    if (afterFence.trim() === u.info.trim()) {
+      lines.splice(u.index, 1);
+      // splice 后行号整体前移，但 unpaired 是按原文行号给的；本形态每消息至多一处
+      // 未闭合 reasoning（实测 6 条消息各自只有一处），删完即退出循环。
+      changed += 1;
+      break;
+    }
+    lines[u.index] = line.slice(0, u.col) + line.slice(u.col + u.len);
+    changed += 1;
+  }
+  if (changed === 0) return text;
+  const after = lines.join('\n');
+  // 自证：摘除后不得制造新的未闭合围栏（摘开栏只会减少未配对数）。
+  const afterAnalysis = analyzeFences(after);
+  if (afterAnalysis.unpaired.length > analysis.unpaired.length) return text;
+  return after;
+}
+
 export function splitGluedFenceOpeners(text: string): string {
   if (!text.includes('`') && !text.includes('~')) return text;
   // 快速预筛：没有任何「正文 + 3+ 围栏 + 语言标识」行时零成本早退。
@@ -1245,13 +1295,21 @@ export function normalizeMarkdownForRender(text: string, ctx?: MdFenceContext): 
   let changed = gluedFixed !== text;
   if (changed) emitFenceEvent(ev('normalize', 0, 0, 'glued-opener'));
 
+  // 支⓪⁰′ 未闭合 reasoning 独白块（形态 F）：模型把思考写进正文，引擎已有
+  // thinking 通道承载；未闭合的 ```reasoning 只摘开栏行，正文段落保留。
+  const reasoningFixed = stripUnclosedReasoningFence(gluedFixed);
+  if (reasoningFixed !== gluedFixed) {
+    changed = true;
+    emitFenceEvent(ev('normalize', 0, gluedFixed.length - reasoningFixed.length, 'reasoning-unclosed'));
+  }
+
   // 支⓪ 工具调用回执围栏（形态 C）：info 命中 `call:<api>{` 签名 → 摘围栏、块体归位
   // 正文。必须在支① 之前 —— 该形态的闭栏常粘在块体末行尾部（双写），旧口径的
   // bogusInfo 分支要求「尾部有 ATX/表格」才动手，diff 回执形态两条都不满足。
-  const stripped = stripToolCallEchoFences(gluedFixed);
-  if (stripped !== gluedFixed) {
+  const stripped = stripToolCallEchoFences(reasoningFixed);
+  if (stripped !== reasoningFixed) {
     changed = true;
-    emitFenceEvent(ev('normalize', 0, gluedFixed.length - stripped.length, 'call-echo'));
+    emitFenceEvent(ev('normalize', 0, reasoningFixed.length - stripped.length, 'call-echo'));
   }
 
   // 支⓪′ 错位外层围栏（形态 D）：必须在支① 之前 —— 支① 会先摘掉尾部未配对围栏、

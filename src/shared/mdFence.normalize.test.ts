@@ -211,7 +211,7 @@ describe('报告行判据 looksLikeReportBlock（裸围栏验证摘要 → 兜�
 
   it('半角冒号 / 英文标签 + 中文值同样算报告行（typecheck:node 零错误）', () => {
     expect(looksLikeReportBlock(L('测试 30 passed（processDiagnosis 19 + diagnostics 5）', 'typecheck:node 零错误', 'scope:check：0 越界'))).toBe(true);
-    expect(looksLikeReportBlock(L('账号: account-a@example.com', '区域: us-central1（已经是美国）· 可用区 us-central1-a'))).toBe(true);
+    expect(looksLikeReportBlock(L('账号: user@example.com', '区域: example-region（示例区域）· 可用区 example-region-a'))).toBe(true);
   });
 
   it('单行报告不够（真代码块里的注释 / 字符串常量同样长这样）', () => {
@@ -963,5 +963,47 @@ describe('性能口径：线级 O(n) 扫描（与既有 repairStrayFence 同规�
     );
     expect(MD_FENCE_MAX_ROUNDS).toBe(3);
     expect(MD_FENCE_MAX_ROUNDS).toBe(3);
+  });
+});
+
+/**
+ * 形态 F：未闭合 ```reasoning 独白块（2026-10-22 会话 14e2371a…，手机端截图）。
+ * 模型把「Let's inspect …」写成 reasoning 围栏正文且未闭合，引擎已有 thinking
+ * 通道承载推理；渲染层应摘开栏行、正文段落保留，而非显示成灰色代码卡。
+ */
+describe('normalizeMarkdownForRender — 形态 F：未闭合 reasoning 独白块', () => {
+  it('事故形态：未闭合 reasoning 开栏被摘除，正文保留', () => {
+    const t = L(
+      '```reasoning',
+      'The user wants to know how to make the "HTML生成中" state clearer.',
+      "Let's see where `htmlPreviewGenerating` is used in desktop and mobile.",
+    );
+    const out = normalizeMarkdownForRender(t);
+    expect(out).not.toBe(t);
+    expect(out).toContain('The user wants to know');
+    expect(out).not.toContain('```reasoning');
+    expect(out.split('\n')[0]).toContain('The user wants to know');
+    // 幂等
+    expect(normalizeMarkdownForRender(out)).toBe(out);
+  });
+
+  it('闭合的 reasoning 块不动（可能是合法示例）', () => {
+    const t = L('```reasoning', 'some note', '```');
+    expect(normalizeMarkdownForRender(t)).toBe(t);
+  });
+
+  it('行内提及 ```reasoning 不动', () => {
+    const t = '用 ```reasoning 写思考过程\n';
+    expect(normalizeMarkdownForRender(t)).toBe(t);
+  });
+
+  it('非 reasoning 的未闭合块不动（保护裸围栏示意图）', () => {
+    const t = L('```', '│ box │', '└───┘');
+    expect(normalizeMarkdownForRender(t)).toBe(t);
+  });
+
+  it('开栏行粘正文时不处理（交粘尾开栏支）', () => {
+    const t = L('正文:```reasoning', 'some thinking');
+    expect(normalizeMarkdownForRender(t)).toBe(t);
   });
 });
