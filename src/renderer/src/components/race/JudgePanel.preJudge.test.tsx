@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
 import { useChatStore } from '../../store/chatStore';
+import { useRaceStore } from '../../store/raceStore';
 import JudgePanel from './JudgePanel';
 
 function makeRace(overrides: Partial<RaceGroup> = {}): RaceGroup {
@@ -68,6 +69,8 @@ describe('JudgePanel · 回看态初审意见可见性', () => {
       root.unmount();
     });
     container.remove();
+    useRaceStore.setState({ preJudging: {} });
+    useChatStore.setState({ ui: {} } as never);
   });
 
   it('回看态无最终方案：初审意见横幅与全文入口仍可达', async () => {
@@ -117,5 +120,64 @@ describe('JudgePanel · 回看态初审意见可见性', () => {
     });
     expect(container.textContent).toContain('A 的边界处理更稳');
     expect(container.textContent).toContain('裁判正在按');
+  });
+});
+
+describe('JudgePanel · 初审评审中卡片高度稳定', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    useChatStore.setState({ settings: { language: 'zh' } as never, ui: {} as never });
+    useRaceStore.setState({ preJudging: { r1: true } });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    useRaceStore.setState({ preJudging: {} });
+    useChatStore.setState({ ui: {} } as never);
+  });
+
+  it('预览槽位恒定 48px：正文从空到多行、再变短都不改变卡片高度', async () => {
+    const race = makeRace({
+      preJudgeMode: 'suggest',
+      sessions: { racerA: 'sess-a', racerB: 'sess-b', preJudge: 'sess-pre' },
+    });
+    await act(async () => {
+      root.render(<JudgePanel race={race} />);
+    });
+    expect(container.textContent).toContain('AI 初审评审中');
+    const slot = container.querySelector('[data-testid="race-prejudge-preview"]');
+    expect(slot).toBeTruthy();
+    // 高度由固定槽位承担，而不是由流式正文撑开（maxHeight 会随内容 0→48 跳变）。
+    expect(slot!.className).toContain('h-12');
+    expect(slot!.className).not.toContain('max-h');
+    const fixedClass = slot!.className;
+
+    const seed = async (text: string): Promise<Element | null> => {
+      await act(async () => {
+        useChatStore.setState({
+          ui: { 'sess-pre': { messages: [{ kind: 'text', id: 't1', turnId: 1, text, createdAt: 1 }] } },
+        } as never);
+      });
+      return container.querySelector('[data-testid="race-prejudge-preview"]');
+    };
+
+    // 多行正文：槽位类名（含 h-12）不变。
+    const long = await seed('第一行\n第二行\n第三行\n第四行\n第五行');
+    expect(long).toBeTruthy();
+    expect(long!.className).toBe(fixedClass);
+    expect(long!.textContent).toContain('第五行');
+
+    // 正文变短：仍不变。
+    const short = await seed('一行');
+    expect(short).toBeTruthy();
+    expect(short!.className).toBe(fixedClass);
   });
 });

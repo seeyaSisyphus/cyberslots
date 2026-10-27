@@ -33,6 +33,7 @@ import { raceRoleFinished } from '@shared/raceRoleState';
 import RaceStatsCard from './RaceStatsCard';
 import RaceTrajectory from './RaceTrajectory';
 import RoleTuneDialog from './RoleTuneDialog';
+import TuneEntryButton from './TuneEntryButton';
 import { useEscClose } from '../../hooks/useEscClose';
 import { IconButton } from '../IconButton';
 
@@ -273,10 +274,14 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
         </div>
       )}
 
-      {race.interrupted && stage !== 'done' && (
+      {race.interrupted && stage !== 'done' && !error && (
         <div className="mx-6 mb-2 flex items-center gap-3 rounded-lg border border-warn bg-bg-input px-3 py-2 text-[12px]">
           <span className="min-w-0 flex-1 text-warn">
-            {t('raceInterruptedBanner', { stage: t(raceStageKey(stage, hasRacerC)) })}
+            {/* 只有「真·应用重启」（无 error）才用重启文案；用户手动停止 / 审计
+                停摆等失败收尾（race.error 存在）一律中性表达，不再谎报重启。 */}
+            {t(race.error ? 'raceHaltedBanner' : 'raceInterruptedBanner', {
+              stage: t(raceStageKey(stage, hasRacerC)),
+            })}
           </span>
           {/* 干净重启打断态（interrupted 且无 error）此前只有「继续赛马」，够不着
               「调整角色」——错误横幅的 ⚙ 门在 `error` 上，而 RaceManager.loadPersisted
@@ -416,6 +421,7 @@ function DualLanes({
   const modelLabel = useRoleModelLabel();
   const retryRacer = useRaceStore((s) => s.retryRacer);
   const eliminateRacer = useRaceStore((s) => s.eliminateRacer);
+  const openTune = useRaceStore((s) => s.openTune);
   const art = race.artifacts ?? {};
   const planStage = race.stage === 'planning';
   const racers = RACER_ROLES.filter((r) => !!race.roles[r] && !race.eliminated?.includes(r));
@@ -428,8 +434,19 @@ function DualLanes({
   };
   const toneOf = (r: RacerRole): 'a' | 'b' | 'c' => (r === 'racerA' ? 'a' : r === 'racerB' ? 'b' : 'c');
   return (
-    <div className={`mx-auto flex w-full ${racers.length > 2 ? 'max-w-7xl' : 'max-w-5xl'} gap-4 ${fill ? 'min-h-0 flex-1' : ''}`}>
-      {racers.map((r, i) => {
+    <div
+      className={`mx-auto flex w-full flex-col ${racers.length > 2 ? 'max-w-7xl' : 'max-w-5xl'} ${
+        fill ? 'min-h-0 flex-1' : ''
+      }`}
+    >
+      {/* 环节上下文入口（契约 94）：竞速期也可调整选手，保存即停该选手回合并重跑。 */}
+      {!race.interrupted && (
+        <div className="mb-2 flex shrink-0 justify-end">
+          <TuneEntryButton onClick={openTune} compact />
+        </div>
+      )}
+      <div className={`flex min-w-0 gap-4 ${fill ? 'min-h-0 flex-1' : ''}`}>
+        {racers.map((r, i) => {
         const id = race.sessions[r];
         return (
           <div key={r} className={`flex min-w-0 flex-1 ${fill ? 'min-h-0' : ''}`}>
@@ -446,6 +463,7 @@ function DualLanes({
               onStop={id ? () => void useChatStore.getState().cancelSession(id) : undefined}
               onRetry={() => void retryRacer(r)}
               onEliminate={canEliminate ? () => void eliminateRacer(r) : undefined}
+              onTune={race.interrupted ? undefined : openTune}
               onZoom={() => onZoomRole(r)}
             />
             {zoomRole === r && (
@@ -462,6 +480,7 @@ function DualLanes({
           </div>
         );
       })}
+      </div>
     </div>
   );
 }
@@ -727,6 +746,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
   const t = useT();
   const modelLabel = useRoleModelLabel();
   const overrideAudit = useRaceStore((s) => s.overrideAudit);
+  const openTune = useRaceStore((s) => s.openTune);
   const [zoomed, setZoomed] = useState(false);
   // 现场实时泳道的放大弹层（LaneZoom 直播/轨迹双页签）。与报告 ArtifactZoom 分开
   // 两份状态：两者渲染分支互斥（现场泳道 vs 已出报告），但同一卡片内并存。
@@ -893,6 +913,12 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
               )}
             </>
           )}
+          {/* 审计角色调整（审计/修复环节，健康运行中也可用）：保存即停旧回合、
+              按新配置重跑审计 —— 审计员卡住/跑偏时不必等报错横幅。打断态由页面级
+              横幅独占入口（契约 352），此处让位。 */}
+          {!review && !race.interrupted && (race.stage === 'auditing' || race.stage === 'repairing') && (
+            <TuneEntryButton onClick={openTune} compact />
+          )}
           {zoomable && (
             <Tip content={t('raceZoom')}>
               <button
@@ -1008,6 +1034,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
 function BuilderSection({ race, review = false, hideAudit = false }: { race: RaceGroup; review?: boolean; hideAudit?: boolean }): JSX.Element {
   const t = useT();
   const modelLabel = useRoleModelLabel();
+  const openTune = useRaceStore((s) => s.openTune);
   const [zoomed, setZoomed] = useState(false);
   const building = !review && (race.stage === 'building' || race.stage === 'repairing');
   const builderSessionId = race.sessions.builder;
@@ -1034,6 +1061,7 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
       onStop={
         race.sessions.builder ? () => void useChatStore.getState().cancelSession(race.sessions.builder!) : undefined
       }
+      onTune={building && !race.interrupted ? openTune : undefined}
       onZoom={() => setZoomed(true)}
       sendSteering={building && builderSessionId ? sendBuilderSteering : undefined}
     />
@@ -1089,7 +1117,12 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
           此前审计卡用 `max-h-[60vh] shrink-0` 时，1024×728 窗口下它会独占整个
           容器，泳道被压成一条标题（用户报「执行者都被压没了」）。 */}
       <div className="flex min-h-[45%] min-w-0 flex-1 flex-col">{lane}</div>
-      {openLink}
+      <div className="flex shrink-0 flex-wrap items-center gap-2">
+        {!race.interrupted && (race.stage === 'building' || race.stage === 'repairing') && (
+          <TuneEntryButton onClick={openTune} compact />
+        )}
+        {openLink}
+      </div>
       {!hideAudit && (race.audit || race.stage === 'auditing') && <AuditCard race={race} review={review} layout="dock" />}
       {laneZoom}
     </div>

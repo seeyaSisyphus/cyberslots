@@ -214,6 +214,12 @@ export class RaceManager implements RaceSessionHost {
     this.orchestrator.retryRacerIfMissing(raceId, role);
   }
 
+  /** 单角色停止：只中止该角色当前回合（不终止整场赛马）。返回是否真有在飞回合被停。 */
+  stopRole(raceId: string, role: RaceRole): boolean {
+    if (!this.rejectIfNotAllowed(raceId, { type: 'stopRole', role })) return false;
+    return this.orchestrator.stopRole(raceId, role);
+  }
+
   /** ④a 反悔：撤回采纳决策，回到选策略关口（约束在编排器）。 */
   revokeAdopt(raceId: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'revokeAdopt' })) return;

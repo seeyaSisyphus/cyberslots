@@ -18,7 +18,7 @@
  *    并保留草稿（不做「排队到下一条」假成功：执行/审计常常没有下一条 prompt）。
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CircleAlert, ImagePlus, MessageCircle, Paperclip, X } from 'lucide-react';
+import { CircleAlert, ImagePlus, MessageCircle, Paperclip, RotateCcw, SlidersHorizontal, Square, X } from 'lucide-react';
 
 import type { RemoteMessage, RemoteRaceGroup, RemoteRaceRole, RemoteWorkflowAgentTranscript } from '../rpc/protocol';
 import { rpcErrorMessage } from '../rpc/errors';
@@ -32,6 +32,7 @@ import { EngineIcon } from './EngineIcon';
 import { MOBILE_ROLE_KEYS, MOBILE_ROLE_SHORT_KEYS, mobileMemberDotStyle, mobileMemberStatus } from './RaceStatusPill';
 import { PlanetOrbit } from './PlanetOrbit';
 import { fmtTokens } from '@shared/format';
+import { tuneableRolesForStage } from '@shared/race';
 import { engineRoleModelLabel } from '@shared/claudeModelLabels';
 import { Sheet } from './Sheet';
 import { buildRenderItems, type StreamRenderContext } from './StreamItems';
@@ -69,16 +70,22 @@ export default function RaceLaneSheet({
   race,
   role,
   onClose,
+  onTune,
 }: {
   raceId: string;
   race: RemoteRaceGroup | undefined;
   /** 当前打开的角色；关闭动画期间为 null（内容沿用最后一份）。 */
   role: RemoteRaceRole | null;
   onClose: () => void;
+  /** 调整当前角色（引擎/模型/思考档）：打开 RaceTuneSheet 并预聚焦该角色。 */
+  onTune?: (role: RemoteRaceRole) => void;
 }): JSX.Element {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
   const showToast = useRemoteStore((s) => s.showToast);
+  const stopRaceRole = useRemoteStore((s) => s.stopRaceRole);
+  const retryRacer = useRemoteStore((s) => s.retryRacer);
+  const resumeRace = useRemoteStore((s) => s.resumeRace);
   const raceMessages = useRemoteStore((s) => s.raceMessages);
   const loadRaceMessages = useRemoteStore((s) => s.loadRaceMessages);
   const loadRaceMessageBody = useRemoteStore((s) => s.loadRaceMessageBody);
@@ -136,6 +143,42 @@ export default function RaceLaneSheet({
         : EMPTY_ITEMS,
     [messages, staleCache, state],
   );
+
+  // ── 单角色停止 / 重试 / 换角色 ────────────────────────────────────────
+  // 与顶栏「中止」（race.stop → 整场 aborted）严格区分：这里只动当前角色。
+  const [roleBusy, setRoleBusy] = useState(false);
+  const canStopRole = !!role && !!sessionId && state === 'running';
+  const canRetryRole = !!role && !!sessionId && state === 'stopped';
+  // 打断态由页面级横幅独占 ⚙（契约 352 单一入口），抽屉内让位。
+  const canTuneRole =
+    !!role && !!race && !race.interrupted && tuneableRolesForStage(race.stage, race.eliminated).includes(role);
+  const stopRoleTurn = async (): Promise<void> => {
+    if (!role || roleBusy) return;
+    setRoleBusy(true);
+    try {
+      if (!(await stopRaceRole(raceId, role))) showToast(t('raceDecisionError'));
+    } finally {
+      setRoleBusy(false);
+    }
+  };
+  const retryRoleTurn = async (): Promise<void> => {
+    if (!role || roleBusy) return;
+    setRoleBusy(true);
+    try {
+      const isRacer = role === 'racerA' || role === 'racerB' || role === 'racerC';
+      if (isRacer) {
+        if (!(await retryRacer(raceId, role))) showToast(t('raceDecisionError'));
+      } else {
+        // 非选手角色没有「只补跑该角色」的通道：重试 = 重跑当前阶段（与桌面
+        // AuditCard / JudgePanel 的 ↻ 同语义，走 resume 的阶段调度）。
+        await resumeRace(raceId);
+      }
+    } catch {
+      showToast(t('raceDecisionError'));
+    } finally {
+      setRoleBusy(false);
+    }
+  };
 
   // 角色会话等待审批：手机侧唯一应答入口（角色会话不入侧栏）。
   const [approvalOpen, setApprovalOpen] = useState(false);
@@ -357,6 +400,40 @@ export default function RaceLaneSheet({
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-0.5">
+              {/* 单角色停止 / 重试 / 换角色：与顶栏「中止」解耦（只动当前角色）。
+                  触屏无 hover → 常驻可见（契约 346），热区 28px。 */}
+              {canStopRole && (
+                <button
+                  type="button"
+                  disabled={roleBusy}
+                  onClick={() => void stopRoleTurn()}
+                  className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-err/10 active:text-err disabled:opacity-40"
+                  aria-label={t('raceStopRole')}
+                >
+                  <Square size={12} fill="currentColor" />
+                </button>
+              )}
+              {canRetryRole && (
+                <button
+                  type="button"
+                  disabled={roleBusy}
+                  onClick={() => void retryRoleTurn()}
+                  className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:opacity-40"
+                  aria-label={t('raceRetry')}
+                >
+                  <RotateCcw size={15} />
+                </button>
+              )}
+              {canTuneRole && onTune && role && (
+                <button
+                  type="button"
+                  onClick={() => onTune(role)}
+                  className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+                  aria-label={t('raceTuneAdjust')}
+                >
+                  <SlidersHorizontal size={15} />
+                </button>
+              )}
               {canSteer && (
                 <button
                   type="button"

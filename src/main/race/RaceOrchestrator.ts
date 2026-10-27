@@ -42,6 +42,7 @@ import {
   AUDIT_STALL_FLAG,
   QUOTA_FLAG,
   REJECT_ALL_FLAG,
+  USER_STOP_FLAG,
   classifyChainFailure,
   shouldRetryTurnError,
 } from './raceChainError';
@@ -447,8 +448,14 @@ export class RaceOrchestrator {
     if (!prev || g.eliminated?.includes(racer)) return; // 未参赛/已剔除不接受调整
     if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
     const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
+    const prevSession = g.sessions[racer];
+    const wasRunning = prevSession ? this.pendingTurns.has(prevSession) : false;
+    const racerStage = g.stage === 'planning' || g.stage === 'rebuttal';
     g.roles = { ...g.roles, [racer]: cfg };
-    if (respawn) delete g.sessions[racer]; // effort 只影响下次 prompt，不必重建
+    // 引擎/模型变更要弃用旧会话，但选手阶段的**在飞回合必须先叫停再弃用**：
+    // 先删 id 会让 retryRacer 失去叫停入口，旧回合以旧配置跑完后照样落盘，
+    // 与新配置的重跑产物互相覆盖（下面对 racerStage 一律交给 retryRacer 收口）。
+    if (respawn && !racerStage) delete g.sessions[racer]; // effort 只影响下次 prompt，不必重建
     // 调整了谁，谁当前阶段的产物作废 → 重试时只重跑该选手（其余产物保留跳过）。
     const art = { ...g.artifacts };
     if (g.stage === 'planning') {
@@ -460,12 +467,16 @@ export class RaceOrchestrator {
     g.artifacts = art;
     this.touch(g);
     this.host.emit(g.id, { type: 'race.artifacts', artifacts: art });
-    // 符合直觉：改完配置就是为了让它跑。阶段链已停摆（错误态）且
-    // 处在选手阶段 → 自动重跑该选手当前回合（新引擎/模型重建会话）；
-    // 链还活着则不插手，等它自己收尾。judging 阶段仍需配合「↩ 重跑规划」。
-    if (!this.chainActive.has(g.id) && (g.stage === 'planning' || g.stage === 'rebuttal')) {
-      this.retryRacer(raceId, racer);
-    }
+    // 符合直觉：改完配置就是为了让它跑。选手阶段一律就地重跑该选手当前回合
+    // （retryRacer 负责叫停旧回合 → 弃用旧会话 → 按新配置重建白纸会话）：
+    //  - 链已停摆（错误态）→ 直接补跑；
+    //  - 主链还活着（另一选手仍在跑）→ 旧回合以 superseded 静默退场，主链按
+    //    `pendingRetry` 交接推进权（runPlanning/runRebuttal 既有机制），不再出现
+    //    「改完配置却什么也没发生」；
+    //  - 仅思考档变更且该选手回合在飞 → 不打断，新档位下一回合生效。
+    // judging 阶段选手无在飞回合，仍需配合「↩ 重跑规划」。
+    if (!respawn && wasRunning) return;
+    if (racerStage) this.retryRacer(raceId, racer);
   }
 
   /** 裁判同样支持改引擎/模型/思考档后重新执行：出方案（fuse）/按批注
@@ -689,6 +700,24 @@ export class RaceOrchestrator {
     this.host.emit(g.id, { type: 'race.artifacts', artifacts: g.artifacts });
     this.setStage(g, 'planning');
     void this.safe(g.id, () => this.runPlanning(g));
+  }
+
+  /** 单角色停止：只中止该角色当前回合，**不终止整场赛马**（与 {@link cancel} 严格区分）。
+   *
+   *  语义取舍：不在这里唤醒 `pendingTurns` —— 让回合以 `cancelled` 如实收束，阶段链
+   *  走既有失败路径落 `race.error`（横幅带「重试当前阶段」），泳道/角色卡落到
+   *  「已停止」并给单角色重试。改成 superseded 静默唤醒会把「被用户停掉」洗成
+   *  「只是缺产物」，错误文案反而失真。
+   *  返回是否真的停掉了一个在飞回合（无会话/已收笔 → false，RPC 据此回 4009，
+   *  绝不假成功）。 */
+  stopRole(raceId: string, role: RaceRole): boolean {
+    const g = this.groups.get(raceId);
+    if (!g || !raceCommandAllowed(g, { type: 'stopRole', role }).ok) return false;
+    const sessionId = g.sessions[role];
+    if (!sessionId || !this.pendingTurns.has(sessionId)) return false;
+    this.host.cancelTurn(sessionId);
+    log.info('race', 'role turn stop requested', { raceId, role });
+    return true;
   }
 
   /** Abort a race (best-effort): mark done; role sessions are left intact.
@@ -1528,7 +1557,19 @@ export class RaceOrchestrator {
         // 成败失败都记账 —— 异常收束的回合 token 也真实烧掉了。
         this.recordUsage(g, usage, costUsd, ownerStage);
         // 出错/被中止的回合不算产出 —— 阻断阶段推进，交给用户重试。
-        if (stopReason === 'error' || stopReason === 'cancelled' || stopReason === 'interrupted') {
+        // `cancelled` = 用户手动停止（泳道 ■ / 单角色停止），不是故障、更不是
+        // 应用重启：文案必须如实说「已手动停止」，并带 USER_STOP_FLAG 供
+        // safe 归类（否则会落「异常结束」+ 重启横幅，2026-10-27 用户报障）。
+        if (stopReason === 'cancelled') {
+          reject(new Error(
+            L(
+              '已手动停止该角色回合，可重试当前阶段（可先调整角色配置）',
+              'Role turn stopped manually — retry the current stage (optionally adjust the role config first)',
+            ) + USER_STOP_FLAG,
+          ));
+          return;
+        }
+        if (stopReason === 'error' || stopReason === 'interrupted') {
           reject(new Error(
             L(
               `角色回合异常结束（${stopReason}），可重试当前阶段（可先调整选手配置）`,
@@ -1658,6 +1699,23 @@ export class RaceOrchestrator {
       // 链已死 → 仍须留横幅给出「重试当前阶段」入口（口径见 raceChainError 头注）。
       if (message.includes('superseded')) return;
       const kind = classifyChainFailure(err);
+      // 用户手动停止（cancelled）与「应用重启打断」必须分开表达：
+      //  - 文案 = 「已手动停止…」，不再是「异常结束（cancelled）」；
+      //  - `interrupted` 仍置 true（链已死、无在飞回合 —— 归档/药丸/「继续」
+      //    入口都依赖它），但双端横幅据 `error` 是否存在改用中性文案，
+      //    不再谎报「被应用重启打断」（2026-10-27 用户报障）。
+      if (kind === 'user-abort') {
+        const text = message.replace(USER_STOP_FLAG, '').trim();
+        log.warn('race', 'stage chain stopped by user', { raceId }, err);
+        const g = this.groups.get(raceId);
+        if (g) {
+          g.error = text;
+          g.interrupted = true;
+          this.touch(g);
+        }
+        this.host.emit(raceId, { type: 'race.error', message: text });
+        return;
+      }
       // 执行者拒绝全部审计意见 → 按"待人工介入"记录，而不是普通阶段失败。
       if (kind === 'builder-rejected-all') {
         log.warn('race', 'repair stopped for manual review', { raceId }, err);

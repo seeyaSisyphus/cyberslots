@@ -22,6 +22,7 @@ import RaceLane from './RaceLane';
 import MdLink from '../MdLink';
 import { MdRender } from '../MdRender';
 import { Tip } from '../Tip';
+import TuneEntryButton from './TuneEntryButton';
 
 const LETTER: Record<RacerRole, 'A' | 'B' | 'C'> = { racerA: 'A', racerB: 'B', racerC: 'C' };
 
@@ -116,15 +117,20 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
       <div className="mx-auto flex w-full max-w-2xl flex-col items-center gap-3 rounded-2xl border border-line bg-bg-panel py-6">
         <BrandHero size={48} />
         <span className="text-[12.5px] text-ink-soft">{t('racePreJudgeReviewing')}</span>
-        {preJudgePreview && (
-          <div
-            ref={preJudgeScrollRef}
-            className="w-full max-w-lg overflow-y-auto px-4 font-mono text-[11px] leading-[16px] text-ink-faint"
-            style={{ maxHeight: 48 /* 3 lines × 16px */ }}
-          >
-            <p className="whitespace-pre-wrap break-all">{preJudgePreview}</p>
-          </div>
-        )}
+        {/* 固定 3 行（48px）预览槽位：初审流式正文每拍长度不同，卡片高度严禁
+            跟着伸缩（2026-10-27 用户报障「内容变多变少引起高度跳变」）。空正文
+            时槽位照常占位、只清空内容，卡片高度恒定。 */}
+        <div
+          ref={preJudgeScrollRef}
+          data-testid="race-prejudge-preview"
+          aria-live="polite"
+          className="h-12 w-full max-w-lg overflow-y-auto px-4 font-mono text-[11px] leading-4 text-ink-faint"
+        >
+          {preJudgePreview && <p className="whitespace-pre-wrap break-all">{preJudgePreview}</p>}
+        </div>
+        {/* 初审评审中同样可调整角色（本环节可调集合 = 选手 + 裁判）：入口不能
+            只活在决策/评审关口，否则这段分钟级等待期看起来「没有入口」。 */}
+        {!race.interrupted && <TuneEntryButton onClick={openTune} compact />}
       </div>
     );
   }
@@ -437,6 +443,7 @@ function Working({
 }): JSX.Element {
   const t = useT();
   const modelLabel = useRoleModelLabel();
+  const openTune = useRaceStore((s) => s.openTune);
   const sessionId = race.sessions.judge;
   const cancelling = useChatStore((s) => (sessionId ? !!s.cancelling[sessionId] : false));
   const cfg = race.roles.judge;
@@ -448,6 +455,7 @@ function Working({
       <div className="flex shrink-0 items-center justify-center gap-3 rounded-2xl border border-line bg-bg-panel px-4 py-2.5 text-[13px] text-ink-soft">
         <BrandSpinner size={13} color="var(--accent)" />
         {label}
+        {!race.interrupted && <TuneEntryButton onClick={openTune} compact />}
         {onRevoke && (
           <Tip content={t('raceRevokeWorkingTitle')}>
           <button

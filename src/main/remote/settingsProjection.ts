@@ -12,11 +12,13 @@ import type {
   AppSettings,
   CronTask,
   MonitorTaskView,
+  RaceSettings,
   SessionMeta,
   UnifiedMessage,
   WorkspaceInfo,
   WorkflowRunView,
 } from '@shared/types';
+import { RACE_DEFAULT_ROLES } from '@shared/raceSettings';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { toRemoteSubagentActivity } from '@shared/subagentLiveness';
 import { toolPresentationOf } from '@shared/toolPresentation';
@@ -26,6 +28,7 @@ import { selectionChipMarker, type SelectionChipLabelT } from '@shared/selection
 import type { RemoteSelectionRef } from '@shared/remote';
 import type { SkillProposalsView } from '@shared/skillProposal';
 import { mapWorktreeToRoot } from '../worktree/WorktreeService';
+import { sanitizeCronAgentPreset } from '../cron/CronService';
 import { computerUseSessionSupported } from '../computer/platform';
 import { pathBaseName } from '@shared/remote';
 import type {
@@ -36,6 +39,7 @@ import type {
   RemoteMessage,
   RemoteMessageBody,
   RemoteMonitorView,
+  RemoteRaceDefaults,
   RemoteSkillProposalsView,
   RemoteSubagentEvent,
   RemoteTaskCardView,
@@ -511,19 +515,21 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           createdAt: raw.createdAt,
         });
         break;
-      case 'error':
-        // detail（source/code/status/raw）必须透传：手机端报错卡与桌面同构渲染分层
-        // 信息与「查看原文」。raw 在适配层出口**已脱敏 + 截断**（@shared/errorDetail），
-        // 故此处原样下发不触碰「凭据不进 RPC」红线；缺省不带（旧消息维持现状）。
+      case 'error': {
+        // detail（source/cause/impact/phase/evidence/code/status/raw）全量透传，保证
+        // 手机端与桌面同构（契约 331：raw 必须原样透传，脱敏在适配层出口完成，不依赖
+        // 投影层；本模块只做白名单重建）。缺省不带 detail（旧消息维持现状）。
+        const detail = raw.detail && Object.keys(raw.detail).length ? raw.detail : undefined;
         out.push({
           kind: 'error',
           id: raw.id,
           turnId: raw.turnId,
           message: raw.message,
           createdAt: raw.createdAt,
-          ...(raw.detail ? { detail: raw.detail } : {}),
+          ...(detail ? { detail } : {}),
         });
         break;
+      }
       case 'system':
         // notice 必须透传：白名单重建会剥掉未知字段，而手机端就是靠它按**本机
         // locale** 重渲染公告（text 是合成时那一刻的定型文案，跟随桌面语言）。
@@ -759,6 +765,20 @@ export function toSessionDigest(
   };
 }
 
+export function toRemoteRaceDefaults(race: RaceSettings | undefined): RemoteRaceDefaults {
+  const roles: RemoteRaceDefaults['roles'] = {};
+  for (const role of RACE_DEFAULT_ROLES) {
+    const value = race?.roles?.[role];
+    if (value) roles[role] = { engine: value.engine, modelId: value.modelId, effort: value.effort };
+  }
+  return {
+    enableRacerC: race?.enableRacerC === true,
+    defaultPreJudgeMode: race?.defaultPreJudgeMode ?? 'off',
+    defaultDesignateStrategy: race?.defaultDesignateStrategy,
+    roles,
+  };
+}
+
 /** AppSettings → 手机可见公开设置（白名单；永不包含密钥/remote 配置）。 */
 export function toPublicSettings(s: AppSettings): PublicSettings {
   const stt = s.stt
@@ -809,6 +829,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     engineTurnTimeoutMin: s.engineTurnTimeoutMin,
     deviceMonitor: s.deviceMonitor,
     engineDefaults: s.engineDefaults ?? {},
+    race: toRemoteRaceDefaults(s.race),
     // 子代理角色表原样投影：手机端设置页只在引擎级作用域下提供「模型覆盖」编辑，
     // 其余字段（prompt/tools/description）随 patch 原样回传，不会丢。
     subagentRoles: s.subagentRoles ?? {},
@@ -885,6 +906,7 @@ export function toRemoteCronTask(t: CronTask, metas: SessionMeta[]): RemoteCronT
     serial: t.serial,
     stopOnError: t.stopOnError,
     switchEngine: t.switchEngine,
+    agentPreset: sanitizeCronAgentPreset(t),
     handover: t.handover,
     onceAt: t.onceAt,
     onceAfter: t.onceAfter,

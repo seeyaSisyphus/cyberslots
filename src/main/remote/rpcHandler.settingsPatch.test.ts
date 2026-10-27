@@ -10,7 +10,8 @@ vi.mock('electron', () => ({
 import type { SettingsStore } from '../config/settings';
 import { sanitizeKimiSubagentModel } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
-import type { AppSettings } from '@shared/types';
+import type { AppSettings, RaceSettings } from '@shared/types';
+import type { PublicSettings, RemoteRaceDefaults } from '@shared/remote';
 import { RpcHandler, sanitizeRemotePublicPatch, type RpcCtx } from './rpcHandler';
 import type { RemoteService } from './remoteService';
 
@@ -437,5 +438,96 @@ describe('settings.update — 模型展示黑名单增量写', () => {
     const call = push.mock.calls.find((c) => c[0] === 'settings.updated');
     expect(call, '必须广播权威投影').toBeTruthy();
     expect((call![1] as { ompHiddenModels: string[] }).ompHiddenModels).toEqual(['a/x']);
+  });
+});
+
+describe('settings.update — 赛马默认配置', () => {
+  const ctx: RpcCtx = { connId: 'race-settings', deviceId: 'mobile' };
+
+  function raceSettings(): RaceSettings {
+    return {
+      enableRacerC: false,
+      defaultPreJudgeMode: 'off',
+      defaultDesignateStrategy: 'adoptA',
+      worktreeIsolation: true,
+      diffReview: true,
+      raceReport: false,
+      snapshotReplay: true,
+      diffArena: false,
+      roleLibrary: true,
+      resumeTimeline: false,
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-a', effort: 'low' },
+        racerB: { engine: 'kimi', modelId: 'kimi-b', effort: 'medium' },
+        judge: { engine: 'claude', modelId: 'sonnet', effort: 'high' },
+        preJudge: { engine: 'codex', modelId: 'gpt-pre', effort: 'high' },
+      },
+    };
+  }
+
+  function harness(before: AppSettings) {
+    let current = before;
+    const push = vi.fn();
+    const onSettingsChanged = vi.fn();
+    const rpc = new RpcHandler({
+      settings: {
+        get: () => current,
+        set: (patch: Partial<AppSettings>) => {
+          current = { ...current, ...patch } as AppSettings;
+          return current;
+        },
+      } as unknown as SettingsStore,
+      sessions: { list: () => [] } as unknown as SessionManager,
+      notifications: {} as never,
+      cron: {} as never,
+      registry: {} as never,
+      tracker: {} as never,
+      service: { push } as unknown as RemoteService,
+      webPush: {} as never,
+      onSettingsChanged,
+    });
+    return { rpc, push, onSettingsChanged, current: () => current };
+  }
+
+  it('按角色增量写入，保留高级开关，并让回包、广播和 race.defaults 同源', async () => {
+    const { rpc, push, onSettingsChanged, current } = harness(settings({ race: raceSettings() }));
+    const res = (await rpc.handle('settings.update', {
+      race: {
+        enableRacerC: true,
+        defaultPreJudgeMode: 'suggest',
+        roles: { racerA: { engine: 'omp-rpc', modelId: ' GLM 5.3 ', effort: '' } },
+      },
+    }, ctx)) as PublicSettings;
+
+    expect(current().race.roles.racerA).toEqual({ engine: 'omp', modelId: 'GLM 5.3', effort: '' });
+    expect(current().race.roles.racerB).toEqual(raceSettings().roles.racerB);
+    expect(current().race.worktreeIsolation).toBe(true);
+    expect(current().race.diffReview).toBe(true);
+    expect(current().race.snapshotReplay).toBe(true);
+    expect(current().race.roleLibrary).toBe(true);
+    expect(res.race.enableRacerC).toBe(true);
+    expect(res.race.defaultPreJudgeMode).toBe('suggest');
+    expect(res.race.roles.racerA).toEqual({ engine: 'omp', modelId: 'GLM 5.3', effort: '' });
+    expect(res.race).not.toHaveProperty('worktreeIsolation');
+    expect(onSettingsChanged).toHaveBeenCalledWith(current());
+
+    const broadcast = push.mock.calls.find((call) => call[0] === 'settings.updated');
+    expect((broadcast?.[1] as PublicSettings).race).toEqual(res.race);
+    const defaults = (await rpc.handle('race.defaults', {}, ctx)) as RemoteRaceDefaults;
+    expect(defaults).toEqual(res.race);
+  });
+
+  it('非法角色或模式整包拒绝且不改变权威配置', async () => {
+    const { rpc, current } = harness(settings({ race: raceSettings() }));
+    const before = JSON.stringify(current());
+    for (const race of [
+      { roles: { mystery: { engine: 'codex' } } },
+      { defaultPreJudgeMode: 'sometimes' },
+      { roles: { racerA: { engine: 'antigravity' } } },
+    ]) {
+      await expect(rpc.handle('settings.update', { race }, ctx)).rejects.toMatchObject({ code: -32602 });
+    }
+    expect(JSON.stringify(current())).toBe(before);
+    expect(sanitizeRemotePublicPatch({ race: { defaultDesignateStrategy: null } }, current())?.race?.defaultDesignateStrategy).toBeUndefined();
   });
 });

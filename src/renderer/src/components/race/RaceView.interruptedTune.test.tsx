@@ -138,6 +138,25 @@ describe('RaceView · 打断横幅的调整角色入口', () => {
     expect(tuneButton(c)).toBeTruthy();
   });
 
+  it('用户手动停止（error + interrupted）→ 不显示重启文案；✕ 后改用中性「已停下」', async () => {
+    // 2026-10-27 用户报障：点泳道 ■ 停选手 B，横幅却说「被应用重启打断」。
+    // 修法：失败收尾（race.error 存在）时中断横幅用中性文案；错误横幅可见期间
+    // 中断横幅让位（与手机端同一门）。
+    const msg = '已手动停止该角色回合，可重试当前阶段（可先调整角色配置）';
+    const c = await mount(race({ stage: 'building', error: msg }), { 'r-int': msg });
+
+    expect(c.textContent).toContain('已手动停止');
+    expect(c.textContent).not.toContain('被应用重启打断');
+
+    // 关掉错误横幅 → 打断横幅接管（入口不灭），但文案是中性「已停下」。
+    await act(async () => {
+      useRaceStore.getState().dismissError();
+    });
+    expect(c.textContent).toContain('此赛马已停下');
+    expect(c.textContent).not.toContain('被应用重启打断');
+    expect(tuneButton(c)).toBeTruthy();
+  });
+
   it('无可调角色的环节（config）被打断 → 不出现「调整角色」', async () => {
     const c = await mount(race({ stage: 'config', interrupted: true }));
 
@@ -146,14 +165,15 @@ describe('RaceView · 打断横幅的调整角色入口', () => {
   });
 
   it('审计停摆（interrupted + error）→ 全页恰一个「调整角色」（不重复渲染）', async () => {
-    // safe() 审计停摆分支同时落 error 与 interrupted（RaceOrchestrator.ts:1786-1787）。
-    // 打断横幅与错误横幅会同屏 —— 打断横幅必须让位，否则同一 CTA 出现两次。
+    // safe() 审计停摆分支同时落 error 与 interrupted。失败收尾（error 在场）时
+    // 中断横幅必须让位给错误横幅 —— 否则同一 CTA 出现两次，且「被应用重启打断」
+    // 的文案与真实原因不符（2026-10-27 起按 error 是否存在区分）。
     const c = await mount(race({ stage: 'auditing', interrupted: true }), {
       'r-int': '审计员未输出裁决行，已停下等你处理（可调整/更换审计角色后点「重试当前阶段」）',
     });
 
-    expect(c.textContent).toContain('被应用重启打断');
     expect(c.textContent).toContain('审计员未输出裁决行');
+    expect(c.textContent).not.toContain('被应用重启打断');
     expect(tuneButtons(c)).toHaveLength(1);
   });
 

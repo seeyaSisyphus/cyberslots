@@ -140,20 +140,6 @@ export interface MobileTranslations {
   filterMerge: string;
   pendingMergeOnly: string;
   hideEmptyGroups: string;
-  sessionsTitle: string;
-  collapseAllGroups: string;
-  expandAllGroups: string;
-  filteredBadge: string;
-  clearTemporaryFilters: string;
-  renameChat: string;
-  archiveChat: string;
-  resizeSidebar: string;
-  hideOldGroups: string;
-  recentLocations: string;
-  olderGroups: string;
-  showMoreChats: string;
-  newChatShort: string;
-  searchChats: string;
   pin: string;
   unpin: string;
   pinnedChats: string;
@@ -1162,8 +1148,6 @@ export interface MobileTranslations {
     racePillDone: string;
     racePillBackToHost: string;
     racePageBackToChat: string;
-    raceParentSessionLabel: string;
-    raceParentSessionDeleted: string;
     raceRoleSessionBanner: string;
     raceHomeStripRunning: string;
     raceHomeStripAttention: string;
@@ -1384,6 +1368,7 @@ export interface MobileTranslations {
     raceTuneTitle: string;
     raceTuneAdjust: string;
     raceTuneInterruptedHint: string;
+    raceTuneHaltedHint: string;
     raceTuneSave: string;
     raceTuneSaving: string;
     raceTuneSaved: string;

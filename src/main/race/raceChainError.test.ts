@@ -26,6 +26,7 @@ import {
   AUDIT_STALL_FLAG,
   QUOTA_FLAG,
   REJECT_ALL_FLAG,
+  USER_STOP_FLAG,
   classifyChainFailure,
   shouldRetryTurnError,
 } from './raceChainError';
@@ -40,6 +41,8 @@ describe('哨兵常量逐字不变', () => {
     expect(QUOTA_FLAG).toBe(' [quotaExhausted]');
     expect(REJECT_ALL_FLAG).toBe(' [builderRejectedAll]');
     expect(AUDIT_STALL_FLAG).toBe(' [auditStalled]');
+    // 用户手动停止：文案是「已手动停止…」，哨兵只用于归类，上屏前必须剥掉。
+    expect(USER_STOP_FLAG).toBe(' [userStopped]');
   });
 
   it('宿主产出的哨兵消息能被识别（拼接形态即真实形态）', () => {
@@ -56,6 +59,12 @@ describe('shouldRetryTurnError — 每条判据', () => {
     for (const word of ['cancelled', 'interrupted', 'superseded']) {
       expect(shouldRetryTurnError(err(`Role turn ended abnormally (${word})`)), word).toBe(false);
     }
+  });
+
+  it('用户手动停止（userStopped 哨兵）不重试 —— 对被叫停的回合重发是灾难', () => {
+    expect(shouldRetryTurnError(err(`已手动停止该角色回合，可重试当前阶段${USER_STOP_FLAG}`))).toBe(false);
+    // 与额度同时命中时仍归用户中止（顺序在 raceChainError 头注锁定）。
+    expect(classifyChainFailure(err(`已手动停止该角色回合${USER_STOP_FLAG}${QUOTA_FLAG}`))).toBe('user-abort');
   });
 
   it('自动化输入安全门拦截不重试（重试只会再次被拦）', () => {
@@ -89,6 +98,8 @@ describe('classifyChainFailure — 六类失败', () => {
     for (const word of ['cancelled', 'interrupted', 'superseded']) {
       expect(classifyChainFailure(err(`Role turn ended abnormally (${word})`)), word).toBe('user-abort');
     }
+    // 手动停止的显式哨兵（文案已友好化，不再含 cancelled 字样）。
+    expect(classifyChainFailure(err(`已手动停止该角色回合，可重试当前阶段${USER_STOP_FLAG}`))).toBe('user-abort');
   });
 
   it('automated-blocked：自动化输入安全门', () => {

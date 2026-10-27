@@ -261,6 +261,56 @@ describe('赛马按环节调整角色（roleTune）', () => {
     expect(g.delivered).toBe(true);
   }, 60000);
 
+  it('T9 选手阶段在飞改引擎：立即叫停旧回合并按新配置重跑该选手（不等链收尾）', async () => {
+    // 2026-10-27 用户报障：执行期没有「更改选手」入口，且改完配置要等整条链收尾
+    // 才生效。口径：选手阶段一律 retryRacer（叫停旧回合 → 弃用旧会话 → 新配置重跑），
+    // 主链仍活着时由 pendingRetry 交接推进权，不误杀其他选手。
+    const { host, spawns, prompts, cancels } = makeHarness({
+      'role-spawned-1': ['## 方案\n新配置产出的方案'],
+    });
+    const g = makeGroup({
+      stage: 'planning',
+      sessions: { racerA: 'role-racerA-old', racerB: 'role-racerB-old' },
+      artifacts: {},
+    });
+    const orch = new RaceOrchestrator(host, [g]);
+    const internals = orch as unknown as { pendingTurns: Map<string, () => void> };
+    // 主链活着：另一选手仍在跑。
+    internals.pendingTurns.set('role-racerB-old', () => undefined);
+
+    orch.updateRole(g.id, 'racerA', NEW_CFG);
+    await flush();
+
+    expect(cancels).toContain('role-racerA-old'); // 旧回合被叫停（不是先删 id 后失联）
+    expect(g.roles.racerA).toEqual(NEW_CFG);
+    expect(g.sessions.racerA).toBe('role-spawned-1'); // 按新配置重建
+    expect(spawns).toHaveLength(1);
+    expect(prompts.some((p) => p.sessionId === 'role-spawned-1')).toBe(true);
+    expect(g.artifacts?.planA).toContain('新配置产出的方案');
+    // 主链与其他选手未被误杀。
+    expect(internals.pendingTurns.has('role-racerB-old')).toBe(true);
+    expect(g.stage).toBe('planning');
+  }, 60000);
+
+  it('T10 单角色停止：只叫停该角色回合，不结束赛马、不动其他角色', async () => {
+    const { host, cancels } = makeHarness({});
+    const g = makeGroup({ stage: 'auditing' });
+    const orch = new RaceOrchestrator(host, [g]);
+    const internals = orch as unknown as { pendingTurns: Map<string, () => void> };
+    internals.pendingTurns.set('role-auditor-old', () => undefined);
+
+    expect(orch.stopRole(g.id, 'auditor')).toBe(true);
+    expect(cancels).toEqual(['role-auditor-old']);
+    // 整场未被盖章：阶段不变、没有终局性质（与 cancel → aborted 严格区分）。
+    expect(g.stage).toBe('auditing');
+    expect(g.outcome).toBeUndefined();
+    expect(g.delivered).toBeFalsy();
+
+    // 无在飞回合 / 未参赛角色 → 如实 false（RPC 据此回 4009，不假成功）。
+    expect(orch.stopRole(g.id, 'builder')).toBe(false);
+    expect(orch.stopRole(g.id, 'racerC')).toBe(false);
+  }, 60000);
+
   it('T7 并发 resume 在跑时改审计员（M1 回归）：落配置但不杀旧会话、不留静默卡死', async () => {
     // M1：先 cancelTurn + 删会话、再查守卫命中就 return → 旧链被 superseded
     // 静默杀死、新链不起、g.error 又已被清 → 双端无横幅、赛马永久静默卡死。
@@ -286,5 +336,58 @@ describe('赛马按环节调整角色（roleTune）', () => {
     expect(prompts).toHaveLength(0);
     // 没有留下「既无在跑回合、又无 error/interrupted」的静默卡死态。
     expect(internals.pendingTurns.has('role-auditor-old')).toBe(true);
+  }, 60000);
+});
+
+describe('赛马手动停止单角色（2026-10-27 用户报障）', () => {
+  it('T11 停止角色后：文案为「已手动停止」，不得谎报「应用重启打断」', async () => {
+    // 报障现场：用户点泳道 ■ 停掉选手 B，界面却弹「此赛马被应用重启打断」。
+    // 根因：cancelled 走通用失败分支 → 文案「异常结束（cancelled）」+ interrupted
+    // 被当成重启态。修法：cancelled 带 USER_STOP_FLAG，safe 走 user-abort 分支，
+    // 落「已手动停止」文案；interrupted 仍置 true（停摆语义），但双端横幅据
+    // race.error 是否存在改用中性文案。
+    const listeners = new Map<string, (stopReason: string) => void>();
+    const events: Array<{ type: string; message?: string }> = [];
+    let spawned = 0;
+    const host: RaceSessionHost = {
+      spawn: async () => {
+        spawned += 1;
+        return `role-live-${spawned}`;
+      },
+      prompt: async () => {
+        // 故意不收笔：等测试手动 cancelTurn 以 cancelled 结束。
+      },
+      cancelTurn: (sessionId) => listeners.get(sessionId)?.('cancelled'),
+      transcript: () => '',
+      changesDigest: async () => '',
+      onTurnEnded: (sessionId, cb) => {
+        listeners.set(sessionId, cb as never);
+        return () => listeners.delete(sessionId);
+      },
+      emit: (_raceId, event) => {
+        events.push(event as unknown as { type: string; message?: string });
+      },
+      persist: () => undefined,
+    };
+    const g = makeGroup({ stage: 'building', sessions: {}, artifacts: {} });
+    const orch = new RaceOrchestrator(host, [g]);
+
+    orch.resume(g.id);
+    await flush();
+    const sid = g.sessions.builder;
+    expect(sid).toBeTruthy();
+
+    expect(orch.stopRole(g.id, 'builder')).toBe(true);
+    await flush();
+
+    // 停摆语义成立（归档/药丸/继续入口都靠它），但文案是用户停止而非重启。
+    expect(g.interrupted).toBe(true);
+    expect(g.error).toContain('已手动停止');
+    expect(g.error).not.toContain('cancelled');
+    expect(g.error).not.toContain('重启');
+    expect(g.error).not.toContain('异常结束');
+    const emitted = events.filter((e) => e.type === 'race.error').map((e) => e.message ?? '');
+    expect(emitted.some((m) => m.includes('已手动停止'))).toBe(true);
+    expect(emitted.some((m) => m.includes('重启'))).toBe(false);
   }, 60000);
 });

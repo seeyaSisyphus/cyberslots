@@ -49,6 +49,15 @@ describe('toPublicSettings — 跨端设置补齐投影', () => {
   });
 });
 
+describe('toPublicSettings — usageGrouping 只读投影', () => {
+  it('只下发 enabled（手机端 chip 用），旧桌面缺字段按关闭处理', () => {
+    expect(toPublicSettings(legacySettings({ usageGrouping: { enabled: true } })).usageGrouping).toEqual({
+      enabled: true,
+    });
+    expect(toPublicSettings(legacySettings()).usageGrouping).toEqual({ enabled: false });
+  });
+});
+
 
 /** 旧存档最小夹具：只填 toPublicSettings 必须解引用的字段，用来验证新字段缺失时的默认投影。 */
 function legacySettings(extra: Record<string, unknown> = {}): AppSettings {
@@ -165,7 +174,7 @@ describe('toPublicSettings — 模型展示黑名单投影', () => {
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import type { AppSettings, ToolCallContent, UnifiedMessage } from '@shared/types';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
-import { toPublicSettings, toRemoteMessageBody, toRemoteMessages } from './settingsProjection';
+import { toPublicSettings, toRemoteMessageBody, toRemoteMessages, toRemoteRaceDefaults } from './settingsProjection';
 
 /** computer 平台能力门禁 mock：投影口径不得依赖宿主平台（CI 在 win32）。 */
 const platformGate = vi.hoisted(() => ({ supported: true }));
@@ -890,7 +899,7 @@ describe('toRemoteMessages 报错卡分层信息投影', () => {
    * 手机端报错卡与桌面**同构**的信息基础：detail 不透传，手机就永远只能看到
    * 一句话（本次改动的动机之一）。
    */
-  it('★ detail 原样透传（source/code/status/raw），手机端与桌面同信息量', () => {
+  it('★ detail 全量透传 source/code/status/raw（契约 331：脱敏在适配层出口完成）', () => {
     const out = toRemoteMessages([
       {
         kind: 'error',
@@ -913,6 +922,24 @@ describe('toRemoteMessages 报错卡分层信息投影', () => {
       status: 400,
       raw: { text: '{"error":{"message":"bad temperature"}}', chars: 34, truncated: false },
     });
+  });
+
+  it('★ 标准错误事实（cause/impact/phase/evidence）原样透传手机端', () => {
+    const detail = {
+      source: 'engine' as const,
+      cause: 'engine-config' as const,
+      impact: 'blocking' as const,
+      phase: 'config' as const,
+      configStage: 'parse' as const,
+      evidence: { sourceId: 'claude.state', locator: 'file' as const, displayPath: '~/.claude.json' },
+      messageKey: 'errMsgConfigParse',
+      code: 'claude.config.corrupt',
+    };
+    const out = toRemoteMessages([
+      { kind: 'error', id: 'err-3', turnId: 1, message: 'Claude Code 读取配置失败', createdAt: 1, detail },
+    ])[0];
+    if (!out || out.kind !== 'error') throw new Error('kind mismatch');
+    expect(out.detail).toEqual(detail);
   });
 
   it('无 detail 的旧消息不带该字段（手机端维持旧观感）', () => {
@@ -1142,5 +1169,51 @@ describe('toRemoteMessages 用户消息附件投影（图片 / 上传文档 / �
     expect(out.documentCount).toBeUndefined();
     expect(out.documentNames).toBeUndefined();
     expect(out.fileAttachments).toEqual(['D:/proj/src/main.ts']);
+  });
+});
+
+describe('toRemoteRaceDefaults — 赛马设置公开投影', () => {
+  it('只下发公开字段与已知角色，公开设置复用同一结果', () => {
+    const race = {
+      enableRacerC: true,
+      defaultPreJudgeMode: 'suggest',
+      defaultDesignateStrategy: 'preferB',
+      worktreeIsolation: true,
+      diffReview: true,
+      raceReport: true,
+      snapshotReplay: true,
+      diffArena: true,
+      roleLibrary: true,
+      resumeTimeline: true,
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-a', effort: 'high', internal: 'hidden' },
+        preJudge: { engine: 'claude', modelId: 'sonnet', effort: 'max' },
+        mystery: { engine: 'kimi', modelId: 'hidden' },
+      },
+    } as unknown as AppSettings['race'];
+    const expected = {
+      enableRacerC: true,
+      defaultPreJudgeMode: 'suggest',
+      defaultDesignateStrategy: 'preferB',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-a', effort: 'high' },
+        preJudge: { engine: 'claude', modelId: 'sonnet', effort: 'max' },
+      },
+    };
+
+    expect(toRemoteRaceDefaults(race)).toEqual(expected);
+    expect(toPublicSettings(legacySettings({ race })).race).toEqual(expected);
+    expect(JSON.stringify(toPublicSettings(legacySettings({ race })).race)).not.toContain('worktreeIsolation');
+    expect(JSON.stringify(toPublicSettings(legacySettings({ race })).race)).not.toContain('hidden');
+  });
+
+  it('旧数据缺少 race 时给出安全默认投影', () => {
+    expect(toRemoteRaceDefaults(undefined)).toEqual({
+      enableRacerC: false,
+      defaultPreJudgeMode: 'off',
+      defaultDesignateStrategy: undefined,
+      roles: {},
+    });
+    expect(toPublicSettings(legacySettings()).race.roles).toEqual({});
   });
 });

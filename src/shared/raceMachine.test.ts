@@ -93,6 +93,18 @@ describe('raceMachine · 选手命令', () => {
     expect(ok(st('planning', { roles: ROLES3, eliminated: ['racerC'] }), { type: 'updateRole', role: 'racerC' })).toBe(false);
     expect(ok(st('judging', { roles: { ...ROLES2, judge: undefined } as unknown as RaceRoleConfigs }), { type: 'updateRole', role: 'judge' })).toBe(true);
   });
+
+  it('stopRole：未终结可停单角色；未参赛/已剔除不可停；done 后不可停', () => {
+    expect(ok(st('planning'), { type: 'stopRole', role: 'racerA' })).toBe(true);
+    expect(ok(st('auditing'), { type: 'stopRole', role: 'auditor' })).toBe(true);
+    // preJudge 不在 roles 里（内部临时角色），门禁放行、在飞判定由编排器兜底。
+    expect(ok(st('judging'), { type: 'stopRole', role: 'preJudge' })).toBe(true);
+    expect(ok(st('done'), { type: 'stopRole', role: 'auditor' })).toBe(false);
+    expect(ok(st('planning'), { type: 'stopRole', role: 'racerC' })).toBe(false);
+    expect(
+      ok(st('planning', { roles: ROLES3, eliminated: ['racerC'] }), { type: 'stopRole', role: 'racerC' }),
+    ).toBe(false);
+  });
 });
 
 describe('raceMachine · 终局相关命令', () => {

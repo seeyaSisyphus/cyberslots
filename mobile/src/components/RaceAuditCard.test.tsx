@@ -141,13 +141,16 @@ describe('RaceAuditCard · 问题条目行内 markdown', () => {
 });
 
 /**
- * 审计中的**实时进展**回归锚点 —— 2026-09-29 用户报障「审计中怎么看不到实时进展」
- * （桌面同批修，此处锁手机端口径）。
- *
- * 事故：审计卡在审计中只渲染一行静态「审计中…」转圈，用户看不到审计员在干什么。
- * 审计是本流程里唯一完全依赖会话上下文、提示词不自包含的长回合（常跑数分钟）。
+ * 审计进行中的实时进展**归属审计角色卡**（2026-10-27 用户裁决）：
+ * 审计卡此前自带一条可点活动行，与「裁决与实施」区的审计角色卡同播同一会话 ——
+ * 同屏两张卡、两套采样节奏。现统一为：
+ *  - `stage='auditing'` → 审计卡不渲染（返回 null），实时活动行与「点开执行过程
+ *    抽屉」由审计角色卡承担（RacePage 的 executionRoles 已含 auditor）；
+ *  - 重审窗口（旧 FAIL 仍在 `race.audit`）同样让位：旧报告经产物区「审计报告」
+ *    芯片直达，现场只看角色卡，杜绝「旧 FAIL 被当成新一轮结论」。
+ *  - 结论/放行/查看报告仍在审计卡（repairing/done）。
  */
-describe('RaceAuditCard · 审计中实时进展', () => {
+describe('RaceAuditCard · 审计中让位给审计角色卡', () => {
   let container: HTMLDivElement;
   let root: Root;
 
@@ -170,7 +173,7 @@ describe('RaceAuditCard · 审计中实时进展', () => {
     vi.restoreAllMocks();
   });
 
-  it('审计中展示审计员的实时活动行（同 roleViews.auditor.activity 单一真源）', async () => {
+  it('审计中（无结论）：审计卡不渲染，不再重复播实时活动行', async () => {
     await act(async () => {
       root.render(
         <RaceAuditCard
@@ -184,54 +187,10 @@ describe('RaceAuditCard · 审计中实时进展', () => {
       );
     });
 
-    // 实时活动必须可见 —— 此前只有静态「审计中…」一行
-    expect(container.textContent).toContain('⚙ Read…');
+    expect(container.textContent).toBe('');
   });
 
-  it('点活动行打开该角色执行过程抽屉（手机端「点开看完整实时流」形态）', async () => {
-    const onOpenLane = vi.fn();
-    await act(async () => {
-      root.render(
-        <RaceAuditCard
-          race={makeRace({
-            stage: 'auditing',
-            audit: undefined,
-            roleViews: { auditor: { status: 'running', finished: false, active: true, activity: '⚙ Read…' } },
-          })}
-          onViewArtifact={vi.fn()}
-          onOpenLane={onOpenLane}
-        />,
-      );
-    });
-
-    const btn = Array.from(container.querySelectorAll('button')).find((b) =>
-      (b.textContent ?? '').includes('审计中'),
-    );
-    expect(btn).toBeTruthy();
-    await act(async () => {
-      btn!.click();
-    });
-    expect(onOpenLane).toHaveBeenCalledWith('auditor');
-  });
-
-  it('无活动行时仍展示审计中（不因缺 activity 而空白）', async () => {
-    await act(async () => {
-      root.render(
-        <RaceAuditCard
-          race={makeRace({ stage: 'auditing', audit: undefined, roleViews: {} })}
-          onViewArtifact={vi.fn()}
-        />,
-      );
-    });
-
-    expect(container.textContent).toContain('审计中');
-  });
-
-  it('重审窗口（stage=auditing 且 audit 仍是旧 FAIL）也必须显示实时进展', async () => {
-    // 修复后 stage 回到 'auditing'，而 `race.audit` 仍是打回本轮的那份旧 FAIL。
-    // 若现场门写成 `stage === 'auditing' && !audit`，该窗口会落进 audit 分支：
-    // 展示旧 FAIL 摘要 + 放行按钮，无实时活动行 —— 旧 FAIL 在视觉上与「新一轮
-    // 审出 FAIL」不可区分，而重审每次修复后都有、且是分钟级。
+  it('重审窗口（旧 FAIL 仍在）：审计卡同样让位，旧报告走产物芯片', async () => {
     await act(async () => {
       root.render(
         <RaceAuditCard
@@ -241,14 +200,32 @@ describe('RaceAuditCard · 审计中实时进展', () => {
             roleViews: { auditor: { status: 'running', finished: false, active: true, activity: '⚙ Read…' } },
           })}
           onViewArtifact={vi.fn()}
-          onOpenLane={vi.fn()}
         />,
       );
     });
 
-    // 现场实时进展可见
-    expect(container.textContent).toContain('⚙ Read…');
-    // 旧 FAIL 摘要不占位（它仍可经头部「查看报告」直达）
-    expect(container.textContent).not.toContain('上一轮的旧问题');
+    // 同屏只允许一个实时流出口：审计卡整卡让位（角色卡在 RacePage 里播）。
+    expect(container.textContent).toBe('');
+  });
+
+  it('修复回环（repairing）：审计卡恢复为结论/放行面（无实时活动行）', async () => {
+    const onViewArtifact = vi.fn();
+    await act(async () => {
+      root.render(
+        <RaceAuditCard
+          race={makeRace({
+            stage: 'repairing',
+            audit: { passed: false, issues: ['需修复 A'], hasBody: true },
+            roleViews: { auditor: { status: 'running', finished: false, active: true, activity: '⚙ Read…' } },
+          })}
+          onViewArtifact={onViewArtifact}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('需修复 A');
+    // 实时活动行不得出现在结论卡里（那是审计角色卡的事）。
+    expect(container.textContent).not.toContain('⚙ Read…');
+    expect(container.textContent).toContain('查看报告');
   });
 });

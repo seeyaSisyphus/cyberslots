@@ -176,7 +176,7 @@ function seedLane(
 
 async function renderSheet(
   items: RemoteMessage[],
-  opts: { race?: RemoteRaceGroup; role?: RemoteRaceRole; steer?: (params: SteerParams) => Promise<unknown> } = {},
+  opts: { race?: RemoteRaceGroup; role?: RemoteRaceRole; steer?: (params: SteerParams) => Promise<unknown>; onTune?: (role: RemoteRaceRole) => void } = {},
 ): Promise<{ root: Root; host: HTMLDivElement }> {
   const race = opts.race ?? RACE;
   const role = opts.role ?? "racerB";
@@ -185,7 +185,7 @@ async function renderSheet(
   document.body.appendChild(host);
   const root = createRoot(host);
   await act(async () => {
-    root.render(<RaceLaneSheet raceId="r1" race={race} role={role} onClose={() => undefined} />);
+    root.render(<RaceLaneSheet raceId="r1" race={race} role={role} onClose={() => undefined} onTune={opts.onTune} />);
   });
   await act(async () => {
     await new Promise((r) => setTimeout(r, 30));
@@ -612,5 +612,71 @@ describe("RaceLaneSheet 人工补充指令（执行者/审计员运行中）", (
     await clickEl(r.host.querySelector('button[aria-label="补充指令"]'));
     expect(r.host.textContent ?? "").not.toContain("旧泳道.pdf");
     expect(findSendButton(r.host)?.disabled).toBe(true);
+  });
+});
+
+/**
+ * 单角色停止 / 重试 / 换角色（2026-10-27 用户报障：手机端只有整场「中止」）。
+ * 三个动作都收在抽屉头部，与整场 race.stop 严格解耦。
+ */
+describe('RaceLaneSheet 单角色操作', () => {
+  let root: Root | null = null;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+  });
+
+  afterEach(async () => {
+    if (root) await act(async () => root?.unmount());
+    root = null;
+    document.body.innerHTML = '';
+  });
+
+  const btn = (host: HTMLElement, label: string): HTMLButtonElement | null =>
+    host.querySelector(`button[aria-label="${label}"]`);
+
+  it('运行中：头部提供「停止此角色」，走 race.stopRole 而非整场中止', async () => {
+    const stopRaceRole = vi.fn().mockResolvedValue(true);
+    useRemoteStore.setState({ stopRaceRole });
+    const r = await renderSheet(RUNNING_MSGS, { race: BUILDER_RACE, role: 'builder' });
+    root = r.root;
+
+    const stop = btn(r.host, '停止此角色');
+    expect(stop).not.toBeNull();
+    await clickEl(stop);
+    expect(stopRaceRole).toHaveBeenCalledWith('r1', 'builder');
+  });
+
+  it('已停止：头部提供重试（执行者无单角色补跑通道 → resume 重跑当前阶段）', async () => {
+    const resumeRace = vi.fn().mockResolvedValue(undefined);
+    useRemoteStore.setState({ resumeRace });
+    const r = await renderSheet([], { race: STOPPED_BUILDER_RACE, role: 'builder' });
+    root = r.root;
+
+    const retry = btn(r.host, '重试');
+    expect(retry).not.toBeNull();
+    await clickEl(retry);
+    expect(resumeRace).toHaveBeenCalledWith('r1');
+  });
+
+  it('⚙ 调整角色：回传当前角色（预聚焦该角色）', async () => {
+    const onTune = vi.fn();
+    const r = await renderSheet(RUNNING_MSGS, { race: BUILDER_RACE, role: 'builder', onTune });
+    root = r.root;
+
+    const tune = btn(r.host, '调整角色');
+    expect(tune).not.toBeNull();
+    await clickEl(tune);
+    expect(onTune).toHaveBeenCalledWith('builder');
+  });
+
+  it('打断态：抽屉内不出现 ⚙（页面级横幅独占入口，契约 352）', async () => {
+    const r = await renderSheet(RUNNING_MSGS, {
+      race: { ...BUILDER_RACE, interrupted: true },
+      role: 'builder',
+      onTune: vi.fn(),
+    });
+    root = r.root;
+    expect(btn(r.host, '调整角色')).toBeNull();
   });
 });

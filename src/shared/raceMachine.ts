@@ -29,6 +29,7 @@ export type RaceCommand =
   | { type: 'eliminateRacer'; role: RaceRole }
   | { type: 'retryRacer'; role: RaceRole }
   | { type: 'updateRole'; role: RaceRole }
+  | { type: 'stopRole'; role: RaceRole }
   | { type: 'overrideAudit' }
   | { type: 'resume' }
   | { type: 'cancel' };
@@ -66,6 +67,8 @@ export const COMMAND_STAGES: Readonly<Record<RaceCommandType, readonly RaceStage
   eliminateRacer: PICK_WINDOW,
   retryRacer: ['planning', 'rebuttal'],
   updateRole: NOT_DONE,
+  // 单角色停止：只中止该角色在飞回合（不终止整场赛马，与 cancel 严格区分）。
+  stopRole: NOT_DONE,
   // 放行是按「终局性质」判的，不是按 stage：done 之后「预算耗尽未交付」仍可事后放行，见 EXTRA_RULES。
   overrideAudit: ALL_STAGES,
   resume: NOT_DONE,
@@ -99,6 +102,14 @@ const EXTRA_RULES: Partial<Record<RaceCommandType, ExtraRule>> = {
   updateRole: (g, cmd) => {
     if (cmd.type !== 'updateRole') return false;
     if (cmd.role === 'judge') return true;
+    if (!g.roles[cmd.role]) return false;
+    return !g.eliminated?.includes(cmd.role as RacerRole);
+  },
+  // 单角色停止：参赛资格同 updateRole（未参赛/已剔除者无回合可停）；
+  // `preJudge` 是编排器内部临时角色（不在 roles 里），由编排器按在飞回合兜底。
+  stopRole: (g, cmd) => {
+    if (cmd.type !== 'stopRole') return false;
+    if (cmd.role === 'preJudge') return true;
     if (!g.roles[cmd.role]) return false;
     return !g.eliminated?.includes(cmd.role as RacerRole);
   },

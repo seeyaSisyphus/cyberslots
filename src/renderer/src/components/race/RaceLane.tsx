@@ -4,7 +4,7 @@
  * thinking 动效与折叠、shell/explore 分组进行中展开·结束自动折叠、
  * 活动指示器等交互与主对话完全一致，主区逻辑演进时泳道自动同步。
  */
-import { ImagePlus, Maximize2, MessageCircle, RotateCcw, Square } from 'lucide-react';
+import { ImagePlus, Maximize2, MessageCircle, RotateCcw, SlidersHorizontal, Square } from 'lucide-react';
 import { Tip } from '../Tip';
 import { type ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
 
@@ -37,6 +37,8 @@ export default function RaceLane({
   onStop,
   onRetry,
   onEliminate,
+  /** 提供则在头部显示 ⚙ 调整角色（引擎/模型/思考档；保存即停当前回合并按新配置重跑）。 */
+  onTune,
   finished,
   onZoom,
   steeringOpen,
@@ -64,6 +66,8 @@ export default function RaceLane({
   onRetry?: () => void;
   /** 提供则显示 ✂ 剔除按钮（二段确认；仅三人以上在场时由父层传入）。 */
   onEliminate?: () => void;
+  /** 提供则显示 ⚙ 调整角色（父层按环节/打断态决定是否给）。 */
+  onTune?: () => void;
   /** 本阶段产物已落盘 = 真冲线（缺省：!running 视为已冲线，兼容对照区/执行道）。 */
   finished?: boolean;
   /** 提供则在头部显示 ⤢ 放大按钮（父层挂 LaneZoom 弹层）；不传零影响。 */
@@ -300,6 +304,17 @@ export default function RaceLane({
               </>
             )}
             {onEliminate && <EliminateButton label={title} onConfirm={onEliminate} />}
+            {onTune && (
+              <Tip content={t('raceTuneRoleTitle')}>
+                <button
+                  onClick={onTune}
+                  aria-label={t('raceTuneRacers')}
+                  className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                >
+                  <SlidersHorizontal size={12} />
+                </button>
+              </Tip>
+            )}
             {onZoom && (
               <Tip content={t('raceZoom')}>
                 <button

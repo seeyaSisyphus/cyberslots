@@ -1,0 +1,105 @@
+import { describe, expect, it } from 'vitest';
+
+import type { RaceSettings } from './types';
+import { mergeRaceSettingsPatch } from './raceSettings';
+
+function settings(): RaceSettings {
+  return {
+    enableRacerC: false,
+    defaultPreJudgeMode: 'off',
+    defaultDesignateStrategy: 'adoptA',
+    worktreeIsolation: true,
+    diffReview: true,
+    raceReport: false,
+    snapshotReplay: true,
+    diffArena: false,
+    roleLibrary: true,
+    resumeTimeline: false,
+    roles: {
+      racerA: { engine: 'codex', modelId: 'gpt-old', effort: 'low' },
+      racerB: { engine: 'kimi', modelId: 'kimi-b', effort: 'medium' },
+      racerC: { engine: 'opencode', modelId: 'open-c', effort: 'high' },
+      judge: { engine: 'claude', modelId: 'sonnet', effort: 'high' },
+      builder: { engine: 'dsh', modelId: 'deepseek', effort: 'max' },
+      auditor: { engine: 'codex', modelId: 'gpt-audit', effort: 'xhigh' },
+      preJudge: { engine: 'codex', modelId: 'gpt-pre', effort: 'high' },
+    },
+  };
+}
+
+describe('mergeRaceSettingsPatch', () => {
+  it('按角色和字段合并，保留其他角色与全部桌面高级开关', () => {
+    const current = settings();
+    const next = mergeRaceSettingsPatch(current, {
+      enableRacerC: true,
+      defaultPreJudgeMode: 'suggest',
+      roles: { racerA: { engine: 'omp-rpc', modelId: '  GLM 5.3  ', effort: 'high' } },
+    });
+
+    expect(next).toEqual({
+      ...current,
+      enableRacerC: true,
+      defaultPreJudgeMode: 'suggest',
+      roles: {
+        ...current.roles,
+        racerA: { engine: 'omp', modelId: 'GLM 5.3', effort: 'high' },
+      },
+    });
+    expect(next?.roles.racerB).toEqual(current.roles.racerB);
+    expect(next?.worktreeIsolation).toBe(true);
+    expect(next?.diffReview).toBe(true);
+    expect(next?.snapshotReplay).toBe(true);
+    expect(next?.roleLibrary).toBe(true);
+  });
+
+  it('缺省字段保留原值，空模型和档位表示跟随默认', () => {
+    const current = settings();
+    const next = mergeRaceSettingsPatch(current, {
+      roles: { racerA: { modelId: '', effort: '' }, judge: { effort: 'low' } },
+    });
+    expect(next?.roles.racerA).toEqual({ engine: 'codex', modelId: '', effort: '' });
+    expect(next?.roles.judge).toEqual({ engine: 'claude', modelId: 'sonnet', effort: 'low' });
+    expect(next?.roles.racerB).toEqual(current.roles.racerB);
+  });
+
+  it('默认采纳策略可更新，也可由 null 或空串明确清除', () => {
+    const current = settings();
+    expect(mergeRaceSettingsPatch(current, { defaultDesignateStrategy: 'preferC' })?.defaultDesignateStrategy).toBe('preferC');
+    expect(mergeRaceSettingsPatch(current, { defaultDesignateStrategy: null })?.defaultDesignateStrategy).toBeUndefined();
+    expect(mergeRaceSettingsPatch(current, { defaultDesignateStrategy: '' })?.defaultDesignateStrategy).toBeUndefined();
+  });
+
+  it('字符串仅裁两端并限长，不破坏模型名内部空格', () => {
+    const next = mergeRaceSettingsPatch(settings(), {
+      roles: { racerA: { modelId: `  ${'x'.repeat(210)}  `, effort: ` ${'e'.repeat(70)} ` } },
+    });
+    expect(next?.roles.racerA?.modelId).toBe('x'.repeat(200));
+    expect(next?.roles.racerA?.effort).toBe('e'.repeat(64));
+  });
+
+  it('畸形形状、未知角色和非法枚举整包拒绝', () => {
+    const current = settings();
+    const invalid: unknown[] = [
+      null,
+      [],
+      { enableRacerC: 'yes' },
+      { defaultPreJudgeMode: 'sometimes' },
+      { defaultDesignateStrategy: 'adoptD' },
+      { roles: [] },
+      { roles: { mystery: { engine: 'codex' } } },
+      { roles: { racerA: null } },
+      { roles: { racerA: { engine: 'gemini' } } },
+      { roles: { racerA: { modelId: 42 } } },
+      { roles: { racerA: { effort: false } } },
+    ];
+    for (const patch of invalid) expect(mergeRaceSettingsPatch(current, patch)).toBeNull();
+  });
+
+  it('远程新设置通道不接受冻结引擎角色编辑', () => {
+    const current = settings();
+    expect(mergeRaceSettingsPatch(current, { roles: { racerA: { engine: 'antigravity' } } })).toBeNull();
+    current.roles.racerA = { engine: 'antigravity', modelId: 'legacy', effort: 'low' };
+    expect(mergeRaceSettingsPatch(current, { roles: { racerA: { modelId: 'new' } } })).toBeNull();
+    expect(mergeRaceSettingsPatch(current, { enableRacerC: true })?.enableRacerC).toBe(true);
+  });
+});

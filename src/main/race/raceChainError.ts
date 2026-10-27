@@ -7,8 +7,10 @@
  * 重发 prompt（对被叫停的回合重发是灾难）。
  *
  * **判据顺序是契约**（从用户意图到基础设施，命中即停）：
- *   1. cancelled / interrupted / superseded —— 用户主动中止 / 打断 / 被主动唤醒
+ *   1. userStopped / cancelled / interrupted / superseded —— 用户主动中止 / 打断 / 被主动唤醒
  *      （剔除选手、重跑规划、换引擎弃用旧会话）。不自动重试。
+ *      `USER_STOP_FLAG` 是「泳道 ■ / 单角色停止」的显式标记：它必须与
+ *      「应用重启打断」区分开（后者只置 interrupted，不写这条 error 文案）。
  *   2. AUTOMATED_PROMPT_BLOCKED —— 自动化输入安全门拦截（会话停在审批/提问或
  *      仍在跑）。这不是瞬时故障：重试只会再次被拦，直接上报，由用户处理审批后
  *      手动重跑阶段。
@@ -28,6 +30,9 @@ import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
 /** runTurn 拒绝错误里的额度耗尽哨兵：嵌在 message 里传给 runTurnWithRetry
  *  （Error 无自定义字段，避免靠英文文案匹配）。 */
 export const QUOTA_FLAG = ' [quotaExhausted]';
+/** 用户手动停止单角色回合（泳道 ■ / race.stopRole）：不是故障、也不是应用重启。
+ *  safe 据此落「已手动停止」文案而不是「异常结束（cancelled）」或重启横幅。 */
+export const USER_STOP_FLAG = ' [userStopped]';
 /** 执行者拒绝全部审计意见的哨兵：safe 据此按"待人工介入"处理而不是普通错误。 */
 export const REJECT_ALL_FLAG = ' [builderRejectedAll]';
 /** 审计员连续未产出可执行裁决（无 VERDICT 行，或有裁决行但零可修条目）：
@@ -57,6 +62,7 @@ function isQuotaExhausted(err: unknown, msg: string): boolean {
 /** 该回合错误是否值得自动重试（判据与顺序见文件头）。 */
 export function shouldRetryTurnError(err: unknown): boolean {
   const msg = messageOf(err);
+  if (msg.includes(USER_STOP_FLAG)) return false;
   if (msg.includes('cancelled') || msg.includes('interrupted') || msg.includes('superseded')) return false;
   if (msg.includes(AUTOMATED_PROMPT_BLOCKED)) return false;
   if (isQuotaExhausted(err, msg)) return false;
@@ -70,6 +76,7 @@ export function shouldRetryTurnError(err: unknown): boolean {
  *  「重试当前阶段」入口（口径留在 safe）。 */
 export function classifyChainFailure(err: unknown): RaceChainFailure {
   const msg = messageOf(err);
+  if (msg.includes(USER_STOP_FLAG)) return 'user-abort';
   if (msg.includes('cancelled') || msg.includes('interrupted') || msg.includes('superseded')) return 'user-abort';
   if (msg.includes(AUTOMATED_PROMPT_BLOCKED)) return 'automated-blocked';
   if (isQuotaExhausted(err, msg)) return 'quota';
