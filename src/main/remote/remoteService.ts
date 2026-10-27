@@ -1415,10 +1415,16 @@ export class RemoteService {
       if (Object.keys(visible).length) models.providers = visible;
     }
     let thinking = c.thinking ?? snap?.thinking;
-    // 值域归属比对（omp 的 thinking[] 随模型变化）：快照带 model 标记时与当前
-    // 模型不符即作废，空值域同样无效 —— 否则手机端在切模型后停留在上一个模型
-    // 的档位（与桌面 effort.ts 同口径），此处降级到目录兜底。
-    if (thinking && thinking.model && thinking.model !== models.current) thinking = undefined;
+    // 值域归属比对（omp/pi 的档位值域随模型变化）：快照带 model 标记时与**会话当前
+    // 模型**不符即作废，空值域同样无效 —— 否则手机端在切模型后停留在上一个模型的
+    // 档位（与桌面 effort.ts 同口径），此处降级到目录兜底。
+    // 基准取 `meta.modelId`（SessionManager 由 models.update / setModel 写回的 SSOT，
+    // 契约 141）而不是投影出来的 `models.current`：后者由事件缓存派生，切模型在途
+    // 窗口里仍是旧值（Pi 要等 set_model → get_available_thinking_levels →
+    // set_thinking_level 三个 RPC 才回推 models.update），拿它比对会让旧模型的
+    // thinking.update 继续冒充新模型的档位。
+    const activeModel = meta.modelId || models.current;
+    if (thinking && thinking.model && thinking.model !== activeModel) thinking = undefined;
     if (thinking && !thinking.available.some(Boolean)) thinking = undefined;
     if (!thinking) thinking = this.fallbackThinking(meta);
     if (thinking) {
@@ -1542,8 +1548,9 @@ export class RemoteService {
 
   /** 不发 thinking.update 的引擎的思考档兜底（口径对齐桌面 effort.ts）：
    *  codex 无目录也出通用四档；claude 固定五档、默认 max；omp 至少 off/auto；
-   *  kimi/opencode/dsh 必须命中模型目录声明。current = 会话显式选档 →
-   *  目录默认档 → ''（opencode/dsh 无默认声明时手机显示「跟随默认」）；
+   *  kimi/opencode/dsh/pi 必须命中模型目录声明（pi 的目录来自活会话
+   *  `get_available_models` 的进程级投影，缓存未就绪 = 无声明）。current =
+   *  会话显式选档 → 目录默认档 → ''（opencode/dsh 无默认声明时手机显示「跟随默认」）；
    *  值域外的陈旧档按未选处理（同桌面 resolveEffectiveEffort）。 */
   private fallbackThinking(meta: SessionMeta): SessionRuntimeView['thinking'] {
     const fb = this.thinkingFallbacks.get(`${meta.engine}|${meta.modelId}`);
@@ -1574,6 +1581,16 @@ export class RemoteService {
         if (!meta.modelId || !fb?.efforts?.length) return undefined;
         efforts = fb.efforts;
         defaultEffort = fb.defaultEffort;
+        break;
+      case 'pi':
+        // 档位值域**只能**来自活会话的模型目录（`getPiCatalog` → engineEffortsFor →
+        // setThinkingFallback）；目录未水合 / 非思考模型（仅 off）→ 无档位面，控件
+        // 隐藏 —— 不猜全档、也不静态给 default max。与桌面 effort.ts 的 pi 分支
+        // 同口径（`options.length < 2` 即隐藏）。默认档 = 目录声明的默认档（用户口径
+        // 「默认 max」，模型不支持时目录已向下收敛）。
+        if (!meta.modelId || !fb?.efforts?.length || fb.efforts.length < 2) return undefined;
+        efforts = fb.efforts;
+        defaultEffort = fb.defaultEffort && efforts.includes(fb.defaultEffort) ? fb.defaultEffort : efforts[efforts.length - 1];
         break;
       default:
         return undefined;

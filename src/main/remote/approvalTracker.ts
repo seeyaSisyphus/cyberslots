@@ -50,6 +50,11 @@ export class ApprovalTracker {
       planReviewIntent: ev.planReviewIntent,
       title: ev.title,
       body: ev.body,
+      // 引擎扩展 UI 的原生形态（Pi `input.placeholder` / `editor.prefill`）：
+      // 固定字段集漏拷 = 手机端提问卡丢失引擎给的占位提示与预填正文（桌面
+      // PermissionSheet 已消费同两字段）。条件展开与适配器出口同形：缺省不带键。
+      ...(ev.placeholder ? { placeholder: ev.placeholder } : {}),
+      ...(ev.prefill ? { prefill: ev.prefill } : {}),
       toolCallId: ev.toolCallId,
       options: ev.options.map((o) => ({ optionId: o.optionId, name: o.name, kind: o.kind })),
       origin: ev.origin ?? 'engine',

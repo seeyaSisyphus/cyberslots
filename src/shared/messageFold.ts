@@ -642,7 +642,11 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
     case 'permission.resolved':
       return messages.map((m) => {
         if ((m.kind !== 'permission' && m.kind !== 'ask_user') || m.requestId !== event.requestId) return m;
-        const effectiveNote = event.note?.trim() || (m.kind === 'ask_user' ? m.answeredNote : undefined);
+        // 原文回显：`event.note` 不裁（首尾空白 / editor 多行正文原样留档，与
+        // PiAdapter 的 `extension_ui_response.value`、SessionManager 落库同源）；
+        // 空值由来源语义决定 —— 适配器对纯空白已发 `note: undefined`，其余引擎
+        // 本就发 trim 后的值，这里不再做第二次裁剪。
+        const effectiveNote = event.note || (m.kind === 'ask_user' ? m.answeredNote : undefined);
         if (m.kind === 'ask_user') {
           if (Array.isArray(event.optionId)) {
             return {

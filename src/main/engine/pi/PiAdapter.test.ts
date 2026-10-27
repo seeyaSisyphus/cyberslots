@@ -475,6 +475,43 @@ describe('PiAdapter · steer 与扩展 UI', () => {
     expect(h.channel.uiResponses).toEqual([{ type: 'extension_ui_response', id: 'ui-4', value: 'feat/pi' }]);
   });
 
+  it('★ 扩展 UI：input/editor 的 value **不 trim**（首尾空白、多行原样回喂）', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    // 首尾空白：用户/预填给的是什么，引擎收到的就是什么（原值提交）。
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-pad', method: 'input', title: 'Name?', placeholder: 'type here' });
+    h.adapter.answerPermission('ui-pad', undefined, '  Draft answer  ');
+    expect(h.channel.uiResponses.at(-1)).toEqual({ type: 'extension_ui_response', id: 'ui-pad', value: '  Draft answer  ' });
+
+    // editor 多行 + 行内缩进 + 结尾换行：一个字节都不能裁。
+    const multiline = 'Line 1\n  indented line 2\n\nLine 4\n';
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-multi', method: 'editor', title: 'Edit', prefill: multiline });
+    h.adapter.answerPermission('ui-multi', undefined, multiline);
+    expect(h.channel.uiResponses.at(-1)).toEqual({ type: 'extension_ui_response', id: 'ui-multi', value: multiline });
+    // 事件回显同样是原文（审计/卡片回放看到的即用户提交的）。
+    expect(of(h.events, 'permission.resolved').at(-1)).toMatchObject({ requestId: 'ui-multi', note: multiline });
+  });
+
+  it('★ 扩展 UI：纯空白 note 不算作答（空白判定走 trim 副本，不裁回喂值）', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-blank', method: 'input', title: 'Name?' });
+    h.adapter.answerPermission('ui-blank', undefined, '   ');
+    // 无正文 = 取消（Pi 语义），不会把空白串当回答送进引擎。
+    expect(h.channel.uiResponses.at(-1)).toEqual({ type: 'extension_ui_response', id: 'ui-blank', cancelled: true });
+  });
+
+  it('★ 扩展 UI：confirm 的肯定词识别用 trim + 小写副本（回喂仍只给布尔）', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-yes', method: 'confirm', title: 'Clear?', message: 'All messages lost' });
+    h.adapter.answerPermission('ui-yes', undefined, '  YES  ');
+    expect(h.channel.uiResponses.at(-1)).toEqual({ type: 'extension_ui_response', id: 'ui-yes', confirmed: true });
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-no', method: 'confirm', title: 'Clear?', message: 'All messages lost' });
+    h.adapter.answerPermission('ui-no', undefined, '  nope  ');
+    expect(h.channel.uiResponses.at(-1)).toEqual({ type: 'extension_ui_response', id: 'ui-no', confirmed: false });
+  });
+
   it('扩展 UI：notify → system.notice；未知 requestId 只留痕不发错 id 应答', async () => {
     const h = makeAdapter();
     await h.adapter.start();

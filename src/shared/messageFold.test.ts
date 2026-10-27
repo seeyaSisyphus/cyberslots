@@ -290,9 +290,13 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     // 多选
     let msgs = fold(mkQ(), { type: 'permission.resolved', requestId: 'q1', optionId: ['a', 'b'] }, ctx);
     expect(msgs[0]).toMatchObject({ answeredOptionIds: ['a', 'b'], answeredOptionId: 'a' });
-    // 自定义回答 → __note__
+    // 自定义回答 → __note__（原值留档：首尾空白不裁，与引擎收到的 value 同源）
     msgs = fold(mkQ(), { type: 'permission.resolved', requestId: 'q1', note: '  自己写  ' }, ctx);
-    expect(msgs[0]).toMatchObject({ answeredOptionId: '__note__', answeredNote: '自己写' });
+    expect(msgs[0]).toMatchObject({ answeredOptionId: '__note__', answeredNote: '  自己写  ' });
+    // editor 多行正文：换行/行内缩进逐字节保真（fold 不再做第二次 trim）
+    const multiline = 'Line 1\n  缩进行\n\nLine 4\n';
+    msgs = fold(mkQ(), { type: 'permission.resolved', requestId: 'q1', note: multiline }, ctx);
+    expect(msgs[0]).toMatchObject({ answeredOptionId: '__note__', answeredNote: multiline });
     // 无选项无 note → __cancelled__
     msgs = fold(mkQ(), { type: 'permission.resolved', requestId: 'q1' }, ctx);
     expect((msgs[0] as { answeredOptionId?: string }).answeredOptionId).toBe('__cancelled__');

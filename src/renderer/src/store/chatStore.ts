@@ -4164,6 +4164,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   async answerPermissionTo(sessionId, requestId, optionId, note) {
     await window.cyberslots.sessionAnswerPermission({ sessionId, requestId, optionId, note });
     // 乐观标记已应答 — permission.resolved 未必即时回推，卡面按钮需立即定格。
+    // 原文回显：`cleanNote` 只做空值判定/哨兵，answeredNote 保原文（不裁首尾空白/
+    // 多行，与主进程落库、引擎收到的 value 同源）。
     const cleanNote = note?.trim();
     mutateUi(set, sessionId, (ui) => ({
       ...ui,
@@ -4176,13 +4178,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
               ...m,
               answeredOptionIds: optionId,
               answeredOptionId: optionId[0] ?? (cleanNote ? '__note__' : '__cancelled__'),
-              answeredNote: cleanNote ?? m.answeredNote,
+              answeredNote: cleanNote ? note : m.answeredNote,
             };
           }
           return {
             ...m,
             answeredOptionId: optionId ?? (cleanNote ? '__note__' : '__cancelled__'),
-            answeredNote: cleanNote ?? m.answeredNote,
+            answeredNote: cleanNote ? note : m.answeredNote,
           };
         }
         return {

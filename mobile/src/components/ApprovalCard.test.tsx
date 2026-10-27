@@ -481,3 +481,181 @@ describe('ApprovalCard 计划评审批注重审', () => {
   });
 
 });
+
+/**
+ * Pi 扩展 UI 的原生形态（`input.placeholder` / `editor.prefill`）——与桌面
+ * PermissionSheet.QuestionCard 同口径：prefill 作自由输入行初始值、placeholder
+ * 作占位提示；旧卡缺字段回落默认（行为与改动前一致）。
+ */
+describe('ApprovalCard 扩展 UI 提问卡（Pi placeholder / prefill）', () => {
+  const baseCard = (extra: Partial<PendingApproval>): PendingApproval => ({
+    sessionId: 'ses-pi',
+    requestId: 'req-pi',
+    isQuestion: true,
+    dangerous: false,
+    title: '扩展请求',
+    createdAt: 1000,
+    // Pi 的 input/editor 没有预设选项（作答只走自由文本）。
+    options: [],
+    ...extra,
+  });
+
+  const render = async (card: PendingApproval, onClose?: () => void): Promise<{ host: HTMLDivElement; root: ReturnType<typeof createRoot> }> => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<ApprovalCard card={card} onDone={() => undefined} onClose={onClose} showSession={false} />);
+    });
+    return { host, root };
+  };
+
+  it('★ editor 预填正文成为输入框初始值，可直接提交（原样作为自由文本回答）', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const { host, root } = await render(baseCard({ prefill: 'Draft answer' }));
+
+    const input = host.querySelector('input') as HTMLInputElement;
+    expect(input.value).toBe('Draft answer');
+
+    // 预填非空 → 发送按钮直接可用（与桌面 note 预填后出 Send 同形）。
+    const sendBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('发送') || b.textContent?.includes('Send'),
+    );
+    expect(sendBtn).toBeDefined();
+    await act(async () => {
+      sendBtn?.click();
+      await delay(10);
+    });
+
+    expect(callSpy).toHaveBeenCalledWith('approval.respond', {
+      sessionId: 'ses-pi',
+      requestId: 'req-pi',
+      optionId: null,
+      note: 'Draft answer',
+    });
+
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+
+  it('input 占位提示取引擎原生 placeholder；旧卡缺字段回落默认文案', async () => {
+    const withPlaceholder = await render(baseCard({ placeholder: 'type your name' }));
+    const input = withPlaceholder.host.querySelector('input') as HTMLInputElement;
+    expect(input.placeholder).toBe('type your name');
+    withPlaceholder.root.unmount();
+    withPlaceholder.host.remove();
+
+    const legacy = await render(baseCard({}));
+    const legacyInput = legacy.host.querySelector('input') as HTMLInputElement;
+    expect(['或输入自定义回答…', 'Or type custom reply…']).toContain(legacyInput.placeholder);
+    // 旧卡无 prefill → 初始值为空（行为与改动前一致）。
+    expect(legacyInput.value).toBe('');
+    legacy.root.unmount();
+    legacy.host.remove();
+  });
+
+  it('取消 ≠ 作答：✕ 只走 onClose，绝不把 prefill 当回答提交', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const onClose = vi.fn();
+    const { host, root } = await render(baseCard({ prefill: 'Draft answer' }), onClose);
+
+    const closeBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => (b.getAttribute('aria-label') ?? '').includes('取消该提问') || (b.getAttribute('aria-label') ?? '').includes('cancels this question'),
+    );
+    expect(closeBtn).toBeDefined();
+    await act(async () => {
+      closeBtn?.click();
+      await delay(10);
+    });
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    // 组件自身不发应答：prefill 不得经取消通道漏成「已回答」。
+    expect(callSpy).not.toHaveBeenCalledWith('approval.respond', expect.objectContaining({ note: 'Draft answer' }));
+
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+
+  it('★ 首尾空白原值提交：note 不裁，approval.respond 收到原文', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const { host, root } = await render(baseCard({ prefill: '  Draft answer  ' }));
+
+    const input = host.querySelector('input') as HTMLInputElement;
+    expect(input.value).toBe('  Draft answer  ');
+
+    const sendBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => (b.textContent?.includes('发送') || b.textContent?.includes('Send')) && !b.hasAttribute('disabled'),
+    );
+    await act(async () => {
+      sendBtn?.click();
+      await delay(10);
+    });
+
+    expect(callSpy).toHaveBeenCalledWith('approval.respond', {
+      sessionId: 'ses-pi',
+      requestId: 'req-pi',
+      optionId: null,
+      // 原文逐字节上送（不得裁成 "Draft answer"）。
+      note: '  Draft answer  ',
+    });
+
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+
+  it('★ 纯空白不算作答：不发 approval.respond（也不会被裁成空串上送）', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const { host, root } = await render(baseCard({ prefill: '   ' }));
+
+    const input = host.querySelector('input') as HTMLInputElement;
+    expect(input.value).toBe('   ');
+    // 必填校验走 trim 副本：没有正文 → 只有禁用态占位按钮，不出现可点的发送。
+    const enabledSend = Array.from(host.querySelectorAll('button')).find(
+      (b) => (b.textContent?.includes('发送') || b.textContent?.includes('Send')) && !b.hasAttribute('disabled'),
+    );
+    expect(enabledSend).toBeUndefined();
+
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await delay(10);
+    });
+    expect(callSpy, '纯空白不得被当作回答提交').not.toHaveBeenCalled();
+
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+
+  it('★ editor 多行 prefill：多行框承载原文，提交逐字节保真', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const prefill = 'Line 1\n  indented line 2\n\nLine 4\n';
+    const { host, root } = await render(baseCard({ prefill }));
+
+    // 单行 input 的 value 清洗会吞掉换行 → 多行内容必须用多行框（与桌面同规则）。
+    const field = host.querySelector('textarea') as HTMLTextAreaElement;
+    expect(field, '多行 prefill 必须渲染 textarea').toBeTruthy();
+    expect(field.value).toBe(prefill);
+
+    const sendBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => (b.textContent?.includes('发送') || b.textContent?.includes('Send')) && !b.hasAttribute('disabled'),
+    );
+    await act(async () => {
+      sendBtn?.click();
+      await delay(10);
+    });
+
+    expect(callSpy).toHaveBeenCalledWith('approval.respond', {
+      sessionId: 'ses-pi',
+      requestId: 'req-pi',
+      optionId: null,
+      note: prefill,
+    });
+
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+});

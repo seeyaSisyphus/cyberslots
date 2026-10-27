@@ -1397,6 +1397,12 @@ export interface PendingApproval {
   planDocument?: boolean;
   title: string;
   body?: string;
+  /** 引擎扩展 UI `input` 的输入占位提示（Pi `extension_ui_request.placeholder`）——
+   *  提问卡自由输入行的占位文案；缺省 = 客户端默认文案（旧卡/其它引擎不带）。 */
+  placeholder?: string;
+  /** 引擎扩展 UI `editor` 的预填正文（Pi `extension_ui_request.prefill`）——
+   *  提问卡自由输入行的初始值；缺省 = 空（旧卡/其它引擎不带）。 */
+  prefill?: string;
   toolCallId?: string;
   options: { optionId: string; name: string; kind: string }[];
   origin?: 'engine' | 'browser' | 'computer';

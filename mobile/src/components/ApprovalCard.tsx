@@ -52,7 +52,16 @@ export function ApprovalCard({
   const t = useT();
   const [busy, setBusy] = useState(false);
   const [checked, setChecked] = useState<string[]>([]);
-  const [note, setNote] = useState('');
+  // 引擎扩展 UI 的原生形态：`editor` 的 prefill 作为初始值、`input` 的 placeholder
+  // 作为占位提示（Pi `extension_ui_request`）；缺省 = 空 / 客户端默认文案。
+  // 与桌面 PermissionSheet.QuestionCard 同口径（旧卡缺字段 → 行为不变）。
+  // 卡片由调用方以 requestId 作 key 挂载，切卡即重建，不会把上一张的 prefill 带过来。
+  const [note, setNote] = useState(() => card.prefill ?? '');
+  // `editor` 的预填正文可能是多行：单行 <input> 的 value 清洗会吞掉换行（prefill
+  // 既不可见也无法原样提交），多行内容改用多行框承载（与桌面同规则）。
+  const multilinePrefill = (card.prefill ?? '').includes('\n');
+  // 必填校验只看「有没有正文」；**提交值一律用原文**（不裁首尾空白）。
+  const noteHasText = note.trim().length > 0;
   // 复制反馈统一走 useCopyFeedback（成功/失败都有触觉反馈、定时器随卸载清理）。
   const { isCopied, copy } = useCopyFeedback();
   const [answered, setAnswered] = useState<string | null>(null);
@@ -647,22 +656,39 @@ export function ApprovalCard({
           {/* 移动端当前无 engineSupportsAskUserFreeText 门控（桌面 PermissionSheet.tsx:177 有），
               对齐与否是产品裁决项，裁决前不改行为。 */}
           <div className="mt-2.5 flex items-center gap-2">
-            <input
-              value={note}
-              onChange={(e) => setNote(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && note.trim()) {
-                  void respond(null, note.trim());
-                }
-              }}
-              placeholder={isZh ? '或输入自定义回答…' : 'Or type custom reply…'}
-              className="min-w-0 flex-1 rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink outline-none shadow-sm placeholder:text-ink-faint focus:border-accent"
-            />
-            {note.trim() ? (
+            {multilinePrefill ? (
+              <textarea
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                onKeyDown={(e) => {
+                  // 多行框里 Enter 保留换行（editor 正文可继续编辑）；⌘/Ctrl+Enter 提交。
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && noteHasText) {
+                    void respond(null, note);
+                  }
+                }}
+                placeholder={card.placeholder ?? (isZh ? '或输入自定义回答…' : 'Or type custom reply…')}
+                rows={3}
+                className="min-w-0 flex-1 resize-none rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink outline-none shadow-sm placeholder:text-ink-faint focus:border-accent"
+              />
+            ) : (
+              <input
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+                onKeyDown={(e) => {
+                  // 原值提交：非空判定用 trim 副本，**上送的是原文**（不裁首尾空白）。
+                  if (e.key === 'Enter' && noteHasText) {
+                    void respond(null, note);
+                  }
+                }}
+                placeholder={card.placeholder ?? (isZh ? '或输入自定义回答…' : 'Or type custom reply…')}
+                className="min-w-0 flex-1 rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink outline-none shadow-sm placeholder:text-ink-faint focus:border-accent"
+              />
+            )}
+            {noteHasText ? (
               <button
                 type="button"
                 disabled={busy}
-                onClick={() => void respond(null, note.trim())}
+                onClick={() => void respond(null, note)}
                 className="flex shrink-0 items-center gap-1 rounded-full bg-accent px-3.5 py-2 text-[12px] font-medium text-white shadow-sm transition hover:opacity-90 active:scale-95"
               >
                 <SendHorizonal size={12} />

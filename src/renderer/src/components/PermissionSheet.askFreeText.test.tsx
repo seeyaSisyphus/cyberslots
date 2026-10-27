@@ -22,7 +22,7 @@ import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import PermissionSheet from './PermissionSheet';
 
-function askMsg(): UnifiedMessage {
+function askMsg(): Extract<UnifiedMessage, { kind: 'ask_user' }> {
   return {
     id: 'ask-1',
     kind: 'ask_user',
@@ -37,7 +37,7 @@ function askMsg(): UnifiedMessage {
   };
 }
 
-function seed(engine: EngineId): string {
+function seed(engine: EngineId, msg: UnifiedMessage = askMsg()): string {
   const sessionId = `test-note-${engine}`;
   useChatStore.setState({
     sessions: [
@@ -54,7 +54,7 @@ function seed(engine: EngineId): string {
     ],
     ui: {
       [sessionId]: {
-        messages: [askMsg()],
+        messages: [msg],
         models: { current: engine, available: [] },
         modes: { current: 'default', available: ['default'], planMode: false },
         commands: [],
@@ -154,5 +154,69 @@ describe('提问卡自定义回答：原生通道 vs 降级（单一真源 = eng
     expect(src.replaceAll('engineSupportsAskUserFreeText(', 'legacyFreeTextEngine('), '可失败性自检失效').not.toContain(
       'engineSupportsAskUserFreeText(',
     );
+  });
+});
+
+/**
+ * 自由文本「原值提交」（M10 P2）：必填校验用 trim 副本，**提交值不裁** ——
+ * 首尾空白与多行 editor 正文必须原样到达 `sessionAnswerPermission`（再原样进
+ * Pi 的 `extension_ui_response.value`，见 PiAdapter 用例）。
+ */
+describe('提问卡自定义回答：原值提交（不裁首尾空白 / 保留多行）', () => {
+  function stubAnswer(): Array<{ sessionId: string; requestId: string; note?: string }> {
+    const calls: Array<{ sessionId: string; requestId: string; note?: string }> = [];
+    vi.stubGlobal('cyberslots', {
+      sessionAnswerPermission: (req: { sessionId: string; requestId: string; note?: string }) => {
+        calls.push(req);
+        return Promise.resolve();
+      },
+    });
+    return calls;
+  }
+
+  it('★ 首尾空白原值上送（不裁成 "padded answer"）', async () => {
+    const sessionId = seed('pi');
+    const calls = stubAnswer();
+    await submitNote(sessionId, '  padded answer  ');
+    expect(calls).toEqual([{ sessionId, requestId: 'req-ask-1', note: '  padded answer  ' }]);
+  });
+
+  it('★ 纯空白不算作答（必填校验走 trim 副本，且不会把空白串当回答上送）', async () => {
+    const sessionId = seed('pi');
+    const calls = stubAnswer();
+    const { enqueued } = await submitNote(sessionId, '   ');
+    expect(calls, '纯空白不得被当作自定义回答提交').toEqual([]);
+    expect(enqueued, '纯空白也不该进降级队列').toBe(0);
+  });
+
+  it('★ editor 多行 prefill：多行框承载原文，提交值逐字节保真', async () => {
+    const prefill = 'Line 1\n  indented line 2\n\nLine 4\n';
+    const sessionId = seed('pi', { ...askMsg(), requestId: 'req-multi', prefill });
+    const calls = stubAnswer();
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<PermissionSheet sessionId={sessionId} />);
+    });
+    // 多行内容必须用多行框承载（单行 input 的 value 清洗会吞掉换行）。
+    const field = host.querySelector<HTMLTextAreaElement>('textarea');
+    expect(field, '多行 prefill 必须渲染 textarea').not.toBeNull();
+    expect(field!.value).toBe(prefill);
+
+    const sendBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('发送') || b.textContent?.includes('Send'),
+    );
+    expect(sendBtn, '预填非空 → 发送按钮可用').toBeDefined();
+    await act(async () => {
+      sendBtn!.click();
+    });
+    expect(calls).toEqual([{ sessionId, requestId: 'req-multi', note: prefill }]);
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
   });
 });

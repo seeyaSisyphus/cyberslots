@@ -220,6 +220,9 @@ function QuestionCard({
   // 引擎扩展 UI 的原生形态：`editor` 的 prefill 作为初始值、`input` 的 placeholder
   // 作为占位提示（Pi `extension_ui_request`）；缺省 = 客户端默认文案/空。
   const [note, setNote] = useState(() => msg.prefill ?? '');
+  // `editor` 的预填正文可能是多行：单行 <input> 的 value 清洗会吞掉换行（prefill
+  // 既不可见也无法原样提交），多行内容改用多行框承载。
+  const multilinePrefill = (msg.prefill ?? '').includes('\n');
   // ── 计划批注（仅计划评审面：dsh 的 exit_plan_mode 提问卡）──
   // 与手机端 ApprovalCard / 桌面 PlanDocPanel 同源（@shared/planAnnotation）。
   // 判据走结构位（isPlanReviewSurface），**不做标题匹配**（标题是本地化产物且 kimi 撞名）。
@@ -343,8 +346,10 @@ function QuestionCard({
     onAnswer(ids);
   };
   const submitNote = (): void => {
-    const text = note.trim();
-    if (!text) return;
+    // 必填校验用 trim 副本（纯空白不算回答）；**提交值用原文** —— 裁首尾空白会
+    // 改写用户的自由文本（「原值提交」，Pi editor 的缩进/换行尤其明显）。
+    if (!note.trim()) return;
+    const text = note;
     setNote('');
     onNote(text);
   };
@@ -529,15 +534,29 @@ function QuestionCard({
         {/* 底部：回形针 + 补充说明输入（回车提交） + Skip */}
         <div className="mt-1.5 flex items-center gap-2.5 border-t border-line/60 px-4 py-2.5">
           <Paperclip size={14} className="shrink-0 text-ink-faint" />
-          <input
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') submitNote();
-            }}
-            placeholder={msg.placeholder ?? t('askNotePlaceholder')}
-            className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-faint"
-          />
+          {multilinePrefill ? (
+            <textarea
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              onKeyDown={(e) => {
+                // 多行框里 Enter 保留换行（editor 正文可继续编辑）；⌘/Ctrl+Enter 提交。
+                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submitNote();
+              }}
+              placeholder={msg.placeholder ?? t('askNotePlaceholder')}
+              rows={3}
+              className="min-w-0 flex-1 resize-none bg-transparent text-ui outline-none placeholder:text-ink-faint"
+            />
+          ) : (
+            <input
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') submitNote();
+              }}
+              placeholder={msg.placeholder ?? t('askNotePlaceholder')}
+              className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-faint"
+            />
+          )}
           {note.trim() ? (
             <button
               onClick={submitNote}
