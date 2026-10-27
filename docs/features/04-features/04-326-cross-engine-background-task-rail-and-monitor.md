@@ -45,7 +45,7 @@
 ## 五、双端 rail 与隐藏交互
 
 - **桌面（`src/renderer/src/components/BackgroundRail.tsx`）**：TopRails 顺序 `WorkflowRail → BackgroundRail → TowerRail`。默认折叠一行：活跃数 + 当前任务标题 + 耗时 + 事件数；展开列出全部任务，有 `link.messageId` 的点击定位正文（同时查 `data-msg-id` 与 `data-message-ids`，工具组内非首条也能命中），无锚点的就地展开详情（`progressText / lastEvent / exitCode`）。右侧 `EyeOff` 点击隐藏：隐藏记忆按结构签名比对，**进度更新不重现，新任务/状态跃迁才重现**；终态任务退场不改变签名。
-- **原生优先 + 派生兜底**：`snapshot` 存在且 `structuralRevision > 0` → 原生台账是权威，可见列表为空就是「没有任务」，**绝不回落消息派生**（否则已 lost/已终态任务会被正文里 `content.background:true` 的卡重新派生为 running，rail 永远转圈）；未上报过台账的引擎（claude/codex/kimi/opencode/dsh）才用 `deriveBackgroundTasks` 从消息派生（Monitor、后台 Bash、异步子代理；Workflow 与 `bgWait` 等待卡排除）。
+- **原生优先 + 派生兜底**：`snapshot` 存在且 `structuralRevision > 0` → 原生台账是权威，可见列表为空就是「没有任务」，**绝不回落消息派生**（否则已 lost/已终态任务会被正文里 `content.background:true` 的卡重新派生为 running，rail 永远转圈）；未上报过台账的引擎（claude/codex/kimi/opencode/dsh）才用 `deriveBackgroundTasks` 从消息派生（Monitor、后台 Bash、异步子代理；Workflow / Tower 与 `bgWait` 等待卡排除）。
 - **移动端（`mobile/src/components/BackgroundRailPill.tsx`）**：位于 `WorkflowRailPill` 之后。沿用 `SwipeRail` 左滑隐藏 + 带「撤销」Toast（210ms 离场动画；撤销会清掉离场定时器，避免「撤销后仍隐藏」）；点按在输入框上方原地手风琴折叠展开（`.collapsible`，契约 49/80），消灭全屏模态遮罩与底部抽屉对输入框和正文的视口破坏；任务行第一行微胶囊化类别并展示标题与耗时，第二行常态外露 `progressText` 实时进度，点击有正文锚点的任务平滑定位并收起折叠面板。`tasks === undefined` = 无台账引擎 → 回落消息派生；`[]` = 权威「没有任务」，不回落。滚动区挂 `max-h-48 overflow-y-auto overscroll-contain scroll-quiet`（契约 357）。
 - **重现语义**：桌面与手机同口径 —— 签名只计活跃任务的 `key:kind:status`；进度/耗时变化不重现，任务新增/状态跃迁重现；终态退场不算变化。
 
@@ -108,3 +108,12 @@
 4. **交互闭环与定位**：
    - 有正文锚点（`messageId`）的任务项右侧显示 `ChevronRight`，点击触发轻触反馈并平滑滚动定位到对应消息卡且自动收起折叠区；无锚点任务点击触发轻触反馈；外层保留 `SwipeRail` 左滑隐藏手势与任务变化自动重现逻辑。
 5. **验证**：定向单测 `mobile/src/components/BackgroundRailPill.test.tsx` 18 例全绿（覆盖折叠展开切换、统一字段展示、锚点跳转收起、左滑隐藏与撤销等）；桌面 `BackgroundRail.test.tsx` 4 例、`SwipeRail.test.tsx` 6 例全绿；`npm run typecheck:mobile` 通过，零类型错误。
+
+## 十二、Tower / Workflow 专属 rail 与通用后台任务 rail 去重（2026-10-27，功能设计遗漏收口）
+
+用户附手机端截图反馈「tower，workflow这种本身自己就有rail的，没必要再显示到后台任务rail里了吧，重复了」。定位为通用后台任务 rail 的归属规则只覆盖了 Workflow 的消息派生路径：Workflow 原生台账未过滤；Tower 成员在 KAP spawned 卡上未持久化 `tower-worker` 结构化角色，派生侧只能看到一张普通后台子代理卡。属**功能设计遗漏收口**：专属 rail 与通用 rail 的职责边界只规划了 A 入口、漏了 B 入口。
+
+1. **结构化身份与单一判据**：`KimiKapAdapter` 在 Tower worker/reviewer 的 spawned 卡写入 `content.subagent.agentType = 'tower-worker'`；`TOWER_WORKER_PROFILE` 收敛到 `@shared/towerRail`；`@shared/backgroundTask` 的 `isGenericBackgroundTask` 统一判定「`kind === 'workflow'` / `agentType === 'tower-worker'`」不属于通用 rail；`@shared/backgroundRailState` 的派生路径按同一结构身份排除 Tower，禁止按标题文案猜。
+2. **三条消费路径同源**：桌面 `BackgroundRail`、移动端 `BackgroundRailPill` 与主进程 `remoteService.projectRemoteBackgroundTasks` 统一过滤。专属 rail 只剩 Tower / Workflow 时，通用「后台任务」整行消失；普通子代理、后台 Bash、Monitor 仍正常展示。只影响展示归属，不改台账、活性计数、正文卡和任务生命周期。
+3. **验证**：定向 7 文件 **214 例全绿**（`backgroundTask` / `backgroundRailState` / `towerRail` / 双端 rail / `remoteService.backgroundTasks` / `KimiKapAdapter`）；新增用例先在旧实现上失败，覆盖桌面原生、手机原生、远程投影与 Tower 卡结构标记。`npm run lint`、`typecheck:mobile`、`typecheck:tests` 与 node/web tsc 段通过，`git diff --check` 通过；按契约 417 **未跑全量**。完整 `npm run typecheck` 仍被其他会话 `mobile/src/pages/RacePage.tsx` 的 line-clamp 告警阻断，`arch-budget` 仍有其他文件基线增长；`scope:check` 的 17 个越界文件均为其他会话在途改动，本任务 13 个文件均在允许面内。
+4. **待用户实测**：启动 Tower 或 Workflow 时，输入框上方只保留专属 rail；再运行普通后台 Bash / 子代理，通用「后台任务」rail 只显示普通任务，不重复展示 Tower / Workflow。

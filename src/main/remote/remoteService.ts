@@ -24,7 +24,7 @@ import { app, BrowserWindow, powerMonitor } from 'electron';
 import type WebSocket from 'ws';
 
 import type { AppSettings, EngineEventEnvelope, EngineId, NotificationCenterItem, SessionMeta } from '@shared/types';
-import { isActiveBackgroundTask, type BackgroundTaskView } from '@shared/backgroundTask';
+import { isActiveBackgroundTask, isGenericBackgroundTask, type BackgroundTaskView } from '@shared/backgroundTask';
 import { ENGINE_LABELS, OMP_BASE_EFFORTS } from '@shared/types';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
@@ -79,8 +79,9 @@ import { ScreencastHub } from './screencastHub';
 const SCOPE = 'remote';
 
 /** 后台任务台账 → 远程投影（`SessionRuntimeView.backgroundTasks` 的唯一映射点）。
- *  只保留手机 rail 需要的字段：裁掉桌面专用的 outputTail / detail / lastEvent /
- *  parentId / source / engine，`link` 摊平成 toolCallId/messageId。
+ *  只保留手机通用 rail 需要的任务与字段：先排除 Workflow / Tower 专属 rail 任务，
+ *  再裁掉桌面专用的 outputTail / detail / lastEvent / parentId / source / engine，
+ *  `link` 摊平成 toolCallId/messageId。
  *  `undefined` 字段不落键 —— 线上 JSON 更小，且与消费端「缺省 = 无值」同口径。
  *
  *  **时间口径（契约 347/44）**：`elapsedMs` / `settledAgoMs` 是**投影时刻现算的年龄**，
@@ -90,7 +91,7 @@ export function projectRemoteBackgroundTasks(
   tasks: readonly BackgroundTaskView[],
   now: number = Date.now(),
 ): RemoteBackgroundTask[] {
-  return tasks.map((task) => {
+  return tasks.filter(isGenericBackgroundTask).map((task) => {
     const active = isActiveBackgroundTask(task);
     const settledAt = task.endedAt ?? task.updatedAt;
     const byClock = active

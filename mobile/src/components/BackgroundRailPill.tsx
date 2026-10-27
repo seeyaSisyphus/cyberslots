@@ -1,8 +1,8 @@
 /**
  * BackgroundRailPill — 移动端「后台任务」状态行条（输入框上方 TopRails）。
  *
- * 覆盖非 Workflow 的长驻后台工作：Monitor（命令/WS 观察）、后台 Bash、异步子代理。
- * Workflow 仍由 WorkflowRailPill 专门承载。样式遵循 rails 行条范式：
+ * 覆盖没有专属 rail 的长驻后台工作：Monitor（命令/WS 观察）、后台 Bash、异步子代理。
+ * Workflow / Tower 各由专属 rail 承载。样式遵循 rails 行条范式：
  * 20px 定宽图标槽、单行摘要、右侧轻量态势；点按整行在输入框上方原地折叠展开
  *（.collapsible），点某条定位到正文对应工具卡。零嵌套框、零视口破坏。
  * 数据源双轨（同一套统一任务形状）：
@@ -24,6 +24,7 @@ import {
 } from '@shared/backgroundTask';
 import {
   computeBackgroundRailState,
+  isGenericBackgroundTask,
   type BackgroundTaskKind as DerivedBackgroundTaskKind,
   type BackgroundRailTask as DerivedBackgroundRailTask,
 } from '@shared/backgroundRailState';
@@ -184,7 +185,7 @@ export function buildBackgroundRailItems(
   clock?: BackgroundRailClock,
 ): BackgroundRailItem[] {
   if (tasks !== undefined) {
-    return tasks.map((task) => nativeRailItem(task, now, clock));
+    return tasks.filter(isGenericBackgroundTask).map((task) => nativeRailItem(task, now, clock));
   }
   const state = computeBackgroundRailState(messages, now);
   return state ? state.tasks.map(derivedRailItem) : [];

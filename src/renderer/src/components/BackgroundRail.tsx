@@ -1,9 +1,9 @@
 /**
  * BackgroundRail — 输入框上方「后台任务」状态横条（TopRails 同款）。
  *
- * 覆盖非 Workflow 的长驻后台工作：引擎主动上报的跨引擎台账任务（omp RPC 等，
+ * 覆盖没有专属 rail 的长驻后台工作：引擎主动上报的跨引擎台账任务（omp RPC 等，
  * `background.tasks` 快照），以及从消息流派生的旧式后台卡（Monitor、后台 Bash、
- * 异步子代理）。Workflow 仍由 WorkflowRail 专门承载，派生侧刻意排除，避免双份横条。
+ * 异步子代理）。Workflow / Tower 各由专属 rail 承载，两条数据源都刻意排除，避免双份横条。
  *
  * 交互心智（对齐 WorkflowRail）：只看不跳、零视口破坏。默认折叠为一行态势；
  * 展开列出当前所有任务，点击有正文锚点的定位到对应工具卡，无锚点的就地展开
@@ -21,7 +21,7 @@ import {
   type BackgroundTaskKind,
   type BackgroundTaskView,
 } from '@shared/backgroundTask';
-import { deriveBackgroundTasks } from '@shared/backgroundRailState';
+import { deriveBackgroundTasks, isGenericBackgroundTask } from '@shared/backgroundRailState';
 import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
@@ -72,7 +72,7 @@ export function useBackgroundRailData(sessionId: string): BackgroundRailData | n
     // `now` 只作「每秒重算」的触发器；取时一律用渲染时的墙钟 —— 起表首帧的
     // `now` 还是上次激活时的旧值（可能早于任务 createdAt），直接用会闪一帧负耗时。
     const at = Date.now();
-    const nativeAll = snapshot?.tasks ?? EMPTY_TASKS;
+    const nativeAll = (snapshot?.tasks ?? EMPTY_TASKS).filter(isGenericBackgroundTask);
     const native = visibleBackgroundTasks(nativeAll, at);
     if (native.length > 0) {
       return { tasks: native, signature: backgroundTaskSignature(nativeAll), source: 'native' };

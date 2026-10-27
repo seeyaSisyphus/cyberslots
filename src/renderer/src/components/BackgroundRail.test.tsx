@@ -7,7 +7,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { BackgroundTaskView } from '@shared/backgroundTask';
-import { BackgroundRail, type BackgroundRailData } from './BackgroundRail';
+import { BackgroundRail, useBackgroundRailData, type BackgroundRailData } from './BackgroundRail';
 import { useChatStore } from '../store/chatStore';
 
 if (typeof window !== 'undefined' && !window.matchMedia) {
@@ -64,6 +64,12 @@ const railData: BackgroundRailData = {
   signature: 'sig-test-1',
   source: 'native',
 };
+
+function BackgroundRailDataProbe(): JSX.Element {
+  const data = useBackgroundRailData(SID);
+  return <>{data?.tasks.map((task) => task.id).join(',') ?? ''}</>;
+}
+
 describe('BackgroundRail 对齐、隐藏与展开测试', () => {
   let host: HTMLDivElement;
   let root: Root;
@@ -192,5 +198,27 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     // 展开行的 ChevronRight 图标存在且尺寸为 12
     const chevronRights = host.querySelectorAll('svg.lucide-chevron-right');
     expect(chevronRights.length).toBe(2);
+  });
+
+  it('原生台账排除有专属 rail 的 workflow / Tower，普通后台任务仍保留', async () => {
+    useChatStore.setState({
+      ui: {
+        [SID]: {
+          backgroundTasks: {
+            structuralRevision: 1,
+            tasks: [
+              { ...sampleTasks[0]!, id: 'workflow', kind: 'workflow' },
+              { ...sampleTasks[0]!, id: 'tower', detail: { agentType: 'tower-worker' } },
+              { ...sampleTasks[1]!, id: 'ordinary' },
+            ],
+          },
+        },
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(<BackgroundRailDataProbe />);
+    });
+    expect(host.textContent).toBe('ordinary');
   });
 });

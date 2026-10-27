@@ -2,8 +2,9 @@
  *  task.started 按本次执行 key 去重，终态只结算同代任务；失败回执可正逆序到达。
  *  alive/pending 仍由 BackgroundLedger 独占，成员 Map 只表达 Tower 展示计数。 */
 import type { BackgroundLedger } from '../backgroundLedger';
+import { TOWER_WORKER_PROFILE } from '@shared/towerRail';
 
-export const TOWER_WORKER_PROFILE = 'tower-worker';
+export { TOWER_WORKER_PROFILE };
 
 type Json = Record<string, unknown>;
 

@@ -742,6 +742,9 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
     });
     expect(bgStatuses(events).map((e) => [e.change, e.alive, e.pending])).toEqual([['started', 1, 0]]);
     expect(adapter.towerRunningCount()).toBe(1);
+    expect(upserts(events).find((e) => e.toolCallId === 'subagent:agent-4')?.content?.subagent?.agentType).toBe(
+      'tower-worker',
+    );
 
     as.onEvent('background.task.started', { info });
     expect(bgStatuses(events).map((e) => [e.change, e.alive, e.pending])).toEqual([['started', 1, 0]]);

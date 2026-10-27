@@ -178,6 +178,15 @@ describe('RemoteService backgroundTasks — 事件投影', () => {
     expect(projected[1]).toMatchObject({ elapsedMs: 23_000, settledAgoMs: 7_000 });
   });
 
+  it('投影排除有专属 rail 的 workflow / Tower，普通子代理仍保留', () => {
+    const projected = projectRemoteBackgroundTasks([
+      taskOf({ id: 'workflow', kind: 'workflow' }),
+      taskOf({ id: 'tower', kind: 'subagent', detail: { agentType: 'tower-worker' } }),
+      taskOf({ id: 'ordinary', kind: 'subagent', detail: { agentType: 'explore' } }),
+    ]);
+    expect(projected.map((task) => task.id)).toEqual(['ordinary']);
+  });
+
   it('★ 台账投影不改 bg 计数：alive/pending 原样来自 background.status 镜像', () => {
     const meta = metaOf();
     const svc = makeService(meta, { alive: 2, pending: 1 });

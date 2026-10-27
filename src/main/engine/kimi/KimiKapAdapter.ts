@@ -2581,7 +2581,13 @@ export class KimiKapAdapter implements EngineAdapter {
           // turn.ended 兜底据此不收它，等子代理自己的终态帧）；其余独立卡（swarm /
           // 嵌套 / 旧引擎）也 true；前台归并卡与父调用同生命周期，不建键。
           content: buildToolContent({
-            subagent: p.model == null ? undefined : { model: String(p.model) },
+            subagent:
+              p.model == null && rawName !== TOWER_WORKER_PROFILE
+                ? undefined
+                : {
+                    ...(p.model == null ? {} : { model: String(p.model) }),
+                    ...(rawName === TOWER_WORKER_PROFILE ? { agentType: rawName } : {}),
+                  },
             background: spawnAccepted ? (p.runInBackground === true || !adopt ? true : undefined) : false,
           }),
         },

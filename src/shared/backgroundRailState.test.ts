@@ -101,6 +101,37 @@ describe('computeBackgroundRailState', () => {
     expect(state).toBeNull();
   });
 
+  it('排除 Tower 专属 rail 任务（双端结构），普通子代理仍保留', () => {
+    const state = computeBackgroundRailState([
+      {
+        kind: 'tool_call',
+        id: 'tower-desktop',
+        title: 'Tower task · M12 review',
+        toolKind: 'task',
+        status: 'in_progress',
+        content: { background: true, subagent: { agentType: 'tower-worker' } },
+      },
+      {
+        kind: 'tool_call',
+        id: 'tower-mobile',
+        title: '塔任务 · M13 review',
+        toolKind: 'task',
+        status: 'in_progress',
+        background: true,
+        task: { subagent: { agentType: 'tower-worker' } },
+      },
+      {
+        kind: 'tool_call',
+        id: 'ordinary',
+        title: '普通子代理',
+        toolKind: 'task',
+        status: 'in_progress',
+        content: { background: true, subagent: { agentType: 'explore' } },
+      },
+    ]);
+    expect(state?.tasks.map((task) => task.messageId)).toEqual(['ordinary']);
+  });
+
   it('终态不进入 rail；无活跃任务返回 null', () => {
     expect(
       computeBackgroundRailState([

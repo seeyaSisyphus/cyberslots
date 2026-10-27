@@ -4,7 +4,7 @@
  * 扫描会话消息流里**仍在运行**的后台工作：
  *   · `Monitor` 工具（桌面 `content.monitor` / 移动端顶层 `monitor`）；
  *   · 带 `background` 标记的后台 Bash / 异步子代理；
- *   · 排除 Workflow —— 它由 `WorkflowRail` 专门承载，避免双份 rail。
+ *   · 排除 Workflow / Tower —— 它们各由专属 rail 承载，避免双份 rail。
  *
  * 只收 `in_progress` / `pending`：终态留在正文卡里，rail 自动消失。
  * 双端形状兼容：桌面 `UnifiedMessage.content.*`，移动端远程投影把同一批字段
@@ -15,6 +15,9 @@ import type {
   BackgroundTaskView,
 } from './backgroundTask';
 import type { EngineId, MonitorTaskView, ToolCallStatus } from './types';
+import { TOWER_WORKER_PROFILE } from './towerRail';
+
+export { isGenericBackgroundTask } from './backgroundTask';
 
 export type BackgroundTaskKind = 'monitor' | 'command' | 'subagent' | 'other';
 
@@ -50,7 +53,7 @@ export interface BackgroundCandidateMessage {
   detail?: string;
   elapsedMs?: number;
   monitor?: MonitorTaskView;
-  task?: { wait?: boolean };
+  task?: { wait?: boolean; subagent?: { agentType?: string } };
   workflow?: unknown;
   content?: {
     monitor?: MonitorTaskView;
@@ -58,7 +61,7 @@ export interface BackgroundCandidateMessage {
     bgWait?: boolean;
     text?: string;
     command?: string;
-    subagent?: unknown;
+    subagent?: { agentType?: string };
     workflow?: unknown;
     elapsedMs?: number;
   };
@@ -77,10 +80,15 @@ function isWorkflow(msg: BackgroundCandidateMessage): boolean {
   );
 }
 
+function hasDedicatedMessageRail(msg: BackgroundCandidateMessage): boolean {
+  const agentType = msg.content?.subagent?.agentType ?? msg.task?.subagent?.agentType;
+  return isWorkflow(msg) || agentType === TOWER_WORKER_PROFILE;
+}
+
 function extractTask(msg: BackgroundCandidateMessage): BackgroundRailTask | undefined {
   if (msg.kind !== 'tool_call' || !msg.id || !isActive(msg.status)) return undefined;
-  // Workflow 有专属 rail；这里排除，避免同一任务出现两条横条。
-  if (isWorkflow(msg)) return undefined;
+  // Workflow / Tower 有专属 rail；这里排除，避免同一任务出现两条横条。
+  if (hasDedicatedMessageRail(msg)) return undefined;
   // 等待卡（KAP bgWait / 移动端 task.wait）语义是「在等」不是「在跑」，
   // 正文已有等待卡，不再上后台 rail。
   if (msg.content?.bgWait === true || msg.task?.wait === true) return undefined;
@@ -162,7 +170,7 @@ const DERIVED_TASK_KIND: Record<BackgroundTaskKind, UnifiedBackgroundTaskKind> =
  *
  * 用途：引擎未主动上报 `background.task.*` 时（claude/codex/opencode 等），
  * 桌面 rail 仍能从消息流派生同一套任务视图，与 omp RPC 的原生台账共用渲染。
- * 与 `computeBackgroundRailState` 同一套筛选口径（排除 Workflow / bgWait），
+ * 与 `computeBackgroundRailState` 同一套筛选口径（排除 Workflow / Tower / bgWait），
  * 只是输出形状不同 —— 旧函数保留给移动端等既有消费方。
  *
  * `engine` 仅用于填 `BackgroundTaskView` 的跨端结构字段（派生任务本身与引擎

@@ -301,6 +301,18 @@ describe('buildBackgroundRailItems / 签名', () => {
     expect(backgroundRailItemSignature(a)).toBe(backgroundRailItemSignature(b));
   });
 
+  it('原生台账排除有专属 rail 的 workflow，普通后台任务仍保留', () => {
+    const items = buildBackgroundRailItems(
+      [
+        makeTask({ id: 'workflow', kind: 'workflow', title: 'Workflow' }),
+        makeTask({ id: 'ordinary', kind: 'subagent', title: '普通子代理' }),
+      ],
+      [],
+      NOW,
+    );
+    expect(items.map((item) => item.key)).toEqual(['native:ordinary']);
+  });
+
   it('★ 原生台账为空数组 = 权威「没有任务」：不回落消息派生（防已 lost 任务复活）', () => {
     const items = buildBackgroundRailItems([], [makeMonitorMsg('msg-1')], NOW);
     expect(items).toEqual([]);

@@ -30,6 +30,8 @@
 
 import type { TowerSnapshot } from './types';
 
+export const TOWER_WORKER_PROFILE = 'tower-worker';
+
 /** 行条可见性输入（桌面与手机各自的 store 形状不同，此处只取公共部分）。 */
 export interface TowerRailInput {
   /** 塔是否开启（实时层；`tower.update` / 会话 status 水合）。 */
