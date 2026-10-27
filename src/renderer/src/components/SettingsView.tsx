@@ -3387,7 +3387,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
           {engine === 'omp' && <OmpConfigCard snap={snap['omp']} />}
           {engine === 'claude' && <ClaudeConfigCard snap={snap.claude} />}
           {engine === 'dsh' && <DshConfigCard snap={snap.dsh} />}
-          {ENGINE_CONFIG_CARDS[engine]?.(snap)}
+          {ENGINE_CONFIG_CARDS[engine]?.(snap, setSnap)}
         </>
       )}
       <CompatAuditCard engine={engine} />

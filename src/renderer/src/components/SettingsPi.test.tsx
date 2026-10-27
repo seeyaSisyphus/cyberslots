@@ -84,10 +84,12 @@ describe('PiConfigCard', () => {
 
   it('★ CLI 路径失焦保存到 settings.piCliPath 并刷新快照', async () => {
     const saveSettings = vi.fn().mockResolvedValue(undefined);
-    const refreshEngineConfigs = vi.fn().mockResolvedValue(undefined);
+    const nextSnap = { pi: { installed: true, version: '1.5.0' } } as never;
+    const refreshEngineConfigs = vi.fn().mockResolvedValue(nextSnap);
+    const onSnap = vi.fn();
     useChatStore.setState({ saveSettings, refreshEngineConfigs } as never);
     await act(async () => {
-      root.render(<PiConfigCard snap={{ installed: true, version: '1.4.0' }} />);
+      root.render(<PiConfigCard snap={{ installed: true, version: '1.4.0' }} onSnap={onSnap} />);
     });
     const input = container.querySelector('input') as HTMLInputElement;
     expect(input).not.toBeNull();
@@ -107,5 +109,27 @@ describe('PiConfigCard', () => {
     });
     expect(saveSettings).toHaveBeenCalledWith({ piCliPath: '/opt/pi/bin/pi' });
     expect(refreshEngineConfigs).toHaveBeenCalledWith(true);
+    // 路径保存后必须把新快照写回父级（否则版本/CLI 行仍显示旧值）。
+    expect(onSnap).toHaveBeenCalledWith(nextSnap);
+  });
+
+  it('★ 刷新失败但仍有旧模型：旧目录照常展示，失败原因也必须可见', async () => {
+    (window as unknown as { cyberslots: { piCatalogGet: ReturnType<typeof vi.fn> } }).cyberslots.piCatalogGet =
+      vi.fn().mockResolvedValue({ models: [], error: 'new path probe failed' });
+    useChatStore.setState({ piModels: snapWithModels.models as never });
+    await act(async () => {
+      root.render(<PiConfigCard snap={{ installed: true, version: '1.4.0' }} />);
+    });
+    // 挂载时的非 force 加载会因已有缓存短路；这里走显式刷新（force）制造本次失败。
+    const refresh = container.querySelector('button[aria-label="刷新模型目录"]') as HTMLButtonElement;
+    expect(refresh).not.toBeNull();
+    await act(async () => {
+      refresh.click();
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+    const text = container.textContent ?? '';
+    // 旧模型不丢（避免空白惊吓），但本次失败原因不能因 models.length>0 被隐藏。
+    expect(text).toContain('Claude Sonnet 4');
+    expect(text).toContain('new path probe failed');
   });
 });

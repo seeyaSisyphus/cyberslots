@@ -27,7 +27,7 @@ import { join } from 'node:path';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import { compareVersions } from '../npmGlobal';
-import { getPiCatalog, rememberPiCatalog } from './piCatalog';
+import { getPiCatalog, rememberPiCatalog, clearPiCatalog } from './piCatalog';
 import type { PiModel } from './piProtocol';
 import { PiProcessTransport, type PiChannel, type PiTransportOptions } from './PiTransport';
 import { PI_MIN_VERSION, piSpawnEnv, probePiVersionAsync, resolvePiCli } from './resolvePi';
@@ -56,8 +56,8 @@ export interface PiCatalogProbeResult {
   /** 本次探针写入/命中的模型数。 */
   models: number;
   error?: string;
-  /** 未实际 spawn 的原因（缓存/版本门/失败冷却）。 */
-  skipped?: 'cached' | 'version' | 'cooldown';
+  /** 未实际 spawn 的原因（缓存/版本门/失败冷却/总 deadline 超时）。 */
+  skipped?: 'cached' | 'version' | 'cooldown' | 'timeout';
 }
 
 export interface PiCatalogProbeOptions {
@@ -76,10 +76,21 @@ export interface PiCatalogProbeOptions {
   timeoutMs?: number;
 }
 
-let inflight: Promise<PiCatalogProbeResult> | null = null;
+let inflight: { key: string; promise: Promise<PiCatalogProbeResult> } | null = null;
 let failedAt = 0;
 /** 探针代数：CLI 路径变更/新探针启动后，旧探针的迟到结果不得写回缓存。 */
 let probeGeneration = 0;
+/** 上次探针使用的 CLI 路径键（空 = 自动探测）。路径变更即作废旧目录，防旧模型冒充新路径。 */
+let catalogPathKey: string | undefined;
+
+function syncCatalogPath(explicitPath?: string): void {
+  const key = explicitPath?.trim() ?? '';
+  if (catalogPathKey !== undefined && catalogPathKey !== key) {
+    clearPiCatalog();
+    failedAt = 0;
+  }
+  catalogPathKey = key;
+}
 
 function cachedResult(): PiCatalogProbeResult {
   return { ok: true, models: getPiCatalog()?.models.length ?? 0, skipped: 'cached' };
@@ -87,9 +98,12 @@ function cachedResult(): PiCatalogProbeResult {
 
 /** 一次性探针（单飞 + 失败短 TTL + 代数隔离）。 */
 export function warmPiCatalog(opts: PiCatalogProbeOptions = {}): Promise<PiCatalogProbeResult> {
+  syncCatalogPath(opts.explicitPath);
+  const key = opts.explicitPath?.trim() ?? '';
   const cached = getPiCatalog()?.models.length ?? 0;
   if (cached > 0 && !opts.force) return Promise.resolve(cachedResult());
-  if (inflight) return inflight;
+  // 同入口的单飞；入口变了不能 join 旧探针（否则旧路径结果会冒充新路径）。
+  if (inflight && inflight.key === key) return inflight.promise;
   if (!opts.force && failedAt > 0 && Date.now() - failedAt < PI_CATALOG_PROBE_FAIL_TTL_MS) {
     return Promise.resolve({ ok: false, models: cached, skipped: 'cooldown', error: 'Pi catalog probe cooling down' });
   }
@@ -101,9 +115,9 @@ export function warmPiCatalog(opts: PiCatalogProbeOptions = {}): Promise<PiCatal
       return result;
     })
     .finally(() => {
-      if (inflight === run) inflight = null;
+      if (inflight?.promise === run) inflight = null;
     });
-  inflight = run;
+  inflight = { key, promise: run };
   return run;
 }
 
@@ -112,36 +126,86 @@ export function resetPiCatalogProbe(): void {
   inflight = null;
   failedAt = 0;
   probeGeneration += 1;
+  catalogPathKey = undefined;
+}
+
+/** 总 deadline 超时（phase = version / request / dispose）。 */
+class PiCatalogProbeTimeout extends Error {
+  constructor(readonly phase: 'version' | 'request' | 'dispose') {
+    super(`Pi catalog probe ${phase} timed out`);
+  }
+}
+
+/** 用统一 deadline 竞速：超时即 reject，且给原 promise 挂 handler（不产生 unhandled）。 */
+function raceDeadline<T>(promise: Promise<T>, ms: number, phase: PiCatalogProbeTimeout['phase']): Promise<T> {
+  if (ms <= 0) return Promise.reject(new PiCatalogProbeTimeout(phase));
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new PiCatalogProbeTimeout(phase)), ms);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+function recordProbeTimeout(phase: PiCatalogProbeTimeout['phase'], err: Error): void {
+  // 超时是「本端没有在批准上界内完成」的协议/时序异常：留痕但不含凭据/正文。
+  compatAudit.record('pi', 'protocol-mismatch', `catalog probe ${phase} timed out`, { phase });
+  log.warn('engine.pi', 'catalog probe timeout', { phase }, err);
 }
 
 async function probeOnce(opts: PiCatalogProbeOptions, generation: number): Promise<PiCatalogProbeResult> {
   const startedAt = Date.now();
   const explicitPath = opts.explicitPath?.trim() || undefined;
   const probeVersion = opts.probeVersion ?? probePiVersionAsync;
-  let version: string | undefined;
-  try {
-    version = await probeVersion(explicitPath);
-  } catch {
-    // 版本探测失败不等于版本旧（PiAdapter.assertPiProtocolVersion 同口径）：
-    // 放行到实际 spawn，让协议/CLI 自己报错。
-  }
-  if (version && compareVersions(version, PI_MIN_VERSION) < 0) {
-    log.warn('engine.pi', 'catalog probe skipped: unsupported version', { version, min: PI_MIN_VERSION });
-    return {
-      ok: false,
-      models: 0,
-      skipped: 'version',
-      error: `Pi CLI ${version} is older than ${PI_MIN_VERSION}`,
-    };
-  }
-
+  // **15s 是整个 warmPiCatalog 的墙钟上界**：版本门、RPC、必要 dispose/kill 共用
+  // 同一 deadline；任何一段超时都立即收尾，不允许 10s + 15s + 7s 叠加。
+  const timeoutMs = Math.max(1, opts.timeoutMs ?? PI_CATALOG_PROBE_TIMEOUT_MS);
+  const deadline = Date.now() + timeoutMs;
+  const remaining = (): number => Math.max(0, deadline - Date.now());
   let tempCwd: string | undefined;
   let channel: PiChannel | undefined;
-  try {
+  let cleanupTimedOut = false;
+
+  const core = async (): Promise<PiCatalogProbeResult> => {
+    let version: string | undefined;
+    try {
+      version = await raceDeadline(probeVersion(explicitPath), remaining(), 'version');
+    } catch (err) {
+      if (err instanceof PiCatalogProbeTimeout) {
+        recordProbeTimeout('version', err);
+        return { ok: false, models: 0, skipped: 'timeout', error: err.message };
+      }
+      // 版本探测失败不等于版本旧（PiAdapter.assertPiProtocolVersion 同口径）：
+      // 放行到实际 spawn，让协议/CLI 自己报错。
+    }
+    if (version && compareVersions(version, PI_MIN_VERSION) < 0) {
+      log.warn('engine.pi', 'catalog probe skipped: unsupported version', { version, min: PI_MIN_VERSION });
+      return {
+        ok: false,
+        models: 0,
+        skipped: 'version',
+        error: `Pi CLI ${version} is older than ${PI_MIN_VERSION}`,
+      };
+    }
+
     tempCwd = opts.cwd ?? mkdtempSync(join(tmpdir(), 'cyberslots-pi-catalog-'));
     const spawn = opts.resolveSpawn
       ? opts.resolveSpawn([...PI_CATALOG_PROBE_ARGS], explicitPath)
       : resolvePiCli([...PI_CATALOG_PROBE_ARGS], explicitPath);
+    // 同步解析（PATH/npm 根扫描）不可中断，但解析完已过 deadline 就不再 spawn。
+    if (remaining() <= 0) {
+      const err = new PiCatalogProbeTimeout('request');
+      recordProbeTimeout('request', err);
+      return { ok: false, models: 0, skipped: 'timeout', error: err.message };
+    }
     const transportOptions: PiTransportOptions = {
       command: spawn.command,
       args: spawn.args,
@@ -157,9 +221,12 @@ async function probeOnce(opts: PiCatalogProbeOptions, generation: number): Promi
       transport.start();
       channel = transport;
     }
-    const res = await channel.request(
-      { type: 'get_available_models' },
-      { timeoutMs: opts.timeoutMs ?? PI_CATALOG_PROBE_TIMEOUT_MS },
+    // 请求 timeout 传剩余 deadline（不是固定 15s）：PiProcessTransport 在超时会
+    // reject 并**删除 pending**；外层 race 只是同一 deadline 的兜底。
+    const res = await raceDeadline(
+      channel.request({ type: 'get_available_models' }, { timeoutMs: remaining() }),
+      remaining(),
+      'request',
     );
     if (!res.success) {
       compatAudit.record('pi', 'rejected-method', 'catalog probe: get_available_models failed', res.error);
@@ -185,16 +252,41 @@ async function probeOnce(opts: PiCatalogProbeOptions, generation: number): Promi
       version,
     });
     return { ok: true, models: valid.length };
+  };
+
+  let result: PiCatalogProbeResult;
+  try {
+    result = await core();
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    log.warn('engine.pi', 'catalog probe failed', { ms: Date.now() - startedAt, version }, err);
-    return { ok: false, models: 0, error: message };
+    if (err instanceof PiCatalogProbeTimeout) {
+      recordProbeTimeout(err.phase, err);
+      result = { ok: false, models: 0, skipped: 'timeout', error: err.message };
+    } else {
+      const message = err instanceof Error ? err.message : String(err);
+      log.warn('engine.pi', 'catalog probe failed', { ms: Date.now() - startedAt }, err);
+      result = { ok: false, models: 0, error: message };
+    }
   } finally {
     if (channel) {
-      try {
-        await channel.dispose();
-      } catch {
-        /* 收尾尽力而为：探针失败不能反过来污染调用方 */
+      const left = remaining();
+      if (left <= 0) {
+        cleanupTimedOut = true;
+        recordProbeTimeout('dispose', new PiCatalogProbeTimeout('dispose'));
+        // 已超过总 deadline：dispose 继续在后台 kill，但不再阻塞调用方。
+        void channel.dispose().catch(() => undefined);
+      } else {
+        try {
+          await raceDeadline(
+            Promise.resolve().then(() => channel!.dispose()),
+            left,
+            'dispose',
+          );
+        } catch (err) {
+          if (err instanceof PiCatalogProbeTimeout) {
+            cleanupTimedOut = true;
+            recordProbeTimeout('dispose', err);
+          }
+        }
       }
     }
     if (!opts.cwd && tempCwd) {
@@ -205,4 +297,10 @@ async function probeOnce(opts: PiCatalogProbeOptions, generation: number): Promi
       }
     }
   }
+  // 目录已拿到但进程收尾超出总上界：如实标失败（IPC 仍会带回已缓存的 models，
+  // 由设置页显示 error），不把「cleanup 超时」伪装成成功。
+  if (cleanupTimedOut && result.ok) {
+    result = { ...result, ok: false, skipped: 'timeout', error: 'Pi catalog probe cleanup timed out' };
+  }
+  return result;
 }

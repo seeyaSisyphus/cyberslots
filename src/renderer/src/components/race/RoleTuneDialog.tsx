@@ -19,6 +19,7 @@ import { tuneableRolesForStage } from '@shared/race';
 import { raceRoleKey, useT } from '../../i18n';
 import { useRaceStore } from '../../store/raceStore';
 import { useChatStore } from '../../store/chatStore';
+import { needsPiCatalog } from '../../store/piCatalogLoader';
 import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
 import { effortLabel } from '@shared/format';
 import { maxEffort, useRoleCatalogs } from './modelCatalogs';
@@ -26,9 +27,6 @@ import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTran
 import { Select } from '../Select';
 
 type TuneRole = RaceRole;
-
-/** 需要一次性只读目录探针的引擎（当前只有 Pi）。Record 表而非 engine 比较。 */
-const PI_CATALOG_ENGINES: Partial<Record<EngineId, true>> = { pi: true };
 
 interface RoleDraft {
   engine: EngineId;
@@ -55,7 +53,7 @@ export default function RoleTuneDialog(): JSX.Element | null {
   // 调参草稿里有 Pi 角色且目录未就绪 → 懒拉一次（与 RaceSetup 同口径）。
   useEffect(() => {
     if (!open || !drafts || piModels.length > 0) return;
-    if (!Object.values(drafts).some((d) => d && PI_CATALOG_ENGINES[d.engine] === true)) return;
+    if (!Object.values(drafts).some((d) => d && needsPiCatalog(d.engine))) return;
     void loadPiCatalog();
   }, [open, drafts, piModels.length, loadPiCatalog]);
 

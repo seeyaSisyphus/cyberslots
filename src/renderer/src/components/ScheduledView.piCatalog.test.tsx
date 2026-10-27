@@ -1,0 +1,121 @@
+// @vitest-environment jsdom
+/**
+ * ScheduledView · Pi 冷目录到达后的思考档刷新。
+ *
+ * 回归点：`effortOptions` 的 useMemo 依赖必须含 `piModels`；否则无活会话时
+ * 目录从一次性探针到达后，已有 modelId 的 Pi 定时任务会一直停在「不支持思考档」。
+ */
+
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import type { CronTask } from '@shared/types';
+import { zh } from '../i18n/domains/scheduled';
+import { useChatStore } from '../store/chatStore';
+import ScheduledView from './ScheduledView';
+
+const ENGINE_SNAPSHOT = {
+  kimi: { exists: true, providers: [] },
+  codex: { exists: true, catalogModels: [], model: '', reasoningEffort: '', multiAgentV2: false, multiAgent: false, agentsEnabled: false },
+  opencode: { installed: true },
+  omp: { installed: true },
+  antigravity: { installed: true },
+  claude: { installed: true },
+  dsh: { installed: true },
+  pi: { installed: true, models: [] },
+};
+
+const PI_MODEL = {
+  slug: 'anthropic/faux-chat',
+  provider: 'anthropic',
+  modelID: 'faux-chat',
+  displayName: 'Faux Chat',
+  efforts: ['off', 'low', 'high', 'max'],
+  defaultEffort: 'max',
+};
+
+const TASK: CronTask = {
+  id: 't-pi',
+  name: 'Pi 定时任务',
+  cron: '0 9 * * *',
+  crons: ['0 9 * * *'],
+  prompt: '干活',
+  engine: 'pi',
+  modelId: PI_MODEL.slug,
+  effort: 'low',
+  cwd: '',
+  enabled: true,
+  createdAt: 1,
+};
+
+let container: HTMLDivElement;
+let root: Root;
+
+async function flush(times = 8): Promise<void> {
+  await act(async () => {
+    for (let i = 0; i < times; i += 1) await Promise.resolve();
+  });
+}
+
+beforeEach(async () => {
+  const base: Record<string, unknown> = {
+    cronList: async () => [],
+    cronRunsList: async () => [],
+    engineConfigsGet: async () => ENGINE_SNAPSHOT,
+    opencodeCatalogGet: async () => ({ models: [] }),
+    ompCatalogGet: async () => ({ models: [] }),
+    dshCatalogGet: async () => ({ models: [], presets: [] }),
+    piCatalogGet: async () => ({ models: [] }),
+    onCronChanged: () => () => undefined,
+    onCronRunsChanged: () => () => undefined,
+    onDshCatalogUpdated: () => () => undefined,
+  };
+  (window as unknown as { cyberslots: unknown }).cyberslots = new Proxy(base, {
+    get: (target, key) => (key in target ? target[key as string] : async () => []),
+  });
+  useChatStore.setState({
+    settings: {
+      language: 'zh',
+      engineOrder: ['pi'],
+      engineDefaults: {},
+      workspaces: [],
+      cronParallelConcurrency: 5,
+    } as never,
+    engineAvailability: { pi: true } as never,
+    piModels: [],
+    cronOpen: true,
+    cronEditTask: TASK,
+  });
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root.render(<ScheduledView />);
+  });
+  await flush();
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  document.body.innerHTML = '';
+  useChatStore.setState({ cronOpen: false, cronEditTask: null, piModels: [] });
+});
+
+describe('ScheduledView · Pi 冷目录到达', () => {
+  it('★ piModels 到达后 effort 值域立即刷新（不一直停在「不支持思考档」）', async () => {
+    expect(document.body.textContent).toContain(zh.cronEffortUnsupported);
+
+    await act(async () => {
+      useChatStore.setState({ piModels: [PI_MODEL] as never });
+    });
+    await flush();
+
+    const text = document.body.textContent ?? '';
+    expect(text).not.toContain(zh.cronEffortUnsupported);
+    expect(text).toContain('High');
+    expect(text).toContain('Max');
+  });
+});

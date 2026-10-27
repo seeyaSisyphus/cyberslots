@@ -62,6 +62,7 @@ import { useComposerDraft } from '../hooks/useComposerDraft';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { usePermissionModes } from './permissionModes';
+import { needsPiCatalog } from '../store/piCatalogLoader';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
@@ -119,9 +120,7 @@ const PERM_LABEL_KEYS: Record<PermissionMode, MsgKey> = {
   yolo: 'permYolo',
 };
 
-/** 需要「无活会话也拉一次目录」的引擎（当前只有 Pi）。Record 表而非
- *  `engine === 'pi'` 比较：契约 311/450 的引擎字面量棘轮只看比较。 */
-const PI_CATALOG_ENGINES: Partial<Record<EngineId, true>> = { pi: true };
+/** 需要「无活会话也拉一次目录」的引擎判定见 `needsPiCatalog`（单一真源）。 */
 
 /** 权限下拉项副标题（codex 同款两行布局）— 一句话说清审批/沙箱差异。 */
 const PERM_DESC_KEYS: Record<PermissionMode, MsgKey> = {
@@ -2503,7 +2502,7 @@ export function ModelPicker({
   const isOmp = meta?.engine === 'omp';
   const isDsh = meta?.engine === 'dsh';
   const isOpencode = meta?.engine === 'opencode';
-  const piCatalogEngine = !!meta?.engine && PI_CATALOG_ENGINES[meta.engine] === true;
+  const piCatalogEngine = needsPiCatalog(meta?.engine);
   useEffect(() => {
     if (isOmp) void loadOmpCatalog();
   }, [isOmp, loadOmpCatalog]);
@@ -2530,6 +2529,8 @@ export function ModelPicker({
   const current = uiModels?.current || meta?.modelId || '';
   const ompSlugs = isOmp ? (ompCatalog?.models ?? []).map((m) => m.slug) : [];
   const ocSlugs = isOpencode ? (ocCatalog?.models ?? []).map((m) => m.slug) : [];
+  // Pi 冷目录必须并入 available（否则未启动 + modelId='' 时 ModelPicker 直接 null）。
+  const piSlugs = piCatalogEngine ? piModels.map((m) => m.slug) : [];
   let rawAvailable =
     uiModels?.available.length
       ? uiModels.available
@@ -2543,21 +2544,27 @@ export function ModelPicker({
           ? current
             ? [current]
             : []
-          : ompSlugs.length
-            ? current && !ompSlugs.includes(current)
-              ? [current, ...ompSlugs]
-              : ompSlugs
-            : isOpencode
-              ? ocSlugs.length
-                ? current && !ocSlugs.includes(current)
-                  ? [current, ...ocSlugs]
-                  : ocSlugs
-                : current
-                  ? [current]
-                  : []
+          : piCatalogEngine
+            ? piSlugs.length
+              ? piSlugs
               : current
                 ? [current]
-                : [];
+                : []
+            : ompSlugs.length
+              ? current && !ompSlugs.includes(current)
+                ? [current, ...ompSlugs]
+                : ompSlugs
+              : isOpencode
+                ? ocSlugs.length
+                  ? current && !ocSlugs.includes(current)
+                    ? [current, ...ocSlugs]
+                    : ocSlugs
+                  : current
+                    ? [current]
+                    : []
+                : current
+                  ? [current]
+                  : [];
   if (isOmp) {
     const runtimeSlugs = (ompCatalog?.models ?? [])
       .filter((m) => (OMP_RUNTIME_PROVIDERS as readonly string[]).includes(m.provider.toLowerCase()))

@@ -45,6 +45,9 @@ export function usePermissionModes(sessionId: string): PermissionModesView {
     return st === 'running' || st === 'awaiting';
   });
   const setMode = useChatStore((s) => s.setMode);
+  // M9 rebase：未收到 runtime `modes.update` 时的 fallback 必须接
+  // `@shared/permissionModes.permissionModesFor(engine)`（Pi → ['default']，其余引擎
+  // 现有三档）。M5 不复制该谓词、不写 engine 特判；M9 合并后在此接线并补 emptyUi 回归。
   const options = ui?.modes.available?.length ? ui.modes.available : DEFAULT_PERMISSION_MODES;
   const rawCurrent = ui?.modes.current ?? 'default';
   const current = options.includes(rawCurrent) ? rawCurrent : options[0]!;

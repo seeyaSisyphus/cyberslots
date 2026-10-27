@@ -13,6 +13,7 @@ import { CalendarClock, CalendarOff, Check, File, FolderOpen, ListChecks, Messag
 import type { CronTask, EngineId, WorkspaceInfo } from '@shared/types';
 import { effortLabel, timeAgo } from '@shared/format';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
+import { needsPiCatalog } from '../store/piCatalogLoader';
 import { rlog } from '../log/logger';
 import { useT } from '../i18n';
 import { BrandHero, BrandSpinner } from './brand';
@@ -539,9 +540,6 @@ function TaskRow({
 
 type RunTarget = 'none' | 'workspace' | 'custom';
 
-/** 需要一次性只读目录探针的引擎（当前只有 Pi）。Record 表而非 engine 比较。 */
-const PI_CATALOG_ENGINES: Partial<Record<EngineId, true>> = { pi: true };
-
 function TaskForm({
   task,
   onChange,
@@ -764,7 +762,7 @@ function TaskForm({
   // Pi 目标且目录未就绪 → 懒拉一次（无活会话时主进程一次性只读探针）。
   useEffect(() => {
     if (!targetEngine || piModels.length > 0) return;
-    if (PI_CATALOG_ENGINES[targetEngine] !== true) return;
+    if (!needsPiCatalog(targetEngine)) return;
     void loadPiCatalog();
   }, [targetEngine, piModels.length, loadPiCatalog]);
   // dsh 模式：显示与提交共用同一解析结果（configured = 用户手选/编辑既有值 → 设置默认，
@@ -794,8 +792,8 @@ function TaskForm({
   const activeModel = task.modelId || (targetEngine ? role.defaultModel(targetEngine) : '');
   const effortOptions = useMemo(
     () => (targetEngine ? role.effortOptions(targetEngine, activeModel) : []),
-    // role 的闭包在 snap/目录变化后引用会更新 — 以其数据源为依赖。
-    [role.snap, role.ocCatalog, role.ompCatalog, targetEngine, activeModel],
+    // role 的闭包在 snap/目录变化后引用会更新 — 以其数据源为依赖（含 Pi 探针目录）。
+    [role.snap, role.ocCatalog, role.ompCatalog, piModels, targetEngine, activeModel],
   );
 
   const switchEngine = (engine: EngineId): void => {

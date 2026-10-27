@@ -22,7 +22,14 @@ import { useChatStore } from '../store/chatStore';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 
-export function PiConfigCard({ snap }: { snap: PiConfigSnapshot | undefined }): JSX.Element {
+export function PiConfigCard({
+  snap,
+  onSnap,
+}: {
+  snap: PiConfigSnapshot | undefined;
+  /** 保存 CLI 路径后把新快照写回父级 EnginePane（否则版本/CLI 行仍显示旧值）。 */
+  onSnap?: (snap: EngineConfigsSnapshot) => void;
+}): JSX.Element {
   const t = useT();
   const settings = useChatStore((s) => s.settings);
   const saveSettings = useChatStore((s) => s.saveSettings);
@@ -52,10 +59,16 @@ export function PiConfigCard({ snap }: { snap: PiConfigSnapshot | undefined }): 
   const saveCliPath = (): void => {
     const next = cliDraft.trim();
     if (next === cliPath) return;
-    void saveSettings({ piCliPath: next }).then(() => {
-      void refreshEngineConfigs(true);
-      refreshCatalog(true);
-    });
+    void saveSettings({ piCliPath: next })
+      .then(async () => {
+        // 路径变了：旧目录不再代表新入口 —— 先清展示态，再重拉快照/目录。
+        // 主进程侧 warmPiCatalog 也会按路径键作废旧缓存（防旧模型冒充新路径）。
+        useChatStore.setState({ piModels: [] });
+        const nextSnap = await refreshEngineConfigs(true);
+        onSnap?.(nextSnap);
+        refreshCatalog(true);
+      })
+      .catch(() => undefined);
   };
   const models = storeModels.length > 0 ? storeModels : (snap?.models ?? []);
   return (
@@ -102,7 +115,7 @@ export function PiConfigCard({ snap }: { snap: PiConfigSnapshot | undefined }): 
               {catalogLoading ? <BrandSpinner size={11} color="var(--accent)" /> : <RefreshCw size={11} />}
             </button>
           </div>
-          {catalogError && models.length === 0 && (
+          {catalogError && (
             <div className="pl-[88px] text-[10.5px] leading-4 text-warn">{catalogError}</div>
           )}
           {models.length > 0 && (
@@ -169,8 +182,10 @@ export function useEngineCatalogReload(engine: EngineId): (force: boolean) => Pr
 
 /** 引擎子页的「额外配置卡」表（当前只有 Pi）。Record 形状而非 `engine === 'pi'`
  *  比较 —— 契约 311/450 的引擎字面量棘轮对比较计数，表键不受影响。 */
-export const ENGINE_CONFIG_CARDS: Partial<Record<EngineId, (snap: EngineConfigsSnapshot) => JSX.Element>> = {
-  pi: (snap) => <PiConfigCard snap={snap.pi} />,
+export const ENGINE_CONFIG_CARDS: Partial<
+  Record<EngineId, (snap: EngineConfigsSnapshot, onSnap: (snap: EngineConfigsSnapshot) => void) => JSX.Element>
+> = {
+  pi: (snap, onSnap) => <PiConfigCard snap={snap.pi} onSnap={onSnap} />,
 };
 
 /** 「每引擎新会话默认」卡内的目录来源提示（当前只有 Pi；空目录时如实说明）。 */

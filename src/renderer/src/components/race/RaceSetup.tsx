@@ -35,6 +35,7 @@ import {
 } from '@shared/raceSeed';
 import { adoptStrategyLabel, raceRoleKey, useT } from '../../i18n';
 import { useChatStore, type DraftAttachment } from '../../store/chatStore';
+import { needsPiCatalog } from '../../store/piCatalogLoader';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
 import { Tip } from '../Tip';
@@ -54,9 +55,6 @@ interface RoleDraft {
   /** dsh agent preset（仅 builder 行可选；选手/裁判/审计由主进程硬编码 standard）。 */
   agentPreset?: string;
 }
-
-/** 需要一次性只读目录探针的引擎（当前只有 Pi）。Record 表而非 engine 比较。 */
-const PI_CATALOG_ENGINES: Partial<Record<EngineId, true>> = { pi: true };
 
 /** modelId/effort 先留空，目录快照到达后由补默认 effect 填入默认模型 + 最大思考档。 */
 const DEFAULT_ROLES: Record<RaceRole, RoleDraft> = {
@@ -96,7 +94,7 @@ export default function RaceSetup(): JSX.Element | null {
   // 不在面板打开时就 spawn：只有真正把某个角色切到 Pi 才需要这份目录。
   useEffect(() => {
     if (!open || piModels.length > 0) return;
-    if (!Object.values(roles).some((r) => PI_CATALOG_ENGINES[r.engine] === true)) return;
+    if (!Object.values(roles).some((r) => needsPiCatalog(r.engine))) return;
     void loadPiCatalog();
   }, [open, roles, piModels.length, loadPiCatalog]);
   const [withContext, setWithContext] = useState(true);
@@ -200,7 +198,7 @@ export default function RaceSetup(): JSX.Element | null {
       return next;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, snap, ocCatalog, dshCatalog]);
+  }, [open, snap, ocCatalog, dshCatalog, piModels]);
 
   // 任务书变化 → 重算条目分类与默认勾选态（用户手动碰过的条目保持不动，
   // 否则「与任务重复」的标记会停在上一次任务书的旧状态）。

@@ -18,6 +18,7 @@ import { DEFAULT_VISION_PROMPT } from '@shared/vision';
 import { stripModelVariantSuffix } from '@shared/modelName';
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
+import { needsPiCatalog } from '../store/piCatalogLoader';
 import { useDismissOnAncestorScroll } from '../hooks/useDismissOnAncestorScroll';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
@@ -37,9 +38,6 @@ interface VisionPaneProps {
  *  dsh 无 per-session MCP 挂载面，但主进程发送路径的自动转写照常生效 ——
  *  默认名单含 dsh（DeepSeek 纯文本模型，图片一律转写）。 */
 const VISION_ENGINE_OPTIONS: EngineId[] = ['codex', 'claude', 'omp', 'dsh', 'kimi', 'opencode', 'pi'];
-
-/** 需要一次性只读目录探针的引擎（当前只有 Pi）。Record 表而非 engine 比较。 */
-const PI_CATALOG_ENGINES: Partial<Record<EngineId, true>> = { pi: true };
 
 const INPUT_CLS =
   'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint';
@@ -62,7 +60,7 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
   // 视觉名单里有 Pi 目标且目录未就绪 → 懒拉一次（无活会话时一次性只读探针）。
   useEffect(() => {
     if (piModels.length > 0) return;
-    if (!vision.targets.some((target) => PI_CATALOG_ENGINES[target.engine] === true)) return;
+    if (!vision.targets.some((target) => needsPiCatalog(target.engine))) return;
     void loadPiCatalog();
   }, [vision.targets, piModels.length, loadPiCatalog]);
   const catalogReady = (engine: EngineId): boolean => {
