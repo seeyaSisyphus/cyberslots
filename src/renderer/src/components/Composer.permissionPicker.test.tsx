@@ -155,6 +155,47 @@ describe('PermissionPicker 权限菜单的 portal 契约', () => {
     container.remove();
   });
 
+  it('★ 未启动 runtime（emptyUi）+ Pi：shared permissionModesFor 收敛 default，入口不渲染', async () => {
+    // M9 单一真源：ui.modes.available 为空时按 engine 调 permissionModesFor。
+    // Pi 只有 default → visible=false；即使全局默认是 auto，也不显示可切换入口。
+    useChatStore.setState({
+      sessions: [{ ...meta(), engine: 'pi', permissionMode: 'auto' }],
+      ui: {
+        [SID]: {
+          ...uiState(),
+          modes: { current: 'auto', available: [], planMode: false },
+        },
+      },
+    } as never);
+    const { container, root } = await mountWithClipWrapper();
+    expect(container.querySelector('button')).toBeNull();
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('★ 未启动 runtime（emptyUi）+ 其他引擎：shared 表仍给三档（对照）', async () => {
+    useChatStore.setState({
+      sessions: [{ ...meta(), engine: 'codex', permissionMode: 'default' }],
+      ui: {
+        [SID]: {
+          ...uiState(),
+          modes: { current: 'default', available: [], planMode: false },
+        },
+      },
+    } as never);
+    const { container, wrapper, root } = await mountWithClipWrapper();
+    await act(async () => {
+      wrapper.querySelector('button')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(document.querySelectorAll(`${MENU_SEL} button`).length).toBe(3);
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
   it('引擎声明的值域优先于静态三档：available=[default,auto] 时只出两项', async () => {
     useChatStore.setState({
       ui: {
