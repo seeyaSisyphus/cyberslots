@@ -16,11 +16,13 @@ import { getPiCatalogRevision, setPiCatalogRevision } from './piCatalogRevision'
  *   · 快照无 revision（旧主进程/旧缓存形态）→ 只在当前完全没有目录时接受；
  *   · 快照 revision 落后 → 保留当前目录（最新请求也可能带探针前的旧内容）；
  *   · 快照 revision 相同或更新 → 采用（同 revision 内容同源，不会倒退）。 */
-export function piModelsPatchFromSnapshot(snap: EngineConfigsSnapshot): { piModels?: PiConfigModelView[] } {
-  const models = snap.pi?.models ?? [];
+export function piModelsPatchFromSnapshot(snap: EngineConfigsSnapshot | undefined): { piModels?: PiConfigModelView[] } {
+  // 快照缺失（IPC 异常/旧代理返回 undefined）不是「空目录」：直接放弃本次补丁，
+  // 由独立目录加载继续持有现值（下面空目录同样不参与覆盖）。
+  const models = snap?.pi?.models ?? [];
   if (models.length === 0) return {};
   const currentRevision = getPiCatalogRevision();
-  const incoming = snap.pi?.modelsRevision;
+  const incoming = snap?.pi?.modelsRevision;
   if (incoming === undefined) {
     return currentRevision > 0 ? {} : { piModels: models };
   }
@@ -56,7 +58,12 @@ export function refreshEngineConfigsTrackedAction({
   const promise = (async (): Promise<EngineConfigsRefreshResult> => {
     const snap = await getSnap();
     const stale = seq !== requestSeq;
-    if (!stale) apply(snap, piModelsPatchFromSnapshot(snap));
+    // 快照缺失（IPC 异常 / 假代理返回 undefined）→ 本次刷新是 **no-op**：不调用
+    // apply（生产 apply 会读满整个快照结构）、不推进 Pi 目录 revision、不写字段，
+    // 但照常 resolve（stale 语义不变：被更新请求超越时仍为 true）。getSnap 的类型
+    // 契约声明非空，这里的 undefined 是运行时兜底；消费方已核查不解引用该值
+    // （refreshEngineConfigs 的调用方均忽略返回值，useRoleCatalogs 用 `snap?.` 读取）。
+    if (!stale && snap) apply(snap, piModelsPatchFromSnapshot(snap));
     return { snap, stale };
   })();
   inflight = promise;

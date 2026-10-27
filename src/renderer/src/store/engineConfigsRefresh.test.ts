@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineConfigsSnapshot, PiConfigModelView } from '@shared/types';
 import { useChatStore } from './chatStore';
-import { resetEngineConfigsRequestStateForTest } from './engineConfigsRefresh';
+import { piModelsPatchFromSnapshot, resetEngineConfigsRequestStateForTest } from './engineConfigsRefresh';
 import { resetPiCatalogLoaderForTest } from './piCatalogLoader';
 import { getPiCatalogRevision, resetPiCatalogRevision } from './piCatalogRevision';
 
@@ -136,5 +136,41 @@ describe('refreshEngineConfigsTracked × Pi 目录', () => {
     await useChatStore.getState().refreshEngineConfigsTracked(false);
     expect(useChatStore.getState().piModels.map((m) => m.slug)).toEqual(['anthropic/faux-b']);
     expect(getPiCatalogRevision()).toBe(9);
+  });
+
+  it('★ 快照缺失（IPC 返回 undefined）→ 空补丁，不抛也不推进 revision', () => {
+    // 真实场景：主进程/旧代理在异常路径上可能回 undefined；此前直接 `snap.pi`
+    // 抛 TypeError，把刷新打成未捕获 rejection。缺失 ≠ 空目录，故不写补丁。
+    expect(piModelsPatchFromSnapshot(undefined)).toEqual({});
+    expect(getPiCatalogRevision()).toBe(0);
+  });
+
+  it('★ 公开 tracked 刷新遇 undefined 快照 → no-op（不 apply、不清目录、不推进 revision、不 rejection）', async () => {
+    // 经**公开 store action**（真实 action + 生产 apply）走一遍：engineConfigsGet
+    // resolve undefined。生产 apply 会读满快照结构（`snap.codex.*`），一旦被调用
+    // 这里就会 reject；同时用「已加载的 Pi 目录 + 哨兵 codexCatalog」证明 no-op
+    // 不清目录、不写任何字段。
+    installApi({
+      engineConfigsGet: vi.fn().mockResolvedValue(undefined),
+      piCatalogGet: vi.fn().mockResolvedValue({ models: [modelB], cliIdentity: '/opt/pi-b', revision: 2 }),
+    });
+    await useChatStore.getState().loadPiCatalog(true);
+    expect(useChatStore.getState().piModels.map((m) => m.slug)).toEqual(['anthropic/faux-b']);
+    expect(getPiCatalogRevision()).toBe(2);
+    const sentinel = [{ slug: 'sentinel/model', displayName: 'Sentinel' }];
+    useChatStore.setState({ codexCatalog: sentinel } as never);
+
+    const result = await useChatStore.getState().refreshEngineConfigsTracked(false);
+
+    // stale 语义保持：没有被更新请求超越。
+    expect(result.stale).toBe(false);
+    // 快照原样为 undefined（no-op 的如实结果），不是编造的空快照。
+    expect(result.snap).toBeUndefined();
+    // apply 未被调用：哨兵字段与 Pi 目录/revision 全部原样。
+    expect(useChatStore.getState().codexCatalog).toBe(sentinel);
+    expect(useChatStore.getState().piModels.map((m) => m.slug)).toEqual(['anthropic/faux-b']);
+    expect(getPiCatalogRevision()).toBe(2);
+    // 不 rejection：能走到这里即已 resolve；再显式确认 Promise 状态。
+    await expect(useChatStore.getState().refreshEngineConfigsTracked(false)).resolves.toMatchObject({ stale: false });
   });
 });

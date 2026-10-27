@@ -196,9 +196,17 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
  * 与上面的事件型对账都覆盖不到它。缺了这段，这一面就只是一句无人核对的注释，
  * 而这正是 2026-10-01 事故（渲染层漏 dsh）能发生的原因。
  *
- * 判据：声明 native 的引擎，源码里必须出现「读 note」的证据正则；unsupported 的必须没有。
- * 正则**只匹配真实消费点**（`noteText = note?.trim()` 的台账形态，或 opencode 直取
- * `value: noteText ??`），不匹配签名里的 `note?: string` 形参 —— 后者每个引擎都有。
+ * 判据：声明 native 的引擎，源码里必须出现「读 note」的证据；unsupported 的必须没有。
+ * 证据**只匹配真实消费点**，不匹配签名里的 `note?: string` 形参 —— 后者每个引擎都有。
+ * 已登记三种消费形态：
+ *   · `noteText = note?.trim()` —— 台账形态（kimi/codex/omp/opencode/claude/dsh）；
+ *   · `value: noteText ??` + 数组分流 —— opencode 直取；
+ *   · Pi 的**原值保真**形态：`rawNote = note ?? ''`（不 trim，多行/缩进原样回喂）
+ *     且 `noteHasText ? rawNote : …`（真消费点，`rawNote` 后必须是三分支冒号或
+ *     token 边界 —— 消费端 `rawNote.trim()` 仍算改写原文）。两段必须**同时**在场：
+ *     只赋值不消费是 stub，任一端 trim 都改写用户输入、不算保真。两段各自用
+ *     线性正则分别匹配再合取（不写成 `[\s\S]*` 前瞻 —— 在数百 KB 的适配器源码上
+ *     是二次复杂度，实测把本用例拖过 60s 超时），逐条反例见「假绿通道封堵」。
  *
  * ⚠ 必须先**剥注释**再匹配：`// noteText = note?.trim()` 这类注释会把判据骗成「消费了
  * note」（实测 `re.test('// noteText = note?.trim()')` 为真）—— 与 `engineCapability.rules.ts`
@@ -206,6 +214,18 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
  *（不复用 parity guard 的 stripComments：那条会剥掉字符串里的 ` // `）。
  */
 const FREE_TEXT_EVIDENCE = /noteText\s*=\s*note\?\.trim\(\)|value:\s*noteText\s*\?\?\s*\(Array\.isArray/;
+
+/** Pi 原值保真的两段证据：原值赋值 + 真消费点（顺序无关，各扫一遍）。
+ *  消费点必须把 `rawNote` **原值**放上三分支（`noteHasText ? rawNote : …`）：
+ *  `rawNote` 之后只允许三元冒号或 token 边界（`,` `)` `;` `]` `}` / 行尾）；
+ *  成员访问（`rawNote.trim()`）不算 —— 消费端再 trim 同样是改写用户输入。
+ *  两条都是线性正则（不做 `[\s\S]*` 前瞻，避免大源码上的二次复杂度）。 */
+const PI_RAW_NOTE_ASSIGN = /rawNote\s*=\s*note\s*\?\?\s*(?:''|"")/;
+const PI_RAW_NOTE_CONSUME = /noteHasText\s*\?\s*rawNote\s*(?::|[,);\]}]|$)/m;
+
+/** 「真的读了 note」的合并判据（引擎级逐格对账与反例自检共用）。 */
+const consumesFreeText = (src: string): boolean =>
+  FREE_TEXT_EVIDENCE.test(src) || (PI_RAW_NOTE_ASSIGN.test(src) && PI_RAW_NOTE_CONSUME.test(src));
 
 /** 去注释后的源码（`//` 行注释 + `/* … *​/` 块注释）；字符串字面量内的 `//` 不误剥。
  *
@@ -262,7 +282,7 @@ describe('参数型面 · 声明 ↔ 源码消费点对账（askUserFreeText）'
     const problems: string[] = [];
     for (const engine of ENGINES) {
       const src = stripComments(readSrc(engine));
-      const consumed = FREE_TEXT_EVIDENCE.test(src);
+      const consumed = consumesFreeText(src);
       const state = ENGINE_CAPABILITIES[engine].askUserFreeText.state;
       if (state === 'native' && !consumed) {
         problems.push(`${engine}.askUserFreeText: 声明 native 但源码无 note 消费证据`);
@@ -290,7 +310,7 @@ describe('参数型面 · 声明 ↔ 源码消费点对账（askUserFreeText）'
   });
 
   it('★ 证据正则不是空转：确有引擎命中、也确有引擎不命中', () => {
-    const hits = ENGINES.filter((e) => FREE_TEXT_EVIDENCE.test(stripComments(readSrc(e))));
+    const hits = ENGINES.filter((e) => consumesFreeText(stripComments(readSrc(e))));
     expect(hits.length).toBeGreaterThan(0);
     expect(hits.length).toBeLessThan(ENGINES.length);
   });
@@ -307,13 +327,37 @@ describe('参数型面 · 声明 ↔ 源码消费点对账（askUserFreeText）'
     expect(stripComments("const u = 'http://x';")).toContain('http://x');
   });
 
+  it('★ Pi 原值保真形态：赋值 + 真消费点同时在场才算证据（改坏仍红）', () => {
+    // 真实现（PiAdapter.answerPermission）：原值回喂，trim 只用于「有没有正文」。
+    const piForm = stripComments(
+      ["const rawNote = note ?? '';", 'const noteHasText = rawNote.trim().length > 0;', 'const value = noteHasText ? rawNote : option;'].join('\n'),
+    );
+    expect(consumesFreeText(piForm)).toBe(true);
+    // 只赋值不消费 = stub 形态，不得算证据。
+    expect(consumesFreeText(stripComments("const rawNote = note ?? '';"))).toBe(false);
+    // 赋值端保持原值、但**消费端**再 trim = 回喂值仍被改写 → 不算保真。
+    // （旧消费正则 `noteHasText\s*\?\s*rawNote` 会前缀命中这里，故消费点必须要求
+    //   rawNote 后是三分支冒号/边界。）
+    const trimAtConsume = stripComments(
+      ["const rawNote = note ?? '';", 'const noteHasText = rawNote.trim().length > 0;', 'const value = noteHasText ? rawNote.trim() : option;'].join('\n'),
+    );
+    expect(consumesFreeText(trimAtConsume)).toBe(false);
+    // 赋值端就把用户输入 trim 后再回喂 = 改写原文，同样不算「自由文本保真」。
+    const trimmed = stripComments(
+      ['const rawNote = note?.trim();', 'const noteHasText = rawNote.length > 0;', 'const value = noteHasText ? rawNote : option;'].join('\n'),
+    );
+    expect(consumesFreeText(trimmed)).toBe(false);
+    // 注释里抄一遍同样不算（剥注释后两段都不在场）。
+    expect(consumesFreeText(stripComments("// const rawNote = note ?? '';\n// const value = noteHasText ? rawNote : option;"))).toBe(false);
+  });
+
   it('★ 关键格复核：dsh 是 native（本次事故的正主），agy 是 unsupported', () => {
     // dsh：DshAdapter.answerQuestionStep 把 note 作为 `custom` 回喂引擎。
     expect(ENGINE_CAPABILITIES.dsh.askUserFreeText.state).toBe('native');
     expect(readSrc('dsh')).toMatch(/custom:\s*noteText/);
     // agy：answerPermission 是空实现（headless 无交互面）。
     expect(ENGINE_CAPABILITIES.antigravity.askUserFreeText.state).toBe('unsupported');
-    expect(readSrc('antigravity')).not.toMatch(FREE_TEXT_EVIDENCE);
+    expect(consumesFreeText(stripComments(readSrc('antigravity')))).toBe(false);
   });
 
   it('★ native 引擎清单与声明逐格一致（漏一家即红）', () => {

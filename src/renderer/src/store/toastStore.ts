@@ -61,11 +61,13 @@ export function showToast(messageOrOptions: string | ToastOptions): void {
   useToastStore.getState().show(opts);
 }
 
-/** compactSession IPC 失败 → 用户反馈：小会话 noop 用 info（不冒认成功），其余 warn。 */
+/** compactSession IPC 失败 → 用户反馈：小会话 noop 用 info（不冒认成功），其余 warn。
+ *  前缀用**单码位** `⚠ `（不带 VS16）：VS16 形态 `⚠️ ` 是会话消息加载期剥离判据的
+ *  通配前缀，只属于历史残留与瞬态回执；新文案一律单码位，见 test/vs16Census.test.ts。 */
 export function showCompactSessionError(err: unknown): void {
   const raw = err instanceof Error ? err.message : String(err);
   const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
   const detail = (m?.[1] || raw).trim();
   const noop = isCompactTooSmallMessage(detail);
-  showToast({ message: noop ? detail : `⚠️ ${detail}`, kind: noop ? 'info' : 'warn' });
+  showToast({ message: noop ? detail : `⚠ ${detail}`, kind: noop ? 'info' : 'warn' });
 }
