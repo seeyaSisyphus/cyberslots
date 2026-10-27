@@ -208,6 +208,40 @@ describe('ModelPicker 触发胶囊不挂子代理角标', () => {
     useChatStore.setState({ sessions: [], ui: {}, efforts: {}, activeSessionId: null });
   });
 
+  it('子代理展开列表复用 ModelList：inherit 哨兵 + 当前值恰 1 个 + pl-6 缩进', async () => {
+    const { container, root } = mountPicker();
+    root.render(<ModelPicker sessionId={SID} />);
+    await act(async () => {});
+
+    const trigger = container.querySelector('button')!;
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const subagentRow = Array.from(document.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('子代理模型'),
+    )!;
+    await act(async () => {
+      subagentRow.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const roleRow = Array.from(document.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('Default'),
+    )!;
+    await act(async () => {
+      roleRow.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    const list = document.querySelector<HTMLElement>('[data-model-list]')!;
+    expect(list).not.toBeNull();
+    expect(list.className).toContain('pl-6');
+    expect(
+      [...list.querySelectorAll('[data-model-option]')].map((o) => o.getAttribute('data-value')),
+    ).toEqual(['inherit', 'gpt-5']);
+    expect(list.querySelectorAll('[data-model-option][data-current]')).toHaveLength(1);
+
+    root.unmount();
+    container.remove();
+  });
+
   it('底栏胶囊不含 👥 角标，入口与数量仍在下拉仪表盘里', async () => {
     const { container, root } = mountPicker();
     root.render(<ModelPicker sessionId={SID} />);
@@ -287,11 +321,25 @@ describe('ModelPicker 多 Provider 分组与卡片排版规范', () => {
       mainRow.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
 
-    // ① Provider 组名正常展示
+    // ① Provider 组头正常展示（共享 ModelList 的分组结构；组序 = 首次出现序）
     expect(document.body.textContent).toContain('Zen');
     expect(document.body.textContent).toContain('OpenAI');
+    const groups = [...document.querySelectorAll('[data-model-group]')].map((g) =>
+      g.getAttribute('data-model-group'),
+    );
+    expect(groups).toEqual(['zen', 'openai']);
+    expect([...document.querySelectorAll('[data-group-count]')].map((g) => g.getAttribute('data-group-count'))).toEqual([
+      '2',
+      '1',
+    ]);
 
-    // ② 选中的项渲染了 Check 勾号图标（svg.lucide-check）
+    // ② 行来自共享 ModelList：data-model-option 保留下发真值；当前行恰 1 个
+    expect(
+      [...document.querySelectorAll('[data-model-option]')].map((o) => o.getAttribute('data-value')),
+    ).toEqual(['zen/glm-5', 'zen/kimi-k3', 'openai/gpt-5']);
+    expect(document.querySelectorAll('[data-model-option][data-current]')).toHaveLength(1);
+
+    // ③ 选中的项渲染了 Check 勾号图标（svg.lucide-check）
     const checkIcons = document.querySelectorAll('svg.lucide-check');
     expect(checkIcons.length).toBe(1);
 
@@ -299,9 +347,10 @@ describe('ModelPicker 多 Provider 分组与卡片排版规范', () => {
     expect(document.body.textContent).not.toContain('opencode auth login');
     expect(document.body.textContent).not.toContain('连接更多');
 
-    // ④ 吸顶导航栏返回按钮可正常工作
-    const backBtn = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.trim() === '返回')!;
-    expect(backBtn).toBeDefined();
+    // ④ 吸顶导航栏返回按钮可正常工作（语义钩子，不依赖文案）
+    const backBtn = document.querySelector<HTMLButtonElement>('[data-nav="back"]')!;
+    expect(backBtn).not.toBeNull();
+    expect(backBtn.textContent).toContain('返回');
     await act(async () => {
       backBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
@@ -354,11 +403,18 @@ describe('ModelPicker 多 Provider 分组与卡片排版规范', () => {
     expect(document.body.textContent).toContain('Trae');
     expect(document.body.textContent).toContain('QODER');
 
-    // ② 组内计数展示
-    expect(document.body.textContent).toContain('2');
-    expect(document.body.textContent).toContain('1');
+    // ② 组内计数展示（语义属性，不靠正文里偶然出现的数字）
+    expect([...document.querySelectorAll('[data-group-count]')].map((g) => g.getAttribute('data-group-count'))).toEqual([
+      '2',
+      '1',
+    ]);
+    expect([...document.querySelectorAll('[data-model-group]')].map((g) => g.getAttribute('data-model-group'))).toEqual([
+      'trae',
+      'qoder',
+    ]);
 
-    // ③ 选中项带有 Check 勾号
+    // ③ 当前行恰 1 个 + Check 勾号
+    expect(document.querySelectorAll('[data-model-option][data-current]')).toHaveLength(1);
     const checkIcons = document.querySelectorAll('svg.lucide-check');
     expect(checkIcons.length).toBe(1);
 

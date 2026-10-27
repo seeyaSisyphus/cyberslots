@@ -8,10 +8,13 @@
  * 用 Record 表而非 engine 字面量比较（契约 311/450），新增引擎只登记一张表。
  */
 
-import type { AppSettings, EngineId, OmpCatalog, OpencodeCatalog, PiConfigModelView } from '@shared/types';
+import type { EngineId, OmpCatalog, OpencodeCatalog, PiConfigModelView } from '@shared/types';
 import { OMP_RUNTIME_PROVIDERS } from '@shared/types';
+import { filterHiddenSlugs, withCurrent } from '@shared/modelCatalog';
 
 import { needsPiCatalog } from '../store/piCatalogLoader';
+
+export { hiddenModelSlugs } from '@shared/modelCatalog';
 
 export interface ModelPickerFallbackInput {
   engine: EngineId | undefined;
@@ -34,18 +37,22 @@ interface Slugs {
 
 type FallbackFn = (input: ModelPickerFallbackInput, slugs: Slugs) => string[];
 
+/** 当前值并入候选（共享 `withCurrent`：无哨兵 → 插首位；已在列表 → 同一序列）。
+ *  **只在需要补 current 的引擎分支调用** —— codex/pi 的现状是「有目录就完全以目录为准」，
+ *  不能顺手补；omp 只出 current（空列表 + 当前值 = 单条）。 */
+function pinCurrent(slugs: readonly string[], current: string): string[] {
+  return withCurrent(
+    slugs.map((value) => ({ value, label: value })),
+    current,
+    (value) => ({ value, label: value }),
+  ).map((o) => o.value);
+}
+
 const FALLBACKS: Partial<Record<EngineId, FallbackFn>> = {
   codex: (input, s) => (s.codexSlugs.length ? [...s.codexSlugs] : s.current ? [s.current] : []),
   // omp 模型值域未到前不展示目录全量（目录 ≠ 会话可用集）。
-  omp: (_input, s) => (s.current ? [s.current] : []),
-  opencode: (_input, s) =>
-    s.ocSlugs.length
-      ? s.current && !s.ocSlugs.includes(s.current)
-        ? [s.current, ...s.ocSlugs]
-        : [...s.ocSlugs]
-      : s.current
-        ? [s.current]
-        : [],
+  omp: (_input, s) => pinCurrent([], s.current),
+  opencode: (_input, s) => pinCurrent(s.ocSlugs, s.current),
   pi: (_input, s) =>
     s.piSlugs.length ? [...s.piSlugs] : s.current ? [s.current] : [],
 };
@@ -96,20 +103,6 @@ export function modelPickerFallback(input: ModelPickerFallbackInput): {
     }
   }
 
-  const available = input.hidden.length
-    ? raw.filter((m) => m === current || !input.hidden.includes(m))
-    : raw;
+  const available = filterHiddenSlugs(raw, input.hidden, current);
   return { current, available };
-}
-
-/** 引擎 → 展示黑名单字段（无黑名单的引擎返回空数组）。 */
-const HIDDEN_GETTERS: Partial<Record<EngineId, (settings: AppSettings | null | undefined) => readonly string[]>> = {
-  antigravity: (s) => s?.antigravityHiddenModels ?? [],
-  omp: (s) => s?.ompHiddenModels ?? [],
-  opencode: (s) => s?.opencodeHiddenModels ?? [],
-};
-
-export function hiddenModelSlugs(settings: AppSettings | null | undefined, engine: EngineId | undefined): readonly string[] {
-  const get = engine ? HIDDEN_GETTERS[engine] : undefined;
-  return get ? get(settings) : [];
 }

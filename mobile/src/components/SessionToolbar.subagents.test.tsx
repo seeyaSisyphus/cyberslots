@@ -177,6 +177,13 @@ describe('会话子代理模型视图', () => {
     // default 写进 AgentDefinition 会被 claude 拒绝 → 不得作为角色候选
     expect(options).not.toContain('default');
     expect(options).not.toContain('Default（');
+
+    // 哨兵「不覆盖」恒在首位（`withCurrent` 位置规则，契约语义：当前值只能排在它之后）
+    const values = Array.from(document.querySelectorAll('[data-model-list] [data-model-option]')).map((el) =>
+      el.getAttribute('data-value'),
+    );
+    expect(values[0]).toBe('inherit');
+    expect(values.slice(1)).toEqual(['sonnet', 'opus']);
   });
 
   it('全局作用域提示点名引擎显示名（不残留 {engine} 字面量）', () => {

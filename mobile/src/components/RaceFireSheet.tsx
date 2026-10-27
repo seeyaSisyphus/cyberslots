@@ -28,6 +28,7 @@ import {
 } from '@shared/raceSeed';
 import { useLocale, useT } from '../i18n';
 import { claudeModelLabel } from '@shared/claudeModelLabels';
+import { modelDisplayLabel, modelOptionsFromWire } from '@shared/modelCatalog';
 import { engineLabel as getEngineLabel, type EngineId } from '@shared/types';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore, type DraftDocument, type LocalImage } from '../store/remoteStore';
@@ -346,18 +347,17 @@ export default function RaceFireSheet({
     // claude 别名槽位的行标签按网关映射改写（与桌面 useRoleCatalogs 同源同形）：
     // 服务端目录里的 label 只是槽位友好名（Claude Sonnet），配了 ANTHROPIC_DEFAULT_*
     // 转接时要显示「真实模型名（槽位）」——否则选完仍不知跑的是哪个模型。
-    const claudeLabels = catalog.claude?.modelLabels;
-    const opts: SelectOption[] = models.map((m) => ({
-      value: m.value,
-      label: cfg.engine === 'claude' ? claudeModelLabel(m.value, claudeLabels?.[m.value], locale) : m.label,
-    }));
-    if (cfg.modelId && !opts.some((o) => o.value === cfg.modelId)) {
-      opts.push({
-        value: cfg.modelId,
-        label: cfg.engine === 'claude' ? claudeModelLabel(cfg.modelId, claudeLabels?.[cfg.modelId], locale) : cfg.modelId,
-      });
-    }
-    return opts;
+    // 判定「是否需要别名改写」只看 wire 数据（`modelLabels` 是 claude 段独有字段），
+    // 不在本文件新增引擎字面量比较（契约 311 棘轮）。
+    const claudeLabels = catalog[cfg.engine]?.modelLabels;
+    const claudeLabelOf = (value: string): string =>
+      modelDisplayLabel(value, { claudeAliases: claudeLabels, lang: locale });
+    return modelOptionsFromWire(
+      models.map((m) => (claudeLabels ? { ...m, label: claudeLabelOf(m.value) } : m)),
+      // 当前值兜底：目录刷新后已选的 modelId 可能不在目录里（隐藏/改名），
+      // 共享 `withCurrent` 补一条可读行，避免选择器回显空值。
+      { current: cfg.modelId, labelFor: claudeLabels ? claudeLabelOf : undefined },
+    );
   };
 
   const effortOptionsFor = (role: RemoteRaceRole): SelectOption[] => {
@@ -896,6 +896,7 @@ export default function RaceFireSheet({
             value={roles[pickerRole].modelId ?? ''}
             options={modelOptionsFor(pickerRole)}
             emptyText={t('raceFireModelEmpty')}
+            listStyle="model"
             onChange={(v) => pickModel(v)}
           />
           <SelectSheet

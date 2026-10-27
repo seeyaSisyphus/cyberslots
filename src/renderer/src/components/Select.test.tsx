@@ -21,6 +21,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { Select } from './Select';
 
+type Item = { value: string; label: string; group?: string; groupLabel?: string; disabled?: boolean };
+
 const roots: Root[] = [];
 
 async function mount(ui: React.ReactElement): Promise<HTMLDivElement> {
@@ -47,6 +49,37 @@ function combobox(host: HTMLElement): HTMLButtonElement {
   if (!btn) throw new Error('未找到触发钮（button[role="combobox"]）');
   return btn;
 }
+
+/** items 模式且搜索框接管焦点时，触发钮降为 `role="button"`（全树恒一个 combobox）。 */
+function itemsTrigger(host: HTMLElement): HTMLButtonElement {
+  const btn = host.querySelector<HTMLButtonElement>('button[aria-haspopup="listbox"]');
+  if (!btn) throw new Error('未找到 items 模式触发钮');
+  return btn;
+}
+
+/** 搜索框（items 模式且 searchable 时唯一 `input[role="combobox"]`）。 */
+function searchInput(): HTMLInputElement {
+  const input = document.body.querySelector<HTMLInputElement>('input[role="combobox"]');
+  if (!input) throw new Error('未找到搜索框（input[role="combobox"]）');
+  return input;
+}
+
+/** 受控 input 的输入事件（React onChange 监听 input）。 */
+async function typeInto(input: HTMLInputElement, value: string): Promise<void> {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+  await act(async () => {
+    setter.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+const ITEMS = (n: number): Item[] =>
+  Array.from({ length: n }, (_, i) => ({
+    value: `m${i}`,
+    label: `Model ${i}`,
+    group: i < 3 ? 'alpha' : i < 6 ? 'beta' : 'gamma',
+    groupLabel: i < 3 ? 'Alpha' : i < 6 ? 'Beta' : 'Gamma',
+  }));
 
 /** 派发一个用户事件并让 React 提交（点击 / 按键共用，统一 bubbles + cancelable）。 */
 async function fire(el: Element, type: 'click' | 'keydown', key?: string): Promise<void> {
@@ -257,5 +290,97 @@ describe('Select 主题化下拉', () => {
       o.getAttribute('data-value'),
     );
     expect(values).toEqual(['inherit', 'k3', 'm3']);
+  });
+});
+
+describe('Select items 模式（共享 ModelList 模型目录）', () => {
+  it('分组渲染：组头按首次出现序 + 组内计数；当前值恰 1 个淡金勾选', async () => {
+    const host = await mount(
+      <Select value="m4" items={ITEMS(6)} onChange={() => {}} searchPlaceholder="搜索模型" emptyText="无匹配" />,
+    );
+    await fire(itemsTrigger(host), 'click');
+    const menu = snapshot(host).menu!;
+    const groups = [...menu.querySelectorAll('[data-model-group]')].map((g) => g.getAttribute('data-model-group'));
+    expect(groups).toEqual(['alpha', 'beta']);
+    expect([...menu.querySelectorAll('[data-group-count]')].map((e) => e.getAttribute('data-group-count'))).toEqual(['3', '3']);
+    expect(menu.textContent).toContain('Alpha');
+    expect(menu.textContent).toContain('Beta');
+    const selected = [...menu.querySelectorAll('[role="option"][aria-selected="true"]')];
+    expect(selected).toHaveLength(1);
+    expect(selected[0]!.getAttribute('data-value')).toBe('m4');
+    expect(selected[0]!.className).toContain('bg-accent-soft');
+    expect(menu.querySelectorAll('svg.lucide-check')).toHaveLength(1);
+  });
+
+  it('搜索阈值：8 条不出搜索框，9 条出搜索框；搜索行在滚动容器之外且不随过滤消失', async () => {
+    const eight = await mount(
+      <Select value="m0" items={ITEMS(8)} onChange={() => {}} searchPlaceholder="搜索模型" emptyText="无匹配" />,
+    );
+    await fire(itemsTrigger(eight), 'click');
+    expect(document.body.querySelector('input[role="combobox"]')).toBeNull();
+    await fire(itemsTrigger(eight), 'click');
+    await settleMenu();
+
+    const host = await mount(
+      <Select value="m0" items={ITEMS(9)} onChange={() => {}} searchPlaceholder="搜索模型" emptyText="无匹配" />,
+    );
+    await fire(itemsTrigger(host), 'click');
+    const input = searchInput();
+    const list = document.body.querySelector<HTMLElement>('[data-model-list]')!;
+    const scroller = list.parentElement!;
+    // 搜索行必须与滚动区分居两个容器：滚动列表时搜索框不会滚出视口。
+    expect(scroller.contains(input)).toBe(false);
+    expect(scroller.className).toContain('overflow-y-auto');
+
+    await typeInto(input, 'beta');
+    const values = [...document.body.querySelectorAll('[data-model-option]')].map((o) =>
+      o.getAttribute('data-value'),
+    );
+    expect(values).toEqual(['m3', 'm4', 'm5']);
+    // 查询把结果压到 3 条，搜索框仍必须在（不能自毁式消失）。
+    expect(document.body.querySelector('input[role="combobox"]')).not.toBeNull();
+
+    await typeInto(input, 'zzz');
+    expect(document.body.querySelector('[data-model-list]')!.textContent).toContain('无匹配');
+  });
+
+  it('键盘 ↓↓Enter 提交值 == aria-activedescendant 指向的高亮行（分组扁平序）', async () => {
+    const onChange = vi.fn();
+    const host = await mount(
+      <Select value="m1" items={ITEMS(9)} onChange={onChange} searchPlaceholder="搜索模型" />,
+    );
+    await fire(itemsTrigger(host), 'click');
+    const input = searchInput();
+    expect(document.activeElement).toBe(input);
+
+    await fire(input, 'keydown', 'ArrowDown'); // m1 → m2
+    await fire(input, 'keydown', 'ArrowDown'); // m2 → m3（跨到 beta 组首项）
+    const activeId = input.getAttribute('aria-activedescendant');
+    expect(activeId).toBeTruthy();
+    const activeRow = document.body.querySelector<HTMLElement>(`#${activeId}`);
+    expect(activeRow?.getAttribute('data-value')).toBe('m3');
+    expect(activeRow?.className).toContain('bg-bg-hover');
+
+    await fire(input, 'keydown', 'Enter');
+    expect(onChange).toHaveBeenCalledWith('m3');
+  });
+
+  it('搜索框内 Esc 只关下拉、不冒泡到 window，并把焦点还给触发钮', async () => {
+    const outer = vi.fn();
+    window.addEventListener('keydown', outer);
+    try {
+      const host = await mount(
+        <Select value="m0" items={ITEMS(9)} onChange={() => {}} searchPlaceholder="搜索模型" />,
+      );
+      await fire(itemsTrigger(host), 'click');
+      const input = searchInput();
+      await fire(input, 'keydown', 'Escape');
+      await settleMenu();
+      expect(snapshot(host).menu).toBeNull();
+      expect(outer).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(itemsTrigger(host));
+    } finally {
+      window.removeEventListener('keydown', outer);
+    }
   });
 });

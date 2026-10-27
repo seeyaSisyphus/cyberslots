@@ -1,42 +1,66 @@
 import { useEffect, useState } from 'react';
 import { Pencil, Plus, RotateCcw, Settings2, X } from 'lucide-react';
 
-import { ENGINE_LABELS, type AppSettings, type EngineId, type SubagentRole } from '@shared/types';
+import { ENGINE_LABELS, type CodexCatalogModel, type EngineId, type OmpCatalog, type OpencodeCatalog, type SubagentRole } from '@shared/types';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { BUILTIN_SUBAGENT_ROLES, builtinAgentSwitchKey, engineBuiltinAgents, mergedSubagentRoles, restoreClaudeSubagentPresets } from '@shared/subagentPresets';
+import { hiddenModelSlugs, modelProviderLabel, withCurrent, type ModelOption } from '@shared/modelCatalog';
 import { useChatStore } from '../store/chatStore';
 import { useEscClose } from '../hooks/useEscClose';
 import { Tip } from './Tip';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { useT, subagentInheritLabel } from '../i18n';
+import { modelDisplayLabel } from './race/modelCatalogs';
 import { Select } from './Select';
 
 /** 子代理角色模型选项 = 可见模型（隐藏项剔除）+ **当前项保留**。
- *  当前项即使被隐藏也放在首位：`Select` 的「选中项不在候选里」会原样显示 value，
- *  但用户在下拉里找不到它、无法改回；与模型选择器「当前模型恒保留」同口径。
- *  纯函数，便于直接钉「过滤 + 保留」两条规则。 */
+ *  当前项即使被隐藏也由共享 `withCurrent` 补回（哨兵 `inherit` 之后）：`Select` 的
+ *  「选中项不在候选里」会原样显示 value，但用户在下拉里找不到它、无法改回；
+ *  与模型选择器「当前模型恒保留」同口径。纯函数，便于直接钉「过滤 + 保留」两条规则。 */
 export function subagentModelOptions(
   base: readonly string[],
-  hidden: ReadonlySet<string>,
+  hidden: readonly string[],
   current: string,
 ): string[] {
-  const visible = base.filter((m) => m === 'inherit' || !hidden.has(m));
-  return current !== 'inherit' && hidden.has(current) ? [current, ...visible] : visible;
+  const blocked = new Set(hidden);
+  const visible = base.filter((m) => !blocked.has(m));
+  return withCurrent(
+    visible.map((value) => ({ value, label: value })),
+    current,
+    (value) => ({ value, label: value }),
+    'inherit',
+  ).map((o) => o.value);
 }
 
-/** 引擎的模型展示黑名单（与设置页模型选择器 / 桌面 Composer 同源）。
- *  子代理角色模型列表**必须**跟随同一规则：用户在「模型展示」里隐藏的模型，
- *  不该在子代理选择器里又冒出来（2026-10-17 用户实测：隐藏规则只作用于会话模型，
- *  子代理侧仍是全量目录）。无该面的引擎返回空集。 */
-function hiddenModelSet(engine: EngineId, settings: AppSettings | null | undefined): Set<string> {
-  const list =
-    engine === 'opencode'
-      ? settings?.opencodeHiddenModels
-      : engine === 'omp'
-        ? settings?.ompHiddenModels
-        : undefined;
-  return new Set(list ?? []);
+interface SubagentLabelCtx {
+  codexCatalog: CodexCatalogModel[] | null | undefined;
+  ocCatalog: OpencodeCatalog | null | undefined;
+  ompCatalog: OmpCatalog | null | undefined;
+  claudeLabels: Record<string, string> | null | undefined;
+  lang: 'zh' | 'en';
+}
+
+/** 子代理模型选择项：短名 + provider 分组（omp/opencode 目录自带 provider）。 */
+function subagentModelItem(engine: EngineId, value: string, ctx: SubagentLabelCtx): ModelOption {
+  const label = modelDisplayLabel(engine, value, {
+    codexCatalog: ctx.codexCatalog ?? undefined,
+    ompCatalog: ctx.ompCatalog,
+    opencodeCatalog: ctx.ocCatalog,
+    claudeLabels: ctx.claudeLabels,
+    lang: ctx.lang,
+  });
+  if (engine === 'opencode') {
+    const entry = ctx.ocCatalog?.models.find((m) => m.slug === value);
+    return entry ? { value, label, group: entry.providerID, groupLabel: entry.providerName } : { value, label };
+  }
+  if (engine === 'omp') {
+    const entry = ctx.ompCatalog?.models.find((m) => m.slug === value);
+    return entry?.provider
+      ? { value, label, group: entry.provider, groupLabel: modelProviderLabel(entry.provider) }
+      : { value, label };
+  }
+  return { value, label };
 }
 
 /** 设置页「子代理角色」管理卡。当前仅 claude 实现逐角色下发。 */
@@ -88,7 +112,7 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
   // 三元链**必须内联在 modelOptions 属性窗口内**：engineParity 的
   // `fallback.settingsSubagents` 探针按「每个引擎名都在锚点 ±12 行」证明没有落到别家
   // 目录；提到独立 const 会让探针看不到引擎名（2026-10-17 实测 5 家全红）。
-  const hidden = hiddenModelSet(engine, settings);
+  const hidden = hiddenModelSlugs(settings, engine);
 
   return (
     <div className="rounded-xl border border-line bg-bg-panel px-4 py-3">
@@ -260,17 +284,26 @@ export function KimiSubagentCard(): JSX.Element {
       <div className="space-y-2.5">
         <label className="flex items-center gap-2">
           <span className="w-28 shrink-0 text-[12px] text-ink-soft">{t('subagentRoleModel')}</span>
-          <Select value={cfg.model} onChange={(v) => patch({ model: v })} className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none">
-            <option value="inherit">{t('subagentFollowMain')}</option>
-            {/* 已存值必须**恒在候选项里**：目录为空/未加载完（引擎目录读失败、配置还没拉回来）
-                时，受控 select 的 value 匹配不到任何 option 会静默回落到第一个 option 显示，
-                于是界面画出「引擎默认」而磁盘上其实存着具体模型 —— 用户读成「点了没反应，
-                还是引擎默认」。移动端 KimiSubagentSection 一直有这条补项，桌面端漏了。 */}
-            {cfg.model !== 'inherit' && !kimiModels.some((m) => m.alias === cfg.model) && (
-              <option value={cfg.model}>{cfg.model}</option>
+          {/* 已存值必须**恒在候选项里**：目录为空/未加载完（引擎目录读失败、配置还没拉回来）
+              时，受控值匹配不到任何行会静默显示成第一项，于是界面画出「引擎默认」而磁盘上
+              其实存着具体模型 —— 用户读成「点了没反应，还是引擎默认」。共享 `withCurrent`
+              负责把幽灵值补在哨兵之后。 */}
+          <Select
+            value={cfg.model}
+            onChange={(v) => patch({ model: v })}
+            items={withCurrent(
+              [
+                { value: 'inherit', label: t('subagentFollowMain') },
+                ...kimiModels.map((m) => ({ value: m.alias, label: m.alias })),
+              ],
+              cfg.model,
+              (value) => ({ value, label: value }),
+              'inherit',
             )}
-            {kimiModels.map((m) => <option key={m.alias} value={m.alias}>{m.alias}</option>)}
-          </Select>
+            searchPlaceholder={t('ocSearchModel')}
+            emptyText={t('ocNoMatch')}
+            className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none"
+          />
         </label>
         <label className="flex items-center gap-2">
           <input type="checkbox" disabled={cfg.model === 'inherit'} checked={cfg.model !== 'inherit' && cfg.force} onChange={(e) => patch({ force: e.target.checked })} />
@@ -402,6 +435,7 @@ function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Elemen
   const ocCatalog = useChatStore((s) => s.opencodeCatalog);
   const codexCatalog = useChatStore((s) => s.codexCatalog);
   const ompCatalog = useChatStore((s) => s.ompCatalog);
+  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const modelOptions =
     engine === 'claude'
       ? ['inherit', ...CLAUDE_SUBAGENT_MODEL_SLUGS, ...(claudeLabels.custom ? ['custom'] : [])]
@@ -410,7 +444,7 @@ function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Elemen
         : engine === 'codex'
           ? ['inherit', ...(codexCatalog ?? []).map((m) => m.slug)]
           : ['inherit', ...(ompCatalog?.models ?? []).map((m) => m.slug)];
-  const hidden = hiddenModelSet(engine, settings);
+  const hidden = hiddenModelSlugs(settings, engine);
   /** 选项 = 可见模型；**当前角色的模型即使被隐藏也保留**（否则 native select 会
    *  退到第一项 = 静默改模型；与模型选择器「当前模型恒保留」同口径）。 */
   const optionsFor = (current: string): string[] => subagentModelOptions(modelOptions, hidden, current);
@@ -459,10 +493,15 @@ function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Elemen
             <Select
               value={r.model}
               onChange={(v) => setModel(r.slug, v)}
+              items={optionsFor(r.model).map((m) =>
+                m === 'inherit'
+                  ? { value: m, label: subagentInheritLabel(t, engine, r.slug) }
+                  : subagentModelItem(engine, m, { codexCatalog, ocCatalog, ompCatalog, claudeLabels, lang }),
+              )}
+              searchPlaceholder={t('ocSearchModel')}
+              emptyText={t('ocNoMatch')}
               className="shrink-0 rounded-lg border border-line bg-bg-input px-2 py-1 text-ui outline-none"
-            >
-              {optionsFor(r.model).map((m) => <option key={m} value={m}>{m === 'inherit' ? subagentInheritLabel(t, engine, r.slug) : m}</option>)}
-            </Select>
+            />
           </div>
         ))}
       </div>
@@ -492,6 +531,11 @@ function SubagentRoleEditor({ role, isNew, roles, engine, modelOptions, onClose,
   onSave: (role: SubagentRole) => void;
 }): JSX.Element {
   const t = useT();
+  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
+  const claudeLabels = useChatStore((s) => s.claudeModelLabels) ?? {};
+  const ocCatalog = useChatStore((s) => s.opencodeCatalog);
+  const codexCatalog = useChatStore((s) => s.codexCatalog);
+  const ompCatalog = useChatStore((s) => s.ompCatalog);
   const [draft, setDraft] = useState<SubagentRole>(role);
   const [error, setError] = useState('');
   const { mounted, stage } = useOverlayTransition(true, MOTION_MODAL);
@@ -514,7 +558,7 @@ function SubagentRoleEditor({ role, isNew, roles, engine, modelOptions, onClose,
   const models = modelOptions;
   if (!mounted) return <></>;
   return (
-    <div data-airspace-safe="settings-view-overlay" className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+    <div data-airspace-safe="settings-view-overlay" className={`fixed inset-0 z-40 flex items-center justify-center modal-backdrop ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
       <div className={`max-h-[86vh] w-[520px] overflow-y-auto rounded-modal bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
         <div className="mb-3 flex items-center justify-between">
           <span className="text-[14px] font-semibold">{isNew ? t('subagentRoleAdd') : t('subagentRoleEdit')}</span>
@@ -548,9 +592,18 @@ function SubagentRoleEditor({ role, isNew, roles, engine, modelOptions, onClose,
           </label>
           <label className="block">
             <span className="mb-1 block text-[11px] text-ink-soft">{t('subagentRoleModel')}</span>
-            <Select value={draft.model} onChange={(v) => set({ model: v })} className="w-full rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none">
-              {models.map((m) => <option key={m} value={m}>{m === 'inherit' ? subagentInheritLabel(t, engine, draft.slug) : m}</option>)}
-            </Select>
+            <Select
+              value={draft.model}
+              onChange={(v) => set({ model: v })}
+              items={models.map((m) =>
+                m === 'inherit'
+                  ? { value: m, label: subagentInheritLabel(t, engine, draft.slug) }
+                  : subagentModelItem(engine, m, { codexCatalog, ocCatalog, ompCatalog, claudeLabels, lang }),
+              )}
+              searchPlaceholder={t('ocSearchModel')}
+              emptyText={t('ocNoMatch')}
+              className="w-full rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none"
+            />
           </label>
           {error && <p className="text-[11px] text-err">{error}</p>}
         </div>

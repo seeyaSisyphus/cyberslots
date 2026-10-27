@@ -189,3 +189,50 @@ describe('RemoteService models.providers 投影（kimi 别名 id 的权威分组
     expect(svc.buildRuntimeView(ompMeta).models.providers).toBeUndefined();
   });
 });
+
+describe('RemoteService models.providerNames 投影（组头友好名）', () => {
+  /** opencode 会话：`providerName`（`Google AI Studio`）与 `providerID`（`google`）
+   *  不同名 —— 只靠 slug 前缀会让同一台手机的设置页与对话抽屉出现两种组头。 */
+  const OC_META = {
+    id: 's5',
+    engine: 'opencode',
+    modelId: 'google/claude-sonnet-4',
+    permissionMode: 'default',
+    planMode: false,
+    archived: false,
+    sidechat: false,
+  } as unknown as SessionMeta;
+
+  it('★ 按 provider 键只投影可见 provider 的友好名', () => {
+    const svc = makeService(OC_META);
+    svc.setModelFallback('opencode', ['google/claude-sonnet-4', 'openai/gpt-5']);
+    svc.setModelProviderNames('opencode', {
+      google: 'Google AI Studio',
+      openai: 'OpenAI',
+      // 不在 available 里 → 不下发（控帧体积）
+      unused: 'Unused Studio',
+    });
+    const view = svc.buildRuntimeView(OC_META);
+    expect(view.models.providerNames).toEqual({ google: 'Google AI Studio', openai: 'OpenAI' });
+    // 下发真值不受组头影响
+    expect(view.models.current).toBe('google/claude-sonnet-4');
+  });
+
+  it('未水合 → 省略字段；空表清旧表（客户端回落静态 provider 表 / 原值）', () => {
+    const svc = makeService(OC_META);
+    expect(svc.buildRuntimeView(OC_META).models.providerNames).toBeUndefined();
+    svc.setModelFallback('opencode', ['google/claude-sonnet-4']);
+    svc.setModelProviderNames('opencode', { google: 'Google AI Studio' });
+    expect(svc.buildRuntimeView(OC_META).models.providerNames).toEqual({ google: 'Google AI Studio' });
+    svc.setModelProviderNames('opencode', {});
+    expect(svc.buildRuntimeView(OC_META).models.providerNames).toBeUndefined();
+  });
+
+  it('友好名表只对所属引擎生效（opencode 的表不泄漏给 omp 会话）', () => {
+    const svc = makeService(OC_META);
+    svc.setModelProviderNames('opencode', { google: 'Google AI Studio' });
+    const ompMeta = { ...OC_META, id: 's6', engine: 'omp', modelId: 'google/glm-5.3' } as unknown as SessionMeta;
+    svc.setModelFallback('omp', ['google/glm-5.3']);
+    expect(svc.buildRuntimeView(ompMeta).models.providerNames).toBeUndefined();
+  });
+});

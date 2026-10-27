@@ -1,15 +1,14 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 
 import type { PermissionMode, SessionRuntimeView, SubagentApplyStatus } from '../rpc/protocol';
 import { client, loadRuntime, useRemoteStore } from '../store/remoteStore';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
-import { useKeyboardInset } from '../hooks/useKeyboardInset';
 import { translate, useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
 import { SubagentApplyStatusLine } from './SubagentApplyStatusLine';
-import { ModelList, modelSlugProvider } from './ModelList';
+import { ModelList } from './ModelList';
 import { MobileSelect } from './SelectSheet';
 import { Sheet } from './Sheet';
 import { ConfirmDialog } from './ConfirmDialog';
@@ -17,7 +16,15 @@ import { TowerGlyph } from './TowerPill';
 import { Cpu, ChevronLeft, ChevronRight, Search, X } from 'lucide-react';
 
 import { effortLabel, fmtTokens } from '@shared/format';
-import { claudeModelLabel } from '@shared/claudeModelLabels';
+import {
+  filterModelOptions,
+  modelDisplayLabel,
+  modelProviderLabel,
+  modelProviderOf,
+  shouldShowModelSearch,
+  withCurrent,
+  type ModelOption,
+} from '@shared/modelCatalog';
 import { builtinRoleInheritAlias } from '@shared/subagentPresets';
 import { isValidSubagentModel } from '@shared/subagentCapabilities';
 import { hasSubagentApplyNotice, normalizeSubagentApplyStatus } from '@shared/subagentApply';
@@ -142,221 +149,6 @@ export function ContextRing({
         </>
       )}
     </div>
-  );
-}
-
-/** 模型显示名 —— 同桌面 modelDisplayLabel 的精简版。
- *  `labels` = 服务端 `runtime.models.labels`（引擎目录 displayName；claude 为别名
- *  映射）。目录型引擎（omp/opencode/dsh/codex）的展示名只在引擎目录里、手机端不
- *  持有目录 —— 不消费这份投影就只能显示原始 slug，用户在目录里改的名字两端不一致。
- *  `opts.short`（输入框触发胶囊等宽度敏感位）：claude 网关映射只显示自定义名，省略「（别名）」。 */
-export function modelDisplayLabel(
-  engine: string | undefined,
-  id: string,
-  labels?: Record<string, string>,
-  lang: 'zh' | 'en' = 'zh',
-  opts?: { short?: boolean },
-): string {
-  if (!id) return '';
-  // claude 优先：它的 label 要拼「（别名）」后缀，不能直接原样返回。
-  if (engine === 'claude') return claudeModelLabel(id, labels?.[id], lang, opts);
-  const named = labels?.[id];
-  if (named) return named;
-  if (engine === 'kimi' || engine === 'codex') return id;
-  const slash = id.indexOf('/');
-  if (slash > 0 && slash < id.length - 1) return id.slice(slash + 1);
-  return id;
-}
-
-interface ModelGroup {
-  provider: string;
-  models: string[];
-}
-
-function groupModels(available: string[], providers?: Record<string, string>): ModelGroup[] {
-  const out = new Map<string, string[]>();
-  for (const m of available) {
-    const provider = modelSlugProvider(m, providers);
-    const list = out.get(provider) ?? [];
-    list.push(m);
-    out.set(provider, list);
-  }
-  return [...out.entries()].map(([provider, models]) => ({ provider, models }));
-}
-
-/** ModelPicker — 模型选择 */
-export function ModelPicker({
-  sessionId,
-  runtime,
-  onToast,
-  compact = false,
-}: {
-  sessionId: string;
-  runtime: SessionRuntimeView | undefined;
-  /** 结果提示：生效说明较长，允许调用方指定停留时长（与子代理生效提示同口径）。 */
-  onToast: (s: string, opts?: { duration?: number }) => void;
-  compact?: boolean;
-}): JSX.Element | null {
-  const t = useT();
-  const [open, setOpen] = useState(false);
-  const btnRef = useRef<HTMLButtonElement>(null);
-  // 乐观更新写 store（hook 必须在 early return 之前 —— React #310 契约）。
-  const setRuntime = useRemoteStore((s) => s.setRuntime);
-  /** 本会话引擎 + 是否真正在执行/等审批：执行中切模型给「生效说明」（与桌面
-   *  SettingEffectToast 的 effectBusy 同口径 —— starting / 投递在途不算，那时
-   *  切换天然对即将起跑的回合生效）。订阅必须早于下方 early return（#310）。 */
-  const sessionEngine = useRemoteStore((s) => s.sessions.find((m) => m.id === sessionId)?.engine);
-  const sessionBusy = useRemoteStore((s) => {
-    const st = s.sessions.find((m) => m.id === sessionId)?.status;
-    return st === 'running' || st === 'awaiting';
-  });
-  if (!runtime) return null;
-  const current = runtime.models?.current ?? '';
-  const clean = runtime.models?.available?.filter(Boolean) ?? [];
-  const available = clean.includes(current) || !current ? clean : [current, ...clean];
-  const label = (id: string): string => (id ? modelDisplayLabel(undefined, id) : t('langAuto'));
-  const buttonClass = compact
-    ? 'h-full min-w-0 max-w-[44vw] shrink rounded-md px-1.5 py-0.5'
-    : 'min-w-0 max-w-[48vw] shrink rounded-md px-1.5 py-1';
-  return (
-    <>
-      <button
-        ref={btnRef}
-        onClick={() => setOpen(true)}
-        aria-label={`${t('model')}: ${label(current)}`}
-        className={`flex items-center gap-1 self-center text-[11.5px] font-medium text-ink-soft transition hover:text-ink active:scale-95 active:bg-bg-hover ${buttonClass}`}
-      >
-        <span className="truncate font-medium" title={label(current)}>{label(current)}</span>
-        {!compact && (
-          <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="shrink-0 text-ink-faint">
-            <path d="m6 9 6 6 6-6" />
-          </svg>
-        )}
-      </button>
-      <ModelSheet
-        open={open}
-        current={current}
-        groups={groupModels(available, runtime.models?.providers)}
-        anchorRef={btnRef}
-        onPick={(id) => {
-          setOpen(false);
-          // 乐观更新选择器文字（桌面 chatStore.setModel 同款 rationale）：RPC
-          // 链路含目录水合，慢时体感「点了没反应」。失败不本地硬回滚 —— 改走
-          // loadRuntime 对账（服务端仍是旧模型），避免快速连点 A→B 时 A 的
-          // 失败回滚掉 B 的成功。
-          const prev = useRemoteStore.getState().runtimeBySession[sessionId];
-          if (prev?.models) setRuntime(sessionId, { ...prev, models: { ...prev.models, current: id } });
-          void client
-            .call('session.setModel', { sessionId, modelId: id }, 60_000)
-            // 执行中（本会话在跑/等审批）→ 显示与桌面 SettingEffectToast 同款的
-            // 「生效说明」，而不是中性的「操作成功」；空闲时保留既有中性反馈
-            // （与桌面口径一致：桌面只在忙碌时弹生效说明）。
-            .then(() => onToast(
-              sessionBusy ? t(modelSwitchIsHot(sessionEngine) ? 'settingEffectModelHot' : 'settingEffectModelNextTurn') : t('success'),
-              sessionBusy ? { duration: 4500 } : undefined,
-            ))
-            .catch(() => {
-              onToast(t('failed'));
-              void loadRuntime(sessionId).then((v) => setRuntime(sessionId, v)).catch(() => undefined);
-            });
-        }}
-        onClose={() => setOpen(false)}
-      />
-    </>
-  );
-}
-
-function ModelSheet({ open, current, groups, anchorRef, onPick, onClose }: { open: boolean; current: string; groups: ModelGroup[]; anchorRef: RefObject<HTMLButtonElement>; onPick: (id: string) => void; onClose: () => void }): JSX.Element | null {
-  const t = useT();
-  const [query, setQuery] = useState('');
-  useEffect(() => {
-    if (!open) setQuery('');
-  }, [open]);
-  const { mounted, leaving } = useEnterLeave(open, 160);
-  useBackIntercept(open, onClose, { modal: 'model-sheet' });
-  const kbInset = useKeyboardInset();
-  const q = query.trim().toLowerCase();
-  const filtered = useMemo(
-    () =>
-      groups
-        .map((g) => ({ ...g, models: q ? g.models.filter((m) => m.toLowerCase().includes(q) || modelDisplayLabel(undefined, m).toLowerCase().includes(q)) : g.models }))
-        .filter((g) => g.models.length > 0),
-    [groups, q],
-  );
-  const totalModels = useMemo(() => groups.reduce((acc, g) => acc + g.models.length, 0), [groups]);
-  if (!mounted) return null;
-  const popupStyle = (): CSSProperties => {
-    const r = anchorRef.current?.getBoundingClientRect();
-    if (!r) return {};
-    const width = Math.min(448, window.innerWidth - 16);
-    return {
-      position: 'fixed',
-      bottom: window.innerHeight - r.top + 4 + kbInset,
-      left: Math.max(8, (window.innerWidth - width) / 2),
-      width,
-      maxHeight: Math.max(200, Math.min(420, r.top - kbInset - 16)),
-      zIndex: 40,
-    };
-  };
-  return (
-    <>
-      <div
-        className={`fixed inset-0 z-30 ${leaving ? 'overlay-out' : 'overlay-in'}`}
-        style={leaving ? { pointerEvents: 'none' } : undefined}
-        onClick={onClose}
-      />
-      <div
-        style={{ ...popupStyle(), pointerEvents: leaving ? 'none' : undefined }}
-        className={`z-40 flex flex-col overflow-hidden rounded-sheet border border-line/60 bg-bg shadow-2xl ${leaving ? 'pop-out' : 'pop-in'}`}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex items-center gap-2 px-4 pb-2 pt-3">
-          <div className="flex-1 text-[13px] font-medium text-ink">{t('model')}</div>
-          <button onClick={onClose} className="rounded-full px-2.5 py-1 text-[12px] text-ink-faint hover:bg-bg-hover">
-            {t('close')}
-          </button>
-        </div>
-        {totalModels > 8 && (
-          <div className="px-4 pb-2">
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={t('modelSearchPlaceholder')}
-              className="w-full rounded-xl border border-line/70 bg-bg-input px-3 py-1.5 text-[12.5px] text-ink outline-none shadow-sm"
-            />
-          </div>
-        )}
-        <div className="min-h-0 flex-1 overflow-y-auto pb-3">
-          {filtered.length === 0 ? (
-            <div className="px-4 py-6 text-center text-[12px] text-ink-faint">
-              {t('noSessionsFound')}
-            </div>
-          ) : (
-            filtered.map((g) => (
-              <div key={g.provider}>
-                <div className="px-4 pb-0.5 pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
-                  {g.provider || t('langAuto')}
-                </div>
-                {g.models.map((m) => (
-                  <button
-                    key={m}
-                    onClick={() => {
-                      haptics.impact('light');
-                      onPick(m);
-                    }}
-                    className="flex w-full items-center gap-2 px-4 py-2 text-left text-[13px] transition hover:bg-bg-hover"
-                    style={{ background: m === current ? 'var(--accent-soft)' : 'transparent', color: m === current ? 'var(--accent)' : 'var(--ink)' }}
-                  >
-                    <span className="min-w-0 flex-1 truncate">{modelDisplayLabel(undefined, m)}</span>
-                    {m === current && <span className="shrink-0 text-[10px] font-medium">✓</span>}
-                  </button>
-                ))}
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-    </>
   );
 }
 
@@ -621,13 +413,23 @@ export function ModelEffortPicker({
   const currentModel = runtime.models?.current ?? '';
   const cleanModels = runtime.models?.available?.filter(Boolean) ?? [];
   const availableModels = cleanModels.includes(currentModel) || !currentModel ? cleanModels : [currentModel, ...cleanModels];
-  const labelModel = (id: string): string =>
-    modelDisplayLabel(engine, id, runtime.models?.labels, useI18nStore.getState().locale);
+  /** 展示名解析的注入式数据源（`@shared/modelCatalog` 引擎无关，枚举留在端内）：
+   *  - `labels` = 服务端 `runtime.models.labels`（目录 displayName / claude 别名映射）；
+   *  - claude 的展示名**唯一来源**是这份投影（契约 260/171），故同时作为
+   *    `claudeAliases` 传入 —— 缺投影时传空表，保证回落内置友好别名（`Claude Sonnet`）
+   *    而不是裸别名；kimi / codex 的 id 本身是真实模型键，不去 `provider/` 前缀。 */
+  const labelSources = {
+    labels: runtime.models?.labels,
+    claudeAliases: engine === 'claude' ? (runtime.models?.labels ?? {}) : undefined,
+    stripPrefix: engine !== 'kimi' && engine !== 'codex',
+    lang: useI18nStore.getState().locale,
+  };
+  const labelModel = (id: string): string => modelDisplayLabel(id, labelSources);
   const modelName = currentModel ? labelModel(currentModel) : t('langAuto');
   // 触发胶囊（输入框底栏，宽度敏感）：claude 网关映射只显示自定义名，省略「（别名）」；
   // 抽屉内主模型行/列表行保持完整形态。
   const modelNameShort = currentModel
-    ? modelDisplayLabel(engine, currentModel, runtime.models?.labels, useI18nStore.getState().locale, { short: true })
+    ? modelDisplayLabel(currentModel, labelSources, { short: true })
     : t('langAuto');
 
   const effortAvailable = runtime.thinking?.available.filter(Boolean) ?? [];
@@ -668,32 +470,37 @@ export function ModelEffortPicker({
     return alias ? t('subagentInheritUsesRole', { role: alias }) : t('subagentFollowMain');
   };
 
-  /** 角色选择器选项：可见模型（服务端已按展示黑名单过滤 runtime.available）；
-   *  **当前角色模型即使被隐藏也保留** —— 否则选择器显示空值、用户也无法改回原模型。 */
-  const subagentOptionsFor = (role: { slug: string; model?: string }): { value: string; label: string; group?: string }[] => {
-    const providers = runtime.models?.providers;
-    const base = [
-      { value: 'inherit', label: inheritLabel(role.slug) },
-      ...subagentModels.map((m) => ({ value: m, label: labelModel(m), group: modelSlugProvider(m, providers) })),
-    ];
-    const current = role.model ?? 'inherit';
-    if (current === 'inherit' || base.some((o) => o.value === current)) return base;
-    return [{ value: current, label: labelModel(current), group: modelSlugProvider(current, providers) }, ...base];
+  /** 单个模型 → 选择器条目（短名 + provider 组头）。分组键走共享派生：引擎权威表
+   *  （`runtime.models.providers`）优先、缺表回落 slug 首个 `/` 之前；组头文案走
+   *  `runtime.models.providerNames`（opencode 的 `Google AI Studio` 等友好名）。 */
+  const modelOptionOf = (value: string): ModelOption => {
+    const group = modelProviderOf(value, runtime.models?.providers);
+    return {
+      value,
+      label: labelModel(value),
+      ...(group
+        ? { group, groupLabel: modelProviderLabel(group, runtime.models?.providerNames) }
+        : {}),
+    };
   };
 
-  const groups = groupModels(availableModels, runtime.models?.providers);
-  const q = query.trim().toLowerCase();
+  /** 角色选择器选项：可见模型（服务端已按展示黑名单过滤 runtime.available）；
+   *  **当前角色模型即使被隐藏也保留** —— 否则选择器显示空值、用户也无法改回原模型。
+   *  哨兵 `inherit` 恒在首位（`withCurrent` 的位置规则）。 */
+  const subagentOptionsFor = (role: { slug: string; model?: string }): ModelOption[] => [
+    ...withCurrent(
+      [{ value: 'inherit', label: inheritLabel(role.slug) }, ...subagentModels.map(modelOptionOf)],
+      role.model ?? 'inherit',
+      modelOptionOf,
+      'inherit',
+    ),
+  ];
 
-  const filteredGroups = q
-    ? groups
-        .map((g) => ({
-          ...g,
-          models: g.models.filter(
-            (m) => m.toLowerCase().includes(q) || labelModel(m).toLowerCase().includes(q)
-          ),
-        }))
-        .filter((g) => g.models.length > 0)
-    : groups;
+  /** 模型列表条目：目录 + 当前值兜底（目录刷新后当前模型可能已不在目录里）。
+   *  搜索框可见性按**查询前**基数判定（过滤后变少不能把搜索框自己弄没）。 */
+  const modelOptions = withCurrent(cleanModels.map(modelOptionOf), currentModel, modelOptionOf);
+  const filteredModels = filterModelOptions(modelOptions, query);
+  const showModelSearch = shouldShowModelSearch(modelOptions.length);
 
   const handleSelectEffort = (i: number): void => {
     const value = effortAvailable[Math.max(0, Math.min(effortAvailable.length - 1, i))]!;
@@ -830,6 +637,7 @@ export function ModelEffortPicker({
             <div className="space-y-4 px-1 py-1">
               {/* 1. 主脑模型行（水平居中，大字纯净，整行点击切模型） */}
               <div
+                data-model-dashboard-row=""
                 onClick={() => {
                   haptics.impact('light');
                   setView('models');
@@ -924,10 +732,10 @@ export function ModelEffortPicker({
                   className="flex items-center gap-1 text-[12px] font-medium text-accent active:opacity-75"
                 >
                   <ChevronLeft size={16} />
-                  <span>返回</span>
+                  <span>{t('back')}</span>
                 </button>
-                {/* 仅当设置后最终可见模型数 > 8 时展示搜索框 */}
-                {availableModels.length > 8 ? (
+                {/* 搜索框可见性按**查询前**候选数（过滤后变少不能把搜索框自己弄没） */}
+                {showModelSearch ? (
                   <div className="relative flex-1">
                     <input
                       type="text"
@@ -962,9 +770,7 @@ export function ModelEffortPicker({
 
               {/* 模型列表（渲染件与设置页子代理选择器共用 `ModelList`，分组/选中态单源） */}
               <ModelList
-                items={filteredGroups.flatMap((g) =>
-                  g.models.map((m) => ({ value: m, label: labelModel(m), group: g.provider })),
-                )}
+                items={filteredModels}
                 current={currentModel}
                 onPick={handlePickModel}
               />

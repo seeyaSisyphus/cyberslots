@@ -190,6 +190,78 @@ describe('CronSheet 引擎目录四态', () => {
     expect(document.body.textContent).toContain('Auto');
   });
 
+  it('模型选择器：provider 组头 + 短名 + 当前值恰一行勾选（与对话内模型列表同源）', async () => {
+    catalogResponse = async () => ({
+      'omp': {
+        models: [
+          { value: 'workbuddy/global:deepseek-v4.1-flash', label: 'wb / DeepSeek V4.1 Flash', efforts: ['max'], provider: 'wb', providerLabel: 'WorkBuddy' },
+          { value: 'workbuddy/glm-5.3', label: 'wb / GLM 5.3', efforts: ['low'], provider: 'wb', providerLabel: 'WorkBuddy' },
+          { value: 'google-antigravity/claude-opus-4-6', label: 'google-antigravity / Claude Opus 4.6', efforts: ['low'], provider: 'google-antigravity', providerLabel: 'Antigravity' },
+        ],
+        defaultEfforts: ['off', 'auto'],
+      },
+    });
+    const host = await mount(headlessTask());
+    const modelLabel = [...host.querySelectorAll('div')].find((d) => d.textContent?.trim() === '模型');
+    const modelBtn = modelLabel?.parentElement?.querySelector('button') as HTMLButtonElement;
+    expect(modelBtn).toBeDefined();
+    // 触发器显示短名（组头才表达 provider，行内不再重复）
+    expect(modelBtn.textContent).toContain('DeepSeek V4.1 Flash');
+    expect(modelBtn.textContent).not.toContain('wb / ');
+
+    await openSelect(modelBtn);
+    const list = document.body.querySelector('[data-model-list]');
+    expect(list, '模型选择器必须走共享 ModelList（契约 455）').toBeTruthy();
+    // 首个分组容器 = 无 provider 的「跟随默认」哨兵（无组头）；其余按 wire provider 分组。
+    const groups = Array.from(list!.querySelectorAll('[data-model-group]'));
+    expect(groups.map((g) => g.getAttribute('data-provider'))).toEqual(['', 'wb', 'google-antigravity']);
+    expect(groups[1]!.textContent).toContain('WorkBuddy');
+    expect(groups[2]!.textContent).toContain('Antigravity');
+    // 当前值（任务已存档 modelId）恰一行且打勾（契约 102）
+    const currentRows = Array.from(list!.querySelectorAll('[data-model-option][data-current]'));
+    expect(currentRows).toHaveLength(1);
+    expect(currentRows[0]!.getAttribute('data-value')).toBe('workbuddy/global:deepseek-v4.1-flash');
+    expect(list!.querySelectorAll('svg.lucide-check')).toHaveLength(1);
+  });
+
+  it('claude：目录行按网关映射显示（旧实现两参调用丢掉映射名）', async () => {
+    // 事故形态（2026-10-27）：旧实现 `modelDisplayLabel(engine, id)` 只传两个参数 →
+    // 网关映射名丢失，选择器只显示槽位友好名（Claude Sonnet），用户选完仍不知实际跑哪个模型。
+    catalogResponse = async () => ({
+      claude: {
+        models: [
+          { value: 'sonnet', label: 'Claude Sonnet', efforts: ['low'] },
+          { value: 'opus', label: 'Claude Opus', efforts: ['low'] },
+        ],
+        modelLabels: { sonnet: 'k3-256k', haiku: 'haiku-x' },
+        defaultEfforts: [],
+      },
+    });
+    const host = await mount(headlessTask({ engine: 'claude', modelId: 'sonnet', effort: '' }));
+    const modelBtn = [...host.querySelectorAll('div')]
+      .find((d) => d.textContent?.trim() === '模型')
+      ?.parentElement?.querySelector('button') as HTMLButtonElement;
+    expect(modelBtn.textContent).toContain('k3-256k（Sonnet）');
+  });
+
+  it('claude：已存档槽位不在目录里时，当前值兜底行同样走网关映射', async () => {
+    catalogResponse = async () => ({
+      claude: {
+        models: [
+          { value: 'sonnet', label: 'Claude Sonnet', efforts: ['low'] },
+          { value: 'opus', label: 'Claude Opus', efforts: ['low'] },
+        ],
+        modelLabels: { sonnet: 'k3-256k', haiku: 'haiku-x' },
+        defaultEfforts: [],
+      },
+    });
+    const host = await mount(headlessTask({ engine: 'claude', modelId: 'haiku', effort: '' }));
+    const modelBtn = [...host.querySelectorAll('div')]
+      .find((d) => d.textContent?.trim() === '模型')
+      ?.parentElement?.querySelector('button') as HTMLButtonElement;
+    expect(modelBtn.textContent).toContain('haiku-x（Haiku）');
+  });
+
   it('兜底：段就绪但所选模型不在目录里 → 回落 defaultEfforts，且保留已存档', async () => {
     catalogResponse = async () => ({
       // 段在（models 非空），但**不含**任务存的 modelId —— 正是「模型被改名/隐藏」后的形态。

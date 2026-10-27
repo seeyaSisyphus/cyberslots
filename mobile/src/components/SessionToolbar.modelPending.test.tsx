@@ -62,9 +62,7 @@ function openModelsView(): void {
   act(() => {
     trigger().dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
-  const mainRow = Array.from(document.querySelectorAll('div')).find(
-    (d) => d.className?.includes?.('cursor-pointer') && d.textContent?.includes('deepseek-v4.1-flash'),
-  );
+  const mainRow = document.querySelector('[data-model-dashboard-row]');
   expect(mainRow, '未找到仪表盘主模型行').toBeTruthy();
   act(() => {
     mainRow!.dispatchEvent(new MouseEvent('click', { bubbles: true }));

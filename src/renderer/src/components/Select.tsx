@@ -27,6 +27,7 @@ import {
   Fragment,
   isValidElement,
   useCallback,
+  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -36,23 +37,42 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, ChevronDown } from 'lucide-react';
+import { Check, ChevronDown, Search } from 'lucide-react';
 
+import type { ModelOption } from '@shared/modelCatalog';
+import {
+  filterModelOptions,
+  flattenModelGroups,
+  groupModelOptions,
+  shouldShowModelSearch,
+} from '@shared/modelCatalog';
 import { useDismissOnAncestorScroll } from '../hooks/useDismissOnAncestorScroll';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
+import { ModelList } from './ModelList';
 
-export interface SelectProps {
+interface SelectBase {
   value: string;
   /** 选中项回调。禁用态（纯展示）可不传。 */
   onChange?: (value: string) => void;
-  /** <option> 子节点（与原生一致；条件项 / 片段 / 禁用项都支持）。 */
-  children: ReactNode;
   /** 触发钮样式（与原生 select 的 className 同义：布局与外观都挂这里）。 */
   className?: string;
   disabled?: boolean;
   'aria-label'?: string;
   id?: string;
+  /** items 模式：搜索框显隐。缺省 = `shouldShowModelSearch(items.length)`。 */
+  searchable?: boolean;
+  /** items 模式：搜索占位符（调用方注入，桌面用 `t('ocSearchModel')`）。 */
+  searchPlaceholder?: string;
+  /** items 模式：空结果文案（调用方注入，桌面用 `t('ocNoMatch')`）。 */
+  emptyText?: string;
 }
+
+/** 两种互斥模式：`children`（<option> 子节点，既有全部调用）或 `items`
+ *  （共享 `ModelList` 渲染的模型目录）。联合类型保证二选一，避免「两种都传」时
+ *  出现第二套行渲染语义。 */
+export type SelectProps =
+  | (SelectBase & { children: ReactNode; items?: never })
+  | (SelectBase & { items: readonly ModelOption[]; children?: never });
 
 interface OptionItem {
   value: string;
@@ -95,34 +115,72 @@ function collectOptions(node: ReactNode, out: OptionItem[]): void {
   }
 }
 
-export function Select({
-  value,
-  onChange,
-  children,
-  className = '',
-  disabled,
-  'aria-label': ariaLabel,
-  id,
-}: SelectProps): JSX.Element {
+export function Select(props: SelectProps): JSX.Element {
+  const {
+    value,
+    onChange,
+    className = '',
+    disabled,
+    'aria-label': ariaLabel,
+    id,
+    searchable,
+    searchPlaceholder,
+    emptyText,
+  } = props;
+  const items = props.items;
+  const children = props.children;
   const options: OptionItem[] = [];
-  collectOptions(children, options);
+  if (!items) collectOptions(children, options);
 
   const [open, setOpen] = useState(false);
   const { menuOpen, leaving } = useMenuAnimation(open);
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const [box, setBox] = useState<CSSProperties | null>(null);
   const [active, setActive] = useState(0);
+  const [query, setQuery] = useState('');
   const listId = `sel-${useId().replace(/[^a-zA-Z0-9]/g, '')}`;
+
+  // items 模式：共享派生（分组 / 拍平 / 过滤 / 阈值）全部来自 `@shared/modelCatalog`；
+  // 键盘下标必须用分组后的渲染序（`flattenModelGroups`），不能用原数组下标。
+  const itemsMode = !!items;
+  const searchMode = itemsMode && (searchable ?? shouldShowModelSearch(items.length));
+  const filtered = items ? filterModelOptions(items, query) : [];
+  const flat = items ? flattenModelGroups(groupModelOptions(filtered)) : [];
+  const listOptions: readonly (ModelOption | OptionItem)[] = items ? flat : options;
 
   // 选中项不在候选里时原样显示 value，绝不静默回落到第一项：原生 select 的该行为
   // 会画出「引擎默认」而磁盘上存着具体模型，用户读成「点了没反应」。
-  const current = options.find((o) => o.value === value);
-  const enabledIndexes = options.map((o, i) => (o.disabled ? -1 : i)).filter((i) => i >= 0);
+  const current = items
+    ? items.find((o) => o.value === value)
+    : options.find((o) => o.value === value);
+  const enabledIndexes = listOptions.map((o, i) => (o.disabled ? -1 : i)).filter((i) => i >= 0);
+  const activeItem = listOptions[active];
+  const activeDescendant = items
+    ? activeItem
+      ? `${listId}-${active}`
+      : undefined
+    : `${listId}-${active}`;
+
+  // 关闭后清空搜索词：下次打开从完整目录开始（不在离场动画期间清，避免可见跳动）。
+  useEffect(() => {
+    if (!menuOpen) setQuery('');
+  }, [menuOpen]);
+
+  // 过滤结果变化时把高亮重置到首个可用项（防指向陈旧下标）。
+  // 只依赖 query：`enabledIndexes` 每渲染都是新数组，放进依赖会在每次 ↑/↓ 后
+  // 立刻把高亮重置回第一项。
+  useEffect(() => {
+    if (!menuOpen || !items) return;
+    setActive(enabledIndexes[0] ?? 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query]);
 
   // 定位：以触发钮 rect 为锚，宽度取「触发钮宽」与「弹层自然宽」的较大者并夹到视口
   // 内；下方放不下且上方更宽裕时向上翻转。首帧在 layout effect 里量完即定稿
-  // （绘制前完成），不产生可见跳动。
+  // （绘制前完成），不产生可见跳动。items 模式按 102 的 320px 宽下限收敛。
   useLayoutEffect(() => {
     if (!menuOpen) {
       setBox(null);
@@ -136,7 +194,9 @@ export function Select({
       const M = 8;
       const GAP = 4;
       const el = popRef.current;
-      const w = Math.max(r.width, Math.min(el?.offsetWidth ?? r.width, Math.min(480, vw - M * 2)));
+      const w = itemsMode
+        ? Math.max(r.width, Math.min(320, vw - M * 2))
+        : Math.max(r.width, Math.min(el?.offsetWidth ?? r.width, Math.min(480, vw - M * 2)));
       const below = vh - r.bottom - GAP - M;
       const above = r.top - GAP - M;
       const up = (el?.offsetHeight ?? 0) > below && above > below;
@@ -151,14 +211,32 @@ export function Select({
     place();
     window.addEventListener('resize', place);
     return () => window.removeEventListener('resize', place);
-  }, [menuOpen]);
+  }, [menuOpen, itemsMode]);
 
-  // 键盘高亮项滚进可视区。**只滚弹层自身**（改 scrollTop），不用 scrollIntoView：
+  // 搜索框在打开后接管焦点（唯一 combobox 在输入框上；触发钮降为 button）。
+  // 依赖 `open` 而非 `menuOpen`：关闭时 menuOpen 会在「离场动画」中间帧短暂变 false
+  // 再变 true，若跟着 menuOpen 走会把焦点从触发钮抢回输入框（Esc 后焦点丢失）。
+  useLayoutEffect(() => {
+    if (!open || !searchMode) return;
+    inputRef.current?.focus();
+  }, [open, searchMode]);
+
+  // 键盘高亮项滚进可视区。**只滚滚动容器自身**（改 scrollTop），不用 scrollIntoView：
   // 后者会连带滚动页面/外层容器，而下面「外部滚动即关」的 window 捕获监听会立刻
   // 把刚打开的菜单关掉 —— 真实 Chromium 下表现为「点开即关」（jsdom 把
   // scrollIntoView 桩成 no-op，单测抓不到，2026-09-25 离屏探针实测）。
   useLayoutEffect(() => {
     if (!menuOpen) return;
+    if (itemsMode) {
+      const scroller = scrollRef.current;
+      const item = scroller?.querySelector<HTMLElement>(`[data-idx="${active}"]`);
+      if (!scroller || !item) return;
+      const scrollerRect = scroller.getBoundingClientRect();
+      const itemRect = item.getBoundingClientRect();
+      if (itemRect.top < scrollerRect.top) scroller.scrollTop -= scrollerRect.top - itemRect.top;
+      else if (itemRect.bottom > scrollerRect.bottom) scroller.scrollTop += itemRect.bottom - scrollerRect.bottom;
+      return;
+    }
     const pop = popRef.current;
     const item = pop?.querySelector<HTMLElement>(`[data-idx="${active}"]`);
     if (!pop || !item) return;
@@ -166,7 +244,7 @@ export function Select({
     const itemRect = item.getBoundingClientRect();
     if (itemRect.top < popRect.top) pop.scrollTop -= popRect.top - itemRect.top;
     else if (itemRect.bottom > popRect.bottom) pop.scrollTop += itemRect.bottom - popRect.bottom;
-  }, [menuOpen, active]);
+  }, [menuOpen, active, itemsMode]);
 
   // 设置页 / 弹窗容器滚动时浮层会与锚点脱节：仅触发钮祖先滚动才关。
   // 正文流式输出等无关容器滚动不得打断已打开的下拉。
@@ -174,11 +252,12 @@ export function Select({
   useDismissOnAncestorScroll(open, btnRef, popRef, closeMenu);
 
   const openMenu = useCallback((): void => {
-    const at = options.findIndex((o) => o.value === value && !o.disabled);
+    const at = listOptions.findIndex((o) => o.value === value && !o.disabled);
     setActive(at >= 0 ? at : (enabledIndexes[0] ?? 0));
+    setQuery('');
     setOpen(true);
     btnRef.current?.focus();
-  }, [options, value, enabledIndexes]);
+  }, [listOptions, value, enabledIndexes]);
 
   const step = (dir: 1 | -1): void => {
     if (enabledIndexes.length === 0) return;
@@ -199,7 +278,7 @@ export function Select({
     btnRef.current?.focus();
   };
 
-  const onKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>): void => {
+  const onKeyDown = (e: ReactKeyboardEvent<HTMLElement>): void => {
     if (disabled) return;
     if (!open) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
@@ -214,6 +293,9 @@ export function Select({
         e.preventDefault();
         e.stopPropagation();
         setOpen(false);
+        // 搜索框接管焦点时，关闭后必须把焦点还给触发钮（否则焦点落在 body，
+        // 外层 useEscClose 的键盘语义与后续 Tab 序都会断）。
+        if (searchMode) btnRef.current?.focus();
         return;
       case 'Tab':
         setOpen(false);
@@ -238,9 +320,11 @@ export function Select({
         return;
       case 'Enter':
       case ' ': {
+        // 搜索框里的空格是输入字符（模型名可含空格，如 `GLM 5.3`），不是提交。
+        if (e.key === ' ' && searchMode) return;
         e.preventDefault();
         e.stopPropagation();
-        const picked = options[active];
+        const picked = listOptions[active];
         if (picked && !picked.disabled) commit(picked.value);
         return;
       }
@@ -255,11 +339,19 @@ export function Select({
         ref={btnRef}
         id={id}
         type="button"
-        role="combobox"
-        aria-haspopup="listbox"
-        aria-expanded={open}
-        aria-controls={open ? listId : undefined}
-        aria-activedescendant={open ? `${listId}-${active}` : undefined}
+        {...(searchMode
+          ? {
+              role: 'button' as const,
+              'aria-haspopup': 'listbox' as const,
+              'aria-expanded': open,
+            }
+          : {
+              role: 'combobox' as const,
+              'aria-haspopup': 'listbox' as const,
+              'aria-expanded': open,
+              'aria-controls': open ? listId : undefined,
+              'aria-activedescendant': open ? activeDescendant : undefined,
+            })}
         aria-label={ariaLabel}
         disabled={disabled}
         onClick={(e) => {
@@ -277,6 +369,7 @@ export function Select({
         createPortal(
           <>
             <div
+              data-airspace-safe="select-popup"
               className={`fixed inset-0 z-[60] ${leaving ? 'overlay-out' : 'overlay-in'}`}
               onClick={() => setOpen(false)}
             />
@@ -285,35 +378,77 @@ export function Select({
               id={listId}
               role="listbox"
               style={box ?? undefined}
-              className={`z-[70] w-max max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain scroll-quiet rounded-xl border border-line/70 bg-bg-input py-1 shadow-xl ${
-                leaving ? 'pop-out pointer-events-none' : 'pop-in'
-              }`}
+              className={
+                items
+                  ? `z-[70] flex w-max max-w-[calc(100vw-16px)] flex-col overflow-hidden rounded-[18px] border border-line/70 bg-bg-input p-1.5 shadow-xl ${
+                      leaving ? 'pop-out pointer-events-none' : 'pop-in'
+                    }`
+                  : `z-[70] w-max max-w-[calc(100vw-16px)] overflow-y-auto overscroll-contain scroll-quiet rounded-xl border border-line/70 bg-bg-input py-1 shadow-xl ${
+                      leaving ? 'pop-out pointer-events-none' : 'pop-in'
+                    }`
+              }
             >
-              {options.map((o, i) => (
-                <div
-                  key={o.value}
-                  id={`${listId}-${i}`}
-                  data-idx={i}
-                  data-value={o.value}
-                  role="option"
-                  aria-selected={o.value === value}
-                  aria-disabled={o.disabled || undefined}
-                  onMouseEnter={() => {
-                    if (!o.disabled) setActive(i);
-                  }}
-                  onClick={() => {
-                    if (!o.disabled) commit(o.value);
-                  }}
-                  className={`flex items-center gap-2 px-3 py-1.5 text-ui transition ${
-                    o.disabled
-                      ? 'cursor-not-allowed text-ink-faint/50'
-                      : `cursor-pointer ${i === active ? 'bg-bg-hover' : ''}`
-                  }`}
-                >
-                  <span className="min-w-0 flex-1 truncate">{o.label}</span>
-                  {o.value === value && <Check size={13} className="shrink-0 self-center text-accent" />}
-                </div>
-              ))}
+              {items ? (
+                <>
+                  {/* 搜索行在滚动容器之外（吸顶）：列表滚到任何位置它都留在视口内。 */}
+                  {searchMode ? (
+                    <div className="flex shrink-0 items-center gap-2 border-b border-line/60 px-1 pb-1.5 pt-0.5">
+                      <Search size={12} className="shrink-0 text-ink-faint" />
+                      <input
+                        ref={inputRef}
+                        type="text"
+                        value={query}
+                        onChange={(e) => setQuery(e.target.value)}
+                        placeholder={searchPlaceholder}
+                        role="combobox"
+                        aria-expanded={open}
+                        aria-controls={listId}
+                        aria-activedescendant={activeItem ? `${listId}-${active}` : undefined}
+                        onKeyDown={onKeyDown}
+                        className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-ink-faint"
+                      />
+                    </div>
+                  ) : null}
+                  <div
+                    ref={scrollRef}
+                    className="min-h-0 flex-1 overflow-y-auto overscroll-contain scroll-quiet"
+                  >
+                    <ModelList
+                      items={filtered}
+                      current={value}
+                      onPick={commit}
+                      emptyText={emptyText}
+                      keyboard={{ activeValue: activeItem?.value, rowIdPrefix: listId }}
+                    />
+                  </div>
+                </>
+              ) : (
+                options.map((o, i) => (
+                  <div
+                    key={o.value}
+                    id={`${listId}-${i}`}
+                    data-idx={i}
+                    data-value={o.value}
+                    role="option"
+                    aria-selected={o.value === value}
+                    aria-disabled={o.disabled || undefined}
+                    onMouseEnter={() => {
+                      if (!o.disabled) setActive(i);
+                    }}
+                    onClick={() => {
+                      if (!o.disabled) commit(o.value);
+                    }}
+                    className={`flex items-center gap-2 px-3 py-1.5 text-ui transition ${
+                      o.disabled
+                        ? 'cursor-not-allowed text-ink-faint/50'
+                        : `cursor-pointer ${i === active ? 'bg-bg-hover' : ''}`
+                    }`}
+                  >
+                    <span className="min-w-0 flex-1 truncate">{o.label}</span>
+                    {o.value === value && <Check size={13} className="shrink-0 self-center text-accent" />}
+                  </div>
+                ))
+              )}
             </div>
           </>,
           document.body,

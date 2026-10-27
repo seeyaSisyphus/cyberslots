@@ -1,0 +1,340 @@
+/**
+ * @vitest-environment jsdom
+ */
+import { createRoot, type Root } from 'react-dom/client';
+import { act } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+(globalThis as unknown as { __BUILD_AT__: string }).__BUILD_AT__ = '2026-10-26T00:00:00.000Z';
+
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal()),
+);
+vi.mock('../hooks/useAutoUpdate', () => ({ useAutoUpdate: () => ({ checking: false, checkNow: vi.fn() }) }));
+vi.mock('../components/PushSettings', () => ({ PushSettings: () => null }));
+vi.mock('../components/PushDeviceManager', () => ({ PushDeviceManager: () => null }));
+
+import SettingsPage, { resetSettingsBrowseStateForTest } from './SettingsPage';
+import { client, useRemoteStore } from '../store/remoteStore';
+import { useI18nStore } from '../i18n';
+
+const CATALOG = {
+  codex: {
+    models: [
+      { value: 'gpt-old', label: 'GPT Old', efforts: ['low', 'high'] },
+      { value: 'gpt-new', label: 'GPT New', efforts: ['low', 'high', 'xhigh'] },
+    ],
+    defaultEfforts: ['low', 'medium', 'high', 'xhigh'],
+  },
+  kimi: {
+    models: [{ value: 'kimi-b', label: 'Kimi B', efforts: ['medium', 'high'] }],
+    defaultEfforts: [],
+  },
+  opencode: {
+    models: [{ value: 'open-c', label: 'Open C', efforts: ['high'] }],
+    defaultEfforts: [],
+  },
+  claude: {
+    models: [{ value: 'sonnet', label: 'Claude Sonnet', efforts: ['high', 'max'] }],
+    defaultEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    modelLabels: {},
+  },
+  dsh: {
+    models: [{ value: 'deepseek', label: 'DeepSeek', efforts: ['high', 'max'] }],
+    defaultEfforts: [],
+  },
+  omp: {
+    // wire 形态：label 是**预拼长名**，分组靠 provider/providerLabel（契约 102）。
+    models: [
+      { value: 'wb/one', label: 'wb / One', efforts: ['high'], provider: 'wb', providerLabel: 'WB Studio' },
+      { value: 'wb/two', label: 'wb / Two', efforts: ['high'], provider: 'wb', providerLabel: 'WB Studio' },
+    ],
+    defaultEfforts: ['off', 'auto'],
+  },
+  antigravity: {
+    models: [{ value: 'legacy', label: 'Legacy', efforts: ['low'] }],
+    defaultEfforts: [],
+  },
+};
+
+const ENGINES = [
+  { id: 'codex', label: 'Codex', available: true },
+  { id: 'opencode', label: 'opencode', available: true },
+  { id: 'kimi', label: 'Kimi Code', available: true },
+  { id: 'antigravity', label: 'Antigravity', available: true },
+  { id: 'claude', label: 'Claude Code', available: true },
+  { id: 'dsh', label: 'DeepSeek Harness', available: true },
+  { id: 'omp', label: 'Oh My Pi', available: true },
+];
+
+function raceDefaults() {
+  return {
+    enableRacerC: false,
+    defaultPreJudgeMode: 'off' as const,
+    defaultDesignateStrategy: 'adoptA' as const,
+    roles: {
+      racerA: { engine: 'codex', modelId: 'gpt-old', effort: 'low' },
+      racerB: { engine: 'kimi', modelId: 'kimi-b', effort: 'medium' },
+      racerC: { engine: 'opencode', modelId: 'open-c', effort: 'high' },
+      judge: { engine: 'claude', modelId: 'sonnet', effort: 'high' },
+      builder: { engine: 'dsh', modelId: 'deepseek', effort: 'max' },
+      auditor: { engine: 'codex', modelId: 'gpt-new', effort: 'xhigh' },
+      preJudge: { engine: 'codex', modelId: 'gpt-new', effort: 'high' },
+    },
+  };
+}
+
+function baseSettings(over: Record<string, unknown> = {}): never {
+  return {
+    themeMode: 'dark',
+    language: 'zh',
+    closeBehavior: 'tray',
+    defaultPermissionMode: 'default',
+    defaultPlanMode: false,
+    engineOrder: ENGINES.map((engine) => engine.id),
+    workspaces: [],
+    notifications: { taskComplete: true, question: true, error: true },
+    vision: { enabled: false },
+    browserUse: { enabled: false, mode: 'managed' },
+    computerUse: false,
+    computerUseMode: 'foreground',
+    engineTurnTimeoutMin: 0,
+    engineDefaults: {},
+    displayCurrency: 'cny',
+    cnyRate: 7,
+    mobileTheme: 'dark',
+    mobileLanguage: 'zh',
+    codeCollapseThreshold: 20,
+    fullLoadRttMs: 200,
+    screencast: { browserEnabled: false, computerEnabled: false, inputEnabled: true, pinSet: false },
+    race: raceDefaults(),
+    ...over,
+  } as never;
+}
+
+describe('SettingsPage 赛马默认设置', () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  let callSpy: ReturnType<typeof vi.fn>;
+  let updateSettings: ReturnType<typeof vi.fn>;
+
+  const flush = async (): Promise<void> => {
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+  };
+  const click = async (element: HTMLElement | undefined): Promise<void> => {
+    expect(element).toBeTruthy();
+    await act(async () => {
+      element?.click();
+    });
+    await flush();
+  };
+  const buttonsIn = (scope: HTMLElement, text: string): HTMLButtonElement[] =>
+    Array.from(scope.querySelectorAll('button')).filter((button) => (button.textContent ?? '').trim() === text);
+  const sheetButtons = (title: string, text: string): HTMLButtonElement[] => {
+    const heading = Array.from(document.body.querySelectorAll('h3')).find((item) => (item.textContent ?? '').trim() === title);
+    const card = heading?.parentElement?.parentElement;
+    if (!card) return [];
+    return Array.from(card.querySelectorAll('button')).filter((button) => (button.textContent ?? '').trim() === text);
+  };
+  const sheetText = (title: string): string => {
+    const heading = Array.from(document.body.querySelectorAll('h3')).find((item) => (item.textContent ?? '').trim() === title);
+    return heading?.parentElement?.parentElement?.textContent ?? '';
+  };
+  const roleRow = (role: string): HTMLElement => {
+    const row = host.querySelector(`[data-race-role="${role}"]`);
+    if (!(row instanceof HTMLElement)) throw new Error(`missing role row ${role}`);
+    return row;
+  };
+  const roleTriggers = (role: string): HTMLButtonElement[] => Array.from(roleRow(role).querySelectorAll('button'));
+  const openRace = async (): Promise<void> => {
+    await act(async () => {
+      root.render(<SettingsPage />);
+    });
+    await flush();
+    await click(buttonsIn(host, '赛马')[0]);
+  };
+  const mockCatalogSuccess = (): void => {
+    callSpy.mockImplementation((method: string) => {
+      if (method === 'engine.settingsCatalog') return Promise.resolve(CATALOG);
+      if (method === 'engine.listAvailable') return Promise.resolve(ENGINES);
+      return Promise.resolve({});
+    });
+  };
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    localStorage.clear();
+    resetSettingsBrowseStateForTest();
+    updateSettings = vi.fn().mockResolvedValue(undefined);
+    callSpy = client.call as unknown as ReturnType<typeof vi.fn>;
+    callSpy.mockReset();
+    mockCatalogSuccess();
+    useRemoteStore.setState({
+      connState: 'ready',
+      settings: baseSettings(),
+      updateSettings: updateSettings as never,
+      deviceName: 'Phone',
+      deviceId: 'dev-1',
+      relayUrl: 'wss://relay.example',
+      relayCandidates: ['wss://relay.example'],
+      switchRelay: vi.fn(),
+      hostId: 'host-1',
+      hostInfo: { hostName: 'PC', appVersion: '0.1.0' } as never,
+      showToast: vi.fn(),
+      unpair: vi.fn(),
+      refreshAll: vi.fn(),
+    });
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    document.body.innerHTML = '';
+    vi.restoreAllMocks();
+  });
+
+  it('展示全部默认角色，并写入选手 C、初审模式、采纳策略和初审角色入口', async () => {
+    await openRace();
+    for (const role of ['racerA', 'racerB', 'racerC', 'judge', 'builder', 'auditor']) {
+      expect(roleRow(role)).toBeTruthy();
+    }
+    expect(host.querySelector('[data-race-role="preJudge"]')).toBeNull();
+
+    await click(buttonsIn(host, '指定选手')[0]);
+    await click(roleTriggers('racerA')[0]);
+    await click(sheetButtons('选手 A · 引擎', 'Kimi Code')[0]);
+    expect(updateSettings).toHaveBeenLastCalledWith({
+      race: { roles: { racerA: { engine: 'kimi', modelId: '', effort: '' } } },
+    });
+
+    await click(buttonsIn(host, '采纳 A')[0]);
+    expect(sheetText('预置采纳策略')).not.toContain('采纳 C');
+    expect(sheetText('预置采纳策略')).not.toContain('以 C 为准');
+    await click(sheetButtons('预置采纳策略', '采纳 A')[0]);
+
+    const toggle = host.querySelector('button[aria-pressed]') as HTMLButtonElement;
+    await click(toggle);
+    expect(updateSettings).toHaveBeenLastCalledWith({ race: { enableRacerC: true } });
+    expect(useRemoteStore.getState().settings?.race?.enableRacerC).toBe(true);
+
+    await click(buttonsIn(host, '采纳 A')[0]);
+    expect(sheetText('预置采纳策略')).toContain('采纳 C');
+    await click(sheetButtons('预置采纳策略', '以 B 为准，结合其余')[0]);
+    expect(updateSettings).toHaveBeenLastCalledWith({ race: { defaultDesignateStrategy: 'preferB' } });
+
+    await click(buttonsIn(host, '仅建议')[0]);
+    expect(updateSettings).toHaveBeenLastCalledWith({ race: { defaultPreJudgeMode: 'suggest' } });
+    expect(roleRow('preJudge')).toBeTruthy();
+    expect(useRemoteStore.getState().settings?.race?.defaultPreJudgeMode).toBe('suggest');
+  });
+
+  it('单角色编辑只发最小 patch，切引擎/模型清空旧值且不影响其他角色', async () => {
+    const before = raceDefaults();
+    await openRace();
+
+    await click(roleTriggers('racerA')[0]);
+    await click(sheetButtons('选手 A · 引擎', 'Kimi Code')[0]);
+    expect(updateSettings).toHaveBeenLastCalledWith({
+      race: { roles: { racerA: { engine: 'kimi', modelId: '', effort: '' } } },
+    });
+    let race = useRemoteStore.getState().settings?.race;
+    expect(race?.roles.racerA).toEqual({ engine: 'kimi', modelId: '', effort: '' });
+    expect(race?.roles.racerB).toEqual(before.roles.racerB);
+    expect(race?.roles.judge).toEqual(before.roles.judge);
+
+    await click(roleTriggers('racerA')[1]);
+    await click(sheetButtons('选手 A · 模型', 'Kimi B')[0]);
+    expect(updateSettings).toHaveBeenLastCalledWith({
+      race: { roles: { racerA: { modelId: 'kimi-b', effort: '' } } },
+    });
+
+    await click(roleTriggers('racerA')[2]);
+    await click(sheetButtons('选手 A · 思考深度', 'high')[0]);
+    expect(updateSettings).toHaveBeenLastCalledWith({ race: { roles: { racerA: { effort: 'high' } } } });
+
+    await click(roleTriggers('racerA')[1]);
+    await click(sheetButtons('选手 A · 模型', '跟随引擎默认')[0]);
+    expect(updateSettings).toHaveBeenLastCalledWith({
+      race: { roles: { racerA: { modelId: '', effort: '' } } },
+    });
+    race = useRemoteStore.getState().settings?.race;
+    expect(race?.roles.racerA).toEqual({ engine: 'kimi', modelId: '', effort: '' });
+    expect(race?.roles.racerB).toEqual(before.roles.racerB);
+    for (const call of updateSettings.mock.calls) {
+      expect(Object.keys(call[0].race.roles)).toEqual(['racerA']);
+    }
+  });
+
+  it('★ 模型列表按 wire provider 分组、短名去前缀、当前值在哨兵之后（与对话内列表同构）', async () => {
+    // 当前模型不在目录里（引擎改版/被隐藏）→ 必须仍可见且排在「跟随引擎默认」之后。
+    const race = raceDefaults();
+    race.roles.racerA = { engine: 'omp', modelId: 'wb/gone', effort: '' };
+    useRemoteStore.setState({ settings: baseSettings({ race }) });
+    await openRace();
+
+    await click(roleTriggers('racerA')[1]);
+    const text = sheetText('选手 A · 模型');
+    // ① 组头 = provider 友好名（此前平铺无组头）
+    expect(text).toContain('WB Studio');
+    // ② 行是短名（预拼的 `wb / ` 前缀已剥），不再重复 provider
+    expect(text).toContain('One');
+    expect(text).not.toContain('wb / One');
+    // ③ 哨兵恒首位，目录外的当前值紧随其后
+    const heading = Array.from(document.body.querySelectorAll('h3')).find(
+      (item) => (item.textContent ?? '').trim() === '选手 A · 模型',
+    );
+    const card = heading?.parentElement?.parentElement;
+    const labels = Array.from(card?.querySelectorAll('[data-model-option]') ?? []).map(
+      (el) => el.getAttribute('data-model-option'),
+    );
+    expect(labels[0]).toBe('');
+    expect(labels[1]).toBe('wb/gone');
+    expect(labels).toContain('wb/one');
+  });
+
+  it('目录加载失败可见，重试后恢复角色编辑', async () => {
+    callSpy.mockImplementation((method: string) => {
+      if (method === 'engine.settingsCatalog') return Promise.reject(new Error('timeout'));
+      if (method === 'engine.listAvailable') return Promise.resolve(ENGINES);
+      return Promise.resolve({});
+    });
+    await openRace();
+    expect(host.textContent).toContain('模型目录加载失败');
+    expect(host.querySelector('[data-race-role="racerA"]')).toBeNull();
+
+    mockCatalogSuccess();
+    await click(buttonsIn(host, '重试')[0]);
+    expect(roleRow('racerA')).toBeTruthy();
+    expect(host.textContent).not.toContain('模型目录加载失败');
+  });
+
+  it('旧桌面未下发 race 时只读，不渲染可写控件', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ race: undefined }) });
+    await openRace();
+    expect(host.textContent).toContain('电脑端版本较旧，暂不支持在此修改');
+    expect(host.querySelector('[data-race-role]')).toBeNull();
+    expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  it('冻结引擎只读展示，且不出现在其他角色的新候选中', async () => {
+    const race = raceDefaults();
+    race.roles.racerA = { engine: 'antigravity', modelId: 'legacy', effort: 'low' };
+    useRemoteStore.setState({ settings: baseSettings({ race }) });
+    await openRace();
+
+    for (const trigger of roleTriggers('racerA')) expect(trigger.disabled).toBe(true);
+    await click(roleTriggers('racerB')[0]);
+    expect(sheetText('选手 B · 引擎')).not.toContain('Antigravity');
+    await click(sheetButtons('选手 B · 引擎', 'Codex')[0]);
+    expect(updateSettings).toHaveBeenLastCalledWith({
+      race: { roles: { racerB: { engine: 'codex', modelId: '', effort: '' } } },
+    });
+  });
+});

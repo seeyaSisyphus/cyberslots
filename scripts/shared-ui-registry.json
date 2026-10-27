@@ -114,6 +114,15 @@
       "exports": ["SubagentResultSectionView"],
       "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "ModelList",
+      "shared": "src/shared-ui/components/ModelList.tsx",
+      "desktop": "src/renderer/src/components/ModelList.tsx",
+      "mobile": "mobile/src/components/ModelList.tsx",
+      "exports": ["ModelList"],
+      "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
+      "copyRunTokens": 40
     }
   ]
 }

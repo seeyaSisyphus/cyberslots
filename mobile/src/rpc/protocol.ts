@@ -9,7 +9,12 @@
 import type { BackgroundTaskKind, BackgroundTaskStatus } from '@shared/backgroundTask';
 import type { ErrorDetail } from '@shared/errorDetail';
 import type { RemoteSubagentActivity } from '@shared/subagentLiveness';
-import type { RemoteRaceResult, RemoteRaceRoleConfig as SharedRemoteRaceRoleConfig } from '@shared/remote';
+import type {
+  RemoteRaceResult,
+  RemoteRaceRoleConfig as SharedRemoteRaceRoleConfig,
+  RemoteRaceDefaults,
+  RemoteRaceRoleDefault,
+} from '@shared/remote';
 import type { ReviewFindings } from '@shared/types';
 
 export const REMOTE_PROTOCOL_VERSION = 1;
@@ -537,6 +542,7 @@ export interface PermissionOptionViewLite {
   optionId: string;
   name: string;
   kind: string;
+  description?: string;
 }
 
 /** 子代理任务卡过程事件（桌面 RemoteSubagentEvent 同构，kind 宽化为 string）。 */
@@ -1225,6 +1231,10 @@ export interface SessionRuntimeView {
      *  可无 `/` 前缀），按 id 前缀分组会把同一 provider 拆成「无组头的中间块」；
      *  有本表时分组以它为准，缺条目才回落 slug 前缀。缺省 = 引擎未提供。 */
     providers?: Record<string, string>;
+    /** providerNames：`provider id → 友好名`（按 provider 键，值域 = 可见 provider）。
+     *  opencode 的 providerName 与 providerID 不同名，缺本表会让同一 provider 在
+     *  设置页与对话抽屉显示两种组头。缺省 = 无友好名。 */
+    providerNames?: Record<string, string>;
     pending?: boolean;
   };
   /** 引擎后台任务计数（bgAlive/bgPending）：手机端「后台运行中」徽标与输入占位
@@ -1534,7 +1544,7 @@ export interface PendingApproval {
   /** 引擎扩展 UI `editor` 的预填正文（Pi）—— 自由输入行的初始值；缺省 = 空。 */
   prefill?: string;
   toolCallId?: string;
-  options: { optionId: string; name: string; kind: string }[];
+  options: { optionId: string; name: string; kind: string; description?: string }[];
   origin?: 'engine' | 'browser' | 'computer';
   browserAction?: BrowserActionPreview;
   computerAction?: ComputerActionPreview;
@@ -1633,8 +1643,14 @@ export interface PublicEngineDefaults {
 
 export interface RemoteEngineModelOption {
   value: string;
+  /** 预拼长名（`provider / 展示名`）—— 语义不变；短名由
+   *  `@shared/modelCatalog.modelOptionsFromWire` 在消费侧派生。 */
   label: string;
   efforts: string[];
+  /** 引擎权威 provider id（分组键）。缺省 = 该引擎无 provider 概念。 */
+  provider?: string;
+  /** provider 友好名（组头文案）。缺省回落 provider。 */
+  providerLabel?: string;
 }
 
 /** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
@@ -1741,6 +1757,8 @@ export interface PublicSettings {
   defaultPermissionMode: PermissionMode;
   defaultPlanMode: boolean;
   engineOrder: EngineId[];
+  /** 赛马默认配置；旧桌面未下发时为 undefined，设置页只读。 */
+  race?: RemoteRaceDefaults;
   /** 命名多目录工作区实体（id/名称/目录数；目录路径不外发）——首页工作区分组与
    *  创建抽屉共用，桌面改名/移除经 settings.updated 实时同步。 */
   workspaces: RemoteWorkspaceEntry[];
@@ -1801,14 +1819,22 @@ export interface PublicSettings {
   ompHiddenModels?: string[];
 }
 
+export interface PublicRaceSettingsPatch {
+  enableRacerC?: boolean;
+  defaultPreJudgeMode?: RemoteRaceDefaults['defaultPreJudgeMode'];
+  defaultDesignateStrategy?: RemoteRaceDefaults['defaultDesignateStrategy'] | null;
+  roles?: Partial<Record<keyof RemoteRaceDefaults['roles'], Partial<RemoteRaceRoleDefault>>>;
+}
+
 /** settings.update 可修改字段：与 PublicSettings 同构，但嵌套对象允许部分更新。
  *  `workspaces` 与 `screencast` 恒排除：工作区实体只能经 workspace.* RPC 增删改，
  *  观测档位是桌面独占 —— 放进 patch 就等于让手机端整表覆盖桌面真源。
  *  `opencodeHiddenModels` / `ompHiddenModels`（读投影，整表）
  *  同样排除：写入走 `*Delta` 增量，见下。 */
 export type PublicSettingsPatch = Partial<
-  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor' | 'opencodeHiddenModels' | 'ompHiddenModels' | 'usageGrouping'>
+  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor' | 'opencodeHiddenModels' | 'ompHiddenModels' | 'usageGrouping' | 'race'>
 > & {
+  race?: PublicRaceSettingsPatch;
   /** 重试设置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */
   errorRetry?: Partial<{ enabled: boolean; maxAttempts: number }>;
   notifications?: Partial<PublicSettings['notifications']>;

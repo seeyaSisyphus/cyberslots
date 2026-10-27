@@ -38,7 +38,10 @@ const { defaultImpl } = vi.hoisted(() => ({
           models: [{ value: 'gpt-5', label: 'GPT-5', efforts: ['low', 'high'] }],
         },
         dsh: {
-          models: [{ value: 'deepseek-r1', label: 'DeepSeek R1', efforts: ['low', 'high', 'max'] }],
+          models: [
+            { value: 'deepseek-r1', label: 'DeepSeek R1', efforts: ['low', 'high', 'max'], provider: 'deepseek', providerLabel: 'DeepSeek' },
+            { value: 'wb/glm-5.3', label: 'wb / GLM 5.3', efforts: ['low'], provider: 'wb', providerLabel: 'WorkBuddy' },
+          ],
         },
       });
     }
@@ -261,6 +264,41 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
 
     // 模式附属行重新出现
     expect(getBuilderCard().textContent).toContain('模式');
+  });
+
+  it('模型选择器：provider 组头 + 短名 + 当前值恰一行勾选（与对话内模型列表同源）', async () => {
+    await act(async () => {
+      root.render(<RaceFireSheet open onClose={() => undefined} sessionId="sess-1" />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 80));
+    });
+
+    const builderCard = getBuilderCard();
+    const modelBtn = Array.from(builderCard.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'DeepSeek R1',
+    );
+    expect(modelBtn, '执行者卡片的模型选择器触发器').toBeDefined();
+    click(modelBtn!);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    const list = document.body.querySelector('[data-model-list]');
+    expect(list, '模型选择器必须走共享 ModelList（契约 455）').toBeTruthy();
+    const groups = Array.from(list!.querySelectorAll('[data-model-group]'));
+    expect(groups.map((g) => g.getAttribute('data-provider'))).toEqual(['deepseek', 'wb']);
+    expect(groups[0]!.textContent).toContain('DeepSeek');
+    expect(groups[1]!.textContent).toContain('WorkBuddy');
+    // 行内只留短名（组头已表达 provider）
+    const labels = Array.from(list!.querySelectorAll('[data-model-option]')).map((el) => (el.textContent ?? '').trim());
+    expect(labels).toContain('GLM 5.3');
+    expect(labels).not.toContain('wb / GLM 5.3');
+    // 当前值恰一行且打勾（契约 102）
+    const currentRows = Array.from(list!.querySelectorAll('[data-model-option][data-current]'));
+    expect(currentRows).toHaveLength(1);
+    expect(currentRows[0]!.getAttribute('data-value')).toBe('deepseek-r1');
+    expect(list!.querySelectorAll('svg.lucide-check')).toHaveLength(1);
   });
 
   it('只读角色（如选手 A）可选 DSH 引擎，并渲染只读模式附翼（标准模式胶囊，无可点档位）', async () => {

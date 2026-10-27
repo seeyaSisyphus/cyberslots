@@ -30,6 +30,7 @@ import { SessionPickerModal } from './cron/SessionPickerModal';
 import { RunDetailModal } from './cron/RunDetailModal';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
 import { modelDisplayLabel, useRoleCatalogs } from './race/modelCatalogs';
+import { withCurrent } from '@shared/modelCatalog';
 import { dshPresetLabel, resolveEffectiveDshPreset } from '@shared/dshPresets';
 import { FolderBrowserModal } from './FolderBrowserModal';
 import { Select } from './Select';
@@ -565,6 +566,8 @@ function TaskForm({
   const engines = useEngineOrder();
   // 赛马配置同款目录数据源：引擎→模型→思考档位（懒加载 opencode/omp 目录）。
   const role = useRoleCatalogs(true);
+  const kimiModels = useChatStore((s) => s.kimiModels);
+  const claudeLabels = useChatStore((s) => s.claudeModelLabels);
   // dsh 模式清单（与赛马面板同源；目录未到为空数组 = 不渲染模式行）。
   const dshPresets = role.dshCatalog?.presets ?? [];
 
@@ -778,15 +781,29 @@ function TaskForm({
   };
   const effectiveDshPreset = dshPresetFor(targetEngine, task.agentPreset);
 
-  // 模型选项（含持久化但已从目录消失的 modelId — 保持回显不至于误导「引擎默认」）。
-  const modelOptions = useMemo(() => {
-    if (!targetEngine) return [];
-    const opts = role.modelOptions(targetEngine);
-    if (task.modelId && !opts.some((o) => o.value === task.modelId)) {
-      return [{ value: task.modelId, label: task.modelId }, ...opts];
-    }
-    return opts;
-  }, [role, targetEngine, task.modelId]);
+  // 模型选项（首项「跟随默认」空值哨兵；持久化但已从目录消失的 modelId 由共享
+  // `withCurrent` 补一条可读幽灵行 —— 展示名走 `modelDisplayLabel`，不再裸 slug）。
+  const modelItems = useMemo(() => {
+    const follow = { value: '', label: t('cronModelDefault') };
+    if (!targetEngine) return [follow];
+    return withCurrent(
+      [follow, ...role.modelOptions(targetEngine)],
+      task.modelId,
+      (value) => ({
+        value,
+        label: modelDisplayLabel(targetEngine, value, {
+          codexCatalog: role.snap?.codex.catalogModels ?? [],
+          ompCatalog: role.ompCatalog,
+          opencodeCatalog: role.ocCatalog,
+          dshCatalog: role.dshCatalog,
+          piModels,
+          kimiModels,
+          claudeLabels,
+          lang,
+        }),
+      }),
+    );
+  }, [role, targetEngine, task.modelId, piModels, kimiModels, claudeLabels, lang, t]);
 
   // 当前生效模型（未显选 = 该引擎默认模型），据此解析思考档。
   const activeModel = task.modelId || (targetEngine ? role.defaultModel(targetEngine) : '');
@@ -976,15 +993,11 @@ function TaskForm({
                       <Select
                         value={task.modelId ?? ''}
                         onChange={(v) => pickModel(v)}
+                        items={modelItems}
+                        searchPlaceholder={t('ocSearchModel')}
+                        emptyText={t('ocNoMatch')}
                         className="w-full min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui text-ink outline-none focus:border-accent"
-                      >
-                        <option value="">{t('cronModelDefault')}</option>
-                        {modelOptions.map((o) => (
-                          <option key={o.value} value={o.value}>
-                            {o.label}
-                          </option>
-                        ))}
-                      </Select>
+                      />
                     </label>
                     <div className="flex min-w-64 flex-1 items-center gap-3">
                       <span className="shrink-0 text-[12px] text-ink-faint">{t('cronFieldEffort')}</span>
@@ -1105,15 +1118,11 @@ function TaskForm({
           <Select
             value={task.modelId ?? ''}
             onChange={(v) => pickModel(v)}
+            items={modelItems}
+            searchPlaceholder={t('ocSearchModel')}
+            emptyText={t('ocNoMatch')}
             className="w-full min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui text-ink outline-none focus:border-accent"
-          >
-            <option value="">{t('cronModelDefault')}</option>
-            {modelOptions.map((o) => (
-              <option key={o.value} value={o.value}>
-                {o.label}
-              </option>
-            ))}
-          </Select>
+          />
         </label>
         <div className="flex min-w-64 flex-1 items-center gap-3">
           <span className="shrink-0 text-[12px] text-ink-faint">{t('cronFieldEffort')}</span>

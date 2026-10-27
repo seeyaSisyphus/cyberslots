@@ -26,7 +26,7 @@ import { MobileSelect } from './SelectSheet';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Segmented } from './Segmented';
 import { useBackIntercept } from '../hooks/useBackIntercept';
-import { modelDisplayLabel } from './SessionToolbar';
+import { modelDisplayLabel, modelOptionsFromWire } from '@shared/modelCatalog';
 import { CronBuilder } from './cron/CronBuilder';
 import { OncePicker, defaultOnceAt } from './cron/OncePicker';
 import { SessionPickerSheet } from './cron/SessionPickerSheet';
@@ -930,13 +930,25 @@ function TaskForm({
   // 「这次没拿到」（在途/失败/该引擎段被预算放弃），与「目录确实为空」是两回事。
   const segReady = !!seg;
   const engineModels = seg?.models ?? [];
+  // 别名槽位映射是 wire 上 **claude 段独有** 的字段（协议：`modelLabels` 仅 claude 投影）。
+  // 用它判定「需要按网关映射改写行标签」—— 不在本文件重写 `engine === 'claude'` /
+  // `engine !== 'kimi'` 这类引擎分派（契约 311 引擎字面量棘轮只减不增）。
+  const claudeLabels = seg?.modelLabels;
+  const locale = useI18nStore.getState().locale;
   const modelOptions = useMemo(() => {
-    const opts = engineModels.map((m) => ({ value: m.value, label: m.label }));
-    if (task.modelId && !opts.some((o) => o.value === task.modelId)) {
-      opts.unshift({ value: task.modelId, label: effectiveEngine ? modelDisplayLabel(effectiveEngine, task.modelId) : task.modelId });
-    }
-    return opts;
-  }, [engineModels, effectiveEngine, task.modelId]);
+    // 展示名解析走共享件：claude 的 modelId 是别名槽位 → 必须走网关映射
+    // （`k3-256k（Sonnet）`），否则选完仍不知实际跑的是哪个模型（wire label 只有槽位友好名）。
+    const claudeLabelOf = (value: string): string =>
+      modelDisplayLabel(value, { claudeAliases: claudeLabels, lang: locale });
+    return modelOptionsFromWire(
+      // claude 的行标签由本处按别名映射改写；其余引擎保留 wire 预拼长名，
+      // 由 `modelOptionsFromWire` 按 provider/providerLabel 剥成短名 + 组头。
+      engineModels.map((m) => (claudeLabels ? { ...m, label: claudeLabelOf(m.value) } : m)),
+      // 当前值兜底（目录刷新后已存档的 modelId 可能不在目录里）：共享 `withCurrent`
+      // 补一条可读行，避免选择器回显「跟随默认」。
+      { current: task.modelId, labelFor: claudeLabels ? claudeLabelOf : undefined },
+    );
+  }, [engineModels, claudeLabels, task.modelId, locale]);
   const activeModel = task.modelId || engineModels[0]?.value || '';
   const effortOptions = useMemo(() => {
     const entry = engineModels.find((m) => m.value === activeModel);
@@ -1241,6 +1253,7 @@ function TaskForm({
                         onChange={(val) => pickModel(val)}
                         placeholder={t('cronModelDefault')}
                         className="w-full"
+                        listStyle="model"
                       />
                     </div>
                     <div>
@@ -1360,6 +1373,7 @@ function TaskForm({
               onChange={(val) => pickModel(val)}
               placeholder={t('cronModelDefault')}
               className="w-full"
+              listStyle="model"
             />
           </Field>
 

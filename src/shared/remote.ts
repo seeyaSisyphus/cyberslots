@@ -44,8 +44,15 @@ export * from './stt';
 
 export interface RemoteEngineModelOption {
   value: string;
+  /** 预拼长名（`provider / 展示名`）—— **语义保持不变**（旧 PWA bundle 读新桌面时
+   *  逐字节不变）。手机端用 `@shared/modelCatalog.modelOptionsFromWire` 在消费侧
+   *  剥成短名；`provider`/`providerLabel` 是给分组与组头用的加法字段。 */
   label: string;
   efforts: string[];
+  /** 引擎权威 provider id（分组键）。缺省 = 该引擎无 provider 概念（codex/claude/antigravity）。 */
+  provider?: string;
+  /** provider 友好名（组头文案）。缺省回落 provider。 */
+  providerLabel?: string;
 }
 
 /** 模型展示管理行（`visibility.rows`）：与桌面设置页的 `VisibilityRow` 同形同源。
@@ -1163,6 +1170,11 @@ export interface SessionRuntimeView {
      *  块」；有本表时分组以它为准，缺条目才回落 slug 前缀。值域 = 当前可见集合
      *  （控帧体积）。缺省 = 引擎未提供（其余引擎 slug 自带 provider 前缀，无需投影）。 */
     providers?: Record<string, string>;
+    /** providerNames：`provider id → 友好名`（**按 provider 键**，值域 = 当前可见
+     *  provider 集合，帧增量 ~5~20 条）。opencode 的 `providerName`（`Google AI
+     *  Studio`）与 `providerID`（`google`）不同名，只靠 slug 前缀会在同一台手机上
+     *  出现「设置页显示友好名、抽屉显示技术 id」两种组头。缺省 = 无友好名。 */
+    providerNames?: Record<string, string>;
     pending?: boolean;
   };
   /** 引擎后台任务计数（bgAlive/bgPending）：手机端「后台运行中」徽标与输入占位
@@ -1318,7 +1330,7 @@ export interface RemoteRaceGroup {
   activeAt?: number;
 }
 
-/** 手机端发令面板的赛马默认配置（race.defaults 响应）。 */
+/** 手机端赛马默认配置（race.defaults 响应与 settings 公开投影共用）。 */
 export interface RemoteRaceRoleDefault {
   engine: EngineId;
   modelId: string;
@@ -1404,7 +1416,7 @@ export interface PendingApproval {
    *  提问卡自由输入行的初始值；缺省 = 空（旧卡/其它引擎不带）。 */
   prefill?: string;
   toolCallId?: string;
-  options: { optionId: string; name: string; kind: string }[];
+  options: { optionId: string; name: string; kind: string; description?: string }[];
   origin?: 'engine' | 'browser' | 'computer';
   browserAction?: BrowserActionPreview;
   computerAction?: ComputerActionPreview;
@@ -1513,6 +1525,8 @@ export interface PublicSettings {
   defaultPermissionMode: PermissionMode;
   defaultPlanMode: boolean;
   engineOrder: EngineId[];
+  /** 赛马默认阵容与角色配置；与 race.defaults 共用同一白名单投影。 */
+  race: RemoteRaceDefaults;
   /** 命名多目录工作区实体（id/名称/目录数；目录路径不外发）——手机端首页工作区
    *  分组与创建抽屉共用，桌面改名/移除经 settings.updated 实时同步。 */
   workspaces: RemoteWorkspaceEntry[];

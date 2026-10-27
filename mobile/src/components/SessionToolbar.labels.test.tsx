@@ -79,8 +79,8 @@ describe('Claude 模型展示名（labels 投影消费）', () => {
     });
     expect(bodyText()).toContain('deepseek-chat（Sonnet）');
 
-    // 进入模型列表二级视图（仪表盘主模型行 onClick，非 button）
-    const mainRow = Array.from(document.querySelectorAll('div')).find((d) => d.className?.includes?.('cursor-pointer') && d.textContent?.includes('deepseek-chat（Sonnet）'));
+    // 进入模型列表二级视图（仪表盘主模型行，语义锚点）
+    const mainRow = document.querySelector('[data-model-dashboard-row]');
     act(() => {
       mainRow!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
@@ -141,7 +141,7 @@ describe('Claude 模型展示名（labels 投影消费）', () => {
     act(() => {
       trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
-    const mainRow = Array.from(document.querySelectorAll('div')).find((d) => d.className?.includes?.('cursor-pointer') && d.textContent?.includes('Global DeepSeek Flash'));
+    const mainRow = document.querySelector('[data-model-dashboard-row]');
     act(() => {
       mainRow!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
@@ -184,25 +184,75 @@ describe('Claude 模型展示名（labels 投影消费）', () => {
     const trigger = host.querySelector('button')!;
     expect(trigger.textContent).toBe('K3.1 Pro');
 
-    // 进入模型列表二级视图（仪表盘主模型行 onClick，非 button）
+    // 进入模型列表二级视图（仪表盘主模型行，语义锚点）
     act(() => {
       trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
-    const mainRow = Array.from(document.querySelectorAll('div')).find(
-      (d) => d.className?.includes?.('cursor-pointer') && d.textContent?.includes('K3.1 Pro'),
-    );
+    const mainRow = document.querySelector('[data-model-dashboard-row]');
     act(() => {
       mainRow!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
 
     // 两个组头（wb / kimi），且 GLM 5.3 与 Kimi K3 落在 wb 组容器内 ——
     // 修复前它们是第三个「空 group」容器（无组头），断言会红。
+    // 组头文案由共享 provider 友好名表决定（`kimi` → `Kimi`），分组键仍是权威 provider id。
     const list = document.querySelector('[data-model-list]')!;
-    const headers = Array.from(list.querySelectorAll('div')).filter((d) => d.className.includes('font-mono'));
-    expect(headers.map((h) => h.textContent)).toEqual(['wb', 'kimi']);
-    expect(list.children).toHaveLength(2);
-    expect(headers[0]!.parentElement!.textContent).toContain('GLM 5.3');
-    expect(headers[0]!.parentElement!.textContent).toContain('Kimi K3');
-    expect(headers[1]!.parentElement!.textContent).toContain('K3.1 Pro');
+    const groups = Array.from(list.querySelectorAll('[data-model-group]'));
+    expect(groups.map((g) => g.getAttribute('data-provider'))).toEqual(['wb', 'kimi']);
+    expect(groups.map((g) => g.getAttribute('data-group-count'))).toEqual(['4', '1']);
+    expect(groups[0]!.textContent).toContain('GLM 5.3');
+    expect(groups[0]!.textContent).toContain('Kimi K3');
+    expect(groups[1]!.textContent).toContain('K3.1 Pro');
+    expect(groups[1]!.textContent).toContain('Kimi');
+
+    // 当前值恰一行：淡金底衬 + 右侧 Accent 勾（契约 102）。
+    const currentRows = list.querySelectorAll('[data-model-option][data-current]');
+    expect(currentRows).toHaveLength(1);
+    expect(currentRows[0]!.getAttribute('data-value')).toBe('kimi/k3.1-pro');
+    expect(list.querySelectorAll('svg.lucide-check')).toHaveLength(1);
+  });
+
+  it('★ 搜索框可见性按**查询前**候选数（过滤后变少不能把搜索框自己弄没）', () => {
+    const nine = Array.from({ length: 9 }, (_, i) => `wb/m${i}`);
+    render(
+      baseRuntime({
+        models: {
+          current: nine[0]!,
+          available: nine,
+          providers: Object.fromEntries(nine.map((m) => [m, 'wb'])),
+          providerNames: { wb: 'WorkBuddy' },
+        },
+      }),
+    );
+    act(() => {
+      host.querySelector('button')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    act(() => {
+      document.querySelector('[data-model-dashboard-row]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const input = document.querySelector('[data-model-list]')!.parentElement!.querySelector('input') as HTMLInputElement | null;
+    expect(input, '9 条候选（>8）必须出搜索框').toBeTruthy();
+
+    // 输入一个把所有结果压到 1 条的查询：搜索框必须仍在（否则无法继续输入）。
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    act(() => {
+      setter?.call(input, 'm8');
+      input!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(document.querySelectorAll('[data-model-option]')).toHaveLength(1);
+    expect(document.querySelector('[data-model-list]')!.parentElement!.querySelector('input')).toBeTruthy();
+  });
+
+  it('候选 ≤ 8 时不出搜索框（阈值与共享 shouldShowModelSearch 同源）', () => {
+    const eight = Array.from({ length: 8 }, (_, i) => `wb/m${i}`);
+    render(baseRuntime({ models: { current: eight[0]!, available: eight } }));
+    act(() => {
+      host.querySelector('button')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    act(() => {
+      document.querySelector('[data-model-dashboard-row]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(document.querySelector('[data-model-list]')).toBeTruthy();
+    expect(document.querySelector('[data-model-list]')!.parentElement!.querySelector('input')).toBeNull();
   });
 });

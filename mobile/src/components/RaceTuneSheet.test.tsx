@@ -23,7 +23,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
 import RaceTuneSheet from './RaceTuneSheet';
 import { client } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
-import type { RemoteRaceGroup, RemoteRaceRoleConfig } from '../rpc/protocol';
+import type { RemoteRaceGroup, RemoteRaceRole, RemoteRaceRoleConfig } from '../rpc/protocol';
 
 const ROLES: Partial<Record<string, RemoteRaceRoleConfig>> = {
   racerA: { engine: 'codex', modelId: 'm' },
@@ -71,7 +71,12 @@ describe('RaceTuneSheet 按环节可调角色', () => {
       }
       if (method === 'engine.settingsCatalog') {
         return {
-          codex: { models: [{ value: 'm', label: 'm', efforts: [] }] },
+          codex: {
+            models: [
+              { value: 'm', label: 'm', efforts: [], provider: 'openai', providerLabel: 'OpenAI' },
+              { value: 'wb/glm-5.3', label: 'wb / GLM 5.3', efforts: [], provider: 'wb', providerLabel: 'WorkBuddy' },
+            ],
+          },
           kimi: { models: [{ value: 'k3', label: 'k3', efforts: [] }] },
           claude: { models: [{ value: 'opus', label: 'opus', efforts: [] }] },
         };
@@ -94,10 +99,10 @@ describe('RaceTuneSheet 按环节可调角色', () => {
     vi.restoreAllMocks();
   });
 
-  async function mount(g: RemoteRaceGroup): Promise<string> {
+  async function mount(g: RemoteRaceGroup, focusRole?: RemoteRaceRole): Promise<string> {
     root = createRoot(host);
     await act(async () => {
-      root!.render(<RaceTuneSheet race={g} open onClose={() => undefined} />);
+      root!.render(<RaceTuneSheet race={g} open onClose={() => undefined} focusRole={focusRole} />);
     });
     // 目录 effect 需再冲刷一拍（Promise.allSettled → setState）。
     await act(async () => {
@@ -149,5 +154,47 @@ describe('RaceTuneSheet 按环节可调角色', () => {
     expect(hasRoleRow('裁判')).toBe(false);
     expect(hasRoleRow('执行者')).toBe(false);
     expect(hasRoleRow('审计')).toBe(false);
+  });
+
+  it('focusRole 命中 → 只列该角色（角色卡 / 执行过程抽屉 ⚙ 预聚焦）', async () => {
+    await mount(race('judging'), 'racerB');
+    expect(hasRoleRow('选手 B')).toBe(true);
+    expect(hasRoleRow('选手 A')).toBe(false);
+    expect(hasRoleRow('裁判')).toBe(false);
+  });
+
+  it('focusRole 不在当前环节可调集 → 回落为全集（不出现空表单）', async () => {
+    await mount(race('planning'), 'auditor');
+    expect(hasRoleRow('选手 A')).toBe(true);
+    expect(hasRoleRow('选手 B')).toBe(true);
+  });
+
+  it('模型选择器：provider 组头 + 短名 + 当前值恰一行勾选（与对话内模型列表同源）', async () => {
+    await mount(race('building'));
+    // 模型 chip = 含 font-mono 展示名的那个按钮（引擎 chip / 思考档 chip 都没有）
+    const modelBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => b.querySelector('.font-mono') !== null && (b.textContent ?? '').includes('模型'),
+    );
+    expect(modelBtn, '执行者的模型 chip').toBeDefined();
+    await act(async () => {
+      modelBtn!.click();
+    });
+    await act(async () => {});
+
+    const list = document.body.querySelector('[data-model-list]');
+    expect(list, '模型选择器必须走共享 ModelList（契约 455）').toBeTruthy();
+    const groups = Array.from(list!.querySelectorAll('[data-model-group]'));
+    expect(groups.map((g) => g.getAttribute('data-provider'))).toEqual(['openai', 'wb']);
+    expect(groups[0]!.textContent).toContain('OpenAI');
+    expect(groups[1]!.textContent).toContain('WorkBuddy');
+    // 行内只留短名（组头已表达 provider）
+    const labels = Array.from(list!.querySelectorAll('[data-model-option]')).map((el) => (el.textContent ?? '').trim());
+    expect(labels).toContain('GLM 5.3');
+    expect(labels).not.toContain('wb / GLM 5.3');
+    // 当前值恰一行且打勾（契约 102）
+    const currentRows = Array.from(list!.querySelectorAll('[data-model-option][data-current]'));
+    expect(currentRows).toHaveLength(1);
+    expect(currentRows[0]!.getAttribute('data-value')).toBe('m');
+    expect(list!.querySelectorAll('svg.lucide-check')).toHaveLength(1);
   });
 });

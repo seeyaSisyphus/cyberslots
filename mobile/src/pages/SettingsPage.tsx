@@ -16,6 +16,9 @@ import { isValidSubagentModel, subagentCapability } from '@shared/subagentCapabi
 // 移动端 EngineId 是 string 别名（跨进程协议值不做收窄），@shared 的判定按引擎
 // union 收窄 → 调用处显式断言；未知引擎由各函数自身兜底。
 import { engineDisplayLabel, type EngineId as SharedEngineId } from '@shared/types';
+// 模型选择器条目的单一真源（短名 / provider 分组 / 隐藏过滤 / 当前值兜底）：与对话内
+// 模型列表、赛马、定时任务同一份实现（契约 202/455），本页不再自写 `modelOptionOf`。
+import { hiddenModelSlugs, modelOptionsFromWire, type ModelOption, type WireModelOption } from '@shared/modelCatalog';
 import {
   DEFAULT_DEVICE_MONITOR_CONFIG,
   DEVICE_DURATION_MAX_SEC,
@@ -30,9 +33,9 @@ import { EngineIcon } from '../components/EngineIcon';
 import { PushDeviceManager } from '../components/PushDeviceManager';
 import { InstallCard } from '../components/InstallCard';
 import { PushSettings } from '../components/PushSettings';
+import { RaceSettingsPanel } from '../components/RaceSettingsPanel';
 import { MobileSelect } from '../components/SelectSheet';
 import { ModelVisibilitySheet } from '../components/ModelVisibilitySheet';
-import { modelSlugProvider } from '../components/ModelList';
 import { Segmented } from '../components/Segmented';
 import { SubagentApplyStatusLine } from '../components/SubagentApplyStatusLine';
 import { client } from '../store/remoteStore';
@@ -43,7 +46,7 @@ import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 // 黑名单增量的合并真源：与主进程 `sanitizeRemotePublicPatch` 用的是**同一份**实现 ——
 // 本地乐观投影与服务端必须同口径，否则界面当场与权威值分叉。
 import { mergeHiddenModelsDelta } from '@shared/remote';
-import type { EngineId, PublicSettings, PublicSettingsPatch, PublicSTTSettings, RemoteEngineSettingsCatalog } from '../rpc/protocol';
+import type { EngineId, EngineInfo, PublicSettings, PublicSettingsPatch, PublicSTTSettings, RemoteEngineSettingsCatalog } from '../rpc/protocol';
 import { useHaptic, haptics } from '../hooks/useHaptic';
 import { copyText } from '../services/clipboard';
 
@@ -67,7 +70,7 @@ function formatBuildTime(raw: string): string {
 /** 引擎显示名 —— 直接用 `@shared/types` 的单一真源 `engineDisplayLabel`：
  *  别名安全（宿主仍旧版时 `omp-rpc` 也显示为「Oh My Pi」），未知 id 原样返回。 */
 
-type Category = 'general' | 'permissions' | 'context' | 'engines' | 'notifications' | 'tools' | 'info';
+type Category = 'general' | 'permissions' | 'context' | 'engines' | 'race' | 'notifications' | 'tools' | 'info';
 
 /** 引擎目录 RPC 显式超时：桌面侧要探 opencode/dsh 目录并 spawn `omp models --json`，
  *  实测 4–46s，吃默认 20s 会被砍掉（同 RPC 的 CronSheet/RaceFireSheet 都写了 30s）。 */
@@ -101,6 +104,7 @@ const CATEGORIES: CategoryItem[] = [
   { id: 'permissions', key: 'catPermissions' },
   { id: 'context', key: 'catContext' },
   { id: 'engines', key: 'catEngines' },
+  { id: 'race', key: 'settingsRace' },
   { id: 'notifications', key: 'catNotifications' },
   { id: 'tools', key: 'catTools' },
   { id: 'info', key: 'catDevice' },
@@ -111,7 +115,7 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
   // 它们原样挂进本地 settings（`{opencodeHiddenModelsDelta: {...}}`），既污染本地快照，
   // 又让下游 `settings.opencodeHiddenModels` 的语义变得可疑 —— 服务端同样要剥离
   //（`resolveHiddenModelsDeltaPatch`），两端同口径。
-  const { opencodeHiddenModelsDelta, ompHiddenModelsDelta, ...plain } = patch;
+  const { opencodeHiddenModelsDelta, ompHiddenModelsDelta, race: racePatch, ...plain } = patch;
   void opencodeHiddenModelsDelta;
   void ompHiddenModelsDelta;
   // engineDefaults 本地乐观投影：**刻意与服务端 sanitize 口径相反** —— 这里必须保留显式空串
@@ -181,6 +185,26 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
           : {}),
       }
     : prev.stt;
+  const race: PublicSettings['race'] = prev.race && racePatch
+    ? {
+        ...prev.race,
+        enableRacerC: racePatch.enableRacerC ?? prev.race.enableRacerC,
+        defaultPreJudgeMode: racePatch.defaultPreJudgeMode ?? prev.race.defaultPreJudgeMode,
+        defaultDesignateStrategy:
+          racePatch.defaultDesignateStrategy === null
+            ? undefined
+            : (racePatch.defaultDesignateStrategy ?? prev.race.defaultDesignateStrategy),
+        roles: { ...prev.race.roles },
+      }
+    : prev.race;
+  if (race && racePatch?.roles) {
+    for (const [role, entry] of Object.entries(racePatch.roles)) {
+      if (!entry) continue;
+      const key = role as keyof typeof race.roles;
+      const current = race.roles[key] ?? { engine: 'codex' as const, modelId: '', effort: '' };
+      race.roles[key] = { ...current, ...entry };
+    }
+  }
   return {
     ...prev,
     ...plain,
@@ -207,6 +231,7 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
     vision: patch.vision ? { ...prev.vision, ...patch.vision } : prev.vision,
     browserUse: patch.browserUse ? { ...prev.browserUse, ...patch.browserUse } : prev.browserUse,
     stt,
+    race,
     engineDefaults,
     subagentRoles,
     opencodeHiddenModels,
@@ -363,25 +388,6 @@ function EngineBuiltinAgentsBlock({
   );
 }
 
-/** 模型目录项 → 选择器选项：provider 分组与对话内模型选择器**同一口径**
- *  （`SessionToolbar.groupModels`：slug 的 `provider/` 前缀即分组键）。
- *  主进程目录 label 拼的是「provider / 展示名」，分组头已表达 provider →
- *  行内去掉同前缀，避免组头下每行再重复一遍。无斜杠的槽位（claude 别名 /
- *  `inherit`）不分组、原样展示。 */
-function modelOptionOf(m: { value: string; label: string }): { value: string; label: string; group?: string } {
-  const group = modelSlugProvider(m.value);
-  const prefix = group ? `${group} / ` : '';
-  // 大小写不敏感：opencode 的 label 用 providerName（`Anthropic / …`），slug 前缀是
-  // providerID（`anthropic`）—— 同一 provider 的两种写法，不能因大小写漏剥。
-  const bare =
-    prefix && m.label.toLowerCase().startsWith(prefix.toLowerCase()) ? m.label.slice(prefix.length) : m.label;
-  return {
-    value: m.value,
-    label: bare,
-    ...(group ? { group } : {}),
-  };
-}
-
 /** 子代理角色（引擎级作用域）：只提供模型覆盖，其余字段原样回传不丢。
  *  与桌面同源 —— 内置角色清单与「不覆盖」真值语义都来自 @shared，不另立一份。 */
 function SubagentRolesSection({
@@ -392,7 +398,7 @@ function SubagentRolesSection({
   modelLabels,
 }: {
   engine: EngineId;
-  models: ReadonlyArray<{ value: string; label: string }>;
+  models: readonly WireModelOption[];
   modelsAvailable: boolean;
   commit: (patch: PublicSettingsPatch) => void;
   modelLabels?: Record<string, string>;
@@ -429,18 +435,19 @@ function SubagentRolesSection({
   const scope = subagentCapability(engine)?.scope;
   /** 候选 = 主模型目录 ∩ 角色模型合法槽位：claude 的 'default'（跟随登录）只是
    *  主模型选择器槽位，写进 AgentDefinition 会被引擎拒绝 —— 判定单一真源在
-   *  @shared/subagentCapabilities，与桌面 Composer / SettingsSubagents 同口径。 */
-  const baseOptions = [
-    { value: 'inherit', label: t('engineDefaultFollow') },
-    ...models.filter((m) => isValidSubagentModel(engine as SharedEngineId, m.value)).map(modelOptionOf),
-  ];
+   *  @shared/subagentCapabilities，与桌面 Composer / SettingsSubagents 同口径。
+   *  条目派生（短名 + provider 组头）走共享 `modelOptionsFromWire`，哨兵 `inherit`
+   *  恒在首位（`withCurrent` 位置规则）。 */
+  const subagentModelEntries: WireModelOption[] = models.filter((m) =>
+    isValidSubagentModel(engine as SharedEngineId, m.value),
+  );
   /** 当前角色模型即使被隐藏也保留：目录已被服务端按展示黑名单过滤，缺了它选择器
    *  只剩「跟随引擎默认」，用户既看不到原模型也无法改回（与模型选择器同口径）。 */
-  const optionsFor = (current: string): typeof baseOptions => {
-    if (!current || current === 'inherit' || baseOptions.some((o) => o.value === current)) return baseOptions;
-    const group = modelSlugProvider(current);
-    return [{ value: current, label: current, ...(group ? { group } : {}) }, ...baseOptions];
-  };
+  const optionsFor = (current: string): ModelOption[] =>
+    modelOptionsFromWire(
+      [{ value: 'inherit', label: t('engineDefaultFollow') }, ...subagentModelEntries],
+      { current, sentinelValue: 'inherit' },
+    );
   /** 只有**内置** slug 才允许在「不覆盖」时被折掉（存储只留真覆盖，其余由
    *  mergedSubagentRoles 用内置默认补回）；自定义角色任何情况都不折。 */
   const builtinSlugs = new Set((BUILTIN_SUBAGENT_ROLES[engine as SharedEngineId] ?? []).map((r) => r.slug));
@@ -557,7 +564,7 @@ function KimiSubagentSection({ models }: { models: ReadonlyArray<{ value: string
       <SettingGroup>
         <SettingRow label={t('subagentModels')}>
           <MobileSelect title={t('subagentModels')} value={model} options={options} disabled={!cfg || saving}
-            onChange={(value) => void save({ model: value })} className="max-w-[190px]" />
+            onChange={(value) => void save({ model: value })} className="max-w-[190px]" listStyle="model" />
         </SettingRow>
         <SettingRow label={t('kimiSubagentForce')} hint={t('kimiSubagentForceHint')}>
           <Toggle checked={model !== 'inherit' && cfg?.force === true} disabled={!cfg || saving || model === 'inherit'}
@@ -769,6 +776,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState(false);
+  const [raceEngines, setRaceEngines] = useState<EngineInfo[]>([]);
   // 「下一次目录请求是否由重试触发」的一次性意图（ref）+ 非空计数（驱动 effect）：
   // 不能用 `retry > 0` 恒真 —— 置位后无复位路径，用户点过一次重试后本页每次进入
   // 「引擎」分类都会绕开桌面聚合缓存，反而让某引擎挂掉的机器反复重付段预算。
@@ -810,7 +818,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   };
 
   useEffect(() => {
-    if (category !== 'engines') return;
+    if (category !== 'engines' && category !== 'race') return;
     let cancelled = false;
     setCatalogLoading(true);
     setCatalogError(false);
@@ -819,11 +827,17 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
     // 60s 内重试永远得到同一份缺段目录。**首次不带** —— 首次也带就等于永不命中该缓存。
     const wantRefresh = catalogRefreshRef.current;
     catalogRefreshRef.current = false;
-    client
+    const catalogRequest = client
       .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', wantRefresh ? { refresh: true } : {}, CATALOG_TIMEOUT_MS)
       .then((c) => {
         if (!cancelled) setCatalog(c);
-      })
+      });
+    const enginesRequest = category === 'race'
+      ? client.call<EngineInfo[]>('engine.listAvailable', wantRefresh ? { force: true } : {}, 30_000).then((list) => {
+          if (!cancelled) setRaceEngines(Array.isArray(list) ? list : []);
+        })
+      : Promise.resolve();
+    void Promise.all([catalogRequest, enginesRequest])
       .catch(() => {
         // 静默降级会让模型下拉只剩「跟随引擎默认」、思考深度整行禁用，
         //  用户只会看到「改了没反应」→ 失败必须可见且可重试。
@@ -879,12 +893,21 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   const visibilityEngine =
     selectedEngine === 'opencode' || selectedEngine === 'omp' ? selectedEngine : null;
   const visibilityRows = catalog?.[selectedEngine]?.visibility?.rows ?? [];
-  const visibilityHidden =
+  /** 黑名单字段缺失（旧桌面未投影）= 只读态：`hiddenModelSlugs` 对缺失字段返回空表，
+   *  无法区分「没有该功能」与「一个都没隐藏」，故协议层的三态判定留在本处；
+   *  引擎 → 字段的派生本身已收口到 `@shared/modelCatalog`（单一真源）。 */
+  const hiddenFieldPresent =
     visibilityEngine === 'opencode'
-      ? settings.opencodeHiddenModels
+      ? settings.opencodeHiddenModels !== undefined
       : visibilityEngine === 'omp'
-        ? settings.ompHiddenModels
-        : undefined;
+        ? settings.ompHiddenModels !== undefined
+        : false;
+  // `hiddenModelSlugs` 的入参是「黑名单字段面」（`AppSettings` 与手机 `PublicSettings`
+  // 投影都结构满足），无需任何断言桥接。
+  const visibilityHidden =
+    visibilityEngine && hiddenFieldPresent
+      ? [...hiddenModelSlugs(settings, visibilityEngine)]
+      : undefined;
 
   return (
     <div className="mx-auto flex h-full w-full max-w-md flex-col text-ink">
@@ -1244,10 +1267,13 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                       <MobileSelect
                         title={t('engineDefaultModel')}
                         value={engineDef.modelId ?? ''}
-                        options={[
-                          { value: '', label: t('engineDefaultFollow') },
-                          ...engineModels.map(modelOptionOf),
-                        ]}
+                        options={modelOptionsFromWire(
+                          // 「跟随引擎默认」= 空串，由本处自行注入并恒在首位；`current`
+                          // 指向目录里已消失的 modelId 时由 `withCurrent` 补一条可读行
+                          // （排在哨兵之后）。
+                          [{ value: '', label: t('engineDefaultFollow') }, ...engineModels],
+                          { current: engineDef.modelId, sentinelValue: '' },
+                        )}
                         onChange={(modelId) => {
                           // 只提交被改引擎的条目（服务端按引擎合并），不把本地整表写回，
                           //  避免覆盖另一端刚改的其它引擎默认值。
@@ -1373,6 +1399,21 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
               />
             )}
           </>
+        )}
+
+        {category === 'race' && (
+          <RaceSettingsPanel
+            race={settings.race}
+            catalog={catalog}
+            catalogLoading={catalogLoading}
+            catalogError={catalogError}
+            engines={raceEngines}
+            onRetry={() => {
+              catalogRefreshRef.current = true;
+              setCatalogRetry((n) => n + 1);
+            }}
+            commit={commit}
+          />
         )}
 
         {category === 'notifications' && (

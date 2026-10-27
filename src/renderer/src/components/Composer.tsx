@@ -12,7 +12,6 @@ import ColumnOverlay from './ColumnOverlay';
 import { HeightMorph } from './HeightMorph';
 import {
   ArrowUp,
-  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -85,7 +84,15 @@ import AtFileMenu from './AtFileMenu';
 import { isAnnotationSelection, isRaceArtifactSelection, isTerminalSelection, selectionLineCount, selectionRangeLabel } from '../selections';
 import { CLAUDE_EFFORTS, EFFORTS, OMP_BASE_EFFORTS, resolveEffectiveEffort } from '../effort';
 import { activeFirstRoots } from '../workspaceContext';
-import { OMP_PROVIDER_LABELS, modelDisplayLabel } from './race/modelCatalogs';
+import { modelDisplayLabel } from './race/modelCatalogs';
+import {
+  filterModelOptions,
+  modelProviderLabel,
+  shouldShowModelSearch,
+  withCurrent,
+  type ModelOption,
+} from '@shared/modelCatalog';
+import { ModelList } from './ModelList';
 import { TREE_NODE_MIME } from './workspace/FileTree';
 import PlanWidget from './PlanWidget';
 import { resolveVisiblePlan } from '@shared/planVisibility';
@@ -2512,32 +2519,6 @@ export function ModelPicker({
     piModels,
     hidden: hiddenModelSlugs(settings, meta?.engine),
   });
-  const ompGroups = useMemo(() => {
-    if (!isOmp || !ompCatalog) return null;
-    const out = new Map<string, string[]>();
-    for (const slug of available) {
-      const entry = ompCatalog.models.find((m) => m.slug === slug);
-      const pid =
-        entry?.provider ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')).toLowerCase() : '');
-      const list = out.get(pid) ?? [];
-      list.push(slug);
-      out.set(pid, list);
-    }
-    return out;
-  }, [isOmp, ompCatalog, available]);
-  const ocGroups = useMemo(() => {
-    if (!isOpencode || !ocCatalog) return null;
-    const out = new Map<string, string[]>();
-    for (const slug of available) {
-      const entry = ocCatalog.models.find((m) => m.slug === slug);
-      const pname = entry?.providerName ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')) : 'Other');
-      const list = out.get(pname) ?? [];
-      list.push(slug);
-      out.set(pname, list);
-    }
-    return out;
-  }, [isOpencode, ocCatalog, available]);
-
   const [open, setOpen] = useState(false);
   const [cardView, setCardView] = useState<'dashboard' | 'models' | 'subagents'>('dashboard');
   const [expandedSlug, setExpandedSlug] = useState<string | null>(null);
@@ -2744,10 +2725,59 @@ export function ModelPicker({
       : available.filter((m) => m !== 'default');
   const subagentOptions = claudeSubagentOptions;
 
-  const ompGroupLabel = (pid: string): string => {
-    const entry = ompCatalog?.models.find((m) => m.provider === pid);
-    return OMP_PROVIDER_LABELS[pid] ?? entry?.providerName ?? pid;
-  };
+  /** omp 目录的 provider 友好名（`providerName` 实测多为空 → 只收非空值；
+   *  静态品牌表优先的回落链由 `@shared/modelCatalog.modelProviderLabel` 统一）。 */
+  const ompProviderNames: Record<string, string> = {};
+  for (const m of ompCatalog?.models ?? []) if (m.provider && m.providerName) ompProviderNames[m.provider] = m.providerName;
+
+  /** 「模型 & 思考深度」二级列表的候选项：运行时 `available`（顺序与可见集真源）
+   *  + 各引擎目录的短名 / provider 分组 / 行尾能力元数据。行渲染统一交给共享
+   *  `ModelList`（本文件不再自己画模型行）。 */
+  const modelChoices = (): ModelOption[] =>
+    available.map((slug) => {
+      const entry = entryOf(slug);
+      const oEntry = ompEntryOf(slug);
+      const ocEntry = ocEntryOf(slug);
+      const dEntry = isDsh ? dshCatalog?.models.find((m) => m.slug === slug) : undefined;
+      const pEntry = piCatalogEngine ? piModels.find((m) => m.slug === slug) : undefined;
+
+      let group = '';
+      let groupLabel = '';
+      if (isOmp) {
+        // 组头文案与赛马/设置/手机端同一份回落链（@shared/modelCatalog）。
+        group = oEntry?.provider ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')) : '');
+        groupLabel = group ? modelProviderLabel(group, ompProviderNames) : '';
+      } else if (isOpencode) {
+        group = ocEntry?.providerID ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')) : '');
+        groupLabel = group ? (ocEntry?.providerName ?? group) : '';
+      } else if (isDsh) {
+        group = dEntry?.provider ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')) : '');
+        groupLabel = group ? modelProviderLabel(group) : '';
+      } else if (piCatalogEngine) {
+        group = pEntry?.provider ?? (slug.includes('/') ? slug.slice(0, slug.indexOf('/')) : '');
+        groupLabel = group ? modelProviderLabel(group) : '';
+      } else if (meta?.engine === 'kimi') {
+        // kimi 的 provider 只认引擎目录的权威字段（slug 可能含空格/斜杠，不能拆）。
+        group = uiModels?.catalog?.find((m) => m.model === slug)?.provider ?? '';
+        groupLabel = group ? modelProviderLabel(group) : '';
+      }
+
+      const ctxWindow =
+        entry?.contextWindow ?? oEntry?.contextWindow ?? ocEntry?.contextWindow ?? dEntry?.contextWindow ?? pEntry?.contextWindow;
+      const image =
+        entry?.inputModalities?.includes('image') === true || ocEntry?.inputModalities?.includes('image') === true;
+      const metaInfo =
+        ctxWindow || image
+          ? { ...(ctxWindow ? { ctx: fmtCtxWindow(ctxWindow) } : {}), ...(image ? { image: true } : {}) }
+          : undefined;
+
+      return {
+        value: slug,
+        label: labelFor(slug),
+        ...(group ? { group, groupLabel: groupLabel || group } : {}),
+        ...(metaInfo ? { meta: metaInfo } : {}),
+      };
+    });
 
   return (
     <div className="relative min-w-0">
@@ -2892,160 +2922,70 @@ export function ModelPicker({
             )}
 
             {/* 状态 B: 主模型选择列表 (Model Catalog View) */}
-            {cardView === 'models' && (
-              <div className="flex flex-col">
-                {/* 1. 固顶吸顶导航栏（返回 + 搜索，不随列表滚动而滚出视口） */}
-                <div className="flex shrink-0 items-center gap-1.5 border-b border-line/60 px-2.5 pb-2 pt-1.5">
-                  <button
-                    onClick={() => {
-                      setCardView('dashboard');
-                      setModelQuery('');
-                    }}
-                    className="group flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-left text-ui transition hover:bg-bg-hover active:scale-[0.98]"
-                  >
-                    <ChevronLeft size={14} className="shrink-0 text-ink-faint transition-colors group-hover:text-ink" />
-                    <span className="font-medium text-[12.5px] text-ink">返回</span>
-                  </button>
-                  {/* 仅当设置后最终可见模型数 > 8 时才透出搜索框 */}
-                  {available.length > 8 ? (
-                    <div className="relative min-w-0 flex-1">
-                      <input
-                        type="text"
-                        autoFocus
-                        value={modelQuery}
-                        onChange={(e) => setModelQuery(e.target.value)}
-                        placeholder="搜索模型…"
-                        className="h-7 w-full rounded-lg border border-line/60 bg-bg pl-7 pr-6 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent/60"
-                      />
-                      <Search size={12} className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-ink-faint" />
-                      {modelQuery && (
-                        <button
-                          onMouseDown={(e) => e.preventDefault()}
-                          onClick={() => setModelQuery('')}
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 text-ink-faint hover:text-ink"
-                        >
-                          <X size={12} />
-                        </button>
-                      )}
-                    </div>
-                  ) : (
-                    <span className="ml-auto pr-1 text-[11px] font-medium text-ink-faint">{t('model')}</span>
-                  )}
+            {cardView === 'models' && (() => {
+              const choices = modelChoices();
+              const shown = filterModelOptions(choices, modelQuery);
+              return (
+                <div className="flex flex-col">
+                  {/* 1. 固顶吸顶导航栏（返回 + 搜索，不随列表滚动而滚出视口） */}
+                  <div className="flex shrink-0 items-center gap-1.5 border-b border-line/60 px-2.5 pb-2 pt-1.5">
+                    <button
+                      onClick={() => {
+                        setCardView('dashboard');
+                        setModelQuery('');
+                      }}
+                      data-nav="back"
+                      className="group flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-left text-ui transition hover:bg-bg-hover active:scale-[0.98]"
+                    >
+                      <ChevronLeft size={14} className="shrink-0 text-ink-faint transition-colors group-hover:text-ink" />
+                      <span className="font-medium text-[12.5px] text-ink">{t('back')}</span>
+                    </button>
+                    {/* 搜索框显隐按「查询前、隐藏过滤后、并入当前值后」的候选数判定：
+                        用过滤后的可见数会让用户打两个字就把搜索框自己弄消失。 */}
+                    {shouldShowModelSearch(choices.length) ? (
+                      <div className="relative min-w-0 flex-1">
+                        <input
+                          type="text"
+                          autoFocus
+                          value={modelQuery}
+                          onChange={(e) => setModelQuery(e.target.value)}
+                          placeholder={t('ocSearchModel')}
+                          className="h-7 w-full rounded-lg border border-line/60 bg-bg pl-7 pr-6 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent/60"
+                        />
+                        <Search size={12} className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-ink-faint" />
+                        {modelQuery && (
+                          <button
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => setModelQuery('')}
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 text-ink-faint hover:text-ink"
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="ml-auto pr-1 text-[11px] font-medium text-ink-faint">{t('model')}</span>
+                    )}
+                  </div>
+
+                  {/* 2. 独立滚动的模型列表区（max-h-80 语义保留在滚动容器上） */}
+                  <div className="min-h-0 max-h-80 overflow-y-auto overscroll-contain px-1.5 py-1">
+                    <ModelList
+                      items={shown}
+                      current={activeId}
+                      onPick={(v) => {
+                        pick(v);
+                        setCardView('dashboard');
+                        setModelQuery('');
+                        setHoveredSlug(null);
+                      }}
+                      onHover={setHoveredSlug}
+                      emptyText={t('ocNoMatch')}
+                    />
+                  </div>
                 </div>
-
-                {/* 2. 独立滚动的模型列表区 */}
-                <div className="min-h-0 max-h-80 overflow-y-auto overscroll-contain px-1.5 py-1">
-                  {(() => {
-                    const mq = modelQuery.trim().toLowerCase();
-                    const matches = (slug: string): boolean =>
-                      !mq || slug.toLowerCase().includes(mq) || labelFor(slug).toLowerCase().includes(mq);
-
-                    const modelRow = (m: string): JSX.Element => {
-                      const entry = entryOf(m);
-                      const oEntry = ompEntryOf(m);
-                      const ocEntry = ocEntryOf(m);
-                      const isCur = m === activeId;
-                      return (
-                        <button
-                          key={m}
-                          type="button"
-                          onClick={() => {
-                            pick(m);
-                            setCardView('dashboard');
-                            setModelQuery('');
-                            setHoveredSlug(null);
-                          }}
-                          onMouseEnter={() => setHoveredSlug(m)}
-                          onMouseLeave={() => setHoveredSlug((cur) => (cur === m ? null : cur))}
-                          className={`group flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left text-[12.5px] transition active:scale-[0.99] ${
-                            isCur
-                              ? 'bg-accent-soft text-accent font-medium'
-                              : 'text-ink hover:bg-bg-hover active:bg-bg-hover'
-                          }`}
-                        >
-                          <span className="min-w-0 flex-1 truncate font-normal leading-5">{labelFor(m)}</span>
-                          <div className="flex shrink-0 items-center gap-1.5">
-                            {entry && (
-                              <span className="flex items-center gap-1 font-mono text-[10px] text-ink-faint">
-                                {entry.contextWindow ? fmtCtxWindow(entry.contextWindow) : ''}
-                                {entry.inputModalities?.includes('image') && <ImageIcon size={10} />}
-                              </span>
-                            )}
-                            {!entry && oEntry?.contextWindow ? (
-                              <span className="font-mono text-[10px] text-ink-faint">{fmtCtxWindow(oEntry.contextWindow)}</span>
-                            ) : null}
-                            {!entry && !oEntry && ocEntry ? (
-                              <span className="flex items-center gap-1 font-mono text-[10px] text-ink-faint">
-                                {ocEntry.contextWindow ? fmtCtxWindow(ocEntry.contextWindow) : ''}
-                                {ocEntry.inputModalities?.includes('image') && <ImageIcon size={10} />}
-                              </span>
-                            ) : null}
-                            {isCur && <Check size={13} className="shrink-0 text-accent" strokeWidth={2.5} />}
-                          </div>
-                        </button>
-                      );
-                    };
-
-                    if (ompGroups) {
-                      const rendered = [...ompGroups.entries()]
-                        .map(([pid, slugs], groupIdx) => {
-                          const matchedSlugs = slugs.filter(matches);
-                          if (matchedSlugs.length === 0) return null;
-                          return (
-                            <div key={pid} className={groupIdx > 0 ? 'mt-1.5 pt-2 border-t border-line/30' : 'pt-0.5'}>
-                              <div className="flex items-center justify-between px-2.5 pb-1 pt-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
-                                <span>{ompGroupLabel(pid)}</span>
-                                <span className="text-[9.5px] font-normal text-ink-faint/70 tabular-nums">
-                                  {matchedSlugs.length}
-                                </span>
-                              </div>
-                              <div className="space-y-0.5">
-                                {matchedSlugs.map(modelRow)}
-                              </div>
-                            </div>
-                          );
-                        })
-                        .filter(Boolean);
-                      if (rendered.length === 0) {
-                        return <div className="px-3 py-6 text-center text-ui text-ink-faint">{t('ocNoMatch') || '无匹配模型'}</div>;
-                      }
-                      return <div className="space-y-0.5">{rendered}</div>;
-                    }
-                    if (ocGroups) {
-                      const rendered = [...ocGroups.entries()]
-                        .map(([pname, slugs], groupIdx) => {
-                          const matchedSlugs = slugs.filter(matches);
-                          if (matchedSlugs.length === 0) return null;
-                          return (
-                            <div key={pname} className={groupIdx > 0 ? 'mt-1.5 pt-2 border-t border-line/30' : 'pt-0.5'}>
-                              <div className="flex items-center justify-between px-2.5 pb-1 pt-0.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
-                                <span>{pname}</span>
-                                <span className="text-[9.5px] font-normal text-ink-faint/70 tabular-nums">
-                                  {matchedSlugs.length}
-                                </span>
-                              </div>
-                              <div className="space-y-0.5">
-                                {matchedSlugs.map(modelRow)}
-                              </div>
-                            </div>
-                          );
-                        })
-                        .filter(Boolean);
-                      if (rendered.length === 0) {
-                        return <div className="px-3 py-6 text-center text-ui text-ink-faint">{t('ocNoMatch') || '无匹配模型'}</div>;
-                      }
-                      return <div className="space-y-0.5">{rendered}</div>;
-                    }
-
-                    const filteredAvailable = available.filter(matches);
-                    if (filteredAvailable.length === 0) {
-                      return <div className="px-3 py-6 text-center text-ui text-ink-faint">{t('ocNoMatch') || '无匹配模型'}</div>;
-                    }
-                    return <div className="space-y-0.5 pt-0.5">{filteredAvailable.map(modelRow)}</div>;
-                  })()}
-                </div>
-              </div>
-            )}
+              );
+            })()}
 
             {/* 状态 C: 子代理分配列表 (Subagents View) */}
             {cardView === 'subagents' && (
@@ -3154,11 +3094,28 @@ export function ModelPicker({
                       </button>
                       {expanded && !subagentConflict && (
                         <div className="pb-1">
-                          {subagentOptions.map((m) => (
-                            <DropdownItem key={m} active={m === row.effective} onClick={() => { if (m !== row.effective) void setSubagentModel(sessionId, row.slug, m); setExpandedSlug(null); }}>
-                              <span className="pl-6">{m === 'inherit' ? subagentInheritLabel(t, subagentEngine, row.slug) : labelFor(m)}</span>
-                            </DropdownItem>
-                          ))}
+                          <ModelList
+                            className="pl-6"
+                            items={withCurrent(
+                              [
+                                { value: 'inherit', label: subagentInheritLabel(t, subagentEngine, row.slug) },
+                                ...subagentOptions
+                                  .filter((m) => m !== 'inherit')
+                                  .map((m) => ({ value: m, label: labelFor(m) })),
+                              ],
+                              row.effective,
+                              (value) => ({
+                                value,
+                                label: value === 'inherit' ? subagentInheritLabel(t, subagentEngine, row.slug) : labelFor(value),
+                              }),
+                              'inherit',
+                            )}
+                            current={row.effective}
+                            onPick={(m) => {
+                              if (m !== row.effective) void setSubagentModel(sessionId, row.slug, m);
+                              setExpandedSlug(null);
+                            }}
+                          />
                         </div>
                       )}
                     </div>
@@ -4379,7 +4336,7 @@ function ExpandDialog({
           e.preventDefault();
           e.dataTransfer.dropEffect = 'copy';
         }}
-        className="flex h-[70vh] w-[760px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in"
+        className="flex h-[70vh] w-[780px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in"
       >
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold">{t('longInputTitle')}</span>

@@ -28,6 +28,7 @@ import { isActiveBackgroundTask, isGenericBackgroundTask, type BackgroundTaskVie
 import { ENGINE_LABELS, OMP_BASE_EFFORTS } from '@shared/types';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
+import { filterHiddenSlugs, hiddenModelSlugs, visibleProviderNames } from '@shared/modelCatalog';
 import { normalizePermissionMode } from '@shared/permissionModes';
 import { SUBAGENT_APPLY_EVENT, normalizeSubagentApplyStatus } from '@shared/subagentApply';
 import {
@@ -78,15 +79,9 @@ import { InputUnlockManager } from './inputUnlock';
 import { ScreencastHub } from './screencastHub';
 const SCOPE = 'remote';
 
-/** 后台任务台账 → 远程投影（`SessionRuntimeView.backgroundTasks` 的唯一映射点）。
- *  只保留手机通用 rail 需要的任务与字段：先排除 Workflow / Tower 专属 rail 任务，
- *  再裁掉桌面专用的 outputTail / detail / lastEvent / parentId / source / engine，
- *  `link` 摊平成 toolCallId/messageId。
- *  `undefined` 字段不落键 —— 线上 JSON 更小，且与消费端「缺省 = 无值」同口径。
- *
- *  **时间口径（契约 347/44）**：`elapsedMs` / `settledAgoMs` 是**投影时刻现算的年龄**，
- *  不是起点时间戳。消费端以收帧时刻为锚点本地外推，绝不拿本机时钟减远端时间戳
- *  （双端不做 NTP 对齐）。`startedAt/updatedAt` 仍原样保留供对表，但不得用于本地减法。 */
+/** 后台台账 → 手机通用 rail：排除 Workflow / Tower 与桌面专用重字段，`link` 摊平；
+ *  缺省字段不落键。`elapsedMs` / `settledAgoMs` 是投影时刻年龄，消费端按收帧锚点外推，
+ *  不得本地减远端时间戳（契约 347/44）。 */
 export function projectRemoteBackgroundTasks(
   tasks: readonly BackgroundTaskView[],
   now: number = Date.now(),
@@ -1415,6 +1410,10 @@ export class RemoteService {
       }
       if (Object.keys(visible).length) models.providers = visible;
     }
+    // provider 友好名（按 provider 键）：opencode 的 providerName 与 providerID 不同名，
+    // 缺本表会让同一台手机的设置页与对话抽屉出现两种组头。
+    const providerNames = visibleProviderNames(models.available, providers, this.modelProviderNames[meta.engine]);
+    if (providerNames) models.providerNames = providerNames;
     let thinking = c.thinking ?? snap?.thinking;
     // 值域归属比对（omp/pi 的档位值域随模型变化）：快照带 model 标记时与**会话当前
     // 模型**不符即作废，空值域同样无效 —— 否则手机端在切模型后停留在上一个模型的
@@ -1530,21 +1529,12 @@ export class RemoteService {
     };
   }
 
-  /** 设置页隐藏模型黑名单过滤（与桌面 Composer/OpencodeModelPicker 同口径）。 */
+  /** 设置页隐藏模型黑名单过滤（与桌面 Composer / 赛马目录同口径）。 */
   private filterHiddenModels(meta: SessionMeta, available: string[]): string[] {
-    const s = this.deps.settings.get();
-    const hidden =
-      meta.engine === 'antigravity'
-        ? (s.antigravityHiddenModels ?? [])
-        : meta.engine === 'omp'
-          ? (s.ompHiddenModels ?? [])
-          : meta.engine === 'opencode'
-            ? (s.opencodeHiddenModels ?? [])
-            : [];
-    // `omp` 的黑名单是 `ompHiddenModels`。桌面 `Composer`/`modelCatalogs`/
-    // `rpcHandler` 目录段同口径。
-    if (hidden.length === 0) return available;
-    return available.filter((m) => m === meta.modelId || !hidden.includes(m));
+    // 「引擎 → 字段」派生与「当前值即使被隐藏也保留」收口到 `@shared/modelCatalog`
+    // （此前 rpcHandler / remoteService / SettingsView / modelPickerFallback 各写一份）。
+    // 当前值基准取 `meta.modelId`（契约 141 的 SSOT），不是投影出来的 `models.current`。
+    return filterHiddenSlugs(available, hiddenModelSlugs(this.deps.settings.get(), meta.engine), meta.modelId);
   }
 
   /** 不发 thinking.update 的引擎的思考档兜底（口径对齐桌面 effort.ts）：
@@ -1650,6 +1640,14 @@ export class RemoteService {
   setModelProviders(engine: EngineId, providers: Record<string, string>): void {
     if (Object.keys(providers).length === 0) delete this.modelProviders[engine];
     else this.modelProviders[engine] = providers;
+  }
+
+  /** `provider id → 友好名` 表（组头文案；opencode 的 providerName 唯一来源）。 */
+  private readonly modelProviderNames: Partial<Record<EngineId, Record<string, string>>> = {};
+
+  setModelProviderNames(engine: EngineId, names: Record<string, string>): void {
+    if (Object.keys(names).length === 0) delete this.modelProviderNames[engine];
+    else this.modelProviderNames[engine] = names;
   }
 
   /** 引擎模型目录的**暂定兜底**（契约 380：主进程投影，消费端不本地判定）。

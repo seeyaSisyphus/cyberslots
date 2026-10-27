@@ -36,6 +36,7 @@ import {
 } from '@shared/deviceMetrics';
 import { useRoleCatalogs } from './race/modelCatalogs';
 import { ANTIGRAVITY_LABELS } from './race/modelCatalogs';
+import { filterModelOptions, groupModelOptions, withCurrent } from '@shared/modelCatalog';
 import { useEscClose } from '../hooks/useEscClose';
 import { createPortal } from 'react-dom';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
@@ -3434,6 +3435,12 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
   const efforts = effortOptions(engine, def.modelId ?? '');
   // dsh 目录冷启动拉取在途（dsh web spawn 可达十几秒）——显「读取中」并禁用，防误判永远拉不到。
   const dshPending = engine === 'dsh' && dshCatalogLoading && !(dshCatalog && !dshCatalog.error && dshCatalog.models.length > 0);
+  // 哨兵「跟随引擎默认」在首；当前模型不在目录里时由共享 withCurrent 补在哨兵之后。
+  const modelItems = withCurrent(
+    [{ value: '', label: dshPending ? t('dshCatalogLoading') : t('engineDefaultFollow') }, ...models],
+    def.modelId,
+    (v) => ({ value: v, label: v }),
+  );
   // 未配置时的「实际会用什么」：取 dsh 清单里 isDefault 标记项（实测 = standard）。
   // 胶囊直接把它作为选中项，故不再需要「跟随默认」这种含糊文案。
   const dshDefaultPreset = dshCatalog?.presets.find((p) => p.isDefault) ?? dshCatalog?.presets[0];
@@ -3468,15 +3475,10 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
             value={def.modelId ?? ''}
             onChange={(v) => patch({ modelId: v, effort: '' })}
             disabled={dshPending}
+            items={modelItems}
+            searchPlaceholder={t('ocSearchModel')}
             className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:cursor-default disabled:opacity-40"
-          >
-            <option value="">{dshPending ? t('dshCatalogLoading') : t('engineDefaultFollow')}</option>
-            {models.map((m) => (
-              <option key={m.value} value={m.value}>
-                {m.label}
-              </option>
-            ))}
-          </Select>
+          />
         </label>
         {ENGINE_DEFAULTS_HINTS[engine]?.()}
         <label className="flex items-center gap-2">
@@ -4771,28 +4773,13 @@ export function ModelVisibility({
 
   const hidden = useMemo(() => new Set(hiddenList ?? []), [hiddenList]);
   const q = query.trim().toLowerCase();
-  const matched = useMemo(
-    () =>
-      q
-        ? rows.filter(
-          (m) =>
-            m.slug.toLowerCase().includes(q) ||
-            m.label.toLowerCase().includes(q) ||
-            m.providerName.toLowerCase().includes(q),
-        )
-        : rows,
-    [rows, q],
+  const optionRows = useMemo(
+    () => rows.map((m) => ({ ...m, value: m.slug, group: m.providerID, groupLabel: m.providerName })),
+    [rows],
   );
+  const matched = useMemo(() => filterModelOptions(optionRows, query), [optionRows, query]);
   /** provider 分组（保持目录顺序）。 */
-  const groups = useMemo(() => {
-    const out = new Map<string, { name: string; models: VisibilityRow[] }>();
-    for (const m of matched) {
-      const g = out.get(m.providerID) ?? { name: m.providerName, models: [] };
-      g.models.push(m);
-      out.set(m.providerID, g);
-    }
-    return out;
-  }, [matched]);
+  const groups = useMemo(() => groupModelOptions(matched), [matched]);
 
   const persist = (delta: HiddenModelsDelta): void => {
     // **只提交本次真正改动的那几个 slug**（增量），不再整表写回。
@@ -4843,9 +4830,10 @@ export function ModelVisibility({
       </div>
       <div className="mb-2 text-[12px] leading-5 text-ink-faint">{hint}</div>
       <div className="overflow-hidden rounded-lg border border-line bg-bg-input">
-        {[...groups.entries()].map(([providerID, g], i) => {
+        {groups.map((g, i) => {
+          const providerID = g.group;
           const open = !!q || expanded.has(providerID);
-          const shown = g.models.filter((m) => !hidden.has(m.slug)).length;
+          const shown = g.items.filter((m) => !hidden.has(m.slug)).length;
           return (
             <div key={providerID} className={i > 0 ? 'border-t border-line' : ''}>
               {/* 组头：折叠开关 + 可见计数 + 批量操作 */}
@@ -4854,16 +4842,16 @@ export function ModelVisibility({
                 onClick={() => toggleExpand(providerID)}
               >
                 <ChevronRight size={14} className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`} />
-                <span className="min-w-0 truncate text-ui font-medium">{g.name}</span>
+                <span className="min-w-0 truncate text-ui font-medium">{g.groupLabel}</span>
                 <span className={`text-[11.5px] ${shown === 0 ? 'text-warn' : 'text-ink-faint'}`}>
-                  {shown}/{g.models.length}
+                  {shown}/{g.items.length}
                 </span>
                 <span className="flex-1" />
                 <div className="flex items-center gap-1 opacity-0 transition group-hover:opacity-100">
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
-                      setProvider(g.models, true);
+                      setProvider(g.items, true);
                     }}
                     className="rounded-md px-2 py-1 text-[12px] text-ink-soft transition hover:bg-bg-active hover:text-ink"
                   >
@@ -4872,7 +4860,7 @@ export function ModelVisibility({
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
-                      setProvider(g.models, false);
+                      setProvider(g.items, false);
                     }}
                     className="rounded-md px-2 py-1 text-[12px] text-ink-soft transition hover:bg-bg-active hover:text-ink"
                   >
@@ -4882,7 +4870,7 @@ export function ModelVisibility({
               </div>
               {open && (
                 <div className="pb-1.5">
-                  {g.models.map((m) => {
+                  {g.items.map((m) => {
                     const off = hidden.has(m.slug);
                     return (
                       <div
@@ -4910,7 +4898,7 @@ export function ModelVisibility({
             </div>
           );
         })}
-        {!groups.size && <div className="px-3 py-2.5 text-[12px] text-ink-faint">{t('ocNoMatch')}</div>}
+        {groups.length === 0 && <div className="px-3 py-2.5 text-[12px] text-ink-faint">{t('ocNoMatch')}</div>}
       </div>
     </div>
   );
@@ -4993,6 +4981,11 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
             const d: RaceRoleDefaultSetting = race.roles['preJudge'] ?? { engine: 'codex', modelId: '', effort: '' };
             const mOpts = modelOptions(d.engine);
             const effOpts = effortOptions(d.engine, d.modelId);
+            const modelItems = withCurrent(
+              [{ value: '', label: t('raceFollowEngineDefault') }, ...mOpts],
+              d.modelId,
+              (v) => ({ value: v, label: v }),
+            );
             return (
               <div className="mt-2 grid grid-cols-[88px_1fr_1.4fr_110px] items-center gap-2">
                 <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey('preJudge'))}</span>
@@ -5011,16 +5004,10 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
                 <Select
                   value={d.modelId}
                   onChange={(v) => patchRole('preJudge', { modelId: v, effort: '' })}
-                  className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                >
-                  <option value="">{t('raceFollowEngineDefault')}</option>
-                  {d.modelId && !mOpts.some((o) => o.value === d.modelId) && <option value={d.modelId}>{d.modelId}</option>}
-                  {mOpts.map((o) => (
-                    <option key={o.value} value={o.value}>
-                      {o.label}
-                    </option>
-                  ))}
-                </Select>
+                  items={modelItems}
+                  searchPlaceholder={t('ocSearchModel')}
+                        className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
+                />
                 <Select
                   value={d.effort ?? ''}
                   onChange={(v) => patchRole('preJudge', { effort: v })}
@@ -5076,6 +5063,11 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
           const d: RaceRoleDefaultSetting = race.roles[role] ?? { engine: 'codex', modelId: '', effort: '' };
           const mOpts = modelOptions(d.engine);
           const effOpts = effortOptions(d.engine, d.modelId);
+          const modelItems = withCurrent(
+            [{ value: '', label: t('raceFollowEngineDefault') }, ...mOpts],
+            d.modelId,
+            (v) => ({ value: v, label: v }),
+          );
           return (
             <div key={role} className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_110px] items-center gap-2">
               <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey(role))}</span>
@@ -5094,16 +5086,10 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
               <Select
                 value={d.modelId}
                 onChange={(v) => patchRole(role, { modelId: v, effort: '' })}
-                className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
-              >
-                <option value="">{t('raceFollowEngineDefault')}</option>
-                {d.modelId && !mOpts.some((o) => o.value === d.modelId) && <option value={d.modelId}>{d.modelId}</option>}
-                {mOpts.map((o) => (
-                  <option key={o.value} value={o.value}>
-                    {o.label}
-                  </option>
-                ))}
-              </Select>
+                items={modelItems}
+                searchPlaceholder={t('ocSearchModel')}
+                    className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
+              />
               <Select
                 value={d.effort ?? ''}
                 onChange={(v) => patchRole(role, { effort: v })}

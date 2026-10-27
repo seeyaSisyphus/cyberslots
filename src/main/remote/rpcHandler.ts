@@ -31,6 +31,7 @@ import {
   coerceEngineId,
 } from '@shared/types';
 import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
+import { collectProviderNames, hiddenModelSlugs } from '@shared/modelCatalog';
 import { sanitizeCronTaskId } from '@shared/cronTaskId';
 import { inferDeathHypothesis } from '@shared/bootTrace';
 import { extractFileChips } from '@shared/fileChips';
@@ -95,6 +96,7 @@ import {
 } from '@shared/remote';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
+import { mergeRaceSettingsPatch, RACE_ADOPT_STRATEGIES, RACE_PRE_JUDGE_MODES } from '@shared/raceSettings';
 import { builtinAgentSwitchEngines, builtinAgentTakeoverEngines, changedSubagentRoleEngines } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { SUBAGENT_APPLY_RPC } from '@shared/subagentApply';
@@ -143,7 +145,7 @@ import { assertInside, gitBaseContent, gitStatusWithIgnored, listTree, pathExist
 import { inlineImageDataUrl, inlineImageMime } from '../engine/attachments';
 import { listDirs, listRoots, listStart } from './fsBrowse';
 import { DIFF_REMOTE_MAX_CHARS, FS_EDIT_MAX_BYTES, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, remoteFsKey, resolveSessionFs, sessionRootsOf } from './remoteFs';
-import { toPublicSettings, toRemoteCronTask, toRemoteMessageBody, toRemoteMessages, toRemoteWorkspaceEntry, toSafeMeta, toSessionDigest, toSessionSummary } from './settingsProjection';
+import { toPublicSettings, toRemoteCronTask, toRemoteMessageBody, toRemoteMessages, toRemoteRaceDefaults, toRemoteWorkspaceEntry, toSafeMeta, toSessionDigest, toSessionSummary } from './settingsProjection';
 import { toRemoteRaceGroup, buildRaceContextSeed } from './raceProjection';
 import { generateTitle } from '../titleGen';
 import type { DirectUsageRecorder } from '../usage/directUsage';
@@ -184,15 +186,6 @@ export function remoteTerminalKey(sessionId: string): string {
 /** session.send 系 fileAttachments（文件魔法贴路径）上限：单条消息最多引用 20 个文件。 */
 const MAX_FILE_ATTACHMENTS = 20;
 
-const RACE_PRE_JUDGE_MODES: readonly RacePreJudgeMode[] = ['off', 'suggest', 'auto', 'designate'];
-const RACE_ADOPT_STRATEGIES: readonly RaceAdoptStrategy[] = [
-  'adoptA',
-  'adoptB',
-  'adoptC',
-  'preferA',
-  'preferB',
-  'preferC',
-];
 const RACE_ARTIFACT_KINDS: readonly RemoteRaceArtifactKind[] = ['planA', 'planB', 'planC', 'rebuttalA', 'rebuttalB', 'rebuttalC', 'finalPlan', 'audit', 'preJudgeDetail'];
 
 export interface RpcCtx {
@@ -513,6 +506,11 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
     // 手机端曾用 undefined 表达「跟随引擎默认」，经 JSON 序列化丢键后
     // 被当作「未提供」→ 保留旧值，用户侧表现为「改了又弹回去」。
     patch.engineDefaults = mergeEngineDefaultsPatch(current.engineDefaults, p.engineDefaults);
+  }
+  if (p.race !== undefined) {
+    const race = mergeRaceSettingsPatch(current.race, p.race);
+    if (!race) return null;
+    patch.race = race;
   }
   if (p.kimiSubagentModel !== undefined) {
     const raw = p.kimiSubagentModel;
@@ -968,12 +966,15 @@ export class RpcHandler {
       return true;
     };
       const settings = this.deps.settings.get();
-      const hidden = new Set(settings.opencodeHiddenModels ?? []);
-      const ompHidden = new Set(settings.ompHiddenModels ?? []);
-      const agyHidden = new Set(settings.antigravityHiddenModels ?? []);
+      // 隐藏黑名单「引擎 → 字段」派生收口到 @shared/modelCatalog（此前 8 处各写一份）。
+      const hidden = new Set(hiddenModelSlugs(settings, 'opencode'));
+      const ompHidden = new Set(hiddenModelSlugs(settings, 'omp'));
+      const agyHidden = new Set(hiddenModelSlugs(settings, 'antigravity'));
       const out: RemoteEngineSettingsCatalog = {};
 
-    const modelOption = (value: string, label: string, efforts: string[]): RemoteEngineModelOption => ({ value, label, efforts });
+    // label 语义不变（预拼长名，兼容旧 PWA bundle）；provider/providerLabel 是加法字段
+    // （providerLabel 缺省时由消费端按静态 provider 表回落，见 @shared/modelCatalog）。
+    const modelOption = (value: string, label: string, efforts: string[], provider?: string, providerLabel?: string): RemoteEngineModelOption => ({ value, label, efforts, provider, providerLabel });
 
     for (const engine of REMOTE_ENGINE_IDS) {
       // 载荷契约：段不可得 → 不下发该键（手机端据此区分「确实没有该引擎目录」与
@@ -984,20 +985,23 @@ export class RpcHandler {
       if (engine === 'codex') {
         models = (snap.codex.catalogModels ?? []).map((m) => modelOption(m.slug, m.displayName ?? m.slug, m.efforts?.length ? m.efforts : ['low', 'medium', 'high', 'xhigh']));
       } else if (engine === 'kimi') {
+        // kimi 的模型 id 是 config.toml 别名键（可无 `/`）→ provider 只能来自 config 分组。
+        const kimiProviderOf = new Map<string, string>();
+        for (const provider of snap.kimi.providers ?? []) for (const model of provider.models) kimiProviderOf.set(model.alias, provider.id);
         const aliases = [...new Set((snap.kimi.providers ?? []).flatMap((p) => p.models.map((m) => m.alias)))];
         models = aliases.map((a) => {
           const entry = (snap.kimi.providers ?? []).flatMap((p) => p.models).find((m) => m.alias === a);
-          return modelOption(a, a, entry?.efforts?.length && entry.efforts.length >= 2 ? entry.efforts : []);
+          return modelOption(a, a, entry?.efforts?.length && entry.efforts.length >= 2 ? entry.efforts : [], kimiProviderOf.get(a));
         });
       } else if (engine === 'opencode') {
         models = (ocCatalog?.models ?? [])
           .filter((m) => !hidden.has(m.slug))
-          .map((m) => modelOption(m.slug, `${m.providerName ?? m.providerID} / ${m.displayName ?? m.modelID}`, m.efforts ?? []));
+          .map((m) => modelOption(m.slug, `${m.providerName ?? m.providerID} / ${m.displayName ?? m.modelID}`, m.efforts ?? [], m.providerID, m.providerName ?? m.providerID));
       } else if (engine === 'omp') {
         // 目录来自 `omp models --json`，黑名单是 `ompHiddenModels`。
         models = (ompCatalog?.models ?? [])
           .filter((m) => !ompHidden.has(m.slug))
-          .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.reasoning === false ? [] : m.efforts?.length ? ['off', 'auto', ...m.efforts] : ['off', 'auto']));
+          .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.reasoning === false ? [] : m.efforts?.length ? ['off', 'auto', ...m.efforts] : ['off', 'auto'], m.provider));
       } else if (engine === 'antigravity') {
         const staticModels: RemoteEngineModelOption[] = [
           modelOption('claude-sonnet-4-6', 'Claude Sonnet 4.6 (Thinking)', ['low', 'medium', 'high']),
@@ -1021,13 +1025,13 @@ export class RpcHandler {
         models = base.map((m) => modelOption(m.value, m.label, ['low', 'medium', 'high', 'xhigh', 'max']));
       } else if (engine === 'pi') {
         models = (getPiCatalog()?.models ?? []).map((m) =>
-          modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.thinkingLevels),
+          modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.thinkingLevels, m.provider),
         );
       } else if (engine === 'dsh') {
         // segUsable 已放行「带 error 但有 presets」的情形 → models 恒取空表，
         // presets 仍在下发（见下方分支）。加 error 守卫是防目录解析出半截数据。
         models = (dshCatalog && !dshCatalog.error ? dshCatalog.models : [])
-          .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.model}`, m.efforts ?? []));
+          .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.model}`, m.efforts ?? [], m.provider));
       }
       out[engine] = {
         models,
@@ -1076,6 +1080,9 @@ export class RpcHandler {
           : {}),
       };
     }
+    // provider 友好名（opencode 的 providerName ≠ providerID）：对话抽屉与设置页组头同源。
+    const ocProviderNames = collectProviderNames(ocCatalog?.models ?? []);
+    if (Object.keys(ocProviderNames).length) this.deps.service.setModelProviderNames('opencode', ocProviderNames);
     return { data: out, pending };
   }
 
@@ -1123,6 +1130,8 @@ export class RpcHandler {
         return this.raceDismissPreJudge(params);
       case 'race.updateRole':
         return this.raceUpdateRole(params);
+      case 'race.stopRole':
+        return this.raceStopRole(params);
       case 'race.restartPlanning':
         return this.raceRestartPlanning(params);
       case 'race.rerunJudge':
@@ -1428,21 +1437,7 @@ export class RpcHandler {
 
   /** race.defaults — 手机发令面板默认配置（只投影展示/回传所需字段）。 */
   private raceDefaults(): RemoteRaceDefaults {
-    const raceSettings = this.deps.settings.get().race;
-    const roles: RemoteRaceDefaults['roles'] = {};
-    for (const [key, value] of Object.entries(raceSettings.roles)) {
-      roles[key as RaceRole] = {
-        engine: value.engine,
-        modelId: value.modelId,
-        effort: value.effort,
-      };
-    }
-    return {
-      enableRacerC: raceSettings.enableRacerC,
-      defaultPreJudgeMode: raceSettings.defaultPreJudgeMode,
-      defaultDesignateStrategy: raceSettings.defaultDesignateStrategy,
-      roles,
-    };
+    return toRemoteRaceDefaults(this.deps.settings.get().race);
   }
 
   /** race.create — 手机端发起赛马：自动信任、自动上下文、仅图片附件。 */
@@ -1777,6 +1772,20 @@ export class RpcHandler {
     const modelId = typeof raw.modelId === 'string' ? raw.modelId.trim().slice(0, 200) : prev?.modelId ?? '';
     const effort = typeof raw.effort === 'string' && raw.effort.trim() ? raw.effort.trim().slice(0, 64) : undefined;
     race.updateRole(group.id, role as RaceRole, { engine, modelId, effort });
+    return toRemoteRaceGroup(group, this.deps.sessions);
+  }
+
+  /** race.stopRole — 单角色停止（只中止该角色当前回合，不终止整场赛马）。
+   *  与 race.stop（cancel → 整场 aborted）严格区分；无在飞回合按无效状态拒绝
+   *  （不假成功：手机端据此如实报错而不是静默什么都不做）。 */
+  private raceStopRole(params: Record<string, unknown>): RemoteRaceGroup {
+    const { race, group } = this.requireRace(params.raceId);
+    const role = params.role;
+    if (typeof role !== 'string' || !(RACE_ROLES as readonly string[]).includes(role)) {
+      throw new RemoteError(-32602, 'invalid_params: role');
+    }
+    this.assertRaceCommand(group, { type: 'stopRole', role: role as RaceRole });
+    if (!race.stopRole(group.id, role as RaceRole)) throw new RemoteError(4009, 'race_invalid_state');
     return toRemoteRaceGroup(group, this.deps.sessions);
   }
 

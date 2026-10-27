@@ -85,11 +85,12 @@ async function openModelsView(container: HTMLElement): Promise<void> {
   });
 }
 
-/** 模型列表滚动区（`.max-h-80` = 列表容器；触发胶囊里的当前模型名不在此区域内，
- *  所以「当前模型是否真的进了列表」必须在这里断言，否则会被胶囊文字假绿）。 */
+/** 模型列表本体（共享 `ModelList` 的 `[data-model-list]`；触发胶囊里的当前模型名
+ *  不在此区域内，所以「当前模型是否真的进了列表」必须在这里断言，否则会被胶囊
+ *  文字假绿）。 */
 function modelsListText(): string {
-  const list = document.querySelector('.max-h-80');
-  expect(list, '未找到模型列表滚动区（picker 结构变了？）').not.toBeNull();
+  const list = document.querySelector('[data-model-list]');
+  expect(list, '未找到模型列表（picker 结构变了？）').not.toBeNull();
   return list!.textContent ?? '';
 }
 

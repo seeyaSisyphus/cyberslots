@@ -30,6 +30,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, Eye, EyeOff, Search, X } from 'lucide-react';
 
 import { fmtCtxWindow } from '@shared/format';
+import { filterModelOptions, groupModelOptions, type ModelOption } from '@shared/modelCatalog';
 import { hiddenModelsDeltaForToggle, type HiddenModelsDelta } from '@shared/remote';
 
 import { BrandSpinner } from './BrandSpinner';
@@ -45,27 +46,32 @@ export interface VisibilityGroup {
   rows: RemoteVisibilityRow[];
 }
 
-/** provider 分组，保持目录顺序（Map 插入序）—— 对齐桌面 SettingsView 的 groups memo。 */
-export function buildVisibilityGroups(rows: RemoteVisibilityRow[]): VisibilityGroup[] {
-  const out = new Map<string, VisibilityGroup>();
-  for (const r of rows) {
-    const g = out.get(r.providerID) ?? { providerID: r.providerID, name: r.providerName || r.providerID, rows: [] };
-    g.rows.push(r);
-    out.set(r.providerID, g);
-  }
-  return [...out.values()];
+/** 展示管理行 → 共享选择器条目：分组/过滤走 `@shared/modelCatalog`（与桌面设置页、
+ *  对话内模型列表同一份实现），行渲染仍是本组件自有（眼睛开关 / 折叠 / 批量语义不同）。 */
+type VisibilityRowOption = RemoteVisibilityRow & ModelOption;
+
+function toVisibilityOption(r: RemoteVisibilityRow): VisibilityRowOption {
+  return {
+    ...r,
+    value: r.slug,
+    label: r.label,
+    group: r.providerID,
+    groupLabel: r.providerName || r.providerID,
+  };
 }
 
-/** 命中 slug / 展示名 / provider 名三处（对齐桌面 filter 口径）。 */
+/** provider 分组，保持目录顺序（首次出现序）—— 分组真源在 `groupModelOptions`。 */
+export function buildVisibilityGroups(rows: RemoteVisibilityRow[]): VisibilityGroup[] {
+  return groupModelOptions(rows.map(toVisibilityOption)).map((g) => ({
+    providerID: g.group,
+    name: g.groupLabel,
+    rows: g.items,
+  }));
+}
+
+/** 命中 slug / 展示名 / provider 名三处（`filterModelOptions` 的三字段口径）。 */
 export function filterVisibilityRows(rows: RemoteVisibilityRow[], query: string): RemoteVisibilityRow[] {
-  const q = query.trim().toLowerCase();
-  if (!q) return rows;
-  return rows.filter(
-    (r) =>
-      r.slug.toLowerCase().includes(q) ||
-      r.label.toLowerCase().includes(q) ||
-      r.providerName.toLowerCase().includes(q),
-  );
+  return filterModelOptions(rows.map(toVisibilityOption), query);
 }
 
 export function ModelVisibilitySheet({

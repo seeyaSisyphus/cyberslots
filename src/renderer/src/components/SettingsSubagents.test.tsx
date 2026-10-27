@@ -166,24 +166,29 @@ describe('子代理角色模型列表：跟随模型展示黑名单', () => {
   const CATALOG = {
     models: [{ slug: 'wb/g:glm-5.3' }, { slug: 'wb/g:gpt-6-luna' }, { slug: 'wb/g:deepseek-flash' }],
   };
-  /** 打开「当前值 = current」那一行的下拉，返回弹层里的选项文本。 */
+  /** 打开「当前值 = current」那一行的下拉，返回弹层里的选项 value（语义断言：
+   *  展示名已改短名，不再拿文本匹配 slug）。 */
   const openRowMenu = async (current: string): Promise<string[]> => {
     const combos = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="combobox"]'));
-    const btn = combos.find((b) => (b.textContent ?? '').includes(current));
+    // 触发钮显示短名（`g:glm-5.3`），不再是裸 slug；按 slug 末段（短名的一部分）命中。
+    const short = current.includes('/') ? current.slice(current.lastIndexOf('/') + 1) : current;
+    const btn = combos.find((b) => (b.textContent ?? '').includes(short)) ?? combos[0];
     expect(btn, `未找到当前值为 ${current} 的触发钮`).toBeTruthy();
     await act(async () => {
       btn!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
     });
     const menu = document.body.querySelector<HTMLElement>('[role="listbox"]');
     expect(menu).toBeTruthy();
-    return Array.from(menu!.querySelectorAll<HTMLElement>('[role="option"]')).map((o) => (o.textContent ?? '').trim());
+    return Array.from(menu!.querySelectorAll<HTMLElement>('[role="option"]')).map(
+      (o) => o.getAttribute('data-value') ?? '',
+    );
   };
 
-  it('★ 纯函数：隐藏项剔除，当前项（即使被隐藏）保留在首位', () => {
+  it('★ 纯函数：隐藏项剔除，当前项（即使被隐藏）保留在哨兵之后', () => {
     const base = ['inherit', 'wb/a', 'wb/b', 'wb/c'];
-    expect(subagentModelOptions(base, new Set(['wb/b']), 'inherit')).toEqual(['inherit', 'wb/a', 'wb/c']);
-    expect(subagentModelOptions(base, new Set(['wb/b']), 'wb/b')).toEqual(['wb/b', 'inherit', 'wb/a', 'wb/c']);
-    expect(subagentModelOptions(base, new Set(['wb/b', 'wb/c']), 'wb/c')).toEqual(['wb/c', 'inherit', 'wb/a']);
+    expect(subagentModelOptions(base, ['wb/b'], 'inherit')).toEqual(['inherit', 'wb/a', 'wb/c']);
+    expect(subagentModelOptions(base, ['wb/b'], 'wb/b')).toEqual(['inherit', 'wb/b', 'wb/a', 'wb/c']);
+    expect(subagentModelOptions(base, ['wb/b', 'wb/c'], 'wb/c')).toEqual(['inherit', 'wb/c', 'wb/a']);
   });
 
   it('★ omp 卡：隐藏项不进下拉；当前角色的隐藏模型仍可选', async () => {

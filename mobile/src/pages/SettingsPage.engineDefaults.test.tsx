@@ -208,6 +208,47 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     expect(updateSettings).toHaveBeenLastCalledWith({ engineDefaults: { codex: { modelId: '', effort: '' } } });
   });
 
+  it('引擎默认模型：wire provider 分组 + 短名 + 「跟随引擎默认」哨兵在首位（kimi 无 `/` 别名也归组）', async () => {
+    // kimi 的模型 id 是 config.toml 别名键（`GLM 5.3` 可无 `/`）：只靠 slug 前缀分组
+    // 会拆出一个无组头的中间块，权威分组键必须来自 wire 的 `provider`。
+    useRemoteStore.setState({
+      settings: baseSettings({ engineOrder: ['kimi'], engineDefaults: { kimi: { modelId: 'GLM 5.3', effort: '' } } }),
+    });
+    callSpy.mockResolvedValue({
+      kimi: {
+        models: [
+          { value: 'wb/deepseek-flash', label: 'wb / deepseek-flash', efforts: [], provider: 'wb', providerLabel: 'WorkBuddy' },
+          { value: 'GLM 5.3', label: 'GLM 5.3', efforts: [], provider: 'wb', providerLabel: 'WorkBuddy' },
+          { value: 'Kimi K3', label: 'Kimi K3', efforts: [], provider: 'kimi', providerLabel: 'Kimi' },
+        ],
+        defaultEfforts: [],
+      },
+    });
+    await openEngines();
+    await click(buttonsIn(host, 'GLM 5.3')[0]);
+
+    const list = document.body.querySelector('[data-model-list]');
+    expect(list).toBeTruthy();
+    // 首个分组容器 = 无 provider 的「跟随引擎默认」哨兵（无组头）；其余按 wire provider 分组。
+    const groups = Array.from(list!.querySelectorAll('[data-model-group]'));
+    expect(groups.map((g) => g.getAttribute('data-provider'))).toEqual(['', 'wb', 'kimi']);
+    expect(groups.map((g) => g.getAttribute('data-group-count'))).toEqual(['1', '2', '1']);
+    expect(groups[1]!.textContent).toContain('WorkBuddy');
+    expect(groups[2]!.textContent).toContain('Kimi');
+
+    // 行内只留短名（组头已表达 provider）
+    const labels = Array.from(list!.querySelectorAll('[data-model-option]')).map((el) => (el.textContent ?? '').trim());
+    expect(labels).toContain('deepseek-flash');
+    expect(labels).not.toContain('wb / deepseek-flash');
+
+    // 「跟随引擎默认」= 空串哨兵恒在首位；当前值恰一行且勾在 GLM 5.3 上。
+    const values = Array.from(list!.querySelectorAll('[data-model-option]')).map((el) => el.getAttribute('data-value'));
+    expect(values[0]).toBe('');
+    const currentRows = Array.from(list!.querySelectorAll('[data-model-option][data-current]'));
+    expect(currentRows).toHaveLength(1);
+    expect(currentRows[0]!.getAttribute('data-value')).toBe('GLM 5.3');
+  });
+
   it('Pi：默认模型/思考档消费主进程目录投影，子代理区按能力表整体隐藏', async () => {
     useRemoteStore.setState({
       settings: baseSettings({
@@ -226,6 +267,9 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
             value: 'anthropic/claude-sonnet',
             label: 'anthropic / Claude Sonnet',
             efforts: ['low', 'high', 'max'],
+            // 主进程投影的加法字段（分组键 + 组头友好名）：短名由消费侧剥前缀派生。
+            provider: 'anthropic',
+            providerLabel: 'Anthropic',
           },
         ],
         defaultEfforts: [],
@@ -279,15 +323,15 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
 
   it('子代理模型选择器与对话内同口径：按 provider 分组，行内不再重复 provider', async () => {
     // 手机端子代理角色模型过去是平铺列表（无 provider 分类、每行重复「provider / 名称」），
-    // 与对话内模型选择器（SessionToolbar.groupModels 按 slug 前缀分组）不一致。
-    // 分组键与那边**同一口径**：slug 的 `provider/` 前缀。
+    // 与对话内模型选择器（SessionToolbar 按权威 provider 分组）不一致。
+    // 现在两端共用 `modelOptionsFromWire`：wire 的 provider/providerLabel 是分组与组头真源。
     useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['omp'] }) });
     callSpy.mockResolvedValue({
       'omp': {
         models: [
-          { value: 'google-antigravity/claude-opus-4-6', label: 'google-antigravity / Claude Opus 4.6', efforts: ['low'] },
-          { value: 'wb/g:deepseek-flash', label: 'wb / DeepSeek Flash', efforts: ['low'] },
-          { value: 'wb/glm-5.3', label: 'wb / GLM 5.3', efforts: ['low'] },
+          { value: 'google-antigravity/claude-opus-4-6', label: 'google-antigravity / Claude Opus 4.6', efforts: ['low'], provider: 'google-antigravity', providerLabel: 'Antigravity' },
+          { value: 'wb/g:deepseek-flash', label: 'wb / DeepSeek Flash', efforts: ['low'], provider: 'wb', providerLabel: 'WorkBuddy' },
+          { value: 'wb/glm-5.3', label: 'wb / GLM 5.3', efforts: ['low'], provider: 'wb', providerLabel: 'WorkBuddy' },
         ],
         defaultEfforts: [],
       },
@@ -296,18 +340,31 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     await click(roleTrigger('Reviewer'));
 
     const text = sheetText('Reviewer');
-    expect(text).toContain('google-antigravity'); // 组头 = provider 前缀
-    expect(text).toContain('wb');
     expect(text).toContain('Claude Opus 4.6'); // 行内只留展示名
+    expect(text).toContain('DeepSeek Flash');
     expect(text).not.toContain('google-antigravity / Claude Opus 4.6');
     expect(text).not.toContain('wb / DeepSeek Flash');
     // ★ 用的是**共享渲染件**（不是各写一份）：对话内模型抽屉与设置页同源。
     expect(document.body.querySelector('[data-model-list]')).toBeTruthy();
-    // 组头是等宽小字（模型列表 idiom），与对话内抽屉一致。
-    const groupHead = Array.from(document.body.querySelectorAll('div')).find(
-      (d) => d.className.includes('font-mono') && (d.textContent ?? '').trim() === 'google-antigravity',
+
+    // 组头 = provider 友好名（providerLabel），分组键仍是权威 provider id（首次出现序）。
+    // 首个分组容器是无 provider 的「不覆盖」哨兵（无组头）。
+    const groups = Array.from(document.body.querySelectorAll('[data-model-list] [data-model-group]'));
+    expect(groups.map((g) => g.getAttribute('data-provider'))).toEqual(['', 'google-antigravity', 'wb']);
+    expect(groups.map((g) => g.getAttribute('data-group-count'))).toEqual(['1', '1', '2']);
+    expect(groups[1]!.textContent).toContain('Antigravity');
+    const groupHead = document.body.querySelector('[data-model-list] [data-model-group-header="google-antigravity"]');
+    expect(groupHead, '组头必须是等宽小字（模型列表 idiom）').toBeTruthy();
+    expect(groupHead!.className).toContain('font-mono');
+
+    // 当前值恰一行（未覆盖角色 = 「不覆盖」哨兵，且它必须留在首位）。
+    const currentRows = Array.from(document.body.querySelectorAll('[data-model-list] [data-model-option][data-current]'));
+    expect(currentRows).toHaveLength(1);
+    expect(currentRows[0]!.getAttribute('data-value')).toBe('inherit');
+    const values = Array.from(document.body.querySelectorAll('[data-model-list] [data-model-option]')).map((el) =>
+      el.getAttribute('data-value'),
     );
-    expect(groupHead).toBeTruthy();
+    expect(values[0], '「不覆盖」哨兵恒在首位（withCurrent 位置规则）').toBe('inherit');
   });
 
   it('★ 子代理角色当前模型被隐藏（不在服务端目录里）→ 仍保留可选，不静默回落', async () => {

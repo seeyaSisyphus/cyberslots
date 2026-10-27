@@ -15,6 +15,7 @@ import { Check, ChevronDown, ChevronRight, X } from 'lucide-react';
 
 import { useLocale, useT } from '../i18n';
 import { claudeModelLabel } from '@shared/claudeModelLabels';
+import { modelDisplayLabel, modelOptionsFromWire } from '@shared/modelCatalog';
 import { engineLabel as getEngineLabel, type EngineId as SharedEngineId } from '@shared/types';
 import { tuneableRolesForStage } from '@shared/race';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -46,10 +47,13 @@ export default function RaceTuneSheet({
   race,
   open,
   onClose,
+  focusRole,
 }: {
   race: RemoteRaceGroup;
   open: boolean;
   onClose: () => void;
+  /** 从角色卡 / 执行过程抽屉进入时预聚焦该角色（只呈现它）；不传 = 当前环节全集。 */
+  focusRole?: RemoteRaceRole;
 }): JSX.Element | null {
   const t = useT();
   const [locale] = useLocale();
@@ -57,11 +61,11 @@ export default function RaceTuneSheet({
   const showToast = useRemoteStore((s) => s.showToast);
 
   // 可调角色：共享真源按当前环节过滤，再滤掉未配置的角色（未启用的选手 C /
-  // 已剔除选手不显示，与编排器一致）。
-  const tuneRoles = useMemo<TuneRole[]>(
-    () => tuneableRolesForStage(race.stage, race.eliminated).filter((r) => !!race.roles[r]) as TuneRole[],
-    [race.stage, race.eliminated, race.roles],
-  );
+  // 已剔除选手不显示，与编排器一致）。focusRole 命中时只呈现该角色。
+  const tuneRoles = useMemo<TuneRole[]>(() => {
+    const allowed = tuneableRolesForStage(race.stage, race.eliminated).filter((r) => !!race.roles[r]) as TuneRole[];
+    return focusRole && allowed.includes(focusRole) ? [focusRole] : allowed;
+  }, [race.stage, race.eliminated, race.roles, focusRole]);
 
   const [drafts, setDrafts] = useState<Partial<Record<TuneRole, RoleDraft>>>({});
   const [orig, setOrig] = useState<Partial<Record<TuneRole, RoleDraft>>>({});
@@ -74,7 +78,8 @@ export default function RaceTuneSheet({
   // 每次打开：从当前赛马配置重新初始化（无草稿），并拉取引擎列表/模型目录。
   useEffect(() => {
     if (!open) return;
-    const roles = tuneableRolesForStage(race.stage, race.eliminated);
+    const allowed = tuneableRolesForStage(race.stage, race.eliminated).filter((r) => !!race.roles[r]);
+    const roles = focusRole && allowed.includes(focusRole) ? [focusRole] : allowed;
     const init: Partial<Record<TuneRole, RoleDraft>> = {};
     for (const r of roles) {
       const cfg = race.roles[r];
@@ -97,7 +102,7 @@ export default function RaceTuneSheet({
         .catch(() => undefined),
     ]).finally(() => setLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, race.id, race.stage]);
+  }, [open, race.id, race.stage, focusRole]);
 
   // 目录到达后把空模型/思考深度物化为实际值；orig 同步回填，避免「引擎默认」
   // 被误判成用户改动（幻影 dirty）。
@@ -146,14 +151,17 @@ export default function RaceTuneSheet({
     const models = catalog[d.engine]?.models ?? [];
     // claude 别名槽位的行标签按网关映射改写（与桌面 useRoleCatalogs 同源同形）：
     // 配了 ANTHROPIC_DEFAULT_*_MODEL 转接时显示「真实模型名（槽位）」。
-    const claudeLabels = catalog.claude?.modelLabels;
-    const labelOf = (value: string, fallback: string): string =>
-      d.engine === 'claude' ? claudeModelLabel(value, claudeLabels?.[value], locale) : fallback;
-    const opts: SelectOption[] = models.map((m) => ({ value: m.value, label: labelOf(m.value, m.label) }));
-    if (d.modelId && !opts.some((o) => o.value === d.modelId)) {
-      opts.push({ value: d.modelId, label: labelOf(d.modelId, d.modelId) });
-    }
-    return opts;
+    // 判定「是否需要别名改写」只看 wire 数据（`modelLabels` 是 claude 段独有字段），
+    // 不在本文件新增引擎字面量比较（契约 311 棘轮）。
+    const claudeLabels = catalog[d.engine]?.modelLabels;
+    const claudeLabelOf = (value: string): string =>
+      modelDisplayLabel(value, { claudeAliases: claudeLabels, lang: locale });
+    return modelOptionsFromWire(
+      models.map((m) => (claudeLabels ? { ...m, label: claudeLabelOf(m.value) } : m)),
+      // 当前值兜底：目录刷新后已选的 modelId 可能不在目录里（隐藏/改名），
+      // 共享 `withCurrent` 补一条可读行，避免选择器回显空值。
+      { current: d.modelId, labelFor: claudeLabels ? claudeLabelOf : undefined },
+    );
   };
 
   const effortOptionsFor = (role: TuneRole): SelectOption[] => {
@@ -386,6 +394,7 @@ export default function RaceTuneSheet({
             value={drafts[pickerRole]?.modelId ?? ''}
             options={modelOptionsFor(pickerRole)}
             emptyText={t('raceFireModelEmpty')}
+            listStyle="model"
             onChange={(v) => pickModel(v)}
           />
           <SelectSheet

@@ -88,9 +88,7 @@ async function pickSecondModel(): Promise<void> {
   act(() => {
     trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
-  const mainRow = Array.from(document.querySelectorAll('div')).find(
-    (d) => d.className?.includes?.('cursor-pointer') && (d.textContent ?? '').includes('m-old'),
-  );
+  const mainRow = document.querySelector('[data-model-dashboard-row]');
   act(() => {
     mainRow!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });

@@ -23,6 +23,7 @@ import { needsPiCatalog } from '../../store/piCatalogLoader';
 import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
 import { effortLabel } from '@shared/format';
 import { maxEffort, useRoleCatalogs } from './modelCatalogs';
+import { withCurrent } from '@shared/modelCatalog';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { Select } from '../Select';
 
@@ -109,7 +110,7 @@ export default function RoleTuneDialog(): JSX.Element | null {
 
   return (
     /* 编辑类弹窗：点击空白处不关闭（防误触丢失未保存的调校草稿） */
-    <div data-airspace-safe="race-view-overlay" className={`fixed inset-0 z-50 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+    <div data-airspace-safe="race-view-overlay" className={`fixed inset-0 z-50 flex items-center justify-center modal-backdrop ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
       <div
         onClick={(e) => e.stopPropagation()}
         className={`w-[620px] rounded-modal border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
@@ -135,6 +136,16 @@ export default function RoleTuneDialog(): JSX.Element | null {
           if (!d) return null;
           const mOpts = modelOptions(d.engine);
           const effOpts = effortOptions(d.engine, d.modelId);
+          // 目录为空时兜底「引擎默认」；当前值不在目录里时由共享 `withCurrent`
+          // 补一项（排在哨兵之后），避免丢选。
+          const modelItems = withCurrent(
+            [
+              ...(mOpts.length === 0 ? [{ value: '', label: t('raceEngineDefault') }] : []),
+              ...mOpts,
+            ],
+            d.modelId,
+            (value) => ({ value, label: value }),
+          );
           return (
             <div key={role} className="mb-1.5 grid grid-cols-[72px_1fr_1.4fr_96px] items-center gap-2">
               <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey(role))}</span>
@@ -153,16 +164,11 @@ export default function RoleTuneDialog(): JSX.Element | null {
               <Select
                 value={d.modelId}
                 onChange={(v) => onModel(role, v)}
+                items={modelItems}
+                searchPlaceholder={t('ocSearchModel')}
+                emptyText={t('ocNoMatch')}
                 className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
-              >
-                {mOpts.length === 0 && <option value="">{t('raceEngineDefault')}</option>}
-                {d.modelId && !mOpts.some((o) => o.value === d.modelId) && <option value={d.modelId}>{d.modelId}</option>}
-                {mOpts.map((o) => (
-                  <option key={o.value} value={o.value}>
-                    {o.label}
-                  </option>
-                ))}
-              </Select>
+              />
               {effOpts.length === 0 ? (
                 <Select
                   disabled

@@ -25,8 +25,10 @@ import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { Section, Toggle } from './SettingsView';
-import { useRoleCatalogs } from './race/modelCatalogs';
+import { useRoleCatalogs, enumerateRoleModelOptions } from './race/modelCatalogs';
 import type { ModelOption } from './race/modelCatalogs';
+import { filterModelOptions } from '@shared/modelCatalog';
+import { ModelList } from './ModelList';
 import { Select } from './Select';
 
 interface VisionPaneProps {
@@ -54,7 +56,7 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
   const [testState, setTestState] = useState<'idle' | 'running' | 'ok' | 'fail'>('idle');
   const [testInfo, setTestInfo] = useState('');
   // 模型名单从各引擎 catalog 勾选（赛马配置同款目录数据源，挂载即懒加载）。
-  const { snap, ocCatalog, ompCatalog, dshCatalog, modelOptions } = useRoleCatalogs(true);
+  const { snap, ocCatalog, ompCatalog, dshCatalog } = useRoleCatalogs(true);
   const piModels = useChatStore((s) => s.piModels);
   const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
   // 视觉名单里有 Pi 目标且目录未就绪 → 懒拉一次（无活会话时一次性只读探针）。
@@ -75,7 +77,15 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
   // `[1M]`/`[262k]` 变体后缀 —— 那只是 CLI 对变体加的标记，显示出来会让同一模型
   // 看起来像两个（用户裁决「显示到用户界面的不带 1M」）。
   const optionsFor = (engine: EngineId): ModelOption[] => {
-    const base = modelOptions(engine);
+    const base = enumerateRoleModelOptions(engine, {
+      snap,
+      ocCatalog,
+      ompCatalog,
+      dshCatalog,
+      piModels,
+      settings,
+      lang: settings.language,
+    });
     if (engine !== 'claude') return base;
     const actual = snap?.claude.actualModels;
     if (!actual) return base;
@@ -415,10 +425,8 @@ function VisionModelPicker({
   }, [open]);
   useDismissOnAncestorScroll(open, btnRef, popRef, closeMenu);
 
-  const q = query.trim().toLowerCase();
-  const shownOptions = q
-    ? options.filter((o) => o.label.toLowerCase().includes(q) || o.value.toLowerCase().includes(q))
-    : options;
+  const q = query.trim();
+  const shownOptions = filterModelOptions(options, query);
 
   const toggle = (v: string): void => {
     onChange(selected.includes(v) ? selected.filter((s) => s !== v) : [...selected, v]);
@@ -506,17 +514,15 @@ function VisionModelPicker({
                 {catalogReady && shownOptions.length === 0 && (options.length > 0 || !!q) && (
                   <div className="px-3 py-2 text-[12px] text-ink-faint">{t('ocNoMatch')}</div>
                 )}
-                {shownOptions.map((o) => (
-                  <label key={o.value} className="flex cursor-pointer items-center gap-2 px-3 py-1.5 transition hover:bg-bg-hover">
-                    <input
-                      type="checkbox"
-                      checked={selected.includes(o.value)}
-                      onChange={() => toggle(o.value)}
-                      className="accent-accent"
-                    />
-                    <span className="min-w-0 flex-1 truncate text-ui">{o.label}</span>
-                  </label>
-                ))}
+                {/* 多选语义（契约 149）：左侧 checkbox 是选中态 SSOT，行恒中性。
+                    **不传 current** —— 白名单是「清理不在目录里的存量选择」的面，
+                    传 current 会让被隐藏/已下架的存量值赖在列表里清不掉。 */}
+                <ModelList
+                  mode="multi"
+                  items={shownOptions}
+                  checked={selected}
+                  onToggle={toggle}
+                />
               </div>
             </div>
           </>,

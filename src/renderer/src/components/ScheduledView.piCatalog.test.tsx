@@ -105,6 +105,30 @@ afterEach(() => {
 });
 
 describe('ScheduledView · Pi 冷目录到达', () => {
+  it('★ 模型下拉复用共享 ModelList：pi provider 组头 + 短名 + 哨兵在首', async () => {
+    await act(async () => {
+      useChatStore.setState({ piModels: [PI_MODEL] as never });
+    });
+    await flush();
+
+    const trigger = [...document.querySelectorAll<HTMLButtonElement>('button[role="combobox"]')].find((b) =>
+      (b.textContent ?? '').includes('Faux Chat'),
+    );
+    expect(trigger, '未找到模型触发钮（应显示短名 Faux Chat）').toBeTruthy();
+    await act(async () => {
+      trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const menu = document.body.querySelector<HTMLElement>('[role="listbox"]');
+    expect(menu).toBeTruthy();
+    // 组头只对非空 group 渲染；哨兵行（跟随默认）不分组。
+    expect(
+      [...menu!.querySelectorAll('[data-model-group-header]')].map((g) => g.getAttribute('data-model-group-header')),
+    ).toEqual(['anthropic']);
+    expect(
+      [...menu!.querySelectorAll('[data-model-option]')].map((o) => o.getAttribute('data-value')),
+    ).toEqual(['', PI_MODEL.slug]);
+  });
+
   it('★ piModels 到达后 effort 值域立即刷新（不一直停在「不支持思考档」）', async () => {
     expect(document.body.textContent).toContain(zh.cronEffortUnsupported);
 

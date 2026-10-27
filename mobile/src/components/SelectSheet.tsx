@@ -18,6 +18,9 @@ export interface SelectOption<T extends string = string> {
   label: string;
   sublabel?: string;
   group?: string;
+  /** 组头展示名（provider 友好名）；缺省回落 `group`。`listStyle="model"` 下透传给
+   *  `ModelList`（与对话内模型列表同源同形）。 */
+  groupLabel?: string;
   disabled?: boolean;
 }
 
@@ -146,7 +149,7 @@ export function SelectSheet<T extends string = string>({
           </div>
         ) : listStyle === 'model' ? (
           <ModelList
-            items={filtered.map((o) => ({ value: o.value, label: o.label, group: o.group, disabled: o.disabled }))}
+            items={filtered.map((o) => ({ value: o.value, label: o.label, group: o.group, groupLabel: o.groupLabel, disabled: o.disabled }))}
             current={value}
             onPick={(v) => {
               const opt = filtered.find((o) => o.value === v);

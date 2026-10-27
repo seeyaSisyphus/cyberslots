@@ -42,6 +42,7 @@ import { Tip } from '../Tip';
 import { effortLabel } from '@shared/format';
 import ContextSeedEditor from './ContextSeedEditor';
 import { maxEffort, useRoleCatalogs } from './modelCatalogs';
+import { withCurrent } from '@shared/modelCatalog';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { IconButton } from '../IconButton';
@@ -357,7 +358,7 @@ export default function RaceSetup(): JSX.Element | null {
       mode="window"
       z="z-40"
       source="race.setup"
-      className={`flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+      className={`flex items-center justify-center modal-backdrop ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -424,6 +425,16 @@ export default function RaceSetup(): JSX.Element | null {
             const d = roles[role];
             const mOpts = modelOptions(d.engine);
             const effOpts = effortOptions(d.engine, d.modelId);
+            // 目录为空时兜底「引擎默认」（哨兵条件保留）；当前值不在目录里时由共享
+            // `withCurrent` 补一项避免丢选（排在哨兵之后）。
+            const modelItems = withCurrent(
+              [
+                ...(mOpts.length === 0 ? [{ value: '', label: t('raceEngineDefault') }] : []),
+                ...mOpts,
+              ],
+              d.modelId,
+              (value) => ({ value, label: value }),
+            );
             // dsh 模式选择只对 Builder 行呈现（选手/裁判/审计由主进程硬编码 standard）。
             const showPreset = role === 'builder' && d.engine === 'dsh';
             // 只读角色配 dsh 时渲染只读模式行（resolveRoleAgentPreset 硬编码 standard）：
@@ -448,19 +459,11 @@ export default function RaceSetup(): JSX.Element | null {
                 <Select
                   value={d.modelId}
                   onChange={(v) => onModel(role, v)}
+                  items={modelItems}
+                  searchPlaceholder={t('ocSearchModel')}
+                  emptyText={t('ocNoMatch')}
                   className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                >
-                  {/* 目录为空时兜底「引擎默认」；当前值不在目录里时补一项避免丢选 */}
-                  {mOpts.length === 0 && <option value="">{t('raceEngineDefault')}</option>}
-                  {d.modelId && !mOpts.some((o) => o.value === d.modelId) && (
-                    <option value={d.modelId}>{d.modelId}</option>
-                  )}
-                  {mOpts.map((o) => (
-                    <option key={o.value} value={o.value}>
-                      {o.label}
-                    </option>
-                  ))}
-                </Select>
+                />
                 {effOpts.length === 0 ? (
                   <Select
                     disabled
