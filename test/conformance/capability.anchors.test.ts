@@ -1405,17 +1405,27 @@ describe('锚点 · omp（RPC 壳 --mode rpc-ui，oh-my-pi 唯一接入形态）
 
   it('omp.compact：compact 命令 + auto_compaction_start/end 归一为压缩卡', async () => {
     const { adapter, as, events, requests } = omp();
+    // 压缩回执只带 tokensBefore（手动 CompactionResult / 自动 auto_compaction_end.result
+    // 同 —— 32 报告 §06c + 28 号 §5）→ 压缩后水位靠紧随其后的 contextUsage 补读，
+    // 卡面才能出双端标准的 `before (pct) → after (pct) · 释放 X`。
+    as.transport.request = async (command: Json) => {
+      requests.push(command);
+      if (command.type === 'compact') return { success: true, data: { tokensBefore: 49_796 } } as Json;
+      return { success: true, data: { contextUsage: { tokens: 6_733, contextWindow: 200_000 } } } as Json;
+    };
     // 手动路径：命令发起即起跑（引擎侧零事件审计），成败由响应归一。
     await adapter.compact();
     expect(requests.some((c) => c.type === 'compact')).toBe(true);
     const compactCards = events.filter((e) => e.type === 'tool.upsert' && e.toolKind === 'compact');
     expect(compactCards.at(-1)?.status).toBe('completed');
-    // 自动路径：引擎自报 start/end 两帧 → 同一张卡就地推进到终态。
+    expect(compactCards.at(-1)?.title).toBe('已压缩上下文：49.8k (24.9%) → 6.7k (3.4%) · 释放 43.1k (21.5%)');
+    // 自动路径：引擎自报 start/end 两帧 → 同一张卡就地推进到终态（收卡排在补读之后）。
     as.handleFrame({ type: 'auto_compaction_start', reason: 'overflow', action: 'context-full' });
-    as.handleFrame({ type: 'auto_compaction_end', aborted: false, willRetry: true, result: { tokensBefore: 49796 } });
-    expect(
-      events.filter((e) => e.type === 'tool.upsert' && e.toolKind === 'compact').at(-1)?.status,
-    ).toBe('completed');
+    as.handleFrame({ type: 'auto_compaction_end', aborted: false, willRetry: true, result: { tokensBefore: 49_796 } });
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const autoCard = events.filter((e) => e.type === 'tool.upsert' && e.toolKind === 'compact').at(-1);
+    expect(autoCard?.status).toBe('completed');
+    expect(autoCard?.title).toBe('已自动压缩上下文：49.8k (24.9%) → 6.7k (3.4%) · 释放 43.1k (21.5%)');
     await adapter.dispose();
   });
 

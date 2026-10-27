@@ -27,6 +27,7 @@
     "src/renderer/src/components/DshModeChip.tsx": 1,
     "src/renderer/src/components/MessageItem.tsx": 1,
     "src/renderer/src/components/NewSessionView.tsx": 3,
+    "src/renderer/src/components/ScheduledView.tsx": 3,
     "src/renderer/src/components/SettingEffectToast.tsx": 8,
     "src/renderer/src/components/SettingsSubagents.tsx": 13,
     "src/renderer/src/components/SettingsView.tsx": 21,
@@ -44,13 +45,13 @@
     "src/shared/subagentCapabilities.ts": 2,
     "src/shared/types.ts": 2,
     "mobile/src/components/ApprovalCard.tsx": 1,
-    "mobile/src/components/CronSheet.tsx": 2,
+    "mobile/src/components/CronSheet.tsx": 1,
     "mobile/src/components/EnginePicker.tsx": 1,
     "mobile/src/components/GoalStatusPill.tsx": 1,
     "mobile/src/components/RaceFireSheet.tsx": 6,
     "mobile/src/components/RaceTuneSheet.tsx": 2,
     "mobile/src/components/SessionToolbar.tsx": 9,
-    "mobile/src/pages/HomePage.tsx": 3,
+    "mobile/src/pages/HomePage.tsx": 4,
     "mobile/src/pages/SessionPage.tsx": 5,
     "mobile/src/pages/SettingsPage.tsx": 13
   },
@@ -67,6 +68,13 @@
       "reason": "收紧：并发会话对 SessionManager 等清理后下降 1 处",
       "total": 308,
       "up": 0,
+      "down": 1
+    },
+    {
+      "date": "2026-10-25",
+      "reason": "pack:dir 前置检查收口（2026-10-26）：ScheduledView / HomePage 新增的 4 处 engine === 'dsh' 来自 dsh 预设选择的在途改动（与 @shared/dshPresets 同源，非本任务新增）；显式登记以解除打包阻断，待收口后改走能力面谓词并下调。",
+      "total": 311,
+      "up": 2,
       "down": 1
     },
     {

@@ -1,0 +1,129 @@
+{
+  "contracts": {
+    "200": {
+      "kind": "invariant",
+      "verify": [
+        "test/engineParity.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/**"
+      ]
+    },
+    "202": {
+      "kind": "process",
+      "verify": [
+        "scripts/check-reuse.mjs"
+      ],
+      "owner": [
+        "src/**",
+        "mobile/src/**"
+      ]
+    },
+    "204": {
+      "kind": "invariant",
+      "verify": [
+        "test/rpcClientMock.parity.test.ts"
+      ],
+      "owner": [
+        "test/**"
+      ]
+    },
+    "205": {
+      "kind": "process",
+      "verify": [
+        "scripts/run-gates.mjs"
+      ],
+      "owner": [
+        "scripts/**"
+      ]
+    },
+    "206": {
+      "kind": "invariant",
+      "verify": [
+        "test/i18nParity.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/i18n/**",
+        "mobile/src/i18n/**"
+      ]
+    },
+    "344": {
+      "kind": "process",
+      "verify": [
+        "scripts/run-gates.mjs"
+      ],
+      "owner": [
+        "scripts/**"
+      ]
+    },
+    "368": {
+      "kind": "process",
+      "verify": [
+        "scripts/scope-guard.mjs"
+      ],
+      "owner": [
+        "scripts/scope-guard.mjs"
+      ]
+    },
+    "375": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/TurnParts.workflowCard.test.tsx",
+        "scripts/_wfcard-row-probe.cjs"
+      ],
+      "owner": [
+        "mobile/src/components/TurnParts.tsx",
+        "scripts/_wfcard-row-probe.cjs",
+        "scripts/_wfcard-row-probe-entry.tsx"
+      ]
+    },
+    "411": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/computer/platform.test.ts"
+      ],
+      "owner": [
+        "src/main/computer/**"
+      ]
+    },
+    "417": {
+      "kind": "process",
+      "verify": [
+        "scripts/test-policy-guard.mjs"
+      ],
+      "owner": [
+        "scripts/test-policy-guard.mjs"
+      ]
+    },
+    "452": {
+      "kind": "invariant",
+      "verify": [
+        "scripts/arch-budget-guard.mjs"
+      ],
+      "owner": [
+        "scripts/arch-budget-guard.mjs",
+        "src/**",
+        "mobile/src/**"
+      ]
+    },
+    "455": {
+      "kind": "invariant",
+      "verify": [
+        "scripts/check-reuse.mjs"
+      ],
+      "owner": [
+        "src/shared-ui/**"
+      ]
+    },
+    "470": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/mission/collapseChains.test.ts"
+      ],
+      "owner": [
+        "src/shared/boardSessions.ts",
+        "src/renderer/src/components/mission/**"
+      ]
+    }
+  }
+}

@@ -649,6 +649,63 @@ export const DENY_RULES: readonly DenyRule[] = [
     pattern: /\b(?:SUBAGENT_TRANSCRIPT_WINDOW|SUBAGENT_LONG_BODY_CHARS|TRANSCRIPT_ITEM_WINDOW|TRANSCRIPT_LONG_BODY_CHARS|TRANSCRIPT_WINDOW_STEP|TAIL_WINDOW_STEP)\s*=\s*\d/,
     useInstead: "import { SUBAGENT_TRANSCRIPT_WINDOW, SUBAGENT_LONG_BODY_CHARS, isLongSubagentBody } from '@shared/subagentTranscript'（双端唯一真源；端内可留同值别名，但数字不许再写一遍）",
   },
+  // ---- 契约 200 的 4 个共享件缺口（G5 / spec §3.4 W4.4）----
+  // `toolCard` / `shellCommand` / `turnWatchdog` / `subagentTranscript` 都已提取，
+  // 但 denylist 此前只覆盖别的共享件：适配器再写一份时没有任何门禁会红，而契约 200
+  // 明文说「共享件能力严禁在适配器再写第二遍（denylist 会拦）」。以下 4 条只拦
+  // **定义形**，放行 `import` / `new` / 调用（与既有 11 条同口径）。
+  {
+    id: 'deny.local-build-tool-card',
+    roots: ['src/main/engine'],
+    allowedFiles: ['src/main/engine/toolCard.ts'],
+    pattern:
+      /(?:^|\n)\s*(?:export\s+)?(?:async\s+)?function\s+buildToolCard\s*\(|(?:^|\n)\s*(?:export\s+)?const\s+buildToolCard\s*[:=]|(?:^|\n)\s*(?:async\s+)?buildToolCard\s*\([^)]*\)\s*\{/,
+    useInstead: 'import { buildToolCard } from "../toolCard"',
+  },
+  {
+    id: 'deny.local-shell-command-title',
+    // `src/shared` 不在 roots 里，但共享件就是唯一允许的定义地；把 shared 纳入
+    // allowedFiles 是为了让「允许存在地」这条声明可读（与 transcript 两条同形态）。
+    roots: ['src/main/engine', 'src/renderer/src', 'mobile/src'],
+    allowedFiles: ['src/shared/shellCommand.ts'],
+    pattern:
+      /(?:^|\n)\s*(?:export\s+)?(?:async\s+)?function\s+shellCommandTitle\s*\(|(?:^|\n)\s*(?:export\s+)?const\s+shellCommandTitle\s*[:=]|(?:^|\n)\s*(?:async\s+)?shellCommandTitle\s*\([^)]*\)\s*\{/,
+    useInstead: 'import { shellCommandTitle } from "@shared/shellCommand"',
+  },
+  {
+    id: 'deny.local-turn-watchdog',
+    roots: ['src/main/engine'],
+    allowedFiles: ['src/main/engine/turnWatchdog.ts'],
+    pattern:
+      /(?:^|\n)\s*(?:export\s+)?class\s+TurnWatchdog\b|(?:^|\n)\s*(?:export\s+)?(?:function|const)\s+TurnWatchdog\b/,
+    useInstead: 'import { TurnWatchdog } from "../turnWatchdog"',
+  },
+  {
+    id: 'deny.local-capture-task-prompt',
+    roots: ['src/main/engine'],
+    allowedFiles: ['src/shared/subagentTranscript.ts'],
+    pattern:
+      /(?:^|\n)\s*(?:export\s+)?(?:async\s+)?function\s+captureTaskPrompt\s*\(|(?:^|\n)\s*(?:export\s+)?const\s+captureTaskPrompt\s*[:=]|(?:^|\n)\s*(?:async\s+)?captureTaskPrompt\s*\([^)]*\)\s*\{/,
+    useInstead: 'import { captureTaskPrompt } from "@shared/subagentTranscript"',
+  },
+  // ---- W4a 的防回归：codec 本地复活（spec §3.4 W4.6 能红变异①）----
+  // 5 个 codec 的 `answeredLabel` / `toolResultBody` 已收口到 `nativeShared`；
+  // 这两条保证「再加回一份本地 `function …`」时 `engineParity` 直接红，而不是只有
+  // `check-reuse --dupes` 的报告（那不是硬门禁）。
+  {
+    id: 'deny.local-answered-label',
+    roots: ['src/main/engine'],
+    allowedFiles: ['src/main/engine/codec/nativeShared.ts'],
+    pattern: /(?:^|\n)\s*function\s+answeredLabel\s*\(/,
+    useInstead: 'import { answeredLabel } from "./nativeShared"',
+  },
+  {
+    id: 'deny.local-tool-result-body',
+    roots: ['src/main/engine'],
+    allowedFiles: ['src/main/engine/codec/nativeShared.ts'],
+    pattern: /(?:^|\n)\s*function\s+toolResultBody\s*\(/,
+    useInstead: 'import { toolResultBody } from "./nativeShared"',
+  },
 ];
 
 /** 递归列出 root 下的 .ts/.tsx（相对仓库根的 posix 路径）。 */

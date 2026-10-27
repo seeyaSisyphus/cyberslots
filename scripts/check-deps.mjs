@@ -15,12 +15,16 @@
  *   D5 adapters-isolated 引擎适配器目录互不 import（以 *Shared 结尾的目录是共享件，不受限）
  *   D6 feature-leaf      race / cron 只许被 index.ts、ipc.ts、remote/** 与自身 import（其余功能不得反向依赖）
  *   D7 no-new-cycle      值依赖（静态 import / export from）形成的文件级环：存量进基线，新环即红
+ *   D8 browser-webbrowser-boundary  src/main/browser（Agent 工具链）与 src/main/webbrowser（用户面板）
+ *                        之间禁止运行时依赖：value 与 dynamic 都拦，type 放行（编译期擦除、不成环）
  *
  * 口径：
  *   - 边分三类：value（静态 import / export … from / require）、type（`import type` / 全部说明符
  *     均为 type / `typeof import()` 类型节点）、dynamic（`import()` 表达式）。D4 只放行 type；D7 只看 value
- *     （type 编译期擦除、dynamic 是显式的惰性解环手段）。
+ *     （type 编译期擦除、dynamic 是显式的惰性解环手段）；D8 同样只放行 type —— `await import()` 仍是
+ *     用户面板进程在运行时加载 Agent 工具层代码，确需惰性解耦应下沉 src/main/util。
  *   - 扫描面：src/**、mobile/src/** 下的 ts/tsx/mts/cts；排除 .test./.spec.、.d.ts、__fixtures__/、node_modules。
+ *     测试文件不在扫描面（D8 的测试侧跨层边不计违规；OK 行打印跳过数）。
  *   - 别名：`@/`→src/renderer/src、`@shared/`→src/shared、`@shared-ui/`→src/shared-ui、`@test/`→test。
  *   - 显式盲区：不解析运行时拼接的路径；不做符号级（只文件级）依赖；.js/.jsx 不在宇宙内。
  *
@@ -60,6 +64,7 @@ export const RULES = {
   D5: 'adapters-isolated',
   D6: 'feature-leaf',
   D7: 'no-new-cycle',
+  D8: 'browser-webbrowser-boundary',
 };
 
 // ------------------------------------------------------------------ 扫描与解析
@@ -72,7 +77,12 @@ function isProductFile(rel) {
   return true;
 }
 
-function walk(root, rel, out) {
+/** 扫描面之外的测试文件（用于 OK 行自陈「跳过了多少」，契约 205）。 */
+function isTestFile(rel) {
+  return EXT_RE.test(rel) && /\.(test|spec)\./.test(rel);
+}
+
+function walk(root, rel, out, skippedTests) {
   const abs = path.join(root, rel);
   let entries;
   try {
@@ -85,8 +95,9 @@ function walk(root, rel, out) {
     const r = rel ? `${rel}/${e.name}` : e.name;
     if (e.isDirectory()) {
       if (e.name === 'node_modules' || e.name === 'dist' || e.name === 'out' || e.name === '.git') continue;
-      walk(root, r, out);
+      walk(root, r, out, skippedTests);
     } else if (isProductFile(r)) out.push(r);
+    else if (isTestFile(r)) skippedTests.push(r);
   }
 }
 
@@ -142,10 +153,11 @@ function extractSpecs(text, fileName) {
   return specs;
 }
 
-/** 构建依赖图：edges = [{from, to, kind}]，to 可能是 `pkg:xxx`。 */
+/** 构建依赖图：edges = [{from, to, kind}]，to 可能是 `pkg:xxx`；skippedTests 只用于自陈覆盖面。 */
 export function buildGraph(root = ROOT) {
   const files = [];
-  for (const d of SCAN_DIRS) walk(root, d, files);
+  const skippedTests = [];
+  for (const d of SCAN_DIRS) walk(root, d, files, skippedTests);
   const fileSet = new Set(files);
   const edges = [];
   for (const f of files) {
@@ -155,13 +167,15 @@ export function buildGraph(root = ROOT) {
       if (to) edges.push({ from: f, to, kind });
     }
   }
-  return { files, edges };
+  return { files, edges, skippedTests };
 }
 
 // ------------------------------------------------------------------ 规则
 
 const under = (p, prefix) => p === prefix || p.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`);
 const isClient = (p) => under(p, 'src/renderer') || under(p, 'mobile/src') || under(p, 'src/shared-ui');
+const isBrowser = (p) => under(p, 'src/main/browser');
+const isWebBrowser = (p) => under(p, 'src/main/webbrowser');
 const FEATURES = ['src/main/race', 'src/main/cron'];
 const FEATURE_ALLOWED_IMPORTERS = ['src/main/index.ts', 'src/main/ipc.ts', 'src/main/remote'];
 const CORE_FORBIDDEN = ['src/main/race', 'src/main/cron', 'src/main/remote', 'src/main/ipc.ts', 'src/main/index.ts'];
@@ -192,6 +206,11 @@ export function violationsOf(edges) {
     if (fa && ta && fa !== ta) add('D5', e);
     for (const feat of FEATURES) {
       if (under(to, feat) && !under(from, feat) && !FEATURE_ALLOWED_IMPORTERS.some((p) => under(from, p))) add('D6', e);
+    }
+    // D8：用户面板（webbrowser）不得在运行时加载 Agent 工具链（browser），反向亦然。
+    // type 边是宿主契约（编译期擦除、不成环）故放行；value + dynamic 都拦。
+    if ((isBrowser(from) && isWebBrowser(to)) || (isWebBrowser(from) && isBrowser(to))) {
+      if (kind !== 'type') add('D8', e);
     }
   }
   return [...out].sort();
@@ -273,8 +292,14 @@ export function diffAgainstBaseline(current, baseline) {
 }
 
 function snapshot(root) {
-  const { files, edges } = buildGraph(root);
-  return { violations: violationsOf(edges), cycles: cyclesOf(files, edges), fileCount: files.length, edgeCount: edges.length };
+  const { files, edges, skippedTests } = buildGraph(root);
+  return {
+    violations: violationsOf(edges),
+    cycles: cyclesOf(files, edges),
+    fileCount: files.length,
+    edgeCount: edges.length,
+    skippedTestCount: skippedTests.length,
+  };
 }
 
 function ruleOf(key) {
@@ -284,7 +309,7 @@ function ruleOf(key) {
 function printReport(cur) {
   const byRule = {};
   for (const v of cur.violations) (byRule[ruleOf(v)] ??= []).push(v);
-  console.log(`[check-deps] 扫描 ${cur.fileCount} 个文件 / ${cur.edgeCount} 条边`);
+  console.log(`[check-deps] 扫描 ${cur.fileCount} 个文件 / ${cur.edgeCount} 条边（跳过测试文件 ${cur.skippedTestCount} 个）`);
   for (const [id, name] of Object.entries(RULES)) {
     if (id === 'D7') {
       console.log(`  ${id} ${name}: ${cur.cycles.length} 个环（成员数 ${cur.cycles.map((c) => c.length).join(',') || '-'}）`);
@@ -343,7 +368,7 @@ function main(argv) {
     return 1;
   }
   const fixed = d.fixedViolations.length + d.fixedCycles.length + d.shrunkCycles.length;
-  console.log(`[check-deps] OK：${cur.violations.length} 条存量违规 / ${cur.cycles.length} 个存量环，无新增${fixed ? `（已有 ${fixed} 项可收紧，跑 --update-baseline 落账）` : ''}`);
+  console.log(`[check-deps] OK：${cur.violations.length} 条存量违规 / ${cur.cycles.length} 个存量环，无新增${fixed ? `（已有 ${fixed} 项可收紧，跑 --update-baseline 落账）` : ''}；跳过测试文件 ${cur.skippedTestCount} 个`);
   return 0;
 }
 
@@ -377,7 +402,17 @@ function selftest() {
     put('src/main/engine/lazy.ts', "export const lazy = () => import('./lazy2');\n");
     put('src/main/engine/lazy2.ts', "import { lazy } from './lazy';\nexport const l2 = lazy;\n"); // dynamic 不成环
     put('src/main/engine/t.test.ts', "import { r } from '../race/r';\nexport const t = r;\n"); // 测试排除
-    const { files, edges } = buildGraph(tmp);
+    // D8：browser（Agent 工具链）⇄ webbrowser（用户面板）边界 —— value/dynamic 拦、type 放行
+    put('src/main/browser/p.ts', 'export const p = 1;\n');
+    put('src/main/browser/p2.ts', 'export type T = 1;\n');
+    put('src/main/webbrowser/w.ts', "import { p } from '../browser/p';\nexport const w = p;\n"); // 反例：webbrowser→browser 值依赖
+    put('src/main/browser/b.ts', "import { w } from '../webbrowser/w';\nexport const b = w;\n"); // 反例：browser→webbrowser 值依赖
+    put('src/main/webbrowser/badExport.ts', "export * from '../browser/p';\n"); // 反例：re-export 值
+    put('src/main/webbrowser/dyn.ts', "export async function f(){ return import('../browser/p'); }\n"); // 反例：dynamic
+    put('src/main/webbrowser/okType.ts', "import type { T } from '../browser/p2';\nexport type U = T;\n"); // 正例：import type
+    put('src/main/webbrowser/okExportType.ts', "export type { T } from '../browser/p2';\n"); // 正例：export type
+    put('src/main/webbrowser/t.test.ts', "import { p } from '../browser/p';\nexport const t = p;\n"); // D8 测试侧不在扫描面
+    const { files, edges, skippedTests } = buildGraph(tmp);
     const v = violationsOf(edges);
     const has = (rule, from, to) => v.includes(`${rule}|${from}->${to}`);
     expect(has('D1', 'src/shared/a.ts', 'src/main/engine/m.ts'), 'D1 应拦 shared→main');
@@ -392,6 +427,17 @@ function selftest() {
     expect(has('D6', 'src/main/browser/s.ts', 'src/main/race/r.ts'), 'D6 应拦其它功能反向依赖 race');
     expect(!has('D6', 'src/main/index.ts', 'src/main/race/r.ts'), 'D6 不应拦 index.ts');
     expect(!v.some((k) => k.includes('t.test.ts')), '测试文件应排除');
+    expect(has('D8', 'src/main/webbrowser/w.ts', 'src/main/browser/p.ts'), 'D8 应拦 webbrowser→browser 值依赖');
+    expect(has('D8', 'src/main/browser/b.ts', 'src/main/webbrowser/w.ts'), 'D8 应拦 browser→webbrowser 值依赖');
+    expect(has('D8', 'src/main/webbrowser/badExport.ts', 'src/main/browser/p.ts'), 'D8 应拦 export * 再导出值');
+    expect(has('D8', 'src/main/webbrowser/dyn.ts', 'src/main/browser/p.ts'), 'D8 应拦 dynamic import');
+    expect(!has('D8', 'src/main/webbrowser/okType.ts', 'src/main/browser/p2.ts'), 'D8 不应拦 import type');
+    expect(!has('D8', 'src/main/webbrowser/okExportType.ts', 'src/main/browser/p2.ts'), 'D8 不应拦 export type');
+    expect(!has('D8', 'src/main/webbrowser/t.test.ts', 'src/main/browser/p.ts'), 'D8 不应拦测试文件（不在扫描面）');
+    expect(
+      skippedTests.includes('src/main/engine/t.test.ts') && skippedTests.includes('src/main/webbrowser/t.test.ts'),
+      `测试文件应计入跳过面（实际 ${JSON.stringify(skippedTests)}）`,
+    );
     const cyc = cyclesOf(files, edges);
     expect(cyc.length === 1 && cyc[0].join() === 'src/main/engine/m.ts,src/main/race/r.ts', `D7 应恰有 m⇄r 一个环，实际 ${JSON.stringify(cyc)}`);
     // 棘轮：基线吃下存量后，新增违规/新环必须红，已修复必须被识别
@@ -411,7 +457,7 @@ function selftest() {
     for (const f of fails) console.error(`[check-deps selftest] FAIL: ${f}`);
     return 1;
   }
-  console.log('[check-deps selftest] OK（D1–D7 正反例 + 棘轮三态）');
+  console.log('[check-deps selftest] OK（D1–D8 正反例 + 棘轮三态）');
   return 0;
 }
 

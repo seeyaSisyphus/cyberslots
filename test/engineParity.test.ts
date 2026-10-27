@@ -15,6 +15,7 @@ import {
   extractSwitchCases,
   extractWindowIds,
   formatViolations,
+  stripComments,
   weakReason,
 } from './engineParity.guard';
 import { ENGINE_PARITY_FACES, PARITY_ENGINES, type Cell, type Face } from './engineParity.matrix';
@@ -214,6 +215,14 @@ describe('engineParity denylist 自检', () => {
         'const SUBAGENT_TRANSCRIPT_TEXT_MAX = 8 * 1024;',
         // 显示层窗口/阈值：数字重写在端内 = 违例（真源只在 @shared/subagentTranscript）。
         'const TAIL_WINDOW_STEP = 120;',
+        // 契约 200 的 4 个共享件缺口（spec §3.4 W4.4）：适配器再写一份「定义形」即违例。
+        'function buildToolCard(frame: ToolCardFrame) { return frame; }',
+        'function shellCommandTitle(cmd: string) { return cmd; }',
+        'class TurnWatchdog { start() {} }',
+        'function captureTaskPrompt(evt: Event) { return evt; }',
+        // W4a 的防回归：codec 本地复活（5 份已收口到 nativeShared）。
+        'function answeredLabel(options: Option[], id?: string) { return id; }',
+        'function toolResultBody(m: ToolCallMsg) { return ""; }',
       ].join('\n'),
     );
     const good = '__selftest__/deny-good.ts';
@@ -231,23 +240,45 @@ describe('engineParity denylist 自检', () => {
         // 合法形态：**同值别名**（引用共享件，不重写数字）与引用判定函数。
         'const TRANSCRIPT_ITEM_WINDOW = SUBAGENT_TRANSCRIPT_WINDOW;',
         'if (isLongSubagentBody(text)) return null;',
+        // 契约 200 的 4 个共享件：只许 import / new / 调用（定义形才违例）。
+        'import { buildToolCard } from "../toolCard";',
+        'import { shellCommandTitle } from "@shared/shellCommand";',
+        'import { TurnWatchdog } from "../turnWatchdog";',
+        'import { captureTaskPrompt } from "@shared/subagentTranscript";',
+        'const card = buildToolCard(frame);',
+        'const title = shellCommandTitle(cmd);',
+        'const watchdog = new TurnWatchdog({ holdTool: () => {} });',
+        'const prompt = captureTaskPrompt(evt);',
+        // W4a 的两个共享纯函数：同样只许 import / 调用。
+        'import { answeredLabel, toolResultBody } from "./nativeShared";',
+        'const label = answeredLabel(options, id);',
+        'const body = toolResultBody(msg);',
       ].join('\n'),
     );
     const v = collectDenyViolations((root) => (root === 'src/main/engine' ? [bad, good] : []));
     const faces = new Set(v.map((x) => x.face));
-    // 十一条规则全部命中（虚拟路径正则那条在 S7 已加，S1–S5 各批追加；
+    // 十七条规则全部命中（虚拟路径正则那条在 S7 已加，S1–S5 各批追加；
     // E1「手写版本探测」/ E3「转录上限同值重声明」两条在 2026-09-21 收敛时追加；
-    // 「显示层窗口/阈值不许在端内重写数字」于 2026-09-23 双端同源收敛时追加）
+    // 「显示层窗口/阈值不许在端内重写数字」于 2026-09-23 双端同源收敛时追加；
+    // 契约 200 的 4 个共享件缺口 + W4a 的 2 个防回归于 spec §3.4 W4b 追加）。
+    // **每条新规则都必须有对应的 bad 定义**：只加规则不加夹具时，本断言仍会因
+    // 期望集合里多写了名字而红 —— 这正是「新增规则没被真正命中」的假绿出口。
     expect([...faces].sort()).toEqual([
       'deny.cached-over-input-sniff',
       'deny.chars-per-token-estimate',
       'deny.hand-rolled-background-ledger',
       'deny.hand-rolled-version-probe',
+      'deny.local-answered-label',
       'deny.local-background-status-emitter',
+      'deny.local-build-tool-card',
+      'deny.local-capture-task-prompt',
+      'deny.local-shell-command-title',
+      'deny.local-tool-result-body',
       'deny.local-transcript-caps',
       'deny.local-transcript-coalescer',
       'deny.local-transcript-index-bookkeeping',
       'deny.local-transcript-window',
+      'deny.local-turn-watchdog',
       'deny.local-usage-arithmetic',
       'deny.virtual-uri-regex',
     ]);
@@ -486,5 +517,70 @@ describe('engineParity 引擎清单对账', () => {
       file: 'src/main/slash/slashService.ts',
       binding: 'NATIVE_SLASH_ENGINES',
     });
+  });
+});
+
+/**
+ * 接线不变量（spec §3.5 W5 / 契约 205 的反面：门禁写了但没人跑 = 门禁瞎了）。
+ *
+ * 本文件是契约 200 的硬门禁，但**只有真的被某个 CI lane 跑**才算门禁 —— 历史形态是
+ * 「只随全量测试」，矩阵/denylist 漂移要等发布前才发现。这里直接读声明源钉死两条接线：
+ *   ① `scripts/run-gates.mjs` 的 `ci-static` 聚合含 `engine-parity:guard`；
+ *   ② `package.json` 的 `test:engine-parity` 存在且指向本文件。
+ * 断言的是**真实文件**（不是合成夹具）：从 ci-static 摘掉该门禁或删掉 npm 入口即红。
+ */
+describe('engineParity 门禁接线（ci-static + npm 入口）', () => {
+  /** 取 `'ci-static': [` 到对应 `],` 之间的正文；先剥行注释与块注释，防「注释里提过」蒙混。 */
+  function ciStaticBlock(src: string): string | undefined {
+    return /'ci-static':\s*\[([\s\S]*?)\n\s*\],/.exec(stripComments(src))?.[1];
+  }
+  const quoted = (block: string): string[] => [...block.matchAll(/'([^']+)'/g)].map((m) => m[1]!);
+
+  it('★ ci-static 含 engine-parity:guard，且该门禁真跑 test:engine-parity', () => {
+    const src = readFileSync(join(process.cwd(), 'scripts/run-gates.mjs'), 'utf8');
+    // 门禁块与聚合列表都先剥注释：注释掉的接线必须等价于「不存在」。
+    const stripped = stripComments(src);
+    const block = ciStaticBlock(src);
+    expect(block, 'scripts/run-gates.mjs 里找不到 ci-static 聚合声明').toBeTruthy();
+    expect(quoted(block!)).toContain('engine-parity:guard');
+    // 门禁本体必须真跑判据（只写个名字 = 假接线）。
+    const gate = /'engine-parity:guard':\s*\{([\s\S]*?)\n\s*\},/.exec(stripped)?.[1];
+    expect(gate, "scripts/run-gates.mjs 里找不到 'engine-parity:guard' 门禁声明").toBeTruthy();
+    expect(gate!).toMatch(/cmd:\s*'npm'/);
+    expect(gate!).toMatch(/args:\s*\[\s*'run',\s*'test:engine-parity'\s*\]/);
+  });
+
+  it('★ package.json 有 test:engine-parity，且指向本文件', () => {
+    const pkg = JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8')) as {
+      scripts?: Record<string, string>;
+    };
+    expect(pkg.scripts?.['test:engine-parity']).toBe('vitest run test/engineParity.test.ts');
+  });
+
+  it('自检：注释里的门禁名不算接线，摘掉后检测器必须报缺', () => {
+    // 反向样本：同一解析器对「只在注释里出现」与「真的被摘掉」都必须判未接线，
+    // 证明上两条不是恒真（契约 203：全绿本身不是完成证据）。
+    const commented = ciStaticBlock(
+      "const AGGREGATES = {\n  'ci-static': [\n    // 'engine-parity:guard' 待接\n    'lint',\n  ],\n};",
+    );
+    expect(quoted(commented!)).not.toContain('engine-parity:guard');
+    // 块注释形态同样不算接线（旧实现只剥行注释 → 块注释里的名字仍会命中）。
+    const blockCommented = ciStaticBlock(
+      "const AGGREGATES = {\n  'ci-static': [\n    /* 'engine-parity:guard' 待接 */\n    'lint',\n  ],\n};",
+    );
+    expect(quoted(blockCommented!)).not.toContain('engine-parity:guard');
+    // 门禁块整段被行注释 / 块注释掉：剥注释后不应再匹配到声明。
+    const gateLineCommented = stripComments(
+      "const GATES = {\n  // 'engine-parity:guard': {\n  //   cmd: 'npm',\n  //   args: ['run', 'test:engine-parity'],\n  // },\n};",
+    );
+    expect(/'engine-parity:guard':\s*\{/.test(gateLineCommented)).toBe(false);
+    const gateBlockCommented = stripComments(
+      "const GATES = {\n  /* 'engine-parity:guard': {\n    cmd: 'npm',\n    args: ['run', 'test:engine-parity'],\n  }, */\n};",
+    );
+    expect(/'engine-parity:guard':\s*\{/.test(gateBlockCommented)).toBe(false);
+    const pruned = ciStaticBlock(
+      "const AGGREGATES = {\n  'ci-static': [\n    'lint',\n    'wfcard:probe',\n  ],\n};",
+    );
+    expect(quoted(pruned!)).not.toContain('engine-parity:guard');
   });
 });

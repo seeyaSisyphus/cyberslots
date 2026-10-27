@@ -22,10 +22,6 @@
       "src/main/worktree/ownership.ts"
     ],
     [
-      "src/renderer/src/components/MessageItem.tsx",
-      "src/renderer/src/components/SubagentTranscript.tsx"
-    ],
-    [
       "src/renderer/src/components/SettingsDocuments.tsx",
       "src/renderer/src/components/SettingsExtensions.tsx",
       "src/renderer/src/components/SettingsRemote.tsx",
@@ -47,6 +43,18 @@
       "reason": "P0 初始基线：D4×5 D5×3 与 5 个存量文件环（首次播种）",
       "added": 13,
       "removed": 0
+    },
+    {
+      "date": "2026-10-25",
+      "reason": "D8 新增 browser/webbrowser 边界：仅 WebBrowserService→policy 为安全脱敏存量债（spec §3.3 W3 预期）；同时剪除已消失的 MessageItem⇄SubagentTranscript 陈旧环",
+      "added": 1,
+      "removed": 1
+    },
+    {
+      "date": "2026-10-25",
+      "reason": "审核返修：URL 脱敏下沉 src/main/util/urlRedact.ts，webbrowser→browser/policy 的 D8 存量债清零（WebBrowserService/netCapture/netBodyFetch 全部改走 util）",
+      "added": 0,
+      "removed": 1
     }
   ]
 }

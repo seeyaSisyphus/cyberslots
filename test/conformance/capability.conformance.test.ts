@@ -170,7 +170,7 @@ function makeDshCompact(
 type OmpInternals = {
   handleFrame(frame: Json): void;
   transport: OmpFakeTransport | undefined;
-  refreshContextUsage(origin: 'model-switch' | undefined): Promise<void>;
+  refreshContextUsage(origin: 'model-switch' | undefined): Promise<number | undefined>;
   modelEfforts: string[] | undefined;
 };
 interface OmpFakeTransport {
@@ -624,12 +624,20 @@ describe('conformance · 压缩（compact 的进度卡与水位回流）', () =>
   it('omp：compact 命令回执 → 压缩卡（in_progress → completed，绝不冒认成功）', async () => {
     // 手动路径**零事件审计**（32 报告 §06c）→ 成败由命令响应归一（契约 349：失败必须收
     // failed）。此处断言成功路径收卡闭合：起卡 in_progress、回执后 completed。
-    const p = makeOmp(() => ({ success: true, data: { tokensBefore: 249_896 } }));
+    // 回执只有 tokensBefore → 压缩后水位由紧随其后的 `contextUsage` 补读，
+    // 卡面出双端同构的标准形态（before (pct) → after (pct) · 释放 X）。
+    const p = makeOmp((cmd) =>
+      cmd.type === 'compact'
+        ? { success: true, data: { tokensBefore: 249_896 } }
+        : { success: true, data: { contextUsage: { tokens: 14_554, contextWindow: 1_000_000 } } },
+    );
     await p.adapter.compact();
     expect(p.transport.requests.some((r) => r.type === 'compact')).toBe(true);
     const cards = of(p.events, 'tool.upsert').filter((u) => u.toolKind === 'compact');
     expect(cards.some((c) => c.status === 'in_progress')).toBe(true);
     expect(cards.some((c) => c.status === 'completed')).toBe(true);
+    // 与 claude / kimi / codex 同一 `formatCompactionTitle` 形态（同口径 before → after）。
+    expect(cards.at(-1)?.title).toBe('已压缩上下文：250k (25.0%) → 14.6k (1.5%) · 释放 235k (23.5%)');
     await p.adapter.dispose();
   });
 

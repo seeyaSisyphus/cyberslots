@@ -97,6 +97,18 @@ export default defineConfig({
       // 未登记时会一次多出近两千个必然失败的假红，既淹没真失败也污染统计。
       // 与上面两个克隆目录同因同解（`.dev/` 只放脚手架与克隆产物）。
       '.dev/omp-protocol-research/**',
+      // 探针与「改造前快照」目录：p0-borrow-before{,2} / ux-batch-before / revert-backup-*
+      // 里是**历史拷贝**的源码与测试，它们 import 的 `../log/logger`、`../subagentStream`
+      // 在本目录内已不存在 → 整包加载失败；`.dev/probe-4/` 与
+      // `.dev/probe-contextseed-skill.test.ts` 是探针（断言的是**改造前**行为，改造
+      // 落地后必然红）。与上面三条同因同解：脚手架目录不承载正式测试。
+      // 实测：登记后本地全量少 8 个假失败 + 7 个加载错误。
+      '.dev/probe-4/**',
+      '.dev/probe-contextseed-skill.test.ts',
+      '.dev/revert-backup-20261025/**',
+      '.dev/p0-borrow-before/**',
+      '.dev/p0-borrow-before2/**',
+      '.dev/ux-batch-before/**',
     ],
     // setup.ts：React act 标志（全局，node 环境无害）；
     // setup-dom.ts：jsdom 缺失 API 补丁（仅在 DOM 环境生效，node 环境自动跳过）。
