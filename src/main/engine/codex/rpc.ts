@@ -16,7 +16,9 @@ import { createStdioLineReader } from '../stdioLines';
 type Json = Record<string, unknown>;
 
 export type NotificationHandler = (method: string, params: Json) => void;
-export type ServerRequestHandler = (method: string, params: Json) => Promise<unknown>;
+/** `requestId` = 引擎侧 JSON-RPC id。服务端请求的结算通知（`serverRequest/resolved`）
+ *  只回这个 id，上层要靠它把已发出的审批/提问卡对上号（收卡防悬挂）。 */
+export type ServerRequestHandler = (method: string, params: Json, requestId?: number | string) => Promise<unknown>;
 
 /** stdout 行缓冲硬上限（沿用原 8MiB 阈值；帧器按 UTF-8 字节计量）：畸形/洪水输出的堆保护闸。 */
 const MAX_STDOUT_BUFFER_CHARS = 8 * 1024 * 1024;
@@ -114,8 +116,9 @@ export class NdjsonRpc {
     const method = msg.method as string | undefined;
 
     if (method && id !== undefined) {
-      // Server → client request (approval flow).
-      void this.onServerRequest(method, (msg.params as Json) ?? {})
+      // Server → client request (approval flow). id 一并下发：引擎的
+      // `serverRequest/resolved` 只回这个 id，上层据此收掉已挂起的卡。
+      void this.onServerRequest(method, (msg.params as Json) ?? {}, id)
         .then((result) => this.write({ id, result: result ?? {} } as Json))
         .catch((err: Error) =>
           this.write({ id, error: { code: -32603, message: err.message } } as Json),

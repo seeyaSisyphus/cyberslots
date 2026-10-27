@@ -92,15 +92,71 @@ const SUBAGENT_PROGRESS_LINE_TAIL = 8 * 1024;
 type Json = Record<string, unknown>;
 
 /** 已知且刻意不渲染的通知 — 不进兼容审计；各类 *Delta 流另按后缀豁免
- *（内容面要么已由其它通知覆盖、要么刻意不渲染）。 */
+ *（内容面要么已由其它通知覆盖、要么刻意不渲染）。
+ *
+ * 判据：**协议里已知、但本端没有消费点**的通知才进本表；一旦接了就删条目
+ *（`configWarning` / `warning` / `deprecationNotice` / `thread/settings/updated` /
+ * `serverRequest/resolved` 已接，故不在此）。审计只留「引擎新增了本端不认识的东西」
+ * —— 2026-10-27 实测 codex 会话 580 条 unknown-event 全是本表漏项，真漂移被淹没。 */
 const KNOWN_IGNORED_NOTIFICATIONS = new Set([
   'thread/started',
   // MCP server 启动进度心跳（starting/ready）：已知协议面，不渲染也不入未知事件审计。
   'mcpServer/startupStatus/updated',
+  // 线程状态机（idle/active+activeFlags）：本端回合活性自有一套管账（契约 247），
+  // 该帧只喂 TUI 状态面，本端无消费点。
+  'thread/status/changed',
+  // 账号配额快照：配额 UI 尚未接（将来接时从这里删条目）。
+  'account/rateLimits/updated',
+  // 远程控制/中继状态：本程序的远程链路自管，与 app-server 的 remote control 无关。
+  'remoteControl/status/changed',
+  // 推理摘要分片边界标记（无正文，正文走 item/reasoning/*TextDelta）。
+  'item/reasoning/summaryPartAdded',
+  // 命令执行中向 stdin 注入输入（进程交互）：命令卡已由 item/started|completed 覆盖。
+  'item/commandExecution/terminalInteraction',
+  // 技能目录变更：本程序不渲染 codex 技能列表。
+  'skills/changed',
+  // 已读位置变更：本程序未读态由自身消息库维护。
+  'thread/readState/changed',
+  // 线程被引擎卸载（无订阅者且空闲）。当前连接是订阅者，正常不会命中；
+  // 真命中时 turn/start 会报 thread not found，由上层错误面如实暴露（不静默吞）。
+  'thread/closed',
+  // 队列（codex queue）状态：本程序的发送队列在自身主进程，不消费引擎队列。
+  'thread/queue/changed',
 ]);
 
-/** 已知且刻意不渲染的 item 类型（由 delta 通知覆盖）。 */
-const KNOWN_IGNORED_ITEMS = new Set(['userMessage', 'agentMessage', 'reasoning']);
+/** 已知且刻意不渲染的 item 类型（由 delta 通知覆盖 / 无展示面）。 */
+const KNOWN_IGNORED_ITEMS = new Set([
+  'userMessage',
+  'agentMessage',
+  'reasoning',
+  // 模型看图（view_image 工具）：图片已在工具入参里，item 只是引擎侧回执。
+  'imageView',
+  // hook 注入的上下文片段：系统侧上下文，不属对话正文。
+  'hookPrompt',
+  // 引擎主动 sleep / 等外部事件：无展示面。
+  'sleep',
+  // 函数输出（非命令/补丁/MCP）：对应 function_call 无卡面，输出同样不单独成卡。
+  'functionCallOutput',
+  // 动态工具调用（客户端注册的工具）：本程序未注册动态工具，收到即无展示面。
+  'dynamicToolCall',
+  // 进/出 review 模式：审查回合的正文已由消息流承载。
+  'enteredReviewMode',
+  'exitedReviewMode',
+]);
+
+/** 本程序自己用 `-c features.default_mode_request_user_input=true` 打开的开发中功能，
+ *  codex 每个会话都会回一条「Under-development features enabled: …」。它不是用户可
+ *  行动的告警（开关是本程序下的），上屏只会每会话吵一次。 */
+const UNDER_DEV_FEATURES_RE = /under-development features enabled/i;
+
+/** 引擎告警去重表上限：同一会话里文案完全相同的告警只上屏一次（防重连/多回合刷屏）。 */
+const SURFACED_WARNING_MAX = 32;
+
+/** `thread/settings/update` 的超时（用户切模型是交互动作，不能挂 30s 握手超时）。 */
+const SETTINGS_TIMEOUT_MS = 5_000;
+
+/** 0.165 起 model 不存在 = 终态（codex-rs #56445，`codexErrorInfo: modelNotFound`）。 */
+const MODEL_NOT_FOUND_ERROR_INFO = 'modelNotFound';
 
 /** 子代理工具命令 / 输出的截断上限（展开区可读即可，全量会撑爆落盘）。
  *  **入参/输出的上限各家不同**（claude 4000 / KAP 入参 2000、输出 4000），故共享件
@@ -361,6 +417,12 @@ export class CodexAdapter implements EngineAdapter {
    *  id 一到立即补发 turn/interrupt，否则那一下停止等于白点。 */
   private cancelRequested = false;
   private readonly pendingApprovals = new Map<string, PendingApproval>();
+  /** 引擎 JSON-RPC request id（number|string 统一成字符串）→ 本端卡 id。
+   *  引擎的 `serverRequest/resolved` 只回 RPC id（本端自己的 requestId 它不知道），
+   *  审批被其它路径（Guardian/自动审阅/并发客户端）结算时靠这张表收卡。 */
+  private readonly rpcRequestIds = new Map<string, string>();
+  /** 已上屏的引擎告警文案（`method:summary`）—— 同一会话只报一次。 */
+  private readonly surfacedWarnings = new Set<string>();
   /** Guardian 审查线程 id（`source.subAgent.other === "guardian"`）—— 引擎内部审批
    *  回放线程，绝不渲染为子代理卡。learn 到即整线程忽略后续通知（与 codex 自身口径
    *  一致：TUI 拒绝 resume 该类线程、state DB 的 recent 列表按同一 source 字面量排除，
@@ -604,10 +666,11 @@ export class CodexAdapter implements EngineAdapter {
     this.rpc = new NdjsonRpc(
       child.stdin,
       child.stdout,
-      (method, params) => this.onNotification(method, params),
-      (method, params) => this.onServerRequest(method, params),
+      // 直接 bind 而非箭头闭包：`onServerRequest` 的第三参（JSON-RPC id）必须原样
+      // 透传，闭包少写一个参数会让登记表永远为空（收卡静默失效，2026-10-27 实测）。
+      this.onNotification.bind(this),
+      this.onServerRequest.bind(this),
     );
-
     await withTimeout(
       this.rpc.request('initialize', {
         clientInfo: { name: 'cyberslots', title: 'CyberSlots', version: '0.1.0' },
@@ -633,7 +696,7 @@ export class CodexAdapter implements EngineAdapter {
     if (this.modelId) threadParams.model = this.modelId;
 
     const thread = this.opts.resumeThreadId
-      ? await this.openThread('thread/resume', { threadId: this.opts.resumeThreadId, ...threadParams })
+      ? await this.openResume(this.opts.resumeThreadId, threadParams)
       : this.opts.forkFromThreadId
         ? await this.openFork(this.opts.forkFromThreadId, this.opts.forkFromLastTurnId, threadParams)
         : await this.openThread('thread/start', threadParams);
@@ -708,10 +771,44 @@ export class CodexAdapter implements EngineAdapter {
     }
   }
 
-  private async openThread(method: string, params: Json): Promise<string> {
+  /** `thread/resume`：默认走**廉价路径**（`excludeTurns: true`）。
+   *
+   *  背景（2026-10-27 对齐 codex 0.165）：app-server 已弃用「恢复即全量历史」
+   *  —— 不带 `excludeTurns` 时每次恢复都把整段 rollout 的 turns/items 塞进一条
+   *  JSON-RPC 响应行，本端只取 `thread.id` 就丢弃（长会话可达数 MB，而 stdout
+   *  单行上限 8 MiB，超了整行被帧器丢弃 → 恢复超时后降级为全新线程）；引擎还会
+   *  补一条 `deprecationNotice` 提示改法。
+   *
+   *  唯一副作用：`thread/tokenUsage` 的**恢复补发帧**在 app-server 里的条件是
+   *  `include_turns || paginated_resume`（thread_processor.rs），即 legacy 线程
+   *  （0.164 前创建、`historyMode:'legacy'`）只有带 turns 才补发。故响应显示
+   *  legacy 时再补一趟全量 resume —— 分页线程（0.164+ 新建默认）仍是一趟廉价恢复，
+   *  恢复后的上下文环（契约 264）在两种线程上都保住。 */
+  private async openResume(threadId: string, threadParams: Json): Promise<string> {
+    const capture: { thread?: Json } = {};
+    const id = await this.openThread('thread/resume', { threadId, excludeTurns: true, ...threadParams }, capture);
+    const historyMode = capture.thread?.historyMode == null ? '' : String(capture.thread.historyMode);
+    // 降级（thread/start）与分页线程都不需要第二趟。
+    if (historyMode !== 'legacy' || id !== threadId) return id;
+    try {
+      await withTimeout(
+        this.requireRpc().request('thread/resume', { threadId: id, ...threadParams }),
+        INIT_TIMEOUT_MS,
+        timeoutMsg('thread/resume', INIT_TIMEOUT_MS),
+      );
+      log.info('engine.codex', 'legacy thread resumed with full history for usage replay', { threadId: id });
+    } catch (err) {
+      // 不降级会话：thread 已恢复；上下文环退回落库种子（SessionManager.seedUsageOnStart）。
+      log.warn('engine.codex', 'legacy thread usage replay resume failed', { threadId: id, reason: errorMessage(err) });
+    }
+    return id;
+  }
+
+  private async openThread(method: string, params: Json, capture?: { thread?: Json }): Promise<string> {
     try {
       const res = await withTimeout(this.rpc!.request<Json>(method, params), INIT_TIMEOUT_MS, timeoutMsg(method, INIT_TIMEOUT_MS));
       const thread = res.thread as Json | undefined;
+      if (capture) capture.thread = thread;
       const id = String(thread?.id ?? '');
       if (!id) throw new Error(L(`${method} 未返回 thread id`, `${method} returned no thread id`));
       return id;
@@ -734,7 +831,7 @@ export class CodexAdapter implements EngineAdapter {
             message: `${L('线程恢复失败，已新建线程继续', 'Thread resume failed — started a new thread to continue')}: ${errorMessage(err)}`,
           });
         }
-        const { threadId: _drop, ...rest } = params;
+        const { threadId: _drop, excludeTurns: _dropExclude, ...rest } = params;
         return this.openThread('thread/start', rest);
       }
       throw err;
@@ -755,6 +852,8 @@ export class CodexAdapter implements EngineAdapter {
       pending.resolve('cancel');
       this.pendingApprovals.delete(id);
     }
+    this.rpcRequestIds.clear();
+    this.surfacedWarnings.clear();
     // 提问流同样清账：空 answers = 未作答（引擎侧不卡死）。
     for (const flow of this.questionFlows.values()) flow.resolve({ answers: {} });
     this.questionFlows.clear();
@@ -931,9 +1030,30 @@ export class CodexAdapter implements EngineAdapter {
   }
 
   async setModel(modelId: string): Promise<void> {
-    // Applied on the next turn/start; codex has no hot-switch RPC.
     this.modelId = modelId;
     this.emitModels();
+    // 线程级**立即生效**（codex 0.145+ 的 thread/settings/update 支持 model/effort）：
+    // 此前只写本地、等下一回合 turn/start 才下发 —— goal continuation / 引擎自发回合
+    // 不走 turn/start，会继续用旧模型跑（切模型「看起来没生效」的真因之一）。
+    // 失败不阻断：下一回合 turn/start 仍带 model（旧版 codex 不认识该字段会静默忽略）。
+    if (!this.threadId) return;
+    const collaborationMode = collaborationModeParam(modelId, this.plan);
+    try {
+      await withTimeout(
+        this.requireRpc().request('thread/settings/update', {
+          threadId: this.threadId,
+          model: modelId,
+          ...(collaborationMode ? { collaborationMode } : {}),
+        }),
+        SETTINGS_TIMEOUT_MS,
+        timeoutMsg('thread/settings/update', SETTINGS_TIMEOUT_MS),
+      );
+    } catch (err) {
+      log.debug('engine.codex', 'thread model hot-switch not applied (next turn will carry it)', {
+        modelId,
+        reason: errorMessage(err),
+      });
+    }
   }
 
   async setMode(mode: PermissionMode): Promise<void> {
@@ -995,6 +1115,7 @@ export class CodexAdapter implements EngineAdapter {
     const pending = this.pendingApprovals.get(requestId);
     if (!pending) return;
     this.pendingApprovals.delete(requestId);
+    this.forgetRpcRequest(requestId);
     // 审批卡恒单值；数组只会来自提问卡（上面已路由走），这里防御性取首项。
     pending.resolve(Array.isArray(optionId) ? (optionId[0] ?? 'cancel') : (optionId ?? 'cancel'));
     this.emit({ type: 'permission.resolved', requestId, optionId, note: note?.trim() });
@@ -1173,6 +1294,18 @@ export class CodexAdapter implements EngineAdapter {
   private onNotification(method: string, params: Json): void {
     this.turnWatchdog.feed();
     const turnId = this.turnId;
+    // 连接级通知：必须在子代理分流**之前**处理 ——
+    //  · `serverRequest/resolved` 的 threadId 可能正是子代理线程（它的审批也挂在
+    //    本连接上），走分流会被当子代理事件吞掉，卡片照样悬挂；
+    //  · 告警（configWarning/warning/deprecationNotice）是引擎级提示，与线程无关。
+    if (method === 'serverRequest/resolved') {
+      this.settleResolvedServerRequest(params);
+      return;
+    }
+    if (method === 'configWarning' || method === 'warning' || method === 'deprecationNotice') {
+      this.surfaceEngineWarning(method, params);
+      return;
+    }
     // 多代理分流：子代理线程的通知与父线程复用同一连接（v2 通知均带 threadId）。
     // 非父线程一律走子代理任务卡通道 —— 此前不加区分全部按父线程处理，子代理
     // 的事件会把父回合状态机搅乱（提前结算/中止打偏/气泡碎裂，见类头注释）。
@@ -1360,13 +1493,18 @@ export class CodexAdapter implements EngineAdapter {
         const err = turn?.error as Json | undefined;
         if (status === 'failed' && err) {
           const failMessage = String(err.message ?? 'turn failed');
-          // 与 error 通知同口径：不完整响应（#53451）显式声明终态不可重试。
+          const code = codexErrorCode(err);
+          // 与 error 通知同口径：不完整响应（#53451）与 model 不存在（#56445）显式声明
+          // 终态不可重试；`code` 是语言无关原文（契约 282：有结构化字段就别让消费端嗅文本）。
           this.emit({
             type: 'error',
             turnId,
             source: 'provider',
             message: failMessage,
-            ...(INCOMPLETE_RESPONSE_RE.test(failMessage) ? { transient: false } : {}),
+            ...(code ? { code } : {}),
+            ...(INCOMPLETE_RESPONSE_RE.test(failMessage) || code === MODEL_NOT_FOUND_ERROR_INFO
+              ? { transient: false }
+              : {}),
           });
         }
         // 压缩卡兜底（2026-10-11 事故修复）：引擎可在普通 prompt 回合内**内联**
@@ -1403,14 +1541,41 @@ export class CodexAdapter implements EngineAdapter {
       case 'error': {
         const err = params.error as Json | undefined;
         const message = String(err?.message ?? L('未知引擎错误', 'Unknown engine error'));
+        // `willRetry`（app-server 语义，0.165 协议面）：true = 引擎自己会重试、**不打断回合**。
+        // 此时发 error 事件会把在跑回合误报成终态（渲染层停发队列 / 弹错误卡），
+        // 按契约 425 改成会话内公告（按文案去重），回合照常继续。
+        if (params.willRetry === true) {
+          this.surfaceEngineWarning('retrying', { summary: message });
+          return;
+        }
+        const code = codexErrorCode(err);
         // 不完整响应 = 终态（#53451）：产出点显式声明不可重试，压过文本表（见常量注释）。
         this.emit({
           type: 'error',
           turnId,
           source: 'provider',
           message,
-          ...(INCOMPLETE_RESPONSE_RE.test(message) ? { transient: false } : {}),
+          ...(code ? { code } : {}),
+          ...(INCOMPLETE_RESPONSE_RE.test(message) || code === MODEL_NOT_FOUND_ERROR_INFO
+            ? { transient: false }
+            : {}),
         });
+        return;
+      }
+      // 引擎告警面（configWarning / warning / deprecationNotice）在入口处已处理
+      //（连接级、需先于子代理分流），见 onNotification 开头。
+      case 'thread/settings/updated': {
+        // 线程设置的**权威帧**：引擎在 settings 变更后推完整快照（含 turn/start 的
+        // model/effort 落线程、审批档热切、resume/fork 恢复出的持久化设置）。本端只认
+        // 其中的 model —— 模型被引擎改判（provider 回退 / 旧线程恢复设置 / 并发客户端
+        // 切换）时，模型名与计费/上下文窗口必须跟着走（契约 386：引擎权威值覆盖本地值）。
+        const settings = params.threadSettings as Json | undefined;
+        const model = settings?.model == null ? '' : String(settings.model);
+        if (model && model !== this.modelId) {
+          log.info('engine.codex', 'thread model reconciled from settings frame', { from: this.modelId, to: model });
+          this.modelId = model;
+          this.emitModels();
+        }
         return;
       }
       default:
@@ -1420,6 +1585,71 @@ export class CodexAdapter implements EngineAdapter {
           compatAudit.record('codex', 'unknown-event', `notification:${method}`, params);
         }
         return;
+    }
+  }
+
+  /** 引擎告警 / 弃用提示 / 自动重试 → 会话内公告（`system.notice`，turnId -1）。
+   *
+   *  codex 用三类通知表达「本端配置或用法有问题」：`configWarning`（配置项被忽略、
+   *  沙箱不可用）、`warning`（通用告警）、`deprecationNotice`（协议弃用）。此前三类
+   *  全部落 unknown-event 审计 —— 实测用户 config.toml 里两个键被引擎忽略，界面上
+   *  从无痕迹（2026-10-27 audit 实测 72+72+51 条）。按文案去重、每会话每条只上屏
+   *  一次；本程序自己 `-c features…` 打开的开发中功能回执过滤掉（不是用户可行动的）。 */
+  private surfaceEngineWarning(method: string, params: Json): void {
+    const summary = String(params.summary ?? params.message ?? '').trim();
+    if (!summary) {
+      // 告警帧没有正文 = 畸形帧（格式漂移信号），留账。
+      compatAudit.record('codex', 'parse-error', `${method}:empty`, params);
+      return;
+    }
+    if (UNDER_DEV_FEATURES_RE.test(summary)) {
+      log.debug('engine.codex', 'under-development feature notice suppressed', { method });
+      return;
+    }
+    const key = `${method}:${summary}`;
+    if (this.surfacedWarnings.has(key)) return;
+    if (this.surfacedWarnings.size >= SURFACED_WARNING_MAX) return;
+    this.surfacedWarnings.add(key);
+    const details = params.details == null ? '' : String(params.details).trim();
+    const path = params.path == null ? '' : String(params.path);
+    const body = [summary, details, path].filter(Boolean).join('\n');
+    const prefix =
+      method === 'configWarning'
+        ? L('Codex 配置告警：', 'Codex config warning: ')
+        : method === 'deprecationNotice'
+          ? L('Codex 弃用提示：', 'Codex deprecation notice: ')
+          : method === 'retrying'
+            ? L('Codex 自动重试中：', 'Codex is retrying: ')
+            : L('Codex 提示：', 'Codex: ');
+    log.info('engine.codex', 'engine warning surfaced', { method, chars: body.length });
+    this.emit({ type: 'system.notice', turnId: -1, text: `${prefix}${body}` });
+  }
+
+  /** `serverRequest/resolved`：某个审批/提问已被**别的路径**结算（Guardian 自动审阅、
+   *  并发客户端、引擎内部超时）。本端必须收掉对应卡片 —— 否则它会一直挂到看门狗
+   *  超时，期间会话显示「等待授权」且停止按钮看似无效（2026-10-27 audit 实测 4 次）。
+   *  通知只带引擎的 JSON-RPC request id，故先按登记表反查本端卡 id。 */
+  private settleResolvedServerRequest(params: Json): void {
+    const rpcId = params.requestId == null ? '' : String(params.requestId);
+    if (!rpcId) return;
+    const ownId = this.rpcRequestIds.get(rpcId);
+    if (!ownId) return; // 不是本端出的卡（子代理线程 / 别的客户端）
+    this.rpcRequestIds.delete(rpcId);
+    log.info('engine.codex', 'server request resolved elsewhere', { rpcId, card: ownId });
+    if (ownId.startsWith('flow:')) {
+      const flow = this.questionFlows.get(ownId.slice('flow:'.length));
+      if (!flow) return;
+      const stepId = [...this.questionSteps.entries()].find(([, s]) => s.flow === flow)?.[0] ?? `${flow.uiId}#0`;
+      this.cancelQuestionFlow(flow, stepId);
+      return;
+    }
+    this.answerPermission(ownId);
+  }
+
+  /** 清掉「本端卡 id → RPC id」反向登记（卡被正常应答 / 取消时调用）。 */
+  private forgetRpcRequest(ownId: string): void {
+    for (const [rpcId, id] of this.rpcRequestIds) {
+      if (id === ownId) this.rpcRequestIds.delete(rpcId);
     }
   }
 
@@ -2514,8 +2744,14 @@ export class CodexAdapter implements EngineAdapter {
       : '';
   }
 
-  private onServerRequest(method: string, params: Json): Promise<unknown> {
+  /** 服务端请求（审批 / 额外权限 / 结构化提问）。
+   *
+   *  `rpcRequestId` = 引擎侧 JSON-RPC id —— 引擎的 `serverRequest/resolved` 只回这个
+   *  id（本端卡 id 它不知道），必须登记才能在被别的路径结算时收卡（见
+   *  `settleResolvedServerRequest`）。旧版 rpc 层不传该参时按无登记处理（不影响应答）。 */
+  private onServerRequest(method: string, params: Json, rpcRequestId?: number | string): Promise<unknown> {
     this.turnWatchdog.feed();
+    const rpcKey = rpcRequestId == null ? '' : String(rpcRequestId);
     if (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval') {
       const isExec = method.startsWith('item/commandExecution');
       const requestId = randomUUID();
@@ -2535,6 +2771,7 @@ export class CodexAdapter implements EngineAdapter {
       }
       const busyKey = `approval:${requestId}`;
       this.busyAdd(busyKey);
+      if (rpcKey) this.rpcRequestIds.set(rpcKey, requestId);
       return new Promise((resolve) => {
         this.pendingApprovals.set(requestId, {
           resolve: (decision) => {
@@ -2580,6 +2817,7 @@ export class CodexAdapter implements EngineAdapter {
       ];
       const busyKey = `approval:${requestId}`;
       this.busyAdd(busyKey);
+      if (rpcKey) this.rpcRequestIds.set(rpcKey, requestId);
       return new Promise((resolve) => {
         this.pendingApprovals.set(requestId, {
           resolve: (decision) => {
@@ -2605,7 +2843,7 @@ export class CodexAdapter implements EngineAdapter {
     // 由客户端补 Other 项）：逐问出提问卡，收齐按 questionId → {answers:[原文]}
     // 回包。Default 模式需 spawn flag（见 start() 的 features.default_mode_request_user_input）。
     if (method === 'item/tool/requestUserInput') {
-      return this.surfaceQuestionFlow(params);
+      return this.surfaceQuestionFlow(params, rpcKey);
     }
     // 未知 server request：回 -32603 拒绝（引擎侧自行降级），同时入账 —
     // 新增审批类型不适配会卡掉对应功能，这是唯一可见信号。
@@ -2616,7 +2854,7 @@ export class CodexAdapter implements EngineAdapter {
   // ------------------------------------------------------ request_user_input
 
   /** request_user_input → 逐问出提问卡。无可解析子问题时回空 answers（不卡死）。 */
-  private surfaceQuestionFlow(params: Json): Promise<unknown> {
+  private surfaceQuestionFlow(params: Json, rpcKey = ''): Promise<unknown> {
     const raw = Array.isArray(params.questions) ? params.questions : [];
     const questions: PendingQuestion[] = [];
     for (const item of raw.slice(0, 3)) {
@@ -2661,6 +2899,8 @@ export class CodexAdapter implements EngineAdapter {
         uiId,
       };
       this.questionFlows.set(uiId, flow);
+      // 整单登记一个 RPC id：引擎结算时收掉全部子问卡（见 settleResolvedServerRequest）。
+      if (rpcKey) this.rpcRequestIds.set(rpcKey, `flow:${uiId}`);
       this.surfaceQuestionStep(flow, 0);
     });
   }
@@ -2712,13 +2952,7 @@ export class CodexAdapter implements EngineAdapter {
     this.questionSteps.delete(requestId);
     if (!noteText && (!optionId || optionId === 'skip')) {
       // 多问流程在第 N 问取消：清掉整单（含未出卡步骤）。
-      for (const [id, s] of [...this.questionSteps]) {
-        if (s.flow === flow) this.questionSteps.delete(id);
-      }
-      this.questionFlows.delete(flow.uiId);
-      this.emit({ type: 'permission.resolved', requestId, optionId });
-      flow.resolve({ answers: {} });
-      this.emitQuestionSettled();
+      this.cancelQuestionFlow(flow, requestId, optionId);
       return;
     }
     // codex 协议选项互斥（无多选），数组仅作防御性透传。
@@ -2729,7 +2963,21 @@ export class CodexAdapter implements EngineAdapter {
       return;
     }
     this.questionFlows.delete(flow.uiId);
+    this.forgetRpcRequest(`flow:${flow.uiId}`);
     flow.resolve({ answers: flow.answers });
+    this.emitQuestionSettled();
+  }
+
+  /** 整单收掉提问流（用户在任一问取消 / 引擎侧已把该 server request 结算）。
+   *  空 answers = 未作答，引擎侧不卡死（与 cancel() 同口径）。 */
+  private cancelQuestionFlow(flow: PendingQuestionFlow, requestId: string, optionId?: string | string[]): void {
+    for (const [id, s] of [...this.questionSteps]) {
+      if (s.flow === flow) this.questionSteps.delete(id);
+    }
+    this.questionFlows.delete(flow.uiId);
+    this.forgetRpcRequest(`flow:${flow.uiId}`);
+    this.emit({ type: 'permission.resolved', requestId, optionId });
+    flow.resolve({ answers: {} });
     this.emitQuestionSettled();
   }
 
@@ -2804,6 +3052,18 @@ export class CodexAdapter implements EngineAdapter {
 }
 
 // ------------------------------------------------------------------ utils
+
+/** 引擎错误对象 → 语言无关错误码（`codexErrorInfo` 原文）。
+ *
+ *  契约 282：协议给了结构化字段，消费端就不该嗅本地化文案。`TurnError.codexErrorInfo`
+ *  是 unit enum（`rateLimitExceeded` / `modelNotFound` / `contextWindowExceeded` …），
+ *  取不到（旧版/缺键）时返回 undefined，调用方回落到既有文本表。
+ *  注意：**非判别性码（如 `other`）也照传** —— turnRetry 的分类器在 code 未命中时会
+ *  再用 message 兜一次（`probe !== text` 分支），不会因此关掉文本判定。 */
+function codexErrorCode(err: Json | undefined): string | undefined {
+  const info = err?.codexErrorInfo;
+  return typeof info === 'string' && info ? info : undefined;
+}
 
 /** thread 级 token 快照（`total` / `last`）→ 归一三元组。协议映射，留适配器。 */
 function toBreakdown(raw: Json | undefined): UsageBreakdown | undefined {
