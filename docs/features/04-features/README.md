@@ -1,4 +1,4 @@
-本章 317 个功能模块（编号至 4.335）已按模块拆分为独立文件：
+本章 318 个功能模块（编号至 4.336）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -319,3 +319,4 @@
 | 4.333 移动端对话正文零布局占用滚动指示线与跨端同源回合目录抽屉（.no-scrollbar 根除气泡换行抖动 · 2px 纯浮层自动淡出进度线 · 标题菜单回合目录抽屉 · 全量历史轻量大纲 RPC · 契约 474） | [04-333-mobile-session-zero-layout-scrollbar-and-turn-outline.md](04-333-mobile-session-zero-layout-scrollbar-and-turn-outline.md) |
 | 4.334 移动端首页排序与筛选弹层重构（视图置顶 Segmented + 排序单选行 + 过滤幽灵 Switch 行 + 顶栏条件重置 · 契约 1/2/57/149/234/475） | [04-334-mobile-home-filter-sheet-redesign.md](04-334-mobile-home-filter-sheet-redesign.md) |
 | 4.335 浅色暖黄主题全场景纯白消除与输入/终端阶梯色彩收口（--bg-input 收敛象牙暖纸阶梯 #fcf8ec · 终端/输入框/Select/用量小窗冷白孤岛终结 · 设置页侧栏搜索框层级对齐 bg-bg-panel · 契约 476） | [04-335-light-mode-warm-yellow-input-and-terminal-unification.md](04-335-light-mode-warm-yellow-input-and-terminal-unification.md) |
+| 4.336 Pi 引擎接入（官方 `@earendil-works/pi-coding-agent` 1.4 严格 LF RPC · 原生模型/思考/steer/fork/compact/MCP/扩展 UI · 能力三态与缺席面 · CLI identity 目录缓存 + revision 对账 · 双端权限/目录/自由文本保真 · 契约 477） | [04-336-pi-engine.md](04-336-pi-engine.md) |

@@ -1,0 +1,23 @@
+# 4.336 Pi 引擎（@earendil-works/pi-coding-agent 1.4 RPC）
+
+- **接入形态（2026-10-27）**：Pi 是每会话一个 `pi --mode rpc` 子进程的极简 agent harness。官方入口为 `@earendil-works/pi-coding-agent@1.4.0`，旧的 `@mariozechner/pi-coding-agent` 已弃用。协议是**严格 LF 分隔的 JSONL**（只按 `\n` 切分、剥尾部 `\r`），没有 `ready` / `negotiate_protocol` / `rpc_chunk`，因此**不复用** omp 的 v2 transport。模块按 `PiTransport`（传输与 pending 结算）/ `piProtocol`（纯 wire 归一）/ `PiAdapter`（生命周期与事件投影）/ `resolvePi`（CLI 解析与版本门）/ `piCatalog`（目录缓存）分层，协议类型不泄漏到 `SessionManager`。
+
+- **CLI 解析与启动（契约 408）**：`resolvePi` 解析 npm / pnpm / PowerShell shim 到真实 `cli.js`，PATH 命中时优先于 npm 全局根，统一以系统 Node（≥22.19）直接执行，**不经 `shell:true` 拼接参数**；解析失败给可行动错误，绝不回退 shell。模型与思考档优先用 spawn 参数下发，`set_model` / `set_thinking_level` 使用 1.4 的**会话级**接口，不写用户全局默认；`set_auto_compaction` / `set_auto_retry` 会写全局设置，适配器禁止调用。启动日志只记参数名、计数和路径摘要，不落 system prompt 正文或完整路径。
+
+- **会话与回合状态机**：`get_state.sessionFile` 是持久化句柄（绝对路径），恢复用 `--session <path>`；worktree 或 cwd 变化时走官方 `forkSource()` / `--fork`，由引擎在**目标 cwd** 重建会话头，绝不复用仍指向源 worktree 的 clone。`prompt` 响应只是受理回执（`data.disposition: started | queued | handled`），`handled` 表示扩展命令已消费、不起模型回合；回合终态以 **`agent_settled{aborted}`** 为唯一权威，`agent_end{willRetry}` 只表示本轮 assistant 结束，自动重试或自动压缩仍可能继续。用户中止、看门狗强杀、cancel 被拒和进程退出都有终态减记；旧代迟到帧在 dispose/terminate 后被丢弃。
+
+- **原生能力**：流式 `text.delta` / `thinking.delta`、工具 `tool_execution_*`、模型目录、原生 `steer`、`fork` / `clone` / `switch_session`、`compact`、`get_commands`、`/skill:` 与 prompt 模板、图片输入、`get_session_stats` 用量、扩展 UI（`select / confirm / input / editor / notify`）。`message_update` 是 delta-only；工具进度是累计值，卡片按替换而非追加处理。扩展 UI 的 `input.placeholder` 与 `editor.prefill` 原样进入双端提问卡；自由文本在移动端、桌面、`PiAdapter`、`SessionManager`、`messageFold` 与乐观回显全链**逐字节保留**，取消只发 `cancelled`，不把预填文本当回答。
+
+- **MCP（原生扩展面）**：Pi 1.4 自带 `@earendil-works/pi-mcp` 与 codemode。本程序经官方扩展 API `pi.registerMcpServer` 做 per-session 注入，生成 `cyberslots-mcp.mjs` 并用 `--extension` 加载；不写 `~/.pi/agent/mcp.json`、不在仓库落 `.pi/mcp.json`、不传 `--approve`。聚合配置 env 在任何 MCP 子进程创建前删除，秘密不进入 argv、临时文件或日志；扩展在每次 runtime 重建 / reload 时重新注册，使 clone、switch_session 后 browser/computer/vision 工具仍可用。当前默认 `exposure:'direct'`；codemode 与 deferred 机制已在真实 Pi 1.4 验证，但父级嵌套工具卡与 per-server exposure 策略尚未产品化。
+
+- **能力三态与缺席面**：`ENGINE_CAPABILITIES.pi` 逐面表态（native / emulated / unsupported），无 Pi `legacy` 格。`steerAck` 为 emulated：无 per-message 确认 id，受理后立即回显，不伪造 `steer.confirmed`。Pi 核心没有原生 Goal、Swarm、Tower、子代理生命周期、后台任务台账、Plan 模式、todo、逐工具审批和文档附件，因此这些入口在双端整体隐藏；`SUBAGENT_CARD_FIELDS.pi` 八个字段全部按机制理由登记为 unsupported。Pi 权限只有 `default`：创建、恢复、fork、切引擎、未启动远端投影统一走 `@shared/permissionModes`，不支持 `auto/yolo`，也不显示对应选项。
+
+- **模型目录与思考档**：`get_available_models` 归一为 `provider/id`、contextWindow、cost、input、reasoning 与 `thinkingLevelMap`。思考档只认模型支持的值域，默认优先 **`max`**（模型不支持时按官方先向上再向下收敛），非 reasoning 模型只有 `off`。无活会话时，桌面设置页 / 新会话 / 赛马 / 定时任务按需触发一次性目录探针：`pi --mode rpc --no-session --no-extensions --no-skills --no-prompt-templates --no-context-files --no-mcp --no-tools`，临时 cwd、版本门、**整个操作 15s 硬 deadline**、失败短 TTL、单飞、结束 kill。目录缓存按真实 CLI identity 共存，并维护权威入口；无 identity 的失败结果不回落旧 authority，配置快照用单调 `revision` 对账，空段或旧 revision 不清空已成功的新目录。移动端消费主进程投影的模型展示名、provider 分组与档位，不另造静态目录。
+
+- **压缩与用量**：每条 assistant `usage` 按三桶增量入账（`input` 不含缓存，缓存读写单列），`byModel` 分账；`message_update.usage` 只作在途差分，`message_end` 清槽，`snapshotInFlightUsage` 与结算同源。手动与自动压缩的调用用量都入本回合账；上下文水位取 compact 响应的 **`estimatedTokensAfter`**，不取摘要调用自身的 usage。压缩后 `get_session_stats.contextUsage.tokens` 为 null，不能靠刷新自愈；缺 `estimatedTokensAfter` 的旧响应保留上一次可靠读数，不伪造。小会话默认阈值返回精确错误 `Nothing to compact (session too small)` 时走中性 no-op，不冒认成功、不落红错卡；其他失败仍显性报错。
+
+- **双端与远端**：桌面注册引擎图标、提示、设置页 Pi 卡（CLI 路径 / 版本 / 目录刷新 / 空态说明）、模型与思考档、赛马与定时任务目录；移动端复用 `ENGINE_LABELS` / `ENGINE_SHORT_LABELS` / `ENGINE_GLYPH_PATHS` 与主进程 `SessionRuntimeView` 投影，权限只出现 `default`，模型显示名与 provider 分组同源。远端 `fallbackThinking` 采用 Pi 目录值域并按 `meta.modelId` 归属，旧模型迟到的 `thinking.update` 不覆盖新模型；扩展 UI 的 `placeholder` / `prefill` 经 `approval.new` / `approval.list` 全链到达移动提问卡。
+
+- **验证**：真实 Pi 1.4 子进程（隔离 HOME / 目录，本地 loopback 假 provider，无真实凭据与付费调用）通过核心 RPC 20/20 步、adapter direct/codemode/deferred 3/3、普通回合、工具、fork/switch-back、steer、cancel、compact、MCP 与扩展 UI；真实 smoke 确认 `estimatedTokensAfter` 与原文回显。终态独立审查分支的 `npm run test:full` 中 Pi / capability 相关 **536/536** 通过，**0 个 Pi 引入失败、0 个 Pi 未处理错误**；`build:mobile` 与 `typecheck:mobile` 在该分支通过。全量仍余 85 个失败，归因于 Linux/Windows 路径差异、主分支既有 overlay/i18n 基线与在途改动，不能宣称全绿。
+
+- **待用户实测**：① 设置 → Pi 选择 Pi ≥1.4 CLI，刷新模型目录，确认默认思考档为 `max`；② 新建 Pi 会话发送消息，确认流式正文、工具卡、用量、无 Goal/Swarm/子代理/Plan/auto-yolo 入口；③ 启用 browser/computer 后确认 MCP 工具可用；④ 触发扩展 `input` / `editor`，确认 placeholder/prefill 与多行原文提交；⑤ 小会话与大上下文各压缩一次，确认上下文环使用压缩后估算值且小会话为中性提示；⑥ fork 后确认源会话不被切走、分支工具在目标 cwd 执行；⑦ 手机 PWA 验证模型/档位、权限仅 `default`、提问预填与取消语义。真实 Electron 视觉、真机设备、真实供应商鉴权和 Windows 全量仍需人工验收。

@@ -199,3 +199,5 @@
 471. **「每回合都必须可见」的会话事实不得寄生一次性 `contextSeed` 契约（强制）**：工作区根目录等事实必须由**发送时现算**的只读前缀承载（`src/main/engine/workspaceFacts.ts` 的 `workspaceFactsText`，固定中文 header `【会话工作区事实】`、≤400 字符、首根必列），在 `promptInner` 唯一汇聚点前置；`contextSeed` 只装历史与一次性公告，撤销回退 / 引擎重建 / 懒唤醒 / 热重启 / fork 之后仍须成立的任何状态严禁塞进种子。多根提示只留给冻结引擎（`isFrozenEngine`），其余引擎靠事实块逐发承载；有事实或待投递 seed 时技能与本地模板命令必须客户端**全文**展开（`buildSkillExpansionText`，含 `dirname` 基准），注册表同名命令仍按条目 `source === 'skill'` 才让位，原生斜杠（claude/kimi/omp）不得加任何前缀（该轮无事实登记为已知 gap）。
 
 473. **引擎内联思考标签残片必须在渲染层兜底且只摘整行契约（强制）**：引擎把推理内联在正文流里时（opencode / omp 等），主进程 `ThinkSplitter` 只负责分流；渲染层**必须**对漏出的残片兜底，唯一实现是 `@shared/thinkTagResidue.stripThinkTagResidue`（桌面 `MdRender` / 手机 `MdShell` / 共享 `ThinkingRevealWindow` 三处接线），且**只摘「整行仅由 `<think>` / `</think>` 组成」的行**（≤3 空格缩进、围栏外）。**严禁**用无条件正则全量剥离 —— 那会删空行内代码与围栏代码块里的引用，重演 2026-09-18「正文/引用被当真标签」事故；围栏判定必须复用 `@shared/mdFence.analyzeFences`，不得另写第二判据。
+
+477. **目录型引擎缓存身份隔离与扩展 UI 自由文本原文保真契约（强制）**：目录型引擎的模型缓存必须以**真实 CLI identity** 为键共存，并维护明确权威入口；无 identity 的失败结果不得回落旧 authority，配置快照必须用单调 revision 对账，空段或旧 revision 不得清空已成功的新目录。扩展 UI 的 `input` / `editor` 自由文本必须在输入、传输、适配器回喂、落库、fold、乐观回显与远端投影全链逐字节保留；`trim` 只可服务于空值/肯定词判断，严禁改写提交值，取消必须与作答分流。
