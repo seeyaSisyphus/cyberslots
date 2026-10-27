@@ -114,6 +114,22 @@ describe('报错卡 · 卡面 meta 行', () => {
     }
   });
 
+  it('★ cause 优先 source：引擎配置只显示一个徽标，不再出现「本程序」', async () => {
+    const el = await render(
+      errMsg({
+        detail: {
+          source: 'client',
+          cause: 'engine-config',
+          impact: 'blocking',
+          phase: 'config',
+          code: 'claude.config.corrupt',
+        },
+      }),
+    );
+    expect(el.textContent).toContain('引擎配置');
+    expect(el.textContent).not.toContain('本程序');
+  });
+
   it('只有 source 时 meta 行仍渲染（来源本身是有效诊断信息）', async () => {
     const el = await render(errMsg({ detail: { source: 'engine' } }));
     expect(el.textContent).toContain('引擎');

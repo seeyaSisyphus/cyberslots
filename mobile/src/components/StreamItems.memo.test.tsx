@@ -227,4 +227,35 @@ describe('终态任务链外层 Worked for（多阶段自动任务）', () => {
     const workedRows = Array.from(host.querySelectorAll('button')).filter((b) => b.textContent?.includes('Worked for'));
     expect(workedRows.length).toBeGreaterThanOrEqual(3); // 外层 + 两个内层
   });
+
+  it('截图同构：各阶段待办卡默认随总折叠隐藏，展开后仍可逐阶段查看', async () => {
+    const todo = (turnId: number, content: string): RemoteMessage =>
+      ({ kind: 'plan', id: `p${turnId}`, turnId, entries: [{ content, status: 'completed' }], createdAt: 2 } as RemoteMessage);
+    const second = stage(2, false, '全部完成。最终交付如下。');
+    const msgs: RemoteMessage[] = [
+      userMsg('u1', '跑多阶段任务'),
+      todo(1, '第一阶段待办'),
+      ...stage(1, true, '阶段 1 汇报'),
+      { kind: 'system', id: 'n1', turnId: -1, text: '后台任务已完成：X', notice: { type: 'bgDone', names: ['X'], count: 1 }, createdAt: 4 } as RemoteMessage,
+      ...second.slice(0, 2),
+      todo(2, '最终阶段待办'),
+      ...second.slice(2),
+    ];
+
+    await renderList(msgs, makeCtx());
+    const workedButtons = (): HTMLButtonElement[] =>
+      Array.from(host.querySelectorAll('button')).filter((b) => b.textContent?.includes('Worked for'));
+    expect(workedButtons()).toHaveLength(1);
+    expect(host.textContent).toContain('全部完成。最终交付如下。');
+    expect(host.textContent).not.toContain('阶段 1 汇报');
+    expect(host.textContent).not.toContain('第一阶段待办');
+    expect(host.textContent).not.toContain('最终阶段待办');
+
+    await act(async () => workedButtons()[0]!.click());
+    expect(workedButtons()).toHaveLength(3);
+    expect(host.textContent).toContain('阶段 1 汇报');
+    expect(host.textContent).toContain('第一阶段待办');
+    expect(host.textContent).toContain('最终阶段待办');
+    expect(host.textContent).toContain('全部完成。最终交付如下。');
+  });
 });

@@ -13,6 +13,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import React from 'react';
 
 import type { CronRun, CronRunItem, CronTask } from '@shared/types';
+import { reset } from '../../layers/layerStore';
+import LayerRoot from '../../layers/LayerRoot';
 import { useChatStore } from '../../store/chatStore';
 import { RunDetailModal } from './RunDetailModal';
 
@@ -45,7 +47,7 @@ function run(status: CronRun['status'], items: CronRunItem[]): CronRun {
   };
 }
 
-async function mount(status: CronRun['status'], items: CronRunItem[]): Promise<HTMLDivElement> {
+async function mount(status: CronRun['status'], items: CronRunItem[]): Promise<HTMLElement> {
   useChatStore.setState({
     cronRuns: [run(status, items)],
     sessions: [
@@ -60,15 +62,25 @@ async function mount(status: CronRun['status'], items: CronRunItem[]): Promise<H
   const root = createRoot(container);
   roots.push(root);
   await act(async () => {
-    root.render(<RunDetailModal open task={task()} onClose={() => undefined} />);
+    root.render(<LayerRoot scope="window" />);
+  });
+  await act(async () => {
+    root.render(
+      <>
+        <LayerRoot scope="window" />
+        <RunDetailModal open task={task()} onClose={() => undefined} />
+      </>,
+    );
   });
   await act(async () => {
     await Promise.resolve();
   });
-  return container;
+  // 走 window scope root / body portal；查询用 document.body。
+  return document.body;
 }
 
 beforeEach(() => {
+  reset();
   useChatStore.setState({
     cronRuns: [],
     sessions: [],
@@ -134,5 +146,22 @@ describe('RunDetailModal 取消剩余状态机（桌面端）', () => {
     const text = container.textContent ?? '';
     expect(text).not.toContain('取消剩余');
     expect(text).not.toContain('已取消剩余');
+  });
+
+  it('root 路径：落在 window root、view reason、z-50 内联 zIndex', async () => {
+    const container = await mount('running', [
+      { sessionId: 's1', status: 'running' },
+    ]);
+    const surface = container.querySelector('[data-layer-source="cron.runDetail"]') as HTMLElement;
+    const rootEl = container.querySelector('[data-layer-root="window"]') as HTMLElement;
+    expect(surface).toBeTruthy();
+    expect(surface.parentElement).toBe(rootEl);
+    expect(surface.dataset.layerScope).toBe('window');
+    expect(surface.dataset.layerPriority).toBe('50');
+    expect(surface.dataset.layerAirspaceKind).toBe('view');
+    expect(surface.dataset.layerLegacy).toBeUndefined();
+    expect(surface.style.zIndex).toBe(
+      String(50 * 100000 + Number(surface.dataset.layerSeq)),
+    );
   });
 });

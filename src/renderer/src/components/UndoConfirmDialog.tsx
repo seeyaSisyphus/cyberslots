@@ -18,6 +18,7 @@ import { useT } from '../i18n';
 import type { MsgKey } from '../i18n';
 import { BrandSpinner } from './brand';
 import ColumnOverlay from './ColumnOverlay';
+import { COLUMN_DIALOG_WIDTH } from './DialogFrame';
 import { useTopOverlaySlot } from '../store/topOverlayStore';
 import { IconButton } from './IconButton';
 import { Tip } from './Tip';
@@ -129,7 +130,7 @@ export default function UndoConfirmDialog({
   const skippedEntries = preview?.skipped ? Object.entries(preview.skipped) : [];
   return (
     <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent" onClick={close}>
-      <div onClick={(e) => e.stopPropagation()} className="flex max-h-[70vh] w-[440px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in">
+      <div onClick={(e) => e.stopPropagation()} className={`flex max-h-[70vh] ${COLUMN_DIALOG_WIDTH} flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in`}>
         <div className="mb-3 flex shrink-0 items-center justify-between">
           <span className="text-sm font-semibold">{t('undoConfirmTitle')}</span>
           <button

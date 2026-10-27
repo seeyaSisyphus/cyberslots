@@ -39,7 +39,7 @@ import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { showToast } from '../store/toastStore';
 import { BrandSpinner } from './brand';
-import DialogFrame from './DialogFrame';
+import DialogFrame, { COLUMN_DIALOG_WIDTH } from './DialogFrame';
 import { MdRender } from './MdRender';
 import { Tip } from './Tip';
 
@@ -658,7 +658,7 @@ export function SkillProposalCard({ msg, sessionId }: { msg: ToolMsg; sessionId:
         onClose={() => setDetail(null)}
         closeOnBackdrop
         ariaLabel={t('skillProposalTitle')}
-        className="w-[620px] max-w-[calc(100vw-40px)] rounded-2xl border border-line bg-bg p-5 shadow-2xl"
+        className={`${COLUMN_DIALOG_WIDTH} rounded-2xl border border-line bg-bg p-5 shadow-2xl`}
       >
         {detailProposal && shownIndex !== null && (
           <>

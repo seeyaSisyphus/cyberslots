@@ -319,8 +319,8 @@ describe('WebDebugDrawer 发送前提示词弹窗布局防溢出', () => {
       sendBtn?.click();
     });
 
-    // 1. 验证遮罩具有 p-2 间距保护
-    const overlay = host.querySelector('.bg-black\\/30');
+    // 1. 验证遮罩具有 p-2 间距保护（遮罩真源 = `.modal-backdrop`，ui-guard U8 禁裸 bg-black/*）
+    const overlay = host.querySelector('.modal-backdrop');
     expect(overlay).not.toBeNull();
     expect(overlay?.className).toContain('p-2');
 

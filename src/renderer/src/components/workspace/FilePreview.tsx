@@ -3109,9 +3109,7 @@ function EditorStatusBar({
   );
 }
 
-/** 未保存确认弹窗：保存并{关闭|退出编辑} / {直接关闭|放弃修改} / 取消。
- *  variant 区分「关文件」与「退出编辑」两个场景，仅文案与确认后的动作不同。
- *  保存中禁用所有按钮，防重复点击；保存失败不关文件（错误条已在编辑器顶部展示）。 */
+/** 未保存确认弹窗：保存 / 放弃修改 / 取消。保存中禁用按钮防重，失败不关文件。 */
 function UnsavedChangesDialog({
   variant,
   open,
@@ -3120,15 +3118,7 @@ function UnsavedChangesDialog({
   onCancel,
   onDiscard,
   onSaveConfirm,
-}: {
-  variant: 'close' | 'exit';
-  open: boolean;
-  fileName: string;
-  saving: boolean;
-  onCancel: () => void;
-  onDiscard: () => void;
-  onSaveConfirm: () => void;
-}): JSX.Element | null {
+}: { variant: 'close' | 'exit'; open: boolean; fileName: string; saving: boolean; onCancel: () => void; onDiscard: () => void; onSaveConfirm: () => void }): JSX.Element | null {
   const t = useT();
   useEscClose(open, onCancel);
   const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
@@ -3136,7 +3126,8 @@ function UnsavedChangesDialog({
 
   return createPortal(
     <div
-      className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+      data-airspace-safe="fp-unsaved"
+      className={`fixed inset-0 z-40 flex items-center justify-center modal-backdrop ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
       onClick={onCancel}
     >
       <div

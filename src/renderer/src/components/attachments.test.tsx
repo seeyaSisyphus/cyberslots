@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { translate } from '../i18n';
+import { reset } from '../layers/layerStore';
+import { expectRootPath, mountWithLayerRoot } from '../layers/testUtils';
 import { LIGHTBOX_FAILED, Lightbox } from './attachments';
 
 /** 挂载 Lightbox 到独立宿主，返回**本次**浮层 portal 根与 root。
@@ -31,6 +33,9 @@ function arrowLabel(dir: 'prev' | 'next'): string {
 
 describe('Lightbox 画廊切换', () => {
   const hosts: Array<{ host: HTMLDivElement; root: Root }> = [];
+  beforeEach(() => {
+    reset();
+  });
   afterEach(() => {
     while (hosts.length) {
       const it0 = hosts.pop()!;
@@ -257,5 +262,21 @@ describe('Lightbox 画廊切换', () => {
       viewport.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: 70, clientY: 70 }));
     });
     expect(hud.className).toContain('opacity-100');
+  });
+
+  it('root 路径：ChatView 父 C 下 portal 到 column root，z-50 内联 zIndex', async () => {
+    const h = await mountWithLayerRoot(
+      'column',
+      <Lightbox srcs={['data:image/png;base64:AAA']} index={0} onIndexChange={() => {}} onClose={() => {}} />,
+      'column',
+    );
+    const surface = h.container.querySelector('[data-layer-scope="column"]') as HTMLElement;
+    expectRootPath(surface, h.rootEl);
+    expect(surface.dataset.layerPriority).toBe('50');
+    expect(surface.style.zIndex).toBe(
+      String(50 * 100000 + Number(surface.dataset.layerSeq)),
+    );
+    expect(surface.dataset.layerLegacy).toBeUndefined();
+    await h.unmount();
   });
 });

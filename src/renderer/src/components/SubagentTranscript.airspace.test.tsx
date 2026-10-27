@@ -12,12 +12,18 @@
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { SubagentTranscriptModal } from './SubagentTranscript';
+import { reset } from '../layers/layerStore';
+import { expectRootPath, mountWithLayerRoot } from '../layers/testUtils';
 import { useOverlayHostStore } from '../store/overlayHostStore';
 
 const roots: Root[] = [];
+
+beforeEach(() => {
+  reset();
+});
 
 async function mount(ui: React.ReactElement): Promise<{ container: HTMLDivElement; root: Root }> {
   const container = document.createElement('div');
@@ -107,5 +113,28 @@ describe('子代理执行过程大窗 airspace 避让', () => {
     expect(overlay).not.toBeNull();
     expect(overlay!.className).toContain('bg-transparent');
     expect(overlay!.className).not.toContain('bg-black/');
+  });
+
+  it('root 路径：ChatView 父 C 下 portal 到 column root，带 data-layer-* 与内联 zIndex', async () => {
+    const h = await mountWithLayerRoot(
+      'column',
+      <SubagentTranscriptModal
+        open
+        title="子代理"
+        entries={[{ seq: 1, kind: 'text', text: '过程正文', ts: 1 }]}
+        closed={false}
+        sessionId="s1"
+        onClose={() => undefined}
+      />,
+      'column',
+    );
+    const surface = h.container.querySelector('[data-layer-scope="column"]') as HTMLElement;
+    expectRootPath(surface, h.rootEl);
+    expect(surface.dataset.layerPriority).toBe('50');
+    expect(surface.style.zIndex).toBe(
+      String(50 * 100000 + Number(surface.dataset.layerSeq)),
+    );
+    expect(surface.textContent).toContain('过程正文');
+    await h.unmount();
   });
 });

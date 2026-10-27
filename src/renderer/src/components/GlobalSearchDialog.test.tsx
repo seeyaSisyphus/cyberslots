@@ -221,14 +221,14 @@ describe('GlobalSearchDialog', () => {
     expect(container.textContent).not.toContain('标题匹配');
   });
 
-  it('renders 768px width with an X close button and never grows an in-input clear button', async () => {
+  it('renders body-column width (780px) with an X close button and never grows an in-input clear button', async () => {
     const onClose = vi.fn();
     const { container } = await mount(<GlobalSearchDialog open onClose={onClose} />);
     const input = container.querySelector('input')!;
 
-    // 1. 验证宽度为 768px（w-[768px]）
+    // 1. 验证宽度与正文列对齐（COLUMN_DIALOG_WIDTH = w-[780px]，≥ 正文 768px 容器）
     const dialogFrame = container.querySelector('[role="dialog"]') ?? container.firstElementChild;
-    expect(dialogFrame?.className).toContain('w-[768px]');
+    expect(dialogFrame?.className).toContain('w-[780px]');
 
     // 2. 空查询：关闭控件是右上角 X 图标按钮（不再渲染 Esc 键帽文字）
     const closeBtn = container.querySelector('button[aria-label="退出"]') as HTMLButtonElement;

@@ -36,7 +36,7 @@ import { pathBaseName, worktreeDisplayRoot } from '../workspaceContext';
 import { useT } from '../i18n';
 import { EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './brand';
-import DialogFrame from './DialogFrame';
+import DialogFrame, { COLUMN_DIALOG_WIDTH } from './DialogFrame';
 import { Tip } from './Tip';
 
 let searchNonce = 0;
@@ -419,7 +419,7 @@ export default function GlobalSearchDialog({
     <DialogFrame
       open={open}
       onClose={onClose}
-      className="flex h-[560px] max-h-[85vh] w-[768px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-modal border border-line/60 bg-bg shadow-2xl backdrop-blur-2xl"
+      className={`flex h-[560px] max-h-[85vh] ${COLUMN_DIALOG_WIDTH} flex-col overflow-hidden rounded-modal border border-line/60 bg-bg shadow-2xl backdrop-blur-2xl`}
       ariaLabel={t('search')}
     >
       {/* ── 顶部大号搜索区 ── */}

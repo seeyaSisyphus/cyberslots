@@ -126,27 +126,32 @@ describe('Chromium 152 drag 继承性回归守卫', () => {
     }
   });
 
-  it('通知中心浮层（标题条内联定位层）逐层显式 no-drag', () => {
-    // 该组件的浮层是内联 fixed（不 portal），故两处都必须带 no-drag。
+  it('通知中心浮层经 PopoverSurface portal 到 body（脱离 .drag 子树）+ 面板保留 no-drag 兜底', () => {
+    // 2026-10 重构：面板不再内联 fixed，改由 PopoverSurface portal 到 document.body。
+    // portal 出来的层**不在**标题条 `.drag` 子树内，本就不会继承拖拽命中区 —— 守卫
+    // 因此拆成两条（否则「抽取为空」会让整个用例零次空转，上一版正是栽在这里）：
+    //   ① 组件内若仍残留内联 fixed 层，每一层都必须显式 no-drag；
+    //   ② 面板自身保留 no-drag 兜底（将来改回内联渲染时不至于静默变整窗拖拽区）。
     const fixedClasses = positionedClasses(NOTIF, 'fixed');
-    // 关键：先断言抽到了东西，否则下面的 for 会零次空转（上一版正是栽在这里）。
-    expect(fixedClasses.length, 'NotificationCenterButton 应有 fixed 浮层（抽取为空则守卫失效）').toBeGreaterThan(0);
     for (const cls of fixedClasses) {
       expect(/\bno-drag\b/.test(cls), `通知中心 fixed 层缺 no-drag：${cls}`).toBe(true);
     }
-    // 面板本身：定位来自 style={dropStyle()}，className 里没有 fixed token，
-    // 上面的抽取看不到它 —— 故单独按元素断言（删掉它的 no-drag 必须让本用例变红）。
-    //
-    // ⚠ 必须**从 style={dropStyle()} 向后**找 className：面板的 style 写在 className
-    // 之前，而它前面还有一个 fixed 背景遮罩（也有 no-drag）。若允许「className 在前」的
-    // 方向匹配，会命中那个遮罩并恒真 —— 这正是本用例第一版被变异测试抓出来的漏洞。
-    const panel = /style=\{dropStyle\(\)\}[\s\S]{0,300}?className="([^"]*)"/.exec(NOTIF);
-    expect(panel, '应能定位通知中心下拉面板（style={dropStyle()} 所在元素的 className）').not.toBeNull();
-    const panelCls = panel![1] ?? '';
-    expect(panelCls, `定位到的元素不像下拉面板（应含 z-20/面板宽度类）：${panelCls}`).toMatch(/\bz-20\b/);
+    // 定位来源必须二选一：走 PopoverSurface（portal），或自带内联定位层 ——
+    // 两者都查不到说明守卫已经失去对象（组件被抽空/改名），必须红。
+    const usesPopover = /<PopoverSurface\b/.test(NOTIF);
     expect(
-      /\bno-drag\b/.test(panelCls),
-      `通知中心下拉面板缺 no-drag（它 position:fixed 由 dropStyle() 提供，会继承 drag）：${panelCls}`,
+      usesPopover || fixedClasses.length > 0,
+      '通知中心既未走 PopoverSurface 也没有内联定位层 —— 守卫失去对象',
+    ).toBe(true);
+
+    // 面板内容元素：no-drag 兜底 + 固定宽度类（证明抽到的是面板本身而不是别处）。
+    const noDragClasses = [...NOTIF.matchAll(/className=(["`])([^"`]*)\1/g)]
+      .map((m) => m[2] ?? '')
+      .filter((cls) => /\bno-drag\b/.test(cls));
+    expect(noDragClasses.length, '通知中心面板应保留 no-drag 兜底').toBeGreaterThan(0);
+    expect(
+      noDragClasses.some((cls) => /\bw-80\b/.test(cls)),
+      `定位到的元素不像通知中心面板（应含 w-80 面板宽度类）：${noDragClasses.join(' | ')}`,
     ).toBe(true);
   });
 

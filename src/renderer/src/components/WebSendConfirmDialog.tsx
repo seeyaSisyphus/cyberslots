@@ -37,7 +37,7 @@ export default function WebSendConfirmDialog(): JSX.Element | null {
       mode="window"
       z="z-50"
       source="web.sendGate"
-      className="flex items-center justify-center bg-black/30"
+      className="flex items-center justify-center modal-backdrop"
       onClick={close}
     >
       <div onClick={(e) => e.stopPropagation()} className="flex max-h-[70vh] w-[440px] flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl">

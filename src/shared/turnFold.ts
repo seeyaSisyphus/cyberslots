@@ -25,10 +25,10 @@
  *
  * 第二层（终态任务链）：后台 subagent / tower / goal 自发接续会让一条用户
  * 指令跨多个物理回合；每个回合结束仍按上面的规则各自折成自己的 Worked for
- * （过程态保持现状）。当整条链真正终态时，再把「首个阶段起点 → 最终阶段最后
- * 一个过程块」整体收进一个外层 Worked for；展开外层，里面逐项就是原来各阶段
- * （各自的内层 Worked for 原样保留）。最终回合的 trailing text 与统计行留在
- * 外层之外作为交付结论。识别条件与兜底见 foldSegment 注释。
+ * （过程态保持现状）。当整条链真正终态时，再把各阶段过程与只读待办快照
+ * 整体收进一个外层 Worked for；展开外层，里面逐项就是原来各阶段（各自的
+ * 内层 Worked for 原样保留）。最终回合的 trailing text 与统计行留在外层
+ * 之外作为交付结论。识别条件与兜底见 foldSegment 注释。
  *
  * 边界：本文件只依赖 shared 内部纯逻辑（mdFence / compaction / toolPresentation），
  * 不触 react / DOM / node / 三方包（守门脚本 R2 强制）。mergeStreamEcho（手机端流式回显对齐 + 思考
@@ -384,8 +384,9 @@ export function foldFinishedTurns<T extends StreamMsg>(
    *     之前的连续助手回合才可能属于同一条任务链，且至少 2 个回合（单回合
    *     由现有回合折叠负责，不套外层）。
    *  ② 全部回合已封闭、非用户停止（stopReason 或权威 userStopped 任一命中）
-   *     且非报错；段内没有 plan / permission / ask_user / 常驻交互卡 / 进行中
-   *     工具或思考 —— 这些内容折进去会藏掉用户需要立即操作的入口或现场。
+   *     且非报错；只读 plan 待办快照随过程折叠；段内没有 planDoc / permission /
+   *     ask_user / 常驻交互卡 / 进行中工具或思考 —— 这些内容折进去会藏掉用户
+   *     需要立即操作的入口或现场。
    *  ③ 末回合是真正的链终点：`stopReason='end_turn'` 且 `backgroundPending
    *     !== true`；或 `stopReason='background'` 且 `backgroundKind` 为
    *     `task`/`goal-idle`（引擎明确不会再自起下一轮）且 `backgroundPending
@@ -457,7 +458,7 @@ export function foldFinishedTurns<T extends StreamMsg>(
       if (meta.stopReason === 'error' || isUserStoppedTurn(meta.stopReason) || meta.userStopped === true) return segment;
       if (it.type === 'msg') {
         const m = it.msg;
-        if (m.kind === 'error' || m.kind === 'plan' || m.kind === 'permission' || m.kind === 'ask_user') return segment;
+        if (m.kind === 'error' || m.kind === 'permission' || m.kind === 'ask_user') return segment;
         if (m.kind === 'text' && m.planDoc) return segment;
         if (m.kind === 'thinking' && m.streaming) return segment;
         if (m.kind === 'tool_call') {
@@ -503,7 +504,8 @@ export function foldFinishedTurns<T extends StreamMsg>(
     if (!finalSettled) return segment;
 
     // 末回合最后一个过程块之后才是最终交付正文；之前的所有项（含各阶段
-    // 自己的 Worked for、阶段汇报、统计行、后台公告）都收进外层。
+    // 自己的 Worked for、阶段汇报、统计行、后台公告）都收进外层。尾部区间里
+    // 的只读待办快照也归过程区，不冒充交付正文外露。
     let lastProcessIdx = -1;
     for (let i = 0; i < segment.length; i++) {
       if (renderItemGenKey(segment[i]!) === finalKey && isProcessRenderItem(segment[i]!)) lastProcessIdx = i;
@@ -528,9 +530,15 @@ export function foldFinishedTurns<T extends StreamMsg>(
       if (d != null) totalDuration = (totalDuration ?? 0) + d;
     }
 
+    const isTodoSnapshot = (it: RenderItem): boolean => it.type === 'msg' && it.msg.kind === 'plan';
     return [
-      { type: 'worked', key: `task-${finalMeta.id}`, durationMs: totalDuration, items: segment.slice(0, trailingStart) },
-      ...trailing,
+      {
+        type: 'worked',
+        key: `task-${finalMeta.id}`,
+        durationMs: totalDuration,
+        items: [...segment.slice(0, trailingStart), ...trailing.filter(isTodoSnapshot)],
+      },
+      ...trailing.filter((it) => !isTodoSnapshot(it)),
     ];
   };
 

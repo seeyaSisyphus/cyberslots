@@ -104,6 +104,21 @@ describe('手机报错卡 · 卡面 meta 行', () => {
       expect(el.textContent, `${source} 应显示 ${label}`).toContain(label);
     }
   });
+  it('★ cause 优先 source：引擎配置只显示一个徽标，不再出现「本程序」', async () => {
+    const el = await render(
+      errMsg({
+        detail: {
+          source: 'client',
+          cause: 'engine-config',
+          impact: 'blocking',
+          phase: 'config',
+          code: 'claude.config.corrupt',
+        },
+      }),
+    );
+    expect(el.textContent).toContain('引擎配置');
+    expect(el.textContent).not.toContain('本程序');
+  });
 });
 
 describe('手机报错卡 · 原文展开', () => {

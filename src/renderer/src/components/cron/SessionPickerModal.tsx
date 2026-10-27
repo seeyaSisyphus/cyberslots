@@ -15,12 +15,12 @@ import type { EngineId, SessionMeta } from '@shared/types';
 import { baseName, timeAgo } from '@shared/format';
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
-import { useEscClose } from '../../hooks/useEscClose';
-import { useOverlayTransition } from '../../hooks/useOverlayTransition';
+import { useLayerTransition } from '../../layers/useLayerTransition';
 import { MOTION_MODAL } from '../../lib/motionTokens';
 import { worktreeDisplayRoot } from '../../workspaceContext';
 import { EngineIcon } from '../EngineIcon';
 import { Tip } from '../Tip';
+import OverlaySurface from '../OverlaySurface';
 import { SlideTabs } from '../SlideTabs';
 
 /** 可选会话：未归档、非赛马角色会话、非 sidechat 分支。 */
@@ -237,8 +237,7 @@ export function SessionPickerModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
-  useEscClose(open, onClose);
-  const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
+  const { mounted, stage } = useLayerTransition(open, MOTION_MODAL);
 
   // 搜索 + 时间筛选叠加 → 按所选字段倒序 → 按首次出现顺序建组（组序由组内最近
   // 活跃自然决定，与移动端同口径）；排序与行内 timeAgo 均跟随所选时间字段。
@@ -305,7 +304,17 @@ export function SessionPickerModal({
   };
 
   return (
-    <div data-airspace-safe="scheduled-view-overlay" className={`fixed inset-0 z-50 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+    <OverlaySurface
+      mode="window"
+      z="z-50"
+      active={open}
+      mounted={mounted}
+      leaving={stage === 'leaving'}
+      airspaceKind="view"
+      source="cron.sessionPicker"
+      onEscape={onClose}
+      className={`flex items-center justify-center modal-backdrop ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+    >
       <div
         className={`flex max-h-[80vh] w-[520px] flex-col overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
@@ -523,6 +532,6 @@ export function SessionPickerModal({
           </button>
         </div>
       </div>
-    </div>
+    </OverlaySurface>
   );
 }

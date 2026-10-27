@@ -47,7 +47,7 @@ function task(over: Partial<CronTask>): CronTask {
   };
 }
 
-async function mount(): Promise<HTMLDivElement> {
+async function mount(): Promise<HTMLElement> {
   const container = document.createElement('div');
   document.body.appendChild(container);
   containers.push(container);
@@ -59,7 +59,8 @@ async function mount(): Promise<HTMLDivElement> {
   await act(async () => {
     await Promise.resolve();
   });
-  return container;
+  // ScheduledView 走 window scope root / body portal；查询用 document.body。
+  return document.body;
 }
 
 beforeEach(() => {

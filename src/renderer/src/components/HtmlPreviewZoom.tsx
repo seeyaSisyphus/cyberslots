@@ -25,7 +25,6 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import {
   Download,
   ExternalLink,
@@ -54,9 +53,9 @@ import {
   type ZoomTransform,
 } from '@shared/zoomPan';
 
-import { useOverlayHostStore } from '../store/overlayHostStore';
 import { useT } from '../i18n';
 import { IconButton } from './IconButton';
+import OverlaySurface from './OverlaySurface';
 
 export interface HtmlPreviewZoomProps {
   /** 打开瞬间的快照 URL（后续 revision 不再跟随）。 */
@@ -105,7 +104,6 @@ export default function HtmlPreviewZoom({
   onSave,
 }: HtmlPreviewZoomProps): JSX.Element {
   const t = useT();
-  const host = useOverlayHostStore((s) => s.el);
 
   // 快照捕获：mount 之后父层换 revision 也不改这里（只认打开瞬间那一刻）。
   const [snapshot] = useState(() => url);
@@ -204,15 +202,6 @@ export default function HtmlPreviewZoom({
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
   }, []);
-
-  // Escape 关闭。不锁 body 滚动：应用本身不是滚动布局，锁了反而影响其他覆盖层。
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
 
   /** 客户端坐标 → 舞台中心相对坐标（zoomPan 的全部锚点/位移都在这个坐标系里）。 */
   const toStagePoint = useCallback(
@@ -403,12 +392,8 @@ export default function HtmlPreviewZoom({
   const percent = gestureEnabled ? Math.round(transform.scale * 100) : 100;
 
   const overlay = (
-    <div
-      className="md-html-preview-zoom absolute inset-0 z-50 flex items-center justify-center bg-transparent overlay-fade-in"
-      onClick={onClose}
-    >
       <div
-        className="md-html-preview-zoom-dialog modal-scale-in flex h-[86%] w-[92%] flex-col overflow-hidden rounded-[18px] border border-line bg-bg shadow-2xl"
+        className="md-html-preview-zoom-dialog modal-scale-in flex h-[86%] w-[calc(100%-24px)] flex-col overflow-hidden rounded-[18px] border border-line bg-bg shadow-2xl"
         onClick={(event) => event.stopPropagation()}
         role="dialog"
         aria-modal="true"
@@ -542,9 +527,18 @@ export default function HtmlPreviewZoom({
           )}
         </div>
       </div>
-    </div>
   );
 
-  // 会话列宿主存在时 portal 进去（避开 dock 原生 view 的 airspace），否则就地挂 body。
-  return createPortal(overlay, host ?? document.body);
+  return (
+    <OverlaySurface
+      mode="column"
+      z="z-50"
+      fallbackScope="window"
+      onEscape={onClose}
+      onClick={onClose}
+      className="md-html-preview-zoom flex items-center justify-center bg-transparent overlay-fade-in"
+    >
+      {overlay}
+    </OverlaySurface>
+  );
 }

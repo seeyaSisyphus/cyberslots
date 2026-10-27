@@ -28,7 +28,7 @@ import { isLastWorktreeRef } from '../workspaceContext';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
 import { BrandHero, BrandSpinner } from './brand';
-import DialogFrame from './DialogFrame';
+import DialogFrame, { COLUMN_DIALOG_WIDTH } from './DialogFrame';
 import { Tip } from './Tip';
 
 const entryKey = (e: { sourceRepo: string; branch: string }): string => `${e.sourceRepo}|${e.branch}`;
@@ -588,7 +588,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
         open={!!sessionId}
         onClose={close}
         ariaLabel={t('worktreeMergeTitle')}
-        className="w-[520px] rounded-modal border border-line bg-bg p-5 shadow-2xl"
+        className={`${COLUMN_DIALOG_WIDTH} rounded-modal border border-line bg-bg p-5 shadow-2xl`}
       >
         <div className="mb-3 flex items-center gap-2">
           <GitMerge size={16} className="shrink-0 text-accent" />

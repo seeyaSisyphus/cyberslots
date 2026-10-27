@@ -46,8 +46,7 @@ import { UserBubble } from './stream/leaves/UserBubble';
 import { type TranscriptLeaves } from './stream/TranscriptItem';
 import { TranscriptPane, type TranscriptPaneProps } from './stream/TranscriptPane';
 import { useT } from '../i18n';
-import { useEscClose } from '../hooks/useEscClose';
-import { useOverlayTransition } from '../hooks/useOverlayTransition';
+import { useLayerTransition } from '../layers/useLayerTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 
 /**
@@ -254,15 +253,18 @@ export function SubagentTranscriptModal({
   onClose: () => void;
 }): JSX.Element | null {
   const t = useT();
-  const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
-  useEscClose(open, onClose);
+  const { mounted, stage } = useLayerTransition(open, MOTION_MODAL);
   if (!mounted) return null;
   const backdropCls = stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in';
   const modalCls = stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in';
   return (
     <ColumnOverlay
       z="z-50"
-      className={`flex items-center justify-center bg-transparent p-8 ${backdropCls}`}
+      active={open}
+      mounted={mounted}
+      leaving={stage === 'leaving'}
+      onEscape={onClose}
+      className={`flex items-center justify-center bg-transparent p-4 ${backdropCls}`}
       onClick={onClose}
     >
       <div

@@ -1,3 +1,10 @@
+/**
+ * @vitest-environment jsdom
+ *
+ * 被测模块是 `.tsx`（`relativeDirLabel` 与 `Tip` 同文件，模块加载期即要 DOM）。
+ * 本文件是 `.test.ts`，vitest 默认 node 环境 —— 不显式声明 jsdom 会整包
+ * `ReferenceError: window is not defined`（与扩展名无关，环境只认 docblock）。
+ */
 import { describe, expect, it } from 'vitest';
 
 import { relativeDirLabel } from './changedFilePath';

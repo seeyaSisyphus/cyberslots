@@ -116,7 +116,8 @@ async function render(msg: UnifiedMessage): Promise<HTMLElement> {
   await act(async () => {
     await Promise.resolve();
   });
-  return host;
+  // 详情 DialogFrame 在 App 根无父 scope → window，portal 到 body；查询用 document.body。
+  return document.body;
 }
 
 function buttonByText(el: HTMLElement, text: string): HTMLButtonElement | undefined {

@@ -46,7 +46,7 @@ export default function WebAcceptCompareDialog(): JSX.Element | null {
       mode="window"
       z="z-50"
       source="web.acceptCompare"
-      className="flex items-center justify-center bg-black/30"
+      className="flex items-center justify-center modal-backdrop"
       onClick={close}
     >
       <div onClick={(e) => e.stopPropagation()} className="flex max-h-[80vh] w-[760px] max-w-[92vw] flex-col rounded-2xl border border-line bg-bg p-5 shadow-2xl">

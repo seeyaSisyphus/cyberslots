@@ -135,4 +135,29 @@ describe('WebErrorReportReview', () => {
     await flush();
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it('遮罩采用自适应毛玻璃 modal-backdrop 且弹窗无上下分隔线、关闭按钮为正圆圆钮', async () => {
+    await act(async () => {
+      root.render(<WebErrorReportReview sessionId={SID} onClose={() => undefined} />);
+    });
+    await flush();
+
+    // 遮罩蒙层必须采用自适应毛玻璃类名 modal-backdrop，杜绝 bg-black/ 水泥灰脏补丁
+    const backdrop = container.firstElementChild as HTMLElement;
+    expect(backdrop.className).toContain('modal-backdrop');
+    expect(backdrop.className).not.toContain('bg-black/');
+
+    // 弹窗本体内顶栏和底栏均不应有实体分割线
+    const dialog = container.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).toBeTruthy();
+    const topBar = dialog.firstElementChild as HTMLElement;
+    expect(topBar.className).not.toContain('border-b');
+    const bottomBar = dialog.lastElementChild as HTMLElement;
+    expect(bottomBar.className).not.toContain('border-t');
+
+    // 右上角取消/关闭按钮遵循契约 234 正圆圆钮
+    const closeBtn = topBar.querySelector('button[aria-label="取消"]') as HTMLButtonElement;
+    expect(closeBtn).toBeTruthy();
+    expect(closeBtn.className).toContain('rounded-full');
+  });
 });

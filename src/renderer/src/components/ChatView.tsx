@@ -69,6 +69,8 @@ import { BrandHero, BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import PlanetOrbit from './PlanetOrbit';
 import { useOverlayHostStore } from '../store/overlayHostStore';
+import LayerRoot from '../layers/LayerRoot';
+import { LayerScopeProvider } from '../layers/LayerScope';
 import { useStickToBottom } from '../hooks/useStickToBottom';
 import { IconButton } from './IconButton';
 import PopoverSurface from './PopoverSurface';
@@ -625,6 +627,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const overlayActive = useOverlayHostStore((s) => s.activeCount > 0);
 
   return (
+    <LayerScopeProvider scope="column">
     <div className="view-enter relative flex h-full min-w-0">
       {/* 中间列保底宽度 — 防右侧 dock 把会话流/Composer 挤成条（溢出时由 dock 一侧收缩） */}
       <div className="relative flex h-full min-w-[340px] flex-1 flex-col">
@@ -898,6 +901,9 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
 
           <PermissionSheet sessionId={sessionId} />
           <Composer sessionId={sessionId} />
+          {/* 列内浮层的持久 scope root：必须是 columnHost 的最后一个子节点，
+              zIndex 55 高于 Composer 内 z-50 的 hover 卡，低于 window root 60。 */}
+          <LayerRoot scope="column" />
         </div>
       </div>
 
@@ -958,6 +964,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
         </div>
       </div>
     </div>
+    </LayerScopeProvider>
   );
 }
 

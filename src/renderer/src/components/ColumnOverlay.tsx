@@ -1,20 +1,21 @@
 /**
- * ColumnOverlay — 会话列浮层的兼容壳（airspace 统一契约）。
+ * ColumnOverlay — 会话列浮层的兼容壳（airspace 统一契约 / B+ 作用域层栈）。
  *
- * 语义已收敛到 OverlaySurface mode="column"：优先 portal 进会话列宿主
- * （overlayHostStore，ChatView 中间列），浮层相对会话列 absolute inset-0，
- * 物理上避开 dock「网页」tab 的 WebContentsView airspace（原生 view 恒在
- * HTML 之上，fixed 全屏浮层伸进 dock 区会被盖住、看不到也点不到）。
- * 遮罩只覆盖会话列，dock 区不遮——网页保持可见可交互。
+ * 语义已收敛到 OverlaySurface mode="column"：优先 portal 进会话列 scope root
+ * （ChatView 中间列，absolute inset-0），物理上避开 dock「网页」tab 的
+ * WebContentsView airspace（原生 view 恒在 HTML 之上）。
  *
- * 无宿主时就地渲染 fixed 全屏（与改造前一致），不 portal、不登记 reason ——
- * 无 ChatView 即无 dock，不存在原生 view 遮挡。
+ * 关键：如果最近父层是 window（例如在 ScheduledView 里打开 Lightbox），
+ * OverlaySurface 会把 column 提升为 window，portal 到 window root，而不是
+ * 留在会话列里被 window 弹窗盖住。这就是“父 W 提升”规则。
  *
+ * 无 scope root 时就地渲染 fixed 全屏（与改造前一致），不 portal、不登记 reason。
  * 新代码请直接用 OverlaySurface / DialogFrame；本文件只为既有调用点保留。
  */
 
 import type { MouseEventHandler, ReactNode } from 'react';
 
+import type { AirspaceKind } from '../store/airspaceStore';
 import OverlaySurface from './OverlaySurface';
 
 export default function ColumnOverlay({
@@ -22,12 +23,23 @@ export default function ColumnOverlay({
   className = '',
   onClick,
   onMouseDown,
+  active = true,
+  mounted = active,
+  leaving,
+  airspaceKind,
+  onEscape,
   children,
 }: {
   z?: string;
   className?: string;
   onClick?: MouseEventHandler<HTMLDivElement>;
   onMouseDown?: MouseEventHandler<HTMLDivElement>;
+  active?: boolean;
+  mounted?: boolean;
+  /** 离场态：显式让出指针命中（未传时按 overlay-fade-out class 兜底）。 */
+  leaving?: boolean;
+  airspaceKind?: AirspaceKind | 'none';
+  onEscape?: () => void;
   children: ReactNode;
 }): JSX.Element {
   return (
@@ -37,6 +49,11 @@ export default function ColumnOverlay({
       className={className}
       onClick={onClick}
       onMouseDown={onMouseDown}
+      active={active}
+      mounted={mounted}
+      leaving={leaving}
+      airspaceKind={airspaceKind}
+      onEscape={onEscape}
       source="column.overlay"
     >
       {children}

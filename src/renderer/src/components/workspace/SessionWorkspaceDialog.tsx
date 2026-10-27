@@ -11,6 +11,7 @@
 import { useLayoutEffect, useMemo, useState } from 'react';
 import { useEscClose } from '../../hooks/useEscClose';
 import ColumnOverlay from '../ColumnOverlay';
+import { COLUMN_DIALOG_WIDTH } from '../DialogFrame';
 import { Check, ChevronLeft, Folder, FolderPlus, Layers, Search, X } from 'lucide-react';
 import { FolderBrowserModal } from '../FolderBrowserModal';
 import { baseName } from '@shared/format';
@@ -225,7 +226,7 @@ export default function SessionWorkspaceDialog({
     <>
       <ColumnOverlay z="z-40" className={`flex items-center justify-center bg-transparent ${backdropCls}`}>
       <div
-        className={`flex w-[480px] max-w-full flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${modalCls}`}
+        className={`flex ${COLUMN_DIALOG_WIDTH} flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${modalCls}`}
         style={{ height: 'min(78vh, 720px)' }}
       >
         {/* header */}

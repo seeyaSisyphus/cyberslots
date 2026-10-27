@@ -14,10 +14,10 @@ import { useChatStore } from '../../store/chatStore';
 import { rlog } from '../../log/logger';
 import { useT, type MsgKey } from '../../i18n';
 import { BrandSpinner } from '../brand';
-import { useEscClose } from '../../hooks/useEscClose';
-import { useOverlayTransition } from '../../hooks/useOverlayTransition';
+import { useLayerTransition } from '../../layers/useLayerTransition';
 import { MOTION_MODAL } from '../../lib/motionTokens';
 import { Tip } from '../Tip';
+import OverlaySurface from '../OverlaySurface';
 import { fmtDurationCron, fmtInt, fmtTokens } from '@shared/format';
 
 const STATUS_KEY: Record<CronRunItemStatus, MsgKey> = {
@@ -81,8 +81,7 @@ export function RunDetailModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, task?.id, runId]);
 
-  useEscClose(open, onClose);
-  const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
+  const { mounted, stage } = useLayerTransition(open, MOTION_MODAL);
 
   // click-outside 关闭（只读）：捕获阶段命中测试，点在卡片外即关；
   // 遮罩层本身仍铺满屏幕，穿透的 click 事件落在遮罩上被吞掉，不会误触下层。
@@ -122,7 +121,17 @@ export function RunDetailModal({
   };
 
   return (
-    <div data-airspace-safe="scheduled-view-overlay" className={`fixed inset-0 z-50 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+    <OverlaySurface
+      mode="window"
+      z="z-50"
+      active={open}
+      mounted={mounted}
+      leaving={stage === 'leaving'}
+      airspaceKind="view"
+      source="cron.runDetail"
+      onEscape={onClose}
+      className={`flex items-center justify-center modal-backdrop ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+    >
       <div
         ref={dialogRef}
         className={`flex max-h-[82vh] w-[560px] flex-col overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
@@ -306,6 +315,6 @@ export function RunDetailModal({
           </>
         )}
       </div>
-    </div>
+    </OverlaySurface>
   );
 }

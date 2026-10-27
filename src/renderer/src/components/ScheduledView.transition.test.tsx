@@ -13,6 +13,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { CronTask, SessionMeta } from '@shared/types';
+import { reset } from '../layers/layerStore';
+import LayerRoot from '../layers/LayerRoot';
 import { useChatStore } from '../store/chatStore';
 import ScheduledView from './ScheduledView';
 
@@ -71,24 +73,35 @@ function sampleSession(id: string, title: string): SessionMeta {
   };
 }
 
-async function renderModal(): Promise<HTMLDivElement> {
+async function renderModal(): Promise<HTMLElement> {
   const container = document.createElement('div');
   document.body.appendChild(container);
   containers.push(container);
   const root = createRoot(container);
   roots.push(root);
+  // 生产路径：App 先挂 window root，ScheduledView 打开后才挂 surface。
   await act(async () => {
-    root.render(<ScheduledView />);
+    root.render(<LayerRoot scope="window" />);
+  });
+  await act(async () => {
+    root.render(
+      <>
+        <LayerRoot scope="window" />
+        <ScheduledView />
+      </>,
+    );
   });
   await act(async () => {
     const { promise, resolve } = Promise.withResolvers<void>();
     setTimeout(resolve, 10);
     await promise;
   });
-  return container;
+  // ScheduledView 走 window scope root / body portal；查询用 document.body。
+  return document.body;
 }
 
 beforeEach(() => {
+  reset();
   stubBridge(0);
   useChatStore.setState({
     cronOpen: false,
@@ -207,7 +220,7 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
     });
 
     const container = await renderModal();
-    expect(container.innerHTML).toBe('');
+    expect(container.querySelector('[data-layer-scope="window"]')).toBeNull();
 
     // 打开弹窗（立即触发 open 跳变，此时 loadCron 仍在 60ms 的在途网络中）
     await act(async () => {
@@ -227,5 +240,24 @@ describe('ScheduledView 弹窗过渡稳定性与动画防撕裂', () => {
     });
 
     expect(container.textContent).toContain('已有任务');
+  });
+
+  it('root 路径：ScheduledView 落在 window root，带 data-layer-* 与内联 zIndex', async () => {
+    useChatStore.setState({
+      cronTasks: [sampleTask('t-root', '根路径任务', undefined, true)],
+      cronOpen: true,
+    });
+    const container = await renderModal();
+    const surface = container.querySelector('[data-layer-source="view.scheduled"]') as HTMLElement;
+    const rootEl = container.querySelector('[data-layer-root="window"]') as HTMLElement;
+    expect(surface).toBeTruthy();
+    expect(rootEl).toBeTruthy();
+    expect(surface.parentElement).toBe(rootEl);
+    expect(surface.dataset.layerScope).toBe('window');
+    expect(surface.dataset.layerPriority).toBe('40');
+    expect(surface.dataset.layerLegacy).toBeUndefined();
+    expect(surface.style.zIndex).toBe(
+      String(40 * 100000 + Number(surface.dataset.layerSeq)),
+    );
   });
 });

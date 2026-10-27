@@ -132,6 +132,29 @@ describe('TurnStats · 移动端回合统计行与自适应换行', () => {
     expect(flexContainer?.classList.contains('flex-col')).toBe(false);
   });
 
+  it('outputDurationMs=0 时保留 token 与用时，但不回退墙钟显示速率', () => {
+    const msg: TurnEndMsg = {
+      kind: 'turn_end',
+      id: 'te-no-rate',
+      turnId: 1,
+      stopReason: 'completed',
+      createdAt: Date.now(),
+      durationMs: 12000,
+      apiDurationMs: 8000,
+      outputDurationMs: 0,
+      usage: { inputTokens: 1200, outputTokens: 340 },
+    };
+
+    act(() => {
+      root.render(<TurnStats msg={msg} turnTexts={['完成回答']} onToast={() => undefined} />);
+    });
+
+    const text = host.textContent ?? '';
+    expect(text).toContain('↓ 340');
+    expect(text).toContain('12s');
+    expect(text).not.toContain('t/s');
+  });
+
   it('放不下时自适应换行：第一行包含已停止与用时，第二行包含 token 统计', async () => {
     // 模拟用户截图中的数据：已停止、用时 106m 57s、8.27M (99.3%)、452.4k、87.5 t/s
     const msg: TurnEndMsg = {

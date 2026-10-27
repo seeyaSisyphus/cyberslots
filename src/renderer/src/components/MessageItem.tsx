@@ -288,14 +288,18 @@ function ErrorCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'e
       <CircleAlert size={15} className="mt-0.5 shrink-0" />
       <div className="min-w-0 flex-1">
         {/* 长 JSON/URL 无空格串强制任意点断行，否则撑破卡片边框 */}
-        <span className="whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.message}</span>
+        <span className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+          {view.messageKey
+            ? t(view.messageKey as Parameters<typeof t>[0], view.messageParams)
+            : msg.message}
+        </span>
         {view.hasMeta && (
           <div
             data-testid="error-meta"
             className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-faint"
           >
-            {view.sourceKey && (
-              <span className="rounded border border-line px-1.5 py-px leading-4">{t(view.sourceKey)}</span>
+            {view.badgeKey && (
+              <span className="rounded border border-line px-1.5 py-px leading-4">{t(view.badgeKey)}</span>
             )}
             {view.code && <span className="font-mono [overflow-wrap:anywhere]">{view.code}</span>}
             {view.status !== undefined && <span className="font-mono">HTTP {view.status}</span>}
@@ -809,7 +813,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
 
       {/* 赛马角色会话的弹窗预览（无右侧面板可用）：完整 md + 下载 */}
       {modalOpen && (
-        <ColumnOverlay z="z-50" className="flex items-center justify-center bg-transparent overlay-fade-in" onClick={() => setModalOpen(false)}>
+        <ColumnOverlay z="z-50" onEscape={() => setModalOpen(false)} className="flex items-center justify-center bg-transparent overlay-fade-in" onClick={() => setModalOpen(false)}>
           <div
             onClick={(e) => e.stopPropagation()}
             className="flex h-[82vh] w-[780px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in"

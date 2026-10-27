@@ -78,7 +78,7 @@ function task(over: Partial<CronTask> = {}): CronTask {
 }
 
 /** 直接进编辑态：cronOpen=true 且 cronEditTask 已置（ScheduledView 挂载时消费）。 */
-async function mountEditing(t: CronTask): Promise<HTMLDivElement> {
+async function mountEditing(t: CronTask): Promise<HTMLElement> {
   useChatStore.setState({ cronOpen: true, cronEditTask: t });
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -91,7 +91,8 @@ async function mountEditing(t: CronTask): Promise<HTMLDivElement> {
   await act(async () => {
     await Promise.resolve();
   });
-  return container;
+  // ScheduledView 走 window scope root / body portal；查询用 document.body。
+  return document.body;
 }
 
 /** 按可见文案精确点按钮：SlideTabs 的标签渲染两遍（隐形加粗占位 + 可见），

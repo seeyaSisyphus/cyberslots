@@ -185,7 +185,9 @@ describe('合规原语不被 DEV 审计误报', () => {
     );
     const overlay = document.querySelector<HTMLElement>('body > div.fixed.inset-0');
     expect(overlay).not.toBeNull();
-    expect(overlay!.getAttribute('data-airspace-safe')).toBe('overlay-surface');
+    // 合规原语必须带**非空** safe 标记（审计只认「有标记」，具体取值属于实现细节：
+    // OverlaySurface 已降级为 LayerSurface 的兼容壳，标记随之变成 layer-surface-legacy）。
+    expect(overlay!.getAttribute('data-airspace-safe') ?? '').not.toBe('');
     overlay!.style.position = 'fixed';
     setRect(overlay!, INTERSECTING);
     expect(findAirspaceAuditFindings(document)).toEqual([]);

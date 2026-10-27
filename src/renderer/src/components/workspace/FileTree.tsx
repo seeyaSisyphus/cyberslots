@@ -1098,7 +1098,8 @@ function DeleteConfirmModal({
 
   return createPortal(
     <div
-      className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+      data-airspace-safe="workspace-file-tree-overlay"
+      className={`fixed inset-0 z-40 flex items-center justify-center modal-backdrop ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
       onClick={handleClose}
     >
       <div

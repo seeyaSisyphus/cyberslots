@@ -82,11 +82,16 @@ describe('桌面端后台任务等待卡卡头', () => {
     }
   });
 
-  it('普通进度卡（非等待、非子代理数据）→ 仍是 Bot + 星环，零变化', async () => {
+  it('普通进度（非等待、非子代理数据）→ 单行 ToolLine，不套子代理卡外观', async () => {
+    // 2026-10 流式叶子重构：单行进度工具调用不再套「子代理卡」外壳，改由
+    // stream/leaves/ToolLine 单行呈现（无卡片底衬 / 无星轨 / 无底缘金线）。
+    // 卡头图标契约（沙漏 vs Bot）只对**卡片形态**成立，故这里断言的是「不误套卡片」。
     const el = await render(toolMsg({ progress: { line: '正在读源码…' } }));
-    expect(el.querySelector('.lucide-bot')).toBeTruthy();
     expect(el.querySelector('.lucide-hourglass')).toBeNull();
-    expect(el.querySelector('.engine-orbit-ring')).toBeTruthy();
+    expect(el.querySelector('.engine-orbit-ring')).toBeNull();
+    expect(el.querySelector('.card-sweep')).toBeNull();
+    // 单行叶子只呈现标题（进度正文在展开态才出现），据此证明「工具调用确实渲染了」。
+    expect(el.textContent).toContain('等待后台任务：跑测试');
   });
 
   it('真子代理卡不打 bgWait：沙漏不误伤，徽标照旧', async () => {
@@ -99,7 +104,8 @@ describe('桌面端后台任务等待卡卡头', () => {
   });
 
   it('在途进度行不再自带 border-t：紧贴卡头 card-sweep 金线，叠线即同位双线（用户 2026-09-26 裁决）', async () => {
-    const el = await render(toolMsg({ progress: { line: 'PROGRESS_MARKER' } }));
+    // 只有**卡片形态**才有卡头 + 下方进度行（单行进度已改由 ToolLine 呈现，无卡头）。
+    const el = await render(toolMsg({ bgWait: true, progress: { line: 'PROGRESS_MARKER' } }));
     // 卡头按钮（金线挂在它底缘）之后的第一层就是进度行 —— 两者物理相邻。
     const sweep = el.querySelector('.card-sweep');
     expect(sweep).toBeTruthy();
@@ -133,8 +139,8 @@ describe('桌面端后台任务等待卡卡头', () => {
     });
     expect(el.querySelector('.card-sweep')).toBeNull();
 
-    // 4. 有 progress.line 时即使未展开，因存在执行状态小行分行，card-sweep 正常渲染
-    const withProgress = await render(toolMsg({ progress: { line: 'PROGRESS_MARKER' } }));
+    // 4. 卡片形态有 progress.line 时即使未展开，因存在执行状态小行分行，card-sweep 正常渲染
+    const withProgress = await render(toolMsg({ bgWait: true, progress: { line: 'PROGRESS_MARKER' } }));
     expect(withProgress.querySelector('.card-sweep')).toBeTruthy();
   });
 });

@@ -7,6 +7,8 @@ import React from 'react';
 
 import type { SessionMeta } from '@shared/types';
 import { arrangeModalSessions, SessionPickerModal, type ArrangedModalRow } from './SessionPickerModal';
+import LayerRoot from '../../layers/LayerRoot';
+import { reset } from '../../layers/layerStore';
 import { useChatStore } from '../../store/chatStore';
 
 const meta = (id: string, patch: Partial<SessionMeta> = {}): SessionMeta => ({
@@ -24,6 +26,16 @@ const meta = (id: string, patch: Partial<SessionMeta> = {}): SessionMeta => ({
   pinned: false,
   ...patch,
 });
+
+/** 生产路径：App 先挂 window root，选择器打开后才挂 surface。 */
+function PickerWithRoot(props: React.ComponentProps<typeof SessionPickerModal>): JSX.Element {
+  return (
+    <>
+      <LayerRoot scope="window" />
+      <SessionPickerModal {...props} />
+    </>
+  );
+}
 
 describe('SessionPickerModal · arrangeModalSessions 树形编排算法', () => {
   const A = meta('A', { engine: 'codex' });
@@ -112,6 +124,7 @@ describe('SessionPickerModal · 组件交互与渲染', () => {
   let root: Root | null = null;
 
   beforeEach(() => {
+    reset();
     host = document.createElement('div');
     document.body.appendChild(host);
   });
@@ -136,7 +149,7 @@ describe('SessionPickerModal · 组件交互与渲染', () => {
     await act(async () => {
       root = createRoot(host);
       root.render(
-        <SessionPickerModal
+        <PickerWithRoot
           open={true}
           selectedIds={[]}
           onConfirm={() => undefined}
@@ -145,16 +158,28 @@ describe('SessionPickerModal · 组件交互与渲染', () => {
       );
     });
 
-    expect(host.textContent).toContain('主干任务');
-    expect(host.textContent).toContain('派生分支');
-    expect(host.textContent).toContain('切换引擎分支');
+    expect(document.body.textContent).toContain('主干任务');
+    expect(document.body.textContent).toContain('派生分支');
+    expect(document.body.textContent).toContain('切换引擎分支');
+
+    // root 路径：选择器落在 window root，z-50 面内联 zIndex 生效。
+    const surface = document.body.querySelector('[data-layer-source="cron.sessionPicker"]') as HTMLElement;
+    const rootEl = document.body.querySelector('[data-layer-root="window"]') as HTMLElement;
+    expect(surface).toBeTruthy();
+    expect(surface.parentElement).toBe(rootEl);
+    expect(surface.dataset.layerScope).toBe('window');
+    expect(surface.dataset.layerPriority).toBe('50');
+    expect(surface.dataset.layerLegacy).toBeUndefined();
+    expect(surface.style.zIndex).toBe(
+      String(50 * 100000 + Number(surface.dataset.layerSeq)),
+    );
 
     // 检查符号：同引擎分支包含 ↳，切引擎分支包含 ⇄
-    expect(host.textContent).toContain('↳');
-    expect(host.textContent).toContain('⇄');
+    expect(document.body.textContent).toContain('↳');
+    expect(document.body.textContent).toContain('⇄');
 
     // 查找父节点的折叠按钮
-    const collapseBtns = host.querySelectorAll('button[aria-label="折叠分支"]');
+    const collapseBtns = document.body.querySelectorAll('button[aria-label="折叠分支"]');
     expect(collapseBtns.length).toBeGreaterThan(0);
 
     // 点击折叠父节点
@@ -163,19 +188,19 @@ describe('SessionPickerModal · 组件交互与渲染', () => {
     });
 
     // 折叠后子会话被隐藏
-    expect(host.textContent).toContain('主干任务');
-    expect(host.textContent).not.toContain('派生分支');
-    expect(host.textContent).not.toContain('切换引擎分支');
+    expect(document.body.textContent).toContain('主干任务');
+    expect(document.body.textContent).not.toContain('派生分支');
+    expect(document.body.textContent).not.toContain('切换引擎分支');
 
     // 再次点击展开分支
-    const expandBtn = host.querySelector('button[aria-label="展开分支"]');
+    const expandBtn = document.body.querySelector('button[aria-label="展开分支"]');
     expect(expandBtn).toBeTruthy();
     await act(async () => {
       (expandBtn as HTMLButtonElement).click();
     });
 
     // 展开后恢复显示
-    expect(host.textContent).toContain('派生分支');
+    expect(document.body.textContent).toContain('派生分支');
   });
 
   it('全选本分支快捷按钮可一键勾选父节点及其全部子分支', async () => {
@@ -189,7 +214,7 @@ describe('SessionPickerModal · 组件交互与渲染', () => {
     await act(async () => {
       root = createRoot(host);
       root.render(
-        <SessionPickerModal
+        <PickerWithRoot
           open={true}
           selectedIds={[]}
           onConfirm={(ids) => {
@@ -201,7 +226,7 @@ describe('SessionPickerModal · 组件交互与渲染', () => {
     });
 
     // 找到包含子分支的快捷操作按钮
-    const branchBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('0/3'));
+    const branchBtn = [...document.body.querySelectorAll('button')].find((b) => b.textContent?.includes('0/3'));
     expect(branchBtn).toBeTruthy();
 
     // 点击一键全选本分支
@@ -210,7 +235,7 @@ describe('SessionPickerModal · 组件交互与渲染', () => {
     });
 
     // 确认按钮上应该显示添加 3 个对话
-    const confirmBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('添加 3 个对话'));
+    const confirmBtn = [...document.body.querySelectorAll('button')].find((b) => b.textContent?.includes('添加 3 个对话'));
     expect(confirmBtn).toBeTruthy();
 
     await act(async () => {
@@ -230,7 +255,7 @@ describe('SessionPickerModal · 组件交互与渲染', () => {
     await act(async () => {
       root = createRoot(host);
       root.render(
-        <SessionPickerModal
+        <PickerWithRoot
           open={true}
           selectedIds={['b1']}
           onConfirm={(ids) => {
@@ -243,12 +268,12 @@ describe('SessionPickerModal · 组件交互与渲染', () => {
 
     // 初始无 diff：确认按钮禁用且显示「确定」
     const confirmBtn = (): HTMLButtonElement | undefined =>
-      [...host.querySelectorAll('button')].find((b) => b.className.includes('bg-accent'));
+      [...document.body.querySelectorAll('button')].find((b) => b.className.includes('bg-accent'));
     expect(confirmBtn()!.textContent).toBe('确定');
     expect(confirmBtn()!.disabled).toBe(true);
 
     // 取消勾选已绑定行 → 纯移除 diff，按钮变为「移除 1 个对话」可用
-    const boundRow = [...host.querySelectorAll('div')].find(
+    const boundRow = [...document.body.querySelectorAll('div')].find(
       (d) => d.className.includes('group relative flex w-full') && d.textContent?.includes('已绑定会话'),
     );
     expect(boundRow).toBeTruthy();

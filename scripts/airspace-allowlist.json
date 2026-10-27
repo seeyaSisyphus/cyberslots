@@ -1,4 +1,19 @@
 {
   "version": 1,
-  "entries": []
+  "entries": [
+    {
+      "file": "src/renderer/src/layers/LayerRoot.tsx",
+      "rules": [
+        "B"
+      ],
+      "reason": "LayerRoot 是 window scope 根宿主原语；createPortal 到 body 是其唯一职责，airspace 由 LayerSurface 登记、window root 统一提示。"
+    },
+    {
+      "file": "src/renderer/src/layers/LayerSurface.tsx",
+      "rules": [
+        "B"
+      ],
+      "reason": "LayerSurface 是浮层 portal 原语；legacy window fallback 必须 portal 到 body，root 路径优先。"
+    }
+  ]
 }

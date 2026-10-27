@@ -9,6 +9,8 @@ import { Check, Clock } from 'lucide-react';
 
 import { two } from '@shared/dates';
 import { useT } from '../../i18n';
+import { useLayerEscape } from '../../layers/useLayerEscape';
+import { useLayerParentScope } from '../../layers/LayerScope';
 
 function Column({ current, count, onSet }: { current: number; count: number; onSet: (n: number) => void }): JSX.Element {
   const values = Array.from({ length: count }, (_, i) => i);
@@ -67,15 +69,18 @@ export function TimePanel({
     return n >= 0 && n <= 59 ? n : 0;
   });
   const okRef = useRef<HTMLButtonElement>(null);
+  const parentScope = useLayerParentScope();
+
+  // Esc 走 layer 栈（65 优先级），只关时间面板，不退出外层 ScheduledView/设置页。
+  useLayerEscape(true, onClose, { scope: parentScope ?? 'window', priority: 65 });
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose();
       if (e.key === 'Enter') okRef.current?.click();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, []);
 
   return (
     <>

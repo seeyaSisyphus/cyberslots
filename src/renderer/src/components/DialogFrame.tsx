@@ -4,26 +4,39 @@
  * 契约：
  * 1. 常挂载 + `open` 驱动：关闭时保留 DOM 播放 modal-scale-out /
  *    overlay-fade-out 离场动画，动画结束才卸载，不会硬切。
- * 2. 键盘所有权：Escape 在 document capture 阶段截获（先于任何底层
- *    keydown），打开时焦点移入对话框，关闭时归还到打开前的元素；
+ * 2. 键盘所有权：Escape 走全局 layer Esc 栈（window bubble，单 dispatcher），
+ *    只有栈顶弹窗响应；打开时焦点移入对话框，关闭时归还到打开前的元素；
  *    Tab 在对话框内循环；提供 onEnter 时，非输入区/非按钮焦点下
  *    Enter 触发确认（按钮本身仍走原生 click）。
  * 3. 编辑类弹窗不传 closeOnBackdrop（项目规则：有输入内容的弹窗禁止
  *    click-outside 关闭）；纯确认框按需显式打开。
  *
- * 渲染经 ColumnOverlay，自动避让 dock 的 WebContentsView airspace。
+ * 渲染经 OverlaySurface：ChatView 内为 column，App 根/ScheduledView 内为 window；
+ * 自动避让 dock 的 WebContentsView airspace。
  */
 
 import { useEffect, useRef } from 'react';
 import type { ReactNode } from 'react';
 
 import { MOTION_MODAL } from '../lib/motionTokens';
-import { useOverlayTransition } from '../hooks/useOverlayTransition';
-import ColumnOverlay from './ColumnOverlay';
+import { useLayerTransition } from '../layers/useLayerTransition';
+import OverlaySurface from './OverlaySurface';
 import { useOverlayHostStore } from '../store/overlayHostStore';
+import { useLayerParentScope } from '../layers/LayerScope';
 
 const FOCUSABLE =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+/**
+ * 会话列「内容型」弹窗统一宽度（契约 289）。
+ *
+ * 会话列正文排版宽度是 `ChatView` 的 `max-w-3xl`（768px，含 `px-6` 后正文 720px）。
+ * 会话内局部弹窗采用零蒙层纯透明遮罩，弹窗若窄于正文列，底层正文会从左右两侧漏出、
+ * 干扰弹窗内阅读。故承载 Markdown / 代码 / 文件清单 / 多行表单等内容型弹窗一律
+ * 固定 780px（比 768px 多 6px 安全边），仅「一两句短确认」类微弹窗可保持紧凑宽度。
+ * 窄窗口下用 `max-w-full` 收敛到会话列宽，不溢出。
+ */
+export const COLUMN_DIALOG_WIDTH = 'w-[780px] max-w-full';
 
 function isEditableTarget(el: EventTarget | null): boolean {
   return (
@@ -56,7 +69,12 @@ export default function DialogFrame({
   ariaLabelledBy?: string;
   children: ReactNode;
 }): JSX.Element | null {
-  const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
+  const { mounted, stage } = useLayerTransition(open, MOTION_MODAL);
+  const parentScope = useLayerParentScope();
+  // 没有父层（App 根：GlobalSearch/Trust/Worktree 等）走 window，避免被 C root
+  // 压住、也避免 Ctrl+F 生成一个不可见搜索框；ChatView 内仍是 column。
+  const mode = parentScope === 'column' ? 'column' : 'window';
+  const columnMode = mode === 'column';
   const dialogRef = useRef<HTMLDivElement>(null);
   // 离场期间宿主被摘除的处理（2026-09-25 实测定位，ColumnOverlay portal 重挂）：
   // 浮层挂在会话列宿主里（absolute），导航切视图（新建会话/切会话）会让 ChatView
@@ -70,29 +88,19 @@ export default function DialogFrame({
   const hostSeenRef = useRef(false);
   const openRef = useRef(open);
   useEffect(() => {
+    if (!columnMode) {
+      hostSeenRef.current = false;
+      openRef.current = open;
+      return;
+    }
     if (open && !openRef.current) hostSeenRef.current = !!host;
     else if (open && host) hostSeenRef.current = true;
     openRef.current = open;
-  }, [open, host]);
+  }, [open, host, columnMode]);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const onEnterRef = useRef(onEnter);
   onEnterRef.current = onEnter;
-
-  // Escape：document capture 阶段截获，赢得与底层 handler 的优先级；
-  // 阻止传播防止底层 useEscClose / 全局快捷键二次响应。
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onCloseRef.current();
-      }
-    };
-    document.addEventListener('keydown', onKey, true);
-    return () => document.removeEventListener('keydown', onKey, true);
-  }, [open]);
 
   // 焦点所有权：打开时把焦点移入对话框，卸载/关闭时归还给打开前的元素。
   //
@@ -119,7 +127,9 @@ export default function DialogFrame({
   if (!mounted) return null;
   const leaving = stage === 'leaving';
   // 宿主在本次开启周期内存在过、却在离场期间被摘除：不再重挂到 fixed（会重播动画），直接收摊。
-  if (leaving && hostSeenRef.current && !host) return null;
+  // 只有 column 模式依赖会话列宿主；window 模式由持久 root 承载，不受 ChatView 卸载影响。
+  // 本次开启周期内宿主存在过、现在没了：直接收摊，绝不在 open 期 teleport 成 inline fixed。
+  if (columnMode && hostSeenRef.current && !host) return null;
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
     if (e.key === 'Tab') {
@@ -150,9 +160,15 @@ export default function DialogFrame({
   };
 
   return (
-    <ColumnOverlay
+    <OverlaySurface
+      mode={mode}
       z={z}
-      className={`flex items-center justify-center ${host && backdropClassName === 'modal-backdrop' ? 'bg-transparent' : backdropClassName} ${
+      active={open}
+      mounted={mounted}
+      leaving={stage === 'leaving'}
+      source="dialog.frame"
+      onEscape={() => onCloseRef.current()}
+      className={`flex items-center justify-center ${columnMode && backdropClassName === 'modal-backdrop' ? 'bg-transparent' : backdropClassName} ${
         leaving ? 'overlay-fade-out' : 'overlay-fade-in'
       }`}
       onClick={closeOnBackdrop ? onCloseRef.current : undefined}
@@ -170,6 +186,6 @@ export default function DialogFrame({
       >
         {children}
       </div>
-    </ColumnOverlay>
+    </OverlaySurface>
   );
 }

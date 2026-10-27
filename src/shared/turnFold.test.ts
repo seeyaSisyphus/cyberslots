@@ -3530,6 +3530,49 @@ describe('终态任务链外层折叠（多阶段 Worked for）', () => {
     expect((group as unknown as { entries: Array<{ id: string }> }).entries.map((e) => e.id)).toEqual(['h1', 'k1']);
   });
 
+  it('各阶段只读待办快照都进外层，最终正文与统计外露；可实施计划文档仍阻断', () => {
+    const todo = (turnId: number, label: string) =>
+      msg(`p${turnId}`, 'plan', turnId, {
+        entries: [{ content: label, status: 'completed' }],
+      });
+    const second = stage(2, { backgroundKind: 'task', backgroundPending: false });
+    const msgs = [
+      user(1),
+      todo(1, '阶段 1 待办'),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      msg('n1', 'system', -1, { text: '后台任务已完成：X', notice: { type: 'bgDone', names: ['X'], count: 1 } }),
+      ...second.slice(0, 2),
+      // 即使最终待办卡位于最后一个过程块之后，也不属于交付正文。
+      todo(2, '最终阶段待办'),
+      ...second.slice(2),
+    ];
+    const folded = foldFinishedTurns(buildStream(msgs as never), msgs as never);
+    const taskRows = folded.filter((it) => it.type === 'worked' && it.key.startsWith('task-'));
+    expect(taskRows).toHaveLength(1);
+    const outer = taskRows[0]!;
+    if (outer.type !== 'worked') throw new Error('missing outer worked');
+    expect(outer.durationMs).toBe(3000);
+    expect(outer.items.map((it) => (it.type === 'worked' ? `w:${it.key}` : it.type === 'msg' ? `${it.msg.kind}:${it.msg.id}` : 'tools'))).toEqual([
+      'plan:p1',
+      'w:1#0',
+      'text:t1',
+      'turn_end:e1',
+      'system:n1',
+      'w:2#0',
+      'plan:p2',
+    ]);
+    expect(folded.filter((it) => it.type === 'worked' && !it.key.startsWith('task-'))).toHaveLength(0);
+    expect(folded.slice(folded.indexOf(outer) + 1).map((it) => (it.type === 'msg' ? it.msg.id : it.type))).toEqual(['t2', 'e2']);
+
+    const withPlanDoc = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      msg('doc2', 'text', 2, { text: '待批准实施方案', planDoc: true }),
+      ...stage(2, { backgroundKind: 'task', backgroundPending: false }),
+    ];
+    expect(foldFinishedTurns(buildStream(withPlanDoc as never), withPlanDoc as never).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+  });
+
   it('链中间的信息型 system（自动重试）不阻断折叠；带 detail 的切引擎分割线仍阻断', () => {
     const info = [
       user(1),

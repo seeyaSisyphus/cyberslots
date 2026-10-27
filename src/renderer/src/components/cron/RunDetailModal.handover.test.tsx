@@ -38,7 +38,7 @@ function run(items: CronRunItem[]): CronRun {
   return { id: 'r1', taskId: 't1', firedAt: 1_700_000_000_000, trigger: 'schedule', status: 'done', items };
 }
 
-async function mount(items: CronRunItem[]): Promise<HTMLDivElement> {
+async function mount(items: CronRunItem[]): Promise<HTMLElement> {
   useChatStore.setState({
     cronRuns: [run(items)],
     sessions: [
@@ -57,7 +57,8 @@ async function mount(items: CronRunItem[]): Promise<HTMLDivElement> {
   await act(async () => {
     await Promise.resolve();
   });
-  return container;
+  // 走 window scope root / body portal；查询用 document.body。
+  return document.body;
 }
 
 beforeEach(() => {

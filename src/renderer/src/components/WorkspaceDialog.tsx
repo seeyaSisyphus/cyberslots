@@ -9,6 +9,7 @@ import { Folder, FolderPlus, X } from 'lucide-react';
 import { Tip } from './Tip';
 import { FolderBrowserModal } from './FolderBrowserModal';
 import OverlaySurface from './OverlaySurface';
+import { COLUMN_DIALOG_WIDTH } from './DialogFrame';
 
 import type { WorkspaceInfo } from '@shared/types';
 import { workspaceDisplayName } from '@shared/workspaceName';
@@ -16,8 +17,8 @@ import { useChatStore } from '../store/chatStore';
 import { BrandSpinner } from './brand';
 import { useT } from '../i18n';
 import { pathBaseName } from '../workspaceContext';
-import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
-import { useEscClose } from '../hooks/useEscClose';
+import { MODAL_DURATION } from '../hooks/useOverlayTransition';
+import { useLayerTransition } from '../layers/useLayerTransition';
 
 interface Props {
   open: boolean;
@@ -53,8 +54,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
 
   // 空名预览（与手机端同口径、同真源）：名称框留空时下方实时显示将落库的自动名。
   const autoName = useMemo(() => (orderedFolders.length ? workspaceDisplayName(orderedFolders) : ''), [orderedFolders]);
-  const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
-  useEscClose(open, onClose);
+  const { mounted, stage } = useLayerTransition(open, MODAL_DURATION);
 
   useEffect(() => {
     if (open) {
@@ -164,12 +164,16 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
     <OverlaySurface
       mode="column"
       z="z-40"
+      active={open}
+      mounted={mounted}
+      fallbackScope="column"
       source="workspace.dialog"
+      onEscape={onClose}
       className={`flex items-center justify-center bg-transparent ${backdropCls}`}
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex w-[520px] flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${modalCls}`}
+        className={`flex ${COLUMN_DIALOG_WIDTH} flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${modalCls}`}
       >
         <div className="flex items-center justify-between px-5 pb-1 pt-4">
           <span className="text-base font-semibold">{editing ? t('renameWorkspace') : t('newWorkspace')}</span>

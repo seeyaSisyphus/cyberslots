@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /**
  * DialogFrame 统一契约测试：
- * - Esc 在 document capture 阶段截获并 preventDefault
+ * - Esc 走全局 layer 栈（window bubble 单 dispatcher）并 preventDefault
  * - 打开时焦点移入 data-autofocus 元素
  * - 非输入区/非按钮焦点下 Enter 触发 onEnter
  * - Shift+Tab / Tab 在弹窗内循环
@@ -14,6 +14,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import DialogFrame from './DialogFrame';
+import { reset } from '../layers/layerStore';
+import { expectRootPath, mountWithLayerRoot } from '../layers/testUtils';
 
 const roots: Root[] = [];
 
@@ -39,6 +41,7 @@ afterEach(async () => {
 });
 
 beforeEach(() => {
+  reset();
   vi.useFakeTimers();
 });
 
@@ -65,7 +68,7 @@ describe('DialogFrame contract', () => {
     expect(onEnter).toHaveBeenCalledTimes(1);
   });
 
-  it('captures Escape on document capture phase and keeps DOM during exit', async () => {
+  it('window bubble 阶段消费 Escape 并保持离场 DOM', async () => {
     const onClose = vi.fn();
     const onEnter = vi.fn();
     const { root } = await mount(
@@ -113,5 +116,39 @@ describe('DialogFrame contract', () => {
     ok.dispatchEvent(ev);
     expect(ev.defaultPrevented).toBe(true);
     expect(document.activeElement).toBe(cancel);
+  });
+
+  it('root 路径：无父级 → window root，z-40 面内联 zIndex = 4,000,00x', async () => {
+    const h = await mountWithLayerRoot(
+      'window',
+      <DialogFrame open onClose={() => undefined}>
+        <button data-autofocus>ok</button>
+      </DialogFrame>,
+    );
+    const surface = document.body.querySelector('[data-layer-source="dialog.frame"]') as HTMLElement;
+    expectRootPath(surface, h.rootEl);
+    expect(surface.dataset.layerScope).toBe('window');
+    expect(surface.dataset.layerPriority).toBe('40');
+    expect(surface.style.zIndex).toBe(
+      String(40 * 100000 + Number(surface.dataset.layerSeq)),
+    );
+    await h.unmount();
+  });
+
+  it('root 路径：ChatView 父 C → column root（不被 W root 抢走）', async () => {
+    const h = await mountWithLayerRoot(
+      'column',
+      <DialogFrame open onClose={() => undefined}>
+        <button data-autofocus>ok</button>
+      </DialogFrame>,
+      'column',
+    );
+    const surface = h.container.querySelector('[data-layer-source="dialog.frame"]') as HTMLElement;
+    expectRootPath(surface, h.rootEl);
+    expect(surface.dataset.layerScope).toBe('column');
+    expect(surface.style.zIndex).toBe(
+      String(40 * 100000 + Number(surface.dataset.layerSeq)),
+    );
+    await h.unmount();
   });
 });

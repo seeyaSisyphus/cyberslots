@@ -60,7 +60,7 @@ export default function WebPermissionDialog(): JSX.Element | null {
       mode="window"
       z="z-50"
       source="web.permission"
-      className={`flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
+      className={`flex items-center justify-center modal-backdrop ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}
       onClick={close}
     >
       <div

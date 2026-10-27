@@ -21,6 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useChatStore } from '../store/chatStore';
 import { useOverlayHostStore } from '../store/overlayHostStore';
+import { LayerScopeProvider } from '../layers/LayerScope';
 import DialogFrame from './DialogFrame';
 
 const roots: Root[] = [];
@@ -88,15 +89,19 @@ describe('DialogFrame 焦点归还', () => {
     expect(document.activeElement).toBe(trigger);
 
     const { root } = await mount(
-      <DialogFrame open onClose={() => undefined}>
-        <button data-autofocus>ok</button>
-      </DialogFrame>,
+      <LayerScopeProvider scope="column">
+        <DialogFrame open onClose={() => undefined}>
+          <button data-autofocus>ok</button>
+        </DialogFrame>
+      </LayerScopeProvider>,
     );
     await act(async () => {
       root.render(
-        <DialogFrame open={false} onClose={() => undefined}>
-          <button data-autofocus>ok</button>
-        </DialogFrame>,
+        <LayerScopeProvider scope="column">
+          <DialogFrame open={false} onClose={() => undefined}>
+            <button data-autofocus>ok</button>
+          </DialogFrame>
+        </LayerScopeProvider>,
       );
     });
     expect(document.activeElement).toBe(trigger);
@@ -109,9 +114,11 @@ describe('DialogFrame 焦点归还', () => {
     trigger.focus();
 
     const { root } = await mount(
-      <DialogFrame open onClose={() => undefined}>
-        <button data-autofocus>ok</button>
-      </DialogFrame>,
+      <LayerScopeProvider scope="column">
+        <DialogFrame open onClose={() => undefined}>
+          <button data-autofocus>ok</button>
+        </DialogFrame>
+      </LayerScopeProvider>,
     );
     // 模拟导航：打开弹窗的那个元素整棵子树被卸载。
     trigger.remove();
@@ -122,9 +129,11 @@ describe('DialogFrame 焦点归还', () => {
 
     await act(async () => {
       root.render(
-        <DialogFrame open={false} onClose={() => undefined}>
-          <button data-autofocus>ok</button>
-        </DialogFrame>,
+        <LayerScopeProvider scope="column">
+          <DialogFrame open={false} onClose={() => undefined}>
+            <button data-autofocus>ok</button>
+          </DialogFrame>
+        </LayerScopeProvider>,
       );
     });
     // 不得对脱离文档的节点调用 focus（会静默失败并让焦点悬空）。
@@ -140,9 +149,11 @@ describe('DialogFrame 离场期间宿主被摘除', () => {
     act(() => useOverlayHostStore.getState().setHost(host));
 
     const { container, root } = await mount(
-      <DialogFrame open onClose={() => undefined}>
-        <button data-autofocus>ok</button>
-      </DialogFrame>,
+      <LayerScopeProvider scope="column">
+        <DialogFrame open onClose={() => undefined}>
+          <button data-autofocus>ok</button>
+        </DialogFrame>
+      </LayerScopeProvider>,
     );
     await act(async () => {});
     // 打开态：portal 进宿主（absolute）。
@@ -151,9 +162,11 @@ describe('DialogFrame 离场期间宿主被摘除', () => {
     // 导航切视图：ChatView 卸载 → 宿主置 null，同时弹窗进入离场。
     await act(async () => {
       root.render(
-        <DialogFrame open={false} onClose={() => undefined}>
-          <button data-autofocus>ok</button>
-        </DialogFrame>,
+        <LayerScopeProvider scope="column">
+          <DialogFrame open={false} onClose={() => undefined}>
+            <button data-autofocus>ok</button>
+          </DialogFrame>
+        </LayerScopeProvider>,
       );
       useOverlayHostStore.getState().setHost(null);
     });
@@ -169,17 +182,21 @@ describe('DialogFrame 离场期间宿主被摘除', () => {
     document.body.appendChild(hostA);
     act(() => useOverlayHostStore.getState().setHost(hostA));
     const { root } = await mount(
-      <DialogFrame open onClose={() => undefined}>
-        <button data-autofocus>ok</button>
-      </DialogFrame>,
+      <LayerScopeProvider scope="column">
+        <DialogFrame open onClose={() => undefined}>
+          <button data-autofocus>ok</button>
+        </DialogFrame>
+      </LayerScopeProvider>,
     );
     await act(async () => {});
     // 第一轮：宿主摘除式关闭（应直接收摊）。
     await act(async () => {
       root.render(
-        <DialogFrame open={false} onClose={() => undefined}>
-          <button data-autofocus>ok</button>
-        </DialogFrame>,
+        <LayerScopeProvider scope="column">
+          <DialogFrame open={false} onClose={() => undefined}>
+            <button data-autofocus>ok</button>
+          </DialogFrame>
+        </LayerScopeProvider>,
       );
       useOverlayHostStore.getState().setHost(null);
     });
@@ -191,16 +208,20 @@ describe('DialogFrame 离场期间宿主被摘除', () => {
     // 第二轮：无宿主场景重新开启，必须能正常播离场动画（不得被上一轮的状态误杀）。
     await act(async () => {
       root.render(
-        <DialogFrame open onClose={() => undefined}>
-          <button data-autofocus>ok</button>
-        </DialogFrame>,
+        <LayerScopeProvider scope="column">
+          <DialogFrame open onClose={() => undefined}>
+            <button data-autofocus>ok</button>
+          </DialogFrame>
+        </LayerScopeProvider>,
       );
     });
     await act(async () => {
       root.render(
-        <DialogFrame open={false} onClose={() => undefined}>
-          <button data-autofocus>ok</button>
-        </DialogFrame>,
+        <LayerScopeProvider scope="column">
+          <DialogFrame open={false} onClose={() => undefined}>
+            <button data-autofocus>ok</button>
+          </DialogFrame>
+        </LayerScopeProvider>,
       );
     });
     const dialog = document.querySelector('[role="dialog"]');
@@ -216,15 +237,19 @@ describe('DialogFrame 离场期间宿主被摘除', () => {
   it('本就无宿主的场景（总控台/看板）仍正常播离场动画后卸载', async () => {
     act(() => useOverlayHostStore.getState().setHost(null));
     const { root } = await mount(
-      <DialogFrame open onClose={() => undefined}>
-        <button data-autofocus>ok</button>
-      </DialogFrame>,
+      <LayerScopeProvider scope="column">
+        <DialogFrame open onClose={() => undefined}>
+          <button data-autofocus>ok</button>
+        </DialogFrame>
+      </LayerScopeProvider>,
     );
     await act(async () => {
       root.render(
-        <DialogFrame open={false} onClose={() => undefined}>
-          <button data-autofocus>ok</button>
-        </DialogFrame>,
+        <LayerScopeProvider scope="column">
+          <DialogFrame open={false} onClose={() => undefined}>
+            <button data-autofocus>ok</button>
+          </DialogFrame>
+        </LayerScopeProvider>,
       );
     });
     // 离场期间保留 DOM 播动画（fixed 退化路径行为不变；window 模式 portal 到 body）。
