@@ -1,0 +1,115 @@
+/**
+ * modelPickerFallback — 模型选择器与 Ctrl+M 快捷键共用的「可用模型 slug」解析。
+ *
+ * 真源顺序与 ModelPicker 完全一致：runtime `models.available` → 引擎目录
+ * （codex/omp/opencode/Pi 一次性探针目录）→ current 兜底；omp 运行时扩展
+ * provider 再并入。快捷键不得复制第二份目录逻辑（R2 P2）。
+ *
+ * 用 Record 表而非 engine 字面量比较（契约 311/450），新增引擎只登记一张表。
+ */
+
+import type { AppSettings, EngineId, OmpCatalog, OpencodeCatalog, PiConfigModelView } from '@shared/types';
+import { OMP_RUNTIME_PROVIDERS } from '@shared/types';
+
+import { needsPiCatalog } from '../store/piCatalogLoader';
+
+export interface ModelPickerFallbackInput {
+  engine: EngineId | undefined;
+  current: string;
+  runtimeAvailable: readonly string[];
+  codexSlugs: readonly string[];
+  ompCatalog: OmpCatalog | null | undefined;
+  opencodeCatalog: OpencodeCatalog | null | undefined;
+  piModels: readonly PiConfigModelView[];
+  hidden: readonly string[];
+}
+
+interface Slugs {
+  current: string;
+  codexSlugs: readonly string[];
+  ompSlugs: readonly string[];
+  ocSlugs: readonly string[];
+  piSlugs: readonly string[];
+}
+
+type FallbackFn = (input: ModelPickerFallbackInput, slugs: Slugs) => string[];
+
+const FALLBACKS: Partial<Record<EngineId, FallbackFn>> = {
+  codex: (input, s) => (s.codexSlugs.length ? [...s.codexSlugs] : s.current ? [s.current] : []),
+  // omp 模型值域未到前不展示目录全量（目录 ≠ 会话可用集）。
+  omp: (_input, s) => (s.current ? [s.current] : []),
+  opencode: (_input, s) =>
+    s.ocSlugs.length
+      ? s.current && !s.ocSlugs.includes(s.current)
+        ? [s.current, ...s.ocSlugs]
+        : [...s.ocSlugs]
+      : s.current
+        ? [s.current]
+        : [],
+  pi: (_input, s) =>
+    s.piSlugs.length ? [...s.piSlugs] : s.current ? [s.current] : [],
+};
+
+/** 需要并入运行时 provider 的引擎（omp 的 codebuddy 等扩展模型）。 */
+const RUNTIME_PROVIDER_ENGINES: Partial<Record<EngineId, true>> = { omp: true };
+
+/** 引擎 → 目录 slug 投影（Record 表避免 engine 字面量比较）。 */
+const OMP_SLUG_GETTERS: Partial<Record<EngineId, (catalog: OmpCatalog | null | undefined) => string[]>> = {
+  omp: (catalog) => (catalog?.models ?? []).map((m) => m.slug),
+};
+const OC_SLUG_GETTERS: Partial<Record<EngineId, (catalog: OpencodeCatalog | null | undefined) => string[]>> = {
+  opencode: (catalog) => (catalog?.models ?? []).map((m) => m.slug),
+};
+
+export function modelPickerFallback(input: ModelPickerFallbackInput): {
+  current: string;
+  available: string[];
+} {
+  const current = input.current;
+  const ompSlugs = input.engine ? OMP_SLUG_GETTERS[input.engine]?.(input.ompCatalog) ?? [] : [];
+  const ocSlugs = input.engine ? OC_SLUG_GETTERS[input.engine]?.(input.opencodeCatalog) ?? [] : [];
+  const slugs: Slugs = {
+    current,
+    codexSlugs: input.codexSlugs,
+    ompSlugs,
+    ocSlugs,
+    piSlugs: needsPiCatalog(input.engine) ? input.piModels.map((m) => m.slug) : [],
+  };
+  const fallback = input.engine ? FALLBACKS[input.engine] : undefined;
+  let raw = input.runtimeAvailable.length
+    ? [...input.runtimeAvailable]
+    : fallback
+      ? fallback(input, slugs)
+      : current
+        ? [current]
+        : [];
+
+  // omp 运行时扩展 provider 并入（与 ModelPicker 原逻辑一致）。
+  if (input.engine && RUNTIME_PROVIDER_ENGINES[input.engine]) {
+    const runtimeSlugs = (input.ompCatalog?.models ?? [])
+      .filter((m) => (OMP_RUNTIME_PROVIDERS as readonly string[]).includes(m.provider.toLowerCase()))
+      .map((m) => m.slug);
+    if (runtimeSlugs.length) {
+      const merged = current && !raw.includes(current) ? [current, ...raw] : [...raw];
+      for (const slug of runtimeSlugs) if (!merged.includes(slug)) merged.push(slug);
+      raw = merged;
+    }
+  }
+
+  const available = input.hidden.length
+    ? raw.filter((m) => m === current || !input.hidden.includes(m))
+    : raw;
+  return { current, available };
+}
+
+/** 引擎 → 展示黑名单字段（无黑名单的引擎返回空数组）。 */
+const HIDDEN_GETTERS: Partial<Record<EngineId, (settings: AppSettings | null | undefined) => readonly string[]>> = {
+  antigravity: (s) => s?.antigravityHiddenModels ?? [],
+  omp: (s) => s?.ompHiddenModels ?? [],
+  opencode: (s) => s?.opencodeHiddenModels ?? [],
+};
+
+export function hiddenModelSlugs(settings: AppSettings | null | undefined, engine: EngineId | undefined): readonly string[] {
+  const get = engine ? HIDDEN_GETTERS[engine] : undefined;
+  return get ? get(settings) : [];
+}

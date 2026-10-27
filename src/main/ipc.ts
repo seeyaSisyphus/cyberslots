@@ -734,7 +734,7 @@ export function registerIpc(
   handle(IPC.piCatalogGet, async (_e, force?: boolean) => {
     const s = settings.get();
     const result = await warmPiCatalog({ explicitPath: s.piCliPath, force: !!force });
-    return { models: piModelViews(), ...(result.ok ? {} : { error: result.error }) };
+    return { models: piModelViews(result.cliIdentity), ...(result.ok ? {} : { error: result.error }) };
   });
   // antigravity 模型目录 — 主进程代理 `agy models`，进程级缓存。
   let agyCatalogCache: AntigravityCatalog | undefined;

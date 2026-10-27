@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { PiConfigSnapshot } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { resetPiCatalogLoaderForTest } from '../store/piCatalogLoader';
 import { zh } from '../i18n/domains/settings';
 import { PiConfigCard } from './SettingsPi';
 
@@ -37,8 +38,17 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+  resetPiCatalogLoaderForTest();
   vi.restoreAllMocks();
 });
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
 
 const snapWithModels: PiConfigSnapshot = {
   installed: true,
@@ -111,6 +121,70 @@ describe('PiConfigCard', () => {
     expect(refreshEngineConfigs).toHaveBeenCalledWith(true);
     // 路径保存后必须把新快照写回父级（否则版本/CLI 行仍显示旧值）。
     expect(onSnap).toHaveBeenCalledWith(nextSnap);
+  });
+
+  it('★ A pending → blur B：force B 必须真的发出，A 迟到结果不得回写/覆盖 B 错误', async () => {
+    const first = deferred<{ models: Array<Record<string, unknown>>; error?: string }>();
+    const second = deferred<{ models: Array<Record<string, unknown>>; error?: string }>();
+    const piCatalogGet = vi
+      .fn()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    (window as unknown as { cyberslots: { piCatalogGet: typeof piCatalogGet } }).cyberslots.piCatalogGet = piCatalogGet;
+    const saveSettings = vi.fn().mockResolvedValue(undefined);
+    const nextSnap = { pi: { installed: true, version: '1.5.0' } } as never;
+    const refreshEngineConfigs = vi.fn().mockResolvedValue(nextSnap);
+    const onSnap = vi.fn();
+    useChatStore.setState({ saveSettings, refreshEngineConfigs } as never);
+    await act(async () => {
+      root.render(<PiConfigCard snap={{ installed: true, version: '1.4.0' }} onSnap={onSnap} />);
+      await Promise.resolve();
+    });
+    // 挂载的 A 请求（非 force）在途。
+    expect(piCatalogGet).toHaveBeenCalledTimes(1);
+    expect(piCatalogGet).toHaveBeenNthCalledWith(1, false);
+
+    const input = container.querySelector('input') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(input, '/opt/pi-b');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      input.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    });
+    // force B 不得被 A 的在途 loading 吞掉。
+    expect(piCatalogGet).toHaveBeenCalledTimes(2);
+    expect(piCatalogGet).toHaveBeenNthCalledWith(2, true);
+    expect(onSnap).toHaveBeenCalledWith(nextSnap);
+
+    // A 迟到：成功但不得把旧目录写回新路径。
+    await act(async () => {
+      first.resolve({
+        models: [
+          {
+            slug: 'anthropic/faux-a',
+            provider: 'anthropic',
+            modelID: 'faux-a',
+            displayName: 'Faux A',
+            efforts: ['off'],
+            defaultEffort: 'off',
+          },
+        ],
+      });
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+    expect(useChatStore.getState().piModels).toEqual([]);
+    expect(container.textContent).not.toContain('Faux A');
+
+    // B 失败：错误必须显示，且 A 的迟到结果不能把它覆盖掉。
+    await act(async () => {
+      second.resolve({ models: [], error: 'new path probe failed' });
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+    expect(container.textContent).toContain('new path probe failed');
+    expect(useChatStore.getState().piModels).toEqual([]);
   });
 
   it('★ 刷新失败但仍有旧模型：旧目录照常展示，失败原因也必须可见', async () => {

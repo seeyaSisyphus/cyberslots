@@ -73,6 +73,7 @@ import {
   PI_MCP_ENV,
   assertPiProtocolVersion,
   piSpawnEnv,
+  piCliIdentity,
   probePiVersion,
   resolvePiCli,
   writePiMcpExtension,
@@ -114,7 +115,7 @@ export interface PiAdapterOptions {
   probeVersion?: (cliPath?: string) => string | undefined;
   /** 测试注入：CLI 解析（默认 `resolvePiCli`，会读文件系统与系统 Node）。
    *  返回形态恒为「node + cli.js / 原生二进制」，**不经 shell**（契约 408）。 */
-  resolveSpawn?: (args: string[], cliPath?: string) => { command: string; args: string[] };
+  resolveSpawn?: (args: string[], cliPath?: string) => { command: string; args: string[]; entry?: string };
 }
 
 /** 本端对 Pi 的会话级思考档台账（`thinking.update` 的 `model` 字段用同一 slug）。 */
@@ -139,6 +140,8 @@ export class PiAdapter implements EngineAdapter {
   private model: PiModel | undefined;
   private modelSlug = '';
   private catalog: PiModel[] = [];
+  /** 解析后的 CLI 实际入口（目录缓存/探针共用身份键）。 */
+  private cliIdentity = '';
   private thinkingLevel: PiThinkingLevel = 'off';
   private thinkingLevels: PiThinkingLevel[] = ['off'];
   private contextMax = 0;
@@ -275,6 +278,8 @@ export class PiAdapter implements EngineAdapter {
 
     const resolveSpawn = this.opts.resolveSpawn ?? resolvePiCli;
     const spec = resolveSpawn(args, this.opts.cliPath);
+    // 与探针/快照共用同一 CLI 身份键：优先 resolver 产出的实际入口。
+    this.cliIdentity = spec.entry ?? (piCliIdentity(this.opts.cliPath) || this.opts.cliPath?.trim() || spec.command);
     const create = this.opts.createChannel ?? createPiProcessChannel;
     this.channel = create({
       command: spec.command,
@@ -800,7 +805,7 @@ export class PiAdapter implements EngineAdapter {
     this.catalog = models.filter((m) => typeof m?.id === 'string' && typeof m?.provider === 'string');
     // 进程级目录缓存：主进程在没有活会话时（手机档位水合 / 模型展示名 / 历史预算）
     // 需要它；空目录不写（避免把一次失败探针当成「没有模型」）。
-    if (this.catalog.length > 0) rememberPiCatalog(this.catalog);
+    if (this.catalog.length > 0) rememberPiCatalog(this.catalog, this.cliIdentity);
     // 当前模型对象以目录里的完整定义为准（`get_state.model` 可能是精简形态）。
     const current = this.catalog.find((m) => piModelSlug(m) === this.modelSlug);
     if (current) this.model = current;

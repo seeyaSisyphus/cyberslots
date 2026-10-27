@@ -21,6 +21,7 @@ vi.mock('../imageCap', () => ({
 }));
 
 import { PiAdapter, type PiAdapterOptions } from './PiAdapter';
+import { clearPiCatalog, getPiCatalog } from './piCatalog';
 import { FakePiChannel, PI_TEST_MODELS } from './fixtures/fakeChannel';
 
 interface Harness {
@@ -507,6 +508,18 @@ describe('PiAdapter · fork / 压缩 / 命令', () => {
     expect(h.channel.last('switch_session')).toMatchObject({ sessionPath: sourcePath });
     // 权威核实：返回后进程确实在源会话（适配器锚点未漂移）。
     expect(current).toBe(sourcePath);
+  });
+
+  it('★ 活会话写目录缓存必须带 CLI 身份键（A 的目录不得被 B 读到）', async () => {
+    clearPiCatalog();
+    const h = makeAdapter({
+      cliPath: '/opt/pi-x',
+      resolveSpawn: (args) => ({ command: 'pi', args, entry: '/opt/pi-x' }),
+    });
+    await h.adapter.start();
+    expect(getPiCatalog('/opt/pi-x')?.models.length).toBe(PI_TEST_MODELS.length);
+    expect(getPiCatalog('/opt/pi-y')).toBeUndefined();
+    clearPiCatalog();
   });
 
   it('compact：以 background/compact 回合收尾并计入压缩调用用量', async () => {

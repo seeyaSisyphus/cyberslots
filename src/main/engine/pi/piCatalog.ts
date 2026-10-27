@@ -36,12 +36,16 @@ export interface PiCatalogModel {
 
 export interface PiCatalog {
   models: PiCatalogModel[];
+  /** CLI 身份键（解析后的实际入口；活会话/探针/快照共用同一键）。 */
+  cliIdentity: string;
 }
 
 let cached: PiCatalog | undefined;
 
-/** 把一次 `get_available_models` 的结果归一进缓存（适配器调用）。 */
-export function rememberPiCatalog(models: PiModel[]): PiCatalog {
+/** 把一次 `get_available_models` 的结果归一进缓存（适配器/探针调用）。
+ *  `cliIdentity` 必须是 resolver 产出的**实际入口**（不是原始请求路径）——
+ *  所有写入/读取/作废/in-flight 共用它，防旧路径目录冒充新路径。 */
+export function rememberPiCatalog(models: PiModel[], cliIdentity: string): PiCatalog {
   const out: PiCatalogModel[] = [];
   for (const m of models) {
     const slug = piModelSlug(m);
@@ -60,18 +64,24 @@ export function rememberPiCatalog(models: PiModel[]): PiCatalog {
       cost: m.cost,
     });
   }
-  cached = { models: out };
+  cached = { models: out, cliIdentity };
   return cached;
 }
 
-/** 只读缓存（undefined = 尚无会话拉过目录 —— 调用方必须如实回落，不得编造）。 */
-export function getPiCatalog(): PiCatalog | undefined {
+/** 只读缓存（undefined = 尚无会话拉过目录 / 传入 identity 不匹配 —— 调用方必须
+ *  如实回落，不得编造）。不传 identity = 读当前缓存（无路径上下文的消费方）。 */
+export function getPiCatalog(cliIdentity?: string): PiCatalog | undefined {
+  if (!cached) return undefined;
+  if (cliIdentity !== undefined && cached.cliIdentity !== cliIdentity) return undefined;
   return cached;
 }
 
 /** 某模型的档位值域（供 `SessionManager.engineEffortsFor`）。 */
-export function piEffortsForModel(slug: string): { efforts: string[]; defaultEffort?: string } | undefined {
-  const entry = cached?.models.find((m) => m.slug === slug);
+export function piEffortsForModel(
+  slug: string,
+  cliIdentity?: string,
+): { efforts: string[]; defaultEffort?: string } | undefined {
+  const entry = getPiCatalog(cliIdentity)?.models.find((m) => m.slug === slug);
   if (!entry || entry.thinkingLevels.length === 0) return undefined;
   if (entry.thinkingLevels.length === 1 && entry.thinkingLevels[0] === 'off' && entry.reasoning !== true) {
     // 非思考模型：无档位面（UI 隐藏选择器，与 dsh/omp 的 reasoning=false 同口径）。
@@ -80,7 +90,7 @@ export function piEffortsForModel(slug: string): { efforts: string[]; defaultEff
   return { efforts: [...entry.thinkingLevels], defaultEffort: entry.defaultEffort };
 }
 
-/** 清空缓存（测试 / CLI 换代自愈）。 */
-export function clearPiCatalog(): void {
-  cached = undefined;
+/** 清空缓存（测试 / CLI 换代自愈）。传 identity 只清匹配项；不传清全部。 */
+export function clearPiCatalog(cliIdentity?: string): void {
+  if (cliIdentity === undefined || cached?.cliIdentity === cliIdentity) cached = undefined;
 }

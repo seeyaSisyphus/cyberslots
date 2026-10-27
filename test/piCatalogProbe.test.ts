@@ -16,7 +16,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { FakePiChannel, PI_TEST_MODELS } from '../src/main/engine/pi/fixtures/fakeChannel';
 import type { PiChannel, PiTransportOptions } from '../src/main/engine/pi/PiTransport';
-import { clearPiCatalog, getPiCatalog } from '../src/main/engine/pi/piCatalog';
+import type { PiResponseFrame } from '../src/main/engine/pi/piProtocol';
+import { clearPiCatalog, getPiCatalog, rememberPiCatalog } from '../src/main/engine/pi/piCatalog';
+import { piCliIdentity } from '../src/main/engine/pi/resolvePi';
 import { PI_CATALOG_PROBE_ARGS, resetPiCatalogProbe, warmPiCatalog } from '../src/main/engine/pi/piCatalogProbe';
 
 let cwd = '';
@@ -205,6 +207,101 @@ describe('warmPiCatalog', () => {
     expect(result.error).toContain('cleanup timed out');
     expect(result.models).toBe(PI_TEST_MODELS.length);
     expect(getPiCatalog()?.models.length).toBe(PI_TEST_MODELS.length);
+  });
+
+  it('★ 活会话直写缓存 A → B 非 force 必须探测（不得直接返回 A）', async () => {
+    // 活会话经 rememberPiCatalog 直写（未跑过 warm），catalogPathKey 未初始化。
+    rememberPiCatalog(PI_TEST_MODELS, piCliIdentity('/opt/pi-a'));
+    expect(getPiCatalog(piCliIdentity('/opt/pi-b'))).toBeUndefined();
+    let probes = 0;
+    const channelB = new FakePiChannel(() => {
+      probes += 1;
+      return {
+        success: true,
+        data: { models: [{ id: 'faux-b', provider: 'anthropic', name: 'Faux B', reasoning: false, input: ['text'] }] },
+      };
+    });
+    const result = await warmPiCatalog({
+      cwd,
+      explicitPath: '/opt/pi-b',
+      probeVersion: okVersion,
+      resolveSpawn: () => ({ command: 'fake-pi', args: [] }),
+      createChannel: (o) => channelB.attach(o),
+    });
+    expect(probes).toBe(1);
+    expect(result.ok).toBe(true);
+    expect(getPiCatalog(piCliIdentity('/opt/pi-b'))?.models.map((m) => m.slug)).toEqual(['anthropic/faux-b']);
+    // 旧 A 缓存已被单槽作废，不冒充 B。
+    expect(getPiCatalog(piCliIdentity('/opt/pi-a'))).toBeUndefined();
+  });
+
+  it('★ 活会话直写缓存 A → B force 失败必须清掉 A（getPiCatalog() 不再返回旧目录）', async () => {
+    rememberPiCatalog(PI_TEST_MODELS, piCliIdentity('/opt/pi-a'));
+    const channelB = new FakePiChannel(() => ({ success: false, error: 'no credentials' }));
+    const result = await warmPiCatalog({
+      cwd,
+      explicitPath: '/opt/pi-b',
+      force: true,
+      probeVersion: okVersion,
+      resolveSpawn: () => ({ command: 'fake-pi', args: [] }),
+      createChannel: (o) => channelB.attach(o),
+    });
+    expect(result.ok).toBe(false);
+    expect(getPiCatalog()).toBeUndefined();
+    expect(getPiCatalog(piCliIdentity('/opt/pi-b'))).toBeUndefined();
+  });
+
+  it('★ 同路径 force 取代在途探针：旧迟到结果不得覆盖新结果', async () => {
+    let resolveFirst!: (frame: PiResponseFrame) => void;
+    const firstFrame = new Promise<PiResponseFrame>((resolve) => {
+      resolveFirst = resolve;
+    });
+    let firstDisposed = false;
+    const firstChannel: PiChannel = {
+      write: () => undefined,
+      request: () => firstFrame,
+      dispose: () => {
+        firstDisposed = true;
+        return Promise.resolve();
+      },
+      exited: false,
+      stderrTail: '',
+      pid: 1,
+    };
+    const secondChannel = new FakePiChannel();
+    let created = 0;
+    const createChannel = (opts: PiTransportOptions): PiChannel => {
+      created += 1;
+      return created === 1 ? firstChannel : secondChannel.attach(opts);
+    };
+    const common = {
+      cwd,
+      explicitPath: '/opt/pi-same',
+      timeoutMs: 2_000,
+      probeVersion: okVersion,
+      resolveSpawn: () => ({ command: 'fake-pi', args: [] }),
+      createChannel,
+    };
+    const first = warmPiCatalog(common);
+    // 等第一个探针真正进入 request（版本门是微任务）。
+    for (let i = 0; i < 5 && created === 0; i += 1) await Promise.resolve();
+    const forced = warmPiCatalog({ ...common, force: true });
+    const forcedResult = await forced;
+    expect(forcedResult.ok).toBe(true);
+    expect(created).toBe(2);
+    const forcedModels = getPiCatalog(piCliIdentity('/opt/pi-same'))?.models.map((m) => m.slug);
+    expect(forcedModels).toEqual(['anthropic/claude-sonnet-4', 'anthropic/claude-haiku-4', 'local/text-only']);
+
+    // 旧 A 迟到成功：代际已推进，不得覆盖第二次结果。
+    resolveFirst({
+      type: 'response',
+      command: 'get_available_models',
+      success: true,
+      data: { models: [{ id: 'old-a', provider: 'legacy', name: 'Old A' }] },
+    });
+    await first;
+    expect(firstDisposed).toBe(true);
+    expect(getPiCatalog(piCliIdentity('/opt/pi-same'))?.models.map((m) => m.slug)).toEqual(forcedModels);
   });
 
   it('★ CLI 路径变更：旧目录立即作废，探针失败时不得拿旧模型冒充新路径结果', async () => {

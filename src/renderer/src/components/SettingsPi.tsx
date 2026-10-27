@@ -13,7 +13,7 @@
  *     （`EngineCliVersionSection`）承载。
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { FileLock2, RefreshCw } from 'lucide-react';
 
 import type { EngineConfigsSnapshot, EngineId, PiConfigSnapshot } from '@shared/types';
@@ -38,6 +38,8 @@ export function PiConfigCard({
   const storeModels = useChatStore((s) => s.piModels);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
+  // 目录请求代际：A pending → blur B 后，A 的迟到结果不得覆盖 B 的错误/loading。
+  const catalogReq = useRef(0);
   const cliPath = settings?.piCliPath ?? '';
   const [cliDraft, setCliDraft] = useState(cliPath);
   useEffect(() => setCliDraft(cliPath), [cliPath]);
@@ -45,10 +47,15 @@ export function PiConfigCard({
   // 不在 app 启动时预热，避免为从不使用 Pi 的用户白起进程。
   const refreshCatalog = useCallback(
     (force: boolean): void => {
+      const seq = ++catalogReq.current;
       setCatalogLoading(true);
       void loadPiCatalog(force)
-        .then((snap) => setCatalogError(snap?.error ?? null))
-        .finally(() => setCatalogLoading(false));
+        .then((snap) => {
+          if (seq === catalogReq.current) setCatalogError(snap?.error ?? null);
+        })
+        .finally(() => {
+          if (seq === catalogReq.current) setCatalogLoading(false);
+        });
     },
     [loadPiCatalog],
   );

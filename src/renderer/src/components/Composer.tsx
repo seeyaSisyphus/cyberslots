@@ -45,7 +45,7 @@ import {
 
 import type { FsNode, SlashItem } from '@shared/ipc';
 import type { ChatSelection, CodexCatalogModel, EngineId, GoalControlAction, McpToolSupport, OmpModelEntry, OpencodeModelEntry, PermissionMode, SubagentRole, TowerBranchList } from '@shared/types';
-import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, planModeEngineSupported, planModeSupported } from '@shared/types';
+import { MCP_TOOL_SUPPORT, planModeEngineSupported, planModeSupported } from '@shared/types';
 import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
@@ -62,6 +62,7 @@ import { useComposerDraft } from '../hooks/useComposerDraft';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { usePermissionModes } from './permissionModes';
+import { hiddenModelSlugs, modelPickerFallback } from './modelPickerFallback';
 import { needsPiCatalog } from '../store/piCatalogLoader';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
@@ -568,51 +569,18 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       const meta = s.sessions.find((m) => m.id === sessionId);
       if (!meta || meta.archived) return;
       const uiModels = s.ui[sessionId]?.models;
-      const current = uiModels?.current || meta.modelId || '';
-      // 与 ModelPicker 的 available 兜底解析保持一致（codex catalog / omp slugs / opencode slugs / current）。
-      const catalogSlugs = s.codexCatalog.map((c) => c.slug);
-      const ompSlugs = meta.engine === 'omp' ? (s.ompCatalog?.models ?? []).map((m) => m.slug) : [];
-      const ocSlugs = meta.engine === 'opencode' ? (s.opencodeCatalog?.models ?? []).map((m) => m.slug) : [];
-      const rawAvailable = uiModels?.available.length
-        ? uiModels.available
-        : meta.engine === 'codex'
-          ? catalogSlugs.length
-            ? catalogSlugs
-            : current
-              ? [current]
-              : []
-          : meta.engine === 'omp'
-            ? current
-              ? [current]
-              : [] // 模型值域未到前不展示目录全量（目录 ≠ 会话可用集）
-            : ompSlugs.length
-              ? current && !ompSlugs.includes(current)
-                ? [current, ...ompSlugs]
-                : ompSlugs
-              : meta.engine === 'opencode'
-                ? ocSlugs.length
-                  ? current && !ocSlugs.includes(current)
-                    ? [current, ...ocSlugs]
-                    : ocSlugs
-                  : current
-                    ? [current]
-                    : []
-                : current
-                  ? [current]
-                  : [];
-      // antigravity/omp/opencode 隐藏黑名单过滤（始终保留当前模型，同 ModelPicker）。
-      // omp 取 `ompHiddenModels`。改口径须与 ModelPicker 两处同步。
-      const hidden =
-        meta.engine === 'antigravity'
-          ? (s.settings?.antigravityHiddenModels ?? [])
-          : meta.engine === 'omp'
-            ? (s.settings?.ompHiddenModels ?? [])
-            : meta.engine === 'opencode'
-              ? (s.settings?.opencodeHiddenModels ?? [])
-              : [];
-      const available = hidden.length
-        ? rawAvailable.filter((m) => m === current || !hidden.includes(m))
-        : rawAvailable;
+      // 与 ModelPicker 共用同一目录 fallback（含 Pi 探针目录 / omp 运行时 provider /
+      // 黑名单过滤）；快捷键不再复制第二份解析（R2 P2）。
+      const { current, available } = modelPickerFallback({
+        engine: meta.engine,
+        current: uiModels?.current || meta.modelId || '',
+        runtimeAvailable: uiModels?.available ?? [],
+        codexSlugs: s.codexCatalog.map((c) => c.slug),
+        ompCatalog: s.ompCatalog,
+        opencodeCatalog: s.opencodeCatalog,
+        piModels: s.piModels,
+        hidden: hiddenModelSlugs(s.settings, meta.engine),
+      });
       if (available.length < 2) return;
       const idx = available.indexOf(current);
       const next =
@@ -637,6 +605,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
         opencodeCatalog: s.opencodeCatalog,
         ompCatalog: s.ompCatalog,
         dshCatalog: s.dshCatalog,
+        piModels: s.piModels,
         ompThinking: ui?.thinking,
       });
       if (!resolved || resolved.options.length < 2) return;
@@ -2485,9 +2454,8 @@ export function ModelPicker({
   const kimiModels = useChatStore((s) => s.kimiModels);
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
+  const settings = useChatStore((s) => s.settings);
   const maybeRefreshEngineConfigs = useChatStore((s) => s.maybeRefreshEngineConfigs);
-  const agyHiddenList = useChatStore((s) => s.settings?.antigravityHiddenModels);
-  const ompHiddenList = useChatStore((s) => s.settings?.ompHiddenModels);
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const piModels = useChatStore((s) => s.piModels);
@@ -2496,7 +2464,6 @@ export function ModelPicker({
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
   const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
-  const ocHiddenList = useChatStore((s) => s.settings?.opencodeHiddenModels);
   // omp 分支覆盖模型清单、off/auto+thinking[] 档位与 ompCatalog 懒加载
   //（ModelPicker / EffortPicker 共用）。
   const isOmp = meta?.engine === 'omp';
@@ -2526,63 +2493,18 @@ export function ModelPicker({
   const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
 
   const catalogSlugs = catalog.map((c) => c.slug);
-  const current = uiModels?.current || meta?.modelId || '';
-  const ompSlugs = isOmp ? (ompCatalog?.models ?? []).map((m) => m.slug) : [];
-  const ocSlugs = isOpencode ? (ocCatalog?.models ?? []).map((m) => m.slug) : [];
-  // Pi 冷目录必须并入 available（否则未启动 + modelId='' 时 ModelPicker 直接 null）。
-  const piSlugs = piCatalogEngine ? piModels.map((m) => m.slug) : [];
-  let rawAvailable =
-    uiModels?.available.length
-      ? uiModels.available
-      : meta?.engine === 'codex'
-        ? catalogSlugs.length
-          ? catalogSlugs
-          : current
-            ? [current]
-            : []
-        : meta?.engine === 'omp'
-          ? current
-            ? [current]
-            : []
-          : piCatalogEngine
-            ? piSlugs.length
-              ? piSlugs
-              : current
-                ? [current]
-                : []
-            : ompSlugs.length
-              ? current && !ompSlugs.includes(current)
-                ? [current, ...ompSlugs]
-                : ompSlugs
-              : isOpencode
-                ? ocSlugs.length
-                  ? current && !ocSlugs.includes(current)
-                    ? [current, ...ocSlugs]
-                    : ocSlugs
-                  : current
-                    ? [current]
-                    : []
-                : current
-                  ? [current]
-                  : [];
-  if (isOmp) {
-    const runtimeSlugs = (ompCatalog?.models ?? [])
-      .filter((m) => (OMP_RUNTIME_PROVIDERS as readonly string[]).includes(m.provider.toLowerCase()))
-      .map((m) => m.slug);
-    if (runtimeSlugs.length) {
-      const merged = current && !rawAvailable.includes(current) ? [current, ...rawAvailable] : [...rawAvailable];
-      for (const slug of runtimeSlugs) if (!merged.includes(slug)) merged.push(slug);
-      rawAvailable = merged;
-    }
-  }
-  const available =
-    meta?.engine === 'antigravity' && agyHiddenList?.length
-      ? rawAvailable.filter((m) => m === current || !agyHiddenList.includes(m))
-      : meta?.engine === 'omp' && ompHiddenList?.length
-        ? rawAvailable.filter((m) => m === current || !ompHiddenList.includes(m))
-        : meta?.engine === 'opencode' && ocHiddenList?.length
-          ? rawAvailable.filter((m) => m === current || !ocHiddenList.includes(m))
-          : rawAvailable;
+  // 与 Ctrl+M 共用同一目录 fallback（R2 P2）：runtime → 引擎目录 → current，
+  // 含 Pi 一次性探针目录与 omp 运行时 provider 合并。
+  const { current, available } = modelPickerFallback({
+    engine: meta?.engine,
+    current: uiModels?.current || meta?.modelId || '',
+    runtimeAvailable: uiModels?.available ?? [],
+    codexSlugs: catalogSlugs,
+    ompCatalog,
+    opencodeCatalog: ocCatalog,
+    piModels,
+    hidden: hiddenModelSlugs(settings, meta?.engine),
+  });
   const ompGroups = useMemo(() => {
     if (!isOmp || !ompCatalog) return null;
     const out = new Map<string, string[]>();

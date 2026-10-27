@@ -283,6 +283,13 @@ export function findPiBinary(explicitPath?: string): string | undefined {
   }
 }
 
+/** 目录缓存/探针/快照共用的 CLI 身份键：**解析后的实际入口**（npm = cli.js，
+ *  原生 = 二进制）。解析失败回落显式请求路径（空 = 自动探测）——绝不让
+ *  「请求路径」与「解析入口」成为两个不同键。 */
+export function piCliIdentity(explicitPath?: string): string {
+  return findPiBinary(explicitPath) ?? explicitPath?.trim() ?? '';
+}
+
 /** spawn 环境：透传用户环境（含其 Pi 凭据/配置路径）。
  *
  *  **不写、不改** `PI_CODING_AGENT_DIR`：用户自己的 `~/.pi/agent`（凭据、models.json、
@@ -312,9 +319,10 @@ export function probePiVersionAsync(explicitPath?: string): Promise<string | und
 }
 
 /** 进程级目录缓存 → 快照投影（无活会话拉过目录时为空数组 —— 不编造）。
+ *  `cliIdentity` 传入时只投影该 CLI 的目录；不传读当前缓存。
  *  导出供 `piCatalogGet` IPC 复用同一投影口径（不与 `readPiSnapshotAsync` 分叉）。 */
-export function piModelViews(): PiConfigModelView[] {
-  return (getPiCatalog()?.models ?? []).map((m) => ({
+export function piModelViews(cliIdentity?: string): PiConfigModelView[] {
+  return (getPiCatalog(cliIdentity)?.models ?? []).map((m) => ({
     slug: m.slug,
     provider: m.provider,
     modelID: m.modelID,
@@ -330,7 +338,7 @@ export function piModelViews(): PiConfigModelView[] {
 export function readPiSnapshot(explicitPath?: string): PiConfigSnapshot {
   const cliPath = findPiBinary(explicitPath);
   const version = probePiVersion(explicitPath);
-  const models = piModelViews();
+  const models = piModelViews(cliPath ?? explicitPath?.trim() ?? '');
   return {
     installed: !!(cliPath || version),
     version,
@@ -342,7 +350,7 @@ export function readPiSnapshot(explicitPath?: string): PiConfigSnapshot {
 export async function readPiSnapshotAsync(explicitPath?: string): Promise<PiConfigSnapshot> {
   const cliPath = findPiBinary(explicitPath);
   const version = await probePiVersionAsync(explicitPath);
-  const models = piModelViews();
+  const models = piModelViews(cliPath ?? explicitPath?.trim() ?? '');
   return {
     installed: !!(cliPath || version),
     version,

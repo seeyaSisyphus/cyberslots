@@ -30,7 +30,7 @@ import { compareVersions } from '../npmGlobal';
 import { getPiCatalog, rememberPiCatalog, clearPiCatalog } from './piCatalog';
 import type { PiModel } from './piProtocol';
 import { PiProcessTransport, type PiChannel, type PiTransportOptions } from './PiTransport';
-import { PI_MIN_VERSION, piSpawnEnv, probePiVersionAsync, resolvePiCli } from './resolvePi';
+import { PI_MIN_VERSION, piCliIdentity, piSpawnEnv, probePiVersionAsync, resolvePiCli } from './resolvePi';
 
 /** 探针硬上界：控制面命令，正常 1–3s；超时即收尾，绝不悬挂设置页。 */
 export const PI_CATALOG_PROBE_TIMEOUT_MS = 15_000;
@@ -58,6 +58,8 @@ export interface PiCatalogProbeResult {
   error?: string;
   /** 未实际 spawn 的原因（缓存/版本门/失败冷却/总 deadline 超时）。 */
   skipped?: 'cached' | 'version' | 'cooldown' | 'timeout';
+  /** 本次探针使用的 CLI 身份键（resolver 产出的实际入口）。 */
+  cliIdentity?: string;
 }
 
 export interface PiCatalogProbeOptions {
@@ -68,7 +70,7 @@ export interface PiCatalogProbeOptions {
   /** 测试注入：版本探测（默认走共享 cliVersionProbe，会 spawn `pi --version`）。 */
   probeVersion?: (explicitPath?: string) => Promise<string | undefined>;
   /** 测试注入：CLI 解析（默认 `resolvePiCli`，会读文件系统与系统 Node）。 */
-  resolveSpawn?: (args: string[], explicitPath?: string) => { command: string; args: string[] };
+  resolveSpawn?: (args: string[], explicitPath?: string) => { command: string; args: string[]; entry?: string };
   /** 测试注入：替换真实子进程通道（返回已可 request 的通道）。 */
   createChannel?: (options: PiTransportOptions) => PiChannel;
   /** 测试注入：临时 cwd（默认 mkdtemp；注入时不删除）。 */
@@ -77,56 +79,56 @@ export interface PiCatalogProbeOptions {
 }
 
 let inflight: { key: string; promise: Promise<PiCatalogProbeResult> } | null = null;
-let failedAt = 0;
-/** 探针代数：CLI 路径变更/新探针启动后，旧探针的迟到结果不得写回缓存。 */
+/** 失败短 TTL 按 CLI 身份键隔离：A 的失败不能挡住 B 的探测。 */
+const failedAt = new Map<string, number>();
+/** 探针代数：新探针启动后，旧探针的迟到结果不得写回缓存。 */
 let probeGeneration = 0;
-/** 上次探针使用的 CLI 路径键（空 = 自动探测）。路径变更即作废旧目录，防旧模型冒充新路径。 */
-let catalogPathKey: string | undefined;
 
-function syncCatalogPath(explicitPath?: string): void {
-  const key = explicitPath?.trim() ?? '';
-  if (catalogPathKey !== undefined && catalogPathKey !== key) {
-    clearPiCatalog();
-    failedAt = 0;
-  }
-  catalogPathKey = key;
+function cachedResult(cliIdentity: string): PiCatalogProbeResult {
+  return { ok: true, models: getPiCatalog(cliIdentity)?.models.length ?? 0, skipped: 'cached', cliIdentity };
 }
 
-function cachedResult(): PiCatalogProbeResult {
-  return { ok: true, models: getPiCatalog()?.models.length ?? 0, skipped: 'cached' };
-}
-
-/** 一次性探针（单飞 + 失败短 TTL + 代数隔离）。 */
+/** 一次性探针（单飞 + 失败短 TTL + 代数隔离；全部按 CLI 身份键）。 */
 export function warmPiCatalog(opts: PiCatalogProbeOptions = {}): Promise<PiCatalogProbeResult> {
-  syncCatalogPath(opts.explicitPath);
-  const key = opts.explicitPath?.trim() ?? '';
-  const cached = getPiCatalog()?.models.length ?? 0;
-  if (cached > 0 && !opts.force) return Promise.resolve(cachedResult());
-  // 同入口的单飞；入口变了不能 join 旧探针（否则旧路径结果会冒充新路径）。
-  if (inflight && inflight.key === key) return inflight.promise;
-  if (!opts.force && failedAt > 0 && Date.now() - failedAt < PI_CATALOG_PROBE_FAIL_TTL_MS) {
-    return Promise.resolve({ ok: false, models: cached, skipped: 'cooldown', error: 'Pi catalog probe cooling down' });
+  const cliIdentity = piCliIdentity(opts.explicitPath);
+  // 单槽缓存：请求的 CLI 身份与当前缓存不一致 → 先作废旧路径目录（活会话直写
+  // 缓存时没有经过探针，这里必须兜住）。之后再按 identity 读缓存。
+  const current = getPiCatalog();
+  if (current && current.cliIdentity !== cliIdentity) clearPiCatalog();
+  const cached = getPiCatalog(cliIdentity)?.models.length ?? 0;
+  if (cached > 0 && !opts.force) return Promise.resolve(cachedResult(cliIdentity));
+  // 同入口的非 force 单飞；force 必须取代在途请求（不能吞掉强制刷新）。
+  if (inflight && inflight.key === cliIdentity && !opts.force) return inflight.promise;
+  const failed = failedAt.get(cliIdentity) ?? 0;
+  if (!opts.force && failed > 0 && Date.now() - failed < PI_CATALOG_PROBE_FAIL_TTL_MS) {
+    return Promise.resolve({
+      ok: false,
+      models: cached,
+      skipped: 'cooldown',
+      error: 'Pi catalog probe cooling down',
+      cliIdentity,
+    });
   }
   const generation = ++probeGeneration;
   let run: Promise<PiCatalogProbeResult>;
-  run = probeOnce(opts, generation)
+  run = probeOnce(opts, generation, cliIdentity)
     .then((result) => {
-      if (!result.ok) failedAt = Date.now();
+      if (!result.ok) failedAt.set(cliIdentity, Date.now());
+      else failedAt.delete(cliIdentity);
       return result;
     })
     .finally(() => {
       if (inflight?.promise === run) inflight = null;
     });
-  inflight = { key, promise: run };
+  inflight = { key: cliIdentity, promise: run };
   return run;
 }
 
 /** 测试/CLI 换代用：清空单飞与失败冷却（不动模型缓存本身）。 */
 export function resetPiCatalogProbe(): void {
   inflight = null;
-  failedAt = 0;
+  failedAt.clear();
   probeGeneration += 1;
-  catalogPathKey = undefined;
 }
 
 /** 总 deadline 超时（phase = version / request / dispose）。 */
@@ -161,7 +163,11 @@ function recordProbeTimeout(phase: PiCatalogProbeTimeout['phase'], err: Error): 
   log.warn('engine.pi', 'catalog probe timeout', { phase }, err);
 }
 
-async function probeOnce(opts: PiCatalogProbeOptions, generation: number): Promise<PiCatalogProbeResult> {
+async function probeOnce(
+  opts: PiCatalogProbeOptions,
+  generation: number,
+  cliIdentity: string,
+): Promise<PiCatalogProbeResult> {
   const startedAt = Date.now();
   const explicitPath = opts.explicitPath?.trim() || undefined;
   const probeVersion = opts.probeVersion ?? probePiVersionAsync;
@@ -245,7 +251,7 @@ async function probeOnce(opts: PiCatalogProbeOptions, generation: number): Promi
       return { ok: false, models: 0, error: 'Pi returned no models (credentials may not be configured)' };
     }
     // 代数隔离：路径变更/新探针已启动时，旧探针的迟到结果不得覆盖新缓存。
-    if (generation === probeGeneration) rememberPiCatalog(valid);
+    if (generation === probeGeneration) rememberPiCatalog(valid, cliIdentity);
     log.info('engine.pi', 'catalog probe ok', {
       models: valid.length,
       ms: Date.now() - startedAt,
@@ -302,5 +308,5 @@ async function probeOnce(opts: PiCatalogProbeOptions, generation: number): Promi
   if (cleanupTimedOut && result.ok) {
     result = { ...result, ok: false, skipped: 'timeout', error: 'Pi catalog probe cleanup timed out' };
   }
-  return result;
+  return { ...result, cliIdentity };
 }
