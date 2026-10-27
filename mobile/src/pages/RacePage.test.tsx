@@ -308,7 +308,7 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
     expect(container.textContent).not.toContain('9,040');
   });
 
-  it('顶栏方案一整改：纯图标返回、纯图标中止、单行大标题，所属对话移出顶栏', async () => {
+  it('顶栏方案一整改：纯图标返回/中止、单行大标题；所属对话面包屑已移除', async () => {
     const parent = { id: 'sess-parent', title: '主对话' };
     const race = makeRace({
       parentSessionId: 'sess-parent',
@@ -340,8 +340,15 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
     expect(stopBtn).not.toBeNull();
     expect(stopBtn?.textContent?.trim()).toBe('');
 
-    // 4. 所属对话移至内容区面包屑胶囊中
-    expect(container.textContent).toContain('所属对话 · 主对话');
+    // 4. 第二行「所属对话」面包屑已移除（左上角返回键即回对话，不重复占位）
+    expect(container.textContent).not.toContain('所属对话');
+
+    // 5. 返回键真的回到所属对话（不是只回首页）
+    await act(async () => {
+      (backBtn as HTMLButtonElement).click();
+    });
+    expect(window.location.hash).toBe('#session/sess-parent');
+    window.location.hash = '';
   });
 
   it('产物列表：产物芯片上展示对应引擎图标与模型名称', async () => {
@@ -686,7 +693,10 @@ describe('RacePage · 打断态调整角色入口', () => {
     expect(document.body.textContent).toContain('⚙ 调整角色');
   });
 
-  it('健康运行中（未 interrupted）→ 不出现调整角色入口（不误杀在飞回合）', async () => {    setRace(
+  it('健康运行中（未 interrupted）→ 分组头与角色卡都有入口（预聚焦该角色）', async () => {
+    // 2026-10-27 用户裁决：执行期必须有「更改角色」入口。分组头给一个带文案的
+    // 环节级入口，角色卡再给一个按角色的 ⚙（保存即停该角色回合并按新配置重跑）。
+    setRace(
       makeRace({
         stage: 'auditing',
         interrupted: false,
@@ -698,7 +708,43 @@ describe('RacePage · 打断态调整角色入口', () => {
       root.render(<RacePage raceId="race-test-1" />);
     });
 
-    expect(tuneButtons()).toHaveLength(0);
+    // 环节级入口（带文字「调整角色」）恰一个；打断横幅不在场。
+    expect(tuneButtons()).toHaveLength(1);
+    // 角色卡图标入口出现，且点击即打开调校抽屉。
+    const cardTune = Array.from(container.querySelectorAll('button[aria-label="调整角色"]')) as HTMLButtonElement[];
+    expect(cardTune).toHaveLength(1);
+    await act(async () => {
+      cardTune[0]!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(document.body.textContent).toContain('⚙ 调整角色');
+  });
+
+  it('角色运行中：卡面提供「停止此角色」（单角色停止，不终止整场）', async () => {
+    const stopRaceRole = vi.fn().mockResolvedValue(true);
+    useRemoteStore.setState({ stopRaceRole });
+    setRace(
+      makeRace({
+        stage: 'auditing',
+        interrupted: false,
+        roles: { auditor: { engine: 'kimi', modelId: 'k3-256k' } },
+        sessions: { auditor: 'sess-auditor' },
+        roleViews: { auditor: { active: true, finished: false, status: 'running', activity: '审计中' } },
+      }),
+    );
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const stop = container.querySelector('button[aria-label="停止此角色"]') as HTMLButtonElement | null;
+    expect(stop).not.toBeNull();
+    await act(async () => {
+      stop!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    // 走 race.stopRole（不是整场 race.stop）。
+    expect(stopRaceRole).toHaveBeenCalledWith('race-test-1', 'auditor');
   });
 
   it('审计停摆（interrupted + error）→ 全页恰一个（由错误横幅同一入口覆盖）', async () => {
@@ -761,5 +807,271 @@ describe('RacePage · 打断态调整角色入口', () => {
     });
 
     expect(tuneButtons().length).toBeGreaterThan(0);
+  });
+});
+
+describe('RacePage · 角色区与产物区顺序', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ raceArtifacts: {} });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  async function render(race: RemoteRaceGroup): Promise<string> {
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+    return container.textContent ?? '';
+  }
+
+  it('执行期：角色区上提到产物之前（先看谁在跑）', async () => {
+    const text = await render(
+      makeRace({
+        stage: 'planning',
+        artifacts: { planA: true, planB: true },
+      }),
+    );
+    expect(text).toContain('参赛选手');
+    expect(text).toContain('产物');
+    expect(text.indexOf('参赛选手')).toBeLessThan(text.indexOf('产物'));
+  });
+
+  it('完赛：产物仍最前（赛后回看先看交付物）', async () => {
+    const text = await render(
+      makeRace({
+        stage: 'done',
+        artifacts: { planA: true, planB: true, rebuttalA: true, rebuttalB: true },
+        roleViews: {
+          racerA: { active: false, finished: true, status: 'idle' },
+          racerB: { active: false, finished: true, status: 'idle' },
+        },
+      }),
+    );
+    expect(text.indexOf('产物')).toBeLessThan(text.indexOf('参赛选手'));
+  });
+});
+
+describe('RacePage · 调整角色入口全环节覆盖', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ raceArtifacts: {} });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  async function render(race: RemoteRaceGroup): Promise<HTMLButtonElement[]> {
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+    return Array.from(container.querySelectorAll('button')).filter((b) =>
+      (b.textContent ?? '').includes('调整角色'),
+    ) as HTMLButtonElement[];
+  }
+
+  const STAGE_ROLES: Partial<Record<RemoteRaceGroup['stage'], Partial<RemoteRaceGroup>>> = {
+    planning: {},
+    rebuttal: {},
+    judging: {
+      roles: { preJudge: { engine: 'codex', modelId: 'm' }, judge: { engine: 'codex', modelId: 'm' } },
+      sessions: { judge: 'sess-judge' },
+      roleViews: {},
+    },
+    building: {
+      roles: { builder: { engine: 'codex', modelId: 'm' } },
+      sessions: { builder: 'sess-builder' },
+      roleViews: { builder: { active: true, finished: false, status: 'running' } },
+    },
+    auditing: {
+      roles: { auditor: { engine: 'kimi', modelId: 'k3' } },
+      sessions: { auditor: 'sess-auditor' },
+      roleViews: { auditor: { active: true, finished: false, status: 'running' } },
+    },
+    repairing: {
+      roles: { builder: { engine: 'codex', modelId: 'm' }, auditor: { engine: 'kimi', modelId: 'k3' } },
+      sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
+      roleViews: {
+        builder: { active: true, finished: false, status: 'running' },
+        auditor: { active: true, finished: false, status: 'running' },
+      },
+    },
+  };
+
+  it.each(['planning', 'rebuttal', 'judging', 'building', 'auditing', 'repairing'] as const)(
+    '%s 阶段：页面内有「调整角色」入口',
+    async (stage) => {
+      const entries = await render(makeRace({ stage, ...STAGE_ROLES[stage] }));
+      expect(entries.length).toBeGreaterThanOrEqual(1);
+    },
+  );
+
+  it('done：无可调角色 → 不出现入口', async () => {
+    const entries = await render(
+      makeRace({ stage: 'done', artifacts: { planA: true, planB: true }, delivered: true }),
+    );
+    expect(entries).toHaveLength(0);
+  });
+
+  it('打断态：页面横幅独占入口（角色卡/分组头让位）', async () => {
+    const entries = await render(makeRace({ stage: 'building', interrupted: true, ...STAGE_ROLES.building }));
+    // 打断横幅的「调整角色」恰一个，角色卡与分组头不再重复。
+    expect(entries).toHaveLength(1);
+  });
+});
+
+describe('RacePage · 手动停止后的横幅文案', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ raceArtifacts: {} });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  it('用户手动停止：错误横幅如实说「已手动停止」；✕ 后改用中性「已停下」，不谎报重启', async () => {
+    const msg = '已手动停止该角色回合，可重试当前阶段（可先调整角色配置）';
+    useRemoteStore.setState({
+      races: [
+        makeRace({
+          stage: 'building',
+          interrupted: true,
+          error: msg,
+          roles: { builder: { engine: 'codex', modelId: 'm' } },
+          sessions: { builder: 'sess-builder' },
+          roleViews: { builder: { active: true, finished: false, status: 'closed' } },
+        }),
+      ],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+    expect(container.textContent).toContain('已手动停止');
+    expect(container.textContent).not.toContain('被应用重启打断');
+
+    // ✕ 关掉错误横幅 → 打断横幅接管（入口不灭），但文案中性。
+    const dismiss = container.querySelector('button[aria-label="关闭"]') as HTMLButtonElement | null;
+    expect(dismiss).not.toBeNull();
+    await act(async () => {
+      dismiss!.click();
+    });
+    expect(container.textContent).toContain('此赛马已停下');
+    expect(container.textContent).not.toContain('被应用重启打断');
+  });
+});
+
+describe('RacePage · 审计执行过程去重', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ raceArtifacts: {} });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  it('审计中：实时活动只在审计角色卡出现一次，审计结论卡不重复同播', async () => {
+    useRemoteStore.setState({
+      races: [
+        makeRace({
+          stage: 'auditing',
+          roles: { auditor: { engine: 'kimi', modelId: 'k3' } },
+          sessions: { auditor: 'sess-auditor' },
+          roleViews: { auditor: { active: true, finished: false, status: 'running', activity: '⚙ Read…' } },
+        }),
+      ],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const text = container.textContent ?? '';
+    // 同一个活动行只允许一个出口（审计角色卡）；审计卡整卡让位。
+    expect((text.match(/⚙ Read…/g) ?? []).length).toBe(1);
+    expect(text).not.toContain('🛡');
+    // 角色卡仍在（可点开执行过程抽屉）。
+    expect(text).toContain('审计');
+
+    // 角色卡头部行必须使用 items-center 实现图标与文字严格水平居中对齐，严禁使用 items-baseline
+    const auditSpan = Array.from(container.querySelectorAll('span')).find(
+      (s) => s.textContent === '审计' && s.className.includes('text-[13px]'),
+    );
+    expect(auditSpan).toBeTruthy();
+    expect(auditSpan?.className).toContain('leading-none');
+
+    const roleRow = auditSpan?.parentElement;
+    expect(roleRow?.className).toContain('items-center');
+    expect(roleRow?.className).not.toContain('items-baseline');
+
+    const modelSpan = roleRow?.querySelector('span.font-mono');
+    expect(modelSpan?.className).toContain('leading-[1.2]');
   });
 });

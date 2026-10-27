@@ -150,9 +150,13 @@ describe('RaceArtifactSheet · 产物引擎与模型标识测试', () => {
     // 必须有安全行高，绝不能有 leading-none
     expect(labelSpan?.className).toContain('leading-[1.2]');
     expect(labelSpan?.className).not.toContain('leading-none');
-
     const outerChip = labelSpan?.parentElement;
     expect(outerChip?.className).not.toContain('leading-none');
+    expect(outerChip?.className).toContain('h-5');
+    expect(outerChip?.className).toContain('items-center');
+
+    const titleSpan = container.querySelector('span.font-semibold.text-ink');
+    expect(titleSpan?.className).toContain('leading-none');
   });
 
   it('从 kind=null 打开 kind=audit 时，异步拉取正文并正确呈现，而不是显示暂无内容', async () => {

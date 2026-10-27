@@ -142,13 +142,13 @@ export default function RaceArtifactSheet({
       {/* 顶栏：去硬线规范，依赖自然留白与字阶过渡 */}
       <div className="flex items-center justify-between px-5 pt-3.5 pb-1">
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <span className="shrink-0 text-[14px] font-semibold text-ink">{lastTitleRef.current}</span>
+          <span className="shrink-0 text-[14px] font-semibold leading-none text-ink">{lastTitleRef.current}</span>
           {currentCfg && (
             <span
-              className="inline-flex min-w-0 max-w-[220px] items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10.5px] leading-[1.2] text-ink-soft"
+              className="inline-flex h-5 min-w-0 max-w-[220px] items-center gap-1 rounded-md px-1.5 font-mono text-[10.5px] text-ink-soft"
               style={{ background: 'var(--bg-hover)', border: '1px solid var(--line)' }}
             >
-              <EngineIcon engine={currentCfg.engine} size={12} className="shrink-0 self-center" />
+              <EngineIcon engine={currentCfg.engine} size={12} className="shrink-0" />
               <span className="truncate leading-[1.2]">
                 {engineRoleModelLabel(currentCfg.engine, currentCfg.modelId, modelLabels, locale, { short: true }) || currentCfg.engine}
               </span>
