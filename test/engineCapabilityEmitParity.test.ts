@@ -202,8 +202,9 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
  *   · `noteText = note?.trim()` —— 台账形态（kimi/codex/omp/opencode/claude/dsh）；
  *   · `value: noteText ??` + 数组分流 —— opencode 直取；
  *   · Pi 的**原值保真**形态：`rawNote = note ?? ''`（不 trim，多行/缩进原样回喂）
- *     且 `noteHasText ? rawNote`（真消费点）。两段必须**同时**在场：只赋值不消费
- *     是 stub，把 `note` 先 trim 再回喂则改写了用户输入、不算保真。两段各自用
+ *     且 `noteHasText ? rawNote : …`（真消费点，`rawNote` 后必须是三分支冒号或
+ *     token 边界 —— 消费端 `rawNote.trim()` 仍算改写原文）。两段必须**同时**在场：
+ *     只赋值不消费是 stub，任一端 trim 都改写用户输入、不算保真。两段各自用
  *     线性正则分别匹配再合取（不写成 `[\s\S]*` 前瞻 —— 在数百 KB 的适配器源码上
  *     是二次复杂度，实测把本用例拖过 60s 超时），逐条反例见「假绿通道封堵」。
  *
@@ -214,9 +215,13 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
  */
 const FREE_TEXT_EVIDENCE = /noteText\s*=\s*note\?\.trim\(\)|value:\s*noteText\s*\?\?\s*\(Array\.isArray/;
 
-/** Pi 原值保真的两段证据：原值赋值 + 真消费点（顺序无关，各扫一遍）。 */
+/** Pi 原值保真的两段证据：原值赋值 + 真消费点（顺序无关，各扫一遍）。
+ *  消费点必须把 `rawNote` **原值**放上三分支（`noteHasText ? rawNote : …`）：
+ *  `rawNote` 之后只允许三元冒号或 token 边界（`,` `)` `;` `]` `}` / 行尾）；
+ *  成员访问（`rawNote.trim()`）不算 —— 消费端再 trim 同样是改写用户输入。
+ *  两条都是线性正则（不做 `[\s\S]*` 前瞻，避免大源码上的二次复杂度）。 */
 const PI_RAW_NOTE_ASSIGN = /rawNote\s*=\s*note\s*\?\?\s*(?:''|"")/;
-const PI_RAW_NOTE_CONSUME = /noteHasText\s*\?\s*rawNote/;
+const PI_RAW_NOTE_CONSUME = /noteHasText\s*\?\s*rawNote\s*(?::|[,);\]}]|$)/m;
 
 /** 「真的读了 note」的合并判据（引擎级逐格对账与反例自检共用）。 */
 const consumesFreeText = (src: string): boolean =>
@@ -330,7 +335,14 @@ describe('参数型面 · 声明 ↔ 源码消费点对账（askUserFreeText）'
     expect(consumesFreeText(piForm)).toBe(true);
     // 只赋值不消费 = stub 形态，不得算证据。
     expect(consumesFreeText(stripComments("const rawNote = note ?? '';"))).toBe(false);
-    // 把用户输入 trim 后再回喂 = 改写原文，不算「自由文本保真」。
+    // 赋值端保持原值、但**消费端**再 trim = 回喂值仍被改写 → 不算保真。
+    // （旧消费正则 `noteHasText\s*\?\s*rawNote` 会前缀命中这里，故消费点必须要求
+    //   rawNote 后是三分支冒号/边界。）
+    const trimAtConsume = stripComments(
+      ["const rawNote = note ?? '';", 'const noteHasText = rawNote.trim().length > 0;', 'const value = noteHasText ? rawNote.trim() : option;'].join('\n'),
+    );
+    expect(consumesFreeText(trimAtConsume)).toBe(false);
+    // 赋值端就把用户输入 trim 后再回喂 = 改写原文，同样不算「自由文本保真」。
     const trimmed = stripComments(
       ['const rawNote = note?.trim();', 'const noteHasText = rawNote.length > 0;', 'const value = noteHasText ? rawNote : option;'].join('\n'),
     );

@@ -58,7 +58,12 @@ export function refreshEngineConfigsTrackedAction({
   const promise = (async (): Promise<EngineConfigsRefreshResult> => {
     const snap = await getSnap();
     const stale = seq !== requestSeq;
-    if (!stale) apply(snap, piModelsPatchFromSnapshot(snap));
+    // 快照缺失（IPC 异常 / 假代理返回 undefined）→ 本次刷新是 **no-op**：不调用
+    // apply（生产 apply 会读满整个快照结构）、不推进 Pi 目录 revision、不写字段，
+    // 但照常 resolve（stale 语义不变：被更新请求超越时仍为 true）。getSnap 的类型
+    // 契约声明非空，这里的 undefined 是运行时兜底；消费方已核查不解引用该值
+    // （refreshEngineConfigs 的调用方均忽略返回值，useRoleCatalogs 用 `snap?.` 读取）。
+    if (!stale && snap) apply(snap, piModelsPatchFromSnapshot(snap));
     return { snap, stale };
   })();
   inflight = promise;
