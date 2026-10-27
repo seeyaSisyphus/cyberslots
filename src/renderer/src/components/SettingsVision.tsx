@@ -17,6 +17,8 @@ import { ENGINE_LABELS } from '@shared/types';
 import { DEFAULT_VISION_PROMPT } from '@shared/vision';
 import { stripModelVariantSuffix } from '@shared/modelName';
 import { useT } from '../i18n';
+import { useChatStore } from '../store/chatStore';
+import { needsPiCatalog } from '../store/piCatalogLoader';
 import { useDismissOnAncestorScroll } from '../hooks/useDismissOnAncestorScroll';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
@@ -53,6 +55,14 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
   const [testInfo, setTestInfo] = useState('');
   // 模型名单从各引擎 catalog 勾选（赛马配置同款目录数据源，挂载即懒加载）。
   const { snap, ocCatalog, ompCatalog, dshCatalog, modelOptions } = useRoleCatalogs(true);
+  const piModels = useChatStore((s) => s.piModels);
+  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
+  // 视觉名单里有 Pi 目标且目录未就绪 → 懒拉一次（无活会话时一次性只读探针）。
+  useEffect(() => {
+    if (piModels.length > 0) return;
+    if (!vision.targets.some((target) => needsPiCatalog(target.engine))) return;
+    void loadPiCatalog();
+  }, [vision.targets, piModels.length, loadPiCatalog]);
   const catalogReady = (engine: EngineId): boolean => {
     if (engine === 'opencode') return ocCatalog != null;
     if (engine === 'omp') return ompCatalog != null;

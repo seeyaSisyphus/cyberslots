@@ -27,6 +27,7 @@
 import { existsSync, mkdirSync } from 'node:fs';
 
 import type { PermissionMode } from '@shared/types';
+import { COMPACT_TOO_SMALL_EN, COMPACT_TOO_SMALL_ZH, isPiCompactTooSmallError } from '@shared/compaction';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
@@ -36,7 +37,7 @@ import { buildToolCard, SettledTools } from '../toolCard';
 import { TurnUsageAccumulator, bucketsToBreakdown, diffBreakdown } from '../turnUsage';
 import { TurnWatchdog } from '../turnWatchdog';
 import { readInlineImageCapped } from '../imageCap';
-import { rememberPiCatalog } from './piCatalog';
+import { rememberPiCatalog, setPiCatalogAuthority } from './piCatalog';
 import {
   clampPiThinkingLevel,
   isPiExtensionUIRequest,
@@ -72,6 +73,7 @@ import {
   PI_MCP_ENV,
   assertPiProtocolVersion,
   piSpawnEnv,
+  piCliIdentity,
   probePiVersion,
   resolvePiCli,
   writePiMcpExtension,
@@ -113,7 +115,7 @@ export interface PiAdapterOptions {
   probeVersion?: (cliPath?: string) => string | undefined;
   /** 测试注入：CLI 解析（默认 `resolvePiCli`，会读文件系统与系统 Node）。
    *  返回形态恒为「node + cli.js / 原生二进制」，**不经 shell**（契约 408）。 */
-  resolveSpawn?: (args: string[], cliPath?: string) => { command: string; args: string[] };
+  resolveSpawn?: (args: string[], cliPath?: string) => { command: string; args: string[]; entry?: string };
 }
 
 /** 本端对 Pi 的会话级思考档台账（`thinking.update` 的 `model` 字段用同一 slug）。 */
@@ -138,6 +140,8 @@ export class PiAdapter implements EngineAdapter {
   private model: PiModel | undefined;
   private modelSlug = '';
   private catalog: PiModel[] = [];
+  /** 解析后的 CLI 实际入口（目录缓存/探针共用身份键）。 */
+  private cliIdentity = '';
   private thinkingLevel: PiThinkingLevel = 'off';
   private thinkingLevels: PiThinkingLevel[] = ['off'];
   private contextMax = 0;
@@ -274,6 +278,11 @@ export class PiAdapter implements EngineAdapter {
 
     const resolveSpawn = this.opts.resolveSpawn ?? resolvePiCli;
     const spec = resolveSpawn(args, this.opts.cliPath);
+    // 与探针/快照共用同一 CLI 身份键：优先 resolver 产出的实际入口。
+    this.cliIdentity = spec.entry ?? (piCliIdentity(this.opts.cliPath) || this.opts.cliPath?.trim() || spec.command);
+    // 同步交接无 identity 读取的权威路径：本次启动就是「当前 CLI」，不必等
+    // refreshModels 迟到写入（探针已设的权威不被旧 CLI 的启动拉回）。
+    setPiCatalogAuthority(this.cliIdentity, 'adapter');
     const create = this.opts.createChannel ?? createPiProcessChannel;
     this.channel = create({
       command: spec.command,
@@ -633,11 +642,29 @@ export class PiAdapter implements EngineAdapter {
       if (buckets) {
         const b = bucketsToBreakdown(buckets);
         this.turnUsage.add(b, { calls: 1, model: this.modelSlug });
-        this.contextUsed = piUsageTotals(usage)?.total ?? this.contextUsed;
+      }
+      // **上下文水位取 `estimatedTokensAfter`，不取 summarization 调用的 usage.totalTokens**。
+      // 2026-10-26 真实 Pi 1.4 探针实证：estimatedTokensAfter:1492 / usage.totalTokens:1824
+      // 是两回事 —— 后者是压缩这次模型调用自身的 token 量，不是压缩后的上下文占用；
+      // 旧实现拿它当 contextUsed 会让占用环/压缩卡显示错误水位。压缩后
+      // `get_session_stats.contextUsage.tokens` 为 null（refresh 不能自愈），故这里
+      // 必须用回执里的权威值；旧版缺该字段时**不伪造**，保留原水位（显式未知）。
+      const estimated = data?.estimatedTokensAfter;
+      if (typeof estimated === 'number' && Number.isFinite(estimated) && estimated >= 0) {
+        this.contextUsed = estimated;
       }
       await this.refreshSessionStats().catch(() => undefined);
       this.finishTurn('background', 'compact');
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      // 小会话无可压缩内容：官方精确错误 → **中性 noop**，不落红色错误卡、不冒认
+      // 压缩成功。回合按正常 background/compact 收尾（无压缩成功卡/指标），调用方
+      // 收到中性文案并降级为 info toast（renderer `isCompactTooSmallMessage`）。
+      if (isPiCompactTooSmallError(message)) {
+        this.finishTurn('background', 'compact');
+        await this.waitTurnDone();
+        throw new Error(L(COMPACT_TOO_SMALL_ZH, COMPACT_TOO_SMALL_EN));
+      }
       this.failTurn(err instanceof Error ? err : new Error(String(err)));
       this.emit({
         type: 'error',
@@ -781,7 +808,7 @@ export class PiAdapter implements EngineAdapter {
     this.catalog = models.filter((m) => typeof m?.id === 'string' && typeof m?.provider === 'string');
     // 进程级目录缓存：主进程在没有活会话时（手机档位水合 / 模型展示名 / 历史预算）
     // 需要它；空目录不写（避免把一次失败探针当成「没有模型」）。
-    if (this.catalog.length > 0) rememberPiCatalog(this.catalog);
+    if (this.catalog.length > 0) rememberPiCatalog(this.catalog, this.cliIdentity);
     // 当前模型对象以目录里的完整定义为准（`get_state.model` 可能是精简形态）。
     const current = this.catalog.find((m) => piModelSlug(m) === this.modelSlug);
     if (current) this.model = current;

@@ -1,9 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
+  COMPACT_TOO_SMALL_EN,
+  COMPACT_TOO_SMALL_ZH,
+  PI_COMPACT_TOO_SMALL_OFFICIAL,
   formatCompactionTitle,
+  isCompactTooSmallMessage,
   isCompactionMsg,
   isCompactionNotice,
   isCompactionTitle,
+  isPiCompactTooSmallError,
   parseCompaction,
 } from './compaction';
 
@@ -205,6 +210,22 @@ describe('compaction parser and formatter', () => {
 
     it('★ 但带失败原文的 **compact 工具卡**仍必须进卡片（toolKind 是唯一路由键）', () => {
       expect(isCompactionMsg({ kind: 'tool_call', toolKind: 'compact', title: OMP_FAILURE })).toBe(true);
+    });
+  });
+
+  describe('Pi 小会话 noop 精确识别', () => {
+    it('★ 只认官方整串；带前后缀/大小写变化都不算', () => {
+      expect(isPiCompactTooSmallError(PI_COMPACT_TOO_SMALL_OFFICIAL)).toBe(true);
+      expect(isPiCompactTooSmallError(`  ${PI_COMPACT_TOO_SMALL_OFFICIAL}\n`)).toBe(true);
+      expect(isPiCompactTooSmallError(`${PI_COMPACT_TOO_SMALL_OFFICIAL} (extra)`)).toBe(false);
+      expect(isPiCompactTooSmallError('nothing to compact (session too small)')).toBe(false);
+      expect(isPiCompactTooSmallError(undefined)).toBe(false);
+    });
+
+    it('★ 中性提示文案双 locale 都能识别（renderer 降级 info toast 的判据）', () => {
+      expect(isCompactTooSmallMessage(COMPACT_TOO_SMALL_ZH)).toBe(true);
+      expect(isCompactTooSmallMessage(COMPACT_TOO_SMALL_EN)).toBe(true);
+      expect(isCompactTooSmallMessage('Pi compaction failed')).toBe(false);
     });
   });
 });

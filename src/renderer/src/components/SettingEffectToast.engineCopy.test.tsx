@@ -145,7 +145,7 @@ describe('SettingsView 系统提示词说明的逐引擎取值', () => {
     for (const e of ['kimi', 'opencode', 'dsh'] as const) {
       expect(sysPromptHintKey(e), e).toBe('engineSystemPromptContextSeed');
     }
-    for (const e of ['claude', 'omp'] as const) {
+    for (const e of ['claude', 'omp', 'pi'] as const) {
       expect(sysPromptHintKey(e), e).toBe('engineSystemPromptAppend');
     }
   });

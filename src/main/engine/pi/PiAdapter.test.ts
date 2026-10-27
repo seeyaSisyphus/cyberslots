@@ -11,6 +11,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
+import { COMPACT_TOO_SMALL_ZH, PI_COMPACT_TOO_SMALL_OFFICIAL } from '@shared/compaction';
 
 // 图片内联依赖 Electron `nativeImage`（单测环境没有）：按路径桩掉，用于
 // 「混合附件逐项注记」的回归（gif 内联、pdf 走路径注记）。
@@ -20,6 +21,8 @@ vi.mock('../imageCap', () => ({
 }));
 
 import { PiAdapter, type PiAdapterOptions } from './PiAdapter';
+import { clearPiCatalog, getPiCatalog, piEffortsForModel, rememberPiCatalog, setPiCatalogAuthority } from './piCatalog';
+import { resolveModelContextWindow } from '../modelContextWindow';
 import { FakePiChannel, PI_TEST_MODELS } from './fixtures/fakeChannel';
 
 interface Harness {
@@ -508,6 +511,18 @@ describe('PiAdapter · fork / 压缩 / 命令', () => {
     expect(current).toBe(sourcePath);
   });
 
+  it('★ 活会话写目录缓存必须带 CLI 身份键（A 的目录不得被 B 读到）', async () => {
+    clearPiCatalog();
+    const h = makeAdapter({
+      cliPath: '/opt/pi-x',
+      resolveSpawn: (args) => ({ command: 'pi', args, entry: '/opt/pi-x' }),
+    });
+    await h.adapter.start();
+    expect(getPiCatalog('/opt/pi-x')?.models.length).toBe(PI_TEST_MODELS.length);
+    expect(getPiCatalog('/opt/pi-y')).toBeUndefined();
+    clearPiCatalog();
+  });
+
   it('compact：以 background/compact 回合收尾并计入压缩调用用量', async () => {
     const h = makeAdapter();
     await h.adapter.start();
@@ -518,6 +533,91 @@ describe('PiAdapter · fork / 压缩 / 命令', () => {
     expect(ended[0]?.stopReason).toBe('background');
     expect(ended[0]?.backgroundKind).toBe('compact');
     expect(ended[0]?.usage?.inputTokens).toBe(30_000);
+  });
+
+  it('★ compact：contextUsed 取 estimatedTokensAfter，不把 summarization 的 usage.totalTokens 当上下文占用', async () => {
+    // 真实 Pi 1.4 探针：estimatedTokensAfter 与 usage.totalTokens 是两个量。
+    // 旧实现拿后者当 contextUsed（912/1824 这类错水位），压缩后 get_session_stats
+    // 的 contextUsage.tokens 又是 null，refresh 不能自愈 —— 这里钉死回执字段。
+    const channel = new FakePiChannel((cmd) => {
+      if (cmd.type === 'compact') {
+        return {
+          success: true,
+          data: {
+            tokensBefore: 150_000,
+            estimatedTokensAfter: 1_492,
+            usage: { input: 900, output: 12, totalTokens: 912, cost: { total: 0.01 } },
+          },
+        };
+      }
+      if (cmd.type === 'get_session_stats') {
+        return { success: true, data: { contextUsage: { tokens: null, contextWindow: 200_000 }, cost: 0.02 } };
+      }
+      return undefined;
+    });
+    const h = makeAdapter({}, channel);
+    await h.adapter.start();
+    h.events.length = 0;
+    await h.adapter.compact();
+    const usage = of(h.events, 'usage.update');
+    expect(usage.at(-1)?.used).toBe(1_492);
+    expect(usage.at(-1)?.used).not.toBe(912);
+    // 压缩调用自身用量仍入账（只进 turn usage，不混入上下文水位）。
+    const ended = of(h.events, 'turn.ended');
+    expect(ended[0]?.usage?.inputTokens).toBe(900);
+  });
+
+  it('★ compact：回执缺 estimatedTokensAfter 的旧版不得伪造水位（保留可靠读数）', async () => {
+    let statsReads = 0;
+    const channel = new FakePiChannel((cmd) => {
+      if (cmd.type === 'compact') {
+        return { success: true, data: { usage: { input: 900, output: 12, totalTokens: 912 } } };
+      }
+      if (cmd.type === 'get_session_stats') {
+        statsReads += 1;
+        return {
+          success: true,
+          data: { contextUsage: { tokens: statsReads === 1 ? 5_000 : null, contextWindow: 200_000 } },
+        };
+      }
+      return undefined;
+    });
+    const h = makeAdapter({}, channel);
+    await h.adapter.start();
+    h.events.length = 0;
+    await h.adapter.compact();
+    const usage = of(h.events, 'usage.update');
+    expect(usage.at(-1)?.used).toBe(5_000);
+    expect(usage.at(-1)?.used).not.toBe(912);
+  });
+
+  it('★ compact：小会话官方精确错误 → 中性 noop（不落红错卡、不冒认成功）', async () => {
+    const channel = new FakePiChannel((cmd) =>
+      cmd.type === 'compact' ? { success: false, error: PI_COMPACT_TOO_SMALL_OFFICIAL } : undefined,
+    );
+    const h = makeAdapter({}, channel);
+    await h.adapter.start();
+    h.events.length = 0;
+    await expect(h.adapter.compact()).rejects.toThrow(COMPACT_TOO_SMALL_ZH);
+    expect(of(h.events, 'error')).toHaveLength(0);
+    const ended = of(h.events, 'turn.ended');
+    expect(ended).toHaveLength(1);
+    expect(ended[0]?.stopReason).toBe('background');
+    expect(ended[0]?.backgroundKind).toBe('compact');
+  });
+
+  it('★ compact：只认官方精确错误，带后缀的其它失败仍是显性错误', async () => {
+    const channel = new FakePiChannel((cmd) =>
+      cmd.type === 'compact'
+        ? { success: false, error: `${PI_COMPACT_TOO_SMALL_OFFICIAL} (extra context)` }
+        : undefined,
+    );
+    const h = makeAdapter({}, channel);
+    await h.adapter.start();
+    h.events.length = 0;
+    await expect(h.adapter.compact()).rejects.toThrow('extra context');
+    const errors = of(h.events, 'error');
+    expect(errors.some((e) => e.code === 'pi-compact-failed')).toBe(true);
   });
 
   it('command：引擎目录里的 /name args 经 prompt 由引擎展开', async () => {
@@ -1140,5 +1240,65 @@ describe('PiAdapter · R3 P2 补充', () => {
     h.events.length = 0;
     h.channel.emit({ type: 'turn_end', message: { role: 'assistant', content: [] }, toolResults: [{ toolCallId: 'late-1', toolName: 'bash', isError: false, content: [] }] });
     expect(of(h.events, 'tool.upsert')).toEqual([]);
+  });
+});
+
+describe('PiAdapter · 目录权威交接', () => {
+  const modelA = {
+    id: 'shared',
+    provider: 'anthropic',
+    name: 'Faux A',
+    reasoning: true,
+    contextWindow: 100_000,
+    thinkingLevelMap: { high: 'high' },
+  };
+  const modelB = {
+    id: 'shared',
+    provider: 'anthropic',
+    name: 'Faux B',
+    reasoning: true,
+    contextWindow: 300_000,
+    thinkingLevelMap: { high: 'high', max: 'max' },
+  };
+  const withModels =
+    (model: typeof modelA) =>
+    (cmd: { type: string }): { success: boolean; data?: unknown } | undefined =>
+      cmd.type === 'get_available_models' ? { success: true, data: { models: [model] } } : undefined;
+
+  it('★ 未跑探针：后启动的当前 CLI 接管无 identity 投影（窗口/档位读 B）', async () => {
+    clearPiCatalog();
+    const a = makeAdapter(
+      { cliPath: '/opt/pi-a', resolveSpawn: (args) => ({ command: 'pi', args, entry: '/opt/pi-a' }) },
+      new FakePiChannel(withModels(modelA)),
+    );
+    await a.adapter.start();
+    expect(getPiCatalog()?.cliIdentity).toBe('/opt/pi-a');
+
+    const b = makeAdapter(
+      { cliPath: '/opt/pi-b', resolveSpawn: (args) => ({ command: 'pi', args, entry: '/opt/pi-b' }) },
+      new FakePiChannel(withModels(modelB)),
+    );
+    await b.adapter.start();
+    // 同步交接（不是等迟到 refreshModels）：无 identity 的权威路径 = 后启动的 B。
+    expect(getPiCatalog()?.cliIdentity).toBe('/opt/pi-b');
+    expect(piEffortsForModel('anthropic/shared')?.defaultEffort).toBe('max');
+    expect(await resolveModelContextWindow('pi', 'anthropic/shared', {})).toBe(300_000);
+    // 身份缓存共存：A 仍按 A 读取。
+    expect(getPiCatalog('/opt/pi-a')?.models[0]?.contextWindow).toBe(100_000);
+    clearPiCatalog();
+  });
+
+  it('★ 探针已设权威后，旧 CLI 适配器启动不得把无 identity 投影拉回', async () => {
+    clearPiCatalog();
+    setPiCatalogAuthority('/opt/pi-b', 'probe');
+    rememberPiCatalog([modelB], '/opt/pi-b');
+    const a = makeAdapter(
+      { cliPath: '/opt/pi-a', resolveSpawn: (args) => ({ command: 'pi', args, entry: '/opt/pi-a' }) },
+      new FakePiChannel(withModels(modelA)),
+    );
+    await a.adapter.start();
+    expect(getPiCatalog()?.cliIdentity).toBe('/opt/pi-b');
+    expect(getPiCatalog()?.models[0]?.contextWindow).toBe(300_000);
+    clearPiCatalog();
   });
 });

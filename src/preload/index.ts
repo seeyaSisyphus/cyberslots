@@ -203,6 +203,7 @@ const api: CyberSlotsApi = {
   opencodeCatalogGet: (force) => ipcRenderer.invoke(IPC.opencodeCatalogGet, force),
   ompCatalogGet: (force) => ipcRenderer.invoke(IPC.ompCatalogGet, force),
   dshCatalogGet: (force) => ipcRenderer.invoke(IPC.dshCatalogGet, force),
+  piCatalogGet: (force) => ipcRenderer.invoke(IPC.piCatalogGet, force),
   onDshCatalogUpdated: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, catalog: DshCatalog): void => listener(catalog);
     ipcRenderer.on(IPC.dshCatalogUpdated, wrapped);

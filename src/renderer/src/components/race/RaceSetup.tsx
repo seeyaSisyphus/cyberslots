@@ -35,6 +35,7 @@ import {
 } from '@shared/raceSeed';
 import { adoptStrategyLabel, raceRoleKey, useT } from '../../i18n';
 import { useChatStore, type DraftAttachment } from '../../store/chatStore';
+import { needsPiCatalog } from '../../store/piCatalogLoader';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
 import { Tip } from '../Tip';
@@ -87,6 +88,15 @@ export default function RaceSetup(): JSX.Element | null {
   const [prompt, setPrompt] = useState('');
   const [roles, setRoles] = useState<Record<RaceRole, RoleDraft>>(DEFAULT_ROLES);
   const [includeC, setIncludeC] = useState(false);
+  const piModels = useChatStore((s) => s.piModels);
+  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
+  // Pi 角色被选中且目录未就绪 → 懒拉一次（无活会话时主进程一次性只读探针）。
+  // 不在面板打开时就 spawn：只有真正把某个角色切到 Pi 才需要这份目录。
+  useEffect(() => {
+    if (!open || piModels.length > 0) return;
+    if (!Object.values(roles).some((r) => needsPiCatalog(r.engine))) return;
+    void loadPiCatalog();
+  }, [open, roles, piModels.length, loadPiCatalog]);
   const [withContext, setWithContext] = useState(true);
   // 摘录条目（宿主对话里的用户提问）：勾选/编辑后发令时序列化注入。
   const [seedItems, setSeedItems] = useState<RaceSeedItem[]>([]);
@@ -188,7 +198,7 @@ export default function RaceSetup(): JSX.Element | null {
       return next;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, snap, ocCatalog, dshCatalog]);
+  }, [open, snap, ocCatalog, dshCatalog, piModels]);
 
   // 任务书变化 → 重算条目分类与默认勾选态（用户手动碰过的条目保持不动，
   // 否则「与任务重复」的标记会停在上一次任务书的旧状态）。

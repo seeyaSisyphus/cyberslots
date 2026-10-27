@@ -200,7 +200,7 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
-  const refreshEngineConfigs = useChatStore((s) => s.refreshEngineConfigs);
+  const refreshEngineConfigsTracked = useChatStore((s) => s.refreshEngineConfigsTracked);
   const hiddenList = useChatStore((s) => s.settings?.opencodeHiddenModels);
   const ompHiddenList = useChatStore((s) => s.settings?.ompHiddenModels);
   const agyHiddenList = useChatStore((s) => s.settings?.antigravityHiddenModels);
@@ -208,11 +208,13 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
 
   useEffect(() => {
     if (!active) return;
-    void refreshEngineConfigs().then(setSnap);
+    void refreshEngineConfigsTracked().then((next) => {
+      if (!next.stale) setSnap(next.snap);
+    });
     void loadOpencodeCatalog();
     void loadOmpCatalog();
     void loadDshCatalog();
-  }, [active, loadOpencodeCatalog, loadOmpCatalog, loadDshCatalog, refreshEngineConfigs]);
+  }, [active, loadOpencodeCatalog, loadOmpCatalog, loadDshCatalog, refreshEngineConfigsTracked]);
 
   // 遵守设置页的隐藏黑名单 — 赛马配置里也不展示被隐藏的 opencode/omp/antigravity 模型。
   const hidden = new Set(hiddenList ?? []);

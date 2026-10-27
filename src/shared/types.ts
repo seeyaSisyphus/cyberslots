@@ -3071,8 +3071,7 @@ export interface DshConfigSnapshot {
   error?: string;
 }
 
-/** Pi 模型目录条目（主进程 `getPiCatalog()` 的只读投影）。
- *  仅用于**展示/窗口/档位值域**：真源仍是活会话的 `get_available_models`。 */
+/** Pi 模型目录条目（`getPiCatalog()` 只读投影；真源是活会话 `get_available_models`）。 */
 export interface PiConfigModelView {
   /** `provider/modelId`（本端模型标识）。 */
   slug: string;
@@ -3087,15 +3086,15 @@ export interface PiConfigModelView {
   defaultEffort?: string;
 }
 
-/** Pi CLI（`@earendil-works/pi-coding-agent`）只读快照。
- *  模型目录/凭据由 Pi 自身管理（`~/.pi/agent`），本程序只读版本与可执行路径；
- *  `models` = 本进程内**已拉过目录的活会话**写入的缓存（无会话时为空，不编造）。 */
+/** Pi CLI 只读快照（目录/凭据由 Pi 管理；`models` 为进程内缓存，无会话时为空）。 */
 export interface PiConfigSnapshot {
   installed: boolean;
   version?: string;
   cliPath?: string;
   error?: string;
   models?: PiConfigModelView[];
+  /** 目录缓存 revision（每次写入递增；配置快照据此对账，防旧快照清空新目录）。 */
+  modelsRevision?: number;
 }
 
 /** omp (oh-my-pi) `omp models --json` 归一化后的单个模型条目。

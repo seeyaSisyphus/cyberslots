@@ -16,7 +16,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionMeta } from '@shared/types';
 
@@ -362,6 +362,76 @@ describe('ModelPicker 多 Provider 分组与卡片排版规范', () => {
     const checkIcons = document.querySelectorAll('svg.lucide-check');
     expect(checkIcons.length).toBe(1);
 
+    root.unmount();
+    container.remove();
+  });
+});
+
+describe('ModelPicker Pi 无活会话冷目录（真实消费端）', () => {
+  const PI_MODELS = [
+    {
+      slug: 'anthropic/faux-chat',
+      provider: 'anthropic',
+      modelID: 'faux-chat',
+      displayName: 'Faux Chat',
+      efforts: ['off', 'low', 'high', 'max'],
+      defaultEffort: 'max',
+    },
+    {
+      slug: 'anthropic/faux-reason',
+      provider: 'anthropic',
+      modelID: 'faux-reason',
+      displayName: 'Faux Reason',
+      efforts: ['off', 'high'],
+      defaultEffort: 'high',
+    },
+  ];
+
+  beforeEach(() => {
+    // Pi 探针的 effect 会调用该桥；返回空目录，目录由测试直接预置。
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      piCatalogGet: vi.fn().mockResolvedValue({ models: [] }),
+    };
+    useChatStore.setState({
+      sessions: [{ ...meta(), engine: 'pi', modelId: '' }],
+      ui: { [SID]: emptyUi() },
+      settings: { language: 'zh' } as never,
+      codexCatalog: [],
+      kimiModels: [],
+      claudeModelLabels: {},
+      ompCatalog: null,
+      opencodeCatalog: null,
+      piModels: PI_MODELS as never,
+      efforts: {},
+    });
+  });
+
+  afterEach(() => {
+    useChatStore.setState({ sessions: [], ui: {}, piModels: [], efforts: {}, activeSessionId: null });
+  });
+
+  it('★ 无活会话 + piModels 两项 + modelId 空 → 渲染目录而不是 null', async () => {
+    const { container, root } = mountPicker();
+    await act(async () => {
+      root.render(<ModelPicker sessionId={SID} />);
+    });
+    // 回归点：rawAvailable 必须并入 piModels；否则此处在空 current/available 时返回 null。
+    expect(container.textContent).toContain('Faux Chat');
+    expect(container.textContent).not.toBe('');
+    root.unmount();
+    container.remove();
+  });
+
+  it('★ piModels 为空时 current 才作有效 fallback（有目录时以目录为准）', async () => {
+    useChatStore.setState({
+      sessions: [{ ...meta(), engine: 'pi', modelId: 'anthropic/faux-chat' }],
+      piModels: [],
+    });
+    const { container, root } = mountPicker();
+    await act(async () => {
+      root.render(<ModelPicker sessionId={SID} />);
+    });
+    expect(container.textContent).toContain('faux-chat');
     root.unmount();
     container.remove();
   });
