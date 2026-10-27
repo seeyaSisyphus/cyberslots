@@ -65,4 +65,10 @@
   - **桌面选择器（`Composer.tsx` / `race/modelCatalogs.ts`）** —— 模型列表、Ctrl+M 循环与赛马下拉按 omp-rpc 自己那一栏过滤；`modelCatalogs.defaultModel` 修正旧口径（原对 omp-rpc 取 `ompVisible[0]`，即隐式套用 omp 黑名单），改为拆两支各取自己可见集首项。
   - **验证** —— `SettingsView.ompRpcVisibility.test.tsx`（标题 / hint / 载荷只含新键 / omp 回归）、`Composer.hiddenModels.test.tsx`（过滤 / 当前模型保留 / 交叉不串 / Ctrl+M）、`modelCatalogs.hiddenModels.test.tsx`（modelOptions + defaultModel 专钉旧不一致）、`remoteService.filterHiddenModels.test.ts`、`remote.hiddenModels.test.ts`、`rpcHandler.settingsPatch.test.ts` / `engineCatalog*.test.ts` / `settingsProjection.test.ts` 全绿；`npm run typecheck` 三配置 + 全部门禁通过。**待用户实测**：设置 → 引擎 → Oh My Pi RPC 隐藏一行（omp 页不受影响，反向再验）→ 新会话选择器 / Ctrl+M / 赛马下拉同步过滤；重启持久。
 
+- **设置页左侧分类导航宽度与对话侧栏同源绑定（2026-10-27，功能设计遗漏与视觉交互收口）**：用户反馈「左侧对话和设置左侧菜单宽度不一样，进入设置/离开，还要宽度变化，不好」。主界面对话侧栏宽度由 `useSidebarLayoutStore.sidebarWidth` 统一驱动（默认 256px，支持 224~420px 动态拖拽），而全屏设置浮层 `SettingsView` 的左侧 `<aside>` 过去硬编码为 `w-56`（224px），导致进入和退出设置浮层时左侧导航列宽和右侧圆角内容卡边界发生 32px 剧烈跳动。收口措施：
+  - **① 导航宽度同源绑定（`src/renderer/src/components/SettingsView.tsx`）** —— 移除 `<aside>` 上的硬编码 `w-56`，直接响应式绑定 `style={{ width: sidebarWidth }}`，与主界面侧栏宽度保持 100% 同源；
+  - **② 导航胶囊尺寸实时跟随** —— `navPill` 滑动胶囊测量依赖项引入 `sidebarWidth`，确保侧栏宽度变化或拖拽时高亮指示条位置与尺寸自适应贴合；
+  - **③ 架构门禁治理** —— 清理 `SettingsView.tsx` 内部一处未引用 dead code 函数 `Field`，使单文件字节数从 272425 压缩至 272317（`arch-budget-guard` 门禁零新增净减）；
+  - **④ 自动化回归测试（`src/renderer/src/components/SettingsView.keepAlive.test.tsx`）** —— 增加对 `<aside>` 样式的单元测试，断言其随 `useSidebarLayoutStore.sidebarWidth` 从 256px 到 320px 动态响应更新。
+
 > [← 返回总览](../index.md)

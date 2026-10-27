@@ -251,12 +251,14 @@ describe('顶栏状态显性化（契约 314 高度与节奏不动）', () => {
     expect([...container.querySelectorAll('button')].some((b) => b.textContent?.includes('已筛选'))).toBe(false);
   });
 
-  it('总控台视图（无会话 / 无赛马）时顶栏总控台按钮点亮激活态', async () => {
+  it('总控台视图处于打开态时，总控台入口图标保持中性、不高亮', async () => {
     useChatStore.setState({ dashboardOpen: true, activeSessionId: null });
     await mount();
-    const dashboardBtn = container.querySelector('button[aria-pressed="true"]');
-    expect(dashboardBtn, '总控台按钮应处于激活态').toBeTruthy();
-    expect(dashboardBtn!.className).toContain('bg-bg-active');
+    const dashboardBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.querySelector('svg.lucide-layout-dashboard'),
+    );
+    expect(dashboardBtn, '应存在总控台按钮').toBeTruthy();
+    expect(dashboardBtn!.className).not.toContain('bg-bg-active');
   });
 });
 

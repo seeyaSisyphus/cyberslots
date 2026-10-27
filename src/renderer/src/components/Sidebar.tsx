@@ -23,12 +23,13 @@ import { liveProjectKeys } from '../workspaceContext';
 import WorkspaceDialog from './WorkspaceDialog';
 import { FolderBrowserModal } from './FolderBrowserModal';
 import { UsageQuickButton } from './UsageQuota';
+import { BrandMark } from './brand';
 import { useEdgeFade } from '../hooks/useEdgeFade';
 import { useBackgroundRunningIds } from '../hooks/useBackgroundRunningIds';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { Tip } from './Tip';
 import { EdgeFade } from './FadeScroll';
-import { ArrangedRows, SidebarLeadSlot, SidebarRaceIndexContext } from './sidebar/SessionRow';
+import { ArrangedRows, SidebarRaceIndexContext } from './sidebar/SessionRow';
 import { GroupHeader, EmptyHint, ProjectGroup, WorkspaceGroup } from './sidebar/SidebarGroups';
 import { FilterMenu, GearMenu, type EnginePickOpts } from './sidebar/SidebarMenus';
 import {
@@ -115,10 +116,6 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   // 置顶对话组 — 无置顶会话时整组不渲染（codex 同款：没 pin 就不占位）。
   const pinCollapsed = useSidebarLayoutStore((s) => s.pinnedCollapsed);
   const setPinCollapsed = useSidebarLayoutStore((s) => s.setPinnedCollapsed);
-  // 总控台激活态：看板视图打开且没有会话 / 赛马占据主内容区。
-  const dashboardOpen = useChatStore((s) => s.dashboardOpen);
-  const activeRaceId = useRaceStore((s) => s.activeRaceId);
-  const dashboardActive = dashboardOpen && !activeSessionId && !activeRaceId;
   // 临时筛选（状态 / 仅未读 / 仅待合流）显性化：Sessions 行出「已筛选 ×」胶囊。
   // 清除只复位这三项，「隐藏无对话分组」属长期视图偏好，不误清。
   const tempFilterActive = filter.status !== 'all' || filter.unreadOnly || filter.pendingMergeOnly;
@@ -205,15 +202,11 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
             </button>
           </Tip>
           {/* 总控制台入口 — p-1 小钮，图标 18px 与总控台头部同尺寸；图标右缘与 SESSIONS 行过滤按钮纵向对齐（同 pr-2）。
-              -ml-[4px] 收窄与新会话按钮的间距，使新会话右缘对齐 SESSIONS 行搜索按钮右缘（8+22+4=34）。
-              处于总控台视图时点亮激活态（bg-bg-active）反馈当前位置。 */}
+              -ml-[4px] 收窄与新会话按钮的间距，使新会话右缘对齐 SESSIONS 行搜索按钮右缘（8+22+4=34）。 */}
           <Tip content={`${t('mcTitle')} (Ctrl+D)`}>
             <button
               onClick={() => useChatStore.getState().openDashboard()}
-              aria-pressed={dashboardActive}
-              className={`relative flex shrink-0 items-center justify-center rounded-md p-1 transition ${
-                dashboardActive ? 'bg-bg-active text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
-              }`}
+              className="relative flex shrink-0 items-center justify-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
             >
               <LayoutDashboard size={18} />
               {inboxCount > 0 && (
@@ -328,38 +321,38 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
           <EdgeFade from="canvas" start={listFade.start} end={listFade.end} />
         </div>
 
-        {/* 左下角功能入口区 — 靠留白分隔，不用分隔线。删除重复品牌行后，
-            自动任务行右侧并列承载「用量 + 设置」双入口；两行均走 SidebarLeadSlot
-            对齐 23.5px 图标轴 / 39px 文字轴（契约 291），归档入口常驻（契约 163）。 */}
-        <div className="px-2 pb-2 pt-1.5">
-          <div className="flex items-center gap-1">
-            <button
-              onClick={() => useChatStore.setState({ cronOpen: true })}
-              className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-            >
-              <SidebarLeadSlot>
-                <CalendarClock size={15} />
-              </SidebarLeadSlot>
-              <span className="min-w-0 truncate">{t('scheduled')}</span>
-            </button>
-            <div className="flex shrink-0 items-center gap-0.5 pr-0.5">
-              {/* 用量入口在设置齿轮左侧 — 悬浮弹今日用量小窗，点击开大窗 */}
-              <UsageQuickButton />
-              <GearMenu />
-            </div>
-          </div>
+        {/* 左下角功能入口区 — 靠留白分隔，不用分隔线 */}
+        <div className="px-2 pb-2 pt-2">
+          <button
+            onClick={() => useChatStore.setState({ cronOpen: true })}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          >
+            <CalendarClock size={15} />
+            {t('scheduled')}
+          </button>
           <button
             onClick={() => useChatStore.setState({ archivedOpen: true })}
-            className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
           >
-            <SidebarLeadSlot>
-              <Archive size={15} />
-            </SidebarLeadSlot>
+            <Archive size={15} />
             <span className="min-w-0 flex-1 truncate text-left">{t('archivedEntry')}</span>
             {archivedCount > 0 && (
               <span className="shrink-0 rounded-md bg-bg-active px-1.5 text-[10.5px] tabular-nums text-ink-faint">{archivedCount}</span>
             )}
           </button>
+          <div className="mt-1 flex items-center justify-between px-2 pt-1">
+            <span className="flex items-center gap-2 text-[11px] text-ink-faint">
+              {/* ≥20px 完整形态 + accent 金色 —— 否则退化成认不出的灰色小方框。
+                  -ml 光学校正：24px 下墨迹偏右 4.8px，左移 4px 与上方 lucide 图标墨迹同线 */}
+              <BrandMark size={24} className="-ml-1 text-accent" />
+              {t('appName')}
+            </span>
+            <div className="flex items-center gap-0.5">
+              {/* 用量入口在设置齿轮左侧 — 悬浮弹今日用量小窗，点击开大窗 */}
+              <UsageQuickButton />
+              <GearMenu />
+            </div>
+          </div>
         </div>
 
         <WorkspaceDialog

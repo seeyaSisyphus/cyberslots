@@ -18,6 +18,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useChatStore } from '../store/chatStore';
+import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import SettingsView from './SettingsView';
 
 let container: HTMLDivElement;
@@ -230,5 +231,20 @@ describe('设置页 soft keep-alive：关闭再打开保留位置', () => {
     expect(container.querySelector('h1')?.textContent).toBe('Codex');
     // 一次性语义：消费后即清，重开不再被拽走。
     expect(useChatStore.getState().settingsFocusEngine).toBeNull();
+  });
+
+  it('左侧分类导航宽度与侧栏宽度（sidebarWidth）同源对齐', () => {
+    useSidebarLayoutStore.setState({ sidebarWidth: 256 });
+    act(() => root.render(<SettingsView />));
+    setOpen(true);
+
+    const aside = container.querySelector('aside');
+    expect(aside).toBeTruthy();
+    expect(aside!.style.width).toBe('256px');
+
+    act(() => {
+      useSidebarLayoutStore.setState({ sidebarWidth: 320 });
+    });
+    expect(aside!.style.width).toBe('320px');
   });
 });

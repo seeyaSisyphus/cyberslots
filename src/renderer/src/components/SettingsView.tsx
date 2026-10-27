@@ -21,6 +21,7 @@ import { isRaceActive, RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode
 import { announceSystem, drainRaceRescue, useChatStore } from '../store/chatStore';
 import { useAirspaceLayer } from '../store/airspaceStore';
 import { useRaceStore } from '../store/raceStore';
+import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { adoptStrategyLabel, agyWindowLabel, engineHintKey, raceRoleKey, translate, useLang, useT, type MsgKey } from '../i18n';
 import { ENGINE_LABELS, EngineIcon, useEngineOrder } from './EngineIcon';
 import { RaceHorse } from './RaceHorse';
@@ -205,6 +206,7 @@ export default function SettingsView(): JSX.Element | null {
   const availability = useChatStore((s) => s.engineAvailability);
   const compatByEngine = useChatStore((s) => s.compatAudit?.engines);
   const engineOrder = useEngineOrder();
+  const sidebarWidth = useSidebarLayoutStore((s) => s.sidebarWidth);
   const [category, setCategory] = useState<Category>('general');
   // 导航选中项滑动高亮 — 与新建会话选引擎同款：测量选中按钮位置，
   // 用绝对定位的胶囊平移过渡代替逐按钮背景瞬移。
@@ -271,7 +273,7 @@ export default function SettingsView(): JSX.Element | null {
         ? prev
         : next;
     });
-  }, [open, category, engineOrder, settingsQuery]);
+  }, [open, category, engineOrder, settingsQuery, sidebarWidth]);
 
   // 滚动回贴（一）：按分类记忆把 scrollTop 写回去，必须与 DOM 重挂同拍完成
   // （layout effect），否则会先闪一帧顶部再跳。deps 刻意**不含 settingsQuery** ——
@@ -470,8 +472,8 @@ export default function SettingsView(): JSX.Element | null {
 
   return (
     <div className={`absolute inset-0 z-30 flex bg-bg-canvas ${stage === 'leaving' ? 'overlay-slide-out' : 'overlay-slide-in'}`}>
-      {/* 分类导航 — 与画布同色融合；固定“返回”和搜索，下面的设置项菜单滚动 */}
-      <aside className="relative flex w-56 shrink-0 flex-col overflow-hidden">
+      {/* 分类导航 — 宽度与侧栏一致（消除进出横向跳动） */}
+      <aside style={{ width: sidebarWidth }} className="relative flex shrink-0 flex-col overflow-hidden">
         <div className="flex shrink-0 flex-col px-3 pt-2.5">
           <button onClick={close} className="mb-3 flex items-center gap-2 rounded-lg px-1 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
             <ArrowLeft size={15} /> {t('back')}
@@ -5339,16 +5341,6 @@ export function Section({ title, children }: { title: string; children: React.Re
     </section>
   );
 }
-
-function Field({ label, children }: { label: string; children: React.ReactNode }): JSX.Element {
-  return (
-    <div className="mb-2.5">
-      <div className="mb-1 text-[11px] text-ink-faint">{label}</div>
-      {children}
-    </div>
-  );
-}
-
 export function Segmented({
   value,
   options,
