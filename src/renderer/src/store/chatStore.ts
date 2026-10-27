@@ -1768,7 +1768,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     return refreshEngineConfigsTrackedAction({
       force,
       getSnap: () => window.cyberslots.engineConfigsGet(!!force),
-      apply: (snap) => {
+      apply: (snap, piModelsPatch) => {
         set({
           codexCatalog: snap.codex.catalogModels ?? [],
           codexDefaultEffort: snap.codex.reasoningEffort,
@@ -1778,8 +1778,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
           codexAgentsEnabled: snap.codex.agentsEnabled,
           kimiModels: (snap.kimi.providers ?? []).flatMap((p) => p.models),
           claudeModelLabels: snap.claude.modelLabels ?? null,
-          // Pi 目录由活会话/懒探针写入；snap.pi 可能 undefined（防御性可选链）。
-          piModels: snap.pi?.models ?? [],
+          // Pi 目录由活会话/懒探针写入；空 Pi 段不得清空已成功目录。
+          ...piModelsPatch,
           // 可用性：opencode/omp/antigravity/claude 有真实 CLI 探测；kimi/codex 用配置存在性
           // 近似（装过并登录/初始化过才会有 config.toml）。
           engineAvailability: {

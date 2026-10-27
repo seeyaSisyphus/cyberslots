@@ -333,10 +333,12 @@ export function probePiVersionAsync(explicitPath?: string): Promise<string | und
 }
 
 /** 进程级目录缓存 → 快照投影（无活会话拉过目录时为空数组 —— 不编造）。
- *  `cliIdentity` 传入时只投影该 CLI 的目录；不传读当前缓存。
+ *  `cliIdentity` 是**必填语义**：不传/空串一律空目录（快照必须自证所属 CLI，
+ *  绝不回落 authority —— 否则旧 CLI 的模型会随新路径的错误一起回流）。
  *  导出供 `piCatalogGet` IPC 复用同一投影口径（不与 `readPiSnapshotAsync` 分叉）。 */
 export function piModelViews(cliIdentity?: string): PiConfigModelView[] {
-  return (getPiCatalog(cliIdentity)?.models ?? []).map((m) => ({
+  const catalog = cliIdentity ? getPiCatalog(cliIdentity) : undefined;
+  return (catalog?.models ?? []).map((m) => ({
     slug: m.slug,
     provider: m.provider,
     modelID: m.modelID,
@@ -352,24 +354,30 @@ export function piModelViews(cliIdentity?: string): PiConfigModelView[] {
 export function readPiSnapshot(explicitPath?: string): PiConfigSnapshot {
   const cliPath = findPiBinary(explicitPath);
   const version = probePiVersion(explicitPath);
-  const models = piModelViews(cliPath ?? explicitPath?.trim() ?? '');
+  const identity = cliPath ?? explicitPath?.trim() ?? '';
+  const catalog = getPiCatalog(identity);
+  const models = piModelViews(identity);
   return {
     installed: !!(cliPath || version),
     version,
     cliPath: cliPath ?? explicitPath?.trim() ?? undefined,
     ...(models.length ? { models } : {}),
+    ...(catalog ? { modelsRevision: catalog.revision } : {}),
   };
 }
 
 export async function readPiSnapshotAsync(explicitPath?: string): Promise<PiConfigSnapshot> {
   const cliPath = findPiBinary(explicitPath);
   const version = await probePiVersionAsync(explicitPath);
-  const models = piModelViews(cliPath ?? explicitPath?.trim() ?? '');
+  const identity = cliPath ?? explicitPath?.trim() ?? '';
+  const catalog = getPiCatalog(identity);
+  const models = piModelViews(identity);
   return {
     installed: !!(cliPath || version),
     version,
     cliPath: cliPath ?? explicitPath?.trim() ?? undefined,
     ...(models.length ? { models } : {}),
+    ...(catalog ? { modelsRevision: catalog.revision } : {}),
   };
 }
 

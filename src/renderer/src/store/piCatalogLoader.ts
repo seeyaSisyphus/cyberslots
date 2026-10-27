@@ -14,6 +14,7 @@ import type { PiCatalogSnapshot } from '@shared/ipc';
 import type { EngineId, PiConfigModelView } from '@shared/types';
 
 import { rlog } from '../log/logger';
+import { setPiCatalogRevision } from './piCatalogRevision';
 
 /** 需要一次性只读目录探针的引擎（当前只有 Pi）。**单一真源**：所有消费点
  *  一律调 `needsPiCatalog`，不得再复制一份引擎表（契约 202/450）。 */
@@ -52,7 +53,13 @@ export async function loadPiCatalogAction({
     try {
       const snap = await window.cyberslots.piCatalogGet(!!force);
       // 代际防旧响应回写：A pending → blur B（force）后，A 的迟到结果不得覆盖 B。
-      if (seq === requestSeq && snap.models.length > 0) set({ piModels: snap.models });
+      // 身份门：无 `cliIdentity` 的结果不得把旧 authority 的模型当成新路径目录回写；
+      // 同 CLI 的旧可靠目录（带 error）仍接受，避免一次失败把已展示目录清空。
+      const accept = snap.models.length > 0 && Boolean(snap.cliIdentity);
+      if (seq === requestSeq && accept) {
+        set({ piModels: snap.models });
+        setPiCatalogRevision(snap.revision ?? 0);
+      }
       return snap;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

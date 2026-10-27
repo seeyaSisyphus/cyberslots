@@ -19,6 +19,7 @@ import { FileLock2, RefreshCw } from 'lucide-react';
 import type { EngineConfigsSnapshot, EngineId, PiConfigSnapshot } from '@shared/types';
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
+import { resetPiCatalogRevision } from '../store/piCatalogRevision';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 
@@ -68,9 +69,10 @@ export function PiConfigCard({
     if (next === cliPath) return;
     void saveSettings({ piCliPath: next })
       .then(async () => {
-        // 路径变了：旧目录不再代表新入口 —— 先清展示态，再重拉快照/目录。
+        // 路径变了：旧目录不再代表新入口 —— 先清展示态（连同 revision），再重拉快照/目录。
         // 主进程侧 warmPiCatalog 也会按路径键作废旧缓存（防旧模型冒充新路径）。
         useChatStore.setState({ piModels: [] });
+        resetPiCatalogRevision();
         // 配置快照与目录探针**并行**发起：新路径的 force 目录请求不得等旧配置快照。
         const configPromise = refreshEngineConfigsTracked(true);
         refreshCatalog(true);

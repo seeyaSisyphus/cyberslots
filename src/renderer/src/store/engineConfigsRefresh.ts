@@ -5,7 +5,29 @@
  * 与 store 字段应用解耦后，store 只保留 apply 回调，避免迟到 A 快照清掉已完成的 B。
  */
 
-import type { EngineConfigsSnapshot } from '@shared/types';
+import type { EngineConfigsSnapshot, PiConfigModelView } from '@shared/types';
+import { getPiCatalogRevision, setPiCatalogRevision } from './piCatalogRevision';
+
+/** 配置快照的 Pi 目录段 → store 补丁（revision 对账，防旧快照清空新目录）。
+ *
+ *  空目录**不参与**覆盖：空值的生命周期由独立目录加载（`piCatalogLoader`）
+ *  与 CLI 路径变更（设置页显式清空）拥有。非空目录只在「快照 revision 不旧于
+ *  当前已加载目录」时生效：
+ *   · 快照无 revision（旧主进程/旧缓存形态）→ 只在当前完全没有目录时接受；
+ *   · 快照 revision 落后 → 保留当前目录（最新请求也可能带探针前的旧内容）；
+ *   · 快照 revision 相同或更新 → 采用（同 revision 内容同源，不会倒退）。 */
+export function piModelsPatchFromSnapshot(snap: EngineConfigsSnapshot): { piModels?: PiConfigModelView[] } {
+  const models = snap.pi?.models ?? [];
+  if (models.length === 0) return {};
+  const currentRevision = getPiCatalogRevision();
+  const incoming = snap.pi?.modelsRevision;
+  if (incoming === undefined) {
+    return currentRevision > 0 ? {} : { piModels: models };
+  }
+  if (incoming < currentRevision) return {};
+  setPiCatalogRevision(incoming);
+  return { piModels: models };
+}
 
 export interface EngineConfigsRefreshResult {
   snap: EngineConfigsSnapshot;
@@ -16,8 +38,8 @@ export interface EngineConfigsRefreshResult {
 export interface EngineConfigsRefreshDeps {
   force?: boolean;
   getSnap: () => Promise<EngineConfigsSnapshot>;
-  /** 仅在当前代际时调用（旧响应不得覆盖新快照）。 */
-  apply: (snap: EngineConfigsSnapshot) => void;
+  /** 仅在当前代际时调用（旧响应不得覆盖新快照）；`piModelsPatch` 已按 revision 对账。 */
+  apply: (snap: EngineConfigsSnapshot, piModelsPatch: { piModels?: PiConfigModelView[] }) => void;
 }
 
 let inflight: Promise<EngineConfigsRefreshResult> | null = null;
@@ -34,7 +56,7 @@ export function refreshEngineConfigsTrackedAction({
   const promise = (async (): Promise<EngineConfigsRefreshResult> => {
     const snap = await getSnap();
     const stale = seq !== requestSeq;
-    if (!stale) apply(snap);
+    if (!stale) apply(snap, piModelsPatchFromSnapshot(snap));
     return { snap, stale };
   })();
   inflight = promise;

@@ -27,10 +27,19 @@ import { join } from 'node:path';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import { compareVersions } from '../npmGlobal';
+import type { PiCatalogSnapshot } from '@shared/ipc';
 import { getPiCatalog, rememberPiCatalog, setPiCatalogAuthority } from './piCatalog';
 import type { PiModel } from './piProtocol';
 import { PiProcessTransport, type PiChannel, type PiTransportOptions } from './PiTransport';
-import { NodeVersionProbeTimeout, PI_MIN_VERSION, piCliIdentity, piSpawnEnv, probePiVersionAsync, resolvePiCli } from './resolvePi';
+import {
+  NodeVersionProbeTimeout,
+  PI_MIN_VERSION,
+  piCliIdentity,
+  piModelViews,
+  piSpawnEnv,
+  probePiVersionAsync,
+  resolvePiCli,
+} from './resolvePi';
 
 /** 探针硬上界：控制面命令，正常 1–3s；超时即收尾，绝不悬挂设置页。 */
 export const PI_CATALOG_PROBE_TIMEOUT_MS = 15_000;
@@ -60,6 +69,23 @@ export interface PiCatalogProbeResult {
   skipped?: 'cached' | 'version' | 'cooldown' | 'timeout';
   /** 本次探针使用的 CLI 身份键（resolver 产出的实际入口）。 */
   cliIdentity?: string;
+}
+
+/** 探针结果 → `piCatalogGet` 快照投影（IPC 单一出口）。
+ *
+ *  身份未解析（无 `cliIdentity` / 空串）时**必须**返回空目录：无 identity 读取
+ *  会落到 authority 的旧模型，拿它冒充「本次请求路径」的结果会让旧 CLI 的目录
+ *  随新路径的错误一起回流。已解析同一 CLI 的旧可靠目录可以保留（带 error）。 */
+export function piCatalogSnapshotFromProbe(result: PiCatalogProbeResult): PiCatalogSnapshot {
+  const cliIdentity = result.cliIdentity?.trim();
+  if (!cliIdentity) return { models: [], ...(result.ok ? {} : { error: result.error }) };
+  const catalog = getPiCatalog(cliIdentity);
+  return {
+    models: piModelViews(cliIdentity),
+    cliIdentity,
+    ...(catalog ? { revision: catalog.revision } : {}),
+    ...(result.ok ? {} : { error: result.error }),
+  };
 }
 
 export interface PiCatalogProbeOptions {
@@ -198,6 +224,9 @@ async function probeOnce(
   let tempCwd: string | undefined;
   let channel: PiChannel | undefined;
   let cleanupTimedOut = false;
+  /** 实际入口：初始 identity 未解析（空串）时，以 resolver 产出的入口/命令为准
+   *  （与 PiAdapter 同一 fallback）；否则沿用请求侧身份键。 */
+  let effectiveIdentity = cliIdentity;
 
   const core = async (): Promise<PiCatalogProbeResult> => {
     let version: string | undefined;
@@ -225,6 +254,12 @@ async function probeOnce(
     const spawn = opts.resolveSpawn
       ? opts.resolveSpawn([...PI_CATALOG_PROBE_ARGS], explicitPath)
       : resolvePiCli([...PI_CATALOG_PROBE_ARGS], explicitPath, { timeoutMs: remaining() });
+    if (!effectiveIdentity) {
+      // 初始身份未解析但 spawn 已解析：实际入口就是本次 CLI 身份（不得把成功
+      // 目录钉在空身份下，也不得让旧 CLI 的迟到写入继续占着权威）。
+      effectiveIdentity = spawn.entry ?? spawn.command;
+      if (generation === probeGeneration) setPiCatalogAuthority(effectiveIdentity, 'probe');
+    }
     // 同步解析（PATH/npm 根扫描）不可中断，但解析完已过 deadline 就不再 spawn。
     if (remaining() <= 0) {
       const err = new PiCatalogProbeTimeout('request');
@@ -270,7 +305,7 @@ async function probeOnce(
       return { ok: false, models: 0, error: 'Pi returned no models (credentials may not be configured)' };
     }
     // 代数隔离：路径变更/新探针已启动时，旧探针的迟到结果不得覆盖新缓存。
-    if (generation === probeGeneration) rememberPiCatalog(valid, cliIdentity);
+    if (generation === probeGeneration) rememberPiCatalog(valid, effectiveIdentity);
     log.info('engine.pi', 'catalog probe ok', {
       models: valid.length,
       ms: Date.now() - startedAt,
@@ -327,5 +362,5 @@ async function probeOnce(
   if (cleanupTimedOut && result.ok) {
     result = { ...result, ok: false, skipped: 'timeout', error: 'Pi catalog probe cleanup timed out' };
   }
-  return { ...result, cliIdentity };
+  return { ...result, cliIdentity: effectiveIdentity };
 }

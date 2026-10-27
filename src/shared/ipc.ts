@@ -1654,6 +1654,10 @@ export interface ClaudeSkillProposalsProbeResult {
 export interface PiCatalogSnapshot {
   models: PiConfigModelView[];
   error?: string;
+  /** 本次结果所属 CLI（identity 解析失败时缺省 = 无身份，调用方不得回落到旧 authority）。 */
+  cliIdentity?: string;
+  /** 目录缓存 revision（与配置快照的 modelsRevision 对账）。 */
+  revision?: number;
 }
 
 export interface CyberSlotsApi {

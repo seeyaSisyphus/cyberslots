@@ -37,8 +37,7 @@ import type { RaceManager } from './race/RaceManager';
 import { registerWebBrowserIpc, type WebBrowserService } from './webbrowser/WebBrowserService';
 import { registerExternalCaptureIpc } from './webbrowser/externalCapture';
 import { readEngineConfigs } from './config/engineConfigs';
-import { warmPiCatalog } from './engine/pi/piCatalogProbe';
-import { piModelViews } from './engine/pi/resolvePi';
+import { warmPiCatalog, piCatalogSnapshotFromProbe } from './engine/pi/piCatalogProbe';
 import { probeClaudeSkillProposals } from './engine/claude/claudeSkillProposalProbe';
 import { computeAllEngineCliPlans, cancelEngineCliUpdate, engineCliUpdateQueued, engineCliUpdateRunning, flushQueuedEngineCliUpdate, runEngineCliUpdate, setEngineCliUpdateOutcomeListener, setEngineCliUpdateProgressListener } from './engine/engineCliUpdate';
 import { inspectDataDir, migrateDataDir, scheduleOldDataDirRemoval, setDataDir } from './config/dataDir';
@@ -734,7 +733,9 @@ export function registerIpc(
   handle(IPC.piCatalogGet, async (_e, force?: boolean) => {
     const s = settings.get();
     const result = await warmPiCatalog({ explicitPath: s.piCliPath, force: !!force });
-    return { models: piModelViews(result.cliIdentity), ...(result.ok ? {} : { error: result.error }) };
+    // 身份未解析时投影为空目录（不得回落到 authority 的旧模型）；已解析同一
+    // CLI 的旧可靠目录随 error 一起保留。
+    return piCatalogSnapshotFromProbe(result);
   });
   // antigravity 模型目录 — 主进程代理 `agy models`，进程级缓存。
   let agyCatalogCache: AntigravityCatalog | undefined;

@@ -37,7 +37,7 @@ import { buildToolCard, SettledTools } from '../toolCard';
 import { TurnUsageAccumulator, bucketsToBreakdown, diffBreakdown } from '../turnUsage';
 import { TurnWatchdog } from '../turnWatchdog';
 import { readInlineImageCapped } from '../imageCap';
-import { rememberPiCatalog } from './piCatalog';
+import { rememberPiCatalog, setPiCatalogAuthority } from './piCatalog';
 import {
   clampPiThinkingLevel,
   isPiExtensionUIRequest,
@@ -280,6 +280,9 @@ export class PiAdapter implements EngineAdapter {
     const spec = resolveSpawn(args, this.opts.cliPath);
     // 与探针/快照共用同一 CLI 身份键：优先 resolver 产出的实际入口。
     this.cliIdentity = spec.entry ?? (piCliIdentity(this.opts.cliPath) || this.opts.cliPath?.trim() || spec.command);
+    // 同步交接无 identity 读取的权威路径：本次启动就是「当前 CLI」，不必等
+    // refreshModels 迟到写入（探针已设的权威不被旧 CLI 的启动拉回）。
+    setPiCatalogAuthority(this.cliIdentity, 'adapter');
     const create = this.opts.createChannel ?? createPiProcessChannel;
     this.channel = create({
       command: spec.command,

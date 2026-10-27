@@ -13,10 +13,12 @@ import { createRoot } from 'react-dom/client';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { PiCatalogSnapshot } from '@shared/ipc';
 import type { EngineConfigsSnapshot, PiConfigSnapshot } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { resetEngineConfigsRequestStateForTest } from '../store/engineConfigsRefresh';
 import { resetPiCatalogLoaderForTest } from '../store/piCatalogLoader';
+import { resetPiCatalogRevision } from '../store/piCatalogRevision';
 import { zh } from '../i18n/domains/settings';
 import { PiConfigCard } from './SettingsPi';
 
@@ -37,6 +39,7 @@ beforeEach(() => {
     piModels: [],
     refreshEngineConfigsTracked: realRefreshTracked,
   });
+  resetPiCatalogRevision();
 });
 
 afterEach(() => {
@@ -66,6 +69,27 @@ function engineSnapshot(pi: PiConfigSnapshot): EngineConfigsSnapshot {
     dsh: { installed: true },
     pi,
   } as never;
+}
+
+/** 顶层测试壳：hooks 必须无条件执行（hooks-guard），每例的数据/回调经 props 注入。 */
+function ConfigHarness({
+  initialSnap,
+  onApplied,
+}: {
+  initialSnap: EngineConfigsSnapshot;
+  onApplied?: (snap: EngineConfigsSnapshot) => void;
+}): JSX.Element {
+  const refreshTracked = useChatStore((s) => s.refreshEngineConfigsTracked);
+  const [snap, setSnap] = useState<EngineConfigsSnapshot>(initialSnap);
+  useEffect(() => {
+    void refreshTracked(true).then((next) => {
+      if (!next.stale) {
+        setSnap(next.snap);
+        onApplied?.(next.snap);
+      }
+    });
+  }, [refreshTracked, onApplied]);
+  return <PiConfigCard snap={snap.pi} onSnap={setSnap} />;
 }
 
 const snapWithModels: PiConfigSnapshot = {
@@ -142,8 +166,8 @@ describe('PiConfigCard', () => {
   });
 
   it('★ A pending → blur B：force B 必须真的发出，A 迟到结果不得回写/覆盖 B 错误', async () => {
-    const first = deferred<{ models: Array<Record<string, unknown>>; error?: string }>();
-    const second = deferred<{ models: Array<Record<string, unknown>>; error?: string }>();
+    const first = deferred<PiCatalogSnapshot>();
+    const second = deferred<PiCatalogSnapshot>();
     const piCatalogGet = vi
       .fn()
       .mockReturnValueOnce(first.promise)
@@ -190,6 +214,8 @@ describe('PiConfigCard', () => {
             defaultEffort: 'off',
           },
         ],
+        cliIdentity: '/opt/pi-a',
+        revision: 1,
       });
       for (let i = 0; i < 4; i += 1) await Promise.resolve();
     });
@@ -208,8 +234,8 @@ describe('PiConfigCard', () => {
   it('★ A config/catalog pending → B blur → B 全成功 → A 迟到：不得清 B 目录/回写 A CLI', async () => {
     const configA = deferred<EngineConfigsSnapshot>();
     const configB = deferred<EngineConfigsSnapshot>();
-    const catalogA = deferred<{ models: Array<Record<string, unknown>>; error?: string }>();
-    const catalogB = deferred<{ models: Array<Record<string, unknown>>; error?: string }>();
+    const catalogA = deferred<PiCatalogSnapshot>();
+    const catalogB = deferred<PiCatalogSnapshot>();
     const engineConfigsGet = vi
       .fn()
       .mockReturnValueOnce(configA.promise)
@@ -238,22 +264,11 @@ describe('PiConfigCard', () => {
       efforts: ['off', 'max'],
       defaultEffort: 'max',
     };
-    const snapA = engineSnapshot({ installed: true, version: '1.4.0', cliPath: '/opt/pi-a', models: [modelA] });
-    const snapB = engineSnapshot({ installed: true, version: '1.5.0', cliPath: '/opt/pi-b', models: [modelB] });
-
-    function Harness(): JSX.Element {
-      const refreshTracked = useChatStore((s) => s.refreshEngineConfigsTracked);
-      const [snap, setSnap] = useState<EngineConfigsSnapshot>(snapA);
-      useEffect(() => {
-        void refreshTracked(true).then((next) => {
-          if (!next.stale) setSnap(next.snap);
-        });
-      }, [refreshTracked]);
-      return <PiConfigCard snap={snap.pi} onSnap={setSnap} />;
-    }
+    const snapA = engineSnapshot({ installed: true, version: '1.4.0', cliPath: '/opt/pi-a', models: [modelA], modelsRevision: 1 });
+    const snapB = engineSnapshot({ installed: true, version: '1.5.0', cliPath: '/opt/pi-b', models: [modelB], modelsRevision: 2 });
 
     await act(async () => {
-      root.render(<Harness />);
+      root.render(<ConfigHarness initialSnap={snapA} />);
       await Promise.resolve();
     });
     expect(engineConfigsGet).toHaveBeenCalledTimes(1);
@@ -278,7 +293,7 @@ describe('PiConfigCard', () => {
     // B 全成功。
     await act(async () => {
       configB.resolve(snapB);
-      catalogB.resolve({ models: [modelB] });
+      catalogB.resolve({ models: [modelB], cliIdentity: '/opt/pi-b', revision: 2 });
       for (let i = 0; i < 8; i += 1) await Promise.resolve();
     });
     expect(useChatStore.getState().piModels.map((m) => m.slug)).toEqual(['anthropic/faux-b']);

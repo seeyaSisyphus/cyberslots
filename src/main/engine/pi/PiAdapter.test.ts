@@ -21,7 +21,8 @@ vi.mock('../imageCap', () => ({
 }));
 
 import { PiAdapter, type PiAdapterOptions } from './PiAdapter';
-import { clearPiCatalog, getPiCatalog } from './piCatalog';
+import { clearPiCatalog, getPiCatalog, piEffortsForModel, rememberPiCatalog, setPiCatalogAuthority } from './piCatalog';
+import { resolveModelContextWindow } from '../modelContextWindow';
 import { FakePiChannel, PI_TEST_MODELS } from './fixtures/fakeChannel';
 
 interface Harness {
@@ -1239,5 +1240,65 @@ describe('PiAdapter · R3 P2 补充', () => {
     h.events.length = 0;
     h.channel.emit({ type: 'turn_end', message: { role: 'assistant', content: [] }, toolResults: [{ toolCallId: 'late-1', toolName: 'bash', isError: false, content: [] }] });
     expect(of(h.events, 'tool.upsert')).toEqual([]);
+  });
+});
+
+describe('PiAdapter · 目录权威交接', () => {
+  const modelA = {
+    id: 'shared',
+    provider: 'anthropic',
+    name: 'Faux A',
+    reasoning: true,
+    contextWindow: 100_000,
+    thinkingLevelMap: { high: 'high' },
+  };
+  const modelB = {
+    id: 'shared',
+    provider: 'anthropic',
+    name: 'Faux B',
+    reasoning: true,
+    contextWindow: 300_000,
+    thinkingLevelMap: { high: 'high', max: 'max' },
+  };
+  const withModels =
+    (model: typeof modelA) =>
+    (cmd: { type: string }): { success: boolean; data?: unknown } | undefined =>
+      cmd.type === 'get_available_models' ? { success: true, data: { models: [model] } } : undefined;
+
+  it('★ 未跑探针：后启动的当前 CLI 接管无 identity 投影（窗口/档位读 B）', async () => {
+    clearPiCatalog();
+    const a = makeAdapter(
+      { cliPath: '/opt/pi-a', resolveSpawn: (args) => ({ command: 'pi', args, entry: '/opt/pi-a' }) },
+      new FakePiChannel(withModels(modelA)),
+    );
+    await a.adapter.start();
+    expect(getPiCatalog()?.cliIdentity).toBe('/opt/pi-a');
+
+    const b = makeAdapter(
+      { cliPath: '/opt/pi-b', resolveSpawn: (args) => ({ command: 'pi', args, entry: '/opt/pi-b' }) },
+      new FakePiChannel(withModels(modelB)),
+    );
+    await b.adapter.start();
+    // 同步交接（不是等迟到 refreshModels）：无 identity 的权威路径 = 后启动的 B。
+    expect(getPiCatalog()?.cliIdentity).toBe('/opt/pi-b');
+    expect(piEffortsForModel('anthropic/shared')?.defaultEffort).toBe('max');
+    expect(await resolveModelContextWindow('pi', 'anthropic/shared', {})).toBe(300_000);
+    // 身份缓存共存：A 仍按 A 读取。
+    expect(getPiCatalog('/opt/pi-a')?.models[0]?.contextWindow).toBe(100_000);
+    clearPiCatalog();
+  });
+
+  it('★ 探针已设权威后，旧 CLI 适配器启动不得把无 identity 投影拉回', async () => {
+    clearPiCatalog();
+    setPiCatalogAuthority('/opt/pi-b', 'probe');
+    rememberPiCatalog([modelB], '/opt/pi-b');
+    const a = makeAdapter(
+      { cliPath: '/opt/pi-a', resolveSpawn: (args) => ({ command: 'pi', args, entry: '/opt/pi-a' }) },
+      new FakePiChannel(withModels(modelA)),
+    );
+    await a.adapter.start();
+    expect(getPiCatalog()?.cliIdentity).toBe('/opt/pi-b');
+    expect(getPiCatalog()?.models[0]?.contextWindow).toBe(300_000);
+    clearPiCatalog();
   });
 });

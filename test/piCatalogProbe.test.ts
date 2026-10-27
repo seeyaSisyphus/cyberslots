@@ -17,9 +17,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { FakePiChannel, PI_TEST_MODELS } from '../src/main/engine/pi/fixtures/fakeChannel';
 import type { PiChannel, PiTransportOptions } from '../src/main/engine/pi/PiTransport';
 import type { PiResponseFrame } from '../src/main/engine/pi/piProtocol';
-import { clearPiCatalog, getPiCatalog, rememberPiCatalog } from '../src/main/engine/pi/piCatalog';
-import { piCliIdentity } from '../src/main/engine/pi/resolvePi';
-import { PI_CATALOG_PROBE_ARGS, resetPiCatalogProbe, warmPiCatalog } from '../src/main/engine/pi/piCatalogProbe';
+import { clearPiCatalog, getPiCatalog, rememberPiCatalog, setPiCatalogAuthority } from '../src/main/engine/pi/piCatalog';
+import { piCliIdentity, piModelViews } from '../src/main/engine/pi/resolvePi';
+import { PI_CATALOG_PROBE_ARGS, piCatalogSnapshotFromProbe, resetPiCatalogProbe, warmPiCatalog } from '../src/main/engine/pi/piCatalogProbe';
 
 let cwd = '';
 beforeEach(() => {
@@ -403,5 +403,76 @@ describe('warmPiCatalog', () => {
     });
     expect(second.ok).toBe(false);
     expect(getPiCatalog()).toBeUndefined();
+  });
+});
+
+describe('piCatalogSnapshotFromProbe', () => {
+  it('★ 空身份不建立权威（未解析不得挡住后续真实 CLI 的交接）', () => {
+    setPiCatalogAuthority('');
+    rememberPiCatalog(PI_TEST_MODELS, '');
+    expect(getPiCatalog()).toBeUndefined();
+    // 真实 CLI 仍可正常接管。
+    rememberPiCatalog(PI_TEST_MODELS, piCliIdentity('/opt/pi-a'));
+    expect(getPiCatalog()?.cliIdentity).toBe(piCliIdentity('/opt/pi-a'));
+  });
+
+  it('★ 身份解析失败：快照必须为空目录（不得回落旧 authority 的模型）', async () => {
+    // A 的可靠目录已缓存，并成为无 identity 读取的权威。
+    rememberPiCatalog(PI_TEST_MODELS, piCliIdentity('/opt/pi-a'));
+    expect(getPiCatalog()?.models.length).toBe(PI_TEST_MODELS.length);
+    // 快照投影必须自证身份：无 identity 时绝不回落权威目录。
+    expect(piModelViews()).toEqual([]);
+
+    // B 的初始 Node 探测慢于总预算：结果没有 cliIdentity（不是「B 的目录为空」）。
+    const slowNode = join(cwd, 'slow-node.sh');
+    writeFileSync(slowNode, '#!/bin/sh\nsleep 0.6\necho v22.19.0\n', 'utf8');
+    chmodSync(slowNode, 0o755);
+    const piJs = join(cwd, 'pi.js');
+    writeFileSync(piJs, '// fake pi entry; identity resolution must fail before spawn\n', 'utf8');
+    const oldNode = process.env.PI_NODE;
+    process.env.PI_NODE = slowNode;
+    try {
+      const result = await warmPiCatalog({
+        cwd,
+        explicitPath: piJs,
+        timeoutMs: 60,
+        probeVersion: okVersion,
+        resolveSpawn: () => ({ command: 'fake-pi', args: [] }),
+        createChannel: () => new FakePiChannel(),
+      });
+      expect(result.ok).toBe(false);
+      expect(result.cliIdentity).toBeUndefined();
+      const snap = piCatalogSnapshotFromProbe(result);
+      expect(snap.models).toEqual([]);
+      expect(snap.cliIdentity).toBeUndefined();
+      expect(snap.error).toContain('identity timed out');
+      // 旧 A 的目录仍在缓存里，但不得冒充本次请求路径的结果。
+      expect(getPiCatalog(piCliIdentity('/opt/pi-a'))?.models.length).toBe(PI_TEST_MODELS.length);
+    } finally {
+      if (oldNode === undefined) delete process.env.PI_NODE;
+      else process.env.PI_NODE = oldNode;
+    }
+  });
+
+  it('★ 已解析同一 CLI 的旧可靠目录：失败时快照仍带目录与 error（revision 一并下发）', async () => {
+    const identityB = piCliIdentity('/opt/pi-b');
+    rememberPiCatalog(PI_TEST_MODELS, identityB);
+    const revision = getPiCatalog(identityB)?.revision;
+    expect(revision).toBeGreaterThan(0);
+    const channelB = new FakePiChannel(() => ({ success: false, error: 'no credentials' }));
+    const result = await warmPiCatalog({
+      cwd,
+      explicitPath: '/opt/pi-b',
+      force: true,
+      probeVersion: okVersion,
+      resolveSpawn: () => ({ command: 'fake-pi', args: [] }),
+      createChannel: (o) => channelB.attach(o),
+    });
+    expect(result.ok).toBe(false);
+    const snap = piCatalogSnapshotFromProbe(result);
+    expect(snap.cliIdentity).toBe(identityB);
+    expect(snap.models.length).toBe(PI_TEST_MODELS.length);
+    expect(snap.revision).toBe(revision);
+    expect(snap.error).toContain('no credentials');
   });
 });

@@ -38,6 +38,9 @@ export interface PiCatalog {
   models: PiCatalogModel[];
   /** CLI 身份键（解析后的实际入口；活会话/探针/快照共用同一键）。 */
   cliIdentity: string;
+  /** 写入代次（进程内单调递增）：配置快照与独立目录探针据此对账新旧，
+   *  防止「最新请求但内容已旧」的快照清掉更新成功的目录。 */
+  revision: number;
 }
 
 /** 按 CLI 身份共存的目录缓存（不再单槽）：活会话 A 的迟到写入不能挤掉 B。 */
@@ -45,11 +48,20 @@ const cached = new Map<string, PiCatalog>();
 /** 无 identity 读取的**权威路径**：由探针请求设置（settings.piCliPath 解析入口）；
  *  从未跑过探针时由第一个活会话写入者建立。活会话迟到写入不得改写它。 */
 let authority: string | undefined;
+/** 权威来源：探针代表「当前配置路径」，活会话只代表「自己那一次启动」。
+ *  探针设置后，旧 CLI 的适配器再启动不得把权威拉回去。 */
+let authoritySource: 'probe' | 'adapter' | undefined;
+let nextCatalogRevision = 0;
 const MAX_CACHED_IDENTITIES = 8;
 
-/** 设置无 identity 读取的权威 CLI（探针请求时调用；不删除其它身份缓存）。 */
-export function setPiCatalogAuthority(cliIdentity: string): void {
+/** 设置无 identity 读取的权威 CLI（探针请求/适配器启动时调用；不删除其它身份缓存）。
+ *  `source='adapter'` 不得覆盖探针已设的权威（旧 CLI 的迟到启动/迟到目录写入）。
+ *  空身份（未解析）不是有效权威：否则会把后续真实 CLI 的交接永久挡住。 */
+export function setPiCatalogAuthority(cliIdentity: string, source: 'probe' | 'adapter' = 'probe'): void {
+  if (!cliIdentity.trim()) return;
+  if (source === 'adapter' && authoritySource === 'probe') return;
   authority = cliIdentity;
+  authoritySource = source;
 }
 
 /** 把一次 `get_available_models` 的结果归一进缓存（适配器/探针调用）。
@@ -74,9 +86,12 @@ export function rememberPiCatalog(models: PiModel[], cliIdentity: string): PiCat
       cost: m.cost,
     });
   }
-  const entry = { models: out, cliIdentity };
+  const entry: PiCatalog = { models: out, cliIdentity, revision: ++nextCatalogRevision };
   cached.set(cliIdentity, entry);
-  if (authority === undefined) authority = cliIdentity;
+  if (authority === undefined && cliIdentity) {
+    authority = cliIdentity;
+    authoritySource = 'adapter';
+  }
   // 身份数量有界（多 CLI 路径共存时不无限增长）；只淘汰非权威项。
   if (cached.size > MAX_CACHED_IDENTITIES) {
     for (const key of cached.keys()) {
@@ -116,6 +131,7 @@ export function clearPiCatalog(cliIdentity?: string): void {
   if (cliIdentity === undefined) {
     cached.clear();
     authority = undefined;
+    authoritySource = undefined;
     return;
   }
   cached.delete(cliIdentity);
