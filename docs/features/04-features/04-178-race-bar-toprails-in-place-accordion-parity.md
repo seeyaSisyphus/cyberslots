@@ -79,6 +79,17 @@
 3. **移动端过期样式清理**（`mobile/src/styles/index.css`）：
    - 清除 `.race-pill` 与 `@keyframes race-pill-in` 浮层动画，保留状态点呼吸动画 `race-pill-pulse`。
 
+### 2.3 赛马展开行角色徽标精简与去同义复读（2026-10-27 收口）
+
+在赛马展开行（`RaceStatusPill` / `MobileRaceStatusPill` 展开态）内，历史实现为每个成员行在最左侧渲染了 `h-5 w-5`（20px × 20px）的定宽短名徽标方块（`t(MOBILE_ROLE_SHORT_KEYS[role])` / `t(raceRoleShortKey(m.role))`）。该设计在执行（building）、审计（auditing）、裁判（judging）等单角色环节暴露出严重缺陷：
+1. **字符挤压与垂直折行变形**：契约 273 规定短名在非选手角色走双字词（“执行” / “审计” / “裁判”），20px 宽度塞不下两个 10px 汉字，被容器强行断词换行成垂直上下挤压的「执 \n 行」，破坏移动端界面规整度并被误判为故障 tag；
+2. **语义完全复读**：右侧紧接着已展示 `[引擎图标] + [角色全名（如“执行者”）] + [状态] + [实时活动]`。左侧再写“执行”，属于无意义同义复读（契约 356 同构）。
+
+**收口方案**：
+- 双端展开行彻底移除独立的短名方块容器，整行直接呈现为 `[引擎图标] [角色名] [状态文案] [实时活动]`；
+- 移动端同时为 `finished`（已冲线 🏁）状态补齐 `var(--accent)` 色调；
+- 折叠态右侧的多角色紧凑状态指示不受影响，宝贵的横向视口空间完整留给右侧实时 activity。
+
 ---
 
 ## 3. 改动代码文件清单
@@ -91,6 +102,9 @@
 | `mobile/src/components/RaceStatusPill.tsx` | 重构 | 重构为输入卡上方横条组件，引入 ChevronRight 与 `.collapsible` 原地展开，废除底部 `Sheet` 抽屉 |
 | `mobile/src/pages/SessionPage.tsx` | 修改 | 输入卡上方构建统一上卡容器承载队列与赛马条，移除输入框内绝对定位药丸 |
 | `mobile/src/styles/index.css` | 清理 | 删除 `.race-pill` 入场浮动动画，保留呼吸动效 |
+| `mobile/src/components/RaceStatusPill.render.test.tsx` | 测试 | 增加展开行去冗余短名徽标断言，验证展示全名且无「者」「计」残片 |
+| `src/renderer/src/components/race/RaceStatusPill.render.test.tsx` | 测试 | 增加桌面端展开行无独立短名方块断言 |
+
 
 ---
 

@@ -29,7 +29,7 @@ import { client, useRemoteStore } from '../store/remoteStore';
 
 
 
-const globalTarget = globalThis as typeof globalThis & { ResizeObserver: unknown };
+const _globalTarget = globalThis as typeof globalThis & { ResizeObserver: unknown };
 
 function makeRace(overrides: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup {
   return {
@@ -240,7 +240,7 @@ describe('MobileRaceStatusPill · 徽标短名 / 阶段累积计时', () => {
     vi.restoreAllMocks();
   });
 
-  it('① 展开行的徽标用角色短名，不得是「者」「计」这类末字残片', async () => {
+  it('① 展开行去除同义冗余徽标方块，直接展示角色全名，避免双字挤压折行与「者」「计」残片', async () => {
     const race = makeRace({ stage: 'building', roles: { builder: { engine: 'codex' }, auditor: { engine: 'kimi' } }, sessions: { builder: 'sb', auditor: 'sa' } });
     useRemoteStore.setState({ races: [race] });
     await act(async () => {
@@ -250,10 +250,10 @@ describe('MobileRaceStatusPill · 徽标短名 / 阶段累积计时', () => {
     await act(async () => {
       container.querySelector('button')?.click();
     });
-    const badgeTexts = Array.from(container.querySelectorAll('span')).map((el) => el.textContent?.trim());
-    expect(badgeTexts).not.toContain('者');
-    expect(badgeTexts).not.toContain('计');
-    expect(container.textContent).toContain('执行');
+    const spans = Array.from(container.querySelectorAll('span')).map((el) => el.textContent?.trim());
+    expect(spans).not.toContain('者');
+    expect(spans).not.toContain('计');
+    expect(container.textContent).toContain('执行者');
   });
 
   it('② 走针 = 阶段累积 AI 时间（继续后从累计值起算）', async () => {

@@ -631,17 +631,6 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                     <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
                       <PillStatusIcon status={m.status} mode="row" />
                     </span>
-                    <span
-                      className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border border-line bg-bg-input text-[10px] font-bold ${
-                        m.status === 'finished' || m.status === 'done'
-                          ? 'text-accent'
-                          : m.status === 'stopped'
-                            ? 'text-warn'
-                            : 'text-ink-soft'
-                      }`}
-                    >
-                      {t(raceRoleShortKey(m.role))}
-                    </span>
                     {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
                     <span className="shrink-0 text-[12px] font-semibold text-ink">
                       {t(raceRoleKey(m.role))}

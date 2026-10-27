@@ -259,6 +259,39 @@ describe('RaceStatusPill · 徽标短名 / loading 去重 / 阶段累积计时',
     expect(badgeTexts).not.toContain('计');
   });
 
+  it('①-b 展开行精简去冗余：去除独立的短名方块，直接展示角色全名与引擎图标', async () => {
+    const baseRoles = makeRace().roles;
+    const race = makeRace({
+      stage: 'building',
+      roles: { ...baseRoles, builder: { engine: 'codex', modelId: 'm' } },
+      sessions: { builder: 'sess-bd' },
+    });
+    useRaceStore.setState({ races: { [race.id]: race }, errors: {} });
+    useChatStore.setState({
+      sessions: [
+        { id: 'sess-bd', engine: 'codex', title: 'B', cwd: 'C:/work', chatMode: 'work', modelId: 'm', permissionMode: 'default', planMode: true, status: 'running', createdAt: 1, updatedAt: 1, pinned: false },
+      ],
+      ui: {},
+    });
+
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceStatusPill sessionId="parent-1" />);
+    });
+
+    // 点击展开
+    const toggleBtn = container.querySelector('button');
+    await act(async () => {
+      toggleBtn?.click();
+    });
+
+    expect(container.textContent).toContain('执行者');
+    // 展开行内不再有独立的“执行”短名方块 span（不再包含 h-5 w-5 容器）
+    const roleBadges = Array.from(container.querySelectorAll('.space-y-1 span.h-5.w-5'));
+    expect(roleBadges.length).toBe(0);
+  });
+
   it('② 折叠态只有一个 loading（成员不再各转一个圈）', async () => {
     const race = makeRace({
       roles: {

@@ -716,16 +716,6 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
                     onClick={handleOpenRace}
                     className="flex items-center gap-2 rounded-lg px-2 py-1 text-[11px] active:bg-bg-hover cursor-pointer"
                   >
-                    <span
-                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[10px] font-bold"
-                      style={{
-                        border: '1px solid var(--line)',
-                        background: 'var(--bg-input)',
-                        color: status === 'finished' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-soft)',
-                      }}
-                    >
-                      {t(MOBILE_ROLE_SHORT_KEYS[role])}
-                    </span>
                     {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
                     <span className="shrink-0 font-semibold" style={{ color: 'var(--ink)' }}>
                       {t(MOBILE_ROLE_KEYS[role])}
@@ -733,8 +723,13 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
                     <span
                       className="shrink-0 text-[10px]"
                       style={{
-                        color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)',
-                        fontWeight: status === 'running' ? 500 : 400,
+                        color:
+                          status === 'running' || status === 'finished'
+                            ? 'var(--accent)'
+                            : status === 'stopped'
+                              ? 'var(--warn)'
+                              : 'var(--ink-faint)',
+                        fontWeight: status === 'running' || status === 'finished' ? 500 : 400,
                       }}
                     >
                       {statusText}
