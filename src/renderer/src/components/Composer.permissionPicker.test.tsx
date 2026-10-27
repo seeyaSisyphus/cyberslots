@@ -134,4 +134,44 @@ describe('PermissionPicker 权限菜单的 portal 契约', () => {
     });
     container.remove();
   });
+
+  it('★ 引擎只声明 default（Pi）时整条权限入口不渲染 —— 不谎报 auto/yolo', async () => {
+    // Pi 核心无权限面：适配器 modes.update 的 available 恒为 ['default']。
+    // UI 必须按引擎声明收敛，而不是继续渲染两档「点了必被拒绝」的假入口。
+    useChatStore.setState({
+      sessions: [{ ...meta(), engine: 'pi' }],
+      ui: {
+        [SID]: {
+          ...uiState(),
+          modes: { current: 'default', available: ['default'], planMode: false },
+        },
+      },
+    } as never);
+    const { container, root } = await mountWithClipWrapper();
+    expect(container.querySelector('button')).toBeNull();
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('引擎声明的值域优先于静态三档：available=[default,auto] 时只出两项', async () => {
+    useChatStore.setState({
+      ui: {
+        [SID]: {
+          ...uiState(),
+          modes: { current: 'default', available: ['default', 'auto'], planMode: false },
+        },
+      },
+    } as never);
+    const { container, wrapper, root } = await mountWithClipWrapper();
+    await act(async () => {
+      wrapper.querySelector('button')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(document.querySelectorAll(`${MENU_SEL} button`).length).toBe(2);
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
 });

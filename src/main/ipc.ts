@@ -37,6 +37,8 @@ import type { RaceManager } from './race/RaceManager';
 import { registerWebBrowserIpc, type WebBrowserService } from './webbrowser/WebBrowserService';
 import { registerExternalCaptureIpc } from './webbrowser/externalCapture';
 import { readEngineConfigs } from './config/engineConfigs';
+import { warmPiCatalog } from './engine/pi/piCatalogProbe';
+import { piModelViews } from './engine/pi/resolvePi';
 import { probeClaudeSkillProposals } from './engine/claude/claudeSkillProposalProbe';
 import { computeAllEngineCliPlans, cancelEngineCliUpdate, engineCliUpdateQueued, engineCliUpdateRunning, flushQueuedEngineCliUpdate, runEngineCliUpdate, setEngineCliUpdateOutcomeListener, setEngineCliUpdateProgressListener } from './engine/engineCliUpdate';
 import { inspectDataDir, migrateDataDir, scheduleOldDataDirRemoval, setDataDir } from './config/dataDir';
@@ -726,6 +728,14 @@ export function registerIpc(
   // 注意：fast 路径（--no-extensions）只含静态模型，会丢 codebuddy 等运行时扩展。
   // 如果 renderer 端发现"已知运行时 provider 缺失"，应 force=true 重拉一次 full 路径。
   handle(IPC.ompCatalogGet, (_e, force?: boolean) => fetchOmpCatalogCached(!!force));
+  // Pi 模型目录 — 无活会话时由主进程起一次性只读 RPC 探针（复用 PiTransport /
+  // resolvePiCli / rememberPiCatalog）。renderer 只在 Pi 消费点懒调用；force =
+  // 显式刷新（绕过成功缓存与失败冷却）。
+  handle(IPC.piCatalogGet, async (_e, force?: boolean) => {
+    const s = settings.get();
+    const result = await warmPiCatalog({ explicitPath: s.piCliPath, force: !!force });
+    return { models: piModelViews(), ...(result.ok ? {} : { error: result.error }) };
+  });
   // antigravity 模型目录 — 主进程代理 `agy models`，进程级缓存。
   let agyCatalogCache: AntigravityCatalog | undefined;
   handle(IPC.antigravityCatalogGet, async (_e, force?: boolean) => {

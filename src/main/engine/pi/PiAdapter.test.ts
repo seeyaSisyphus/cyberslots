@@ -11,6 +11,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
+import { COMPACT_TOO_SMALL_ZH, PI_COMPACT_TOO_SMALL_OFFICIAL } from '@shared/compaction';
 
 // 图片内联依赖 Electron `nativeImage`（单测环境没有）：按路径桩掉，用于
 // 「混合附件逐项注记」的回归（gif 内联、pdf 走路径注记）。
@@ -518,6 +519,91 @@ describe('PiAdapter · fork / 压缩 / 命令', () => {
     expect(ended[0]?.stopReason).toBe('background');
     expect(ended[0]?.backgroundKind).toBe('compact');
     expect(ended[0]?.usage?.inputTokens).toBe(30_000);
+  });
+
+  it('★ compact：contextUsed 取 estimatedTokensAfter，不把 summarization 的 usage.totalTokens 当上下文占用', async () => {
+    // 真实 Pi 1.4 探针：estimatedTokensAfter 与 usage.totalTokens 是两个量。
+    // 旧实现拿后者当 contextUsed（912/1824 这类错水位），压缩后 get_session_stats
+    // 的 contextUsage.tokens 又是 null，refresh 不能自愈 —— 这里钉死回执字段。
+    const channel = new FakePiChannel((cmd) => {
+      if (cmd.type === 'compact') {
+        return {
+          success: true,
+          data: {
+            tokensBefore: 150_000,
+            estimatedTokensAfter: 1_492,
+            usage: { input: 900, output: 12, totalTokens: 912, cost: { total: 0.01 } },
+          },
+        };
+      }
+      if (cmd.type === 'get_session_stats') {
+        return { success: true, data: { contextUsage: { tokens: null, contextWindow: 200_000 }, cost: 0.02 } };
+      }
+      return undefined;
+    });
+    const h = makeAdapter({}, channel);
+    await h.adapter.start();
+    h.events.length = 0;
+    await h.adapter.compact();
+    const usage = of(h.events, 'usage.update');
+    expect(usage.at(-1)?.used).toBe(1_492);
+    expect(usage.at(-1)?.used).not.toBe(912);
+    // 压缩调用自身用量仍入账（只进 turn usage，不混入上下文水位）。
+    const ended = of(h.events, 'turn.ended');
+    expect(ended[0]?.usage?.inputTokens).toBe(900);
+  });
+
+  it('★ compact：回执缺 estimatedTokensAfter 的旧版不得伪造水位（保留可靠读数）', async () => {
+    let statsReads = 0;
+    const channel = new FakePiChannel((cmd) => {
+      if (cmd.type === 'compact') {
+        return { success: true, data: { usage: { input: 900, output: 12, totalTokens: 912 } } };
+      }
+      if (cmd.type === 'get_session_stats') {
+        statsReads += 1;
+        return {
+          success: true,
+          data: { contextUsage: { tokens: statsReads === 1 ? 5_000 : null, contextWindow: 200_000 } },
+        };
+      }
+      return undefined;
+    });
+    const h = makeAdapter({}, channel);
+    await h.adapter.start();
+    h.events.length = 0;
+    await h.adapter.compact();
+    const usage = of(h.events, 'usage.update');
+    expect(usage.at(-1)?.used).toBe(5_000);
+    expect(usage.at(-1)?.used).not.toBe(912);
+  });
+
+  it('★ compact：小会话官方精确错误 → 中性 noop（不落红错卡、不冒认成功）', async () => {
+    const channel = new FakePiChannel((cmd) =>
+      cmd.type === 'compact' ? { success: false, error: PI_COMPACT_TOO_SMALL_OFFICIAL } : undefined,
+    );
+    const h = makeAdapter({}, channel);
+    await h.adapter.start();
+    h.events.length = 0;
+    await expect(h.adapter.compact()).rejects.toThrow(COMPACT_TOO_SMALL_ZH);
+    expect(of(h.events, 'error')).toHaveLength(0);
+    const ended = of(h.events, 'turn.ended');
+    expect(ended).toHaveLength(1);
+    expect(ended[0]?.stopReason).toBe('background');
+    expect(ended[0]?.backgroundKind).toBe('compact');
+  });
+
+  it('★ compact：只认官方精确错误，带后缀的其它失败仍是显性错误', async () => {
+    const channel = new FakePiChannel((cmd) =>
+      cmd.type === 'compact'
+        ? { success: false, error: `${PI_COMPACT_TOO_SMALL_OFFICIAL} (extra context)` }
+        : undefined,
+    );
+    const h = makeAdapter({}, channel);
+    await h.adapter.start();
+    h.events.length = 0;
+    await expect(h.adapter.compact()).rejects.toThrow('extra context');
+    const errors = of(h.events, 'error');
+    expect(errors.some((e) => e.code === 'pi-compact-failed')).toBe(true);
   });
 
   it('command：引擎目录里的 /name args 经 prompt 由引擎展开', async () => {

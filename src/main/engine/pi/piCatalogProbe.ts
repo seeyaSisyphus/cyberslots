@@ -1,0 +1,208 @@
+/**
+ * piCatalogProbe — 无活会话时的一次性 Pi 模型目录探针（主进程唯一实现）。
+ *
+ * 为什么需要它：Pi 的模型目录（contextWindow / reasoning / thinkingLevelMap）
+ * 只能由 `pi --mode rpc` 的 `get_available_models` 得到，而 `piCatalog` 缓存此前
+ * 只由**活会话**适配器写入 —— 用户第一次进设置页/赛马面板时目录为空，选不了
+ * 默认模型。renderer 读不到 `~/.pi`，静态表又会变成第二份模型真源，故由主进程
+ * 起一个**一次性、无副作用**的 RPC 进程补这一次读数。
+ *
+ * 边界（与 tower 裁决一致）：
+ *   · 复用现有 `PiProcessTransport` + `resolvePiCli` + `rememberPiCatalog`，不写
+ *     第二套协议客户端/模型归一；
+ *   · `--no-session --no-extensions --no-skills --no-prompt-templates
+ *     --no-context-files --no-mcp --no-tools --no-approve` + 临时 cwd：不落会话
+ *     文件、不加载用户项目资源、不连 MCP、不跑工具；
+ *   · **不读、不下发 auth**：凭据只由 Pi 子进程自己按 `~/.pi` 读取；本模块只拿
+ *     `get_available_models` 的公开元数据；
+ *   · 15s 上界、单飞、失败短 TTL、dispose/kill 收尾、compatAudit 留痕；
+ *   · 只在 renderer 的 Pi 消费点懒调用（设置 Pi 页 / 赛马选 Pi / Pi 会话选择器），
+ *     **不在 app 启动时无脑 spawn**。
+ */
+
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { log } from '../../log/logger';
+import { compatAudit } from '../compatAudit';
+import { compareVersions } from '../npmGlobal';
+import { getPiCatalog, rememberPiCatalog } from './piCatalog';
+import type { PiModel } from './piProtocol';
+import { PiProcessTransport, type PiChannel, type PiTransportOptions } from './PiTransport';
+import { PI_MIN_VERSION, piSpawnEnv, probePiVersionAsync, resolvePiCli } from './resolvePi';
+
+/** 探针硬上界：控制面命令，正常 1–3s；超时即收尾，绝不悬挂设置页。 */
+export const PI_CATALOG_PROBE_TIMEOUT_MS = 15_000;
+/** 失败短 TTL：未安装/未配置凭据时避免设置页每次重开都 spawn 一次。 */
+export const PI_CATALOG_PROBE_FAIL_TTL_MS = 60_000;
+
+/** 探针启动参数 —— 逐项对应上面的「无副作用」边界。 */
+export const PI_CATALOG_PROBE_ARGS = [
+  '--mode',
+  'rpc',
+  '--no-session',
+  '--no-extensions',
+  '--no-skills',
+  '--no-prompt-templates',
+  '--no-context-files',
+  '--no-mcp',
+  '--no-tools',
+  '--no-approve',
+] as const;
+
+export interface PiCatalogProbeResult {
+  ok: boolean;
+  /** 本次探针写入/命中的模型数。 */
+  models: number;
+  error?: string;
+  /** 未实际 spawn 的原因（缓存/版本门/失败冷却）。 */
+  skipped?: 'cached' | 'version' | 'cooldown';
+}
+
+export interface PiCatalogProbeOptions {
+  /** 设置页的 piCliPath（空 = 自动探测 PATH / npm 全局根）。 */
+  explicitPath?: string;
+  /** 显式刷新：绕过成功缓存与失败 TTL（仍单飞）。 */
+  force?: boolean;
+  /** 测试注入：版本探测（默认走共享 cliVersionProbe，会 spawn `pi --version`）。 */
+  probeVersion?: (explicitPath?: string) => Promise<string | undefined>;
+  /** 测试注入：CLI 解析（默认 `resolvePiCli`，会读文件系统与系统 Node）。 */
+  resolveSpawn?: (args: string[], explicitPath?: string) => { command: string; args: string[] };
+  /** 测试注入：替换真实子进程通道（返回已可 request 的通道）。 */
+  createChannel?: (options: PiTransportOptions) => PiChannel;
+  /** 测试注入：临时 cwd（默认 mkdtemp；注入时不删除）。 */
+  cwd?: string;
+  timeoutMs?: number;
+}
+
+let inflight: Promise<PiCatalogProbeResult> | null = null;
+let failedAt = 0;
+/** 探针代数：CLI 路径变更/新探针启动后，旧探针的迟到结果不得写回缓存。 */
+let probeGeneration = 0;
+
+function cachedResult(): PiCatalogProbeResult {
+  return { ok: true, models: getPiCatalog()?.models.length ?? 0, skipped: 'cached' };
+}
+
+/** 一次性探针（单飞 + 失败短 TTL + 代数隔离）。 */
+export function warmPiCatalog(opts: PiCatalogProbeOptions = {}): Promise<PiCatalogProbeResult> {
+  const cached = getPiCatalog()?.models.length ?? 0;
+  if (cached > 0 && !opts.force) return Promise.resolve(cachedResult());
+  if (inflight) return inflight;
+  if (!opts.force && failedAt > 0 && Date.now() - failedAt < PI_CATALOG_PROBE_FAIL_TTL_MS) {
+    return Promise.resolve({ ok: false, models: cached, skipped: 'cooldown', error: 'Pi catalog probe cooling down' });
+  }
+  const generation = ++probeGeneration;
+  let run: Promise<PiCatalogProbeResult>;
+  run = probeOnce(opts, generation)
+    .then((result) => {
+      if (!result.ok) failedAt = Date.now();
+      return result;
+    })
+    .finally(() => {
+      if (inflight === run) inflight = null;
+    });
+  inflight = run;
+  return run;
+}
+
+/** 测试/CLI 换代用：清空单飞与失败冷却（不动模型缓存本身）。 */
+export function resetPiCatalogProbe(): void {
+  inflight = null;
+  failedAt = 0;
+  probeGeneration += 1;
+}
+
+async function probeOnce(opts: PiCatalogProbeOptions, generation: number): Promise<PiCatalogProbeResult> {
+  const startedAt = Date.now();
+  const explicitPath = opts.explicitPath?.trim() || undefined;
+  const probeVersion = opts.probeVersion ?? probePiVersionAsync;
+  let version: string | undefined;
+  try {
+    version = await probeVersion(explicitPath);
+  } catch {
+    // 版本探测失败不等于版本旧（PiAdapter.assertPiProtocolVersion 同口径）：
+    // 放行到实际 spawn，让协议/CLI 自己报错。
+  }
+  if (version && compareVersions(version, PI_MIN_VERSION) < 0) {
+    log.warn('engine.pi', 'catalog probe skipped: unsupported version', { version, min: PI_MIN_VERSION });
+    return {
+      ok: false,
+      models: 0,
+      skipped: 'version',
+      error: `Pi CLI ${version} is older than ${PI_MIN_VERSION}`,
+    };
+  }
+
+  let tempCwd: string | undefined;
+  let channel: PiChannel | undefined;
+  try {
+    tempCwd = opts.cwd ?? mkdtempSync(join(tmpdir(), 'cyberslots-pi-catalog-'));
+    const spawn = opts.resolveSpawn
+      ? opts.resolveSpawn([...PI_CATALOG_PROBE_ARGS], explicitPath)
+      : resolvePiCli([...PI_CATALOG_PROBE_ARGS], explicitPath);
+    const transportOptions: PiTransportOptions = {
+      command: spawn.command,
+      args: spawn.args,
+      cwd: tempCwd,
+      env: piSpawnEnv(),
+      onFrame: () => undefined,
+      onExit: () => undefined,
+    };
+    if (opts.createChannel) {
+      channel = opts.createChannel(transportOptions);
+    } else {
+      const transport = new PiProcessTransport(transportOptions);
+      transport.start();
+      channel = transport;
+    }
+    const res = await channel.request(
+      { type: 'get_available_models' },
+      { timeoutMs: opts.timeoutMs ?? PI_CATALOG_PROBE_TIMEOUT_MS },
+    );
+    if (!res.success) {
+      compatAudit.record('pi', 'rejected-method', 'catalog probe: get_available_models failed', res.error);
+      return { ok: false, models: 0, error: res.error ?? 'get_available_models failed' };
+    }
+    const models = (res.data as { models?: PiModel[] } | undefined)?.models;
+    if (!Array.isArray(models)) {
+      compatAudit.record('pi', 'protocol-mismatch', 'catalog probe: get_available_models malformed');
+      return { ok: false, models: 0, error: 'get_available_models returned malformed data' };
+    }
+    // 与 PiAdapter.refreshModels 同一过滤口径（只认 provider/id 都合法的条目）。
+    const valid = models.filter((m) => typeof m?.id === 'string' && typeof m?.provider === 'string');
+    if (valid.length === 0) {
+      // 未配置凭据时可能合法地返回空目录：不写缓存（否则会把一次空读数钉成
+      // 「没有模型」），但按失败计冷却，避免设置页每次重开都白 spawn。
+      return { ok: false, models: 0, error: 'Pi returned no models (credentials may not be configured)' };
+    }
+    // 代数隔离：路径变更/新探针已启动时，旧探针的迟到结果不得覆盖新缓存。
+    if (generation === probeGeneration) rememberPiCatalog(valid);
+    log.info('engine.pi', 'catalog probe ok', {
+      models: valid.length,
+      ms: Date.now() - startedAt,
+      version,
+    });
+    return { ok: true, models: valid.length };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    log.warn('engine.pi', 'catalog probe failed', { ms: Date.now() - startedAt, version }, err);
+    return { ok: false, models: 0, error: message };
+  } finally {
+    if (channel) {
+      try {
+        await channel.dispose();
+      } catch {
+        /* 收尾尽力而为：探针失败不能反过来污染调用方 */
+      }
+    }
+    if (!opts.cwd && tempCwd) {
+      try {
+        rmSync(tempCwd, { recursive: true, force: true });
+      } catch {
+        /* 临时目录清理尽力而为 */
+      }
+    }
+  }
+}

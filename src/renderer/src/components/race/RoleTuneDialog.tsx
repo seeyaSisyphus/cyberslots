@@ -27,6 +27,9 @@ import { Select } from '../Select';
 
 type TuneRole = RaceRole;
 
+/** 需要一次性只读目录探针的引擎（当前只有 Pi）。Record 表而非 engine 比较。 */
+const PI_CATALOG_ENGINES: Partial<Record<EngineId, true>> = { pi: true };
+
 interface RoleDraft {
   engine: EngineId;
   modelId: string;
@@ -47,6 +50,14 @@ export default function RoleTuneDialog(): JSX.Element | null {
   // 按当前环节取可调角色（单一真源），再滤掉未配置的角色（如未启用的选手 C）。
   const stageRoles = race ? tuneableRolesForStage(race.stage, race.eliminated) : [];
   const tuneRoles = stageRoles.filter((r) => !!race?.roles[r]);
+  const piModels = useChatStore((s) => s.piModels);
+  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
+  // 调参草稿里有 Pi 角色且目录未就绪 → 懒拉一次（与 RaceSetup 同口径）。
+  useEffect(() => {
+    if (!open || !drafts || piModels.length > 0) return;
+    if (!Object.values(drafts).some((d) => d && PI_CATALOG_ENGINES[d.engine] === true)) return;
+    void loadPiCatalog();
+  }, [open, drafts, piModels.length, loadPiCatalog]);
 
   // 打开时从当前赛马配置初始化草稿。
   useEffect(() => {

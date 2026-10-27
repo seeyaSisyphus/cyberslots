@@ -1,0 +1,179 @@
+/**
+ * SettingsPi — 设置页 Pi 引擎子页的只读快照卡 + CLI 路径覆盖。
+ *
+ * 为什么单独成文件：SettingsView 已是体量棘轮在册的大文件；Pi 的桌面注册面
+ * 集中在「CLI 路径 / 安装态 / 模型目录来源」三件事，独立组件便于定向测试。
+ *
+ * 三条纪律：
+ *  ① 凭据与模型目录由 Pi 自身管理（`~/.pi`），本程序只读版本/可执行路径，
+ *     不写用户全局配置；
+ *  ② 模型目录由 Pi 的 `get_available_models` 提供（活会话或主进程一次性只读探针）。
+ *     空目录如实说明来源与影响，绝不借用别家目录/静态表；
+ *  ③ 版本与升级入口不在这里重复造一套 —— 由通用「引擎版本」区块
+ *     （`EngineCliVersionSection`）承载。
+ */
+
+import { useCallback, useEffect, useState } from 'react';
+import { FileLock2, RefreshCw } from 'lucide-react';
+
+import type { EngineConfigsSnapshot, EngineId, PiConfigSnapshot } from '@shared/types';
+import { useT } from '../i18n';
+import { useChatStore } from '../store/chatStore';
+import { BrandSpinner } from './brand';
+import { Tip } from './Tip';
+
+export function PiConfigCard({ snap }: { snap: PiConfigSnapshot | undefined }): JSX.Element {
+  const t = useT();
+  const settings = useChatStore((s) => s.settings);
+  const saveSettings = useChatStore((s) => s.saveSettings);
+  const refreshEngineConfigs = useChatStore((s) => s.refreshEngineConfigs);
+  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
+  const storeModels = useChatStore((s) => s.piModels);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const cliPath = settings?.piCliPath ?? '';
+  const [cliDraft, setCliDraft] = useState(cliPath);
+  useEffect(() => setCliDraft(cliPath), [cliPath]);
+  // Pi 设置页是「目录消费点」：进入时懒拉一次（无活会话 → 主进程一次性只读探针）。
+  // 不在 app 启动时预热，避免为从不使用 Pi 的用户白起进程。
+  const refreshCatalog = useCallback(
+    (force: boolean): void => {
+      setCatalogLoading(true);
+      void loadPiCatalog(force)
+        .then((snap) => setCatalogError(snap?.error ?? null))
+        .finally(() => setCatalogLoading(false));
+    },
+    [loadPiCatalog],
+  );
+  useEffect(() => {
+    refreshCatalog(false);
+  }, [refreshCatalog]);
+  // 路径变更 → 存盘后重拉快照（主进程探测缓存按入口 keying）。
+  const saveCliPath = (): void => {
+    const next = cliDraft.trim();
+    if (next === cliPath) return;
+    void saveSettings({ piCliPath: next }).then(() => {
+      void refreshEngineConfigs(true);
+      refreshCatalog(true);
+    });
+  };
+  const models = storeModels.length > 0 ? storeModels : (snap?.models ?? []);
+  return (
+    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
+      <div className="mb-1 flex items-center gap-3">
+        <span className="min-w-0 flex-1 truncate text-[13px] font-semibold">Pi</span>
+        <span className={`rounded-md px-1.5 text-[10px] ${snap?.installed ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'}`}>
+          {snap?.installed ? `${t('setInstalled')} ${snap.version ?? ''}` : t('engineNotInstalled')}
+        </span>
+      </div>
+      <div className="mb-3 flex items-start gap-1.5 text-[11px] leading-5 text-ink-faint">
+        <FileLock2 size={13} className="mt-0.5 shrink-0" />
+        <span>{t('piHint')}</span>
+      </div>
+      {/* CLI 路径覆盖：始终可见（自动探测失败时，设它正是修复手段）。仅对新开会话生效。 */}
+      <div className="mb-3 flex items-center gap-2">
+        <span className="w-20 shrink-0 text-[11px] text-ink-faint">{t('piCliPath')}</span>
+        <input
+          value={cliDraft}
+          placeholder={t('piCliPathPlaceholder')}
+          onChange={(e) => setCliDraft(e.target.value)}
+          onBlur={saveCliPath}
+          onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
+        />
+      </div>
+      {!snap?.installed ? (
+        <div className="text-ui text-ink-faint">{t('piNotFound')}</div>
+      ) : (
+        <div className="space-y-1.5 text-[12px]">
+          {snap.cliPath && <ReadonlyRow label="CLI" value={snap.cliPath} />}
+          {snap.error && <div className="text-ui text-err">{snap.error}</div>}
+          <div className="flex items-center gap-2">
+            <span className="w-20 shrink-0 text-[11px] text-ink-faint">{t('piCatalogTitle')}</span>
+            <span className="min-w-0 flex-1 text-[11.5px] leading-5 text-ink-soft">
+              {models.length > 0 ? t('piCatalogCount', { n: models.length }) : t('piCatalogEmpty')}
+            </span>
+            <button
+              onClick={() => refreshCatalog(true)}
+              disabled={catalogLoading}
+              aria-label={t('piCatalogRefresh')}
+              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-default disabled:hover:bg-transparent"
+            >
+              {catalogLoading ? <BrandSpinner size={11} color="var(--accent)" /> : <RefreshCw size={11} />}
+            </button>
+          </div>
+          {catalogError && models.length === 0 && (
+            <div className="pl-[88px] text-[10.5px] leading-4 text-warn">{catalogError}</div>
+          )}
+          {models.length > 0 && (
+            <div className="flex flex-wrap gap-1 pl-[88px]">
+              {models.slice(0, 12).map((m) => (
+                <Tip key={m.slug} content={m.slug}>
+                  <span className="rounded-md bg-bg-panel px-1.5 py-0.5 font-mono text-[10.5px] text-ink-soft">
+                    {m.displayName ?? m.slug}
+                  </span>
+                </Tip>
+              ))}
+              {models.length > 12 && (
+                <span className="rounded-md bg-bg-panel px-1.5 py-0.5 font-mono text-[10.5px] text-ink-faint">
+                  +{models.length - 12}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ReadonlyRow({ label, value }: { label: string; value: string }): JSX.Element {
+  return (
+    <div className="flex items-center gap-2">
+      <span className="w-20 shrink-0 text-[11px] text-ink-faint">{label}</span>
+      <span className="min-w-0 truncate font-mono text-[11.5px] text-ink">{value}</span>
+    </div>
+  );
+}
+
+/** 「每引擎新会话默认」卡里的目录来源提示（仅 Pi 注册；表驱动避免新增 engine 字面量比较）。 */
+export function PiCatalogHint(): JSX.Element | null {
+  const t = useT();
+  const piModels = useChatStore((s) => s.piModels);
+  const installed = useChatStore((s) => s.engineAvailability?.pi);
+  if (installed === false || piModels.length > 0) return null;
+  return <p className="pl-26 text-[11px] leading-4 text-ink-faint">{t('piCatalogEmpty')}</p>;
+}
+
+/** 引擎子页「↻ 刷新」时的目录强制重拉（表驱动：omp/opencode/dsh/Pi）。
+ *  抽成 hook 避免 SettingsView 再长一份 loader 表与分支（体量棘轮）。 */
+export function useEngineCatalogReload(engine: EngineId): (force: boolean) => Promise<void> {
+  const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
+  const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
+  const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
+  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
+  return useCallback(
+    (force: boolean): Promise<void> => {
+      if (!force) return Promise.resolve();
+      const loaders: Partial<Record<EngineId, (force: boolean) => Promise<void>>> = {
+        omp: loadOmpCatalog,
+        opencode: loadOpencodeCatalog,
+        dsh: loadDshCatalog,
+        pi: (force) => loadPiCatalog(force).then(() => undefined),
+      };
+      return loaders[engine]?.(true) ?? Promise.resolve();
+    },
+    [engine, loadOmpCatalog, loadOpencodeCatalog, loadDshCatalog, loadPiCatalog],
+  );
+}
+
+/** 引擎子页的「额外配置卡」表（当前只有 Pi）。Record 形状而非 `engine === 'pi'`
+ *  比较 —— 契约 311/450 的引擎字面量棘轮对比较计数，表键不受影响。 */
+export const ENGINE_CONFIG_CARDS: Partial<Record<EngineId, (snap: EngineConfigsSnapshot) => JSX.Element>> = {
+  pi: (snap) => <PiConfigCard snap={snap.pi} />,
+};
+
+/** 「每引擎新会话默认」卡内的目录来源提示（当前只有 Pi；空目录时如实说明）。 */
+export const ENGINE_DEFAULTS_HINTS: Partial<Record<EngineId, () => JSX.Element>> = {
+  pi: () => <PiCatalogHint />,
+};

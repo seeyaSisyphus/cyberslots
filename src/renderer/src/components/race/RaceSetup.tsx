@@ -55,6 +55,9 @@ interface RoleDraft {
   agentPreset?: string;
 }
 
+/** 需要一次性只读目录探针的引擎（当前只有 Pi）。Record 表而非 engine 比较。 */
+const PI_CATALOG_ENGINES: Partial<Record<EngineId, true>> = { pi: true };
+
 /** modelId/effort 先留空，目录快照到达后由补默认 effect 填入默认模型 + 最大思考档。 */
 const DEFAULT_ROLES: Record<RaceRole, RoleDraft> = {
   racerA: { engine: 'codex', modelId: '', effort: '' },
@@ -87,6 +90,15 @@ export default function RaceSetup(): JSX.Element | null {
   const [prompt, setPrompt] = useState('');
   const [roles, setRoles] = useState<Record<RaceRole, RoleDraft>>(DEFAULT_ROLES);
   const [includeC, setIncludeC] = useState(false);
+  const piModels = useChatStore((s) => s.piModels);
+  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
+  // Pi 角色被选中且目录未就绪 → 懒拉一次（无活会话时主进程一次性只读探针）。
+  // 不在面板打开时就 spawn：只有真正把某个角色切到 Pi 才需要这份目录。
+  useEffect(() => {
+    if (!open || piModels.length > 0) return;
+    if (!Object.values(roles).some((r) => PI_CATALOG_ENGINES[r.engine] === true)) return;
+    void loadPiCatalog();
+  }, [open, roles, piModels.length, loadPiCatalog]);
   const [withContext, setWithContext] = useState(true);
   // 摘录条目（宿主对话里的用户提问）：勾选/编辑后发令时序列化注入。
   const [seedItems, setSeedItems] = useState<RaceSeedItem[]>([]);

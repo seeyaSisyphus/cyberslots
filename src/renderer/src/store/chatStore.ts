@@ -9,7 +9,7 @@ import { create } from 'zustand';
 import { useRaceStore } from './raceStore';
 // 瞬态操作反馈统一出口（契约 306）：失败/回执这类**一次性 UI 反馈**绝不落消息流，
 // 一律走全局轻量 Toast（严禁 announceSystem → sessionAppendNote 持久化落盘）。
-import { showToast } from './toastStore';
+import { showCompactSessionError, showToast } from './toastStore';
 // 非 hook 取词（store 内没有 React 上下文）：i18n.ts 反向 import 本 store 的
 // useChatStore.getState()，但只在 translate() 调用时读取 —— 初始化期互不触碰，
 // 循环 import 安全；本文件不新增任何顶层 useChatStore 依赖。
@@ -61,7 +61,7 @@ import type {
   WebDebugCard,
   WorkspaceInfo,
 } from '@shared/types';
-import type { CronRailActResult, SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability, WorktreeDeletePrecheck, WorktreePendingSummary } from '@shared/ipc';
+import type { CronRailActResult, SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability, PiCatalogSnapshot, WorktreeDeletePrecheck, WorktreePendingSummary } from '@shared/ipc';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import type { SettingsWritePatch } from '@shared/remote';
 import { subagentCapability } from '@shared/subagentCapabilities';
@@ -96,6 +96,7 @@ import { resolveEffectiveEffort } from '../effort';
 import { applyOpsTolerant, messagesDigest } from '@shared/messageOps';
 import { buildRaceResultReport } from '@shared/raceResultReport';
 import { rlog } from '../log/logger';
+import { loadPiCatalogAction } from './piCatalogLoader';
 import { handleRemoteSteerAck } from './remoteSteerAck';
 import { useTrustStore } from './trustStore';
 import { gateWebSend, scanTextSensitive } from './webSendGateStore';
@@ -460,9 +461,9 @@ interface ChatState {
   /** omp 模型目录（懒加载 — 共享 oh-my-pi 的 `omp models --json`，无凭据时为空目录）。 */
   ompCatalog: OmpCatalog | null;
   loadOmpCatalog(force?: boolean): Promise<void>;
-  /** Pi 模型目录投影（主进程 `getPiCatalog` 的只读快照；无活会话拉过目录时为空，
-   *  窗口/档位/展示名据此解析，绝不落别家目录）。 */
+  /** Pi 模型目录投影（主进程 `getPiCatalog`；无活会话时为空，绝不落别家目录）。 */
   piModels: PiConfigModelView[];
+  loadPiCatalog(force?: boolean): Promise<PiCatalogSnapshot | undefined>;
   /** dsh 模型目录（懒加载 — 主进程读 DSH host 配置归一化，无凭据时为空目录）。 */
   dshCatalog: DshCatalog | null;
   /** dsh 目录拉取在途标记（源码树形态 dsh web 冷启动可达十几秒 — UI 据此显「读取中」）。 */
@@ -1752,6 +1753,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
+  async loadPiCatalog(force) {
+    return loadPiCatalogAction({
+      get: () => get(),
+      set: (patch) => set(patch),
+      force,
+    });
+  },
+
   /** 配置文件是磁盘上的活物（主进程带短 TTL 缓存现读）— 这里是渲染层唯一的重读入口。 */
   async refreshEngineConfigs(force) {
     const applySnapshot = (snap: EngineConfigsSnapshot): EngineConfigsSnapshot => {
@@ -1764,8 +1773,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         codexAgentsEnabled: snap.codex.agentsEnabled,
         kimiModels: (snap.kimi.providers ?? []).flatMap((p) => p.models),
         claudeModelLabels: snap.claude.modelLabels ?? null,
-        // Pi 目录由主进程活会话写入（无会话 = 空表，不编造）。
-        // 主进程 Pi 探测尚未填充时 snap.pi 可能为 undefined — 防御性可选链。
+        // Pi 目录由活会话/懒探针写入；snap.pi 可能 undefined（防御性可选链）。
         piModels: snap.pi?.models ?? [],
         // 可用性：opencode/omp/antigravity/claude 有真实 CLI 探测；kimi/codex 用配置存在性
         // 近似（装过并登录/初始化过才会有 config.toml）。
@@ -3536,9 +3544,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       await window.cyberslots.sessionCompact(activeSessionId);
     } catch (err) {
-      const raw = err instanceof Error ? err.message : String(err);
-      const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
-      showToast({ message: `⚠️ ${(m?.[1] || raw).trim()}`, kind: 'warn' });
+      showCompactSessionError(err);
     }
   },
 

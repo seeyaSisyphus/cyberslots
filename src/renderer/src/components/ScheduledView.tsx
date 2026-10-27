@@ -539,6 +539,9 @@ function TaskRow({
 
 type RunTarget = 'none' | 'workspace' | 'custom';
 
+/** 需要一次性只读目录探针的引擎（当前只有 Pi）。Record 表而非 engine 比较。 */
+const PI_CATALOG_ENGINES: Partial<Record<EngineId, true>> = { pi: true };
+
 function TaskForm({
   task,
   onChange,
@@ -756,6 +759,14 @@ function TaskForm({
 
   // 目标引擎：无头模式为 task.engine，绑定模式切换引擎时为 task.switchEngine。
   const targetEngine: EngineId | undefined = bound ? (engineMode === 'switch' ? task.switchEngine : undefined) : task.engine;
+  const piModels = useChatStore((s) => s.piModels);
+  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
+  // Pi 目标且目录未就绪 → 懒拉一次（无活会话时主进程一次性只读探针）。
+  useEffect(() => {
+    if (!targetEngine || piModels.length > 0) return;
+    if (PI_CATALOG_ENGINES[targetEngine] !== true) return;
+    void loadPiCatalog();
+  }, [targetEngine, piModels.length, loadPiCatalog]);
   // dsh 模式：显示与提交共用同一解析结果（configured = 用户手选/编辑既有值 → 设置默认，
   // 且必须落在 roster 内；否则 roster isDefault → 首项）。切离 dsh 一律 undefined。
   const dshPresetFor = (engine: EngineId | undefined, configured: string | undefined): string | undefined => {

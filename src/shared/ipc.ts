@@ -34,6 +34,7 @@ import type {
   OmpCatalog,
   OmpQuota,
   PermissionMode,
+  PiConfigModelView,
   PricingSourceEntry,
   PromptDeliveryResult,
   PromptOrigin,
@@ -236,6 +237,8 @@ export const IPC = {
   antigravityCatalogGet: 'antigravity:catalog-get',
   dshCatalogGet: 'dsh:catalog-get',
   dshCatalogUpdated: 'dsh:catalog-updated',
+  /** Pi 模型目录：无活会话时主进程起一次性 RPC 探针（懒调用，不在启动预热）。 */
+  piCatalogGet: 'pi:catalog-get',
   agyAccountsList: 'agy:accounts-list',
   agyImportCandidates: 'agy:import-candidates',
   agyAccountsImport: 'agy:accounts-import',
@@ -1646,6 +1649,13 @@ export interface ClaudeSkillProposalsProbeResult {
   error?: string;
 }
 
+/** `piCatalogGet` IPC 返回体：无活会话时由主进程一次性探针拉取的目录。
+ *  `models` 为空时 `error` 说明原因（未安装/未配置凭据/版本过旧），调用方如实展示。 */
+export interface PiCatalogSnapshot {
+  models: PiConfigModelView[];
+  error?: string;
+}
+
 export interface CyberSlotsApi {
   sessionCreate(req: SessionCreateRequest): Promise<SessionMeta>;
   /** workspaceTrust：打开项目/工作区前预查目录信任状态。 */
@@ -1912,6 +1922,9 @@ export interface CyberSlotsApi {
   antigravityCatalogGet(force?: boolean): Promise<AntigravityCatalog>;
   /** dsh 模型目录（主进程代理 `session/modelCatalog`，按 server 代次缓存 + 失效信号重拉）。 */
   dshCatalogGet(force?: boolean): Promise<DshCatalog>;
+  /** Pi 模型目录：主进程缓存命中直接返回；无活会话时起一次性只读 RPC 探针
+   *  （临时 cwd、no-session/no-extensions/no-mcp/no-tools）。force = 显式刷新。 */
+  piCatalogGet(force?: boolean): Promise<PiCatalogSnapshot>;
   /** 订阅 dsh 目录更新（provider 注册落位 / 用户改 dsh 配置 → 主进程重拉后推全量）。 */
   onDshCatalogUpdated(listener: (catalog: DshCatalog) => void): () => void;
   /** Antigravity 导入池快照（仅已导入账号 + 当前活动邮箱）。只读。 */

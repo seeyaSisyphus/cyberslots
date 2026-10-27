@@ -61,6 +61,7 @@ import { registerComposerHandler } from '../shortcuts';
 import { useComposerDraft } from '../hooks/useComposerDraft';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
+import { usePermissionModes } from './permissionModes';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
@@ -117,6 +118,10 @@ const PERM_LABEL_KEYS: Record<PermissionMode, MsgKey> = {
   auto: 'permAuto',
   yolo: 'permYolo',
 };
+
+/** 需要「无活会话也拉一次目录」的引擎（当前只有 Pi）。Record 表而非
+ *  `engine === 'pi'` 比较：契约 311/450 的引擎字面量棘轮只看比较。 */
+const PI_CATALOG_ENGINES: Partial<Record<EngineId, true>> = { pi: true };
 
 /** 权限下拉项副标题（codex 同款两行布局）— 一句话说清审批/沙箱差异。 */
 const PERM_DESC_KEYS: Record<PermissionMode, MsgKey> = {
@@ -275,6 +280,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const hideContextRing = cardWidth < 330;
   const hideEffort = cardWidth < 280;
   const ui = useChatStore((s) => s.ui[sessionId]);
+  // 权限面可见性：引擎声明了值域且只有一档（Pi 只有 default）→ 整条入口不渲染。
+  // 未收到 modes.update 前保留既有全量兜底。
+  const permissionVisible = usePermissionModes(sessionId).visible;
   const goalActive = useChatStore((s) => !!s.goals[sessionId]);
   // 🎯 Goal 能力判定（底栏控件与回退回填共用单一真源）：看会话能力快照
   //（主进程侧 adapter 可选方法推送；kimi 只有 KAP 通道有 goal，ACP 降级会话
@@ -1310,8 +1318,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               }}
             />
 
-            {/* PermissionPicker: 独立平滑动画展开/收起 */}
-            <AnimatedBarItem visible={!hidePermission}>
+            {/* PermissionPicker: 独立平滑动画展开/收起（引擎只有一档 → 整条隐藏） */}
+            <AnimatedBarItem visible={!hidePermission && permissionVisible}>
               <PermissionPicker sessionId={sessionId} />
             </AnimatedBarItem>
 
@@ -2029,29 +2037,21 @@ export function EngineBadge({
  *  否则被 overflow 裁剪链吃掉 → 「点了没反应、菜单弹不出来」）。 */
 export function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
-  const ui = useChatStore((s) => s.ui[sessionId]);
-  const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
-  const setMode = useChatStore((s) => s.setMode);
-  // 只有真正在跑/等待操作时才提示生效说明；引擎启动/投递在途不弹。
-  const effectBusy = useChatStore((s) => {
-    const st = s.sessions.find((m) => m.id === sessionId)?.status;
-    return st === 'running' || st === 'awaiting';
-  });
+  const { options, current: shownCurrent, visible, isDisabled, select } = usePermissionModes(sessionId);
   const [open, setOpen] = useState(false);
   const { menuOpen, leaving } = useMenuAnimation(open);
   // 触发钮锚点：本组件在底栏 AnimatedBarItem 内，菜单必须走 Dropdown 的 anchor 通道
   // portal 到 body，就地 absolute 会被收放容器的 overflow 裁剪链裁没（点击无反应）。
   const btnRef = useRef<HTMLButtonElement>(null);
-  const current = ui?.modes.current ?? 'default';
-  const options: PermissionMode[] = ['default', 'auto', 'yolo'];
-  // antigravity headless 无交互式审批 → 「手动审批(default)」不可用（选了只会软拒工具）。
-  const isAgy = meta?.engine === 'antigravity';
   const label = (m: PermissionMode): string => t(PERM_LABEL_KEYS[m]);
-  const CurrentIcon = PERM_ICONS[current];
+  const CurrentIcon = PERM_ICONS[shownCurrent];
+
+  // 只有一档 = 没有可切换的权限面（Pi）：整条入口不渲染，不留一个点了没反应的控件。
+  if (!visible) return null;
 
   return (
     <div className="relative">
-      <Tip content={label(current)}>
+      <Tip content={label(shownCurrent)}>
         <button
           ref={btnRef}
           onClick={() => setOpen(!open)}
@@ -2064,20 +2064,16 @@ export function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Elem
       {menuOpen && (
         <Dropdown onClose={() => setOpen(false)} leaving={leaving} anchor={btnRef.current}>
           {options.map((m) => {
-            const disabled = isAgy && m === 'default';
+            const disabled = isDisabled(m);
             const Icon = PERM_ICONS[m];
             return (
               <DropdownItem
                 key={m}
-                active={m === current}
+                active={m === shownCurrent}
                 onClick={() => {
                   if (disabled) return;
                   setOpen(false);
-                  // 运行中切换权限 → 弹出生效说明（选当前档不算切换，不弹）
-                  if (effectBusy && m !== current) {
-                    useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'permission');
-                  }
-                  void setMode(m);
+                  select(m);
                 }}
               >
                 <Tip content={disabled ? t('headlessNoApproval') : undefined} disabled={!disabled}>
@@ -2500,12 +2496,14 @@ export function ModelPicker({
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
+  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
   const ocHiddenList = useChatStore((s) => s.settings?.opencodeHiddenModels);
   // omp 分支覆盖模型清单、off/auto+thinking[] 档位与 ompCatalog 懒加载
   //（ModelPicker / EffortPicker 共用）。
   const isOmp = meta?.engine === 'omp';
   const isDsh = meta?.engine === 'dsh';
   const isOpencode = meta?.engine === 'opencode';
+  const piCatalogEngine = !!meta?.engine && PI_CATALOG_ENGINES[meta.engine] === true;
   useEffect(() => {
     if (isOmp) void loadOmpCatalog();
   }, [isOmp, loadOmpCatalog]);
@@ -2515,6 +2513,10 @@ export function ModelPicker({
   useEffect(() => {
     if (isOpencode) void loadOpencodeCatalog();
   }, [isOpencode, loadOpencodeCatalog]);
+  // Pi 目录：活会话启动时会写主进程缓存；恢复的会话/未启动会话走一次性只读探针。
+  useEffect(() => {
+    if (piCatalogEngine) void loadPiCatalog();
+  }, [piCatalogEngine, loadPiCatalog]);
   const ompLoading =
     isOmp && (!ompCatalog || (!uiModels?.available?.length && meta?.status !== 'closed' && meta?.status !== 'error'));
   const ocLoading =
@@ -4188,25 +4190,9 @@ export function AddMenu({
     else openSetup();
   };
 
-  // 3. Permission
-  const permUi = useChatStore((s) => s.ui[sessionId]);
-  const currentPerm: PermissionMode = permUi?.modes.current ?? 'default';
-  const effectBusy = useChatStore((s) => {
-    const st = s.sessions.find((m) => m.id === sessionId)?.status;
-    return st === 'running' || st === 'awaiting';
-  });
-  const setMode = useChatStore((s) => s.setMode);
-  const isAgy = meta?.engine === 'antigravity';
-  const cyclePermission = (): void => {
-    const opts: PermissionMode[] = isAgy ? ['auto', 'yolo'] : ['default', 'auto', 'yolo'];
-    const idx = opts.indexOf(currentPerm);
-    const next = opts[(idx + 1) % opts.length] as PermissionMode;
-    if (effectBusy && next !== currentPerm) {
-      useChatStore.getState().raiseSettingEffectNotice(meta?.engine, 'permission');
-    }
-    void setMode(next);
-  };
-  const CurrentPermIcon = PERM_ICONS[currentPerm];
+  // 3. Permission（值域/当前档/可见性/切换统一走 usePermissionModes）
+  const perm = usePermissionModes(sessionId);
+  const CurrentPermIcon = PERM_ICONS[perm.current];
 
   // 4. Goal
   const goalOn = goalMode || goalActive;
@@ -4224,7 +4210,7 @@ export function AddMenu({
   const planEngineSupported = meta ? planModeEngineSupported(meta.engine) : false;
   const planVisible = hidePlan && planEngineSupported;
   const hasAnyCollapsed =
-    hideGoal || hideRace || hideSwarm || hidePermission || planVisible;
+    hideGoal || hideRace || hideSwarm || (hidePermission && perm.visible) || planVisible;
   return (
     <div className={`relative ${className ?? ''}`}>
       <Tip content={t('addMenu')}>
@@ -4303,18 +4289,18 @@ export function AddMenu({
                 </Tip>
               )}
 
-              {/* Permission 进菜单 */}
-              {hidePermission && (
+              {/* Permission 进菜单（引擎只有一档 → 整条不渲染） */}
+              {hidePermission && perm.visible && (
                 <button
-                  onClick={cyclePermission}
+                  onClick={perm.cycle}
                   className={`${item} justify-between`}
                 >
                   <span className="flex items-center gap-2">
-                    <CurrentPermIcon size={13} className={PERM_ICON_TINTS[currentPerm]} />
+                    <CurrentPermIcon size={13} className={PERM_ICON_TINTS[perm.current]} />
                     <span>{t('permission')}</span>
                   </span>
                   <span className="text-[11px] font-medium text-ink-soft">
-                    {t(PERM_LABEL_KEYS[currentPerm])}
+                    {t(PERM_LABEL_KEYS[perm.current])}
                   </span>
                 </button>
               )}

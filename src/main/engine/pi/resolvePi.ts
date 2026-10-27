@@ -311,8 +311,9 @@ export function probePiVersionAsync(explicitPath?: string): Promise<string | und
   return cliProbe.versionAsync(explicitPath);
 }
 
-/** 进程级目录缓存 → 快照投影（无活会话拉过目录时为空数组 —— 不编造）。 */
-function piModelViews(): PiConfigModelView[] {
+/** 进程级目录缓存 → 快照投影（无活会话拉过目录时为空数组 —— 不编造）。
+ *  导出供 `piCatalogGet` IPC 复用同一投影口径（不与 `readPiSnapshotAsync` 分叉）。 */
+export function piModelViews(): PiConfigModelView[] {
   return (getPiCatalog()?.models ?? []).map((m) => ({
     slug: m.slug,
     provider: m.provider,

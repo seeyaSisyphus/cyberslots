@@ -53,6 +53,7 @@ import FadeScroll from './FadeScroll';
 import { IconButton } from './IconButton';
 import { Select } from './Select';
 import { EngineCliVersionSection } from './EngineCliVersionSection';
+import { ENGINE_CONFIG_CARDS, ENGINE_DEFAULTS_HINTS, useEngineCatalogReload } from './SettingsPi';
 
 type MainCategory = 'general' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
@@ -3325,9 +3326,7 @@ const SUBAGENT_CARD: Partial<Record<SubagentCapabilityLevel, (engine: EngineId) 
 function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
   const t = useT();
   const refreshEngineConfigs = useChatStore((s) => s.refreshEngineConfigs);
-  const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
-  const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
-  const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
+  const reloadCatalog = useEngineCatalogReload(engine);
   const [snap, setSnap] = useState<EngineConfigsSnapshot | null>(null);
   // ↻ 刷新进行中 — 图标按钮 busy 态换 BrandSpinner（完成即停，回到 ↻）。
   const [reloadBusy, setReloadBusy] = useState(false);
@@ -3339,10 +3338,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
     setReloadBusy(true);
     // 显式点击刷新 → force 跳过主进程短 TTL 缓存，确保改完配置立刻可见。
     const jobs: Promise<unknown>[] = [refreshEngineConfigs(true).then(setSnap)];
-    // omp 使用 oh-my-pi 的 `omp models --json` 目录 → 同一次强制重拉。
-    if (forceCatalog && engine === 'omp') jobs.push(loadOmpCatalog(true));
-    if (forceCatalog && engine === 'opencode') jobs.push(loadOpencodeCatalog(true));
-    if (forceCatalog && engine === 'dsh') jobs.push(loadDshCatalog(true));
+    if (forceCatalog) jobs.push(reloadCatalog(true));
     void Promise.allSettled(jobs).then(() => setReloadBusy(false));
   };
   // 切换引擎子页时重读一次 — 配置文件是磁盘上的活物。
@@ -3391,6 +3387,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
           {engine === 'omp' && <OmpConfigCard snap={snap['omp']} />}
           {engine === 'claude' && <ClaudeConfigCard snap={snap.claude} />}
           {engine === 'dsh' && <DshConfigCard snap={snap.dsh} />}
+          {ENGINE_CONFIG_CARDS[engine]?.(snap)}
         </>
       )}
       <CompatAuditCard engine={engine} />
@@ -3475,6 +3472,7 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
             ))}
           </Select>
         </label>
+        {ENGINE_DEFAULTS_HINTS[engine]?.()}
         <label className="flex items-center gap-2">
           <span className="w-24 shrink-0 text-[12px] text-ink-soft">{t('effort')}</span>
           <Select

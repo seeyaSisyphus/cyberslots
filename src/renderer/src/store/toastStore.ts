@@ -8,6 +8,8 @@
 
 import { create } from 'zustand';
 
+import { isCompactTooSmallMessage } from '@shared/compaction';
+
 export type ToastKind = 'info' | 'warn' | 'error' | 'success';
 
 export interface ToastOptions {
@@ -57,4 +59,13 @@ export const useToastStore = create<ToastState>((set) => ({
 export function showToast(messageOrOptions: string | ToastOptions): void {
   const opts = typeof messageOrOptions === 'string' ? { message: messageOrOptions } : messageOrOptions;
   useToastStore.getState().show(opts);
+}
+
+/** compactSession IPC 失败 → 用户反馈：小会话 noop 用 info（不冒认成功），其余 warn。 */
+export function showCompactSessionError(err: unknown): void {
+  const raw = err instanceof Error ? err.message : String(err);
+  const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
+  const detail = (m?.[1] || raw).trim();
+  const noop = isCompactTooSmallMessage(detail);
+  showToast({ message: noop ? detail : `⚠️ ${detail}`, kind: noop ? 'info' : 'warn' });
 }

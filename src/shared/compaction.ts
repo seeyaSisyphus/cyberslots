@@ -226,6 +226,26 @@ export function isCompactionFailureText(text: string | undefined): boolean {
   return !!text && COMPACTION_FAILURE_RE.test(text);
 }
 
+/** Pi 1.4.0 小会话无可压缩内容的**官方精确错误**（rpc `compact` 的 error 原文）。
+ *  **只认整串**：不做包含/正则泛化，避免把其它失败误判成 noop。 */
+export const PI_COMPACT_TOO_SMALL_OFFICIAL = 'Nothing to compact (session too small)';
+
+/** 小会话 noop 的中性提示文案（adapter 抛出 / renderer 降级为 info toast）。
+ *  与官方错误分开：官方错误只用于识别，展示给用户的是这两条中性文案。 */
+export const COMPACT_TOO_SMALL_ZH = '会话内容太少，无需压缩';
+export const COMPACT_TOO_SMALL_EN = 'Nothing to compact — the session is too small';
+
+/** 官方错误是否小会话 noop（精确匹配，忽略首尾空白）。 */
+export function isPiCompactTooSmallError(text: string | undefined): boolean {
+  return text?.trim() === PI_COMPACT_TOO_SMALL_OFFICIAL;
+}
+
+/** 中性提示文案是否小会话 noop（renderer 据此把 warn 降级为 info，不冒认成功）。 */
+export function isCompactTooSmallMessage(text: string | undefined): boolean {
+  const value = text?.trim();
+  return value === COMPACT_TOO_SMALL_ZH || value === COMPACT_TOO_SMALL_EN;
+}
+
 /**
  * 压缩卡的**通用结果标签**（不含任何诊断增量：无引擎原因、无路径、无错误码）。
  * 单一真源，供双端 `CompactionCard` 的「原因行」去重判据共用（契约 27 跨端共享纯逻辑）。

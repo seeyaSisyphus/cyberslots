@@ -27,6 +27,7 @@
 import { existsSync, mkdirSync } from 'node:fs';
 
 import type { PermissionMode } from '@shared/types';
+import { COMPACT_TOO_SMALL_EN, COMPACT_TOO_SMALL_ZH, isPiCompactTooSmallError } from '@shared/compaction';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
@@ -633,11 +634,29 @@ export class PiAdapter implements EngineAdapter {
       if (buckets) {
         const b = bucketsToBreakdown(buckets);
         this.turnUsage.add(b, { calls: 1, model: this.modelSlug });
-        this.contextUsed = piUsageTotals(usage)?.total ?? this.contextUsed;
+      }
+      // **上下文水位取 `estimatedTokensAfter`，不取 summarization 调用的 usage.totalTokens**。
+      // 2026-10-26 真实 Pi 1.4 探针实证：estimatedTokensAfter:1492 / usage.totalTokens:1824
+      // 是两回事 —— 后者是压缩这次模型调用自身的 token 量，不是压缩后的上下文占用；
+      // 旧实现拿它当 contextUsed 会让占用环/压缩卡显示错误水位。压缩后
+      // `get_session_stats.contextUsage.tokens` 为 null（refresh 不能自愈），故这里
+      // 必须用回执里的权威值；旧版缺该字段时**不伪造**，保留原水位（显式未知）。
+      const estimated = data?.estimatedTokensAfter;
+      if (typeof estimated === 'number' && Number.isFinite(estimated) && estimated >= 0) {
+        this.contextUsed = estimated;
       }
       await this.refreshSessionStats().catch(() => undefined);
       this.finishTurn('background', 'compact');
     } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      // 小会话无可压缩内容：官方精确错误 → **中性 noop**，不落红色错误卡、不冒认
+      // 压缩成功。回合按正常 background/compact 收尾（无压缩成功卡/指标），调用方
+      // 收到中性文案并降级为 info toast（renderer `isCompactTooSmallMessage`）。
+      if (isPiCompactTooSmallError(message)) {
+        this.finishTurn('background', 'compact');
+        await this.waitTurnDone();
+        throw new Error(L(COMPACT_TOO_SMALL_ZH, COMPACT_TOO_SMALL_EN));
+      }
       this.failTurn(err instanceof Error ? err : new Error(String(err)));
       this.emit({
         type: 'error',
