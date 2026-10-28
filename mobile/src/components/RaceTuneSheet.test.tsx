@@ -99,10 +99,10 @@ describe('RaceTuneSheet 按环节可调角色', () => {
     vi.restoreAllMocks();
   });
 
-  async function mount(g: RemoteRaceGroup, focusRole?: RemoteRaceRole): Promise<string> {
+  async function mount(g: RemoteRaceGroup, focusRole?: RemoteRaceRole, overall = false): Promise<string> {
     root = createRoot(host);
     await act(async () => {
-      root!.render(<RaceTuneSheet race={g} open onClose={() => undefined} focusRole={focusRole} />);
+      root!.render(<RaceTuneSheet race={g} open onClose={() => undefined} focusRole={focusRole} overall={overall} />);
     });
     // 目录 effect 需再冲刷一拍（Promise.allSettled → setState）。
     await act(async () => {
@@ -196,5 +196,73 @@ describe('RaceTuneSheet 按环节可调角色', () => {
     expect(currentRows).toHaveLength(1);
     expect(currentRows[0]!.getAttribute('data-value')).toBe('m');
     expect(list!.querySelectorAll('svg.lucide-check')).toHaveLength(1);
+  });
+
+  it('卡面模型回显：使用短展示名，剥离 provider 前缀杜绝重复', async () => {
+    // 角色模型配成带 provider 的 wb/glm-5.3（wire 预拼长名为 "wb / GLM 5.3"）
+    const customRace = race('building', {
+      roles: {
+        builder: { engine: 'codex', modelId: 'wb/glm-5.3' },
+      },
+    });
+    await mount(customRace);
+
+    const modelSpan = host.querySelector('.font-mono');
+    expect(modelSpan, '卡面应有 font-mono 模型展示').not.toBeNull();
+    // 必须是短名 GLM 5.3，绝不能出现双重前缀（如 "wb / wb/glm-5.3" 或 "wb / GLM 5.3"）
+    expect(modelSpan?.textContent?.trim()).toBe('GLM 5.3');
+  });
+
+  it('单角色预聚焦：标题栏展示角色微胶囊，未改动时保存按钮禁用', async () => {
+    await mount(race('judging'), 'judge');
+
+    // 标题区域包含微胶囊
+    const headerPill = Array.from(host.querySelectorAll('span')).find(
+      (s) => s.textContent?.trim() === '裁判',
+    );
+    expect(headerPill, '标题栏角色胶囊').toBeDefined();
+
+    // 默认无改动：保存按钮处于 disabled
+    const saveBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => (b.textContent ?? '').includes('保存配置'),
+    );
+    expect(saveBtn?.disabled).toBe(true);
+  });
+
+  /**
+   * 总控档（顶栏 SlidersHorizontal）：不再按环节过滤 —— 用户要能「提前更改
+   * 执行选手，不用等到执行环节再改」。逐角色标注环节归属防止误读。
+   */
+  it('总控档：双规划阶段列出全部角色（可提前配执行者/审计）', async () => {
+    await mount(race('planning'), undefined, true);
+    for (const label of ['选手 A', '选手 B', '选手 C', '裁判', '执行者', '审计']) {
+      expect(hasRoleRow(label), label).toBe(true);
+    }
+  });
+
+  it('总控档：环节归属徽标（规划时选手=当前、执行者/审计=待执行）', async () => {
+    await mount(race('planning'), undefined, true);
+    const phaseOf = (role: string): string | null =>
+      host.querySelector(`[data-tune-role="${role}"] [data-tune-phase]`)?.getAttribute('data-tune-phase') ?? null;
+    expect(phaseOf('racerA')).toBe('current');
+    expect(phaseOf('judge')).toBe('upcoming');
+    expect(phaseOf('builder')).toBe('upcoming');
+    expect(phaseOf('auditor')).toBe('upcoming');
+  });
+
+  it('总控档：执行阶段选手/裁判标为已过，执行者当前、审计待执行', async () => {
+    await mount(race('building'), undefined, true);
+    const phaseOf = (role: string): string | null =>
+      host.querySelector(`[data-tune-role="${role}"] [data-tune-phase]`)?.getAttribute('data-tune-phase') ?? null;
+    expect(phaseOf('racerA')).toBe('past');
+    expect(phaseOf('judge')).toBe('past');
+    expect(phaseOf('builder')).toBe('current');
+    expect(phaseOf('auditor')).toBe('upcoming');
+  });
+
+  it('总控档：done 无角色可调（updateRole 门是 NOT_DONE）', async () => {
+    await mount(race('done'), undefined, true);
+    expect(hasRoleRow('选手 A')).toBe(false);
+    expect(hasRoleRow('执行者')).toBe(false);
   });
 });

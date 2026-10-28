@@ -68,7 +68,7 @@ beforeEach(() => {
     settings: { language: 'zh', engineOrder: ['codex', 'kimi', 'claude'] } as never,
     engineAvailability: { codex: true, kimi: true, claude: true } as never,
   });
-  useRaceStore.setState({ tuneOpen: true, activeRaceId: 'r-tune', races: {} });
+  useRaceStore.setState({ tuneOpen: true, tuneOverall: false, activeRaceId: 'r-tune', races: {} });
 });
 
 afterEach(async () => {
@@ -80,8 +80,8 @@ afterEach(async () => {
   document.body.innerHTML = '';
 });
 
-async function mount(g: RaceGroup): Promise<HTMLDivElement> {
-  useRaceStore.setState({ tuneOpen: true, activeRaceId: g.id, races: { [g.id]: g } });
+async function mount(g: RaceGroup, overall = false): Promise<HTMLDivElement> {
+  useRaceStore.setState({ tuneOpen: true, tuneOverall: overall, activeRaceId: g.id, races: { [g.id]: g } });
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -138,5 +138,41 @@ describe('RoleTuneDialog 按环节可调角色', () => {
     expect(hasRoleRow(c, '裁判')).toBe(false);
     expect(hasRoleRow(c, '执行者')).toBe(false);
     expect(hasRoleRow(c, '审计')).toBe(false);
+  });
+});
+
+/**
+ * 总控档（顶栏 SlidersHorizontal，契约 350 全局档）：不再按环节过滤，允许
+ * 提前配置后续环节角色 —— 用户「提前更改执行选手，不用等到执行环节再改」。
+ * 逐角色标注环节归属，避免把「待执行」误读成「当前在跑」。
+ */
+describe('RoleTuneDialog 整场总控档', () => {
+  it('双规划阶段总控 → 列出全部角色（含后续执行者/审计）', async () => {
+    const c = await mount(race('planning'), true);
+    for (const label of ['选手 A', '选手 B', '选手 C', '裁判', '执行者', '审计']) {
+      expect(hasRoleRow(c, label), label).toBe(true);
+    }
+    // 环节归属徽标：选手=当前环节，执行者/审计=待执行
+    const phaseOf = (role: string): string | null =>
+      c.querySelector(`[data-tune-role="${role}"] [data-tune-phase]`)?.getAttribute('data-tune-phase') ?? null;
+    expect(phaseOf('racerA')).toBe('current');
+    expect(phaseOf('builder')).toBe('upcoming');
+    expect(phaseOf('auditor')).toBe('upcoming');
+  });
+
+  it('执行阶段总控 → 选手/裁判标为已过，执行者当前、审计待执行', async () => {
+    const c = await mount(race('building'), true);
+    const phaseOf = (role: string): string | null =>
+      c.querySelector(`[data-tune-role="${role}"] [data-tune-phase]`)?.getAttribute('data-tune-phase') ?? null;
+    expect(phaseOf('racerA')).toBe('past');
+    expect(phaseOf('judge')).toBe('past');
+    expect(phaseOf('builder')).toBe('current');
+    expect(phaseOf('auditor')).toBe('upcoming');
+  });
+
+  it('done → 总控无角色可调（updateRole 门是 NOT_DONE）', async () => {
+    const c = await mount(race('done'), true);
+    expect(hasRoleRow(c, '选手 A')).toBe(false);
+    expect(hasRoleRow(c, '执行者')).toBe(false);
   });
 });

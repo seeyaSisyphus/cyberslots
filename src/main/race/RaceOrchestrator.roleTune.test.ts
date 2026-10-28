@@ -311,6 +311,44 @@ describe('赛马按环节调整角色（roleTune）', () => {
     expect(orch.stopRole(g.id, 'racerC')).toBe(false);
   }, 60000);
 
+  it('T12 提前配置（规划阶段改执行者）：只落配置不误伤当前回合；进入执行环节即按新配置建会话', async () => {
+    // 用户诉求（2026-10-28）：「提前更改执行选手，不用等到执行环节再改」。
+    // 编排器 updateBuilder 在非执行/修复环节只落配置 —— 这正是该诉求的底层能力，
+    // 总控入口只是把它放出来；若这里退化成「提前改就立刻重跑/叫停」，用户会看到
+    // 规划被莫名打断。
+    const { host, spawns, prompts, cancels } = makeHarness({
+      'role-spawned-1': ['已按方案实施完毕。'],
+      'role-spawned-2': [PASS_AUDIT],
+    });
+    const g = makeGroup({
+      stage: 'planning',
+      sessions: { racerA: 'role-racerA', racerB: 'role-racerB' },
+      artifacts: { planA: '方案 A', planB: '方案 B' },
+      finalPlan: undefined,
+      finalPlanVersion: 0,
+    });
+    const orch = new RaceOrchestrator(host, [g]);
+
+    orch.updateRole(g.id, 'builder', NEW_CFG);
+    await flush();
+
+    expect(g.roles.builder).toEqual(NEW_CFG);
+    expect(spawns).toHaveLength(0); // 不提前开跑
+    expect(cancels).toHaveLength(0); // 不叫停任何在飞回合
+    expect(prompts).toHaveLength(0);
+    expect(g.stage).toBe('planning');
+
+    // 主链推进到执行环节 → 执行者按提前落下的配置建会话。
+    g.stage = 'building';
+    g.finalPlan = FINAL_PLAN;
+    g.finalPlanVersion = 1;
+    orch.resume(g.id);
+    await flush();
+
+    expect(spawns[0]?.engine).toBe('kimi');
+    expect(spawns[0]?.modelId).toBe('k3');
+  }, 60000);
+
   it('T7 并发 resume 在跑时改审计员（M1 回归）：落配置但不杀旧会话、不留静默卡死', async () => {
     // M1：先 cancelTurn + 删会话、再查守卫命中就 return → 旧链被 superseded
     // 静默杀死、新链不起、g.error 又已被清 → 双端无横幅、赛马永久静默卡死。

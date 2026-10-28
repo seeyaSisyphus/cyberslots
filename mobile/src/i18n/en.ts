@@ -1419,6 +1419,13 @@ export const en: MobileTranslations = {
     raceTuneSaving: 'Saving…',
     raceTuneSaved: 'Config saved',
     raceTuneHintRespawn: "Changing engine or model rebuilds that role's session (old session kept for review)",
+    raceTuneHintOverall:
+      'Later stages can be configured in advance: the current stage re-runs on save; upcoming stages only store the config and apply when reached; past roles need a planning rerun or a repair loop',
+    raceTuneAdjustGlobal: 'Adjust all roles',
+    raceTuneOverallBadge: 'All',
+    raceTunePhaseCurrent: 'Current',
+    raceTunePhaseUpcoming: 'Upcoming',
+    raceTunePhasePast: 'Past',
     raceTuneHintAutoRerun: 'Lists only the current stage’s roles; saving auto re-runs the judge/builder/auditor while their step is running or stalled',
     raceNotInstalled: ' (not installed)',
     raceRestartPlanning: 'Re-run planning',

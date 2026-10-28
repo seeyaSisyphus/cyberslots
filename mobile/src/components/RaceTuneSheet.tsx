@@ -11,13 +11,12 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { Check, ChevronDown, ChevronRight, X } from 'lucide-react';
+import { ChevronRight, X } from 'lucide-react';
 
 import { useLocale, useT } from '../i18n';
-import { claudeModelLabel } from '@shared/claudeModelLabels';
 import { modelDisplayLabel, modelOptionsFromWire } from '@shared/modelCatalog';
 import { engineLabel as getEngineLabel, type EngineId as SharedEngineId } from '@shared/types';
-import { tuneableRolesForStage } from '@shared/race';
+import { allTuneableRoles, tuneableRolesForStage, tuneRolePhase } from '@shared/race';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { haptics } from '../services/haptics';
@@ -37,6 +36,13 @@ import type {
 type TuneRole = RemoteRaceRole;
 type RoleField = 'engine' | 'model' | 'effort';
 
+/** 环节归属徽标文案（总控档逐角色标注「当前环节 / 待执行 / 已过」）。 */
+const PHASE_KEY = {
+  current: 'raceTunePhaseCurrent',
+  upcoming: 'raceTunePhaseUpcoming',
+  past: 'raceTunePhasePast',
+} as const;
+
 interface RoleDraft {
   engine: EngineId;
   modelId: string;
@@ -48,24 +54,31 @@ export default function RaceTuneSheet({
   open,
   onClose,
   focusRole,
+  overall = false,
 }: {
   race: RemoteRaceGroup;
   open: boolean;
   onClose: () => void;
   /** 从角色卡 / 执行过程抽屉进入时预聚焦该角色（只呈现它）；不传 = 当前环节全集。 */
   focusRole?: RemoteRaceRole;
+  /** 顶栏总控档：列全部角色（可提前配置后续环节），与桌面 RoleTuneDialog 同档。 */
+  overall?: boolean;
 }): JSX.Element | null {
   const t = useT();
   const [locale] = useLocale();
   const updateRaceRole = useRemoteStore((s) => s.updateRaceRole);
   const showToast = useRemoteStore((s) => s.showToast);
 
-  // 可调角色：共享真源按当前环节过滤，再滤掉未配置的角色（未启用的选手 C /
+  // 可调角色：总控档列全角色（`allTuneableRoles`），环节内快捷入口走
+  // `tuneableRolesForStage` 单一真源；再滤掉未配置的角色（未启用的选手 C /
   // 已剔除选手不显示，与编排器一致）。focusRole 命中时只呈现该角色。
   const tuneRoles = useMemo<TuneRole[]>(() => {
-    const allowed = tuneableRolesForStage(race.stage, race.eliminated).filter((r) => !!race.roles[r]) as TuneRole[];
+    const src = overall
+      ? allTuneableRoles(race.stage, race.eliminated)
+      : tuneableRolesForStage(race.stage, race.eliminated);
+    const allowed = src.filter((r) => !!race.roles[r]) as TuneRole[];
     return focusRole && allowed.includes(focusRole) ? [focusRole] : allowed;
-  }, [race.stage, race.eliminated, race.roles, focusRole]);
+  }, [overall, race.stage, race.eliminated, race.roles, focusRole]);
 
   const [drafts, setDrafts] = useState<Partial<Record<TuneRole, RoleDraft>>>({});
   const [orig, setOrig] = useState<Partial<Record<TuneRole, RoleDraft>>>({});
@@ -78,7 +91,10 @@ export default function RaceTuneSheet({
   // 每次打开：从当前赛马配置重新初始化（无草稿），并拉取引擎列表/模型目录。
   useEffect(() => {
     if (!open) return;
-    const allowed = tuneableRolesForStage(race.stage, race.eliminated).filter((r) => !!race.roles[r]);
+    const src = overall
+      ? allTuneableRoles(race.stage, race.eliminated)
+      : tuneableRolesForStage(race.stage, race.eliminated);
+    const allowed = src.filter((r) => !!race.roles[r]);
     const roles = focusRole && allowed.includes(focusRole) ? [focusRole] : allowed;
     const init: Partial<Record<TuneRole, RoleDraft>> = {};
     for (const r of roles) {
@@ -102,7 +118,7 @@ export default function RaceTuneSheet({
         .catch(() => undefined),
     ]).finally(() => setLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, race.id, race.stage, focusRole]);
+  }, [open, race.id, race.stage, focusRole, overall]);
 
   // 目录到达后把空模型/思考深度物化为实际值；orig 同步回填，避免「引擎默认」
   // 被误判成用户改动（幻影 dirty）。
@@ -176,16 +192,9 @@ export default function RaceTuneSheet({
     return opts;
   };
 
-  const engineLabel = (engine: string): string =>
-    (Array.isArray(engines) ? engines : []).find((e) => e.id === engine)?.label ?? engine;
-  const engineShortLabel = (engine: string): string =>
-    getEngineLabel(engine as SharedEngineId, { short: true });
-  const modelLabel = (d: RoleDraft): string => {
-    if (!d.modelId) return '';
-    // claude 优先走别名映射（与桌面 modelOptions 同口径）；其余引擎回落目录 label。
-    if (d.engine === 'claude') return claudeModelLabel(d.modelId, catalog.claude?.modelLabels?.[d.modelId], locale);
-    return catalog[d.engine]?.models?.find((m) => m.value === d.modelId)?.label ?? d.modelId;
-  };
+  const engineDisplayName = (engine: string): string =>
+    (Array.isArray(engines) ? engines : []).find((e) => e.id === engine)?.label ??
+    getEngineLabel(engine as SharedEngineId);
 
   const pickEngine = (value: string): void => {
     if (!picker) return;
@@ -243,107 +252,168 @@ export default function RaceTuneSheet({
   const roleName = (role: TuneRole): string =>
     t(`raceRole${role[0]!.toUpperCase()}${role.slice(1)}` as never);
 
+  const singleRole = tuneRoles.length === 1 ? tuneRoles[0] : undefined;
   const pickerRole = picker?.role;
   const pickerField = picker?.field;
 
   return (
     <>
       <Sheet open={open} onClose={() => undefined} dock dismissable={false} cardClassName="flex flex-col">
-        {/* 头部：毛玻璃无硬线 */}
         <div
-          className="flex shrink-0 select-none items-center justify-between px-4 py-3"
+          data-race-tune-sheet
+          className="flex shrink-0 select-none items-center justify-between px-4 pb-2.5 pt-3.5"
           style={{
             background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
             backdropFilter: 'blur(20px)',
             WebkitBackdropFilter: 'blur(20px)',
           }}
         >
-          <span className="text-[16px] font-semibold tracking-tight" style={{ color: 'var(--ink)' }}>
-            ⚙ {t('raceTuneTitle')}
-          </span>
+          <div className="flex min-w-0 items-center gap-2">
+            <h3 className="text-[15.5px] font-semibold tracking-tight" style={{ color: 'var(--ink)' }}>
+              {t('raceTuneTitle')}
+            </h3>
+            {overall && (
+              <span
+                className="shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                style={{ background: 'var(--bg-panel)', color: 'var(--ink-faint)' }}
+              >
+                {t('raceTuneOverallBadge')}
+              </span>
+            )}
+            {singleRole && (
+              <span
+                className="shrink-0 rounded-full px-2.5 py-0.5 text-[11.5px] font-medium"
+                style={{ background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
+              >
+                {roleName(singleRole)}
+              </span>
+            )}
+          </div>
           <button
             type="button"
             onClick={onClose}
             disabled={saving}
-            className="flex h-8 w-8 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:pointer-events-none"
+            className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:pointer-events-none"
             aria-label={t('close')}
           >
-            <X size={17} />
+            <X size={16} />
           </button>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-3">
+        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-2">
           {loading ? (
-            <div className="flex h-56 flex-col items-center justify-center gap-2">
-              <BrandHero size={40} />
+            <div className="flex h-44 flex-col items-center justify-center gap-2">
+              <BrandHero size={36} />
               <span className="text-[12px]" style={{ color: 'var(--ink-faint)' }}>{t('loading')}</span>
             </div>
           ) : (
             <>
-              <div className="space-y-2">
+              <div className="space-y-3">
                 {tuneRoles.map((role) => {
                   const d = drafts[role];
                   if (!d) return null;
+                  const o = orig[role];
+                  const roleDirty = !!o && (d.engine !== o.engine || d.modelId !== o.modelId || d.effort !== o.effort);
+                  const mOpts = modelOptionsFor(role);
+                  const curModel = d.modelId ? (mOpts.find((opt) => opt.value === d.modelId)?.label ?? d.modelId) : '';
                   const effortOpts = effortOptionsFor(role);
                   const hasEffort = effortOpts.length > 0;
-                  const curModel = modelLabel(d);
+                  // 总控档标注环节归属：当前环节（保存即重跑）/ 待执行（只落配置）/ 已过。
+                  const phase = overall ? tuneRolePhase(role, race.stage) : null;
                   return (
-                    <div key={role} className="rounded-2xl px-3 py-2.5" style={{ background: 'var(--bg-panel)' }}>
-                      {/* 角色行：图标 + 角色名 + 引擎 chip */}
-                      <div className="flex items-center gap-2">
-                        <EngineIcon engine={d.engine} size={14} />
-                        <span className="text-[12.5px] font-semibold" style={{ color: 'var(--ink)' }}>
-                          {roleName(role)}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setPicker({ role, field: 'engine' })}
-                          className="ml-auto flex min-w-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] transition active:scale-[0.97]"
-                          style={{ background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
-                        >
-                          <span className="truncate">{engineShortLabel(d.engine)}</span>
-                          <ChevronDown size={11} className="shrink-0" style={{ color: 'var(--ink-faint)' }} />
-                        </button>
-                      </div>
-                      {/* 模型 / 思考深度 chip 行 */}
-                      <div className="mt-2 flex gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => setPicker({ role, field: 'model' })}
-                          className="flex min-w-0 flex-[1.5] items-center gap-1 rounded-xl px-2.5 py-1.5 text-left transition active:scale-[0.98]"
-                          style={{ background: 'var(--bg-input)' }}
-                        >
-                          <span className="min-w-0 flex-1">
-                            <span className="block text-[9.5px] leading-none" style={{ color: 'var(--ink-faint)' }}>
-                              {t('model')}
+                    <div key={role} data-tune-role={role}>
+                      {!singleRole && (
+                        <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <span className="truncate text-[12px] font-semibold" style={{ color: 'var(--ink-soft)' }}>
+                              {roleName(role)}
                             </span>
+                            {phase && (
+                              <span
+                                data-tune-phase={phase}
+                                className="shrink-0 text-[10px] leading-none"
+                                style={{ color: 'var(--ink-faint)' }}
+                              >
+                                {t(PHASE_KEY[phase])}
+                              </span>
+                            )}
+                          </span>
+                          {roleDirty && (
+                            <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: 'var(--accent)' }} />
+                          )}
+                        </div>
+                      )}
+                      {/* 一体化分组卡片（契约 53）：移除灰盒套三白块 Box-in-Box，整行触碰响应 */}
+                      <div
+                        className="divide-y divide-[color-mix(in_srgb,var(--line)_45%,transparent)] overflow-hidden rounded-2xl bg-bg-panel/80"
+                        style={{ border: '1px solid color-mix(in srgb, var(--line) 45%, transparent)' }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            haptics.impact('light');
+                            setPicker({ role, field: 'engine' });
+                          }}
+                          className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition active:bg-bg-hover"
+                        >
+                          <span className="shrink-0 text-[13px]" style={{ color: 'var(--ink-soft)' }}>
+                            {t('engine')}
+                          </span>
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <EngineIcon engine={d.engine} size={14} className="shrink-0" />
+                            <span className="truncate text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
+                              {engineDisplayName(d.engine)}
+                            </span>
+                            <ChevronRight size={14} className="shrink-0" style={{ color: 'var(--ink-faint)' }} />
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            haptics.impact('light');
+                            setPicker({ role, field: 'model' });
+                          }}
+                          className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition active:bg-bg-hover"
+                        >
+                          <span className="shrink-0 text-[13px]" style={{ color: 'var(--ink-soft)' }}>
+                            {t('model')}
+                          </span>
+                          <span className="flex min-w-0 items-center gap-1.5">
                             <span
-                              className="mt-1 block truncate font-mono text-[11px] leading-[1.25]"
-                              style={{ color: curModel ? 'var(--ink-soft)' : 'var(--ink-faint)' }}
+                              className="truncate font-mono text-[12.5px]"
+                              style={{ color: curModel ? 'var(--ink)' : 'var(--ink-faint)' }}
                             >
                               {curModel || t('raceFireModelEmpty')}
                             </span>
+                            <ChevronRight size={14} className="shrink-0" style={{ color: 'var(--ink-faint)' }} />
                           </span>
-                          <ChevronRight size={11} className="shrink-0" style={{ color: 'var(--ink-faint)' }} />
                         </button>
+
                         <button
                           type="button"
-                          onClick={() => hasEffort && setPicker({ role, field: 'effort' })}
+                          onClick={() => {
+                            if (!hasEffort) return;
+                            haptics.impact('light');
+                            setPicker({ role, field: 'effort' });
+                          }}
                           disabled={!hasEffort}
-                          className={`flex min-w-0 flex-1 items-center gap-1 rounded-xl px-2.5 py-1.5 text-left transition active:scale-[0.98] ${
-                            !hasEffort ? 'opacity-40' : ''
-                          }`}
-                          style={{ background: 'var(--bg-input)' }}
+                          className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left transition active:bg-bg-hover disabled:cursor-default"
                         >
-                          <span className="min-w-0 flex-1">
-                            <span className="block text-[9.5px] leading-none" style={{ color: 'var(--ink-faint)' }}>
-                              {t('thinking')}
-                            </span>
-                            <span className="mt-1 block truncate text-[11px] leading-[1.25]" style={{ color: 'var(--ink-soft)' }}>
+                          <span className="shrink-0 text-[13px]" style={{ color: 'var(--ink-soft)' }}>
+                            {t('thinking')}
+                          </span>
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <span
+                              className="truncate text-[13px]"
+                              style={{ color: hasEffort ? 'var(--ink)' : 'var(--ink-faint)' }}
+                            >
                               {hasEffort ? d.effort || t('raceFireEffortDefault') : '—'}
                             </span>
+                            {hasEffort && (
+                              <ChevronRight size={14} className="shrink-0" style={{ color: 'var(--ink-faint)' }} />
+                            )}
                           </span>
-                          {hasEffort && <ChevronRight size={11} className="shrink-0" style={{ color: 'var(--ink-faint)' }} />}
                         </button>
                       </div>
                     </div>
@@ -351,25 +421,29 @@ export default function RaceTuneSheet({
                 })}
               </div>
 
-              {/* 生效说明（纯净排版，去嵌套框） */}
-              <div className="mt-3 space-y-1 px-0.5 text-[10.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
-                <div>· {t('raceTuneHintRespawn')}</div>
-                <div>· {t('raceTuneHintAutoRerun')}</div>
-              </div>
+              <p className="mt-2.5 px-1 text-[11px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
+                {t(overall ? 'raceTuneHintOverall' : 'raceTuneHintRespawn')}
+              </p>
             </>
           )}
         </div>
 
-        {/* 底部保存钮：无硬线，实色主按钮 */}
-        <div className="shrink-0 px-4 pb-4 pt-1">
+        {/* 底部保存钮：未改动时保持柔和中性底色（防金色 40% 透明度发脏），有改动点亮强调色 */}
+        <div className="shrink-0 px-4 pb-4 pt-1.5">
           <button
             type="button"
             disabled={saving || loading || !dirty}
             onClick={() => void save()}
-            className="flex h-10 w-full items-center justify-center gap-1.5 rounded-xl text-[13px] font-semibold text-white transition active:scale-[0.99] disabled:opacity-40"
-            style={{ background: 'var(--accent)' }}
+            className={`flex h-10 w-full items-center justify-center gap-1.5 rounded-xl text-[13px] font-semibold transition active:scale-[0.99] ${
+              dirty && !loading ? 'text-white shadow-sm' : 'cursor-default'
+            }`}
+            style={
+              dirty && !loading
+                ? { background: 'var(--accent)' }
+                : { background: 'var(--bg-panel)', color: 'var(--ink-faint)' }
+            }
           >
-            {saving ? <BrandSpinner size={14} color="#fff" /> : <Check size={15} />}
+            {saving && <BrandSpinner size={14} color="#fff" />}
             {saving ? t('raceTuneSaving') : t('raceTuneSave')}
           </button>
         </div>

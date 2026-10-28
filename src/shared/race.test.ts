@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { EngineId } from './types';
 import type { RaceRoleConfig } from './race';
-import { isWorkStage, raceAwaitingDecision, raceOutcome, raceResumeDirectly, raceTerminalNeedsAttention, readOnlyMode, resolveRoleMode, stageAccumulatedMs, tuneableRolesForStage } from './race';
+import { allTuneableRoles, isWorkStage, raceAwaitingDecision, raceOutcome, raceResumeDirectly, raceTerminalNeedsAttention, readOnlyMode, resolveRoleMode, stageAccumulatedMs, tuneableRolesForStage, tuneRolePhase } from './race';
 
 function cfg(engine: RaceRoleConfig['engine'], extra?: Partial<RaceRoleConfig>): RaceRoleConfig {
   return { engine, modelId: 'm', ...extra };
@@ -296,5 +296,59 @@ describe('tuneableRolesForStage（按环节可调角色真源）', () => {
     for (const st of ['config', 'planning', 'rebuttal', 'judging', 'building', 'auditing', 'repairing', 'done'] as const) {
       expect(tuneableRolesForStage(st)).not.toContain('preJudge');
     }
+  });
+});
+
+/**
+ * 整场总控档（契约 350 全局档）：允许**提前**配置后续环节角色
+ *（「提前更改执行选手，不用等到执行环节再改」）。编排器 updateRole 在非对应
+ * 环节本来就走「只落配置」分支，可调性由 `raceCommandAllowed`（NOT_DONE）决定。
+ */
+describe('allTuneableRoles（整场总控真源）', () => {
+  it('任意工作阶段 → 全部角色（选手 + 裁判 + 执行者 + 审计）', () => {
+    for (const st of ['config', 'planning', 'rebuttal', 'judging', 'building', 'auditing', 'repairing'] as const) {
+      expect(allTuneableRoles(st)).toEqual(['racerA', 'racerB', 'racerC', 'judge', 'builder', 'auditor']);
+    }
+  });
+
+  it('已剔除选手不列（与编排器一致）', () => {
+    expect(allTuneableRoles('planning', ['racerB'])).toEqual(['racerA', 'racerC', 'judge', 'builder', 'auditor']);
+  });
+
+  it('done → 空集（updateRole 的门是 NOT_DONE，列出来只会点了没反应）', () => {
+    expect(allTuneableRoles('done')).toEqual([]);
+  });
+
+  it('preJudge 永不出现在总控集合（编排器内部临时角色）', () => {
+    expect(allTuneableRoles('judging')).not.toContain('preJudge');
+  });
+});
+
+describe('tuneRolePhase（角色相对当前环节的位置）', () => {
+  it('规划：选手当前，裁判/执行者/审计待执行', () => {
+    expect(tuneRolePhase('racerA', 'planning')).toBe('current');
+    expect(tuneRolePhase('judge', 'planning')).toBe('upcoming');
+    expect(tuneRolePhase('builder', 'planning')).toBe('upcoming');
+    expect(tuneRolePhase('auditor', 'planning')).toBe('upcoming');
+  });
+
+  it('裁判融合：选手已收笔（past），裁判当前，执行者/审计待执行', () => {
+    expect(tuneRolePhase('racerB', 'judging')).toBe('past');
+    expect(tuneRolePhase('judge', 'judging')).toBe('current');
+    expect(tuneRolePhase('builder', 'judging')).toBe('upcoming');
+    expect(tuneRolePhase('auditor', 'judging')).toBe('upcoming');
+  });
+
+  it('执行：选手/裁判已过，执行者当前，审计待执行', () => {
+    expect(tuneRolePhase('racerA', 'building')).toBe('past');
+    expect(tuneRolePhase('judge', 'building')).toBe('past');
+    expect(tuneRolePhase('builder', 'building')).toBe('current');
+    expect(tuneRolePhase('auditor', 'building')).toBe('upcoming');
+  });
+
+  it('修复回环：执行者与审计都是当前（二者都在飞/待续）', () => {
+    expect(tuneRolePhase('builder', 'repairing')).toBe('current');
+    expect(tuneRolePhase('auditor', 'repairing')).toBe('current');
+    expect(tuneRolePhase('racerA', 'repairing')).toBe('past');
   });
 });

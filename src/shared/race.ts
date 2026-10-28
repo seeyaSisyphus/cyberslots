@@ -155,6 +155,70 @@ export function tuneableRolesForStage(
 }
 
 /**
+ * 「调整角色」**总控**入口的可调集合 —— 不按当前环节过滤，允许**提前**配置
+ * 后续环节的角色（契约 350 的全局档）。
+ *
+ * 为什么需要它：`tuneableRolesForStage` 按环节过滤是给**环节内快捷入口**用的
+ *（角色卡 ⚙ / 泳道头 / 停摆横幅），它导致用户在「规划」阶段改不了执行者 ——
+ * 只能等比赛真的跑到执行环节，或者先撞停一次。而编排器 `updateRole` 本来就在
+ * 非对应环节「只落配置」（`updateBuilder` / `updateAuditor` / `updateJudge`
+ * 都有 `if (stage !== 'x' && stage !== 'repairing') return;` 的纯落盘分支），
+ * 提前配置是**天然支持**的能力，前端无权把它锁死。
+ *
+ * 顺序与界面呈现一致：选手 A/B/C（已剔除的不列）→ 裁判 → 执行者 → 审计；
+ * `preJudge`（编排器内部临时角色）永不出现在这里。
+ *
+ * `done` 返回空集：`raceCommandAllowed` 对 `updateRole` 的门是 NOT_DONE，
+ * 赛马终结后再列角色只会让用户点了没反应。
+ */
+export function allTuneableRoles(stage: RaceStage, eliminated?: readonly RaceRole[]): RaceRole[] {
+  if (stage === 'done') return [];
+  const racers = RACER_ROLES.filter((r) => !eliminated?.includes(r));
+  return [...racers, 'judge', 'builder', 'auditor'];
+}
+
+/** 角色相对当前环节的位置（仅用于界面标注「当前环节 / 待执行 / 已过」）。 */
+export type TuneRolePhase = 'current' | 'upcoming' | 'past';
+
+/** 每个角色**实际工作**的环节（repairing 是执行者与审计的共同回环）。 */
+const ROLE_WORK_STAGES: Record<RaceRole, readonly RaceStage[]> = {
+  racerA: ['planning', 'rebuttal'],
+  racerB: ['planning', 'rebuttal'],
+  racerC: ['planning', 'rebuttal'],
+  judge: ['judging'],
+  builder: ['building', 'repairing'],
+  auditor: ['auditing', 'repairing'],
+  preJudge: ['judging'],
+};
+
+/** 环节线性序（repairing 视作 auditing 位；只用于「前后」比较）。 */
+const TUNE_PHASE_RANK: Record<RaceStage, number> = {
+  config: 0,
+  planning: 1,
+  rebuttal: 2,
+  judging: 3,
+  building: 4,
+  auditing: 5,
+  repairing: 5,
+  done: 6,
+};
+
+/**
+ * 角色在本场赛马中的环节归属：`current` = 本环节实际在工作（改它保存即重跑
+ * 该步）；`upcoming` = 后续环节角色（只落配置，进入该环节时生效）；
+ * `past` = 已过环节（改动只对后续「重跑规划 / 修复回环」生效）。
+ *
+ * 不用 `tuneableRolesForStage` 判 current：那张表在 judging 里也列出选手
+ *（供「重跑规划」前置调整），但选手此时已收笔，标成「当前环节」会误导。
+ */
+export function tuneRolePhase(role: RaceRole, stage: RaceStage): TuneRolePhase {
+  const works = ROLE_WORK_STAGES[role];
+  if (works.includes(stage)) return 'current';
+  const first = Math.min(...works.map((s) => TUNE_PHASE_RANK[s]));
+  return first > TUNE_PHASE_RANK[stage] ? 'upcoming' : 'past';
+}
+
+/**
  * 终局性质 —— 一场赛马**为什么**结束。与 `stage`（跑到哪一步）正交：
  * `stage === 'done'` 只说明「不再有引擎工作」，说不出「是交付了、被人放行了、
  * 还是修复预算烧完了」。

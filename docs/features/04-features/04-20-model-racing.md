@@ -404,4 +404,29 @@
 - 移动端生产打包：`npx vite build` 生产构建成功；
 - 按契约 417 **未跑全量**。**待用户实测**：手机端在赛马裁判阶段查看初审推荐条与最终方案卡，确认无多层白框嵌套、批注框输入文字即时切换主按钮、点击初审条整行直接打开详情抽屉。
 
+## 赛马「调整角色」入口收敛为顶栏整场总控 + 角色卡聚焦（2026-10-28 追加）
+
+**背景与判据（功能设计遗漏收口）**：
+用户提出三连问：「怎么给双端赛马设计一个总体的调整角色的入口？手机端放右上角中止旁边？这样决策实施右边调整角色就不要了，重复了？就只剩每个选手卡自己的调整，和总控的调整？比如我提前更改执行选手，不用等到执行环节再改。」
+排查确认：① 「调整角色」入口此前只按**当前环节**规划（`tuneableRolesForStage`），于是规划阶段改不了执行者/审计 —— 用户必须等比赛真的跑到该环节，或先撞停一次；② 手机「参赛选手」「裁决与实施」分区标题右侧、桌面竞速泳道组头上方各挂一枚「调整角色」，与顶栏入口重复。判定为**功能设计遗漏收口**：可调集合只规划了「环节内」一档，漏了「整场总控」这一档；而编排器 `updateBuilder` / `updateAuditor` / `updateJudge` 在非对应环节本来就有「只落配置、不重跑」分支，提前配置是**底层天然支持**的能力，前端无权锁死。
+
+**收口改动**：
+1. **共享真源双档（`src/shared/race.ts`）**：
+   - `allTuneableRoles(stage, eliminated)` —— 总控档可调集合：选手 A/B/C（已剔除不列）+ 裁判 + 执行者 + 审计；`done` 返回空集（`raceCommandAllowed` 对 `updateRole` 的门是 NOT_DONE，列出来只会点了没反应）；`preJudge` 永不入列。
+   - `tuneRolePhase(role, stage)` —— 环节归属 `current` / `upcoming` / `past`，按「角色实际工作环节」（repairing 视作执行者与审计的共同回环）与线性秩比较得出，供界面标注；刻意不用 `tuneableRolesForStage` 判 current（那张表在 judging 也列选手，但选手此时已收笔）。
+   - `tuneableRolesForStage` 原样保留，仅服务环节内快捷入口。
+2. **顶栏总控（双端同位置 = 中止键左侧）**：
+   - 桌面 `src/renderer/src/components/race/RaceView.tsx` 顶栏加 `SlidersHorizontal`（`Tip` + `aria-label="调整整场角色"`），`stage !== 'done'` 常驻；`raceStore` 新增 `tuneOverall` 与 `openTuneOverall()`（独立 action，避免 `onClick={openTune}` 把 MouseEvent 当首参误判成总控档），`closeTune()` 一并复位。
+   - 手机 `mobile/src/pages/RacePage.tsx` 顶栏在同一位置加 32px 正圆钮（`h-8 w-8`，`!isTerminalStage` 常驻），与中止/继续组成右上操作区；页面态 `tuneOverall` 与全角色抽屉联动。
+3. **弹窗/抽屉双档（`RoleTuneDialog.tsx` / `RaceTuneSheet.tsx`）**：总控档角色集合走 `allTuneableRoles`、环节内档走 `tuneableRolesForStage`；总控档逐角色标注「当前环节 / 待执行 / 已过」徽标（`data-tune-phase`），标题挂「整场」胶囊，底部提示切换为「当前环节保存即重跑；后续环节只落配置、进入该环节时生效；已过环节待重跑规划/修复回环生效」。
+4. **删除重复分组入口**：手机两个分区标题右侧的「调整角色」与桌面 `DualLanes` 泳道组头上方的 `TuneEntryButton` 全部移除；角色卡/泳道头按角色 ⚙、`RaceLaneSheet` 抽屉头、打断/错误横幅入口一律保留。入口收敛为「顶栏总控（全集）+ 角色卡聚焦（单角色）」两类。
+5. **提前配置的事实链路**：`planning` 阶段保存执行者 → `updateBuilder` 走 `stage !== 'building' && stage !== 'repairing'` 早退，只落 `g.roles.builder`、不 spawn、不 cancel、不打断在飞回合；主链进入 building 时 `ensureRole` 按新配置建会话。
+6. **研发规范沉淀**：契约 94 补「整场总控为第二个例外」、契约 350 标题与正文改为「可调集合双档真源」（`allTuneableRoles` + `tuneRolePhase`）、契约 352 的 `TuneEntryButton` 覆盖面去掉「竞速泳道上方」；`node scripts/agents-md.mjs sync` 已重生成 `AGENTS.md` 索引区。
+
+**验证**：
+- 定向单测：`src/renderer/src/components/race/**` + `mobile/src/pages/RacePage.test.tsx` + `mobile/src/components/RaceTuneSheet.test.tsx` + `src/shared/race.test.ts` + `test/i18nParity.test.ts` 共 **22 文件 / 248 例全绿**（新增：总控列全角色、三档环节徽标、`done` 空集、顶栏入口点击开总控档、分组入口已不存在）。
+- 主进程：`src/main/race/RaceOrchestrator.roleTune.test.ts` **12 例全绿**，新增 `T12`：规划阶段改 builder 只落配置（spawn/cancel/prompt 全 0），推进到 building 后 `spawns[0].engine === 'kimi'`。
+- `typecheck:web`（临时排除并发会话在途的 `src/shared/raceContext.ts`）零错误；`typecheck:mobile` / `typecheck:tests` 零错误；`typecheck:node` 仅剩该并发文件 1 错。`npm run lint` 新增违规仅来自该文件。`scope:check` 18 个改动全部在声明面内。
+- 按契约 417 **未跑全量**。**待用户实测**：手机端赛马页右上角滑杆位于中止键左侧；点开列出全部角色并带环节徽标；规划阶段改执行者保存后当前回合不被打断，进入执行环节执行者泳道显示新引擎；「参赛选手」「裁决与实施」标题右侧不再有「调整角色」。
+
 > [← 返回总览](../index.md)

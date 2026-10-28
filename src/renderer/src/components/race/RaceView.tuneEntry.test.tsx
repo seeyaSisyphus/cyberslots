@@ -86,6 +86,7 @@ async function mount(g: RaceGroup, opts: { preJudging?: boolean } = {}): Promise
     races: { [g.id]: g },
     activeRaceId: g.id,
     tuneOpen: false,
+    tuneOverall: false,
     errors: {},
     preJudging: opts.preJudging ? { [g.id]: true } : {},
   });
@@ -159,5 +160,42 @@ describe('RaceView · 调整角色入口全环节覆盖', () => {
   it('done：无可调角色 → 不出现入口', async () => {
     const c = await mount(race({ stage: 'done', finalPlan: '# 方案', delivered: true }));
     expect(tuneEntries(c)).toHaveLength(0);
+  });
+});
+
+/**
+ * 顶栏整场总控（2026-10-28 用户裁决）：全角色一次可调、可提前配置后续环节；
+ * 与手机端顶栏同位置（中止左侧）。分区标题栏的重复入口已删除 —— 入口只剩
+ * 「顶栏总控」+「角色卡/泳道头聚焦 ⚙」两类。
+ */
+describe('RaceView · 顶栏整场总控', () => {
+  const globalEntry = (c: HTMLElement): HTMLButtonElement | null =>
+    c.querySelector('button[aria-label="调整整场角色"]') as HTMLButtonElement | null;
+
+  it('planning：顶栏总控常驻，点击以总控档打开弹窗', async () => {
+    const c = await mount(race({ stage: 'planning' }));
+    const btn = globalEntry(c);
+    expect(btn, '顶栏应有整场总控入口').not.toBeNull();
+    await act(async () => {
+      btn!.click();
+    });
+    expect(useRaceStore.getState().tuneOpen).toBe(true);
+    expect(useRaceStore.getState().tuneOverall).toBe(true);
+  });
+
+  it('分区标题栏不再重复挂「调整角色」（只留角色卡聚焦 ⚙）', async () => {
+    const c = await mount(race({ stage: 'planning' }));
+    // 泳道级 ⚙ 仍在（每选手一个，aria-label 为「⚙ 调整角色」）
+    const laneEntries = Array.from(c.querySelectorAll('button')).filter((b) =>
+      (b.getAttribute('aria-label') ?? '').includes('调整角色'),
+    );
+    expect(laneEntries.length).toBeGreaterThanOrEqual(2);
+    // 曾经的泳道组头上方那枚带文案入口已删（文案「⚙ 调整角色」不再出现在页面里）
+    expect(Array.from(c.querySelectorAll('button')).filter((b) => (b.textContent ?? '').includes('⚙ 调整角色'))).toHaveLength(0);
+  });
+
+  it('done：已终结 → 顶栏总控隐藏（updateRole 门是 NOT_DONE）', async () => {
+    const c = await mount(race({ stage: 'done', finalPlan: '# 方案', delivered: true }));
+    expect(globalEntry(c)).toBeNull();
   });
 });

@@ -218,15 +218,24 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const [artifactKind, setArtifactKind] = useState<RemoteRaceArtifactKind | null>(null);
   const [artifactTitle, setArtifactTitle] = useState('');
   const [tuneOpen, setTuneOpen] = useState(false);
-  // 从角色卡/执行过程抽屉进入时预聚焦该角色（RaceTuneSheet focusRole）。
+  // 从角色卡/执行过程抽屉进入时预聚焦该角色（RaceTuneSheet focusRole）；
+  // 顶栏总控为全角色（可提前配置后续环节）。
   const [tuneRole, setTuneRole] = useState<RemoteRaceRole | null>(null);
+  const [tuneOverall, setTuneOverall] = useState(false);
   const openTuneFor = (role?: RemoteRaceRole): void => {
     setTuneRole(role ?? null);
+    setTuneOverall(false);
+    setTuneOpen(true);
+  };
+  const openTuneOverall = (): void => {
+    setTuneRole(null);
+    setTuneOverall(true);
     setTuneOpen(true);
   };
   const closeTune = (): void => {
     setTuneOpen(false);
     setTuneRole(null);
+    setTuneOverall(false);
   };
   // 错误横幅手动关闭（仅隐藏提示；重试入口仍在横幅/泳道重试钮上），
   // 换一场赛马或错误内容变化时自动复位。
@@ -504,8 +513,6 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
 
   // 产物区（顺序由 rolesFirst 决定：执行期在角色区之后，完赛期在最前）。
   const rolesFirst = !isTerminalStage(race.stage);
-  // 环节级「调整角色」入口：可调集合走共享真源，打断态让位给页面横幅（契约 352）。
-  const tuneable = tuneableRolesForStage(race.stage, race.eliminated);
   const artifactsSection = artifactGroups.totalCount > 0 && (
     <div className="mb-3">
       <div className="mb-1.5 px-0.5 text-[10.5px] font-medium uppercase tracking-wider text-ink-faint">
@@ -543,6 +550,19 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
           <span className="mr-1 inline-block select-none">🏇</span>
           <span>{race.prompt}</span>
         </h1>
+        {/* 整场总控（契约 350 全局档）：全角色一次可调，允许提前配置后续环节。
+            与桌面顶栏同位——中止/继续左侧，两者都是顶栏操作区。 */}
+        {!isTerminalStage(race.stage) && (
+          <button
+            type="button"
+            onClick={openTuneOverall}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+            aria-label={t('raceTuneAdjustGlobal')}
+            title={t('raceTuneAdjustGlobal')}
+          >
+            <SlidersHorizontal size={15} />
+          </button>
+        )}
         {!isTerminalStage(race.stage) && (
           <button
             type="button"
@@ -827,15 +847,6 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
               <span className="text-[10.5px] font-medium uppercase tracking-wider text-ink-faint">
                 {t('raceSectionRacers')}
               </span>
-              {!race.interrupted && racerRoles.some((r) => tuneable.includes(r)) && (
-                <button
-                  type="button"
-                  onClick={() => openTuneFor()}
-                  className="flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-0.5 text-[10.5px] text-ink-faint transition active:scale-95 active:bg-bg-hover active:text-ink"
-                >
-                  <SlidersHorizontal size={11} /> {t('raceTuneAdjust')}
-                </button>
-              )}
             </div>
             <div className="space-y-2">
               {racerRoles.map((role) => {
@@ -957,15 +968,6 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
               <span className="text-[10.5px] font-medium uppercase tracking-wider text-ink-faint">
                 {t('raceSectionExecution')}
               </span>
-              {!race.interrupted && executionRoles.some((r) => tuneable.includes(r)) && (
-                <button
-                  type="button"
-                  onClick={() => openTuneFor()}
-                  className="flex shrink-0 items-center gap-1 rounded-lg px-1.5 py-0.5 text-[10.5px] text-ink-faint transition active:scale-95 active:bg-bg-hover active:text-ink"
-                >
-                  <SlidersHorizontal size={11} /> {t('raceTuneAdjust')}
-                </button>
-              )}
             </div>
             <div className="space-y-2">
               {executionRoles.map((role) => {
@@ -1081,8 +1083,14 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         onClose={() => setArtifactKind(null)}
       />
 
-      {/* 调整选手/裁判抽屉（改引擎/模型/思考深度，保存即生效） */}
-      <RaceTuneSheet race={race} open={tuneOpen} onClose={closeTune} focusRole={tuneRole ?? undefined} />
+      {/* 调整角色抽屉（改引擎/模型/思考深度，保存即生效）；总控档列全角色 */}
+      <RaceTuneSheet
+        race={race}
+        open={tuneOpen}
+        onClose={closeTune}
+        focusRole={tuneRole ?? undefined}
+        overall={tuneOverall}
+      />
     </div>
   );
 }

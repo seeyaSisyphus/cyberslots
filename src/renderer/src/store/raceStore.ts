@@ -26,8 +26,10 @@ interface RaceState {
   raceViews: Record<string, string | undefined>;
   /** 发起面板（Composer 🏇 入口打开的配置对话框）。 */
   setupOpen: boolean;
-  /** 选手配置调整弹窗（重试前改 A/B 引擎/模型/思考档）。 */
+  /** 角色配置调整弹窗（按当前环节 / 整场总控两档）。 */
   tuneOpen: boolean;
+  /** 总控档：列全部角色，允许提前配置后续环节（环节内快捷入口为 false）。 */
+  tuneOverall: boolean;
   /** raceId → 最近一次编排错误（视图顶部横幅展示）。 */
   errors: Record<string, string | undefined>;
   /** raceId → 整场赛马中止请求在途（顶栏中止按钮进行中态）。 */
@@ -73,6 +75,8 @@ interface RaceState {
   /** 审计未通过时由用户人工放行：接受当前实现并交付。 */
   overrideAudit(): Promise<void>;
   openTune(): void;
+  /** 顶栏总控：列全部角色（可提前配置后续环节角色）。 */
+  openTuneOverall(): void;
   closeTune(): void;
   /** 手动关闭错误横幅（仅清本地展示态，不影响主进程编排；阶段重试
    *  入口仍在各泳道的「重试」按钮上）。 */
@@ -263,6 +267,7 @@ export const useRaceStore = create<RaceState>((set, get) => ({
   raceViews: {},
   setupOpen: false,
   tuneOpen: false,
+  tuneOverall: false,
   errors: {},
   cancelling: {},
   preJudging: {},
@@ -416,11 +421,15 @@ export const useRaceStore = create<RaceState>((set, get) => ({
   },
 
   openTune() {
-    set({ tuneOpen: true });
+    set({ tuneOpen: true, tuneOverall: false });
+  },
+
+  openTuneOverall() {
+    set({ tuneOpen: true, tuneOverall: true });
   },
 
   closeTune() {
-    set({ tuneOpen: false });
+    set({ tuneOpen: false, tuneOverall: false });
   },
 
   dismissError() {

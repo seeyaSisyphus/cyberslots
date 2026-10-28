@@ -1373,6 +1373,12 @@ export interface MobileTranslations {
     raceTuneSaving: string;
     raceTuneSaved: string;
     raceTuneHintRespawn: string;
+    raceTuneHintOverall: string;
+    raceTuneAdjustGlobal: string;
+    raceTuneOverallBadge: string;
+    raceTunePhaseCurrent: string;
+    raceTunePhaseUpcoming: string;
+    raceTunePhasePast: string;
     raceTuneHintAutoRerun: string;
     raceNotInstalled: string;
     raceRestartPlanning: string;

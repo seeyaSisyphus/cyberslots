@@ -13,10 +13,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RemoteRaceGroup } from '../rpc/protocol';
 
-
-
-const globalTarget = globalThis as typeof globalThis & { ResizeObserver: unknown };
-
 vi.mock('../rpc/client', async (importOriginal) =>
   (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal(), {
     // races 由用例驱动（直接 setState），故按方法转发到 store 快照。
@@ -665,6 +661,13 @@ describe('RacePage · 打断态调整角色入口', () => {
       (b.textContent ?? '').includes('调整角色'),
     ) as HTMLButtonElement[];
 
+  /** 抽屉开合 / 目录拉取需要一次宏任务冲刷（Sheet 进场调度）。 */
+  async function flushMacrotask(): Promise<void> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, 0);
+    await promise;
+  }
+
   it('审计阶段被打断（无 error）→ 出现调整角色入口，点击打开调校抽屉', async () => {
     setRace(
       makeRace({
@@ -689,13 +692,14 @@ describe('RacePage · 打断态调整角色入口', () => {
       btn!.click();
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    // 抽屉 portal 到 body，头部「⚙ 调整角色」是唯一标记（页面按钮无 ⚙ 前缀）
-    expect(document.body.textContent).toContain('⚙ 调整角色');
+    // 抽屉展开（data-race-tune-sheet 挂载在 body 中）
+    expect(document.body.querySelector('[data-race-tune-sheet]')).not.toBeNull();
+    expect(document.body.textContent).toContain('调整角色');
   });
 
-  it('健康运行中（未 interrupted）→ 分组头与角色卡都有入口（预聚焦该角色）', async () => {
-    // 2026-10-27 用户裁决：执行期必须有「更改角色」入口。分组头给一个带文案的
-    // 环节级入口，角色卡再给一个按角色的 ⚙（保存即停该角色回合并按新配置重跑）。
+  it('健康运行中（未 interrupted）→ 顶栏总控 + 角色卡各一个入口（分组头不再重复）', async () => {
+    // 2026-10-28 用户裁决：分组头右侧的「调整角色」与顶栏总控重复，删除；
+    // 入口收敛为「顶栏整场总控」+「角色卡按角色 ⚙」两类。
     setRace(
       makeRace({
         stage: 'auditing',
@@ -708,16 +712,58 @@ describe('RacePage · 打断态调整角色入口', () => {
       root.render(<RacePage raceId="race-test-1" />);
     });
 
-    // 环节级入口（带文字「调整角色」）恰一个；打断横幅不在场。
-    expect(tuneButtons()).toHaveLength(1);
+    // 分组头文字入口已移除（顶栏总控覆盖全集）
+    expect(tuneButtons()).toHaveLength(0);
+    // 顶栏总控入口常驻
+    expect(container.querySelector('button[aria-label="调整整场角色"]')).not.toBeNull();
     // 角色卡图标入口出现，且点击即打开调校抽屉。
     const cardTune = Array.from(container.querySelectorAll('button[aria-label="调整角色"]')) as HTMLButtonElement[];
     expect(cardTune).toHaveLength(1);
     await act(async () => {
       cardTune[0]!.click();
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      await flushMacrotask();
     });
-    expect(document.body.textContent).toContain('⚙ 调整角色');
+    expect(document.body.querySelector('[data-race-tune-sheet]')).not.toBeNull();
+    expect(document.body.textContent).toContain('调整角色');
+  });
+
+  it('顶栏总控：点击列出全部角色（可提前配置后续环节执行者）', async () => {
+    setRace(
+      makeRace({
+        stage: 'planning',
+        roles: {
+          racerA: { engine: 'codex', modelId: 'm' },
+          racerB: { engine: 'kimi', modelId: 'k3' },
+          judge: { engine: 'codex', modelId: 'm' },
+          builder: { engine: 'codex', modelId: 'm' },
+          auditor: { engine: 'kimi', modelId: 'k3' },
+        },
+      }),
+    );
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+    const globalBtn = container.querySelector('button[aria-label="调整整场角色"]') as HTMLButtonElement | null;
+    expect(globalBtn).not.toBeNull();
+    await act(async () => {
+      globalBtn!.click();
+      await flushMacrotask();
+      await flushMacrotask();
+    });
+    const sheet = document.body.querySelector('[data-race-tune-sheet]');
+    expect(sheet).not.toBeNull();
+    // 规划阶段也能看到并提前配置执行者/审计
+    expect(document.body.querySelector('[data-tune-role="builder"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-tune-role="auditor"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-tune-role="builder"] [data-tune-phase]')?.getAttribute('data-tune-phase')).toBe('upcoming');
+  });
+
+  it('顶栏总控：done 隐藏（已终结无角色可调）', async () => {
+    setRace(makeRace({ stage: 'done', hasFinalPlan: true, delivered: true }));
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+    expect(container.querySelector('button[aria-label="调整整场角色"]')).toBeNull();
   });
 
   it('角色运行中：卡面提供「停止此角色」（单角色停止，不终止整场）', async () => {
@@ -902,9 +948,10 @@ describe('RacePage · 调整角色入口全环节覆盖', () => {
     await act(async () => {
       root.render(<RacePage raceId="race-test-1" />);
     });
-    return Array.from(container.querySelectorAll('button')).filter((b) =>
-      (b.textContent ?? '').includes('调整角色'),
-    ) as HTMLButtonElement[];
+    return Array.from(container.querySelectorAll('button')).filter((b) => {
+      const label = b.getAttribute('aria-label') ?? '';
+      return (b.textContent ?? '').includes('调整角色') || label.includes('调整角色');
+    }) as HTMLButtonElement[];
   }
 
   const STAGE_ROLES: Partial<Record<RemoteRaceGroup['stage'], Partial<RemoteRaceGroup>>> = {

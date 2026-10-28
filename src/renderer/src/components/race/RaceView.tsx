@@ -4,7 +4,7 @@
  * 收敛后角色会话仍是普通 session，可在侧栏继续使用（毕业机制）。
  */
 
-import { ArrowLeft, CircleAlert, ListChecks, Maximize2, MessageCircle, OctagonX, RotateCcw, Square, X } from 'lucide-react';
+import { ArrowLeft, CircleAlert, ListChecks, Maximize2, MessageCircle, OctagonX, RotateCcw, SlidersHorizontal, Square, X } from 'lucide-react';
 import { Tip } from '../Tip';
 import { useCallback, useEffect, useState } from 'react';
 
@@ -12,7 +12,7 @@ import { BrandHero, BrandSpinner } from '../brand';
 import { RaceHorse } from '../RaceHorse';
 
 import type { EngineId } from '@shared/types';
-import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
+import type { RaceGroup, RaceStage, RacerRole } from '@shared/race';
 import { RACER_ROLES, raceOutcome, stageAccumulatedMs as stageElapsedMs, tuneableRolesForStage } from '@shared/race';
 import { raceCommandAllowed } from '@shared/raceMachine';
 import { raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
@@ -97,6 +97,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
   const cancellingRace = useRaceStore((s) => !!s.cancelling[raceId]);
   const resumeRace = useRaceStore((s) => s.resumeRace);
   const openTune = useRaceStore((s) => s.openTune);
+  const openTuneOverall = useRaceStore((s) => s.openTuneOverall);
   const dismissError = useRaceStore((s) => s.dismissError);
   // 摘录回看（只读）：本场发令时确认过的用户要求，赛后仍可复现前提。
   const [seedOpen, setSeedOpen] = useState(false);
@@ -169,7 +170,6 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
   const shown = view?.stage ?? stage;
   const reviewRepair = view?.stage === 'repairing';
   // 回看中的那一轮（缺省 = 最新一轮）；只在看回环时有意义。
-  const repairHistory = race.repairHistory ?? [];
   const viewRepairRound = reviewRepair
     ? (view?.repairRound ?? race.repairRound)
     : 0;
@@ -217,6 +217,20 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
             >
               <ListChecks size={12} />
               {t('raceSeedReadback', { n: countSeedEntries(race.contextSeed) })}
+            </button>
+          </Tip>
+        )}
+        {/* 整场总控（契约 350 全局档）：全角色一次可调，允许提前配置后续环节；
+            与手机端顶栏同位置（中止左侧）。环节内快捷入口（角色卡 ⚙ / 泳道头 /
+            停摆横幅）保留，二者不重复：总控是全集，快捷入口是聚焦单个角色。 */}
+        {stage !== 'done' && (
+          <Tip content={t('raceTuneGlobalTitle')} side="bottom">
+            <button
+              onClick={openTuneOverall}
+              aria-label={t('raceTuneAdjustGlobal')}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+            >
+              <SlidersHorizontal size={13} />
             </button>
           </Tip>
         )}
@@ -439,12 +453,8 @@ function DualLanes({
         fill ? 'min-h-0 flex-1' : ''
       }`}
     >
-      {/* 环节上下文入口（契约 94）：竞速期也可调整选手，保存即停该选手回合并重跑。 */}
-      {!race.interrupted && (
-        <div className="mb-2 flex shrink-0 justify-end">
-          <TuneEntryButton onClick={openTune} compact />
-        </div>
-      )}
+      {/* 竞速期改选手走顶栏「整场总控」或各泳道自己的 ⚙：分组级再来一条
+          第三个入口属重复（2026-10-28 用户裁决）。 */}
       <div className={`flex min-w-0 gap-4 ${fill ? 'min-h-0 flex-1' : ''}`}>
         {racers.map((r, i) => {
         const id = race.sessions[r];
