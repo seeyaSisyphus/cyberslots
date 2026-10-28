@@ -9,7 +9,7 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowUpRight, ChevronRight, Eye, MessageSquarePlus } from 'lucide-react';
+import { ArrowUpRight, Eye, MessageSquarePlus } from 'lucide-react';
 
 import type { RaceGroup, RaceRole } from '@shared/race';
 import { preJudgeFailed, raceAwaitingDecision, raceResumeDirectly, raceTerminalNeedsAttention, stageAccumulatedMs as stageElapsedMs } from '@shared/race';
@@ -508,13 +508,10 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
         <button
           type="button"
           onClick={() => setOpen(!open)}
+          aria-expanded={open}
           className="flex min-w-0 flex-1 items-center gap-2 text-left transition hover:opacity-90"
         >
-          <ChevronRight
-            size={12}
-            className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`}
-          />
-          <span className="grid h-4 w-4 shrink-0 place-items-center rounded bg-accent-soft text-accent">
+          <span className="grid h-4 w-4 shrink-0 place-items-center text-accent">
             <RaceHorse size={11} />
           </span>
           <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">

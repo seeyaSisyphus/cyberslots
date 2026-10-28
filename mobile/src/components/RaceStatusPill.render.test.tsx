@@ -118,6 +118,14 @@ describe('MobileRaceStatusPill · Rail 行条行星 Loading 与排版重构测�
     );
     expect(dots.length).toBe(0);
 
+    // 4.5 赛马图标不挂背景色/圆底：只保留图标本体（2026-10-27 用户裁决）
+    const horseIcon = Array.from(container.querySelectorAll('span')).find((el) =>
+      (el.textContent ?? '').includes('🏇'),
+    );
+    expect(horseIcon).toBeTruthy();
+    expect(horseIcon!.className).not.toContain('rounded-full');
+    expect(horseIcon!.getAttribute('style')).toBeNull();
+
     // 5. 展开角色列表后，已完成的角色展示“已冲线 🏁”
     const toggleBtn = container.querySelector('button');
     await act(async () => {
@@ -317,9 +325,13 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
     // 点击横条展开
     const toggleBtn = container.querySelector('button');
     expect(toggleBtn).toBeTruthy();
+    // 行头不再挂左侧展开 chevron（2026-10-27 用户裁决：整行点击即展开/收起）。
+    expect(container.querySelector('.lucide-chevron-right')).toBeNull();
+    expect(toggleBtn?.getAttribute('aria-expanded')).toBe('false');
     await act(async () => {
       toggleBtn!.click();
     });
+    expect(toggleBtn?.getAttribute('aria-expanded')).toBe('true');
 
     // 原地展开的内容中呈现所有各环节产物
     const text = container.textContent ?? '';

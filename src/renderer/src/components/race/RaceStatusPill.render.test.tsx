@@ -119,6 +119,9 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
       root.render(<RaceStatusPill sessionId="parent-1" />);
     });
 
+    // 0. 赛马图标不挂背景色方块：只保留图标本体（2026-10-27 用户裁决）
+    expect(container.querySelector('.bg-accent-soft')).toBeNull();
+
     // 1. 标题正确展示三规划
     expect(container.textContent).toContain('三规划');
 
@@ -159,9 +162,13 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
 
     // 点击展开按钮
     const button = container.querySelector('button');
+    // 行头不再挂左侧展开 chevron（与手机端同构：整行点击即展开/收起）。
+    expect(container.querySelector('.lucide-chevron-right')).toBeNull();
+    expect(button?.getAttribute('aria-expanded')).toBe('false');
     await act(async () => {
       button?.click();
     });
+    expect(button?.getAttribute('aria-expanded')).toBe('true');
 
     // 展开区域应包含选手 A、B、C 的行
     expect(container.textContent).toContain('选手 A');

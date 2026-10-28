@@ -7,7 +7,7 @@
  */
 
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
-import { ArrowLeft, ArrowUpRight, ChevronRight, Eye, MessageSquarePlus } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, Eye, MessageSquarePlus } from 'lucide-react';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { EngineIcon } from './EngineIcon';
@@ -377,17 +377,7 @@ function RaceHorseOrbitIcon({
   interrupted?: boolean;
 }): JSX.Element {
   return (
-    <span
-      className={`relative flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
-        running ? 'ring-1 ring-accent/35 shadow-sm' : ''
-      }`}
-      style={{
-        background: running
-          ? 'color-mix(in srgb, var(--accent) 14%, var(--bg-hover))'
-          : 'var(--bg-hover)',
-      }}
-      aria-hidden
-    >
+    <span className="relative flex h-6 w-6 shrink-0 items-center justify-center" aria-hidden>
       <span className="text-[12px] leading-none select-none">🏇</span>
       {running ? (
         <PlanetOrbit targetSize={24} orbitRadius={14} />
@@ -567,12 +557,9 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
         <button
           type="button"
           onClick={handleRowClick}
+          aria-expanded={open}
           className="flex min-w-0 flex-1 items-center gap-2 text-left"
         >
-          <ChevronRight
-            size={12}
-            className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`}
-          />
           <RaceHorseOrbitIcon
             running={tone === 'running' && !race.interrupted}
             tone={tone}
