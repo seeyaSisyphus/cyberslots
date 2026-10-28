@@ -167,4 +167,48 @@ describe('对话页与输入框精修验证', () => {
 
     await act(async () => root.unmount());
   });
+
+  it('当会话存在 runtime.retry 但无真实行条时，严禁渲染空壳 TopRails 容器（根除输入框上方幽灵灰线）', async () => {
+    const now = 1_700_000_000_000;
+    useRemoteStore.setState({
+      connState: 'ready',
+      sessionsLoaded: true,
+      sessions: [
+        { id: 's-retry-clean', title: '测试干净重试会话', engine: 'deepseek', status: 'idle', cwd: '/proj', updatedAt: now, createdAt: now } as never,
+      ],
+      queues: {},
+    });
+    vi.spyOn(client, 'call').mockImplementation((method: string) => {
+      if (method === 'session.getMeta') {
+        return Promise.resolve({ id: 's-retry-clean', title: '测试干净重试会话', engine: 'deepseek', status: 'idle', cwd: '/proj', modelId: 'deepseek', createdAt: now, updatedAt: now });
+      }
+      if (method === 'session.getRuntime') {
+        return Promise.resolve({
+          models: { current: 'deepseek', available: ['deepseek'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+          retry: { count: 1, max: 3, phase: 'exhausted' },
+        });
+      }
+      if (method === 'session.getMessagesTail' || method === 'session.getMessages') {
+        return Promise.resolve({ total: 0, items: [] });
+      }
+      return Promise.resolve({});
+    });
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<SessionPage sessionId="s-retry-clean" />);
+    });
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 40);
+      await promise;
+    });
+
+    // 无真实行条时，TopRails 容器绝对不能存在于 DOM 中（消除 2px 灰线空壳）
+    const railContainer = host.querySelector('.session-top-rails, .rail-in, .rail-out');
+    expect(railContainer).toBeNull();
+
+    await act(async () => root.unmount());
+  });
 });

@@ -44,13 +44,13 @@
 
 ### 2.3 对话页输入卡与行条同宽独立悬浮
 
-- **`TopRails` 独立悬浮轻胶囊**：
+- **`TopRails` 独立悬浮轻胶囊与幽灵灰线根除（BP-UI-008）**：
   - 移除原先与圆角冲突的 `mx-[18px]` 凸台与直接焊死削角拼接；
-  - TopRails 采用独立的 `mb-1.5 overflow-hidden rounded-2xl`，与下方输入卡保持 `6px` 呼吸留白与同宽布局，外表轻薄通透。
+  - TopRails 采用独立的 `mb-1.5 overflow-hidden rounded-2xl`，与下方输入卡保持 `6px` 呼吸留白与同宽布局，外表轻薄通透；
+  - **根除输入框上方 2px 幽灵灰线**：`SessionPage.tsx` 此前在 `railsActive` 门控中误塞入 `!!runtime?.retry`（TopRails 实际并无重试条目），导致带重试快照的会话挂载了无子组件的空外壳，带边框塌陷为 2px 灰线。修复彻底剔除该幽灵门控，并给容器挂载 `empty:hidden` 双重防御。
 - **输入框完整四向饱满大胶囊**：
   - 输入框外框始终保持完整的四向 `24px` 超椭圆大圆角（`rounded-modal`），彻底消除被上层行条削平顶角的矩形面板感；
   - 手机触屏端占位符精简为纯净的 `输入消息…`（`Message…`），移除桌面端特定的「Enter 发送」文案。
-
 ### 2.4 流内文件编辑卡（`EditCard`）轻量减重
 
 - **对齐桌面端几何尺度**：
@@ -93,9 +93,9 @@
 - **定向单元测试**：
   - `HomePage.throttle.test.tsx`：6/6 通过（含默认 10 棵、25 棵跃迁、点两次全展、活跃会话永不截断）；
   - `SessionCard.homeRefine.test.tsx`：6/6 通过（含时间最右贯通对齐、赛马标紧挨时间左侧）；
-  - `SessionPage.sessionRefine.test.tsx`：3/3 通过（含 EditCard 轻量减重、ContextRing 闭合底轨、发送钮同构）；
+  - `SessionPage.sessionRefine.test.tsx`：4/4 通过（含 EditCard 轻量减重、ContextRing 闭合底轨、发送钮同构、以及无真实行条时严禁挂载 TopRails 容器）；
   - `TurnParts.edit.test.tsx`：10/10 通过；
-  - `ChangesStatusPill.test.tsx` / `SwipeRail.test.tsx` 等共 **49 例相关单测全绿**。
+  - `ChangesStatusPill.test.tsx` / `SwipeRail.test.tsx` 等共 **50 例相关单测全绿**。
 - **全量门禁与棘轮**：
   - `npm run typecheck`（node + web + mobile + tests）全部通过；
   - `node scripts/arch-budget-guard.mjs` 零违规通过（`SessionPage.tsx` 分支与字节数双降）；

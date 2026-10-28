@@ -3937,8 +3937,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     showChangesPill ||
     showTowerPill ||
     showShadowRefusalPill ||
-    showCtxOverflowPill ||
-    !!runtime?.retry;
+    showCtxOverflowPill;
   const railsVis = useEnterLeave(railsActive, 200);
   // rails 行条只承载待合流提交/冲突的强提醒，未提交改动仅以徽标金色轻提示。
   // 徽标色调唯一数据源 = remoteStore.pendingMerge 共享快照（同桌面 Sidebar
@@ -5551,7 +5550,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         {/* 输入框上方的独立轻量悬浮行条卡：留 6px 呼吸间距，绝不削平输入框圆角 */}
         {railsVis.mounted && (
           <div
-            className={`mb-1.5 overflow-hidden rounded-2xl ${railsVis.leaving ? 'rail-out' : 'rail-in'}`}
+            className={`mb-1.5 empty:hidden overflow-hidden rounded-2xl ${railsVis.leaving ? 'rail-out' : 'rail-in'}`}
             style={{
               border: '1px solid color-mix(in srgb, var(--line) 55%, transparent)',
               background: 'color-mix(in srgb, var(--bg-panel) 85%, var(--bg))',

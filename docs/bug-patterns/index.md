@@ -40,6 +40,7 @@
 | BP-UI-005 | 弹窗遮罩手写 bg-black/*，浅色模式呈水泥灰/泥浆黑脏块 | 5 | ui | LayerSurface 作用域默认遮罩 + ui-guard U8 静态零容忍门禁 | ✅ 静态守卫 | 2026-10-24 |
 | BP-UI-006 | 弹层卡片自身 transform 动画结束，整片重光栅闪一下 | 1 | ui | 位移迁全视口常驻 will-change:transform 轨道，卡片只保 opacity | ✅ 结构锚点/CDP | 2026-10-26 |
 | BP-UI-007 | 中止后已停止下方残留半截 Working…，公告又误开在途 | 2 | ui | 尾行重绘与渲染共用真实可见性；会话公告不重开在途 | ✅ 单测锚点 | 2026-10-27 |
+| BP-UI-008 | TopRails 门控误收未呈现项，无内容时外框塌陷为 2px 灰线 | 1 | ui | railsActive 剔除未呈现项 + 外框挂载 empty:hidden 双重防御 | ✅ 单测锚点 | 2026-10-28 |
 
 ## 归档
 
