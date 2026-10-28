@@ -38,5 +38,18 @@ export function useEnterLeave(open: boolean, ms = 200): { mounted: boolean; leav
     }, ms);
   }, [open, mounted, ms]);
 
+  // 卸载必须清定时器（红线）：离场动画途中组件被卸载（关宿主 / 切页 / 测试收尾），
+  // 残留的 setTimeout 会在**环境已销毁之后**再跑一次 setState —— React 取事件优先级
+  // 要读 `window`，于是抛 `ReferenceError: window is not defined`。在 vitest 里这是
+  // **unhandled error**：用例全绿也把退出码打成 1（2026-10-27 dist 打包实测）。
+  useLayoutEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
+
   return { mounted, leaving };
 }
