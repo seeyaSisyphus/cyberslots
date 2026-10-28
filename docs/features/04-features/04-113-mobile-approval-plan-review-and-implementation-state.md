@@ -160,6 +160,17 @@ export function PermissionWaitRow({
 ### 后续演进（2026-09-11 贴底大抽屉升级与主次按钮收口）
 
 2026-09-11 进一步收口计划评审弹窗体验：此前实现虽引入了 Markdown 排版，但仍受制于 float 居中小浮窗（四周留白）、固定 `max-h-60`（240px）高度封死、多层嵌套方盒以及 3 颗大按钮纵向堆叠占地。现已全面重构升级为 `85vh` 贴底通栏大抽屉（`Sheet dock`）、自适应弹性撑满、去嵌套框通铺、顶栏清洗底层工具名噪音、首行金色全宽主操作「批准并执行」+ 次行横向双列并排次级操作，详见专属模块文档 [04-139-mobile-plan-review-dock-sheet-and-actions-parity.md](04-139-mobile-plan-review-dock-sheet-and-actions-parity.md)。
+### 后续演进（2026-10-28 审批结算与按钮顺序）
+
+手机端 OMP 原生审批（`Approve` / `Deny`）补上本地结算与动作排序，根除「点允许后卡片不消失、再点没反应」与「允许按钮在左」：
+
+- **背景与根因**：用户附截图报「浏览器权限点允许后申请卡还在、点击也没反应，退出对话再进又点一次允许，再退出回去才不见；同一对话又弹浏览器权限申请，点允许后立刻又弹，一共三个；允许按钮应该在右边」。核对确认：① `approval.respond` 成功后没有本地结算，卡片继续留在 `remoteStore.approvals` 等主进程 `resolved` 推送 —— 推送丢失/延迟时卡片既在、又因已答/在途态不可再点；重进会话重新水合才消失。② 已答历史 permission 消息仍按「等待审批」渲染 `PermissionWaitRow`，把已回答的历史显示成待办。③ 非提问卡按协议返回顺序平铺选项，`Approve` 可能排在左侧，与「允许在右」的通用动作习惯相反。三连弹经消息库核对是三个不同 `requestId` 的原生审批（对应三次真实调用），不是同一张卡重复提交。
+- **乐观结算（`mobile/src/components/ApprovalCard.tsx`）**：`respond()` 在 `client.call('approval.respond', …)` 成功后立即从 `useRemoteStore.approvals` 过滤掉当前 `sessionId + requestId`；失败路径不结算，卡片保留可重试。主进程后续 `resolved` 推送仍是幂等对账，不依赖它才能消失。
+- **历史去 Waiting（`mobile/src/components/StreamItems.tsx`）**：`kind === 'permission'` 且 `answeredOptionId !== undefined` 的流项直接不渲染 `PermissionWaitRow`，已答记录不再出现「Waiting for approval」。
+- **按钮顺序（同文件）**：非提问卡用稳定排序 `allow_once`(2) > `allow_always`(1) > 其余(0)，拒绝/取消类在左、允许类在右、`allow_once` 主操作最右；`KIND_MAIN` 主按钮样式不变，提问卡选项顺序不动。
+- **验证**：`ApprovalCard.test.tsx` 新增「RPC 成功立即乐观移除」「RPC 失败保留供重试」「拒绝在左、允许在右」3 例，`StreamItems.memo.test.tsx` 新增已答 permission 不渲染 Waiting 锚点，两文件 **30 例全绿**；契约 203 反向破坏（移除乐观结算 / 恢复原顺序 / 移除历史 guard）均实际转红后恢复；`typecheck:mobile` / `typecheck:tests` 通过，定向 `oxlint` 0 警告 0 错误。**待用户实测**：手机端点「允许」后卡片立即消失；已答历史不再显示 Waiting；允许按钮位于右侧，拒绝在左。
+
 ---
+
 
 > [← 返回功能索引](../index.md)

@@ -68,15 +68,21 @@ type AdapterInternals = {
   handleFrame(frame: Json): void;
   transport: FakeTransport | undefined;
   engineSessionId: string;
+  activeTurn: { id: number; host: boolean; startedAt: number; backgroundPending: boolean } | undefined;
   overrideResumePath: string | undefined;
-  spawnEngine: () => Promise<void>;
+  approvalMode: {
+    beforePrompt(): Promise<void> | undefined;
+    noteSpawned(mode: PermissionMode): void;
+  };
+  spawnEngine: () => Promise<PermissionMode>;
   hostTools: unknown;
   modelEfforts: string[] | undefined;
   ensureResumeModel(): Promise<void>;
-  spawnOptions(): { modelId?: string; resumeSessionId?: string };
+  spawnOptions(): { modelId?: string; resumeSessionId?: string; permissionMode: PermissionMode };
   bgLedger: { alive: number; pending: number; hasPending(): boolean };
   turnWatchdog: { resume(): void };
   applyThinkingLevel(effort: string): Promise<void>;
+  refreshContextUsage(origin: undefined): Promise<number | undefined>;
   onTurnWatchdogKill(): void;
   sendHostToolResult(id: string, outcome: Json): void;
 };
@@ -114,6 +120,7 @@ function makeAdapter(opts: Json = {}): {
   };
   const as = adapter as unknown as AdapterInternals;
   as.transport = transport;
+  as.approvalMode.noteSpawned(as.spawnOptions().permissionMode);
   return { adapter, as, events, transport };
 }
 
@@ -152,6 +159,17 @@ describe('OmpAdapter prompt 收口', () => {
     await p;
     expect(turnEnds(events)).toHaveLength(1);
     expect(turnEnds(events)[0]!.stopReason).toBe('end_turn');
+    void adapter.dispose();
+  });
+
+  it('无审批重启工作时 prompt 在首个 await 前同步投递', async () => {
+    const { adapter, as, transport } = makeAdapter();
+    const p = adapter.prompt('sync');
+    const request = transport.requests.find((r) => r.type === 'prompt');
+
+    expect(request).toBeDefined();
+    as.handleFrame(promptResultOk(String(request!.id)));
+    await p;
     void adapter.dispose();
   });
 
@@ -251,12 +269,156 @@ describe('OmpAdapter cancel 与审批档', () => {
     // 真实 spawnEngine 会挂接新传输；stub 必须同构（否则重启后的会话级握手无传输可用）。
     const spawn = vi.fn(async () => {
       as.transport = transport;
+      as.approvalMode.noteSpawned(as.spawnOptions().permissionMode);
+      return as.spawnOptions().permissionMode;
     });
     as.spawnEngine = spawn;
     await adapter.setMode('yolo');
     expect(transport.disposed).toBe(1);
     expect(spawn).toHaveBeenCalledTimes(1);
     expect(as.overrideResumePath).toBe('/tmp/omp-fixture/session.jsonl');
+    const args = buildOmpArgs({ cwd: '.', ...as.spawnOptions() });
+    expect(args).toContain('--auto-approve');
+    expect(args).not.toContain('always-ask');
+    void adapter.dispose();
+  });
+
+  it('在途回合切 yolo：不取消、等待期审批放行，回合收尾后才按新档重启', async () => {
+    const { adapter, as, events, transport } = makeAdapter({ permissionMode: 'default' });
+    as.engineSessionId = '/tmp/omp-fixture/session.jsonl';
+    as.activeTurn = { id: 1, host: false, startedAt: Date.now(), backgroundPending: false };
+    const spawn = vi.fn(async () => {
+      as.transport = transport;
+      as.approvalMode.noteSpawned(as.spawnOptions().permissionMode);
+      return as.spawnOptions().permissionMode;
+    });
+    as.spawnEngine = spawn;
+
+    as.handleFrame(bashApprovalSelect('req-before-switch', 'echo before'));
+    await adapter.setMode('yolo');
+
+    expect(spawn).not.toHaveBeenCalled();
+    expect(transport.disposed).toBe(0);
+    expect(transport.requests.some((r) => r.type === 'abort' || r.type === 'abort_and_restore_queue')).toBe(false);
+    expect(turnEnds(events)).toHaveLength(0);
+    expect(uiResponses(transport)).toContainEqual({ type: 'extension_ui_response', id: 'req-before-switch', value: 'Approve' });
+
+    as.handleFrame(bashApprovalSelect('req-after-switch', 'echo after'));
+    expect(uiResponses(transport)).toContainEqual({ type: 'extension_ui_response', id: 'req-after-switch', value: 'Approve' });
+    expect(permRequests(events).some((r) => r.requestId === 'req-after-switch')).toBe(false);
+
+    as.handleFrame({ type: 'session_settled' });
+    await as.approvalMode.beforePrompt();
+
+    expect(turnEnds(events)).toHaveLength(1);
+    expect(turnEnds(events)[0]!.stopReason).toBe('background');
+    expect(transport.disposed).toBe(1);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    const args = buildOmpArgs({ cwd: '.', ...as.spawnOptions() });
+    expect(args).toContain('--auto-approve');
+    expect(args).not.toContain('always-ask');
+    void adapter.dispose();
+  });
+
+  it('回合收尾后的下一条 prompt 等审批档重启完成再投递', async () => {
+    const { adapter, as, transport } = makeAdapter({ permissionMode: 'default' });
+    as.engineSessionId = '/tmp/omp-fixture/session.jsonl';
+    as.activeTurn = { id: 1, host: false, startedAt: Date.now(), backgroundPending: false };
+    let releaseSpawn: (() => void) | undefined;
+    const spawn = vi.fn(
+      () =>
+        new Promise<PermissionMode>((resolve) => {
+          releaseSpawn = () => {
+            as.transport = transport;
+            as.approvalMode.noteSpawned(as.spawnOptions().permissionMode);
+            resolve(as.spawnOptions().permissionMode);
+          };
+        }),
+    );
+    as.spawnEngine = spawn;
+
+    await adapter.setMode('yolo');
+    as.handleFrame({ type: 'session_settled' });
+    await flush();
+    const continued = adapter.prompt('continue');
+    await flush();
+
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(transport.requests.some((r) => r.type === 'prompt')).toBe(false);
+    releaseSpawn?.();
+    await as.approvalMode.beforePrompt();
+    await flush();
+    const promptRequest = transport.requests.find((r) => r.type === 'prompt');
+    expect(promptRequest).toBeDefined();
+    as.handleFrame(promptResultOk(String(promptRequest!.id)));
+    await continued;
+    void adapter.dispose();
+  });
+
+  it('effort 准备期间切档会等 prompt 收尾后再重启，不向旧进程投递', async () => {
+    const { adapter, as, transport } = makeAdapter({ permissionMode: 'default' });
+    as.engineSessionId = '/tmp/omp-fixture/session.jsonl';
+    let releaseThinking: (() => void) | undefined;
+    transport.request = async (command) => {
+      transport.requests.push(command);
+      if (command.type === 'set_thinking_level') {
+        await new Promise<void>((resolve) => {
+          releaseThinking = resolve;
+        });
+      }
+      return { success: true, data: {} };
+    };
+    const spawn = vi.fn(async () => {
+      as.transport = transport;
+      as.approvalMode.noteSpawned(as.spawnOptions().permissionMode);
+      return as.spawnOptions().permissionMode;
+    });
+    as.spawnEngine = spawn;
+
+    const running = adapter.prompt('effort race', undefined, 'max');
+    await flush();
+    await adapter.setMode('yolo');
+    expect(spawn).not.toHaveBeenCalled();
+
+    releaseThinking?.();
+    await flush();
+    const request = transport.requests.find((r) => r.type === 'prompt');
+    expect(request).toBeDefined();
+    as.handleFrame(promptResultOk(String(request!.id)));
+    await running;
+    await as.approvalMode.beforePrompt();
+
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(transport.disposed).toBe(1);
+    void adapter.dispose();
+  });
+});
+
+describe('OmpAdapter 上下文水位代际', () => {
+  it('fallback 在途时换代，不把正常销毁记成 context-usage-unavailable', async () => {
+    const { adapter, as, transport } = makeAdapter();
+    let rejectState: ((err: Error) => void) | undefined;
+    transport.request = async (command) => {
+      transport.requests.push(command);
+      if (command.type === 'get_session_stats') throw new Error('missing');
+      if (command.type === 'get_state') {
+        return new Promise<Json>((_, reject) => {
+          rejectState = reject;
+        });
+      }
+      return { success: true, data: {} };
+    };
+    const audit = vi.spyOn(compatAudit, 'record');
+    audit.mockClear();
+
+    const reading = as.refreshContextUsage(undefined);
+    await flush();
+    as.transport = undefined;
+    rejectState?.(new Error('disposed'));
+
+    await expect(reading).resolves.toBeUndefined();
+    expect(audit).not.toHaveBeenCalled();
+    audit.mockRestore();
     void adapter.dispose();
   });
 });
@@ -551,6 +713,8 @@ describe('OmpAdapter P1 评审修复锚点', () => {
     as.engineSessionId = '/tmp/omp-fixture/session.jsonl';
     as.spawnEngine = vi.fn(async () => {
       as.transport = transport;
+      as.approvalMode.noteSpawned(as.spawnOptions().permissionMode);
+      return as.spawnOptions().permissionMode;
     });
     await adapter.setMode('yolo');
     const types = transport.requests.map((r) => r.type);

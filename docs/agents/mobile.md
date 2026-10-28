@@ -168,3 +168,5 @@
 475. **移动端排序与筛选弹层语义分层与去卡中卡幽灵行契约（强制）**：移动端排序与视图弹层（`HomeFilterSheet`）必须严格按「视图置顶（满宽 Segmented 滑动胶囊）→ 排序方式（N 选 1 单选列表）→ 过滤规则（无底衬幽灵 Switch 行）」三段式展开；悬浮菜单白卡内严禁再套层 `bg-bg-panel` 灰底与 `divide-y` 分割线（去卡中卡与硬线，契约 1 / 2），过滤项一律采用透明行（`rounded-xl px-3 py-2 active:bg-bg-hover`），保证关态浅灰滑槽衬于纯白底时具备清晰对比度；平铺视图下空组过滤行常驻置灰禁用（`disabled + opacity-40`）并保留原偏好，严禁高度坍缩跳变；顶栏必须在非默认状态下露出重置入口（契约 234），底部严禁堆叠低频说明注脚（契约 38）。
 
 479. **移动端权限入口单档隐藏与未启动值域同源契约（强制）**：权限选择器可见性必须与桌面 `usePermissionModes().visible` 同口径 —— `available.length <= 1` 时整行不渲染（Pi 仅 `default`，严禁伪造 YOLO 或置灰不存在的档位），且隐藏权限行不得连坐 Plan / Goal / Tower；未启动 adapter 的跨端 runtime 投影 `current` 按 meta 收敛、`available` 必须取 `permissionModesFor(engine)` 完整值域，严禁只投 `[current]` 让其余引擎在手机端新建/恢复时只剩一个选项。
+
+482. **移动端非提问审批卡结算与动作顺序契约（强制）**：非提问审批卡（`ApprovalCard`）动作按钮必须按 `allow_once` > `allow_always` > 其余稳定排序 —— 拒绝/取消类在左、允许类在右、`allow_once` 主操作最右；`approval.respond` 成功后必须立即从 `remoteStore.approvals` 乐观移除当前 `sessionId + requestId`（失败保留供重试，严禁只等主进程 `resolved` 推送才消失），已答历史 permission 必须按 `answeredOptionId` 隐藏 `PermissionWaitRow`，严禁把已回答记录显示成待审批。

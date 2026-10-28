@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { ApprovalCard } from './ApprovalCard';
 import type { PendingApproval } from '../rpc/protocol';
-import { client } from '../store/remoteStore';
+import { client, useRemoteStore } from '../store/remoteStore';
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 describe('ApprovalCard 提问卡单行布局与桌面同构交互', () => {
@@ -724,6 +724,81 @@ describe('ApprovalCard 扩展 UI 提问卡（Pi placeholder / prefill）', () =>
     });
 
     callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+});
+
+describe('OMP 原生审批结算与按钮顺序', () => {
+  const nativeCard = (): PendingApproval => ({
+    sessionId: 'ses-omp',
+    requestId: 'omp-native-1',
+    isQuestion: false,
+    dangerous: true,
+    title: '允许工具 browser？',
+    createdAt: 1000,
+    options: [
+      { optionId: 'Approve', name: '允许', kind: 'allow_once' },
+      { optionId: 'Deny', name: '拒绝', kind: 'reject_once' },
+    ],
+  });
+
+  async function mount(card: PendingApproval): Promise<{ host: HTMLDivElement; root: ReturnType<typeof createRoot> }> {
+    useRemoteStore.setState({ approvals: [card] });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<ApprovalCard card={card} onDone={() => undefined} showSession={false} />);
+    });
+    return { host, root };
+  }
+
+  it('RPC 成功立即乐观移除当前审批，不等 resolved 推送', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockResolvedValue(undefined as never);
+    const card = nativeCard();
+    const { host, root } = await mount(card);
+
+    await act(async () => {
+      Array.from(host.querySelectorAll('button')).find((b) => b.textContent === '允许')!.click();
+      await delay(10);
+    });
+
+    expect(callSpy).toHaveBeenCalledWith('approval.respond', {
+      sessionId: card.sessionId,
+      requestId: card.requestId,
+      optionId: 'Approve',
+      note: undefined,
+    });
+    expect(useRemoteStore.getState().approvals).toEqual([]);
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+
+  it('RPC 失败保留当前审批供重试', async () => {
+    const callSpy = vi.spyOn(client, 'call').mockRejectedValue(new Error('offline') as never);
+    const card = nativeCard();
+    const { host, root } = await mount(card);
+
+    await act(async () => {
+      Array.from(host.querySelectorAll('button')).find((b) => b.textContent === '允许')!.click();
+      await delay(10);
+    });
+
+    expect(useRemoteStore.getState().approvals).toEqual([card]);
+    callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+
+  it('拒绝在左、允许主操作在右', async () => {
+    const { host, root } = await mount(nativeCard());
+    const labels = Array.from(host.querySelectorAll('button'))
+      .map((b) => b.textContent)
+      .filter((text) => text === '允许' || text === '拒绝');
+
+    expect(labels).toEqual(['拒绝', '允许']);
     root.unmount();
     host.remove();
   });

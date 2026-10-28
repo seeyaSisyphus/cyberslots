@@ -18,7 +18,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { RenderItemNode, buildRenderItems, renderItemEqual, streamItemEqual } from './StreamItems';
+import { RenderItemNode, StreamItemNode, buildRenderItems, renderItemEqual, streamItemEqual } from './StreamItems';
 import type { StreamRenderContext } from './StreamItems';
 import type { RemoteMessage } from '../rpc/protocol';
 
@@ -257,5 +257,32 @@ describe('终态任务链外层 Worked for（多阶段自动任务）', () => {
     expect(host.textContent).toContain('第一阶段待办');
     expect(host.textContent).toContain('最终阶段待办');
     expect(host.textContent).toContain('全部完成。最终交付如下。');
+  });
+});
+
+describe('手机端历史审批结算', () => {
+  it('已答 permission 不再渲染 Waiting；未答仍保留入口', async () => {
+    const pending: RemoteMessage = {
+      kind: 'permission',
+      id: 'perm-1',
+      turnId: 1,
+      requestId: 'omp-native-1',
+      title: '允许工具 browser？',
+      options: [
+        { optionId: 'Approve', name: '允许', kind: 'allow_once' },
+        { optionId: 'Deny', name: '拒绝', kind: 'reject_once' },
+      ],
+      createdAt: 1,
+    };
+    await act(async () => {
+      root.render(<StreamItemNode it={{ type: 'msg', msg: pending }} ctx={makeCtx()} />);
+    });
+    expect(host.textContent).toContain('Waiting for approval');
+
+    const answered = { ...pending, answeredOptionId: 'Approve', resolvedAt: 2 } as RemoteMessage;
+    await act(async () => {
+      root.render(<StreamItemNode it={{ type: 'msg', msg: answered }} ctx={makeCtx()} />);
+    });
+    expect(host.textContent).not.toContain('Waiting for approval');
   });
 });

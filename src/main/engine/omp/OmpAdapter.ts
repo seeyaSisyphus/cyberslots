@@ -90,6 +90,7 @@ import {
   type AskQuestion,
   type GenericQuestion,
 } from './askForm';
+import { OmpApprovalMode, approvalBucket } from './approvalMode';
 import { OmpHostToolsBridge, type HostMcpServerSpec, type HostToolCallOutcome } from './hostToolsBridge';
 import { OMP_ENGINE_ID, fetchOmpCatalogCached, ompAudit, ompSpawnEnv, resolveOmpCli } from './identity';
 import { OmpSubagentUsage } from './subagentUsage';
@@ -129,21 +130,7 @@ const COMPACT_AFTER_READ_TIMEOUT_MS = 10_000;
  */
 export const ASYNC_WORK_CEILING_MS = DEFAULT_TURN_WATCHDOG_MIN * 60_000;
 
-/** 审批档（spawn flag 粒度）：auto=write 自动批写、yolo=--auto-approve 全放行、
- *  default=always-ask 弹卡。与旧 `OmpAdapter` **逐字同语义**（协议知识留在各自
- *  适配器，见 SKILL「差异三分类」——两份 6 行 switch 不构成共享件提取面）。 */
-export type ApprovalBucket = 'ask' | 'write' | 'yolo';
-
-export function approvalBucket(mode: PermissionMode): ApprovalBucket {
-  switch (mode) {
-    case 'auto':
-      return 'write';
-    case 'yolo':
-      return 'yolo';
-    default:
-      return 'ask';
-  }
-}
+export { approvalBucket, type ApprovalBucket } from './approvalMode';
 
 /** permissionMode → spawn flag（approval 不在 RPC 运行时面，只能换参数重启进程）。 */
 function approvalArgs(mode: PermissionMode): string[] {
@@ -883,7 +870,7 @@ export class OmpAdapter implements EngineAdapter {
   /** 恢复路径的模型兜底（覆盖构造期 opts.modelId；见 `ensureResumeModel`）。 */
   private overrideModelId: string | undefined;
 
-  private mode: PermissionMode;
+  private readonly approvalMode: OmpApprovalMode;
   private currentModelId: string | undefined;
   private modelValues: string[] = [];
   private modelEfforts: string[] | undefined;
@@ -990,7 +977,22 @@ export class OmpAdapter implements EngineAdapter {
     private readonly opts: OmpAdapterOptions,
     private readonly emit: EngineEventSink,
   ) {
-    this.mode = opts.permissionMode ?? 'default';
+    this.approvalMode = new OmpApprovalMode(opts.permissionMode, {
+      hasActiveTurn: () => this.activeTurn !== undefined,
+      hasSession: () => this.engineSessionId.length > 0,
+      isDisposed: () => this.disposed,
+      emitModes: () => this.emitModes(),
+      pendingApprovalIds: () => [...this.pendingApprovals.keys()],
+      approve: (id) => this.answerPermission(id, TOOL_APPROVAL_APPROVE),
+      respawn: () => this.respawnForApproval(),
+      reportError: (detail) =>
+        this.emitError(
+          'client',
+          `${L('切换权限模式失败（引擎重启未完成）', 'Failed to switch permission mode (engine restart incomplete)')}: ${detail}`,
+        ),
+      reportStatus: () => this.emit({ type: 'session.status', status: 'error', detail: 'respawn-failed' }),
+      logError: (message, mode, err) => log.error('engine.omp', message, { mode }, err),
+    });
     this.currentModelId = opts.modelId;
     this.bgLedger = new BackgroundLedger(
       {
@@ -1020,7 +1022,7 @@ export class OmpAdapter implements EngineAdapter {
     this.resetBackgroundLedger();
     // 恢复路径必须有模型（否则 omp 会因 `unknown/unknown` 拒绝恢复并退出）。
     await this.ensureResumeModel();
-    await this.spawnEngine();
+    this.approvalMode.noteSpawned(await this.spawnEngine());
     await this.postSpawnHandshake();
 
     // 宿主工具（MCP）桥：连 server → listTools → `set_host_tools`（注册失败必须留痕）。
@@ -1031,10 +1033,8 @@ export class OmpAdapter implements EngineAdapter {
     if (this.currentModelId) {
       this.emit({ type: 'models.update', current: this.currentModelId, available: this.modelValues });
     }
-    // 模型目录（供选择器）与恢复种子水位：均异步、失败只记账，不阻断 start。
+    // 模型目录异步加载，失败只记账，不阻断 start。
     void this.refreshModelCatalog();
-    // 恢复种子：回合外主动拉一次上下文水位（RPC 无事件通道，见文件头）。
-    void this.refreshContextUsage(undefined);
     this.emit({ type: 'session.status', status: 'idle' });
     return { engineSessionId: this.engineSessionId };
   }
@@ -1084,10 +1084,11 @@ export class OmpAdapter implements EngineAdapter {
   }
 
   /** spawn + 握手（start 与审批档重启共用）。 */
-  private async spawnEngine(): Promise<void> {
+  private async spawnEngine(): Promise<PermissionMode> {
     // 新进程的作业 id 从 1 重来：推进代际，让 rail taskId / 账本 key 与上一代隔离。
     this.spawnGen += 1;
-    const spec = resolveOmpCli(buildOmpArgs(this.spawnOptions()), this.opts.cliPath);
+    const options = this.spawnOptions();
+    const spec = resolveOmpCli(buildOmpArgs(options), this.opts.cliPath);
     const transport = new OmpTransport({
       command: spec.command,
       args: spec.args,
@@ -1098,15 +1099,17 @@ export class OmpAdapter implements EngineAdapter {
     });
     this.transport = transport;
     await transport.start();
+    void this.refreshContextUsage(undefined);
+    return options.permissionMode;
   }
 
-  /** 合并「构造期 resumeSessionId / modelId」与「重启后 override」得到本次 spawn 的
-   *  恢复路径与模型。 */
-  private spawnOptions(): OmpAdapterOptions {
+  /** 合并构造期配置与运行时最新值，得到本次 spawn 的恢复路径、模型与审批档。 */
+  private spawnOptions(): OmpAdapterOptions & { permissionMode: PermissionMode } {
     return {
       ...this.opts,
       modelId: this.overrideModelId ?? this.opts.modelId,
       resumeSessionId: this.overrideResumePath ?? this.opts.resumeSessionId,
+      permissionMode: this.approvalMode.mode,
     };
   }
 
@@ -1214,7 +1217,13 @@ export class OmpAdapter implements EngineAdapter {
 
   // ------------------------------------------------------------------ actions
 
-  async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
+  prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
+    const respawn = this.approvalMode.beforePrompt();
+    if (respawn) return respawn.then(() => this.approvalMode.trackPrompt(this.promptInner(text, attachments, effort)));
+    return this.approvalMode.trackPrompt(this.promptInner(text, attachments, effort));
+  }
+
+  private async promptInner(text: string, attachments?: string[], effort?: string): Promise<void> {
     const transport = this.requireTransport();
     this.sessionSettled = false;
 
@@ -1365,14 +1374,7 @@ export class OmpAdapter implements EngineAdapter {
   }
 
   async setMode(mode: PermissionMode): Promise<void> {
-    const prev = this.mode;
-    this.mode = mode;
-    // 审批档是 spawn flag：档位变化只能换参数重启进程，会话按文件路径精确恢复。
-    if (approvalBucket(prev) !== approvalBucket(mode) && this.engineSessionId) {
-      await this.respawnForApproval();
-      return;
-    }
-    this.emitModes();
+    await this.approvalMode.setMode(mode);
   }
 
 
@@ -4035,18 +4037,18 @@ export class OmpAdapter implements EngineAdapter {
    * `approvalTitle.ts` 解析 bash/edit/write 的结构化信息做标题与正文分级；
    * 未知工具（含 `mcp__…` 宿主工具）原样透传正文，绝不吞掉卡片。
    *
-   * 无人值守（赛马角色会话）：直接回 `Approve`（对齐 claude / 旧 omp 的 unattended
-   * 「自动批准防死锁」），否则 bash 档审批会在无人应答时把整回合挂死。
+   * 无人值守与 YOLO 直接回 `Approve`；YOLO 等待空闲重启期间也经此通道即时生效。
    */
   private onApprovalRequest(id: string, options: string[], frame: OmpFrame): void {
     const rawTitle = str(frame.title);
     // 解析失败（title 没有 `Allow tool: ` 前缀 = 协议漂移）也要出卡：正文退化为原始 title，
     // 绝不因为「解析不了」就把审批吞成无声。
     const descriptor = parseToolApprovalTitle(rawTitle) ?? unknownApproval(rawTitle);
-    if (this.opts.unattended) {
-      log.info('engine.omp', 'unattended: auto-approving permission request', {
+    if (this.approvalMode.autoApproves(this.opts.unattended)) {
+      log.info('engine.omp', 'auto-approving permission request', {
         requestId: id,
         tool: descriptor?.toolName ?? 'unknown',
+        reason: this.opts.unattended ? 'unattended' : 'yolo',
       });
       this.respondUi(id, { value: TOOL_APPROVAL_APPROVE });
       return;
@@ -4736,6 +4738,7 @@ export class OmpAdapter implements EngineAdapter {
       this.pendingPrompt = undefined;
       pending.resolve();
     }
+    this.approvalMode.turnSettled();
     // 回合收尾后拉一次真实上下文水位（RPC 无事件通道）。
     void this.refreshContextUsage(undefined);
   }
@@ -4835,55 +4838,41 @@ export class OmpAdapter implements EngineAdapter {
     pending?.reject(exit.error);
   }
 
-  /** 换审批档重启：中断在途回合、作废挂起审批/提问，按会话文件路径精确恢复。 */
-  private async respawnForApproval(): Promise<void> {
-    if (this.activeTurn) await this.cancel().catch(() => undefined);
+  /** 换审批档重启：只在空闲期执行，按会话文件路径精确恢复。 */
+  private async respawnForApproval(): Promise<PermissionMode> {
     this.withdrawPendingInputs();
     this.settleHostCalls();
-    // 旧进程即将销毁：rail 上仍活跃的任务不可能再收到终态 → 如实标 lost；
-    // 账本归零并广播 reset（新进程的作业 id 会从 1 重来，靠 spawnGen 隔离）。
     this.settleLostBackgroundTasks(
       L('引擎已重启，任务结果未知', 'Engine restarted before the task reported a result'),
     );
     this.resetBackgroundLedger();
     const old = this.transport;
     this.transport = undefined;
-    // 旧进程的 exit 是**主动**结束，不得 emit 红错（suppressExitEmit 覆盖 respawn 与新实例挂接窗口）。
     this.suppressExitEmit = true;
-    try {
-      await old?.dispose(new Error('approval-mode respawn'));
-      this.overrideResumePath = this.engineSessionId;
-      await this.spawnEngine();
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      log.error('engine.omp', 'approval-mode respawn failed', { mode: this.mode }, err);
-      this.emitError(
-        'client',
-        `${L('切换权限模式失败（引擎重启未完成）', 'Failed to switch permission mode (engine restart incomplete)')}: ${detail}`,
-      );
-      this.emit({ type: 'session.status', status: 'error', detail: 'respawn-failed' });
-      throw err;
+    await old?.dispose(new Error('approval-mode respawn'));
+    if (this.disposed) throw new Error('omp: adapter disposed');
+    this.overrideResumePath = this.engineSessionId;
+    this.approvalMode.noteSpawned(await this.spawnEngine());
+    if (this.disposed) {
+      await (this.transport as OmpTransport | undefined)?.dispose(new Error('omp: adapter disposed'));
+      throw new Error('omp: adapter disposed');
     }
-    // 新传输已挂接：恢复对**新**进程意外退出的红错上报。
     this.suppressExitEmit = false;
-    // 新进程的后台账从 0 开始：补发一次 reset 让消费端镜像自愈（同 ACP 适配器）。
     this.resetBackgroundLedger();
-    // 新进程**没有**会话级状态：重跑 start 同款的握手（子代理订阅 / ask 开关 / 命令目录），
-    // 否则切档后子代理过程流恒空（订阅回到默认 off）、ask 退回逐题 select 回退路径。
     await this.postSpawnHandshake();
-    // 新进程**没有**宿主工具注册（注册是进程级），桥本身还在 → 重注册一次。
     await this.registerHostTools();
     this.emitModes();
     if (this.currentModelId) {
       this.emit({ type: 'models.update', current: this.currentModelId, available: this.modelValues });
     }
     this.emit({ type: 'session.status', status: 'idle' });
+    return this.approvalMode.spawned;
   }
 
   // ---------------------------------------------------------------- 辅助
 
-  private async getState(timeoutMs?: number): Promise<Record<string, unknown>> {
-    const res = await this.requireTransport().request(
+  private async getState(timeoutMs?: number, transport?: OmpTransport): Promise<Record<string, unknown>> {
+    const res = await (transport ?? this.requireTransport()).request(
       { type: 'get_state' },
       timeoutMs === undefined ? undefined : { timeoutMs },
     );
@@ -4912,14 +4901,17 @@ export class OmpAdapter implements EngineAdapter {
       const res = await transport.request({ type: 'get_session_stats' }, reqOpts);
       context = isRecord(res.data) && isRecord(res.data.contextUsage) ? res.data.contextUsage : undefined;
     } catch (err: unknown) {
+      if (this.transport !== transport || this.disposed) return undefined;
       // get_session_stats 老版本缺席 → 回落 get_state（Paseo ompGetStateFallback 同款）。
       // 两条都失败才是真异常：此时上下文水位将**静默缺失**（ContextRing 停摆却无解释）→
       // 记账（红线 1），绝不无声吞掉。仅 fallback 成功（老版本常态）时不记账，防刷屏。
-      const state = await this.getState(timeoutMs).catch((fallbackErr: unknown) => {
-        ompAudit('protocol-mismatch', 'context-usage-unavailable', {
-          primary: err instanceof Error ? err.message : String(err),
-          fallback: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
-        });
+      const state = await this.getState(timeoutMs, transport).catch((fallbackErr: unknown) => {
+        if (this.transport === transport && !this.disposed) {
+          ompAudit('protocol-mismatch', 'context-usage-unavailable', {
+            primary: err instanceof Error ? err.message : String(err),
+            fallback: fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr),
+          });
+        }
         return undefined;
       });
       context = state && isRecord(state.contextUsage) ? state.contextUsage : undefined;
@@ -4998,7 +4990,7 @@ export class OmpAdapter implements EngineAdapter {
   }
 
   private emitModes(): void {
-    this.emit({ type: 'modes.update', current: this.mode, available: AVAILABLE_MODES, planMode: false });
+    this.emit({ type: 'modes.update', current: this.approvalMode.mode, available: AVAILABLE_MODES, planMode: false });
   }
 
   /**

@@ -71,6 +71,10 @@ export function ApprovalCard({
   const foundSkip = card.isQuestion ? card.options.find(isRejectOption) : undefined;
   const skipOption = foundSkip && card.options.length > 1 ? foundSkip : undefined;
   const choices = card.isQuestion ? (skipOption ? card.options.filter((o) => o !== skipOption) : card.options) : card.options;
+  const actionOptions = [...card.options].sort((a, b) => {
+    const rank = (kind: string): number => (kind === 'allow_once' ? 2 : kind === 'allow_always' ? 1 : 0);
+    return rank(a.kind) - rank(b.kind);
+  });
   const isPlan = isPlanReviewSurface(card);
 
   // ── 计划批注（唯一实现 = usePlanAnnotation；桌面 PlanDocPanel 同源）──
@@ -95,6 +99,9 @@ export function ApprovalCard({
         optionId,
         note: withNote,
       });
+      useRemoteStore.setState((state) => ({
+        approvals: state.approvals.filter((a) => !(a.sessionId === card.sessionId && a.requestId === card.requestId)),
+      }));
       setAnswered(Array.isArray(optionId) ? optionId.join(', ') : optionId ?? withNote ?? t('confirm'));
       if (typeof optionId === 'string' && (optionId.includes('deny') || optionId.includes('reject') || optionId.includes('cancel'))) {
         haptics.notification('warning');
@@ -749,7 +756,7 @@ export function ApprovalCard({
           )}
 
           <div className="mt-2 flex flex-wrap gap-1.5">
-            {card.options.map((o) => {
+            {actionOptions.map((o) => {
               const main = Boolean(KIND_MAIN[o.kind]);
               return (
                 <button
