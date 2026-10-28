@@ -91,6 +91,14 @@ describe('race.stopRole · 单角色停止', () => {
     expect(res.stage).toBe('auditing');
   });
 
+  it('AI 初审内部角色 → 放行并原样委托编排器', async () => {
+    const { raceStopRole, calls } = makeHandler({ stage: 'judging' });
+    const res = (await raceStopRole({ raceId: 'race-1', role: 'preJudge' })) as { id: string; stage: string };
+    expect(calls).toEqual([{ raceId: 'race-1', role: 'preJudge' }]);
+    expect(res.id).toBe('race-1');
+    expect(res.stage).toBe('judging');
+  });
+
   it('无在飞回合（编排器 false）→ 4009，不假成功', async () => {
     const { raceStopRole } = makeHandler({ stopped: false });
     const err = await rpcError(() => raceStopRole({ raceId: 'race-1', role: 'auditor' }));

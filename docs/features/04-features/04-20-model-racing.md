@@ -447,4 +447,30 @@
 - 定向单测：`racePrompts` / `auditStall` / `resumePrompt` / `facade` / `repairLedger` / `outcome` / `roleTune` 共 7 文件 **66 例全绿**；`npm run typecheck`（node / web / mobile / tests 四配置）零错误；`scope:check` 通过（4 个改动全在声明面内）。
 - 按契约 417 **未跑全量**。**待用户实测**：新赛马定稿后执行者必须实际改文件；零改动时赛马不得再显示「已交付」，而是进入修复或未交付终态。
 
+## 赛马单角色停止放行 AI 初审（2026-10-28 追加）
+
+**背景**：手机端赛马页「裁决与实施」区的「初审」角色卡显示「进行中」，用户点 ■ 停止只弹「操作失败，请稍后重试」（截图报障：想中止没额度的那个初审选手）。
+
+**根因（功能设计遗漏收口 · 跨层准入清单未同源）**：
+- 状态机层 `@shared/raceMachine.ts` 的 `stopRole` 判据早已显式放行编排器内部临时角色 `preJudge`（「preJudge 不在 roles 配置里，由编排器按在飞回合兜底」）。
+- 手机端 `mobile/src/pages/RacePage.tsx` 的角色卡与 `mobile/src/components/RaceLaneSheet.tsx` 的抽屉头按角色状态渲染「停止此角色」入口，初审卡因此带停止按钮。
+- 远程 RPC 层 `src/main/remote/rpcHandler.ts` 的 `raceStopRole` 参数校验沿用**配置展示用**角色表 `RACE_ROLES`（刻意不含 `preJudge`）→ 请求在进入取消逻辑前被 `-32602 invalid_params: role` 拒掉，界面只剩通用失败 Toast。
+- 同一文件里 `race.messages` 与 `raceRoleSessionId` 两处都已为 `preJudge` 单独放行，只有 `raceStopRole` 漏登记。
+
+**改法**：
+1. `src/main/remote/rpcHandler.ts` —— `raceStopRole` 角色校验改为「`RACE_ROLES` ∪ `preJudge`」，`preJudge` 原样下传编排器；非法 role 仍回 `-32602`，编排器判无在飞回合仍回 4009（不假成功）。
+2. 语义边界不变：只中止该角色当前回合（`race.stopRole`），不终结整场赛马（`race.stop` → 整场 `aborted`）；被停回合以 `cancelled` 收场并带 `USER_STOP_FLAG`，界面落「已手动停止」而非「异常结束 / 被应用重启打断」。
+
+**实现（文件）**：
+- `src/main/remote/rpcHandler.ts`（`raceStopRole` 角色校验）
+- `src/main/remote/rpcHandler.raceStopRole.test.ts`（新增初审放行用例）
+
+**研发规范沉淀**：契约 484（`docs/agents/race.md`）—— 赛马按角色的准入判定与 `@shared/raceMachine` 同源，RPC 侧严禁另抄「配置展示用」角色表当白名单。
+
+**验证**：
+- 桌面真机日志 `userData/logs/main-2026-10-28.jsonl`：13:10–13:20 十余次 `race.stopRole` → `-32602 invalid_params: role`，证明请求未进入取消逻辑。
+- 定向 3 文件 **33 例全绿**（`rpcHandler.raceStopRole.test.ts` 5 / `RaceOrchestrator.roleTune.test.ts` 11 / `src/shared/raceMachine.test.ts` 17）；新增用例在修复前实际转红（契约 203 可失败性自检）。
+- `typecheck:node` / `typecheck:mobile` / `typecheck:tests` 零错误；完整 `npm run typecheck` 被无关且未改动的 `src/renderer/src/components/SettingsView.tsx` 架构体量棘轮阻断；`scope:check` 2 个改动全在允许面内。
+- 按契约 417 **未跑全量**。**待用户实测**：加载含本次修复的新桌面构建后，手机端赛马页「初审」角色卡点 ■ 停止 → 不再提示操作失败，仅初审回合被中止，整场赛马不中止。
+
 > [← 返回总览](../index.md)

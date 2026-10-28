@@ -1781,7 +1781,7 @@ export class RpcHandler {
   private raceStopRole(params: Record<string, unknown>): RemoteRaceGroup {
     const { race, group } = this.requireRace(params.raceId);
     const role = params.role;
-    if (typeof role !== 'string' || !(RACE_ROLES as readonly string[]).includes(role)) {
+    if (!(RACE_ROLES as readonly unknown[]).includes(role) && role !== 'preJudge') {
       throw new RemoteError(-32602, 'invalid_params: role');
     }
     this.assertRaceCommand(group, { type: 'stopRole', role: role as RaceRole });
