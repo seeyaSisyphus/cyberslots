@@ -239,8 +239,13 @@ function builderArgs() {
   }
   // 指定了单/双目标就按指定目标打；不带目标参数时走该平台配置里的 target
   // （Windows：nsis + zip；Linux：AppImage + tar.gz）。
+  //
+  // ⚠ 目标必须**紧跟平台旗标**（`--win zip`），不能写成 `--win --publish never zip`：
+  // electron-builder 的 `-w/--win` 是「接受目标列表」的选项，写在它后面的裸位置参数
+  // 不被认领 → 直接打印 help 并以 1 退出（2026-10-27 实测：`npm run dist:portable`
+  // 与 `dist:installer` 两个入口因此全废，只有不带目标的 `npm run dist` 能过）。
   return targets.length > 0
-    ? [platformFlag, '--publish', 'never', ...targets]
+    ? [platformFlag, ...targets, '--publish', 'never']
     : [platformFlag, '--publish', 'never'];
 }
 
