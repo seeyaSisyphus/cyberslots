@@ -370,8 +370,7 @@ export default function App(): JSX.Element {
           }`}
         >
           <Sidebar />
-          {/* 右缘隐形拖拽条（复用 RightDock 的 setPointerCapture 模式）：hover 显淡金线，
-              双击精确复位 256px。收起态不渲染（此时侧栏不可见，拖拽条也无意义）。 */}
+          {/* 右缘隐形拖拽热区：无可见指示条（避免过度设计与边缘噪点），双击精确复位 256px。收起态不渲染。 */}
           {!sidebarCollapsed && (
             <div
               role="separator"
@@ -381,7 +380,7 @@ export default function App(): JSX.Element {
               onPointerMove={onResizeMove}
               onPointerUp={onResizeUp}
               onDoubleClick={onResizeReset}
-              className="absolute inset-y-0 -right-[3px] z-20 w-1.5 cursor-col-resize touch-none transition-colors duration-150 hover:bg-accent/40 active:bg-accent/60"
+              className="absolute inset-y-0 -right-[3px] z-20 w-1.5 cursor-col-resize touch-none"
             />
           )}
         </div>
