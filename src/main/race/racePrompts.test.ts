@@ -193,6 +193,44 @@ describe('finalPlanProblems', () => {
   });
 });
 
+describe('实施阶段只读串话防线', () => {
+  const executablePlan = [
+    '一、最终方案',
+    '## 目标',
+    '将配置读取收口到统一模块，避免多个调用方分别解释兼容字段，并保持现有持久化格式与失败回退不变。',
+    '## 实施步骤',
+    '1. 在 src/config.ts 增加统一读取入口，迁移两个调用点并删除旧分支。',
+    '2. 补充正常、缺键和旧格式三组回归用例，验证错误路径仍返回可读原因。',
+    '## 验收标准',
+    '运行定向单测与类型检查；手工核对新入口没有引入额外写盘或配置迁移。',
+  ].join('\n');
+
+  it('裁判只汇总实施约束，不得把规划角色的内部只读指令写进最终方案', () => {
+    const prompt = judgeFusePrompt('把 X 改成 Y', [
+      { label: 'A', plan: 'A 方案\n本轮只读，不要写文件。', rebuttal: 'A 反驳' },
+    ], 'adoptA');
+    expect(prompt).toContain('内部流程指令');
+    expect(prompt).toContain('严禁写入最终方案');
+    expect(prompt).toContain('本轮只读');
+  });
+
+  it('整轮只读的方案不可进入实施，具体文件禁改约束仍有效', () => {
+    const readOnly = `${executablePlan}\n\n## 【约束与不做的事】\n1. 本轮只读，不修改、创建或删除文件，不执行有副作用的命令；上述内容仅是后续实施方案。`;
+    expect(finalPlanProblems(readOnly).some((p) => p.includes('只读'))).toBe(true);
+
+    const scoped = `${executablePlan}\n\n## 【约束与不做的事】\n1. 不要修改 src/main/legacy.ts，其余改动按上述步骤实施。`;
+    expect(finalPlanProblems(scoped)).toEqual([]);
+  });
+
+  it('审计验收实施结果，规划只读串话与空改动都不能成为 PASS 依据', () => {
+    const prompt = auditPrompt(executablePlan, '');
+    expect(prompt).toContain('实施结果');
+    expect(prompt).toContain('本轮只读');
+    expect(prompt).toContain('无文件改动');
+    expect(prompt).toContain('不得判 PASS');
+  });
+});
+
 describe('taskWithSeed', () => {
   it('无摘录时原样返回任务书', () => {
     expect(taskWithSeed('把 X 改成 Y')).toBe('把 X 改成 Y');

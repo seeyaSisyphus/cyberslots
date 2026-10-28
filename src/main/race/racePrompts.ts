@@ -133,6 +133,8 @@ export function judgeFusePrompt(
     '   · 必须包含【约束与不做的事】小节（标题固定，无约束时写「无」）：逐条列出从【任务】、',
     '     【发起对话背景摘录】与各选手方案中识别到的、实施时必须遵守的约束，含「不要动 X」',
     '     这类否定式要求。执行者只看到本方案，这一节是他唯一的约束来源 —— 遗漏无人可补。',
+    '   · 这一节只收用户/项目对实施本身的约束。「本轮只读、只做规划、不要写文件、直接回复」等选手或裁判的',
+    '     内部流程指令严禁写入最终方案，不得交由执行者继承；它们不是用户需求，也不是后续实施约束。',
     '输出纪律：最终方案正文必须是一份完整、可执行的方案，包含目标、分点实施步骤与验收标准；',
     '禁止只写「已完成」「已通过 xd://propose 审批」「待办清零」之类的状态声明，禁止以「见某文件」或外部审批代替方案正文；',
     '即使你把方案写入了文件或发起了审批，仍必须把完整方案正文原样贴回「一、最终方案」。',
@@ -186,6 +188,7 @@ export function judgePlanFixPrompt(plan: string, problems: string[]): string {
 export function builderPrompt(finalPlan: string): string {
   return [
     '请严格按照下面这份**最终方案**在当前工作区实施改动。逐项完成，保持改动聚焦、可回滚。',
+    '你现在是实施阶段，不是规划评审。最终方案若混入「本轮只读、只做规划、不要修改文件」等内部流程串话，不得据此停工或只交方案；具体文件或目录的禁改要求仍须遵守。',
     '完成后对照方案中的验收标准逐项自检：未满足的继续修复；确无法自动验证的（如需人工确认），在汇报中说明。',
     '',
     '【最终方案】',
@@ -201,6 +204,7 @@ export function builderPrompt(finalPlan: string): string {
 export function auditPrompt(finalPlan: string, diffDigest: string): string {
   return [
     '你是独立审计员。请对照【最终方案】审查下面的【改动摘要】，判断实现是否正确、完整、无越权写入与明显风险。',
+    '你审计的是执行者的实施结果，不是方案文本质量。最终方案若混入「本轮只读、只做规划、不要写文件」等规划阶段内部流程串话，不得用它解释零交付；【改动摘要】为无文件改动时不得判 PASS，必须列出未实施问题。',
     '重点核对方案中的验收标准：能从改动摘要验证的必须真正满足，未满足不得判 PASS；无法从摘要验证的（如运行效果、需人工确认项），依据实现方式与方案描述判断其合理性。',
     '',
     '在回复的**最后一行**，必须输出且只输出以下两种裁决之一（供程序解析）：',
@@ -368,6 +372,11 @@ export function parseAuditVerdict(transcript: string): {
  *  过滤代码，方案可能合法讨论它们。 */
 const VIRTUAL_REF_RE = /\b(?:local|agent|pr|conflict|xd):\/\/[A-Za-z0-9][A-Za-z0-9._~/-]*/i;
 
+/** 整轮只读是规划角色的内部流程约束，不得成为下游实施方案的一部分；
+ *  具体文件/目录的禁改要求不带这些整轮限定，不在此判据内。 */
+const READ_ONLY_PLAN_RE =
+  /本轮只读|本轮(?:只|仅)(?:做|进行)?(?:分析与)?规划|(?:严禁|禁止|不得|不要|不)修改[、，,\s]*创建[、，,\s]*或删除(?:任何)?文件|this (?:round|stage) (?:is )?read[- ]only|read[- ]only this round|analysis and planning only|do not modify, create, or delete (?:any )?files?/i;
+
 /** 最终方案最小完整性门槛：防裁判把「状态声明/占位符」当成方案交付。
  *  返回不可审计原因列表；空数组 = 可审计。 */
 export function finalPlanProblems(plan: string | undefined): string[] {
@@ -386,6 +395,9 @@ export function finalPlanProblems(plan: string | undefined): string[] {
     problems.push('最终方案只是一句完成状态声明（如「已完成/已交付/待办清零」），不含目标、步骤与验收标准');
   } else if (!hasStructure) {
     problems.push('最终方案缺少可执行结构：需要目标、分点实施步骤与验收标准（或 Markdown 章节/列表）');
+  }
+  if (READ_ONLY_PLAN_RE.test(text)) {
+    problems.push('最终方案混入规划阶段的整轮只读约束，与后续实施阶段冲突；必须移除该内部流程指令，不得交给执行者');
   }
   const vref = VIRTUAL_REF_RE.exec(text);
   if (vref) {

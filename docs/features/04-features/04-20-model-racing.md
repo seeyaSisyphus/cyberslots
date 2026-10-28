@@ -429,4 +429,22 @@
 - `typecheck:web`（临时排除并发会话在途的 `src/shared/raceContext.ts`）零错误；`typecheck:mobile` / `typecheck:tests` 零错误；`typecheck:node` 仅剩该并发文件 1 错。`npm run lint` 新增违规仅来自该文件。`scope:check` 18 个改动全部在声明面内。
 - 按契约 417 **未跑全量**。**待用户实测**：手机端赛马页右上角滑杆位于中止键左侧；点开列出全部角色并带环节徽标；规划阶段改执行者保存后当前回合不被打断，进入执行环节执行者泳道显示新引擎；「参赛选手」「裁决与实施」标题右侧不再有「调整角色」。
 
+## 赛马内部只读约束不得串到施工方案 · 零改动不得判 PASS 交付（2026-10-28 追加）
+
+**背景与判据（功能设计遗漏收口）**：
+用户实拍截图报「赛马执行者这轮只读，怎么还通过了审计？」。核对真实存档确认：① 裁判把**规划角色的内部只读指令**写进最终方案【约束与不做的事】第 1 条（「本轮只读，不修改、创建或删除文件」），执行者据此拒绝施工；② 审计以同一份被污染方案为验收依据，把「无文件改动」当成方案的预期行为给出 PASS；③ 编排器只认模型自报裁决，**没有零交付闸口**，于是整场被盖章「已交付」。判定为**功能设计遗漏收口**：赛马链路只规划了「裁判汇总约束 → 执行者施工 → 审计验收」三段，未规划**内部流程约束与用户实施约束的边界**（规划角色的 `READONLY_GUARD` 属赛马内部流程，不是用户需求），也未规划**零改动的交付闸**。
+
+**收口改动**：
+1. **裁判输出边界（`src/main/race/racePrompts.ts` `judgeFusePrompt`）** —— 【约束与不做的事】只收用户/项目对实施本身的约束；「本轮只读、只做规划、不要写文件、直接回复」等选手或裁判的内部流程指令严禁写入最终方案、不得交由执行者继承。
+2. **方案可审计性门槛（同文件 `finalPlanProblems`）** —— 新增 `READ_ONLY_PLAN_RE`：最终方案含整轮只读约束即判不可审计，裁判自动重出一次，仍不合格则停在裁判环节并报错；具体文件/目录的禁改要求不带整轮限定，不被误伤。
+3. **执行与审计阶段语义（同文件 `builderPrompt` / `auditPrompt`）** —— 明确执行者是**实施阶段**、审计员审的是**实施结果**，都不是规划评审；规划只读串话不得成为停工或零改动 PASS 的依据。
+4. **零交付硬闸（`src/main/race/RaceOrchestrator.ts` `runAuditing`）** —— 两次 `changesDigest` 仍为空而审计给 PASS 时，系统驳回该裁决（`log.warn('race', 'empty delivery audit pass rejected')`）并归一为带问题的 FAIL，问题项为「执行阶段未产生任何文件改动」，沿既有修复回环推进；修复预算耗尽按 `undelivered` 终止 —— 零改动严禁盖章「已交付」。
+5. **研发规范沉淀** —— 契约 483 写入 `docs/agents/race.md`（内部只读约束不得串到施工方案 · 零改动不得判 PASS 交付），`node scripts/agents-md.mjs sync` 重生成 `AGENTS.md` 索引区。
+
+**验证**：
+- 新增回归：`src/main/race/racePrompts.test.ts`「实施阶段只读串话防线」3 例（裁判隔离 / 整轮只读方案被拒且具体文件禁改不误伤 / 审计阶段语义）；`src/main/race/RaceOrchestrator.auditStall.test.ts` T12（fake timers 跨 5s 空摘要复查，回放「空摘要 + `VERDICT: PASS`」，断言不交付且审计转为带问题的 FAIL）。
+- 可失败性自检：修复前 4 例按预期转红（T12 复现 `delivered: true`）；关掉零交付闸后 T12 再次转红，恢复后复验绿。
+- 定向单测：`racePrompts` / `auditStall` / `resumePrompt` / `facade` / `repairLedger` / `outcome` / `roleTune` 共 7 文件 **66 例全绿**；`npm run typecheck`（node / web / mobile / tests 四配置）零错误；`scope:check` 通过（4 个改动全在声明面内）。
+- 按契约 417 **未跑全量**。**待用户实测**：新赛马定稿后执行者必须实际改文件；零改动时赛马不得再显示「已交付」，而是进入修复或未交付终态。
+
 > [← 返回总览](../index.md)

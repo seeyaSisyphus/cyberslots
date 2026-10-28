@@ -237,4 +237,30 @@ describe('赛马审计未交卷闸（auditStall）', () => {
     expect(g.stage).toBe('done');
     expect(g.audit?.passed).toBe(true);
   }, 60000);
+
+  it('T12 空改动摘要不得被审计 PASS 直接交付', async () => {
+    vi.useFakeTimers();
+    try {
+      const { host } = makeHarness({
+        'role-spawned-1': [{ transcript: '无文件改动符合方案的只读约束。\nVERDICT: PASS' }],
+      });
+      host.changesDigest = async () => '';
+      const g = { ...makeGroup(), maxRepairRounds: 0 };
+      const orch = new RaceOrchestrator(host, [g]);
+      orch.resume(g.id);
+      await flush();
+      await vi.advanceTimersByTimeAsync(5000);
+      await flush();
+
+      expect(g.stage).toBe('done');
+      expect(g.delivered).toBe(false);
+      expect(g.outcome).toBe('undelivered');
+      expect(g.audit?.passed).toBe(false);
+      expect(g.audit?.issues).toHaveLength(1);
+      expect(g.audit?.issues[0]).toContain('文件改动');
+      expect(g.audit?.body).toContain('PASS');
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 60000);
 });

@@ -1305,8 +1305,7 @@ export class RaceOrchestrator {
     let digest = await this.host.changesDigest(builderId);
     if (!digest.trim()) {
       // 执行者用 shell 写文件没有 fileChange 事件，归属靠回合末影子快照扫描
-      // （有耗时），空摘要直接审计必误判 FAIL（2026-08-08 fork 赛马事故）。
-      // 宽限一拍再取一次 —— 真是「无改动」的方案也只多花 5s，审计语义不变。
+      // （有耗时），先宽限一拍再取一次，避免把采集延迟误当成未实施。
       log.info('race', 'empty changes digest before audit; rechecking after a settle window', { raceId: g.id });
       await new Promise((r) => setTimeout(r, 5000));
       digest = await this.host.changesDigest(builderId);
@@ -1320,7 +1319,28 @@ export class RaceOrchestrator {
       cfg,
       continuePrompt(),
     );
-    const verdict = parseAuditVerdict(out);
+    const parsedVerdict = parseAuditVerdict(out);
+    const emptyDeliveryPass = parsedVerdict.passed && !digest.trim();
+    if (emptyDeliveryPass) {
+      log.warn('race', 'empty delivery audit pass rejected', { raceId: g.id, attempt: auditAttempt });
+    }
+    const verdict = emptyDeliveryPass
+      ? {
+          passed: false,
+          issues: [L(
+            '执行阶段未产生任何文件改动，不能认定最终方案已实施；请完成方案要求的改动，或明确说明无需改动的理由。',
+            'The builder produced no file changes, so the final plan cannot be considered implemented. Complete the required changes or explain why no changes are necessary.',
+          )],
+          body: [
+            L(
+              '系统已驳回审计员的 PASS：执行阶段两次核对均无文件改动，不能认定最终方案已实施。',
+              'The system rejected the auditor PASS: two checks found no file changes, so the final plan cannot be considered implemented.',
+            ),
+            parsedVerdict.body,
+          ].filter(Boolean).join('\n\n'),
+          hasVerdict: true,
+        }
+      : parsedVerdict;
     // 可执行性闸：passed，或 FAIL 且带编号条目。二者皆无 = 审计员没交卷
     // （正文中途收笔，无 VERDICT 行且无可修条目）——此时 passed=false 与
     // issues=[] 都是解析缺省值而非结论。旧实现直接把它当 FAIL 落盘并
