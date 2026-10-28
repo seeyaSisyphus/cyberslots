@@ -148,7 +148,7 @@ export function Sheet({
       : high
         ? `flex h-[88vh] max-h-[88vh] w-full max-w-md flex-col overflow-hidden ${roundedCls} shadow-2xl border-t border-white/10 safe-bottom-spacer ${cardClassName}`
         : `flex max-h-[82vh] w-full max-w-md flex-col overflow-hidden ${roundedCls} shadow-2xl border-t border-white/10 safe-bottom-spacer ${cardClassName}`
-    : `w-full max-w-md ${hasCustomRounded ? '' : 'rounded-sheet'} p-4 shadow-2xl border border-white/10 ${cardClassName}`;
+    : `scroll-quiet max-h-[82vh] w-full max-w-md overflow-y-auto ${hasCustomRounded ? '' : 'rounded-sheet'} p-4 shadow-2xl border border-white/10 ${cardClassName}`;
   // 进场动画类只在「进场尚未完成且未在拖拽」时挂载：动画结束（animationend）后
   // 摘掉，避免拖拽打断动画后松手把进场动画重播一遍；离场类仍由 leaving 独占。
   const enterAnimCls = leaving
@@ -199,9 +199,7 @@ export function Sheet({
                 ? `calc(100dvh - ${kbInset}px)`
                 : high
                   ? `calc(88vh - ${kbInset}px)`
-                  : isDock
-                    ? `calc(82vh - ${kbInset}px)`
-                    : undefined
+                  : `calc(82vh - ${kbInset}px)`
               : high
                 ? '88vh'
                 : undefined,

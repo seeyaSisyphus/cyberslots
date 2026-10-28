@@ -135,6 +135,28 @@ describe('Sheet 键盘避让', () => {
     expect(card.style.maxHeight).toBe('calc(82vh - 300px)');
   });
 
+  it('float 悬浮卡片弹层（审批/提问弹窗）：默认限高 82vh 可滚动，键盘弹起按 82vh 扣减高度', async () => {
+    mockBodyBottom = FULL_HEIGHT;
+    await act(async () => {
+      root.render(
+        <Sheet open onClose={() => {}}>
+          <div>超长审批内容</div>
+        </Sheet>,
+      );
+    });
+    const card = host.querySelector('.sheet-layer') as HTMLElement;
+    expect(card.className).toContain('max-h-[82vh]');
+    expect(card.className).toContain('overflow-y-auto');
+    expect(card.className).toContain('scroll-quiet');
+
+    await act(async () => {
+      vv.height = FULL_HEIGHT - 300;
+      vv.emit('resize');
+    });
+    expect(card.style.marginBottom).toBe('300px');
+    expect(card.style.maxHeight).toBe('calc(82vh - 300px)');
+  });
+
   it('high 二级高抽屉（契约 91）：遮罩 z-50 顶层压制，卡片 overflow-hidden rounded-t-sheet，键盘弹起按 88vh 扣减', async () => {
     mockBodyBottom = FULL_HEIGHT;
     await act(async () => {

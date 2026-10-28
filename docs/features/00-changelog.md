@@ -9,13 +9,21 @@
 >
 > 最后更新：2026-10-28（**OMP 在途切审批档与手机端审批结算收口（功能设计遗漏收口）** —— 切 YOLO 不取消在途回合 · 等待期审批带内放行 · 重启参数对齐实时档位 · prompt 准备期与下一条 prompt 排队 · 手机端 respond 成功即时移除卡片 · 已答历史不再 Waiting · 拒绝在左允许在右 · 定向 95 + OMP 目录 252 例全绿、scope 封闭，待用户实测）
 
+> 🆕 **2026-10-28 追加（移动端权限审批与提问弹窗最大高度封顶与内部滚动收口 —— 根除超长命令/写入正文撑爆手机屏幕，功能设计遗漏收口，契约 481，详见 [index.md](index.md) 与 [04-features/04-121-mobile-question-card-singleline-parity.md](04-features/04-121-mobile-question-card-singleline-parity.md) 同日条目）**：用户实拍截图报障「权限审批弹窗要限制最大高度，这种内容太长了高度超出了手机高度」。排查确认：引擎抛出长命令（如 bash 管道命令）或大段文件写入/修改正文放入审批请求时，手机端审批/提问弹窗（`ApprovalCard` 与 `Sheet` 浮层）及会话流内「模型提问」记录卡（`QuestionRecordCard`）纵向无外层最大高度封顶，且标题与正文区域缺少内部滚动容器，导致整张卡片总高超出手机视口，顶栏关闭/收起与底部操作/发送按钮沉底被裁不可达。判定为**功能设计遗漏收口**：移动端只规划了常规短选项与适度正文的排布，漏掉了极端变长代码或超长写入请求时的弹窗限高封顶、软键盘避让高度动态扣减与卡内多区域自适应滚动。
+>- **① ApprovalCard 限高与弹性流（`mobile/src/components/ApprovalCard.tsx`）** —— 根容器声明 `flex max-h-[75vh] flex-col`，顶栏 Header 与底部操作/输入区固定 `shrink-0` 锁定在视口内；标题区声明 `scroll-quiet flex max-h-40 shrink-0 items-start gap-1.5 overflow-y-auto` 保留 `whitespace-pre-wrap`；正文（`max-h-36` / `max-h-40`）与选项区（`max-h-[48vh]`）在 `min-h-0 flex-1` 容器内各自限高自适应滚动，全量挂载 `.scroll-quiet`（契约 357）。
+>- **② Sheet float 变体硬顶与键盘避让（`mobile/src/components/Sheet.tsx`）** —— 悬浮卡片模式挂载 `scroll-quiet max-h-[82vh] overflow-y-auto`，软键盘弹起时统一按 `calc(82vh - ${kbInset}px)` 动态扣减 `maxHeight`，保证卡片不被软键盘顶出视口。
+>- **③ 流内提问记录卡限高滚动（`mobile/src/components/TurnParts.tsx`）** —— `QuestionRecordCard` 的 `msg.question` 声明 `scroll-quiet max-h-40 overflow-y-auto`，`msg.answeredNote` 声明 `scroll-quiet max-h-32 overflow-y-auto`，长文本在卡内滚动且不破坏流式排版。
+>- **④ 研发规范沉淀与回归测试** —— 沉淀契约 481 规范移动端权限审批与提问弹窗最大高度封顶与内部滚动；更新 `ApprovalCard.test.tsx`（长文本限高/滚动/scroll-quiet 守卫，含可失败性自检真红）与 `Sheet.keyboard.test.tsx`（float 模式 82vh 封顶与键盘弹起扣减）；定向 4 文件 **38 例全绿**，TypeScript 零错误。按契约 417 **未跑全量**。**待用户实测**：重新构建部署手机端后，面对包含超长命令或整段文件写入的审批/提问弹窗，卡片总高不超过屏幕高度（≤75vh），标题与正文内部平滑滚动，顶部关闭/收起与底部按钮始终在屏内可达。
+>
+> 最后更新：2026-10-28（**移动端权限审批与提问弹窗最大高度封顶与内部滚动收口（功能设计遗漏收口）** —— ApprovalCard 根容器限高 75vh 配合 flex-col · 标题与正文专属限高滚动 · 顶栏与操作区 shrink-0 · Sheet float 变体 82vh 硬顶与键盘动态扣减 · 流内记录卡限高 · 契约 481 沉淀 · 定向 38 例全绿、可失败自检通过，待用户实测）
+>
 > 🆕 **2026-10-28 追加（对话内容平面层叠隔离与 HTML 预览点击穿透根治 —— 内容层任意 z-index 不得抢占视口控件，功能设计遗漏收口，契约 480，详见 [index.md](index.md) 与 [04-features/04-03-conversation.md](04-features/04-03-conversation.md) 同日条目）**：用户反馈 HTML 预览与「回到底部」按钮重叠时，点击按钮却打开 HTML 放大窗。根因不是单个 z-index 数值偏小，而是消息内容根没有独立层叠上下文：预览透明点击放大层 `z-20` 与视口控件 `z-10` 在同一上下文里直接比大小；此前把按钮抬到 `z-30` 只能临时止血，会滑向数值军备竞赛。判定为**功能设计遗漏收口**：全局 `LayerRoot` / `LayerSurface` 已统一管理模态、灯箱等浮层，但「消息内容平面 vs 视口控件」缺少局部层叠边界。
 > - **① 内容平面隔离（`src/renderer/src/components/ChatView.tsx`）** —— 消息内容根 `contentRef` 增加 `isolate`，HTML 预览内部任意 `z-index` 都被限制在内容平面内，不能越过滚动区抢占贴底按钮、QuestionPin、TurnRail 等视口控件。
 > - **② 撤销数值补丁（`src/renderer/src/components/BackToBottom.tsx`）** —— 贴底按钮恢复 `z-10`，不再靠抬高数值解决；全局模态与灯箱继续走 `LayerSurface` 的语义优先级 + 打开序列，业务组件不自行比大小。
 > - **③ 回归锚点（`src/renderer/src/components/BackToBottom.test.tsx`）** —— 测试改为断言消息内容根必须带 `isolate`，不再锁定某个固定 z-index；按契约 203 验证先红后绿。
 > - **④ 验证** —— 真实 Chromium 对抗探针将预览透明层设为 `z-index: 999999`：无隔离对照组命中预览，隔离组命中贴底按钮且只触发回底；`BackToBottom.test.tsx` 与 `MdHtmlPreview.test.tsx` 2 文件 **22 例全绿**；node / web TSC / mobile / tests 四套 TypeScript 编译通过；按契约 417 **未跑全量**。完整 `npm run typecheck` 被其他并发会话的 `CodexAdapter.ts` 架构棘轮增长阻断，`scope:check` 越界项均为其他会话在途改动，本任务仅改 `ChatView.tsx` 与 `BackToBottom.test.tsx`。**待用户实测**：在原会话让 HTML 预览与贴底按钮重叠，点击 ↓ 应只回到底部，不再打开放大窗。
 >
-> 最后更新：2026-10-28（**对话内容平面层叠隔离与 HTML 预览点击穿透根治（功能设计遗漏收口）** —— 消息内容根 `isolate` 建立局部层叠上下文 · 贴底按钮恢复 z-10 撤销数值军备 · 超高 z-index 对抗探针通过 · 定向 22 例全绿、四套 TS 编译通过，完整门禁受并发改动阻断，待用户实测）
+
 
 > 🆕 **2026-10-28 追加（Codex 0.165 配置警告收口与原生分叉 rollout 路径自愈 —— 根除 ID 索引失效导致的 Sidechat 分叉降级与误报，功能设计遗漏收口，契约 372，详见 [index.md](index.md)、[04-features/04-08-sidechat.md](04-features/04-08-sidechat.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 同日条目）**：用户报「新设备安装最新版本 Codex 后主对话有 warn，sidechat 分叉时报 error」。排查确认：① 新版 Codex 0.165 废弃了 `disable_response_storage` 配置并重命名 `sandbox` 为 `sandbox_mode`，原配置触发警告；② Codex 0.165 的 app-server 在分叉子进程首启 `thread/fork` 时，若未能通过 `threadId` 直接命中源会话（报 `no rollout found for thread id ...` 或历史行谱错误），原实现直接判定分叉失败并弹报警、降级为全新空会话（`resumeDowngraded: true`）且由主进程重播全部文本历史。判定为**功能设计遗漏收口**：Codex 协议原生支持传 `path` 物理路径分叉，此前惰性分叉（契约 372）只规划了根据 `threadId` 分叉，漏掉了当 ID 索引失效但源 rollout 文件仍存在时的官方路径恢复与重试通道。
 > - **① 配置警告指引收口（本地配置规范）** —— 明确 Codex 0.165 规范：删除 `config.toml` 中的 `disable_response_storage`（新版已彻底移除，非迁移位置），并将 `sandbox` 改为 `sandbox_mode`，根除新会话配置告警。

@@ -94,6 +94,19 @@
   2. **第二行标题独占全宽**：`card.title` 独占整行（100% 可用宽度），不再被右侧按钮挤压；声明 `break-words [overflow-wrap:anywhere]`，超长 URL / 路径在容器边缘自然平滑折行；
   3. **正文与全链路同构防护**：`card.body`、选项名、普通权限卡正文、移动端流内提问卡 `TurnParts.tsx`、桌面端 `PermissionSheet.tsx`（`QuestionCard`）与 `MessageItem.tsx` 全链路补齐 `break-words [overflow-wrap:anywhere]`。
 
+
+### ⑥ 权限审批与提问弹窗最大高度封顶与内部滚动收口（2026-10-28 追加）
+
+用户实拍截图报障「权限审批弹窗要限制最大高度，这种内容太长了高度超出了手机高度」：当引擎抛出长命令（如长 bash 管道/脚本）或将整段文件写入内容放入审批请求标题/正文时，手机端审批/提问弹窗及会话流内「模型提问」记录卡纵向自由撑高，总高度远远超出手机视口，导致顶栏关闭/收起与底部操作按钮（批准/拒绝/发送）被顶出视口下边缘而无法点击。
+
+- **根因分析**：
+  1. `mobile/src/components/ApprovalCard.tsx` 的非计划评审分支根节点缺少 `max-h` 与 `flex-col` 约束，且标题区 `card.title` 缺少高度上限，面对大段多行代码标题时纵向无限撑开；
+  2. 底部悬浮卡片弹层外壳 `mobile/src/components/Sheet.tsx` 在 `float` 模式（`!isDock`）下未声明最大高度封顶，且软键盘弹起时未计算扣减 `maxHeight`；
+  3. 会话流内提问记录卡 `mobile/src/components/TurnParts.tsx` 的 `QuestionRecordCard` 对 `msg.question` 与 `msg.answeredNote` 未设限高，导致历史消息流中该记录卡同样被超长文本撑破整屏。
+- **收口方案（契约 481）**：
+  1. **ApprovalCard 限高与弹性流（`ApprovalCard.tsx`）**：根容器声明 `flex max-h-[75vh] flex-col`；顶栏 Header 与底部操作/输入区声明 `shrink-0` 确保视口可见可达；标题区声明 `scroll-quiet flex max-h-40 shrink-0 items-start gap-1.5 overflow-y-auto` 并保留 `whitespace-pre-wrap`；正文（`max-h-36` / `max-h-40`）与选项区（`max-h-[48vh]`）在 `min-h-0 flex-1 flex-col` 容器内自适应滚动，统一挂载 `.scroll-quiet`（契约 357）；
+  2. **Sheet float 模式硬顶与键盘避让（`Sheet.tsx`）**：`float` 变体挂载 `scroll-quiet max-h-[82vh] overflow-y-auto`，软键盘弹起时统一按 `calc(82vh - ${kbInset}px)` 扣减 `maxHeight`；
+  3. **流内提问记录卡限高滚动（`TurnParts.tsx`）**：`msg.question` 声明 `scroll-quiet max-h-40 overflow-y-auto`，`msg.answeredNote` 声明 `scroll-quiet max-h-32 overflow-y-auto`，长文本在卡内滚动且不破坏流式排版。
 ---
 
 ## 4. 关键改动文件
@@ -106,6 +119,12 @@
 | `src/renderer/src/components/PermissionSheet.tsx` | 桌面端提问卡 `QuestionCard` 与正文补充区同步补齐 `break-words [overflow-wrap:anywhere]` |
 | `src/renderer/src/components/MessageItem.tsx` | 桌面端会话流内提问卡 `QuestionRecord` 补齐 `break-words [overflow-wrap:anywhere]` |
 | `AGENTS.md` | 契约 39 补充移动端提问卡标题独占全宽、长文本折行保护与顶栏解耦强制规范 |
+| `mobile/src/components/ApprovalCard.tsx` | 根容器限高 `max-h-[75vh]` + `flex-col`，标题区限高 `max-h-40` 滚动，操作区 `shrink-0` 锁定 |
+| `mobile/src/components/Sheet.tsx` | float 变体补齐 `max-h-[82vh]` 封顶与键盘弹起动态扣减 |
+| `mobile/src/components/TurnParts.tsx` | `QuestionRecordCard` 的问题与回答正文补齐 `max-h-40` / `max-h-32` 内嵌滚动 |
+| `mobile/src/components/ApprovalCard.test.tsx` | 补充超长内容限高、各区滚动与 `scroll-quiet` 守卫断言 |
+| `mobile/src/components/Sheet.keyboard.test.tsx` | 补充 float 模式默认限高 82vh 与键盘弹起高度扣减回归测试 |
+| `docs/agents/mobile.md` | 新增契约 481：移动端权限审批与提问弹窗最大高度封顶与内部滚动规范 |
 
 ---
 
@@ -118,6 +137,9 @@
    - 执行 `npm run build:mobile`，Vite 打包与 TypeScript 校验 100% 成功。
 3. **全局类型检查与规范守卫**：
    - 执行根目录 `npm run typecheck`（Node + Web 双配置 + 544 个文件 hooks-guard 静态守卫 + 960 个 check-reuse 守卫）零错误通过；移动端 `tsc --noEmit -p mobile/tsconfig.json` 零错误。
+4. **超长内容限高定向回归**：
+   - 执行 `npx vitest run mobile/src/components/ApprovalCard.test.tsx mobile/src/components/Sheet.keyboard.test.tsx mobile/src/components/Sheet.drag.test.tsx mobile/src/components/Sheet.layer.test.tsx`，4 个文件 38 项测试全部通过（含摘除 `max-h-[75vh]` 的反例可失败性自检验证）；
+   - 全局静态门禁（`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `agents-md` / `notes-guard` / `test-policy-guard`）全绿。
 ---
 
 > [← 返回功能索引](../index.md)

@@ -169,4 +169,6 @@
 
 479. **移动端权限入口单档隐藏与未启动值域同源契约（强制）**：权限选择器可见性必须与桌面 `usePermissionModes().visible` 同口径 —— `available.length <= 1` 时整行不渲染（Pi 仅 `default`，严禁伪造 YOLO 或置灰不存在的档位），且隐藏权限行不得连坐 Plan / Goal / Tower；未启动 adapter 的跨端 runtime 投影 `current` 按 meta 收敛、`available` 必须取 `permissionModesFor(engine)` 完整值域，严禁只投 `[current]` 让其余引擎在手机端新建/恢复时只剩一个选项。
 
+481. **移动端权限审批与提问弹窗最大高度封顶与内部滚动契约（强制）**：移动端权限审批与模型提问弹层（`ApprovalCard` 与 `Sheet` 浮层）以及流内记录卡（`QuestionRecordCard`），严禁放任标题或命令/写入正文自由撑高导致整屏溢出与操作按钮沉底不可达；卡片根节点必须限制 `max-h-[75vh]` 配合 `flex-col`，顶栏与操作区 `shrink-0` 锚定视口可见，变长标题/正文必须在专属限高容器（如 `max-h-40 overflow-y-auto`）内平滑滚动并显式挂载 `.scroll-quiet`（契约 357）；底壳 `Sheet` 在 `float` 模式必须以 `max-h-[82vh]` 为硬顶，且软键盘弹起时统一按 `calc(82vh - ${kbInset}px)` 扣减。
+
 482. **移动端非提问审批卡结算与动作顺序契约（强制）**：非提问审批卡（`ApprovalCard`）动作按钮必须按 `allow_once` > `allow_always` > 其余稳定排序 —— 拒绝/取消类在左、允许类在右、`allow_once` 主操作最右；`approval.respond` 成功后必须立即从 `remoteStore.approvals` 乐观移除当前 `sessionId + requestId`（失败保留供重试，严禁只等主进程 `resolved` 推送才消失），已答历史 permission 必须按 `answeredOptionId` 隐藏 `PermissionWaitRow`，严禁把已回答记录显示成待审批。

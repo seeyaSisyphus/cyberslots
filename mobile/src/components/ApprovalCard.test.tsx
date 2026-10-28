@@ -6,6 +6,7 @@ import { createRoot } from 'react-dom/client';
 import { describe, expect, it, vi } from 'vitest';
 
 import { ApprovalCard } from './ApprovalCard';
+import { QuestionRecordCard } from './TurnParts';
 import type { PendingApproval } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -724,6 +725,139 @@ describe('ApprovalCard 扩展 UI 提问卡（Pi placeholder / prefill）', () =>
     });
 
     callSpy.mockRestore();
+    root.unmount();
+    host.remove();
+  });
+});
+
+describe('ApprovalCard 与 QuestionRecordCard 超长内容限高与内嵌滚动守卫', () => {
+  it('提问卡与授权卡：外层限高 75vh + flex-col，标题/正文/选项限高可滚且挂 scroll-quiet，顶底操作栏 shrink-0', async () => {
+    const longText = `Allow tool: write\nPath: mobile/src/components/SessionToolbar.permissionModes.test.tsx\nContent:\n${'const x = 1;\n'.repeat(120)}`;
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    // 1. 提问卡（isQuestion=true，超长 title + body + 多选）
+    await act(async () => {
+      root.render(
+        <ApprovalCard
+          card={{
+            sessionId: 'ses-long',
+            requestId: 'req-long-q',
+            isQuestion: true,
+            multiSelect: true,
+            dangerous: false,
+            title: longText,
+            body: longText,
+            createdAt: 1000,
+            options: [
+              { optionId: 'Approve', name: 'Approve', kind: 'allow_once' },
+              { optionId: 'Approve write for this session', name: 'Approve write for this session', kind: 'allow_once' },
+              { optionId: 'Deny', name: 'Deny', kind: 'allow_once' },
+            ],
+          }}
+          onDone={() => undefined}
+          onSnooze={() => undefined}
+          onClose={() => undefined}
+          showSession={false}
+        />,
+      );
+    });
+
+    const cardRoot = host.firstElementChild as HTMLElement;
+    expect(cardRoot.className).toContain('max-h-[75vh]');
+    expect(cardRoot.className).toContain('flex-col');
+
+    const headerRow = cardRoot.firstElementChild as HTMLElement;
+    expect(headerRow.className).toContain('shrink-0');
+
+    const titleSpan = Array.from(cardRoot.querySelectorAll('span')).find((el) =>
+      el.textContent?.includes('Allow tool: write'),
+    ) as HTMLElement;
+    expect(titleSpan).toBeTruthy();
+    const titleBox = titleSpan.parentElement as HTMLElement;
+    expect(titleBox.className).toContain('max-h-40');
+    expect(titleBox.className).toContain('overflow-y-auto');
+    expect(titleBox.className).toContain('scroll-quiet');
+    expect(titleBox.className).toContain('shrink-0');
+
+    const bodyBox = cardRoot.querySelector('.max-h-36') as HTMLElement;
+    expect(bodyBox).toBeTruthy();
+    expect(bodyBox.className).toContain('overflow-y-auto');
+    expect(bodyBox.className).toContain('scroll-quiet');
+    expect(bodyBox.className).toContain('shrink-0');
+
+    const choicesBox = cardRoot.querySelector('.max-h-\\[48vh\\]') as HTMLElement;
+    expect(choicesBox).toBeTruthy();
+    expect(choicesBox.className).toContain('min-h-0');
+    expect(choicesBox.className).toContain('flex-1');
+    expect(choicesBox.className).toContain('overflow-y-auto');
+    expect(choicesBox.className).toContain('scroll-quiet');
+
+    // 2. 授权卡（isQuestion=false，超长 title + body）
+    await act(async () => {
+      root.render(
+        <ApprovalCard
+          card={{
+            sessionId: 'ses-long',
+            requestId: 'req-long-p',
+            isQuestion: false,
+            dangerous: true,
+            title: longText,
+            body: longText,
+            createdAt: 1000,
+            options: [
+              { optionId: 'allow', name: '批准', kind: 'allow_once' },
+              { optionId: 'deny', name: '拒绝', kind: 'reject_once' },
+            ],
+          }}
+          onDone={() => undefined}
+          onSnooze={() => undefined}
+          showSession={false}
+        />,
+      );
+    });
+
+    const permRoot = host.firstElementChild as HTMLElement;
+    expect(permRoot.className).toContain('max-h-[75vh]');
+    expect(permRoot.className).toContain('flex-col');
+    const permBody = Array.from(permRoot.querySelectorAll('div')).find(
+      (el) => el !== titleBox && el.className.includes('max-h-40') && el.className.includes('flex-1'),
+    ) as HTMLElement;
+    expect(permBody).toBeTruthy();
+    expect(permBody.className).toContain('overflow-y-auto');
+    expect(permBody.className).toContain('scroll-quiet');
+
+    // 3. 流内提问记录卡（QuestionRecordCard）：question 与 answeredNote 均限高可滚且挂 scroll-quiet
+    await act(async () => {
+      root.render(
+        <QuestionRecordCard
+          msg={{
+            kind: 'ask_user',
+            id: 'msg-q-long',
+            turnId: 1,
+            requestId: 'req-long-q',
+            question: longText,
+            options: [{ optionId: 'Approve', name: 'Approve', kind: 'allow_once' }],
+            answeredOptionId: '__note__',
+            answeredNote: longText,
+            createdAt: 1000,
+          }}
+          onOpen={() => undefined}
+        />,
+      );
+    });
+
+    const qBox = host.querySelector('.max-h-40') as HTMLElement;
+    expect(qBox).toBeTruthy();
+    expect(qBox.className).toContain('overflow-y-auto');
+    expect(qBox.className).toContain('scroll-quiet');
+
+    const noteBox = host.querySelector('.max-h-32') as HTMLElement;
+    expect(noteBox).toBeTruthy();
+    expect(noteBox.className).toContain('overflow-y-auto');
+    expect(noteBox.className).toContain('scroll-quiet');
+
     root.unmount();
     host.remove();
   });

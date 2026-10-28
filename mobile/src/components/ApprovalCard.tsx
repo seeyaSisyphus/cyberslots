@@ -524,14 +524,14 @@ export function ApprovalCard({
 
   return (
     <div
-      className="rounded-2xl border p-3.5 shadow-sm transition"
+      className="flex max-h-[75vh] flex-col rounded-2xl border p-3.5 shadow-sm transition"
       style={{
         borderColor: card.dangerous ? 'var(--err)' : 'var(--line)',
         background: 'var(--bg)',
       }}
     >
       {/* 顶部 Header：会话信息 / 类型标识（左）+ 状态与关闭（右） */}
-      <div className="mb-2 flex items-center justify-between gap-2">
+      <div className="mb-2 flex shrink-0 items-center justify-between gap-2">
         {showSession ? (
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
             <span className="flex shrink-0 self-center text-accent">
@@ -594,23 +594,23 @@ export function ApprovalCard({
       </div>
 
       {/* 标题行：独占全宽并支持长 URL / 长单词安全折行，防止溢出或遮挡右上角操作 */}
-      <div className="flex items-start gap-1.5">
+      <div className="scroll-quiet flex max-h-40 shrink-0 items-start gap-1.5 overflow-y-auto">
         {card.dangerous && <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-err" />}
-        <span className="min-w-0 flex-1 text-[13.5px] font-semibold leading-snug text-ink break-words [overflow-wrap:anywhere]">
+        <span className="min-w-0 flex-1 whitespace-pre-wrap text-[13.5px] font-semibold leading-snug text-ink break-words [overflow-wrap:anywhere]">
           {card.title}
         </span>
       </div>
 
       {card.isQuestion ? (
-        <div className="mt-1">
+        <div className="mt-1 flex min-h-0 flex-1 flex-col">
           {card.body && (
-            <div className="mt-1.5 max-h-36 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-xl border border-line/60 bg-bg-panel/40 px-3 py-2 text-[12px] leading-relaxed text-ink-soft">
+            <div className="scroll-quiet mt-1.5 max-h-36 shrink-0 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-xl border border-line/60 bg-bg-panel/40 px-3 py-2 text-[12px] leading-relaxed text-ink-soft">
               {card.body}
             </div>
           )}
 
           {/* 选项列表：每一个选项占用一行，带序号圆圈/复选勾选，与桌面端 QuestionCard 布局结构类似 */}
-          <div className="mt-2.5 max-h-[48vh] space-y-1.5 overflow-y-auto pr-0.5">
+          <div className="scroll-quiet mt-2.5 min-h-0 flex-1 max-h-[48vh] space-y-1.5 overflow-y-auto pr-0.5">
             {choices.map((o, i) => {
               const isChecked = Boolean(card.multiSelect && checked.includes(o.optionId));
               return (
@@ -670,7 +670,7 @@ export function ApprovalCard({
                 const ids = choices.filter((o) => checked.includes(o.optionId)).map((o) => o.optionId);
                 void respond(ids);
               }}
-              className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-full py-2.5 text-[13px] font-semibold text-white shadow-sm transition active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-40"
+              className="mt-2.5 flex w-full shrink-0 items-center justify-center gap-1.5 rounded-full py-2.5 text-[13px] font-semibold text-white shadow-sm transition active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-40"
               style={{ background: 'var(--accent)' }}
             >
               <Check size={14} />
@@ -681,7 +681,7 @@ export function ApprovalCard({
           {/* 底部输入框与操作按钮（发送 / 跳过 / 多选确认） */}
           {/* 移动端当前无 engineSupportsAskUserFreeText 门控（桌面 PermissionSheet.tsx:177 有），
               对齐与否是产品裁决项，裁决前不改行为。 */}
-          <div className="mt-2.5 flex items-center gap-2">
+          <div className="mt-2.5 flex shrink-0 items-center gap-2">
             {multilinePrefill ? (
               <textarea
                 value={note}
@@ -746,16 +746,20 @@ export function ApprovalCard({
           </div>
         </div>
       ) : (
-        <>
-          {(card.browserAction || card.computerAction) && <ActionPreview card={card} />}
-
-          {card.body && !card.browserAction && !card.computerAction && (
-            <p className="mt-1.5 line-clamp-4 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[11.5px] text-ink-soft">
-              {card.body}
-            </p>
+        <div className="flex min-h-0 flex-1 flex-col">
+          {(card.browserAction || card.computerAction) && (
+            <div className="scroll-quiet min-h-0 flex-1 overflow-y-auto">
+              <ActionPreview card={card} />
+            </div>
           )}
 
-          <div className="mt-2 flex flex-wrap gap-1.5">
+          {card.body && !card.browserAction && !card.computerAction && (
+            <div className="scroll-quiet mt-1.5 max-h-40 min-h-0 flex-1 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-xl border border-line/60 bg-bg-panel/40 px-3 py-2 text-[11.5px] leading-relaxed text-ink-soft">
+              {card.body}
+            </div>
+          )}
+
+          <div className="mt-2 flex shrink-0 flex-wrap gap-1.5">
             {actionOptions.map((o) => {
               const main = Boolean(KIND_MAIN[o.kind]);
               return (
@@ -782,12 +786,12 @@ export function ApprovalCard({
             <button
               disabled={busy}
               onClick={() => void respond('__back__')}
-              className="mt-1.5 w-full rounded-full py-1 text-[11.5px] text-ink-faint hover:text-ink-soft"
+              className="mt-1.5 w-full shrink-0 rounded-full py-1 text-[11.5px] text-ink-faint hover:text-ink-soft"
             >
               ← {isZh ? '上一题' : 'Back'}
             </button>
           )}
-        </>
+        </div>
       )}
     </div>
   );
