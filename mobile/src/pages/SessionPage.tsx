@@ -7,7 +7,7 @@
  *  - ＋ 菜单支持从系统相册选图片 / 从系统文件选择器选文档作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, FileText, Flame, GitBranch, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, Maximize2, Mic, Paperclip, Pencil, Pin, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
+import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, FileText, Flame, GitBranch, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, Maximize2, Mic, Paperclip, Pencil, Pin, Plus, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
 import { useQueueDrag } from '../hooks/useQueueDrag';
@@ -1161,8 +1161,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (!el) return;
     const prevScrollTop = el.scrollTop;
     el.style.height = 'auto';
-    // 行高 20px，上下 padding 共 12px (pt-1.5 pb-1.5)
-    // 初始保底 2 行: 52px; 3 行: 72px; 最大 3.5 行: 82px; 4 行: 92px
+    // 初始保底 2 行 52px（契约 36 黄金触控比例），最大 3.5 行 82px
     const nextHeight = Math.min(82, Math.max(52, el.scrollHeight));
     el.style.height = `${nextHeight}px`;
     if (prevScrollTop > 0) {
@@ -5549,21 +5548,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           paddingBottom: 'max(6px, env(safe-area-inset-bottom, 0px))',
         }}
       >
-        {/* 输入框上方的叠层行条卡（等待发送队列、合流状态、赛马状态、Goal 状态、画面观测）：桌面 TopRails 同款 ——
-            贴输入卡上方、比输入卡略窄（mx-3），底边 -mb-px 咬合输入框顶边。 */}
+        {/* 输入框上方的独立轻量悬浮行条卡：留 6px 呼吸间距，绝不削平输入框圆角 */}
         {railsVis.mounted && (
           <div
-            className={`mx-[18px] -mb-px overflow-hidden rounded-t-xl ${railsVis.leaving ? 'rail-out' : 'rail-in'}`}
+            className={`mb-1.5 overflow-hidden rounded-2xl ${railsVis.leaving ? 'rail-out' : 'rail-in'}`}
             style={{
-              border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
-              borderBottom: 'none',
-              background: 'var(--bg-panel)',
+              border: '1px solid color-mix(in srgb, var(--line) 55%, transparent)',
+              background: 'color-mix(in srgb, var(--bg-panel) 85%, var(--bg))',
               pointerEvents: railsVis.leaving ? 'none' : undefined,
             }}
           >
-            {/* 合流行条（桌面 WorktreeMergeBar 同构）：有待合流提交/冲突解决中时浮现，
-                永远在最顶上；下方还有行条时补分隔线（桌面 TopRails 同款）。
-                图标槽与队列行统一定宽 20px 居中（h-5 w-5）+ gap-1.5，防中心轴错位。 */}
+            {/* 合流行条：有待合流提交/冲突解决中时浮现 */}
             {mergeBar && (
               <div style={{ borderBottom: (cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showChangesPill || showShadowRefusalPill) ? '1px solid color-mix(in srgb, var(--line) 40%, transparent)' : undefined }}>
                 <button
@@ -5931,9 +5926,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onComplete={stopVoiceInput}
         />
         <div
-          className="relative rounded-modal shadow-sm transition"
+          className="relative rounded-modal shadow-[0_2px_12px_rgba(0,0,0,0.04)] transition"
           style={{
-            border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
+            border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)',
             background: 'var(--bg-input)',
           }}
         >
@@ -5979,7 +5974,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             enterKeyHint={TOUCH ? 'enter' : 'send'}
             rows={1}
             placeholder={goalMode ? t('inputPlaceholderGoal') : queueBusy ? (isZh ? '执行中…（发送即排队）' : 'Running… (send to queue)') : busy ? (isZh ? '引擎启动中…（发送后自动投递）' : 'Starting… (auto deliver)') : bgRunning ? t('inputBgRunning') : isPlan ? t('inputPlaceholderPlan') : t('inputPlaceholder')}
-            className={`no-scrollbar max-h-[86px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 ${hasAttachmentRows ? 'pt-1.5' : 'pt-3'} pb-1 text-[13px] leading-[20px] outline-none`}
+            className={`no-scrollbar max-h-[82px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 ${hasAttachmentRows ? 'pt-1.5' : 'pt-2.5'} pb-1 text-[13.5px] leading-[20px] outline-none`}
             style={{ color: 'var(--ink)' }}
           />
           {/* 控件行：与桌面 Composer 同构 —— 左侧引擎/＋，弹性空位，模型/思考深度/上下文紧贴发送钮 */}
@@ -6009,12 +6004,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     setShowMore(true);
                   }}
                   aria-label="会话选项"
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[16px] leading-none transition active:bg-bg-hover active:scale-90"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition active:bg-bg-hover active:scale-90"
                   style={{
                     color: isPlan || goalMode ? 'var(--accent)' : 'var(--ink-soft)',
                   }}
                 >
-                  ＋
+                  <Plus size={16} strokeWidth={2} />
                 </button>
                 {/* ＋ 菜单：附件 / 权限模式 / 计划模式（低频控制项，收纳省宽度）——
                     贴 ＋ 钮上方弹出（左缘与 ＋ 钮左缘对齐，向右展开），透明遮罩点击关闭，不盖住按钮；
@@ -6128,7 +6123,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
                         {runtime?.modes && (
                           <>
-                            {(() => {
+                            {/* 权限：只有一档即无可切换的权限面（Pi），与桌面
+                                usePermissionModes.visible 同口径；判据只作用于本行，
+                                不连坐下方 Plan / Goal / Tower。 */}
+                            {(runtime.modes.available?.length ?? 0) > 1 && (() => {
                               const mode = runtime.modes.current ?? 'default';
                               const PermIcon = mode === 'yolo' ? Flame : mode === 'auto' ? ShieldCheck : Hand;
                               const permTint = mode === 'yolo' ? 'text-warn' : mode === 'auto' ? 'text-ok' : 'text-info';
@@ -6310,7 +6308,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 onClick={toggleVoiceInput}
                 aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
                 aria-pressed={sttActive}
-                className={`relative flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 ${
+                className={`relative flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 ${
                   sttActive ? 'voice-recording-active text-white' : 'text-ink-soft'
                 }`}
                 style={{
@@ -6331,10 +6329,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               <button
                 disabled
                 aria-label={enqueuing ? '排队中' : '发送中'}
-                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150"
+                className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150"
                 style={{ background: 'var(--accent)', opacity: 0.9 }}
               >
-                <BrandSpinner size={15} color="#fff" />
+                <BrandSpinner size={14} color="#fff" />
               </button>
             ) : inFlight ? (
               hasDraft ? (
@@ -6353,7 +6351,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   onAnimationEnd={() => setFlipBack(false)}
                   disabled={stopFlipped ? stopping : !tailLoaded}
                   aria-label={stopFlipped ? (stopping ? t('stopping') : t('stopTurn')) : queueBusy ? t('queue') : t('send')}
-                  className={`flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none ${
+                  className={`flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none ${
                     stopFlipped ? 'composer-flip-in' : flipBack ? 'composer-flip-back' : ''
                   }`}
                   style={
@@ -6377,13 +6375,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   onClick={() => void stopTurn()}
                   disabled={stopping}
                   aria-label="停止"
-                  className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90"
                   style={{ background: 'var(--ink)', color: 'var(--bg)', opacity: stopping ? 0.8 : 1 }}
                 >
-                  {stopping ? <BrandSpinner size={14} color="currentColor" /> : <Ic name="stop" size={13} />}
+                  {stopping ? <BrandSpinner size={14} color="currentColor" /> : <Ic name="stop" size={12.5} />}
                 </button>
               ) : (
-                <button disabled aria-label="正在处理" className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150" style={{ background: 'var(--accent)' }}>
+                <button disabled aria-label="正在处理" className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150" style={{ background: 'var(--accent)' }}>
                   <BrandSpinner size={14} color="#fff" />
                 </button>
               )
@@ -6391,7 +6389,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               <button
                 disabled
                 aria-label={isZh ? '引擎启动中…（可直接输入发送）' : 'Starting… (auto deliver)'}
-                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150"
+                className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150"
                 style={{ background: 'var(--accent)' }}
               >
                 <BrandSpinner size={14} color="#fff" />
@@ -6401,18 +6399,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 onClick={() => void send()}
                 disabled={!tailLoaded || !hasDraft}
                 aria-label={goalMode ? t('goalMode') : '发送'}
-                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none"
-                style={{
-                  background: 'var(--accent)',
-                  opacity: (!tailLoaded || !hasDraft) ? 0.3 : 1,
-                }}
+                className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full bg-accent text-white transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none"
               >
                 {/* 目标模式：发送钮变形为 Target（同桌面 Composer 发送钮语义）；
                     Target 是三层同心圆，保持描边不靠 fill。 */}
                 {goalMode ? (
-                  <Target size={15} />
+                  <Target size={14.5} />
                 ) : (
-                  <Ic name="send" size={15} />
+                  <Ic name="send" size={14.5} />
                 )}
               </button>
             )}

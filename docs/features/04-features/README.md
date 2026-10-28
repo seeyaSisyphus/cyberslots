@@ -1,4 +1,4 @@
-本章 319 个功能模块（编号至 4.337）已按模块拆分为独立文件：
+本章 320 个功能模块（编号至 4.338）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -321,3 +321,4 @@
 | 4.335 浅色暖黄主题全场景纯白消除与输入/终端阶梯色彩收口（--bg-input 收敛象牙暖纸阶梯 #fcf8ec · 终端/输入框/Select/用量小窗冷白孤岛终结 · 设置页侧栏搜索框层级对齐 bg-bg-panel · 契约 476） | [04-335-light-mode-warm-yellow-input-and-terminal-unification.md](04-335-light-mode-warm-yellow-input-and-terminal-unification.md) |
 | 4.336 Pi 引擎接入（官方 `@earendil-works/pi-coding-agent` 1.4 严格 LF RPC · 原生模型/思考/steer/fork/compact/MCP/扩展 UI · 能力三态与缺席面 · CLI identity 目录缓存 + revision 对账 · 双端权限/目录/自由文本保真 · 官方三色像素 π 图标 · 契约 477/478） | [04-336-pi-engine.md](04-336-pi-engine.md) |
 | 4.337 双端模型选择列表统一复用（`@shared/modelCatalog` 短名/provider 分组/搜索/当前值兜底/隐藏过滤单一真源 + `shared-ui/ModelList` 唯一渲染件 · 桌面 10 面 + 手机 10 面接线 · wire 加法字段 `provider`/`providerLabel`/`providerNames` · 契约 102/455） | [04-337-model-list-unified-reuse.md](04-337-model-list-unified-reuse.md) |
+| 4.338 移动端首页与对话页交互与视觉精致度收口（大组两步加速全展 · 活跃会话绝对豁免 · 独立悬浮行条 · 文件编辑卡轻量降噪 · 桌面级同心圆钮与发送状态同构） | [04-338-mobile-home-and-session-ux-refine.md](04-338-mobile-home-and-session-ux-refine.md) |

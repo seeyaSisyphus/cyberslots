@@ -2202,14 +2202,9 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   );
 }
 /** 文件编辑卡片（桌面 EditCard 移动端同构移植）：
- *  - 矩形框圆角边框：编辑中卡面扫光 + 右侧 "Generating…" 流光动词；
- *  - 完成后右侧 +N -N 行数变更（引擎直给或主进程从 diff 补算）+ A/M/D 徽章；
- *  - 【对齐守卫 — 严禁非主动要求修改】：行数变更必须采用 inline-grid 双列网格
- *    （gridTemplateColumns: '4ch 4ch' + gap-x-2），严禁倒退为平铺的 min-w-[3ch] 伪对齐，
- *    防止单数字时出现 13.2px 幽灵空格及三位数挤推错位；
- *  - 失败显 Failed，点击折叠展开卡内 patch / diff / detail 内容。
- *  - 无独立展开折叠按钮（用户明确裁决）：卡面不渲染折叠箭头 —— 这类卡默认即支持展开折叠，
- *    整行卡头就是开关（点击卡面任意位置展开/折叠）。 */
+ *  - 紧凑圆角边框（rounded-lg py-1.5）：编辑中扫光 + "Generating…"；
+ *  - 完成后右侧 +N -N（inline-grid 4ch 4ch + gap-x-2 守卫）+ A/M/D 徽章；
+ *  - 失败显 Failed，整行卡头点击展开卡内 patch/diff/detail。 */
 function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const [open, setOpen] = useState(false);
   const active = msg.status === 'in_progress' || msg.status === 'pending';
@@ -2226,12 +2221,12 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
 
   return (
     <div
-      className={`overflow-hidden rounded-xl border transition ${
+      className={`overflow-hidden rounded-lg border transition ${
         active
           ? 'border-accent/25 bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]'
           : proposed
-            ? 'border-warn/40'
-            : 'border-line'
+            ? 'border-warn/40 bg-bg-panel/30'
+            : 'border-line/45 bg-bg-panel/35'
       }`}
     >
       <button
@@ -2247,7 +2242,7 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             if (ok) setOpen(true);
           });
         }}
-        className={`flex w-full items-center gap-2 px-3 py-2 text-left text-[12px] leading-[16px] ${
+        className={`flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[12px] leading-[16px] ${
           hasDetail ? '' : 'cursor-default'
         }`}
       >
@@ -2501,13 +2496,13 @@ export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage
         </span>
       </button>
       <div className="space-y-1.5 px-3 py-2.5">
-        <div className="text-[13px] font-semibold leading-snug break-words [overflow-wrap:anywhere]">{msg.question}</div>
+        <div className="scroll-quiet max-h-40 overflow-y-auto text-[13px] font-semibold leading-snug break-words [overflow-wrap:anywhere]">{msg.question}</div>
         {!answered ? (
           <span className="activity-text block w-full text-left text-[13px]" data-text="等待回答">
             等待回答
           </span>
         ) : msg.answeredNote ? (
-          <div className="text-[13px] leading-snug" style={{ color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}>
+          <div className="scroll-quiet max-h-32 overflow-y-auto text-[13px] leading-snug" style={{ color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}>
             <span style={{ color: 'var(--ink-faint)' }}>Other: </span>
             {msg.answeredNote}
           </div>

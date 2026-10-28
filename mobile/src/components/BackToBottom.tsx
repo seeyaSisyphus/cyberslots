@@ -12,15 +12,21 @@ export function BackToBottom({ show, onClick }: { show: boolean; onClick: () => 
   const { mounted, leaving } = useEnterLeave(show, 150);
   if (!mounted) return null;
   return (
-    <span className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2">
+    <span className="absolute bottom-3.5 left-1/2 z-10 -translate-x-1/2">
       <button
         onClick={() => {
           haptics.impact('light');
           onClick();
         }}
         aria-label="回到底部"
-        className={`flex h-9 w-9 items-center justify-center rounded-full text-[15px] shadow-md ${leaving ? 'pop-out' : 'pop-in'}`}
-        style={{ border: '1px solid var(--line)', background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
+        className={`flex h-8 w-8 items-center justify-center rounded-full text-[14px] shadow-md transition active:scale-95 ${leaving ? 'pop-out' : 'pop-in'}`}
+        style={{
+          border: '1px solid color-mix(in srgb, var(--line) 75%, transparent)',
+          background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
+          backdropFilter: 'blur(12px)',
+          WebkitBackdropFilter: 'blur(12px)',
+          color: 'var(--ink-soft)',
+        }}
       >↓</button>
     </span>
   );

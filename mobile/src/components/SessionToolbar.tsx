@@ -57,7 +57,7 @@ export function ContextRing({
   const pct = Math.min(1, usage.used / usage.size);
   const R = 6.5;
   const CIRC = 2 * Math.PI * R;
-  const color = pct > 0.85 ? 'var(--err)' : pct > 0.65 ? 'var(--warn)' : 'var(--ink-faint)';
+  const color = pct > 0.85 ? 'var(--err)' : pct > 0.65 ? 'var(--warn)' : 'var(--ink-soft)';
   const barColor = pct > 0.85 ? 'var(--err)' : pct > 0.65 ? 'var(--warn)' : 'var(--accent)';
 
   const startCompact = (): void => {
@@ -75,14 +75,14 @@ export function ContextRing({
     <div className="relative shrink-0 self-center">
       <button onClick={() => setOpen(!open)} aria-label={t('contextUsage')} aria-busy={compacting} className="flex h-7 w-7 items-center justify-center">
         <svg width="17" height="17" viewBox="0 0 17 17">
-          <circle cx="8.5" cy="8.5" r={R} fill="none" stroke="var(--line)" strokeWidth="2.5" />
+          <circle cx="8.5" cy="8.5" r={R} fill="none" stroke="var(--line)" strokeWidth="2" />
           <circle
             cx="8.5"
             cy="8.5"
             r={R}
             fill="none"
             stroke={color}
-            strokeWidth="2.5"
+            strokeWidth="2"
             strokeLinecap="round"
             strokeDasharray={`${pct * CIRC} ${CIRC}`}
             transform="rotate(-90 8.5 8.5)"
@@ -875,21 +875,26 @@ export function ModeSwitch({ sessionId, runtime, onToast }: { sessionId: string;
     if (m === 'auto') return t('permAuto');
     return 'YOLO';
   };
+  const permissionOptions = runtime.modes?.available?.length
+    ? runtime.modes.available
+    : [runtime.modes?.current ?? 'default'];
   return (
     <div className="flex items-center gap-1.5">
-      <MobileSelect
-        title={t('permission')}
-        value={runtime.modes?.current ?? 'default'}
-        options={(runtime.modes?.available?.length ? runtime.modes.available : [runtime.modes?.current ?? 'default']).map((m) => ({
-          value: m,
-          label: modeLabel(m),
-        }))}
-        onChange={(mode) => {
-          void client.call('session.setMode', { sessionId, mode }, 60_000).then(refresh).catch(() => onToast(t('failed')));
-        }}
-        searchable={false}
-        className="px-2 py-1 text-[11.5px]"
-      />
+      {permissionOptions.length > 1 && (
+        <MobileSelect
+          title={t('permission')}
+          value={runtime.modes?.current ?? 'default'}
+          options={permissionOptions.map((m) => ({
+            value: m,
+            label: modeLabel(m),
+          }))}
+          onChange={(mode) => {
+            void client.call('session.setMode', { sessionId, mode }, 60_000).then(refresh).catch(() => onToast(t('failed')));
+          }}
+          searchable={false}
+          className="px-2 py-1 text-[11.5px]"
+        />
+      )}
       <button
         onClick={() => {
           haptics.impact('light');

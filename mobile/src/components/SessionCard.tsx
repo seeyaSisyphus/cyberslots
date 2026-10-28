@@ -56,6 +56,19 @@ interface Sample {
   x: number;
   t: number;
 }
+/** 清洗卡片摘要中的 Markdown 格式符号与标题残片（纯呈现层净噪，不改原始数据）。 */
+export function cleanActivityText(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/^#+\s+/gm, '')
+    .replace(/```[a-zA-Z0-9_-]*/g, '')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\s*\|\s*/g, ' · ')
+    .replace(/^[·\s]+|[·\s]+$/g, '')
+    .trim();
+}
+
 
 export interface SessionCardProps {
   session: SessionSummary;
@@ -68,6 +81,8 @@ export interface SessionCardProps {
   childrenCount?: number;
   childrenCollapsed?: boolean;
   onToggleChildren?: () => void;
+  /** 在同名项目组/聊天组内展开时隐藏重复的目录名，紧凑排布。 */
+  hideFolder?: boolean;
 }
 
 export function SessionCard({
@@ -81,6 +96,7 @@ export function SessionCard({
   childrenCount = 0,
   childrenCollapsed = false,
   onToggleChildren,
+  hideFolder = false,
 }: SessionCardProps): JSX.Element {
   const dispatching = useRemoteStore((s) => !!s.dispatching[session.id]);
   const archiveSession = useRemoteStore((s) => s.archiveSession);
@@ -565,15 +581,6 @@ export function SessionCard({
                     <span className="min-w-0 flex-1 truncate text-[14px] font-medium" style={{ color: 'var(--ink)' }}>
                       {session.title}
                     </span>
-                    {hasRace && (
-                      <span
-                        className="shrink-0 self-center text-[12px]"
-                        style={{ color: raceActive ? 'var(--accent)' : 'var(--ink-faint)' }}
-                        title="赛马"
-                      >
-                        🏇
-                      </span>
-                    )}
                     {/* 父会话具有子分支时的折叠/展开指示钮 */}
                     {hasChildren && childrenCount > 0 && (
                       <span
@@ -640,10 +647,23 @@ export function SessionCard({
                       </span>
                     )}
                     {showUnread && <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full" style={{ background: 'var(--accent)' }} />}
+                    {hasRace && (
+                      <span
+                        className="shrink-0 self-center text-[12px]"
+                        style={{ color: raceActive ? 'var(--accent)' : 'var(--ink-faint)' }}
+                        title="赛马"
+                      >
+                        🏇
+                      </span>
+                    )}
+                    {hideFolder && extraRoots === 0 && (
+                      <span className="shrink-0 self-center text-[11px] text-ink-faint tabular-nums ml-1 font-normal">
+                        {relative(session.updatedAt)}
+                      </span>
+                    )}
                   </span>
-                  {/* 元信息行（items-baseline + 非文本项 self-center）：工作区位
-                      前置回答「在哪干活」，时间右对齐；引擎只以左侧圆片图标示意，
-                      不再重复文字名。 */}
+                  {/* 元信息行（items-baseline + 非文本项 self-center）：仅在未隐藏目录或有多目录时呈现。 */}
+                  {(!hideFolder || extraRoots > 0) && (
                   <span className="mt-1 flex items-baseline gap-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
                     <span className="flex min-w-0 flex-1 items-baseline gap-1">
                       {session.chatMode === 'work' ? (
@@ -670,13 +690,16 @@ export function SessionCard({
                     </span>
                     <span className="shrink-0">{relative(session.updatedAt)}</span>
                   </span>
+                  )}
                   {/* 「正在做什么」一行（总控台同款语义）：执行中走双层流光
                       （activity-text，正文实色保 LCD 清晰）；等待操作琥珀、
                       出错红墨、被打断/完成弱墨。赛马衍生的 busy 只驱动轨道环，
                       不让宿主的陈旧活动行流光（conversationBusy 才是真实回合）。
                       前缀 emoji 独立渲染，避免 background-clip:text 遮罩将彩色 emoji 整体闪黑。 */}
                   {digest?.activity && (() => {
-                    const { emoji, text: actText } = splitPrefixEmoji(digest.activity);
+                    const { emoji, text: rawActText } = splitPrefixEmoji(digest.activity);
+                    const actText = cleanActivityText(rawActText);
+                    if (!actText) return null;
                     const isStreaming = conversationBusy && session.status !== 'awaiting';
                     return (
                       <span className="mt-1 flex min-w-0 items-center text-[11.5px]">

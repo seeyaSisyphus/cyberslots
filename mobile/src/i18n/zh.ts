@@ -259,7 +259,7 @@ export const zh: MobileTranslations = {
   statusIdle: '空闲',
   statusClosed: '已结束',
   statusBgRunning: '后台运行中',
-  inputPlaceholder: '输入消息，Enter 发送…',
+  inputPlaceholder: '输入消息…',
   inputBgRunning: '后台任务运行中（可继续输入）',
   bgNoticeDone: '后台任务已完成：{name}，结果将在本轮结束后自动接续。',
   bgNoticeDoneUnnamed: '后台任务已完成，结果将在本轮结束后自动接续。',

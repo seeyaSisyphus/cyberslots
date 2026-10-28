@@ -259,7 +259,7 @@ export const en: MobileTranslations = {
   statusIdle: 'Idle',
   statusClosed: 'Closed',
   statusBgRunning: 'In background',
-  inputPlaceholder: 'Type a message, press Enter to send…',
+  inputPlaceholder: 'Message…',
   inputBgRunning: 'Background task running (keep typing)',
   bgNoticeDone: 'Background task finished: {name}; its result will continue in a follow-up turn.',
   bgNoticeDoneUnnamed: 'Background task finished; its result will continue in a follow-up turn.',
