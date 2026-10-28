@@ -433,8 +433,8 @@ export function WorkspaceGroup({
     setGroupVisibleLimit(limitKey, Math.max(cur, idx + 1));
   }, [reveal, sessions, allSessions, collapsed, toggleWorkspaceCollapse, workspace.id, limitKey, setGroupVisibleLimit]);
 
-  // 多根同名消歧：只读投影，不改 workspace.name（契约 318）。
-  const { main, tail } = projectWorkspaceName(workspace, allWorkspaces);
+  // 工作区主名称投影（首目录基名，去除尾部 +xx 项目挤占；契约 318 只读投影）。
+  const { main } = projectWorkspaceName(workspace, allWorkspaces);
   const holdsActive = !!activeSessionId && sessions.some((m) => m.id === activeSessionId);
   const headerBg = menuOpen || pickOpen
     ? 'bg-bg-hover'
@@ -462,14 +462,8 @@ export function WorkspaceGroup({
               <Layers size={15} className={`shrink-0 ${orbitActive ? 'text-accent' : 'text-ink-soft'}`} />
             </SidebarLeadSlot>
             <span className={`min-w-0 truncate ${expanded ? 'font-medium' : 'text-ink-soft'}`}>{main}</span>
-            {/* 移除常驻 ×目录数（目录明细交给右侧悬浮卡）：折叠态才出摘要，
-                多根工作区尾部固定 `+N` / 撞名时 `+ 第二目录名`（弹性截断在主名上）。 */}
+            {/* 移除常驻 ×目录数与尾部 +xx 项目挤占（完整目录明细由右侧悬浮卡承载）；折叠态仅展示会话状态摘要 */}
             {collapsed && <CollapsedSummary sessions={sessions} />}
-            {tail && (
-              <span className={`shrink-0 text-[10px] ${expanded ? 'text-ink-faint' : 'text-ink-faint/80'}`}>
-                {tail}
-              </span>
-            )}
           </button>
         </Tip>
         <DotMenu

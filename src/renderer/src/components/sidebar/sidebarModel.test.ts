@@ -71,16 +71,16 @@ describe('projectWorkspaceName · 多根同名工作区展示消歧（契约 318
     expect(projectWorkspaceName(explicit, [explicit])).toEqual({ main: '我的工作区', tail: null });
   });
 
-  it('自动拼名多根工作区：主名取首目录基名，尾标显示 +N', () => {
+  it('自动拼名多根工作区：主名取首目录基名，不输出尾标挤占主名称', () => {
     const w = ws('m', { name: 'ws-a + sentry', folders: ['D:\\a\\ws-a', 'D:\\b\\sentry'] });
-    expect(projectWorkspaceName(w, [w])).toEqual({ main: 'ws-a', tail: '+1' });
+    expect(projectWorkspaceName(w, [w])).toEqual({ main: 'ws-a', tail: null });
   });
 
-  it('首目录撞名时用第二目录基名参与消歧（而非 +N）', () => {
+  it('首目录同名时依然仅以首目录基名为主名，尾部不附加次级目录挤占', () => {
     const a = ws('a', { name: 'ws-a + sentry', folders: ['D:\\a\\ws-a', 'D:\\b\\sentry'], createdAt: 1 });
     const b = ws('b', { name: 'ws-a + app', folders: ['D:\\a\\ws-a', 'D:\\b\\app'], createdAt: 2 });
-    expect(projectWorkspaceName(a, [a, b])).toEqual({ main: 'ws-a', tail: '+ sentry' });
-    expect(projectWorkspaceName(b, [a, b])).toEqual({ main: 'ws-a', tail: '+ app' });
+    expect(projectWorkspaceName(a, [a, b])).toEqual({ main: 'ws-a', tail: null });
+    expect(projectWorkspaceName(b, [a, b])).toEqual({ main: 'ws-a', tail: null });
   });
 });
 

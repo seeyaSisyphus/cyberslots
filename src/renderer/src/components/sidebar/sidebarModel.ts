@@ -364,31 +364,24 @@ export function formatSidebarSessionTitle(title: string): string {
 export interface WorkspaceNameProjection {
   /** 弹性主名（多根自动名 = 首目录基名）。 */
   main: string;
-  /** 固定尾标：常驻 `+N`；首目录撞名时为 `+ 第二目录基名` 参与消歧。 */
+  /** 固定尾标：已移除行内尾标展示（恒为 null），保留字段保持类型兼容。 */
   tail: string | null;
 }
 
-/** 多根同名工作区展示消歧（契约 318）：**只读投影**，不改 `@shared/workspaceName`
- *  的落库逻辑与 `WorkspaceInfo.name`。仅对「自动拼名」（name === 目录集合名）生效：
- *  用户显式命名的工作区一律按原名展示，不做任何拆解。 */
+/** 多根同名工作区展示（契约 318）：**只读投影**，不改 `@shared/workspaceName`
+ *  的落库逻辑与 `WorkspaceInfo.name`。自动拼名多根工作区只展示首目录基名，
+ *  去除行内尾随 `+N` / `+ 第二目录名` 挤占（目录详情由右侧悬浮卡承载）；
+ *  用户显式命名的工作区一律按原名展示。 */
 export function projectWorkspaceName(
   workspace: WorkspaceInfo,
-  all: readonly WorkspaceInfo[],
+  _all?: readonly WorkspaceInfo[],
 ): WorkspaceNameProjection {
   const folders = workspace.folders;
   if (folders.length <= 1 || workspace.name !== workspaceDisplayName(folders)) {
     return { main: workspace.name, tail: null };
   }
   const first = baseName(folders[0] ?? '');
-  const second = baseName(folders[1] ?? '');
-  const ambiguous = all.some(
-    (w) =>
-      w.id !== workspace.id &&
-      w.folders.length > 1 &&
-      w.name === workspaceDisplayName(w.folders) &&
-      baseName(w.folders[0] ?? '') === first,
-  );
-  return { main: first || workspace.name, tail: ambiguous && second ? `+ ${second}` : `+${folders.length - 1}` };
+  return { main: first || workspace.name, tail: null };
 }
 
 // ------------------------------------------------------------ race index
