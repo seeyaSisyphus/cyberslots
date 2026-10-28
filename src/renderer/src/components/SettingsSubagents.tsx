@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Pencil, Plus, RotateCcw, Settings2, X } from 'lucide-react';
 
-import { ENGINE_LABELS, type CodexCatalogModel, type EngineId, type OmpCatalog, type OpencodeCatalog, type SubagentRole } from '@shared/types';
+import { ENGINE_LABELS, type CodexCatalogModel, type EngineConfigsSnapshot, type EngineId, type OmpCatalog, type OpencodeCatalog, type SubagentRole } from '@shared/types';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { BUILTIN_SUBAGENT_ROLES, builtinAgentSwitchKey, engineBuiltinAgents, mergedSubagentRoles, restoreClaudeSubagentPresets } from '@shared/subagentPresets';
 import { hiddenModelSlugs, modelProviderLabel, withCurrent, type ModelOption } from '@shared/modelCatalog';
@@ -11,7 +11,7 @@ import { Tip } from './Tip';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { useT, subagentInheritLabel } from '../i18n';
-import { modelDisplayLabel } from './race/modelCatalogs';
+import { enumerateRoleModelOptions, modelDisplayLabel } from './race/modelCatalogs';
 import { Select } from './Select';
 
 /** 子代理角色模型选项 = 可见模型（隐藏项剔除）+ **当前项保留**。
@@ -259,15 +259,34 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
   );
 }
 
-/** kimi KAP 统一子代理模型卡：全局作用域，force 与 models 互斥。 */
-export function KimiSubagentCard(): JSX.Element {
+/** kimi KAP 统一子代理模型卡：全局作用域，force 与 models 互斥。
+ *  `snap` 由设置页 `EnginePane` 传入（本页刚读到的引擎配置快照）—— kimi 的模型 id 是
+ *  config.toml 的用户别名（可无 `/`，如 `GLM 5.3`），provider 只能来自 `[providers.<id>]`
+ *  分组；没有快照就只能平铺别名（与对话内模型列表分叉，2026-10-28 用户实测报告）。 */
+export function KimiSubagentCard({ snap }: { snap?: EngineConfigsSnapshot | null } = {}): JSX.Element {
   const t = useT();
   const settings = useChatStore((s) => s.settings);
   const saveSettings = useChatStore((s) => s.saveSettings);
   const kimiModels = useChatStore((s) => s.kimiModels);
+  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const applyPending = useChatStore((s) => s.subagentApply.kimi ?? 0);
   const applyDegraded = useChatStore((s) => s.subagentApplyDegraded.kimi);
   const cfg = settings?.kimiSubagentModel ?? { model: 'inherit', force: false };
+  /** 条目派生走与赛马/引擎默认模型**同一份** `enumerateRoleModelOptions`（短名 + provider
+   *  组头 + 隐藏过滤），不在本卡另写一份分组。快照未就绪（冷启动/读失败）时回落 store 的
+   *  别名表 —— 与旧行为一致（只有别名，无组头），不至于把候选列表清空。 */
+  const grouped = enumerateRoleModelOptions('kimi', {
+    snap: snap ?? null,
+    ocCatalog: null,
+    ompCatalog: null,
+    dshCatalog: null,
+    piModels: [],
+    settings,
+    lang,
+  });
+  const modelChoices: ModelOption[] = grouped.length
+    ? grouped
+    : kimiModels.map((m) => ({ value: m.alias, label: m.alias }));
   const patch = (p: Partial<{ model: string; force: boolean }>): void => {
     void saveSettings({ kimiSubagentModel: { ...cfg, ...p } });
   };
@@ -292,10 +311,7 @@ export function KimiSubagentCard(): JSX.Element {
             value={cfg.model}
             onChange={(v) => patch({ model: v })}
             items={withCurrent(
-              [
-                { value: 'inherit', label: t('subagentFollowMain') },
-                ...kimiModels.map((m) => ({ value: m.alias, label: m.alias })),
-              ],
+              [{ value: 'inherit', label: t('subagentFollowMain') }, ...modelChoices],
               cfg.model,
               (value) => ({ value, label: value }),
               'inherit',

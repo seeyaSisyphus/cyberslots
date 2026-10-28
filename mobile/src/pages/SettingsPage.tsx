@@ -528,7 +528,7 @@ function SubagentRolesSection({
   );
 }
 
-function KimiSubagentSection({ models }: { models: ReadonlyArray<{ value: string; label: string }> }): JSX.Element {
+function KimiSubagentSection({ models }: { models: readonly WireModelOption[] }): JSX.Element {
   const t = useT();
   const cfg = useRemoteStore((s) => s.settings?.kimiSubagentModel);
   const [saving, setSaving] = useState(false);
@@ -537,11 +537,18 @@ function KimiSubagentSection({ models }: { models: ReadonlyArray<{ value: string
   // 候选项与写入入口**同源同口径**（@shared/subagentCapabilities）：kimi 的值是用户自定义
   // 别名，语法与逐角色引擎的模型 id 不同（实测含空格/斜杠的 `GLM 5.3`、`wb/deepseek-flash`）。
   // 两端各写一份正则的后果就是「下拉给得出、主进程存不下」→ RPC -32602 →「设置保存失败」。
-  const options = [
-    { value: 'inherit', label: t('engineDefaultFollow') },
-    ...(model !== 'inherit' && !models.some((m) => m.value === model) ? [{ value: model, label: model }] : []),
-    ...models.filter((m) => m.value !== 'inherit' && isValidSubagentModel('kimi', m.value)),
-  ];
+  //
+  // 条目派生走共享 `modelOptionsFromWire`（短名 + provider 组头 + 当前值兜底）：
+  // 此前这里直接把 wire 条目塞进 options，同一份 kimi 目录在「引擎默认 / 子代理角色」
+  // 两个入口有组头、在本入口却是平铺长名（2026-10-28 用户实测「没应用统一组件」）。
+  // 哨兵 `inherit` 恒在首位；当前已存别名即使不在目录里，也由 `withCurrent` 补在其后。
+  const options = modelOptionsFromWire(
+    [
+      { value: 'inherit', label: t('engineDefaultFollow') },
+      ...models.filter((m) => m.value !== 'inherit' && isValidSubagentModel('kimi', m.value)),
+    ],
+    { current: model, sentinelValue: 'inherit' },
+  );
   const save = async (patch: Partial<NonNullable<PublicSettings['kimiSubagentModel']>>): Promise<void> => {
     const current = useRemoteStore.getState();
     const latest = current.settings?.kimiSubagentModel;

@@ -3319,10 +3319,14 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
 }
 
 /** 子代理卡映射表：能力级别 → 卡片渲染器（表驱动，禁止再写逐引擎分支）。
- *  新增 unified 级引擎须先提供专属卡并登记进 SUBAGENT_CAPABILITIES。 */
-const SUBAGENT_CARD: Partial<Record<SubagentCapabilityLevel, (engine: EngineId) => JSX.Element>> = {
+ *  新增 unified 级引擎须先提供专属卡并登记进 SUBAGENT_CAPABILITIES。
+ *  `ctx.snap` 是本页刚读到的引擎配置快照：unified 卡用它把 kimi 模型按 config.toml 的
+ *  provider 分组（与赛马/引擎默认同一份 `enumerateRoleModelOptions`），不必再起一个 hook。 */
+const SUBAGENT_CARD: Partial<
+  Record<SubagentCapabilityLevel, (engine: EngineId, ctx: { snap: EngineConfigsSnapshot | null }) => JSX.Element>
+> = {
   'per-role': (engine) => <SubagentRolesCard engine={engine} />,
-  unified: () => <KimiSubagentCard />,
+  unified: (_engine, ctx) => <KimiSubagentCard snap={ctx.snap} />,
 };
 
 // 每引擎一个子页：只读展示 CLI 自己的配置（本程序永不写入）+ 该引擎的
@@ -3380,7 +3384,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
       {/* 本程序侧每引擎新会话默认（模型/思考深度）— antigravity 分支已提前返回，
        *  其默认模型在账号专页设置。 */}
       <EngineDefaultsCard engine={engine} />
-      {subagentCard?.(engine)}
+      {subagentCard?.(engine, { snap })}
 
       {!snap ? (
         <div className="flex flex-col items-center gap-2 py-8 text-ui text-ink-faint">

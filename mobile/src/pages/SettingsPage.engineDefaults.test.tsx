@@ -437,6 +437,47 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     }
   });
 
+  it('★ kimi 统一子代理模型按 wire provider 分组（与引擎默认/赛马共用同一份派生）', async () => {
+    // 2026-10-28 用户实测：设置 → 引擎 → kimi code → 统一子代理模型，列表是平铺长名
+    // （`kimi/k3.1-pro`、`wb/deepseek-flash`、`GLM 5.3`），没有 provider 组头 —— 与对话内
+    // 模型列表、引擎默认模型分叉。本用例锁死「同一份 wire 目录必须出组头」。
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['kimi'], kimiSubagentModel: { model: 'inherit', force: false } }), updateSettings: realUpdateSettings });
+    callSpy.mockImplementation(async (method: string) => {
+      if (method === 'engine.settingsCatalog') {
+        return {
+          kimi: {
+            models: [
+              { value: 'kimi/k3', label: 'kimi/k3', provider: 'kimi', providerLabel: 'Kimi' },
+              { value: 'GLM 5.3', label: 'GLM 5.3', provider: 'wb' },
+              { value: 'wb/deepseek-flash', label: 'wb/deepseek-flash', provider: 'wb' },
+            ],
+            defaultEfforts: [],
+          },
+        };
+      }
+      return {};
+    });
+    await openEngines();
+    await click(roleTrigger('子代理模型'));
+
+    // ① 组头出现：provider 友好名（`Kimi`）与 provider 原值（`wb`）各一个分组
+    const headers = Array.from(document.querySelectorAll('[data-model-group-header]')).map(
+      (h) => (h.textContent ?? '').trim(),
+    );
+    expect(headers.some((h) => h.startsWith('Kimi'))).toBe(true);
+    expect(headers.some((h) => h.startsWith('wb'))).toBe(true);
+    // ② 行仍是可选的别名（哨兵 + 3 个别名），当前值恰好 1 行勾选
+    expect(sheetButtons('子代理模型', 'kimi/k3')).toHaveLength(1);
+    expect(sheetButtons('子代理模型', 'GLM 5.3')).toHaveLength(1);
+    expect(sheetButtons('子代理模型', 'wb/deepseek-flash')).toHaveLength(1);
+    expect(document.querySelectorAll('[data-model-option][data-current]')).toHaveLength(1);
+    // ③ 哨兵「跟随引擎默认」恒在首位
+    const values = Array.from(document.querySelectorAll('[data-model-option]')).map((el) =>
+      el.getAttribute('data-model-option'),
+    );
+    expect(values[0]).toBe('inherit');
+  });
+
   it('kimi 候选项与写入准入同源：存不下的值不许出现在下拉里（防「点得出、存不下」）', async () => {
     // 候选项过滤与主进程准入共用 @shared/subagentCapabilities：控制字符这类**确实存不下**
     // 的目录脏值必须在下拉阶段就被挡掉 —— 否则用户点它必然又吃一次「设置保存失败」。
