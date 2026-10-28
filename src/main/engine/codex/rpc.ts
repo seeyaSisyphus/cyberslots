@@ -5,11 +5,15 @@
  * (codex-rs/app-server-protocol/src/rpc.rs). Supports:
  *  - client → server requests with response correlation,
  *  - server → client notifications (listener),
- *  - server → client requests (async handler; approvals flow).
+ *  - server → client requests (async handler; approvals flow),
+ *  - thread fork recovery through the official rollout-list/path protocol.
  */
 
 import type { Readable, Writable } from 'node:stream';
 
+import { L } from '../../i18n';
+import { log } from '../../log/logger';
+import { withTimeout } from '../../util/async';
 import { compatAudit } from '../compatAudit';
 import { createStdioLineReader } from '../stdioLines';
 
@@ -143,4 +147,91 @@ export class NdjsonRpc {
       }
     }
   }
+}
+
+export function errorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+/** tag → 超时文案。 */
+export function timeoutMsg(tag: string, ms: number): string {
+  return L(`${tag} 超时 (${ms}ms)`, `${tag} timed out (${ms}ms)`);
+}
+
+/** `thread/list` 响应的下一页游标（缺省 / 空串 = 没有下一页）。 */
+export function readNextCursor(result: unknown): string | undefined {
+  if (!result || typeof result !== 'object') return undefined;
+  const raw = (result as Json).nextCursor;
+  if (typeof raw !== 'string') return undefined;
+  const t = raw.trim();
+  return t ? t : undefined;
+}
+
+/** 先按线程 ID 分叉；源索引失效时用官方 rollout 路径恢复，仍由当前分支进程执行。 */
+export async function forkThreadWithRecovery(
+  rpc: NdjsonRpc,
+  sourceThreadId: string,
+  lastTurnId: string | undefined,
+  threadParams: Json,
+  timeoutMs: number,
+): Promise<string> {
+  const requestFork = async (rolloutPath?: string): Promise<string> => {
+    const res = await withTimeout(
+      rpc.request<Json>('thread/fork', {
+        threadId: sourceThreadId,
+        ...(lastTurnId ? { lastTurnId } : {}),
+        ...(rolloutPath ? { path: rolloutPath } : {}),
+        excludeTurns: true,
+        ...threadParams,
+      }),
+      timeoutMs,
+      timeoutMsg('thread/fork', timeoutMs),
+    );
+    const id = String((res.thread as Json | undefined)?.id ?? '');
+    if (!id) throw new Error(L('thread/fork 未返回 thread id', 'thread/fork returned no thread id'));
+    return id;
+  };
+  try {
+    return await requestFork();
+  } catch (err) {
+    let reason = errorMessage(err);
+    if (/no rollout found|missing source rollout|invalid paginated history lineage|fork source not found/i.test(reason)) {
+      const rolloutPath = await findForkRolloutPath(rpc, sourceThreadId, timeoutMs);
+      if (rolloutPath) {
+        try {
+          const recovered = await requestFork(rolloutPath);
+          log.info('engine.codex', 'lazy fork recovered via rollout path', { sourceThreadId, lastTurnId });
+          return recovered;
+        } catch (recoveryErr) {
+          reason = `${reason}; rollout path retry failed: ${errorMessage(recoveryErr)}`;
+        }
+      }
+    }
+    throw new Error(reason);
+  }
+}
+
+/** ID 索引失效但 rollout 仍在时，给 fork 提供官方路径锚点；仅读列表，不接管源 writer。 */
+async function findForkRolloutPath(rpc: NdjsonRpc, sourceThreadId: string, timeoutMs: number): Promise<string | undefined> {
+  let cursor: string | undefined;
+  try {
+    for (let page = 0; page < 4; page += 1) {
+      const res = await withTimeout(
+        rpc.request<Json>('thread/list', { limit: 100, ...(cursor ? { cursor } : {}) }),
+        timeoutMs,
+        timeoutMsg('thread/list', timeoutMs),
+      );
+      const rows = Array.isArray(res.data) ? (res.data as Json[]) : [];
+      const hit = rows.find((row) => row.id === sourceThreadId);
+      if (hit) return typeof hit.path === 'string' && hit.path.trim() ? hit.path : undefined;
+      const next = readNextCursor(res);
+      if (!next || next === cursor) return undefined;
+      cursor = next;
+    }
+    log.debug('engine.codex', 'fork rollout lookup page cap reached', { sourceThreadId });
+  } catch (err) {
+    log.debug('engine.codex', 'fork rollout lookup unavailable', { sourceThreadId, reason: errorMessage(err) });
+  }
+  return undefined;
 }

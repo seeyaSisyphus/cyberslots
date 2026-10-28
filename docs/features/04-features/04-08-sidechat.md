@@ -5,7 +5,7 @@
   | 引擎 | 引擎侧怎么来 | 保真度 | 关键行为 |
   |---|---|---|---|
   | **claude** | **本程序**复制 `~/.claude/projects/<slug>/<id>.jsonl`（切到最后一个完整换行）→ 新 id；文件找不到才落 lazy `--fork-session` | 完整（字节复制） | 引擎无 fork API，这条是我们做的 |
-  | **codex** | 引擎 `thread/fork` —— **由分支自己的进程首启执行**（惰性分叉，2026-10-07；父进程只采集源线程 id + 回合锚点） | 完整 | 可指定截断点（`lastTurnId` / `excludeTurns` / `forked_from_ordinal_exclusive`）：现取「最后一个非 `inProgress` 回合」为锚点，父会话回合进行中也不会把半截在途回合复制进分支；继承段被引擎标为 `reference context`（**身份标注，不是压缩**） |
+| **codex** | 引擎 `thread/fork` —— **由分支自己的进程首启执行**（惰性分叉，2026-10-07；父进程只采集源线程 id + 回合锚点；2026-10-28 补官方 rollout 路径自愈） | 完整 | 可指定截断点（`lastTurnId` / `excludeTurns` / `forked_from_ordinal_exclusive`）：现取「最后一个非 `inProgress` 回合」为锚点，父会话回合进行中也不会把半截在途回合复制进分支；继承段被引擎标为 `reference context`（**身份标注，不是压缩**）；ID 源定位失败时自动经 `thread/list` 取 rollout 路径恢复分叉 |
   | **kimi (KAP)** | 引擎 `POST /sessions/{id}:fork` → `sessionStore.fork()`：**`cp(源会话目录 → 目标目录, recursive)`** 后 `dropForkedSessionFiles` + 写 forked state + 打 fork 标记 | 完整（目录级复制） | **回合进行中拒绝 fork**（`SESSION_FORK_ACTIVE_TURN`）→ 我们侧回落文本种子；另支持 `turnIndex` 截断 |
   | **opencode** | 引擎 `POST /session/:id/fork` → `Session.fork()`：逐条读父 messages，**逐条复制 message 与每个 part**（新 id、`parentID` 重映射、`compaction.tail_start_id` 重映射） | 完整 | 可传 `messageID` 指定截断点，缺省 = 全量 |
   | **omp** | 引擎 `session/fork`：`switchSession(父会话文件)` → `fork()` | 完整 | 按引擎自己的会话记录生成副本 |
@@ -22,6 +22,12 @@
   - **⑤ 关键文件**：`src/main/engine/codex/CodexAdapter.ts`（`forkSource` / `openFork` / `forkFromThreadId` / `forkFromLastTurnId`，原 `fork()` 已删）、`src/main/engine/EngineAdapter.ts`（`forkSource?` 缝）、`src/main/engine/SessionManager.ts`（采集与透传、待就标记清账、广播剥离）、`src/shared/types.ts`（`forkPendingLastTurnId`）、`src/shared/engineCapabilities.ts`（`codex.fork` 由 native 改 **emulated** + 降级/路径锚点）。
   - **⑥ 验证** —— 单测：`CodexAdapter.lazyFork.test.ts` 8 例（锚点采集 / 零回合全量 / 旧版无方法不致命 / 父未就绪回落 / 首启 fork 带锚点与 `excludeTurns` / 无锚点不带 `lastTurnId` / 源不可用降级 / -32601 降级）+ `SessionManager.codexFork.test.ts` 4 例（父只采集绝不 fork / 锚点缺失只落源 / 采集失败回落种子 / 两标记不进广播）；引擎 + conformance 回归 **141 文件 2505 例全绿**，能力位门禁 77 例全绿，`npm run typecheck`（node / web / mobile）零错误。**真机端到端**（真实 `codex app-server` + 隔离 `CODEX_HOME`）5 项全过：父会话 resume 源线程 → 分支进程自 fork 出新线程 → **父连接零 fork 线程通知** → **分支重启后 resume 自己的 fork**（正是截图里失败的那一步）→ fork rollout 带 `forked_from_id` 血缘头。
   - **⑦ 待用户实测** —— 在 codex 会话里点「Sidechat」/「创建分支」：主对话**不应**再冒出子代理卡，分支面板**不应**再出现 `already has an active writer` 警告；父会话回合进行中创建分支时，分支只继承到**已完成**的回合。
+- **Codex 0.165 原生分叉 rollout 路径自愈与配置警告收口（2026-10-28，功能设计遗漏补齐，契约 372，详见 [index.md](../index.md) 同日条目）**：用户报「新设备安装最新版本 Codex 后主对话有 warn，sidechat 分叉时报 error」。
+  - **① 根因（功能设计遗漏）**：Codex 0.165 废弃了 `disable_response_storage` 并改名 `sandbox` 为 `sandbox_mode`（配置告警来源）；同时在分叉首启时，若因内存会话状态未索引源 ID 而返回 `no rollout found for thread id` 时，旧实现直接抛错降级为空会话 + 文本种子重播。此前设计漏掉了：Codex 协议天然支持用会话物理文件的绝对路径（rollout path）发起分叉。
+  - **② 路径自愈（`src/main/engine/codex/rpc.ts`）**：在 `forkThreadWithRecovery` 中包装官方回退通道 —— 首次仍以 `threadId` 快速请求 `thread/fork`；若遭遇 `no rollout found` 等源定位错误，由当前分支子进程自动调用 `thread/list`（翻页最多 4 页）检索匹配该源 ID 的条目与其物理 `path`。检索到物理路径后，带 `path` 重新发起 `thread/fork` 原地恢复分叉。
+  - **③ 契约守卫与降级闭环（`src/main/engine/codex/CodexAdapter.ts`）**：检索与分叉仍由分支子进程独立执行（契约 372，只读不抢占 writer、父连接 0 事件）；只有物理文件真丢失或再次失败时，才回落全新线程 + `resumeDowngraded` 历史补种兜底；精简重复工具函数。
+  - **④ 关键文件**：`src/main/engine/codex/rpc.ts`（`forkThreadWithRecovery` / `findForkRolloutPath`）、`src/main/engine/codex/CodexAdapter.ts`（`openFork` 接入）、`src/main/engine/codex/CodexAdapter.lazyFork.test.ts`。
+  - **⑤ 验证**：新增「ID 源定位失败 → 翻页取 rollout 路径重试成功」与「方法拒绝不重复查列表」单测，定向 3 文件 35 例全绿；改动面零 TypeScript 错误。
 - **历史种子最大化保真 serializeHistory（2026-07-31 重写；**降级档专用** —— fork 无原生通路、换引擎分支、回退到提问 三处共享同一通道）**：旧版「只留 user/text + 尾部 12K 硬截断」升级为四级保真——① 覆盖全部消息类型（工具轨迹：工具名 + 目标文件 + `+N/-N` + exit code + 命中数 + 失败/中断态；最终计划快照；权限决策；AI 提问与用户回答；错误；系统公告；仅 thinking/turn_end 不入 — 跨模型重放易被模仿且无信息量，与 oh-my-pi 跨 provider 丢弃 thinking 取舍一致）；② 分层压缩（最近 6 轮全保真含工具输出/patch 预览，更早轮次瘦身）；③ 预算 12K→40K，超预算从最早轮整轮省略但**留提问摘要行**（「最早 N 轮已省略，其间用户问过：…」）不默默蒸发；④ 会话概览头置顶列出全程改动过的文件清单（早期轮次即使省略这条关键线索也不丢）；注入文案声明「历史工具调用与文件改动已真实执行完毕，勿重复执行，磁盘以当前实际内容为准」防新引擎重复劳动
 - **一次性前缀注入可靠性（2026-08-12 补档，三处共用）**：contextSeed 只在**首条消息**消费——prompt 时拼接「历史种子 + 用户消息」发给目标引擎，**发送成功后才清空**、失败（rpc 关闭 / disposed / busy 未送达）保留待重试，绝不丢历史；换引擎分支（§4.4）、fork 降级、回退到提问（§4.19）三处共享同一通道
 - 客户端复制消息文件，分支立即可见完整历史；打开即预热分支引擎（sessionWarmUp）

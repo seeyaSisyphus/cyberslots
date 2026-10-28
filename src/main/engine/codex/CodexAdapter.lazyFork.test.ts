@@ -17,7 +17,7 @@
  * 自己的进程**首启执行（`forkFromThreadId`）。本文件钉死：
  *   ① 采集不下发 fork，锚点取 desc 首个**非 inProgress** 回合（父会话忙时不复制半截回合）；
  *   ② 分支首启执行 fork，带 lastTurnId + excludeTurns（载荷瘦身，探针 v7 证实不动历史）；
- *   ③ fork 被拒/源缺失 → 降级全新线程 + `resumeDowngraded`（主进程据此补种历史）。
+ *   ③ ID 源定位失败 → 先按 `thread/list` 的 rollout 路径重试，仍失败才降级全新线程 + `resumeDowngraded`。
  */
 import { describe, expect, it } from 'vitest';
 
@@ -40,19 +40,24 @@ interface LazyForkProbe {
   threadId: string;
 }
 
+interface RpcReply {
+  result?: Json;
+  error?: Error;
+}
+
 interface LazyForkHarness {
   adapter: CodexAdapter;
   probe: LazyForkProbe;
   events: EngineEvent[];
   calls: RpcCall[];
-  /** 注册某方法的应答（缺省空对象；`error` 优先于 `result`）。 */
-  reply(method: string, value: { result?: Json; error?: Error }): void;
+  /** 注册某方法的应答（数组按调用顺序消费，末项重复；`error` 优先于 `result`）。 */
+  reply(method: string, value: RpcReply | RpcReply[]): void;
 }
 
 function makeHarness(opts: { forkFromThreadId?: string; forkFromLastTurnId?: string } = {}): LazyForkHarness {
   const events: EngineEvent[] = [];
   const calls: RpcCall[] = [];
-  const replies = new Map<string, { result?: Json; error?: Error }>();
+  const replies = new Map<string, RpcReply | RpcReply[]>();
   const adapter = new CodexAdapter({ cwd: '.', ...opts }, (e) => events.push(e));
   // 单次 `as unknown as` 私有面访问（本仓适配器单测的既定手法）。
   const probe = adapter as unknown as LazyForkProbe;
@@ -60,7 +65,8 @@ function makeHarness(opts: { forkFromThreadId?: string; forkFromLastTurnId?: str
   (adapter as unknown as { rpc: unknown }).rpc = {
     request: async (method: string, params?: Json) => {
       calls.push({ method, params });
-      const hit = replies.get(method);
+      const configured = replies.get(method);
+      const hit = Array.isArray(configured) ? (configured.length > 1 ? configured.shift() : configured[0]) : configured;
       if (hit?.error) throw hit.error;
       return hit?.result ?? {};
     },
@@ -138,7 +144,35 @@ describe('CodexAdapter 惰性分叉 · 分支首启执行', () => {
     await h.adapter.dispose();
   });
 
-  it('★ 源不可用（no rollout found）→ 降级全新线程 + resumeDowngraded + 明确报错', async () => {
+  it('★ ID 源定位失败 → 翻页取 rollout 路径重试成功，不降种也不上报错误', async () => {
+    const h = makeHarness({ forkFromThreadId: 'thread-parent', forkFromLastTurnId: 'turn-done' });
+    h.reply('thread/fork', [
+      { error: new Error('no rollout found for thread id thread-parent') },
+      { result: { thread: { id: 'thread-recovered' } } },
+    ]);
+    h.reply('thread/list', [
+      { result: { data: [], nextCursor: 'page-2' } },
+      { result: { data: [{ id: 'thread-parent', path: 'C:/Users/me/.codex/sessions/parent.jsonl' }] } },
+    ]);
+    const id = await h.probe.openFork('thread-parent', 'turn-done', { cwd: '.' });
+    expect(id).toBe('thread-recovered');
+    const forks = h.calls.filter((c) => c.method === 'thread/fork');
+    expect(forks).toHaveLength(2);
+    expect(forks[1]?.params).toMatchObject({
+      threadId: 'thread-parent',
+      lastTurnId: 'turn-done',
+      path: 'C:/Users/me/.codex/sessions/parent.jsonl',
+      excludeTurns: true,
+    });
+    const lists = h.calls.filter((c) => c.method === 'thread/list');
+    expect(lists).toHaveLength(2);
+    expect(lists[1]?.params).toMatchObject({ cursor: 'page-2' });
+    expect(h.events.some((e) => e.type === 'error' || e.type === 'session.meta')).toBe(false);
+    expect(h.calls.some((c) => c.method === 'thread/start')).toBe(false);
+    await h.adapter.dispose();
+  });
+
+  it('★ 源不可用且列表无 rollout 路径 → 降级全新线程 + resumeDowngraded + 明确报错', async () => {
     const h = makeHarness({ forkFromThreadId: 'thread-gone' });
     h.reply('thread/fork', { error: new Error('no rollout found for thread id thread-gone') });
     h.reply('thread/start', { result: { thread: { id: 'thread-fresh' } } });
@@ -156,11 +190,12 @@ describe('CodexAdapter 惰性分叉 · 分支首启执行', () => {
     await h.adapter.dispose();
   });
 
-  it('★ 引擎拒绝方法（-32601）同样降级，不把分支卡死', async () => {
+  it('★ 引擎拒绝方法（-32601）同样降级，且不做过多的路径恢复请求', async () => {
     const h = makeHarness({ forkFromThreadId: 'thread-parent' });
     h.reply('thread/fork', { error: new Error('Method not found: thread/fork') });
     h.reply('thread/start', { result: { thread: { id: 'thread-fresh' } } });
     expect(await h.probe.openFork('thread-parent', undefined, { cwd: '.' })).toBe('thread-fresh');
+    expect(h.calls.some((c) => c.method === 'thread/list')).toBe(false);
     await h.adapter.dispose();
   });
 });

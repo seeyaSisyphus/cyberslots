@@ -9,7 +9,7 @@
 | 4.5 发送队列与 steer | [04-05-send-queue-steer.md](04-05-send-queue-steer.md) |
 | 4.6 执行心跳（网络中断可观察 · 本轮实时计时 · store 跳变盖章 · 重启续聊计时器残影修复） | [04-06-exec-heartbeat.md](04-06-exec-heartbeat.md) |
 | 4.7 右侧图标 rail + RightDock 统一 tab 面板 | [04-07-dock-panels.md](04-07-dock-panels.md) |
-| 4.8 sidechat / 分支 | [04-08-sidechat.md](04-08-sidechat.md) |
+| 4.8 sidechat / 分支（＋2026-10-28 Codex 原生分叉 rollout 路径自愈与 0.165 配置警告收口） | [04-08-sidechat.md](04-08-sidechat.md) |
 | 4.9 定时任务（Cron） | [04-09-cron.md](04-09-cron.md) |
 | 4.10 设置（全页，按类别分栏） | [04-10-settings.md](04-10-settings.md) |
 | 4.11 主题与窗口 | [04-11-theme-window.md](04-11-theme-window.md) |

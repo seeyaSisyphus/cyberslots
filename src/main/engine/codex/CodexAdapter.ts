@@ -77,7 +77,7 @@ import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { withTimeout } from '../../util/async';
-import { NdjsonRpc, RpcError } from './rpc';
+import { errorMessage, forkThreadWithRecovery, NdjsonRpc, readNextCursor, RpcError, timeoutMsg } from './rpc';
 import { codexSpawnEnv, resolveCodexCli } from './resolveCodex';
 import { formatCompactionTitle } from '../compactionFormat';
 
@@ -748,28 +748,15 @@ export class CodexAdapter implements EngineAdapter {
    *  `excludeTurns: true` 只减响应载荷、不动 fork 出的历史（探针 v7 实测），
    *  省掉整段历史的 IPC 搬运。
    *
-   *  失败降级：源线程被清理/零轮次（`no rollout found`）或旧版无该方法 → 回落
-   *  `thread/start` 全新线程并置 `resumeDowngraded` —— 主进程据此补种历史
+   *  ID 定位失败时先经官方 `thread/list` 取 rollout 路径重试（0.165 实测可恢复），
+   *  仍失败才回落 `thread/start` 全新线程并置 `resumeDowngraded` —— 主进程据此补种历史
    *  （分支此刻引擎侧白纸，本地有完整历史；不补就是无声失忆）。与 claude 的
    *  resume 缺失降级同一口径：**降级 + 如实告知**，绝不静默。 */
   private async openFork(sourceThreadId: string, lastTurnId: string | undefined, threadParams: Json): Promise<string> {
     try {
-      const res = await withTimeout(
-        this.rpc!.request<Json>('thread/fork', {
-          threadId: sourceThreadId,
-          ...(lastTurnId ? { lastTurnId } : {}),
-          excludeTurns: true,
-          ...threadParams,
-        }),
-        INIT_TIMEOUT_MS,
-        timeoutMsg('thread/fork', INIT_TIMEOUT_MS),
-      );
-      const id = String((res.thread as Json | undefined)?.id ?? '');
-      if (!id) throw new Error(L('thread/fork 未返回 thread id', 'thread/fork returned no thread id'));
-      return id;
+      return await forkThreadWithRecovery(this.requireRpc(), sourceThreadId, lastTurnId, threadParams, INIT_TIMEOUT_MS);
     } catch (err) {
-      // 被拒（-32601 由 rpc 层入账 rejected-method）与源缺失（no rollout found）同路：
-      // 分支必须可用，降级为全新线程 + 补种。
+      // 被拒（-32601 由 rpc 层入账 rejected-method）与源缺失同路：分支必须可用，降级补种。
       const reason = errorMessage(err);
       log.warn('engine.codex', 'lazy fork failed — falling back to a fresh thread with seeded history', {
         sourceThreadId,
@@ -779,7 +766,7 @@ export class CodexAdapter implements EngineAdapter {
       this.emit({
         type: 'error',
         source: 'engine',
-        transient: false, // 重试同一 id 必然再失败（源不存在/方法不支持）
+        transient: false,
         code: 'fork source not found',
         message: L(
           `无法从主对话分叉（引擎侧源记录不可用），已新建独立会话并把本地历史重播为上下文。`,
@@ -787,7 +774,6 @@ export class CodexAdapter implements EngineAdapter {
         ),
       });
       const started = await this.openThread('thread/start', threadParams);
-      // 主进程按此旗标补种（与 claude 同名旗标同义：引擎侧上下文丢了、本地有历史就要重播）。
       this.emit({ type: 'session.meta', patch: { resumeDowngraded: true } });
       return started;
     }
@@ -3169,15 +3155,6 @@ function agentDisplayName(path: string): string {
   return path.split('/').filter(Boolean).pop() ?? (path || L('子代理', 'subagent'));
 }
 
-/** `thread/list` 响应的下一页游标（缺省 / 空串 = 没有下一页）。 */
-function readNextCursor(result: unknown): string | undefined {
-  if (!result || typeof result !== 'object') return undefined;
-  const raw = (result as Json).nextCursor;
-  if (typeof raw !== 'string') return undefined;
-  const t = raw.trim();
-  return t ? t : undefined;
-}
-
 /**
  * 读 rollout 的**行前缀**（流式分片，命中任务书即停）。
  *
@@ -3333,14 +3310,4 @@ function classifyError(err: unknown): 'client' | 'engine' | 'provider' {
   if (msg.includes('auth') || msg.includes('401')) return 'provider';
   if (msg.includes('timeout') || msg.includes('spawn')) return 'client';
   return 'engine';
-}
-
-function errorMessage(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  return String(err);
-}
-
-/** tag → 超时文案。 */
-function timeoutMsg(tag: string, ms: number): string {
-  return L(`${tag} 超时 (${ms}ms)`, `${tag} timed out (${ms}ms)`);
 }
