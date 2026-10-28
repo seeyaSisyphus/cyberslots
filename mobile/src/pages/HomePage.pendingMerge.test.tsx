@@ -160,6 +160,10 @@ describe('HomePage 首页「仅看待合流」筛选', () => {
     expect(host.textContent).toContain('待合流会话');
     expect(host.textContent).toContain('合并中会话');
     expect(host.textContent).toContain('干净隔离会话');
+    // 首页大组限流（克制优化）：超出 limit 的会话折叠在「展开其余 N 条对话」之后，
+    // 展开即全量可见。本条验的是「筛选默认关闭 → 列表不受筛选影响」，不是「永不折叠」。
+    const expandRest = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('展开其余'));
+    if (expandRest) await click(expandRest);
     expect(host.textContent).toContain('无数据隔离会话');
     // 挂载首拉：重挂 effect 与聚焦 effect 同帧连发，在途去重合并为单次 RPC
     expect(pendingCalls.length).toBe(1);

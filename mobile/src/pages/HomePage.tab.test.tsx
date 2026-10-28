@@ -86,6 +86,12 @@ describe('HomePage 顶部 Tab 切换测试', () => {
     const scrollEl = container.querySelector('.overflow-y-auto') as HTMLDivElement | null;
     expect(scrollEl).toBeTruthy();
 
+    // jsdom 没有布局引擎：scrollHeight / clientHeight 恒 0，于是
+    // `scrollHeight - scrollTop - clientHeight <= 4` 恒真 → 组件会一直判「已滚到底」
+    // 并去掉底部羽化（真实浏览器里不会）。这里显式给出几何，才能验证「未到底 → 底部羽化」。
+    Object.defineProperty(scrollEl, 'scrollHeight', { value: 600, configurable: true });
+    Object.defineProperty(scrollEl, 'clientHeight', { value: 400, configurable: true });
+
     const getMask = (el: HTMLElement | null): string => {
       if (!el) return '';
       const key = Object.keys(el).find((k) => k.startsWith('__reactProps'));

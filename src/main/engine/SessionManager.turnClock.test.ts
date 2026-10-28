@@ -102,7 +102,7 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
   it('running 开表且已流逝毫秒随时间推进（收帧对表基准）', () => {
     const sm = makeSM();
     injectSession(sm, 's1');
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.useFakeTimers();
     try {
       internals(sm).onEngineEvent('s1', statusEvent('running'));
       expect(sm.turnElapsedFor('s1')?.ms).toBe(0);
@@ -116,7 +116,7 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
   it('★ 同一回合只前进不后退：晚取的值永不小于先取的（乱序补投旧帧的兜底）', () => {
     const sm = makeSM();
     injectSession(sm, 's1');
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.useFakeTimers();
     try {
       internals(sm).onEngineEvent('s1', statusEvent('running'));
       vi.advanceTimersByTime(9_000);
@@ -151,7 +151,7 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
   it('★ 已忙碌不重盖：running 期间的重复 status / turn.started 不推后起点', () => {
     const sm = makeSM();
     injectSession(sm, 's1');
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.useFakeTimers();
     try {
       internals(sm).onEngineEvent('s1', statusEvent('running'));
       vi.advanceTimersByTime(5_000);
@@ -167,7 +167,7 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
   it('awaiting（等待授权）保持开表：用户在审批卡上停留的时间算本轮', () => {
     const sm = makeSM();
     injectSession(sm, 's1');
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.useFakeTimers();
     try {
       internals(sm).onEngineEvent('s1', statusEvent('running'));
       vi.advanceTimersByTime(2_000);

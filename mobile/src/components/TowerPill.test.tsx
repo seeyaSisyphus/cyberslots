@@ -456,6 +456,10 @@ describe('TowerPill · 收件箱查看器', () => {
     });
     await act(async () => {
       buttonByText(host, '收件箱 3 条消息')!.click();
+      // 失败弹层要等 loader 的 rejection 结算后才挂载：act 默认只冲刷微任务，
+      // 全量并发下（3 worker 满载）偶发结算晚一拍 → 这里多等一个宏任务再断言。
+      // 断言本身不放松（仍然要求出现「读取收件箱失败」），只是不再一次定生死。
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
     });
     expect(dialogWith('读取收件箱失败')).toBeTruthy();
   });
