@@ -473,4 +473,33 @@
 - `typecheck:node` / `typecheck:mobile` / `typecheck:tests` 零错误；完整 `npm run typecheck` 被无关且未改动的 `src/renderer/src/components/SettingsView.tsx` 架构体量棘轮阻断；`scope:check` 2 个改动全在允许面内。
 - 按契约 417 **未跑全量**。**待用户实测**：加载含本次修复的新桌面构建后，手机端赛马页「初审」角色卡点 ■ 停止 → 不再提示操作失败，仅初审回合被中止，整场赛马不中止。
 
+## 赛马「调整角色」弹窗视觉重构（2026-10-28 追加）
+
+**背景与判据（功能设计遗漏收口）**：
+用户附手机实拍截图报障「调整角色的窗口设计下，太丑了」：
+1. 灰底卡片内嵌套 3 个长相、圆角、高度、对齐完全不一的小白块（引擎、模型、思考深度各占一个小方盒），违背契约 2（去嵌套框）与契约 53（Inset Grouped Card 规范）；
+2. 模型字段读取服务端未清洗长名，在卡面回显时变成 `wb / wb/g:gpt-6-sol`，双重前缀占满宽度导致无意义截断；
+3. 底部堆叠多行小灰字说明挤占垂直空间；
+4. 禁用态保存按钮使用 `opacity-40` 金色底，在白底下透出浑浊灰黄底；
+5. 桌面端 `RoleTuneDialog` 仍使用裸表格与硬编码 Unicode 齿轮文本，提示文案未及时反映「保存即自动重跑」。
+判定为**功能设计遗漏收口**：弹窗未按移动端/桌面端高品质卡片视觉规范收口。
+
+**改法与实现**：
+1. **移动端 Inset Grouped Card 一体化分组（`mobile/src/components/RaceTuneSheet.tsx`）**：
+   - 彻底移除灰盒套小白块的 Box-in-Box 结构，改用饱满的 `rounded-2xl bg-bg-panel/80` 一体化卡片容器，内部行由通透半透明微细线（`divide-[color-mix(var(--line)_45%,transparent)]`）自然分割（契约 53）；
+   - 三行黄金触控列：引擎（带图标与官方展示名）、模型（直接消费已剥离 provider 前缀的短展示名 `curModel`，等宽 `font-mono text-[12.5px]`，彻底根除双重前缀）、思考深度（不支持时展示中性 `—` 并禁用，高度不坍缩）；
+   - 单角色聚焦模式（从角色卡或泳道头 ⚙ 进入时）角色名直接收拢至标题栏微胶囊（`调整角色 · [选手 A]`），正文省去多余的角色标题行；多角色模式才展示角色分组头；
+   - 说明文字精简为单行轻柔小字 `· 改引擎或模型会重建该角色的会话（旧会话保留可回看）`，释放大量视口；
+   - 保存按钮两态分流：未改动（Pristine）时低调中性灰底，有改动（Dirty）时点亮品牌金色。
+2. **桌面端视觉收口与图标规整（`src/renderer/src/components/race/RoleTuneDialog.tsx`）**：
+   - 头部去除硬编码 Emoji，改用 `SlidersHorizontal` 图标搭配精致关闭圆钮；单角色模式同步透出角色微标；
+   - 表格行套入卡片底衬与微边框（`rounded-xl border border-line/60 bg-bg-panel/70`），角色名左侧补齐对应的官方 `EngineIcon`；
+   - 说明文案精炼更新（`raceTuneDialogHint`）：如实说明「保存即生效，改引擎或模型会重建会话」；
+   - 保存按钮同构接入 `dirty` 状态，未改动保持中性底色防误触。
+
+**验证**：
+- `mobile/src/components/RaceTuneSheet.test.tsx` 新增 2 例断言短展示名剥离前缀（`wb/glm-5.3` 展示为 `GLM 5.3`）与单角色预聚焦微胶囊/禁用态（10 例全绿）；
+- `src/renderer/src/components/race/RoleTuneDialog.test.tsx`（5 例）、`mobile/src/pages/RacePage.test.tsx`（231 例）、`src/renderer/src/components/race/RaceView.tuneEntry.test.tsx`（8 例）全绿；
+- `tsc`（web / mobile / tests 三配置）零错误通过；`npm run lint` 通过；`scope:check` 封闭；按契约 417 **未跑全量**。**待用户实测**：重新唤起手机端调整角色弹窗，确认三行齐平一体化卡片、模型无冗余前缀、修改后按钮变金；桌面端弹窗卡片规整。
+
 > [← 返回总览](../index.md)
