@@ -191,6 +191,7 @@ function MessageList({
           >
             <WorkedFor
               durationMs={it.durationMs}
+              stageCount={it.stageCount}
               items={it.items}
               sessionId={sessionId}
               turnConclusions={turnConclusions}
@@ -238,6 +239,7 @@ export default memo(MessageList);
  *  分组明细（Thought/Explored/Ran 两级折叠都保留）。样式对齐 ToolSummary。 */
 function WorkedFor({
   durationMs,
+  stageCount,
   items,
   sessionId,
   turnConclusions,
@@ -246,6 +248,7 @@ function WorkedFor({
   highlightId,
 }: {
   durationMs?: number;
+  stageCount?: number;
   items: RenderItem[];
   sessionId: string;
   turnConclusions?: Map<string, string>;
@@ -261,6 +264,7 @@ function WorkedFor({
   return (
     <WorkedRow
       durationMs={durationMs}
+      stageCount={stageCount}
       open={open}
       onOpenChange={setOpen}
       contentClassName="mt-2 flex flex-col gap-3"
@@ -273,6 +277,7 @@ function WorkedFor({
           <WorkedFor
             key={it.key}
             durationMs={it.durationMs}
+            stageCount={it.stageCount}
             items={it.items}
             sessionId={sessionId}
             turnConclusions={turnConclusions}

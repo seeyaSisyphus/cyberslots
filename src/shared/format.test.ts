@@ -31,6 +31,7 @@ import {
   fmtShort,
   fmtTokens,
   fmtTurnElapsed,
+  fmtWorkedStages,
   formatMtime,
   timeAgo,
   timeAgoHuman,
@@ -724,6 +725,12 @@ describe('format 共享真源', () => {
     ];
     for (const [ms, expected] of cron) expect(fmtDurationCron(ms)).toBe(expected);
     expect(short.length).toBeGreaterThanOrEqual(20);
+  });
+
+  it('fmtWorkedStages：只有多阶段外层显示阶段数后缀', () => {
+    expect(fmtWorkedStages()).toBe('');
+    expect(fmtWorkedStages(2)).toBe(' · 2 stages');
+    expect(fmtWorkedStages(9)).toBe(' · 9 stages');
   });
 
   it('formatMtime / fmtClock：本地时区格式（可移植断言 + 沪时区具体值）', () => {

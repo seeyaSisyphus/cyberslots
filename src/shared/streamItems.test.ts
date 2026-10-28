@@ -198,7 +198,7 @@ describe('renderItemEqual（worked 行额外比 key / 耗时 / 内层递归身�
   const a = textMsg('t1', '正文');
   const b = textMsg('t1', '正文');
   const inner: RenderItemOf<TestMsg> = { type: 'worked', key: '1#0', durationMs: 1000, items: [{ type: 'msg', msg: a }] };
-  const outer: RenderItemOf<TestMsg> = { type: 'worked', key: 'task-e2', durationMs: 3000, items: [inner] };
+  const outer: RenderItemOf<TestMsg> = { type: 'worked', key: 'task-e2', durationMs: 3000, stageCount: 2, items: [inner] };
 
   it('非 worked 项委托 streamItemEqual', () => {
     expect(renderItemEqual({ type: 'msg', msg: a }, { type: 'msg', msg: a })).toBe(true);
@@ -209,9 +209,10 @@ describe('renderItemEqual（worked 行额外比 key / 耗时 / 内层递归身�
     expect(renderItemEqual(inner, { type: 'msg', msg: a })).toBe(false);
   });
 
-  it('key / 耗时 / 内层条数任一不同 → 不等', () => {
+  it('key / 耗时 / 阶段数 / 内层条数任一不同 → 不等', () => {
     expect(renderItemEqual(inner, { ...inner, key: '2#0' })).toBe(false);
     expect(renderItemEqual(inner, { ...inner, durationMs: 2000 })).toBe(false);
+    expect(renderItemEqual(outer, { ...outer, stageCount: 3 })).toBe(false);
     expect(renderItemEqual(inner, { ...inner, items: [] })).toBe(false);
     expect(renderItemEqual(inner, { ...inner })).toBe(true);
   });

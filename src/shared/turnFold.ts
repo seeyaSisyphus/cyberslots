@@ -150,7 +150,7 @@ export type StreamItemOf<T> = StreamMsgItemOf<T> | ToolGroupItemOf<T>;
  *  折叠前完全同构，不引入第二套阶段 UI。 */
 export type RenderItemOf<T> =
   | StreamItemOf<T>
-  | { type: 'worked'; key: string; durationMs?: number; items: Array<RenderItemOf<T>> };
+  | { type: 'worked'; key: string; durationMs?: number; stageCount?: number; items: Array<RenderItemOf<T>> };
 
 type AnyMsg = StreamMsg | ToolCallView;
 
@@ -235,9 +235,9 @@ export function foldFinishedTurns<T extends StreamMsg>(
   options: FoldFinishedTurnsOptions = {},
 ): Array<RenderItemOf<T>> {
   // 回合「代」划分：同一 turnId 一旦被 turn_end 封闭，之后再出现的同号
-  // 消息属于新一代 —— 引擎切换/重启后 turnId 从 1 重计的存量数据会撞号
-  // （新数据已由主进程重映射保证全局唯一，这里兜底存量）；折叠以「代」
-  // 为单位，进行中的代（其后无 turn_end）永不折叠。
+  // 消息属于新一代（turn_end 后补到的 plan 快照除外，它仍归刚收尾的一代）——
+  // 引擎切换/重启后 turnId 从 1 重计的存量数据会撞号（新数据已由主进程重映射
+  // 保证全局唯一，这里兜底存量）；折叠以「代」为单位，进行中的代永不折叠。
   const genOf = new Map<string, number>(); // message.id → 代
   const turnEnds = new Map<string, {
     id: string;
@@ -251,7 +251,9 @@ export function foldFinishedTurns<T extends StreamMsg>(
   const nextGen = new Map<number, number>();
   for (const m of messages) {
     const gen = nextGen.get(m.turnId) ?? 0;
-    genOf.set(m.id, gen);
+    // plan/update 是刚收尾回合的快照，可能晚于 turn_end 落库；它本身不开启新回合。
+    const itemGen = m.kind === 'plan' && gen > 0 ? gen - 1 : gen;
+    genOf.set(m.id, itemGen);
     if (m.kind === 'turn_end') {
       turnEnds.set(`${m.turnId}#${gen}`, {
         id: m.id,
@@ -285,6 +287,15 @@ export function foldFinishedTurns<T extends StreamMsg>(
     if (it.type === 'msg' && it.msg.kind === 'text' && !it.msg.planDoc) {
       lastTextIdx.set(itemGenKey(it), i);
     }
+  });
+  // 与 collapsed 同口径的真正 trailing text；外层任务链只把末回合这些正文
+  // 当交付，不能把同区间里的历史待办/公告也一并留在外面。
+  const trailingTextIds = new Set<string>();
+  view.forEach((it, i) => {
+    if (it.type !== 'msg' || it.msg.kind !== 'text' || it.msg.planDoc) return;
+    const key = itemGenKey(it);
+    const processIdx = lastProcessIdx.get(key) ?? -1;
+    if (i > processIdx && (lastTextIdx.get(key) ?? -1) > processIdx) trailingTextIds.add(it.msg.id);
   });
 
   const collapsed = (it: StreamItemOf<AnyMsg>, i: number): boolean => {
@@ -334,10 +345,6 @@ export function foldFinishedTurns<T extends StreamMsg>(
     if (!first) return '__empty-worked__';
     const head = itemHead(first);
     return `${head.turnId}#${genOf.get(head.id) ?? 0}`;
-  };
-  const isProcessRenderItem = (it: RenderItem): boolean => {
-    if (it.type === 'worked') return true;
-    return isProcessItem(it as unknown as StreamItemOf<AnyMsg>);
   };
   const isBgDoneSystem = (it: RenderItem): boolean => {
     if (it.type !== 'msg' || it.msg.kind !== 'system') return false;
@@ -503,17 +510,10 @@ export function foldFinishedTurns<T extends StreamMsg>(
           finalMeta.backgroundPending !== true;
     if (!finalSettled) return segment;
 
-    // 末回合最后一个过程块之后才是最终交付正文；之前的所有项（含各阶段
-    // 自己的 Worked for、阶段汇报、统计行、后台公告）都收进外层。尾部区间里
-    // 的只读待办快照也归过程区，不冒充交付正文外露。
-    let lastProcessIdx = -1;
-    for (let i = 0; i < segment.length; i++) {
-      if (renderItemGenKey(segment[i]!) === finalKey && isProcessRenderItem(segment[i]!)) lastProcessIdx = i;
-    }
-    const trailingStart = lastProcessIdx >= 0 ? lastProcessIdx + 1 : firstIndexByKey.get(finalKey)!;
-    const trailing = segment.slice(trailingStart);
-    const hasTrailingText = trailing.some(
-      (it) => it.type === 'msg' && it.msg.kind === 'text' && !it.msg.planDoc && !!(it.msg.text ?? '').trim(),
+    // 末回合真正的 trailing text 才是最终交付；同区间里的历史待办、阶段汇报和
+    // 后台公告仍属过程，不能仅因位于最后的 Worked for 之后就留在外面。
+    const hasTrailingText = segment.some(
+      (it) => it.type === 'msg' && renderItemGenKey(it) === finalKey && trailingTextIds.has(it.msg.id),
     );
     if (!hasTrailingText) return segment;
 
@@ -530,15 +530,20 @@ export function foldFinishedTurns<T extends StreamMsg>(
       if (d != null) totalDuration = (totalDuration ?? 0) + d;
     }
 
-    const isTodoSnapshot = (it: RenderItem): boolean => it.type === 'msg' && it.msg.kind === 'plan';
+    const processTimeline: Array<RenderItem> = [];
+    const delivery: Array<RenderItem> = [];
+    for (let i = 0; i < segment.length; i++) {
+      const it = segment[i]!;
+      const finalTurnItem = renderItemGenKey(it) === finalKey;
+      const isDelivery =
+        it.type === 'msg' &&
+        ((finalTurnItem && (trailingTextIds.has(it.msg.id) || it.msg.kind === 'turn_end')) ||
+          (i > finalEndIdx && it.msg.kind === 'system'));
+      (isDelivery ? delivery : processTimeline).push(it);
+    }
     return [
-      {
-        type: 'worked',
-        key: `task-${finalMeta.id}`,
-        durationMs: totalDuration,
-        items: [...segment.slice(0, trailingStart), ...trailing.filter(isTodoSnapshot)],
-      },
-      ...trailing.filter((it) => !isTodoSnapshot(it)),
+      { type: 'worked', key: `task-${finalMeta.id}`, durationMs: totalDuration, stageCount: turnKeys.length, items: processTimeline },
+      ...delivery,
     ];
   };
 

@@ -22,12 +22,13 @@ import type { ReactNode } from 'react';
 
 import { ChevronDown, ChevronRight, Clock } from 'lucide-react';
 
-import { fmtElapsed } from '@shared/format';
+import { fmtElapsed, fmtWorkedStages } from '@shared/format';
 
 import { RowIconSlot } from '../RowIconSlot';
 
 export function WorkedRow({
   durationMs,
+  stageCount,
   open,
   onOpenChange,
   contentClassName,
@@ -35,6 +36,7 @@ export function WorkedRow({
   children,
 }: {
   durationMs?: number;
+  stageCount?: number;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** 展开区内容容器类名（两端间距刻意分叉，不得统一）。 */
@@ -53,7 +55,7 @@ export function WorkedRow({
           <Clock size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />
         </RowIconSlot>
         <span className="text-ink-faint transition group-hover:text-ink-soft">
-          Worked{durationMs != null && durationMs > 0 ? ` for ${fmtElapsed(durationMs)}` : ''}
+          Worked{durationMs != null && durationMs > 0 ? ` for ${fmtElapsed(durationMs)}` : ''}{fmtWorkedStages(stageCount)}
         </span>
         {open ? (
           <ChevronDown size={12} className="shrink-0 text-ink-faint" />

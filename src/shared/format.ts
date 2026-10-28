@@ -227,6 +227,11 @@ export function fmtDurationShort(ms: number): string {
   return `${m}m ${Math.round(s % 60)}s`;
 }
 
+/** 多阶段任务链外层 Worked for 的阶段数后缀；普通回合不传 count，保持原标题。 */
+export function fmtWorkedStages(count?: number): string {
+  return count == null ? '' : ` · ${count} stages`;
+}
+
 /** 用量抽屉款（手机端 SessionUsageSheet）：非正/非法值 `0s`，整分省秒（`3m` / `1m 5s`）。 */
 export function fmtDurationUsage(ms: number): string {
   if (!Number.isFinite(ms) || ms <= 0) return '0s';

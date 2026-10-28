@@ -234,8 +234,9 @@ describe('终态任务链外层 Worked for（多阶段自动任务）', () => {
     const second = stage(2, false, '全部完成。最终交付如下。');
     const msgs: RemoteMessage[] = [
       userMsg('u1', '跑多阶段任务'),
-      todo(1, '第一阶段待办'),
       ...stage(1, true, '阶段 1 汇报'),
+      // 与真实会话一致：阶段待办快照在 turn_end 后到达。
+      todo(1, '第一阶段待办'),
       { kind: 'system', id: 'n1', turnId: -1, text: '后台任务已完成：X', notice: { type: 'bgDone', names: ['X'], count: 1 }, createdAt: 4 } as RemoteMessage,
       ...second.slice(0, 2),
       todo(2, '最终阶段待办'),
@@ -245,7 +246,9 @@ describe('终态任务链外层 Worked for（多阶段自动任务）', () => {
     await renderList(msgs, makeCtx());
     const workedButtons = (): HTMLButtonElement[] =>
       Array.from(host.querySelectorAll('button')).filter((b) => b.textContent?.includes('Worked for'));
+    const stageLabels = (): number => host.textContent?.match(/2 stages/g)?.length ?? 0;
     expect(workedButtons()).toHaveLength(1);
+    expect(stageLabels()).toBe(1);
     expect(host.textContent).toContain('全部完成。最终交付如下。');
     expect(host.textContent).not.toContain('阶段 1 汇报');
     expect(host.textContent).not.toContain('第一阶段待办');
@@ -253,6 +256,7 @@ describe('终态任务链外层 Worked for（多阶段自动任务）', () => {
 
     await act(async () => workedButtons()[0]!.click());
     expect(workedButtons()).toHaveLength(3);
+    expect(stageLabels()).toBe(1);
     expect(host.textContent).toContain('阶段 1 汇报');
     expect(host.textContent).toContain('第一阶段待办');
     expect(host.textContent).toContain('最终阶段待办');

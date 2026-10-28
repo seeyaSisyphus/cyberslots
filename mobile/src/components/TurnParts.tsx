@@ -28,7 +28,7 @@ export type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
 type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
 type GroupEntry = GroupEntryOf<RemoteMessage>;
 type RenderItem = RenderItemOf<RemoteMessage>;
-import { fmtCostNative, fmtDurationShort, fmtElapsed, fmtInt, fmtTokens } from '@shared/format';
+import { fmtCostNative, fmtDurationShort, fmtElapsed, fmtInt, fmtTokens, fmtWorkedStages } from '@shared/format';
 import { toolGroupSummary } from '@shared/turnFold';
 import { findingLine, REVIEW_OUTCOME_LABEL_KEY } from '@shared/reviewFindings';
 import { copyText } from '../services/clipboard';
@@ -2891,17 +2891,10 @@ function workedChildKey(it: RenderItem): string {
   return it.msg.id;
 }
 
-/** 已结束回合的过程总折叠行：Worked for Xm Xs + 通宽分隔线（把过程折叠区
- *  与回合结论正文分开），点开还原分组明细 —— 同桌面 WorkedFor。
- *
- *  `items` 是递归渲染项：终态任务链外层 Worked for 展开后，里面仍是各阶段
- *  自己的 Worked for；`renderItem` 必须能渲染 `RenderItem`（不能只收 StreamItem）。 */
-export function WorkedForRow({ durationMs, items, renderItem }: { durationMs?: number; items: RenderItem[]; renderItem: (it: RenderItem) => JSX.Element }): JSX.Element {
+/** 已结束回合的过程折叠行；items 可递归嵌套任务链阶段。 */
+export function WorkedForRow({ durationMs, stageCount, items, renderItem }: { durationMs?: number; stageCount?: number; items: RenderItem[]; renderItem: (it: RenderItem) => JSX.Element }): JSX.Element {
   const [open, setOpen] = useState(false);
-  // 内层窗口：已结束子代理的整段过程被折成**一条** Worked for，顶层窗口只切渲染项
-  // （1 项不触发窗口）—— 不在这儿再包一层，展开那一下就是一次性挂载上千条过程行
-  // （桌面 WorkedRow 内层已包，手机端此前漏了这一步）。开合态提在函数顶，窗口起点
-  // 提到组件顶（Collapsible 收起时会卸载子树，放里面会让已放出的历史被重置）。
+  // 内层窗口避免展开时一次挂载全部历史；状态必须留在 Collapsible 外。
   const { start, showEarlier } = useTailWindow(items.length);
   return (
     <div>
@@ -2916,7 +2909,7 @@ export function WorkedForRow({ durationMs, items, renderItem }: { durationMs?: n
         <RowIconSlot>
           <Ic name="clock" size={13} />
         </RowIconSlot>
-        <span>Worked{durationMs != null && durationMs > 0 ? ` for ${fmtDurationShort(durationMs)}` : ''}</span>
+        <span>Worked{durationMs != null && durationMs > 0 ? ` for ${fmtDurationShort(durationMs)}` : ''}{fmtWorkedStages(stageCount)}</span>
         <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
           <Ic name={open ? 'chevD' : 'chevR'} size={12} />
         </span>

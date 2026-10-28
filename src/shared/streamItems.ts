@@ -81,7 +81,7 @@ export function renderItemEqual<T extends StreamMsg>(a: RenderItemOf<T>, b: Rend
   if (a.type !== b.type) return false;
   if (a.type === 'worked') {
     if (b.type !== 'worked') return false;
-    if (a.key !== b.key || a.durationMs !== b.durationMs || a.items.length !== b.items.length) return false;
+    if (a.key !== b.key || a.durationMs !== b.durationMs || a.stageCount !== b.stageCount || a.items.length !== b.items.length) return false;
     for (let i = 0; i < a.items.length; i++) {
       // 外层任务 Worked for 的 items 可再含内层 Worked for —— 必须递归比，
       // 否则每次重建都会让已收口的整条任务链 memo 失效。

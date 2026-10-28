@@ -90,6 +90,7 @@ function WorkedRow({
   return (
     <StreamWorkedRow
       durationMs={item.durationMs}
+      stageCount={item.stageCount}
       open={open}
       onOpenChange={setOpen}
       contentClassName="mt-2 flex flex-col gap-1.5"

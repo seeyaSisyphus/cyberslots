@@ -97,4 +97,10 @@
   - **⑤ 性能红线（主进程阻塞）** —— URL 脱敏正则的 scheme 段**必须有长度上界**（`[a-z][a-z0-9+.-]{0,31}`）：无上界时长小写串会触发 O(n²) 回溯，且脱敏跑在**截断之前**、调用点在**主进程同步 SSE 路径** —— 一个长错误体即可冻结整个 Electron 主进程（实测 100KB minified JSON 17.6s，加界后同输入 39ms）。
   - **⑥ 验证** —— 新增 `errorDetail.test.ts`（47 例，含脱敏广度扫描 17 种错误体形态零泄漏 + 性能红线 + 判据矩阵）、`MessageItem.errorCard.test.tsx`（13 例）、`MessageBubble.errorDetail.test.tsx`（9 例）、`OpencodeAdapter.test.ts` 新增 2 例、`settingsProjection.test.ts` 新增 2 例；`npm run typecheck`（Node + Web + Mobile 三配置 + 四道 AST 守卫）0 错误；受影响套件 7 文件 211 例全绿。契约 203 可失败性自检：撤销 scheme 上界 → 性能用例转红（48,347ms > 8,000ms 阈值）；删除 `hasMeta` 的 `status` 判据、把两端 `{view.hasMeta && …}` 改成 `{true && …}` → 分别精准转红。
 
+- **多阶段任务链总折叠收口与顶层阶段数（2026-10-28，纯代码 bug 修正 + 功能新增，详见 [index.md](../index.md) 与 [00-changelog.md](../00-changelog.md) 同日条目）**：一条用户指令经后台任务自动接续会跑成多个物理回合，终态后对话里散落多份阶段 `Worked for` 与各自的耗时/Token 统计，缺少一条代表「整条任务链」的总折叠；顶层与普通 `Worked for` 外观也完全一致，无法区分。判定分两层：**总折叠不生成 / 收不干净属纯代码 bug**（顶层总折叠在 `@shared/turnFold.foldSegment` 早已存在，本次修的是实现与既定设计不符的两处），**阶段数展示属功能新增**。落地：
+  - **① 回合「代」归属修正（`src/shared/turnFold.ts`）** —— 待办快照（`kind:'plan'`）常在 `turn_end` 之后才落库，旧算法把它算成「新一代且无收尾标记」的条目 → 段判据直接放弃，总折叠永不生成；现改为待办快照始终归属刚收尾的那一代（`itemGen`），它本身不开启新回合。
+  - **② 外层交付边界（`src/shared/turnFold.ts`）** —— 旧实现按「最后一个过程块之后的所有项」切交付区，历史待办、阶段汇报、后台完成公告会一并留在外层；现改为「末回合真正的 trailing text + 最终统计 + 终局后公告」留在外层，其余（各阶段内层 `Worked for`、阶段汇报、待办快照、后台公告）整体收进外层。
+  - **③ 阶段数单一真源（`src/shared/format.ts` 的 `fmtWorkedStages`）** —— 外层渲染项新增可选 `stageCount`（= 链内回合计数，纯文本阶段同样计入），`@shared/streamItems.renderItemEqual` 纳入比较（阶段陆续到达时标题不失效）；桌面 `WorkedRow` / `MessageList` 与手机端 `TurnParts.WorkedForRow` / `StreamItems`、转录 `TranscriptPane` 统一透传 → 顶层显示 `Worked for 21m 25s · 9 stages`，普通单回合不传值、标题一字不变。
+  - **④ 验证** —— 真实多阶段会话回放（第 60–68 回合）顶层渲染项收敛为「用户提问 → 一条总 `Worked for` → 最终正文 → 最终统计」，9 个阶段保留在外层内部；定向 6 文件 182 例全绿（契约 203 可失败性自检：撤掉阶段数生成 / memo 比较 / 双端文案后 4 例同时转红后恢复）；`npm run typecheck` 与 `npm run lint` 通过；全量 13335 例通过、8 例失败均为其他并发改动面（SessionPage 权限 / 加载发送 / 合流徽标）。**待用户实测**：用含本次改动的新构建打开原多阶段会话，顶层只剩一条总 `Worked for` 并带 `· N stages`，展开仍可逐阶段查看。
+
 > [← 返回总览](../index.md)

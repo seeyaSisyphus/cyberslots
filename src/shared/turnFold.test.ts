@@ -3538,11 +3538,13 @@ describe('终态任务链外层折叠（多阶段 Worked for）', () => {
     const second = stage(2, { backgroundKind: 'task', backgroundPending: false });
     const msgs = [
       user(1),
-      todo(1, '阶段 1 待办'),
       ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      // 真实任务链里待办快照可在 turn_end 后到达，仍属于刚收尾的回合。
+      todo(1, '阶段 1 待办'),
       msg('n1', 'system', -1, { text: '后台任务已完成：X', notice: { type: 'bgDone', names: ['X'], count: 1 } }),
       ...second.slice(0, 2),
-      // 即使最终待办卡位于最后一个过程块之后，也不属于交付正文。
+      msg('n2', 'system', -1, { text: '后台任务已完成：Y', notice: { type: 'bgDone', names: ['Y'], count: 1 } }),
+      // 最终过程块之后的待办与后台公告也不是交付正文。
       todo(2, '最终阶段待办'),
       ...second.slice(2),
     ];
@@ -3552,13 +3554,15 @@ describe('终态任务链外层折叠（多阶段 Worked for）', () => {
     const outer = taskRows[0]!;
     if (outer.type !== 'worked') throw new Error('missing outer worked');
     expect(outer.durationMs).toBe(3000);
+    expect(outer.stageCount).toBe(2);
     expect(outer.items.map((it) => (it.type === 'worked' ? `w:${it.key}` : it.type === 'msg' ? `${it.msg.kind}:${it.msg.id}` : 'tools'))).toEqual([
-      'plan:p1',
       'w:1#0',
       'text:t1',
       'turn_end:e1',
+      'plan:p1',
       'system:n1',
       'w:2#0',
+      'system:n2',
       'plan:p2',
     ]);
     expect(folded.filter((it) => it.type === 'worked' && !it.key.startsWith('task-'))).toHaveLength(0);

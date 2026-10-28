@@ -142,6 +142,7 @@ export const RenderItemNode = memo(function RenderItemNode({ it, ctx }: { it: Re
     return (
       <WorkedForRow
         durationMs={it.durationMs}
+        stageCount={it.stageCount}
         items={it.items}
         renderItem={(child) => <RenderItemNode key={renderItemKey(child)} it={child} ctx={ctx} />}
       />
