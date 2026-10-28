@@ -76,6 +76,20 @@
 
 桌面 `remote/remoteService.ts` 的 `filterHiddenModels`（`settings.antigravityHiddenModels` / `ompHiddenModels` / `opencodeHiddenModels`）也属于本对话收口 —— 详见 [04-53-mobile-pwa-remote-control.md](04-53-mobile-pwa-remote-control.md) §13 规格偏差表第 3 条。
 
+## ⑦ 权限入口单档隐藏与未启动值域补齐（2026-10-28）
+
+**问题**：用户附手机端截图反馈「权限模式怎么只有手动审批」，并裁决「pi 不接权限档位，把该处理的问题处理好」。Pi 核心没有逐工具审批/沙箱档位，能力表 `PERMISSION_MODES.pi` 恒为 `['default']`；桌面 `usePermissionModes().visible` 已按「单档 = 没有可切换的权限面」隐藏整条入口，手机端却只要 `runtime.modes` 存在就渲染权限行，于是出现一个点了也不会改变任何行为的「手动审批」假控件。
+
+**第二处根因（同轮一并收口）**：主进程 `RemoteService.buildRuntimeView` 在会话未启动 adapter、没有 `modes.update` 时，把 `available` 投影成 `[meta.permissionMode]`。这不只影响 Pi —— 所有三档引擎在手机端新建/恢复、adapter 尚未启动的窗口里都只剩当前一档，用户无法在首条消息前切到自动/YOLO。属「未启动投影只投当前档」的功能设计遗漏。
+
+**改法**：
+
+- `src/main/remote/remoteService.ts` —— `current` 仍按 `normalizePermissionMode(meta.engine, meta.permissionMode)` 收敛，`available` 改为 `[...permissionModesFor(meta.engine)]` 完整能力值域；Pi 自然保持 `['default']`。adapter 启动后的权威 `modes.update`（`c.modes` / `snap.modes`）仍优先，绝不被兜底覆盖。
+- `mobile/src/pages/SessionPage.tsx` —— ＋ 菜单的权限行单独以 `runtime.modes.available.length > 1` 门控；判据只包该行，不连坐下方的 Plan / Goal / Tower。Pi 不显示权限行，也不伪造 YOLO、不置灰不存在的档位。
+- `mobile/src/components/SessionToolbar.tsx` —— 底栏 `ModeSwitch` 的权限选择器复用 `permissionOptions`（available 非空取声明值域，否则回落当前档），`length > 1` 才渲染；Plan 独立保留。
+
+**验证**：新增/更新 `remoteService.permissionModes.test.ts`、`SessionPage.permissionModes.test.tsx`、`SessionToolbar.permissionModes.test.tsx`；修复前 4 例按预期转红，修复后 7 文件 **30 例全绿**，相邻权限/工具栏/Goal 回归 **20 例全绿**；真实移动端页面 390×844 验证 Pi 无权限行、Codex 三档下拉且 Plan/Goal 保留；`arch-budget-guard` 通过；`typecheck:node` / `typecheck:web` 通过，`typecheck:mobile` 被另一并发会话在途的 `CodexAdapter.ts` 重复导入（TS2440）阻断，未改动该文件；按契约 417 **未跑全量**。**待用户实测**：部署主进程与移动端后，Pi 会话＋菜单不再出现权限模式，其余引擎新建会话仍显示完整三档。
+
 ## 改动文件清单
 
 - `mobile/src/components/SessionToolbar.tsx`（控件行 + 模型显示）

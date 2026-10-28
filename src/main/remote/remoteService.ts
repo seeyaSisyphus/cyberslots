@@ -29,7 +29,7 @@ import { ENGINE_LABELS, OMP_BASE_EFFORTS } from '@shared/types';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { filterHiddenSlugs, hiddenModelSlugs, visibleProviderNames } from '@shared/modelCatalog';
-import { normalizePermissionMode } from '@shared/permissionModes';
+import { normalizePermissionMode, permissionModesFor } from '@shared/permissionModes';
 import { SUBAGENT_APPLY_EVENT, normalizeSubagentApplyStatus } from '@shared/subagentApply';
 import {
   REMOTE_PROTOCOL_VERSION,
@@ -1435,15 +1435,14 @@ export class RemoteService {
         thinking = { ...thinking, current: explicit };
       }
     }
-    // 未启动 runtime 的权限兜底：meta 可能残留该引擎不支持的档（Pi 无权限面，
-    // 只有 default）。current/available 都经能力真源收敛 —— 手机端据此渲染菜单，
-    // 不能出现「可点但 setMode 必失败」的档。adapter 启动后的权威 modes.update
-    // （c.modes / snap.modes）优先，绝不覆盖。
+    // 未启动 runtime 的权限兜底：current 按 meta 收敛，available 必须取完整能力值域。
+    // 只投影 [fallbackMode] 会让手机端三档引擎新建/恢复时也只剩一个选项；Pi 恒单档。
+    // adapter 启动后的权威 modes.update（c.modes / snap.modes）优先，绝不覆盖。
     const fallbackMode = normalizePermissionMode(meta.engine, meta.permissionMode);
     return {
       models,
       thinking,
-      modes: c.modes ?? snap?.modes ?? { current: fallbackMode, available: [fallbackMode], planMode: meta.planMode },
+      modes: c.modes ?? snap?.modes ?? { current: fallbackMode, available: [...permissionModesFor(meta.engine)], planMode: meta.planMode },
       capabilities: c.capabilities ?? meta.capabilities,
       // 上下文占用（ContextRing 数据源）：usage.update 喂的缓存优先；缺失时回落
       // SessionManager 的种子推导（消息库最后 turn_end + 已落盘窗口），与 bg /

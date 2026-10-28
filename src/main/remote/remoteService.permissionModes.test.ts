@@ -2,12 +2,10 @@
  * RemoteService 权限档投影回归（M9）：未启动 adapter 的 Pi 会话不得把
  * auto/yolo 投影给手机端。
  *
- * `buildRuntimeView` 的 modes 兜底原来直接读 `meta.permissionMode` +
- * `available:[meta.permissionMode]`。全局 defaultPermissionMode=auto/yolo 时，
- * 新建/恢复的 Pi 会话（adapter 尚未启动、没有 modes.update 事件）会因此显示
- * auto/yolo；手机端据此渲染菜单，用户点选后才被 PiAdapter 拒绝。本文件钉死：
- *  - Pi 兜底 current/available 只能是 default；
- *  - 其他引擎兜底口径逐字不变（对照）；
+ * `buildRuntimeView` 的 modes 兜底必须同时收敛当前档与完整值域：
+ *  - Pi 未启动时 current/available 只能是 default；
+ *  - 其他引擎未启动时保留用户当前档，但 available 必须来自能力表的完整三档，
+ *    不能只投影 `[meta.permissionMode]` 让手机端新建会话只剩一个选项；
  *  - adapter 启动后的权威 modes.update（缓存）优先，绝不被兜底覆盖。
  */
 import { describe, expect, it, vi } from 'vitest';
@@ -88,11 +86,15 @@ describe('RemoteService buildRuntimeView · 未启动 Pi 会话的权限投影',
     expect(svc.buildRuntimeView(meta).modes).toEqual({ current: 'default', available: ['default'], planMode: false });
   });
 
-  it('对照：其他引擎的未启动兜底口径不变（codex auto）', () => {
+  it('其他引擎未启动时保留当前档，并投影能力表完整三档', () => {
     const meta = metaOf({ engine: 'codex', permissionMode: 'auto', modelId: 'gpt-x' });
     const svc = makeService(meta);
 
-    expect(svc.buildRuntimeView(meta).modes).toEqual({ current: 'auto', available: ['auto'], planMode: false });
+    expect(svc.buildRuntimeView(meta).modes).toEqual({
+      current: 'auto',
+      available: ['default', 'auto', 'yolo'],
+      planMode: false,
+    });
   });
 
   it('adapter 启动后的权威 modes.update 优先，不被兜底覆盖', () => {
