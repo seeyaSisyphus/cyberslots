@@ -64,14 +64,24 @@
   - 未开始：`<Circle size={13} className="shrink-0 text-ink-faint" />`（13px 标准外圆）；
   - 进行中：`<BrandSpinner size={13} className="shrink-0 text-accent" />`（金色 AI 星芒）。
 
+### 2.5 隐藏胶囊图标原语化与 `X` 退场（2026-10-28 追加，功能设计遗漏收口）
+
+* **问题**：移动端左滑胶囊虽已是 EyeOff +「隐藏」，但图标直接 `import { EyeOff } from 'lucide-react'`；桌面行条同期还混用 `X` 画隐藏按钮（`ChangesBar` / `PlanWidget` / `ShadowGitRail` / `TowerRail` / `ContextOverflowRail`），同一动作双端三种图形，`X` 又与弹窗关闭语义冲突。
+* **收口**：新增共享原语 `src/shared-ui/components/RailDismissButton.tsx`（`RailHideIcon` + `RailDismissButton`，24×24 图标槽、`data-rail-dismiss` / `data-rail-hide-icon` 锚点、`forwardRef`）。`SwipeRail` 的隐藏胶囊改用 `RailHideIcon`；桌面 6 条行条改用 `RailDismissButton`。`X` 仅保留给真正的弹窗/抽屉关闭。
+* **门禁**：`scripts/ui-guard.mjs` U9 扫描 22 个叶子行条 + 2 个装配容器：隐藏语义的 `X`、叶子行条裸 import lucide `EyeOff`、带隐藏语义却非原语/不含 `RailHideIcon` 的按钮一律阻断 `typecheck:web`，`--selftest` 覆盖 4 类违例与 3 类正例。
+* **验证**：迁移前 U9 在真实仓库命中 10 处违规，迁移后 24 个文件全绿；`SwipeRail.test.tsx` 增加「隐藏胶囊含 `data-rail-hide-icon` 且无 `.lucide-x`」断言；移动端 `tsc` 0 错误。
+
 ---
 
 ## 3. 关键改动文件清单
 
 | 文件路径 | 改动说明 |
 | :--- | :--- |
-| `mobile/src/components/SwipeRail.tsx` | 新增通用轻量横滑隐藏手势抽屉容器（支持轻滑吸附露出、长滑直接隐藏、内容拦截防误触与 Toast 撤销） |
-| `mobile/src/components/SwipeRail.test.tsx` | 新增 `SwipeRail` 手势动力学与交互逻辑单元测试（4/4 PASS） |
+| `mobile/src/components/SwipeRail.tsx` | 新增通用轻量横滑隐藏手势抽屉容器（支持轻滑吸附露出、长滑直接隐藏、内容拦截防误触与 Toast 撤销）；隐藏胶囊图标改吃共享 `RailHideIcon`（2026-10-28） |
+| `mobile/src/components/SwipeRail.test.tsx` | 新增 `SwipeRail` 手势动力学与交互逻辑单元测试（4/4 PASS）；补充隐藏胶囊为 EyeOff 且无 `X` 的断言（2026-10-28） |
+| `src/shared-ui/components/RailDismissButton.tsx` | 新增双端唯一隐藏原语：`RailHideIcon`（EyeOff）+ `RailDismissButton`（24×24、aria-label、结构锚点、forwardRef）（2026-10-28） |
+| `src/renderer/src/components/RailDismissButton.tsx` / `mobile/src/components/RailDismissButton.tsx` | 双端薄 re-export 包装器，登记 `scripts/shared-ui-registry.json`（2026-10-28） |
+| `scripts/ui-guard.mjs` | 新增 U9 Rail 隐藏图标守卫（X 隐藏语义 / 裸 EyeOff / 非原语按钮），扫描 24 个行条文件并带 `--selftest`（2026-10-28） |
 | `mobile/src/components/PlanWidget.tsx` | 移除常驻 X 接入 `SwipeRail`；最右侧恢复 `h-5 w-5` 微箭头；展开项改用 `h-5 w-5` 插槽；图标体系对齐正文 `CircleCheck`/`Circle`；移除计数 `mr-1.5` |
 | `mobile/src/components/ChangesStatusPill.tsx` | 移除常驻 X 接入 `SwipeRail`；最右侧恢复 `h-5 w-5` 定宽微箭头与标准 `gap-1.5` |
 | `mobile/src/components/LiveScreenPill.tsx` | 最右侧补齐 `h-5 w-5` 定宽微箭头与 `gap-1.5` 间距 |

@@ -25,7 +25,7 @@
  * 这类展开属性夹带的 title（AST 上是 JsxSpreadAttribute）不计入。
  */
 
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import ts from 'typescript';
 
@@ -718,6 +718,174 @@ export function checkModalBackdropCss(readCss = (rel) => readFileSync(join(PKG_R
   return problems;
 }
 
+/**
+ * 规则 U9：Rail 的「临时隐藏」动作只能长成 EyeOff；`X` 只属于弹窗/抽屉关闭。
+ *
+ * 背景（用户报障截图）：文件变更行条的隐藏按钮画成了 `X`，tooltip 却写「隐藏这条
+ * 变更栏」—— 同一图形在不同行条上还混着 EyeOff 与文本「隐藏」，用户无法从图形
+ * 判断点下去是「暂时收起、可自愈重现」还是「关闭并销毁当前视图」。
+ *
+ * 判据（三条，全部静态可判）：
+ *   ① `lucide` 的 `X` 不得带隐藏语义：`aria-label` / `title` / `label` 命中
+ *      「隐藏 / 收起 / hide / dismiss / snooze」，或 `onClick` / `onPointerDown`
+ *      的处理表达式命中同一词表（如 `dismissChanges(...)`），即红。
+ *   ② 业务行条不得直接 `import { EyeOff } from 'lucide-react'` —— 必须走唯一
+ *      原语 `RailHideIcon` / `RailDismissButton`，否则图标尺寸与可访问名会再次
+ *      各写一份（扫描面只为叶子 Rail 文件；容器里可能还有与 Rail 无关的 EyeOff）。
+ *   ③ 带隐藏语义的按钮元素必须是 `RailDismissButton`；基础件（移动端左滑胶囊）
+ *      允许自带 `<button>`，但子树内必须含 `RailHideIcon`。
+ *
+ * 扫描面刻意**显式登记**（文件名含 Rail/Pill 不能自动推导：OpenInRail 等是别的
+ * 组件）。新增行条时必须同步登记，否则它不在守卫面内。
+ *
+ * 已知盲区（取舍，非漏报）：只认 JSX 字面属性；把处理函数先赋给
+ * `const close = () => dismissChanges(...)` 再 `onClick={close}` 的写法无法静态
+ * 追踪（命中路径仍有 ③ 兜底：按钮本身带隐藏语义时仍要求原语）。
+ */
+const U9_LEAF_FILES = [
+  // 桌面行条（输入框上方 TopRails）
+  'src/renderer/src/components/ChangesBar.tsx',
+  'src/renderer/src/components/PlanWidget.tsx',
+  'src/renderer/src/components/ShadowGitRail.tsx',
+  'src/renderer/src/components/TowerRail.tsx',
+  'src/renderer/src/components/ContextOverflowRail.tsx',
+  'src/renderer/src/components/BackgroundRail.tsx',
+  'src/renderer/src/components/WorkflowRail.tsx',
+  'src/renderer/src/components/CronRail.tsx',
+  'src/renderer/src/components/WorktreeMergeBar.tsx',
+  'src/renderer/src/components/race/RaceStatusPill.tsx',
+  // 移动端行条
+  'mobile/src/components/SwipeRail.tsx',
+  'mobile/src/components/ChangesStatusPill.tsx',
+  'mobile/src/components/PlanWidget.tsx',
+  'mobile/src/components/ShadowGitPill.tsx',
+  'mobile/src/components/TowerPill.tsx',
+  'mobile/src/components/ContextOverflowPill.tsx',
+  'mobile/src/components/BackgroundRailPill.tsx',
+  'mobile/src/components/WorkflowRailPill.tsx',
+  'mobile/src/components/CronRail.tsx',
+  'mobile/src/components/LiveScreenPill.tsx',
+  'mobile/src/components/GoalStatusPill.tsx',
+  'mobile/src/components/RaceStatusPill.tsx',
+];
+const U9_CONTAINER_FILES = [
+  // 桌面 TopRails 的装配点（QueuePanel / GoalBar 仍内联在 Composer.tsx）
+  'src/renderer/src/components/Composer.tsx',
+  // 移动端 rails 容器（worktree 合流 / 队列等仍在页面内联）
+  'mobile/src/pages/SessionPage.tsx',
+];
+const U9_SEMANTIC_ATTRS = new Set(['aria-label', 'title', 'label']);
+const U9_HANDLER_ATTRS = new Set(['onClick', 'onPointerDown']);
+/** 可能承载「隐藏动作」的按钮型标签：`X`/`EyeOff` 图标本身不是按钮，交给 ①/②。 */
+const U9_BUTTONISH_TAGS = new Set(['button', 'IconButton', 'IconBtn']);
+const U9_DISMISS_TEXT_RE = /隐藏|收起|hide|dismiss|snooze/i;
+const U9_DISMISS_HANDLER_RE = /隐藏|收起|hide|dismiss|snooze/i;
+
+/** 从 lucide-react 的命名导入里收集某个图标的本地名（支持 `X as Close`）。 */
+function u9LucideLocals(sf, importedName) {
+  const locals = new Set();
+  for (const stmt of sf.statements) {
+    if (!ts.isImportDeclaration(stmt)) continue;
+    if (stmt.moduleSpecifier.getText(sf).replace(/['"]/g, '') !== 'lucide-react') continue;
+    const named = stmt.importClause?.namedBindings;
+    if (!named || !ts.isNamedImports(named)) continue;
+    for (const spec of named.elements) {
+      const imported = spec.propertyName?.text ?? spec.name.text;
+      if (imported === importedName) locals.add(spec.name.text);
+    }
+  }
+  return locals;
+}
+
+/** 处理器表达式去掉注释再判词：`// 先收起本弹层` 不是隐藏动作（Composer 曾误报）。 */
+function u9StripComments(text) {
+  return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n\r]*/g, '');
+}
+
+/** 该 JSX 开标签是否声明了「隐藏动作」语义。 */
+function u9IsDismissElement(opening, sf) {
+  for (const attr of opening.attributes.properties) {
+    if (!ts.isJsxAttribute(attr)) continue;
+    const name = attr.name.getText(sf);
+    if (!U9_SEMANTIC_ATTRS.has(name) && !U9_HANDLER_ATTRS.has(name)) continue;
+    const init = attr.initializer;
+    if (!init) continue;
+    const raw = init.getText(sf);
+    const re = U9_HANDLER_ATTRS.has(name) ? U9_DISMISS_HANDLER_RE : U9_DISMISS_TEXT_RE;
+    if (re.test(U9_HANDLER_ATTRS.has(name) ? u9StripComments(raw) : raw)) return true;
+  }
+  return false;
+}
+
+/** 子树（含自身）是否出现某个 JSX 标签。 */
+function u9ContainsTag(node, sf, tag) {
+  let found = false;
+  const scan = (cur) => {
+    if (found) return;
+    if (ts.isJsxElement(cur) || ts.isJsxSelfClosingElement(cur)) {
+      const opening = ts.isJsxElement(cur) ? cur.openingElement : cur;
+      if (opening.tagName.getText(sf) === tag) {
+        found = true;
+        return;
+      }
+    }
+    ts.forEachChild(cur, scan);
+  };
+  scan(node);
+  return found;
+}
+
+/** 扫描登记面 → U9 违规（x-dismiss / raw-eyeoff / not-primitive）。 */
+export function findRailDismissIconViolations(sources) {
+  const hits = [];
+  for (const source of sources) {
+    const sf = ts.createSourceFile(source.path, source.text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const xLocals = u9LucideLocals(sf, 'X');
+    const eyeLocals = source.kind === 'leaf' ? u9LucideLocals(sf, 'EyeOff') : new Set();
+    const visit = (node) => {
+      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+        const tag = node.tagName.getText(sf);
+        const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+        const dismiss = u9IsDismissElement(node, sf);
+        if (xLocals.has(tag) && dismiss) {
+          hits.push({ file: source.path, line, kind: 'x-dismiss', tag });
+        }
+        if (eyeLocals.has(tag)) {
+          hits.push({ file: source.path, line, kind: 'raw-eyeoff', tag });
+        }
+        if (dismiss && tag !== 'RailDismissButton' && U9_BUTTONISH_TAGS.has(tag)) {
+          const element = ts.isJsxOpeningElement(node) ? node.parent : null;
+          const hasHideIcon = element ? u9ContainsTag(element, sf, 'RailHideIcon') : false;
+          if (!hasHideIcon) hits.push({ file: source.path, line, kind: 'not-primitive', tag });
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  return hits;
+}
+
+/** 读取 U9 声明面；缺失文件必须报红（改名/删除后不得静默缩水，契约 205 ③）。 */
+export function loadRailDismissSources() {
+  const sources = [];
+  const missing = [];
+  for (const [kind, files] of [
+    ['leaf', U9_LEAF_FILES],
+    ['container', U9_CONTAINER_FILES],
+  ]) {
+    for (const rel of files) {
+      const full = join(PKG_ROOT, rel);
+      if (!existsSync(full)) {
+        missing.push(rel);
+        continue;
+      }
+      sources.push({ path: rel, kind, text: readFileSync(full, 'utf8') });
+    }
+  }
+  return { sources, missing };
+}
+
 function selftest() {
   const bad = [
     { path: 'src/renderer/src/components/A.tsx', text: 'export const A = () => <button title="x" />;\n' },
@@ -885,12 +1053,58 @@ function selftest() {
     }
   }
 
+  // U9 反例自检：隐藏动作用 X / 直接 import EyeOff / 自绘隐藏按钮（无原语）必须命中；
+  // 弹窗关闭用的 X、RailDismissButton、含 RailHideIcon 的左滑胶囊不得误报。
+  const u9Bad = [
+    {
+      path: 'src/renderer/src/components/BadRailX.tsx',
+      kind: 'leaf',
+      text: "import { X } from 'lucide-react';\nexport const A = () => <button aria-label=\"隐藏这条行条\" onClick={() => {}}><X size={12} /></button>;\n",
+    },
+    {
+      path: 'src/renderer/src/components/BadXSemantic.tsx',
+      kind: 'leaf',
+      text: "import { X } from 'lucide-react';\nexport const B = () => <X size={12} title=\"隐藏\" />;\n",
+    },
+    {
+      path: 'src/renderer/src/components/BadEyeOff.tsx',
+      kind: 'leaf',
+      text: "import { EyeOff } from 'lucide-react';\nexport const C = () => <EyeOff size={12} />;\n",
+    },
+    {
+      path: 'src/renderer/src/components/BadIconButton.tsx',
+      kind: 'leaf',
+      text: "export const D = () => <IconButton label={t('ctxOverflowDismissHint')}><span /></IconButton>;\n",
+    },
+  ];
+  const u9Good = [
+    {
+      path: 'src/renderer/src/components/GoodDialogX.tsx',
+      kind: 'leaf',
+      text: "import { X } from 'lucide-react';\nexport const E = () => <button aria-label={t('close')}><X size={12} /></button>;\n",
+    },
+    {
+      path: 'src/renderer/src/components/GoodDismiss.tsx',
+      kind: 'leaf',
+      text: "export const F = () => <RailDismissButton label={t('changesDismissHint')} onClick={() => {}} />;\n",
+    },
+    {
+      path: 'mobile/src/components/GoodSwipePill.tsx',
+      kind: 'leaf',
+      text: "import { RailHideIcon } from './RailDismissButton';\nexport const G = () => <button aria-label={t('railHide')}><RailHideIcon /><span>{t('railHide')}</span></button>;\n",
+    },
+  ];
+  const u9BadHits = findRailDismissIconViolations(u9Bad);
+  const u9GoodHits = findRailDismissIconViolations(u9Good);
+  if (u9BadHits.length !== 4) failures.push(`U9 合成违例应命中 4 处，实际 ${u9BadHits.length}`);
+  if (u9GoodHits.length !== 0) failures.push(`U9 合成正例不应命中，实际 ${u9GoodHits.map((h) => `${h.file}:${h.line}`).join(', ')}`);
+
   if (failures.length) {
     console.error('ui-guard --selftest: FAIL');
     for (const f of failures) console.error(`  ${f}`);
     process.exit(1);
   }
-  console.log(`ui-guard --selftest: OK（U1 ${badHits.length} / U2 ${u2BadHits.length} / U3 ${u3BadHits.length} / U4 ${u4BadHits.length} / U6 ${u6BadHits.length} / U7 ${u7BadHits.length} / U8 ${u8BadHits.length} 处违例命中；U5 8 形态 + U8c 4 形态反例命中；${good.length + u2Good.length + u3Good.length + u4Good.length + u6Good.length + u7Good.length + u8Good.length} 条正例无误报）`);
+  console.log(`ui-guard --selftest: OK（U1 ${badHits.length} / U2 ${u2BadHits.length} / U3 ${u3BadHits.length} / U4 ${u4BadHits.length} / U6 ${u6BadHits.length} / U7 ${u7BadHits.length} / U8 ${u8BadHits.length} / U9 ${u9BadHits.length} 处违例命中；U5 8 形态 + U8c 4 形态反例命中；${good.length + u2Good.length + u3Good.length + u4Good.length + u6Good.length + u7Good.length + u8Good.length + u9Good.length} 条正例无误报）`);
 }
 
 const isMain = process.argv[1] && process.argv[1].endsWith('ui-guard.mjs');
@@ -999,6 +1213,30 @@ if (isMain) {
       process.exit(1);
     }
     console.log('ui-guard: OK（U8 桌面模态遮罩 bg-black/* 0 处 & .modal-backdrop 真源在位）');
+
+    // U9：Rail 临时隐藏动作只能 EyeOff（X 只属于弹窗/抽屉关闭）。
+    const u9 = loadRailDismissSources();
+    if (u9.missing.length > 0) {
+      console.error('ui-guard: U9 Rail 扫描面的声明文件不存在（改名/删除后必须同步登记，禁止静默缩水）：');
+      for (const rel of u9.missing) console.error(`  ${rel}`);
+      process.exit(1);
+    }
+    const u9Hits = findRailDismissIconViolations(u9.sources);
+    if (u9Hits.length > 0) {
+      console.error('ui-guard: Rail 隐藏动作图标不合规（U9：临时隐藏只能是 EyeOff，X 只用于弹窗/抽屉关闭）：');
+      for (const h of u9Hits) {
+        const hint =
+          h.kind === 'x-dismiss'
+            ? '`X` 带隐藏语义 —— 临时隐藏改用 RailDismissButton（EyeOff）；X 只用于真正的弹窗关闭'
+            : h.kind === 'raw-eyeoff'
+              ? '业务行条直接 import 了 lucide 的 EyeOff —— 改用 RailHideIcon / RailDismissButton（唯一真源）'
+              : '隐藏按钮不是 RailDismissButton 且不含 RailHideIcon —— 改为共享原语，禁止自绘';
+        console.error(`  ${h.file}:${h.line} [${h.kind}] <${h.tag}>: ${hint}`);
+      }
+      console.error('\n原语：src/shared-ui/components/RailDismissButton.tsx（桌面/手机同名薄 re-export）。');
+      process.exit(1);
+    }
+    console.log(`ui-guard: OK（U9 Rail 隐藏动作 EyeOff 唯一，扫描 ${u9.sources.length} 个行条文件）`);
   }
 }
 

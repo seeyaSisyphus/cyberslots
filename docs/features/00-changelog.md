@@ -21,7 +21,7 @@
 > - **① 唯一原语（`src/shared-ui/components/RailDismissButton.tsx`，新增）** —— `RailHideIcon` 恒为 EyeOff；`RailDismissButton` 固定 24×24 图标槽、`aria-label` 与 `data-rail-dismiss` / `data-rail-hide-icon` 结构锚点，`forwardRef` 透传（桌面 `Tip` 通过 `cloneElement` 注入 ref 与指针事件）；桌面/移动薄包装器已登记 `scripts/shared-ui-registry.json`。
 > - **② 全量迁移（双端 7 处）** —— 桌面 6 条行条改用共享原语；移动 `SwipeRail` 左滑露出的「EyeOff + 隐藏」胶囊改吃 `RailHideIcon`。`X` 仅保留给真正的弹窗/抽屉关闭（塔收件箱、工作流大窗、定时任务去向抽屉等）。
 > - **③ 机制门禁（`scripts/ui-guard.mjs` U9）** —— 扫描 22 个叶子行条 + 2 个装配容器：隐藏语义的 `X`、叶子行条直接 import lucide `EyeOff`、带隐藏语义却非 `RailDismissButton` / 不含 `RailHideIcon` 的按钮一律阻断 `typecheck:web`；`--selftest` 覆盖 4 类违例与 3 类正例。
-> - **④ 验证** —— 迁移前 U9 在真实仓库命中 10 处违规，迁移后 24 个行条文件全绿；定向 8 套件 **57 例**、补充断言后 **21 例**全绿；`check-reuse` 的共享件注册 / 包装器 / 预算 / 反抄通过；移动端 `tsc` 0 错误。Web `tsc` / `check-reuse` / `lint` 被其他并发会话在途的 `src/shared/raceContext.ts`（`EngineSwitchPlan` 未导出、shared 使用 `window`）阻断，本任务未改动该文件；按契约 417 **未跑全量**。**待用户实测**：重新构建后悬停任一输入框上方行条右端应统一为眼睛图标，tooltip 文案不变；手机端左滑露出的隐藏胶囊内同样为 EyeOff。
+> - **④ 验证** —— 迁移前 U9 在真实仓库命中 10 处违规，迁移后 24 个行条文件全绿；定向 8 套件 **57 例**全绿，补充断言后的 4 套件 **21 例**全绿；`check-reuse` 的共享件注册 / 包装器 / 预算 / 反抄通过；移动端 `tsc` 0 错误。Web `tsc` / `check-reuse` / `lint` 被其他并发会话在途的 `src/shared/raceContext.ts`（`EngineSwitchPlan` 未导出、shared 使用 `window`）阻断，本任务未改动该文件；按契约 417 **未跑全量**。**待用户实测**：重新构建后悬停任一输入框上方行条右端应统一为眼睛图标，tooltip 文案不变；手机端左滑露出的隐藏胶囊内同样为 EyeOff。
 >
 > 最后更新：2026-10-28（**Rail 临时隐藏动作统一为 EyeOff 共享原语（功能设计遗漏收口）** —— 新增 RailDismissButton/RailHideIcon · 桌面 6 条行条与移动左滑胶囊全量迁移 · X 只留弹窗关闭 · U9 静态守卫扫描 24 个行条文件 · 定向 57 + 21 例全绿，web tsc 受并发改动阻断，待用户实测）
 

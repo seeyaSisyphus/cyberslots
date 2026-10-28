@@ -11,7 +11,7 @@
  * 按任务结构签名比对 —— 任务集合/状态真变化即自动重现。
  */
 import { useEffect, useMemo, useState } from 'react';
-import { Activity, Bot, ChevronDown, ChevronRight, EyeOff, Radar, TerminalSquare } from 'lucide-react';
+import { Activity, Bot, ChevronDown, ChevronRight, Radar, TerminalSquare } from 'lucide-react';
 
 import { fmtDurationShort } from '@shared/format';
 import {
@@ -27,6 +27,7 @@ import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
+import { RailDismissButton } from './RailDismissButton';
 import { Tip } from './Tip';
 
 const NO_MESSAGES: UnifiedMessage[] = [];
@@ -197,17 +198,14 @@ export function BackgroundRail({
           />
         </button>
         <Tip content={t('bgRailDismissHint')}>
-          <button
-            type="button"
+          <RailDismissButton
+            label={t('bgRailDismissHint')}
             onClick={(e) => {
               e.stopPropagation();
               dismissBackgroundRail(sessionId, data.signature);
             }}
-            aria-label={t('bgRailDismissHint')}
-            className="absolute right-1 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"
-          >
-            <EyeOff size={12} />
-          </button>
+            className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+          />
         </Tip>
       </div>
 

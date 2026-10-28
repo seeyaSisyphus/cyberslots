@@ -9,7 +9,7 @@
  */
 
 import { useState } from 'react';
-import { ChevronRight, Info, X } from 'lucide-react';
+import { ChevronRight, Info } from 'lucide-react';
 
 import type { SessionChangeEntry } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
@@ -18,6 +18,7 @@ import { changesSignature } from '@shared/changesVisibility';
 import { changeStatCh, DiffStat } from './changeStats';
 import { FileLabel } from './changedFilePath';
 import { CollapsibleGroup } from './CollapsibleGroup';
+import { RailDismissButton } from './RailDismissButton';
 import { Tip } from './Tip';
 
 /** 中性标注 chip 的统一视觉：10px 小字号、弱描边/弱底、不抢路径与统计的主层级。
@@ -99,13 +100,11 @@ export default function ChangesBar({ sessionId, entries }: { sessionId: string; 
           <DiffStat adds={adds} dels={dels} ch={statCh} />
         </button>
         <Tip content={t('changesDismissHint')}>
-          <button
+          <RailDismissButton
+            label={t('changesDismissHint')}
             onClick={() => useChatStore.getState().dismissChanges(sessionId, changesSignature(entries))}
-            aria-label={t('changesDismissHint')}
-            className="absolute right-1 top-1/2 -translate-y-1/2 grid h-6 w-6 place-items-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"
-          >
-            <X size={12} />
-          </button>
+            className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+          />
         </Tip>
       </div>
       <CollapsibleGroup expanded={open}>

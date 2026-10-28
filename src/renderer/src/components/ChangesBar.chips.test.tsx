@@ -114,6 +114,38 @@ describe('变更面板中性标注 chip', () => {
     }
   });
 
+  it('文件变更行条的隐藏按钮是 EyeOff 而非 X（用户报障截图回归）', async () => {
+    const sessionId = 'test-session-changesbar-dismiss-icon';
+    useChatStore.setState({
+      sessions: [
+        {
+          id: sessionId,
+          title: 'test',
+          cwd: '/tmp/test',
+          chatMode: 'work',
+          engine: 'opencode',
+          status: 'idle',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        } as unknown as SessionMeta,
+      ],
+    });
+
+    const { host, root } = await renderInto(
+      <ChangesBar sessionId={sessionId} entries={[entry({ path: 'src/a.ts', name: 'a.ts' })]} />,
+    );
+    try {
+      const dismiss = host.querySelector('[data-rail-dismiss]');
+      expect(dismiss).not.toBeNull();
+      expect(dismiss?.querySelector('[data-rail-hide-icon]')).not.toBeNull();
+      expect(dismiss?.querySelector('.lucide-eye-off')).not.toBeNull();
+      expect(dismiss?.querySelector('.lucide-x')).toBeNull();
+      expect(dismiss?.getAttribute('aria-label')).toBe(translate('changesDismissHint'));
+    } finally {
+      await cleanup(host, root);
+    }
+  });
+
   it('ChangesBar 行内顺序为 文件名 → chip → 统计，行容器可换行，accepted 行无 chip', async () => {
     const sessionId = 'test-session-changesbar-chips';
     useChatStore.setState({

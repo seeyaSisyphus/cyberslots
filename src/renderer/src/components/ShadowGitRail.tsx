@@ -14,13 +14,14 @@
  */
 
 import { useState } from 'react';
-import { ChevronRight, ShieldAlert, X } from 'lucide-react';
+import { ChevronRight, ShieldAlert } from 'lucide-react';
 
 import type { ShadowRefusal } from '@shared/types';
 import { shadowRefusalRender, shadowRefusalSignature } from '@shared/shadowGitNotice';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { CollapsibleGroup } from './CollapsibleGroup';
+import { RailDismissButton } from './RailDismissButton';
 import { Tip } from './Tip';
 
 export default function ShadowGitRail({ sessionId, refusal }: { sessionId: string; refusal: ShadowRefusal }): JSX.Element | null {
@@ -44,13 +45,11 @@ export default function ShadowGitRail({ sessionId, refusal }: { sessionId: strin
           <span className="flex-1" />
         </button>
         <Tip content={t('shadowRefusalDismissHint')}>
-          <button
+          <RailDismissButton
+            label={t('shadowRefusalDismissHint')}
             onClick={() => dismiss(sessionId, signature)}
-            aria-label={t('shadowRefusalDismissHint')}
-            className="absolute right-1 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"
-          >
-            <X size={12} />
-          </button>
+            className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+          />
         </Tip>
       </div>
       <CollapsibleGroup expanded={open}>

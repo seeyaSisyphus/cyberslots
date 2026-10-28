@@ -5,7 +5,7 @@
  */
 
 import { useState } from 'react';
-import { ChevronRight, Circle, CircleCheck, X } from 'lucide-react';
+import { ChevronRight, Circle, CircleCheck } from 'lucide-react';
 
 import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
@@ -13,7 +13,8 @@ import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
 import { HeightMorph } from './HeightMorph';
 import { latestTurnId, planDismissKey, resolveVisiblePlan } from '@shared/planVisibility';
-import { IconButton } from './IconButton';
+import { RailDismissButton } from './RailDismissButton';
+import { Tip } from './Tip';
 
 const EMPTY_MESSAGES: UnifiedMessage[] = [];
 
@@ -50,14 +51,13 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
             {done}/{plan.entries.length}
           </span>
         </button>
-        <IconButton
-          onClick={() => useChatStore.getState().dismissPlan(sessionId, planDismissKey(plan, currentTurnId))}
-          bare
-          label={t('todoDismissHint')}
-          className="absolute right-1 top-1/2 -translate-y-1/2 grid h-6 w-6 place-items-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"
-        >
-          <X size={12} />
-        </IconButton>
+        <Tip content={t('todoDismissHint')}>
+          <RailDismissButton
+            label={t('todoDismissHint')}
+            onClick={() => useChatStore.getState().dismissPlan(sessionId, planDismissKey(plan, currentTurnId))}
+            className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+          />
+        </Tip>
       </div>
       <HeightMorph open={open}>
         <ul className="max-h-44 space-y-1 overflow-y-auto px-3 pb-2 pt-0.5">

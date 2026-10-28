@@ -9,11 +9,11 @@
  * 5. 点击「隐藏」或贯穿长滑隐藏后，播放 rail-row-out 平滑离场动画，同时弹出带 [撤销] 的 Toast。
  */
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { EyeOff } from 'lucide-react';
 
 import { useRemoteStore } from '../store/remoteStore';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
+import { RailHideIcon } from './RailDismissButton';
 
 export interface SwipeRailProps {
   children: ReactNode;
@@ -245,7 +245,7 @@ export function SwipeRail({
           }}
           aria-label={t('railHide')}
         >
-          <EyeOff size={11} className="shrink-0 text-ink-faint" />
+          <RailHideIcon size={11} className="shrink-0 text-ink-faint" />
           <span>{t('railHide')}</span>
         </button>
       </div>

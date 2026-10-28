@@ -57,6 +57,9 @@ describe('SwipeRail 移动端行条横滑隐藏手势容器', () => {
     const hideBtn = host.querySelector('button[aria-label="隐藏"]');
     expect(hideBtn).not.toBeNull();
     expect(hideBtn?.textContent).toContain('隐藏');
+    // 移动端左滑露出的隐藏胶囊同样是 EyeOff（共享原语），不是 X。
+    expect(hideBtn?.querySelector('[data-rail-hide-icon]')).not.toBeNull();
+    expect(hideBtn?.querySelector('.lucide-x')).toBeNull();
   });
 
   it('向左轻滑达到阈值（-30px）松手吸附停留在 -68px，露出隐藏按钮', async () => {

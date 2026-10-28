@@ -75,6 +75,17 @@
       "copyRunTokens": 40
     },
     {
+      "name": "RailDismissButton",
+      "shared": "src/shared-ui/components/RailDismissButton.tsx",
+      "desktop": "src/renderer/src/components/RailDismissButton.tsx",
+      "mobile": "mobile/src/components/RailDismissButton.tsx",
+      "exports": ["RailDismissButton"],
+      "extraExports": ["RailHideIcon"],
+      "defaultExport": "RailDismissButton",
+      "wrapperBudget": { "lines": 4, "statements": 2, "tokens": 80 },
+      "copyRunTokens": 40
+    },
+    {
       "name": "AgentOrbitRing",
       "shared": "src/shared-ui/components/AgentOrbitRing.tsx",
       "desktop": "src/renderer/src/components/AgentOrbitRing.tsx",

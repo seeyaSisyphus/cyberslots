@@ -52,6 +52,7 @@ import { BrandSpinner } from './brand';
 import TowerGlyph from './TowerGlyph';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import DialogFrame, { COLUMN_DIALOG_WIDTH } from './DialogFrame';
+import { RailDismissButton } from './RailDismissButton';
 import { Tip } from './Tip';
 
 const SUMMARY_TONE_CLASS: Record<TowerRailSummaryTone, string> = {
@@ -200,13 +201,11 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
           </span>
         </button>
         <Tip content={t('towerRailDismissHint')}>
-          <button
+          <RailDismissButton
+            label={t('towerRailDismissHint')}
             onClick={() => dismiss(sessionId, signature)}
-            aria-label={t('towerRailDismissHint')}
-            className="absolute right-1 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"
-          >
-            <X size={12} />
-          </button>
+            className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+          />
         </Tip>
       </div>
 

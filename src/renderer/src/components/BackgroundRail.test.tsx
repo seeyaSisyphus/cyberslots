@@ -158,6 +158,10 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     expect(dismissBtn.className).toContain('right-1');
     expect(dismissBtn.className).toContain('opacity-0');
     expect(dismissBtn.className).toContain('group-hover:opacity-100');
+    // 隐藏动作的图形恒为 EyeOff（共享原语）；X 只属于弹窗关闭，绝不出现在行条隐藏槽。
+    expect(dismissBtn.querySelector('[data-rail-hide-icon]')).not.toBeNull();
+    expect(dismissBtn.querySelector('.lucide-eye-off')).not.toBeNull();
+    expect(dismissBtn.querySelector('.lucide-x')).toBeNull();
 
     // 点击隐藏触发 store 更新
     await act(async () => {

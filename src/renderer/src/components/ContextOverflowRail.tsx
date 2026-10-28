@@ -15,12 +15,13 @@
  */
 
 import { useState } from 'react';
-import { TriangleAlert, X } from 'lucide-react';
+import { TriangleAlert } from 'lucide-react';
 
 import { contextOverflowSignature, isContextOverflow } from '@shared/contextWindowNotice';
 import { fmtTokens } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
+import { RailDismissButton } from './RailDismissButton';
 import { Tip } from './Tip';
 
 /** 行条可见性（由 TopRails 调用，参与容器空壳守卫）。
@@ -106,13 +107,11 @@ export default function ContextOverflowRail({
           </Tip>
         )}
         <Tip content={t('ctxOverflowDismissHint')}>
-          <button
+          <RailDismissButton
+            label={t('ctxOverflowDismissHint')}
             onClick={() => dismiss(sessionId, signature)}
-            aria-label={t('ctxOverflowDismissHint')}
-            className="absolute right-1 top-1/2 grid h-6 w-6 -translate-y-1/2 place-items-center rounded text-ink-faint opacity-0 transition hover:bg-bg-hover hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"
-          >
-            <X size={12} />
-          </button>
+            className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+          />
         </Tip>
       </div>
     </div>
