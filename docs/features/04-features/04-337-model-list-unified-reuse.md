@@ -108,3 +108,27 @@ src/main/remote (rpcHandler / remoteService) ───────────�
 3. 手机：设置 → 赛马 → 默认角色（**图一那面**）应与对话内抽屉同形。
 4. 手机：赛马发令 / 调整角色、定时任务、引擎默认（kimi 无 `/` 别名也应有组头）。
 5. 双端同一 omp / opencode 会话：同一模型显示同名、同组、同组头文案；把某模型隐藏后回选择器，当前值仍在（可改回）。
+
+## 11. 2026-10-28 追加：kimi 统一子代理模型入口补齐（功能设计遗漏收口）
+
+**现象**：手机端 设置 → 引擎 → kimi code →「子代理模型」抽屉是平铺长名（`kimi/k3.1-pro`、`wb/deepseek-flash`、`GLM 5.3`、`Kimi K3.1 Pro`），没有 provider 组头，与对话内「模型 & 思考深度」、引擎默认模型列表分叉。用户原话：「kimi code 子代理设置模型，没应用统一组件吗？再排查」。
+
+**判据**：属**功能设计遗漏 / 双处行为不一致收口**（非纯代码 bug）—— 本轮统一复用时，「kimi 统一子代理」这条入口只换了渲染件（`MobileSelect listStyle="model"`），没有接共享**派生**（`modelOptionsFromWire`）。组件统一而数据口径仍旧，正是「同一交互多条入口只规划了其中一条」。
+
+**改法**
+
+| 端 | 文件 | 改动 |
+|---|---|---|
+| 手机 | `mobile/src/pages/SettingsPage.tsx`（`KimiSubagentSection`） | 候选改走 `modelOptionsFromWire`；哨兵 `inherit` 恒首位；当前已存别名不在目录里时由 `withCurrent` 补在哨兵之后（删掉手写幽灵行） |
+| 桌面 | `src/renderer/src/components/SettingsSubagents.tsx`（`KimiSubagentCard`） | 不再用 store 的 `kimiModels` 别名表（不带 provider）；新增可选 `snap` prop，走 `enumerateRoleModelOptions('kimi', …)`（与赛马 / 引擎默认同一份）；快照未就绪回落别名表 |
+| 桌面 | `src/renderer/src/components/SettingsView.tsx`（`SUBAGENT_CARD` / `EnginePane`） | 卡表签名加 `ctx.snap`，把本页已读取的引擎配置快照传给 unified 卡（不新增 hook、不新增逐引擎分支） |
+
+**全量复核**：手机 10 面与桌面 10 面模型选择入口均在共享派生上（`modelOptionsFromWire` / `enumerateRoleModelOptions`），无第二份分组或短名实现。`Composer.tsx` 内 kimi 统一子代理那段 `DropdownItem` 平铺因 kimi 能力表 `scope: 'global'` 而不可达（`subagentCapability('kimi').scope === 'global'`），属死分支，只报告未改。
+
+**测试与验证**
+
+- 手机 `mobile/src/pages/SettingsPage.engineDefaults.test.tsx` 新增「kimi 统一子代理模型按 wire provider 分组」用例：断言组头 `Kimi` / `wb` 出现、别名仍可选、当前值恰 1 行勾选、哨兵 `inherit` 首位；按契约 203 反向破坏（还原旧 options）后该用例转红，复原即绿。
+- 桌面沿用既有 `SettingsSubagents.test.tsx` / `SettingsSubagents.scope.test.tsx`（`KimiSubagentCard` 不传 `snap` 时回落别名表，行为不变）。
+- 终态：`tsc` web / node / mobile 三配置 0 错误；定向 **35 + 62 例全绿**；`check-reuse`（parity 114 条）、`check-engine-literals`（304 不变）、`npm run lint`（167 / 基线 188）通过；按契约 417 **未跑全量**。
+
+**待用户实测**：更新手机 PWA → 设置 → 引擎 → kimi code → 子代理模型，抽屉应出现 `Kimi` / `wb` 组头（右侧带计数）；点任意别名可保存，「跟随引擎默认」可回退。
