@@ -184,8 +184,22 @@ body,
    2026-09-18 实测：侧栏组头 ⋯ 菜单在窗口下半部向上展开、被 maxHeight 夹到窗口
    顶端后，最顶项「重命名工作区」点击无反应，同菜单第二项以下正常；Electron
    最小复现同样只在 no-drag 补齐后可点。这里把 body 直属浮层一律声明 no-drag，
-   从拖拽区矩形里挖掉浮层自身范围：浮层永远可点，标题条其余部分照旧可拖。 */
-body > :not(#root) {
+   从拖拽区矩形里挖掉浮层自身范围：浮层永远可点，标题条其余部分照旧可拖。
+
+   **必须排除持久层栈 root（`[data-layer-root]`，契约 445）**：它不是浮层本体，
+   而是 fixed inset-0 的常驻坐标空间 —— no-drag 的挖法是「整块矩形归零」，把它算进来
+   等于每次渲染都把整窗拖拽命中区挖空（2026-10-28 实测：`.drag` 标题条 40px 命中区
+   变成 `0 rect(s), bounds 0,0 0x0`），标题条从启动那一刻起就拖不动。 */
+body > :not(#root):not([data-layer-root]) {
+  -webkit-app-region: no-drag;
+}
+
+/* 层栈 root 只在**真的挂了浮层**时才开闸：`:has([data-layer-scope])` 由 surface 自身的
+   挂载/卸载驱动，空载期 root 保持默认 `none`，标题条恢复可拖；有浮层时沿用上面那条
+   的老语义（浮层可点，窗口在此期间不可拖 —— 与遮罩/菜单打开期间的行为一致）。
+   动态性已实测（Electron 44.5.1 / Chromium 152，ELECTRON_DEBUG_DRAGGABLE_REGIONS=1）：
+   空载 4 rect(s)、挂载 0 rect(s)、卸载后回到 4 rect(s)，无需重载页面。 */
+body > [data-layer-root]:has([data-layer-scope]) {
   -webkit-app-region: no-drag;
 }
 

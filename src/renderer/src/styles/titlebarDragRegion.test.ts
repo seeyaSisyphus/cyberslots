@@ -62,7 +62,7 @@ describe('无边框窗口标题条拖拽区与 Portal 浮层契约', () => {
   });
 
   it('body 直属浮层（#root 之外）显式 no-drag，从拖拽区矩形里挖掉自身范围', () => {
-    expect(declOf('body > :not(#root)', '-webkit-app-region')).toBe('no-drag');
+    expect(declOf('body > :not(#root):not([data-layer-root])', '-webkit-app-region')).toBe('no-drag');
   });
 
   it('应用根节点为 #root，保证浮层与根节点是 body 直属兄弟结构', () => {
@@ -72,6 +72,39 @@ describe('无边框窗口标题条拖拽区与 Portal 浮层契约', () => {
   it('DotMenu 仍 portal 到 document.body（浮层豁免规则的适用前提）', () => {
     const dotMenu = readFileSync(resolve(__dirname, '../components/DotMenu.tsx'), 'utf8');
     expect(dotMenu).toContain('document.body');
+  });
+});
+
+/**
+ * 持久层栈 root（契约 445）不得吃掉整窗拖拽区的守卫。
+ *
+ * 回归背景（2026-10-28 用户报告「Windows 端鼠标拖动顶部 header 挪动位置没反应」）：
+ * `LayerRoot` 是常驻 `fixed inset-0`、`createPortal(node, document.body)` 的坐标空间，
+ * 被 `body > :not(#root)` 的 no-drag 命中后，Electron 的拖拽命中区被整块挖空
+ * （Electron 44.5.1 实测：标题条 40px 命中区 = `0 rect(s), bounds 0,0 0x0`），
+ * 标题条从启动那一刻起就拖不动，且与平台无关。
+ *
+ * 契约：no-drag 只能由「真的挂了浮层」触发（`:has([data-layer-scope])`），空载 root
+ * 必须保持默认值，否则拖拽区恒为 0 rect。
+ */
+describe('持久层栈 root 不得吃掉整窗拖拽区', () => {
+  const LAYER_ROOT = readFileSync(resolve(__dirname, '../layers/LayerRoot.tsx'), 'utf8');
+  const LAYER_SURFACE = readFileSync(resolve(__dirname, '../layers/LayerSurface.tsx'), 'utf8');
+
+  it('body 直属浮层豁免规则显式排除 [data-layer-root]（空载 root 不参与挖区）', () => {
+    expect(declOf('body > :not(#root):not([data-layer-root])', '-webkit-app-region')).toBe('no-drag');
+    // 反例：裸 `body > :not(#root)`（回归形态）不得再存在 —— 它会把常驻 root 也算进去。
+    expect(declOf('body > :not(#root)', '-webkit-app-region')).toBeNull();
+  });
+
+  it('root 只在挂了 surface 时才 no-drag，卸载即恢复可拖', () => {
+    expect(declOf('body > [data-layer-root]:has([data-layer-scope])', '-webkit-app-region')).toBe('no-drag');
+  });
+
+  it('两条选择器的属性锚点与组件真实产出同源（改属性名必须同步改 CSS）', () => {
+    expect(LAYER_ROOT).toMatch(/data-layer-root=\{scope\}/);
+    expect(LAYER_SURFACE).toMatch(/['"]data-layer-scope['"]/);
+    expect(LAYER_ROOT).toMatch(/createPortal\(node, document\.body\)/);
   });
 });
 

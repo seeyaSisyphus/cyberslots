@@ -1,4 +1,4 @@
-# 4.215 系统窗口控制三键区（WCO）全透明与拖拽标题条安全区让位（titleBarOverlay 背景透明 · 控制光晕边缘连续穿透 · 安全区双侧让位 titlebar-inset · 通知中心铃铛遮挡根治修复 · Linux 自绘红绿灯三键与顶栏右簇对齐 · Chromium 152 拖拽区继承性回归与守卫重写 · 契约 144 / 228 / 341）
+# 4.215 系统窗口控制三键区（WCO）全透明与拖拽标题条安全区让位（titleBarOverlay 背景透明 · 控制光晕边缘连续穿透 · 安全区双侧让位 titlebar-inset · 通知中心铃铛遮挡根治修复 · Linux 自绘红绿灯三键与顶栏右簇对齐 · Chromium 152 拖拽区继承性回归与守卫重写 · 常驻层栈 root 挖空整窗拖拽区收口 · 契约 144 / 228 / 341 / 485）
 
 ## 1. 概述与设计背景
 
@@ -181,6 +181,8 @@ body > :not(#root) {
 - **为什么不能整体移除 `.drag`**：拖拽条是窗口唯一拖动入口，浮层只是局部叠盖，`.drag` 与 `.drag button/input/select` / `.no-drag` 的既有语义原样保留；
 - 浮层自身的 hover/动画语义不受影响（`no-drag` 只改命中归属，不改绘制或指针事件）。
 
+> **后续修订（2026-10-28，见 §8）**：该选择器已改为 `body > :not(#root):not([data-layer-root])`，并另立 `body > [data-layer-root]:has([data-layer-scope])` 条件规则 —— body 直属的**常驻层栈 root** 不是浮层本体，早期形态会被误判为浮层而把整窗拖拽区挖空（标题条自启动起拖不动）。
+
 ### 5.4 复现与验证
 
 - **真机复现（本机同一构建）**：菜单向上展开被 `maxHeight` 夹到窗口顶端时，最顶项「重命名工作区」点击毫无反应（菜单不关、对话框不弹），同菜单第二项（y≈55，拖拽条外）正常进入二段确认态 —— 死区边界 = y < 40 = 标题条高度；
@@ -293,5 +295,50 @@ Electron 44.5.1 搭载 Chromium 152，把 `window-drag` / `-webkit-app-region` �
 - **守卫与变异自检** —— 双侧公式回退旧式 ⇒ 3 红；平台集合 / 平台闸 / 失焦分支 / 竞态守卫 / 顶点偏移 / 笔画回粗 / 双实现漂移 / 圆形焦点环 / 跨文件 parity 各自「改坏必红 → 还原复绿」。
 - **门禁** —— `npm run typecheck`（node / web / mobile + hooks-guard / check-reuse / ui-guard / agents-md / notes-guard）全绿；本模块定向 26 例全绿。
 - **待用户实测** —— 重新打包/重启后：三键在左的桌面上红黄绿三键在最左、品牌顺移其右；铃铛与右侧 rail 列同轴、性能徽标与「执行中 · 耗时」同右缘。Windows 侧未实测（平台门控，`x = 0` 时代数上与旧公式逐像素一致）。
+
+## 8. 追加收口：常驻层栈 root 挖空整窗拖拽区（契约 228 / 341 修订）
+
+### 8.1 现象与根因
+
+用户报「Windows 端鼠标拖动顶部 header 挪动位置没反应」。以隔离数据目录 + `ELECTRON_DEBUG_DRAGGABLE_REGIONS=1` 跑真实应用（Electron 44.5.1 / Chromium 152）核对命中区，结论与平台无关：
+
+- **修复前**：Electron 报 `renderer sent 27 region(s) (11 drag, 16 no-drag); hit-test region computed: 0 rect(s), bounds 0,0 0x0` —— 整窗**没有任何**拖拽区。观感上「按钮还能点、条带拖不动」：标题条里的按钮走 `.drag button { no-drag }` 白名单故可点，而空白处按下即被当成「拖窗口」却拖不动任何东西。
+- **根因**：两条设计对同一 DOM 节点给出互斥要求且未收口 ——
+  - 契约 228 的挖区规则以「**body 直属**」为判据：`body > :not(#root) { -webkit-app-region: no-drag }`，设计意图是「凡 portal 到 body 的浮层一律挖掉自身矩形」；
+  - 契约 445 新增的持久层栈 root（`src/renderer/src/layers/LayerRoot.tsx`）恰是 body 直属、`fixed inset-0; z-index: 60` 的**常驻坐标空间**（`createPortal(node, document.body)`），它**不是浮层本体**，只是浮层的挂载宿主；
+  - `no-drag` 的语义是「整块矩形从拖拽区里挖掉」。一个覆盖全窗的常驻容器被算进挖区集合，等于每次渲染都把整窗拖拽命中区清零 —— 标题条自启动第一帧起就不可拖（与浮层打开与否无关）。
+
+### 8.2 判据结论：功能设计遗漏（两条设计对同一节点未收口）
+
+按 `doc` skill 黄金判据，系统设计规划了「无边框窗口顶部自绘拖拽条」与「body 直属浮层挖区豁免」两件事，却漏掉了第三件事：**新出现的「body 直属但非浮层本体」的常驻容器必须与挖区规则划清边界**。层栈架构（契约 445）与拖拽挖区规则（契约 228）各自成立、叠加即互相摧毁，属设计边界未收口，补为功能点。
+
+> 规范沉淀方式：**修订既有契约 228 / 341，不新增契约编号** —— 新编号必须带可执行绑定（测试点名或 `scripts/contract-verify.json` 登记 verify + owner），而文档阶段不得改 `scripts/`；228 / 341 本身已是本主题的归属契约，边界补明即可。
+
+### 8.3 落地实现（`src/renderer/src/styles/index.css`）
+
+- **兜底挖区规则排除常驻 root**：`body > :not(#root):not([data-layer-root]) { -webkit-app-region: no-drag; }` —— 语义仍是「body 直属的浮层一律挖掉自身矩形」，只是不再误伤常驻容器。
+- **层栈 root 仅在真挂了浮层时开闸**：`body > [data-layer-root]:has([data-layer-scope]) { -webkit-app-region: no-drag; }` —— `:has([data-layer-scope])` 由 `LayerSurface` 自身的挂载/卸载驱动：
+  - 空载期（无任何 surface）root 保持默认 `none`，**标题条整条可拖**（含双击最大化）；
+  - 有浮层时沿用旧语义（浮层可点、该期间窗口不可拖），与菜单/遮罩打开期间的既有行为一致。
+
+### 8.4 回归守卫（`src/renderer/src/styles/titlebarDragRegion.test.ts`）
+
+改写原「body 直属浮层 no-drag」断言并新增 3 例：
+
+1. 兜底规则必须显式排除 `[data-layer-root]`，且**裸 `body > :not(#root)` 形态不得再存在**（反例即回归形态）；
+2. root 只在挂了 surface 时 no-drag（卸载即恢复可拖）；
+3. CSS 的属性锚点与 `LayerRoot` / `LayerSurface` 真实产出的 `data-layer-root` / `data-layer-scope` 同源（改属性名必须同步改 CSS，避免守卫与实现各说各话）。
+
+### 8.5 实测与验证
+
+- **真实应用命中区（`ELECTRON_DEBUG_DRAGGABLE_REGIONS=1`，隔离数据目录）** —— 修复前 `0 rect(s), bounds 0,0 0x0` → 修复后 `12 rect(s), bounds 0,0 1536x40`（标题条整条可拖）。
+- **最小 Electron 复现的动态性** —— 空载 4 rect → 挂 surface 0 rect → 卸载后回到 4 rect，**无需重载页面**即完成开合（`:has()` 随 surface 挂载即时生效）。
+- **定向用例** —— `titlebarDragRegion.test.ts` + `src/renderer/src/layers/**` 共 8 文件 **48 例全绿**；把两条选择器变异回旧形态后 **3 例精准转红**（契约 203 可失败性自检）。
+- **构建与门禁** —— `npx electron-vite build` 通过且产物 CSS 含新规则；`ui-guard` / `airspace-guard` / `scope:check` 通过；完整 `npm run typecheck` 被无关且未改动的 `src/shared/raceContext.ts`（缺导出 `RaceResultReportInput`）与 `src/main/engine/pi/PiAdapter.ts` 阻断；按契约 417 **未跑全量**。
+- **待用户实测** —— Windows 端按住标题条空白处拖动，窗口应跟手移动、双击空白处可最大化；打开菜单/对话框期间标题条暂不可拖，关闭后恢复。
+
+### 8.6 已知漂移（后续项）
+
+`scripts/probe-app-region-inherit.mjs` 内联的最小复现 CSS 副本仍是旧选择器形态 —— 该脚本是**独立最小复现**而非应用规则源，且本阶段只写文档不动代码，故保持原样；后续若复用该探针作应用侧回归，需同步其内联副本。
 
 > [← 返回总览](../index.md)
