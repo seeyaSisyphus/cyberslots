@@ -1352,7 +1352,18 @@ export class PiAdapter implements EngineAdapter {
             if (buckets) {
               this.turnUsage.add(bucketsToBreakdown(buckets), { calls: 1, model: this.modelSlug || undefined });
               const totals = piUsageTotals(usage);
-              if (totals) this.contextUsed = totals.total;
+              if (totals) {
+                // 用量计入本回合正确；**上下文水位**必须取 `estimatedTokensAfter`，
+                // 不是 summarization 调用的 `usage.totalTokens`（后者是生成摘要消耗的 token，
+                // 不等于压缩后的上下文占用；M7 Finding 1 / M11 defect 实证）。
+                // estimatedTokensAfter 未就绪时保留原水位不伪造。
+                const estimated = typeof result.estimatedTokensAfter === 'number' && Number.isFinite(result.estimatedTokensAfter)
+                  ? result.estimatedTokensAfter
+                  : undefined;
+                if (typeof estimated === 'number' && estimated >= 0) {
+                  this.contextUsed = estimated;
+                }
+              }
               const cost = piUsageCost(usage);
               if (cost !== undefined) this.sessionCostUsd += cost;
             }
