@@ -876,7 +876,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           <div className="relative min-h-0 flex-1">
             {/* tabIndex 使键盘可聚焦（Esc 焦点乒乓落点）：聚焦后原生方向键/PgUp/PgDn 滚动 */}
             <div ref={scrollRef} onScroll={onScroll} tabIndex={0} data-chat-scroll="" className="relative h-full overflow-x-hidden overflow-y-auto outline-none">
-              <div ref={contentRef} className="mx-auto flex min-h-full w-full min-w-0 max-w-3xl flex-col gap-4 px-6 py-6">
+              <div ref={contentRef} className="isolate mx-auto flex min-h-full w-full min-w-0 max-w-3xl flex-col gap-4 px-6 py-6">
                 {messages.length === 0 && (
                   <div className="flex flex-1 flex-col items-center justify-center gap-3 text-ink-faint">
                     {/* 大场面拉霸仪式：启动中=等开奖；空会话=拉一把开聊 */}

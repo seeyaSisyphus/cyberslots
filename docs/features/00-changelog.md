@@ -1,5 +1,13 @@
 # 更新记录
 
+> 🆕 **2026-10-28 追加（对话内容平面层叠隔离与 HTML 预览点击穿透根治 —— 内容层任意 z-index 不得抢占视口控件，功能设计遗漏收口，契约 480，详见 [index.md](index.md) 与 [04-features/04-03-conversation.md](04-features/04-03-conversation.md) 同日条目）**：用户反馈 HTML 预览与「回到底部」按钮重叠时，点击按钮却打开 HTML 放大窗。根因不是单个 z-index 数值偏小，而是消息内容根没有独立层叠上下文：预览透明点击放大层 `z-20` 与视口控件 `z-10` 在同一上下文里直接比大小；此前把按钮抬到 `z-30` 只能临时止血，会滑向数值军备竞赛。判定为**功能设计遗漏收口**：全局 `LayerRoot` / `LayerSurface` 已统一管理模态、灯箱等浮层，但「消息内容平面 vs 视口控件」缺少局部层叠边界。
+> - **① 内容平面隔离（`src/renderer/src/components/ChatView.tsx`）** —— 消息内容根 `contentRef` 增加 `isolate`，HTML 预览内部任意 `z-index` 都被限制在内容平面内，不能越过滚动区抢占贴底按钮、QuestionPin、TurnRail 等视口控件。
+> - **② 撤销数值补丁（`src/renderer/src/components/BackToBottom.tsx`）** —— 贴底按钮恢复 `z-10`，不再靠抬高数值解决；全局模态与灯箱继续走 `LayerSurface` 的语义优先级 + 打开序列，业务组件不自行比大小。
+> - **③ 回归锚点（`src/renderer/src/components/BackToBottom.test.tsx`）** —— 测试改为断言消息内容根必须带 `isolate`，不再锁定某个固定 z-index；按契约 203 验证先红后绿。
+> - **④ 验证** —— 真实 Chromium 对抗探针将预览透明层设为 `z-index: 999999`：无隔离对照组命中预览，隔离组命中贴底按钮且只触发回底；`BackToBottom.test.tsx` 与 `MdHtmlPreview.test.tsx` 2 文件 **22 例全绿**；node / web TSC / mobile / tests 四套 TypeScript 编译通过；按契约 417 **未跑全量**。完整 `npm run typecheck` 被其他并发会话的 `CodexAdapter.ts` 架构棘轮增长阻断，`scope:check` 越界项均为其他会话在途改动，本任务仅改 `ChatView.tsx` 与 `BackToBottom.test.tsx`。**待用户实测**：在原会话让 HTML 预览与贴底按钮重叠，点击 ↓ 应只回到底部，不再打开放大窗。
+>
+> 最后更新：2026-10-28（**对话内容平面层叠隔离与 HTML 预览点击穿透根治（功能设计遗漏收口）** —— 消息内容根 `isolate` 建立局部层叠上下文 · 贴底按钮恢复 z-10 撤销数值军备 · 超高 z-index 对抗探针通过 · 定向 22 例全绿、四套 TS 编译通过，完整门禁受并发改动阻断，待用户实测）
+
 > 🆕 **2026-10-28 追加（Codex 0.165 配置警告收口与原生分叉 rollout 路径自愈 —— 根除 ID 索引失效导致的 Sidechat 分叉降级与误报，功能设计遗漏收口，契约 372，详见 [index.md](index.md)、[04-features/04-08-sidechat.md](04-features/04-08-sidechat.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 同日条目）**：用户报「新设备安装最新版本 Codex 后主对话有 warn，sidechat 分叉时报 error」。排查确认：① 新版 Codex 0.165 废弃了 `disable_response_storage` 配置并重命名 `sandbox` 为 `sandbox_mode`，原配置触发警告；② Codex 0.165 的 app-server 在分叉子进程首启 `thread/fork` 时，若未能通过 `threadId` 直接命中源会话（报 `no rollout found for thread id ...` 或历史行谱错误），原实现直接判定分叉失败并弹报警、降级为全新空会话（`resumeDowngraded: true`）且由主进程重播全部文本历史。判定为**功能设计遗漏收口**：Codex 协议原生支持传 `path` 物理路径分叉，此前惰性分叉（契约 372）只规划了根据 `threadId` 分叉，漏掉了当 ID 索引失效但源 rollout 文件仍存在时的官方路径恢复与重试通道。
 > - **① 配置警告指引收口（本地配置规范）** —— 明确 Codex 0.165 规范：删除 `config.toml` 中的 `disable_response_storage`（新版已彻底移除，非迁移位置），并将 `sandbox` 改为 `sandbox_mode`，根除新会话配置告警。
 > - **② 惰性分叉官方 rollout 路径自愈（`src/main/engine/codex/rpc.ts`）** —— 提取 `forkThreadWithRecovery` 与 `findForkRolloutPath`：首次仍走快速通道以 `threadId` 分叉；若返回 `no rollout found` 等源索引错误，由分支子进程自动调用 `thread/list`（游标翻页最多 4 页）查询匹配源线程的物理 rollout `path`；匹配成功后追加 `path` 参数原地重试 `thread/fork`。分叉成功则正常继续，日志打点 `lazy fork recovered via rollout path`，不产生 error 事件、不降级空会话、不弹误报警。
