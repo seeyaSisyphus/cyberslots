@@ -4,6 +4,10 @@
  * EngineId 去掉 antigravity / pi（antigravity 走 AGY_ARCH_PATH 的 stroke 分支，
  * pi 走 PI_MARK_PATHS 的多 path 分支，均不在单 path 表内）。
  *
+ * 契约 478（引擎品牌字形必须使用官方 mark 原样内联）的绑定锚点：本文件把 pi 官方
+ * 三色 mark（`logo-auto.svg` 原样）与其余引擎字形逐字节钉死 —— 任何「自绘近似」
+ * 替换（例如自绘三腿 π）都会让指纹断言当场变红。
+ *
  * 指纹用本地纯函数而非 node:crypto —— src/shared/** 受 check-reuse R2「零平台依赖」门禁约束。
  */
 
