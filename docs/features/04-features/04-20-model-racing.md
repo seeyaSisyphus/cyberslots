@@ -502,4 +502,36 @@
 - `src/renderer/src/components/race/RoleTuneDialog.test.tsx`（5 例）、`mobile/src/pages/RacePage.test.tsx`（231 例）、`src/renderer/src/components/race/RaceView.tuneEntry.test.tsx`（8 例）全绿；
 - `tsc`（web / mobile / tests 三配置）零错误通过；`npm run lint` 通过；`scope:check` 封闭；按契约 417 **未跑全量**。**待用户实测**：重新唤起手机端调整角色弹窗，确认三行齐平一体化卡片、模型无冗余前缀、修改后按钮变金；桌面端弹窗卡片规整。
 
+## 赛马「完整对话脉络」按独立会话预置（2026-10-29 追加）
+
+**背景与判据（功能设计遗漏收口）**：用户在上游「完整对话脉络」双模式之后继续追问「怎么设计交互与双端界面，以及实现机制。原对话的 agent 实例和赛马选手应该是不同实例不共享上下文的吧？」，并明确「像 sidechat / fork / 切引擎那样把历史塞进选手上下文，但过程页不要展示，泳道顶部给一行浅色提示」。核对代码：上一版 conversation 档只把选中的历史**拼成一段 `contextSeed` 字符串**随任务书下发（`taskWithSeed`），留下三处设计缺口 —— ① 助手分析与工具轨迹受 24k 摘要预算截断，永远进不了目标引擎的**原生会话**；② 宿主历史与选手产出同处一条消息流，过程页 / 轨迹 / 活动 / 统计 / 搜索都会把宿主轮次当成选手产出；③ 交接没有真实回执，用户无从判断「到底注入了什么、有没有被裁」。判定为**功能设计遗漏**：摘录双模式只规划了「一段字符串」这一种跨实例通道，未规划**独立会话级历史预置**。原对话 agent 与赛马各角色仍是不同会话实例、不同引擎进程，不共享 `engineSessionId`；赛马角色不建 worktree（只有执行者施工）。
+
+**① 共享领域层（`src/shared/raceContext.ts`）**：`RaceContextRecipe`（双端上传的轻量选择结果）+ `RaceContextSnapshot`（主进程用完整消息库权威重建的冻结 `UnifiedMessage[]`）+ `RaceHandoverReceipt`（真实回执）+ `sliceInheritedHistory`（全端口径唯一的继承边界切片器）。快照保留提问、助手分析、工具轨迹、计划、权限决定、AI 提问与用户回答、错误与系统事实；内部记账、围栏碎片、压缩卡与失败回合边界不入；继承 `turn_end` 只留 idle 边界，不带宿主用量与模型快照。
+
+**② 主进程交接三通道（`src/main/engine/session/raceHistoryInjector.ts` / `raceHandover.ts`）**：复用切引擎同一批 codec 与 `historySeed` —— 目标引擎有文件级 `encode` 则写原生会话（`native-file`），只有协议级 `inject` 则落待注入标记（`native-pending`，引擎会话建好后注入），无 codec / 命中视觉桥 / 预算装不下则回落文本重放（`text`）；窗口分级复用 `planSwitchMeasurement`，不另写阈值。快照不进 `SessionCreateRequest`（渲染层无法伪造历史），由 `SessionManager.createRaceRole()` 在**最终 cwd 与模型确定后**准备，避免原生会话头与运行参数分叉。
+
+**③ 快照存储与生命周期（`src/main/race/raceHistoryStore.ts`）**：冻结快照落 `userData/raceContext/<raceId>.json`（原子写、紧凑序列化、结构严格校验），`races.json` 只存引用；进程内 8 场 LRU；只有 `races.json` **成功解析**才允许按存活集清理，缺失或损坏都不是删除授权；终态快照保留 30 天，进行中赛马不回收。
+
+**④ 继承边界统一收口**：桌面泳道 / 态势条 / 轨迹 / 初审预览、主进程活动摘要与全局搜索、远程角色视图与 `race.messages` 分页、`race.messageBody` 与 `race.workflowTranscript` 取回，全部按 `forkSeedCount` 切片 —— 宿主历史在过程页不展示、不计入用量与提问归属，隐藏消息 id 也不能绕过取回。
+
+**⑤ 双端回执提示**：桌面泳道与手机抽屉顶部一行浅色提示（`GitFork` 图标 + `text-ink-faint`），区分「待注入 / 原生交接 / 文本重放」，有裁剪时附「含工具输出裁剪」；文本档只有真实 prompt 投递成功才由待注入转为完成态。
+
+**⑥ 任务书与重试收口**：快照在场时任务书不再拼接历史，只保留「复用已核实的调研事实、独立设计、严禁盲从前序方案」的导语；首次投递确定未送达时自动重试**重发原任务与附件**，引擎侧已接收后的中断才走「继续并交卷」；停止角色 / 中止整场 / 剔除 / 换角色 / 删会话都会立即取消退避，不再延迟重发；用户中止与整场中止不误落「失败」错误态。
+
+**验证**：定向 30 个测试文件 / 423 例全绿（`src/shared/raceContext.test.ts`、`src/shared/raceSeed.test.ts`、`src/main/engine/session/raceHistoryInjector.test.ts`、`HistoryImageCache.test.ts`、`src/main/race/raceHistoryStore.test.ts`、`src/main/engine/SessionManager.raceContext.test.ts`、`SessionManager.nativeInject.test.ts`、`src/main/race/RaceManager.context.test.ts`、`raceChainError.test.ts`、`RaceOrchestrator.laneRetry.test.ts`、`src/main/remote/raceProjection.test.ts`、`rpcHandler.raceCreateSeed/raceMessages/messageBody.test.ts`、`src/renderer/src/components/race/RaceLane/RaceSetup/RaceStatusPill/RaceTrajectory.test.tsx`、`mobile/src/components/RaceFireSheet.seed.test.tsx`、`RaceLaneSheet.test.tsx`、`test/i18nParity.test.ts`）；`tsc` node / web / mobile / tests 四配置零错误；`check-deps`、`check-engine-literals`、`check-reuse`、`ui-guard`、`airspace-guard` 通过；`arch-budget-guard` 本功能所涉文件全部 ≤ 基线（`SessionManager.ts`、`rpcHandler.ts`、`types.ts` 均低于基线）；反例自检在隔离副本上把压缩校验、继承切片、空历史回执三处改回旧实现，对应用例分别转红。避坑库判定：本次为功能设计遗漏补齐（新增能力），不属纯代码 bug，不新增避坑条目。按契约 417 **未跑全量**。**待用户实测**：① 在含助手分析、工具读文件与压缩历史的宿主对话里切「完整对话脉络」发令，确认选手能直接复用调研事实；② 不同引擎的选手泳道顶部提示从「待注入」转为真实交接态，过程页不出现宿主旧消息；③ 纯图片提问在两种模式下都能被选中并被选手看到；④ 首次投递未送达或自动重试期间停止角色，确认不再重复收到 prompt。
+
+## 手机端设置新增赛马分类与各角色默认配置（2026-10-29 追加）
+
+**背景与判据（功能设计遗漏补齐）**：用户提请「手机端设置也加入赛马设置，尤其默认角色要有设置」。核对现状：桌面 `RacePane` 早已提供赛马默认阵容与各角色默认（引擎 / 模型 / 思考深度）配置，手机端却只有 `race.defaults → remoteStore.raceDefaults → RaceFireSheet` 这一条**只读**链（发令面板按默认值预填），设置页**没有任何赛马入口**，也没有 `PublicSettings.race` 写链 —— 手机端改不了、桌面改的手机看不到。判定为**功能设计遗漏**：跨端设置只规划了「桌面有、手机读」，未规划「手机可写、双端同源」。
+
+**① 设置真源与合并（`src/shared/raceSettings.ts`）**：新增 `RACE_DEFAULT_ROLES`（A/B/C + 裁判 + 执行者 + 审计 + 初审）、`RACE_PRE_JUDGE_MODES`、`RACE_ADOPT_STRATEGIES` 三个词表与 `mergeRaceSettingsPatch` 单一真源 —— 按「角色维度 + 字段维度」增量合并：未提供的字段保留原值，`modelId` / `effort` 空串 = 跟随引擎默认 / 默认最高档，采纳策略 `null` / `''` = 明确清除；未知角色、非法枚举、非法引擎 id 整包拒绝（远程载荷不可信）。合并以**当前完整 `RaceSettings`** 为基底，桌面专有开关（`worktreeIsolation` / `diffReview` / `raceReport` / `snapshotReplay` / `diffArena` / `roleLibrary` / `resumeTimeline`）与未改角色原样保留 —— 手机端只写自己看到的那一个角色，不会洗掉另一端的改动。
+
+**② 主进程投影与写链（`src/main/remote/settingsProjection.ts` / `src/main/remote/rpcHandler.ts`）**：新增 `toRemoteRaceDefaults` 单一投影 —— 只下发公开四字段（`enableRacerC` / `defaultPreJudgeMode` / `defaultDesignateStrategy` / `roles`）与已知角色的 `engine` / `modelId` / `effort`，桌面专有开关绝不外发；`race.defaults`（发令面板预填）与 `PublicSettings.race`（设置页读）改为**共用这一个函数**，消除两处各写一套角色映射的漂移面。写链复用既有 `settings.update → SettingsStore.set → broadcastSettings`：`sanitizeRemotePublicPatch` 先合并出完整 `RaceSettings` 再落盘（`SettingsStore.set` 对 `race` 是整体替换，不先合并就会冲掉未投影字段），落库后广播桌面渲染层与其它在线手机，双端实时一致。
+
+**③ 手机端协议与面板（`mobile/src/rpc/protocol.ts` / `mobile/src/pages/SettingsPage.tsx` / `mobile/src/components/RaceSettingsPanel.tsx`）**：协议侧新增 `PublicSettings.race?`（旧桌面未下发时为 undefined）与 `PublicRaceSettingsPatch`（按角色 / 字段部分更新；`PublicSettingsPatch` 把 `race` 整表 Omit 后单独声明，杜绝手机端整表回写）。设置页在「引擎」之后新增「赛马」分类；面板分两块 —— **参赛阵容**（默认启用选手 C 开关 / AI 初审默认模式四档 Segmented / designate 模式下的默认采纳策略选择器，候选 A/B/C 随 C 开关增减）与**各角色默认**（选手 A/B/C、裁判、执行者、审计各一行「引擎 / 模型 / 思考深度」三列选择器；初审模式为「仅建议 / 全自动」时追加初审角色行）。每个角色只发最小 patch（如 `{ race: { roles: { racerA: { modelId, effort: '' } } } }`），切引擎同时清空旧模型与档位、切模型重置档位；本地乐观更新按角色深合并，服务端回包与 `settings.updated` 为权威对账。模型候选后续按 [§4.337](04-337-model-list-unified-reuse.md) 统一走 `@shared/modelCatalog`（provider 组头 + 短名 + 当前值哨兵），与对话内抽屉、赛马发令 / 调整同形。
+
+**④ 边界与容错**：模型目录加载失败显式报错并可重试（旧实现静默吞掉会让下拉只剩「跟随引擎默认」、用户侧是「改了没反应」）；旧桌面未下发 `race` 时整块只读（复用 `mvReadOnly` 文案），不渲染任何可写控件；未安装引擎标注「（未安装）」并禁用；冻结引擎（antigravity）既有值只读展示、不进其它角色的新候选，服务端对冻结角色的远程写入整包拒绝（不因新设置面给冻结引擎新增配置能力）。
+
+**验证**：定向 5 个测试文件全部通过 —— `src/shared/raceSettings.test.ts`（6 例：按角色/字段合并、清空语义、策略清除、旧引擎 id 归一、模型名内部空格、非法输入整包拒绝、冻结引擎拒写）、`src/main/remote/settingsProjection.test.ts`（62 例，含公开字段白名单与高级开关不外发）、`src/main/remote/rpcHandler.settingsPatch.test.ts`（29 例，含真实 `settings.update` 回包 / 双端广播 / `race.defaults` 同源 / 非法 patch 不落库）、`mobile/src/pages/SettingsPage.raceDefaults.test.tsx`（5 例：全部角色与初审行、最小 patch、切引擎/模型清空、目录失败重试、旧桌面只读、冻结引擎只读）、`test/i18nParity.test.ts`（6 例）。**反例自检（契约 203）**：把服务端合并临时改回整表覆盖 roles → 3 例转红；把手机端角色 patch 临时改成夹带全量角色 → 1 例转红，两次均随即恢复。`npm run typecheck:mobile` / `typecheck:tests` / `npm run lint` / `npm run build:mobile` 通过；`npm run typecheck` 末段 `contract-verify` 与 `npm run test:full`（51,045 通过 / 280 失败）的失败均属其他会话在途改动（新增契约 471/474/475/476 未登记可执行绑定；失败集中在 `.dev` 探针、`.tower` 副本与外部 Pi 引擎等无关文件），本功能用例在全量运行中全绿。避坑库判定：本次为功能设计遗漏补齐（新增能力），不属纯代码 bug，不新增避坑条目。**待用户实测**：手机端「设置 → 赛马」改选手 A 的模型 → 桌面「设置 → 赛马」同步 → 重开发令面板确认按新默认预填；切引擎后旧模型应已清空。
+
 > [← 返回总览](../index.md)

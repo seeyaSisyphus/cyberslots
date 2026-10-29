@@ -71,4 +71,6 @@
   - **③ 架构门禁治理** —— 清理 `SettingsView.tsx` 内部一处未引用 dead code 函数 `Field`，使单文件字节数从 272425 压缩至 272317（`arch-budget-guard` 门禁零新增净减）；
   - **④ 自动化回归测试（`src/renderer/src/components/SettingsView.keepAlive.test.tsx`）** —— 增加对 `<aside>` 样式的单元测试，断言其随 `useSidebarLayoutStore.sidebarWidth` 从 256px 到 320px 动态响应更新。
 
+- **手机端设置新增「赛马」分类与各角色默认配置（2026-10-29，跨端同源写链，功能设计遗漏补齐，详见 §4.20）**：手机端设置页在「引擎」分类之后新增「赛马」分类，可配置默认启用选手 C、AI 初审默认模式与 designate 默认采纳策略，以及选手 A/B/C、裁判、执行者、审计（初审模式下追加初审角色）的默认引擎 / 模型 / 思考深度；双端写同一份 `settings.race`，手机端经 `settings.update` 的 `race` 增量 patch（按角色 + 字段）提交，主进程合并为完整配置后落盘并广播，旧桌面未下发该字段时整块只读、目录加载失败显式可重试、冻结引擎只读。
+
 > [← 返回总览](../index.md)
