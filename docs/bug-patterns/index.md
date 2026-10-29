@@ -24,6 +24,7 @@
 | BP-ENG-005 | 版本缓存作废后在途探测迟到写回，升级后仍显示「未安装」 | 2 | engine | 作废代数 + 在途结果不写回（`cliVersionProbe` / `engineConfigs`） | ✅ 单测锚点 | 2026-10-23 |
 | BP-ENG-006 | 撤回后同 id 再引导被 409 当成已投递，steer 静默丢失 | 1 | engine | 记录 `cancelledInboxIds`；409 命中已撤回 id 返回 false 交降级 | ✅ 单测锚点 | 2026-10-23 |
 | BP-ENG-007 | 引擎重试「恢复」被任意同域帧清除，迟到旧帧假报 recovered | 1 | engine | 恢复只认当前链身份帧（`step.started` 的 assistantMessageID / `execution.succeeded`） | ✅ 单测锚点 | 2026-10-26 |
+| BP-ENG-008 | 自动压缩把摘要调用 usage 当上下文水位，占用环显示虚高 | 2 | engine | 水位取 `result.estimatedTokensAfter`，字段缺失保留原值不伪造 | ✅ 单测锚点 | 2026-10-29 |
 | BP-RACE-001 | 双端赛马终局/续跑判据各自手写，同一场次两端结论相反 | 1 | race | 判据收口 `@shared/race` + `raceRoleState` | ✅ 契约 250 | 2026-10-22 |
 | BP-RACE-002 | 墙钟敏感断言在负载下随机假红，CI 红得没有信息量 | 1 | race | 假时钟 `vi.setSystemTime` + 确定性推进 | ✅ 单测锚点 | 2026-10-22 |
 | BP-BROWSER-001 | 工具服务 body 上限按域不同，vision dataUrl 被 64KB 拦截 | 1 | browser | 每域 `maxBodyBytes`（vision 32MB / 其余 64KB） | ✅ 单测锚点 | 2026-10-22 |
@@ -35,6 +36,7 @@
 | BP-PROC-001 | 门禁 selftest 写了但没接进 CI，门禁瞎了没人知道 | 3 | process | run-gates 派生式可达性判据 + 摘除反例 | ✅ 静态守卫 | 2026-10-22 |
 | BP-PROC-002 | 棘轮门禁只比数量，等量替换（修一条新增一条）永远不报警 | 1 | process | 基线保存稳定身份键（非行号），新增身份即红、删除允许收紧，补等量替换反例 | ✅ selftest | 2026-10-26 |
 | BP-PROC-003 | 提交只带消费方不带被依赖新模块，HEAD 快照编译失败 | 1 | process | 提交前对 `git archive HEAD` 快照跑四配置 tsc（工作区绿 ≠ HEAD 绿） | ✅ 手工锚点 | 2026-10-26 |
+| BP-PROC-004 | 提交未跑类型检查，空值解引用进 HEAD（TS18048）致快照编译红 | 1 | process | 提交前必跑 `npm run typecheck`；读可选字段一律可选链 | ✅ 手工锚点 | 2026-10-29 |
 | BP-UI-002 | 文件选择器 accept 用扩展名 token，`.ts`→video/mp2t 触发 Android 相册 | 1 | ui | accept 只列 MIME（共享表 + `text/*` 兜底），禁扩展名 token | ✅ 单测锚点 | 2026-10-22 |
 | BP-UI-003 | 手势结束宽限期误伤点击展开，贴底内容被顶出视口再上浮闪动 | 1 | ui | 手势层区分 tap/drag，点按同步释放触摸态并补齐流式漂移，由容器 RO 同帧钉底 | ✅ 单测锚点 | 2026-10-26 |
 | BP-UI-004 | 目录/清单未就绪时按空集回写配置，已存值被静默抹掉 | 1 | ui | 目录不可用时原样保留已存值，只有就绪才做有效性收敛 | ✅ 单测锚点 | 2026-10-26 |

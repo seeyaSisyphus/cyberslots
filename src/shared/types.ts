@@ -498,9 +498,7 @@ export interface SessionMeta {
    *  回执只活在内存，故该标记必须落盘，否则「fork/切换后首发前重启」时豁免失效。 */
   contextSeedIsHandover?: boolean;
   /**
-   * Sidechat 分支起始时从父会话继承的历史条数。上下文仍完整保留
-   * （native engineSessionId 或 contextSeed），此计数仅供 SideChatPanel
-   * 隐藏这段继承历史——分支面板只显示分支内新产生的问答，不重复渲染主对话。
+   * Sidechat/赛马角色继承的历史条数。过程页只显示此边界后的新消息。
    */
   forkSeedCount?: number;
   /**
@@ -589,6 +587,8 @@ export interface SessionMeta {
    *  由 loadPersistedMetas 打标，prompt() 续跑时清除；
    *  `at` = 打断时刻，UI 用它展示「进行到哪一步」的相对时间。 */
   interrupted?: { at: number };
+  /** 赛马历史交接回执（泳道提示 / roleViews）。 */
+  raceHandoverReceipt?: import('./raceContext').RaceHandoverReceipt;
 }
 
 // ---------------------------------------------------------- message model

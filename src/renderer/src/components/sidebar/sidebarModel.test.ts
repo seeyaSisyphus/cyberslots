@@ -198,8 +198,8 @@ describe('flattenVisibleSidebarIds · 与渲染可见性严格同源（一级折
   );
   const groups = groupSessions(many, [w], many);
 
-  it('组内分页上限（缺省 10）与「展开更多」切片同源：只导航当前可见行', () => {
-    expect(flattenVisibleSidebarIds(groups, { allSessions: many })).toEqual(many.slice(0, 10).map((m) => m.id));
+  it('组内分页上限（缺省 7）与「展开更多」切片同源：只导航当前可见行', () => {
+    expect(flattenVisibleSidebarIds(groups, { allSessions: many })).toEqual(many.slice(0, 7).map((m) => m.id));
   });
 
   it('分页上限放大后（点「展开更多」）多出的行才进入序列', () => {

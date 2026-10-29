@@ -147,6 +147,8 @@ import { listDirs, listRoots, listStart } from './fsBrowse';
 import { DIFF_REMOTE_MAX_CHARS, FS_EDIT_MAX_BYTES, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, remoteFsKey, resolveSessionFs, sessionRootsOf } from './remoteFs';
 import { toPublicSettings, toRemoteCronTask, toRemoteMessageBody, toRemoteMessages, toRemoteRaceDefaults, toRemoteWorkspaceEntry, toSafeMeta, toSessionDigest, toSessionSummary } from './settingsProjection';
 import { toRemoteRaceGroup, buildRaceContextSeed } from './raceProjection';
+import { assertRaceMessageVisible, readRaceMessages } from './raceMessageReads';
+import { parseRaceContextRecipe } from '@shared/raceContext';
 import { generateTitle } from '../titleGen';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import { getProviderQuotas } from '../usage/providerQuota';
@@ -1517,10 +1519,12 @@ export class RpcHandler {
     // 参数**存在即为权威**——传空串 = 用户关掉了携带，绝不回落自动生成；
     // 只有参数缺席（老客户端）才按同口径兜底生成。
     const rawSeed = params.contextSeed;
-    // 非 string（含 null）视同**缺席**走兜底 —— 双端只会发 string 或 undefined。
-    const contextSeed = (
-      typeof rawSeed === 'string' ? rawSeed.trim().slice(0, 50_000) : buildRaceContextSeed(this.deps.sessions.getMessages(meta.id))
-    ) || undefined;
+    const contextRecipe = parseRaceContextRecipe(params.contextRecipe);
+    if (params.contextRecipe !== undefined && !contextRecipe) throw new RemoteError(-32602, 'invalid_params: contextRecipe');
+    // 结构化配方存在即权威：conversation/none 的空选择不再走旧 user-only 兜底。
+    const contextSeed = contextRecipe
+      ? (contextRecipe.mode === 'none' ? undefined : (typeof rawSeed === 'string' ? rawSeed.trim().slice(0, 50_000) : undefined))
+      : (typeof rawSeed === 'string' ? rawSeed.trim().slice(0, 50_000) : buildRaceContextSeed(this.deps.sessions.getMessages(meta.id))) || undefined;
 
     const group = race.create({
       prompt,
@@ -1528,6 +1532,7 @@ export class RpcHandler {
       roles: cfg,
       parentSessionId: meta.id,
       contextSeed: contextSeed || undefined,
+      contextRecipe,
       preJudgeMode,
       designateStrategy,
       designateComment,
@@ -1569,26 +1574,7 @@ export class RpcHandler {
     }
     const sessionId = group.sessions[role as RaceRole];
     if (!sessionId) return { total: 0, items: [] };
-    let offset = 0;
-    if (params.offset !== undefined) {
-      if (typeof params.offset !== 'number' || !Number.isInteger(params.offset) || params.offset < 0) {
-        throw new RemoteError(-32602, 'invalid_params: offset');
-      }
-      offset = params.offset;
-    }
-    let limit = 120;
-    if (params.limit !== undefined) {
-      if (typeof params.limit !== 'number' || !Number.isInteger(params.limit) || params.limit < 1 || params.limit > 500) {
-        throw new RemoteError(-32602, 'invalid_params: limit');
-      }
-      limit = params.limit;
-    }
-    const all = this.deps.sessions.getMessages(sessionId);
-    // tail=true：取末尾 limit 条（手机 lane 直播只关心最新尾巴；长回合从头分页永远拉不到新内容）。
-    if (params.tail === true) {
-      return { total: all.length, items: toRemoteMessages(all.slice(-limit), this.msgLang()) };
-    }
-    return { total: all.length, items: toRemoteMessages(all.slice(offset, offset + limit), this.msgLang()) };
+    return readRaceMessages(this.deps.sessions, sessionId, params, this.msgLang(), toRemoteMessages);
   }
 
   /** A role-bound live intervention; race sessions are intentionally hidden from session.* RPCs. */
@@ -1954,17 +1940,19 @@ export class RpcHandler {
    *  `*Deferred` 标记，泳道里不提供取回通道就等于把大正文变成不可达。
    *  信任边界与 `race.messages` 完全一致：`requireRace` + 该角色会话 id。 */
   private raceMessageBody(params: Record<string, unknown>): RemoteMessageBody {
-    return this.messageBodyOf(this.raceRoleSessionId(params), params.messageId);
+    const sessionId = this.raceRoleSessionId(params);
+    const messageId = str(params.messageId, 'messageId', 64);
+    assertRaceMessageVisible(this.deps.sessions, sessionId, messageId);
+    return this.messageBodyOf(sessionId, messageId);
   }
 
   /** race.workflowTranscript：赛马泳道内 Workflow 子代理转录的同款按需拉取
    *  （守卫口径同 `race.messageBody` —— 角色会话被 session 面 4004 拒，泳道必须走 race 面）。 */
   private async raceWorkflowTranscript(params: Record<string, unknown>): Promise<WorkflowAgentTranscript> {
-    return this.deps.sessions.workflowAgentTranscript(
-      this.raceRoleSessionId(params),
-      str(params.messageId, 'messageId', 64),
-      str(params.agentId, 'agentId', 64),
-    );
+    const sessionId = this.raceRoleSessionId(params);
+    const messageId = str(params.messageId, 'messageId', 64);
+    assertRaceMessageVisible(this.deps.sessions, sessionId, messageId);
+    return this.deps.sessions.workflowAgentTranscript(sessionId, messageId, str(params.agentId, 'agentId', 64));
   }
 
   /** race 面「角色 → 会话 id」解析（race.messageBody / race.workflowTranscript 共用同一信任边界）。 */

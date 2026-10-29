@@ -14,6 +14,7 @@
  * （避免 Sidebar ↔ 子模块循环依赖）。
  */
 
+import { GROUP_VISIBLE_DEFAULT } from '@shared/groupExpand';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { isRaceActive, raceAwaitingDecision, type RaceGroup } from '@shared/race';
 import { baseName } from '@shared/format';
@@ -261,8 +262,8 @@ export function arrange(sessions: SessionMeta[], allSessions: SessionMeta[]): Ar
   return out;
 }
 
-/** 分组内默认可见的会话上限（「展开更多」分页）：渲染与导航序列共用同一常量。 */
-export const GROUP_VISIBLE_LIMIT = 10;
+/** 分组内默认可见的会话上限（共享阶梯单一真源 `@shared/groupExpand`）：渲染与导航序列共用。 */
+export const GROUP_VISIBLE_LIMIT = GROUP_VISIBLE_DEFAULT;
 
 /** 二级组「展开更多」分页上限的键（工作区按 id、项目按归一化路径键）。 */
 export function groupLimitKey(kind: 'ws' | 'proj', key: string): string {

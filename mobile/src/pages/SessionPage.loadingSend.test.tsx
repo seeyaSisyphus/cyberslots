@@ -115,7 +115,9 @@ describe('SessionPage 对话加载完成之前禁止发送', () => {
     const sendBtn = host.querySelector('button[aria-label="发送"]') as HTMLButtonElement | null;
     expect(sendBtn).not.toBeNull();
     expect(sendBtn?.disabled).toBe(true);
-    expect(sendBtn?.getAttribute('style')).toContain('opacity: 0.3');
+    // 禁用态与桌面端同构：不写内联 opacity，统一走 `disabled:opacity-30` 类（发送钮
+    // 底色恒为 bg-accent，禁用时整钮半透发灰金）。
+    expect(sendBtn?.className).toContain('disabled:opacity-30');
 
     // 3. 模拟点击被禁用的发送按钮，验证绝对不会发起 session.send
     await act(async () => {
@@ -140,7 +142,9 @@ describe('SessionPage 对话加载完成之前禁止发送', () => {
     const enabledSendBtn = host.querySelector('button[aria-label="发送"]') as HTMLButtonElement | null;
     expect(enabledSendBtn).not.toBeNull();
     expect(enabledSendBtn?.disabled).toBe(false);
-    expect(enabledSendBtn?.getAttribute('style')).toContain('opacity: 1');
+    // 启用态无内联 opacity（禁用半透由 `disabled:opacity-30` 类承载，见上），底色恒为品牌金。
+    expect(enabledSendBtn?.className).toContain('bg-accent');
+    expect(enabledSendBtn?.className).toContain('disabled:pointer-events-none');
 
     // 7. 此时点击发送按钮，能够正常发起 session.send 发送
     await act(async () => {

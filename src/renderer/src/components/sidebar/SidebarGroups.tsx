@@ -24,6 +24,7 @@ import { useRaceStore } from '../../store/raceStore';
 import { useSidebarLayoutStore } from '../../store/sidebarLayoutStore';
 import { rlog } from '../../log/logger';
 import { useT } from '../../i18n';
+import { GROUP_VISIBLE_DEFAULT, GROUP_VISIBLE_STEPS, groupShowMoreCopyKind, groupStepIncrement, nextGroupVisibleLimit } from '@shared/groupExpand';
 import { pathKey } from '../../workspaceContext';
 import { useBackgroundRunningIds } from '../../hooks/useBackgroundRunningIds';
 import { CollapsibleGroup } from '../CollapsibleGroup';
@@ -352,16 +353,22 @@ function ShowMoreToggle({
   onLess: () => void;
 }): JSX.Element | null {
   const t = useT();
-  if (total <= GROUP_VISIBLE_LIMIT) return null;
+  if (total <= GROUP_VISIBLE_DEFAULT) return null;
   const hiddenCount = total - visibleCount;
   if (hiddenCount > 0) {
+    // 阶梯口径与手机端同构（共享 `@shared/groupExpand`）：中间档报本次增量，
+    const kind = groupShowMoreCopyKind(total, visibleCount);
+    const curStep = (GROUP_VISIBLE_STEPS as readonly number[]).indexOf(visibleCount);
+    const plannedInc = curStep >= 0 ? groupStepIncrement(curStep) : Math.max(1, Math.min(nextGroupVisibleLimit(visibleCount), total) - visibleCount);
     return (
       <button
         onClick={onMore}
         className="flex w-full items-center rounded-md py-0.5 pr-2 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
         style={{ paddingLeft: 32 }}
       >
-        {t('sidebarShowMore', { n: hiddenCount })}
+        {kind === 'all' || !plannedInc
+          ? t('sidebarShowMoreRest', { n: hiddenCount })
+          : t('sidebarShowMoreSteps', { n: plannedInc, m: hiddenCount })}
       </button>
     );
   }
@@ -522,8 +529,8 @@ export function WorkspaceGroup({
               <ShowMoreToggle
                 total={rows.length}
                 visibleCount={visibleRows.length}
-                onMore={() => setGroupVisibleLimit(limitKey, visibleCount + GROUP_VISIBLE_LIMIT)}
-                onLess={() => setGroupVisibleLimit(limitKey, GROUP_VISIBLE_LIMIT)}
+                onMore={() => setGroupVisibleLimit(limitKey, nextGroupVisibleLimit(visibleCount))}
+                onLess={() => setGroupVisibleLimit(limitKey, GROUP_VISIBLE_DEFAULT)}
               />
             </>
           );
@@ -696,8 +703,8 @@ export function ProjectGroup({
               <ShowMoreToggle
                 total={rows.length}
                 visibleCount={visibleRows.length}
-                onMore={() => setGroupVisibleLimit(limitKey, visibleCount + GROUP_VISIBLE_LIMIT)}
-                onLess={() => setGroupVisibleLimit(limitKey, GROUP_VISIBLE_LIMIT)}
+                onMore={() => setGroupVisibleLimit(limitKey, nextGroupVisibleLimit(visibleCount))}
+                onLess={() => setGroupVisibleLimit(limitKey, GROUP_VISIBLE_DEFAULT)}
               />
             </>
           );

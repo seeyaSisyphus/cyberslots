@@ -290,7 +290,9 @@ describe('SessionPage 隔离 worktree 合流入口', () => {
       root.render(<SessionPage sessionId="sess-wt-top" />);
     });
 
-    const railsContainer = host.querySelector('.rounded-t-xl');
+    // rails 容器：行条改为独立悬浮胶囊后不再削输入框圆角（无 rounded-t-xl），
+    // 统一以进出场动画类作稳定锚点（契约：TopRails 独立悬浮）。
+    const railsContainer = host.querySelector('.rail-in, .rail-out');
     expect(railsContainer).not.toBeNull();
     const children = railsContainer!.children;
     expect(children.length).toBeGreaterThanOrEqual(2);

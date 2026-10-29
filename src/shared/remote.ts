@@ -1268,6 +1268,8 @@ export interface RemoteRaceRoleView {
   /** 历史回合累计 token（kimi 无真实 token 时缺省）。 */
   inputTokens?: number;
   outputTokens?: number;
+  /** 完整对话脉络的实际交接回执；user-only / builder / auditor 缺省。 */
+  contextHandover?: import('./raceContext').RaceHandoverReceipt;
 }
 
 /** 手机可渲染的赛马组投影（race.list 响应）。普通 session.list 仍排除角色会话。 */

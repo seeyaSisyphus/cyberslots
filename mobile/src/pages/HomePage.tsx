@@ -9,14 +9,14 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { ArrowUpRight, ChevronDown, CircleHelp, GitBranch, MessageSquare, Pencil, Pin, RefreshCw, Settings2, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
-import type { EngineInfo, RemoteEngineSettingsCatalog, RemoteProjectEntry, RemoteRaceGroup, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreeInspectResult, WorktreePendingSummary } from '../rpc/protocol';
+import type { EngineInfo, PendingApproval, RemoteEngineSettingsCatalog, RemoteProjectEntry, RemoteRaceGroup, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreeInspectResult, WorktreePendingSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, refreshAllOnNavigate } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { useBackgroundRunningIds } from '../hooks/useBackgroundRunningIds';
 import { SessionCard } from '../components/SessionCard';
-import { SessionListRows, sliceSessionTreeRows, DEFAULT_TREE_LIMIT, SECOND_TREE_LIMIT } from '../components/SessionListRows';
-export { sliceSessionTreeRows, DEFAULT_TREE_LIMIT, SECOND_TREE_LIMIT };
+import { SessionListRows, sliceSessionTreeRows, DEFAULT_TREE_LIMIT, TREE_ALL_STEP, TREE_STEP_LIMITS } from '../components/SessionListRows';
+export { sliceSessionTreeRows, DEFAULT_TREE_LIMIT, TREE_ALL_STEP, TREE_STEP_LIMITS };
 import { PositionGroupHeader, StarGlyph, type GroupNewChatTarget } from '../components/PositionGroupHeader';
 import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, BranchRailWrapper, computeMobileRailProps, sortSessions, type SessionSortKey } from '../components/sessionTree';
 import { baseName, timeAgo } from '@shared/format';
@@ -106,6 +106,11 @@ function stageLabelForRace(
 }
 
 const COLLAPSED_STORAGE_KEY = 'cs.mobile.home.collapsedProjects';
+/** 大组阶梯展开阶段（组 key → step）。PWA 生命周期内持久化：
+ *  进会话/设置再返回首页时，已展开的档位不得回退成默认 7 条。 */
+const GROUP_STEPS_STORAGE_KEY = 'cs.mobile.home.groupSteps';
+/** 阶段表上限 200 组：历史组 key 不无限堆积（超限丢最早写入项）。 */
+const GROUP_STEPS_MAX_KEYS = 200;
 
 const PINNED_GROUP_KEY = '__pinned__';
 function readStoredCollapsed(): Record<string, boolean> {
@@ -122,6 +127,35 @@ function readStoredCollapsed(): Record<string, boolean> {
 function writeStoredCollapsed(value: Record<string, boolean>): void {
   try {
     localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(value));
+  } catch {
+    /* 隐私模式等不可写场景静默忽略 */
+  }
+}
+
+/** 读展开阶段：逐项钳到 `[0, TREE_ALL_STEP]`（旧版本阶段表或脏数据不得越界）。 */
+function readStoredGroupSteps(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(GROUP_STEPS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        out[k] = Math.max(0, Math.min(TREE_ALL_STEP, Math.floor(v)));
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredGroupSteps(value: Record<string, number>): void {
+  try {
+    const entries = Object.entries(value);
+    const capped = entries.length > GROUP_STEPS_MAX_KEYS ? Object.fromEntries(entries.slice(-GROUP_STEPS_MAX_KEYS)) : value;
+    localStorage.setItem(GROUP_STEPS_STORAGE_KEY, JSON.stringify(capped));
   } catch {
     /* 隐私模式等不可写场景静默忽略 */
   }
@@ -237,8 +271,9 @@ export default function HomePage(): JSX.Element {
   const restoredRef = useRef(false);
   const [hasScrolledTop, setHasScrolledTop] = useState(() => homeSavedScroll > 2);
   const [atListBottom, setAtListBottom] = useState(false);
-  // 大组展开两步阶梯限流状态（按组 key 记录阶段：0=默认前10棵树, 1=展开至25棵树, 2=全部展开）
-  const [groupSteps, setGroupSteps] = useState<Record<string, number>>({});
+  // 大组展开阶梯（按组 key 记录阶段：0=默认 7 棵 → 1=17 棵 → 2=32 棵 → 3=全展）。
+  // 初值取持久化快照：进会话/设置再返回（HomePage 重挂）时阶段必须原样恢复。
+  const [groupSteps, setGroupSteps] = useState<Record<string, number>>(readStoredGroupSteps);
   const sessions = useRemoteStore((s) => s.sessions);
   const archivedSessions = useRemoteStore((s) => s.archivedSessions);
   // 树形编排的「全量宇宙」= 展示集 ∪ 归档集：归档会话不展示，但必须参与 parentId
@@ -391,6 +426,27 @@ export default function HomePage(): JSX.Element {
   };
   const [nonGitConfirm, setNonGitConfirm] = useState<{ cwd?: string; workspaceId?: string; label: string } | null>(null);
   const showToast = useRemoteStore((s) => s.showToast);
+  /** 待审批入口的唯一出口（横幅标题与每行都走它）：**先与宿主对账** approval.list，
+   *  再按最新快照导航。反例（真机）：断线期丢了一条 resolved 推送，首页横幅挂着两张
+   *  早已超时的浏览器审批 —— 点进去两端都没有卡，点横幅也没反应。对账后已失效的卡
+   *  直接消失并如实提示；对账失败（离线/限流）才退回本地缓存导航，避免"点了没反应"。 */
+  const openApprovalTarget = useCallback(
+    async (target?: PendingApproval): Promise<void> => {
+      haptics.impact('light');
+      const list = await useRemoteStore.getState().reconcileApprovals();
+      if (list === null) {
+        if (target) location.hash = `#session/${target.sessionId}`;
+        return;
+      }
+      const fresh = target ? list.find((a) => a.requestId === target.requestId) : list[0];
+      if (!fresh) {
+        showToast(t('approvalGone'));
+        return;
+      }
+      location.hash = `#session/${fresh.sessionId}`;
+    },
+    [showToast, t],
+  );
   // 会话全局搜索抽屉开关
   const [searchOpen, setSearchOpen] = useState(false);
   // 首页会话整理：按项目分组 + 排序（默认与桌面侧栏一致：项目分组、最近更新）
@@ -870,6 +926,10 @@ export default function HomePage(): JSX.Element {
         : [],
     [regularSessions, workspaces, groupByProject, sortKey, isZh, hideEmptyGroups, treeUniverse],
   );
+  // 展开阶段落盘（PWA 生命周期记忆）：进会话再返回时组内已展开到哪一档原样恢复。
+  useEffect(() => {
+    writeStoredGroupSteps(groupSteps);
+  }, [groupSteps]);
   // 工作区设置窗的数据源：该工作区下的**全部**会话（含置顶）——不能只看渲染出的
   // 组（`groups` 由非置顶会话构成，置顶成员会被漏掉）。
   const wsSessions = useMemo(() => {
@@ -1275,7 +1335,11 @@ export default function HomePage(): JSX.Element {
                     border: '1px solid color-mix(in srgb, var(--accent) 32%, transparent)',
                   }}
                 >
-                  <div className="flex items-center justify-between gap-2 px-1">
+                  <button
+                    type="button"
+                    onClick={() => void openApprovalTarget()}
+                    className="flex w-full items-center justify-between gap-2 px-1 text-left transition active:scale-[0.99]"
+                  >
                     <span className="flex items-center gap-1.5 text-[12.5px] font-semibold text-accent">
                       <CircleHelp size={15} className="shrink-0 animate-pulse text-warn" />
                       <span>
@@ -1287,7 +1351,7 @@ export default function HomePage(): JSX.Element {
                     <span className="text-[11px] text-ink-faint">
                       {isZh ? '点击处理' : 'Tap to review'}
                     </span>
-                  </div>
+                  </button>
                   <div className="mt-2 space-y-1">
                     {approvals.slice(0, 3).map((a) => {
                       const sess = sessions.find((s) => s.id === a.sessionId);
@@ -1295,10 +1359,7 @@ export default function HomePage(): JSX.Element {
                         <button
                           key={`${a.sessionId}/${a.requestId}`}
                           type="button"
-                          onClick={() => {
-                            haptics.impact('light');
-                            location.hash = `#session/${a.sessionId}`;
-                          }}
+                          onClick={() => void openApprovalTarget(a)}
                           className="flex w-full items-center justify-between rounded-xl px-2.5 py-1.5 text-left text-[12px] transition active:scale-[0.98] active:bg-bg-hover"
                           style={{
                             background: 'color-mix(in srgb, var(--bg-panel) 75%, transparent)',
@@ -1409,7 +1470,7 @@ export default function HomePage(): JSX.Element {
                         onExpandStep={() => {
                           setGroupSteps((prev) => ({
                             ...prev,
-                            [g.key]: Math.min(2, (prev[g.key] ?? 0) + 1),
+                            [g.key]: Math.min(TREE_ALL_STEP, (prev[g.key] ?? 0) + 1),
                           }));
                         }}
                         onCollapseReset={() => {

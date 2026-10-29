@@ -23,8 +23,23 @@ import { Ic } from './TurnParts';
 import { useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 
-export const DEFAULT_TREE_LIMIT = 10;
-export const SECOND_TREE_LIMIT = 25;
+import {
+  GROUP_VISIBLE_ALL_STEP,
+  GROUP_VISIBLE_DEFAULT,
+  GROUP_VISIBLE_STEPS,
+  groupStepIncrement,
+  groupVisibleLimitForStep,
+} from '@shared/groupExpand';
+
+/** 大组默认展示的会话树棵数（共享阶梯单一真源：默认 7 棵）。 */
+export const DEFAULT_TREE_LIMIT = GROUP_VISIBLE_DEFAULT;
+/** 阶梯累计棵数 7 → 17 → 32（步进 +10、+15），超出即全量。 */
+export const TREE_STEP_LIMITS = GROUP_VISIBLE_STEPS;
+/** 全展阶段（= 累计表长度）：该阶段不限流，尾部按钮翻为「收起至前 7 条」。 */
+export const TREE_ALL_STEP = GROUP_VISIBLE_ALL_STEP;
+
+/** 展开阶段 → 本次允许展示的树棵数；超出累计表即全量（`Infinity`）。 */
+export const treeLimitForStep = groupVisibleLimitForStep;
 /**
  * 大组展开时的会话树限流切片：
  * 默认展示前 limit 棵树；但「运行中的对话应该不受默认展示的对话数量限制」——
@@ -34,7 +49,6 @@ export function sliceSessionTreeRows(
   rows: Array<ArrangedSessionRow & { childrenCollapsed: boolean }>,
   limit: number,
   isSessionActive: (s: SessionSummary) => boolean,
-  expandedAll = false,
 ): {
   displayedRows: Array<ArrangedSessionRow & { childrenCollapsed: boolean }>;
   hiddenCount: number;
@@ -53,7 +67,7 @@ export function sliceSessionTreeRows(
   }
   if (currentTree.length > 0) trees.push(currentTree);
 
-  if (trees.length <= limit || expandedAll) {
+  if (trees.length <= limit) {
     return { displayedRows: rows, hiddenCount: 0 };
   }
 
@@ -103,10 +117,16 @@ export function SessionListRows({
     [arranged, collapsedBranches],
   );
 
-  const effectiveLimit = step === undefined ? Infinity : step === 0 ? DEFAULT_TREE_LIMIT : step === 1 ? SECOND_TREE_LIMIT : Infinity;
-  const { displayedRows, hiddenCount } = useMemo(() => {
-    if (step === undefined || !isSessionActive) return { displayedRows: visibleRows, hiddenCount: 0 };
-    return sliceSessionTreeRows(visibleRows, effectiveLimit, isSessionActive, step >= 2);
+  const effectiveLimit = treeLimitForStep(step);
+  const { displayedRows, hiddenCount, nextHiddenCount } = useMemo(() => {
+    if (step === undefined || !isSessionActive) return { displayedRows: visibleRows, hiddenCount: 0, nextHiddenCount: 0 };
+    const current = sliceSessionTreeRows(visibleRows, effectiveLimit, isSessionActive);
+    // 下一档仍隐藏多少条 = 本次「增量」口径；0 表示这一跳就是「展开剩余全部」。
+    const next =
+      current.hiddenCount > 0
+        ? sliceSessionTreeRows(visibleRows, treeLimitForStep((step ?? 0) + 1), isSessionActive)
+        : { hiddenCount: 0 };
+    return { ...current, nextHiddenCount: next.hiddenCount };
   }, [visibleRows, effectiveLimit, isSessionActive, step]);
 
   const railProps = useMemo(() => computeMobileRailProps(displayedRows), [displayedRows]);
@@ -154,11 +174,11 @@ export function SessionListRows({
             style={{ background: 'color-mix(in srgb, var(--bg-panel) 60%, transparent)' }}
           >
             <span>
-              {step === 0 && hiddenCount > (SECOND_TREE_LIMIT - DEFAULT_TREE_LIMIT)
-                ? (isZh ? `展开更多对话（剩余 ${hiddenCount} 条）` : `Show more (${hiddenCount} left)`)
-                : step === 1
-                  ? (isZh ? `展开全部剩余 ${hiddenCount} 条对话` : `Show all remaining ${hiddenCount}`)
-                  : (isZh ? `展开其余 ${hiddenCount} 条对话` : `Show remaining ${hiddenCount}`)}
+              {nextHiddenCount === 0 || !groupStepIncrement(step ?? 0)
+                ? (isZh ? `展开剩余 ${hiddenCount} 条` : `Show remaining ${hiddenCount}`)
+                : isZh
+                  ? `展开 ${groupStepIncrement(step ?? 0)} 条（剩余 ${hiddenCount} 条）`
+                  : `Show ${groupStepIncrement(step ?? 0)} more (${hiddenCount} left)`}
             </span>
             <Ic name="chevD" size={11} className="opacity-75" />
           </button>

@@ -1357,10 +1357,8 @@ export class PiAdapter implements EngineAdapter {
                 // 不是 summarization 调用的 `usage.totalTokens`（后者是生成摘要消耗的 token，
                 // 不等于压缩后的上下文占用；M7 Finding 1 / M11 defect 实证）。
                 // estimatedTokensAfter 未就绪时保留原水位不伪造。
-                const estimated = typeof result.estimatedTokensAfter === 'number' && Number.isFinite(result.estimatedTokensAfter)
-                  ? result.estimatedTokensAfter
-                  : undefined;
-                if (typeof estimated === 'number' && estimated >= 0) {
+                const estimated = result?.estimatedTokensAfter;
+                if (typeof estimated === 'number' && Number.isFinite(estimated) && estimated >= 0) {
                   this.contextUsed = estimated;
                 }
               }
@@ -1624,11 +1622,15 @@ export class PiAdapter implements EngineAdapter {
     const name = typeof frame.toolName === 'string' ? frame.toolName : '';
     if (!id || !name) return;
     const args = isRecord(frame.args) ? frame.args : {};
-    this.emitToolStart(id, name, args);
+    // 读取 parentToolCallId（codemode/deferred 嵌套调用）——官方 TUI 跳过嵌套事件
+    const parentId = typeof frame.parentToolCallId === 'string' && frame.parentToolCallId.length > 0 
+      ? frame.parentToolCallId 
+      : undefined;
+    this.emitToolStart(id, name, args, parentId);
     this.turnWatchdog.holdTool(id);
   }
 
-  private emitToolStart(id: string, name: string, args: Record<string, unknown>): void {
+  private emitToolStart(id: string, name: string, args: Record<string, unknown>, parentToolCallId?: string): void {
     this.toolArgs.set(id, args);
     const kind = piToolKind(name);
     const card = buildToolCard(
@@ -1641,6 +1643,7 @@ export class PiAdapter implements EngineAdapter {
         status: 'in_progress',
         locations: piToolLocations(args),
         content: this.toolStartContent(kind, args),
+        ...(parentToolCallId ? { parentToolCallId } : {}),
       },
       { cwd: this.opts.cwd, settled: this.settledTools },
     );

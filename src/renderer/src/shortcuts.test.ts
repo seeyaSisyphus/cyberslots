@@ -274,7 +274,7 @@ describe('快捷键 Alt 导航 · 折叠/分页/分支折叠的会话不可达�
         collapsedProjects: {},
       });
       useSidebarLayoutStore.setState({ pinnedCollapsed: false, chatsCollapsed: false, collapsedBranches: new Set(), groupVisibleLimits: {} });
-      expect(orderedSessionIds()).toEqual(many.slice(0, 10).map((m) => m.id));
+      expect(orderedSessionIds()).toEqual(many.slice(0, 7).map((m) => m.id));
 
       useSidebarLayoutStore.setState({ groupVisibleLimits: { 'ws:ws-many': 12 } });
       expect(orderedSessionIds()).toEqual(many.map((m) => m.id));

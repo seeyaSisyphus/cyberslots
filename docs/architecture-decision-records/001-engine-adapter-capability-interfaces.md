@@ -13,52 +13,21 @@ Current `EngineAdapter` interface contains 30+ methods, leading to:
 
 ## Decision
 
-**Adopt capability-interface composition pattern**
+**现状与方向**
 
-### Design Principles
+`EngineAdapter` 当前是约 39 个成员的单体接口（8 必填 / 31 可选）。ADR 提出 capability-interface composition，但代码尚未完全落地。
 
-```typescript
-// ❌ Current approach: monolithic interface
-interface EngineAdapter {
-  start(): Promise<any>;
-  prompt(...): void;
-  setGoal(...): void;        // not supported by some engines
-  steer(...): boolean;       // not supported by some engines
-  fork(): Promise<any>;      // not supported by some engines
-  // ... 30+ methods
-}
+**阶段性策略**
 
-// ✅ New approach: composed capability interfaces
-interface EngineCore {
-  start(): Promise<{ engineSessionId: string }>;
-  prompt(text: string): Promise<void>;
-  cancel(): Promise<void>;
-  dispose(): Promise<void>;
-}
+1. **存量接口维持单体**：不一次性重写现有适配器的接口形态，避免大规模重构风险。
+2. **新增能力优先走 facet**：未来新增能力时，按独立 interface 组织（如 `Steerable`、`Forkable`），不再向 `EngineAdapter` 主接口平铺。
+3. **渐进迁移**：当某引擎需要新增能力且改动量可控时，可逐步将该引擎的实现调整为 facet 组合形态。
 
-interface GoalControl extends EngineCore {
-  setGoal(objective: string): Promise<void>;
-  controlGoal(action: GoalControlAction): Promise<void>;
-}
+**不变量**
 
-interface Steerable extends EngineCore {
-  steer(text: string, ...): Promise<boolean>;
-  cancelSteer?(messageId: string): Promise<SteerCancelResult>;
-}
-
-interface Forkable extends EngineCore {
-  fork?(): Promise<{ engineSessionId: string } | null>;
-}
-
-// Adapter implementation
-class CodexAdapter implements GoalControl, Steerable, Forkable {
-  // only implements supported capabilities
-}
-
-class KimiAdapter implements EngineCore, GoalControl {
-  // no fork capability
-}
-```
+- `ENGINE_CAPABILITIES` 三态表继续作为静态上限约束。
+- parity matrix 和 conformance 测试保持独立维护，不得由 registry 自动生成期望。
+- 新增能力必须同时进 `CAPABILITY_FACE_META`、`ENGINE_CAPABILITIES`、parity matrix 与 emit-parity（如适用）。
 
 ## Migration Strategy
 
