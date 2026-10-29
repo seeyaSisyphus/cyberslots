@@ -103,6 +103,10 @@ export interface EngineSwitchDetailParams {
   truncated?: boolean;
   /** 原生交接的补充细节（如格式精简情况）。 */
   nativeDetail?: string;
+  /** 仅 `pending-inject` 有意义：协议级注入**已结算**（真账回填）。false/缺省 =
+   *  仍在等待目标引擎会话建立后注入 —— 同一件事的两种时态，文字必须不同
+   *  （「待注入」与「已完成 N 轮」并存会让 ⓘ 弹层自相矛盾）。 */
+  completed?: boolean;
 }
 
 /** 格式化交接详细说明正文（供 ⓘ 弹层展示）。 */
@@ -118,6 +122,7 @@ export function formatEngineSwitchDetail(params: EngineSwitchDetailParams): stri
     keptSubagents = 0,
     truncated = false,
     nativeDetail,
+    completed = false,
   } = params;
 
   if (lang === 'en') {
@@ -143,7 +148,11 @@ export function formatEngineSwitchDetail(params: EngineSwitchDetailParams): stri
     }
 
     if (mode === 'pending-inject') {
-      return `Mode: Native injection.\n• Native injection will run once the target engine session exists.\n• History will resume upon verification, or safely fall back to a text seed.`;
+      if (!completed) {
+        return `Mode: Native injection.\n• Native injection will run once the target engine session exists.\n• History will resume upon verification, or safely fall back to a text seed.`;
+      }
+      const detail = nativeDetail ? ` (${nativeDetail})` : '';
+      return `Mode: Native injection.\n• Injection completed: carried ${turns} turns${detail}, resumed natively by the target engine.\n• The original conversation is kept intact and you can switch back anytime.`;
     }
 
     // full handover
@@ -176,7 +185,11 @@ export function formatEngineSwitchDetail(params: EngineSwitchDetailParams): stri
   }
 
   if (mode === 'pending-inject') {
-    return `本次为「原生待注入」交接：\n• 待目标引擎会话建立后执行原生注入接续。\n• 注入成功将直接接续历史；若未通过将安全回落为文本种子。`;
+    if (!completed) {
+      return `本次为「原生待注入」交接：\n• 待目标引擎会话建立后执行原生注入接续。\n• 注入成功将直接接续历史；若未通过将安全回落为文本种子。`;
+    }
+    const detail = nativeDetail ? `（${nativeDetail}）` : '';
+    return `本次为「原生注入」交接：\n• 已完成原生注入：成功交接 ${turns} 轮${detail}，历史由目标引擎原生接续。\n• 原会话完整保留，可随时回切。`;
   }
 
   // full handover

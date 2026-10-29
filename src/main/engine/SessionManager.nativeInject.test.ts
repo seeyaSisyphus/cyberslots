@@ -65,7 +65,8 @@ vi.mock('./codec', async (importOriginal) => {
   };
 });
 
-import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { EngineEventEnvelope, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import type { RaceContextSnapshot } from '@shared/raceContext';
 import { worktreeService } from '../worktree/WorktreeService';
 import { NativeInjectFailure } from './codec';
 import { estimateSeedTokens } from './historySeed';
@@ -182,21 +183,27 @@ function history(n: number, longToolOut = 0): UnifiedMessage[] {
   return out;
 }
 
-/** 新建会话（fork 产物）的消息流：供分割线/公告断言。 */
-const systemTexts = (sm: SessionManager, id: string): string[] =>
-  (sm as unknown as { messageStore: { get: (s: string) => UnifiedMessage[] } }).messageStore
+/** 新建会话（fork 产物）的系统消息（分割线/公告）。messageStore 是
+ *  SessionManager 的内部实现，测试经这一个具名探针读它（不在各处内联断言）。 */
+const systemMsgs = (sm: SessionManager, id: string): Extract<UnifiedMessage, { kind: 'system' }>[] => {
+  const store = sm as unknown as { messageStore: { get: (s: string) => UnifiedMessage[] } };
+  return store.messageStore
     .get(id)
-    .filter((m) => m.kind === 'system')
-    .map((m) => (m as Extract<UnifiedMessage, { kind: 'system' }>).text);
+    .filter((m): m is Extract<UnifiedMessage, { kind: 'system' }> => m.kind === 'system');
+};
+
+const systemTexts = (sm: SessionManager, id: string): string[] => systemMsgs(sm, id).map((m) => m.text);
+
+/** 测试探针：立即冲刷 16ms 合批窗口（断言信封内容用，不等墙钟）。 */
+const flushBatch = (sm: SessionManager): void => {
+  const priv = sm as unknown as { flushBatchNow: () => void };
+  priv.flushBatchNow();
+};
 
 /** 系统消息的**明细字段**（`detail`）。2026-09-28 契约迁移：分割线的统计明细
  *  （轮数 / 工具调用 / 图片 / 未内联数）从 `text` 迁到 `detail`，双端渲染成 ⓘ
  *  弹层 —— 窄屏不再被长统计文本撑破。断言明细必须读这里。 */
-const systemDetails = (sm: SessionManager, id: string): string[] =>
-  (sm as unknown as { messageStore: { get: (s: string) => UnifiedMessage[] } }).messageStore
-    .get(id)
-    .filter((m) => m.kind === 'system')
-    .map((m) => (m as Extract<UnifiedMessage, { kind: 'system' }>).detail ?? '');
+const systemDetails = (sm: SessionManager, id: string): string[] => systemMsgs(sm, id).map((m) => m.detail ?? '');
 
 /** 假 omp agentdir 下所有会话文件（相对路径）。 */
 function sessionFiles(root: string): string[] {
@@ -296,6 +303,27 @@ describe('原生交接（omp 目标 + 全量档）：产物落临时 agentdir', 
     expect(sm.handoverReceipt(created.id)!.nativeStats).toMatchObject({ toolCalls: 1, images: 0 });
   });
 
+  it('★ 真实 prepareRaceContextHandover 把最终 cwd/model 传进原生产物', async () => {
+    const sm = makeSM();
+    const messages = history(2);
+    const snapshot: RaceContextSnapshot = { version: 1, raceId: 'race-prepare', mode: 'conversation', messages, seedCount: messages.length, turns: 2, createdAt: 1 };
+    const plan = await sm.prepareRaceContextHandover(snapshot, 'omp', 'target-model', 'D:/repo');
+    expect(plan.handover.channel).toBe('native-file');
+    expect(plan.messages).toBe(snapshot.messages);
+    expect(plan.receipt.turns).toBe(2);
+    expect(plan.seedTokens).toBeGreaterThan(0);
+    const files = sessionFiles(fakeAgentDir);
+    expect(files).toHaveLength(1);
+    const artifact = readFileSync(files[0]!, 'utf8');
+    const header = artifact.split('\n').filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>)[0]!;
+    expect(header).toMatchObject({ type: 'session', cwd: 'D:/repo' });
+    expect(artifact).toContain('target-model');
+    expect(artifact).toContain('提问 1');
+    expect(artifact).toContain('回答 2 的内容');
+    expect(artifact).toContain('toolCall');
+    expect(artifact).toContain('toolResult');
+  });
+
   it('★ images:true 的引擎（omp）在分割线上同时披露「N 张图片」与「M 张未内联」', async () => {
     // 附件是个**不存在的路径**（D:/repo/shot.png）：读盘失败 ⇒ 走「该内联却没内联」一档
     // —— 图片退化为路径文本进历史（信息不丢），但分割线必须如实报出这一张没进来。
@@ -392,10 +420,11 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
     expect(created.title).toBe('s1'); // 视觉连续性不受影响
   });
 
-  it('★ 引擎会话建好后注入：清标记 + 写回执（native:true + 统计）+ 真实轮数公告；engineSessionId 由 adapter 给', async () => {
+  it('★ 引擎会话建好后注入：清标记 + 写回执（native:true + 统计）+ 真账回填分割线 detail；engineSessionId 由 adapter 给', async () => {
     const sm = makeSM({ opencode: { modelId: 'oc-1' } });
     const created = await forkToProtocol(sm);
     const live = liveSessions(sm).get(created.id)!;
+    live.meta.raceHandoverReceipt = { channel: 'native', turns: 2, seedCount: 4, chars: 0, pending: true };
     const transport = { kind: 'fake-http', base: 'http://127.0.0.1:9' };
     stubBuildAdapter(sm, 'eng-42', transport);
     // 该 codec 声明 images:false（omp / opencode / dsh 一族）且这次有 2 张图没内联 ——
@@ -416,12 +445,39 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
     // 回执（cron 台账据此如实披露；native:true ⇒ seedChars 不可当 token 用）
     expect(sm.handoverReceipt(created.id)).toMatchObject({ mode: 'full', turns: 2, native: true, seedChars: 0 });
     expect(sm.handoverReceipt(created.id)!.nativeStats).toMatchObject({ toolCalls: 3, images: 0, imagesSkipped: 2 });
-    // 真账公告（分割线此前只能说「待注入」）——images:false 也要披露未内联的图片数，
-    // 且**不得**出现「N 张图片」那种会被读成「引擎装了图」的子句。
-    const note = systemTexts(sm, created.id).find((t) => t.includes('✓ 原生注入完成'))!;
-    expect(note).toContain('✓ 原生注入完成：2 轮（3 次工具调用、2 张图片未内联（退化为路径））');
-    expect(note).not.toContain('张图片、');
+    // 真账**回填到切换分割线的 detail**（契约 310：明细只进 ⓘ 弹层，正文流不再
+    // 追加「✓ 原生注入完成」小作文）——images:false 也要披露未内联的图片数，且
+    // **不得**出现「N 张图片」那种会被读成「引擎装了图」的子句。
+    expect(systemTexts(sm, created.id).some((t) => t.includes('原生注入完成'))).toBe(false);
+    const dividerDetail = systemDetails(sm, created.id).find((d) => d.includes('原生注入'))!;
+    expect(dividerDetail).toContain('已完成原生注入：成功交接 2 轮（3 次工具调用、2 张图片未内联（退化为路径））');
+    expect(dividerDetail).not.toContain('待注入');
+    expect(dividerDetail).not.toContain('张图片、');
+    // 分割线本身（标题/位置）不变：仍是一条切换断点
+    expect(systemTexts(sm, created.id).find((t) => t.startsWith('⇄ '))!).toContain('原生注入');
     expect(live.meta.contextSeed).toBeUndefined(); // 成功 = 不回落
+    expect(live.meta.raceHandoverReceipt).toEqual({ channel: 'native', turns: 2, seedCount: 4, chars: 0, droppedTurns: 0, truncated: false, pending: undefined });
+  });
+
+  it('★ 真账回填同步渲染层：信封带 put op（同 id 原位替换，视图不会停在「待注入」）', async () => {
+    const sm = makeSM({ opencode: { modelId: 'oc-1' } });
+    const created = await forkToProtocol(sm);
+    const live = liveSessions(sm).get(created.id)!;
+    stubBuildAdapter(sm, 'eng-ops', { kind: 'fake-http' });
+    const envelopes: EngineEventEnvelope[] = [];
+    sm.setEngineEventTap((batch) => envelopes.push(...batch));
+
+    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+    flushBatch(sm); // 冲刷 16ms 合批窗口（不等墙钟）
+
+    const divider = systemMsgs(sm, created.id).find((m) => m.text.startsWith('⇄ '))!;
+    const put = envelopes.flatMap((e) => e.ops ?? []).find((op) => op.op === 'put' && op.id === divider.id);
+    // 没有 ops 就只有「同 id 忽略」的 noteAppended —— 视图永远停在「待原生注入」。
+    expect(put?.op).toBe('put');
+    if (put?.op !== 'put') throw new Error('unreachable');
+    expect(put.msg.kind).toBe('system');
+    if (put.msg.kind === 'system') expect(put.msg.detail).toContain('已完成原生注入');
+    expect(put.afterId).not.toBe(divider.id); // 锚点 = 它的前一条（已水合视图按 id 原位替换，不看锚点）
   });
 
   it('★ 注入失败 → 清标记 + 回落文本种子 + compatAudit + 公告（不静默）', async () => {
@@ -431,6 +487,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
     try {
       const created = await forkToProtocol(sm, 3);
       const live = liveSessions(sm).get(created.id)!;
+      live.meta.raceHandoverReceipt = { channel: 'native', turns: 3, seedCount: 6, chars: 0, pending: true };
       stubBuildAdapter(sm, 'eng-7', { kind: 'fake-http' });
       state.injectThrows = true;
 
@@ -444,6 +501,8 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
       expect(systemTexts(sm, created.id).some((t) => t.includes('⚠ 原生注入未能核实'))).toBe(true);
       // 预置回执撤掉：留着 native:true 的回执会说「走了原生档」，与事实（文本种子）相反
       expect(sm.handoverReceipt(created.id)).toBeUndefined();
+      expect(live.meta.raceHandoverReceipt).toMatchObject({ channel: 'text', turns: 3, seedCount: 6, droppedTurns: 0, pending: true });
+      expect(live.meta.raceHandoverReceipt?.chars).toBe(live.meta.contextSeed?.length);
     } finally {
       auditSpy.mockRestore();
     }
@@ -511,6 +570,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
     const sm = makeSM({ opencode: { modelId: 'oc-1' } });
     const created = await forkToProtocol(sm, 2);
     const live = liveSessions(sm).get(created.id)!;
+    live.meta.raceHandoverReceipt = { channel: 'native', turns: 2, seedCount: 2, chars: 0, pending: true };
     expect(live.meta.branchSeedTokens).toBeGreaterThan(0);
     await sm.saveMessages(created.id, []);
     stubBuildAdapter(sm, 'eng-empty', {});
@@ -518,6 +578,8 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
     await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
 
     expect(live.meta.branchSeedTokens).toBeUndefined();
+    expect(live.meta.forkSeedCount).toBeUndefined();
+    expect(live.meta.raceHandoverReceipt).toBeUndefined();
     expect(live.meta.contextSeed).toBeUndefined();
   });
 

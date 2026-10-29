@@ -4259,22 +4259,41 @@ export class SessionManager {
       // 两支的 K=0 都不拼这一句（避免被读成「这个格式装不下图」的自白，那是 capability.note 的事）。
       const notInlinedZh = !capImages && stats.imagesSkipped ? `、${stats.imagesSkipped} 张图片未内联（退化为路径）` : '';
       const notInlinedEn = !capImages && stats.imagesSkipped ? `, ${stats.imagesSkipped} images not inlined (fell back to paths)` : '';
-      const detailZh = capImages
+      const nativeDetailZh = capImages
         ? `${stats.toolCalls} 次工具调用、${stats.images} 张图片${stats.imagesSkipped ? `、${stats.imagesSkipped} 张未内联` : ''}`
         : `${stats.toolCalls} 次工具调用${notInlinedZh}`;
-      const detailEn = capImages
+      const nativeDetailEn = capImages
         ? `${stats.toolCalls} tool calls, ${stats.images} images${stats.imagesSkipped ? `, ${stats.imagesSkipped} not inlined` : ''}`
         : `${stats.toolCalls} tool calls${notInlinedEn}`;
-      await this.appendSystemNote(sessionId, {
-        kind: 'system',
-        id: randomUUID(),
-        turnId: -1,
-        text: L(
-          `✓ 原生注入完成：${stats.turns} 轮（${detailZh}）。`,
-          `✓ Native injection complete: ${stats.turns} turns (${detailEn}).`,
-        ),
-        createdAt: Date.now(),
+      const doneDetailZh = formatEngineSwitchDetail({
+        mode: 'pending-inject',
+        lang: 'zh',
+        turns: stats.turns,
+        nativeDetail: nativeDetailZh,
+        completed: true,
       });
+      const doneDetailEn = formatEngineSwitchDetail({
+        mode: 'pending-inject',
+        lang: 'en',
+        turns: stats.turns,
+        nativeDetail: nativeDetailEn,
+        completed: true,
+      });
+      // 有分割线就回填（切引擎分支）；没有的（赛马建会话的 native-pending 通道）
+      // 才退回正文流公告 —— 那是**唯一**的呈现面，不能静默。
+      const patched = this.patchDividerDetail(sessionId, L(doneDetailZh, doneDetailEn));
+      if (!patched) {
+        await this.appendSystemNote(sessionId, {
+          kind: 'system',
+          id: randomUUID(),
+          turnId: -1,
+          text: L(
+            `✓ 原生注入完成：${stats.turns} 轮（${nativeDetailZh}）。`,
+            `✓ Native injection complete: ${stats.turns} turns (${nativeDetailEn}).`,
+          ),
+          createdAt: Date.now(),
+        });
+      }
     } catch (err) {
       // 回落文本种子 + 留痕（**不静默**）。CompatAuditKind 四档里最贴近 parse-error
       //（我方注入链路出错），与 nativeHandover 的失败分支同一口径。
@@ -7333,6 +7352,56 @@ export class SessionManager {
   private async appendSystemNote(sessionId: string, note: UnifiedMessage): Promise<void> {
     this.deliverSessionSystemNote(sessionId, note);
     await this.messageStore.whenIdle(sessionId);
+  }
+
+  /**
+   * 把 `detail` 原位写回本会话**最后一条切换分割线**（`⇄ …` 系统消息），并同步
+   * 渲染层内存。当前唯一消费方：协议级原生注入结算后回填真账（契约 310 —— 明细
+   * 只进 ⓘ 弹层，正文流不再追加「✓ 原生注入完成」小作文）。
+   *
+   * **为什么按「最后一条 ⇄」定位而不是记 id**：`forkToEngineInner` 一定是**新建
+   * 会话**并把分割线追加在复制来的历史**末尾**（同会话内不会有第二条切换分割线：
+   * 再切一次又是新会话），故「最后一条 ⇄」就是这次交接写的那条，跨重启同样成立
+   * （注入窗口可能横跨进程重启），也不需要为此往 `SessionMeta` 里塞一个只读一次
+   * 的内部字段。
+   *
+   * 为什么必须走 `messageStore.patch` 而不是 `getMessages → map → saveMessages`：
+   * 后者是「读快照 + 整包覆写」，窗口内并发折叠出来的消息会被整包抹掉（同
+   * `markPlanImplemented` 的教训，2026-10-01 竞态）。patch 只动目标那一条。
+   *
+   * 返回被改写后的消息；没有分割线（赛马建会话的通道）→ undefined，调用方退回
+   * 正文流公告（那才是它唯一的呈现面，绝不静默丢账）。
+   */
+  private patchDividerDetail(sessionId: string, detail: string): UnifiedMessage | undefined {
+    const messages = this.messageStore.get(sessionId);
+    const before = messages.findLast(
+      (m): m is Extract<UnifiedMessage, { kind: 'system' }> => m.kind === 'system' && m.text.startsWith('⇄ '),
+    );
+    if (!before) return undefined;
+    const next: UnifiedMessage = { ...before, detail };
+    if (!this.messageStore.patch(sessionId, before.id, () => next)) return undefined;
+    this.messageStore.flush(sessionId);
+    const idx = messages.findIndex((m) => m.id === before.id);
+    this.forwardPatchedMessage(sessionId, next, idx > 0 ? messages[idx - 1]!.id : null);
+    return next;
+  }
+
+  /**
+   * 把「主进程已改写库内容」这件事送到渲染层：**只带 ops**（`put` 原位替换），
+   * 不走 `forward`（那会再折叠一次 —— 库里的对象就是本次要下发的那一个，折叠必然
+   * 返回「无变化」= 零 ops，视图永远停在旧 detail）。
+   *
+   * `afterId` 只在视图尚未水合（找不到该 id）时作为插入锚点用；正常已水合的会话
+   * 走 `put` 的「同 id 原位替换」分支，位置与条数都不变。
+   */
+  private forwardPatchedMessage(sessionId: string, message: UnifiedMessage, afterId: string | null): void {
+    this.batchQueue.push({
+      sessionId,
+      event: { type: 'session.noteAppended', message },
+      ts: Date.now(),
+      ops: [{ op: 'put', id: message.id, afterId, msg: message }],
+    });
+    if (!this.batchTimer) this.batchTimer = setTimeout(() => this.flushBatch(), this.BATCH_WINDOW_MS);
   }
 
   /** 渲染层直发系统公告的 IPC 入口（自动切号等）：统一走 appendSystemNote

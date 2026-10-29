@@ -261,7 +261,7 @@ describe('协议级交接（真 opencode v2 codec + 假传输层）', () => {
     );
   });
 
-  it('★ 会话建好后注入：真 codec 经 v2 import 写进引擎会话（**先删占位**），清标记 + 写回执 + 真账公告', async () => {
+  it('★ 会话建好后注入：真 codec 经 v2 import 写进引擎会话（**先删占位**），清标记 + 写回执 + 真账回填分割线', async () => {
     const sm = makeSM({ opencode: { modelId: 'opencode/nemotron-3.5-lightning-free' } });
     const created = await forkToOpencode(sm, 2);
     const live = liveSessions(sm).get(created.id)!;
@@ -295,8 +295,12 @@ describe('协议级交接（真 opencode v2 codec + 假传输层）', () => {
     // 回执（cron 台账据此如实披露；native:true ⇒ seedChars 不可当 token 用）
     expect(sm.handoverReceipt(created.id)).toMatchObject({ mode: 'full', turns: 2, native: true, seedChars: 0 });
     expect(sm.handoverReceipt(created.id)!.nativeStats).toMatchObject({ toolCalls: 1, images: 0 });
-    // 真账公告（opencode 的 `capability.images` 为 true → 公告多报「K 张图片」子句）
-    expect(systemTexts(sm, created.id).some((t) => t.includes('✓ 原生注入完成：2 轮（1 次工具调用、0 张图片）'))).toBe(true);
+    // 真账回填到切换分割线的 detail（契约 310：明细只进 ⓘ 弹层）——opencode 的
+    // `capability.images` 为 true → 明细多报「K 张图片」子句；正文流不再追加小作文。
+    expect(systemTexts(sm, created.id).some((t) => t.includes('原生注入完成'))).toBe(false);
+    expect(systemDetails(sm, created.id).find((d) => d.includes('原生注入'))!).toContain(
+      '已完成原生注入：成功交接 2 轮（1 次工具调用、0 张图片）',
+    );
     expect(live.meta.contextSeed).toBeUndefined(); // 成功 = 不回落
   });
 

@@ -1,4 +1,4 @@
-# 4.310 切换引擎分割线单行精炼与交接明细 ⓘ 弹层渐进式披露（居中分割线降噪 · 消除流内重复系统小作文 · 移动端防撑破溢出 · 历史长文本自愈 · 契约 310）
+# 4.310 切换引擎分割线单行精炼与交接明细 ⓘ 弹层渐进式披露（居中分割线降噪 · 消除流内重复系统小作文 · 移动端防撑破溢出 · 历史长文本自愈 · 异步结算真账回填同一条分割线 · 契约 310）
 
 ## 1. 业务背景与用户诉求
 
@@ -81,6 +81,15 @@ export function parseEngineSwitchDivider(msg: { text: string; detail?: string })
 3. **双端多语言对齐**：
    新增 `engineSwitchDetail` 词条，严格对齐桌面 `onboarding.ts` 与移动端 `zh.ts` / `en.ts` / `types.ts` 四处（契约 206）。
 
+### 3.5 异步结算的真账回填同一条分割线（2026-10-29 补，契约 310 ⑥）
+
+**问题（用户裁决「原生注入完成那第二行话有必要吗？放到 detail 里」）**：协议级原生交接（如切到 opencode）在 fork 那一刻还不知道真值 —— 目标引擎会话尚未建立、历史还没注入，分割线只能写「原生注入 · 待注入」。注入结算后主进程又 `appendSystemNote` 刷一条 `✓ 原生注入完成：2 轮（3 次工具调用、0 张图片）`，在正文流里多出一条一次性系统小作文，与「明细只进 ⓘ」的设计直接冲突（且 `0 张图片` 是纯字段 dump）。判定为**功能设计遗漏收口**：契约 310 只规划了「fork 时同步结算」的真账进 `detail`，漏了「结算发生在目标会话建好之后」的时态。
+
+1. **`src/shared/engineSwitch.ts`**：`EngineSwitchDetailParams` 新增 `completed`（仅 `pending-inject` 有意义）。未结算文案不变（`本次为「原生待注入」交接：… 待目标引擎会话建立后执行原生注入接续。`）；已结算产出 `本次为「原生注入」交接：• 已完成原生注入：成功交接 N 轮（K 次工具调用、M 张图片），历史由目标引擎原生接续。` 中英各一套。
+2. **`src/main/engine/SessionManager.ts`**：注入成功分支删除 `appendSystemNote`，改 `patchDividerDetail` —— 定位本会话**最后一条 `⇄` 系统消息**（fork 必是新建会话、分割线追加在复制历史末尾，故「最后一条 ⇄」就是本次交接那条；跨重启同样成立，因此不必往 `SessionMeta` 塞一次性内部字段），`messageStore.patch` 原位改写 `detail`（不做读-改-写整包覆写，避免并发折叠被整包抹掉的竞态）；渲染层同步走 `forwardPatchedMessage`，直接下发带 `ops:[{op:'put'}]` 的信封 —— **不能**再走 `forward` 折叠一次（库里对象就是要下发的那一个，折叠必判「无变化」= 零 ops，视图会永远停在「待原生注入」）。手机端零改动：`session.noteAppended` → `session.invalidate` → refetch 即拿到新 detail。
+3. **无分割线的通道保留公告**：赛马建会话的 `native-pending` 通道没有切换分割线，正文流公告是它唯一呈现面，仍走 `appendSystemNote`（绝不静默丢账）。
+4. **注入失败路径不变**：仍以「⚠ 原生注入未能核实 …」正文公告披露回落（那是需要用户处置的降级，不是例行回执）。
+
 ---
 
 ## 4. 验证与回归断言
@@ -97,9 +106,16 @@ export function parseEngineSwitchDivider(msg: { text: string; detail?: string })
    - `npm run typecheck`（node + web + mobile 全量双配置三 tsconfig + hooks-guard + check-reuse + ui-guard）：全部 PASS；
    - `npm run scope:check`：改动完全收敛在声明允许面内。
 
+3. **异步结算回填（2026-10-29 补）**：
+   - `src/shared/engineSwitch.test.ts`：新增「pending-inject 两种时态」—— 未结算不得出现「成功交接」，已结算报真账且不再出现「待目标引擎会话建立」（中英各一套）；
+   - `src/main/engine/SessionManager.nativeInject.test.ts`：注入成功后**正文流不得再有** `原生注入完成` 行，分割线 `detail` 含 `已完成原生注入：成功交接 2 轮（3 次工具调用、2 张图片未内联（退化为路径））`；新增「真账回填同步渲染层」用例，断言下发信封带 `put` op 且 `msg.detail` 为新值（无此 op 时视图会停在旧 detail）；
+   - `src/main/engine/OpencodeNativeInject.test.ts`（真 v2 codec + 假传输层）：同一断言，`capability.images:true` 走「N 张图片」子句；
+   - 定向 5 文件（含桌面/手机 ⓘ 渲染用例）**53 例全绿**；`--dir src/main/engine` 全量 3598 passed（2 例红均非本改动：他人未跟踪的 `dsh/factory.ts` 在途文件、`turnClock` 并行负载墙钟假红，单跑通过）；`tsc` web / mobile / tests 零错误；`arch-budget-guard` 本改动所涉文件全部 ≤ 基线。按契约 417 **未跑全量**。
+
 ---
 
 ## 5. 契约沉淀与架构防漂移
 
 规范沉淀至根目录 `AGENTS.md`：
 - **契约 310（切换引擎分割线单行精炼与交接明细 ⓘ 弹层渐进式披露契约）**：明确切换引擎分割线为单行纯净断点标记，严禁在分割线标题中堆砌冗长交接统计，严禁在正文流紧跟刷出重复的交接系统小作文；详细数据一律收归 `msg.detail`，双端通过 ⓘ 图标以渐进式披露呈现，历史长文本必须通过 `parseEngineSwitchDivider` 保持自动自愈兼容。
+- **契约 310 ⑥（2026-10-29 追加）**：切引擎当时拿不到真值、稍后才结算的交接（协议级原生注入），结算后必须把真账写回**那条分割线**的 `detail`（`completed` 时态），严禁正文流再刷「✓ 原生注入完成」小作文；主进程改写已落库消息必须走 `messageStore.patch` 并以**带 `put` op 的信封**下发（不能走 `forward` 再折叠一次，否则零 ops、视图停在旧值）。

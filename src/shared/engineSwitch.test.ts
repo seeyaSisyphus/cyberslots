@@ -97,6 +97,37 @@ describe('engineSwitch', () => {
       expect(detail).toContain('结构保真度最高');
     });
 
+    it('pending-inject 两种时态：待注入 vs 已完成（真账回填同一字段）', () => {
+      // 未结算：只能说「待注入」，且**不得**编造轮数（那一刻还不知道）。
+      const pending = formatEngineSwitchDetail({ mode: 'pending-inject', lang: 'zh' });
+      expect(pending).toContain('原生待注入');
+      expect(pending).toContain('待目标引擎会话建立后执行原生注入接续');
+      expect(pending).not.toContain('成功交接');
+
+      // 已结算（协议级注入完成后回填分割线 detail）：报真账，且不再说「待」。
+      const done = formatEngineSwitchDetail({
+        mode: 'pending-inject',
+        lang: 'zh',
+        turns: 2,
+        nativeDetail: '3 次工具调用、0 张图片',
+        completed: true,
+      });
+      expect(done).toContain('本次为「原生注入」交接');
+      expect(done).toContain('已完成原生注入：成功交接 2 轮（3 次工具调用、0 张图片）');
+      expect(done).not.toContain('待目标引擎会话建立');
+      expect(done).toContain('原会话完整保留');
+
+      const doneEn = formatEngineSwitchDetail({
+        mode: 'pending-inject',
+        lang: 'en',
+        turns: 2,
+        nativeDetail: '3 tool calls, 0 images',
+        completed: true,
+      });
+      expect(doneEn).toContain('Injection completed: carried 2 turns (3 tool calls, 0 images)');
+      expect(doneEn).not.toContain('will run once');
+    });
+
     it('轮内硬截断（truncated）与整轮省略分开披露 —— 尾部截断子句按语言产出', () => {
       // 2026-10-09 核实（原疑点「披露子句丢失」为误报）：该子句由本模块按
       // `truncated` 旗标产出，调用方（SessionManager 切换分割线）传 `seed?.truncated`。
