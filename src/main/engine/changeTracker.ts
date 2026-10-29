@@ -1546,7 +1546,7 @@ export class ChangeTracker {
         }
         continue;
       }
-      if (this.isForeign(sessionId, root, rel)) continue; // 历史错挂的别会话文件
+      if (this.isForeign(sessionId, root, rel, abs)) continue; // 历史错挂的别会话文件
       // 回合冻结口径：有回合归因的文件用「回合统计」而非现态 —— 回合外
       // 的编辑不得把行数算进本对话；现态只用来判 externalModified。
       const mineTurns = this.turnsFor(root, rel)
@@ -2462,8 +2462,21 @@ export class ChangeTracker {
 
   /** 错挂判定：本会话回合台账从未归属过、且已被其他会话回合认领的文件。
    *  旧版基线扫描不问归属全盘挂账，共享 cwd 下会把别会话的文件挂进本对话
-   *  （变更清单/回退预览里冒出本对话没动过的文件）—— 展示与回退时剔除。 */
-  private isForeign(sessionId: string, root: string, rel: string): boolean {
+   *  （变更清单/回退预览里冒出本对话没动过的文件）—— 展示与回退时剔除。
+   *
+   *  **本会话自己的归属证据（E2 编辑直报 / E3 工具窗口具名）不参与错挂判定**：
+   *  错挂的形态是「旧版兜底扫描产出的无证据条目」，有证据的条目是本会话真动过
+   *  的文件，即便别会话台账也持有同一文件（共享 cwd 并行共编）也必须可见。
+   *
+   *  现场（2026-10-28 用户报障「输入框上方 N 个文件变更行条不见了」）：会话开着
+   *  一个跨小时的长回合，`turn.ended` 还没到 → 本会话 `turns` 里没有这一回合的
+   *  记录；同仓另一会话刚收尾了一个改同一对文件的回合 → 旧实现把本会话的 E2
+   *  文件判成「历史错挂」整条剔除 → 清单为空 → 行条消失；等本回合收尾又会
+   *  冒出来。回退轨不受影响：`revert()` 走 `shared` + `ledgeredByOther` 守卫，
+   *  `undoSet()` 另有 `ledgeredByOther` 兜底，放行展示不会整文件还原别人的内容。 */
+  private isForeign(sessionId: string, root: string, rel: string, abs: string): boolean {
+    const evidence = this.state(sessionId).evidence.get(abs);
+    if (evidence === 'E2' || evidence === 'E3') return false;
     if (this.turnsFor(root, rel).some((t) => t.sid === sessionId)) return false;
     return this.claimedByOther(sessionId, root, rel, 0);
   }
@@ -2671,7 +2684,7 @@ export class ChangeTracker {
     for (const [abs, ts] of s.touched) {
       if (ts !== 0 && ts < mark.ts) continue;
       const rel = this.relOf(root, abs);
-      if (this.isForeign(sessionId, root, rel)) {
+      if (this.isForeign(sessionId, root, rel, abs)) {
         foreign.add(rel);
         continue;
       }

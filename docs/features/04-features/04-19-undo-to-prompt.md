@@ -45,4 +45,9 @@
   - **UI（桌面 `UndoConfirmDialog` / 移动 `UndoSheet`）** —— 确认前列出「不会回退的文件（N）+ 原因」与 stale/unknown 提示；全部变更被跳过时使用专门文案，不再说「没有代码变更」；移动端无可回退文件时按钮降级为中性「确认回退」；steer 提问显示同回合警告。
   - **验证** —— `changeTracker.test.ts`、`shadowGit.diffRaw/diffStatScope`、`fileMutationRisk`、`UndoConfirmDialog`、`UndoSheet`、`ChangesBar.chips`、`shadowGit.assess` 等 12 文件 **210 例通过 / 1 例 Windows-only skip**；`npm run typecheck` 全绿；方案与代码均经 Opus 三视角 + 双证伪对抗审核，修复后二次复审。**待用户实测**：真实引擎回合内外部写入、格式化、失败工具、回退确认提示与移动端 Sheet。
 
+- **长回合在途时「N 个文件变更」行条被判空（2026-10-29，功能设计遗漏收口）**：用户附手机实拍截图追问「正文里说两个文件编辑，怎么没有文件变更卡」，随后明确所指为输入框上方那条「N 个文件变更」行条。
+  - **根因（两条设计未收口）**：会话正跑一个跨小时的长回合（`turn.ended` 尚未到达 → 本会话 `turns` 里没有这一回合的记录），而 `touched` 里两个文件都有 **E2 编辑事件直报**、影子 git 也有真实差异；同一工作区另一会话先收尾的回合同样持有这两个文件 → `ChangeTracker.list()` 的 `isForeign()`（为**旧版无证据兜底台账**设计的历史错挂清理）只按「本会话回合记录」放行，本会话没有回合记录即被整条判成「别会话错挂」剔除 → 清单为空 → 双端（桌面 `ChangesBar` / 手机 `ChangesStatusPill`）行条同时消失，回合收尾后又自己冒出来。属「错挂过滤只覆盖旧台账、未与后来引入的 E2/E3 证据分层对齐」的功能设计遗漏收口。
+  - **落地（`src/main/engine/changeTracker.ts`）**：`isForeign()` 先查本会话该文件的归属证据，`E2`（编辑事件直报）/`E3`（工具窗口具名）一律不参与错挂判定；无证据的旧条目（旧台账 / 兜底扫描）仍按原口径剔除，自身回合放行与 `claimedByOther(…, 0)` 不变。**回退轨零变化**：`revert()` 仍按 `shared`（多会话共编）+ `ledgeredByOther` 拒动，`undoSet()` 另有 `ledgeredByOther` 兜底，无回合归因 + 别会话持有的文件仍归 `shared-no-attribution`，绝不整文件还原别人的内容。
+  - **验证** —— `changeTracker.test.ts` 新增「长回合在途 + 别会话已收尾同文件」用例（断言本会话编辑仍在清单、`revert` 仍拒动且文件内容不变），把 `isForeign()` 的证据豁免移除后该用例精准转红（可失败性自检），恢复后 **117 例全绿**（含 25s 的 O(N) 性能用例）；定向 `changeTracker.emptyScope` + `omp/OmpAdapter.changes` + `dsh/DshAdapter.changes` **12 例全绿**；`tsc -p tsconfig.node.json` 本改动文件 0 错；`scope:check` 封闭。按契约 417 **未跑全量**。按 `docs/bug-patterns/README.md` 第 4 条（功能设计遗漏）不进避坑库。**待用户实测**：重启客户端后，在长回合进行中的会话上确认「N 个文件变更」行条常驻（本会话共编文件不再被别会话回合挤掉）；若此前手动关过该会话行条，需清单内容变化、或清掉手机 `localStorage` 的 `cs.changesDismissed` 对应键后才会重现。
+
 > [← 返回总览](../index.md)

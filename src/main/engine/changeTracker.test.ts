@@ -265,6 +265,35 @@ describe('ChangeTracker unattributed diff gating', () => {
     expect((await tracker.list('co-b', root)).map((e) => e.path)).toContain(path);
   }, 60000);
 
+  it('★ 长回合在途（本会话尚无回合记录）+ 别会话已收尾同文件 → 本会话编辑仍进清单（行条消失回归）', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'mid-turn-shared.txt');
+    writeFileSync(path, 'base\n');
+
+    // 并行会话先收尾一个改同一文件的回合（共享 cwd 共编，真机 2026-10-28）。
+    await tracker.onTurnStart('closed-other', root);
+    writeFileSync(path, 'other\n');
+    tracker.noteEdit('closed-other', path, root);
+    await tracker.scanTurnEnd('closed-other', root);
+
+    // 本会话长回合仍在跑：编辑事件直报（E2）已落账，`turn.ended` 还没到 →
+    // 本会话 `turns` 里没有这一回合的记录。旧实现据此把 E2 文件判成「历史错挂」
+    // 整条剔除 → 输入框上方「N 个文件变更」行条在回合中途消失。
+    await tracker.onTurnStart('mid-turn', root);
+    writeFileSync(path, 'mine\n');
+    tracker.noteEdit('mid-turn', path, root);
+
+    const entries = await tracker.list('mid-turn', root);
+    expect(entries.map((e) => e.path)).toContain(path);
+
+    // 回退轨仍保守：别会话持有 + 本会话无回合归因 → 整文件还原会抹掉别人的
+    // 内容，必须拒动（展示放行不等于允许回退）。
+    const reverted = await tracker.revert('mid-turn', root, path);
+    expect(reverted.reverted).toEqual([]);
+    expect(reverted.conflicts).toEqual([path]);
+    expect(readFileSync(path, 'utf8')).toBe('mine\n');
+  }, 60000);
+
   it('markPrompt 正常写入提问还原点', async () => {
     const tracker = new ChangeTracker();
     writeFileSync(join(root, 'mark-ok.txt'), 'mark-ok\n');
