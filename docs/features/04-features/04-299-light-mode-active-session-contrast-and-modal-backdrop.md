@@ -95,6 +95,23 @@
      - `U8b`：会话列局部浮层（`ColumnOverlay` 或 `mode="column"`）严禁挂载 `modal-backdrop`；
      - `U8c`：`styles/index.css` 的 `.modal-backdrop` 浅色 alpha 严格限制 $\le 0.15$ 且必须带模糊滤镜。
      - 附带 `--selftest` 覆盖 7 种 JSX 违规 + 4 种 CSS 破坏形态反例与正例测试。
+### ⑧ 硬编码 `bg-black/30` 同色值全量清零与报错复核弹窗形态收口（2026-10-29 追加）
+- **病灶与归类**：用户附内置浏览器「反馈报错给 Agent」弹窗截图报障「这个背景蒙层太丑了，全面排查同色值出现的位置，全面整改。并且该弹窗不要上下两条分隔线」。经排查属**功能设计遗漏**：契约 289 只规定了「会话列局部弹窗零蒙层（`bg-transparent`）」与「全屏模态用 `.modal-backdrop`」两类口径，但仓库仍有 20 处弹窗各自手写 `bg-black/30`（30% 纯黑、**零模糊**），叠加米白画布即调和成水泥灰泥浆色；报错复核弹窗顶栏 `border-b` 与操作栏 `border-t` 两条实体硬线则不在任何设计规约内。
+- **同色值全量排查结论（本次清零 12 处 / 11 文件）**：全仓 `bg-black/30` 逐处排查，本次清零如下 12 处，全部改用 `.modal-backdrop`：
+  - **浏览器侧（6 文件 / 7 处）**：`WebErrorReportReview`（报错复核层）、`WebDebugDrawer`（DOM 拾取确认卡 + 发送前提示词输入框 2 处）、`WebAcceptCompareDialog`、`WebPermissionDialog`、`WebSendConfirmDialog`、`WebExternalAnnotateDialog`。
+  - **调度与设置（3 文件 / 3 处）**：`cron/RunDetailModal`（运行详情）、`cron/SessionPickerModal`（会话选择）、`SettingsExtensions`（技能冲突重命名）。
+  - **工作区（2 文件 / 2 处）**：`workspace/FilePreview`（未保存关闭确认）、`workspace/FileTree`（删除确认）。
+  - **同批并行落地（不在本次范围）**：`ArchivedView` / `ScheduledView` / `SettingsView` / `SettingsSubagents` / `mission/MissionControl` / `race/RaceSetup` / `race/RoleTuneDialog` 的遮罩由 `ae899120` 等并行会话先行收口为 `modal-backdrop`，本节不重复记述。
+  - **唯一保留项**：`AntigravityAccountDialog.tsx` 仍为 `bg-black/30` —— 该文件属**引擎冻结范围**（禁止改动），`ui-guard` 规则 `U8` 已将其列入 `FROZEN_U8_FILES` 冻结白名单，属既定例外而非遗漏。
+- **报错复核弹窗形态收口（`WebErrorReportReview.tsx`）**：
+  - 遮罩 `bg-black/30` → `modal-backdrop`；
+  - 顶栏移除 `border-b border-line`、操作栏移除 `border-t border-line` —— **两条实体硬线彻底消失**，边界改由卡片自身 `border border-line` + `shadow-2xl` 承担；
+  - 卡片圆角 `rounded-xl` → `rounded-2xl`；
+  - 右上角关闭钮由 `rounded p-1`（悬浮呈方块）改为契约 234 规定的 1:1 正圆圆钮 `h-7 w-7 rounded-full` + `active:scale-95`；
+  - 留白重排：顶栏 `px-4 pt-3.5 pb-2`、正文 `px-4 py-2`、操作栏 `px-4 pb-3.5 pt-2`。
+- **回归锚点**：`WebErrorReportReview.test.tsx` 新增契约用例，断言遮罩含 `modal-backdrop` 且不含 `bg-black/`、顶栏无 `border-b`、操作栏无 `border-t`、关闭钮含 `rounded-full`；`ui-guard` 规则 `U8` 以 AST 零容忍扫描焊死全部清零点（`U8a` 禁任何浮层原语与 `inset-0` 遮罩元素使用 `bg-black/*`；`U8c` 守卫 `.modal-backdrop` 浅色 alpha $\le 0.15$ 且必须带模糊滤镜）。
+- **验证**：定向 `WebErrorReportReview.test.tsx` 3 例、`AirspaceMigration.test.tsx` / `HtmlPreviewZoom.test.tsx` / `ArchivedView.test.tsx` / `ScheduledView.test.tsx` / `airspace-guard.test.ts` 同轮全绿；`node scripts/ui-guard.mjs` U8 全绿（桌面模态遮罩 `bg-black/*` 0 处）；`tsc -p tsconfig.web.json` 与 hooks / airspace / check-reuse 守卫通过；按契约 417 **未跑全量**。**待用户实测**：内置浏览器点报错按钮唤出复核层，背景呈清透柔和微毛玻璃而非水泥灰、顶栏与操作栏无横向硬线、关闭钮为正圆钮。
+
 ---
 
 ## 4. 研发规范沉淀

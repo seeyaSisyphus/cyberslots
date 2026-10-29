@@ -27,4 +27,5 @@
 - **回归锚点/守卫**：
   - 静态门禁：`node scripts/ui-guard.mjs`（U8 规则）与 `node scripts/ui-guard.mjs --selftest`。
   - 单元测试：`LayerSurface.test.tsx` 默认遮罩注入测试、`WorkflowRail.test.tsx`、`FolderBrowserModal.test.tsx`、`AirspaceMigration.test.tsx`、`WebErrorReportReview.test.tsx`。
+- **复发记录（2026-10-29，第 6 次）**：契约 289 的「全屏模态用 `.modal-backdrop`」口径已落地，但**只覆盖了原语层默认注入路径**；仓库仍有 12 处弹窗在调用点手写 `bg-black/30` 绕过底座（浏览器 6 文件 / 调度与设置 3 文件 / 工作区 2 文件），其中内置浏览器「反馈报错给 Agent」复核层被用户截图再次报障。**补充修复模式**：口径落地时必须同时做「同色值全仓排查 + AST 零容忍门禁」，只改原语层默认值挡不住调用点显式传 `className` 的手写路径。
 - **相关模式**：契约 289（`docs/agents/session.md`）。

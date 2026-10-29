@@ -301,6 +301,21 @@ SGVsbG8gd29ybGQ…
 - **非破坏性追加去重**：录制复核「放入输入框」的文字与粘贴图经 `composerAppends` 追加到 Composer 现有草稿；粘贴图不写入录制选区的 `attachmentPaths`，避免发送时重复上送。
 - **验证**：定向 5 套件 43 例全绿（`WebErrorReportReview.test.tsx` 2 / `WebDebugDrawer.test.tsx` 31 / `WebBrowserPanel.popupFocus.test.tsx` 5 / `usePasteImages.test.tsx` 3 / `chatStore.webRecordingDelivery.test.ts` 2）；`hooks-guard` 642 文件 / `ui-guard`（原生 title 62 ≤ 基线 62；U2 / U3 均 0）/ `check-reuse` 1211 文件通过。
 
+## 报错复核弹窗形态收口（2026-10-29 · 契约 289）
+
+- **用户诉求**：附「反馈报错给 Agent」弹窗截图报障「这个背景蒙层太丑了……并且该弹窗不要上下两条分隔线」。
+- **根因（功能设计遗漏）**：复核层遮罩硬编码 `bg-black/30`（30% 纯黑、零模糊），叠加米白画布呈水泥灰泥浆色；顶栏 `border-b` 与操作栏 `border-t` 两条实体硬线不在任何设计规约内。
+- **改法**：
+  - 遮罩 `bg-black/30` → `.modal-backdrop`（浅色 10% 微黑 + 4px 柔和模糊，暗色 45% + 4px 模糊；保留底色暖相光感，根除水泥灰污浊）；
+  - **顶栏与操作栏各移除一条分隔线**（`border-b` / `border-t`），边界改由卡片自身 `border border-line` + `shadow-2xl` 承担；
+  - 卡片圆角 `rounded-xl` → `rounded-2xl`；
+  - 右上角关闭钮由方块 `rounded p-1` 改为 1:1 正圆圆钮 `h-7 w-7 rounded-full` + `active:scale-95`（契约 234）；
+  - 留白重排：顶栏 `px-4 pt-3.5 pb-2`、正文 `px-4 py-2`、操作栏 `px-4 pb-3.5 pt-2`。
+- **同源清零**：本次同步排查并清零浏览器侧其余 6 处硬编码 `bg-black/30` 弹窗遮罩（`WebDebugDrawer` 2 处 / `WebAcceptCompareDialog` / `WebPermissionDialog` / `WebSendConfirmDialog` / `WebExternalAnnotateDialog`），以及调度设置与工作区 5 处（`cron/RunDetailModal` / `cron/SessionPickerModal` / `SettingsExtensions` / `workspace/FilePreview` / `workspace/FileTree`），逐处清单见 [04-299](04-299-light-mode-active-session-contrast-and-modal-backdrop.md) §⑧。
+- **回归锚点**：`WebErrorReportReview.test.tsx` 新增契约用例，断言遮罩含 `modal-backdrop` 且不含 `bg-black/`、顶栏无 `border-b`、操作栏无 `border-t`、关闭钮含 `rounded-full`；`ui-guard` 规则 `U8` 以 AST 零容忍扫描焊死全部清零点。
+- **验证**：定向 `WebErrorReportReview.test.tsx` 3 例全绿；`node scripts/ui-guard.mjs` U8 全绿；`tsc -p tsconfig.web.json` 与 hooks / airspace / check-reuse 守卫通过；按契约 417 **未跑全量**。**待用户实测**：点报错按钮唤出复核层，背景呈清透柔和微毛玻璃、顶栏与操作栏无横向硬线、关闭钮为正圆钮。
+
+
 ## 空状态快捷 URL 列表宽度放宽与截断 Tooltip 契约加固（2026-09-28）
 
 用户附实拍截图反馈「这url放宽点，都显示不全」（空状态下多级子路径、OAuth 认证域、内网端口服务等长 URL 均在路径部分被截断成省略号）。
