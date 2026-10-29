@@ -50,10 +50,10 @@
 
 ### ② 各引擎适配器全面接入
 
-1. **omp 引擎（`src/main/engine/omp/OmpAdapter.ts`）**：
-   - 引入 `compactPromptActive` 状态位；在 `/compact` 回合延迟原始文本块即时推送；
-   - 在 `prompt()` 收尾时通过 `COMPACT_RESULT_RE` 提取 `before` 与 `after`，结合 `this.lastUsage.size` 计算对称百分比；
-   - 调用 `formatCompactionTitle` 通过 `text.delta` 发射双语规范文案，彻底消除生硬的英文字符串。
+1. **omp 引擎（`src/main/engine/omp/OmpAdapter.ts`；2026-10-26 按 RPC 壳现状更新）**：
+   - 接入形态已从 ACP 迁到 RPC 壳（`omp --mode rpc-ui`）：压缩事件面为「手动 `compact` 命令回执」+「自动 `auto_compaction_start` / `auto_compaction_end` 两帧」，旧 ACP 的 `compactPromptActive` 状态位与 `COMPACT_RESULT_RE` 文本解析路径随 ACP 退役删除；
+   - 两条回执**都只带压缩前值**（手动 `CompactionResult` 无 `tokensAfter`，自动 `auto_compaction_end.result` 同）→ 收卡前补读压缩后的 `contextUsage` 取后值（`refreshContextUsage` 返回本次真读到的占用，不拿旧值兜底；补读 10s 上界，读不到即退化为只报前值）；
+   - 标题统一走共享 `compactionCardTitleText`（`src/main/engine/compactionFormat.ts`）：前后值齐全即出对称百分比 + 释放量；缺后值只报前值、**绝不编造释放量**；前值 0 或缺席退化为纯标记（契约 349）。
 2. **Codex 引擎（`src/main/engine/codex/CodexAdapter.ts`）**：
    - 在 `thread/tokenUsage/updated` 捕获到压缩后首个水位时，提取 `modelContextWindow` 作为 `size`；
    - 结合 `this.compactBeforeUsed` 生成对称百分比，回填 `tool.upsert` 完成态工具行标题。
@@ -106,3 +106,24 @@
 3. `mobile/src/components/CompactionCard.test.tsx` 新增移动端全宽与防抖断言；
 4. 契约 203 能红可失败性自检全量验证通过；
 5. `npm run typecheck`（Node + Web + Mobile + hooks-guard + check-reuse + ui-guard）全量通过。
+
+---
+
+## 6. 2026-10-26 追加：omp 压缩卡补齐对称百分比（回执只带前值时的后值来源）
+
+### ① 背景与报障现象
+用户附手机端截图报障：「这个对话 omp 引擎压缩卡怎么不显示前后压缩比例那些标准内容」—— 卡面只剩标题「已压缩上下文」+ 正文「已压缩上下文（压缩前 310210 tokens）」，无前后对比行、无「−X 已释放」，标题还重复两遍。
+
+### ② 根因（形态遗漏，非样式问题）
+双端 `CompactionCardView` 的指标行与右侧释放徽标都以 `parseCompaction` 能解析出 before/after 为前提。omp 两条压缩回执**都只带压缩前值**（手动 `compact` 的 `CompactionResult` 无 `tokensAfter`，自动 `auto_compaction_end.result` 同），适配器便把该值直接写成自由文案「已压缩上下文（压缩前 N tokens）」—— 解析器认不出指标，落无指标兜底分支，标题被当正文再铺一遍。本模块 §2 的「统一格式化底座」只覆盖了「回执成对自带前后值」的引擎形态，**漏了「只带前值」形态的后值来源**，属功能设计遗漏。
+
+### ③ 落地方案
+1. **后值补读（`src/main/engine/omp/OmpAdapter.ts`）**：收卡前补读压缩后的 `contextUsage`（串行阻塞命令的响应到达即压缩已提交，紧随其后的读数即压缩后真值）；`refreshContextUsage` 增返回本次真读到的占用并支持超时参数，补读 10s 上界，读不到即退化为只报前值，绝不编造释放量。
+2. **标题定型外移（`src/main/engine/compactionFormat.ts`）**：新增 `compactionCardTitleText(before, after, contextMax, isAuto)` 作各引擎共用的压缩卡标题定型入口 —— 前后齐全走 `formatCompactionTitle` 标准形态；缺后值只报前值；前值 0 或缺席退化为纯标记（契约 349）。
+3. **双端零改动**：`CompactionCardView` 本就按标准形态渲染，标题一改，桌面与手机同帧出指标行与释放徽标。
+
+### ④ 自动化测试与验证
+1. `src/main/engine/compactionFormat.test.ts` 新增 4 例（标准形态 / 缺后值不解析出 after 与释放 / 前值 0 或缺席退纯标记 / 无窗口上限走纯 token 形态）；
+2. `src/main/engine/omp/OmpAdapter.test.ts` 新增 4 例（手动标准形态 + 占用环回灌 / 补读失败只报前值 / 自动标准形态 / `tokensBefore:0` 不编造）；
+3. `test/conformance` 的 omp 压缩探针断言逐字钉死手动与自动两路标题；
+4. 定向 `src/main/engine/omp` 46 例、`test/conformance` 218 例、`compactionFormat` + `compactionHistory` 15 例、共享卡面 28 例全绿；`tsc` node / web / mobile / tests 四配置 0 错误；按契约 417 未跑全量。**待用户实测**：omp 会话触发一次压缩，卡面出「−X 已释放」与前后对比行。
