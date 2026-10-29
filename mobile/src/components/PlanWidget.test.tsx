@@ -100,13 +100,16 @@ describe('PlanWidget 移动端待办行条组件', () => {
     // 默认折叠：不含 open 类，aria-expanded 为 false
     expect(collapsible.classList.contains('open')).toBe(false);
     expect(expandBtn.getAttribute('aria-expanded')).toBe('false');
+    // 默认折叠：右侧箭头为向右（无 rotate-90），左侧为类别图标
+    const rightChevron = expandBtn.querySelector('span.h-5.w-5:last-child svg') as SVGElement;
+    expect(rightChevron.classList.contains('rotate-90')).toBe(false);
 
     // 点击展开
     act(() => {
       expandBtn.click();
     });
     expect(collapsible.classList.contains('open')).toBe(true);
-    expect(expandBtn.getAttribute('aria-expanded')).toBe('true');
+    expect(rightChevron.classList.contains('rotate-90')).toBe(true);
     expect(host.textContent).toContain('创建数据表');
     expect(host.textContent).toContain('编写控制器');
     // 验证展开项的图标插槽规格为 h-5 w-5，与 header 的折叠箭头插槽（h-5 w-5）同轴对齐，杜绝内容对号偏左
