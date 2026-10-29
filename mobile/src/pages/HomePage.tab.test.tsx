@@ -6,7 +6,7 @@ import { act } from 'react';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 
 import HomePage from './HomePage';
-import { useRemoteStore } from '../store/remoteStore';
+import { client, useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 
 describe('HomePage 顶部 Tab 切换测试', () => {
@@ -73,6 +73,83 @@ describe('HomePage 顶部 Tab 切换测试', () => {
 
     await act(async () => {
       root.unmount();
+    });
+  });
+
+  describe('待审批横幅点击：先对账再导航（幽灵卡收口）', () => {
+    const ghost = {
+      sessionId: 's-1',
+      requestId: 'req-1',
+      isQuestion: false,
+      title: '执行危险命令',
+      dangerous: false,
+      options: [],
+      createdAt: Date.now(),
+    };
+
+    /** 只放行 approval.list；其余 RPC 一律断连失败 —— 免得首页挂载那轮 refreshAll
+     *  用空快照把测试用例布置的 approvals 冲掉。 */
+    function mockApprovalList(value: unknown): void {
+      vi.spyOn(client, 'isConnected').mockReturnValue(true);
+      vi.spyOn(client, 'call').mockImplementation(((method: string) => {
+        if (method === 'approval.list') return Promise.resolve(value);
+        return Promise.reject(new Error('offline'));
+      }) as unknown as typeof client.call);
+    }
+
+    it('宿主快照里已经没有这张卡 → 清掉横幅并如实提示，不跳进没有卡的会话', async () => {
+      useRemoteStore.setState({ approvals: [ghost] as never });
+      mockApprovalList([]);
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(<HomePage />);
+      });
+      expect(container.textContent).toContain('等待授权审批');
+
+      const header = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('点击处理'),
+      );
+      expect(header, '横幅标题「点击处理」必须可点（真机事故：点了没反应）').toBeTruthy();
+      await act(async () => {
+        header!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(useRemoteStore.getState().approvals).toEqual([]);
+      expect(useRemoteStore.getState().toast?.message ?? '').toContain('已处理或已超时');
+      expect(location.hash, '已失效的审批不应导航').not.toBe('#session/s-1');
+      expect(container.textContent).not.toContain('等待授权审批');
+
+      await act(async () => {
+        root.unmount();
+      });
+    });
+
+    it('宿主仍有这张卡 → 导航到对应会话（不清空横幅）', async () => {
+      useRemoteStore.setState({ approvals: [ghost] as never });
+      mockApprovalList([ghost]);
+      const root = createRoot(container);
+      await act(async () => {
+        root.render(<HomePage />);
+      });
+
+      const row = Array.from(container.querySelectorAll('button')).find((b) =>
+        b.textContent?.includes('执行危险命令'),
+      );
+      expect(row).toBeTruthy();
+      await act(async () => {
+        row!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(location.hash).toBe('#session/s-1');
+      expect(useRemoteStore.getState().approvals.map((a) => a.requestId)).toEqual(['req-1']);
+
+      await act(async () => {
+        root.unmount();
+      });
     });
   });
 

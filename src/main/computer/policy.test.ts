@@ -19,6 +19,7 @@ import {
   toolDef,
   toolsForMode,
   truncate,
+  writeAllGrantKey,
 } from './policy';
 
 describe('工具清单与分级元数据', () => {
@@ -175,6 +176,22 @@ describe('本会话允许：记忆键 grantKey', () => {
     expect(grantKey('s1', toolDef('click')!)).not.toBe(grantKey('s1', toolDef('type')!));
     expect(grantKey('s1', toolDef('screenshot')!)).toBeUndefined();
     expect(grantKey('s1', toolDef('tree')!)).toBeUndefined();
+  });
+
+  it('域级键 `${sessionId}|computer:write`：与工具键不同域、按会话隔离、可被 deleteSession 清', () => {
+    const all = writeAllGrantKey('s1');
+    expect(all).toBe('s1|computer:write');
+    expect(all).toBe(writeAllGrantKey('s1'));
+    expect(all).not.toBe(writeAllGrantKey('s2'));
+    // 域级键不带工具名：任何工具的按工具键都不与它相等（两个命名空间互不覆盖）
+    for (const n of ['click', 'type', 'hotkey', 'scroll', 'launch']) {
+      expect(grantKey('s1', toolDef(n)!)).not.toBe(all);
+    }
+    const m = new GrantMemory();
+    m.add(all);
+    expect(m.has(all)).toBe(true);
+    expect(m.deleteSession('s1')).toBe(1);
+    expect(m.has(all)).toBe(false);
   });
 });
 

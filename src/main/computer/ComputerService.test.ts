@@ -71,13 +71,23 @@ async function waitRequests(send: Send, count: number): Promise<void> {
 }
 
 describe('本会话允许（allow_session）', () => {
-  it('审批卡选项：允许 / 本会话允许 / 拒绝（本会话允许居中，kind=allow_always）', async () => {
+  it('审批卡选项：允许 / 本会话允许 / 拒绝 顺序不变，域级「本会话允许全部」追加在最后', async () => {
     const { svc, send } = harness();
     const p = svc.execute('s1', 'click', { id: 1 });
     await waitRequests(send, 1);
     const req = requests(send)[0]!;
-    expect(req.options.map((o) => o.optionId)).toEqual(['allow', 'allow_session', 'reject']);
+    // 前三个位置是数字快捷键 1/2/3 的老手感：拒绝必须仍是第 3 个（插在它前面会让
+    // 按 3 从「拒绝」变成「放行全部」）。
+    expect(req.options.map((o) => o.optionId)).toEqual([
+      'allow',
+      'allow_session',
+      'reject',
+      'allow_session_all',
+    ]);
     expect(req.options[1]).toMatchObject({ name: '本会话允许', kind: 'allow_always' });
+    expect(req.options[3]).toMatchObject({ name: '本会话允许全部', kind: 'allow_always' });
+    // 域级档必须自述范围（默认仍按工具最小权限，这一档要讲清覆盖全部写动作）
+    expect((req.options[3] as { description?: string }).description).toContain('全部电脑写操作');
     svc.answerPermission(req.requestId, 'reject');
     expect((await p).isError).toBe(true);
   });
@@ -125,6 +135,71 @@ describe('本会话允许（allow_session）', () => {
     await waitRequests(send, 2);
     svc.answerPermission(requests(send)[1]!.requestId, 'allow');
     expect((await p2).isError).toBeUndefined();
+  });
+});
+
+describe('本会话允许全部（allow_session_all，域级授权）', () => {
+  it('一次授权覆盖全部写工具：click/type/hotkey/scroll/launch 不再弹卡', async () => {
+    const { svc, send } = harness();
+    const p1 = svc.execute('s1', 'click', { id: 1 });
+    await waitRequests(send, 1);
+    expect(svc.answerPermission(requests(send)[0]!.requestId, 'allow_session_all')).toBe(true);
+    expect((await p1).isError).toBeUndefined();
+
+    expect((await svc.execute('s1', 'click', { x: 1, y: 2 })).isError).toBeUndefined();
+    expect((await svc.execute('s1', 'type', { id: 3, text: 'abc' })).isError).toBeUndefined();
+    expect((await svc.execute('s1', 'hotkey', { keys: '^s' })).isError).toBeUndefined();
+    expect((await svc.execute('s1', 'scroll', { x: 1, y: 2, delta: -120 })).isError).toBeUndefined();
+    expect((await svc.execute('s1', 'launch', { name: 'notepad' })).isError).toBeUndefined();
+    expect(requests(send).length).toBe(1);
+  });
+
+  it('域级授权按会话隔离：回合结束不失效，别的会话不因它直通', async () => {
+    const { svc, send } = harness();
+    const p1 = svc.execute('s1', 'click', { id: 1 });
+    await waitRequests(send, 1);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow_session_all');
+    await p1;
+
+    // 回合结束只释放 write 占用，域级记忆保留 → 同会话继续直通
+    svc.releaseOwnerForSession('s1');
+    expect((await svc.execute('s1', 'hotkey', { keys: '^a' })).isError).toBeUndefined();
+    expect(requests(send).length).toBe(1);
+
+    // 另一会话：占用已释放，仍要审批（域级键按 sessionId 归键，不连带）
+    svc.releaseOwnerForSession('s1');
+    const p2 = svc.execute('s2', 'click', { id: 2 });
+    await waitRequests(send, 2);
+    svc.answerPermission(requests(send)[1]!.requestId, 'reject');
+    expect((await p2).isError).toBe(true);
+  });
+
+  it('releaseSession 清空域级记忆：之后重新审批', async () => {
+    const { svc, send } = harness();
+    const p1 = svc.execute('s1', 'click', { id: 1 });
+    await waitRequests(send, 1);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow_session_all');
+    await p1;
+
+    await svc.releaseSession('s1');
+    const p2 = svc.execute('s1', 'type', { id: 2, text: 'x' });
+    await waitRequests(send, 2);
+    svc.answerPermission(requests(send)[1]!.requestId, 'allow');
+    expect((await p2).isError).toBeUndefined();
+  });
+
+  it('锁屏硬拒不吃域级授权（安全底线）', async () => {
+    const { svc, send } = harness();
+    const p1 = svc.execute('s1', 'click', { id: 1 });
+    await waitRequests(send, 1);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow_session_all');
+    await p1;
+
+    svc.setLockResolver(() => true);
+    const denied = await svc.execute('s1', 'click', { id: 2 });
+    expect(denied.isError).toBe(true);
+    expect((denied.content[0] as { text: string }).text).toContain('锁屏');
+    expect(requests(send).length).toBe(1); // 未再弹卡，直接拒绝
   });
 });
 

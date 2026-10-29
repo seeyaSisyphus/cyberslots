@@ -19,7 +19,7 @@
 
 ## 分级审批闸口
 - 所有工具调用（含 MCP 转发）必经本类分级闸口：read 放行 / write 强制审批 / **锁屏下 write 直接拒**（`setLockResolver` 注入的 `isLocked()` 判定；Winlogon 安全桌面下 SendInput/UIA Invoke 静默丢失），不依赖引擎主动发起审批。
-- 审批频次精简：「本会话允许」记忆（按工具粒度）+ auto/yolo 免审批档可跳过；**plan 期间即使 auto/yolo 也照旧审批**（只读意图不直通，`isAutoApproveMode` 的 plan 轴，2026-08-12 两轴正交收口）；锁屏硬拒不吃记忆与直通（安全底线）。
+- 审批频次精简：「本会话允许」记忆分两档 —— **按工具粒度**（默认最小权限，`${sessionId}|tool:<name>`）与**域级「本会话允许全部」**（用户显式升级，`${sessionId}|computer:write` 覆盖全部 write）；另有 auto/yolo 免审批档可跳过；**plan 期间即使 auto/yolo 也照旧审批**（只读意图不直通，`isAutoApproveMode` 的 plan 轴，2026-08-12 两轴正交收口）；锁屏硬拒不吃记忆与直通（安全底线）。
 - 审批建模为 permission.request（origin `computer:` 前缀），应答由 SessionManager 按 requestId 前缀路由回本类；审批卡动作回放截图用 desktopCapturer 现抓。
 
 ## write 会话独占（桌面唯一，多会话互斥）
@@ -211,3 +211,25 @@
 - `npx vitest run src/main/computer/` 92/92 通过（`ComputerHost.test.ts` 10 例：planLinuxSidecar 六分支 + defaultRequestTimeoutMs 四例；契约 203 能红口径写入头注释）；`npm run typecheck` 全链通过。
 - 本机 X11 真机探针逐方法实测侧车全通过（list_windows / tree / click / type / hotkey / capture_window / launch）；日志回看 10-14 应用内真实会话已跑通全链路（大量 `ok:true`）。
 - **待用户实测**：应用内端到端闭环（设置开 computer use → 让 AI 跑 tree → 点元素 id → 截图验证）。
+
+## 2026-10-28 审批两档授权：按工具最小权限 + 域级「本会话允许全部」（功能设计遗漏补齐）
+
+> 用户在 pi 会话里跑电脑任务时发现 `activate → click → type → hotkey → scroll` 每换一种写工具就要重新授权一次（工具粒度记忆按 `${sessionId}|tool:<name>` 归键，允许 click ≠ 允许 type）。确认方向：**保留按工具的最小权限档**，另加一档只为本会话升级到整个电脑控制域的授权。
+
+### 实现
+
+- **两档记忆键并存（`src/main/computer/policy.ts`）**：按工具 `grantKey()` = `${sessionId}|tool:<name>`（默认，最小权限）；域级 `writeAllGrantKey()` = `${sessionId}|computer:write`（不带工具名，覆盖全部 write 及将来新增写工具；按会话前缀隔离，`releaseSession`/`stop` 的 `deleteSession` 一并清；只在内存、不持久化）。`ComputerService.execute()` 的直通判定改为「按工具键 **OR** 域级键」，锁屏硬拒仍先于记忆生效。
+- **审批卡第 4 档（`src/main/computer/ComputerService.ts`）**：选项 `allow_session_all`（`kind: 'allow_always'`，`description` 自述覆盖范围「本会话内放行全部电脑写操作（点击 / 键入 / 快捷键 / 启动程序）」）。**刻意追加在数组末尾**：桌面 PermissionSheet 按数组下标给数字快捷键（1/2/3 = 允许 / 本会话允许 / 拒绝），插在拒绝前面会让按 3 从「拒绝」变成「放行全部」。
+- **应答归键（`src/main/infra/approvalBroker.ts`）**：`ApprovalRequest` 增 `allKey`，`ALLOW_SESSION_ALL_OPTION_ID = 'allow_session_all'`；`answer()` 判通过并写 `allKey`（`allow_session_all` 不写按工具键）；未提供该档的服务（browser）行为不变。
+- **手机端四档布局（`mobile/src/components/ApprovalCard.tsx`）**：非提问卡动作超过 3 枚时改两列网格（`grid grid-cols-2`），避免单行 4 枚把中文标签挤成竖排两行；动作排序仍按契约 482（`allow_once > allow_always > 其余` 稳定排序）。
+- **不改的边界**：锁屏硬拒、write 会话独占、120s 审批超时、回合结束释放占用、会话关闭/stop 清记忆、auto/yolo 直通（引擎支持时）、plan 期间照旧审批；浏览器工具不覆盖（另有按站点/uid 的授权体系）。
+
+### 引擎覆盖面
+
+审批闸口在主进程 `ComputerService`，与引擎无关：接了电脑控制 MCP 的 `pi` / `codex` / `omp` / `claude` 共用同一张卡与同一套键；`kimi`（KAP 无 per-session MCP 注入面）/ `opencode`（共享 serve）/ `dsh`（共享 web）/ `antigravity`（冻结）电脑控制降级关闭，不会弹这张卡。pi 只有 `default` 权限档（引擎无逐工具审批面），因此这档对 pi 会话收益最大。
+
+### 验证
+
+- `npx vitest run src/main/computer/policy.test.ts src/main/infra/approvalBroker.test.ts src/main/computer/ComputerService.test.ts` → 93 例全绿；手机端 `ApprovalCard.test.tsx` 与桌面 `PermissionSheet.*` 同轮通过。
+- 新增用例：四档顺序（含「拒绝仍是第 3 位」）、一次授权覆盖 click/type/hotkey/scroll/launch、按会话隔离、回合结束不清记忆、`releaseSession` 清空域级记忆、锁屏硬拒不吃域级记忆、域级键与工具键不同域且可被 `deleteSession` 清。
+- **待用户实测**：真实会话点「本会话允许全部」后，后续写工具不再弹卡；换会话重新审批。

@@ -1110,6 +1110,7 @@ export const en: MobileTranslations = {
 
   // Approval
   approvalTitle: 'Operation Approval',
+  approvalGone: 'This approval was already handled or timed out. List refreshed.',
   dangerOp: 'High Risk Operation',
   allow: 'Allow',
   reject: 'Reject',

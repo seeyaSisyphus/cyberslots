@@ -936,4 +936,45 @@ describe('OMP 原生审批结算与按钮顺序', () => {
     root.unmount();
     host.remove();
   });
+
+  it('电脑控制四档（含「本会话允许全部」）：四枚动作齐全、顺序同契约，且走两列网格防挤成竖排', async () => {
+    const card: PendingApproval = {
+      sessionId: 'ses-computer',
+      requestId: 'computer:1',
+      isQuestion: false,
+      dangerous: true,
+      origin: 'computer',
+      title: '[桌面] 快捷键 Return',
+      createdAt: 1000,
+      options: [
+        { optionId: 'allow', name: '允许', kind: 'allow_once' },
+        { optionId: 'allow_session', name: '本会话允许', kind: 'allow_always' },
+        { optionId: 'allow_session_all', name: '本会话允许全部', kind: 'allow_always' },
+        { optionId: 'reject', name: '拒绝', kind: 'reject_once' },
+      ],
+    };
+    const { host, root } = await mount(card);
+
+    const actionBtns = Array.from(host.querySelectorAll('button')).filter((b) =>
+      ['允许', '本会话允许', '本会话允许全部', '拒绝'].includes(b.textContent ?? ''),
+    );
+    // 稳定排序：拒绝（其余）→ 两个 allow_always（保持下发顺序）→ 允许（allow_once 主操作最右）
+    expect(actionBtns.map((b) => b.textContent)).toEqual([
+      '拒绝',
+      '本会话允许',
+      '本会话允许全部',
+      '允许',
+    ]);
+    // 四枚动作必须走两列网格；单行 flex-1 会让「本会话允许全部」在手机上挤成两行。
+    const actionsBox = actionBtns[0]!.parentElement as HTMLElement;
+    expect(actionsBox.className).toContain('grid');
+    expect(actionsBox.className).toContain('grid-cols-2');
+    expect(actionsBox.className).not.toContain('flex-wrap');
+    for (const btn of actionBtns) {
+      expect(btn.className).not.toContain('flex-1');
+    }
+
+    root.unmount();
+    host.remove();
+  });
 });

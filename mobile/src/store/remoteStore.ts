@@ -360,6 +360,11 @@ interface RemoteStore extends PersistedState {
   onPaired: (token: string, deviceId: string, deviceName: string, info: { hostName: string; appVersion: string }) => void;
   unpair: () => void;
   refreshAll: (reason?: string) => Promise<boolean>;
+  /** 待审批快照对账（approval.list）：横幅/会话卡是「快照 + 推送」双源，断线期丢
+   *  一条 resolved 推送就会留下幽灵卡（真机事故：首页横幅挂着两张早已超时的浏览器
+   *  审批，两端都没有卡、点了也没反应）。成功即整表替换并返回新快照；失败/断连
+   *  返回 null（保持现值，绝不把页面刷成「无待审批」）。 */
+  reconcileApprovals: () => Promise<PendingApproval[] | null>;
   /** 落一条引擎生效进度（事件推送入口）：排队→归零且非降级时弹一次「已生效」。 */
   setSubagentApplyStatus: (status: SubagentApplyStatus) => void;
   /** 拉生效进度全量快照（连接 / 回前台刷新）：补齐断线期丢失的事件并清掉旧状态。
@@ -635,6 +640,12 @@ function isSessionBuried(sessionId: string): boolean {
  *  这份旧回包的 sessions 整表覆盖即让位（refreshAll 的其余投影照常落地，无人再补）。
  *  它管不到「归档成功但新请求尚未发出」的窗口，那段由墓碑拦截，两道闸互补。 */
 let sessionListEpoch = 0;
+
+/**
+ * 待审批对账在途句柄（单飞）：首页横幅点按、会话页与「有待审批时的低频轮询」
+ * 都会触发，重叠请求只会互相覆盖回包 —— 共用同一个在途 Promise。
+ */
+let approvalsReconcileInFlight: Promise<PendingApproval[] | null> | undefined;
 
 /**
  * 超窗状态解除即清关闭记忆（与桌面 chatStore.clearOverflowDismissIfResolved 同口径）：
@@ -950,6 +961,27 @@ export const useRemoteStore = create<RemoteStore>()(
           void get().refreshSubagentApplyStatus(); // 生效进度同理：只靠实时事件会漏掉断线窗口
         }
         return ok;
+      },
+
+      reconcileApprovals: () => {
+        if (!client.isConnected()) return Promise.resolve(null);
+        if (approvalsReconcileInFlight) return approvalsReconcileInFlight;
+        const run = (async (): Promise<PendingApproval[] | null> => {
+          try {
+            const list = await client.call<PendingApproval[]>('approval.list', undefined, 8_000);
+            // 形状守卫生效：回包不是数组（旧桌面/测试替身）时保持现值，别把横幅刷成空。
+            if (!Array.isArray(list)) return null;
+            set({ approvals: list });
+            return list;
+          } catch {
+            // 断连 / 限流 / 超时：保持现值 —— 由下一次推送或重连刷新纠正。
+            return null;
+          } finally {
+            approvalsReconcileInFlight = undefined;
+          }
+        })();
+        approvalsReconcileInFlight = run;
+        return run;
       },
 
       setSubagentApplyStatus: (status) => {

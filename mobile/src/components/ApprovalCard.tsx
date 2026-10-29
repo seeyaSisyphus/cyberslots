@@ -75,6 +75,10 @@ export function ApprovalCard({
     const rank = (kind: string): number => (kind === 'allow_once' ? 2 : kind === 'allow_always' ? 1 : 0);
     return rank(a.kind) - rank(b.kind);
   });
+  // 四枚以上动作（电脑控制的「本会话允许全部」档加入后）按两列网格排布：
+  // 单行四枚在手机宽度下会把中文标签挤成竖排两行（约 45px 文本宽），
+  // DOM 顺序不变（仍按 allow_once > allow_always > 其余稳定排序）。
+  const denseActions = actionOptions.length > 3;
   const isPlan = isPlanReviewSurface(card);
 
   // ── 计划批注（唯一实现 = usePlanAnnotation；桌面 PlanDocPanel 同源）──
@@ -759,7 +763,11 @@ export function ApprovalCard({
             </div>
           )}
 
-          <div className="mt-2 flex shrink-0 flex-wrap gap-1.5">
+          <div
+            className={`mt-2 shrink-0 ${
+              denseActions ? 'grid grid-cols-2 gap-1.5' : 'flex flex-wrap gap-1.5'
+            }`}
+          >
             {actionOptions.map((o) => {
               const main = Boolean(KIND_MAIN[o.kind]);
               return (
@@ -767,7 +775,7 @@ export function ApprovalCard({
                   key={o.optionId}
                   disabled={busy}
                   onClick={() => void respond(o.optionId)}
-                  className={`flex-1 rounded-full px-3 py-1.5 text-[12.5px] font-medium shadow-sm transition active:scale-[0.99] ${
+                  className={`${denseActions ? '' : 'flex-1'} rounded-full px-3 py-1.5 text-[12.5px] font-medium shadow-sm transition active:scale-[0.99] ${
                     main ? 'text-white' : 'border border-line bg-bg-panel text-ink-soft hover:bg-bg-hover'
                   }`}
                   style={

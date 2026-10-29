@@ -118,6 +118,19 @@ export default function App(): JSX.Element {
     setStatusBarThemeColor(statusBarColorFor(effectiveTheme));
   }, [effectiveTheme]);
 
+  // 待审批低频对账（幽灵卡清理）：手机端的待审批列表是「approval.list 快照 +
+  // approval.new/resolved 推送」双源 —— 断线 / 中继抖动丢掉一条 resolved 推送，
+  // 就会把已超时（或已在桌面答掉）的卡一直挂在首页横幅上，点进去两端都没有卡。
+  // 只要还有待审批就以 15s 周期与宿主对一次账（待审批为 0 时零开销）。
+  const hasPendingApprovals = useRemoteStore((s) => s.approvals.length > 0);
+  useEffect(() => {
+    if (!hasPendingApprovals) return;
+    const timer = window.setInterval(() => {
+      void useRemoteStore.getState().reconcileApprovals();
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [hasPendingApprovals]);
+
   // 未配对强制回 #pair —— 必须等 persist 水合完成再判定（F5 首帧 token 还是空）。
   useEffect(() => {
     if (!hydrated) return;

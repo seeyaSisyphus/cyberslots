@@ -40,15 +40,21 @@ export interface ApprovalRequest {
   envelope: EngineEventEnvelope;
   /** 「本会话允许」应答时写入记忆的键（grantKey 产出；undefined = 不可归键不记忆）。 */
   memKey?: string;
+  /** 「本会话允许全部」应答时写入的域级键（writeAllGrantKey 产出；undefined = 不提供该档）。 */
+  allKey?: string;
   /** devtoolsReadPolicy='session'：首次「本次允许」也自动写入域记忆（仅 browser 用）。 */
   grantOnAllow?: boolean;
 }
+
+/** 「本会话允许全部」的选项 id：一次应答写入域级键（覆盖该域全部工具）。 */
+export const ALLOW_SESSION_ALL_OPTION_ID = 'allow_session_all';
 
 interface PendingApproval {
   sessionId: string;
   resolve: (approved: boolean) => void;
   timer: NodeJS.Timeout;
   memKey?: string;
+  allKey?: string;
   grantOnAllow?: boolean;
 }
 
@@ -81,14 +87,16 @@ export class ApprovalBroker {
         resolve,
         timer,
         memKey: o.memKey,
+        allKey: o.allKey,
         grantOnAllow: o.grantOnAllow,
       });
     });
   }
 
-  /** SessionManager 应答路由的落点：'allow'/'allow_session' 判通过；'allow_session'
-   *  （或 grantOnAllow 的 'allow'）把本动作写入「本会话允许」记忆（有 memKey 可
-   *  归键时）。返回是否有匹配中的挂起审批（无则 false，供路由侧回退引擎通道）。 */
+  /** SessionManager 应答路由的落点：'allow'/'allow_session'/'allow_session_all' 判
+   *  通过；'allow_session'（或 grantOnAllow 的 'allow'）把本动作写入「本会话允许」
+   *  记忆（有 memKey 可归键时），'allow_session_all' 写入域级键（有 allKey 时）。
+   *  返回是否有匹配中的挂起审批（无则 false，供路由侧回退引擎通道）。 */
   answer(requestId: string, optionId?: string): boolean {
     const p = this.pending.get(requestId);
     if (!p) return false;
@@ -107,7 +115,17 @@ export class ApprovalBroker {
       this.cfg.grants.add(p.memKey);
       log.info(this.cfg.scope, '本会话允许已写入记忆', { memKey: p.memKey });
     }
-    p.resolve(optionId === 'allow' || optionId === 'allow_session');
+    // 域级授权：显式「本会话允许全部」才写 allKey（覆盖该域全部工具）。
+    // 没提供 allKey（该服务不开放这一档）时仍判通过，只是不记忆。
+    if (optionId === ALLOW_SESSION_ALL_OPTION_ID && p.allKey) {
+      this.cfg.grants.add(p.allKey);
+      log.info(this.cfg.scope, '本会话允许全部已写入记忆', { memKey: p.allKey });
+    }
+    p.resolve(
+      optionId === 'allow' ||
+        optionId === 'allow_session' ||
+        optionId === ALLOW_SESSION_ALL_OPTION_ID,
+    );
     return true;
   }
 

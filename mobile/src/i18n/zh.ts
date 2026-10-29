@@ -1113,6 +1113,7 @@ export const zh: MobileTranslations = {
 
   // Approval
   approvalTitle: '操作审批',
+  approvalGone: '该审批已处理或已超时，列表已刷新',
   dangerOp: '高风险操作',
   allow: '允许执行',
   reject: '拒绝',

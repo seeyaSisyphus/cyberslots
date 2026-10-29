@@ -12,8 +12,9 @@
  * 3. 客户端出口统一钩子：所有工具调用（含 MCP 转发来的）必经本类的分级
  *    闸口 —— read 放行 / write 强制审批 / 锁屏下 write 直接拒绝（锁屏状态
  *    由 setLockResolver 注入的解析器判定），不依赖引擎主动发起审批；审批
- *    频次精简：审批卡「本会话允许」记忆（按工具粒度）与 auto/yolo 免审批
- *    档直通可跳过审批，锁屏硬拒不吃记忆与直通（安全底线）；
+ *    频次精简：审批卡两档「本会话允许」记忆 —— 按工具粒度（默认最小权限）与
+ *    域级「本会话允许全部」（用户显式升级，覆盖全部 write 工具）—— 以及
+ *    auto/yolo 免审批档直通可跳过审批，锁屏硬拒不吃记忆与直通（安全底线）；
  *    write 会话独占（桌面唯一，多会话互斥）：首个过闸 write 的会话获取占用
  *    （ownerSessionId 内存态），非 owner 的 write 连闸口都过不了（直接报错
  *    含占用会话标识与预计释放时间）；read（tree/screenshot）任何会话可用不
@@ -60,7 +61,7 @@ import { log } from '../log/logger';
 import { sleep } from '../util/async';
 import { findFreePort } from '../util/net';
 import { ActingLedger } from '../actingLedger';
-import { ApprovalBroker } from '../infra/approvalBroker';
+import { ALLOW_SESSION_ALL_OPTION_ID, ApprovalBroker } from '../infra/approvalBroker';
 import { MCP_CALL_BODY_MAX, McpLoopback } from '../infra/mcpLoopback';
 import { COMPUTER_MCP as MCP_SERVER } from '../infra/mcpServerScript';
 import { ComputerHost } from './ComputerHost';
@@ -78,6 +79,7 @@ import {
   toolDef,
   toolsForMode,
   truncate,
+  writeAllGrantKey,
   type ComputerToolDef,
 } from './policy';
 
@@ -715,18 +717,21 @@ export class ComputerService {
           return textResult(ownership.reason, true);
         }
         const memKey = grantKey(sessionId, def);
+        const allKey = writeAllGrantKey(sessionId);
         const sessInfo = this.sessionInfo?.(sessionId);
         const autoMode = isAutoApproveMode(sessInfo?.permissionMode, sessInfo?.planMode);
-        const remembered = !!memKey && this.grants.has(memKey);
+        // 两档记忆：本会话允许（按工具粒度）与本会话允许全部（域级，覆盖全部 write）。
+        const toolRemembered = !!memKey && this.grants.has(memKey);
+        const allRemembered = this.grants.has(allKey);
         // 锁屏硬拒在 decideGate 层先生效，不受记忆与免审批档影响（安全底线）。
-        if (autoMode || remembered) {
+        if (autoMode || toolRemembered || allRemembered) {
           if (autoMode) {
             log.info('computer', '免审批档直通：跳过审批直接执行', { tool: def.name, tier: def.tier, mode: sessInfo?.permissionMode, sessionId });
           } else {
-            log.debug('computer', 'session 记忆命中：跳过审批直接执行', { tool: def.name, memKey });
+            log.debug('computer', 'session 记忆命中：跳过审批直接执行', { tool: def.name, memKey, allGranted: !toolRemembered && allRemembered });
           }
         } else {
-          const approved = await this.requestApproval(sessionId, def, args, summary, gate.reason, memKey);
+          const approved = await this.requestApproval(sessionId, def, args, summary, gate.reason, memKey, allKey);
           if (!approved) {
             error = '用户拒绝或审批超时';
             return textResult(`动作被拒绝：${summary}`, true);
@@ -1075,8 +1080,9 @@ export class ComputerService {
   /**
    * 写动作审批：复用 PermissionSheet 通道（permission.request，origin:'computer'；
    * requestId 前缀 `computer:` 供 SessionManager 路由回本类）。无会话上下文时
-   * 写动作直接拒绝（fail closed）。memKey 为「本会话允许」应答时写入记忆的键
-   * （见 policy.grantKey）。
+   * 写动作直接拒绝（fail closed）。memKey / allKey 分别为「本会话允许」（按工具
+   * 粒度）与「本会话允许全部」（域级，见 policy.grantKey / policy.writeAllGrantKey）
+   * 应答时写入记忆的键。
    */
   private async requestApproval(
     sessionId: string,
@@ -1085,6 +1091,7 @@ export class ComputerService {
     summary: string,
     reason: string,
     memKey?: string,
+    allKey?: string,
   ): Promise<boolean> {
     if (!sessionId || !this.target || this.target.isDestroyed()) {
       log.warn('computer', 'write action denied: no session context for approval', { tool: def.name });
@@ -1106,22 +1113,34 @@ export class ComputerService {
           { optionId: 'allow', name: L('允许', 'Allow'), kind: 'allow_once' },
           { optionId: 'allow_session', name: L('本会话允许', 'Allow for session'), kind: 'allow_always' },
           { optionId: 'reject', name: L('拒绝', 'Reject'), kind: 'reject_once' },
+          // 域级授权追加在**最后**：桌面卡片按数组下标给数字快捷键（1/2/3=允许/本会话
+          // 允许/拒绝），插在拒绝之前会让按 3 的老手感从「拒绝」变成「放行全部」。
+          // 只在用户显式选择时生效（默认仍是按工具的最小权限档）。
+          {
+            optionId: ALLOW_SESSION_ALL_OPTION_ID,
+            name: L('本会话允许全部', 'Allow all for session'),
+            kind: 'allow_always',
+            description: L(
+              '本会话内放行全部电脑写操作（点击 / 键入 / 快捷键 / 启动程序），换会话或重启后失效',
+              'Approve every desktop write action for this session (click / type / hotkey / launch); resets when the session ends',
+            ),
+          },
         ],
         origin: 'computer',
         computerAction: preview,
       },
     };
     // 发送/挂起/超时收尾统一交给 ApprovalBroker（叶子模块，见 infra/approvalBroker）。
-    const approved = this.broker.request({ sessionId, envelope, memKey });
+    const approved = this.broker.request({ sessionId, envelope, memKey, allKey });
     log.info('computer', 'approval requested', { requestId, sessionId, tool: def.name, tier: def.tier });
     return approved;
   }
 
   /** SessionManager 应答路由的落点（requestId 前缀 `computer:` 已被拦截判定）。
-   *  optionId 原样透传（与 BrowserService 同语义）：'allow'/'allow_session'
-   *  判通过，'allow_session' 额外把本动作写入「本会话允许」记忆（有 memKey
-   *  可归键时）。返回是否有匹配中的挂起审批（无则 false，供路由侧回退引擎
-   *  通道）。 */
+   *  optionId 原样透传（与 BrowserService 同语义）：'allow'/'allow_session'/
+   *  'allow_session_all' 判通过；'allow_session' 把本动作写入「本会话允许」记忆
+   *  （按工具粒度），'allow_session_all' 写入域级记忆（覆盖全部 write 工具）。
+   *  返回是否有匹配中的挂起审批（无则 false，供路由侧回退引擎通道）。 */
   answerPermission(requestId: string, optionId?: string): boolean {
     return this.broker.answer(requestId, optionId);
   }

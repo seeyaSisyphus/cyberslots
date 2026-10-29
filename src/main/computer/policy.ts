@@ -419,6 +419,20 @@ export function grantKey(sessionId: string, def: ComputerToolDef): string | unde
   return `${sessionId}|tool:${def.name}`;
 }
 
+/**
+ * 「本会话允许全部电脑操作」域级授权记忆键：`${sessionId}|computer:write`。
+ *
+ * 与按工具粒度的 {@link grantKey} **并存**（默认仍是最小权限、只在用户显式
+ * 选择「本会话允许」时放行单个工具）：用户在审批卡上显式点「本会话允许全部」
+ * 才写这个键，之后本会话内全部 write 工具直通 —— 键不带工具名，因此也覆盖
+ * 将来新增的写工具。按会话隔离（`${sessionId}|` 前缀，releaseSession / stop
+ * 的 deleteSession 一并清），只在内存里、不持久化；锁屏硬拒在 decideGate 层
+ * 先生效，不吃本记忆。
+ */
+export function writeAllGrantKey(sessionId: string): string {
+  return `${sessionId}|computer:write`;
+}
+
 // ---------------------------------------------------------- 摘要（日志/审批卡共用）
 
 /** 点击类动作目标：优先元素 id，其次坐标。 */

@@ -3,7 +3,8 @@
  *
  * 覆盖：
  *  · 超时收尾：resolve(false) + permission.resolved（optionId undefined）解锁卡片；
- *  · 应答：allow/allow_session 判定、allow_session 与 grantOnAllow 的「本会话允许」写记忆；
+ *  · 应答：allow/allow_session/allow_session_all 判定、allow_session 与 grantOnAllow 的
+ *    「本会话允许」写记忆、allow_session_all 的域级键（allKey）写记忆；
  *  · 未知 requestId 返回 false（路由回退引擎通道）、应答后定时器不再二次收尾；
  *  · 会话回收只拒该会话、rejectAll 全拒、pendingCount 生命周期；
  *  · 回收路径必须清定时器：推进时钟后不得再冒第二条 permission.resolved；
@@ -21,7 +22,7 @@ vi.mock('../log/logger', () => ({
 
 import type { EngineEventEnvelope } from '@shared/types';
 
-import { ApprovalBroker, type ApprovalBrokerCfg } from './approvalBroker';
+import { ALLOW_SESSION_ALL_OPTION_ID, ApprovalBroker, type ApprovalBrokerCfg } from './approvalBroker';
 import { GrantMemory } from './approvalGate';
 
 function envelope(sessionId: string, requestId: string): EngineEventEnvelope {
@@ -180,6 +181,46 @@ describe('「本会话允许」记忆写入', () => {
     broker.answer('browser:2', 'allow');
     await p2;
     expect(grants.size).toBe(1);
+  });
+});
+
+describe('「本会话允许全部」域级记忆写入（allow_session_all）', () => {
+  it('allow_session_all + allKey → 判通过并写域级键（不写按工具键）', async () => {
+    const { broker, grants, sent } = harness();
+    const p = broker.request({
+      sessionId: 's1',
+      envelope: envelope('s1', 'computer:1'),
+      memKey: 's1|tool:click',
+      allKey: 's1|computer:write',
+    });
+    expect(broker.answer('computer:1', ALLOW_SESSION_ALL_OPTION_ID)).toBe(true);
+    await expect(p).resolves.toBe(true);
+    expect(grants.has('s1|computer:write')).toBe(true);
+    expect(grants.has('s1|tool:click')).toBe(false);
+    expect(resolved(sent)).toEqual([{ requestId: 'computer:1', optionId: 'allow_session_all' }]);
+  });
+
+  it('allow_session 不写域级键；allow_session_all 未提供 allKey 时仍判通过（仅不记忆）', async () => {
+    const { broker, grants } = harness();
+    const p1 = broker.request({
+      sessionId: 's1',
+      envelope: envelope('s1', 'computer:1'),
+      memKey: 's1|tool:click',
+      allKey: 's1|computer:write',
+    });
+    broker.answer('computer:1', 'allow_session');
+    await p1;
+    expect(grants.has('s1|computer:write')).toBe(false);
+
+    const p2 = broker.request({
+      sessionId: 's1',
+      envelope: envelope('s1', 'computer:2'),
+      memKey: 's1|tool:type',
+    });
+    expect(broker.answer('computer:2', ALLOW_SESSION_ALL_OPTION_ID)).toBe(true);
+    await expect(p2).resolves.toBe(true);
+    expect(grants.size).toBe(1); // 只有上面的 s1|tool:click
+    expect(grants.has('s1|tool:type')).toBe(false);
   });
 });
 

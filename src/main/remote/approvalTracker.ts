@@ -10,6 +10,9 @@
 import type { EngineEventEnvelope, SessionMeta } from '@shared/types';
 import { isRemoteVisible, type PendingApproval } from '@shared/remote';
 
+/** 工具类审批卡寿命上界：服务侧 120s 超时 + 10s 余量（见 pruneExpiredToolCards）。 */
+export const TOOL_APPROVAL_MAX_AGE_MS = 130_000;
+
 /** dangerous 判定：browser → write/navigate/sensitive/values/includeBody；computer → write。 */
 function isDangerous(env: EngineEventEnvelope): boolean {
   const ev = env.event;
@@ -137,8 +140,33 @@ export class ApprovalTracker {
     return removed;
   }
 
-  /** 内存快照：按 createdAt 升序（最旧最急）。 */
-  list(): PendingApproval[] {
+  /**
+   * 工具类审批卡（origin browser / computer）的寿命上界。
+   *
+   * 这两个服务对挂起审批有 **120s 硬超时**（BrowserService / ComputerService 的
+   * `APPROVAL_TIMEOUT_MS`），到点必然收尾并发 `permission.resolved` —— 但那条
+   * 推送可能因手机断线 / 中继抖动丢失（真机事故：手机端首页横幅挂着两张早已
+   * 超时的浏览器审批，点进去两端都没有卡，桌面上也没有「可以答的审批」）。
+   * 清账不能全押在推送上，这里按「创建时刻 + 超时 + 10s 余量」兜底淘汰，
+   * 保证 `approval.list` 不会长期返回幽灵卡。
+   *
+   * 引擎侧审批（origin engine / 缺省）**没有超时**、用户可能隔几小时才答，
+   * 绝不按时间淘汰 —— 按时间清会让「慢慢看再答」变成永远答不了。
+   */
+  pruneExpiredToolCards(now: number = Date.now()): PendingApproval[] {
+    const removed: PendingApproval[] = [];
+    for (const [key, card] of [...this.items]) {
+      if (card.origin !== 'browser' && card.origin !== 'computer') continue;
+      if (now - card.createdAt <= TOOL_APPROVAL_MAX_AGE_MS) continue;
+      this.items.delete(key);
+      removed.push(card);
+    }
+    return removed;
+  }
+
+  /** 内存快照：先淘汰超过寿命上界的工具类审批卡，再按 createdAt 升序（最旧最急）。 */
+  list(now: number = Date.now()): PendingApproval[] {
+    this.pruneExpiredToolCards(now);
     return [...this.items.values()].sort((a, b) => a.createdAt - b.createdAt);
   }
 }

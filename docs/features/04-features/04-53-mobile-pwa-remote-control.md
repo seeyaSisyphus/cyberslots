@@ -1404,3 +1404,31 @@ mobile nav result:   0（未在版）   mobile asset result: 0（未在版）
 
 - `npm run typecheck` exit 0（node/web/mobile + 全门禁）；定向 17 文件 / 137 例全绿，修复后 4 文件 / 45 例全绿；契约 203 能红自检（去 `imageDatas` 剥离 / 去 `screencastInput.enabled:false` / `initRemoteSafely` 上抛均精准转红）；`scope:check` 本会话 10 文件零越界（108 项为其他会话在途改动）；opus 总审核 pass（0 blocker / 0 major / 0 minor，2 条建议）；按契约 417 未跑全量。
 - **待用户实测**：模拟远程装配失败（损坏 hostSecret / 证书目录）后桌面正常出窗、通知中心一条 error、设置页显示「远程不可用」且无假成功；PWA 杀后台 / F5 后 queues/drafts/draftFiles/locallyRead 水合无回归；旧桌面 + 新手机长会话「加载更早消息」-32601 回退正常。
+
+## 47. 手机端待审批幽灵卡收口：工具类审批卡寿命上界 + 快照对账 + 横幅可点（2026-10-28，功能设计遗漏收口）
+
+> 用户报障：手机首页横幅显示「2 个操作等待授权审批」，点进去桌面中控台与双端对话里都没有卡，点横幅也没反应。
+
+### 根因
+
+- 桌面日志证实那两条是 **browser 工具审批**（`new_page` / `navigate_page`），均在 **120s** 无人应答后超时收尾（`BrowserService.APPROVAL_TIMEOUT_MS`）。`ApprovalTracker` 只靠 `permission.resolved` 事件删卡，而该推送落进手机断连 / 中继抖动窗口就丢了 → `approval.list` 持续返回早已超时的幽灵卡。
+- 手机端 `remoteStore.approvals` 只有「推送 + 整轮 refreshAll 快照」两个更新源，没有自愈节拍；横幅标题「点击处理」当时是不可点的 `<span>`，只有行是按钮 → 「点了没反应」。
+- 判据：**功能设计遗漏** —— 远程待审批投影未规划「推送丢失时的权威对账」，也未给有硬超时的工具类审批卡设寿命上界。
+
+### 改法
+
+- **工具卡寿命上界（`src/main/remote/approvalTracker.ts`）**：`list()` 先调 `pruneExpiredToolCards()`，淘汰 `origin` 为 `browser` / `computer` 且「创建 > `TOOL_APPROVAL_MAX_AGE_MS`（130s = 服务侧 120s 超时 + 10s 余量）」的卡；引擎侧审批（origin engine / 缺省）**永不按时间淘汰**（用户可能隔几小时才答）。边界只吃「超过」，恰好 130s 仍保留。
+- **手机端快照对账（`mobile/src/store/remoteStore.ts`）**：新增 `reconcileApprovals()` —— `approval.list` 单飞（共用在途 Promise）、成功整表替换并返回快照；失败 / 断连 / 回包非数组一律返回 null 且保持现值（绝不把页面误刷成「无待审批」）。
+- **低频对账（`mobile/src/App.tsx`）**：存在未决卡时每 15s 调一次 `reconcileApprovals()`（为 0 时零开销）。
+- **横幅可点 + 先对账再导航（`mobile/src/pages/HomePage.tsx`）**：标题行改为按钮，与每行共用 `openApprovalTarget()`：先对账，卡仍在 → 导航到该会话；卡已失效 → 清掉横幅并提示 `approvalGone`（「该审批已处理或已超时，列表已刷新」）；对账失败（离线 / 限流）才退回本地缓存导航。
+- i18n：`mobile/src/i18n/{zh,en,types}.ts` 增 `approvalGone`。
+
+### 涉及文件
+
+`src/main/remote/approvalTracker.ts` / `approvalTracker.test.ts` / `mobile/src/store/remoteStore.ts` / `remoteStore.approvalsReconcile.test.ts`（新）/ `mobile/src/App.tsx` / `mobile/src/pages/HomePage.tsx` / `HomePage.tab.test.tsx` / `mobile/src/i18n/{zh,en,types}.ts`
+
+### 验证
+
+- `npx vitest run src/main/remote/approvalTracker.test.ts mobile/src/store/remoteStore.approvalsReconcile.test.ts mobile/src/pages/HomePage.tab.test.tsx` → 14 例全绿（含 130s 边界、引擎卡不淘汰、空快照清卡、失败保现值、断连不打 RPC、形状异常、单飞、失效提示与导航两态）。
+- 隔离配置下 node / mobile 双端 tsc 0 error；`ui-guard` / `hooks-guard` 通过。
+- **待用户实测**：桌面重启 + 手机端部署后，工具审批超时后横幅应在 ≤15s 内消失；点失效项应给出提示而不是静默。

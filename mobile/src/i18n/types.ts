@@ -1061,6 +1061,8 @@ export interface MobileTranslations {
 
   // Approval
   approvalTitle: string;
+  /** 首页横幅/会话审批点按后对账发现该卡已失效（已答或已超时）时的提示。 */
+  approvalGone: string;
   dangerOp: string;
   allow: string;
   reject: string;
