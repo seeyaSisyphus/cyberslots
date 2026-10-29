@@ -217,6 +217,7 @@ export const zh: MobileTranslations = {
   engine: '引擎',
   model: '模型',
   modelSearchPlaceholder: '搜索模型…',
+  engineSearchPlaceholder: '搜索引擎…',
   thinking: '思考深度',
   permission: '权限模式',
   workspace: '工作区',

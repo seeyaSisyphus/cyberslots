@@ -259,6 +259,7 @@ export function RaceSettingsPanel({
                 value={race.defaultDesignateStrategy ?? 'adoptA'}
                 options={strategyOptions}
                 onChange={(defaultDesignateStrategy) => commit({ race: { defaultDesignateStrategy } })}
+                textOverflow="fade"
                 className="w-full min-w-[170px] max-w-[220px]"
               />
             </Row>
@@ -285,6 +286,8 @@ export function RaceSettingsPanel({
                     disabled={options.frozen}
                     onChange={(engine) => patchRole(role, { engine: engine as SharedEngineId, modelId: '', effort: '' })}
                     placeholder={engineDisplayLabel(cfg.engine)}
+                    searchPlaceholder={t('engineSearchPlaceholder')}
+                    textOverflow="fade"
                     className="w-full"
                   />
                   <MobileSelect
@@ -294,6 +297,8 @@ export function RaceSettingsPanel({
                     disabled={options.frozen}
                     onChange={(modelId) => patchRole(role, { modelId, effort: '' })}
                     placeholder={t('raceFollowEngineDefault')}
+                    searchPlaceholder={t('modelSearchPlaceholder')}
+                    textOverflow="fade"
                     className="w-full"
                     listStyle="model"
                   />
@@ -304,6 +309,7 @@ export function RaceSettingsPanel({
                     disabled={options.frozen || options.efforts.length <= 1}
                     onChange={(effort) => patchRole(role, { effort })}
                     placeholder={t('raceEffortDefaultMax')}
+                    textOverflow="fade"
                     className="w-full"
                   />
                 </div>

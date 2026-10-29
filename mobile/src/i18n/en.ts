@@ -217,6 +217,7 @@ export const en: MobileTranslations = {
   engine: 'Engine',
   model: 'Model',
   modelSearchPlaceholder: 'Search models…',
+  engineSearchPlaceholder: 'Search engines…',
   thinking: 'Thinking',
   permission: 'Permission',
   workspace: 'Workspace',

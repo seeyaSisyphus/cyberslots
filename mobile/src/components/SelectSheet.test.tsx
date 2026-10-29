@@ -129,4 +129,100 @@ describe('SelectSheet 移动端选择器抽屉与系统返回键拦截', () => {
     pushSpy.mockRestore();
     backSpy.mockRestore();
   });
+
+  it('SelectSheet 搜索输入框在未指定 searchPlaceholder 时按 title 智能区分引擎与模型', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const engineOptions = [
+      { value: 'claude', label: 'Claude Code' },
+      { value: 'omp', label: 'Oh My Pi' },
+      { value: 'dsh', label: 'DeepSeek Harness' },
+      { value: 'kimi', label: 'Kimi Code' },
+      { value: 'codex', label: 'Codex' },
+      { value: 'opencode', label: 'opencode' },
+      { value: 'pi', label: 'Pi' },
+    ];
+
+    await act(async () => {
+      root.render(
+        <SelectSheet
+          open={true}
+          portal={false}
+          onClose={vi.fn()}
+          title="裁判 · 引擎"
+          value="kimi"
+          options={engineOptions}
+          onChange={vi.fn()}
+        />,
+      );
+    });
+
+    const input = host.querySelector('input');
+    expect(input).toBeTruthy();
+    expect(input?.placeholder).toBe('搜索引擎…');
+
+    // 切换为模型标题
+    await act(async () => {
+      root.render(
+        <SelectSheet
+          open={true}
+          portal={false}
+          onClose={vi.fn()}
+          title="裁判 · 模型"
+          value="kimi"
+          options={engineOptions}
+          onChange={vi.fn()}
+        />,
+      );
+    });
+    expect(host.querySelector('input')?.placeholder).toBe('搜索模型…');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('MobileSelect 支持 textOverflow="fade" 渲染 fade-text-right，默认保持 truncate', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const options = [{ value: 'v', label: 'DeepSeek Harness' }];
+
+    // 1. 默认 textOverflow 为 truncate
+    await act(async () => {
+      root.render(
+        <MobileSelect
+          title="引擎"
+          value="v"
+          options={options}
+          onChange={vi.fn()}
+        />,
+      );
+    });
+    const defaultSpan = host.querySelector('button span');
+    expect(defaultSpan?.className).toContain('truncate');
+    expect(defaultSpan?.className).not.toContain('fade-text-right');
+
+    // 2. textOverflow="fade" 时渲染 fade-text-right
+    await act(async () => {
+      root.render(
+        <MobileSelect
+          title="引擎"
+          value="v"
+          options={options}
+          onChange={vi.fn()}
+          textOverflow="fade"
+        />,
+      );
+    });
+    const fadeSpan = host.querySelector('button span');
+    expect(fadeSpan?.className).toContain('fade-text-right');
+    expect(fadeSpan?.className).not.toContain('truncate');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
 });

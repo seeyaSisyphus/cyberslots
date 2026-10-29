@@ -459,6 +459,7 @@ export default function RaceTuneSheet({
             value={drafts[pickerRole]?.engine ?? ''}
             options={engineOptionsFor(pickerRole)}
             searchable={false}
+            searchPlaceholder={t('engineSearchPlaceholder')}
             onChange={(v) => pickEngine(v)}
           />
           <SelectSheet
@@ -469,6 +470,7 @@ export default function RaceTuneSheet({
             options={modelOptionsFor(pickerRole)}
             emptyText={t('raceFireModelEmpty')}
             listStyle="model"
+            searchPlaceholder={t('modelSearchPlaceholder')}
             onChange={(v) => pickModel(v)}
           />
           <SelectSheet

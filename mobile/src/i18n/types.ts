@@ -218,6 +218,7 @@ export interface MobileTranslations {
   engine: string;
   model: string;
   modelSearchPlaceholder: string;
+  engineSearchPlaceholder: string;
   thinking: string;
   permission: string;
   workspace: string;

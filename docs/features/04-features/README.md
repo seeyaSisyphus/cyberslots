@@ -1,4 +1,4 @@
-本章 320 个功能模块（编号至 4.338）已按模块拆分为独立文件：
+本章 322 个功能模块（编号至 4.340）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -322,3 +322,5 @@
 | 4.336 Pi 引擎接入（官方 `@earendil-works/pi-coding-agent` 1.4 严格 LF RPC · 原生模型/思考/steer/fork/compact/MCP/扩展 UI · 能力三态与缺席面 · CLI identity 目录缓存 + revision 对账 · 双端权限/目录/自由文本保真 · 官方三色像素 π 图标 · 契约 477/478） | [04-336-pi-engine.md](04-336-pi-engine.md) |
 | 4.337 双端模型选择列表统一复用（`@shared/modelCatalog` 短名/provider 分组/搜索/当前值兜底/隐藏过滤单一真源 + `shared-ui/ModelList` 唯一渲染件 · 桌面 10 面 + 手机 10 面接线 · wire 加法字段 `provider`/`providerLabel`/`providerNames` · 契约 102/455）**＋2026-10-28 kimi 统一子代理入口补齐**（手机 `modelOptionsFromWire` / 桌面快照经卡表传 `snap` 走 `enumerateRoleModelOptions`，收口「只换渲染件没接派生」） | [04-337-model-list-unified-reuse.md](04-337-model-list-unified-reuse.md) |
 | 4.338 移动端首页与对话页交互与视觉精致度收口（大组两步加速全展 · 活跃会话绝对豁免 · 独立悬浮行条 · 文件编辑卡轻量降噪 · 桌面级同心圆钮与发送状态同构） | [04-338-mobile-home-and-session-ux-refine.md](04-338-mobile-home-and-session-ux-refine.md) |
+| 4.339 双端「后台运行中」统一归入进行中（看板分桶 · 侧栏筛选 · 萌宠态势 · 手机端排序与星轨环 · `isBackgroundRunning` 单一判据） | [04-339-dual-end-background-running-lane-and-orbit-parity.md](04-339-dual-end-background-running-lane-and-orbit-parity.md) |
+| 4.340 移动端赛马设置引擎搜索占位符与角色配置药丸文本渐变羽化（消除硬省略号 · 搜索引擎占位分流 · MobileSelect textOverflow="fade" · 契约 490） | [04-340-mobile-race-settings-search-placeholder-and-text-fade.md](04-340-mobile-race-settings-search-placeholder-and-text-fade.md) |

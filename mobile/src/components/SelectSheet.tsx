@@ -65,6 +65,14 @@ export function SelectSheet<T extends string = string>({
   // 选项较多（>= 7）且未显式指定 searchable 时，自动启用搜索
   const enableSearch = searchable ?? options.length >= 7;
 
+  const effectiveSearchPlaceholder = useMemo(() => {
+    if (searchPlaceholder) return searchPlaceholder;
+    if (title && (title.includes(t('engine')) || title.toLowerCase().includes('engine'))) {
+      return t('engineSearchPlaceholder');
+    }
+    return t('modelSearchPlaceholder');
+  }, [searchPlaceholder, title, t]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return options;
@@ -126,7 +134,7 @@ export function SelectSheet<T extends string = string>({
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={searchPlaceholder || t('modelSearchPlaceholder')}
+              placeholder={effectiveSearchPlaceholder}
               className="w-full rounded-xl border border-line bg-bg-input py-2 pl-9 pr-8 text-[12.5px] text-ink outline-none transition focus:border-accent"
             />
             {query && (
@@ -214,6 +222,8 @@ export interface MobileSelectProps<T extends string = string> {
   listStyle?: 'default' | 'model';
   renderTrigger?: (selected: SelectOption<T> | undefined, openSheet: () => void) => ReactNode;
   portal?: boolean;
+  /** 文本截断呈现风格：`truncate` = 省略号（默认）；`fade` = 结尾渐变羽化（去省略号多显示文字） */
+  textOverflow?: 'truncate' | 'fade';
 }
 
 export function MobileSelect<T extends string = string>({
@@ -231,6 +241,7 @@ export function MobileSelect<T extends string = string>({
   listStyle = 'default',
   renderTrigger,
   portal = true,
+  textOverflow = 'truncate',
 }: MobileSelectProps<T>): JSX.Element {
   const [open, setOpen] = useState(false);
   const selected = useMemo(() => options.find((o) => o.value === value), [options, value]);
@@ -256,7 +267,11 @@ export function MobileSelect<T extends string = string>({
               : 'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-[12px] text-ink shadow-sm'
           } ${disabled ? 'opacity-40 cursor-not-allowed' : ''} ${className}`}
         >
-          <span className="min-w-0 flex-1 truncate text-left font-mono">
+          <span
+            className={`min-w-0 flex-1 text-left font-mono ${
+              textOverflow === 'fade' ? 'fade-text-right' : 'truncate'
+            }`}
+          >
             {selected ? selected.label : placeholder || value || '—'}
           </span>
           <ChevronDown size={13} className="shrink-0 text-ink-faint" />
