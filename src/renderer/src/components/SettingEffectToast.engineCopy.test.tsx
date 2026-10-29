@@ -129,6 +129,25 @@ describe('SettingEffectToast 模型项文案（共享生效判定）', () => {
 });
 
 /**
+ * 权限项文案的**时机口径**必须与真实实现一致（判定见 @shared/permissionSwitchEffect）。
+ *
+ * 事故形态：omp 文案写「切换会取消当前回合并重启引擎续接」，而实现是回合**收尾后**
+ * 才重启（`OmpApprovalMode.turnSettled`）—— 用户会以为回合被打断；codex 文案让人以为
+ * 本回合就翻转，而审批策略在 `turn/start` 时随回合固定。
+ */
+describe('权限项生效时机文案（与真实实现对齐）', () => {
+  it('★ omp 不得声称取消当前回合；必须点明「回合结束」与 YOLO 即时放行', () => {
+    expect(zh.settingEffectPermOmp).not.toContain('取消当前回合');
+    expect(zh.settingEffectPermOmp).toContain('回合结束');
+    expect(zh.settingEffectPermOmp).toContain('YOLO');
+  });
+
+  it('★ codex 明示「本回合仍按旧策略」（审批策略随 turn/start 固定）', () => {
+    expect(zh.settingEffectPermCodex).toContain('本回合仍按旧策略');
+  });
+});
+
+/**
  * 「系统提示词注入方式」说明的逐引擎取值（同一次借款清理带出）。
  *
  * dsh 曾落到尾支 `engineSystemPromptAppend`（「以追加方式注入引擎 system prompt」）——

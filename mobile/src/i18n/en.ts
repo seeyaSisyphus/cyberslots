@@ -755,6 +755,16 @@ export const en: MobileTranslations = {
   settingEffectSubagents: 'Applied: the engine restarted with the new configuration — your next message uses the new subagent models.',
   settingEffectModelHot: 'Hot-switched: the next model call uses the new model',
   settingEffectModelNextTurn: 'Applies on your next message',
+  settingEffectPermLive:
+    'Applied immediately: later approvals use the new permission mode; pending approval cards are auto-approved.',
+  settingEffectPermLivePending:
+    'Applied immediately: later approvals use the new permission mode; already-open approval cards still need manual confirmation.',
+  settingEffectPermOmpYolo:
+    'Later approvals in this turn are auto-approved now; the engine restarts with YOLO once the turn ends.',
+  settingEffectPermTurnEnd:
+    'This turn keeps the old mode; the engine restarts with the new permission mode after the turn ends.',
+  settingEffectPermNextTurn: 'This turn is unchanged: applies from your next message.',
+  settingEffectPermNone: 'This engine has no switchable permission modes.',
   subagentInheritUsesRole: 'Engine default ({role})',
   subagentFollowMain: 'Engine default',
   engineBuiltinAgentsTitle: 'Engine built-in agents (model set by the engine)',
@@ -1319,6 +1329,10 @@ export const en: MobileTranslations = {
     raceSeedTipTitle: 'This digest goes to',
     raceSeedTipWhy: 'Builder and Auditor do not receive it: the Builder only follows the final plan (out-of-scope edits land on disk and the auditor cannot see them), so constraints are carried by the judge\'s 「约束与不做的事」 section.',
     raceSeedHistoryPartial: 'Only questions loaded on this device are listed; unloaded parts (earlier or gaps in the middle) are not included',
+    raceContextInjectedNative: 'Selected context loaded · {n} turns (native · hidden)',
+    raceContextInjectedText: 'Selected context loaded · {n} turns (text replay · hidden)',
+    raceContextHandoverPending: 'Context handover scheduled · {n} turns (waiting for first task delivery)',
+    raceContextHandoverTrimmed: 'Some history or tool output was trimmed to fit the context window',
     raceFireAutoTrust: 'Participating engines will trust the workspace automatically',
     racePageBack: 'Back',
     racePageStop: 'Stop',

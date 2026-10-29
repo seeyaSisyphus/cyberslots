@@ -8,6 +8,8 @@ import { describe, expect, it } from 'vitest';
 import type { EngineId } from './types';
 import {
   PERMISSION_MODES,
+  hasPermissionAxis,
+  inheritPermissionMode,
   isPermissionModeSupported,
   normalizePermissionMode,
   permissionModesFor,
@@ -42,5 +44,33 @@ describe('permissionModes 单一能力真源', () => {
         expect(normalizePermissionMode(engine, mode)).toBe(mode);
       }
     }
+  });
+});
+
+describe('hasPermissionAxis：只有 Pi 没有真正的审批轴', () => {
+  it('Pi=false（值域只有能力下限 default），其余引擎=true', () => {
+    for (const engine of ALL_ENGINES) {
+      expect(hasPermissionAxis(engine)).toBe(engine !== 'pi');
+    }
+  });
+});
+
+describe('inheritPermissionMode：切引擎/派生的带档口径', () => {
+  it('Pi（无审批轴）→ codex/kimi：源 default 只是能力下限，回落全局默认', () => {
+    // 事故场景：通用设置 yolo，Pi 会话切到 codex —— 新会话曾恒为手动审批。
+    expect(inheritPermissionMode('pi', 'default', 'codex', 'yolo')).toBe('yolo');
+    expect(inheritPermissionMode('pi', 'default', 'kimi', 'auto')).toBe('auto');
+    expect(inheritPermissionMode('pi', 'default', 'omp', 'default')).toBe('default');
+  });
+
+  it('对照：源引擎有审批轴 → 沿用源档，不被全局默认覆盖', () => {
+    expect(inheritPermissionMode('codex', 'auto', 'kimi', 'yolo')).toBe('auto');
+    expect(inheritPermissionMode('codex', 'default', 'kimi', 'yolo')).toBe('default');
+    expect(inheritPermissionMode('kimi', 'yolo', 'claude', 'default')).toBe('yolo');
+  });
+
+  it('目标无审批轴（→ Pi）：按目标值域收敛为 default（含 Pi→Pi）', () => {
+    expect(inheritPermissionMode('codex', 'yolo', 'pi', 'yolo')).toBe('default');
+    expect(inheritPermissionMode('pi', 'default', 'pi', 'yolo')).toBe('default');
   });
 });

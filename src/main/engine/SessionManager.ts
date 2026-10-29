@@ -30,6 +30,7 @@ import {
   planModeSupported,
 } from '@shared/types';
 import {
+  inheritPermissionMode,
   isPermissionModeSupported,
   normalizePermissionMode,
   permissionModesFor,
@@ -3822,7 +3823,13 @@ export class SessionManager {
     src: { meta: SessionMeta },
     engine: SessionMeta['engine'],
     opts?: EngineSwitchOptions,
-  ): { engineChanged: boolean; targetModel: string; targetEffort: string | undefined; targetPreset: string | undefined } {
+  ): {
+    engineChanged: boolean;
+    targetModel: string;
+    targetEffort: string | undefined;
+    targetPreset: string | undefined;
+    targetPermissionMode: PermissionMode;
+  } {
     const engineChanged = engine !== src.meta.engine;
     const defaults = this.settings.get().engineDefaults?.[engine];
     const defaultsModel = opts?.modelId || (defaults?.modelId ?? '');
@@ -3842,6 +3849,11 @@ export class SessionManager {
       targetModel: opts?.modelId || (engineChanged ? defaultsModel : src.meta.modelId),
       targetEffort: opts?.effort !== undefined ? (opts.effort || undefined) : (engineChanged ? defaultsEffort : src.meta.effort),
       targetPreset,
+      // 含源引擎无审批轴时的全局默认回落（@shared/permissionModes.inheritPermissionMode）。
+      targetPermissionMode:
+        engine === 'antigravity'
+          ? normalizePermissionMode(engine, 'auto')
+          : inheritPermissionMode(src.meta.engine, src.meta.permissionMode, engine, this.settings.get().defaultPermissionMode),
     };
   }
 
@@ -4523,7 +4535,7 @@ export class SessionManager {
     const history = freezeTurnModelSnapshots(this.getMessages(sessionId), src.meta.modelId);
     // 目标引擎的新会话默认（同 create 的默认链 settings.engineDefaults，与
     // planEngineSwitch 共用 resolveSwitchTarget 单一真源）。
-    const { engineChanged, targetModel, targetEffort, targetPreset } = this.resolveSwitchTarget(src, engine, opts);
+    const { engineChanged, targetModel, targetEffort, targetPreset, targetPermissionMode } = this.resolveSwitchTarget(src, engine, opts);
     // 交接档位（缺省 = 全量，信息无损）与预检结果。预检必须在**任何副作用之前**
     // （worktreeService.forkFrom / sessions.set / 引擎侧建会话）算出来，否则
     // 「装不下就拒绝」会留下半个切换。
@@ -4598,12 +4610,8 @@ export class SessionManager {
         //（按钮已按新 preset 隐藏，但态本身是错的）。
         src.meta.planMode = src.meta.planMode === true && planModeSupported(engine, targetPreset);
       }
-      // 目标引擎的权限值域：antigravity 保持既有 headless auto；其余沿用源档，
-      // 但必须按目标引擎能力收敛（codex auto → Pi 只能 default）。
-      src.meta.permissionMode = normalizePermissionMode(
-        engine,
-        engine === 'antigravity' ? 'auto' : src.meta.permissionMode,
-      );
+      // 目标权限档（resolveSwitchTarget 单一真源）。
+      src.meta.permissionMode = targetPermissionMode;
       // 上下文窗口**必须随引擎一起换**：旧引擎的窗口对新引擎是错的 —— 留着不只是
       // 显示错，还会被 `replaySeedBudgetFor` / `startRuntimeInner` 的 knownWindow
       // 拿去给新引擎算种子预算，旁路 40k 地板保护。解析到就写目标窗口，解析不到
@@ -4798,12 +4806,8 @@ export class SessionManager {
       // dsh agent preset：由 resolveSwitchTarget 单一真源解析（非 dsh 目标恒
       // undefined，故切到 claude 等不会残带）。
       agentPreset: targetPreset,
-      // antigravity headless 默认自动放行（同 create；无法交互式审批）；其余目标
-      // 沿用源档但按目标引擎能力收敛（codex auto → Pi 只能 default）。
-      permissionMode: normalizePermissionMode(
-        engine,
-        engine === 'antigravity' ? 'auto' : src.meta.permissionMode,
-      ),
+      // 目标权限档：同原地换引擎口径。
+      permissionMode: targetPermissionMode,
       planMode: planModeSupported(engine, targetPreset) ? src.meta.planMode : false,
       // 上下文窗口：目标引擎 + 目标模型（切换后）的窗口 —— 分支会话没有它就没有
       // 上下文环（2026-10-02 报障）。解析不到（目录未就绪 / 引擎不报）保持诚实

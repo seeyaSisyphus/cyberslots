@@ -1432,3 +1432,27 @@ mobile nav result:   0（未在版）   mobile asset result: 0（未在版）
 - `npx vitest run src/main/remote/approvalTracker.test.ts mobile/src/store/remoteStore.approvalsReconcile.test.ts mobile/src/pages/HomePage.tab.test.tsx` → 14 例全绿（含 130s 边界、引擎卡不淘汰、空快照清卡、失败保现值、断连不打 RPC、形状异常、单飞、失效提示与导航两态）。
 - 隔离配置下 node / mobile 双端 tsc 0 error；`ui-guard` / `hooks-guard` 通过。
 - **待用户实测**：桌面重启 + 手机端部署后，工具审批超时后横幅应在 ≤15s 内消失；点失效项应给出提示而不是静默。
+
+## 48. 手机端执行中切权限模式的「生效时机」说明（2026-10-29，功能设计遗漏补齐与收口，契约 489，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）
+
+桌面 `SettingEffectToast`（2026-08-18）早已按引擎给「切换生效说明」，手机端权限切换此前**全程静默**（契约 373 只覆盖模型切换）：用户在执行中改权限模式，既看不到新档何时生效，也无从判断「新审批还弹不弹」。
+
+### 改法
+
+- **唯一出口（`mobile/src/components/permissionSwitch.ts` 新建）**：更多菜单的权限切换收口到 `switchPermissionMode` —— `session.setMode` → 刷新 runtime → 提示；顺带承接「选中即关抽屉」与失败提示（「切换失败 / Failed to switch」，此前失败路径在页内散落）。
+- **生效时机判定（`@shared/permissionSwitchEffect` 单一真源）**：执行中（`running` / `awaiting`，与桌面 `effectBusy` 同口径）且档位**真变**（同档重选不提示）时按引擎给 4.5s toast —— 宿主侧即时放行（opencode / dsh）／新询问即时但已弹出的卡仍需手动（claude / kimi）／omp 切 YOLO 即时放行且回合结束后重启固化／omp 其他档位回合结束后重启才生效／本回合不变（codex / antigravity）；**空闲态不打扰**（切换即生效，不必每次点选都弹一条）。
+- **i18n**：新增 `settingEffectPermLive` / `settingEffectPermLivePending` / `settingEffectPermOmpYolo` / `settingEffectPermTurnEnd` / `settingEffectPermNextTurn` / `settingEffectPermNone` 六键，中 / 英 / `types.ts` 三处齐备（契约 206）。
+
+### 涉及文件
+
+`mobile/src/components/permissionSwitch.ts`（新建）/ `mobile/src/pages/SessionPage.tsx`（更多菜单权限行接线）/ `mobile/src/i18n/{zh,en,types}.ts` / `src/shared/permissionSwitchEffect.ts`（新建，判定真源）/ `src/shared/permissionModes.ts`（权限档继承回落）。
+
+### 验证
+
+- 定向 5 文件 **47 例全绿**（含 `mobile/src/pages/SessionPage.permissionModes.test.tsx` 的「执行中有提示 / 空闲无提示」两条守卫、`src/shared/permissionSwitchEffect.test.ts` 逐引擎与方向分支）。
+- `tsc` node / web / tests / mobile 四配置零错误；`arch-budget-guard` `SessionPage.tsx` 低于基线；按契约 417 未跑全量。
+- **待用户实测**：手机端执行中（Working / 等审批）切权限档应出现生效时机说明，空闲时切换不弹提示。
+
+### 行为口诀
+
+**「静默的切换等于没有交代生效时机」**。

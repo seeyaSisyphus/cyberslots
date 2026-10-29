@@ -16,6 +16,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
 import SessionPage from './SessionPage';
 import { useRemoteStore, client } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
+import { zh } from '../i18n/zh';
 import type { EngineId } from '../rpc/protocol';
 import type { SessionRuntimeView } from '../rpc/protocol';
 
@@ -23,15 +24,20 @@ const callMock = vi.spyOn(client, 'call');
 const now = 1_700_000_000_000;
 const roots: Root[] = [];
 
-function seedSession(id: string, engine: EngineId, runtime?: Partial<SessionRuntimeView>): void {
+function seedSession(
+  id: string,
+  engine: EngineId,
+  runtime?: Partial<SessionRuntimeView>,
+  status: 'idle' | 'running' | 'awaiting' = 'idle',
+): void {
   useRemoteStore.setState({
     sessions: [
-      { id, title: '测试会话', engine, status: 'idle', cwd: '/tmp/proj', updatedAt: now, createdAt: now } as never,
+      { id, title: '测试会话', engine, status, cwd: '/tmp/proj', updatedAt: now, createdAt: now } as never,
     ],
   });
   callMock.mockImplementation((method: string) => {
     if (method === 'session.getMeta') {
-      return Promise.resolve({ id, title: '测试会话', engine, status: 'idle', cwd: '/tmp/proj', modelId: 'model', createdAt: now, updatedAt: now });
+      return Promise.resolve({ id, title: '测试会话', engine, status, cwd: '/tmp/proj', modelId: 'model', createdAt: now, updatedAt: now });
     }
     if (method === 'session.getRuntime') {
       return Promise.resolve({
@@ -117,5 +123,46 @@ describe('SessionPage · 权限入口可见性', () => {
     expect(document.body.textContent).toContain('手动审批');
     expect(document.body.textContent).toContain('全自动');
     expect(document.body.textContent).toContain('YOLO');
+  });
+
+  it('★ 执行中切权限档：给「生效时机」说明而非静默（omp → 即时放行 + 回合结束后重启）', async () => {
+    // 桌面 SettingEffectToast 同款语义；判定唯一真源 @shared/permissionSwitchEffect。
+    // 事故：执行中切到 YOLO 后没有任何提示，用户无法判断「本回合是否已按新档执行」。
+    seedSession(
+      's-omp-running',
+      'omp',
+      { modes: { current: 'default', available: ['default', 'auto', 'yolo'], planMode: false } },
+      'running',
+    );
+    await mountAndOpenMore('s-omp-running');
+
+    const permissionLabel = Array.from(document.querySelectorAll('span')).find((s) => s.textContent === '权限模式')!;
+    const trigger = permissionLabel.closest('div.flex.items-center')!.querySelector('button')!;
+    await act(async () => { trigger.click(); });
+    const yolo = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'YOLO')!;
+    await act(async () => {
+      yolo.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    expect(useRemoteStore.getState().toast?.message).toBe(zh.settingEffectPermOmpYolo);
+  });
+
+  it('★ 空闲时切权限档不弹提示（切换即生效，不做无意义打扰）', async () => {
+    seedSession('s-codex-idle', 'codex', {
+      modes: { current: 'default', available: ['default', 'auto', 'yolo'], planMode: false },
+    });
+    await mountAndOpenMore('s-codex-idle');
+
+    const permissionLabel = Array.from(document.querySelectorAll('span')).find((s) => s.textContent === '权限模式')!;
+    const trigger = permissionLabel.closest('div.flex.items-center')!.querySelector('button')!;
+    await act(async () => { trigger.click(); });
+    const yolo = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'YOLO')!;
+    await act(async () => {
+      yolo.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    expect(useRemoteStore.getState().toast).toBeNull();
   });
 });

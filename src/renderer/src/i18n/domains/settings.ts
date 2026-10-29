@@ -786,11 +786,15 @@ export const zh = {
   settingEffectEffort: "下次提问生效：当前回合继续用旧档，下一条消息起用新档。",
   settingEffectModelNextTurn: "下次提问生效：本引擎无会话级热切换，下一条消息起换模型。",
   settingEffectModelHot: "已热切到引擎会话：下一次模型调用即用新模型（当前回合不中断）。",
-  settingEffectPermCodex: "已热同步线程策略：后续工具执行 / 引擎自发回合按新档处理。",
+  settingEffectPermCodex: "已热同步线程策略：本回合仍按旧策略执行，下一条消息 / 引擎自发回合按新档处理。",
   settingEffectPermOpencode: "已切换：挂起的授权卡自动应答，后续权限请求按新档处理。",
   settingEffectPermClaude: "已热下发：后续权限询问按新档处理（已弹出的授权卡仍需手动处理）。",
   settingEffectPermKimi: "已同步到引擎会话：后续审批按新档处理。",
-  settingEffectPermOmp: "审批档切换会取消当前回合并重启引擎续接，随后按新档执行。",
+  // omp 的档位是**进程 spawn 参数**（bucket 变化必须重启进程），且重启被推迟到
+  // **本回合结束**（`OmpApprovalMode.setMode/turnSettled`，绝不取消回合）；唯一例外是
+  // YOLO —— 宿主侧 `autoApproves` 对到达的审批即时放行、还会放行已挂起的卡。
+  // 旧文案「取消当前回合并重启」与实现不符（用户会以为回合被打断）。
+  settingEffectPermOmp: "切到 YOLO 时本回合后续审批即时放行；其余档位的引擎侧重启安排在本回合结束后（降档不会立刻收紧）。",
   settingEffectPermAgy: "此引擎无运行时审批，切换将在下次提问生效。",
   // dsh：`setMode` 是**热切权限预设**（commands/execute 发 `/permission <preset>`），
   // 不重启、不取消回合；切到 auto/yolo 时挂起的审批卡会被自动放行一次
@@ -1585,11 +1589,11 @@ export const en: Record<keyof typeof zh, string> = {
   settingEffectEffort: "Takes effect on your next message: the current turn keeps the old level, the next one uses the new.",
   settingEffectModelNextTurn: "Takes effect on your next message - this engine has no live session-level model switch.",
   settingEffectModelHot: "Hot-switched on the engine session - the next model call uses the new model (current turn keeps running).",
-  settingEffectPermCodex: "Thread policy hot-synced - subsequent tool runs / engine-initiated turns use the new level.",
+  settingEffectPermCodex: "Thread policy hot-synced - this turn keeps the old policy; the new level applies from your next message / engine-initiated turns.",
   settingEffectPermOpencode: "Switched - pending permission cards are auto-answered; later requests follow the new level.",
   settingEffectPermClaude: "Pushed live - later permission prompts follow the new level (already-open cards still need manual handling).",
   settingEffectPermKimi: "Synced to the engine session - subsequent approvals use the new level.",
-  settingEffectPermOmp: "Approval switch cancels the current turn and restarts the engine to resume; the new level applies afterwards.",
+  settingEffectPermOmp: "Switching to YOLO auto-approves the rest of this turn immediately; other levels apply after the engine restarts at the end of this turn (downgrades do not tighten mid-turn).",
   settingEffectPermAgy: "This engine has no runtime approval - the switch takes effect on your next message.",
   settingEffectPermDsh: "Permission preset hot-switched - later approvals follow the new level; switching to auto/yolo auto-approves pending cards once.",
   deviceAlertTitle: "Hardware high-load alert",

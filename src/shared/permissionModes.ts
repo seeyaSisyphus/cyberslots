@@ -44,3 +44,29 @@ export function isPermissionModeSupported(engine: EngineId, mode: PermissionMode
 export function normalizePermissionMode(engine: EngineId, mode: PermissionMode | undefined): PermissionMode {
   return mode && isPermissionModeSupported(engine, mode) ? mode : 'default';
 }
+
+/** 该引擎是否拥有**真正的审批轴**：值域只有中性一档时（Pi），那一档是能力下限，
+ *  不是用户的选择 —— 切引擎/派生时不得把它当「用户偏好」带到目标会话。 */
+export function hasPermissionAxis(engine: EngineId): boolean {
+  return PERMISSION_MODES[engine].length > 1;
+}
+
+/**
+ * 切引擎（含派生分支）时目标会话应采用的权限档。
+ *
+ * 源引擎有审批轴 → **沿用源档**：那是用户在该对话的选择（codex 的 auto 不能被
+ * 别处的全局默认覆盖）。源引擎没有审批轴 → 源档只是能力下限，沿用会把目标会话
+ * 永久锁在「手动审批」，用户在通用设置里选的 yolo 再也回不来（Pi→codex 实证）；
+ * 故回落到 `globalDefault`，再按目标引擎值域收敛。
+ *
+ * 调用方传的 `globalDefault` 必须是 `settings.defaultPermissionMode`（与 create
+ * 同源），不要再写 engine 特判（契约 311/450）。
+ */
+export function inheritPermissionMode(
+  srcEngine: EngineId,
+  srcMode: PermissionMode,
+  targetEngine: EngineId,
+  globalDefault: PermissionMode,
+): PermissionMode {
+  return normalizePermissionMode(targetEngine, hasPermissionAxis(srcEngine) ? srcMode : globalDefault);
+}

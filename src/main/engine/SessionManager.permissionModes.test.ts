@@ -9,7 +9,9 @@
  *  1. 创建：全局 auto/yolo / 显式请求 auto → Pi meta 必须是 default；
  *  2. 恢复：旧盘 Pi meta 残留 auto/yolo → 载入即收敛并落盘；
  *  3. fork / 切引擎：分支/目标会话按**目标引擎**值域收敛（codex auto → Pi default）；
- *  4. 写入口：未启动 adapter 时 setMode(auto/yolo) 也必须显式拒绝（不能先写 meta）。
+ *  4. 写入口：未启动 adapter 时 setMode(auto/yolo) 也必须显式拒绝（不能先写 meta）；
+ *  5. 切引擎的带档口径：源引擎无审批轴（Pi 只有 default）时不得把能力下限当成
+ *     用户偏好带到目标会话 —— 必须回落 `settings.defaultPermissionMode`。
  *
  * 对照用例保证其他引擎行为不变（codex/kimi 仍可用 auto/yolo，antigravity 仍 auto）。
  */
@@ -305,5 +307,54 @@ describe('fork / 切引擎：按目标引擎值域收敛', () => {
     expect(switched.id).not.toBe('s1');
     expect(switched.engine).toBe('kimi');
     expect(switched.permissionMode).toBe('auto');
+  });
+});
+
+describe('切引擎：源引擎无审批轴 → 回落全局默认（不把能力下限带成目标档）', () => {
+  // 用户实证：通用设置 defaultPermissionMode=yolo，Pi 会话切到 codex 后，新会话
+  // 恒为「手动审批」—— Pi 的 default 只是能力下限，不是用户在该对话的选择。
+  it('空白 Pi 会话 → codex（全局 yolo）：原地切换后 meta 为 yolo', async () => {
+    const sm = makeSM({ defaultPermissionMode: 'yolo', engineDefaults: { codex: { modelId: 'gpt-x' } } });
+    injectSession(sm, metaOf('s1', 'pi', { permissionMode: 'default', modelId: 'pi/model' }));
+
+    const switched = await sm.forkToEngine('s1', 'codex');
+
+    expect(switched.id).toBe('s1');
+    expect(switched.engine).toBe('codex');
+    expect(switched.permissionMode).toBe('yolo');
+  });
+
+  it('带历史 Pi 会话 → codex（全局 yolo）：新建分支 permissionMode=yolo', async () => {
+    const sm = makeSM({ defaultPermissionMode: 'yolo', engineDefaults: { codex: { modelId: 'gpt-x' } } });
+    injectSession(sm, metaOf('s1', 'pi', { permissionMode: 'default', modelId: 'pi/model' }));
+    seedMessages(sm, 's1', [
+      { kind: 'user', id: 'u1', turnId: 1, text: '第一问', createdAt: 1 },
+      { kind: 'text', id: 'a1', turnId: 1, text: '第一答', streaming: false, createdAt: 2 },
+    ]);
+
+    const switched = await sm.forkToEngine('s1', 'codex');
+
+    expect(switched.id).not.toBe('s1');
+    expect(switched.parentId).toBe('s1');
+    expect(switched.engine).toBe('codex');
+    expect(switched.permissionMode).toBe('yolo');
+  });
+
+  it('对照：codex(auto) → kimi（全局 yolo）仍按源档 auto，不被全局默认覆盖', async () => {
+    const sm = makeSM({ defaultPermissionMode: 'yolo', engineDefaults: { kimi: { modelId: 'kimi-k2' } } });
+    injectSession(sm, metaOf('s1', 'codex', { permissionMode: 'auto', modelId: 'gpt-x' }));
+
+    const switched = await sm.forkToEngine('s1', 'kimi');
+
+    expect(switched.permissionMode).toBe('auto');
+  });
+
+  it('对照：codex(yolo) → Pi（全局 yolo）仍按目标值域收敛为 default', async () => {
+    const sm = makeSM({ defaultPermissionMode: 'yolo', engineDefaults: { pi: { modelId: 'pi/model' } } });
+    injectSession(sm, metaOf('s1', 'codex', { permissionMode: 'yolo', modelId: 'gpt-x' }));
+
+    const switched = await sm.forkToEngine('s1', 'pi');
+
+    expect(switched.permissionMode).toBe('default');
   });
 });

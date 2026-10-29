@@ -696,6 +696,18 @@ export interface MobileTranslations {
   settingEffectModelHot: string;
   /** 执行中切模型（无热切换的引擎）：当前回合仍用旧模型，下一条消息起换。 */
   settingEffectModelNextTurn: string;
+  /** 执行中切权限档的「生效时机」（判定唯一真源 @shared/permissionSwitchEffect）。
+   *  live = 宿主侧即时生效且代答挂起卡；live-pending = 新请求即时、已弹出的卡仍要手动。 */
+  settingEffectPermLive: string;
+  settingEffectPermLivePending: string;
+  /** omp：YOLO 由宿主侧即时放行，引擎侧重启固化延到本回合结束。 */
+  settingEffectPermOmpYolo: string;
+  /** omp 其他档：引擎侧档位必须重启，重启延到本回合结束（降档不会立刻收紧）。 */
+  settingEffectPermTurnEnd: string;
+  /** codex / antigravity：本回合不变，下一条消息起生效。 */
+  settingEffectPermNextTurn: string;
+  /** Pi：无权限面。 */
+  settingEffectPermNone: string;
   subagentInheritUsesRole: string;
   subagentFollowMain: string;
   engineBuiltinAgentsTitle: string;
@@ -1272,6 +1284,10 @@ export interface MobileTranslations {
     raceSeedTipTitle: string;
     raceSeedTipWhy: string;
     raceSeedHistoryPartial: string;
+    raceContextInjectedNative: string;
+    raceContextInjectedText: string;
+    raceContextHandoverPending: string;
+    raceContextHandoverTrimmed: string;
     raceFireImageProcessing: string;
     raceAdoptAdoptA: string;
     raceAdoptAdoptB: string;
