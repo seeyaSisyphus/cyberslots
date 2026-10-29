@@ -1,186 +1,230 @@
 /**
- * @shared/raceContext.ts — 赛马上下文快照构建与切片器。
+ * 赛马「完整对话脉络」的冻结快照与继承边界。
  *
- * 本模块提供：
- *   1. 发令配方 → 冻结快照的构建器（纯函数，平台无关）
- *   2. 快照 → 交接参数的解析器（用于 SessionManager.seedHistory）
- *   3. 所有数据出口的继承历史切片器（统一调用，防止 UI/统计被污染）
- *
- * **零侵入现有 RaceGroup/RaceCreateRequest**：snapshot 仅在主进程专用目录落盘，
- *   races.json 存引用即可；老客户端缺席参数时走服务端兜底。
+ * user-only 继续使用 raceSeed 的 Prompt 摘录；只有 conversation 走本模块：
+ * 双端把可见、可编辑的选择结果上传为 recipe，主进程用完整消息库重建同一份
+ * UnifiedMessage[]。该数组既供原生 codec 合成会话，也复制到角色消息库，
+ * forkSeedCount 之后的消息才是角色本场的真实产出。
  */
 
-import type { SeedLang } from './raceSeed';
-import type { UnifiedMessage, RaceResultReportInput } from './types';
+import type { RaceRole } from './race';
+import type { RaceSeedItem } from './raceSeed';
+import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
+import { isCompactionNotice } from './compaction';
+import type { UnifiedMessage } from './types';
 
-/** 发令配方：双端只传选择结果，不自行决定原生历史形态 */
 export interface RaceContextRecipe {
-  /** 模式：不带 / 仅用户原话 / 完整对话脉络 */
+  version: 1;
   mode: 'none' | 'user-only' | 'conversation';
-  /** 勾选保留的消息 ID 集合（按时间排序）*/
-  includedIds: ReadonlySet<string>;
-  /** 勾选了该轮、但手动剥除了助手回复的轮次 ID */
-  stripAssistantIds?: ReadonlySet<string>;
-  /** 用户在面板上就地编辑过的提问文本覆盖 */
+  includedIds: string[];
+  stripAssistantIds?: string[];
   editedTexts?: Record<string, string>;
 }
 
-/** 冻结快照：不可变，重启可读取 */
 export interface RaceContextSnapshot {
   version: 1;
   raceId: string;
   mode: 'conversation';
-  messages: UnifiedMessage[];       // 已过滤/重组后的消息
-  seedCount: number;                // 序列化后字符数（与 contextSeed 同源）
-  turns: number;                    // 有效轮次（user + assistant 配对）
+  messages: UnifiedMessage[];
+  /** 复制到角色消息库的条数，也是过程页的隐藏边界。 */
+  seedCount: number;
+  /** 实际保留的用户轮数（不是助手消息数）。 */
+  turns: number;
   createdAt: number;
 }
 
-/** 交接回执：每个收历史的角色记录一份，供顶部提示与远程投影 */
 export interface RaceHandoverReceipt {
   channel: 'native' | 'text';
   turns: number;
   seedCount: number;
   chars: number;
+  /** 协议级仅排定、尚未注入时为 true；UI 不得提前宣称「已注入」。 */
+  pending?: boolean;
   droppedTurns?: number;
   truncated?: boolean;
+  /** keep-prose 文本档的工具输出裁剪真账（用于双端精简披露）。 */
+  droppedToolOutputs?: number;
+  keptToolOutputs?: number;
+  keptSubagentOutputs?: number;
 }
 
-/**
- * 发令配方 → 冻结快照。
- * 只处理 conversation 模式：user-only 保持旧语义，直接走 serializeContextSeed。
- */
+/** SessionManager 只接收数据，不反向依赖赛马存储或编排器。 */
+export interface RaceSessionHandover {
+  messages: UnifiedMessage[];
+  window?: number;
+  receipt: RaceHandoverReceipt;
+  handover: { channel: 'text'; seed: string } | { channel: 'native-file'; engineSessionId: string } | { channel: 'native-pending' };
+  /** 首回合前的上下文占用估算（按真实交接通道计算）。 */
+  seedTokens: number;
+  /** 文本视觉桥已转写成功的图片路径，防止首条 prompt 再转写一次。 */
+  textedImages?: string[];
+}
+
+/** 远程不可信载荷的窄解析；坏配方不猜选择，回退既有 contextSeed 口径。 */
+export function parseRaceContextRecipe(value: unknown): RaceContextRecipe | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const raw = value as Partial<RaceContextRecipe>;
+  if (raw.version !== 1 || !['none', 'user-only', 'conversation'].includes(raw.mode ?? '') || !Array.isArray(raw.includedIds)) return undefined;
+  if (raw.includedIds.length > 5_000 || raw.includedIds.some((id) => typeof id !== 'string' || !id || id.length > 160)) return undefined;
+  const strip = raw.stripAssistantIds;
+  if (strip !== undefined && (!Array.isArray(strip) || strip.length > 5_000 || strip.some((id) => typeof id !== 'string' || !id || id.length > 160))) return undefined;
+  const edits = raw.editedTexts;
+  if (edits !== undefined && (!edits || typeof edits !== 'object' || Array.isArray(edits) || Object.keys(edits).length > 5_000)) return undefined;
+  if (edits && Object.entries(edits).some(([id, text]) => !id || id.length > 160 || typeof text !== 'string' || text.length > 100_000)) return undefined;
+  const totalChars = raw.includedIds.reduce((n, id) => n + id.length, 0) +
+    (strip?.reduce((n, id) => n + id.length, 0) ?? 0) +
+    (edits ? Object.values(edits).reduce((n, text) => n + text.length, 0) : 0);
+  if (totalChars > 4_000_000) return undefined;
+  return {
+    version: 1,
+    mode: raw.mode as RaceContextRecipe['mode'],
+    includedIds: [...raw.includedIds],
+    ...(strip ? { stripAssistantIds: [...strip] } : {}),
+    ...(edits ? { editedTexts: { ...edits } } : {}),
+  };
+}
+
+/** 双端共用：把编辑器当前状态转成轻量、可 JSON 序列化的发令配方。 */
+export function buildRaceContextRecipe(items: readonly RaceSeedItem[], enabled: boolean, mode: 'user-only' | 'conversation'): RaceContextRecipe {
+  if (!enabled) return { version: 1, mode: 'none', includedIds: [] };
+  const editedTexts: Record<string, string> = {};
+  const stripAssistantIds: string[] = [];
+  for (const it of items) {
+    if (it.checked && it.textEdited) editedTexts[it.id] = it.text;
+    if (it.checked && it.assistantText && it.includeAssistant === false) stripAssistantIds.push(it.id);
+  }
+  return {
+    version: 1,
+    mode,
+    includedIds: items.filter((it) => it.checked).map((it) => it.id),
+    ...(stripAssistantIds.length ? { stripAssistantIds } : {}),
+    ...(Object.keys(editedTexts).length ? { editedTexts } : {}),
+  };
+}
+
+function raceResultMessage(m: Extract<UnifiedMessage, { kind: 'user' }>, editedText?: string): UnifiedMessage[] {
+  const race = m.raceResult;
+  if (!race) return [];
+  const prompt = (editedText ?? race.prompt).trim() || m.text;
+  const status = !race.delivered
+    ? '未交付，仅作历史见'
+    : race.overridden || race.auditPassed === false
+      ? '审计未通过 · 人工放行，仅作历史见'
+      : '已交付';
+  return [{
+    kind: 'text',
+    id: `${m.id}:race-context`,
+    turnId: m.turnId,
+    text: `【历史赛马方案 v${race.version} · ${status}】\n任务：${prompt}\n\n${race.finalPlan}`,
+    streaming: false,
+    createdAt: m.createdAt + 1,
+  }];
+}
+
+/** 主进程权威构建。includedIds 只对应用户轮次，助手内容按该轮开关归并。 */
 export function buildRaceContextSnapshot(
   hostMessages: readonly UnifiedMessage[],
   recipe: RaceContextRecipe,
-  lang: SeedLang
+  raceId: string,
+  createdAt = Date.now(),
 ): RaceContextSnapshot | null {
-  if (recipe.mode !== 'conversation') return null;
-  if (!hostMessages.length) return null;
-
-  const now = Date.now();
-  const raceId = 'temp-race-id'; // 由 caller 替换
-
-  /**
-   * 遍历宿主消息，生成新的 UnifiedMessage[]，剔除：
-   *   · thinking / turn_end / stream 中的半成品
-   *   · 引擎内部记账（<analysis>/<summary> 等）
-   *   · stripAssistantIds 对应的助手回复及其工具轨迹
-   *   · 未勾选的消息
-   * 保留：
-   *   · 用户消息（应用 editedTexts 覆盖）
-   *   · 助手分析正文 + 工具文件轨迹（单行锚点）
-   *   · 历史赛马交付卡（转为明确的助手侧方案上下文）
-   */
-  const kept: UnifiedMessage[] = [];
-  let effectiveTurns = 0;
-  let seedChars = 0;
-
-  // 快速查找表
-  const idSet = recipe.includedIds;
-  const stripSet = recipe.stripAssistantIds ?? new Set<string>();
-  const editMap = recipe.editedTexts ?? Object.create(null);
-
-  for (let i = 0; i < hostMessages.length; i++) {
-    const m = hostMessages[i]!;
-    const id = m.id;
-
-    // 1. user 消息：应用就地编辑覆盖（如有）
+  if (recipe.mode !== 'conversation' || !hostMessages.length) return null;
+  const included = new Set(recipe.includedIds);
+  const stripped = new Set(recipe.stripAssistantIds ?? []);
+  const messages: UnifiedMessage[] = [];
+  const planIndexByRound = new Map<string, number>();
+  let currentId: string | undefined;
+  for (const m of hostMessages) {
     if (m.kind === 'user') {
-      if (!idSet.has(id)) continue;
-      const text = editMap[id] ?? m.text;
-      if (!text.trim()) continue;
-
-      // 标记有效回合起点
-      const isRoundStart = !kept.some((k) => k.kind === 'user' && k.id !== id);
-      if (isRoundStart) effectiveTurns++;
-
-      kept.push({ ...m, text });
-      continue;
-    }
-
-    // 2. text / tool_call 助手侧内容：归属到上一条 user
-    if (m.kind === 'text' || m.kind === 'tool_call') {
-      // 找到上一个有效的 user 消息
-      const lastUserIndex = [...kept].reverse().findIndex((x) => x.kind === 'user');
-      if (lastUserIndex === -1) continue; // 没有归属，丢弃
-
-      const lastUser = kept[kept.length - 1 - lastUserIndex]!;
-      if (!stripSet.has(lastUser.id)) {
-        // 保留并加入助手分析/工具轨迹
-        if (m.kind === 'text' && m.text?.trim()) {
-          kept.push({ ...m });
-        } else if (m.kind === 'tool_call' && m.status !== 'failed') {
-          // 工具轨迹简化为单行锚点（实际实现中可能需要更精细的处理）
-          kept.push({ ...m });
-        }
+      currentId = included.has(m.id) ? m.id : undefined;
+      if (!currentId) continue;
+      const text = (recipe.editedTexts?.[m.id] ?? (m.raceResult ? m.raceResult.prompt : m.text)).trim();
+      const { raceResult: _raceResult, sentAsGoal: _sentAsGoal, steer: _steer, ...userMessage } = m;
+      if (!text && !m.attachments?.length) {
+        currentId = undefined;
+        continue;
       }
+      messages.push({ ...userMessage, text });
+      if (!stripped.has(m.id)) messages.push(...raceResultMessage(m, recipe.editedTexts?.[m.id]));
       continue;
     }
-
-    // 3. 其他类型：thinking / turn_end / plan / system 等一律跳过
+    if (!currentId || stripped.has(currentId)) continue;
+    if (m.kind === 'text') {
+      const text = m.text.trim();
+      if (!text || m.streaming || isCompactionNotice(text)) continue;
+      if (!m.planDoc && (isEngineBookkeepingText(text) || isFenceOnlyText(text))) continue;
+      messages.push({ ...m });
+      continue;
+    }
+    // 与 historySeed/codec 同口径保留事实行：AI 提问与用户回答、权限决定、错误和
+    // 引擎切换系统行都可能承载约束。thinking 与失败回合边界不进入。
+    if (m.kind === 'plan') {
+      if (!m.sessionLevel) {
+        // 计划按选中轮次取最后一份，不能被另一个未选轮次的更新计划顶掉。
+        const previous = planIndexByRound.get(currentId);
+        if (previous !== undefined) messages.splice(previous, 1);
+        planIndexByRound.set(currentId, messages.length);
+        messages.push({ ...m });
+      }
+    } else if (['tool_call', 'permission', 'ask_user', 'error', 'system'].includes(m.kind)) {
+      // 压缩卡只是宿主内部边界，不作为角色事实重放，也避免后续测量再次切片。
+      if (m.kind !== 'tool_call' || m.toolKind !== 'compact') messages.push({ ...m });
+    }
+    if (m.kind === 'turn_end' && !['error', 'cancelled', 'interrupted'].includes(m.stopReason)) {
+      // turn_end 只用于原生 codec 还原 idle 边界；宿主用量/耗时/模型快照不属于角色。
+      messages.push({ kind: 'turn_end', id: m.id, turnId: m.turnId, stopReason: m.stopReason, createdAt: m.createdAt });
+    }
   }
-
-  // 估算种子字符数（实际应在 serializeContextSeed 后回填）
-  seedChars = Buffer.from(JSON.stringify(kept)).length;
-
+  if (!messages.some((m) => m.kind === 'user')) return null;
   return {
     version: 1,
     raceId,
     mode: 'conversation',
-    messages: kept,
-    seedCount: seedChars,
-    turns: effectiveTurns,
-    createdAt: now,
+    messages,
+    seedCount: messages.length,
+    turns: messages.filter((m) => m.kind === 'user').length,
+    createdAt,
   };
 }
 
-/**
- * 快照 → 交接参数（供 session.seedHistory 使用）。
- */
-export function resolveHandoverParams(
-  snapshot: RaceContextSnapshot,
-  engine: string,
-  window?: number
-): { budget: number; mode: 'full' | 'keep-prose'; estimateTokens: number } {
-  // 复用切引擎的预算逻辑：window > 0 ? handoverSeedBudget(window) : replaySeedBudget
-  const budget = window && window > 0 ? Math.floor(window / 2) : 40_000;
-  const mode: 'full' | 'keep-prose' = budget >= snapshot.seedCount ? 'full' : 'keep-prose';
-  const estimateTokens = snapshot.seedCount; // 保守估计 1 char ≈ 1 token
-
-  return { budget, mode, estimateTokens };
+/** 同一份快照应用到另一个角色会话时换绑 raceId，消息本体不可变。 */
+export function rebindRaceContextSnapshot(snapshot: RaceContextSnapshot, raceId: string): RaceContextSnapshot {
+  // 与 SideChat fork 同口径保留正 turnId：角色新回合从最大值续号；改写成负值会被
+  // 用量台账当成无主 steer，抢走真实首回合的提问归属。继承 turn_end 仅供原生 codec
+  // 还原 idle 边界，过程与统计出口仍由 forkSeedCount 统一切片。
+  return { ...snapshot, raceId, messages: snapshot.messages.map((m) => ({ ...m })) };
 }
 
-/**
- * 统一数据出口切片器（所有消费端调用）。
- * 过滤掉 forkSeedCount 之前的继承历史，只保留真实任务之后的消息。
- *
- * 契约：messages = [inherited..., firstTask..., subsequent...] 
- *       output = [firstTask..., subsequent...]
- */
-export function sliceInheritedHistory(
-  messages: readonly UnifiedMessage[],
-  forkSeedCount: number
-): UnifiedMessage[] {
-  if (forkSeedCount <= 0 || !messages.length) return Array.from(messages);
-  if (forkSeedCount >= messages.length) return [];
-  return messages.slice(forkSeedCount);
+const SNAPSHOT_MESSAGE_KINDS = new Set(['user', 'text', 'tool_call', 'plan', 'turn_end', 'permission', 'ask_user', 'error', 'system']);
+function isSnapshotMessage(value: unknown): value is UnifiedMessage {
+  if (!value || typeof value !== 'object') return false;
+  const m = value as Partial<UnifiedMessage>;
+  if (typeof m.id !== 'string' || !m.id || typeof m.kind !== 'string' || !SNAPSHOT_MESSAGE_KINDS.has(m.kind) ||
+    typeof m.turnId !== 'number' || !Number.isFinite(m.turnId) || typeof m.createdAt !== 'number' || !Number.isFinite(m.createdAt)) return false;
+  if ((m.kind === 'user' || m.kind === 'text' || m.kind === 'system') && typeof m.text !== 'string') return false;
+  if (m.kind === 'error' && typeof m.message !== 'string') return false;
+  if (m.kind === 'ask_user' && typeof m.question !== 'string') return false;
+  if ((m.kind === 'permission' || m.kind === 'tool_call') && typeof m.title !== 'string') return false;
+  if (m.kind === 'plan' && !Array.isArray(m.entries)) return false;
+  return m.kind !== 'turn_end' || typeof m.stopReason === 'string';
 }
 
-/**
- * 是否为接收宿主历史的角色（规划阶段）。
- */
-export function isPlanningRole(role: string): boolean {
-  return ['racerA', 'racerB', 'racerC', 'judge', 'preJudge'].includes(role);
+export function isRaceContextSnapshot(value: unknown): value is RaceContextSnapshot {
+  if (!value || typeof value !== 'object') return false;
+  const s = value as Partial<RaceContextSnapshot>;
+  return s.version === 1 && s.mode === 'conversation' && typeof s.raceId === 'string' && !!s.raceId &&
+    typeof s.seedCount === 'number' && Number.isInteger(s.seedCount) && s.seedCount >= 0 &&
+    typeof s.turns === 'number' && Number.isInteger(s.turns) && s.turns >= 0 &&
+    typeof s.createdAt === 'number' && Number.isFinite(s.createdAt) && Array.isArray(s.messages) && s.messages.length > 0 &&
+    s.messages.every(isSnapshotMessage) && s.seedCount === s.messages.length &&
+    (s.turns ?? 0) > 0 && s.turns === s.messages.filter((m) => m.kind === 'user').length;
 }
 
-/**
- * 计算历史赛马卡的实际条目数（用于计数展示）。
- */
-export function countRaceResultItems(snapshot: RaceContextSnapshot): number {
-  let count = 0;
-  for (const m of snapshot.messages) {
-    if (m.kind === 'user' && m.raceResult) count++;
-  }
-  return count;
+export function sliceInheritedHistory<T>(messages: readonly T[], forkSeedCount = 0): T[] {
+  const count = Number.isFinite(forkSeedCount) ? Math.max(0, Math.min(Math.floor(forkSeedCount), messages.length)) : 0;
+  return messages.slice(count);
+}
+
+export function isPlanningRole(role: RaceRole): boolean {
+  return role === 'racerA' || role === 'racerB' || role === 'racerC' || role === 'judge' || role === 'preJudge';
 }

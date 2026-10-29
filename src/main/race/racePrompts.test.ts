@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 import { serializeContextSeed, type RaceSeedItem } from '@shared/raceSeed';
 
-import { finalPlanProblems, auditPrompt, judgeFusePrompt, judgePlanFixPrompt, parseAuditVerdict, taskWithSeed } from './racePrompts';
+import { finalPlanProblems, auditPrompt, judgeFusePrompt, judgePlanFixPrompt, parseAuditVerdict, taskWithRaceContext, taskWithSeed } from './racePrompts';
 
 const seedItem = (text: string, extra: Partial<RaceSeedItem> = {}): RaceSeedItem => ({
   id: `i-${text}`,
@@ -235,6 +235,18 @@ describe('taskWithSeed', () => {
   it('无摘录时原样返回任务书', () => {
     expect(taskWithSeed('把 X 改成 Y')).toBe('把 X 改成 Y');
     expect(taskWithSeed('把 X 改成 Y', '')).toBe('把 X 改成 Y');
+  });
+
+  it('历史已注入独立会话时只补防锚定导语，不重复附历史正文', () => {
+    const out = taskWithSeed('把 X 改成 Y', undefined, true);
+    expect(out).toContain('前序对话已通过独立历史会话注入');
+    expect(out).toContain('严禁承接其立场');
+    expect(out).not.toContain('【前序对话脉络');
+    const group = { prompt: '任务', contextSeed: '旧摘录', contextSnapshotId: 'r' };
+    expect(taskWithRaceContext(group, 'antigravity')).toContain('旧摘录');
+    expect(taskWithRaceContext(group, 'antigravity')).not.toContain('独立历史会话注入');
+    expect(taskWithRaceContext(group, 'codex')).toContain('独立历史会话注入');
+    expect(taskWithRaceContext(group, 'codex')).not.toContain('旧摘录');
   });
 
   it('有摘录时任务书在前、摘录带「非任务本身」框注在后', () => {

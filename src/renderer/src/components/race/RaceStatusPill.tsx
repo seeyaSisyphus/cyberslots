@@ -24,6 +24,7 @@ import {
 import { racesForSession } from '@shared/raceSelect';
 import { deriveRacePill, type RacePillActionKind, type RacePillFacts, type RacePillKind } from '@shared/raceView';
 import type { RaceArtifactSelection, SessionMeta, UnifiedMessage } from '@shared/types';
+import { sliceInheritedHistory } from '@shared/raceContext';
 
 import { raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
@@ -186,19 +187,29 @@ export function pillMemberStatus(
   });
 }
 
+function roleActivityMessages(
+  ui: Record<string, { messages?: UnifiedMessage[] } | undefined>,
+  sessions: readonly Pick<SessionMeta, 'id' | 'forkSeedCount'>[],
+  sessionId: string,
+): UnifiedMessage[] {
+  const meta = sessions.find((m) => m.id === sessionId);
+  return meta ? sliceInheritedHistory(ui[sessionId]?.messages ?? [], meta.forkSeedCount) : [];
+}
+
 /** pill 活动行：当前阶段角色中，最新一条非 turn_end 消息的摘要。 */
 export function pillActivityForRace(
   race: RaceGroup,
   roles: RaceRole[],
   ui: Record<string, { messages?: UnifiedMessage[] } | undefined>,
+  sessions: readonly Pick<SessionMeta, 'id' | 'forkSeedCount'>[] = [],
 ): string | null {
   let bestAt = -1;
   let best: string | null = null;
   for (const role of roles) {
     const sessionId = race.sessions[role];
     if (!sessionId) continue;
-    const messages = ui[sessionId]?.messages;
-    if (!messages?.length) continue;
+    const messages = roleActivityMessages(ui, sessions, sessionId);
+    if (!messages.length) continue;
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i];
       if (m && (m.kind === 'user' || m.kind === 'text' || m.kind === 'thinking' || m.kind === 'tool_call')) {
@@ -456,7 +467,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
       sessionId: roleSessionId,
       meta,
       status: pillMemberStatus(race, role, meta, roleSessionId),
-      activity: raceLatestActivity(roleSessionId ? ui[roleSessionId]?.messages : undefined),
+      activity: roleSessionId ? raceLatestActivity(roleActivityMessages(ui, sessions, roleSessionId)) : null,
     };
   });
   const goRace = (): void => {

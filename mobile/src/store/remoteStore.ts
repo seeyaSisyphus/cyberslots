@@ -191,6 +191,7 @@ export interface RaceFireInput {
   /** 用户摘录（在发令面板逐条勾选/编辑后序列化）。**存在即为权威**：传空串
    *  表示用户关掉了携带，服务端不回落自动生成；缺席（老客户端）才兜底生成。 */
   contextSeed?: string;
+  contextRecipe?: import('@shared/raceContext').RaceContextRecipe;
 }
 /** 排队消息（手机端 outbox 镜像）。桌面队列是唯一权威：busy 时发送经
  *  session.enqueue RPC 委托给桌面（synced:true = 已委托，仅展示不本地派发）。
@@ -1127,6 +1128,7 @@ export const useRemoteStore = create<RemoteStore>()(
             // 文档走独立字段：服务端与旧 images 合并后统一校验（race.create 兼容两代客户端）。
             ...(docs.length > 0 ? { attachments: docs } : {}),
             contextSeed: input.contextSeed,
+            contextRecipe: input.contextRecipe,
           },
           timeout,
         );

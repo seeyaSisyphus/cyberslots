@@ -12,6 +12,7 @@ import { BrandHero, BrandSpinner } from '../brand';
 
 import type { RaceAdoptStrategy, RaceGroup, RacerRole } from '@shared/race';
 import { RACER_ROLES } from '@shared/race';
+import { sliceInheritedHistory } from '@shared/raceContext';
 import { adoptStrategyLabel, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
@@ -92,21 +93,23 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
   // AI 初审评审中：显示等待态 + 3 行滚动区播放最新 streaming 输出（可观测性）。
   const preJudgeActive = race.preJudgeMode && race.preJudgeMode !== 'off' && !hasPreJudge && !race.adopt;
   const preJudgeSessionId = race.sessions?.preJudge;
+  const preJudgeMeta = useChatStore((s) => s.sessions.find((m) => m.id === preJudgeSessionId));
   const preJudgeMessages = useChatStore((s) =>
     preJudgeSessionId ? s.ui[preJudgeSessionId]?.messages : undefined,
   );
   // 提取最新的文本内容（text/thinking kind），拼成单个字符串供 3 行滚动区渲染。
   const preJudgePreview = useMemo(() => {
-    if (!preJudgeMessages) return '';
+    if (!preJudgeMessages || !preJudgeMeta) return '';
+    const visible = sliceInheritedHistory(preJudgeMessages, preJudgeMeta.forkSeedCount);
     let tail = '';
-    for (let i = preJudgeMessages.length - 1; i >= 0; i--) {
-      const m = preJudgeMessages[i];
+    for (let i = visible.length - 1; i >= 0; i--) {
+      const m = visible[i];
       if (!m) continue;
       if (m.kind === 'text' && m.text) { tail = m.text; break; }
       if (m.kind === 'thinking' && m.text) { tail = m.text; break; }
     }
     return tail;
-  }, [preJudgeMessages]);
+  }, [preJudgeMessages, preJudgeMeta]);
   const preJudgeScrollRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = preJudgeScrollRef.current;

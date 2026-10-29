@@ -12,6 +12,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { RaceRoleConfigs } from '@shared/race';
 import { RaceOrchestrator, type RaceSessionHost } from './RaceOrchestrator';
+import { RaceNotDeliveredError } from './raceChainError';
 
 vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -27,10 +28,11 @@ const ROLES: RaceRoleConfigs = {
 };
 
 /** C 的会话每次 prompt 都失败；A/B 的回合发出后一直在跑（永不收尾）。 */
-function makeHost() {
+function makeHost(notDeliveredA = false, failA = false) {
   let seq = 0;
   const modelOf = new Map<string, string>();
   const prompts: string[] = [];
+  const calls: Array<{ sessionId: string; text: string; attachments?: string[] }> = [];
   const turnEnded = new Map<string, (stopReason: string) => void>();
   const host: RaceSessionHost = {
     spawn: async (spec) => {
@@ -39,8 +41,13 @@ function makeHost() {
       modelOf.set(id, spec.modelId ?? '');
       return id;
     },
-    prompt: async (sessionId) => {
+    prompt: async (sessionId, text, _effort, attachments) => {
       prompts.push(sessionId);
+      calls.push({ sessionId, text, attachments });
+      if ((notDeliveredA || failA) && modelOf.get(sessionId) === 'a' && calls.filter((c) => c.sessionId === sessionId).length === 1) {
+        if (notDeliveredA) throw new RaceNotDeliveredError('not delivered');
+        throw new Error('Internal error');
+      }
       if (modelOf.get(sessionId) === 'c') throw new Error('Internal error');
     },
     cancelTurn: () => undefined,
@@ -53,7 +60,7 @@ function makeHost() {
     emit: () => undefined,
     persist: () => undefined,
   };
-  return { host, prompts, turnEnded };
+  return { host, prompts, calls, turnEnded };
 }
 
 afterEach(() => {
@@ -90,6 +97,60 @@ describe('retryRacer — 主阶段链活着时补跑失败只属该选手', () =
     turnEnded.get(idB)!('end_turn');
     await vi.advanceTimersByTimeAsync(1_000);
     expect(g.stage).toBe('rebuttal');
+  });
+
+  it('确定未送达后的自动重试重发原任务与附件，不只发继续', async () => {
+    vi.useFakeTimers();
+    const { host, calls, turnEnded } = makeHost(true);
+    const orch = new RaceOrchestrator(host);
+    orch.create({ prompt: 'task-with-image', cwd: 'D:/repo', roles: ROLES, attachments: ['shot.png'], preJudgeMode: 'off' });
+    await vi.advanceTimersByTimeAsync(2_000);
+    const first = calls.find((c) => c.sessionId === 's1');
+    const second = calls.filter((c) => c.sessionId === 's1')[1];
+    expect(second).toBeDefined();
+    expect(second!.text).toBe(first!.text);
+    expect(second!.text).toContain('task-with-image');
+    expect(second!.attachments).toEqual(['shot.png']);
+    turnEnded.get('s1')?.('end_turn');
+  });
+
+  it('普通引擎错误只发续跑指令，不重发原任务附件', async () => {
+    vi.useFakeTimers();
+    const { host, calls, turnEnded } = makeHost(false, true);
+    const orch = new RaceOrchestrator(host);
+    orch.create({ prompt: 'task-with-image', cwd: 'D:/repo', roles: ROLES, attachments: ['shot.png'], preJudgeMode: 'off' });
+    await vi.advanceTimersByTimeAsync(2_000);
+    const [first, second] = calls.filter((c) => c.sessionId === 's1');
+    expect(second).toBeDefined();
+    expect(second!.text).not.toBe(first!.text);
+    expect(second!.text).toContain('继续并交卷');
+    expect(second!.attachments).toBeUndefined();
+    turnEnded.get('s1')?.('end_turn');
+  });
+
+  it('退避期停止角色会立即取消重试，不再重发任务', async () => {
+    vi.useFakeTimers();
+    const { host, calls } = makeHost(false, true);
+    const orch = new RaceOrchestrator(host);
+    const g = orch.create({ prompt: 'task', cwd: 'D:/repo', roles: ROLES, preJudgeMode: 'off' });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(orch.stopRole(g.id, 'racerA')).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(calls.filter((c) => c.sessionId === 's1')).toHaveLength(1);
+  });
+
+  it('退避期整场中止会立即取消后续 prompt', async () => {
+    vi.useFakeTimers();
+    const { host, calls } = makeHost(false, true);
+    const orch = new RaceOrchestrator(host);
+    const g = orch.create({ prompt: 'task', cwd: 'D:/repo', roles: ROLES, preJudgeMode: 'off' });
+    await vi.advanceTimersByTimeAsync(100);
+    orch.cancel(g.id);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(calls.filter((c) => c.sessionId === 's1')).toHaveLength(1);
+    expect(g.stage).toBe('done');
+    expect(g.error).toBeUndefined();
+    expect(g.interrupted).toBeFalsy();
   });
 
   it('主链已死（错误横幅态）时补跑失败照旧落整场错误', async () => {

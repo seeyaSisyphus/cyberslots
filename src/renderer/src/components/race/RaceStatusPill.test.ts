@@ -260,7 +260,17 @@ describe('RaceStatusPill · pillActivityForRace', () => {
         ],
       },
     } as Record<string, { messages?: UnifiedMessage[] } | undefined>;
-    expect(pillActivityForRace(race, ['racerA', 'racerB'] as RaceRole[], ui)).toBe('⚙ glob');
+    expect(pillActivityForRace(race, ['racerA', 'racerB'] as RaceRole[], ui, [{ id: 'sA' }, { id: 'sB' }])).toBe('⚙ glob');
+  });
+
+  it('继承宿主正文不进入成员活动，切片逻辑与生产成员行共用', () => {
+    const race = makeRace({ stage: 'planning', sessions: { racerA: 'sA' } });
+    const inherited = [
+      msg({ kind: 'text', id: 'host', turnId: 1, text: 'HOST_MUST_HIDE', streaming: false, createdAt: 20 }),
+    ];
+    expect(pillActivityForRace(race, ['racerA'] as RaceRole[], { sA: { messages: inherited } }, [{ id: 'sA', forkSeedCount: 1 }])).toBeNull();
+    const withNew = [...inherited, msg({ kind: 'text', id: 'new', turnId: 2, text: '角色新活动', streaming: false, createdAt: 10 })];
+    expect(pillActivityForRace(race, ['racerA'] as RaceRole[], { sA: { messages: withNew } }, [{ id: 'sA', forkSeedCount: 1 }])).toBe('角色新活动');
   });
 
   it('无消息返回 null', () => {

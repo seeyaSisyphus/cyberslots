@@ -4,8 +4,10 @@
  * wording is testable and tweakable in isolation. No engine/Electron deps.
  */
 
-import type { RaceAdoptStrategy, RacePreJudgeRecommendation, RaceRepairDecision, RaceRole } from '@shared/race';
+import type { RaceAdoptStrategy, RaceGroup, RacePreJudgeRecommendation, RaceRepairDecision, RaceRole } from '@shared/race';
+import type { EngineId } from '@shared/types';
 import { isConversationSeed } from '@shared/raceSeed';
+import { isFrozenEngine } from '@shared/engineCapabilities';
 import { L } from '../i18n';
 
 /**
@@ -28,6 +30,10 @@ const SEED_INTRO_USER_ONLY = '【发起对话背景摘录 · 仅供理解需求�
 const SEED_INTRO_CONVERSATION =
   '【发起对话背景摘录 · 复用已核实的调研事实，独立设计竞争方案（严禁盲从前序助手的方案倾向）】';
 
+/** 原生/文本历史已预置到独立会话时的任务导语：只带规则，不重复附历史正文。 */
+const SEED_INTRO_INHERITED =
+  '【前序对话已通过独立历史会话注入：复用其中已核实的代码路径、调研事实与用户约束；前序助手方案仅供见，必须独立设计，严禁承接其立场。】';
+
 /**
  * 任务书 + 用户摘录（选手规划回合 / 裁判 / AI 初审共用）。
  *
@@ -41,10 +47,16 @@ const SEED_INTRO_CONVERSATION =
  * 盲从」—— 否则整段助手方案会把选手锚定到同一方向，吃掉赛马独立竞速的价值。
  * 判据走 `isConversationSeed` 单一真源，任务书恒在前、摘录恒在后。
  */
-export function taskWithSeed(prompt: string, seed?: string): string {
-  if (!seed) return prompt;
+export function taskWithSeed(prompt: string, seed?: string, inheritedHistory = false): string {
+  if (!seed) return inheritedHistory ? `${prompt}\n\n${SEED_INTRO_INHERITED}` : prompt;
   const intro = isConversationSeed(seed) ? SEED_INTRO_CONVERSATION : SEED_INTRO_USER_ONLY;
   return `${prompt}\n\n${intro}\n${seed}`;
+}
+
+/** 赛马任务上下文唯一出口：普通规划角色吃冻结快照；Antigravity 冻结席位保持旧摘录。 */
+export function taskWithRaceContext(g: Pick<RaceGroup, 'prompt' | 'contextSeed' | 'contextSnapshotId'>, engine: EngineId): string {
+  const inherited = !!g.contextSnapshotId && !isFrozenEngine(engine);
+  return taskWithSeed(g.prompt, inherited ? undefined : g.contextSeed, inherited);
 }
 
 /** ① Planning: each racer plans the task independently (blind, parallel). */

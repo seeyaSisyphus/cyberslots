@@ -25,35 +25,8 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     });
     container = document.createElement('div');
     document.body.appendChild(container);
-  });
-
-  afterEach(async () => {
-    for (const root of roots.splice(0)) {
-      await act(async () => {
-        root.unmount();
-      });
-    }
-    document.body.innerHTML = '';
-  });
-
-  it('内部消息容器挂载 pb-6 底部留白，消除底边内容贴死缺陷', async () => {
     useChatStore.setState({
-      sessions: [
-        {
-          id: 'sess-builder',
-          engine: 'dsh',
-          title: '执行者',
-          cwd: 'C:/work',
-          chatMode: 'work',
-          modelId: 'deepseek-v4.1-flash',
-          permissionMode: 'default',
-          planMode: false,
-          status: 'running',
-          createdAt: 1,
-          updatedAt: 1,
-          pinned: false,
-        },
-      ],
+      sessions: [{ id: 'sess-builder', engine: 'dsh', title: '执行者', cwd: 'C:/work', chatMode: 'work', modelId: 'deepseek-v4.1-flash', permissionMode: 'default', planMode: false, status: 'running', createdAt: 1, updatedAt: 1, pinned: false }],
       ui: {
         'sess-builder': {
           hydrated: true,
@@ -67,7 +40,19 @@ describe('RaceLane · 泳道内容区底部留白', () => {
         },
       },
     });
+  });
 
+  afterEach(async () => {
+    vi.useRealTimers();
+    for (const root of roots.splice(0)) {
+      await act(async () => {
+        root.unmount();
+      });
+    }
+    document.body.innerHTML = '';
+  });
+
+  it('内部消息容器挂载 pb-6 底部留白，消除底边内容贴死缺陷', async () => {
     const root = createRoot(container);
     roots.push(root);
 
@@ -93,6 +78,127 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     expect(contentBox?.className).toContain('pb-6');
     expect(contentBox?.className).toContain('pt-3');
     expect(contentBox?.className).toContain('px-3');
+  });
+
+  it('完整对话脉络：继承消息不渲染，顶部显示真实原生交接回执', async () => {
+    useChatStore.setState((state) => ({
+      sessions: state.sessions.map((m) => ({ ...m, forkSeedCount: 2, raceHandoverReceipt: { channel: 'native' as const, turns: 1, seedCount: 2, chars: 100 } })),
+      ui: {
+        'sess-builder': {
+          ...state.ui['sess-builder']!,
+          messages: [
+            { kind: 'user', id: 'host-u', turnId: -1, text: 'HOST_QUESTION_MUST_HIDE', createdAt: 1 },
+            { kind: 'text', id: 'host-a', turnId: -1, text: 'HOST_ANSWER_MUST_HIDE', streaming: false, createdAt: 2 },
+            ...state.ui['sess-builder']!.messages,
+          ],
+        },
+      },
+    }));
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceLane title="选手 A" subtitle="Codex" sessionId="sess-builder" running={false} fill />);
+    });
+    expect(container.textContent).not.toContain('HOST_QUESTION_MUST_HIDE');
+    expect(container.textContent).not.toContain('HOST_ANSWER_MUST_HIDE');
+    expect(container.textContent).toContain('开始执行改动');
+    expect(container.querySelector('[data-testid="race-context-handover"]')?.textContent).toContain('已注入筛选后的对话上下文 · 1 轮');
+    expect(container.querySelector('[data-testid="race-context-handover"]')?.textContent).toContain('原生交接');
+  });
+
+  it('文本交接空态也披露工具裁剪', async () => {
+    useChatStore.setState((state) => ({
+      sessions: state.sessions.map((m) => ({ ...m, forkSeedCount: 2, raceHandoverReceipt: { channel: 'text' as const, turns: 2, seedCount: 2, chars: 100, droppedToolOutputs: 3 } })),
+      ui: {
+        'sess-builder': {
+          ...state.ui['sess-builder']!,
+          messages: [
+            { kind: 'user', id: 'host-u', turnId: 1, text: 'HOST_MUST_HIDE', createdAt: 1 },
+            { kind: 'text', id: 'host-a', turnId: 1, text: 'HOST_MUST_HIDE', streaming: false, createdAt: 2 },
+          ],
+        },
+      },
+    }));
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceLane title="选手 A" subtitle="Codex" sessionId="sess-builder" running={false} fill />);
+    });
+    const hint = container.querySelector('[data-testid="race-context-handover"]');
+    expect(hint?.textContent).toContain('文本重放');
+    expect(hint?.textContent).toContain('· 2 轮');
+    expect(hint?.textContent).toContain('ⓘ');
+  });
+
+  it('原生协议待注入不提前宣称完成', async () => {
+    useChatStore.setState((state) => ({
+      sessions: state.sessions.map((m) => ({ ...m, forkSeedCount: 2, raceHandoverReceipt: { channel: 'native' as const, turns: 2, seedCount: 2, chars: 0, pending: true } })),
+      ui: {
+        'sess-builder': {
+          ...state.ui['sess-builder']!,
+          messages: [
+            { kind: 'user', id: 'host-u', turnId: 1, text: 'HOST_MUST_HIDE', createdAt: 1 },
+            { kind: 'text', id: 'host-a', turnId: 1, text: 'HOST_MUST_HIDE', streaming: false, createdAt: 2 },
+          ],
+        },
+      },
+    }));
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceLane title="选手 A" subtitle="Codex" sessionId="sess-builder" running={false} fill />);
+    });
+    const hint = container.querySelector('[data-testid="race-context-handover"]');
+    expect(hint?.textContent).toContain('等待首条任务投递');
+    expect(hint?.textContent).toContain('· 2 轮');
+    expect(hint?.textContent).not.toContain('已注入筛选后的对话上下文');
+  });
+
+  it('继承的未答审批不变成选手泳道幽灵待办', async () => {
+    useChatStore.setState((state) => ({
+      sessions: state.sessions.map((m) => ({ ...m, forkSeedCount: 1 })),
+      ui: {
+        'sess-builder': {
+          ...state.ui['sess-builder']!,
+          messages: [
+            { kind: 'permission', id: 'host-permission', turnId: 1, requestId: 'host-request', title: '宿主审批', options: [{ optionId: 'allow', name: '允许', kind: 'allow_once' }], createdAt: 1 },
+            { kind: 'user', id: 'task', turnId: 2, text: '真实任务', createdAt: 2 },
+          ],
+        },
+      },
+    }));
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceLane title="选手 A" subtitle="Codex" sessionId="sess-builder" running fill />);
+    });
+    expect(container.textContent).not.toContain('宿主审批');
+  });
+
+  it('首个真实回合的走针只从继承边界后的新消息起算', async () => {
+    vi.useFakeTimers();
+    const now = new Date('2026-01-01T00:00:00Z').getTime();
+    vi.setSystemTime(now);
+    useChatStore.setState((state) => ({
+      sessions: state.sessions.map((m) => ({ ...m, forkSeedCount: 2, status: 'running' as const })),
+      ui: {
+        'sess-builder': {
+          ...state.ui['sess-builder']!,
+          messages: [
+            { kind: 'user', id: 'host-u', turnId: 1, text: 'HOST_OLD', createdAt: now - 6 * 60 * 60 * 1000 },
+            { kind: 'text', id: 'host-a', turnId: 1, text: 'HOST_OLD', streaming: false, createdAt: now - 6 * 60 * 60 * 1000 + 1 },
+            { kind: 'user', id: 'task', turnId: 2, text: '真实任务', createdAt: now - 12_000 },
+          ],
+        },
+      },
+    }));
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RaceLane title="选手 A" subtitle="Codex" sessionId="sess-builder" running fill />);
+    });
+    expect(container.textContent).toContain('12s');
+    expect(container.textContent).not.toContain('360m');
   });
 
   it('hideHeader 与 borderless 模式：隐藏内置标题栏且消除小方盒边框（契约 2）', async () => {

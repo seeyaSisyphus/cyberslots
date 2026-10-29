@@ -25,6 +25,7 @@ import {
   raceRoleFinished,
 } from '@shared/raceRoleState';
 import type { UnifiedMessage } from '@shared/types';
+import { sliceInheritedHistory } from '@shared/raceContext';
 
 import { raceRoleKey, raceRoleShortKey, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
@@ -153,7 +154,7 @@ function RacePitChip({
                 ? 'stopped'
                 : 'waiting';
 
-  const activity = raceLatestActivity(messages);
+  const activity = meta ? raceLatestActivity(sliceInheritedHistory(messages ?? [], meta.forkSeedCount)) : null;
   const statusText = t(STATUS_TEXT_KEY[status]);
   const roleLabel = t(raceRoleKey(role));
   const cfg = raceRoleConfigOf(race.roles, role);

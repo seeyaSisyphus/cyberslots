@@ -13,6 +13,7 @@
  */
 
 import type { EngineId, PermissionMode } from './types';
+import type { RaceContextRecipe } from './raceContext';
 
 // ------------------------------------------------------------------ roles
 
@@ -689,6 +690,8 @@ export interface RaceGroup {
   eliminated?: RacerRole[];
   /** 发起对话的压缩摘录（可选）：注入双选手规划回合作为背景资料。 */
   contextSeed?: string;
+  /** conversation 的冻结历史快照；只存主进程引用，消息正文由专用存储承载。 */
+  contextSnapshotId?: string;
   /** AI 初审模式（发令时选定，整场不变）；省略 = off（纯人工）。 */
   preJudgeMode?: RacePreJudgeMode;
   /** AI 初审推荐结果；undefined = 尚未产出或已被忽略/降级。
@@ -731,6 +734,10 @@ export function toRaceGroupMeta(g: RaceGroup): RaceGroupMeta {
 
 /** Create a new race from scratch (config stage). */
 export interface RaceCreateRequest {
+  /** 主进程创建时预分配（与快照文件名同源）；外部客户端无需传。 */
+  id?: string;
+  /** conversation 的快照引用，由 RaceManager 写入；消息正文在专用存储。 */
+  contextSnapshotId?: string;
   prompt: string;
   /** 任务附件（绝对路径，图片为主）：注入双选手规划回合。 */
   attachments?: string[];
@@ -740,6 +747,8 @@ export interface RaceCreateRequest {
   parentSessionId?: string;
   /** 发起对话的压缩摘录（可选，随 parentSessionId 一起传）。 */
   contextSeed?: string;
+  /** 双端编辑器的选择配方；conversation 由主进程用完整消息库重建快照。 */
+  contextRecipe?: RaceContextRecipe;
   /** Default 3; audit↔repair loop bound. */
   maxRepairRounds?: number;
   /** AI 初审模式；省略 = off（纯人工 4 选 1）。 */

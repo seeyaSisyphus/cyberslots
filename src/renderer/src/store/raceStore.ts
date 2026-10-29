@@ -53,6 +53,7 @@ interface RaceState {
     designateStrategy?: RaceAdoptStrategy,
     designateComment?: string,
     attachments?: string[],
+    contextRecipe?: import('@shared/raceContext').RaceContextRecipe,
   ): Promise<void>;
   openRace(raceId: string): void;
   closeRace(): void;
@@ -288,7 +289,7 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     set({ setupOpen: false });
   },
 
-  async startRace(prompt, cwd, roles, parentSessionId, contextSeed, preJudgeMode, designateStrategy, designateComment, attachments) {
+  async startRace(prompt, cwd, roles, parentSessionId, contextSeed, preJudgeMode, designateStrategy, designateComment, attachments, contextRecipe) {
     // workspaceTrust 预查：任一参赛引擎未信任该目录 → 弹信任框，确认后重试整场。
     const trustEngines = [...new Set(Object.values(roles).map((r) => r?.engine).filter((e): e is NonNullable<typeof e> => !!e && e !== 'antigravity'))];
     // 自动信任开启时跳过预查 — 主进程 create 卡口会逐会话静默落信任。
@@ -299,13 +300,13 @@ export const useRaceStore = create<RaceState>((set, get) => ({
         useTrustStore.getState().requestTrust({
           engine,
           cwd,
-          resume: () => get().startRace(prompt, cwd, roles, parentSessionId, contextSeed, preJudgeMode, designateStrategy, designateComment, attachments),
+          resume: () => get().startRace(prompt, cwd, roles, parentSessionId, contextSeed, preJudgeMode, designateStrategy, designateComment, attachments, contextRecipe),
         });
         return;
       }
     }
     rlog.info('race', 'race start requested', { cwd, promptChars: prompt.length, attachments: attachments?.length ?? 0, parentSessionId, preJudgeMode });
-    const g = await window.cyberslots.raceCreate({ prompt, attachments, cwd, roles, parentSessionId, contextSeed, preJudgeMode, designateStrategy, designateComment }).catch((err) => {
+    const g = await window.cyberslots.raceCreate({ prompt, attachments, cwd, roles, parentSessionId, contextSeed, contextRecipe, preJudgeMode, designateStrategy, designateComment }).catch((err) => {
       rlog.error('race', 'raceCreate ipc failed', { cwd }, err);
       throw err;
     });

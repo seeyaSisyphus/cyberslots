@@ -62,6 +62,7 @@ function makeHandler(): {
     sessions: {
       list: () => [{ id: 'sess-1', title: '测试会话', cwd: '', engine: 'codex', createdAt: 1, updatedAt: 1 }],
       getMessages,
+      metaOf: (id: string) => [{ id: 'sess-1', title: '测试会话', cwd: '', engine: 'codex', createdAt: 1, updatedAt: 1 }].find((m) => m.id === id),
       linkChanges: () => undefined,
     },
     settings: {
@@ -116,6 +117,34 @@ describe('race.create · 摘录参数权威性', () => {
     expect(seed).toBe(serializeContextSeed(buildSeedItems(HOST_MESSAGES, ''), 'zh'));
     expect(seed).toContain('1. 不要动 X 模块');
     expect(seed).not.toContain('我来做'); // 助手正文不进摘录
+  });
+
+  it('conversation 配方原样转发主进程，且不迫使手机上传完整历史', async () => {
+    const { raceCreate, created } = makeHandler();
+    const contextRecipe = { version: 1, mode: 'conversation', includedIds: ['u1'], stripAssistantIds: ['u1'], editedTexts: { u1: '编辑后的要求' } };
+    await raceCreate({ ...baseParams, contextRecipe });
+    expect(created[0]!.contextRecipe).toEqual(contextRecipe);
+    expect(created[0]).not.toHaveProperty('messages');
+  });
+
+  it('conversation 空选择是权威，不触发旧 user-only 服务端兜底', async () => {
+    const { raceCreate, created, getMessages } = makeHandler();
+    await raceCreate({ ...baseParams, contextRecipe: { version: 1, mode: 'conversation', includedIds: [] } });
+    expect(created[0]!.contextSeed).toBeUndefined();
+    expect(getMessages).not.toHaveBeenCalled();
+  });
+
+  it('none 配方即使夹带旧摘录也显式不携带', async () => {
+    const { raceCreate, created, getMessages } = makeHandler();
+    await raceCreate({ ...baseParams, contextSeed: 'STALE_DIGEST', contextRecipe: { version: 1, mode: 'none', includedIds: [] } });
+    expect(created[0]!.contextSeed).toBeUndefined();
+    expect(getMessages).not.toHaveBeenCalled();
+  });
+
+  it('畸形配方显式报错，不静默降级成另一份摘录', async () => {
+    const { raceCreate, created } = makeHandler();
+    await expect(raceCreate({ ...baseParams, contextRecipe: { version: 1, mode: 'conversation', includedIds: [''] } })).rejects.toThrow('invalid_params: contextRecipe');
+    expect(created).toHaveLength(0);
   });
 
   it('超长摘录钳位到 50k（防手机端误传超大载荷）', async () => {

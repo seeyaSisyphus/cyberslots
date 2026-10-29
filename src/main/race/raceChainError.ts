@@ -39,6 +39,16 @@ export const REJECT_ALL_FLAG = ' [builderRejectedAll]';
  *  safe 据此按"待人工介入"处理而不是普通错误。 */
 export const AUDIT_STALL_FLAG = ' [auditStalled]';
 
+/** 首条指令确定未送达引擎：自动重试必须重发原任务，不能只发「继续」。 */
+export class RaceNotDeliveredError extends Error {
+  constructor(message: string, readonly reason?: 'aborted' | 'superseded') {
+    super(message);
+  }
+}
+export function isNotDeliveredError(err: unknown): err is RaceNotDeliveredError {
+  return err instanceof RaceNotDeliveredError;
+}
+
 /** 阶段链失败类别（只服务宿主分支，不直接上屏；文案仍由宿主决定）。 */
 export type RaceChainFailure =
   | 'user-abort'
@@ -63,6 +73,7 @@ function isQuotaExhausted(err: unknown, msg: string): boolean {
 export function shouldRetryTurnError(err: unknown): boolean {
   const msg = messageOf(err);
   if (msg.includes(USER_STOP_FLAG)) return false;
+  if (isNotDeliveredError(err) && (err.reason === 'aborted' || err.reason === 'superseded')) return false;
   if (msg.includes('cancelled') || msg.includes('interrupted') || msg.includes('superseded')) return false;
   if (msg.includes(AUTOMATED_PROMPT_BLOCKED)) return false;
   if (isQuotaExhausted(err, msg)) return false;

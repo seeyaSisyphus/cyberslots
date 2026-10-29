@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { buildSeedItems, serializeContextSeed } from '@shared/raceSeed';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
+import { useToastStore } from '../../store/toastStore';
 import RaceSetup from './RaceSetup';
 
 const ENGINE_SNAPSHOT = {
@@ -98,6 +99,7 @@ function useRichMessages(): void {
 describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
   beforeEach(() => {
     raceCreatePayload = undefined;
+    useToastStore.setState({ active: null });
     const base: Record<string, unknown> = {
       engineConfigsGet: async () => ENGINE_SNAPSHOT,
       opencodeCatalogGet: async () => ({ models: [] }),
@@ -236,6 +238,35 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     expect(seed).toContain('1. 不要动 X 模块');
     expect(seed).not.toContain('已核对 X 模块的调用链');
     expect(seed).not.toContain('【前序对话脉络');
+    expect(raceCreatePayload!.contextRecipe).toMatchObject({ version: 1, mode: 'user-only', includedIds: ['u1'] });
+  });
+
+  it('user-only 空窗口不上传配方，保留主进程旧兜底', async () => {
+    useChatStore.setState({ ui: { s1: { messages: [] } } as never });
+    renderSetup();
+    await flush();
+    typePrompt('把 X 改成 Y');
+    await act(async () => {
+      fireButton().click();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(raceCreatePayload!.contextRecipe).toBeUndefined();
+    expect(raceCreatePayload!.contextSeed).toBeUndefined();
+  });
+
+  it('主进程拒绝发令时展示错误，不再只有按钮闪烁', async () => {
+    useRichMessages();
+    (window.cyberslots as unknown as { raceCreate: () => Promise<never> }).raceCreate = async () => {
+      throw new Error('部分所选历史已变化');
+    };
+    renderSetup();
+    await flush();
+    typePrompt('把 X 改成 Y');
+    await act(async () => {
+      fireButton().click();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(useToastStore.getState().active?.message).toBe('部分所选历史已变化');
   });
 
   it('切到完整对话脉络发令：race.create 的 contextSeed 含助手正文与工具文件定位', async () => {
@@ -263,6 +294,7 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     expect(seed).toContain('涉及文件：src/a.ts、src/b.ts');
     expect(seed).toContain('已核对 X 模块的调用链');
     expect(seed).not.toContain('【我此前的历次要求');
+    expect(raceCreatePayload!.contextRecipe).toMatchObject({ version: 1, mode: 'conversation', includedIds: ['u1'] });
   });
 
   it('单轮助手分析胶囊端到端：关掉后该轮助手正文不上传，再点恢复', async () => {
@@ -295,6 +327,27 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     expect(seed).toContain('1. 【我的要求】不要动 X 模块');
     expect(seed).not.toContain('已核对 X 模块的调用链');
     expect(seed).not.toContain('涉及文件');
+  });
+
+  it('两轮助手只关一轮：stripAssistantIds 随 conversation 配方出网', async () => {
+    useChatStore.setState({ ui: { s1: { messages: [
+      { kind: 'user', id: 'u1', text: '第一项要求' },
+      { kind: 'text', id: 'a1', text: '第一轮分析', streaming: false },
+      { kind: 'user', id: 'u2', text: '第二项要求' },
+      { kind: 'text', id: 'a2', text: '第二轮分析', streaming: false },
+    ] } } as never });
+    renderSetup();
+    await flush();
+    clickButtonByText('完整对话脉络');
+    click(document.querySelector('button[aria-label="展开 / 收起"]')!);
+    const firstChip = [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes('含助手分析'))!;
+    click(firstChip);
+    typePrompt('把 X 改成 Y');
+    await act(async () => {
+      fireButton().click();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(raceCreatePayload!.contextRecipe).toMatchObject({ mode: 'conversation', includedIds: ['u1', 'u2'], stripAssistantIds: ['u1'] });
   });
 
   it('切到完整脉络 → 关闭 → 重开：回到仅我的要求（不沿用上一场）', async () => {
@@ -359,6 +412,7 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     });
     expect(raceCreatePayload).toBeTruthy();
     expect(raceCreatePayload!.contextSeed).toBeUndefined();
+    expect(raceCreatePayload!.contextRecipe).toMatchObject({ version: 1, mode: 'none', includedIds: [] });
   });
 
   it('打开期间助手流式完成 → 摘录自动补出完整脉络（无需关闭重开）', async () => {

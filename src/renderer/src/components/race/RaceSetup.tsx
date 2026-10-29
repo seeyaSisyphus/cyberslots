@@ -33,8 +33,10 @@ import {
   type RaceSeedItem,
   type RaceSeedMode,
 } from '@shared/raceSeed';
+import { buildRaceContextRecipe } from '@shared/raceContext';
 import { adoptStrategyLabel, raceRoleKey, useT } from '../../i18n';
 import { useChatStore, type DraftAttachment } from '../../store/chatStore';
+import { showToast } from '../../store/toastStore';
 import { needsPiCatalog } from '../../store/piCatalogLoader';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
@@ -340,13 +342,20 @@ export default function RaceSetup(): JSX.Element | null {
       }
       // 摘录 = 用户勾选并编辑后的条目（空 → undefined，后端不会拼出空标题）。
       const seed = withContext ? serializeContextSeed(seedItems, lang, seedMode) : '';
+      // 与手机同口径：user-only 空窗口省略配方，保留主进程旧兜底；其余选择权威。
+      const contextRecipe = (parentMessages?.length ?? 0) > 0 || !withContext || seedMode === 'conversation'
+        ? buildRaceContextRecipe(seedItems, withContext, seedMode)
+        : undefined;
       const paths = attachments.map((a) => a.path);
-      await startRace(text, cwd, cfg, activeMeta?.id, seed || undefined, preJudgeMode, preJudgeMode === 'designate' ? designateStrategy : undefined, preJudgeMode === 'designate' ? designateComment || undefined : undefined, paths.length ? paths : undefined);
+      await startRace(text, cwd, cfg, activeMeta?.id, seed || undefined, preJudgeMode, preJudgeMode === 'designate' ? designateStrategy : undefined, preJudgeMode === 'designate' ? designateComment || undefined : undefined, paths.length ? paths : undefined, contextRecipe);
       setPrompt('');
       setAttachments((prev) => {
         for (const a of prev) if (a.preview) URL.revokeObjectURL(a.preview);
         return [];
       });
+    } catch (err) {
+      // 主进程拒绝（选择失效/快照不可用等）必须可见，不能只剩一次按钮闪烁。
+      showToast(err instanceof Error ? err.message : String(err));
     } finally {
       setStarting(false);
     }

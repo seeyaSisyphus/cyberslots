@@ -17,6 +17,9 @@ import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import type { EngineEvent, EngineId, UsageInfo } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from '@shared/race';
 import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
+import { RaceNotDeliveredError } from './raceChainError';
+import { isFrozenEngine } from '@shared/engineCapabilities';
+import { raceImageLimitForEngines } from '@shared/mobileImagePolicy';
 import { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
 import { preSwitchAgyIfLagging } from '../engine/antigravity/agyAccounts';
@@ -27,6 +30,9 @@ import { estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing'
 import { RaceOrchestrator, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
 import { RaceRepository } from './RaceRepository';
 import { inlineOmpLocalArtifacts } from './engineArtifacts';
+import { buildRaceContextSnapshot, isPlanningRole, parseRaceContextRecipe, rebindRaceContextSnapshot, sliceInheritedHistory } from '@shared/raceContext';
+import { RaceHistoryStore } from './raceHistoryStore';
+import { randomUUID } from 'node:crypto';
 
 /** omp 家族（本地工件内联桥）的**工件目录键**（= `engineArtifacts` 匹配的引擎会话 id）：
  *   · `omp`（ACP）：engineSessionId 就是引擎会话 id，直接用；
@@ -68,6 +74,10 @@ const SETTLE_VERIFY_MS = 45_000;
  *  同一取舍：宁可交出半截让用户看到并介入，也不让赛马静默挂死。
  *  取值 15min，与 BG_DRAIN 对齐（都覆盖「合法的长人工等待」量级）。 */
 const SETTLE_BUSY_MAX_WAIT_MS = 15 * 60_000;
+/** 终态赛马的可重放快照保留期；角色消息库与赛事回看不受影响。 */
+const RACE_SNAPSHOT_RETAIN_MS = 30 * 24 * 60 * 60 * 1000;
+/** 进程内冻结快照 LRU：重试需要最近场次，但不允许长期累积完整工具输出。 */
+const RACE_SNAPSHOT_CACHE_MAX = 8;
 
 /** 「空转终态」判据：引擎报出的回合终态**没有任何产出** —— 即 `--resume` 重放帧。
  *
@@ -99,6 +109,11 @@ export function isNoOpTurnEnd(usage: UsageInfo | undefined, durationMs: number |
   return tokens === 0 && durationMs < 1_000;
 }
 
+function assertRaceImageLimit(count: number, roles: RaceGroup['roles']): void {
+  const limit = raceImageLimitForEngines([roles.racerA?.engine, roles.racerB?.engine, roles.racerC?.engine]);
+  if (count > limit) throw new Error(L(`图片数量超过本场比赛上限（最多 ${limit} 张，含宿主继承图片）。`, `Too many images for this race (max ${limit}, including inherited images).`));
+}
+
 export class RaceManager implements RaceSessionHost {
   private target: WebContents | undefined;
   /** 远程手机端事件出口（index.ts 装配；缺省仅桌面渲染层收事件）。 */
@@ -116,6 +131,10 @@ export class RaceManager implements RaceSessionHost {
    *  不到来导致的死锁事故）。 */
   private readonly awaitingBgDrain = new Map<string, NodeJS.Timeout>();
 
+  private readonly historyStore = new RaceHistoryStore(join(app.getPath('userData'), 'raceContext'));
+  /** 冻结快照进程内缓存：不可变内容无需每个角色都同步 readFileSync + JSON.parse。 */
+  private readonly historyCache = new Map<string, import('@shared/raceContext').RaceContextSnapshot>();
+
   /** races.json 唯一读写入口（版本化信封 + 载入期对账；见 RaceRepository）。 */
   private readonly repo = new RaceRepository(
     () => join(app.getPath('userData'), 'races.json'),
@@ -123,7 +142,16 @@ export class RaceManager implements RaceSessionHost {
   );
 
   constructor(private readonly sessions: SessionManager, private readonly settings: SettingsStore) {
-    const { groups: persisted, needsWrite } = this.repo.load(new Set(this.sessions.list().map((s) => s.id)));
+    const { groups: persisted, needsWrite, authoritative } = this.repo.load(new Set(this.sessions.list().map((s) => s.id)));
+    // 只有成功解析 races.json 才允许清理；文件缺失/损坏都不是「全部已删除」的授权。
+    if (authoritative) {
+      const now = Date.now();
+      const retained = new Set(persisted.filter((g) => g.stage !== 'done' || now - g.updatedAt <= RACE_SNAPSHOT_RETAIN_MS).map((g) => g.id));
+      for (const raceId of this.historyStore.retain(retained)) {
+        this.historyCache.delete(raceId);
+        this.sessions.releaseRaceContext(raceId);
+      }
+    }
     this.orchestrator = new RaceOrchestrator(this, persisted);
     this.backfillBuilderLinks(persisted);
     // 历史赛马角色会话的宿主家族挂接补齐（2026-09-25 前的数据没有 parentId，
@@ -150,8 +178,65 @@ export class RaceManager implements RaceSessionHost {
 
   // ---------------------------------------------------- public API (IPC)
 
+  private cacheSnapshot(snapshot: import('@shared/raceContext').RaceContextSnapshot): void {
+    this.historyCache.delete(snapshot.raceId);
+    if (this.historyCache.size >= RACE_SNAPSHOT_CACHE_MAX) {
+      const oldest = this.historyCache.keys().next().value;
+      if (oldest) this.historyCache.delete(oldest);
+    }
+    this.historyCache.set(snapshot.raceId, snapshot);
+  }
+
   create(req: RaceCreateRequest): RaceGroup {
-    return this.orchestrator.create(req);
+    const id = randomUUID();
+    const recipe = req.contextRecipe ? parseRaceContextRecipe(req.contextRecipe) : undefined;
+    if (req.contextRecipe && !recipe) throw new Error(L('上下文选择格式无效。', 'Invalid race context recipe.'));
+    const hasSnapshotRole = Object.entries(req.roles).some(([role, cfg]) => !!cfg && isPlanningRole(role as RaceRole) && !isFrozenEngine(cfg.engine));
+    const snapshotWanted = recipe?.mode === 'conversation' && recipe.includedIds.length > 0 && hasSnapshotRole;
+    let snapshot: ReturnType<typeof buildRaceContextSnapshot> = null;
+    if (snapshotWanted) {
+      if (!req.parentSessionId) throw new Error(L('缺少宿主会话，无法构建历史快照。', 'Host session is required to build the race context snapshot.'));
+      // 勾选 id 来自原始消息库；有效历史只负责内容。压缩后的合成 id 不得参与存在性校验。
+      const rawMessages = this.sessions.getMessages(req.parentSessionId);
+      const selected = new Set(recipe.includedIds);
+      const inheritedCount = rawMessages.filter((m) => m.kind === 'user' && selected.has(m.id)).reduce((n, m) => n + (m.kind === 'user' ? (m.attachments?.length ?? 0) : 0), 0);
+      assertRaceImageLimit(inheritedCount + (req.attachments?.length ?? 0), req.roles);
+      const available = new Set(rawMessages.filter((m) => m.kind === 'user').map((m) => m.id));
+      const missing = recipe.includedIds.filter((id) => !available.has(id));
+      // 非空选择失效与「用户主动全不选」是两种语义：前者必须显式失败，不能静默无上下文。
+      if (missing.length) throw new Error(L('部分所选历史已变化，请重新打开赛马面板选择。', 'Some selected history changed; reopen the race panel and select again.'));
+      // 逐轮选择优先于压缩：被折叠的选中轮次按原文带入，不能用全量摘要替代
+      // 用户未选内容，也不能吞掉该轮的编辑文本与图片。文本通道随后仍按窗口预算裁剪。
+      snapshot = buildRaceContextSnapshot(rawMessages, recipe, id);
+      if (!snapshot) throw new Error(L('所选历史无法构建快照，请重新选择。', 'Selected history cannot form a snapshot; select again.'));
+    }
+    if (snapshot) {
+      this.historyStore.save(snapshot);
+      this.cacheSnapshot(snapshot);
+    }
+    let attachments = req.attachments;
+    if (recipe?.mode === 'user-only' && recipe.includedIds.length > 0 && req.parentSessionId) {
+      const selected = new Set(recipe.includedIds);
+      const inherited = this.sessions.getMessages(req.parentSessionId)
+        .filter((m) => m.kind === 'user' && selected.has(m.id))
+        .flatMap((m) => m.kind === 'user' ? (m.attachments ?? []) : []);
+      if (inherited.length) attachments = [...new Set([...(attachments ?? []), ...inherited])];
+    }
+    if (attachments?.length) assertRaceImageLimit(attachments.length, req.roles);
+    return this.orchestrator.create({
+      ...req,
+      id,
+      attachments: attachments?.length ? attachments : undefined,
+      contextRecipe: recipe,
+      // conversation 仅在快照真实生成时保留赛事级回看摘录；空选择/无效选择不得
+      // 因旧 contextSeed 字段在场而退回 Prompt 注入。none 同样是显式不携带。
+      contextSeed: recipe?.mode === 'none'
+        ? undefined
+        : recipe?.mode === 'conversation'
+          ? (hasSnapshotRole ? (snapshot ? req.contextSeed : undefined) : req.contextSeed)
+          : req.contextSeed,
+      contextSnapshotId: snapshot?.raceId,
+    });
   }
 
   list(): RaceGroup[] {
@@ -278,7 +363,17 @@ export class RaceManager implements RaceSessionHost {
   // ------------------------------------------------ RaceSessionHost impl
 
   async spawn(spec: RaceSpawnSpec): Promise<string> {
-    const meta = await this.sessions.create({
+    const group = this.orchestrator.get(spec.raceId);
+    if (!group) throw new Error(L('赛马不存在，无法创建角色。', 'Race not found; cannot create role.'));
+    // Antigravity 冻结：该席位继续走既有 contextSeed，不进入新增快照链路。
+    const expectsSnapshot = !isFrozenEngine(spec.engine) && isPlanningRole(spec.role) && group.contextSnapshotId === spec.raceId;
+    const snapshot = expectsSnapshot ? (this.historyCache.get(spec.raceId) ?? this.historyStore.load(spec.raceId)) : undefined;
+    if (expectsSnapshot && snapshot) this.cacheSnapshot(snapshot);
+    // 快照是用户发令时冻结的契约：丢失/损坏时不得静默换成无上下文赛马。
+    if (expectsSnapshot && !snapshot) {
+      throw new Error(L('赛马历史快照不可用，已停止创建角色；请从宿主对话重新发令。', 'Race context snapshot is unavailable; role creation stopped. Start a new race from the host conversation.'));
+    }
+    const meta = await this.sessions.createRaceRole({
       engine: spec.engine,
       cwd: spec.cwd,
       modelId: spec.modelId,
@@ -291,7 +386,7 @@ export class RaceManager implements RaceSessionHost {
       // 宿主对话挂接（赛马寄生于宿主对话）：角色会话落成宿主的后代，
       // 宿主行的「最近更新」排序由家族时间戳冒泡带动（@shared/sessionFamily）。
       parentSessionId: spec.parentSessionId,
-    });
+    }, snapshot ? rebindRaceContextSnapshot(snapshot, spec.raceId) : undefined);
     return meta.id;
   }
 
@@ -306,7 +401,8 @@ export class RaceManager implements RaceSessionHost {
     // 同回合重试（中止/报错后重跑）：与上一条用户回显完全相同时，
     // 重复堆大段指令没有阅读价值 → 改发一行重试标记（历史只增不减，
     // 失败回合的诊断信息保留；指令仍完整发给引擎）。
-    const lastUser = [...this.sessions.getMessages(sessionId)].reverse().find((m) => m.kind === 'user');
+    const meta = this.sessions.metaOf(sessionId);
+    const lastUser = sliceInheritedHistory(this.sessions.getMessages(sessionId), meta?.forkSeedCount).reverse().find((m) => m.kind === 'user');
     const isRetry = lastUser?.text === echo;
     this.sessions.announceUser(
       sessionId,
@@ -324,11 +420,12 @@ export class RaceManager implements RaceSessionHost {
     //（「AI 在跑」假态 + 用时虚增），而 runTurn 内没有绝对超时兜底。
     // 判据用 `=== false` 正向否定：只在我们**确知**未送达时才改判。
     if (delivery?.delivered === false) {
-      throw new Error(
+      throw new RaceNotDeliveredError(
         L(
           '回合投递被中止（未送达引擎），可重试当前阶段',
           'Turn dispatch was aborted before reaching the engine — retry the current stage',
         ),
+        delivery.reason,
       );
     }
   }

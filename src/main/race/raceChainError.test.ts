@@ -27,6 +27,7 @@ import {
   QUOTA_FLAG,
   REJECT_ALL_FLAG,
   USER_STOP_FLAG,
+  RaceNotDeliveredError,
   classifyChainFailure,
   shouldRetryTurnError,
 } from './raceChainError';
@@ -73,6 +74,12 @@ describe('shouldRetryTurnError — 每条判据', () => {
 
   it('额度耗尽不重试（重发必撞同一没额度账号）', () => {
     expect(shouldRetryTurnError(err(`Role turn ended abnormally (error)${QUOTA_FLAG}`))).toBe(false);
+  });
+
+  it('投递被用户中止/取代不重试；未知未送达才可重发原任务', () => {
+    expect(shouldRetryTurnError(new RaceNotDeliveredError('aborted', 'aborted'))).toBe(false);
+    expect(shouldRetryTurnError(new RaceNotDeliveredError('superseded', 'superseded'))).toBe(false);
+    expect(shouldRetryTurnError(new RaceNotDeliveredError('transient'))).toBe(true);
   });
 
   it('其余错误可重试（瞬时故障自动重试仍生效）', () => {

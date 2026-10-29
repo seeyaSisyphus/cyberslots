@@ -9,8 +9,9 @@ import type { RaceGroup, RaceRole } from '@shared/race';
 import { RACE_ROLES, preJudgeFailed, raceAwaitingDecision } from '@shared/race';
 import { raceLatestActivity, raceRoleActive, raceRoleFinished } from '@shared/raceRoleState';
 import { buildSeedItems, serializeContextSeed } from '@shared/raceSeed';
+import { sliceInheritedHistory } from '@shared/raceContext';
 import type { RemoteRaceGroup, RemoteRaceRoleView } from '@shared/remote';
-import type { UnifiedMessage } from '@shared/types';
+import type { SessionMeta, UnifiedMessage } from '@shared/types';
 
 import type { SessionManager } from '../engine/SessionManager';
 import { readClaudeAliasModelMap } from '../engine/claude/resolveClaude';
@@ -28,8 +29,8 @@ function roleTokens(messages: readonly UnifiedMessage[]): { inputTokens?: number
 
 function roleView(g: RaceGroup, role: RaceRole, sessions: SessionManager): RemoteRaceRoleView {
   const sessionId = g.sessions[role];
-  const meta = sessions.list().find((s) => s.id === sessionId);
-  const messages = sessionId ? sessions.getMessages(sessionId) : [];
+  const meta = sessionId ? sessions.metaOf(sessionId) : undefined;
+  const { messages, handover } = raceRoleMessages(sessions, sessionId, meta);
   const tokens = roleTokens(messages);
   return {
     status: meta?.status,
@@ -39,6 +40,7 @@ function roleView(g: RaceGroup, role: RaceRole, sessions: SessionManager): Remot
     finished: raceRoleFinished(g, role, g.stage),
     active: raceRoleActive(g, role, g.stage),
     failed: role === 'preJudge' && preJudgeFailed(g) ? true : undefined,
+    contextHandover: handover,
     ...tokens,
   };
 }
@@ -55,6 +57,11 @@ function roleView(g: RaceGroup, role: RaceRole, sessions: SessionManager): Remot
  * 如实标注两处刻意的不一致：标题恒 zh（引擎侧提示词同为 zh 口径）、
  * 不做「与任务书重复」分类（此处没有任务书可比，重复条目被多带而非漏带）。
  */
+export function raceRoleMessages(sessions: SessionManager, sessionId: string | undefined, knownMeta?: SessionMeta): { messages: UnifiedMessage[]; handover?: import('@shared/raceContext').RaceHandoverReceipt } {
+  const meta = knownMeta ?? (sessionId ? sessions.metaOf(sessionId) : undefined);
+  return { messages: sessionId ? sliceInheritedHistory(sessions.getMessages(sessionId), meta?.forkSeedCount) : [], handover: meta?.raceHandoverReceipt };
+}
+
 export function buildRaceContextSeed(messages: readonly UnifiedMessage[]): string {
   if (!messages.length) return '';
   return serializeContextSeed(buildSeedItems(messages, ''), 'zh');
@@ -117,11 +124,10 @@ export function toRemoteRaceGroup(g: RaceGroup, sessions: SessionManager): Remot
   // 时看不见「宿主有后代在跑」，赛马活跃的宿主只能按自身旧时间排序（实测：
   // 宿主 09:48、builder 跑到 11:25，宿主却沉在第 7 位）。口径与桌面角色会话挂接
   // 宿主后的冒泡严格同源：只读真实活动时间，绝不改写任何会话的 updatedAt。
-  const sessionById = new Map(sessions.list().map((s) => [s.id, s]));
   let activeAt: number | undefined;
   for (const sid of Object.values(g.sessions)) {
     if (!sid) continue;
-    const m = sessionById.get(sid);
+    const m = sessions.metaOf(sid);
     if (m && (activeAt === undefined || m.updatedAt > activeAt)) activeAt = m.updatedAt;
   }
   return {

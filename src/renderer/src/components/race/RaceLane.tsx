@@ -4,7 +4,7 @@
  * thinking 动效与折叠、shell/explore 分组进行中展开·结束自动折叠、
  * 活动指示器等交互与主对话完全一致，主区逻辑演进时泳道自动同步。
  */
-import { ImagePlus, Maximize2, MessageCircle, RotateCcw, SlidersHorizontal, Square } from 'lucide-react';
+import { GitFork, ImagePlus, Maximize2, MessageCircle, RotateCcw, SlidersHorizontal, Square } from 'lucide-react';
 import { Tip } from '../Tip';
 import { type ChangeEvent, useEffect, useMemo, useRef, useState } from 'react';
 
@@ -20,11 +20,24 @@ import { IconButton } from '../IconButton';
 import MessageList from '../MessageList';
 import { PastedImageTray } from '../PastedImageTray';
 import { sliceRepairRound } from '@shared/raceTranscript';
+import { sliceInheritedHistory, type RaceHandoverReceipt } from '@shared/raceContext';
 import { fmtElapsed } from '@shared/format';
 import { findPendingRequest } from '../mission/SessionCard';
 
 /** 无消息时的稳定空数组：选择器每次返回新 [] 会让 hook 的 items 依赖抖动。 */
 const EMPTY_MESSAGES: never[] = [];
+
+function HandoverHint({ handover, className = '' }: { handover: RaceHandoverReceipt; className?: string }): JSX.Element {
+  const t = useT();
+  const trimmed = handover.truncated || (handover.droppedTurns ?? 0) > 0 || (handover.droppedToolOutputs ?? 0) > 0;
+  return (
+    <div className={`flex items-center justify-center gap-1.5 text-center text-[11.5px] leading-5 text-ink-faint ${className}`} data-testid="race-context-handover">
+      <GitFork size={12} className="shrink-0 rotate-180" />
+      <span>{t(handover.pending ? 'raceContextHandoverPending' : handover.channel === 'native' ? 'raceContextInjectedNative' : 'raceContextInjectedText', { n: handover.turns })}</span>
+      {trimmed && <Tip content={t('raceContextHandoverTrimmed')}><span className="cursor-default">ⓘ</span></Tip>}
+    </div>
+  );
+}
 
 export default function RaceLane({
   title,
@@ -89,6 +102,8 @@ export default function RaceLane({
 }): JSX.Element {
   const t = useT();
   const messages = useChatStore((s) => (sessionId ? s.ui[sessionId]?.messages : undefined));
+  const meta = useChatStore((s) => (sessionId ? s.sessions.find((m) => m.id === sessionId) : undefined));
+  const handover = meta?.raceHandoverReceipt;
   const cancelling = useChatStore((s) => (sessionId ? !!s.cancelling[sessionId] : false));
   // 重启后会话消息是懒加载的（仅 selectSession 时水合）；泳道不走
   // 选择链路，需自行触发一次，否则已冲线角色（如执行者）恢复后
@@ -107,16 +122,18 @@ export default function RaceLane({
   // 赛马泳道不显示回合 token 统计行（竞速时只看产出；codex 内部多回合
   // 会让统计行夹在提问/输出之间造成误读）。消耗数据不丢：角色会话
   // 从主视图打开时照常显示，用量统计页也照常累计。
+  // meta 未到时宁可短暂空白，也不能把继承宿主消息当成角色新产出。
+  const scopedMessages = useMemo(() => meta ? sliceInheritedHistory(messages ?? EMPTY_MESSAGES, meta.forkSeedCount) : EMPTY_MESSAGES, [messages, meta]);
   // 回看单轮修复：先按锚点切区间，再滤掉回合统计行（顺序无关，但先切后滤
   // 让 anchorMessageId 命中用户气泡本身 —— 它不会被 turn_end 过滤掉）。
   const visible = useMemo(
-    () => sliceRepairRound(messages ?? EMPTY_MESSAGES, anchorMessageId).filter((m) => m.kind !== 'turn_end'),
-    [messages, anchorMessageId],
+    () => sliceRepairRound(scopedMessages, anchorMessageId).filter((m) => m.kind !== 'turn_end'),
+    [scopedMessages, anchorMessageId],
   );
   // 待审批/待答直通卡：泳道没有底部 PermissionSheet，引擎弹审批时泳道只
   // 显示一行 "Waiting for approval" 却无处可点，阶段链干等到死（2026-08-03
   // kimi 选手 ls 审批卡死 25 分钟事故）。复用总控台同款直批卡按会话应答。
-  const pending = useMemo(() => findPendingRequest(messages), [messages]);
+  const pending = useMemo(() => findPendingRequest(scopedMessages), [scopedMessages]);
   // 会话真实运行态（角色会话已回灌会话表）：有会话但状态未知时
   // 先当作忙碌（防列表未刷到就闪“已停止”）；没有会话（如调参换
   // 引擎后待重建）则不存在运行中回合，老实显示已停止 + 重试入口。
@@ -131,13 +148,12 @@ export default function RaceLane({
   // 收笔给一小段宽限期继续算忙碌；宽限内产物仍未落盘（真异常）才落停。
   // 用户 ■ 中止（stopReason=cancelled）不进宽限，立即显示已停止。
   const lastStopReason = useMemo(() => {
-    if (!messages) return undefined;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const m = messages[i];
+    for (let i = scopedMessages.length - 1; i >= 0; i--) {
+      const m = scopedMessages[i];
       if (m?.kind === 'turn_end') return m.stopReason;
     }
     return undefined;
-  }, [messages]);
+  }, [scopedMessages]);
   const settling = running && !done && !busy && status === 'idle' && lastStopReason !== 'cancelled';
   const [graceBusy, setGraceBusy] = useState(false);
   useEffect(() => {
@@ -153,12 +169,12 @@ export default function RaceLane({
   // 当前回合实时用时：起点 = 最后一个 turn_end 之后首条消息的 createdAt
   // （与 MessageList 活动窗同口径）；本地每秒走针，仅忙碌期走表。
   const turnStart = useMemo(() => {
-    if (!messages?.length) return undefined;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i]?.kind === 'turn_end') return messages[i + 1]?.createdAt;
+    for (let i = scopedMessages.length - 1; i >= 0; i--) {
+      if (scopedMessages[i]?.kind === 'turn_end') return scopedMessages[i + 1]?.createdAt;
     }
-    return messages[0]?.createdAt;
-  }, [messages]);
+    // 首个真实回合还没有边界时，从该回合首条新消息起算；绝不回落宿主时间。
+    return scopedMessages[0]?.createdAt;
+  }, [scopedMessages]);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!showBusy) return;
@@ -434,6 +450,7 @@ export default function RaceLane({
         className={`overflow-y-auto overflow-x-hidden ${borderless ? '' : 'rounded-xl border border-line bg-bg-panel'} ${fill ? 'min-h-0 flex-1' : 'max-h-[60vh] min-h-40'
           }`}
       >
+        {handover && (!sessionId || !visible?.length) && <HandoverHint handover={handover} className="px-3 pt-3" />}
         {!sessionId || !visible?.length ? (
           <div className="flex h-full min-h-32 flex-col items-center justify-center gap-2 text-[12px] text-ink-faint">
             {/* 泳道级等待按规范用 BrandHero；（无输出）是终态非 loading，保持纯文字 */}
@@ -448,6 +465,7 @@ export default function RaceLane({
           </div>
         ) : (
           <div ref={contentRef} className={`flex min-w-0 flex-col gap-3 ${borderless ? 'px-0 pt-1' : 'px-3 pt-3'} pb-6 text-[13px]`} style={{ overflowWrap: 'anywhere' }}>
+            {handover && <HandoverHint handover={handover} />}
             <MessageList sessionId={sessionId} messages={visible} />
           </div>
         )}

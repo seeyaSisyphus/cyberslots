@@ -308,6 +308,14 @@ describe('buildSeedItems —— 噪声过滤与窗口缺口', () => {
     expect(items[1]!.assistantText).toBe('answer C');
   });
 
+  it('纯图片用户轮次也生成可勾选条目并保留原始消息 id', () => {
+    const items = buildSeedItems([{ kind: 'user', id: 'img-1', text: '', attachments: ['shot.png'] }], '');
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ id: 'img-1', text: '[图片附件]', checked: true });
+    const remote = buildSeedItems([{ kind: 'user', id: 'img-remote', text: '', imageCount: 1 }], '');
+    expect(remote[0]).toMatchObject({ id: 'img-remote', text: '[图片附件]', checked: true });
+  });
+
   it('英文界面：文件轨迹与截断标记不混入中文', () => {
     const items = buildSeedItems(
       [msg('user', 'u1', 'req'), assistantMsg('a1', 'body'), toolMsg('t1', ['/repo/a.ts', '/repo/b.ts'])],

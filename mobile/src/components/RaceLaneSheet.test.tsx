@@ -265,6 +265,33 @@ describe("RaceLaneSheet 执行过程渲染", () => {
     expect(r.host.textContent ?? "").toContain("Let me search common dev directories.");
   });
 
+  it("完整对话脉络：继承消息不进入过程流，顶部显示文本重放回执", async () => {
+    const race: RemoteRaceGroup = {
+      ...RACE,
+      roleViews: { racerB: { finished: false, active: true, contextHandover: { channel: 'text', turns: 1, seedCount: 2, chars: 80, droppedToolOutputs: 2 } } },
+    };
+    // 真实 wire 已由 race.messages 切片，不再含宿主历史；客户端不得二次切片。
+    const r = await renderSheet(RUNNING_MSGS, { race });
+    root = r.root;
+    expect(r.host.textContent).toContain('继续搜索');
+    expect(r.host.querySelector('[data-testid="race-context-handover"]')?.textContent).toContain('已注入筛选后的对话上下文 · 1 轮');
+    expect(r.host.querySelector('[data-testid="race-context-handover"]')?.textContent).toContain('文本重放');
+    expect(r.host.querySelector('[data-testid="race-context-handover"]')?.textContent).toContain('含工具输出裁剪');
+  });
+
+  it("协议级仅排定注入时显示待注入，不提前宣称已完成", async () => {
+    const race: RemoteRaceGroup = {
+      ...RACE,
+      roleViews: { racerB: { finished: false, active: true, contextHandover: { channel: 'native', turns: 2, seedCount: 2, chars: 0, pending: true } } },
+    };
+    const r = await renderSheet(RUNNING_MSGS, { race });
+    root = r.root;
+    const hint = r.host.querySelector('[data-testid="race-context-handover"]')?.textContent ?? '';
+    expect(hint).toContain('等待首条任务投递');
+    expect(hint).toContain('· 2 轮');
+    expect(hint).not.toContain('已注入筛选后的对话上下文');
+  });
+
   it("hideTurnStats 过滤 turn_end 统计行", () => {
     const items = buildRenderItems(CLOSED_MSGS, { hideTurnStats: true });
     expect(items.some((it) => it.type === "msg" && it.msg.kind === "turn_end")).toBe(false);

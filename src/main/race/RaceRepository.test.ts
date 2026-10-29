@@ -140,7 +140,10 @@ describe('RaceRepository（真实文件）', () => {
   it('文件不存在：空起步、无需回写；损坏文件：空起步不抛', () => {
     expect(mk().load(ALIVE)).toEqual({ groups: [], needsWrite: false });
     writeFileSync(file, '{not json');
-    expect(mk().load(ALIVE)).toEqual({ groups: [], needsWrite: false });
+    const corrupted = mk();
+    expect(corrupted.load(ALIVE)).toEqual({ groups: [], needsWrite: false, loadError: true });
+    corrupted.save([race({ stage: 'planning' })]);
+    expect(readFileSync(file, 'utf8')).toBe('{not json');
   });
 
   it('载入期引擎归一要求回写', () => {

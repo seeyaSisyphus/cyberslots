@@ -115,6 +115,10 @@ export interface LoadedRaces {
   groups: RaceGroup[];
   /** 载入期是否做过需要回写磁盘的归一（引擎归一 / 旧形态升级）。 */
   needsWrite: boolean;
+  /** 存档存在且成功解析：只有此时才允许按存活集清理关联快照。 */
+  authoritative?: true;
+  /** 存档存在但读取/解析失败：调用方不得据此清理任何关联数据。 */
+  loadError?: true;
 }
 
 export class RaceRepository {
@@ -134,7 +138,7 @@ export class RaceRepository {
       if (!parsed.ok) {
         this.readOnly = true;
         log.error('race', 'load races.json refused', { reason: parsed.reason });
-        return { groups: [], needsWrite: false };
+        return { groups: [], needsWrite: false, loadError: true };
       }
       let rolesChanged = false;
       const normalized = parsed.races.map((raw) => {
@@ -143,10 +147,12 @@ export class RaceRepository {
         return r.changed ? { ...raw, roles: r.roles } : raw;
       });
       const groups = reconcileLoaded(normalized, aliveSessionIds);
-      return { groups, needsWrite: rolesChanged || parsed.version < RACES_FILE_VERSION };
+      return { groups, needsWrite: rolesChanged || parsed.version < RACES_FILE_VERSION, authoritative: true };
     } catch (err) {
+      // 读取/解析失败都禁止后续覆盖：空内存兜底绝不能冲掉历史赛马。
+      this.readOnly = true;
       log.error('race', 'load races.json failed', undefined, err);
-      return { groups: [], needsWrite: false };
+      return { groups: [], needsWrite: false, loadError: true };
     }
   }
 

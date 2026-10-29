@@ -16,6 +16,7 @@ import { useT, type MsgKey } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { fmtClock, fmtElapsed, fmtTokens } from '@shared/format';
 import { truncateOneLine } from '@shared/text';
+import { sliceInheritedHistory } from '@shared/raceContext';
 import FadeScroll from '../FadeScroll';
 
 export type RaceTrajectoryKind = 'user' | 'text' | 'thinking' | 'tool' | 'system' | 'turn_end';
@@ -47,10 +48,10 @@ function toolDetail(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): string |
 
 /** 消息流 → 轨迹事件（纯函数，供单测）。turn_end 作为回合边界事件保留，
  *  它的 usage/duration 用于检视器回答「这回合烧了多少」。 */
-export function buildRaceTrajectory(messages: readonly UnifiedMessage[] | undefined): RaceTrajectoryEvent[] {
+export function buildRaceTrajectory(messages: readonly UnifiedMessage[] | undefined, forkSeedCount = 0): RaceTrajectoryEvent[] {
   if (!messages) return [];
   const events: RaceTrajectoryEvent[] = [];
-  for (const m of messages) {
+  for (const m of sliceInheritedHistory(messages, forkSeedCount)) {
     if (!m) continue;
     switch (m.kind) {
       case 'user':
@@ -205,7 +206,8 @@ function TrajectoryInspector({ event, t }: { event: RaceTrajectoryEvent; t: Retu
 export default function RaceTrajectory({ sessionId }: { sessionId?: string }): JSX.Element {
   const t = useT();
   const messages = useChatStoreMessages(sessionId);
-  const events = useMemo(() => buildRaceTrajectory(messages), [messages]);
+  const meta = useChatStore((s) => sessionId ? s.sessions.find((m) => m.id === sessionId) : undefined);
+  const events = useMemo(() => buildRaceTrajectory(meta ? messages : undefined, meta?.forkSeedCount), [messages, meta]);
   const [selectedId, setSelectedId] = useStateWithReset(sessionId, events);
 
   const selected = events.find((e) => e.id === selectedId) ?? null;
@@ -251,9 +253,8 @@ function useChatStoreMessages(sessionId?: string): UnifiedMessage[] | undefined 
 function useStateWithReset(sessionId: string | undefined, events: RaceTrajectoryEvent[]): [string | null, (id: string) => void] {
   const [selectedId, setSelectedId] = useState<string | null>(events[0]?.id ?? null);
   useEffect(() => {
-    setSelectedId(events[0]?.id ?? null);
-    // 会话切换时重置选中项；事件流推进不强制改用户当前选择。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId]);
+    // 会话切换重置；消息晚水合时自动选首个真实事件，但保留仍存在的用户选择。
+    setSelectedId((current) => current && events.some((event) => event.id === current) ? current : (events[0]?.id ?? null));
+  }, [sessionId, events]);
   return [selectedId, setSelectedId];
 }

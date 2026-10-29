@@ -99,6 +99,7 @@ import { PiAdapter } from './pi/PiAdapter';
 import { piEffortsForModel } from './pi/piCatalog';
 import { mergePiMcpServers, piMcpConfigFromAcp, piMcpServersFromRegistry } from './pi/piMcp';
 import { piSessionsDir } from './pi/resolvePi';
+import { createAdapter } from './registry';
 import { AntigravityAdapter } from './antigravity/AntigravityAdapter';
 import { ClaudeAdapter } from './claude/ClaudeAdapter';
 import { baselineSnapshots, cumulativeRowView, diffLedgerRows, repairCumulativeClaudeUsage } from './claude/cumulativeUsageRepair';
@@ -156,6 +157,9 @@ import { codecFor, NativeInjectFailure, type NativeCodec, type NativeCodecContex
 import { readWorkflowAgentTranscript } from './claude/workflowTranscript';
 import { readOmpSubagentTranscriptFile, OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES } from './omp/subagentTranscript';
 import { buildDshTranscript } from './dsh/dshTranscript';
+import { SharedHistoryImageCache } from './session/HistoryImageCache';
+import { prepareRaceHandover, raceHandoverMetaFields, raceSeedWithInitial } from './session/raceHandover';
+import { sliceInheritedHistory } from '@shared/raceContext';
 
 /** dsh 子代理转录的快照消息窗口。服务端缺省 50 条，实测会让 55/104 个 workflow 成员
  *  丢掉派发任务书（任务书在子会话首条，窗口只截尾部）；500 条实测 104/104 取全。
@@ -699,7 +703,7 @@ export class SessionManager {
    *  下一条 prompt 的 buildHistoryImageNote 会走此缓存补注。内容变化由
    *  VisionService 侧按 mtime+size 指纹兜底（缓存键含文件指纹，变脸即失效），
    *  本层只做会话内引用去重。 */
-  private readonly historyImageCache = new Map<string, Map<string, HistoryImageOutcome>>();
+  private readonly historyImages = new SharedHistoryImageCache();
   /** 已「以文本形式进入引擎侧会话」的图片路径（sessionId → Set<path>）：
    *  发送时被转写（prompt/steer/command）、种子转写（fork/切引擎）、补注
    *  转写三类来源统一登记 —— 补注只对「未以文本进过引擎」的历史图片生效，
@@ -1359,25 +1363,12 @@ export class SessionManager {
   ): Promise<Map<string, HistoryImageOutcome>> {
     const cfg = this.settings.get().vision;
     if (!cfg.enabled || !this.visionTools) return new Map();
+    const visionTools = this.visionTools;
     const paths = collectImagePaths(history);
     if (!paths.length) return new Map();
-    let cache = this.historyImageCache.get(sessionId);
-    if (!cache) {
-      cache = new Map();
-      this.historyImageCache.set(sessionId, cache);
-    }
-    // 会话缓存命中直接复用；未命中的才转写（含本次新出现的路径）。
-    const missing = paths.filter((p) => !cache!.has(p));
-    if (missing.length) {
-      const fresh = await transcribeHistoryImages(cfg, engine, modelId, missing, this.visionTools, onProgress, onDelta, signal);
-      for (const [p, o] of fresh) cache.set(p, o);
-    }
-    const out = new Map<string, HistoryImageOutcome>();
-    for (const p of paths) {
-      const o = cache.get(p);
-      if (o) out.set(p, o);
-    }
-    return out;
+    return this.historyImages.resolve(sessionId, paths, (missing) =>
+      transcribeHistoryImages(cfg, engine, modelId, missing, visionTools, onProgress, onDelta, signal),
+    );
   }
 
   /**
@@ -1458,7 +1449,37 @@ export class SessionManager {
     return r ? { ...r } : undefined;
   }
 
+  /** 快照保留期结束或赛事清理时释放跨角色共享的图片转写缓存。 */
+  releaseRaceContext(raceId: string): void {
+    this.historyImages.delete(`race:${raceId}`);
+  }
+
+  /** 赛马完整历史的交接准备：复用切引擎的窗口与 codec 流程，不创建额外交付会话。 */
+  async prepareRaceContextHandover(
+    snapshot: import('@shared/raceContext').RaceContextSnapshot,
+    engine: EngineId,
+    modelId: string,
+    cwd: string,
+    agentPreset?: string,
+  ): Promise<import('@shared/raceContext').RaceSessionHandover> {
+    return prepareRaceHandover(snapshot, engine, modelId, cwd, agentPreset, {
+      resolveWindow: (target, model) => this.forkWindowFor(target, model),
+      isVisionBridged: (target, model) => isVisionTarget(this.settings.get().vision, target, this.visionModelId(target, model)),
+      transcribe: (key, target, model, messages) => this.transcribeHistoryImagesFor(key, target, this.visionModelId(target, model), messages),
+      encodeNative: (codec, dir, model, history, preset) => this.nativeHandover(codec, dir, model, history, preset),
+    });
+  }
+
   async create(req: SessionCreateRequest): Promise<SessionMeta> {
+    return this.createInner(req);
+  }
+
+  /** 主进程赛马角色专用：快照不进入 SessionCreateRequest/IPC，渲染层无法伪造历史。 */
+  async createRaceRole(req: SessionCreateRequest, snapshot?: import('@shared/raceContext').RaceContextSnapshot): Promise<SessionMeta> {
+    return this.createInner(req, snapshot);
+  }
+
+  private async createInner(req: SessionCreateRequest, contextSnapshot?: import('@shared/raceContext').RaceContextSnapshot): Promise<SessionMeta> {
     const id = randomUUID();
     const settings = this.settings.get();
     const workspace = req.workspaceId ? settings.workspaces.find((w) => w.id === req.workspaceId) : undefined;
@@ -1497,11 +1518,24 @@ export class SessionManager {
         log.warn('worktree', 'ownership mark failed on create', { sessionId: id }, err instanceof Error ? err : undefined);
       });
     }
+    const modelId = req.modelId ?? settings.engineDefaults?.[req.engine]?.modelId ?? (req.engine === 'antigravity' ? settings.antigravityDefaultModel : '') ?? '';
+    const agentPreset = req.engine === 'dsh' ? (req.agentPreset || settings.engineDefaults?.dsh?.agentPreset || undefined) : undefined;
+    const sessionCwd = effectiveCwd || this.makeScratchDir(id);
+    // 赛马快照必须在最终 cwd/model 就位后才编码：chat 的 scratch 路径与引擎默认模型
+    // 只有这里才知道，提前在 RaceManager 准备会让原生会话头与实际运行参数分叉。
+    const handover = contextSnapshot
+      ? await this.prepareRaceContextHandover(contextSnapshot, req.engine, modelId, sessionCwd, agentPreset)
+      : undefined;
+    const initialContextSeed = buildInitialContextSeed(
+      workspace ? { name: workspace.name, folders: effectiveRoots ?? workspace.folders } : undefined,
+      settings.engineDefaults,
+      req.engine,
+    );
     const meta: SessionMeta = {
       id,
       engine: req.engine,
       title: req.title ?? L('新会话', 'New chat'),
-      cwd: effectiveCwd || this.makeScratchDir(id),
+      cwd: sessionCwd,
       chatMode: cwd ? 'work' : 'chat',
       workspaceId: workspace?.id,
       // 会话级目录快照：工作区会话初始 = 实体定义；普通项目 = [cwd]。
@@ -1522,18 +1556,10 @@ export class SessionManager {
       // 系统提示词置最前（权重最高）；首条用户消息注入后即清空。
       // worktree 会话必须喂映射后的隔离路径——否则 AI 会看到源目录路径并
       // 可能直接读写源目录，隔离形同虚设。
-      contextSeed: buildInitialContextSeed(
-        workspace ? { name: workspace.name, folders: effectiveRoots ?? workspace.folders } : undefined,
-        settings.engineDefaults,
-        req.engine,
-      ),
+      ...raceHandoverMetaFields(handover, initialContextSeed, req.engine),
       // 新会话默认模型优先级：请求显式指定 → 本程序每引擎默认 → antigravity
       // 旧字段回退 → 空（引擎自身配置默认）。历史会话不经过 create，不受影响。
-      modelId:
-        req.modelId ??
-        settings.engineDefaults?.[req.engine]?.modelId ??
-        (req.engine === 'antigravity' ? settings.antigravityDefaultModel : '') ??
-        '',
+      modelId,
       // 思考深度同 modelId 回退链：请求显式指定 → 设置里每引擎默认思考深度。
       // 桌面渲染层建会话时已自行注入（chatStore.createSession），这里兜底的是
       // 不经渲染层的远端路径（手机 session.create）——否则 opencode 这类只在
@@ -1550,16 +1576,13 @@ export class SessionManager {
       // dsh 会话按 preset 分档：minimal 未挂载 plan-mode，恒不进 Plan；
       // 其余档位尊重请求/全局默认的 Plan 开关（dsh 的 /plan 通道已接通，见
       // DshAdapter.setPlanMode）。非 dsh 引擎按矩阵判定。
-      planMode: planModeSupported(req.engine, req.engine === 'dsh' ? (req.agentPreset || settings.engineDefaults?.dsh?.agentPreset || undefined) : undefined)
+      planMode: planModeSupported(req.engine, agentPreset)
         ? (req.planMode ?? settings.defaultPlanMode)
         : false,
       // dsh agent preset 回退链（同 modelId/effort 口径）：请求显式 → 每引擎默认
       // → undefined（由 dsh 侧 roster 默认兜底）。**不硬编码 'standard'** —— 否则
       // dsh 改默认时本程序会钉死旧值。非 dsh 引擎恒 undefined。
-      agentPreset:
-        req.engine === 'dsh'
-          ? (req.agentPreset || settings.engineDefaults?.dsh?.agentPreset || undefined)
-          : undefined,
+      agentPreset,
       status: 'starting',
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -1567,6 +1590,8 @@ export class SessionManager {
       locked: false,
     };
     this.sessions.set(id, { meta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
+    // 文本交接已把成功转写注入 contextSeed；首条任务不得再为同一批历史图片转写一次。
+    if (handover?.textedImages?.length) this.textedImages.set(id, new Set(handover.textedImages));
     this.persistMetas();
     log.info('session', 'session created', {
       sessionId: id,
@@ -1595,6 +1620,7 @@ export class SessionManager {
     // 不等引擎起完 — 立刻返回 meta 让 UI 秒跳新会话，进程后台启动，
     // 状态由 session.status 事件推进（starting → idle / error）。
     const live = this.sessions.get(id)!;
+    if (handover) await this.saveMessages(id, handover.messages);
     void this.trackStarting(live, this.startRuntime(live)).catch(() => undefined);
     return meta;
   }
@@ -2666,6 +2692,10 @@ export class SessionManager {
         s.meta.contextSeed = undefined;
         // 交接种子的持久化标记与种子同生共死（否则重启后闸门会误豁免一条降级补种种子）。
         s.meta.contextSeedIsHandover = undefined;
+        if (s.meta.raceHandoverReceipt?.pending) {
+          s.meta.raceHandoverReceipt = { ...s.meta.raceHandoverReceipt, pending: undefined };
+          this.forward(s.meta.id, { type: 'session.meta', patch: { raceHandoverReceipt: s.meta.raceHandoverReceipt } });
+        }
         this.persistMetas();
       }
       // 交接回执与种子同生命周期：**种子真正消费后才清**。刻意放在 seedAttached 之外 ——
@@ -3585,6 +3615,11 @@ export class SessionManager {
     return this.sessions.has(sessionId);
   }
 
+  /** O(1) 元数据读取：高频赛马投影/派发不得用 list() 触发全量家族排序。 */
+  metaOf(sessionId: string): SessionMeta | undefined {
+    return this.sessions.get(sessionId)?.meta;
+  }
+
   /** 会话是否已归档（归档 = 只读查看态，定时任务应暂停调度）。 */
   isArchived(sessionId: string): boolean {
     return !!this.sessions.get(sessionId)?.meta.archived;
@@ -4204,13 +4239,14 @@ export class SessionManager {
       // 否则台账会留下「走了原生交接」的账，而事实上什么都没交接。
       log.info('session', 'native injection skipped: no history to inject', { sessionId, engine });
       this.dropPendingHandoverReceipt(sessionId);
-      // fork 后 undo 到空：会话没有任何历史，fork 时写的交接占用种子必须清掉，
-      // 否则重进会话会凭空显示一条超窗行条。
-      if (s.meta.branchSeedTokens !== undefined) {
-        s.meta.branchSeedTokens = undefined;
-        this.usageSeedCache.delete(sessionId);
-        this.persistMetas();
-      }
+      // fork/undo 到空：交接回执、占用与继承边界全部失效。尤其 forkSeedCount 不能留下，
+      // 否则后续新消息也会被 sliceInheritedHistory 当作种子继续隐藏。
+      s.meta.branchSeedTokens = undefined;
+      s.meta.forkSeedCount = undefined;
+      s.meta.raceHandoverReceipt = undefined;
+      this.usageSeedCache.delete(sessionId);
+      this.persistMetas();
+      this.forward(sessionId, { type: 'session.meta', patch: { forkSeedCount: undefined, raceHandoverReceipt: undefined } });
       return;
     }
     // transport = 适配器提供的**不透明**句柄（各 codec 自知其形状）。缺席 = 该适配器
@@ -4231,11 +4267,19 @@ export class SessionManager {
         now: Date.now(),
         transport,
       };
-      const effective = resolveCompactedHistory(s.meta, history, (sid) => this.sessions.get(sid)?.meta).messages;
+      // 协议级注入同样只认冻结快照，不得在延迟窗口借宿主 parentId 再压缩一次。
+      const effective = s.meta.raceHandoverReceipt
+        ? history
+        : resolveCompactedHistory(s.meta, history, (sid) => this.sessions.get(sid)?.meta).messages;
       const stats = await codec.inject(effective, ctx);
       // 成功回执（与文件级同口径：cron 台账据此如实披露交接了什么）。协议级没有
       // 「产物字符数」可言 → seedChars 记 0，且 native:true 已声明该值不可用于
       // token 换算（cron 见 native 即跳过 estTokens，见 CronService）。
+      if (s.meta.raceHandoverReceipt) {
+        s.meta.raceHandoverReceipt = { ...s.meta.raceHandoverReceipt, channel: 'native', turns: stats.turns, chars: 0, droppedTurns: 0, truncated: false, pending: undefined };
+        this.persistMetas();
+        this.forward(sessionId, { type: 'session.meta', patch: { raceHandoverReceipt: s.meta.raceHandoverReceipt } });
+      }
       this.handoverReceipts.set(sessionId, {
         mode: 'full',
         turns: stats.turns,
@@ -4256,8 +4300,9 @@ export class SessionManager {
         skipped: stats.skipped,
         ...(stats.extra ?? {}),
       });
-      // 分割线在 fork 时只能写「待注入」（那一刻还不知道轮数）—— 这里补一条真账，
-      // 否则用户永远看不到这次到底注入了多少（诚实回执契约）。
+      // 分割线在 fork 时只能写「待注入」（那一刻还不知道轮数）—— 这里把真账**写回
+      // 那条分割线的 `detail`**（诚实回执契约），**不在正文流再刷一条小作文**：
+      // 契约 310 明确要求交接明细只进 ⓘ 弹层，正文流重复刷屏正是它要根除的形态。
       const capImages = codec.capability.images;
       // 图片子句按**该引擎声明的能力**分两支（能力是唯一开关，不按引擎名硬编码）：
       //   · images:true：报「N 张图片」，**没能内联**的那部分（超张数/超字节/坏字节）
@@ -4497,12 +4542,26 @@ export class SessionManager {
     const s = this.sessions.get(sessionId);
     if (!s) return { wrote: false };
     const budget = await this.replaySeedBudgetFor(sessionId);
-    const effective = resolveCompactedHistory(s.meta, this.getMessages(sessionId), (sid) => this.sessions.get(sid)?.meta).messages;
+    // 赛马快照在发令时已按宿主压缩边界解析过，角色继承的是冻结有效历史；
+    // 不得再借 parentId 对同一份历史做第二次压缩切片。
+    const effective = s.meta.raceHandoverReceipt
+      ? this.getMessages(sessionId)
+      : resolveCompactedHistory(s.meta, this.getMessages(sessionId), (sid) => this.sessions.get(sid)?.meta).messages;
     const stats = serializeHistoryFitted(effective, undefined, budget);
     const seed = stats.text;
     const existing = s.meta.contextSeed;
-    if (existing?.startsWith(seed)) return { wrote: false, stats, budget };
-    s.meta.contextSeed = existing ? `${seed}\n\n${existing}` : seed;
+    const raceHandover = !!s.meta.raceHandoverReceipt;
+    // 已有一份未消费的交接种子时，降级 resume 仍应重播它，而不是再追加一份不同预算的历史。
+    if (raceHandover && existing && s.meta.contextSeedIsHandover) return { wrote: false, stats, budget };
+    if (!raceHandover && existing?.startsWith(seed)) return { wrote: false, stats, budget };
+    if (raceHandover) {
+      // 任何已有赛马种子（含 undo/contextLost 留下的无标记种子）都必须重建，
+      // 不能继续叠加历史。系统提示仍按 create 的同一来源保持在最前。
+      s.meta.contextSeed = raceSeedWithInitial(s.meta, seed, this.settings.get(), this.effectiveWorkspaceRoots(s.meta));
+      s.meta.contextSeedIsHandover = true;
+    } else {
+      s.meta.contextSeed = existing ? `${seed}\n\n${existing}` : seed;
+    }
     // 交接量种子必须跟着**实际**交付量走：协议级原生注入失败后这里回落到
     // replaySeedBudget 的文本种子，而 fork 时写的 branchSeedTokens 还是原生转录估算
     // → 首回合前行条按假数字报超窗/漏报。'add' = 目标引擎**可能已收到**原生历史
@@ -4515,6 +4574,22 @@ export class SessionManager {
           ? s.meta.branchSeedTokens + estimateSeedTokens(actualSeedChars)
           : estimateSeedTokens(actualSeedChars);
       this.usageSeedCache.delete(sessionId);
+    }
+    if (s.meta.raceHandoverReceipt) {
+      s.meta.raceHandoverReceipt = {
+        ...s.meta.raceHandoverReceipt,
+        channel: 'text',
+        turns: Math.max(0, stats.turns - stats.droppedTurns),
+        chars: s.meta.contextSeed.length,
+        droppedTurns: stats.droppedTurns,
+        truncated: stats.truncated,
+        droppedToolOutputs: stats.droppedToolOutputs,
+        keptToolOutputs: stats.keptToolOutputs,
+        keptSubagentOutputs: stats.keptSubagentOutputs,
+        // 文本种子只有随真实 prompt 成功投递后才能转为完成态。
+        pending: true,
+      };
+      this.forward(sessionId, { type: 'session.meta', patch: { raceHandoverReceipt: s.meta.raceHandoverReceipt } });
     }
     this.persistMetas();
     return { wrote: true, stats, budget };
@@ -4806,7 +4881,6 @@ export class SessionManager {
       // dsh agent preset：由 resolveSwitchTarget 单一真源解析（非 dsh 目标恒
       // undefined，故切到 claude 等不会残带）。
       agentPreset: targetPreset,
-      // 目标权限档：同原地换引擎口径。
       permissionMode: targetPermissionMode,
       planMode: planModeSupported(engine, targetPreset) ? src.meta.planMode : false,
       // 上下文窗口：目标引擎 + 目标模型（切换后）的窗口 —— 分支会话没有它就没有
@@ -6842,7 +6916,7 @@ export class SessionManager {
     this.maxSessionTurnId.delete(sessionId);
     this.bgFlushTs.delete(sessionId);
     this.deferredCompletion.delete(sessionId);
-    this.historyImageCache.delete(sessionId);
+    this.historyImages.delete(sessionId);
     this.textedImages.delete(sessionId);
     this.retiredPromptMarks.delete(sessionId);
     this.pendingDispatchAborts.delete(sessionId);
@@ -8062,7 +8136,9 @@ export class SessionManager {
       } else {
         try {
           const disk = source ?? (JSON.parse(readFileSync(this.messagesFile(meta.id), 'utf8')) as UnifiedMessage[]);
-          const messages = source ? disk : disk.filter((m) => !(m.kind === 'system' && isLegacyStrippedNote(m.text)));
+          const unscoped = source ? disk : disk.filter((m) => !(m.kind === 'system' && isLegacyStrippedNote(m.text)));
+          // 赛马角色复制来的宿主历史不是另一份独立对话，搜索只索引角色新产出。
+          const messages = meta.raceId ? sliceInheritedHistory(unscoped, meta.forkSeedCount) : unscoped;
           entries = [];
           let bytes = 0;
           for (const msg of messages) {
@@ -9422,288 +9498,97 @@ export class SessionManager {
     const sessionRoots = this.effectiveWorkspaceRoots(meta);
     const extraRoots = sessionRoots.filter((f) => !isSameWorkspacePath(f, meta.cwd));
     if (meta.engine === 'kimi') {
-      // 不设 KIMI_CODE_HOME → kimi 直接用用户自己的 ~/.kimi-code 配置。
-      // 多根工作区：kimi 无原生多根通道 — 仅靠 contextSeed 提示注入，
-      // 好在 kimi 的文件工具允许绝对路径访问工作区外目录。
-      const kimiOpts = {
-        cwd: meta.cwd,
-        modelId: meta.modelId,
-        permissionMode: meta.permissionMode,
-        planMode: meta.planMode,
-        resumeSessionId,
-        quietResumeFallback,
-        // 赛马角色会话无人值守：自动批准权限请求，防死锁（对齐 claude unattended）。
-        unattended: this.policyOf(meta).unattended,
-        // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
-        turnTimeoutMin: settings.engineTurnTimeoutMin,
-      };
-      const sink = (event: EngineEvent): void => this.onEngineEvent(meta.id, event);
-      // kimi 只有一个通道：KAP（kimi web REST+WS，goal/steer/fork/真实 usage 全原生）。
-      // 原 ACP 兜底通道已废弃删除 —— 两条通道背后是两代引擎、会话存储不互通，
-      // 跨通道 resume 必丢上下文，且 ACP 的能力面是 KAP 的真子集。
-      // KAP 起不来 = 会话起不来：**显式抛错**（不再静默降级），由
-      // startRuntimeInner 的 catch 收尾成会话级 error，用户可见可自救。
+      // Kimi 引擎使用 registry 工厂构造（Phase 1 迁移）
       await this.kapHost.ensure();
-      // KAP 通道无 MCP 接线面（REST /sessions schema 未验证）→ 降级记录。
-      browserTools?.logDegraded('kimi');
-      computerTools?.logDegraded('kimi');
-      visionTools?.logDegraded('kimi');
-      this.logRegistryDegraded('kimi', mcpEntries);
-      return new KimiKapAdapter({ ...kimiOpts, host: this.kapHost }, sink);
+      return createAdapter(
+        meta,
+        {
+          userDataDir: this.userDataDir,
+          browserTools,
+          computerTools,
+          visionTools,
+          settings,
+          mcpEntries,
+          kapHost: this.kapHost,
+        },
+        (event: EngineEvent) => this.onEngineEvent(meta.id, event),
+      );
     }
     if (meta.engine === 'codex') {
-      // 不加任何模型侧 `-c` 覆盖，codex 完全按用户 ~/.codex 配置/登录直连。
-      let availableModels: string[] = [];
-      const codexCfg = readCodexConfig();
-      // 模型候选 = model_catalog_json 目录（slug 即 model 参数），无目录
-      // 时退回配置默认模型；配置默认模型不在目录里时也补进候选。
-      const catalog = codexCfg.catalogModels ?? [];
-      if (catalog.length) availableModels = catalog.map((m) => m.slug);
-      else if (codexCfg.model) availableModels = [codexCfg.model];
-      if (codexCfg.model && !availableModels.includes(codexCfg.model)) availableModels.unshift(codexCfg.model);
-      // 未显式选模型时加载 ~/.codex/config.toml 的默认 model —
-      // UI 与实际生效模型一致，且下发值等于 codex 自身默认，不改变行为。
-      const configuredModelId = meta.modelId || codexCfg.model || '';
-      const codexModelInputModalities = codexCfg.catalogModels?.find((m) => m.slug === configuredModelId)?.inputModalities;
-      // codexConfigArgs 真实注入 browser/computer MCP → 会话 system prompt 注入
-      // 工具使用提示（-c developer_instructions=，AGENTS.md 独立通道不受影响）。
-      const toolHint = mcpInjectedToolHint({
-        browser: !!browserTools,
-        computer: !!computerTools,
-        vision: !!visionTools,
-      });
-      // MCP 注入面（browser/computer/注册表）存在时追加 catalog 补丁：codex 0.146+
-      // 默认 tool_search 延迟发现 MCP 工具，三方代理/模型链路不兼容；
-      // supports_search_tool=false 让 core 改走 Direct 前置暴露（见 directExposureCatalog）。
-      const mcpOverrideArgs = [
-        ...(browserTools?.codexConfigArgs(meta.id) ?? []),
-        ...(computerTools?.codexConfigArgs(meta.id) ?? []),
-        ...(visionTools?.codexConfigArgs(meta.id) ?? []),
-        // MCP 注册表 codex 启用项（长度超限显式报错降级，见 registryCodexArgsSafe）。
-        ...this.registryCodexArgsSafe(mcpEntries),
-      ];
-      browserTools?.prewarm?.();
-      return new CodexAdapter(
+      // Codex 引擎使用 registry 工厂构造（Phase 1 迁移）
+      return createAdapter(
+        { ...meta, engineSessionId: resumeSessionId, forkPendingFromId: resumeSessionId ? undefined : meta.forkPendingFromId },
         {
-          cwd: meta.cwd,
-          modelId: configuredModelId,
-          permissionMode: meta.permissionMode,
-          planMode: meta.planMode,
-          resumeThreadId: resumeSessionId,
-          quietResumeFallback,
-          // 惰性分叉（sidechat/分支）：本进程首启时执行 thread/fork —— fork 出的线程
-          // 其 rollout writer 归执行进程，必须由分支自己建（见 CodexAdapter.forkSource）。
-          // 与 resumeThreadId 互斥（分支此刻无 engineSessionId）。
-          forkFromThreadId: resumeSessionId ? undefined : meta.forkPendingFromId,
-          forkFromLastTurnId: resumeSessionId ? undefined : meta.forkPendingLastTurnId,
-          // 赛马角色会话无人值守（对齐 claude unattended）。
-          unattended: this.policyOf(meta).unattended,
-          configOverrideArgs: [
-            ...mcpOverrideArgs,
-            ...(mcpOverrideArgs.length ? codexDirectCatalogArgs(codexCfg, app.getPath('userData')) : []),
-            ...codexDeveloperInstructionsArgs(codexCfg, mergeSystemPrompt(engineSysPrompt, toolHint) ?? ''),
-              ...this.codexSubagentOverrideArgs(meta),
-
-          ],
-          // 其余根目录并入 workspace-write 沙盒可写根（codex 是唯一有
-          // OS 沙盒会硬拦写的引擎）。
-          extraWritableRoots: extraRoots,
-          availableModels,
-          // 角色 → 配置模型（供卡面在引擎未自报模型时按角色收敛推断 + 漂移对账）。
-          subagentRoleModels: Object.fromEntries(
-            this.resolveSubagentDefs(meta).filter((d) => d.model).map((d) => [d.slug, d.model as string]),
-          ),
-          modelInputModalities: codexModelInputModalities,
-          // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
-          turnTimeoutMin: settings.engineTurnTimeoutMin,
+          userDataDir: this.userDataDir,
+          browserTools,
+          computerTools,
+          visionTools,
+          settings,
+          mcpEntries,
         },
         (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
     }
     if (meta.engine === 'opencode') {
-      // 共享单例 serve（按 x-opencode-directory 头路由多目录）；
-      // 模型/凭据完全委托 opencode 自身配置。
-      // opencode 为共享 server 进程：无 per-session MCP 注入面（全局配置只读
-      // 政策不改写）→ 浏览器/桌面工具对该引擎降级关闭。
-      browserTools?.logDegraded('opencode');
-      computerTools?.logDegraded('opencode');
-      visionTools?.logDegraded('opencode');
-      return new OpencodeAdapter(
+      // Opencode 引擎使用 registry 工厂构造（Phase 1 迁移）
+      return createAdapter(
+        { ...meta, engineSessionId: effectiveResumeSessionId },
         {
-          cwd: meta.cwd,
-          modelId: meta.modelId,
-          permissionMode: meta.permissionMode,
-          planMode: meta.planMode,
-          resumeSessionId: effectiveResumeSessionId,
-          quietResumeFallback,
-          // 赛马角色会话无人值守（对齐 claude unattended）。
-          unattended: this.policyOf(meta).unattended,
-          // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
-          turnTimeoutMin: settings.engineTurnTimeoutMin,
-          // opencode 引擎侧无多根概念 — 其余根目录经会话级
-          // external_directory 规则预放行，免逐次弹权限卡。
-          extraDirs: extraRoots,
-            // opencode 为共享 server，角色配置经 OPENCODE_CONFIG_CONTENT 全局注入；
-            // 指纹变化由 SessionManager 在该引擎全部空闲时重启 server 生效
-            //（host 内不再自动硬杀，避免打断在途回合）。
-            subagentConfig: this.opencodeSubagentConfig(),
-
+          userDataDir: this.userDataDir,
+          browserTools,
+          computerTools,
+          visionTools,
+          settings,
+          mcpEntries,
+          opencodeHost: this.opencodeHost,
         },
-        this.opencodeHost,
-        this.opencodeHub,
         (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
     }
     if (meta.engine === 'dsh') {
-      // 共享单例 `dsh web`（host 级单进程多会话，懒启动 ensure 驱动）；
-      // 模型/凭据完全委托 DSH 自身配置。dsh 的**官方 web 接口无 per-session
-      // MCP 注入面**（唯一的 MCP 通道是 ACP 的 newSession.mcpServers 与 profile
-      // 里的全局 mcp-client 插件，均非本程序可用的 per-session 通道）→
-      // 浏览器/桌面/视觉工具对该引擎降级关闭。dsh 上游提供官方接口后再接。
-      browserTools?.logDegraded('dsh');
-      computerTools?.logDegraded('dsh');
-      visionTools?.logDegraded('dsh');
-      // dsh 专用解析输入（CLI 路径/源码树）随会话构建注入 —— 设置变更后
-      // 下次 ensure 按 inputKey 自动换代重启共享 server（host 内建逻辑）。
+      // Dsh 引擎使用 registry 工厂构造（Phase 1 迁移）
       await this.dshHost.ensure({ cliPath: settings.dshCliPath, sourceDir: settings.dshSourceDir });
-      return new DshAdapter(
+      return createAdapter(
+        { ...meta, engineSessionId: effectiveResumeSessionId },
         {
-          cwd: meta.cwd,
-          // cyberslots 会话 id 预分配为 DSH sessionId（新建/重启续接同一路径）。
-          sessionId: meta.id,
-          modelId: meta.modelId,
-          effort: meta.effort,
-          permissionMode: meta.permissionMode,
-          // dsh agent preset：meta → 适配器的唯一通路（漏了适配器永远拿不到值）。
-          // meta 缺省时留 undefined，由适配器不带该字段请求 → dsh 侧默认兜底。
-          agentPreset: meta.agentPreset,
-          // 初始 Plan 态：新建/恢复时若 meta 为 true，适配器 start() 发 `/plan`
-          // 把引擎侧拉进计划态（漏传则 UI 显示 plan、模型实际不在计划态）。
-          planMode: meta.planMode,
-          resumeSessionId: effectiveResumeSessionId,
-          quietResumeFallback,
-          // 赛马角色会话无人值守（对齐 claude unattended）。
-          unattended: this.policyOf(meta).unattended,
-          // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
-          turnTimeoutMin: settings.engineTurnTimeoutMin,
+          userDataDir: this.userDataDir,
+          browserTools,
+          computerTools,
+          visionTools,
+          settings,
+          mcpEntries,
+          dshHost: this.dshHost,
+          dshCatalog: this.dshCatalog,
         },
-        this.dshHost,
         (event: EngineEvent) => this.onEngineEvent(meta.id, event),
-        this.dshCatalog,
       );
     }
     if (meta.engine === 'pi') {
-      // 常驻 `pi --mode rpc` 子进程（严格 LF JSONL；无握手帧）。模型/凭据完全委托
-      // Pi 自身（`~/.pi/agent`，本程序只读不写）；会话文件落**本程序** userData
-      // （`--session-dir`），不污染用户终端里的 pi 会话。
-      //
-      // MCP：Pi 1.4.0 有原生 MCP（@earendil-works/pi-mcp + codemode），配置面是用户
-      // 全局 `~/.pi/agent/mcp.json` 或项目 `.pi/mcp.json`（需 project trust，且会在
-      // 用户仓库落文件）——两条都越过「不写用户领地」。故走**官方扩展 API**
-      // `pi.registerMcpServer`（per-session、不保存），扩展文件由适配器生成并用
-      // `--extension` 加载；**不注入任何审批扩展**（Pi 核心没有权限面）。
-      const toolHint = mcpInjectedToolHint({
-        browser: !!browserTools,
-        computer: !!computerTools,
-        vision: !!visionTools,
-      });
-      const builtinMcp = [
-        ...(browserTools?.acpMcpServers(meta.id) ?? []),
-        ...(computerTools?.acpMcpServers(meta.id) ?? []),
-        ...(visionTools?.acpMcpServers(meta.id) ?? []),
-      ].flatMap((server) => {
-        const config = piMcpConfigFromAcp(server);
-        if (!config) {
-          // SSE / 畸形条目：逐条跳过并留痕（不猜传输，猜错 = 工具静默不可用）。
-          log.warn('extension.mcp', 'mcp server has unsupported transport for pi, skipped', {
-            sessionId: meta.id,
-            name: server.name,
-          });
-          return [];
-        }
-        return [{ name: server.name, config }];
-      });
-      const mcpServers = mergePiMcpServers(builtinMcp, piMcpServersFromRegistry(mcpEntries));
-      browserTools?.prewarm?.();
-      return new PiAdapter(
+      // Pi 引擎使用 registry 工厂构造（Phase 1 迁移）
+      return createAdapter(
+        { ...meta, engineSessionId: effectiveResumeSessionId, forkPendingFromId: effectiveResumeSessionId ? undefined : meta.forkPendingFromId },
         {
-          cwd: meta.cwd,
-          modelId: meta.modelId,
-          effort: meta.effort,
-          permissionMode: meta.permissionMode,
-          planMode: meta.planMode,
-          // resume 主锚 = **会话文件绝对路径**（适配器 get_state 取得）：换 cwd 后
-          // 路径仍可打开，但会话内工具会按文件头里的旧 cwd 运行 —— 故 pi 登记为
-          // cwd 绑定引擎（`CWD_BOUND_SESSION_ENGINES`），换目录时由上层跳过 resume
-          // 并改走 contextSeed 重播。
-          resumeSessionId: effectiveResumeSessionId,
-          // 惰性分叉：分支首启 `--fork <源会话路径>` 建新会话，源进程不被切走。
-          forkFromSessionPath: effectiveResumeSessionId ? undefined : meta.forkPendingFromId,
-          quietResumeFallback,
-          // 真注入面（`--append-system-prompt`）—— 故 `CONTEXT_SEED_SYSTEM_PROMPT_ENGINES`
-          // 不收 pi（收了会双份重复）。
-          systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
-          sessionDir: piSessionsDir(this.userDataDir),
-          cliPath: settings.piCliPath || undefined,
-          extensionDir: join(this.userDataDir, 'pi-extensions'),
-          mcpServers: mcpServers.length ? mcpServers : undefined,
-          // Pi 无审批面：该值不改变适配器行为（保留统一构造签名）。
-          unattended: this.policyOf(meta).unattended,
-          turnTimeoutMin: settings.engineTurnTimeoutMin,
+          userDataDir: this.userDataDir,
+          browserTools,
+          computerTools,
+          visionTools,
+          settings,
+          mcpEntries,
         },
         (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
     }
     if (meta.engine === 'omp') {
-      // 「Oh My Pi」= oh-my-pi 的唯一接入形态（`omp --mode rpc-ui`）：独立进程、
-      // 独立会话（CS 消息库按 sessionId 键控）。MCP 不走 ACP 的 `mcpServers` 字段
-      //（RPC 面没有它）→ 走 **host tools 桥**：用**同一份** server 规格来源（内置
-      // browser/computer/vision 的 acpMcpServers + 注册表 registryAcpServers）交给
-      // 适配器，由它在进程内 listTools → `set_host_tools` 注册 →
-      // `host_tool_call/update/result/cancel` 直连。
-      const hostMcpServers: HostMcpServerSpec[] = [
-        ...acpMcpServers,
-        ...registryAcpServers(mcpEntries, 'omp'),
-      ].flatMap((server) => {
-        const spec = this.acpServerToHostSpec(server);
-        if (!spec) {
-          // ACP 独有的 `type:'acp'` 传输（本程序不产）：**显式跳过并留痕**，
-          // 绝不猜成 http（猜错 = 桥静默连不上，用户以为 MCP 已挂）。
-          log.warn('extension.mcp', 'mcp server has unsupported transport for omp host tools, skipped', {
-            sessionId: meta.id,
-            name: server.name,
-          });
-        }
-        return spec ? [spec] : [];
-      });
-      const toolHint = mcpInjectedToolHint({
-        browser: !!browserTools,
-        computer: !!computerTools,
-        vision: !!visionTools,
-      });
-      browserTools?.prewarm?.();
-      return new OmpAdapter(
+      // Omp 引擎使用 registry 工厂构造（Phase 1 迁移）
+      return createAdapter(
+        { ...meta, engineSessionId: effectiveResumeSessionId },
         {
-          cwd: meta.cwd,
-          modelId: meta.modelId,
-          permissionMode: meta.permissionMode,
-          // resume 主锚 = **会话文件绝对路径**：适配器自持的路径原样续接；原生交接
-          // （换引擎 fork）给的是 codec 产出的引擎会话 **id** → 先解回它的会话文件路径
-          // （见 resumeTarget 头注释），否则 `--session` 缺席、历史在 `nativeish`
-          // 已跳过 contextSeed 的情况下**静默丢失**。
-          resumeSessionId: resolveOmpResumeTarget(meta.cwd, effectiveResumeSessionId),
-          // 真注入面（`--append-system-prompt`）—— 故 `CONTEXT_SEED_SYSTEM_PROMPT_ENGINES`
-          // 不收 omp（收了会双份重复）。
-          systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
-          // 其余工作区根走 omp 原生 multi-root（spawn 级 `--add-dir`，与旧 omp 同）。
-          extraDirs: extraRoots,
-          // 赛马角色会话无人值守（审批/提问自动应答，对齐 claude/旧 omp）。
-          unattended: this.policyOf(meta).unattended,
-          // `--config` overlay：goal 续跑（必需）+ 子代理模型覆盖（T2）—— 见该方法注释。
-          configFiles: this.ompConfigFiles(meta),
-          hostMcpServers: hostMcpServers.length ? hostMcpServers : undefined,
-          // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
-          turnTimeoutMin: settings.engineTurnTimeoutMin,
+          userDataDir: this.userDataDir,
+          browserTools,
+          computerTools,
+          visionTools,
+          settings,
+          mcpEntries,
         },
         (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
@@ -9734,49 +9619,16 @@ export class SessionManager {
       );
     }
     if (meta.engine === 'claude') {
-      // 常驻 `claude -p --input-format stream-json --output-format stream-json`
-      // 子进程（双向 stream-json）。模型/凭据完全委托 claude 自身
-      // （OAuth token / ANTHROPIC_API_KEY）。多根工作区的其余
-      // 根目录经 --add-dir 放行（首个根是进程 cwd）。
-      // claudeMergedMcpConfigPath 真实注入 browser/computer MCP → 会话 system
-      // prompt 注入工具使用提示（--append-system-prompt，追加不覆盖默认 system）。
-      const toolHint = mcpInjectedToolHint({
-        browser: !!browserTools,
-        computer: !!computerTools,
-        vision: !!visionTools,
-      });
-      // 物化合并 mcp 配置（path + server 名列表；名列表只作 'engine spawned' 日志字段）。
-      const claudeMcp = this.claudeMergedMcpConfigPath(meta.id, browserTools, computerTools, visionTools, mcpEntries);
-      browserTools?.prewarm?.();
-      return new ClaudeAdapter(
+      // Claude 引擎使用 registry 工厂构造（Phase 1 迁移）
+      return createAdapter(
+        meta,
         {
-          cwd: meta.cwd,
-          modelId: meta.modelId,
-          permissionMode: meta.permissionMode,
-          planMode: meta.planMode,
-          resumeSessionId,
-          quietResumeFallback,
-          extraDirs: extraRoots,
-          // 赛马角色会话（meta.raceId）无人值守：自动放行权限/计划审批，防死锁。
-          unattended: this.policyOf(meta).unattended,
-            // 子代理角色（全局会话覆盖后的最终态）；空数组/undefined = 完全不下发。
-            subagentRoles: this.resolveSubagentDefs(meta),
-            // 引擎内置代理的引擎侧开关（进程级 env；空 = 照引擎原样，不注入任何变量）。
-            builtinAgentSwitches: this.settings.get().builtinAgentSwitches,
-            builtinAgentTakeovers: this.settings.get().builtinAgentTakeovers,
-            skillProposals: this.settings.get().claudeSkillProposals === true,
-          // claude 原生分叉：首个 prompt 以 --fork-session 从此父 id 分支。
-          forkFromSessionId: meta.forkPendingFromId,
-          // 额外 MCP 服务器配置（可选；~/.claude MCP 仍自动加载）。browser/computer
-          // use 任一开时改为注入「用户配置 + 各受管工具 server」的三方合并文件
-          // （--mcp-config 只收一个文件；按会话物化，sessionId 烘进文件名防共享覆写）。
-          mcpConfigPath: claudeMcp.path,
-          mcpServerNames: claudeMcp.serverNames,
-          systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
-          // 自定义启动命令/路径（空 = 自动探测）— 支持完整路径或 PATH 命令名（如 cc）。
-          cliEntry: settings.claudeCliPath || undefined,
-          // 回合活性看门狗分钟数（0 = 关）——读当前 settings，新会话/懒唤醒自然生效。
-          turnTimeoutMin: settings.engineTurnTimeoutMin,
+          userDataDir: this.userDataDir,
+          browserTools,
+          computerTools,
+          visionTools,
+          settings,
+          mcpEntries,
         },
         (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
@@ -11164,7 +11016,10 @@ export class SessionManager {
     const live = this.liveSnippets.get(sessionId);
     if (live) return live;
     try {
-      const msgs = this.getMessages(sessionId);
+      const meta = this.sessions.get(sessionId)?.meta;
+      const all = this.getMessages(sessionId);
+      // 赛马角色的宿主副本不是实时活动；SideChat 既有摘要行为保持不变。
+      const msgs = meta?.raceId ? sliceInheritedHistory(all, meta.forkSeedCount) : all;
       for (let i = msgs.length - 1; i >= 0; i--) {
         const m = msgs[i];
         // 记账信封 / 围栏碎片都不是「助手正在说什么」—— 回退取它们会让

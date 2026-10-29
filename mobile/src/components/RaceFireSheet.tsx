@@ -65,6 +65,7 @@ import type {
 } from '../rpc/protocol';
 
 import { raceSeedHistory, type MessageWindow } from '../pages/messageWindow';
+import { buildRaceContextRecipe } from '@shared/raceContext';
 
 type RoleField = 'engine' | 'model' | 'effort';
 
@@ -471,6 +472,7 @@ export default function RaceFireSheet({
         if (preJudgeMode === 'suggest' || preJudgeMode === 'auto') {
           payloadRoles.preJudge = roles.preJudge;
         }
+      const hasSeedHistory = raceSeedHistory(historyWindow).messages.length > 0;
       const result = await fireRace({
         parentSessionId: sessionId,
         prompt: promptText,
@@ -484,7 +486,9 @@ export default function RaceFireSheet({
         documents: docs.length > 0 ? draftDocumentsToPayload(docs) : undefined,
         // 摘要载荷：宿主消息在手上时**总是**带上（关掉 = 空串，服务端以参数存在
         // 为准，不回落自动生成）；手里没有消息时才缺席，交服务端按同口径兜底。
-        contextSeed: raceSeedHistory(historyWindow).messages.length > 0 ? (withContext ? serializeContextSeed(seedItems, locale, seedMode) : '') : undefined,
+        contextSeed: hasSeedHistory ? (withContext ? serializeContextSeed(seedItems, locale, seedMode) : '') : undefined,
+        // user-only + 空窗口继续走旧服务端兜底；conversation/none 的选择始终权威。
+        contextRecipe: hasSeedHistory || !withContext || seedMode === 'conversation' ? buildRaceContextRecipe(seedItems, withContext, seedMode) : undefined,
       });
       onClose();
       showToast(t('raceFireSuccess'));

@@ -52,8 +52,9 @@ const ROLES: RaceRoleConfigs = {
 };
 
 /** 记录每次 spawn 的 spec，并返回稳定的角色会话 id（不真跑引擎）。 */
-function makeHost(): { host: RaceSessionHost; spawns: RaceSpawnSpec[] } {
+function makeHost(): { host: RaceSessionHost; spawns: RaceSpawnSpec[]; prompts: string[] } {
   const spawns: RaceSpawnSpec[] = [];
+  const prompts: string[] = [];
   let seq = 0;
   const host: RaceSessionHost = {
     spawn: async (spec) => {
@@ -61,7 +62,7 @@ function makeHost(): { host: RaceSessionHost; spawns: RaceSpawnSpec[] } {
       seq += 1;
       return `role-${seq}`;
     },
-    prompt: async () => undefined,
+    prompt: async (_sessionId, text) => { prompts.push(text); },
     cancelTurn: () => undefined,
     transcript: () => "",
     changesDigest: async () => "",
@@ -69,7 +70,7 @@ function makeHost(): { host: RaceSessionHost; spawns: RaceSpawnSpec[] } {
     emit: () => undefined,
     persist: () => undefined,
   };
-  return { host, spawns };
+  return { host, spawns, prompts };
 }
 
 function createReq(parentSessionId?: string): RaceCreateRequest {
@@ -140,6 +141,15 @@ describe("赛马角色会话的宿主家族挂接", () => {
 
     expect(spawns.length).toBeGreaterThan(0);
     for (const spec of spawns) expect(spec.parentSessionId).toBeUndefined();
+  });
+
+  it("快照模式任务书只带独立设计导语，不重复拼接赛事回看摘录", async () => {
+    const { host, prompts } = makeHost();
+    const orchestrator = new RaceOrchestrator(host);
+    await createAndSettle(orchestrator, { ...createReq("host-1"), id: "race-ctx", contextSnapshotId: "race-ctx", contextSeed: "HOST_DIGEST_MUST_NOT_REPEAT" });
+    expect(prompts.length).toBeGreaterThan(0);
+    expect(prompts.every((text) => text.includes("前序对话已通过独立历史会话注入"))).toBe(true);
+    expect(prompts.every((text) => !text.includes("HOST_DIGEST_MUST_NOT_REPEAT"))).toBe(true);
   });
 
   it("家族冒泡：角色会话活动把宿主行顶到最前，且不改写宿主/角色自身 updatedAt", () => {

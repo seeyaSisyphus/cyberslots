@@ -108,6 +108,11 @@ export interface SeedSourceMessage {
     auditPassed?: boolean;
     overridden?: boolean;
   };
+  /** 纯图片/附件提问也需要生成可勾选轮次（正文可为空）。
+   *  桌面给 attachments；手机 RemoteMessage 投影给 imageCount/documentCount。 */
+  attachments?: readonly string[];
+  imageCount?: number;
+  documentCount?: number;
   /** tool_call 的路径/状态（桌面 UnifiedMessage 与手机 RemoteMessage 顶层同构）。 */
   toolName?: string;
   toolKind?: string;
@@ -373,8 +378,9 @@ export function buildSeedItems(
       closeRound();
       afterGap = false;
       // 历史赛马交付卡：text 保持宿主原消息（user-only 逐字节兼容）；
-      // conversation 模式另用 raceResultPrompt 生成友好顶层行。
-      const text = (m.text ?? '').trim();
+      // conversation 模式另用 raceResultPrompt 生成友好顶层行。纯附件提问也保留 id 供勾选。
+      const hasAttachments = !!m.attachments?.length || (m.imageCount ?? 0) > 0 || (m.documentCount ?? 0) > 0;
+      const text = (m.text ?? '').trim() || (hasAttachments ? (lang === 'en' ? '[Image attachment]' : '[图片附件]') : '');
       if (!text) continue;
       const kind = classifySeedText(text, prompt);
       const item: RaceSeedItem = { id: m.id, text, kind, checked: defaultSeedChecked(kind) };

@@ -69,6 +69,7 @@ function msg(overrides: Partial<UnifiedMessage>): UnifiedMessage {
 function sessionsMock(messages: Record<string, UnifiedMessage[]>, metas: SessionMeta[]): SessionManager {
   return {
     list: () => metas,
+    metaOf: (id: string) => metas.find((m) => m.id === id),
     getMessages: (id: string) => messages[id] ?? [],
   } as unknown as SessionManager;
 }
@@ -272,6 +273,24 @@ describe('raceProjection · toRemoteRaceGroup', () => {
     const r = toRemoteRaceGroup(g, sessionsMock({}, []));
     expect(r.roleViews.builder?.active).toBe(true);
     expect(r.roleViews.auditor?.active).toBe(true);
+  });
+
+  it('forkSeedCount 后的角色产出才进入活动与 token，交接回执原样投影', () => {
+    const receipt = { channel: 'text' as const, turns: 2, seedCount: 2, chars: 100, droppedToolOutputs: 3 };
+    const roleMeta = { ...meta('sA', 'running'), forkSeedCount: 2, raceHandoverReceipt: receipt };
+    const sessions = sessionsMock({
+      sA: [
+        msg({ kind: 'text', id: 'host', turnId: 1, text: 'HOST_MUST_HIDE', streaming: false, createdAt: 1 }),
+        msg({ kind: 'turn_end', id: 'host-end', turnId: 1, stopReason: 'end_turn', usage: { inputTokens: 999, outputTokens: 999 }, createdAt: 2 }),
+        msg({ kind: 'text', id: 'new', turnId: 2, text: '角色新产出', streaming: false, createdAt: 3 }),
+        msg({ kind: 'turn_end', id: 'new-end', turnId: 2, stopReason: 'end_turn', usage: { inputTokens: 5, outputTokens: 7 }, createdAt: 4 }),
+      ],
+    }, [roleMeta]);
+    const view = toRemoteRaceGroup(makeRace(), sessions).roleViews.racerA;
+    expect(view?.activity).toBe('角色新产出');
+    expect(view?.inputTokens).toBe(5);
+    expect(view?.outputTokens).toBe(7);
+    expect(view?.contextHandover).toEqual(receipt);
   });
 
   it('buildRaceContextSeed：仅用户原话按条目序列化（助手正文不进，超限按条目截断）', () => {

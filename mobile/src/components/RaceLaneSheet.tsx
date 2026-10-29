@@ -18,7 +18,7 @@
  *    并保留草稿（不做「排队到下一条」假成功：执行/审计常常没有下一条 prompt）。
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CircleAlert, ImagePlus, MessageCircle, Paperclip, RotateCcw, SlidersHorizontal, Square, X } from 'lucide-react';
+import { CircleAlert, GitFork, ImagePlus, MessageCircle, Paperclip, RotateCcw, SlidersHorizontal, Square, X } from 'lucide-react';
 
 import type { RemoteMessage, RemoteRaceGroup, RemoteRaceRole, RemoteWorkflowAgentTranscript } from '../rpc/protocol';
 import { rpcErrorMessage } from '../rpc/errors';
@@ -97,6 +97,7 @@ export default function RaceLaneSheet({
   const shownRole = role ?? lastRoleRef.current;
   const laneKey = shownRole ? `${raceId}:${shownRole}` : '';
   const messages = shownRole ? raceMessages[laneKey] ?? EMPTY_MESSAGES : EMPTY_MESSAGES;
+  const handover = shownRole ? race?.roleViews[shownRole]?.contextHandover : undefined;
 
   const [fetch, setFetch] = useState<{ key: string; state: 'loading' | 'ready' | 'failed' }>({ key: '', state: 'loading' });
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -608,8 +609,15 @@ export default function RaceLaneSheet({
               : null
           }
         >
-        <StreamPane items={items} ctx={ctx} scrollKey={laneKey} before={
-            laneApprovals.length > 0 && (
+        <StreamPane items={items} ctx={ctx} scrollKey={laneKey} before={<>
+          {handover && (
+            <div className="mb-2.5 flex items-center justify-center gap-1.5 px-3 text-center text-[11px] leading-5" style={{ color: 'var(--ink-faint)' }} data-testid="race-context-handover">
+              <GitFork size={12} className="shrink-0 rotate-180" />
+              <span>{t(handover.pending ? 'raceContextHandoverPending' : handover.channel === 'native' ? 'raceContextInjectedNative' : 'raceContextInjectedText', { n: handover.turns })}</span>
+              {(handover.truncated || (handover.droppedTurns ?? 0) > 0 || (handover.droppedToolOutputs ?? 0) > 0) && <span>· {t('raceContextHandoverTrimmed')}</span>}
+            </div>
+          )}
+          {laneApprovals.length > 0 && (
               <button
                 type="button"
                 onClick={() => {
@@ -635,8 +643,8 @@ export default function RaceLaneSheet({
                   {t('reviewApproval')} {'›'} 
                 </span>
               </button>
-            )
-        } empty={fetchState === 'failed' ? (
+          )}
+        </>} empty={fetchState === 'failed' ? (
               <div className="flex h-full min-h-40 flex-col items-center justify-center gap-2 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
                 <span>{t('raceLaneLoadFailed')}</span>
                 <button

@@ -186,11 +186,24 @@ describe('RaceFireSheet 摘录（携带本对话上下文）', () => {
     });
     const call = (client.call as unknown as { mock: { calls: unknown[][] } }).mock.calls.find((c) => c[0] === 'race.create');
     expect((call![1] as { contextSeed?: string }).contextSeed).toBe('');
+    expect((call![1] as { contextRecipe?: unknown }).contextRecipe).toMatchObject({ version: 1, mode: 'none', includedIds: [] });
   });
 
   it('宿主对话没有用户提问时整块不渲染', async () => {
     await render([]);
     expect(host.textContent).not.toContain('携带本对话上下文');
+  });
+
+  it('user-only 空窗口不上传配方，保留服务端旧兜底', async () => {
+    await render([]);
+    type(host.querySelector('textarea')!, '把 X 改成 Y');
+    click([...host.querySelectorAll('button')].find((b) => b.textContent?.includes('发令'))!);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    const call = (client.call as unknown as { mock: { calls: unknown[][] } }).mock.calls.find((c) => c[0] === 'race.create');
+    expect((call![1] as { contextSeed?: string }).contextSeed).toBeUndefined();
+    expect((call![1] as { contextRecipe?: unknown }).contextRecipe).toBeUndefined();
   });
 
   it('没有助手产出时不渲染双模式分段（保持旧块头）', async () => {
@@ -240,6 +253,7 @@ describe('RaceFireSheet 摘录（携带本对话上下文）', () => {
     expect(seed).toContain('涉及文件：src/a.ts、src/b.ts');
     expect(seed).toContain('已核对 X 模块的调用链');
     expect(seed).not.toContain('【我此前的历次要求');
+    expect((call![1] as { contextRecipe?: unknown }).contextRecipe).toMatchObject({ version: 1, mode: 'conversation', includedIds: ['u1'] });
   });
 
   it('英文 locale → contextSeed 使用英文标签（无中文）', async () => {
@@ -276,6 +290,25 @@ describe('RaceFireSheet 摘录（携带本对话上下文）', () => {
     expect(seed).toContain('【我此前的历次要求（按时间顺序）】');
     expect(seed).toContain('1. 【我的要求】不要动 X 模块');
     expect(seed).not.toContain('已核对 X 模块的调用链');
+  });
+
+  it('两轮助手只关一轮：stripAssistantIds 随 conversation 配方出网', async () => {
+    await render([
+      { kind: 'user', id: 'u1', turnId: 1, text: '第一项要求', createdAt: 1 },
+      { kind: 'text', id: 'a1', turnId: 1, text: '第一轮分析', streaming: false, createdAt: 2 },
+      { kind: 'user', id: 'u2', turnId: 2, text: '第二项要求', createdAt: 3 },
+      { kind: 'text', id: 'a2', turnId: 2, text: '第二轮分析', streaming: false, createdAt: 4 },
+    ] as unknown as RemoteMessage[]);
+    click([...host.querySelectorAll('button')].find((b) => b.textContent?.includes('完整对话脉络'))!);
+    click(host.querySelector('button[aria-label="展开 / 收起"]')!);
+    click([...host.querySelectorAll('button')].find((b) => b.textContent?.includes('含助手分析'))!);
+    type(host.querySelector('textarea')!, '把 X 改成 Y');
+    click([...host.querySelectorAll('button')].find((b) => b.textContent?.includes('发令'))!);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    const call = (client.call as unknown as { mock: { calls: unknown[][] } }).mock.calls.find((c) => c[0] === 'race.create');
+    expect((call![1] as { contextRecipe?: unknown }).contextRecipe).toMatchObject({ mode: 'conversation', includedIds: ['u1', 'u2'], stripAssistantIds: ['u1'] });
   });
 
   it('切到完整脉络 → 关闭 → 重开：模式重置为仅我的要求（不沿用上一场）', async () => {

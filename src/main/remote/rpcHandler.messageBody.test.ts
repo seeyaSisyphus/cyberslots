@@ -60,6 +60,7 @@ function callRaceBody(group: unknown, messages: UnifiedMessage[], params: Record
     race: { get: (id: string) => (id === 'race-1' ? group : null) },
     sessions: {
       list: () => [{ id: 's-lane', raceId: 'race-1' }],
+      metaOf: () => ({ id: 's-lane', raceId: 'race-1' }),
       getMessages: () => messages,
     },
   } as unknown as ConstructorParameters<typeof RpcHandler>[0];
