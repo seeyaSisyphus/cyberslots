@@ -30,6 +30,7 @@
 | BP-BROWSER-002 | 串行化 registry 的 transition 内重入自身，失败清理变永久死锁 | 1 | browser | 失败清理走 `stopCurrent`，禁止 transition 内重入；补 start reject 重试用例 | ✅ 单测锚点 | 2026-10-26 |
 | BP-BROWSER-003 | response 先到 request 迟到被误判重定向，响应面被清空 | 1 | browser | `partial` + 无 `redirectResponse` 走同跳补全，不递增 hop | ✅ 单测锚点 | 2026-10-26 |
 | BP-BROWSER-004 | 重定向同 requestId 只按 id 记结束/正文，新 hop 继承旧状态 | 1 | browser | 结束标记与异步回填按 `(id,hop)`，续跳整幅替换 | ✅ 单测锚点 | 2026-10-26 |
+| BP-REMOTE-001 | 单次 WebSocket 瞬断被当成线路持续不可用，自动换腿抢跑切备用 | 2 | remote | 探测胜者先挂起 + 3.5s/12s 恢复窗口确认失败后才换腿 | ✅ 单测锚点 | 2026-10-26 |
 | BP-UI-001 | early return/条件块内调用 Hook，React #310 整树黑屏 | 1 | ui | Hook 顶层无条件执行 + `hooks-guard` | ✅ 静态守卫 | 2026-08-27 |
 | BP-PROC-001 | 门禁 selftest 写了但没接进 CI，门禁瞎了没人知道 | 3 | process | run-gates 派生式可达性判据 + 摘除反例 | ✅ 静态守卫 | 2026-10-22 |
 | BP-PROC-002 | 棘轮门禁只比数量，等量替换（修一条新增一条）永远不报警 | 1 | process | 基线保存稳定身份键（非行号），新增身份即红、删除允许收紧，补等量替换反例 | ✅ selftest | 2026-10-26 |

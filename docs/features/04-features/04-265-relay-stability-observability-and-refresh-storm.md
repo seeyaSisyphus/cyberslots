@@ -207,4 +207,18 @@ node scripts/probe-relay-health.mjs 2026-09-26 60   # 只看最近 60 分钟
 - **未跑全量**（契约 417）。
 - **待用户实测** —— ① 桌面开局域网中继、手机活跃地址为 VPS 时停 VPS，杀 PWA 后台后从图标冷启动应 ≤8s 自动进首页、全程不点连接胶囊；② VPS + 局域网全停时冷启动应 8–10s 出恢复卡，Header / Tab / 底栏仍可用；③ 已连接后杀当前腿应约 3.5s 后自动切到另一条可用链路，旧腿恢复后不自动切回；④ 锁屏 1 分钟回前台、通知深链冷启动、英文 / 小屏 / 横屏卡片裁切各验证一次。
 
+### 9.7 自动换腿的失败确认判据与切换提示（2026-10-26 / 2026-10-27 收口）
+
+用户真机反馈「wifi 内网连接没断，却把我切到 vps」。核对当日移动端日志：回前台 `start(resume)` 后**约 0.3s** 就出现 `probe-win`（局域网腿 → VPS 腿），而桌面侧同窗口只有一次 WebSocket 1006 瞬断 —— **Wi-Fi 未断 ≠ 该 socket 未断**，一次瞬断也不等于「当前线路持续不可用」。
+
+- **判据（功能设计遗漏收口）**：原设计只有「探测到备用可达即换腿」，缺「当前腿确认失败」这一环，单次状态事件即可抢跑。收口为三段：
+  1. **挂起**：探测到可达的备用线路只进 `pendingWinner`，绝不打断可能在途成功的当前腿；
+  2. **确认失败**：已 `ready` 的腿掉线 → 先给 `RELAY_RECONNECT_GRACE_MS`（3.5s）自愈宽限；连接中的腿 → 保留 `RELAY_ATTEMPT_DEADLINE_MS`（12s）恢复预算；**单次 `reconnecting` / `disconnected` 不构成失败**；
+  3. **兑现**：当前腿在窗口内恢复 `ready` → 胜者作废、零换腿零提示；窗口耗尽仍未就绪 → 才换腿。
+- **换腿后独立判定**：切到新腿时复位「当前腿已失败」标志，新腿同样要走一遍自己的 3.5s / 12s 窗口，避免一次瞬断连续跳线。
+- **切换提示**：自动换腿真正兑现时给 5s 浮动提示（`relayAutoSwitching`，中 / 英 / `types.ts` 三处齐备）；手动切换仍由 `switchRelay` 自己的 toast 负责，两条路径互不重复。
+- **不变项**：自动尝试仍不写 store、只在 `ready` 后提交偏好；8s 仍只出恢复卡不杀在途连接；隐藏页仍不探测；成功后仍粘住不横跳。
+- **提交与验证**：代码见 `44fbc9bc`（`mobile/src/store/remoteStore.ts` + `mobile/src/store/remoteStore.relayFailover.test.ts`）；i18n 键随共享词典文件并入 `65041298`。定向 6 文件 **118 例全绿**（`remoteStore.relayFailover` 31 / `client.relayFailover` 45 / `client.pingFailover` 18 / `ConnectionRecoveryCard` 11 / `HomePage.relayFailover` 9 / `ServerSelectSheet` 4）；新增判据用例在旧实现上**实际打红**（单次瞬断即换腿等 5 处）；`npm run typecheck:mobile` 通过；按契约 417 **未跑全量**。
+- **待用户真机实测**：① 两条链路都在时反复锁屏 / 回前台，应稳定留在当前腿、**不弹切换提示**；② 只停桌面端局域网接入（保持 Wi-Fi），应在恢复窗口耗尽后才切到备用并出现 5s 提示；③ 当前腿恢复后**不自动切回**。
+
 > [← 返回总览](../index.md)
