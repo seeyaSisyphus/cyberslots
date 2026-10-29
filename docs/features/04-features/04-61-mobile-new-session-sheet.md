@@ -175,4 +175,39 @@ client.call<RemoteWorkspaceEntry[]>('workspace.list', {}) // → workspaces
 - **单元测试**：`mobile/src/pages/HomePage.dshMode.test.tsx` 4 项测试全部通过（断言 DSH 短名与附翼交互）；
 - **类型检查**：`npm run typecheck:mobile` 零错误通过。
 
+## 移动端引擎选择器固定网格对齐与双端图标光学归一（对齐 DSH 鲸鱼标杆，2026-10-29，契约 265 / 契约 478）
+
+用户实拍截图反馈两处体验缺陷：1）“怎么图标大小不一，还没对齐。要考虑调整引擎顺序后也能对齐”；2）拉满 100% 后进一步实测裁决：“现在太大了，dsh那个鲸鱼大小比较合适”。
+
+### 1. 根因分析
+- **换序后列轴漂移**：原引擎行采用 `flex-wrap`，每个按钮的宽度由自身图标与名字长度决定；列轴与换行点随前一个按钮的宽度动态位移，当用户在设置中自定义 `engineOrder`（重排展示顺序）后，网格纵向列轴剧烈错位，无法纵向同轴贯通；
+- **各品牌官方 SVG 留白极悬殊**：`Pi` 官方 800×800 viewBox 中实际墨迹仅 469px（占比 58.7%，四周 ~41% 留白），`omp` 仅占 62.5%（上下 ~37% 留白），而 `codex` / `claude` 贴满 24 视窗；直接渲染时 `Pi` 与 `omp` 缩成一小坨（带着巨大虚白）；
+- **一刀切拉满 100% 导致正方形实心图标过于臃肿**：正方形实心图标（Codex、Claude、Pi、Oh My Pi）的墨迹面积是横向扁平图标（DSH 鲸鱼）的 1.5 倍以上；简单粗暴将最大边撑满 14px 视窗会导致其视觉体量远超 12px 引擎名字体，笨拙粗大；
+- **DSH 鲸鱼为最佳视觉尺度**：DSH 鲸鱼宽度 13.54px、高度 10.17px（占 14px 视窗的 72.6%），高度与英文字体大写字高自然对齐，视觉通透适中，被用户裁决为标准尺寸。
+
+### 2. 落地设计与实现细节
+1. **固定列等宽网格（`grid-cols-2 min-[360px]:grid-cols-3`）与定宽图标插槽**（`mobile/src/components/EnginePicker.tsx`）：
+   - 废除 `flex-wrap`，改用严格响应式等宽网格布局（<360px 两列防长名挤压，≥360px 标准三列）；
+   - 每个按钮内部设立 `w-4 h-4`（16px）定宽居中图标插槽，引擎文字设立 `min-w-0 truncate`；
+   - 图标中心与文字起点完全由所在列决定，用户无论如何重排 `engineOrder`，各列纵向列轴绝对平齐锁定。
+2. **基于 DSH 鲸鱼标杆的光学等重缩放体系**（`src/shared/engineGlyphs.ts`）：
+   - 新增 `ENGINE_GLYPH_OPTICAL_SCALES`：DSH 鲸鱼保持原生 `scale = 1.00` 标杆体量；
+   - 其余各引擎高度统一收敛至 **10.8px ~ 11.4px**，墨心绝对平移至视窗几何中心，切除虚白：
+     - `pi`（`1.315`）：切除四周 41% 白边，墨迹从 8.2px 提升至 10.8px；
+     - `omp`（`1.303`）：切除上下 37% 白边，高度提升至 11.4px；
+     - `codex`（`0.786`）/ `claude`（`0.814`）：收缩至 ~11px，消除粗大黑斑；
+     - `opencode`（`0.865`）：高度 11.6px，宽 8.1px；
+     - `kimi`（`0.911`）/ `antigravity`（`0.935`）：高约 10.9px；
+   - 官方 path 字节与 viewBox 原样不动（契约 478），仅外包呈现层 `<g transform="...">`；
+3. **双端全场景统一**（`mobile/src/components/EngineIcon.tsx` / `src/renderer/src/components/EngineIcon.tsx`）：
+   - 移动端选择网格、会话卡圆片、会话头，桌面端侧栏会话行、输入框等所有引擎图标渲染处统一接入同一份光学变换，杜绝跨端或跨场景标准分叉。
+
+### 3. 验证
+- **单元测试**：
+  - `mobile/src/components/EnginePicker.test.tsx` 新增重排引擎测试（断言换序后 grid 结构与定宽插槽不变、无 flex-wrap 漂移）；
+  - `src/shared/engineGlyphs.test.ts` 新增光学缩放表覆盖率与墨迹居中数学不变量校验；
+  - `glyphs.render.test.tsx`（移动端与桌面端双端）断言 8 个引擎均渲染出对应的 `<g transform>` 与官方字形 path；
+  - 定向 5 个测试文件 56 例全部绿灯通过；
+- **类型检查**：移动端与桌面端 scoped `tsc` 零错误通过。
+
 > [← 返回总览](../index.md)

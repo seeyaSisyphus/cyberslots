@@ -75,6 +75,36 @@ describe('EnginePicker 公共组件', () => {
     expect(onSelect).toHaveBeenCalledWith('dsh');
   });
 
+  it('引擎网格用定宽图标插槽 + 固定列网格：重排引擎顺序后列轴不漂移', async () => {
+    // 用户可在设置里调整 engineOrder；倒序传入代表重排后的展示序。
+    const reordered = [...MOCK_ENGINES].reverse();
+    await act(async () => {
+      root.render(<EnginePicker engines={reordered} engineId="pi" onSelect={vi.fn()} />);
+    });
+
+    const grid = host.querySelector('.grid') as HTMLElement | null;
+    expect(grid, '引擎行必须是网格而不是 flex-wrap（flex-wrap 的列轴随上一个按钮文字宽度漂移）').not.toBeNull();
+    expect(grid!.className).toContain('grid-cols-2');
+    expect(grid!.className).toContain('min-[360px]:grid-cols-3');
+    expect(grid!.className).not.toContain('flex-wrap');
+
+    // 过滤不可用引擎后，DOM 顺序 = 传入顺序（重排立即生效，不做任何排序）。
+    const cells = Array.from(grid!.children).filter((el) => el.tagName.toLowerCase() === 'button') as HTMLButtonElement[];
+    expect(cells.map((b) => (b.textContent ?? '').trim())).toEqual(['Pi', 'Codex', 'DSH', 'Oh My Pi', 'Claude Code']);
+
+    // 每格结构相同：定宽插槽（16px）在前、引擎名在后 —— 图标中心与文字起点只由
+    // 「所在列」决定，因此换序后各列仍严格对齐。
+    for (const cell of cells) {
+      const slot = cell.firstElementChild as HTMLElement;
+      expect(slot.tagName).toBe('SPAN');
+      expect(slot.className).toContain('w-4');
+      expect(slot.className).toContain('h-4');
+      expect(slot.querySelector('svg'), '插槽内必须是引擎品牌字形').toBeTruthy();
+      expect(slot.nextElementSibling?.tagName).toBe('SPAN');
+      expect((slot.nextElementSibling as HTMLElement).className).toContain('truncate');
+    }
+  });
+
   it('Pi：出现在引擎网格，字形来自 shared 真源，点击回调 pi', async () => {
     const onSelect = vi.fn();
     await act(async () => {

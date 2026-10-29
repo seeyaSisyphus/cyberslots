@@ -85,8 +85,9 @@ export function ContextOverflowPill({
       dismissToastText={t('ctxOverflowDismissToast')}
       dismissing={dismissing}
       separator={separator}
+      style={{ background: 'transparent' }}
     >
-      <div className="flex items-center px-3 py-1 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
+      <div className="flex min-h-[34px] items-center px-3 py-1.5 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
         <button
           type="button"
           onClick={() => {
@@ -98,7 +99,7 @@ export function ContextOverflowPill({
               .finally(() => setCompacting(false));
           }}
           disabled={compacting}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left active:opacity-70 transition"
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left active:bg-ink/[0.04] active:opacity-90 rounded-lg transition"
         >
           <span className="flex h-5 w-5 shrink-0 items-center justify-center" style={{ color: 'var(--warn)' }}>
             <TriangleAlert size={12} />

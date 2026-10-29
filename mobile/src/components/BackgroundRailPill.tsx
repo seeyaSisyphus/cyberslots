@@ -13,7 +13,7 @@
  * 自动重新出现；纯内存记忆，不跨重启。
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Bot, ChevronDown, ChevronRight, Radar, TerminalSquare } from 'lucide-react';
+import { Activity, Bot, ChevronRight, Radar, TerminalSquare } from 'lucide-react';
 
 import { fmtDurationShort } from '@shared/format';
 import {
@@ -96,7 +96,6 @@ export interface BackgroundRailPillProps {
    *  消息派生；空数组 = 权威「没有任务」，不回落（防已 lost 任务从正文卡复活）。 */
   tasks?: readonly RemoteBackgroundTask[];
   separator?: boolean;
-  separatorBottom?: boolean;
   onLocate?: (msgId: string) => void;
 }
 
@@ -220,7 +219,6 @@ export default function BackgroundRailPill({
   messages,
   tasks,
   separator = false,
-  separatorBottom = false,
   onLocate,
 }: BackgroundRailPillProps): JSX.Element | null {
   const t = useT();
@@ -298,7 +296,7 @@ export default function BackgroundRailPill({
       dismissToastText={t('bgRailDismissToast')}
       dismissing={dismissing}
       separator={separator}
-      separatorBottom={separatorBottom}
+      style={{ background: 'transparent' }}
     >
       <button
         type="button"
@@ -306,7 +304,7 @@ export default function BackgroundRailPill({
           haptics.impact('light');
           setOpen((v) => !v);
         }}
-        className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11.5px] transition active:opacity-70"
+        className="flex min-h-[34px] w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11.5px] transition active:bg-ink/[0.04] active:opacity-90"
         style={{ color: 'var(--ink-faint)' }}
         aria-expanded={open}
         aria-label={open ? t('bgRailCollapse') : t('bgRailExpand')}
@@ -326,7 +324,7 @@ export default function BackgroundRailPill({
             ({activeCount})
           </span>
         )}
-        <span className="min-w-0 flex-1 truncate">{current.title}</span>
+        <span className="min-w-0 flex-1 truncate font-medium text-ink">{current.title}</span>
         {current.eventCount != null && (
           <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
             {t('bgRailEvents', { n: current.eventCount })}
@@ -338,9 +336,9 @@ export default function BackgroundRailPill({
           </span>
         )}
         <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
-          <ChevronDown
+          <ChevronRight
             size={12}
-            className={`shrink-0 transition-transform duration-200 ${open ? 'rotate-180' : ''}`}
+            className={`shrink-0 transition-transform duration-200 ${open ? 'rotate-90' : ''}`}
           />
         </span>
       </button>
@@ -349,8 +347,8 @@ export default function BackgroundRailPill({
       <div className={`collapsible ${open ? 'open' : ''}`}>
         <div>
           <div
-            className="border-t max-h-48 overflow-y-auto overscroll-contain scroll-quiet py-0.5"
-            style={{ borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)' }}
+            className="border-t max-h-48 overflow-y-auto overscroll-contain scroll-quiet p-1 bg-bg-panel/40"
+            style={{ borderColor: 'color-mix(in srgb, var(--line) 35%, transparent)' }}
           >
             {items.map((item) => (
               <div key={item.key}>
@@ -363,7 +361,7 @@ export default function BackgroundRailPill({
                       haptics.impact('light');
                     }
                   }}
-                  className="flex w-full items-start gap-1.5 px-3 py-1.5 text-left text-[11.5px] transition active:bg-bg-hover"
+                  className="flex w-full items-start gap-1.5 rounded-xl px-2 py-1.5 text-left text-[11.5px] transition active:bg-bg-hover"
                   style={{ color: 'var(--ink)' }}
                 >
                   <span className="flex h-5 w-5 shrink-0 items-center justify-center text-accent/80">

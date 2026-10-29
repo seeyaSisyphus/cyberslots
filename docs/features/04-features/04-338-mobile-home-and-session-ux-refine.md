@@ -20,17 +20,23 @@
 
 ## 2. 核心改动细节
 
-### 2.1 首页大组限流与两步加速全展（`sliceSessionTreeRows`）
+### 2.1 首页大组限流与阶梯加速全展（7 → +10 → +15 → 全部 · `@shared/groupExpand`）
 
-- **默认展示 10 棵根树（对齐桌面 `GROUP_VISIBLE_LIMIT = 10`）**：
-  大组展开时初始默认渲染前 10 棵树，避免一次性排版数十屏历史会话。
+- **双端共用展开阶梯单一真源（`src/shared/groupExpand.ts` 新建）**：
+  - `GROUP_VISIBLE_DEFAULT = 7`：组内初始默认展示前 7 棵树（手机端占 70% 屏高，首屏自然露出下一个项目组头，杜绝被单个长跑大组吞没视口）；
+  - `GROUP_VISIBLE_STEPS = [7, 17, 32]`：阶梯累计停靠点，步进值分别为 `+10`（7→17）与 `+15`（17→32）；
+  - `GROUP_VISIBLE_ALL_STEP = 3`：第 3 次点按直接全展（`limit = Infinity`），严格遵循人机交互「三击法则（Three-Click Rule）」，根除无休止分页的点击疲劳。
+- **方案 A 锁定规约步进文案（所见即所定）**：
+  - 树内若含 Fork/分支子会话，实际展开的会话卡片数会多于树数（例如 10 棵树内含 6 条子分支时展开 16 条卡片）；为杜绝向用户展示怪异的非规约数字（如 `展开 16 条`），文案严格锁定规约步进值：
+    - 阶段 0：`展开 10 条（剩余 N 条） ⌄`
+    - 阶段 1：`展开 15 条（剩余 M 条） ⌄`
+    - 阶段 2：`展开剩余 K 条 ⌄`（最后一跳才出「剩余」口径）
+    - 阶段 3（全展）：`收起至前 7 条 ^`（点击折回 7 条）。
 - **运行中会话绝对豁免权（核心契约）**：
   任何包含 `running`、`awaiting`、`dispatching` 或赛马在途会话的树，**强制全量展示，绝不受限流截断影响**。
-- **两步加速全展（Two-Step Accelerated Reveal）**：
-  - 第 1 次点按：上限跃迁至 25 棵树（多展开 15 条，满足快速查看更多近期会话需求）；
-  - 第 2 次点按：**无论还剩多少条，一键全部展开**（`limit = Infinity`）；
-  - 全展后露出「`收起至前 10 条 ^`」，点击瞬间折回；折叠组头时自动复位。
-
+- **PWA 生命周期记忆（`HomePage.tsx`）**：
+  - 组内已展开档位（`groupSteps`）持久化至 `localStorage['cs.mobile.home.groupSteps']`；进会话再返回首页时原样恢复，绝不因页面卸载重挂而回退到 7 条；
+  - 组头折叠（整组收起）时原子复位阶梯至 0，保持折叠即紧凑心智。
 ### 2.2 组头与会话卡片降噪
 
 - **`PositionGroupHeader` 态势化**：
@@ -69,34 +75,68 @@
 - **`ContextRing` 完整底环**：
   - 保持 `2px` 描边与 `var(--line)` 清晰底轨，消除在浅色底上接近隐形导致的残缺断圈观感。
 
+### 2.6 桌面侧栏组内展开同步对齐（双端同构）
+
+- **侧栏 `ShowMoreToggle` 接入共享阶梯（`SidebarGroups.tsx` / `sidebarModel.ts`）**：
+  - 桌面 `GROUP_VISIBLE_LIMIT` 从 10 调整为共享 `GROUP_VISIBLE_DEFAULT = 7`；
+  - 点击「展开」通过 `nextGroupVisibleLimit` 沿 7 → 17 → 32 → 全部阶梯跃迁，点「收起」回落至 7；
+  - 按钮文案接入共享 `groupShowMoreCopyKind` 与新增 i18n 词条 `sidebarShowMoreSteps`（`展开 {n} 条（剩余 {m} 条）`）及 `sidebarShowMoreRest`（`展开剩余 {n} 条`）。
+
+### 2.7 移动端输入框上方悬浮卡（TopRails 浮岛）视觉与交互重塑
+
+- **浮岛材质与正文文件编辑卡（`EditCard`）同构**：
+  - 外层容器圆角统一收敛为饱满克制的 `rounded-[18px]`，与下方输入框 `rounded-[24px]` 达成同心收拢；
+  - 边框与背景彻底告别粗笨大白块，严格对齐正文流 `EditCard` 标准参数：`border: 1px solid color-mix(in srgb, var(--line) 45%, transparent)`（`border-line/45`）+ `background: color-mix(in srgb, var(--bg-panel) 35%, transparent)`（`bg-bg-panel/35`）+ `backdrop-blur-xl` + 柔和环境微阴影（`box-shadow: 0 2px 12px rgba(0,0,0,0.04)`）；
+  - 全量子行条（`ChangesStatusPill`、`BackgroundRailPill`、`GoalStatusPill`、`LiveScreenPill`、`WorkflowRailPill`、`PlanWidget`、`ContextOverflowPill`、`ShadowGitPill`、`TowerPill`）内部背景全量收敛为 `transparent`，彻底透出浮岛半透底色，浑然一体。
+- **全量子行条统一锁死 34px 基准行高**：
+  - 修复此前后台任务（32px）与改动行（28px）等子行条垂直节奏大小眼问题，所有子行条与队列 header 统一强制挂载 `min-h-[34px] px-3 py-1.5`；
+  - 触控按压反馈由生硬文字变淡升级为移动端原生微底色高亮 `active:bg-ink/[0.04] transition`。
+- **根除双重边框（Double Border）重叠发重（严格落实契约 443 单向顶线范式）**：
+  - 彻底移除 `SessionPage.tsx` 中 `queueVis` 队列容器与 `mergeBar` 容器身上的 `borderBottom`；
+  - 修正 `CronRail.tsx` 违规的 `borderBottom: 1px solid var(--line)` 为标准 `borderTop: 1px solid color-mix(in srgb, var(--line) 40%, transparent)`；
+  - 下架 `BackgroundRailPill` 与 `PlanWidget` 冗余的 `separatorBottom` 属性与调用；
+  - 确保相邻两行之间在物理上恒定只有一根极淡单层单向顶边线（$40\%$ 透明度），杜绝叠加发黑发重。
+- **移除指标嵌套框（去 Box-in-Box，契约 2）**：
+  - 移除包裹右侧 diff 增减（`+N −N`）与后台任务指标（耗时、事件数）的多余浅白卡片边框与底色，还原为纯净幽灵流文本（`gap-1.5 font-mono text-[10.5px] tabular-nums`），彻底消除卡内割裂感。
 ---
 
 ## 3. 改动文件清单
 
-- `mobile/src/pages/HomePage.tsx`：大组阶梯限流状态接入、触底遮罩联动。
-- `mobile/src/components/PositionGroupHeader.tsx`（新增）：提取组头组件，包含折叠态天体星轨与未读指示。
-- `mobile/src/components/SessionListRows.tsx`（新增）：大组会话树限流切片纯函数与阶梯步进控制器。
+- `src/shared/groupExpand.ts`（新增）：双端展开阶梯单一真源（默认 7、停靠点 [7,17,32]、步进 [10,15]、步序映射、文案档位计算）。
+- `src/shared/groupExpand.test.ts`（新增）：阶梯单一真源规格单测。
+- `mobile/src/components/SessionListRows.tsx`：接入共享阶梯，方案 A 规约步进文案，收起至前 7 条。
+- `mobile/src/pages/HomePage.tsx`：大组阶梯展开阶段持久化（`cs.mobile.home.groupSteps`）。
+- `mobile/src/components/PositionGroupHeader.tsx`：组头组件提取，包含折叠态天体星轨与未读指示。
 - `mobile/src/components/SessionCard.tsx`：单目录隐藏、赛马标紧随时间、时间最右贯通对齐。
-- `mobile/src/pages/SessionPage.tsx`：TopRails 独立悬浮、输入框 24px 大胶囊、底栏 32px 齐高、发送钮对齐桌面端。
-- `mobile/src/components/TurnParts.tsx`：`EditCard` 尺寸与半透底衬微调。
+- `mobile/src/pages/SessionPage.tsx`：TopRails 独立悬浮 6px 留白、剔除 phantom retry 门控加挂 empty:hidden、输入框 24px 大胶囊、底栏 32px 齐高、发送钮对齐桌面端。
+- `mobile/src/components/TurnParts.tsx`：`EditCard` 尺寸（rounded-lg py-1.5）与半透底衬微调。
 - `mobile/src/components/SessionToolbar.tsx`：`ContextRing` 笔触与底轨优化。
 - `mobile/src/components/BackToBottom.tsx`：悬浮回底按钮毛玻璃与间距微调。
 - `mobile/src/i18n/zh.ts` / `en.ts`：手机端占位符文本优化。
-- `mobile/src/pages/HomePage.throttle.test.tsx`（新增）：大组限流与活跃会话全量保留单测。
-- `mobile/src/components/SessionCard.homeRefine.test.tsx`（新增）：会话卡片右对齐与赛马标单测。
-- `mobile/src/components/SessionPage.sessionRefine.test.tsx`（新增）：对话页输入框与卡片精修单测。
+- `src/renderer/src/components/sidebar/sidebarModel.ts`：桌面侧栏默认上限接入 `GROUP_VISIBLE_DEFAULT = 7`。
+- `src/renderer/src/components/sidebar/SidebarGroups.tsx`：桌面展开尾部按钮接入阶梯停靠点与增量文案。
+- `src/renderer/src/i18n/domains/transcript.ts`：桌面 i18n 增加 `sidebarShowMoreSteps` / `sidebarShowMoreRest` 词条。
+- `src/renderer/src/components/sidebar/sidebarModel.test.ts`：桌面侧栏默认 7 条断言更新。
+- `src/renderer/src/shortcuts.test.ts`：桌面快捷键默认可见 7 条断言更新。
+- `mobile/src/pages/HomePage.groupExpansion.test.tsx`（新增）：大组阶梯展开（7→17→32→40）与生命周期记忆单测。
+- `mobile/src/pages/HomePage.throttle.test.tsx`：大组限流与活跃会话全量保留单测。
+- `mobile/src/components/SessionCard.homeRefine.test.tsx`：会话卡片右对齐与赛马标单测。
+- `mobile/src/components/SessionPage.sessionRefine.test.tsx`：对话页输入框、卡片精修与空壳行条不渲染单测。
+- `mobile/src/pages/SessionPage.worktreeBadge.test.tsx`：行条独立悬浮后容器类名断言更新。
+- `mobile/src/pages/SessionPage.loadingSend.test.tsx`：发送钮统一 disabled:opacity-30 类名断言更新。
 
 ---
 
 ## 4. 验证与测试结果
 
 - **定向单元测试**：
-  - `HomePage.throttle.test.tsx`：6/6 通过（含默认 10 棵、25 棵跃迁、点两次全展、活跃会话永不截断）；
-  - `SessionCard.homeRefine.test.tsx`：6/6 通过（含时间最右贯通对齐、赛马标紧挨时间左侧）；
-  - `SessionPage.sessionRefine.test.tsx`：4/4 通过（含 EditCard 轻量减重、ContextRing 闭合底轨、发送钮同构、以及无真实行条时严禁挂载 TopRails 容器）；
-  - `TurnParts.edit.test.tsx`：10/10 通过；
-  - `ChangesStatusPill.test.tsx` / `SwipeRail.test.tsx` 等共 **50 例相关单测全绿**。
+  - `src/shared/groupExpand.test.ts`：4/4 通过（阶梯值、步序映射、下一停靠点、文案档位）；
+  - `HomePage.groupExpansion.test.tsx`：1/1 通过（真实渲染 7→17→32→40 阶梯跃迁、持久化重载记忆、全展收起）；
+  - `HomePage.throttle.test.tsx`：5/5 通过（默认 7 棵限流、活跃会话永不截断）；
+  - `sidebarModel.test.ts` / `shortcuts.test.ts`：桌面侧栏默认 7 条断言通过；
+  - `SessionPage.sessionRefine.test.tsx` / `TurnParts.edit.test.tsx` / `ChangesStatusPill.test.tsx` 等共 **59 例相关单测全绿**。
 - **全量门禁与棘轮**：
-  - `npm run typecheck`（node + web + mobile + tests）全部通过；
-  - `node scripts/arch-budget-guard.mjs` 零违规通过（`SessionPage.tsx` 分支与字节数双降）；
+  - `npm run typecheck:mobile` 与 `npm run typecheck:tests` 零错误通过；
+  - `tsc` web 通过；
+  - `node scripts/arch-budget-guard.mjs` 本任务文件零越界；
   - `node scripts/scope-guard.mjs` 声明范围内 100% 封闭，未跑全量（契约 417）。

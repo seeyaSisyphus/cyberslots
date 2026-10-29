@@ -126,7 +126,7 @@ export default function WorkflowRailPill({
   return (
     <>
       <div
-        className="bg-bg-panel"
+        className="bg-transparent"
         style={separator ? { borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } : undefined}
       >
         <button
@@ -136,7 +136,7 @@ export default function WorkflowRailPill({
             setShowListOverview(false);
             setShowDetailSheet(true);
           }}
-          className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11.5px] active:opacity-70 transition"
+          className="flex min-h-[34px] w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11.5px] transition active:bg-ink/[0.04] active:opacity-90"
           style={{ color: 'var(--ink-faint)' }}
           aria-label="查看工作流全景"
         >

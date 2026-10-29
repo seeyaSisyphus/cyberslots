@@ -48,6 +48,71 @@ export const PI_MARK_PATHS: ReadonlyArray<{ d: string; fill: string }> = [
 /** 引擎字形键（= EngineId 去掉 antigravity / pi 的集合）。 */
 export type EngineGlyphId = keyof typeof ENGINE_GLYPH_PATHS;
 
+/** 引擎字形**墨迹包围盒**（viewBox 单位；曲线按 24 段、圆弧按 32 段采样取极值）。
+ *
+ *  官方 mark 在各自视窗里的留白差异极大 —— pi 官方的 800 视窗墨迹只占 58.7%，omp 占
+ *  62.5%，codex / claude 占满 100%，dsh 宽而矮（96.7% × 72.6%）。同一个 `size` 直接
+ *  渲染就会出现「图标大小不一、墨心不齐」（14px 下 pi 只有 8.2px 墨迹、codex 有 14px）。
+ *  两端 EngineIcon **全部**用本表把墨迹**最大边**归一到 {@link ENGINE_GLYPH_INK_RATIO}
+ *  （= 100% 视窗，不留白边）并把墨迹中心平移到视窗中心；只做 `<g transform>` 呈现缩放，
+ *  path 字节与官方 viewBox 一字不改（契约 478「官方 mark 原样内联」）。
+ *  antigravity 也在表内（其拱线是描边字形，包围盒已含 stroke 半宽）—— 只参与呈现层
+ *  墨迹归一，引擎功能仍处冻结期、一字未动。 */
+export const ENGINE_GLYPH_INK: Record<
+  EngineId,
+  { vb: number; x: number; y: number; w: number; h: number }
+> = {
+  codex: { vb: 24, x: 0.16, y: 0, w: 23.68, h: 24 },
+  kimi: { vb: 24, x: 1.44, y: 0.51, w: 21.12, h: 20.51 },
+  opencode: { vb: 24, x: 4, y: 0.5, w: 16, h: 23 },
+  omp: { vb: 24, x: 5.25, y: 6, w: 13.5, h: 15 },
+  claude: { vb: 24, x: 0.01, y: 0, w: 23.98, h: 24 },
+  dsh: { vb: 50, x: 1, y: 7, w: 48.34, h: 36.32 },
+  pi: { vb: 800, x: 165.29, y: 165.29, w: 469.43, h: 469.43 },
+  // 拱线 ink = path 包围盒（2.5..21.5 / 3.5..20.5）外扩 stroke 半宽 1.5。
+  antigravity: { vb: 24, x: 1, y: 2, w: 22, h: 20 },
+};
+
+/**
+ * 引擎字形光学缩放系数（以 DSH 鲸鱼为标准视觉体量，去除四边虚白并光学等重）。
+ *
+ * 各官方 SVG viewBox 留白极其悬殊：pi 官方 800 视窗四周有 ~41% 留白（原本缩成一小坨），
+ * omp 有 ~37% 留白，而 codex/claude 贴满 24 视窗。
+ *
+ * 视觉基准以 DSH 鲸鱼（宽 13.5px、高 10.2px in 14px 视窗）为合适尺度的标杆，scale=1.00 保持不变；
+ * 其余正方形与各形态字形高度统一收敛至 ~10.8-11.4px（墨心平移至视窗中心，切除多余空白）：
+ * - codex (0.786): 10.8px × 11.0px，消除实心大黑块压迫感；
+ * - claude (0.814): 11.4px × 11.4px，精巧通透，与文字大写字高平衡；
+ * - omp (1.303): 10.3px × 11.4px，切除上下 ~37% 白边；
+ * - pi (1.315): 10.8px × 10.8px，切除四周 ~41% 白边；
+ * - opencode (0.865): 8.1px × 11.6px，与相邻字形等高；
+ * - kimi (0.911): 11.2px × 10.9px；
+ * - antigravity (0.935): 12.0px × 10.9px。
+ *
+ * 所有位置（选择网格、会话卡圆片、侧栏、输入框）真正有图案的区域视觉等大且居中。
+ */
+export const ENGINE_GLYPH_OPTICAL_SCALES: Record<EngineId, number> = {
+  dsh: 1.0,
+  codex: 0.786,
+  kimi: 0.911,
+  opencode: 0.865,
+  omp: 1.303,
+  claude: 0.814,
+  antigravity: 0.935,
+  pi: 1.315,
+};
+
+/** 把字形墨迹按光学比例缩放并居中的 SVG transform（缩放/平移都在原 viewBox 坐标系内完成）。
+ *  未知/脏引擎 id 返回 undefined（保持旧行为：图标位置留空，不得整树崩溃）。 */
+export function engineGlyphInkTransform(engine: EngineId): string | undefined {
+  const ink = ENGINE_GLYPH_INK[engine];
+  const scale = ENGINE_GLYPH_OPTICAL_SCALES[engine];
+  if (!ink || scale === undefined) return undefined;
+  const cx = ink.x + ink.w / 2;
+  const cy = ink.y + ink.h / 2;
+  return `translate(${ink.vb / 2} ${ink.vb / 2}) scale(${scale}) translate(${-cx} ${-cy})`;
+}
+
 // antigravity 官方 logo：钟形拱线（Google Antigravity 品牌 mark），描边渐变
 // 红→绿→蓝，不随主题变色，故单独走 stroke 渲染分支（见组件内早返回）。
 export const AGY_ARCH_PATH = 'M2.5 20.5C7.75 20.5 7.75 3.5 12 3.5C16.25 3.5 16.25 20.5 21.5 20.5';

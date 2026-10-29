@@ -90,8 +90,11 @@ export function EnginePicker({
         border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
       }}
     >
-      {/* 引擎网格（上半区） */}
-      <div className="relative inline-flex max-w-full flex-wrap items-center gap-0.5 p-1">
+      {/* 引擎网格（上半区）：固定列宽的三列网格（窄屏两列）而不是 flex-wrap ——
+          每格 = 定宽图标插槽 + 引擎名，图标轴与文字起点只由「所在列」决定，
+          因此调整 engineOrder（重排引擎）后各列仍然严格对齐；
+          若用 flex-wrap，列轴会随上一个按钮的文字宽度漂移，换序即错位。 */}
+      <div className="relative grid grid-cols-2 items-center gap-0.5 p-1 min-[360px]:grid-cols-3">
         {pill && (
           <div
             className="pointer-events-none absolute rounded-xl bg-bg transition-all duration-240 ease-[cubic-bezier(0.32,0.72,0,1)]"
@@ -117,12 +120,16 @@ export function EnginePicker({
                 haptics.selection();
                 onSelect(o.id);
               }}
-              className={`relative z-10 flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
+              className={`relative z-10 flex min-w-0 max-w-full items-center justify-self-start gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
                 active ? 'text-ink' : 'text-ink-soft'
               }`}
             >
-              {o.icon && <span className="shrink-0 self-center">{o.icon}</span>}
-              <span className="whitespace-nowrap">{o.label}</span>
+              {/* 定宽图标插槽：字形墨迹已在 EngineIcon 内做光学归一（墨迹最大边铺满视窗）
+                  并把墨心搬到中心，这里再居中一次，保证各品牌字形的中心落在同一条竖轴上。 */}
+              {o.icon && (
+                <span className="flex h-4 w-4 shrink-0 items-center justify-center">{o.icon}</span>
+              )}
+              <span className="min-w-0 truncate">{o.label}</span>
             </button>
           );
         })}

@@ -63,16 +63,17 @@ export function ShadowGitPill({
       dismissToastText={t('shadowRefusalDismissToast')}
       dismissing={dismissing}
       separator={separator}
+      style={{ background: 'transparent' }}
     >
       <div className="flex flex-col" style={{ color: 'var(--ink-faint)' }}>
-        <div className="flex items-center px-3 py-1 text-[11.5px]">
+        <div className="flex min-h-[34px] items-center px-3 py-1.5 text-[11.5px]">
           <button
             type="button"
             onClick={() => {
               haptics.impact('light');
               setOpen((v) => !v);
             }}
-            className="flex min-w-0 flex-1 items-center gap-1.5 text-left active:opacity-70 transition"
+            className="flex min-w-0 flex-1 items-center gap-1.5 text-left active:bg-ink/[0.04] active:opacity-90 rounded-lg transition"
           >
             <span className="flex h-5 w-5 shrink-0 items-center justify-center" style={{ color: 'var(--warn)' }}>
               <ShieldAlert size={12} />
@@ -80,8 +81,11 @@ export function ShadowGitPill({
             <span className="min-w-0 flex-1 truncate font-medium" style={{ color: 'var(--ink)' }}>
               {t(key, params)}
             </span>
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-              <ChevronRight size={12} className={`transition-transform ${open ? 'rotate-90' : ''}`} />
+            <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
+              <ChevronRight
+                size={12}
+                className={`shrink-0 transition-transform duration-200 ${open ? 'rotate-90' : ''}`}
+              />
             </span>
           </button>
         </div>

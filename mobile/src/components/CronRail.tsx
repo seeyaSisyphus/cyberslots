@@ -78,14 +78,14 @@ export function CronRail({
   return (
     <>
       {view && (
-        <div style={{ borderBottom: separator ? '1px solid var(--line)' : undefined }}>
+        <div style={{ borderTop: separator ? '1px solid color-mix(in srgb, var(--line) 40%, transparent)' : undefined }}>
           <button
             type="button"
             onClick={() => {
               haptics.impact('light');
               setOpen(true);
             }}
-            className="flex w-full items-center gap-1.5 px-3 py-1 text-left text-[11.5px] transition active:opacity-70"
+            className="flex min-h-[34px] w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11.5px] transition active:bg-ink/[0.04] active:opacity-90"
           >
             <span className="flex h-5 w-5 shrink-0 items-center justify-center">
               <CalendarClock size={12} style={{ color: 'var(--accent)' }} />

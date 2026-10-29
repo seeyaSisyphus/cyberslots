@@ -7,7 +7,7 @@
  *  - ＋ 菜单支持从系统相册选图片 / 从系统文件选择器选文档作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, FileText, Flame, GitBranch, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, Maximize2, Mic, Paperclip, Pencil, Pin, Plus, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
+import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, FileText, Flame, GitBranch, GitMerge, GripVertical, Hand, Image as ImageIcon, ListOrdered, Lock, Maximize2, Mic, Paperclip, Pencil, Pin, Plus, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
 import { useQueueDrag } from '../hooks/useQueueDrag';
@@ -30,7 +30,8 @@ import { BrandHero } from '../components/BrandHero';
 import { Sheet } from '../components/Sheet';
 import { KeyboardInsetSpacer } from '../components/KeyboardInsetSpacer';
 import { MobileSelect } from '../components/SelectSheet';
-import { ContextRing, describeTowerFailure, ModeSwitch, ModelEffortPicker, TowerSwitch } from '../components/SessionToolbar';
+import { ContextRing, describeTowerFailure, ModelEffortPicker, TowerSwitch } from '../components/SessionToolbar';
+import { switchPermissionMode } from '../components/permissionSwitch';
 import { Ic, useTurnTexts } from '../components/TurnParts';
 import { BackToBottom } from '../components/BackToBottom';
 import { QuestionPin } from '../components/QuestionPin';
@@ -5550,22 +5551,23 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         {/* 输入框上方的独立轻量悬浮行条卡：留 6px 呼吸间距，绝不削平输入框圆角 */}
         {railsVis.mounted && (
           <div
-            className={`mb-1.5 empty:hidden overflow-hidden rounded-2xl ${railsVis.leaving ? 'rail-out' : 'rail-in'}`}
+            className={`mb-1.5 empty:hidden overflow-hidden rounded-[18px] backdrop-blur-xl ${railsVis.leaving ? 'rail-out' : 'rail-in'}`}
             style={{
-              border: '1px solid color-mix(in srgb, var(--line) 55%, transparent)',
-              background: 'color-mix(in srgb, var(--bg-panel) 85%, var(--bg))',
+              border: '1px solid color-mix(in srgb, var(--line) 45%, transparent)',
+              background: 'color-mix(in srgb, var(--bg-panel) 35%, transparent)',
+              boxShadow: '0 2px 12px rgba(0,0,0,0.04)',
               pointerEvents: railsVis.leaving ? 'none' : undefined,
             }}
           >
             {/* 合流行条：有待合流提交/冲突解决中时浮现 */}
             {mergeBar && (
-              <div style={{ borderBottom: (cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showChangesPill || showShadowRefusalPill) ? '1px solid color-mix(in srgb, var(--line) 40%, transparent)' : undefined }}>
+              <div>
                 <button
                   onClick={() => {
                     haptics.impact('light');
                     setMergeOpen(true);
                   }}
-                  className="flex w-full items-center gap-1.5 px-3 py-1 text-left text-[11.5px]"
+                  className="flex min-h-[34px] w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11.5px] transition active:bg-ink/[0.04]"
                   style={{ color: 'var(--ink-faint)' }}
                 >
                   <span className="flex h-5 w-5 shrink-0 items-center justify-center">
@@ -5575,8 +5577,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                       <GitMerge size={12} style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink-faint)' }} />
                     )}
                   </span>
-                  {/* 文案恒为合流状态：turnBusy 只换图标——任何编程回合都会 busy，
-                      与合流动作无关，曾用「AI 正在处理…」顶替合流文案实测误导 */}
+                  {/* 文案恒为合流状态：turnBusy 只换图标 */}
                   <span
                     className="min-w-0 flex-1 truncate font-medium"
                     style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink)' }}
@@ -5605,32 +5606,36 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 className={queueVis.leaving ? 'rail-row-out' : ''}
                 style={{
                   borderTop: (mergeBar || cronRail) ? '1px solid color-mix(in srgb, var(--line) 40%, transparent)' : undefined,
-                  borderBottom: showPlanPill || hasRace || showGoalPill || showLivePill || showShadowRefusalPill || showChangesPill ? '1px solid color-mix(in srgb, var(--line) 40%, transparent)' : undefined,
                   pointerEvents: queueVis.leaving ? 'none' : undefined,
                 }}
               >
-                {/* header 整行可点：展开/收起队列明细（同桌面 QueuePanel）。
-                    key=queueBump 新消息入队时整条闪 accent（桌面 queue-bump 同款）。 */}
-            {/* 图标槽与列表项拖拽手柄统一定宽 20px 居中（h-5 w-5）+ gap-1.5，防中心轴横向错位 */}
-            <div key={queueBump} className="queue-bump flex items-center px-3 py-1 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
+            {/* 队列明细：图标槽定宽 20px 居中 */}
+            <div key={queueBump} className="queue-bump flex min-h-[34px] items-center px-3 py-1.5 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
               <button
                 type="button"
                 onClick={() => {
                   haptics.impact('light');
                   setQueueExpanded((v) => !v);
                 }}
-                className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-left active:bg-ink/[0.04] active:opacity-90 transition rounded-lg"
                 aria-expanded={queueExpanded}
               >
-                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                  <ChevronRight size={12} className={`shrink-0 transition-transform ${queueExpanded ? 'rotate-90' : ''}`} />
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center text-accent">
+                  <ListOrdered size={12} />
                 </span>
                 <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
                   等待发送 {shownQueue.length}
                 </span>
                 {!queueExpanded && shownQueue[0] && (
-                  <span className="min-w-0 max-w-[50%] truncate">{shownQueue[0].text}</span>
+                  <span className="min-w-0 max-w-[50%] truncate text-ink-soft">{shownQueue[0].text}</span>
                 )}
+                <span className="min-w-0 flex-1" />
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
+                  <ChevronRight
+                    size={12}
+                    className={`shrink-0 transition-transform duration-200 ${queueExpanded ? 'rotate-90' : ''}`}
+                  />
+                </span>
               </button>
             </div>
             <div className={`collapsible ${queueExpanded ? 'open' : ''}`}>
@@ -5779,16 +5784,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 messages={msgWindow.items}
                 tasks={runtime?.backgroundTasks}
                 separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || workflowHasWorkflow}
-                separatorBottom={showGoalPill || showLivePill || showTowerPill || showShadowRefusalPill || showCtxOverflowPill || showChangesPill}
                 onLocate={(msgId) => beginJumpToMessage(msgId, { align: 'center' })}
               />
             )}
-            {/* Goal 状态横条贴输入卡最近（composer 级状态）；上方仅赛马条时补分隔线
-                （队列段自带 borderBottom，不重复）。 */}
+            {/* Goal 状态横条贴输入卡最近（composer 级状态） */}
             {showGoalPill && (
               <GoalStatusPill
                 sessionId={sessionId}
-                separator={!mergeBar && !cronRail && !queueVis.mounted && !showPlanPill && (hasRace || workflowHasWorkflow || backgroundHasTasks)}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || workflowHasWorkflow || backgroundHasTasks}
                 onEdit={(objective) => {
                   // 编辑 = 回填目标到输入框并进入目标模式，改完点发送即更新 Goal
                   //（桌面 GoalBar onEdit 同语义）；能力守卫防困在无出口的目标模式。
@@ -6142,14 +6145,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                                       value: m,
                                       label: { default: t('permAsk'), auto: t('permAuto'), yolo: 'YOLO' }[m] ?? m,
                                     }))}
-                                    onChange={(m) => {
-                                      setShowMore(false);
-                                      void client
-                                        .call('session.setMode', { sessionId, mode: m }, 60_000)
-                                        .then(() => client.call('session.getRuntime', { sessionId }, 60_000))
-                                        .then((v) => setRuntime(sessionId, v as SessionRuntimeView))
-                                        .catch(() => showToast(isZh ? '切换失败' : 'Failed to switch'));
-                                    }}
+                                    onChange={(m) =>
+                                      switchPermissionMode({
+                                        sessionId,
+                                        engine: session.engine,
+                                        from: mode,
+                                        to: m,
+                                        busy: sessionRunning,
+                                        closeMenu: () => setShowMore(false),
+                                      })
+                                    }
                                     searchable={false}
                                     renderTrigger={(selected, handleOpen) => (
                                       <button

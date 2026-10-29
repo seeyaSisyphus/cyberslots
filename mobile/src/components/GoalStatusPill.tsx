@@ -172,10 +172,10 @@ export default function GoalStatusPill({
 
   return (
     <div
-      className="bg-bg-panel"
+      className="bg-transparent"
       style={separator ? { borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } : undefined}
     >
-      <div className="flex items-center gap-1.5 px-3 py-1.5 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
+      <div className="flex min-h-[34px] items-center gap-1.5 px-3 py-1.5 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
         <span className="flex h-5 w-5 shrink-0 items-center justify-center">
           <Target size={12} style={{ color: active ? 'var(--accent)' : 'var(--ink-faint)' }} />
         </span>

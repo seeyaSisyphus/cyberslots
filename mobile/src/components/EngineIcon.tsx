@@ -8,7 +8,7 @@
 
 import { useId } from 'react';
 
-import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX } from '@shared/engineGlyphs';
+import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, engineGlyphInkTransform } from '@shared/engineGlyphs';
 import { coerceEngineId } from '@shared/types';
 
 type EngineId = string;
@@ -30,6 +30,14 @@ export function EngineIcon({
   // 退役 id 展示层归一：手机 PWA 先更新、桌面宿主仍旧版时会收到 `omp-rpc`，
   // 不归一会画不出字形（图标位置留空）。
   const id = coerceEngineId(engine);
+  // 墨迹光学归一（@shared/engineGlyphs 的墨迹表 + 比例）：各品牌官方视窗留白差异巨大
+  // （pi 800 视窗墨迹只占 58.7%，omp 62.5%，codex 占满 100%），同 size 直接画会
+  // 「大小不一、墨心不齐」。这里把墨迹最大边铺满视窗并居中 —— 所有位置都用同一口径，
+  // 图标真正有图案的部分才等大；只包一层 <g transform>，path 字节与官方 viewBox
+  // 不动（契约 478）。
+  const inkTransform = engineGlyphInkTransform(id);
+  const wrapInk = (node: JSX.Element): JSX.Element =>
+    inkTransform ? <g transform={inkTransform}>{node}</g> : node;
   if (id === 'antigravity') {
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className}>
@@ -41,10 +49,11 @@ export function EngineIcon({
             ))}
           </linearGradient>
         </defs>
-        <path d={AGY_ARCH_PATH} stroke={`url(#${gradId})`} strokeWidth="3" strokeLinecap="round" />
+        {wrapInk(<path d={AGY_ARCH_PATH} stroke={`url(#${gradId})`} strokeWidth="3" strokeLinecap="round" />)}
       </svg>
     );
   }
+  // 墨迹光学归一已在上面算好，这里各分支只负责字形内容。
   // omp：π/TT 字形，粉→紫品牌对角渐变，不随主题。
   if (id === 'omp') {
     return (
@@ -56,7 +65,7 @@ export function EngineIcon({
             ))}
           </linearGradient>
         </defs>
-        <path d={ENGINE_PATHS['omp']} />
+        {wrapInk(<path d={ENGINE_PATHS['omp']} />)}
       </svg>
     );
   }
@@ -64,9 +73,13 @@ export function EngineIcon({
   if (id === 'pi') {
     return (
       <svg width={size} height={size} viewBox={PI_MARK_VIEWBOX} aria-hidden="true" className={className}>
-        {PI_MARK_PATHS.map((p) => (
-          <path key={p.d} d={p.d} fill={p.fill} />
-        ))}
+        {wrapInk(
+          <g>
+            {PI_MARK_PATHS.map((p) => (
+              <path key={p.d} d={p.d} fill={p.fill} />
+            ))}
+          </g>,
+        )}
       </svg>
     );
   }
@@ -93,7 +106,7 @@ export function EngineIcon({
           </linearGradient>
         </defs>
       )}
-      <path d={ENGINE_PATHS[id]} transform={id === 'kimi' ? 'translate(0, 1.24)' : undefined} />
+      {wrapInk(<path d={ENGINE_PATHS[id]} />)}
     </svg>
   );
 }

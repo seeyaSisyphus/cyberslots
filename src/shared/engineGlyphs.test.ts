@@ -14,7 +14,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { EngineId } from './types';
-import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, type EngineGlyphId } from './engineGlyphs';
+import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_INK, ENGINE_GLYPH_OPTICAL_SCALES, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, engineGlyphInkTransform, type EngineGlyphId } from './engineGlyphs';
 
 function fingerprint(input: string): string {
   let h = 0xcbf29ce484222325n;
@@ -74,5 +74,45 @@ describe('@shared/engineGlyphs 字形数据真源', () => {
         expect(color).toMatch(/^#[0-9a-f]{6}$/i);
       }
     }
+  });
+
+  it('光学归一墨迹表：覆盖全部引擎，墨迹落在各自官方视窗内且以 DSH 鲸鱼为基准光学等重', () => {
+    // 双端所有图标位置共用一张表：少一个引擎就会出现「其他图标没白边、它还很小」。
+    expect(Object.keys(ENGINE_GLYPH_INK).sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
+    expect(Object.keys(ENGINE_GLYPH_OPTICAL_SCALES).sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
+    // DSH 是视觉基准：scale 保持 1.0 原汁原味
+    expect(ENGINE_GLYPH_OPTICAL_SCALES.dsh).toBe(1.0);
+    const viewBoxes: Record<EngineId, number> = {
+      codex: 24,
+      kimi: 24,
+      opencode: 24,
+      omp: 24,
+      claude: 24,
+      dsh: 50,
+      pi: 800,
+      antigravity: 24,
+    };
+    for (const [id, ink] of Object.entries(ENGINE_GLYPH_INK) as Array<[EngineId, (typeof ENGINE_GLYPH_INK)[EngineId]]>) {
+      expect(ink.vb, `${id} 视窗尺寸漂移`).toBe(viewBoxes[id]);
+      expect(ink.w).toBeGreaterThan(0);
+      expect(ink.h).toBeGreaterThan(0);
+      // 墨迹必须完整落在视窗内（负值/越界都说明抄错了包围盒 → 归一后会裁掉字形）。
+      expect(ink.x).toBeGreaterThanOrEqual(0);
+      expect(ink.y).toBeGreaterThanOrEqual(0);
+      expect(ink.x + ink.w).toBeLessThanOrEqual(ink.vb + 0.01);
+      expect(ink.y + ink.h).toBeLessThanOrEqual(ink.vb + 0.01);
+      // 归一缩放 transform 正常生成且中心严格平移至 (vb/2, vb/2)。
+      const t = engineGlyphInkTransform(id);
+      expect(t, `${id} 缺少归一 transform`).toBeDefined();
+      const scale = Number(/scale\(([^)]+)\)/.exec(t!)![1]);
+      expect(Number.isFinite(scale)).toBe(true);
+      expect(scale).toBeCloseTo(ENGINE_GLYPH_OPTICAL_SCALES[id], 6);
+      // 墨迹中心必须被搬到视窗口中心。
+      const [tx, ty] = /translate\(([-\d.e]+) ([-\d.e]+)\)/.exec(t!)!.slice(1).map(Number);
+      expect(tx).toBeCloseTo(ink.vb / 2, 6);
+      expect(ty).toBeCloseTo(ink.vb / 2, 6);
+    }
+    // 脏/未知 id 不得抛错（旧行为是图标位置留空）：整树不能因一个脏字段崩掉。
+    expect(engineGlyphInkTransform('nope' as EngineId)).toBeUndefined();
   });
 });

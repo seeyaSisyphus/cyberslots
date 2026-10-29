@@ -12,7 +12,7 @@ import { act, createElement, type ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
 
-import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX } from '@shared/engineGlyphs';
+import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, engineGlyphInkTransform } from '@shared/engineGlyphs';
 import { BRAND_LOGOS, brandSpecFor as sharedBrandSpecFor, brandSpecForFilename as sharedBrandSpecForFilename, type BrandLogoKey } from '@shared/fileBrandLogos';
 
 import { EngineIcon } from './EngineIcon';
@@ -148,6 +148,18 @@ describe('引擎字形壳 → @shared/engineGlyphs（唯一真源贯通）', () 
     expect(legacy.el.querySelector('path')?.getAttribute('d')).toBe(ENGINE_GLYPH_PATHS.omp);
     expect(stopPairs(legacy.el)).toEqual(OMP_STOPS.map(([offset, color]) => [offset, color]));
     legacy.unmount();
+  });
+
+  it('字形墨迹光学归一（所有位置默认生效）：8 个引擎都包 <g transform>，以 DSH 鲸鱼为基准光学等重', () => {
+    for (const id of ENGINE_IDS) {
+      const { el, unmount } = mount(createElement(EngineIcon, { engine: id }));
+      const inkGroup = [...el.children].find((c) => c.tagName.toLowerCase() === 'g');
+      expect(inkGroup, `${id} 缺少墨迹归一外壳 → 图标会有白边、与同名尺寸的其他引擎不等大`).toBeDefined();
+      expect(inkGroup?.getAttribute('transform')).toBe(engineGlyphInkTransform(id));
+      // 归一只是呈现层 <g> 缩放：官方字形 path 必须仍在原位（契约 478）。
+      expect(el.querySelector('path'), `${id} 归一后字形丢失`).toBeTruthy();
+      unmount();
+    }
   });
 
   it('size / className 透传（默认 14）', () => {

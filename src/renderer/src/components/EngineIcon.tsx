@@ -13,7 +13,7 @@ import { Tip } from './Tip';
 import { TriangleAlert } from 'lucide-react';
 import { useId, useMemo } from 'react';
 
-import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, type EngineGlyphId } from '@shared/engineGlyphs';
+import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, engineGlyphInkTransform, type EngineGlyphId } from '@shared/engineGlyphs';
 import type { EngineId } from '@shared/types';
 import { ENGINE_LABELS, ENGINE_SHORT_LABELS, coerceEngineId, engineLabel } from '@shared/types';
 import { enginePseudoWsKey, useT } from '../i18n';
@@ -74,6 +74,14 @@ export function EngineIcon({
   const gradId = useId();
   // 退役 id 展示层归一：滚动升级时可能收到旧宿主发来的 `omp-rpc`，不归一会画不出字形。
   const id = coerceEngineId(engine);
+  // 墨迹光学归一（@shared/engineGlyphs 的墨迹表 + 比例）：各品牌官方视窗留白差异巨大
+  // （pi 800 视窗墨迹只占 58.7%，omp 62.5%，codex 占满 100%），同 size 直接画会
+  // 「大小不一、墨心不齐」。两端所有 EngineIcon 位置统一把墨迹最大边铺满视窗并居中 ——
+  // 图标真正有图案的部分才等大；只包一层 <g transform>，path 字节与官方 viewBox
+  // 一字不改（契约 478）。
+  const inkTransform = engineGlyphInkTransform(id);
+  const wrapInk = (node: JSX.Element): JSX.Element =>
+    inkTransform ? <g transform={inkTransform}>{node}</g> : node;
   if (id === 'antigravity') {
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className}>
@@ -85,7 +93,7 @@ export function EngineIcon({
             ))}
           </linearGradient>
         </defs>
-        <path d={AGY_ARCH_PATH} stroke={`url(#${gradId})`} strokeWidth="3" strokeLinecap="round" />
+        {wrapInk(<path d={AGY_ARCH_PATH} stroke={`url(#${gradId})`} strokeWidth="3" strokeLinecap="round" />)}
       </svg>
     );
   }
@@ -100,7 +108,7 @@ export function EngineIcon({
             ))}
           </linearGradient>
         </defs>
-        <path d={ENGINE_PATHS['omp']} />
+        {wrapInk(<path d={ENGINE_PATHS['omp']} />)}
       </svg>
     );
   }
@@ -108,9 +116,13 @@ export function EngineIcon({
   if (id === 'pi') {
     return (
       <svg width={size} height={size} viewBox={PI_MARK_VIEWBOX} aria-hidden="true" className={className}>
-        {PI_MARK_PATHS.map((p) => (
-          <path key={p.d} d={p.d} fill={p.fill} />
-        ))}
+        {wrapInk(
+          <g>
+            {PI_MARK_PATHS.map((p) => (
+              <path key={p.d} d={p.d} fill={p.fill} />
+            ))}
+          </g>,
+        )}
       </svg>
     );
   }
@@ -137,7 +149,7 @@ export function EngineIcon({
           </linearGradient>
         </defs>
       )}
-      <path d={ENGINE_PATHS[id]} transform={id === 'kimi' ? 'translate(0, 1.24)' : undefined} />
+      {wrapInk(<path d={ENGINE_PATHS[id]} />)}
     </svg>
   );
 }

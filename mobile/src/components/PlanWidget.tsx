@@ -5,7 +5,7 @@
  * 内容不变保持隐藏；待办真更新（增删改条目/状态翻转）或新回合起跑后自动重新出现。
  */
 import { useRef, useState } from 'react';
-import { ChevronRight, Circle, CircleCheck } from 'lucide-react';
+import { ChevronRight, Circle, CircleCheck, ListTodo } from 'lucide-react';
 import { SwipeRail } from './SwipeRail';
 import type { RemoteMessage } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
@@ -22,7 +22,6 @@ export interface PlanWidgetProps {
   messages: RemoteMessage[];
   running: boolean;
   separator?: boolean;
-  separatorBottom?: boolean;
   onDismiss?: () => void;
 }
 
@@ -31,7 +30,6 @@ export function PlanWidget({
   messages,
   running,
   separator = false,
-  separatorBottom = false,
   onDismiss,
 }: PlanWidgetProps): JSX.Element | null {
   const t = useT();
@@ -79,24 +77,20 @@ export function PlanWidget({
       dismissToastText={t('todoDismissToast')}
       dismissing={dismissing}
       separator={separator}
-      separatorBottom={separatorBottom}
+      style={{ background: 'transparent' }}
     >
-      <div className="flex items-center px-3 py-1 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
+      <div className="flex min-h-[34px] items-center px-3 py-1.5 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
         <button
           type="button"
           onClick={() => {
             haptics.impact('light');
             setOpen((v) => !v);
           }}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left active:opacity-70 transition"
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left active:bg-ink/[0.04] active:opacity-90 transition rounded-lg"
           aria-expanded={open}
         >
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-            <ChevronRight
-              size={12}
-              className={`shrink-0 transition-transform duration-200 ${open ? 'rotate-90' : ''}`}
-              style={{ color: 'var(--ink-faint)' }}
-            />
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
+            {running ? <BrandSpinner size={12} color="var(--accent)" /> : <ListTodo size={12} />}
           </span>
           <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
             {t('todoLabel')}
@@ -106,7 +100,10 @@ export function PlanWidget({
             {done}/{plan.entries.length}
           </span>
           <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
-            <ChevronRight size={12} className="shrink-0" />
+            <ChevronRight
+              size={12}
+              className={`shrink-0 transition-transform duration-200 ${open ? 'rotate-90' : ''}`}
+            />
           </span>
         </button>
       </div>
