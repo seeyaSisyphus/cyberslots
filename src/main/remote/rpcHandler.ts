@@ -851,6 +851,7 @@ export class RpcHandler {
 
   /** 应用服务入口：显式注入优先，缺省回落到同一工厂的兜底实例。 */
   private applications(): ApplicationServices {
+    if (this.deps.application) return this.deps.application;
     return (this.fallbackApplications ??= createApplicationServices({
       settings: this.deps.settings,
       sessions: this.deps.sessions,
