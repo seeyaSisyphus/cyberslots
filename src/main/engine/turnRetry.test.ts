@@ -101,6 +101,39 @@ describe('turnRetry 语言无关分类（⑤.1）', () => {
   });
 });
 
+/**
+ * 结构化错误码的语义必须取自协议枚举，而不是码名里的字面单词（契约 496）：
+ * codex `CodexErrorInfo.policyCapacityUnavailable` 的 `policy` 指「路由策略」，
+ * 该码随附 `retry_after`、属容量瞬时受限；而 `NEVER_RETRY_RE` 的 `policy` 子串
+ * 会把整码判成终态。白名单放在文本表之前，且只做整码全等。
+ */
+describe('turnRetry 结构化错误码语义（契约 496）', () => {
+  it('policyCapacityUnavailable 按容量瞬时受限重试，不被码名里的 policy 判成终态', () => {
+    // codex-rs app-server-protocol v2 shared.rs：CodexErrorInfo::PolicyCapacityUnavailable
+    // 注释原文「Capacity is unavailable on a route restricted by server policy」。
+    expect(
+      classifyTurnError('provider', 'Policy capacity unavailable on this route', {
+        code: 'policyCapacityUnavailable',
+      }),
+    ).toMatchObject({ retryable: true, reason: 'provider-transient' });
+  });
+
+  it('白名单只认整码 —— 其余含 policy 的终态码不受影响', () => {
+    for (const code of ['CyberPolicy', 'MisalignmentPolicyViolation', 'policyCapacityUnavailableExtra']) {
+      expect(classifyTurnError('provider', '', { code }).retryable, code).toBe(false);
+    }
+  });
+
+  it('显式 transient:false 与 quotaExhausted 仍压过码白名单', () => {
+    expect(
+      classifyTurnError('provider', '', { code: 'policyCapacityUnavailable', transient: false }).retryable,
+    ).toBe(false);
+    expect(
+      classifyTurnError('provider', '', { code: 'policyCapacityUnavailable', quotaExhausted: true }).retryable,
+    ).toBe(false);
+  });
+});
+
 describe('turnRetry 显式瞬时声明（⑤.2）', () => {
   it('看门狗中止文案必含「中断」→ 文本嗅探永远判不可重试（与代码注释意图相反）', () => {
     // 生产原文：各适配器 onTurnWatchdogFire 的 `L(\`X 回合无响应（N 分钟无活动），已发送中断信号\`, …)`

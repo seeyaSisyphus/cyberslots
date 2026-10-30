@@ -27,6 +27,21 @@ const NEVER_RETRY_RE =
 const RETRYABLE_RE =
   /429|rate[ _-]?limit|too many requests|\b5\d\d\b|529|overloaded|service[ _-]?unavailable|endpoint is unavailable|upstream request failed|upstream connect|internal (server )?error|server error|try (your request )?again|at capacity|resource[ _-]?exhausted|timeout|timed? out|econnreset|econnrefused|etimedout|socket hang up|fetch failed|failed to fetch|network[ _-]?(error|request)|connection (lost|reset|refused|closed|error)|getaddrinfo|eai_again|engine exited|process exited|rpc closed|disconnected|malformed[ _-]?function[ _-]?call|unexpected[ _-]?tool[ _-]?call|超时|上游|不可用|服务不可用|请求失败|网络错误|进程退出|已断开|连接断开/i;
 
+/** 协议语义明确为「瞬时容量/路由受限」的语言无关错误码（**整码全等**，大小写不敏感）。
+ *
+ *  **为什么需要独立白名单**：码名里的字面单词会与 `NEVER_RETRY_RE` 撞车 —— codex 的
+ *  `CodexErrorInfo.policyCapacityUnavailable` 含 `policy`，而该子串在终态表里代表
+ *  「内容安全/策略拒绝」。但该码的协议语义是**路由策略受限造成的容量瞬时不足**
+ *  （上游随附 `retry_after`，codex-rs `app-server-protocol/src/protocol/v2/shared.rs`），
+ *  按字面归类会把带退避窗口的自愈故障判成终态。判据取自协议枚举定义、不取自码名
+ *  字面，故先于两张文本表短路。只做**整码全等**：前缀/子串匹配会放走 `CyberPolicy` /
+ *  `MisalignmentPolicyViolation` 这类真终态码；`transient: false` 与 `quotaExhausted`
+ *  仍压过本表（产出点与用量面的显式终态声明更强）。 */
+const TRANSIENT_ERROR_CODES = new Set([
+  // 路由策略受限的容量瞬时不足（带 retry_after）—— 不是内容安全策略拒绝。
+  'policycapacityunavailable',
+]);
+
 export interface TurnErrorHints {
   /** 语言无关的英文原文或引擎错误码（`error` 事件的 `code`）。 */
   code?: string;
@@ -51,7 +66,8 @@ function retryableFor(source: 'client' | 'engine' | 'provider'): RetryDecision {
  * **判定次序**（越靠前越是真值）：
  *   1. `transient`（产出点显式声明）—— 见下；
  *   2. `quotaExhausted`；
- *   3. 文本表：先看 `code`（语言无关），没命中再用 `message` 兜一次。
+ *   3. 结构化瞬时码白名单（整码全等，见 `TRANSIENT_ERROR_CODES`）—— 先于文本表；
+ *   4. 文本表：先看 `code`（语言无关），没命中再用 `message` 兜一次。
  *
  * **为什么显式声明必须压过文本表**：`message` 是**本地化之后**的文案
  * （`L(zh,en)` 只返回界面语言那一种），而两张表都是**纯文本正则**。两个后果：
@@ -63,6 +79,11 @@ function retryableFor(source: 'client' | 'engine' | 'provider'): RetryDecision {
  *     与多份代码注释明写的意图（「看门狗中止 ≠ 用户主动停止，可自动重试」）相反。
  * 故：产出点握有原文/错误码时放 `code`，明确是瞬时故障时置 `transient: true`；
  * 文本嗅探只在两者都缺席时兜底。
+ *
+ * **为什么码白名单要单独一层**：两张表都是字面匹配 —— `policy` 在码名里可能只是
+ * 路由/策略域的名词（`policyCapacityUnavailable` = 路由容量受限、带 retry_after），
+ * 在文案里却是终态语义。整码全等让「协议枚举的语义」压过「码名里恰好出现的单词」，
+ * 又不会放宽 `CyberPolicy` / `MisalignmentPolicyViolation` 一类真终态码。
  */
 export function classifyTurnError(
   source: 'client' | 'engine' | 'provider',
@@ -74,6 +95,8 @@ export function classifyTurnError(
   if (h.transient === true) return retryableFor(source);
   if (h.transient === false) return NOT_RETRYABLE;
   if (h.quotaExhausted) return NOT_RETRYABLE;
+  // 结构化码的语义取自协议枚举，不取自码名字面：先于两张文本表短路（契约 496）。
+  if (h.code && TRANSIENT_ERROR_CODES.has(h.code.trim().toLowerCase())) return retryableFor(source);
   const text = String(message ?? '').toLowerCase();
   const probe = h.code ? h.code.toLowerCase() : text;
   if (NEVER_RETRY_RE.test(probe)) return NOT_RETRYABLE;
