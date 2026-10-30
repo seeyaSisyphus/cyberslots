@@ -166,7 +166,7 @@ const GATES = {
   },
   // 跨平台定向测试（Windows/Linux 同 SHA）：清单唯一真源在 scripts/test-platform.mjs，
   // 本门禁只负责编排（契约 344）。CI 的 platform job 在两个 OS 上调用同一聚合；
-  // 全量套件仍只在 Windows 跑，故本门禁不是「Linux 全量」的替代品。
+  // CI 的全量 lane 只在 windows-latest 跑，故本门禁不是「Linux 全量」的替代品。
   platform: {
     label: '跨平台定向测试（Windows/Linux 平台叶子与消费者回归）',
     cmd: process.execPath,
@@ -732,18 +732,40 @@ async function cmdSelftest() {
         `[selftest] CI lane 聚合与预期不符：CI 调用 [${uniq.join(', ')}]，预期 [${expected.join(', ')}]`,
       );
     }
+    // CI 的 platform 矩阵必须同时包含两个 runner：少一个 OS，platform 门禁就退化成
+    // 单 OS 自证（跨平台结论不再成立），而 job 名 / 调用命令看起来仍然正确。
+    const matrixRunnersOf = (yml) =>
+      (/matrix:\s*[\s\S]*?os:\s*\[([^\]]*)\]/u.exec(yml)?.[1] ?? '')
+        .split(',')
+        .map((os) => os.trim())
+        .filter(Boolean);
+    const matrixOs = matrixRunnersOf(ciYml);
+    for (const runner of ['windows-latest', 'ubuntu-latest']) {
+      if (!matrixOs.includes(runner)) {
+        problems.push(`[selftest] CI platform 矩阵缺 ${runner}（实际：${matrixOs.join(', ') || '未声明 os 列表'}）`);
+      }
+    }
+    // 反例自检：合成一份只有单个 runner 的片段，判据必须判出缺项（否则「必在」是装饰性的）。
+    const singleRunner = matrixRunnersOf('jobs:\n  platform:\n    strategy:\n      matrix:\n        os: [windows-latest]\n');
+    const detectedMissing = ['windows-latest', 'ubuntu-latest'].filter((runner) => !singleRunner.includes(runner));
+    if (detectedMissing.join() !== 'ubuntu-latest') {
+      problems.push(`[selftest] 反例未被检出：单 runner 矩阵应判出缺 ubuntu-latest，实际 ${detectedMissing.join() || '未判出缺项'}`);
+    }
     // CI 各 lane 的并集必须覆盖 ci-all 的每一条门禁。
-    const union = new Set(uniq.flatMap((a) => planGates([a])));
+    const coverageGap = (laneAggregates, allGates) => {
+      const covered = new Set(laneAggregates.flatMap((a) => planGates([a])));
+      return allGates.filter((g) => !covered.has(g));
+    };
     const all = planGates(['ci-all']);
-    const missing = all.filter((g) => !union.has(g));
+    const missing = coverageGap(uniq, all);
     if (missing.length) {
       problems.push(`[selftest] ci-all 含 CI 未覆盖的门禁：${missing.join(', ')}`);
     }
-    // 反例自检（可失败性）：摘掉 platform lane 后，上面的覆盖判据必须报出 platform
-    // 门禁 —— 证明「两 OS lane 真的被算进并集」不是装饰性判断。
-    const prunedUnion = new Set(uniq.filter((a) => a !== 'platform').flatMap((a) => planGates([a])));
-    if (!all.some((g) => !prunedUnion.has(g)) && GATES.platform) {
-      problems.push('[selftest] 反例未被检出：摘掉 platform lane 后 ci-all 仍被判定为全覆盖');
+    // 反例自检（可失败性）：用**合成门禁名**证明覆盖判据真的会报「未覆盖」。
+    // 不能靠「从真实 CI 调用里摘掉 platform」构造反例：一旦 platform 门禁并进 ci-static，
+    // 摘掉 lane 后并集仍然全覆盖，反例永远报红（假红）。合成名不依赖真实裁剪。
+    if (coverageGap(uniq, ['__selftest_uncovered_gate__']).join() !== '__selftest_uncovered_gate__') {
+      problems.push('[selftest] 反例未被检出：覆盖判据对未覆盖的合成门禁仍报全覆盖');
     }
   } catch (err) {
     problems.push(`[selftest] 无法核对 CI 口径：${err.message}`);

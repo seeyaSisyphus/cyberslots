@@ -18,6 +18,8 @@ import { spawnSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { isDirectExecution } from './module-main.mjs';
+
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 export const ENSURE_ELECTRON_ENTRY = 'scripts/ensure-electron.mjs';
@@ -41,6 +43,14 @@ export function outcomeOf(result) {
 /**
  * ensure-electron → electron-vite dev，返回最终结局 `{ code, signal, error, stage }`。
  * 不在此处 process.exit / 发信号，退出码与信号的还原交给 applyOutcome（也便于测试注入）。
+ * @param {{
+ *   root?: string,
+ *   argv?: string[],
+ *   env?: Record<string, string | undefined>,
+ *   spawn?: (command: string, args: string[], options: object) => { status?: number | null, signal?: string | null, error?: Error },
+ *   log?: (...data: any[]) => void,
+ *   error?: (...data: any[]) => void,
+ * }} [options] `spawn` 是注入点（默认 spawnSync），测试用它替换真实子进程。
  */
 export function runDev({
   root = ROOT,
@@ -87,7 +97,8 @@ export function applyOutcome(outcome) {
   process.exit(outcome.code ?? 1);
 }
 
-const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (invokedDirectly) {
+// 入口判定走 module-main：symlink / junction 启动时 argv[1] 是链接路径而 import.meta.url 是
+// 真实路径，用字符串相等会让入口静默 no-op（exit 0 但什么也没跑）。被 import 时一律不动。
+if (isDirectExecution(import.meta.url)) {
   applyOutcome(runDev());
 }

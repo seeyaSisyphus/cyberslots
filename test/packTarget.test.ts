@@ -28,6 +28,11 @@ import {
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
+/** 宿主平台是否在打包承诺面内（Windows / Linux）。不在就显式跳过产物核对，不假装支持。 */
+const HOST_PACK_PLATFORM = (PACK_TARGET_PLATFORMS as readonly string[]).includes(process.platform)
+  ? process.platform
+  : null;
+
 /** 顶层标量（只认行首无缩进的 `key: value`，注释行不算）——与 lock-guard 读 output 同口径。 */
 function topLevelScalar(yml: string, key: string): string | null {
   const hit = new RegExp(`^${key}:[ \t]*["']?([^"'\\s#]+)`, 'mu').exec(yml);
@@ -62,6 +67,41 @@ describe('pack-target：打包目标单一真源', () => {
     expect(() => packTargetFor('plan9')).toThrow(/未知打包平台：plan9/u);
   });
 
+  it('★ 平台旗标冲突 → 前置抛错（一次只能打一个平台）', () => {
+    expect(() => resolvePackTarget(['--linux', '--win'])).toThrow(/平台旗标冲突/u);
+    expect(() => resolvePackTarget(['--win', '--linux'])).toThrow(/平台旗标冲突/u);
+    expect(() => resolvePackTarget(['--linux', '--win', '--dir'])).toThrow(/--linux \+ --win/u);
+  });
+
+  it('★ 未登记目标不得回落 Windows：--mac / --macos / --darwin 点名抛错', () => {
+    for (const flag of ['--mac', '--macos', '--darwin', '-m']) {
+      expect(() => resolvePackTarget([flag]), flag).toThrow(/未登记的打包目标/u);
+      expect(() => resolvePackTarget([flag]), flag).toThrow(flag);
+      // 即使带了合法控制参数也不得被当成 Windows 打包（扩展点未接入 = fail closed）
+      expect(() => resolvePackTarget([flag, '--dir']), flag).toThrow(/未登记的打包目标/u);
+    }
+    expect(() => resolvePackTarget(['--mac', '--linux'])).toThrow(/平台旗标冲突/u);
+    // 短旗标与 long form 同源：`-l` 必须真的切 Linux（不得当成普通参数忽略）
+    expect(resolvePackTarget(['-l', '--dir'])).toBe(PACK_TARGETS.linux);
+    expect(resolvePackTarget(['-w', '--dir'])).toBe(PACK_TARGETS.win32);
+  });
+
+  it('★ --linux 与 Windows 专属目标旗标混用 → 前置抛错（Linux 配置只有 AppImage/tar.gz）', () => {
+    for (const flag of ['--installer', '--portable', '--target=nsis', '--target=zip']) {
+      expect(() => resolvePackTarget(['--linux', flag, '--dir']), flag).toThrow(/冲突/u);
+      expect(() => resolvePackTarget(['--linux', flag, '--dir']), flag).toThrow(/AppImage/u);
+      expect(() => resolvePackTarget(['--linux', flag, '--dir']), flag).toThrow(flag);
+    }
+  });
+
+  it('普通控制参数不受影响（--dir / --full-test / --publish never / 已登记目标组合）', () => {
+    expect(resolvePackTarget(['--dir', '--full-test'])).toBe(PACK_TARGETS.win32);
+    expect(resolvePackTarget(['--win', '--target=nsis', '--publish', 'never'])).toBe(PACK_TARGETS.win32);
+    expect(resolvePackTarget(['--win', '--target=zip'])).toBe(PACK_TARGETS.win32);
+    expect(resolvePackTarget(['--linux', '--dir', '--publish', 'never'])).toBe(PACK_TARGETS.linux);
+    expect(resolvePackTarget(['--linux', '--skip-lock-gate'])).toBe(PACK_TARGETS.linux);
+  });
+
   it('★ 每个平台的配置文件必须真实存在（文件名写错 = 闸口探错目录的同类错误）', () => {
     for (const platform of PACK_TARGET_PLATFORMS) {
       const target = packTargetFor(platform);
@@ -86,17 +126,20 @@ describe('pack-target：打包目标单一真源', () => {
     }
   });
 
-  it('★ 原生依赖实体路径与已验证的良好产物一致（本机有产物时逐条核对；CI 无产物则跳过）', () => {
-    // 打包承诺只覆盖 Windows / Linux；其他宿主没有登记产物口径，不在这里猜（严格 fail closed）。
-    if (process.platform !== 'win32' && process.platform !== 'linux') return;
-    const target = packTargetFor(process.platform);
-    const outDir = join(ROOT, 'dist', target.appOutDirName);
-    if (!existsSync(join(outDir, 'resources', 'app.asar'))) return; // 无产物：本机没打过这个平台的包
-    expect(existsSync(join(outDir, target.executableName)), `产物缺主程序 ${target.executableName}`).toBe(true);
-    for (const entry of target.nativeUnpackedEntries) {
-      expect(existsSync(join(outDir, entry)), `产物缺 asarUnpack 实体 ${entry}`).toBe(true);
-    }
-  });
+  it.skipIf(HOST_PACK_PLATFORM === null)(
+    '★ 原生依赖实体路径与已验证的良好产物一致（宿主不在 PACK_TARGET_PLATFORMS 时显式跳过）',
+    () => {
+      // 打包承诺只覆盖 Windows / Linux；darwin 等宿主没有登记的产物口径 —— 显式 skip，
+      // 而不是拿某个平台的目录名硬探（那会红成假缺陷），也不假装 macOS 已支持。
+      const target = packTargetFor(HOST_PACK_PLATFORM);
+      const outDir = join(ROOT, 'dist', target.appOutDirName);
+      if (!existsSync(join(outDir, 'resources', 'app.asar'))) return; // 无产物：本机没打过这个平台的包
+      expect(existsSync(join(outDir, target.executableName)), `产物缺主程序 ${target.executableName}`).toBe(true);
+      for (const entry of target.nativeUnpackedEntries) {
+        expect(existsSync(join(outDir, entry)), `产物缺 asarUnpack 实体 ${entry}`).toBe(true);
+      }
+    },
+  );
 });
 
 describe('pack-target：入口接线（不得回到裸 electron-builder）', () => {

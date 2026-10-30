@@ -2,10 +2,10 @@
 /**
  * test-platform.mjs — Windows/Linux 跨平台定向测试的**唯一清单**。
  *
- * 为什么单独一条入口：全量套件仍只在 Windows 跑（依赖树里是 win32 预编译原生包，
- * 且全量里有一批真 git / 墙钟用例），但本批把路径身份、进程树、开发启动器与桌面
- * 自启动拆成了平台叶子 + 消费者，这些语义必须**在两个 OS 上**验。清单只在这里写
- * 一次：新增平台叶子时改这里，CI 的 platform job 与本地 `npm run test:platform`
+ * 为什么单独一条入口：CI 的全量 lane 只在 windows-latest 跑（依赖树里是 win32 预编译原生包，
+ * 且全量里有一批真 git / 墙钟用例；本地全量按受控入口 `npm run test:full` 执行），但本批把
+ * 路径身份、进程树、开发启动器与桌面自启动拆成了平台叶子 + 消费者，这些语义必须**在两个 OS 上**验。
+ * 清单只在这里写一次：新增平台叶子时改这里，CI 的 platform job 与本地 `npm run test:platform`
  * 读的是同一份，不存在「CI 跑 A、本地跑 B」。
  *
  * 纪律：
@@ -20,6 +20,8 @@ import { createRequire } from 'node:module';
 import path, { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { isDirectExecution } from './module-main.mjs';
+
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 /**
@@ -29,9 +31,10 @@ const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
  * 都必须真实存在 —— test/platformArchitecture.contract.test.ts 会逐条核对。
  */
 export const PLATFORM_TEST_FILES = [
-  // 开发 / 打包入口（Windows 与 Linux 共用同一条 node 链路）
+  // 开发 / 打包入口（Windows 与 Linux 共用同一条 node 链路；lock-guard 决定探哪个产物目录）
   'test/devLauncher.test.ts',
   'test/packTarget.test.ts',
+  'test/lockGuard.test.ts',
   // 路径词法 / 物理身份
   'src/main/util/pathFlavor.test.ts',
   'src/main/util/pathIdentity.test.ts',
@@ -43,6 +46,11 @@ export const PLATFORM_TEST_FILES = [
   'src/main/engine/changeTracker.pathIdentity.test.ts',
   'src/main/worktree/WorktreeService.test.ts',
   'src/main/worktree/WorktreeOwnership.test.ts',
+  // 多根文件解析 / 上传准入 / 会话自管产物（HEAD 收口的路径身份消费者）
+  'src/main/fs/fsService.resolve.test.ts',
+  'src/main/browser/uploadPath.test.ts',
+  'src/main/engine/SessionManager.artifacts.test.ts',
+  'src/main/engine/SessionManager.changesDigest.test.ts',
   // 技能 / 斜杠命令的目录解析
   'src/main/extension/skillProjector.test.ts',
   'src/main/extension/skillService.proposal.test.ts',
@@ -112,6 +120,8 @@ function run() {
 }
 
 // 仅在作为脚本入口时执行；被契约测试 import 取清单时不跑测试。
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// 判定走 module-main：symlink / junction 启动时 argv[1] 是链接路径而 import.meta.url 是
+// 真实路径，字符串相等会让 runner 静默 no-op（exit 0、一个用例都没跑）。
+if (isDirectExecution(import.meta.url)) {
   run();
 }

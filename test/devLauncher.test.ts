@@ -1,11 +1,13 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
 import { ELECTRON_VITE_ENTRY, ENSURE_ELECTRON_ENTRY, parseDevArgs, runDev } from '../scripts/dev.mjs';
+import { isDirectExecution } from '../scripts/module-main.mjs';
 
 /**
  * dev 启动器契约：`npm run dev` / `dev:frozen` 必须在 Windows 与 Linux 上走同一条真实链路。
@@ -168,5 +170,105 @@ describe('dev 启动器：package.json 接线', () => {
     expect(pkg.scripts.dev).toContain('--watch');
     expect(pkg.scripts['dev:frozen']).toContain('--frozen');
     expect(pkg.scripts['dev:frozen']).not.toContain('--watch');
+  });
+});
+
+/**
+ * 入口判定（2026-10-30 修复）：`resolve(argv[1]) === fileURLToPath(import.meta.url)` 在
+ * symlink / junction 启动时恒为 false（Node 按 realpath 载入入口、argv[1] 保留链接路径），
+ * 于是 `node <链接>/dev.mjs` 与 `npm run test:platform` 经链接调用都会 **exit 0 但零动作**。
+ * 这组用例用**真实 symlink 目录 + 真实子进程**验证，不只测函数名。
+ */
+describe('入口判定：symlink / junction 下不得静默 no-op（module-main）', () => {
+  const MODULE_MAIN = join(ROOT, 'scripts', 'module-main.mjs');
+
+  /** 造真实目录 + 一个「入口探针」：仅当判定为直接执行时写标记文件。 */
+  function makeProbeRoot(entrySource: string) {
+    const base = mkdtempSync(join(tmpdir(), 'cs-module-main-'));
+    const realDir = join(base, 'real');
+    mkdirSync(realDir);
+    writeFileSync(join(realDir, 'entry.mjs'), entrySource);
+    return { base, realDir, entry: join(realDir, 'entry.mjs') };
+  }
+
+  /** 目录链接：POSIX 用 'dir'，Windows 用 'junction'（不需要管理员权限）。失败返回 false。 */
+  function linkDir(target: string, linkPath: string): boolean {
+    try {
+      symlinkSync(target, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function linkFile(target: string, linkPath: string): boolean {
+    try {
+      symlinkSync(target, linkPath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  it('★ 经 symlink 目录直接执行 → 入口真的跑（argv[1] 是链接路径、import.meta.url 是真实路径）', (ctx) => {
+    const probe = makeProbeRoot(
+      [
+        "import { writeFileSync } from 'node:fs';",
+        `import { isDirectExecution } from ${JSON.stringify(pathToFileURL(MODULE_MAIN).href)};`,
+        "if (isDirectExecution(import.meta.url)) writeFileSync(new URL('./ran.marker', import.meta.url), 'ran');",
+      ].join('\n'),
+    );
+    const linkPath = join(probe.base, 'linked');
+    try {
+      if (!linkDir(probe.realDir, linkPath)) {
+        ctx.skip(); // Windows 无 symlink/junction 权限：显式跳过，不假装通过
+        return;
+      }
+      const result = spawnSync(process.execPath, [join(linkPath, 'entry.mjs')], { encoding: 'utf8', timeout: 30_000 });
+      expect(result.status, result.stderr).toBe(0);
+      expect(existsSync(join(probe.realDir, 'ran.marker')), '经 symlink 启动的入口没有执行（静默 no-op）').toBe(true);
+    } finally {
+      rmSync(probe.base, { recursive: true, force: true });
+    }
+  });
+
+  it('★ 被 import（含经 symlink 路径）时绝不执行入口逻辑', (ctx) => {
+    const probe = makeProbeRoot(
+      [
+        "import { writeFileSync } from 'node:fs';",
+        `import { isDirectExecution } from ${JSON.stringify(pathToFileURL(MODULE_MAIN).href)};`,
+        "if (isDirectExecution(import.meta.url)) writeFileSync(new URL('./ran.marker', import.meta.url), 'ran');",
+      ].join('\n'),
+    );
+    const linkPath = join(probe.base, 'entry-link.mjs');
+    try {
+      if (!linkFile(probe.entry, linkPath)) {
+        ctx.skip();
+        return;
+      }
+      const snippet = `await import(${JSON.stringify(pathToFileURL(linkPath).href)});`;
+      const result = spawnSync(process.execPath, ['--input-type=module', '-e', snippet], { encoding: 'utf8', timeout: 30_000 });
+      expect(result.status, result.stderr).toBe(0);
+      expect(existsSync(join(probe.realDir, 'ran.marker')), 'import 触发了入口执行').toBe(false);
+    } finally {
+      rmSync(probe.base, { recursive: true, force: true });
+    }
+  });
+
+  it('isDirectExecution 对空 argv1 / 其他脚本返回 false', () => {
+    const url = pathToFileURL(join(ROOT, 'scripts', 'dev.mjs')).href;
+    expect(isDirectExecution(url, undefined)).toBe(false);
+    expect(isDirectExecution(url, '')).toBe(false);
+    expect(isDirectExecution(url, join(ROOT, 'scripts', 'test-platform.mjs'))).toBe(false);
+    expect(isDirectExecution(url, join(ROOT, 'scripts', 'dev.mjs'))).toBe(true);
+  });
+
+  it('★ 两个入口都复用 module-main，不得回到 process.argv[1] 字符串比较', () => {
+    for (const rel of ['scripts/dev.mjs', 'scripts/test-platform.mjs']) {
+      const src = readFileSync(join(ROOT, rel), 'utf8');
+      expect(src, `${rel} 必须 import module-main`).toContain("from './module-main.mjs'");
+      expect(src, `${rel} 必须用 isDirectExecution(import.meta.url) 判定入口`).toContain('isDirectExecution(import.meta.url)');
+      expect(src, `${rel} 仍有旧的 argv[1] 字符串相等比较`).not.toMatch(/process\.argv\[1\][^\n]*===\s*fileURLToPath/u);
+    }
   });
 });

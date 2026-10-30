@@ -83,10 +83,56 @@ export function appOutDirNameFor(platform) {
   return packTargetFor(platform).appOutDirName;
 }
 
+/** 平台旗标 → 平台 id（builder 的 long / short form：`--mac` / `-m`、`--win` / `-w`、`--linux` / `-l`）。 */
+const PLATFORM_FLAGS = Object.freeze({
+  '--win': 'win32',
+  '--windows': 'win32',
+  '-w': 'win32',
+  '--linux': 'linux',
+  '-l': 'linux',
+  '--mac': 'mac',
+  '--macos': 'mac',
+  '-m': 'mac',
+  '--darwin': 'darwin',
+});
+
 /**
- * argv → 打包目标。`--linux` 选中 Linux 产物（配置 / appOutDir / builder 参数一并切换）。
+ * Windows 专属产物目标旗标。Linux 配置（electron-builder-linux.yml）声明的是
+ * AppImage / tar.gz，`--linux --installer` 这类组合没有语义：builder 会按 Windows
+ * 目标名去 Linux 配置里找，结果要么报错要么产出与配置不符的包。故前置抛错，不猜意图。
+ */
+const WINDOWS_TARGET_FLAGS = Object.freeze(['--installer', '--portable', '--target=nsis', '--target=zip']);
+
+/**
+ * argv → 打包目标。`--linux` 选中 Linux 产物（配置 / appOutDir / builder 参数一并切换），
  * 不带平台参数 = 现状（Windows），故既有 `pack:dir` / `dist` 行为逐字不变。
+ *
+ * fail closed（契约 340）：平台/目标参数只接受**已登记**的组合 ——
+ *   · 多个平台旗标同时出现（`--linux --win`）→ 抛错，一次只能打一个平台；
+ *   · `--mac` / `--darwin` 等未登记平台 → 抛错并点名（扩展点存在，但不得静默按 Windows 打）；
+ *   · `--linux` 与 Windows 专属目标旗标混用 → 抛错（见 WINDOWS_TARGET_FLAGS）。
+ * 静默回落的后果不是「打错包」这么轻：占用闸口与完整性校验都会按错误平台探目录，
+ * 产物在**错误的目录**里被判「不存在 → 通过」，正是本模块要消灭的那类假绿。
+ * 普通控制参数（`--dir` / `--full-test` / `--publish` 等）不受影响。
  */
 export function resolvePackTarget(argv = []) {
-  return argv.includes('--linux') ? PACK_TARGETS.linux : DEFAULT_PACK_TARGET;
+  const platformFlags = argv.filter((arg) => Object.hasOwn(PLATFORM_FLAGS, arg));
+  const platforms = [...new Set(platformFlags.map((flag) => PLATFORM_FLAGS[flag]))];
+  if (platforms.length > 1) {
+    throw new Error(`打包平台旗标冲突：${platformFlags.join(' + ')}（一次只能打一个平台）`);
+  }
+  const platform = platforms[0];
+  if (platform !== undefined && !Object.hasOwn(PACK_TARGETS, platform)) {
+    throw new Error(
+      `未登记的打包目标：${platformFlags[0]}（已登记：${PACK_TARGET_PLATFORMS.join(' / ')}；` +
+        'macOS 仅保留扩展点，接入前不得按 Windows 或 Linux 打包）',
+    );
+  }
+  const windowsTargets = argv.filter((arg) => WINDOWS_TARGET_FLAGS.includes(arg));
+  if (platform === 'linux' && windowsTargets.length > 0) {
+    throw new Error(
+      `--linux 与 ${windowsTargets.join(' / ')} 冲突：Linux 产物由 ${PACK_TARGETS.linux.configFile} 的 AppImage / tar.gz 目标决定`,
+    );
+  }
+  return platform === undefined ? DEFAULT_PACK_TARGET : PACK_TARGETS[platform];
 }

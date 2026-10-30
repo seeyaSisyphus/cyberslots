@@ -5,7 +5,7 @@
  * 清单里的真实测试承担（在 Windows 与 Linux 两个 runner 上各跑一遍）。这里只钉住
  * 那些「测试全绿但接线已经退回去」的结构事实：
  *
- *   ① 平台清单纯一：无重复、全存在、覆盖本批全部平台叶子与消费者；
+ *   ① 平台清单纯一：无重复、全存在、按家族覆盖本批平台叶子与消费者（数量下界棘轮）；
  *   ② package.json / run-gates.mjs / ci.yml 三处接线同源（清单只有一份）；
  *   ③ 平台中立纯逻辑叶子不 import electron（否则 Linux 跑不起来）；
  *   ④ windowState / ipc / index 只调用 autostart 门面，不重新长出平台分支；
@@ -124,46 +124,48 @@ function definersOf(name: string): string[] {
 
 // ------------------------------------------------------------------ 清单
 
-/** 本批必须覆盖的平台叶子与消费者（清单可以增，不能悄悄减）。 */
-const REQUIRED_PLATFORM_FILES = [
-  'test/devLauncher.test.ts',
-  'test/packTarget.test.ts',
-  'src/main/util/pathFlavor.test.ts',
-  'src/main/util/pathIdentity.test.ts',
-  'src/main/workspace/workspacePaths.test.ts',
-  'src/main/remote/remoteFs.test.ts',
-  'src/main/engine/changeTracker.test.ts',
-  'src/main/engine/changeTracker.emptyScope.test.ts',
-  'src/main/engine/changeTracker.pathIdentity.test.ts',
-  'src/main/worktree/WorktreeService.test.ts',
-  'src/main/worktree/WorktreeOwnership.test.ts',
-  'src/main/extension/skillProjector.test.ts',
-  'src/main/extension/skillService.proposal.test.ts',
-  'src/main/slash/slashService.workspaceFacts.test.ts',
-  'src/main/slash/slashService.route.test.ts',
-  'src/main/slash/slashService.multiRoot.test.ts',
-  'src/main/engine/codec/dshCodec.test.ts',
-  'src/main/engine/claude/ClaudeAdapter.pathIdentity.test.ts',
-  'src/main/engine/npmGlobal.test.ts',
-  'src/main/platform/npmExecutable.test.ts',
-  'src/main/engine/engineCliUpdate.test.ts',
-  'src/main/engine/omp/subagentTranscript.test.ts',
-  'src/main/fs/fileWatcher.test.ts',
-  'src/main/cron/CronService.pathIdentity.test.ts',
-  'src/main/config/dataDir.pathIdentity.test.ts',
-  'src/main/config/pathRebase.test.ts',
-  'src/main/trust/trustService.pathIdentity.test.ts',
-  'src/main/platform/processTree.test.ts',
-  'src/main/platform/shellProfile.test.ts',
-  'src/main/engine/systemNode.test.ts',
-  'src/main/engine/killTree.test.ts',
-  'src/main/terminal/TerminalService.test.ts',
-  'src/main/platform/autostart.test.ts',
-  'src/main/platform/linuxAutostart.test.ts',
-  'src/main/platform/xdgDesktopEntry.test.ts',
-  'src/main/platform/autostart.ipc.test.ts',
-  'test/platformArchitecture.contract.test.ts',
+/**
+ * 家族必要项：每组至少 `min` 项出现在 runner 清单里（路径特征判定，不列具体文件名）。
+ *
+ * 为什么不再逐字维护第二份全量清单（2026-10-30 审核）：本文件曾把 runner 的 39 个文件完整
+ * 复制一遍 —— 新增测试只改 runner 仍绿、两边一起删也绿，唯一能红的场景是「只改了 runner」，
+ * 等于同一份清单维护两遍还检测不到漂移。改成「家族覆盖 + 数量下界」后：整组被摘掉或清单
+ * 缩水都会红，新增同族测试不必改这里。
+ */
+const REQUIRED_FAMILIES: Array<{ label: string; pattern: RegExp; min: number }> = [
+  { label: '开发 / 打包 / 占用入口', pattern: /^test\/(?:devLauncher|packTarget|lockGuard)\.test\.ts$/u, min: 3 },
+  { label: '路径词法 / 物理身份', pattern: /^src\/main\/util\/path(?:Flavor|Identity)\.test\.ts$/u, min: 2 },
+  {
+    label: '路径身份消费者（工作区 / 远程 / 变更 / 工作树 / 文件解析 / 上传 / 会话产物）',
+    pattern:
+      /^src\/main\/(?:workspace\/workspacePaths|remote\/remoteFs|engine\/changeTracker(?:\.[\w-]+)?|worktree\/[\w.-]+|fs\/fsService\.resolve|browser\/uploadPath|engine\/SessionManager\.(?:artifacts|changesDigest))\.test\.ts$/u,
+    min: 11,
+  },
+  { label: '技能 / 斜杠目录解析', pattern: /^src\/main\/(?:extension|slash)\/[\w.-]+\.test\.ts$/u, min: 5 },
+  {
+    label: '引擎平台面（codec / Claude / npm / PATH / CLI 升级）',
+    pattern:
+      /^src\/main\/(?:engine\/codec\/dshCodec|engine\/claude\/ClaudeAdapter\.pathIdentity|engine\/npmGlobal|engine\/pi\/resolvePi\.spawn|engine\/engineCliUpdate|platform\/npmExecutable|platform\/processEnv)\.test\.ts$/u,
+    min: 7,
+  },
+  { label: 'omp 子代理转录', pattern: /^src\/main\/engine\/omp\/subagentTranscript\.test\.ts$/u, min: 1 },
+  { label: '文件监听', pattern: /^src\/main\/fs\/fileWatcher\.test\.ts$/u, min: 1 },
+  {
+    label: '定时任务 / 数据目录 / 路径重写 / 信任',
+    pattern: /^src\/main\/(?:cron\/[\w.-]+|config\/dataDir\.pathIdentity|config\/pathRebase|trust\/[\w.-]+)\.test\.ts$/u,
+    min: 4,
+  },
+  {
+    label: '进程树 / shell / 系统 Node / 杀树 / 终端',
+    pattern: /^src\/main\/(?:platform\/(?:processTree|shellProfile)|engine\/(?:systemNode|killTree)|terminal\/TerminalService)\.test\.ts$/u,
+    min: 5,
+  },
+  { label: '开机自启（门面 / XDG / Windows 后端 / IPC）', pattern: /^src\/main\/platform\/(?:autostart|linuxAutostart|xdgDesktopEntry|autostart\.ipc)\.test\.ts$/u, min: 4 },
+  { label: '清单与接线自身的结构契约', pattern: /^test\/platformArchitecture\.contract\.test\.ts$/u, min: 1 },
 ];
+
+/** 清单规模下界（棘轮）：当前实际条数，只能加不能减 —— 删任何一条都会低于它。 */
+const MIN_PLATFORM_FILES = 44;
 
 /** 从 runner 的真实导出取清单（避免合同测试自己再抄一份执行逻辑）。 */
 function loadPlatformFiles(): string[] {
@@ -201,17 +203,21 @@ function jobBlock(yml: string, job: string): string {
 // ------------------------------------------------------------------ 断言
 
 describe('平台定向清单：唯一且可执行', () => {
-  it('PLATFORM_TEST_FILES 无重复、全部真实存在、覆盖本批平台叶子与消费者', () => {
+  it('PLATFORM_TEST_FILES 无重复、全部真实存在、按家族覆盖本批平台叶子与消费者', () => {
     const files = loadPlatformFiles();
     expect(Array.isArray(files)).toBe(true);
-    expect(files.length).toBeGreaterThanOrEqual(REQUIRED_PLATFORM_FILES.length);
+    expect(files.length, '清单比当前下界还短：有家族被整组摘掉').toBeGreaterThanOrEqual(MIN_PLATFORM_FILES);
     expect(new Set(files).size, '清单存在重复项').toBe(files.length);
     for (const file of files) {
       expect(file, `清单只应列测试文件：${file}`).toMatch(/\.test\.tsx?$/);
       expect(existsSync(join(ROOT, file)), `清单文件不存在：${file}`).toBe(true);
     }
-    for (const required of REQUIRED_PLATFORM_FILES) {
-      expect(files, `清单漏掉本批平台回归：${required}`).toContain(required);
+    for (const family of REQUIRED_FAMILIES) {
+      const hit = files.filter((file) => family.pattern.test(file));
+      expect(
+        hit.length,
+        `清单漏掉「${family.label}」家族：至少 ${family.min} 项，实际 ${hit.length} 项（${hit.join(', ') || '无'}）`,
+      ).toBeGreaterThanOrEqual(family.min);
     }
   });
 
@@ -285,9 +291,16 @@ describe('三处接线同源：package / 调度器 / CI', () => {
     expect(aggregate).toContain('needs: [static, test, coverage, platform]');
   });
 
-  it('test/tsconfig.json 纳入本契约（否则结构断言从不被类型检查）', () => {
+  it('test/tsconfig.json 纳入本契约与平台入口测试（否则结构断言从不被类型检查）', () => {
     const tsconfig = readSource('test/tsconfig.json');
-    expect(tsconfig).toContain('"platformArchitecture.contract.test.ts"');
+    for (const file of [
+      'platformArchitecture.contract.test.ts',
+      'devLauncher.test.ts',
+      'packTarget.test.ts',
+      'lockGuard.test.ts',
+    ]) {
+      expect(tsconfig, `test/tsconfig.json 未纳入 ${file}`).toContain(`"${file}"`);
+    }
   });
 });
 
