@@ -36,9 +36,9 @@
       "bytes": 78066
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2255,
-      "statements": 5116,
-      "bytes": 685937
+      "branches": 2266,
+      "statements": 5161,
+      "bytes": 695094
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 842,
@@ -2835,6 +2835,22 @@
         "bytes": 272627
       },
       "reason": "2026-10-28 补登记 5359089b：kimi 统一子代理模型接入共享列表派生 —— SettingsView 的 SUBAGENT_CARD 类型增加 ctx.snap（引擎配置快照，按 config.toml 的 provider 分组），该提交漏跑 arch 基线更新；branches/statements 不变，仅 bytes 272414→272627。此页仍是 27 万字节巨物，拆分/下沉留待专门重构"
+    },
+    {
+      "date": "2026-10-30",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2255,
+        "statements": 5116,
+        "bytes": 685937
+      },
+      "to": {
+        "branches": 2266,
+        "statements": 5161,
+        "bytes": 695094
+      },
+      "reason": "撤销 9c8b5650 的有损适配器工厂半迁移（dsh/opencode/kimi 构造参数错位，起步即抛错），装配回落到 SessionManager 唯一真源；体积回到该提交引入赛马交接前的口径 + 赛马交接本身"
     }
   ],
   "policyHistory": []

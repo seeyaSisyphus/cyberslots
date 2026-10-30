@@ -99,7 +99,6 @@ import { PiAdapter } from './pi/PiAdapter';
 import { piEffortsForModel } from './pi/piCatalog';
 import { mergePiMcpServers, piMcpConfigFromAcp, piMcpServersFromRegistry } from './pi/piMcp';
 import { piSessionsDir } from './pi/resolvePi';
-import { createAdapter } from './registry';
 import { AntigravityAdapter } from './antigravity/AntigravityAdapter';
 import { ClaudeAdapter } from './claude/ClaudeAdapter';
 import { baselineSnapshots, cumulativeRowView, diffLedgerRows, repairCumulativeClaudeUsage } from './claude/cumulativeUsageRepair';
@@ -9498,97 +9497,288 @@ export class SessionManager {
     const sessionRoots = this.effectiveWorkspaceRoots(meta);
     const extraRoots = sessionRoots.filter((f) => !isSameWorkspacePath(f, meta.cwd));
     if (meta.engine === 'kimi') {
-      // Kimi 引擎使用 registry 工厂构造（Phase 1 迁移）
+      // 不设 KIMI_CODE_HOME → kimi 直接用用户自己的 ~/.kimi-code 配置。
+      // 多根工作区：kimi 无原生多根通道 — 仅靠 contextSeed 提示注入，
+      // 好在 kimi 的文件工具允许绝对路径访问工作区外目录。
+      const kimiOpts = {
+        cwd: meta.cwd,
+        modelId: meta.modelId,
+        permissionMode: meta.permissionMode,
+        planMode: meta.planMode,
+        resumeSessionId,
+        quietResumeFallback,
+        // 赛马角色会话无人值守：自动批准权限请求，防死锁（对齐 claude unattended）。
+        unattended: this.policyOf(meta).unattended,
+        // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
+        turnTimeoutMin: settings.engineTurnTimeoutMin,
+      };
+      const sink = (event: EngineEvent): void => this.onEngineEvent(meta.id, event);
+      // kimi 只有一个通道：KAP（kimi web REST+WS，goal/steer/fork/真实 usage 全原生）。
+      // 原 ACP 兜底通道已废弃删除 —— 两条通道背后是两代引擎、会话存储不互通，
+      // 跨通道 resume 必丢上下文，且 ACP 的能力面是 KAP 的真子集。
+      // KAP 起不来 = 会话起不来：**显式抛错**（不再静默降级），由
+      // startRuntimeInner 的 catch 收尾成会话级 error，用户可见可自救。
       await this.kapHost.ensure();
-      return createAdapter(
-        meta,
-        {
-          userDataDir: this.userDataDir,
-          browserTools,
-          computerTools,
-          visionTools,
-          settings,
-          mcpEntries,
-          kapHost: this.kapHost,
-        },
-        (event: EngineEvent) => this.onEngineEvent(meta.id, event),
-      );
+      // KAP 通道无 MCP 接线面（REST /sessions schema 未验证）→ 降级记录。
+      browserTools?.logDegraded('kimi');
+      computerTools?.logDegraded('kimi');
+      visionTools?.logDegraded('kimi');
+      this.logRegistryDegraded('kimi', mcpEntries);
+      return new KimiKapAdapter({ ...kimiOpts, host: this.kapHost }, sink);
     }
     if (meta.engine === 'codex') {
-      // Codex 引擎使用 registry 工厂构造（Phase 1 迁移）
-      return createAdapter(
-        { ...meta, engineSessionId: resumeSessionId, forkPendingFromId: resumeSessionId ? undefined : meta.forkPendingFromId },
+      // 不加任何模型侧 `-c` 覆盖，codex 完全按用户 ~/.codex 配置/登录直连。
+      let availableModels: string[] = [];
+      const codexCfg = readCodexConfig();
+      // 模型候选 = model_catalog_json 目录（slug 即 model 参数），无目录
+      // 时退回配置默认模型；配置默认模型不在目录里时也补进候选。
+      const catalog = codexCfg.catalogModels ?? [];
+      if (catalog.length) availableModels = catalog.map((m) => m.slug);
+      else if (codexCfg.model) availableModels = [codexCfg.model];
+      if (codexCfg.model && !availableModels.includes(codexCfg.model)) availableModels.unshift(codexCfg.model);
+      // 未显式选模型时加载 ~/.codex/config.toml 的默认 model —
+      // UI 与实际生效模型一致，且下发值等于 codex 自身默认，不改变行为。
+      const configuredModelId = meta.modelId || codexCfg.model || '';
+      const codexModelInputModalities = codexCfg.catalogModels?.find((m) => m.slug === configuredModelId)?.inputModalities;
+      // codexConfigArgs 真实注入 browser/computer MCP → 会话 system prompt 注入
+      // 工具使用提示（-c developer_instructions=，AGENTS.md 独立通道不受影响）。
+      const toolHint = mcpInjectedToolHint({
+        browser: !!browserTools,
+        computer: !!computerTools,
+        vision: !!visionTools,
+      });
+      // MCP 注入面（browser/computer/注册表）存在时追加 catalog 补丁：codex 0.146+
+      // 默认 tool_search 延迟发现 MCP 工具，三方代理/模型链路不兼容；
+      // supports_search_tool=false 让 core 改走 Direct 前置暴露（见 directExposureCatalog）。
+      const mcpOverrideArgs = [
+        ...(browserTools?.codexConfigArgs(meta.id) ?? []),
+        ...(computerTools?.codexConfigArgs(meta.id) ?? []),
+        ...(visionTools?.codexConfigArgs(meta.id) ?? []),
+        // MCP 注册表 codex 启用项（长度超限显式报错降级，见 registryCodexArgsSafe）。
+        ...this.registryCodexArgsSafe(mcpEntries),
+      ];
+      browserTools?.prewarm?.();
+      return new CodexAdapter(
         {
-          userDataDir: this.userDataDir,
-          browserTools,
-          computerTools,
-          visionTools,
-          settings,
-          mcpEntries,
+          cwd: meta.cwd,
+          modelId: configuredModelId,
+          permissionMode: meta.permissionMode,
+          planMode: meta.planMode,
+          resumeThreadId: resumeSessionId,
+          quietResumeFallback,
+          // 惰性分叉（sidechat/分支）：本进程首启时执行 thread/fork —— fork 出的线程
+          // 其 rollout writer 归执行进程，必须由分支自己建（见 CodexAdapter.forkSource）。
+          // 与 resumeThreadId 互斥（分支此刻无 engineSessionId）。
+          forkFromThreadId: resumeSessionId ? undefined : meta.forkPendingFromId,
+          forkFromLastTurnId: resumeSessionId ? undefined : meta.forkPendingLastTurnId,
+          // 赛马角色会话无人值守（对齐 claude unattended）。
+          unattended: this.policyOf(meta).unattended,
+          configOverrideArgs: [
+            ...mcpOverrideArgs,
+            ...(mcpOverrideArgs.length ? codexDirectCatalogArgs(codexCfg, app.getPath('userData')) : []),
+            ...codexDeveloperInstructionsArgs(codexCfg, mergeSystemPrompt(engineSysPrompt, toolHint) ?? ''),
+              ...this.codexSubagentOverrideArgs(meta),
+
+          ],
+          // 其余根目录并入 workspace-write 沙盒可写根（codex 是唯一有
+          // OS 沙盒会硬拦写的引擎）。
+          extraWritableRoots: extraRoots,
+          availableModels,
+          // 角色 → 配置模型（供卡面在引擎未自报模型时按角色收敛推断 + 漂移对账）。
+          subagentRoleModels: Object.fromEntries(
+            this.resolveSubagentDefs(meta).filter((d) => d.model).map((d) => [d.slug, d.model as string]),
+          ),
+          modelInputModalities: codexModelInputModalities,
+          // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
+          turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
         (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
     }
     if (meta.engine === 'opencode') {
-      // Opencode 引擎使用 registry 工厂构造（Phase 1 迁移）
-      return createAdapter(
-        { ...meta, engineSessionId: effectiveResumeSessionId },
+      // 共享单例 serve（按 x-opencode-directory 头路由多目录）；
+      // 模型/凭据完全委托 opencode 自身配置。
+      // opencode 为共享 server 进程：无 per-session MCP 注入面（全局配置只读
+      // 政策不改写）→ 浏览器/桌面工具对该引擎降级关闭。
+      browserTools?.logDegraded('opencode');
+      computerTools?.logDegraded('opencode');
+      visionTools?.logDegraded('opencode');
+      return new OpencodeAdapter(
         {
-          userDataDir: this.userDataDir,
-          browserTools,
-          computerTools,
-          visionTools,
-          settings,
-          mcpEntries,
-          opencodeHost: this.opencodeHost,
+          cwd: meta.cwd,
+          modelId: meta.modelId,
+          permissionMode: meta.permissionMode,
+          planMode: meta.planMode,
+          resumeSessionId: effectiveResumeSessionId,
+          quietResumeFallback,
+          // 赛马角色会话无人值守（对齐 claude unattended）。
+          unattended: this.policyOf(meta).unattended,
+          // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
+          turnTimeoutMin: settings.engineTurnTimeoutMin,
+          // opencode 引擎侧无多根概念 — 其余根目录经会话级
+          // external_directory 规则预放行，免逐次弹权限卡。
+          extraDirs: extraRoots,
+            // opencode 为共享 server，角色配置经 OPENCODE_CONFIG_CONTENT 全局注入；
+            // 指纹变化由 SessionManager 在该引擎全部空闲时重启 server 生效
+            //（host 内不再自动硬杀，避免打断在途回合）。
+            subagentConfig: this.opencodeSubagentConfig(),
+
         },
+        this.opencodeHost,
+        this.opencodeHub,
         (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
     }
     if (meta.engine === 'dsh') {
-      // Dsh 引擎使用 registry 工厂构造（Phase 1 迁移）
+      // 共享单例 `dsh web`（host 级单进程多会话，懒启动 ensure 驱动）；
+      // 模型/凭据完全委托 DSH 自身配置。dsh 的**官方 web 接口无 per-session
+      // MCP 注入面**（唯一的 MCP 通道是 ACP 的 newSession.mcpServers 与 profile
+      // 里的全局 mcp-client 插件，均非本程序可用的 per-session 通道）→
+      // 浏览器/桌面/视觉工具对该引擎降级关闭。dsh 上游提供官方接口后再接。
+      browserTools?.logDegraded('dsh');
+      computerTools?.logDegraded('dsh');
+      visionTools?.logDegraded('dsh');
+      // dsh 专用解析输入（CLI 路径/源码树）随会话构建注入 —— 设置变更后
+      // 下次 ensure 按 inputKey 自动换代重启共享 server（host 内建逻辑）。
       await this.dshHost.ensure({ cliPath: settings.dshCliPath, sourceDir: settings.dshSourceDir });
-      return createAdapter(
-        { ...meta, engineSessionId: effectiveResumeSessionId },
+      return new DshAdapter(
         {
-          userDataDir: this.userDataDir,
-          browserTools,
-          computerTools,
-          visionTools,
-          settings,
-          mcpEntries,
-          dshHost: this.dshHost,
-          dshCatalog: this.dshCatalog,
+          cwd: meta.cwd,
+          // cyberslots 会话 id 预分配为 DSH sessionId（新建/重启续接同一路径）。
+          sessionId: meta.id,
+          modelId: meta.modelId,
+          effort: meta.effort,
+          permissionMode: meta.permissionMode,
+          // dsh agent preset：meta → 适配器的唯一通路（漏了适配器永远拿不到值）。
+          // meta 缺省时留 undefined，由适配器不带该字段请求 → dsh 侧默认兜底。
+          agentPreset: meta.agentPreset,
+          // 初始 Plan 态：新建/恢复时若 meta 为 true，适配器 start() 发 `/plan`
+          // 把引擎侧拉进计划态（漏传则 UI 显示 plan、模型实际不在计划态）。
+          planMode: meta.planMode,
+          resumeSessionId: effectiveResumeSessionId,
+          quietResumeFallback,
+          // 赛马角色会话无人值守（对齐 claude unattended）。
+          unattended: this.policyOf(meta).unattended,
+          // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
+          turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
+        this.dshHost,
         (event: EngineEvent) => this.onEngineEvent(meta.id, event),
+        this.dshCatalog,
       );
     }
     if (meta.engine === 'pi') {
-      // Pi 引擎使用 registry 工厂构造（Phase 1 迁移）
-      return createAdapter(
-        { ...meta, engineSessionId: effectiveResumeSessionId, forkPendingFromId: effectiveResumeSessionId ? undefined : meta.forkPendingFromId },
+      // 常驻 `pi --mode rpc` 子进程（严格 LF JSONL；无握手帧）。模型/凭据完全委托
+      // Pi 自身（`~/.pi/agent`，本程序只读不写）；会话文件落**本程序** userData
+      // （`--session-dir`），不污染用户终端里的 pi 会话。
+      //
+      // MCP：Pi 1.4.0 有原生 MCP（@earendil-works/pi-mcp + codemode），配置面是用户
+      // 全局 `~/.pi/agent/mcp.json` 或项目 `.pi/mcp.json`（需 project trust，且会在
+      // 用户仓库落文件）——两条都越过「不写用户领地」。故走**官方扩展 API**
+      // `pi.registerMcpServer`（per-session、不保存），扩展文件由适配器生成并用
+      // `--extension` 加载；**不注入任何审批扩展**（Pi 核心没有权限面）。
+      const toolHint = mcpInjectedToolHint({
+        browser: !!browserTools,
+        computer: !!computerTools,
+        vision: !!visionTools,
+      });
+      const builtinMcp = [
+        ...(browserTools?.acpMcpServers(meta.id) ?? []),
+        ...(computerTools?.acpMcpServers(meta.id) ?? []),
+        ...(visionTools?.acpMcpServers(meta.id) ?? []),
+      ].flatMap((server) => {
+        const config = piMcpConfigFromAcp(server);
+        if (!config) {
+          // SSE / 畸形条目：逐条跳过并留痕（不猜传输，猜错 = 工具静默不可用）。
+          log.warn('extension.mcp', 'mcp server has unsupported transport for pi, skipped', {
+            sessionId: meta.id,
+            name: server.name,
+          });
+          return [];
+        }
+        return [{ name: server.name, config }];
+      });
+      const mcpServers = mergePiMcpServers(builtinMcp, piMcpServersFromRegistry(mcpEntries));
+      browserTools?.prewarm?.();
+      return new PiAdapter(
         {
-          userDataDir: this.userDataDir,
-          browserTools,
-          computerTools,
-          visionTools,
-          settings,
-          mcpEntries,
+          cwd: meta.cwd,
+          modelId: meta.modelId,
+          effort: meta.effort,
+          permissionMode: meta.permissionMode,
+          planMode: meta.planMode,
+          // resume 主锚 = **会话文件绝对路径**（适配器 get_state 取得）：换 cwd 后
+          // 路径仍可打开，但会话内工具会按文件头里的旧 cwd 运行 —— 故 pi 登记为
+          // cwd 绑定引擎（`CWD_BOUND_SESSION_ENGINES`），换目录时由上层跳过 resume
+          // 并改走 contextSeed 重播。
+          resumeSessionId: effectiveResumeSessionId,
+          // 惰性分叉：分支首启 `--fork <源会话路径>` 建新会话，源进程不被切走。
+          forkFromSessionPath: effectiveResumeSessionId ? undefined : meta.forkPendingFromId,
+          quietResumeFallback,
+          // 真注入面（`--append-system-prompt`）—— 故 `CONTEXT_SEED_SYSTEM_PROMPT_ENGINES`
+          // 不收 pi（收了会双份重复）。
+          systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
+          sessionDir: piSessionsDir(this.userDataDir),
+          cliPath: settings.piCliPath || undefined,
+          extensionDir: join(this.userDataDir, 'pi-extensions'),
+          mcpServers: mcpServers.length ? mcpServers : undefined,
+          // Pi 无审批面：该值不改变适配器行为（保留统一构造签名）。
+          unattended: this.policyOf(meta).unattended,
+          turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
         (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
     }
     if (meta.engine === 'omp') {
-      // Omp 引擎使用 registry 工厂构造（Phase 1 迁移）
-      return createAdapter(
-        { ...meta, engineSessionId: effectiveResumeSessionId },
+      // 「Oh My Pi」= oh-my-pi 的唯一接入形态（`omp --mode rpc-ui`）：独立进程、
+      // 独立会话（CS 消息库按 sessionId 键控）。MCP 不走 ACP 的 `mcpServers` 字段
+      //（RPC 面没有它）→ 走 **host tools 桥**：用**同一份** server 规格来源（内置
+      // browser/computer/vision 的 acpMcpServers + 注册表 registryAcpServers）交给
+      // 适配器，由它在进程内 listTools → `set_host_tools` 注册 →
+      // `host_tool_call/update/result/cancel` 直连。
+      const hostMcpServers: HostMcpServerSpec[] = [
+        ...acpMcpServers,
+        ...registryAcpServers(mcpEntries, 'omp'),
+      ].flatMap((server) => {
+        const spec = this.acpServerToHostSpec(server);
+        if (!spec) {
+          // ACP 独有的 `type:'acp'` 传输（本程序不产）：**显式跳过并留痕**，
+          // 绝不猜成 http（猜错 = 桥静默连不上，用户以为 MCP 已挂）。
+          log.warn('extension.mcp', 'mcp server has unsupported transport for omp host tools, skipped', {
+            sessionId: meta.id,
+            name: server.name,
+          });
+        }
+        return spec ? [spec] : [];
+      });
+      const toolHint = mcpInjectedToolHint({
+        browser: !!browserTools,
+        computer: !!computerTools,
+        vision: !!visionTools,
+      });
+      browserTools?.prewarm?.();
+      return new OmpAdapter(
         {
-          userDataDir: this.userDataDir,
-          browserTools,
-          computerTools,
-          visionTools,
-          settings,
-          mcpEntries,
+          cwd: meta.cwd,
+          modelId: meta.modelId,
+          permissionMode: meta.permissionMode,
+          // resume 主锚 = **会话文件绝对路径**：适配器自持的路径原样续接；原生交接
+          // （换引擎 fork）给的是 codec 产出的引擎会话 **id** → 先解回它的会话文件路径
+          // （见 resumeTarget 头注释），否则 `--session` 缺席、历史在 `nativeish`
+          // 已跳过 contextSeed 的情况下**静默丢失**。
+          resumeSessionId: resolveOmpResumeTarget(meta.cwd, effectiveResumeSessionId),
+          // 真注入面（`--append-system-prompt`）—— 故 `CONTEXT_SEED_SYSTEM_PROMPT_ENGINES`
+          // 不收 omp（收了会双份重复）。
+          systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
+          // 其余工作区根走 omp 原生 multi-root（spawn 级 `--add-dir`，与旧 omp 同）。
+          extraDirs: extraRoots,
+          // 赛马角色会话无人值守（审批/提问自动应答，对齐 claude/旧 omp）。
+          unattended: this.policyOf(meta).unattended,
+          // `--config` overlay：goal 续跑（必需）+ 子代理模型覆盖（T2）—— 见该方法注释。
+          configFiles: this.ompConfigFiles(meta),
+          hostMcpServers: hostMcpServers.length ? hostMcpServers : undefined,
+          // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
+          turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
         (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
@@ -9619,16 +9809,49 @@ export class SessionManager {
       );
     }
     if (meta.engine === 'claude') {
-      // Claude 引擎使用 registry 工厂构造（Phase 1 迁移）
-      return createAdapter(
-        meta,
+      // 常驻 `claude -p --input-format stream-json --output-format stream-json`
+      // 子进程（双向 stream-json）。模型/凭据完全委托 claude 自身
+      // （OAuth token / ANTHROPIC_API_KEY）。多根工作区的其余
+      // 根目录经 --add-dir 放行（首个根是进程 cwd）。
+      // claudeMergedMcpConfigPath 真实注入 browser/computer MCP → 会话 system
+      // prompt 注入工具使用提示（--append-system-prompt，追加不覆盖默认 system）。
+      const toolHint = mcpInjectedToolHint({
+        browser: !!browserTools,
+        computer: !!computerTools,
+        vision: !!visionTools,
+      });
+      // 物化合并 mcp 配置（path + server 名列表；名列表只作 'engine spawned' 日志字段）。
+      const claudeMcp = this.claudeMergedMcpConfigPath(meta.id, browserTools, computerTools, visionTools, mcpEntries);
+      browserTools?.prewarm?.();
+      return new ClaudeAdapter(
         {
-          userDataDir: this.userDataDir,
-          browserTools,
-          computerTools,
-          visionTools,
-          settings,
-          mcpEntries,
+          cwd: meta.cwd,
+          modelId: meta.modelId,
+          permissionMode: meta.permissionMode,
+          planMode: meta.planMode,
+          resumeSessionId,
+          quietResumeFallback,
+          extraDirs: extraRoots,
+          // 赛马角色会话（meta.raceId）无人值守：自动放行权限/计划审批，防死锁。
+          unattended: this.policyOf(meta).unattended,
+            // 子代理角色（全局会话覆盖后的最终态）；空数组/undefined = 完全不下发。
+            subagentRoles: this.resolveSubagentDefs(meta),
+            // 引擎内置代理的引擎侧开关（进程级 env；空 = 照引擎原样，不注入任何变量）。
+            builtinAgentSwitches: this.settings.get().builtinAgentSwitches,
+            builtinAgentTakeovers: this.settings.get().builtinAgentTakeovers,
+            skillProposals: this.settings.get().claudeSkillProposals === true,
+          // claude 原生分叉：首个 prompt 以 --fork-session 从此父 id 分支。
+          forkFromSessionId: meta.forkPendingFromId,
+          // 额外 MCP 服务器配置（可选；~/.claude MCP 仍自动加载）。browser/computer
+          // use 任一开时改为注入「用户配置 + 各受管工具 server」的三方合并文件
+          // （--mcp-config 只收一个文件；按会话物化，sessionId 烘进文件名防共享覆写）。
+          mcpConfigPath: claudeMcp.path,
+          mcpServerNames: claudeMcp.serverNames,
+          systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
+          // 自定义启动命令/路径（空 = 自动探测）— 支持完整路径或 PATH 命令名（如 cc）。
+          cliEntry: settings.claudeCliPath || undefined,
+          // 回合活性看门狗分钟数（0 = 关）——读当前 settings，新会话/懒唤醒自然生效。
+          turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
         (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
