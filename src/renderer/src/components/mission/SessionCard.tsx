@@ -119,16 +119,16 @@ function fileStats(messages: UnifiedMessage[] | undefined): { files: number; add
   return { files: Math.max(paths.size, 1), add, del };
 }
 
-/** 最新 plan 的完成度（进度环数据源）。 */
+/** 最新 plan 的完成度（进度环数据源）。
+ *
+ *  **以最后一条 plan 为准**（含空表）：`entries: []` 是清空快照，必须收起进度环；
+ *  倒扫跳过空 plan 会让更早的陈旧进度一直显示到下一次非空 plan（与主进程
+ *  `digestPlan` 同口径）。 */
 function planProgress(messages: UnifiedMessage[] | undefined): { done: number; total: number } | null {
   if (!messages) return null;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]!;
-    if (m.kind === 'plan' && m.entries.length > 0) {
-      return { done: m.entries.filter((e) => e.status === 'completed').length, total: m.entries.length };
-    }
-  }
-  return null;
+  const m = messages.findLast((x) => x.kind === 'plan');
+  if (!m || m.entries.length === 0) return null;
+  return { done: m.entries.filter((e) => e.status === 'completed').length, total: m.entries.length };
 }
 
 const STATUS_STYLE: Record<string, { dot: string; text: string }> = {

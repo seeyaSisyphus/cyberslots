@@ -1,0 +1,11 @@
+// opencode 2.2.2 真帧（脱敏）：同一 step 内的 todowrite 工具生命周期。
+// 来源 /tmp/ocmock/todo-frames.json（W1 本地 mock provider 真跑；仓外、不入库），
+// 只保留协议形状：去掉 location/durable，会话 id / 帧 id / 消息 id 换稳定占位。
+//
+// 决定性事实：`name` **只**出现在 session.tool.input.started；
+// called / success 都没有 name。适配器必须靠 started 写入的 toolNames 缓存
+// 把 success 认成 todowrite 并发射 plan.update —— 这条用例就是该路径的唯一锚点。
+{"id":"evt_todo_1","created":1793333752751,"type":"session.tool.input.started","data":{"sessionID":"ses_replay_todo","assistantMessageID":"msg_replay_todo","id":"call_todo_1","name":"todowrite"}}
+{"id":"evt_todo_2","created":1793333752754,"type":"session.tool.input.ended","data":{"sessionID":"ses_replay_todo","assistantMessageID":"msg_replay_todo","id":"call_todo_1","text":"{\"todos\":[{\"content\":\"探针任务一\",\"status\":\"pending\"},{\"content\":\"探针任务二\",\"status\":\"in_progress\"},{\"content\":\"探针任务三\",\"status\":\"completed\"}]}"}}
+{"id":"evt_todo_3","created":1793333752756,"type":"session.tool.called","data":{"sessionID":"ses_replay_todo","assistantMessageID":"msg_replay_todo","id":"call_todo_1","input":{"todos":[{"content":"探针任务一","status":"pending"},{"content":"探针任务二","status":"in_progress"},{"content":"探针任务三","status":"completed"}]},"executed":false}}
+{"id":"evt_todo_4","created":1793333752767,"type":"session.tool.success","data":{"sessionID":"ses_replay_todo","assistantMessageID":"msg_replay_todo","id":"call_todo_1","content":[{"type":"text","text":"Todos updated: 1/3 completed, 1 in progress, 1 pending. In progress: \"探针任务二\""}],"metadata":{"todos":[{"content":"探针任务一","status":"pending"},{"content":"探针任务二","status":"in_progress"},{"content":"探针任务三","status":"completed"}],"truncated":false},"executed":false}}

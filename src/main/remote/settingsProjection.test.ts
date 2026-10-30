@@ -174,7 +174,7 @@ describe('toPublicSettings — 模型展示黑名单投影', () => {
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import type { AppSettings, ToolCallContent, UnifiedMessage } from '@shared/types';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
-import { toPublicSettings, toRemoteMessageBody, toRemoteMessages, toRemoteRaceDefaults } from './settingsProjection';
+import { digestPlan, toPublicSettings, toRemoteMessageBody, toRemoteMessages, toRemoteRaceDefaults } from './settingsProjection';
 
 /** computer 平台能力门禁 mock：投影口径不得依赖宿主平台（CI 在 win32）。 */
 const platformGate = vi.hoisted(() => ({ supported: true }));
@@ -1215,5 +1215,54 @@ describe('toRemoteRaceDefaults — 赛马设置公开投影', () => {
       roles: {},
     });
     expect(toPublicSettings(legacySettings()).race.roles).toEqual({});
+  });
+});
+
+describe('digestPlan — 以最后一条 plan 为准（空表清空）', () => {
+  const plan = (
+    turnId: number,
+    entries: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }>,
+  ): Extract<UnifiedMessage, { kind: 'plan' }> => ({
+    kind: 'plan',
+    id: `plan-${turnId}-${entries.length}`,
+    turnId,
+    createdAt: turnId,
+    entries,
+  });
+
+  it('★ [plan(2), plan(empty)] → undefined（不得回落显示陈旧进度）', () => {
+    const stale = plan(1, [
+      { content: '已完成', status: 'completed' },
+      { content: '进行中', status: 'in_progress' },
+    ]);
+    const cleared = plan(2, []);
+    expect(digestPlan([stale, cleared])).toBeUndefined();
+  });
+
+  it('★ [plan(empty), plan(2)] → 最新非空 plan 的完成度', () => {
+    const cleared = plan(1, []);
+    const fresh = plan(2, [
+      { content: '已完成', status: 'completed' },
+      { content: '进行中', status: 'in_progress' },
+    ]);
+    expect(digestPlan([cleared, fresh])).toEqual({ done: 1, total: 2 });
+  });
+
+  it('★ [plan(2), plan(empty), plan(3)] → 取最后一条（清空后再起新清单）', () => {
+    const first = plan(1, [
+      { content: 'A', status: 'completed' },
+      { content: 'B', status: 'pending' },
+    ]);
+    const cleared = plan(2, []);
+    const next = plan(3, [
+      { content: 'A', status: 'completed' },
+      { content: 'B', status: 'completed' },
+      { content: 'C', status: 'pending' },
+    ]);
+    expect(digestPlan([first, cleared, next])).toEqual({ done: 2, total: 3 });
+  });
+
+  it('无 plan 消息 → undefined', () => {
+    expect(digestPlan([])).toBeUndefined();
   });
 });

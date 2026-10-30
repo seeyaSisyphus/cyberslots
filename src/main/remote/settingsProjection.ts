@@ -738,15 +738,15 @@ export function digestActivity(status: SessionMeta['status'], interrupted: boole
   return undefined;
 }
 
-/** 最新 plan 的 todo 完成度（桌面总控台 PlanBar 数据源同口径）。 */
+/** 最新 plan 的 todo 完成度（桌面总控台 PlanBar 数据源同口径）。
+ *
+ *  **以最后一条 plan 为准**（含空表）：`todos: []` 是引擎的「清空」权威快照，
+ *  必须显性投影成 undefined 让卡片收起进度环；倒扫跳过空 plan 会把更早的陈旧
+ *  进度一直显示到下一次非空 plan（P7）。 */
 export function digestPlan(msgs: UnifiedMessage[]): { done: number; total: number } | undefined {
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i]!;
-    if (m.kind === 'plan' && m.entries.length > 0) {
-      return { done: m.entries.filter((e) => e.status === 'completed').length, total: m.entries.length };
-    }
-  }
-  return undefined;
+  const m = msgs.findLast((x) => x.kind === 'plan');
+  if (!m || m.entries.length === 0) return undefined;
+  return { done: m.entries.filter((e) => e.status === 'completed').length, total: m.entries.length };
 }
 
 /** SessionMeta + 历史消息 + runtime usage → 首页卡片摘要投影（纯函数）。 */

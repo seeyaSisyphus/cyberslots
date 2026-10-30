@@ -621,6 +621,40 @@ describe('锚点 · opencode', () => {
     await adapter.dispose();
   });
 
+  it('opencode.planStream：todowrite 成功帧归一为 plan.update（待办行条）', async () => {
+    const { adapter, as, events } = opencode();
+    // 成功帧只在**活跃回合**内发射（无回合 → 审计 todo:no-active-turn 且丢弃）。
+    const internals = adapter as unknown as { turnDone?: () => void; turnId: number };
+    internals.turnDone = () => undefined;
+    internals.turnId = 1;
+    as.onSse(ocSse('session.tool.input.started', { assistantMessageID: 'm1', id: 'call_todo_1', name: 'todowrite' }));
+    as.onSse(
+      ocSse('session.tool.success', {
+        assistantMessageID: 'm1',
+        id: 'call_todo_1',
+        name: 'todowrite',
+        metadata: {
+          todos: [
+            { content: '接线 protocol', status: 'completed' },
+            { content: '接适配器', status: 'in_progress' },
+            { content: '补锚点', status: 'pending' },
+          ],
+        },
+      }),
+    );
+    const ups = of(events, 'plan.update');
+    expect(ups).toHaveLength(1);
+    expect(ups[0]!.entries.map((e) => [e.content, e.status])).toEqual([
+      ['接线 protocol', 'completed'],
+      ['接适配器', 'in_progress'],
+      ['补锚点', 'pending'],
+    ]);
+    // 待办真源不落工具卡（卡面只会是裸名 todowrite，turnFold 本就隐藏该行）。
+    expect(of(events, 'tool.upsert')).toHaveLength(0);
+    internals.turnDone = undefined;
+    await adapter.dispose();
+  });
+
   it('opencode.subagentCards：子会话转录还原为父卡条目', async () => {
     const listeners = new Map<string, (e: unknown) => void>();
     const events: EngineEvent[] = [];

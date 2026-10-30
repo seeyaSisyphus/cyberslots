@@ -46,8 +46,8 @@ const FIXTURE_SOURCES = [
   { fixture: 'codex.askUserForm', file: 'src/main/engine/codex/CodexAdapter.test.ts', title: 'CodexAdapter request_user_input 提问流' },
   { fixture: 'kimi.backgroundLedger', file: 'src/main/engine/kimi/KimiKapAdapter.test.ts', title: 'started/terminated：计数快照随每次变化发射，terminated 带任务 title' },
   { fixture: 'kimi.planReview', file: 'src/main/engine/kimi/KimiKapAdapter.test.ts', title: '无人值守：投 plan.document（全文、无 questionRequestId）且自动批准照发' },
-  { fixture: 'opencode.backgroundLedger', file: 'src/main/engine/opencode/OpencodeAdapter.test.ts', title: 'task 工具 metadata.background=true → started 广播（含标题）；同 callID 重复快照去重' },
-  { fixture: 'opencode.askUserForm', file: 'src/main/engine/opencode/OpencodeAdapter.test.ts', title: 'OpencodeAdapter question.asked 提问流' },
+  { fixture: 'opencode.backgroundLedger', file: 'src/main/engine/opencode/OpencodeAdapter.test.ts', title: '★ 后台派发（input.background=true）→ 账本 started + 回执卡（receipt+background, in_progress）' },
+  { fixture: 'opencode.askUserForm', file: 'src/main/engine/opencode/OpencodeAdapter.test.ts', title: '★ form.created → 题干取 description、title 是 header 进正文、选项 optionId 用 value' },
   // omp（RPC 壳，2026-10 接入）：帧形状的**原始**出处是 P0 真机探针（原始帧存
   // `.dev/omp-onboard/raw/`，仓外）；下列用例是同一批帧形在**仓内**的保鲜锚点 ——
   // 源用例被删/改名即红，标志该 fixture 已失去保鲜、须照探针重录 conformance。
@@ -60,7 +60,7 @@ const FIXTURE_SOURCES = [
   // 子代理卡字段级包（capability.subagentCard.test.ts）：帧形状来源。
   { fixture: 'kimi.subagentCardFields', file: 'src/main/engine/kimi/KimiKapAdapter.test.ts', title: '前台 Agent：spawned 升级父卡标题，终态摘要与 tool.result 全文落同一张卡' },
   { fixture: 'codex.subagentCardFields', file: 'src/main/engine/codex/CodexAdapter.subagentMeta.test.ts', title: '子线程 thread/started 的 agentRole 补类别徽标，且随帧带上已有模型元数据' },
-  { fixture: 'opencode.subagentCardFields', file: 'src/main/engine/opencode/OpencodeAdapter.test.ts', title: '后台 task 无 state.title / input.description → 回执文案省略破折号段' },
+  { fixture: 'opencode.subagentCardFields', file: 'src/main/engine/opencode/OpencodeAdapter.test.ts', title: '★ 运行中即有模型：子会话 session.created 的 model 在 tool.success 之前落卡' },
   { fixture: 'claude.subagentCardFields', file: 'src/main/engine/claude/ClaudeAdapter.subagents.test.ts', title: '顶层 tool_use_result 结构化报告写入卡片 model/stats' },
   { fixture: 'antigravity.subagentCardFields', file: 'src/main/engine/antigravity/AntigravityAdapter.subagentStep.test.ts', title: '派发帧带 bgTracking=detached；不带 background（无终态事件，兜底收尾才是它的收尾路径）' },
   { fixture: 'dsh.subagentCardFields', file: 'src/main/engine/dsh/DshAdapter.subagent.test.ts', title: '★ 结算后补「实际模型（engine 权威）」「逐回合过程」「自耗用量」，且只发一次 RPC' },

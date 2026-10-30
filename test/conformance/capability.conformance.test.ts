@@ -824,8 +824,8 @@ describe('conformance · 思考档（档位值域与下发）', () => {
  * codex → `CodexAdapter.test.ts`「item/completed 的 plan item 投 plan.document（权威全文）」；
  * kimi → `KimiKapAdapter.test.ts`「无人值守：投 plan.document（全文、无 questionRequestId）」；
  * omp → `omp/OmpAdapter.test.ts`（todo_reminder → plan.update）。
- *
- * opencode 于 v1→v2 替换时**移出本面**（v2 无待办面 → planStream 改 unsupported）。
+ * opencode → `OpencodeAdapter.test.ts`「待办 · todowrite → plan.update」（2.2.2 起
+ * `todowrite` 成功帧归一为 plan.update；无 plan.document）。
  */
 describe('conformance · 计划文档（plan.document 归一）', () => {
   it('claude：ExitPlanMode 的计划文本投 plan.document（不产 plan.update）', async () => {
@@ -918,20 +918,87 @@ describe('conformance · 计划文档（plan.document 归一）', () => {
     await p.adapter.dispose();
   });
 
+  it('opencode：todowrite 成功帧 → plan.update（待办行条）；空数组清空', async () => {
+    const p = makeOpencode();
+    p.feed({ type: 'session.tool.input.started', data: { assistantMessageID: 'm1', id: 'call_todo_1', name: 'todowrite' } });
+    p.feed({
+      type: 'session.tool.success',
+      data: {
+        assistantMessageID: 'm1',
+        id: 'call_todo_1',
+        name: 'todowrite',
+        metadata: { todos: [
+          { content: '接线 protocol 层', status: 'completed' },
+          { content: '接线适配器', status: 'in_progress' },
+          { content: '补锚点', status: 'pending' },
+        ] },
+      },
+    });
+    const ups = of(p.events, 'plan.update');
+    expect(ups).toHaveLength(1);
+    expect(ups[0]!.entries.map((e) => [e.content, e.status])).toEqual([
+      ['接线 protocol 层', 'completed'],
+      ['接线适配器', 'in_progress'],
+      ['补锚点', 'pending'],
+    ]);
+    // 空数组 = 清空清单（行条据此收起；消息仍落库，总控台按最后一条 plan 清空）。
+    p.feed({ type: 'session.tool.input.started', data: { assistantMessageID: 'm1', id: 'call_todo_2', name: 'todowrite' } });
+    p.feed({ type: 'session.tool.success', data: { assistantMessageID: 'm1', id: 'call_todo_2', name: 'todowrite', metadata: { todos: [] } } });
+    const ups2 = of(p.events, 'plan.update');
+    expect(ups2).toHaveLength(2);
+    expect(ups2[1]!.entries).toEqual([]);
+    await p.dispose();
+  });
+
+  it('★ opencode 负锚点：无 todowrite 帧不产 plan.update（计划正文与普通工具都不冒充）', async () => {
+    // 计划模式下模型可能直接吐方案正文（无 todowrite 调用）：正文走 text.delta，
+    // 绝不归一成 plan.update（plan.update 的唯一真源是 todowrite 成功帧）。
+    const text = makeOpencode();
+    text.feed({ type: 'session.text.delta', data: { assistantMessageID: 'm1', ordinal: 0, delta: '# 方案\n\n- 步骤一' } });
+    text.feed({ type: 'session.execution.succeeded', data: {} });
+    expect(of(text.events, 'plan.update')).toHaveLength(0);
+    await text.dispose();
+
+    // **计划模式**下同样如此：正文只走 text.delta，绝不升成 plan.update。
+    const planEvents: EngineEvent[] = [];
+    const planMode = new OpencodeAdapter(
+      { cwd: '.', modelId: 'zen/gpt-5', planMode: true },
+      {} as never,
+      {} as never,
+      (e) => planEvents.push(e),
+    );
+    const pm = planMode as unknown as { sessionID: string; turnDone?: () => void; turnStartedAt: number };
+    pm.sessionID = 's1';
+    pm.turnDone = () => undefined;
+    pm.turnStartedAt = Date.now();
+    planMode.onSse({ type: 'session.text.delta', data: { sessionID: 's1', assistantMessageID: 'm1', ordinal: 0, delta: '1. 第一步' } } as never);
+    planMode.onSse({ type: 'session.execution.succeeded', data: { sessionID: 's1' } } as never);
+    expect(of(planEvents, 'plan.update')).toHaveLength(0);
+    await planMode.dispose();
+
+    // 普通工具的完整序列（started → called → success）同样不产 plan.update。
+    const tool = makeOpencode();
+    tool.feed({ type: 'session.tool.input.started', data: { assistantMessageID: 'm1', id: 'call_read_1', name: 'read' } });
+    tool.feed({ type: 'session.tool.called', data: { assistantMessageID: 'm1', id: 'call_read_1', name: 'read', input: { path: 'a.ts' } } });
+    tool.feed({ type: 'session.tool.success', data: { assistantMessageID: 'm1', id: 'call_read_1', name: 'read', metadata: { todos: [{ content: '伪造待办', status: 'pending' }] } } });
+    expect(of(tool.events, 'plan.update')).toHaveLength(0);
+    await tool.dispose();
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    // opencode 于 v1→v2 替换时移出：v2 把 `todowrite` 列入 REMOVED_TOOLS、
-    // `/session/{id}/todo` 返回 404、`todo.updated` 事件不存在 → 该面已 unsupported。
+    // opencode 2.2.2 接入：2.1.0+ 的 `todowrite` 成功帧 → plan.update（待办行条，
+    // 无 plan.document）；先前的「v2 无待办面」结论已随上游 2.2.2 失效。
     // dsh 2026-10-02 接入：`todo/write` 全量快照 → plan.update（无 plan.document）。
     // omp 2026-10 接入：plan 不可达 → `todo_reminder` → plan.update（无 plan 模式）。
-    const covered: EngineId[] = ['kimi', 'codex', 'omp', 'claude', 'dsh'];
+    const covered: EngineId[] = ['kimi', 'codex', 'omp', 'claude', 'dsh', 'opencode'];
     const missing = nativesOf('planStream').filter((e) => !covered.includes(e));
     expect(missing, `planStream 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无原生计划通道）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].planStream.state === 'unsupported');
-    // pi 核心无计划模式/计划通道（与 antigravity/opencode 同列）。
-    expect(unsupported.sort()).toEqual(['antigravity', 'opencode', 'pi']);
+    // pi 核心无计划模式/计划通道（与 antigravity 同列；opencode 已随 2.2.2 转 native）。
+    expect(unsupported.sort()).toEqual(['antigravity', 'pi']);
   });
 
   it('★ 变异自检：计划文本被当普通正文投递（无 plan.document）必须判红', () => {

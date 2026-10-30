@@ -1,0 +1,5 @@
+{
+  "description": "opencode 2.2.2 todowrite 真帧回放：name 只在 input.started、success 只有 metadata.todos —— 防上游把 name 补进/搬走、或把 todos 从 metadata 搬到 content 摘要导致待办条静默消失（不报错）。",
+  "engineVersion": "2.2.2",
+  "normalizer": "opencode.onSse"
+}
