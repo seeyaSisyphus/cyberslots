@@ -42,7 +42,6 @@ import {
   isRemoteVisible,
   pathBaseName,
   pathKey,
-  resolveHiddenModelsDeltaPatch,
   sessionProjectKey,
   type EngineInfo,
   type PublicSettings,
@@ -97,7 +96,6 @@ import {
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
 import { mergeRaceSettingsPatch, RACE_ADOPT_STRATEGIES, RACE_PRE_JUDGE_MODES } from '@shared/raceSettings';
-import { builtinAgentSwitchEngines, builtinAgentTakeoverEngines, changedSubagentRoleEngines } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { SUBAGENT_APPLY_RPC } from '@shared/subagentApply';
 import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
@@ -123,7 +121,7 @@ import { actCronRail, attachCronRail } from '../cron/rail';
 import { buildRemoteTurnOutline, sliceRemoteMessages, tailRemoteMessages } from './sessionMessageReads';
 import type { NotificationCenter } from '../notify/NotificationCenter';
 import { log, writeMobileLogs, type LogData, type RendererLogEntry } from '../log/logger';
-import { setMainLang } from '../i18n';
+import { createApplicationServices, type ApplicationServices } from '../composition/application';
 import { UntrustedWorkspaceError, trustService } from '../trust/trustService';
 import { DeviceRegistry, RemoteError } from './deviceRegistry';
 import type { ApprovalTracker } from './approvalTracker';
@@ -841,8 +839,23 @@ export class RpcHandler {
          *  缺省时回落到 getSharedSkillService(settings) 的同一单例（串行保存队列 +
          *  回执 ledger 的唯一性由它承载）；桌面主进程正常路径应注入该单例。 */
         skillService?: SkillService;
+        /** 可选：应用服务层实例（桌面 IPC 与手机 RPC 共用同一业务实现）。
+         *  缺省时经 composition 唯一工厂兜底（测试/容错构造），不复制业务逻辑；
+         *  生产入口 `main/index.ts` 显式注入同一实例。 */
+        application?: ApplicationServices;
     },
   ) {}
+
+  /** 缺省 application 的兜底实例（仍走 composition 唯一工厂，懒建一次）。 */
+  private fallbackApplications?: ApplicationServices;
+
+  /** 应用服务入口：显式注入优先，缺省回落到同一工厂的兜底实例。 */
+  private applications(): ApplicationServices {
+    return (this.fallbackApplications ??= createApplicationServices({
+      settings: this.deps.settings,
+      sessions: this.deps.sessions,
+    }));
+  }
 
   /** engine.listAvailable 数据源（remoteService 转发用）。 */
   async engineList(force: boolean): Promise<EngineInfo[]> {
@@ -2168,30 +2181,11 @@ export class RpcHandler {
     const before = this.deps.settings.get();
     const sanitized = sanitizeRemotePublicPatch(params, before);
     if (!sanitized) throw new RemoteError(-32602, 'invalid_params');
-    // 增量命令字段 → 最终数组（对**权威当前值** before 合并），并剥离命令键。
-    // 与桌面 IPC.settingsSet 共用 @shared 的同一份实现：少接一条就会出现「一端改了、
-    // 另一端静默不生效」，或 delta 键漏进 settings.json。
-    const patch = resolveHiddenModelsDeltaPatch(before, sanitized);
-    const next = this.deps.settings.set(patch);
-    if (patch.language !== undefined) setMainLang(next.language);
-    // 与桌面 IPC.settingsSet 同一条副作用链：手机改引擎级子代理配置，必须立刻推给
-    // 活跃 adapter（claude 回合边界热下发）并排队落地（codex/omp 空闲即挂起、
-    // opencode/kimi 全空闲换代重启）——少了这一步，桌面上跑着的会话会继续吃旧配置。
-    if (patch.subagentRoles !== undefined) {
-      this.deps.sessions.refreshSubagentRoles(changedSubagentRoleEngines(before.subagentRoles, next.subagentRoles));
-    }
-    // 引擎内置代理开关（进程级 env）：与桌面 IPC.settingsSet 同一条副作用链 ——
-    // 少了这一步，手机改了开关，桌面上活跃的 claude 会话会继续按旧 env 跑。
-    if (patch.builtinAgentSwitches !== undefined || patch.builtinAgentTakeovers !== undefined) {
-      const engines = new Set<EngineId>([
-        ...builtinAgentSwitchEngines(before.builtinAgentSwitches, next.builtinAgentSwitches),
-        ...builtinAgentTakeoverEngines(before.builtinAgentTakeovers, next.builtinAgentTakeovers),
-      ]);
-      if (engines.size) this.deps.sessions.refreshBuiltinAgentOverrides([...engines]);
-    }
-    if (patch.kimiSubagentModel !== undefined && JSON.stringify(before.kimiSubagentModel) !== JSON.stringify(next.kimiSubagentModel)) {
-      this.deps.sessions.requestSubagentApply('kimi');
-    }
+    // 公共写入链（权威 before / 增量命令字段落成最终数组 / 落库 / 语言·子代理·
+    // 内置代理·kimi·费率副作用）收口在应用服务层，与桌面 `IPC.settingsSet` 共用
+    // 同一实现；这里只保留 RPC 专属的派生投影副作用（目录缓存作废 + runtime 重推）
+    // 与跨端广播。
+    const { next } = this.applications().settings.update(sanitized);
     this.applyHiddenModelsSideEffects(before, next);
     this.broadcastSettings(next);
     return toPublicSettings(next);

@@ -128,7 +128,7 @@ const GATES = {
     args: ['scripts/airspace-guard.mjs', '--check-allowlist'],
   },
   'deps:selftest': {
-    label: '依赖方向门禁自检（D1–D8 正反例 + 棘轮三态）',
+    label: '依赖方向门禁自检（D1–D9 正反例 + 棘轮三态）',
     cmd: process.execPath,
     args: ['scripts/check-deps.mjs', '--selftest'],
   },

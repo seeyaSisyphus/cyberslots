@@ -3,11 +3,11 @@
  * Window management, single-instance lock, engine lifecycle & cleanup.
  */
 
-import { app, BrowserWindow, globalShortcut, Menu, nativeImage, powerMonitor, shell, Tray } from 'electron';
+import { app, BrowserWindow, Menu, nativeImage, powerMonitor, shell, Tray } from 'electron';
 import { installPreviewProtocol, isAllowedPreviewFrameUrl, registerPreviewScheme, sanitizePreviewUrl } from './preview/PreviewProtocol';
 import { copyFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 
 import { logDataDirResolution, processPendingOldDataDir, resolveUserDataDir } from './config/dataDir';
 import { migrateDataDirSchemas, VERSIONED_FILES } from './config/schemaVersion';
@@ -36,6 +36,7 @@ import { initNotificationCenter, notificationCenter } from './notify/Notificatio
 import { ensureContextMenuRegistration } from './platform/contextMenu';
 import { setPersistErrorNotifier } from './util/atomicFile';
 import { initRemoteSafely, registerRemoteIpc } from './remote';
+import { createApplicationServices } from './composition/application';
 import { toPublicSettings } from './remote/settingsProjection';
 import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
@@ -683,6 +684,10 @@ function startApp(): void {
     sessions.setRaceActiveResolver((sessionId) =>
       raceForUsage.list().some((g) => g.parentSessionId === sessionId && isRaceActive(g)),
     );
+    // 应用服务层（唯一实例）：桌面 IPC 与手机 RPC 共用同一份业务实现。必须在
+    // sessions/cron/race 就绪后、remote 与 registerIpc 之前创建；两条传输层入口
+    // 只消费它，不得各自再 new（否则双端行为会再次分叉）。
+    const application = createApplicationServices({ settings, sessions });
     webBrowser = new WebBrowserService(settings);
     // 缩放落地回调：内置浏览器的弹出窗 chrome 让位与 dock 内嵌 view 都按 DIP 摆，
     // 而 zoom 变化**不发任何事件**（实测 zoom-changed / resize 均不触发），
@@ -805,6 +810,9 @@ function startApp(): void {
       // 否则注册表单例/投影状态会出现两份视图。rpcHandler 在缺省时虽能按同一
       // settings 自建门面，但那只是容错兜底，正常运行一律走这里注入的实例。
       skillService,
+      // 应用服务层实例（与桌面 registerIpc 是同一个）：手机 RPC 的设置写入与桌面
+      // IPC 共用同一份业务实现，不在 rpcHandler 内重复拼装。
+      application,
       getMainWindow: () => mainWindow,
       // 手机端改公开设置（settings.update）→ 推给桌面渲染层重载 settings：
       //  否则桌面持有旧快照，下次写设置（如引擎默认卡片）会把手机端改动整表写回。
@@ -912,6 +920,9 @@ function startApp(): void {
       (progress) => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.engineCliUpdateProgress, progress);
       },
+      // 应用服务层实例（与 initRemoteSafely 是同一个）：settingsSet 与手机
+      // settings.update 走同一份业务实现。
+      application,
     );
     // 自定义协议 handler 需在 ready 后安装（scheme 权限已在启动阶段注册）。
     installPreviewProtocol();
