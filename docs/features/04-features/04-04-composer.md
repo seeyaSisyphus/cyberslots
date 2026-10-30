@@ -54,6 +54,10 @@
   - **左侧 20px 业务类别图标统一**：待办行（`PlanWidget.tsx`）移除左侧折叠箭头，归位为 20px 居中插槽内的 `<ListTodo size={12}>`（会话运行中点亮为 `<BrandSpinner size={12}>`）；队列明细行（`queueVis`）左侧补齐 `<ListOrdered size={12}>`；全量行条（待办、队列、后台任务、影子 Git、塔、变更、工作流）左列绝对同轴对齐，文本首字垂直残差 0px。
   - **右侧统一标准手风琴旋转体系**：彻底移除冗余双箭头；所有原地展开行条（待办 `PlanWidget.tsx`、后台任务 `BackgroundRailPill.tsx`、队列 `SessionPage.tsx`、影子 Git `ShadowGitPill.tsx`、塔 `TowerPill.tsx`）右侧指示符统一采用 `<ChevronRight size={12}>`，收起态全员恒定精准向右（`›`，与下钻抽屉行条右边缘绝对同轴贯通），展开时顺时针旋转 90° 平滑指向下方撑开的内容清单（`rotate-90` $\rightarrow$ `⌵`），与正文思考/命令折叠全局心智 100% 同构。
   - **测试与契约闭环**：契约 49 正式确立「左侧 20px 类别图标同轴 + 右侧收起恒向右 `›`、展开顺时针转 90° 指向下 `⌵`」公理；`PlanWidget.test.tsx` 补齐断言守卫：未展开时无 `rotate-90`、展开后带 `rotate-90`。定向 8 套件 75 例全绿；`npm run typecheck:mobile` 通过。
+- **移动端等待发送队列类别图标与回合目录解耦 + 去金色高亮（2026-10-30 追加，功能设计遗漏收口，契约 49 修订）**：用户附手机端截图报障「等待发送怎么和回合目录一样图标，而且不需要金色图标吧」。核对确认：此前 2026-10-29 类别图标统一时，等待发送队列（`queueVis`）左侧误配了 `<ListOrdered size={12}>`（有序列表），与标题操作菜单内的「回合目录」（`TurnOutlineSheet`）入口完全撞图；且图标外层挂载了 `text-accent`（金色高亮），在待命状态下呈现不必要的报警/主操作强调色，破坏了 TopRails 整体中性微状态条的沉静质感。收口落地：
+  - **图标解耦与同构**：等待发送队列类别图标替换为 `<Clock size={12} />`（时钟图标），与桌面端 Composer 队列排队徽标及移动端输入框 busy 态发送钮（`Ic name="clock"`）保持跨端跨状态同构，准确表达「排队等待发送」时间语义，彻底消除与「回合目录」清单图标的歧义混淆。
+  - **色彩中性化**：移除 `text-accent`，统一接入 `RailIconSlot className="text-ink-soft"`，与待办（`ListTodo`）、变更（`FileCode2`）等中性行条保持一致的视觉层级；契约 49 同步更正队列图标为 `Clock`。
+  - **验证**：`mobile/src/pages/SessionPage.queueAnim.test.tsx` 2 例全绿；`SessionPage` 关联 5 套件 22 例全绿；`npm run typecheck:mobile` 与 `npm run typecheck:web` 双通过。`arch-budget-guard` 零增长通过。`agents-md check` 通过。待用户实测。
 - **动态工作流全景抽屉体验终极闭环（2026-10-21 追加，功能设计遗漏与交互体验深度收口）**：
   - **类别前置与光学对齐**：子代理角色类别（`agent.agentType`，如 `Explore` / `plan-critic`）作为核心主属性先于驱动模型名呈现；类别胶囊自带 `px-1`（4px 内边距），挂载 `-ml-1`（-4px 负外边距）精准抵消偏移，使其内部文字首字符严格对齐在 X = 22px 轴线上，与首行任务标题首字符绝对垂直同轴对齐，消除原先向右偏位 4px 的阶梯感；无类别项模型名纯文本首字同样对齐在 22px 轴线，零像素残差。
   - **移动端次行移除残片在途命令**：360px 窄屏下次行空间极度有限，实时工具命令被挤压截断为无意义的破碎省略号（如 `grep -n "u...`），不仅无法阅读还反噬版面；遵从用户裁决彻底移除移动端次行 `lastToolSummary`，将横向视口 100% 归还给模型名（`min-w-0 flex-1 truncate`），消除视觉碎屑；完整实时执行过程统一由右上角 `⤢` 放大按钮呼起的全屏抽屉承载；桌面端视口充裕继续保留。
@@ -134,5 +138,39 @@
 **背景与判据（功能设计遗漏补齐）**：桌面 `SideChatPanel` 手抄 `Composer` 的草稿初始化、卸载写回、图片预览恢复、`composerDrafts` 回退消费等约 177 行；手机 `RaceLaneSheet` / `SubagentTranscript` 的 `StreamRenderContext` 内联字面量让 `RenderItemNode` memo 失效；`useT()` 每次渲染返回新箭头函数，使所有把 `t` 放依赖的 `useMemo` 静默失效。本轮新增 `src/renderer/src/hooks/useComposerDraft.ts`（Composer 与 SideChatPanel 共用草稿/附件/预览层，chip/segments 仍由 Composer 处理），`RaceLaneSheet` / `SubagentTranscript` 的 `ctx` 改 `useMemo`，`mobile/src/i18n/index.ts` 的 `useT()` 包 `useCallback([locale])`。
 
 **验证**：`useComposerDraft.test.tsx` 7 例（含跨会话防串稿与预览回填）、`Composer.draftChips` / `SideChatPanel.undo` / `RaceLaneSheet` / `SubagentTranscript` 全绿；`typecheck` 四端 0 错误。**待用户实测**：主 Composer 与 SideChat 切会话草稿/图片不串；赛马泳道与子代理转录流式滚动不掉帧。
+
+
+## 输入框上方行条栈（TopRails）单一注册表 + 行条壳单一真源 + 进行态星芒环绕（2026-10-30，功能设计遗漏收口，契约 492 / 契约 49 修订）
+
+**背景**：桌面临时行条栈与手机端 rails 卡片里，同一批行条的**顺序 / 可见性 / 分隔线**被平行手写多份，行条行壳（34px 行高、按压反馈、20px 图标槽、右侧微箭头、单向顶线）在每个 pill 里各抄一遍。后果是两件具体事故：① 用户要求「去掉行条点击的背景色变化」时要扫 11 个文件；② 插一条新行条要同步改 O(n) 处前缀 OR 链与布尔守卫，漏一处就留下零子节点的带边框空壳或双重粗线。另有第三件：进行态用 `BrandSpinner` 顶掉类别图标，用户实拍指出「那把类别图标覆盖了」。
+
+### 1. 行条栈注册表（双端各一份）
+
+- **共享件** `src/shared-ui/components/RailStack.tsx`（`scripts/shared-ui-registry.json` 登记，两端 `RailStack.tsx` 仅薄 re-export）：`RailSlot { id, active, render(separator) }`、`visibleRailSlots`、`anyRailSlotActive`、`RailStack`。
+  - **顺序 = 数组下标**（契约 80 的相对序从此是数据，不是注释与调用顺序）；
+  - **可见性 = 每条 `active`**，容器空壳守卫与渲染读同一份（禁止在容器里另列布尔 OR）；
+  - **分隔线 = 可见序号 > 0**，由 `RailStack` 推导后以 `render(separator)` 下发（契约 443 单向顶线），调用点**禁止**再写 `separator={!!a || !!b || …}`。
+- **移动端** `mobile/src/pages/SessionPage.tsx`：13 槽（merge → cron → queue → plan → race → workflow → background → goal → live → tower → shadow → ctx → changes）。删掉 14 项布尔 OR 空壳守卫与 10 处前缀 OR 链；队列槽 `active: queueVis.mounted`（自带 240ms 离场窗口，容器必须随它存活）；合流行与队列行改由 `RailShell` / `RailRowButton` / `RailRow` / `RailChevron` 承载。
+- **桌面端** `src/renderer/src/components/Composer.tsx`（`TopRails`）：12 槽（goal 落尾）。`slot(id, node)` 帮助函数让 `active` 由节点自身推导（同一表达式，无法与渲染漂移），空态由容器 `empty:hidden` 收起，删除 13 条 `!x && !y` 守卫与 13 行 `{cond && <X/>}`。
+
+### 2. 行条壳单一真源（`mobile/src/components/RailRow.tsx` 新增）
+
+`RAIL_TOP_LINE`（`1px solid color-mix(… var(--line) 40% …)`，全仓唯一字面量，`SwipeRail` 同源）/ `RAIL_PRESS`（`active:opacity-70`）/ `RailShell`（单向顶线外框，恒定存在只换 style —— 用条件包裹会让整行在「上方行条出现/消失」时重挂、丢焦点与展开动画）/ `RailRow`（34px 行容器）/ `RailRowButton`（`full` 整宽 · `bare` 行内弹性）/ `RailIconSlot`（20px 居中标定，首字同轴）/ `RailChevron`（收起向右 `›`、展开 `rotate-90`）/ `RailOrbitIcon`。
+
+接入 12 个文件：9 个 pill（Background / Changes / ContextOverflow / Cron / Goal / Live / Plan / ShadowGit / Tower / Workflow）+ `RaceStatusPill`（补 `separator`、去掉唯一一块不透明 `bg-bg-panel`）+ `SessionPage`（合流行、队列行）。按压反馈统一为 `active:opacity-70`，删除 `active:bg-ink/[0.04]` / `active:bg-bg-hover`（触屏 tap 触发的 `:hover` 会粘滞成灰底，契约 357 同源）。
+
+### 3. 进行态星芒环绕（契约 49 修订）
+
+`RailOrbitIcon`：20px 插槽作定位枢轴，`AgentOrbitRing`（28px 虚线星轨 `r=12` + 3 颗错峰公转星芒，`absolute -inset-1` 同心）叠在**类别图标外侧**；星轨外缘 14.2px < 插槽半宽 10 + `gap-1.5` 6，不侵入文字列、首字轴不动。
+
+- 移动端：工作流 `∞`、待办 `ListTodo`、后台任务 `Activity` **恒在**，进行态只叠环绕（旧实现三处都被 `BrandSpinner` 顶掉）；
+- 桌面端：`WorkflowRail` 的 `∞`、`BackgroundRail` 的雷达 **恒在**，进行态 `<AgentOrbitRing size={24} radius={10} starSizes={[1.9,1.5,1.2]}>`；
+- 语义与赛马行条「马 + 行星公转」、子代理卡头「字形 + 星轨」统一：**形意分离，loading 只做叠加不做替换**。
+
+### 4. 门禁
+
+`test/conformance/rails.conformance.test.ts`（9 例，纯判据 + 反例自检）：34px 行高只许出现在 `RailRow.tsx`；行壳按压只许 `active:opacity-*`；顶线字面量唯一；每个 pill 必经行条壳；双端各一份 `railSlots` 且无 `separator={…||…}`；顺序冻结（移动 13 槽 / 桌面 12 槽）；`RailStack` 为 shared-ui 唯一实现；有类别图标的行条必须接 `RailOrbitIcon` / `AgentOrbitRing`。契约 492 在 `scripts/contract-verify.json` 强绑定 `rails.conformance.test.ts` / `RailRow.test.tsx` / `RailStack.test.tsx`。
+
+**验证**：定向 **18 文件 / 162 例全绿**（`RailRow` 5 例、两端 `WorkflowRail` 运行态与失败态、`Composer.cancelSteer` / `Composer.goalRounds` / `SessionPage.sessionRefine` / `SessionPage.worktreeBadge`）；`tsc` web / mobile 0 error；`hooks-guard` / `check-reuse` / `ui-guard(U9)` / `agents-md` / `contract-verify` / `arch-budget` 全绿；arch 预算 `SessionPage.tsx` 分支 1564 → 1471、字节 376996 → 374399（−2.5KB），`Composer.tsx` +471B / +1 语句经 `--accept-regression` 落账（理由写入 `scripts/arch-budget-baseline.json` history）。按契约 417 **未跑桌面全量**。**待用户实测**：手机端 workflow / 待办 / 后台任务行条左侧图标保留 + 外侧星轨环绕、点击与左滑无灰底粘滞；桌面端同一摞行条顺序与单线节奏不变。
 
 > [← 返回总览](../index.md)

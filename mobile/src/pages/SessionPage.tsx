@@ -7,7 +7,7 @@
  *  - ＋ 菜单支持从系统相册选图片 / 从系统文件选择器选文档作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, FileText, Flame, GitBranch, GitMerge, GripVertical, Hand, Image as ImageIcon, ListOrdered, Lock, Maximize2, Mic, Paperclip, Pencil, Pin, Plus, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
+import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, Clock, FileDown, FileText, Flame, GitBranch, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, Maximize2, Mic, Paperclip, Pencil, Pin, Plus, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
 import { useQueueDrag } from '../hooks/useQueueDrag';
@@ -5621,8 +5621,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 className="flex min-w-0 flex-1 items-center gap-1.5 text-left active:bg-ink/[0.04] active:opacity-90 transition rounded-lg"
                 aria-expanded={queueExpanded}
               >
-                <span className="flex h-5 w-5 shrink-0 items-center justify-center text-accent">
-                  <ListOrdered size={12} />
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-soft">
+                  <Clock size={12} />
                 </span>
                 <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
                   等待发送 {shownQueue.length}
