@@ -1039,8 +1039,11 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     }
   });
 
-  it('PATH 找不到 npm 时回退平台 shim，不从全局根挑旧副本', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'cli-update-fallback-'));
+  it('prefix 含空格且 PATH/npm_execpath 都找不到 npm-cli：安装拒绝 shell，返回 npm-failed', async () => {
+    // 契约 408 的安装侧红线：安装参数含用户 prefix，解析不到 npm-cli.js 时
+    // **不得**把参数交给 Windows npm.cmd + shell:true（含空格 prefix 会被 cmd.exe
+    // 拆成多个 argv slot）。prefix/registry 的常量查询仍允许平台 shim 兜底。
+    const tmp = mkdtempSync(join(tmpdir(), 'cli update unsafe install-'));
     const savedPath = process.env.PATH;
     const savedExecPath = process.env.npm_execpath;
     try {
@@ -1051,7 +1054,9 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
       mkdirSync(emptyBin, { recursive: true });
 
       const prefix = join(tmp, 'prefix');
+      expect(prefix).toContain(' ');
       mkdirSync(join(prefix, 'node_modules', '@moonshot-ai', 'kimi-code', 'dist'), { recursive: true });
+      // prefix 下刻意不放 npm-cli.js；stale 全局根也不得被选中。
       npmRoots.value = [join(prefix, 'node_modules'), join(tmp, 'stale', 'node_modules')];
       primeNpm(prefix);
       primeLatest('2.0.0');
@@ -1063,20 +1068,25 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
       delete process.env.npm_execpath;
 
       const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
-      await runEngineCliUpdate('kimi', settings, deps({ readCurrent }));
+      const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent }));
 
+      // prefix/registry 的常量参数仍走平台 shim 兜底（这部分不是用户路径）。
       const fallbackCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
       const calls = spawnSyncStub.fn.mock.calls as [string, string[], { shell?: boolean }?][];
       const prefixCall = calls.find(([, args]) => args.includes('prefix'));
+      const registryCall = calls.find(([, args]) => args.includes('config'));
       expect(prefixCall?.[0]).toBe(fallbackCommand);
+      expect(registryCall?.[0]).toBe(fallbackCommand);
       expect(prefixCall?.[1][0]).toBe('prefix');
-      expect(prefixCall?.[1][0]).not.toBe(staleCli);
       expect(prefixCall?.[2]?.shell).toBe(process.platform === 'win32' ? true : undefined);
 
-      const spec = spawnProbeStub.fn.mock.calls.at(-1)![0] as { command: string; args: string[]; shell?: boolean };
-      expect(spec.command).toBe(fallbackCommand);
-      expect(spec.args[0]).toBe('install');
-      expect(spec.args[0]).not.toBe(staleCli);
+      // 安装阶段不得 spawn 任何进程，尤其不得把含空格 prefix 交给 shell。
+      expect(spawnProbeStub.fn).not.toHaveBeenCalled();
+      expect(res.ok).toBe(false);
+      expect(res.code).toBe('npm-failed');
+      expect(res.message).toMatch(/npm-cli\.js/);
+      expect(res.message).toMatch(/PATH/);
+      expect(res.message).toMatch(/未执行安装|was not run/);
     } finally {
       if (savedPath === undefined) delete process.env.PATH;
       else process.env.PATH = savedPath;

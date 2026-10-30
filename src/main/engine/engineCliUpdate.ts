@@ -1811,8 +1811,13 @@ async function runDirectDownload(engine: EngineId, dp: DirectPlan): Promise<Dire
  *
  * 命令形态统一走 `npmLaunch`（与 `npm prefix -g` / registry 查询同源）：
  * node 运行时优先系统 Node（Electron 跑脚本需 ELECTRON_RUN_AS_NODE，且内置
- * Node 版本可能过老 —— 同 resolveKimi 的 node 策略）；npm 自身 CLI 定位不到
- * （非常规分发，如 corepack）时才退回平台 shim。
+ * Node 版本可能过老 —— 同 resolveKimi 的 node 策略）。
+ *
+ * **安装与常量探测的失败分流**：prefix/registry 的参数是内部常量，解析不到
+ * npm-cli.js 时可以退回平台 shim；但 install 参数含用户 `--prefix <path>`，
+ * 解析不到 CLI 时**绝不**交给 Windows `npm.cmd` + `shell:true`（含空格 prefix
+ * 会被 cmd.exe 拆成多个 argv slot，契约 408）。此时不 spawn 任何进程，直接返回
+ * npm-failed，由上层如实回报「未执行安装」。
  *
  * 失败诊断：自定义 registry（国内镜像等）可能缺包或未同步，安装失败时把 registry
  * 与 npm 错误尾部一并落日志 —— 否则只剩一句 ETARGET，无法区分「版本不存在」与
@@ -1838,11 +1843,31 @@ function spawnNpmInstall(plan: NpmUpdatePlan): Promise<SpawnProbeResult> {
   ];
   const launch = npmLaunch(args, plan.prefix);
 
+  if (!launch.viaNpmCli) {
+    // 不执行任何进程：没有 npm-cli.js 时唯一能启动 npm 的形态是平台 shim
+    // （Windows 必须 shell:true），而 install 参数含用户 prefix —— 含空格路径
+    // 会被 cmd.exe 拆分，宁可不升级也不能破坏契约 408。
+    log.warn('engine.update', 'npm install skipped: no safely executable npm-cli.js', {
+      engine: plan.engine,
+      package: plan.package,
+      prefix: plan.prefix,
+    });
+    return Promise.resolve({
+      status: null,
+      stdout: '',
+      stderr: L(
+        '找不到可安全执行的 npm-cli.js，未执行安装；请修复 npm 安装或 PATH 后重试',
+        'Could not find a safely executable npm-cli.js; installation was not run. Repair the npm installation or PATH and retry.',
+      ),
+      timedOut: false,
+      error: 'npm-cli-not-found',
+    });
+  }
+
   return spawnProbe(
     {
       command: launch.command,
       args: launch.args,
-      ...(launch.shell ? { shell: true } : {}),
       ...(launch.env ? { env: launch.env } : {}),
     },
     NPM_INSTALL_TIMEOUT_MS,
@@ -1850,18 +1875,12 @@ function spawnNpmInstall(plan: NpmUpdatePlan): Promise<SpawnProbeResult> {
     // 如果失败且不是官方 registry，记录警告以便上层给出友好提示
     if (res.status !== 0 && !isOfficialRegistry) {
       const detail = res.stderr || res.stdout;
-      log.warn(
-        'engine.update',
-        launch.viaNpmCli
-          ? 'npm install failed; custom registry may lack package'
-          : 'npm install failed via fallback; custom registry may lack package',
-        {
-          engine: plan.engine,
-          package: plan.package,
-          registry,
-          detail: detail?.slice(0, 500),
-        },
-      );
+      log.warn('engine.update', 'npm install failed; custom registry may lack package', {
+        engine: plan.engine,
+        package: plan.package,
+        registry,
+        detail: detail?.slice(0, 500),
+      });
     }
     return res;
   });
