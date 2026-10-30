@@ -63,10 +63,12 @@ const SHARED_DIR = 'src/shared';
  *  - `src/shared`    —— 跨端共用的纯逻辑；
  *  - `src/main/util` / `src/main/infra` —— 主进程侧基础设施（如 sleep / handleIpc /
  *    readJsonFile / GrantMemory）：它们带 node/electron 依赖，进不了 shared，
- *    但同样必须全仓唯一（否则又是「抄一份、改一处漏一处」）。
- * 名单内符号出现在这三处之外即违规。
+ *    但同样必须全仓唯一（否则又是「抄一份、改一处漏一处」）；
+ *  - `src/main/platform` —— 平台叶子（进程树 / shell / npm 可执行 / PATH 条目）：
+ *    同样属于主进程基础设施，消费者只许 import。
+ * 名单内符号出现在这四处之外即违规。
  */
-const SINGLE_SOURCE_ROOTS = ['src/shared', 'src/main/util', 'src/main/infra'];
+const SINGLE_SOURCE_ROOTS = ['src/shared', 'src/main/util', 'src/main/infra', 'src/main/platform'];
 
 /**
  * R1 denylist：这些符号的实现只允许出现在 src/shared/。
@@ -114,6 +116,7 @@ const REPEAT_DENYLIST = [
   'pathNameKey',
   'pathIdentityKey',
   'canonicalPathKey',
+  'canonicalPathOf',
   'isPathWithinIdentity',
   // 已完全收口的旧具名实现（同批迁移后全仓零副本；再出现即第二套身份键）
   'samePathLoose',
@@ -252,6 +255,13 @@ const REPEAT_DENYLIST = [
   'sleep',
   'withDeadline',
   'findFreePort',
+  // 平台叶子（真源 src/main/platform）：进程树 / shell profile / npm 可执行与
+  // PATH 条目只允许一份实现；消费者（killTree / engineCliUpdate / npmGlobal /
+  // systemNode）只许 import。
+  'killProcessTree',
+  'resolveShellProfile',
+  'resolveNpmCliJs',
+  'pathEntriesFor',
   'readJsonFile',
   'handleIpc',
   'summarizeIpcArgs',

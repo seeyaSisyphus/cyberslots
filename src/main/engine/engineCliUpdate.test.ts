@@ -349,6 +349,24 @@ describe('computeEngineCliPlan — 状态判定', () => {
     expect(plan?.prefix).toBe(PREFIX);
   });
 
+  it('UNC 形态入口不再被绝对性判据漏掉', async () => {
+    npmRoots.value = ['\\\\server\\share\\npm-global\\node_modules'];
+    primeNpm('\\\\server\\share\\npm-global');
+    primeLatest('2.0.0');
+    resolveStub.kimi = {
+      command: '\\\\server\\share\\npm-global\\node_modules\\@moonshot-ai\\kimi-code\\dist\\main.mjs',
+      args: [],
+    };
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'kimi',
+      settings,
+      currentVersion: '1.0.0',
+      force: true,
+    });
+    expect(info.state).toBe('outdated');
+    expect(plan?.prefix).toBe('//server/share/npm-global');
+  });
+
   it.skipIf(process.platform === 'win32')('POSIX npm 根：大小写不同不是同一安装（不得无条件小写）', async () => {
     const lower = join(tmpdir(), `cs-npm-case-${process.pid}`);
     npmRoots.value = [`${lower}/node_modules`];

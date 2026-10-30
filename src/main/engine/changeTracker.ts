@@ -74,7 +74,7 @@ import type { SessionChangeDiff, SessionChangeEntry, SessionRevertResult, UndoPr
 import type { ShadowGitSettings, ShadowRefusal, ToolCallStatus } from '@shared/types';
 import { isVirtualPath } from '@shared/virtualPath';
 import { log } from '../log/logger';
-import { isAbsolutePath, pathKeyOf, pathOps, relativePath } from '../util/pathFlavor';
+import { isAbsolutePath, pathKeyOf, pathOpsForPaths, relativePath } from '../util/pathFlavor';
 import type { EditReceipt } from './fileMutationRisk';
 import { ShadowGit, gitBlobHashHex } from './shadowGit';
 import type { FileStatus } from './shadowGit';
@@ -760,8 +760,8 @@ export class ChangeTracker {
    *  为键 —— 不归一会出现同一文件多份键（清单双行、回退摘不掉账）。
    *  绝对性与 join 共用同一 flavor（Windows 形态在 Linux 宿主也走 win32）。 */
   private canonicalAbs(root: string, rawPath: string): string {
-    const abs = isAbsolutePath(rawPath) ? rawPath : pathOps(root, rawPath).join(root, rawPath);
-    return pathOps(root, abs).join(root, normRel(root, abs));
+    const abs = isAbsolutePath(rawPath) ? rawPath : pathOpsForPaths(root, rawPath).join(root, rawPath);
+    return pathOpsForPaths(root, abs).join(root, normRel(root, abs));
   }
 
   /** 标记本会话编辑过某文件（fileChange 事件驱动）；重复编辑刷新最后编辑 ts。

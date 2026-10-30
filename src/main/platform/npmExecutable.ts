@@ -24,6 +24,8 @@
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { posix, win32, type PlatformPath } from 'node:path';
 
+import { pathEntriesFor } from './processEnv';
+
 export type NpmPlatform = NodeJS.Platform;
 
 export interface NpmCommand {
@@ -84,15 +86,6 @@ export function npmPathShimNames(platform: NpmPlatform = process.platform): stri
 
 function pathOpsFor(platform: NpmPlatform): PlatformPath {
   return platform === 'win32' ? win32 : posix;
-}
-
-function pathEntries(env: NodeJS.ProcessEnv, platform: NpmPlatform): string[] {
-  const raw = env.Path ?? env.PATH ?? '';
-  const delimiter = platform === 'win32' ? ';' : ':';
-  return raw
-    .split(delimiter)
-    .map((p) => p.trim().replace(/^"|"$/g, ''))
-    .filter(Boolean);
 }
 
 function defaultReadTextFile(path: string, maxBytes: number): string | undefined {
@@ -163,7 +156,11 @@ function npmCliFromShim(
 
   const text = options.readTextFile(real, NPM_SHIM_MAX_BYTES);
   if (!text) return undefined;
-  return extractNpmCliPath(text, options.ops.dirname(shim), options.ops);
+  const extracted = extractNpmCliPath(text, options.ops.dirname(shim), options.ops);
+  // 文本 shim 只是「声称」它执行哪个脚本；提取到的路径必须真实存在。损坏 shim
+  // 若返回死路径，调用方会 spawn `node <不存在脚本>`；这里返回 undefined 让它
+  // 回退平台 shim（且仍不跳到 PATH 更靠后的另一份 npm）。
+  return extracted && options.fileExists(extracted) ? extracted : undefined;
 }
 
 /**
@@ -183,7 +180,7 @@ function resolveNpmCliFromPath(
   },
 ): string | undefined {
   const ops = pathOpsFor(platform);
-  for (const dir of pathEntries(env, platform)) {
+  for (const dir of pathEntriesFor(env, platform)) {
     let shimFound = false;
     for (const name of npmPathShimNames(platform)) {
       const shim = ops.join(dir, name);

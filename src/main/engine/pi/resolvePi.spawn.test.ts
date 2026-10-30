@@ -201,6 +201,18 @@ describe('resolvePi · 真实 spawn 参数保真', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('PATH 条目带成对引号仍能命中（pathEntriesFor 去引号，顺序不变）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pi-path-quoted-'));
+    try {
+      const name = process.platform === 'win32' ? 'pi.cmd' : 'pi';
+      const entry = join(dir, name);
+      writeFileSync(entry, '');
+      expect(findPiOnPath({ PATH: `"${dir}"` })).toBe(entry);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('PiTransport · spawn 日志摘要（不落正文/路径）', () => {

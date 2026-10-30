@@ -420,7 +420,7 @@ describe('L16-L19 routeSlashPrompt(expandForFacts) · 注册表同名项按条�
 });
 
 describe('markManaged 路径身份', () => {
-  it('symlink realpath 落在 managedRoot 内 → managed=true（realpath + 词法身份同源）', async () => {
+  it('symlink realpath 落在 managedRoot 内 → managed=true（realpath + 词法身份同源）', async (ctx) => {
     const managedRoot = join(FX, 'managed-skills');
     const real = join(managedRoot, 'managedProbe');
     mkdirSync(real, { recursive: true });
@@ -430,7 +430,7 @@ describe('markManaged 路径身份', () => {
     try {
       symlinkSync(real, target, 'dir');
     } catch {
-      return; // 环境不允许 symlink
+      ctx.skip('当前环境不允许创建 symlink');
     }
     const items = await listAllGlobalSkills(managedRoot);
     expect(items.find((i) => i.name === 'managedProbe')?.managed).toBe(true);

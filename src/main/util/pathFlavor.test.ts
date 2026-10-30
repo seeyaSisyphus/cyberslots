@@ -10,7 +10,9 @@ import {
   pathKeyOf,
   pathNameKey,
   pathOps,
+  pathOpsForPaths,
   relativePath,
+  stripExtendedPathPrefix,
 } from './pathFlavor';
 
 const winHost = process.platform === 'win32';
@@ -20,9 +22,13 @@ describe('pathFlavor 形态选择', () => {
     expect(isWindowsPath('C:\\work')).toBe(true);
     expect(isWindowsPath('c:/work')).toBe(true);
     expect(isWindowsPath('\\\\server\\share')).toBe(true);
+    expect(isWindowsPath('//server/share')).toBe(true);
     expect(isWindowsPath('/work')).toBe(false);
     expect(pathOps('C:/Work')).toBe(win32);
     expect(pathOps('\\\\server\\share')).toBe(win32);
+    expect(pathOps('//server/share')).toBe(win32);
+    expect(pathOps.length).toBe(1); // 旧公开签名保持单参
+    expect(pathOpsForPaths('/a', 'C:/b')).toBe(win32);
     expect(isAbsolutePath('C:\\work')).toBe(true);
     expect(isAbsolutePath('C:/work')).toBe(true);
     expect(isAbsolutePath('C:work')).toBe(false); // 盘符相对，Windows 上也不是绝对
@@ -53,12 +59,55 @@ describe('pathFlavor 身份键与比较', () => {
     expect(isSamePath('/Work', '/work')).toBe(false);
   });
 
+  it.skipIf(winHost)('POSIX：反斜杠是文件名字符，不折叠成 .. 逃逸', () => {
+    expect(pathKeyOf('/data/work\\..\\..\\etc/passwd')).toBe('/data/work\\..\\..\\etc/passwd');
+    expect(isSamePath('/data/work\\..\\..\\etc/passwd', '/data/work')).toBe(false);
+    expect(isPathWithin('/data/work\\..\\..\\etc/passwd', '/data/work')).toBe(false);
+    // 真正用 `/` 的父级跳转仍会被折叠
+    expect(isPathWithin('/data/work/sub/../../etc/passwd', '/data/work')).toBe(false);
+  });
+
+  it('跨 flavor 不可同键：POSIX 与 Windows 输入先比形态', () => {
+    expect(isSamePath('\\\\', '/')).toBe(false);
+    expect(isSamePath('\\', '/')).toBe(false);
+    expect(isPathWithin('/etc/passwd', '\\\\')).toBe(false);
+    expect(isPathWithin('/etc/passwd', '\\')).toBe(false);
+    expect(isSamePath('C:/Work', '/work')).toBe(false);
+    expect(isPathWithin('C:\\Work\\a', '/work')).toBe(false);
+  });
+
   it('relative 与 root/target 用同一 flavor（C:/Work 与 c:\\work）', () => {
     expect(relativePath('C:/Work', 'c:\\work\\app\\a.ts')).toBe('app\\a.ts');
     expect(relativePath('C:/Work', 'C:/Work')).toBe('');
     expect((relativePath('/Work', '/Work/app/a.ts') ?? '').split(/[\\/]/).join('/')).toBe('app/a.ts');
     // 跨盘符返回绝对 target（交给调用方按「根外」处理），不抛错
     expect(relativePath('C:/Work', 'D:\\other\\a.ts')).toBe('D:\\other\\a.ts');
+  });
+
+  it('relative 跨 flavor / 相对路径 fail closed', () => {
+    expect(relativePath('C:/Work', 'app\\a.ts')).toBeUndefined();
+    expect(relativePath('C:/Work', '/Work/app')).toBeUndefined();
+    expect(relativePath('/Work', 'app/a.ts')).toBeUndefined();
+    expect(relativePath('relative', '/Work')).toBeUndefined();
+  });
+
+  it('extended-length：盘符/UNC 剥前缀后同键；设备命名空间保持绝对', () => {
+    expect(stripExtendedPathPrefix('\\\\?\\C:\\Work')).toBe('C:\\Work');
+    expect(stripExtendedPathPrefix('\\\\?\\UNC\\server\\share\\x')).toBe('\\\\server\\share\\x');
+    expect(stripExtendedPathPrefix('//?/C:/Work')).toBe('C:/Work');
+    expect(isSamePath('C:/Work', '\\\\?\\C:\\Work\\')).toBe(true);
+    expect(isPathWithin('\\\\?\\C:\\Work\\x', 'C:\\Work')).toBe(true);
+    expect(pathKeyOf('\\\\?\\C:\\Work')).toBe('c:/work');
+
+    // Volume / GLOBALROOT 是设备命名空间：绝不能剥成 `Volume{GUID}\…`（相对路径）。
+    const volume = '\\\\?\\Volume{GUID}\\x';
+    const globalRoot = '\\\\?\\GLOBALROOT\\Device\\x';
+    expect(stripExtendedPathPrefix(volume)).toBe(volume);
+    expect(stripExtendedPathPrefix(globalRoot)).toBe(globalRoot);
+    expect(isAbsolutePath(volume)).toBe(true);
+    expect(pathKeyOf(volume).startsWith('//?/volume{guid}/')).toBe(true);
+    expect(isPathWithin('\\\\?\\Volume{GUID}\\x', '\\\\?\\Volume{GUID}')).toBe(true);
+    expect(isSamePath(volume, 'Volume{GUID}\\x')).toBe(false);
   });
 
   it('包含关系：根自身/盘根/UNC/.. 逃逸/前缀不误命中', () => {

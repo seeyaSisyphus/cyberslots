@@ -24,6 +24,7 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join, posix, win32 } from 'node:path';
 
+import { pathEntriesFor } from '../platform/processEnv';
 import { pathKeyOf, pathNameKey } from '../util/pathFlavor';
 
 export interface NpmPackageHit {
@@ -35,15 +36,6 @@ export interface NpmPackageHit {
 export interface NpmGlobalRootsOptions {
   platform?: NodeJS.Platform;
   env?: NodeJS.ProcessEnv;
-}
-
-function pathEntries(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
-  const raw = env.Path ?? env.PATH ?? '';
-  const delimiter = platform === 'win32' ? ';' : ':';
-  return raw
-    .split(delimiter)
-    .map((p) => p.trim().replace(/^"|"$/g, ''))
-    .filter(Boolean);
 }
 
 /** Known global node_modules roots. PATH-derived roots come first so the
@@ -62,7 +54,7 @@ export function npmNodeModulesRoots(options: NpmGlobalRootsOptions = {}): string
     seen.add(key);
     out.push(n);
   };
-  const entries = pathEntries(env, platform);
+  const entries = pathEntriesFor(env, platform);
 
   // 1) Roots derived from PATH entries. These reflect what the shell would
   //    actually execute first; equal versions therefore follow PATH order.

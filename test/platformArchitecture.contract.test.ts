@@ -376,7 +376,7 @@ describe('关键共享 API 全仓单实现', () => {
     { name: 'pathIdentityKey', file: 'src/main/util/pathIdentity.ts' },
     { name: 'canonicalPathKey', file: 'src/main/util/pathIdentity.ts' },
     { name: 'isPathWithinIdentity', file: 'src/main/util/pathIdentity.ts' },
-    { name: 'stripExtendedPathPrefix', file: 'src/main/util/pathIdentity.ts' },
+    { name: 'stripExtendedPathPrefix', file: 'src/main/util/pathFlavor.ts' },
     { name: 'createAutostartFacade', file: 'src/main/platform/autostart/core.ts' },
   ];
 

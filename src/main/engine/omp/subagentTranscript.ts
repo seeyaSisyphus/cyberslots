@@ -174,10 +174,6 @@ export function parseOmpSubagentEntries(
   };
 }
 
-/** 兼容导出：路径包含判定唯一实现见 `util/pathFlavor.isPathWithin`，
- *  参数顺序统一为 `(child, root)`。 */
-export { isPathWithin };
-
 /**
  * 解析并校验转写路径。返回 realpath；任何一步失败返回 undefined（调用方降级为
  * unavailable，绝不读锚外文件）。

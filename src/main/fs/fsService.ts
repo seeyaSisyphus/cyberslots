@@ -15,10 +15,11 @@ import { app, BrowserWindow, dialog, shell } from 'electron';
 
 import type { FileContent, FsCreateKind, FsNode, FsSearchFileHits, FsSearchHit, FsSearchRequest, FsSearchResult, GitBaseContent, OpenerAvailability, OpenerId, OpenTarget } from '@shared/ipc';
 import type { FsGuardRule, SessionMeta } from '@shared/types';
-import { isBrowserDocumentPath, isPathInsideAnyRoot } from '@shared/localLinks';
+import { isBrowserDocumentPath } from '@shared/localLinks';
 import { rootAffinityOf, sessionRootsOf } from '@shared/sessionRoots';
 import { L } from '../i18n';
 import { log } from '../log/logger';
+import { isPathWithin } from '../util/pathFlavor';
 import { assertFsEditAllowed, realpathResolved } from './guard';
 
 const execFileAsync = promisify(execFile);
@@ -236,10 +237,10 @@ export async function resolveSessionWorkspaceFile(
   const raw = rawPath.trim();
   // 绝对路径先归一化 `..` 再判界：`root\..\secret` 的词法前缀看起来仍在根内。
   const target = isAbsolute(raw) ? resolve(raw) : raw;
-  if (isAbsolute(raw) && !isPathInsideAnyRoot(target, roots)) return null;
+  if (isAbsolute(raw) && !roots.some((root) => isPathWithin(target, root))) return null;
   const hit = await resolveWorkspaceFileInRoots(roots, target);
   // 纵深防御：相对直拼可能带 `..` 逃逸，命中结果必须仍落在会话根集合内。
-  if (!hit || !isPathInsideAnyRoot(hit.path, roots)) return null;
+  if (!hit || !roots.some((root) => isPathWithin(hit.path, root))) return null;
   return hit.path;
 }
 
@@ -783,7 +784,7 @@ export async function openIn(target: OpenTarget, path: string): Promise<void> {
       const target = isScheme ? raw : pathToFileURL(resolve(raw)).href;
       try {
         await shell.openExternal(target);
-      } catch (err) {
+      } catch {
         throw new Error(L(`无法调用系统默认浏览器打开：${path}`, `Could not open in default browser: ${path}`));
       }
       return;

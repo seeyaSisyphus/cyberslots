@@ -75,7 +75,7 @@ import type {
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { npmShimSuffixes, resolveNpmCliJs, resolveNpmCommand } from '../platform/npmExecutable';
-import { isPathWithin, isSamePath, relativePath } from '../util/pathFlavor';
+import { isAbsolutePath, isPathWithin, isSamePath, relativePath } from '../util/pathFlavor';
 import { invalidateAllCliVersionProbes } from './cliVersionProbe';
 import { invalidateEngineConfigVersionCache } from '../config/engineConfigs';
 import { clearPiCatalog } from './pi/piCatalog';
@@ -389,8 +389,9 @@ function anchorCandidates(spec: ResolvedSpec): string[] {
   if (spec.managedRoot) out.push(spec.managedRoot);
   for (const p of [spec.command, ...spec.args]) {
     if (!p) continue;
-    // 只看绝对路径（相对/裸命令名交给 PATH，不可锚定）。
-    if (!/^[a-zA-Z]:[\\/]/.test(p) && !p.startsWith('/')) continue;
+    // 只看绝对路径（相对/裸命令名交给 PATH，不可锚定）。用共享判据同时覆盖
+    // 盘符、POSIX 根与 UNC（旧实现只认盘符/正斜杠会漏掉 UNC 入口）。
+    if (!isAbsolutePath(p)) continue;
     out.push(p);
   }
   return out;

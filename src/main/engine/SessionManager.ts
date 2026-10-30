@@ -131,7 +131,7 @@ import {
   workspacePathKey,
 } from '../workspace/workspacePaths';
 import { resolveWorkspaceName } from '@shared/workspaceName';
-import { isPathInsideAnyRoot } from '@shared/localLinks';
+import { isPathWithin } from '../util/pathFlavor';
 import { assertAutomatedPromptAllowed, automatedPromptBlockingStatus, type PromptOrigin } from './automatedPromptGuard';
 import { collectImagePaths, degradeOnDeadline, throwIfAborted, transcribeForModel, transcribeHistoryImages, type DescribeImageOptions, type HistoryImageOutcome, type VisionTranscribeResult } from './visionBridge';
 import { inlineImageMime } from './attachments';
@@ -5130,7 +5130,7 @@ export class SessionManager {
   private changePathInsideSession(meta: SessionMeta, path: string): boolean {
     if (!path) return false;
     const roots = this.effectiveWorkspaceRoots(meta);
-    return roots.length > 0 && isPathInsideAnyRoot(path, roots);
+    return roots.some((root) => isPathWithin(path, root));
   }
 
   /** 本会话 AI 编辑过的文件清单（含 +/- 与变更类型）。

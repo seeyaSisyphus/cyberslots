@@ -66,7 +66,7 @@ describe('ClaudeAdapter init.cwd 路径身份', () => {
     expect(cwdDetails()).toEqual(['surface:init.cwd:Y:/Work']);
   });
 
-  it('realpath：软链与目标同身份，不误报', () => {
+  it('realpath：软链与目标同身份，不误报', (ctx) => {
     const base = mkdtempSync(join(tmpdir(), 'cs-claude-cwd-'));
     tempDirs.push(base);
     const real = join(base, 'real');
@@ -77,7 +77,7 @@ describe('ClaudeAdapter init.cwd 路径身份', () => {
       symlinkSync(real, link, 'dir');
       linked = true;
     } catch {
-      // Windows 无权限建链接时跳过
+      ctx.skip('当前环境不允许创建 symlink（Windows 权限）');
     }
     if (!linked) return;
     const as = makeAdapter(real);

@@ -14,8 +14,8 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { isPathWithin } from '../../util/pathFlavor';
 import {
-  isPathWithin,
   OMP_SUBAGENT_TRANSCRIPT_MAX_BYTES,
   OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES,
   parseOmpSubagentEntries,

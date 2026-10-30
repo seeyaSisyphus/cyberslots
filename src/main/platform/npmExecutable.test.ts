@@ -6,7 +6,7 @@
  *  - PATH 解析必须按 PATH 顺序命中用户实际执行的 npm，绝不从任意 npm 全局根
  *    挑一份旧副本（否则 `npm prefix -g` / registry 读数会错，升级计划随之漂移）。
  */
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -157,6 +157,29 @@ describe.skipIf(process.platform === 'win32')('resolveNpmCliJs — PATH 顺序�
       expect(
         resolveNpmCliJs({ platform: 'linux', env: { PATH: `${brokenBin}:${second.binDir}` } }),
       ).toBeUndefined();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('文本 shim 指向不存在的 npm-cli.js → undefined（不发死路径，也不跳到第二份）', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'npm-exec-dead-cli-'));
+    try {
+      const brokenBin = join(tmp, 'broken', 'bin');
+      mkdirSync(brokenBin, { recursive: true });
+      writeFileSync(
+        join(brokenBin, 'npm'),
+        '#!/bin/sh\nbasedir=$(dirname "$0")\nexec node "$basedir/../lib/node_modules/npm/bin/npm-cli.js" "$@"\n',
+      );
+      const second = installPosixNpm(join(tmp, 'b'));
+      const missingCli = join(tmp, 'broken', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+
+      const result = resolveNpmCliJs({
+        platform: 'linux',
+        env: { PATH: `${brokenBin}:${second.binDir}` },
+        fileExists: (p) => p !== missingCli && existsSync(p),
+      });
+      expect(result).toBeUndefined();
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

@@ -62,6 +62,12 @@ describe('remoteFs 会话边界', () => {
     expect(() => resolveSessionFs(root, '/etc/../etc/hosts')).not.toThrow();
   });
 
+  it.skipIf(win)('POSIX：反斜杠是文件名字符，不得借 \\..\\ 逃出会话根', () => {
+    const m = meta({ cwd: '/data/work' });
+    expect(() => resolveSessionFs(m, '/data/work\\..\\..\\etc/passwd')).toThrow();
+    expect(() => resolveSessionFs(m, '/data/work/sub/../a.ts')).not.toThrow();
+  });
+
   it('fallback：workspaceRoots 为空时回退 cwd', () => {
     const m = meta({ cwd: win ? 'C:\\work' : '/work', workspaceRoots: undefined });
     expect(sessionRootsOf(m)).toEqual([win ? 'C:\\work' : '/work']);

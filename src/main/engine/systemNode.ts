@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 
+import { pathEntriesFor } from '../platform/processEnv';
 import { pathKeyOf } from '../util/pathFlavor';
 
 let cachedNode: string | null | undefined;
@@ -59,14 +60,11 @@ export function findSystemNode(options: SystemNodeLookupOptions = {}): string | 
   const fileExists = options.fileExists ?? existsSync;
 
   const ops = platform === 'win32' ? win32 : posix;
-  const pathDelimiter = platform === 'win32' ? ';' : ':';
   const exe = platform === 'win32' ? 'node.exe' : 'node';
   const selfKey = pathKeyOf(execPath);
   const usable = (candidate: string): boolean => fileExists(candidate) && pathKeyOf(candidate) !== selfKey;
 
-  const pathValue = env.PATH ?? env.Path ?? '';
-  for (const dir of pathValue.split(pathDelimiter)) {
-    if (!dir) continue;
+  for (const dir of pathEntriesFor(env, platform)) {
     const candidate = ops.join(dir, exe);
     // 排除指向 Electron 自身（例如在某些特殊环境下 Electron.exe 伪装或链接为 node）
     if (usable(candidate)) return candidate;

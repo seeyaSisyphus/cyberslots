@@ -30,12 +30,24 @@ describe('pathIdentity extended-length 前缀', () => {
   it('盘符与 UNC 形态都剥成普通路径', () => {
     expect(stripExtendedPathPrefix('\\\\?\\C:\\Work\\a.ts')).toBe('C:\\Work\\a.ts');
     expect(stripExtendedPathPrefix('\\\\?\\UNC\\server\\share\\a.ts')).toBe('\\\\server\\share\\a.ts');
+    expect(stripExtendedPathPrefix('//?/C:/Work/a.ts')).toBe('C:/Work/a.ts');
     expect(stripExtendedPathPrefix('C:\\Work')).toBe('C:\\Work');
+  });
+
+  it('设备命名空间（Volume / GLOBALROOT）不剥成相对路径', () => {
+    const volume = '\\\\?\\Volume{GUID}\\x';
+    const globalRoot = '\\\\?\\GLOBALROOT\\Device\\x';
+    expect(stripExtendedPathPrefix(volume)).toBe(volume);
+    expect(stripExtendedPathPrefix(globalRoot)).toBe(globalRoot);
+    expect(pathIdentityKey(volume)).toBe(pathKeyOf(volume));
+    expect(isPathWithinIdentity('\\\\?\\Volume{GUID}\\x', '\\\\?\\Volume{GUID}')).toBe(true);
+    expect(isPathWithinIdentity(volume, 'Volume{GUID}\\x')).toBe(false);
   });
 
   it('身份键剥前缀后与普通写法同键（Windows 大小写不敏感）', () => {
     expect(pathIdentityKey('\\\\?\\C:\\Work\\a.ts')).toBe(pathIdentityKey('c:/work/a.ts'));
     expect(pathIdentityKey('\\\\?\\UNC\\Server\\Share\\a.ts')).toBe(pathIdentityKey('\\\\server\\share\\a.ts'));
+    expect(pathIdentityKey('\\\\?\\C:\\Work\\a.ts')).toBe(pathKeyOf('c:/work/a.ts'));
   });
 
   it('包含关系剥前缀后判定，不把 extended 路径误当根外', () => {
@@ -46,7 +58,7 @@ describe('pathIdentity extended-length 前缀', () => {
 });
 
 describe('pathIdentity realpath', () => {
-  it('符号链接与其目标同键；不存在的 Windows 形态路径回落词法 resolve', () => {
+  it('符号链接与其目标同键；不存在的 Windows 形态路径回落词法 resolve', (ctx) => {
     const base = tempDir('cs-path-identity-');
     const real = join(base, 'real');
     const link = join(base, 'link');
@@ -56,7 +68,7 @@ describe('pathIdentity realpath', () => {
       symlinkSync(real, link, 'dir');
       linked = true;
     } catch {
-      // Windows 无权限建链接时跳过物理段（词法回落仍覆盖）
+      ctx.skip('当前环境不允许创建 symlink（Windows 权限）');
     }
     if (linked) {
       expect(canonicalPathKey(link)).toBe(canonicalPathKey(real));
