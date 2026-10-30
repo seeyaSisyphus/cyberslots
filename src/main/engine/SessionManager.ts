@@ -136,7 +136,8 @@ import { assertAutomatedPromptAllowed, automatedPromptBlockingStatus, type Promp
 import { collectImagePaths, degradeOnDeadline, throwIfAborted, transcribeForModel, transcribeHistoryImages, type DescribeImageOptions, type HistoryImageOutcome, type VisionTranscribeResult } from './visionBridge';
 import { inlineImageMime } from './attachments';
 import { documentExtension, enrichTextWithDocuments } from './documents';
-import { resolveNativeDocumentExtensions } from './documentPolicy';
+import { prepareHandoverDocuments } from './handoverDocuments';
+import { isDocumentNativeForced, resolveNativeDocumentExtensions } from './documentPolicy';
 import { documentFailureCache } from './documentFailureCache';
 import { classifyTurnError, retryDelayMs, TURN_RETRY_TEXT } from './turnRetry';
 import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from './contextOverflowError';
@@ -149,8 +150,8 @@ import { cleanGoalObjective, formatGoalDuration } from '@shared/goal';
 import { advanceGoalClock, type GoalClock } from '@shared/goalDuration';
 import { BG_NOTICE_MAX_NAMES, bgNoticeRender, bgNoticeSeparator, type BgDoneNotice } from '@shared/bgNotice';
 import { formatEngineSwitchTitle, formatEngineSwitchDetail, fullHandoverBlocked, useNativeHandover, type EngineSwitchDividerMode } from '@shared/engineSwitch';
-import { estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistoryFitted, serializeHistoryWithStats, textSeedFits, type SeedStats } from './historySeed';
-import { estimateNativeTranscriptTokens, findClaudeTranscript, planSwitchMeasurement, prepareFileLevelFork, resolveCompactedHistory } from './compactionHistory';
+import { estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistoryWithStats, textSeedFits, type SeedStats } from './historySeed';
+import { estimateNativeTranscriptTokens, findClaudeTranscript, planSwitchMeasurement, prepareFileLevelFork, resolveCompactedHistory, serializeHandoverHistory } from './compactionHistory';
 import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from './sessionCwdBinding';
 import { codecFor, NativeInjectFailure, type NativeCodec, type NativeCodecContext, type NativeCodecStats } from './codec';
 import { readWorkflowAgentTranscript } from './claude/workflowTranscript';
@@ -1461,12 +1462,24 @@ export class SessionManager {
     cwd: string,
     agentPreset?: string,
   ): Promise<import('@shared/raceContext').RaceSessionHandover> {
-    return prepareRaceHandover(snapshot, engine, modelId, cwd, agentPreset, {
+    // 赛马角色的交接与 fork/切引擎同一缺口：宿主历史里的 PDF 不能只带路径。
+    // 赛马的原生档只接文件级 codec（无文档文件块），故一律本地提取文本。
+    const prepared = await prepareHandoverDocuments(snapshot.messages, new Set());
+    const preparedSnapshot = prepared.messages === snapshot.messages
+      ? snapshot
+      : { ...snapshot, messages: prepared.messages };
+    const plan = await prepareRaceHandover(preparedSnapshot, engine, modelId, cwd, agentPreset, {
       resolveWindow: (target, model) => this.forkWindowFor(target, model),
       isVisionBridged: (target, model) => isVisionTarget(this.settings.get().vision, target, this.visionModelId(target, model)),
       transcribe: (key, target, model, messages) => this.transcribeHistoryImagesFor(key, target, this.visionModelId(target, model), messages),
       encodeNative: (codec, dir, model, history, preset) => this.nativeHandover(codec, dir, model, history, preset),
     });
+    // **落库/UI 用原始快照**：提取正文只该进 seed / 原生产物（`plan.handover`）。
+    // 若把 prepared 消息落库，会有两处后果：
+    //   ① 角色会话的用户气泡里出现一整段 `【附件 N…】` 提取正文（UI 污染）；
+    //   ② 协议级目标（opencode 的 native-pending）注入时从库里读回这份已富化消息，
+    //      attachments 仍在 → 再提取一遍，同一段内容在引擎历史里出现两次。
+    return plan.messages === snapshot.messages ? plan : { ...plan, messages: snapshot.messages };
   }
 
   async create(req: SessionCreateRequest): Promise<SessionMeta> {
@@ -2431,7 +2444,10 @@ export class SessionManager {
       if (!this.handoverReceipts.has(s.meta.id) && s.meta.contextSeedIsHandover !== true) {
         const budgetNow = this.replaySeedBudgetForSync(s.meta.id);
         if (s.meta.contextSeed.length > budgetNow) {
-          const shrunk = serializeHistoryFitted(this.getMessages(s.meta.id), undefined, budgetNow);
+          // 收窄重生成也必须走文档兑现：否则刚从 PDF 提取出来的正文会在投递前被
+          // 替换回「只有路径」（含文档正文让种子更容易越过预算，这条反而更常触发）。
+          const shrunkHistory = (await prepareHandoverDocuments(this.getMessages(s.meta.id), new Set())).messages;
+          const shrunk = serializeHandoverHistory(shrunkHistory, undefined, budgetNow);
           log.warn('session', 'contextSeed exceeds current window budget — regenerating narrower', {
             sessionId: s.meta.id,
             seedChars: s.meta.contextSeed.length,
@@ -3691,7 +3707,7 @@ export class SessionManager {
         : null;
     const useSeed = !(native || hasFileFork || lazyFork);
     const effectiveHistory = useSeed
-      ? resolveCompactedHistory(src.meta, history, (sid) => this.sessions.get(sid)?.meta).messages
+      ? (await resolveCompactedHistory(src.meta, history, (sid) => this.sessions.get(sid)?.meta)).messages
       : history;
     const seedImages = useSeed
       ? await this.transcribeHistoryImagesFor(id, src.meta.engine, this.visionModelId(src.meta.engine, src.meta.modelId), effectiveHistory)
@@ -3702,7 +3718,12 @@ export class SessionManager {
     }
     const forkWindow = useSeed ? await this.forkWindowFor(src.meta.engine, src.meta.modelId, src.meta.contextWindow) : undefined;
     const forkBudget = useSeed ? handoverSeedBudget(forkWindow) : 0;
-    const forkSeed = useSeed ? serializeHistoryFitted(effectiveHistory, seedImages, forkBudget) : undefined;
+    // 种子里的文档附件不能只剩路径（模型读不到 PDF 内容，2026-10-29 实证）：
+    // 同引擎 fork 的种子没有文件块通道 → 一律本地提取文本注入（发送侧同一实现）。
+    const forkSeedHistory = useSeed
+      ? (await prepareHandoverDocuments(effectiveHistory, new Set())).messages
+      : effectiveHistory;
+    const forkSeed = useSeed ? serializeHandoverHistory(forkSeedHistory, seedImages, forkBudget) : undefined;
     const forkAnchor = [...history].reverse().find((m) => m.kind === 'user') as
       | { id: string; text: string }
       | undefined;
@@ -4030,7 +4051,7 @@ export class SessionManager {
   private keepProseFitFor(plan: EngineSwitchPlan, history: UnifiedMessage[], engine: SessionMeta['engine']): { keepProseFit?: EngineSwitchFit } {
     if (plan.tier !== 'over') return {};
     const budget = handoverSeedBudget(plan.window);
-    const fit = serializeHistoryFitted(history, undefined, budget);
+    const fit = serializeHandoverHistory(history, undefined, budget);
     return {
       keepProseFit: {
         seedChars: fit.text.length,
@@ -4259,18 +4280,37 @@ export class SessionManager {
       return;
     }
     try {
+      // 协议级注入同样只认冻结快照，不得在延迟窗口借宿主 parentId 再压缩一次。
+      const effective = s.meta.raceHandoverReceipt
+        ? history
+        : (await resolveCompactedHistory(s.meta, history, (sid) => this.sessions.get(sid)?.meta)).messages;
+      // 目标运行时此刻已就绪 → 用**与发送侧同一条**能力判定（documentPlan：引擎
+      // 协议能力 × 用户策略 × 模型模态 × 失败负缓存）：能原生收的文档读成 base64
+      // 交给 codec 内联，收不了的本地提取文本注入正文。绝不把历史 PDF 只留成路径。
+      //
+      // **模型元数据未知时不赌原生**：opencode 的目录可能尚未就绪（残余集 / settled:false），
+      // 此时模型是否支持 pdf 无从得知 —— 内联进 import 后引擎会按模型能力把媒体换成
+      // 「Cannot read ... does not support pdf input」，等于把 2026-10-29 的事故固化进历史。
+      // 宁可走本地提取（内容照样送达），也不赌一个查不到的模型。
+      const docPlan = this.documentPlan(s);
+      const modelDocs = s.adapter?.modelDocumentExtensions?.();
+      // 用户显式选「原生」时尊重其决定（他知道自己的模型）；auto 档在元数据缺失时才保守。
+      const docSettings = this.settings.get().documentAttachments;
+      const userForcedNative = docSettings
+        ? isDocumentNativeForced(s.meta.engine, s.meta.modelId || '', docSettings)
+        : false;
+      const nativeForHandover =
+        modelDocs === undefined && !userForcedNative ? new Set<string>() : docPlan.nativeExtensions;
+      const prepared = await prepareHandoverDocuments(effective, nativeForHandover);
       const ctx: NativeCodecContext & { transport: unknown } = {
         sessionId: engineSessionId,
         cwd: s.meta.cwd,
         model: s.meta.modelId,
         now: Date.now(),
         transport,
+        handoverDocuments: prepared.inline,
       };
-      // 协议级注入同样只认冻结快照，不得在延迟窗口借宿主 parentId 再压缩一次。
-      const effective = s.meta.raceHandoverReceipt
-        ? history
-        : resolveCompactedHistory(s.meta, history, (sid) => this.sessions.get(sid)?.meta).messages;
-      const stats = await codec.inject(effective, ctx);
+      const stats = await codec.inject(prepared.messages, ctx);
       // 成功回执（与文件级同口径：cron 台账据此如实披露交接了什么）。协议级没有
       // 「产物字符数」可言 → seedChars 记 0，且 native:true 已声明该值不可用于
       // token 换算（cron 见 native 即跳过 estTokens，见 CronService）。
@@ -4517,6 +4557,60 @@ export class SessionManager {
   }
 
   /**
+   * 后台把「按路径渲染」的种子升级为「含文档提取正文」的版本。
+   *
+   * 服务两条**不该同步等待解析**的路径：`session.contextLost`（事件是同步 void）与
+   * undo（回退 ack 不能被 pdfjs 解析拖慢）。先落旧口径种子保证有历史可播，再在后台
+   * 补文档正文。**只在种子仍未被消费**（`contextSeed === expectedSeed`）时替换 ——
+   * 否则会覆盖用户已发出的内容。
+   */
+  private async upgradeSeedWithDocuments(sessionId: string, expectedSeed: string): Promise<void> {
+    const s = this.sessions.get(sessionId);
+    if (!s || s.meta.contextSeed !== expectedSeed) return;
+    const history = this.getMessages(sessionId);
+    const prepared = await prepareHandoverDocuments(history, new Set());
+    if (prepared.messages === history) return; // 没有需要兑现的文档附件
+    if (s.meta.contextSeed !== expectedSeed) return; // 解析期间种子已被消费/改写
+    const nextSeed = serializeHandoverHistory(
+      prepared.messages,
+      undefined,
+      this.replaySeedBudgetForSync(sessionId),
+    ).text;
+    s.meta.contextSeed = nextSeed;
+    // 种子变长 = 实际交付量变了：branchSeedTokens 与用量缓存必须同批跟随
+    //（与预投递收窄路径 :2452 的口径一致；1 字符 ≈ 1 token）。
+    const delta = nextSeed.length - expectedSeed.length;
+    if (s.meta.branchSeedTokens !== undefined && delta > 0) s.meta.branchSeedTokens += delta;
+    this.usageSeedCache.delete(sessionId);
+    this.persistMetas();
+    log.info('session', 'context-lost seed upgraded with document text', {
+      sessionId,
+      chars: nextSeed.length,
+    });
+  }
+
+  /**
+   * 把「种子文档升级」登记为 `seedInflight`：紧接着的 prompt 会 await 它（M2 的
+   * 「错误卡后立刻重发」机制），避免旧（只有路径）种子先被用掉、升级结果又因
+   * 种子不等被丢弃。已有在途补种时**串行接在其后**，不覆盖前一个 waiter。
+   */
+  private queueSeedDocumentUpgrade(sessionId: string, expectedSeed: string): void {
+    const prev = this.seedInflight.get(sessionId);
+    const task = (prev ?? Promise.resolve())
+      .then(() => this.upgradeSeedWithDocuments(sessionId, expectedSeed))
+      .catch((err) => {
+        log.warn('session', 'seed document upgrade failed', {
+          sessionId,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      });
+    this.seedInflight.set(sessionId, task);
+    void task.finally(() => {
+      if (this.seedInflight.get(sessionId) === task) this.seedInflight.delete(sessionId);
+    });
+  }
+
+  /**
    * 把本会话当前历史序列化进 `contextSeed`（下一条 prompt 自动附带重播）。
    *
    * **单一实现**：本方法被多处消费 —— ① 协议级原生注入失败的回落（见
@@ -4545,8 +4639,10 @@ export class SessionManager {
     // 不得再借 parentId 对同一份历史做第二次压缩切片。
     const effective = s.meta.raceHandoverReceipt
       ? this.getMessages(sessionId)
-      : resolveCompactedHistory(s.meta, this.getMessages(sessionId), (sid) => this.sessions.get(sid)?.meta).messages;
-    const stats = serializeHistoryFitted(effective, undefined, budget);
+      : (await resolveCompactedHistory(s.meta, this.getMessages(sessionId), (sid) => this.sessions.get(sid)?.meta)).messages;
+    // 降级/重播种子同样不能把文档只留成路径（与交接侧同一兜底实现）。
+    const seedHistory = (await prepareHandoverDocuments(effective, new Set())).messages;
+    const stats = serializeHandoverHistory(seedHistory, undefined, budget);
     const seed = stats.text;
     const existing = s.meta.contextSeed;
     const raceHandover = !!s.meta.raceHandoverReceipt;
@@ -4720,7 +4816,22 @@ export class SessionManager {
       log.info('session', 'empty session engine switched in place', { sessionId, engine });
       return src.meta;
     }
-    const handoverHistory = resolveCompactedHistory(src.meta, history, (sid) => this.sessions.get(sid)?.meta).messages;
+    // 提前判定「协议级延迟注入」：这档此刻的切片只用于估算，真正注入会在运行时
+    // 从原始历史重建 → 不要在切引擎时为同一份 PDF 白付一次 pdfjs。
+    const visionBridged = isVisionTarget(this.settings.get().vision, engine, this.visionModelId(engine, targetModel));
+    const nativeCodec = useNativeHandover(plan, {
+      mode: handover.mode,
+      visionBridged,
+      hasHistory: history.length > 0,
+    })
+      ? codecFor(engine)
+      : undefined;
+    const pendingInject = nativeCodec && !nativeCodec.encode ? nativeCodec.engine : undefined;
+    const handoverHistory = (
+      await resolveCompactedHistory(src.meta, history, (sid) => this.sessions.get(sid)?.meta, {
+        withDocuments: !pendingInject,
+      })
+    ).messages;
     const id = randomUUID();
     // worktree 会话换引擎 = 带着全部代码走（用户决策 2026-09-06）：从父任务分支
     // 实时 tip 建独立检出（含未提交改动携带），任意对话不共用 worktree —— 后续
@@ -4760,22 +4871,25 @@ export class SessionManager {
     // 用户在名单里声明「这个引擎+模型看不了图，请把图转写成文字」。原生档内联的是
     // **真图片块** —— 与这条声明直接冲突（且文本档正好是走转写的那档），故命中即
     // 不用原生档，回落文本种子（转写描述）。
-    const visionBridged = isVisionTarget(this.settings.get().vision, engine, this.visionModelId(engine, targetModelId));
-    const nativeCodec = useNativeHandover(plan, {
-      mode: handover.mode,
-      visionBridged,
-      hasHistory: handoverHistory.length > 0,
-    })
-      ? codecFor(engine)
-      : undefined;
+    // （`visionBridged` / `nativeCodec` / `pendingInject` 已在解析前算好：协议级延迟注入
+    //  那档不能为估算白解析文档，见上方注释。）
     // 两条互斥的原生路线（见 NativeCodec 注释）：
     //   · 文件级（有 encode）：此刻就能合成产物 + 预置 engineSessionId；
     //   · 协议级（只有 inject）：历史要注入一个**已存在**的引擎会话，而会话此刻还
     //     没建（id 由适配器建会话时给）→ 现在只落一个**持久化待注入标记**，等
     //     startRuntimeInner 建好会话后注入（`injectPendingNativeHandover`）。
-    const pendingInject = nativeCodec && !nativeCodec.encode ? nativeCodec.engine : undefined;
+    // 文档附件兑现（2026-10-29 缺口）：协议级注入留到运行时建好后再处理 —— 那时
+    // 才拿得到目标模型的文档能力（`documentPlan`），能原生收就内联、不能就提取；
+    // 文件级 codec / 文本种子没有文件块通道 → 此刻一律本地提取文本注入正文，
+    // 绝不把历史里的 PDF 只留成一条路径。
+    const preparedHandover = pendingInject
+      ? undefined
+      : await prepareHandoverDocuments(handoverHistory, new Set());
+    const handoverForEncoding = preparedHandover?.messages ?? handoverHistory;
     const native =
-      nativeCodec?.encode ? this.nativeHandover(nativeCodec, cwd, targetModelId, handoverHistory, targetPreset) : undefined;
+      nativeCodec?.encode
+        ? this.nativeHandover(nativeCodec, cwd, targetModelId, handoverForEncoding, targetPreset)
+        : undefined;
     // 「历史已由原生承载（或已排定注入）」：种子/图片转写/披露口径三处共用同一判据。
     const nativeish = !!native || !!pendingInject;
     // 预检放行了原生档，但真正 encode/materialize 失败（版本/后端/写盘竞态）：
@@ -4809,28 +4923,31 @@ export class SessionManager {
     const seed = nativeish
       ? undefined
       : handover.mode === 'keep-prose'
-        ? serializeHistoryFitted(handoverHistory, seedImages, handoverSeedBudget(plan.window))
-        : serializeHistoryWithStats(handoverHistory, seedImages, { budget: 'full' });
+        ? serializeHandoverHistory(handoverForEncoding, seedImages, handoverSeedBudget(plan.window))
+        : serializeHistoryWithStats(handoverForEncoding, seedImages, { budget: 'full' });
     // 披露口径（分割线/回执/日志共用的数）：原生档取编码统计与**产物串**字符数
     //（文本引擎 = JSONL 字符数；dsh = base64 帧串字符数），文本档取种子统计与种子字符数
     // —— 两档都必须如实（说错数字比不说更糟）。单位是「字符数」（回执的 seedChars
     // 会被 cron 台账按 1 token/字符换算），但原生档已用 `native:true` 声明该值不可用于
     // token 换算（见 EngineHandoverReceipt.seedChars 的三种形态）。
     const seedText = seed?.text ?? '';
-    // 含图历史：早闸只量到「不含转写」的下界，真种子（转写描述已注入）可能已越界。
-    // 这里按**实际**种子长度补判一次；超限就不建会话（`contextSeedIsHandover` 会让
-    // 预投递闸门整支豁免，放过去就是一条必然发不出去的种子）。
-    if (
-      handover.mode === 'full' &&
-      plan.nativeCapable &&
-      !nativeish &&
-      seedImages?.size &&
-      !textSeedFits(plan.window, seedText.length)
-    ) {
+    // 早闸用 `plan.seedChars` 量的是**不含文档提取/图片转写**的下界（异步解析发生在
+    // 预检之后）；压缩前文档兑现进摘要同样会让真种子变长。全量档一律按**实际**种子
+    // 长度补判 —— `contextSeedIsHandover` 会让预投递闸门整支豁免，放过去就是一条
+    // 必然发不出去的种子（契约 469）。
+    if (handover.mode === 'full' && !nativeish && !textSeedFits(plan.window, seedText.length)) {
+      // 这道闸只能在 worktree 已 fork、文档已提取之后才命中（预检量的是不含文档的
+      // 下界）。拒绝前必须回收刚建出的检出，否则留下无人认领的孤儿分支/目录
+      //（契约 369/370；用户看到的是「切换失败」但磁盘上多了一份检出）。
+      if (forkedWorktree) {
+        await worktreeService.cleanup(forkedWorktree).catch((err) => {
+          log.warn('worktree', 'cleanup after rejected full handover failed', { sessionId, engine }, err);
+        });
+      }
       throw new Error(
         L(
-          '原生交接失败，且含图历史的文本种子超过可投递上限；请改选「正文全留」后重试。',
-          'Native handover failed and the image-bridged text seed exceeds the deliverability ceiling; choose "keep all prose" and retry.',
+          '全量交接的文本种子（含图历史 / 压缩摘要 / 文档提取正文）超过可投递上限；请改选「正文全留」后重试。',
+          'The full-context text seed (image-bearing history / compaction summary / extracted document text) exceeds the deliverability ceiling; choose "keep all prose" and retry.',
         ),
       );
     }
@@ -4844,7 +4961,7 @@ export class SessionManager {
     // 交接量（token 估算）——**先算**：既进 meta.branchSeedTokens（首回合前的占用种子），
     // 又是切换分割线 detail 的字符数（下方 actualChars 与之同源，勿各算一遍）。
     // 原生档取预检的 IR 估算（产物真值只有字节数），文本档取种子字符数（1 token/字符）。
-    const handoverTokens = nativeish ? estimateNativeTranscriptTokens(handoverHistory, engine) : estimateSeedTokens(seedText.length);
+    const handoverTokens = nativeish ? estimateNativeTranscriptTokens(handoverForEncoding, engine) : estimateSeedTokens(seedText.length);
     const meta: SessionMeta = {
       // Explicit field whitelist (was: ...src.meta spread -- same leak as fork()).
       id,
@@ -5368,10 +5485,15 @@ export class SessionManager {
       // 种子因此按路径文本渲染历史图片（旧有零网络降级行为），下条消息会补注。
       // 预算 = 本会话已知窗口的一半：回退后重播的是「用户显式保留的那部分历史」，
       // 不该再被静默裁到 40k（比旧行为完整），但也不能超过引擎一次能吞下的量。
-      s.meta.contextSeed =
+      // 文档附件不能在回退事务里同步解析（pdfjs 解析大 PDF 会拖慢手机端 ack，
+      // 违反上面「回退不收网络/视觉重活」的红线）：先按路径文本落种子（旧口径），
+      // 再把「含提取正文」的升级登记进 seedInflight —— 下一条消息发送前会等它。
+      const replaySeed =
         truncated.length > 0
-          ? serializeHistoryFitted(truncated, undefined, this.replaySeedBudgetForSync(sessionId)).text
+          ? serializeHandoverHistory(truncated, undefined, this.replaySeedBudgetForSync(sessionId)).text
           : undefined;
+      s.meta.contextSeed = replaySeed;
+      if (replaySeed) this.queueSeedDocumentUpgrade(sessionId, replaySeed);
       // undo 后的种子是 **replay 口径**（不是切引擎交接），必须摘掉交接标记 —— 否则
       // 交接会话在首发前 undo，残留的 true 会让**之后**的降级补种种子继承豁免，绕过闸门
       // 的「切小窗防超窗」保护（审核第三轮次要项①）。
@@ -10747,13 +10869,17 @@ export class SessionManager {
           // 但要先保证这条种子**发得出去**（≤ 已知窗口的一半）。
           // 同步两源版预算（onEngineEvent 是同步 void，不能 await 目录解析）；
           // 序列化档同补种（keep-prose：同预算下保住全部提问与回答正文）。
-          const seed = serializeHistoryFitted(
+          const seed = serializeHandoverHistory(
             this.getMessages(s.meta.id),
             undefined,
             this.replaySeedBudgetForSync(s.meta.id),
           ).text;
           s.meta.contextSeed = seed;
           this.persistMetas();
+          // 文档附件在这条**同步**路径里没法当场 await 解析（onEngineEvent 是 void）：
+          // 先按路径文本落种子（旧行为），再后台就地升级成「含提取正文」的版本，
+          // 并登记进 seedInflight（紧接着的 prompt 会等它，种子被消费则升级自行放弃）。
+          this.queueSeedDocumentUpgrade(s.meta.id, seed);
           log.warn('session', 'engine context lost — history serialized into contextSeed', {
             sessionId,
             engine: s.meta.engine,

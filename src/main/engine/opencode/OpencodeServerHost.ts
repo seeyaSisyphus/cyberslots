@@ -32,9 +32,13 @@ import { log } from '../../log/logger';
 import { findFreePort } from '../../util/net';
 import { resolveOpencodeCli, rejectNonV2, probeOpencodeVersion } from './resolveOpencode';
 import { opencodeFetchWithTimeout, opencodeFetchWithTimeoutBody } from './opencodeHttp';
-import { OC_V2_ROUTES, looksLikeHtml } from './opencodeProtocol';
+import { OC_V2_ROUTES, isOpencodeTodoCapableVersion, looksLikeHtml } from './opencodeProtocol';
+import { decideOpencodeExperimental, mergeOpencodeContent } from './subagentConfig';
 
 const READY_TIMEOUT_MS = 30_000;
+
+/** `/api/config` 读取预算（§2.2.2）。与控制类短请求同档：冷启动多等 8s 也不能挂死。 */
+const CONFIG_READ_TIMEOUT_MS = 8_000;
 
 /**
  * 目录「就绪」轮询的总预算。
@@ -75,6 +79,22 @@ export class OpencodeServerHost {
   /** 当前/期望的 OPENCODE_CONFIG_CONTENT（全局作用域；key=JSON 指纹）。 */
   private subagentConfig: { content: string; key: string } | undefined;
   /** v2 需要 `agents` 键（v1 是 `agent`）—— 由 config 构建方决定，这里只记录来源。 */
+
+  /**
+   * B 案（§2.2.2）的 todo 判定状态。**只在冷启动 `start(0)` 入口重置**：
+   *   · `todoDecided`：本次冷启动是否已判定（失败保持 false → 下次冷启动重试）；
+   *   · `todoExperimental`：判定 unset 后要叠加的 `experimental`（递归 spawn 用）。
+   */
+  private todoDecided = false;
+  private todoExperimental: Record<string, unknown> | undefined;
+  /** `/api/config` 的 `x-opencode-directory`（最近一次显式传入的会话目录；session.moved
+   *  后随 ensureLive 更新；缺省=server cwd，即 catalog 预取先起服时的已知残留）。 */
+  private bootstrapDirectory: string | undefined;
+  /** 「运行中补判定」是否已尝试过（每代 server 只试一次：失败不逐 prompt 重试）。 */
+  private todoBootstrapTried = false;
+  /** 父环境 content 非法：保留父值、不注入（contentForSpawn 内只记一次 warn）。 */
+  private parentContentInvalid = false;
+  private parentInvalidLogged = false;
 
   /** 全局子代理配置的实时来源（SessionManager 注入）：每次 spawn 现取，
    *  避免 host 长期持有「打开设置页那一刻」的旧快照。 */
@@ -123,24 +143,64 @@ export class OpencodeServerHost {
    *  每次 prompt 前都会被调）。由 SessionManager 等到该引擎全部空闲再
    *  stop()，随后本函数按新配置 spawn；忙时的改动排队，见
    *  SessionManager.flushSharedSubagentApply。 */
-  ensure(subagentConfig?: { content: string; key: string }): Promise<string> {
+  ensure(subagentConfig?: { content: string; key: string }, directory?: string): Promise<string> {
+    // B 案 `/api/config` 的目录路由：只在显式传入时更新（后续 ensure() 无目录的
+    // 调用不能把已知目录清掉，否则冷启动读取会退回 server cwd）。
+    if (directory) this.bootstrapDirectory = directory;
     // provider 注册后即唯一真源（调用方传入的是「构建那一刻」的快照，不该压过
     // 更新后的设置）。返回 undefined = 显式清除 —— 必须真的清缓存：清空角色表后
     // 若保留旧值，下一次 spawn 仍会把已删除的 agent 配置注入 serve（表现为
     // 「改回跟随主模型、重启了、却没生效」）。
     const next = this.subagentConfigProvider ? this.subagentConfigProvider() : subagentConfig;
     this.subagentConfig = next;
-    if (this.child && this.baseUrl) return Promise.resolve(this.baseUrl);
+    // `starting` 先于「已有 url」判断：B 案判定为 unset 时要 `stop()` 换代，此刻
+    // baseUrl 已置位而换届尚未完成；并发 ensure() 若拿缓存 url 就会拿到一个即将
+    // 被杀的 server。汇合到启动 Promise 才是唯一安全的应答。
     if (this.starting) return this.starting;
+    if (this.child && this.baseUrl) {
+      // 已在运行但待办尚未判定（预载 `getCatalog` 走的是**无目录** ensure）：按
+      // 首个真实会话目录补一次判定。**必须有目录** —— server cwd（userData）的
+      // effective 不含项目级 `todo:false`，拿它判定会把用户显式关闭覆盖成开启。
+      if (this.todoDecided || this.bootstrapDirectory === undefined) return Promise.resolve(this.baseUrl);
+      this.starting = this.decideTodoOnRunning().finally(() => {
+        this.starting = undefined;
+      });
+      return this.starting;
+    }
     this.starting = this.start().finally(() => {
       this.starting = undefined;
     });
     return this.starting;
   }
 
-  private async start(): Promise<string> {
+  /** 已在运行、待办尚未判定时补一次判定（§2.2.2「按会话目录读回」的补齐路径）。 */
+  private async decideTodoOnRunning(): Promise<string> {
+    // 每代 server 只尝试一次：`/api/config` 读失败时 `todoDecided` 会保持 false，
+    // 若每 prompt 的 `ensureLive()` 都重试，会把 8s 预算摊到每一次发送上。
+    if (this.todoBootstrapTried) return this.baseUrl;
+    this.todoBootstrapTried = true;
+    const version = probeCliVersion();
+    if (!isOpencodeTodoCapableVersion(version)) {
+      this.todoDecided = true;
+      log.info('host.opencode', 'todo bootstrap skipped (CLI < 2.1)', { version });
+      return this.baseUrl;
+    }
+    return (await this.bootstrapTodo(true)) ?? this.baseUrl;
+  }
+
+  private async start(depth = 0): Promise<string> {
+    if (depth === 0) {
+      // 每次冷启动都重新判定 effective（用户改 opencode.json 后下次启动生效；
+      // 绝不拿旧 effective 覆盖用户新配置 —— §2.2.2 判定时机）。
+      this.todoDecided = false;
+      this.todoBootstrapTried = false;
+      this.todoExperimental = undefined;
+      this.parentContentInvalid = false;
+      this.parentInvalidLogged = false;
+    }
+    const version = probeCliVersion();
     // v1 CLI 会被 v2 路径静默喂成「零事件」——启动前显式拒绝，给出可行动文案。
-    const bad = rejectNonV2(probeCliVersion());
+    const bad = rejectNonV2(version);
     if (bad) {
       throw new EngineStartError(
         {
@@ -175,6 +235,9 @@ export class OpencodeServerHost {
         }
       }
     }
+    // B 案：首启（depth 0）**不带**本端 experimental；递归 retry（depth 1）才叠加。
+    // 父环境 content 参与合并（绝不整份覆盖），非法父值保留原样、不注入。
+    const sourceContent = this.contentForSpawn(depth);
     const child = spawn(spec.command, spec.args, {
       cwd: app.getPath('userData'),
       shell: spec.shell ?? false,
@@ -189,12 +252,21 @@ export class OpencodeServerHost {
         // 本端所有 Basic 请求随即 401。双写 = 无论走哪个名字都是本次生成的密码。
         OPENCODE_SERVER_PASSWORD: this.password,
         OPENCODE_PASSWORD: this.password,
-        // v2.1.4+ 的 `serve`（default 模式）开始采纳 `OPENCODE_SERVER_USERNAME`（默认
-        // `opencode`）；本端 Basic 头固定 `opencode:<password>`（见 `headers()`），
-        // 父环境若设过自定义用户名，升级后所有请求会被打成 401。显式钉住 —— 与密码
-        // 双写同因（防父环境劫持），2.1.3 及更早版本忽略该变量，无副作用。
+        // 用户名：**必须恒为 `opencode`**（本端 Basic 头固定 `opencode:<password>`，
+        // 见 `headers()`）。
+        //   · 2.2.x：上游已回退 `OPENCODE_SERVER_USERNAME` 支持（2.2.0 的
+        //     "Revert: honor OPENCODE_SERVER_USERNAME for serve and --server"），
+        //     服务端把用户名**硬编码**成 `opencode`（`packages/server/src/auth.ts`：
+        //     `ServerAuth.Config.configLayer` 只收 password），且 `authorized()`
+        //     现在**先比对用户名**（配对 token 也不例外）—— 名字不是 `opencode`
+        //     一律 401。本端写的这个变量在 2.2.x 是**空写**（被忽略），无害。
+        //   · 2.1.x：该变量被采纳（默认 `opencode`），父环境若设了自定义用户名，
+        //     serve 会改用它 → 本端 Basic 头全部 401。显式钉住 = 防父环境劫持，
+        //     与密码双写同因。
+        // 两个版本下服务端用户名都是 `opencode` → 显式写死既防 2.1.x 劫持，
+        // 又不与 2.2.x 的硬编码冲突。
         OPENCODE_SERVER_USERNAME: 'opencode',
-        ...(this.subagentConfig?.content ? { OPENCODE_CONFIG_CONTENT: this.subagentConfig.content } : {}),
+        ...(sourceContent !== undefined ? { OPENCODE_CONFIG_CONTENT: sourceContent } : {}),
       },
     });
     this.child = child;
@@ -256,7 +328,127 @@ export class OpencodeServerHost {
     await this.waitHealthy(url);
     this.baseUrl = url;
     log.info('host.opencode', 'serve ready', { url });
+
+    // B 案（§2.2.2）：先起服务再读回 effective；判定 unset 时叠加 experimental
+    // 并**至多重启一次**。失败/非法保持 todoDecided=false（下次冷启动重试），不重启。
+    if (!this.todoDecided) {
+      if (this.bootstrapDirectory === undefined) {
+        // 无真实会话目录（渲染层预载目录走的是无目录 ensure）：server cwd 是
+        // userData，它的 effective 里没有项目级配置 —— 此时判定会把项目级
+        // `todo:false` 误判成 unset 并覆盖。留待首个会话目录（`decideTodoOnRunning`）。
+        log.info('host.opencode', 'todo bootstrap deferred (no session directory yet)');
+      } else if (!isOpencodeTodoCapableVersion(version)) {
+        // 软门：2.0.x 直接 decided —— 不读、不注入、不重启。
+        this.todoDecided = true;
+        log.info('host.opencode', 'todo bootstrap skipped (CLI < 2.1)', { version });
+      } else {
+        const restarted = await this.bootstrapTodo(depth === 0);
+        if (restarted) return restarted;
+      }
+    }
     return url;
+  }
+
+  /**
+   * B 案判定 + 至多一次重启（§2.2.2）。返回新 server 的 url（发生重启时）。
+   *
+   * 时序固定为：`waitHealthy` → `GET /api/config` → `decideOpencodeExperimental`
+   * → off/on 只置 decided；unset 才 `stop()` + 递归 `start(1)`。递归入口不会再次
+   * 读取（`todoDecided` 已为 true），所以每个冷启动最多重启一次。
+   *
+   * `allowRestart=false` 用于「已在运行、由 `ensure(dir)` 补判定」之外的路径：
+   * 只做判定与记账，不换届。
+   */
+  private async bootstrapTodo(allowRestart: boolean): Promise<string | undefined> {
+    const read = await this.readExperimental();
+    if (!read.ok) {
+      // 只记 status/HTML/parse 三类摘要；**绝不**记 body（含 API key）。
+      log.warn('host.opencode', 'todo config read failed — todo left undecided', {
+        reason: read.reason,
+        ...(read.status !== undefined ? { status: read.status } : {}),
+      });
+      return undefined;
+    }
+    const decision = decideOpencodeExperimental(read.entries);
+    if (decision.invalid) {
+      log.warn('host.opencode', 'todo config entries invalid — todo left undecided', { reason: 'parse' });
+      return undefined;
+    }
+    if (decision.todo === 'off') {
+      this.todoDecided = true;
+      log.info('host.opencode', 'todo disabled by user config');
+      return undefined;
+    }
+    if (decision.todo === 'on') {
+      this.todoDecided = true;
+      log.info('host.opencode', 'todo already enabled by config');
+      return undefined;
+    }
+    if (this.parentContentInvalid) {
+      // 父值未知：注入会覆盖用户配置，禁止；重启也改变不了 effective。
+      log.warn('host.opencode', 'todo not injected: parent OPENCODE_CONFIG_CONTENT invalid');
+      return undefined;
+    }
+    this.todoExperimental = { ...(decision.experimental ?? {}), todo: true };
+    this.todoDecided = true;
+    if (!allowRestart) return undefined; // 至多一次重启（调用方已换届过）
+    log.info('host.opencode', 'todo experimental injected — restarting serve once');
+    this.stop();
+    return this.start(1);
+  }
+
+  /**
+   * 专用只读读取器（§2.2.4 安全边界）：**只**把响应投射成
+   * `{type, path?, experimental?}[]` 后返回。原始 `text` / 完整 `entries` 仅存在于
+   * 本函数栈上 —— 不缓存、不写文件、不进日志/RPC/审计 raw。
+   *
+   * 失败只回 `reason`（http/html/parse）与可选 `status`，调用方据此记摘要。
+   */
+  private async readExperimental(): Promise<
+    | { ok: true; entries: Array<{ type: string; path?: string; experimental?: unknown }> }
+    | { ok: false; reason: 'http' | 'html' | 'parse'; status?: number }
+  > {
+    let res: Response;
+    let text: string;
+    try {
+      const fetched = await opencodeFetchWithTimeoutBody(
+        `${this.baseUrl}${OC_V2_ROUTES.config}`,
+        { headers: this.headers(this.bootstrapDirectory) },
+        CONFIG_READ_TIMEOUT_MS,
+      );
+      res = fetched.res;
+      text = fetched.text;
+    } catch {
+      return { ok: false, reason: 'http' };
+    }
+    if (!res.ok) return { ok: false, reason: 'http', status: res.status };
+    if (looksLikeHtml(text)) return { ok: false, reason: 'html', status: res.status };
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return { ok: false, reason: 'parse' };
+    }
+    return { ok: true, entries: projectConfigEntries(parsed) };
+  }
+
+  /** B 案的 content 来源：父 env + 本端角色 + （仅 depth>0 的）todo experimental。 */
+  private contentForSpawn(depth: number): string | undefined {
+    const parent = process.env.OPENCODE_CONFIG_CONTENT;
+    const experimental = depth > 0 ? this.todoExperimental : undefined;
+    const merged = mergeOpencodeContent(parent, this.subagentConfig?.content, experimental);
+    if (merged.error) {
+      // 父值未知：env 已展开父环境，保持原样即可（绝不写本端 content 覆盖）。
+      this.parentContentInvalid = true;
+      if (!this.parentInvalidLogged) {
+        this.parentInvalidLogged = true;
+        log.warn('host.opencode', 'parent OPENCODE_CONFIG_CONTENT is not a JSON object — keeping parent value', {
+          error: merged.error,
+        });
+      }
+      return undefined;
+    }
+    return merged.content;
   }
 
   private async waitHealthy(url: string): Promise<void> {
@@ -528,6 +720,34 @@ export class OpencodeServerHost {
 }
 
 // ------------------------------------------------------------- normalize
+
+/**
+ * `/api/config` 的 `Config.Entry[]` → **最小投影**（§2.2.4-1）。
+ *
+ * 响应里含用户 API key（明文），所以这里只保留 `type/path/experimental` 三个字段：
+ * 原始条目、`info` 其余键、请求/响应 body 一律不离开 `readExperimental` 的栈帧。
+ * 非数组 / 元素形状违约时返回 `[]`（调用方据此判 `invalid`，不得据此重启）。
+ */
+function projectConfigEntries(
+  body: unknown,
+): Array<{ type: string; path?: string; experimental?: unknown }> {
+  if (!Array.isArray(body)) return [];
+  const out: Array<{ type: string; path?: string; experimental?: unknown }> = [];
+  for (const raw of body) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) continue;
+    const entry = raw as Record<string, unknown>;
+    if (typeof entry.type !== 'string') continue;
+    const info = entry.info;
+    const projected: { type: string; path?: string; experimental?: unknown } = { type: entry.type };
+    if (typeof entry.path === 'string') projected.path = entry.path;
+    if (typeof info === 'object' && info !== null && !Array.isArray(info)) {
+      const experimental = (info as Record<string, unknown>).experimental;
+      if (experimental !== undefined) projected.experimental = experimental;
+    }
+    out.push(projected);
+  }
+  return out;
+}
 
 /** v2 `GET /api/model` → OpencodeCatalog。
  *

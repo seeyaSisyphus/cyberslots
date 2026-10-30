@@ -29,6 +29,7 @@ import { dirname, join } from 'node:path';
 import { isCompactionFailureText, isCompactionNotice } from '@shared/compaction';
 import { isContextOverflow } from '@shared/contextWindowNotice';
 import type { EngineId, EngineSwitchPlan, SessionMeta, UnifiedMessage } from '@shared/types';
+import { log } from '../log/logger';
 import { writeFileAtomicSync } from '../util/atomicFile';
 import { claudeProjectSlug } from './codec/claudeCodec';
 import { decodeDshFrames, dshSessionDir } from './codec/dshCodec';
@@ -38,6 +39,7 @@ import { isSubagentCard } from './codec/subagentCard';
 import { zstdBackend } from './codec/zstdFrames';
 import { codexHomeDir } from './codex/codexHome';
 import { dshHome } from './dsh/resolveDsh';
+import { prepareHandoverDocuments } from './handoverDocuments';
 import {
   SEED_ABSOLUTE_MAX_CHARS,
   SEED_MAX_CHARS,
@@ -46,12 +48,26 @@ import {
   estimateSeedTokens,
   serializeHistoryFitted,
   serializeHistoryWithStats,
+  type SeedStats,
 } from './historySeed';
 import { resolveOmpResumeTarget } from './omp/resumeTarget';
 import { ompSessionStorage } from './ompShared/ompHome';
+import type { HistoryImageOutcome } from './visionBridge';
 
 const SUMMARY_OPEN_TAG = '<compaction_summary>';
 const SUMMARY_CLOSE_TAG = '</compaction_summary>';
+const SUMMARY_ID_PREFIX = 'compact-summary-';
+/** 压缩摘要里文档正文附录的独立预算（每份 / 合计）。
+ *
+ *  这个附录**不经过** `serializeHistoryFitted`（它不能参与整轮省略），但会整段随
+ *  摘要交付，仍须有硬上限：一份 120k 的提取正文单是附录就会吃掉大量上下文。文档是
+ *  补充证据，故只给 4k/份、8k 合计，超出如实截断/未提取。
+ *
+ *  **总摘要仍压在 `SEED_MAX_CHARS`（40k）地板内**：有附录时对话 digest 的预算会
+ *  让出附录的实际长度（提取预算上界即这 8k；见同步核心），否则 fork/重播种子自己
+ *  的 40k fitter 会把整条摘要省略或硬截断。 */
+export const DIGEST_DOCUMENT_MAX_CHARS = 4_000;
+export const DIGEST_DOCUMENTS_TOTAL_CHARS = 8_000;
 const MAX_ANCESTOR_HOPS = 16;
 const MAX_CODEX_SCAN_FILES = 512;
 const DSH_NOTE_PREFIXES = ['【计划】', '【权限】', '【AI 提问】', '【错误】', '【子代理】'];
@@ -534,15 +550,58 @@ function stripCompactionCards(messages: ReadonlyArray<UnifiedMessage>): UnifiedM
   );
 }
 
+/**
+ * 把历史里**前任交接留下的** `<compaction_summary>` 块抽出来，作为摘要的独立前段。
+ *
+ * 多跳交接（A→B，B 再次压缩）时，A 的摘要只是一条普通 user 消息；若让它跟着
+ * `serializeHistoryFitted` 走，B 的 40k fitter 会把最早轮次（正是 A 的摘要）整轮省略，
+ * 上一跳的文档正文随之消失。抽出后作为不参与省略的前段，正文原样保留；源消息里
+ * 去掉块本身（避免既留在 transcript 又被前段重复一份）。
+ */
+function pullChainedSummaries(messages: ReadonlyArray<UnifiedMessage>): {
+  messages: UnifiedMessage[];
+  section: string;
+} {
+  const bodies: string[] = [];
+  const out = messages.map((m) => {
+    if (m.kind !== 'user' && m.kind !== 'text') return m;
+    if (!m.text.includes(SUMMARY_OPEN_TAG)) return m;
+    let rest = m.text;
+    for (;;) {
+      const open = rest.indexOf(SUMMARY_OPEN_TAG);
+      if (open < 0) break;
+      const close = rest.indexOf(SUMMARY_CLOSE_TAG, open + SUMMARY_OPEN_TAG.length);
+      if (close < 0) break;
+      const body = rest.slice(open + SUMMARY_OPEN_TAG.length, close).trim();
+      if (body && !bodies.includes(body)) bodies.push(body);
+      rest = `${rest.slice(0, open)}\n${rest.slice(close + SUMMARY_CLOSE_TAG.length)}`;
+    }
+    const cleaned = rest.trim();
+    if (cleaned === m.text.trim()) return m;
+    return { ...m, text: cleaned || '（此前压缩摘要正文见下）' };
+  });
+  return {
+    messages: out,
+    section: bodies.length ? `此前压缩摘要（随交接继承，原文保留）：\n${bodies.join('\n\n')}` : '',
+  };
+}
+
 /** 无原生摘要可读时（如远端引擎或原生文件已被清理），将压缩前历史浓缩为有界纯正文摘要（剥离原始工具大输出）。 */
-function buildPreCompactionDigest(preHistory: ReadonlyArray<UnifiedMessage>): string {
+function buildPreCompactionDigest(
+  preHistory: ReadonlyArray<UnifiedMessage>,
+  budgetChars = SEED_MAX_CHARS,
+): string {
   const cleaned = stripCompactionCards(preHistory);
-  const fitted = serializeHistoryFitted(cleaned, undefined, SEED_MAX_CHARS).text;
+  const chained = pullChainedSummaries(cleaned);
+  // 继承摘要不参与 fitter 的整轮省略：先从预算里让出它的长度，再序列化本轮增量。
+  const fittedBudget = Math.max(1, budgetChars - (chained.section ? chained.section.length + 2 : 0));
+  const fitted = serializeHistoryFitted(chained.messages, undefined, fittedBudget).text;
   const openTag = '<history>\n';
   const closeTag = '\n</history>';
   const start = fitted.indexOf(openTag);
   const end = start >= 0 ? fitted.lastIndexOf(closeTag) : -1;
-  return start >= 0 && end > start ? fitted.slice(start + openTag.length, end).trim() : fitted.trim();
+  const body = start >= 0 && end > start ? fitted.slice(start + openTag.length, end).trim() : fitted.trim();
+  return [chained.section, body].filter(Boolean).join('\n\n');
 }
 
 function findSummaryAcrossAncestors(
@@ -578,26 +637,44 @@ function sliceIndexForTrailingUserTurns(history: ReadonlyArray<UnifiedMessage>, 
   return 0;
 }
 
+/** 最后一条「已成功完成」压缩卡的下标；-1 = 本历史里没有压缩边界。 */
+function lastCompletedCompactionIndex(history: ReadonlyArray<UnifiedMessage>): number {
+  for (let i = history.length - 1; i >= 0; i--) {
+    if (isCompletedCompactionMessage(history[i]!)) return i;
+  }
+  return -1;
+}
+
+/** 同步核心的调用方输入：原生摘要预读结果 + 压缩前文档附录。 */
+export interface ResolveCompactedHistoryOptions {
+  /** `undefined` = 本函数自行读原生摘要；`null` = 调用方已确认没有；
+   *  对象 = 调用方已读到（异步版用一次读取同时决定「是否兑现文档」与切片，避免二次扫盘）。 */
+  nativeHit?: NativeCompactionExtract | null;
+  /** 压缩前文档正文附录（异步版提取）。**独立于对话摘要的整轮省略**：随摘要消息
+   *  一起交付，但不参与 `serializeHistoryFitted` 的省略/截断 —— 否则最早一轮的 PDF
+   *  会随该轮被省略而再次丢失（正是本缺陷要根除的形态）。有附录时对话 digest 的
+   *  预算会让出附录的实际长度（提取预算上界为 `DIGEST_DOCUMENTS_TOTAL_CHARS`），
+   *  整条摘要仍压在 40k 地板内。 */
+  preCompactionDocuments?: string;
+}
+
 /**
- * 解析会话用于切引擎 / 分叉补种的**有效上下文历史**：
- *  - 若存在已完成压缩（IR 压缩完成卡，或 DSH 等原生日志含 `compaction/summary`），
- *    把最近一次压缩边界之前的消息归并为一条结构化压缩摘要问答对，后面紧接压缩后的全部增量消息；
- *  - 若从未压缩，原样返回 `history`（零拷贝）。
+ * 同步版压缩边界解析（**不碰文档正文**）。
+ *
+ * 两条用途：① `planSwitchMeasurement` 的同步预检（不能 await pdfjs，只承诺「文本
+ * 种子字符数的下界」，真实交付量由交接侧按实际种子长度补判，契约 469）；② 异步版
+ * 在兑现完压缩前文档后的最终组装（此时 `options.nativeHit` 已传，不再二次扫盘）。
+ * 需要**真实交付**的普通调用点必须用下面的异步 `resolveCompactedHistory`。
  */
-export function resolveCompactedHistory(
+export function resolveCompactedHistorySync(
   meta: Pick<SessionMeta, 'id' | 'engine' | 'engineSessionId' | 'cwd' | 'parentId'>,
   history: UnifiedMessage[],
   lookupSession?: SessionMetaLookup,
+  options?: ResolveCompactedHistoryOptions,
 ): CompactedHistoryResult {
   if (history.length === 0) return { messages: history, compacted: false, droppedMessages: 0 };
 
-  let lastCompactIdx = -1;
-  for (let i = history.length - 1; i >= 0; i--) {
-    if (isCompletedCompactionMessage(history[i]!)) {
-      lastCompactIdx = i;
-      break;
-    }
-  }
+  const lastCompactIdx = lastCompletedCompactionIndex(history);
 
   let cutIdx = -1;
   let postSliceStart = -1;
@@ -606,7 +683,10 @@ export function resolveCompactedHistory(
   if (lastCompactIdx >= 0) {
     cutIdx = lastCompactIdx;
     postSliceStart = lastCompactIdx + 1;
-    nativeHit = findSummaryAcrossAncestors(meta, lookupSession);
+    nativeHit =
+      options?.nativeHit === undefined
+        ? findSummaryAcrossAncestors(meta, lookupSession)
+        : (options.nativeHit ?? undefined);
   } else {
     // 兼容存量未落 IR 压缩卡但原生会话已压缩的场景（典型如 DSH `/compact`，含跨引擎延迟注入继承链）。
     let unmarkedHit = readNativeCompactionSummary(meta);
@@ -656,14 +736,35 @@ export function resolveCompactedHistory(
 
   const postHistory = stripCompactionCards(history.slice(postSliceStart));
   const summarySource: 'native' | 'digest' = nativeHit?.summary ? 'native' : 'digest';
-  const summaryBody = nativeHit?.summary ?? buildPreCompactionDigest(preHistory);
+  // 有文档附录时，把对话 digest 的预算收紧**附录的实际长度**：摘要消息整体仍不超过
+  // `SEED_MAX_CHARS` 地板，否则 fork / 重播种子自己的 40k fitter 会把这条摘要整轮
+  // 省略或硬截断。文档附录在 fitter 之外单独拼接，永不参与整轮省略 —— 否则最早
+  // 一轮的 PDF 会随该轮被省略而再次丢失（缺陷 2026-10-30 的核心形态）。
+  const documentAppendix = options?.preCompactionDocuments;
   const editedFiles = collectEditedFiles(preHistory);
+  const intro = '以下是本会话此前多轮对话的上下文压缩摘要（压缩前的原始工具输出与逐轮细节已由原会话压缩归并，请结合此摘要及后续增量对话继续工作）：';
+  const editedSection = editedFiles.length
+    ? `此前已改动的文件（磁盘上即当前状态）：\n${editedFiles.slice(0, 40).join('\n')}`
+    : '';
+  // **整条摘要消息**（intro / 改动清单 / 标签 / 正文 / 文档附录 / 继承摘要）都要压在
+  // 40k 地板内，否则 fork / 重播种子自己的 fitter 会把它整轮省略或硬截断。这里把
+  // 固定开销与文档附录先让出来，剩下的才是对话 digest 的预算。
+  const summaryOverhead =
+    intro.length + (editedSection ? editedSection.length + 2 : 0) + SUMMARY_OPEN_TAG.length + SUMMARY_CLOSE_TAG.length + 8;
+  let summaryBody: string;
+  if (nativeHit?.summary) {
+    summaryBody = nativeHit.summary; // 原生摘要优先：不白跑 digest 序列化
+  } else {
+    const digestBody = buildPreCompactionDigest(
+      preHistory,
+      Math.max(1, SEED_MAX_CHARS - (documentAppendix?.length ?? 0) - summaryOverhead),
+    );
+    summaryBody = documentAppendix ? `${digestBody}\n\n${documentAppendix}` : digestBody;
+  }
 
   const summarySections = [
-    '以下是本会话此前多轮对话的上下文压缩摘要（压缩前的原始工具输出与逐轮细节已由原会话压缩归并，请结合此摘要及后续增量对话继续工作）：',
-    ...(editedFiles.length > 0
-      ? [`此前已改动的文件（磁盘上即当前状态）：\n${editedFiles.slice(0, 40).join('\n')}`]
-      : []),
+    intro,
+    ...(editedSection ? [editedSection] : []),
     `${SUMMARY_OPEN_TAG}\n${summaryBody}\n${SUMMARY_CLOSE_TAG}`,
   ];
 
@@ -680,7 +781,7 @@ export function resolveCompactedHistory(
 
   const summaryUser: UnifiedMessage = {
     kind: 'user',
-    id: `compact-summary-${anchor.id}`,
+    id: `${SUMMARY_ID_PREFIX}${anchor.id}`,
     turnId: baseTurnId,
     text: summarySections.join('\n\n'),
     createdAt: baseTs,
@@ -708,6 +809,124 @@ export function resolveCompactedHistory(
     compacted: true,
     droppedMessages: preHistory.length,
     summarySource,
+  };
+}
+
+export interface ResolveCompactedHistoryRequest {
+  /** false = 只要压缩切片，不兑现文档（调用方稍后会自己解析）。缺省 true。 */
+  withDocuments?: boolean;
+}
+
+/**
+ * 解析会话用于切引擎 / 分叉 / 重播补种的**有效上下文历史**（真实交付口径）。
+ *  - 若存在已完成压缩（IR 压缩完成卡，或 DSH 等原生日志含 `compaction/summary`），
+ *    把最近一次压缩边界之前的消息归并为一条结构化压缩摘要问答对，后面紧接压缩后的全部增量消息；
+ *  - 若从未压缩，原样返回 `history`（零拷贝）。
+ *
+ * 与 `resolveCompactedHistorySync` 的唯一差别：命中 **digest** 兜底摘要时，先把压缩前
+ * 历史里的文档附件兑现成正文，再生成摘要。否则压缩边界会把带 attachments 的原始 user
+ * 消息整段替换成摘要，调用方随后的 `prepareHandoverDocuments` 只能看到压缩后的增量 ——
+ * 压缩前那份 PDF 永远补不回来（2026-10-30 缺陷：压缩后 fork / 切引擎 / resume 降级时
+ * 模型「忽然读不到 PDF」）。
+ *
+ * 三条约束：
+ *  - **原生摘要可用时不做任何文档提取**（白付 pdfjs，且原生摘要本来就不来自这批消息）；
+ *  - 文档正文**不进 fitter**：它作为摘要正文的独立附录拼接，永不参与整轮省略/尾部
+ *    截断（否则最早一轮的 PDF 会随该轮被省略而再次丢失）。附录自身有 4k/份、8k
+ *    合计的预算，超出由提取器写明截断/未提取，绝不静默；
+ *  - 只改压缩前那一段。压缩后的增量原样交给各通道（协议级原生文件块仍然有效；
+ *    压缩前文档以文本附录交付，不再保留原生文件块 —— 摘要只承载正文，不重复承载文件）。
+ *
+ * `withDocuments=false` 是给**协议级延迟注入**的：切引擎那一刻的切片只用于估算，
+ * 真正注入会在运行时从原始历史重新解析；此时不解析文档，避免同一份 PDF 付两遍。
+ */
+
+export async function resolveCompactedHistory(
+  meta: Pick<SessionMeta, 'id' | 'engine' | 'engineSessionId' | 'cwd' | 'parentId'>,
+  history: UnifiedMessage[],
+  lookupSession?: SessionMetaLookup,
+  request?: ResolveCompactedHistoryRequest,
+): Promise<CompactedHistoryResult> {
+  if (request?.withDocuments === false) return resolveCompactedHistorySync(meta, history, lookupSession);
+  const cutIdx = lastCompletedCompactionIndex(history);
+  if (cutIdx <= 0) return resolveCompactedHistorySync(meta, history, lookupSession);
+  // 原生摘要优先：命中即走同步解析（不做文档提取，也不读 preHistory 的附件）。
+  // 这一次读取的结果同时交给同步核心，避免同一份原生转录被扫两遍。
+  const nativeHit = findSummaryAcrossAncestors(meta, lookupSession) ?? null;
+  if (nativeHit?.summary) return resolveCompactedHistorySync(meta, history, lookupSession, { nativeHit });
+  const preHistory = history.slice(0, cutIdx);
+  // **收集模式**：只拿文档附录，不改写 preHistory 消息 —— 改在最早一轮 user 上会跟着
+  // 该轮一起被 fitter 省略，正是要根除的丢失形态。
+  const prepared = await prepareHandoverDocuments(preHistory, new Set(), {
+    maxCharsPerDocument: DIGEST_DOCUMENT_MAX_CHARS,
+    maxTotalChars: DIGEST_DOCUMENTS_TOTAL_CHARS,
+    collectDocumentText: true,
+  });
+  if (!prepared.documentText) return resolveCompactedHistorySync(meta, history, lookupSession, { nativeHit });
+  log.info('documents', 'pre-compaction digest documents prepared', {
+    sessionId: meta.id,
+    engine: meta.engine,
+    extracted: prepared.extracted,
+    failed: prepared.failed,
+    skipped: prepared.skipped,
+    documentChars: prepared.documentChars,
+    perDocumentMax: DIGEST_DOCUMENT_MAX_CHARS,
+    totalMax: DIGEST_DOCUMENTS_TOTAL_CHARS,
+  });
+  return resolveCompactedHistorySync(meta, history, lookupSession, {
+    nativeHit,
+    preCompactionDocuments: prepared.documentText,
+  });
+}
+
+/**
+ * 把「压缩摘要」这一轮从待 budget 的历史里拆出来。
+ *
+ * 摘要由 `resolveCompactedHistory` 生成，id 前缀固定 `compact-summary-`；它后面可能
+ * 跟一条助手确认（同属该摘要轮）。摘要轮是压缩前历史的**唯一**载体，绝不能被
+ * `serializeHistoryFitted` 的整轮省略/尾部截断带走。
+ */
+function splitLeadingCompactionSummary(
+  messages: ReadonlyArray<UnifiedMessage>,
+): { pinned: UnifiedMessage[]; rest: UnifiedMessage[] } | undefined {
+  const first = messages[0];
+  if (!first || first.kind !== 'user' || !first.id.startsWith(SUMMARY_ID_PREFIX)) return undefined;
+  let end = 1;
+  while (end < messages.length && messages[end]!.kind !== 'user') end++;
+  return { pinned: messages.slice(0, end), rest: messages.slice(end) };
+}
+
+/**
+ * 交付用种子序列化：**压缩摘要轮不参与预算裁剪**，其余历史按剩余预算正常 fit。
+ *
+ * 为什么不能只靠 `serializeHistoryFitted`：40k 地板下摘要（≤40k）+ 任意增量轮必然
+ * 超预算，fitter 会从最早的轮次开始整轮省略 —— 摘要正好是第一轮，于是「压缩后的
+ * fork/重播把整段压缩前历史丢掉」（2026-10-30 审核实证：summary 40k + 8 轮增量 →
+ * droppedTurns=1、PDF 附录消失）。摘要轮必须先钉住，再拿剩余预算装增量。
+ *
+ * 没有摘要轮（未压缩 / 全量档 / 原生摘要不是本地摘要轮）时逐字退化为
+ * `serializeHistoryFitted`，行为不变。
+ */
+export function serializeHandoverHistory(
+  messages: UnifiedMessage[],
+  imageDescs: ReadonlyMap<string, HistoryImageOutcome> | undefined,
+  budgetChars: number,
+): SeedStats {
+  const split = splitLeadingCompactionSummary(messages);
+  if (!split) return serializeHistoryFitted(messages, imageDescs, budgetChars);
+  const pinned = serializeHistoryWithStats(split.pinned, imageDescs, { budget: 'full' });
+  const restBudget = Math.max(1, budgetChars - pinned.text.length);
+  const rest: SeedStats = split.rest.length
+    ? serializeHistoryFitted(split.rest, imageDescs, restBudget)
+    : { text: '', turns: 0, droppedTurns: 0, truncated: false, keptToolOutputs: 0, droppedToolOutputs: 0, keptSubagentOutputs: 0 };
+  return {
+    text: [pinned.text, rest.text].filter(Boolean).join('\n\n'),
+    turns: pinned.turns + rest.turns,
+    droppedTurns: rest.droppedTurns,
+    truncated: rest.truncated,
+    keptToolOutputs: pinned.keptToolOutputs + rest.keptToolOutputs,
+    droppedToolOutputs: pinned.droppedToolOutputs + rest.droppedToolOutputs,
+    keptSubagentOutputs: pinned.keptSubagentOutputs + rest.keptSubagentOutputs,
   };
 }
 
@@ -845,7 +1064,9 @@ export function planSwitchMeasurement(input: SwitchMeasurementInput): SwitchMeas
     };
   }
 
-  const resolved = resolveCompactedHistory(srcMeta, history, lookupSession);
+  // 预检保持同步（契约 469）：这里刻意用**不含文档正文**的同步切片，量到的是文本
+  // 种子字符数的下界；真实交接生成种子后还有一次「按实际长度补判」。
+  const resolved = resolveCompactedHistorySync(srcMeta, history, lookupSession);
   const effectiveHistory = resolved.messages;
   const measured = serializeHistoryWithStats(effectiveHistory, undefined, { budget: 'full' });
   const seedChars = effectiveHistory.length ? measured.text.length : 0;

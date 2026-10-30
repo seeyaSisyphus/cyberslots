@@ -16,6 +16,8 @@
  * 排查成本极高。故此处提供显式判定，供 host/adapter 选用正确协议。
  */
 
+import type { PlanEntry } from '@shared/types';
+
 /** v2 API 基路径（所有 v2 端点的前缀）。 */
 export const OC_V2_API = '/api';
 
@@ -77,10 +79,97 @@ export const OC_V2_ROUTES = {
   forms: `${OC_V2_API}/form`,
   /** 事件流（SSE）。 */
   event: `${OC_V2_API}/event`,
+  /**
+   * 生效配置（`Config.Entry[]`，低→高优先级）。
+   * **只读投影**：响应里含 API key，调用方（`OpencodeServerHost.readExperimental`）
+   * 必须立刻投射出 `{type, path?, experimental?}`，原始 body 不得缓存/落日志/RPC。
+   * 不散落字面量的原因见 §2.2.4-4。
+   */
+  config: `${OC_V2_API}/config`,
 } as const;
 
 /** 会话级端点的路径构造（全部落在 `/api/session/{id}/…`）。 */
 export function ocV2SessionRoute(sessionID: string, suffix?: string): string {
   const base = `${OC_V2_ROUTES.sessions}/${encodeURIComponent(sessionID)}`;
   return suffix ? `${base}/${suffix}` : base;
+}
+
+// ------------------------------------------------------- 待办（todowrite）
+
+/** 待办工具名（v2.1.0+，opt-in `experimental.todo`；不是编辑工具）。 */
+export const TODO_TOOL = 'todowrite';
+
+export interface TodoSnapshotOk {
+  ok: true;
+  entries: PlanEntry[];
+  /** 被丢弃的非法条目数（>0 时调用方审计，但仍发射过滤后的快照） */
+  dropped: number;
+  /** 未知 status 数（归一为 pending） */
+  unknownStatus: number;
+}
+export interface TodoSnapshotFail {
+  ok: false;
+  reason: 'not-array' | 'all-invalid';
+}
+export type TodoSnapshot = TodoSnapshotOk | TodoSnapshotFail;
+
+// 第 7 份三态归一（opencode 独有 cancelled 语义）；P2 上提 @shared/planEntries 时
+// 必须与 claude/kimi/omp/dsh×2/codex 六份同批删净。check-reuse 对适配器内词表无入口，
+// 故此注释就是当前唯一的登记。
+//
+// 上游 4 态 → 本端 3 态：`cancelled → completed`（上游 todoFinished =
+// completed || cancelled；落 pending 会让「全取消」永远满足不了自隐条件，契约 198）；
+// 未知 status → pending（上游客户端同样静默 pending，本端额外审计词表漂移）。
+export function planStatus(s: unknown): PlanEntry['status'] {
+  if (s === 'in_progress') return 'in_progress';
+  if (s === 'completed' || s === 'cancelled') return 'completed';
+  return 'pending';
+}
+
+/**
+ * `metadata.todos` → 权威全量快照。
+ *
+ * 语义（§2.4）：
+ * - `[]` → `ok` 空表（**清空**，不得当作丢弃）；
+ * - 非数组 → `not-array`；非空数组但全非法 → `all-invalid`（不发射、不清空）；
+ * - 混合数组 → 过滤后发射，`dropped > 0` 由调用方审计；
+ * - `content` 只判空串，**原文保留**（含前后空白）；status 未知 → pending + 计数。
+ */
+export function todoSnapshot(raw: unknown): TodoSnapshot {
+  if (!Array.isArray(raw)) return { ok: false, reason: 'not-array' };
+  const entries: PlanEntry[] = [];
+  let dropped = 0;
+  let unknownStatus = 0;
+  for (const item of raw) {
+    if (typeof item !== 'object' || item === null) {
+      dropped++;
+      continue;
+    }
+    const content = (item as { content?: unknown }).content;
+    if (typeof content !== 'string' || content.length === 0) {
+      dropped++;
+      continue;
+    }
+    const s = (item as { status?: unknown }).status;
+    if (s !== 'pending' && s !== 'in_progress' && s !== 'completed' && s !== 'cancelled') unknownStatus++;
+    entries.push({ content, status: planStatus(s) });
+  }
+  if (raw.length > 0 && entries.length === 0) return { ok: false, reason: 'all-invalid' };
+  return { ok: true, entries, dropped, unknownStatus };
+}
+
+/**
+ * 待办能力软版本门（§2.2.5）：`todowrite` 自 v2.1.0 起存在。
+ *
+ * `2.0.x` → false（不读配置、不注入、不重启；2.0 的 normalize 会丢弃未知 todo）；
+ * `2.1.0+` → true；**未知/不可解析 → true**（尝试，失败路径安全：无工具、无报错）。
+ * v1 更早的版本同样没有该工具 → false。
+ */
+export function isOpencodeTodoCapableVersion(version: string | undefined): boolean {
+  const m = /^v?(\d+)\.(\d+)/.exec((version ?? '').trim());
+  if (!m) return true;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  if (major < 2) return false;
+  return !(major === 2 && minor === 0);
 }

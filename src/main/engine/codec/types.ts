@@ -73,6 +73,25 @@ export interface NativeCodecContext {
    *  与请求值冲突（agent-preset/conflict），用户配置在交接路径静默失效。
    *  缺省由各 codec 自行决定（dsh 回落 'minimal' 以兼容既有产物）。 */
   agentPreset?: string;
+  /**
+   * 交接期由调用方**读好**的文档附件（附件路径 → base64 载荷）。
+   *
+   * 只有目标引擎本次真能原生收该文档（能力闸门 + 用户策略 + 模型能力）时才会
+   * 出现在这里；未命中的文档已由调用方本地提取并写进消息正文。
+   * codec 只按自己的文件块形状内联，**不读盘、不判定能力**（闸门单一真源在
+   * `SessionManager.documentPlan`）。
+   */
+  handoverDocuments?: ReadonlyMap<string, HandoverDocumentAttachment>;
+}
+
+/** 一份可原生内联的交接文档（纯 base64，不含 data URL 前缀）。 */
+export interface HandoverDocumentAttachment {
+  /** 如 `application/pdf`。 */
+  mime: string;
+  /** 文件原始字节的 base64。 */
+  data: string;
+  /** 展示名（basename）—— 引擎用它给模型一个可读的附件名。 */
+  name: string;
 }
 
 /**

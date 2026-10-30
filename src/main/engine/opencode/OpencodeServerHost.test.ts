@@ -13,7 +13,14 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const state = vi.hoisted(() => ({ spawn: vi.fn(), fetchWithTimeout: vi.fn() }));
+const state = vi.hoisted(() => ({
+  spawn: vi.fn(),
+  fetchWithTimeout: vi.fn(),
+  /** CLI 版本（用例可变；默认 2.0.20 = 软门直接 decided，既有用例零干扰）。 */
+  version: '2.0.20' as string | undefined,
+  /** 主进程日志面（断言敏感串不落盘；host 无 compatAudit，日志即审计面）。 */
+  logs: [] as unknown[][],
+}));
 vi.mock('electron', () => ({ app: { getPath: () => process.env.TEMP ?? '/tmp' } }));
 vi.mock('node:child_process', () => ({ spawn: state.spawn }));
 vi.mock('../killTree', () => ({ killEngineTree: vi.fn() }));
@@ -21,8 +28,17 @@ vi.mock('../killTree', () => ({ killEngineTree: vi.fn() }));
 // 否则漏接线在测试里永远不报错（「stub 不覆盖新字段」那类假绿）。
 vi.mock('./resolveOpencode', () => ({
   resolveOpencodeCli: () => ({ command: 'opencode', args: ['serve'] }),
-  probeOpencodeVersion: () => '2.0.20',
+  probeOpencodeVersion: () => state.version,
   rejectNonV2: () => undefined,
+}));
+// B 案（§2.2.4）要求 `/api/config` 的 body 不落日志；日志必须可捕获才能钉住。
+vi.mock('../../log/logger', () => ({
+  log: {
+    debug: (...args: unknown[]) => state.logs.push(args),
+    info: (...args: unknown[]) => state.logs.push(args),
+    warn: (...args: unknown[]) => state.logs.push(args),
+    error: (...args: unknown[]) => state.logs.push(args),
+  },
 }));
 vi.mock('./opencodeHttp', () => ({
   opencodeFetch: vi.fn(),
@@ -71,7 +87,10 @@ function spawnEnvOf(call: number): Record<string, string> {
 
 // 每个用例前装默认桩：健康检查 / 目录都回空 JSON 的 200（用例可覆写模拟目录响应）。
 // 放在 beforeEach（而非模块顶层）—— afterEach 的 clearAllMocks 会清掉实现。
+const ORIGINAL_PARENT_CONTENT = process.env.OPENCODE_CONFIG_CONTENT;
 beforeEach(() => {
+  delete process.env.OPENCODE_CONFIG_CONTENT;
+  state.logs.length = 0;
   state.fetchWithTimeout.mockImplementation(async () => ({
     ok: true,
     status: 200,
@@ -82,49 +101,79 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.clearAllMocks();
+  state.version = '2.0.20';
+  state.logs.length = 0;
+  if (ORIGINAL_PARENT_CONTENT === undefined) delete process.env.OPENCODE_CONFIG_CONTENT;
+  else process.env.OPENCODE_CONFIG_CONTENT = ORIGINAL_PARENT_CONTENT;
 });
 
 describe('OpencodeServerHost 共享 server 配置语义', () => {
-  it('spawn 用 provider 当前值；provider 变空后下次 spawn 不再注入旧配置', async () => {
-    state.spawn.mockImplementation(() => fakeChild(41234));
+  it('spawn 用 provider 当前值；provider 变空后下次 spawn 只余 feature-scoped experimental，不再注入旧 agents', async () => {
+    // B 案启用（2.2.2）：空角色表后仍允许 `experimental`（todo），但**绝不**再带 agents。
+    state.version = '2.2.2';
+    state.spawn.mockImplementation(() => fakeChild(41234 + state.spawn.mock.calls.length));
+    state.fetchWithTimeout.mockImplementation(async (url: unknown) => {
+      // 用户未设置 experimental.todo → B 判定 unset：合并 + 至多一次重启。
+      if (String(url).includes('/api/config')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify([{ type: 'document', path: '/proj/opencode.json', info: {} }]),
+        };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
     const host = new OpencodeServerHost();
-    let cfg: { content: string; key: string } | undefined = { content: '{"agent":{"cs-a":{}}}', key: 'k1' };
+    let cfg: { content: string; key: string } | undefined = {
+      content: '{"agents":{"cs-a":{"model":"p/m"}}}',
+      key: 'k1',
+    };
     host.setSubagentConfigProvider(() => cfg);
 
-    await host.ensure();
-    expect(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT).toBe('{"agent":{"cs-a":{}}}');
+    await host.ensure(undefined, '/proj');
+    // 首启不带本端 experimental；判定 unset 后合并并重启恰好一次。
+    expect(state.spawn).toHaveBeenCalledTimes(2);
+    expect(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT).toBe('{"agents":{"cs-a":{"model":"p/m"}}}');
+    expect(JSON.parse(spawnEnvOf(1).OPENCODE_CONFIG_CONTENT!)).toEqual({
+      agents: { 'cs-a': { model: 'p/m' } },
+      experimental: { todo: true },
+    });
 
     // 换代 + 配置清空（改回跟随主模型）
     cfg = undefined;
     host.stop();
-    await host.ensure();
+    await host.ensure(undefined, '/proj');
 
-    expect(state.spawn).toHaveBeenCalledTimes(2);
-    expect(spawnEnvOf(1).OPENCODE_CONFIG_CONTENT).toBeUndefined();
+    expect(state.spawn).toHaveBeenCalledTimes(4);
+    // 首启（角色已清、todo 尚未判定）：env 不写该键。
+    expect(spawnEnvOf(2).OPENCODE_CONFIG_CONTENT).toBeUndefined();
+    // **精确比对**：旧 agents 彻底消失；允许（且仅允许）feature-scoped experimental。
+    expect(spawnEnvOf(3).OPENCODE_CONFIG_CONTENT).toBe('{"experimental":{"todo":true}}');
   });
 
   it('provider 变更后换代即用新配置（旧快照不参战）', async () => {
     state.spawn.mockImplementation(() => fakeChild(41235 + state.spawn.mock.calls.length));
     const host = new OpencodeServerHost();
-    let cfg: { content: string; key: string } | undefined = { content: 'OLD', key: 'k-old' };
+    let cfg: { content: string; key: string } | undefined = { content: '{"model":"OLD"}', key: 'k-old' };
     host.setSubagentConfigProvider(() => cfg);
 
-    await host.ensure({ content: 'STALE-SNAPSHOT', key: 'k-stale' });
-    expect(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT).toBe('OLD');
+    await host.ensure({ content: '{"model":"STALE"}', key: 'k-stale' });
+    expect(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT).toBe('{"model":"OLD"}');
 
-    cfg = { content: 'NEW', key: 'k-new' };
+    cfg = { content: '{"model":"NEW"}', key: 'k-new' };
     host.stop();
     await host.ensure();
-    expect(spawnEnvOf(1).OPENCODE_CONFIG_CONTENT).toBe('NEW');
+    expect(spawnEnvOf(1).OPENCODE_CONFIG_CONTENT).toBe('{"model":"NEW"}');
   });
 
   it('没注册 provider 时仍接受显式参数（单测/独立用法）', async () => {
     state.spawn.mockImplementation(() => fakeChild(41236));
     const host = new OpencodeServerHost();
 
-    await host.ensure({ content: 'EXPLICIT', key: 'k' });
+    await host.ensure({ content: '{"model":"EXPLICIT"}', key: 'k' });
 
-    expect(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT).toBe('EXPLICIT');
+    expect(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT).toBe('{"model":"EXPLICIT"}');
   });
 
   it('★ spawn 同时注入 OPENCODE_PASSWORD 与 OPENCODE_SERVER_PASSWORD（覆盖父环境同名值）', async () => {
@@ -161,6 +210,333 @@ describe('OpencodeServerHost 共享 server 配置语义', () => {
       if (prev === undefined) delete process.env.OPENCODE_SERVER_USERNAME;
       else process.env.OPENCODE_SERVER_USERNAME = prev;
     }
+  });
+});
+
+/**
+ * B 案（§2.2.2）：先起服务 → 只读 `/api/config` 的 experimental → 判定 →
+ * 仅在 unset 时合并 + 至多一次重启。`/api/config` 含 API key，body 不许落日志。
+ *
+ * 4 组判定：false 尊重（spawn 1）/ true 不注入（spawn 1）/ unset 合并并重启一次
+ * （spawn 2）/ 读取失败保持未决（spawn 1，下次冷启动重试）。
+ */
+describe('OpencodeServerHost todo 配置注入（B 案）', () => {
+  const DOC = (info: unknown, path = '/proj/opencode.json') => ({ type: 'document', path, info });
+  const configCalls = (): number =>
+    state.fetchWithTimeout.mock.calls.filter((call) => String(call[0]).includes('/api/config')).length;
+
+  /** 按 URL 分派：`/api/config` 由用例给定，其余（健康检查）回空 200。 */
+  function stubConfig(config: { ok?: boolean; status?: number; body?: string }) {
+    state.fetchWithTimeout.mockImplementation(async (url: unknown) => {
+      if (String(url).includes('/api/config')) {
+        return {
+          ok: config.ok ?? true,
+          status: config.status ?? (config.ok === false ? 500 : 200),
+          text: async () => config.body ?? '[]',
+        };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    });
+  }
+
+  const logText = (): string => JSON.stringify(state.logs);
+  const warning = (msg: string): Record<string, unknown> | undefined =>
+    state.logs
+      .filter((args) => args[0] === 'host.opencode' && args[1] === msg)
+      .map((args) => (args[2] ?? {}) as Record<string, unknown>)[0];
+
+  it('★ 显式 todo:false → 尊重：spawn 1 次、不注入、不重启', async () => {
+    state.version = '2.2.2';
+    state.spawn.mockImplementation(() => fakeChild(41300 + state.spawn.mock.calls.length));
+    stubConfig({
+      body: JSON.stringify([DOC({ experimental: { todo: false, background_compaction: true } })]),
+    });
+    process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ model: 'parent/m' });
+    const host = new OpencodeServerHost();
+
+    await host.ensure(undefined, '/proj');
+
+    expect(state.spawn).toHaveBeenCalledTimes(1);
+    expect(configCalls()).toBe(1);
+    // 父值原样（合并后重序列化）；不得把 false 覆盖成 true。
+    const env = JSON.parse(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT!);
+    expect(env).toEqual({ model: 'parent/m' });
+    expect(env.experimental).toBeUndefined();
+  });
+
+  it('★ 显式 todo:true → 已可用：spawn 1 次、不重复注入、不重启', async () => {
+    state.version = '2.2.2';
+    state.spawn.mockImplementation(() => fakeChild(41301 + state.spawn.mock.calls.length));
+    stubConfig({ body: JSON.stringify([DOC({ experimental: { todo: true, media_blob: true } })]) });
+    process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ model: 'parent/m' });
+    const host = new OpencodeServerHost();
+
+    await host.ensure(undefined, '/proj');
+
+    expect(state.spawn).toHaveBeenCalledTimes(1);
+    expect(configCalls()).toBe(1);
+    // 用户/managed 已开：本端不写 experimental（父 env 的键保持原样）。
+    expect(JSON.parse(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT!)).toEqual({ model: 'parent/m' });
+  });
+
+  it('★ unset → 合并 effective + todo:true，stop + 重 spawn 恰好一次；父 env/agents 合并保留', async () => {
+    state.version = '2.2.2';
+    state.spawn.mockImplementation(() => fakeChild(41302 + state.spawn.mock.calls.length));
+    stubConfig({
+      body: JSON.stringify([
+        // 更早的显式 false 必须被后一条 document 覆盖（last-wins）。
+        DOC({ experimental: { todo: false } }, '/proj/a.json'),
+        DOC({ experimental: { background_compaction: true } }),
+      ]),
+    });
+    process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+      model: 'parent/m',
+      agents: { keep: { model: 'keep/m' } },
+    });
+    const host = new OpencodeServerHost();
+    host.setSubagentConfigProvider(() => ({
+      content: '{"agents":{"cs-reviewer":{"model":"p/m"}}}',
+      key: 'k',
+    }));
+
+    await host.ensure(undefined, '/proj');
+
+    expect(state.spawn).toHaveBeenCalledTimes(2);
+    // 至多一次读取/重启（递归入口不再读）。
+    expect(configCalls()).toBe(1);
+    // 首启：父 env + 本端角色合并，但**不带**本端 experimental。
+    const first = JSON.parse(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT!);
+    expect(first.experimental).toBeUndefined();
+    expect(first.agents).toEqual({ keep: { model: 'keep/m' }, 'cs-reviewer': { model: 'p/m' } });
+    // 重启后：effective 其它键保留 + todo:true；agents 逐角色合并不丢父角色。
+    const second = JSON.parse(spawnEnvOf(1).OPENCODE_CONFIG_CONTENT!);
+    expect(second.model).toBe('parent/m');
+    expect(second.agents).toEqual({ keep: { model: 'keep/m' }, 'cs-reviewer': { model: 'p/m' } });
+    expect(second.experimental).toEqual({ background_compaction: true, todo: true });
+    // 读取必须带首个显式会话目录（项目级 opencode.json 的 effective）。
+    const cfgCall = state.fetchWithTimeout.mock.calls.find((call) =>
+      String(call[0]).includes('/api/config'),
+    )!;
+    const init = cfgCall[1] as { headers: Record<string, string> };
+    expect(init.headers['x-opencode-directory']).toBe('/proj');
+    // 启动序列时序证据：第一个 spawn → 读 /api/config → 第二个 spawn（重启）。
+    const cfgIndex = state.fetchWithTimeout.mock.calls.findIndex((call) =>
+      String(call[0]).includes('/api/config'),
+    );
+    const cfgOrder = state.fetchWithTimeout.mock.invocationCallOrder[cfgIndex]!;
+    expect(state.spawn.mock.invocationCallOrder[0]).toBeLessThan(cfgOrder);
+    expect(cfgOrder).toBeLessThan(state.spawn.mock.invocationCallOrder[1]!);
+  });
+
+  it.each([
+    ['HTTP 500', { ok: false, status: 500, body: '{"apiKey":"SUPER_SECRET"}' }, 'http'],
+    ['HTML 假成功', { ok: true, status: 200, body: '<!doctype html><html><body>SUPER_SECRET</body></html>' }, 'html'],
+    ['JSON 解析失败', { ok: true, status: 200, body: 'not-json SUPER_SECRET' }, 'parse'],
+  ])(
+    '★ /api/config %s → 不重启、保持未决（下次冷启动重试），只记摘要不记 body',
+    async (_label, config, reason) => {
+      state.version = '2.2.2';
+      state.spawn.mockImplementation(() => fakeChild(41310 + state.spawn.mock.calls.length));
+      stubConfig(config as { ok?: boolean; status?: number; body?: string });
+      const host = new OpencodeServerHost();
+
+      await host.ensure(undefined, '/proj');
+
+      expect(state.spawn).toHaveBeenCalledTimes(1);
+      expect(configCalls()).toBe(1);
+      expect(warning('todo config read failed — todo left undecided')?.reason).toBe(reason);
+      // 敏感串绝不进日志（host 无 compatAudit；日志即唯一审计面）。
+      expect(logText()).not.toContain('SUPER_SECRET');
+
+      // todoDecided 保持 false：下一次冷启动必须重新读取（而不是永久跳过）。
+      host.stop();
+      await host.ensure(undefined, '/proj');
+      expect(state.spawn).toHaveBeenCalledTimes(2);
+      expect(configCalls()).toBe(2);
+    },
+  );
+
+  it('★ /api/config 响应含 SUPER_SECRET → 只投影 {type,path,experimental}，不进日志/env', async () => {
+    state.version = '2.2.2';
+    state.spawn.mockImplementation(() => fakeChild(41320 + state.spawn.mock.calls.length));
+    stubConfig({
+      body: JSON.stringify([
+        {
+          type: 'document',
+          path: '/proj/opencode.json',
+          // 真实响应里这些兄弟键带明文凭据；投影必须丢掉它们。
+          apiKey: 'SUPER_SECRET',
+          info: {
+            apiKey: 'SUPER_SECRET',
+            headers: { Authorization: 'Bearer SUPER_SECRET' },
+            experimental: { todo: true },
+          },
+        },
+      ]),
+    });
+    const host = new OpencodeServerHost();
+
+    await host.ensure(undefined, '/proj');
+
+    expect(state.spawn).toHaveBeenCalledTimes(1);
+    expect(logText()).not.toContain('SUPER_SECRET');
+    expect(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT ?? '').not.toContain('SUPER_SECRET');
+    expect(JSON.stringify(host)).not.toContain('SUPER_SECRET');
+  });
+
+  it('★ 2.0.x 软门：直接 decided —— 不读 /api/config、不重启、不注入', async () => {
+    state.version = '2.0.20';
+    state.spawn.mockImplementation(() => fakeChild(41330 + state.spawn.mock.calls.length));
+    // 端点即使会回 unset 也不该被读取。
+    stubConfig({ body: JSON.stringify([DOC({})]) });
+    const host = new OpencodeServerHost();
+
+    await host.ensure(undefined, '/proj');
+
+    expect(state.spawn).toHaveBeenCalledTimes(1);
+    expect(configCalls()).toBe(0);
+    expect(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT).toBeUndefined();
+  });
+
+  it('★ 空角色 + todo 启用 → env 含 experimental、不含 agents（§2.2.6 合同修订锚点）', async () => {
+    state.version = '2.2.2';
+    state.spawn.mockImplementation(() => fakeChild(41340 + state.spawn.mock.calls.length));
+    stubConfig({ body: JSON.stringify([DOC({})]) });
+    const host = new OpencodeServerHost();
+    host.setSubagentConfigProvider(() => undefined);
+
+    await host.ensure(undefined, '/proj');
+
+    expect(state.spawn).toHaveBeenCalledTimes(2);
+    // 首启零注入；重启后只叠加 feature-scoped experimental。
+    expect(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT).toBeUndefined();
+    expect(spawnEnvOf(1).OPENCODE_CONFIG_CONTENT).toBe('{"experimental":{"todo":true}}');
+    expect(spawnEnvOf(1).OPENCODE_CONFIG_CONTENT).not.toContain('agents');
+  });
+
+  it('★ 父 env content 顶层键保留（合并而非覆盖）', async () => {
+    // 2.0.x 走软门：只验证 spawn 时的父 env 合并，不受 B 的重启干扰。
+    state.version = '2.0.20';
+    state.spawn.mockImplementation(() => fakeChild(41350 + state.spawn.mock.calls.length));
+    process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
+      model: 'parent/m',
+      experimental: { media_blob: true },
+    });
+    const host = new OpencodeServerHost();
+    host.setSubagentConfigProvider(() => ({
+      content: '{"agents":{"cs-a":{"model":"p/m"}}}',
+      key: 'k',
+    }));
+
+    await host.ensure(undefined, '/proj');
+
+    expect(JSON.parse(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT!)).toEqual({
+      model: 'parent/m',
+      experimental: { media_blob: true },
+      agents: { 'cs-a': { model: 'p/m' } },
+    });
+  });
+
+  it('★ 父 env content 非法 JSON → 保留父值、不注入、不重启', async () => {
+    state.version = '2.2.2';
+    state.spawn.mockImplementation(() => fakeChild(41360 + state.spawn.mock.calls.length));
+    process.env.OPENCODE_CONFIG_CONTENT = 'not-json{';
+    stubConfig({ body: JSON.stringify([DOC({})]) });
+    const host = new OpencodeServerHost();
+    host.setSubagentConfigProvider(() => ({
+      content: '{"agents":{"cs-a":{"model":"p/m"}}}',
+      key: 'k',
+    }));
+
+    await host.ensure(undefined, '/proj');
+
+    // 绝不拿本端 content 覆盖未知父值；也无法注入 → 不重启。
+    expect(state.spawn).toHaveBeenCalledTimes(1);
+    expect(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT).toBe('not-json{');
+    expect(configCalls()).toBe(1);
+    expect(logText()).toContain('parent OPENCODE_CONFIG_CONTENT is not a JSON object');
+  });
+
+  // ---------------------------------------------------------------- 目录感知判定
+  //
+  // 红队（W5 视角4）实测出的真实失效路径：渲染层预载目录时走的是**无目录**
+  // `ensure()`（chatStore 启动预取 → OpencodeHost.getCatalog），此时 server cwd 是
+  // userData —— 它的 effective 里**没有项目级** `opencode.json`。拿它判定会把项目级
+  // 显式 `todo:false` 判成 unset，注入的 content 文档又排在 project 文档之后，
+  // 于是「尊重用户关闭」被静默变成「覆盖成开启」。
+  //
+  // 修法：无目录 → 不判定（defer）；首个带目录的 ensure（真实会话）才读回并至多
+  // 重启一次。下面两条锚点分别钉住 defer 与「运行中补判定」。
+  it('★ 无目录 ensure（预载）→ 不读 /api/config、不注入、不重启', async () => {
+    state.version = '2.2.2';
+    state.spawn.mockImplementation(() => fakeChild(41370 + state.spawn.mock.calls.length));
+    stubConfig({ body: JSON.stringify([DOC({})]) });
+    const host = new OpencodeServerHost();
+
+    await host.ensure();
+
+    expect(state.spawn).toHaveBeenCalledTimes(1);
+    expect(configCalls()).toBe(0);
+    expect(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT).toBeUndefined();
+    expect(logText()).toContain('todo bootstrap deferred');
+  });
+
+  it('★ 运行中补判定：无目录先起 → 带目录 ensure 读到显式 false 则尊重（不重启）', async () => {
+    state.version = '2.2.2';
+    state.spawn.mockImplementation(() => fakeChild(41380 + state.spawn.mock.calls.length));
+    stubConfig({ body: JSON.stringify([DOC({ experimental: { todo: false } })]) });
+    const host = new OpencodeServerHost();
+
+    const first = await host.ensure();
+    expect(state.spawn).toHaveBeenCalledTimes(1);
+    expect(configCalls()).toBe(0);
+
+    const second = await host.ensure(undefined, '/proj');
+    expect(second).toBe(first);
+    expect(state.spawn).toHaveBeenCalledTimes(1);
+    expect(configCalls()).toBe(1);
+    // 用户显式关闭：既不注入也不重启，env 保持不写该键。
+    expect(spawnEnvOf(0).OPENCODE_CONFIG_CONTENT).toBeUndefined();
+    expect(logText()).toContain('todo disabled by user config');
+  });
+
+  it('★ 补判定读失败 → 每代只试一次（不把 8s 预算摊到每次 ensure）', async () => {
+    state.version = '2.2.2';
+    state.spawn.mockImplementation(() => fakeChild(41374 + state.spawn.mock.calls.length));
+    stubConfig({ ok: false, status: 500 });
+    const host = new OpencodeServerHost();
+
+    await host.ensure();
+    await host.ensure(undefined, '/proj');
+    await host.ensure(undefined, '/proj');
+    await host.ensure(undefined, '/proj');
+
+    expect(configCalls()).toBe(1);
+    expect(state.spawn).toHaveBeenCalledTimes(1);
+    expect(logText()).toContain('todo config read failed');
+  });
+
+  it('★ 运行中补判定：无目录先起 → 带目录 ensure 判 unset 则注入并恰好重启一次', async () => {
+    state.version = '2.2.2';
+    state.spawn.mockImplementation(() => fakeChild(41390 + state.spawn.mock.calls.length));
+    stubConfig({ body: JSON.stringify([DOC({ experimental: { background_compaction: true } })]) });
+    process.env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ model: 'parent/m' });
+    const host = new OpencodeServerHost();
+
+    const first = await host.ensure();
+    const second = await host.ensure(undefined, '/proj');
+
+    expect(second).not.toBe(first);
+    expect(state.spawn).toHaveBeenCalledTimes(2);
+    // 用户其它 experimental 键保留，只叠加 todo。
+    expect(JSON.parse(spawnEnvOf(1).OPENCODE_CONFIG_CONTENT!)).toEqual({
+      model: 'parent/m',
+      experimental: { background_compaction: true, todo: true },
+    });
+    // 再调一次不重复判定/重启。
+    await host.ensure(undefined, '/proj');
+    expect(state.spawn).toHaveBeenCalledTimes(2);
+    expect(configCalls()).toBe(1);
   });
 });
 

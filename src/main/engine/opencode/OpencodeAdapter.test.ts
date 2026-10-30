@@ -12,10 +12,12 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { EngineEvent, UnifiedMessage } from '@shared/types';
+import type { EngineEvent, OpencodeCatalog, UnifiedMessage } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import { foldMessages } from '@shared/messageFold';
+import { resolveVisiblePlan } from '@shared/planVisibility';
 import { OpencodeAdapter } from './OpencodeAdapter';
+import { resolveNativeDocumentExtensions } from '../documentPolicy';
 import type { OpencodeSseEvent } from './OpencodeEventHub';
 
 type Json = Record<string, unknown>;
@@ -444,6 +446,48 @@ describe('OpencodeAdapter 会话目录漂移（session.moved）', () => {
 
     expect((a.adapter as unknown as { currentDirectory: string }).currentDirectory).toBe('/tmp/new');
     await a.adapter.dispose();
+  });
+});
+
+/**
+ * B 案（`experimental.todo` 读回）的 `/api/config` 目录路由必须由适配器接线：
+ * `host.ensure(config?, directory?)` 的第二实参就是 `x-opencode-directory`。
+ * 不传时 host 永远读 server cwd（userData）的 effective —— 项目级
+ * `opencode.json` 的显式 `todo:false` 会被当成 unset 并注入 true 覆盖。
+ */
+describe('OpencodeAdapter B 案目录路由（host.ensure 第二实参 = 当前会话目录）', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('★ 启动与 ensureLive 都传 currentDirectory（项目级 config 才读得到）', async () => {
+    const dirs: Array<string | undefined> = [];
+    vi.stubGlobal('fetch', (url: string) => {
+      const path = String(url).replace('http://127.0.0.1:9', '');
+      const body = path.startsWith('/api/session') ? JSON.stringify({ data: { id: 'ses_1' } }) : '{"data":[]}';
+      return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(body) });
+    });
+    const host = {
+      url: 'http://127.0.0.1:9',
+      headers: () => ({}),
+      gen: 1,
+      ensure: (_cfg: unknown, dir?: string) => {
+        dirs.push(dir);
+        return Promise.resolve('');
+      },
+      onExit: () => () => undefined,
+      getCatalog: () => Promise.resolve({ models: [], defaults: {} }),
+    } as never;
+    const adapter = new OpencodeAdapter({ cwd: '/tmp/ws-a' }, host, hubStub, () => undefined);
+
+    await adapter.start();
+    expect(dirs).toEqual(['/tmp/ws-a']);
+
+    // 引擎把会话搬到 worktree（session.moved）后，prompt 前的 ensureLive 必须传新目录。
+    (adapter as unknown as { onSse: (e: OpencodeSseEvent) => void }).onSse(
+      sse('session.moved', withSid({ location: { directory: '/tmp/ws-b' }, projectID: 'p' })),
+    );
+    await (adapter as unknown as { ensureLive: () => Promise<void> }).ensureLive();
+    expect(dirs).toEqual(['/tmp/ws-a', '/tmp/ws-b']);
+    await adapter.dispose();
   });
 });
 
@@ -2438,7 +2482,10 @@ describe('OpencodeAdapter 工具卡（v2 事件族）', () => {
     expect(lastOf('call_g4')).toMatchObject({ title: 'failed pattern', status: 'failed' });
 
     // called 先于 input.started（乱序）：started 回读缓存，不得把标题打回工具名。
-    a.as.onSse(sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: 'call_g5', input: { pattern: 'late start' } })));
+    // v2 真帧的 called 自带 name（终态帧才可能缺）；不带 name 的乱序帧按未知名守卫丢弃。
+    a.as.onSse(
+      sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: 'call_g5', name: 'grep', input: { pattern: 'late start' } })),
+    );
     a.as.onSse(sse('session.tool.input.started', withSid({ assistantMessageID: 'm1', id: 'call_g5', name: 'grep' })));
     expect(lastOf('call_g5')?.title).toBe('late start');
     await a.adapter.dispose();
@@ -2448,7 +2495,9 @@ describe('OpencodeAdapter 工具卡（v2 事件族）', () => {
     const a = makeAdapter();
     a.as.sessionID = S;
     a.as.turnDone = () => undefined;
-    a.as.onSse(sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: 'call_c1', input: { pattern: '**/*.ts' } })));
+    a.as.onSse(
+      sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: 'call_c1', name: 'glob', input: { pattern: '**/*.ts' } })),
+    );
     expect(a.as.toolTitles.get('call_c1')).toBe('**/*.ts');
     a.as.finishTurn('end_turn');
     expect(a.as.toolTitles.size).toBe(0);
@@ -3002,6 +3051,420 @@ describe('OpencodeAdapter 残缺目录不得重置用户模型', () => {
     await adapter.start();
     expect(of(events, 'models.update').at(-1)?.current).toBe('opencode/free');
     await adapter.dispose();
+  });
+});
+
+/**
+ * 文档能力判定（契约 465 / `documentPolicy` 的输入）。
+ *
+ * 2026-10-29 用户报障实证：`qoder/Sonus 400K` 被原生发 PDF → opencode 侧
+ * `model-request.unsupportedMedia` 按模型 `capabilities.input` 不含 `pdf` 把媒体
+ * 换成「Cannot read ... does not support pdf input」错误文本，模型只能回「读不了 PDF」。
+ * 根因是旧判据把 `attachment:true`（= 有非文本模态，图片也算）当成了「支持 PDF」。
+ */
+describe('OpencodeAdapter 文档能力判定', () => {
+  function adapterWith(entry: Partial<OpencodeCatalog['models'][number]> | undefined): OpencodeAdapter {
+    const modelId = 'qoder/Sonus 400K';
+    const adapter = new OpencodeAdapter({ cwd: '.', modelId }, hostStub, hubStub, () => undefined);
+    (adapter as unknown as { catalog: OpencodeCatalog }).catalog = {
+      models: entry
+        ? [{ slug: modelId, providerID: 'qoder', providerName: 'qoder', modelID: 'Sonus 400K', ...entry }]
+        : [],
+      defaults: {},
+    };
+    return adapter;
+  }
+
+  it('★ 模态只有 text/image（支持图片 ≠ 支持 PDF）→ 空集合（走本地提取）', async () => {
+    const adapter = adapterWith({ attachment: true, inputModalities: ['text', 'image'] });
+    expect(adapter.modelDocumentExtensions()).toEqual(new Set());
+    await adapter.dispose();
+  });
+
+  it('模态显式含 pdf → {.pdf}（原生通道保留）', async () => {
+    const adapter = adapterWith({ attachment: true, inputModalities: ['text', 'image', 'pdf'] });
+    expect(adapter.modelDocumentExtensions()).toEqual(new Set(['.pdf']));
+    await adapter.dispose();
+  });
+
+  it('★ 词表逐字对齐引擎：document / file / attachment 不算 pdf（引擎只认 pdf 前缀）', async () => {
+    for (const modality of ['document', 'file', 'attachment']) {
+      const adapter = adapterWith({ attachment: true, inputModalities: ['text', modality] });
+      expect(adapter.modelDocumentExtensions()).toEqual(new Set());
+      await adapter.dispose();
+    }
+  });
+
+  it('★ 大小写对齐引擎：PDF 不算（引擎的 startsWith 区分大小写）', async () => {
+    const adapter = adapterWith({ attachment: true, inputModalities: ['text', 'PDF'] });
+    expect(adapter.modelDocumentExtensions()).toEqual(new Set());
+    await adapter.dispose();
+  });
+
+  it('★ 组合锚点：text/image 模型经 documentPolicy 后仍判「本地提取」；声明 pdf 才原生', async () => {
+    const settings = { kimiKap: 'auto' as const, opencodePdf: 'auto' as const, overrides: [] };
+    const noPdf = adapterWith({ attachment: true, inputModalities: ['text', 'image'] });
+    expect(
+      resolveNativeDocumentExtensions({
+        engine: 'opencode',
+        modelId: 'qoder/Sonus 400K',
+        engineNativeExtensions: noPdf.nativeDocumentExtensions!,
+        modelDocumentExtensions: noPdf.modelDocumentExtensions(),
+        settings,
+      }).has('.pdf'),
+    ).toBe(false);
+    await noPdf.dispose();
+
+    const withPdf = adapterWith({ attachment: true, inputModalities: ['text', 'pdf'] });
+    expect(
+      resolveNativeDocumentExtensions({
+        engine: 'opencode',
+        modelId: 'qoder/Sonus 400K',
+        engineNativeExtensions: withPdf.nativeDocumentExtensions!,
+        modelDocumentExtensions: withPdf.modelDocumentExtensions(),
+        settings,
+      }).has('.pdf'),
+    ).toBe(true);
+    await withPdf.dispose();
+  });
+
+  it('attachment:false（纯文本）→ 空集合', async () => {
+    const adapter = adapterWith({ attachment: false, inputModalities: ['text'] });
+    expect(adapter.modelDocumentExtensions()).toEqual(new Set());
+    await adapter.dispose();
+  });
+
+  it('★ 模态未知（残缺目录 / 老条目）→ 空集合（不赌原生；引擎拒收是 in-band 文本，不会抛错自愈）', async () => {
+    const adapter = adapterWith({ attachment: true });
+    expect(adapter.modelDocumentExtensions()).toEqual(new Set());
+    await adapter.dispose();
+  });
+
+  it('★ 目录里没有该模型 → 空集合（无可靠元数据不赌原生）', async () => {
+    const adapter = adapterWith(undefined);
+    expect(adapter.modelDocumentExtensions()).toEqual(new Set());
+    await adapter.dispose();
+  });
+});
+
+/**
+ * 待办真源：opencode 2.1.0+ 的 `experimental.todo` 开启后，模型调用 `todowrite`；
+ * 本端把 `session.tool.success` 的 `metadata.todos` 归一为 `plan.update`
+ * （spec §2.3 发射点/守卫、§2.6 工具卡抑制、§2.7 去重与回合归属、§9.2 T1-T9/T7b/T16）。
+ *
+ * 真帧序列：`session.tool.input.started(name)` → `session.tool.called(input.todos)`
+ * → `session.tool.success(metadata.todos)`。权威快照**只**认 success.metadata.todos
+ * —— called.input.todos 不缓存、不回落。
+ */
+describe('待办 · todowrite → plan.update', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  const TODO_CALL = 'call_todo_1';
+  const TODOS3 = [
+    { content: '读 spec', status: 'completed' },
+    { content: '改适配器', status: 'in_progress' },
+    { content: '补单测', status: 'pending' },
+  ];
+
+  const plans = (events: EngineEvent[]) => of(events, 'plan.update');
+  const upsertsOf = (events: EngineEvent[], callId: string) => upserts(events).filter((e) => e.toolCallId === callId);
+
+  /** v2 工具帧：`data.sessionID` 是会话键，`id` 是 callID。 */
+  const frame = (type: string, d: Json = {}, callId = TODO_CALL) =>
+    sse(type, withSid({ assistantMessageID: 'm1', id: callId, ...d }));
+
+  /** 活跃回合 + 已路由会话（成功帧才能发射）。 */
+  function activeTodoAdapter(): ReturnType<typeof makeAdapter> {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    (a.adapter as unknown as { turnDone: unknown }).turnDone = () => undefined;
+    (a.adapter as unknown as { turnId: number }).turnId = 3;
+    return a;
+  }
+
+  function foldAll(events: EngineEvent[]): UnifiedMessage[] {
+    let msgs: UnifiedMessage[] = [];
+    for (const e of events) msgs = foldMessages(msgs, e);
+    return msgs;
+  }
+
+  async function spyAudit() {
+    const { compatAudit } = await import('../compatAudit');
+    return vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+  }
+
+  it('★ T1 todowrite 真帧序列 → 恰好一条 plan.update，且不落工具卡', async () => {
+    const a = activeTodoAdapter();
+    a.as.onSse(frame('session.tool.input.started', { name: 'todowrite' }));
+    expect(plans(a.events)).toHaveLength(0);
+    a.as.onSse(frame('session.tool.called', { name: 'todowrite', input: { todos: TODOS3 } }));
+    expect(plans(a.events)).toHaveLength(0); // called 不发射、不建卡
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite', metadata: { todos: TODOS3 } }));
+    const p = plans(a.events);
+    expect(p).toHaveLength(1);
+    expect(p[0]!.entries).toHaveLength(3);
+    expect(p[0]!.turnId).toBe(3);
+    expect(upsertsOf(a.events, TODO_CALL)).toHaveLength(0);
+    await a.adapter.dispose();
+  });
+
+  it('★ T1b success 不带 name（真帧形态）→ 靠 started 写入的 toolNames 缓存仍发射', async () => {
+    const a = activeTodoAdapter();
+    a.as.onSse(frame('session.tool.input.started', { name: 'todowrite' }));
+    // 真帧（spec §1.4）：ended / called / success 都**不带** name。
+    // 变异：若把发射条件改成依赖 success 自带 name，本用例会 0 条（线上零待办）。
+    a.as.onSse(frame('session.tool.input.ended', { text: '{"todos":[]}' }));
+    a.as.onSse(frame('session.tool.called', { input: { todos: TODOS3 } }));
+    a.as.onSse(frame('session.tool.success', { metadata: { todos: TODOS3 } }));
+    const p = plans(a.events);
+    expect(p).toHaveLength(1);
+    expect(p[0]!.entries).toEqual(TODOS3.map((t) => ({ content: t.content, status: t.status })));
+    expect(upsertsOf(a.events, TODO_CALL)).toHaveLength(0);
+    await a.adapter.dispose();
+  });
+
+  it('★ T2 todos: [] → entries: []（清空），fold 后 resolveVisiblePlan 为 null', async () => {
+    const a = activeTodoAdapter();
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite', metadata: { todos: TODOS3 } }));
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite', metadata: { todos: [] } }, 'call_todo_2'));
+    const p = plans(a.events);
+    expect(p).toHaveLength(2);
+    expect(p[1]!.entries).toEqual([]);
+    const msgs = foldAll(a.events);
+    expect(msgs.filter((m) => m.kind === 'plan')).toHaveLength(1);
+    expect(resolveVisiblePlan(msgs, false, undefined)).toBeNull();
+    await a.adapter.dispose();
+  });
+
+  it('★ T3 cancelled → completed', async () => {
+    const a = activeTodoAdapter();
+    a.as.onSse(
+      frame('session.tool.success', {
+        name: 'todowrite',
+        metadata: {
+          todos: [
+            { content: '取消项', status: 'cancelled' },
+            { content: '待办项', status: 'pending' },
+          ],
+        },
+      }),
+    );
+    const p = plans(a.events);
+    expect(p).toHaveLength(1);
+    expect(p[0]!.entries[0]!.status).toBe('completed');
+    expect(p[0]!.entries[1]!.status).toBe('pending');
+    await a.adapter.dispose();
+  });
+
+  it('★ T4 失败帧不改清单', async () => {
+    const a = activeTodoAdapter();
+    a.as.onSse(
+      frame('session.tool.success', {
+        name: 'todowrite',
+        metadata: { todos: TODOS3.slice(0, 2) },
+      }),
+    );
+    expect(plans(a.events)).toHaveLength(1);
+    // failed 帧即使携带 metadata.todos 也不得 absorb / 清空（权威快照只在 success）。
+    a.as.onSse(frame('session.tool.failed', { name: 'todowrite', metadata: { todos: [] } }));
+    const p = plans(a.events);
+    expect(p).toHaveLength(1);
+    expect(p[0]!.entries).toHaveLength(2);
+    await a.adapter.dispose();
+  });
+
+  it('★ T5 同回合重复 success：fold 仍一张卡；不同内容整表覆盖', async () => {
+    const a = activeTodoAdapter();
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite', metadata: { todos: TODOS3 } }));
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite', metadata: { todos: TODOS3 } }, 'call_todo_2'));
+    // 不去重：同回合允许两条 emit（fold 后就地替换）。
+    expect(plans(a.events)).toHaveLength(2);
+    expect(foldAll(a.events).filter((m) => m.kind === 'plan')).toHaveLength(1);
+    const next = [{ content: '新表', status: 'in_progress' }];
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite', metadata: { todos: next } }, 'call_todo_3'));
+    const p = plans(a.events);
+    expect(p).toHaveLength(3);
+    expect(p[2]!.entries).toEqual(next);
+    const msgs = foldAll(a.events);
+    const cards = msgs.filter((m): m is Extract<UnifiedMessage, { kind: 'plan' }> => m.kind === 'plan');
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.entries).toEqual(next);
+    await a.adapter.dispose();
+  });
+
+  it('★ T5b 同内容跨回合必须再发', async () => {
+    const a = activeTodoAdapter();
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite', metadata: { todos: TODOS3 } }));
+    expect(plans(a.events)).toHaveLength(1);
+    a.as.turnDone = () => undefined;
+    a.as.finishTurn('end_turn');
+    // 新回合：同内容不得被跨回合抑制。
+    (a.adapter as unknown as { turnDone: unknown }).turnDone = () => undefined;
+    (a.adapter as unknown as { turnId: number }).turnId = 4;
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite', metadata: { todos: TODOS3 } }, 'call_todo_2'));
+    const p = plans(a.events);
+    expect(p).toHaveLength(2);
+    expect(p.map((e) => e.turnId)).toEqual([3, 4]);
+    expect(foldAll(a.events).filter((m) => m.kind === 'plan')).toHaveLength(2);
+    await a.adapter.dispose();
+  });
+
+  it('★ T6 子会话 todowrite 不产父 plan；直接喂子 sessionID 到 onSse 也 0', async () => {
+    const CHILD = 'ses_child_todo';
+    const SUB_CALL = 'call_sub_todo';
+    const listeners = new Map<string, (e: OpencodeSseEvent) => void>();
+    const hub = {
+      subscribe: (_dir: string, sid: string, fn: (e: OpencodeSseEvent) => void) => {
+        listeners.set(sid, fn);
+        return () => listeners.delete(sid);
+      },
+      subscribeDirectory: () => () => undefined,
+    } as never;
+    const events: EngineEvent[] = [];
+    const adapter = new OpencodeAdapter({ cwd: '.' }, hostStub, hub, (e) => events.push(e));
+    const as = adapter as unknown as AdapterInternals;
+    (adapter as unknown as { sessionID: string }).sessionID = S;
+    (adapter as unknown as { turnDone: unknown }).turnDone = () => undefined;
+    (adapter as unknown as { turnId: number }).turnId = 3;
+    const auditSpy = await spyAudit();
+
+    // 打开子会话订阅（真实 subagent 锚点：progress.metadata.sessionID）。
+    as.onSse(sse('session.tool.input.started', withSid({ assistantMessageID: 'm1', id: SUB_CALL, name: 'subagent' })));
+    as.onSse(sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: SUB_CALL, name: 'subagent', input: { description: 'x' } })));
+    as.onSse(
+      sse('session.tool.progress', withSid({ assistantMessageID: 'm1', id: SUB_CALL, metadata: { sessionID: CHILD, status: 'running' } })),
+    );
+    const child = listeners.get(CHILD)!;
+    expect(child).toBeTypeOf('function');
+
+    // 子会话内的 todowrite 全序列 → 只进子转录，绝不产父 plan。
+    child(sse('session.tool.input.started', { sessionID: CHILD, id: 'call_child_todo', name: 'todowrite' }));
+    child(sse('session.tool.called', { sessionID: CHILD, id: 'call_child_todo', name: 'todowrite', input: { todos: TODOS3 } }));
+    child(sse('session.tool.success', { sessionID: CHILD, id: 'call_child_todo', name: 'todowrite', metadata: { todos: TODOS3 } }));
+    expect(plans(events)).toHaveLength(0);
+
+    // hub 路由异常/目录通道把子会话帧送进父 onSse：sessionID 守卫丢弃 + 审计。
+    as.onSse(sse('session.tool.input.started', { sessionID: CHILD, id: 'call_child_leak', name: 'todowrite' }));
+    as.onSse(sse('session.tool.success', { sessionID: CHILD, id: 'call_child_leak', name: 'todowrite', metadata: { todos: TODOS3 } }));
+    expect(plans(events)).toHaveLength(0);
+    expect(auditSpy).toHaveBeenCalledWith('opencode', 'parse-error', 'todo:foreign-session');
+    expect(upsertsOf(events, 'call_child_leak')).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('★ T7 迟到 success 不挂下一回合、不建裸卡', async () => {
+    const a = activeTodoAdapter();
+    const auditSpy = await spyAudit();
+    a.as.onSse(frame('session.tool.input.started', { name: 'todowrite' }));
+    a.as.finishTurn('end_turn'); // 清 toolNames → 迟到帧 name 退化为 'tool'
+    a.as.onSse(frame('session.tool.success', { metadata: { todos: TODOS3 } }));
+    expect(plans(a.events)).toHaveLength(0);
+    expect(upsertsOf(a.events, TODO_CALL)).toHaveLength(0);
+    expect(auditSpy).toHaveBeenCalledWith('opencode', 'parse-error', 'tool:unknown-name');
+
+    // 新回合的正常序列仍能发射（守卫不误杀）。
+    (a.adapter as unknown as { turnDone: unknown }).turnDone = () => undefined;
+    (a.adapter as unknown as { turnId: number }).turnId = 4;
+    a.as.onSse(frame('session.tool.input.started', { name: 'todowrite' }, 'call_todo_2'));
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite', metadata: { todos: TODOS3 } }, 'call_todo_2'));
+    const p = plans(a.events);
+    expect(p).toHaveLength(1);
+    expect(p[0]!.turnId).toBe(4);
+    await a.adapter.dispose();
+  });
+
+  it('★ T7b 无活跃回合的 todowrite success → 0 plan + 审计', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    (a.adapter as unknown as { turnId: number }).turnId = 3;
+    // 刻意不设 turnDone / spontaneous。
+    const auditSpy = await spyAudit();
+    a.as.onSse(frame('session.tool.input.started', { name: 'todowrite' }));
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite', metadata: { todos: TODOS3 } }));
+    expect(plans(a.events)).toHaveLength(0);
+    expect(auditSpy).toHaveBeenCalledWith('opencode', 'parse-error', 'todo:no-active-turn');
+    await a.adapter.dispose();
+  });
+
+  it('★ T8 畸形不清空 + 混合数组 + 空白 content', async () => {
+    const a = activeTodoAdapter();
+    const auditSpy = await spyAudit();
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite', metadata: { todos: TODOS3.slice(0, 2) } }));
+    expect(plans(a.events)).toHaveLength(1);
+
+    // 非数组 → 不发射、不清空。
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite', metadata: { todos: 'x' } }, 'call_todo_2'));
+    expect(plans(a.events)).toHaveLength(1);
+    expect(auditSpy).toHaveBeenCalledWith('opencode', 'parse-error', 'todo:not-array');
+
+    // 空白 content 是合法内容（只判空串，原文保留，不 trim）。
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite', metadata: { todos: [{ content: '  ', status: 'pending' }] } }, 'call_todo_3'));
+    expect(plans(a.events)).toHaveLength(2);
+    expect(plans(a.events)[1]!.entries[0]!.content).toBe('  ');
+
+    // 混合数组：发射过滤后的有效条目 + 审计 dropped。
+    a.as.onSse(
+      frame('session.tool.success', { name: 'todowrite', metadata: { todos: [{ content: 'a', status: 'pending' }, { content: '' }] } }, 'call_todo_4'),
+    );
+    expect(plans(a.events)).toHaveLength(3);
+    expect(plans(a.events)[2]!.entries).toEqual([{ content: 'a', status: 'pending' }]);
+    expect(auditSpy).toHaveBeenCalledWith('opencode', 'parse-error', 'todo:partial-invalid');
+
+    // 未知 status → 归一 pending + 审计（词表漂移可见，不静默）。
+    a.as.onSse(
+      frame('session.tool.success', { name: 'todowrite', metadata: { todos: [{ content: 'b', status: 'weird' }] } }, 'call_todo_4b'),
+    );
+    expect(plans(a.events)).toHaveLength(4);
+    expect(plans(a.events)[3]!.entries).toEqual([{ content: 'b', status: 'pending' }]);
+    expect(auditSpy).toHaveBeenCalledWith('opencode', 'parse-error', 'todo:unknown-status');
+
+    // 非空数组但全非法 → 不发射、不清空。
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite', metadata: { todos: [{ content: '' }] } }, 'call_todo_5'));
+    expect(plans(a.events)).toHaveLength(4);
+    expect(auditSpy).toHaveBeenCalledWith('opencode', 'parse-error', 'todo:all-invalid');
+
+    // metadata 缺失 → 不发射、不回落 called.input.todos。
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite' }, 'call_todo_6'));
+    expect(plans(a.events)).toHaveLength(4);
+    expect(auditSpy).toHaveBeenCalledWith('opencode', 'parse-error', 'todo:not-array');
+    await a.adapter.dispose();
+  });
+
+  it('★ T9 无 metadata 时不得回落 called.input.todos', async () => {
+    const a = activeTodoAdapter();
+    const auditSpy = await spyAudit();
+    a.as.onSse(frame('session.tool.input.started', { name: 'todowrite' }));
+    a.as.onSse(frame('session.tool.called', { name: 'todowrite', input: { todos: TODOS3 } }));
+    expect(plans(a.events)).toHaveLength(0);
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite' }));
+    expect(plans(a.events)).toHaveLength(0);
+    expect(auditSpy).toHaveBeenCalledWith('opencode', 'parse-error', 'todo:not-array');
+    await a.adapter.dispose();
+  });
+
+  it('★ T16 ask 权限：todowrite 作答后仍发 plan，且无工具卡', async () => {
+    const a = activeTodoAdapter();
+    a.as.onSse(frame('session.tool.input.started', { name: 'todowrite' }));
+    a.as.onSse(sse('permission.asked', withSid({ id: 'per_todo1', action: 'todowrite', resources: [] })));
+    expect(perms(a.events)).toHaveLength(1);
+    a.adapter.answerPermission('per_todo1', 'once');
+    a.as.onSse(frame('session.tool.success', { name: 'todowrite', metadata: { todos: TODOS3 } }));
+    expect(plans(a.events)).toHaveLength(1);
+    expect(upsertsOf(a.events, TODO_CALL)).toHaveLength(0);
+    await a.adapter.dispose();
+  });
+
+  it('★ 非标准 todo 工具名只审计、不猜成 todo', async () => {
+    const a = activeTodoAdapter();
+    const auditSpy = await spyAudit();
+    a.as.onSse(frame('session.tool.input.started', { name: 'todoread' }));
+    a.as.onSse(frame('session.tool.success', { name: 'todoread', metadata: { todos: TODOS3 } }));
+    expect(plans(a.events)).toHaveLength(0);
+    expect(auditSpy).toHaveBeenCalledWith('opencode', 'parse-error', 'todo:unknown-tool');
+    await a.adapter.dispose();
   });
 });
 

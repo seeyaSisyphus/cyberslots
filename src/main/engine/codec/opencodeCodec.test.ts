@@ -148,6 +148,32 @@ describe('encodeOpencodeImport：IR → SessionTransfer.Data', () => {
     expect(stats.turns).toBe(1);
   });
 
+  it('★ 交接文档：调用方判定的原生文档 → 真 files 块（不再退化为路径文本）', () => {
+    const pdfPath = '/work/resume.pdf';
+    const { payload, stats } = encodeOpencodeImport(
+      [user('看看这份简历', { attachments: [pdfPath] })],
+      ctx({
+        handoverDocuments: new Map([
+          [pdfPath, { mime: 'application/pdf', data: 'JVBERi0xLjc=', name: 'resume.pdf' }],
+        ]),
+      }),
+    );
+    const m = payload.messages[0]!;
+    expect(m.type).toBe('user');
+    expect(m.text).toBe('看看这份简历');
+    expect(m.files).toEqual([
+      { data: 'JVBERi0xLjc=', mime: 'application/pdf', source: { type: 'inline' }, name: 'resume.pdf' },
+    ]);
+    expect(stats.extra?.documents).toBe(1);
+  });
+
+  it('★ 未命中原生文档的附件仍走路径文本（能力闸门在调用方，codec 不猜）', () => {
+    const { payload } = encodeOpencodeImport([user('看这个', { attachments: ['/work/other.pdf'] })], ctx());
+    const m = payload.messages[0]!;
+    expect(m.files).toBeUndefined();
+    expect(m.text).toBe('看这个\n（附件: /work/other.pdf）');
+  });
+
   it('★ assistant 正文 → type:"assistant" + content[{type:"text"}]', () => {
     const { payload } = encodeOpencodeImport([assistantText('回答')], ctx());
     const m = payload.messages[0]!;

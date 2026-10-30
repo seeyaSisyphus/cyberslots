@@ -281,3 +281,23 @@ describe('SessionManager.undoToMessage（远程回退可信 ack）', () => {
     expect(goalPush).toBeUndefined();
   });
 });
+
+describe('回退重播种子里的文档附件（2026-10-29 缺口）', () => {
+  it('★ 回退后 PDF 本地提取进种子正文，不再只剩路径', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'kimi');
+    const pdf = join(state.dir, 'resume.pdf');
+    writeFileSync(pdf, 'not a pdf');
+    const withPdf = { ...userMsg('u1', 1), attachments: [pdf] } as UnifiedMessage;
+    writeMessages('s1', [withPdf, textMsg('a1', 1), userMsg('u2', 2), textMsg('a2', 2)]);
+
+    await sm.undoToMessage('s1', 'u2');
+
+    // 提取是**后台升级**（不阻塞回退 ack），发送前由 seedInflight 等待。
+    const seed = (): string =>
+      (sm as unknown as { sessions: Map<string, { meta: { contextSeed?: string } }> })
+        .sessions.get('s1')!.meta.contextSeed!;
+    await vi.waitFor(() => expect(seed()).toContain('【附件 1（resume.pdf，自动提取失败）】'));
+    expect(seed()).toContain(pdf);
+  });
+});

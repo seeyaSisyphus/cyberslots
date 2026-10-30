@@ -99,6 +99,25 @@ export function isFrozenEngine(engine: EngineId | undefined): boolean {
   return engine !== undefined && FROZEN_ENGINES[engine];
 }
 
+/**
+ * 引擎是否支持**会话级 agent preset 模式轴**（如 DSH 的 standard / minimal / ptc / cordis）。
+ * 编译期按 `Record<EngineId, boolean>` 穷举，消费端严禁散写 `engine === 'dsh'`（契约 311 / 450）。
+ */
+export const AGENT_PRESET_ENGINES: Record<EngineId, boolean> = {
+  kimi: false,
+  codex: false,
+  opencode: false,
+  omp: false,
+  antigravity: false,
+  claude: false,
+  dsh: true,
+  pi: false,
+};
+
+export function engineSupportsAgentPreset(engine: string | undefined): boolean {
+  return engine !== undefined && Boolean((AGENT_PRESET_ENGINES as Record<string, boolean>)[engine]);
+}
+
 /** 能力面的形态与接缝。 */
 export type CapabilitySeam =
   /** 命令型：`EngineAdapter` 上的可选方法 / 属性（存在性可机械核对）。 */
@@ -807,12 +826,16 @@ export const ENGINE_CAPABILITIES = {
       // 用户报告的「点选项没反应 / 输入内容发出去就没了」）。现按 `fields[].key` 组装。
       'native: note 原文作该字段的 string 值提交（question 工具声明 `custom:true`，任意字符串合法）',
     ),
-    // **v1→v2 降级**：v2 把待办清单写入工具列入 REMOVED_TOOLS、该会话级待办端点
-    // 返回 404、也没有对应的待办事件 —— 待办/计划面在 v2 协议里整体消失。
-    planStream: U(
-      'opencode v2 移除了待办清单能力（清单写入工具进 REMOVED_TOOLS、无待办事件族），无计划数据源；' +
-        '会话级待办端点已不在 v2 路由表，且 v2 对未注册路径回 SPA HTML + 200（假成功）而非 404',
-      '不出现 PlanWidget 计划条；计划模式产出的方案以普通正文卡呈现（planStreamsAsText 兜底口径）',
+    // **2.2.2 待办真源**：2.1.0+ 在 `experimental.todo` opt-in 后重新提供 `todowrite`
+    // 工具；成功帧的 `metadata.todos` 归一为 `plan.update`（待办行条）。它**只**产
+    // plan.update、不产 plan.document —— 计划模式的长文仍须由正文兜底提升（见
+    // `@shared/messageFold` 的 `planStreamsAsText`）。工具面是否出现同时受 CLI 版本、
+    // 用户显式 `todo:false` 与 managed 配置覆盖三重约束。
+    planStream: N(
+      'test/conformance/capability.anchors.test.ts',
+      'opencode.planStream：todowrite 成功帧归一为 plan.update（待办行条）',
+      '2.1.0+ opt-in；2.0.x / 用户显式 todo:false / managed 覆盖时工具不存在（零帧、无行条，不伪造）；' +
+        '只产 plan.update（待办行条），不产 plan.document —— 计划模式正文仍经 planStreamsAsText 兜底提升',
     ),
     backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'opencode.backgroundLedger：subagent input.background=true 广播 started'),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'opencode.usageMetering：resume 水位补推发 usage.update'),

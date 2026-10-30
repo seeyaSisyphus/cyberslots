@@ -72,12 +72,11 @@ describe('planStreamsAsText', () => {
     expect(planStreamsAsText('codex')).toBe(false);
   });
 
-  it('★ opencode 无专属通道（v2 移除待办面）→ 必须靠正文兜底才有计划卡', () => {
-    // 2026-10-01 修正：本表曾把 opencode 记为 false（沿 v1 印象「有专属计划通道」），
-    // 而 v2 移除了待办面（todowrite 进 REMOVED_TOOLS、无 todo.updated 事件族），
-    // 适配器既不发 plan.update 也不发 plan.document。若此处为 false，计划模式就同时
-    // 失去「专属通道」与「正文兜底」——真机实测（2088 字方案流式产出）确认过：
-    // 提升为 true 后折叠出 1 张计划卡，为 false 时 0 张。
+  it('★ opencode：plan.update 原生（待办行条）但无 plan.document → 正文仍须提升成计划卡', () => {
+    // 2026-10-30 修正：opencode 2.2.2 起 `todowrite` 成功帧归一为 plan.update
+    // （能力面 planStream 由 unsupported 改 native），但协议里**没有 plan.document**
+    // —— 方案正文没有原生文档卡。若此处为 false，计划模式就只剩待办行条、
+    // 永远看不到方案正文卡。断言值保持不变：正文兜底仍必须开。
     expect(planStreamsAsText('opencode')).toBe(true);
   });
 

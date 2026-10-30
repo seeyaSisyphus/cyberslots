@@ -69,7 +69,9 @@ import type { EngineEventEnvelope, EngineId, SessionMeta, UnifiedMessage } from 
 import type { RaceContextSnapshot } from '@shared/raceContext';
 import { worktreeService } from '../worktree/WorktreeService';
 import { NativeInjectFailure } from './codec';
+import { log } from '../log/logger';
 import { estimateSeedTokens } from './historySeed';
+import { minimalPdf } from '../../../test/helpers/minimalPdf';
 import { SessionManager } from './SessionManager';
 
 const dirs: string[] = [];
@@ -102,6 +104,9 @@ function makeSM(engineDefaults: Record<string, { modelId?: string; effort?: stri
     browserUse: { enabled: false },
     computerUse: undefined,
     vision: { enabled: false, targets: [] },
+    // 文档附件策略：协议级注入会走 `documentPlan`（引擎能力 × 用户策略 × 模型模态），
+    // 缺这组默认值时会在 `channelDefaultMode` 读到 undefined —— 与真实设置同形。
+    documentAttachments: { kimiKap: 'auto', opencodePdf: 'auto', overrides: [] },
     mcpManager: false,
     mcpServers: [],
   };
@@ -225,12 +230,18 @@ function sessionFiles(root: string): string[] {
   return out;
 }
 
-/** mock buildAdapter：返回只实现 start/dispose（可选注入通道）的假 adapter。 */
-function stubBuildAdapter(sm: SessionManager, nextId: string, transport?: unknown): { spy: ReturnType<typeof vi.fn> } {
+/** mock buildAdapter：返回只实现 start/dispose（可选注入通道 / 文档能力）的假 adapter。 */
+function stubBuildAdapter(
+  sm: SessionManager,
+  nextId: string,
+  transport?: unknown,
+  extras?: Record<string, unknown>,
+): { spy: ReturnType<typeof vi.fn> } {
   const spy = vi.fn(async () => ({
     start: vi.fn(async () => ({ engineSessionId: nextId })),
     dispose: vi.fn(async () => undefined),
     ...(transport === undefined ? {} : { nativeInjectTransport: () => transport }),
+    ...(extras ?? {}),
   }));
   (sm as unknown as { buildAdapter: unknown }).buildAdapter = spy;
   return { spy };
@@ -303,6 +314,39 @@ describe('原生交接（omp 目标 + 全量档）：产物落临时 agentdir', 
     expect(sm.handoverReceipt(created.id)!.nativeStats).toMatchObject({ toolCalls: 1, images: 0 });
   });
 
+  it('★ 压缩边界后的文件级原生交接：压缩前/后 PDF 正文各出现一次', async () => {
+    const sm = makeSM({ omp: { modelId: 'target-model' } });
+    const prePdf = join(state.dir, 'omp-pre-compact.pdf');
+    const postPdf = join(state.dir, 'omp-post-compact.pdf');
+    writeFileSync(prePdf, minimalPdf('OMP COMPACTED PDF'));
+    writeFileSync(postPdf, minimalPdf('OMP POST PDF'));
+    injectSession(sm, metaOf('s1', 'claude'));
+    const messages = history(3);
+    (messages[0] as Extract<UnifiedMessage, { kind: 'user' }>).attachments = [prePdf];
+    messages.splice(3, 0, {
+      kind: 'tool_call',
+      id: 'c-compact',
+      turnId: 2,
+      toolCallId: 'k-cmp',
+      title: '已压缩上下文：800k → 20k tokens',
+      toolKind: 'compact',
+      status: 'completed',
+      createdAt: 99,
+    });
+    // 压缩后的增量也带一份文档：走普通 prepareHandoverDocuments 提取，
+    // 与压缩前摘要附录互不重复。
+    (messages[6] as Extract<UnifiedMessage, { kind: 'user' }>).attachments = [postPdf];
+    seedMessages(sm, 's1', messages);
+
+    await sm.forkToEngine('s1', 'omp');
+
+    const artifact = readFileSync(sessionFiles(fakeAgentDir)[0]!, 'utf8');
+    expect(artifact).toContain('OMP COMPACTED PDF');
+    expect(artifact.split('OMP COMPACTED PDF')).toHaveLength(2);
+    expect(artifact).toContain('OMP POST PDF');
+    expect(artifact.split('OMP POST PDF')).toHaveLength(2);
+  });
+
   it('★ 真实 prepareRaceContextHandover 把最终 cwd/model 传进原生产物', async () => {
     const sm = makeSM();
     const messages = history(2);
@@ -322,6 +366,57 @@ describe('原生交接（omp 目标 + 全量档）：产物落临时 agentdir', 
     expect(artifact).toContain('回答 2 的内容');
     expect(artifact).toContain('toolCall');
     expect(artifact).toContain('toolResult');
+  });
+
+  it('★ 赛马上下文交接：宿主历史里的 PDF 也本地提取进产物（不留路径）', async () => {
+    const sm = makeSM();
+    const pdf = join(state.dir, 'race-resume.pdf');
+    writeFileSync(pdf, 'not a pdf');
+    const messages = history(2);
+    (messages[0] as Extract<UnifiedMessage, { kind: 'user' }>).attachments = [pdf];
+    const snapshot: RaceContextSnapshot = {
+      version: 1,
+      raceId: 'race-docs',
+      mode: 'conversation',
+      messages,
+      seedCount: messages.length,
+      turns: 2,
+      createdAt: 1,
+    };
+
+    const plan = await sm.prepareRaceContextHandover(snapshot, 'omp', 'target-model', 'D:/repo');
+
+    expect(plan.handover.channel).toBe('native-file');
+    const artifact = readFileSync(sessionFiles(fakeAgentDir)[0]!, 'utf8');
+    expect(artifact).toContain('【附件 1（race-resume.pdf，自动提取失败）】');
+    expect(artifact).toContain(pdf);
+    // 落库/UI 必须用**原始**消息（createInner 直接 saveMessages(plan.messages)）：
+    // 提取正文只进 seed/产物，否则角色气泡被污染，且协议级注入会再提取一次。
+    expect(plan.messages).toBe(snapshot.messages);
+  });
+
+  it('★ 赛马 → opencode（协议级）：提取只发生在注入期，交接计划不得改写落库消息', async () => {
+    const sm = makeSM();
+    const pdf = join(state.dir, 'race-opencode.pdf');
+    writeFileSync(pdf, minimalPdf('RACE OPENCODE 5'));
+    const messages = history(2);
+    (messages[0] as Extract<UnifiedMessage, { kind: 'user' }>).attachments = [pdf];
+    const snapshot: RaceContextSnapshot = {
+      version: 1,
+      raceId: 'race-opencode',
+      mode: 'conversation',
+      messages,
+      seedCount: messages.length,
+      turns: 2,
+      createdAt: 1,
+    };
+
+    const plan = await sm.prepareRaceContextHandover(snapshot, 'opencode', 'oc-model', 'D:/repo');
+
+    expect(plan.handover.channel).toBe('native-pending');
+    expect(plan.messages).toBe(snapshot.messages);
+    const firstUser = plan.messages.find((m) => m.kind === 'user') as Extract<UnifiedMessage, { kind: 'user' }>;
+    expect(firstUser.text).toBe('提问 1'); // 未被追加提取正文 → 注入期只提取一次
   });
 
   it('★ images:true 的引擎（omp）在分割线上同时披露「N 张图片」与「M 张未内联」', async () => {
@@ -391,6 +486,117 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
     seedMessages(sm, 's1', history(n));
     return sm.forkToEngine('s1', 'opencode');
   }
+
+  /** 带一份 PDF 附件的两轮历史（fork 前的源会话）。 */
+  function seedPdfHistory(sm: SessionManager, pdfPath: string): void {
+    const messages = history(2);
+    (messages[0] as Extract<UnifiedMessage, { kind: 'user' }>).attachments = [pdfPath];
+    seedMessages(sm, 's1', messages);
+  }
+
+  it('★ 交接期文档兑现（目标不收 PDF）→ 本地提取文本进注入历史，不再只剩路径', async () => {
+    const sm = makeSM({ opencode: { modelId: 'oc-1' } });
+    const pdf = join(state.dir, 'resume.pdf');
+    writeFileSync(pdf, minimalPdf('RESUME HANDOVER 9'));
+    injectSession(sm, metaOf('s1', 'claude', { cwd: WS() }));
+    seedPdfHistory(sm, pdf);
+    const created = await sm.forkToEngine('s1', 'opencode');
+    const live = liveSessions(sm).get(created.id)!;
+    // 引擎**声明**了 .pdf 原生能力，但目录里查不到该模型的文档元数据（残缺目录 /
+    // 模型未注册）→ 不得赌原生（否则会重演「模型读不了 PDF」），一律本地提取。
+    stubBuildAdapter(sm, 'eng-extract', { kind: 'fake-http' }, {
+      nativeDocumentExtensions: new Set(['.pdf']),
+    });
+
+    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+
+    expect(state.injectCalls).toHaveLength(1);
+    expect((state.injectCalls[0]!.ctx.handoverDocuments as Map<unknown, unknown>).size).toBe(0);
+    const injected = state.injectCalls[0]!.messages as UnifiedMessage[];
+    const firstUser = injected.find((m) => m.kind === 'user') as Extract<UnifiedMessage, { kind: 'user' }>;
+    // 真机事故口径：模型必须能读到 PDF 正文（而不是只有 `（附件: path）`）。
+    expect(firstUser.text).toContain('RESUME HANDOVER 9');
+    expect(firstUser.text).toContain('已自动提取文本');
+  });
+
+  it('★ 压缩边界后的协议级注入：压缩前 PDF 正文进摘要，且切引擎时不白解析', async () => {
+    const sm = makeSM({ opencode: { modelId: 'oc-1' } });
+    const pdf = join(state.dir, 'pre-compact.pdf');
+    writeFileSync(pdf, minimalPdf('COMPACTED PROTOCOL PDF'));
+    injectSession(sm, metaOf('s1', 'claude', { cwd: WS() }));
+    // 历史：第一轮（带 PDF）→ 压缩卡 → 压缩后两轮。
+    const messages = history(3);
+    (messages[0] as Extract<UnifiedMessage, { kind: 'user' }>).attachments = [pdf];
+    messages.splice(3, 0, {
+      kind: 'tool_call',
+      id: 'c-compact',
+      turnId: 2,
+      toolCallId: 'k-cmp',
+      title: '已压缩上下文：800k → 20k tokens',
+      toolKind: 'compact',
+      status: 'completed',
+      createdAt: 99,
+    });
+    seedMessages(sm, 's1', messages);
+    const info = vi.spyOn(log, 'info');
+    const digestPrepared = (): number =>
+      info.mock.calls.filter(([, msg]) => msg === 'pre-compaction digest documents prepared').length;
+    try {
+      const created = await sm.forkToEngine('s1', 'opencode');
+      // 协议级延迟注入：切引擎那一刻只做同步估算，不得为 PDF 白付一次 pdfjs。
+      expect(digestPrepared()).toBe(0);
+      const live = liveSessions(sm).get(created.id)!;
+      stubBuildAdapter(sm, 'eng-compact', { kind: 'fake-http' }, {
+        nativeDocumentExtensions: new Set(['.pdf']),
+        modelDocumentExtensions: () => new Set(['.pdf']),
+      });
+
+      await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+
+      // 真正注入时才解析一次。
+      expect(digestPrepared()).toBe(1);
+      expect(state.injectCalls).toHaveLength(1);
+      const injected = state.injectCalls[0]!.messages as UnifiedMessage[];
+      // 断言**所有**注入的 user 消息，而不只是第一条：重复被拆成另一条消息也能抓到。
+      const userTexts = injected
+        .filter((m): m is Extract<UnifiedMessage, { kind: 'user' }> => m.kind === 'user')
+        .map((m) => m.text)
+        .join('\n');
+      expect(userTexts.split('COMPACTED PROTOCOL PDF')).toHaveLength(2);
+      // 压缩前原附件已被摘要替换；压缩后没有文档 → 没有文件块需要内联。
+      expect((state.injectCalls[0]!.ctx.handoverDocuments as Map<unknown, unknown>).size).toBe(0);
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it('★ 交接期文档兑现（目标模型声明 pdf）→ 交 base64 给 codec 内联，正文不重复提取', async () => {
+    const sm = makeSM({ opencode: { modelId: 'oc-1' } });
+    const pdf = join(state.dir, 'resume-native.pdf');
+    writeFileSync(pdf, minimalPdf('RESUME NATIVE'));
+    injectSession(sm, metaOf('s1', 'claude', { cwd: WS() }));
+    seedPdfHistory(sm, pdf);
+    const created = await sm.forkToEngine('s1', 'opencode');
+    const live = liveSessions(sm).get(created.id)!;
+    stubBuildAdapter(sm, 'eng-native', { kind: 'fake-http' }, {
+      nativeDocumentExtensions: new Set(['.pdf']),
+      modelDocumentExtensions: () => new Set(['.pdf']),
+    });
+
+    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+
+    expect(state.injectCalls).toHaveLength(1);
+    const inline = state.injectCalls[0]!.ctx.handoverDocuments as Map<
+      string,
+      { mime: string; data: string; name: string }
+    >;
+    expect(inline.get(pdf)?.mime).toBe('application/pdf');
+    expect(Buffer.from(inline.get(pdf)!.data, 'base64').subarray(0, 5).toString('latin1')).toBe('%PDF-');
+    const injected = state.injectCalls[0]!.messages as UnifiedMessage[];
+    const firstUser = injected.find((m) => m.kind === 'user') as Extract<UnifiedMessage, { kind: 'user' }>;
+    // 原生档不重复提取（内容由文件块承载）。
+    expect(firstUser.text).toBe('提问 1');
+  });
 
   it('★ fork：不预置 engineSessionId、不写种子，写**区间正确**的预置回执 + 持久化待注入标记', async () => {
     const sm = makeSM({ opencode: { modelId: 'oc-1' } });

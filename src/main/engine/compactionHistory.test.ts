@@ -1,10 +1,12 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 
+import { minimalPdf } from '../../../test/helpers/minimalPdf';
+import { log } from '../log/logger';
 import { claudeNativeCodec, claudeProjectSlug } from './codec/claudeCodec';
 import { codexNativeCodec } from './codec/codexCodec';
 import { dshProjectKey, dshSessionDir } from './codec/dshCodec';
@@ -15,9 +17,13 @@ import {
   estimateNativeTranscriptTokens,
   forkClaudeTranscript,
   forkOmpTranscript,
+  DIGEST_DOCUMENTS_TOTAL_CHARS,
+  DIGEST_DOCUMENT_MAX_CHARS,
   planSwitchMeasurement,
   prepareFileLevelFork,
   resolveCompactedHistory,
+  resolveCompactedHistorySync,
+  serializeHandoverHistory,
 } from './compactionHistory';
 import { SEED_MAX_CHARS, serializeHistoryWithStats } from './historySeed';
 
@@ -75,7 +81,7 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
       ...partial,
     }) as SessionMeta;
 
-  it('Claude 多次压缩后：提取最新一次 isCompactSummary，丢弃压缩前巨量工具输出并保留压缩后增量轮次与改动文件清单', () => {
+  it('Claude 多次压缩后：提取最新一次 isCompactSummary，丢弃压缩前巨量工具输出并保留压缩后增量轮次与改动文件清单', async () => {
     const cwd = join(fakeHome, 'repo');
     const sid = 'claude-sess-1';
     const projDir = join(fakeHome, '.claude', 'projects', claudeProjectSlug(cwd));
@@ -154,7 +160,7 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
       },
     ];
 
-    const res = resolveCompactedHistory(makeMeta({ engine: 'claude', cwd, engineSessionId: sid }), history);
+    const res = await resolveCompactedHistory(makeMeta({ engine: 'claude', cwd, engineSessionId: sid }), history);
     expect(res.compacted).toBe(true);
     expect(res.summarySource).toBe('native');
     expect(res.droppedMessages).toBe(5);
@@ -169,7 +175,7 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
     expect(serialized).not.toContain('上下文压缩失败');
   });
 
-  it('OMP 回合中途自动压缩 + 多跳父链继承：不补多余确认消息，且五引擎 codec 均跳过 compact 状态卡', () => {
+  it('OMP 回合中途自动压缩 + 多跳父链继承：不补多余确认消息，且五引擎 codec 均跳过 compact 状态卡', async () => {
     const cwd = join(fakeHome, 'repo');
     mkdirSync(cwd, { recursive: true });
     const now = 1_760_000_000_000;
@@ -217,7 +223,7 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
     ];
 
     const ompMeta = makeMeta({ id: 'omp-parent', engine: 'omp', cwd, engineSessionId: ompFile });
-    const midTurn = resolveCompactedHistory(ompMeta, history);
+    const midTurn = await resolveCompactedHistory(ompMeta, history);
     expect(midTurn.compacted).toBe(true);
     expect(midTurn.summarySource).toBe('native');
     // 回合中途紧接 tool_call → 首条为 summary user，第 2 条直接是 t-post（不插 ack）
@@ -227,7 +233,7 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
 
     // 多跳继承：子会话切到了 kimi（自身无本地文件），通过 lookupSession 沿 parentId 找回父 OMP 的摘要
     const childMeta = makeMeta({ id: 'kimi-child', engine: 'kimi', cwd, parentId: 'omp-parent', engineSessionId: undefined });
-    const viaAncestor = resolveCompactedHistory(childMeta, history, (id) => (id === 'omp-parent' ? ompMeta : undefined));
+    const viaAncestor = await resolveCompactedHistory(childMeta, history, (id) => (id === 'omp-parent' ? ompMeta : undefined));
     expect(viaAncestor.compacted).toBe(true);
     expect(viaAncestor.summarySource).toBe('native');
     expect((viaAncestor.messages[0] as Extract<UnifiedMessage, { kind: 'user' }>).text).toContain('OMP 自动压缩摘要：阶段一已收口');
@@ -250,7 +256,7 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
     expect(opencodeV2ToolCall(residualCompact)).toBeUndefined();
   });
 
-  it('Codex 原生 compacted 与 DSH 无 IR 卡的 session.v4.jsonl.zstd 均能精确提取压缩边界', () => {
+  it('Codex 原生 compacted 与 DSH 无 IR 卡的 session.v4.jsonl.zstd 均能精确提取压缩边界', async () => {
     const cwd = join(fakeHome, 'repo');
     mkdirSync(cwd, { recursive: true });
 
@@ -271,7 +277,7 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
       { kind: 'tool_call', id: 'c1', turnId: 1, toolCallId: 'cc-1', title: '已压缩上下文', toolKind: 'compact', status: 'completed', createdAt: 2 },
       { kind: 'user', id: 'u2', turnId: 2, text: '新问题', createdAt: 3 },
     ];
-    const codexRes = resolveCompactedHistory(makeMeta({ engine: 'codex', cwd, engineSessionId: threadId }), codexHistory);
+    const codexRes = await resolveCompactedHistory(makeMeta({ engine: 'codex', cwd, engineSessionId: threadId }), codexHistory);
     expect(codexRes.compacted).toBe(true);
     expect(codexRes.summarySource).toBe('native');
     expect((codexRes.messages[0] as Extract<UnifiedMessage, { kind: 'user' }>).text).toContain('Codex 原生压缩摘要正文');
@@ -316,7 +322,7 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
       { kind: 'text', id: 'da2', turnId: 2, text: 'DSH 最新回答', streaming: false, createdAt: 4 },
     ];
     expect(dshProjectKey(cwd).length).toBeGreaterThan(0);
-    const dshRes = resolveCompactedHistory(makeMeta({ engine: 'dsh', cwd, engineSessionId: dshSid }), dshIrWithoutCard);
+    const dshRes = await resolveCompactedHistory(makeMeta({ engine: 'dsh', cwd, engineSessionId: dshSid }), dshIrWithoutCard);
     expect(dshRes.compacted).toBe(true);
     expect(dshRes.summarySource).toBe('native');
     const dshText = serializeHistoryWithStats(dshRes.messages, undefined, { budget: 'full' }).text;
@@ -325,7 +331,7 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
     expect(dshText).toContain('DSH 压缩后的最后一问');
   });
 
-  it('无本地原生摘要时（如远端引擎 Kimi）：回退有界正文摘要兜底，剥离压缩前巨量工具输出', () => {
+  it('无本地原生摘要时（如远端引擎 Kimi）：回退有界正文摘要兜底，剥离压缩前巨量工具输出', async () => {
     const history: UnifiedMessage[] = [
       { kind: 'user', id: 'u1', turnId: 1, text: '第一阶段需求说明', createdAt: 1 },
       {
@@ -355,7 +361,7 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
       },
     ];
 
-    const res = resolveCompactedHistory(makeMeta({ engine: 'kimi', engineSessionId: 'remote-1' }), history);
+    const res = await resolveCompactedHistory(makeMeta({ engine: 'kimi', engineSessionId: 'remote-1' }), history);
     expect(res.compacted).toBe(true);
     expect(res.summarySource).toBe('digest');
     const full = serializeHistoryWithStats(res.messages, undefined, { budget: 'full' }).text;
@@ -364,6 +370,235 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
     expect(full).toContain('第一阶段结论已定');
     expect(full).not.toContain('RAW_TOOL_DUMP_');
     expect(full).toContain('RECENT_POST_COMPACT_OUTPUT');
+  });
+
+  it('★ 压缩边界后的摘要必须兑现压缩前 PDF 正文（2026-10-30 缺陷：只剩路径）', async () => {
+    const pdf = join(fakeHome, 'pre-compact-resume.pdf');
+    writeFileSync(pdf, minimalPdf('PRECOMPACT PDF BODY 42'));
+    const history: UnifiedMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '看看这份简历', attachments: [pdf], createdAt: 1 },
+      { kind: 'text', id: 'a1', turnId: 1, text: '已读完', streaming: false, createdAt: 2 },
+      { kind: 'tool_call', id: 'c1', turnId: 2, toolCallId: 'k-cmp', title: '已压缩上下文：800k → 20k tokens', toolKind: 'compact', status: 'completed', createdAt: 3 },
+      { kind: 'user', id: 'u2', turnId: 3, text: '第二阶段继续', createdAt: 4 },
+    ];
+
+    const res = await resolveCompactedHistory(makeMeta({ engine: 'kimi', engineSessionId: 'remote-docs' }), history);
+    expect(res.compacted).toBe(true);
+    expect(res.summarySource).toBe('digest');
+    const summary = (res.messages[0] as Extract<UnifiedMessage, { kind: 'user' }>).text;
+    expect(summary).toContain('PRECOMPACT PDF BODY 42');
+    expect(summary).toContain('已自动提取文本');
+    // 正文只出现一次：压缩前原消息必须已被摘要替换，而不是又带一份出来。
+    expect(summary.split('PRECOMPACT PDF BODY 42')).toHaveLength(2);
+    expect(res.messages.some((m) => m.kind === 'user' && m.attachments?.includes(pdf))).toBe(false);
+  });
+
+  it('★ 外层种子 fitter：压缩摘要轮不随 40k 预算被整轮省略', () => {
+    const pinned: UnifiedMessage = {
+      kind: 'user',
+      id: 'compact-summary-x',
+      turnId: 1,
+      // 尾部标记必须落在摘要正文深处：省略行只保留提问前 60 字，浅层标记会被误判成「摘要还在」。
+      text: `PINNED_SUMMARY_MARKER ${'S'.repeat(5_000)}SUMMARY_END_MARKER`,
+      createdAt: 1,
+    };
+    const ack: UnifiedMessage = { kind: 'text', id: 'compact-ack-x', turnId: 1, text: 'ok', streaming: false, createdAt: 2 };
+    const rest: UnifiedMessage[] = [];
+    for (let i = 1; i <= 8; i++) {
+      rest.push({ kind: 'user', id: `q${i}`, turnId: i + 1, text: `第 ${i} 问`, createdAt: i * 2 });
+      rest.push({ kind: 'text', id: `r${i}`, turnId: i + 1, text: 'A'.repeat(6_000), streaming: false, createdAt: i * 2 + 1 });
+    }
+
+    const stats = serializeHandoverHistory([pinned, ack, ...rest], undefined, 40_000);
+    expect(stats.text).toContain('SUMMARY_END_MARKER');
+    expect(stats.turns).toBe(9);
+    // 前置事实：增量确实被预算省略/截断，摘要仍然活着。
+    expect(stats.droppedTurns + (stats.truncated ? 1 : 0)).toBeGreaterThan(0);
+  });
+
+  it('★ 多跳继承：前任 summary 的文档正文不被本轮 digest fitter 省略', async () => {
+    const history: UnifiedMessage[] = [
+      {
+        kind: 'user',
+        id: 'compact-summary-prior',
+        turnId: 0,
+        // 标记放在正文深处：省略行只保留提问前 60 字，浅层标记会被误判成「摘要还在」。
+        text: `上一跳摘要说明\n<compaction_summary>\n${'C'.repeat(200)}CHAINED_DOC_END_MARKER\n</compaction_summary>`,
+        createdAt: 0,
+      },
+    ];
+    for (let i = 1; i <= 8; i++) {
+      history.push({ kind: 'user', id: `u${i}`, turnId: i, text: `第 ${i} 问`, createdAt: i * 2 });
+      history.push({ kind: 'text', id: `a${i}`, turnId: i, text: 'X'.repeat(6_000), streaming: false, createdAt: i * 2 + 1 });
+    }
+    history.push(
+      { kind: 'tool_call', id: 'c1', turnId: 9, toolCallId: 'k-cmp', title: '已压缩上下文', toolKind: 'compact', status: 'completed', createdAt: 18 },
+      { kind: 'user', id: 'u9', turnId: 9, text: '继续', createdAt: 19 },
+    );
+
+    const res = await resolveCompactedHistory(makeMeta({ engine: 'kimi', engineSessionId: 'chain-1' }), history);
+    const summary = (res.messages[0] as Extract<UnifiedMessage, { kind: 'user' }>).text;
+    expect(summary).toContain('CHAINED_DOC_END_MARKER');
+    expect(summary.split('CHAINED_DOC_END_MARKER')).toHaveLength(2);
+  });
+
+  it('★ 压缩前 PDF 在最早一轮、被 40k fitter 整轮省略时，正文仍作为独立附录送达', async () => {
+    const pdf = join(fakeHome, 'early-turn.pdf');
+    writeFileSync(pdf, minimalPdf('EARLY TURN PDF BODY'));
+    const history: UnifiedMessage[] = [];
+    for (let i = 1; i <= 8; i++) {
+      history.push({
+        kind: 'user',
+        id: `u${i}`,
+        turnId: i,
+        text: i === 1 ? '看简历' : `第 ${i} 问`,
+        ...(i === 1 ? { attachments: [pdf] } : {}),
+        createdAt: i * 2,
+      });
+      history.push({
+        kind: 'text',
+        id: `a${i}`,
+        turnId: i,
+        text: i === 1 ? `TURN1_GIANT_${'Z'.repeat(6_000)}` : '答'.repeat(6_000),
+        streaming: false,
+        createdAt: i * 2 + 1,
+      });
+    }
+    history.push(
+      { kind: 'tool_call', id: 'c1', turnId: 9, toolCallId: 'k-cmp', title: '已压缩上下文', toolKind: 'compact', status: 'completed', createdAt: 18 },
+      { kind: 'user', id: 'u9', turnId: 9, text: '继续', createdAt: 19 },
+    );
+
+    const res = await resolveCompactedHistory(makeMeta({ engine: 'kimi', engineSessionId: 'remote-early' }), history);
+    const summary = (res.messages[0] as Extract<UnifiedMessage, { kind: 'user' }>).text;
+    expect(res.summarySource).toBe('digest');
+    // 前置事实：最早一轮确实被 fitter 整轮省略（其正文不在摘要里）。
+    expect(summary).not.toContain('TURN1_GIANT_');
+    // 文档正文独立于 fitter → 即使携带它的轮次被省略，附录仍在。
+    expect(summary).toContain('EARLY TURN PDF BODY');
+    // 但摘要整体仍压在 40k 地板内（否则 fork/重播种子自己的 fitter 会把摘要丢掉）。
+    expect(summary.length).toBeLessThanOrEqual(SEED_MAX_CHARS + 1_000);
+  });
+
+  it('★ 压缩前文档提取失败也不静默：附录带失败原因与路径（契约 465）', async () => {
+    const pdf = join(fakeHome, 'broken-pre.pdf');
+    writeFileSync(pdf, 'not a pdf');
+    const history: UnifiedMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '看简历', attachments: [pdf], createdAt: 1 },
+      { kind: 'tool_call', id: 'c1', turnId: 2, toolCallId: 'k-cmp', title: '已压缩上下文', toolKind: 'compact', status: 'completed', createdAt: 2 },
+      { kind: 'user', id: 'u2', turnId: 3, text: '继续', createdAt: 3 },
+    ];
+
+    const res = await resolveCompactedHistory(makeMeta({ engine: 'kimi', engineSessionId: 'remote-broken' }), history);
+    const summary = (res.messages[0] as Extract<UnifiedMessage, { kind: 'user' }>).text;
+    expect(summary).toContain('【附件 1（broken-pre.pdf，自动提取失败）】');
+    expect(summary).toContain(pdf);
+  });
+
+  it('★ 无文档时异步解析与同步测量逐字一致（负例：不给既有摘要加噪声）', async () => {
+    const history: UnifiedMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '第一阶段需求说明', createdAt: 1 },
+      { kind: 'text', id: 'a1', turnId: 1, text: '第一阶段结论已定', streaming: false, createdAt: 2 },
+      { kind: 'tool_call', id: 'c1', turnId: 2, toolCallId: 'k-cmp', title: '已压缩上下文：800k → 20k tokens', toolKind: 'compact', status: 'completed', createdAt: 3 },
+      { kind: 'user', id: 'u2', turnId: 3, text: '第二阶段继续', createdAt: 4 },
+    ];
+    const meta = makeMeta({ engine: 'kimi', engineSessionId: 'remote-nodocs' });
+
+    const asyncRes = await resolveCompactedHistory(meta, history);
+    const syncRes = resolveCompactedHistorySync(meta, history);
+    expect(asyncRes.summarySource).toBe('digest');
+    expect(serializeHistoryWithStats(asyncRes.messages, undefined, { budget: 'full' }).text).toBe(
+      serializeHistoryWithStats(syncRes.messages, undefined, { budget: 'full' }).text,
+    );
+  });
+
+  it('★ 原生摘要可用时仍优先原生、不解析压缩前文档', async () => {
+    const cwd = join(fakeHome, 'repo-native-docs');
+    const sid = 'claude-docs-1';
+    const projDir = join(fakeHome, '.claude', 'projects', claudeProjectSlug(cwd));
+    mkdirSync(projDir, { recursive: true });
+    writeFileSync(
+      join(projDir, `${sid}.jsonl`),
+      [
+        JSON.stringify({ type: 'system', subtype: 'compact_boundary', sessionId: sid, cwd }),
+        JSON.stringify({ type: 'user', isCompactSummary: true, message: { role: 'user', content: 'CLAUDE NATIVE SUMMARY' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const pdf = join(fakeHome, 'native-summary.pdf');
+    writeFileSync(pdf, minimalPdf('SHOULD NOT BE EXTRACTED'));
+    const history: UnifiedMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '看简历', attachments: [pdf], createdAt: 1 },
+      { kind: 'tool_call', id: 'c1', turnId: 2, toolCallId: 'k-cmp', title: '已压缩上下文', toolKind: 'compact', status: 'completed', createdAt: 2 },
+      { kind: 'user', id: 'u2', turnId: 3, text: '继续', createdAt: 3 },
+    ];
+
+    const info = vi.spyOn(log, 'info');
+    try {
+      const res = await resolveCompactedHistory(makeMeta({ engine: 'claude', cwd, engineSessionId: sid }), history);
+      expect(res.summarySource).toBe('native');
+      const summary = (res.messages[0] as Extract<UnifiedMessage, { kind: 'user' }>).text;
+      expect(summary).toContain('CLAUDE NATIVE SUMMARY');
+      expect(summary).not.toContain('SHOULD NOT BE EXTRACTED');
+      // 原生摘要命中时不得白付一次 pdfjs 解析（不是「摘要里没这段」就算过）。
+      expect(info.mock.calls.some(([, msg]) => msg === 'document text extracted')).toBe(false);
+      expect(info.mock.calls.some(([, msg]) => msg === 'pre-compaction digest documents prepared')).toBe(false);
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it('★ 文档预算裁剪：摘要只带约定预算内的正文，并如实披露截断/未提取', async () => {
+    // 20 份 × 请求正文 3k：无论 pdfjs 单页实际抽出多少（当前 ≈1.9k），总量都必然
+    // 越过 8k 总预算 —— 避免把「恰好 5 份装得下」写死成对某一版 pdfjs 的依赖。
+    const pdfs = Array.from({ length: 20 }, (_, i) => {
+      const n = i + 1;
+      const p = join(fakeHome, `long-resume-${n}.pdf`);
+      writeFileSync(p, minimalPdf(`DOC${n}_${'A'.repeat(3_000)}${n === 20 ? 'END_MARKER' : ''}`));
+      return p;
+    });
+    const history: UnifiedMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '总结这批规格书', attachments: pdfs, createdAt: 1 },
+      { kind: 'tool_call', id: 'c1', turnId: 2, toolCallId: 'k-cmp', title: '已压缩上下文', toolKind: 'compact', status: 'completed', createdAt: 2 },
+      { kind: 'user', id: 'u2', turnId: 3, text: '继续', createdAt: 3 },
+    ];
+
+    const res = await resolveCompactedHistory(makeMeta({ engine: 'kimi', engineSessionId: 'remote-long' }), history);
+    const summary = (res.messages[0] as Extract<UnifiedMessage, { kind: 'user' }>).text;
+    expect(summary).toContain('仅内联前 ');
+    expect(summary).toMatch(/另有 \d+ 份文档因本次文档预算用尽未提取正文/);
+    // 未提取的文档必须点名路径（摘要消费方没有 attachments 可回查）。
+    expect(summary).toContain('long-resume-20.pdf');
+    expect(summary).not.toContain('END_MARKER');
+    // 摘要总预算仍留给对话正文：8k 文档 + 说明远小于 40k，正常装得下。
+    expect(summary).toContain('总结这批规格书');
+    expect(summary.length).toBeGreaterThan(DIGEST_DOCUMENT_MAX_CHARS);
+    expect(summary.length).toBeLessThan(DIGEST_DOCUMENTS_TOTAL_CHARS + 2_000);
+  });
+
+  it('★ planSwitchMeasurement 保持同步测量（文档提取不阻塞预检，量的是下界）', () => {
+    const pdf = join(fakeHome, 'sync-measure.pdf');
+    writeFileSync(pdf, minimalPdf('SYNC MEASURE PDF'));
+    const history: UnifiedMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '看简历', attachments: [pdf], createdAt: 1 },
+      { kind: 'tool_call', id: 'c1', turnId: 2, toolCallId: 'k-cmp', title: '已压缩上下文', toolKind: 'compact', status: 'completed', createdAt: 2 },
+      { kind: 'user', id: 'u2', turnId: 3, text: '继续', createdAt: 3 },
+    ];
+    const measured = planSwitchMeasurement({
+      srcMeta: makeMeta({ engine: 'kimi', engineSessionId: 'sync-1' }),
+      history,
+      engine: 'claude',
+      targetModel: 'sonnet',
+      window: 1_000_000,
+      nativeCapable: false,
+      targetModelIssue: undefined,
+    });
+    // 同步函数：不是 Promise，且 effectiveHistory 里没有文档提取正文。
+    expect(typeof (measured as unknown as { then?: unknown }).then).toBe('undefined');
+    expect(serializeHistoryWithStats(measured.effectiveHistory, undefined, { budget: 'full' }).text).not.toContain(
+      'SYNC MEASURE PDF',
+    );
+    expect(measured.plan.tier).toBe('ok');
   });
 
   it('forkOmpTranscript 与 forkClaudeTranscript：保留压缩记录、重写目标 worktree cwd、剥除半截尾行；父超窗时 prepareFileLevelFork 主动让位', () => {

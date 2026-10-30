@@ -7,7 +7,7 @@ vi.mock('electron', () => ({ app: { getPath: () => join(tmpdir(), 'cyberslots-po
 vi.mock('./documentFailureCache', () => ({ documentFailureCache: failCache }));
 
 import type { DocumentAttachmentSettings, EngineId } from '@shared/types';
-import { matchesModelPattern, resolveNativeDocumentExtensions } from './documentPolicy';
+import { isDocumentNativeForced, matchesModelPattern, resolveNativeDocumentExtensions } from './documentPolicy';
 
 const KAP_NATIVE = new Set(['.pdf', '.doc', '.docx', '.xls', '.xlsx']);
 const OPENCODE_NATIVE = new Set(['.pdf']);
@@ -83,5 +83,26 @@ describe('documentPolicy', () => {
   it('失败负缓存命中 → 强制本地提取', () => {
     failCache.shouldExtract.mockReturnValue(true);
     expect(decision('kimi', '.pdf')).toBe(false);
+  });
+});
+
+describe('isDocumentNativeForced（交接期保守规则的让位判据）', () => {
+  it('通道默认档 = native → 用户显式强制', () => {
+    expect(isDocumentNativeForced('opencode', 'qoder/Sonus 400K', { ...settings(), opencodePdf: 'native' })).toBe(true);
+    expect(isDocumentNativeForced('kimi', 'kimi-k3', { ...settings(), kimiKap: 'native' })).toBe(true);
+  });
+
+  it('auto / extract 且无 override → false（交接期元数据缺失时走本地提取）', () => {
+    expect(isDocumentNativeForced('opencode', 'qoder/Sonus 400K', settings())).toBe(false);
+    expect(isDocumentNativeForced('opencode', 'qoder/Sonus 400K', { ...settings(), opencodePdf: 'extract' })).toBe(false);
+  });
+
+  it('模型级 override=native 命中（含通配）→ true；override=extract 不算强制', () => {
+    const cfg = settings([
+      { engine: 'opencode', modelPattern: 'qoder/*', mode: 'native', extensions: ['.pdf'] },
+      { engine: 'opencode', modelPattern: 'other/*', mode: 'extract' },
+    ]);
+    expect(isDocumentNativeForced('opencode', 'qoder/Sonus 400K', cfg)).toBe(true);
+    expect(isDocumentNativeForced('opencode', 'other/model', cfg)).toBe(false);
   });
 });

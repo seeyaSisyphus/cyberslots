@@ -108,6 +108,12 @@ export const MAX_DOCUMENT_BYTES = 64 * 1024 * 1024;
 /** 内联进消息的最大提取字符数。超长部分截断并提示模型读取原文件。 */
 export const MAX_DOCUMENT_CHARS = 120_000;
 
+/** 提取上限覆盖（缺省 `MAX_DOCUMENT_CHARS`）。压缩摘要这类**有自身预算**的
+ *  消费方必须传更小的值：摘要是对话的补充证据，不能把对话正文挤出预算。 */
+export interface DocumentExtractOptions {
+  maxChars?: number;
+}
+
 /** 本模块识别为文档附件的扩展名。.doc/.xls 旧二进制格式没有可靠的本地
  *  解析路径，仍列入白名单：发送时会给模型显式「自动提取失败，请用工具读取
  *  原文件」的路径附注，而不是把它当成普通二进制悄悄忽略。 */
@@ -125,7 +131,7 @@ export interface DocumentTextResult {
   ok: boolean;
   /** 提取出的文本（已做首尾清理）。 */
   text?: string;
-  /** true = 原始提取文本超过 MAX_DOCUMENT_CHARS，已被截断。 */
+  /** true = 原始提取文本超过本次上限（缺省 MAX_DOCUMENT_CHARS），已被截断。 */
   truncated?: boolean;
   /** 失败原因（仅 ok=false 时存在）。 */
   error?: string;
@@ -143,10 +149,10 @@ function checkSize(path: string): string | undefined {
   }
 }
 
-function capText(text: string): { text: string; truncated: boolean } {
+function capText(text: string, maxChars: number): { text: string; truncated: boolean } {
   const clean = text.replace(/\r\n?/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-  if (clean.length <= MAX_DOCUMENT_CHARS) return { text: clean, truncated: false };
-  return { text: clean.slice(0, MAX_DOCUMENT_CHARS), truncated: true };
+  if (clean.length <= maxChars) return { text: clean, truncated: false };
+  return { text: clean.slice(0, maxChars), truncated: true };
 }
 
 async function extractPdfText(path: string): Promise<string> {
@@ -209,10 +215,15 @@ function excelCellText(value: unknown): string {
 }
 
 /** 提取单个文档附件文本；任何失败都转为结果对象，绝不向上抛。 */
-export async function extractDocumentText(path: string): Promise<DocumentTextResult> {
+export async function extractDocumentText(
+  path: string,
+  options?: DocumentExtractOptions,
+): Promise<DocumentTextResult> {
   const startedAt = Date.now();
   const name = basename(path);
   const ext = extname(path).toLowerCase();
+  const maxChars =
+    options?.maxChars === undefined ? MAX_DOCUMENT_CHARS : Math.max(0, Math.min(options.maxChars, MAX_DOCUMENT_CHARS));
   try {
     const sizeError = checkSize(path);
     if (sizeError) return { ok: false, error: sizeError };
@@ -223,11 +234,12 @@ export async function extractDocumentText(path: string): Promise<DocumentTextRes
     else if (ext === '.doc' || ext === '.xls') {
       return { ok: false, error: '旧版二进制 Office 格式暂不支持本地自动提取' };
     } else return { ok: false, error: `不支持的文档类型：${ext || '(无扩展名)'}` };
-    const capped = capText(raw);
+    const capped = capText(raw, maxChars);
     log.info('documents', 'document text extracted', {
       name,
       chars: capped.text.length,
       truncated: capped.truncated,
+      maxChars,
       ms: Date.now() - startedAt,
     });
     return { ok: true, text: capped.text, truncated: capped.truncated };
@@ -238,12 +250,26 @@ export async function extractDocumentText(path: string): Promise<DocumentTextRes
   }
 }
 
+/** 本次提取的体积限制（压缩摘要等有自身预算的消费方使用）。 */
+export interface DocumentEnrichmentOptions {
+  /** 单份文档正文上限（字符）；缺省 `MAX_DOCUMENT_CHARS`。 */
+  maxCharsPerDocument?: number;
+  /** 本次调用的文档正文合计上限（字符）；用尽后剩余文档不再解析，只留一行说明。 */
+  maxTotalChars?: number;
+}
+
 export interface DocumentEnrichment {
   text: string;
   /** 成功提取的文档数。 */
   parsed: number;
   /** 提取失败的文档数。 */
   failed: number;
+  /** 本次追加的文档分段（调用方需要单独落位时用它，如压缩摘要附录）。 */
+  sections: string[];
+  /** 实际写进正文的文档分段字符数（含截断/失败说明，供上层总预算递减）。 */
+  documentChars: number;
+  /** 因总字符预算用尽而未解析的文档数。 */
+  skipped: number;
 }
 
 /**
@@ -256,37 +282,61 @@ export async function enrichTextWithDocuments(
   signal?: AbortSignal,
   nativeDocumentExtensions?: ReadonlySet<string>,
   includePathExtensions?: ReadonlySet<string>,
+  limits?: DocumentEnrichmentOptions,
 ): Promise<DocumentEnrichment> {
-  const untouched: DocumentEnrichment = { text, parsed: 0, failed: 0 };
+  const untouched: DocumentEnrichment = { text, parsed: 0, failed: 0, sections: [], documentChars: 0, skipped: 0 };
   const docs = (attachments ?? []).filter((p) => {
     const ext = extname(p).toLowerCase();
     return isDocumentPath(p) && !nativeDocumentExtensions?.has(ext);
   });
   if (!docs.length) return untouched;
+  const perDocMax = Math.max(0, limits?.maxCharsPerDocument ?? MAX_DOCUMENT_CHARS);
+  const totalMax = limits?.maxTotalChars;
   const sections: string[] = [];
   let parsed = 0;
   let failed = 0;
+  let skipped = 0;
+  let documentChars = 0;
+  const skippedPaths: string[] = [];
   for (const [i, path] of (attachments ?? []).entries()) {
     const ext = extname(path).toLowerCase();
     if (!isDocumentPath(path) || nativeDocumentExtensions?.has(ext)) continue;
     signal?.throwIfAborted();
+    const remaining = totalMax === undefined ? Number.POSITIVE_INFINITY : Math.max(0, totalMax - documentChars);
+    if (remaining <= 0 || perDocMax <= 0) {
+      // 预算用尽：不解析（解析本身有成本），但**绝不静默** —— 末尾统一说明还有哪几份没进来。
+      skipped += 1;
+      skippedPaths.push(path);
+      continue;
+    }
     const index = i + 1;
     const name = basename(path);
-    const result = await extractDocumentText(path);
+    const docMax = Math.min(perDocMax, remaining);
+    const result = await extractDocumentText(path, { maxChars: docMax });
+    let section: string;
     if (result.ok) {
       parsed += 1;
       const body = result.truncated
-        ? `${result.text}\n\n[提示：${name} 提取文本过长，以上仅内联前 ${MAX_DOCUMENT_CHARS} 字符；如需完整内容请用文件读取工具分页读取原文件。]`
+        ? `${result.text}\n\n[提示：${name} 提取文本过长，以上仅内联前 ${docMax} 字符；如需完整内容请用文件读取工具分页读取原文件。]`
         : result.text
           ? result.text
           : `（未提取到文本内容，可能是扫描版/纯图片 PDF；请尝试用文件读取工具或视觉能力处理：${path}）`;
       const pathNote = includePathExtensions?.has(ext) ? `，路径：${path}` : '';
-      sections.push(`【附件 ${index}（${name}${pathNote}，已自动提取文本）】\n${body}`);
+      section = `【附件 ${index}（${name}${pathNote}，已自动提取文本）】\n${body}`;
     } else {
       failed += 1;
-      sections.push(`【附件 ${index}（${name}，自动提取失败）】${result.error}。请尝试用文件读取工具读取：${path}`);
+      section = `【附件 ${index}（${name}，自动提取失败）】${result.error}。请尝试用文件读取工具读取：${path}`;
     }
+    sections.push(section);
+    documentChars += section.length;
+  }
+  if (skipped > 0) {
+    // 点名**具体路径**：摘要消费方（summary user）没有 attachments 字段可回查，
+    // 只报个数会让模型拿到一句「还有几份」却无从读取（契约 465）。
+    const note = `【另有 ${skipped} 份文档因本次文档预算用尽未提取正文：${skippedPaths.join('、')}】`;
+    sections.push(note);
+    documentChars += note.length;
   }
   const full = [text, ...sections].filter((s) => s.trim()).join('\n\n');
-  return { text: full, parsed, failed };
+  return { text: full, parsed, failed, sections, documentChars, skipped };
 }

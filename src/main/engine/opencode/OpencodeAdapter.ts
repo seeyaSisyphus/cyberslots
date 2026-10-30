@@ -32,8 +32,8 @@
  *     sessionID；父卡锚点 = `session.tool.progress` 的 `metadata.sessionID` /
  *     `session.created` 的 `parentID`；终态 `session.tool.success` 的
  *     `metadata.{sessionID,status}` + `<subagent state="…">` 文本。
- *  9. **计划面消失**：`todowrite` 进 v2 `REMOVED_TOOLS`、`/todo` 404、
- *     `todo.updated` 不存在 → 本引擎不再发射 plan.update。
+ *  9. **待办面**：`todowrite` 自 2.1.0 起 opt-in 存在（`experimental.todo`）；本端按
+ *     success 帧的 `metadata.todos` 归一为 `plan.update`（不建工具卡，空表 = 清空）。
  * 10. **原生注入消失**：`/sync/history` 与 `/sync/replay` 已从 v2 路由表移除（405）
  *     → `nativeInjectTransport()` 不再实现（回落文本种子重放）。
  * 11. **用量**：`session.usage.updated` 是**会话累计**（实测 101783 → 205393 → 205653）；
@@ -78,7 +78,20 @@ import { withDeadline } from '../../util/async';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { buildSkillExpansionText, readCommandBody, substituteArgs } from '../../slash/slashService';
 import type { OpencodeEventHub, OpencodeSseEvent } from './OpencodeEventHub';
-import { OC_V2_ROUTES, looksLikeHtml, ocV2SessionRoute } from './opencodeProtocol';
+import { OC_V2_ROUTES, TODO_TOOL, looksLikeHtml, ocV2SessionRoute, todoSnapshot } from './opencodeProtocol';
+import {
+  SUBAGENT_TOOL,
+  errMsg,
+  firstString,
+  formErrorText,
+  mapToolKind,
+  num,
+  rawOf,
+  stripSubagentEnvelope,
+  tokensOf,
+  toolInputContent,
+  toolResultText,
+} from './opencodeFrames';
 import { opencodeFetchWithTimeoutBody } from './opencodeHttp';
 import { EngineRetryTracker } from './engineRetry';
 import type { OpencodeServerHost } from './OpencodeServerHost';
@@ -91,9 +104,6 @@ type Json = Record<string, unknown>;
  * 枚举就是 `"once" | "always" | "reject"`。
  */
 type OcPermissionReply = 'once' | 'always' | 'reject';
-
-/** v2 的子代理工具名（v1 叫 `task`，见 `v1-migration.bun.ts` 的 `RENAMED_TOOLS`）。 */
-const SUBAGENT_TOOL = 'subagent';
 
 /** 子代理卡视图：子会话自己的过程流挂到父卡上。
  *  **v2 起事件是真增量**（`session.text.delta` 带 `delta`），故不再需要 v1 的
@@ -303,16 +313,29 @@ export class OpencodeAdapter implements EngineAdapter {
    *  Word/Excel 仍退化成路径附注，由客户端本地抽文本兜底。 */
   readonly nativeDocumentExtensions: ReadonlySet<string> = new Set(['.pdf']);
 
-  /** catalog 能力元数据：attachment=false 或输入模态明确排除文件/PDF 时返回空集合。 */
+  /** catalog 能力元数据：attachment=false 或输入模态明确排除 PDF 时返回空集合。
+   *
+   * **判据必须与引擎逐字对齐**：opencode 的 `model-request` 用
+   * `capabilities.input.some(item => item.startsWith('pdf'))`（大小写敏感）决定放行，
+   * 不认 `document` / `file` / `attachment`。本端多认一个词，就会把「引擎明确不收」的
+   * 模型判成原生，PDF 被引擎替换成「Cannot read ... does not support pdf input」。
+   * 所以这里只认 `pdf` 前缀，且**不做小写归一**（引擎也不做）。
+   *
+   * `attachment:true` 只表示「有非文本模态」（图片也算），绝不能拿来推断 PDF ——
+   * 2026-10-29 实证：`qoder/Sonus 400K` 的 `modalities.input = ['text','image']`，
+   * 被旧判据当成「PDF 原生」，PDF 夹在 `files` 里发过去后模型只能回「读不了 PDF」，
+   * 而 omp（无原生文档通道、一律本地提取）同一份 PDF 正常。 */
   modelDocumentExtensions(): ReadonlySet<string> | undefined {
     const entry = this.entryOf(this.modelId);
-    if (!entry) return undefined;
+    // 查不到条目 = 没有可靠元数据：**不赌原生**，让调用方走本地提取（内容照样送达）。
+    // 引擎不支持 pdf 时是「in-band 文本替换」而非抛错（`documentFailureCache` 兜不住），
+    // 所以「模型级判据」是唯一防线；宁可在扫描件上丢排版，也不静默让模型收到一句
+    // 「Cannot read ... this model does not support pdf input」。
+    if (!entry) return new Set();
     if (entry.attachment === false) return new Set();
-    const input = (entry.inputModalities ?? []).map((v) => v.toLowerCase());
-    if (entry.attachment === true || input.some((v) => ['pdf', 'document', 'file', 'attachment'].includes(v))) {
-      return new Set(['.pdf']);
-    }
-    return undefined;
+    // 只拿到 attachment 位、模态数组缺失（残缺目录/老条目）同样不赌。
+    if (entry.inputModalities === undefined) return new Set();
+    return entry.inputModalities.some((v) => v.startsWith('pdf')) ? new Set(['.pdf']) : new Set();
   }
 
   private sessionID = '';
@@ -516,7 +539,7 @@ export class OpencodeAdapter implements EngineAdapter {
 
   private async startInner(): Promise<{ engineSessionId: string }> {
     this.resetBackgroundLedger();
-    await this.host.ensure(this.opts.subagentConfig);
+    await this.host.ensure(this.opts.subagentConfig, this.currentDirectory);
     this.hostExitUnsub = this.host.onExit(() => this.handleHostExit());
 
     this.catalog = await this.host.getCatalog();
@@ -2405,7 +2428,7 @@ export class OpencodeAdapter implements EngineAdapter {
    *  `entryOf` 查不到还会连带影响档位与窗口。故每次 prompt 前给一次复核机会。
    *  （开销可控：host 侧对未就绪目录有重拉节流，命中节流时是纯内存返回。） */
   private async ensureLive(): Promise<void> {
-    await this.host.ensure();
+    await this.host.ensure(undefined, this.currentDirectory);
     if (this.host.gen === this.boundGen) {
       if (this.catalog.settled === false) await this.refreshCatalogIfSettled();
       // SSE 易失：断线窗口可能错过 session.moved，发送前做一次廉价 location 对账。
@@ -2803,10 +2826,17 @@ export class OpencodeAdapter implements EngineAdapter {
     else if (type === 'session.tool.success' || type === 'session.tool.failed') this.turnWatchdog.releaseTool(callId);
     const name = firstString(d.name, this.toolNames.get(callId)) ?? 'tool';
     if (name !== 'tool') this.toolNames.set(callId, name);
+    if (name === 'tool') {
+      compatAudit.record('opencode', 'parse-error', 'tool:unknown-name');
+      return;
+    }
+    const isTodo = name === TODO_TOOL;
+    if (name.toLowerCase().includes('todo') && !isTodo) compatAudit.record('opencode', 'parse-error', 'todo:unknown-tool');
     const turnId = this.turnId;
 
     switch (type) {
       case 'session.tool.input.started': {
+        if (isTodo) return;
         // 入参流开始 = 调用开始：出 in_progress 卡（v1 也是这个时点出卡）。
         const card = buildToolCard(
           {
@@ -2836,6 +2866,7 @@ export class OpencodeAdapter implements EngineAdapter {
         return;
       }
       case 'session.tool.called': {
+        if (isTodo) return;
         const input = (d.input ?? {}) as Json;
         // 任务书捕获 + 类别徽标（**回执卡同样要带**：回执文案只交代去向，
         // 任务书才是「派发了什么」的权威 —— 契约要求回执卡也携带 taskPrompt）。
@@ -2903,6 +2934,10 @@ export class OpencodeAdapter implements EngineAdapter {
       case 'session.tool.success':
       case 'session.tool.failed': {
         const failed = type === 'session.tool.failed';
+        if (isTodo) {
+          if (!failed) this.absorbTodos(d);
+          return;
+        }
         const meta = (d.metadata ?? {}) as Json;
         const bgMeta = this.bgTaskCards.get(callId);
         // 已收终态的后台卡：整帧不发（content 是浅合并，复位会把 completed 卡
@@ -2978,6 +3013,26 @@ export class OpencodeAdapter implements EngineAdapter {
       default:
         return;
     }
+  }
+
+  /** todowrite 成功帧 → plan.update（真源 §2.3.3）。 */
+  private absorbTodos(d: Json): void {
+    if (!this.turnDone && !this.spontaneous) {
+      compatAudit.record('opencode', 'parse-error', 'todo:no-active-turn');
+      return;
+    }
+    if (String(d.sessionID ?? '') !== this.sessionID) {
+      compatAudit.record('opencode', 'parse-error', 'todo:foreign-session');
+      return;
+    }
+    const snap = todoSnapshot(((d.metadata ?? {}) as Json).todos);
+    if (!snap.ok) {
+      compatAudit.record('opencode', 'parse-error', `todo:${snap.reason}`);
+      return;
+    }
+    if (snap.dropped) compatAudit.record('opencode', 'parse-error', 'todo:partial-invalid');
+    if (snap.unknownStatus) compatAudit.record('opencode', 'parse-error', 'todo:unknown-status');
+    this.emit({ type: 'plan.update', turnId: this.turnId, entries: snap.entries });
   }
 
   /** 子会话 id 查找：已在订阅台账 → `session.created` announce 的待用锚点。 */
@@ -3460,95 +3515,3 @@ const MAX_PENDING_STEER_ACKS = 64;
 /** 历史导入的预算：整份历史 + base64 图片，比控制类请求重得多（真机实测
  *  4 条消息 + 79 模型目录时导入 <1s；给 60s 是留大历史的余量）。 */
 const OPENCODE_IMPORT_TIMEOUT_MS = 60_000;
-
-/** v2 的 token 信封 → 扁平桶（`{input,output,reasoning,cache:{read,write}}`）。 */
-function tokensOf(tokens: Json): { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number } {
-  const cache = (tokens.cache ?? {}) as Json;
-  return {
-    input: num(tokens.input),
-    output: num(tokens.output),
-    reasoning: num(tokens.reasoning),
-    cacheRead: num(cache.read),
-    cacheWrite: num(cache.write),
-  };
-}
-
-/** 工具结果文本：v2 的 `content` 是 `[{type:'text',text} | {type:'file',uri,mime,name}]`。 */
-function toolResultText(d: Json): string {
-  const content = d.content;
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return '';
-  return (content as Json[])
-    .map((c) => (c.type === 'text' ? String(c.text ?? '') : c.type === 'file' ? `[文件] ${String(c.uri ?? c.name ?? '')}` : ''))
-    .filter(Boolean)
-    .join('\n');
-}
-
-/** 剥掉 v2 子代理结果的信封 `<subagent …>…</subagent>`，只留正文。 */
-function stripSubagentEnvelope(text: string): string {
-  const m = /<subagent[^>]*>([\s\S]*?)<\/subagent>/.exec(text);
-  return (m ? m[1]! : text).trim();
-}
-
-/** 工具入参 → 卡片内容（v2 的入参是结构化对象，没有 v1 的 state.metadata）。 */
-function toolInputContent(tool: string, input: Json): ToolCallContent | undefined {
-  const c: ToolCallContent = {};
-  if (typeof input.command === 'string') c.text = input.command;
-  else if (typeof input.content === 'string' && /write/i.test(tool)) c.text = input.content;
-  if (typeof input.matches === 'number') c.matches = input.matches;
-  return Object.keys(c).length ? c : undefined;
-}
-
-function mapToolKind(tool: string): string {
-  const t = tool.toLowerCase();
-  if (t === SUBAGENT_TOOL || t === 'task') return 'task';
-  if (t.includes('bash') || t.includes('shell')) return 'execute';
-  if (t.includes('edit') || t.includes('write') || t.includes('patch')) return 'edit';
-  if (t.includes('grep') || t.includes('glob') || t.includes('find')) return 'search';
-  if (t.includes('read') || t.includes('list')) return 'read';
-  if (t.includes('fetch') || t.includes('search') || t.includes('web')) return 'fetch';
-  return 'other';
-}
-
-function num(v: unknown): number {
-  return typeof v === 'number' && Number.isFinite(v) ? v : 0;
-}
-
-function firstString(...vals: unknown[]): string | undefined {
-  for (const v of vals) if (typeof v === 'string' && v) return v;
-  return undefined;
-}
-
-/** 错误响应体原文（供 `normalizeErrorRaw` 脱敏 + 截断）—— 没有 body 时返回 undefined。 */
-function rawOf(res: { json: unknown }): string | undefined {
-  if (res.json === undefined) return undefined;
-  return typeof res.json === 'string' ? res.json : JSON.stringify(res.json);
-}
-
-/**
- * v2 错误信封 → 可读文案。
- *
- * v2 的失败回 `{_tag, message}`（实测：`{"_tag":"FormInvalidAnswerError","message":
- * "Unknown form field: value"}`）—— `message` 就是**服务端给的判据**，必须原样透出
- * 给用户与日志（本 bug 的原始形态正是这句话被 `.catch(() => undefined)` 吞掉）。
- */
-function formErrorText(res: { status: number; json: unknown }): string {
-  const j = res.json as Json | undefined;
-  const tag = firstString(j?._tag);
-  const message = firstString(j?.message);
-  if (message) return tag ? `${tag}: ${message}` : message;
-  return `HTTP ${res.status}`;
-}
-
-function errMsg(err: unknown): string {
-  if (!(err instanceof Error)) return String(err);
-  const seen = new Set<Error>();
-  let cur: unknown = err;
-  const parts: string[] = [];
-  while (cur instanceof Error && !seen.has(cur)) {
-    seen.add(cur);
-    parts.push(cur.message);
-    cur = cur.cause;
-  }
-  return parts.join(' ← ') || err.message;
-}

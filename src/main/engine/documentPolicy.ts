@@ -50,6 +50,28 @@ function channelDefaultMode(engine: EngineId, settings: DocumentAttachmentSettin
   return 'auto';
 }
 
+/**
+ * 用户是否**显式**要求该引擎/模型走原生文档通道。
+ *
+ * 判据与决策链同源：通道默认档 = native，或命中一条 `mode:'native'` 的模型级
+ * override（override 在决策链里优先于通道默认）。
+ *
+ * 交接期用它区分「元数据缺失」的两种情况：auto 档缺元数据时不赌原生（本地提取
+ * 保住内容）；用户显式选了 native 则尊重其决定（他知道自己的模型）。
+ * 放在本模块是为了守住「文档能力判定单一真源」—— 编排层不得直接读引擎专属设置键。
+ */
+export function isDocumentNativeForced(
+  engine: EngineId,
+  modelId: string,
+  settings: DocumentAttachmentSettings,
+): boolean {
+  if (channelDefaultMode(engine, settings) === 'native') return true;
+  const id = modelId || 'engine-default';
+  return settings.overrides.some(
+    (o) => o.engine === engine && o.mode === 'native' && matchesModelPattern(id, o.modelPattern),
+  );
+}
+
 export interface NativeDocumentDecision {
   engine: EngineId;
   /** 会话 modelId；空 = 引擎默认模型。 */

@@ -14,6 +14,8 @@ vi.mock('../log/logger', () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
+import { minimalPdf } from '../../../test/helpers/minimalPdf';
+
 import {
   enrichTextWithDocuments,
   extractDocumentText,
@@ -31,35 +33,6 @@ function write(name: string, data: Buffer | Uint8Array | string): string {
   const p = join(work, name);
   writeFileSync(p, data);
   return p;
-}
-
-// ---------------------------------------------------------------- PDF
-
-function minimalPdf(text: string): Buffer {
-  const objs: string[] = [];
-  const add = (n: number, body: string): void => {
-    objs.push(`${n} 0 obj\n${body}\nendobj\n`);
-  };
-  add(1, '<< /Type /Catalog /Pages 2 0 R >>');
-  add(2, '<< /Type /Pages /Kids [3 0 R] /Count 1 >>');
-  const stream = `BT /F1 24 Tf 72 720 Td (${text.replace(/[()\\]/g, '')}) Tj ET`;
-  add(
-    3,
-    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
-  );
-  add(4, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
-  add(5, `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`);
-  let pdf = '%PDF-1.4\n';
-  const offsets: number[] = [];
-  for (const obj of objs) {
-    offsets.push(pdf.length);
-    pdf += obj;
-  }
-  const xref = pdf.length;
-  pdf += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n`;
-  for (const off of offsets) pdf += `${String(off).padStart(10, '0')} 00000 n \n`;
-  pdf += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
-  return Buffer.from(pdf, 'latin1');
 }
 
 // ------------------------------------------------------- store-only ZIP
@@ -245,6 +218,21 @@ describe('documents 文本提取', () => {
     // 原附件列表不由本函数修改；调用方仍会把路径交给引擎。
     expect(res.text).not.toContain('plain text');
   }, 60_000);
+
+  it('maxChars 覆盖与 sections 单独返回（压缩摘要附录用）', async () => {
+    const p = write('cap.docx', minimalDocx('x'.repeat(500)));
+    const res = await extractDocumentText(p, { maxChars: 100 });
+    expect(res.ok).toBe(true);
+    expect(res.truncated).toBe(true);
+    expect(res.text).toHaveLength(100);
+
+    const enriched = await enrichTextWithDocuments('看附件', [p], undefined, undefined, undefined, {
+      maxCharsPerDocument: 100,
+    });
+    expect(enriched.sections).toHaveLength(1);
+    expect(enriched.sections[0]).toContain('仅内联前 100 字符');
+    expect(enriched.text).toContain('看附件');
+  });
 
   it('超长提取只内联上限字符并标记截断', async () => {
     const long = 'x'.repeat(MAX_DOCUMENT_CHARS + 2000);

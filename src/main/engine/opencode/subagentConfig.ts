@@ -61,6 +61,9 @@ const TOOL_ACTION: Record<string, string> = {
   websearch: 'websearch',
   question: 'question',
   skill: 'skill',
+  // v2.1.0+ 的待办工具（opt-in `experimental.todo`）：动作名与工具名同名。
+  // 不归 edit（`mapToolKind` 同理），否则白名单会把它当编辑工具放行/误判。
+  todowrite: 'todowrite',
 };
 
 const KNOWN_ACTIONS = new Set(Object.values(TOOL_ACTION));
@@ -114,6 +117,118 @@ export function opencodeToolPermissions(tools?: readonly string[]): OpencodePerm
     });
   }
   return rules;
+}
+
+// --------------------------------------------------- B 案：读回 + 合并（§2.2）
+
+export interface OpencodeExperimentalDecision {
+  todo: 'on' | 'off' | 'unset';
+  experimental?: Record<string, unknown>;
+  /** 响应不是 Entry[] / 解析失败 —— 调用方不得据此重启 */
+  invalid?: boolean;
+}
+
+export interface OpencodeContentMerge {
+  content?: string;
+  /** 父环境 content 不是合法 JSON：调用方保留父值、不注入、只记日志 */
+  error?: 'parent-invalid';
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+/** Entry 里的 `experimental`；兼容上游 `info.experimental` 与已在读取层投射的 `experimental`。 */
+function entryExperimental(entry: Record<string, unknown>): { present: boolean; value?: unknown } {
+  if (entry.experimental !== undefined) return { present: true, value: entry.experimental };
+  const info = entry.info;
+  if (isPlainObject(info) && info.experimental !== undefined) {
+    return { present: true, value: info.experimental };
+  }
+  return { present: false };
+}
+
+/**
+ * `GET /api/config` 的 `Config.Entry[]` → todo 判定（§2.2.2 判定表）。
+ *
+ * 低→高 **last-wins**：只看最后一条 `type === 'document'` 且定义了 `experimental`
+ * 的 Entry。只有 `todo` 缺键（或整块 `experimental` 缺键）才回落 unset。
+ *
+ * 非数组 / 空数组 / 没有一条可识别 Entry / `experimental` 不是对象 → `invalid:true`：
+ * 启动竞态下调用方**不得**把「没读到」当「用户没设置」而误开 todo。
+ *
+ * @param entries 原始 `Config.Entry[]` 或读取层投射后的 `{type,path?,experimental?}[]`
+ */
+export function decideOpencodeExperimental(entries: unknown): OpencodeExperimentalDecision {
+  if (!Array.isArray(entries) || entries.length === 0) return { todo: 'unset', invalid: true };
+  let recognized = 0;
+  let effective: Record<string, unknown> | undefined;
+  for (const raw of entries) {
+    if (!isPlainObject(raw) || typeof raw.type !== 'string') continue;
+    recognized++;
+    if (raw.type !== 'document') continue;
+    const ex = entryExperimental(raw);
+    if (!ex.present) continue;
+    // 形状违约（例如 experimental 是字符串）：不猜、不注入，保持未决。
+    if (!isPlainObject(ex.value)) return { todo: 'unset', invalid: true };
+    effective = ex.value;
+  }
+  if (recognized === 0) return { todo: 'unset', invalid: true };
+  if (!effective) return { todo: 'unset' };
+  if (effective.todo === false) return { todo: 'off', experimental: effective };
+  if (effective.todo === true) return { todo: 'on', experimental: effective };
+  return { todo: 'unset', experimental: effective };
+}
+
+/** 空串/纯空白 = 无值；非对象 JSON 与解析失败一律 'invalid'。 */
+function parseContentObject(text: string | undefined): Record<string, unknown> | 'invalid' | undefined {
+  if (text === undefined) return undefined;
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isPlainObject(parsed) ? parsed : 'invalid';
+  } catch {
+    return 'invalid';
+  }
+}
+
+/**
+ * B 案的 `OPENCODE_CONFIG_CONTENT` 合并（§2.2.3）。
+ *
+ * 与初稿 A 的关键差别：**不整份覆盖**父环境 content。
+ *   · 顶层 `{...parent, ...base}` —— 父键全部保留，本端同名键优先；
+ *   · `agents` 逐角色合并（本端角色覆盖同名，父环境其它角色保留）；
+ *   · `experimental` 只在判定为 unset 时由 `experimental` 参数叠加：
+ *     `{...parent.experimental, ...base.experimental, ...experimental}`；显式
+ *     false/true 时调用方不传，父/用户值原样保留；
+ *   · 父环境不是合法 JSON 对象 → `error:'parent-invalid'`，调用方必须保留父值
+ *     （绝不拿本端 content 覆盖未知父值）；
+ *   · 无父、无 base、无 experimental → `undefined`，env 不写该键。
+ */
+export function mergeOpencodeContent(
+  parentText: string | undefined,
+  baseContent: string | undefined,
+  experimental?: Record<string, unknown>,
+): OpencodeContentMerge {
+  const parent = parseContentObject(parentText);
+  if (parent === 'invalid') return { error: 'parent-invalid' };
+  const base = parseContentObject(baseContent);
+  // 本端 content 由 `buildOpencodeSubagentConfig` 生成，理应合法；万一非法按
+  // 「无本端」处理 —— 绝不把非法 JSON 注入 serve，父值仍原样保留。
+  const baseObj = base === 'invalid' ? undefined : base;
+  if (!parent && !baseObj && !experimental) return {};
+
+  const merged: Record<string, unknown> = { ...(parent ?? {}), ...(baseObj ?? {}) };
+  const parentAgents = isPlainObject(parent?.agents) ? parent.agents : undefined;
+  const baseAgents = isPlainObject(baseObj?.agents) ? baseObj.agents : undefined;
+  if (parentAgents && baseAgents) merged.agents = { ...parentAgents, ...baseAgents };
+  if (experimental) {
+    const parentExp = isPlainObject(parent?.experimental) ? parent.experimental : undefined;
+    const baseExp = isPlainObject(baseObj?.experimental) ? baseObj.experimental : undefined;
+    merged.experimental = { ...(parentExp ?? {}), ...(baseExp ?? {}), ...experimental };
+  }
+  return { content: JSON.stringify(merged) };
 }
 
 /**

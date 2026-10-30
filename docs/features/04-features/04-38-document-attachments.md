@@ -25,7 +25,7 @@
 ## LLM 能力自动识别
 
 - `EngineAdapter.modelDocumentExtensions()` 可选实现，返回“当前模型能理解的文档扩展名”；`undefined` = 无可靠元数据。
-- **opencode**：读取 provider catalog 的 `attachment` / `input` 能力；`attachment=false` 或输入模态明确排除文件/PDF 时返回空集合，明确支持时返回 `{'.pdf'}`。
+- **opencode**：读取 provider catalog 的 `capabilities.input` 模态数组；**只有**以 `pdf` 开头的项才返回 `{'.pdf'}`（与引擎 `model-request` 的 `startsWith('pdf')` 大小写敏感口径逐字对齐，不认 `document/file/attachment`）。`attachment=false`、模态数组缺失、目录查不到该模型 → 空集合（改本地提取）；`attachment=true` 只表示「有非文本模态」（图片也算），**不得**作为 PDF 依据。
 - **codex**：读取 `model_catalog_json.input_modalities`；当前 codex adapter 尚无原生文档 part，该识别结果暂不改变实际发送（仍本地提取），为将来扩展预留。
 - **Kimi KAP**：无模型级能力元数据，`auto` 默认信任 KAP 原生上传。
 
@@ -78,6 +78,22 @@
   - 强制提取的文档从附件列表移除。
 - 发送失败兜底：`prompt` catch 中自动尝试把“不支持文档类型”错误写入负缓存。
 
+## 交接 / 重播链路（2026-10-30，功能设计补充）
+
+发送链路（`prompt / steer / command / skill / setGoal`）之外，**fork、切引擎、赛马角色、undo 重播、resume 降级补种**过去都把非图片附件统一渲染成 `（附件: <path>）`，PDF/Word/Excel 正文不随历史进入目标引擎。属「只规划了发送入口、漏了交接/重播入口」的功能设计遗漏。补齐后的行为：
+
+- **新模块 `src/main/engine/handoverDocuments.ts`**：`prepareHandoverDocuments(messages, nativeExtensions, options?)`
+  - 目标本次可原生收（由 `SessionManager.documentPlan` 统一判定：引擎协议能力 × 用户策略 × 模型模态 × 失败负缓存）且单份 ≤8MB、合计 ≤12MB、最多 2 份 → 读成 base64 交 codec 内联（opencode import 的 user `files`：`{data,mime,source,name}`）；
+  - 其余 → 复用 `documents.enrichTextWithDocuments` 本地提取，按 `【附件 N（name，已自动提取文本）】` 注入该条 user 正文；提取失败保留「失败原因 + 路径」；原 `attachments` 路径保留，信息不丢；
+  - 无任何改写时原样返回入参数组引用（调用方按引用判等）。
+- **能力闸门**：协议级注入时若目标模型目录查不到 / 模态数组缺失，**不赌原生**（本地提取）；用户显式 `opencodePdf='native'` 或模型级 override=native 由 `documentPolicy.isDocumentNativeForced()`（含 overrides）让位，编排层不直读引擎专属设置键。
+- **opencode 模型级判据**：`OpencodeAdapter.modelDocumentExtensions` 只认模态里以 `pdf` 开头的项；`attachment=true` 不再作为 PDF 依据（旧判据会把 `text+image` 模型判成原生，PDF 被引擎替换成错误文本，模型只能回答读不了）。
+- **接线**：同引擎 fork 种子、切引擎文本种子、文件级原生 encode（claude/codex/omp/dsh）、opencode 协议级注入（`ctx.handoverDocuments` → import `files`）、赛马宿主历史 → 角色会话、undo 重播、`seedHistoryFor`（resume 降级 / 注入失败回落）、`session.contextLost`（同步事件先落路径种子，后台升级为含正文并登记 `seedInflight`，紧跟的 prompt 会等待）。
+- **出口判据**：预投递闸门收窄重生成同样走文档兑现；全量档一律按**实际种子长度**补判（不再只在含图/含文档时补判），超窗在建立会话前拒绝；赛马落库用原始消息（提取正文只进 seed/产物，避免角色气泡污染与协议注入二次提取）。
+- **边界**：压缩摘要的文档附录（`collectDocumentText` 模式）由同批落地的相邻改动接入，本条不展开。
+
+> 验证：定向 7 个测试文件 253 例全绿（`handoverDocuments.test.ts` / `SessionManager.nativeInject|seedGate|undo.test.ts` / `OpencodeAdapter.test.ts` / `documentPolicy.test.ts` / `opencodeCodec.test.ts`）；`test/helpers/minimalPdf.ts` 收口 4 处 PDF 测试替身。按契约 417 未跑全量。
+
 ## 相关改动文件
 
 - `src/main/engine/documents.ts` / `documents.test.ts`
@@ -87,7 +103,11 @@
 - `src/main/engine/kimi/KimiKapAdapter.ts`（KAP 全文档原生 + Office MIME）
 - `src/main/engine/opencode/OpencodeAdapter.ts`（PDF 原生 + catalog 自动识别）
 - `src/main/engine/codex/CodexAdapter.ts`（input_modalities 自动识别预留）
-- `src/main/engine/SessionManager.ts`（统一决策/过滤/失败缓存接线）
+- `src/main/engine/SessionManager.ts`（统一决策/过滤/失败缓存接线；交接/重播八条链路接线）
+- `src/main/engine/handoverDocuments.ts` / `handoverDocuments.test.ts`（交接期文档兑现：内联 or 提取）
+- `src/main/engine/codec/types.ts` / `codec/opencodeCodec.ts` / `opencodeCodec.test.ts`（`ctx.handoverDocuments` → import `files`）
+- `src/main/engine/SessionManager.nativeInject.test.ts` / `SessionManager.seedGate.test.ts` / `SessionManager.undo.test.ts`（交接/种子/撤销锚点）
+- `test/helpers/minimalPdf.ts`（共享 PDF 测试替身）
 - `src/main/config/settings.ts` / `src/shared/types.ts`（`documentAttachments` 设置）
 - `src/renderer/src/components/SettingsDocuments.tsx` / `SettingsView.tsx` / `i18n.ts`
 

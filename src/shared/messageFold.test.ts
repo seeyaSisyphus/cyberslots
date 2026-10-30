@@ -751,8 +751,7 @@ describe('planDoc 工具件（从渲染层迁入）', () => {
     // 2026-10-01 收口。能力表对 unsupported 的降级说明写的是「计划以普通正文卡呈现
     //（planStreamsAsText 兜底口径）」—— 即那张卡**只能**由本表的正文提升产出。
     // 若这里为 false，该引擎就同时失去「专属通道」与「正文兜底」，用户拿得到方案文本
-    // 却永远看不到计划卡（opencode 曾正是此形态：v1 印象「有专属通道」沿用到 v2，
-    // 而 v2 已移除待办面）。
+    // 却永远看不到计划卡。
     for (const e of Object.keys(PLAN_MODE_SUPPORT) as (keyof typeof PLAN_MODE_SUPPORT)[]) {
       const face = ENGINE_CAPABILITIES[e]?.planStream;
       if (face?.state !== 'unsupported') continue;
@@ -762,12 +761,15 @@ describe('planDoc 工具件（从渲染层迁入）', () => {
     }
   });
 
-  it('★ opencode 计划模式：无专属通道 + 开正文兜底 → 正文提升成计划卡', () => {
-    // 三处必须一致，缺一条就出不了卡。
+  it('★ opencode：planStream 由 unsupported 改 native（plan.update），但无 plan.document → 正文仍须提升', () => {
+    // 三处必须一致，缺一条就出不了正文计划卡。
     expect(PLAN_MODE_SUPPORT.opencode).toBe(true); // 计划开关对用户可见
-    expect(ENGINE_CAPABILITIES.opencode.planStream.state).toBe('unsupported'); // 无专属通道
-    expect(planStreamsAsText('opencode')).toBe(true); // 故必须靠正文兜底
-    // 行为验证：planMode + 像文档的正文 → 提升为 planDoc（与既有 antigravity 用例同形状）。
+    // 2.2.2 起：todowrite 成功帧归一为 plan.update（待办行条），故该面是 native；
+    // 但它**不产 plan.document** —— 方案正文没有原生文档卡，planStreamsAsText
+    // 必须保持 true，否则计划模式只剩待办行条、拿不到方案正文卡。
+    expect(ENGINE_CAPABILITIES.opencode.planStream.state).toBe('native');
+    expect(planStreamsAsText('opencode')).toBe(true);
+    // 行为验证：planMode + 像文档的正文 → 仍提升为 planDoc（与既有 antigravity 用例同形状）。
     const long = '# 方案\n\n- 先做 A\n- 再做 B';
     const out = fold([], { type: 'text.delta', turnId: 1, text: long }, { ...ctx, planMode: true, engine: 'opencode' });
     expect((out[0] as { planDoc?: boolean }).planDoc).toBe(true);
@@ -776,7 +778,7 @@ describe('planDoc 工具件（从渲染层迁入）', () => {
   it('★ 流式文档在**段收尾**提升（段起点只见首个 delta，判据永不成立）', () => {
     // 真机实测形态：方案经 107 条 text.delta 流式产出 2088 字。段起点判据只能看到
     // 首个 delta（几个字符），`looksLikePlanDoc` 对它永远为假 —— 若只在段起点判，
-    // opencode 计划卡恒不出现（能力表却写着「计划以普通正文卡呈现」）。
+    // opencode 的方案正文卡恒不出现（plan.update 是另一条待办行条轴，不产出正文卡）。
     const c = { ...ctx, planMode: true, engine: 'opencode' as const };
     // 逐字流式：首帧只有 "#"，后续逐段追加。
     let msgs = fold([], { type: 'text.delta', turnId: 1, text: '#' }, c);

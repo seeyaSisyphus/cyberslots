@@ -40,7 +40,13 @@ import type { UnifiedMessage } from '@shared/types';
 import { log } from '../../log/logger';
 import { sleep } from '../../util/async';
 import { subagentGoalText, subagentResultText, tallySubagentCard, type SubagentTally } from './subagentCard';
-import { NativeInjectFailure, type NativeCodec, type NativeCodecContext, type NativeCodecStats } from './types';
+import {
+  NativeInjectFailure,
+  type HandoverDocumentAttachment,
+  type NativeCodec,
+  type NativeCodecContext,
+  type NativeCodecStats,
+} from './types';
 import { DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES, inlineImages, type InlineImageData } from './inlineImages';
 import { answeredLabel, toolResultBody } from './nativeShared';
 
@@ -216,10 +222,10 @@ export interface OpencodeV2EncodeContext extends NativeCodecContext {
 }
 
 /**
- * IR → `SessionTransfer.Data`（**纯函数**：只读图片附件，不写盘、不发请求）。
+ * IR → `SessionTransfer.Data`（**纯函数**：只读图片附件与调用方读好的文档载荷，不写盘、不发请求）。
  *
  * 输出顺序即引擎读到的历史顺序。映射表：
- *   user       → `user` 消息（正文 + 内联图片 files）
+ *   user       → `user` 消息（正文 + 内联图片 files + 目标可原生收的文档 files）
  *   text       → `assistant` 消息（text 内容块）
  *   thinking   → `assistant` 消息（reasoning 内容块）★ v1 replay 拿不到，v2 是一等公民
  *   tool_call  → `assistant` 消息（tool 内容块，含终态 content）
@@ -247,26 +253,43 @@ export function encodeOpencodeImport(
   const at = (): number => ++ts;
   /** 被我们写成 `completed` 的非 completed 工具数（如实披露）。 */
   let toolErrorsAsCompleted = 0;
+  /** 交接期内联的文档数（调用方已过能力闸门，见 ctx.handoverDocuments）。 */
+  let documentsInlined = 0;
   const subagentTally: SubagentTally = { cards: 0, promptMissing: 0, promptTruncated: 0 };
 
-  /** 一条 user 消息（正文 + 图片附件）。 */
-  const emitUser = (text: string, images: InlineImageData[]): void => {
+  /** 一条 user 消息（正文 + 图片附件 + 目标可原生收的文档附件）。 */
+  const emitUser = (
+    text: string,
+    images: InlineImageData[],
+    documents: HandoverDocumentAttachment[] = [],
+  ): void => {
     const created = at();
     out.push({
       id: ocMsgId(created),
       time: { created },
       type: 'user',
       text,
-      ...(images.length
+      ...(images.length || documents.length
         ? {
-            files: images.map((img) => ({
-              // v2 的 `Prompt.FileAttachment`：`data` 是**纯 base64**（无 data URL 前缀，
-              // schema 有 Base64 格式校验），`mime` 显式给，`source` 标 inline。
-              // 这是 v2 相对 v1 的**真增益**：v1 的 file part 只能塞 data URL 字符串。
-              data: img.data,
-              mime: img.mediaType,
-              source: { type: 'inline' },
-            })),
+            files: [
+              ...images.map((img) => ({
+                // v2 的 `Prompt.FileAttachment`：`data` 是**纯 base64**（无 data URL 前缀，
+                // schema 有 Base64 格式校验），`mime` 显式给，`source` 标 inline。
+                // 这是 v2 相对 v1 的**真增益**：v1 的 file part 只能塞 data URL 字符串。
+                data: img.data,
+                mime: img.mediaType,
+                source: { type: 'inline' },
+              })),
+              // 文档（PDF）走同一 `FileAttachment` 形状 —— 真机实证 user 消息的
+              // `files` 就长这样（`{data,mime,source}`，`name` 可选）。能力闸门在
+              // 调用方（只有目标模型确实声明 pdf 输入时才会给到这里）。
+              ...documents.map((doc) => ({
+                data: doc.data,
+                mime: doc.mime,
+                source: { type: 'inline' },
+                name: doc.name,
+              })),
+            ],
           }
         : {}),
     });
@@ -298,18 +321,28 @@ export function encodeOpencodeImport(
   for (const m of messages) {
     switch (m.kind) {
       case 'user': {
+        // 调用方已判定「目标模型本次能原生收」的文档（PDF）走真文件块；其余附件
+        // 仍按图片夹取策略处理（未内联的非图片退化为路径文本，信息不丢）。
+        const nativeDocs: HandoverDocumentAttachment[] = [];
+        const rest: string[] = [];
+        for (const path of m.attachments ?? []) {
+          const doc = ctx.handoverDocuments?.get(path);
+          if (doc) nativeDocs.push(doc);
+          else rest.push(path);
+        }
         // 夹取策略与计数口径走 `codec/inlineImages` 的**单一实现**（与 claude/codex/omp 同源）。
-        const { images, plain, skippedImages } = inlineImages(m.attachments ?? [], {
+        const { images, plain, skippedImages } = inlineImages(rest, {
           maxImages: ctx.maxImages ?? DEFAULT_MAX_IMAGES,
           maxImageBytes: ctx.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES,
           used: stats.images,
         });
         stats.images += images.length;
         stats.imagesSkipped += skippedImages;
+        documentsInlined += nativeDocs.length;
         const text = plain.length ? `${m.text}\n（附件: ${plain.join(', ')}）` : m.text;
-        // 纯图消息（无正文但有图）**照样发**；两者皆空才跳过（不产生幽灵消息）。
-        if (!text.trim() && !images.length) break;
-        emitUser(text, images);
+        // 纯图/纯文档消息（无正文但附件在）**照样发**；全部为空才跳过（不产生幽灵消息）。
+        if (!text.trim() && !images.length && !nativeDocs.length) break;
+        emitUser(text, images, nativeDocs);
         stats.turns++;
         break;
       }
@@ -412,6 +445,7 @@ export function encodeOpencodeImport(
     model: `${model.providerID}/${model.id}`,
     ...(explicit ? {} : { modelSource: 'fallback' }),
     ...(toolErrorsAsCompleted ? { toolErrorsAsCompleted } : {}),
+    ...(documentsInlined ? { documents: documentsInlined } : {}),
     ...(subagentTally.cards
       ? {
           subagentCards: subagentTally.cards,

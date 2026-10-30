@@ -59,13 +59,15 @@ export interface FoldCtx {
  *
  *  **本表必须与 `engineCapabilities` 的 `planStream` 面同口径**（2026-10-01 收口）：
  *  `planStream` 声明 unsupported 的引擎，其降级说明就是「计划以普通正文流产出
- *  （planStreamsAsText 兜底口径）」—— 即那张卡**只能**由本表的正文提升产出。
- *  故二者必须同时为「unsupported + true」，否则计划模式在界面上**两头都落空**
- *  （无专属通道、也无正文兜底），用户拿得到方案文本却永远看不到计划卡。
+ *  （planStreamsAsText 兜底口径）」—— 即那张卡**只能**由本表的正文提升产出，
+ *  故必须为 `true`；**native 但没有 `plan.document` 的引擎同样必须为 `true`**
+ *  （例如 opencode 的 plan.update 只承载待办行条）。否则计划模式在界面上
+ *  **两头都落空**，用户拿得到方案文本却永远看不到计划卡。
  *
- *  opencode 曾误记为 `false`（沿 v1 印象「有专属计划通道」），而 v2 已移除待办面
- *  （`todowrite` 进 REMOVED_TOOLS、会话级待办端点消失、无 `todo.updated` 事件族）
- *  → 适配器既不发 `plan.update` 也不发 `plan.document`，专属通道不存在。
+ *  opencode 的专属通道是 **plan.update**（2.2.2 起 `todowrite` 成功帧归一为待办
+ *  行条），但它**不产 `plan.document`**：计划模式的长文没有原生文档卡。故
+ *  `planStreamsAsText('opencode')` 必须为 `true` —— 否则计划模式会「有待办行条、
+ *  却永远没有方案正文卡」。
  */
 const PLAN_STREAMS_AS_TEXT: Record<EngineId, boolean> = {
   kimi: false,
@@ -87,8 +89,9 @@ const PLAN_STREAMS_AS_TEXT: Record<EngineId, boolean> = {
 /** 计划是否经正文流产出（= 需要靠 planDoc 提升才有计划卡）。
  *  逐引擎核查过上游：kimi / claude / codex 的计划模式有专属事件通道
  *  （`plan.update` / `plan.document`），正文流只是普通回复 —— 提升会把回复摘要
- *  误判成计划卡。**opencode 不在此列**：v2 移除了待办面，它没有专属通道，
- *  计划只能经正文提升成卡（见 `PLAN_STREAMS_AS_TEXT` 的收口说明）。 */
+ *  误判成计划卡。**opencode 不在此列**：它有原生的 `plan.update`（待办行条），
+ *  但没有 `plan.document` —— 计划模式的方案正文仍只能经本表提升成卡
+ *  （见 `PLAN_STREAMS_AS_TEXT` 的收口说明）。 */
 export function planStreamsAsText(engine: EngineId | undefined): boolean {
   // 未知引擎（类型外的脏值）保守取 true —— 与旧实现的缺省同口径。
   return engine ? (PLAN_STREAMS_AS_TEXT[engine] ?? true) : true;
@@ -461,7 +464,8 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       // 的文本生效：模型偶尔把工具调用 JSON 当正文吐（e2e 实测），那类内容不该
       // 包成计划卡。引擎限定（planStreamsAsText）：kimi/claude/codex 的计划走
       // 专属事件通道，正文流只是普通回复，提升会把回复摘要误判成计划卡；opencode
-      // 无专属通道（v2 移除待办面），**正是靠这条兜底**才有计划卡。
+      // 的 `plan.update` 只承载待办行条、没有 `plan.document`，方案正文**正是靠
+      // 这条兜底**才有计划卡。
       if (kind === 'text' && ctx?.planMode && planStreamsAsText(ctx.engine)) {
         const tail = out[out.length - 1];
         if (tail && tail.kind === 'text' && !tail.planDoc && looksLikePlanDoc(tail.text)) {

@@ -13,7 +13,7 @@
  *    登记在途 promise，promptInner 拼种子前 await。
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -29,6 +29,9 @@ vi.mock('./modelContextWindow', () => ({
 
 import type { EngineAdapter } from './EngineAdapter';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
+import { minimalPdf } from '../../../test/helpers/minimalPdf';
+import { worktreeService } from '../worktree/WorktreeService';
+import { planSwitchMeasurement } from './compactionHistory';
 import { SessionManager } from './SessionManager';
 
 const dirs: string[] = [];
@@ -281,5 +284,241 @@ describe('M2 反应式补种与「用户立刻重发」的竞态', () => {
     // 投递文本必须带上种子（而不是裸消息）
     expect(texts[0]).toContain('【助手】');
     expect(texts[0]).toContain('继续');
+  });
+});
+
+describe('交接种子里的文档附件（2026-10-29 缺口）', () => {
+  it('★ fork 种子：PDF 附件本地提取 / 失败注记进正文，不再只剩路径', async () => {
+    const sm = makeSM();
+    state.window = 200_000;
+    const pdf = join(state.dir, 'resume.pdf');
+    // 内容不是合法 PDF：走后者的「提取失败 + 路径」注记 —— 同样证明文档被处理，
+    // 而不是原样只剩一条 `（附件: path）`（真机事故的形态）。
+    writeFileSync(pdf, 'not a pdf');
+    const it = inject(sm, baseMeta('s1'), [
+      { kind: 'user', id: 'u1', turnId: 1, text: '看简历', attachments: [pdf], createdAt: 1 },
+      { kind: 'text', id: 'a1', turnId: 1, text: '收到', streaming: false, createdAt: 2 },
+    ]);
+    attachFakeAdapter(it, 's1', []);
+
+    const created = await sm.fork('s1');
+
+    expect(created.contextSeed).toContain('resume.pdf');
+    expect(created.contextSeed).toContain('【附件 1（resume.pdf，自动提取失败）】');
+    expect(created.contextSeed).toContain(pdf);
+  });
+
+  it('★ 切引擎文本种子（kimi 目标）：PDF 同样提取进种子', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    state.window = 200_000;
+    const pdf = join(state.dir, 'resume-switch.pdf');
+    writeFileSync(pdf, 'not a pdf');
+    inject(sm, baseMeta('s1'), [
+      { kind: 'user', id: 'u1', turnId: 1, text: '看简历', attachments: [pdf], createdAt: 1 },
+      { kind: 'text', id: 'a1', turnId: 1, text: '收到', streaming: false, createdAt: 2 },
+    ]);
+
+    const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'full' } });
+
+    expect(created.contextSeed).toContain('【附件 1（resume-switch.pdf，自动提取失败）】');
+    expect(created.contextSeed).toContain(pdf);
+  });
+});
+
+describe('压缩边界后的文档兑现（2026-10-30 缺陷：压缩前 PDF 永远补不回来）', () => {
+  /** 两轮对话 + 压缩卡 + 压缩后增量；PDF 挂在**压缩前**那条 user 上。 */
+  function compactedPdfHistory(pdf: string): UnifiedMessage[] {
+    return [
+      { kind: 'user', id: 'u1', turnId: 1, text: '看这份简历', attachments: [pdf], createdAt: 1 },
+      { kind: 'text', id: 'a1', turnId: 1, text: '看完了', streaming: false, createdAt: 2 },
+      { kind: 'tool_call', id: 'c1', turnId: 2, toolCallId: 'k-cmp', title: '已压缩上下文：800k → 20k tokens', toolKind: 'compact', status: 'completed', createdAt: 3 },
+      { kind: 'user', id: 'u2', turnId: 3, text: '继续第二阶段', createdAt: 4 },
+      { kind: 'text', id: 'a2', turnId: 3, text: '好的', streaming: false, createdAt: 5 },
+    ];
+  }
+
+  it('★ fork 种子：压缩前 PDF 正文进摘要，且只出现一次', async () => {
+    const sm = makeSM();
+    state.window = 200_000;
+    const pdf = join(state.dir, 'pre-compact-fork.pdf');
+    writeFileSync(pdf, minimalPdf('PRECOMPACT FORK PDF'));
+    const it = inject(sm, baseMeta('s1', { contextWindow: 200_000 }), compactedPdfHistory(pdf));
+    attachFakeAdapter(it, 's1', []);
+
+    const created = await sm.fork('s1');
+
+    expect(created.contextSeed).toContain('PRECOMPACT FORK PDF');
+    expect(created.contextSeed).toContain('已自动提取文本');
+    expect(created.contextSeed!.split('PRECOMPACT FORK PDF')).toHaveLength(2);
+    expect(created.contextSeed).toContain('继续第二阶段');
+  });
+
+  it('★ 切引擎文本种子：压缩前 PDF 正文进摘要，且只出现一次', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    state.window = 200_000;
+    const pdf = join(state.dir, 'pre-compact-switch.pdf');
+    writeFileSync(pdf, minimalPdf('PRECOMPACT SWITCH PDF'));
+    inject(sm, baseMeta('s1', { contextWindow: 200_000 }), compactedPdfHistory(pdf));
+
+    const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'full' } });
+
+    expect(created.contextSeed).toContain('PRECOMPACT SWITCH PDF');
+    expect(created.contextSeed!.split('PRECOMPACT SWITCH PDF')).toHaveLength(2);
+  });
+
+  it('★ 压缩边界后的全量种子含 PDF 正文 → 建会话前按实际长度拒绝（预检只是下界）', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    state.window = 1_000; // 实际种子（含 PDF 正文）远超 750 字符上界，预检却只量到路径文本
+    const pdf = join(state.dir, 'pre-compact-too-big.pdf');
+    writeFileSync(pdf, minimalPdf('A'.repeat(3_000)));
+    const source = baseMeta('s1', { contextWindow: 1_000 });
+    const history = compactedPdfHistory(pdf);
+    inject(sm, source, history);
+    // 预检只看同步切片（不含 PDF 正文）→ 必须放行；拒绝只能来自「按实际种子长度补判」。
+    const measured = planSwitchMeasurement({
+      srcMeta: source,
+      history,
+      engine: 'kimi',
+      targetModel: 'kimi-k2',
+      window: 1_000,
+      nativeCapable: false,
+      targetModelIssue: undefined,
+    });
+    expect(measured.plan.tier).toBe('ok');
+
+    await expect(sm.forkToEngine('s1', 'kimi', { handover: { mode: 'full' } })).rejects.toThrow(/可投递上限/);
+  });
+
+  it('★ 窗口未知的 40k 地板：压缩摘要（含 PDF 附录）不得被外层 fitter 省略', async () => {
+    const sm = makeSM();
+    state.window = 0; // forkWindowFor 解析不到 → handoverSeedBudget 回落 40k 地板
+    const pdf = join(state.dir, 'floor-summary.pdf');
+    writeFileSync(pdf, minimalPdf('FLOOR SUMMARY PDF'));
+    const history = compactedPdfHistory(pdf);
+    // 压缩后再长 8 轮：摘要 + 增量必然超过 40k，旧实现会从最早轮次起把摘要整轮省掉。
+    for (let i = 1; i <= 8; i++) {
+      history.push({ kind: 'user', id: `post-u${i}`, turnId: 10 + i, text: `压缩后第 ${i} 问`, createdAt: 100 + i * 2 });
+      history.push({
+        kind: 'text',
+        id: `post-a${i}`,
+        turnId: 10 + i,
+        text: 'P'.repeat(6_000),
+        streaming: false,
+        createdAt: 101 + i * 2,
+      });
+    }
+    const it = inject(sm, baseMeta('s1'), history);
+    attachFakeAdapter(it, 's1', []);
+
+    const created = await sm.fork('s1');
+
+    expect(created.contextSeed).toContain('FLOOR SUMMARY PDF');
+    expect(created.contextSeed!.split('FLOOR SUMMARY PDF')).toHaveLength(2);
+  });
+
+  it('★ 全量超窗拒绝时回收刚 fork 的 worktree（不留孤儿检出）', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    state.window = 1_000;
+    const pdf = join(state.dir, 'worktree-too-big.pdf');
+    writeFileSync(pdf, minimalPdf('A'.repeat(3_000)));
+    const forkSpy = vi.spyOn(worktreeService, 'forkFrom').mockResolvedValue({
+      worktree: { branch: 'cs/fork', entries: [] },
+      warnings: [],
+      pathMap: [],
+    });
+    const ownSpy = vi.spyOn(worktreeService, 'markOwnership').mockResolvedValue(undefined);
+    const cleanupSpy = vi.spyOn(worktreeService, 'cleanup').mockResolvedValue(undefined);
+    try {
+      const source = baseMeta('s1', { contextWindow: 1_000, worktree: { branch: 'main', entries: [] } });
+      inject(sm, source, compactedPdfHistory(pdf));
+
+      await expect(sm.forkToEngine('s1', 'kimi', { handover: { mode: 'full' } })).rejects.toThrow(/可投递上限/);
+      expect(forkSpy).toHaveBeenCalled();
+      expect(cleanupSpy).toHaveBeenCalled();
+    } finally {
+      forkSpy.mockRestore();
+      ownSpy.mockRestore();
+      cleanupSpy.mockRestore();
+    }
+  });
+
+  it('★ resume 降级补种（seedHistoryFor）：压缩前 PDF 正文进种子，且只出现一次', async () => {
+    const sm = makeSM();
+    state.window = 200_000;
+    const pdf = join(state.dir, 'pre-compact-resume.pdf');
+    writeFileSync(pdf, minimalPdf('PRECOMPACT RESUME PDF'));
+    const it = inject(
+      sm,
+      baseMeta('s1', { engine: 'claude', modelId: 'sonnet', contextWindow: 200_000 }),
+      compactedPdfHistory(pdf),
+    );
+
+    it.onEngineEvent('s1', { type: 'session.meta', patch: { engineSessionId: 'new-id', resumeDowngraded: true } });
+    const texts: string[] = [];
+    attachFakeAdapter(it, 's1', texts);
+    await sm.prompt('s1', '继续');
+
+    expect(texts[0]).toContain('PRECOMPACT RESUME PDF');
+    expect(texts[0]!.split('PRECOMPACT RESUME PDF')).toHaveLength(2);
+  });
+});
+
+describe('contextLost 种子的文档升级（后台 + 发送前等待）', () => {
+  it('★ 错误卡后立刻重发：prompt 会等升级完成，投递文本含文档提取正文', async () => {
+    const sm = makeSM();
+    const pdf = join(state.dir, 'ctx-resume.pdf');
+    writeFileSync(pdf, 'not a pdf');
+    const it = inject(sm, baseMeta('s1', { contextWindow: 200_000 }), [
+      { kind: 'user', id: 'u1', turnId: 1, text: '看简历', attachments: [pdf], createdAt: 1 },
+      { kind: 'text', id: 'a1', turnId: 1, text: '收到', streaming: false, createdAt: 2 },
+    ]);
+
+    // 同步事件先落「只有路径」的种子（旧口径），并把升级登记进 seedInflight。
+    it.onEngineEvent('s1', { type: 'session.contextLost', reason: 'test' });
+    expect(it.seedInflight.has('s1')).toBe(true);
+
+    const texts: string[] = [];
+    attachFakeAdapter(it, 's1', texts);
+    await sm.prompt('s1', '继续');
+
+    // 没有 seedInflight 等待时：旧种子先被用掉 → 升级自行放弃 → 文本里只剩路径。
+    expect(texts[0]).toContain('【附件 1（ctx-resume.pdf，自动提取失败）】');
+    expect(texts[0]).toContain(pdf);
+  });
+});
+
+describe('交接文档的两个出口（全量超窗拒绝 / 收窄不丢正文）', () => {
+  it('★ 全量档文本种子含文档后超窗 → 建会话前拒绝（不发必撞窗口的种子）', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    state.window = 1_000; // textSeedFits 上界 = 窗口 × 0.75 ≈ 750 字符
+    const pdf = join(state.dir, 'big-resume.pdf');
+    writeFileSync(pdf, minimalPdf('A'.repeat(2_000)));
+    inject(sm, baseMeta('s1'), [
+      { kind: 'user', id: 'u1', turnId: 1, text: '看简历', attachments: [pdf], createdAt: 1 },
+      { kind: 'text', id: 'a1', turnId: 1, text: '收到', streaming: false, createdAt: 2 },
+    ]);
+
+    // 预检只量原文（几十字符，tier=ok）→ 只有「按实际种子长度补判」才能拦住它。
+    await expect(sm.forkToEngine('s1', 'kimi', { handover: { mode: 'full' } })).rejects.toThrow(/可投递上限/);
+  });
+
+  it('★ 预投递闸门收窄重生成：种子仍带文档正文，不退回只路径', async () => {
+    const sm = makeSM();
+    state.window = 200_000; // 同步预算 = 窗口一半 = 100k
+    const pdf = join(state.dir, 'shrink.pdf');
+    writeFileSync(pdf, minimalPdf('SHRINK PDF'));
+    const it = inject(sm, baseMeta('s1', { contextWindow: 200_000 }), [
+      { kind: 'user', id: 'u1', turnId: 1, text: '看简历', attachments: [pdf], createdAt: 1 },
+      { kind: 'text', id: 'a1', turnId: 1, text: '收到', streaming: false, createdAt: 2 },
+    ]);
+    // 模拟 resume 降级 / undo 留下的旧种子：超预算 → 触发「重生成收窄」路径。
+    it.sessions.get('s1')!.meta.contextSeed = 'x'.repeat(150_000);
+
+    const texts: string[] = [];
+    attachFakeAdapter(it, 's1', texts);
+    await sm.prompt('s1', '继续');
+
+    expect(texts[0]).toContain('【附件 1（shrink.pdf，已自动提取文本）】');
+    expect(texts[0]).toContain('SHRINK PDF');
   });
 });
