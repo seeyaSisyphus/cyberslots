@@ -687,7 +687,9 @@ function startApp(): void {
     // 应用服务层（唯一实例）：桌面 IPC 与手机 RPC 共用同一份业务实现。必须在
     // sessions/cron/race 就绪后、remote 与 registerIpc 之前创建；两条传输层入口
     // 只消费它，不得各自再 new（否则双端行为会再次分叉）。
-    const application = createApplicationServices({ settings, sessions });
+    const application = createApplicationServices({
+      settings, sessions, cron: cron!, race, notifications: notificationCenter(),
+    });
     webBrowser = new WebBrowserService(settings);
     // 缩放落地回调：内置浏览器的弹出窗 chrome 让位与 dock 内嵌 view 都按 DIP 摆，
     // 而 zoom 变化**不发任何事件**（实测 zoom-changed / resize 均不触发），

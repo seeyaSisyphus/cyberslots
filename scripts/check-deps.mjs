@@ -13,7 +13,8 @@
  *   D3 core-no-feature   src/main/engine（会话内核）禁止 import 功能模块 race / cron / remote / ipc / index
  *   D4 feature-type-only race / cron 对 src/main/engine 只许 `import type`（值依赖须经注入的端口）
  *   D5 adapters-isolated 引擎适配器目录互不 import（以 *Shared 结尾的目录是共享件，不受限）
- *   D6 feature-leaf      race / cron 只许被 index.ts、ipc.ts、remote/** 与自身 import（其余功能不得反向依赖）
+ *   D6 feature-leaf      race / cron 只许被 index.ts、ipc.ts、remote/**、src/main/app（仅 type）
+ *                        与自身 import（其余功能不得反向依赖；应用层经注入认识特征，type 编译期擦除）
  *   D7 no-new-cycle      值依赖（静态 import / export from）形成的文件级环：存量进基线，新环即红
  *   D8 browser-webbrowser-boundary  src/main/browser（Agent 工具链）与 src/main/webbrowser（用户面板）
  *                        之间禁止运行时依赖：value 与 dynamic 都拦，type 放行（编译期擦除、不成环）
@@ -219,7 +220,12 @@ export function violationsOf(edges) {
     const ta = adapterOf(to);
     if (fa && ta && fa !== ta) add('D5', e);
     for (const feat of FEATURES) {
-      if (under(to, feat) && !under(from, feat) && !FEATURE_ALLOWED_IMPORTERS.some((p) => under(from, p))) add('D6', e);
+      if (!under(to, feat) || under(from, feat)) continue;
+      if (FEATURE_ALLOWED_IMPORTERS.some((p) => under(from, p))) continue;
+      // 应用层只认 type 边：依赖经注入到达（CronService / RaceManager 只是类型契约），
+      // 编译期擦除，不构成运行时反向依赖（与 D4/D8 的 type 放行同口径）。
+      if (under(from, 'src/main/app') && kind === 'type') continue;
+      add('D6', e);
     }
     // D8：用户面板（webbrowser）不得在运行时加载 Agent 工具链（browser），反向亦然。
     // type 边是宿主契约（编译期擦除、不成环）故放行；value + dynamic 都拦。
@@ -408,6 +414,11 @@ function selftest() {
     put('src/main/engine/claude/a.ts', "import { b } from '../codex/b';\nexport const a = b;\n"); // D5
     put('src/main/engine/codex/b.ts', 'export const b = 1;\n');
     put('src/main/browser/s.ts', "import { r } from '../race/r';\nexport const s = r;\n"); // D6
+    // D6 应用层豁免只认 type：app→cron 值依赖仍拦、import type 放行
+    put('src/main/cron/CronService.ts', 'export type CronService = { tag: string };\n');
+    put('src/main/cron/runner.ts', 'export const runner = 1;\n');
+    put('src/main/app/typeCron.ts', "import type { CronService } from '../cron/CronService';\nexport type C = CronService;\n"); // 正例：app→cron 仅类型
+    put('src/main/app/valueCron.ts', "import { runner } from '../cron/runner';\nexport const v = runner;\n"); // 反例：app→cron 值依赖
     // 正例：不应产生违规
     put('src/main/race/ok.ts', "import type { T } from '../engine/m';\nexport type U = T;\n"); // type-only 放行
     put('src/main/index.ts', "import { r } from './race/r';\nexport const i = r;\n"); // 允许的 importer
@@ -454,6 +465,8 @@ function selftest() {
     expect(!v.some((k) => k.includes('ompShared')), 'D5 不应拦 *Shared 共享件');
     expect(has('D6', 'src/main/browser/s.ts', 'src/main/race/r.ts'), 'D6 应拦其它功能反向依赖 race');
     expect(!has('D6', 'src/main/index.ts', 'src/main/race/r.ts'), 'D6 不应拦 index.ts');
+    expect(!has('D6', 'src/main/app/typeCron.ts', 'src/main/cron/CronService.ts'), 'D6 不应拦 app→cron 的 import type');
+    expect(has('D6', 'src/main/app/valueCron.ts', 'src/main/cron/runner.ts'), 'D6 仍应拦 app→cron 值依赖');
     expect(!v.some((k) => k.includes('t.test.ts')), '测试文件应排除');
     expect(has('D8', 'src/main/webbrowser/w.ts', 'src/main/browser/p.ts'), 'D8 应拦 webbrowser→browser 值依赖');
     expect(has('D8', 'src/main/browser/b.ts', 'src/main/webbrowser/w.ts'), 'D8 应拦 browser→webbrowser 值依赖');

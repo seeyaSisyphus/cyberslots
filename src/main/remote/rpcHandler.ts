@@ -855,6 +855,9 @@ export class RpcHandler {
     return (this.fallbackApplications ??= createApplicationServices({
       settings: this.deps.settings,
       sessions: this.deps.sessions,
+      cron: this.deps.cron,
+      ...(this.deps.race ? { race: this.deps.race } : {}),
+      notifications: this.deps.notifications,
     }));
   }
 
@@ -3734,24 +3737,19 @@ export class RpcHandler {
         throw new RemoteError(4009, 'busy');
       }
     }
-    sessions.setArchived(meta.id, archived);
-    // 与桌面 IPC 归档链路同口径：归档暂停其绑定定时任务的调度、还原时恢复
-    //（此前 RPC 路径漏调，任务保持 enabled 但 tick 对归档会话静默跳过 ——
-    //  任务永远悬在「即将触发」不再触发也不再消耗）。
-    this.deps.cron.setSessionArchived(meta.id, archived);
-    if (archived) this.deps.notifications.markReadForSession(meta.id);
+    // 级联（会话→定时任务→归档时通知置已读）收口在应用服务层，与桌面 IPC 同一实现；
+    // 远程守卫（可见性/locked/busy）留在上面，不做端内重复实现。
+    this.applications().sessionLifecycle.archive(meta.id, archived);
     log.info(SCOPE, archived ? 'session archived via remote' : 'session unarchived via remote', { sessionId: meta.id });
     return {};
   }
 
-  /** session.delete — 手机归档页彻底删除。只允许删除已归档普通会话，并复用
-   *  桌面 IPC 删除链路的级联清理：通知已读、定时任务、赛马侧后台挂起标记。 */
+  /** session.delete — 手机归档页彻底删除。只允许删除已归档普通会话；级联清理
+   *  （通知已读、定时任务、赛马侧后台挂起标记、会话本体）与桌面 IPC 同一应用服务。 */
   private async sessionDelete(params: Record<string, unknown>): Promise<Record<string, never>> {
     const meta = requireArchivedRemoteSession(this.deps.sessions, params.sessionId);
-    this.deps.notifications.markReadForSession(meta.id);
-    this.deps.cron.deleteBySession(meta.id);
-    this.deps.race?.onSessionDeleted(meta.id);
-    await this.deps.sessions.delete(meta.id);
+    // 与迁移前一致：远程删除不传 opts（隔离工作区未合流时由 SessionManager 拒绝）。
+    await this.applications().sessionLifecycle.delete(meta.id);
     log.info(SCOPE, 'session deleted via remote', { sessionId: meta.id });
     return {};
   }

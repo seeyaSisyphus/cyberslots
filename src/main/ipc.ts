@@ -208,7 +208,9 @@ export function registerIpc(
   application?: ApplicationServices,
 ): void {
   // 唯一装配点：缺省构造也回调同一工厂（见上）。
-  const apps = application ?? createApplicationServices({ settings, sessions });
+  const apps =
+    application ??
+    createApplicationServices({ settings, sessions, cron, race, notifications: notificationCenter() });
   // 内置浏览器（web:* 域，自带 ipcMain.handle 注册；cwdOf 解析会话工程根）。
   if (webBrowser) registerWebBrowserIpc(webBrowser, (id) => sessions.cwdOf(id) ?? '');
   // 外部窗口批注（来源 2 无 CDP 降级形态）：desktopCapturer 枚举 + 整窗截图，无服务依赖。
@@ -285,14 +287,10 @@ export function registerIpc(
   handle(IPC.sessionRename, (_e, sessionId: string, title: string) =>
     sessions.rename(sessionId, title),
   );
-  handle(IPC.sessionDelete, (_e, sessionId: string, opts?: { worktreeForce?: boolean }) => {
-    notificationCenter().markReadForSession(sessionId);
-    // 删除对话时级联清理其绑定的定时任务，避免孤儿任务向已删会话里发。
-    cron.deleteBySession(sessionId);
-    // 级联清掉赛马侧可能残留的后台挂起标记（同 cron 级联模式）。
-    race.onSessionDeleted(sessionId);
-    return sessions.delete(sessionId, opts);
-  });
+  handle(IPC.sessionDelete, (_e, sessionId: string, opts?: { worktreeForce?: boolean }) =>
+    // 级联（通知→定时任务→赛马标记→会话本体）收口在应用服务层，与手机 RPC 同一实现。
+    apps.sessionLifecycle.delete(sessionId, opts),
+  );
   // worktree 开关可用性预查：工作区按实体目录集逐目录判定，项目按 cwd。
   handle(IPC.worktreeInspect, (_e, req: WorktreeInspectRequest) => {
     const ws = req.workspaceId ? settings.get().workspaces.find((w) => w.id === req.workspaceId) : undefined;
@@ -408,12 +406,10 @@ export function registerIpc(
     // 会话被查看/标记已读 = 关联通知在源头上已消费，通知中心同步回显。
     notificationCenter().markReadForSession(sessionId);
   });
-  handle(IPC.sessionSetArchived, (_e, sessionId: string, archived: boolean) => {
-    sessions.setArchived(sessionId, archived);
-    if (archived) notificationCenter().markReadForSession(sessionId);
-    // 归档不删任务：只暂停/恢复绑定到该会话的定时任务调度。
-    cron.setSessionArchived(sessionId, archived);
-  });
+  handle(IPC.sessionSetArchived, (_e, sessionId: string, archived: boolean) =>
+    // 归档不删任务：级联顺序（会话→定时任务→归档时通知置已读）收口在应用服务层。
+    apps.sessionLifecycle.archive(sessionId, archived),
+  );
   handle(IPC.sessionSetPinned, (_e, sessionId: string, pinned: boolean) =>
     sessions.setPinned(sessionId, pinned),
   );

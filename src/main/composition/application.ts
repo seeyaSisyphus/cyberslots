@@ -10,17 +10,26 @@
  */
 
 import { UpdateSettingsService, type UpdateSettingsDeps } from '../app/updateSettings';
+import { SessionLifecycleService, type SessionLifecycleDeps } from '../app/sessionLifecycle';
 
 /** 应用服务的构造依赖（只放应用层认识的能力；传输层对象一律不进）。 */
-export type ApplicationDeps = UpdateSettingsDeps;
+export interface ApplicationDeps extends UpdateSettingsDeps, SessionLifecycleDeps {}
 
 export interface ApplicationServices {
   /** 设置写入：桌面 `settingsSet` 与手机 `settings.update` 共用。 */
   readonly settings: UpdateSettingsService;
+  /** 会话归档 / 删除级联：桌面 IPC 与手机 RPC 共用。 */
+  readonly sessionLifecycle: SessionLifecycleService;
 }
 
 export function createApplicationServices(deps: ApplicationDeps): ApplicationServices {
   return {
     settings: new UpdateSettingsService({ settings: deps.settings, sessions: deps.sessions }),
+    sessionLifecycle: new SessionLifecycleService({
+      sessions: deps.sessions,
+      cron: deps.cron,
+      ...(deps.race ? { race: deps.race } : {}),
+      notifications: deps.notifications,
+    }),
   };
 }
