@@ -534,4 +534,28 @@
 
 **验证**：定向 5 个测试文件全部通过 —— `src/shared/raceSettings.test.ts`（6 例：按角色/字段合并、清空语义、策略清除、旧引擎 id 归一、模型名内部空格、非法输入整包拒绝、冻结引擎拒写）、`src/main/remote/settingsProjection.test.ts`（62 例，含公开字段白名单与高级开关不外发）、`src/main/remote/rpcHandler.settingsPatch.test.ts`（29 例，含真实 `settings.update` 回包 / 双端广播 / `race.defaults` 同源 / 非法 patch 不落库）、`mobile/src/pages/SettingsPage.raceDefaults.test.tsx`（5 例：全部角色与初审行、最小 patch、切引擎/模型清空、目录失败重试、旧桌面只读、冻结引擎只读）、`test/i18nParity.test.ts`（6 例）。**反例自检（契约 203）**：把服务端合并临时改回整表覆盖 roles → 3 例转红；把手机端角色 patch 临时改成夹带全量角色 → 1 例转红，两次均随即恢复。`npm run typecheck:mobile` / `typecheck:tests` / `npm run lint` / `npm run build:mobile` 通过；`npm run typecheck` 末段 `contract-verify` 与 `npm run test:full`（51,045 通过 / 280 失败）的失败均属其他会话在途改动（新增契约 471/474/475/476 未登记可执行绑定；失败集中在 `.dev` 探针、`.tower` 副本与外部 Pi 引擎等无关文件），本功能用例在全量运行中全绿。避坑库判定：本次为功能设计遗漏补齐（新增能力），不属纯代码 bug，不新增避坑条目。**待用户实测**：手机端「设置 → 赛马」改选手 A 的模型 → 桌面「设置 → 赛马」同步 → 重开发令面板确认按新默认预填；切引擎后旧模型应已清空。
 
+
+## 移动端赛马发令抽屉 loading 态表单内容隔离与 Segmented 模式选项去透出（2026-10-30 追加，契约 90 / 契约 495）
+
+**背景与判据（功能设计遗漏与交互层叠收口）**：用户在手机端打开「🏇 发起赛马」抽屉时反馈：在中间拉霸 BrandHero 加载中图标及文案正下方，提前悬空露出了「标准模式  极简模式」两个分段选项（且最底部为 disabled 加载态按钮）。
+核对根因两条：
+1. **表单底层在 loading 期间仍完整挂载**：`RaceFireSheet.tsx` 原先在 `loading === true` 时仅用一个 `absolute inset-0 z-10` 的遮罩盖在内容区上方，底层表单（角色卡片、输入框、模式选择器等）依然完整挂载进 DOM。在 `race.defaults` 或目录在途期间未做真实条件隔离，违背契约 90 移动端整页/面板级等待态动效与内容隔离规范；
+2. **`Segmented` 内部 `z-10` 逃逸穿透遮罩**：`Segmented.tsx` 的选项按钮带有 `relative z-10`（用于覆盖滑动高亮块 `pill`），而外层容器未声明 `isolate`，未建立局部层叠上下文（Stacking Context）。当它与外部同样为 `z-10` 的 loading 遮罩处于同一层叠上下文时，DOM 顺序靠后的 `Segmented` 按钮层叠层级高于遮罩，导致「标准模式 / 极简模式」悬空穿透露在 loading 遮罩上面。
+
+**① 彻底隔离 loading 渲染态（`mobile/src/components/RaceFireSheet.tsx`，契约 90）**：
+- 将原先的 absolute 覆盖层升级为条件分支渲染（`loading ? <BrandHero size={56} className="hero-in" /> : <Form />`）；
+- 在 `race.defaults`、`catalog` 及引擎列表收口前，内容区仅渲染居中品牌拉霸动效与「加载中…」文案，底层表单 DOM 绝不挂载，彻底根除任何表单组件在数据就绪前提前透出。
+
+**② 组件内部层叠上下文隔离（`mobile/src/components/Segmented.tsx`，契约 495）**：
+- `Segmented` 根容器补齐 `isolate`（CSS `isolation: isolate`），强制建立局部层叠上下文，确保内部按钮的 `relative z-10` 严格封闭在组件局部，绝不逃逸污染父层或与外层同级 z-index 发生不可控重叠穿透。
+
+**③ 研发规范沉淀**：
+- 修订 `docs/agents/mobile.md` 契约 90，明确整页/面板级等待态必须采用条件分支（`loading ? <BrandHero /> : <Form />`）严格隔离底层表单 DOM，严禁挂载未就绪表单仅靠绝对定位蒙层遮挡；
+- 沉淀 `docs/agents/ui.md` 契约 495「组件内部局部层叠上下文隔离与去穿透契约」，运行 `node scripts/agents-md.mjs sync` 同步索引；
+- 登记 `docs/bug-patterns/index.md` 避坑模式 `BP-UI-009`。
+
+**验证**：
+- 新增 `mobile/src/components/RaceFireSheet.loading.test.tsx` 涵盖 loading 期间等待态隔离、模式选项与表单不挂载，以及 RPC 返回后表单物化全链路；
+- 契约 203 能红检验：临时恢复旧代码（loading 时挂载表单）精准转红，还原修复即绿；
+- 定向测试：`RaceFireSheet` 全套 5 文件 30 项全绿、`Segmented.test.tsx` 5 例全绿；`npm run typecheck:mobile` 通过。
 > [← 返回总览](../index.md)

@@ -66,7 +66,7 @@ export function Segmented({
 
   return (
     <div
-      className={`relative ${fullWidth ? 'flex w-full' : 'inline-flex max-w-full flex-wrap'} items-center gap-0.5 select-none ${containerRadiusCls} ${className}`}
+      className={`relative isolate ${fullWidth ? 'flex w-full' : 'inline-flex max-w-full flex-wrap'} items-center gap-0.5 select-none ${containerRadiusCls} ${className}`}
       style={{
         background: containerBg,
         border: !isAccent && isMd ? '1px solid color-mix(in srgb, var(--line) 65%, transparent)' : undefined,
