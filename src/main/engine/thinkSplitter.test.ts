@@ -40,7 +40,12 @@ function merge(parts: SplitPart[]): SplitPart[] {
 }
 
 /** 去掉标签字面量（被识别的标签按设计吞掉，其余字符一个都不许动）。 */
-const stripTags = (t: string): string => t.split('<think>').join('').split('</think>').join('');
+const stripTags = (t: string): string =>
+  t
+    .split('<thinking>').join('')
+    .split('</thinking>').join('')
+    .split('<think>').join('')
+    .split('</think>').join('');
 
 const texts = (parts: SplitPart[]): string[] => parts.filter((p) => p.kind === 'text').map((p) => p.text);
 const thinks = (parts: SplitPart[]): string[] => parts.filter((p) => p.kind === 'thinking').map((p) => p.text);
@@ -58,6 +63,14 @@ const ACCIDENT_2 =
   '\n   - 覆盖正常名词短语截断；\n' +
   '   - `<think>` / `<thought>` 思考块剔除；\n' +
   '   - ` ```json\n{\n  "title": "x"\n}\n``` ` 解包与提取；\n';
+
+/** 2026-10-30 真机原文（会话 579dae67 turn 8，12:26:15 落库的 text 条目）：模型把整段推理
+ *  用 `<thinking>` 长拼写写进**正文**，旧实现只认 `<think>` 故整块漏进正文。 */
+const LEAKED_20261030 =
+  '<thinking>\n用户希望我对这批 WIP 收容与恢复的代码进行审核。根据历史对话，这是第二批提交（11486889），' +
+  '包含整检出 WIP 收容与应用内恢复的核心功能。我需要：\n\n1. 完整读取相关代码\n2. 深度理解逻辑流程\n' +
+  '3. 进行独立、全面的静态审核\n\n让我先从架构层面开始，然后逐模块深入审查。\n</thinking>\n\n' +
+  '我将对整检出 WIP 收容与恢复的代码进行全面独立审核。首先梳理代码结构：\n\n';
 
 describe('ThinkSplitter 事故回归（正文不得被吞进 thinking）', () => {
   it('行内代码引用 `<think>` → 全段 text，标签字面保留', () => {
@@ -118,6 +131,46 @@ describe('ThinkSplitter 真内联推理仍分流（MiniMax 形态）', () => {
   });
 });
 
+describe('ThinkSplitter 2026-10-30 加固：`<thinking>` 长拼写（opencode + qoder/Cantus 400K 真机）', () => {
+  it('真机原文：整段推理进 thinking，正文原样回到 text', () => {
+    const parts = feed([LEAKED_20261030]);
+    expect(parts[0]!.kind).toBe('thinking');
+    expect(parts[parts.length - 1]!.kind).toBe('text');
+    expect(thinks(parts).join('')).toContain('逐模块深入审查。');
+    expect(texts(parts).join('')).toBe(
+      '\n\n我将对整检出 WIP 收容与恢复的代码进行全面独立审核。首先梳理代码结构：\n\n',
+    );
+  });
+
+  it('开/闭拼写混用也成对生效', () => {
+    expect(thinks(feed(['<thinking>想</think>答']))).toEqual(['想']);
+    expect(thinks(feed(['<think>想</thinking>答']))).toEqual(['想']);
+  });
+
+  it('围栏内的 `<thinking>` 一律字面，围栏外的行首仍生效', () => {
+    const text = '```\n<thinking>\n</thinking>\n```\n<thinking>真推理</thinking>答';
+    const out = feed([text]);
+    expect(thinks(out)).toEqual(['真推理']);
+    expect(texts(out).join('')).toBe('```\n<thinking>\n</thinking>\n```\n答');
+  });
+
+  it('非行首 / 大小写不符 仍字面（只放宽拼写，不放宽位置）', () => {
+    expect(thinks(feed(['正文里 <thinking> 标签。']))).toEqual([]);
+    expect(thinks(feed(['<THINKING>想</THINKING>答']))).toEqual([]);
+  });
+
+  it('闭标签从宽：推理里未闭合围栏内的 `</thinking>` 照样收尾正文', () => {
+    const out = feed(['<thinking>\n```ts\ncode\n</thinking>\n正文答案']);
+    expect(out[out.length - 1]!.kind).toBe('text');
+    expect(texts(out).join('')).toContain('正文答案');
+  });
+
+  it('半截 `<thinking` / `</thinking` 跨分片 hold 后仍正确分流、不丢字', () => {
+    expect(thinks(feed(['<think', 'ing>想</think', 'ing>答']))).toEqual(['想']);
+    expect(texts(feed(['<think', 'ing>想</think', 'ing>答']))).toEqual(['答']);
+  });
+});
+
 describe('ThinkSplitter 闭标签从宽（防同源故障）', () => {
   it('推理里未闭合围栏 + `</think>` → 收尾正文必须回到 text', () => {
     const parts = feed(['<think>\n先看这段：\n```ts\nconst a = 1;\n</think>\n这里是给用户的正文答案。\n']);
@@ -174,6 +227,14 @@ describe('ThinkSplitter 围栏内开标签一律字面', () => {
     expect(thinks(feed([text]))).toEqual([]);
     expect(hasUnclosedFence('```js\rmore\ncode\n```\n')).toBe(true); // 渲染层：仍在围栏内
   });
+
+  it('tilde 开栏行含内部裸 CR → 同样不是围栏（旧实现只给反引号开校验窗口，危险方向）', () => {
+    // 回归锚点：`~~~…\r\r` 曾是分流器的围栏、渲染层的非围栏 → 两侧闭栏错位，最终
+    // 分流器认为不在围栏内而渲染层认为在围栏内（正文被吞）。模糊测试放大后暴露。
+    const text = '~~~```\r\r\n<think>用户正文</think>答';
+    expect(thinks(feed([text]))).toEqual(['用户正文']);
+    expect(hasUnclosedFence('~~~```\r\r\n')).toBe(false); // 渲染层：该行不是围栏
+  });
 });
 
 describe('ThinkSplitter 流式安全', () => {
@@ -189,6 +250,9 @@ describe('ThinkSplitter 流式安全', () => {
     ['缩进与制表', '  <think>a</think>\t<think>b</think>    <think>c</think>'],
     ['尾随反引号 / 半截标签', '结尾带反引号 ` 与半截 <thi'],
     ['空行与纯空白', '\n\n   \n\t\n'],
+    ['<thinking> 真机泄漏整块', LEAKED_20261030],
+    ['<thinking> 半截前缀尾巴', '答案如下\n<thinkin'],
+    ['<thinking> 围栏内 + 行首混排', '```\n<thinking>\n</thinking>\n```\n<thinking>真</thinking>答'],
   ];
 
   it.each(FIXTURES)('%s：任意二分切点与整体喂入等价', (_name, text) => {
@@ -275,6 +339,8 @@ describe('ThinkSplitter 围栏口径安全（与渲染层 hasUnclosedFence 比�
     '```\ncode\n```\r\r\n',
     '```js\rmore\ncode\n```\n',
     '``` \r\ncode\n```\r\n',
+    '~~~```\r\r\ncode\n~~~\n',
+    '~~~js\rmore\ncode\n~~~\n',
   ];
 
   it('语料覆盖两侧分支（防止上面的断言退化成恒真）', () => {
@@ -303,8 +369,9 @@ describe('ThinkSplitter 模糊测试（随机串 × 随机分片）', () => {
   // 单字符 + 整 token 混合：纯单字符字母表命中「行首 ``` / <think>」这类多字符 token 的概率过低。
   const ALPHABET = [
     '<', 't', 'h', 'i', 'n', 'k', '>', '/', '`', '~', ' ', '\t', '\n', '\r', 'a', '。', '1',
-    '<think>', '</think>', '```', '~~~', '\n```\n', '\n<think>', '  ```',
-    '```\r\r\n', '```js\r', '``` \r\n', '\r\r\n', '</think>\n<think>',
+    '<think>', '</think>', '<thinking>', '</thinking>', '<thinkin', 'king>', '```', '~~~',
+    '\n```\n', '\n<think>', '\n<thinking>', '  ```', '```\r\r\n', '```js\r', '``` \r\n', '\r\r\n',
+    '</think>\n<think>', '</thinking>\n<thinking>',
   ];
 
   function rng(seed: number): () => number {

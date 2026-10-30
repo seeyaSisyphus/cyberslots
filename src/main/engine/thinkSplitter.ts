@@ -18,12 +18,13 @@
  * 判定口径（刻意不对称，按「错判的代价」排优先级）：
  *  - **误判进 thinking 的代价 = 可见正文被吞进折叠块**（本次事故）；**误判成字面
  *    文本的代价 = 多显示一段推理 + 一个可见标签**。所以开标签从紧、闭标签从宽。
- *  - 开标签 `<think>`：必须（a）不在围栏代码块内，（b）位于行首且此前只有 ≤3
- *    空格/制表（对齐 CommonMark 缩进代码块边界）。真实内联推理的开标签总在内容
- *    起始处（MiniMax 形态 = 位置 0，天然满足行首）；正文里夹带/引用的标签保持可见。
- *  - 闭标签 `</think>`：只要当前处于 thinking 态就生效，**不受围栏与位置约束** ——
- *    模型在推理里写了未闭合代码块再收 `</think>` 时，闭标签若被代码上下文挡掉，
- *    其后整段正文会重演「被吞进 thinking」，正是本次事故的同源故障。
+ *  - 开标签（`<think>` / `<thinking>`，见文末 2026-10-30 加固）：必须（a）不在围栏
+ *    代码块内，（b）位于行首且此前只有 ≤3 空格/制表（对齐 CommonMark 缩进代码块
+ *    边界）。真实内联推理的开标签总在内容起始处（MiniMax 形态 = 位置 0，天然满足
+ *    行首）；正文里夹带/引用的标签保持可见。
+ *  - 闭标签（`</think>` / `</thinking>`）：只要当前处于 thinking 态就生效，**不受围栏
+ *    与位置约束** —— 模型在推理里写了未闭合代码块再收闭标签时，闭标签若被代码上下文
+ *    挡掉，其后整段正文会重演「被吞进 thinking」，正是本次事故的同源故障。
  *  - 围栏代码块（行首 ≥3 反引号/波浪线开栏；同字符、长度 ≥ 开栏长度、本行余下
  *    全空白才闭栏）：块内开标签一律字面 —— 模型在代码块里写示例
  *    `if (s.includes('<think>'))` 或把标签单独放一行时，不得被当成推理开关。
@@ -42,10 +43,19 @@
  * 流式安全：尾部「可能不完整 token」（标签前缀、待定围栏行）hold 到下次 push /
  * flush 重扫；**hold 住的字符对状态机完全透明**（状态只对已 emit 前缀推进），因此
  * 任意分片方式与整体喂入等价（单测对全部切点断言）。
+ *
+ * 2026-10-30 加固（真机：opencode + `qoder/Cantus 400K`，会话 579dae67）：模型把整段
+ * 推理写成**普通 text part**，用的却是长拼写 `<thinking>…</thinking>`（同一条 message
+ * 另有一条正常 reasoning part）。旧实现只认 `<think>`，整块推理原样进正文，桌面端与
+ * 手机端同时可见。故标签族扩为 `think` / `thinking` 两种拼写 —— 开标签的「行首 +
+ * 围栏外」约束、闭标签从宽、大小写敏感口径**全部不变**：放宽的只是拼写，不是位置；
+ * 未观测到的拼写不纳入，避免凭空扩大「可见正文被吞进折叠块」的面。
  */
 
-const OPEN_TAG = '<think>';
-const CLOSE_TAG = '</think>';
+/** 内联推理开标签族（长拼写在前；长短互不为真前缀，整串匹配无歧义）。 */
+const OPEN_TAGS = ['<thinking>', '<think>'] as const;
+/** 内联推理闭标签族（思考态内不受围栏与位置约束，口径同开标签）。 */
+const CLOSE_TAGS = ['</thinking>', '</think>'] as const;
 
 /** 行首前导 ≤3 空格才可能是围栏行（≥4 = CommonMark 缩进代码块；制表符记 4 列）。 */
 const MAX_INDENT = 3;
@@ -95,9 +105,13 @@ export class ThinkSplitter {
         if (run >= MIN_FENCE) {
           if (!this.fence) {
             this.fence = { ch, len: run };
-            // 反引号围栏的 info string 不得再含反引号（mdFence 口径）：先按围栏挂上，
-            // 本行后续出现反引号再撤销 —— 不 hold 整行，故无流式延迟。
-            this.openerLine = ch === CH_TICK;
+            // 开栏行的 info 校验窗口（对齐 mdFence 的 FENCE_LINE_RE）：两种围栏都开窗口
+            // —— 反引号围栏的 info 不得再含反引号；**任何**围栏行的 info 里出现内部裸 \r
+            // 都让整行不成立（`. 不匹配 \r`）。旧实现只给反引号开窗口，导致 `~~~…\r\r`
+            // 这类行分流器认作围栏、渲染层不认，后续闭栏随之错位（契约 473 的危险方向：
+            // 分流器认为不在围栏内、渲染层认为在围栏内 → 正文被吞）。先按围栏挂上，
+            // 本行后续见证据再撤销 —— 不 hold 整行，故无流式延迟。
+            this.openerLine = true;
           } else if (this.fence.ch === ch && run >= this.fence.len && tailState(buf, end) === 'line-end') {
             // 闭栏：同字符 + 长度不短于开栏 + 本行余下全空白（"``` " 不算闭栏）。
             this.fence = null;
@@ -109,8 +123,9 @@ export class ThinkSplitter {
       }
       if (ch === CH_LT) {
         // 开标签：不在围栏内 + 行首；闭标签：只要处于 thinking 态（不受围栏/位置约束）。
-        const tag = this.inThink ? CLOSE_TAG : OPEN_TAG;
-        if (buf.startsWith(tag, i) && (this.inThink || (!this.fence && this.atLineStart()))) {
+        const tags = this.inThink ? CLOSE_TAGS : OPEN_TAGS;
+        const tag = matchTag(buf, i, tags);
+        if (tag !== null && (this.inThink || (!this.fence && this.atLineStart()))) {
           if (i > seg) pushPart(out, this.inThink ? 'thinking' : 'text', buf.slice(seg, i));
           this.inThink = !this.inThink;
           i += tag.length; // 标签字符按既有语义吞掉（不进正文）
@@ -186,10 +201,12 @@ export class ThinkSplitter {
   private holdLen(buf: string, i: number): number {
     const ch = buf.charCodeAt(i);
     if (ch === CH_LT && (this.inThink || (!this.fence && this.atLineStart()))) {
-      // 标签前缀：只有「还短于标签且能补全成标签」才值得 hold（完整标签当场定级）。
-      const tag = this.inThink ? CLOSE_TAG : OPEN_TAG;
+      // 标签前缀：只有「还短于标签且能补全成某一拼写」才值得 hold（完整标签当场定级）。
       const rest = buf.length - i;
-      if (rest < tag.length && tag.startsWith(buf.slice(i))) return rest;
+      const tail = buf.slice(i);
+      for (const tag of this.inThink ? CLOSE_TAGS : OPEN_TAGS) {
+        if (rest < tag.length && tag.startsWith(tail)) return rest;
+      }
       return 0;
     }
     if (this.openerLine && ch === CH_CR && i + 1 >= buf.length) {
@@ -218,6 +235,12 @@ function runEnd(buf: string, i: number, ch: number): number {
   let j = i;
   while (j < buf.length && buf.charCodeAt(j) === ch) j++;
   return j;
+}
+
+/** 从 `i` 起匹配标签族（整串匹配；长短拼写互不为真前缀，命中即唯一）。 */
+function matchTag(buf: string, i: number, tags: readonly string[]): string | null {
+  for (const tag of tags) if (buf.startsWith(tag, i)) return tag;
+  return null;
 }
 
 /** 围栏行从 `end` 起的余下部分：行尾 / 有内容 / 缓冲区用尽待定。 */
