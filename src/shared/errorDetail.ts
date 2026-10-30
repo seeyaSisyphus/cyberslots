@@ -16,6 +16,7 @@
  */
 
 import { maskSensitiveInlineText } from './sensitiveText';
+import { cutText } from './text';
 
 /** 原文绝对上限：无论内联与否，落盘/下发都不超过它（防单条消息被错误体灌爆）。 */
 export const ERROR_RAW_HARD_MAX = 20_000;
@@ -309,7 +310,7 @@ export function normalizeErrorMessage(value: unknown): string | undefined {
   const text = value.replace(/\s+/g, ' ').trim();
   if (!text) return undefined;
   const redacted = redactErrorRaw(text);
-  return redacted.length > ERROR_MESSAGE_HARD_MAX ? redacted.slice(0, ERROR_MESSAGE_HARD_MAX) : redacted;
+  return cutText(redacted, ERROR_MESSAGE_HARD_MAX);
 }
 
 /**
@@ -329,7 +330,7 @@ export function normalizeErrorRaw(value: unknown): ErrorRawDetail | undefined {
   if (!text) return undefined;
   const redacted = redactErrorRaw(text);
   const chars = redacted.length;
-  const capped = chars > ERROR_RAW_HARD_MAX ? redacted.slice(0, ERROR_RAW_HARD_MAX) : redacted;
+  const capped = cutText(redacted, ERROR_RAW_HARD_MAX);
   return {
     text: capped,
     chars,
@@ -358,7 +359,7 @@ export function normalizeErrorRawIdempotent(value: unknown): ErrorRawDetail | un
     // 与裸字符串路径同一套处理：脱敏 → 硬上限。顺序不可颠倒（先截断会把敏感值
     // 切成两半、逃过正则 —— 见 `normalizeErrorRaw` 的单测锚点）。
     const redacted = redactErrorRaw(text);
-    const capped = redacted.length > ERROR_RAW_HARD_MAX ? redacted.slice(0, ERROR_RAW_HARD_MAX) : redacted;
+    const capped = cutText(redacted, ERROR_RAW_HARD_MAX);
     // `chars` 取调用方声明值（截断前总长）；未声明/非法/**超上界**时回落本次实得长度。
     // 上界校验必要：`chars` 是**未校验的数值入展示面**（卡面「共 N 字符」），
     // 上游给 `1e308` 会原样落盘并下发（对抗审核实测）。

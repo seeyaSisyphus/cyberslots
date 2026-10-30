@@ -293,6 +293,16 @@ describe('normalizeErrorRaw', () => {
     expect(out.truncated).toBe(true);
   });
 
+  it('硬上限刀口落在代理对中间 → 回退一位（孤立代理项毒死 codex 的 serde_json）', () => {
+    // 😀 占 2 码元且跨在 20000 刀口上：旧 slice 会劈出孤立代理项，JS 能忍、下游不能。
+    const out = normalizeErrorRaw('x'.repeat(ERROR_RAW_HARD_MAX - 1) + '😀'.repeat(3))!;
+    expect(out.text).toBe('x'.repeat(ERROR_RAW_HARD_MAX - 1));
+    expect(out.chars).toBe(ERROR_RAW_HARD_MAX - 1 + 6);
+    expect(out.truncated).toBe(true);
+    expect(out.text.includes('\ud83d')).toBe(false);
+    expect(out.text.includes('\ude00')).toBe(false);
+  });
+
   it('原文在截断前先脱敏（防「截断把敏感值切成两半逃过正则」）', () => {
     // 敏感值跨在硬上限附近：若先截断再脱敏，被切断的 key 可能不匹配正则。
     const pad = 'a'.repeat(ERROR_RAW_HARD_MAX - 10);
@@ -553,6 +563,12 @@ describe('normalizeErrorMessage', () => {
     expect(out).not.toContain('\n');
     expect(out).not.toContain('sk-live-SECRET');
     expect(out.length).toBeLessThanOrEqual(1_000);
+  });
+
+  it('1000 字刀口落在代理对中间 → 回退一位，不产出孤立代理项', () => {
+    const out = normalizeErrorMessage('x'.repeat(999) + '😀'.repeat(3))!;
+    expect(out).toBe('x'.repeat(999));
+    expect(out.includes('\ud83d')).toBe(false);
   });
 });
 

@@ -1976,7 +1976,12 @@ internal static class DesktopSidecar
 
     private static string Cap(string s, int max)
     {
-        return s.Length <= max ? s : s.Substring(0, max);
+        if (s.Length <= max) return s;
+        // 截断点落在代理对中间（前一位是高代理项）时退一位：.NET 字符串长度按
+        // UTF-16 码元计，Substring 劈开代理对会产出孤立代理项 —— 落 JSON 行 /
+        // UTF-8 输出即成 U+FFFD 实损（窗口标题/元素名含 emoji 时必现）。
+        if (max > 0 && char.IsHighSurrogate(s[max - 1])) return s.Substring(0, max - 1);
+        return s.Substring(0, max);
     }
 
     // ------------------------------------------------------------ MiniJson（零依赖 JSON Lines）
@@ -2144,8 +2149,9 @@ internal static class DesktopSidecar
         private static void WriteString(string s, StringBuilder sb)
         {
             sb.Append('"');
-            foreach (char c in s)
+            for (int i = 0; i < s.Length; i++)
             {
+                char c = s[i];
                 switch (c)
                 {
                     case '"': sb.Append("\\\""); break;
@@ -2154,8 +2160,25 @@ internal static class DesktopSidecar
                     case '\r': sb.Append("\\r"); break;
                     case '\t': sb.Append("\\t"); break;
                     default:
-                        if (c < 0x20) sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
-                        else sb.Append(c);
+                        if (c < 0x20)
+                        {
+                            sb.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                        }
+                        else if (char.IsHighSurrogate(c) && i + 1 < s.Length && char.IsLowSurrogate(s[i + 1]))
+                        {
+                            // 完整代理对（emoji 等）原样成对保留。
+                            sb.Append(c).Append(s[i + 1]);
+                            i++;
+                        }
+                        else if (char.IsSurrogate(c))
+                        {
+                            // 孤立代理项：显式写成 U+FFFD 转义，绝不把原始代理项写进行流。
+                            sb.Append("\\uFFFD");
+                        }
+                        else
+                        {
+                            sb.Append(c);
+                        }
                         break;
                 }
             }

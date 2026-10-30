@@ -933,6 +933,27 @@ describe('后台模式路由（computerUseMode=background）', () => {
     expect(r2.isError).toBeUndefined();
     expect(hostCall).toHaveBeenCalledWith('scroll', { bg: true, handle: 7, wx: 400, wy: 300, delta: -120 });
   });
+
+  it('click {handle,x,y} 越界（x=imgW，严格小于）→ isError 报窗口图有效范围且不调侧车', async () => {
+    const { svc, hostCall } = bgHarness();
+    hostCall.mockResolvedValueOnce({ image: 'aGk=', handle: 5, w: 800, h: 600, imgW: 400, imgH: 300 });
+    await svc.execute('s1', 'screenshot', { handle: 5 });
+    hostCall.mockClear();
+    const r = await svc.execute('s1', 'click', { handle: 5, x: 400, y: 150 });
+    expect(r.isError).toBe(true);
+    expect((r.content[0] as { text: string }).text).toContain('超出窗口截图范围 400x300');
+    expect(hostCall).not.toHaveBeenCalled();
+  });
+
+  it('click {handle,x,y} 域内边界 (imgW-1,imgH-1) 仍换算透传（不误伤边界）', async () => {
+    const { svc, hostCall } = bgHarness();
+    hostCall.mockResolvedValueOnce({ image: 'aGk=', handle: 5, w: 800, h: 600, imgW: 400, imgH: 300 });
+    await svc.execute('s1', 'screenshot', { handle: 5 });
+    hostCall.mockClear();
+    const r = await svc.execute('s1', 'click', { handle: 5, x: 399, y: 299 });
+    expect(r.isError).toBeUndefined();
+    expect(hostCall).toHaveBeenCalledWith('click', { bg: true, handle: 5, wx: 798, wy: 598 });
+  });
 });
 
 describe('前台坐标空间（tree-first：默认 screen，shot 需显式声明）', () => {
@@ -972,6 +993,33 @@ describe('前台坐标空间（tree-first：默认 screen，shot 需显式声明
     expect(r.isError).toBeUndefined();
     expect(hostCall).toHaveBeenCalledWith('scroll', { x: 500, y: 300, delta: -120 });
   });
+
+  it('space:"shot" 越界（x=shotW 严格小于）→ isError 报有效范围且不调侧车；type 同语义', async () => {
+    const { svc, hostCall } = fgHarness();
+    const r = await svc.execute('s1', 'click', { x: 1568, y: 441, space: 'shot' });
+    expect(r.isError).toBe(true);
+    expect((r.content[0] as { text: string }).text).toContain('超出截图范围 1568x882');
+    expect(hostCall).not.toHaveBeenCalled();
+
+    const t = await svc.execute('s1', 'type', { x: 9999, y: 50, space: 'shot', text: 'hi' });
+    expect(t.isError).toBe(true);
+    expect((t.content[0] as { text: string }).text).toContain('超出截图范围');
+    expect(hostCall).not.toHaveBeenCalled();
+  });
+
+  it('默认 screen 空间绝不校验（多屏负坐标/超主屏宽合法）→ 原样透传', async () => {
+    const { svc, hostCall } = fgHarness();
+    const r = await svc.execute('s1', 'click', { x: -1920, y: 300 });
+    expect(r.isError).toBeUndefined();
+    expect(hostCall).toHaveBeenCalledWith('click', { x: -1920, y: 300 });
+  });
+
+  it('type 无坐标 focused 分支不受越界校验影响（hotkey 后输入场景）', async () => {
+    const { svc, hostCall } = fgHarness();
+    const r = await svc.execute('s1', 'type', { text: 'hi' });
+    expect(r.isError).toBeUndefined();
+    expect(hostCall).toHaveBeenCalledWith('type', { focused: true, text: 'hi' });
+  });
 });
 
 describe('挂起审批的回收收尾（stop / releaseSession，委托 ApprovalBroker）', () => {
@@ -1005,5 +1053,80 @@ describe('挂起审批的回收收尾（stop / releaseSession，委托 ApprovalB
     svc.answerPermission(requests(send)[1]!.requestId, 'allow');
     expect((await p2).isError).toBeUndefined();
     expect(requests(send).length).toBe(2);
+  });
+});
+
+// ------------------------------------------------------------ 截图字节去重
+
+describe('截图字节去重（同会话同目标逐字节相同省图，连省 2 次封顶）', () => {
+  const winShot = (image: string, blank = false) => ({
+    image,
+    handle: 7,
+    w: 800,
+    h: 600,
+    imgW: 800,
+    imgH: 600,
+    blank,
+  });
+  const hasImage = (res: { content: Array<{ type: string }> }) => res.content.some((c) => c.type === 'image');
+  const textOf = (res: { content: Array<{ type: string; text?: string }> }) =>
+    (res.content.find((c) => c.type === 'text') as { text: string }).text;
+
+  it('同字节：回图 → 省图（连续第 1 次）→ 省图（第 2 次）→ 第 3 次相同强制回图', async () => {
+    const { svc } = harness();
+    realRun(svc, vi.fn(async () => winShot('QUFB')));
+    expect(hasImage(await svc.execute('s1', 'screenshot', { handle: 7 }))).toBe(true);
+    const second = await svc.execute('s1', 'screenshot', { handle: 7 });
+    expect(hasImage(second)).toBe(false);
+    expect(textOf(second)).toContain('逐字节相同');
+    expect(textOf(second)).toContain('连续第 1 次');
+    expect(hasImage(await svc.execute('s1', 'screenshot', { handle: 7 }))).toBe(false);
+    expect(hasImage(await svc.execute('s1', 'screenshot', { handle: 7 }))).toBe(true);
+  });
+
+  it('字节变化 → 回图并重置基准（新帧的第 1 次重复才省）', async () => {
+    const { svc } = harness();
+    const hostCall = vi.fn();
+    hostCall
+      .mockResolvedValueOnce(winShot('QUFB'))
+      .mockResolvedValueOnce(winShot('Q0ND'))
+      .mockResolvedValueOnce(winShot('Q0ND'));
+    realRun(svc, hostCall);
+    expect(hasImage(await svc.execute('s1', 'screenshot', { handle: 7 }))).toBe(true);
+    expect(hasImage(await svc.execute('s1', 'screenshot', { handle: 7 }))).toBe(true);
+    expect(hasImage(await svc.execute('s1', 'screenshot', { handle: 7 }))).toBe(false);
+  });
+
+  it('会话隔离：另一会话同字节首帧照常回图，互不串扰', async () => {
+    const { svc } = harness();
+    realRun(svc, vi.fn(async () => winShot('QUFB')));
+    expect(hasImage(await svc.execute('s1', 'screenshot', { handle: 7 }))).toBe(true);
+    expect(hasImage(await svc.execute('s2', 'screenshot', { handle: 7 }))).toBe(true);
+    expect(hasImage(await svc.execute('s1', 'screenshot', { handle: 7 }))).toBe(false);
+  });
+
+  it('空 sessionId（外部 MCP 调用方）不去重', async () => {
+    const { svc } = harness();
+    realRun(svc, vi.fn(async () => winShot('QUFB')));
+    expect(hasImage(await svc.execute('', 'screenshot', { handle: 7 }))).toBe(true);
+    expect(hasImage(await svc.execute('', 'screenshot', { handle: 7 }))).toBe(true);
+  });
+
+  it('blank 灰图不判重：连续两次都回图（带纯色警告）', async () => {
+    const { svc } = harness();
+    realRun(svc, vi.fn(async () => winShot('QUFB', true)));
+    const first = await svc.execute('s1', 'screenshot', { handle: 7 });
+    expect(hasImage(first)).toBe(true);
+    expect(textOf(first)).toContain('近乎纯色');
+    expect(hasImage(await svc.execute('s1', 'screenshot', { handle: 7 }))).toBe(true);
+  });
+
+  it('releaseSession 清该会话去重态（再拍同字节重新回图）', async () => {
+    const { svc } = harness();
+    realRun(svc, vi.fn(async () => winShot('QUFB')));
+    expect(hasImage(await svc.execute('s1', 'screenshot', { handle: 7 }))).toBe(true);
+    expect(hasImage(await svc.execute('s1', 'screenshot', { handle: 7 }))).toBe(false);
+    await svc.releaseSession('s1');
+    expect(hasImage(await svc.execute('s1', 'screenshot', { handle: 7 }))).toBe(true);
   });
 });

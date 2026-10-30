@@ -19,12 +19,12 @@ import { GrantMemory, GRANT_MEMORY_MAX, isAutoApproveMode } from "../infra/appro
 import { pathBaseName } from "@shared/remote";
 import { maskSensitiveInlineText } from '@shared/sensitiveText';
 import { redactTextUrls, redactUrlForTool, stripUrlSensitive } from '../util/urlRedact';
-import { truncate } from "@shared/text";
+import { cutText, truncate } from "@shared/text";
 
 // 审批闸口原语与文本截断的实现已下沉（GrantMemory / GRANT_MEMORY_MAX /
 // isAutoApproveMode → main/infra/approvalGate，truncate → @shared/text），
 // 本文件保留同名 re-export，既有导入点（BrowserService 的 20 处调用）零改动。
-export { GrantMemory, GRANT_MEMORY_MAX, isAutoApproveMode, truncate };
+export { GrantMemory, GRANT_MEMORY_MAX, cutText, isAutoApproveMode, truncate };
 // URL 策略在 main/util/urlRedact；行内敏感值掩码在 @shared/sensitiveText。
 export { maskSensitiveInlineText, redactTextUrls, redactUrlForTool, stripUrlSensitive };
 

@@ -63,6 +63,17 @@ describe('inlineOmpLocalArtifacts', () => {
     expect(text.length).toBeLessThan(40_000 + 500);
   });
 
+  it('截断刀口落在代理对中间 → 回退一位，标注记回退后实长', () => {
+    // 31999 个 x 后紧跟 😀：32000 刀口劈在代理对中间 → 回退到 31999，标注同步。
+    makeLocalDir('sid-1', { 'emoji.md': 'x'.repeat(31_999) + '😀'.repeat(10) });
+    const { text, resolved } = inlineOmpLocalArtifacts('见 local://emoji.md', 'sid-1', root);
+    expect(resolved).toEqual(['emoji.md']);
+    const header = '【引擎工件全文 · local://emoji.md】\n';
+    const body = text.slice(text.indexOf(header) + header.length);
+    expect(body).toBe('x'.repeat(31_999) + '\n…（工件过长，已截断至 31999 字符）');
+    expect(text.includes('\ud83d')).toBe(false);
+  });
+
   it('无引擎会话 id / 无引用时原样返回', () => {
     expect(inlineOmpLocalArtifacts('见 local://a.md', '', root).resolved).toEqual([]);
     expect(inlineOmpLocalArtifacts('没有引用', 'sid-1', root).resolved).toEqual([]);

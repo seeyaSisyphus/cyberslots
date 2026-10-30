@@ -26,6 +26,7 @@
 | BP-ENG-007 | 引擎重试「恢复」被任意同域帧清除，迟到旧帧假报 recovered | 1 | engine | 恢复只认当前链身份帧（`step.started` 的 assistantMessageID / `execution.succeeded`） | ✅ 单测锚点 | 2026-10-26 |
 | BP-ENG-008 | 自动压缩把摘要调用 usage 当上下文水位，占用环显示虚高 | 2 | engine | 水位取 `result.estimatedTokensAfter`，字段缺失保留原值不伪造 | ✅ 单测锚点 | 2026-10-29 |
 | BP-ENG-009 | 适配器构造被 `as any` 工厂半迁移，host/emit 错位致引擎起步即抛 | 1 | engine | 装配回唯一真源、参数逐位对齐；`as any` 构造由装配守卫拦截 | ✅ 静态守卫 | 2026-10-30 |
+| BP-SHARED-001 | 按码元截断劈开 UTF-16 代理对，孤立代理项毒死 codex 整行 | 1 | shared | 走 `@shared/text` 的 `cutEnd`/`cutText`/`cutTail`；侧车成对写出 | ✅ 契约 456 | 2026-10-30 |
 | BP-RACE-001 | 双端赛马终局/续跑判据各自手写，同一场次两端结论相反 | 1 | race | 判据收口 `@shared/race` + `raceRoleState` | ✅ 契约 250 | 2026-10-22 |
 | BP-RACE-002 | 墙钟敏感断言在负载下随机假红，CI 红得没有信息量 | 1 | race | 假时钟 `vi.setSystemTime` + 确定性推进 | ✅ 单测锚点 | 2026-10-22 |
 | BP-BROWSER-001 | 工具服务 body 上限按域不同，vision dataUrl 被 64KB 拦截 | 1 | browser | 每域 `maxBodyBytes`（vision 32MB / 其余 64KB） | ✅ 单测锚点 | 2026-10-22 |

@@ -16,6 +16,7 @@ import type { WebConsoleEntry, WebNetworkEntry } from "@shared/webBrowser";
 
 import {
   BUDGET,
+  cutText,
   maskSensitiveInlineText,
   redactErrorEntry,
   redactHeaders,
@@ -158,7 +159,7 @@ export function formatNetworkResult(
         // 脱敏必须**先于**截断：否则密钥/URL query 可能落在截断点之后被原样漏出；
         // bodyTruncated 仍按原文真实长度（脱敏会缩短正文，不能用脱敏后的长度判）。
         const redacted = redactTextUrls(
-          maskSensitiveInlineText(text.slice(0, BUDGET.networkBodyMaxChars * 4)),
+          maskSensitiveInlineText(cutText(text, BUDGET.networkBodyMaxChars * 4)),
           "full",
         );
         entry.body = truncate(redacted, BUDGET.networkBodyMaxChars);

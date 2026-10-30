@@ -12,6 +12,8 @@
  * BrowserService 完成并折算为本文件的 SnapNode；本文件只做纯数据处理。
  */
 
+import { cutText } from '@shared/text';
+
 // ---------------------------------------------------------- uid 注册表
 
 /**
@@ -218,7 +220,8 @@ function escapeStr(value: string): string {
 }
 
 function truncateValue(value: string, max: number): string {
-  return value.length <= max ? value : `${value.slice(0, max)}…`;
+  const cut = cutText(value, max);
+  return cut.length === value.length ? value : `${cut}…`;
 }
 
 // ---------------------------------------------------------- 快照内搜索（find）

@@ -1,6 +1,7 @@
 /**
  * computer use 策略层单测：工具清单与分级元数据、出口闸口（read 放行 /
- * write 必审 / 锁屏拒绝）、摘要防泄漏（输入文本绝不进摘要）、截断预算。
+ * write 必审 / 锁屏拒绝）、摘要防泄漏（输入文本绝不进摘要）、截断预算、
+ * 图像坐标越界校验。
  */
 
 import { describe, expect, it } from 'vitest';
@@ -11,6 +12,7 @@ import {
   GRANT_MEMORY_MAX,
   GrantMemory,
   OWNER_IDLE_TTL_MS,
+  checkImagePoint,
   decideGate,
   decideOwner,
   grantKey,
@@ -69,6 +71,34 @@ describe('工具清单与分级元数据', () => {
   it('tree schema 带 includeShell 可选参数（含任务栏/开始菜单 XAML 元素）', () => {
     const props = (toolDef('tree')!.inputSchema.properties ?? {}) as Record<string, unknown>;
     expect(props.includeShell).toMatchObject({ type: 'boolean' });
+  });
+});
+
+describe('图像坐标越界校验 checkImagePoint（见同类 _point）', () => {
+  const img = { w: 400, h: 300 };
+
+  it('域内与边界通过：(0,0)、(w-1,h-1)、域内小数（侧车取整落点）', () => {
+    expect(checkImagePoint({ x: 0, y: 0 }, img, '截图')).toBeUndefined();
+    expect(checkImagePoint({ x: 399, y: 299 }, img, '截图')).toBeUndefined();
+    expect(checkImagePoint({ x: 0.5, y: 299.9 }, img, '截图')).toBeUndefined();
+  });
+
+  it('严格小于：x=w / y=h / 负数 / 远超界 → 错误文案（含 kind、有效范围、恢复提示，预算内）', () => {
+    for (const pt of [{ x: 400, y: 150 }, { x: 399, y: 300 }, { x: -1, y: 0 }, { x: 9999, y: 50 }, { x: NaN, y: 5 }]) {
+      const msg = checkImagePoint(pt, img, '窗口截图');
+      expect(typeof msg).toBe('string');
+      expect(msg).toContain('超出窗口截图范围 400x300');
+      expect(msg).toContain('0–399');
+      expect(msg).toContain('重新截图');
+      expect(msg!.length).toBeLessThanOrEqual(BUDGET.confirmMaxChars);
+    }
+  });
+
+  it('非数值坐标 → undefined（无可校验，交各工具必填参数校验收口）', () => {
+    expect(checkImagePoint({}, img, '截图')).toBeUndefined();
+    expect(checkImagePoint({ x: 10 }, img, '截图')).toBeUndefined();
+    expect(checkImagePoint({ y: 10 }, img, '截图')).toBeUndefined();
+    expect(checkImagePoint({ x: '10', y: '20' }, img, '截图')).toBeUndefined();
   });
 });
 

@@ -64,8 +64,18 @@ const HANDLE_PROP: Record<string, unknown> = {
 
 const TARGET_PROPS: Record<string, unknown> = {
   id: { type: 'number', description: 'Element id from tree (preferred over coordinates).' },
-  x: { type: 'number', description: 'X coordinate in real desktop pixels — tree bbox values work directly.' },
-  y: { type: 'number', description: 'Y coordinate in real desktop pixels — tree bbox values work directly.' },
+  x: {
+    type: 'number',
+    description:
+      'X coordinate. space:"screen" (default): real desktop pixels, tree bbox values work directly. ' +
+      'space:"shot" / background handle mode: pixel of the referenced image — must be within 0..(image width - 1), out-of-range coordinates error instead of clamping.',
+  },
+  y: {
+    type: 'number',
+    description:
+      'Y coordinate. space:"screen" (default): real desktop pixels, tree bbox values work directly. ' +
+      'space:"shot" / background handle mode: pixel of the referenced image — must be within 0..(image height - 1), out-of-range coordinates error instead of clamping.',
+  },
   space: {
     type: 'string',
     enum: ['shot', 'screen'],
@@ -249,6 +259,30 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
 
 export function toolDef(name: string): ComputerToolDef | undefined {
   return COMPUTER_TOOLS.find((t) => t.name === name);
+}
+
+// ---------------------------------------------------------- 图像坐标越界校验
+
+/**
+ * 图像坐标空间越界校验（见同类 `_point` 的 `0 <= x < clientWidth`）：
+ * x/y 均为数值且 0<=x<w、0<=y<h（**严格小于** —— x=w 已出最后一列像素域）才
+ * 合法；小数合法（侧车取整落点）；任一非数值 → undefined（无可校验坐标，交由
+ * 各工具的必填参数校验收口）。默认 screen 空间（多屏负坐标/副屏超主屏宽）不经
+ * 此函数 —— 那是合法坐标，禁止校验。返回 undefined = 通过；string = 错误文案
+ * （confirmMaxChars 预算内，含有效范围与恢复提示）。
+ */
+export function checkImagePoint(
+  pt: { x?: unknown; y?: unknown },
+  img: { w: number; h: number },
+  kind: string,
+): string | undefined {
+  const { x, y } = pt;
+  if (typeof x !== 'number' || typeof y !== 'number') return undefined;
+  if (x >= 0 && y >= 0 && x < img.w && y < img.h) return undefined;
+  return truncate(
+    `坐标 (${x},${y}) 超出${kind}范围 ${img.w}x${img.h}（有效 0–${img.w - 1}，0–${img.h - 1}）；请核对后重试或重新截图`,
+    BUDGET.confirmMaxChars,
+  );
 }
 
 // ---------------------------------------------------------- 后台模式工具变体

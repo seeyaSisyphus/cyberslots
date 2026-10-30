@@ -4,7 +4,7 @@
  * 职责：
  * 1. 经 ComputerHost 托管桌面侧车（Windows = DesktopSidecar.cs 编译产物，
  *    Linux/X11 = DesktopSidecar.py 直跑 python3；同一 stdio JSON Lines 协议）；
- * 2. 十一个工具原语（policy.COMPUTER_TOOLS）的执行 + 上下文预算硬约束；
+ * 2. 十三个工具原语（policy.COMPUTER_TOOLS）的执行 + 上下文预算硬约束；
  *    launch 支持 cdp:true（Electron 应用 DOM 级接管）：node:net 取空闲端口 →
  *    追加 --remote-debugging-port 启动 → 委托 attachCdpApp（由 index.ts 接线
  *    BrowserService 侧，未接线则降级提示不影响启动）；写动作成功后自动
@@ -35,7 +35,7 @@
  * 时 ensure() 直接抛错、引擎侧不注册 MCP —— 零侵入。
  */
 
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -71,6 +71,7 @@ import {
   COMPUTER_TOOLS,
   GrantMemory,
   OWNER_IDLE_TTL_MS,
+  checkImagePoint,
   decideGate,
   decideOwner,
   grantKey,
@@ -101,6 +102,9 @@ const EMPTY_FRAME_RETRY_DELAY_MS = 250;
 /** 截图超预算降档：先降质量重编（同帧），仍超再按此最长边重抓重编，全超才丢弃。 */
 const SCREENSHOT_FALLBACK_QUALITY = 60;
 const SCREENSHOT_FALLBACK_MAX_DIM = 1024;
+/** 截图字节去重：同会话同目标连续逐字节相同至多省图 2 次，第 3 次相同强制回图
+ *  （封顶陈旧度：模型最多隔着 2 帧没看到新图）。 */
+const SHOT_DEDUP_MAX_STREAK = 2;
 /** Chromium 系浏览器主程序名（basename 去 .exe 小写，含 Linux 包名变体）。launch cdp 时识别浏览器
  *  目标 —— 只有浏览器才追加独立 --user-data-dir（Electron 应用有自己的 userData
  *  语义，改写其目录会导致应用数据丢失，代价远大于撞单实例锁）。 */
@@ -218,6 +222,10 @@ export class ComputerService {
   private lastTreeAt = 0;
   /** 最近一次窗口截图的坐标映射（后台模式 handle 坐标动作换算用）。 */
   private lastWinShot: { handle: number; winW: number; winH: number; imgW: number; imgH: number } | undefined;
+  /** 截图字节去重（键 `${sessionId}|${target}`）：值 = 上一帧 JPEG base64 的
+   *  sha256 + 连续省图次数。只省回传不省抓帧（lastShot/lastWinShot/审批卡
+   *  复用照常吃新帧）；sessionId 为空（外部 MCP 调用方无会话）不参与。 */
+  private readonly shotDedup = new Map<string, { hash: string; streak: number }>();
 
   /** CDP 接管委托（launch cdp:true 时调用，返回注入 browser 工具集的成败；
    *  由 index.ts 启动时接线 BrowserService 侧；未接线则降级提示，不影响启动）。 */
@@ -241,6 +249,7 @@ export class ComputerService {
     this.acting.clear();
     this.lastVerifySample = undefined;
     this.lastWinShot = undefined;
+    this.shotDedup.clear();
     if (this.status === 'running') this.status = 'error';
     this.error = '桌面侧车已退出，下一次调用将自动重启';
     this.pushState();
@@ -310,7 +319,9 @@ export class ComputerService {
   /**
    * 后台模式坐标/目标路由：id 直接透传（侧车 UIA 模式级联）；
    * handle 坐标动作要求先对该窗口 screenshot(handle) 取图（lastWinShot 命中），
-   * 再把「模型图像素坐标」按比例换算成侧车窗口矩形坐标 wx/wy。
+   * 再把「模型图像素坐标」按比例换算成侧车窗口矩形坐标 wx/wy。换算前先做
+   * 图像坐标越界校验（见同类 `_point`）：越界直接报错，不再静默
+   * 走偏后由侧车/OS 钳到客户区边缘并回假成功回执。
    * 裸 x/y（无 id/handle）在后台模式拒绝——会被解析到遮挡在顶层的用户窗口。
    */
   private routeBgTarget(
@@ -326,6 +337,8 @@ export class ComputerService {
     if (typeof args.x !== 'number' || typeof args.y !== 'number')
       return { params: {}, error: 'handle 动作需要 x/y（取自该窗口截图）' };
     const s = this.lastWinShot;
+    const oob = checkImagePoint(args, { w: s.imgW, h: s.imgH }, '窗口截图');
+    if (oob) return { params: {}, error: oob };
     return {
       params: {
         bg: true,
@@ -346,6 +359,22 @@ export class ComputerService {
     this.lastTreeAt = 0;
   }
 
+  /** 截图字节去重判定：与该会话该目标上一帧逐字节相同且未达连省上限 → 记一次
+   *  省图并返回当前连省次数；否则记新帧基准并返回 undefined（正常回图）。
+   *  data 是 base64（对 base64 串做哈希等价于对字节做哈希）。 */
+  private dedupShot(sessionId: string, target: string, data: string): number | undefined {
+    if (!sessionId) return undefined;
+    const key = `${sessionId}|${target}`;
+    const hash = createHash('sha256').update(data).digest('hex');
+    const prev = this.shotDedup.get(key);
+    if (prev && prev.hash === hash && prev.streak < SHOT_DEDUP_MAX_STREAK) {
+      prev.streak += 1;
+      return prev.streak;
+    }
+    this.shotDedup.set(key, { hash, streak: 0 });
+    return undefined;
+  }
+
   private releaseOwner(reason: string): void {
     if (!this.ownerSessionId) return;
     log.info('computer', '电脑控制占用释放', { sessionId: this.ownerSessionId, reason });
@@ -355,6 +384,9 @@ export class ComputerService {
     // 避免拿旧屏幕对比产生「变化 N%」的误导。
     this.lastVerifySample = undefined;
     this.lastWinShot = undefined;
+    // lastShotScale 有意不随占用释放清除：仅作为 shot 空间换算与越界校验的
+    // 基准沿用，无安全面（越界坐标仍按该基准拒绝；基准过期最多致换算偏移）。
+    // shotDedup / grants 按 sessionId 归键，也不在此清（releaseSession 负责）。
   }
 
   /**
@@ -368,6 +400,9 @@ export class ComputerService {
     this.broker.rejectSession(sessionId);
     if (this.ownerSessionId === sessionId) this.releaseOwner('会话关闭');
     this.grants.deleteSession(sessionId);
+    for (const k of this.shotDedup.keys()) {
+      if (k.startsWith(`${sessionId}|`)) this.shotDedup.delete(k);
+    }
     this.mcp.forgetSession(sessionId);
     this.pushState();
   }
@@ -633,6 +668,7 @@ export class ComputerService {
     this.streamSample = undefined;
     this.lastVerifySample = undefined;
     this.lastWinShot = undefined;
+    this.shotDedup.clear();
     this.invalidateTreeCache();
     await this.mcp.close();
     this.host.stop();
@@ -792,6 +828,17 @@ export class ComputerService {
           this.screenshot = `data:image/jpeg;base64,${win.image}`;
           this.screenshotAt = Date.now();
           this.lastWinShot = { handle, winW: win.w, winH: win.h, imgW: win.imgW, imgH: win.imgH };
+          // 字节去重（blank 灰图不判不存：纯色图压缩后本就极小，省不出字节）：
+          // 与该会话该窗口上一帧逐字节相同 → 只回文本省图，连省封顶后强制回图。
+          if (!win.blank) {
+            const dup = this.dedupShot(sessionId, `win:${handle}:${win.imgW}x${win.imgH}`, win.image);
+            if (dup !== undefined) {
+              return textResult(
+                `[screenshot] 窗口截图（handle=${handle}）与上一帧逐字节相同，图片省略（连续第 ${dup} 次省图，` +
+                  `连省 ${SHOT_DEDUP_MAX_STREAK} 次后强制回图）；JPEG 有损压缩，画面细微变化可能不被体现。`,
+              );
+            }
+          }
           // blank = 侧车判定近纯色空图（GPU 直出/被遮挡时 PrintWindow「成功」返回灰图，
           // 实测 Firefox 被遮挡即如此）——必须明示模型不要据废图操作。
           const blankWarn = win.blank
@@ -799,7 +846,7 @@ export class ComputerService {
             : '（遮挡不影响，最小化不可）。';
           const note =
             `[screenshot] 已捕获窗口 handle=${handle}${blankWarn}` +
-            `本图 ${win.imgW}x${win.imgH}（窗口 ${win.w}x${win.h}）。` +
+            `本图 ${win.imgW}x${win.imgH}（窗口 ${win.w}x${win.h}，坐标有效 0–${win.imgW - 1}，0–${win.imgH - 1}，越界报错）。` +
             '后台坐标动作：传 handle=' + handle + ' + 本图像素坐标 x/y。';
           return {
             content: [
@@ -814,9 +861,16 @@ export class ComputerService {
         const data = await this.captureScreenJpeg();
         if (!data) return textResult('截图超出预算上限，已丢弃', true);
         this.screenshot = `data:image/jpeg;base64,${data}`;
+        const dup = this.dedupShot(sessionId, 'screen', data);
+        if (dup !== undefined) {
+          return textResult(
+            `[screenshot] 主屏截图与上一帧逐字节相同，图片省略（连续第 ${dup} 次省图，` +
+              `连省 ${SHOT_DEDUP_MAX_STREAK} 次后强制回图）；JPEG 有损压缩，画面细微变化可能不被体现。`,
+          );
+        }
         const sc = this.lastShotScale;
         const note = sc
-          ? `[screenshot] 主屏 ${sc.screenW}x${sc.screenH} → 已缩放为 ${sc.shotW}x${sc.shotH}。后续 click/type/scroll 若使用本图像素坐标请传 space:"shot"（自动换算回真实桌面）；tree 元素坐标是桌面物理像素，直接传即可。`
+          ? `[screenshot] 主屏 ${sc.screenW}x${sc.screenH} → 已缩放为 ${sc.shotW}x${sc.shotH}（shot 坐标有效 0–${sc.shotW - 1}，0–${sc.shotH - 1}，越界报错）。后续 click/type/scroll 若使用本图像素坐标请传 space:"shot"（自动换算回真实桌面）；tree 元素坐标是桌面物理像素，直接传即可。`
           : '[screenshot] 已捕获主屏截图';
         return {
           content: [
@@ -894,6 +948,8 @@ export class ComputerService {
           return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
         }
         if (!target.id) {
+          const oob = this.shotSpaceError(args);
+          if (oob) return textResult(oob, true);
           const p = this.pointerCoords(args);
           target.x = p.x;
           target.y = p.y;
@@ -919,6 +975,8 @@ export class ComputerService {
             const receipt = await this.host.call('type', { focused: true, text: args.text });
             return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
           }
+          const oob = this.shotSpaceError(args);
+          if (oob) return textResult(oob, true);
           const p = this.pointerCoords(args);
           target.x = p.x;
           target.y = p.y;
@@ -934,6 +992,8 @@ export class ComputerService {
           const receipt = await this.host.call('scroll', { ...routed.params, delta: num(args.delta, 0) });
           return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
         }
+        const oob = this.shotSpaceError(args);
+        if (oob) return textResult(oob, true);
         const p = this.pointerCoords(args);
         const receipt = await this.host.call('scroll', { x: p.x, y: p.y, delta: num(args.delta, 0) });
         return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
@@ -1225,14 +1285,27 @@ export class ComputerService {
   }
 
   /** 点击/输入/滚动坐标归一：默认桌面物理像素（tree bbox 直接可用，tree-first
-   *  流程不再要求先截图建立坐标系）；space='shot' 且有本会话截图时把「最近截图
-   *  坐标」等比换算回真实桌面。后台模式不走这里（routeBgTarget 按窗口图换算）。 */
+   *  流程不再要求先截图建立坐标系）；space='shot' 且存在截图基准时把「最近截图
+   *  坐标」等比换算回真实桌面（基准不随占用释放清除，跨会话沿用）。后台模式
+   *  不走这里（routeBgTarget 按窗口图换算）。 */
   private pointerCoords(args: Record<string, unknown>): { x: number; y: number } {
     const x = num(args.x, 0);
     const y = num(args.y, 0);
     const sc = this.lastShotScale;
     if (args.space !== 'shot' || !sc) return { x, y };
     return { x: (x * sc.screenW) / sc.shotW, y: (y * sc.screenH) / sc.shotH };
+  }
+
+  /** shot 空间越界校验（仅 space:'shot' 且存在截图基准时；见同类
+   *  `_point` 的 0<=x<clientWidth）：模型给的截图像素坐标必须落在最近主屏截图
+   *  像素域内，越界直接报错而非静默走偏（否则 OS 把光标钳到屏幕边缘、侧车仍
+   *  回显请求坐标的假成功回执）。默认 screen 空间绝不校验：多屏左置负坐标、
+   *  副屏超主屏宽都是合法桌面坐标。无基准时跳过（无法换算的安全兜底）。 */
+  private shotSpaceError(args: Record<string, unknown>): string | undefined {
+    if (args.space !== 'shot') return undefined;
+    const sc = this.lastShotScale;
+    if (!sc) return undefined;
+    return checkImagePoint(args, { w: sc.shotW, h: sc.shotH }, '截图');
   }
 
   /** 写后验证取帧：主屏缩略图 → toBitmap 原始像素 → 固定网格亮度采样。 */

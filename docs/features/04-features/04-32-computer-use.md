@@ -10,10 +10,10 @@
 - 截图**不经侧车**：Electron `desktopCapturer` 主屏现抓 → toJPEG(75)、最长边 ≤1568px（预算见 `policy.ts` BUDGET）。
 - 上下文预算硬约束：截图 JPEG q75 ≤1568px、树文本 40000 字符上限、回执 200 字符截断；输入文本只记长度、日志/审批卡/历史均不落正文（防泄漏）。
 
-## 工具原语（十一个）
+## 工具原语（十三个）
 - 由 `policy.COMPUTER_TOOLS` 声明，描述同时承担「使用守则」（playbook）：launch 优先于开始菜单导航、写动作前先 activate 目标窗口、标准桌面应用优先 tree+元素 id、Electron 应用直接 screenshot+坐标、写后 screenshot 验证。
-- **read**：`screenshot` / `tree` / `list_windows`（任意会话可用，不抢占）。
-- **write**：`click` / `double_click` / `right_click` / `type` / `scroll` / `hotkey` / `activate` / `launch`。
+- **read（5 个，任意会话可用，不抢占）**：`screenshot` / `tree` / `list_windows` / `wait` / `wait_for_window`。
+- **write（8 个）**：`click` / `double_click` / `right_click` / `type` / `scroll` / `hotkey` / `activate` / `launch`。
 - `launch` 支持 `cdp:true`（Electron 应用 DOM 级接管）：node:net 取空闲端口 → 追加 `--remote-debugging-port` 启动 → 委托 `attachCdpApp`（index.ts 接线 BrowserService 侧，未接线则降级提示不影响启动）。
 - 写动作成功后自动 **screen diff 验证**（`[verify]` 屏幕像素变化百分比，见 `screenDiff.ts`）。
 
@@ -233,3 +233,24 @@
 - `npx vitest run src/main/computer/policy.test.ts src/main/infra/approvalBroker.test.ts src/main/computer/ComputerService.test.ts` → 93 例全绿；手机端 `ApprovalCard.test.tsx` 与桌面 `PermissionSheet.*` 同轮通过。
 - 新增用例：四档顺序（含「拒绝仍是第 3 位」）、一次授权覆盖 click/type/hotkey/scroll/launch、按会话隔离、回合结束不清记忆、`releaseSession` 清空域级记忆、锁屏硬拒不吃域级记忆、域级键与工具键不同域且可被 `deleteSession` 清。
 - **待用户实测**：真实会话点「本会话允许全部」后，后续写工具不再弹卡；换会话重新审批。
+
+## 2026-10-30 同类项目收口（R1 截图字节去重 · R2 图像坐标越界校验）
+
+> 「computer use demo」同类项目 4 项对抗审核见（R1–R4）中的 R1/R2 落地：R1 见同类 截图管线的逐帧哈希去重，R2 见同类 `_point` 的坐标域校验（`0 <= x < clientWidth`）。R3 截断代理对安全截断见 [§4.341](04-341-utf16-surrogate-safe-truncation.md)，R4 find 工具对抗审核结论暂缓（重启条件见审核记录）。
+
+### R1 截图字节去重（同帧省图降图像 token，见同类）
+- **`dedupShot`（`ComputerService.ts`）**：按会话+目标归键（主屏 `screen` / 窗口 `win:handle:imgW×imgH`，分辨率变化即不同帧），对 base64 串做 sha256（等价于对字节做哈希）与上一帧比对 —— 逐字节相同 → 只回文本省图。**连省 2 次（`SHOT_DEDUP_MAX_STREAK=2`）后强制回图**：JPEG 有损压缩下画面细微变化可能不被体现，封顶陈旧度（模型最多隔着 2 帧没看到新图）；省图回执明示「连续第 N 次省图 + 连省上限 + JPEG 有损」。
+- **边界**：blank 灰图（被遮挡/GPU 直出的近纯色废图）不判不存（纯色图压缩后本就极小，且不该作为比对基准）；空 sessionId（外部 MCP 调用方无会话）不参与；`onHostGone` / `stop` 全清，`releaseSession` 按会话前缀清（跨会话/长时间间隔首帧只存不比对）。
+- **与同类实现差异**：同类实现 无连省封顶（静默省图会让模型永远看不到变化），本端加了封顶；按会话归键避免多会话互踩。
+
+### R2 图像坐标越界校验（越界报错取代静默走偏假成功，见同类 `_point`）
+- **根因**：坐标越界此前直透侧车，Windows `SetCursorPos` / Linux `xdotool mousemove` 被 OS 静默钳到屏幕边缘，回执仍原样回显请求坐标 —— **静默走偏 + 假成功回执**；后台 handle 路径越界仅由侧车客户区校验兜底且发生在审批之后、无图尺寸无恢复提示。同类实现 对越界坐标直接 `ToolError` 并给恢复提示，明显更优。
+- **`checkImagePoint`（`policy.ts` 纯函数，vitest 直测）**：x/y 均为数值且 `0<=x<w`、`0<=y<h`（**严格小于** —— `x=shotW` 换算出的 `screenW` 已出最后一列像素域）才合法；小数合法（侧车取整落点）；非数值 → 不校验（交各工具必填参数校验收口）。文案 ≤200 字（`BUDGET.confirmMaxChars`），含 kind（截图/窗口截图）、有效范围（`0–W-1，0–H-1`）与「核对后重试或重新截图」恢复提示。
+- **两个校验点**：① `shotSpaceError` —— 前台 `space:'shot'` 且有截图基准时，raw x/y **先对照 `shotW×shotH` 再换算**（click/double_click/right_click/type/scroll 五工具统一接入；type 的无坐标 focused 分支与 id 分支不受影响）；② `routeBgTarget` —— 后台 handle 坐标换算 wx/wy 前先对照 `imgW×imgH`（先验域后换算，避免换算取整的边界假错）。
+- **禁改边界（对抗审核钉死）**：默认 `space:'screen'` **绝不校验** —— 多屏左置负坐标、副屏坐标 > 主屏宽都是合法桌面坐标（screenW 仅主屏）；无 `lastShotScale` 时**跳过而非报错**（「原样透传兜底」既有语义，测试钉死）；侧车客户区校验（含标题栏/边框）仍是 backstop，本项不宣称修复其假错。
+- **同步提示**：主屏/窗口截图回执 note 与 `policy.ts` x/y schema 描述补「有效 0–W-1，越界报错」；`lastShotScale` 不随占用释放清除已注明（仅作换算/校验基准沿用，无安全面）。
+
+### 验证
+- `npx vitest run src/main/computer/policy.test.ts src/main/computer/ComputerService.test.ts` → **94/94 全绿**。新增 8 例：`checkImagePoint` 单测 3 例（域内/边界/小数通过；严格小于与负数/NaN 报错且文案含范围与恢复提示；非数值跳过）；集成 5 例（shot 越界 click/type 报错且不调侧车、screen 空间负坐标透传、type focused 分支不受影响、bg handle 越界报错、bg 边界 `(imgW-1,imgH-1)` 不误伤）。R1 去重既有用例同轮全绿。
+- `npm run typecheck:node` 本次改动路径零报错（16 条报错全在并行会话 WIP 文件 `src/main/app` / `src/main/composition` / `src/main/remote/adaptedRpcHandler.ts`）；`oxlint` 定向 0 错误（1 条存量 warning：`COMPUTER_TOOLS` 导入未用，HEAD 即如此）。
+- **待用户实测**：① 同一画面连续 screenshot 不再重复下发整图（第 3 次起强制回图）；② 模型给出截图外坐标（如 `x=1600` 对 1568px 图）时收到「超出截图范围」错误，而非点击屏幕边缘后假成功。

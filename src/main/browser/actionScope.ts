@@ -15,7 +15,7 @@
 
 import type { Dialog, Frame, Page } from "playwright-core";
 
-import { truncate } from "@shared/text";
+import { cutText, truncate } from "@shared/text";
 
 export type ActionKind =
   | "click"
@@ -429,11 +429,11 @@ export function actionOutcomeSuffix(
 ): string {
   let out = "";
   if (!opts?.skipNav && outcome.navigated && outcome.navUrl)
-    out += `；已导航到 ${outcome.navUrl.slice(0, 200)}`;
+    out += `；已导航到 ${cutText(outcome.navUrl, 200)}`;
   if (outcome.popups.length > 0) {
     const first = outcome.popups[0];
     const id = first ? pageIdOf(first) : undefined;
-    out += `；检测到新标签页并已切换${id ? `（pageId=${id}）` : ""}（${(first?.url() ?? "").slice(0, 80)}）`;
+    out += `；检测到新标签页并已切换${id ? `（pageId=${id}）` : ""}（${cutText(first?.url() ?? "", 80)}）`;
     if (outcome.popups.length > 1)
       out += `；另有 ${outcome.popups.length - 1} 个弹窗未切换`;
   }

@@ -12,6 +12,7 @@
 
 import type { AnnotationSelection, ChatSelection, CodeSelection, RaceArtifactSelection, TerminalSelection } from './types';
 import type { WebRecordingStep } from './webBrowser';
+import { cutText } from './text';
 
 /** 单个选区注入内容的字符上限（Claude Code maxSelectionLength 同款）。 */
 export const MAX_SELECTION_CHARS = 2000;
@@ -137,13 +138,13 @@ export function compactSelector(selector: string | undefined, max = REF_SEL_MAX)
     const tail = segs.slice(-3);
     out = (segs.length > 3 ? '… > ' : '') + tail.join(' > ');
   }
-  return out.length > max ? out.slice(0, max - 1) + '…' : out;
+  return out.length > max ? cutText(out, max - 1) + '…' : out;
 }
 
 /** 步骤可读文本：**可访问名优先于元素文本**，压平空白后限长。 */
 export function recordStepText(s: Pick<WebRecordingStep, 'accessibleName' | 'elementText'>): string {
   const t = (s.accessibleName || s.elementText || '').replace(/\s+/g, ' ').trim();
-  return t.length > MODEL_TEXT_MAX ? t.slice(0, MODEL_TEXT_MAX - 1) + '…' : t;
+  return t.length > MODEL_TEXT_MAX ? cutText(t, MODEL_TEXT_MAX - 1) + '…' : t;
 }
 
 /** `Refs:` 行（定位提示）。超预算两级收紧：先逐条再压并去掉空格，再把中间步折叠为 `…`。 */
@@ -202,7 +203,7 @@ export function buildRecordingSelectionText(steps: WebRecordingStep[], zh = fals
     }
     const text = recordStepText(s);
     // role 是页面可控属性、又是 `## N` 行的拼接位（换行可伪造步骤编号）：压平空白 + 限长
-    const role = (s.role || '').replace(/\s+/g, ' ').trim().slice(0, 32);
+    const role = cutText((s.role || '').replace(/\s+/g, ' ').trim(), 32);
     L.push('', `## ${i + 1} ${s.action}${text ? ` 「${text}」` : ''}${role ? ` (${role})` : ''}`);
     if (s.componentPath) L.push(`    Component: ${s.componentPath}`);
     if (s.framePath?.length) L.push(`    Frame: ${s.framePath.map((f) => compactSelector(f)).join(' > ')}`);
@@ -241,7 +242,7 @@ export function serializeAnnotationSelection(sel: AnnotationSelection): string {
 /** 超长快照截到最后一个不超上限的完整行（文件/终端选区共用）。 */
 function truncateSelection(text: string, totalLines: number, readHint: string): { code: string; note: string } {
   if (text.length <= MAX_SELECTION_CHARS) return { code: text, note: '' };
-  const cut = text.slice(0, MAX_SELECTION_CHARS);
+  const cut = cutText(text, MAX_SELECTION_CHARS);
   const lastNl = cut.lastIndexOf('\n');
   const code = cut.slice(0, lastNl > 0 ? lastNl : MAX_SELECTION_CHARS);
   const shown = code.split('\n').length;

@@ -148,6 +148,14 @@ describe('compactSelector', () => {
     expect(out.length).toBeLessThanOrEqual(80);
     expect(out.endsWith('…')).toBe(true);
   });
+
+  it('兜底刀口落在代理对中间 → 回退一位再补省略号（绝不劈开 emoji）', () => {
+    // 😀 占 2 码元：默认档刀口（max-1=79）恰落在代理对前半 → 回退到 78 个 a。
+    const out = compactSelector('a'.repeat(78) + '😀' + 'b'.repeat(5));
+    expect(out).toBe('a'.repeat(78) + '…');
+    expect(out.length).toBeLessThanOrEqual(80);
+    expect(out.includes('\ud83d')).toBe(false);
+  });
 });
 
 describe('recordStepText', () => {
@@ -158,6 +166,13 @@ describe('recordStepText', () => {
     expect(long.length).toBe(48);
     expect(long.endsWith('…')).toBe(true);
     expect(recordStepText({})).toBe('');
+  });
+
+  it('限长刀口落在代理对中间 → 回退一位（不产出孤立代理项）', () => {
+    // 47 码元刀口恰落在 😀 前半 → cutText 回退到 46，加「…」共 47 码元。
+    const out = recordStepText({ elementText: 'a'.repeat(46) + '😀' + 'b'.repeat(10) });
+    expect(out).toBe('a'.repeat(46) + '…');
+    expect(out.includes('\ud83d')).toBe(false);
   });
 });
 

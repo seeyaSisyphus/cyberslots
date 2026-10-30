@@ -18,6 +18,7 @@ import {
   stripToolCallArgEcho,
   SUBAGENT_TRANSCRIPT_WINDOW,
   tailWindowStart,
+  truncateMiddle,
 } from './subagentTranscript';
 
 /**
@@ -426,5 +427,27 @@ describe('tailWindowStart 尾部窗口起点', () => {
     expect(tailWindowStart(2000, anchor)).toBe(160);
     // 对照：未点过（anchor=null）时窗口跟住尾部 —— 这是刻意语义，不是右移缺陷。
     expect(tailWindowStart(460, null)).toBe(340);
+  });
+});
+
+/**
+ * `truncateMiddle`（头 + … + 尾截断）代理对安全单测：头/尾两个刀口都不得劈开
+ * UTF-16 代理对 —— 劈出的孤立代理项 JS 侧能忍，但会整行毒死 codex
+ * （serde_json 拒收孤立代理转义）、落 UTF-8 即 U+FFFD 实损。
+ */
+describe('truncateMiddle 头尾刀口代理对安全', () => {
+  // max=10 → head=6、tail=4；😀 占 2 码元。
+  it('头刀口落在代理对中间 → 回退一位；尾段整对保留', () => {
+    const out = truncateMiddle('abcde😀fghij', 10);
+    expect(out).toBe('abcde…ghij');
+    expect(out.includes('\ud83d')).toBe(false);
+    expect(out.includes('\ude00')).toBe(false);
+  });
+
+  it('尾刀口起点落在代理对后半 → 让过孤立低代理项，尾段少一位', () => {
+    // 长度 12、tail=4 → 起点 8 恰是 😀 的低代理项 → 让位后尾段只剩 3 码元。
+    const out = truncateMiddle('abcdefg😀hij', 10);
+    expect(out).toBe('abcdef…hij');
+    expect(out.startsWith('\ude00')).toBe(false);
   });
 });

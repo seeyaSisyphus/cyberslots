@@ -16,6 +16,8 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 
+import { cutText } from '@shared/text';
+
 /** 单个工件内联上限（字符）：防巨型文件把下游提示词撑爆。 */
 const MAX_ARTIFACT_CHARS = 32_000;
 
@@ -66,9 +68,10 @@ export function inlineOmpLocalArtifacts(
       if (!existsSync(file)) continue;
       try {
         const content = readFileSync(file, 'utf8');
+        const cut = cutText(content, MAX_ARTIFACT_CHARS);
         const body =
-          content.length > MAX_ARTIFACT_CHARS
-            ? `${content.slice(0, MAX_ARTIFACT_CHARS)}\n…（工件过长，已截断至 ${MAX_ARTIFACT_CHARS} 字符）`
+          cut.length < content.length
+            ? `${cut}\n…（工件过长，已截断至 ${cut.length} 字符）`
             : content;
         out += `\n\n【引擎工件全文 · local://${name}】\n${body}`;
         resolved.push(name);

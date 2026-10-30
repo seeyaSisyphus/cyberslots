@@ -1,4 +1,4 @@
-本章 322 个功能模块（编号至 4.340）已按模块拆分为独立文件：
+本章 323 个功能模块（编号至 4.341）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -324,3 +324,4 @@
 | 4.338 移动端首页与对话页交互与视觉精致度收口（大组两步加速全展 · 活跃会话绝对豁免 · 独立悬浮行条 · 文件编辑卡轻量降噪 · 桌面级同心圆钮与发送状态同构） | [04-338-mobile-home-and-session-ux-refine.md](04-338-mobile-home-and-session-ux-refine.md) |
 | 4.339 双端「后台运行中」统一归入进行中（看板分桶 · 侧栏筛选 · 萌宠态势 · 手机端排序与星轨环 · `isBackgroundRunning` 单一判据） | [04-339-dual-end-background-running-lane-and-orbit-parity.md](04-339-dual-end-background-running-lane-and-orbit-parity.md) |
 | 4.340 移动端赛马设置引擎搜索占位符与角色配置药丸文本渐变羽化（消除硬省略号 · 搜索引擎占位分流 · MobileSelect textOverflow="fade" · 契约 490） | [04-340-mobile-race-settings-search-placeholder-and-text-fade.md](04-340-mobile-race-settings-search-placeholder-and-text-fade.md) |
+| 4.341 UTF-16 代理对安全截断（`cutText` / `cutTail` / `cutEnd` 截断唯一真源 · 18 处裸 slice 刀口迁移 · C# 侧车 `Cap` 与 `MiniJson.WriteString` 同批加固 · 按同类实现`truncateText`） | [04-341-utf16-surrogate-safe-truncation.md](04-341-utf16-surrogate-safe-truncation.md) |

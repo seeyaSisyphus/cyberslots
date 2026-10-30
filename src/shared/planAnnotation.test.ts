@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { engineSupportsAskUserFreeText } from './engineCapabilities';
 import {
   BUSY_RETRY_DELAYS_MS,
+  clampedQuote,
   isPlanReviewSurface,
   planReviewCarriesNote,
   retryWhileBusy,
@@ -140,5 +141,19 @@ describe('双端消费点源码断言（保留的 4 处源码断言之一）', (
       const regressed = src.replaceAll('planReviewCarriesNote(', 'legacyCarriesNote(');
       expect(regressed, '可失败性自检失效').not.toContain('planReviewCarriesNote(');
     }
+  });
+});
+
+describe('clampedQuote 批注引文截断', () => {
+  it('刀口落在代理对中间 → 回退一位再补省略号（绝不劈开 emoji）', () => {
+    // 80 码元刀口恰落在 😀 前半 → 回退到 79 个 a，加「…」共 80 码元。
+    const out = clampedQuote('a'.repeat(79) + '😀' + 'b'.repeat(5));
+    expect(out).toBe('a'.repeat(79) + '…');
+    expect(out.length).toBe(80);
+    expect(out.includes('\ud83d')).toBe(false);
+  });
+
+  it('未超限原样返回', () => {
+    expect(clampedQuote('短引文', 80)).toBe('短引文');
   });
 });

@@ -27,6 +27,8 @@ import { join } from "node:path";
 
 import { app } from "electron";
 
+import { cutText } from "@shared/text";
+
 import { log } from "../log/logger";
 import { BUDGET } from "./policy";
 
@@ -126,7 +128,7 @@ export function createPayloadSpiller(
       if (text.length <= BUDGET.payloadSpillMinChars) return undefined;
       const file = write(sessionId, tool, text);
       if (!file) return undefined;
-      const head = text.slice(0, headMaxChars);
+      const head = cutText(text, headMaxChars);
       return (
         `${head}\n\n[已落盘] 完整内容共 ${text.length} 字符（本结果只含开头 ${head.length} 字符摘录），已写入文件：\n${file}\n` +
         `请用文件读取工具按行/偏移分页查看该文件；不要重复调用本工具取全量。`

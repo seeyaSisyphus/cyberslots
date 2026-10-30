@@ -25,6 +25,7 @@
 import type { SubagentTranscriptEntry } from './types';
 import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
 import { ompToolKind, ompToolTarget } from './ompTool';
+import { cutText, cutTail } from './text';
 
 /** 派发任务书在转录消息流里的固定 id（契约 189：双端子代理转录把 taskPrompt
  *  作为首条 user 角色消息注入时使用；渲染层按此把它摘出尾部窗口、恒定置顶）。
@@ -80,7 +81,7 @@ export function truncateMiddle(text: string, max: number): string {
   if (text.length <= max) return text;
   const head = Math.floor(max * 0.6);
   const tail = max - head;
-  return `${text.slice(0, head)}…${text.slice(text.length - tail)}`;
+  return `${cutText(text, head)}…${cutTail(text, tail)}`;
 }
 
 /**
@@ -456,7 +457,7 @@ function titleOf(entry: SubagentTranscriptEntry): string {
   const raw = (entry.text ?? entry.toolName ?? '').trim();
   if (!raw) return 'tool';
   const oneLine = raw.split(/\r?\n/, 1)[0]!.trim();
-  return oneLine.length > TITLE_MAX ? `${oneLine.slice(0, TITLE_MAX)}…` : oneLine;
+  return oneLine.length > TITLE_MAX ? `${cutText(oneLine, TITLE_MAX)}…` : oneLine;
 }
 
 /**

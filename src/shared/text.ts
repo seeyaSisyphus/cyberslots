@@ -17,9 +17,21 @@ export function escapeHtml(s: string): string {
  * 与 `truncateOneLine` 是**两种口径**，勿互相替代：本函数不压空白、不 trim，
  * 且显式告知被截断多少字（审批场景要让用户知道「这里是概要」）。
  */
+/**
+ * 截断终点回退：end-1 处是 UTF-16 高代理项时退一位，绝不把代理对劈成两半 ——
+ * 劈出的孤立代理项 JS 侧 JSON.parse 能忍，但会整行毒死 codex（Rust
+ * serde_json 拒收孤立代理转义）、落 UTF-8 时则变 U+FFFD 实损。全仓截断/
+ * 切片共用这一条回退规则（守门脚本 R1 禁止另写副本）。
+ */
+function cutEnd(text: string, end: number): number {
+  const unit = text.charCodeAt(end - 1);
+  return unit >= 0xd800 && unit <= 0xdbff ? end - 1 : end;
+}
+
 export function truncate(text: string, max: number): string {
   if (text.length <= max) return text;
-  return `${text.slice(0, max)}…[已截断 ${text.length - max} 字符]`;
+  const end = cutEnd(text, max);
+  return `${text.slice(0, end)}…[已截断 ${text.length - end} 字符]`;
 }
 
 /**
@@ -29,5 +41,28 @@ export function truncate(text: string, max: number): string {
  */
 export function truncateOneLine(text: string, max: number): string {
   const one = text.trim().replace(/\s+/g, ' ');
-  return one.length > max ? `${one.slice(0, max)}…` : one;
+  if (one.length <= max) return one;
+  return `${one.slice(0, cutEnd(one, max))}…`;
+}
+
+/**
+ * 无标记安全切片：按码元上限直切但绝不劈开代理对（回退规则与 truncate
+ * 同源）。供不适合追加「已截断」标记的中间切片点（快照单值截断、大载荷
+ * 头部摘录、回执里的 URL 短串）使用 —— 加不加省略号由调用点自定。
+ */
+export function cutText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return text.slice(0, cutEnd(text, max));
+}
+
+/**
+ * 尾侧安全切片：取末尾至多 max 个码元，起点落在代理对后半（低代理项）时
+ * 向后让一位，绝不以孤立低代理项开头（与 cutText 的回退规则同源对称）。
+ * 供「头 + … + 尾」式中尾段的截取使用。
+ */
+export function cutTail(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const start = text.length - max;
+  const unit = text.charCodeAt(start);
+  return text.slice(start + (unit >= 0xdc00 && unit <= 0xdfff ? 1 : 0));
 }

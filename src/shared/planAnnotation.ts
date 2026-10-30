@@ -6,6 +6,8 @@
  *  - 「根据批注重审方案」把清单组装成 prompt，按引擎走 claude deny-message / 其余引擎应答后补发。
  */
 
+import { cutText } from './text';
+
 export interface PlanAnnotation {
   id: string;
   /** 锚定的选中文字；自由附言（底部输入框直填）为空串。 */
@@ -134,7 +136,7 @@ export function findTextRange(
 }
 
 export function clampedQuote(s: string, max = 80): string {
-  return s.length > max ? s.slice(0, max) + '…' : s;
+  return s.length > max ? cutText(s, max) + '…' : s;
 }
 
 /** 模块级缓存：批注按 sessionId+text 存储，组件卸载/重挂不丢失。 */
