@@ -28,7 +28,7 @@ type AdapterInternals = {
 
 type ApiCall = { method: string; path: string; body?: Json };
 
-function makeAdapter(opts?: { unattended?: boolean; planMode?: boolean }): {
+function makeAdapter(opts?: { unattended?: boolean; planMode?: boolean; permissionMode?: PermissionMode }): {
   adapter: KimiKapAdapter;
   as: AdapterInternals;
   events: EngineEvent[];
@@ -37,7 +37,13 @@ function makeAdapter(opts?: { unattended?: boolean; planMode?: boolean }): {
   const events: EngineEvent[] = [];
   const calls: ApiCall[] = [];
   const adapter = new KimiKapAdapter(
-    { host: {} as KapServerHost, cwd: '.', unattended: opts?.unattended, planMode: opts?.planMode },
+    {
+      host: {} as KapServerHost,
+      cwd: '.',
+      unattended: opts?.unattended,
+      planMode: opts?.planMode,
+      permissionMode: opts?.permissionMode,
+    },
     (e) => events.push(e),
   );
   const internals = adapter as unknown as AdapterInternals;
@@ -1680,6 +1686,97 @@ describe('KimiKapAdapter plan_review 计划全文（无人值守）', () => {
  * 反例（必须**不**收尾）：无任何活动证据的 turn.ended、以及已被其它回合（bgTurn）
  * 认领的边界 —— 误收尾会让活着的回合被判定结束（比漏收更糟）。
  */
+/**
+ * 权限档热切的**在途审批放行** —— kimi 适配器补齐跨引擎口径收口（2026-10-30）。
+ *
+ * 背景：dsh（DshAdapter.ts:925）/ opencode（OpencodeAdapter.ts:1303）在
+ * `setMode` 切到 auto/yolo 时都会把**在途挂起审批一次性放行**（纯权限轴行为）；
+ * kimi 独缺 → 用户切到 yolo 后，已挂起的审批卡仍一直等应答，「不再问」的意图
+ * 落不了地（04-26 升级清单第 1 条记载的「既有设置联动」在 kimi 侧此前无实现）。
+ *
+ * 本组断言覆盖：
+ *   ① 切到 yolo / auto → 在途审批一次性放行（回 KAP approvals）+ 出本地
+ *      resolved（已出卡的收掉）；
+ *   ② plan_review 走推荐项 selected_label 回填（选项不丢）；
+ *   ③ **反例**：auto/yolo 档下**新到达**的审批仍如实出卡 —— 宿主不得在
+ *      到达即放行（kimi 引擎的 `dangerous-command-ask` 策略排在
+ *      `yolo-mode-approve` 之前，yolo 对危险命令仍逐条 ask；静默放行等于
+ *      绕过引擎的危险命令守卫，详见 04-26 升级清单第 1 条的底线）。
+ */
+describe('KimiKapAdapter 权限档热切放行在途审批', () => {
+  const shellItem = {
+    approval_id: 'ap-shell',
+    tool_name: 'Shell',
+    action: 'execute',
+    tool_input_display: { kind: 'command', command: 'rm -rf _use' },
+  };
+
+  it('切到 yolo：在途挂起审批一次性放行 + 出本地 resolved（已出卡收掉）', async () => {
+    const { adapter, as, events, calls } = makeAdapter({ permissionMode: 'default' });
+    as.surfaceApproval(shellItem);
+    expect(events.some((e) => e.type === 'permission.request')).toBe(true);
+    events.length = 0;
+    await adapter.setMode('yolo');
+    expect(
+      calls.some((c) => c.path === '/sessions/sess-1/approvals/ap-shell' && c.body?.decision === 'approved'),
+    ).toBe(true);
+    const resolved = events.filter(
+      (e): e is Extract<EngineEvent, { type: 'permission.resolved' }> => e.type === 'permission.resolved',
+    );
+    expect(resolved.map((e) => e.requestId)).toContain('ap-shell');
+    await adapter.dispose();
+  });
+
+  it('切到 auto：同 yolo 一样放行在途审批（纯权限轴行为）', async () => {
+    const { adapter, as, events, calls } = makeAdapter({ permissionMode: 'default' });
+    as.surfaceApproval(shellItem);
+    events.length = 0;
+    await adapter.setMode('auto');
+    expect(
+      calls.some((c) => c.path === '/sessions/sess-1/approvals/ap-shell' && c.body?.decision === 'approved'),
+    ).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('plan_review 在切档放行时回填推荐项 selected_label（选项不丢）', async () => {
+    const { adapter, as, events, calls } = makeAdapter({ permissionMode: 'default' });
+    as.surfaceApproval({
+      approval_id: 'ap-plan',
+      tool_name: 'ExitPlanMode',
+      action: 'plan_review',
+      tool_input_display: {
+        kind: 'plan_review',
+        plan: '# 方案正文',
+        options: [
+          { label: '方案 A', description: '' },
+          { label: '方案 B (Recommended)', description: '' },
+        ],
+      },
+    });
+    events.length = 0;
+    await adapter.setMode('yolo');
+    const approve = calls.find((c) => c.path === '/sessions/sess-1/approvals/ap-plan');
+    expect(approve?.body?.decision).toBe('approved');
+    expect(approve?.body?.selected_label).toBe('方案 B (Recommended)');
+    await adapter.dispose();
+  });
+
+  it('反例：auto/yolo 档下**新到达**的审批仍如实出卡（宿主不得到达即放行）', async () => {
+    for (const mode of ['auto', 'yolo'] as const) {
+      const { adapter, as, events, calls } = makeAdapter({ permissionMode: mode });
+      as.surfaceApproval(shellItem);
+      const reqs = events.filter(
+        (e): e is Extract<EngineEvent, { type: 'permission.request' }> => e.type === 'permission.request',
+      );
+      expect(reqs).toHaveLength(1);
+      expect(reqs[0]!.requestId).toBe('ap-shell');
+      // 不得静默自动批准（否则绕过引擎侧危险命令守卫）。
+      expect(calls.some((c) => c.path.includes('/approvals/'))).toBe(false);
+      await adapter.dispose();
+    }
+  });
+});
+
 describe('KimiKapAdapter skill 回合失配收尾（turn.started 整帧丢失）', () => {
   /** 造一个「已提交、等待解挂」的 skill 回合槽（模拟 runSkill 占槽后的状态）。
    *  地板与真实占槽同口径：快照**占槽那一刻**的 lastMainEngineTurnId（见

@@ -71,9 +71,9 @@
       "bytes": 111862
     },
     "src/main/engine/kimi/KimiKapAdapter.ts": {
-      "branches": 784,
-      "statements": 1533,
-      "bytes": 172891
+      "branches": 781,
+      "statements": 1535,
+      "bytes": 173253
     },
     "src/main/engine/omp/OmpAdapter.ts": {
       "branches": 1209,
@@ -3133,6 +3133,38 @@
         "bytes": 222735
       },
       "reason": "2026-10-31 打包前置闸口解锁。KimiKapAdapter +7 分支/+2 语句/+702B：kimi auto/yolo 本地自动放行（审批到达即放行 + 切档放行在途审批，对齐 dsh/opencode 跨引擎口径），用户 yolo 档不再被反复要授权 —— 本对话改动。SessionPage/remoteStore/rpcHandler/types.ts 涨幅系其他对话未提交改动之存量补登记（非本对话），拆分下沉留待专门重构。"
+    },
+    {
+      "date": "2026-10-30",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 784,
+        "statements": 1533,
+        "bytes": 172891
+      },
+      "to": {
+        "branches": 781,
+        "statements": 1535,
+        "bytes": 173266
+      },
+      "reason": "2026-10-31 打包前置闸口解锁。KimiKapAdapter +2 语句/+375B：kimi 权限档热切放行在途审批（对齐 dsh/opencode 跨引擎口径）+ arrival 不得静默放行的注释澄清；另 kapApprovalDisplay 新增 recommendedPlanOptionId helper（plan_review 选项回填）。"
+    },
+    {
+      "date": "2026-10-30",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 781,
+        "statements": 1535,
+        "bytes": 173266
+      },
+      "to": {
+        "branches": 781,
+        "statements": 1535,
+        "bytes": 173253
+      },
+      "reason": "实测下降：bytes 173266→173253"
     }
   ],
   "policyHistory": []

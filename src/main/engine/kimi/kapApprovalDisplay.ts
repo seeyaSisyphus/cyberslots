@@ -35,6 +35,23 @@ export function recommendedPlanLabel(labels?: ReadonlyMap<string, string>): stri
   return values.find((label) => /\(Recommended\)\s*$/i.test(label)) ?? values[0];
 }
 
+/**
+ * 推荐项的**本地 optionId**（`plan:N`）—— `labels` 是 optionId → 引擎 label 的
+ * 映射（planReviewChoices 构造，与选项同源），反查即得可回传给服务端的那一项。
+ *
+ * 档位热切放行在途审批时必须用它取**选项 id** 而非直接取 label：本地 optionId
+ * 才是引擎认的选项标识（`plan:0` / `plan:1`），引擎据它回填 selected_label。
+ * 返回 undefined = 无推荐项（调用方回落 'approve'）。
+ */
+export function recommendedPlanOptionId(labels?: ReadonlyMap<string, string>): string | undefined {
+  const label = recommendedPlanLabel(labels);
+  if (label === undefined) return undefined;
+  for (const [optionId, name] of labels ?? []) {
+    if (name === label) return optionId;
+  }
+  return undefined;
+}
+
 export function displayBody(raw: unknown): string | undefined {
   if (raw == null || typeof raw !== 'object') return undefined;
   const display = raw as Json;

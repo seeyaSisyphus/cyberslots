@@ -32,7 +32,6 @@ import type {
   PermissionOptionView,
   PlanEntry,
   ToolCallContent,
-  UsageInfo,
   KimiCatalogModel,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
@@ -49,7 +48,7 @@ import { formatCompactionTitle } from '../compactionFormat';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import type { KapServerHost, KapServerInfo } from './KapServerHost';
-import { displayBody, planReviewChoices, recommendedPlanLabel } from './kapApprovalDisplay';
+import { displayBody, planReviewChoices, recommendedPlanLabel, recommendedPlanOptionId } from './kapApprovalDisplay';
 import { TOWER_WORKER_PROFILE, TowerBackground } from './towerBackground';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 
@@ -870,6 +869,15 @@ export class KimiKapAdapter implements EngineAdapter {
     });
     this.mode = mode;
     this.emit({ type: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    // 切到自动档：把在途挂起审批一次性放行（引擎侧 permission_mode 生效前的
+    // 兜底，与 dsh / opencode 同款）—— 否则已出卡的审批会一直等用户，
+    // yolo 形同虚设。answerPermission 统一出口：回 KAP approvals + 本地
+    // resolved（收卡）；plan_review 走推荐项 label 回填 selected_label。
+    if (mode === 'auto' || mode === 'yolo') {
+      for (const id of [...this.pendingApprovals]) {
+        this.answerPermission(id, recommendedPlanOptionId(this.planOptionLabels.get(id)) ?? 'approve');
+      }
+    }
   }
 
   async setPlanMode(active: boolean): Promise<void> {
@@ -1370,6 +1378,14 @@ export class KimiKapAdapter implements EngineAdapter {
     if (displayKind === 'plan_review') this.planOptionLabels.set(requestId, planChoices?.labels ?? new Map());
     // 无人值守（赛马角色会话）：自动批准，防角色会话死锁（对齐 claude
     // unattended）；引擎侧 permission_mode 尚未生效期间的最后一道保险。
+    //
+    // **注意（2026-10-30 收口）**：本分支只认「无人值守」，**auto/yolo 两档
+    // 不得在此自动批准** —— kimi 引擎的 `dangerous-command-ask` 策略排在
+    // `yolo-mode-approve` **之前**（yolo 对危险命令仍逐条 ask；auto 整条跳过
+    // 守卫但禁 AskUserQuestion），故引擎在 yolo 档仍会就 `rm -rf` 等挂起审批，
+    // 而那正是用户的「最后一道保险」（见 04-26 升级清单第 1 条的底线）。
+    // 宿主在此静默放行 = 绕过引擎的危险命令守卫，绝不允许。
+    // auto/yolo 的放行只发生在**档位热切那一刻**（见 setMode 的在途审批放行）。
     if (this.opts.unattended) {
       // plan_review 的计划全文必须先投 plan.document 再自动批准：批准后审批卡
       // 即撤，计划全文（displayBody 的 d.plan）**只存在于这张卡上** —— 交互

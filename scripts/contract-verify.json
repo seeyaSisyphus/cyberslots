@@ -138,6 +138,15 @@
         "src/renderer/src/components/Composer.tsx",
         "mobile/src/pages/SessionPage.tsx"
       ]
+    },
+    "494": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/kimi/KimiKapAdapter.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/**"
+      ]
     }
   }
 }
