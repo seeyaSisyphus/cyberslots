@@ -131,16 +131,19 @@ const COMMON_SIDE_EFFECTS = {
     ['sessions', 'refreshBuiltinAgentOverrides'],
     ['sessions', 'requestSubagentApply'],
   ],
-  leaves: ['setMainLang'],
+  leaves: ['setMainLang', 'setUserPricing', 'setPricingExcluded', 'resolveHiddenModelsDeltaPatch'],
 };
 
-/** 已迁移的级联：对应体内直接调用即绕过应用服务。 */
+/** 已迁移的级联：对应体内直接调用即绕过应用服务（含 notificationCenter 链）。 */
 const CASCADE_SIDE_EFFECTS = {
   suffixes: [
     ['sessions', 'setArchived'],
     ['sessions', 'delete'],
     ['cron', 'setSessionArchived'],
     ['cron', 'deleteBySession'],
+    ['notifications', 'markReadForSession'],
+    ['notificationCenter', 'markReadForSession'],
+    ['race', 'onSessionDeleted'],
   ],
   leaves: [] as string[],
 };
@@ -247,6 +250,13 @@ function checkRpcDelegations(sf: ts.SourceFile): string[] {
       argTexts: ['meta.id'],
       forbidden: CASCADE_SIDE_EFFECTS,
     }),
+    ...checkDelegation(sf, {
+      label: 'RPC sidechatClose',
+      handler: methods.get('sidechatClose'),
+      expectedChain: 'this.applications().sessionLifecycle.delete',
+      argTexts: ['meta.id'],
+      forbidden: CASCADE_SIDE_EFFECTS,
+    }),
   ];
 }
 
@@ -299,6 +309,44 @@ function checkCompositionRoot(sf: ts.SourceFile): string[] {
   return violations;
 }
 
+/** remoteService.ts：`new RpcHandler({...})` 必须原样转发 `application: deps.application`。 */
+function checkRemoteServiceForwarding(sf: ts.SourceFile): string[] {
+  const violations: string[] = [];
+  const ctorCalls: ts.NewExpression[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'RpcHandler') {
+      ctorCalls.push(node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+
+  if (ctorCalls.length !== 1) {
+    violations.push(`remoteService: 期望恰好一次 new RpcHandler(...) 构造，实际 ${ctorCalls.length} 次`);
+    return violations;
+  }
+  const depsArg = ctorCalls[0]?.arguments?.[0];
+  if (!depsArg || !ts.isObjectLiteralExpression(depsArg)) {
+    violations.push('remoteService: new RpcHandler(...) 首参不是对象字面量，无法核对 application 转发');
+    return violations;
+  }
+  const forwarded = depsArg.properties.filter(
+    (prop): prop is ts.PropertyAssignment =>
+      ts.isPropertyAssignment(prop) && ts.isIdentifier(prop.name) && prop.name.text === 'application',
+  );
+  if (forwarded.length !== 1) {
+    violations.push(
+      `remoteService: new RpcHandler(...) 应恰好一次转发 application: deps.application，实际 ${forwarded.length} 次`,
+    );
+    return violations;
+  }
+  const initializer = forwarded[0]?.initializer;
+  if (!initializer || chainOf(initializer) !== 'deps.application') {
+    violations.push('remoteService: application 转发必须原样是 deps.application（不得换源或包一层）');
+  }
+  return violations;
+}
+
 // ------------------------------------------------------------------ 真实源码
 
 describe('跨端应用服务委托契约（真实源码 AST）', () => {
@@ -306,12 +354,16 @@ describe('跨端应用服务委托契约（真实源码 AST）', () => {
     expect(checkIpcDelegations(parseFile('src/main/ipc.ts'))).toEqual([]);
   });
 
-  it('RPC updateSettings / sessionSetArchived / sessionDelete 全部委托应用服务，守卫内的只读判定不受影响', () => {
+  it('RPC updateSettings / sessionSetArchived / sessionDelete / sidechatClose 全部委托应用服务，守卫内的只读判定不受影响', () => {
     expect(checkRpcDelegations(parseFile('src/main/remote/rpcHandler.ts'))).toEqual([]);
   });
 
   it('生产组合根只创建一个 application，并把同一实例注入 initRemoteSafely 与 registerIpc', () => {
     expect(checkCompositionRoot(parseFile('src/main/index.ts'))).toEqual([]);
+  });
+
+  it('RemoteService 把注入的 application 原样转发给 RpcHandler（application: deps.application）', () => {
+    expect(checkRemoteServiceForwarding(parseFile('src/main/remote/remoteService.ts'))).toEqual([]);
   });
 });
 
@@ -347,6 +399,11 @@ class RpcHandler {
     await this.applications().sessionLifecycle.delete(meta.id);
     return {};
   }
+  private async sidechatClose(params) {
+    const meta = { id: 's1' };
+    await this.applications().sessionLifecycle.delete(meta.id);
+    return {};
+  }
 }
 `;
 
@@ -356,11 +413,20 @@ const remote = initRemoteSafely({ settings, application });
 registerIpc(sessions, application);
 `;
 
+const LEGAL_REMOTE_SERVICE = `
+class RemoteService {
+  constructor(deps) {
+    this.rpc = new RpcHandler({ settings: deps.settings, sessions: deps.sessions, application: deps.application });
+  }
+}
+`;
+
 describe('结构契约判据自检（反例必须红）', () => {
   it('合法合成源码零违规（判据不误报）', () => {
     expect(checkIpcDelegations(parseText(LEGAL_IPC))).toEqual([]);
     expect(checkRpcDelegations(parseText(LEGAL_RPC))).toEqual([]);
     expect(checkCompositionRoot(parseText(LEGAL_ROOT))).toEqual([]);
+    expect(checkRemoteServiceForwarding(parseText(LEGAL_REMOTE_SERVICE))).toEqual([]);
   });
 
   it('真实源码副本被改回旧写法时必须红（不是只测合成夹具）', () => {
@@ -434,6 +500,63 @@ describe('结构契约判据自检（反例必须红）', () => {
     expect(violations.some((v) => v.includes('updateSettings') && v.includes('setMainLang'))).toBe(true);
     expect(violations.some((v) => v.includes('sessionSetArchived') && v.includes('sessions.setArchived'))).toBe(true);
     expect(violations.some((v) => v.includes('sessionDelete') && v.includes('cron.deleteBySession'))).toBe(true);
+  });
+
+  it('反例：sidechatClose 直接删除 / 新增禁用副作用 / notificationCenter+race 级联 → 红', () => {
+    const sidechatMethod = "private async sidechatClose(params) {\n    const meta = { id: 's1' };\n    await this.applications().sessionLifecycle.delete(meta.id);\n    return {};\n  }";
+    const badSidechat = LEGAL_RPC.replace(
+      sidechatMethod,
+      "private async sidechatClose(params) {\n    const meta = { id: 's1' };\n    this.deps.sessions.delete(meta.id);\n    return {};\n  }",
+    );
+    expect(badSidechat).not.toBe(LEGAL_RPC);
+    expect(
+      checkRpcDelegations(parseText(badSidechat)).some(
+        (v) => v.includes('sidechatClose') && v.includes('sessions.delete'),
+      ),
+    ).toBe(true);
+
+    const missingSidechat = LEGAL_RPC.replace(sidechatMethod, 'private async sidechatClose(params) { return {}; }');
+    expect(
+      checkRpcDelegations(parseText(missingSidechat)).some(
+        (v) => v.includes('sidechatClose') && v.includes('实际 0 次'),
+      ),
+    ).toBe(true);
+
+    const badSettings = LEGAL_RPC.replace(
+      'const { next } = this.applications().settings.update(sanitized);',
+      'this.applications().settings.update(sanitized);\n    setUserPricing([]);\n    setPricingExcluded([]);\n    resolveHiddenModelsDeltaPatch({}, {});\n    const next = {};',
+    );
+    const settingsViolations = checkRpcDelegations(parseText(badSettings));
+    expect(settingsViolations.some((v) => v.includes('setUserPricing'))).toBe(true);
+    expect(settingsViolations.some((v) => v.includes('setPricingExcluded'))).toBe(true);
+    expect(settingsViolations.some((v) => v.includes('resolveHiddenModelsDeltaPatch'))).toBe(true);
+
+    const badCascade = LEGAL_RPC.replace(
+      'await this.applications().sessionLifecycle.delete(meta.id);',
+      'notificationCenter().markReadForSession(meta.id);\n    this.deps.race?.onSessionDeleted(meta.id);\n    await this.applications().sessionLifecycle.delete(meta.id);',
+    );
+    const cascadeViolations = checkRpcDelegations(parseText(badCascade));
+    expect(cascadeViolations.some((v) => v.includes('notificationCenter().markReadForSession'))).toBe(true);
+    expect(cascadeViolations.some((v) => v.includes('race.onSessionDeleted'))).toBe(true);
+  });
+
+  it('反例：RemoteService 未转发 / 换源转发 application → 红', () => {
+    const missing = checkRemoteServiceForwarding(
+      parseText('class RemoteService { constructor(deps) { this.rpc = new RpcHandler({ settings: deps.settings }); } }'),
+    );
+    expect(missing.some((v) => v.includes('application: deps.application'))).toBe(true);
+
+    const wrongSource = checkRemoteServiceForwarding(
+      parseText('class RemoteService { constructor(deps) { this.rpc = new RpcHandler({ application: other.application }); } }'),
+    );
+    expect(wrongSource.some((v) => v.includes('原样是 deps.application'))).toBe(true);
+
+    const spreadForm = checkRemoteServiceForwarding(
+      parseText(
+        'class RemoteService { constructor(deps) { this.rpc = new RpcHandler({ ...(deps.application ? { application: deps.application } : {}) }); } }',
+      ),
+    );
+    expect(spreadForm.some((v) => v.includes('恰好一次转发'))).toBe(true);
   });
 
   it('反例：组合根双实例 / 未注入 / 只 import 不调用 → 红', () => {

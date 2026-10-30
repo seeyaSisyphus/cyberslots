@@ -207,10 +207,21 @@ export function registerIpc(
    *  的同一工厂（仅供测试/容错构造），**不得**在这里另写一份业务逻辑。 */
   application?: ApplicationServices,
 ): void {
-  // 唯一装配点：缺省构造也回调同一工厂（见上）。
-  const apps =
-    application ??
-    createApplicationServices({ settings, sessions, cron, race, notifications: notificationCenter() });
+  // 唯一装配点：缺省时**懒建**。注册期不调用工厂 —— 生产入口恒显式注入，
+  // 测试/容错构造则等真正读取某个服务时才落一次，避免注册阶段提前求值副作用。
+  let fallbackApplications: ApplicationServices | undefined;
+  const fallback = (): ApplicationServices =>
+    (fallbackApplications ??= createApplicationServices({
+      settings, sessions, cron, race, notifications: notificationCenter(),
+    }));
+  const apps: ApplicationServices = application ?? {
+    get settings() {
+      return fallback().settings;
+    },
+    get sessionLifecycle() {
+      return fallback().sessionLifecycle;
+    },
+  };
   // 内置浏览器（web:* 域，自带 ipcMain.handle 注册；cwdOf 解析会话工程根）。
   if (webBrowser) registerWebBrowserIpc(webBrowser, (id) => sessions.cwdOf(id) ?? '');
   // 外部窗口批注（来源 2 无 CDP 降级形态）：desktopCapturer 枚举 + 整窗截图，无服务依赖。

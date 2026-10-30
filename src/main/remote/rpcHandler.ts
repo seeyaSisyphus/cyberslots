@@ -2182,14 +2182,14 @@ export class RpcHandler {
   /** settings.update — 手机端修改公开设置。只接受 PublicSettings 白名单字段，
    *  内部与当前值合并后写回，避免冲掉 vision/browserUse 等未投影的内部字段。 */
   private updateSettings(params: Record<string, unknown>): PublicSettings {
-    const before = this.deps.settings.get();
-    const sanitized = sanitizeRemotePublicPatch(params, before);
+    const current = this.deps.settings.get();
+    const sanitized = sanitizeRemotePublicPatch(params, current);
     if (!sanitized) throw new RemoteError(-32602, 'invalid_params');
     // 公共写入链（权威 before / 增量命令字段落成最终数组 / 落库 / 语言·子代理·
     // 内置代理·kimi·费率副作用）收口在应用服务层，与桌面 `IPC.settingsSet` 共用
     // 同一实现；这里只保留 RPC 专属的派生投影副作用（目录缓存作废 + runtime 重推）
-    // 与跨端广播。
-    const { next } = this.applications().settings.update(sanitized);
+    // 与跨端广播。before 必须取服务返回的权威前值，不得用本地快照替代。
+    const { before, next } = this.applications().settings.update(sanitized);
     this.applyHiddenModelsSideEffects(before, next);
     this.broadcastSettings(next);
     return toPublicSettings(next);
@@ -2197,7 +2197,8 @@ export class RpcHandler {
 
   /** 模型展示黑名单变更后的副作用（**两条写入路径共用**：手机 RPC `settings.update`
    *  与桌面 `IPC.settingsSet`）。少接一条就会出现「一端改了、另一端静默不生效」——
-   *  与 `builtinAgentSwitches` 当年踩的是同一个坑（见 ipc.ts:379 的注释）。
+   *  与 `builtinAgentSwitches` 当年踩的是同一个坑（见 `src/main/app/updateSettings.ts`
+   *  的类注释：双端共用同一份写入链，任一端漏接即静默失效）。
    *
    *  两件必须做的事（少任一件用户都会看到「点了没反应」）：
    *   ① 作废聚合目录缓存：`models`（选择面）与 `visibility.rows`（管理面）都由黑名单
@@ -3946,13 +3947,15 @@ export class RpcHandler {
   }
 
   /** sidechat.close — 删除分支会话（阅后即焚，同桌面关 tab 语义）。
-   *  只放行 sidechat 会话：普通会话的删除能力不开放给手机。 */
+   *  只放行 sidechat 会话：普通会话的删除能力不开放给手机。
+   *  级联与桌面/手机普通删除共用同一应用服务（通知→定时任务→赛马标记→会话本体），
+   *  避免阅后即焚分支漏清绑定任务/后台挂起标记。 */
   private async sidechatClose(params: Record<string, unknown>): Promise<Record<string, never>> {
     const sessions = this.deps.sessions;
     const sessionId = str(params.sessionId, 'sessionId', 128);
     const meta = sessions.list().find((s) => s.id === sessionId);
     if (!meta || !meta.sidechat) throw new RemoteError(4004, 'session not found');
-    await sessions.delete(meta.id);
+    await this.applications().sessionLifecycle.delete(meta.id);
     log.info(SCOPE, 'sidechat closed via remote', { sessionId: meta.id });
     return {};
   }

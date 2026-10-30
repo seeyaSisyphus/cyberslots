@@ -19,8 +19,9 @@
  *   D8 browser-webbrowser-boundary  src/main/browser（Agent 工具链）与 src/main/webbrowser（用户面板）
  *                        之间禁止运行时依赖：value 与 dynamic 都拦，type 放行（编译期擦除、不成环）
  *   D9 app-no-transport  src/main/app（传输无关应用服务层）禁止 import src/main/remote/**、src/main/ipc.ts、
- *                        src/main/composition/**、src/main/index.ts 与包 electron；value / type / dynamic 全拦
- *                        （应用层被桌面 IPC 与手机 RPC 共用，反向认识传输层即失去跨端复用）
+ *                        src/main/composition/**、src/main/index.ts、src/preload/**、src/renderer/**、
+ *                        mobile/src/** 与包 electron；value / type / dynamic 全拦
+ *                        （应用层被桌面 IPC 与手机 RPC 共用，反向认识传输层/客户端即失去跨端复用）
  *
  * 口径：
  *   - 边分三类：value（静态 import / export … from / require）、type（`import type` / 全部说明符
@@ -185,8 +186,16 @@ const isWebBrowser = (p) => under(p, 'src/main/webbrowser');
 const FEATURES = ['src/main/race', 'src/main/cron'];
 const FEATURE_ALLOWED_IMPORTERS = ['src/main/index.ts', 'src/main/ipc.ts', 'src/main/remote'];
 const CORE_FORBIDDEN = ['src/main/race', 'src/main/cron', 'src/main/remote', 'src/main/ipc.ts', 'src/main/index.ts'];
-/** D9：应用服务层的反向禁入面（传输层 + 宿主装配/进程入口）。 */
-const APP_FORBIDDEN = ['src/main/remote', 'src/main/ipc.ts', 'src/main/composition', 'src/main/index.ts'];
+/** D9：应用服务层的反向禁入面（传输层 + 客户端 + 宿主装配/进程入口）。 */
+const APP_FORBIDDEN = [
+  'src/main/remote',
+  'src/main/ipc.ts',
+  'src/main/composition',
+  'src/main/index.ts',
+  'src/preload',
+  'src/renderer',
+  'mobile/src',
+];
 
 function adapterOf(p) {
   const m = /^src\/main\/engine\/([^/]+)\//.exec(p);
@@ -451,6 +460,14 @@ function selftest() {
     put('src/main/app/ipcUser.ts', "import { x } from '../ipc';\nexport const i = x;\n"); // 反例：app→ipc.ts
     put('src/main/app/indexUser.ts', "import { i } from '../index';\nexport const j = i;\n"); // 反例：app→index.ts
     put('src/main/app/electronUser.ts', "import { app } from 'electron';\nexport const e = app;\n"); // 反例：app→electron
+    // D9 新增禁入面：客户端与 preload 同属传输/宿主侧，应用层不得反向认识
+    put('src/preload/pre.ts', 'export const pre = 1;\n');
+    put('src/renderer/src/plain.ts', 'export const plain = 1;\n');
+    put('src/shared/pure.ts', 'export const pure = 1;\n');
+    put('src/main/app/preloadUser.ts', "import { pre } from '../../preload/pre';\nexport const p = pre;\n"); // 反例：app→preload
+    put('src/main/app/rendererUser.ts', "import { plain } from '../../renderer/src/plain';\nexport const r = plain;\n"); // 反例：app→renderer
+    put('src/main/app/mobileUser.ts', "import { m } from '../../../mobile/src/mm';\nexport const mm = m;\n"); // 反例：app→mobile
+    put('src/main/app/sharedUser.ts', "import { pure } from '../../shared/pure';\nexport const s = pure;\n"); // 正例：app→shared
     const { files, edges, skippedTests } = buildGraph(tmp);
     const v = violationsOf(edges);
     const has = (rule, from, to) => v.includes(`${rule}|${from}->${to}`);
@@ -482,10 +499,14 @@ function selftest() {
     expect(has('D9', 'src/main/app/ipcUser.ts', 'src/main/ipc.ts'), 'D9 应拦 app→ipc.ts');
     expect(has('D9', 'src/main/app/indexUser.ts', 'src/main/index.ts'), 'D9 应拦 app→index.ts');
     expect(has('D9', 'src/main/app/electronUser.ts', 'pkg:electron'), 'D9 应拦 app→electron');
+    expect(has('D9', 'src/main/app/preloadUser.ts', 'src/preload/pre.ts'), 'D9 应拦 app→preload');
+    expect(has('D9', 'src/main/app/rendererUser.ts', 'src/renderer/src/plain.ts'), 'D9 应拦 app→renderer');
+    expect(has('D9', 'src/main/app/mobileUser.ts', 'mobile/src/mm.ts'), 'D9 应拦 app→mobile');
     expect(!has('D9', 'src/main/remote/callsApp.ts', 'src/main/app/svc.ts'), 'D9 不应拦 remote→app（合法方向）');
     expect(!has('D9', 'src/main/app/engineType.ts', 'src/main/engine/m.ts'), 'D9 不应拦 app→engine 类型依赖');
+    expect(!has('D9', 'src/main/app/sharedUser.ts', 'src/shared/pure.ts'), 'D9 不应拦 app→shared');
     const d9 = v.filter((k) => k.startsWith('D9|'));
-    expect(d9.length === 7, `D9 应恰有 7 条反例，实际 ${JSON.stringify(d9)}`);
+    expect(d9.length === 10, `D9 应恰有 10 条反例，实际 ${JSON.stringify(d9)}`);
     expect(
       skippedTests.includes('src/main/engine/t.test.ts') && skippedTests.includes('src/main/webbrowser/t.test.ts'),
       `测试文件应计入跳过面（实际 ${JSON.stringify(skippedTests)}）`,

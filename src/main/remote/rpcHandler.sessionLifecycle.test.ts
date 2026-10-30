@@ -144,3 +144,24 @@ describe('session.setArchived — 远程守卫保持', () => {
     expect(lifecycle.archive.mock.calls).toEqual([['s1', false]]);
   });
 });
+
+describe('sidechat.close — 级联共用应用服务', () => {
+  it('成功路径走注入的 delete 服务（不再直接 sessions.delete，避免级联分叉）', async () => {
+    const { rpc, lifecycle, sessions } = harness({ sessions: [meta({ sidechat: true })] });
+    await expect(rpc.handle('sidechat.close', { sessionId: 's1' }, ctx)).resolves.toEqual({});
+
+    expect(lifecycle.delete.mock.calls).toEqual([['s1']]);
+    expect(sessions.delete).not.toHaveBeenCalled();
+  });
+
+  it('守卫保持：普通会话 → 4004，服务不被调用', async () => {
+    const { rpc, lifecycle } = harness();
+    await expect(rpc.handle('sidechat.close', { sessionId: 's1' }, ctx)).rejects.toMatchObject({ code: 4004 });
+    expect(lifecycle.delete).not.toHaveBeenCalled();
+  });
+
+  it('级联异常如实上抛，不冒报成功', async () => {
+    const { rpc } = harness({ sessions: [meta({ sidechat: true })], deleteError: new Error('sidechat delete failed') });
+    await expect(rpc.handle('sidechat.close', { sessionId: 's1' }, ctx)).rejects.toThrow('sidechat delete failed');
+  });
+});

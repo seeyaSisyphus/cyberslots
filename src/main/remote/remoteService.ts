@@ -244,7 +244,6 @@ export interface RemoteServiceDeps {
     /** 可选：技能管理器单例（skill.proposalSave/status 与桌面 IPC 共用同一入口；
      *  缺省时 RpcHandler 回落到 getSharedSkillService(settings) 的同一实例）。 */
     skillService?: SkillService;
-    /** 可选：应用服务层（桌面与手机共用；缺省走 composition 工厂）。 */
     application?: import('../composition/application').ApplicationServices;
 }
 
@@ -393,6 +392,10 @@ export class RemoteService {
     // 系统唤醒/解锁：半开 TCP 不会自动触发 close，按 keepalive 活性立即判死重连。
     powerMonitor.on('resume', this.onPowerWake);
     powerMonitor.on('unlock-screen', this.onPowerWake);
+  }
+
+  onSettingsApplied(before: AppSettings | undefined, next: AppSettings): void {
+    this.rpc.applyHiddenModelsSideEffects(before, next);
   }
 
   private handlePowerWake(): void {

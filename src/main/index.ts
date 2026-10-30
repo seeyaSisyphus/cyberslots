@@ -908,7 +908,7 @@ function startApp(): void {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.settingsChanged, next);
         // 派生投影的副作用与手机 RPC 同一条链（remote 未启用时自然 no-op；
         // `before` 缺省时被调方自身容忍，见 applyHiddenModelsSideEffects 注释）。
-        remote?.rpc.applyHiddenModelsSideEffects(before, next);
+        remote?.onSettingsApplied(before, next);
         remote?.push('settings.updated', toPublicSettings(next));
         // 硬件告警阈值：随设置广播回流到监控单例（热更新，下一拍生效）。
         applyDeviceThresholds(next);
