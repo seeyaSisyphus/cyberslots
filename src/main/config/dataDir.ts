@@ -24,6 +24,7 @@ import { dirSize } from '../fs/dirSize';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { writeFileAtomicSync, writeJsonAtomicSync } from '../util/atomicFile';
+import { isPathWithin } from '../util/pathFlavor';
 import { rebaseCronTasks, rebaseMessages, rebaseOutbox, rebaseRaces, rebaseSessionMetas } from './pathRebase';
 import { repairMigratedWorktrees } from '../worktree/WorktreeService';
 
@@ -65,11 +66,11 @@ export type DataDirSource = 'beside' | 'fallback' | 'default';
 /** 兜底指引是否被指向了临时目录。隔离跑打包版（冒烟/探针）曾把临时 userData
  *  经 syncFallbackPointer 写进全局兜底，此后「重建删掉 exe 旁指针 → 穿透读
  *  兜底」就会把正式启动带到临时目录（表现为数据全空、路径莫名改变）。
- *  兜底是跨 exe 位置的全局锚点，指向临时目录必非用户本意，故判为污染并忽略。 */
+ *  兜底是跨 exe 位置的全局锚点，指向临时目录必非用户本意，故判为污染并忽略。
+ *  判定走 `util/pathFlavor.isPathWithin`（child, root）：tmpdir 自身与其子目录
+ *  都算临时；Windows 形态大小写不敏感，POSIX 保留大小写。 */
 function isTempDir(p: string): boolean {
-  const t = normalize(tmpdir()).toLowerCase();
-  const n = normalize(p).toLowerCase();
-  return n === t || n.startsWith(t + '\\') || n.startsWith(t + '/');
+  return isPathWithin(p, tmpdir());
 }
 
 /** 显式隔离运行的目标目录（优先级最高，绕过全部指针）：

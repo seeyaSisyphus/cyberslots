@@ -13,7 +13,7 @@
 import { app } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { basename, extname, join, resolve, sep } from 'node:path';
+import { basename, extname, join, resolve } from 'node:path';
 
 import type { CronRun, CronRunItem, CronTask, EngineId, EngineSwitchHandover, NotificationKind } from '@shared/types';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
@@ -28,6 +28,7 @@ import { normalizeCronHandover } from './cronHandover';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
+import { isPathWithin, pathKeyOf } from '../util/pathFlavor';
 import { notifyWithSession } from '../notify';
 import { generateTitle } from '../titleGen';
 import type { DirectUsageRecorder } from '../usage/directUsage';
@@ -1483,13 +1484,12 @@ export class CronService {
    *
    *  **越界闸口（两道，缺一不可）**：taskId 来自客户端（`cron.save` 原样采用，
    *  见 rpcHandler），而这里是 `rmSync(recursive)`，畸形值即灾难。
-   *   ① `isUnder` 拦上逃（`../outside`）；
+   *   ① `isPathWithin` 拦上逃（`../outside`）；
    *   ② **根相等拒绝**拦「根坍缩」—— `path.join` 会把 `'.'` / `'./'` / `'x/..'`
-   *      这类 id 规范化成**托管根自身**，而 `isUnder` 的 `c === r` 分支恰好放行
-   *      （它的语义是「root 自身或其下」），于是 `rmSync` 会连根删掉**全部任务**
-   *      的附件。
-   *  （`isUnder` 内部 toLowerCase 只影响比较、不改变真实路径；root 与 dir 同源
-   *  构造自同一 `userData`，大小写天然一致，不会误拦正常删除。）
+   *      这类 id 规范化成**托管根自身**，而 `isPathWithin` 的「root 自身」分支
+   *      恰好放行，于是 `rmSync` 会连根删掉**全部任务**的附件。
+   *  （身份键走 `util/pathFlavor`：Windows 形态大小写不敏感、POSIX 保留大小写；
+   *  只影响比较、不改变真实路径。）
    *
    *  注：`attachDirFor` 已把非安全 id 归到 `_unsafe/<sanitize>` 子目录，故这里
    *  只需两道通用闸口（「具名子目录」+「在根内」），无需再分形态判。 */
@@ -1498,13 +1498,13 @@ export class CronService {
     const dir = this.attachDirFor(taskId);
     // ② 根坍缩：`path.join` 对安全 id 不坍缩，但**存量脏 id** 可能仍坍缩成根
     //    （历史落库值早于写入侧闸口），故保留这道：目录必须**不是托管根本身**。
-    //    判据用 resolve 等值而**不是** basename 比较 —— 后者会误拒合法 id
+    //    判据用 `pathKeyOf` 等值而**不是** basename 比较 —— 后者会误拒合法 id
     //    `cron-attachments`（其目录名恰好与根同名，导致该任务附件永久泄漏）。
-    if (resolve(dir).toLowerCase() === resolve(this.attachmentRoot).toLowerCase()) {
+    if (pathKeyOf(dir) === pathKeyOf(this.attachmentRoot)) {
       log.warn('cron', 'refusing to remove attachment dir that collapses to managed root', { taskId, dir });
       return;
     }
-    if (!this.isUnder(this.attachmentRoot, dir)) {
+    if (!isPathWithin(dir, this.attachmentRoot)) {
       log.warn('cron', 'refusing to remove attachment dir outside managed root', { taskId, dir });
       return;
     }
@@ -1522,7 +1522,7 @@ export class CronService {
   private rebaseAttachPath(p: string, oldId: string, newId: string): string {
     if (!oldId || !newId || oldId === newId) return p;
     const oldDir = this.attachDirFor(oldId);
-    if (!this.isUnder(oldDir, p)) return p;
+    if (!isPathWithin(p, oldDir)) return p;
     return join(this.attachDirFor(newId), p.slice(oldDir.length + 1));
   }
 
@@ -1565,29 +1565,19 @@ export class CronService {
     return join(this.attachmentRoot, taskId);
   }
 
-  /** p 是否落在 root 之内（root 自身或其下）。**必须带分隔符边界**：
-   *  裸 `startsWith` 会让 `…/abcdef/x` 误命中 `…/abc`（taskId 存在前缀关系时，
-   *  邻任务的托管附件会被判成自有 → 本任务删除时被连带清掉）。 */
-  private isUnder(root: string, p: string): boolean {
-    try {
-      const r = resolve(root).toLowerCase();
-      const c = resolve(p).toLowerCase();
-      return c === r || c.startsWith(r.endsWith(sep) ? r : `${r}${sep}`);
-    } catch {
-      return false;
-    }
-  }
-
-  /** 是否已在托管附件目录内（幂等重存时直接复用，不重复复制）。 */
+  /** 是否已在托管附件目录内（幂等重存时直接复用，不重复复制）。
+   *  包含判定走 `util/pathFlavor.isPathWithin`（child, root）——它带分隔符边界，
+   *  `…/abcdef/x` 不会误命中 `…/abc`，也不会把 POSIX 上大小写不同的任务目录
+   *  当成同一个。 */
   private isManagedAttachment(p: string): boolean {
-    return this.isUnder(this.attachmentRoot, p);
+    return isPathWithin(p, this.attachmentRoot);
   }
 
   /** 幂等重存（同任务 id）时的「自有托管路径」：直接沿用，不重新复制；
    *  其它任务托管目录下的路径只当普通数据源复制到本任务目录 —— 否则
    *  fork「复制迁移」的任务会指向原任务的附件目录，原任务删除后被连带清掉。 */
   private isOwnManagedAttachment(taskId: string, p: string): boolean {
-    return this.isManagedAttachment(p) && this.isUnder(this.attachDirFor(taskId), p);
+    return this.isManagedAttachment(p) && isPathWithin(p, this.attachDirFor(taskId));
   }
 
   /**

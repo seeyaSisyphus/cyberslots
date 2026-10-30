@@ -16,7 +16,8 @@
  * ## 安全
  * `sessionFile` 是引擎下发的绝对路径，不能自证。只允许读取父会话文件所在目录或其
  * artifacts 目录（父会话文件去掉 `.jsonl` 后缀）内的 regular `.jsonl` 文件；realpath
- * 后做平台感知的前缀校验（Windows 大小写不敏感）。锚不可得时直接 unavailable，不读文件。
+ * 后按路径形态做包含校验（Windows 大小写不敏感、POSIX 保留大小写；唯一实现
+ * `util/pathFlavor.isPathWithin`）。锚不可得时直接 unavailable，不读文件。
  */
 import { realpath } from 'node:fs/promises';
 import * as path from 'node:path';
@@ -24,6 +25,7 @@ import * as path from 'node:path';
 import { ompToolKind, ompToolTarget } from '@shared/ompTool';
 import type { SubagentTranscriptEntry, WorkflowAgentTranscript } from '@shared/types';
 
+import { isPathWithin } from '../../util/pathFlavor';
 import { readRange, statSafe } from '../ompShared/subagentUsage';
 
 /** 首次读取的尾部字节窗口。 */
@@ -172,18 +174,9 @@ export function parseOmpSubagentEntries(
   };
 }
 
-/** 平台感知的「candidate 是否位于 root 内」判定（纯函数，供单测）。 */
-export function isPathWithin(root: string, candidate: string): boolean {
-  const win = process.platform === 'win32';
-  const rootResolved = path.resolve(root);
-  const candidateResolved = path.resolve(candidate);
-  const rootCmp = win ? rootResolved.toLowerCase() : rootResolved;
-  const candidateCmp = win ? candidateResolved.toLowerCase() : candidateResolved;
-  const rel = path.relative(rootCmp, candidateCmp);
-  if (rel === '') return true;
-  if (path.isAbsolute(rel)) return false;
-  return rel !== '..' && !rel.startsWith(`..${path.sep}`);
-}
+/** 兼容导出：路径包含判定唯一实现见 `util/pathFlavor.isPathWithin`，
+ *  参数顺序统一为 `(child, root)`。 */
+export { isPathWithin };
 
 /**
  * 解析并校验转写路径。返回 realpath；任何一步失败返回 undefined（调用方降级为
@@ -200,7 +193,7 @@ export async function resolveOmpSubagentTranscriptPath(
   const roots = [path.dirname(parentSessionFile), parentSessionFile.replace(/\.jsonl$/i, '')];
   for (const root of roots) {
     const realRoot = await realpath(root).catch(() => undefined);
-    if (realRoot && isPathWithin(realRoot, realCandidate)) return realCandidate;
+    if (realRoot && isPathWithin(realCandidate, realRoot)) return realCandidate;
   }
   return undefined;
 }
