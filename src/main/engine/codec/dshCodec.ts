@@ -143,11 +143,11 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 
 import type { UnifiedMessage } from '@shared/types';
 
-import { isAbsolutePath } from '../../util/pathFlavor';
+import { isAbsolutePath, isSamePath } from '../../util/pathFlavor';
 import { dshHome, dshNativeHandoverAvailable, dshNativeHandoverRefusal, peekDshVersion, MIN_DSH_VERSION_FOR_NATIVE_HANDOVER } from '../dsh/resolveDsh';
 import { collectNativeImages, parseRasterImage, publishContentAddressedFile, type NativeImagePayload } from './imagePayload';
 import { DEFAULT_MAX_IMAGES } from './inlineImages';
@@ -732,16 +732,13 @@ export function dshImageRefToDataUrl(
   return { ok: true, dataUrl: `data:${info.mediaType};base64,${bytes.toString('base64')}` };
 }
 
-/** home 归一（Windows 大小写不敏感 + 相对路径先解析）—— 只用于**比较**，不用于拼接。 */
-function normalizeHome(path: string): string {
-  const abs = resolve(path);
-  return process.platform === 'win32' ? abs.toLowerCase() : abs;
-}
-
 /**
  * **home 一致性闸门**：会话目录 / 实体目录 / 幂等判断三处**必须**看同一个 home，
  * 且该 home 必须与引擎进程将要解析的那一个相同 —— 不一致就**拒绝走原生档**
  * （抛错 → 调用方回落文本种子 + compatAudit + log.warn，**不静默**）。
+ *
+ * 比较走 `util/pathFlavor.isSamePath`（Windows 形态大小写/分隔符不敏感，
+ * POSIX 保留大小写）—— 不把显示路径小写化，也不在 codec 内另写一份键。
  *
  * 为什么是硬闸门（而不是「尽力而为」）：实体写在 A、引擎按 B 解析时，引用指向一个
  * 引擎眼里**不存在**的实体。实测后果不是「图看不到」，而是该会话**此后每一回合都失败**
@@ -763,7 +760,7 @@ function normalizeHome(path: string): string {
  */
 export function assertDshHomeConsistent(ctx: DshCodecContext): string {
   const home = ctx.dshHome ?? dshHome();
-  if (normalizeHome(home) !== normalizeHome(dshHome())) {
+  if (!isSamePath(home, dshHome())) {
     throw new Error(
       `dsh home mismatch: this codec would write under ${home} but the engine resolves ${dshHome()} — refusing the native handover path (fall back to the text seed)`,
     );

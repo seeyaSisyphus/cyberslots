@@ -67,13 +67,14 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { basename, dirname, extname, isAbsolute, join, relative } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { app } from 'electron';
 
 import type { SessionChangeDiff, SessionChangeEntry, SessionRevertResult, UndoPreview, UndoSkipReason } from '@shared/ipc';
 import type { ShadowGitSettings, ShadowRefusal, ToolCallStatus } from '@shared/types';
 import { isVirtualPath } from '@shared/virtualPath';
 import { log } from '../log/logger';
+import { isAbsolutePath, pathKeyOf, pathOps, relativePath } from '../util/pathFlavor';
 import type { EditReceipt } from './fileMutationRisk';
 import { ShadowGit, gitBlobHashHex } from './shadowGit';
 import type { FileStatus } from './shadowGit';
@@ -612,7 +613,7 @@ export class ChangeTracker {
     // 跨会话窗口登记：同根并行会话据此避让（见 windowOfOther）。
     const root = this.sessionRoots.get(sessionId);
     if (root) {
-      const intentKey = `${dirKey(root)}\u0000${sessionId}\u0000${key}`;
+      const intentKey = `${pathKeyOf(root)}\u0000${sessionId}\u0000${key}`;
       const intent = this.writeIntents.get(intentKey);
       if (status === 'failed' || status === 'canceled') {
         // 失败 ≠ 没写过：`sed -i ... && exit 1`、构建/格式化部分成功后非零退出
@@ -631,7 +632,7 @@ export class ChangeTracker {
         }
         this.writeIntents.set(intentKey, {
           sessionId,
-          rootKey: dirKey(root),
+          rootKey: pathKeyOf(root),
           start: terminal ? now - FILE_TOOL_WINDOW_PAD_MS : now,
           end: terminal ? now : null,
           owner: pending,
@@ -719,7 +720,7 @@ export class ChangeTracker {
     //    整数截断的边界（同一毫秒内先写后失败）。
     const root = this.sessionRoots.get(sessionId);
     if (root) {
-      const intentKey = `${dirKey(root)}\u0000${sessionId}\u0000${key}`;
+      const intentKey = `${pathKeyOf(root)}\u0000${sessionId}\u0000${key}`;
       const intent = this.writeIntents.get(intentKey);
       if (intent && intent.end === null) {
         intent.end = status === 'completed' ? now : now - FILE_TOOL_WINDOW_PAD_MS + 1;
@@ -756,10 +757,11 @@ export class ChangeTracker {
 
   /** 台账路径键的规范形（`join(root, normRel(root, raw))`）：引擎可能上报正
    *  斜杠/相对/大小写不一的路径，而 touched/evidence/lastWriteHash 以绝对路径
-   *  为键 —— 不归一会出现同一文件多份键（清单双行、回退摘不掉账）。 */
+   *  为键 —— 不归一会出现同一文件多份键（清单双行、回退摘不掉账）。
+   *  绝对性与 join 共用同一 flavor（Windows 形态在 Linux 宿主也走 win32）。 */
   private canonicalAbs(root: string, rawPath: string): string {
-    const abs = isAbsolute(rawPath) ? rawPath : join(root, rawPath);
-    return join(root, normRel(root, abs));
+    const abs = isAbsolutePath(rawPath) ? rawPath : pathOps(root, rawPath).join(root, rawPath);
+    return pathOps(root, abs).join(root, normRel(root, abs));
   }
 
   /** 标记本会话编辑过某文件（fileChange 事件驱动）；重复编辑刷新最后编辑 ts。
@@ -1699,13 +1701,13 @@ export class ChangeTracker {
    *  同为待接受时保留主对话条目（主对话自己的归因永远优先展示）。 */
   async listMerged(sessionId: string, root: string): Promise<SessionChangeEntry[]> {
     const merged = new Map<string, SessionChangeEntry>();
-    for (const e of await this.list(sessionId, root)) merged.set(changePathKey(e.path), e);
+    for (const e of await this.list(sessionId, root)) merged.set(pathKeyOf(e.path), e);
     const host = this.sessions.get(sessionId);
     if (!host) return [...merged.values()];
     for (const [sourceId, sourceRoot] of host.linked) {
       if (sourceId === sessionId || !sourceRoot) continue;
       for (const e of await this.list(sourceId, sourceRoot)) {
-        const key = changePathKey(e.path);
+        const key = pathKeyOf(e.path);
         const prev = merged.get(key);
         if (!prev || (prev.status === 'accepted' && e.status !== 'accepted')) merged.set(key, e);
       }
@@ -1746,8 +1748,8 @@ export class ChangeTracker {
     const result: SessionRevertResult = { reverted: [], conflicts: [] };
     const blocked: NonNullable<SessionRevertResult['blocked']> = {};
     const collect = (r: SessionRevertResult): void => {
-      for (const p of r.reverted) if (!result.reverted.some((x) => changePathKey(x) === changePathKey(p))) result.reverted.push(p);
-      for (const p of r.conflicts) if (!result.conflicts.some((x) => changePathKey(x) === changePathKey(p))) result.conflicts.push(p);
+      for (const p of r.reverted) if (!result.reverted.some((x) => pathKeyOf(x) === pathKeyOf(p))) result.reverted.push(p);
+      for (const p of r.conflicts) if (!result.conflicts.some((x) => pathKeyOf(x) === pathKeyOf(p))) result.conflicts.push(p);
       if (r.blocked) for (const [p, reason] of Object.entries(r.blocked)) blocked[p] = reason;
     };
     collect(await this.revert(sessionId, root, undefined, force));
@@ -2487,10 +2489,10 @@ export class ChangeTracker {
    *  算进去会把正常文件全部误判），任一级存在 .git 条目（目录或文件，子模块/
    *  worktree 是文件）即 true。结果按目录缓存（实例级，不持久化）。 */
   private isGitInvisible(root: string, abs: string): boolean {
-    const rootKey = dirKey(root);
+    const rootKey = pathKeyOf(root);
     let dir = dirname(abs);
     for (;;) {
-      const key = dirKey(dir);
+      const key = pathKeyOf(dir);
       if (key === rootKey) return false; // 到 root（不含）：停止
       const cached = this.gitInvisibleCache.get(key);
       const hit = cached ?? existsSync(join(dir, '.git'));
@@ -2595,7 +2597,7 @@ export class ChangeTracker {
     root: string,
     times: { mtimeMs: number; ctimeMs: number },
   ): boolean {
-    const rootKey = dirKey(root);
+    const rootKey = pathKeyOf(root);
     const now = Date.now();
     for (const intent of this.writeIntents.values()) {
       if (intent.sessionId === sessionId || intent.rootKey !== rootKey) continue;
@@ -3149,12 +3151,6 @@ function sameBlobHash(a: string | null, b: string | null): boolean {
   return short.length >= 7 && long.startsWith(short);
 }
 
-/** 绝对路径比较键：分隔符统一；Windows 大小写不敏感。 */
-function changePathKey(p: string): string {
-  const key = p.split('/').join('\\');
-  return process.platform === 'win32' ? key.toLowerCase() : key;
-}
-
 /** 回合 stats 的载入校验：逐项丢弃坏条目（旧台账 / 手工损坏不阻断整回合）。 */
 function normalizeTurnStats(value: unknown): Record<string, TurnFileStat> | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
@@ -3185,16 +3181,11 @@ function normalizeTurnStats(value: unknown): Record<string, TurnFileStat> | unde
 
 /** 绝对路径 → 相对 root 的 posix 形式。touched 里混有引擎上报的正斜杠绝对
  *  路径与 join(root, rel) 拼出的反斜杠路径，统一规范化后再比较（relative
- *  本身先归一两边分隔符）——不规范化在 Windows 上会静默 miss。 */
+ *  本身先归一两边分隔符）——不规范化在 Windows 上会静默 miss。
+ *  root/target 共用同一 flavor（见 util/pathFlavor.relativePath）：跨盘符返回
+ *  绝对 target，交由调用方的「根外」判据处理。 */
 function normRel(root: string, abs: string): string {
-  return relative(root, abs).split('\\').join('/');
-}
-
-/** 目录比较键：分隔符统一 + 小写化（Windows 大小写不敏感）——touched 里
- *  引擎上报的路径与 root 可能分隔符/盘符大小写不一，直接字符串比较会让
- *  isGitInvisible 的 root 终止条件静默失效。 */
-function dirKey(p: string): string {
-  return p.split('/').join('\\').toLowerCase();
+  return (relativePath(root, abs) ?? abs).split(/[\\/]/).join('/');
 }
 
 function safeRead(path: string): string | null {

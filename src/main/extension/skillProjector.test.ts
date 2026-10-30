@@ -217,6 +217,20 @@ describe('verifyOrigin', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32')('POSIX：大小写不同的兄弟目录不算 managedRoot 内', async () => {
+    const caseRoot = join(dir, 'Managed');
+    const lowerRoot = join(dir, 'managed');
+    const link = join(dir, 'link-case');
+    mkdirSync(caseRoot);
+    mkdirSync(lowerRoot);
+    try {
+      symlinkSync(lowerRoot, link, 'junction');
+    } catch {
+      return; // 环境不允许 symlink
+    }
+    expect(await verifyOrigin(link, caseRoot, entry.id)).toBe(false);
+  });
+
   it('copy：origin 标记 managedId 匹配 → true；不匹配/缺失 → false', async () => {
     await project(entry, { target: 'claude', srcDir, destDir: destDir(), method: 'copy' });
     expect(await verifyOrigin(destDir(), managedRoot, entry.id)).toBe(true);

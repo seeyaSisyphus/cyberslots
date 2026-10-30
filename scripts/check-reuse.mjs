@@ -105,6 +105,22 @@ const REPEAT_DENYLIST = [
   'formatMtime',
   // 路径
   'baseName',
+  // 路径身份（真源 src/main/util/pathFlavor + pathIdentity；契约 202）。
+  // 词法键/同路径/末段键/物理身份键只允许定义一次；消费者一律 import（旧具名
+  // API 如需兼容只留一行 re-export）。
+  'pathKeyOf',
+  'isSamePath',
+  'pathNameKey',
+  'pathIdentityKey',
+  'canonicalPathKey',
+  'isPathWithinIdentity',
+  // 已完全收口的旧具名实现（同批迁移后全仓零副本；再出现即第二套身份键）
+  'samePathLoose',
+  'remoteFsKey',
+  'dirKey',
+  'changePathKey',
+  'normReal',
+  'normalizeHome',
   // 命名工作区显示名 / 空名兜底（真源 @shared/workspaceName；两端弹窗与主进程落库
   // 三处曾各写一份：手机端被钉成首目录名、桌面端与主进程答案不一致）
   'workspaceDisplayName',

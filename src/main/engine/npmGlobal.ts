@@ -17,7 +17,9 @@
  */
 
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { basename, delimiter, dirname, join, normalize } from 'node:path';
+import { delimiter, dirname, join, normalize } from 'node:path';
+
+import { pathKeyOf, pathNameKey } from '../util/pathFlavor';
 
 export interface NpmPackageHit {
   /** Absolute path to the installed package root (…/node_modules/<package>). */
@@ -38,7 +40,7 @@ export function npmNodeModulesRoots(): string[] {
   const push = (p: string | undefined): void => {
     if (!p) return;
     const n = normalize(p);
-    const key = process.platform === 'win32' ? n.toLowerCase() : n;
+    const key = pathKeyOf(n);
     if (seen.has(key)) return;
     seen.add(key);
     out.push(n);
@@ -47,8 +49,8 @@ export function npmNodeModulesRoots(): string[] {
   // 1) Roots derived from PATH entries. These reflect what the shell would
   //    actually execute first; equal versions therefore follow PATH order.
   for (const entry of pathEntries()) {
-    const lower = process.platform === 'win32' ? entry.toLowerCase() : entry;
-    if (basename(lower) === 'npm' || basename(lower) === 'nodejs') {
+    const name = pathNameKey(entry);
+    if (name === 'npm' || name === 'nodejs') {
       push(join(entry, 'node_modules'));
     }
   }
@@ -78,7 +80,7 @@ export function npmNodeModulesRoots(): string[] {
     push(env.HOME ? join(env.HOME, '.npm-global', 'lib', 'node_modules') : undefined);
     // PATH entries like <prefix>/bin → common npm layout <prefix>/lib/node_modules.
     for (const entry of pathEntries()) {
-      if (basename(entry) === 'bin') {
+      if (pathNameKey(entry) === 'bin') {
         push(join(dirname(entry), 'lib', 'node_modules'));
       }
     }

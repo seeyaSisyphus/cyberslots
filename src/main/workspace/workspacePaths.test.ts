@@ -1,9 +1,14 @@
-import { describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ app: { getPath: () => '' } }));
 
 import {
   canonicalWorkspaceFolders,
+  canonicalWorkspaceRoot,
   findWorkspacesByFingerprint,
   normalizeWorkspacePath,
   workspaceDisplayName,
@@ -13,6 +18,12 @@ import {
 import type { WorkspaceInfo } from '@shared/types';
 
 const root = process.platform === 'win32' ? 'C:\\repo\\a' : '/repo/a';
+const winHost = process.platform === 'win32';
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 
 describe('workspacePaths', () => {
   it('fingerprint ignores folder order', () => {
@@ -31,23 +42,47 @@ describe('workspacePaths', () => {
     expect(findWorkspacesByFingerprint([ws], roots).map((w) => w.id)).toEqual(['w1']);
   });
 
-  it('normalizes windows-style separators when comparing keys', () => {
-    const p = process.platform === 'win32' ? 'C:\\Repo' : '/tmp/repo';
-    expect(workspacePathKey(p)).toBe(workspacePathKey(p));
+  it('Windows 形态按 win32 折叠大小写/分隔符/尾分隔符（宿主 Linux 同样成立）', () => {
+    expect(workspacePathKey('C:/Repo')).toBe(workspacePathKey('c:\\repo\\'));
+    expect(workspacePathKey('C:/Repo')).not.toBe(workspacePathKey('C:/Other'));
+  });
+
+  it('POSIX 大小写是身份的一部分，不随 Windows 口径小写（Windows 宿主除外）', () => {
+    if (winHost) return;
+    const base = mkdtempSync(join(tmpdir(), 'cs-ws-case-'));
+    tempDirs.push(base);
+    expect(workspacePathKey(join(base, 'Repo'))).not.toBe(workspacePathKey(join(base, 'repo')));
+  });
+
+  it('canonicalWorkspaceRoot 解符号链接；同一目录两种写法同键', () => {
+    const base = mkdtempSync(join(tmpdir(), 'cs-ws-real-'));
+    tempDirs.push(base);
+    const real = join(base, 'real');
+    const link = join(base, 'link');
+    mkdirSync(real);
+    let linked = false;
+    try {
+      symlinkSync(real, link, 'dir');
+      linked = true;
+    } catch {
+      // Windows 无权限建链接时只跑词法段
+    }
+    expect(canonicalWorkspaceRoot(real)).toBe(canonicalWorkspaceRoot(`${real}/`));
+    if (linked) expect(workspacePathKey(canonicalWorkspaceRoot(link))).toBe(workspacePathKey(canonicalWorkspaceRoot(real)));
   });
 });
 
 describe('normalizeWorkspacePath', () => {
-  it('归一正反斜杠 / 重复分隔符 / 尾分隔符（Windows 语义）', () => {
-    if (process.platform !== 'win32') return;
+  it('归一正反斜杠 / 重复分隔符 / 尾分隔符（按路径形态选 Windows 语义）', () => {
     expect(normalizeWorkspacePath('D:/ai-agent/cyberslots')).toBe('D:\\ai-agent\\cyberslots');
     expect(normalizeWorkspacePath('D:\\ai-agent\\cyberslots\\')).toBe('D:\\ai-agent\\cyberslots');
     expect(normalizeWorkspacePath('  D:/ai-agent//cyberslots/  ')).toBe('D:\\ai-agent\\cyberslots');
+    const posix = normalizeWorkspacePath('/tmp//repo/');
+    if (!winHost) expect(posix).toBe('/tmp/repo');
   });
 
   it('空串归一为空；盘根不去尾分隔符', () => {
     expect(normalizeWorkspacePath('   ')).toBe('');
-    if (process.platform !== 'win32') return;
     expect(normalizeWorkspacePath('D:\\')).toBe('D:\\');
   });
 });

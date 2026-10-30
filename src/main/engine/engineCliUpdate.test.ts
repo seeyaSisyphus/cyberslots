@@ -310,6 +310,36 @@ describe('computeEngineCliPlan — 状态判定', () => {
     expect(plan).toBeUndefined();
   });
 
+  it('Windows 形态 npm 根：大小写/分隔符不同仍锚定（Linux 宿主同样成立）', async () => {
+    npmRoots.value = ['C:/npm-global/node_modules'];
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: 'c:/NPM-GLOBAL/node_modules/@moonshot-ai/kimi-code/dist/main.mjs', args: [] };
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'kimi',
+      settings,
+      currentVersion: '1.0.0',
+      force: true,
+    });
+    expect(info.state).toBe('outdated');
+    expect(plan?.prefix).toBe(PREFIX);
+  });
+
+  it.skipIf(process.platform === 'win32')('POSIX npm 根：大小写不同不是同一安装（不得无条件小写）', async () => {
+    const lower = join(tmpdir(), `cs-npm-case-${process.pid}`);
+    npmRoots.value = [`${lower}/node_modules`];
+    primeNpm(lower);
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${lower.toUpperCase()}/node_modules/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'kimi',
+      settings,
+      currentVersion: '1.0.0',
+      force: true,
+    });
+    expect(info.state).toBe('unmanaged');
+    expect(plan).toBeUndefined();
+  });
+
   it('PATH 形态且找不到 npm shim → delegated（委托自带更新器，不再死胡同）', async () => {
     primeLatest('9.9.9');
     resolveStub['omp'] = { command: 'omp', args: [], shell: true, installType: 'path' };

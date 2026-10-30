@@ -47,9 +47,7 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { resolve as resolvePath } from 'node:path';
 
 import type {
   EngineEvent,
@@ -96,6 +94,7 @@ import { killEngineTree } from '../killTree';
 import { compatAudit } from '../compatAudit';
 import { createStdioLineReader } from '../stdioLines';
 import { log } from '../../log/logger';
+import { canonicalPathKey } from '../../util/pathIdentity';
 import { formatCompactionTitle } from '../compactionFormat';
 import { claudeModelBaseId, claudeSpawnEnv, claudeSpawnEnvWithBuiltinSwitches, claudeSubagentModelOverridesAll, claudeSupportsForwardSubagentText, claudeSupportsGoalCommand, readClaudeEnv, readClaudeModelSlugs, resolveClaudeActualModelId, resolveClaudeCli, resolveClaudeCustomModelId } from './resolveClaude';
 import { claudeModelWindows } from './modelWindows';
@@ -1962,19 +1961,10 @@ export class ClaudeAdapter implements EngineAdapter {
     }
     // cwd 变化通常意味着模型调用了 EnterWorktree/ExitWorktree：本适配器只留痕，
     // 会话工作区重绑定由编排层处理（变更台账/文件归属不能只跟 spawn cwd）。
-    // 比较前做 canonical（realpath 解析软链 + Windows 大小写）—— 裸字符串比较会
-    // 在软链/大小写差异下每回合误报。
+    // 比较走物理身份键（realpath 解软链/真实大小写 + Windows 形态大小写折叠）——
+    // 裸字符串比较会在软链/大小写/跨平台路径形态下每回合误报。
     const reportedCwd = str(ev.cwd);
-    const normPath = (p: string): string => {
-      let out = p;
-      try {
-        out = realpathSync.native(p);
-      } catch {
-        out = resolvePath(p);
-      }
-      return process.platform === 'win32' ? out.toLowerCase() : out;
-    };
-    if (reportedCwd && this.opts.cwd && normPath(reportedCwd) !== normPath(this.opts.cwd)) {
+    if (reportedCwd && this.opts.cwd && canonicalPathKey(reportedCwd) !== canonicalPathKey(this.opts.cwd)) {
       this.recordSurfaceDrift(`init.cwd:${reportedCwd}`);
     }
   }

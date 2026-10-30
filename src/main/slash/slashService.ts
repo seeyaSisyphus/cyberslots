@@ -46,7 +46,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { readdir, readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join, sep } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { app } from 'electron';
 
 import type { SlashItem } from '@shared/ipc';
@@ -54,6 +54,8 @@ import type { EngineId, SlashCommandInfo } from '@shared/types';
 import { capabilityOf, isFrozenEngine } from '@shared/engineCapabilities';
 import { codexHomeDir, kimiHomeDir } from '../config/engineConfigs';
 import { writeJsonAtomicSync } from '../util/atomicFile';
+import { isSamePath } from '../util/pathFlavor';
+import { isPathWithinIdentity } from '../util/pathIdentity';
 
 /** 不再下钻的资源目录名（skill 包内的附属目录，不是子 skill）。 */
 const SKIP_DESCEND = new Set(['references', 'scripts', 'assets', 'node_modules']);
@@ -118,19 +120,6 @@ function cacheClaudeBuiltins(all: SlashItem[], pushed: SlashCommandInfo[]): void
   if (!builtins.length) return;
   claudeBuiltinFallback = builtins;
   saveClaudeBuiltinCache(builtins);
-}
-
-/**
- * 宽松同路径判定（去尾分隔符 + win32 大小写拉平）—— 用于剔除「额外根里
- * 其实就是 cwd 的那一项」（`SessionManager` 已按 isSameWorkspacePath 过滤过，
- * 这里是第二道防线，避免重复扫描与去重语义漂移）。
- */
-function samePathLoose(a: string, b: string): boolean {
-  const norm = (p: string): string => {
-    const s = p.replace(/[\\/]+$/, '').replace(/\\/g, '/');
-    return process.platform === 'win32' ? s.toLowerCase() : s;
-  };
-  return norm(a) === norm(b);
 }
 
 interface Root {
@@ -248,7 +237,7 @@ function scanRoots(
   const subdirs = engine ? MULTI_ROOT_SKILL_SUBDIRS[engine] : undefined;
   if (engine && subdirs && extraRoots.length) {
     for (const root of extraRoots) {
-      if (!root || samePathLoose(root, cwd)) continue;
+      if (!root || isSamePath(root, cwd)) continue;
       skills.push({ dir: join(root, subdirs.skills), engine, scope: 'project' });
       commands.push({ dir: join(root, subdirs.commands), engine, scope: 'project' });
     }
@@ -330,21 +319,15 @@ export async function listAllGlobalSkills(managedRoot?: string): Promise<SlashIt
   return skills;
 }
 
-/** realpath 规范化：剥离 Windows extended-length 前缀，win32 大小写拉平。 */
-function normReal(p: string): string {
-  const stripped = p.replace(/^\\\\\?\\/, '');
-  return process.platform === 'win32' ? stripped.toLowerCase() : stripped;
-}
-
-/** realpath 解析进 managedRoot 的扫描项标 managed=true（失败静默不标）。 */
+/** realpath 解析进 managedRoot 的扫描项标 managed=true（失败静默不标）。
+ *  比较走物理身份口径：realpath 后剥 extended-length 前缀再按 flavor 判包含。 */
 async function markManaged(items: SlashItem[], managedRoot: string): Promise<void> {
   const root = await realpath(managedRoot).catch(() => managedRoot);
-  const prefix = normReal(root) + sep;
   await Promise.all(
     items.map(async (it) => {
       if (it.kind !== 'skill' || !it.path) return;
       const real = await realpath(it.path).catch(() => '');
-      if (real && normReal(real).startsWith(prefix)) it.managed = true;
+      if (real && isPathWithinIdentity(real, root)) it.managed = true;
     }),
   );
 }

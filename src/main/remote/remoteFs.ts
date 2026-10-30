@@ -3,10 +3,10 @@
  * 纯函数/常量，不 import electron，可直接 vitest。
  */
 
-import { isAbsolute, resolve } from 'node:path';
-
 import { sessionRootsOf } from '@shared/sessionRoots';
 import type { SessionMeta } from '@shared/types';
+
+import { isAbsolutePath, isPathWithin, pathKeyOf, pathOps } from '../util/pathFlavor';
 import { RemoteError } from './deviceRegistry';
 
 export { sessionRootsOf };
@@ -23,37 +23,30 @@ export const DIFF_REMOTE_MAX_CHARS = 512 * 1024;
  *  当草稿（保存会把文件后半段静默删掉），由手机端提示回电脑端编辑。 */
 export const FS_EDIT_MAX_BYTES = 2 * 1024 * 1024;
 
-/** 路径比较键：分隔符统一、Windows 大小写不敏感（与桌面 ownerRoot 同口径）。 */
-export function remoteFsKey(p: string): string {
-  const r = resolve(p);
-  const sep = process.platform === 'win32' ? '\\' : '/';
-  const norm = process.platform === 'win32' ? r.replace(/\//g, '\\').toLowerCase() : r;
-  const re = sep === '\\' ? /\\+$/ : /\/+$/;
-  return norm === sep ? norm : norm.replace(re, '');
-}
+/** 路径比较键（兼容导出）：唯一实现见 `util/pathFlavor.pathKeyOf`。 */
+export { pathKeyOf as remoteFsKey };
 
 /**
  * 手机端 fs.* 的会话边界：path 必须为绝对路径且落在会话 workspace 根之一。
  * 返回归属根 + resolve 后的目标路径。纯词法前缀判定；真实读写路径还会由
  * fsService.assertInside 再做 realpath 校验（symlink 逃逸兜底）。
+ * 路径语义按**字符串形态**选（C:\ / C:/ 在 Linux 宿主也走 win32），
+ * 绝对性、resolve 与包含关系共用同一 flavor（见 util/pathFlavor）。
  */
 export function resolveSessionFs(meta: SessionMeta, raw: string): { root: string; target: string } {
   if (raw.includes('\0')) throw new RemoteError(-32602, 'invalid_params: path');
-  if (!isAbsolute(raw)) throw new RemoteError(-32602, 'path_not_absolute');
+  if (!isAbsolutePath(raw)) throw new RemoteError(-32602, 'path_not_absolute');
   const roots = sessionRootsOf(meta);
   if (roots.length === 0) throw new RemoteError(-32602, 'no_workspace');
-  const target = resolve(raw);
-  const key = remoteFsKey(target);
+  const target = pathOps(raw).resolve(raw);
   let bestRoot = roots[0]!;
   let bestLen = -1;
   for (const root of roots) {
-    const rk = remoteFsKey(root);
-    const prefix = rk === '/' ? '/' : rk + (process.platform === 'win32' ? '\\' : '/');
-    if (key === rk || key.startsWith(prefix)) {
-      if (rk.length > bestLen) {
-        bestLen = rk.length;
-        bestRoot = root;
-      }
+    if (!isPathWithin(target, root)) continue;
+    const rk = pathKeyOf(root);
+    if (rk.length > bestLen) {
+      bestLen = rk.length;
+      bestRoot = root;
     }
   }
   if (bestLen < 0) throw new RemoteError(-32602, 'path_outside_workspace');

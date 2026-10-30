@@ -146,6 +146,12 @@ describe('slashService 多根工作区', () => {
     );
   });
 
+  it.skipIf(process.platform === 'win32')('POSIX：cwd 与额外根仅大小写不同 → 是两个目录，照常扫描', async () => {
+    write('MAIN/.claude/skills/caseSkill/SKILL.md', skill('caseSkill', 'skill in case-distinct root'));
+    const items = await listSlashItems(CWD, 'claude', [], undefined, [join(FX, 'MAIN')]);
+    expect(items.map((i) => i.name)).toContain('caseSkill');
+  });
+
   it('不传额外根时行为不变（回归基线）', async () => {
     const items = await listSlashItems(CWD, 'claude', []);
     const names = items.map((i) => i.name);

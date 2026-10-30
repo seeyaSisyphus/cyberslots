@@ -74,6 +74,7 @@ import type {
 } from '@shared/types';
 import { L } from '../i18n';
 import { log } from '../log/logger';
+import { isPathWithin, isSamePath, relativePath } from '../util/pathFlavor';
 import { invalidateAllCliVersionProbes } from './cliVersionProbe';
 import { invalidateEngineConfigVersionCache } from '../config/engineConfigs';
 import { clearPiCatalog } from './pi/piCatalog';
@@ -356,11 +357,13 @@ function locateNpmAnchor(candidates: ReadonlyArray<string | undefined>): NpmAnch
   for (const raw of candidates) {
     if (!raw) continue;
     const norm = normalizePath(raw);
-    const lower = norm.toLowerCase();
     for (const nodeModules of roots) {
-      const prefix = `${nodeModules.toLowerCase()}/`;
-      if (!lower.startsWith(prefix)) continue;
-      const rest = norm.slice(nodeModules.length + 1).split('/');
+      // 归属判定与包名切分共用 pathFlavor 的 flavor：Windows 形态大小写不敏感，
+      // POSIX 保留大小写（不再无条件小写，否则 /opt/Foo 与 /opt/foo 会被并成一份）。
+      if (!isPathWithin(norm, nodeModules)) continue;
+      const rel = relativePath(nodeModules, norm);
+      if (!rel) continue;
+      const rest = rel.split(/[\\/]/);
       if (!rest[0]) continue;
       // 作用域包占两段（@scope/name）。
       const packageName = rest[0].startsWith('@') ? `${rest[0]}/${rest[1] ?? ''}` : rest[0];
@@ -460,7 +463,7 @@ function locateAnchorViaShim(command: string, declaredPackage?: string): NpmAnch
     if (!pkg) continue;
     for (const nodeModules of npmNodeModulesRoots().map((r) => normalizePath(r))) {
       const prefix = nodeModulesPrefix(nodeModules);
-      if (!entry.toLowerCase().startsWith(`${prefix.toLowerCase()}/`)) continue;
+      if (!isPathWithin(entry, prefix)) continue;
       const packageRoot = `${nodeModules}/${pkg}`;
       if (!existsSync(packageRoot)) continue;
       return { prefix, packageName: pkg, packageRoot, entry };
@@ -1120,7 +1123,7 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
   }
 
   const globalPrefix = npmGlobalPrefix();
-  const isNpmGlobal = !!globalPrefix && normalizePath(globalPrefix).toLowerCase() === anchor.prefix.toLowerCase();
+  const isNpmGlobal = !!globalPrefix && isSamePath(globalPrefix, anchor.prefix);
 
   // 状态判定：**先判可执行性，再判版本** —— 不可升级的位置即便落后也不该显示
   // 「可更新 + 升级按钮」（点了必然失败）。
