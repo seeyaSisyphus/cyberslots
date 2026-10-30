@@ -19,7 +19,7 @@
  *   · **RPC 无 `locations` 字段** → start 不凭 args 自拼；终态 `result.details.path`
  *     可补为 `locations`，统一由 `buildToolCard` 的 `filterLocations` 拦截虚拟路径。
  *   · **上下文水位无事件通道**：`contextUsage` 只在 `get_state` / `get_session_stats`
- *     的响应里 → `usage.update` 由回合收尾后**主动拉取**驱动（非事件驱动）。
+ *     的响应里 → `usage.update` 由启动、每条 assistant `message_end` 与回合收尾后的**主动拉取**驱动（非事件驱动）。
  *
  * 共享件直用（红线 11，禁重写）：`toolCard` / `turnUsage` / `turnWatchdog` /
  * `compatAudit`（经 `ompAudit`）/ `virtualPath`（经 toolCard）/ `killTree`
@@ -878,6 +878,8 @@ export class OmpAdapter implements EngineAdapter {
   private engineContextWindow = 0;
   private fallbackContextWindow = 0;
   private lastUsage: { used: number; size: number } | undefined;
+  private contextUsageReadSeq = 0;
+  private contextUsageAppliedSeq = 0;
   private directoryRefreshInFlight = false;
 
   private turnId = 0;
@@ -1893,6 +1895,7 @@ export class OmpAdapter implements EngineAdapter {
     this.toolPlaceholders.end(this.turnId, message);
     this.promoteNarration(this.turnId, str(frame.messageId), message);
     this.accountUsage(message);
+    void this.refreshContextUsage(undefined);
     // 实时帧是 `errorId` 的唯一来源（prompt_result / get_messages 事后都不含）——
     // 从实时帧捕获位掩码判据（语言无关，红线 9）。
     const stopReason = str(message.stopReason);
@@ -4895,6 +4898,7 @@ export class OmpAdapter implements EngineAdapter {
   ): Promise<number | undefined> {
     const transport = this.transport;
     if (!transport || this.disposed) return undefined;
+    const readSeq = ++this.contextUsageReadSeq;
     const reqOpts = timeoutMs === undefined ? undefined : { timeoutMs };
     let context: Record<string, unknown> | undefined;
     try {
@@ -4916,12 +4920,15 @@ export class OmpAdapter implements EngineAdapter {
       });
       context = state && isRecord(state.contextUsage) ? state.contextUsage : undefined;
     }
-    if (!context) return undefined;
+    if (!context || this.transport !== transport || this.disposed) return undefined;
     const tokens = num(context.tokens);
+    // 较新成功读数已投影时才拦旧响应；旧响应仍可供压缩卡等调用方使用。
+    if (readSeq < this.contextUsageAppliedSeq) return tokens;
     const window = num(context.contextWindow);
     if (window !== undefined && window > 0) this.engineContextWindow = window;
     const size = this.engineContextWindow || this.fallbackContextWindow || 0;
     if (tokens === undefined && size === 0) return undefined;
+    this.contextUsageAppliedSeq = readSeq;
     this.lastUsage = { used: tokens ?? this.lastUsage?.used ?? 0, size };
     this.emit({
       type: 'usage.update',

@@ -421,6 +421,56 @@ describe('OmpAdapter 上下文水位代际', () => {
     audit.mockRestore();
     void adapter.dispose();
   });
+  it('assistant message_end 后立即刷新，不等 prompt_result 收尾', async () => {
+    const { adapter, as, events, transport } = makeAdapter();
+    transport.request = async (command) => {
+      transport.requests.push(command);
+      return command.type === 'get_session_stats'
+        ? { success: true, data: { contextUsage: { tokens: 64_300, contextWindow: 1_000_000 } } }
+        : { success: true, data: {} };
+    };
+    const running = adapter.prompt('live context');
+    await flush();
+    const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
+
+    as.handleFrame(assistantMessageEnd({ input: 100, output: 20, cacheRead: 0, cacheWrite: 0 }));
+    await flush();
+
+    expect(turnEnds(events)).toHaveLength(0);
+    expect(events.filter((e) => e.type === 'usage.update').at(-1)).toMatchObject({ used: 64_300, size: 1_000_000 });
+    as.handleFrame(promptResultOk(promptId));
+    await running;
+    void adapter.dispose();
+  });
+
+  it('回合内读取与收尾读取乱序返回时，旧水位不得覆盖新水位', async () => {
+    const { adapter, as, events, transport } = makeAdapter();
+    const pending: Array<(frame: Json) => void> = [];
+    transport.request = async (command) => {
+      transport.requests.push(command);
+      if (command.type === 'get_session_stats') {
+        return new Promise<Json>((resolve) => pending.push(resolve));
+      }
+      return { success: true, data: {} };
+    };
+    const running = adapter.prompt('out of order');
+    await flush();
+    const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
+
+    as.handleFrame(assistantMessageEnd({ input: 100, output: 20, cacheRead: 0, cacheWrite: 0 }));
+    expect(pending).toHaveLength(1);
+    as.handleFrame(promptResultOk(promptId));
+    expect(pending).toHaveLength(2);
+
+    pending[1]!({ success: true, data: { contextUsage: { tokens: 80_000, contextWindow: 1_000_000 } } });
+    await flush();
+    pending[0]!({ success: true, data: { contextUsage: { tokens: 64_300, contextWindow: 1_000_000 } } });
+    await flush();
+
+    expect(events.filter((e) => e.type === 'usage.update').at(-1)).toMatchObject({ used: 80_000, size: 1_000_000 });
+    await running;
+    void adapter.dispose();
+  });
 });
 
 // --------------------------------------------------------------------- 用量
