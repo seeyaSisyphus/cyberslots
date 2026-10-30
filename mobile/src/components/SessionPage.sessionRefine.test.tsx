@@ -30,6 +30,7 @@ describe('对话页与输入框精修验证', () => {
 
   afterEach(() => {
     host.remove();
+    vi.restoreAllMocks();
   });
 
   it('EditCard 采用 rounded-lg py-1.5 与柔和半透底衬 bg-bg-panel/35 border-line/45，彻底消除粗重方框感', async () => {
@@ -162,7 +163,7 @@ describe('对话页与输入框精修验证', () => {
     const railContainer = host.querySelector('.rail-in') as HTMLElement | null;
     expect(railContainer).not.toBeNull();
     expect(railContainer!.className).toContain('mb-1.5');
-    expect(railContainer!.className).toContain('rounded-2xl');
+    expect(railContainer!.className).toContain('rounded-[18px]');
     expect(railContainer!.className).not.toContain('-mb-px');
 
     await act(async () => root.unmount());

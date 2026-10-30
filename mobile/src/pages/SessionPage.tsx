@@ -89,6 +89,8 @@ import { resolveVisibleChanges } from '@shared/changesVisibility';
 import { shadowRefusalSignature } from '@shared/shadowGitNotice';
 import { useContextOverflowView, ContextOverflowPill } from '../components/ContextOverflowPill';
 import { TowerPill, useTowerPillView } from '../components/TowerPill';
+import { RailChevron, RailIconSlot, RailRow, RailRowButton, RailShell, RAIL_TOP_LINE } from '../components/RailRow';
+import { anyRailSlotActive, RailStack, type RailSlot } from '../components/RailStack';
 import { RaceHorse } from '../components/RaceHorse';
 import RaceFireSheet from '../components/RaceFireSheet';
 import { lazy, Suspense } from 'react';
@@ -3924,22 +3926,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     return visible.length > 0 && backgroundRailItemSignature(items) !== backgroundRailDismissed;
   }, [runtime?.backgroundTasks, msgWindow.items, backgroundRailDismissed, bgRailClock]);
   
-  const railsActive =
-    !!mergeBar ||
-    !!cronRail ||
-    queued.length > 0 ||
-    leavingIds.size > 0 ||
-    showPlanPill ||
-    hasRace ||
-    workflowHasWorkflow ||
-    backgroundHasTasks ||
-    showGoalPill ||
-    showLivePill ||
-    showChangesPill ||
-    showTowerPill ||
-    showShadowRefusalPill ||
-    showCtxOverflowPill;
-  const railsVis = useEnterLeave(railsActive, 200);
+  // 输入框上方行条栈的可见性/顺序/分隔线单一真源 = 本组件后段（return 之前）的
+  // `railSlots` 数组 + `anyRailSlotActive`/`RailStack`（契约 80 / 443 单一注册表）。
+  // 严禁在这里再列一遍布尔 OR（旧实现三份平行枚举，插一条行条要改 O(n) 处）。
   // rails 行条只承载待合流提交/冲突的强提醒，未提交改动仅以徽标金色轻提示。
   // 徽标色调唯一数据源 = remoteStore.pendingMerge 共享快照（同桌面 Sidebar
   // worktreePending 口径）：首页聚合拉取 + 本页 precheck 回写双通道保鲜，
@@ -5194,6 +5183,387 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     ],
   );
 
+  // ── 输入框上方行条栈（契约 80 顺序 · 契约 443 单向顶线 · 契约 492 单一注册表）──
+  // 顺序 = 本数组下标；可见性 = 每条的 active（容器空壳守卫读同一份）；
+  // 分隔线由 RailStack 按「上方是否还有可见行条」推导后以 render(separator) 下发 ——
+  // 调用点**禁止**再写 `separator={!!a || !!b || ...}` 的 OR 链（那是 O(n²) 的漏改面）。
+  const railSlots: RailSlot[] = [
+    {
+      id: 'merge',
+      active: !!mergeBar,
+      render: (separator) =>
+        mergeBar ? (
+          <RailShell separator={separator}>
+            <RailRowButton
+              onClick={() => {
+                haptics.impact('light');
+                setMergeOpen(true);
+              }}
+              style={{ color: 'var(--ink-faint)' }}
+            >
+              <RailIconSlot>
+                {turnBusy ? (
+                  <BrandSpinner size={11} color="var(--accent)" />
+                ) : (
+                  <GitMerge size={12} style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink-faint)' }} />
+                )}
+              </RailIconSlot>
+              {/* 文案恒为合流状态：turnBusy 只换图标 */}
+              <span
+                className="min-w-0 flex-1 truncate font-medium"
+                style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink)' }}
+              >
+                {mergeBar.mergeInProgress ? t('worktreeMergeBarConflict') : t('worktreeMergeBarPending', { n: mergeBar.totalAhead })}
+              </span>
+              <span className="ml-auto flex shrink-0 items-center gap-1.5 font-medium" style={{ color: 'var(--accent)' }}>
+                <span className="shrink-0">{t('worktreeMergeOpen')}</span>
+                <RailIconSlot>
+                  <ChevronRight size={12} className="shrink-0" />
+                </RailIconSlot>
+              </span>
+            </RailRowButton>
+          </RailShell>
+        ) : null,
+    },
+    {
+      id: 'cron',
+      active: !!cronRail,
+      render: (separator) => (
+        <CronRail
+          sessionId={sessionId}
+          separator={separator}
+        />
+      ),
+    },
+    {
+      id: 'queue',
+      // 自带进离场动画：mounted 期间（含离场 240ms 窗口）容器必须存活，故以它为准。
+      active: queueVis.mounted,
+      render: (separator) => (
+        <div
+          className={queueVis.leaving ? 'rail-row-out' : ''}
+          style={{
+            borderTop: separator ? RAIL_TOP_LINE : undefined,
+            pointerEvents: queueVis.leaving ? 'none' : undefined,
+          }}
+        >
+            {/* 队列明细：图标槽定宽 20px 居中 */}
+            <RailRow key={queueBump} className="queue-bump">
+              <RailRowButton
+                variant="bare"
+                expanded={queueExpanded}
+                onClick={() => (haptics.impact('light'), setQueueExpanded((v) => !v))}
+              >
+                <RailIconSlot className="text-ink-soft">
+                  <Clock size={12} />
+                </RailIconSlot>
+                <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
+                  等待发送 {shownQueue.length}
+                </span>
+                {!queueExpanded && shownQueue[0] && (
+                  <span className="min-w-0 max-w-[50%] truncate text-ink-soft">{shownQueue[0].text}</span>
+                )}
+                <span className="min-w-0 flex-1" />
+                <RailChevron expanded={queueExpanded} />
+              </RailRowButton>
+            </RailRow>
+            <div className={`collapsible ${queueExpanded ? 'open' : ''}`}>
+              <div>
+                <div className="max-h-40 overflow-y-auto px-3 pb-0.5" onTouchMove={onQueueTouchMove} onTouchEnd={onQueueTouchEnd} onTouchCancel={onQueueTouchCancel}>
+                  {displayQueue.map((q, i) => {
+                    const isLeaving = leavingIds.has(q.id) || !curQueueIds.has(q.id);
+                    const isDispatched = dispatchedIdsRef.current.has(q.id);
+                    const animClass = isLeaving ? (isDispatched ? 'queue-row-dispatch' : 'queue-row-out') : 'queue-row-in';
+                    const steering = q.steering || steeringId === q.id;
+                    return (
+                      <div
+                        key={q.id}
+                        ref={(el) => {
+                          rowRefs.current[i] = el;
+                        }}
+                        className={`${animClass} flex items-center gap-1.5 py-0.5 text-[11.5px] overflow-hidden`}
+                        style={{
+                          pointerEvents: isLeaving ? 'none' : undefined,
+                          transform: dragIndex === i ? `translateY(${dragDy}px)` : undefined,
+                          opacity: isLeaving ? undefined : dragIndex === i ? 0.6 : 1,
+                        }}
+                      >
+                        <button
+                          onTouchStart={(e) => onGripTouchStart(e, i)}
+                          className="flex h-5 w-5 shrink-0 cursor-grab items-center justify-center self-center rounded active:opacity-60"
+                          style={{ color: 'var(--ink-faint)', touchAction: 'none' }}
+                          aria-label="拖动排序"
+                        >
+                          <GripVertical size={13} />
+                        </button>
+                        <span className="min-w-0 flex-1 truncate leading-[20px]" style={{ color: 'var(--ink)' }}>
+                          {q.text}
+                        </span>
+                        {!!q.goal && (
+                          <span className="flex shrink-0 items-center self-center rounded px-1 py-0.5 text-[10px]" style={{ background: 'var(--bg-panel)', color: 'var(--accent)' }}>
+                            <Target size={10} />
+                          </span>
+                        )}
+                        {!!q.imageCount && (
+                          <span className="flex shrink-0 items-center gap-1 self-center rounded px-1 py-0.5 text-[10px]" style={{ background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}>
+                            <Paperclip size={10} className="translate-y-[0.5px]" />
+                            {q.imageCount}
+                          </span>
+                        )}
+                        {!!q.documentCount && (
+                          <span className="flex shrink-0 items-center gap-1 self-center rounded px-1 py-0.5 text-[10px]" style={{ background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}>
+                            <FileText size={10} className="translate-y-[0.5px]" />
+                            {q.documentCount}
+                          </span>
+                        )}
+                        {steering && (
+                          <span className="flex shrink-0 items-center gap-1 self-center text-[11px]" style={{ color: 'var(--accent)' }}>
+                            <BrandSpinner size={11} color="var(--accent)" />
+                            引导中…
+                          </span>
+                        )}
+                        {q.steering && steerCancelCapable ? (
+                          steeringId === q.id || q.steerAcked === false || cancellingId === q.id ? (
+                            <button
+                              disabled
+                              className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 disabled:opacity-40"
+                              style={{ color: 'var(--ink-faint)' }}
+                              aria-label="引导中"
+                            >
+                              <BrandSpinner size={12} color="var(--accent)" />
+                            </button>
+                          ) : (
+                            <button
+                              disabled={cancellingId !== null}
+                              onClick={() => void cancelQueuedItem(q)}
+                              className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60 disabled:opacity-40"
+                              style={{ color: 'var(--ink-faint)' }}
+                              aria-label="撤回引导"
+                            >
+                              <X size={12} />
+                            </button>
+                          )
+                        ) : (
+                          <button
+                            disabled={steeringId !== null || q.steering}
+                            onClick={() => void steerQueuedItem(q)}
+                            className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60 disabled:opacity-40"
+                            style={{ color: 'var(--ink-faint)' }}
+                            aria-label="引导"
+                          >
+                            <ArrowUp size={12} className="rotate-45" />
+                          </button>
+                        )}
+                        {/* 引导中的行隐藏编辑/删除（与桌面 Composer 同口径）：引擎侧
+                            仍持有该条 steer，本地删掉会「界面没了、引擎照样消费」
+                            （幽灵回显）；撤回成功（steering 清掉）后恢复。 */}
+                        {!steering && (
+                          <>
+                            <button
+                              onClick={() => editQueuedItem(q)}
+                              className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60"
+                              style={{ color: 'var(--ink-faint)' }}
+                              aria-label="编辑"
+                            >
+                              <Pencil size={12} />
+                            </button>
+                            <button
+                              onClick={() => void deleteQueuedItem(q)}
+                              className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60"
+                              style={{ color: 'var(--ink-faint)' }}
+                              aria-label="删除"
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+        </div>
+      ),
+    },
+    {
+      id: 'plan',
+      active: showPlanPill,
+      render: (separator) => (
+        <PlanWidget
+          sessionId={sessionId}
+          messages={messages}
+          running={sessionRunning}
+          separator={separator}
+        />
+      ),
+    },
+    {
+      id: 'race',
+      active: hasRace,
+      render: (separator) => (
+        <MobileRaceStatusPill sessionId={sessionId} separator={separator} onOpenFile={canOpenFileRef} />
+      ),
+    },
+    {
+      id: 'workflow',
+      active: workflowHasWorkflow,
+      render: (separator) => (
+        <WorkflowRailPill 
+          sessionId={sessionId} 
+          messages={msgWindow.items}
+          separator={separator}
+          onLocate={(msgId) => {
+            // 走定位事务机（含让位闸门/闪烁高亮/贴底打断），与提问跳转同通道；
+            // 旧实现查的 data-message-id 属性在本端 DOM 上不存在，恒 no-op。
+            beginJumpToMessage(msgId, { align: 'center' });
+          }}
+        />
+      ),
+    },
+    {
+      id: 'background',
+      active: backgroundHasTasks,
+      render: (separator) => (
+        <BackgroundRailPill
+          sessionId={sessionId}
+          messages={msgWindow.items}
+          tasks={runtime?.backgroundTasks}
+          separator={separator}
+          onLocate={(msgId) => beginJumpToMessage(msgId, { align: 'center' })}
+        />
+      ),
+    },
+    {
+      id: 'goal',
+      active: showGoalPill,
+      render: (separator) => (
+        <GoalStatusPill
+          sessionId={sessionId}
+          separator={separator}
+          onEdit={(objective) => {
+            // 编辑 = 回填目标到输入框并进入目标模式，改完点发送即更新 Goal
+            //（桌面 GoalBar onEdit 同语义）；能力守卫防困在无出口的目标模式。
+            setInput(objective);
+            if (goalCapable) setGoalMode(true);
+            setTimeout(() => {
+              const textarea = inputRef.current;
+              if (textarea) {
+                textarea.focus();
+                textarea.setSelectionRange(objective.length, objective.length);
+              }
+            }, 50);
+          }}
+        />
+      ),
+    },
+    {
+      id: 'live',
+      active: showLivePill,
+      render: (separator) => (
+        <LiveScreenPill
+          sessionId={sessionId}
+          separator={separator}
+          onOpen={() => setShowLive(true)}
+        />
+      ),
+    },
+    {
+      id: 'tower',
+      active: showTowerPill,
+      render: (separator) => (
+        <TowerPill
+          sessionId={sessionId}
+          tower={towerActive}
+          snapshot={towerSnapshot}
+          runningMembers={runtime?.towerRunning ?? 0}
+          onReport={() => {
+            // 与桌面同一自然语言投递（塔没有 REST 面，官方 TUI/Web 也是
+            // 让 agent 自己去调 TowerStatus —— 不自己发明塔的 API）。
+            void client
+              .call(
+                'session.send',
+                {
+                  sessionId,
+                  text: 'Report the current tower status: call TowerStatus and give a compact summary.',
+                },
+                60_000,
+              )
+              .catch(() => showToast(translate('failed')));
+          }}
+          onTeardown={() => {
+            // 与桌面同一条自然语言投递（官方 /tower teardown 也是这么做的）：
+            // 引擎的 TowerTeardown 保护在跑成员的 worktree（force 也不可覆盖）、
+            // 保留分支与 .tower/comms/，故不是破坏性操作。
+            void client
+              .call(
+                'session.send',
+                {
+                  sessionId,
+                  text: 'Tear down the tower: call TowerTeardown and report what it did. It refuses to destroy dirty worktrees unless forced.',
+                },
+                60_000,
+              )
+              .catch(() => showToast(translate('failed')));
+          }}
+          onLoadInbox={() =>
+            // 只读投影：主进程读 `.tower/comms/inbox/*.md`，**不写盘、不标已读**
+            //（引擎的已读水位线只由 TowerInbox 工具推进）。
+            client.call<RemoteTowerInboxView>('session.towerInbox', { sessionId }, 30_000)
+          }
+          onRefresh={async () => {
+            // 只读：主进程重读 `.tower/comms/state.json` 并回传快照。
+            // **必须用返回值就地回写 runtime** —— 主进程只在实质变化时推事件
+            //（`readAt` 刻意不进比较），无变化时不会有推送到达；不回写就
+            // 「点了没反应」、年龄也不归零（正是本仓库反复收口的假读数坑）。
+            const snap = await client.call<RemoteTowerSnapshot>(
+              'session.towerSnapshot',
+              { sessionId },
+              30_000,
+            );
+            const cur = useRemoteStore.getState().runtimeBySession[sessionId];
+            if (cur) setRuntime(sessionId, { ...cur, towerSnapshot: snap });
+          }}
+          separator={separator}
+        />
+      ),
+    },
+    {
+      id: 'shadow',
+      active: showShadowRefusalPill && !!shadowRefusal,
+      render: (separator) =>
+        shadowRefusal ? (
+          <ShadowGitPill sessionId={sessionId} refusal={shadowRefusal} separator={separator} />
+        ) : null,
+    },
+    {
+      id: 'ctx',
+      active: showCtxOverflowPill && !!ctxOverflow,
+      render: (separator) =>
+        ctxOverflow ? (
+          <ContextOverflowPill
+            sessionId={sessionId}
+            used={ctxOverflow.used}
+            size={ctxOverflow.size}
+            separator={separator}
+          />
+        ) : null,
+    },
+    {
+      id: 'changes',
+      active: showChangesPill,
+      render: (separator) => (
+        <ChangesStatusPill
+          sessionId={sessionId}
+          entries={changes}
+          separator={separator}
+          onOpen={() => void openChangesSheet()}
+        />
+      ),
+    },
+  ];
+  const railsVis = useEnterLeave(anyRailSlotActive(railSlots), 200);
+
   // 列表尚未加载（F5 直达 / 重连中）：不能据此判定「已删除」。
   if (!listLoaded) {
     return (
@@ -5233,6 +5603,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   }
 
   // canOpenFileRef / streamCtx 已上移到早退分支之前（稳定身份 + 避免条件 hook）。
+
 
   return (
     <div className="flex h-full flex-col">
@@ -5560,348 +5931,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               pointerEvents: railsVis.leaving ? 'none' : undefined,
             }}
           >
-            {/* 合流行条：有待合流提交/冲突解决中时浮现 */}
-            {mergeBar && (
-              <div>
-                <button
-                  onClick={() => {
-                    haptics.impact('light');
-                    setMergeOpen(true);
-                  }}
-                  className="flex min-h-[34px] w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11.5px] transition active:bg-ink/[0.04]"
-                  style={{ color: 'var(--ink-faint)' }}
-                >
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                    {turnBusy ? (
-                      <BrandSpinner size={11} color="var(--accent)" />
-                    ) : (
-                      <GitMerge size={12} style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink-faint)' }} />
-                    )}
-                  </span>
-                  {/* 文案恒为合流状态：turnBusy 只换图标 */}
-                  <span
-                    className="min-w-0 flex-1 truncate font-medium"
-                    style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink)' }}
-                  >
-                    {mergeBar.mergeInProgress ? t('worktreeMergeBarConflict') : t('worktreeMergeBarPending', { n: mergeBar.totalAhead })}
-                  </span>
-                  <span className="ml-auto flex shrink-0 items-center gap-1.5 font-medium" style={{ color: 'var(--accent)' }}>
-                    <span className="shrink-0">{t('worktreeMergeOpen')}</span>
-                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                      <ChevronRight size={12} className="shrink-0" />
-                    </span>
-                  </span>
-                </button>
-              </div>
-            )}
-            {/* 定时任务去向行条（桌面 CronRail 同构）：fork / 切引擎产物的一次性把关，
-                整行点按呼起底部抽屉（三个去向动作由主进程原子处理）。 */}
-            {cronRail && (
-              <CronRail
-                sessionId={sessionId}
-                separator={queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showShadowRefusalPill || showChangesPill}
-              />
-            )}
-            {queueVis.mounted && (
-              <div
-                className={queueVis.leaving ? 'rail-row-out' : ''}
-                style={{
-                  borderTop: (mergeBar || cronRail) ? '1px solid color-mix(in srgb, var(--line) 40%, transparent)' : undefined,
-                  pointerEvents: queueVis.leaving ? 'none' : undefined,
-                }}
-              >
-            {/* 队列明细：图标槽定宽 20px 居中 */}
-            <div key={queueBump} className="queue-bump flex min-h-[34px] items-center px-3 py-1.5 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-              <button
-                type="button"
-                onClick={() => {
-                  haptics.impact('light');
-                  setQueueExpanded((v) => !v);
-                }}
-                className="flex min-w-0 flex-1 items-center gap-1.5 text-left active:bg-ink/[0.04] active:opacity-90 transition rounded-lg"
-                aria-expanded={queueExpanded}
-              >
-                <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-soft">
-                  <Clock size={12} />
-                </span>
-                <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-                  等待发送 {shownQueue.length}
-                </span>
-                {!queueExpanded && shownQueue[0] && (
-                  <span className="min-w-0 max-w-[50%] truncate text-ink-soft">{shownQueue[0].text}</span>
-                )}
-                <span className="min-w-0 flex-1" />
-                <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
-                  <ChevronRight
-                    size={12}
-                    className={`shrink-0 transition-transform duration-200 ${queueExpanded ? 'rotate-90' : ''}`}
-                  />
-                </span>
-              </button>
-            </div>
-            <div className={`collapsible ${queueExpanded ? 'open' : ''}`}>
-              <div>
-                <div className="max-h-40 overflow-y-auto px-3 pb-0.5" onTouchMove={onQueueTouchMove} onTouchEnd={onQueueTouchEnd} onTouchCancel={onQueueTouchCancel}>
-                  {displayQueue.map((q, i) => {
-                    const isLeaving = leavingIds.has(q.id) || !curQueueIds.has(q.id);
-                    const isDispatched = dispatchedIdsRef.current.has(q.id);
-                    const animClass = isLeaving ? (isDispatched ? 'queue-row-dispatch' : 'queue-row-out') : 'queue-row-in';
-                    const steering = q.steering || steeringId === q.id;
-                    return (
-                      <div
-                        key={q.id}
-                        ref={(el) => {
-                          rowRefs.current[i] = el;
-                        }}
-                        className={`${animClass} flex items-center gap-1.5 py-0.5 text-[11.5px] overflow-hidden`}
-                        style={{
-                          pointerEvents: isLeaving ? 'none' : undefined,
-                          transform: dragIndex === i ? `translateY(${dragDy}px)` : undefined,
-                          opacity: isLeaving ? undefined : dragIndex === i ? 0.6 : 1,
-                        }}
-                      >
-                        <button
-                          onTouchStart={(e) => onGripTouchStart(e, i)}
-                          className="flex h-5 w-5 shrink-0 cursor-grab items-center justify-center self-center rounded active:opacity-60"
-                          style={{ color: 'var(--ink-faint)', touchAction: 'none' }}
-                          aria-label="拖动排序"
-                        >
-                          <GripVertical size={13} />
-                        </button>
-                        <span className="min-w-0 flex-1 truncate leading-[20px]" style={{ color: 'var(--ink)' }}>
-                          {q.text}
-                        </span>
-                        {!!q.goal && (
-                          <span className="flex shrink-0 items-center self-center rounded px-1 py-0.5 text-[10px]" style={{ background: 'var(--bg-panel)', color: 'var(--accent)' }}>
-                            <Target size={10} />
-                          </span>
-                        )}
-                        {!!q.imageCount && (
-                          <span className="flex shrink-0 items-center gap-1 self-center rounded px-1 py-0.5 text-[10px]" style={{ background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}>
-                            <Paperclip size={10} className="translate-y-[0.5px]" />
-                            {q.imageCount}
-                          </span>
-                        )}
-                        {!!q.documentCount && (
-                          <span className="flex shrink-0 items-center gap-1 self-center rounded px-1 py-0.5 text-[10px]" style={{ background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}>
-                            <FileText size={10} className="translate-y-[0.5px]" />
-                            {q.documentCount}
-                          </span>
-                        )}
-                        {steering && (
-                          <span className="flex shrink-0 items-center gap-1 self-center text-[11px]" style={{ color: 'var(--accent)' }}>
-                            <BrandSpinner size={11} color="var(--accent)" />
-                            引导中…
-                          </span>
-                        )}
-                        {q.steering && steerCancelCapable ? (
-                          steeringId === q.id || q.steerAcked === false || cancellingId === q.id ? (
-                            <button
-                              disabled
-                              className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 disabled:opacity-40"
-                              style={{ color: 'var(--ink-faint)' }}
-                              aria-label="引导中"
-                            >
-                              <BrandSpinner size={12} color="var(--accent)" />
-                            </button>
-                          ) : (
-                            <button
-                              disabled={cancellingId !== null}
-                              onClick={() => void cancelQueuedItem(q)}
-                              className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60 disabled:opacity-40"
-                              style={{ color: 'var(--ink-faint)' }}
-                              aria-label="撤回引导"
-                            >
-                              <X size={12} />
-                            </button>
-                          )
-                        ) : (
-                          <button
-                            disabled={steeringId !== null || q.steering}
-                            onClick={() => void steerQueuedItem(q)}
-                            className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60 disabled:opacity-40"
-                            style={{ color: 'var(--ink-faint)' }}
-                            aria-label="引导"
-                          >
-                            <ArrowUp size={12} className="rotate-45" />
-                          </button>
-                        )}
-                        {/* 引导中的行隐藏编辑/删除（与桌面 Composer 同口径）：引擎侧
-                            仍持有该条 steer，本地删掉会「界面没了、引擎照样消费」
-                            （幽灵回显）；撤回成功（steering 清掉）后恢复。 */}
-                        {!steering && (
-                          <>
-                            <button
-                              onClick={() => editQueuedItem(q)}
-                              className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60"
-                              style={{ color: 'var(--ink-faint)' }}
-                              aria-label="编辑"
-                            >
-                              <Pencil size={12} />
-                            </button>
-                            <button
-                              onClick={() => void deleteQueuedItem(q)}
-                              className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60"
-                              style={{ color: 'var(--ink-faint)' }}
-                              aria-label="删除"
-                            >
-                              <Trash2 size={12} />
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
-              </div>
-            )}
-            {/* 待办行条（桌面 PlanWidget 同构）：存在待办清单时浮现，支持折叠展开与关闭 */}
-            {showPlanPill && (
-              <PlanWidget
-                sessionId={sessionId}
-                messages={messages}
-                running={sessionRunning}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted}
-              />
-            )}
-            {hasRace && <MobileRaceStatusPill sessionId={sessionId} onOpenFile={canOpenFileRef} />}
-            {workflowHasWorkflow && (
-              <WorkflowRailPill 
-                sessionId={sessionId} 
-                messages={msgWindow.items}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace}
-                onLocate={(msgId) => {
-                  // 走定位事务机（含让位闸门/闪烁高亮/贴底打断），与提问跳转同通道；
-                  // 旧实现查的 data-message-id 属性在本端 DOM 上不存在，恒 no-op。
-                  beginJumpToMessage(msgId, { align: 'center' });
-                }}
-              />
-            )}
-            {backgroundHasTasks && (
-              <BackgroundRailPill
-                sessionId={sessionId}
-                messages={msgWindow.items}
-                tasks={runtime?.backgroundTasks}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || workflowHasWorkflow}
-                onLocate={(msgId) => beginJumpToMessage(msgId, { align: 'center' })}
-              />
-            )}
-            {/* Goal 状态横条贴输入卡最近（composer 级状态） */}
-            {showGoalPill && (
-              <GoalStatusPill
-                sessionId={sessionId}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || workflowHasWorkflow || backgroundHasTasks}
-                onEdit={(objective) => {
-                  // 编辑 = 回填目标到输入框并进入目标模式，改完点发送即更新 Goal
-                  //（桌面 GoalBar onEdit 同语义）；能力守卫防困在无出口的目标模式。
-                  setInput(objective);
-                  if (goalCapable) setGoalMode(true);
-                  setTimeout(() => {
-                    const textarea = inputRef.current;
-                    if (textarea) {
-                      textarea.focus();
-                      textarea.setSelectionRange(objective.length, objective.length);
-                    }
-                  }, 50);
-                }}
-              />
-            )}
-            {/* 画面观测行条：acting 浮现、结束后驻留 30s 定格态，整行点按开观测层。 */}
-            {showLivePill && (
-              <LiveScreenPill
-                sessionId={sessionId}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || workflowHasWorkflow || backgroundHasTasks || showGoalPill}
-                onOpen={() => setShowLive(true)}
-              />
-            )}
-            {/* 塔（Tower）行条（桌面 TowerRail 同构）：会话级后台编排态势，
-                排在赛马之后、影子 git 判拒之前（与桌面同一相对位置）。 */}
-            {showTowerPill && (
-              <TowerPill
-                sessionId={sessionId}
-                tower={towerActive}
-                snapshot={towerSnapshot}
-                runningMembers={runtime?.towerRunning ?? 0}
-                onReport={() => {
-                  // 与桌面同一自然语言投递（塔没有 REST 面，官方 TUI/Web 也是
-                  // 让 agent 自己去调 TowerStatus —— 不自己发明塔的 API）。
-                  void client
-                    .call(
-                      'session.send',
-                      {
-                        sessionId,
-                        text: 'Report the current tower status: call TowerStatus and give a compact summary.',
-                      },
-                      60_000,
-                    )
-                    .catch(() => showToast(translate('failed')));
-                }}
-                onTeardown={() => {
-                  // 与桌面同一条自然语言投递（官方 /tower teardown 也是这么做的）：
-                  // 引擎的 TowerTeardown 保护在跑成员的 worktree（force 也不可覆盖）、
-                  // 保留分支与 .tower/comms/，故不是破坏性操作。
-                  void client
-                    .call(
-                      'session.send',
-                      {
-                        sessionId,
-                        text: 'Tear down the tower: call TowerTeardown and report what it did. It refuses to destroy dirty worktrees unless forced.',
-                      },
-                      60_000,
-                    )
-                    .catch(() => showToast(translate('failed')));
-                }}
-                onLoadInbox={() =>
-                  // 只读投影：主进程读 `.tower/comms/inbox/*.md`，**不写盘、不标已读**
-                  //（引擎的已读水位线只由 TowerInbox 工具推进）。
-                  client.call<RemoteTowerInboxView>('session.towerInbox', { sessionId }, 30_000)
-                }
-                onRefresh={async () => {
-                  // 只读：主进程重读 `.tower/comms/state.json` 并回传快照。
-                  // **必须用返回值就地回写 runtime** —— 主进程只在实质变化时推事件
-                  //（`readAt` 刻意不进比较），无变化时不会有推送到达；不回写就
-                  // 「点了没反应」、年龄也不归零（正是本仓库反复收口的假读数坑）。
-                  const snap = await client.call<RemoteTowerSnapshot>(
-                    'session.towerSnapshot',
-                    { sessionId },
-                    30_000,
-                  );
-                  const cur = useRemoteStore.getState().runtimeBySession[sessionId];
-                  if (cur) setRuntime(sessionId, { ...cur, towerSnapshot: snap });
-                }}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || workflowHasWorkflow || backgroundHasTasks || showGoalPill || showLivePill}
-              />
-            )}
-            {/* 影子 git 判拒行条（桌面 ShadowGitRail 同构）：工作区级能力状态，排变更条之前
-                （「能力缺失」先于「有改动」）；整行点按展开说明，左滑隐藏。 */}
-            {showShadowRefusalPill && shadowRefusal && (
-              <ShadowGitPill
-                sessionId={sessionId}
-                refusal={shadowRefusal}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || workflowHasWorkflow || backgroundHasTasks || showGoalPill || showLivePill || showTowerPill}
-              />
-            )}
-            {/* 上下文超窗行条（桌面 ContextOverflowRail 同构）：派生状态，整行点按
-                立即压缩，左滑隐藏；换回大窗口 / 压缩完成即自动消失。 */}
-            {showCtxOverflowPill && ctxOverflow && (
-              <ContextOverflowPill
-                sessionId={sessionId}
-                used={ctxOverflow.used}
-                size={ctxOverflow.size}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || workflowHasWorkflow || backgroundHasTasks || showGoalPill || showLivePill || showTowerPill || showShadowRefusalPill}
-              />
-            )}
-            {/* 变更行条：存在代码变更时浮现，整行点按直达变更抽屉；X 关闭后有新变更自动重现。 */}
-            {showChangesPill && (
-              <ChangesStatusPill
-                sessionId={sessionId}
-                entries={changes}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || workflowHasWorkflow || backgroundHasTasks || showGoalPill || showLivePill || showTowerPill || showShadowRefusalPill || showCtxOverflowPill}
-                onOpen={() => void openChangesSheet()}
-              />
-            )}
+            <RailStack slots={railSlots} />
           </div>
         )}
         <Lightbox

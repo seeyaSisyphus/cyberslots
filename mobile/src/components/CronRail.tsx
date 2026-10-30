@@ -19,6 +19,7 @@ import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { BrandSpinner } from './BrandSpinner';
+import { RailIconSlot, RailRowButton, RailShell } from './RailRow';
 import { Sheet } from './Sheet';
 import { engineDisplayLabel } from '@shared/types';
 import { cronTaskHasNoSchedule, describeCrons, describeOnce } from './cron/cronFmt';
@@ -78,18 +79,16 @@ export function CronRail({
   return (
     <>
       {view && (
-        <div style={{ borderTop: separator ? '1px solid color-mix(in srgb, var(--line) 40%, transparent)' : undefined }}>
-          <button
-            type="button"
+        <RailShell separator={separator}>
+          <RailRowButton
             onClick={() => {
               haptics.impact('light');
               setOpen(true);
             }}
-            className="flex min-h-[34px] w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11.5px] transition active:bg-ink/[0.04] active:opacity-90"
           >
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+            <RailIconSlot>
               <CalendarClock size={12} style={{ color: 'var(--accent)' }} />
-            </span>
+            </RailIconSlot>
             <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
               {t('cronRailTitle', { n: view.tasks.length })}
             </span>
@@ -98,12 +97,12 @@ export function CronRail({
             </span>
             <span className="ml-auto flex shrink-0 items-center font-medium" style={{ color: 'var(--accent)' }}>
               <span className="shrink-0">{t('cronRailAct')}</span>
-              <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+              <RailIconSlot>
                 <ChevronRight size={12} className="shrink-0" />
-              </span>
+              </RailIconSlot>
             </span>
-          </button>
-        </div>
+          </RailRowButton>
+        </RailShell>
       )}
       {shown && (
         <CronRailSheet

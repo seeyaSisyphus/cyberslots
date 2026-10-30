@@ -11,6 +11,7 @@ import { ArrowLeft, ArrowUpRight, Eye, MessageSquarePlus } from 'lucide-react';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { EngineIcon } from './EngineIcon';
+import { RailShell } from './RailRow';
 import { BrandSpinner } from './BrandSpinner';
 import { PlanetOrbit } from './PlanetOrbit';
 import RaceArtifactSheet from './RaceArtifactSheet';
@@ -392,10 +393,12 @@ function RaceHorseOrbitIcon({
   );
 }
 
-export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
+export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator = false }: {
   sessionId: string;
   /** 最终方案抽屉里的本地文件链接出口（宿主会话文件预览）；未传则链接不外跳、不动作。 */
   onOpenFile?: OpenLocalFile;
+  /** 上方还有别的行条时补单向顶线（契约 443；与其它行条同源，由 RailStack 下发）。 */
+  separator?: boolean;
 }): JSX.Element | null {
   const t = useT();
   const races = useRemoteStore((s) => s.races ?? EMPTY_RACES);
@@ -552,7 +555,7 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
   };
 
   return (
-    <div className="bg-bg-panel">
+    <RailShell separator={separator}>
       <div className="flex items-center gap-1.5 px-3 py-1.5 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
         <button
           type="button"
@@ -701,7 +704,7 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
                   <div
                     key={role}
                     onClick={handleOpenRace}
-                    className="flex items-center gap-2 rounded-lg px-2 py-1 text-[11px] active:bg-bg-hover cursor-pointer"
+                    className="flex items-center gap-2 rounded-lg px-2 py-1 text-[11px] active:opacity-70 transition cursor-pointer"
                   >
                     {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
                     <span className="shrink-0 font-semibold" style={{ color: 'var(--ink)' }}>
@@ -756,6 +759,6 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
           onOpenFile={onOpenFile}
         />
       )}
-    </div>
+    </RailShell>
   );
 }

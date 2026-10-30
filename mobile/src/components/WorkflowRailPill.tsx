@@ -2,7 +2,7 @@
  * WorkflowRailPill — 移动端 Workflow 状态行条（输入框上方 TopRails）。
  *
  * 样式遵循 rails 行条范式（GoalStatusPill / ChangesStatusPill 同款）：
- *  - 20px 定宽居中图标槽（h-5 w-5），专属 Infinity 莫比乌斯环工作流图标（进行中为 BrandSpinner）
+ *  - 20px 定宽居中图标槽（h-5 w-5），专属 Infinity 莫比乌斯环工作流图标（进行态在外侧叠星芒环绕，不遮图标）
  *  - 融入 TopRails 整体面板，零嵌套框、零多余圆角与外边框
  *  - 方案 A 极简高信噪比排版：左侧名字 + 轻量角标，中间弹性留白，右侧核心完成度 + 状态微标 + 单一箭头
  *  - 交互心智：只看不跳、零视口破坏。点按整行直接呼起全景贴底抽屉（Sheet），抽屉内完整挂载
@@ -14,7 +14,7 @@ import { useMemo, useState } from 'react';
 import { ChevronDown, ChevronLeft, ChevronRight, Infinity, X } from 'lucide-react';
 
 import { useT } from '../i18n';
-import { BrandSpinner } from './BrandSpinner';
+import { RailIconSlot, RailOrbitIcon, RailRowButton, RailShell } from './RailRow';
 import type { WorkflowRailState } from '@shared/workflowRailState';
 import { computeWorkflowRailState } from '@shared/workflowRailState';
 import { workflowStatusTone, type WorkflowStatusTone } from '@shared/workflowStatus';
@@ -125,33 +125,20 @@ export default function WorkflowRailPill({
 
   return (
     <>
-      <div
-        className="bg-transparent"
-        style={separator ? { borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } : undefined}
-      >
-        <button
-          type="button"
+      <RailShell separator={separator}>
+        <RailRowButton
           onClick={() => {
             haptics.impact('light');
             setShowListOverview(false);
             setShowDetailSheet(true);
           }}
-          className="flex min-h-[34px] w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11.5px] transition active:bg-ink/[0.04] active:opacity-90"
+          ariaLabel="查看工作流全景"
           style={{ color: 'var(--ink-faint)' }}
-          aria-label="查看工作流全景"
         >
-          {/* 左侧 20px 居中图标槽：专属 Infinity 工作流莫比乌斯环图标（进行中为 BrandSpinner） */}
-          <span data-workflow-rail-icon="1" className="flex h-5 w-5 shrink-0 items-center justify-center">
-            {running ? (
-              <BrandSpinner size={12} color="var(--accent)" />
-            ) : (
-              <Infinity
-                size={13}
-                strokeWidth={2.2}
-                className={TONE_ICON_CLASS[tone]}
-              />
-            )}
-          </span>
+          {/* 左侧 20px 居中图标槽：专属 Infinity 莫比乌斯环**恒在**；进行态只在外侧叠星芒环绕（契约 49）。 */}
+          <RailOrbitIcon running={running} attrs={{ 'data-workflow-rail-icon': '1' }}>
+            <Infinity size={13} strokeWidth={2.2} className={TONE_ICON_CLASS[tone]} />
+          </RailOrbitIcon>
 
           {/* 名字区：充足横向视口，超长自然截断 */}
           <span className="min-w-0 truncate font-medium" style={{ color: 'var(--ink)' }}>
@@ -177,11 +164,11 @@ export default function WorkflowRailPill({
           </div>
 
           {/* 统一的方向指示符：整行点按呼起全景抽屉 */}
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
+          <RailIconSlot className="text-ink-faint">
             <ChevronRight size={12} className="shrink-0" />
-          </span>
-        </button>
-      </div>
+          </RailIconSlot>
+        </RailRowButton>
+      </RailShell>
 
       {/* 工作流全景抽屉（Sheet）：完整承载 WorkflowCard 与子代理下钻 */}
       <Sheet

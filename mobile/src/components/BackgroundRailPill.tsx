@@ -31,7 +31,7 @@ import {
 import type { RemoteBackgroundTask, ToolCallStatus } from '../rpc/protocol';
 import { useT, type MobileMsgKey } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
-import { BrandSpinner } from './BrandSpinner';
+import { RailChevron, RailIconSlot, RailOrbitIcon, RailRowButton } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { haptics } from '../services/haptics';
 
@@ -298,24 +298,18 @@ export default function BackgroundRailPill({
       separator={separator}
       style={{ background: 'transparent' }}
     >
-      <button
-        type="button"
+      <RailRowButton
+        expanded={open}
+        ariaLabel={open ? t('bgRailCollapse') : t('bgRailExpand')}
+        style={{ color: 'var(--ink-faint)' }}
         onClick={() => {
           haptics.impact('light');
           setOpen((v) => !v);
         }}
-        className="flex min-h-[34px] w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11.5px] transition active:bg-ink/[0.04] active:opacity-90"
-        style={{ color: 'var(--ink-faint)' }}
-        aria-expanded={open}
-        aria-label={open ? t('bgRailCollapse') : t('bgRailExpand')}
       >
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center text-accent">
-          {activeCount > 0 ? (
-            <BrandSpinner size={12} color="var(--accent)" />
-          ) : (
-            <Activity size={12} strokeWidth={2} />
-          )}
-        </span>
+        <RailOrbitIcon running={activeCount > 0} className="text-accent">
+          <Activity size={12} strokeWidth={2} />
+        </RailOrbitIcon>
         <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
           {t('bgRailTitle')}
         </span>
@@ -335,13 +329,8 @@ export default function BackgroundRailPill({
             {fmtDurationShort(current.elapsedMs)}
           </span>
         )}
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
-          <ChevronRight
-            size={12}
-            className={`shrink-0 transition-transform duration-200 ${open ? 'rotate-90' : ''}`}
-          />
-        </span>
-      </button>
+        <RailChevron expanded={open} />
+      </RailRowButton>
 
       {/* 原地展开：使用 .collapsible 实现平滑手风琴折叠展开，零视口破坏 */}
       <div className={`collapsible ${open ? 'open' : ''}`}>
@@ -361,12 +350,12 @@ export default function BackgroundRailPill({
                       haptics.impact('light');
                     }
                   }}
-                  className="flex w-full items-start gap-1.5 rounded-xl px-2 py-1.5 text-left text-[11.5px] transition active:bg-bg-hover"
+                  className="flex w-full items-start gap-1.5 rounded-xl px-2 py-1.5 text-left text-[11.5px] transition active:opacity-70"
                   style={{ color: 'var(--ink)' }}
                 >
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center text-accent/80">
+                  <RailIconSlot className="text-accent/80">
                     {kindIcon(item.kind)}
-                  </span>
+                  </RailIconSlot>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 leading-5">
                       <span className="shrink-0 rounded-full bg-bg-active px-1.5 py-0.5 text-[9.5px] leading-none text-ink-faint">
@@ -394,9 +383,9 @@ export default function BackgroundRailPill({
                       </span>
                     )}
                     {item.messageId && (
-                      <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
+                      <RailIconSlot className="text-ink-faint">
                         <ChevronRight size={12} className="shrink-0" />
-                      </span>
+                      </RailIconSlot>
                     )}
                   </div>
                 </button>

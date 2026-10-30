@@ -86,6 +86,16 @@
       "copyRunTokens": 40
     },
     {
+      "name": "RailStack",
+      "shared": "src/shared-ui/components/RailStack.tsx",
+      "desktop": "src/renderer/src/components/RailStack.tsx",
+      "mobile": "mobile/src/components/RailStack.tsx",
+      "exports": ["RailStack"],
+      "extraExports": ["anyRailSlotActive", "visibleRailSlots"],
+      "wrapperBudget": { "lines": 8, "statements": 3, "tokens": 60 },
+      "copyRunTokens": 40
+    },
+    {
       "name": "AgentOrbitRing",
       "shared": "src/shared-ui/components/AgentOrbitRing.tsx",
       "desktop": "src/renderer/src/components/AgentOrbitRing.tsx",

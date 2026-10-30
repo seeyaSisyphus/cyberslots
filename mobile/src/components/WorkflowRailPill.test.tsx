@@ -128,7 +128,7 @@ describe('WorkflowRailPill', () => {
     expect(drawer?.querySelector('button[aria-label="定位到对话中的卡片"]')).toBeNull();
     expect(host.querySelector('button[aria-label="定位到卡片"]')).toBeNull();
   });
-  it('运行中状态：左侧呈现 BrandSpinner，右侧计数区严禁重复渲染第二个 loading（单一 loading 约束）', () => {
+  it('运行中状态：类别图标 ∞ 恒在，进行态只在它外侧叠星芒环绕；右侧计数区不再塞第二个 loading', () => {
     const live = makeWorkflowMsg('msg-live', 'live-workflow', 'in_progress', 3, 7);
     act(() => {
       root.render(React.createElement(WorkflowRailPill, {
@@ -138,10 +138,12 @@ describe('WorkflowRailPill', () => {
       }));
     });
 
-    // 左侧图标位必须呈现 BrandSpinner（带 .brand-sparkle）
+    // 左侧图标位：类别图标 ∞ 必须保留，星芒环绕叠在它外侧（契约 49：进行态不得覆盖类别图标）
     const iconSlot = host.querySelector('[data-workflow-rail-icon]');
     expect(iconSlot, '左侧图标槽必须存在').not.toBeNull();
-    expect(iconSlot?.querySelector('.brand-sparkle'), '左侧主状态位必须呈现 BrandSpinner 转圈').not.toBeNull();
+    expect(iconSlot?.querySelector('svg path:not(.brand-sparkle)'), '进行态必须仍能看到 ∞ 工作流字形').not.toBeNull();
+    expect(iconSlot?.querySelector('.engine-orbit-ring'), '进行态必须有外侧星轨').not.toBeNull();
+    expect(iconSlot?.querySelectorAll('.brand-sparkle').length, '三颗公转星芒').toBe(3);
 
     // 右侧计数区：仅展示 3/7 进度文本，严禁重复渲染第二个 BrandSpinner（契约 273）
     const countArea = host.querySelector('[data-workflow-rail-count]');

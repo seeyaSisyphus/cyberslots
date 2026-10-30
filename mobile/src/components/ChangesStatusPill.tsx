@@ -8,12 +8,13 @@
  * 20px 定宽居中图标槽（h-5 w-5）+ gap-1.5，右侧展示 +adds / −dels（真减号 U+2212）。
  */
 import { useState } from 'react';
-import { ChevronRight, FileCode2 } from 'lucide-react';
+import { FileCode2 } from 'lucide-react';
 
 import type { RemoteSessionChangeEntry } from '../rpc/protocol';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { changesSignature, resolveVisibleChanges } from '@shared/changesVisibility';
+import { RailChevron, RailIconSlot, RailRow, RailRowButton } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { haptics } from '../services/haptics';
 
@@ -71,18 +72,17 @@ export function ChangesStatusPill({
       separator={separator}
       style={{ background: 'transparent' }}
     >
-      <div className="flex min-h-[34px] items-center px-3 py-1.5 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-        <button
-          type="button"
+      <RailRow>
+        <RailRowButton
+          variant="bare"
           onClick={() => {
             haptics.impact('light');
             onOpen();
           }}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left active:bg-ink/[0.04] active:opacity-90 transition rounded-lg"
         >
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+          <RailIconSlot>
             <FileCode2 size={12} style={{ color: 'var(--ink-soft)' }} />
-          </span>
+          </RailIconSlot>
           <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
             {t('changesPillCount', { n: count })}
           </span>
@@ -93,11 +93,9 @@ export function ChangesStatusPill({
               {dels > 0 && <span style={{ color: 'var(--err)' }}>−{dels}</span>}
             </div>
           )}
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
-            <ChevronRight size={12} className="shrink-0" />
-          </span>
-        </button>
-      </div>
+          <RailChevron />
+        </RailRowButton>
+      </RailRow>
     </SwipeRail>
   );
 }

@@ -140,7 +140,7 @@ describe('WorkflowRail 桌面端', () => {
     });
     expect(document.body.querySelector('.fixed.inset-0.z-40')).toBeNull();
   });
-  it('运行中状态：左侧呈现 BrandSpinner，右侧计数区严禁重复渲染第二个 loading（单一 loading 约束）', () => {
+  it('运行中状态：类别图标 ∞ 恒在，进行态只在它外侧叠星芒环绕；右侧计数区不再塞第二个 loading', () => {
     const live = makeDesktopWorkflowMsg('wf-live', 'running-workflow', 'in_progress', 2, 5);
     useChatStore.setState((s) => ({
       ui: {
@@ -153,16 +153,18 @@ describe('WorkflowRail 桌面端', () => {
       root.render(React.createElement(WorkflowRail, { sessionId }));
     });
 
-    // 左侧图标位必须呈现 BrandSpinner（带 .brand-sparkle）
+    // 左侧图标位：类别图标 ∞ 必须保留，星芒环绕叠在它外侧（契约 49：进行态不得覆盖类别图标）
     const iconSlot = host.querySelector('[data-workflow-rail-icon]');
     expect(iconSlot, '左侧图标槽必须存在').not.toBeNull();
-    expect(iconSlot?.querySelector('.brand-sparkle'), '左侧主状态位必须呈现 BrandSpinner 转圈').not.toBeNull();
+    expect(iconSlot?.querySelector('svg path:not(.brand-sparkle)'), '进行态必须仍能看到 ∞ 工作流字形').not.toBeNull();
+    expect(iconSlot?.querySelector('.engine-orbit-ring'), '进行态必须有外侧星轨').not.toBeNull();
+    expect(iconSlot?.querySelectorAll('.brand-sparkle').length, '三颗公转星芒').toBe(3);
 
     // 右侧计数区：仅展示 2/5 进度文本，严禁重复渲染第二个 BrandSpinner（契约 273）
     const countArea = host.querySelector('[data-workflow-rail-count]');
     expect(countArea, '右侧计数区必须存在').not.toBeNull();
     expect(countArea?.textContent).toContain('2/5');
-    expect(countArea?.querySelector('.brand-sparkle'), '右侧计数区严禁再塞第二个 BrandSpinner').toBeNull();
+    expect(countArea?.querySelector('.brand-sparkle'), '右侧计数区严禁再塞第二个 loading 动效').toBeNull();
   });
 
 
@@ -238,7 +240,7 @@ describe('WorkflowRail 桌面端', () => {
 
   it('★ 失败态：行条红 ∞ + 红计数且不转圈，大窗顶栏与清单徽标均为「失败」', () => {
     // 能红点：恢复本地 `getRailTone`（无 failed 分支 → default 落在 running）时，
-    // 行条会出 BrandSpinner、计数走 accent；徽标三元的 else 分支会把 failed 显示成
+    // 行条会出星芒环绕、计数走 accent；徽标三元的 else 分支会把 failed 显示成
     // 琥珀「已中断」，`text-err` / 「失败」两条断言同时失败。
     const completed = makeDesktopWorkflowMsg('wf-old', 'alpha-workflow', 'completed', 4, 4, 1000);
     const failed = makeDesktopWorkflowMsg('wf-failed', 'failed-workflow', 'failed', 1, 2, 2000);
@@ -258,7 +260,7 @@ describe('WorkflowRail 桌面端', () => {
     expect(iconSlot, '行条图标槽必须可 scoped 定位').not.toBeNull();
     const iconSvg = iconSlot?.querySelector('svg');
     expect(iconSvg?.classList.contains('text-err'), 'failed 的 ∞ 必须是 text-err').toBe(true);
-    expect(iconSlot?.querySelector('.brand-sparkle'), 'failed 不得出现 BrandSpinner 转圈').toBeNull();
+    expect(iconSlot?.querySelector('.brand-sparkle'), 'failed 不得出现任何进行态星芒').toBeNull();
     const count = host.querySelector('[data-workflow-rail-count]');
     expect(count?.querySelector('span')?.className, 'failed 的计数必须是 text-err').toContain('text-err');
     expect(host.textContent).toContain('1/2');

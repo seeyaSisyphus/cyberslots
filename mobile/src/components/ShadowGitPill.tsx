@@ -12,12 +12,13 @@
  * gap-1.5，整行点按展开说明，左滑隐藏（SwipeRail）。
  */
 import { useState } from 'react';
-import { ChevronRight, ShieldAlert } from 'lucide-react';
+import { ShieldAlert } from 'lucide-react';
 
 import { shadowRefusalRender, shadowRefusalSignature } from '@shared/shadowGitNotice';
 import type { RemoteShadowRefusal } from '../rpc/protocol';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
+import { RailChevron, RailIconSlot, RailRow, RailRowButton } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { haptics } from '../services/haptics';
 
@@ -66,29 +67,24 @@ export function ShadowGitPill({
       style={{ background: 'transparent' }}
     >
       <div className="flex flex-col" style={{ color: 'var(--ink-faint)' }}>
-        <div className="flex min-h-[34px] items-center px-3 py-1.5 text-[11.5px]">
-          <button
-            type="button"
+        <RailRow>
+          <RailRowButton
+            variant="bare"
+            expanded={open}
             onClick={() => {
               haptics.impact('light');
               setOpen((v) => !v);
             }}
-            className="flex min-w-0 flex-1 items-center gap-1.5 text-left active:bg-ink/[0.04] active:opacity-90 rounded-lg transition"
           >
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center" style={{ color: 'var(--warn)' }}>
+            <RailIconSlot style={{ color: 'var(--warn)' }}>
               <ShieldAlert size={12} />
-            </span>
+            </RailIconSlot>
             <span className="min-w-0 flex-1 truncate font-medium" style={{ color: 'var(--ink)' }}>
               {t(key, params)}
             </span>
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
-              <ChevronRight
-                size={12}
-                className={`shrink-0 transition-transform duration-200 ${open ? 'rotate-90' : ''}`}
-              />
-            </span>
-          </button>
-        </div>
+            <RailChevron expanded={open} />
+          </RailRowButton>
+        </RailRow>
         <div className={`collapsible ${open ? 'open' : ''}`}>
           <div>
             <div className="px-3 pb-1.5 pl-[38px] text-[11px] leading-5">{t(hintKey)}</div>

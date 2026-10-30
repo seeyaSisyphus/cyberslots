@@ -104,6 +104,7 @@ import CronRail, { useCronRailState } from './CronRail';
 import TowerRail, { useTowerRailState } from './TowerRail';
 import { WorkflowRail, useWorkflowRailState } from './WorkflowRail';
 import { BackgroundRail, useBackgroundRailData } from './BackgroundRail';
+import { RailStack, type RailSlot } from './RailStack';
 import { resolveVisibleChanges } from '@shared/changesVisibility';
 import { useChangedFiles } from './workspace/WorkspacePanel';
 
@@ -1549,35 +1550,26 @@ export function TopRails({
   // 异步子代理；Workflow 仍由上面专属 rail 承载）。数据在 Composer 只取一次，
   // 组件只渲染不重复扫描（旧实现组件内再算一遍，每秒全量扫两趟）。
   const backgroundRail = useBackgroundRailData(sessionId);
-  if (
-    !hasQueue &&
-    !hasGoal &&
-    !hasPlan &&
-    !visibleChanges &&
-    !hasRace &&
-    !workflowRail &&
-    !backgroundRail &&
-    !mergeBar &&
-    !cronRail &&
-    !shadowRefusal &&
-    !ctxOverflow &&
-    !tower
-  )
-    return null;
+  // 行条栈注册表：**顺序 = 数组下标**；`active` 由节点自身推导（同一表达式，无法漂移）。
+  // 桌面行条自带 border-b 单向底线，不参与 separator 推导（手机端由 RailStack 下发）。
+  const slot = (id: string, node: JSX.Element | null | false | undefined): RailSlot => ({ id, active: !!node, render: () => node });
+  const railSlots: RailSlot[] = [
+    slot('merge', mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />),
+    slot('cron', cronRail && <CronRail sessionId={sessionId} />),
+    slot('queue', hasQueue && <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />),
+    slot('plan', hasPlan && <PlanWidget sessionId={sessionId} />),
+    slot('race', hasRace && <RaceStatusPill sessionId={sessionId} />),
+    slot('workflow', workflowRail && <WorkflowRail sessionId={sessionId} />),
+    slot('background', backgroundRail && <BackgroundRail sessionId={sessionId} data={backgroundRail} />),
+    slot('tower', tower && <TowerRail sessionId={sessionId} />),
+    slot('shadow', shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />),
+    slot('ctx', ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />),
+    slot('changes', visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} />),
+    slot('goal', hasGoal && <GoalBar sessionId={sessionId} onEdit={onEditGoal} />),
+  ];
   return (
-    <div className="mx-6 -mb-px overflow-hidden rounded-t-xl border border-b-0 border-line bg-bg-panel">
-      {mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />}
-      {cronRail && <CronRail sessionId={sessionId} />}
-      <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />
-      <PlanWidget sessionId={sessionId} />
-      <RaceStatusPill sessionId={sessionId} />
-      {workflowRail && <WorkflowRail sessionId={sessionId} />}
-      {backgroundRail && <BackgroundRail sessionId={sessionId} data={backgroundRail} />}
-      {tower && <TowerRail sessionId={sessionId} />}
-      {shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />}
-      {ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />}
-      {visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} />}
-      <GoalBar sessionId={sessionId} onEdit={onEditGoal} />
+    <div className="mx-6 -mb-px overflow-hidden empty:hidden rounded-t-xl border border-b-0 border-line bg-bg-panel">
+      <RailStack slots={railSlots} />
     </div>
   );
 }

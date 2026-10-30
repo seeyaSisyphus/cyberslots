@@ -16,6 +16,7 @@ import type { MobileMsgKey } from '../i18n/types';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
+import { RailIconSlot, RailRow, RailShell } from './RailRow';
 import { ConfirmDialog } from './ConfirmDialog';
 
 /** 计时锚点台账（模块级，按 sessionId）：换目标/快照值变化 → 重置外推基线；
@@ -171,14 +172,11 @@ export default function GoalStatusPill({
   );
 
   return (
-    <div
-      className="bg-transparent"
-      style={separator ? { borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } : undefined}
-    >
-      <div className="flex min-h-[34px] items-center gap-1.5 px-3 py-1.5 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+    <RailShell separator={separator}>
+      <RailRow>
+        <RailIconSlot>
           <Target size={12} style={{ color: active ? 'var(--accent)' : 'var(--ink-faint)' }} />
-        </span>
+        </RailIconSlot>
         <span className="shrink-0 font-medium leading-[20px]" style={{ color: 'var(--ink)' }}>
           {t(STATUS_KEY[goal.status] ?? 'goalPillActive')}
         </span>
@@ -218,7 +216,7 @@ export default function GoalStatusPill({
           haptics.impact('light');
           setDeleteOpen(true);
         }, true)}
-      </div>
+      </RailRow>
       {/* 引擎自报的「上次评估未通过」原因（claude active_goal.last_reason）：
           只在 active 时存在，是「还在推进」的状态说明而非终态；单行截断，
           完整原因进目标详情弹框（点目标正文）。 */}
@@ -277,6 +275,6 @@ export default function GoalStatusPill({
           </button>
         )}
       </ConfirmDialog>
-    </div>
+    </RailShell>
   );
 }

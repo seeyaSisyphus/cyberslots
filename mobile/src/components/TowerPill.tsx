@@ -39,7 +39,7 @@
  */
 
 import { Fragment, useState, type ReactNode } from 'react';
-import { ChevronRight, RefreshCw, X } from 'lucide-react';
+import { RefreshCw, X } from 'lucide-react';
 
 import {
   buildTowerRailView,
@@ -59,6 +59,7 @@ import { stampLabel } from '@shared/dates';
 import type { RemoteTowerInboxView, RemoteTowerSnapshot } from '../rpc/protocol';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
+import { RailChevron, RailIconSlot, RailRow, RailRowButton } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Sheet } from './Sheet';
@@ -193,18 +194,18 @@ export function TowerPill({
       style={{ background: 'transparent' }}
     >
       <div className="flex flex-col" style={{ color: 'var(--ink-faint)' }}>
-        <div className="flex min-h-[34px] items-center px-3 py-1.5 text-[11.5px]">
-          <button
-            type="button"
+        <RailRow>
+          <RailRowButton
+            variant="bare"
+            expanded={open}
             onClick={() => {
               haptics.impact('light');
               setOpen((v) => !v);
             }}
-            className="flex min-w-0 flex-1 items-center gap-1.5 text-left active:bg-ink/[0.04] active:opacity-90 rounded-lg transition"
           >
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center" style={{ color: 'var(--accent)' }}>
+            <RailIconSlot style={{ color: 'var(--accent)' }}>
               <TowerGlyph size={12} />
-            </span>
+            </RailIconSlot>
             <span className="shrink-0 font-medium leading-[20px]" style={{ color: 'var(--ink)' }}>
               {t('towerRailTitle')}
             </span>
@@ -229,14 +230,9 @@ export function TowerPill({
                 </Fragment>
               ))}
             </span>
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
-              <ChevronRight
-                size={12}
-                className={`shrink-0 transition-transform duration-200 ${open ? 'rotate-90' : ''}`}
-              />
-            </span>
-          </button>
-        </div>
+            <RailChevron expanded={open} />
+          </RailRowButton>
+        </RailRow>
         <div className={`collapsible ${open ? 'open' : ''}`}>
           <div>
             <div className="px-3 pb-1.5 pl-[38px] text-[11px] leading-5">

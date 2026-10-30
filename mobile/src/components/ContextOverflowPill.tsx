@@ -21,6 +21,7 @@ import { fmtTokens } from '@shared/format';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
+import { RailIconSlot, RailRow, RailRowButton } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { haptics } from '../services/haptics';
 
@@ -87,9 +88,10 @@ export function ContextOverflowPill({
       separator={separator}
       style={{ background: 'transparent' }}
     >
-      <div className="flex min-h-[34px] items-center px-3 py-1.5 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-        <button
-          type="button"
+      <RailRow>
+        <RailRowButton
+          variant="bare"
+          disabled={compacting}
           onClick={() => {
             if (compacting || !compactCapable) return;
             haptics.impact('light');
@@ -98,12 +100,10 @@ export function ContextOverflowPill({
               .catch(() => undefined)
               .finally(() => setCompacting(false));
           }}
-          disabled={compacting}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left active:bg-ink/[0.04] active:opacity-90 rounded-lg transition"
         >
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center" style={{ color: 'var(--warn)' }}>
+          <RailIconSlot style={{ color: 'var(--warn)' }}>
             <TriangleAlert size={12} />
-          </span>
+          </RailIconSlot>
           <span className="min-w-0 flex-1 truncate font-medium" style={{ color: 'var(--ink)' }}>
             {t('ctxOverflowRail', { used: fmtTokens(used), size: fmtTokens(size) })}
           </span>
@@ -116,10 +116,10 @@ export function ContextOverflowPill({
               <span>{compacting ? t('ctxOverflowCompacting') : t('ctxOverflowCompact')}</span>
             </span>
           )}
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+          <RailIconSlot>
             <ChevronRight size={12} className="shrink-0" />
-          </span>
-        </button>
+          </RailIconSlot>
+        </RailRowButton>
         {/* 「换大模型」第二条出路（桌面同构）：dsh/agy 不支持压缩时这是行条上
             唯一可行的出口（底栏模型胶囊虽然常驻，但契约 272 要求两条出路就地可达）。
             与整行压缩按钮**互为兄弟**（不嵌套）→ 点它不会冒泡到压缩；
@@ -135,7 +135,7 @@ export function ContextOverflowPill({
         >
           {t('ctxOverflowSwitch')}
         </button>
-      </div>
+      </RailRow>
     </SwipeRail>
   );
 }

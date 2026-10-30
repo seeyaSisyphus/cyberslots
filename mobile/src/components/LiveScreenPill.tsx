@@ -13,6 +13,7 @@ import { ChevronRight, Globe, Monitor } from 'lucide-react';
 import { useRemoteStore } from '../store/remoteStore';
 import type { RemoteToolActivity } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
+import { RailIconSlot, RailRowButton, RailShell } from './RailRow';
 import { haptics } from '../services/haptics';
 import { useT } from '../i18n';
 
@@ -52,25 +53,21 @@ export function LiveScreenPill({
       ? t('livePillBrowserRecent')
       : t('livePillComputerRecent');
   return (
-    <div
-      className="bg-transparent"
-      style={separator ? { borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } : undefined}
-    >
-      <button
+    <RailShell separator={separator}>
+      <RailRowButton
         onClick={() => {
           haptics.impact('light');
           onOpen();
         }}
-        className="flex min-h-[34px] w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11.5px] transition active:bg-ink/[0.04]"
         style={{ color: 'var(--ink-faint)' }}
       >
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+        <RailIconSlot>
           {kind === 'browser' ? (
             <Globe size={12} style={{ color: 'var(--accent)' }} />
           ) : (
             <Monitor size={12} style={{ color: 'var(--accent)' }} />
           )}
-        </span>
+        </RailIconSlot>
         <BrandSpinner size={11} color={acting ? 'var(--accent)' : 'var(--ink-faint)'} spinning={acting} />
         <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
           {label}
@@ -82,12 +79,12 @@ export function LiveScreenPill({
         )}
         <span className="ml-auto flex shrink-0 items-center gap-1.5 font-medium" style={{ color: 'var(--accent)' }}>
           <span className="shrink-0">{t('livePillOpen')}</span>
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center text-accent">
+          <RailIconSlot className="text-accent">
             <ChevronRight size={12} className="shrink-0" />
-          </span>
+          </RailIconSlot>
         </span>
-      </button>
-    </div>
+      </RailRowButton>
+    </RailShell>
   );
 }
 

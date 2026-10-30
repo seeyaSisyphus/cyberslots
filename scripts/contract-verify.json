@@ -124,6 +124,20 @@
         "src/shared/boardSessions.ts",
         "src/renderer/src/components/mission/**"
       ]
+    },
+    "492": {
+      "kind": "invariant",
+      "verify": [
+        "test/conformance/rails.conformance.test.ts",
+        "mobile/src/components/RailRow.test.tsx",
+        "src/shared-ui/components/RailStack.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/**",
+        "src/shared-ui/components/**",
+        "src/renderer/src/components/Composer.tsx",
+        "mobile/src/pages/SessionPage.tsx"
+      ]
     }
   }
 }

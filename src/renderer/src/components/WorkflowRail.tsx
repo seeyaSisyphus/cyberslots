@@ -127,16 +127,14 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
             setShowListOverview(false);
             setModalOpen(true);
           }}
-          className="flex min-w-0 flex-1 items-center gap-2 text-[12px] text-left transition hover:bg-bg-hover/50 rounded py-0.5 px-1"
+          className="flex min-w-0 flex-1 items-center gap-2 text-[12px] text-left transition hover:opacity-90"
           aria-label="workflow-status"
         >
-          {/* 左侧 16px 居中图标槽：专属 Infinity 工作流莫比乌斯环图标（进行中为 BrandSpinner） */}
-          <span data-workflow-rail-icon="1" className="flex h-4 w-4 shrink-0 items-center justify-center">
-            {/* 转圈只属于 running（图形信号），failed / canceled 用 ∞ + tone 色。 */}
-            {railTone === 'running' ? (
-              <BrandSpinner size={13} />
-            ) : (
-              <Infinity size={13} strokeWidth={2.2} className={TONE_ICON_CLASS[railTone]} />
+          {/* 左侧 16px 居中图标槽：专属 Infinity 莫比乌斯环**恒在**；进行态只在外侧叠星芒环绕（契约 49）。 */}
+          <span data-workflow-rail-icon="1" className="relative flex h-4 w-4 shrink-0 items-center justify-center">
+            <Infinity size={13} strokeWidth={2.2} className={TONE_ICON_CLASS[railTone]} />
+            {railTone === 'running' && (
+              <AgentOrbitRing size={24} radius={10} starSizes={[1.9, 1.5, 1.2]} strokeWidth={0.55} dashArray="1 2" />
             )}
           </span>
 

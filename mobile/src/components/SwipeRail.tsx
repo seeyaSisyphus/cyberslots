@@ -14,6 +14,7 @@ import { useRemoteStore } from '../store/remoteStore';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { RailHideIcon } from './RailDismissButton';
+import { RAIL_TOP_LINE } from './RailRow';
 
 export interface SwipeRailProps {
   children: ReactNode;
@@ -215,8 +216,8 @@ export function SwipeRail({
         // 分隔线只在需要时**追加**：写成 `borderTop: undefined` 会被 React 当作
         // 「清空该长属性」，把调用方 style 里传入的整体 border 一并抹掉
         //（首页赛马金卡就是这样丢描边的）。
-        ...(separator ? { borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } : null),
-        ...(separatorBottom && !dismissing ? { borderBottom: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } : null),
+        ...(separator ? { borderTop: RAIL_TOP_LINE } : null),
+        ...(separatorBottom && !dismissing ? { borderBottom: RAIL_TOP_LINE } : null),
       }}
     >
       {/* 底层动作区：右侧吸附展示的「隐藏」按钮 */}

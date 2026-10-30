@@ -25,7 +25,7 @@ import { deriveBackgroundTasks, isGenericBackgroundTask } from '@shared/backgrou
 import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
-import { BrandSpinner } from './brand';
+import { AgentOrbitRing } from './AgentOrbitRing';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { RailDismissButton } from './RailDismissButton';
 import { Tip } from './Tip';
@@ -172,8 +172,12 @@ export function BackgroundRail({
           className="flex min-w-0 flex-1 items-center gap-2 text-left"
           aria-label={open ? t('bgRailCollapse') : t('bgRailExpand')}
         >
-          <span className="flex h-4 w-4 shrink-0 items-center justify-center text-accent">
-            {runningCount > 0 ? <BrandSpinner size={13} /> : <Activity size={13} strokeWidth={2} />}
+          {/* 类别图标恒在；进行态只在外侧叠星芒环绕（契约 49：loading 不得覆盖类别图标）。 */}
+          <span className="relative flex h-4 w-4 shrink-0 items-center justify-center text-accent">
+            <Activity size={13} strokeWidth={2} />
+            {runningCount > 0 && (
+              <AgentOrbitRing size={24} radius={10} starSizes={[1.9, 1.5, 1.2]} strokeWidth={0.55} dashArray="1 2" />
+            )}
           </span>
           <span className="shrink-0 text-[12px] font-medium leading-[19px] text-ink">{t('bgRailTitle')}</span>
           {runningCount > 1 && (

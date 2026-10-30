@@ -5,7 +5,8 @@
  * 内容不变保持隐藏；待办真更新（增删改条目/状态翻转）或新回合起跑后自动重新出现。
  */
 import { useRef, useState } from 'react';
-import { ChevronRight, Circle, CircleCheck, ListTodo } from 'lucide-react';
+import { Circle, CircleCheck, ListTodo } from 'lucide-react';
+import { RailChevron, RailOrbitIcon, RailRow, RailRowButton } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import type { RemoteMessage } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
@@ -79,19 +80,18 @@ export function PlanWidget({
       separator={separator}
       style={{ background: 'transparent' }}
     >
-      <div className="flex min-h-[34px] items-center px-3 py-1.5 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-        <button
-          type="button"
+      <RailRow>
+        <RailRowButton
+          variant="bare"
+          expanded={open}
           onClick={() => {
             haptics.impact('light');
             setOpen((v) => !v);
           }}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left active:bg-ink/[0.04] active:opacity-90 transition rounded-lg"
-          aria-expanded={open}
         >
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
-            {running ? <BrandSpinner size={12} color="var(--accent)" /> : <ListTodo size={12} />}
-          </span>
+          <RailOrbitIcon running={running} className="text-ink-faint">
+            <ListTodo size={12} />
+          </RailOrbitIcon>
           <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
             {t('todoLabel')}
           </span>
@@ -99,14 +99,9 @@ export function PlanWidget({
           <span className="shrink-0 font-mono text-[11px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
             {done}/{plan.entries.length}
           </span>
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
-            <ChevronRight
-              size={12}
-              className={`shrink-0 transition-transform duration-200 ${open ? 'rotate-90' : ''}`}
-            />
-          </span>
-        </button>
-      </div>
+          <RailChevron expanded={open} />
+        </RailRowButton>
+      </RailRow>
       {/* 原地展开：使用 collapsible 机制实现平滑动画过渡 */}
       <div className={`collapsible ${open ? 'open' : ''}`}>
         <div>
