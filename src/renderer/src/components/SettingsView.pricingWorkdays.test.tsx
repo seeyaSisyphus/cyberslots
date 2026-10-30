@@ -198,8 +198,12 @@ describe('费率「非工作日全天谷价」', () => {
     // 徽标文案恒为「错峰」（列宽 4.5rem=72px，「错峰 · 非工作日」在中文折 2 行、
     // 英文折 4 行会把整行撑高）；日历条件改用语言无关的图标标记。
     expect(proRow!.textContent ?? '').toContain('错峰');
-    expect(proRow!.querySelector('svg.lucide-calendar-days'), '带日历的条目应出日历图标').toBeTruthy();
-    // 无错峰档的行：整行不含「错峰」，也不含日历标记
+    const offpeakSpan = proRow!.querySelector('span.relative.-top-px');
+    expect(offpeakSpan, '错峰文字应带 -top-px 光学校正以对齐行水平中轴').toBeTruthy();
+    expect(offpeakSpan!.textContent).toBe('错峰');
+    const calIcon = proRow!.querySelector('svg.lucide-calendar-days');
+    expect(calIcon, '带日历的条目应出日历图标').toBeTruthy();
+    expect(calIcon!.getAttribute('class') ?? '').toContain('top-[0.5px]');
     expect(kimiRow!.textContent ?? '').not.toContain('错峰');
     expect(kimiRow!.querySelector('svg.lucide-calendar-days')).toBeNull();
   });
