@@ -10,13 +10,10 @@
  *    在「不支持」时静默写系统（契约 392 / 166）。
  */
 
-/** 开机自启状态（IPC 返回形状，与 `@shared/ipc` 的 `LoginItemStatus` 逐字段一致）。 */
-export interface LoginItemStatus {
-  supported: boolean;
-  enabled: boolean;
-  isPackaged: boolean;
-  platform: string;
-}
+import type { LoginItemStatus } from '@shared/ipc';
+
+/** 开机自启状态直接复用 IPC 契约类型：字段漂移由 typecheck 抓住，不引运行时依赖。 */
+export type { LoginItemStatus };
 
 /**
  * 一个平台后端。

@@ -1,8 +1,8 @@
 /**
  * ChangeTracker 路径身份定向用例（契约 202/203）：
- *  - changePathKey（listMerged 合并键）按**路径形态**折叠 Windows 大小写；
- *  - dirKey（isGitInvisible 的 root 终止键）在 POSIX 上保留大小写 —— 旧实现
- *    无条件小写会把 `/Work` 与 `/work` 当成同一根，漏掉兄弟目录里的嵌套 git。
+ *  - `listMerged` 的合并键走共享 `pathKeyOf`：Windows 形态折叠大小写/分隔符；
+ *  - `isGitInvisible` 的 root 终止键同样走共享 `pathKeyOf`，POSIX 上保留大小写 ——
+ *    旧实现无条件小写会把 `/Work` 与 `/work` 当成同一根，漏掉兄弟目录里的嵌套 git。
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';

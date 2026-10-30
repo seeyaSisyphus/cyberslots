@@ -90,6 +90,8 @@ export function healAutostart(): void {
 /**
  * 兼容旧入口（`windowState` 历史导出）：Windows 登录项迁移，语义等价于 Windows 后端的 heal。
  * 新代码一律用 `healAutostart()`；保留它只为一行 re-export 不断旧导入。
+ *
+ * @deprecated 新代码请用 `healAutostart()`（启动期唯一门面入口）。
  */
 export function migrateLoginItem(): void {
   if (process.platform === 'win32') healAutostart();

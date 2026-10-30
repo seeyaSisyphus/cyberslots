@@ -242,7 +242,7 @@ export function setLinuxAutostartEnabled(enabled: boolean): boolean {
 }
 
 /**
- * 启动期幂等自愈（对齐 Windows 侧 `migrateLoginItem` 的定位）：
+ * 启动期幂等自愈（对齐 `autostart` 后端 `heal()` 的定位）：
  * 条目存在且处于启用态、但 `Exec` 与当前运行路径/参数不一致时（AppImage 升级后文件名
  * 变化、用户把 AppImage 挪了目录）重写为新路径；条目不存在或已被用户停用则一概不触碰
  * （不创建、不复活）。返回是否真的重写过，便于用例判别幂等性。
