@@ -14,9 +14,9 @@
  * 因此同一串路径在 Windows / Linux 上得到同一个答案 —— 这是断言能跨平台的前提，
  * 也让「Linux 上读 Windows 会话库」这类场景不再算出错的 slug / 错的身份键。
  *
- * 分隔符身份：**只有 win32 把 `\` 与 `/` 都当分隔符**。POSIX 上反斜杠是普通
- * 文件名字符（`/data/work\..\..\etc/passwd` 仍是 `/data/work/` 下的一个文件名），
- * 不能按 Windows 折叠成 `..` 逃逸。
+ * 分隔符身份：**只有 win32 把 `\` 与 `/` 都当分隔符**。POSIX 下反斜杠是普通文件名
+ * 字符：`/data/work\..\..\etc/passwd` 只是名字里含反斜杠的条目，不是 root 子路径里的
+ * 目录层级（其中的 `..` 不构成父级跳转），不能按 Windows 折叠成逃逸。
  *
  * Windows extended-length 前缀（`\\?\C:\…`、`\\?\UNC\…`）在这里剥离；
  * `\\?\Volume{GUID}\…` / `\\?\GLOBALROOT\…` 属设备命名空间，保持绝对路径原样，

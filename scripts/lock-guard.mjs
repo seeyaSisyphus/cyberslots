@@ -51,10 +51,11 @@
  *   import { assertOutputDirFree } from './lock-guard.mjs'
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { isDirectExecution } from './module-main.mjs';
 import { DEFAULT_PACK_TARGET, PACK_TARGETS, appOutDirNameFor, packTargetFor, resolvePackTarget } from './pack-target.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -108,8 +109,9 @@ export function normalizePath(p) {
  * **必须沿 `extends` 链解析**（2026-10-30 修复）：公共配置下沉后 `directories.output` 在
  * `electron-builder-base.yml` 里，平台文件不再自己声明 —— 只读平台文件会「恰好」回落 `dist`
  * 而掩盖问题；一旦公共配置换了输出目录，闸口就会继续探旧目录 → 占用状态下的破坏性打包放行。
- * 口径与 electron-builder 一致：`extends` 是**相对当前配置文件**的路径，可递归；父配置自己的
- * `directories.output` 覆盖孙辈。异常一律 fail closed（抛错，不回落默认值）：
+ * 口径与 electron-builder 的 `loadParentConfig` 一致：`extends` 是**相对项目根**的路径
+ * （app-builder-lib：`path.resolve(projectDir, spec)`，不是相对当前配置文件所在目录），可递归；
+ * 父配置自己的 `directories.output` 覆盖孙辈。异常一律 fail closed（抛错，不回落默认值）：
  *   · 根配置不存在 → 保留历史回落 `dist`（全新 checkout / 非打包仓库的调用面）；
  *   · 链上父配置读不到 / `extends` 形态不受支持（数组、空值）/ 成环 / 链过深 → 抛错点名。
  * 回落 `dist` 在这些情形下是**假绿温床**：builder 会按它解析出的输出目录落盘，闸口却按 `dist`
@@ -139,9 +141,9 @@ export function outputDirFromConfig(root, { configFile = DEFAULT_PACK_TARGET.con
     const parent = extendsTargetOf(yml);
     if (parent === null) return OUTPUT_DIR_FALLBACK; // 没有 output 也没有 extends：与 builder 默认口径一致
     if (!parent) {
-      throw new Error(`配置 ${current} 的 extends 形态不受支持（数组 / 空值）：只接受相对当前配置文件的路径，输出目录不可判定`);
+      throw new Error(`配置 ${current} 的 extends 形态不受支持（数组 / 空值）：只接受相对项目根的路径，输出目录不可判定`);
     }
-    current = resolve(dirname(current), parent);
+    current = resolve(root, parent);
   }
 }
 
@@ -662,6 +664,19 @@ function runSelftest() {
     failures.push(!caseLog(throws(() => appOutDirFrom(root)), '★ outputDirFromConfig 父配置缺失必须抛错（不得回落 dist）'));
     writeFileSync(join(root, 'electron-builder.yml'), 'extends:\n  - a.yml\n');
     failures.push(!caseLog(throws(() => appOutDirFrom(root)), '★ outputDirFromConfig extends 数组形态必须抛错（不支持就 fail closed）'));
+
+    // extends 相对**项目根**解析（app-builder-lib loadParentConfig: path.resolve(projectDir, spec)），
+    // 不是相对当前配置文件所在目录：子目录配置 + 根 base 必须认根 base，而不是去子目录找同名。
+    mkdirSync(join(root, 'configs'), { recursive: true });
+    writeFileSync(join(root, 'configs/electron-builder.yml'), 'extends: electron-builder-base.yml\n');
+    writeFileSync(join(root, 'configs/electron-builder-base.yml'), 'directories:\n  output: distWrong\n');
+    failures.push(
+      !caseLog(
+        outputDirFromConfig(root, { configFile: 'configs/electron-builder.yml' }) === 'distBase',
+        '★ extends 相对项目根解析（子目录配置不得按自身目录找父配置）',
+        outputDirFromConfig(root, { configFile: 'configs/electron-builder.yml' }),
+      ),
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -799,6 +814,40 @@ function runSelftest() {
     ),
   );
 
+  // ⑧ 入口判定：symlink / junction 路径下必须仍认出「这是在直接执行我」。
+  //    否则 `node <链接>/lock-guard.mjs --check` 会 exit 0 而一次探测都不做（静默空转）。
+  //    只造文件系统链接、不起真实进程 —— realpath 语义与入口一致。
+  const linkRoot = mkdtempSync(join(tmpBase, 'link-'));
+  try {
+    const linkPath = join(linkRoot, 'lock-guard-link.mjs');
+    let linked = true;
+    try {
+      symlinkSync(fileURLToPath(import.meta.url), linkPath);
+    } catch {
+      linked = false;
+    }
+    if (!linked) {
+      console.log('  ⏭  跳过 symlink 入口判定（当前账户无创建符号链接权限）');
+    } else {
+      // 真实启动形态：Node 按 realpath 载入模块（import.meta.url = 真实路径），
+      // 而 argv[1] 是用户给的链接路径 —— 判定必须为 true。
+      failures.push(
+        !caseLog(
+          isDirectExecution(import.meta.url, linkPath),
+          '★ symlink 路径下的入口判定仍为「直接执行」（否则 --check 静默空转）',
+        ),
+      );
+      failures.push(
+        !caseLog(
+          !isDirectExecution(import.meta.url, join(ROOT, 'scripts', 'dev.mjs')),
+          '其它脚本不得被误判为直接执行（入口判定不得放宽成永远 true）',
+        ),
+      );
+    }
+  } finally {
+    rmSync(linkRoot, { recursive: true, force: true });
+  }
+
   rmSync(tmpBase, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
 
   if (failures.some(Boolean)) {
@@ -811,8 +860,10 @@ function runSelftest() {
 
 /* ------------------------------------------------------------------ CLI */
 
-const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (invokedDirectly) {
+// 入口判定走 module-main（两侧 realpath 比较）：symlink / junction 启动时 argv[1] 是链接
+// 路径而 import.meta.url 是真实路径，字符串相等会让 `--check` **静默空转**（exit 0 但一次
+// 占用探测都没做）—— 那正是本闸口最不能出现的失败形态。
+if (isDirectExecution(import.meta.url, process.argv[1])) {
   if (process.argv.includes('--selftest')) {
     runSelftest();
   } else if (process.argv.includes('--check')) {

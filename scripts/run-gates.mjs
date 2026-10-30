@@ -734,22 +734,56 @@ async function cmdSelftest() {
     }
     // CI 的 platform 矩阵必须同时包含两个 runner：少一个 OS，platform 门禁就退化成
     // 单 OS 自证（跨平台结论不再成立），而 job 名 / 调用命令看起来仍然正确。
-    const matrixRunnersOf = (yml) =>
-      (/matrix:\s*[\s\S]*?os:\s*\[([^\]]*)\]/u.exec(yml)?.[1] ?? '')
+    //
+    // **必须限定在 platform job 块内取 matrix**：从整个 ci.yml 找第一个 `matrix:` / `os:`
+    // 会随 job 增删读错对象（将来别的 job 先出现矩阵，判据就会静默校验错 job）。
+    const jobBlockOf = (yml, job) => {
+      const lines = yml.split('\n');
+      const start = lines.findIndex((line) => new RegExp(`^  ${job}:\\s*$`, 'u').test(line));
+      if (start < 0) return '';
+      let end = lines.length;
+      for (let i = start + 1; i < lines.length; i += 1) {
+        if (/^  [A-Za-z0-9_-]+:\s*$/u.test(lines[i]) || /^\S/u.test(lines[i])) {
+          end = i;
+          break;
+        }
+      }
+      return lines.slice(start, end).join('\n');
+    };
+    const matrixRunnersOf = (block) =>
+      (/matrix:\s*[\s\S]*?os:\s*\[([^\]]*)\]/u.exec(block)?.[1] ?? '')
         .split(',')
         .map((os) => os.trim())
         .filter(Boolean);
-    const matrixOs = matrixRunnersOf(ciYml);
+    const platformJob = jobBlockOf(ciYml, 'platform');
+    if (!platformJob) problems.push('[selftest] CI 缺少 platform job 块（platform 矩阵判据无从核对）');
+    const matrixOs = matrixRunnersOf(platformJob);
     for (const runner of ['windows-latest', 'ubuntu-latest']) {
       if (!matrixOs.includes(runner)) {
         problems.push(`[selftest] CI platform 矩阵缺 ${runner}（实际：${matrixOs.join(', ') || '未声明 os 列表'}）`);
       }
     }
-    // 反例自检：合成一份只有单个 runner 的片段，判据必须判出缺项（否则「必在」是装饰性的）。
-    const singleRunner = matrixRunnersOf('jobs:\n  platform:\n    strategy:\n      matrix:\n        os: [windows-latest]\n');
-    const detectedMissing = ['windows-latest', 'ubuntu-latest'].filter((runner) => !singleRunner.includes(runner));
+    // 反例自检（可失败性）：① 只有单 runner 的 platform 块必须判出缺项；② 前面的 job
+    // 也有 matrix 时不得读错对象（判据必须落在 platform 块上）。
+    const syntheticSingle = [
+      'jobs:',
+      '  build:',
+      '    strategy:',
+      '      matrix:',
+      '        os: [macos-latest, windows-latest, ubuntu-latest]',
+      '  platform:',
+      '    strategy:',
+      '      matrix:',
+      '        os: [windows-latest]',
+      '',
+    ].join('\n');
+    const singleMatrix = matrixRunnersOf(jobBlockOf(syntheticSingle, 'platform'));
+    const detectedMissing = ['windows-latest', 'ubuntu-latest'].filter((runner) => !singleMatrix.includes(runner));
     if (detectedMissing.join() !== 'ubuntu-latest') {
       problems.push(`[selftest] 反例未被检出：单 runner 矩阵应判出缺 ubuntu-latest，实际 ${detectedMissing.join() || '未判出缺项'}`);
+    }
+    if (singleMatrix.includes('macos-latest')) {
+      problems.push(`[selftest] 矩阵判据读错了 job：取到 build 的 os 列表（${singleMatrix.join(', ')}）而不是 platform 块`);
     }
     // CI 各 lane 的并集必须覆盖 ci-all 的每一条门禁。
     const coverageGap = (laneAggregates, allGates) => {

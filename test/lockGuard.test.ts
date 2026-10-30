@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
@@ -158,7 +158,11 @@ describe('lock-guard：打包目标目录占用判据', () => {
   describe('输出目录沿 extends 链解析（契约 340）', () => {
     const withConfig = (files: Record<string, string>) => {
       const root = mkdtempSync(join(tmpdir(), 'cs-lockguard-extends-'));
-      for (const [name, body] of Object.entries(files)) writeFileSync(join(root, name), body);
+      for (const [name, body] of Object.entries(files)) {
+        const abs = join(root, name);
+        mkdirSync(dirname(abs), { recursive: true });
+        writeFileSync(abs, body);
+      }
       return root;
     };
 
@@ -185,6 +189,21 @@ describe('lock-guard：打包目标目录占用判据', () => {
         expect(outputDirFromConfig(root)).toBe('distBase');
         writeFileSync(join(root, 'mid.yml'), 'directories:\n  output: distMid\nextends: electron-builder-base.yml\n');
         expect(outputDirFromConfig(root)).toBe('distMid');
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('★ extends 相对**项目根**解析（与 app-builder-lib loadParentConfig 同口径）', () => {
+      const root = withConfig({
+        'electron-builder-base.yml': 'directories:\n  output: distBase\n',
+        'configs/electron-builder-base.yml': 'directories:\n  output: distWrong\n',
+        'configs/electron-builder.yml': 'extends: electron-builder-base.yml\n',
+      });
+      try {
+        // builder 用 path.resolve(projectDir, spec)，不是相对当前配置文件目录：
+        // 子目录配置必须认根 base（distBase），不能按 configs/ 找同名父配置（distWrong）。
+        expect(outputDirFromConfig(root, { configFile: 'configs/electron-builder.yml' })).toBe('distBase');
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

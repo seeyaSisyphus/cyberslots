@@ -67,7 +67,10 @@ describe('pathFlavor 身份键与比较', () => {
     expect(isPathWithin('/data/work/sub/../../etc/passwd', '/data/work')).toBe(false);
   });
 
-  it('跨 flavor 不可同键：POSIX 与 Windows 输入先比形态', () => {
+  it.skipIf(winHost)('跨 flavor 不可同键：POSIX 与 Windows 输入先比形态', () => {
+    // Windows 宿主一律 win32：`/work`、`/etc/passwd` 这些无盘符路径会被归到**当前盘根**
+    // （`C:\work`），于是 `C:/Work` 与 `/work` 变成同一位置、`/` 与 `\\` 也可能同键 ——
+    // 这些断言只在 POSIX 宿主成立（那时 `/work` 是独立的 POSIX 命名空间）。
     expect(isSamePath('\\\\', '/')).toBe(false);
     expect(isSamePath('\\', '/')).toBe(false);
     expect(isPathWithin('/etc/passwd', '\\\\')).toBe(false);
@@ -84,11 +87,18 @@ describe('pathFlavor 身份键与比较', () => {
     expect(relativePath('C:/Work', 'D:\\other\\a.ts')).toBe('D:\\other\\a.ts');
   });
 
-  it('relative 跨 flavor / 相对路径 fail closed', () => {
+  it('relative 相对路径 fail closed（跨宿主通用）', () => {
     expect(relativePath('C:/Work', 'app\\a.ts')).toBeUndefined();
-    expect(relativePath('C:/Work', '/Work/app')).toBeUndefined();
     expect(relativePath('/Work', 'app/a.ts')).toBeUndefined();
     expect(relativePath('relative', '/Work')).toBeUndefined();
+    // Windows 语义的同盘绝对路径：正常算出相对路径（不是 fail closed；两种宿主同答案）
+    expect((relativePath('C:/Work', 'C:/Work/app/a.ts') ?? '').split(/[\\/]/).join('/')).toBe('app/a.ts');
+  });
+
+  it.skipIf(winHost)('relative 跨 flavor fail closed（POSIX 宿主：/Work/app 是独立 POSIX 命名空间）', () => {
+    // Windows 宿主上一律 win32：`/Work/app` 先归到当前盘根（C:\Work\app），与 `C:/Work`
+    // 同盘 → 算得出 'app' 而非 undefined。故这条只在 POSIX 宿主断言。
+    expect(relativePath('C:/Work', '/Work/app')).toBeUndefined();
   });
 
   it('extended-length：盘符/UNC 剥前缀后同键；设备命名空间保持绝对', () => {
