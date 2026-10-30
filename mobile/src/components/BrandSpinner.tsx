@@ -7,14 +7,16 @@ import { starPath } from '@shared/starGlyphs';
 
 // 星芒 path 已下沉 @shared/starGlyphs（与 BrandHero / 桌面 brand.tsx 同一份）。
 
-// 全实例相位同步：把所有 brand-sparkle 动画的 startTime 钉到文档时间轴零点，
-// 避免页面上多个 spinner 挂载时间不同造成相位各异甚至重渲染跳变。
+// 全实例相位同步：把 brand-sparkle-pulse（三星芒脉冲）与 engine-orbit-rotate（星芒
+// 公转）的 startTime 一并钉到文档时间轴零点，避免页面上多个 spinner / 星芒环绕挂载
+// 时间不同造成相位各异甚至重渲染跳变。
 if (typeof document !== 'undefined') {
   document.addEventListener(
     'animationstart',
     (e) => {
       for (const anim of (e.target as Element).getAnimations?.() ?? []) {
-        if ((anim as CSSAnimation).animationName === 'brand-sparkle-pulse') anim.startTime = 0;
+        const name = (anim as CSSAnimation).animationName;
+        if (name === 'brand-sparkle-pulse' || name === 'engine-orbit-rotate') anim.startTime = 0;
       }
     },
     true,

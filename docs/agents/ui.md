@@ -112,6 +112,7 @@ loading 按上方决策树选型；状态指示必须按下表，**全应用同�
 - 面板横幅类等待（宽 ≥300px、高 ≥60px）必须用 `BrandHero`，不要塞 15px 以下的 BrandSpinner（三星过小会退化成「三个灰点」，无品牌辨识度）。
 - 暂停/停止态用 `<BrandSpinner spinning={false} />` 定格，不要让动画误导「仍在运行」。
 - 品牌动画不加 `prefers-reduced-motion` 降级——loading 是运行状态语义而非装饰（历史决策，勿「规范化」回来）。
+- **品牌星芒动画族全实例相位同步（强制）**：桌面 `brand.tsx` 与移动 `BrandSpinner.tsx` 的模块级 `animationstart` 监听必须把三星脉冲 `brand-sparkle-pulse` 与星轨公转 `engine-orbit-rotate` 的 `startTime` 一并钉到文档时间轴零点；新增任何品牌星芒动画类必须纳入同一监听，禁止在实例上用 `Date.now()` 等重算 `animation-delay`（重渲染会重定时导致漂移）。
 - 同一状态语义全应用必须同一表达（见「会话状态图标统一映射」），禁止一处 BrandSpinner、另一处呼吸灯圆点表达同一个「执行中」。
 - 进行态文字禁止把 `background-clip:text` / `-webkit-background-clip: text` 渐变遮罩直接挂到正文：遮罩绘制路径丢 LCD 亚像素抗锯齿，文字发虚。如需流光动效，一律用 `.activity-text` + `data-text` 双层流光（底层 `ink-faint` 实色文字保 LCD 清晰，`::after` 以 `content: attr(data-text)` 复制一层、只让这层高光 ramp 到 `--shimmer-hi` 走遮罩流光——全主题 `--shimmer-hi` 统一为 `var(--ink)` 主墨色拉开对比度，波形统一为 `38%~62%` 紧凑短光束搭配 `44%/56%` 处 `color-mix 60%` 双翼羽化，光斑聚拢在 2~3 字符宽轻盈掠过，杜绝过宽大面积发黑或窄尖峰闪黑带）并搭配 BrandSpinner。进行态文字一律中性墨配色、不用金色。思考深度等静态配置文字严禁挂载流光动效（动效专属于在途进行态）；思考深度各档位（含最大档）双端同构统一采用中性墨色（`text-ink-soft`，与普通档完全一致），不加粗（保持 `font-medium`）、不带金色、无流光动效，界面克制纯净。
 - BrandSpinner 内部默认绑定品牌主体色（`var(--accent)`），无需调用方手动传参；仅在定制语义（实色按钮 `color="#fff"`、警告 `text-warn`、错误 `text-err`、定格 `text-ink-faint` 或大占位 `var(--brand-star)`）时显式覆盖；文字与图标混排时，文字保持中性墨色流光，图标保持金色主体色，严禁把 BrandSpinner 与文字打包置于同色深灰容器中。

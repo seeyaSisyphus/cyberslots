@@ -68,6 +68,22 @@ describe('BrandSpinner 移动端品牌星芒加载组件', () => {
     await act(async () => root.unmount());
   });
 
+  it('动画起跑时把三星芒脉冲与星芒公转的 startTime 一并钉零（多实例时钟同步）', () => {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+    document.body.appendChild(el);
+    const pulse = { animationName: 'brand-sparkle-pulse', startTime: 123 };
+    const orbit = { animationName: 'engine-orbit-rotate', startTime: 456 };
+    const other = { animationName: 'card-sweep', startTime: 789 };
+    Object.defineProperty(el, 'getAnimations', { value: () => [pulse, orbit, other] });
+
+    el.dispatchEvent(new Event('animationstart'));
+
+    expect(pulse.startTime, '三星芒脉冲必须钉零').toBe(0);
+    expect(orbit.startTime, '星芒公转必须钉零（移动端首页多卡片同相）').toBe(0);
+    expect(other.startTime, '无关动画不得被重定时').toBe(789);
+    el.remove();
+  });
+
   it('spinning=false 时移除 brand-sparkle 动画类定格', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);

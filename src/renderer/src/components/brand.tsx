@@ -56,17 +56,19 @@ export function BrandMark({ size = 16, className = '' }: BrandProps): JSX.Elemen
  * spinning=false 时定格为静态三星（用于暂停/停止态，避免误导仍在运行）。
  */
 // 全实例相位同步：CSS 动画默认从各自挂载时刻起跑，页面上多个 spinner（侧栏每行
-// 一个）相位各自为战；曾用渲染时刻 Date.now() 锚定负 delay，但渲染→动画启动有
-// 间隙、且重渲染重算 delay 会重定时，实测仍会漂移。改为：delay 只留固定错峰
-// （0/0.4/0.8s，负值保证起始即错峰、不会先齐亮一闪），再由下面的 animationstart
-// 监听把所有 brand-sparkle 动画的 startTime 钉到文档时间轴零点 —— 无限动画钉同
-// 一起点即恒同相，与挂载/重渲染时刻彻底无关。
+// 一个）与多个天体星轨（会话卡片/折叠组头/赛马泳道）相位各自为战；曾用渲染时刻
+// Date.now() 锚定负 delay，但渲染→动画启动有间隙、且重渲染重算 delay 会重定时，
+// 实测仍会漂移。改为：delay 只留固定错峰（0/0.4/0.8s，负值保证起始即错峰、不会
+// 先齐亮一闪），再由下面的 animationstart 监听把 brand-sparkle-pulse（三星芒脉冲）
+// 与 engine-orbit-rotate（星芒公转）的 startTime 一并钉到文档时间轴零点 —— 无限动画
+// 共用同一起点即恒同相，与挂载/重渲染时刻彻底无关。
 if (typeof document !== 'undefined') {
   document.addEventListener(
     'animationstart',
     (e) => {
       for (const anim of (e.target as Element).getAnimations?.() ?? []) {
-        if ((anim as CSSAnimation).animationName === 'brand-sparkle-pulse') anim.startTime = 0;
+        const name = (anim as CSSAnimation).animationName;
+        if (name === 'brand-sparkle-pulse' || name === 'engine-orbit-rotate') anim.startTime = 0;
       }
     },
     true,

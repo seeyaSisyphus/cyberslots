@@ -1,5 +1,36 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-10-30 追加（星芒环绕与三星脉冲全实例相位时钟同步 —— `engine-orbit-rotate` 公转纳入 `animationstart` 钉零 · 首页会话卡 / 位置组组头 / 输入框上方行条星芒恒同相，功能设计遗漏收口，详见 [04-features/04-22-brand-loading.md](04-features/04-22-brand-loading.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户此前反馈移动端首页多张 running 会话卡片的金色星芒环绕角度各不相同，并追问「输入框上面 rail 的星芒同步了吗」。根因是 §4.22 已收口的全局相位同步只规划了三星脉冲 `brand-sparkle-pulse` 一个动画类，漏掉天体星轨公转 `engine-orbit-rotate`——公转动画仍从各自挂载时刻起跑，先挂载与后挂载的卡片 / 折叠组头 / 赛马泳道角度随挂载顺序发散。属「相位同步按单个动画类规划、未按品牌星芒动画族（脉冲 + 公转）全量规划」的功能设计遗漏。
+> - **① 桌面端监听扩展（`src/renderer/src/components/brand.tsx`）** —— 模块级 `animationstart` 捕获监听由「仅 `brand-sparkle-pulse` 钉零」扩展为 `brand-sparkle-pulse || engine-orbit-rotate` 一律 `anim.startTime = 0`；覆盖侧栏折叠组头、子代理任务卡、赛马泳道等 `AgentOrbitRing` / `PlanetOrbit` 星轨。
+> - **② 移动端同构（`mobile/src/components/BrandSpinner.tsx`）** —— 同款双动画名并列判定，首页会话卡片、位置组组头、输入框上方 TopRails 行条的 `AgentOrbitRing` 与 BrandSpinner 全部共享同一 document 时间轴零点，晚挂载（状态变 running 才出现）也恒同相。
+> - **③ 无关动画零副作用** —— 监听只改写上述两个动画类，`card-sweep` 等其他动画的 `startTime` 原样保留；不再依赖实例级 `Date.now()` 重算 delay。
+> - **关键文件**：`src/renderer/src/components/brand.tsx`、`mobile/src/components/BrandSpinner.tsx`、`mobile/src/components/BrandSpinner.test.tsx`、`docs/agents/ui.md`。
+> - **④ 验证** —— `npx vitest run mobile/src/components/BrandSpinner.test.tsx` **5/5 PASS**（新增 1 例：脉冲与公转均钉零、无关动画不被重定时）；桌面 `tsc -p tsconfig.web.json` 通过；移动端 tsc 被并行会话在途 `mobile/src/components/TurnParts.tsx` 语法错误阻断（错误均在该文件，本改动文件零报错）。按契约 417 未跑全量。**待用户实测**：移动端首页多张 running 会话卡片与输入框上方行条的星芒环绕应始终处于同一角度（晚挂载卡片亦同相）。
+> - **行为口诀**：**「脉冲公转同一钟，晚来早到总同相」**。
+>
+> 最后更新：2026-10-30（**星芒环绕与三星脉冲全实例相位时钟同步** —— `engine-orbit-rotate` 纳入全局钉零 · 双端同构 · 定向 5 例全绿，待用户实测）
+>
+> 🆕 **2026-10-30 追加（总控台定时任务绑定对话图标由 Search 更正为 MessageSquare 与 Tip 动作语义收口 —— 悬停操作区导航按钮语义正名为「进入绑定对话」· 契约 206 i18n 双端四处齐备，交互设计与动作意图收口，详见 [04-features/04-18-mission-control.md](04-features/04-18-mission-control.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附截图标注提请「总控台定时任务绑定对话图标由 Search 更正为 MessageSquare，Tip 内容由“绑定对话”更正为“进入绑定对话”」。核对排查确认交互细节存在两处语义偏差：① 悬停操作区会话直达按钮此前采用 `<Search size={11} />`，在视觉认知中主要指代「搜索/查询」，未能直观传达「跳转/打开会话」意图；② 该按钮与单会话绑定胶囊的 Hover Tip 原沿用名词性词条 `cronBoundToChat`（「绑定对话」/「Bound chats」），仅陈述了所属关系，未准确说明点击后的动作结果。属「图标语义不准与提示语缺动作意图」的交互设计与动作语义收口。
+> - **① 图标语义正名（`MissionControl.tsx`）** —— `CronRow` 悬停操作区中单会话任务的导航按钮由 `<Search size={11} />` 替换为 `<MessageSquare size={11} />`，与全仓会话/消息图标体系同源；清理不再使用的 `Search` 引用。
+> - **② 动作性 Tip 词条收口（`src/renderer/src/i18n/domains/mission.ts`、`mobile/src/i18n/`）** —— 新增 `mcCronEnterBoundSession` 词条（桌面 zh「进入绑定对话」/ en「Open bound chat」；移动端 `types.ts`、`zh.ts`、`en.ts` 双端四处齐备，严格恪守契约 206）；单会话绑定任务的名称胶囊与悬停操作区导航按钮 Tip 统一升级为动作意图明确的「进入绑定对话」，点击去向一目了然。
+> - **③ 自动化单测守卫** —— `src/renderer/src/components/mission/MissionControl.cron.test.tsx` 新增单测，严格断言悬停操作区绝无 `Search` 且使用 `MessageSquare`，Tooltip 渲染「进入绑定对话」（非「绑定对话」），点击能正确触发 `selectSession` 与 `requestSidebarReveal`。
+> - **关键文件**：`src/renderer/src/components/mission/MissionControl.tsx`、`src/renderer/src/i18n/domains/mission.ts`、`mobile/src/i18n/types.ts`、`mobile/src/i18n/zh.ts`、`mobile/src/i18n/en.ts`、`src/renderer/src/components/mission/MissionControl.cron.test.tsx`、`docs/features/04-features/04-18-mission-control.md`。
+> - **④ 验证** —— 定向单测 `MissionControl.cron.test.tsx` 8/8 全绿；`typecheck:web` 零 TypeScript 错误；`agents-md check` 通过；按契约 417 未跑全量。**待用户实测**：鼠标悬停总控台定时任务行，单会话绑定任务显示 MessageSquare 聊天图标，Tip 显示「进入绑定对话」，点击能直接切入对应会话。
+> - **行为口诀**：**「定时绑定跳对话，图标换为气泡卡；Tip 直言进会话，语义动作两不差」**。
+>
+> 最后更新：2026-10-30（**总控台定时任务绑定对话图标与 Tip 动作语义收口** —— 导航按钮更正为 MessageSquare · Tip 提示更正为「进入绑定对话」· i18n 四处齐备 · 定向 8 例全绿，待用户实测）
+>
+> 🆕 **2026-10-30 追加（OMP 上下文占用回合内实时刷新 —— 无事件通道引擎按「每次模型调用完成」主动拉真实水位 · 乱序响应不覆盖新值 · 占用卡不再整轮停在旧值，功能设计遗漏补齐，契约 499，详见 [04-features/04-17-omp.md](04-features/04-17-omp.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附手机端截图报障「omp 引擎，上下文没跟着对话实时更新？」—— 长回合中上下文占用卡停在旧值（截图「已用 64.3k / 6%」整轮不变）。核对根因：omp RPC（`omp --mode rpc-ui`）**没有上下文水位事件通道**，`contextUsage` 只出现在 `get_state` / `get_session_stats` 的响应里；适配器此前的取数点只有「启动 / 切模型 / 压缩前后 / 回合收尾」—— 长回合（数十次模型调用 + 工具循环）期间水位整轮不变，直到自动压缩或回合末才跳变。判定为**功能设计遗漏补齐**：上下文占用的设计只规划了「回合边界取数」，漏了「回合内随对话推进」这一档（其余引擎靠事件或回合内帧天然有进度）。
+> - **① 回合内取数点（`src/main/engine/omp/OmpAdapter.ts` 的 `onMessageEnd`）** —— 每条 assistant `message_end`（= 一次模型调用完成）立即 `refreshContextUsage(undefined)` 拉 `get_session_stats` 的 `contextUsage`，取引擎**真实**水位并发 `usage.update{used,size}`；启动 / 切模型 / 压缩前后 / 回合收尾的既有取数点全部保留，压缩卡后值口径与 `contextUsed` 结算口径均不变（活动窗口仍只喂水位、绝不进逐消息台账）。
+> - **② 乱序响应保护（同文件 `refreshContextUsage`）** —— 回合内读取与收尾 / 压缩补读可并发、响应可能乱序到达：读序号（`contextUsageReadSeq` / `contextUsageAppliedSeq`）保证**只有较新且已成功投影的读数**可更新水位，旧响应不投影（但仍可作为其调用方返回值，如压缩卡后值），引擎进程已换代 / 已销毁的响应直接丢弃。
+> - **③ 跨端链路与降级** —— 手机端占用卡数据源仍是 `usage.update` → runtime 缓存 → `session.runtime` 既有推送链（收帧锚点本地外推口径不变），本次**无移动端改动**；`get_session_stats` 缺席的老版本仍回落 `get_state`，两条皆败则静默降级并留 `protocol-mismatch` 审计。
+> - **④ 明确不做** —— 不做回合内高频轮询（每模型调用一次即上限，不给引擎进程加压）；占用环仍只反映引擎真实水位，绝不由逐消息 usage 估算或伪造。
+> - **关键文件**：`src/main/engine/omp/OmpAdapter.ts`、`src/main/engine/omp/OmpAdapter.test.ts`；规范沉淀见 `docs/agents/engine.md` 契约 499。
+> - **验证** —— 定向 `npx vitest run src/main/engine/omp/OmpAdapter.test.ts src/main/engine/omp/pitfallAnchors.test.ts src/main/remote/usageProjection.integration.test.ts` → **3 文件 88 例全绿**（含新增 2 例：`assistant message_end 后立即刷新、不等 prompt_result 收尾`；`回合内读取与收尾读取乱序返回时旧水位不得覆盖新水位`）；契约 203 能红自检（摘掉乱序保护 → 乱序用例精准转红并已还原）；`oxlint` 定向 0 错误、`git diff --check` 通过。按契约 417 **未跑全量**；`npm run typecheck` 整链被**他会话**未完成的 `src/main/app/queueCommandService.ts` 语法错误阻断（与本改动无关，本改动路径零报错）。**待用户实测**：OMP 会话发起多工具长任务，执行中点开占用卡，每次模型调用结束后「已用 / 百分比」应随回合推进更新；自动压缩后应立即回落。
+> - **行为口诀**：**「无事件通道的引擎，靠回合内的取数点喂水位」**；**「乱序读只认较新已落地的那条」**。
+>
+> 最后更新：2026-10-30（**OMP 上下文占用回合内实时刷新（功能设计遗漏补齐，契约 499）** —— 每次模型调用完成即拉真实水位 · 乱序响应不覆盖新值 · 无移动端改动 · 定向 88 例全绿，待用户实测）
+>
 > 🆕 **2026-10-30 追加（全屏覆盖层视图返回行与各主标题顶部轴线同轴贯通收口 —— 设置项各菜单标题与用量统计大标题像素级对齐左侧返回行 · 根除 20px~40px 垂直下沉阶梯错位 · 契约 498，功能设计遗漏与视觉公理收口，详见 [04-features/04-10-settings.md](04-features/04-10-settings.md)、[04-features/04-16-usage-stats.md](04-features/04-16-usage-stats.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附截图标注提请「检查所有设置项菜单，标题比如和左侧的『返回行』对齐，都是顶部，顶部轴线要对齐。包括用量统计」。排查确认两处全屏覆盖层视图存在视觉轴线设计遗漏：① 设置页 `SettingsView` 左侧 aside 顶栏为 `pt-2.5`（10px），返回按钮高度 32px（上沿 Y=10px、基线 Y≈30px）；右侧内容包裹层原硬编码 `py-8`（32px 内边距），导致所有设置分类标题（`h1`）上沿落于 Y=32px、基线落于 Y≈52px，比左侧返回行大幅下沉 22px；② 用量统计页 `UsageView` 原结构将返回按钮置于外部独立 `div`（`px-6 pb-2 pt-3`，占高约 52px），将主内容区与大标题整体下推至 Y≥52px 区域，导致左上角返回按钮与 `用量统计` 主标题出现 40px+ 阶梯断层。属「全屏覆盖层视图各自手写顶栏留白、未按统一顶部轴线公理规整」的功能设计遗漏与视觉公理收口。
 > - **① 设置项内容区内边距与标题行高收敛（`SettingsView.tsx`）** —— 内容区外层由 `py-8` 收敛为 `px-8 pb-8 pt-2.5`，标题 `h1` 显式声明 `leading-7`（高 28px）；大标题盒模型上沿精准锁定在 Y=10px，文字基线对齐为 10 + (28-20)/2 + 16 = 30px，与左侧返回按钮文字基线（10 + 6 + 14 = 30px）实现 100% 绝对水平对齐，中心残差 $\le 2\text{px}$；全菜单 20+ 个子页同源受惠。
 > - **② 用量统计返回按钮浮动化与同轴贯通（`UsageView.tsx`）** —— 返回按钮改为左上角绝对定位 `pointer-events-none absolute left-6 top-2.5 z-20`（内部按钮 `pointer-events-auto` + 半透明毛玻璃底 `bg-bg-canvas/80 backdrop-blur-sm`），不额外挤占纵向文档流高度；主滚动容器内边距设为 `pt-2.5`，标题 `h1` 规范为 `leading-7`，与左上角返回按钮达成 Y=10px 顶部同轴贯通。
