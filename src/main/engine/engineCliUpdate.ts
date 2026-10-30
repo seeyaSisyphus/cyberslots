@@ -61,7 +61,7 @@
 import { spawnSync } from 'node:child_process';
 import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 
-import { basename, delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname } from 'node:path';
 
 import type {
   AppSettings,
@@ -74,7 +74,7 @@ import type {
 } from '@shared/types';
 import { L } from '../i18n';
 import { log } from '../log/logger';
-import { npmShimSuffixes, resolveNpmCommand } from '../platform/npmExecutable';
+import { npmShimSuffixes, resolveNpmCliJs, resolveNpmCommand } from '../platform/npmExecutable';
 import { isPathWithin, isSamePath, relativePath } from '../util/pathFlavor';
 import { invalidateAllCliVersionProbes } from './cliVersionProbe';
 import { invalidateEngineConfigVersionCache } from '../config/engineConfigs';
@@ -523,30 +523,6 @@ export function resetNpmGlobalPrefixCache(): void {
   npmGlobalPrefixCache = undefined;
 }
 
-/** 定位 npm 自身的 CLI 脚本（`<npm 包>/bin/npm-cli.js`）：以 `node <cli>` 形态执行
- *  npm，绕开 Windows shell 的参数拆分 —— `npm.cmd` + `shell:true` 下 cmd.exe 会把含
- *  空格参数拆成多个 argv slot（`--prefix C:/Program Files/nodejs` →
- *  `["C:/Program", "Files/nodejs"]`），多出的裸词被 npm 当 GitHub 仓库解析
- *  （`git ls-remote ssh://…` → exit 128，2026-10-14 实测）。
- *  候选：prefix 的两种官方布局（Windows node 目录 / POSIX lib）+ 全部已知全局根
- *  （prefix 可能不指向装 npm 自身的那一份，如自定义 prefix / nvm）。
- *  prefix 可省略：`npm prefix -g` / `config get registry` 在 prefix 未知时只能扫全局根。 */
-function findNpmCliJs(prefix?: string): string | undefined {
-  const candidates = [
-    ...(prefix
-      ? [
-          join(prefix, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-          join(prefix, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-        ]
-      : []),
-    ...npmNodeModulesRoots().map((root) => join(root, 'npm', 'bin', 'npm-cli.js')),
-  ];
-  for (const p of candidates) {
-    if (existsSync(p)) return p;
-  }
-  return undefined;
-}
-
 interface NpmLaunchSpec {
   command: string;
   args: string[];
@@ -559,13 +535,17 @@ interface NpmLaunchSpec {
 /**
  * npm prefix / registry / install 的**唯一**命令解析入口（契约 408）。
  *
- * 优先 `node <npm-cli.js>`：参数数组直传、与路径内容无关；找不到 npm 自身 CLI
- * （corepack 等非常规分发）才退回平台 shim，Windows `.cmd` 需要 shell 才能启动，
- * 该兜底仅处理内部常量参数，安装路径不依赖它。
+ * 不扫描任意 npm 全局根：prefix 未知时必须用 PATH 上实际那一份 npm 的 CLI
+ * （优先有效 `npm_execpath`，其次按 PATH 顺序解析 shim），否则会拿旧 npm 的
+ * prefix/registry 读数去做升级计划。显式 prefix 只优先该 prefix 自己的
+ * npm-cli.js（与升级目标一致），找不到再走同一 PATH 解析。
+ *
+ * 找到 CLI 后统一 `node <npm-cli.js>`：参数数组直传、与路径内容无关；找不到
+ * 才退回平台 shim，Windows `.cmd` 需要 shell 才能启动，该兜底仅处理内部常量参数。
  */
 function npmLaunch(args: readonly string[], prefix?: string): NpmLaunchSpec {
-  const npmCliJs = findNpmCliJs(prefix);
-  if (!npmCliJs) {
+  const resolution = resolveNpmCliJs({ platform: process.platform, prefix });
+  if (!resolution) {
     return { ...resolveNpmCommand({ platform: process.platform, args }), viaNpmCli: false };
   }
 
@@ -578,7 +558,7 @@ function npmLaunch(args: readonly string[], prefix?: string): NpmLaunchSpec {
     ...resolveNpmCommand({
       platform: process.platform,
       args,
-      npmCliJs,
+      npmCliJs: resolution.npmCliJs,
       nodePath: systemNode ?? process.execPath,
     }),
     env,

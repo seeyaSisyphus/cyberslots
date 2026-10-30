@@ -139,6 +139,31 @@ function primeLatest(version: string | undefined, ok = true): void {
   });
 }
 
+/** 造一份「PATH 上的 npm」：bin 目录 + 该安装自己的 npm-cli.js。
+ *  Windows 用 `%~dp0` 相对布局，POSIX 用 `$basedir` 相对布局 —— 与真实 shim 同形。 */
+function installPathNpm(root: string): { binDir: string; cli: string } {
+  const binDir = join(root, 'bin');
+  mkdirSync(binDir, { recursive: true });
+  if (process.platform === 'win32') {
+    const cli = join(root, 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    mkdirSync(dirname(cli), { recursive: true });
+    writeFileSync(cli, '// stub');
+    writeFileSync(
+      join(binDir, 'npm.cmd'),
+      '@ECHO off\r\n"%_prog%"  "%~dp0\\node_modules\\npm\\bin\\npm-cli.js" %*\r\n',
+    );
+    return { binDir, cli };
+  }
+  const cli = join(root, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+  mkdirSync(dirname(cli), { recursive: true });
+  writeFileSync(cli, '// stub');
+  writeFileSync(
+    join(binDir, 'npm'),
+    '#!/bin/sh\nexec node "$basedir/../lib/node_modules/npm/bin/npm-cli.js" "$@"\n',
+  );
+  return { binDir, cli };
+}
+
 const settings = { claudeCliPath: '', dshCliPath: '', dshSourceDir: '' } as never;
 
 beforeEach(() => {
@@ -914,7 +939,7 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     // 2026-10-14 事故：`npm.cmd` + `shell:true` 下 cmd.exe 把含空格的 prefix
     // （`C:/Program Files/nodejs`）拆成多个 argv slot → npm 把多余参数当 GitHub 仓库
     // → git ls-remote → exit 128。修复：数组参数直传 spawn、以 node 跑 npm 自身 CLI。
-    // 本测试造真实临时布局（findNpmCliJs 走真实 existsSync），钉住执行形态。
+    // 本测试造真实临时布局（resolveNpmCliJs 走真实 existsSync），钉住执行形态。
     const tmp = mkdtempSync(join(tmpdir(), 'cli-update-'));
     try {
       mkdirSync(join(tmp, 'node_modules', '@moonshot-ai', 'kimi-code', 'dist'), { recursive: true });
@@ -945,10 +970,108 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     }
   });
 
-  it('npm prefix/registry/install 共用命令解析：有 npm-cli.js 时全部 node 直启、不经 shell', async () => {
-    // 同一份临时布局既提供 npm 自身 CLI，也让 prefix/registry 探测走同一 launch 策略。
-    const tmp = mkdtempSync(join(tmpdir(), 'cli-update-probe-'));
+  it('PATH 两份 npm：prefix/registry/install 都选 PATH 第一份，忽略全局根旧副本', async () => {
+    // 回归锚点：prefix 未知时只许用用户 PATH 上实际执行的 npm。旧实现会从
+    // npmNodeModulesRoots() 里随手挑一份 npm-cli.js，可能拿到 PATH 之外的旧 npm，
+    // 让 `npm prefix -g` / registry 读数与升级计划漂移。
+    const tmp = mkdtempSync(join(tmpdir(), 'cli-update-path-'));
+    const savedPath = process.env.PATH;
+    const savedExecPath = process.env.npm_execpath;
     try {
+      const first = installPathNpm(join(tmp, 'first'));
+      const second = installPathNpm(join(tmp, 'second'));
+      const staleCli = join(tmp, 'stale', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+      mkdirSync(dirname(staleCli), { recursive: true });
+      writeFileSync(staleCli, '// stale');
+
+      const prefix = join(tmp, 'prefix');
+      mkdirSync(join(prefix, 'node_modules', '@moonshot-ai', 'kimi-code', 'dist'), { recursive: true });
+      // 刻意不在 prefix 下放 npm 自身：安装阶段也必须落回 PATH 解析。
+      npmRoots.value = [join(prefix, 'node_modules'), join(tmp, 'stale', 'node_modules')];
+      primeNpm(prefix);
+      primeLatest('2.0.0');
+      resolveStub.kimi = {
+        command: join(prefix, 'node_modules', '@moonshot-ai', 'kimi-code', 'dist', 'main.mjs'),
+        args: [],
+      };
+      process.env.PATH = [first.binDir, second.binDir].join(process.platform === 'win32' ? ';' : ':');
+      delete process.env.npm_execpath;
+
+      const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
+      await runEngineCliUpdate('kimi', settings, deps({ readCurrent }));
+
+      const calls = spawnSyncStub.fn.mock.calls as [string, string[], { shell?: boolean }?][];
+      const prefixCall = calls.find(([, args]) => args.includes('prefix'));
+      const registryCall = calls.find(([, args]) => args.includes('config'));
+      expect(prefixCall?.[1][0]).toBe(first.cli);
+      expect(registryCall?.[1][0]).toBe(first.cli);
+      expect(prefixCall?.[1][0]).not.toBe(second.cli);
+      expect(prefixCall?.[1][0]).not.toBe(staleCli);
+
+      const spec = spawnProbeStub.fn.mock.calls.at(-1)![0] as { command: string; args: string[]; shell?: boolean };
+      expect(spec.shell).not.toBe(true);
+      expect(spec.args[0]).toBe(first.cli);
+      expect(spec.args[0]).not.toBe(staleCli);
+    } finally {
+      if (savedPath === undefined) delete process.env.PATH;
+      else process.env.PATH = savedPath;
+      if (savedExecPath === undefined) delete process.env.npm_execpath;
+      else process.env.npm_execpath = savedExecPath;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('PATH 找不到 npm 时回退平台 shim，不从全局根挑旧副本', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'cli-update-fallback-'));
+    const savedPath = process.env.PATH;
+    const savedExecPath = process.env.npm_execpath;
+    try {
+      const staleCli = join(tmp, 'stale', 'node_modules', 'npm', 'bin', 'npm-cli.js');
+      mkdirSync(dirname(staleCli), { recursive: true });
+      writeFileSync(staleCli, '// stale');
+      const emptyBin = join(tmp, 'empty-bin');
+      mkdirSync(emptyBin, { recursive: true });
+
+      const prefix = join(tmp, 'prefix');
+      mkdirSync(join(prefix, 'node_modules', '@moonshot-ai', 'kimi-code', 'dist'), { recursive: true });
+      npmRoots.value = [join(prefix, 'node_modules'), join(tmp, 'stale', 'node_modules')];
+      primeNpm(prefix);
+      primeLatest('2.0.0');
+      resolveStub.kimi = {
+        command: join(prefix, 'node_modules', '@moonshot-ai', 'kimi-code', 'dist', 'main.mjs'),
+        args: [],
+      };
+      process.env.PATH = emptyBin;
+      delete process.env.npm_execpath;
+
+      const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
+      await runEngineCliUpdate('kimi', settings, deps({ readCurrent }));
+
+      const fallbackCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm';
+      const calls = spawnSyncStub.fn.mock.calls as [string, string[], { shell?: boolean }?][];
+      const prefixCall = calls.find(([, args]) => args.includes('prefix'));
+      expect(prefixCall?.[0]).toBe(fallbackCommand);
+      expect(prefixCall?.[1][0]).toBe('prefix');
+      expect(prefixCall?.[1][0]).not.toBe(staleCli);
+      expect(prefixCall?.[2]?.shell).toBe(process.platform === 'win32' ? true : undefined);
+
+      const spec = spawnProbeStub.fn.mock.calls.at(-1)![0] as { command: string; args: string[]; shell?: boolean };
+      expect(spec.command).toBe(fallbackCommand);
+      expect(spec.args[0]).toBe('install');
+      expect(spec.args[0]).not.toBe(staleCli);
+    } finally {
+      if (savedPath === undefined) delete process.env.PATH;
+      else process.env.PATH = savedPath;
+      if (savedExecPath === undefined) delete process.env.npm_execpath;
+      else process.env.npm_execpath = savedExecPath;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('安装 prefix 含空格：本地 npm-cli 逐参数直传，prefix 保持单个 argv slot', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'cli update space-'));
+    try {
+      expect(tmp).toContain(' ');
       mkdirSync(join(tmp, 'node_modules', '@moonshot-ai', 'kimi-code', 'dist'), { recursive: true });
       const npmCliJs = join(tmp, 'node_modules', 'npm', 'bin', 'npm-cli.js');
       mkdirSync(dirname(npmCliJs), { recursive: true });
@@ -963,25 +1086,12 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
       const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
       await runEngineCliUpdate('kimi', settings, deps({ readCurrent }));
 
-      const calls = spawnSyncStub.fn.mock.calls as [string, string[], { shell?: boolean }?][];
-      const prefixCall = calls.find(([, args]) => args.includes('prefix'));
-      const registryCall = calls.find(([, args]) => args.includes('config'));
-      expect(prefixCall).toBeTruthy();
-      expect(registryCall).toBeTruthy();
-
-      for (const call of [prefixCall!, registryCall!]) {
-        const [command, args, options] = call;
-        expect(command).not.toBe('npm.cmd');
-        expect(command).not.toBe('npm');
-        expect(options?.shell).not.toBe(true);
-        expect(args[0]).toBe(npmCliJs);
-      }
-
-      // 安装命令同样以 node + npm-cli.js 开头（与上面两条探测同源）。
       const spec = spawnProbeStub.fn.mock.calls.at(-1)![0] as { command: string; args: string[]; shell?: boolean };
-      expect(spec.command).not.toBe('npm.cmd');
+      const prefixArg = spec.args.indexOf('--prefix');
       expect(spec.shell).not.toBe(true);
       expect(spec.args[0]).toBe(npmCliJs);
+      expect(prefixArg).toBeGreaterThan(-1);
+      expect(spec.args[prefixArg + 1]).toBe(tmp);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
