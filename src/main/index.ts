@@ -68,11 +68,10 @@ import {
   attachWindowBoundsPersistence,
   attachZoomShortcuts,
   boundsForBrowserWindow,
-  migrateLoginItem,
   resolveInitialWindowBounds,
   setZoomAppliedHook,
 } from './windowState';
-import { healLinuxAutostart } from './platform/linuxAutostart';
+import { healAutostart } from './platform/autostart';
 import type { AppSettings, EngineEventEnvelope, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { isRaceActive } from '@shared/race';
@@ -608,11 +607,11 @@ function startApp(): void {
     // toast 点击激活靠开始菜单 AUMID 快捷方式路由回本应用；dev 模式历史上
     // 从未创建过快捷方式，点 toast 无反应。启动即幂等确保其在位（失败不阻塞）。
     void ensureToastShortcut();
-    // 登录项改名迁移：历史 AUMID 值名 → 品牌值名（任务管理器「启动」页显示 CyberSlots）。
-    migrateLoginItem();
-    // Linux 自启动条目自愈：AppImage 升级后文件名变化（含版本号）/被挪目录时，把
-    // Exec 重写为当前运行路径；条目不存或已被用户在系统面板停用则一概不触碰。
-    if (process.platform === 'linux') healLinuxAutostart();
+    // 开机自启启动期自愈（唯一门面，由平台后端决定动作）：
+    //  - Windows：历史 AUMID 值名 → 品牌值名迁移（已停用的不复活）；
+    //  - Linux：AppImage 升级后文件名变化 / 被挪目录时把 Exec 重写为当前路径；
+    //  - 条目不存或已被用户在系统面板停用则一概不触碰；失败只记日志，不阻塞启动。
+    healAutostart();
     const settings = new SettingsStore();
     settingsStore = settings;
     // 日志保留时长注入：initLogger 已按默认 14 天清过一轮，此处按用户配置
