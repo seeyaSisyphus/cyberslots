@@ -17,14 +17,18 @@
  *   D7 no-new-cycle      值依赖（静态 import / export from）形成的文件级环：存量进基线，新环即红
  *   D8 browser-webbrowser-boundary  src/main/browser（Agent 工具链）与 src/main/webbrowser（用户面板）
  *                        之间禁止运行时依赖：value 与 dynamic 都拦，type 放行（编译期擦除、不成环）
+ *   D9 app-no-transport  src/main/app（传输无关应用服务层）禁止 import src/main/remote/**、src/main/ipc.ts、
+ *                        src/main/composition/**、src/main/index.ts 与包 electron；value / type / dynamic 全拦
+ *                        （应用层被桌面 IPC 与手机 RPC 共用，反向认识传输层即失去跨端复用）
  *
  * 口径：
  *   - 边分三类：value（静态 import / export … from / require）、type（`import type` / 全部说明符
  *     均为 type / `typeof import()` 类型节点）、dynamic（`import()` 表达式）。D4 只放行 type；D7 只看 value
  *     （type 编译期擦除、dynamic 是显式的惰性解环手段）；D8 同样只放行 type —— `await import()` 仍是
- *     用户面板进程在运行时加载 Agent 工具层代码，确需惰性解耦应下沉 src/main/util。
+ *     用户面板进程在运行时加载 Agent 工具层代码，确需惰性解耦应下沉 src/main/util。D9 不设任何豁免：
+ *     应用层的契约须自持，借传输层的类型同样会把 wire 形状拖进来（remote→app 是合法方向，不受拦）。
  *   - 扫描面：src/**、mobile/src/** 下的 ts/tsx/mts/cts；排除 .test./.spec.、.d.ts、__fixtures__/、node_modules。
- *     测试文件不在扫描面（D8 的测试侧跨层边不计违规；OK 行打印跳过数）。
+ *     测试文件不在扫描面（D8/D9 的测试侧跨层边不计违规；OK 行打印跳过数）。
  *   - 别名：`@/`→src/renderer/src、`@shared/`→src/shared、`@shared-ui/`→src/shared-ui、`@test/`→test。
  *   - 显式盲区：不解析运行时拼接的路径；不做符号级（只文件级）依赖；.js/.jsx 不在宇宙内。
  *
@@ -65,6 +69,7 @@ export const RULES = {
   D6: 'feature-leaf',
   D7: 'no-new-cycle',
   D8: 'browser-webbrowser-boundary',
+  D9: 'app-no-transport',
 };
 
 // ------------------------------------------------------------------ 扫描与解析
@@ -179,6 +184,8 @@ const isWebBrowser = (p) => under(p, 'src/main/webbrowser');
 const FEATURES = ['src/main/race', 'src/main/cron'];
 const FEATURE_ALLOWED_IMPORTERS = ['src/main/index.ts', 'src/main/ipc.ts', 'src/main/remote'];
 const CORE_FORBIDDEN = ['src/main/race', 'src/main/cron', 'src/main/remote', 'src/main/ipc.ts', 'src/main/index.ts'];
+/** D9：应用服务层的反向禁入面（传输层 + 宿主装配/进程入口）。 */
+const APP_FORBIDDEN = ['src/main/remote', 'src/main/ipc.ts', 'src/main/composition', 'src/main/index.ts'];
 
 function adapterOf(p) {
   const m = /^src\/main\/engine\/([^/]+)\//.exec(p);
@@ -191,6 +198,13 @@ export function violationsOf(edges) {
   const add = (rule, e) => out.add(`${rule}|${e.from}->${e.to}`);
   for (const e of edges) {
     const { from, to, kind } = e;
+    // D9：应用服务层（src/main/app）被桌面 IPC 与手机 RPC 共用，反向认识传输层（remote / ipc.ts /
+    // composition / index.ts / electron）即失去跨端复用。type 与 dynamic 一并拦（借 wire 类型同样耦合）；
+    // remote→app 是设计方向，不拦。
+    if (under(from, 'src/main/app')) {
+      const forbidden = to === 'pkg:electron' || (!to.startsWith('pkg:') && APP_FORBIDDEN.some((p) => under(to, p)));
+      if (forbidden) add('D9', e);
+    }
     if (to.startsWith('pkg:')) {
       if (to === 'pkg:electron' && under(from, 'src/shared')) add('D1', e);
       continue;
@@ -364,7 +378,7 @@ function main(argv) {
     console.error(`[check-deps] 新增依赖环 D7（${c.length} 个文件）：${c.slice(0, 6).join(' ⇄ ')}${c.length > 6 ? ' …' : ''}`);
   }
   if (bad) {
-    console.error('[check-deps] 修复方式：改走端口 / import type / 下沉到 shared；确属有意的迁移，用 --update-baseline --accept-regression --reason 登记。');
+    console.error('[check-deps] 修复方式：改走端口 / import type / 下沉到 shared（D9 无 import type 豁免：应用层不得反向认识传输层）；确属有意的迁移，用 --update-baseline --accept-regression --reason 登记。');
     return 1;
   }
   const fixed = d.fixedViolations.length + d.fixedCycles.length + d.shrunkCycles.length;
@@ -412,6 +426,20 @@ function selftest() {
     put('src/main/webbrowser/okType.ts', "import type { T } from '../browser/p2';\nexport type U = T;\n"); // 正例：import type
     put('src/main/webbrowser/okExportType.ts', "export type { T } from '../browser/p2';\n"); // 正例：export type
     put('src/main/webbrowser/t.test.ts', "import { p } from '../browser/p';\nexport const t = p;\n"); // D8 测试侧不在扫描面
+    // D9：应用服务层（src/main/app）⇄ 传输层 —— 反向全拦（value/type/dynamic），remote→app 是设计方向
+    put('src/main/app/svc.ts', 'export const svc = 1;\n');
+    put('src/main/app/engineType.ts', "import type { T } from '../engine/m';\nexport type U = T;\n"); // 正例：app→engine 仅类型
+    put('src/main/remote/rpc.ts', 'export const rpc = 1;\n');
+    put('src/main/remote/callsApp.ts', "import { svc } from '../app/svc';\nexport const c = svc;\n"); // 正例：remote→app
+    put('src/main/composition/wiring.ts', 'export const wiring = 1;\n');
+    put('src/main/ipc.ts', 'export const x = 1;\n');
+    put('src/main/app/remoteUser.ts', "import { rpc } from '../remote/rpc';\nexport const u = rpc;\n"); // 反例：app→remote 值
+    put('src/main/app/remoteTypeOnly.ts', "import type { R } from '../remote/rpc';\nexport type V = R;\n"); // 反例：type 不放行
+    put('src/main/app/remoteLazy.ts', "export async function f(){ return import('../remote/rpc'); }\n"); // 反例：dynamic
+    put('src/main/app/compositionUser.ts', "import { wiring } from '../composition/wiring';\nexport const w = wiring;\n"); // 反例：app→composition
+    put('src/main/app/ipcUser.ts', "import { x } from '../ipc';\nexport const i = x;\n"); // 反例：app→ipc.ts
+    put('src/main/app/indexUser.ts', "import { i } from '../index';\nexport const j = i;\n"); // 反例：app→index.ts
+    put('src/main/app/electronUser.ts', "import { app } from 'electron';\nexport const e = app;\n"); // 反例：app→electron
     const { files, edges, skippedTests } = buildGraph(tmp);
     const v = violationsOf(edges);
     const has = (rule, from, to) => v.includes(`${rule}|${from}->${to}`);
@@ -434,6 +462,17 @@ function selftest() {
     expect(!has('D8', 'src/main/webbrowser/okType.ts', 'src/main/browser/p2.ts'), 'D8 不应拦 import type');
     expect(!has('D8', 'src/main/webbrowser/okExportType.ts', 'src/main/browser/p2.ts'), 'D8 不应拦 export type');
     expect(!has('D8', 'src/main/webbrowser/t.test.ts', 'src/main/browser/p.ts'), 'D8 不应拦测试文件（不在扫描面）');
+    expect(has('D9', 'src/main/app/remoteUser.ts', 'src/main/remote/rpc.ts'), 'D9 应拦 app→remote 值依赖');
+    expect(has('D9', 'src/main/app/remoteTypeOnly.ts', 'src/main/remote/rpc.ts'), 'D9 应拦 app→remote 的 import type');
+    expect(has('D9', 'src/main/app/remoteLazy.ts', 'src/main/remote/rpc.ts'), 'D9 应拦 app→remote 的 dynamic import');
+    expect(has('D9', 'src/main/app/compositionUser.ts', 'src/main/composition/wiring.ts'), 'D9 应拦 app→composition');
+    expect(has('D9', 'src/main/app/ipcUser.ts', 'src/main/ipc.ts'), 'D9 应拦 app→ipc.ts');
+    expect(has('D9', 'src/main/app/indexUser.ts', 'src/main/index.ts'), 'D9 应拦 app→index.ts');
+    expect(has('D9', 'src/main/app/electronUser.ts', 'pkg:electron'), 'D9 应拦 app→electron');
+    expect(!has('D9', 'src/main/remote/callsApp.ts', 'src/main/app/svc.ts'), 'D9 不应拦 remote→app（合法方向）');
+    expect(!has('D9', 'src/main/app/engineType.ts', 'src/main/engine/m.ts'), 'D9 不应拦 app→engine 类型依赖');
+    const d9 = v.filter((k) => k.startsWith('D9|'));
+    expect(d9.length === 7, `D9 应恰有 7 条反例，实际 ${JSON.stringify(d9)}`);
     expect(
       skippedTests.includes('src/main/engine/t.test.ts') && skippedTests.includes('src/main/webbrowser/t.test.ts'),
       `测试文件应计入跳过面（实际 ${JSON.stringify(skippedTests)}）`,
@@ -457,7 +496,7 @@ function selftest() {
     for (const f of fails) console.error(`[check-deps selftest] FAIL: ${f}`);
     return 1;
   }
-  console.log('[check-deps selftest] OK（D1–D8 正反例 + 棘轮三态）');
+  console.log('[check-deps selftest] OK（D1–D9 正反例 + 棘轮三态）');
   return 0;
 }
 
