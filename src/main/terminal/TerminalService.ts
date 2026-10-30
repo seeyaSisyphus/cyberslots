@@ -15,6 +15,7 @@ import type { IPty } from '@lydell/node-pty';
 
 import { IPC } from '@shared/ipc';
 import { log } from '../log/logger';
+import { resolveShellProfile } from '../platform/shellProfile';
 
 /** 每个会话保留的原始输出回放缓存上限（字符数）。
  *  renderer 重挂载（HMR / 切会话 / 刷新）时 xterm 缓冲清零，而后端 PTY 保活，
@@ -31,12 +32,7 @@ interface TermSession {
   owner?: string;
 }
 
-/** 交互式 shell 可执行名（真 PTY 下无需附加 stdin 命令参数）。 */
-function shellCommand(): string {
-  if (process.platform === 'win32') return 'powershell.exe';
-  return process.env.SHELL && existsSync(process.env.SHELL) ? process.env.SHELL : '/bin/bash';
-}
-
+/** 每个会话一个常驻 PTY 的后端服务（shell 策略见 `platform/shellProfile`）。 */
 export class TerminalService {
   private readonly sessions = new Map<string, TermSession>();
   private target: WebContents | undefined;
@@ -63,11 +59,10 @@ export class TerminalService {
     }
     if (existing) this.dispose(id);
 
-    const command = shellCommand();
-    const args = process.platform === 'win32' ? ['-NoLogo', '-NoProfile'] : [];
+    const shell = resolveShellProfile();
     let proc: IPty;
     try {
-      proc = pty.spawn(command, args, {
+      proc = pty.spawn(shell.command, shell.args, {
       name: 'xterm-256color',
       cols: 80,
       rows: 24,
@@ -75,7 +70,7 @@ export class TerminalService {
         env: process.env as Record<string, string>,
       });
     } catch (err) {
-      log.error('terminal', 'pty spawn failed', { id, cwd, command }, err);
+      log.error('terminal', 'pty spawn failed', { id, cwd, command: shell.command }, err);
       throw err;
     }
 
@@ -91,7 +86,7 @@ export class TerminalService {
     });
 
     this.sessions.set(id, { proc, cwd, replay: '', ...(owner ? { owner } : {}) });
-    log.info('terminal', 'shell created', { id, cwd, command });
+    log.info('terminal', 'shell created', { id, cwd, command: shell.command });
     return '';
   }
 

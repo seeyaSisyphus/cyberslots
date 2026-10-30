@@ -53,7 +53,7 @@ vi.mock('./npmGlobal', async (importOriginal) => {
     ...actual,
     npmNodeModulesRoots: () => npmRoots.value,
     newestNpmPackage: (rel: string) => {
-      for (const root of npmRoots.value) {
+      for (const _root of npmRoots.value) {
         const hit = actual.newestNpmPackage(rel);
         if (hit) return hit;
       }
@@ -940,6 +940,48 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
       expect(spec.args[1]).toBe('install');
       expect(spec.args[spec.args.indexOf('--prefix') + 1]).toBe(tmp);
       expect(spec.args.at(-1)).toBe('@moonshot-ai/kimi-code@latest');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('npm prefix/registry/install 共用命令解析：有 npm-cli.js 时全部 node 直启、不经 shell', async () => {
+    // 同一份临时布局既提供 npm 自身 CLI，也让 prefix/registry 探测走同一 launch 策略。
+    const tmp = mkdtempSync(join(tmpdir(), 'cli-update-probe-'));
+    try {
+      mkdirSync(join(tmp, 'node_modules', '@moonshot-ai', 'kimi-code', 'dist'), { recursive: true });
+      const npmCliJs = join(tmp, 'node_modules', 'npm', 'bin', 'npm-cli.js');
+      mkdirSync(dirname(npmCliJs), { recursive: true });
+      writeFileSync(npmCliJs, '// stub');
+      npmRoots.value = [join(tmp, 'node_modules')];
+      primeNpm(tmp);
+      primeLatest('2.0.0');
+      resolveStub.kimi = {
+        command: join(tmp, 'node_modules', '@moonshot-ai', 'kimi-code', 'dist', 'main.mjs'),
+        args: [],
+      };
+      const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
+      await runEngineCliUpdate('kimi', settings, deps({ readCurrent }));
+
+      const calls = spawnSyncStub.fn.mock.calls as [string, string[], { shell?: boolean }?][];
+      const prefixCall = calls.find(([, args]) => args.includes('prefix'));
+      const registryCall = calls.find(([, args]) => args.includes('config'));
+      expect(prefixCall).toBeTruthy();
+      expect(registryCall).toBeTruthy();
+
+      for (const call of [prefixCall!, registryCall!]) {
+        const [command, args, options] = call;
+        expect(command).not.toBe('npm.cmd');
+        expect(command).not.toBe('npm');
+        expect(options?.shell).not.toBe(true);
+        expect(args[0]).toBe(npmCliJs);
+      }
+
+      // 安装命令同样以 node + npm-cli.js 开头（与上面两条探测同源）。
+      const spec = spawnProbeStub.fn.mock.calls.at(-1)![0] as { command: string; args: string[]; shell?: boolean };
+      expect(spec.command).not.toBe('npm.cmd');
+      expect(spec.shell).not.toBe(true);
+      expect(spec.args[0]).toBe(npmCliJs);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
