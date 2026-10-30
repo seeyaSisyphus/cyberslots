@@ -32,6 +32,7 @@
     "typecheck:tests": "tsc --noEmit -p test/tsconfig.json --composite false --incremental --tsBuildInfoFile node_modules/.tsout/tc-tests.tsbuildinfo",
     "typecheck": "npm run typecheck:node && npm run typecheck:web && npm run typecheck:mobile && npm run typecheck:tests",
     "test": "vitest run",
+    "test:platform": "node scripts/test-platform.mjs",
     "test:stream-kernel": "vitest run test/streamKernel.imports.test.ts test/transcriptCrossEnd.parity.test.tsx",
     "test:engine-parity": "vitest run test/engineParity.test.ts",
     "test:coverage": "vitest run --coverage",

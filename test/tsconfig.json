@@ -19,6 +19,8 @@
     "transcriptCrossEnd.parity.test.tsx",
     // 跨端应用服务结构契约：AST 读真实 ipc/rpcHandler/index/remoteService 源码。
     "crossEndApplication.contract.test.ts",
+    // 跨平台结构契约：校验定向清单、package/gates/CI 接线、叶子无 electron 与自启动门面。
+    "platformArchitecture.contract.test.ts",
     // 桌面宿主全局（window.cyberslots）：守卫会经 renderer 组件间接引用它。
     "../src/preload/index.d.ts",
     // 移动端构建期全局（__BUILD_AT__）与 vite/client 类型：同上，经 mobile 组件间接引用。

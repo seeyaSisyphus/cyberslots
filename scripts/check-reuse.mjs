@@ -110,6 +110,7 @@ const REPEAT_DENYLIST = [
   // API 如需兼容只留一行 re-export）。
   'pathKeyOf',
   'isSamePath',
+  'isPathWithin',
   'pathNameKey',
   'pathIdentityKey',
   'canonicalPathKey',
@@ -931,7 +932,6 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
             // 仅作 suffix 兜底，唯一性由 randomUUID 保证）。
             // 判据：模板/拼接的**前缀段**是字符串字面量且随后紧跟局部号/墙钟，
             // 或整个表达式就是 `'前缀' + String(x)` / `'前缀' + Date.now()`。
-            const text = init.getText(sf);
             /** `turnId` / `this.turnId` 的裸引用（不含被 ?? / String() 包住的兜底实参）。 */
             const isBareTurnIdRef = (n) =>
               ts.isIdentifier(n) && n.text === 'turnId' ||
@@ -4589,6 +4589,9 @@ function selftest() {
     { path: 'mobile/src/components/FakeToolPresentation.tsx', text: "export function toolPresentationOf(m: { toolKind?: string }): string { return m.toolKind === 'execute' ? 'shell' : 'line'; }\n" },
     { path: 'src/renderer/src/components/FakeActivity.ts', text: 'export const summarizeActivity = (xs: readonly unknown[]): number => xs.length;\n' },
     { path: 'src/renderer/src/components/FakeSnapshot.ts', text: 'export function collapseSnapshotRuns<T>(xs: readonly T[]): T[] { return [...xs]; }\n' },
+    // 路径包含判据（真源 src/main/util/pathFlavor）：消费者目录里再写一份必须报红。
+    // 这条同时证明 R1 对**新增名字**真的生效，而不是只在名单里占位。
+    { path: 'src/main/workspace/FakePath.ts', text: 'export function isPathWithin(child: string, root: string): boolean { return child.startsWith(root); }\n' },
   ];
   const good = [
     { path: 'src/shared/format.ts', text: "import type { X } from './types';\nexport function timeAgo(): string { return ''; }\n" },
@@ -4599,6 +4602,8 @@ function selftest() {
     // 唯一真源目录（主进程侧 util / infra）—— 名单符号在这里定义合法
     { path: 'src/main/util/fake.ts', text: 'export function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }\n' },
     { path: 'src/main/infra/fake.ts', text: 'export class GrantMemory { clear(): void {} }\n' },
+    // 路径包含判据的唯一真源在 src/main/util/pathFlavor —— 这里定义合法。
+    { path: 'src/main/util/pathFlavor.ts', text: 'export function isPathWithin(child: string, root: string): boolean { return child.startsWith(root); }\n' },
     // 测试文件不参与 R1（用例里的本地桩无害）
     { path: 'src/main/vision/limiter.test.ts', text: 'function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }\n' },
   ];

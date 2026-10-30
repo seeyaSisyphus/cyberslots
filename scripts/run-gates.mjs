@@ -164,6 +164,14 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/test-policy-guard.mjs', '--selftest'],
   },
+  // 跨平台定向测试（Windows/Linux 同 SHA）：清单唯一真源在 scripts/test-platform.mjs，
+  // 本门禁只负责编排（契约 344）。CI 的 platform job 在两个 OS 上调用同一聚合；
+  // 全量套件仍只在 Windows 跑，故本门禁不是「Linux 全量」的替代品。
+  platform: {
+    label: '跨平台定向测试（Windows/Linux 平台叶子与消费者回归）',
+    cmd: process.execPath,
+    args: ['scripts/test-platform.mjs'],
+  },
   // stream-kernel 新增守卫（P2-1）：内核依赖方向 + 跨端转录语义 parity 是两条
   // **定向**单测，默认 `vitest run` 之外的入口不会触发。不接进静态 lane 的话，
   // 内核长出宿主依赖 / 两端语义分叉都会静默通过评审。
@@ -302,6 +310,10 @@ const AGGREGATES = {
   ],
   'ci-behavior': ['test'],
   'ci-coverage': ['test:coverage', 'coverage:guard', 'coverage:selftest'],
+  // 跨平台定向：CI 的 platform job 在 windows-latest / ubuntu-latest 两个 runner 上
+  // 调用本聚合（同一份清单、同一 SHA）。单独命名而不并进 ci-static，是因为它必须
+  // 在**两个 OS** 上各跑一遍，不能只在静态 lane 的 Windows runner 上跑一次。
+  platform: ['platform'],
   // 单跑一条（spec §3.3 W3.7 的验收命令）：`node scripts/run-gates.mjs deps:selftest`。
   // 与 wfcard-probe / rpc-parity 同形（单门禁聚合），门禁声明仍只有 GATES 一份（契约 344）。
   'deps:selftest': ['deps:selftest'],
@@ -319,7 +331,14 @@ const AGGREGATES = {
   // 与 deps:selftest / rpc-parity 同形（单门禁聚合），门禁声明仍只有 GATES 一份（契约 344）。
   'engine-parity:guard': ['engine-parity:guard'],
 };
-AGGREGATES['ci-all'] = [...AGGREGATES['ci-static'], ...AGGREGATES['ci-behavior'], ...AGGREGATES['ci-coverage']];
+// ci-all = CI 全部 lane 的并集（含跨平台定向）。本地 `npm run check:ci` 因此也会跑
+// 当前 OS 的 platform 套件；跨 OS 的证明仍由 CI 的两个 runner 各跑一次兑现。
+AGGREGATES['ci-all'] = [
+  ...AGGREGATES['ci-static'],
+  ...AGGREGATES['ci-behavior'],
+  ...AGGREGATES['ci-coverage'],
+  ...AGGREGATES['platform'],
+];
 
 // ------------------------------------------------------------------ DAG
 
@@ -699,20 +718,32 @@ async function cmdSelftest() {
       .split('\n')
       .filter((line) => !line.trim().startsWith('#'))
       .join('\n');
-    const invoked = [...ciYml.matchAll(/run:\s*npm run check:ci:([a-z-]+)/g)].map((m) => m[1]);
+    // 两种调用形态都要认：三条 Windows lane 走 `npm run check:ci:*`，platform 走
+    // `node scripts/run-gates.mjs platform`（矩阵 job 直接调聚合）。只认前者会让
+    // 新增 lane 静默漏出并集 —— 正是本判据要防的口径漂移。
+    const invoked = [
+      ...[...ciYml.matchAll(/run:\s*npm run check:ci:([a-z-]+)/g)].map((m) => `ci-${m[1]}`),
+      ...[...ciYml.matchAll(/run:\s*node scripts\/run-gates\.mjs ([a-z-]+)/g)].map((m) => m[1]),
+    ];
     const uniq = [...new Set(invoked)].sort();
-    const expected = ['behavior', 'coverage', 'static'];
+    const expected = ['ci-behavior', 'ci-coverage', 'ci-static', 'platform'];
     if (JSON.stringify(uniq) !== JSON.stringify(expected)) {
       problems.push(
         `[selftest] CI lane 聚合与预期不符：CI 调用 [${uniq.join(', ')}]，预期 [${expected.join(', ')}]`,
       );
     }
-    // 三个 lane 的并集必须覆盖 ci-all 的每一条门禁。
-    const union = new Set(uniq.flatMap((a) => planGates([`ci-${a}`])));
+    // CI 各 lane 的并集必须覆盖 ci-all 的每一条门禁。
+    const union = new Set(uniq.flatMap((a) => planGates([a])));
     const all = planGates(['ci-all']);
     const missing = all.filter((g) => !union.has(g));
     if (missing.length) {
       problems.push(`[selftest] ci-all 含 CI 未覆盖的门禁：${missing.join(', ')}`);
+    }
+    // 反例自检（可失败性）：摘掉 platform lane 后，上面的覆盖判据必须报出 platform
+    // 门禁 —— 证明「两 OS lane 真的被算进并集」不是装饰性判断。
+    const prunedUnion = new Set(uniq.filter((a) => a !== 'platform').flatMap((a) => planGates([a])));
+    if (!all.some((g) => !prunedUnion.has(g)) && GATES.platform) {
+      problems.push('[selftest] 反例未被检出：摘掉 platform lane 后 ci-all 仍被判定为全覆盖');
     }
   } catch (err) {
     problems.push(`[selftest] 无法核对 CI 口径：${err.message}`);
