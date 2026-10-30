@@ -87,14 +87,19 @@ export function isUserStoppedTurn(stopReason: string | undefined): boolean {
 
 /** foldFinishedTurns 的可选上下文。 */
 export interface FoldFinishedTurnsOptions {
-  /** **旧消息兜底**：当前会话已消停（无运行回合、无后台任务）时，允许把
-   *  `backgroundKind` / `backgroundPending` 均缺失的历史 background 回合当作
-   *  任务链终点。新消息只要带任一精确字段，本开关不参与判定。 */
+  /** **流尾段专用兜底**：当前会话已消停（无运行回合、无后台任务）时，允许
+   *  ① 把 `backgroundKind` / `backgroundPending` 均缺失的历史 background 回合
+   *  当作任务链终点（新消息只要带任一精确字段，本开关不参与判定）；② 把
+   *  终局后的迟到 `bgDone` 公告按迟到处理、留在外层之外。仅作用于其后没有
+   *  更新用户消息的流尾段 —— 其后已有更新用户消息的段已永久闭合，按该
+   *  持久事实直接放行，不消费本开关：否则入场 warmUp 的 starting 窗口 /
+   *  陈旧 status 投影会让历史折叠形态先展开再收起（公告卡/时间线闪变）。 */
   taskRunSettled?: boolean;
   /** 会话当前是否有活跃 goal。旧消息兜底与「goal 活跃时 backgroundKind
-   *  缺省」的终态推断都必须排除它，否则会在两轮 goal 之间提前折叠。 */
+   *  缺省」的终态推断都必须排除它，否则会在两轮 goal 之间提前折叠。
+   *  同 taskRunSettled：只对流尾段生效，已闭合的历史段不消费。 */
   goalActive?: boolean;
-  /** 会话是否有在途自动重试。语义同 goalActive。 */
+  /** 会话是否有在途自动重试。语义同 goalActive（仅流尾段生效）。 */
   retryPending?: boolean;
   /** 允许生成外层任务链折叠；移动端存在分页 gap 时置 false，避免跨缺口
    *  把不连续的回合误认为同一链，也保护 gap 回填锚点。 */
@@ -398,16 +403,22 @@ export function foldFinishedTurns<T extends StreamMsg>(
    *     !== true`；或 `stopReason='background'` 且 `backgroundKind` 为
    *     `task`/`goal-idle`（引擎明确不会再自起下一轮）且 `backgroundPending
    *     !== true`。`backgroundKind` 缺省时，仅在会话已消停且无活跃 goal/重试
-   *     时，用 `backgroundPending === false` 作为 claude goal 终态的推断证据。
+   *     时，用 `backgroundPending === false` 作为 claude goal 终态的推断证据
+   *     （其后已有更新用户消息的已闭合段直接以该持久事实替代「会话已消停」，
+   *     ③④ 同此分流）。
    *  ④ 末回合之后没有迟到的 `bgDone` 公告（它意味着下一个接续回合即将开始）；
-   *     但终局后的普通 system 公告（goal 完成等）留在外层之外，不阻断折叠。
+   *     但已闭合段不受此限（接续只会落在后续段）；终局后的普通 system 公告
+   *     （goal 完成等）同样留在外层之外，不阻断折叠。
    *  ⑤ 末回合必须有 trailing text（最终交付正文），否则折了会只剩统计行。
    *
    * 时间：外层 duration 取链内各回合 `durationMs` 之和（缺失时按该回合首个
    * 渲染项到 turn_end 的时间跨度兜底），不把后台任务等待的墙钟时间算成模型
    * 工作时长。
    */
-  const foldSegment = (segment: Array<RenderItem>): Array<RenderItem> => {
+  // hasNewerUser：本段之后是否已有更新的用户消息（持久闭合事实）——其后已
+  // 有新用户消息的历史段不消费实时会话状态（taskRunSettled / goalActive /
+  // retryPending 仅作用于流尾段），防止历史折叠形态随实时状态闪变。
+  const foldSegment = (segment: Array<RenderItem>, hasNewerUser: boolean): Array<RenderItem> => {
     if (segment.length === 0 || options.allowTaskRunFold === false) return segment;
 
     // 第一遍先确定已闭合回合与 finalEndIdx。必须先把链终点算出来，才能区分
@@ -444,9 +455,10 @@ export function foldFinishedTurns<T extends StreamMsg>(
       const key = renderItemGenKey(it);
       if (!turnEnds.has(key)) {
         if (isBgDoneSystem(it)) {
-          // 终局后仍出现 bgDone 通常意味着下一棒接续；只有会话已真正消停
-          // （调用方确认）时才允许把它当迟到公告留在外层之外。
-          if (i > finalEndIdx && options.taskRunSettled !== true) return segment;
+          // 终局后仍出现 bgDone 通常意味着下一棒接续；其后已有更新用户消息
+          // 的段接续不可能再落回本段，按持久事实直接当迟到公告放行；只有
+          // 流尾段才要求会话已真正消停（调用方确认）。
+          if (i > finalEndIdx && !hasNewerUser && options.taskRunSettled !== true) return segment;
           continue;
         }
         if (it.type === 'msg' && it.msg.kind === 'system') {
@@ -483,13 +495,18 @@ export function foldFinishedTurns<T extends StreamMsg>(
     }
 
     const finalMeta = turnEnds.get(finalKey)!;
-    // 活跃 goal 是链未终态的上游闸门：任何 background 收尾的段都不得收口。
+    // 活跃 goal 是链未终态的上游闸门：background 收尾的流尾段不得收口。
     // 各引擎的 backgroundKind 可靠性并不一致（DSH 曾把 goal 续跑标成 task），
-    // 这里用会话级 goal 状态兜底，避免适配器漏标导致提前折叠。
-    if (finalMeta.stopReason === 'background' && options.goalActive === true) return segment;
+    // 这里用会话级 goal 状态兜底，避免适配器漏标导致提前折叠。其后已有
+    // 更新用户消息的段已被用户边界封死，goal 续跑只会落在后续段，不消费
+    // 实时 goal 状态 —— 否则用户跑新 goal 时历史时间线会随实时状态闪变。
+    if (finalMeta.stopReason === 'background' && options.goalActive === true && !hasNewerUser) return segment;
     // 新消息优先用精确字段；两者都缺失的历史消息才看调用方给的会话已消停态。
+    // 其后已有更新用户消息的段由该持久事实直接判已消停（同 bgDone 门控的
+    // 段位分流），不随实时会话状态闪变。
     const settledContext =
-      options.taskRunSettled === true && options.goalActive !== true && options.retryPending !== true;
+      hasNewerUser ||
+      (options.taskRunSettled === true && options.goalActive !== true && options.retryPending !== true);
     const legacySettled =
       finalMeta.backgroundKind === undefined && finalMeta.backgroundPending === undefined && settledContext;
     // claude 的 goal 链在回合收尾时 goal 仍 active，backgroundKind 为 undefined；
@@ -552,7 +569,8 @@ export function foldFinishedTurns<T extends StreamMsg>(
   let afterUser = false;
   for (const it of rendered) {
     if (it.type === 'msg' && it.msg.kind === 'user') {
-      withTaskRuns.push(...(afterUser ? foldSegment(pending) : pending));
+      // 本段之后出现新的用户消息 → 段已被用户边界封死（持久闭合事实）。
+      withTaskRuns.push(...(afterUser ? foldSegment(pending, true) : pending));
       withTaskRuns.push(it);
       pending = [];
       afterUser = true;
@@ -562,7 +580,7 @@ export function foldFinishedTurns<T extends StreamMsg>(
       withTaskRuns.push(it);
     }
   }
-  if (afterUser) withTaskRuns.push(...foldSegment(pending));
+  if (afterUser) withTaskRuns.push(...foldSegment(pending, false));
   return withTaskRuns;
 }
 

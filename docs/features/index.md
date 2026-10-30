@@ -1,5 +1,17 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-10-31 追加（历史回合折叠形态只认持久事实 —— 入场不再先展开后收起 · 幽灵后台任务完成卡闪变根治 · 折叠门控按段位分流（契约 500），功能设计遗漏收口，详见 [04-features/04-03-conversation.md](04-features/04-03-conversation.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户报障手机端进入某个对话后，**先显示 3-5 秒「后台任务已完成」公告卡、随后卡片消失**，而该后台任务其实早已结束；用户追问「不应该是有状态记录的吗？不需要进来等一会再消失吧」。
+> - **根因（功能设计遗漏收口，非纯代码 bug）** —— `@shared/turnFold.foldFinishedTurns` 的三道段准入闸门（终局后迟到 bgDone 公告、活跃 goal 闸门、旧格式消息的「会话已消停」兜底）一律消费**实时会话状态**（`taskRunSettled` / `goalActive` / `retryPending`），而这三者在双端均由 `session.status` 推导。手机端进会话挂载即发 `session.warmUp` → 引擎重挂 → `status='starting'` → `busy` → `taskRunSettled=false`，于是**已被后继用户消息永久封住的历史段**也拒绝折叠，bgDone 公告卡以独立系统卡渲染；引擎 ready 后 `status='idle'` → 折叠 → 卡「消失」。每次进页 100% 重演（3-5 秒即引擎握手耗时）。遗漏点在于：折叠层从未区分「这一段已被后继用户消息永久封闭」（**持久事实**）与「这一段仍是流尾、接续回合仍可能落回」（**实时事实**），把会话级实时态当成了段级闭合证据 —— 与契约 210 / 278 同源：视图层不得用瞬时会话状态改判已落库事实。
+> - **① 段位分流（`src/shared/turnFold.ts`）** —— `foldSegment` 增加 `hasNewerUser` 段位事实参数；消息流按用户消息切段时，其后已出现新用户消息的段取 `true`（永久封闭），流尾段取 `false`。三道闸门同步分流：**迟到 bgDone 门**（已封闭段不再要求会话消停即放行，公告按迟到处理留在外层之外）、**活跃 goal 闸门**（已封闭段的 goal 续跑只可能落在后续段，不再读实时 goal 态）、**旧格式消息兜底**（缺精确字段的历史段按已消停处理）。已封闭段的判定**只消费持久事实**，实时信号一律不读。
+> - **② 实时信号只守流尾段** —— 尾段语义逐字保留（其后尚无新用户消息，接续回合仍可能落回）：仍以 `taskRunSettled` / `goalActive` / `retryPending` 为准。此处刻意选择「展开」而非「错误折叠」方向：若把 `starting` 当消停，接续在途时会先错误收拢再展开，比展开更糟。
+> - **③ 双端同源** —— 改动落在双端唯一真源 `src/shared/turnFold.ts`，桌面 `MessageList` 与手机 `SessionPage` 经 `@shared/streamItems.buildRenderItems` 同一管线自动同构，无需两端各改。
+> - **④ 明确不做（另案）** —— 主进程侧仍存陈旧 `status:"running"`（本机 `sessions.json` 实测 4 条，含报障会话本身）属主进程权威台账对账（契约 278 域），与本次折叠层判据分离，本次不动。
+> - **关键文件**：`src/shared/turnFold.ts`、`src/shared/turnFold.test.ts`、`docs/agents/session.md`。
+> - **⑤ 验证** —— 定向 `npx vitest run src/shared/turnFold.test.ts test/turnFold.skillProposal.test.ts` → **2 文件 136 例全绿**（新增 2 例：历史段迟到 bgDone 按持久事实放行、实时信号全忙（`taskRunSettled:false` + `goalActive:true` + `retryPending:true`）也不阻断；旧格式缺精确字段的历史段视为已消停；另扩 1 例锁住流尾段消停 / 未消停对照）；`npx tsc -p tsconfig.web.json` 零报错；`arch-budget-guard` 未标记 `turnFold.ts`；`agents-md check` 通过（新增契约 500）；`scope:check` 通过。按契约 417 **未跑全量**。**待用户实测**：手机端重新进入含历史后台任务完成公告的会话，公告卡应直接收进「Worked for」折叠行，全程无先展开后消失的闪变。
+> - **行为口诀**：**「历史段只认持久事实，实时态只守流尾段」**。
+>
+> 最后更新：2026-10-31（**历史回合折叠形态只认持久事实、入场不再先展开后收起** —— 折叠门控按段位分流 · 契约 500 · 定向 136 例全绿，待用户实测）
+>
 > 🆕 **2026-10-30 追加（星芒环绕与三星脉冲全实例相位时钟同步 —— `engine-orbit-rotate` 公转纳入 `animationstart` 钉零 · 首页会话卡 / 位置组组头 / 输入框上方行条星芒恒同相，功能设计遗漏收口，详见 [04-features/04-22-brand-loading.md](04-features/04-22-brand-loading.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户此前反馈移动端首页多张 running 会话卡片的金色星芒环绕角度各不相同，并追问「输入框上面 rail 的星芒同步了吗」。根因是 §4.22 已收口的全局相位同步只规划了三星脉冲 `brand-sparkle-pulse` 一个动画类，漏掉天体星轨公转 `engine-orbit-rotate`——公转动画仍从各自挂载时刻起跑，先挂载与后挂载的卡片 / 折叠组头 / 赛马泳道角度随挂载顺序发散。属「相位同步按单个动画类规划、未按品牌星芒动画族（脉冲 + 公转）全量规划」的功能设计遗漏。
 > - **① 桌面端监听扩展（`src/renderer/src/components/brand.tsx`）** —— 模块级 `animationstart` 捕获监听由「仅 `brand-sparkle-pulse` 钉零」扩展为 `brand-sparkle-pulse || engine-orbit-rotate` 一律 `anim.startTime = 0`；覆盖侧栏折叠组头、子代理任务卡、赛马泳道等 `AgentOrbitRing` / `PlanetOrbit` 星轨。
 > - **② 移动端同构（`mobile/src/components/BrandSpinner.tsx`）** —— 同款双动画名并列判定，首页会话卡片、位置组组头、输入框上方 TopRails 行条的 `AgentOrbitRing` 与 BrandSpinner 全部共享同一 document 时间轴零点，晚挂载（状态变 running 才出现）也恒同相。

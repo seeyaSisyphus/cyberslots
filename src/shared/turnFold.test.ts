@@ -3456,7 +3456,8 @@ describe('toolLabel：搜索与命令行主体保真', () => {
  * 终态后再把全部阶段收进一个外层 Worked for。展开外层与折叠前逐项同构。
  *
  * 精确判据全部钉在这里：用户边界、至少两回合、末回合 backgroundKind 证明
- * 不再自起、backgroundPending 证明无后台挂起、无迟到 bgDone、末回合有
+ * 不再自起、backgroundPending 证明无后台挂起、无迟到 bgDone（其后已有更新
+ * 用户消息的历史段按持久事实放行；流尾段按实时消停）、末回合有
  * trailing text、段内无交互/进行中/报错。任一不满足都必须保持现状。
  */
 describe('终态任务链外层折叠（多阶段 Worked for）', () => {
@@ -3604,6 +3605,51 @@ describe('终态任务链外层折叠（多阶段 Worked for）', () => {
     ];
     expect(foldFinishedTurns(buildStream(msgs as never), msgs as never, { taskRunSettled: true }).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(true);
     expect(foldFinishedTurns(buildStream(msgs as never), msgs as never).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
+  });
+
+  it('历史段终局后的迟到 bgDone：其后已有更新用户消息即按持久事实放行，不消费实时状态', () => {
+    const msgs = [
+      user(1),
+      ...stage(1, { backgroundKind: 'task', backgroundPending: true }),
+      ...stage(2, { backgroundKind: 'task', backgroundPending: false }),
+      // 迟到公告落在段 1 终局之后、下一条用户消息之前 —— 段 1 已被用户边界
+      // 封死，接续不可能再落回本段；入场 warmUp 的 starting 窗口 / 陈旧 status
+      // 投影不得让它先展开再收起（幽灵公告卡根因）。
+      msg('lateBg', 'system', -1, { text: '后台任务已完成：X', notice: { type: 'bgDone', names: ['X'], count: 1 } }),
+      user(3),
+      ...stage(3, { backgroundKind: 'task', backgroundPending: false }),
+    ];
+    const folded = foldFinishedTurns(buildStream(msgs as never), msgs as never);
+    const outer = folded.find((it) => it.type === 'worked' && it.key.startsWith('task-'));
+    expect(outer).toBeTruthy();
+    if (!outer || outer.type !== 'worked') throw new Error('missing outer worked');
+    // 迟到公告留在外层之外（与流尾段消停后的语义一致），不吞进过程时间线。
+    expect(outer.items.some((it) => it.type === 'msg' && it.msg.id === 'lateBg')).toBe(false);
+    expect(folded.some((it) => it.type === 'msg' && it.msg.id === 'lateBg')).toBe(true);
+    // 实时信号全忙（未消停 + goal 活跃 + 在途重试）同样不得阻断已闭合的历史段。
+    expect(
+      foldFinishedTurns(buildStream(msgs as never), msgs as never, {
+        taskRunSettled: false,
+        goalActive: true,
+        retryPending: true,
+      }).some((it) => it.type === 'worked' && it.key.startsWith('task-')),
+    ).toBe(true);
+  });
+
+  it('旧格式（缺精确字段）历史段：其后已有更新用户消息即视为已消停，无需实时兜底', () => {
+    const msgs = [
+      user(1),
+      // 旧格式回合：backgroundKind / backgroundPending 均缺失。
+      ...stage(1),
+      ...stage(2),
+      user(3),
+      ...stage(3, { backgroundKind: 'task', backgroundPending: false }),
+    ];
+    // 不传 taskRunSettled：历史段 1 仍收口 —— 更新的用户消息即持久消停证据。
+    expect(foldFinishedTurns(buildStream(msgs as never), msgs as never).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(true);
+    // 对照（流尾段语义不变）：去掉后续用户消息后，未消停仍拒绝。
+    const tail = [user(1), ...stage(1), ...stage(2)];
+    expect(foldFinishedTurns(buildStream(tail as never), tail as never).some((it) => it.type === 'worked' && it.key.startsWith('task-'))).toBe(false);
   });
 
   it('链中间自动压缩卡（compact，resident 记录卡）不阻断外层折叠', () => {
