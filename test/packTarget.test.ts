@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -48,11 +49,17 @@ describe('pack-target：打包目标单一真源', () => {
     expect(target.builderFlag).toBe('--linux');
   });
 
-  it('appOutDirNameFor 按平台换算；未知平台回落 Windows（不抛、不静默给空）', () => {
+  it('appOutDirNameFor 按平台换算；未知非空平台 fail closed 且点名平台', () => {
     expect(appOutDirNameFor('win32')).toBe('win-unpacked');
     expect(appOutDirNameFor('linux')).toBe('linux-unpacked');
-    expect(appOutDirNameFor('plan9')).toBe('win-unpacked');
+    // 无参 / 空值兼容既有调用（默认 Windows）；未知非空平台必须抛错，不得静默回落。
+    expect(packTargetFor().platform).toBe('win32');
     expect(packTargetFor(undefined).platform).toBe('win32');
+    expect(packTargetFor(null).platform).toBe('win32');
+    expect(packTargetFor('').platform).toBe('win32');
+    expect(() => appOutDirNameFor('plan9')).toThrow(/plan9/u);
+    expect(() => packTargetFor('darwin')).toThrow(/未知打包平台：darwin/u);
+    expect(() => packTargetFor('plan9')).toThrow(/未知打包平台：plan9/u);
   });
 
   it('★ 每个平台的配置文件必须真实存在（文件名写错 = 闸口探错目录的同类错误）', () => {
@@ -65,7 +72,10 @@ describe('pack-target：打包目标单一真源', () => {
   it('★ 主程序名与配置同源：改了配置里的 executableName / productName 必须同步这张表', () => {
     for (const platform of PACK_TARGET_PLATFORMS) {
       const target = packTargetFor(platform);
-      const yml = readFileSync(join(ROOT, target.configFile), 'utf8');
+      // productName 已下沉到 electron-builder-base.yml：沿 extends 把父配置一并读入（只看顶层标量）。
+      const own = readFileSync(join(ROOT, target.configFile), 'utf8');
+      const parentFile = topLevelScalar(own, 'extends');
+      const yml = parentFile ? `${own}\n${readFileSync(join(ROOT, parentFile), 'utf8')}` : own;
       const declared = topLevelScalar(yml, 'executableName') ?? topLevelScalar(yml, 'productName');
       expect(declared, `${target.configFile} 既没有 executableName 也没有 productName`).toBeTruthy();
       // Windows 的产物名由 productName 派生（builder 的惯例），其余平台用 executableName 原文。
@@ -77,6 +87,8 @@ describe('pack-target：打包目标单一真源', () => {
   });
 
   it('★ 原生依赖实体路径与已验证的良好产物一致（本机有产物时逐条核对；CI 无产物则跳过）', () => {
+    // 打包承诺只覆盖 Windows / Linux；其他宿主没有登记产物口径，不在这里猜（严格 fail closed）。
+    if (process.platform !== 'win32' && process.platform !== 'linux') return;
     const target = packTargetFor(process.platform);
     const outDir = join(ROOT, 'dist', target.appOutDirName);
     if (!existsSync(join(outDir, 'resources', 'app.asar'))) return; // 无产物：本机没打过这个平台的包
@@ -110,5 +122,81 @@ describe('pack-target：入口接线（不得回到裸 electron-builder）', () 
     for (const call of gateCalls) expect(call, `闸口未带目标平台：${call}`).toMatch(/TARGET/u);
     expect(src).toMatch(/appOutDirFrom\(ROOT, TARGET\)/u); // 完整性校验 / 数据目录指针同源
     expect(src).toMatch(/configArgs\(\)/u); // 非默认平台必须显式 --config
+  });
+});
+
+/**
+ * 公共配置下沉后，真正决定打包行为的是 electron-builder 的 `extends` 合并结果，不是 YAML 字面量。
+ * 这里直接调 builder 自己的 getConfig（app-builder-lib 25.1.8，签名：
+ * `getConfig(projectDir, configPath, configFromOptions)`），锁住「extends 前后有效配置等价」的
+ * 关键面：公共项确实被继承、Windows 专有项（afterPack / win.extraResources）不串到 Linux。
+ */
+describe('pack-target：electron-builder 真实解析后的有效配置', () => {
+  type EffectiveConfig = {
+    extends?: string;
+    appId?: string;
+    productName?: string;
+    executableName?: string;
+    directories?: { output?: string };
+    files?: Array<{ filter?: string[] }>;
+    asarUnpack?: string[];
+    extraResources?: Array<{ from?: string; to?: string }>;
+    npmRebuild?: boolean;
+    afterPack?: string;
+    win?: { target?: unknown; extraResources?: Array<{ from?: string; to?: string }> };
+    nsis?: { oneClick?: boolean };
+    linux?: { target?: unknown };
+  };
+  const requireFromHere = createRequire(import.meta.url);
+  const { getConfig } = requireFromHere('app-builder-lib/out/util/config/config.js') as {
+    getConfig: (projectDir: string, configPath: string | null, configFromOptions: null) => Promise<EffectiveConfig>;
+  };
+  const extraTargets = (config: EffectiveConfig) => (config.extraResources ?? []).map((item) => item.to);
+  const fileFilters = (config: EffectiveConfig) => (config.files ?? []).flatMap((item) => item.filter ?? []);
+  const commonExtraTargets = [
+    'computer-sidecar',
+    'notify-sidecar',
+    'icon.png',
+    'slotbot',
+    'notify-popup',
+    'relay-server',
+    'relay-server/mobile',
+  ];
+
+  it('★ 两份平台配置都继承公共 base，且 Windows 专有项不泄漏到 Linux', async () => {
+    const win = await getConfig(ROOT, 'electron-builder.yml', null);
+    const linux = await getConfig(ROOT, 'electron-builder-linux.yml', null);
+
+    expect(win.extends).toBe('electron-builder-base.yml');
+    expect(linux.extends).toBe('electron-builder-base.yml');
+
+    for (const config of [win, linux]) {
+      expect(config.appId).toBe('com.cyberslots.desktop');
+      expect(config.productName).toBe('CyberSlots');
+      expect(config.directories?.output).toBe('dist');
+      expect(config.npmRebuild).toBe(false);
+      expect(config.asarUnpack).toEqual(['**/@lydell/node-pty*/**']);
+      expect(fileFilters(config)).toEqual(['out/**', 'package.json']);
+      expect(extraTargets(config)).toEqual(commonExtraTargets);
+    }
+
+    // Windows 专有：.ico 资源 + NSIS 目标 + afterPack 品牌钩子。
+    expect(win.win?.extraResources).toEqual([{ from: 'resources/icon.ico', to: 'icon.ico' }]);
+    expect(win.win?.target).toEqual([
+      { target: 'nsis', arch: ['x64'] },
+      { target: 'zip', arch: ['x64'] },
+    ]);
+    expect(win.nsis?.oneClick).toBe(false);
+    expect(win.afterPack).toBe('scripts/after-pack.cjs');
+
+    // Linux 专有：executableName + AppImage/tar.gz；不得继承 Windows 的 afterPack / .ico。
+    expect(linux.executableName).toBe('cyberslots');
+    expect(linux.linux?.target).toEqual([
+      { target: 'AppImage', arch: ['x64'] },
+      { target: 'tar.gz', arch: ['x64'] },
+    ]);
+    expect(linux.afterPack).toBeUndefined();
+    expect(linux.win).toBeUndefined();
+    expect(extraTargets(linux)).not.toContain('icon.ico');
   });
 });

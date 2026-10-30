@@ -1,39 +1,10 @@
 # Linux 打包配置（Linux 迁移新增，Windows 版见 electron-builder.yml）
 # 用法：node node_modules/electron-builder/cli.js --linux --config electron-builder-linux.yml
-# 说明：默认配置的 afterPack 钩子只处理 Windows exe 图标，Linux 包不能复用，故单列此文件。
-appId: com.cyberslots.desktop
-productName: CyberSlots
+# 公共 appId/productName/files/asarUnpack/extraResources/npmRebuild 继承 electron-builder-base.yml；
+# Windows 专有的 afterPack（exe 图标写入）不在公共配置里，Linux 包天然不会继承它。
+extends: electron-builder-base.yml
+# Linux 产物主程序名（Windows 由 productName 派生 CyberSlots.exe）
 executableName: cyberslots
-directories:
-  output: dist
-files:
-  - out/**
-  - package.json
-# 原生模块必须从 asar 解包（内嵌终端依赖）
-asarUnpack:
-  - "**/@lydell/node-pty*/**"
-extraResources:
-  # 桌面侧车（computer use）：DesktopSidecar.cs 为 Windows 源（Linux 包内不使用），
-  # DesktopSidecar.py 为 Linux/X11 运行时（python3 直跑，零编译）
-  - from: resources/computer-sidecar
-    to: computer-sidecar
-  - from: resources/notify-sidecar
-    to: notify-sidecar
-  # 品牌图标
-  - from: resources/icon.png
-    to: icon.png
-  # 桌面萌宠资源
-  - from: resources/slotbot
-    to: slotbot
-  # 通知弹窗
-  - from: resources/notify-popup
-    to: notify-popup
-  # 局域网中继 + 移动端静态页面
-  - from: resources/relay-server
-    to: relay-server
-  - from: mobile/dist
-    to: relay-server/mobile
-npmRebuild: false
 linux:
   target:
     - target: AppImage

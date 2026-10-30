@@ -17,8 +17,8 @@
   },
   "packageManager": "npm@11.19.0",
   "scripts": {
-    "dev": "chcp 65001>nul&& node scripts/ensure-electron.mjs --quiet&& electron-vite dev --watch",
-    "dev:frozen": "chcp 65001>nul&& node scripts/ensure-electron.mjs --quiet&& set HMR_OFF=1&& electron-vite dev",
+    "dev": "node scripts/dev.mjs --watch",
+    "dev:frozen": "node scripts/dev.mjs --frozen",
     "prebuild": "npm run typecheck",
     "build": "electron-vite build",
     "build:mobile": "npm run build --prefix mobile",

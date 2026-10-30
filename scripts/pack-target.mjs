@@ -11,9 +11,10 @@
  * 用它把平台换算成 appOutDir 目录名，单测直接测这张表 —— 平台面漂移会红，不会静默探错目录。
  *
  * 纪律：`executableName` / `nativeUnpackedEntries` / `sidecarSourceFile` 与两份 electron-builder
- * 配置、产物实际布局一一对应；改了配置（`productName` / `executableName` / `asarUnpack` /
- * `extraResources`）必须同步改这里。失配的后果是**硬失败**（「缺 xxx」阻断 / 探测面缩水后
- * 自陈跳过数），不是静默放行 —— 对照物取本机已验证的良好产物（`dist/linux-unpacked`、`dist/win-unpacked`）。
+ * 配置（公共项在 electron-builder-base.yml，平台项在各自文件）、产物实际布局一一对应；改了配置
+ * （`productName` / `executableName` / `asarUnpack` / `extraResources`）必须同步改这里。失配的
+ * 后果是**硬失败**（「缺 xxx」阻断 / 探测面缩水后自陈跳过数），不是静默放行 —— 对照物取本机
+ * 已验证的良好产物（`dist/linux-unpacked`、`dist/win-unpacked`）。
  */
 
 /**
@@ -61,9 +62,20 @@ export const DEFAULT_PACK_TARGET = PACK_TARGETS.win32;
 /** 平台 id 清单（自检与单测用：新增平台必须同时进这张表与两个消费端）。 */
 export const PACK_TARGET_PLATFORMS = Object.keys(PACK_TARGETS);
 
-/** 平台 id → 平台表条目；未知平台回落 Windows（不抛：闸口宁可探默认面也不静默跳过）。 */
+/**
+ * 平台 id → 平台表条目。
+ *
+ * 无参 / undefined / null / 空串沿用历史语义（默认 Windows）；**非空未知平台一律抛错并点名平台**
+ * —— 静默回落会让调用方拿 Windows 口径去探/打未知平台的产物（闸口假绿、配置选错）。平台面
+ * 是否受支持必须显式登记在 `PACK_TARGETS`，不做「猜一个最像的」。
+ */
 export function packTargetFor(platform) {
-  return PACK_TARGETS[platform] ?? DEFAULT_PACK_TARGET;
+  if (platform == null || platform === '') return DEFAULT_PACK_TARGET;
+  const target = Object.hasOwn(PACK_TARGETS, platform) ? PACK_TARGETS[platform] : undefined;
+  if (!target) {
+    throw new Error(`未知打包平台：${String(platform)}（已登记：${PACK_TARGET_PLATFORMS.join(' / ')}）`);
+  }
+  return target;
 }
 
 /** 平台 id → appOutDir 目录名（electron-builder 口径）。 */
