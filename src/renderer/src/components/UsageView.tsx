@@ -193,25 +193,25 @@ export default function UsageView(): JSX.Element | null {
 
   return (
     <div className={`absolute inset-0 z-30 flex flex-col bg-bg-canvas ${stage === 'leaving' ? 'overlay-slide-out' : 'overlay-slide-in'}`}>
-      <div className="px-6 pb-2 pt-3">
+      {/* 返回按钮 — 绝对定位在左上角，顶部轴线与主内容区标题水平贯通对齐，不额外下顶内容 */}
+      <div className="pointer-events-none absolute left-6 top-2.5 z-20">
         <button
           onClick={close}
-          className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          className="pointer-events-auto flex items-center gap-2 rounded-lg bg-bg-canvas/80 px-2.5 py-1.5 text-ui text-ink-soft backdrop-blur-sm transition hover:bg-bg-hover hover:text-ink"
         >
           <ArrowLeft size={15} /> {t('back')}
         </button>
       </div>
 
-      <div className="scroll-quiet flex-1 overflow-y-auto px-6 pb-10">
+      <div className="scroll-quiet flex-1 overflow-y-auto px-6 pb-10 pt-2.5">
         <div className="mx-auto w-full max-w-5xl">
-          {/* 标题 + 筛选顶栏 */}
-          <div className="flex flex-wrap items-end justify-between gap-3">
+          {/* 标题 + 筛选顶栏 — 顶部轴线与左侧返回按钮对齐；小屏时 pl-24 确保不与返回按钮重叠 */}
+          <div className="flex flex-wrap items-end justify-between gap-3 pl-24 xl:pl-0">
             <div>
-              <h1 className="text-[20px] font-semibold text-ink">{t('usageEntry')}</h1>
+              <h1 data-usage-title className="text-[20px] font-semibold leading-7 text-ink">{t('usageEntry')}</h1>
               <p className="mt-0.5 text-ui text-ink-faint">{t('usageSubtitle')}</p>
             </div>
             <div className="flex items-center gap-2">
-              {/* 引擎筛选 — 全部 / 单引擎 */}
               <div className="flex items-center gap-0.5 rounded-lg border border-line bg-bg p-0.5">
                 <Tip content={t('usageAllEngines')}>
                   <button onClick={() => setEngine('all')} className={segCls(engine === 'all')}>

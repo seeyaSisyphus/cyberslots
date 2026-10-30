@@ -11,18 +11,18 @@ import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, CalendarDays, Ch
 import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
 
-import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextMenuStatus, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, HolidayCalendarStatus, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, TitleGenSettings } from '@shared/types';
+import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextMenuStatus, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, HolidayCalendarStatus, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
 import { windowToDisplay, windowToUtc } from '@shared/offpeakWindow';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import { hiddenModelsDeltaForToggle, type HiddenModelsDelta } from '@shared/remote';
 import type { DataDirInspect, DataDirMigrateProgress, StorageCategoryId, StorageUsage, ClaudeSkillProposalsProbeResult } from '@shared/ipc';
-import { isRaceActive, RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode } from '@shared/race';
+import { isRaceActive } from '@shared/race';
 import { announceSystem, drainRaceRescue, useChatStore } from '../store/chatStore';
 import { useAirspaceLayer } from '../store/airspaceStore';
 import { useRaceStore } from '../store/raceStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
-import { adoptStrategyLabel, agyWindowLabel, engineHintKey, raceRoleKey, translate, useLang, useT, type MsgKey } from '../i18n';
+import { agyWindowLabel, engineHintKey, translate, useLang, useT, type MsgKey } from '../i18n';
 import { ENGINE_LABELS, EngineIcon, useEngineOrder } from './EngineIcon';
 import { RaceHorse } from './RaceHorse';
 import { BrandHero, BrandMark, BrandSpinner } from './brand';
@@ -51,6 +51,7 @@ import { DocumentsSection } from './SettingsDocuments';
 import { WebBrowserSection } from './SettingsWebBrowser';
 import { RemoteSection } from './SettingsRemote';
 import { VoiceSection } from './SettingsVoice';
+import { RacePane } from './SettingsRace';
 import FadeScroll from './FadeScroll';
 import { IconButton } from './IconButton';
 import { Select } from './Select';
@@ -615,8 +616,8 @@ export default function SettingsView(): JSX.Element | null {
           scrollRef={scrollerRef}
           onScroll={handleScroll}
         >
-          <div className="mx-auto max-w-4xl px-8 py-8">
-            <h1 className="mb-6 text-xl font-semibold">{categoryLabel(category)}</h1>
+          <div className="mx-auto max-w-4xl px-8 pb-8 pt-2.5">
+            <h1 data-settings-title className="mb-6 text-xl font-semibold leading-7">{categoryLabel(category)}</h1>
             <div ref={settingsPaneRef}>
             {category === 'general' && <GeneralPane settings={settings} commit={commit} />}
             {category === 'permissions' && <PermissionsPane settings={settings} commit={commit} />}
@@ -2074,12 +2075,14 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
                   {e.offpeak && (
                     <Tip content={`${t('pricingOffpeakHint')}: ${fmtPricingRate(e.offpeak.input, pricingCurrencyOf(e))} / ${fmtPricingRate(e.offpeak.output, pricingCurrencyOf(e))} / ${fmtPricingRate(e.offpeak.cacheRead, pricingCurrencyOf(e))}\n${t('pricingWindows')} (${tzLabel(offpeakTimezoneOf(e))}): ${fmtPricingWindows(e.offpeak.windows, offpeakTimezoneOf(e))}${e.offpeak.workdaysOnly ? `\n${t('pricingWorkdaysOnly')}` : ''}`} side="bottom">
                     <span className="flex items-center gap-0.5 whitespace-nowrap rounded bg-bg-active px-1.5 py-0.5 text-[10px] text-ink-soft">
-                      {t('pricingColOffpeak')}
+                      <span className="relative -top-px">{t('pricingColOffpeak')}</span>
                       {/* 日历条件用图标标记而非文字后缀：该列固定 4.5rem=72px，
                           「错峰 · 非工作日」在中文下折 2 行、英文 Off-peak ·
                           non-workdays 折 4 行，会把整行撑高（实测）。图标语言无关、
-                          恒占位，详情由悬浮提示承载。 */}
-                      {e.offpeak.workdaysOnly && <CalendarDays size={10} className="shrink-0 text-accent" />}
+                          恒占位，详情由悬浮提示承载。
+                          光学校正：文字 -top-px 上移 1px 对齐行水平中轴，
+                          图标 top-[0.5px] 下移 0.5px 消除日历顶挂环带来的视心偏高。 */}
+                      {e.offpeak.workdaysOnly && <CalendarDays size={10} className="relative top-[0.5px] shrink-0 text-accent" />}
                     </span>
                     </Tip>
                   )}
@@ -4912,213 +4915,6 @@ export function ModelVisibility({
 
 // ------------------------------------------------------------ notifications
 
-// ------------------------------------------------------------------ race
-
-/** 赛马默认配置：各角色默认引擎/模型/思考档 + 第三选手开关。
- *  发起面板打开时以此预填；模型/档位选「跟随默认」（空值）时，
- *  发起面板会自动取引擎默认模型 + 最大思考档。 */
-function RacePane({ settings, commit }: PaneProps): JSX.Element {
-  const t = useT();
-  const { modelOptions, effortOptions } = useRoleCatalogs(true);
-  const raceAvailability = useChatStore((s) => s.engineAvailability);
-  const engineOrder = useEngineOrder();
-  const race = settings.race ?? { enableRacerC: false, roles: {} };
-
-  // AI 初审模式滑动胶囊
-  const preJudgeTabRefs = useRef<Partial<Record<RacePreJudgeMode, HTMLButtonElement | null>>>({});
-  const [preJudgePill, setPreJudgePill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
-  const currentMode = (race.defaultPreJudgeMode ?? 'off') as RacePreJudgeMode;
-  useLayoutEffect(() => {
-    const el = preJudgeTabRefs.current[currentMode];
-    if (!el) return;
-    setPreJudgePill({ left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight });
-  }, [currentMode]);
-
-  const patchRole = (role: string, patch: Partial<RaceRoleDefaultSetting>): void => {
-    const cur: RaceRoleDefaultSetting = race.roles[role] ?? { engine: 'codex', modelId: '', effort: '' };
-    const next = { ...cur, ...patch };
-    commit({ race: { ...race, roles: { ...race.roles, [role]: next } } });
-  };
-
-  return (
-    <div className="space-y-8">
-      <Section title={t('raceLineup')}>
-        <label className="flex cursor-pointer select-none items-center justify-between gap-6">
-          <div className="min-w-0 flex-1">
-            <div className="text-body">{t('raceEnableCDefault')}</div>
-            <div className="mt-0.5 text-[12px] text-ink-faint">{t('raceEnableCHint')}</div>
-          </div>
-          <input
-            type="checkbox"
-            checked={race.enableRacerC}
-            onChange={(e) => commit({ race: { ...race, enableRacerC: e.target.checked } })}
-          />
-        </label>
-        <div className="mt-4">
-          <div className="text-body">{t('racePreJudgeDefaultMode')}</div>
-          <div className="mt-0.5 text-[12px] text-ink-faint">{t('racePreJudgeDefaultModeHint')}</div>
-          <div className="relative mt-2 flex items-center gap-1 rounded-xl border border-line bg-bg-panel p-1">
-            {preJudgePill && (
-              <div
-                className="pointer-events-none absolute rounded-lg bg-bg shadow-sm transition-all duration-300 ease-out"
-                style={{ left: preJudgePill.left, top: preJudgePill.top, width: preJudgePill.width, height: preJudgePill.height }}
-              />
-            )}
-            {(['off', 'suggest', 'designate', 'auto'] as const).map((mode) => (
-              <button
-                key={mode}
-                ref={(el) => { preJudgeTabRefs.current[mode] = el; }}
-                title={t(`racePreJudgeTooltip_${mode}`)}
-                onClick={() => commit({ race: { ...race, defaultPreJudgeMode: mode } })}
-                className={`relative flex-1 rounded-lg px-4 py-1.5 text-[12.5px] transition ${currentMode === mode
-                  ? 'font-medium text-ink'
-                  : 'text-ink-soft hover:text-ink'
-                  }`}
-              >
-                <span className="grid">
-                  <span aria-hidden className="invisible whitespace-nowrap font-medium [grid-area:1/1]">{t(`racePreJudgeMode_${mode}`)}</span>
-                  <span className="whitespace-nowrap [grid-area:1/1]">{t(`racePreJudgeMode_${mode}`)}</span>
-                </span>
-              </button>
-            ))}
-          </div>
-          {/* suggest/auto 显示默认引擎配置 */}
-          {(currentMode === 'suggest' || currentMode === 'auto') && (() => {
-            const d: RaceRoleDefaultSetting = race.roles['preJudge'] ?? { engine: 'codex', modelId: '', effort: '' };
-            const mOpts = modelOptions(d.engine);
-            const effOpts = effortOptions(d.engine, d.modelId);
-            const modelItems = withCurrent(
-              [{ value: '', label: t('raceFollowEngineDefault') }, ...mOpts],
-              d.modelId,
-              (v) => ({ value: v, label: v }),
-            );
-            return (
-              <div className="mt-2 grid grid-cols-[88px_1fr_1.4fr_110px] items-center gap-2">
-                <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey('preJudge'))}</span>
-                <Select
-                  value={d.engine}
-                  onChange={(v) => patchRole('preJudge', { engine: v as EngineId, modelId: '', effort: '' })}
-                  className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                >
-                  {engineOrder.map((eng) => (
-                    <option key={eng} value={eng} disabled={raceAvailability ? !raceAvailability[eng] : false}>
-                      {ENGINE_LABELS[eng]}
-                      {raceAvailability && !raceAvailability[eng] ? t('raceNotInstalled') : ''}
-                    </option>
-                  ))}
-                </Select>
-                <Select
-                  value={d.modelId}
-                  onChange={(v) => patchRole('preJudge', { modelId: v, effort: '' })}
-                  items={modelItems}
-                  searchPlaceholder={t('ocSearchModel')}
-                        className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                />
-                <Select
-                  value={d.effort ?? ''}
-                  onChange={(v) => patchRole('preJudge', { effort: v })}
-                  disabled={effOpts.length === 0}
-                  className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:opacity-60"
-                >
-                  <option value="">{t('raceEffortDefaultMax')}</option>
-                  {effOpts.map((ef) => (
-                    <option key={ef} value={ef}>
-                      {effortLabel(ef)}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-            );
-          })()}
-          {/* designate 模式显示默认策略选择网格 */}
-          {currentMode === 'designate' && (() => {
-            const letters = ['A', 'B', ...(race.enableRacerC ? ['C'] : [])];
-            const strategies: RaceAdoptStrategy[] = [
-              ...letters.map(l => `adopt${l}` as RaceAdoptStrategy),
-              ...letters.map(l => `prefer${l}` as RaceAdoptStrategy),
-            ];
-            const selected = race.defaultDesignateStrategy;
-            return (
-              <div className="mt-2">
-                <div className="mb-1.5 text-[12px] font-medium text-ink-soft">{t('raceDesignateStrategyLabel')}</div>
-                <div className={`grid gap-2 ${race.enableRacerC ? 'grid-cols-3' : 'grid-cols-2'}`}>
-                  {strategies.map(st => (
-                    <button key={st}
-                      onClick={() => commit({ race: { ...race, defaultDesignateStrategy: st } })}
-                      className={`rounded-xl border px-3 py-2 text-[12px] transition ${selected === st
-                        ? 'border-accent bg-accent-soft font-semibold text-accent'
-                        : 'border-line bg-bg-input text-ink-soft hover:bg-bg-hover hover:text-ink'}`}>
-                      {adoptStrategyLabel(t, st)}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            );
-          })()}
-        </div>
-      </Section>
-
-      <Section title={t('raceRoleDefaults')}>
-        <div className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_110px] gap-2 px-1 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">
-          <span>{t('raceColRole')}</span>
-          <span>{t('engine')}</span>
-          <span>{t('model')}</span>
-          <span>{t('effort')}</span>
-        </div>
-        {RACE_ROLES.map((role) => {
-          const d: RaceRoleDefaultSetting = race.roles[role] ?? { engine: 'codex', modelId: '', effort: '' };
-          const mOpts = modelOptions(d.engine);
-          const effOpts = effortOptions(d.engine, d.modelId);
-          const modelItems = withCurrent(
-            [{ value: '', label: t('raceFollowEngineDefault') }, ...mOpts],
-            d.modelId,
-            (v) => ({ value: v, label: v }),
-          );
-          return (
-            <div key={role} className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_110px] items-center gap-2">
-              <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey(role))}</span>
-              <Select
-                value={d.engine}
-                onChange={(v) => patchRole(role, { engine: v as EngineId, modelId: '', effort: '' })}
-                className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-              >
-                {engineOrder.map((eng) => (
-                  <option key={eng} value={eng} disabled={raceAvailability ? !raceAvailability[eng] : false}>
-                    {ENGINE_LABELS[eng]}
-                    {raceAvailability && !raceAvailability[eng] ? t('raceNotInstalled') : ''}
-                  </option>
-                ))}
-              </Select>
-              <Select
-                value={d.modelId}
-                onChange={(v) => patchRole(role, { modelId: v, effort: '' })}
-                items={modelItems}
-                searchPlaceholder={t('ocSearchModel')}
-                    className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
-              />
-              <Select
-                value={d.effort ?? ''}
-                onChange={(v) => patchRole(role, { effort: v })}
-                disabled={effOpts.length === 0}
-                className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:opacity-60"
-              >
-                <option value="">{t('raceEffortDefaultMax')}</option>
-                {effOpts.map((ef) => (
-                  <option key={ef} value={ef}>
-                    {effortLabel(ef)}
-                  </option>
-                ))}
-              </Select>
-            </div>
-          );
-        })}
-        <p className="mt-2 text-[11.5px] leading-5 text-ink-faint">
-          {t('racePaneHint')}
-        </p>
-      </Section>
-    </div>
-  );
-}
 
 function NotificationsPane({ settings, commit }: PaneProps): JSX.Element {
   const t = useT();
