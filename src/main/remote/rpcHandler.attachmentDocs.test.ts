@@ -131,6 +131,7 @@ function makeSessionRpc(engine = 'codex', status: SessionMeta['status'] = 'idle'
     steer: vi.fn(async () => true),
     undoToMessage: vi.fn(async (): Promise<{ text: string; attachments?: string[] }> => ({ text: 'old' })),
   };
+  const service = { promptEffort: vi.fn(() => undefined), push: vi.fn() };
   const rpc = new RpcHandler({
     settings: { get: () => ({ language: 'zh', titleGen: undefined, engineOrder: ['codex'], remote: { enabled: false } }) },
     sessions,
@@ -138,11 +139,11 @@ function makeSessionRpc(engine = 'codex', status: SessionMeta['status'] = 'idle'
     cron: {},
     registry: {},
     tracker: {},
-    service: { promptEffort: vi.fn(() => undefined), push: vi.fn() },
+    service,
     webPush: {},
     onSettingsChanged: vi.fn(),
   } as never);
-  return { rpc, sessions };
+  return { rpc, sessions, service };
 }
 
 const RACE_ROLES_CODEX = {
@@ -520,6 +521,12 @@ describe('race.create / race.steer —— 合并旧 images 与新 attachments', 
 });
 
 describe('session.undo —— 回传 remote-upload 非图片文档', () => {
+  it('失效通知标记 undo 原因，供移动端清理旧流式回答', async () => {
+    const { rpc, service } = makeSessionRpc();
+    await rpc.handle('session.undo', { sessionId: 's1', messageId: 'm1' }, ctx);
+    expect(service.push).toHaveBeenCalledWith('session.invalidate', { sessionId: 's1', reason: 'undo' });
+  });
+
   it('文档按 base64 回传（展示名去 uuid），图片仍走 images，工作区文件引用不内联', async () => {
     const sessionDir = join(state.dir, 'remote-attachments', 's1');
     mkdirSync(sessionDir, { recursive: true });

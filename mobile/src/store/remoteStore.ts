@@ -459,6 +459,7 @@ interface RemoteStore extends PersistedState {
   showToast: (input: ToastInput, opts?: { actionLabel?: string; onAction?: () => void; duration?: number }) => void;
   setRuntime: (sessionId: string, view: SessionRuntimeView) => void;
   handleEvent: (method: string, params: unknown) => void;
+  clearStream: (sessionId: string) => void;
   invalidateMessages: (sessionId: string) => void;
   enqueueTo: (sessionId: string, item: QueuedMessage) => boolean;
   removeQueued: (sessionId: string, id: string) => void;
@@ -1723,7 +1724,9 @@ export const useRemoteStore = create<RemoteStore>()(
           case 'session.invalidate': {
             // 执行过程可见性：桌面在 tool/plan/thinking 活动时节流推送，
             // 触发三段式 refetch 拉最新消息（工具行、计划卡、思考卡）。
-            get().invalidateMessages(String(p.sessionId));
+            const sid = String(p.sessionId);
+            if (p.reason === 'undo') get().clearStream(sid);
+            get().invalidateMessages(sid);
             break;
           }
           case 'session.stream': {
@@ -1817,6 +1820,14 @@ export const useRemoteStore = create<RemoteStore>()(
           default:
             break;
         }
+      },
+
+      clearStream: (sessionId) => {
+        const current = get().streamBySession;
+        if (!current[sessionId]) return;
+        const streamBySession = { ...current };
+        delete streamBySession[sessionId];
+        set({ streamBySession });
       },
 
       invalidateMessages: (sessionId) => {

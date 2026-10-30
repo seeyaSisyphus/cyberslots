@@ -177,9 +177,9 @@ describe('SessionPage 回退提问整链路', () => {
       um('plan', { entries: [{ content: '任务A', status: 'completed' }, { content: '任务B', status: 'in_progress' }] }),
       um('text', { text: '较早的回答', streaming: false }),
       um('turn_end', { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5 } }),
-      um('user', { text: '后来的提问' }),
-      um('text', { text: '后来的回答', streaming: false }),
-      um('turn_end', { stopReason: 'end_turn', usage: { inputTokens: 3, outputTokens: 2 } }),
+      um('user', { text: '后来的提问', turnId: 2 }),
+      um('text', { text: '后来的回答', streaming: false, turnId: 2 }),
+      um('turn_end', { stopReason: 'end_turn', usage: { inputTokens: 3, outputTokens: 2 }, turnId: 2 }),
     ];
     // undo 后服务端返回的截断消息（回退掉「后来的提问」）
     const afterUndo = msgs.slice(0, 7);
@@ -252,11 +252,22 @@ describe('SessionPage 回退提问整链路', () => {
           b.textContent?.includes('确认回退'),
         );
         expect(confirmBtn).toBeTruthy();
+        await act(async () => {
+          useRemoteStore.setState((st) => ({
+            streamBySession: {
+              ...st.streamBySession,
+              's-undo': { turnId: 2, text: '后来的回答', ended: true },
+            },
+          }));
+        });
         await act(async () => { confirmBtn!.click(); });
         // 回退 RPC + 本地截断 + 对账 refetch 全部走完
         await act(async () => { await new Promise((r) => setTimeout(r, 120)); });
       }
       expect(callMock.mock.calls.some((c) => c[0] === 'session.undo')).toBe(true);
+      expect(document.body.textContent).not.toContain('后来的回答');
+      expect(document.body.textContent).toContain('较早的回答');
+      expect(useRemoteStore.getState().streamBySession['s-undo']).toBeUndefined();
       expect(errors).toEqual([]);
     } finally {
       console.error = origError;

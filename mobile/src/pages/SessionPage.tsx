@@ -4196,6 +4196,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       const undoTargetMsg = windowRef.current.items.find((m) => m.id === undoTarget.msgId);
       const undoDocCount = undoTargetMsg?.kind === 'user' ? (undoTargetMsg.documentCount ?? 0) : 0;
       const res = await client.call<RemoteUndoResult>('session.undo', { sessionId, messageId: undoTarget.msgId }, makeUndoTimeoutMs(undoDocCount));
+      useRemoteStore.getState().clearStream(sessionId);
 
       // 1. 本地窗口截断：截断当前窗口中该消息及之后的所有消息
       const targetId = undoTarget.msgId;

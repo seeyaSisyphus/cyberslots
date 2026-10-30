@@ -56,6 +56,23 @@
   - WebSocket 重连恢复时强制拉取一次 `session.getRuntime`，补齐断线期间遗漏的模型与模式变更推送；
   - 发送对账阶梯（21s）耗尽后，由静默放弃改为明确 Toast 提示用户「发送状态未确认 · 请稍后下拉刷新核对」。
 
+### ⑤ 回退（撤销提问）必须失效流式回显缓存（跨端收口）
+
+- **问题形态**：本模块 §2 ③ 引入的 `streamBySession` ended 缓存只登记了两条释放路径（新回合换代、`stripStaleActivity` 全量刷新清扫），**未登记「回退」**。手机端执行「回退到某提问」时只截断消息窗口（`SessionPage.handleConfirmUndo`），缓存里的旧正文随后被 `mergeStreamEcho` 当作「尚未落盘的回答」重新追加 → **旧回答复活**；且本机回退（截断窗口）与其他手机收到同一次回退（只收到无差别的 `session.invalidate`）两条路径行为不一致。判定为**功能设计遗漏收口**（既有回退流程未覆盖后引入的派生状态 + 跨端两处行为未对齐）。
+- **① 缓存失效动作单一真源（`mobile/src/store/remoteStore.ts`）**：新增 `clearStream(sessionId)`，只删目标会话条目、其余会话不受影响；`session.invalidate` 事件**仅在 `reason === 'undo'` 时**调用它 —— 普通工具 / 计划 / 压缩刷新照旧保留 ended 条目，§2 ③ 的「回合收尾无缝交接」行为不受影响。
+- **② 回退通知携带明确原因（`src/main/remote/rpcHandler.ts`）**：远程 `session.undo` 成功后广播的 `session.invalidate` 由 `{ sessionId }` 扩为 `{ sessionId, reason: 'undo' }`，覆盖其他在线手机与回包超时（止损）路径。
+- **③ 本机回包兜底（`mobile/src/pages/SessionPage.tsx`）**：`session.undo` RPC 成功后再清一次本会话缓存，防通知丢失或乱序时旧回答残留。
+- **④ 回归锚点**：三个用例先复现失败（回退后旧回答仍在页面上、undo 通知缺原因、缓存未被清），修复后定向 3 文件 **31 例全绿**；`typecheck:mobile`、`typecheck:tests` 零错误（整链 `npm run typecheck` 被并发会话未提交的 `src/main/app/promptCommandService.ts` 缺失模块阻断，与本改动无关）；按契约 417 **未跑全量**。
+
+| 文件 | 改动性质 | 关键内容 |
+|---|---|---|
+| `mobile/src/store/remoteStore.ts` | 修改 | 新增 `clearStream(sessionId)`；`session.invalidate` 仅在 `reason === 'undo'` 时清流式缓存 |
+| `mobile/src/pages/SessionPage.tsx` | 修改 | 回退 RPC 成功后本机再清一次流式缓存（通知丢失 / 乱序兜底） |
+| `src/main/remote/rpcHandler.ts` | 修改 | `session.undo` 广播 `session.invalidate` 时携带 `reason: 'undo'` |
+| `mobile/src/store/remoteStore.streamEnd.test.ts` | 修改 | 新增 1 例：普通 invalidate 保留 ended 缓存、undo invalidate 只清目标会话 |
+| `mobile/src/pages/SessionPage.undo.test.tsx` | 修改 | 回退链路用例补入旧回答断言（回退后旧回答不得残留、较早回答保留、缓存清空） |
+| `src/main/remote/rpcHandler.attachmentDocs.test.ts` | 修改 | 新增 1 例：`session.undo` 的失效通知必须携带 `reason: 'undo'` |
+
 ---
 
 ## 3. 关键改动文件清单

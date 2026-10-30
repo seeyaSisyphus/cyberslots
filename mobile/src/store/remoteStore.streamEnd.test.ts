@@ -60,4 +60,20 @@ describe('remoteStore 回合收尾流式交接', () => {
 
     expect(useRemoteStore.getState().streamBySession.s1).toEqual({ turnId: 2, text: '新回合' });
   });
+
+  it('普通 invalidate 保留 ended stream，undo invalidate 只清目标会话', () => {
+    handle('session.stream', { sessionId: 's1', turnId: 1, append: '待回退的回答' });
+    handle('session.stream', { sessionId: 's2', turnId: 1, append: '另一会话的回答' });
+    handle('session.turnEnded', { sessionId: 's1', turnId: 1 });
+    handle('session.turnEnded', { sessionId: 's2', turnId: 1 });
+
+    handle('session.invalidate', { sessionId: 's1' });
+    expect(useRemoteStore.getState().streamBySession.s1).toEqual({ turnId: 1, text: '待回退的回答', ended: true });
+
+    handle('session.invalidate', { sessionId: 's1', reason: 'undo' });
+    const st = useRemoteStore.getState();
+    expect(st.streamBySession.s1).toBeUndefined();
+    expect(st.streamBySession.s2).toEqual({ turnId: 1, text: '另一会话的回答', ended: true });
+    expect(st.messagesInvalidated.s1).toBe(3);
+  });
 });

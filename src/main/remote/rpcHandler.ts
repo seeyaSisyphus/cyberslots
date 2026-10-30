@@ -3639,7 +3639,7 @@ export class RpcHandler {
       log.info(SCOPE, 'session undo executed via remote', { sessionId: meta.id, messageId });
       // 操作方手机靠 RPC 响应对账；其余在线手机需要消息级失效信号才会 refetch
       // 尾部（listChanged 只带 meta，不触发消息窗口重拉）。
-      this.deps.service.push('session.invalidate', { sessionId: meta.id });
+      this.deps.service.push('session.invalidate', { sessionId: meta.id, reason: 'undo' });
       // undoToMessage 只截断消息不删附件文件；图片转 data URL、remote-upload 内的
       // 非图片文档转 base64 供输入框草稿回填（判据与读取下沉到 attachmentStore）。
       return { ...res, ...collectUndoAttachments(res.attachments) };
