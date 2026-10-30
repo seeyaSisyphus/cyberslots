@@ -949,6 +949,7 @@ export interface MobileTranslations {
   cronFieldTargets: string;
   cronTargetHeadless: string;
   cronTargetBound: string;
+  mcCronEnterBoundSession: string;
   cronAddChat: string;
   cronTargetsBadge: string;
   cronPickerTitle: string;

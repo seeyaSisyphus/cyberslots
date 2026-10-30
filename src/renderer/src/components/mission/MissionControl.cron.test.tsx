@@ -126,6 +126,48 @@ describe('MissionControl 定时任务栏所属会话展示与导航', () => {
     expect(requestSidebarRevealSpy).toHaveBeenCalledWith('sess-1');
   });
 
+  it('单会话绑定任务：悬停操作区导航按钮使用 MessageSquare 图标（非 Search），tip 显示“进入绑定对话”', async () => {
+    const task = mockCron('t-bound-nav', {
+      name: '自动化构建',
+      sessionId: 'sess-1',
+    });
+    useChatStore.setState({ cronTasks: [task] });
+
+    const { container } = await mount(<MissionControl />);
+
+    // 悬停操作区应包含导航按钮（带 MessageSquare 图标，绝无 lucide-search）
+    expect(container.querySelector('.lucide-search')).toBeNull();
+
+    // 找到操作区内的导航按钮（即除立即运行 Play、暂停 OctagonX 外的第一个按钮）
+    const actionGroup = container.querySelector('.group-hover\\:opacity-100');
+    expect(actionGroup).toBeDefined();
+
+    const actionButtons = Array.from(actionGroup?.querySelectorAll('button') ?? []);
+    const navBtn = actionButtons[0];
+    expect(navBtn).toBeDefined();
+    expect(navBtn?.querySelector('.lucide-message-square')).not.toBeNull();
+
+    // 触发悬停提示
+    await act(async () => {
+      navBtn?.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, clientX: 10, clientY: 10 }));
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 450);
+      await promise;
+    });
+
+    const tooltip = document.body.querySelector('[role="tooltip"]');
+    expect(tooltip).not.toBeNull();
+    expect(tooltip?.textContent).toBe('进入绑定对话');
+    expect(tooltip?.textContent).not.toBe('绑定对话');
+
+    // 点击该按钮能成功导航到对应会话
+    await act(async () => {
+      navBtn?.click();
+    });
+    expect(selectSessionSpy).toHaveBeenCalledWith('sess-1');
+    expect(requestSidebarRevealSpy).toHaveBeenCalledWith('sess-1');
+  });
+
   it('多会话批量任务：渲染多会话角标，点击打开运行详情弹窗', async () => {
     const task = mockCron('t2', {
       name: '批量同步文档',

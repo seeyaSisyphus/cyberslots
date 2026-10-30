@@ -995,6 +995,7 @@ export const zh: MobileTranslations = {
   cronFieldTargets: '执行目标',
   cronTargetHeadless: '无头运行',
   cronTargetBound: '绑定对话',
+  mcCronEnterBoundSession: '进入绑定对话',
   cronAddChat: '选择对话',
   cronTargetsBadge: '{n} 对话',
   cronPickerTitle: '选择对话',

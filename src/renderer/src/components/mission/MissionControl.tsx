@@ -18,7 +18,6 @@ import {
   MessageSquare,
   OctagonX,
   Play,
-  Search,
   X,
   Zap,
 } from 'lucide-react';
@@ -871,7 +870,7 @@ function CronRow({
           {task.name}
         </span>
         {singleTarget && (
-          <Tip content={boundSession ? `${t('cronBoundToChat')}: ${boundSession.title}` : t('cronBoundToChat')}>
+          <Tip content={boundSession ? `${t('mcCronEnterBoundSession')}: ${boundSession.title}` : t('mcCronEnterBoundSession')}>
             <button
               type="button"
               onClick={(e) => {
@@ -946,14 +945,14 @@ function CronRow({
       </span>
       <span className="flex w-[61px] shrink-0 items-center justify-end gap-0.5 self-center opacity-0 transition group-hover:opacity-100">
         {navSessionId && (
-          <Tip content={singleTarget ? t('cronBoundToChat') : t('mcCronLastSession')}>
+          <Tip content={singleTarget ? t('mcCronEnterBoundSession') : t('mcCronLastSession')}>
             <button
               onClick={() => {
                 if (navSessionId) navigateToSession(navSessionId);
               }}
               className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
             >
-              <Search size={11} />
+              <MessageSquare size={11} />
             </button>
           </Tip>
         )}

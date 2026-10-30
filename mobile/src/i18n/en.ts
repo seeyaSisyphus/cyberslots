@@ -999,6 +999,7 @@ export const en: MobileTranslations = {
   cronFieldTargets: 'Run targets',
   cronTargetHeadless: 'Headless run',
   cronTargetBound: 'Bound chats',
+  mcCronEnterBoundSession: 'Open bound chat',
   cronAddChat: 'Select chats',
   cronTargetsBadge: '{n} chats',
   cronPickerTitle: 'Select chats',
