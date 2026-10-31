@@ -3139,6 +3139,28 @@ describe('KimiKapAdapter v2 interaction 帧（单卡入口）', () => {
     await adapter.dispose();
   });
 
+  it('approval 应答 POST 必须带 /sessions/{id} 前缀（2.4.1 interaction 路由）', async () => {
+    const { adapter, as, calls } = makeV2Adapter();
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'int-ap',
+        request: {
+          tool_name: 'Shell',
+          action: 'execute',
+          tool_input_display: { kind: 'command', command: 'echo ok' },
+        },
+      }),
+    );
+    adapter.answerPermission('int-ap', 'approve');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(
+      calls.some(
+        (c) => c.path === '/sessions/sess-1/interactions/int-ap' && c.body?.kind === 'approval',
+      ),
+    ).toBe(true);
+    await adapter.dispose();
+  });
+
   it('question flow：answers 键 = question.id（q_0），一次 POST /interactions', async () => {
     const { adapter, as, calls } = makeV2Adapter();
     as.onWsMessage(
@@ -3159,7 +3181,7 @@ describe('KimiKapAdapter v2 interaction 帧（单卡入口）', () => {
     );
     adapter.answerPermission('int-q1#0', 'opt_0_0');
     await new Promise((r) => setTimeout(r, 0));
-    const call = calls.find((c) => c.path === '/interactions/int-q1');
+    const call = calls.find((c) => c.path === '/sessions/sess-1/interactions/int-q1');
     expect(call?.body).toEqual({
       kind: 'question',
       answers: { q_0: { kind: 'single', option_id: 'opt_0_0' } },
@@ -3179,7 +3201,7 @@ describe('KimiKapAdapter v2 interaction 帧（单卡入口）', () => {
     );
     adapter.answerPermission('int-q2#0');
     await new Promise((r) => setTimeout(r, 0));
-    expect(calls.find((c) => c.path === '/interactions/int-q2')?.body).toEqual({
+    expect(calls.find((c) => c.path === '/sessions/sess-1/interactions/int-q2')?.body).toEqual({
       kind: 'question',
       dismissed: true,
     });

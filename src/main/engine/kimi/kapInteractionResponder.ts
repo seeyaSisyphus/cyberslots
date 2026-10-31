@@ -42,7 +42,7 @@ export class KapInteractionResponder {
       return;
     }
     void this.host
-      .post(`/interactions/${requestId}`, body)
+      .post(`/sessions/${sessionId}/interactions/${requestId}`, body)
       .then(() => this.host.resolve(requestId))
       .catch((err) => this.interactionError(requestId, err));
   }
@@ -51,7 +51,7 @@ export class KapInteractionResponder {
     const { sessionId, interaction } = this.host.session();
     if (interaction) {
       void this.host
-        .post(`/interactions/${qid}`, body)
+        .post(`/sessions/${sessionId}/interactions/${qid}`, body)
         .then(() => this.host.resolve(qid))
         .catch((err) => this.interactionError(qid, err));
       return;
