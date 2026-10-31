@@ -7,7 +7,7 @@
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Activity, ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpFromLine, Coins, MessageCircle, RefreshCw, Sparkles, Zap } from 'lucide-react';
+import { Activity, ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpDown, ArrowUpFromLine, Coins, LayoutGrid, MessageCircle, RefreshCw, Sparkles, Zap } from 'lucide-react';
 
 import type { ModelUsageRow, OmpAccountQuota, OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, UsageStatsResult } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -340,23 +340,42 @@ export default function UsageStatsTab(): JSX.Element {
       <div className="space-y-2">
         <div className="no-scrollbar -mx-1 flex gap-1.5 overflow-x-auto px-1 py-0.5">
           <button
-            onClick={() => setEngine('all')}
-            className="flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium transition"
+            onClick={() => {
+              haptics.selection();
+              setEngine('all');
+            }}
+            className={`flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg text-[11.5px] font-medium transition-all duration-200 ${
+              engine === 'all' ? 'px-2.5' : 'w-8 px-0'
+            }`}
             style={chipCls(engine === 'all')}
+            title={t('filterAll')}
+            aria-label={t('filterAll')}
           >
-            全部
+            <LayoutGrid size={13} className="shrink-0" />
+            {engine === 'all' && <span>{t('filterAll')}</span>}
           </button>
-          {engines.map((e) => (
-            <button
-              key={e}
-              onClick={() => setEngine(e)}
-              className="flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium transition"
-              style={chipCls(engine === e)}
-            >
-              <EngineIcon engine={e} size={12} className="shrink-0" />
-              <span>{engineDisplayLabel(e)}</span>
-            </button>
-          ))}
+          {engines.map((e) => {
+            const active = engine === e;
+            const label = engineDisplayLabel(e);
+            return (
+              <button
+                key={e}
+                onClick={() => {
+                  haptics.selection();
+                  setEngine(e);
+                }}
+                className={`flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg text-[11.5px] font-medium transition-all duration-200 ${
+                  active ? 'px-2.5' : 'w-8 px-0'
+                }`}
+                style={chipCls(active)}
+                title={label}
+                aria-label={label}
+              >
+                <EngineIcon engine={e} size={13} className="shrink-0" />
+                {active && <span className="truncate">{label}</span>}
+              </button>
+            );
+          })}
         </div>
         <div className="no-scrollbar -mx-1 flex gap-1.5 overflow-x-auto px-1 py-0.5">
           {RANGE_IDS.map((r) => (
@@ -378,7 +397,13 @@ export default function UsageStatsTab(): JSX.Element {
       {/* 刷新/错误状态 */}
       <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ink-faint)' }}>
         <span>
-          {connState !== 'ready' ? (lang === 'zh' ? '连接桌面中…' : 'Connecting to desktop…') : error ? (lang === 'zh' ? '统计加载失败，点刷新重试' : 'Load failed, tap refresh') : data ? `${RANGE_LABELS[range][lang === 'zh' ? 'zh' : 'en']} ${lang === 'zh' ? '用量' : 'Usage'}` : ' '}
+          {connState !== 'ready'
+            ? (lang === 'zh' ? '连接桌面中…' : 'Connecting to desktop…')
+            : error
+              ? (lang === 'zh' ? '统计加载失败，点刷新重试' : 'Load failed, tap refresh')
+              : data
+                ? `${engine === 'all' ? (lang === 'zh' ? '全部引擎' : 'All engines') : engineDisplayLabel(engine)} · ${RANGE_LABELS[range][lang === 'zh' ? 'zh' : 'en']} ${lang === 'zh' ? '用量' : 'Usage'}`
+                : ' '}
         </span>
         <button
           onClick={() => void load()}

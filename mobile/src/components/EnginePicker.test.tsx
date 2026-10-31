@@ -74,6 +74,29 @@ describe('EnginePicker 公共组件', () => {
     });
     expect(onSelect).toHaveBeenCalledWith('dsh');
   });
+  it('unavailableMode="disable" 时保留不可用引擎原位置灰禁点，点击不触发回调', async () => {
+    const onSelect = vi.fn();
+    await act(async () => {
+      root.render(
+        <EnginePicker
+          engines={MOCK_ENGINES}
+          engineId="claude"
+          unavailableMode="disable"
+          onSelect={onSelect}
+        />,
+      );
+    });
+
+    const buttons = Array.from(host.querySelectorAll('button'));
+    const unavailBtn = buttons.find((b) => (b.textContent ?? '').trim() === 'unavailable_engine');
+    expect(unavailBtn).toBeDefined();
+    expect(unavailBtn?.disabled).toBe(true);
+    await act(async () => {
+      unavailBtn?.click();
+    });
+    expect(onSelect).not.toHaveBeenCalled();
+  });
+
 
   it('引擎网格用定宽图标插槽 + 固定列网格：重排引擎顺序后列轴不漂移', async () => {
     // 用户可在设置里调整 engineOrder；倒序传入代表重排后的展示序。

@@ -32,6 +32,10 @@ export interface EnginePickerProps {
   agentPreset?: string;
   dshPresets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
   onSelectPreset?: (presetId: string) => void;
+  /** 不可用引擎（!available）的呈现策略：
+   *  - 'hide'（默认，新建对话/自动任务）：直接过滤隐藏；
+   *  - 'disable'（赛马角色选择）：保留原位列轴对齐、置灰禁点，明确提示未安装。 */
+  unavailableMode?: 'hide' | 'disable';
   className?: string;
 }
 
@@ -47,19 +51,24 @@ export function EnginePicker({
   agentPreset,
   dshPresets,
   onSelectPreset,
+  unavailableMode = 'hide',
   className = '',
 }: EnginePickerProps): JSX.Element {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
-  const availableEngines = useMemo(() => engines.filter((e) => e.available), [engines]);
+  const visibleEngines = useMemo(
+    () => (unavailableMode === 'disable' ? engines : engines.filter((e) => e.available)),
+    [engines, unavailableMode],
+  );
   const options = useMemo(
     () =>
-      availableEngines.map((e) => ({
+      visibleEngines.map((e) => ({
         id: e.id,
         label: engineLabel(e.id as EngineId, { short: true }),
         icon: <EngineIcon engine={e.id} size={14} />,
+        disabled: !e.available,
       })),
-    [availableEngines],
+    [visibleEngines],
   );
 
   const btnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -113,15 +122,20 @@ export function EnginePicker({
             <button
               key={o.id}
               type="button"
+              disabled={o.disabled}
+              title={o.disabled ? `${o.label}${t('raceNotInstalled')}` : undefined}
               ref={(el) => {
                 btnRefs.current[o.id] = el;
               }}
               onClick={() => {
+                if (o.disabled) return;
                 haptics.selection();
                 onSelect(o.id);
               }}
-              className={`relative z-10 flex min-w-0 max-w-full items-center justify-self-start gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
-                active ? 'text-ink' : 'text-ink-soft'
+              className={`relative z-10 flex min-w-0 max-w-full items-center justify-self-start gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition ${
+                o.disabled
+                  ? 'cursor-not-allowed text-ink-faint opacity-40'
+                  : `active:scale-[0.98] ${active ? 'text-ink' : 'text-ink-soft'}`
               }`}
             >
               {/* 定宽图标插槽：字形墨迹已在 EngineIcon 内做光学归一（墨迹最大边铺满视窗）
