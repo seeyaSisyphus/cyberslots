@@ -73,7 +73,11 @@ const resolveStub = vi.hoisted(() => ({
 vi.mock('./kimi/resolveKimi', () => ({ resolveKimiCli: () => resolveStub.kimi }));
 vi.mock('./codex/resolveCodex', () => ({ resolveCodexCli: () => resolveStub.codex }));
 vi.mock('./opencode/resolveOpencode', () => ({ resolveOpencodeCli: () => resolveStub.opencode }));
-vi.mock('./ompShared/resolveOmp', () => ({ resolveOmpCli: () => resolveStub['omp'] }));
+const ompVersionErrorStub = vi.hoisted(() => ({ fn: vi.fn(() => undefined as string | undefined) }));
+vi.mock('./ompShared/resolveOmp', () => ({
+  resolveOmpCli: () => resolveStub['omp'],
+  lastOmpVersionError: () => ompVersionErrorStub.fn(),
+}));
 vi.mock('./claude/resolveClaude', () => ({ resolveClaudeCli: () => resolveStub.claude }));
 // dsh 刻意**不 mock**：本模块不 import 它（未纳入本功能），mock 一个不存在的依赖
 // 会掩盖「日后误加回来」的回归。
@@ -150,6 +154,7 @@ beforeEach(() => {
   fetchStub.fn.mockReset();
   spawnProbeStub.fn.mockReset();
   engineConfigsStub.invalidate.mockReset();
+  ompVersionErrorStub.fn.mockReset().mockReturnValue(undefined);
   resetEngineCliUpdateQueue();
   resetEngineCliUpdateStableInfo();
   resetEngineCliUpdateRunning();
@@ -282,6 +287,29 @@ describe('computeEngineCliPlan — 状态判定', () => {
       force: true,
     });
     expect(info.state).toBe('ahead');
+    expect(plan).toBeUndefined();
+  });
+
+  it('★ omp 已锚定但 CLI 起不来 → unknown + 根因（绝不写「未安装」）', async () => {
+    // 真机事故：omp 18.14.0 要求 Bun >= 1.4.4，旧 Bun 下 `omp --version` 退出 1。
+    // 包确实装着（锚点在 npm 全局根），旧逻辑却因 current 缺失判成 not-installed。
+    primeLatest('18.14.0');
+    resolveStub['omp'] = {
+      command: `${NODE_MODULES}/@oh-my-pi/pi-coding-agent/dist/cli.js`,
+      args: [],
+    };
+    ompVersionErrorStub.fn.mockReturnValue(
+      'error: Bun runtime must be >= 1.4.4 (found v1.4.3). Please upgrade: bun upgrade',
+    );
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'omp',
+      settings,
+      currentVersion: undefined,
+      force: true,
+    });
+    expect(info.state).toBe('unknown');
+    expect(info.current).toBeUndefined();
+    expect(info.reason).toContain('Bun runtime');
     expect(plan).toBeUndefined();
   });
 
@@ -682,6 +710,18 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     expect(res).toMatchObject({ ok: true, engine: 'kimi', from: '1.0.0', to: '2.0.0' });
     // 停引擎必须发生在 npm 之前（Windows 文件锁：引擎持 exe 句柄时 npm 写不进去）。
     expect(order).toEqual(['stop', 'npm']);
+  });
+
+  it('★ 升级后读不到版本 → 失败（不能把起不来的 CLI 报成成功）', async () => {
+    // 真机事故：omp npm 包升到 18.14.0，Bun 仍是 1.4.3，升级后 `omp --version`
+    // 退出 1。旧逻辑在 after 为空时跳过校验、回 ok:true，用户随后只看到「未安装」。
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue(undefined);
+    const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent }));
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('version-unchanged');
+    expect(res.message).toContain('无法读取版本');
   });
 
   it('委托更新成功路径：check → 停引擎 → 自带更新器 → 校验版本', async () => {

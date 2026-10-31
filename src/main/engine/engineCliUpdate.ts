@@ -97,7 +97,7 @@ import { resolveSystemNode } from './systemNode';
 import { resolveClaudeCli } from './claude/resolveClaude';
 import { resolveCodexCli } from './codex/resolveCodex';
 import { resolveKimiCli } from './kimi/resolveKimi';
-import { resolveOmpCli } from './ompShared/resolveOmp';
+import { resolveOmpCli, lastOmpVersionError } from './ompShared/resolveOmp';
 import { PI_NPM_PACKAGE, resolvePiCli } from './pi/resolvePi';
 import { resolveOpencodeCli } from './opencode/resolveOpencode';
 
@@ -189,6 +189,10 @@ interface EngineCliSpec {
   nativeOnly?: boolean;
   /** 原生/PATH 形态的委托更新器（npm 全局形态仍走 npm，不用它）。 */
   selfUpdater?: SelfUpdater;
+  /** 当前版本读不到时，取最近一次版本探测失败的展示原因。
+   *  用途：包确实装着、但 CLI 起不来（如 omp 18.14.0 要求 Bun >= 1.4.4），
+   *  版本表不能把它写成「未安装」；同时把根因透给用户。 */
+  versionError?: () => string | undefined;
 }
 
 /**
@@ -253,6 +257,10 @@ const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
     // （只有 claude / dsh 有路径覆盖）—— 故这里不传，与 SessionManager 的
     // spawn 路径逐字一致（`resolveOmpCli(args, this.opts.cliPath)`，opts 恒空）。
     resolve: () => resolveOmpCli([]),
+    // omp 的 npm 包在启动前校验 Bun 运行时（18.14.0 起 engines.bun >= 1.4.4）。
+    // 包升级成功但 Bun 太旧时 `omp --version` 直接失败 —— 版本表必须展示根因，
+    // 不能把「装上了但起不来」写成「未安装」。
+    versionError: lastOmpVersionError,
     // 唯一提供「只检查不安装」的引擎：目标与是否有新版都以更新器输出为准，
     // **绝不用 npm registry 的 latest 当原生频道目标**（两条分发不一定同源）。
     selfUpdater: {
@@ -1010,11 +1018,15 @@ async function computeSelfPlan(
 export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliPlanInternal> {
   const { engine, settings, currentVersion, force } = input;
   const spec = ENGINE_CLI_SPECS[engine];
+  // 探不到版本时带上最近一次失败的根因（目前由 omp 声明）。它不是「未安装」的
+  // 证据，只是「读不出版本」的解释；state 稍后按锚定结果纠正。
+  const currentError = !currentVersion ? spec?.versionError?.() : undefined;
   const base: EngineCliVersionInfo = {
     engine,
     current: currentVersion,
     state: 'unknown',
     channel: 'unknown',
+    ...(currentError ? { reason: currentError } : {}),
   };
 
   // 无 spec = 本功能**不覆盖**该引擎（如 dsh：未发稳定版 + 常以源码树运行）。
@@ -1124,7 +1136,11 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
 
   // 状态判定：**先判可执行性，再判版本** —— 不可升级的位置即便落后也不该显示
   // 「可更新 + 升级按钮」（点了必然失败）。
-  const state = versionState(latest, currentVersion);
+  // 锚点已定位到包根 = 包确实装着；此时读不到版本只能说明 CLI 起不来（或探测
+  // 瞬时失败），**绝不能**再写「未安装」——否则升级把运行时依赖顶升级后会
+  // 出现「包在、CLI 在，界面却说未安装」的自相矛盾态。
+  const state: EngineCliVersionInfo['state'] =
+    !currentVersion && anchor ? 'unknown' : versionState(latest, currentVersion);
 
   if (!isNpmGlobal) {
     return {
@@ -2205,6 +2221,31 @@ async function runEngineCliUpdateCore(
     // 自带更新器的 check 结果同样要作废：否则下一次非 force 读取仍报旧目标版本。
     invalidateSelfCheckCache();
     const after = await deps.readCurrent(engine);
+    // 升级前读得到、升级后读不到 —— 这不是「成功」，而是 CLI 被换成起不来的版本
+    // （实测：omp 18.14.0 要求 Bun >= 1.4.4，旧 Bun 下 `omp --version` 直接退出 1；
+    // 旧逻辑 `after` 为空时跳过版本校验，UI 报成功、引擎却再也起不来，版本表随后
+    // 显示「未安装」）。必须如实失败，并把根因（stderr）透给用户。
+    if (plan.from && !after) {
+      const detail = ENGINE_CLI_SPECS[engine]?.versionError?.();
+      log.warn('engine.update', 'engine CLI unreadable after upgrade', {
+        engine,
+        method,
+        before: plan.from,
+        target: plan.to,
+        detail,
+      });
+      return {
+        ok: false,
+        engine,
+        from: plan.from,
+        to: plan.to,
+        code: 'version-unchanged',
+        message: L(
+          `升级命令已成功执行，但升级后无法读取版本 —— CLI 可能无法启动。${detail ? `\n${detail}` : ''}`,
+          `The upgrade command succeeded but the version is unreadable afterwards — the CLI may fail to start.${detail ? `\n${detail}` : ''}`,
+        ),
+      };
+    }
     const updater = ENGINE_CLI_SPECS[engine]?.selfUpdater;
     const updaterOutput = `${res.stdout}\n${res.stderr}`;
     // 没有 check 目标的引擎（claude/opencode/codex/kimi）：退出码 0 不代表真的升级了。

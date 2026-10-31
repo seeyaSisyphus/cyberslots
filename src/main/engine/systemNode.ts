@@ -13,7 +13,7 @@ let cachedNode: string | null | undefined;
  *
  * 适用场景：
  * 某些 CLI（如 kimi-code 0.40+ 顶层 import 的 node:zlib createZstdDecompress，要求 Node ≥21.7/22+；
- * 或 dsh 源码树模式要求 Node ≥22.19）在 Electron 内置的老版本 Node（如 Electron 33 的 Node 20.18）
+ * 或 dsh 源码树模式要求 Node ≥24.9，0.2.1-rc.2 起根 engines 收窄）在 Electron 内置的老版本 Node（如 Electron 33 的 Node 20.18）
  * 下会因缺少新原生 API 产生 SyntaxError/Crash 并瞬间断开 ACP 连接，必须由系统独立安装的现代 Node 运行。
  */
 export function resolveSystemNode(customEnvVar?: string): string | undefined {

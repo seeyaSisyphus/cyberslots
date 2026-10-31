@@ -40,6 +40,7 @@ import { readEngineConfigs } from './config/engineConfigs';
 import { warmPiCatalog, piCatalogSnapshotFromProbe } from './engine/pi/piCatalogProbe';
 import { probeClaudeSkillProposals } from './engine/claude/claudeSkillProposalProbe';
 import { computeAllEngineCliPlans, cancelEngineCliUpdate, engineCliUpdateQueued, engineCliUpdateRunning, flushQueuedEngineCliUpdate, runEngineCliUpdate, setEngineCliUpdateOutcomeListener, setEngineCliUpdateProgressListener } from './engine/engineCliUpdate';
+import { invalidateFailedCliVersionProbes } from './engine/cliVersionProbe';
 import { inspectDataDir, migrateDataDir, scheduleOldDataDirRemoval, setDataDir } from './config/dataDir';
 import { isRaceActive } from '@shared/race';
 import { imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
@@ -70,7 +71,7 @@ import { L, setMainLang } from './i18n';
 import { notificationCenter } from './notify/NotificationCenter';
 import { log, logDir, writeRendererLogs, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { loadOutbox, saveOutbox } from './outbox';
-import { listDirs, listRoots, listStart } from './remote/fsBrowse';
+import { listDirs, listRoots, listStart } from './fs/browse';
 import { handleIpc as handle } from './util/ipcHandle';
 
 // 本文件 180+ 个 handler 统一走主进程唯一包装（见 util/ipcHandle.ts）；别名保持既有调用点不变。
@@ -630,6 +631,9 @@ export function registerIpc(
     const s = settings.get();
     // force = 显式「检查更新」/ 升级终态后的重拉：必须绕过 10s 快照与在途读取，
     // 否则会 join 到升级替换窗口里发起的旧读取，把瞬态「未安装」再端回来。
+    // 失败探测还有 5 分钟 TTL：用户可能刚按提示修好运行时（如升 Bun），此时
+    // 「检查更新」必须真的重探失败项，否则界面继续报「未检测到」，看起来像无响应。
+    if (force) invalidateFailedCliVersionProbes();
     const snap = await readEngineConfigsCached(!!force, {
       claudeCliPath: s.claudeCliPath ?? '',
       dshCliPath: s.dshCliPath,

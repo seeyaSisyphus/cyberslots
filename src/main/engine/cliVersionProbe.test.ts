@@ -9,7 +9,12 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { CLI_VERSION_FAIL_TTL_MS, createCliVersionProbe, type CliVersionSpawnSpec } from './cliVersionProbe';
+import {
+  CLI_VERSION_FAIL_TTL_MS,
+  createCliVersionProbe,
+  invalidateFailedCliVersionProbes,
+  type CliVersionSpawnSpec,
+} from './cliVersionProbe';
 
 /** 造一个「打印固定 stdout 的 CLI」：真 spawn node，零外部依赖。 */
 function fakeCli(stdout: string, opts?: { fail?: boolean }) {
@@ -215,5 +220,56 @@ describe('cliVersionProbe 状态机', () => {
     await pending;
     // 迟到的失败结果不得覆盖成功缓存。
     expect(probe.version(undefined)).toBe('1.2.3');
+  });
+
+  it('★ errorOf / lastError：失败留存根因（stderr），成功后清空，reset 也清空', () => {
+    let stdout = '';
+    let stderr = 'error: Bun runtime must be >= 1.4.4 (found v1.4.3). Please upgrade: bun upgrade\n';
+    const probe = createCliVersionProbe<void>({
+      resolve: () => ({
+        command: process.execPath,
+        args: [
+          '-e',
+          `process.stdout.write(${JSON.stringify(stdout)});process.stderr.write(${JSON.stringify(stderr)});`,
+        ],
+      }),
+      timeoutMs: 10_000,
+      parse: (out) => out.trim().match(/omp\/(\S+)/)?.[1],
+      errorOf: ({ stderr: err }) => err.split(/\r?\n/).find((line) => line.trim())?.trim(),
+    });
+
+    expect(probe.version(undefined)).toBeUndefined();
+    expect(probe.hasFailure()).toBe(true);
+    expect(probe.lastError()).toContain('Bun runtime');
+    // 失败态有 5 分钟 TTL，期间不重探 —— 只有显式 reset / 刷新才会再 spawn。
+    expect(probe.version(undefined)).toBeUndefined();
+    probe.reset();
+    expect(probe.hasFailure()).toBe(false);
+    expect(probe.lastError()).toBeUndefined();
+
+    // 修好运行时后重探成功：失败原因必须清空，不能继续挂在界面上。
+    stdout = 'omp/18.14.0\n';
+    stderr = '';
+    expect(probe.version(undefined)).toBe('18.14.0');
+    expect(probe.hasFailure()).toBe(false);
+    expect(probe.lastError()).toBeUndefined();
+  });
+
+  it('★ invalidateFailedCliVersionProbes 只清失败态，不重探成功缓存', () => {
+    const good = fakeCli('1.2.3');
+    const goodProbe = createCliVersionProbe<void>(good.spec);
+    expect(goodProbe.version(undefined)).toBe('1.2.3');
+
+    const bad = fakeCli('');
+    const badProbe = createCliVersionProbe<void>({ ...bad.spec, errorOf: () => 'boom' });
+    expect(badProbe.version(undefined)).toBeUndefined();
+    expect(badProbe.lastError()).toBe('boom');
+
+    invalidateFailedCliVersionProbes();
+    // 成功结果是永久缓存：显式刷新不该为它再 spawn 一次。
+    expect(goodProbe.version(undefined)).toBe('1.2.3');
+    expect(good.calls()).toBe(1);
+    // 失败项被作废 → 下次调用可重探（允许修好运行时后立即恢复）。
+    expect(badProbe.hasFailure()).toBe(false);
   });
 });

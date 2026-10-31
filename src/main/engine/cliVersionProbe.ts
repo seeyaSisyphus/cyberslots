@@ -44,7 +44,7 @@ export const CLI_VERSION_FAIL_TTL_MS = 300_000;
  * 用登记表而非要求各引擎导出 `resetXxx`：5 个引擎各自导出一个重置函数既容易漏
  * （新增引擎时没人提醒），又让调用方需要知道「本进程建过哪些探测实例」。
  */
-const liveProbes = new Set<{ reset: () => void }>();
+const liveProbes = new Set<{ reset: () => void; hasFailure: () => boolean }>();
 
 /** 作废**全部**已建探测实例的缓存（引擎 CLI 升级成功后必须调用）。
  *  返回作废的实例数，供调用方记账/断言。 */
@@ -53,6 +53,29 @@ export function invalidateAllCliVersionProbes(): number {
   for (const probe of liveProbes) {
     try {
       probe.reset();
+    } catch {
+      /* 单个实例重置失败不应影响其它引擎 */
+    }
+  }
+  return n;
+}
+
+/**
+ * 只作废**当前处于失败态**的探测实例。
+ *
+ * 用于用户显式「检查更新」：失败结果有 5 分钟 TTL，而这 5 分钟里用户完全可能
+ * 已经把 CLI 修好了（例如 omp 18.14.0 要求 Bun >= 1.4.4，用户刚升完 Bun）。
+ * 若 force 刷新不丢失败缓存，界面会继续报「未检测到/未安装」，看起来像刷新无效。
+ * 成功结果是永久缓存，按语义不该在刷新时重探（同一进程内版本不会自己变），
+ * 故这里只清失败态，不做全量作废。
+ */
+export function invalidateFailedCliVersionProbes(): number {
+  let n = 0;
+  for (const probe of liveProbes) {
+    try {
+      if (!probe.hasFailure()) continue;
+      probe.reset();
+      n += 1;
     } catch {
       /* 单个实例重置失败不应影响其它引擎 */
     }
@@ -84,6 +107,11 @@ export interface CliVersionProbeSpec<Arg> {
   cacheKey?: (arg: Arg) => string;
   /** 失败 TTL 覆盖（缺省 `CLI_VERSION_FAIL_TTL_MS`）。 */
   failTtlMs?: number;
+  /** 探测失败时从原始输出提取一句可展示的原因（stderr 优先）。
+   *  典型形态：omp 18.14.0 起要求 Bun >= 1.4.4，旧 Bun 下 `omp --version`
+   *  退出码 1、stdout 为空、stderr 给出根因 —— 只读 stdout 会把它误判成
+   *  「未安装」。留 undefined = 不保留失败详情（仅版本语义）。 */
+  errorOf?: (result: { stdout: string; stderr: string; status: number | null }) => string | undefined;
 }
 
 export interface CliVersionProbe<Arg> {
@@ -96,6 +124,11 @@ export interface CliVersionProbe<Arg> {
    *  刻意**不看入参**：调用方要的是「这台机器上到底探到过版本没有」，
    *  而不是「这个入参对应的版本」（后者请走 `version`）。 */
   peek: () => string | undefined;
+  /** 最近一次**失败**的可展示原因（`errorOf` 产出）；成功 / 未探测 / 已作废
+   *  → `undefined`。只用于把「装了但起不来」和「没装」区分开，不参与缓存判据。 */
+  lastError: () => string | undefined;
+  /** 当前是否处于失败态（`invalidateFailedCliVersionProbes` 用）。 */
+  hasFailure: () => boolean;
   /** 清缓存（测试 / 诊断用）。 */
   reset: () => void;
 }
@@ -108,6 +141,8 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
   const failTtl = spec.failTtlMs ?? CLI_VERSION_FAIL_TTL_MS;
   /** `undefined` = 未探测；`null` = 探测失败（TTL 内不再探）；字符串 = 成功（永不重探）。 */
   let cached: string | null | undefined;
+  /** 与 `cached === null` 同拍的原因（成功 / 作废即清空）。 */
+  let cachedError: string | undefined;
   let failedAt = 0;
   let probedKey: string | undefined;
   /** 作废代数：reset() 之后，作废前发出的在途探测不得再写回缓存。 */
@@ -122,24 +157,31 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
   const invalidateIfKeyChanged = (key: string): void => {
     if (!spec.cacheKey || key === probedKey) return;
     cached = undefined;
+    cachedError = undefined;
     failedAt = 0;
     probedKey = key;
   };
-  /** 结果落缓存：`undefined` → 记失败时刻（TTL 起点）。 */
-  const settle = (value: string | undefined): string | undefined => {
+  /** 结果落缓存：`undefined` → 记失败时刻（TTL 起点）与原因。 */
+  const settle = (value: string | undefined, error?: string): string | undefined => {
     cached = value ?? null;
+    cachedError = value === undefined ? error : undefined;
     if (cached === null) failedAt = Date.now();
     return cached ?? undefined;
   };
   /** 落缓存前先确认「这次探测的键仍是当前键」——交错时序下（先发的慢探测 + 后发换了
    *  入参的快探测）慢的那个完成时当前键已换，它的结果**只能回给它的调用方**，
    *  不得写进另一个键的缓存（否则后续同键调用会拿到别的 CLI 的版本）。 */
-  const settleByKey = (key: string, value: string | undefined, gen: number): string | undefined => {
+  const settleByKey = (
+    key: string,
+    value: string | undefined,
+    gen: number,
+    error?: string,
+  ): string | undefined => {
     // 已作废（引擎 CLI 升级替换包文件）：迟到结果只回调用方，不写缓存 ——
     // 否则「未安装」会被失败 TTL 记住 5 分钟，升级结束后仍显示未安装。
     if (gen !== generation) return value;
     if (spec.cacheKey && key !== probedKey) return value;
-    return settle(value);
+    return settle(value, error);
   };
   const usable = (): string | undefined | 'miss' => {
     if (typeof cached === 'string') return cached;
@@ -147,9 +189,9 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
     return 'miss';
   };
 
-  const spawnSyncOnce = (arg: Arg): string | undefined => {
+  const spawnSyncOnce = (arg: Arg): { value?: string; error?: string } => {
     const direct = spec.readDirect?.(arg);
-    if (direct) return direct;
+    if (direct) return { value: direct };
     const s = spec.resolve(arg);
     const res = spawnSync(s.command, s.args, {
       shell: s.shell ?? false,
@@ -159,7 +201,16 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
       // 有 env 才建键：其余引擎继承进程 env（与迁移前逐字一致）。
       ...(s.env ? { env: s.env } : {}),
     });
-    return spec.parse(res.stdout ?? '');
+    const stdout = res.stdout ?? '';
+    const stderr = res.stderr ?? '';
+    const value = spec.parse(stdout);
+    return {
+      value,
+      error:
+        value === undefined
+          ? spec.errorOf?.({ stdout, stderr, status: res.status ?? null })
+          : undefined,
+    };
   };
 
   const instance: CliVersionProbe<Arg> = {
@@ -170,7 +221,8 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
       const key = keyOf(arg);
       const gen = generation;
       try {
-        return settleByKey(key, spawnSyncOnce(arg), gen);
+        const result = spawnSyncOnce(arg);
+        return settleByKey(key, result.value, gen, result.error);
       } catch {
         return settleByKey(key, undefined, gen);
       }
@@ -192,7 +244,15 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
           if (direct) return settleByKey(key, direct, gen);
           const s = spec.resolve(arg);
           const res = await spawnProbe({ command: s.command, args: s.args, shell: s.shell ?? false, env: s.env }, spec.timeoutMs);
-          return settleByKey(key, spec.parse(res.stdout), gen);
+          const value = spec.parse(res.stdout);
+          return settleByKey(
+            key,
+            value,
+            gen,
+            value === undefined
+              ? spec.errorOf?.({ stdout: res.stdout, stderr: res.stderr, status: res.status })
+              : undefined,
+          );
         } catch {
           return settleByKey(key, undefined, gen);
         }
@@ -207,14 +267,24 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
       return typeof cached === 'string' ? cached : undefined;
     },
 
+    lastError(): string | undefined {
+      return cachedError;
+    },
+
+    hasFailure(): boolean {
+      return cached === null;
+    },
+
     /** 清缓存。**不撤在途探测**，但 `generation++` 后迟到的结果只回调用方、
      *  不再写回缓存（声明 `cacheKey` 的引擎还有 probedKey 双保险；未声明 cacheKey
      *  的 opencode 也不会把替换窗口的失败读数写回）。
-     *  生产出口有两个：本引擎自己的 `resetXxxProbeCache`（诊断口）与
-     *  `invalidateAllCliVersionProbes()`（引擎 CLI 升级成功后全量作废）。 */
+     *  生产出口有三个：本引擎自己的 `resetXxxProbeCache`（诊断口）、
+     *  `invalidateAllCliVersionProbes()`（引擎 CLI 升级成功后全量作废）与
+     *  `invalidateFailedCliVersionProbes()`（用户显式刷新时只清失败态）。 */
     reset(): void {
       generation++;
       cached = undefined;
+      cachedError = undefined;
       failedAt = 0;
       probedKey = undefined;
       inFlight.clear();
