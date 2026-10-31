@@ -90,9 +90,29 @@
 - **opencode 模型级判据**：`OpencodeAdapter.modelDocumentExtensions` 只认模态里以 `pdf` 开头的项；`attachment=true` 不再作为 PDF 依据（旧判据会把 `text+image` 模型判成原生，PDF 被引擎替换成错误文本，模型只能回答读不了）。
 - **接线**：同引擎 fork 种子、切引擎文本种子、文件级原生 encode（claude/codex/omp/dsh）、opencode 协议级注入（`ctx.handoverDocuments` → import `files`）、赛马宿主历史 → 角色会话、undo 重播、`seedHistoryFor`（resume 降级 / 注入失败回落）、`session.contextLost`（同步事件先落路径种子，后台升级为含正文并登记 `seedInflight`，紧跟的 prompt 会等待）。
 - **出口判据**：预投递闸门收窄重生成同样走文档兑现；全量档一律按**实际种子长度**补判（不再只在含图/含文档时补判），超窗在建立会话前拒绝；赛马落库用原始消息（提取正文只进 seed/产物，避免角色气泡污染与协议注入二次提取）。
-- **边界**：压缩摘要的文档附录（`collectDocumentText` 模式）由同批落地的相邻改动接入，本条不展开。
+- **边界**：压缩摘要的文档附录见下节「压缩边界后的文档兑现」；本条只覆盖发送/交接主链路。
 
-> 验证：定向 7 个测试文件 253 例全绿（`handoverDocuments.test.ts` / `SessionManager.nativeInject|seedGate|undo.test.ts` / `OpencodeAdapter.test.ts` / `documentPolicy.test.ts` / `opencodeCodec.test.ts`）；`test/helpers/minimalPdf.ts` 收口 4 处 PDF 测试替身。按契约 417 未跑全量。
+> 验证（2026-10-30 交接/重播文档兑现）：定向 7 个测试文件 253 例全绿（`handoverDocuments.test.ts` / `SessionManager.nativeInject|seedGate|undo.test.ts` / `OpencodeAdapter.test.ts` / `documentPolicy.test.ts` / `opencodeCodec.test.ts`）；`test/helpers/minimalPdf.ts` 收口 4 处 PDF 测试替身。按契约 417 未跑全量。
+
+### 压缩边界后的文档兑现（2026-10-31 补齐）
+
+**背景 / 根因（功能设计遗漏）**：发送链路与交接主链路都已兑现文档，但**压缩边界**这条路径漏了：会话触发压缩后，`resolveCompactedHistory` 会把压缩前的原始 user 消息（含 `attachments`）整段替换成摘要。旧实现拿不到引擎原生摘要时，`buildPreCompactionDigest` 只走 `serializeHistoryFitted`，文档退化成 `（附件: /path.pdf）`；所有 `prepareHandoverDocuments` 都在解析器**之后**调用，只能看到压缩后的增量 —— 压缩前那份 PDF 永远补不回来。另有两个叠加缺口：① 摘要轮是 resolved history 的第一轮，外层 40k 种子 fitter 会从最早轮次起整轮省略，把摘要连同附录一起丢掉；② 多跳交接（A→B 再压缩）时，A 的旧摘要只是普通 user 消息，同样会被 B 的 digest fitter 省略。
+
+**实现**：
+
+- **异步解析 + 同步预检（`src/main/engine/compactionHistory.ts`）**：新增异步 `resolveCompactedHistory`；只在 **digest 路径**先兑现压缩前文档，原生摘要可用时直接返回、不做 pdfjs。原同步实现保留为 `resolveCompactedHistorySync`，`planSwitchMeasurement` 继续同步调用（预检仍是文本种子下界，契约 469）。四个交付点全部改为 `await`：同引擎 fork 种子、协议级注入、`seedHistoryFor`（resume 降级 / 注入失败回落）、切引擎交接。
+- **摘要独立附录（`src/main/engine/handoverDocuments.ts` / `documents.ts`）**：`prepareHandoverDocuments` 新增 `collectDocumentText` 模式，只收集文档分段、**不改写压缩前消息**；`enrichTextWithDocuments` 新增每份 `maxCharsPerDocument` / 合计 `maxTotalChars` 与 `sections` 输出。文档正文作为摘要的独立附录拼在 `<compaction_summary>` 内，**不参与 `serializeHistoryFitted` 的整轮省略/尾部截断**；附录 4k/份、8k 合计，超限写明「仅内联前 N 字符」或「另有 N 份未提取 + 具体路径」（契约 465）。
+- **40k 总预算**：有文档附录时，对话 digest 让出附录实际长度；intro、改动文件清单、摘要标签也计入预留，整条摘要消息仍压在 `SEED_MAX_CHARS`（40k）地板内，避免 fork/重播种子自己的 fitter 把摘要整轮省掉或硬截断。
+- **种子摘要钉住（`serializeHandoverHistory`）**：8 个种子序列化点（fork / 切引擎 keep-prose / `seedHistoryFor` / 收窄重生成 / undo / contextLost / keep-prose 预检等）改用该函数。摘要轮（id 前缀 `compact-summary-`）不参与预算裁剪，其余历史按剩余预算正常 fit；没有摘要轮时逐字退化为 `serializeHistoryFitted`。
+- **多跳继承（`pullChainedSummaries`）**：把历史里的前任 `<compaction_summary>` 抽成摘要前段（源消息去掉块本身），不参与本轮 digest fitter 的整轮省略，避免 A→B→C 多跳时上一跳的文档正文丢失。
+- **协议级延迟注入不白解析**：切引擎时先判定是否走协议级 pending inject；是则解析器传 `withDocuments:false`，只做估算，真正注入时再从原始历史解析一次。
+- **出口判据与副作用**：全量档按实际种子长度补判（含压缩摘要 / 文档附录）；拒绝时回收刚 fork 的 worktree，避免孤儿检出。
+
+**验证**：定向 5 个核心测试文件 **78 例全绿**（`compactionHistory.test.ts` / `handoverDocuments.test.ts` / `documents.test.ts` / `SessionManager.seedGate.test.ts` / `SessionManager.nativeInject.test.ts`）；8 个相邻 SessionManager 套件 **143 例全绿**（合计 **221 例**）；本任务触及文件用隔离 `tsconfig` 跑 `tsc` **status 0**；新增「外层 fitter 丢摘要 / 多跳继承 / 40k 地板 fork」用例均做过反例（退回旧实现即红）。按契约 417 **未跑全量**。
+
+**边界 / 残留**：压缩前文档以文本附录交付，不再保留原生文件块（压缩后增量仍可走协议级原生内联）；引擎原生摘要仍优先，其是否包含 PDF 取决于引擎压缩器；8k 文档总预算是软上限（分段头/说明/分隔符可能略超）；实际长度闸口仍在 worktree fork 之后，拒绝时已回收，但 cleanup 自身失败/进程中断仍可能留孤儿；`resolveCompactedHistorySync` 仍导出，新增交付点必须走异步版。
+
+**待用户实测**：附 PDF → 触发自动压缩或 `/compact` → 同引擎 fork / 切引擎 / resume 降级 → 问「总结那份 PDF」；期望模型能读到正文，且同一段正文只出现一次。
 
 ## 相关改动文件
 
@@ -104,6 +124,7 @@
 - `src/main/engine/opencode/OpencodeAdapter.ts`（PDF 原生 + catalog 自动识别）
 - `src/main/engine/codex/CodexAdapter.ts`（input_modalities 自动识别预留）
 - `src/main/engine/SessionManager.ts`（统一决策/过滤/失败缓存接线；交接/重播八条链路接线）
+- `src/main/engine/compactionHistory.ts` / `compactionHistory.test.ts`（压缩边界异步解析、摘要独立附录、`serializeHandoverHistory` 种子摘要钉住、多跳继承摘要）
 - `src/main/engine/handoverDocuments.ts` / `handoverDocuments.test.ts`（交接期文档兑现：内联 or 提取）
 - `src/main/engine/codec/types.ts` / `codec/opencodeCodec.ts` / `opencodeCodec.test.ts`（`ctx.handoverDocuments` → import `files`）
 - `src/main/engine/SessionManager.nativeInject.test.ts` / `SessionManager.seedGate.test.ts` / `SessionManager.undo.test.ts`（交接/种子/撤销锚点）
