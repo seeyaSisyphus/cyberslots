@@ -79,7 +79,7 @@ export function setLoginItemEnabled(enabled: boolean): LoginItemStatus {
 
 /**
  * 启动期幂等自愈（`index.ts` 只调用这一个入口）：
- *  - Windows：历史 AUMID 值名 → 品牌值名迁移（已停用的不复活）；
+ *  - Windows：AUMID 值名兜底 → 品牌值名迁移（已停用的不复活）；
  *  - Linux：AppImage 升级/挪目录后 Exec 漂移重写（条目不存/已停用不触碰）；
  *  - macOS / 未知平台 / 开发模式：无操作。
  */

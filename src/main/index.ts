@@ -609,7 +609,7 @@ function startApp(): void {
     // 从未创建过快捷方式，点 toast 无反应。启动即幂等确保其在位（失败不阻塞）。
     void ensureToastShortcut();
     // 开机自启启动期自愈（唯一门面，由平台后端决定动作）：
-    //  - Windows：历史 AUMID 值名 → 品牌值名迁移（已停用的不复活）；
+    //  - Windows：AUMID 值名兜底 → 品牌值名迁移（已停用的不复活）；
     //  - Linux：AppImage 升级后文件名变化 / 被挪目录时把 Exec 重写为当前路径；
     //  - 条目不存或已被用户在系统面板停用则一概不触碰；失败只记日志，不阻塞启动。
     healAutostart();
