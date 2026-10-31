@@ -1,5 +1,14 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-10-31 追加（Linux 顶栏铃铛在右时性能徽标文字与对话执行耗时文字绝对同线对齐 —— 按钮自带 `px-2` 内距抵消 · 外层容器改设 `mr-3` · 契约 144 几何实现收口，详见 [04-features/04-215-wco-transparent-overlay-and-titlebar-safe-inset.md](04-features/04-215-wco-transparent-overlay-and-titlebar-safe-inset.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附带真实截图提请「这种铃铛通知在右的情况，电脑性能 49% 和对话里的 1m13s 文字右侧对齐吧」。经原图离屏像素级测量确认：Linux 顶栏右侧 48px 槽位（铃铛居中，列心 24px）与下方快捷 Rail 48px 槽位（折叠按钮列心 24px）严格同轴（绝对中心 x=1481.5px）；下方对话 Header（ChatView）声明 `px-5`（20px 内距），执行耗时文字「● 执行中 · 1m13s」末尾墨迹直接紧贴 20px 内边距线（绝对 x=1437px）；而顶栏原实现外层虽设 `mr-5`（20px），但忽略了 `DeviceOverloadBadge` 按钮本身自带 `px-2`（8px 右内边距），导致性能徽标文字墨迹落在 28px 处（绝对 x=1429px），比下方文字偏左 8px。属「契约 144 虽声明文字右缘同线、但代码实现漏算子组件内部内边距」的几何兑现收口。
+> - **① 容器外边距修正（`src/renderer/src/App.tsx`）** —— Linux 无 WCO 平台分支下，性能徽标外层容器由 `mr-5` 改设为 `mr-3`（12px）；满足 $12\text{px (外层 mr)} + 8\text{px (按钮自身 pr)} = 20\text{px}$ 恒等式，与下方 Header `px-5`（20px）严格吻合，文字墨迹右边缘在垂直方向上绝对同线。
+> - **② 跨文件 Parity 守卫升级（`src/renderer/src/styles/wcoSafeArea.test.ts`）** —— 同步将断言更新为 `isLinux ? 'mr-3' : ''`，并引入 `DeviceOverloadBadge.tsx` 自身的 `px-2` 契约断言，确保 Rail 列宽 48px、内容行内距 20px、徽标外层 12px 与按钮内距 8px 链条整体受单测守卫保护。
+> - **关键文件**：`src/renderer/src/App.tsx`、`src/renderer/src/styles/wcoSafeArea.test.ts`、`docs/agents/session.md`、`docs/features/04-features/04-215-wco-transparent-overlay-and-titlebar-safe-inset.md`。
+> - **③ 验证** —— 定向单测 `wcoSafeArea.test.ts` **6/6 全绿**；变异自检将断言改为 `mr-99` 即刻红灯拦截；`tsc --noEmit` 全配置通过；`scope:check` 检查通过。按契约 417 **未跑全量**。**待用户实测**：重新打包/热更后，Linux 桌面端高负载触发性能徽标时，确认顶栏 `⚡ CPU%/MEM%` 文字右侧边缘与主对话区域顶栏「● 执行中 · 耗时」文字右边缘处于同一直线，无 8px 参差。
+> - **行为口诀**：**「铃铛与 Rail 轴心同线，徽标与耗时文字同缘；外层十二内补八，二十像素紧咬齐」**。
+>
+> 最后更新：2026-10-31（**Linux 顶栏性能徽标文字与对话耗时文字绝对同线对齐** —— 抵消按钮 px-2 内边距 · 外层改设 mr-3 吻合 20px 基准线 · 契约 144 实现收口 · 定向 6 例全绿，待用户实测）
+>
 > 🆕 **2026-10-31 追加（压缩边界后的交接/重播文档正文兑现 —— 异步解析 + 摘要独立附录 + 种子摘要钉住 · 多跳继承与 40k 地板不再丢 PDF，功能设计遗漏补齐，详见 [04-features/04-38-document-attachments.md](04-features/04-38-document-attachments.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户报障「PDF 会话触发压缩后，fork / 切引擎 / resume 降级，新会话模型不知道 PDF 内容，只会说读不了」。核对根因：压缩边界解析是同步函数，无法 await pdfjs；拿不到引擎原生摘要时 `buildPreCompactionDigest` 只走文本种子，压缩前带 `attachments` 的 user 消息被摘要整段替换，后续文档兑现只能看到压缩后增量 —— 压缩前那份 PDF 永久丢失。属「只规划了交接期文档兑现、漏了压缩边界会把压缩前消息替换成摘要」的功能设计遗漏。
 > - **① 异步解析 + 同步预检（`src/main/engine/compactionHistory.ts`）** —— 新增异步 `resolveCompactedHistory`：仅 digest 路径先把压缩前文档兑现成正文；原生摘要可用时直接返回、不做 pdfjs。原同步实现保留为 `resolveCompactedHistorySync` 供 `planSwitchMeasurement` 预检（仍是下界）；四个交付点（fork 种子 / 协议注入 / `seedHistoryFor` / 切引擎）全部 `await`。
 > - **② 摘要独立附录（`handoverDocuments.ts` / `documents.ts`）** —— 新增 `collectDocumentText` 模式：只收集文档分段，不改写压缩前消息；正文作为摘要独立附录拼在 `<compaction_summary>` 内、**不参与 40k fitter 的整轮省略/尾部截断**。附录 4k/份、8k 合计；超限写明「仅内联前 N 字符」或「另有 N 份未提取 + 具体路径」。有附录时对话 digest 让出实际附录长度，intro / 改动清单 / 标签也计入预留，整条摘要仍压在 40k 地板内。

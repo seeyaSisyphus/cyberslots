@@ -295,6 +295,20 @@ Electron 44.5.1 搭载 Chromium 152，把 `window-drag` / `-webkit-app-region` �
 - **守卫与变异自检** —— 双侧公式回退旧式 ⇒ 3 红；平台集合 / 平台闸 / 失焦分支 / 竞态守卫 / 顶点偏移 / 笔画回粗 / 双实现漂移 / 圆形焦点环 / 跨文件 parity 各自「改坏必红 → 还原复绿」。
 - **门禁** —— `npm run typecheck`（node / web / mobile + hooks-guard / check-reuse / ui-guard / agents-md / notes-guard）全绿；本模块定向 26 例全绿。
 - **待用户实测** —— 重新打包/重启后：三键在左的桌面上红黄绿三键在最左、品牌顺移其右；铃铛与右侧 rail 列同轴、性能徽标与「执行中 · 耗时」同右缘。Windows 侧未实测（平台门控，`x = 0` 时代数上与旧公式逐像素一致）。
+### 7.7 追加收口：Linux 顶栏性能徽标文字与对话耗时文字绝对同线对齐（契约 144 实现收口）
+
+用户反馈「这种铃铛通知在右的情况，电脑性能 49% 和对话里的 1m13s 文字右侧对齐吧」。
+
+1. **根因（按钮自身内边距抵消遗漏）**：
+   - 顶栏右侧 48px 槽位（铃铛列心 24px）与下方快捷 Rail 48px 槽位（展开按钮列心 24px）完全垂直同轴。
+   - 下方对话 Header（`ChatView`）为 `px-5`（右内边距 20px），其内部的 `Heartbeat`（「● 执行中 · 1m13s」）无内部内边距，文字末尾墨迹直接贴着右内边距线（距 Rail 槽位左边界正好 20px）。
+   - 旧版 §7.5 在 `App.tsx` 给性能徽标外层容器设置 `mr-5`（20px），但忽略了 `DeviceOverloadBadge` 按钮本身自带 `px-2`（8px 右内边距），导致徽标内的文字墨迹距铃铛槽位左边界为 $20\text{px} + 8\text{px} = 28\text{px}$，比下方对话文字向左内缩了 8px（截图墨迹实测：上方 1429px vs 下方 1437px，相差 8px）。
+2. **收口改动**：
+   - `src/renderer/src/App.tsx`：Linux 无 WCO 平台分支下，徽标容器的右外边距由 `mr-5` 改为 `mr-3`（12px）。
+   - 恒等推导：$12\text{px (外层 mr)} + 8\text{px (按钮自身 pr)} = 20\text{px}$，精确等于下方 Header 的 `px-5`（20px），文字墨迹右边缘在垂直方向上绝对同线。
+3. **守卫升级**：
+   - `src/renderer/src/styles/wcoSafeArea.test.ts`：断言由 `mr-5` 调整为 `mr-3`，同时将 `DeviceOverloadBadge.tsx` 的 `px-2` 纳入跨文件 parity 守卫，确保未来任何一方改动内边距均有红灯拦截。
+
 
 ## 8. 追加收口：常驻层栈 root 挖空整窗拖拽区（契约 228 / 341 修订）
 

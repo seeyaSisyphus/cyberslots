@@ -339,12 +339,13 @@ export default function App(): JSX.Element {
         </IconButton>
         {/* 通知中心铃铛 + 性能徽标：靠右（drag 区内 button 自动 no-drag 可点）。
             Linux（无 WCO）：与下方内容行共用竖直基准线 —— 铃铛居中于 48px 槽位
-            （与右侧 rail 列同宽同轴，列心 = 窗右缘-24px），徽标 mr-5 使右缘 =
-            内容行 px-5 右缘（rail 左缘-20px）；两者共同对齐「● 执行中 · 耗时」行
-            （2026-10-11 用户实测：铃铛列心 1892 vs rail 1896、徽标右缘 1889 vs 文字 1850）。
+            （与右侧 rail 列同宽同轴，列心 = 窗右缘-24px）。
+            性能徽标按钮自带 px-2 (8px 右内边距)，下层 ChatView header 为 px-5 (20px 右内边距)；
+            故外层设 mr-3 (12px) 使得 12px + 8px = 20px，文字右缘与「● 执行中 · 耗时」
+            文字右缘绝对对齐（2026-10-31 用户实测文字墨迹右缘同线）。
             win32/darwin 保持 gap-2 + WCO 安全区让位不变。 */}
         <span className={`ml-auto flex items-center ${isLinux ? '' : 'gap-2'}`}>
-          <span className={isLinux ? 'mr-5' : ''}>
+          <span className={isLinux ? 'mr-3' : ''}>
             <DeviceOverloadBadge />
           </span>
           {isLinux ? (
