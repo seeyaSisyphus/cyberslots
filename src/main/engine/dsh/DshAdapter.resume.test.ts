@@ -25,6 +25,8 @@ interface StubOptions {
   existingIds?: Set<string>;
   /** 命中后 projections 直接 500。 */
   lookupBrokenIds?: Set<string>;
+  /** `session/selectModel` 以 MODEL_SWITCH_COMPACTION_FAILED 业务错误拒绝。 */
+  selectModelFails?: boolean;
 }
 
 function ok(req: { rpcId: string }, value: unknown): Response {
@@ -52,6 +54,17 @@ function stubFetch(opts: StubOptions = {}): { calls: WireCall[]; creates: () => 
       const request = req.payload.args.request as { sessionId: string; agentPreset?: string };
       calls.push({ method: req.method, sessionId: request.sessionId, agentPreset: request.agentPreset });
       return ok(req, { sessionId: request.sessionId, agentPreset: request.agentPreset ?? 'standard' });
+    }
+    if (req.method === 'session/selectModel' && opts.selectModelFails) {
+      calls.push({ method: req.method });
+      return new Response(JSON.stringify({
+        type: 'server-response',
+        rpcId: req.rpcId,
+        result: {
+          ok: false,
+          error: { code: 'MODEL_SWITCH_COMPACTION_FAILED', message: 'target pressure unavailable' },
+        },
+      }), { status: 200 });
     }
     calls.push({ method: req.method });
     switch (req.method) {
@@ -171,5 +184,25 @@ describe('DshAdapter · 恢复已有 DSH 会话', () => {
 
     await expect(adapter.start()).rejects.toThrow(/会话状态探测失败|session lookup failed/);
     expect(creates()).toHaveLength(0);
+  });
+
+  it('★ selectModel 被引擎拒绝：setModel 上抛，本地模型态不翻（不留「界面新、引擎旧」）', async () => {
+    stubFetch({ existingIds: new Set(['engine-old']), selectModelFails: true });
+    const { adapter, events } = makeAdapter({ resumeSessionId: 'engine-old' });
+    await adapter.start();
+
+    const internals = adapter as unknown as {
+      modelId: string;
+      routed?: { provider: string; model: string };
+    };
+    const before = internals.modelId;
+    const target = 'deepseek-official/deepseek-pro';
+
+    // 0.2.1-alpha.4 起切换可能因压缩失败被拒；必须让用户看到失败（SessionManager /
+    // 渲染层据此回滚并 Toast），而不是静默停在旧路由。
+    await expect(adapter.setModel(target)).rejects.toThrow(/MODEL_SWITCH_COMPACTION_FAILED/);
+    expect(internals.modelId).toBe(before);
+    expect(internals.routed).toBeUndefined();
+    expect(events.filter((e) => e.type === 'models.update' && e.current === target)).toEqual([]);
   });
 });

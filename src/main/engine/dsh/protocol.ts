@@ -300,7 +300,7 @@ export interface DshContextPressure {
 }
 
 /** 回合终止原因（TurnEndReasonMap 的宽容读取面；未知 kind 归 'unknown'）。 */
-export type DshTurnEndReason = 'completed' | 'aborted' | 'blocked' | 'error' | 'max-tokens' | 'interrupted' | 'unknown';
+export type DshTurnEndReason = 'completed' | 'aborted' | 'blocked' | 'error' | 'max-tokens' | 'interrupted' | 'forked' | 'unknown';
 
 /**
  * 图片附件的准入类型（dsh 源码 `ImageMediaType` 的**手写镜像**）。
@@ -565,12 +565,24 @@ const KNOWN_IGNORED_SESSION_EVENTS = new Set([
   // 不回放该类消息、上下文占用由 contextPressure 投影/下回合 usage 回流，故
   // 静默。不登记会持续刷 unknown 审计噪音（一次压缩落 start+summary+end 三条）。
   'compaction/start', 'compaction/summary', 'compaction/end', 'compaction/prune',
+  // 0.2.x 新增事件族：本程序不消费（模型注入 / 反馈 / 钩子 / 后台作业 / 团队 /
+  // 调度 / 工作目录 / 原生产出物镜像 / 子代理描述符）—— 登记为刻意静默，避免
+  // unknown 审计被新词汇灌满而掩盖真正的协议漂移。
+  'deliverables/presented', 'developer/message',
+  'feedback/message-delete', 'feedback/message-put', 'feedback/record',
+  'hook/invoked', 'hook/result',
+  'image/offload', 'job/registered', 'job/settled', 'schedule/change',
+  'session-log-deepseek/delivery-accepted',
+  'subagent/descriptor', 'subagent/model-selection-policy',
+  'team/member', 'team/message/delivered', 'team/message/queued', 'team/task',
+  'web/deepseek-search-llm-request', 'working-directory/change', 'workspace/changes',
 ]);
 /** 已知且刻意静默的 chunk 类型（block 边界 / 工具参数增量：卡片由 tool/call 事件驱动）。 */
 const KNOWN_IGNORED_CHUNKS = new Set(['block-start', 'tool-call-delta', 'block-end', 'finish']);
 
-/** 会触发模型目录重拉的宿主转发事件子集（remote-events 白名单的子集）。 */
-const DSH_CATALOG_SIGNAL_EVENTS = new Set(['llm/adapters-updated', 'settings/document-updated']);
+/** 会触发模型目录重拉的宿主转发事件子集（remote-events 白名单的子集）。
+ *  `llm/models-updated`（0.2.x）是 provider 模型清单变化，与 adapters 变更同等。 */
+const DSH_CATALOG_SIGNAL_EVENTS = new Set(['llm/adapters-updated', 'llm/models-updated', 'settings/document-updated']);
 /**
  * 已知且刻意静默的 $events emit 事件（remote-events 白名单的其余成员：
  * 会话列表/状态/活动推送、凭据引用、cordis 自检族 —— 本客户端不自建这些镜像）。
@@ -596,6 +608,12 @@ const KNOWN_IGNORED_EMITS = new Set([
   // 安装日志/安装进度是**安装过程**的流式诊断（本程序不发起安装）→ 仍静默；
   // 不登记会持续产生 unknown-event 审计噪音，而噪音会掩盖真正的漂移。
   'plugin-manager/install-log', 'plugin-manager/install-state',
+  // 0.2.x 新增转发事件：凭据记录（模型清单已由 llm/models-updated 覆盖）、
+  // goal 进程内激活（持久态走 goal/change + goal 投影）、插件更新/市场、调度、
+  // deepseek 账号登录态 —— 均非本客户端自建镜像 → 静默。
+  'credentials/record-updated', 'goal/activation-changed',
+  'plugin-manager/update-state', 'plugin-market/changed', 'schedule/changed',
+  'deepseek-account/session-expired', 'deepseek-account/model-sign-in-required',
 ]);
 
 // ------------------------------------------------------- $events 帧归一化
@@ -1197,7 +1215,7 @@ function normalizeTurnEnd(sessionId: string, data: Record<string, unknown>): Dsh
     errorMessage = strOr(failure.message) ?? 'unknown engine error';
   }
   const mapped: DshTurnEndReason =
-    kind === 'completed' || kind === 'aborted' || kind === 'blocked' || kind === 'error' || kind === 'max-tokens' || kind === 'interrupted'
+    kind === 'completed' || kind === 'aborted' || kind === 'blocked' || kind === 'error' || kind === 'max-tokens' || kind === 'interrupted' || kind === 'forked'
       ? kind
       : 'unknown';
   return { kind: 'turnEnd', sessionId, turn: numOr(data.turn) ?? 0, reason: mapped, errorMessage };
@@ -1419,13 +1437,14 @@ function parseModelSelection(value: unknown): DshModelSelection | null {
   return pick(value.next) ?? pick(value.lastUsed);
 }
 
-/** agentPreset 投影（string | null）→ 会话实跑 preset 或 null（未配置 / preset 不可用）。 */
+/** agentPreset 投影（wire = string | null）→ 会话实跑 preset 或 undefined（未配置 /
+ *  preset 不可用）。0.2.x 起视图是**裸字符串**（agent-preset-registry 的 wire
+ *  直接回 state）；旧版曾包成 `{preset}` —— 两代共取。 */
 function parseAgentPreset(value: unknown): string | undefined {
+  if (typeof value === 'string') return strOr(value);
   if (!isObj(value)) return undefined;
-  // 'null' / '' → 引擎明确无 preset；转为 undefined。
-  if ('preset' in value && (value.preset === null || value.preset === '')) return undefined;
-  const s = strOr(value.preset);
-  return s !== '' ? s : undefined;
+  // 旧包壳：'null' / '' → 引擎明确无 preset；转为 undefined。
+  return strOr(value.preset);
 }
 
 /** contextPressure 投影（{pressureTokens?, projectedTokens?, contextWindow?}）

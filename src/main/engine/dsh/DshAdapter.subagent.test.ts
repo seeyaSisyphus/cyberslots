@@ -200,6 +200,21 @@ describe('dsh 子代理任务卡', () => {
     expect(upserts(h.events).some((c) => c.content?.bgTracking === 'detached')).toBe(true);
   });
 
+  it('★ 外部 provider（mode external，无本地子会话）：不开子会话流，也不标 detached', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(dispatchFrame(2, 'call-ext', 'External delegation', 'x'));
+    h.feed(wire('subagent/catalog', 3, {
+      version: 2, childId: CHILD_A, childCreatedAt: 1790752580562, mode: 'external', label: 'External delegation',
+    }));
+
+    // catalog v2 的 external = 没有本地 Session 的执行：按子代理地址 follow 必被
+    // 服务端拒绝（subagent/catalog-diagnostic: unsupported），开流只会造审计噪音。
+    expect(childListeners.has(CHILD_A)).toBe(false);
+    // 终态仍由完成通知（subagent-settled）收口，不得提前标 detached 谎称放弃跟踪。
+    expect(upserts(h.events).some((c) => c.content?.bgTracking === 'detached')).toBe(false);
+  });
+
   it('控制面工具（send_message / list_agents / interrupt_agent）不铸造成任务卡', () => {
     const h = makeAdapter();
     h.feed(wire('turn/start', 1, { turn: 1 }));

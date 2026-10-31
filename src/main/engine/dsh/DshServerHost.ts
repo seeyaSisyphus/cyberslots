@@ -205,8 +205,8 @@ export class DshServerHost {
     // 托管 spawn：显式传自选空闲端口（不抢默认 3080），--no-open 免弹浏览器。
     const port = await findFreePort();
     const spec = resolveDshLaunch(this.input, ['web', '--port', String(port), '--no-open']);
-    // 源码树形态：系统 Node 版本闸口（engines ^22.19 || >=24；不达标抛可读错）。
-    if (spec.requiresNodeCheck) await assertDshNodeRuntime(spec.command);
+    // 源码树形态：系统 Node 版本闸口（0.2.1-rc.2 起 engines >=24.9；不达标抛可读错）。
+    if (spec.requiresNodeCheck) await assertDshNodeRuntime(spec.command, spec.env);
     const child = spawn(spec.command, spec.args, {
       cwd: spec.cwd,
       shell: spec.shell ?? false,

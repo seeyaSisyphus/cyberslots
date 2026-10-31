@@ -907,14 +907,18 @@ export class DshAdapter implements EngineAdapter {
 
   async setModel(modelId: string): Promise<void> {
     // DSH 有会话级热切换端点（opencode 无 —— 那里只记档等下条 prompt）。
+    // **先下发再落本地态**：0.2.1-alpha.4 起 `session/selectModel` 会以
+    // MODEL_SWITCH_COMPACTION_FAILED 等业务错误拒绝（目标容量不可解析 / 预算无效 /
+    // 压缩降不到阈值）。旧写法先乐观写 modelId + emitModels、失败只吞日志 —— 界面
+    // 显示新模型而引擎仍跑旧路由；且 SessionManager 的 desiredModel 改写会把失败期
+    // 间的任何 models.update 再顶回新值。这里失败原样上抛：SessionManager 回滚 meta，
+    // 渲染层回滚选择器并弹 Toast；本地态保持旧值。
+    if (this.sessionID && modelId.includes('/')) {
+      await this.applySelectModel(modelId, this.effort);
+    }
     this.modelId = modelId;
     this.explicitModel = modelId.includes('/');
     this.emitModels();
-    if (this.sessionID && modelId.includes('/')) {
-      await this.applySelectModel(modelId, this.effort).catch((err) => {
-        log.warn('dsh', 'setModel failed', { sessionId: this.sessionID, modelId, err: errMsg(err) });
-      });
-    }
   }
 
   async setMode(mode: PermissionMode): Promise<void> {
@@ -1550,6 +1554,11 @@ export class DshAdapter implements EngineAdapter {
       case 'blocked':
       case 'interrupted':
         return 'error';
+      // `forked` 只由 fork 种子收口写入（源会话在 fork 边界未收尾的回合），
+      // 实时回合永不发它 —— 是正常收尾，不是协议漂移。落 default 会让每次
+      // fork 会话回放都记一条 `turn/end:unknown-reason` 审计噪声。
+      case 'forked':
+        return this.turnHadError ? 'error' : 'end_turn';
       default:
         // 未知终止原因（协议漂移）：按正常收尾，证据入账。
         compatAudit.record('dsh', 'unknown-event', 'turn/end:unknown-reason', evt);
@@ -2022,7 +2031,10 @@ export class DshAdapter implements EngineAdapter {
     // 认领即开**子会话实时流**：子代理运行中的模型/过程/工具活动全部来自这条流
     // （官方 openChild 同款通道）。开流失败（地址被拒等）以 `streamError` 回落 —
     // 卡面维持现状，结算补明细仍会兜底，绝不因此让派发路径出错。
-    this.startChildStream(childId, pending.callId, mode);
+    // `mode:'external'`（0.2.1-rc 的 catalog v2）是**没有本地子会话**的外部执行：
+    // 按子代理地址 follow 必被服务端拒绝（subagent/catalog-diagnostic: unsupported），
+    // 白开一条流 + 造 rejected-method 审计噪音。它的终态走完成通知（subagentSettled）。
+    if (mode !== 'external') this.startChildStream(childId, pending.callId, mode);
   }
 
   /**
@@ -3456,7 +3468,8 @@ export class DshAdapter implements EngineAdapter {
       const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
       log.warn('dsh', 'session/selectModel failed', { sessionId: this.sessionID, slug, message });
       compatAudit.record('dsh', 'rejected-method', 'session/selectModel', message);
-      return;
+      // 上抛：用户显式切模型必须得到可见失败，绝不留下「界面新、引擎旧」的分叉。
+      throw new Error(L(`切换模型失败：${message}`, `Model switch failed: ${message}`));
     }
     this.routed = { provider, model };
     this.effort = effort;

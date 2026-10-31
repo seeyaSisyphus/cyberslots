@@ -5,8 +5,10 @@
  *   1. settings 覆盖的 cliPath（显式 dsh CLI 路径，existsSync 直用）；
  *   2. 本机源码树 sourceDir（<dir>/apps/cli/src/bin.ts 存在 →
  *      `node --import tsx/esm <bin.ts>` 形态，node = 系统 Node（resolveSystemNode：
- *      DSH_NODE > PATH > 常见安装位；engines 要求 ^22.19 || >=24，Electron
- *      自带 Node 20.x 跑不起来，仅作找不到系统 Node 时的回退），spawn 前过
+ *      DSH_NODE > PATH > 常见安装位；0.2.1-rc.2 起 engines 要求 >=24.9，更早的
+ *      源码树也接受 24，故闸口按 24.9 一刀切；找不到系统 Node 时回退 Electron
+ *      运行时——本机 Electron 44 内置 Node 24.21 达标，旧 Electron 33 的 20.18
+ *      由闸口按真值拒绝），spawn 前过
  *      assertDshNodeRuntime 版本闸口；cwd 钉在 sourceDir 让 tsx 依赖解析命中
  *      源码树的 node_modules）；
  *   3. PATH 上的 `dsh`（shell 解析 .cmd shim）。
@@ -58,10 +60,13 @@ export interface DshLaunchSpec {
   requiresNodeCheck?: boolean;
 }
 
-// dsh 源码树形态跑在系统 Node 上（engines: ^22.19 || >=24）——Electron 自带
-// Node（20.x）缺 createZstdDecompress / stripTypeScriptTypes，boot 直接崩。
-const MIN_NODE_MAJOR = 22;
-const MIN_NODE_MINOR = 19;
+// dsh 源码树形态首选系统 Node（0.2.1-rc.2 起根 engines = >=24.9）；找不到时回退
+// Electron 运行时（Electron 44 内置 Node 24.21 已达标；旧 Electron 33 的 20.18 缺
+// stripTypeScriptTypes 等 API，boot 直接崩，由闸口按真值拒绝）。
+// 下限取 24.9 而不是旧树的 ^22.19：22.19 能过旧闸口但 spawn 新树后 boot 不受支持
+// （行内类型擦除等 API 缺失），而旧树声明 ^22.19 || >=24 同样接受 24.9，两代通吃。
+const MIN_NODE_MAJOR = 24;
+const MIN_NODE_MINOR = 9;
 
 /** 协议版本下限：0.1.3-alpha.1 起的新 wire 面（斜杠端点/{args}/认证/remote.mux
  *  + assistant-stream 实时帧与 assistant/message settlement + 斜杠错误码 +
@@ -157,21 +162,25 @@ export function resolveSystemNode(): string | undefined {
 // 下次操作即重探，无需重启应用）。
 const nodeCheckCache = new Map<string, Promise<void>>();
 
-/** 源码树形态 spawn 前的 Node 版本闸口；不达标抛可读错误（指 DSH_NODE 逃生门）。 */
-export function assertDshNodeRuntime(command: string): Promise<void> {
-  let p = nodeCheckCache.get(command);
+/** 源码树形态 spawn 前的 Node 版本闸口；不达标抛可读错误（指 DSH_NODE 逃生门）。
+ *  `env` 必须与真正 spawn 的一致：回退 Electron 运行时靠 `ELECTRON_RUN_AS_NODE`
+ *  才会报**内置 Node 版本**（本机 Electron 44 为 24.21）；裸跑 `--version` 报的是
+ *  Electron 自身版本（44.5.1，旧版 33.x 同理），会被闸口当成 Node 版本放行。 */
+export function assertDshNodeRuntime(command: string, env?: NodeJS.ProcessEnv): Promise<void> {
+  const key = env?.ELECTRON_RUN_AS_NODE ? `${command}|electron-as-node` : command;
+  let p = nodeCheckCache.get(key);
   if (!p) {
-    p = doAssertNodeRuntime(command);
-    p.catch(() => nodeCheckCache.delete(command));
-    nodeCheckCache.set(command, p);
+    p = doAssertNodeRuntime(command, env);
+    p.catch(() => nodeCheckCache.delete(key));
+    nodeCheckCache.set(key, p);
   }
   return p;
 }
 
-async function doAssertNodeRuntime(command: string): Promise<void> {
+async function doAssertNodeRuntime(command: string, env?: NodeJS.ProcessEnv): Promise<void> {
   let version = '';
   try {
-    const res = await spawnProbe({ command, args: ['--version'], shell: false }, 8_000);
+    const res = await spawnProbe({ command, args: ['--version'], shell: false, env }, 8_000);
     version = res.stdout.trim();
   } catch {
     version = '';
