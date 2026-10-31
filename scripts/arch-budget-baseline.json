@@ -48,7 +48,7 @@
     "src/main/engine/changeTracker.ts": {
       "branches": 853,
       "statements": 2024,
-      "bytes": 187537
+      "bytes": 187536
     },
     "src/main/engine/claude/ClaudeAdapter.ts": {
       "branches": 1463,
@@ -3485,6 +3485,22 @@
         "bytes": 262054
       },
       "reason": "2026-10-31 补登记 fc8f5770：设置项标题 pt-2.5→pt-[17px] 光学校正（契约 498）使 SettingsView.tsx bytes 262051→262054；仅 +3 字节、branches/statements 不变。该提交漏跑 arch 基线更新，pack:dir 的 typecheck:web 因此被 arch-budget-guard 阻断"
+    },
+    {
+      "date": "2026-10-31",
+      "path": "src/main/engine/changeTracker.ts",
+      "action": "lower",
+      "from": {
+        "branches": 853,
+        "statements": 2024,
+        "bytes": 187537
+      },
+      "to": {
+        "branches": 853,
+        "statements": 2024,
+        "bytes": 187536
+      },
+      "reason": "实测下降：bytes 187537→187536"
     },
     {
       "date": "2026-10-31",
