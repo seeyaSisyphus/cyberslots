@@ -7,7 +7,7 @@
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { useChatStore } from '../store/chatStore';
 import SettingsView from './SettingsView';
@@ -73,7 +73,7 @@ afterEach(() => {
 });
 
 describe('SettingsView 顶部轴线对齐', () => {
-  it('左侧返回按钮所在顶栏容器为 pt-2.5，右侧内容区容器同样为 pt-2.5', () => {
+  it('左侧返回按钮所在顶栏容器为 pt-2.5，右侧内容区容器为 pt-[17px] 精确光学校正对齐', () => {
     act(() => root.render(<SettingsView />));
 
     const asideTop = container.querySelector('aside > div');
@@ -86,11 +86,11 @@ describe('SettingsView 顶部轴线对齐', () => {
 
     const contentContainer = title!.parentElement;
     expect(contentContainer, '未找到内容区外层容器').toBeTruthy();
-    expect(contentContainer!.className).toContain('pt-2.5');
+    expect(contentContainer!.className).toContain('pt-[17px]');
     expect(contentContainer!.className).not.toContain('py-8');
   });
 
-  it('切换设置项分类后，标题始终挂载在 pt-2.5 容器内保持轴线稳定', () => {
+  it('切换设置项分类后，标题始终挂载在 pt-[17px] 容器内保持轴线稳定', () => {
     act(() => root.render(<SettingsView />));
 
     const shortcutBtn = Array.from(container.querySelectorAll('aside button')).find(
@@ -102,6 +102,6 @@ describe('SettingsView 顶部轴线对齐', () => {
     const title = container.querySelector<HTMLHeadingElement>('h1[data-settings-title]');
     expect(title, '未找到切换后的主标题').toBeTruthy();
     expect(title!.textContent).toBe('快捷键');
-    expect(title!.parentElement?.className).toContain('pt-2.5');
+    expect(title!.parentElement?.className).toContain('pt-[17px]');
   });
 });

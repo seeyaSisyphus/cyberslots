@@ -7,7 +7,7 @@
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { useChatStore } from '../store/chatStore';
 import UsageView from './UsageView';
@@ -69,7 +69,7 @@ afterEach(() => {
 });
 
 describe('UsageView 顶部轴线对齐', () => {
-  it('返回按钮浮于左上角 top-2.5，滚动区 pt-2.5 与标题 leading-7 同轴对齐', async () => {
+  it('返回按钮浮于左上角 top-2.5，滚动区 pt-[17px] 与标题 leading-7 同轴对齐', async () => {
     await act(async () => {
       root.render(<UsageView />);
     });
@@ -81,7 +81,7 @@ describe('UsageView 顶部轴线对齐', () => {
 
     const scroller = container.querySelector('.scroll-quiet');
     expect(scroller, '未找到用量滚动容器').toBeTruthy();
-    expect(scroller!.className).toContain('pt-2.5');
+    expect(scroller!.className).toContain('pt-[17px]');
 
     const title = container.querySelector<HTMLHeadingElement>('h1[data-usage-title]');
     expect(title, '未找到用量统计主标题').toBeTruthy();

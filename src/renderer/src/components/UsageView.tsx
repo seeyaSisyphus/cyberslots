@@ -203,7 +203,7 @@ export default function UsageView(): JSX.Element | null {
         </button>
       </div>
 
-      <div className="scroll-quiet flex-1 overflow-y-auto px-6 pb-10 pt-2.5">
+      <div className="scroll-quiet flex-1 overflow-y-auto px-6 pb-10 pt-[17px]">
         <div className="mx-auto w-full max-w-5xl">
           {/* 标题 + 筛选顶栏 — 顶部轴线与左侧返回按钮对齐；小屏时 pl-24 确保不与返回按钮重叠 */}
           <div className="flex flex-wrap items-end justify-between gap-3 pl-24 xl:pl-0">

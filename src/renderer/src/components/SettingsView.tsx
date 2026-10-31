@@ -616,7 +616,7 @@ export default function SettingsView(): JSX.Element | null {
           scrollRef={scrollerRef}
           onScroll={handleScroll}
         >
-          <div className="mx-auto max-w-4xl px-8 pb-8 pt-2.5">
+          <div className="mx-auto max-w-4xl px-8 pb-8 pt-[17px]">
             <h1 data-settings-title className="mb-6 text-xl font-semibold leading-7">{categoryLabel(category)}</h1>
             <div ref={settingsPaneRef}>
             {category === 'general' && <GeneralPane settings={settings} commit={commit} />}
