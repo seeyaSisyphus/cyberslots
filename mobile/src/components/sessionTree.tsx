@@ -89,11 +89,50 @@ export function raceFamilyUniverse(
 }
 
 /**
+ * 家族状态冒泡（仅「进行中优先」排序键使用；排序期内存推导、不落盘）。
+ *
+ * 树形拓扑（arrangeSessions）下家族块的渲染位置由根行决定，子分支自身的
+ * 排序梯队对渲染位置无效 —— 「worktree 合并冲突子分支在跑、根会话 idle」时
+ * 只看自身状态会把整族沉到空闲堆（2026-10-30 用户报障；树形化之前扁平列表
+ * 里在跑的子分支自己就能排到最前，树形化后该行为丢失）。
+ * 与 computeFamilyTimestamps 同构：沿 parentId 链把每个会话的有效状态梯队
+ * （rankOf：自身状态 + 派发在途 + 后台任务 + 赛马信号）向祖先冒泡取子树最优，
+ * 宇宙、防环与断链语义一致。只影响排序；卡片状态徽标 / 未读黄点等展示层仍恒用
+ * 会话自身值（未读不冒泡）。
+ */
+function bubbleFamilyRanks(
+  universe: readonly SessionSummary[],
+  effRank: (s: SessionSummary) => number,
+): Map<string, number> {
+  const byId = new Map(universe.map((s) => [s.id, s] as const));
+  const family = new Map<string, number>();
+  for (const s of universe) family.set(s.id, effRank(s));
+  for (const s of universe) {
+    const rank = family.get(s.id);
+    if (rank === undefined) continue;
+    let cur = s.parentId;
+    const seen = new Set<string>([s.id]);
+    while (cur) {
+      if (seen.has(cur)) break; // 防环
+      seen.add(cur);
+      const parent = byId.get(cur);
+      if (!parent) break; // 宇宙断链：与家族时间戳冒泡同语义
+      const curRank = family.get(cur);
+      if (curRank !== undefined && rank < curRank) family.set(cur, rank);
+      cur = parent.parentId;
+    }
+  }
+  return family;
+}
+
+/**
  * 首页会话列表排序：家族聚合仅用于排序期时间推导（内存实时计算、不落盘），
  * 子孙活动把整块顶起，展示时间恒用会话自身 updatedAt。
  * 家族时间戳必须基于「全量宇宙」（mergeSessionUniverse 装配，含已归档等隐藏
  * 成员）推导 —— 只传展示集会在归档中间层处断链，子孙最新活动顶不起根行，
- * 整族排序按根自身时间掉落。状态/未读一律用会话自身值，不跨对话集协同。
+ * 整族排序按根自身时间掉落。「进行中优先」的状态梯队按家族子树最优有效状态
+ * 冒泡（bubbleFamilyRanks：树形拓扑下家族块位置由根行决定，只看根自身会把
+ * 「子分支在跑」的整族沉到空闲堆）；未读一律用会话自身值，不跨对话集协同。
  * 赛马宿主：角色会话不在手机端宇宙内，经 raceFamilyUniverse 合成家族节点补链；
  * 「进行中优先」下宿主自身空闲（idle/closed/starting）时由名下赛马信号接管梯队
  * （与卡片状态图标/桌面 RowIndicator 同口径，自身有明确状态时不越权）。
@@ -132,11 +171,16 @@ export function sortSessions(
     case 'title':
       arr.sort((a, b) => a.title.localeCompare(b.title, 'zh') || b.updatedAt - a.updatedAt);
       break;
-    case 'status':
-      // 状态按各会话自身状态排（dispatching/running 优先），空闲宿主按赛马信号
-      // 补位；次级键用家族时间。
-      arr.sort((a, b) => rankOf(a) - rankOf(b) || recencyOf(b) - recencyOf(a));
+    case 'status': {
+      // 状态梯队按「家族整体」取子树最优有效状态（bubbleFamilyRanks 契约注释）：
+      // dispatching/running/赛马信号/后台任务仍按各会话自身优先（rankOf），
+      // 再沿祖先链冒泡 —— 在跑/在等的子分支把根行（家族块）顶进对应梯队。
+      // 次级键用家族时间。
+      const familyRanks = bubbleFamilyRanks(universe, rankOf);
+      const familyRankOf = (s: SessionSummary): number => familyRanks.get(s.id) ?? rankOf(s);
+      arr.sort((a, b) => familyRankOf(a) - familyRankOf(b) || recencyOf(b) - recencyOf(a));
       break;
+    }
     case 'unread':
       // 未读按各会话自身未读排，次级键用家族时间。
       arr.sort((a, b) => Number(!!b.unread) - Number(!!a.unread) || recencyOf(b) - recencyOf(a));

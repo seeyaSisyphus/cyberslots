@@ -222,6 +222,41 @@ describe('sessionTree 移动端树形编排算法', () => {
     ).toEqual(['SR', 'SE', 'I']);
   });
 
+  it('sortSessions「进行中优先」：在跑的子分支把整族顶到进行中梯队（树形块位置由根行决定）', () => {
+    // 场景回归（2026-10-30 用户报障）：worktree 合并冲突子分支对话在跑、根会话自身
+    // idle —— 树形拓扑后家族块的渲染位置只由根行的梯队决定，只看自身状态会把整族
+    // 沉到空闲堆（树形化之前扁平列表里在跑的子分支自己就能排到最前）。
+    const root = makeSession('R', { updatedAt: 1000 });
+    const branch = makeSession('W', { parentId: 'R', status: 'running', updatedAt: 5000 });
+    const idleNew = makeSession('N', { updatedAt: 9000 });
+    const list = [root, branch, idleNew];
+    const sorted = sortSessions(list, 'status', {}, list);
+    // R 由子树最优（W 的 running）进进行中梯队，家族块整体先于空闲的 N
+    expect(sorted.map((s) => s.id)).toEqual(['R', 'W', 'N']);
+    // 渲染口径：W 嵌在 R 之下，家族块仍在 N 之前
+    expect(arrangeSessions(sorted, list).map((r) => r.session.id)).toEqual(['R', 'W', 'N']);
+  });
+
+  it('sortSessions「进行中优先」：家族状态穿透归档中间层，awaiting 子孙同样顶起根行', () => {
+    const root = makeSession('R', { updatedAt: 1000 });
+    const mid = makeSession('M', { parentId: 'R', updatedAt: 2000, archivedAt: 3000 });
+    const leaf = makeSession('L', { parentId: 'M', status: 'awaiting', updatedAt: 8000 });
+    const other = makeSession('O', { updatedAt: 9000 });
+    const display = [root, leaf, other];
+    const universe = mergeSessionUniverse(display, [mid]);
+    // L 的 awaiting 经归档的 M 冒泡到 R：整族进待决策梯队，先于空闲的 O
+    expect(sortSessions(display, 'status', {}, universe).map((s) => s.id)).toEqual(['R', 'L', 'O']);
+  });
+
+  it('sortSessions「进行中优先」：家族状态只向上冒泡，空闲子孙不因祖上在跑被拉进进行中梯队', () => {
+    const root = makeSession('R', { status: 'running', updatedAt: 5000 });
+    const branch = makeSession('W', { parentId: 'R', updatedAt: 1000 });
+    const other = makeSession('O', { status: 'awaiting', updatedAt: 2000 });
+    const list = [branch, root, other];
+    // W 自身空闲仍按空闲梯队参与扁平排序（渲染上它嵌在 R 的家族块内，块位置由根决定）
+    expect(sortSessions(list, 'status', {}, list).map((s) => s.id)).toEqual(['R', 'O', 'W']);
+  });
+
   it('raceFamilyUniverse 只补宿主家族边，不落盘改写任何会话（展示时间恒为自身 updatedAt）', () => {
     const host = makeSession('H', { updatedAt: 1000 });
     const nodes = raceFamilyUniverse([host], new Map([['H', { hint: 'running' as const, activeAt: 7000 }]]));
