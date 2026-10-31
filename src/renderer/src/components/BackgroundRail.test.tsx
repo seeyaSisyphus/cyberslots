@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 /**
  * BackgroundRail 组件测试：图标对齐、隐藏悬浮与 Tip、右侧对齐守卫与折叠展开。
+ * 契约 502：仅有 bgPending 计数、无任务级明细时也必须产出 counts-only 行条。
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';

@@ -1,5 +1,6 @@
 /**
  * shadowGitObserver 单测：**落盘格式与采样闸**的唯一真源。
+ * 契约 501：影子 git 台账保活与基线自愈的可观测面（显式字段白名单 + 采样闸）。
  *
  * 钉住语义（旧实现真红过）：
  *  ① 明细字段（keptRefs / skippedHashes / durationMs / error / staleBaseline …）必须原样落盘，

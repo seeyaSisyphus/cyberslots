@@ -1,3 +1,4 @@
+// 契约 503：压缩摘要轮（compact-summary-*）不参与种子预算裁剪，摘要全文保留。
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
