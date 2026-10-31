@@ -224,3 +224,5 @@
 502. **后台任务「在途」必须双端有可视信号（计数兜底）契约（强制）**：输入框 placeholder / 会话徽标按 `bgPending`（`bg.alive + bg.pending`）判定「后台任务运行中」时，rail 必须以**同一计数源**兜底 —— 引擎只发 `background.status` 计数（claude / codex / opencode / kimi / dsh 均不喂 `background.task.*` 任务级台账）、后台命令也不产出 `content.background` 工具卡时，双端仍要出 counts-only 行条（标题 + 在途数 + 进行态星芒，**不可展开**），严禁「有提示、无 rail」。计数进隐藏签名（`bgPending:<alive>:<pending>`），任务数变化即重现；任务级明细存在时仍优先明细，计数兜底只填空集。
 
 503. **压缩摘要轮的种子预算豁免契约（强制）**：交付用种子序列化（fork / 切引擎 keep-prose / `seedHistoryFor` / undo / contextLost）必须先识别 `compact-summary-` 摘要轮并**排除在预算裁剪之外**（摘要轮全文保留，其余历史按剩余预算 fit）；摘要内的文档正文作为独立附录，不参与 `serializeHistoryFitted` 的整轮省略；多跳交接的前任 `<compaction_summary>` 必须抽为摘要前段。任何把摘要当普通首轮交给 fitter 的实现都会在 40k 地板下静默丢掉整段压缩前历史（2026-10-30 缺陷）。
+
+504. **手动中止回合的未消费 steer 必须在 `turn.ended` 前权威结算契约（强制）**：适配器在用户中止导致回合收尾时，若仍有已受理但未确认消费的 steer，必须在发出 `turn.ended` 前逐条下发 `steer.cancelled`（reason:`engine`）并清账，严禁只清内部台账让 UI 等 60s 超时兜底；渲染层只清 `steering` 标记、保留队列项原位，`SteerEchoTracker` 同步取消待回显登记，`userStopLatch` 扣留自动派发，严禁超时补 `user.echo` 冒充已送达。受理即回显、不存在持久「引导中」态的引擎不制造该状态，也不适用本条。

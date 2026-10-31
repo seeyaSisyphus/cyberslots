@@ -289,6 +289,27 @@ describe('chatStore.applyEnvelope · steer.cancelled', () => {
     expect(queueItem('q2')?.steering).toBe(false);
   });
 
+  it('★ 手动停止后恢复普通排队项：不自动续发，用户可再手动发送', async () => {
+    Object.assign(window.cyberslots, { sessionCancel: vi.fn().mockResolvedValue({}) });
+    await useChatStore.getState().cancelSession(SID);
+
+    push('q2', 'engine');
+    applyEnvelope(useChatStore.setState as never, useChatStore.getState as never, {
+      sessionId: SID,
+      event: { type: 'turn.ended', turnId: 1, stopReason: 'cancelled', userStopped: true },
+      ts: Date.now(),
+    } as never);
+
+    expect(queueIds()).toEqual(['q1', 'q2', 'q3']);
+    expect(queueItem('q2')).toMatchObject({ steering: false, steerAcked: false });
+    expect(promptMock).not.toHaveBeenCalled();
+
+    useChatStore.setState({ sessions: [session({ status: 'idle' })] });
+    await expect(useChatStore.getState().steerQueued(SID, 'q2')).resolves.toBe('sent');
+    expect(promptMock).toHaveBeenCalledTimes(1);
+    expect(queueIds()).toEqual(['q1', 'q3']);
+  });
+
   it('未知 messageId 不影响任何队列项', () => {
     push('nope', 'engine');
 

@@ -1493,8 +1493,12 @@ export class CodexAdapter implements EngineAdapter {
       }
       case 'turn/completed': {
         const turn = params.turn as Json | undefined;
-        // 回合收尾：未消费的 steer 确认锚点作废（pending input 被中断清理 /
-        // 引擎吞掉），后续 item 不再匹配；回显由 SessionManager 超时兜底。
+        const status = String(turn?.status ?? 'completed');
+        if (status === 'interrupted') {
+          for (const messageId of this.pendingSteerIds) {
+            this.emit({ type: 'steer.cancelled', messageId, reason: 'engine' });
+          }
+        }
         this.pendingSteerIds.clear();
         // 引擎自发回合（goal continuation / compact / review，非 prompt 发起）
         // 不产出统计行（usage 基线是 prompt 回合口径，算了也是错的），但必须
@@ -1509,7 +1513,6 @@ export class CodexAdapter implements EngineAdapter {
           this.endBackgroundTurn(turn);
           return;
         }
-        const status = String(turn?.status ?? 'completed');
         const err = turn?.error as Json | undefined;
         if (status === 'failed' && err) {
           const failMessage = String(err.message ?? 'turn failed');

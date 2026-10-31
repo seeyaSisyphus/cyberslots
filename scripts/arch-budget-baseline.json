@@ -56,14 +56,14 @@
       "bytes": 392502
     },
     "src/main/engine/codex/CodexAdapter.ts": {
-      "branches": 647,
-      "statements": 1426,
-      "bytes": 178425
+      "branches": 649,
+      "statements": 1431,
+      "bytes": 178431
     },
     "src/main/engine/dsh/DshAdapter.ts": {
-      "branches": 639,
-      "statements": 1597,
-      "bytes": 205302
+      "branches": 640,
+      "statements": 1600,
+      "bytes": 205415
     },
     "src/main/engine/dsh/protocol.ts": {
       "branches": 480,
@@ -3485,6 +3485,38 @@
         "bytes": 262054
       },
       "reason": "2026-10-31 补登记 fc8f5770：设置项标题 pt-2.5→pt-[17px] 光学校正（契约 498）使 SettingsView.tsx bytes 262051→262054；仅 +3 字节、branches/statements 不变。该提交漏跑 arch 基线更新，pack:dir 的 typecheck:web 因此被 arch-budget-guard 阻断"
+    },
+    {
+      "date": "2026-10-31",
+      "path": "src/main/engine/codex/CodexAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 647,
+        "statements": 1426,
+        "bytes": 178425
+      },
+      "to": {
+        "branches": 649,
+        "statements": 1431,
+        "bytes": 178431
+      },
+      "reason": "2026-10-31 手动中止时恢复未确认 steer 队列项：codex 在 interrupted 收尾结算，dsh 复用取消结算并接入 turn 收尾；均有定向回归覆盖"
+    },
+    {
+      "date": "2026-10-31",
+      "path": "src/main/engine/dsh/DshAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 639,
+        "statements": 1597,
+        "bytes": 205302
+      },
+      "to": {
+        "branches": 640,
+        "statements": 1600,
+        "bytes": 205415
+      },
+      "reason": "2026-10-31 手动中止时恢复未确认 steer 队列项：codex 在 interrupted 收尾结算，dsh 复用取消结算并接入 turn 收尾；均有定向回归覆盖"
     }
   ],
   "policyHistory": []

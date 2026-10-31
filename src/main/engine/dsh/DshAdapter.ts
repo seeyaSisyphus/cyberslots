@@ -875,12 +875,7 @@ export class DshAdapter implements EngineAdapter {
   private applyInboxSpliced(evt: Extract<DshNormalizedEvent, { kind: 'inboxSpliced' }>): void {
     if (evt.target !== 'next-step') return;
     if (evt.outcome === 'canceled') {
-      for (const [requestId, pending] of [...this.pendingSteer]) {
-        this.pendingSteer.delete(requestId);
-        pending.wakeReason = 'cancelled';
-        pending.wake?.();
-        this.emit({ type: 'steer.cancelled', messageId: pending.messageId, reason: 'engine' });
-      }
+      this.cancelPendingSteers();
       return;
     }
     for (const inserted of evt.inserted) {
@@ -890,6 +885,15 @@ export class DshAdapter implements EngineAdapter {
       pending.engineItemId = inserted.id;
       pending.wakeReason = 'spliced';
       pending.wake?.();
+    }
+  }
+
+  private cancelPendingSteers(): void {
+    for (const [requestId, pending] of [...this.pendingSteer]) {
+      this.pendingSteer.delete(requestId);
+      pending.wakeReason = 'cancelled';
+      pending.wake?.();
+      this.emit({ type: 'steer.cancelled', messageId: pending.messageId, reason: 'engine' });
     }
   }
 
@@ -2755,8 +2759,8 @@ export class DshAdapter implements EngineAdapter {
     } finally {
       this.turnWatchdog.disarm();
       this.turnDone = undefined;
-      // 回合收尾 = 在途 steer 的确认/撤回窗口结束：唤醒等待者并清账（不猜结果，
-      // 让 cancelSteer 落 unknown；真实的消费/撤销已由事件路径先行收口）。
+      // 回合收尾 = 在途 steer 的确认/撤回窗口结束：唤醒等待者并清账。
+      // 取消收尾已在 finishTurn 发 steer.cancelled；其余收尾不猜消费结果。
       for (const pending of this.pendingSteer.values()) {
         pending.wakeReason = 'unknown';
         pending.wake?.();
@@ -2912,6 +2916,7 @@ export class DshAdapter implements EngineAdapter {
     this.spontaneous = false;
     this.engineTurn = undefined;
     this.retryAnnounced.clear();
+    if (stopReason === 'cancelled') this.cancelPendingSteers();
     // goal 活跃时的引擎自发回合不是链终点：即使调用方统一传了 task，也必须
     // 标成 undefined（与 claude/kimi/codex 同口径），否则外层折叠会在每个
     // goal 轮次之间提前收口。goal 完成/无 goal 才落 task/goal-idle。

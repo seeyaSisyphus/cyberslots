@@ -78,4 +78,12 @@
   - **验证**：定向 10 文件 **412 例全绿**（含三个能力锚点逐字命中），`typecheck:node` / `typecheck:web`（含守卫）/ `typecheck:mobile` 通过；回归 opencode+claude 606 例、dsh 320 例、SessionManager 19 例全绿；三路对抗审核 0 阻断 / 2 主要（手机镜像幽灵回显、撤回晚于 `turn.ended` 滞留）已修 / 8 次要已修，DSH `canceled` 帧不携被移除项身份为已知 best-effort 缺口。移动端补齐后：定向 9 文件 **236 例全绿**（新增 `rpcHandler.steerCancel.test.ts` 5 例、`SessionPage.steerCancel.test.tsx` 5 例、opencode 撤回后 409 回归、SessionManager 并发单帧）；`typecheck:node` / `typecheck:web` / `typecheck:mobile` 通过；arch-budget 按功能新增显式接受 7 个文件的预算上涨（理由已落 history）。
   - **omp-rpc 等待官方更新**：RPC `steer` 只回 `{success:true}`、不回显 client id，`queue_update` 纯文本无 id，无法把「真正消费」锚回队列项；引擎侧 `remove_queued_message` 只有文本寻址。第一版不对 omp-rpc 提供撤回，也不做文本匹配的假确认；等待 omp 增加 client id 回显（或 `steer_consumed {id}`）并让 `remove_queued_message` 支持 id。详见 §4.17。
 
+- **手动中止回合时未消费 steer 的跨引擎收尾（2026-10-31，功能设计遗漏收口，契约 504）**：
+  - **背景与痛点**：用户在「引导中」时手动停止任务，期望这条尚未被模型消费的引导退回普通排队项供调整；实际却卡在「引导中」，既不能再次发送，也无法点 X 撤回，约 60s 后消息还从队列消失并补出一条幽灵用户气泡。
+  - **根因（跨引擎设计遗漏）**：Claude / opencode 在回合中止时会由引擎协议给出 steer 取消信号；DSH / codex 则在回合收尾时直接清空待确认台账，未向渲染层发 `steer.cancelled`。此后 `cancelSteer` 因找不到登记返回 `consumed`，渲染层保持 `steering`；直到 `SteerEchoTracker` 60s 超时把未确认引导当「已送达」回显，队列项才被移除，形成假成功。
+  - **实现**：`DshAdapter` 抽出 `cancelPendingSteers()`，在 `finishTurn('cancelled')` 发 `turn.ended` 前逐条结算，并复用于既有 spliced canceled 路径；`CodexAdapter` 在 `turn/completed` 的 `interrupted` 分支对 `pendingSteerIds` 逐条发 `steer.cancelled` 后再清账，正常完成不误报。主进程收到事件即清待回显登记并转发；渲染层只清 `steering`、保留队列项原位，`userStopLatch` 阻止自动续发，用户可编辑、删除或手动重发。kimi / omp / pi 受理即回显，无持久「引导中」态；antigravity 冻结未改。
+  - **关键文件**：`src/main/engine/dsh/DshAdapter.ts`、`src/main/engine/codex/CodexAdapter.ts`、`src/main/engine/SessionManager.ts`、`src/main/engine/session/steerEchoTracker.ts`、`src/renderer/src/store/chatStore.ts`。
+  - **验证**：`npx vitest run` 定向 7 文件 **300 例全绿**（DSH 停止发撤销、codex interrupted 对照、主进程 60s 不再回显、渲染层停止后保留队列并可手动发送）；`npm run typecheck` 四配置及门禁链通过；按契约 417 未跑全量。待用户实测原场景。
+  - **行为口诀**：**「停止先撤引导，撤销先于收尾；清标记留队列，超时不许假回显」**。
+
 > [← 返回总览](../index.md)

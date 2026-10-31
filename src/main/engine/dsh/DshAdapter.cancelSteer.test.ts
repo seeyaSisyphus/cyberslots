@@ -259,6 +259,30 @@ describe('dsh steer 撤回（引导中可撤回）', () => {
     expect(cancelledOf(h.events)).toHaveLength(1);
   });
 
+  it('★ 手动停止回合：未确认 steer 必须发 steer.cancelled，不能清账后等 60s 冒充已送达', async () => {
+    const h = makeHarness('ok');
+    await h.adapter.steer('看看日志', undefined, 'msg-stop');
+    await h.adapter.cancel();
+
+    h.feed(wire('turn/end', 11, { turn: 1, reason: { kind: 'aborted' } }));
+
+    expect(cancelledOf(h.events)).toEqual([{ type: 'steer.cancelled', messageId: 'msg-stop', reason: 'engine' }]);
+    const cancelAt = h.events.findIndex((e) => e.type === 'steer.cancelled');
+    const endAt = h.events.findIndex((e) => e.type === 'turn.ended');
+    expect(cancelAt).toBeGreaterThanOrEqual(0);
+    expect(endAt).toBeGreaterThan(cancelAt);
+  });
+
+  it('对照：正常回合收尾不把未确认 steer 误报为已撤销', async () => {
+    const h = makeHarness('ok');
+    await h.adapter.steer('看看日志', undefined, 'msg-normal');
+
+    h.feed(wire('turn/end', 11, { turn: 1, reason: { kind: 'completed' } }));
+
+    expect(cancelledOf(h.events)).toHaveLength(0);
+    expect(h.events.some((e) => e.type === 'turn.ended')).toBe(true);
+  });
+
   it('next-turn 的 spliced 不参与撤回（只认已进入当前回合的 next-step）', async () => {
     const h = makeHarness('ok');
     await h.adapter.steer('看看日志', undefined, 'msg-1');

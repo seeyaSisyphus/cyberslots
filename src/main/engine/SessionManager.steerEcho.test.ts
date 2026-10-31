@@ -157,6 +157,24 @@ describe('SessionManager SteerEchoTracker 接线', () => {
     expect(record).toHaveBeenCalledWith('claude', 'steer-unconfirmed', 'steer', expect.stringContaining('60s'));
   });
 
+  it('steer.cancelled：清待回显登记，60s 后不再补 user.echo 或误报已送达', async () => {
+    const sm = makeSM();
+    injectConfirmableSession(sm, 's1');
+    const forwarded = captureForward(sm);
+    const record = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+
+    await expect(sm.steer('s1', 'hi', undefined, 'm1')).resolves.toBe(true);
+    internals(sm).onEngineEvent('s1', { type: 'steer.cancelled', messageId: 'm1', reason: 'engine' });
+
+    expect(forwarded).toEqual([
+      { sessionId: 's1', event: { type: 'steer.cancelled', messageId: 'm1', reason: 'engine' } },
+    ]);
+    await vi.advanceTimersByTimeAsync(60_100);
+    expect(forwarded).toHaveLength(1);
+    expect(record).not.toHaveBeenCalled();
+    expect((sm as unknown as { steerEcho: { hasPending(id: string): boolean } }).steerEcho.hasPending('s1')).toBe(false);
+  });
+
   it('pi 降级路径：适配器无 steerConfirmable → steer 受理后立即 user.echo（不等引擎确认）', async () => {
     const sm = makeSM();
     internals(sm).sessions.set('s-pi', {

@@ -1,5 +1,16 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-10-31 追加（手动中止回合时「引导中」跨引擎收口 —— DSH / codex 在 `turn.ended` 前结算未消费 steer · 清标记保留队列项 · 阻断 60s 超时假回显，功能设计遗漏收口，详见 [04-features/04-05-send-queue-steer.md](04-features/04-05-send-queue-steer.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附桌面日志反馈「引导中时手动中止任务，既发不出去，也无法取消引导」。日志还原：停止后 DSH 回合 62ms 以 `cancelled` 收尾，却未发 `steer.cancelled`；`cancelSteer` 因台账已清连续返回 `consumed`，队列项滞留「引导中」，约 60s 后又被超时兜底当「已送达」删除并补出幽灵用户气泡。Claude / opencode 已有引擎级取消信号，DSH / codex 漏了「停止回合 × 未消费 steer」交汇场景，属跨引擎功能设计遗漏收口。
+> - **① DSH（`src/main/engine/dsh/DshAdapter.ts`）** —— 抽出 `cancelPendingSteers()`，同时复用于 `agent/inbox/spliced` 的引擎撤销帧与 `finishTurn('cancelled')`；取消收尾在 `turn.ended` 前逐条发 `steer.cancelled(reason:'engine')`，不再清账后等超时兜底。
+> - **② codex（`src/main/engine/codex/CodexAdapter.ts`）** —— `turn/completed` 读到 `status === 'interrupted'` 时，对 `pendingSteerIds` 逐条发 `steer.cancelled` 后再清账；正常 `completed` 不误报撤销。
+> - **③ 共享状态机与双端交互** —— `SessionManager` 收到 `steer.cancelled` 即清 `SteerEchoTracker` 待回显登记并转发；渲染层只清 `steering` 标记、保留队列项原位，`userStopLatch` 扣留自动派发，用户可编辑、删除或再次手动发送。
+> - **④ 跨引擎审计** —— claude / opencode 既有引擎级取消回执保持；kimi / omp / pi 受理即回显，不存在持久「引导中」队列态；antigravity 冻结未改。
+> - **关键文件**：`src/main/engine/dsh/DshAdapter.ts`、`src/main/engine/codex/CodexAdapter.ts`、`src/main/engine/session/steerEchoTracker.ts`、`src/renderer/src/store/chatStore.ts`、对应测试。
+> - **⑤ 验证** —— 定向 7 个测试文件 **300 例全绿**（新增用例先在旧实现上失败）；`npm run typecheck`（node / web / mobile / tests 四配置及门禁链）通过；`scope:check` 通过。按契约 417 **未跑全量**。**待用户实测**：引导中手动停止后，该消息立即恢复普通排队态、不自动续发，60s 后不再出现幽灵用户气泡，且可正常再次发送。
+> - **行为口诀**：**「停止先撤引导，撤销先于收尾；清标记留队列，超时不许假回显」**。
+>
+> 最后更新：2026-10-31（**手动中止回合时「引导中」跨引擎收口** —— DSH / codex 在 `turn.ended` 前发 `steer.cancelled` · 清标记保留队列项 · 阻断 60s 超时假回显 · 契约 504 · 定向 300 例全绿，待用户实测）
+>
 > 🆕 **2026-10-31 追加（Linux 顶栏铃铛在右时性能徽标文字与对话执行耗时文字绝对同线对齐 —— 按钮自带 `px-2` 内距抵消 · 外层容器改设 `mr-3` · 契约 144 几何实现收口，详见 [04-features/04-215-wco-transparent-overlay-and-titlebar-safe-inset.md](04-features/04-215-wco-transparent-overlay-and-titlebar-safe-inset.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附带真实截图提请「这种铃铛通知在右的情况，电脑性能 49% 和对话里的 1m13s 文字右侧对齐吧」。经原图离屏像素级测量确认：Linux 顶栏右侧 48px 槽位（铃铛居中，列心 24px）与下方快捷 Rail 48px 槽位（折叠按钮列心 24px）严格同轴（绝对中心 x=1481.5px）；下方对话 Header（ChatView）声明 `px-5`（20px 内距），执行耗时文字「● 执行中 · 1m13s」末尾墨迹直接紧贴 20px 内边距线（绝对 x=1437px）；而顶栏原实现外层虽设 `mr-5`（20px），但忽略了 `DeviceOverloadBadge` 按钮本身自带 `px-2`（8px 右内边距），导致性能徽标文字墨迹落在 28px 处（绝对 x=1429px），比下方文字偏左 8px。属「契约 144 虽声明文字右缘同线、但代码实现漏算子组件内部内边距」的几何兑现收口。
 > - **① 容器外边距修正（`src/renderer/src/App.tsx`）** —— Linux 无 WCO 平台分支下，性能徽标外层容器由 `mr-5` 改设为 `mr-3`（12px）；满足 $12\text{px (外层 mr)} + 8\text{px (按钮自身 pr)} = 20\text{px}$ 恒等式，与下方 Header `px-5`（20px）严格吻合，文字墨迹右边缘在垂直方向上绝对同线。
 > - **② 跨文件 Parity 守卫升级（`src/renderer/src/styles/wcoSafeArea.test.ts`）** —— 同步将断言更新为 `isLinux ? 'mr-3' : ''`，并引入 `DeviceOverloadBadge.tsx` 自身的 `px-2` 契约断言，确保 Rail 列宽 48px、内容行内距 20px、徽标外层 12px 与按钮内距 8px 链条整体受单测守卫保护。

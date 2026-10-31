@@ -1571,3 +1571,34 @@ describe('CodexAdapter Guardian 审查线程过滤（source.subAgent.other === "
     void adapter.dispose();
   });
 });
+
+describe('CodexAdapter steer 回合中止收尾', () => {
+  it('★ interrupted：未确认 steer 发 steer.cancelled，并在 turn.ended 前收口', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.turnDone = () => undefined;
+    (as as unknown as { pendingSteerIds: Set<string> }).pendingSteerIds.add('q-stop');
+
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'pt', status: 'interrupted' } });
+
+    expect(events.filter((e) => e.type === 'steer.cancelled')).toEqual([
+      { type: 'steer.cancelled', messageId: 'q-stop', reason: 'engine' },
+    ]);
+    const cancelAt = events.findIndex((e) => e.type === 'steer.cancelled');
+    const endAt = events.findIndex((e) => e.type === 'turn.ended');
+    expect(cancelAt).toBeGreaterThanOrEqual(0);
+    expect(endAt).toBeGreaterThan(cancelAt);
+    void adapter.dispose();
+  });
+
+  it('对照：正常 completed 不把跨回合待确认 steer 误报为已撤销', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.turnDone = () => undefined;
+    (as as unknown as { pendingSteerIds: Set<string> }).pendingSteerIds.add('q-normal');
+
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'pt', status: 'completed' } });
+
+    expect(events.some((e) => e.type === 'steer.cancelled')).toBe(false);
+    expect(events.some((e) => e.type === 'turn.ended')).toBe(true);
+    void adapter.dispose();
+  });
+});
