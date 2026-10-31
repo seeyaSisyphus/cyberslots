@@ -19,6 +19,7 @@ import { DEFAULT_DEVICE_MONITOR_CONFIG, sanitizeDeviceThresholds } from '@shared
 import { defaultVisionSettings } from '@shared/vision';
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
+import { sanitizePersistedRaceRoles } from '@shared/raceSettings';
 import { builtinAgentSwitchKey, engineBuiltinAgent, mergeSubagentRolesPatch } from '@shared/subagentPresets';
 import { isValidSubagentModel } from '@shared/subagentCapabilities';
 import { sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin } from '@shared/remote';
@@ -1017,38 +1018,17 @@ function migrate(stored: Record<string, unknown>): AppSettings {
   // SessionManager.buildAdapter 抛「未知引擎」（且角色会话已按 omp 迁移时，
   // 只读角色会因旧引擎名误判 planMode 而漏挂 READONLY_GUARD）。
   // 非法/未知引擎回落该角色默认并留痕（与其它设置消毒同口径）。
-  const raceRolesRaw: unknown = s.race?.roles;
-  const raceRoles: Record<string, RaceRoleDefaultSetting> = {};
-  if (raceRolesRaw && typeof raceRolesRaw === 'object' && !Array.isArray(raceRolesRaw)) {
-    for (const [role, raw] of Object.entries(raceRolesRaw as Record<string, unknown>)) {
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-        log.warn('settings', 'race role config invalid, using default', { role, phase: 'migrate' });
-        continue;
-      }
-      const entry = raw as Record<string, unknown>;
-      const fallback = DEFAULTS.race.roles[role]?.engine ?? DEFAULTS.race.roles.racerA?.engine ?? 'codex';
-      let engine: EngineId;
-      if (entry.engine === LEGACY_ENGINE_ID_OMP_RPC) {
-        engine = 'omp';
-        log.info('settings', 'race role engine migrated: omp-rpc -> omp', { role, phase: 'migrate' });
-      } else if (typeof entry.engine === 'string' && (ENGINE_IDS as string[]).includes(entry.engine)) {
-        engine = entry.engine as EngineId;
-      } else {
-        engine = fallback;
-        log.warn('settings', 'race role engine unknown, falling back to default', {
-          role,
-          engine: typeof entry.engine === 'string' ? entry.engine : typeof entry.engine,
-          fallback,
-          phase: 'migrate',
-        });
-      }
-      raceRoles[role] = {
-        engine,
-        modelId: typeof entry.modelId === 'string' ? entry.modelId : '',
-        ...(typeof entry.effort === 'string' ? { effort: entry.effort } : {}),
-      };
-    }
-  }
+  const raceRoles = sanitizePersistedRaceRoles(
+    s.race?.roles,
+    DEFAULTS.race.roles,
+    DEFAULTS.race.roles.racerA?.engine ?? 'codex',
+    {
+      onInvalidRole: (role) => log.warn('settings', 'race role config invalid, using default', { role, phase: 'migrate' }),
+      onLegacyMigrated: (role) => log.info('settings', 'race role engine migrated: omp-rpc -> omp', { role, phase: 'migrate' }),
+      onUnknownEngine: (role, engine, fallback) =>
+        log.warn('settings', 'race role engine unknown, falling back to default', { role, engine, fallback, phase: 'migrate' }),
+    },
+  );
 
   // ── 文档附件模型级覆盖的引擎 id 正名（幂等；必须早于 sanitizeDocumentAttachments）──
   // sanitizeDocumentAttachments 按 ENGINE_IDS 过滤条目 —— 旧 `omp-rpc` 条目会在加载时

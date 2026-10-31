@@ -1,17 +1,13 @@
 import type { ReactNode } from 'react';
 
-import { claudeModelLabel } from '@shared/claudeModelLabels';
-import { modelOptionsFromWire, type WireModelOption } from '@shared/modelCatalog';
-import { isFrozenEngine } from '@shared/engineCapabilities';
 import { RACE_ROLES } from '@shared/race';
 import { RACE_ADOPT_STRATEGIES } from '@shared/raceSettings';
-import { engineDisplayLabel, type EngineId as SharedEngineId } from '@shared/types';
 import { BrandSpinner } from './BrandSpinner';
-import { EngineIcon } from './EngineIcon';
+import { RaceRoleConfigList } from './race/RaceRoleConfigList';
 import { MobileSelect, type SelectOption } from './SelectSheet';
 import { Segmented } from './Segmented';
 import { haptics } from '../services/haptics';
-import { useLocale, useT, type MobileMsgKey } from '../i18n';
+import { useT, type MobileMsgKey } from '../i18n';
 import type {
   EngineInfo,
   PublicSettingsPatch,
@@ -21,17 +17,6 @@ import type {
   RemoteRaceRole,
   RemoteRaceRoleDefault,
 } from '../rpc/protocol';
-
-const ROLE_LABEL_KEYS: Record<RemoteRaceRole, MobileMsgKey> = {
-  racerA: 'raceRoleRacerA',
-  racerB: 'raceRoleRacerB',
-  racerC: 'raceRoleRacerC',
-  judge: 'raceRoleJudge',
-  builder: 'raceRoleBuilder',
-  auditor: 'raceRoleAuditor',
-  preJudge: 'raceRolePreJudge',
-};
-
 const STRATEGY_LABEL_KEYS: Record<RemoteRaceAdoptStrategy, MobileMsgKey> = {
   adoptA: 'raceAdoptAdoptA',
   adoptB: 'raceAdoptAdoptB',
@@ -110,7 +95,6 @@ export function RaceSettingsPanel({
   commit,
 }: RaceSettingsPanelProps): JSX.Element {
   const t = useT();
-  const [locale] = useLocale();
 
   if (!race) {
     return (
@@ -148,62 +132,6 @@ export function RaceSettingsPanel({
   }
 
   const currentMode = race.defaultPreJudgeMode ?? 'off';
-  const patchRole = (role: RemoteRaceRole, patch: Partial<RemoteRaceRoleDefault>): void => {
-    commit({ race: { roles: { [role]: patch } } });
-  };
-  const roleOptions = (cfg: RemoteRaceRoleDefault): {
-    engines: SelectOption[];
-    models: SelectOption[];
-    efforts: SelectOption[];
-    frozen: boolean;
-  } => {
-    const frozen = isFrozenEngine(cfg.engine as SharedEngineId);
-    const engineOptions: SelectOption[] = engines
-      .filter((entry) => !isFrozenEngine(entry.id as SharedEngineId))
-      .map((entry) => ({
-        value: entry.id,
-        label: entry.available ? entry.label : `${entry.label}${t('raceNotInstalled')}`,
-        disabled: !entry.available,
-      }));
-    if (!engineOptions.some((option) => option.value === cfg.engine)) {
-      engineOptions.unshift({ value: cfg.engine, label: engineDisplayLabel(cfg.engine), disabled: true });
-    }
-
-    const catalogEntry = catalog[cfg.engine];
-    const modelEntries = catalogEntry?.models ?? [];
-    const isClaudeCatalog = !!catalogEntry && catalogEntry === catalog.claude;
-    const claudeLabels = isClaudeCatalog ? catalogEntry.modelLabels : undefined;
-    /** 选项派生收口到 `@shared/modelCatalog`：wire 的预拼长名剥成短名、按 wire
-     *  `provider`/`providerLabel` 出组头、当前值即使被隐藏/目录已删也保留。
-     *  与对话内「模型 & 思考深度」抽屉、赛马发令/调整、定时任务同一份实现
-     *  （此前这里平铺长名、无组头、当前值在末位 —— 与对话内列表分叉）。 */
-    const wireModels: WireModelOption[] = modelEntries.map((model) => ({
-      value: model.value,
-      label: isClaudeCatalog ? claudeModelLabel(model.value, claudeLabels?.[model.value], locale) : model.label,
-      provider: model.provider,
-      providerLabel: model.providerLabel,
-    }));
-    const models: SelectOption[] = [
-      // 哨兵「跟随引擎默认」恒在首位（`withCurrent` 的哨兵规则：当前值插在其后）。
-      { value: '', label: t('raceFollowEngineDefault') },
-      ...modelOptionsFromWire(wireModels, {
-        current: cfg.modelId,
-        sentinelValue: '',
-        labelFor: (value) =>
-          isClaudeCatalog ? claudeModelLabel(value, claudeLabels?.[value], locale) : value,
-      }),
-    ];
-
-    const selectedModel = cfg.modelId ? modelEntries.find((model) => model.value === cfg.modelId) : undefined;
-    const effortValues = cfg.modelId ? (selectedModel?.efforts ?? []) : (catalogEntry?.defaultEfforts ?? []);
-    const efforts: SelectOption[] = effortValues.map((effort) => ({ value: effort, label: effort }));
-    if (cfg.effort && !efforts.some((option) => option.value === cfg.effort)) {
-      efforts.push({ value: cfg.effort, label: cfg.effort });
-    }
-    efforts.unshift({ value: '', label: t('raceEffortDefaultMax') });
-    return { engines: engineOptions, models, efforts, frozen };
-  };
-
   const roles: RemoteRaceRole[] = [
     ...RACE_ROLES,
     ...(currentMode === 'suggest' || currentMode === 'auto' ? (['preJudge'] as const) : []),
@@ -268,55 +196,19 @@ export function RaceSettingsPanel({
       </Section>
 
       <Section title={t('raceRoleDefaults')}>
-        <Group>
-          {roles.map((role) => {
-            const cfg: RemoteRaceRoleDefault = race.roles[role] ?? { engine: 'codex', modelId: '', effort: '' };
-            const options = roleOptions(cfg);
-            return (
-              <div key={role} data-race-role={role} className="px-4 py-3">
-                <div className="flex items-center gap-2 text-[13px] font-medium text-ink">
-                  <EngineIcon engine={cfg.engine} size={15} className="shrink-0" />
-                  <span>{t(ROLE_LABEL_KEYS[role])}</span>
-                </div>
-                <div className="mt-2.5 grid grid-cols-[minmax(0,0.9fr)_minmax(0,1.25fr)_minmax(0,1fr)] gap-2">
-                  <MobileSelect
-                    title={`${t(ROLE_LABEL_KEYS[role])} · ${t('engine')}`}
-                    value={cfg.engine}
-                    options={options.engines}
-                    disabled={options.frozen}
-                    onChange={(engine) => patchRole(role, { engine: engine as SharedEngineId, modelId: '', effort: '' })}
-                    placeholder={engineDisplayLabel(cfg.engine)}
-                    searchPlaceholder={t('engineSearchPlaceholder')}
-                    textOverflow="fade"
-                    className="w-full"
-                  />
-                  <MobileSelect
-                    title={`${t(ROLE_LABEL_KEYS[role])} · ${t('model')}`}
-                    value={cfg.modelId}
-                    options={options.models}
-                    disabled={options.frozen}
-                    onChange={(modelId) => patchRole(role, { modelId, effort: '' })}
-                    placeholder={t('raceFollowEngineDefault')}
-                    searchPlaceholder={t('modelSearchPlaceholder')}
-                    textOverflow="fade"
-                    className="w-full"
-                    listStyle="model"
-                  />
-                  <MobileSelect
-                    title={`${t(ROLE_LABEL_KEYS[role])} · ${t('thinking')}`}
-                    value={cfg.effort ?? ''}
-                    options={options.efforts}
-                    disabled={options.frozen || options.efforts.length <= 1}
-                    onChange={(effort) => patchRole(role, { effort })}
-                    placeholder={t('raceEffortDefaultMax')}
-                    textOverflow="fade"
-                    className="w-full"
-                  />
-                </div>
-              </div>
-            );
-          })}
-        </Group>
+        <RaceRoleConfigList
+          roles={roles}
+          values={race.roles}
+          engines={engines}
+          catalog={catalog}
+          allowEmptyDefault
+          showAgentPreset
+          variant="grouped"
+          rowDataAttr="data-race-role"
+          onChangeRole={(role, patch) =>
+            commit({ race: { roles: { [role]: patch as Partial<RemoteRaceRoleDefault> } } })
+          }
+        />
         <p className="mt-2 px-1 text-[11.5px] leading-5 text-ink-faint">{t('racePaneHint')}</p>
       </Section>
     </>

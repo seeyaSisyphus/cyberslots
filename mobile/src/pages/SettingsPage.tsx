@@ -16,6 +16,7 @@ import { isValidSubagentModel, subagentCapability } from '@shared/subagentCapabi
 // 移动端 EngineId 是 string 别名（跨进程协议值不做收窄），@shared 的判定按引擎
 // union 收窄 → 调用处显式断言；未知引擎由各函数自身兜底。
 import { engineDisplayLabel, type EngineId as SharedEngineId } from '@shared/types';
+import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 // 模型选择器条目的单一真源（短名 / provider 分组 / 隐藏过滤 / 当前值兜底）：与对话内
 // 模型列表、赛马、定时任务同一份实现（契约 202/455），本页不再自写 `modelOptionOf`。
 import { hiddenModelSlugs, modelOptionsFromWire, type ModelOption, type WireModelOption } from '@shared/modelCatalog';
@@ -202,7 +203,11 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
       if (!entry) continue;
       const key = role as keyof typeof race.roles;
       const current = race.roles[key] ?? { engine: 'codex' as const, modelId: '', effort: '' };
-      race.roles[key] = { ...current, ...entry };
+      const merged = { ...current, ...entry };
+      const preset = sanitizeRaceRoleAgentPreset(role, merged.engine, merged.agentPreset);
+      if (preset) merged.agentPreset = preset;
+      else delete merged.agentPreset;
+      race.roles[key] = merged;
     }
   }
   return {

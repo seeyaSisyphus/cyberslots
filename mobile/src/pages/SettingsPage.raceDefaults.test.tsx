@@ -337,4 +337,42 @@ describe('SettingsPage 赛马默认设置', () => {
       race: { roles: { racerB: { engine: 'codex', modelId: '', effort: '' } } },
     });
   });
+
+  it('复用 EnginePicker 三列图标网格（无搜索框），且支持设置 Builder 默认 DSH 模式与只读角色附翼同构', async () => {
+    await openRace();
+
+    // 1. Builder 为 DSH 时就地展示标准模式 / 极简模式切换，点击写入增量 patch
+    const builderRow = roleRow('builder');
+    expect(builderRow.textContent).toContain('模式');
+    const minimalBtn = buttonsIn(builderRow, '极简模式')[0];
+    expect(minimalBtn).toBeTruthy();
+    await click(minimalBtn);
+    expect(updateSettings).toHaveBeenLastCalledWith({
+      race: { roles: { builder: { agentPreset: 'minimal' } } },
+    });
+    expect(useRemoteStore.getState().settings?.race?.roles.builder?.agentPreset).toBe('minimal');
+
+    // 2. 点击选手 A 引擎打开 EnginePickerSheet：三列品牌网格带 SVG 图标、无搜索框
+    await click(roleTriggers('racerA')[0]);
+    const heading = Array.from(document.body.querySelectorAll('h3')).find(
+      (item) => (item.textContent ?? '').trim() === '选手 A · 引擎',
+    );
+    const engineSheetCard = heading?.parentElement?.parentElement;
+    expect(engineSheetCard).toBeTruthy();
+    expect(engineSheetCard?.querySelector('input')).toBeNull();
+    expect(engineSheetCard?.querySelector('.grid')).toBeTruthy();
+
+    // 3. 选手 A 切到 DSH：渲染只读标准模式锁形附翼
+    await click(sheetButtons('选手 A · 引擎', 'DSH')[0]);
+    expect(roleRow('racerA').textContent).toContain('标准模式');
+    expect(buttonsIn(roleRow('racerA'), '极简模式')).toHaveLength(0);
+
+    // 4. Builder 切离 DSH 到 Codex：显式清空 agentPreset，乐观状态同步剥离残留字段
+    await click(roleTriggers('builder')[0]);
+    await click(sheetButtons('执行者 · 引擎', 'Codex')[0]);
+    expect(updateSettings).toHaveBeenLastCalledWith({
+      race: { roles: { builder: { engine: 'codex', modelId: '', effort: '', agentPreset: '' } } },
+    });
+    expect(useRemoteStore.getState().settings?.race?.roles.builder?.agentPreset).toBeUndefined();
+  });
 });

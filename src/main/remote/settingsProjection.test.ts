@@ -1186,7 +1186,9 @@ describe('toRemoteRaceDefaults — 赛马设置公开投影', () => {
       roleLibrary: true,
       resumeTimeline: true,
       roles: {
-        racerA: { engine: 'codex', modelId: 'gpt-a', effort: 'high', internal: 'hidden' },
+        racerA: { engine: 'codex', modelId: 'gpt-a', effort: 'high', agentPreset: 'minimal', internal: 'hidden' },
+        builder: { engine: 'dsh', modelId: 'ds-v3', effort: 'max', agentPreset: 'minimal' },
+        auditor: { engine: 'codex', modelId: 'gpt-b', agentPreset: 'minimal' },
         preJudge: { engine: 'claude', modelId: 'sonnet', effort: 'max' },
         mystery: { engine: 'kimi', modelId: 'hidden' },
       },
@@ -1197,6 +1199,8 @@ describe('toRemoteRaceDefaults — 赛马设置公开投影', () => {
       defaultDesignateStrategy: 'preferB',
       roles: {
         racerA: { engine: 'codex', modelId: 'gpt-a', effort: 'high' },
+        builder: { engine: 'dsh', modelId: 'ds-v3', effort: 'max', agentPreset: 'minimal' },
+        auditor: { engine: 'codex', modelId: 'gpt-b', effort: undefined },
         preJudge: { engine: 'claude', modelId: 'sonnet', effort: 'max' },
       },
     };
@@ -1218,6 +1222,10 @@ describe('toRemoteRaceDefaults — 赛马设置公开投影', () => {
   });
 });
 
+/**
+ * P7：清空后的下游一致性。`todos: []` 是引擎的权威清空快照 —— 总控台摘要
+ * **以最后一条 plan 为准**，空表必须收起进度环，而不是回落到更早的非空 plan。
+ */
 describe('digestPlan — 以最后一条 plan 为准（空表清空）', () => {
   const plan = (
     turnId: number,

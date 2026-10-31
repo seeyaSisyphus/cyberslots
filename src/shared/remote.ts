@@ -1337,6 +1337,8 @@ export interface RemoteRaceRoleDefault {
   engine: EngineId;
   modelId: string;
   effort?: string;
+  /** 执行者（builder）默认 agent preset（'standard' | 'minimal'；仅支持 preset 的引擎下发）。 */
+  agentPreset?: string;
 }
 
 export interface RemoteRaceDefaults {

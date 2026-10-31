@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { RaceSettings } from './types';
-import { mergeRaceSettingsPatch } from './raceSettings';
+import { mergeRaceSettingsPatch, sanitizePersistedRaceRoles } from './raceSettings';
 
 function settings(): RaceSettings {
   return {
@@ -94,6 +94,53 @@ describe('mergeRaceSettingsPatch', () => {
     ];
     for (const patch of invalid) expect(mergeRaceSettingsPatch(current, patch)).toBeNull();
   });
+  it('builder 支持预设 DSH 模式（standard/minimal），切离 DSH 或清空时自动剥离，非 builder 不落库', () => {
+    const current = settings();
+    const withMinimal = mergeRaceSettingsPatch(current, {
+      roles: { builder: { agentPreset: 'minimal' } },
+    });
+    expect(withMinimal?.roles.builder).toEqual({
+      engine: 'dsh',
+      modelId: 'deepseek',
+      effort: 'max',
+      agentPreset: 'minimal',
+    });
+
+    // 仅改模型时保留既有 agentPreset
+    const keepPreset = mergeRaceSettingsPatch(withMinimal!, {
+      roles: { builder: { modelId: 'deepseek-r1' } },
+    });
+    expect(keepPreset?.roles.builder?.agentPreset).toBe('minimal');
+
+    // 切离 DSH 引擎时自动清除残留 agentPreset
+    const switchedEngine = mergeRaceSettingsPatch(withMinimal!, {
+      roles: { builder: { engine: 'codex', modelId: '', effort: '' } },
+    });
+    expect(switchedEngine?.roles.builder).toEqual({
+      engine: 'codex',
+      modelId: '',
+      effort: '',
+    });
+
+    // 显式空串或 null 清除 agentPreset
+    expect(
+      mergeRaceSettingsPatch(withMinimal!, { roles: { builder: { agentPreset: '' } } })?.roles.builder?.agentPreset,
+    ).toBeUndefined();
+    expect(
+      mergeRaceSettingsPatch(withMinimal!, { roles: { builder: { agentPreset: null } } })?.roles.builder?.agentPreset,
+    ).toBeUndefined();
+
+    // 非 builder 角色传入合法枚举不报错但绝不持久化（只读角色恒由 resolveRoleMode 锁定 standard）
+    const nonBuilder = mergeRaceSettingsPatch(current, {
+      roles: { racerA: { engine: 'dsh', agentPreset: 'minimal' } },
+    });
+    expect(nonBuilder?.roles.racerA?.agentPreset).toBeUndefined();
+
+    // 非法 preset 值或非字符串整包拒绝
+    expect(mergeRaceSettingsPatch(current, { roles: { builder: { agentPreset: 'cordis' } } })).toBeNull();
+    expect(mergeRaceSettingsPatch(current, { roles: { builder: { agentPreset: 123 as unknown as string } } })).toBeNull();
+  });
+
 
   it('远程新设置通道不接受冻结引擎角色编辑', () => {
     const current = settings();
@@ -101,5 +148,33 @@ describe('mergeRaceSettingsPatch', () => {
     current.roles.racerA = { engine: 'antigravity', modelId: 'legacy', effort: 'low' };
     expect(mergeRaceSettingsPatch(current, { roles: { racerA: { modelId: 'new' } } })).toBeNull();
     expect(mergeRaceSettingsPatch(current, { enableRacerC: true })?.enableRacerC).toBe(true);
+  });
+
+  it('sanitizePersistedRaceRoles：迁移 omp-rpc、回退未知引擎、仅保留 builder 合法 agentPreset', () => {
+    const migrated: string[] = [];
+    const unknown: string[] = [];
+    const invalid: string[] = [];
+    const roles = sanitizePersistedRaceRoles(
+      {
+        racerA: { engine: 'omp-rpc', modelId: 'm1', agentPreset: 'minimal' },
+        builder: { engine: 'dsh', modelId: 'ds', effort: 'max', agentPreset: 'minimal' },
+        judge: { engine: 'no-such-engine', modelId: 'j1' },
+        broken: 'not-an-object',
+      },
+      settings().roles,
+      'codex',
+      {
+        onInvalidRole: (r) => invalid.push(r),
+        onLegacyMigrated: (r) => migrated.push(r),
+        onUnknownEngine: (r) => unknown.push(r),
+      },
+    );
+    expect(roles.racerA).toEqual({ engine: 'omp', modelId: 'm1' });
+    expect(roles.builder).toEqual({ engine: 'dsh', modelId: 'ds', effort: 'max', agentPreset: 'minimal' });
+    expect(roles.judge).toEqual({ engine: 'claude', modelId: 'j1' });
+    expect(roles.broken).toBeUndefined();
+    expect(migrated).toEqual(['racerA']);
+    expect(unknown).toEqual(['judge']);
+    expect(invalid).toEqual(['broken']);
   });
 });

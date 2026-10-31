@@ -3550,42 +3550,25 @@ export interface NotificationCenterItem {
   requestId?: string;
 }
 
-/** 赛马单角色默认（设置页配置，发起面板预填）：modelId/effort 空串 =
- *  跟随引擎默认模型 / 最大思考档。 */
+/** 赛马单角色默认（设置页配置，发起面板预填）：空串代表跟随默认模型/最大思考档。 */
 export interface RaceRoleDefaultSetting {
   engine: EngineId;
   modelId: string;
   effort?: string;
+  agentPreset?: string;
 }
 
-/** 赛马默认配置：roles 键为角色 id（racerA/racerB/racerC/judge/builder/auditor）。 */
 export interface RaceSettings {
-  /** 默认启用第三选手（发起面板可临时开关；A/B 必选）。 */
   enableRacerC: boolean;
-  /** 发令面板 AI 初审模式的默认选项（off = 纯人工）。 */
   defaultPreJudgeMode: RacePreJudgeMode;
-  /** designate 模式下的默认采纳策略（发令面板预填）。 */
   defaultDesignateStrategy?: RaceAdoptStrategy;
   roles: Record<string, RaceRoleDefaultSetting>;
-  /** [P1-1.3] Worktree 隔离赛跑（默认关）：开启且任务目录是 git 仓库时，选手/执行者
-   *  各在独立 git worktree 写盘，评审/审计后可对胜者分支做合并预览与合入主线；
-   *  非 git / git 不可用 / 关闭 → 双形态降级为现状（共用 cwd）。 */
   worktreeIsolation: boolean;
-  /** [P1-1.4] Diff 评审闭环（默认关）：DiffView 增行级留言 gutter，审计/修复阶段可
-   *  把留言汇总为一条结构化 prompt 回灌 Builder 阶段触发修复重跑。 */
   diffReview: boolean;
-  /** [P3-3.1] Race Report 赛马总结报告（默认关）：对完赛赛马一键生成可归档 Markdown。 */
   raceReport: boolean;
-  /** [P3-3.2] Race Snapshot + Replay（默认关）：阶段边界拍 shadowGit 快照 = 回滚点，
-   *  支持拖动回放与任一点开窗续接；磁盘 7 天滚动清理。 */
   snapshotReplay: boolean;
-  /** [P3-3.3] Unified Diff Arena 并列棋盘（默认关）：多选手对同一文件产出 unified diff
-   *  并排对照（worktree 模式下取各选手分支改动；否则从产物提取文件级 diff 提示）。 */
   diffArena: boolean;
-  /** [P3-3.4] 角色库 / 策略模板（默认关）：RoleTuneDialog 演进为可保存、可复用的角色
-   *  策略模板（独立配置引擎/模型），一次配置多次发令。 */
   roleLibrary: boolean;
-  /** [P3-3.5] 失败续跑可视化时间线（默认关）：把 interrupted 中断恢复做成时间线。 */
   resumeTimeline: boolean;
 }
 

@@ -1,18 +1,79 @@
-import { isFrozenEngine } from './engineCapabilities';
+import { engineSupportsAgentPreset, isFrozenEngine } from './engineCapabilities';
 import { RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode, type RaceRole } from './race';
-import { normalizeEngineId, type RaceRoleDefaultSetting, type RaceSettings } from './types';
+import { LEGACY_ENGINE_ID_OMP_RPC, normalizeEngineId, type RaceRoleDefaultSetting, type RaceSettings } from './types';
 
 export const RACE_DEFAULT_ROLES: readonly RaceRole[] = [...RACE_ROLES, 'preJudge'];
 export const RACE_PRE_JUDGE_MODES: readonly RacePreJudgeMode[] = ['off', 'suggest', 'auto', 'designate'];
 export const RACE_ADOPT_STRATEGIES: readonly RaceAdoptStrategy[] = ['adoptA', 'adoptB', 'adoptC', 'preferA', 'preferB', 'preferC'];
+export const RACE_BUILDER_AGENT_PRESETS = ['standard', 'minimal'] as const;
+export type RaceBuilderAgentPreset = (typeof RACE_BUILDER_AGENT_PRESETS)[number];
+
+/** 归一赛马角色默认 agentPreset：仅 builder 且引擎支持 preset 时保留合法枚举，其余一律清零。 */
+export function sanitizeRaceRoleAgentPreset(
+  role: string,
+  engine: string | undefined,
+  raw: unknown,
+): RaceBuilderAgentPreset | undefined {
+  if (role !== 'builder' || !engineSupportsAgentPreset(engine)) return undefined;
+  if (raw === 'minimal') return 'minimal';
+  if (raw === 'standard') return 'standard';
+  return undefined;
+}
+
+export interface SanitizePersistedRaceRolesHooks {
+  onInvalidRole?: (role: string) => void;
+  onLegacyMigrated?: (role: string) => void;
+  onUnknownEngine?: (role: string, rawEngine: string, fallback: RaceRoleDefaultSetting['engine']) => void;
+}
+
+/** 落盘/迁移期赛马角色表消毒（legacy 引擎 id 归一、未知引擎回退、builder preset 白名单）。 */
+export function sanitizePersistedRaceRoles(
+  rawRoles: unknown,
+  defaultRoles: Readonly<Record<string, RaceRoleDefaultSetting>>,
+  defaultFallbackEngine: RaceRoleDefaultSetting['engine'],
+  hooks?: SanitizePersistedRaceRolesHooks,
+): Record<string, RaceRoleDefaultSetting> {
+  const out: Record<string, RaceRoleDefaultSetting> = {};
+  if (!isRecord(rawRoles)) return out;
+  for (const [role, raw] of Object.entries(rawRoles)) {
+    if (!isRecord(raw)) {
+      hooks?.onInvalidRole?.(role);
+      continue;
+    }
+    const fallback = defaultRoles[role]?.engine ?? defaultFallbackEngine;
+    const normalized = normalizeEngineId(raw.engine);
+    let engine: RaceRoleDefaultSetting['engine'];
+    if (normalized) {
+      engine = normalized;
+      if (raw.engine === LEGACY_ENGINE_ID_OMP_RPC) hooks?.onLegacyMigrated?.(role);
+    } else {
+      engine = fallback;
+      hooks?.onUnknownEngine?.(role, typeof raw.engine === 'string' ? raw.engine : typeof raw.engine, fallback);
+    }
+    const agentPreset = sanitizeRaceRoleAgentPreset(role, engine, raw.agentPreset);
+    out[role] = {
+      engine,
+      modelId: typeof raw.modelId === 'string' ? raw.modelId : '',
+      ...(typeof raw.effort === 'string' ? { effort: raw.effort } : {}),
+      ...(agentPreset ? { agentPreset } : {}),
+    };
+  }
+  return out;
+}
+
+export interface RaceRoleDefaultPatch {
+  engine?: RaceRoleDefaultSetting['engine'];
+  modelId?: string;
+  effort?: string;
+  agentPreset?: string | null;
+}
 
 export interface RaceSettingsPatch {
   enableRacerC?: boolean;
   defaultPreJudgeMode?: RacePreJudgeMode;
   defaultDesignateStrategy?: RaceAdoptStrategy | null;
-  roles?: Partial<Record<RaceRole, Partial<RaceRoleDefaultSetting>>>;
+  roles?: Partial<Record<RaceRole, RaceRoleDefaultPatch>>;
 }
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
@@ -63,6 +124,20 @@ export function mergeRaceSettingsPatch(current: RaceSettings, raw: unknown): Rac
     const roleNext: RaceRoleDefaultSetting = { ...previous, engine };
     if (!mergeRoleString(roleNext, 'modelId', value.modelId, 200)) return null;
     if (!mergeRoleString(roleNext, 'effort', value.effort, 64)) return null;
+    if (value.agentPreset !== undefined) {
+      if (value.agentPreset === null || value.agentPreset === '') {
+        delete roleNext.agentPreset;
+      } else if (typeof value.agentPreset !== 'string') {
+        return null;
+      } else {
+        const trimmed = value.agentPreset.trim();
+        if (!(RACE_BUILDER_AGENT_PRESETS as readonly string[]).includes(trimmed)) return null;
+        roleNext.agentPreset = trimmed;
+      }
+    }
+    const normalizedPreset = sanitizeRaceRoleAgentPreset(role, engine, roleNext.agentPreset);
+    if (normalizedPreset) roleNext.agentPreset = normalizedPreset;
+    else delete roleNext.agentPreset;
     next.roles[role] = roleNext;
   }
   return next;

@@ -178,8 +178,8 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
       await promise;
     });
 
-    // 确认没有弹出 SelectSheet 二级抽屉
-    const extraSheets = Array.from(document.body.querySelectorAll('[role="dialog"], .bg-bg')).filter(
+    // 确认没有弹出活动中的 SelectSheet 二级抽屉（排除前一步关闭后 240ms 离场淡出中的残影）
+    const extraSheets = Array.from(document.body.querySelectorAll('[role="dialog"], .bg-bg:not(.sheet-card-fade-out)')).filter(
       (el) => !host.contains(el),
     );
     expect(extraSheets.length).toBe(0);
@@ -253,7 +253,7 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
     });
 
     const dshOption = Array.from(document.body.querySelectorAll('button')).find(
-      (b) => !host.contains(b) && b.textContent?.trim() === 'DeepSeek Harness',
+      (b) => !host.contains(b) && b.textContent?.trim() === 'DSH',
     );
     expect(dshOption).toBeDefined();
     click(dshOption!);
@@ -329,7 +329,7 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
 
     // 弹出的选项中 DeepSeek Harness 可选（非 disabled，且不带「仅执行者」标签）
     const dshOption = Array.from(document.body.querySelectorAll('button')).find(
-      (b) => !host.contains(b) && b.textContent?.trim() === 'DeepSeek Harness',
+      (b) => !host.contains(b) && b.textContent?.trim() === 'DSH',
     );
     expect(dshOption).toBeDefined();
     expect(dshOption?.hasAttribute('disabled')).toBe(false);
@@ -371,5 +371,48 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
       await promise;
     });
     expect(racerACard!.textContent).not.toContain('只读角色');
+  });
+
+  it('从设置默认预填 Builder 的 DSH 极简模式（agentPreset: minimal），发令保真上送', async () => {
+    useRemoteStore.setState({
+      raceDefaults: {
+        enableRacerC: false,
+        defaultPreJudgeMode: 'off',
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'codex', modelId: 'gpt-5' },
+          judge: { engine: 'codex', modelId: 'gpt-5' },
+          builder: { engine: 'dsh', modelId: 'deepseek-r1', effort: 'max', agentPreset: 'minimal' },
+          auditor: { engine: 'codex', modelId: 'gpt-5' },
+        },
+      },
+    });
+
+    await act(async () => {
+      root.render(<RaceFireSheet open onClose={() => undefined} sessionId="sess-1" />);
+    });
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 80);
+      await promise;
+    });
+
+    const promptArea = host.querySelector('textarea');
+    expect(promptArea).toBeDefined();
+    type(promptArea!, '预填极简模式测试');
+
+    const submitBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('发令'),
+    );
+    click(submitBtn!);
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 50);
+      await promise;
+    });
+
+    const rolesPayload = (createPayload?.roles ?? {}) as Record<string, { engine?: string; agentPreset?: string }>;
+    expect(rolesPayload.builder?.engine).toBe('dsh');
+    expect(rolesPayload.builder?.agentPreset).toBe('minimal');
   });
 });

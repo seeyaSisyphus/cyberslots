@@ -10,7 +10,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, CircleHelp, ImagePlus, Lock, Mic, Paperclip, Square, X } from 'lucide-react';
+import { ImagePlus, Mic, Paperclip, Square, X } from 'lucide-react';
 
 import {
   buildSeedItems,
@@ -26,10 +26,9 @@ import {
   type RaceSeedItem,
   type RaceSeedMode,
 } from '@shared/raceSeed';
+import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
+import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { useLocale, useT } from '../i18n';
-import { claudeModelLabel } from '@shared/claudeModelLabels';
-import { modelDisplayLabel, modelOptionsFromWire } from '@shared/modelCatalog';
-import { engineLabel as getEngineLabel, type EngineId } from '@shared/types';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore, type DraftDocument, type LocalImage } from '../store/remoteStore';
 import { addImageFiles, triggerImagePicker } from '../services/images';
@@ -47,9 +46,9 @@ import { imageDraftIssue, RACE_IMAGE_BASE64_MAX, raceImageLimitForEngines } from
 import AttachmentChip from './AttachmentChip';
 import { HiddenAttachmentInput } from './AttachmentDraftRow';
 import { BrandHero } from './BrandHero';
-import { EngineIcon } from './EngineIcon';
 import MobileContextSeedEditor from './MobileContextSeedEditor';
-import { Segmented } from './Segmented';
+import { RaceRoleConfigList } from './race/RaceRoleConfigList';
+import { materializeRoleCatalogDefaults } from './race/raceRoleModel';
 import { SelectSheet, type SelectOption } from './SelectSheet';
 import { Sheet } from './Sheet';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
@@ -67,7 +66,6 @@ import type {
 import { raceSeedHistory, type MessageWindow } from '../pages/messageWindow';
 import { buildRaceContextRecipe } from '@shared/raceContext';
 
-type RoleField = 'engine' | 'model' | 'effort';
 
 const FALLBACK_DEFAULTS: RemoteRaceDefaults = {
   enableRacerC: false,
@@ -87,11 +85,13 @@ const ALL_ROLES: RemoteRaceRole[] = [...ROLE_ORDER, 'preJudge'];
 
 function roleDefaults(defaults: RemoteRaceDefaults, role: RemoteRaceRole): RemoteRaceRoleConfig {
   const d = role === 'preJudge' ? defaults.roles.preJudge ?? defaults.roles.judge : defaults.roles[role];
+  const engine = d?.engine ?? 'codex';
+  const preset = sanitizeRaceRoleAgentPreset(role, engine, d?.agentPreset);
   return {
-    engine: d?.engine ?? 'codex',
+    engine,
     modelId: d?.modelId ?? '',
     effort: d?.effort || '',
-    ...(role === 'builder' && d?.engine === 'dsh' ? { agentPreset: 'standard' } : {}),
+    ...(role === 'builder' && engineSupportsAgentPreset(engine) ? { agentPreset: preset ?? 'standard' } : {}),
   };
 }
 
@@ -138,9 +138,7 @@ export default function RaceFireSheet({
   /** 供消息更新 effect 读取最新任务书，避免把 prompt 放进依赖导致每次输入重扫消息。 */
   const promptRef = useRef('');
   promptRef.current = prompt;
-  const [picker, setPicker] = useState<{ role: RemoteRaceRole; field: RoleField } | null>(null);
-  // 只读 DSH 附翼的 ⓘ 原因说明展开态（按角色互斥，同一时间最多展开一行）。
-  const [presetWhyRole, setPresetWhyRole] = useState<RemoteRaceRole | null>(null);
+  const [rolePickerOpen, setRolePickerOpen] = useState(false);
   const [strategyOpen, setStrategyOpen] = useState(false);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog>({});
@@ -268,8 +266,7 @@ export default function RaceFireSheet({
     setImages([]);
     setDocs([]);
     setSending(false);
-    setPicker(null);
-    setPresetWhyRole(null);
+    setRolePickerOpen(false);
     setStrategyOpen(false);
     setDefaultsApplied(!!raceDefaults);
     setLoading(true);
@@ -298,37 +295,12 @@ export default function RaceFireSheet({
   // 目录到达后把空模型/思考深度物化为实际值（不再显示「引擎默认」）。
   useEffect(() => {
     if (!open || Object.keys(catalog).length === 0) return;
-    setRoles((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const role of ALL_ROLES) {
-        const cfg = next[role];
-        const models = catalog[cfg.engine]?.models ?? [];
-        if (!cfg.modelId && models[0]) {
-          next[role] = { ...cfg, modelId: models[0].value };
-          changed = true;
-        }
-        const model = models.find((m) => m.value === next[role].modelId);
-        if (!next[role].effort && model?.efforts?.[0]) {
-          next[role] = { ...next[role], effort: model.efforts[0] };
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
+    setRoles((prev) => materializeRoleCatalogDefaults(prev, catalog));
   }, [open, catalog]);
 
-  // 系统返回：先关语音、策略/字段选择器，再关整个发令 sheet。
+  // 系统返回：自包含 LIFO 栈帧（契约 59；子弹层 SelectSheet / EnginePickerSheet 自带独立栈帧）。
+  useBackIntercept(open, onClose, { modal: 'race-fire-sheet' });
   useBackIntercept(open && sttActive, stopVoiceInput, { modal: 'race-fire-voice' });
-  useBackIntercept(open && !sttActive && strategyOpen, () => setStrategyOpen(false), { modal: 'race-fire-strategy' });
-  useBackIntercept(open && !sttActive && !!picker, () => setPicker(null), { modal: 'race-fire-picker' });
-  useBackIntercept(open && !sttActive && !picker && !strategyOpen, onClose, { modal: 'race-fire-sheet' });
-
-  const engineOptionsFor = (_role: RemoteRaceRole): SelectOption[] =>
-    (Array.isArray(engines) ? engines : []).map((e) => ({
-      value: e.id,
-      label: e.label,
-    }));
 
   const adoptOptions = useMemo<SelectOption<RemoteRaceAdoptStrategy>[]>(
     () => [
@@ -341,78 +313,6 @@ export default function RaceFireSheet({
     ],
     [t],
   );
-
-  const modelOptionsFor = (role: RemoteRaceRole): SelectOption[] => {
-    const cfg = roles[role];
-    const models = catalog[cfg.engine]?.models ?? [];
-    // claude 别名槽位的行标签按网关映射改写（与桌面 useRoleCatalogs 同源同形）：
-    // 服务端目录里的 label 只是槽位友好名（Claude Sonnet），配了 ANTHROPIC_DEFAULT_*
-    // 转接时要显示「真实模型名（槽位）」——否则选完仍不知跑的是哪个模型。
-    // 判定「是否需要别名改写」只看 wire 数据（`modelLabels` 是 claude 段独有字段），
-    // 不在本文件新增引擎字面量比较（契约 311 棘轮）。
-    const claudeLabels = catalog[cfg.engine]?.modelLabels;
-    const claudeLabelOf = (value: string): string =>
-      modelDisplayLabel(value, { claudeAliases: claudeLabels, lang: locale });
-    return modelOptionsFromWire(
-      models.map((m) => (claudeLabels ? { ...m, label: claudeLabelOf(m.value) } : m)),
-      // 当前值兜底：目录刷新后已选的 modelId 可能不在目录里（隐藏/改名），
-      // 共享 `withCurrent` 补一条可读行，避免选择器回显空值。
-      { current: cfg.modelId, labelFor: claudeLabels ? claudeLabelOf : undefined },
-    );
-  };
-
-  const effortOptionsFor = (role: RemoteRaceRole): SelectOption[] => {
-    const cfg = roles[role];
-    const model = catalog[cfg.engine]?.models?.find((m) => m.value === cfg.modelId);
-    const efforts = model?.efforts ?? [];
-    const opts: SelectOption[] = efforts.map((e) => ({ value: e, label: e }));
-    if (cfg.effort && !opts.some((o) => o.value === cfg.effort)) {
-      opts.push({ value: cfg.effort, label: cfg.effort });
-    }
-    return opts;
-  };
-
-  const engineLabel = (engine: string): string => (Array.isArray(engines) ? engines : []).find((e) => e.id === engine)?.label ?? engine;
-  const engineShortLabel = (engine: string): string => getEngineLabel(engine as EngineId, { short: true });
-  const modelLabel = (cfg: RemoteRaceRoleConfig): string => {
-    if (!cfg.modelId) return '' ;
-    // claude 优先走别名映射（与桌面 modelOptions 同口径）；其余引擎回落目录 label。
-    if (cfg.engine === 'claude') return claudeModelLabel(cfg.modelId, catalog.claude?.modelLabels?.[cfg.modelId], locale);
-    return catalog[cfg.engine]?.models?.find((m) => m.value === cfg.modelId)?.label ?? cfg.modelId;
-  };
-  // 取角色配置里的原始档位 id（与 @shared/format 的展示标签 effortLabel 不同语义，故另名）。
-  const roleEffort = (cfg: RemoteRaceRoleConfig): string => cfg.effort || '' ;
-  const setRole = (role: RemoteRaceRole, patch: Partial<RemoteRaceRoleConfig>): void => {
-    setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...patch } }));
-  };
-
-  const pickEngine = (value: string): void => {
-    if (!picker) return;
-    const models = catalog[value]?.models ?? [];
-    const modelId = models[0]?.value ?? '';
-    const effort = models[0]?.efforts?.[0] ?? '';
-    setRole(picker.role, {
-      engine: value,
-      modelId,
-      effort,
-      ...(picker.role === 'builder' && value === 'dsh'
-        ? { agentPreset: roles.builder.agentPreset ?? 'standard' }
-        : {}),
-    });
-  };
-  const pickModel = (value: string): void => {
-    if (!picker) return;
-    const model = catalog[roles[picker.role].engine]?.models?.find((m) => m.value === value);
-    setRole(picker.role, { modelId: value, effort: model?.efforts?.[0] ?? '' });
-  };
-  const pickEffort = (value: string): void => {
-    if (!picker) return;
-    setRole(picker.role, { effort: value });
-  };
-  // dsh 模式附翼原地分段切换（仅 builder 行且仅 dsh 引擎渲染，免次级抽屉）。
-  const pickPreset = (value: string): void => {
-    setRole('builder', { agentPreset: value });
-  };
 
   const imagesReady = images.every((im) => im.dataBase64.length > 0);
   // 赛马图片只随规划回合下发给**选手**（RaceOrchestrator 的 runPreJudge/runTurn 均不带
@@ -506,8 +406,6 @@ export default function RaceFireSheet({
   const seedRecipients = seedReceiverRoles({ racerC, preJudge: preJudgeMode === 'suggest' || preJudgeMode === 'auto' });
 
   const visibleRoles = [...ROLE_ORDER.filter((r) => r !== 'racerC' || racerC), ...(preJudgeMode === 'suggest' || preJudgeMode === 'auto' ? (['preJudge'] as RemoteRaceRole[]) : [])];
-  const pickerRole = picker?.role;
-  const pickerField = picker?.field;
 
   return (
     <>
@@ -516,7 +414,7 @@ export default function RaceFireSheet({
         onClose={sending ? () => undefined : onClose}
         dock
         fullHeight
-        dismissable={!sending && !picker && !strategyOpen}
+        dismissable={!sending && !rolePickerOpen && !strategyOpen}
         cardClassName="h-[100dvh] flex flex-col"
       >
         <div
@@ -541,13 +439,17 @@ export default function RaceFireSheet({
           </button>
         </div>
           <div className="relative min-h-0 flex-1 overflow-y-auto px-4 py-3">
-            {loading && (
-              <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-2" style={{ background: 'var(--bg)' }}>
-                <BrandHero size={44} />
-                <span className="text-[12px]" style={{ color: 'var(--ink-faint)' }}>{t('loading')}</span>
+          {loading ? (
+            <div className="flex h-full min-h-[360px] flex-col items-center justify-center gap-2">
+              <div className="hero-in">
+                <BrandHero size={56} />
               </div>
-            )}
-
+              <span className="hero-in text-[12px]" style={{ color: 'var(--ink-faint)', animationDelay: '120ms' }}>
+                {t('loading')}
+              </span>
+            </div>
+          ) : (
+            <>
           {/* 提示词输入区域 + 语音转写 */}
           <div className="relative">
             <VoiceInputOverlay
@@ -696,128 +598,20 @@ export default function RaceFireSheet({
                 {t('raceFireRacerC')}
               </label>
             </div>
-            <div className="space-y-1.5">
-              {visibleRoles.map((role) => {
-                const cfg = roles[role];
-                const effortOpts = effortOptionsFor(role);
-                const hasEffort = effortOpts.length > 0;
-                const roleName = t(`raceRole${role[0].toUpperCase()}${role.slice(1)}` as never);
-                const curModelLabel = modelLabel(cfg);
-                const showPreset = role === 'builder' && cfg.engine === 'dsh';
-                // 只读角色（选手/裁判/审计/初审）配 DSH 时渲染只读附翼：preset 由主进程
-                // resolveRoleAgentPreset 硬编码 standard，附翼如实告知，无可点档位。
-                const showPresetReadonly = role !== 'builder' && cfg.engine === 'dsh';
-                return (
-                  <div
-                    key={role}
-                    className="overflow-hidden rounded-xl border"
-                    style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
-                  >
-                    <div className="flex items-center gap-1.5 px-2 py-1.5">
-                      <EngineIcon engine={cfg.engine} size={14} />
-                      <span className="w-14 shrink-0 text-[11.5px] font-semibold" style={{ color: 'var(--ink)' }}>{roleName}</span>
-                      <button
-                        type="button"
-                        onClick={() => setPicker({ role, field: 'engine' })}
-                        className="min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px]"
-                        style={{ color: 'var(--ink-soft)' }}
-                      >
-                        {engineShortLabel(cfg.engine)}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPicker({ role, field: 'model' })}
-                        className="min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px]"
-                        style={{ color: curModelLabel ? 'var(--ink-soft)' : 'var(--ink-faint)' }}
-                      >
-                        {curModelLabel || t('raceFireModelEmpty')}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => hasEffort && setPicker({ role, field: 'effort' })}
-                        disabled={!hasEffort}
-                        className={`min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px] ${
-                          !hasEffort ? 'opacity-40 pointer-events-none cursor-default' : ''
-                        }`}
-                        style={{ color: 'var(--ink-soft)' }}
-                      >
-                        {hasEffort ? (roleEffort(cfg) || t('raceFireEffortDefault')) : '—'}
-                      </button>
-                      <ChevronRight size={12} style={{ color: 'var(--ink-faint)' }} />
-                    </div>
-
-                    {/* DSH 模式附翼（仅 Builder 行、仅 dsh 引擎）：
-                        首行已有引擎图标，附翼内去重复图标；左侧 14px 占位对齐首行图标，
-                        「模式」定宽 56px 与角色名对齐，Segmented 滑块与上方「引擎」列同轴贯通对齐。 */}
-                    {showPreset && (
-                      <div
-                        className="flex flex-wrap items-center gap-1.5 px-2 py-1.5"
-                        style={{
-                          borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)',
-                        }}
-                      >
-                        <div className="w-3.5 shrink-0" aria-hidden="true" />
-                        <span className="w-14 shrink-0 text-[11.5px] font-medium" style={{ color: 'var(--ink-soft)' }}>
-                          {t('agentPreset')}
-                        </span>
-                        <Segmented
-                          size="sm"
-                          value={cfg.agentPreset ?? 'standard'}
-                          options={[
-                            { id: 'standard', label: t('agentPresetStandard') },
-                            { id: 'minimal', label: t('agentPresetMinimal') },
-                          ]}
-                          onChange={(v) => pickPreset(v)}
-                          className="shrink-0"
-                        />
-                      </div>
-                    )}
-
-                    {/* DSH 模式只读附翼（非 Builder 行、仅 dsh 引擎）：与 Builder 附翼同位同几何，
-                        静态胶囊 + 锁形与上方「引擎」列同轴贯通对齐，替代可点 Segmented ——
-                        「执行者可选、其他角色锁定」靠形态差传达；点 ⓘ 就地展开原因说明。 */}
-                    {showPresetReadonly && (
-                      <div
-                        className="flex flex-wrap items-center gap-1.5 px-2 py-1.5"
-                        style={{
-                          borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)',
-                        }}
-                      >
-                        <div className="w-3.5 shrink-0" aria-hidden="true" />
-                        <span className="w-14 shrink-0 text-[11.5px] font-medium" style={{ color: 'var(--ink-soft)' }}>
-                          {t('agentPreset')}
-                        </span>
-                        <span
-                          className="flex shrink-0 select-none items-center gap-1 rounded-md px-2 py-0.5 text-[11px]"
-                          style={{ color: 'var(--ink-faint)', border: '1px solid var(--line)' }}
-                        >
-                          {t('agentPresetStandard')}
-                          <Lock size={10} strokeWidth={2.5} />
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setPresetWhyRole((v) => (v === role ? null : role))}
-                          aria-expanded={presetWhyRole === role}
-                          aria-label={t('raceDshPresetLockedWhy')}
-                          className="flex shrink-0 items-center transition active:scale-90"
-                          style={{ color: 'var(--ink-faint)' }}
-                        >
-                          <CircleHelp size={13} />
-                        </button>
-                        {presetWhyRole === role && (
-                          <div
-                            className="w-full pl-5 pt-0.5 text-[10.5px] leading-snug"
-                            style={{ color: 'var(--ink-faint)' }}
-                          >
-                            {t('raceDshPresetLockedWhy')}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+            <RaceRoleConfigList
+              roles={visibleRoles}
+              values={roles}
+              engines={engines}
+              catalog={catalog}
+              allowEmptyDefault={false}
+              showAgentPreset
+              variant="cards"
+              active={open}
+              onPickerOpenChange={setRolePickerOpen}
+              onChangeRole={(role, patch) =>
+                setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...(patch as Partial<RemoteRaceRoleConfig>) } }))
+              }
+            />
           </div>
 
           {/* AI 初审 */}
@@ -866,6 +660,8 @@ export default function RaceFireSheet({
           <div className="mt-3 space-y-1 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
             <div>· {t('raceFireAutoTrust')}</div>
           </div>
+            </>
+          )}
         </div>
 
         <div className="shrink-0 border-t px-4 py-2.5" style={{ borderColor: 'var(--line)' }}>
@@ -881,39 +677,6 @@ export default function RaceFireSheet({
         </div>
       </Sheet>
 
-      {/* 角色字段选择器 */}
-      {pickerRole && pickerField && (
-        <>
-          <SelectSheet
-            open={pickerField === 'engine'}
-            onClose={() => setPicker(null)}
-            title={`${t(`raceRole${pickerRole[0].toUpperCase()}${pickerRole.slice(1)}` as never)} · ${t('engine')}`}
-            value={roles[pickerRole].engine}
-            options={engineOptionsFor(pickerRole)}
-            searchable={false}
-            onChange={(v) => pickEngine(v)}
-          />
-          <SelectSheet
-            open={pickerField === 'model'}
-            onClose={() => setPicker(null)}
-            title={`${t(`raceRole${pickerRole[0].toUpperCase()}${pickerRole.slice(1)}` as never)} · ${t('model')}`}
-            value={roles[pickerRole].modelId ?? ''}
-            options={modelOptionsFor(pickerRole)}
-            emptyText={t('raceFireModelEmpty')}
-            listStyle="model"
-            onChange={(v) => pickModel(v)}
-          />
-          <SelectSheet
-            open={pickerField === 'effort'}
-            onClose={() => setPicker(null)}
-            title={`${t(`raceRole${pickerRole[0].toUpperCase()}${pickerRole.slice(1)}` as never)} · ${t('thinking')}`}
-            value={roles[pickerRole].effort || ''}
-            options={effortOptionsFor(pickerRole)}
-            emptyText={t('raceFireEffortUnsupported')}
-            onChange={(v) => pickEffort(v)}
-          />
-        </>
-      )}
       {/* designate 策略选择器 */}
       <SelectSheet
         open={strategyOpen}

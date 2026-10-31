@@ -26,7 +26,7 @@ import { preSwitchAgyIfLagging } from '../engine/antigravity/agyAccounts';
 import { automatedPromptBlockedError } from '../engine/automatedPromptGuard';
 import { L } from '../i18n';
 import { log } from '../log/logger';
-import { estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
+import { estimateRowCostUsd, findPricing, findPricingWithGatewayFallback, pricingTable } from '../usage/pricing';
 import { RaceOrchestrator, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
 import { RaceRepository } from './RaceRepository';
 import { inlineOmpLocalArtifacts } from './engineArtifacts';
@@ -678,7 +678,7 @@ export class RaceManager implements RaceSessionHost {
     // `stealth/union-alpha`），归一会把它剥成 `union-alpha` —— 只认归一结果就等于
     // 把用户亲手配的那条费率作废。回落只在首选 miss 时发生，不会改动已命中行的取值。
     const table = pricingTable();
-    const entry = findPricing(SessionManager.normalizeModelName(raw), table) ?? findPricing(raw, table);
+    const entry = findPricingWithGatewayFallback(SessionManager.normalizeModelName(raw), table) ?? findPricing(raw, table);
     if (!entry) return undefined;
     const cached = Math.min(usage.cachedInputTokens ?? 0, input);
     return estimateRowCostUsd(entry, Date.now(), input, output, cached, this.settings.get().cnyRate, contextUsed);

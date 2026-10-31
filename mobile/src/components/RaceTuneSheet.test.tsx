@@ -171,11 +171,8 @@ describe('RaceTuneSheet 按环节可调角色', () => {
 
   it('模型选择器：provider 组头 + 短名 + 当前值恰一行勾选（与对话内模型列表同源）', async () => {
     await mount(race('building'));
-    // 模型 chip = 含 font-mono 展示名的那个按钮（引擎 chip / 思考档 chip 都没有）
-    const modelBtn = Array.from(host.querySelectorAll('button')).find(
-      (b) => b.querySelector('.font-mono') !== null && (b.textContent ?? '').includes('模型'),
-    );
-    expect(modelBtn, '执行者的模型 chip').toBeDefined();
+    const modelBtn = host.querySelector('button[data-role-field="model"]') as HTMLButtonElement | null;
+    expect(modelBtn, '执行者的模型触发器').not.toBeNull();
     await act(async () => {
       modelBtn!.click();
     });

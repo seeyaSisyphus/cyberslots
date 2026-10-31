@@ -18,7 +18,7 @@ import type {
   WorkspaceInfo,
   WorkflowRunView,
 } from '@shared/types';
-import { RACE_DEFAULT_ROLES } from '@shared/raceSettings';
+import { RACE_DEFAULT_ROLES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { toRemoteSubagentActivity } from '@shared/subagentLiveness';
 import { toolPresentationOf } from '@shared/toolPresentation';
@@ -769,7 +769,15 @@ export function toRemoteRaceDefaults(race: RaceSettings | undefined): RemoteRace
   const roles: RemoteRaceDefaults['roles'] = {};
   for (const role of RACE_DEFAULT_ROLES) {
     const value = race?.roles?.[role];
-    if (value) roles[role] = { engine: value.engine, modelId: value.modelId, effort: value.effort };
+    if (value) {
+      const agentPreset = sanitizeRaceRoleAgentPreset(role, value.engine, value.agentPreset);
+      roles[role] = {
+        engine: value.engine,
+        modelId: value.modelId,
+        effort: value.effort,
+        ...(agentPreset ? { agentPreset } : {}),
+      };
+    }
   }
   return {
     enableRacerC: race?.enableRacerC === true,

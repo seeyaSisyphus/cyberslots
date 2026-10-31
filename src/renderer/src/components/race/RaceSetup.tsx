@@ -19,6 +19,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { EngineId } from '@shared/types';
 import type { RaceAdoptStrategy, RacePreJudgeMode, RaceRole, RaceRoleConfigs } from '@shared/race';
 import { RACER_ROLES, RACE_ROLES } from '@shared/race';
+import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
+import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import {
   buildSeedItems,
   editSeedItemText,
@@ -154,7 +156,15 @@ export default function RaceSetup(): JSX.Element | null {
       const next = { ...DEFAULT_ROLES };
       for (const r of [...RACE_ROLES, 'preJudge'] as RaceRole[]) {
         const d = rs[r];
-        if (d) next[r] = { engine: d.engine, modelId: d.modelId ?? '', effort: d.effort ?? '' };
+        if (d) {
+          const preset = sanitizeRaceRoleAgentPreset(r, d.engine, d.agentPreset);
+          next[r] = {
+            engine: d.engine,
+            modelId: d.modelId ?? '',
+            effort: d.effort ?? '',
+            ...(r === 'builder' && engineSupportsAgentPreset(d.engine) ? { agentPreset: preset ?? 'standard' } : {}),
+          };
+        }
       }
       return next;
     });
@@ -223,9 +233,19 @@ export default function RaceSetup(): JSX.Element | null {
   const onEngine = (role: RaceRole, engine: EngineId): void =>
     setRoles((prev) => {
       const modelId = defaultModel(engine);
-      return { ...prev, [role]: { engine, modelId, effort: maxEffort(effortOptions(engine, modelId)) } };
+      const prevPreset = prev[role]?.agentPreset;
+      return {
+        ...prev,
+        [role]: {
+          engine,
+          modelId,
+          effort: maxEffort(effortOptions(engine, modelId)),
+          ...(role === 'builder' && engineSupportsAgentPreset(engine)
+            ? { agentPreset: prevPreset === 'minimal' ? 'minimal' : 'standard' }
+            : {}),
+        },
+      };
     });
-
   const onModel = (role: RaceRole, modelId: string): void =>
     setRoles((prev) => {
       const cur = prev[role];
@@ -445,10 +465,10 @@ export default function RaceSetup(): JSX.Element | null {
               (value) => ({ value, label: value }),
             );
             // dsh 模式选择只对 Builder 行呈现（选手/裁判/审计由主进程硬编码 standard）。
-            const showPreset = role === 'builder' && d.engine === 'dsh';
+            const showPreset = role === 'builder' && engineSupportsAgentPreset(d.engine);
             // 只读角色配 dsh 时渲染只读模式行（resolveRoleAgentPreset 硬编码 standard）：
             // 如实告知当前固定标准模式，Tip 说明原因；无下拉，与 Builder 行形态区分。
-            const showPresetReadonly = role !== 'builder' && d.engine === 'dsh';
+            const showPresetReadonly = role !== 'builder' && engineSupportsAgentPreset(d.engine);
             return (
               <div key={role}>
               <div className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_96px] items-center gap-2">
