@@ -4,8 +4,6 @@
 
 import { randomUUID } from 'node:crypto';
 import type { SessionManager } from '../engine/SessionManager';
-import { saveRemoteAttachments } from '../remote/attachmentStore';
-import { extractFileChips } from '@shared/fileChips';
 
 export interface SendMessageParams {
   sessionId: string;
@@ -18,8 +16,6 @@ export interface EnqueueParams extends SendMessageParams {
   clientId?: string;
 }
 
-const ATTACHMENT_ROOT = '/tmp/cyberslots-attachments';
-
 export class PromptCommandService {
   private readonly maxTextLength = 4009;
   
@@ -28,7 +24,7 @@ export class PromptCommandService {
   ) {}
 
   async send(params: SendMessageParams): Promise<{ ok: true; messageId: string } | { ok: false; error: string }> {
-    const { sessionId, text, filePaths = [], goal } = params;
+    const { sessionId, text, goal } = params;
 
     if (text.length > this.maxTextLength) {
       return { ok: false, error: `text length ${text.length} exceeds limit ${this.maxTextLength}` };
@@ -47,7 +43,7 @@ export class PromptCommandService {
   }
 
   async enqueue(params: EnqueueParams): Promise<{ ok: true; queueId: string } | { ok: false; error: string }> {
-    const { sessionId, text, filePaths = [], goal, clientId } = params;
+    const { sessionId, text, goal, clientId } = params;
 
     if (text.length > this.maxTextLength) {
       return { ok: false, error: `text length ${text.length} exceeds limit ${this.maxTextLength}` };

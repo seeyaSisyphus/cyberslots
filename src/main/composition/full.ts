@@ -18,9 +18,9 @@ import type { DirectUsageRecorder } from '../usage/directUsage';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
 import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import type { SkillService } from '../extension/skillService';
-import type { AppSettings } from '@shared/types';
 
 import { initRemoteSafely, type RemoteHost } from '../remote';
+import { sanitizeRemotePublicPatch } from '../remote/rpcHandler';
 import { AdaptedRpcHandler } from '../remote/adaptedRpcHandler';
 import { CommandServiceContainer } from '../app/commandServiceContainer';
 import { log } from '../log/logger';
@@ -42,14 +42,12 @@ interface FullCompositionDeps {
 }
 
 export function createFullComposition(deps: FullCompositionDeps): { remoteHost: RemoteHost | undefined; dispose: () => void } {
-  let mainWindowRef = deps.getMainWindow();
-  
-  // Create service container with all business logic extracted
-  const services = new CommandServiceContainer({
+  new CommandServiceContainer({
     sessions: deps.sessions,
     settings: deps.settings,
+    sanitizeSettingsPatch: sanitizeRemotePublicPatch,
     dshCatalog: deps.dshCatalog,
-    onSettingsChanged: (next, before) => {
+    onSettingsChanged: () => {
       // Broadcast to renderer if needed
     },
     skillService: deps.skillService,
