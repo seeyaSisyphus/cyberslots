@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-10-31 追加（移动端「Worked for」折叠行折叠态严格单行 —— 通宽分隔线归展开态 · 折叠态不再多出一条横线与 8px 空档 · 折叠形态收口，**未闭环**，详见 [index.md](index.md) 与 [04-features/04-03-conversation.md](04-features/04-03-conversation.md) 同日条目）**：用户附手机端真实截图报「这个对话的 worked for 折叠的不对，把正文也折叠了」，改完复测又报「还有问题」。属「折叠行只规划了展开态内容、未规划装饰件（分隔线 / 空档）随态进出」的折叠形态收口。
+> - **① 本轮改动（`mobile/src/components/TurnParts.tsx` 的 `WorkedForRow`）** —— 通宽分隔线 `border-t` 原本挂在 `Collapsible` **之外**，折叠态下摘要行「Worked for Xm Ys」下方恒定多出一条通宽横线 + 8px 空档，折叠态并非契约 15 要求的「单行折叠摘要」；现把分隔线移入 `Collapsible` 内部（`marginTop: 8px`）—— 折叠态只留一行摘要，展开态才出现「分隔线 + 明细（含「显示更早」按钮）」。
+> - **② 端内边界（刻意分叉，勿顺手统一）** —— 桌面端子代理卡 `WorkedRow` 与主对话 `WorkedFor` 的**常驻**通宽分隔线口径（契约 305「三线同轴 0 起排」）保持不变；本改动只作用于移动端 `WorkedForRow`。
+> - **③ 未闭环（如实记录，勿误读为已修好）** —— 用户所指「把正文也折叠了」实为折叠**分段判据**问题：中间陈述正文会随过程块一起被收进 `Worked for`（`@shared/turnFold` 交付区边界只把「末回合 trailing text + 最终统计」留在外层），本轮未动该判据，用户复测仍报「还有问题」，下一轮需按「交付区正文不进折叠」重新定位。
+> - **关键文件**：`mobile/src/components/TurnParts.tsx`、`docs/features/04-features/04-03-conversation.md`。
+> - **④ 验证** —— `npx tsc --noEmit -p mobile/tsconfig.json` **exit 0**（零报错）；定向 `npx vitest run mobile/src/components/StreamItems.memo.test.tsx mobile/src/components/TurnParts.taskCard.test.tsx` → **2 文件 74 例全绿**；按契约 417 **未跑全量**。**待用户实测 / 待下一轮定位**：折叠态「Worked for …」行下方不再有多余横线与 8px 空档；「正文被折进折叠区」仍为已知未修问题。
+> - **行为口诀**：**「折叠态只留一行摘要，分隔线随展开进出；正文进不进折叠看分段判据，不在行内装饰上找」**。
+>
+> 最后更新：2026-10-31（**移动端 Worked for 折叠行折叠态严格单行** —— 通宽分隔线移入 `Collapsible` 内部 · 折叠态不再多一条横线与 8px 空档 · 「正文被折进折叠区」的分段判据问题未闭环 · 定向 74 例全绿，待用户实测）
+
 > 🆕 **2026-10-31 追加（设置费率表错峰文本与日历图标光学校正同轴对齐 —— 文字 `relative -top-px` 上提 1px · 日历图标 `relative top-[0.5px]` 消除顶挂环视觉偏差 · 0px 像素级对齐行水平轴线，视觉微排版与对齐体验收口，详见 [index.md](index.md) 与 [04-features/04-10-settings.md](04-features/04-10-settings.md) 同日条目）**：用户附带红线标注的费率表截图提请「红线处费率一行里，“错峰”和旁边小图标，都要和行的水平轴线对齐」。经无头 Chromium 像素级扫描与原图离屏分析确认：费率表格各行通过 Grid `items-center` 垂直居中，模型名、数值列（¥2 / ¥8 / ¥0.04）及「来源」徽标（「内置」）水平中轴均严格落在 Y 轴中线（$y=50\%$）；而「错峰」徽标（`bg-bg-active` 19px 胶囊）使用 `text-[10px]`（对应 15px 行盒）与 `py-0.5`（2px 内边距）：①「错峰」中文文字属于裸文本节点，在 CJK 字体基线偏下特性下字形质心下沉约 1px，胶囊内上下留白不对称（顶 5px / 底 3px），文字整体跌落至行轴线下侧；② 旁侧 `CalendarDays` 图标（`size={10}`）居中于 15px 行盒，但日历顶部两枚挂环（$y=2..6$）使日历主体实体矩形质心与文字质心产生错位，视觉上呈现「图标偏高、文字偏底、两者皆脱离行中轴」的双重参差。属「徽标混排仅按 flex items-center 几何对齐、未对 CJK 基线与带悬挂件图标做光学校正」的微排版视觉收口。
 > - **① 文字与图标非破坏性光学校正（`src/renderer/src/components/SettingsView.tsx`）** —— 文字增加包裹 `<span className="relative -top-px">{t('pricingColOffpeak')}</span>`，将字形墨迹整体上提 1px，与左侧价格数值及右侧「内置」徽标的水平中轴线精准重合，胶囊内上下留白恢复对称（各 4px）；旁侧日历图标挂载 `className="relative top-[0.5px] shrink-0 text-accent"`，微下移 0.5px 消除顶部日历挂环带来的视觉质心上浮；采用 `relative` 偏移而非 `transform`，避免常驻合成层破坏低 DPI（DPR=1）下的 LCD 文字亚像素抗锯齿。
 > - **② 单元测试回归锚点（`src/renderer/src/components/SettingsView.pricingWorkdays.test.tsx`）** —— 在「列表徽标：带日历的条目出日历标记」单测中，补齐「错峰」文字 span 挂载 `relative -top-px` 及日历图标挂载 `top-[0.5px]` 类名断言，确保后续重构不发生样式回归。

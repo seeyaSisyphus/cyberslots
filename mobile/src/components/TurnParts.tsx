@@ -2914,8 +2914,9 @@ export function WorkedForRow({ durationMs, stageCount, items, renderItem }: { du
           <Ic name={open ? 'chevD' : 'chevR'} size={12} />
         </span>
       </button>
-      <div className="mt-2 border-t" style={{ borderColor: 'var(--line)' }} />
+      {/* 分隔线放在 Collapsible 内部，只在展开时显示（契约 15：单行折叠摘要箭头紧随文字） */}
       <Collapsible open={open}>
+        <div className="border-t" style={{ borderColor: 'var(--line)', marginTop: '8px' }} />
         <div className="mt-2 flex flex-col gap-3">
           <ShowEarlierButton start={start} onClick={showEarlier} testId="subagent-show-earlier-worked" />
           {items.slice(start).map((it) => (

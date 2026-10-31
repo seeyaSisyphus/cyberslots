@@ -110,4 +110,11 @@
   - **④ 明确不做（另案）** —— 主进程侧仍存陈旧 `status:"running"`（本机 `sessions.json` 实测 4 条，含报障会话本身）属主进程权威台账对账（契约 278 域），与本次折叠层判据分离，本次不动。
   - **⑤ 验证** —— 定向 `npx vitest run src/shared/turnFold.test.ts test/turnFold.skillProposal.test.ts` → **2 文件 136 例全绿**（新增 2 例：历史段迟到 bgDone 按持久事实放行、实时信号全忙（`taskRunSettled:false` + `goalActive:true` + `retryPending:true`）也不阻断；旧格式缺精确字段的历史段视为已消停；另扩 1 例锁住流尾段消停 / 未消停对照）；`npx tsc -p tsconfig.web.json` 零报错；`arch-budget-guard` 未标记 `turnFold.ts`；`agents-md check` 通过（新增契约 500）；`scope:check` 通过。按契约 417 **未跑全量**。**待用户实测**：手机端重新进入含历史后台任务完成公告的会话，公告卡应直接收进「Worked for」折叠行，全程无先展开后消失的闪变。
 
+- **移动端「Worked for」折叠行折叠态严格单行（2026-10-31，折叠形态收口，**未闭环**，详见 [index.md](../index.md) 与 [00-changelog.md](../00-changelog.md) 同日条目）**：用户附手机端真实截图报「这个对话的 worked for 折叠的不对，把正文也折叠了」，改完复测又报「还有问题」。
+  - **① 本轮改动（`mobile/src/components/TurnParts.tsx` 的 `WorkedForRow`）** —— 通宽分隔线 `border-t` 原本挂在 `Collapsible` **之外**，折叠态下摘要行「Worked for Xm Ys」下方恒定多出一条通宽横线 + 8px 空档，折叠态并非契约 15 要求的「单行折叠摘要」；现把分隔线移入 `Collapsible` 内部（`marginTop: 8px`）—— 折叠态只留一行摘要，展开态才出现「分隔线 + 明细（含「显示更早」按钮）」。
+  - **② 端内边界（刻意分叉，勿顺手统一）** —— 桌面端子代理卡 `WorkedRow` 与主对话 `WorkedFor` 的**常驻**通宽分隔线口径（契约 305「三线同轴 0 起排」）保持不变；本改动只作用于移动端 `WorkedForRow`。
+  - **③ 未闭环（如实记录，勿误读为已修好）** —— 用户所指「把正文也折叠了」实为折叠**分段判据**问题：中间陈述正文会随过程块一起被收进 `Worked for`（`@shared/turnFold` 交付区边界只把「末回合 trailing text + 最终统计」留在外层，见本文件 2026-10-28「多阶段任务链总折叠收口」条目），本轮未动该判据，用户复测仍报「还有问题」，下一轮需按「交付区正文不进折叠」重新定位。
+  - **④ 验证** —— `npx tsc --noEmit -p mobile/tsconfig.json` **exit 0**（零报错）；定向 `npx vitest run mobile/src/components/StreamItems.memo.test.tsx mobile/src/components/TurnParts.taskCard.test.tsx` → **2 文件 74 例全绿**；按契约 417 **未跑全量**。**待用户实测 / 待下一轮定位**：折叠态「Worked for …」行下方不再有多余横线与 8px 空档；「正文被折进折叠区」仍为已知未修问题。
+  - **行为口诀**：**「折叠态只留一行摘要，分隔线随展开进出；正文进不进折叠看分段判据，不在行内装饰上找」**。
+
 > [← 返回总览](../index.md)
