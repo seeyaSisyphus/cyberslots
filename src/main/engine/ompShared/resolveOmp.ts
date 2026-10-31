@@ -107,6 +107,14 @@ const cliProbe = createCliVersionProbe<string | undefined>({
   // 入参 = 设置里的自定义 CLI 路径：变化即作废旧缓存（迁移前漏了这条 ——
   // 改了路径版本读数不动，以版本为闸的能力门跟着错）。
   cacheKey: (explicitPath) => explicitPath?.trim() ?? '',
+  // 18.14.0 起 omp 在启动前校验 Bun 运行时（engines.bun >= 1.4.4）。旧 Bun 下
+  // `omp --version` 退出码 1、stdout 为空、根因只在 stderr —— 只读 stdout 会把
+  // 「装上了但起不来」误判成「未安装」。这里把根因留下来供设置页如实展示。
+  errorOf: ({ stdout, stderr }) => {
+    const text = stderr.trim() || stdout.trim();
+    if (!text) return undefined;
+    return extractOmpErrorLine(text) || text.split(/\r?\n/)[0]?.trim().slice(0, 600) || undefined;
+  },
 });
 
 /** 同步探测（会话 / 启动路径）。 */
@@ -119,6 +127,12 @@ function probeVersionAsync(explicitPath?: string): Promise<string | undefined> {
   return cliProbe.versionAsync(explicitPath);
 }
 
+/** 最近一次版本探测失败的原因（只读；`undefined` = 没失败过/已作废）。
+ *  版本表用它把「CLI 装上了但起不来」与「未安装」区分开。 */
+export function lastOmpVersionError(): string | undefined {
+  return cliProbe.lastError();
+}
+
 /** 静态只读快照（不进会话）：CLI 安装状态/版本/~/.omp 存在性。永不写入。 */
 function buildOmpSnapshot(explicitPath: string | undefined, version: string | undefined): OmpConfigSnapshot {
   const snap: OmpConfigSnapshot = { installed: false };
@@ -127,6 +141,12 @@ function buildOmpSnapshot(explicitPath: string | undefined, version: string | un
     snap.installed = version !== undefined;
     snap.version = version;
     snap.cliPath = spec.shell ? undefined : spec.command;
+    // 探不到版本时附上根因（典型：omp 18.14.0 要求 Bun >= 1.4.4）。只作展示，
+    // 不改 installed 语义 —— 引擎可用性仍以「能起 CLI」为准。
+    if (snap.installed === false) {
+      const probeError = cliProbe.lastError();
+      if (probeError) snap.error = probeError;
+    }
     const agentDir = join(homedir(), '.omp', 'agent');
     snap.configPath = agentDir;
     snap.configExists = existsSync(agentDir);

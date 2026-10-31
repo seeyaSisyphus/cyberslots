@@ -8,6 +8,8 @@ import {
   isCompactionMsg,
   isCompactionNotice,
   isCompactionTitle,
+  isOmpCompactCancelledError,
+  isOmpCompactNoOpError,
   isPiCompactTooSmallError,
   parseCompaction,
 } from './compaction';
@@ -226,6 +228,27 @@ describe('compaction parser and formatter', () => {
       expect(isCompactTooSmallMessage(COMPACT_TOO_SMALL_ZH)).toBe(true);
       expect(isCompactTooSmallMessage(COMPACT_TOO_SMALL_EN)).toBe(true);
       expect(isCompactTooSmallMessage('Pi compaction failed')).toBe(false);
+    });
+  });
+
+  describe('OMP 手动压缩 noop / 中止识别', () => {
+    it('★ noop 前缀锚定：两个官方变体都命中，失败前缀不误吞', () => {
+      // 引擎 `ManualCompactionNoOpError` 的两个已知构造点（常规 + 实验压缩路径）。
+      expect(isOmpCompactNoOpError('Nothing to compact (session too small)')).toBe(true);
+      expect(isOmpCompactNoOpError('Nothing to compact (session too small or already rolled over)')).toBe(true);
+      expect(isOmpCompactNoOpError('  Nothing to compact (session too small)\n')).toBe(true);
+      // 前缀位置挡住失败文案（红线：失败不得判成 noop）。
+      expect(isOmpCompactNoOpError('Compaction failed: Nothing to compact (session too small)')).toBe(false);
+      expect(isOmpCompactNoOpError(undefined)).toBe(false);
+      expect(isOmpCompactNoOpError('')).toBe(false);
+    });
+
+    it('★ 中止只认官方整串默认文案；带附加说明的一律按失败走', () => {
+      expect(isOmpCompactCancelledError('Compaction cancelled')).toBe(true);
+      expect(isOmpCompactCancelledError('  Compaction cancelled\n')).toBe(true);
+      expect(isOmpCompactCancelledError('Compaction cancelled (extra)')).toBe(false);
+      expect(isOmpCompactCancelledError('compaction cancelled')).toBe(false);
+      expect(isOmpCompactCancelledError(undefined)).toBe(false);
     });
   });
 });

@@ -246,6 +246,48 @@ export function isCompactTooSmallMessage(text: string | undefined): boolean {
   return value === COMPACT_TOO_SMALL_ZH || value === COMPACT_TOO_SMALL_EN;
 }
 
+/** OMP（oh-my-pi，Pi 同源分叉）手动压缩 noop 的引擎回执错误（`ManualCompactionNoOpError`）。
+ *  已知两个变体：`Nothing to compact (session too small)`（常规路径）与
+ *  `Nothing to compact (session too small or already rolled over)`（实验压缩路径）。
+ *  与 Pi 的整串精确匹配不同，这里**前缀锚定**：变体随引擎版本演化、开头语义稳定；
+ *  前缀位置本身挡住了 `Compaction failed: Nothing to compact …` 类失败文案（见上方
+ *  红线注释 —— 那种串属于失败，不得判成 noop）。 */
+export function isOmpCompactNoOpError(text: string | undefined): boolean {
+  return !!text && text.trim().startsWith('Nothing to compact');
+}
+
+/** OMP 手动压缩被中止的回执错误（`CompactionCancelledError` 的默认文案）。整串精确
+ *  匹配：引擎所有构造点都不带自定义 message，包装重抛（session-maintenance 的
+ *  cancelled 传递链）也只保留默认值；带附加说明的串一律按失败走，宁红不误灰。 */
+export function isOmpCompactCancelledError(text: string | undefined): boolean {
+  return text?.trim() === 'Compaction cancelled';
+}
+
+/** OMP 手动压缩失败回执三分类的**收尾计划**（`classifyOmpCompactRejection` 的产物）。
+ *  noop / cancelled 是引擎第一类结局（不是协议违约）：收 canceled 灰卡、不记
+ *  protocol-mismatch；区别在 noop 还要上抛中性文案（renderer 据此降级 info toast，
+ *  不冒认成功也不谎报失败），cancelled 静默返回（主动取消不是故障，卡面即全部真相）。 */
+export type OmpCompactRejection =
+  | { kind: 'noop'; card: readonly [string, string]; neutral: readonly [string, string] }
+  | { kind: 'cancelled'; card: readonly [string, string] }
+  | { kind: 'failed'; detail: string };
+
+/** OMP 手动压缩失败回执三分类（契约 349：绝不冒认成功）。文案随计划下发，
+ *  适配器侧不再各写一份。 */
+export function classifyOmpCompactRejection(detail: string): OmpCompactRejection {
+  if (isOmpCompactNoOpError(detail)) {
+    return {
+      kind: 'noop',
+      card: ['未发生压缩', 'No compaction happened'],
+      neutral: [COMPACT_TOO_SMALL_ZH, COMPACT_TOO_SMALL_EN],
+    };
+  }
+  if (isOmpCompactCancelledError(detail)) {
+    return { kind: 'cancelled', card: ['已中止压缩上下文', 'Context compaction aborted'] };
+  }
+  return { kind: 'failed', detail };
+}
+
 /**
  * 压缩卡的**通用结果标签**（不含任何诊断增量：无引擎原因、无路径、无错误码）。
  * 单一真源，供双端 `CompactionCard` 的「原因行」去重判据共用（契约 27 跨端共享纯逻辑）。

@@ -421,6 +421,7 @@ describe('OmpAdapter 上下文水位代际', () => {
     audit.mockRestore();
     void adapter.dispose();
   });
+
   it('assistant message_end 后立即刷新，不等 prompt_result 收尾', async () => {
     const { adapter, as, events, transport } = makeAdapter();
     transport.request = async (command) => {
@@ -1209,6 +1210,65 @@ describe('OmpAdapter 压缩卡标准指标形态', () => {
     expect(card?.status).toBe('completed');
     // 0 是「未知」而非「压了 0」→ 退化为纯标记（卡面不铺自相矛盾的前后对比）。
     expect(card?.title).toBe('已自动压缩上下文');
+    void adapter.dispose();
+  });
+});
+
+// ------------------------------------------------- 手动压缩三分类（响应归一）
+//
+// 引擎 RPC `compact` 的三类结局（session-maintenance → #dispatchSerialCommand 的
+// error 通道，错误原文无前缀）：成功带 `CompactionResult`；noop 抛
+// `ManualCompactionNoOpError`（"Nothing to compact (session too small[ or already
+// rolled over])"）；中止抛 `CompactionCancelledError`（默认文案 "Compaction
+// cancelled"）。旧实现把后两类一律收成 failed 红卡 + protocol-mismatch 审计 ——
+// noop 是引擎第一类结局而非协议违约，中止是主动取消而非故障；对齐 claude 的
+// canceled「未发生压缩」兜底与 PiAdapter 的中性文案上抛（→ info toast）。
+
+describe('OmpAdapter 手动压缩三分类', () => {
+  const compactCards = (events: EngineEvent[]): ToolUpsert[] =>
+    events.filter((e): e is ToolUpsert => e.type === 'tool.upsert' && e.toolKind === 'compact');
+
+  it('★ noop：canceled「未发生压缩」+ 中性文案上抛（renderer 降级 info toast）', async () => {
+    const { adapter, events, transport } = makeAdapter();
+    transport.request = async (cmd) => {
+      transport.requests.push(cmd);
+      // 实验压缩路径的变体：证明前缀锚定而非整串枚举。
+      return { success: false, error: 'Nothing to compact (session too small or already rolled over)' };
+    };
+    await expect(adapter.compact()).rejects.toThrow('会话内容太少，无需压缩');
+    const card = compactCards(events).at(-1);
+    expect(card?.status).toBe('canceled');
+    expect(card?.title).toBe('未发生压缩');
+    // noop 回合同样必须 background 收尾（渲染层不得拿旧水位重复触发自动压缩）。
+    expect(turnEnds(events).at(-1)).toMatchObject({ stopReason: 'background' });
+    void adapter.dispose();
+  });
+
+  it('★ 中止：canceled「已中止压缩上下文」，不上抛（主动取消不是故障）', async () => {
+    const { adapter, events, transport } = makeAdapter();
+    transport.request = async (cmd) => {
+      transport.requests.push(cmd);
+      return { success: false, error: 'Compaction cancelled' };
+    };
+    await expect(adapter.compact()).resolves.toBeUndefined();
+    const card = compactCards(events).at(-1);
+    expect(card?.status).toBe('canceled');
+    expect(card?.title).toBe('已中止压缩上下文');
+    expect(turnEnds(events).at(-1)).toMatchObject({ stopReason: 'background' });
+    void adapter.dispose();
+  });
+
+  it('★ 真失败：failed 红卡 + 引擎原文（绝不冒认成功）', async () => {
+    const { adapter, events, transport } = makeAdapter();
+    transport.request = async (cmd) => {
+      transport.requests.push(cmd);
+      return { success: false, error: 'summarizer unavailable' };
+    };
+    await expect(adapter.compact()).resolves.toBeUndefined();
+    const card = compactCards(events).at(-1);
+    expect(card?.status).toBe('failed');
+    expect(card?.title).toBe('summarizer unavailable');
+    expect(turnEnds(events).at(-1)).toMatchObject({ stopReason: 'background' });
     void adapter.dispose();
   });
 });

@@ -47,6 +47,7 @@ import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { shellCommandTitle } from '@shared/shellCommand';
 import { ompToolKind, ompToolTarget } from '@shared/ompTool';
 import { endsWithToolCallEcho } from '@shared/mdFence';
+import { classifyOmpCompactRejection } from '@shared/compaction';
 import {
   detectOmpTextToolTranscriptStall,
   TEXT_SINCE_TOOL_CAP,
@@ -60,7 +61,6 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { BackgroundLedger } from '../backgroundLedger';
-import { compactionCardTitleText } from '../compactionFormat';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { TurnUsageAccumulator } from '../turnUsage';
@@ -68,7 +68,6 @@ import {
   SettledTools,
   buildToolCard,
   buildToolContent,
-  syntheticCardId,
   type ToolCardContentInput,
 } from '../toolCard';
 import { prepareOmpPromptFrame, prepareOmpSteerFrame } from './outboundPayload';
@@ -91,6 +90,7 @@ import {
   type GenericQuestion,
 } from './askForm';
 import { OmpApprovalMode, approvalBucket } from './approvalMode';
+import { OmpCompactCards } from './compactCard';
 import { OmpHostToolsBridge, type HostMcpServerSpec, type HostToolCallOutcome } from './hostToolsBridge';
 import { OMP_ENGINE_ID, fetchOmpCatalogCached, ompAudit, ompSpawnEnv, resolveOmpCli } from './identity';
 import { OmpSubagentUsage } from './subagentUsage';
@@ -105,17 +105,6 @@ const CONTROL_REQUEST_TIMEOUT_MS = 60_000;
 
 /** 模型目录拉取超时（`get_available_models` 实测 1.65MB / 7 片，比特大但仍是控制面调用）。 */
 const CATALOG_REQUEST_TIMEOUT_MS = 45_000;
-
-/**
- * 压缩收尾补读「压缩后水位」的上界（`get_session_stats`）。
- *
- * omp 的两条压缩回执都只带 `tokensBefore`（手动 `CompactionResult` 无 `tokensAfter`、
- * 自动 `auto_compaction_end.result` 同 —— 32 报告 §06c / 28 号 §5），压缩后读数只能靠
- * 压缩边界之后的一次 `contextUsage` 补读。**不能沿用控制面 60s**：补读挡在「收卡」与
- * 「压缩回合收尾」之前，引擎半死时会让卡片一直转圈 —— 读不到就退化（标题只报前值），
- * 绝不拿超时换一张卡在 in_progress 的僵尸卡（契约 349）。
- */
-const COMPACT_AFTER_READ_TIMEOUT_MS = 10_000;
 
 /**
  * 后台账「异步工作」合成 key（`rpc:async:<gen>`）的**绝对生命周期上界**（红线 2：任何
@@ -167,6 +156,8 @@ const GENERATION_FAILED_RE = /Generation failed with finish reason:\s*(MALFORMED
  *     覆盖）、`tool_stream_update`（`tool_execution_update` 才是工具卡的权威增量通道）、
  *     `advisor_*` / `ttsr_triggered` / `irc_message` / `cache_warming_*` /
  *     `config_warnings_changed`（均无对应 UI 面）。
+ *   · **手动压缩的事件对面**（`manual_compaction_start` / `manual_compaction_end`）：卡片
+ *     终态以串行 RPC 响应为单一真源（见 `compact()`），接线事件会双源驱动同一张卡。
  *
  * `todo_auto_clear` 在 18.8.7 **没有 emitter**（只有类型与消费方，全 raw 0 帧，32 报告 §26
  * 修正 M4）→ 结构上不可达；`todo_reminder`（活的 todo 轴）已在 `handleFrame` 里真接线
@@ -185,6 +176,8 @@ const DEFERRED_FRAMES = new Set<string>([
   'cache_warming_start',
   'cache_warming_end',
   'config_warnings_changed',
+  'manual_compaction_start',
+  'manual_compaction_end',
   'btw_delta',
   'btw_record',
   'live_phase',
@@ -973,7 +966,8 @@ export class OmpAdapter implements EngineAdapter {
   /** 在途宿主工具调用，键 = `host_tool_call.id`。 */
   private readonly pendingHostCalls = new Map<string, PendingHostCall>();
 
-  private compactCardId: { turnId: number; id: string } | undefined;
+  /** 压缩卡机械（卡片 id 记忆化 + 自动压缩终态映射 + 收卡补读，见 ./compactCard）。 */
+  private readonly compactCards: OmpCompactCards;
 
   constructor(
     private readonly opts: OmpAdapterOptions,
@@ -1003,6 +997,13 @@ export class OmpAdapter implements EngineAdapter {
       },
       { pendingChannel: false },
     );
+    this.compactCards = new OmpCompactCards({
+      emit: (event) => this.emit(event),
+      turnId: () => (this.activeTurn ? this.activeTurn.id : this.ensureTurn(false)),
+      cardOpts: () => ({ cwd: this.opts.cwd, settled: this.settledTools }),
+      windows: () => ({ engine: this.engineContextWindow, fallback: this.fallbackContextWindow }),
+      refreshUsage: (timeoutMs) => this.refreshContextUsage(undefined, timeoutMs),
+    });
     this.commandsReady = new Promise<void>((resolve) => {
       this.resolveCommandsReady = resolve;
     });
@@ -1555,39 +1556,46 @@ export class OmpAdapter implements EngineAdapter {
     this.emit({ type: 'usage.update', used: this.lastUsage.used, size });
   }
 
-  /** 手动上下文压缩（RPC `compact` 命令）。手动路径**零事件审计**（32 报告 §06c），
-   *  故「命令发起即起跑」、成败由响应归一（契约 349：失败必须收 failed，绝不冒认成功）。
-   *  压缩回合以 `stopReason:'background' + backgroundKind:'compact'` 收尾——否则渲染层
-   *  拿旧 usage 重复触发自动压缩 → 死循环。 */
+  /** 手动上下文压缩（RPC `compact` 命令）。卡片终态以**串行 RPC 响应为单一真源**
+   *  （零事件审计设计，32 报告 §06c；引擎同时推的 `manual_compaction_*` 事件帧不投，
+   *  见 DEFERRED_FRAMES 注），「命令发起即起跑」、结局由响应三分类归一（判别与文案在
+   *  @shared/compaction；契约 349：绝不冒认成功）。压缩回合以 `stopReason:'background'
+   *  + backgroundKind:'compact'` 收尾——否则渲染层拿旧 usage 重复触发自动压缩 → 死循环。 */
   async compact(): Promise<void> {
     const transport = this.requireTransport();
     const existing = this.activeTurn;
     const turnId = existing ? existing.id : this.openTurn(false);
-    const cardId = this.compactCardIdFor(turnId);
+    const cardId = this.compactCards.idFor(turnId);
     const closeTurn = (): void => {
       if (!existing) this.settleTurn('background', { backgroundKind: 'compact', backgroundPending: false });
     };
-    this.emitCompactCard(turnId, cardId, 'in_progress', L('正在压缩上下文…', 'Compacting context…'));
+    this.compactCards.emit(turnId, cardId, 'in_progress', L('正在压缩上下文…', 'Compacting context…'));
     const res = await transport.request({ type: 'compact' }, { timeoutMs: OMP_NO_TIMEOUT }).catch((err: unknown) => {
       const detail = err instanceof Error ? err.message : String(err);
-      this.emitCompactCard(turnId, cardId, 'failed', detail);
+      this.compactCards.emit(turnId, cardId, 'failed', detail);
       closeTurn();
       throw err instanceof Error ? err : new Error(detail);
     });
     if (res.success !== true) {
       const detail = str(res.error) ?? L('压缩失败', 'Compaction failed');
-      ompAudit('protocol-mismatch', 'compact-rejected', detail);
-      this.emitCompactCard(turnId, cardId, 'failed', detail);
+      const rejection = classifyOmpCompactRejection(detail);
+      if (rejection.kind !== 'failed') {
+        this.compactCards.emit(turnId, cardId, 'canceled', L(...rejection.card));
+        closeTurn();
+        if (rejection.kind === 'noop') throw new Error(L(...rejection.neutral));
+        return;
+      }
+      ompAudit('protocol-mismatch', 'compact-rejected', rejection.detail);
+      this.compactCards.emit(turnId, cardId, 'failed', rejection.detail);
       closeTurn();
       return;
     }
     const before = num(isRecord(res.data) ? res.data.tokensBefore : undefined);
-    // 压缩后水位**必须补读**：回执只有 `tokensBefore`，不补读卡面就只剩「压缩前 N」，
-    // 双端标准的 `before (pct) → after (pct) · 释放 X` 与右侧「−X 已释放」全部缺席。
-    // compact 是串行阻塞命令（28 号 §1.3：响应到达即压缩已提交），紧随其后的
-    // `contextUsage` 就是压缩后真值（28 号 §5：与 entry.tokensAfter 精确相等或差几十）。
-    const after = await this.refreshContextUsage(undefined, COMPACT_AFTER_READ_TIMEOUT_MS);
-    this.emitCompactCard(turnId, cardId, 'completed', this.compactionCardTitle(before, after, false));
+    // 压缩后水位**必须补读**：回执只有 `tokensBefore`，双端标准形态的
+    // `before (pct) → after (pct) · 释放 X` 全靠这次补读（28 号 §5：compact 是串行
+    // 阻塞命令，响应到达即压缩已提交，紧随其后的 contextUsage 就是压缩后真值）。
+    const after = await this.compactCards.readAfter();
+    this.compactCards.emit(turnId, cardId, 'completed', this.compactCards.titleFor(before, after, false));
     closeTurn();
   }
 
@@ -1762,10 +1770,10 @@ export class OmpAdapter implements EngineAdapter {
         this.onSessionSettled();
         return;
       case 'auto_compaction_start':
-        this.onAutoCompactionStart(frame);
+        this.compactCards.onAutoStart(frame);
         return;
       case 'auto_compaction_end':
-        this.onAutoCompactionEnd(frame);
+        this.compactCards.onAutoEnd(frame);
         return;
       case 'extension_ui_request':
         this.onExtensionUiRequest(frame);
@@ -3921,40 +3929,6 @@ export class OmpAdapter implements EngineAdapter {
       });
   }
 
-  private onAutoCompactionStart(frame: OmpFrame): void {
-    const turnId = this.compactionTurnId();
-    this.emitCompactCard(turnId, this.compactCardIdFor(turnId), 'in_progress', L('自动压缩上下文…', 'Auto-compacting context…'), {
-      reason: str(frame.reason),
-    });
-  }
-
-  private onAutoCompactionEnd(frame: OmpFrame): void {
-    const turnId = this.compactionTurnId();
-    const cardId = this.compactCardIdFor(turnId);
-    const result = isRecord(frame.result) ? frame.result : undefined;
-    const before = result ? num(result.tokensBefore) : undefined;
-    if (frame.aborted === true) {
-      this.emitCompactCard(turnId, cardId, 'canceled', L('自动压缩已中止', 'Auto-compaction aborted'));
-      void this.refreshContextUsage(undefined);
-      return;
-    }
-    if (str(frame.errorMessage)) {
-      this.emitCompactCard(turnId, cardId, 'failed', str(frame.errorMessage)!);
-      void this.refreshContextUsage(undefined);
-      return;
-    }
-    // 成功：先补读压缩后水位再收卡（`auto_compaction_end.result` 同样只有 tokensBefore）。
-    // 收卡用**帧到达时**的 turnId/cardId —— 补读期间回合可能已被下一帧推进。
-    void (async () => {
-      const after = await this.refreshContextUsage(undefined, COMPACT_AFTER_READ_TIMEOUT_MS);
-      this.emitCompactCard(turnId, cardId, 'completed', this.compactionCardTitle(before, after, true));
-    })();
-  }
-
-  private compactionTurnId(): number {
-    return this.activeTurn ? this.activeTurn.id : this.ensureTurn(false);
-  }
-
   // ---- 审批 / 提问
 
   private onExtensionUiRequest(frame: OmpFrame): void {
@@ -4998,53 +4972,6 @@ export class OmpAdapter implements EngineAdapter {
 
   private emitModes(): void {
     this.emit({ type: 'modes.update', current: this.approvalMode.mode, available: AVAILABLE_MODES, planMode: false });
-  }
-
-  /**
-   * 压缩卡标题 —— 双端 `CompactionCard` 认的**标准指标形态**
-   * （`已压缩上下文：310k (31.0%) → 24.3k (2.4%) · 释放 286k (28.6%)`）。
-   *
-   * 旧实现只写「压缩前 N tokens」：`parseCompaction` 拿不到 before/after 就落无指标
-   * 兜底 —— 卡面既没有「−X 已释放」也没有前后对比行，兜底正文还会把标题再铺一遍
-   * （2026-10-26 用户报障：omp 压缩卡只剩「已压缩上下文（压缩前 310210 tokens）」，
-   * 与其它引擎的标准形态不一致）。定型策略（含 after 缺席 / `tokensBefore:0` 的退化）
-   * 在共享叶子模块 `compactionCardTitleText`，本处只补引擎自己的窗口口径。
-   */
-  private compactionCardTitle(before: number | undefined, after: number | undefined, isAuto: boolean): string {
-    return compactionCardTitleText(
-      before,
-      after,
-      this.engineContextWindow || this.fallbackContextWindow || undefined,
-      isAuto,
-    );
-  }
-
-  private emitCompactCard(
-    turnId: number,
-    cardId: string,
-    status: ToolCallStatus,
-    title: string,
-    extra?: { reason?: string },
-  ): void {
-    const card = buildToolCard(
-      {
-        turnId,
-        toolCallId: cardId,
-        title,
-        toolKind: 'compact',
-        status,
-        ...(extra?.reason ? { content: buildToolContent({ text: extra.reason }) } : {}),
-      },
-      { cwd: this.opts.cwd, settled: this.settledTools },
-    );
-    if (card) this.emit(card);
-  }
-
-  private compactCardIdFor(turnId: number): string {
-    if (this.compactCardId?.turnId === turnId) return this.compactCardId.id;
-    const id = syntheticCardId('compact');
-    this.compactCardId = { turnId, id };
-    return id;
   }
 
   /** 发错误事件。`transient` 是**三态**：true = 显式可重试，false = 显式**不可**重试
