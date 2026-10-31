@@ -18,10 +18,11 @@
  */
 
 import { lstatSync, statSync } from "node:fs";
-import { isAbsolute, relative, sep } from "node:path";
+import { isAbsolute } from "node:path";
 
 import type { FsGuardRule } from "@shared/types";
 
+import { isPathWithin } from "../util/pathFlavor";
 import { assertFsEditAllowed, realpathResolved } from "../fs/guard";
 
 export type UploadDenyReason =
@@ -72,20 +73,6 @@ function validRoots(roots: readonly string[]): string[] {
 }
 
 /**
- * 严格包含判定：用 `path.relative` 逐段比较，**只在 Windows 忽略大小写**。
- *
- * 不能复用 `@shared/localLinks.isPathInside`：它对所有平台无条件 `.toLowerCase()`，
- * 在大小写敏感的 Linux 上会把 `/tmp/Root` 与 `/tmp/root` 当成同一根，导致界外
- * 文件被放行。`path.win32.relative` 自身按 Windows 语义忽略大小写，POSIX
- * `path.relative` 保持精确大小写 —— 正好满足平台差异。
- */
-function isInsideRoot(path: string, root: string): boolean {
-  const rel = relative(root, path);
-  if (rel === "") return true;
-  return !isAbsolute(rel) && rel !== ".." && !rel.startsWith(`..${sep}`);
-}
-
-/**
  * 上传准入判定（spec §5.8 七步，顺序不可换）。
  *
  * `raw` 必须是用户/agent 原样给的绝对路径；返回的 `realPath` 是本次判定采用的
@@ -127,8 +114,8 @@ export function admitUploadPath(
   }
 
   // 5) 真实路径必须落在某个有效根内（realpath 后比对，`..`/父级链接逃逸无效）。
-  //    严格按 path.relative 逐段判定，Linux 大小写敏感；Windows 由 win32 语义忽略大小写。
-  if (!roots.some((root) => isInsideRoot(real, root))) {
+  //    共享 pathFlavor.isPathWithin：Windows 形态大小写不敏感，POSIX 保留大小写。
+  if (!roots.some((root) => isPathWithin(real, root))) {
     return { ok: false, reason: "outside" };
   }
 

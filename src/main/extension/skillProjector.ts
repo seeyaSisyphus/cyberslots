@@ -10,11 +10,13 @@
  *    绝不覆盖、绝不删除用户文件；
  *  - origin 自证两路：symlink 以「链接目标 realpath 解析进 managedRoot/」
  *    自证；copy 以目录内 .cyberslots-origin.json 的 managedId 自证；
- *  - 所有路径比较 path.resolve 后 win32 小写化（盘符/大小写差异不误判）。
+ *  - 所有路径比较走 `util/pathFlavor` 的词法身份键（Windows 形态大小写不敏感、
+ *    POSIX 保留大小写）；realpath 结果再经 `util/pathIdentity` 剥 extended-length
+ *    前缀，盘符/大小写差异不误判。
  */
 
 import { promises as fs } from 'node:fs';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import type {
   ManagedSkillEntry,
@@ -24,6 +26,7 @@ import type {
 } from '@shared/types';
 
 import { computeContentHash, copyDirFiltered, ORIGIN_MARKER } from './skillStore';
+import { isPathWithinIdentity } from '../util/pathIdentity';
 
 /** 目标 skills 根目录解析器：生产侧由 skillService 用 homedir/codexHomeDir/
  *  kimiHomeDir 构建；测试注入临时目录。 */
@@ -58,20 +61,6 @@ export function defaultSkillTargetDir(homeDir: string, codexHome: string, kimiHo
   };
 }
 
-/** 路径比较归一化：resolve 后 win32 小写化。 */
-function normPath(p: string): string {
-  const r = resolve(p);
-  return process.platform === 'win32' ? r.toLowerCase() : r;
-}
-
-/** child 是否在 root 之内（root 本身或其下；尾随分隔符前缀比较，
- *  防 `/a/root2` 误命中 `/a/root` 前缀）。 */
-function isUnder(child: string, root: string): boolean {
-  const c = normPath(child);
-  const r = normPath(root);
-  return c === r || c.startsWith(r.endsWith(sep) ? r : r + sep);
-}
-
 /** origin 自证：dest 是否「本投影器为 managedId 所建」。
  *  symlink/junction → realpath 解析进 managedRoot 即 true（悬空链接无法
  *  自证，按外来处理）；真实目录 → 读 .cyberslots-origin.json 比对
@@ -85,7 +74,9 @@ export async function verifyOrigin(destDir: string, managedRoot: string, managed
   }
   if (st.isSymbolicLink()) {
     try {
-      return isUnder(await fs.realpath(destDir), managedRoot);
+      // realpath 结果可能带 extended-length 前缀，身份键统一剥离后再判包含
+      // （见 util/pathIdentity；`/a/root2` 不会命中 `/a/root`）。
+      return isPathWithinIdentity(await fs.realpath(destDir), managedRoot);
     } catch {
       return false;
     }

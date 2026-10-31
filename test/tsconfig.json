@@ -6,6 +6,10 @@
   "compilerOptions": {
     "noEmit": true,
     "composite": false,
+    // 平台入口测试 import 的是 scripts/*.mjs（无 .d.ts）：allowJs 让 tsc 从真实 JS 源取
+    // 导出类型，而不是把整个模块判成隐式 any（TS7016）。checkJs 保持关闭：不替脚本本身
+    // 开类型档位，只保证测试侧的调用面对得上。
+    "allowJs": true,
     // 跨端 parity 用例会把 mobile/src 组件拉进本 program。mobile/tsconfig.json 是
     // 独立配置（不继承 tsconfig.base.json），从未开启 noUncheckedIndexedAccess；
     // 若这里沿用 web 的更严档位，就是替移动端重开一批它从未承诺过的存量错误
@@ -17,6 +21,15 @@
   "include": [
     "streamKernel.imports.test.ts",
     "transcriptCrossEnd.parity.test.tsx",
+    // 跨端应用服务结构契约：AST 读真实 ipc/rpcHandler/index/remoteService 源码。
+    "crossEndApplication.contract.test.ts",
+    // 跨平台结构契约：校验定向清单、package/gates/CI 接线、叶子无 electron 与自启动门面。
+    "platformArchitecture.contract.test.ts",
+    // 平台入口的行为契约：dev 启动器 / 打包目标参数 / 占用闸口（含真实 symlink 入口判定）。
+    // 不含这三条时它们只经 esbuild 转译，类型漂移（如 .mjs 导出改名）不会在 typecheck 里红。
+    "devLauncher.test.ts",
+    "packTarget.test.ts",
+    "lockGuard.test.ts",
     // 桌面宿主全局（window.cyberslots）：守卫会经 renderer 组件间接引用它。
     "../src/preload/index.d.ts",
     // 移动端构建期全局（__BUILD_AT__）与 vite/client 类型：同上，经 mobile 组件间接引用。

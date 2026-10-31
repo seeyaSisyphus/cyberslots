@@ -1,6 +1,8 @@
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
@@ -20,6 +22,9 @@ import {
   probeRenameLocks,
   probeTargets,
 } from '../scripts/lock-guard.mjs';
+import { PACK_TARGETS } from '../scripts/pack-target.mjs';
+
+const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 /**
  * lock-guard 契约：判「打包目标目录是否被占用」。
@@ -57,9 +62,10 @@ function makeRepo({ output = 'dist', yml = true } = {}) {
 }
 
 /** 注入式进程清单（不碰真机进程表，判定必须可复现）。 */
-const withProcesses = (processes) => () => ({ processes, error: null, note: [] });
+type FakeProc = { pid?: number; name?: string; path?: string };
+const withProcesses = (processes: Array<FakeProc | null | undefined>) => () => ({ processes, error: null, note: [] });
 
-const proc = (pid, path, name = 'x') => ({ pid, name, path });
+const proc = (pid: number, path: string, name = 'x') => ({ pid, name, path });
 
 describe('lock-guard：打包目标目录占用判据', () => {
   describe('decideOutputDirOccupancy（纯决策：目录内才算占用）', () => {
@@ -144,6 +150,116 @@ describe('lock-guard：打包目标目录占用判据', () => {
     });
   });
 
+  /**
+   * 公共配置下沉后 `directories.output` 只写在 electron-builder-base.yml，平台文件只剩
+   * `extends`。旧实现只读平台文件 → 读不到 output → 恰好回落 `dist`，与当前 base 相同，
+   * 所以**现在全绿、换目录即假绿**（契约 340）。这组用例锁「沿真实 extends 字符串解析」。
+   */
+  describe('输出目录沿 extends 链解析（契约 340）', () => {
+    const withConfig = (files: Record<string, string>) => {
+      const root = mkdtempSync(join(tmpdir(), 'cs-lockguard-extends-'));
+      for (const [name, body] of Object.entries(files)) {
+        const abs = join(root, name);
+        mkdirSync(dirname(abs), { recursive: true });
+        writeFileSync(abs, body);
+      }
+      return root;
+    };
+
+    it('★ 父配置的 directories.output 必须被继承（旧实现回落 dist 会在此红）', () => {
+      const root = withConfig({
+        'electron-builder.yml': 'extends: electron-builder-base.yml\nwin:\n  target: []\n',
+        'electron-builder-base.yml': 'directories:\n  output: distBase\n',
+      });
+      try {
+        expect(outputDirFromConfig(root)).toBe('distBase');
+        expect(appOutDirFrom(root).endsWith(join('distBase', 'win-unpacked'))).toBe(true);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('多级 extends 递归解析；就近声明覆盖父配置', () => {
+      const root = withConfig({
+        'electron-builder.yml': 'extends: mid.yml\n',
+        'mid.yml': 'extends: electron-builder-base.yml\n',
+        'electron-builder-base.yml': 'directories:\n  output: distBase\n',
+      });
+      try {
+        expect(outputDirFromConfig(root)).toBe('distBase');
+        writeFileSync(join(root, 'mid.yml'), 'directories:\n  output: distMid\nextends: electron-builder-base.yml\n');
+        expect(outputDirFromConfig(root)).toBe('distMid');
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('★ extends 相对**项目根**解析（与 app-builder-lib loadParentConfig 同口径）', () => {
+      const root = withConfig({
+        'electron-builder-base.yml': 'directories:\n  output: distBase\n',
+        'configs/electron-builder-base.yml': 'directories:\n  output: distWrong\n',
+        'configs/electron-builder.yml': 'extends: electron-builder-base.yml\n',
+      });
+      try {
+        // builder 用 path.resolve(projectDir, spec)，不是相对当前配置文件目录：
+        // 子目录配置必须认根 base（distBase），不能按 configs/ 找同名父配置（distWrong）。
+        expect(outputDirFromConfig(root, { configFile: 'configs/electron-builder.yml' })).toBe('distBase');
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('★ 父配置缺失 → 抛错（不得静默回落 dist 去探错目录）', () => {
+      const root = withConfig({ 'electron-builder.yml': 'extends: nope.yml\n' });
+      try {
+        expect(() => outputDirFromConfig(root)).toThrow(/nope\.yml/u);
+        expect(() => outputDirFromConfig(root)).toThrow(/读不到/u);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('★ extends 成环 → 抛错并点名环（不得无限递归/静默回落）', () => {
+      const root = withConfig({
+        'electron-builder.yml': 'extends: a.yml\n',
+        'a.yml': 'extends: b.yml\n',
+        'b.yml': 'extends: a.yml\n',
+      });
+      try {
+        expect(() => outputDirFromConfig(root)).toThrow(/成环/u);
+        expect(() => outputDirFromConfig(root)).toThrow(/a\.yml/u);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('extends 形态不受支持（数组 / 空值）→ fail closed', () => {
+      const root = withConfig({ 'electron-builder.yml': 'extends:\n  - a.yml\n' });
+      try {
+        expect(() => outputDirFromConfig(root)).toThrow(/不受支持/u);
+        writeFileSync(join(root, 'electron-builder.yml'), 'extends:\n');
+        expect(() => outputDirFromConfig(root)).toThrow(/不受支持/u);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('★ 当前真实两份配置：解析结果与 electron-builder getConfig 的有效配置一致', async () => {
+      const { getConfig } = createRequire(import.meta.url)('app-builder-lib/out/util/config/config.js') as {
+        getConfig: (projectDir: string, configPath: string | null, configFromOptions: null) => Promise<{
+          directories?: { output?: string };
+        }>;
+      };
+      for (const target of Object.values(PACK_TARGETS)) {
+        const config = await getConfig(ROOT, target.configFile, null);
+        expect(config.directories?.output, `${target.configFile} 的有效配置没有 directories.output`).toBeTruthy();
+        expect(outputDirFromConfig(ROOT, { configFile: target.configFile }), `${target.configFile} 的输出目录与 builder 解析不一致`).toBe(
+          config.directories?.output,
+        );
+      }
+    });
+  });
+
   describe('parseProcessList（解析 PowerShell 清单）', () => {
     it('0 / 1 / N 条都要能解析（ConvertTo-Json 单条不是数组）', () => {
       expect(parseProcessList('')).toEqual([]);
@@ -222,7 +338,7 @@ describe('lock-guard：打包目标目录占用判据', () => {
   });
 
   describe('evaluateOccupancy（判定出口）', () => {
-    const report = (over) => ({
+    const report = (over: Record<string, unknown>) => ({
       outDir: 'D:\\repo\\dist\\win-unpacked',
       exists: true,
       occupants: [],
@@ -288,9 +404,9 @@ describe('lock-guard：打包目标目录占用判据', () => {
     it('★ 空闲时放行：目录外进程 + 无锁文件 → 不抛，且自陈覆盖面（契约 205 ③）', () => {
       const { root } = makeRepo();
       try {
-        const lines = [];
+        const lines: string[] = [];
         const collect = withProcesses([proc(7, process.execPath, 'node')]);
-        const r = assertOutputDirFree(root, { collect, log: (m) => lines.push(String(m)) });
+        const r = assertOutputDirFree(root, { collect, log: (m: unknown) => lines.push(String(m)) });
         expect(r.occupants).toEqual([]);
         expect(lines.join('\n')).toMatch(/目标目录空闲：比对 1 条进程、探测 \d+ 个文件/u);
       } finally {
@@ -371,7 +487,10 @@ describe('lock-guard：打包目标目录占用判据', () => {
         expect(list).toContain('locales/en-US.pak');
         expect(list).toContain('resources/relay-server/relay.js');
       }
-      expect(probeNestedFiles('plan9')).toEqual(win); // 未知平台回落 Windows，不静默给空表
+      // 未知平台必须 fail closed（与 packTargetFor 同口径）：回落 Windows 表等于拿错误的
+      // 探测面探未知平台产物，探测面全 miss 时闸口照样报通过。
+      expect(() => probeNestedFiles('plan9')).toThrow(/未知打包平台：plan9/u);
+      expect(() => appOutDirFrom(resolve('/repo'), { platform: 'plan9' })).toThrow(/未知打包平台：plan9/u);
     });
 
     it('★ Linux 占用必须阻断：进程正从 <output>/linux-unpacked 运行 → 抛错（此前探的是 win-unpacked → 假绿）', () => {

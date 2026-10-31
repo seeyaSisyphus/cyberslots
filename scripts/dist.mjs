@@ -172,8 +172,16 @@ const TARGET_ARGS = process.argv.slice(2).filter(
 /**
  * 目标平台（默认 Windows；`--linux` 切 Linux）。配置 / appOutDir / 探测面 / 完整性判据全部
  * 从它派生 —— 单一真源在 `scripts/pack-target.mjs`，绝不在这里另写一份平台判断。
+ * 参数不合法（未登记平台 / 冲突旗标）在**任何闸口与构建之前**停下：打印干净的错误而不是
+ * 让未捕获异常带着栈从后面冒出来（fail closed，绝不静默按 Windows 打）。
  */
-const TARGET = resolvePackTarget(TARGET_ARGS);
+let TARGET;
+try {
+  TARGET = resolvePackTarget(TARGET_ARGS);
+} catch (err) {
+  console.error(`\n[dist] ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+}
 /** 发布态入口 = 除 --dir（开发自测）之外的一切。 */
 const RELEASE_ENTRY = !TARGET_ARGS.includes('--dir');
 
@@ -385,7 +393,17 @@ const REQUIRED_UNPACKED_ENTRIES = TARGET.nativeUnpackedEntries;
 
 function verifyArtifact() {
   const outDir = appOutDirFrom(ROOT, TARGET);
-  if (!existsSync(outDir)) return;
+  const rerun = TARGET.platform === DEFAULT_PACK_TARGET.platform ? 'npm run pack:dir' : 'npm run pack:dir:linux';
+  // 打包刚跑完就必须有产物目录 —— 不存在说明 builder 没产出目标平台的解包目录（配置选错 /
+  // 目标被吞掉 / 目录被清理），**不是**「无需校验」。曾经这里直接 return，缺产物一律绿：
+  // 打包失败也报 done，下游把空产物当成功产物发出去。
+  if (!existsSync(outDir)) {
+    throw new Error(
+      `产物目录不存在：${outDir}（${TARGET.label}，配置 ${TARGET.configFile}）——打包没有产出目标平台的解包目录，` +
+        `不能按成功处理。请检查 ${TARGET.configFile} 与其 extends 的父配置里的 directories.output、` +
+        `builder 是否真的带上了 ${TARGET.builderFlag}，然后重跑 ${rerun}`,
+    );
+  }
   const missing = [TARGET.executableName, ...REQUIRED_RUNTIME_FILES].filter((f) => !existsSync(join(outDir, f)));
   missing.push(...REQUIRED_UNPACKED_ENTRIES.filter((f) => !existsSync(join(outDir, f))));
   // locales 非空：半拷贝时它常是空目录（好产物 55 个 .pak）。
@@ -405,8 +423,7 @@ function verifyArtifact() {
   ]
     .filter(Boolean)
     .join('；');
-  const rerun = TARGET.platform === DEFAULT_PACK_TARGET.platform ? 'npm run pack:dir' : 'npm run pack:dir:linux';
-  throw new Error(`产物不完整（${detail}）——多半是上一次打包被中断留下的半拷贝目录。请重跑 ${rerun}`);
+  throw new Error(`产物不完整（${outDir}：${detail}）——多半是上一次打包被中断留下的半拷贝目录。请重跑 ${rerun}`);
 }
 
 try {

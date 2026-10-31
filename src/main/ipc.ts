@@ -14,7 +14,6 @@ import { IPC } from '@shared/ipc';
 import { isErrorToolResultText, validateProposal } from '@shared/skillProposal';
 import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineCliUpdateProgress, EngineCliUpdateResult, EngineConfigsSnapshot, EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { DirectUsageRecorder } from './usage/directUsage';
-import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig } from '@shared/race';
 import type { SessionManager } from './engine/SessionManager';
 import type { BrowserService } from './browser/BrowserService';
@@ -44,14 +43,15 @@ import { invalidateFailedCliVersionProbes } from './engine/cliVersionProbe';
 import { inspectDataDir, migrateDataDir, scheduleOldDataDirRemoval, setDataDir } from './config/dataDir';
 import { isRaceActive } from '@shared/race';
 import { imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
-import { builtinAgentSwitchEngines, builtinAgentTakeoverEngines, changedSubagentRoleEngines } from '@shared/subagentPresets';
-import { resolveHiddenModelsDeltaPatch, type SettingsWritePatch } from '@shared/remote';
+import type { SettingsWritePatch } from '@shared/remote';
+import { createApplicationServices, type ApplicationServices } from './composition/application';
 import { invalidateStorageUsage, scanStorageUsage } from './storage/storageUsage';
 import { fetchOmpCatalogCached } from './engine/ompShared/resolveOmp';
 import { fetchAntigravityCatalog } from './engine/antigravity/resolveAntigravity';
 import { listAgyAccounts, listAgyImportCandidates, importAgyAccounts, importAgyAccountsFromFile, removeAgyAccount, switchAgyAccount, queryAgyQuota, queryActiveAgyQuota } from './engine/antigravity/agyAccounts';
 import { applyWindowTheme } from './windowTheme';
-import { clampZoom, loginItemStatus, setLoginItemEnabled, setZoomFactor } from './windowState';
+import { clampZoom, setZoomFactor } from './windowState';
+import { loginItemStatus, setLoginItemEnabled } from './platform/autostart';
 import { contextMenuLabel, disableContextMenu, enableContextMenu, getContextMenuStatus } from './platform/contextMenu';
 import { copyEntry, createEntry, deleteEntry, detectOpeners, gitBaseContent, gitStatusWithIgnored, importPaths, isDirectory, listTree, moveEntry, openIn, pathExists, readFilePreview, renameEntry, resolveSessionWorkspaceFile, saveTempAttachment, searchWorkspaceText, writeFileChecked } from './fs/fsService';
 import { replaceWorkspaceText } from './fs/fsReplace';
@@ -67,7 +67,7 @@ import { holidayCalendar, holidayCalendarStatus, refreshHolidayCalendar } from '
 import { queryOmpQuota } from './usage/ompQuota';
 import { generateTitle } from './titleGen';
 import { explainScript } from './scriptExplain';
-import { L, setMainLang } from './i18n';
+import { L } from './i18n';
 import { notificationCenter } from './notify/NotificationCenter';
 import { log, logDir, writeRendererLogs, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { loadOutbox, saveOutbox } from './outbox';
@@ -203,7 +203,27 @@ export function registerIpc(
   onEngineCliUpdateOutcome?: (outcome: EngineCliUpdateResult) => void,
   /** 升级实时进度出口（推渲染层）：阶段 / 字节 / 速度 / ETA。 */
   onEngineCliUpdateProgress?: (progress: EngineCliUpdateProgress) => void,
+  /** 应用服务层实例（桌面 IPC 与手机 RPC 共用的唯一业务实现）。
+   *
+   *  生产入口由 `index.ts` 显式注入同一实例；缺省时走 `composition/application`
+   *  的同一工厂（仅供测试/容错构造），**不得**在这里另写一份业务逻辑。 */
+  application?: ApplicationServices,
 ): void {
+  // 唯一装配点：缺省时**懒建**。注册期不调用工厂 —— 生产入口恒显式注入，
+  // 测试/容错构造则等真正读取某个服务时才落一次，避免注册阶段提前求值副作用。
+  let fallbackApplications: ApplicationServices | undefined;
+  const fallback = (): ApplicationServices =>
+    (fallbackApplications ??= createApplicationServices({
+      settings, sessions, cron, race, notifications: notificationCenter(),
+    }));
+  const apps: ApplicationServices = application ?? {
+    get settings() {
+      return fallback().settings;
+    },
+    get sessionLifecycle() {
+      return fallback().sessionLifecycle;
+    },
+  };
   // 内置浏览器（web:* 域，自带 ipcMain.handle 注册；cwdOf 解析会话工程根）。
   if (webBrowser) registerWebBrowserIpc(webBrowser, (id) => sessions.cwdOf(id) ?? '');
   // 外部窗口批注（来源 2 无 CDP 降级形态）：desktopCapturer 枚举 + 整窗截图，无服务依赖。
@@ -280,14 +300,10 @@ export function registerIpc(
   handle(IPC.sessionRename, (_e, sessionId: string, title: string) =>
     sessions.rename(sessionId, title),
   );
-  handle(IPC.sessionDelete, (_e, sessionId: string, opts?: { worktreeForce?: boolean }) => {
-    notificationCenter().markReadForSession(sessionId);
-    // 删除对话时级联清理其绑定的定时任务，避免孤儿任务向已删会话里发。
-    cron.deleteBySession(sessionId);
-    // 级联清掉赛马侧可能残留的后台挂起标记（同 cron 级联模式）。
-    race.onSessionDeleted(sessionId);
-    return sessions.delete(sessionId, opts);
-  });
+  handle(IPC.sessionDelete, (_e, sessionId: string, opts?: { worktreeForce?: boolean }) =>
+    // 级联（通知→定时任务→赛马标记→会话本体）收口在应用服务层，与手机 RPC 同一实现。
+    apps.sessionLifecycle.delete(sessionId, opts),
+  );
   // worktree 开关可用性预查：工作区按实体目录集逐目录判定，项目按 cwd。
   handle(IPC.worktreeInspect, (_e, req: WorktreeInspectRequest) => {
     const ws = req.workspaceId ? settings.get().workspaces.find((w) => w.id === req.workspaceId) : undefined;
@@ -403,12 +419,10 @@ export function registerIpc(
     // 会话被查看/标记已读 = 关联通知在源头上已消费，通知中心同步回显。
     notificationCenter().markReadForSession(sessionId);
   });
-  handle(IPC.sessionSetArchived, (_e, sessionId: string, archived: boolean) => {
-    sessions.setArchived(sessionId, archived);
-    if (archived) notificationCenter().markReadForSession(sessionId);
-    // 归档不删任务：只暂停/恢复绑定到该会话的定时任务调度。
-    cron.setSessionArchived(sessionId, archived);
-  });
+  handle(IPC.sessionSetArchived, (_e, sessionId: string, archived: boolean) =>
+    // 归档不删任务：级联顺序（会话→定时任务→归档时通知置已读）收口在应用服务层。
+    apps.sessionLifecycle.archive(sessionId, archived),
+  );
   handle(IPC.sessionSetPinned, (_e, sessionId: string, pinned: boolean) =>
     sessions.setPinned(sessionId, pinned),
   );
@@ -450,40 +464,10 @@ export function registerIpc(
   setPricingExcluded(settings.get().pricingExcluded);
   handle(IPC.visionTest, () => vision.testConnection());
   handle(IPC.settingsSet, (_e, rawPatch: SettingsWritePatch) => {
-    const before = settings.get();
-    // 模型展示黑名单的增量命令字段在此落成**最终数组**，并**从 patch 里剥离** ——
-    // `SettingsStore.set` 是 `{...get(), ...clean}` 展开，残留的 `*Delta` 键会被当成
-    // 设置项写进 settings.json（污染持久化 + 下次 migrate 报未知字段）。
-    // 合并基准是 `before`（主进程权威当前值），不是渲染层传来的快照 —— 渲染层的黑名单
-    // 可能陈旧，拿它合并就把手机端刚改的又盖回去。收口在 @shared 的唯一实现里。
-    const patch = resolveHiddenModelsDeltaPatch(before, rawPatch);
-    const next = settings.set(patch);
-    setMainLang(next.language); // 主进程文案（错误/通知/权限选项）随界面语言即时切换
-    // 子代理角色表：只对**内容真的变了**的引擎入队待生效（桌面整表回传、手机全量表
-    // 都不该把没改的引擎白挂起一次，共享 server 更不该被无谓重启）。
-    if (patch.subagentRoles !== undefined) {
-      sessions.refreshSubagentRoles(changedSubagentRoleEngines(before.subagentRoles, next.subagentRoles));
-    }
-    // 引擎内置代理开关（进程级 env，如 claude「Explore 跟随主模型」）：对 before/after
-    // 涉及的引擎刷新 —— 活跃会话记账待生效（下一条 prompt 换进程），未启动会话
-    // spawn 时读新值；空表 = 回到引擎原生（不注入任何变量）。
-    if (patch.builtinAgentSwitches !== undefined || patch.builtinAgentTakeovers !== undefined) {
-      // 判定与手机 RPC 同源（builtinAgentSwitchEngines / builtinAgentTakeoverEngines）：
-      // 两条写入路径少一处刷新就会出现「一端改了生效、另一端改了静默失效」。
-      const engines = new Set<EngineId>([
-        ...builtinAgentSwitchEngines(before.builtinAgentSwitches, next.builtinAgentSwitches),
-        ...builtinAgentTakeoverEngines(before.builtinAgentTakeovers, next.builtinAgentTakeovers),
-      ]);
-      if (engines.size) sessions.refreshBuiltinAgentOverrides([...engines]);
-    }
-    // kimi 统一子代理模型是 host 级（server 换代重启才生效）：这里显式请求落地——
-    // host 内的指纹自动换代已被移除（那会打断在途回合），少了这一步改设置永不生效。
-    if (patch.kimiSubagentModel !== undefined && JSON.stringify(before.kimiSubagentModel) !== JSON.stringify(next.kimiSubagentModel)) {
-      sessions.requestSubagentApply('kimi');
-    }
-
-    if (patch.userPricing !== undefined) setUserPricing(next.userPricing);
-    if (patch.pricingExcluded !== undefined) setPricingExcluded(next.pricingExcluded);
+    // 公共写入链（权威 before / 增量黑名单归一 / 落库 / 语言·子代理·内置代理·kimi·
+    // 费率副作用）收口在应用服务层，与手机 RPC `settings.update` 共用同一实现；
+    // 这里只保留桌面专属副作用（萌宠/登录项/缩放/日志保留）与广播，顺序同迁移前。
+    const { before, patch, next } = apps.settings.update(rawPatch);
     pet?.applyMode(); // 桌面萌宠显示模式即时生效（off 隐藏 / desktop、overlay 切置顶层级）
     if (patch.openAtLogin !== undefined) setLoginItemEnabled(next.openAtLogin === true);
     // 缩放落地后由 windowState 的 hook 统一通知内置浏览器重算让位（见 setZoomFactor 注释）。

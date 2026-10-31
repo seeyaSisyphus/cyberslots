@@ -1,47 +1,8 @@
 # electron-builder — CyberSlots Windows 分发
 # 产物：NSIS 安装包（*-setup.exe）+ 免安装绿色版（*-portable.zip）。
 # 数据目录：默认 %APPDATA%\CyberSlots（见 src/main/config/dataDir.ts）
-appId: com.cyberslots.desktop
-productName: CyberSlots
-directories:
-  output: dist
-files:
-  - out/**
-  - package.json
-# 原生模块（@lydell/node-pty 的 conpty.node）必须从 asar 解包，
-# 否则无法 dlopen（面板内嵌终端依赖）。
-asarUnpack:
-  - "**/@lydell/node-pty*/**"
-extraResources:
-  # computer use 桌面侧车 C# 源码（ComputerHost 首次运行用系统 csc.exe 编译）
-  - from: resources/computer-sidecar
-    to: computer-sidecar
-  # toast 激活侧车 C# 源码（ToastRegistrar 启动时用系统 csc.exe 编译 + 注册快捷方式）
-  - from: resources/notify-sidecar
-    to: notify-sidecar
-  # 品牌图标（scripts/gen-icon.mjs 生成）— 主进程运行时设为窗口/任务栏图标
-  - from: resources/icon.png
-    to: icon.png
-  # 快捷方式/任务栏图标必须用 .ico（PNG 会被 Windows 解析成空白占位）
-  - from: resources/icon.ico
-    to: icon.ico
-
-  # 桌面萌宠（主窗最小化时桌面宠物窗资源：帧图 + 页面 + preload）
-  - from: resources/slotbot
-    to: slotbot
-
-  # 通知弹窗（失焦时替代 OS toast 的品牌化悬浮窗资源）
-  - from: resources/notify-popup
-    to: notify-popup
-
-  # 局域网中继（应用内置 multi-homing 本机腿；运行时 ELECTRON_RUN_AS_NODE spawn）
-  - from: resources/relay-server
-    to: relay-server
-
-  # 移动端静态页面（局域网直连 Web 访问）
-  - from: mobile/dist
-    to: relay-server/mobile
-
+# 公共 appId/productName/files/asarUnpack/extraResources/npmRebuild 继承 electron-builder-base.yml。
+extends: electron-builder-base.yml
 win:
   # 构建产物固定为两种：NSIS 安装包 exe + 免安装绿色版 zip。
   target:
@@ -52,6 +13,11 @@ win:
   artifactName: ${productName}-${version}-win-${arch}-portable.${ext}
   # exe 文件图标由 scripts/after-pack.cjs 写入（win.icon 供安装包/快捷方式使用）
   icon: resources/icon.ico
+  # 快捷方式/任务栏图标必须用 .ico（PNG 会被 Windows 解析成空白占位）；仅 Windows 需要，
+  # 与 electron-builder-base.yml 的公共 extraResources 合并后随包分发。
+  extraResources:
+    - from: resources/icon.ico
+      to: icon.ico
   # 不签名也不跑 rcedit，避免联网下载 winCodeSign；图标由 afterPack 钩子写入
   signAndEditExecutable: false
 
@@ -71,6 +37,5 @@ nsis:
   artifactName: ${productName}-${version}-win-${arch}-setup.${ext}
 # 当前分发不签名；杀软误报属已知问题（代码签名列为后期项）
 forceCodeSigning: false
-npmRebuild: false
 # 打包完成后用 resedit 离线写入品牌 exe 图标与版本资源（signAndEditExecutable:false 已跳过 rcedit）
 afterPack: scripts/after-pack.cjs

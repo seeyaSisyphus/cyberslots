@@ -412,7 +412,7 @@ class WorktreeService {
       }
       const rel = relative(info.checkoutTop, folder);
       const relCwd = rel && !rel.startsWith('..') ? rel.split(sep).join('/') : undefined;
-      const key = process.platform === 'win32' ? info.checkoutTop.toLowerCase() : info.checkoutTop;
+      const key = workspacePathKey(info.checkoutTop);
       const slot = byCheckout.get(key) ?? { repoRoot: info.repoRoot, checkoutTop: info.checkoutTop, folders: [] };
       slot.folders.push({ sourceRepo: folder, relCwd });
       byCheckout.set(key, slot);
@@ -1911,7 +1911,7 @@ function uniqueByPath(entries: WorktreeEntry[]): WorktreeEntry[] {
   const seen = new Set<string>();
   const out: WorktreeEntry[] = [];
   for (const e of entries) {
-    const key = process.platform === 'win32' ? e.path.toLowerCase() : e.path;
+    const key = workspacePathKey(e.path);
     if (seen.has(key)) continue;
     seen.add(key);
     out.push(e);

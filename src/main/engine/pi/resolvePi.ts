@@ -19,12 +19,13 @@
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, extname, isAbsolute, join, resolve } from 'node:path';
 
 import type { PiConfigModelView, PiConfigSnapshot } from '@shared/types';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import { pathEntriesFor } from '../../platform/processEnv';
 import { compareVersions, newestNpmPackage } from '../npmGlobal';
 import { createCliVersionProbe } from '../cliVersionProbe';
 import type { CliInstallType } from '../cliInstallType';
@@ -220,7 +221,7 @@ export function resolvePiEntry(entryPath: string, timeoutMs?: number): ResolvedE
 
 /** 在 PATH 里找 Pi 入口（Windows 按 PATHEXT 常见顺序；POSIX 只认 `pi`）。 */
 export function findPiOnPath(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  const dirs = (env.PATH ?? '').split(delimiter).filter(Boolean);
+  const dirs = pathEntriesFor(env, process.platform);
   const names = process.platform === 'win32' ? ['pi.exe', 'pi.cmd', 'pi.bat', 'pi.ps1', 'pi'] : ['pi'];
   for (const dir of dirs) {
     for (const name of names) {

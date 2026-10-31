@@ -37,6 +37,7 @@ import { initNotificationCenter, notificationCenter } from './notify/Notificatio
 import { ensureContextMenuRegistration } from './platform/contextMenu';
 import { setPersistErrorNotifier } from './util/atomicFile';
 import { initRemoteSafely, registerRemoteIpc } from './remote';
+import { createApplicationServices } from './composition/application';
 import { toPublicSettings } from './remote/settingsProjection';
 import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
@@ -68,11 +69,10 @@ import {
   attachWindowBoundsPersistence,
   attachZoomShortcuts,
   boundsForBrowserWindow,
-  migrateLoginItem,
   resolveInitialWindowBounds,
   setZoomAppliedHook,
 } from './windowState';
-import { healLinuxAutostart } from './platform/linuxAutostart';
+import { healAutostart } from './platform/autostart';
 import type { AppSettings, EngineEventEnvelope, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { isRaceActive } from '@shared/race';
@@ -608,11 +608,11 @@ function startApp(): void {
     // toast 点击激活靠开始菜单 AUMID 快捷方式路由回本应用；dev 模式历史上
     // 从未创建过快捷方式，点 toast 无反应。启动即幂等确保其在位（失败不阻塞）。
     void ensureToastShortcut();
-    // 登录项改名迁移：历史 AUMID 值名 → 品牌值名（任务管理器「启动」页显示 CyberSlots）。
-    migrateLoginItem();
-    // Linux 自启动条目自愈：AppImage 升级后文件名变化（含版本号）/被挪目录时，把
-    // Exec 重写为当前运行路径；条目不存或已被用户在系统面板停用则一概不触碰。
-    if (process.platform === 'linux') healLinuxAutostart();
+    // 开机自启启动期自愈（唯一门面，由平台后端决定动作）：
+    //  - Windows：历史 AUMID 值名 → 品牌值名迁移（已停用的不复活）；
+    //  - Linux：AppImage 升级后文件名变化 / 被挪目录时把 Exec 重写为当前路径；
+    //  - 条目不存或已被用户在系统面板停用则一概不触碰；失败只记日志，不阻塞启动。
+    healAutostart();
     const settings = new SettingsStore();
     settingsStore = settings;
     // 日志保留时长注入：initLogger 已按默认 14 天清过一轮，此处按用户配置
@@ -686,6 +686,12 @@ function startApp(): void {
     sessions.setRaceActiveResolver((sessionId) =>
       raceForUsage.list().some((g) => g.parentSessionId === sessionId && isRaceActive(g)),
     );
+    // 应用服务层（唯一实例）：桌面 IPC 与手机 RPC 共用同一份业务实现。必须在
+    // sessions/cron/race 就绪后、remote 与 registerIpc 之前创建；两条传输层入口
+    // 只消费它，不得各自再 new（否则双端行为会再次分叉）。
+    const application = createApplicationServices({
+      settings, sessions, cron: cron!, race, notifications: notificationCenter(),
+    });
     webBrowser = new WebBrowserService(settings);
     // 缩放落地回调：内置浏览器的弹出窗 chrome 让位与 dock 内嵌 view 都按 DIP 摆，
     // 而 zoom 变化**不发任何事件**（实测 zoom-changed / resize 均不触发），
@@ -808,6 +814,9 @@ function startApp(): void {
       // 否则注册表单例/投影状态会出现两份视图。rpcHandler 在缺省时虽能按同一
       // settings 自建门面，但那只是容错兜底，正常运行一律走这里注入的实例。
       skillService,
+      // 应用服务层实例（与桌面 registerIpc 是同一个）：手机 RPC 的设置写入与桌面
+      // IPC 共用同一份业务实现，不在 rpcHandler 内重复拼装。
+      application,
       getMainWindow: () => mainWindow,
       // 手机端改公开设置（settings.update）→ 推给桌面渲染层重载 settings：
       //  否则桌面持有旧快照，下次写设置（如引擎默认卡片）会把手机端改动整表写回。
@@ -901,7 +910,7 @@ function startApp(): void {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.settingsChanged, next);
         // 派生投影的副作用与手机 RPC 同一条链（remote 未启用时自然 no-op；
         // `before` 缺省时被调方自身容忍，见 applyHiddenModelsSideEffects 注释）。
-        remote?.rpc.applyHiddenModelsSideEffects(before, next);
+        remote?.onSettingsApplied(before, next);
         remote?.push('settings.updated', toPublicSettings(next));
         // 硬件告警阈值：随设置广播回流到监控单例（热更新，下一拍生效）。
         applyDeviceThresholds(next);
@@ -915,6 +924,9 @@ function startApp(): void {
       (progress) => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.engineCliUpdateProgress, progress);
       },
+      // 应用服务层实例（与 initRemoteSafely 是同一个）：settingsSet 与手机
+      // settings.update 走同一份业务实现。
+      application,
     );
     // 自定义协议 handler 需在 ready 后安装（scheme 权限已在启动阶段注册）。
     installPreviewProtocol();

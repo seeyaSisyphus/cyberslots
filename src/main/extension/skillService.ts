@@ -46,6 +46,7 @@ import { codexHomeDir, kimiHomeDir } from '../config/engineConfigs';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
 import { listAllGlobalSkills, listSlashItems } from '../slash/slashService';
+import { isSamePath } from '../util/pathFlavor';
 import {
   computeContentHash,
   copyDirFiltered,
@@ -66,15 +67,6 @@ import { defaultSkillTargetDir, project, projectionDrifted, unproject } from './
 
 function msgOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
-}
-
-/** 路径身份比较：去尾分隔符、win32 大小写拉平（回执 targetPath 对账用）。 */
-function samePathLoose(a: string, b: string): boolean {
-  const norm = (p: string): string => {
-    const s = p.replace(/\\/g, '/').replace(/\/+$/, '');
-    return process.platform === 'win32' ? s.toLowerCase() : s;
-  };
-  return norm(a) === norm(b);
 }
 
 /** 一次请求内复用的技能扫描结果（批量状态查询只扫一次）。 */
@@ -964,7 +956,7 @@ export class SkillService {
   ): boolean {
     if ('error' in resolved) return false;
     if (resolved.kind === 'managed') return !!receipt.entryId && receipt.entryId === resolved.entry.id;
-    return !!receipt.targetPath && samePathLoose(receipt.targetPath, resolved.file);
+    return !!receipt.targetPath && isSamePath(receipt.targetPath, resolved.file);
   }
 
   private async scanSkills(

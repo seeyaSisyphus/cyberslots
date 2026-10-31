@@ -17,8 +17,8 @@
   },
   "packageManager": "npm@11.19.0",
   "scripts": {
-    "dev": "chcp 65001>nul&& node scripts/ensure-electron.mjs --quiet&& electron-vite dev --watch",
-    "dev:frozen": "chcp 65001>nul&& node scripts/ensure-electron.mjs --quiet&& set HMR_OFF=1&& electron-vite dev",
+    "dev": "node scripts/dev.mjs --watch",
+    "dev:frozen": "node scripts/dev.mjs --frozen",
     "prebuild": "npm run typecheck",
     "build": "electron-vite build",
     "build:mobile": "npm run build --prefix mobile",
@@ -33,6 +33,7 @@
     "typecheck:desktop": "tsc --noEmit -p tsconfig.node.json --composite false --incremental --tsBuildInfoFile node_modules/.tsout/tc-node.desktop.tsbuildinfo && tsc --noEmit -p tsconfig.web.json --composite false --incremental --tsBuildInfoFile node_modules/.tsout/tc-web.desktop.tsbuildinfo",
     "typecheck": "npm run typecheck:node && npm run typecheck:web && npm run typecheck:mobile && npm run typecheck:tests",
     "test": "vitest run",
+    "test:platform": "node scripts/test-platform.mjs",
     "test:stream-kernel": "vitest run test/streamKernel.imports.test.ts test/transcriptCrossEnd.parity.test.tsx",
     "test:engine-parity": "vitest run test/engineParity.test.ts",
     "test:coverage": "vitest run --coverage",

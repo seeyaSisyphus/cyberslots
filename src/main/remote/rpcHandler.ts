@@ -42,7 +42,6 @@ import {
   isRemoteVisible,
   pathBaseName,
   pathKey,
-  resolveHiddenModelsDeltaPatch,
   sessionProjectKey,
   type EngineInfo,
   type PublicSettings,
@@ -97,7 +96,6 @@ import {
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
 import { mergeRaceSettingsPatch, RACE_ADOPT_STRATEGIES, RACE_PRE_JUDGE_MODES } from '@shared/raceSettings';
-import { builtinAgentSwitchEngines, builtinAgentTakeoverEngines, changedSubagentRoleEngines } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { SUBAGENT_APPLY_RPC } from '@shared/subagentApply';
 import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
@@ -123,7 +121,7 @@ import { actCronRail, attachCronRail } from '../cron/rail';
 import { buildRemoteTurnOutline, sliceRemoteMessages, tailRemoteMessages } from './sessionMessageReads';
 import type { NotificationCenter } from '../notify/NotificationCenter';
 import { log, writeMobileLogs, type LogData, type RendererLogEntry } from '../log/logger';
-import { setMainLang } from '../i18n';
+import { createApplicationServices, type ApplicationServices } from '../composition/application';
 import { UntrustedWorkspaceError, trustService } from '../trust/trustService';
 import { DeviceRegistry, RemoteError } from './deviceRegistry';
 import type { ApprovalTracker } from './approvalTracker';
@@ -841,8 +839,27 @@ export class RpcHandler {
          *  缺省时回落到 getSharedSkillService(settings) 的同一单例（串行保存队列 +
          *  回执 ledger 的唯一性由它承载）；桌面主进程正常路径应注入该单例。 */
         skillService?: SkillService;
+        /** 可选：应用服务层实例（桌面 IPC 与手机 RPC 共用同一业务实现）。
+         *  缺省时经 composition 唯一工厂兜底（测试/容错构造），不复制业务逻辑；
+         *  生产入口 `main/index.ts` 显式注入同一实例。 */
+        application?: ApplicationServices;
     },
   ) {}
+
+  /** 缺省 application 的兜底实例（仍走 composition 唯一工厂，懒建一次）。 */
+  private fallbackApplications?: ApplicationServices;
+
+  /** 应用服务入口：显式注入优先，缺省回落到同一工厂的兜底实例。 */
+  private applications(): ApplicationServices {
+    if (this.deps.application) return this.deps.application;
+    return (this.fallbackApplications ??= createApplicationServices({
+      settings: this.deps.settings,
+      sessions: this.deps.sessions,
+      cron: this.deps.cron,
+      ...(this.deps.race ? { race: this.deps.race } : {}),
+      notifications: this.deps.notifications,
+    }));
+  }
 
   /** engine.listAvailable 数据源（remoteService 转发用）。 */
   async engineList(force: boolean): Promise<EngineInfo[]> {
@@ -2165,33 +2182,14 @@ export class RpcHandler {
   /** settings.update — 手机端修改公开设置。只接受 PublicSettings 白名单字段，
    *  内部与当前值合并后写回，避免冲掉 vision/browserUse 等未投影的内部字段。 */
   private updateSettings(params: Record<string, unknown>): PublicSettings {
-    const before = this.deps.settings.get();
-    const sanitized = sanitizeRemotePublicPatch(params, before);
+    const current = this.deps.settings.get();
+    const sanitized = sanitizeRemotePublicPatch(params, current);
     if (!sanitized) throw new RemoteError(-32602, 'invalid_params');
-    // 增量命令字段 → 最终数组（对**权威当前值** before 合并），并剥离命令键。
-    // 与桌面 IPC.settingsSet 共用 @shared 的同一份实现：少接一条就会出现「一端改了、
-    // 另一端静默不生效」，或 delta 键漏进 settings.json。
-    const patch = resolveHiddenModelsDeltaPatch(before, sanitized);
-    const next = this.deps.settings.set(patch);
-    if (patch.language !== undefined) setMainLang(next.language);
-    // 与桌面 IPC.settingsSet 同一条副作用链：手机改引擎级子代理配置，必须立刻推给
-    // 活跃 adapter（claude 回合边界热下发）并排队落地（codex/omp 空闲即挂起、
-    // opencode/kimi 全空闲换代重启）——少了这一步，桌面上跑着的会话会继续吃旧配置。
-    if (patch.subagentRoles !== undefined) {
-      this.deps.sessions.refreshSubagentRoles(changedSubagentRoleEngines(before.subagentRoles, next.subagentRoles));
-    }
-    // 引擎内置代理开关（进程级 env）：与桌面 IPC.settingsSet 同一条副作用链 ——
-    // 少了这一步，手机改了开关，桌面上活跃的 claude 会话会继续按旧 env 跑。
-    if (patch.builtinAgentSwitches !== undefined || patch.builtinAgentTakeovers !== undefined) {
-      const engines = new Set<EngineId>([
-        ...builtinAgentSwitchEngines(before.builtinAgentSwitches, next.builtinAgentSwitches),
-        ...builtinAgentTakeoverEngines(before.builtinAgentTakeovers, next.builtinAgentTakeovers),
-      ]);
-      if (engines.size) this.deps.sessions.refreshBuiltinAgentOverrides([...engines]);
-    }
-    if (patch.kimiSubagentModel !== undefined && JSON.stringify(before.kimiSubagentModel) !== JSON.stringify(next.kimiSubagentModel)) {
-      this.deps.sessions.requestSubagentApply('kimi');
-    }
+    // 公共写入链（权威 before / 增量命令字段落成最终数组 / 落库 / 语言·子代理·
+    // 内置代理·kimi·费率副作用）收口在应用服务层，与桌面 `IPC.settingsSet` 共用
+    // 同一实现；这里只保留 RPC 专属的派生投影副作用（目录缓存作废 + runtime 重推）
+    // 与跨端广播。before 必须取服务返回的权威前值，不得用本地快照替代。
+    const { before, next } = this.applications().settings.update(sanitized);
     this.applyHiddenModelsSideEffects(before, next);
     this.broadcastSettings(next);
     return toPublicSettings(next);
@@ -2199,7 +2197,8 @@ export class RpcHandler {
 
   /** 模型展示黑名单变更后的副作用（**两条写入路径共用**：手机 RPC `settings.update`
    *  与桌面 `IPC.settingsSet`）。少接一条就会出现「一端改了、另一端静默不生效」——
-   *  与 `builtinAgentSwitches` 当年踩的是同一个坑（见 ipc.ts:379 的注释）。
+   *  与 `builtinAgentSwitches` 当年踩的是同一个坑（见 `src/main/app/updateSettings.ts`
+   *  的类注释：双端共用同一份写入链，任一端漏接即静默失效）。
    *
    *  两件必须做的事（少任一件用户都会看到「点了没反应」）：
    *   ① 作废聚合目录缓存：`models`（选择面）与 `visibility.rows`（管理面）都由黑名单
@@ -3739,24 +3738,19 @@ export class RpcHandler {
         throw new RemoteError(4009, 'busy');
       }
     }
-    sessions.setArchived(meta.id, archived);
-    // 与桌面 IPC 归档链路同口径：归档暂停其绑定定时任务的调度、还原时恢复
-    //（此前 RPC 路径漏调，任务保持 enabled 但 tick 对归档会话静默跳过 ——
-    //  任务永远悬在「即将触发」不再触发也不再消耗）。
-    this.deps.cron.setSessionArchived(meta.id, archived);
-    if (archived) this.deps.notifications.markReadForSession(meta.id);
+    // 级联（会话→定时任务→归档时通知置已读）收口在应用服务层，与桌面 IPC 同一实现；
+    // 远程守卫（可见性/locked/busy）留在上面，不做端内重复实现。
+    this.applications().sessionLifecycle.archive(meta.id, archived);
     log.info(SCOPE, archived ? 'session archived via remote' : 'session unarchived via remote', { sessionId: meta.id });
     return {};
   }
 
-  /** session.delete — 手机归档页彻底删除。只允许删除已归档普通会话，并复用
-   *  桌面 IPC 删除链路的级联清理：通知已读、定时任务、赛马侧后台挂起标记。 */
+  /** session.delete — 手机归档页彻底删除。只允许删除已归档普通会话；级联清理
+   *  （通知已读、定时任务、赛马侧后台挂起标记、会话本体）与桌面 IPC 同一应用服务。 */
   private async sessionDelete(params: Record<string, unknown>): Promise<Record<string, never>> {
     const meta = requireArchivedRemoteSession(this.deps.sessions, params.sessionId);
-    this.deps.notifications.markReadForSession(meta.id);
-    this.deps.cron.deleteBySession(meta.id);
-    this.deps.race?.onSessionDeleted(meta.id);
-    await this.deps.sessions.delete(meta.id);
+    // 与迁移前一致：远程删除不传 opts（隔离工作区未合流时由 SessionManager 拒绝）。
+    await this.applications().sessionLifecycle.delete(meta.id);
     log.info(SCOPE, 'session deleted via remote', { sessionId: meta.id });
     return {};
   }
@@ -3953,13 +3947,15 @@ export class RpcHandler {
   }
 
   /** sidechat.close — 删除分支会话（阅后即焚，同桌面关 tab 语义）。
-   *  只放行 sidechat 会话：普通会话的删除能力不开放给手机。 */
+   *  只放行 sidechat 会话：普通会话的删除能力不开放给手机。
+   *  级联与桌面/手机普通删除共用同一应用服务（通知→定时任务→赛马标记→会话本体），
+   *  避免阅后即焚分支漏清绑定任务/后台挂起标记。 */
   private async sidechatClose(params: Record<string, unknown>): Promise<Record<string, never>> {
     const sessions = this.deps.sessions;
     const sessionId = str(params.sessionId, 'sessionId', 128);
     const meta = sessions.list().find((s) => s.id === sessionId);
     if (!meta || !meta.sidechat) throw new RemoteError(4004, 'session not found');
-    await sessions.delete(meta.id);
+    await this.applications().sessionLifecycle.delete(meta.id);
     log.info(SCOPE, 'sidechat closed via remote', { sessionId: meta.id });
     return {};
   }

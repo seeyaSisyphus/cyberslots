@@ -27,7 +27,7 @@ vi.mock('../trust/trustService', () => ({
 }));
 vi.mock('../fs/fsService', () => ({ findNestedRepos: async () => [] }));
 
-import { baseBranchName, mapRootToWorktree, sharesWorktree, WorktreeError, worktreeService } from './WorktreeService';
+import { baseBranchName, mapRootToWorktree, sharesWorktree, uniqueWorktreeEntries, WorktreeError, worktreeService } from './WorktreeService';
 import { linkSharedDeps } from './sharedDeps';
 
 function git(cwd: string, args: string[]): string {
@@ -85,6 +85,28 @@ describe('mapRootToWorktree / sharesWorktree', () => {
     expect(mapRootToWorktree(wt, 'D:/other')).toBe('D:/other');
     expect(sharesWorktree(wt, { branch: 'b', entries: [{ ...wt.entries[0]! }] })).toBe(true);
     expect(sharesWorktree(wt, undefined)).toBe(false);
+  });
+
+  it('uniqueWorktreeEntries：Windows 形态大小写/分隔符/尾分隔符去重；POSIX 大小写保留', () => {
+    const base = { sourceRepo: 'D:/proj', repoRoot: 'D:/proj', branch: 'b', managed: true, baseCommit: 'x' };
+    const winEntries = {
+      branch: 'b',
+      entries: [
+        { ...base, path: 'C:\\Work\\wt' },
+        { ...base, path: 'c:/work/wt/' },
+      ],
+    };
+    expect(uniqueWorktreeEntries(winEntries)).toHaveLength(1);
+    if (process.platform !== 'win32') {
+      const posixEntries = {
+        branch: 'b',
+        entries: [
+          { ...base, path: '/tmp/Work/wt' },
+          { ...base, path: '/tmp/work/wt' },
+        ],
+      };
+      expect(uniqueWorktreeEntries(posixEntries)).toHaveLength(2);
+    }
   });
 });
 

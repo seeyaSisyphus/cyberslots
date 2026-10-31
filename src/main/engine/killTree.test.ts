@@ -7,7 +7,7 @@
 import { EventEmitter } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
-import { awaitEngineTreeExit } from './killTree';
+import { awaitEngineTreeExit, killEngineTree } from './killTree';
 
 function fakeChild(exitCode: number | null): ChildProcess {
   const ee = new EventEmitter() as ChildProcess;
@@ -43,5 +43,14 @@ describe('awaitEngineTreeExit', () => {
     await awaitEngineTreeExit(child, 40);
     expect(Date.now() - started).toBeGreaterThanOrEqual(30);
     expect(child.listenerCount('exit')).toBe(0);
+  });
+});
+
+describe('killEngineTree 门面', () => {
+  it('保持既有两参数签名（fn.length = 2），已退出目标安全短路', () => {
+    expect(killEngineTree.length).toBe(2);
+    const child = fakeChild(0);
+    expect(() => killEngineTree(child)).not.toThrow();
+    expect(child.listenerCount('error')).toBe(0);
   });
 });

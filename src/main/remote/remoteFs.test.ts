@@ -28,7 +28,7 @@ function code(err: unknown): number | undefined {
 }
 
 describe('remoteFs 会话边界', () => {
-  it.skipIf(!win)('Windows：拒绝相对路径/无工作区/越界/..逃逸', () => {
+  it('Windows 形态：拒绝相对路径/无工作区/越界/..逃逸（Linux 宿主同样执行）', () => {
     expect(code(tryResolve(meta({ cwd: '' }), 'C:\\work'))).toBe(-32602);
     const m = meta({ cwd: 'C:\\work' });
     expect(() => resolveSessionFs(m, 'C:\\work\\src\\a.ts')).not.toThrow();
@@ -37,11 +37,35 @@ describe('remoteFs 会话边界', () => {
     expect(() => resolveSessionFs(m, 'relative\\a.ts')).toThrow();
   });
 
-  it.skipIf(!win)('Windows：大小写/分隔符不敏感，嵌套根选最内层', () => {
+  it('Windows 形态：大小写/分隔符不敏感，嵌套根选最内层', () => {
     const m = meta({ cwd: 'C:\\Work', workspaceRoots: ['C:\\Work', 'C:\\Work\\app'] });
     const r = resolveSessionFs(m, 'c:/work/app/src/a.ts');
     expect(r.root).toBe('C:\\Work\\app');
+    expect(r.target).toBe('c:\\work\\app\\src\\a.ts');
     expect(sessionRootsOf(m)).toHaveLength(2);
+  });
+
+  it('Windows 盘根与 UNC 根都按包含关系判定（不误命中同前缀兄弟）', () => {
+    const m = meta({ cwd: 'C:\\' });
+    expect(resolveSessionFs(m, 'c:/work/a.ts').target).toBe('c:\\work\\a.ts');
+    const unc = meta({ cwd: '\\\\Server\\Share' });
+    expect(() => resolveSessionFs(unc, '\\\\server\\share\\a.ts')).not.toThrow();
+    expect(() => resolveSessionFs(unc, '\\\\server\\share2\\a.ts')).toThrow();
+  });
+
+  it.skipIf(win)('POSIX：大小写与盘根身份敏感，尾分隔符归一', () => {
+    const m = meta({ cwd: '/Work/' });
+    expect(() => resolveSessionFs(m, '/Work/a.ts')).not.toThrow();
+    expect(() => resolveSessionFs(m, '/work/a.ts')).toThrow();
+    const root = meta({ cwd: '/' });
+    expect(() => resolveSessionFs(root, '/etc/hosts')).not.toThrow();
+    expect(() => resolveSessionFs(root, '/etc/../etc/hosts')).not.toThrow();
+  });
+
+  it.skipIf(win)('POSIX：反斜杠是文件名字符，不得借 \\..\\ 逃出会话根', () => {
+    const m = meta({ cwd: '/data/work' });
+    expect(() => resolveSessionFs(m, '/data/work\\..\\..\\etc/passwd')).toThrow();
+    expect(() => resolveSessionFs(m, '/data/work/sub/../a.ts')).not.toThrow();
   });
 
   it('fallback：workspaceRoots 为空时回退 cwd', () => {

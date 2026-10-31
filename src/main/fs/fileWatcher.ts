@@ -31,9 +31,10 @@
  */
 
 import { statSync, watch, type FSWatcher } from 'node:fs';
-import { basename, dirname, resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 
 import { log } from '../log/logger';
+import { pathKeyOf, pathNameKey } from '../util/pathFlavor';
 
 const SCOPE = 'fs.watch';
 
@@ -57,13 +58,15 @@ interface FileEntry {
 /** 单目录监视状态：一个 FSWatcher 服务该目录下所有被监视文件。 */
 interface DirEntry {
   watcher: FSWatcher;
-  /** 小写文件名 → 文件订阅状态（Windows 文件名不区分大小写）。 */
+  /** `pathNameKey(file) → 文件订阅状态`（Windows 文件名不区分大小写，
+   *  POSIX 保留大小写 —— 同目录下 `A.ts` 与 `a.ts` 是两个文件）。 */
   files: Map<string, FileEntry>;
 }
 
-/** 小写目录路径 → 目录监视状态。 */
+/** `pathKeyOf(目录路径) → 目录监视状态`。 */
 const dirs = new Map<string, DirEntry>();
-/** webContents id → 其订阅的小写绝对路径集合（集合差集即挂/摘）。 */
+/** webContents id → 其订阅的 `pathKeyOf(绝对路径)` 集合（集合差集即挂/摘）。
+ *  键与 attach/detach、目录事件共用同一 identity 口径，不能只在 attach 归一。 */
 const ownerIndex = new Map<number, Set<string>>();
 
 /** 变更推送出口；由 initFileWatcher 注入（模块自身不依赖 electron，便于单测）。 */
@@ -121,7 +124,7 @@ function createWatcher(dirPath: string, dirKey: string): FSWatcher {
 function onDirEvent(dirKey: string, filename: string | null): void {
   const dir = dirs.get(dirKey);
   if (!dir) return;
-  const named = filename ? dir.files.get(filename.toLowerCase()) : undefined;
+  const named = filename ? dir.files.get(pathNameKey(filename)) : undefined;
   const targets = filename ? (named ? [named] : []) : [...dir.files.values()];
   for (const file of targets) {
     // 尾沿去抖：写入期间事件持续顺延，停笔后一拍统一确认。
@@ -144,7 +147,7 @@ function onDirEvent(dirKey: string, filename: string | null): void {
 function confirmChange(dirKey: string, file: FileEntry, byFingerprint: boolean): void {
   const dir = dirs.get(dirKey);
   // 去抖窗口内该文件可能已被摘除订阅（面板关闭/切文件）→ 不再推送。
-  if (!dir || dir.files.get(basename(file.path).toLowerCase()) !== file) return;
+  if (!dir || dir.files.get(pathNameKey(file.path)) !== file) return;
   const next = fingerprintOf(file.path);
   if (byFingerprint && next === file.fingerprint) return;
   file.fingerprint = next;
@@ -152,15 +155,15 @@ function confirmChange(dirKey: string, file: FileEntry, byFingerprint: boolean):
   emitChange([file.path]);
 }
 
-function attach(owner: number, key: string, abs: string): void {
+function attach(owner: number, abs: string): void {
   const dirPath = dirname(abs);
-  const dirKey = dirPath.toLowerCase();
+  const dirKey = pathKeyOf(dirPath);
   let dir = dirs.get(dirKey);
   if (!dir) {
     dir = { watcher: createWatcher(dirPath, dirKey), files: new Map() };
     dirs.set(dirKey, dir);
   }
-  const name = basename(abs).toLowerCase();
+  const name = pathNameKey(abs);
   let file = dir.files.get(name);
   if (!file) {
     file = {
@@ -177,9 +180,9 @@ function attach(owner: number, key: string, abs: string): void {
 }
 
 function detach(owner: number, key: string): void {
-  const dirKey = dirname(key);
+  const dirKey = pathKeyOf(dirname(key));
   const dir = dirs.get(dirKey);
-  const name = basename(key);
+  const name = pathNameKey(key);
   const file = dir?.files.get(name);
   if (!dir || !file) return;
   file.owners.delete(owner);
@@ -199,18 +202,18 @@ function detach(owner: number, key: string): void {
 
 /** 覆盖式声明某个窗口当前需要监视的文件集（传空数组 = 摘掉该窗口全部订阅）。 */
 export function setWatchedFiles(owner: number, paths: string[]): void {
-  const next = new Map<string, string>(); // 小写绝对路径 → 原始大小写路径
+  const next = new Map<string, string>(); // pathKeyOf(绝对路径) → 原始大小写路径
   for (const raw of paths) {
     if (!raw) continue;
     const abs = resolve(raw);
-    next.set(abs.toLowerCase(), abs);
+    next.set(pathKeyOf(abs), abs);
   }
   const prev = ownerIndex.get(owner);
   if (prev) {
     for (const key of prev) if (!next.has(key)) detach(owner, key);
   }
   for (const [key, abs] of next) {
-    if (!prev?.has(key)) attach(owner, key, abs);
+    if (!prev?.has(key)) attach(owner, abs);
   }
   if (next.size > 0) ownerIndex.set(owner, new Set(next.keys()));
   else ownerIndex.delete(owner);

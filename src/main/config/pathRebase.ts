@@ -11,19 +11,26 @@
  * 继续，绝不阻断迁移。
  */
 
+import { win32 } from 'node:path';
+
 import type { CronTask, QueuedMessage, SessionMeta, UnifiedMessage } from '@shared/types';
 import type { RaceGroup } from '@shared/race';
 
-import { isWindowsPath } from '../util/pathFlavor';
+import { pathOps } from '../util/pathFlavor';
 
 /** 该路径是否按 Windows 语义比较（宿主 Windows，或路径本身是 Windows 形态）。
  *  后者让 `D:\…` 这类**持久化数据里嵌的跨平台路径**在 Linux 宿主上也能正确改写
  *  （迁移可能在另一平台执行；语义只看字符串，不看宿主）。 */
 function winLike(p: string): boolean {
-  return process.platform === 'win32' || isWindowsPath(p);
+  return pathOps(p) === win32;
 }
 
-/** 路径比较键：分隔符统一；Windows 语义下大小写不敏感（与 changeTracker.dirKey 同规则）。 */
+/** 路径比较键：分隔符统一；Windows 语义下大小写不敏感。
+ *
+ *  **刻意不用 `pathFlavor.pathKeyOf`**：这里比较的是持久化数据里**原始嵌入**的
+ *  路径前缀，并用 `findPrefixEnd` 保留命中后的原分隔符/大小写文本；`pathKeyOf`
+ *  会 `resolve`（折叠 `.`/`..`、补 cwd）并统一正斜杠，改写结果就不再是原前缀的
+ *  字面替换。故本模块只复用 flavor 判定，不复用目录身份键。 */
 function pathKey(p: string): string {
   const key = p.split('/').join('\\');
   return winLike(p) ? key.toLowerCase() : key;

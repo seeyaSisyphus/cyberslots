@@ -44,7 +44,7 @@ afterAll(() => {
 });
 
 describe("admitUploadPath（I17：绝对 + 普通文件 + 授权根内 + fsGuard deny）", () => {
-  it("upload.outside：工作区外普通文件 → outside（变异点：删掉 isPathInsideAnyRoot 判定 → 变 ok:true，本用例红）", () => {
+  it("upload.outside：工作区外普通文件 → outside（变异点：删掉 isPathWithin 判定 → 变 ok:true，本用例红）", () => {
     const root = tmpDir("ws");
     const outside = tmpDir("out");
     const file = writeFileIn(outside, "a.txt");
@@ -66,7 +66,7 @@ describe("admitUploadPath（I17：绝对 + 普通文件 + 授权根内 + fsGuard
     });
   });
 
-  it("upload.case-sensitive-root：Linux 大小写敏感根不能把 /Root 与 /root 混为一谈（变异点：复用 isPathInsideAnyRoot 的无条件 toLowerCase → 本用例红）", () => {
+  it("upload.case-sensitive-root：Linux 大小写敏感根不能把 /Root 与 /root 混为一谈（变异点：复用 localLinks 的无条件 toLowerCase → 本用例红）", () => {
     // 仅在确定大小写敏感的 Linux 文件系统验证；默认 APFS 与 Windows 不能构造两个目录。
     if (process.platform !== "linux") return;
     const base = tmpDir("case");

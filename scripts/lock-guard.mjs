@@ -51,10 +51,11 @@
  *   import { assertOutputDirFree } from './lock-guard.mjs'
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { isDirectExecution } from './module-main.mjs';
 import { DEFAULT_PACK_TARGET, PACK_TARGETS, appOutDirNameFor, packTargetFor, resolvePackTarget } from './pack-target.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -82,9 +83,13 @@ export const PROBE_NESTED_FILES_BY_PLATFORM = Object.fromEntries(
   ]),
 );
 
-/** 目标平台的嵌套代表文件清单（未知平台回落 Windows 口径，绝不静默给空表）。 */
+/**
+ * 目标平台的嵌套代表文件清单（`packTargetFor` 严格判定：未知平台抛错）。
+ * 曾经这里静默回落 Windows 表 —— 那等于「拿 Windows 探测面探未知平台产物」，探测面
+ * 会缩水或全 miss，闸口照样报通过（假绿）；未知平台必须和 packTargetFor 一样 fail closed。
+ */
 export function probeNestedFiles(platform = DEFAULT_PACK_TARGET.platform) {
-  return PROBE_NESTED_FILES_BY_PLATFORM[platform] ?? PROBE_NESTED_FILES_BY_PLATFORM[DEFAULT_PACK_TARGET.platform];
+  return PROBE_NESTED_FILES_BY_PLATFORM[packTargetFor(platform).platform];
 }
 
 /** 路径比较口径：统一分隔符、去尾斜杠、小写（Windows 路径大小写不敏感）。 */
@@ -96,35 +101,95 @@ export function normalizePath(p) {
 }
 
 /**
- * 目标平台配置里的顶层 `directories.output`（缺失/读不到回落 `dist`）。
+ * 目标平台配置的顶层 `directories.output`（缺失回落 `dist`）。
  * 只认这两行、不引 yaml 依赖：输出目录是「闸口探测面」与「builder 实际落盘面」的单一真源，
  * 写死在闸口里会在配置改动后静默探测错目录（假绿）。配置文件名由平台决定（见 pack-target.mjs）——
  * Linux 产物读的是 `electron-builder-linux.yml`，拿 Windows 配置的输出目录去探同样是假绿。
+ *
+ * **必须沿 `extends` 链解析**（2026-10-30 修复）：公共配置下沉后 `directories.output` 在
+ * `electron-builder-base.yml` 里，平台文件不再自己声明 —— 只读平台文件会「恰好」回落 `dist`
+ * 而掩盖问题；一旦公共配置换了输出目录，闸口就会继续探旧目录 → 占用状态下的破坏性打包放行。
+ * 口径与 electron-builder 的 `loadParentConfig` 一致：`extends` 是**相对项目根**的路径
+ * （app-builder-lib：`path.resolve(projectDir, spec)`，不是相对当前配置文件所在目录），可递归；
+ * 父配置自己的 `directories.output` 覆盖孙辈。异常一律 fail closed（抛错，不回落默认值）：
+ *   · 根配置不存在 → 保留历史回落 `dist`（全新 checkout / 非打包仓库的调用面）；
+ *   · 链上父配置读不到 / `extends` 形态不受支持（数组、空值）/ 成环 / 链过深 → 抛错点名。
+ * 回落 `dist` 在这些情形下是**假绿温床**：builder 会按它解析出的输出目录落盘，闸口却按 `dist`
+ * 去探，两边一旦分叉，占用探测就看不见正在运行的产物。
  */
 export function outputDirFromConfig(root, { configFile = DEFAULT_PACK_TARGET.configFile, readFile = readFileSync } = {}) {
-  const fallback = 'dist';
-  let yml;
-  try {
-    yml = readFile(join(root, configFile), 'utf8');
-  } catch {
-    return fallback;
+  let current = resolve(root, configFile);
+  const chain = [];
+  for (;;) {
+    if (chain.length > MAX_EXTENDS_DEPTH) {
+      throw new Error(`配置 extends 链过深（>${MAX_EXTENDS_DEPTH} 层）：${chain.join(' → ')}`);
+    }
+    if (chain.includes(current)) {
+      throw new Error(`配置 extends 成环：${[...chain, current].join(' → ')}`);
+    }
+    chain.push(current);
+    let yml;
+    try {
+      yml = readFile(current, 'utf8');
+    } catch (err) {
+      if (chain.length === 1) return OUTPUT_DIR_FALLBACK;
+      const why = err?.code ?? err?.message ?? String(err);
+      throw new Error(`配置 ${current} 的父配置读不到（${why}）：extends 链 ${chain.join(' → ')} 无法解析，输出目录不可判定`);
+    }
+    const own = directoriesOutputOf(yml);
+    if (own) return own;
+    const parent = extendsTargetOf(yml);
+    if (parent === null) return OUTPUT_DIR_FALLBACK; // 没有 output 也没有 extends：与 builder 默认口径一致
+    if (!parent) {
+      throw new Error(`配置 ${current} 的 extends 形态不受支持（数组 / 空值）：只接受相对项目根的路径，输出目录不可判定`);
+    }
+    current = resolve(root, parent);
   }
+}
+
+/** electron-builder 的默认输出目录（没在配置链里声明时 builder 也落这里）。 */
+const OUTPUT_DIR_FALLBACK = 'dist';
+/** extends 链深度上限：防病态配置把闸口拖死（正常最多 2 层）。 */
+const MAX_EXTENDS_DEPTH = 16;
+
+/** `directories.output` 的读法：只认顶层 `directories:` 块里的 `output:`，注释行不干扰。 */
+function directoriesOutputOf(yml) {
   const block = /^directories:[ \t]*\r?\n((?:[ \t]+[^\r\n]*(?:\r?\n|$))*)/mu.exec(yml);
   const hit = block ? /^[ \t]+output:[ \t]*["']?([^"'\s#]+)/mu.exec(block[1]) : null;
-  return hit ? hit[1] : fallback;
+  return hit ? hit[1] : null;
+}
+
+/**
+ * 顶层 `extends` 的值：`null` = 没有声明；`''` = 声明了但形态不受支持（数组 / 空标量）。
+ * 只认行内标量 —— 数组形态（`extends:` 换行 + `- xxx`）在 electron-builder 里也受支持，
+ * 但本仓配置从不用它，闸口不支持就明确报错，不猜一份可能错的输出目录。
+ */
+function extendsTargetOf(yml) {
+  const scalar = /^extends:[ \t]*(?:"([^"]+)"|'([^']+)'|([^\s#]+))/mu.exec(yml);
+  if (scalar) return (scalar[1] ?? scalar[2] ?? scalar[3]).trim();
+  if (/^extends:[ \t]*(?:#.*)?$/mu.test(yml)) return '';
+  return null;
 }
 
 /**
  * 打包解包目录 = `<output>/<平台 appOutDir 名>`（electron-builder 的 appOutDir）：
  * Windows `win-unpacked` / Linux `linux-unpacked`。目录名与配置都按平台取，
- * 未知平台回落 Windows 口径（与 pack-target.mjs 的表一致）。
+ * 未知平台由 `packTargetFor` 抛错（不再回落 Windows 口径 —— 那会静默探错目录）。
+ * `output` 沿配置的 `extends` 链解析（见 outputDirFromConfig），与 builder 实际落盘面同源。
+ * @param {string} root
+ * @param {{ platform?: string, configFile?: string, readFile?: (path: string, encoding: string) => string }} [options]
  */
 export function appOutDirFrom(root, { platform = DEFAULT_PACK_TARGET.platform, configFile, readFile = readFileSync } = {}) {
   const config = configFile ?? packTargetFor(platform).configFile;
   return resolve(root, outputDirFromConfig(root, { configFile: config, readFile }), appOutDirNameFor(platform));
 }
 
-/** 纯决策：哪些进程正从 outDir 里运行（前缀匹配，且不吃同前缀的兄弟目录）。 */
+/**
+ * 纯决策：哪些进程正从 outDir 里运行（前缀匹配，且不吃同前缀的兄弟目录）。
+ * `processes` 允许含 null / 缺字段条目：真实清单来自外部命令解析，健壮性由这里兜住。
+ * @param {{ outDir?: string, processes?: Array<{ pid?: number, name?: string, path?: string } | null | undefined> }} args
+ * @returns {Array<{ pid?: number, name?: string, path?: string }>}
+ */
 export function decideOutputDirOccupancy({ outDir, processes = [] }) {
   const dir = normalizePath(outDir);
   if (!dir) return [];
@@ -181,6 +246,9 @@ function pickWindowsShell(runner) {
  *   · **运行中已被 unlink 的映像**（上一次打包把产物掏空重建过，老实例还在跑）内核会给路径加
  *     ` (deleted)` 后缀 —— 必须剥掉再比对：不剥的话这种「幽灵实例」会从占用清单里消失，
  *     而它恰恰是占用闸口最该拦的形态（它的文件已经不在目录里了，可它仍在跑、仍占着单实例锁）。
+ * @param {{ procRoot?: string, readdir?: (path: string) => string[], readlink?: (path: string) => string }} [options]
+ *   注入点供测试替换 /proc 读取（真实调用不传）。
+ * @returns {{ processes: Array<{ pid: number, name: string, path: string }>, error: string | null }}
  */
 export function collectProcProcesses({ procRoot = '/proc', readdir = readdirSync, readlink = readlinkSync } = {}) {
   let entries;
@@ -370,7 +438,15 @@ export function probeRenameLocks(outDir, files = probeTargets(outDir)) {
   return { locked, probed, missing };
 }
 
-/** 汇总一次完整探测（不抛错；判定交给 evaluateOccupancy / assertOutputDirFree）。 */
+/**
+ * 汇总一次完整探测（不抛错；判定交给 evaluateOccupancy / assertOutputDirFree）。
+ * @param {string} root
+ * @param {{
+ *   collect?: (options?: object) => { processes: Array<{ pid?: number, name?: string, path?: string } | null | undefined>, error?: string | null, note?: string[] },
+ *   platform?: string,
+ *   configFile?: string,
+ * }} [options]
+ */
 export function inspectOutputDirOccupancy(root, { collect = collectProcesses, platform = DEFAULT_PACK_TARGET.platform, configFile } = {}) {
   const outDir = appOutDirFrom(root, { platform, configFile });
   if (!existsSync(outDir)) {
@@ -443,6 +519,14 @@ export function formatOccupancyMessage(report, verdict) {
  * 前置闸口入口：占用即抛错（调用方在破坏性步骤之前调用）。
  * 返回探测报告，供调用方打印覆盖面（契约 205 ③）。
  * `platform` / `configFile` 决定探哪个平台的产物目录（见 pack-target.mjs 单一真源）。
+ * @param {string} root
+ * @param {{
+ *   collect?: (options?: object) => { processes: Array<{ pid?: number, name?: string, path?: string } | null | undefined>, error?: string | null, note?: string[] },
+ *   blockOnScanError?: boolean,
+ *   platform?: string,
+ *   configFile?: string,
+ *   log?: (...data: any[]) => void,
+ * }} [options]
  */
 export function assertOutputDirFree(root, { collect, blockOnScanError, platform = DEFAULT_PACK_TARGET.platform, configFile, log = console.log } = {}) {
   const report = inspectOutputDirOccupancy(root, { collect, platform, configFile });
@@ -533,8 +617,16 @@ function runSelftest() {
     ),
   );
 
-  // ② 输出目录解析：配置优先、注释不干扰、缺失回落
+  // ② 输出目录解析：配置优先、注释不干扰、缺失回落、extends 链继承与 fail closed
   const root = mkdtempSync(join(tmpBase, 'cfg-'));
+  const throws = (fn) => {
+    try {
+      fn();
+      return false;
+    } catch {
+      return true;
+    }
+  };
   try {
     writeFileSync(join(root, 'electron-builder.yml'), 'appId: x\ndirectories:\n  # output: wrong\n  output: dist44\nwin:\n  target: []\n');
     failures.push(
@@ -548,6 +640,43 @@ function runSelftest() {
     failures.push(!caseLog(appOutDirFrom(root).endsWith(join('dist', 'win-unpacked')), 'outputDirFromConfig 缺失回落 dist'));
     rmSync(join(root, 'electron-builder.yml'));
     failures.push(!caseLog(appOutDirFrom(root).endsWith(join('dist', 'win-unpacked')), 'outputDirFromConfig 文件缺失回落 dist'));
+
+    // extends 链（契约 340 · 2026-10-30）：output 已下沉公共配置，平台文件只写 extends。
+    // 不沿链解析就会「恰好」回落 dist —— 公共配置换目录后闸口静默探错目录。
+    writeFileSync(join(root, 'electron-builder-base.yml'), 'directories:\n  output: distBase\n');
+    writeFileSync(join(root, 'electron-builder.yml'), 'extends: electron-builder-base.yml\n');
+    failures.push(
+      !caseLog(
+        appOutDirFrom(root).endsWith(join('distBase', 'win-unpacked')),
+        '★ outputDirFromConfig 沿 extends 继承父配置的 output（不得回落 dist）',
+        appOutDirFrom(root),
+      ),
+    );
+    writeFileSync(join(root, 'mid.yml'), 'extends: electron-builder-base.yml\n');
+    writeFileSync(join(root, 'electron-builder.yml'), 'extends: mid.yml\n');
+    failures.push(!caseLog(appOutDirFrom(root).endsWith(join('distBase', 'win-unpacked')), 'outputDirFromConfig 递归解析多级 extends'));
+    writeFileSync(join(root, 'mid.yml'), 'directories:\n  output: distMid\nextends: electron-builder-base.yml\n');
+    failures.push(!caseLog(appOutDirFrom(root).endsWith(join('distMid', 'win-unpacked')), 'outputDirFromConfig 就近声明覆盖父配置'));
+    writeFileSync(join(root, 'mid.yml'), 'extends: loop.yml\n');
+    writeFileSync(join(root, 'loop.yml'), 'extends: electron-builder.yml\n');
+    failures.push(!caseLog(throws(() => appOutDirFrom(root)), '★ outputDirFromConfig extends 成环必须抛错（不得回落 dist）'));
+    writeFileSync(join(root, 'electron-builder.yml'), 'extends: nope.yml\n');
+    failures.push(!caseLog(throws(() => appOutDirFrom(root)), '★ outputDirFromConfig 父配置缺失必须抛错（不得回落 dist）'));
+    writeFileSync(join(root, 'electron-builder.yml'), 'extends:\n  - a.yml\n');
+    failures.push(!caseLog(throws(() => appOutDirFrom(root)), '★ outputDirFromConfig extends 数组形态必须抛错（不支持就 fail closed）'));
+
+    // extends 相对**项目根**解析（app-builder-lib loadParentConfig: path.resolve(projectDir, spec)），
+    // 不是相对当前配置文件所在目录：子目录配置 + 根 base 必须认根 base，而不是去子目录找同名。
+    mkdirSync(join(root, 'configs'), { recursive: true });
+    writeFileSync(join(root, 'configs/electron-builder.yml'), 'extends: electron-builder-base.yml\n');
+    writeFileSync(join(root, 'configs/electron-builder-base.yml'), 'directories:\n  output: distWrong\n');
+    failures.push(
+      !caseLog(
+        outputDirFromConfig(root, { configFile: 'configs/electron-builder.yml' }) === 'distBase',
+        '★ extends 相对项目根解析（子目录配置不得按自身目录找父配置）',
+        outputDirFromConfig(root, { configFile: 'configs/electron-builder.yml' }),
+      ),
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -644,6 +773,14 @@ function runSelftest() {
         `${winProbe.length} 项`,
       ),
     );
+    // 未知平台不得静默回落 Windows 表（与 packTargetFor 同口径 fail closed）：
+    // 回落等于拿 Windows 探测面探未知平台产物，探测面全 miss 时闸口照样报通过。
+    failures.push(
+      !caseLog(
+        throws(() => probeNestedFiles('plan9')) && throws(() => appOutDirFrom(platRoot, { platform: 'plan9' })),
+        '★ 未知平台探测面 / appOutDir 必须抛错（不得静默回落 Windows 口径）',
+      ),
+    );
   } finally {
     rmSync(platRoot, { recursive: true, force: true });
   }
@@ -677,6 +814,40 @@ function runSelftest() {
     ),
   );
 
+  // ⑧ 入口判定：symlink / junction 路径下必须仍认出「这是在直接执行我」。
+  //    否则 `node <链接>/lock-guard.mjs --check` 会 exit 0 而一次探测都不做（静默空转）。
+  //    只造文件系统链接、不起真实进程 —— realpath 语义与入口一致。
+  const linkRoot = mkdtempSync(join(tmpBase, 'link-'));
+  try {
+    const linkPath = join(linkRoot, 'lock-guard-link.mjs');
+    let linked = true;
+    try {
+      symlinkSync(fileURLToPath(import.meta.url), linkPath);
+    } catch {
+      linked = false;
+    }
+    if (!linked) {
+      console.log('  ⏭  跳过 symlink 入口判定（当前账户无创建符号链接权限）');
+    } else {
+      // 真实启动形态：Node 按 realpath 载入模块（import.meta.url = 真实路径），
+      // 而 argv[1] 是用户给的链接路径 —— 判定必须为 true。
+      failures.push(
+        !caseLog(
+          isDirectExecution(import.meta.url, linkPath),
+          '★ symlink 路径下的入口判定仍为「直接执行」（否则 --check 静默空转）',
+        ),
+      );
+      failures.push(
+        !caseLog(
+          !isDirectExecution(import.meta.url, join(ROOT, 'scripts', 'dev.mjs')),
+          '其它脚本不得被误判为直接执行（入口判定不得放宽成永远 true）',
+        ),
+      );
+    }
+  } finally {
+    rmSync(linkRoot, { recursive: true, force: true });
+  }
+
   rmSync(tmpBase, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
 
   if (failures.some(Boolean)) {
@@ -689,8 +860,10 @@ function runSelftest() {
 
 /* ------------------------------------------------------------------ CLI */
 
-const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (invokedDirectly) {
+// 入口判定走 module-main（两侧 realpath 比较）：symlink / junction 启动时 argv[1] 是链接
+// 路径而 import.meta.url 是真实路径，字符串相等会让 `--check` **静默空转**（exit 0 但一次
+// 占用探测都没做）—— 那正是本闸口最不能出现的失败形态。
+if (isDirectExecution(import.meta.url, process.argv[1])) {
   if (process.argv.includes('--selftest')) {
     runSelftest();
   } else if (process.argv.includes('--check')) {

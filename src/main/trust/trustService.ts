@@ -37,6 +37,7 @@ import type { EngineId } from '@shared/types';
 import { codexHomeDir } from '../config/engineConfigs';
 import { log } from '../log/logger';
 import { reportPersistError, writeFileAtomicSync, writeJsonAtomicSync } from '../util/atomicFile';
+import { pathKeyOf } from '../util/pathFlavor';
 
 const execFileAsync = promisify(execFile);
 
@@ -71,12 +72,8 @@ export interface KimiTrustBridge {
   confirm(cwd: string): Promise<void>;
 }
 
-/** 目录比较键：resolve + 正斜杠 + 去尾 slash；Windows 不区分大小写。 */
-export function dirKey(p: string): string {
-  let s = resolve(p).split(sep).join('/');
-  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
-  return process.platform === 'win32' ? s.toLowerCase() : s;
-}
+/** 目录比较键（兼容导出）：唯一实现见 `util/pathFlavor.pathKeyOf`。 */
+export { pathKeyOf as dirKey };
 
 /** claude 的配置 key 风格（Node normalize + 正斜杠，保留大小写）。 */
 function claudeKey(p: string): string {
@@ -136,7 +133,7 @@ export class TrustService {
     this.loaded = true;
     try {
       const parsed = JSON.parse(readFileSync(this.file(), 'utf8')) as TrustStoreShape;
-      for (const d of parsed.dirs ?? []) this.dirs.add(dirKey(d));
+      for (const d of parsed.dirs ?? []) this.dirs.add(pathKeyOf(d));
     } catch {
       /* 首跑无文件 / 损坏即从空集开始 */
     }
@@ -159,14 +156,14 @@ export class TrustService {
   async isTrusted(engine: EngineId, cwd: string): Promise<TrustCheckResult> {
     this.ensureLoaded();
     if (!cwd || engine === 'antigravity') return { trusted: true, source: 'exempt' };
-    if (this.dirs.has(dirKey(cwd))) return { trusted: true, source: 'store' };
+    if (this.dirs.has(pathKeyOf(cwd))) return { trusted: true, source: 'store' };
     const native = await this.engineTrusted(engine, cwd).catch((err) => {
       log.warn('trust', 'engine trust check failed', { engine, cwd }, err instanceof Error ? err : undefined);
       return undefined;
     });
     if (native) {
       // 引擎侧已信任（如 TUI 里信任过）→ 收录进本程序存储，两边对齐免重复弹窗。
-      this.dirs.add(dirKey(cwd));
+      this.dirs.add(pathKeyOf(cwd));
       this.save();
       return { trusted: true, source: 'engine' };
     }
@@ -175,7 +172,7 @@ export class TrustService {
 
   async confirm(engine: EngineId, cwd: string): Promise<TrustConfirmResult> {
     this.ensureLoaded();
-    this.dirs.add(dirKey(cwd));
+    this.dirs.add(pathKeyOf(cwd));
     this.save();
     try {
       const propagated = await this.propagate(engine, cwd);
@@ -253,11 +250,11 @@ async function codexTrusted(cwd: string): Promise<boolean | undefined> {
   }
   if (!projects) return false;
   // codex 查找语义：cwd → project root → git repo root；Windows 键小写化。
-  const keys = new Set([dirKey(cwd)]);
+  const keys = new Set([pathKeyOf(cwd)]);
   const root = await gitRoot(cwd);
-  if (root) keys.add(dirKey(root));
+  if (root) keys.add(pathKeyOf(root));
   for (const [k, v] of Object.entries(projects)) {
-    if (keys.has(dirKey(k)) && v?.trust_level === 'trusted') return true;
+    if (keys.has(pathKeyOf(k)) && v?.trust_level === 'trusted') return true;
   }
   return false;
 }
@@ -274,7 +271,7 @@ async function codexTrustWrite(cwd: string): Promise<void> {
     const line = lines[i];
     if (line === undefined) continue;
     const parsed = parseCodexProjectHeader(line);
-    if (parsed === undefined || dirKey(parsed) !== dirKey(keyPath)) continue;
+    if (parsed === undefined || pathKeyOf(parsed) !== pathKeyOf(keyPath)) continue;
     let end = lines.length;
     for (let j = i + 1; j < lines.length; j++) {
       const l = lines[j];
@@ -313,10 +310,10 @@ async function claudeTrusted(cwd: string): Promise<boolean> {
   const obj = readClaudeJson();
   const projects = (obj?.projects ?? {}) as Record<string, { hasTrustDialogAccepted?: boolean }>;
   // claude 语义：从 cwd 向祖先逐级命中任一 hasTrustDialogAccepted: true。
-  let key = dirKey(cwd);
+  let key = pathKeyOf(cwd);
   for (;;) {
     for (const [k, v] of Object.entries(projects)) {
-      if (dirKey(k) === key && v?.hasTrustDialogAccepted === true) return true;
+      if (pathKeyOf(k) === key && v?.hasTrustDialogAccepted === true) return true;
     }
     const parent = dirname(key);
     if (parent === key || parent === '.' || parent === '/') return false;

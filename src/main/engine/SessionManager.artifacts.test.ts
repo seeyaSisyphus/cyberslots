@@ -281,3 +281,28 @@ describe('setArchived — 主进程兜底守卫', () => {
     expect(() => sm.setArchived('host2', true)).not.toThrow();
   });
 });
+
+/**
+ * changePathInsideSession 的绝对路径闸口：`isPathWithin` 对相对路径会按宿主 cwd 展开，
+ * 若 cwd 恰好落在工作区内，`apps/x.ts` 会被误判为根内路径（旧实现只判包含）。这里锁
+ * 「先拒绝相对路径」这一 fail-closed 前置判据，并证明绝对路径不误伤。
+ */
+describe('SessionManager — 变更面板路径闸口（相对路径 fail closed）', () => {
+  type ChangesPrivate = { changes: { diffMerged: (...args: unknown[]) => Promise<unknown> } };
+
+  it('★ 相对路径不得按宿主 cwd 展开后放行；根内绝对路径照常放行', async () => {
+    const cwd = process.cwd();
+    const sm = makeSM();
+    inject(sm, metaOf('rel1', { cwd }));
+    const changes = (sm as unknown as ChangesPrivate).changes;
+    const diff = vi.spyOn(changes, 'diffMerged').mockImplementation(async () => ({ path: 'x', before: null, after: null }));
+
+    // 相对路径：即使按 cwd 展开恰好落在工作区根内，也必须拒绝（不触达 changeTracker）。
+    await sm.changesDiff('rel1', 'apps/rel.ts');
+    expect(diff).not.toHaveBeenCalled();
+
+    // 根内绝对路径：照常触达（闸口只拒绝相对路径，不误伤正常调用）。
+    await sm.changesDiff('rel1', join(cwd, 'apps', 'abs.ts'));
+    expect(diff).toHaveBeenCalledTimes(1);
+  });
+});

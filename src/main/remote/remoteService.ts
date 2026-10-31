@@ -18,14 +18,13 @@
  */
 
 import { hostname } from 'node:os';
-import { randomUUID } from 'node:crypto';
 
 import { app, BrowserWindow, powerMonitor } from 'electron';
 import type WebSocket from 'ws';
 
 import type { AppSettings, EngineEventEnvelope, EngineId, NotificationCenterItem, SessionMeta } from '@shared/types';
 import { isActiveBackgroundTask, isGenericBackgroundTask, type BackgroundTaskView } from '@shared/backgroundTask';
-import { ENGINE_LABELS, OMP_BASE_EFFORTS } from '@shared/types';
+import { OMP_BASE_EFFORTS } from '@shared/types';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { filterHiddenSlugs, hiddenModelSlugs, visibleProviderNames } from '@shared/modelCatalog';
@@ -245,6 +244,7 @@ export interface RemoteServiceDeps {
     /** 可选：技能管理器单例（skill.proposalSave/status 与桌面 IPC 共用同一入口；
      *  缺省时 RpcHandler 回落到 getSharedSkillService(settings) 的同一实例）。 */
     skillService?: SkillService;
+    application?: import('../composition/application').ApplicationServices;
 }
 
 export class RemoteService {
@@ -361,13 +361,14 @@ export class RemoteService {
       tracker: this.tracker,
       service: this,
       webPush: this.webPush,
-      ...(deps.directUsage ? { directUsage: deps.directUsage } : {}),
-      ...(deps.race ? { race: deps.race } : {}),
-      ...(deps.terminal ? { terminal: deps.terminal } : {}),
-      ...(deps.opencodeHost ? { opencodeHost: deps.opencodeHost } : {}),
-      ...(deps.dshCatalog ? { dshCatalog: deps.dshCatalog } : {}),
-      ...(deps.onSettingsChanged ? { onSettingsChanged: deps.onSettingsChanged } : {}),
-      ...(deps.skillService ? { skillService: deps.skillService } : {}),
+      directUsage: deps.directUsage,
+      race: deps.race,
+      terminal: deps.terminal,
+      opencodeHost: deps.opencodeHost,
+      dshCatalog: deps.dshCatalog,
+      onSettingsChanged: deps.onSettingsChanged,
+      skillService: deps.skillService,
+      application: deps.application,
       hub: this.hub,
     });
     // 远程终端输出 tap：TerminalService 旁路所有 PTY（含桌面 tab），这里按
@@ -391,6 +392,10 @@ export class RemoteService {
     // 系统唤醒/解锁：半开 TCP 不会自动触发 close，按 keepalive 活性立即判死重连。
     powerMonitor.on('resume', this.onPowerWake);
     powerMonitor.on('unlock-screen', this.onPowerWake);
+  }
+
+  onSettingsApplied(before: AppSettings | undefined, next: AppSettings): void {
+    this.rpc.applyHiddenModelsSideEffects(before, next);
   }
 
   private handlePowerWake(): void {
@@ -558,7 +563,7 @@ export class RemoteService {
     this.legs.clear();
     powerMonitor.off('resume', this.onPowerWake);
     powerMonitor.off('unlock-screen', this.onPowerWake);
-    for (const [sid, buf] of this.streamBuffers) clearTimeout(buf.timer);
+    for (const buf of this.streamBuffers.values()) clearTimeout(buf.timer);
     this.streamBuffers.clear();
     for (const t of this.activityTimers.values()) clearTimeout(t);
     this.activityTimers.clear();

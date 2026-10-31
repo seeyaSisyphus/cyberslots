@@ -61,7 +61,7 @@
 import { spawnSync } from 'node:child_process';
 import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 
-import { basename, delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname } from 'node:path';
 
 import type {
   AppSettings,
@@ -74,6 +74,8 @@ import type {
 } from '@shared/types';
 import { L } from '../i18n';
 import { log } from '../log/logger';
+import { npmShimSuffixes, resolveNpmCliJs, resolveNpmCommand } from '../platform/npmExecutable';
+import { isAbsolutePath, isPathWithin, isSamePath, relativePath } from '../util/pathFlavor';
 import { invalidateAllCliVersionProbes } from './cliVersionProbe';
 import { invalidateEngineConfigVersionCache } from '../config/engineConfigs';
 import { clearPiCatalog } from './pi/piCatalog';
@@ -364,11 +366,13 @@ function locateNpmAnchor(candidates: ReadonlyArray<string | undefined>): NpmAnch
   for (const raw of candidates) {
     if (!raw) continue;
     const norm = normalizePath(raw);
-    const lower = norm.toLowerCase();
     for (const nodeModules of roots) {
-      const prefix = `${nodeModules.toLowerCase()}/`;
-      if (!lower.startsWith(prefix)) continue;
-      const rest = norm.slice(nodeModules.length + 1).split('/');
+      // 归属判定与包名切分共用 pathFlavor 的 flavor：Windows 形态大小写不敏感，
+      // POSIX 保留大小写（不再无条件小写，否则 /opt/Foo 与 /opt/foo 会被并成一份）。
+      if (!isPathWithin(norm, nodeModules)) continue;
+      const rel = relativePath(nodeModules, norm);
+      if (!rel) continue;
+      const rest = rel.split(/[\\/]/);
       if (!rest[0]) continue;
       // 作用域包占两段（@scope/name）。
       const packageName = rest[0].startsWith('@') ? `${rest[0]}/${rest[1] ?? ''}` : rest[0];
@@ -393,8 +397,9 @@ function anchorCandidates(spec: ResolvedSpec): string[] {
   if (spec.managedRoot) out.push(spec.managedRoot);
   for (const p of [spec.command, ...spec.args]) {
     if (!p) continue;
-    // 只看绝对路径（相对/裸命令名交给 PATH，不可锚定）。
-    if (!/^[a-zA-Z]:[\\/]/.test(p) && !p.startsWith('/')) continue;
+    // 只看绝对路径（相对/裸命令名交给 PATH，不可锚定）。用共享判据同时覆盖
+    // 盘符、POSIX 根与 UNC（旧实现只认盘符/正斜杠会漏掉 UNC 入口）。
+    if (!isAbsolutePath(p)) continue;
     out.push(p);
   }
   return out;
@@ -419,7 +424,7 @@ function pathShimCandidates(command: string): string[] {
   const out: string[] = [];
   for (const nodeModules of npmNodeModulesRoots()) {
     const prefix = nodeModulesPrefix(nodeModules);
-    for (const ext of process.platform === 'win32' ? ['.cmd', '.ps1', '.bat', ''] : ['']) {
+    for (const ext of npmShimSuffixes(process.platform)) {
       out.push(`${prefix}/${name}${ext}`);
       out.push(`${prefix}/bin/${name}${ext}`);
     }
@@ -468,7 +473,7 @@ function locateAnchorViaShim(command: string, declaredPackage?: string): NpmAnch
     if (!pkg) continue;
     for (const nodeModules of npmNodeModulesRoots().map((r) => normalizePath(r))) {
       const prefix = nodeModulesPrefix(nodeModules);
-      if (!entry.toLowerCase().startsWith(`${prefix.toLowerCase()}/`)) continue;
+      if (!isPathWithin(entry, prefix)) continue;
       const packageRoot = `${nodeModules}/${pkg}`;
       if (!existsSync(packageRoot)) continue;
       return { prefix, packageName: pkg, packageRoot, entry };
@@ -506,8 +511,10 @@ let npmGlobalPrefixCache: string | null | undefined;
 function npmGlobalPrefix(): string | undefined {
   if (npmGlobalPrefixCache !== undefined) return npmGlobalPrefixCache ?? undefined;
   try {
-    const res = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['prefix', '-g'], {
-      shell: process.platform === 'win32',
+    const launch = npmLaunch(['prefix', '-g']);
+    const res = spawnSync(launch.command, launch.args, {
+      ...(launch.shell ? { shell: true } : {}),
+      ...(launch.env ? { env: launch.env } : {}),
       windowsHide: true,
       encoding: 'utf8',
       timeout: 15_000,
@@ -525,23 +532,47 @@ export function resetNpmGlobalPrefixCache(): void {
   npmGlobalPrefixCache = undefined;
 }
 
-/** 定位 npm 自身的 CLI 脚本（`<npm 包>/bin/npm-cli.js`）：以 `node <cli>` 形态执行
- *  npm，绕开 Windows shell 的参数拆分 —— `npm.cmd` + `shell:true` 下 cmd.exe 会把含
- *  空格参数拆成多个 argv slot（`--prefix C:/Program Files/nodejs` →
- *  `["C:/Program", "Files/nodejs"]`），多出的裸词被 npm 当 GitHub 仓库解析
- *  （`git ls-remote ssh://…` → exit 128，2026-10-14 实测）。
- *  候选：prefix 的两种官方布局（Windows node 目录 / POSIX lib）+ 全部已知全局根
- *  （prefix 可能不指向装 npm 自身的那一份，如自定义 prefix / nvm）。 */
-function findNpmCliJs(prefix: string): string | undefined {
-  const candidates = [
-    join(prefix, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-    join(prefix, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-    ...npmNodeModulesRoots().map((root) => join(root, 'npm', 'bin', 'npm-cli.js')),
-  ];
-  for (const p of candidates) {
-    if (existsSync(p)) return p;
+interface NpmLaunchSpec {
+  command: string;
+  args: string[];
+  shell?: boolean;
+  env?: NodeJS.ProcessEnv;
+  /** 是否走 node + npm-cli.js（仅用于失败日志区分主路径/兜底路径）。 */
+  viaNpmCli: boolean;
+}
+
+/**
+ * npm prefix / registry / install 的**唯一**命令解析入口（契约 408）。
+ *
+ * 不扫描任意 npm 全局根：prefix 未知时必须用 PATH 上实际那一份 npm 的 CLI
+ * （优先有效 `npm_execpath`，其次按 PATH 顺序解析 shim），否则会拿旧 npm 的
+ * prefix/registry 读数去做升级计划。显式 prefix 只优先该 prefix 自己的
+ * npm-cli.js（与升级目标一致），找不到再走同一 PATH 解析。
+ *
+ * 找到 CLI 后统一 `node <npm-cli.js>`：参数数组直传、与路径内容无关；找不到
+ * 才退回平台 shim，Windows `.cmd` 需要 shell 才能启动，该兜底仅处理内部常量参数。
+ */
+function npmLaunch(args: readonly string[], prefix?: string): NpmLaunchSpec {
+  const resolution = resolveNpmCliJs({ platform: process.platform, prefix });
+  if (!resolution) {
+    return { ...resolveNpmCommand({ platform: process.platform, args }), viaNpmCli: false };
   }
-  return undefined;
+
+  const systemNode = resolveSystemNode();
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (systemNode) delete env.ELECTRON_RUN_AS_NODE;
+  else env.ELECTRON_RUN_AS_NODE = '1';
+
+  return {
+    ...resolveNpmCommand({
+      platform: process.platform,
+      args,
+      npmCliJs: resolution.npmCliJs,
+      nodePath: systemNode ?? process.execPath,
+    }),
+    env,
+    viaNpmCli: true,
+  };
 }
 
 // --------------------------------------------------------- latest 版本查询
@@ -566,8 +597,10 @@ function npmRegistry(): string {
   if (registryCache !== undefined) return registryCache;
   let value = 'https://registry.npmjs.org';
   try {
-    const res = spawnSync(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['config', 'get', 'registry'], {
-      shell: process.platform === 'win32',
+    const launch = npmLaunch(['config', 'get', 'registry']);
+    const res = spawnSync(launch.command, launch.args, {
+      ...(launch.shell ? { shell: true } : {}),
+      ...(launch.env ? { env: launch.env } : {}),
       windowsHide: true,
       encoding: 'utf8',
       timeout: 15_000,
@@ -1132,7 +1165,7 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
   }
 
   const globalPrefix = npmGlobalPrefix();
-  const isNpmGlobal = !!globalPrefix && normalizePath(globalPrefix).toLowerCase() === anchor.prefix.toLowerCase();
+  const isNpmGlobal = !!globalPrefix && isSamePath(globalPrefix, anchor.prefix);
 
   // 状态判定：**先判可执行性，再判版本** —— 不可升级的位置即便落后也不该显示
   // 「可更新 + 升级按钮」（点了必然失败）。
@@ -1792,9 +1825,15 @@ async function runDirectDownload(engine: EngineId, dp: DirectPlan): Promise<Dire
  * 多出的裸词被 npm 当 GitHub 仓库解析 → `git ls-remote` → exit 128（2026-10-14
  * 实测）。数组参数直传 spawn 则由 Node 保证一元素一 slot，与路径内容无关。
  *
+ * 命令形态统一走 `npmLaunch`（与 `npm prefix -g` / registry 查询同源）：
  * node 运行时优先系统 Node（Electron 跑脚本需 ELECTRON_RUN_AS_NODE，且内置
- * Node 版本可能过老 —— 同 resolveKimi 的 node 策略）；npm 自身 CLI 定位不到
- * （非常规分发，如 corepack）时退回 shell 形态兜底。
+ * Node 版本可能过老 —— 同 resolveKimi 的 node 策略）。
+ *
+ * **安装与常量探测的失败分流**：prefix/registry 的参数是内部常量，解析不到
+ * npm-cli.js 时可以退回平台 shim；但 install 参数含用户 `--prefix <path>`，
+ * 解析不到 CLI 时**绝不**交给 Windows `npm.cmd` + `shell:true`（含空格 prefix
+ * 会被 cmd.exe 拆成多个 argv slot，契约 408）。此时不 spawn 任何进程，直接返回
+ * npm-failed，由上层如实回报「未执行安装」。
  *
  * 失败诊断：自定义 registry（国内镜像等）可能缺包或未同步，安装失败时把 registry
  * 与 npm 错误尾部一并落日志 —— 否则只剩一句 ETARGET，无法区分「版本不存在」与
@@ -1818,43 +1857,41 @@ function spawnNpmInstall(plan: NpmUpdatePlan): Promise<SpawnProbeResult> {
     `--allow-scripts=${plan.package}`,
     `${plan.package}@latest`,
   ];
-  const npmCliJs = findNpmCliJs(plan.prefix);
-  if (npmCliJs) {
-    const systemNode = resolveSystemNode();
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    if (systemNode) delete env.ELECTRON_RUN_AS_NODE;
-    else env.ELECTRON_RUN_AS_NODE = '1';
+  const launch = npmLaunch(args, plan.prefix);
 
-    return spawnProbe(
-      { command: systemNode ?? process.execPath, args: [npmCliJs, ...args], env },
-      NPM_INSTALL_TIMEOUT_MS,
-    ).then((res) => {
-      // 如果失败且不是官方 registry，记录警告以便上层给出友好提示
-      if (res.status !== 0 && !isOfficialRegistry) {
-        const detail = res.stderr || res.stdout;
-        log.warn('engine.update', 'npm install failed; custom registry may lack package', {
-          engine: plan.engine,
-          package: plan.package,
-          registry,
-          detail: detail?.slice(0, 500),
-        });
-      }
-      return res;
+  if (!launch.viaNpmCli) {
+    // 不执行任何进程：没有 npm-cli.js 时唯一能启动 npm 的形态是平台 shim
+    // （Windows 必须 shell:true），而 install 参数含用户 prefix —— 含空格路径
+    // 会被 cmd.exe 拆分，宁可不升级也不能破坏契约 408。
+    log.warn('engine.update', 'npm install skipped: no safely executable npm-cli.js', {
+      engine: plan.engine,
+      package: plan.package,
+      prefix: plan.prefix,
+    });
+    return Promise.resolve({
+      status: null,
+      stdout: '',
+      stderr: L(
+        '找不到可安全执行的 npm-cli.js，未执行安装；请修复 npm 安装或 PATH 后重试',
+        'Could not find a safely executable npm-cli.js; installation was not run. Repair the npm installation or PATH and retry.',
+      ),
+      timedOut: false,
+      error: 'npm-cli-not-found',
     });
   }
-  // 兜底：找不到 npm 自身的 CLI（非常规分发）→ 退回 shell 形态。
-  // 注意：Windows 上含空格的 prefix 在此路径仍会被 cmd.exe 拆分（仅兜底）。
+
   return spawnProbe(
     {
-      command: process.platform === 'win32' ? 'npm.cmd' : 'npm',
-      args,
-      shell: process.platform === 'win32',
+      command: launch.command,
+      args: launch.args,
+      ...(launch.env ? { env: launch.env } : {}),
     },
     NPM_INSTALL_TIMEOUT_MS,
   ).then((res) => {
+    // 如果失败且不是官方 registry，记录警告以便上层给出友好提示
     if (res.status !== 0 && !isOfficialRegistry) {
       const detail = res.stderr || res.stdout;
-      log.warn('engine.update', 'npm install failed via fallback; custom registry may lack package', {
+      log.warn('engine.update', 'npm install failed; custom registry may lack package', {
         engine: plan.engine,
         package: plan.package,
         registry,

@@ -210,6 +210,43 @@ describe('fileWatcher —— 外部改盘推送', () => {
 
     expect(pushed).toEqual([[target]]);
   });
+
+  it.skipIf(process.platform === 'win32')('POSIX：同目录仅大小写不同的文件是两份独立订阅', async () => {
+    const upper = join(dir, 'Case.ts');
+    const lower = join(dir, 'case.ts');
+    writeFileSync(upper, 'one');
+    writeFileSync(lower, 'one');
+    setWatchedFiles(1, [upper]);
+    setWatchedFiles(2, [lower]);
+    pushed = [];
+
+    writeFileSync(upper, 'two');
+    await settle();
+    expect(pushed).toEqual([[upper]]);
+
+    pushed = [];
+    writeFileSync(lower, 'two');
+    await settle();
+    expect(pushed).toEqual([[lower]]);
+  });
+
+  it.skipIf(process.platform === 'win32')('POSIX：覆盖式摘除按同一身份键生效（detach 不改大小写）', async () => {
+    const upper = join(dir, 'Case.ts');
+    const lower = join(dir, 'case.ts');
+    writeFileSync(upper, 'one');
+    writeFileSync(lower, 'one');
+    setWatchedFiles(1, [upper, lower]);
+    setWatchedFiles(1, [upper]); // 只留 upper
+    pushed = [];
+
+    writeFileSync(lower, 'two');
+    await settle();
+    expect(pushed).toEqual([]);
+
+    writeFileSync(upper, 'two');
+    await settle();
+    expect(pushed).toEqual([[upper]]);
+  });
 });
 
 describe('fileWatcher —— 推送出口注入', () => {

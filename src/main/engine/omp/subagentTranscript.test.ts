@@ -14,8 +14,8 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { isPathWithin } from '../../util/pathFlavor';
 import {
-  isPathWithin,
   OMP_SUBAGENT_TRANSCRIPT_MAX_BYTES,
   OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES,
   parseOmpSubagentEntries,
@@ -113,12 +113,25 @@ describe('parseOmpSubagentEntries', () => {
 });
 
 describe('isPathWithin / 路径锚', () => {
-  it('接受根内与嵌套路径，拒绝 .. 与外部绝对路径', () => {
-    expect(isPathWithin('/a/b', '/a/b/c.jsonl')).toBe(true);
-    expect(isPathWithin('/a/b', '/a/b/c/d.jsonl')).toBe(true);
-    expect(isPathWithin('/a/b', '/a/b/../c.jsonl')).toBe(false);
-    expect(isPathWithin('/a/b', '/a/c.jsonl')).toBe(false);
-    expect(isPathWithin('/a/b', '/a/bc.jsonl')).toBe(false);
+  it('接受根内与嵌套路径，拒绝 .. 与外部绝对路径（child, root 顺序）', () => {
+    expect(isPathWithin('/a/b/c.jsonl', '/a/b')).toBe(true);
+    expect(isPathWithin('/a/b/c/d.jsonl', '/a/b')).toBe(true);
+    expect(isPathWithin('/a/b', '/a/b')).toBe(true);
+    expect(isPathWithin('/a/b/../c.jsonl', '/a/b')).toBe(false);
+    expect(isPathWithin('/a/c.jsonl', '/a/b')).toBe(false);
+    expect(isPathWithin('/a/bc.jsonl', '/a/b')).toBe(false);
+  });
+
+  it('Windows 形态：分隔符/大小写/尾分隔符归一，根外与前缀邻目录拒绝（Linux 宿主同样成立）', () => {
+    expect(isPathWithin('C:\\Work\\sub\\x.jsonl', 'C:\\Work')).toBe(true);
+    expect(isPathWithin('c:/work/Sub/x.jsonl', 'C:\\Work\\')).toBe(true);
+    expect(isPathWithin('C:\\Work2\\x.jsonl', 'C:\\Work')).toBe(false);
+    expect(isPathWithin('C:\\Work\\..\\Other\\x.jsonl', 'C:\\Work')).toBe(false);
+  });
+
+  it.skipIf(process.platform === 'win32')('POSIX 大小写是身份的一部分（不把 /A 与 /a 当同根）', () => {
+    expect(isPathWithin('/a/b/c.jsonl', '/A/B')).toBe(false);
+    expect(isPathWithin('/a/b/c.jsonl', '/a/b')).toBe(true);
   });
 
   it('sessionFile 不在父会话目录/artifacts 目录下 → 不返回 realpath', async () => {

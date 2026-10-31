@@ -3,11 +3,16 @@
 # 触发：pull_request（主路径）+ push main。发布走单独的 release.yml（打 tag 出制品），
 # 本工作流只回答一个问题：**这个改动能不能合**。
 #
-# 为什么必须 windows-latest：
+# 为什么全量 lane（static / test / coverage）仍必须 windows-latest：
 #   · 依赖树里 @lydell/node-pty-win32-x64 / @nut-tree-fork/libnut-win32 是 Windows 专用
 #     预编译包，别的平台装不到、装出来也是错的平台二进制；
 #   · 单测里有一批真 git / 真文件系统子进程用例，本仓开发与发布口径都在 Windows。
 #   与 release.yml 同 runner，避免「CI 绿、发版红」两套口径。
+#
+# 跨平台定向 lane（platform）在 windows-latest 与 ubuntu-latest 上跑**同一份**
+# scripts/test-platform.mjs 清单、同一个 commit SHA：它证明平台叶子与消费者回归在
+# 两个 OS 上都不漂移，但**不代表** Linux 全量套件 / 打包已通过 —— Linux 全量不在
+# 本工作流范围内，别把它读成「Linux 已支持」。
 #
 # ⚠️ 灰度策略（observational，2 周）：**不在 job 上写 `continue-on-error: true`**。
 #   原因是 job 级 continue-on-error 会让该 job 在 `needs.<job>.result` 里报成 `success`，
@@ -45,7 +50,8 @@ env:
 
 jobs:
 
-  # 三条 lane 各自调用 `scripts/run-gates.mjs` 的**同名聚合**。
+  # 三条 Windows lane 各自调用 `scripts/run-gates.mjs` 的**同名聚合**；第四条
+  # platform lane 直接调用 `platform` 聚合（两 OS 矩阵）。
   # 本地 `npm run check:ci:static` 跑的就是同一条聚合 —— 门禁声明只有一份
   # （scripts/run-gates.mjs 的 AGGREGATES），CI 与本地不可能口径分叉。
   # 单条门禁要单独调试时仍可直接运行（如 `node scripts/lint-guard.mjs`）。
@@ -132,6 +138,38 @@ jobs:
       - name: Coverage gates (ci-coverage)
         run: npm run check:ci:coverage
 
+  # ---------------------------------------------------------------- Lane 4
+  # 跨平台定向：两个 runner 跑同一份 platform 清单（同一 SHA、同一 Node/npm 参数）。
+  # 清单唯一真源是 scripts/test-platform.mjs；调度器只编排，判据是清单里的真实测试。
+  # 这不是 Linux 全量：清单外的用例仍只由 Windows 的 test/coverage lane 覆盖。
+  platform:
+    name: platform (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      # 一个 OS 失败不取消另一个：两边的失败信息都要拿到手。
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install deps
+        run: npm ci ${{ env.NPM_CI_FLAGS }}
+
+      # 与本地 `npm run test:platform` 读同一份清单（聚合 platform → 门禁 platform）。
+      - name: Platform gates (platform)
+        run: node scripts/run-gates.mjs platform
+
   # ------------------------------------------------------------- 聚合判定
   # 分支保护只挂这一个 required check：lane 增删时不用改保护规则，
   # 也不会因为漏勾某条 lane 而让红着的 PR 合进去。
@@ -141,7 +179,7 @@ jobs:
   all-checks-passed:
     name: all checks passed
     runs-on: windows-latest
-    needs: [static, test, coverage]
+    needs: [static, test, coverage, platform]
     if: ${{ !cancelled() }}
     steps:
       - name: Fail if any needed job did not succeed

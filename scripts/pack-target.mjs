@@ -11,9 +11,10 @@
  * 用它把平台换算成 appOutDir 目录名，单测直接测这张表 —— 平台面漂移会红，不会静默探错目录。
  *
  * 纪律：`executableName` / `nativeUnpackedEntries` / `sidecarSourceFile` 与两份 electron-builder
- * 配置、产物实际布局一一对应；改了配置（`productName` / `executableName` / `asarUnpack` /
- * `extraResources`）必须同步改这里。失配的后果是**硬失败**（「缺 xxx」阻断 / 探测面缩水后
- * 自陈跳过数），不是静默放行 —— 对照物取本机已验证的良好产物（`dist/linux-unpacked`、`dist/win-unpacked`）。
+ * 配置（公共项在 electron-builder-base.yml，平台项在各自文件）、产物实际布局一一对应；改了配置
+ * （`productName` / `executableName` / `asarUnpack` / `extraResources`）必须同步改这里。失配的
+ * 后果是**硬失败**（「缺 xxx」阻断 / 探测面缩水后自陈跳过数），不是静默放行 —— 对照物取本机
+ * 已验证的良好产物（`dist/linux-unpacked`、`dist/win-unpacked`）。
  */
 
 /**
@@ -61,9 +62,20 @@ export const DEFAULT_PACK_TARGET = PACK_TARGETS.win32;
 /** 平台 id 清单（自检与单测用：新增平台必须同时进这张表与两个消费端）。 */
 export const PACK_TARGET_PLATFORMS = Object.keys(PACK_TARGETS);
 
-/** 平台 id → 平台表条目；未知平台回落 Windows（不抛：闸口宁可探默认面也不静默跳过）。 */
+/**
+ * 平台 id → 平台表条目。
+ *
+ * 无参 / undefined / null / 空串沿用历史语义（默认 Windows）；**非空未知平台一律抛错并点名平台**
+ * —— 静默回落会让调用方拿 Windows 口径去探/打未知平台的产物（闸口假绿、配置选错）。平台面
+ * 是否受支持必须显式登记在 `PACK_TARGETS`，不做「猜一个最像的」。
+ */
 export function packTargetFor(platform) {
-  return PACK_TARGETS[platform] ?? DEFAULT_PACK_TARGET;
+  if (platform == null || platform === '') return DEFAULT_PACK_TARGET;
+  const target = Object.hasOwn(PACK_TARGETS, platform) ? PACK_TARGETS[platform] : undefined;
+  if (!target) {
+    throw new Error(`未知打包平台：${String(platform)}（已登记：${PACK_TARGET_PLATFORMS.join(' / ')}）`);
+  }
+  return target;
 }
 
 /** 平台 id → appOutDir 目录名（electron-builder 口径）。 */
@@ -71,12 +83,58 @@ export function appOutDirNameFor(platform) {
   return packTargetFor(platform).appOutDirName;
 }
 
+/** 平台旗标 → 平台 id（builder 的 long / short form：`--mac` / `-m`、`--win` / `-w`、`--linux` / `-l`）。 */
+const PLATFORM_FLAGS = Object.freeze({
+  '--win': 'win32',
+  '--windows': 'win32',
+  '-w': 'win32',
+  '--linux': 'linux',
+  '-l': 'linux',
+  '--mac': 'mac',
+  '--macos': 'mac',
+  '-m': 'mac',
+  '--darwin': 'darwin',
+});
+
 /**
- * argv → 打包目标。`--linux` 选中 Linux 产物（配置 / appOutDir / builder 参数一并切换）。
+ * Windows 专属产物目标旗标。Linux 配置（electron-builder-linux.yml）声明的是
+ * AppImage / deb / tar.gz，`--linux --installer` 这类组合没有语义：builder 会按 Windows
+ * 目标名去 Linux 配置里找，结果要么报错要么产出与配置不符的包。故前置抛错，不猜意图。
+ */
+const WINDOWS_TARGET_FLAGS = Object.freeze(['--installer', '--portable', '--target=nsis', '--target=zip']);
+
+/**
+ * argv → 打包目标。`--linux` 选中 Linux 产物（配置 / appOutDir / builder 参数一并切换），
  * 不带平台参数 = 现状（Windows），故既有 `pack:dir` / `dist` 行为逐字不变。
+ *
+ * fail closed（契约 340）：平台/目标参数只接受**已登记**的组合 ——
+ *   · 多个平台旗标同时出现（`--linux --win`）→ 抛错，一次只能打一个平台；
+ *   · `--mac` / `--darwin` 等未登记平台 → 抛错并点名（扩展点存在，但不得静默按 Windows 打）；
+ *   · `--linux` 与 Windows 专属目标旗标混用 → 抛错（见 WINDOWS_TARGET_FLAGS）。
+ * 静默回落的后果不是「打错包」这么轻：占用闸口与完整性校验都会按错误平台探目录，
+ * 产物在**错误的目录**里被判「不存在 → 通过」，正是本模块要消灭的那类假绿。
+ * 普通控制参数（`--dir` / `--full-test` / `--publish` 等）不受影响。
  */
 export function resolvePackTarget(argv = []) {
-  return argv.includes('--linux') ? PACK_TARGETS.linux : DEFAULT_PACK_TARGET;
+  const platformFlags = argv.filter((arg) => Object.hasOwn(PLATFORM_FLAGS, arg));
+  const platforms = [...new Set(platformFlags.map((flag) => PLATFORM_FLAGS[flag]))];
+  if (platforms.length > 1) {
+    throw new Error(`打包平台旗标冲突：${platformFlags.join(' + ')}（一次只能打一个平台）`);
+  }
+  const platform = platforms[0];
+  if (platform !== undefined && !Object.hasOwn(PACK_TARGETS, platform)) {
+    throw new Error(
+      `未登记的打包目标：${platformFlags[0]}（已登记：${PACK_TARGET_PLATFORMS.join(' / ')}；` +
+        'macOS 仅保留扩展点，接入前不得按 Windows 或 Linux 打包）',
+    );
+  }
+  const windowsTargets = argv.filter((arg) => WINDOWS_TARGET_FLAGS.includes(arg));
+  if (platform === 'linux' && windowsTargets.length > 0) {
+    throw new Error(
+      `--linux 与 ${windowsTargets.join(' / ')} 冲突：Linux 产物由 ${PACK_TARGETS.linux.configFile} 的 AppImage / deb / tar.gz 目标决定`,
+    );
+  }
+  return platform === undefined ? DEFAULT_PACK_TARGET : PACK_TARGETS[platform];
 }
 
 /**

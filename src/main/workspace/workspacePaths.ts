@@ -7,14 +7,14 @@
  * 匹配，子集/超集不自动迁移。
  */
 
-import { existsSync, realpathSync } from 'node:fs';
-import { isAbsolute, normalize, resolve } from 'node:path';
+import { isAbsolute } from 'node:path';
 
 import type { WorkspaceInfo } from '@shared/types';
 import { workspaceDisplayName } from '@shared/workspaceName';
 
 import { L } from '../i18n';
-import { pathKeyOf } from '../util/pathFlavor';
+import { isPathWithin, isSamePath, pathKeyOf, pathOps } from '../util/pathFlavor';
+import { canonicalPathOf } from '../util/pathIdentity';
 
 /** 跨平台路径比较键：resolve + 正斜杠 + 去尾 slash；Windows 语义不区分大小写。
  *  语义按**路径形态**选（见 util/pathFlavor）：`D:\…` 在 Linux 宿主上也按 win32
@@ -25,10 +25,12 @@ export function workspacePathKey(p: string): string {
 
 /** 两个绝对路径是否指向同一目录（符号链接需先经 canonicalWorkspaceRoot）。 */
 export function isSameWorkspacePath(a: string, b: string): boolean {
-  return workspacePathKey(a) === workspacePathKey(b);
+  return isSamePath(a, b);
 }
 
-/** 单个目录规范化：存在则 realpath（解符号链接/大小写），不存在则 resolve。 */
+/** 单个目录规范化：存在则 realpath（解符号链接/大小写），不存在则 resolve。
+ *  物理部分交给 `util/pathIdentity`（唯一 realpath 层）；此处仍按**宿主**
+ *  绝对性闸门拒绝相对目录 —— 工作区必须是本机可打开的物理目录。 */
 export function canonicalWorkspaceRoot(raw: string): string {
   if (typeof raw !== 'string' || !raw.trim()) {
     throw new Error(L('工作区目录不能为空', 'Workspace folder must not be empty'));
@@ -37,12 +39,7 @@ export function canonicalWorkspaceRoot(raw: string): string {
   if (!isAbsolute(trimmed)) {
     throw new Error(L('工作区目录必须是绝对路径', 'Workspace folders must be absolute paths'));
   }
-  const abs = resolve(trimmed);
-  try {
-    return existsSync(abs) ? realpathSync(abs) : abs;
-  } catch {
-    return abs;
-  }
+  return canonicalPathOf(trimmed);
 }
 
 /** 规范目录集合：绝对化/realpath → 去重 → 拒绝嵌套根。 */
@@ -62,9 +59,7 @@ export function canonicalWorkspaceFolders(paths: string[]): string[] {
   for (let i = 0; i < roots.length; i++) {
     for (let j = 0; j < roots.length; j++) {
       if (i === j) continue;
-      const a = workspacePathKey(roots[i]!);
-      const b = workspacePathKey(roots[j]!);
-      if (b.startsWith(a + '/')) {
+      if (isPathWithin(roots[j]!, roots[i]!)) {
         throw new Error(
           L(
             `不能把嵌套目录同时加入工作区：${roots[i]} 包含 ${roots[j]}`,
@@ -103,15 +98,15 @@ export function findWorkspacesByFingerprint(workspaces: WorkspaceInfo[], roots: 
   return out;
 }
 
-/** 落盘 / 比较前的路径「表示」归一：正反斜杠统一到平台分隔符、压缩重复分隔符、
- *  去尾分隔符（盘根与 POSIX 根保留原样）。不做 realpath 与大小写修正 ——
- *  符号链接 / 真实大小写身份仍由 canonicalWorkspaceRoot 负责。
+/** 落盘 / 比较前的路径「表示」归一：正反斜杠统一到**该路径形态**的分隔符、
+ *  压缩重复分隔符、去尾分隔符（盘根与 POSIX 根保留原样）。不做 realpath 与
+ *  大小写修正 —— 符号链接 / 真实大小写身份仍由 canonicalWorkspaceRoot 负责。
  *  动机：cwd 是项目分组键（project.list、桌面侧栏、手机端会话列表）的字符串
  *  来源，同一目录的 D:\a\b 与 D:/a/b 两种写法会拆成两个同名分组。 */
 export function normalizeWorkspacePath(raw: string): string {
   const trimmed = typeof raw === 'string' ? raw.trim() : '';
   if (!trimmed) return '';
-  const normalized = normalize(trimmed);
+  const normalized = pathOps(trimmed).normalize(trimmed);
   let out = normalized;
   while (out.length > 1 && (out.endsWith('/') || out.endsWith('\\'))) out = out.slice(0, -1);
   return !out || out.endsWith(':') ? normalized : out;

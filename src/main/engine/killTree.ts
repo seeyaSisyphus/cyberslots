@@ -5,40 +5,17 @@
  * can not be created! Error code: 32"（dev 热重启偶发退出的根因）。
  */
 
-import { spawn, type ChildProcess } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
 
-const KILL_GRACE_MS = 3_000;
+import { KILL_TREE_GRACE_MS, killProcessTree } from '../platform/processTree';
 
+/**
+ * 终止引擎子进程及其整棵进程树。策略本体（taskkill / POSIX 进程组 / 宽限升级）
+ * 在 `platform/processTree.ts`；这里只保留既有公开面（函数名、`fn.length` 与
+ * `awaitEngineTreeExit` 同文件），调用方无需改动。
+ */
 export function killEngineTree(child: ChildProcess, opts?: { group?: boolean }): void {
-  if (child.exitCode !== null || child.killed) return;
-  if (process.platform === 'win32' && child.pid) {
-    // taskkill 是独立进程，即使本进程随后退出也会完成整棵树的清理。
-    spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
-      .on('error', () => child.kill());
-    return;
-  }
-  if (opts?.group && child.pid) {
-    // POSIX：调用方以 detached:true spawn，子进程是进程组 leader。杀整个组才能
-    // 覆盖更新器再 spawn 的 npm/curl 孙进程（只杀直接子进程会留下写文件的孤儿）。
-    const signalGroup = (sig: NodeJS.Signals): void => {
-      try {
-        process.kill(-child.pid!, sig);
-      } catch {
-        child.kill(sig);
-      }
-    };
-    signalGroup('SIGTERM');
-    const killer = setTimeout(() => {
-      if (child.exitCode === null) signalGroup('SIGKILL');
-    }, KILL_GRACE_MS);
-    killer.unref();
-    return;
-  }
-  child.kill();
-  const killer = setTimeout(() => {
-    if (child.exitCode === null) child.kill('SIGKILL');
-  }, KILL_GRACE_MS);
-  killer.unref();
+  killProcessTree(child, { group: opts?.group === true });
 }
 
 /**
@@ -48,7 +25,7 @@ export function killEngineTree(child: ChildProcess, opts?: { group?: boolean }):
  * SingletonLock 句柄）会让新进程启动即败。超时兜底放行，永不悬挂。
  * 注意不能用 child.killed 判死——它只表示信号已发出，不代表进程已退出。
  */
-export function awaitEngineTreeExit(child: ChildProcess, timeoutMs = KILL_GRACE_MS): Promise<void> {
+export function awaitEngineTreeExit(child: ChildProcess, timeoutMs = KILL_TREE_GRACE_MS): Promise<void> {
   if (child.exitCode !== null) return Promise.resolve();
   return new Promise((resolve) => {
     const done = (): void => {

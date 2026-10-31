@@ -14,10 +14,18 @@
  * This module scans every known global root and returns the install with the
  * highest semver, so upgrading any one npm prefix is enough — no duplicate
  * package upgrades or explicit CLI path settings are required.
+ *
+ * 平台与 env 可注入：roots 的**文本解析**按传入平台选择 win32/posix 语义
+ * （路径形态判断仍走 `pathFlavor`，跨平台样本不依赖宿主），实际要执行的 shim
+ * 后缀则由 `platform/npmExecutable` 按宿主平台选择。生产调用不传参，行为与
+ * 旧实现逐字节一致。
  */
 
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { basename, delimiter, dirname, join, normalize } from 'node:path';
+import { join, posix, win32 } from 'node:path';
+
+import { pathEntriesFor } from '../platform/processEnv';
+import { pathKeyOf, pathNameKey } from '../util/pathFlavor';
 
 export interface NpmPackageHit {
   /** Absolute path to the installed package root (…/node_modules/<package>). */
@@ -25,61 +33,64 @@ export interface NpmPackageHit {
   version: string;
 }
 
-function pathEntries(): string[] {
-  const raw = process.env.Path ?? process.env.PATH ?? '';
-  return raw.split(delimiter).map((p) => p.trim().replace(/^"|"$/g, '')).filter(Boolean);
+export interface NpmGlobalRootsOptions {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
 }
 
 /** Known global node_modules roots. PATH-derived roots come first so the
  *  PATH resolution order acts as the tie-breaker for equal versions. */
-export function npmNodeModulesRoots(): string[] {
+export function npmNodeModulesRoots(options: NpmGlobalRootsOptions = {}): string[] {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const ops = platform === 'win32' ? win32 : posix;
   const out: string[] = [];
   const seen = new Set<string>();
   const push = (p: string | undefined): void => {
     if (!p) return;
-    const n = normalize(p);
-    const key = process.platform === 'win32' ? n.toLowerCase() : n;
+    const n = ops.normalize(p);
+    const key = pathKeyOf(n);
     if (seen.has(key)) return;
     seen.add(key);
     out.push(n);
   };
+  const entries = pathEntriesFor(env, platform);
 
   // 1) Roots derived from PATH entries. These reflect what the shell would
   //    actually execute first; equal versions therefore follow PATH order.
-  for (const entry of pathEntries()) {
-    const lower = process.platform === 'win32' ? entry.toLowerCase() : entry;
-    if (basename(lower) === 'npm' || basename(lower) === 'nodejs') {
-      push(join(entry, 'node_modules'));
+  for (const entry of entries) {
+    const name = pathNameKey(entry);
+    if (name === 'npm' || name === 'nodejs') {
+      push(ops.join(entry, 'node_modules'));
     }
   }
 
   // 2) Environment-derived roots that may not be on PATH (nvm, custom prefixes).
-  const env = process.env as Record<string, string | undefined>;
-  push(env.APPDATA ? join(env.APPDATA, 'npm', 'node_modules') : undefined);
-  push(env.LOCALAPPDATA ? join(env.LOCALAPPDATA, 'nodejs', 'node_modules') : undefined);
+  push(env.APPDATA ? ops.join(env.APPDATA, 'npm', 'node_modules') : undefined);
+  push(env.LOCALAPPDATA ? ops.join(env.LOCALAPPDATA, 'nodejs', 'node_modules') : undefined);
   // pnpm global 根形如 %LOCALAPPDATA%\pnpm\global\<store-version>\node_modules。
-  const pnpmGlobal = env.LOCALAPPDATA ? join(env.LOCALAPPDATA, 'pnpm', 'global') : undefined;
+  const pnpmGlobal = env.LOCALAPPDATA ? ops.join(env.LOCALAPPDATA, 'pnpm', 'global') : undefined;
   if (pnpmGlobal) {
     try {
-      for (const name of readdirSync(pnpmGlobal)) push(join(pnpmGlobal, name, 'node_modules'));
+      for (const name of readdirSync(pnpmGlobal)) push(ops.join(pnpmGlobal, name, 'node_modules'));
     } catch {
       /* pnpm 未安装/目录不可读 */
     }
   }
-  push(env.ProgramFiles ? join(env.ProgramFiles, 'nodejs', 'node_modules') : undefined);
-  push(env['ProgramFiles(x86)'] ? join(env['ProgramFiles(x86)']!, 'nodejs', 'node_modules') : undefined);
-  push(env.NVM_SYMLINK ? join(env.NVM_SYMLINK, 'node_modules') : undefined);
-  push(env.NVM_HOME ? join(env.NVM_HOME, 'node_modules') : undefined);
+  push(env.ProgramFiles ? ops.join(env.ProgramFiles, 'nodejs', 'node_modules') : undefined);
+  push(env['ProgramFiles(x86)'] ? ops.join(env['ProgramFiles(x86)'], 'nodejs', 'node_modules') : undefined);
+  push(env.NVM_SYMLINK ? ops.join(env.NVM_SYMLINK, 'node_modules') : undefined);
+  push(env.NVM_HOME ? ops.join(env.NVM_HOME, 'node_modules') : undefined);
 
   // 3) Common POSIX roots.
-  if (process.platform !== 'win32') {
+  if (platform !== 'win32') {
     push('/usr/local/lib/node_modules');
     push('/usr/lib/node_modules');
-    push(env.HOME ? join(env.HOME, '.npm-global', 'lib', 'node_modules') : undefined);
+    push(env.HOME ? ops.join(env.HOME, '.npm-global', 'lib', 'node_modules') : undefined);
     // PATH entries like <prefix>/bin → common npm layout <prefix>/lib/node_modules.
-    for (const entry of pathEntries()) {
-      if (basename(entry) === 'bin') {
-        push(join(dirname(entry), 'lib', 'node_modules'));
+    for (const entry of entries) {
+      if (pathNameKey(entry) === 'bin') {
+        push(ops.join(ops.dirname(entry), 'lib', 'node_modules'));
       }
     }
   }

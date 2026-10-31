@@ -59,12 +59,18 @@ const SCAN_ROOTS = ['src', 'mobile/src'];
 /** 跨端唯一真源目录（相对仓库根，posix 分隔）。 */
 const SHARED_DIR = 'src/shared';
 /**
- * R1 允许承载「名单内符号」的唯一实现目录：
+ * R1 允许承载「名单内符号」的唯一实现目录（**只认这三个**）：
  *  - `src/shared`    —— 跨端共用的纯逻辑；
  *  - `src/main/util` / `src/main/infra` —— 主进程侧基础设施（如 sleep / handleIpc /
  *    readJsonFile / GrantMemory）：它们带 node/electron 依赖，进不了 shared，
  *    但同样必须全仓唯一（否则又是「抄一份、改一处漏一处」）。
  * 名单内符号出现在这三处之外即违规。
+ *
+ * `src/main/platform` **不在这里**（2026-10-30 复核修正）：把整个目录列为真源，等于
+ * 让**所有** denylist 符号在该目录内无条件豁免 —— platform 里随便再写一份 sleep /
+ * isPathWithin 都不会红，R1 在该目录变成摆设。平台能力的四个叶子符号（进程树 /
+ * shell profile / npm 可执行 / PATH 条目）改走 DIVERGENCE_ALLOWLIST 的
+ * **symbol + 唯一 file** 精确豁免；同目录的其它文件再定义同名符号照样红。
  */
 const SINGLE_SOURCE_ROOTS = ['src/shared', 'src/main/util', 'src/main/infra'];
 
@@ -105,6 +111,24 @@ const REPEAT_DENYLIST = [
   'formatMtime',
   // 路径
   'baseName',
+  // 路径身份（真源 src/main/util/pathFlavor + pathIdentity；契约 202）。
+  // 词法键/同路径/末段键/物理身份键只允许定义一次；消费者一律 import（旧具名
+  // API 如需兼容只留一行 re-export）。
+  'pathKeyOf',
+  'isSamePath',
+  'isPathWithin',
+  'pathNameKey',
+  'pathIdentityKey',
+  'canonicalPathKey',
+  'canonicalPathOf',
+  'isPathWithinIdentity',
+  // 已完全收口的旧具名实现（同批迁移后全仓零副本；再出现即第二套身份键）
+  'samePathLoose',
+  'remoteFsKey',
+  'dirKey',
+  'changePathKey',
+  'normReal',
+  'normalizeHome',
   // 命名工作区显示名 / 空名兜底（真源 @shared/workspaceName；两端弹窗与主进程落库
   // 三处曾各写一份：手机端被钉成首目录名、桌面端与主进程答案不一致）
   'workspaceDisplayName',
@@ -235,6 +259,15 @@ const REPEAT_DENYLIST = [
   'sleep',
   'withDeadline',
   'findFreePort',
+  // 平台叶子（真源 src/main/platform）：进程树 / shell profile / npm 可执行与
+  // PATH 条目只允许一份实现；消费者（killTree / engineCliUpdate / npmGlobal /
+  // systemNode）只许 import。`src/main/platform` **不是** SINGLE_SOURCE_ROOTS，
+  // 这四个符号的真源文件在 DIVERGENCE_ALLOWLIST 里按 symbol + 唯一 file 精确豁免；
+  // 同目录的其它文件（或别的符号）再写一份照样违规。
+  'killProcessTree',
+  'resolveShellProfile',
+  'resolveNpmCliJs',
+  'pathEntriesFor',
   'readJsonFile',
   'handleIpc',
   'summarizeIpcArgs',
@@ -271,8 +304,8 @@ const REPEAT_DENYLIST = [
 ];
 
 /**
- * R1 allowlist：契约性分叉（两端刻意不同款，**不**收敛）。
- * 每条都要有理由，且端内源码需带「刻意分叉」注释标记。
+ * R1 allowlist：契约性分叉（两端刻意不同款，**不**收敛）与「真源不在三根内」的
+ * 主进程平台能力叶子。每条都按 symbol + 唯一 file 精确豁免（**不是目录放宽**）。
  */
 const DIVERGENCE_ALLOWLIST = [
   {
@@ -284,6 +317,28 @@ const DIVERGENCE_ALLOWLIST = [
     symbol: 'fmtEta',
     file: 'mobile/src/components/cron/cronFmt.ts',
     reason: '手机端要用「3分钟」人话款（窄屏可读性）',
+  },
+  // 主进程平台能力叶子：真源就在 src/main/platform（带 node/electron 依赖，进不了
+  // util/infra）。按「符号 + 唯一文件」登记，platform 目录本身不再整体豁免。
+  {
+    symbol: 'killProcessTree',
+    file: 'src/main/platform/processTree.ts',
+    reason: '主进程平台能力叶子（进程树只此一份实现）',
+  },
+  {
+    symbol: 'resolveShellProfile',
+    file: 'src/main/platform/shellProfile.ts',
+    reason: '主进程平台能力叶子（shell profile 只此一份实现）',
+  },
+  {
+    symbol: 'resolveNpmCliJs',
+    file: 'src/main/platform/npmExecutable.ts',
+    reason: '主进程平台能力叶子（npm 可执行解析只此一份实现）',
+  },
+  {
+    symbol: 'pathEntriesFor',
+    file: 'src/main/platform/processEnv.ts',
+    reason: '主进程平台能力叶子（PATH 条目解析只此一份实现）',
   },
 ];
 
@@ -915,7 +970,6 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
             // 仅作 suffix 兜底，唯一性由 randomUUID 保证）。
             // 判据：模板/拼接的**前缀段**是字符串字面量且随后紧跟局部号/墙钟，
             // 或整个表达式就是 `'前缀' + String(x)` / `'前缀' + Date.now()`。
-            const text = init.getText(sf);
             /** `turnId` / `this.turnId` 的裸引用（不含被 ?? / String() 包住的兜底实参）。 */
             const isBareTurnIdRef = (n) =>
               ts.isIdentifier(n) && n.text === 'turnId' ||
@@ -4573,6 +4627,19 @@ function selftest() {
     { path: 'mobile/src/components/FakeToolPresentation.tsx', text: "export function toolPresentationOf(m: { toolKind?: string }): string { return m.toolKind === 'execute' ? 'shell' : 'line'; }\n" },
     { path: 'src/renderer/src/components/FakeActivity.ts', text: 'export const summarizeActivity = (xs: readonly unknown[]): number => xs.length;\n' },
     { path: 'src/renderer/src/components/FakeSnapshot.ts', text: 'export function collapseSnapshotRuns<T>(xs: readonly T[]): T[] { return [...xs]; }\n' },
+    // 路径包含判据（真源 src/main/util/pathFlavor）：消费者目录里再写一份必须报红。
+    // 这条同时证明 R1 对**新增名字**真的生效，而不是只在名单里占位。
+    { path: 'src/main/workspace/FakePath.ts', text: 'export function isPathWithin(child: string, root: string): boolean { return child.startsWith(root); }\n' },
+    // 平台能力叶子：真源在 src/main/platform，但豁免只按 symbol + 唯一 file。
+    // 下面四条在 engine 目录再写同名实现必须红（证明名字不是装饰、更不是整目录放行）。
+    { path: 'src/main/engine/FakeKill.ts', text: 'export function killProcessTree(pid: number): void { void pid; }\n' },
+    { path: 'src/main/engine/FakeShell.ts', text: 'export function resolveShellProfile(): { executable: string } { return { executable: "sh" }; }\n' },
+    { path: 'src/main/engine/FakeNpm.ts', text: 'export function resolveNpmCliJs(): string | undefined { return undefined; }\n' },
+    { path: 'src/main/engine/FakeEnv.ts', text: 'export function pathEntriesFor(env: Record<string, string | undefined>, platform: string): string[] { return [String(env.PATH) + platform]; }\n' },
+    // 同一 platform 目录里的**第二个**文件再写 killProcessTree 也必须红（symbol+file 精确豁免）。
+    { path: 'src/main/platform/other.ts', text: 'export function killProcessTree(pid: number): void { void pid; }\n' },
+    // 其它 denylist 符号在 platform 目录也不能绕过（目录不再整体豁免）。
+    { path: 'src/main/platform/fakeSleep.ts', text: 'function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }\n' },
   ];
   const good = [
     { path: 'src/shared/format.ts', text: "import type { X } from './types';\nexport function timeAgo(): string { return ''; }\n" },
@@ -4583,6 +4650,13 @@ function selftest() {
     // 唯一真源目录（主进程侧 util / infra）—— 名单符号在这里定义合法
     { path: 'src/main/util/fake.ts', text: 'export function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }\n' },
     { path: 'src/main/infra/fake.ts', text: 'export class GrantMemory { clear(): void {} }\n' },
+    // 路径包含判据的唯一真源在 src/main/util/pathFlavor —— 这里定义合法。
+    { path: 'src/main/util/pathFlavor.ts', text: 'export function isPathWithin(child: string, root: string): boolean { return child.startsWith(root); }\n' },
+    // 平台能力叶子：唯一真源文件在 src/main/platform，经 symbol+file 精确豁免后合法。
+    { path: 'src/main/platform/processTree.ts', text: 'export function killProcessTree(pid: number): void { void pid; }\n' },
+    { path: 'src/main/platform/shellProfile.ts', text: 'export function resolveShellProfile(): { executable: string } { return { executable: "sh" }; }\n' },
+    { path: 'src/main/platform/npmExecutable.ts', text: 'export function resolveNpmCliJs(): string | undefined { return undefined; }\n' },
+    { path: 'src/main/platform/processEnv.ts', text: 'export function pathEntriesFor(env: Record<string, string | undefined>, platform: string): string[] { return [String(env.PATH) + platform]; }\n' },
     // 测试文件不参与 R1（用例里的本地桩无害）
     { path: 'src/main/vision/limiter.test.ts', text: 'function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }\n' },
   ];

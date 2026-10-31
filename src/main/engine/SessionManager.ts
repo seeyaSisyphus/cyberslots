@@ -131,7 +131,7 @@ import {
   workspacePathKey,
 } from '../workspace/workspacePaths';
 import { resolveWorkspaceName } from '@shared/workspaceName';
-import { isPathInsideAnyRoot } from '@shared/localLinks';
+import { isAbsolutePath, isPathWithin } from '../util/pathFlavor';
 import { assertAutomatedPromptAllowed, automatedPromptBlockingStatus, type PromptOrigin } from './automatedPromptGuard';
 import { collectImagePaths, degradeOnDeadline, throwIfAborted, transcribeForModel, transcribeHistoryImages, type DescribeImageOptions, type HistoryImageOutcome, type VisionTranscribeResult } from './visionBridge';
 import { inlineImageMime } from './attachments';
@@ -5241,13 +5241,12 @@ export class SessionManager {
   /** 压缩在途的会话集（主进程权威，跨渲染层重挂载存活）。 */
   private readonly compactingSessions = new Set<string>();
 
-  /** 变更面板的路径闸口：diff/回退只接受会话工作区根内的绝对路径。
-   *  changeTracker 的读盘（existsSync/safeRead）本身不做边界校验，越界路径
-   *  会直接读到工作区外（契约 362 的只读边界）。 */
+  /** 变更面板的路径闸口：只接受会话工作区根内的绝对路径（changeTracker 读盘
+   *  不做边界校验；相对路径按宿主 cwd 展开会误放行，先拒绝 —— 契约 362）。 */
   private changePathInsideSession(meta: SessionMeta, path: string): boolean {
-    if (!path) return false;
+    if (!path || !isAbsolutePath(path)) return false;
     const roots = this.effectiveWorkspaceRoots(meta);
-    return roots.length > 0 && isPathInsideAnyRoot(path, roots);
+    return roots.some((root) => isPathWithin(path, root));
   }
 
   /** 本会话 AI 编辑过的文件清单（含 +/- 与变更类型）。
