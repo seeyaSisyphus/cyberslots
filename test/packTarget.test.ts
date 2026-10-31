@@ -11,6 +11,7 @@ import {
   appOutDirNameFor,
   packTargetFor,
   resolvePackTarget,
+  resolveProfile,
 } from '../scripts/pack-target.mjs';
 
 /**
@@ -87,6 +88,23 @@ describe('pack-target：打包目标单一真源', () => {
   });
 });
 
+describe('pack-target：profile 解析（`--profile=x` 与 `--profile x` 同源）', () => {
+  it('默认 full；两种写法都能进入 desktop-only', () => {
+    expect(resolveProfile([])).toBe('full');
+    expect(resolveProfile(['--dir'])).toBe('full');
+    expect(resolveProfile(['--profile', 'desktop-only'])).toBe('desktop-only');
+    expect(resolveProfile(['--profile=desktop-only'])).toBe('desktop-only');
+    expect(resolveProfile(['--profile='])).toBe('full');
+  });
+
+  it('★ dist.mjs 必须消费共享解析器（不得再写第二份 argv 解析）', () => {
+    const src = readFileSync(join(ROOT, 'scripts', 'dist.mjs'), 'utf8');
+    expect(src).toMatch(/import \{[^}]*resolveProfile[^}]*\} from '\.\/pack-target\.mjs'/u);
+    expect(src).toMatch(/const PROFILE = resolveProfile\(process\.argv\.slice\(2\)\)/u);
+    expect(src, '不得残留第二份 PROFILE 声明').not.toMatch(/const PROFILE = process\.argv\.includes\('--profile'\)/u);
+  });
+});
+
 describe('pack-target：入口接线（不得回到裸 electron-builder）', () => {
   it('★ pack:dir:linux 必须经由 scripts/dist.mjs --linux --dir', () => {
     const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
@@ -99,6 +117,14 @@ describe('pack-target：入口接线（不得回到裸 electron-builder）', () 
     expect(script, '不得直接调 electron-builder CLI（那会绕过全部闸口，2026-10-16 的缺陷形态）').not.toMatch(
       /electron-builder/u,
     );
+  });
+
+  it('★ pack:dir:desktop 必须经由 scripts/dist.mjs 且带 --profile=desktop-only', () => {
+    const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { scripts: Record<string, string> };
+    const script = String(pkg.scripts['pack:dir:desktop'] ?? '');
+    expect(script, 'pack:dir:desktop 必须经由 scripts/dist.mjs').toMatch(/scripts\/dist\.mjs/u);
+    expect(script).toMatch(/--dir/u);
+    expect(script).toMatch(/--profile=desktop-only/u);
   });
 
   it('★ dist.mjs 的占用闸口两处都带目标平台，builder 也按平台取配置', () => {

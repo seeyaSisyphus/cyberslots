@@ -74,6 +74,21 @@
 
 > ⚠ 该修复只保证「下次不会再这样坏」，**不能修复已经损坏的产物** —— 残骸需重新打包。
 
+## 桌面-only 构建剖面（2026-10-31）
+
+**背景与根因（工程能力遗漏）**：fork 本项目的人希望低成本剔除移动端，但构建链此前只有单一全量档 —— `npm run typecheck` 固定串联 `typecheck:mobile`（读 `mobile/tsconfig.json`）；`scripts/dist.mjs` 无条件执行 `ensureMobileDist()`（构建移动端 PWA 到 `mobile/dist`）与 `ensureRelayDeps()`（安装 `resources/relay-server` 依赖）；`electron-builder.yml` 固定把 `mobile/dist` 与 `resources/relay-server` 打进 `extraResources`。只想打桌面版时没有任何可跳过的入口。
+
+**实现**：
+
+- **profile 解析单一真源（`scripts/pack-target.mjs`）** —— 新增 `resolveProfile(argv)`，同时接受 `--profile=desktop-only`（npm script 等号形式）与 `--profile desktop-only`（命令行空格形式），缺省/空值回落 `full`；只认空格形式会让等号写法静默退回 full，故两种形态都必须支持。
+- **dist 按档位跳过移动端步骤（`scripts/dist.mjs`）** —— `PROFILE === 'desktop-only'` 时跳过 `ensureMobileDist()` 与 `ensureRelayDeps()`，并打印 `[dist] Desktop-only profile: skipping ...` 显式日志；`TARGET_ARGS` 剔除 `--profile` 及其取值，避免 profile 参数被误判成发布态入口而触发全量测试。full 档（缺省）行为逐字不变。
+- **新入口（`package.json`）** —— `npm run typecheck:desktop`（只跑 `tsconfig.node.json` + `tsconfig.web.json`，不含 mobile）；`npm run pack:dir:desktop`（`node scripts/dist.mjs --dir --profile=desktop-only`）。
+- **接线守卫（`test/packTarget.test.ts`）** —— 锁住 profile 解析五种 argv（缺省 / `--dir` / 空格形式 / 等号形式 / 空值）、`dist.mjs` 必须消费共享 `resolveProfile`（禁止第二份 argv 解析）、`pack:dir:desktop` 必须经由 `scripts/dist.mjs` 且带 `--profile=desktop-only`。
+
+**边界（勿误读）**：本档位只跳过「移动端构建 + 中继依赖安装」，**不改变打包资源清单**。`electron-builder.yml` 仍固定引用 `mobile/dist` 与 `resources/relay-server`，因此干净树（缺少 `mobile/dist`）执行 `pack:dir:desktop` 仍会因 `extraResources` 资源缺失而失败；「删除 `mobile/` 源码后无需改核心代码即可构建」的物理剪枝证明、主进程 remote 代码剔除均尚未建立。
+
+**验证**：`npx vitest run test/packTarget.test.ts` 11/11 全绿（含新增 2 组）；`npm run typecheck:desktop` 双配置零报错；`resolveProfile` 手工定向 5/5。按契约 417 未跑全量。**待用户实测**：在已有 `mobile/dist` 的开发机上执行 `npm run pack:dir:desktop`，应看到两行 `Desktop-only profile: skipping ...` 日志并完成打包。
+
 ## Vite 构建工具链演进路线与升级补丁
 
 有关 Vite 5 EOL 评估、Vite 7 升级全链路验证、Vitest 4 仿真时钟守卫与 A/B 性能基准，详见专篇 [4.318 Vite 工具链演进评估与升级路线](04-318-vite-toolchain-evolution-evaluation-and-upgrade-path.md)。

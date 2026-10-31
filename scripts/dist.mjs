@@ -54,7 +54,7 @@ import { fileURLToPath } from 'node:url';
 import { applyCiPolicyForProcess } from './ci-guard.mjs';
 import { appOutDirFrom, assertOutputDirFree } from './lock-guard.mjs';
 import { collectMobileStaleness } from './mobile-guard.mjs';
-import { DEFAULT_PACK_TARGET, resolvePackTarget } from './pack-target.mjs';
+import { DEFAULT_PACK_TARGET, resolvePackTarget, resolveProfile } from './pack-target.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ELECTRON_VITE_BIN = 'node_modules/electron-vite/bin/electron-vite.js';
@@ -154,10 +154,20 @@ const SKIP_CHECKS = process.argv.includes('--skip-checks') || process.env.DIST_S
 /** 占用闸口跳过开关：只跳「目标目录占用探测」，不跳类型/测试档（自担产物被掏空的风险）。 */
 const SKIP_LOCK_GATE = process.argv.includes('--skip-lock-gate') || process.env.DIST_SKIP_LOCK_GATE === '1';
 
+/** Profile: desktop-only or full（解析真源在 `pack-target.mjs`，支持 `--profile=x` 与 `--profile x`）。 */
+const PROFILE = resolveProfile(process.argv.slice(2));
+
 /** 全量测试档：默认只随发布态入口跑；pack:dir 想跑需显式 --full-test。 */
 const FULL_TEST = process.argv.includes('--full-test');
 /** 目标参数（剔掉纯控制开关）：用来判定这是不是发布态入口。 */
-const TARGET_ARGS = process.argv.slice(2).filter((a) => a !== '--skip-checks' && a !== '--full-test');
+const TARGET_ARGS = process.argv.slice(2).filter(
+  (a) =>
+    a !== '--skip-checks' &&
+    a !== '--full-test' &&
+    a !== '--profile' &&
+    !a.startsWith('--profile=') &&
+    !['desktop-only', 'full'].includes(a),
+);
 
 /**
  * 目标平台（默认 Windows；`--linux` 切 Linux）。配置 / appOutDir / 探测面 / 完整性判据全部
@@ -238,7 +248,7 @@ function builderArgs() {
     targets.push('zip');
   }
   // 指定了单/双目标就按指定目标打；不带目标参数时走该平台配置里的 target
-  // （Windows：nsis + zip；Linux：AppImage + tar.gz）。
+  // （Windows：nsis + zip；Linux：AppImage + deb + tar.gz）。
   //
   // ⚠ 目标必须**紧跟平台旗标**（`--win zip`），不能写成 `--win --publish never zip`：
   // electron-builder 的 `-w/--win` 是「接受目标列表」的选项，写在它后面的裸位置参数
@@ -425,6 +435,7 @@ try {
       console.log('\n[dist] 已跳过全量测试（pack:dir 是开发自测产物）；要跑请加 --full-test');
     }
   }
+
   await run('electron-vite build', ELECTRON_VITE_BIN, ['build']);
   // Electron 42+ 取消了 electron 包的 postinstall（改为首次运行 bin 时惰性下载），
   // 故 `npm install` 后 dist/ 与 path.txt 都不存在：既让 electron-vite 报
@@ -433,11 +444,19 @@ try {
   await run('Electron 运行时补齐', 'scripts/ensure-electron.mjs', []);
   // 移动端静态页面（产物 relay-server/mobile）必须与源码同步：mobile/dist 未跟踪、
   // 本脚本原先也不构建它，改了 mobile/src 不重跑就会静默打出旧手机端。
-  await ensureMobileDist();
+  if (PROFILE !== 'desktop-only') {
+    await ensureMobileDist();
+  } else {
+    console.log('\n[dist] Desktop-only profile: skipping mobile build');
+  }
   // computer-sidecar 预编译（带元数据、全用户同哈希防杀软误报）。**编译失败即阻断**：
   // 只有「系统找不到 csc.exe」（非 Windows 构建机）才是 exit 0 放行、留给用户机运行时编译。
   await run('computer-sidecar prebuild', 'scripts/build-sidecar.mjs', []);
-  await ensureRelayDeps();
+  if (PROFILE !== 'desktop-only') {
+    await ensureRelayDeps();
+  } else {
+    console.log('[dist] Desktop-only profile: skipping relay deps');
+  }
   // 破坏性步骤（electron-builder 会先 emptyDir 掏空 appOutDir）之前的**最后一道**前置闸口：
   // 上面几步耗时几分钟，用户完全可能在这期间把应用启动起来 —— 故再探一次（探测毫秒级，重复
   // 调用无副作用），绝不带着占用开一次会掏空产物的打包。

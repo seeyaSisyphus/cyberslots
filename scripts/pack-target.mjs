@@ -78,3 +78,16 @@ export function appOutDirNameFor(platform) {
 export function resolvePackTarget(argv = []) {
   return argv.includes('--linux') ? PACK_TARGETS.linux : DEFAULT_PACK_TARGET;
 }
+
+/**
+ * argv → 打包 profile（`full` / `desktop-only`）。
+ * 同时接受 `--profile desktop-only` 与 `--profile=desktop-only`：npm script 用等号形式，
+ * 只认空格形式会让 desktop-only 静默退回 full（移动端构建 / 中继依赖不会被跳过）。
+ */
+export function resolveProfile(argv = []) {
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === '--profile') return argv[i + 1] ?? 'full';
+    if (argv[i].startsWith('--profile=')) return argv[i].slice('--profile='.length) || 'full';
+  }
+  return 'full';
+}
