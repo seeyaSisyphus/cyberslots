@@ -17,38 +17,90 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { basename, extname, join } from 'node:path';
 
 import WebSocket from 'ws';
 
 import type {
+  CompatAuditKind,
   GoalControlAction,
-  GoalInfo,
   PermissionMode,
   ToolCallStatus,
   PermissionOptionView,
-  PlanEntry,
   ToolCallContent,
   KimiCatalogModel,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
-import { cleanGoalObjective } from '@shared/goal';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { buildToolCard, buildToolContent, syntheticCardId } from '../toolCard';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { BackgroundLedger } from '../backgroundLedger';
 import { TurnUsageAccumulator } from '../turnUsage';
 import { L } from '../../i18n';
-import { inlineImageMime } from '../attachments';
 import { formatCompactionTitle } from '../compactionFormat';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import type { KapServerHost, KapServerInfo } from './KapServerHost';
 import { displayBody, planReviewChoices, recommendedPlanLabel, recommendedPlanOptionId } from './kapApprovalDisplay';
+import { KapAttachmentAssembler, type FileMeta } from './kapAttachments';
+import {
+  asRecord,
+  classifyError,
+  decideModeSync,
+  describeSessionLockError,
+  errorMessage,
+  KapGoalPoller,
+  KapRefreshDebouncer,
+  isKapApiError,
+  KapApiError,
+  kapErrorFromEnvelope,
+  mapKapNotice,
+  mapGoalInfo,
+  KapSubscriptionCoordinator,
+  KapTranscriptCatchup,
+  stringifyOutputFull,
+  mapKapPerm,
+  mapModeToKap,
+  mergeGlobalPayload,
+  mapStopReason,
+  type KapAuditSummary,
+  type KapLeafLogger,
+} from './kapCommon';
+import { KapInteractionIngress } from './kapInteractionIngress';
+import {
+  buildQuestionAnswer,
+  buildQuestionBody,
+  type KapInteractionFrame,
+} from './kapInteractionWire';
+import { decideSubagentPlacement, mapTaskTerminal } from './kapSubagentPolicy';
+import { displaySummary, displayViewCore, mapTodoEntries, stringifyOutput, type KapToolView } from './kapToolView';
+import {
+  buildKapInternalEvent,
+  engineTurnOrdinal,
+  KapTranscriptIngress,
+  type TranscriptOpsFrame,
+  type TranscriptResetFrame,
+} from './kapTranscriptIngress';
+import { KapTranscriptStore } from './kapTranscriptStore';
+import type { KapHello, KapServerMeta, KapWireProfile } from './kapWireProtocol';
+import {
+  applyInboundEvidence,
+  decideLegacyAck,
+  isInteractionFrame,
+  isTranscriptFrame,
+  nextWireGen,
+  parseServerHello,
+  selectKapWire,
+} from './kapWireProtocol';
+import { KapInteractionLifecycle, KapInteractionResponder } from './kapInteractionResponder';
+import {
+  KapSubagentHistory,
+  pushSubagentNotice,
+  pushSubagentProgress,
+  pushSubagentText,
+  pushSubagentUsage,
+} from './kapSubagentHistory';
+import { decideTranscriptTurnBinding } from './kapTurnBinding';
 import { TOWER_WORKER_PROFILE, TowerBackground } from './towerBackground';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 
@@ -56,15 +108,8 @@ type Json = Record<string, unknown>;
 
 const WS_RECONNECT_MIN_MS = 1_000;
 const WS_RECONNECT_MAX_MS = 10_000;
+const KAP_HELLO_TIMEOUT_MS = 1_500;
 
-/** kap-server（kimi web）的 JSON body 上限 = fastify 默认 bodyLimit 1MiB
- *（服务端未自定义，超限被 50001 Request body is too large 整回合拒收）。
- *  内联 base64 图片 + 正文共享该配额 —— 预留 ~12% 给信封/thinking/块语法。 */
-const KAP_INLINE_BUDGET = 900 * 1024;
-/** 单个内容块 JSON 语法开销（键名/引号/逗号）的保守估计。 */
-const BLOCK_OVERHEAD = 160;
-/** 超长正文落盘目录的保留期（文件名内嵌时间戳,清扫不依赖 stat）。 */
-const PAYLOAD_RETENTION_MS = 7 * 24 * 3600 * 1000;
 /** active goal 快照轮询间隔 —— kimi 的 goal.updated 只在生命周期点/回合边界
  *  推送（agent-core-v2 accountTokenUsage 只记账不 emit），首回合内 tokens/
  *  wallClock 不外发，GoalBar 会一直停在创建时的 0；active 期间周期拉取补齐。 */
@@ -80,103 +125,16 @@ const KAP_GLOBAL_SESSION_ID = '__global__';
 /** 全局目录/配置/插件刷新合并窗口（多适配器会同时收到同一帧）。 */
 const GLOBAL_REFRESH_DEBOUNCE_MS = 1_000;
 
-/** KAP 会话锁错误码（kap-server transport/errors.ts）。 */
-export const KAP_SESSION_OCCUPIED = 40931;
-export const KAP_SESSION_STALE = 40932;
-
-/** 40931 的 `details.holder`（sessionLock.ts）。token 只用于内部识别，
- *  **绝不进 UI 文案**。 */
-export interface KapLockHolder {
-  version?: number;
-  token?: string;
-  pid?: number;
-  hostname?: string;
-  startedAt?: number;
-  clientIdentity?: string;
-  clientDisplayName?: string;
-}
-
-/** KAP REST 信封错误。消息保持既有的 `KAP <method> <path> → … (code …)` 形状，
- *  调用方按 `occupied`/`stale` 分支；`details` 只对 40931/40932 透出
- *  （kap-server 的 PUBLIC_DETAIL_CODES），其它错误码不暴露内部细节。 */
-export class KapApiError extends Error {
-  override readonly name = 'KapApiError';
-
-  constructor(
-    readonly code: number,
-    readonly msg: string,
-    readonly method: string,
-    readonly path: string,
-    readonly httpStatus: number,
-    readonly requestId?: string,
-    readonly details?: unknown,
-  ) {
-    super(`KAP ${method} ${path} → ${msg} (code ${code})`);
-  }
-
-  get occupied(): boolean {
-    return this.code === KAP_SESSION_OCCUPIED;
-  }
-
-  get stale(): boolean {
-    return this.code === KAP_SESSION_STALE;
-  }
-
-  get sessionId(): string | undefined {
-    const rec = asRecord(this.details);
-    return typeof rec?.sessionId === 'string' ? rec.sessionId : undefined;
-  }
-
-  get holder(): KapLockHolder | undefined {
-    const h = asRecord(asRecord(this.details)?.holder);
-    if (!h) return undefined;
-    const num = (v: unknown): number | undefined =>
-      typeof v === 'number' && Number.isFinite(v) ? v : undefined;
-    return {
-      ...(num(h.version) !== undefined ? { version: num(h.version) } : {}),
-      ...(typeof h.token === 'string' ? { token: h.token } : {}),
-      ...(num(h.pid) !== undefined ? { pid: num(h.pid) } : {}),
-      ...(typeof h.hostname === 'string' ? { hostname: h.hostname } : {}),
-      ...(num(h.startedAt) !== undefined ? { startedAt: num(h.startedAt) } : {}),
-      ...(typeof h.clientIdentity === 'string' ? { clientIdentity: h.clientIdentity } : {}),
-      ...(typeof h.clientDisplayName === 'string' ? { clientDisplayName: h.clientDisplayName } : {}),
-    };
-  }
-
-  /** 人类可读的持有者标签（上游展示名 / pid / hostname / startedAt）；
-   *  永远不包含 token。 */
-  holderLabel(): string | undefined {
-    const h = this.holder;
-    if (!h) return undefined;
-    const parts: string[] = [];
-    if (h.clientDisplayName) parts.push(h.clientDisplayName);
-    if (h.pid !== undefined) parts.push(`pid ${h.pid}`);
-    if (h.hostname) parts.push(`@ ${h.hostname}`);
-    if (!h.clientDisplayName && h.clientIdentity) parts.push(`(${h.clientIdentity})`);
-    if (h.startedAt !== undefined) {
-      const at = new Date(h.startedAt);
-      if (!Number.isNaN(at.getTime())) parts.push(`since ${at.toISOString()}`);
-    }
-    return parts.length > 0 ? parts.join(' ') : undefined;
-  }
-}
-
-export function isKapApiError(e: unknown): e is KapApiError {
-  return e instanceof KapApiError;
-}
-
-/** 信封 → KapApiError；`details` 仅 40931/40932 透出（PUBLIC_DETAIL_CODES）。 */
-export function kapErrorFromEnvelope(
-  env: { code?: number; msg?: string; request_id?: string; details?: unknown },
-  method: string,
-  path: string,
-  httpStatus: number,
-): KapApiError {
-  const code = Number(env.code ?? httpStatus);
-  const details =
-    code === KAP_SESSION_OCCUPIED || code === KAP_SESSION_STALE ? env.details : undefined;
-  return new KapApiError(code, env.msg ?? 'error', method, path, httpStatus, env.request_id, details);
-}
+/** KAP 会话锁错误码 / 信封错误类已下沉 kapCommon —— 此处保留同名导出兼容旧 import。
+ *  协议约束见 kapCommon 注释（details 只对 40931/40932 透出）。 */
+export {
+  KapApiError,
+  kapErrorFromEnvelope,
+  isKapApiError,
+  KAP_SESSION_OCCUPIED,
+  KAP_SESSION_STALE,
+  type KapLockHolder,
+} from './kapCommon';
 
 /** KAP 主 agent 的固定 id（agent-core-v2 MAIN_AGENT_ID）。适配器的 mainAgentId
  *  是**动态习得**的（首个 turn.started 时记下），但 skill 回合恰恰可能整帧丢掉
@@ -281,6 +239,8 @@ interface SubagentView {
   cancelled?: boolean;
   /** 已并入回合统计的逐步 usage 条数 — >0 时终态 cumulative usage 不重复并入（防双计）。 */
   usageSteps?: number;
+  /** v2：终态 task.usage 已整份入账后，迟到的 step usage 只入 store 不再入账。 */
+  usageTakenByTask?: boolean;
   /** 子代理自己的过程流（展开后按主对话同款管线渲染）：条目、seq 身份、
    *  环形窗口、尾沿节流、进度行、结构事件先冲刷 —— 全部收敛在共享件
    *  `../subagentStream`（同一套组装在 claude / codex / opencode 各写了一遍）。 */
@@ -338,6 +298,28 @@ export class KimiKapAdapter implements EngineAdapter {
   readonly nativeDocumentExtensions: ReadonlySet<string> = new Set(['.pdf', '.doc', '.docx', '.xls', '.xlsx']);
   private server: KapServerInfo | undefined;
   private ws: WebSocket | undefined;
+  /** v2 wire 选路（2.4+ transcript/interaction；<2.4 全 legacy）。 */
+  private wire?: KapWireProfile;
+  /** 适配器本地逻辑代次：首次取 server.gen，后续 gen/serverId 变化才 ++（任务 key 前缀）。 */
+  private wireGen = -1;
+  private lastMeta?: KapServerMeta;
+  private serverHello?: KapHello;
+  /** 本连接收到 server_hello 的时刻（reset 冷启动 skeleton 的 since 兜底）。 */
+  private attachedAt = 0;
+  private readonly transcriptIngress: KapTranscriptIngress;
+  private readonly interactionIngress: KapInteractionIngress;
+  private readonly subscriptions: KapSubscriptionCoordinator;
+  private readonly transcriptCatchup: KapTranscriptCatchup;
+  private transcriptTick: NodeJS.Timeout | undefined;
+  private readonly attachments: KapAttachmentAssembler;
+  /** subscribe_v2 重发节流（requestPendingInteractions）。 */
+  private pendingResendAt = 0;
+  /** 終态任务幂等表（有界 1024）；只防重复 settle，不参与 alive/pending 计算。 */
+  private readonly terminalTaskTombstones = new Set<string>();
+  /** 2.4.x v2 ack 被拒后的一次性 legacy 兼容代次。 */
+  private legacyFallbackGen?: number;
+  /** wire turn → localTurn（主/子代理同一入口；active 回合不二次分配）。 */
+  private readonly turnBindings = new Map<string, number>();
   private sessionId = '';
   private turnId = 0;
   private disposed = false;
@@ -364,7 +346,16 @@ export class KimiKapAdapter implements EngineAdapter {
   /** 最近一次 goal.updated 的状态 — bgTurn 收尾判「引擎是否还会自起下一轮」用。 */
   private lastGoalStatus: string | undefined;
   /** active goal 快照轮询定时器（见 GOAL_POLL_INTERVAL_MS 注释）。 */
-  private goalPollTimer: NodeJS.Timeout | undefined;
+  private readonly goalPoller = new KapGoalPoller({
+    intervalMs: GOAL_POLL_INTERVAL_MS,
+    isDisposed: () => this.disposed,
+    onStart: () => log.debug('engine.kimi', 'goal snapshot polling on', { sessionId: this.sessionId, intervalMs: GOAL_POLL_INTERVAL_MS }),
+    fetch: async () => {
+      const snap = await this.api<Json | null>('GET', `/sessions/${this.sessionId}/goal`).catch(() => undefined);
+      // 拉取失败（server 重启中/会话已清）静默跳过，下个周期重试。
+      if (snap) this.emitGoal(snap);
+    },
+  });
   /** 引擎自发回合（goal continuation / 压缩 / cron）— 不经 prompt() 发起，
    *  也要补全 turn 生命周期，否则 UI 状态装死（同 CodexAdapter 的教训）。 */
   private bgTurn: { engineTurnId: number; localTurn: number } | undefined;
@@ -420,20 +411,34 @@ export class KimiKapAdapter implements EngineAdapter {
   private curTower = false;
   /** 活子代理（agentId → 卡视图）— swarm/task 并行进度可视化。 */
   private readonly subagents = new Map<string, SubagentView>();
+  /** 子代理历史补种（窄 host：view/api/notice/markReady/audit/sessionId）。 */
+  private readonly subagentHistory = new KapSubagentHistory({
+    getView: (agentId) => this.subagents.get(agentId),
+    api: (method, path) => this.api<Json>(method, path),
+    pushNotice: (view, text, level) => view.stream.pushNotice(text, level),
+    markHistoryReady: (agentId) => this.transcriptIngress.markSubagentHistory(agentId, 'ready'),
+    audit: (kind, summary) => this.audit(kind, summary),
+    sessionId: () => this.sessionId,
+  });
+  /** interaction 应答编排（post/notice/audit/resolve 回调注入；同名 private shim 在下方）。 */
+  private readonly interactionResponder = new KapInteractionResponder({
+    session: () => ({ sessionId: this.sessionId, interaction: this.wire?.interaction === 'interaction' }),
+    post: (path, body) => this.api('POST', path, body),
+    notice: (text) => this.emit({ type: 'system.notice', turnId: -1, text }),
+    audit: (kind, summary) => this.audit(kind, summary),
+    resolve: (id) => this.resolveInteraction(id),
+  });
 
   /** WS 游标（durable 事件推进；重连时带上续订）。 */
   private lastSeq = 0;
   private epoch: string | undefined;
   private wsBackoff = WS_RECONNECT_MIN_MS;
+  private helloTimeouts = 0;
   /** Cold-session subscribe recovery attempts (bounded, reset on accept). */
   private subscribeRetries = 0;
   /** 引擎在别的客户端归档/删除了本会话：终态守卫，防迟到的 idle 事件把
    *  UI 从「已关闭」拉回「空闲」。 */
   private terminatedByEngine = false;
-  /** 全局事件的按类型尾部去抖（多适配器会同时收到同一帧）。 */
-  private readonly globalRefreshTimers = new Map<string, NodeJS.Timeout>();
-  private readonly globalRefreshPayloads = new Map<string, Json>();
-
   private readonly pendingApprovals = new Set<string>();
   /** plan_review 的本地 optionId → 引擎原始 label（selected_label 回传用）。 */
   private readonly planOptionLabels = new Map<string, Map<string, string>>();
@@ -464,6 +469,33 @@ export class KimiKapAdapter implements EngineAdapter {
   private readonly bgTaskNames = new Map<string, string>();
   /** 在途工具调用 id → 开卡标题（tool.result 收获 task_id 配对名用，到达即注销）。 */
   private readonly pendingToolTitles = new Map<string, string>();
+  /** 全局事件按类型尾部去抖（多适配器会同时收到同一帧）。 */
+  private readonly globalRefresh = new KapRefreshDebouncer({
+    debounceMs: GLOBAL_REFRESH_DEBOUNCE_MS,
+    merge: mergeGlobalPayload,
+    onError: (type, err) =>
+      log.warn('engine.kimi', 'kap global event refresh failed', {
+        sessionId: this.sessionId,
+        type,
+        detail: errorMessage(err),
+      }),
+    isDisposed: () => this.disposed,
+  });
+  /** 交互卡本地生命周期（收卡/终态清卡/30min 对账）。 */
+  private readonly interactionLifecycle = new KapInteractionLifecycle({
+    pendingApprovals: this.pendingApprovals,
+    planOptionLabels: this.planOptionLabels,
+    questionFlows: this.questionFlows,
+    questionSteps: this.questionSteps,
+    emit: (event) => this.emit(event),
+    markResolved: (id) => this.interactionIngress.markResolved(id),
+    audit: (kind, summary) => this.audit(kind, summary),
+    resumeWatchdog: () => this.turnWatchdog.resume(),
+    busy: () => !!(this.active || this.bgTurn),
+    agentIds: () => ['main', ...this.subagents.keys()],
+    sessionId: () => this.sessionId,
+    api: (method, path) => this.api<Json>(method, path),
+  });
 
   constructor(
     private readonly opts: KimiKapAdapterOptions,
@@ -478,6 +510,105 @@ export class KimiKapAdapter implements EngineAdapter {
       (min) => this.onTurnWatchdogFire(min),
       () => this.onTurnWatchdogKill(),
     );
+    const leafLog: KapLeafLogger = {
+      debug: (msg, data) => log.debug('engine.kimi', msg, data as Record<string, unknown> | undefined),
+      info: (msg, data) => log.info('engine.kimi', msg, data as Record<string, unknown> | undefined),
+      warn: (msg, data) => log.warn('engine.kimi', msg, data as Record<string, unknown> | undefined),
+    };
+    const audit = (kind: string, summary: KapAuditSummary): void => this.audit(kind, summary);
+    const notice = (text: string): void => this.emit({ type: 'system.notice', turnId: -1, text });
+    this.attachments = new KapAttachmentAssembler({
+      server: () => this.requireServer(),
+      log: leafLog,
+      audit,
+      l: L,
+    });
+    this.interactionIngress = new KapInteractionIngress({
+      sessionId: () => this.sessionId,
+      log: leafLog,
+      audit,
+      notice,
+      requestReplay: () => this.requestPendingInteractions(),
+      surfaceApproval: (item) => this.surfaceApproval({ ...item }),
+      adoptQuestion: (item) => this.adoptQuestion({ ...item }),
+      resolveInteraction: (id) => this.resolveInteraction(id),
+      reconcile: () => this.reconcileInteractions(),
+      onExpired: (ids) => {
+        this.audit('interaction-expired', { count: ids.length });
+        notice(L('引擎声明的审批时限已过，仍在等待结算', 'The engine-declared approval deadline has passed; still awaiting resolution'));
+        if (this.interactionIngress.hangingRequestIds().length === 0) this.turnWatchdog.resume();
+      },
+      onReset: () => this.cancelAllInteractions(),
+      isKnownInteraction: (id) => this.interactionLifecycle.knows(id),
+    });
+    this.transcriptIngress = new KapTranscriptIngress({
+      emit: (type, payload) => this.onEvent(type, payload),
+      notice,
+      audit,
+      sessionId: () => this.sessionId,
+      resolveInteraction: (id) => this.resolveInteraction(id),
+      log: leafLog,
+      bindTranscriptTurn: (agentId, wireTurnId, promptId) =>
+        this.bindTranscriptTurn(agentId, wireTurnId, promptId),
+      attachedAt: () => this.attachedAt,
+      requestResync: (agentId, reason) => {
+        void this.transcriptCatchup.run(agentId, reason);
+      },
+      store: new KapTranscriptStore(),
+      policy: { mapTaskTerminal },
+      syncLocalInteractions: (agentId, present) =>
+        this.interactionLifecycle.reconcileSnapshotIds(agentId, present),
+      isForegroundTurn: (localTurn) => this.active?.localTurn === localTurn,
+      l: L,
+    });
+    this.transcriptCatchup = new KapTranscriptCatchup({
+      sessionId: () => this.sessionId,
+      api: (method, path) => this.api<Json>(method, path),
+      watermarkFor: (agentId) => this.transcriptIngress.watermarkFor(agentId),
+      applyOps: (agentId, ops, seq) =>
+        this.transcriptIngress.onOps({
+          type: 'transcript.ops',
+          session_id: this.sessionId,
+          payload: { type: 'transcript.ops', agent_id: agentId, ops, ...(seq === undefined ? {} : { seq }) },
+        }),
+      applySnapshot: (agentId, snapshot) =>
+        this.transcriptIngress.onReset({
+          type: 'transcript.reset',
+          session_id: this.sessionId,
+          payload: { type: 'transcript.reset', agent_id: agentId, snapshot },
+        }),
+      audit,
+      notice,
+    });
+    this.subscriptions = new KapSubscriptionCoordinator({
+      wire: () => this.wire,
+      gen: () => this.wireGen,
+      legacyFallbackGen: () => this.legacyFallbackGen,
+      markLegacyFallback: () => {
+        this.legacyFallbackGen = this.wireGen;
+      },
+      hasHelloBuffer: () => this.serverHello?.maxEventBufferSize !== undefined,
+      sessionId: () => this.sessionId,
+      watermarks: () => this.transcriptIngress.watermarks(),
+      cursor: () => ({ seq: this.lastSeq, ...(this.epoch === undefined ? {} : { epoch: this.epoch }) }),
+      accepted: () => {
+        this.subscribeRetries = 0;
+        this.transcriptIngress.onSubscribed();
+        this.interactionIngress.onSubscribed();
+      },
+      recoverCold: () => void this.recoverColdSubscription(),
+      resync: () => {
+        // 按 agent 精确重建，绝不 resetAll：resync_required 不应清掉其它 agent 的投影。
+        const agents = this.transcriptIngress.knownAgents();
+        if (agents.length === 0) this.transcriptIngress.resetAll();
+        for (const agentId of agents) void this.transcriptCatchup.run(agentId, 'catchup-incomplete');
+      },
+      engineError: (message) => this.emit({ type: 'error', source: 'engine', message }),
+      audit: (kind, summary) => this.audit(kind, summary),
+      notice,
+    });
+    // 周期 tick：750ms 延迟配对 / 2s lost task / reset 2s 差分收尾都靠它（B-1/B7）。
+    this.startTranscriptTick();
   }
 
   // ------------------------------------------------------------ lifecycle
@@ -485,8 +616,10 @@ export class KimiKapAdapter implements EngineAdapter {
   async start(): Promise<{ engineSessionId: string }> {
     // 新建/恢复一代：清掉上一代引擎侧归档留下的终态闩锁（restoreSession 也会清）。
     this.terminatedByEngine = false;
+    this.startTranscriptTick();
     this.emit({ type: 'session.status', status: 'starting' });
     this.server = await this.opts.host.ensure();
+    await this.refreshWireProfile(this.server, 'start');
 
     this.sessionId = await this.openSession();
     await this.connectWs();
@@ -624,10 +757,12 @@ export class KimiKapAdapter implements EngineAdapter {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.stopTranscriptTick();
+    this.subscriptions.dispose();
+    this.interactionIngress.dispose();
+    this.transcriptIngress.dispose();
     // 全局事件去抖定时器不随 adapter 存活 —— 销毁即清，防回调打到已销毁会话。
-    for (const timer of this.globalRefreshTimers.values()) clearTimeout(timer);
-    this.globalRefreshTimers.clear();
-    this.globalRefreshPayloads.clear();
+    this.globalRefresh.clear();
     // 停表但不动计数（销毁期不广播：重连握手会走 rollback 归零重建并广播）。
     this.bg.suspendPendingTtl();
     this.stopGoalPoll();
@@ -754,6 +889,7 @@ export class KimiKapAdapter implements EngineAdapter {
         this.active.promptId = String(submitted.prompt_id ?? '');
         this.active.submitDone = true;
       }
+      this.subscriptions.onPrompt();
       this.flushPendingCancel();
 
       const reason = await done;
@@ -823,9 +959,19 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   async cancel(): Promise<void> {
-    // 先取消挂起的审批 — abort 只停回合，不撤销 pending approval 的话，
+    // 先取消挂起的审批/提问 — abort 只停回合，不撤销 pending 交互的话，
     // 引擎可能继续等审批、回合迟迟不收尾（实测「停止无效」的主要形态之一）。
-    for (const requestId of [...this.pendingApprovals]) this.answerPermission(requestId);
+    const v2 = this.wire?.interaction === 'interaction';
+    for (const requestId of [...this.pendingApprovals]) {
+      if (v2) this.respondApproval(requestId, {});
+      else this.answerPermission(requestId);
+    }
+    if (v2) {
+      for (const flow of [...this.questionFlows.values()]) {
+        this.respondQuestion(flow, buildQuestionBody({ dismissed: true }));
+      }
+    }
+    this.cancelAllInteractions();
     if (this.active) {
       // skill 激活回合无 prompt id — 用会话级 abort；40903 = 已结束（幂等）静默。
       if (this.active.promptId && !this.active.promptId.startsWith('skill:')) {
@@ -895,40 +1041,23 @@ export class KimiKapAdapter implements EngineAdapter {
   /** 引擎回声同步权限/plan；plan 仅在开启未确认时重断言，
    *  planActiveAck 只认引擎 true 回声，其后的退出是权威事实。 */
   private syncModeFromEngine(reported: { perm?: PermissionMode; plan?: boolean }): boolean {
-    let changed = false;
-    if (reported.plan !== undefined) {
-      if (reported.plan) this.planActiveAck = true;
-      if (this.desiredPlan && !reported.plan && !this.planActiveAck) {
-        if (!this.plan) {
-          this.plan = true;
-          changed = true;
-        }
-        this.reassertMode();
-      } else if (reported.plan !== this.plan) {
-        this.plan = reported.plan;
-        if (!reported.plan) {
-          this.desiredPlan = false;
-          this.planActiveAck = false;
-        }
-        changed = true;
-      }
-    }
-    if (reported.perm !== undefined) {
-      if (this.desiredMode !== 'default' && reported.perm !== this.desiredMode) {
-        if (this.mode !== this.desiredMode) {
-          this.mode = this.desiredMode;
-          changed = true;
-        }
-        this.reassertMode();
-      } else if (reported.perm !== this.mode) {
-        this.mode = reported.perm;
-        changed = true;
-      }
-    }
-    if (changed) {
+    const decision = decideModeSync({
+      reported,
+      desiredPlan: this.desiredPlan,
+      planActiveAck: this.planActiveAck,
+      plan: this.plan,
+      desiredMode: this.desiredMode,
+      mode: this.mode,
+    });
+    this.plan = decision.plan;
+    this.planActiveAck = decision.planActiveAck;
+    this.desiredPlan = decision.desiredPlan;
+    this.mode = decision.mode;
+    if (decision.reassert) this.reassertMode();
+    if (decision.changed) {
       this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     }
-    return changed;
+    return decision.changed;
   }
 
   /** 把客户端强制档重写回引擎（节流 5s：回声不合时每个 status 事件都路过）。
@@ -1217,78 +1346,39 @@ export class KimiKapAdapter implements EngineAdapter {
       this.emit({ type: 'goal.update', goal: null });
       return;
     }
-    const budget = (raw.budget ?? {}) as Json;
-    const goal: GoalInfo = {
-      objective: String(raw.objective ?? ''),
-      status: String(raw.status ?? 'active') as GoalInfo['status'],
-      tokensUsed: Number(raw.tokensUsed ?? 0),
-      timeUsedSeconds: Math.round(Number(raw.wallClockMs ?? 0) / 1000),
-      tokenBudget: budget.tokenBudget == null ? undefined : Number(budget.tokenBudget),
-    };
+    const goal = mapGoalInfo(raw);
     this.lastGoalStatus = goal.status;
     this.syncGoalPoll(goal.status);
     this.emit({ type: 'goal.update', goal });
   }
 
   private stopGoalPoll(): void {
-    if (this.goalPollTimer) {
-      clearInterval(this.goalPollTimer);
-      this.goalPollTimer = undefined;
-    }
+    this.goalPoller.stop();
   }
 
-  /** goal active 时保证轮询在跑、非 active（paused/blocked/complete/无 goal）
-   *  停止 —— 每次快照落点调用，幂等。 */
+  /** goal active 时保证轮询在跑、非 active 停止（幂等；实现见 kapCommon.KapGoalPoller）。 */
   private syncGoalPoll(status: string): void {
-    if (this.disposed || status !== 'active') {
-      this.stopGoalPoll();
-      return;
-    }
-    if (this.goalPollTimer) return;
-    log.debug('engine.kimi', 'goal snapshot polling on', { sessionId: this.sessionId, intervalMs: GOAL_POLL_INTERVAL_MS });
-    this.goalPollTimer = setInterval(() => {
-      void this.api<Json | null>('GET', `/sessions/${this.sessionId}/goal`)
-        .then((snap) => {
-          // 拉取失败（server 重启中/会话已清）静默跳过，下个周期重试。
-          if (snap) this.emitGoal(snap);
-        })
-        .catch(() => undefined);
-    }, GOAL_POLL_INTERVAL_MS);
+    this.goalPoller.sync(status);
   }
 
   // -------------------------------------------------- approvals/questions
 
   answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
-    // 用户应答 = 离开等待态：恢复看门狗计时（多问流程 back/next 分支会再次
-    // surfaceQuestionStep → 再次 pause，净效果仍暂停；terminal 分支则恢复）。
-    this.turnWatchdog.resume();
+    const v2 = this.wire?.interaction === 'interaction';
     if (this.pendingApprovals.has(requestId)) {
-      this.pendingApprovals.delete(requestId);
+      const selectedLabel = typeof optionId === 'string' ? this.planOptionLabels.get(requestId)?.get(optionId) : undefined;
       if (this.planOptionLabels.has(requestId) && optionId !== undefined && optionId !== 'reject') {
         this.desiredPlan = false;
         this.planActiveAck = false;
       }
-      const selectedLabel = typeof optionId === 'string' ? this.planOptionLabels.get(requestId)?.get(optionId) : undefined;
+      if (v2) {
+        // v2：先 POST 成功再收卡（40001/网络失败保留卡片可重试）。
+        this.respondApproval(requestId, { optionId, note, selectedLabel });
+        return;
+      }
+      this.pendingApprovals.delete(requestId);
       this.planOptionLabels.delete(requestId);
-      // note 是引擎原生的 reject feedback 通道（KAP approvals schema 的
-      // `feedback`）：附了 feedback 的 rejected 会让引擎**不 stopTurn**，
-      // 把「User rejected the plan. Feedback: …」作为 tool result 喂回同一回合
-      // 继续修订 —— 与 claude 的 deny message 完全同构（无 feedback 才 stopTurn
-      // 收尾并留在 plan 模式）。此前 note 被丢弃，计划批注重审只能靠补发 prompt。
-      const feedback = note?.trim();
-      const body: Json =
-        optionId === undefined
-          ? { decision: 'cancelled' }
-          : optionId === 'reject'
-            ? { decision: 'rejected', ...(feedback ? { feedback } : {}) }
-            : optionId === 'approve_session'
-              ? { decision: 'approved', scope: 'session' }
-              : selectedLabel !== undefined
-                ? { decision: 'approved', selected_label: selectedLabel }
-                : { decision: 'approved' };
-      void this.api('POST', `/sessions/${this.sessionId}/approvals/${requestId}`, body).catch((err) =>
-        compatAudit.record('kimi', 'rejected-method', 'kap approvals resolve', errorMessage(err)),
-      );
+      this.respondApproval(requestId, { optionId, note, selectedLabel });
     } else if (this.questionSteps.has(requestId)) {
       const { flow, idx } = this.questionSteps.get(requestId)!;
       // 回上一题：收掉当前卡（不带 optionId → 前端按取消收卡），同一 requestId
@@ -1302,13 +1392,27 @@ export class KimiKapAdapter implements EngineAdapter {
         }
         optionId = 'skip';
       }
-      this.questionSteps.delete(requestId);
       const item = flow.items[idx] ?? {};
       const subId = String(item.id ?? `q${idx}`);
-      // 记账本问答案：自定义文本 → other（KAP questions 原生形态，服务端
-      // 展开为文本答案喂回模型）；跳过/取消 → skipped；multi_select 问题
-      // 用 multi 形态（多选卡确认回数组，单选回单元素），其余 single。
       const noteText = note?.trim();
+      if (v2) {
+        // 关闭整卡（无选项、无自定义答案）走 dismissed，绝不能冒充 skipped。
+        if (optionId === undefined && !noteText) {
+          this.respondQuestion(flow, buildQuestionBody({ dismissed: true }));
+          return;
+        }
+        flow.answers[subId] = buildQuestionAnswer(item, { optionId, note });
+        if (idx + 1 < flow.items.length) {
+          this.questionSteps.delete(requestId);
+          this.emit({ type: 'permission.resolved', requestId });
+          this.surfaceQuestionStep(flow, idx + 1);
+          return;
+        }
+        // 最后一题：POST 成功前不得 resolved（失败保留最后一张卡）。
+        this.respondQuestion(flow, buildQuestionBody({ answers: flow.answers as Record<string, never>, method: 'click' }));
+        return;
+      }
+      this.questionSteps.delete(requestId);
       flow.answers[subId] = noteText
         ? { kind: 'other', text: noteText }
         : !optionId || optionId === 'skip'
@@ -1317,38 +1421,26 @@ export class KimiKapAdapter implements EngineAdapter {
             ? { kind: 'multi', option_ids: Array.isArray(optionId) ? optionId : [optionId] }
             : { kind: 'single', option_id: optionId };
       this.emit({ type: 'permission.resolved', requestId, optionId, note: noteText });
-      // 还有后续子问题 → 继续出下一张卡（保持 awaiting）；否则整体提交。
       if (idx + 1 < flow.items.length) {
         this.surfaceQuestionStep(flow, idx + 1);
         return;
       }
       this.questionFlows.delete(flow.qid);
-      void this.api('POST', `/sessions/${this.sessionId}/questions/${flow.qid}`, {
-        answers: flow.answers,
-        method: 'click',
-      }).catch((err) => compatAudit.record('kimi', 'rejected-method', 'kap questions resolve', errorMessage(err)));
+      this.respondQuestion(flow, { answers: flow.answers, method: 'click' });
+      if (this.pendingApprovals.size === 0 && this.questionSteps.size === 0) this.turnWatchdog.resume();
       if (this.active || this.bgTurn) this.emit({ type: 'session.status', status: 'running' });
       return;
     } else {
       return;
     }
     this.emit({ type: 'permission.resolved', requestId, optionId, note: note?.trim() });
+    if (this.pendingApprovals.size === 0 && this.questionSteps.size === 0) this.turnWatchdog.resume();
     if (this.active || this.bgTurn) this.emit({ type: 'session.status', status: 'running' });
   }
 
-  /** 会话终态（引擎侧归档/删除）时收掉所有交互卡：不再有事件能消解它们，
-   *  留着会让审批/提问卡可点击但必然失败。只发本地 resolved，不向死会话回写。 */
+  /** 会话终态时收掉所有交互卡（实现见 kapInteractionResponder.cancelAll）。 */
   private cancelAllInteractions(): void {
-    for (const requestId of this.pendingApprovals) {
-      this.emit({ type: 'permission.resolved', requestId });
-    }
-    this.pendingApprovals.clear();
-    this.planOptionLabels.clear();
-    for (const requestId of this.questionSteps.keys()) {
-      this.emit({ type: 'permission.resolved', requestId });
-    }
-    this.questionSteps.clear();
-    this.questionFlows.clear();
+    this.interactionLifecycle.cancelAll();
   }
 
   private async pullApprovals(): Promise<void> {
@@ -1404,12 +1496,7 @@ export class KimiKapAdapter implements EngineAdapter {
       log.debug('engine.kimi', 'unattended auto-approve (kap)', { requestId, title: title.slice(0, 80) });
       const selectedLabel = recommendedPlanLabel(planChoices?.labels);
       this.planOptionLabels.delete(requestId);
-      void this.api('POST', `/sessions/${this.sessionId}/approvals/${requestId}`, {
-        decision: 'approved',
-        ...(selectedLabel !== undefined ? { selected_label: selectedLabel } : {}),
-      }).catch((err) =>
-        compatAudit.record('kimi', 'rejected-method', 'kap approvals auto-approve', errorMessage(err)),
-      );
+      this.respondApproval(requestId, { optionId: 'approve', selectedLabel });
       return;
     }
     const options: PermissionOptionView[] = planChoices
@@ -1492,6 +1579,198 @@ export class KimiKapAdapter implements EngineAdapter {
     this.turnWatchdog.pause();
   }
 
+  // -------------------------------------------------- wire / v2 ingress
+
+  private audit(kind: string, summary: KapAuditSummary): void {
+    compatAudit.record('kimi', kind as CompatAuditKind, 'kap-summary', summary);
+  }
+
+  /** meta 探测 + 两轴选路；返回是否发生逻辑换代（gen/serverId 变化）。 */
+  private async refreshWireProfile(server: KapServerInfo, reason: 'start' | 'reconnect'): Promise<boolean> {
+    const prevGen = this.wireGen;
+    const prevServerId = this.lastMeta?.serverId;
+    const prevStartedAt = this.lastMeta?.startedAt;
+    let meta: KapServerMeta | undefined;
+    try {
+      meta = await this.opts.host.fetchServerMeta(reason === 'reconnect');
+    } catch {
+      meta = undefined;
+    }
+    // 失败探测不得覆盖上一次成功身份（serverId/startedAt 是换代判据）。
+    if (meta !== undefined && meta.failure === undefined) this.lastMeta = meta;
+    this.wireGen = nextWireGen({
+      wireGen: this.wireGen,
+      serverGen: server.gen,
+      prevServerId,
+      metaServerId: meta?.failure === undefined ? meta?.serverId : undefined,
+      prevStartedAt,
+      metaStartedAt: meta?.failure === undefined ? meta?.startedAt : undefined,
+    });
+    const changed = prevGen >= 0 && this.wireGen !== prevGen;
+    this.wire = selectKapWire({
+      meta: this.lastMeta,
+      hello: this.serverHello,
+      gen: this.wireGen,
+      legacyFallbackGen: this.legacyFallbackGen,
+    });
+    log.info('engine.kimi', 'kap wire profile', {
+      sessionId: this.sessionId,
+      reason,
+      gen: this.wireGen,
+      transport: this.wire.transport,
+      events: this.wire.events,
+      interaction: this.wire.interaction,
+      version: this.wire.serverVersion,
+    });
+    return changed;
+  }
+
+  private onServerHello(msg: Json): void {
+    this.serverHello = parseServerHello(msg);
+    this.attachedAt = Date.now();
+    this.wire = selectKapWire({
+      meta: this.lastMeta,
+      hello: this.serverHello,
+      gen: this.wireGen,
+      legacyFallbackGen: this.legacyFallbackGen,
+    });
+    if (this.ws?.readyState === WebSocket.OPEN) this.sendSubscription(this.ws);
+  }
+
+  private sendSubscription(ws: WebSocket): void {
+    this.subscriptions.send(ws);
+  }
+
+  private onV2Ack(p: Json, id: string): void {
+    this.subscriptions.onAck(p, id);
+  }
+  private onInteractionFrame(msg: KapInteractionFrame): void {
+    if (this.wire) {
+      const evidence = {
+        type: String(msg.type ?? ''),
+        session_id: msg.session_id == null ? undefined : String(msg.session_id),
+        kind: msg.kind == null ? undefined : String(msg.kind),
+      };
+      const next = applyInboundEvidence(this.wire, evidence);
+      if (next !== this.wire) {
+        if (this.wire.interaction === 'legacy') this.audit('wire-mismatch', { kind: 'interaction' });
+        this.wire = next;
+      }
+    }
+    // 出卡/收卡都走 deps 回调（surfaceApproval/adoptQuestion/resolveInteraction），
+    // 与 ingress 的返回值通道二选一，避免同 id 重复处理。
+    this.interactionIngress.onFrame(msg);
+  }
+
+  private onTranscriptFrame(
+    msg: (TranscriptResetFrame | TranscriptOpsFrame) & Json,
+  ): void {
+    if (this.wire) {
+      const evidence = { type: String(msg.type ?? ''), session_id: msg.session_id == null ? undefined : String(msg.session_id) };
+      const next = applyInboundEvidence(this.wire, evidence);
+      if (next !== this.wire) this.wire = next;
+    }
+    if (msg.type === 'transcript.reset') {
+      this.subscriptions.onTranscript();
+      this.transcriptIngress.onReset(msg);
+      return;
+    }
+    if (msg.type !== 'transcript.ops') return;
+    this.subscriptions.onTranscript();
+    this.turnWatchdog.feed();
+    this.transcriptIngress.onOps(msg);
+  }
+
+  /** v2 无 seq 会话控制帧：work_changed/session.meta.updated 喂看门狗，归档/删除终止。 */
+  private onV2SessionEvent(type: string, p: Json): void {
+    if (type === 'event.session.archived' || type === 'event.session.deleted') {
+      this.onSessionTerminatedByEngine(type === 'event.session.archived');
+      return;
+    }
+    this.turnWatchdog.feed();
+    if (type === 'event.session.work_changed') {
+      this.onEvent(type, p);
+      return;
+    }
+    if (type === 'session.meta.updated') void this.refreshStatus().catch(() => undefined);
+  }
+
+  private respondApproval(
+    requestId: string,
+    input: { optionId?: string | string[]; note?: string; selectedLabel?: string },
+  ): void {
+    this.interactionResponder.respondApproval(requestId, input);
+  }
+
+  private respondQuestion(flow: QuestionFlow, body: Json): void {
+    this.interactionResponder.respondQuestion(flow.qid, body);
+  }
+
+  private interactionError(id: string, err: unknown): void {
+    this.interactionResponder.interactionError(id, err);
+  }
+
+  /** 按 interaction_id 收掉审批/提问全部 step（实现见 kapInteractionResponder.resolve）。 */
+  private resolveInteraction(interactionId: string): void {
+    this.interactionLifecycle.resolve(interactionId);
+  }
+
+  private requestPendingInteractions(): void {
+    const now = Date.now();
+    if (now - this.pendingResendAt < 1_000) return;
+    this.pendingResendAt = now;
+    if (this.wire?.events === 'transcript' && this.ws?.readyState === WebSocket.OPEN) this.sendSubscription(this.ws);
+  }
+
+  /** 30min 对账（实现见 kapInteractionResponder.reconcile）。 */
+  private reconcileInteractions(): void {
+    this.interactionLifecycle.reconcile();
+  }
+
+  private startTranscriptTick(): void {
+    if (this.transcriptTick !== undefined) return;
+    this.transcriptTick = setInterval(() => this.transcriptIngress.onTick(Date.now()), 250);
+    this.transcriptTick.unref?.();
+  }
+
+  private stopTranscriptTick(): void {
+    if (this.transcriptTick === undefined) return;
+    clearInterval(this.transcriptTick);
+    this.transcriptTick = undefined;
+  }
+
+  private drainLedgerForGeneration(): void {
+    this.bg.drain();
+    while (this.bg.pending > 0) this.bg.claimPending();
+    this.towerBackground.resetGeneration();
+    this.terminalTaskTombstones.clear();
+    this.turnBindings.clear();
+  }
+
+  private bindTranscriptTurn(agentId: string, wireTurnId: string, triggerPromptId?: string): number {
+    const decision = decideTranscriptTurnBinding({
+      active: this.active,
+      isMainAgent: agentId === KAP_MAIN_AGENT_ID,
+      bindings: this.turnBindings,
+      nextTurnId: this.turnId,
+      agentId,
+      wireTurnId,
+      triggerPromptId,
+      engineTurnOrdinal,
+    });
+    if (decision.activePatch && this.active) Object.assign(this.active, decision.activePatch);
+    if (decision.binding) {
+      this.turnId = decision.binding.nextTurnId;
+      this.turnBindings.set(decision.binding.key, decision.binding.localTurn);
+    }
+    return decision.localTurn;
+  }
+
+  /** 子代理首次开卡的历史补种（REST 单页；live 由 ingress 有界缓冲按序回放）。 */
+  private seedSubagentHistory(agentId: string): Promise<void> {
+    return this.subagentHistory.seed(agentId);
+  }
+
   // ------------------------------------------------------------ WS stream
 
   private connectWs(): Promise<void> {
@@ -1502,45 +1781,70 @@ export class KimiKapAdapter implements EngineAdapter {
       ]);
       this.ws = ws;
       let settled = false;
+      let helloTimer: NodeJS.Timeout | undefined;
+      const finish = (err?: Error): void => {
+        if (settled) return;
+        settled = true;
+        if (helloTimer !== undefined) clearTimeout(helloTimer);
+        if (err) reject(err);
+        else resolve();
+      };
 
       ws.on('open', () => {
+        // 只发 client_hello；订阅必须等 server_hello 选路完成（§3.4）。
         ws.send(JSON.stringify({ type: 'client_hello', id: randomUUID(), payload: { client_id: randomUUID() } }));
-        const cursors =
-          this.lastSeq > 0 ? { [this.sessionId]: { seq: this.lastSeq, epoch: this.epoch } } : undefined;
-        ws.send(
-          JSON.stringify({ type: 'subscribe', id: randomUUID(), payload: { session_ids: [this.sessionId], cursors } }),
-        );
         this.wsBackoff = WS_RECONNECT_MIN_MS;
-        // New connection, new subscription attempt budget (a server restart
-        // makes every session cold again -- the recovery must not stay
-        // exhausted from a previous generation).
         this.subscribeRetries = 0;
-        // 账本归零**不在此处无条件做**（2026-10-08 起）：纯抖动的重连若发过游标，
-        // 断线窗口的 started/terminated 会按游标重放，同 epoch 干净续订必须保留
-        // 计数 —— 否则后台任务在跑时一次抖动就把活性计数清零，主对话回 idle 后
-        // 被空闲回收误杀（claude 侧 wf_bb854a92 事故的同型盲区）。归零判据收在
-        // onAckFrame（首次附着 / 换代 / 缺 epoch 保守归零）与 resync_required。
-        if (!settled) {
-          settled = true;
-          resolve();
-        }
+        this.subscriptions.reset();
+        helloTimer = setTimeout(() => {
+          if (settled || this.ws !== ws) return;
+          this.helloTimeouts += 1;
+          log.warn('engine.kimi', 'kap server_hello timeout', {
+            sessionId: this.sessionId,
+            count: this.helloTimeouts,
+          });
+          compatAudit.record('kimi', 'protocol-mismatch', 'kap server_hello timeout');
+          try {
+            ws.close();
+          } catch {
+            /* already closed */
+          }
+          if (this.ws === ws) this.ws = undefined;
+          this.scheduleReconnect();
+          if (this.helloTimeouts >= 2) {
+            this.emit({
+              type: 'system.notice',
+              turnId: -1,
+              text: L('引擎握手超时，未收到 server_hello', 'Engine handshake timed out — no server_hello received'),
+            });
+            finish(new Error('KAP server_hello timeout'));
+          } else {
+            finish();
+          }
+        }, KAP_HELLO_TIMEOUT_MS);
       });
       ws.on('message', (raw) => {
+        if (this.ws !== ws || this.disposed) return;
         try {
-          this.onWsMessage(JSON.parse(String(raw)) as Json);
+          const msg = JSON.parse(String(raw)) as Json;
+          this.onWsMessage(msg);
+          if (String(msg.type) === 'server_hello') {
+            this.helloTimeouts = 0;
+            finish();
+          }
         } catch (err) {
           compatAudit.record('kimi', 'parse-error', 'kap ws message', errorMessage(err));
         }
       });
       ws.on('error', (err) => {
-        if (!settled) {
-          settled = true;
-          reject(new Error(`KAP WebSocket 连接失败: ${err.message}`));
-        }
+        finish(new Error(`KAP WebSocket 连接失败: ${err.message}`));
       });
       ws.on('close', () => {
         if (this.ws !== ws) return;
+        // close-before-hello：必须 settle 原始 connectWs Promise，否则 start() 永久挂起。
+        if (!settled) finish(new Error('KAP server_hello closed before handshake'));
         this.ws = undefined;
+        this.subscriptions.reset();
         // 断连期间不再跑 pending 兜底计时（停表但不动计数 —— 认领不可能到达，
         // 让 TTL 到点清零会把「后台仍在跑」误报成消停）；重连后由 onAckFrame
         // 按换代判据决定是否归零重建（同 epoch 干净续订保留计数）。
@@ -1561,9 +1865,16 @@ export class KimiKapAdapter implements EngineAdapter {
       if (this.disposed || this.ws) return;
       void this.opts.host
         .ensure()
-        .then((server) => {
+        .then(async (server) => {
           this.server = server;
-          return this.connectWs();
+          const changed = await this.refreshWireProfile(server, 'reconnect');
+          if (changed) {
+            this.transcriptIngress.resetAll();
+            this.interactionIngress.resetAll();
+            this.drainLedgerForGeneration();
+            this.cancelOpenSubagentCards();
+          }
+          await this.connectWs();
         })
         .then(async () => {
           log.info('engine.kimi', 'kap ws reconnected', { sessionId: this.sessionId });
@@ -1582,26 +1893,22 @@ export class KimiKapAdapter implements EngineAdapter {
   /** subscribe ack: adopt the server cursor on first attach (starts the
    *  durable watermark without replaying pre-attach history) and recover
    *  cold-session rejections. */
-  private onAckFrame(p: Json): void {
-    const cursors = (p.cursors ?? {}) as Json;
-    const cur = cursors[this.sessionId] as Json | undefined;
-    if (cur && this.lastSeq === 0) {
-      if (cur.seq != null) this.lastSeq = Number(cur.seq);
-      if (cur.epoch != null) this.epoch = String(cur.epoch);
-      // 首次附着 = 新事件代际起步：归零广播清掉渲染层/主进程镜像的残留计数。
-      this.resetBackgroundLedger();
-    } else if (this.lastSeq > 0) {
-      // 游标续订的 ack：只在**换代**判据成立时归零 —— 同 epoch 干净续订保留计数
-      //（断线窗口的 started/terminated 会按游标重放回来，账本无需推倒）。
-      // 换代判据：回执游标的 epoch ≠ 既有 epoch（server 重启换代）；回执缺游标/
-      // 缺 epoch（老服务端说不清代际）时**保守归零** —— 只向少计容错，绝不多计卡死。
-      const ackEpoch = cur?.epoch != null ? String(cur.epoch) : undefined;
-      if (ackEpoch === undefined || ackEpoch !== this.epoch) this.resetBackgroundLedger();
+  private onAckFrame(p: Json, id: string): void {
+    if (this.wire?.events === 'transcript') {
+      this.onV2Ack(p, id);
+      return;
     }
-    const accepted = Array.isArray(p.accepted) ? p.accepted.map(String) : [];
-    if (accepted.includes(this.sessionId)) this.subscribeRetries = 0;
-    const notFound = Array.isArray(p.not_found) ? p.not_found.map(String) : [];
-    if (notFound.includes(this.sessionId)) void this.recoverColdSubscription();
+    const decision = decideLegacyAck({
+      payload: p,
+      sessionId: this.sessionId,
+      lastSeq: this.lastSeq,
+      epoch: this.epoch,
+    });
+    if (decision.seedSeq !== undefined) this.lastSeq = decision.seedSeq;
+    if (decision.seedEpoch !== undefined) this.epoch = decision.seedEpoch;
+    if (decision.resetLedger) this.resetBackgroundLedger();
+    if (decision.resetRetries) this.subscribeRetries = 0;
+    if (decision.recoverCold) void this.recoverColdSubscription();
   }
 
   /** kap-server accepts subscriptions for LIVE sessions only
@@ -1634,6 +1941,36 @@ export class KimiKapAdapter implements EngineAdapter {
 
   private async recoverColdSubscription(): Promise<void> {
     if (this.disposed || !this.ws) return;
+    if (this.wire?.events === 'transcript') {
+      // v2 不 GET /prompts：not_found 只做冷会话探测（archived/deleted/临时）。
+      if (this.subscribeRetries >= 2) {
+        // 两次重试仍 not_found：必须给用户明确结果，绝不静默停在空闲会话。
+        this.audit('v2-session-not-found', { id: this.sessionId, count: this.subscribeRetries });
+        this.emit({
+          type: 'error',
+          source: 'engine',
+          message: L(
+            'Kimi 会话不存在或已失效（重试后仍无法订阅），请重载或新建会话',
+            'Kimi session is missing or invalid (subscription still failed after retries); reload or create a new session',
+          ),
+        });
+        this.cancelOpenSubagentCards();
+        this.onSessionTerminatedByEngine(false);
+        return;
+      }
+      this.subscribeRetries++;
+      try {
+        const sess = await this.api<Json>('GET', `/sessions/${this.sessionId}`);
+        if (sess.archived === true || sess.is_archived === true) this.onSessionTerminatedByEngine(true);
+      } catch (err) {
+        log.warn('engine.kimi', 'kap cold-session probe failed', { sessionId: this.sessionId, error: errorMessage(err) });
+        return;
+      }
+      const v2ws = this.ws;
+      if (!v2ws || v2ws.readyState !== WebSocket.OPEN) return;
+      this.sendSubscription(v2ws);
+      return;
+    }
     if (this.subscribeRetries >= 3) {
       log.warn('engine.kimi', 'kap subscribe still rejected after hydration retries', { sessionId: this.sessionId });
       // **事件流已确证回不来**：在途子代理的终态帧再也不会到达 —— 此刻把开着的子代理卡
@@ -1686,54 +2023,70 @@ export class KimiKapAdapter implements EngineAdapter {
       // 复核 —— 引擎若仍在跑本回合（main_turn_active === true）就不能判收尾，否则会把
       // 活着的回合误杀（漏收可自愈，误收会丢结果）。读不到状态字段则维持原判据。
       const sess = await this.api<Json>('GET', `/sessions/${this.sessionId}`).catch(() => undefined);
-      if (sess === undefined || sess.main_turn_active !== true) {
+      // 只有显式 main_turn_active === false 才可解挂；undefined/网络错误/缺字段保持 active。
+      if (sess !== undefined && sess.main_turn_active === false) {
         this.active.resolve('completed');
       }
     }
   }
 
   private onWsMessage(msg: Json): void {
+    if (this.disposed || this.terminatedByEngine) return;
     const type = String(msg.type ?? '');
-    // 引擎侧已归档/删除：迟到的任何帧都不再推进游标或驱动 UI。
-    if (this.terminatedByEngine) return;
-    // 控制帧（无 seq 字段）
+    const payload = (msg.payload ?? {}) as Json;
+    // 握手最先：hello 决定选路与订阅（§3.4）。
+    if (type === 'server_hello') {
+      this.onServerHello(msg);
+      return;
+    }
+    // interaction 是扁平帧（无 seq/payload），必须先于子代理事件路由。
+    if (isInteractionFrame(msg)) {
+      this.onInteractionFrame(msg);
+      return;
+    }
+    if (isTranscriptFrame(msg)) {
+      this.onTranscriptFrame(msg);
+      return;
+    }
+    // __global__ 是独立 journal：只做目录/配置/插件/归档刷新，绝不推进游标/看门狗。
+    if (msg.session_id === KAP_GLOBAL_SESSION_ID) {
+      this.onGlobalEvent(type, payload);
+      return;
+    }
     if (msg.seq === undefined) {
       if (type === 'ack') {
-        this.onAckFrame((msg.payload ?? {}) as Json);
+        this.onAckFrame(payload, String(msg.id ?? ''));
         return;
       }
       if (type === 'ping') {
-        this.ws?.send(JSON.stringify({ type: 'pong', payload: msg.payload ?? {} }));
-      } else if (type === 'resync_required') {
-        // durable 缓冲溢出/epoch 变化 — 消息流靠本地持久化，无需重放；
-        // 对齐游标 + 刷一次状态即可继续。
-        const p = (msg.payload ?? {}) as Json;
-        if (p.current_seq != null) this.lastSeq = Number(p.current_seq);
-        if (p.epoch != null) this.epoch = String(p.epoch);
-        // 断档不可重放 = 断线窗口的 started/terminated 已丢：账本不再可信，
-        // 归零广播自愈（rollback 只发 reset，不播完成公告；只向少计容错）。
+        this.ws?.send(JSON.stringify({ type: 'pong', payload }));
+        return;
+      }
+      if (type === 'resync_required') {
+        if (payload.current_seq != null) this.lastSeq = Number(payload.current_seq);
+        if (payload.epoch != null) this.epoch = String(payload.epoch);
         this.resetBackgroundLedger();
-        // epoch 变化 = server 换代：目录可能换了 CLI/供应商，必须绕过 TTL。
         void this.refreshCatalog(true).catch(() => undefined);
         void this.refreshStatus().catch(() => undefined);
+        return;
       }
-      // server_hello / error control frames need no handling (close covers failures).
-      return;
-    }
-    // 事件信封
-    // __global__ 是独立 journal（server/events/__global__.jsonl）：只做目录/配置/
-    // 插件/归档刷新，**绝不**推进会话 lastSeq/epoch，也不喂会话看门狗。
-    if (msg.session_id === KAP_GLOBAL_SESSION_ID) {
-      this.onGlobalEvent(type, (msg.payload ?? {}) as Json);
+      // v2 会话控制帧（H 无顶层 seq）；reset 不喂看门狗。
+      if (this.wire?.events === 'transcript' && msg.session_id === this.sessionId) this.onV2SessionEvent(type, payload);
       return;
     }
     if (msg.session_id !== undefined && msg.session_id !== this.sessionId) return;
+    // v2 下 legacy agent 事件已被 transcript 投影取代：只保留会话控制面
+    // （P 的 work_changed/session.meta.updated 仍带 seq），其余丢弃防双份。
+    if (this.wire?.events === 'transcript') {
+      this.onV2SessionEvent(type, payload);
+      return;
+    }
     if (msg.volatile !== true) {
       this.lastSeq = Number(msg.seq ?? this.lastSeq);
       if (msg.epoch != null) this.epoch = String(msg.epoch);
     }
     this.turnWatchdog.feed();
-    this.onEvent(type, (msg.payload ?? {}) as Json);
+    this.onEvent(type, payload);
   }
 
   /** 全局事件（session_id === '__global__'）：目录/配置/插件/归档删除。
@@ -1824,77 +2177,31 @@ export class KimiKapAdapter implements EngineAdapter {
       case 'event.di.unit_changed':
         return;
       default:
-        compatAudit.record('kimi', 'unknown-event', `kap-global:${type}`, p);
+        compatAudit.record('kimi', 'unknown-event', `kap-global:${type}`, { kind: type } satisfies KapAuditSummary);
     }
   }
 
-  /** 全局事件尾部去抖（1s，按类型合并 payload）；归档/删除不走这里。 */
+  /** 全局事件尾部去抖（1s，按类型合并 payload；实现见 kapCommon.KapRefreshDebouncer）。 */
   private scheduleGlobalRefresh(
     type: string,
     payload: Json,
     run: (payload: Json) => Promise<void>,
   ): void {
-    if (this.disposed) return;
-    const merged = this.mergeGlobalPayload(
-      type,
-      this.globalRefreshPayloads.get(type) ?? {},
-      payload,
-    );
-    this.globalRefreshPayloads.set(type, merged);
-    const prev = this.globalRefreshTimers.get(type);
-    if (prev) clearTimeout(prev);
-    const timer = setTimeout(() => {
-      this.globalRefreshTimers.delete(type);
-      const latest = this.globalRefreshPayloads.get(type) ?? {};
-      this.globalRefreshPayloads.delete(type);
-      void run(latest).catch((err) => {
-        log.warn('engine.kimi', 'kap global event refresh failed', {
-          sessionId: this.sessionId,
-          type,
-          detail: errorMessage(err),
-        });
-      });
-    }, GLOBAL_REFRESH_DEBOUNCE_MS);
-    timer.unref?.();
-    this.globalRefreshTimers.set(type, timer);
-  }
-
-  /** 同一去抖窗口内的多帧不能简单取最后一帧：config.changed 的 changedFields
-   *  是并集语义（前一帧 models、后一帧 permission 时不能丢掉 models 的强制目录
-   *  刷新）；model_catalog.changed 的 retired_default 只在部分帧出现，也必须
-   *  跨帧保留。 */
-  private mergeGlobalPayload(type: string, prev: Json, next: Json): Json {
-    if (type === 'event.config.changed') {
-      const prevFields = Array.isArray(prev.changedFields) ? prev.changedFields.map(String) : [];
-      const nextFields = Array.isArray(next.changedFields) ? next.changedFields.map(String) : [];
-      return {
-        ...prev,
-        ...next,
-        changedFields: [...new Set([...prevFields, ...nextFields])],
-      };
-    }
-    if (type === 'event.model_catalog.changed') {
-      return {
-        ...prev,
-        ...next,
-        ...(prev.retired_default !== undefined && next.retired_default === undefined
-          ? { retired_default: prev.retired_default }
-          : {}),
-      };
-    }
-    return next;
+    this.globalRefresh.schedule(type, payload, run);
   }
 
   /** 引擎侧归档/删除本会话：终态守卫 + 解挂在途等待（防 prompt 悬挂）。 */
   private onSessionTerminatedByEngine(archived: boolean): void {
     if (this.terminatedByEngine) return;
     this.terminatedByEngine = true;
+    this.stopTranscriptTick();
+    this.subscriptions.reset();
     // 终态后不再执行任何目录/配置/插件刷新（定时器可能仍在途）。
-    for (const timer of this.globalRefreshTimers.values()) clearTimeout(timer);
-    this.globalRefreshTimers.clear();
-    this.globalRefreshPayloads.clear();
+    this.globalRefresh.clear();
     this.turnWatchdog.disarm();
     this.stopGoalPoll();
+    this.interactionIngress.resetAll();
+    this.transcriptIngress.resetAll();
     // 终态后不再有事件能收卡/消解交互：主动收掉子代理卡、审批/提问卡与 GoalBar，
     // 否则 UI 会留下永远转圈的子代理卡和可点击但必然失败的审批卡。
     this.cancelAllInteractions();
@@ -1969,6 +2276,12 @@ export class KimiKapAdapter implements EngineAdapter {
   private onEvent(type: string, p: Json): void {
     // 会话已被引擎侧归档/删除：迟到事件不再驱动任何 UI/回合状态。
     if (this.terminatedByEngine) return;
+    // v2 新增内部词汇：只在既有 onEvent 物化，绝不新增 EngineEvent 类型。
+    if (type === 'turn.retry' || type === 'permission.resolved') {
+      const event = buildKapInternalEvent(type, p);
+      if (event) this.emit(event);
+      return;
+    }
     // 交互**推送**（审批/提问）必须**先于子代理流路由**：信封 agentId =
     // interactionAgentId（发起交互的 agent），子代理发起的审批/提问其 agentId
     // 正是该子代理 —— 命中 subagents 表就会被 onSubagentStream 静默吞掉（它只认
@@ -2039,7 +2352,9 @@ export class KimiKapAdapter implements EngineAdapter {
         // 开始即认领一个待接续的后台结果（护 0 —— goal 续跑等同族回合与后台
         // 任务无关时也照路过，减到 0 为止，接受这种近似）。
         this.bg.claimPending();
-        this.bgTurn = { engineTurnId: Number(p.turnId ?? -1), localTurn: ++this.turnId };
+        const localTurn = p.localTurn == null ? ++this.turnId : Number(p.localTurn);
+        if (Number.isFinite(localTurn) && localTurn > this.turnId) this.turnId = localTurn;
+        this.bgTurn = { engineTurnId: Number(p.turnId ?? -1), localTurn };
         this.turnUsage.reset();
         this.emit({ type: 'turn.started', turnId: this.bgTurn.localTurn });
         this.emit({ type: 'session.status', status: 'running' });
@@ -2247,7 +2562,8 @@ export class KimiKapAdapter implements EngineAdapter {
         const towerToolName = this.towerToolNames.get(toolCallId);
         this.towerBackground.revoke(toolCallId, p.isError === true);
         const wasAgentCall = this.agentToolCalls.has(toolCallId);
-        const text = stringifyOutput(p.output);
+        // v2 数据层全文（契约 225）；legacy 保留既有 4000 截断口径。
+        const text = this.wire?.events === 'transcript' ? stringifyOutputFull(p.output) : stringifyOutput(p.output);
         // 后台派发回执里的 task_id 配对可读名（回执 description 段优先，
         // 缺省回退发起卡标题/命令行），供后续等待卡把裸 id 换成名字。
         if (text) {
@@ -2317,7 +2633,7 @@ export class KimiKapAdapter implements EngineAdapter {
       }
       case 'turn.step.completed': {
         if (!fromMain) return;
-        this.addStepUsage(p.usage as Json | undefined, { calls: 1 });
+        this.addStepUsage(p.usage as Json | undefined, { calls: Number(p.calls ?? 1) });
         return;
       }
       case 'agent.status.updated':
@@ -2325,7 +2641,9 @@ export class KimiKapAdapter implements EngineAdapter {
         return;
       case 'event.session.work_changed': {
         const pending = String(p.pending_interaction ?? 'none');
-        if (pending === 'approval') void this.pullApprovals().catch(() => undefined);
+        if (this.wire?.interaction === 'interaction') {
+          if (pending !== 'none') this.requestPendingInteractions();
+        } else if (pending === 'approval') void this.pullApprovals().catch(() => undefined);
         else if (pending === 'question') void this.pullQuestions().catch(() => undefined);
         return;
       }
@@ -2456,18 +2774,27 @@ export class KimiKapAdapter implements EngineAdapter {
       }
       case 'error': {
         const code = String(p.code ?? '');
+        const meta = mapKapNotice({
+          code,
+          source: p.source == null ? undefined : String(p.source),
+          // undefined ≠ false：缺字段必须回落到整码表，不能被 === true 强制成 false。
+          retryable: typeof p.retryable === 'boolean' ? p.retryable : undefined,
+          quotaExhausted: typeof p.quotaExhausted === 'boolean' ? p.quotaExhausted : undefined,
+        });
         this.emit({
           type: 'error',
           turnId,
-          source: code.startsWith('provider.') ? 'provider' : 'engine',
+          source: meta.source,
           message: String(p.message ?? (code || L('未知错误', 'Unknown error'))),
-          quotaExhausted: code.includes('rate_limit') || code.includes('quota'),
+          code,
+          transient: meta.transient,
+          quotaExhausted: meta.quotaExhausted,
         });
         return;
       }
       default:
         if (!KNOWN_IGNORED_EVENTS.has(type)) {
-          compatAudit.record('kimi', 'unknown-event', `kap:${type}`, p);
+          compatAudit.record('kimi', 'unknown-event', `kap:${type}`, { kind: type } satisfies KapAuditSummary);
         }
     }
   }
@@ -2506,6 +2833,11 @@ export class KimiKapAdapter implements EngineAdapter {
     }
     const phase = p.phase as Json | undefined;
     if (phase?.kind === 'awaiting_approval') {
+      if (this.wire?.interaction === 'interaction') {
+        this.requestPendingInteractions();
+        return;
+      }
+      // legacy / bootstrap（interaction 轴未定但走 legacy 事件）：拉旧 REST 列表。
       // phase 里的 `approval` 只有 `{approvalId, toolCallId}`（引擎 legacyStatus.ts
       // 核实，camelCase；0.36→HEAD 一贯）——**不含** tool_name/action/
       // tool_input_display，出卡所需的字段一个都没有，故这里只把它当「有审批在等」
@@ -2534,58 +2866,38 @@ export class KimiKapAdapter implements EngineAdapter {
     const turnId = this.currentTurn();
     if (type === 'subagent.spawned') {
       const idx = p.swarmIndex == null ? undefined : Number(p.swarmIndex);
-      // 塔 worker/reviewer 的 subagentName 恒为引擎内部 profile slug `tower-worker`
-      //（mirrorAgentRun.emitAgentRunSpawned 把 profileName 直接当 subagentName 下发），
-      // 而 description 恰好是塔自己拼的可读标识 —— worker 为 `${missionId} ${name}: ${title}`、
-      // reviewer 为 `${missionId} review: ${target}`（两版引擎一致，已 git show 对账）。
-      // 故此处只把内部 slug 换成可读词，mission id / 成员名 / 标题三样原样保留，
-      // 让塔的成员卡在对话流里可读、且与行条看板的 mission id 对得上。
-      const rawName = String(p.subagentName ?? L('子代理', 'subagent'));
-      // 塔的 worker/reviewer 在对话流里显示为「塔任务 · <mission id> <名字>: <标题>」。
-      // ⚠ 「在跑几个」**不从这里数**：卡标题经 `L()` 本地化，按字面量匹配会在
-      // 另一种语言下恒为 0。实时计数由 `towerBackground` 经 `tower.members` 投影。
-      const name = rawName === TOWER_WORKER_PROFILE ? L('塔任务', 'Tower task') : rawName;
+      const rawName = p.subagentName == null ? undefined : String(p.subagentName);
       const desc = p.description == null ? '' : String(p.description);
       const parentTc = String(p.parentToolCallId ?? '');
-      // 引擎先 emitAgentRunSpawned、后 registerTask；后台账本必须在 spawned 当场入账。
+      // 五类边界唯一真源（kapSubagentPolicy）：legacy 输出保持既有形态。
+      const policy = decideSubagentPlacement({
+        agentId: id,
+        subagentName: rawName,
+        description: desc,
+        taskDetached: p.runInBackground === true,
+        parentToolCallId: parentTc,
+        parentFrameAgentId: p.parentFrameAgentId == null ? undefined : String(p.parentFrameAgentId),
+        swarmRole: p.swarmRole as 'child' | 'member' | undefined,
+        swarmIndex: idx,
+        parentCardTaken: [...this.subagents.values()].some((v) => v.toolCallId === parentTc),
+        knownParentTool: p.v2 === true ? parentTc !== '' : this.agentToolCalls.has(parentTc),
+        legacy: p.v2 !== true,
+      });
       const spawnResult = this.towerBackground.spawn({
         agentId: id,
-        profile: rawName,
+        profile: rawName ?? '',
         parentToolCallId: parentTc,
         runInBackground: p.runInBackground === true,
-        title: desc || name,
+        title: desc || policy.title,
       });
       if (spawnResult === 'duplicate') return;
       const spawnAccepted = spawnResult === 'accepted';
-      const title = `${idx == null ? '' : `#${String(idx + 1).padStart(2, '0')} `}${name}${desc ? ` · ${desc}` : ''}`;
-      // 归并：前台、非 swarm 成员的子代理与发起它的 Agent 工具卡是同一件事
-      // （spawned 携 parentToolCallId 直指父调用，时序上必在 tool.result 之前）。
-      // 锚到父工具卡后，这条 upsert 只升级标题（子代理 explore → explore · 任务
-      // 描述），进度行、终态摘要、tool.result 全文此后都落在同一张卡上。
-      // 保持独立卡的情形：后台子代理（tool.result 先行返回 task 回执，子代理仍
-      // 长跑，收编会让已完结的卡复活）、swarm 成员（N 子代理共享同一
-      // parentToolCallId，需各自一卡）、嵌套子代理（父调用在另一子代理内部，
-      // 主时间线无此卡）、旧引擎（spawned 无 parentToolCallId）。
-      // 后台派发登记（与 adopt 判定无关）：父工具调用的 tool.result 是派发
-      // 回执而非执行结果，届时改发 receipt 短文案卡（见 tool.result 分支）。
       if (spawnAccepted && p.runInBackground === true && parentTc !== '') this.bgReceiptToolCalls.add(parentTc);
-      // 归并（adopt）：前台与**后台**派发都归并到发起它的 Agent 工具卡 —— 一个子代理
-      // **一张卡**（派发 → 后台运行中 → 过程流 → 结果），与 claude 的形态对齐（claude 的
-      // 卡 key 就是 Agent 工具调用 id，转发帧的 `parent_tool_use_id` 正是它）。
-      // 此前把后台排除在外，同一次派发裂成两张卡（父卡「派发回执」立刻变灰 +
-      // `subagent:<agentId>` 执行卡），用户读成「两个 subagent」（2026-09-21 报障）。
-      // 仍各自一卡的例外（注释里论证过，保持独立）：swarm 成员（N 子代理共享同一
-      // parentToolCallId）、嵌套子代理（父调用在另一子代理内部，主时间线无此卡）、
-      // 旧引擎（spawned 无 parentToolCallId）。
-      // 同一父卡已有打开视图时不再归并（引擎内部重试 / 漏标 swarmIndex 的旧引擎可能让
-      // 一个 Agent 调用派生两个子代理）—— 否则两个子代理往同一张卡上写，先完成的那个
-      // 就把卡收成终态、后一个的过程流继续往上盖（对抗评审 S1）。
-      const parentTaken = parentTc !== '' && [...this.subagents.values()].some((v) => v.toolCallId === parentTc);
-      const adopt = idx == null && parentTc !== '' && !parentTaken && this.agentToolCalls.has(parentTc);
+      const adopt = policy.placement === 'merge-parent';
       const toolCallId = adopt ? parentTc : `subagent:${id}`;
       const view: SubagentView = {
         toolCallId,
-        title,
+        title: policy.title,
         // 子代理模型（spawned 帧自报）——子代理的 token 按它分账；缺席时由统计侧
         // 残差规则归到行模型，绝不丢账。
         ...(p.model == null ? {} : { model: String(p.model) }),
@@ -2595,24 +2907,20 @@ export class KimiKapAdapter implements EngineAdapter {
       };
       if (spawnAccepted) {
         this.subagents.set(id, view);
+        if (p.v2 === true) void this.seedSubagentHistory(id).catch(() => undefined);
       } else {
         this.subagents.get(id)?.stream.close();
         this.subagents.delete(id);
       }
-      // 归并成功即摘掉 agentToolCalls 条目：它的使命（供 adopt 判定）已完成，留着会让
-      // 后台派发的条目在会话生命周期里只增不减（后台派发的回执就是该 toolCallId 唯一的
-      // `tool.result`，"真实结果支路"永远不会替它清；对抗评审次2）。
-      // 代价（有意接受，与 references/03-subagent.md 同步）：视图存活期内同一父卡的第二个
-      // 子代理由 `parentTaken` 挡住；视图**终态收卡删除后**（引擎内部重试）本行已摘掉的条目
-      // 使 `adopt` 为 false → 重试**另开一张独立卡**。重试是新的执行，另开卡不谎报；换来的是
-      // 不必为「重新归并」把条目永久留存（那正是次2 要消灭的无界增长）。
+      // 归并成功即摘掉 agentToolCalls 条目（它的使命已完成；视图存活期内同父第二个
+      // 子代理由 parentCardTaken 挡住，终态后重试另开独立卡是有意接受的行为）。
       if (adopt) this.agentToolCalls.delete(parentTc);
       // 未被失败回执提前判死的卡，终态由后续 subagent.completed/failed 驱动。
       const card = buildToolCard(
         {
           turnId,
           toolCallId: view.toolCallId,
-          title,
+          title: policy.title,
           toolName: 'subagent',
           toolKind: 'task',
           status: spawnAccepted ? 'in_progress' : 'canceled',
@@ -2652,23 +2960,28 @@ export class KimiKapAdapter implements EngineAdapter {
     // 故它没有正文可落 —— 状态位本身就是全部信息（用户中止或引擎取消）。
     const terminal: ToolCallStatus =
       type === 'subagent.completed' ? 'completed' : type === 'subagent.failed' ? 'failed' : 'canceled';
-    // 子代理的 token 消耗也是真实成本 — 并入当前回合统计。
-    // 逐步 usage 已入账的（usageSteps>0）跳过终态 cumulative，防双计；
-    // 终态 usage 不含调用次数，calls 无法回补，保持不增。
-    if (!(view.usageSteps ?? 0)) this.addStepUsage(p.usage as Json | undefined, { model: view.model });
+    // 子代理的 token 也是真实成本：逐步 usage 已入账（usageSteps>0）或 task.usage
+    // 已兜底入账（usageTakenByTask）时跳过终态 cumulative，防双计；calls 不回补。
+    const usage = p.usage as Json | undefined;
+    if (!(view.usageSteps ?? 0) && !view.usageTakenByTask) {
+      this.addStepUsage(usage, { model: view.model });
+      if (p.v2 === true && usage) view.usageTakenByTask = true;
+    }
     const summary =
       type === 'subagent.completed'
         ? String(p.resultSummary ?? '')
         : type === 'subagent.failed'
           ? String(p.error ?? '')
           : '';
+    // v2 摘要全文（契约 225）；legacy 保留既有 2000 截断。
+    const summaryText = p.v2 === true ? summary : summary.length > 2000 ? `${summary.slice(0, 2000)}…` : summary;
     const card = buildToolCard({
       turnId,
       toolCallId: view.toolCallId,
       status: terminal,
       // 空摘要不建 content 键（buildToolContent 对「无任何有值入参」返回 undefined）。
       content: buildToolContent({
-        text: summary ? (summary.length > 2000 ? `${summary.slice(0, 2000)}…` : summary) : undefined,
+        text: summaryText ? summaryText : undefined,
         // **显式翻回**：归并卡在派发期挂过 `receipt:true`（渲染层据此显示「派发回执」），
         // 终态到了必须写 false 才能把标签正名为「结果摘要」—— 三态语义见 toolCard 注释
         //（漏了会让卡永远挂着回执徽标）。
@@ -2684,11 +2997,16 @@ export class KimiKapAdapter implements EngineAdapter {
    *  进度行（节流摘要）保持原样；transcript 是新增的全量过程流，展开后按主对话
    *  同款管线渲染（思考/正文/工具入参/工具结果全留，旧实现把 tool.result 当噪音丢了）。 */
   private onSubagentStream(type: string, p: Json, view: SubagentView): void {
+    if (type === 'subagent.notice') {
+      pushSubagentNotice(view, p);
+      return;
+    }
+    if (type === 'tool.progress') {
+      pushSubagentProgress(view, p);
+      return;
+    }
     if (type === 'assistant.delta' || type === 'thinking.delta') {
-      const delta = String(p.delta ?? '');
-      // 正文/思考：条目续写、8KB 封顶、进度行推导（从正文尾缓冲取末行）、尾沿节流
-      // 全在共享件里；本处只决定「这是哪一种」。
-      view.stream.pushText(delta, { kind: type === 'assistant.delta' ? 'text' : 'think' });
+      pushSubagentText(view, type, p);
       return;
     }
     if (type === 'tool.call.started') {
@@ -2709,7 +3027,7 @@ export class KimiKapAdapter implements EngineAdapter {
       // 入参**不计大小全文**传入（2026-09-23 用户要求数据层去截断；旧口径
       // truncateMiddle 到 2000 已废。共享件本就不截工具文本）。
       view.stream.pushToolCall({
-        text: String(p.name ?? 'tool'),
+        text: displaySummary(p.display) || String(p.name ?? 'tool'),
         input: p.args == null ? '' : JSON.stringify(p.args),
         toolCallId: p.toolCallId == null ? undefined : String(p.toolCallId),
         toolKind: displayView(p.display as Json | undefined).toolKind ?? 'other',
@@ -2727,13 +3045,9 @@ export class KimiKapAdapter implements EngineAdapter {
       return;
     }
     if (type === 'turn.step.completed') {
-      // 子代理逐步 usage 并入回合统计（真实 API 成本）—— 与主 agent 同一条
-      // 三桶映射，防双计的 `usageSteps` 台账留在本处（子代理视图的知识）。
-      const u = p.usage as Json | undefined;
-      if (u) {
-        this.addStepUsage(u, { calls: 1, model: view.model });
-        view.usageSteps = (view.usageSteps ?? 0) + 1;
-      }
+      pushSubagentUsage(view, p, (usage, calls) =>
+        this.addStepUsage(usage, { calls, model: view.model }),
+      );
     }
     // 其余（turn.* 等）不进卡 — 噪音。
   }
@@ -2782,12 +3096,32 @@ export class KimiKapAdapter implements EngineAdapter {
     const taskId = info.taskId == null ? '' : String(info.taskId);
     const towerHandled = this.towerBackground.handleTask(type, info, title);
     if (type === 'background.task.started') {
-      if (!towerHandled) this.bg.register();
+      if (taskId && this.terminalTaskTombstones.has(`g${this.wireGen}:${taskId}`)) return;
+      if (!towerHandled) {
+        if (taskId) this.bg.register(`g${this.wireGen}:${taskId}`, title === undefined ? undefined : { title });
+        else this.bg.register();
+      }
       // taskId → description，等待卡标题据此把裸 id 换成可读名。
       if (taskId && title !== undefined) this.bgTaskNames.set(taskId, title);
       return;
     }
-    if (!towerHandled) this.bg.settle({ title, onUnderflow: 'compensate' });
+    if (!towerHandled) {
+      if (taskId) this.settleKapTask(taskId, title);
+      else this.bg.settle({ title, onUnderflow: 'compensate' });
+    }
+  }
+
+  /** keyed 结算；key 未在 live 且未 tombstone 的孤儿终态回退一次无 key 补偿。 */
+  private settleKapTask(taskId: string, title?: string): void {
+    const key = `g${this.wireGen}:${taskId}`;
+    if (this.terminalTaskTombstones.has(key)) return;
+    this.terminalTaskTombstones.add(key);
+    if (this.terminalTaskTombstones.size > 1024) {
+      const oldest = this.terminalTaskTombstones.values().next().value;
+      if (oldest !== undefined) this.terminalTaskTombstones.delete(oldest);
+    }
+    if (this.bg.settle({ key, title, onUnderflow: 'compensate' })) return;
+    this.bg.settle({ title, onUnderflow: 'compensate' });
   }
 
   /** 账本归零并广播 reset 自愈渲染层（rollback 只发 reset，无发 terminated 的能力
@@ -2901,144 +3235,14 @@ export class KimiKapAdapter implements EngineAdapter {
     if (goal) this.emitGoal(goal);
   }
 
-  /** 附件装配：图片默认内联 base64（KAP image 块）；会撑破
-   *  KAP_INLINE_BUDGET（kap-server fastify 默认 1MiB JSON body 上限，超限
-   *  50001 整回合拒收）的图片改走 POST /files 真上传 + {kind:'file', file_id}
-   *  引用 —— 服务端 resolvePromptMediaFiles 对 file 引用与内联 base64 走同一条
-   *  compressImageForModel 管线（同模型限额、同原件留存），模型收到的像素完全
-   *  一致、零精度损失，而 multipart 通道上限 50MB 远高于 1MiB。其余文件同样经
-   *  POST /files 上传进模型附件通道；上传/读取失败退化为路径附注
-   *（kimi 文件工具接受绝对路径，兜底不丢信息）。 */
-  private async buildContent(text: string, attachments?: string[]): Promise<Json[]> {
-    const blocks: Json[] = [];
-    const notes: string[] = [];
-    const bodyText = await this.spillOversizedText(text);
-    let remaining = KAP_INLINE_BUDGET - Buffer.byteLength(bodyText, 'utf8') - BLOCK_OVERHEAD;
-    for (const path of attachments ?? []) {
-      const mime = inlineImageMime(path);
-      if (mime) {
-        let bytes: Buffer | undefined;
-        try {
-          bytes = readFileSync(path);
-        } catch {
-          /* 读失败 → 退化路径附注 */
-        }
-        if (bytes) {
-          const inlineCost = Math.ceil((bytes.length * 4) / 3) + BLOCK_OVERHEAD;
-          if (inlineCost <= remaining) {
-            blocks.push({
-              type: 'image',
-              source: { kind: 'base64', media_type: mime, data: bytes.toString('base64') },
-            });
-            remaining -= inlineCost;
-            continue;
-          }
-          // 大图不占 JSON body 配额：上传后按 file_id 引用（见函数头注释）。
-          try {
-            const meta = await this.uploadFile(path);
-            const block: Json = { type: 'image', source: { kind: 'file', file_id: meta.id } };
-            blocks.push(block);
-            remaining -= JSON.stringify(block).length;
-            log.debug('engine.kimi', 'image over KAP inline budget — sent as uploaded file ref', {
-              kb: Math.ceil(bytes.length / 1024),
-              name: basename(path),
-            });
-            continue;
-          } catch (err) {
-            compatAudit.record('kimi', 'rejected-method', 'kap files upload', errorMessage(err));
-          }
-        }
-      } else {
-        try {
-          const meta = await this.uploadFile(path);
-          const block: Json = {
-            type: 'file',
-            file_id: meta.id,
-            name: meta.name,
-            media_type: meta.media_type,
-            size: meta.size,
-          };
-          blocks.push(block);
-          remaining -= JSON.stringify(block).length;
-          continue;
-        } catch (err) {
-          compatAudit.record('kimi', 'rejected-method', 'kap files upload', errorMessage(err));
-        }
-      }
-      notes.push(`[附件] ${path}`);
-    }
-    const fullText = notes.length ? `${bodyText}\n\n${notes.join('\n')}` : bodyText;
-    // 空文本也要保留 text 块 —— KAP content 有 min(1) 校验；纯附件消息没有
-    // text 块曾被 kimi ACP / codex 侧拒收（Internal error / 400），不省这一块。
-    if (fullText.trim() || blocks.length === 0) blocks.unshift({ type: 'text', text: fullText });
-    return blocks;
+  /** 附件装配委托（私有 shim：测试仍可覆写 this.uploadFile，旧 6 例注入点继续生效）。 */
+  private buildContent(text: string, attachments?: string[]): Promise<Json[]> {
+    return this.attachments.build(text, attachments, (path) => this.uploadFile(path));
   }
 
-  /** 正文本身超配额（粘贴大段日志等）：整体落盘临时文件、正文换成读取指引 ——
-   *  kimi 读文件工具支持绝对路径 + 分页（FS_READ_MAX_BYTES 10MB/页），信息零损失；
-   *  直接硬发只会被 50001 整回合拒收。写盘失败按原文发，让服务端错误如实暴露。 */
-  private async spillOversizedText(text: string): Promise<string> {
-    const bytes = Buffer.byteLength(text, 'utf8');
-    if (bytes <= KAP_INLINE_BUDGET - BLOCK_OVERHEAD) return text;
-    let file: string;
-    try {
-      const dir = join(tmpdir(), 'cyberslots-kap-payloads');
-      await mkdir(dir, { recursive: true });
-      this.sweepPayloadDir(dir);
-      file = join(dir, `prompt-${Date.now()}-${randomUUID().slice(0, 8)}.txt`);
-      await writeFile(file, text, 'utf8');
-    } catch {
-      // 写盘失败按原文发，让服务端错误如实暴露。
-      return text;
-    }
-    const kb = Math.ceil(bytes / 1024);
-    log.info('engine.kimi', 'prompt text over KAP inline budget — spilled to file', { kb, path: file });
-    return L(
-      `【完整消息已写入本地文件】本条消息约 ${kb}KB，超出 kimi 单条消息上限。请先用读取文件工具完整阅读 ${file}（内容较长时务必分页读完），再严格按其中的要求执行。`,
-      `[Full message written to a local file] This message (~${kb}KB) exceeds kimi's per-message limit. Read ${file} in full with the file-read tool first (page through to the end), then follow its instructions.`,
-    );
-  }
-
-  private payloadSwept = false;
-
-  /** payload 临时目录过期清扫（每实例一次，fire-and-forget；文件名内嵌时间戳）。 */
-  private sweepPayloadDir(dir: string): void {
-    if (this.payloadSwept) return;
-    this.payloadSwept = true;
-    const cutoff = Date.now() - PAYLOAD_RETENTION_MS;
-    void (async () => {
-      for (const name of await readdir(dir).catch(() => [] as string[])) {
-        const ts = Number(/^prompt-(\d+)-/.exec(name)?.[1]);
-        if (ts && ts < cutoff) await rm(join(dir, name), { force: true }).catch(() => undefined);
-      }
-    })().catch(() => undefined);
-  }
-
-  /** multipart 上传（字段名 file，@fastify/multipart 单文件）→ FileMeta
-   *  {id,name,media_type,size}；不走 api()（那边强制 JSON content-type）。 */
-  private async uploadFile(
-    path: string,
-  ): Promise<{ id: string; name: string; media_type: string; size: number }> {
-    const info = this.requireServer();
-    const bytes = readFileSync(path);
-    const fd = new FormData();
-    fd.append('file', new Blob([bytes], { type: guessMime(path) }), basename(path));
-    const res = await fetch(`${info.origin}/api/v1/files`, {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${info.token}` },
-      body: fd,
-    });
-    const env = (await res.json()) as { code?: number; msg?: string; data?: Json };
-    if (env.code !== 0 || !env.data) {
-      throw new Error(`KAP POST /files → ${env.msg ?? `HTTP ${res.status}`} (code ${env.code ?? res.status})`);
-    }
-    const d = env.data;
-    return {
-      id: String(d.id ?? ''),
-      name: String(d.name ?? basename(path)),
-      media_type: String(d.media_type ?? 'application/octet-stream'),
-      size: Number(d.size ?? bytes.length),
-    };
+  /** multipart 上传（委托 KapAttachmentAssembler；保留私有面供旧测试覆写）。 */
+  private uploadFile(path: string): Promise<FileMeta> {
+    return this.attachments.uploadFile(path);
   }
 
   /** REST 请求 + 信封解包（{code,msg,data,request_id,details}，code 0 = 成功）。 */
@@ -3104,33 +3308,9 @@ export class KimiKapAdapter implements EngineAdapter {
   /** 40931/40932 → 用户可见错误事件（prompt / runSkill / compact / fork /
    *  controlGoal 的出口）。其它错误回退既有 classifyError/errorMessage。 */
   private emitApiError(err: unknown, turnId?: number): void {
-    if (isKapApiError(err) && (err.occupied || err.stale)) {
-      if (err.occupied) {
-        const holder = err.holderLabel();
-        this.emit({
-          type: 'error',
-          turnId,
-          source: 'engine',
-          code: 'session-occupied',
-          transient: false,
-          message: L(
-            `会话正被另一个 Kimi Code 进程占用${holder ? `（${holder}）` : ''}，请等对方空闲后重试；确认对方已退出可接管会话。`,
-            `This session is in use by another Kimi Code process${holder ? ` (${holder})` : ''}. Retry after it goes idle, or take over if that process has exited.`,
-          ),
-        });
-      } else {
-        this.emit({
-          type: 'error',
-          turnId,
-          source: 'engine',
-          code: 'session-stale',
-          transient: false,
-          message: L(
-            '会话已被其他客户端更新，请重载后重试。',
-            'This session was updated by another client — reload and retry.',
-          ),
-        });
-      }
+    const lock = describeSessionLockError(err);
+    if (lock) {
+      this.emit({ type: 'error', turnId, source: 'engine', code: lock.code, transient: false, message: lock.message });
       return;
     }
     this.emit({ type: 'error', turnId, source: classifyError(err), message: errorMessage(err) });
@@ -3144,187 +3324,35 @@ export class KimiKapAdapter implements EngineAdapter {
 
 // ------------------------------------------------------------------ utils
 
-/** cyberslots PermissionMode → KAP permission_mode（plan 是独立开关，不在此折叠）。 */
-export function mapModeToKap(mode: PermissionMode): 'manual' | 'auto' | 'yolo' {
-  return mode === 'auto' ? 'auto' : mode === 'yolo' ? 'yolo' : 'manual';
-}
+/** 权限档映射已下沉 kapCommon —— 保留同名导出兼容测试/旧 import。 */
+export { mapKapPerm, mapModeToKap } from './kapCommon';
 
-/** KAP permission_mode → cyberslots PermissionMode（plan 轴独立回传，不在此折叠）。 */
-export function mapKapPerm(permission: string): PermissionMode {
-  if (permission === 'auto') return 'auto';
-  if (permission === 'yolo') return 'yolo';
-  return 'default';
-}
-
-function mapStopReason(reason: string): string {
-  if (reason === 'completed') return 'end_turn';
-  if (reason === 'aborted') return 'cancelled';
-  if (reason === 'failed') return 'error';
-  return reason || 'end_turn';
-}
-
-/** 非图片附件的 MIME 猜测（上传时给 Blob 标类型）。 */
-function guessMime(path: string): string {
-  const ext = extname(path).toLowerCase();
-  return (
-    inlineImageMime(path) ??
-    {
-      '.txt': 'text/plain',
-      '.md': 'text/markdown',
-      '.json': 'application/json',
-      '.csv': 'text/csv',
-      '.pdf': 'application/pdf',
-      '.doc': 'application/msword',
-      '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      '.xls': 'application/vnd.ms-excel',
-      '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      '.html': 'text/html',
-      '.xml': 'application/xml',
-    }[ext] ??
-    'application/octet-stream'
-  );
-}
-
-function stringifyOutput(output: unknown): string | undefined {
-  if (output == null) return undefined;
-  if (typeof output === 'string') return output.length > 4000 ? `${output.slice(0, 4000)}…` : output;
-  try {
-    const s = JSON.stringify(output);
-    return s.length > 4000 ? `${s.slice(0, 4000)}…` : s;
-  } catch {
-    return String(output);
-  }
-}
-
-/** TodoList display → 计划面板条目（对齐 acp-adapter 的 mapTodoStatus：
- *  done → completed，未知状态安全回落 pending）。 */
-function mapTodoEntries(raw: unknown): PlanEntry[] | undefined {
-  if (!Array.isArray(raw) || raw.length === 0) return undefined;
-  return (raw as Json[]).map((item) => {
-    const status = String(item.status ?? 'pending');
+/** 结构化 ToolInputDisplay → 工具卡投影（标题/diff/位置）。
+ *  非 agent_call 分支下沉 kapToolView.displayViewCore；agent_call 必须留在本文件：
+ *  `captureTaskPrompt` 是子代理任务书的唯一真实捕获点（契约 189 / capability parity）。 */
+function displayView(display: Json | undefined): KapToolView {
+  if (display && String(display.kind ?? '') === 'agent_call') {
+    // 任务书 = agent_call 的 display.prompt —— KAP 面上唯一能看到真实派发
+    // 任务文本的地方（args 里没有 prompt，display 是引擎自己投射的展示块）。
+    // **只在本卡自己的 display 上捕获**：swarm 的 N 个成员共享同一
+    // parentToolCallId（onSubagentLifecycle 的 adopt 对 swarmIndex 非空者恒
+    // false，各开 subagent:<id> 独立卡），若在 spawned 分支按父卡复制，每个
+    // 成员卡都会顶着一份父级「并行调查」任务书 —— 明确禁止，故 spawned 分支
+    // 不碰 taskPrompt。
+    // text 与捕获的任务书**同源同规范化**：渲染层靠 `text === taskPrompt` 判定「这份
+    // 文本就是任务书」（去重，不再当结果摘要重复渲染）—— 若这里写未 trim 的原文，
+    // 首尾空白或超 8KB 截断后二者不等，任务书会被重复显示一遍。
+    const captured = captureTaskPrompt(display.prompt);
+    const content: ToolCallContent = { text: captured ? captured.taskPrompt : String(display.prompt ?? '') };
+    if (captured) Object.assign(content, captured);
+    // 类别徽标数据源：display.agent_name = KAP 面上的 agent 类别名（explore…）。
+    const agentType = String(display.agent_name ?? '').trim();
+    if (agentType) content.subagent = { ...content.subagent, agentType };
     return {
-      content: String(item.title ?? ''),
-      status: status === 'done' ? 'completed' : status === 'in_progress' ? 'in_progress' : 'pending',
-    } as PlanEntry;
-  });
-}
-
-/** 结构化 ToolInputDisplay → 工具卡投影（标题/diff/位置）。 */
-function displayView(display: Json | undefined): {
-  title?: string;
-  toolKind?: string;
-  content?: ToolCallContent;
-  locations?: string[];
-} {
-  if (!display) return {};
-  const kind = String(display.kind ?? '');
-  switch (kind) {
-    case 'command':
-      // title 走展示标签（调用侧再清洗）；command 留引擎上报的原始命令行供展开区查。
-      return { title: String(display.command ?? ''), toolKind: 'execute', content: { command: String(display.command ?? '') } };
-    case 'file_io': {
-      const path = String(display.path ?? '');
-      const op = String(display.operation ?? '');
-      const view: ReturnType<typeof displayView> = {
-        title: `${op} ${path}`.trim(),
-        toolKind: op === 'read' ? 'read' : op === 'glob' || op === 'grep' ? 'search' : 'edit',
-        locations: path ? [path] : undefined,
-      };
-      if (display.before != null || display.after != null) {
-        // 行数补算（+N/−N）不在此做：本 content 经 buildToolContent 下发，由 builder
-        // 在 diff 两侧有正文时统一 fillEditCounts（口径与 claude/omp/dsh 同一处）。
-        view.content = {
-          diff: {
-            path,
-            oldText: display.before == null ? undefined : String(display.before),
-            newText: display.after == null ? undefined : String(display.after),
-          },
-        };
-      }
-      return view;
-    }
-    case 'diff': {
-      const path = String(display.path ?? '');
-      // 同上：行数补算交给下游 buildToolContent。
-      const content: ToolCallContent = {
-        diff: { path, oldText: String(display.before ?? ''), newText: String(display.after ?? '') },
-      };
-      return {
-        title: `edit ${path}`,
-        toolKind: 'edit',
-        locations: path ? [path] : undefined,
-        content,
-      };
-    }
-    case 'search':
-      return { title: `search ${String(display.query ?? '')}`, toolKind: 'search' };
-    case 'url_fetch':
-      return { title: String(display.url ?? ''), toolKind: 'fetch' };
-    case 'agent_call': {
-      // 任务书 = agent_call 的 display.prompt —— KAP 面上唯一能看到真实派发
-      // 任务文本的地方（args 里没有 prompt，display 是引擎自己投射的展示块）。
-      // **只在本卡自己的 display 上捕获**：swarm 的 N 个成员共享同一
-      // parentToolCallId（onSubagentLifecycle 的 adopt 对 swarmIndex 非空者恒
-      // false，各开 subagent:<id> 独立卡），若在 spawned 分支按父卡复制，每个
-      // 成员卡都会顶着一份父级「并行调查」任务书 —— 明确禁止，故 spawned 分支
-      // 不碰 taskPrompt。
-      // text 与捕获的任务书**同源同规范化**：渲染层靠 `text === taskPrompt` 判定「这份
-      // 文本就是任务书」（去重，不再当结果摘要重复渲染）—— 若这里写未 trim 的原文，
-      // 首尾空白或超 8KB 截断后二者不等，任务书会被重复显示一遍。
-      const captured = captureTaskPrompt(display.prompt);
-      const content: ToolCallContent = { text: captured ? captured.taskPrompt : String(display.prompt ?? '') };
-      if (captured) Object.assign(content, captured);
-      // 类别徽标数据源：display.agent_name = KAP 面上的 agent 类别名（explore…）。
-      const agentType = String(display.agent_name ?? '').trim();
-      if (agentType) content.subagent = { ...content.subagent, agentType };
-      return {
-        title: `${L('子代理', 'Subagent')} ${String(display.agent_name ?? '')}`,
-        toolKind: 'task',
-        content,
-      };
-    }
-    case 'skill_call':
-      return { title: `skill ${String(display.skill_name ?? '')}` };
-    case 'plan_review':
-      return { title: L('计划评审', 'Plan review'), content: { text: String(display.plan ?? '') } };
-    case 'goal_start':
-      return { title: `${L('Goal 启动确认：', 'Goal start confirmation: ')}${cleanGoalObjective(String(display.objective ?? ''))}` };
-    default:
-      return {};
+      title: `${L('子代理', 'Subagent')} ${String(display.agent_name ?? '')}`,
+      toolKind: 'task',
+      content,
+    };
   }
-}
-
-/** display 块的单行摘要（审批卡标题用）。 */
-function displaySummary(raw: unknown): string {
-  if (raw == null) return '';
-  if (typeof raw === 'string') return raw;
-  if (typeof raw !== 'object') return String(raw);
-  const d = raw as Json;
-  const kind = String(d.kind ?? '');
-  if (kind === 'command') return String(d.command ?? '');
-  if (kind === 'file_io') return `${String(d.operation ?? '')} ${String(d.path ?? '')}`.trim();
-  if (kind === 'diff') return `edit ${String(d.path ?? '')}`;
-  if (kind === 'search') return `search ${String(d.query ?? '')}`;
-  if (kind === 'url_fetch') return String(d.url ?? '');
-  if (kind === 'agent_call') return `${L('子代理', 'Subagent')} ${String(d.agent_name ?? '')}`;
-  if (kind === 'skill_call') return `skill ${String(d.skill_name ?? '')}`;
-  if (kind === 'plan_review') return L('退出计划评审', 'Exit plan review');
-  if (kind === 'goal_start') return `${L('启动 Goal：', 'Start Goal: ')}${cleanGoalObjective(String(d.objective ?? ''))}`;
-  return kind;
-}
-
-/** 非数组对象 → 可安全按键读取的字典（同 KapServerHost 的 asRecord 口径）。 */
-function asRecord(v: unknown): Record<string, unknown> | undefined {
-  return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
-}
-
-function classifyError(err: unknown): 'client' | 'engine' | 'provider' {
-  const msg = errorMessage(err).toLowerCase();
-  if (msg.includes('auth') || msg.includes('401')) return 'provider';
-  if (msg.includes('timeout') || msg.includes('fetch failed') || msg.includes('econnrefused')) return 'client';
-  return 'engine';
-}
-
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
+  return displayViewCore(display);
 }

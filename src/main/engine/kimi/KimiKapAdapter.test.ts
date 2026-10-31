@@ -9,11 +9,16 @@
  * syncModeFromEngine 驱动回声（同 OmpAdapter.test.ts 风格）。
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { WebSocketServer } from 'ws';
+import type { AddressInfo } from 'node:net';
 
 import type { EngineEvent, PermissionMode } from '@shared/types';
 import { compatAudit } from '../compatAudit';
 import { KapApiError, KimiKapAdapter, mapKapPerm, mapModeToKap } from './KimiKapAdapter';
 import type { KapServerHost } from './KapServerHost';
+import { KapTranscriptStore } from './kapTranscriptStore';
+import { KapSubagentHistory } from './kapSubagentHistory';
+import { KapTranscriptCatchup } from './kapCommon';
 
 type Json = Record<string, unknown>;
 
@@ -3055,5 +3060,1040 @@ describe('KimiKapAdapter KapApiError / 40931 退避', () => {
     expect(internals.questionSteps.size).toBe(0);
     expect(internals.questionFlows.size).toBe(0);
     await adapter.dispose();
+  });
+});
+
+// ------------------------------------------------- v2 接线（transcript / interaction）
+/**
+ * KAP >=2.4 的 v2 接线行为锚点：扁平 interaction 帧单卡入口、transcript.reset/ops
+ * 经 transcript ingress 翻译成既有内部事件、v2 下 legacy agent 事件丢弃。
+ * 旧 legacy 用例全部保留（上方原 describe），本组只证明新入口不是死代码。
+ */
+type V2Internals = {
+  wire?: Json;
+  onWsMessage(msg: Json): void;
+};
+
+function makeV2Adapter(opts?: { unattended?: boolean }): {
+  adapter: KimiKapAdapter;
+  as: AdapterInternals & V2Internals;
+  events: EngineEvent[];
+  calls: ApiCall[];
+} {
+  const base = makeAdapter(opts);
+  const as = base.as as AdapterInternals & V2Internals;
+  as.wire = {
+    transport: 'v2',
+    events: 'transcript',
+    interaction: 'interaction',
+    source: 'meta',
+    gen: 1,
+  };
+  return { ...base, as };
+}
+
+const interactionFrame = (over: Json): Json => ({
+  type: 'interaction',
+  session_id: 'sess-1',
+  agent_id: 'main',
+  event_created_at: '2026-10-30T00:00:00.000Z',
+  status: 'pending',
+  kind: 'approval',
+  ...over,
+});
+
+describe('KimiKapAdapter v2 interaction 帧（单卡入口）', () => {
+  it('pending approval → 出卡；重复帧幂等；ended 收卡', async () => {
+    const { adapter, as, events } = makeV2Adapter();
+    const frame = interactionFrame({
+      interaction_id: 'int-a1',
+      request: {
+        tool_name: 'Shell',
+        action: 'execute',
+        tool_input_display: { kind: 'command', command: 'rm -rf tmp' },
+      },
+    });
+    as.onWsMessage(frame);
+    const reqs = events.filter(
+      (e): e is Extract<EngineEvent, { type: 'permission.request' }> => e.type === 'permission.request',
+    );
+    expect(reqs).toHaveLength(1);
+    expect(reqs[0]!.requestId).toBe('int-a1');
+    expect(reqs[0]!.title).toContain('Shell');
+    // 同 id 重发（重订阅回放）不得重复出卡。
+    as.onWsMessage(frame);
+    expect(events.filter((e) => e.type === 'permission.request')).toHaveLength(1);
+    events.length = 0;
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'int-a1',
+        status: 'ended',
+        kind: 'approval',
+        outcome: 'approved',
+      }),
+    );
+    const resolved = events.filter(
+      (e): e is Extract<EngineEvent, { type: 'permission.resolved' }> => e.type === 'permission.resolved',
+    );
+    expect(resolved.map((e) => e.requestId)).toEqual(['int-a1']);
+    await adapter.dispose();
+  });
+
+  it('question flow：answers 键 = question.id（q_0），一次 POST /interactions', async () => {
+    const { adapter, as, calls } = makeV2Adapter();
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'int-q1',
+        kind: 'question',
+        request: {
+          questions: [
+            {
+              id: 'q_0',
+              question: '选一个',
+              multi_select: false,
+              options: [{ id: 'opt_0_0', label: 'A' }],
+            },
+          ],
+        },
+      }),
+    );
+    adapter.answerPermission('int-q1#0', 'opt_0_0');
+    await new Promise((r) => setTimeout(r, 0));
+    const call = calls.find((c) => c.path === '/interactions/int-q1');
+    expect(call?.body).toEqual({
+      kind: 'question',
+      answers: { q_0: { kind: 'single', option_id: 'opt_0_0' } },
+      method: 'click',
+    });
+    await adapter.dispose();
+  });
+
+  it('question 关闭（无选项无答案）→ dismissed，不冒充 skipped', async () => {
+    const { adapter, as, calls } = makeV2Adapter();
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'int-q2',
+        kind: 'question',
+        request: { questions: [{ id: 'q_0', question: '选一个', options: [{ id: 'opt_0_0', label: 'A' }] }] },
+      }),
+    );
+    adapter.answerPermission('int-q2#0');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(calls.find((c) => c.path === '/interactions/int-q2')?.body).toEqual({
+      kind: 'question',
+      dismissed: true,
+    });
+    await adapter.dispose();
+  });
+});
+
+describe('KimiKapAdapter v2 transcript 帧（既有事件词汇）', () => {
+  it('reset 只播种 + ops 投影 turn/step/text；v2 下 legacy 事件丢弃', async () => {
+    const { adapter, as, events } = makeV2Adapter();
+    as.onWsMessage({
+      type: 'transcript.reset',
+      session_id: 'sess-1',
+      seq: 1,
+      payload: {
+        type: 'transcript.reset',
+        agent_id: 'main',
+        seq: 1,
+        snapshot: {
+          items: [],
+          tasks: [],
+          interactions: [],
+          attachments: [],
+          todos: [],
+          prompts: [],
+          meta: { activity: 'idle' },
+        },
+      },
+    });
+    // reset 空 items 不回放任何正文。
+    expect(events.some((e) => e.type === 'text.delta')).toBe(false);
+    as.onWsMessage({
+      type: 'transcript.ops',
+      session_id: 'sess-1',
+      seq: 2,
+      payload: {
+        type: 'transcript.ops',
+        agent_id: 'main',
+        seq: 2,
+        ops: [
+          {
+            op: 'turn.upsert',
+            turn: {
+              kind: 'turn',
+              turnId: 't1',
+              ordinal: 1,
+              state: 'running',
+              origin: { kind: 'user' },
+              steps: [],
+              triggerPromptId: 'p1',
+            },
+          },
+          {
+            op: 'step.upsert',
+            turnId: 't1',
+            step: { kind: 'step', stepId: 's1', turnId: 't1', ordinal: 1, state: 'running', frames: [] },
+          },
+          {
+            op: 'frame.upsert',
+            turnId: 't1',
+            stepId: 's1',
+            frame: { kind: 'text', frameId: 'f1', text: 'hello v2', role: 'assistant' },
+          },
+        ],
+      },
+    });
+    expect(events.some((e) => e.type === 'turn.started')).toBe(true);
+    const deltas = events.filter((e): e is Extract<EngineEvent, { type: 'text.delta' }> => e.type === 'text.delta');
+    expect(deltas.map((e) => e.text)).toEqual(['hello v2']);
+    // v2 下 legacy agent 事件（带 seq）必须被丢弃，不得二次投影。
+    as.onWsMessage({ type: 'assistant.delta', session_id: 'sess-1', seq: 3, payload: { delta: 'legacy-dup' } });
+    expect(
+      events.filter((e): e is Extract<EngineEvent, { type: 'text.delta' }> => e.type === 'text.delta').map((e) => e.text),
+    ).toEqual(['hello v2']);
+    await adapter.dispose();
+  });
+
+  it('v2 子代理：父工具帧 agentRefs + task.upsert → 归并父卡（policy 单点）', async () => {
+    const { adapter, as, events } = makeV2Adapter();
+    as.onWsMessage({
+      type: 'transcript.ops',
+      session_id: 'sess-1',
+      seq: 1,
+      payload: {
+        type: 'transcript.ops',
+        agent_id: 'main',
+        seq: 1,
+        ops: [
+          {
+            op: 'turn.upsert',
+            turn: {
+              kind: 'turn',
+              turnId: 't1',
+              ordinal: 1,
+              state: 'running',
+              origin: { kind: 'user' },
+              steps: [],
+            },
+          },
+          {
+            op: 'step.upsert',
+            turnId: 't1',
+            step: { kind: 'step', stepId: 's1', turnId: 't1', ordinal: 1, state: 'running', frames: [] },
+          },
+          {
+            op: 'frame.upsert',
+            turnId: 't1',
+            stepId: 's1',
+            frame: {
+              kind: 'tool',
+              frameId: 'f-tool',
+              toolCallId: 'tc-parent',
+              name: 'Agent',
+              state: 'running',
+              display: { kind: 'agent_call', agent_name: 'explore', prompt: '查证' },
+              agentRefs: [{ agentId: 'child1', role: 'child' }],
+            },
+          },
+          {
+            op: 'task.upsert',
+            task: {
+              taskId: 'task1',
+              kind: 'subagent',
+              state: 'running',
+              detached: false,
+              description: '子任务',
+              agentId: 'child1',
+              outputTail: '',
+            },
+          },
+        ],
+      },
+    });
+    const cards = events.filter(
+      (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert',
+    );
+    const subCard = cards.filter((c) => c.toolCallId === 'tc-parent' && c.toolKind === 'task').at(-1);
+    expect(subCard).toBeTruthy();
+    expect(subCard!.title).toBe('explore · 子任务');
+    await adapter.dispose();
+  });
+});
+
+// ------------------------------------------------- W5 红队 blocking 回归锚点
+type FakeSocket = {
+  readyState: number;
+  sent: string[];
+  closed: boolean;
+  send(data: string): void;
+  close(): void;
+};
+const fakeSocket = (): FakeSocket => ({
+  readyState: 1,
+  sent: [],
+  closed: false,
+  send(data) {
+    this.sent.push(String(data));
+  },
+  close() {
+    this.closed = true;
+  },
+});
+
+function makeWireAdapter(version: string, buffer = true): {
+  adapter: KimiKapAdapter;
+  as: AdapterInternals & {
+    wireGen: number;
+    wire?: Json;
+    ws?: FakeSocket;
+    serverHello?: Json;
+    lastMeta?: Json;
+    legacyFallbackGen?: number;
+    subscriptions: { onPrompt(): void };
+    onAckFrame(p: Json, id: string): void;
+    onServerHello(msg: Json): void;
+    onWsMessage(msg: Json): void;
+    attachedAt: number;
+  };
+  events: EngineEvent[];
+  calls: ApiCall[];
+  socket: FakeSocket;
+} {
+  const base = makeAdapter();
+  const as = base.as as unknown as ReturnType<typeof makeWireAdapter>['as'];
+  as.lastMeta = {
+    serverVersion: version,
+    serverId: 'srv-1',
+    startedAt: '2026-10-30T00:00:00.000Z',
+    capabilities: {},
+    fetchedAt: Date.now(),
+  };
+  as.wireGen = 1;
+  as.serverHello = { protocolVersion: 2, ...(buffer ? { maxEventBufferSize: 1000 } : {}) };
+  const socket = fakeSocket();
+  as.ws = socket;
+  as.onServerHello({
+    type: 'server_hello',
+    payload: { protocol_version: 2, ...(buffer ? { max_event_buffer_size: 1000 } : {}) },
+  });
+  return { ...base, as, socket };
+}
+
+describe('KimiKapAdapter v2 握手 / subscribe 2s ack 看护（B2/B3/M7）', () => {
+  it('close-before-hello：connectWs 必须 reject，不得永久挂起（B2）', async () => {
+    const wss = new WebSocketServer({ port: 0 });
+    await new Promise<void>((resolve) => {
+      if (wss.address()) resolve();
+      else wss.once('listening', () => resolve());
+    });
+    const port = (wss.address() as AddressInfo).port;
+    wss.once('connection', (ws) => ws.close());
+    const adapter = new KimiKapAdapter({ host: {} as KapServerHost, cwd: '.' }, () => undefined);
+    const as = adapter as unknown as {
+      server?: { origin: string; token: string; gen: number };
+      sessionId: string;
+      connectWs(): Promise<void>;
+    };
+    as.server = { origin: `http://127.0.0.1:${port}`, token: 't', gen: 1 };
+    as.sessionId = 'sess-1';
+    await expect(as.connectWs()).rejects.toThrow(/server_hello/);
+    await adapter.dispose();
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+  });
+
+  it('2.4.1 ack 2s 无响应 → 一次性 legacy 降级（notice + close）', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, events, socket } = makeWireAdapter('2.4.1', true);
+      expect(JSON.parse(socket.sent[0]!).type).toBe('subscribe_v2');
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(socket.closed).toBe(true);
+      expect(notices(events).some((n) => n.text.includes('legacy'))).toBe(true);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('2.5 ack 2s 无响应 → 重试一次后显式 error（不降级 legacy）', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events, socket } = makeWireAdapter('2.5.0-canary', true);
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(socket.sent.filter((x) => JSON.parse(x).type === 'subscribe_v2')).toHaveLength(2);
+      expect(events.some((e) => e.type === 'error')).toBe(false);
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(events.some((e) => e.type === 'error')).toBe(true);
+      expect(as.legacyFallbackGen).toBeUndefined();
+      expect(socket.closed).toBe(false);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('2.4.1 ack 显式拒绝（code:1）→ 同代次一次性 legacy 降级', () => {
+    const { adapter, events, socket } = makeWireAdapter('2.4.1', true);
+    (adapter as unknown as { onAckFrame(p: Json, id: string): void }).onAckFrame({ code: 1 }, 'ack-1');
+    expect(socket.closed).toBe(true);
+    expect(notices(events).some((n) => n.text.includes('legacy'))).toBe(true);
+  });
+
+  it('2.4.0 ack 成功但首个 prompt 后 2s 无 transcript → 一次性 legacy 降级', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events, socket } = makeWireAdapter('2.4.0', true);
+      expect(JSON.parse(socket.sent[0]!).type).toBe('subscribe_v2');
+      as.onAckFrame({ accepted: ['sess-1'] }, 'ack-1');
+      as.subscriptions.onPrompt();
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(socket.closed).toBe(true);
+      expect(notices(events).some((n) => n.text.includes('legacy'))).toBe(true);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('v2 not_found 重试两次后显式 error + 终止，不静默', async () => {
+    const { adapter, as, events } = makeWireAdapter('2.5.0-canary', true);
+    as.api = async (method, path) => {
+      if (method === 'GET' && path.startsWith('/sessions/sess-1')) return { archived: false };
+      return {};
+    };
+    for (let i = 0; i < 3; i += 1) {
+      as.onAckFrame({ not_found: ['sess-1'] }, `ack-${i}`);
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    expect(events.some((e) => e.type === 'error' && e.message.includes('会话'))).toBe(true);
+    expect((as as unknown as { terminatedByEngine: boolean }).terminatedByEngine).toBe(true);
+    await adapter.dispose();
+  });
+});
+
+describe('KimiKapAdapter 对账/状态/收卡/reset 差分（B4/B5/B6/B7/B8）', () => {
+  it('B4：session GET 抛错或缺 main_turn_active 字段时保持 active（不误收）', async () => {
+    for (const sess of [undefined, {}] as const) {
+      const { adapter, as } = makeEventAdapter();
+      let settled = false;
+      const done = new Promise<string>((resolve) => {
+        (as as unknown as { active: unknown }).active = {
+          promptId: 'msg-plain-1',
+          localTurn: 1,
+          resolve,
+          turnFloor: undefined,
+          submitDone: true,
+        };
+      }).then((r) => {
+        settled = true;
+        return r;
+      });
+      as.api = async (method, path) => {
+        if (path.endsWith('/prompts')) return { active: null, queued: [] };
+        if (path === '/sessions/sess-1') {
+          if (sess === undefined) throw new Error('transient network');
+          return sess;
+        }
+        return {};
+      };
+      await (as as unknown as { reconcileActivePrompt(): Promise<void> }).reconcileActivePrompt();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(settled).toBe(false);
+      await adapter.dispose();
+      await done;
+    }
+  });
+
+  it('B5：v2 approval 应答成功且 active 在 → session.status=running', async () => {
+    const { adapter, as, events } = makeV2Adapter();
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'int-a1',
+        request: { tool_name: 'Shell', action: 'execute', tool_input_display: { kind: 'command', command: 'ls' } },
+      }),
+    );
+    (as as unknown as { active: unknown }).active = {
+      promptId: 'p1',
+      localTurn: 1,
+      resolve: () => undefined,
+      turnFloor: undefined,
+      submitDone: true,
+    };
+    adapter.answerPermission('int-a1', 'approve');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === 'int-a1')).toBe(true);
+    expect(events.filter((e) => e.type === 'session.status').map((e) => e.status)).toEqual(['awaiting', 'running']);
+    await adapter.dispose();
+  });
+
+  it('B5：v2 question 最后一答成功且 active 在 → running；跨宿主 ended 同口径', async () => {
+    const { adapter, as, events } = makeV2Adapter();
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'int-q1',
+        kind: 'question',
+        request: { questions: [{ id: 'q_0', question: '选一个', options: [{ id: 'opt_0_0', label: 'A' }] }] },
+      }),
+    );
+    (as as unknown as { active: unknown }).active = {
+      promptId: 'p1',
+      localTurn: 1,
+      resolve: () => undefined,
+      turnFloor: undefined,
+      submitDone: true,
+    };
+    adapter.answerPermission('int-q1#0', 'opt_0_0');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(events.filter((e) => e.type === 'session.status').map((e) => e.status)).toEqual(['awaiting', 'running']);
+
+    events.length = 0;
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'int-a2',
+        request: { tool_name: 'Shell', action: 'execute', tool_input_display: { kind: 'command', command: 'pwd' } },
+      }),
+    );
+    as.onWsMessage(interactionFrame({ interaction_id: 'int-a2', status: 'ended', kind: 'approval', outcome: 'approved' }));
+    expect(events.filter((e) => e.type === 'session.status').map((e) => e.status)).toEqual(['awaiting', 'running']);
+    await adapter.dispose();
+  });
+
+  it('M4：审批过期只提示不静默 resolved，且 watchdog 恢复（不永久 pause）', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-10-30T00:00:00.000Z'));
+    try {
+      const { adapter, as, events } = makeV2Adapter();
+      const watchdog = (as as unknown as { turnWatchdog: { pause(): void; resume(): void } }).turnWatchdog;
+      const pause = vi.spyOn(watchdog, 'pause');
+      const resume = vi.spyOn(watchdog, 'resume');
+      as.onWsMessage(
+        interactionFrame({
+          interaction_id: 'int-exp',
+          request: {
+            tool_name: 'Shell',
+            action: 'execute',
+            tool_input_display: { kind: 'command', command: 'ls' },
+            expires_at: '2026-10-30T00:00:01.000Z',
+          },
+        }),
+      );
+      expect(pause).toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(resume).toHaveBeenCalled();
+      expect((as as unknown as { pendingApprovals: Set<string> }).pendingApprovals.has('int-exp')).toBe(true);
+      expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === 'int-exp')).toBe(false);
+      expect(notices(events).some((n) => n.text.includes('时限'))).toBe(true);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('B6：transcript.reset 空快照收掉本地 pending 卡；interactionIngress.resetAll 同样收卡', async () => {
+    const { adapter, as, events } = makeV2Adapter();
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'int-b1',
+        request: { tool_name: 'Shell', action: 'execute', tool_input_display: { kind: 'command', command: 'ls' } },
+      }),
+    );
+    expect((as as unknown as { pendingApprovals: Set<string> }).pendingApprovals.has('int-b1')).toBe(true);
+    events.length = 0;
+    as.onWsMessage({
+      type: 'transcript.reset',
+      session_id: 'sess-1',
+      seq: 1,
+      payload: {
+        type: 'transcript.reset',
+        agent_id: 'main',
+        seq: 1,
+        snapshot: { items: [], tasks: [], interactions: [], attachments: [], todos: [], prompts: [], meta: { activity: 'idle' } },
+      },
+    });
+    expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === 'int-b1')).toBe(true);
+    expect((as as unknown as { pendingApprovals: Set<string> }).pendingApprovals.size).toBe(0);
+
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'int-b2',
+        request: { tool_name: 'Shell', action: 'execute', tool_input_display: { kind: 'command', command: 'ls' } },
+      }),
+    );
+    events.length = 0;
+    (as as unknown as { interactionIngress: { resetAll(): void } }).interactionIngress.resetAll();
+    expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === 'int-b2')).toBe(true);
+    expect((as as unknown as { pendingApprovals: Set<string> }).pendingApprovals.size).toBe(0);
+    await adapter.dispose();
+  });
+
+  it('B6：ingress 换代丢状态后，同 id ended 仍按 adapter 已知卡收掉', async () => {
+    const { adapter, as, events } = makeV2Adapter();
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'int-b3',
+        request: { tool_name: 'Shell', action: 'execute', tool_input_display: { kind: 'command', command: 'ls' } },
+      }),
+    );
+    const ingress = (as as unknown as {
+      interactionIngress: {
+        approvals: Map<string, unknown>;
+        kinds: Map<string, unknown>;
+        frameCounts: Map<string, unknown>;
+      };
+    }).interactionIngress;
+    ingress.approvals.clear();
+    ingress.kinds.clear();
+    ingress.frameCounts.clear();
+    events.length = 0;
+    as.onWsMessage(interactionFrame({ interaction_id: 'int-b3', status: 'ended', kind: 'approval', outcome: 'approved' }));
+    expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === 'int-b3')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('B7：reset 前本地 cron live turn → 2s 后 turn.ended(background)', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeV2Adapter();
+      as.onWsMessage({
+        type: 'transcript.ops',
+        session_id: 'sess-1',
+        seq: 1,
+        payload: {
+          type: 'transcript.ops',
+          agent_id: 'main',
+          seq: 1,
+          ops: [
+            { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't1', ordinal: 1, state: 'running', origin: { kind: 'cron' }, steps: [] } },
+            { op: 'step.upsert', turnId: 't1', step: { kind: 'step', stepId: 't1.1', turnId: 't1', ordinal: 1, state: 'running', frames: [] } },
+          ],
+        },
+      });
+      expect(events.some((e) => e.type === 'turn.started')).toBe(true);
+      events.length = 0;
+      as.onWsMessage({
+        type: 'transcript.reset',
+        session_id: 'sess-1',
+        seq: 2,
+        payload: {
+          type: 'transcript.reset',
+          agent_id: 'main',
+          seq: 2,
+          snapshot: { items: [], tasks: [], interactions: [], attachments: [], todos: [], prompts: [], meta: { activity: 'idle' } },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(events.some((e) => e.type === 'turn.ended' && e.stopReason === 'background')).toBe(true);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('B7：reset 快照缺失 running detached task → 2s 后 background.task.terminated', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeV2Adapter();
+      as.onWsMessage({
+        type: 'transcript.ops',
+        session_id: 'sess-1',
+        seq: 1,
+        payload: {
+          type: 'transcript.ops',
+          agent_id: 'main',
+          seq: 1,
+          ops: [
+            {
+              op: 'task.upsert',
+              task: { taskId: 'task-bg', kind: 'shell', state: 'running', detached: true, description: '后台 shell', outputTail: '' },
+            },
+          ],
+        },
+      });
+      expect(events.some((e) => e.type === 'background.status' && e.change === 'started')).toBe(true);
+      events.length = 0;
+      as.onWsMessage({
+        type: 'transcript.reset',
+        session_id: 'sess-1',
+        seq: 2,
+        payload: {
+          type: 'transcript.reset',
+          agent_id: 'main',
+          seq: 2,
+          snapshot: { items: [], tasks: [], interactions: [], attachments: [], todos: [], prompts: [], meta: { activity: 'idle' } },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(events.some((e) => e.type === 'background.status' && e.change === 'terminated')).toBe(true);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('B1：冷 reset 无 parentRef task → 750ms 出卡；再次 reset 缺失 → 2s 收卡', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeV2Adapter();
+      const resetWith = (tasks: unknown[]): void =>
+        as.onWsMessage({
+          type: 'transcript.reset',
+          session_id: 'sess-1',
+          seq: 1,
+          payload: {
+            type: 'transcript.reset',
+            agent_id: 'main',
+            seq: 1,
+            snapshot: { items: [], tasks, interactions: [], attachments: [], todos: [], prompts: [], meta: { activity: 'idle' } },
+          },
+        });
+      resetWith([
+        { taskId: 'task-cold', kind: 'subagent', state: 'running', detached: false, description: '冷启动子代理', agentId: 'child-cold', outputTail: '' },
+      ]);
+      const cards = (): Array<Extract<EngineEvent, { type: 'tool.upsert' }>> =>
+        events.filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert');
+      expect(cards().some((e) => e.toolCallId === 'subagent:child-cold')).toBe(false);
+      await vi.advanceTimersByTimeAsync(750);
+      expect(cards().some((e) => e.toolCallId === 'subagent:child-cold' && e.status === 'in_progress')).toBe(true);
+      events.length = 0;
+      resetWith([]);
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(cards().some((e) => e.toolCallId === 'subagent:child-cold' && e.status === 'failed')).toBe(true);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('B7：reset 前 compaction live → 2s 后 compaction.cancelled（compactTurn 收尾）', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeV2Adapter();
+      as.onWsMessage({
+        type: 'transcript.ops',
+        session_id: 'sess-1',
+        seq: 1,
+        payload: {
+          type: 'transcript.ops',
+          agent_id: 'main',
+          seq: 1,
+          ops: [{ op: 'marker.upsert', item: { kind: 'marker', markerId: 'cmp-1', marker: 'compaction', payload: { phase: 'started' } } }],
+        },
+      });
+      expect((as as unknown as { compactTurn?: number }).compactTurn).toBeDefined();
+      events.length = 0;
+      as.onWsMessage({
+        type: 'transcript.reset',
+        session_id: 'sess-1',
+        seq: 2,
+        payload: {
+          type: 'transcript.reset',
+          agent_id: 'main',
+          seq: 2,
+          snapshot: { items: [], tasks: [], interactions: [], attachments: [], todos: [], prompts: [], meta: { activity: 'idle' } },
+        },
+      });
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(events.some((e) => e.type === 'turn.ended' && e.backgroundKind === 'compact')).toBe(true);
+      expect((as as unknown as { compactTurn?: number }).compactTurn).toBeUndefined();
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('B4：seq gap 只按 agent catch-up；child 跳号不清 main 水位/状态', async () => {
+    const { adapter, as, events } = makeV2Adapter();
+    const calls: string[] = [];
+    as.api = async (_method, path) => {
+      calls.push(path);
+      if (path.includes('/transcript/ops')) return { complete: true, ops: [], seq: 9 };
+      return {};
+    };
+    const ops = (agentId: string, seq: number, frames: Json[]): Json => ({
+      type: 'transcript.ops',
+      session_id: 'sess-1',
+      seq,
+      payload: {
+        type: 'transcript.ops',
+        agent_id: agentId,
+        seq,
+        ops: [
+          { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't1', ordinal: 1, state: 'running', origin: { kind: 'user' }, steps: [] } },
+          { op: 'step.upsert', turnId: 't1', step: { kind: 'step', stepId: 't1.1', turnId: 't1', ordinal: 1, state: 'running', frames: [] } },
+          ...frames,
+        ],
+      },
+    });
+    as.onWsMessage(ops('main', 1, [{ op: 'frame.upsert', turnId: 't1', stepId: 't1.1', frame: { kind: 'text', frameId: 't1.1.f1', text: 'MAIN', role: 'assistant' } }]));
+    as.onWsMessage(ops('child', 1, [{ op: 'frame.upsert', turnId: 't1', stepId: 't1.1', frame: { kind: 'text', frameId: 't1.1.f2', text: 'CHILD', role: 'assistant' } }]));
+    const ingress = (as as unknown as { transcriptIngress: { watermarkFor(id: string): number | undefined } }).transcriptIngress;
+    const mainWatermark = ingress.watermarkFor('main');
+    events.length = 0;
+    as.onWsMessage({ type: 'transcript.ops', session_id: 'sess-1', seq: 5, payload: { type: 'transcript.ops', agent_id: 'child', seq: 5, ops: [] } });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls.some((p) => p.includes('agent_id=child') && p.includes('/transcript/ops'))).toBe(true);
+    expect(ingress.watermarkFor('main')).toBe(mainWatermark);
+    expect(calls.some((p) => p.includes('agent_id=main'))).toBe(false);
+    as.onWsMessage(ops('main', 5, []));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(calls.some((p) => p.includes('agent_id=main') && p.includes('/transcript/ops'))).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('B8：ISO startedAt 冷启动 turn.upsert 不启动，首个 live step 才 turn.started', async () => {
+    const { adapter, as, events } = makeV2Adapter();
+    (as as unknown as { attachedAt: number }).attachedAt = Date.parse('2026-10-30T12:00:00.000Z');
+    as.onWsMessage({
+      type: 'transcript.reset',
+      session_id: 'sess-1',
+      seq: 1,
+      payload: {
+        type: 'transcript.reset',
+        agent_id: 'main',
+        seq: 1,
+        snapshot: {
+          items: [],
+          tasks: [],
+          interactions: [],
+          attachments: [],
+          todos: [],
+          prompts: [],
+          meta: { activity: 'turn', agent: { phase: { kind: 'running', turnId: 1, step: 1, stepId: 't1.1', since: 1 } } },
+        },
+      },
+    });
+    as.onWsMessage({
+      type: 'transcript.ops',
+      session_id: 'sess-1',
+      seq: 2,
+      payload: {
+        type: 'transcript.ops',
+        agent_id: 'main',
+        seq: 2,
+        ops: [
+          {
+            op: 'turn.upsert',
+            turn: {
+              kind: 'turn',
+              turnId: 't1',
+              ordinal: 1,
+              state: 'running',
+              origin: { kind: 'user' },
+              startedAt: '2026-10-30T11:00:00.000Z',
+              steps: [],
+            },
+          },
+        ],
+      },
+    });
+    expect(events.some((e) => e.type === 'turn.started')).toBe(false);
+    as.onWsMessage({
+      type: 'transcript.ops',
+      session_id: 'sess-1',
+      seq: 3,
+      payload: {
+        type: 'transcript.ops',
+        agent_id: 'main',
+        seq: 3,
+        ops: [
+          { op: 'step.upsert', turnId: 't1', step: { kind: 'step', stepId: 't1.1', turnId: 't1', ordinal: 1, state: 'running', frames: [] } },
+        ],
+      },
+    });
+    expect(events.filter((e) => e.type === 'turn.started')).toHaveLength(1);
+    await adapter.dispose();
+  });
+});
+
+describe('KimiKapAdapter v2 长工具输出 / resync / meta 身份 / legacy error（B3/B4/M5/M6）', () => {
+  it('B3：v2 主 agent tool.result 5000+ 字符全文进入卡（不按 legacy 4000 截断）', async () => {
+    const { adapter, as, events } = makeV2Adapter();
+    const long = 'x'.repeat(5_001);
+    as.onWsMessage({
+      type: 'transcript.ops',
+      session_id: 'sess-1',
+      seq: 1,
+      payload: {
+        type: 'transcript.ops',
+        agent_id: 'main',
+        seq: 1,
+        ops: [
+          { op: 'turn.upsert', turn: { kind: 'turn', turnId: 't1', ordinal: 1, state: 'running', origin: { kind: 'user' }, steps: [] } },
+          { op: 'step.upsert', turnId: 't1', step: { kind: 'step', stepId: 't1.1', turnId: 't1', ordinal: 1, state: 'running', frames: [] } },
+          {
+            op: 'frame.upsert',
+            turnId: 't1',
+            stepId: 't1.1',
+            frame: { kind: 'tool', frameId: 't1.1.f1', toolCallId: 'tc-long', name: 'Bash', state: 'running', input: { command: 'cat' } },
+          },
+          {
+            op: 'frame.upsert',
+            turnId: 't1',
+            stepId: 't1.1',
+            frame: { kind: 'tool', frameId: 't1.1.f1', toolCallId: 'tc-long', name: 'Bash', state: 'done', output: long },
+          },
+        ],
+      },
+    });
+    const card = events
+      .filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert')
+      .filter((e) => e.toolCallId === 'tc-long')
+      .at(-1);
+    expect((card?.content as { text?: string } | undefined)?.text?.length).toBe(5_001);
+    await adapter.dispose();
+  });
+
+  it('B4：KapTranscriptCatchup 按 agent 走 ops 回放，失败才重建该 agent', async () => {
+    const applied: string[] = [];
+    const rebuilt: string[] = [];
+    const paths: string[] = [];
+    const catchup = new KapTranscriptCatchup({
+      sessionId: () => 'sess-1',
+      api: async (_method, path) => {
+        paths.push(path);
+        if (path.includes('agent_id=child')) {
+          return {
+            complete: true,
+            batches: [{ seq: 9, ops: [{ op: 'turn.upsert' }] }],
+            latest_seq: 9,
+          };
+        }
+        return { complete: false, items: [{ turnId: 't1' }], meta: {} };
+      },
+      watermarkFor: (agentId) => (agentId === 'child' ? 4 : 7),
+      applyOps: (agentId) => applied.push(agentId),
+      applySnapshot: (agentId) => rebuilt.push(agentId),
+      audit: () => undefined,
+      notice: () => undefined,
+    });
+    await catchup.run('child', 'seq-gap');
+    await catchup.run('main', 'catchup-incomplete');
+    expect(paths[0]).toContain('/transcript/ops?agent_id=child&since_seq=4');
+    expect(applied).toEqual(['child']);
+    expect(paths.some((p) => p.includes('agent_id=main') && p.includes('/transcript?'))).toBe(true);
+    expect(rebuilt).toEqual(['main']);
+  });
+
+  it('M5：legacy error 的 retryable 缺省必须回落整码表 transient=true', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('error', { code: 'provider.rate_limit', message: 'rate limited' });
+    const error = events.find((e): e is Extract<EngineEvent, { type: 'error' }> => e.type === 'error');
+    expect(error?.transient).toBe(true);
+    expect(error?.source).toBe('provider');
+    await adapter.dispose();
+  });
+
+  it('M6：meta 失败不覆盖上次成功身份；startedAt 变化触发 wireGen 换代', async () => {
+    const { adapter } = makeEventAdapter();
+    const meta = (over: Json): Json => ({ capabilities: {}, fetchedAt: Date.now(), ...over });
+    const seq = [
+      meta({ serverVersion: '2.4.1', serverId: 'srv-1', startedAt: 't1' }),
+      meta({ failure: 'timeout' }),
+      meta({ serverVersion: '2.4.1', serverId: 'srv-1', startedAt: 't2' }),
+    ];
+    const host = {
+      fetchServerMeta: async () => seq.shift(),
+    } as unknown as KapServerHost;
+    const internals = adapter as unknown as {
+      server?: unknown;
+      wireGen: number;
+      lastMeta?: Json;
+      refreshWireProfile(server: { origin: string; token: string; gen: number }, reason: 'start' | 'reconnect'): Promise<boolean>;
+    };
+    internals.server = { origin: 'http://x', token: 't', gen: 1 };
+    (adapter as unknown as { opts: { host: KapServerHost } }).opts.host = host;
+    await internals.refreshWireProfile({ origin: 'http://x', token: 't', gen: 1 }, 'start');
+    const firstGen = internals.wireGen;
+    await internals.refreshWireProfile({ origin: 'http://x', token: 't', gen: 1 }, 'reconnect');
+    expect(internals.wireGen).toBe(firstGen);
+    expect(internals.lastMeta?.serverId).toBe('srv-1');
+    const changed = await internals.refreshWireProfile({ origin: 'http://x', token: 't', gen: 1 }, 'reconnect');
+    expect(changed).toBe(true);
+    expect(internals.wireGen).toBe(firstGen + 1);
+  });
+});
+
+describe('子代理历史补种 / 公开面 parity（A-04 / A-02）', () => {
+  it('A-04：多页 + tool 帧补种，超页上限显式提示并 audit', async () => {
+    const calls: string[] = [];
+    const entries: Array<{ kind: string; text?: string; toolCallId?: string; output?: string }> = [];
+    const notices: string[] = [];
+    const audits: string[] = [];
+    const view = {
+      stream: {
+        pushText: (text: string) => entries.push({ kind: 'text', text }),
+        pushNotice: (text: string) =>{
+          entries.push({ kind: 'notice', text });
+          notices.push(text);
+        },
+        setLine: () => undefined,
+        pushToolCall: (input: { toolCallId?: string; text?: string }) =>
+          entries.push({ kind: 'tool_call', toolCallId: input.toolCallId, text: input.text }),
+        pushToolResult: (input: { toolCallId?: string; output?: string }) =>
+          entries.push({ kind: 'tool_result', toolCallId: input.toolCallId, output: input.output }),
+      },
+    };
+    const history = new KapSubagentHistory({
+      getView: () => view,
+      api: async (_method, path) => {
+        calls.push(path);
+        if (calls.length === 1) {
+          return {
+            items: [
+              {
+                turnId: 't1',
+                ordinal: 5,
+                steps: [
+                  {
+                    frames: [
+                      { kind: 'text', text: '第一页', role: 'assistant' },
+                      { kind: 'tool', frameId: 'f1', toolCallId: 'tc1', name: 'Bash', state: 'done', input: { command: 'ls' }, output: 'ok' },
+                    ],
+                  },
+                ],
+              },
+            ],
+            has_more: true,
+          };
+        }
+        return {
+          items: [{ turnId: `t${10 - calls.length}`, ordinal: 10 - calls.length, steps: [] }],
+          has_more: true,
+        };
+      },
+      pushNotice: (_v, text) => notices.push(text),
+      markHistoryReady: () => undefined,
+      audit: (kind) => audits.push(kind),
+      sessionId: () => 'sess-1',
+    });
+    await history.seed('child-1');
+    expect(calls.length).toBe(5);
+    expect(calls[1]).toContain('before_turn=5');
+    expect(entries.some((e) => e.kind === 'tool_call' && e.toolCallId === 'tc1')).toBe(true);
+    expect(entries.some((e) => e.kind === 'tool_result' && e.output === 'ok')).toBe(true);
+    expect(notices.some((n) => n.includes('更早的子代理历史'))).toBe(true);
+    expect(audits).toContain('subagent-history-capped');
+  });
+
+  it('A-02：真实 KapTranscriptStore 与 FakeTranscriptStore 公开面 parity（七方法）', () => {
+    const store = new KapTranscriptStore();
+    const fake = {
+      applyReset: () => undefined,
+      applyOps: () => undefined,
+      stateOf: () => undefined,
+      watermarkOf: () => undefined,
+      watermarks: () => ({}),
+      resetAll: () => undefined,
+      removeAgent: () => undefined,
+    };
+    const names = ['applyReset', 'applyOps', 'stateOf', 'watermarkOf', 'watermarks', 'resetAll', 'removeAgent'];
+    for (const name of names) {
+      expect(typeof (store as unknown as Record<string, unknown>)[name]).toBe('function');
+      expect(typeof (fake as Record<string, unknown>)[name]).toBe('function');
+    }
+    expect(Object.keys(fake).sort()).toEqual([...names].sort());
   });
 });

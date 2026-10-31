@@ -1,12 +1,9 @@
 import type { PermissionOptionView } from '@shared/types';
 import { cleanGoalObjective } from '@shared/goal';
 import { L } from '../../i18n';
+import { asRecord } from './kapCommon';
 
 type Json = Record<string, unknown>;
-
-function asRecord(value: unknown): Json | undefined {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Json) : undefined;
-}
 
 export function planReviewChoices(raw: unknown): { options: PermissionOptionView[]; labels: Map<string, string> } | undefined {
   const display = asRecord(raw);

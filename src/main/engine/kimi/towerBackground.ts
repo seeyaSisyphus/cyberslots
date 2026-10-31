@@ -28,6 +28,8 @@ export class TowerBackground {
   private readonly failedParents = new Set<string>();
   private lastMembers: { running: number; total: number } | undefined;
   private seq = 0;
+  /** 逻辑代次：换代后旧 tombstone / 旧 run 不再挡住新塔任务；key 一律带代次前缀。 */
+  private generation = 0;
 
   constructor(private readonly host: TowerBackgroundHost) {}
 
@@ -46,7 +48,7 @@ export class TowerBackground {
   }): 'accepted' | 'duplicate' | 'failed' {
     const { agentId, profile, parentToolCallId, runInBackground, title } = input;
     if (profile !== TOWER_WORKER_PROFILE) return 'accepted';
-    if (this.failedParents.has(parentToolCallId)) return 'failed';
+    if (this.failedParents.has(`g${this.generation}:${parentToolCallId}`)) return 'failed';
     const previous = this.runs.get(agentId);
     if (previous?.spawned && (previous.parentToolCallId ?? '') === parentToolCallId) return 'duplicate';
     if (runInBackground && previous && !previous.spawned) {
@@ -59,7 +61,7 @@ export class TowerBackground {
     }
     const alreadyRunning = this.host.members.get(agentId) === true;
     if (runInBackground && !alreadyRunning) {
-      const key = `tower:${agentId}:${parentToolCallId || `spawn-${++this.seq}`}`;
+      const key = `g${this.generation}:tower:${agentId}:${parentToolCallId || `spawn-${++this.seq}`}`;
       if (this.host.bg.isAlive(key)) return 'duplicate';
       const run: TowerBackgroundRun = {
         key,
@@ -109,7 +111,7 @@ export class TowerBackground {
       const sameRun = run && (!run.taskId || !taskId || run.taskId === taskId);
       if (!run || !sameRun) {
         run = {
-          key: `tower:${agentId}:task:${taskId || `spawn-${++this.seq}`}`,
+          key: `g${this.generation}:tower:${agentId}:task:${taskId || `spawn-${++this.seq}`}`,
           parentToolCallId: info.parentToolCallId == null ? undefined : String(info.parentToolCallId),
           taskId: taskId || undefined,
           spawned: false,
@@ -160,6 +162,18 @@ export class TowerBackground {
     }
   }
 
+  /** 换代复位：只清本代 run/failed/members，**不** rollback 共享账本（由调用方 drain）。 */
+  resetGeneration(): void {
+    this.generation += 1;
+    this.runs.clear();
+    this.failedParents.clear();
+    if (this.host.members.size > 0) {
+      this.host.members.clear();
+      this.lastMembers = undefined;
+      this.emitMembers();
+    }
+  }
+
   reset(): void {
     this.host.bg.rollback();
     this.runs.clear();
@@ -178,7 +192,7 @@ export class TowerBackground {
       const oldest = this.failedParents.values().next().value;
       if (oldest !== undefined) this.failedParents.delete(oldest);
     }
-    this.failedParents.add(parentToolCallId);
+    this.failedParents.add(`g${this.generation}:${parentToolCallId}`);
   }
 
   private emitMembers(): void {

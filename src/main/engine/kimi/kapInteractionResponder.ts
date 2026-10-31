@@ -1,0 +1,207 @@
+/**
+ * interaction 应答（审批 / 提问 / 失败归类）的搬运叶子。
+ *
+ * 只保留与协议无关的编排：POST 成功才收卡、失败按错误码归类（契约 496）并
+ * 决定保留/收卡/提示。宿主注入 post/notice/audit/resolve 与当前会话的
+ * interaction 轴，适配器保留同名 private shim。
+ */
+
+import { L } from '../../i18n';
+import type { EngineEvent } from '@shared/types';
+import type { KapAuditSummary } from './kapCommon';
+import { buildApprovalBody, classifyInteractionError } from './kapInteractionWire';
+
+type Json = Record<string, unknown>;
+
+export interface KapInteractionResponderHost {
+  /** 当前会话 id 与 interaction 轴（legacy vs interaction）。 */
+  session(): { sessionId: string; interaction: boolean };
+  /** POST 已鉴权 REST；失败原样抛出（由 interactionError 归类）。 */
+  post(path: string, body: Json): Promise<unknown>;
+  /** 推一条用户可见 system.notice（已是本地化文案）。 */
+  notice(text: string): void;
+  audit(kind: string, summary: KapAuditSummary): void;
+  /** 本地收卡（只发本地 resolved，不回写引擎）。 */
+  resolve(id: string): void;
+}
+
+export class KapInteractionResponder {
+  constructor(private readonly host: KapInteractionResponderHost) {}
+
+  respondApproval(
+    requestId: string,
+    input: { optionId?: string | string[]; note?: string; selectedLabel?: string },
+  ): void {
+    const body = buildApprovalBody(input);
+    const { sessionId, interaction } = this.host.session();
+    if (!interaction) {
+      const { kind: _kind, ...legacy } = body;
+      void this.host
+        .post(`/sessions/${sessionId}/approvals/${requestId}`, legacy)
+        .catch((err) => this.interactionError(requestId, err));
+      return;
+    }
+    void this.host
+      .post(`/interactions/${requestId}`, body)
+      .then(() => this.host.resolve(requestId))
+      .catch((err) => this.interactionError(requestId, err));
+  }
+
+  respondQuestion(qid: string, body: Json): void {
+    const { sessionId, interaction } = this.host.session();
+    if (interaction) {
+      void this.host
+        .post(`/interactions/${qid}`, body)
+        .then(() => this.host.resolve(qid))
+        .catch((err) => this.interactionError(qid, err));
+      return;
+    }
+    const { kind: _kind, ...legacy } = body;
+    void this.host
+      .post(`/sessions/${sessionId}/questions/${qid}`, legacy)
+      .catch((err) => this.interactionError(qid, err));
+  }
+
+  /** interaction 应答错误：40001/网络保留卡；40404/40902 收卡；41001/41002 收卡+提示。 */
+  interactionError(id: string, err: unknown): void {
+    const cls = classifyInteractionError(err);
+    this.host.audit('interaction-answer-failed', {
+      id,
+      code: cls.code === undefined ? cls.action : String(cls.code),
+    });
+    if (cls.action === 'resolve' || cls.action === 'resolve-notice') this.host.resolve(id);
+    if (cls.action !== 'resolve') {
+      this.host.notice(L(`交互应答失败：${cls.message}`, `Interaction response failed: ${cls.message}`));
+    }
+  }
+}
+
+
+// ------------------------------------------------------------ 交互卡生命周期
+
+/** 只读/可删的字符串集合面（Set<string> 结构兼容）。 */
+export interface KapStringSetLike {
+  delete(id: string): boolean;
+  clear(): void;
+  readonly size: number;
+  values(): IterableIterator<string>;
+}
+
+/** 只读/可删的字符串键映射面（Map<string, …> 结构兼容）。 */
+export interface KapStringMapLike {
+  delete(id: string): boolean;
+  clear(): void;
+  readonly size: number;
+  keys(): IterableIterator<string>;
+}
+
+/** 子问题卡表：键为 `${qid}#${idx}`，值为流与序号（adapter 的 Map 结构兼容）。 */
+export interface KapQuestionStepsLike {
+  delete(id: string): boolean;
+  clear(): void;
+  readonly size: number;
+  keys(): IterableIterator<string>;
+}
+
+export interface KapInteractionLifecycleHost {
+  pendingApprovals: KapStringSetLike;
+  planOptionLabels: KapStringMapLike;
+  questionFlows: KapStringMapLike;
+  questionSteps: KapQuestionStepsLike;
+  emit(event: EngineEvent): void;
+  markResolved(id: string): void;
+  audit(kind: string, summary: KapAuditSummary): void;
+  resumeWatchdog(): void;
+  busy(): boolean;
+  agentIds(): string[];
+  sessionId(): string;
+  api(method: string, path: string): Promise<Json>;
+}
+
+/** 交互卡本地生命周期：按 interaction id 收卡、会话终态全收、30min 对账。 */
+export class KapInteractionLifecycle {
+  constructor(private readonly host: KapInteractionLifecycleHost) {}
+
+  /** 按 interaction_id 收掉审批/提问全部 step；两集合都空才恢复看门狗。 */
+  resolve(interactionId: string): void {
+    let hit = false;
+    if (this.host.pendingApprovals.delete(interactionId)) {
+      this.host.planOptionLabels.delete(interactionId);
+      this.host.emit({ type: 'permission.resolved', requestId: interactionId });
+      hit = true;
+    }
+    const steps = [...this.host.questionSteps.keys()].filter((id) => id.startsWith(`${interactionId}#`));
+    for (const requestId of steps) {
+      this.host.questionSteps.delete(requestId);
+      this.host.emit({ type: 'permission.resolved', requestId });
+    }
+    if (steps.length > 0) {
+      this.host.questionFlows.delete(interactionId);
+      hit = true;
+    }
+    this.host.markResolved(interactionId);
+    if (!hit) this.host.audit('interaction-resolve-unknown', { id: interactionId });
+    if (this.host.pendingApprovals.size === 0 && this.host.questionSteps.size === 0) this.host.resumeWatchdog();
+    // v2 应答成功/跨宿主 ended 收卡后必须恢复会话状态；否则侧栏/总控台停在 awaiting。
+    if (hit) this.host.emit({ type: 'session.status', status: this.host.busy() ? 'running' : 'idle' });
+  }
+
+  /** 宿主本地是否仍持有该 interaction（ingress 换代 tombstone 后的 ended 收卡判据）。 */
+  knows(interactionId: string): boolean {
+    if (this.host.pendingApprovals.size > 0) {
+      for (const id of this.host.pendingApprovals.values()) if (id === interactionId) return true;
+    }
+    for (const id of this.host.questionFlows.keys()) if (id === interactionId) return true;
+    for (const id of this.host.questionSteps.keys()) if (id.startsWith(`${interactionId}#`)) return true;
+    return false;
+  }
+
+  /**
+   * transcript.reset 快照对账：本地 pending 但快照不在册 → 收卡（B6）。
+   * 子代理 reset 的快照只代表该 agent，不据此清主 agent 的卡。
+   */
+  reconcileSnapshotIds(agentId: string, presentIds: readonly string[]): void {
+    if (agentId !== 'main') return;
+    const present = new Set(presentIds);
+    const local = new Set<string>([...this.host.pendingApprovals.values()]);
+    for (const id of this.host.questionFlows.keys()) local.add(id);
+    for (const requestId of this.host.questionSteps.keys()) local.add(requestId.split('#')[0] ?? requestId);
+    for (const id of local) {
+      if (!present.has(id)) this.resolve(id);
+    }
+  }
+
+  /** 会话终态（引擎侧归档/删除）时收掉所有交互卡：只发本地 resolved，不回写死会话。 */
+  cancelAll(): void {
+    for (const requestId of this.host.pendingApprovals.values()) {
+      this.host.emit({ type: 'permission.resolved', requestId });
+      this.host.markResolved(requestId);
+    }
+    this.host.pendingApprovals.clear();
+    this.host.planOptionLabels.clear();
+    for (const requestId of this.host.questionSteps.keys()) {
+      this.host.emit({ type: 'permission.resolved', requestId });
+    }
+    for (const qid of this.host.questionFlows.keys()) this.host.markResolved(qid);
+    this.host.questionSteps.clear();
+    this.host.questionFlows.clear();
+    if (this.host.pendingApprovals.size === 0 && this.host.questionSteps.size === 0) this.host.resumeWatchdog();
+  }
+
+  /** 30min 对账：只按服务端终态收本地卡，绝不据此造新卡。 */
+  reconcile(): void {
+    for (const agentId of this.host.agentIds()) {
+      const query = `agent_id=${encodeURIComponent(agentId)}&page_size=1`;
+      void this.host
+        .api('GET', `/sessions/${this.host.sessionId()}/transcript?${query}`)
+        .then((data) => {
+          const items = Array.isArray(data.interactions) ? (data.interactions as Json[]) : [];
+          items.forEach((item) => {
+            const id = String(item.interactionId ?? item.interaction_id ?? '');
+            if (id && String(item.state ?? item.status) !== 'pending') this.resolve(id);
+          });
+        })
+        .catch(() => undefined);
+    }
+  }
+}

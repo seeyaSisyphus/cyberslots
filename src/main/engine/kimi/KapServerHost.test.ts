@@ -17,10 +17,12 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const state = vi.hoisted(() => ({ spawn: vi.fn() }));
+const logState = vi.hoisted(() => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 vi.mock('electron', () => ({ app: { getPath: () => process.env.TEMP ?? '/tmp' } }));
 vi.mock('node:child_process', () => ({ spawn: state.spawn }));
 vi.mock('../killTree', () => ({ killEngineTree: vi.fn() }));
 vi.mock('../npmGlobal', () => ({ newestNpmPackage: () => undefined }));
+vi.mock('../../log/logger', () => ({ log: logState }));
 vi.mock('./resolveKimi', () => ({
   resolveKimiCli: () => ({ command: 'kimi', args: ['web', '--no-open', '--log-level', 'error'] }),
   kimiSpawnEnv: () => ({} as Record<string, string>),
@@ -392,5 +394,286 @@ describe('KapServerHost 模型目录（/models）', () => {
 
     const calls = fetchMock.mock.calls.filter((c) => String(c[0]).endsWith('/api/v1/models'));
     expect(calls).toHaveLength(2);
+  });
+});
+
+/** `/api/v1/meta`（server 身份面）：版本选路与「同端口换进程」识别都依赖它。
+ *  这里锁 TTL 边界、single-flight、代次守卫与失败形状 —— 任何一项退化都会让
+ *  适配器把「没探测到」当成旧版本，或把旧 server 的版本挂到新进程上。 */
+describe('KapServerHost server meta（/meta）', () => {
+  const META_SUFFIX = '/api/v1/meta';
+
+  const metaCalls = (): number => fetchMock.mock.calls.filter((c) => String(c[0]).endsWith(META_SUFFIX)).length;
+
+  const metaBody = (overrides: Record<string, unknown> = {}): Record<string, unknown> => ({
+    code: 0,
+    data: {
+      server_version: '2.4.1',
+      server_id: 'srv-a',
+      started_at: '2026-10-30T00:00:00Z',
+      capabilities: { subscribe_v2: true },
+      ...overrides,
+    },
+  });
+
+  const success = (body: unknown): Record<string, unknown> => ({ ok: true, status: 200, json: async () => body });
+
+  /** 只接管 `/meta`；ensure 的 healthz/config 仍走成功默认回包。 */
+  const routeMeta = (handler: () => unknown): void => {
+    fetchMock.mockImplementation(async (url: string) => {
+      if (String(url).endsWith(META_SUFFIX)) return handler();
+      return { ok: true, status: 200, json: async () => ({ code: 0, data: {} }) };
+    });
+  };
+
+  const deferred = <T,>(): { promise: Promise<T>; resolve: (value: T) => void } => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((r) => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  };
+
+  it('200：解析 server_version/server_id/started_at/capabilities，Bearer 鉴权且 3s 超时', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58650, 'tok-meta'));
+    routeMeta(() => success(metaBody()));
+    const host = new KapServerHost();
+    await host.ensure();
+
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+    try {
+      const meta = await host.fetchServerMeta();
+
+      expect(meta).toMatchObject({
+        serverVersion: '2.4.1',
+        serverId: 'srv-a',
+        startedAt: '2026-10-30T00:00:00Z',
+        capabilities: { subscribe_v2: true },
+      });
+      expect(meta.failure).toBeUndefined();
+      expect(meta.fetchedAt).toBeTypeOf('number');
+      expect(timeoutSpy).toHaveBeenCalledWith(3000);
+      // token 只用于 Authorization 头，绝不进入返回值（更不应进日志）。
+      expect(JSON.stringify(meta)).not.toContain('tok-meta');
+      const logged = JSON.stringify([...logState.info.mock.calls, ...logState.warn.mock.calls]);
+      expect(logged).toContain('server meta');
+      expect(logged).not.toContain('tok-meta');
+    } finally {
+      timeoutSpy.mockRestore();
+    }
+
+    const call = fetchMock.mock.calls.find((c) => String(c[0]).endsWith(META_SUFFIX));
+    expect(call?.[0]).toBe('http://127.0.0.1:58650/api/v1/meta');
+    expect((call?.[1] as { headers?: Record<string, string> } | undefined)?.headers).toEqual({
+      Authorization: 'Bearer tok-meta',
+    });
+  });
+
+  it('401：failure=unauthorized + httpStatus/errorCode，失败缓存 15s（不是 60s）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58651, 'tok-401'));
+    routeMeta(() => ({ ok: false, status: 401, json: async () => ({ code: 40101, msg: 'unauthorized' }) }));
+    const host = new KapServerHost();
+    await host.ensure();
+
+    let clock = 1_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    try {
+      const first = await host.fetchServerMeta();
+      expect(first).toMatchObject({
+        failure: 'unauthorized',
+        httpStatus: 401,
+        errorCode: 40101,
+        capabilities: {},
+      });
+
+      clock += 14_999;
+      expect(await host.fetchServerMeta()).toBe(first);
+      expect(metaCalls()).toBe(1);
+
+      clock += 1; // 刚好 15s：失败缓存过期，重新探测
+      const third = await host.fetchServerMeta();
+      expect(third.failure).toBe('unauthorized');
+      expect(metaCalls()).toBe(2);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('超时：failure=timeout，仍返回完整失败对象（不是 undefined）', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58652, 'tok-timeout'));
+    routeMeta(() => {
+      const err = new Error('The operation was aborted due to timeout');
+      err.name = 'TimeoutError';
+      throw err;
+    });
+    const host = new KapServerHost();
+    await host.ensure();
+
+    const meta = await host.fetchServerMeta();
+
+    expect(meta).toMatchObject({ failure: 'timeout', capabilities: {} });
+    expect(meta.serverVersion).toBeUndefined();
+    expect(meta.httpStatus).toBeUndefined();
+  });
+
+  it('非 JSON：failure=bad-json 且不采信响应里的任何版本字段', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58653, 'tok-json'));
+    routeMeta(() => ({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw new SyntaxError('Unexpected token <');
+      },
+    }));
+    const host = new KapServerHost();
+    await host.ensure();
+
+    const meta = await host.fetchServerMeta();
+
+    expect(meta).toMatchObject({ failure: 'bad-json', httpStatus: 200, capabilities: {} });
+    expect(meta.serverVersion).toBeUndefined();
+  });
+
+  it('只解析 code===0 的 data：业务码非 0 时不能把 server_version 当真', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58654, 'tok-code'));
+    routeMeta(() =>
+      success({ code: 7, data: { server_version: '9.9.9', server_id: 'bad', capabilities: { future: true } } }),
+    );
+    const host = new KapServerHost();
+    await host.ensure();
+
+    const meta = await host.fetchServerMeta();
+
+    expect(meta.failure).toBe('bad-json');
+    expect(meta.serverVersion).toBeUndefined();
+    expect(meta.serverId).toBeUndefined();
+    expect(meta.capabilities).toEqual({});
+  });
+
+  it('成功缓存 60s：59.999s 命中缓存，60s 边界重新探测', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58655, 'tok-ttl'));
+    routeMeta(() => success(metaBody()));
+    const host = new KapServerHost();
+    await host.ensure();
+
+    let clock = 2_000_000;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    try {
+      await host.fetchServerMeta();
+      clock += 59_999;
+      await host.fetchServerMeta();
+      expect(metaCalls()).toBe(1);
+
+      clock += 1;
+      await host.fetchServerMeta();
+      expect(metaCalls()).toBe(2);
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('single-flight：并发非 force / 并发 force 都只发一次 GET', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58656, 'tok-sf'));
+    const firstGate = deferred<unknown>();
+    const secondGate = deferred<unknown>();
+    let handled = 0;
+    routeMeta(() => {
+      handled += 1;
+      return handled === 1 ? firstGate.promise : secondGate.promise;
+    });
+    const host = new KapServerHost();
+    await host.ensure();
+
+    const a = host.fetchServerMeta();
+    const b = host.fetchServerMeta();
+    await vi.waitFor(() => expect(metaCalls()).toBe(1));
+    firstGate.resolve(success(metaBody()));
+    const [first, second] = await Promise.all([a, b]);
+    expect(metaCalls()).toBe(1);
+    expect(first).toBe(second);
+    expect(first.serverId).toBe('srv-a');
+
+    // force 并发同样合并（否则重连时 N 个适配器会各打一次 meta）。
+    const c = host.fetchServerMeta(true);
+    const d = host.fetchServerMeta(true);
+    await vi.waitFor(() => expect(metaCalls()).toBe(2));
+    secondGate.resolve(success(metaBody({ server_id: 'srv-b' })));
+    const [third, fourth] = await Promise.all([c, d]);
+    expect(metaCalls()).toBe(2);
+    expect(third).toBe(fourth);
+    expect(third.serverId).toBe('srv-b');
+  });
+
+  it('force=true 绕过 60s TTL：同端口换进程的 serverId/startedAt 变化可见', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58657, 'tok-force'));
+    let body = metaBody();
+    routeMeta(() => success(body));
+    const host = new KapServerHost();
+    await host.ensure();
+
+    expect((await host.fetchServerMeta()).serverId).toBe('srv-a');
+
+    body = metaBody({
+      server_version: '2.5.0-canary',
+      server_id: 'srv-b',
+      started_at: '2026-10-30T01:00:00Z',
+    });
+    const next = await host.fetchServerMeta(true);
+
+    expect(next).toMatchObject({
+      serverVersion: '2.5.0-canary',
+      serverId: 'srv-b',
+      startedAt: '2026-10-30T01:00:00Z',
+    });
+    expect(next.failure).toBeUndefined();
+    expect(metaCalls()).toBe(2);
+  });
+
+  it('代次守卫：stop 后在途响应返回 failure=http，且不污染新 server 的 meta 缓存', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58658, 'tok-gen'));
+    const gate = deferred<unknown>();
+    let handled = 0;
+    routeMeta(() => {
+      handled += 1;
+      return handled === 1
+        ? gate.promise
+        : success(metaBody({ server_version: '2.5.0', server_id: 'srv-new', started_at: '2026-10-30T02:00:00Z' }));
+    });
+    const host = new KapServerHost();
+    await host.ensure();
+
+    const stalePromise = host.fetchServerMeta();
+    await vi.waitFor(() => expect(metaCalls()).toBe(1));
+    host.stop();
+    gate.resolve(success(metaBody({ server_id: 'srv-old' })));
+
+    const stale = await stalePromise;
+    expect(stale.failure).toBe('http');
+    expect(stale.serverVersion).toBeUndefined();
+    expect(stale.serverId).toBeUndefined();
+
+    await host.ensure();
+    const fresh = await host.fetchServerMeta();
+    expect(fresh.serverId).toBe('srv-new');
+    expect(metaCalls()).toBe(2);
+    host.stop();
+  });
+
+  it('reset 清成功缓存：新 server 首次探测必须重新 GET', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58659, 'tok-reset'));
+    let handled = 0;
+    routeMeta(() => {
+      handled += 1;
+      return success(metaBody({ server_id: handled === 1 ? 'srv-a' : 'srv-b' }));
+    });
+    const host = new KapServerHost();
+    await host.ensure();
+
+    expect((await host.fetchServerMeta()).serverId).toBe('srv-a');
+    host.stop();
+    await host.ensure();
+    expect((await host.fetchServerMeta()).serverId).toBe('srv-b');
+    expect(metaCalls()).toBe(2);
+    host.stop();
   });
 });

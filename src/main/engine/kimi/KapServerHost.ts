@@ -25,12 +25,19 @@ import { log } from '../../log/logger';
 import { newestNpmPackage } from '../npmGlobal';
 import { kimiSpawnEnv, resolveKimiCli } from './resolveKimi';
 import { kimiEffortDomain } from '@shared/kimiEfforts';
+import { asRecord } from './kapCommon';
 
 const READY_TIMEOUT_MS = 30_000;
 
 /** `GET /models` 目录缓存保鲜期。目录只随 CLI 升级/供应商切换而变，
  *  一次会话内不必反复拉；换代（reset）时另行作废。 */
 const CATALOG_TTL_MS = 60_000;
+
+/** `GET /api/v1/meta` 身份探测：短超时；成功缓存 60s，失败缓存 15s
+ *  （失败恢复通常比版本切换频繁，但不能每个调用都打服务端）。 */
+const META_TTL_MS = 60_000;
+const META_FAILURE_TTL_MS = 15_000;
+const META_TIMEOUT_MS = 3_000;
 
 /** 已就绪 server 的连接信息 — adapter 据此建 REST/WS 客户端。 */
 export interface KapServerInfo {
@@ -39,6 +46,25 @@ export interface KapServerInfo {
   token: string;
   /** server 代次 — 进程更替 +1，adapter 据此判断连接失效。 */
   gen: number;
+}
+
+/** meta 探测失败类型：超时 / 非 2xx / 401 / 响应不成形。 */
+type KapServerMetaFailure = 'timeout' | 'http' | 'unauthorized' | 'bad-json';
+
+/** `GET /api/v1/meta` 的 server 身份面 —— 版本选路与「同端口换进程」识别共用。
+ *  失败也返回该形状（`failure` 非空）：调用方不得把「没探测到」当成旧版本。 */
+export interface KapServerMeta {
+  /** `data.server_version` 原文（不做 semver 归一）。 */
+  serverVersion?: string;
+  /** `data.server_id`：同端口换进程时变化（host gen 不变也要换代）。 */
+  serverId?: string;
+  /** `data.started_at`：与 serverId 一起构成进程指纹。 */
+  startedAt?: string;
+  capabilities: Readonly<Record<string, unknown>>;
+  fetchedAt: number;
+  failure?: KapServerMetaFailure;
+  httpStatus?: number;
+  errorCode?: number;
 }
 
 function kimiHomeOf(explicit?: string): string {
@@ -120,6 +146,11 @@ export class KapServerHost {
   /** 目录请求 single-flight：N 个适配器同时收到 __global__ 事件时只发一次 GET。 */
   private catalogInFlight: Promise<KimiCatalogModel[]> | undefined;
   private catalogForceInFlight: Promise<KimiCatalogModel[]> | undefined;
+
+  /** `GET /api/v1/meta` 身份缓存（server 级；见 fetchServerMeta）。 */
+  private serverMeta: KapServerMeta | undefined;
+  private serverMetaInFlight: Promise<KapServerMeta> | undefined;
+  private serverMetaForceInFlight: Promise<KapServerMeta> | undefined;
 
   /** server 侧**实际生效**的 [secondary_model]（每次 ensure/PATCH 后回读）。
    *  与 secondaryModel（本应用想要的）分开：两者不一致时正是「显示≠实际」的现场。 */
@@ -268,6 +299,105 @@ export class KapServerHost {
   /** 目录换代（引擎重启/CLI 升级）时作废缓存 —— 否则旧档位会一直挂在选择器上。 */
   private invalidateCatalog(): void {
     this.catalogCache = undefined;
+  }
+
+  /** `GET /api/v1/meta` 的 server 身份（版本 / 实例 id / 启动时刻 / 能力面）。
+   *
+   *  成功缓存 60s、失败缓存 15s（失败也返回对象，调用方不必区分 undefined 与
+   *  「未探测」）；force=true 绕过 TTL（重连时比较 serverId/startedAt 识别同端口
+   *  换进程）。并发请求 single-flight 合并，写回前校验 info 代次：换代后迟到的
+   *  响应只返回失败对象，绝不把旧 server 的版本写进新代次缓存。 */
+  async fetchServerMeta(force = false): Promise<KapServerMeta> {
+    if (!force && this.serverMeta && Date.now() - this.serverMeta.fetchedAt < this.serverMetaTtl()) {
+      return this.serverMeta;
+    }
+    if (force) {
+      if (this.serverMetaForceInFlight) return this.serverMetaForceInFlight;
+      // 与目录同一口径：更早的非 force 刷新若仍在途，先等它落地再发一次真正的新
+      // 请求，否则重连拿到的可能还是换代前的缓存。
+      if (this.serverMetaInFlight) await this.serverMetaInFlight.catch(() => undefined);
+      if (this.serverMetaForceInFlight) return this.serverMetaForceInFlight;
+    } else if (this.serverMetaInFlight) {
+      return this.serverMetaInFlight;
+    }
+    const request = this.fetchServerMetaInner();
+    this.serverMetaInFlight = request;
+    if (force) this.serverMetaForceInFlight = request;
+    try {
+      return await request;
+    } finally {
+      if (this.serverMetaInFlight === request) this.serverMetaInFlight = undefined;
+      if (this.serverMetaForceInFlight === request) this.serverMetaForceInFlight = undefined;
+    }
+  }
+
+  private serverMetaTtl(): number {
+    return this.serverMeta?.failure ? META_FAILURE_TTL_MS : META_TTL_MS;
+  }
+
+  private async fetchServerMetaInner(): Promise<KapServerMeta> {
+    let info: KapServerInfo | undefined;
+    try {
+      info = await this.ensure();
+      const res = await fetch(`${info.origin}/api/v1/meta`, {
+        headers: { Authorization: `Bearer ${info.token}` },
+        signal: AbortSignal.timeout(META_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        const errorCode = await readResponseErrorCode(res);
+        const failure: KapServerMetaFailure = res.status === 401 ? 'unauthorized' : 'http';
+        return this.commitServerMeta(info, failedServerMeta(Date.now(), failure, res.status, errorCode));
+      }
+      let body: unknown;
+      try {
+        body = await res.json();
+      } catch {
+        return this.commitServerMeta(info, failedServerMeta(Date.now(), 'bad-json', res.status));
+      }
+      const envelope = asRecord(body);
+      const errorCode = typeof envelope?.code === 'number' ? envelope.code : undefined;
+      if (!envelope || envelope.code !== 0) {
+        return this.commitServerMeta(info, failedServerMeta(Date.now(), 'bad-json', res.status, errorCode));
+      }
+      const data = asRecord(envelope.data);
+      const meta: KapServerMeta = {
+        ...(typeof data?.server_version === 'string' ? { serverVersion: data.server_version } : {}),
+        ...(typeof data?.server_id === 'string' ? { serverId: data.server_id } : {}),
+        ...(typeof data?.started_at === 'string' ? { startedAt: data.started_at } : {}),
+        capabilities: asRecord(data?.capabilities) ?? {},
+        fetchedAt: Date.now(),
+      };
+      return this.commitServerMeta(info, meta);
+    } catch (err) {
+      const failure: KapServerMetaFailure = isTimeoutError(err) ? 'timeout' : 'http';
+      const meta = failedServerMeta(Date.now(), failure);
+      if (!info) {
+        log.warn('host.kap', 'server meta probe failed', { gen: undefined, failure });
+        return meta;
+      }
+      return this.commitServerMeta(info, meta);
+    }
+  }
+
+  /** 写回缓存前的代次守卫（同 fetchModelCatalogInner）：旧 server 的身份面
+   *  不得挂到新代次上。失败对象不含任何版本字段，避免调用方误用迟到的旧版本。 */
+  private commitServerMeta(info: KapServerInfo, meta: KapServerMeta): KapServerMeta {
+    if (info !== this.info) {
+      log.warn('host.kap', 'server meta probe failed', { gen: info.gen, status: meta.httpStatus, failure: 'http' });
+      return failedServerMeta(Date.now(), 'http', meta.httpStatus, meta.errorCode);
+    }
+    this.serverMeta = meta;
+    if (meta.failure) {
+      log.warn('host.kap', 'server meta probe failed', {
+        gen: info.gen,
+        status: meta.httpStatus,
+        code: meta.errorCode,
+        failure: meta.failure,
+      });
+    } else {
+      log.info('host.kap', 'server meta', { gen: info.gen, version: meta.serverVersion, serverId: meta.serverId });
+    }
+    return meta;
   }
 
   /** 确保 server 可用（幂等；并发汇合）。home 变化时换代重启。
@@ -591,6 +721,10 @@ export class KapServerHost {
     // 旧代次的在途请求不再阻塞新代次的强制刷新（其响应由 info 代次守卫丢弃）。
     this.catalogInFlight = undefined;
     this.catalogForceInFlight = undefined;
+    // meta 同样属于「当前 server 的身份」：换代后必须重新探测，在途响应不得复活。
+    this.serverMeta = undefined;
+    this.serverMetaInFlight = undefined;
+    this.serverMetaForceInFlight = undefined;
 
     this.generation++;
   }
@@ -611,10 +745,37 @@ function explicitOrUndefined(home: string): string | undefined {
   return home === def && !process.env.KIMI_CODE_HOME ? undefined : home;
 }
 
-/** 非数组对象 → 可安全按键读取的字典（`in` 窄化做不到任意键读取，故此处一次性
- *  收口；与 `towerSnapshot.asRecord` 同款，模块内本地持有）。 */
-function asRecord(v: unknown): Record<string, unknown> | undefined {
-  return v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+/** 非 2xx 的 `/meta` 错误体可能带业务码；不是 JSON 就只留 HTTP 状态。 */
+async function readResponseErrorCode(res: { json: () => Promise<unknown> }): Promise<number | undefined> {
+  try {
+    const body = asRecord(await res.json());
+    return typeof body?.code === 'number' ? body.code : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** AbortSignal.timeout 在 Node fetch 里以 DOMException(TimeoutError) 拒绝；
+ *  兼容测试/旧运行时抛出的 AbortError。 */
+function isTimeoutError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) return false;
+  const name = (err as { name?: unknown }).name;
+  return name === 'TimeoutError' || name === 'AbortError';
+}
+
+function failedServerMeta(
+  fetchedAt: number,
+  failure: KapServerMetaFailure,
+  httpStatus?: number,
+  errorCode?: number,
+): KapServerMeta {
+  return {
+    capabilities: {},
+    fetchedAt,
+    failure,
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+    ...(errorCode !== undefined ? { errorCode } : {}),
+  };
 }
 
 /** `GET /api/v1/models` 的 `items[]` → 目录条目。
