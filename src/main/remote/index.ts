@@ -12,13 +12,15 @@ import type { SettingsStore } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
 import type { CronService } from '../cron/CronService';
 import type { NotificationCenter } from '../notify/NotificationCenter';
+import type { RemoteHost } from '../remoteHost';
 import { log } from '../log/logger';
 import { RemoteService, type RemoteServiceDeps } from './remoteService';
 import { LanRelayService } from './lanRelay';
+import type { AdaptedRpcHandler } from './adaptedRpcHandler';
 
 export { registerRemoteIpc } from './remoteIpc';
 export { isSecretStorageAvailable } from './secretStore';
-export type { RemoteService };
+export type { RemoteService, RemoteHost };
 
 const SCOPE = 'remote.init';
 
@@ -28,6 +30,7 @@ type RemoteInitDeps = RemoteServiceDeps & {
   notifications: NotificationCenter;
   cron: CronService;
   getMainWindow: () => BrowserWindow | undefined;
+  adaptedRpcHandler?: AdaptedRpcHandler; // NEW: Inject adapter layer for service delegation
 };
 
 /** LanRelay 的异步失败链会走 onStateChange -> syncLegs；异常若逃逸到异步回调，
