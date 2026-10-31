@@ -1,0 +1,45 @@
+name: Desktop Build
+on: [push, pull_request]
+
+jobs:
+  build-desktop:
+    runs-on: ubuntu-latest
+    
+    steps:
+      - uses: actions/checkout@v3
+      
+      - name: Setup Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+      
+      - name: Install dependencies
+        run: npm ci
+      
+      - name: Type Check (Desktop Only)
+        run: npm run typecheck:node
+      
+      - name: Build Desktop Application
+        run: npm run build --profile=desktop-only
+      
+      - name: Pack Directory (Desktop Profile)
+        run: npm run pack:dir:desktop
+      
+      - name: Verify Artifacts (Desktop-Only Mode)
+        run: |
+          node scripts/verify-artifacts --profile=desktop-only
+          # Assert no remote chunks in output
+          find out/main -name "*.js" -exec grep -l "remoteService\|RemoteHost" {} \; | grep -q "." && exit 1 || true
+      
+      - name: Upload Desktop Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cyberslots-desktop
+          path: dist/
+          retention-days: 7
+      
+      - name: Measure Package Size
+        run: |
+          du -sh dist/* | sort -h
+          echo "$(du -sb dist/* | awk '{print $1}')" > scripts/desktop-build-size.txt

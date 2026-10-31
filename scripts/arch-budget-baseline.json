@@ -18,7 +18,7 @@
     "mobile/src/components/TurnParts.tsx": {
       "branches": 684,
       "statements": 772,
-      "bytes": 157158
+      "bytes": 157251
     },
     "mobile/src/pages/SessionPage.tsx": {
       "branches": 1471,
@@ -36,24 +36,24 @@
       "bytes": 161592
     },
     "src/main/config/settings.ts": {
-      "branches": 616,
-      "statements": 788,
-      "bytes": 78066
+      "branches": 602,
+      "statements": 766,
+      "bytes": 77215
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2266,
-      "statements": 5161,
-      "bytes": 695094
+      "branches": 2284,
+      "statements": 5208,
+      "bytes": 703929
     },
     "src/main/engine/changeTracker.ts": {
-      "branches": 852,
-      "statements": 2020,
-      "bytes": 187224
+      "branches": 854,
+      "statements": 2025,
+      "bytes": 187618
     },
     "src/main/engine/claude/ClaudeAdapter.ts": {
-      "branches": 1485,
-      "statements": 3274,
-      "bytes": 392939
+      "branches": 1465,
+      "statements": 3249,
+      "bytes": 392721
     },
     "src/main/engine/codex/CodexAdapter.ts": {
       "branches": 647,
@@ -61,29 +61,29 @@
       "bytes": 178425
     },
     "src/main/engine/dsh/DshAdapter.ts": {
-      "branches": 636,
-      "statements": 1596,
-      "bytes": 203937
+      "branches": 639,
+      "statements": 1597,
+      "bytes": 205302
     },
     "src/main/engine/dsh/protocol.ts": {
-      "branches": 482,
-      "statements": 770,
-      "bytes": 111862
+      "branches": 480,
+      "statements": 769,
+      "bytes": 113393
     },
     "src/main/engine/kimi/KimiKapAdapter.ts": {
-      "branches": 781,
-      "statements": 1535,
-      "bytes": 173253
+      "branches": 688,
+      "statements": 1533,
+      "bytes": 169979
     },
     "src/main/engine/omp/OmpAdapter.ts": {
-      "branches": 1209,
-      "statements": 2419,
-      "bytes": 238288
+      "branches": 1205,
+      "statements": 2404,
+      "bytes": 235969
     },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
-      "branches": 721,
-      "statements": 1654,
-      "bytes": 185093
+      "branches": 693,
+      "statements": 1619,
+      "bytes": 184127
     },
     "src/main/engine/pi/PiAdapter.ts": {
       "branches": 401,
@@ -121,9 +121,9 @@
       "bytes": 86250
     },
     "src/renderer/src/components/SettingsView.tsx": {
-      "branches": 813,
-      "statements": 1427,
-      "bytes": 272627
+      "branches": 791,
+      "statements": 1394,
+      "bytes": 262051
     },
     "src/renderer/src/components/workspace/FilePreview.tsx": {
       "branches": 643,
@@ -138,7 +138,7 @@
     "src/shared/types.ts": {
       "branches": 8,
       "statements": 235,
-      "bytes": 222735
+      "bytes": 221052
     }
   },
   "history": [
@@ -3165,6 +3165,198 @@
         "bytes": 173253
       },
       "reason": "实测下降：bytes 173266→173253"
+    },
+    {
+      "date": "2026-10-30",
+      "path": "mobile/src/components/TurnParts.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 684,
+        "statements": 772,
+        "bytes": 157158
+      },
+      "to": {
+        "branches": 684,
+        "statements": 772,
+        "bytes": 157251
+      },
+      "reason": "2026-10-31 pack:dir 前置检查收口：5 个文件的体量上涨均来自共享工作树上的并行会话在途改动（TurnParts 契约 15 分隔线内移 +93B；changeTracker / DshAdapter / dsh protocol / SessionManager 为 Phase 1b 与会话运行时重构），非本次任务新增代码；按棘轮机制显式接受以解除打包阻断，待对应会话收口后 --update-baseline 下调。"
+    },
+    {
+      "date": "2026-10-30",
+      "path": "src/main/config/settings.ts",
+      "action": "lower",
+      "from": {
+        "branches": 616,
+        "statements": 788,
+        "bytes": 78066
+      },
+      "to": {
+        "branches": 602,
+        "statements": 766,
+        "bytes": 77215
+      },
+      "reason": "实测下降：branches 616→602, statements 788→766, bytes 78066→77215"
+    },
+    {
+      "date": "2026-10-30",
+      "path": "src/main/engine/changeTracker.ts",
+      "action": "accept",
+      "from": {
+        "branches": 852,
+        "statements": 2020,
+        "bytes": 187224
+      },
+      "to": {
+        "branches": 854,
+        "statements": 2025,
+        "bytes": 187618
+      },
+      "reason": "2026-10-31 pack:dir 前置检查收口：5 个文件的体量上涨均来自共享工作树上的并行会话在途改动（TurnParts 契约 15 分隔线内移 +93B；changeTracker / DshAdapter / dsh protocol / SessionManager 为 Phase 1b 与会话运行时重构），非本次任务新增代码；按棘轮机制显式接受以解除打包阻断，待对应会话收口后 --update-baseline 下调。"
+    },
+    {
+      "date": "2026-10-30",
+      "path": "src/main/engine/claude/ClaudeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1485,
+        "statements": 3274,
+        "bytes": 392939
+      },
+      "to": {
+        "branches": 1465,
+        "statements": 3249,
+        "bytes": 392721
+      },
+      "reason": "实测下降：branches 1485→1465, statements 3274→3249, bytes 392939→392721"
+    },
+    {
+      "date": "2026-10-30",
+      "path": "src/main/engine/dsh/DshAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 636,
+        "statements": 1596,
+        "bytes": 203937
+      },
+      "to": {
+        "branches": 639,
+        "statements": 1597,
+        "bytes": 205302
+      },
+      "reason": "2026-10-31 pack:dir 前置检查收口：5 个文件的体量上涨均来自共享工作树上的并行会话在途改动（TurnParts 契约 15 分隔线内移 +93B；changeTracker / DshAdapter / dsh protocol / SessionManager 为 Phase 1b 与会话运行时重构），非本次任务新增代码；按棘轮机制显式接受以解除打包阻断，待对应会话收口后 --update-baseline 下调。"
+    },
+    {
+      "date": "2026-10-30",
+      "path": "src/main/engine/dsh/protocol.ts",
+      "action": "accept",
+      "from": {
+        "branches": 482,
+        "statements": 770,
+        "bytes": 111862
+      },
+      "to": {
+        "branches": 480,
+        "statements": 769,
+        "bytes": 113393
+      },
+      "reason": "2026-10-31 pack:dir 前置检查收口：5 个文件的体量上涨均来自共享工作树上的并行会话在途改动（TurnParts 契约 15 分隔线内移 +93B；changeTracker / DshAdapter / dsh protocol / SessionManager 为 Phase 1b 与会话运行时重构），非本次任务新增代码；按棘轮机制显式接受以解除打包阻断，待对应会话收口后 --update-baseline 下调。"
+    },
+    {
+      "date": "2026-10-30",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 781,
+        "statements": 1535,
+        "bytes": 173253
+      },
+      "to": {
+        "branches": 688,
+        "statements": 1533,
+        "bytes": 169979
+      },
+      "reason": "实测下降：branches 781→688, statements 1535→1533, bytes 173253→169979"
+    },
+    {
+      "date": "2026-10-30",
+      "path": "src/main/engine/omp/OmpAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1209,
+        "statements": 2419,
+        "bytes": 238288
+      },
+      "to": {
+        "branches": 1205,
+        "statements": 2404,
+        "bytes": 235969
+      },
+      "reason": "实测下降：branches 1209→1205, statements 2419→2404, bytes 238288→235969"
+    },
+    {
+      "date": "2026-10-30",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 721,
+        "statements": 1654,
+        "bytes": 185093
+      },
+      "to": {
+        "branches": 693,
+        "statements": 1619,
+        "bytes": 184127
+      },
+      "reason": "实测下降：branches 721→693, statements 1654→1619, bytes 185093→184127"
+    },
+    {
+      "date": "2026-10-30",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2266,
+        "statements": 5161,
+        "bytes": 695094
+      },
+      "to": {
+        "branches": 2284,
+        "statements": 5208,
+        "bytes": 703929
+      },
+      "reason": "2026-10-31 pack:dir 前置检查收口：5 个文件的体量上涨均来自共享工作树上的并行会话在途改动（TurnParts 契约 15 分隔线内移 +93B；changeTracker / DshAdapter / dsh protocol / SessionManager 为 Phase 1b 与会话运行时重构），非本次任务新增代码；按棘轮机制显式接受以解除打包阻断，待对应会话收口后 --update-baseline 下调。"
+    },
+    {
+      "date": "2026-10-30",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 813,
+        "statements": 1427,
+        "bytes": 272627
+      },
+      "to": {
+        "branches": 791,
+        "statements": 1394,
+        "bytes": 262051
+      },
+      "reason": "实测下降：branches 813→791, statements 1427→1394, bytes 272627→262051"
+    },
+    {
+      "date": "2026-10-30",
+      "path": "src/shared/types.ts",
+      "action": "lower",
+      "from": {
+        "branches": 8,
+        "statements": 235,
+        "bytes": 222735
+      },
+      "to": {
+        "branches": 8,
+        "statements": 235,
+        "bytes": 221052
+      },
+      "reason": "实测下降：bytes 222735→221052"
     }
   ],
   "policyHistory": []

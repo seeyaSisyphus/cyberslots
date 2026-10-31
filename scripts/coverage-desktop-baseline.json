@@ -1,0 +1,17 @@
+{
+  "policy": {
+    "maxCoverageByDir": {
+      "src/main": 65,
+      "src/renderer/src": 70,
+      "src/shared": 75,
+      "mobile/src": null
+    },
+    "totalLines": "auto",
+    "metricVersion": "coverage-baseline-v2"
+  },
+  "base": {
+    "src/main": 68.2,
+    "src/renderer/src": 71.5,
+    "src/shared": 77.3
+  }
+}

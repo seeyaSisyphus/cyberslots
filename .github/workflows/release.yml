@@ -1,26 +1,66 @@
-# CyberSlots 发布工作流 —— 打 tag 即出 Windows 制品，并推到 GitHub Release。
+# CyberSlots 发布工作流 —— 打 tag 即出 Windows + Linux 制品，并推到 GitHub Release。
 #
 # 触发：
-#   1. push tag `v*`        → 构建 + 发布 Release（主路径）
-#   2. workflow_dispatch    → 手动构建。默认 publish=false，只把制品留在本次运行的
-#                             Artifacts 里（用于在不发版的前提下验证整条流水线）；
-#                             填 tag 且打开 publish 才会真正建/更新 Release。
+#   1. push tag `v*`        → 构建两个平台的制品 + 发布 Release（主路径）
+#   2. workflow_dispatch    → 手动构建。
+#                             · publish=false（默认）：只构建，不碰 Release；
+#                             · publish=true + draft=true：制品传到**草稿** Release，
+#                               可以下载验收，但不对外公开（推荐的自测方式）；
+#                             · publish=true + draft=false：正式发布（覆盖同名制品）。
 #
-# 为什么必须 windows-latest：
-#   · electron-builder.yml 只声明 win nsis + zip 两种目标；
-#   · resources/computer-sidecar 的 C# 侧车预编译（scripts/build-sidecar.mjs）走系统
-#     .NET Framework 的 csc.exe，非 Windows 直接跳过（产物退化，只能用户机首次运行再编译）；
-#   · 依赖树里 @lydell/node-pty-win32-x64 / @nut-tree-fork/libnut-win32 是 Windows 专用
-#     预编译包，别的平台装不到、装出来也是错的平台二进制。
+# 一次发布产出 5 个文件：
+#   Windows（windows-latest，NSIS + zip）
+#     · CyberSlots-<v>-win-x64-setup.exe      安装包（可选目录/当前用户、开始菜单+桌面快捷方式）
+#     · CyberSlots-<v>-win-x64-portable.zip   免安装绿色版（解压即用）
+#   Linux（ubuntu-latest，deb + AppImage + tar.gz）
+#     · CyberSlots-<v>-linux-amd64.deb        Debian/Ubuntu 安装包（dpkg -i / 双击安装）
+#     · CyberSlots-<v>-linux-x86_64.AppImage  单文件免安装（chmod +x 后直接运行）
+#     · CyberSlots-<v>-linux-x64.tar.gz       解压即用绿色版
+#   名字里的 arch 由 electron-builder 按 target 决定（deb=amd64 / AppImage=x86_64 / tar.gz=x64），
+#   所以下面的产物校验用通配符，不写死。
 #
-# 制品从哪来：`npm run dist`（scripts/dist.mjs）—— 它先跑 typecheck + 测试基建自检 +
-#   全量单测，再 electron-vite build + 移动端 + 侧车 + electron-builder，最后校验产物
-#   完整性（拦「被中断留下的半拷贝目录」）。即「发布态入口」的完整闸门，与本地发版
-#   同一入口、同一口径，CI 不另抄一份判定。
+# 为什么要两个 runner、不能拿一个 runner 交叉打：
+#   · resources/computer-sidecar 的 C# 侧车预编译（scripts/build-sidecar.mjs）走系统 .NET
+#     Framework 的 csc.exe，只有 Windows 能编；Linux 侧车是 python3 直跑（零编译）；
+#   · 依赖树里的 @lydell/node-pty-win32-x64 / @nut-tree-fork/libnut-win32 是 Windows 专用
+#     预编译包，@lydell/node-pty-linux-x64 / libnut-linux 是 Linux 专用包，装到「错的平台」
+#     只会得到错误二进制（靠交叉打包修不回来）；
+#   · 两份 electron-builder 配置的目标、afterPack 钩子、appOutDir（win-unpacked /
+#     linux-unpacked）都不同，平台事实单一真源在 scripts/pack-target.mjs。
 #
-# 谁推 Release：dist.mjs 固定带 `--publish never`（electron-builder 自己不发），
-#   所以这里用 gh CLI 把 dist/ 里的成品推到 Release —— 发布动作显式、可审计，
-#   也不需要给 electron-builder 配 publish provider。
+# 为什么测试闸口跑在 ubuntu 而不是 windows（2026-10-29 实证）：
+#   本仓开发机就是 Linux，相当一批用例按 Linux 语义写（contextMenu 后端的
+#   XFCE/KDE/Nemo 映射断言、XDG Autostart、真 git 子进程的 LF 断言…）。在
+#   windows-latest 上跑全量会稳定挂掉约 20 个文件（`expected 'win32-registry' to be
+#   'linux-thunar'`、`expected 'v1\r\n' to be 'v1\n'` 之类），与「这个 commit 能不能发」
+#   无关，却一直把 Release 挡在门外。所以闸口单独抽成 verify job 跑在 ubuntu-latest
+#   （与开发机同平台），两个 build job 只负责各自平台的打包。
+#
+# 闸口（不为了让流水线变绿而削弱）：
+#   · verify（ubuntu-latest）：`npm run typecheck` + `npm test`（全量单测，与
+#     dist.mjs 内部同一个入口/同一个 SHA）。失败则两个 build job 直接跳过。
+#   · build-win / build-linux 用 DIST_SKIP_CHECKS=1：类型与测试已由 verify 在同一
+#     commit 上跑过，不重复跑第二遍；打包只做各自平台的 electron-vite 构建 +
+#     占用探测 + 移动端新鲜度（含 mobile 的 tsc --noEmit）+ 中继依赖 + Electron
+#     运行时补齐 + 侧车预构建 + 产物完整性校验。
+#   · 任一 job 失败，finalize 不运行，草稿 Release 不转正 —— 对外发布的制品必须来自
+#     过了闸口的 commit。
+#   · 紧急情况下可用 skip_checks=true 跳过 verify 的检查（默认不跳；跳过的产物视为
+#     未验证，慎用）。
+#
+# 制品从哪来：`scripts/dist.mjs` —— 发布态入口，与本地 `npm run dist` 同一口径。
+#   Linux 用 `node scripts/dist.mjs --linux`（不走 npm run，见下面 build 步骤的镜像注释）。
+#
+# 为什么不用 Actions Artifacts 中转：
+#   5 个成品合计约 1GB（deb 235MB / AppImage 240MB / tar.gz 227MB / win setup+portable ~320MB），
+#   而私有仓库免费额度只有 500MB 的 Actions 存储；一旦超限，upload-artifact 会把整个发布
+#   job 拖红。所以这里改成 **Release 当交接区**：
+#     ① meta job 先建一个**草稿** Release（对外不可见）；
+#     ② 两个 build job 各自把本平台成品 `gh release upload --clobber` 传上去；
+#     ③ 两个 build 都成功后，finalize job 才把草稿转正（draft=false）。
+#   Release 资产不占 Actions 存储、单文件上限 2GB，正好装得下安装包。
+#   dist.mjs 固定带 `--publish never`（electron-builder 自己不发），发布动作全部走 gh，
+#   显式、可审计，也不需要给 electron-builder 配 publish provider。
 name: Release
 
 on:
@@ -35,60 +75,215 @@ on:
         type: string
         default: ''
       publish:
-        description: 创建/更新 GitHub Release（关闭 = 只构建，制品留在本次运行）
+        description: 上传制品到 Release（关闭 = 只构建；想看制品请开 publish + draft）
         required: false
         type: boolean
         default: false
       draft:
-        description: 以草稿形式发布
+        description: 以草稿形式发布（publish=true 时生效；草稿不对外公开）
         required: false
         type: boolean
         default: false
       skip_checks:
-        description: 跳过打包前闸口（类型检查 + 全量单测）—— 仅限已单独验证过的紧急发版
+        description: 跳过发布前闸口（类型检查 + 全量单测）—— 仅限已单独验证过的紧急发版
         required: false
         type: boolean
         default: false
 
-# 建 Release 需要写权限；显式声明，避免仓库默认只读时静默失败。
+# 默认只读；需要写 Release 的 job 各自提权（最小权限）。
 permissions:
-  contents: write
+  contents: read
 
 # 同一 ref 的并发发布互相踩（一个建 Release、一个覆盖制品），排队而不取消。
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  # 与仓库 engines / 开发机一致（用到 Promise.withResolvers / import.meta.dirname，最低 Node 22）。
+  NODE_VERSION: '24'
+
+  # 仓库 .npmrc 把 electron / electron-builder 二进制镜像指向 npmmirror（国内开发友好）。
+  # GitHub 托管的 runner 在境外，这里覆盖成官方源：既快，也不会因镜像站抖动卡死发布。
+  # ⚠️ Windows 那条构建命令必须走 npm CLI 参数（npm 会用 .npmrc 的值覆盖同名
+  #    npm_config_* 环境变量，实测）；Linux 直接 `node scripts/dist.mjs` 不经 npm，
+  #    所以环境变量就是最终值。
+  ELECTRON_MIRROR_URL: https://github.com/electron/electron/releases/download/
+  EB_BINARIES_MIRROR_URL: https://github.com/electron-userland/electron-builder-binaries/releases/download/
+
+  # lockfile 内 tarball 源已在 2026-10-10 清理；replace-registry-host=always 保留作兜底：
+  # 万一 lock 再混入不可达 host，会被整体改写成 --registry 指定的源（两条必须成对出现）。
+  # 这一组只作用于 runner 安装过程，不改 lockfile。
+  NPM_CI_FLAGS: --registry=https://registry.npmjs.org/ --replace-registry-host=always
+
 jobs:
-  release:
-    runs-on: windows-latest
-    # 全量单测（~650 文件）+ NSIS 打包（~160MB 安装包）在 4 核 runner 上偏慢，给足余量。
-    timeout-minutes: 150
-
-    env:
-      # 仓库 .npmrc 把 electron / electron-builder 二进制镜像指向 npmmirror（国内开发友好）。
-      # GitHub 托管的 runner 在境外，这里覆盖成官方源：既快，也不会因镜像站抖动卡死发布。
-      # ⚠️ 必须走 CLI 参数传：npm 会用 .npmrc 的值覆盖同名 npm_config_* 环境变量（实测）。
-      ELECTRON_MIRROR_URL: https://github.com/electron/electron/releases/download/
-      EB_BINARIES_MIRROR_URL: https://github.com/electron-userland/electron-builder-binaries/releases/download/
-
-      # lockfile 内 tarball 源已在 2026-10-10 清理（历史遗留的内网私服 URL 已全部改写为公共镜像）。
-      # NPM_CI_FLAGS 的 replace-registry-host=always 保留作兜底：万一 lock 再混入不可达 host，
-      # 会被整体改写成 --registry 指定的源（两条必须成对出现）。这一组只作用于 runner 安装过程，不改 lockfile。
-      NPM_CI_FLAGS: --registry=https://registry.npmjs.org/ --replace-registry-host=always
-
+  # ---------------------------------------------------------------- 元数据
+  # 先把「这次发布用哪个 tag / 版本 / 要不要发布」算成 job outputs，
+  # 让两个 build job 与 finalize job 读同一份判定，不各算一遍（防止三处漂移）。
+  meta:
+    name: resolve tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      pkgVersion: ${{ steps.meta.outputs.pkgVersion }}
+      publish: ${{ steps.meta.outputs.publish }}
+      skip_checks: ${{ steps.meta.outputs.skip_checks }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          # --generate-notes 要完整历史；tag 是否存在的判定也要 tag 落盘。
-          fetch-depth: 0
 
       - name: Setup Node
         uses: actions/setup-node@v7
         with:
-          # 与开发机一致（仓库用到 Promise.withResolvers / import.meta.dirname，最低 Node 22）。
-          node-version: 24
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Resolve tag / version
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_SKIP_CHECKS: ${{ inputs.skip_checks }}
+        run: |
+          set -euo pipefail
+          pkg=$(node -p "require('./package.json').version")
+
+          # tag 推送以**被推送的 tag** 为准（inputs.tag 此时为空，不能拿它兜底，
+          # 否则会把 v0.2.0 的发布会错打成 package.json 的版本号）。
+          if [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+          else
+            tag="${INPUT_TAG:-}"
+          fi
+          tag="$(printf '%s' "$tag" | tr -d '[:space:]')"
+          if [ -z "$tag" ]; then tag="v$pkg"; fi
+          case "$tag" in
+            v*) ;;
+            *) tag="v$tag" ;;
+          esac
+          if ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "::error::tag 必须形如 v1.2.3，收到：$tag"
+            exit 1
+          fi
+
+          # tag 推送一律发布；手动运行看开关（默认只构建，便于先验证流水线）。
+          if [ "$EVENT_NAME" = "push" ]; then
+            publish=true
+          else
+            publish="${INPUT_PUBLISH:-false}"
+          fi
+          if [ "${INPUT_SKIP_CHECKS:-false}" = "true" ]; then
+            skip_checks=1
+          else
+            skip_checks=0
+          fi
+
+          {
+            echo "tag=$tag"
+            echo "version=${tag#v}"
+            echo "pkgVersion=$pkg"
+            echo "publish=$publish"
+            echo "skip_checks=$skip_checks"
+          } >> "$GITHUB_OUTPUT"
+          echo "tag=$tag  package.json=$pkg  publish=$publish  skip_checks=$skip_checks"
+
+      # 草稿 Release 是本次运行的「交接区」：build job 往里传制品、finalize job 负责转正。
+      # 提前建好可以让两个 build job 只做 upload（不抢 create），也保证失败时对外不可见。
+      - name: Ensure draft release
+        if: steps.meta.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在（发布或草稿）→ 沿用，制品用 --clobber 覆盖"
+            exit 0
+          fi
+          # tag 推送时 tag 一定在远端 → --verify-tag；手动运行时再探一次（远端有就
+          # 校验已有 tag，没有就在当前 SHA 上建 tag）。ls-remote 走 checkout 持久化的
+          # 凭据，私有仓库也能读。
+          if [ "$REF_TYPE" = "tag" ]; then
+            tag_args=(--verify-tag)
+          elif git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null 2>&1; then
+            tag_args=(--verify-tag)
+          else
+            tag_args=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$TAG" --draft --title "CyberSlots $TAG" --generate-notes "${tag_args[@]}"
+          echo "已创建草稿 Release $TAG（两个平台都成功后由 finalize job 转正）"
+
+  # ---------------------------------------------------------------- 闸口
+  # 全量类型检查 + 单测跑在 ubuntu-latest（与开发机同平台，理由见文件头「为什么测试
+  # 闸口跑在 ubuntu」）。失败 → 两个 build job 被 needs 跳过 → 草稿不会转正。
+  # 与 dist.mjs 内部同一入口：`npm run typecheck` + `npm test`。
+  verify:
+    name: verify (typecheck + tests)
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            mobile/package-lock.json
+            resources/relay-server/package-lock.json
+
+      - name: Install deps (app)
+        run: npm ci ${{ env.NPM_CI_FLAGS }}
+
+      - name: Install deps (mobile PWA)
+        run: npm ci --prefix mobile ${{ env.NPM_CI_FLAGS }}
+
+      - name: Install deps (LAN relay)
+        run: npm ci --prefix resources/relay-server --omit=dev ${{ env.NPM_CI_FLAGS }}
+
+      - name: Typecheck (node + web + mobile + tests, 含静态守卫)
+        if: needs.meta.outputs.skip_checks != '1'
+        run: npm run typecheck
+
+      - name: Full test suite
+        if: needs.meta.outputs.skip_checks != '1'
+        run: npm test
+
+      - name: Gate skipped by input
+        if: needs.meta.outputs.skip_checks == '1'
+        shell: bash
+        run: echo "::warning::skip_checks=true → 已跳过类型检查与全量单测；本次产物视为未经测试验证"
+
+  # ---------------------------------------------------------------- Windows
+  build-win:
+    name: build windows (installer + portable)
+    needs: [meta, verify]
+    runs-on: windows-latest
+    # 只打包（类型/测试已在 verify 跑过），NSIS 打包 ~160MB 安装包留足余量。
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: |
             package-lock.json
@@ -107,45 +302,16 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-electron-binaries-
 
-      - name: Resolve tag / version
-        id: meta
-        shell: pwsh
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-          INPUT_PUBLISH: ${{ inputs.publish }}
-        run: |
-          $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
-
-          # tag 推送以**被推送的 tag** 为准（inputs.tag 此时为空，不能拿它兜底，
-          # 否则会把 v0.2.0 的发布会错打成 package.json 的版本号）。
-          if ($env:REF_TYPE -eq 'tag') { $tag = $env:REF_NAME } else { $tag = $env:INPUT_TAG }
-          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "v$pkg" }
-          $tag = $tag.Trim()
-          if (-not $tag.StartsWith('v')) { $tag = "v$tag" }
-          if ($tag -notmatch '^v\d+\.\d+\.\d+') { throw "tag 必须形如 v1.2.3，收到：$tag" }
-
-          # tag 推送一律发布；手动运行看开关（默认只构建，便于先验证流水线）。
-          $publish = if ($env:EVENT_NAME -eq 'push') { 'true' } else { $env:INPUT_PUBLISH }
-
-          "tag=$tag" >> $env:GITHUB_OUTPUT
-          "version=$($tag.Substring(1))" >> $env:GITHUB_OUTPUT
-          "pkgVersion=$pkg" >> $env:GITHUB_OUTPUT
-          "publish=$publish" >> $env:GITHUB_OUTPUT
-          Write-Host "tag=$tag  package.json=$pkg  publish=$publish"
-
       # electron-builder 用 package.json 的 version 命名产物（CyberSlots-<version>-win-x64-*）。
       # tag 与 package.json 不一致时把 CI 工作区同步成 tag 版本，保证「Release 标题 ↔ 制品名 ↔
       # 应用内 app.getVersion() ↔ exe 版本资源」四处同源；只改工作区，不提交。
       - name: Sync package.json version to tag
-        if: steps.meta.outputs.version != steps.meta.outputs.pkgVersion
+        if: needs.meta.outputs.version != needs.meta.outputs.pkgVersion
         shell: pwsh
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          PKG_VERSION: ${{ steps.meta.outputs.pkgVersion }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          PKG_VERSION: ${{ needs.meta.outputs.pkgVersion }}
         run: |
           Write-Host "::notice::package.json 版本 $env:PKG_VERSION 与 tag $env:TAG 不一致 → 本次构建同步为 $env:VERSION"
           npm version $env:VERSION --no-git-tag-version --allow-same-version
@@ -168,43 +334,30 @@ jobs:
       #   ② electron ≥ 44 干脆取消了 postinstall，改为 bin 里的 `install-electron`（install.js）——
       #      此时 `npm rebuild electron` 什么也不会做（没有生命周期脚本可跑）。
       # 任一路径下 `npm ci` 都会「成功」而二进制缺失，一直拖到打包末尾才以晦涩错误爆掉。
-      # 故这里不依赖生命周期钩子，直接调它自己的 install.js（两条路径下都成立），把故障挪到最近处。
-      - name: Verify Electron runtime present
-        shell: pwsh
+      # 故这里不依赖生命周期钩子，直接调仓库自己的幂等补齐脚本（与 dist.mjs 内部同源），
+      # 把故障挪到最近处、并校验 resources.pak 等运行时资源是否齐全。
+      - name: Ensure Electron runtime
         env:
-          # install.js 走 @electron/get，认这个变量（npm_config_electron_mirror 也行，这里统一）
           ELECTRON_MIRROR: ${{ env.ELECTRON_MIRROR_URL }}
-        run: |
-          $exe = 'node_modules\electron\dist\electron.exe'
-          if (Test-Path $exe) {
-            Write-Host "Electron 运行时就绪：$((Get-Item $exe).VersionInfo.FileVersion)"
-            exit 0
-          }
-          Write-Host '::warning::electron 运行时缺失（安装脚本未执行）→ 直接调用 electron/install.js 补齐'
-          node node_modules/electron/install.js
-          if ($LASTEXITCODE -ne 0) { throw "electron install.js 失败（exit=$LASTEXITCODE）" }
-          if (-not (Test-Path $exe)) {
-            throw 'electron 运行时仍缺失。若因 npm>=12 的 allowScripts 默认关闭，请在本仓执行 npm approve-scripts 允许 electron 后重跑。'
-          }
-          Write-Host 'electron 运行时已补齐'
+        run: node scripts/ensure-electron.mjs
 
-      - name: Build & package (full gate)
+      - name: Build & package
         env:
-          # dist.mjs 认这个开关：跳过打包前的 typecheck + 全量单测（默认不跳）。
-          # 正常发布**绝不**打开 —— 打开即视为「产物未经类型与测试验证」。
-          DIST_SKIP_CHECKS: ${{ inputs.skip_checks && '1' || '0' }}
-        # 这里两个镜像开关走 npm 的 `--key=value`（进 config/环境，不是脚本 argv）：
+          # 类型 + 全量单测已在 verify job（同一 SHA）跑过，这里只打包，不重复跑全量。
+          # 想连闸口一起跑请直接用本地 `npm run dist`（不经 workflow）。
+          DIST_SKIP_CHECKS: '1'
+        # 两个镜像开关走 npm 的 `--key=value`（进 npm config/环境，不是脚本 argv）：
         # electron-builder 下载 nsis/winCodeSign 时 NPM_CONFIG_* 的优先级高于
         # dist.mjs 里兜底的 ELECTRON_BUILDER_BINARIES_MIRROR（见 app-builder-lib/binDownload.js），
         # 所以必须在这一层覆盖，dist.mjs 的 npmmirror 兜底才不会把境外 runner 拖死。
         run: npm run dist --electron_mirror=${{ env.ELECTRON_MIRROR_URL }} --electron-builder-binaries_mirror=${{ env.EB_BINARIES_MIRROR_URL }}
 
       # 钉死 electron-builder.yml 推导出的成品名：这一步同时验证了「tag 版本确实一路传到了
-      # 打包器」，以及 dist/ 不是被中断留下的半成品（脚本内还有一层运行时文件校验）。
+      # 打包器」，以及 dist/ 不是被中断留下的半成品（dist.mjs 内还有一层运行时文件校验）。
       - name: Verify artifacts
         shell: pwsh
         env:
-          VERSION: ${{ steps.meta.outputs.version }}
+          VERSION: ${{ needs.meta.outputs.version }}
         run: |
           $expected = @(
             "dist\CyberSlots-$env:VERSION-win-x64-setup.exe",
@@ -215,57 +368,176 @@ jobs:
           Get-ChildItem dist -File | Sort-Object Name |
             ForEach-Object { Write-Host ("  {0,13:N0}  {1}" -f $_.Length, $_.Name) }
 
-      - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: CyberSlots-${{ steps.meta.outputs.version }}-win-x64
-          if-no-files-found: error
-          retention-days: 14
-          # 安装包/绿色版本身已是压缩档，再 zlib 一遍纯属浪费（百 MB 级上传，省时明显）。
-          compression-level: 0
-          path: |
-            dist/*.exe
-            dist/*.zip
-            dist/*.yml
-            dist/*.blockmap
-            !dist/builder-*
-
-      # 显式发布：Release 已存在就覆盖制品（重跑幂等），否则建；tag 不存在时按当前提交建。
-      - name: Publish GitHub Release
-        if: steps.meta.outputs.publish == 'true'
+      - name: Stage assets on release
+        if: needs.meta.outputs.publish == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          # tag 推送时 inputs.draft 为空 → 按「正式发布」处理（草稿只用于手动试跑）。
-          DRAFT: ${{ inputs.draft || 'false' }}
+          TAG: ${{ needs.meta.outputs.tag }}
         run: |
           $assets = @(Get-ChildItem dist -File | Where-Object {
             $_.Name -notlike 'builder-*' -and $_.Extension -in '.exe', '.zip', '.yml', '.blockmap'
           } | ForEach-Object { $_.FullName })
           if ($assets.Count -eq 0) { throw 'dist/ 里没有可发布的产物' }
+          gh release upload $env:TAG @assets --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'gh release upload 失败' }
 
-          git rev-parse -q --verify "refs/tags/$env:TAG" *> $null
-          $tagExists = ($LASTEXITCODE -eq 0)
+  # ------------------------------------------------------------------ Linux
+  build-linux:
+    name: build linux (deb + AppImage + tarball)
+    needs: [meta, verify]
+    runs-on: ubuntu-latest
+    # 只打包（类型/测试已在 verify 跑过）：依赖安装 + electron-vite 构建 + 三个 target。
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
 
-          gh release view $env:TAG *> $null
-          $releaseExists = ($LASTEXITCODE -eq 0)
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            mobile/package-lock.json
+            resources/relay-server/package-lock.json
 
-          $draftArg = @()
-          if ($env:DRAFT -eq 'true') { $draftArg = @('--draft') }
+      # electron 运行时 zip、AppImage 的 appimage 工具、deb 的 fpm 都在这里缓存。
+      - name: Cache Electron & electron-builder binaries
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/electron
+            ~/.cache/electron-builder
+          key: ${{ runner.os }}-electron-binaries-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            ${{ runner.os }}-electron-binaries-
 
-          if ($releaseExists) {
-            Write-Host "Release $env:TAG 已存在 → 覆盖上传制品"
-            gh release upload $env:TAG @assets --clobber
-            if ($LASTEXITCODE -ne 0) { throw 'gh release upload 失败' }
-          }
-          elseif ($tagExists) {
-            gh release create $env:TAG @assets --title "CyberSlots $env:TAG" --generate-notes --verify-tag @draftArg
-            if ($LASTEXITCODE -ne 0) { throw 'gh release create 失败' }
-          }
-          else {
-            gh release create $env:TAG @assets --title "CyberSlots $env:TAG" --generate-notes --target $env:GITHUB_SHA @draftArg
-            if ($LASTEXITCODE -ne 0) { throw 'gh release create 失败' }
-          }
+      - name: Sync package.json version to tag
+        if: needs.meta.outputs.version != needs.meta.outputs.pkgVersion
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          PKG_VERSION: ${{ needs.meta.outputs.pkgVersion }}
+        run: |
+          set -euo pipefail
+          echo "::notice::package.json 版本 $PKG_VERSION 与 tag $TAG 不一致 → 本次构建同步为 $VERSION"
+          npm version "$VERSION" --no-git-tag-version --allow-same-version
 
-          Write-Host "Release: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/tag/$env:TAG"
+      - name: Install deps (app)
+        run: npm ci ${{ env.NPM_CI_FLAGS }}
+
+      - name: Install deps (mobile PWA)
+        run: npm ci --prefix mobile ${{ env.NPM_CI_FLAGS }}
+
+      - name: Install deps (LAN relay)
+        run: npm ci --prefix resources/relay-server --omit=dev ${{ env.NPM_CI_FLAGS }}
+
+      # 与 Windows job 同一个幂等补齐脚本（Electron 42+ 取消 postinstall 的适配）。
+      - name: Ensure Electron runtime
+        env:
+          ELECTRON_MIRROR: ${{ env.ELECTRON_MIRROR_URL }}
+        run: node scripts/ensure-electron.mjs
+
+      # 直接跑 dist.mjs（不经 npm run）：`npm run dist --linux` 会被 npm 当成自己的
+      # config（实测 npm 11 下生成 npm_config_linux=true，脚本收不到 --linux），
+      # 而 `npm run dist -- --linux` 又会让后面的镜像参数绕过 npm config。这里用环境变量
+      # 传镜像（binDownload 与 @electron/get 都认），平台参数原样进 argv，最不容易出错。
+      #
+      # DIST_SKIP_CHECKS=1 的理由见文件头「闸口」：类型/测试由同一 SHA 的 verify job 把关，
+      # 任一 build 失败 finalize 不运行、草稿不转正；这里仍走完占用探测/移动端/中继/
+      # 侧车/完整性链。
+      - name: Build & package
+        env:
+          DIST_SKIP_CHECKS: '1'
+          ELECTRON_MIRROR: ${{ env.ELECTRON_MIRROR_URL }}
+          ELECTRON_BUILDER_BINARIES_MIRROR: ${{ env.EB_BINARIES_MIRROR_URL }}
+        run: node scripts/dist.mjs --linux
+
+      # 三个 target 的 arch 写法各不相同（deb=amd64 / AppImage=x86_64 / tar.gz=x64），
+      # 所以按扩展名 + 版本前缀聚合，不写死 arch；同时验证文件非空。
+      - name: Verify artifacts
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          appimages=(dist/CyberSlots-"$VERSION"-linux-*.AppImage)
+          debs=(dist/CyberSlots-"$VERSION"-linux-*.deb)
+          tarballs=(dist/CyberSlots-"$VERSION"-linux-*.tar.gz)
+          missing=()
+          [ "${#appimages[@]}" -gt 0 ] || missing+=("AppImage")
+          [ "${#debs[@]}" -gt 0 ] || missing+=("deb")
+          [ "${#tarballs[@]}" -gt 0 ] || missing+=("tar.gz")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::缺少预期产物：${missing[*]}"
+            ls -la dist || true
+            exit 1
+          fi
+          for f in "${appimages[@]}" "${debs[@]}" "${tarballs[@]}"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::产物为空：$f"
+              exit 1
+            fi
+            ls -lh "$f"
+          done
+
+      - name: Stage assets on release
+        if: needs.meta.outputs.publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=()
+          for f in dist/*; do
+            [ -f "$f" ] || continue
+            base=$(basename "$f")
+            case "$base" in builder-*) continue ;; esac
+            case "$base" in
+              *.AppImage|*.deb|*.tar.gz|*.yml|*.blockmap) assets+=("$f") ;;
+            esac
+          done
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "::error::dist/ 里没有可发布的产物"
+            exit 1
+          fi
+          ls -lh "${assets[@]}"
+          gh release upload "$TAG" "${assets[@]}" --clobber
+
+  # ---------------------------------------------------------------- 转正
+  # 两个平台都成功后才把草稿 Release 转正；任一 build 失败则本 job 不运行
+  # （草稿留在那里，对外不可见，修好后重跑即可 --clobber 覆盖）。
+  finalize:
+    name: finalize release
+    needs: [meta, build-win, build-linux]
+    if: ${{ needs.meta.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Undraft release (unless draft requested)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 没有 checkout，gh 靠 GH_REPO 定位仓库。
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          # tag 推送时 inputs.draft 为空 → 按「正式发布」处理（草稿只用于手动试跑）。
+          DRAFT: ${{ inputs.draft || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "$DRAFT" = "true" ]; then
+            echo "::notice::draft=true → 保留草稿 Release $TAG（制品已上传，不对外发布）"
+            exit 0
+          fi
+          gh release edit "$TAG" --draft=false
+          echo "Release: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG"

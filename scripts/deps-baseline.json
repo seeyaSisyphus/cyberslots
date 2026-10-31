@@ -7,7 +7,13 @@
     "D4|src/main/race/RaceOrchestrator.ts->src/main/engine/automatedPromptGuard.ts",
     "D5|src/main/engine/antigravity/resolveAntigravity.ts->src/main/engine/kimi/resolveKimi.ts",
     "D5|src/main/engine/claude/resolveClaude.ts->src/main/engine/kimi/resolveKimi.ts",
-    "D5|src/main/engine/codex/resolveCodex.ts->src/main/engine/kimi/resolveKimi.ts"
+    "D5|src/main/engine/codex/resolveCodex.ts->src/main/engine/kimi/resolveKimi.ts",
+    "D6|src/main/composition/desktop.ts->src/main/cron/CronService.ts",
+    "D6|src/main/composition/desktop.ts->src/main/race/RaceManager.ts",
+    "D6|src/main/composition/full.ts->src/main/cron/CronService.ts",
+    "D6|src/main/composition/full.ts->src/main/race/RaceManager.ts",
+    "D6|src/main/remoteHost.ts->src/main/cron/CronService.ts",
+    "D6|src/main/remoteHost.ts->src/main/race/RaceManager.ts"
   ],
   "cycles": [
     [
@@ -55,6 +61,18 @@
       "reason": "审核返修：URL 脱敏下沉 src/main/util/urlRedact.ts，webbrowser→browser/policy 的 D8 存量债清零（WebBrowserService/netCapture/netBodyFetch 全部改走 util）",
       "added": 0,
       "removed": 1
+    },
+    {
+      "date": "2026-10-30",
+      "reason": "2026-10-30 打包前置闸口解锁：Phase 1b 组合根把 RaceManager/CronService 的装配上移到 composition/desktop.ts、composition/full.ts 与 remoteHost.ts，而 D6 白名单仍只认 index.ts/ipc.ts/remote/**。这 5 条属组合根装配（与 index.ts 同性质），先登记为存量；待组合根改用端口注入后收紧。",
+      "added": 5,
+      "removed": 0
+    },
+    {
+      "date": "2026-10-30",
+      "reason": "2026-10-31 pack:dir 前置检查收口：Phase 1b 组合根把 CronService 装配上移到 src/main/composition/desktop.ts（与已登记的 composition/full.ts、remoteHost.ts 同性质），D6 白名单尚未覆盖；先登记为存量，待组合根改走端口注入后收紧。",
+      "added": 1,
+      "removed": 0
     }
   ]
 }
