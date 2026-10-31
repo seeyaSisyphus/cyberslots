@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-10-30.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-10-31.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -21,9 +21,9 @@
       "bytes": 157251
     },
     "mobile/src/pages/SessionPage.tsx": {
-      "branches": 1471,
-      "statements": 3483,
-      "bytes": 374455
+      "branches": 1470,
+      "statements": 3479,
+      "bytes": 374270
     },
     "mobile/src/store/remoteStore.ts": {
       "branches": 404,
@@ -43,17 +43,17 @@
     "src/main/engine/SessionManager.ts": {
       "branches": 2284,
       "statements": 5208,
-      "bytes": 703929
+      "bytes": 703911
     },
     "src/main/engine/changeTracker.ts": {
-      "branches": 854,
-      "statements": 2025,
-      "bytes": 187618
+      "branches": 853,
+      "statements": 2024,
+      "bytes": 187537
     },
     "src/main/engine/claude/ClaudeAdapter.ts": {
-      "branches": 1465,
-      "statements": 3249,
-      "bytes": 392721
+      "branches": 1463,
+      "statements": 3242,
+      "bytes": 392502
     },
     "src/main/engine/codex/CodexAdapter.ts": {
       "branches": 647,
@@ -91,14 +91,14 @@
       "bytes": 82998
     },
     "src/main/remote/remoteService.ts": {
-      "branches": 491,
+      "branches": 484,
       "statements": 1051,
-      "bytes": 101528
+      "bytes": 101500
     },
     "src/main/remote/rpcHandler.ts": {
-      "branches": 1275,
-      "statements": 2420,
-      "bytes": 264711
+      "branches": 1269,
+      "statements": 2402,
+      "bytes": 264416
     },
     "src/main/webbrowser/WebBrowserService.ts": {
       "branches": 1041,
@@ -106,9 +106,9 @@
       "bytes": 224057
     },
     "src/main/worktree/WorktreeService.ts": {
-      "branches": 440,
+      "branches": 438,
       "statements": 1141,
-      "bytes": 109078
+      "bytes": 108996
     },
     "src/renderer/src/components/Composer.tsx": {
       "branches": 875,
@@ -123,7 +123,7 @@
     "src/renderer/src/components/SettingsView.tsx": {
       "branches": 791,
       "statements": 1394,
-      "bytes": 262051
+      "bytes": 262054
     },
     "src/renderer/src/components/workspace/FilePreview.tsx": {
       "branches": 643,
@@ -3357,6 +3357,134 @@
         "bytes": 221052
       },
       "reason": "实测下降：bytes 222735→221052"
+    },
+    {
+      "date": "2026-10-31",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 1471,
+        "statements": 3483,
+        "bytes": 374455
+      },
+      "to": {
+        "branches": 1470,
+        "statements": 3479,
+        "bytes": 374270
+      },
+      "reason": "实测下降：branches 1471→1470, statements 3483→3479, bytes 374455→374270"
+    },
+    {
+      "date": "2026-10-31",
+      "path": "src/main/engine/changeTracker.ts",
+      "action": "lower",
+      "from": {
+        "branches": 854,
+        "statements": 2025,
+        "bytes": 187618
+      },
+      "to": {
+        "branches": 853,
+        "statements": 2024,
+        "bytes": 187537
+      },
+      "reason": "实测下降：branches 854→853, statements 2025→2024, bytes 187618→187537"
+    },
+    {
+      "date": "2026-10-31",
+      "path": "src/main/engine/claude/ClaudeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1465,
+        "statements": 3249,
+        "bytes": 392721
+      },
+      "to": {
+        "branches": 1463,
+        "statements": 3242,
+        "bytes": 392502
+      },
+      "reason": "实测下降：branches 1465→1463, statements 3249→3242, bytes 392721→392502"
+    },
+    {
+      "date": "2026-10-31",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "lower",
+      "from": {
+        "branches": 2284,
+        "statements": 5208,
+        "bytes": 703929
+      },
+      "to": {
+        "branches": 2284,
+        "statements": 5208,
+        "bytes": 703911
+      },
+      "reason": "实测下降：bytes 703929→703911"
+    },
+    {
+      "date": "2026-10-31",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 491,
+        "statements": 1051,
+        "bytes": 101528
+      },
+      "to": {
+        "branches": 484,
+        "statements": 1051,
+        "bytes": 101500
+      },
+      "reason": "实测下降：branches 491→484, bytes 101528→101500"
+    },
+    {
+      "date": "2026-10-31",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1275,
+        "statements": 2420,
+        "bytes": 264711
+      },
+      "to": {
+        "branches": 1269,
+        "statements": 2402,
+        "bytes": 264416
+      },
+      "reason": "实测下降：branches 1275→1269, statements 2420→2402, bytes 264711→264416"
+    },
+    {
+      "date": "2026-10-31",
+      "path": "src/main/worktree/WorktreeService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 440,
+        "statements": 1141,
+        "bytes": 109078
+      },
+      "to": {
+        "branches": 438,
+        "statements": 1141,
+        "bytes": 108996
+      },
+      "reason": "实测下降：branches 440→438, bytes 109078→108996"
+    },
+    {
+      "date": "2026-10-31",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 791,
+        "statements": 1394,
+        "bytes": 262051
+      },
+      "to": {
+        "branches": 791,
+        "statements": 1394,
+        "bytes": 262054
+      },
+      "reason": "2026-10-31 补登记 fc8f5770：设置项标题 pt-2.5→pt-[17px] 光学校正（契约 498）使 SettingsView.tsx bytes 262051→262054；仅 +3 字节、branches/statements 不变。该提交漏跑 arch 基线更新，pack:dir 的 typecheck:web 因此被 arch-budget-guard 阻断"
     }
   ],
   "policyHistory": []
