@@ -162,6 +162,27 @@ describe('SessionManager 用量自动合并', () => {
     expect(stats.byModel[0]).toMatchObject({ model: 'no-such-model-xyz', unpriced: true, costPartial: false });
   });
 
+  it('嵌套网关同模型合并且有价（deepseek-official/wb/… vs wb/g:…）', () => {
+    // 2026-10-30 实测缺陷：`deepseek-official/wb/deepseek-flash` 的计费键剩
+    // `wb/deepseek-flash`，与 `deepseek-flash` 分成两个桶；前者查不到费率显示「—」，
+    // 且两桶 label 同为 `wb/g:deepseek-flash`（看起来像没合并）。
+    const { sm, setEnabled } = harness([
+      row({ turnId: 1, model: 'wb/deepseek-flash', display: 'deepseek-official/wb/deepseek-flash', input: 100 }),
+      row({ turnId: 2, model: 'deepseek-flash', display: 'deepseek-official/wb/g:deepseek-flash', input: 50 }),
+    ]);
+    setEnabled(true);
+    const stats = statsOf(sm);
+    expect(stats.byModel).toHaveLength(1);
+    expect(stats.byModel[0]).toMatchObject({
+      model: 'wb/g:deepseek-flash',
+      requests: 2,
+      inputTokens: 150,
+      unpriced: false,
+      costPartial: false,
+    });
+    expect(stats.byModel[0]!.costUsd).toBeGreaterThan(0);
+  });
+
   it('sessionUsageCost 同口径：会话面板也合并且保留 unpriced', () => {
     setUserPricing([{ model: 'cantus 400k', input: 1, output: 2, cacheRead: 0.1 }]);
     const { sm, setEnabled } = harness([

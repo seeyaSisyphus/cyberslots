@@ -19,7 +19,7 @@
  */
 
 import type { PricingEntry } from '@shared/types';
-import { stripGatewaySegments, stripModelTierSuffix } from '@shared/modelName';
+import { stripGatewayChain, stripGatewaySegments, stripModelTierSuffix } from '@shared/modelName';
 
 import { pricingFingerprint } from './pricing';
 
@@ -121,7 +121,10 @@ function fallbackFamilyLabel(display: string): string {
  */
 export function resolveUsageGroup(display: string, billingKey: string): { key: string; label: string } {
   const shown = display || billingKey || '';
-  const billing = billingKey || shown;
+  // 计费键可能是嵌套网关链（`deepseek-official/wb/deepseek-flash`）：剥到稳定裸名，
+  // 否则 family fallback 会得到 `wb/deepseek-flash`（与 `deepseek-flash` 裂成两桶，
+  // 且该桶查不到费率）。展示名仍用 shown（保留供应商分段）。
+  const billing = stripGatewayChain(billingKey || shown);
 
   let channel = '';
   for (const rule of CHANNEL_RULES) {

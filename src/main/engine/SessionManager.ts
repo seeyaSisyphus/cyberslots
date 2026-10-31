@@ -81,7 +81,7 @@ import type { FoldCtx } from '@shared/messageFold';
 import type { MessageOp } from '@shared/messageOps';
 import { log } from '../log/logger';
 import { writeJsonAtomicSync, writeJsonAtomic } from '../util/atomicFile';
-import { entryCurrency, estimateRowCost, estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
+import { entryCurrency, estimateRowCost, estimateRowCostUsd, findPricingWithGatewayFallback, pricingTable } from '../usage/pricing';
 import { UsageLedger, usageRowFpVariants, type LedgerEngineId, type UsageRow } from '../usage/usageLedger';
 import { dropPhantomCheckpointRows, type AuthoritativeRow } from '../usage/phantomCheckpointRows';
 import { UsageGroupBuckets } from '../usage/usageGrouping';
@@ -8823,7 +8823,7 @@ export class SessionManager {
       let mixed = false;
       let priced = false;
       for (const s of segs) {
-        const entry = findPricing(s.model, table);
+        const entry = findPricingWithGatewayFallback(s.model, table);
         if (!entry) continue;
         priced = true;
         const cur = entryCurrency(entry);
@@ -9245,7 +9245,7 @@ export class SessionManager {
   ): Array<{ model: string; display: string; input: number; output: number; cached: number; calls?: number; costUsd: number; pricing?: PricingEntry }> {
     return SessionManager.rowSegments(row).map((s) => {
       if (s.input + s.output + s.cached <= 0) return { ...s, costUsd: 0 };
-      const entry = findPricing(s.model, table);
+      const entry = findPricingWithGatewayFallback(s.model, table);
       if (!entry) return { ...s, costUsd: 0 };
       return { ...s, costUsd: estimateRowCostUsd(entry, row.ts, s.input, s.output, s.cached, cnyRate, s.contextUsed), pricing: entry };
     });

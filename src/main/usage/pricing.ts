@@ -24,6 +24,7 @@ import { writeFile as writeFileAsync } from 'node:fs/promises';
 
 import type { HolidayCalendar, OffpeakTimezone, PricingCurrency, PricingEntry, PricingSourceEntry, PricingTier } from '@shared/types';
 import { inOffpeakAt } from '@shared/offpeakWindow';
+import { stripGatewayChain } from '@shared/modelName';
 import { log } from '../log/logger';
 
 // ------------------------------------------------------------- 费率结构
@@ -202,6 +203,31 @@ export function findPricing(model: string, table: readonly PricingEntry[]): Pric
     }
   }
   return hit;
+}
+
+/** 带**嵌套网关回退**的费率查找（用量统计 / 单回合费用专用）：
+ *  真实用量会出现 `deepseek-official/wb/deepseek-flash` 这类外层 official + 内层 wb
+ *  的计费键（`normalizeModelName` 只剥一层，剩 `wb/deepseek-flash`）。原样查不到时
+ *  逐层剥网关分段再查，避免同一模型一半有价、一半显示「—」。只在 miss 时回退，
+ *  用户按分段原样名配置的费率仍优先。
+ *
+ *  刻意不并入 `findPricing`：`RaceManager` 等身份比对依赖「原样名不直接命中」的
+ *  既有契约（costKey 回归用例钉住），此处只服务费用估算出口。 */
+export function findPricingWithGatewayFallback(
+  model: string,
+  table: readonly PricingEntry[],
+): PricingEntry | undefined {
+  if (!model) return undefined;
+  let query = model.trim().toLowerCase();
+  if (!query) return undefined;
+  for (let i = 0; i < 4; i += 1) {
+    const hit = findPricing(query, table);
+    if (hit) return hit;
+    const next = stripGatewayChain(query).toLowerCase();
+    if (!next || next === query) return undefined;
+    query = next;
+  }
+  return undefined;
 }
 
 /** 条目数值币种：缺省 = usd（兼容旧 settings 与旧 models.dev 缓存）。 */

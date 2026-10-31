@@ -49,6 +49,24 @@ export function stripGatewaySegments(name: string): string {
   return i > 0 ? parts.slice(i).join(':') : head;
 }
 
+/** 连续剥网关分段（嵌套 relay/provider 链）：`deepseek-official/wb/deepseek-flash`
+ *  → `wb/deepseek-flash` → `deepseek-flash`。
+ *
+ *  `stripGatewaySegments` 只剥一层；真实用量里存在「外层 official + 内层 wb」的
+ *  嵌套显示名（2026-10-30 实测：同一 WorkBuddy 模型因此裂成两行，其中一行还因
+ *  计费键 `wb/deepseek-flash` 查不到费率显示「—」）。计费键与分组家族都必须剥到
+ *  稳定形态；展示名仍由 `stripGatewaySegments` 的既有口径负责（不改变默认展示）。
+ *  幂等；无网关分段时原样返回。 */
+export function stripGatewayChain(name: string): string {
+  let out = name.trim();
+  for (let i = 0; i < 4; i += 1) {
+    const next = stripGatewaySegments(out).trim();
+    if (!next || next === out) break;
+    out = next;
+  }
+  return out;
+}
+
 /** 剥离**窗口/思考档位后缀**（「自动合并」的分组身份口径，非默认展示口径）。
  *
  *  实测形态（用户环境真实模型名）：

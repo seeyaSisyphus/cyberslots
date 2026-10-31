@@ -10,6 +10,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { PricingEntry } from '@shared/types';
 import { UsageGroupBuckets, resolveUsageGroup } from './usageGrouping';
+import { findPricingWithGatewayFallback, pricingTable } from './pricing';
 
 /** 只填解析需要的两个名字（display / 计费键）。 */
 const group = (display: string, billingKey = display.toLowerCase()) => resolveUsageGroup(display, billingKey);
@@ -69,6 +70,19 @@ describe('resolveUsageGroup — 渠道 + 家族', () => {
     ];
     expect(new Set(sonus.map((g) => g.key)).size).toBe(1);
     expect(sonus[2]!.label).toBe('qoder/Sonus');
+  });
+
+  it('嵌套网关：deepseek-official/wb/deepseek-flash 与 wb/g: 同组且同 label', () => {
+    // 2026-10-30 实测：同一 WorkBuddy 模型两种 relay 形态；旧实现 family fallback
+    // 得到 `wb/deepseek-flash`（另一个 key），导致同 label 两行、其中一行无费率。
+    const a = group('deepseek-official/wb/deepseek-flash', 'wb/deepseek-flash');
+    const b = group('deepseek-official/wb/g:deepseek-flash', 'deepseek-flash');
+    expect(a.key).toBe(b.key);
+    expect(a.label).toBe('wb/g:deepseek-flash');
+    expect(b.label).toBe('wb/g:deepseek-flash');
+    // 计费键也要能回退到裸名费率条目（否则合并行仍会带「—」/下限）。
+    expect(findPricingWithGatewayFallback('wb/deepseek-flash', pricingTable())?.model).toBe('deepseek-flash');
+    expect(findPricingWithGatewayFallback('deepseek-official/wb/deepseek-flash', pricingTable())?.model).toBe('deepseek-flash');
   });
 
   it('label 全局唯一：同 label 必同 key（含空前缀渠道与 fallback）', () => {
