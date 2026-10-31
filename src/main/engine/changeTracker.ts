@@ -77,6 +77,7 @@ import { log } from '../log/logger';
 import type { EditReceipt } from './fileMutationRisk';
 import { ShadowGit, gitBlobHashHex } from './shadowGit';
 import type { FileStatus } from './shadowGit';
+import { generateTraceId, shadowEventBus } from './shadowGitObserver';
 
 interface SessionState {
   /** 基线快照 tree hash（首个回合开始时拍；null = 尚未拍到）。 */
@@ -525,17 +526,52 @@ export class ChangeTracker {
     // 赛马审计拿到「（无文件改动）」并对空摘要判 FAIL（2026-09-29 事故：影子仓库
     // 因扫描超时被误销毁，527 份台账里 504 份基线悬空）。
     // 代价：一次 cat-file 探针（本回合已跑过整树 add -A，可忽略）。
-    const baselineAlive = s.baselineHash ? await this.shadow.hasSnapshot(root, s.baselineHash) : false;
-    if (!baselineAlive) {
-      if (s.baselineHash) {
-        log.warn('changes', 'baseline snapshot missing — re-baselining this session', {
-          sessionId,
-          staleBaseline: s.baselineHash,
-          newBaseline: hash,
+    const refusal = this.shadow.getRefusalReason(root);
+    if (refusal && refusal.reason !== 'scan-timeout') {
+      // 永久判拒（drive-root / too-large）下 `hasSnapshot` 恒 false 属**假阴性**：
+      // 重拍只会把台账基线每回合改写成当前树，把「相对基线的变更」永久抹平。
+      log.debug('changes', 'baseline check skipped — shadow git refused for root', { sessionId, root, reason: refusal.reason });
+    } else {
+      const baselineAlive = s.baselineHash ? await this.shadow.hasSnapshot(root, s.baselineHash) : false;
+      if (!baselineAlive) {
+        const staleBaseline = s.baselineHash ? `${s.baselineHash.slice(0, 8)}...` : undefined;
+        const newBaseline = `${hash.slice(0, 8)}...`;
+        // 自愈链路的两个时刻都要落事件：detect（发现悬空/首拍）与 reset（已重拍），
+        // 共用同一 traceId —— 「哪条基线什么时候悬空、被换成了什么」一条 grep 就能还原。
+        const traceId = generateTraceId();
+        shadowEventBus.emitEvent({
+          timestamp: Date.now(),
+          traceId,
+          root,
+          scope: 'heal',
+          phase: 'detect',
+          status: staleBaseline ? 'warn' : 'success',
+          staleBaseline,
+          newBaseline,
         });
+        if (staleBaseline) {
+          log.warn('changes', 'baseline snapshot missing — re-baselining this session', {
+            sessionId,
+            staleBaseline,
+            root,
+          });
+        } else {
+          log.debug('changes', 'baseline hash not set — shot initial', { sessionId, root });
+        }
+        s.baselineHash = hash;
+        dirty = true;
+        shadowEventBus.emitEvent({
+          timestamp: Date.now(),
+          traceId,
+          root,
+          scope: 'heal',
+          phase: 'reset',
+          status: 'success',
+          staleBaseline,
+          newBaseline,
+        });
+        log.info('changes', 'baseline reset complete', { sessionId, newBaseline });
       }
-      s.baselineHash = hash;
-      dirty = true;
     }
     if (dirty) this.persist(sessionId);
   }
@@ -1140,6 +1176,13 @@ export class ChangeTracker {
     // ok=false（ensure 失败 / 基线悬空 / git 抖动）时 stat 是**不可信空表**，
     // 只能用于「有差异就补」的可见性方向；修剪（把缺席当「已还原」）必须停手。
     const { ok: statOk, changes: stat } = await this.shadow.diffStatChecked(root, s.baselineHash);
+    if (!statOk) {
+      log.warn('changes', 'diffStat failed — session change list may be incomplete', {
+        sessionId,
+        root,
+        baselineHash: `${s.baselineHash?.slice(0, 8)}...`,
+      });
+    }
     // ① 回合归因补 touched：shell 具名路径（E3）没有 fileChange 事件，这是它们
     //    进变更清单的唯一路径（事件直报的早在 noteEdit 就位，has 判断跳过）。
     if (attributed) {
@@ -2378,11 +2421,29 @@ export class ChangeTracker {
     return { removedRepos, removedTmpPacks, freedBytes };
   }
 
-  /** 安全 gc（refs 投影 + gc --prune=now；详见 ShadowGit.gc）。 */
+  /** 安全 gc（refs 投影 + gc --prune=now；详见 ShadowGit.gc）。
+   *
+   *  **sessionId 去重**：同一工作区下多会话共享影子仓库，需合并各会话的
+   *  keepHashes 并去重（hash 集合可能重复，如基线相同/回合重叠）。
+   *  **日志完备**：传入的 sessionId 列表与最终保活的 hash 数量必须可追溯，
+   *  方便排查「某个 hash 是否被漏保导致悬空」的问题（2026-09-30 事故根因）。
+   */
   async gcShadow(root: string, keepSessionIds: string[]): Promise<{ beforeBytes: number; afterBytes: number } | null> {
-    const hashes: string[] = [];
-    for (const id of keepSessionIds) hashes.push(...this.keepHashes(id));
-    return this.shadow.gc(root, hashes);
+    const hashSet = new Set<string>();
+    for (const id of keepSessionIds) {
+      const hashes = this.keepHashes(id);
+      for (const h of hashes) hashSet.add(h);
+    }
+    const hashes = [...hashSet];
+    const result = await this.shadow.gc(root, hashes);
+    log.info('changes', 'shadow git gc done', {
+      root,
+      sessionIds: keepSessionIds.length,
+      keptHashes: hashes.length,
+      beforeBytes: result?.beforeBytes ?? 0,
+      afterBytes: result?.afterBytes ?? 0,
+    });
+    return result;
   }
 
   // ------------------------------------------------------------- internals
@@ -3518,4 +3579,44 @@ function semanticCounts(
     dels += x.dels;
   }
   return { adds, dels };
+}
+
+/** 诊断方法：返回给定会话的基线健康状态（供调试用）。 */
+export async function diagnoseSessionBaseline(
+  tracker: ChangeTracker,
+  sessionId: string,
+  root: string | null,
+): Promise<{
+  sessionId: string;
+  baselineHash: string | null;
+  baselineAlive: boolean;
+  touchedCount: number;
+  turnsCount: number;
+  marksCount: number;
+}> {
+  // 诊断面必须能读私有台账与影子仓库：集中成一处窄口，避免逐字段断言散落。
+  const internals = tracker as unknown as {
+    sessions: Map<string, SessionState>;
+    shadow: Pick<ShadowGit, 'hasSnapshot'>;
+  };
+  const s = internals.sessions.get(sessionId);
+  if (!s) {
+    return {
+      sessionId,
+      baselineHash: null,
+      baselineAlive: false,
+      touchedCount: 0,
+      turnsCount: 0,
+      marksCount: 0,
+    };
+  }
+  const baselineAlive = s.baselineHash && root ? await internals.shadow.hasSnapshot(root, s.baselineHash) : false;
+  return {
+    sessionId,
+    baselineHash: s.baselineHash ?? null,
+    baselineAlive,
+    touchedCount: s.touched.size,
+    turnsCount: s.turns.length,
+    marksCount: s.marks.length,
+  };
 }

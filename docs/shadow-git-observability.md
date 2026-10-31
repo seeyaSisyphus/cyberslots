@@ -147,18 +147,21 @@
 **示例**：
 ```json
 {"ts":1735689600000,"traceId":"a1b2c3d4e5f6g7h8","root":"proj","scope":"gc","phase":"projectRefs","status":"start"}
-{"ts":1735689600100,"traceId":"a1b2c3d4e5f6g7h8","root":"proj","scope":"gc","phase":"createRefs","status":"success","keptRefs":15,"skippedCount":2,"skippedExamples":["abc12345...(invalid format)","def67890...(non-existent)"]]}
-{"ts":1735689600500,"traceId":"a1b2c3d4e5f6g7h8","root":"proj","scope":"gc","phase":"finish","status":"success","keptRefs":15,"beforeBytes":104857600,"afterBytes":52428800,"freedBytes":52428800}
+{"ts":1735689600100,"traceId":"a1b2c3d4e5f6g7h8","root":"proj","scope":"gc","phase":"createRefs","status":"warn","keptRefs":15,"skippedCount":2,"skippedHashes":["abc12345... (invalid format)","def67890... (non-existent)"]}
+{"ts":1735689600500,"traceId":"a1b2c3d4e5f6g7h8","root":"proj","scope":"gc","phase":"finish","status":"success","keptRefs":15,"beforeBytes":104857600,"afterBytes":52428800}
+{"ts":1735689602000,"traceId":"h9i0j1k2l3m4n5o6","root":"proj","scope":"heal","phase":"reset","status":"success","staleBaseline":"abcd1234...","newBaseline":"efgh5678..."}
 ```
 
 **字段说明**：
 - `ts`: Unix 毫秒时间戳
-- `traceId`: 16 字符短 ID（MD5 截取），用于关联同一操作的所有事件
+- `traceId`: 16 字符短 ID（MD5 截取），用于关联同一操作的所有事件（`withTracing` 把本次 traceId 传给回调，内部分段事件共用同一 ID）
 - `root`: 工作区 basename（脱敏处理）
 - `scope`: `snapshot/diff/gc/refuse/heal/maintain`
 - `phase`: 子阶段标识
 - `status`: `start/success/error/warn`
-- 其余字段根据事件类型动态包含
+- 明细字段走**显式白名单**（`durationMs / hash / files / bytes / baselineHash / paths / resultsCount / ok / keptRefs / beforeBytes / afterBytes / skippedHashes / skippedCount / reason / destroyed / staleBaseline / newBaseline / sessionIdsCount / reposProcessed / freedBytes / error`）；缺席/空值/空数组**整键省略**；`skippedHashes` 只留前 20 条样本（总数看 `skippedCount`）。
+
+> **采样闸（重要）**：`scope=diff` 是高频轮询路径。**只落**「失败（`ok=false` / `status=error`）或耗时 ≥ 2000ms」的样本；`start` 与快速成功只进内存指标（每 5 分钟一条 `performance summary`）。所以「日志里没有 diff 事件」是正常现象，不等于 diffStat 没跑。
 
 ---
 

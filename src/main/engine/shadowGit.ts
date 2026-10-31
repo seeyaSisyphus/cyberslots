@@ -25,6 +25,7 @@ import { app } from 'electron';
 import type { ShadowGitSettings, ShadowRefusal } from '@shared/types';
 import { log } from '../log/logger';
 import { dirSize } from '../fs/dirSize';
+import { withTracing, shadowEventBus, generateTraceId } from './shadowGitObserver';
 
 const execFileAsync = promisify(execFile);
 
@@ -369,12 +370,30 @@ export class ShadowGit {
       // 销毁与否是最要命的语义差别（悬空 baseline 全由它引起）—— 必须留痕可查。
       destroyed: destructive,
     });
+    // 判拒是「本 root 从此没有影子快照」的唯一原因：事件面必须能回答「哪天、哪个 root、为什么」。
+    shadowEventBus.emitEvent({
+      timestamp: Date.now(),
+      traceId: generateTraceId(),
+      root,
+      scope: 'refuse',
+      phase: 'assess',
+      status: 'warn',
+      reason: refusal.reason,
+      files: refusal.files,
+      bytes: refusal.bytes,
+      destroyed: destructive,
+    });
     this.onRefused?.(root, refusal);
   }
 
   /** 该 root 的判拒原因（null = 未拒用）。 */
   refusalReason(root: string): ShadowRefusal | null {
     return this.refusals.get(root) ?? null;
+  }
+
+  /** 暴露 refusalReason 供 ChangeTracker 调用（用于 baseline 自愈门禁）。 */
+  getRefusalReason(root: string): ShadowRefusal | null {
+    return this.refusalReason(root);
   }
 
   /**
@@ -557,17 +576,72 @@ export class ShadowGit {
       .catch(() => undefined);
   }
 
-  /** 快照当前工作树 → tree hash（尊重工作树 .gitignore + 影子 exclude）。 */
+  /** 快照当前工作树 → tree hash（尊重工作树 .gitignore + 影子 exclude）。
+   *
+   *  失败路径（ensure 失败 / 低磁盘跳过 / `add -A` 或 `write-tree` 非零退出）
+   *  此前一律 `return null` 且**零留痕** —— 调用方只看到「基线没拍成」，
+   *  排查时无从区分「磁盘不够 / git 挂了 / 判拒中」。故每次快照都发一条事件。 */
   async snapshot(root: string): Promise<string | null> {
     return this.lock(root, async () => {
+      const traceId = generateTraceId();
+      const startedAt = Date.now();
+      let phase: 'init' | 'add' | 'writeTree' = 'init';
+      let error = '';
+      let hash: string | null = null;
       const gitdir = await this.ensure(root);
-      if (!gitdir) return null;
-      if (this.lowOnDisk(root)) return null;
-      if ((await this.git(gitdir, root, ['add', '-A'])).code !== 0) return null;
-      const wt = await this.git(gitdir, root, ['write-tree']);
-      const hash = wt.code === 0 ? wt.stdout.trim() || null : null;
-      if (hash) this.checkRepoSize(root, gitdir);
+      if (gitdir && !this.lowOnDisk(root)) {
+        phase = 'add';
+        const add = await this.git(gitdir, root, ['add', '-A']);
+        if (add.code === 0) {
+          phase = 'writeTree';
+          const wt = await this.git(gitdir, root, ['write-tree']);
+          hash = wt.code === 0 ? wt.stdout.trim() || null : null;
+          if (!hash) error = wt.stderr.slice(0, 300) || 'write-tree returned no hash';
+        } else {
+          error = add.stderr.slice(0, 300) || 'add -A failed';
+        }
+      }
+      if (hash && gitdir) this.checkRepoSize(root, gitdir);
+      shadowEventBus.emitEvent({
+        timestamp: Date.now(),
+        traceId,
+        root,
+        scope: 'snapshot',
+        phase,
+        status: hash ? 'success' : error ? 'error' : 'warn',
+        durationMs: Date.now() - startedAt,
+        hash: hash ?? undefined,
+        error: error || undefined,
+      });
       return hash;
+    });
+  }
+
+  /** 发一条 diff 事件（高频路径：JSONL 侧只落失败/慢样本，全量计数进指标）。 */
+  private emitDiff(
+    root: string,
+    traceId: string,
+    phase: 'diffStat' | 'diffNames' | 'merge3' | 'revert',
+    baselineHash: string,
+    paths: readonly string[] | undefined,
+    startedAt: number,
+    ok: boolean,
+    resultsCount: number,
+    error?: string,
+  ): void {
+    shadowEventBus.emitEvent({
+      timestamp: Date.now(),
+      traceId,
+      root,
+      scope: 'diff',
+      phase,
+      status: ok ? 'success' : 'error',
+      durationMs: Date.now() - startedAt,
+      baselineHash: baselineHash.slice(0, 8),
+      paths: paths?.length ?? 0,
+      resultsCount,
+      ok,
+      error,
     });
   }
 
@@ -637,10 +711,15 @@ export class ShadowGit {
     hash: string,
     paths?: readonly string[],
   ): Promise<{ ok: boolean; changes: Map<string, { adds: number; dels: number; status: FileStatus }> }> {
+    const startedAt = Date.now();
+    const traceId = generateTraceId();
     return this.lock(root, async () => {
       const out = new Map<string, { adds: number; dels: number; status: FileStatus }>();
       const gitdir = await this.ensure(root);
-      if (!gitdir) return { ok: false, changes: out };
+      if (!gitdir) {
+        this.emitDiff(root, traceId, 'diffStat', hash, paths, startedAt, false, 0, 'shadow git unavailable for root');
+        return { ok: false, changes: out };
+      }
       // 路径限定时 add 也带同一 pathspec：`-A` 语义下未跟踪的新建文件照常入 index，
       // 但不必为与本次查询无关的文件做整树 stat/哈希（那正是慢的来源）。索引因此
       // 只在这几个路径上保持新鲜 —— 需要全量的调用方各自跑一次整树 add（snapshot/
@@ -712,6 +791,7 @@ export class ShadowGit {
       // 可信判据：index 刷新成功，且至少一条 diff 命令成功。两条都失败 =
       // 基线悬空 / git 不可用 / 命令异常，空 Map 不代表「无差异」。
       const ok = add.code === 0 && (nam.code === 0 || numstatOk);
+      this.emitDiff(root, traceId, 'diffStat', hash, paths, startedAt, ok, out.size);
       return { ok, changes: out };
     });
   }
@@ -943,6 +1023,8 @@ export class ShadowGit {
     hash: string,
     paths?: readonly string[],
   ): Promise<{ ok: boolean; changes: Map<string, { adds: number; dels: number; status: FileStatus; oldHash: string | null; newHash: string | null }> }> {
+    const startedAt = Date.now();
+    const traceId = generateTraceId();
     return this.lock(root, async () => {
       const out = new Map<
         string,
@@ -1000,7 +1082,9 @@ export class ShadowGit {
         if (!out.has(file) && !(numstatOk && entry.status === 'modified'))
           out.set(file, { adds: 0, dels: 0, ...entry });
       // 可信判据与 diffStatChecked 同口径：index 刷新成功，且至少一条 diff 命令成功。
-      return { ok: add.code === 0 && (raw.code === 0 || numstatOk), changes: out };
+      const ok = add.code === 0 && (raw.code === 0 || numstatOk);
+      this.emitDiff(root, traceId, 'diffStat', hash, paths, startedAt, ok, out.size);
+      return { ok, changes: out };
     });
   }
 
@@ -1169,29 +1253,121 @@ export class ShadowGit {
    * 全程持 root 锁，与快照互斥；仓库不存在返回 null（不为 gc 建仓）。
    */
   async gc(root: string, keepHashes: Iterable<string>): Promise<{ beforeBytes: number; afterBytes: number } | null> {
-    return this.lock(root, async () => {
-      const gitdir = this.gitdirFor(root);
-      if (!existsSync(join(gitdir, 'HEAD'))) return null;
-      const before = await dirSize(gitdir);
-      // 台账 hash 落地为 refs（对象已缺失的跳过——台账损坏不阻断压缩）。
-      const refs = await this.git(gitdir, root, ['for-each-ref', '--format=%(refname)', 'refs/shadow/']);
-      for (const line of refs.stdout.split('\n')) {
-        const r = line.trim();
-        if (r) await this.git(gitdir, root, ['update-ref', '-d', r]);
-      }
-      let kept = 0;
-      for (const h of new Set(keepHashes)) {
-        if (!/^[0-9a-f]{40}$/i.test(h)) continue;
-        if ((await this.git(gitdir, root, ['update-ref', `refs/shadow/${h}`, h])).code === 0) kept++;
-      }
-      const r = await this.git(gitdir, root, ['gc', '--prune=now', '--quiet']);
-      if (r.code !== 0) {
-        log.warn('changes', 'shadow git gc failed', { root, stderr: r.stderr.slice(0, 300) });
-        return null;
-      }
-      const after = await dirSize(gitdir);
-      log.info('changes', 'shadow git gc done', { root, keptRefs: kept, beforeBytes: before, afterBytes: after });
-      return { beforeBytes: before, afterBytes: after };
-    });
+    return this.lock(root, async () =>
+      withTracing(root, 'gc', 'main', async (traceId) => {
+        const gitdir = this.gitdirFor(root);
+        if (!existsSync(join(gitdir, 'HEAD'))) {
+          // 仓库不存在**不为 gc 建仓**（首回合才建）：留一条 warn 事件，把「没跑」
+          // 与「跑了但没效果」在日志面区分开。
+          shadowEventBus.emitEvent({
+            timestamp: Date.now(),
+            traceId,
+            root,
+            scope: 'gc',
+            phase: 'finish',
+            status: 'warn',
+            keptRefs: 0,
+          });
+          return null;
+        }
+        const before = await dirSize(gitdir);
+
+        // Phase 1: 清掉上一轮投影。refs/shadow 每次全量重建（跨实例 stale ref 会保活死对象）。
+        shadowEventBus.emitEvent({
+          timestamp: Date.now(),
+          traceId,
+          root,
+          scope: 'gc',
+          phase: 'projectRefs',
+          status: 'start',
+        });
+        const refs = await this.git(gitdir, root, ['for-each-ref', '--format=%(refname)', 'refs/shadow/']);
+        let deletedRefs = 0;
+        for (const line of refs.stdout.split('\n')) {
+          const r = line.trim();
+          if (!r) continue;
+          if ((await this.git(gitdir, root, ['update-ref', '-d', r])).code === 0) deletedRefs++;
+        }
+
+        // Phase 2: 投影本轮保活集。逐 hash 先验存活 —— 台账 hash 已悬空时
+        // `update-ref` 写进去只是死引用，gc 之后保活失败且**无从得知丢了哪一个**；
+        // 跳过原因必须分类留痕（invalid format / non-existent / update-ref failed）。
+        const skippedHashes: string[] = [];
+        let kept = 0;
+        const hashSet = new Set(keepHashes);
+        for (const h of hashSet) {
+          if (!/^[0-9a-f]{40}$/i.test(h)) {
+            skippedHashes.push(`${h.slice(0, 8)}... (invalid format)`);
+            continue;
+          }
+          const verify = await this.git(gitdir, root, ['cat-file', '-e', `${h}^{tree}`]);
+          if (verify.code !== 0) {
+            skippedHashes.push(`${h.slice(0, 8)}... (non-existent)`);
+            continue;
+          }
+          const updateResult = await this.git(gitdir, root, ['update-ref', `refs/shadow/${h}`, h]);
+          if (updateResult.code === 0) kept++;
+          else skippedHashes.push(`${h.slice(0, 8)}... (update-ref failed: ${updateResult.stderr.slice(0, 100)})`);
+        }
+        shadowEventBus.emitEvent({
+          timestamp: Date.now(),
+          traceId,
+          root,
+          scope: 'gc',
+          phase: 'createRefs',
+          status: skippedHashes.length > 0 ? 'warn' : 'success',
+          keptRefs: kept,
+          skippedHashes,
+          skippedCount: skippedHashes.length,
+        });
+        log.info('changes', 'shadow git gc ref projection', {
+          root,
+          deletedRefs,
+          totalRequested: hashSet.size,
+          keptRefs: kept,
+          skippedCount: skippedHashes.length,
+          skippedExamples: skippedHashes.slice(0, 10),
+        });
+
+        // Phase 3: prune。
+        const r = await this.git(gitdir, root, ['gc', '--prune=now', '--quiet']);
+        if (r.code !== 0) {
+          shadowEventBus.emitEvent({
+            timestamp: Date.now(),
+            traceId,
+            root,
+            scope: 'gc',
+            phase: 'prune',
+            status: 'error',
+            error: r.stderr.slice(0, 500),
+          });
+          log.warn('changes', 'shadow git gc failed', { root, stderr: r.stderr.slice(0, 300) });
+          return null;
+        }
+        const after = await dirSize(gitdir);
+
+        shadowEventBus.emitEvent({
+          timestamp: Date.now(),
+          traceId,
+          root,
+          scope: 'gc',
+          phase: 'finish',
+          status: 'success',
+          keptRefs: kept,
+          beforeBytes: before,
+          afterBytes: after,
+        });
+        log.info('changes', 'shadow git gc done', {
+          root,
+          keptRefs: kept,
+          requestedHashes: hashSet.size,
+          skippedHashes: skippedHashes.length,
+          beforeBytes: before,
+          afterBytes: after,
+          freedBytes: before - after,
+        });
+        return { beforeBytes: before, afterBytes: after };
+      }),
+    );
   }
 }

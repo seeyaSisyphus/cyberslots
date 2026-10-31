@@ -3,11 +3,11 @@
  * Window management, single-instance lock, engine lifecycle & cleanup.
  */
 
-import { app, BrowserWindow, globalShortcut, Menu, nativeImage, powerMonitor, shell, Tray } from 'electron';
+import { app, BrowserWindow, Menu, nativeImage, powerMonitor, shell, Tray } from 'electron';
 import { installPreviewProtocol, isAllowedPreviewFrameUrl, registerPreviewScheme, sanitizePreviewUrl } from './preview/PreviewProtocol';
 import { copyFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 
 import { logDataDirResolution, processPendingOldDataDir, resolveUserDataDir } from './config/dataDir';
 import { migrateDataDirSchemas, VERSIONED_FILES } from './config/schemaVersion';
@@ -16,6 +16,7 @@ import { SettingsStore } from './config/settings';
 import { L, setMainLang } from './i18n';
 import { SessionManager } from './engine/SessionManager';
 import { compatAudit } from './engine/compatAudit';
+import { enableObservability } from './engine/shadowGitObserver';
 import { CronService } from './cron/CronService';
 import { RaceManager } from './race/RaceManager';
 import { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
@@ -659,6 +660,8 @@ function startApp(): void {
     // 直连 API 用量台账（视觉转写/标题生成）—— 单一写入者，先于使用方构造。
     const directUsage = new DirectUsageRecorder(join(app.getPath('userData'), 'usage-direct-ledger.json'));
     sessions = new SessionManager(settings, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage);
+    // 启动影子 git 可观测性：JSONL 日志 + 性能监控（零侵入架构）。
+    enableObservability();
     // 共享 server 引擎的全局子代理配置接线（host spawn 期现取，避免旧快照）。
     sessions.attachHostConfigProviders();
     // 子代理配置生效进度 → 渲染层（codex/omp 要挂起引擎才生效）：设置页显示

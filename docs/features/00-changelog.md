@@ -48,10 +48,11 @@
 > - **④ `diffStat` 不可信时显式告警（`changeTracker.ts` `list`）** —— `diffStatChecked` 返回 `ok=false` 时输出 `diffStat failed — session change list may be incomplete`，与既有「`ok=false` 时一律不修剪 `touched`」配套：不修剪防丢账、告警防静默。
 > - **⑤ 零侵入可观测层（新增 `src/main/engine/shadowGitObserver.ts` + `index.ts` 启动期接线）** —— `EventHub` + `JsonlLogger`（`userData/logs/shadow-git-YYYY-MM-DD.jsonl`）+ `PerformanceMonitor`（5 分钟汇总）+ `withTracing()`；核心只 `emitEvent`，观察层订阅落盘。
 > - **⑥ 诊断工具集** —— `scripts/shadow_git_diag.py`、`scripts/check-shadow-baselines.mjs`、三份使用说明与一份分析 skill。
-> - **已知缺口（下一轮收口）** —— `shadow-git-*.jsonl` 序列化目前只落事件骨架，明细字段（`keptRefs` / `skippedHashes` / `staleBaseline`）实际落在主日志；`snapshot` / `diff` / `refuse` / `heal` 四类事件尚无发射点。
-> - **关键文件**：`src/main/engine/shadowGit.ts`、`src/main/engine/changeTracker.ts`、`src/main/engine/session/shadowGitGuard.ts`、`src/main/engine/shadowGitObserver.ts`、`src/main/index.ts`、`scripts/shadow_git_diag.py`、`scripts/check-shadow-baselines.mjs`。
-> - **⑦ 验证** —— `npx tsc --noEmit -p tsconfig.node.json` **exit 0**；按契约 417 **未跑全量**。**待用户实测**：变更面板 `SessionManager.ts` 行数与 `git diff` 量级一致；主日志出现 `shadow git gc ref projection` 且 `skippedCount` 为 0 或点名具体 hash。
-> - **行为口诀**：**「保活先验对象在，自愈先看拒没拒；明细落在主日志，骨架落在独立线」**。
+> - **⑦ 事件覆盖面与落盘格式收口（同回合补齐）** —— `snapshot` / `diff` / `refuse` / `heal` 全部接上发射点（快照失败逐次留痕、`diff` 带 `ok`/`resultsCount`、判拒带 `reason`/`destroyed`、自愈带 `staleBaseline`/`newBaseline`）；JSONL 序列化由字符串展开改为**显式白名单**（旧写法把字符串摊成字符索引键、明细全丢）；`withTracing` 回传 `traceId` 使内部分段与 start/finish 同链；`mkdirSync` 同步化、`app.getPath` 惰性化（模块顶层取路径会让单测替身抛错）、定时器 `unref()` + 耗时样本上限 200；`scope=diff` 只落失败/≥ 2000ms 样本。
+> - **⑧ 原始症状的真实归因（实测证据）** —— `+279 / -12169` 精确等于会话「赛马上下文延续设计」`ae5ff41e` 名下 4 个回合对 `SessionManager.ts` 的逐回合 `adds/dels` 累加，而该会话基线净变更仅 `393/116`；turn0 的 `before→after` 树差确为 `114/11852`，但同回合整树 diff 还含大量与该会话无关的产物 —— 那 11.8k 行删除来自**并行会话的引擎叶子模块抽取**，被本会话回合窗口按树差归因并永久冻结。属「回合冻结口径未规划『同窗口内别会话并发写入』」的功能设计遗漏，与悬空基线无关（该会话基线 `alive`）。诊断脚本新增「回合统计大面积增删候选」核查段（churn ≥ 1000 行点名），全库扫出 14 项、报障项居首。
+> - **⑨ 验证** —— 定向单测 10 文件 **176 例全绿**（新增 `shadowGitObserver.test.ts` 8 例锁住明细不丢/无字符索引键/截断/采样闸，旧实现会红）；`tsc -p tsconfig.node.json` exit 0；`oxlint --type-aware` 改动面 0 违规；`check-shadow-baselines.mjs` 实跑全库（609 会话 → 431 存活 / 65 悬空 / 0 库缺失）并精确点名报障项。按契约 417 **未跑全量**。**待用户实测**：变更面板不再出现与本会话无关的大面积增删；`shadow-git-*.jsonl` 出现带 `keptRefs`/`skippedHashes` 的 `gc/createRefs` 与 `heal/detect|reset`。
+> - **关键文件**：`src/main/engine/shadowGit.ts`、`src/main/engine/changeTracker.ts`、`src/main/engine/session/shadowGitGuard.ts`、`src/main/engine/shadowGitObserver.ts`、`src/main/engine/shadowGitObserver.test.ts`、`src/main/index.ts`、`scripts/shadow_git_diag.py`、`scripts/check-shadow-baselines.mjs`。
+> - **行为口诀**：**「保活先验对象在，自愈先看拒没拒；明细落在独立线，白名单里逐字段」**。
 >
 > 最后更新：2026-10-31（**影子 git 台账保活与基线自愈收口 + 可观测性与日志诊断体系** —— GC 投影前逐 hash 验存活、基线自愈加判拒门禁、`diffStat` 不可信显式告警、零侵入事件总线与诊断脚本 · `tsc` node 零报错，待用户实测）
 >

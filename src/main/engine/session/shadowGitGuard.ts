@@ -6,6 +6,7 @@ import type { EngineEvent, ShadowRefusal } from '@shared/types';
 
 import { log } from '../../log/logger';
 import { writeJsonAtomicSync } from '../../util/atomicFile';
+import { generateTraceId, shadowEventBus } from '../shadowGitObserver';
 
 /** shadow-git 安全 gc 的触发间隔（启动维护按此节流；手动压缩不受限）。 */
 export const SHADOW_GC_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -96,31 +97,61 @@ export class ShadowGitGuard {
    * = 现存全部会话 meta 的 cwd（含归档/赛马角色会话；chat 模式 cwd='' 不算）。
    */
   private async run(mode: 'startup' | 'clean' | 'gc'): Promise<ShadowMaintResult> {
-    const byRoot = new Map<string, string[]>();
-    for (const s of this.host.listSessions()) {
-      const cwd = s.cwd;
-      if (!cwd) continue;
-      const ids = byRoot.get(cwd) ?? [];
-      ids.push(s.id);
-      byRoot.set(cwd, ids);
-    }
-    const clean = await this.host.sweepShadow(new Set(byRoot.keys()));
-    let gc: ShadowGcResult | null = null;
-    const due = this.now() - this.readMarker() > SHADOW_GC_INTERVAL_MS;
-    if (mode === 'gc' || (mode === 'startup' && due)) {
-      gc = { repos: 0, beforeBytes: 0, afterBytes: 0 };
-      for (const [root, ids] of byRoot) {
-        const r = await this.host.gcShadow(root, ids);
-        if (r) {
-          gc.repos++;
-          gc.beforeBytes += r.beforeBytes;
-          gc.afterBytes += r.afterBytes;
-        }
+    const traceId = generateTraceId();
+    const startedAt = Date.now();
+    try {
+      const byRoot = new Map<string, string[]>();
+      for (const s of this.host.listSessions()) {
+        const cwd = s.cwd;
+        if (!cwd) continue;
+        const ids = byRoot.get(cwd) ?? [];
+        ids.push(s.id);
+        byRoot.set(cwd, ids);
       }
-      this.writeMarker();
-      log.info('session', 'shadow-git gc finished', { mode, repos: gc.repos, beforeBytes: gc.beforeBytes, afterBytes: gc.afterBytes });
+      const clean = await this.host.sweepShadow(new Set(byRoot.keys()));
+      let gc: ShadowGcResult | null = null;
+      const due = this.now() - this.readMarker() > SHADOW_GC_INTERVAL_MS;
+      if (mode === 'gc' || (mode === 'startup' && due)) {
+        gc = { repos: 0, beforeBytes: 0, afterBytes: 0 };
+        for (const [root, ids] of byRoot) {
+          const r = await this.host.gcShadow(root, ids);
+          if (r) {
+            gc.repos++;
+            gc.beforeBytes += r.beforeBytes;
+            gc.afterBytes += r.afterBytes;
+          }
+        }
+        this.writeMarker();
+        log.info('session', 'shadow-git gc finished', { mode, repos: gc.repos, beforeBytes: gc.beforeBytes, afterBytes: gc.afterBytes });
+      }
+      // 一轮维护只落**一条**结果事件（成功/失败二选一），与 gc 内部的
+      // projectRefs/createRefs/prune 分段共用同一 traceId，整链可一次 grep 到底。
+      shadowEventBus.emitEvent({
+        timestamp: Date.now(),
+        traceId,
+        root: '',
+        scope: 'maintain',
+        phase: mode,
+        status: 'success',
+        durationMs: Date.now() - startedAt,
+        sessionIdsCount: [...byRoot.values()].reduce((n, ids) => n + ids.length, 0),
+        reposProcessed: gc?.repos ?? 0,
+        freedBytes: gc ? gc.beforeBytes - gc.afterBytes : clean.freedBytes,
+      });
+      return { clean, gc };
+    } catch (error) {
+      shadowEventBus.emitEvent({
+        timestamp: Date.now(),
+        traceId,
+        root: '',
+        scope: 'maintain',
+        phase: mode,
+        status: 'error',
+        error: error instanceof Error ? error.message : String(error),
+        durationMs: Date.now() - startedAt,
+      });
+      throw error;
     }
-    return { clean, gc };
   }
 
   private markerFile(): string {
