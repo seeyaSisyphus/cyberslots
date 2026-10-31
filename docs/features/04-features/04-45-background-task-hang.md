@@ -265,6 +265,10 @@
 - 完整 `npm run typecheck` 仍被其他并发会话在 `settings.ts` / `SettingsView.tsx` 的 5 条架构违规阻断；`scope:check` 的 14 个越界文件均属其他会话，本任务 5 个文件在声明面内；按契约 417 **未跑全量**。
 - **待用户实测**：派发塔 worker，在「1 在跑」出现时让主回合收尾，输入框应立即显示「后台任务运行中（可继续输入）」；worker 与接续回合全部结束后恢复普通占位；启动失败的塔 worker 不得留下后台徽标或常驻卡。
 
+## 2026-10-29 补充（后台挂起会话在看板 / 侧栏 / 萌宠 / 手机端统一归入「进行中」）
+
+> **判据为功能设计遗漏收口**：本模块确立了「回合收尾但引擎后台工作未完结 → 会话未消停」的主进程语义（`turn.ended` 带 `backgroundPending` 时不盖 `completedAt`、不发完成通知，等 `alive + pending` 双归零才结案），但**展示层各面此前未消费这一状态**：看板分桶只认 `completedAt`（有历史完成记录的会话掉进「最近完成」、首轮即派发的会话更从看板消失）、侧栏状态筛选把它当「已完成」、桌面萌宠对这类会话完全失明、手机端标题行另挂 spinner 顶开标题列。收口：判据唯一真源落 `@shared/boardSessions.isBackgroundRunning`（仅 `idle`/`closed` 且计数非零），看板 / 侧栏筛选与折叠星轨 / 萌宠任务列表 / 手机端排序与左侧引擎圆片星轨环全部同源消费；「全部停止」只统计并只中止真实回合（严禁对后台挂起会话调 `cancel`，会留下挂账误杀自动接续回合）。详见 [04-339-dual-end-background-running-lane-and-orbit-parity.md](04-339-dual-end-background-running-lane-and-orbit-parity.md) 与 [00-changelog.md](../00-changelog.md) / [index.md](../index.md) 同日条目。
+
 ## 相关
 
 - §4.3 对话流（完成语义 deferral 与挂起回合处理）

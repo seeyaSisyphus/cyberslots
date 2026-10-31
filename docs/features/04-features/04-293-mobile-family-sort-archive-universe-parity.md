@@ -83,4 +83,28 @@ const visible = useMemo(
 
 ---
 
+## 5. 2026-10-30 追加：「进行中优先」排序的家族状态冒泡（在跑/在等的子分支顶起整族）
+
+### 5.1 报障与根因（功能设计遗漏：树形化时未同步排序键设计）
+用户报障：手机端首页排序选「进行中优先」时，一个正在处理 worktree 合流冲突的子分支对话在跑/在等，其对话族却仍沉在空闲会话堆里。根因与 4.293 主线同源但缺了另一半：
+* 会话列表 2026-09-05 树形化（`arrangeSessions`，提交 `5c1b6729`）后，**家族块的渲染位置完全由根行的排序梯队决定**，子分支自身的梯队对渲染位置无效；
+* 而 `sortSessions` 的 `case 'status'` 自引入起（`a8ba6bcd`，2026-08-27）就只按 `statusRank(s.status)`（会话自身状态）定梯队——树形化之前扁平列表里「在跑的子分支自己就是一行、按自身 running 排到最前」的行为随之静默丢失；
+* 家族时间冒泡（`computeFamilyTimestamps`）、赛马信号梯队接管（`raceSignals`）、后台任务同梯队（`bgRunning`）都是同形态的「行外活动顶起本行梯队」设计，唯独普通 running / awaiting 子分支这一入口漏了状态冒泡 → 「子分支在跑、根 idle」时整族沉到空闲堆。
+
+### 5.2 改法（`mobile/src/components/sessionTree.tsx`）
+* 新增 `bubbleFamilyRanks(universe, effRank)`：与 `computeFamilyTimestamps` 同构，沿 `parentId` 链把每个会话的**有效状态梯队**（`rankOf`：自身状态 + 派发在途 + 后台任务 `bgRunning` + 赛马信号，自身有明确状态时不越权）向祖先冒泡取**子树最优**；宇宙/防环/断链语义与家族时间戳一致（穿透归档中间层，共用同一份 `treeUniverse`）。
+* `case 'status'` 改按家族梯队排序，次级键仍为家族时间：在跑/在等的子分支把根行（即整个家族块）顶进对应梯队。
+* 边界纪律：**只向上冒泡**——空闲子孙不因「祖上在跑」被拉进进行中梯队（渲染上它仍嵌在根的家族块内）；**未读一律不冒泡**，卡片状态徽标 / 未读黄点等展示层仍恒用会话自身值；排序期内存推导、不落盘、不进协议投影；赛马信号「不越权」规则原样保留。
+
+### 5.3 规范同步
+* `docs/agents/architecture.md`「会话展示时间与家族排序键解耦契约」：原「『进行中/未读』排序键一律使用会话自身 status、严禁跨对话集聚合状态」表述修订——移动端「进行中优先」的状态梯队与家族时间戳同为排序期内存推导（`bubbleFamilyRanks`），未读仍恒自身、严禁聚合，仍严禁落盘与协议盖章 `familyStatus`。
+* `docs/agents/session.md` 契约 183 扩充：「进行中优先」状态梯队同样必须基于同一全量宇宙家族冒泡。
+
+### 5.4 验证
+* `mobile/src/components/sessionTree.test.ts` 新增 3 例回归：①在跑子分支把整族顶到进行中梯队（含 `arrangeSessions` 渲染口径断言）；②`awaiting` 子孙穿透归档中间层顶起根行；③只向上冒泡（根 running 不把空闲子分支拉进进行中梯队）。既有赛马信号 4 例测试不受影响。
+* 本会话环境无 shell：定向 `npx vitest run mobile/src/components/sessionTree.test.ts`、`npm run typecheck`、`npm run scope:check` 待执行；按契约 417 未跑全量。
+* **待用户实测**：手机端首页 → 排序切「进行中优先」→ 当某对话族的 worktree 子分支在跑/等待决策（根会话自身空闲）时，整个对话族（含根卡）应排在空闲家族之前，与树形化之前的扁平列表行为对齐。
+
+---
+
 > [← 返回功能列表总指引](../index.md)

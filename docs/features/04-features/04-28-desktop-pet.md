@@ -109,4 +109,6 @@
   - **单测与守卫**：`src/main/windowHints.test.ts` 覆盖三平台口径 + 三处创建点静态接线守卫（必须出现 `...nonTaskbarWindowOptions()` 且不得残留裸 `skipTaskbar:`），**契约 203 能红自检**（win32 去 `type` / darwin 去 `hiddenInMissionControl` / 任一处删 spread ⇒ 对应用例精准转红，恢复转绿）；`npm run typecheck` 与 `npm run build` 通过；
   - **待用户实测（Windows/macOS 本机跑不了，不谎报）**：Windows 重打包 → 最小化主窗弹出萌宠 → 任务栏只剩「赛博老虎机」，且**反复最小化/恢复 3~5 次**（旧 `DeleteTab` 失效路径）按钮不回来；macOS → Dock 仍只一个 App 图标、Mission Control 中不再出现萌宠/气泡/通知卡片。口径沉淀为契约 414。
 
+- **后台任务在跑的会话按「运行中」进伴随气泡任务列表（2026-10-29 追加，功能设计遗漏收口，详见 [04-339-dual-end-background-running-lane-and-orbit-parity.md](04-339-dual-end-background-running-lane-and-orbit-parity.md) 与 [00-changelog.md](../00-changelog.md) / [index.md](../index.md) 同日条目）**：萌宠此前虽已复用 `boardSessionLane` 与总控台同源，但泳道判据仍未读后台计数 —— 回合已收尾、引擎侧后台任务仍在跑的会话既不进「运行中」任务、也不进「已完成」（`boardSessionLane` 返回 `null`），伴随气泡对这类会话完全失明。现 `getActiveTasks()` 与 `syncStatus()` 均把 `sessions.remoteBackgroundCounts(sessionId)` 经同源判据 `isBackgroundRunning` 传入 `boardSessionLane`，后台在跑的会话按「运行中」进任务列表、心境不再误判为完成。
+
 > [← 返回总览](../index.md)

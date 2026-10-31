@@ -65,6 +65,8 @@
   - **卡片移除金点（`SessionCard.tsx`）**：用户反馈手机端会话列表卡片在 `starting` 状态下出现的 6px 金色圆点易与未读消息或进行中任务混淆，产生不必要的视觉噪音；直接移除标题行中的 `engineStarting` 金点渲染分支，手机端列表纯 `starting` 态静默呈现、不绘制任何状态图标；
   - **规范与守卫注释同步（`StatusBadge.tsx` / `SessionCard.tsx`）**：`StatusBadge` 顶部注释明确「`starting = 引擎启动态，手机端一律不绘制指示图标（用户决策，勿把桌面金点移植回来）」；`SessionCard.tsx` 植入防破坏守卫注释锁定该口径；
   - **功能与跨端口径保持**：左滑归档拦截（`archiveBlocked`）与「引擎启动中，暂不能归档」Toast 提示完整保留；会话详情页顶栏 `⟳ 启动中` 胶囊与发送在途 BrandSpinner 保持不变；桌面端侧栏与总控台静态金点保持不变。
+- **后台任务挂起收归左侧引擎圆片星轨环（2026-10-29 追加，功能设计遗漏收口，详见 [04-339-dual-end-background-running-lane-and-orbit-parity.md](04-339-dual-end-background-running-lane-and-orbit-parity.md) 与 [00-changelog.md](../00-changelog.md) / [index.md](../index.md) 同日条目）**：回合已收尾但引擎侧后台任务仍存活/待接续的会话（判据唯一真源 `@shared/boardSessions.isBackgroundRunning`，仅 `idle`/`closed` 且计数非零），此前在标题行正前方塞了一颗 13px `BrandSpinner`（照搬桌面窄行表达），把标题往右顶、破坏列表标题列左对齐；而手机端自有的左侧引擎圆片体系本就是前台在跑的专属表达位。现状：**① 动效位收归左侧圆片** —— `bgRunning` 与前台 `busy` 共用同一个星轨公转轨道（`ring-accent/35` + `AgentOrbitRing`），标题行不再挂任何 spinner；**② 与前台的区分** —— 只由「正在做什么」行是否流光承担（真实回合 `conversationBusy` 才流光，后台挂起保持静态弱墨）；**③ 徽章组件回归单一职责** —— `StatusBadge` 删除 `bg` / `label` 入参与品牌三星分支，只承载异常/待介入态（黄问号 / 红点 / 琥珀点）；**④ 排序与组头同源** —— 「进行中优先」下后台挂起与前台在跑同梯队（`awaiting`/`error` 仍按自身状态优先、不越权），位置组组头折叠星轨同步点亮。
+
 ### ⑤ 会话列表卡片元信息行精简（`SessionCard.tsx`）
 
 - 会话卡片左侧已常驻 40px 圆形引擎浅底图标（`EngineIcon`），元信息行中的引擎文字名（如 `· codex`）属于重复信息；

@@ -282,7 +282,7 @@ settings.subagentRoles ───────┼── OpenCode ──> OPENCODE_
 
 - **真源唯一**：`OpencodeServerHost.setSubagentConfigProvider()` / `KapServerHost.setSecondaryModelProvider()` 注册后即**唯一真源**，适配器构建期传入的快照（`OpencodeAdapter` 的 `opts.subagentConfig`）一律不参战 —— 否则「打开设置那一刻」的旧值会盖掉后续更新；
 - **空值 = 真清除**（关键回归点）：`ensure()` 对 provider 返回值**无条件赋值**（`this.subagentConfig = next` / `this.secondaryModel = next`）。旧写法 `if (next) …` 会让清空变成「不覆盖」，下次 spawn 仍注入已删除的角色配置（表现为重启了却没生效）；
-- **opencode**：空配置时 spawn env 不再带 `agents`（回归由真机探针锁定：注入 → 换代 → 清空后 `GET /config` 里该 agent 条目必须消失）；允许 feature-scoped `experimental`（todo 开关）——B 案：首启不带本端 `experimental` → 读回 `/api/config` 的 effective → 用户显式 `todo:false` 尊重、`todo:true` 不重复注入、未设置才在保留其它 `experimental` 键的前提下合并 `todo:true` 并至多重启一次；
+- **opencode**：空配置时 spawn env 不再带 `agents`（回归由真机探针锁定：注入 → 换代 → 清空后 `GET /config` 里该 agent 条目必须消失）；允许 feature-scoped `experimental`（todo 开关）——B 案：首启不带本端 `experimental` → 读回 `/api/config` 的 effective → 用户显式 `todo:false` 尊重、`todo:true` 不重复注入、未设置才在保留其它 `experimental` 键的前提下合并 `todo:true` 并至多重启一次；父环境 `OPENCODE_CONFIG_CONTENT` 逐键合并保留。
 - **kimi**：spawn env 显式写 `KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL = 有配置 ? '1' : '0'`。
   > **2026-10-04 更正（原表述已证伪，见 §11）**：本行原写「**只有这个 env 开关能压过残留配置**，让子代理真正回到「继承主模型」」—— 实测该 env 在已装 CLI 全包里**出现 0 次**，是**空操作**；真实 env 名为 `KIMI_SECONDARY_MODEL` / `KIMI_SECONDARY_EFFORT`，且它们只是**注入**模型、并无清除池子的能力。KAP 的 `POST /api/v1/config` 是 merge 语义、**没有任何删除通道**（穷举 `{}` / `null` / 空表等 8 种 payload 均无法清除 `[secondary_model]`），故「跟随引擎默认」在本 CLI 版本上**无法经引擎 API 达成**。现改为**如实上报**（`degradedReason: 'residual'`）并指引用户手改 `config.toml`，不再宣称 env 压得过。env 本身保留（有配置时为 1，语义无害）。
 

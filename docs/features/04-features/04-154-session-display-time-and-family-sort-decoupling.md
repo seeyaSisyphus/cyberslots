@@ -121,7 +121,7 @@ export function computeFamilyTimestamps(sessions: readonly SessionMeta[]): Map<s
   - `rpcHandler.ts` 的 `sessionList` 与全量会话创建/更新等 6 处调用点全部回归轻量纯粹的 `toSessionSummary(meta)`。
 - **移动端渲染与排序（`SessionCard.tsx` / `HomePage.tsx` / `SearchSheet.tsx`）**：
   - `SessionCard.tsx`：未读小黄点恢复为 `const showUnread = !!session.unread && locallyReadAt !== session.updatedAt;`，彻底根除子孙未读在父行亮黄点的缺陷；
-  - `HomePage.tsx`：三种排序模式（最近活跃 / 进行中优先 / 未读优先）统一在客户端排序期推导，时间键由当前会话子集实时计算，状态与未读梯队恒取会话自身字段；
+  - `HomePage.tsx`：三种排序模式（最近活跃 / 进行中优先 / 未读优先）统一在客户端排序期推导，时间键由当前会话子集实时计算，状态与未读梯队恒取会话自身字段（2026-10-30 演进：「进行中优先」排序键改为家族子树最优有效状态冒泡 `bubbleFamilyRanks`，未读仍恒取自身，详见 [04-293-mobile-family-sort-archive-universe-parity.md](04-293-mobile-family-sort-archive-universe-parity.md)）；
   - `SearchSheet.tsx`：最近活跃对话列表由客户端通过 `computeFamilyTimestamps(arr)` 实时排序。
 - **单测与契约更新**：
   - `sessionFamily.test.ts` 移除状态与标志聚合测试，固化时间戳推导与防环断言；
