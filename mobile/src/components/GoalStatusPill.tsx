@@ -164,7 +164,7 @@ export default function GoalStatusPill({
       aria-label={label}
       disabled={pendingAction !== null}
       onClick={onPress}
-      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition active:scale-90 active:bg-bg-hover disabled:opacity-40"
+      className="flex h-5 w-5 shrink-0 items-center justify-center rounded transition active:scale-90 active:bg-bg-hover disabled:opacity-40"
       style={{ color: danger ? 'var(--err)' : 'var(--ink-faint)' }}
     >
       {pendingAction === action ? <BrandSpinner size={12} /> : icon}

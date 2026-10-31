@@ -173,4 +173,26 @@
 
 **验证**：定向 **18 文件 / 162 例全绿**（`RailRow` 5 例、两端 `WorkflowRail` 运行态与失败态、`Composer.cancelSteer` / `Composer.goalRounds` / `SessionPage.sessionRefine` / `SessionPage.worktreeBadge`）；`tsc` web / mobile 0 error；`hooks-guard` / `check-reuse` / `ui-guard(U9)` / `agents-md` / `contract-verify` / `arch-budget` 全绿；arch 预算 `SessionPage.tsx` 分支 1564 → 1471、字节 376996 → 374399（−2.5KB），`Composer.tsx` +471B / +1 语句经 `--accept-regression` 落账（理由写入 `scripts/arch-budget-baseline.json` history）。按契约 417 **未跑桌面全量**。**待用户实测**：手机端 workflow / 待办 / 后台任务行条左侧图标保留 + 外侧星轨环绕、点击与左滑无灰底粘滞；桌面端同一摞行条顺序与单线节奏不变。
 
+### 5. 双端行条最右侧操作列与折叠微箭头中线严格同轴贯通（2026-10-31 追加，契约 49 / 441 几何兑现收口）
+
+**用户诉求**：手机端展开等待发送队列时反馈「双端rail最右侧要严格中线对齐，你看现在垃圾桶中线没和折叠按钮中线对齐」。
+
+**几何根因**：
+- 输入框上方行条卡片（TopRails）采用 `px-3`（12px）统一左右内边距。主行收起态最右侧由 `RailChevron` 承载，使用 `flex h-5 w-5 shrink-0 items-center justify-center`（20px×20px）定宽居中插槽内置 12px 微箭头，其垂直中心线固定在 $x = \text{width} - 12\text{px} - 10\text{px} = \text{width} - 22.0\text{px}$（契约 49）。
+- 展开队列（`SessionPage.tsx`）后，列表项右侧尾部的垃圾桶（`Trash2`）、编辑（`Pencil`）、引导（`ArrowUp`）等按钮因缺少定宽限制，直接继承 `p-1.5`（6px 内边距）导致外框扩展为 24px×24px，其几何中心线偏移至 $x = \text{width} - 24.0\text{px}$，与上方 `RailChevron` 产生 2px 视差；且列表滚动容器缺少 `.no-scrollbar` 导致某些设备浏览器滚动条槽位挤压可用宽度。
+- 目标行条（`GoalStatusPill.tsx`）右侧清除垃圾桶此前亦手写了 `h-7 w-7`（28px）。桌面端 `Composer.tsx` 的 `QueuePanel` 头部折叠箭头位于左侧且未配类别图标，队列项按钮亦未定宽。
+
+**收口实现**：
+- **移动端（`SessionPage.tsx` / `GoalStatusPill.tsx`）**：
+  1. 队列项滚动容器挂载 `.no-scrollbar`，彻底消除滚动槽位挤占；
+  2. 队列项右侧垃圾桶、编辑、引导、撤回及在途 Spinner 按钮统一定宽插槽 `flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint`；
+  3. `GoalStatusPill` 操作按钮全员由 `h-7 w-7` 收敛为 `flex h-5 w-5 shrink-0 items-center justify-center rounded`；
+  4. 垃圾桶中心线严格锁定在 $x = \text{width} - 22.0\text{px}$，与上方折叠按钮 `RailChevron`（及下方变更条微箭头）中心线同轴度残差为 0px。
+- **桌面端（`Composer.tsx`）**：
+  1. `QueuePanel` 头部左侧补齐中性 `Clock` 类别图标，最右侧收口为 `flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint` 居中插槽内置 `ChevronRight`（`rotate-90` 展开动画）；
+  2. 队列项右侧删除垃圾桶、编辑、引导、撤回按钮统一定宽 `h-5 w-5`，`GoalBar` 的 `IconBtn` 同步收口为 `h-5 w-5`，实现双端右侧操作列与折叠微箭头同一中线对齐。
+- **测试与门禁**：
+  - 新增 `mobile/src/pages/SessionPage.queueAlign.test.tsx` 与 `src/renderer/src/components/Composer.queueAlign.test.tsx` 专项守卫；
+  - 契约 49 / 441 补充右侧操作列 `h-5 w-5` 定宽与 $x = \text{width} - 22.0\text{px}$ 中线公理。
+
 > [← 返回总览](../index.md)

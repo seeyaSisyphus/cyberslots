@@ -343,7 +343,8 @@
     497,
     498,
     499,
-    500
+    500,
+    504
   ],
   "history": [
     {
@@ -401,6 +402,13 @@
       "unbound": 344,
       "newlyBound": 2,
       "regressed": 7
+    },
+    {
+      "date": "2026-10-31",
+      "reason": "契约 504 由其他在途会话补充单测",
+      "unbound": 345,
+      "newlyBound": 0,
+      "regressed": 1
     }
   ]
 }

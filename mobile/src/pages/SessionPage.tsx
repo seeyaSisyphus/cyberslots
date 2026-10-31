@@ -5267,7 +5267,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             </RailRow>
             <div className={`collapsible ${queueExpanded ? 'open' : ''}`}>
               <div>
-                <div className="max-h-40 overflow-y-auto px-3 pb-0.5" onTouchMove={onQueueTouchMove} onTouchEnd={onQueueTouchEnd} onTouchCancel={onQueueTouchCancel}>
+                <div className="no-scrollbar max-h-40 overflow-y-auto px-3 pb-0.5" onTouchMove={onQueueTouchMove} onTouchEnd={onQueueTouchEnd} onTouchCancel={onQueueTouchCancel}>
                   {displayQueue.map((q, i) => {
                     const isLeaving = leavingIds.has(q.id) || !curQueueIds.has(q.id);
                     const isDispatched = dispatchedIdsRef.current.has(q.id);
@@ -5288,8 +5288,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                       >
                         <button
                           onTouchStart={(e) => onGripTouchStart(e, i)}
-                          className="flex h-5 w-5 shrink-0 cursor-grab items-center justify-center self-center rounded active:opacity-60"
-                          style={{ color: 'var(--ink-faint)', touchAction: 'none' }}
+                          className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint cursor-grab active:opacity-60"
+                          style={{ touchAction: 'none' }}
                           aria-label="拖动排序"
                         >
                           <GripVertical size={13} />
@@ -5324,8 +5324,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                           steeringId === q.id || q.steerAcked === false || cancellingId === q.id ? (
                             <button
                               disabled
-                              className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 disabled:opacity-40"
-                              style={{ color: 'var(--ink-faint)' }}
+                              className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint disabled:opacity-40"
                               aria-label="引导中"
                             >
                               <BrandSpinner size={12} color="var(--accent)" />
@@ -5334,8 +5333,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                             <button
                               disabled={cancellingId !== null}
                               onClick={() => void cancelQueuedItem(q)}
-                              className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60 disabled:opacity-40"
-                              style={{ color: 'var(--ink-faint)' }}
+                              className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint active:opacity-60 disabled:opacity-40"
                               aria-label="撤回引导"
                             >
                               <X size={12} />
@@ -5345,8 +5343,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                           <button
                             disabled={steeringId !== null || q.steering}
                             onClick={() => void steerQueuedItem(q)}
-                            className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60 disabled:opacity-40"
-                            style={{ color: 'var(--ink-faint)' }}
+                            className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint active:opacity-60 disabled:opacity-40"
                             aria-label="引导"
                           >
                             <ArrowUp size={12} className="rotate-45" />
@@ -5359,16 +5356,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                           <>
                             <button
                               onClick={() => editQueuedItem(q)}
-                              className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60"
-                              style={{ color: 'var(--ink-faint)' }}
+                              className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint active:opacity-60"
                               aria-label="编辑"
                             >
                               <Pencil size={12} />
                             </button>
                             <button
                               onClick={() => void deleteQueuedItem(q)}
-                              className="flex shrink-0 items-center justify-center self-center rounded-md p-1.5 active:opacity-60"
-                              style={{ color: 'var(--ink-faint)' }}
+                              className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint active:opacity-60"
                               aria-label="删除"
                             >
                               <Trash2 size={12} />

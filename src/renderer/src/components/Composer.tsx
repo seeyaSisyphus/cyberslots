@@ -1635,19 +1635,23 @@ function QueuePanel({
       <button
         key={bump}
         onClick={() => setOpen(!open)}
-        className="queue-bump flex w-full items-center gap-2 px-3 py-1.5 text-[12px] transition"
+        className="queue-bump flex w-full items-center gap-2 px-3 py-1.5 text-[12px] text-left transition"
       >
-        <ChevronRight size={12} className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`} />
-        <span className="min-w-0 flex-1 truncate text-left font-medium text-ink">
+        <Clock size={12} className="shrink-0 text-ink-soft" />
+        <span className="shrink-0 font-medium text-ink">
           {t('queueWaiting')} {queue.length}
         </span>
         {!open && queue[0] && (
           <span className="min-w-0 max-w-[50%] shrink-0 truncate text-ink-faint">{queue[0].text}</span>
         )}
+        <span className="min-w-0 flex-1" />
+        <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
+          <ChevronRight size={12} className={`shrink-0 transition-transform ${open ? 'rotate-90' : ''}`} />
+        </span>
       </button>
       {open && (
         // px-3 由容器统一承担：行内容左缘对齐标题行 chevron 左缘（与 PlanWidget 同手法），行自身不再垫 px-2。
-        <div className="px-3 pb-1">
+        <div className="no-scrollbar px-3 pb-1">
           {queue.map((item, i) => (
             <div
               key={item.id}
@@ -1733,7 +1737,7 @@ function QueuePanel({
                       type="button"
                       disabled
                       aria-label={t('queueSteerCancelling')}
-                      className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint disabled:opacity-40"
+                      className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint disabled:opacity-40"
                     >
                       <BrandSpinner size={12} color="var(--accent)" />
                     </button>
@@ -1748,20 +1752,14 @@ function QueuePanel({
                         setCancellingId(item.id);
                         void cancelSteer(sessionId, item.id)
                           .then((r) => {
-                            // 成功：store 已只清 steering、保留队列项原位（本行
-                            // 自动恢复成普通排队行）；这里只给一次性回执。
                             if (r === 'cancelled') setSteerNotice({ id: item.id, kind: 'cancelled' });
-                            // 已被当前回合消费：保持 steering，等 user.echo 移除；
-                            // 明确告知撤回失败，不静默删除、不假装成功。
-                            else if (r === 'consumed')
-                              setSteerNotice({ id: item.id, kind: 'cancelConsumed' });
-                            else if (r !== 'none')
-                              setSteerNotice({ id: item.id, kind: 'cancelFailed' });
+                            else if (r === 'consumed') setSteerNotice({ id: item.id, kind: 'cancelConsumed' });
+                            else if (r !== 'none') setSteerNotice({ id: item.id, kind: 'cancelFailed' });
                           })
                           .catch(() => setSteerNotice({ id: item.id, kind: 'cancelFailed' }))
                           .finally(() => setCancellingId(null));
                       }}
-                      className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
+                      className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
                     >
                       <X size={12} />
                     </button>
@@ -1771,6 +1769,7 @@ function QueuePanel({
                 <Tip content={t('queueSteer')}>
                   <button
                     disabled={steeringId !== null || item.steering || cancellingId === item.id}
+                    aria-label={t('queueSteer')}
                     onClick={() => {
                       setSteeringId(item.id);
                       void steerQueued(sessionId, item.id)
@@ -1780,20 +1779,19 @@ function QueuePanel({
                         .finally(() => setSteeringId(null))
                         .catch(() => undefined);
                     }}
-                    className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-accent disabled:opacity-40"
+                    className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-accent disabled:opacity-40"
                   >
                     <ArrowUp size={12} className="rotate-45" />
                   </button>
                 </Tip>
               )}
-              {/* 引导中的行隐藏编辑/删除：引擎侧仍持有该条 steer，本地删掉会
-                  「界面没了、引擎照样消费」；撤回成功（steering 清掉）后恢复。 */}
               {!item.steering && steeringId !== item.id && (
                 <>
                   <Tip content={t('queueEdit')}>
                     <button
                       onClick={() => onEditItem(item)}
-                      className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                      aria-label={t('queueEdit')}
+                      className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-ink"
                     >
                       <Pencil size={12} />
                     </button>
@@ -1801,7 +1799,8 @@ function QueuePanel({
                   <Tip content={t('remove')}>
                     <button
                       onClick={() => removeQueued(sessionId, item.id)}
-                      className="flex items-center justify-center self-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err"
+                      aria-label={t('remove')}
+                      className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-err"
                     >
                       <Trash2 size={12} />
                     </button>
@@ -1815,17 +1814,15 @@ function QueuePanel({
             // 正文/标题正文同列（12px 容器内边距 + 19px），不再顶到图标列而显得向左探出。
             <div className="pl-[19px] pb-1 text-[11px] text-warn">
               {t(
-                steerNotice.kind === 'moved'
-                  ? 'queueSteerMoved'
-                  : steerNotice.kind === 'sent'
-                    ? 'queueSteerSent'
-                    : steerNotice.kind === 'cancelled'
-                      ? 'queueSteerCancelled'
-                      : steerNotice.kind === 'cancelConsumed'
-                        ? 'queueSteerCancelConsumed'
-                        : steerNotice.kind === 'cancelFailed'
-                          ? 'queueSteerCancelFailed'
-                          : 'queueSteerHead',
+                (
+                  {
+                    moved: 'queueSteerMoved',
+                    sent: 'queueSteerSent',
+                    cancelled: 'queueSteerCancelled',
+                    cancelConsumed: 'queueSteerCancelConsumed',
+                    cancelFailed: 'queueSteerCancelFailed',
+                  } as const
+                )[steerNotice.kind as 'moved'] ?? 'queueSteerHead',
               )}
             </div>
           )}
@@ -4425,7 +4422,7 @@ function IconBtn({
         onClick={onClick}
         disabled={disabled}
         aria-label={title}
-        className="flex items-center justify-center self-center rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-ink-faint"
+        className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-50 disabled:pointer-events-none"
       >
         {children}
       </button>
