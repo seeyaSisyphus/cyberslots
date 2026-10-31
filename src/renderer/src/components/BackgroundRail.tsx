@@ -36,7 +36,10 @@ const EMPTY_TASKS: BackgroundTaskView[] = [];
 export interface BackgroundRailData {
   tasks: BackgroundTaskView[];
   signature: string;
-  source: 'native' | 'derived';
+  source: 'native' | 'derived' | 'counts';
+  /** 计数兜底的在途数（alive 存活 + pending 待接续）：引擎只上报计数、无任务级
+   *  明细时，rail 仍须可见 —— 输入框 placeholder 已按同一计数提示「后台任务运行中」。 */
+  counts?: { alive: number; pending: number };
 }
 
 /** 在途任务每秒重算耗时；无任务时不挂定时器。激活瞬间先对一次表（长时间隐藏
@@ -62,6 +65,7 @@ function useNow(active: boolean): number {
 export function useBackgroundRailData(sessionId: string): BackgroundRailData | null {
   const messages = useChatStore((s) => s.ui[sessionId]?.messages ?? NO_MESSAGES);
   const snapshot = useChatStore((s) => s.ui[sessionId]?.backgroundTasks);
+  const bgPending = useChatStore((s) => s.ui[sessionId]?.bgPending);
   const dismissed = useChatStore((s) => s.ui[sessionId]?.backgroundRailDismissed);
   // 派生任务只为填 BackgroundTaskView 的结构字段，rail 不展示引擎。
   const engine = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.engine ?? 'claude');
@@ -78,15 +82,32 @@ export function useBackgroundRailData(sessionId: string): BackgroundRailData | n
     if (native.length > 0) {
       return { tasks: native, signature: backgroundTaskSignature(nativeAll), source: 'native' };
     }
+    // 计数兜底（契约 502）：claude / codex / opencode / kimi / dsh 只发
+    // `background.status` 的 alive/pending 计数，**不喂任务级台账**（`background.task.*`
+    // 只有 omp 一条链路）；后台命令也不一定产出 `content.background` 工具卡。旧实现
+    // 只认任务级明细，于是输入框说「后台任务运行中」、rail 却整条消失（2026-10-31
+    // kimi 跑后台全量测试的实证）。计数与 placeholder 同源，必须同样可见。
+    const countsOnly = (): BackgroundRailData | null => {
+      const alive = bgPending?.alive ?? 0;
+      const pending = bgPending?.pending ?? 0;
+      if (alive + pending <= 0) return null;
+      return {
+        tasks: [],
+        // 计数进签名：手动隐藏后任务数再变（新增/结算）即重现，与任务级签名同语义。
+        signature: `bgPending:${alive}:${pending}`,
+        source: 'counts',
+        counts: { alive, pending },
+      };
+    };
     // 注册表确实上报过任务（structuralRevision > 0）→ 以原生为准：可见列表为空就是
-    // 「没有任务」，**绝不回落消息派生**。否则已 lost / 已终态的任务会被正文里那张
+    // 「没有任务明细」，**绝不回落消息派生**。否则已 lost / 已终态的任务会被正文里那张
     // `content.background:true` 的卡重新派生为 running（rail 永远转圈）。
     // 未上报过（claude/codex/opencode 等）才用消息派生兜底。
-    if (snapshot && snapshot.structuralRevision > 0) return null;
+    if (snapshot && snapshot.structuralRevision > 0) return countsOnly();
     const derived = deriveBackgroundTasks(messages, at, engine);
-    if (derived.length === 0) return null;
+    if (derived.length === 0) return countsOnly();
     return { tasks: derived, signature: backgroundTaskSignature(derived), source: 'derived' };
-  }, [snapshot, messages, now, engine]);
+  }, [snapshot, messages, bgPending, now, engine]);
 
   const visible = data !== null && dismissed !== data.signature;
   useEffect(() => {
@@ -148,10 +169,16 @@ export function BackgroundRail({
 
   const activeTasks = data.tasks.filter((task) => !isTerminalBackgroundTaskStatus(task.status));
   const current = activeTasks[activeTasks.length - 1] ?? data.tasks[data.tasks.length - 1];
-  if (!current) return null;
-  const runningCount = activeTasks.length;
+
+  // 计数兜底（source='counts'）：只有 alive/pending，没有可列的任务明细 ——
+  // 行条仍要出现（与输入框 placeholder 同源），但不可展开（没有内容可展开）。
+  const countsTotal = data.counts ? data.counts.alive + data.counts.pending : 0;
+  const countsOnly = data.tasks.length === 0 && countsTotal > 0;
+  if (!current && !countsOnly) return null;
+
+  const runningCount = countsOnly ? countsTotal : activeTasks.length;
   const at = Date.now();
-  const currentElapsed = elapsedOf(current, at);
+  const currentElapsed = current ? elapsedOf(current, at) : undefined;
 
   const locate = (messageId: string): void => {
     // 工具组只把首条 entry 的 id 挂在 data-msg-id；后台 Bash 常不是组首条，
@@ -162,45 +189,59 @@ export function BackgroundRail({
     if (el instanceof HTMLElement) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
 
+  const rowBody = (
+    <>
+      {/* 类别图标恒在；进行态只在外侧叠星芒环绕（契约 49：loading 不得覆盖类别图标）。 */}
+      <span className="relative flex h-4 w-4 shrink-0 items-center justify-center text-accent">
+        <Activity size={13} strokeWidth={2} />
+        {runningCount > 0 && (
+          <AgentOrbitRing size={24} radius={10} starSizes={[1.9, 1.5, 1.2]} strokeWidth={0.55} dashArray="1 2" />
+        )}
+      </span>
+      <span className="shrink-0 text-[12px] font-medium leading-[19px] text-ink">{t('bgRailTitle')}</span>
+      {runningCount > 1 && (
+        <span className="shrink-0 text-[11px] leading-[19px] tabular-nums text-ink-faint">
+          ({runningCount})
+        </span>
+      )}
+      <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink-faint">
+        {countsOnly ? t('bgRailRunning') : current?.title}
+      </span>
+      {!countsOnly && current?.eventCount != null && (
+        <span className="shrink-0 font-mono text-[10.5px] leading-[19px] tabular-nums text-ink-faint/80">
+          {t('bgRailEvents', { n: current.eventCount })}
+        </span>
+      )}
+      {!countsOnly && currentElapsed != null && (
+        <span className="shrink-0 font-mono text-[10.5px] leading-[19px] tabular-nums text-ink-faint/80">
+          {fmtDurationShort(currentElapsed)}
+        </span>
+      )}
+      {!countsOnly && (
+        <ChevronDown
+          size={12}
+          className={`shrink-0 self-center text-ink-faint transition-transform ${open ? 'rotate-180' : ''}`}
+        />
+      )}
+    </>
+  );
+
   return (
     <div className="group border-b border-line bg-bg-panel">
       {/* pr-8 (32px) 为右侧 EyeOff 关闭按钮预留绝对定位槽位（与 PlanWidget / ChangesBar 等
           各类行条右侧对齐贯通，勿改）。 */}
       <div className="relative flex items-center py-1.5 pl-3 pr-8 text-[12px]">
-        <button
-          onClick={() => setOpen((v) => !v)}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left"
-          aria-label={open ? t('bgRailCollapse') : t('bgRailExpand')}
-        >
-          {/* 类别图标恒在；进行态只在外侧叠星芒环绕（契约 49：loading 不得覆盖类别图标）。 */}
-          <span className="relative flex h-4 w-4 shrink-0 items-center justify-center text-accent">
-            <Activity size={13} strokeWidth={2} />
-            {runningCount > 0 && (
-              <AgentOrbitRing size={24} radius={10} starSizes={[1.9, 1.5, 1.2]} strokeWidth={0.55} dashArray="1 2" />
-            )}
-          </span>
-          <span className="shrink-0 text-[12px] font-medium leading-[19px] text-ink">{t('bgRailTitle')}</span>
-          {runningCount > 1 && (
-            <span className="shrink-0 text-[11px] leading-[19px] tabular-nums text-ink-faint">
-              ({runningCount})
-            </span>
-          )}
-          <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink-faint">{current.title}</span>
-          {current.eventCount != null && (
-            <span className="shrink-0 font-mono text-[10.5px] leading-[19px] tabular-nums text-ink-faint/80">
-              {t('bgRailEvents', { n: current.eventCount })}
-            </span>
-          )}
-          {currentElapsed != null && (
-            <span className="shrink-0 font-mono text-[10.5px] leading-[19px] tabular-nums text-ink-faint/80">
-              {fmtDurationShort(currentElapsed)}
-            </span>
-          )}
-          <ChevronDown
-            size={12}
-            className={`shrink-0 self-center text-ink-faint transition-transform ${open ? 'rotate-180' : ''}`}
-          />
-        </button>
+        {countsOnly ? (
+          <div className="flex min-w-0 flex-1 items-center gap-2 text-left">{rowBody}</div>
+        ) : (
+          <button
+            onClick={() => setOpen((v) => !v)}
+            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+            aria-label={open ? t('bgRailCollapse') : t('bgRailExpand')}
+          >
+            {rowBody}
+          </button>
+        )}
         <Tip content={t('bgRailDismissHint')}>
           <RailDismissButton
             label={t('bgRailDismissHint')}

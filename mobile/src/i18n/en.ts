@@ -1572,6 +1572,7 @@ export const en: MobileTranslations = {
   bgRailCollapse: 'Collapse background tasks',
   bgRailDismissToast: 'Background tasks hidden; they reappear when something changes',
   bgRailDismissHint: 'Hide this background task bar (reappears when tasks change)',
+  bgRailRunning: 'Running',
 
   // Turn outline sheet
   turnRailPending: 'Answer pending…',

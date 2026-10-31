@@ -403,6 +403,7 @@ export const zh = {
   bgRailCollapse: "收起后台任务",
   bgRailHide: "隐藏后台任务",
   bgRailDismissHint: "隐藏这条后台任务栏（任务有变化后自动恢复）",
+  bgRailRunning: "运行中",
 };
 
 export const en: Record<keyof typeof zh, string> = {
@@ -805,4 +806,5 @@ export const en: Record<keyof typeof zh, string> = {
   bgRailCollapse: "Collapse background tasks",
   bgRailHide: "Hide background tasks",
   bgRailDismissHint: "Hide this background task bar (reappears when tasks change)",
+  bgRailRunning: "Running",
 };

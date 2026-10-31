@@ -20,6 +20,7 @@ import BackgroundRailPill, {
   backgroundRailItemSignature,
   buildBackgroundRailItems,
   createBackgroundRailClock,
+  hasVisibleBackgroundRail,
   visibleBackgroundRailItems,
 } from './BackgroundRailPill';
 import { useI18nStore } from '../i18n';
@@ -114,6 +115,34 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
   it('无任务（原生台账与消息派生皆空）→ 不渲染', () => {
     render({ sessionId: 's1', messages: [] });
     expect(host.innerHTML).toBe('');
+  });
+
+  it('★ 只有 bg 计数、无任务级明细 → 出 counts 行条（与输入框「后台任务运行中」同源）', () => {
+    render({ sessionId: 's1', messages: [], bg: { alive: 2, pending: 1 } });
+
+    expect(host.textContent).toContain('后台任务');
+    expect(host.textContent).toContain('运行中');
+    expect(host.textContent).toContain('(3)');
+    // 无明细 → 不可展开（不渲染 aria-expanded 行按钮）
+    expect(host.querySelector('button[aria-expanded]')).toBeNull();
+  });
+
+  it('计数归零 → counts 行条消失（不得残留幽灵行条）', () => {
+    render({ sessionId: 's1', messages: [], bg: { alive: 0, pending: 0 } });
+    expect(host.innerHTML).toBe('');
+  });
+
+  it('★ hasVisibleBackgroundRail 与行条同源：counts-only 可见、计数归零不可见、隐藏后按签名判定', () => {
+    const base = { tasks: undefined, messages: [] as unknown[], now: NOW };
+    expect(hasVisibleBackgroundRail({ ...base, bg: { alive: 1, pending: 0 }, dismissed: undefined })).toBe(true);
+    expect(hasVisibleBackgroundRail({ ...base, bg: { alive: 0, pending: 0 }, dismissed: undefined })).toBe(false);
+    expect(
+      hasVisibleBackgroundRail({ ...base, bg: { alive: 1, pending: 0 }, dismissed: 'bgPending:1:0' }),
+    ).toBe(false);
+    // 计数变化即视为「任务有变化」→ 已隐藏的行条重新出现
+    expect(
+      hasVisibleBackgroundRail({ ...base, bg: { alive: 2, pending: 0 }, dismissed: 'bgPending:1:0' }),
+    ).toBe(true);
   });
 
   it('★ 原生台账优先：有 tasks 时不再展示消息派生的后台卡', () => {

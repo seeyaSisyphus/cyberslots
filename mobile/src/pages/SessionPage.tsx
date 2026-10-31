@@ -72,10 +72,9 @@ import { activeMobileRace } from '../components/RaceStatusPill';
 import WorkflowRailPill from '../components/WorkflowRailPill';
 import BackgroundRailPill, {
   BACKGROUND_RAIL_TERMINAL_GRACE_MS,
-  backgroundRailItemSignature,
   buildBackgroundRailItems,
   createBackgroundRailClock,
-  visibleBackgroundRailItems,
+  hasVisibleBackgroundRail,
   type BackgroundRailClock,
 } from '../components/BackgroundRailPill';
 import { isTerminalBackgroundTaskStatus, type BackgroundTaskStatus } from '@shared/backgroundTask';
@@ -3913,18 +3912,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const timer = setTimeout(() => setBgRailClock((n) => n + 1), 1000);
     return () => clearTimeout(timer);
   }, [runtime?.backgroundTasks, bgRailClock]);
-  const backgroundHasTasks = useMemo(() => {
-    const now = Date.now();
-    const items = buildBackgroundRailItems(
-      runtime?.backgroundTasks,
-      msgWindow.items,
-      now,
-      bgRailClockRef.current ?? undefined,
-    );
-    const visible = visibleBackgroundRailItems(items, now);
-    // 签名用全量任务（含已退场终态）：退场不是「任务变化」，不得让已隐藏行条复现。
-    return visible.length > 0 && backgroundRailItemSignature(items) !== backgroundRailDismissed;
-  }, [runtime?.backgroundTasks, msgWindow.items, backgroundRailDismissed, bgRailClock]);
+  const backgroundHasTasks = useMemo(
+    () =>
+      hasVisibleBackgroundRail({
+        tasks: runtime?.backgroundTasks,
+        messages: msgWindow.items,
+        bg: runtime?.bg,
+        dismissed: backgroundRailDismissed,
+        clock: bgRailClockRef.current ?? undefined,
+      }),
+    [runtime?.backgroundTasks, runtime?.bg?.alive, runtime?.bg?.pending, msgWindow.items, backgroundRailDismissed, bgRailClock],
+  );
   
   // 输入框上方行条栈的可见性/顺序/分隔线单一真源 = 本组件后段（return 之前）的
   // `railSlots` 数组 + `anyRailSlotActive`/`RailStack`（契约 80 / 443 单一注册表）。
@@ -5429,6 +5427,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           sessionId={sessionId}
           messages={msgWindow.items}
           tasks={runtime?.backgroundTasks}
+          bg={runtime?.bg}
           separator={separator}
           onLocate={(msgId) => beginJumpToMessage(msgId, { align: 'center' })}
         />

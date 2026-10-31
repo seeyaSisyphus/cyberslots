@@ -1,5 +1,27 @@
 # 更新记录
 
+> 🆕 **2026-10-31 追加（压缩边界后的交接/重播文档正文兑现 —— 异步解析 + 摘要独立附录 + 种子摘要钉住 · 多跳继承与 40k 地板不再丢 PDF，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-38-document-attachments.md](04-features/04-38-document-attachments.md) 同日条目）**：用户报障「PDF 会话触发压缩后，fork / 切引擎 / resume 降级，新会话模型不知道 PDF 内容，只会说读不了」。核对根因：压缩边界解析是同步函数，无法 await pdfjs；拿不到引擎原生摘要时 `buildPreCompactionDigest` 只走文本种子，压缩前带 `attachments` 的 user 消息被摘要整段替换，后续文档兑现只能看到压缩后增量 —— 压缩前那份 PDF 永久丢失。属「只规划了交接期文档兑现、漏了压缩边界会把压缩前消息替换成摘要」的功能设计遗漏。
+> - **① 异步解析 + 同步预检（`src/main/engine/compactionHistory.ts`）** —— 新增异步 `resolveCompactedHistory`：仅 digest 路径先把压缩前文档兑现成正文；原生摘要可用时直接返回、不做 pdfjs。原同步实现保留为 `resolveCompactedHistorySync` 供 `planSwitchMeasurement` 预检（仍是下界）；四个交付点（fork 种子 / 协议注入 / `seedHistoryFor` / 切引擎）全部 `await`。
+> - **② 摘要独立附录（`handoverDocuments.ts` / `documents.ts`）** —— 新增 `collectDocumentText` 模式：只收集文档分段，不改写压缩前消息；正文作为摘要独立附录拼在 `<compaction_summary>` 内、**不参与 40k fitter 的整轮省略/尾部截断**。附录 4k/份、8k 合计；超限写明「仅内联前 N 字符」或「另有 N 份未提取 + 具体路径」。有附录时对话 digest 让出实际附录长度，intro / 改动清单 / 标签也计入预留，整条摘要仍压在 40k 地板内。
+> - **③ 种子摘要钉住与多跳继承（`serializeHandoverHistory` / `pullChainedSummaries`）** —— 8 个种子序列化点改用 `serializeHandoverHistory`：摘要轮不参与预算裁剪，其余历史按剩余预算 fit；40k 地板下不再把摘要整轮省掉。多跳交接时把前任 `<compaction_summary>` 抽成摘要前段，避免 B 再压缩时把 A 的文档正文当最早轮次省略。协议级延迟注入切引擎时 `withDocuments:false`，真正注入再解析一次，避免同一份 PDF 白付两遍。
+> - **④ 出口判据与副作用** —— 全量档一律按实际种子长度补判；拒绝时回收刚 fork 的 worktree，避免孤儿检出。
+> - **关键文件**：`src/main/engine/compactionHistory.ts`、`src/main/engine/handoverDocuments.ts`、`src/main/engine/documents.ts`、`src/main/engine/SessionManager.ts`、对应测试。
+> - **⑤ 验证** —— 定向 5 个核心测试文件 **78 例全绿** + 8 个相邻 SessionManager 套件 **143 例全绿**（合计 **221 例**）；本任务触及文件用隔离 `tsconfig` 跑 `tsc` **status 0**；新增「外层 fitter 丢摘要 / 多跳继承 / 40k 地板 fork」用例均做过反例（退回旧实现即红）。按契约 417 **未跑全量**。**待用户实测**：附 PDF → 压缩 → fork / 切引擎 / resume，问「总结那份 PDF」应能读到正文且只出现一次。
+> - **行为口诀**：**「压缩前文档进摘要附录，摘要轮不进 fitter；外层种子先钉摘要，多跳继承不丢正文」**。
+>
+> 最后更新：2026-10-31（**压缩边界后的交接/重播文档正文兑现** —— 异步解析 + 摘要独立附录 + `serializeHandoverHistory` 钉住摘要 · 多跳继承与 40k 地板不再丢 PDF · 定向 221 例全绿，待用户实测）
+
+> 🆕 **2026-10-31 追加（后台任务「有提示无 rail」根治 —— 输入框提示与行条同源计数兜底 · 双端 counts-only 行条 · 契约 502，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-326-cross-engine-background-task-rail-and-monitor.md](04-features/04-326-cross-engine-background-task-rail-and-monitor.md) 同日条目）**：用户附手机端真实截图报「这个对话，输入框提示后台任务运行中，但又没有后台任务的 rail」。截图会话为 kimi（`kimi/k3.1-pro`）：主回合已收尾、后台仍在跑全量测试（正文连续出现「后台任务已完成：Run …」公告），输入框 placeholder 显示「后台任务运行中（可继续输入）」，输入框上方却没有任何后台任务行条。
+> - **根因（同一语义两处投影不同源，属功能设计遗漏收口）** —— ① placeholder / 会话徽标读 `bgPending`（`background.status` 的 `alive + pending`，**所有引擎都发**）；② rail 读「任务级明细」：`backgroundTasks` 台账或消息派生。而 `background.task.*` 台账**只有 omp 一条链路会喂**，claude / codex / opencode / kimi / dsh 只发计数；kimi 的后台命令既不进注册表、也**不产出 `content.background:true` 工具卡**（该标记只打在已归并的后台子代理回执上），消息派生同样扫不到 → 计数说在跑、rail 整条消失。上一版兜底只在 `structuralRevision > 0` 时生效且只改桌面，kimi（`structuralRevision` 恒 0）与手机端都未覆盖，故截图现象未修好。
+> - **① 桌面（`src/renderer/src/components/BackgroundRail.tsx`）** —— `BackgroundRailData.source` 增 `'counts'` 并带 `counts: { alive, pending }`；无任务级明细但 `alive + pending > 0` 时返回 counts 数据（不再受 `structuralRevision` 门槛限制）。行条渲染「后台任务 · 运行中」+ 在途数（>1 显示 `(n)`）+ 进行态星芒，**不提供展开**（无明细可展开）；隐藏签名取 `bgPending:<alive>:<pending>`，任务数再变即重现。
+> - **② 手机（`mobile/src/components/BackgroundRailPill.tsx` + `mobile/src/pages/SessionPage.tsx`）** —— 新增 `bg` 入参；无可见任务项但计数 > 0 时用 `RailRow`（非可点行）渲染同一形态行条，左滑隐藏照常。可见性判据下沉为导出函数 `hasVisibleBackgroundRail`，`SessionPage` 的 `railSlots.active` 与行条本体同源（顺带让 `SessionPage.tsx` 体量回落，arch-budget 收紧）。
+> - **③ i18n 与规范** —— 桌面 `i18n/domains/misc.ts` 与手机 `i18n/{types,zh,en}.ts` 新增 `bgRailRunning`（运行中 / Running，契约 206 四处齐备）；`docs/agents/engine.md` 新增契约 502「后台任务在途必须双端有可视信号（计数兜底）」。
+> - **关键文件**：`src/renderer/src/components/BackgroundRail.tsx`、`mobile/src/components/BackgroundRailPill.tsx`、`mobile/src/pages/SessionPage.tsx`、`src/renderer/src/i18n/domains/misc.ts`、`mobile/src/i18n/{types,zh,en}.ts`、`docs/agents/engine.md`。
+> - **④ 验证** —— 定向 `npx vitest run src/renderer/src/components/BackgroundRail.test.tsx mobile/src/components/BackgroundRailPill.test.tsx` → **2 文件 30 例全绿**（新增用例先在旧实现上失败）；`npm run typecheck:web`（tsc + 门禁链）、`typecheck:mobile`、`typecheck:tests` 零错误，改动文件 `oxlint` 无违规；`arch-budget-guard` 的 `SessionPage.tsx` 由 1471 branches / 3483 statements 回落到 1470 / 3479，仍报的 `SettingsView.tsx` bytes 越界属其他会话未提交改动；`typecheck:node` 被其他会话 `src/main/app/commandServiceContainer.ts` 阻断，与本改动无关。按契约 417 **未跑全量**。**待用户实测**：手机/桌面 kimi 会话跑后台命令 → 输入框提示的同时上方出现「后台任务 · 运行中」行条（不可展开、可左滑隐藏）；`alive + pending` 归零后行条自动消失；有任务级明细时仍展示明细。
+> - **行为口诀**：**「提示说有后台任务，行条就得有；没有明细出计数条，计数归零条自消」**。
+>
+> 最后更新：2026-10-31（**后台任务「有提示无 rail」根治** —— placeholder 与 rail 同源计数兜底 · 双端 counts-only 行条（不可展开、签名含计数）· 契约 502 · 定向 30 例全绿，待用户实测）
+
 > 🆕 **2026-10-31 追加（移动端「Worked for」折叠行折叠态严格单行 —— 通宽分隔线归展开态 · 折叠态不再多出一条横线与 8px 空档 · 折叠形态收口，**未闭环**，详见 [index.md](index.md) 与 [04-features/04-03-conversation.md](04-features/04-03-conversation.md) 同日条目）**：用户附手机端真实截图报「这个对话的 worked for 折叠的不对，把正文也折叠了」，改完复测又报「还有问题」。属「折叠行只规划了展开态内容、未规划装饰件（分隔线 / 空档）随态进出」的折叠形态收口。
 > - **① 本轮改动（`mobile/src/components/TurnParts.tsx` 的 `WorkedForRow`）** —— 通宽分隔线 `border-t` 原本挂在 `Collapsible` **之外**，折叠态下摘要行「Worked for Xm Ys」下方恒定多出一条通宽横线 + 8px 空档，折叠态并非契约 15 要求的「单行折叠摘要」；现把分隔线移入 `Collapsible` 内部（`marginTop: 8px`）—— 折叠态只留一行摘要，展开态才出现「分隔线 + 明细（含「显示更早」按钮）」。
 > - **② 端内边界（刻意分叉，勿顺手统一）** —— 桌面端子代理卡 `WorkedRow` 与主对话 `WorkedFor` 的**常驻**通宽分隔线口径（契约 305「三线同轴 0 起排」）保持不变；本改动只作用于移动端 `WorkedForRow`。

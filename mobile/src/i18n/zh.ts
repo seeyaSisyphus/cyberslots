@@ -1570,6 +1570,7 @@ export const zh: MobileTranslations = {
   bgRailCollapse: '收起后台任务',
   bgRailDismissToast: '后台任务已隐藏，有变化时会自动出现',
   bgRailDismissHint: '隐藏这条后台任务栏（任务有变化后自动恢复）',
+  bgRailRunning: '运行中',
 
   // 会话回合目录抽屉
   turnRailPending: '回答生成中…',

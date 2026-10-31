@@ -31,7 +31,7 @@ import {
 import type { RemoteBackgroundTask, ToolCallStatus } from '../rpc/protocol';
 import { useT, type MobileMsgKey } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
-import { RailChevron, RailIconSlot, RailOrbitIcon, RailRowButton } from './RailRow';
+import { RailChevron, RailIconSlot, RailOrbitIcon, RailRow, RailRowButton } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { haptics } from '../services/haptics';
 
@@ -95,6 +95,12 @@ export interface BackgroundRailPillProps {
   /** 原生任务台账（runtime.backgroundTasks）。`undefined` = 该会话无台账 → 回落
    *  消息派生；空数组 = 权威「没有任务」，不回落（防已 lost 任务从正文卡复活）。 */
   tasks?: readonly RemoteBackgroundTask[];
+  /** 后台任务计数（runtime.bg）。与 `tasks` **互不替代**：claude / codex / opencode /
+   *  kimi / dsh 只发 `background.status` 的 alive/pending 计数、不喂任务级台账，后台
+   *  命令也未必产出 `content.background` 工具卡 —— 旧实现只认任务级明细，于是输入框
+   *  提示「后台任务运行中」而行条整条消失（2026-10-31 手机端实证）。计数 > 0 且无明细
+   *  时出 counts-only 行条，与 placeholder 同源。 */
+  bg?: { alive: number; pending: number };
   separator?: boolean;
   onLocate?: (msgId: string) => void;
 }
@@ -198,6 +204,32 @@ export function visibleBackgroundRailItems(
   return items.filter((item) => isVisibleRailItem(item, now));
 }
 
+/**
+ * 行条可见性（会话页 railSlots.active 与行条本体**同源**，防两处判据漂移）。
+ * 计数兜底与行条一致：无任务级明细但 `bg.alive + bg.pending > 0` 时同样可见 ——
+ * 输入框 placeholder 已按同一计数提示「后台任务运行中」，rail 不得整条消失。
+ */
+export function hasVisibleBackgroundRail(args: {
+  tasks: readonly RemoteBackgroundTask[] | undefined;
+  messages: readonly unknown[];
+  bg: { alive: number; pending: number } | undefined;
+  dismissed: string | undefined;
+  now?: number;
+  clock?: BackgroundRailClock;
+}): boolean {
+  const now = args.now ?? Date.now();
+  const allItems = buildBackgroundRailItems(args.tasks, args.messages, now, args.clock);
+  const visible = visibleBackgroundRailItems(allItems, now);
+  const countsTotal = args.bg ? args.bg.alive + args.bg.pending : 0;
+  if (visible.length === 0 && countsTotal <= 0) return false;
+  // 签名用全量任务（含已退场终态）：退场不是「任务变化」，不得让已隐藏行条复现。
+  const signature =
+    visible.length === 0
+      ? `bgPending:${args.bg!.alive}:${args.bg!.pending}`
+      : backgroundRailItemSignature(allItems);
+  return signature !== args.dismissed;
+}
+
 /** 结构签名：只含**活跃**任务的身份 / 类型 / 状态，顺序无关；进度与耗时不得入签名。
  *  终态任务不计入 —— 它们退场（保留窗结束 / 主进程剪枝）不是「任务变化」，计入会
  *  让已隐藏的行条无端重新弹出；活跃任务进入终态时签名本来就会变化。 */
@@ -218,6 +250,7 @@ export default function BackgroundRailPill({
   sessionId,
   messages,
   tasks,
+  bg,
   separator = false,
   onLocate,
 }: BackgroundRailPillProps): JSX.Element | null {
@@ -240,9 +273,16 @@ export default function BackgroundRailPill({
   );
   const items = useMemo(() => visibleBackgroundRailItems(allItems, now), [allItems, now]);
   const activeCount = useMemo(() => items.filter(isActiveRailItem).length, [items]);
+  // 计数兜底：无任务级明细但引擎仍在报在途 → 出 counts-only 行条（与输入框
+  // placeholder 同一计数源），不可展开（没有内容可展开）。
+  const countsTotal = bg ? bg.alive + bg.pending : 0;
+  const countsOnly = items.length === 0 && countsTotal > 0;
   // 签名用全量任务（含已退场终态）：退场不是「任务变化」，不得让已隐藏行条复现。
-  const signature = backgroundRailItemSignature(allItems);
-  const active = items.length > 0;
+  // counts-only 用计数进签名：隐藏后任务数再变（新增/结算）即重现。
+  const signature = countsOnly
+    ? `bgPending:${bg!.alive}:${bg!.pending}`
+    : backgroundRailItemSignature(allItems);
+  const active = items.length > 0 || countsOnly;
 
   useEffect(() => {
     if (!active) return;
@@ -259,7 +299,7 @@ export default function BackgroundRailPill({
   if (!active) return null;
   if (dismissed === signature) return null;
 
-  const current = items.filter(isActiveRailItem).at(-1) ?? items[items.length - 1]!;
+  const current = items.filter(isActiveRailItem).at(-1) ?? items[items.length - 1];
 
   const locate = (messageId: string): void => {
     haptics.impact('light');
@@ -289,6 +329,36 @@ export default function BackgroundRailPill({
     setDismissingSig(null);
   };
 
+  const rowBody = (
+    <>
+      <RailOrbitIcon running={(countsOnly ? countsTotal : activeCount) > 0} className="text-accent">
+        <Activity size={12} strokeWidth={2} />
+      </RailOrbitIcon>
+      <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
+        {t('bgRailTitle')}
+      </span>
+      {(countsOnly ? countsTotal : activeCount) > 1 && (
+        <span className="shrink-0 text-[10.5px] font-normal tabular-nums text-ink-faint">
+          ({countsOnly ? countsTotal : activeCount})
+        </span>
+      )}
+      <span className="min-w-0 flex-1 truncate font-medium text-ink">
+        {countsOnly ? t('bgRailRunning') : current?.title}
+      </span>
+      {!countsOnly && current?.eventCount != null && (
+        <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
+          {t('bgRailEvents', { n: current.eventCount })}
+        </span>
+      )}
+      {!countsOnly && current?.elapsedMs != null && (
+        <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
+          {fmtDurationShort(current.elapsedMs)}
+        </span>
+      )}
+      {!countsOnly && <RailChevron expanded={open} />}
+    </>
+  );
+
   return (
     <SwipeRail
       onDismiss={handleDismiss}
@@ -298,42 +368,24 @@ export default function BackgroundRailPill({
       separator={separator}
       style={{ background: 'transparent' }}
     >
-      <RailRowButton
-        expanded={open}
-        ariaLabel={open ? t('bgRailCollapse') : t('bgRailExpand')}
-        style={{ color: 'var(--ink-faint)' }}
-        onClick={() => {
-          haptics.impact('light');
-          setOpen((v) => !v);
-        }}
-      >
-        <RailOrbitIcon running={activeCount > 0} className="text-accent">
-          <Activity size={12} strokeWidth={2} />
-        </RailOrbitIcon>
-        <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-          {t('bgRailTitle')}
-        </span>
-        {activeCount > 1 && (
-          <span className="shrink-0 text-[10.5px] font-normal tabular-nums text-ink-faint">
-            ({activeCount})
-          </span>
-        )}
-        <span className="min-w-0 flex-1 truncate font-medium text-ink">{current.title}</span>
-        {current.eventCount != null && (
-          <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
-            {t('bgRailEvents', { n: current.eventCount })}
-          </span>
-        )}
-        {current.elapsedMs != null && (
-          <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">
-            {fmtDurationShort(current.elapsedMs)}
-          </span>
-        )}
-        <RailChevron expanded={open} />
-      </RailRowButton>
+      {countsOnly ? (
+        <RailRow style={{ color: 'var(--ink-faint)' }}>{rowBody}</RailRow>
+      ) : (
+        <RailRowButton
+          expanded={open}
+          ariaLabel={open ? t('bgRailCollapse') : t('bgRailExpand')}
+          style={{ color: 'var(--ink-faint)' }}
+          onClick={() => {
+            haptics.impact('light');
+            setOpen((v) => !v);
+          }}
+        >
+          {rowBody}
+        </RailRowButton>
+      )}
 
       {/* 原地展开：使用 .collapsible 实现平滑手风琴折叠展开，零视口破坏 */}
-      <div className={`collapsible ${open ? 'open' : ''}`}>
+      <div className={`collapsible ${open && !countsOnly ? 'open' : ''}`}>
         <div>
           <div
             className="border-t max-h-48 overflow-y-auto overscroll-contain scroll-quiet p-1 bg-bg-panel/40"

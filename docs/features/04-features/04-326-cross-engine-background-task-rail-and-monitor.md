@@ -117,3 +117,33 @@
 2. **三条消费路径同源**：桌面 `BackgroundRail`、移动端 `BackgroundRailPill` 与主进程 `remoteService.projectRemoteBackgroundTasks` 统一过滤。专属 rail 只剩 Tower / Workflow 时，通用「后台任务」整行消失；普通子代理、后台 Bash、Monitor 仍正常展示。只影响展示归属，不改台账、活性计数、正文卡和任务生命周期。
 3. **验证**：定向 7 文件 **214 例全绿**（`backgroundTask` / `backgroundRailState` / `towerRail` / 双端 rail / `remoteService.backgroundTasks` / `KimiKapAdapter`）；新增用例先在旧实现上失败，覆盖桌面原生、手机原生、远程投影与 Tower 卡结构标记。`npm run lint`、`typecheck:mobile`、`typecheck:tests` 与 node/web tsc 段通过，`git diff --check` 通过；按契约 417 **未跑全量**。完整 `npm run typecheck` 仍被其他会话 `mobile/src/pages/RacePage.tsx` 的 line-clamp 告警阻断，`arch-budget` 仍有其他文件基线增长；`scope:check` 的 17 个越界文件均为其他会话在途改动，本任务 13 个文件均在允许面内。
 4. **待用户实测**：启动 Tower 或 Workflow 时，输入框上方只保留专属 rail；再运行普通后台 Bash / 子代理，通用「后台任务」rail 只显示普通任务，不重复展示 Tower / Workflow。
+
+## 十三、后台任务「有提示无 rail」根治：计数兜底行条（2026-10-31，功能设计遗漏收口，契约 502）
+
+用户附手机端真实截图反馈「这个对话，输入框提示后台任务运行中，但又没有后台任务的 rail」。截图会话为 kimi（`kimi/k3.1-pro`），主回合已收尾、后台仍在跑全量测试（正文连续出现「后台任务已完成：Run … 」公告），输入框 placeholder 显示「后台任务运行中（可继续输入）」，而输入框上方没有任何后台任务行条。
+
+**根因（同一语义两处投影不同源）**：
+
+- 输入框 placeholder / 会话徽标读的是 `bgPending`（桌面 `Composer.tsx` 的 `ui[sid].bgPending`、手机 `SessionPage.tsx` 的 `runtime.bg`），源头是 `background.status` 的 `alive + pending` 计数 —— **所有引擎都会发**。
+- 后台任务 rail 读的是「任务级明细」：桌面 `BackgroundRail.tsx` 的 `backgroundTasks` 快照或消息派生，手机 `BackgroundRailPill.tsx` 的 `runtime.backgroundTasks` 或消息派生。而 `background.task.*` 台账**只有 omp 一条链路会喂**（`OmpAdapter` 是唯一 upsert 源）；claude / codex / opencode / kimi / dsh 只发计数。kimi 的后台命令（KAP `background.task.*`）既不进注册表，也**不产出 `content.background:true` 的工具卡**（kimi 只在「已归并的后台子代理回执」上打该标记），于是消息派生同样扫不到 —— 计数说在跑、rail 却整条消失。
+- 上一版兜底只在 `snapshot.structuralRevision > 0` 时生效（只覆盖「台账上报过任务但当前无可见任务」的 omp 窄场景），且只改了桌面；kimi 的台账 `structuralRevision` 恒为 0，手机端也完全未覆盖，故截图现象未修好。属**功能设计遗漏收口**：「后台任务在途」只按「有任务级明细」规划了 rail，漏了「只有计数、没有明细」的引擎形态。
+
+**落地**：
+
+1. **桌面（`src/renderer/src/components/BackgroundRail.tsx`）** —— `BackgroundRailData` 的 `source` 增 `'counts'` 并带 `counts: { alive, pending }`；`useBackgroundRailData` 在原生可见任务为空、且消息派生为空（或台账权威为空）时，只要 `alive + pending > 0` 就返回 counts 数据（**不再受 `structuralRevision` 门槛限制**）。组件按 `data.counts` 渲染 counts-only 行条：类别图标 + 「后台任务」+ 在途数（>1 时显示 `(n)`）+ 「运行中」（`bgRailRunning`）+ 进行态星芒；**不渲染展开 chevron、不提供点击展开**（没有明细可展开）。隐藏签名取 `bgPending:<alive>:<pending>` —— 手动隐藏后任务数再变即重现，与任务级签名同语义。
+2. **手机（`mobile/src/components/BackgroundRailPill.tsx` + `mobile/src/pages/SessionPage.tsx`）** —— `BackgroundRailPillProps` 增 `bg?: { alive; pending }`；无可见任务项但计数 > 0 时用 `RailRow`（非可点行，零伪交互）渲染同一形态的 counts-only 行条，左滑隐藏照常。可见性判据下沉为导出函数 `hasVisibleBackgroundRail({ tasks, messages, bg, dismissed, now, clock })`，`SessionPage` 的 `railSlots.active` 与行条本体共用它（防两处判据漂移），顺带把页面内联判据收进叶子模块（`arch-budget` 的 `SessionPage.tsx` 体量回落）。
+3. **i18n（契约 206 四处齐备）** —— 桌面 `src/renderer/src/i18n/domains/misc.ts` 与手机 `mobile/src/i18n/{types,zh,en}.ts` 新增 `bgRailRunning`（运行中 / Running）。
+4. **规范沉淀** —— `docs/agents/engine.md` 新增契约 502：placeholder / 徽标按计数判定「后台任务运行中」时，rail 必须以同一计数源兜底出 counts-only 行条，严禁「有提示、无 rail」；任务级明细存在时仍优先明细。
+
+**验证**：
+
+- 定向单测 `npx vitest run src/renderer/src/components/BackgroundRail.test.tsx mobile/src/components/BackgroundRailPill.test.tsx` → **2 文件 30 例全绿**；新增用例先在旧实现上失败（桌面：counts 数据源 + 「运行中」渲染 + 无展开入口；手机：counts-only 渲染 + 计数归零消失 + `hasVisibleBackgroundRail` 的签名复现判据）。
+- `npm run typecheck:web`（tsc + 门禁链）通过；`npm run typecheck:mobile`、`npm run typecheck:tests` 零错误；改动文件 `oxlint` 无违规。
+- `arch-budget-guard`：`mobile/src/pages/SessionPage.tsx` 由 1471 branches / 3483 statements 回落到 1470 / 3479（可收紧）；仍报 `src/renderer/src/components/SettingsView.tsx` bytes 越界，属**其他会话未提交改动**，本任务未触碰。
+- `npm run typecheck:node` 仍被其他会话在途的 `src/main/app/commandServiceContainer.ts`（`Expected 1 arguments, but got 0`）阻断，与本改动无关。按契约 417 **未跑全量**。
+
+**待用户实测**：
+
+1. 手机端打开 kimi 会话，让 Agent 在后台跑一条长命令（如全量测试）→ 主回合收尾后，输入框提示「后台任务运行中」的同时，上方应出现「后台任务 · 运行中」行条（>1 个任务时带 `(n)`），左滑可隐藏。
+2. 后台任务全部结算（`alive + pending` 归零）→ 行条自动消失，不残留幽灵行条。
+3. 桌面端同场景：输入框上方同样出现 counts-only 行条；有任务级明细（omp 台账 / Monitor / 后台子代理卡）时仍展示明细，不被占位条顶掉。

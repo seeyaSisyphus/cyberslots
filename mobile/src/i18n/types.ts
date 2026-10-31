@@ -1611,6 +1611,7 @@ export interface MobileTranslations {
   bgRailCollapse: string;
   bgRailDismissToast: string;
   bgRailDismissHint: string;
+  bgRailRunning: string;
 
   // 会话回合目录抽屉（与桌面 transcript 域同键）
   turnRailPending: string;

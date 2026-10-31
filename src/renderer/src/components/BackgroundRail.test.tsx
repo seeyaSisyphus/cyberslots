@@ -70,6 +70,12 @@ function BackgroundRailDataProbe(): JSX.Element {
   return <>{data?.tasks.map((task) => task.id).join(',') ?? ''}</>;
 }
 
+/** 数据源探针：`<source>:<tasks.length>:<signature>`（无数据 = 空串）。 */
+function BackgroundRailSourceProbe(): JSX.Element {
+  const data = useBackgroundRailData(SID);
+  return <>{data ? `${data.source}:${data.tasks.length}:${data.signature}` : ''}</>;
+}
+
 describe('BackgroundRail 对齐、隐藏与展开测试', () => {
   let host: HTMLDivElement;
   let root: Root;
@@ -224,5 +230,54 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
       root.render(<BackgroundRailDataProbe />);
     });
     expect(host.textContent).toBe('ordinary');
+  });
+
+  it('★ 只有 bgPending 计数、无任务级明细时仍产出 counts 行条（不得与输入框 placeholder 分叉）', async () => {
+    useChatStore.setState({
+      ui: { [SID]: { messages: [], bgPending: { alive: 1, pending: 0 } } } as never,
+    });
+
+    await act(async () => {
+      root.render(<BackgroundRailSourceProbe />);
+    });
+    expect(host.textContent).toBe('counts:0:bgPending:1:0');
+  });
+
+  it('计数归零且台账权威为空 → 仍不渲染（旧「绝不回落派生」语义不变）', async () => {
+    useChatStore.setState({
+      ui: {
+        [SID]: {
+          messages: [],
+          bgPending: { alive: 0, pending: 0 },
+          backgroundTasks: { generation: 1, structuralRevision: 1, tasks: [] },
+        },
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(<BackgroundRailSourceProbe />);
+    });
+    expect(host.textContent).toBe('');
+  });
+
+  it('counts 行条：显示「运行中」与在途计数，且不提供展开（无明细可展开）', async () => {
+    const countsData: BackgroundRailData = {
+      tasks: [],
+      signature: 'bgPending:2:1',
+      source: 'counts',
+      counts: { alive: 2, pending: 1 },
+    };
+
+    await act(async () => {
+      root.render(<BackgroundRail sessionId={SID} data={countsData} />);
+    });
+
+    expect(host.textContent).toContain('后台任务');
+    expect(host.textContent).toContain('运行中');
+    expect(host.textContent).toContain('(3)');
+    // 无明细 → 无展开入口（不伪造一个点了没反应的 chevron）
+    expect(host.querySelector('button[aria-label="展开后台任务"]')).toBeNull();
+    // 进行态星芒环绕仍在
+    expect(host.querySelector('svg.lucide-activity')).not.toBeNull();
   });
 });
