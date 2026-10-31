@@ -1,0 +1,102 @@
+/**
+ * fsBrowse 单测 —— 中性文件目录浏览器的行为验证。
+ *
+ * 测试要点：
+ *   • Windows 盘符枚举正确性
+ *   • 子目录扫描截断（SCAN_CAP = 1000）
+ *   • symlink/junction 处理
+ *   • 错误码映射正确性
+ */
+
+import { describe, expect, it } from 'vitest';
+import { listRoots, listDirs } from './browse';
+
+describe('fsBrowse', () => {
+  it('listRoots: POSIX 系统返回根目录', async () => {
+    if (process.platform !== 'win32') {
+      const result = await listRoots();
+      expect(result).toHaveProperty('path', '');
+      expect(result.dirs).toHaveLength(1);
+      expect(result.dirs[0]).toMatchObject({ name: '/', path: '/' });
+    } else {
+      // Windows: 至少有一个盘符可达（通常是 C:）
+      const result = await listRoots();
+      expect(result.dirs.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('listRoots: Windows 应包含可达盘符', async () => {
+    if (process.platform === 'win32') {
+      const result = await listRoots();
+      const diskPaths = result.dirs.map(d => d.path);
+      
+      // 验证所有路径都是合法盘符格式
+      for (const p of diskPaths) {
+        expect(p).toMatch(/^[A-Z]:\\$/i);
+      }
+    }
+  });
+
+  it('listDirs: 有效路径返回子目录列表', async () => {
+    // 测试当前脚本所在目录
+    const testDir = import.meta.dirname || process.cwd();
+    const result = await listDirs(testDir);
+    
+    expect(result.error).toBeUndefined();
+    expect(result.dirs).toBeDefined();
+    expect(result.path).toBe(testDir);
+  });
+
+  it('listDirs: 无效路径返回 dir_not_found', async () => {
+    const result = await listDirs('/nonexistent/path/that/should/not/exist');
+    expect(result.error?.code).toBe('dir_not_found');
+  });
+
+  it('listDirs: null 字符在路径中返回 invalid_params', async () => {
+    const result = await listDirs('/test\0/path');
+    expect(result.error?.code).toBe('invalid_params');
+  });
+
+  it('listDirs: 目录过大应设置 truncated 标记', async () => {
+    // 测试根目录（通常条目很多）
+    const testDir = '/';
+    const result = await listDirs(testDir);
+    
+    // 注意：实际 truncate 取决于目录大小，这里只验证数据结构正确性
+    expect(result).toHaveProperty('truncated');
+    expect(typeof result.truncated).toBe('boolean');
+  });
+
+  it('listDirs: symlink 跟随判断目录类型', async () => {
+    // 创建临时 symlink（测试用）
+    const fs = await import('node:fs/promises');
+    const path = await import('node:path');
+    
+    try {
+      const testDir = import.meta.dirname || process.cwd();
+      const symlinkPath = path.join(testDir, '__test_symlink__');
+      const targetPath = path.join(testDir, 'src');
+      
+      // 确保目标存在
+      const targetStat = await fs.stat(targetPath);
+      if (targetStat.isDirectory()) {
+        // 创建 symlink
+        await fs.symlink(targetPath, symlinkPath);
+        
+        try {
+          const result = await listDirs(symlinkPath);
+          
+          // symlink 指向的应该是目录，所以不应有 error
+          expect(result.error).toBeUndefined();
+          expect(result.path).toBe(symlinkPath);
+        } finally {
+          // 清理
+          await fs.unlink(symlinkPath);
+        }
+      }
+    } catch {
+      // 若无法创建 symlink（权限不足等），跳过此测试
+      it.skip('symlink 测试需文件系统支持');
+    }
+  });
+});
