@@ -76,3 +76,5 @@
 428. **回退预览信任信息必须逐文件透出且不与未归属双计契约（强制）**：`undoPreview` 必须按绝对路径透出 `stale`（回合后被外部改）、`unknown`（无法判断）、`skipped`（共享归因 / 外部改写 / 影子不可见 / 疑似 / 合并冲突）与 `sharedTurn`（steer）；这些信息只提示、不得阻断确认，回退执行仍走三方合并；`unattributed` 只统计既不在 files、也不在 skipped 的剩余条目，严禁与 skipped 双计。
 
 429. **E2 内容回执与语义行数精度契约（强制）**：编辑工具的 `content.diff.oldText/newText` 必须按事件顺序链式重放，并用 git blob 原始字节精确校验；只有回执链完整且无其它写者时才允许判 mismatch 降审计，无回执 / 子代理 opaque 写 / 未具名 shell / 读取失败一律 `verified=false` 保留主清单。纯格式行数只可在 `-w --ignore-blank-lines` 整条省略且行级/跨行字面量守卫通过时清零；字符串、模板/raw/verbatim string 内部空白一律保留原始行数。
+
+501. **影子 git 台账保活与基线自愈红线契约（强制）**：`ShadowGit.gc` 的保活集投影必须逐 hash 先 `cat-file -e <hash>^{tree}` 验证对象仍在库中可解析、再 `update-ref refs/shadow/<hash>`，跳过原因（格式非法 / 对象不存在 / `update-ref` 失败）必须分类留痕（`keptRefs` / `skippedCount` / `skippedExamples`），**严禁只报保活数量** —— 台账 hash 已悬空时写进去只是死引用，保活失败会彻底静默。`ChangeTracker` 的基线自愈探针必须先看影子 git 的判拒态：`drive-root` / `too-large` 等**永久**拒绝下 `hasSnapshot` 恒 false 属假阴性，必须跳过自愈、不重写基线；`scan-timeout` 等瞬时拒绝照常自愈。影子 git 的可观测性一律经 `src/main/engine/shadowGitObserver.ts` 的 `EventHub` 事件总线：核心层只 `emitEvent`、观察层订阅落盘（`userData/logs/shadow-git-YYYY-MM-DD.jsonl`），严禁在核心逻辑里内联第二套日志通道。

@@ -367,6 +367,7 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 427. 影子 git 规模闸门必须按 git 可见集计数契约
 428. 回退预览信任信息必须逐文件透出且不与未归属双计契约
 429. E2 内容回执与语义行数精度契约
+501. 影子 git 台账保活与基线自愈红线契约
 
 ### 内置浏览器 / 电脑控制 → [`docs/agents/browser-computer.md`](docs/agents/browser-computer.md)
 89. 内置浏览器弹出窗双层顶栏对齐与书签条心智契约
