@@ -74,7 +74,7 @@ import type { SessionChangeDiff, SessionChangeEntry, SessionRevertResult, UndoPr
 import type { ShadowGitSettings, ShadowRefusal, ToolCallStatus } from '@shared/types';
 import { isVirtualPath } from '@shared/virtualPath';
 import { log } from '../log/logger';
-import { isAbsolutePath, pathKeyOf, pathOpsForPaths, relativePathOr } from '../util/pathFlavor';
+import { pathKeyOf, pathOpsForPaths, relativePathOr } from '../util/pathFlavor';
 import type { EditReceipt } from './fileMutationRisk';
 import { ShadowGit, gitBlobHashHex } from './shadowGit';
 import type { FileStatus } from './shadowGit';
@@ -792,9 +792,8 @@ export class ChangeTracker {
   }
 
   private canonicalAbs(root: string, rawPath: string): string {
-    const ops = pathOpsForPaths(root, rawPath);
-    const abs = isAbsolutePath(rawPath) ? rawPath : ops.join(root, rawPath);
-    return ops.join(root, normRel(root, abs));
+    const abs = pathOpsForPaths(root, rawPath).resolve(root, rawPath);
+    return pathOpsForPaths(root, abs).join(root, normRel(root, abs));
   }
 
   /** 标记本会话编辑过某文件（fileChange 事件驱动）；重复编辑刷新最后编辑 ts。
@@ -1740,8 +1739,7 @@ export class ChangeTracker {
    *  合并策略与 resolveOwner 严格一致：待接受条目优先于已接受条目；双方
    *  同为待接受时保留主对话条目（主对话自己的归因永远优先展示）。 */
   async listMerged(sessionId: string, root: string): Promise<SessionChangeEntry[]> {
-    const merged = new Map<string, SessionChangeEntry>();
-    for (const e of await this.list(sessionId, root)) merged.set(pathKeyOf(e.path), e);
+    const merged = new Map((await this.list(sessionId, root)).map((e) => [pathKeyOf(e.path), e] as const));
     const host = this.sessions.get(sessionId);
     if (!host) return [...merged.values()];
     for (const [sourceId, sourceRoot] of host.linked) {
@@ -2552,9 +2550,8 @@ export class ChangeTracker {
     for (;;) {
       const key = pathKeyOf(dir);
       if (key === rootKey) return false; // 到 root（不含）：停止
-      const cached = this.gitInvisibleCache.get(key);
-      const hit = cached ?? existsSync(join(dir, '.git'));
-      if (cached === undefined) this.gitInvisibleCache.set(key, hit);
+      const hit = this.gitInvisibleCache.get(key) ?? existsSync(join(dir, '.git'));
+      if (!this.gitInvisibleCache.has(key)) this.gitInvisibleCache.set(key, hit);
       if (hit) return true;
       const parent = dirname(dir);
       if (parent === dir) return false; // 文件系统根（路径在 root 之外的情况）
