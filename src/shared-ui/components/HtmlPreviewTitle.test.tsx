@@ -27,7 +27,7 @@ describe('HtmlPreviewTitle 跨端共享标题与流式状态组件', () => {
     root.unmount();
   });
 
-  it('流式在途态：渲染三星 spinner、点号间隔与 thinking 同款 activity-text 流光文本', async () => {
+  it('流式在途态：渲染三星 spinner 与 thinking 同款 activity-text 流光文本（去多余点号间隔）', async () => {
     const host = document.createElement('div');
     const root = createRoot(host);
     const mockSpinner = <span data-testid="mock-spinner">✦✦✦</span>;
@@ -44,7 +44,7 @@ describe('HtmlPreviewTitle 跨端共享标题与流式状态组件', () => {
     });
 
     expect(host.textContent).toContain('HTML 文档');
-    expect(host.textContent).toContain('·');
+    expect(host.textContent).not.toContain('·');
     expect(host.textContent).toContain('生成中');
     expect(host.querySelector('[data-testid="mock-spinner"]')).not.toBeNull();
 

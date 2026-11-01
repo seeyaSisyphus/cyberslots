@@ -100,7 +100,7 @@
 - **背景与痛点**：用户实操拍照反馈「html生成中，怎么设计更明显一点呢」。排查确认：顶栏左侧状态原以 11px 次级弱灰（`text-ink-faint`）的普通字符串拼接 `HTML 文档 · 生成中` 展示，首帧一旦渲染出架构图与大标题，用户视线完全被正文吞没；且中央加载 Spinner 仅在首帧前挂载（`!loaded`），一旦 iframe 出图后 Spinner 即刻卸载，导致长达数十秒的流式追加期间卡片整体没有任何动态在途指示，极易给用户造成“已经生成完毕”的错觉。属**功能优化与视觉体验收口**。
 - **① 视觉与交互重塑（双端同构）**：
   - **完成/静态态**：保持中性克制呈现：`HTML 文档`（或 `HTML 片段`）；
-  - **流式在途态（`streaming === true`）**：以间隔符 `·` 隔开，紧跟 11px 金色 AI 三星芒 Loading（`BrandSpinner`，三颗星芒 1.2s 错峰脉冲轮闪），紧接着衔接与 Agent 正文 Thinking 同款的双层中性墨流光（`.activity-text font-medium` + `data-text="生成中"`，底层实色保 LCD 抗锯齿，高光层沿 X 轴缓动扫光）；
+  - **流式在途态（`streaming === true`）**：紧跟 11px 金色 AI 三星芒 Loading（`BrandSpinner`，三颗星芒 1.2s 错峰脉冲轮闪，2026-11-01 已移除早期纯文本残留的 `·` 间隔符），紧接着衔接与 Agent 正文 Thinking 同款的双层中性墨流光（`.activity-text font-medium` + `data-text="生成中"`，底层实色保 LCD 抗锯齿，高光层沿 X 轴缓动扫光）；
   - **终态平滑收尾**：流式围栏闭合瞬间（`streaming: false`），Loading 与流光自动卸载，不留任何残影与几何抖动。
 - **② 跨端表现层下沉与契约 455 架构保障**：
   - 严格恪守契约 455，将标题在途状态抽象下沉为跨端纯表现组件 `src/shared-ui/components/HtmlPreviewTitle.tsx`，零平台依赖、零 i18n 侵入；
@@ -112,3 +112,20 @@
   - 定向单元测试 `src/shared-ui/components/HtmlPreviewTitle.test.tsx`、`src/renderer/src/components/MdHtmlPreview.test.tsx`、`src/renderer/src/components/MdCodeBlock.test.tsx`、`mobile/src/components/MdHtmlPreview.test.tsx` **4 文件 / 58 例全绿**；
   - 补齐流式态下 `.activity-text`、`data-text` 以及终态流光卸载的断言；
   - `npm run scope:check` 0 越界通过。
+
+---
+
+## 9. 流式在途指示去除多余中点分隔符（2026-11-01 追加，视觉体验与契约收口）
+
+- **背景与痛点**：用户实操截图提问「html预览，生成中loading图标左侧还有一个圆点，是什么」。排查确认：最初顶栏为纯文本拼接（`HTML 文档 · 生成中`），中点 `·` 用作两截文本间的标点；此前引入香槟金 AI 三星芒 Loading（`BrandSpinner`）和流光动效时，直接插入了图标却残留了纯文本时期的中点标点，导致呈现为「`HTML 文档` `·` `✨` `生成中`」，两个视觉断点连在一起造成双重分割噪声，中点与图标并列产生类似多余墨点或字符残渣的视觉瑕疵。属**功能设计与视觉体验收口**。
+- **① 移除多余中点标点（`src/shared-ui/components/HtmlPreviewTitle.tsx`）**：
+  - 严格保持契约 455 跨端纯表现组件定位；
+  - 流式在途态（`streaming === true`）内直接剔除 `<span className="text-ink-faint">·</span>`，仅保留 `BrandSpinner` 星芒 Loading 与 `activity-text` 流光文字；
+  - 依托组件自身的 `gap-1.5`（6px）以及图标自身的形状边界天然划分左侧类型标签与右侧在途状态，排版干净克制。
+- **② 单测断言升级（`src/shared-ui/components/HtmlPreviewTitle.test.tsx`）**：
+  - 更新流式在途单测，显式断言 `expect(host.textContent).not.toContain('·')`，防止中点标点回退。
+- **③ 验证**：
+  - `npx vitest run src/shared-ui/components/HtmlPreviewTitle.test.tsx src/renderer/src/components/MdHtmlPreview.test.tsx mobile/src/components/MdHtmlPreview.test.tsx` **3 文件 / 39 例全绿**；
+  - `node scripts/check-reuse.mjs` R7 共享表现层门禁 0 违规；
+  - `npm run typecheck:node`、`tsc -p tsconfig.web.json`、`npm run typecheck:mobile` 0 错误；
+  - `npm run scope:check` 检查通过。

@@ -3,7 +3,7 @@
  *
  * 契约：
  *  - 纯表现组件（R7-P 纯净性）：不直接依赖 i18n / global store / 平台服务；
- *  - 流式在途（streaming=true）：在类型徽标右侧以间隔符隔开，呈现三星 BrandSpinner
+ *  - 流式在途（streaming=true）：在类型徽标右侧呈现三星 BrandSpinner
  *    品牌脉冲与双层中性墨流光（.activity-text + data-text，Thinking 同款）；
  *  - 终态收尾（streaming=false）：在途指示器平滑卸载，还原干净纯粹的类型徽标；
  *  - 双端同构：桌面端与移动端共用本实现，由端内薄包装器注入 useT() 文案与端内 BrandSpinner。
@@ -41,7 +41,6 @@ export function HtmlPreviewTitle({
       <span className="shrink-0">{badge}</span>
       {streaming && (
         <span className="inline-flex shrink-0 items-center gap-1">
-          <span className="text-ink-faint">·</span>
           {spinner}
           {generatingLabel && (
             <span className="activity-text font-medium" data-text={generatingLabel}>

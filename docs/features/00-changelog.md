@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-01 追加（HTML 预览卡顶栏在途指示去冗余中点 —— 剔除多余标点 · 由 BrandSpinner 图标与微间距自然作为分割边界 · 契约 455 双端同构收口，功能设计与视觉体验收口，详见 [index.md](index.md) 与 [04-features/04-217-html-sandbox-preview-and-zoom.md](04-features/04-217-html-sandbox-preview-and-zoom.md) 同日条目）**：用户附带实拍截图提问「html预览，生成中loading图标左侧还有一个圆点，是什么」。排查确认：最初该顶栏为纯文本拼接（`HTML 文档 · 生成中`），中点 `·` 用作两截文本之间的标点；此前 2026-10-22 升级引入香槟金 AI 三星芒 Loading（`BrandSpinner`）和流光动效时，直接插入了图标却残留了早期纯文本时期的中点标点，导致出现「文本 + 中点 + 图标 + 文本」双重分割噪声，中点与紧随其后的图标挤在一起形似多余污点。收口落地：
+> - **① 移除多余中点标点（`src/shared-ui/components/HtmlPreviewTitle.tsx`）** —— 在流式在途分支（`streaming === true`）内彻底删除 `<span className="text-ink-faint">·</span>`，直接以 `gap-1.5`（6px）间距紧接 `BrandSpinner` 星芒 Loading 图标与流光文案，由图标本身作为天然视觉断点，彻底根除双重分割噪声与标点残留。
+> - **② 跨端表现层单测守卫升级（`src/shared-ui/components/HtmlPreviewTitle.test.tsx`）** —— 将流式在途用例更新为 `expect(host.textContent).not.toContain('·')`，锁定流式状态下绝无中点符号漏出。
+> - **关键文件**：`src/shared-ui/components/HtmlPreviewTitle.tsx`、`src/shared-ui/components/HtmlPreviewTitle.test.tsx`、`docs/features/04-features/04-217-html-sandbox-preview-and-zoom.md`。
+> - **③ 验证** —— 定向运行 `HtmlPreviewTitle.test.tsx`、桌面端与移动端 `MdHtmlPreview.test.tsx` **3 文件 / 39 例全绿**；`check-reuse.mjs` R7 共享表现层门禁 0 违规；`tsc` Node / Web / Mobile 三配置 0 错误；`scope:check` 检查通过。按契约 417 **未跑全量**。**待用户实测**：生成 HTML 代码块时查看预览卡顶栏左侧，确认显示为 `HTML 文档   ✨ 生成中`，星芒图标左侧不再有多余中点。
+> - **行为口诀**：**「图标自带天然界，中点冗余当立除；动静分明少噪声，纯净排版自然隔」**。
+>
+> 最后更新：2026-11-01（**HTML 预览卡顶栏在途指示去冗余中点** —— 剔除多余标点 · 由 BrandSpinner 图标与微间距自然作为分割边界 · 定向 39 例全绿，待用户实测）
+>
 > 🆕 **2026-11-01 追加（移动端待办行条进行态去星芒环绕 —— 类别图标收归纯净 `RailIconSlot` · 仅长驻后台/工作流保留公转星芒 · 契约 49 修订，功能设计与视觉体验收口，详见 [index.md](index.md) 与 [04-features/04-04-composer.md](04-features/04-04-composer.md) 同日条目）**：用户附带实拍截图反馈「待办菜单rail不要星芒环绕了」。核对确认：此前 2026-10-30 行条栈注册表收敛（契约 492）时，待办行条（`PlanWidget.tsx`）误套用了 `RailOrbitIcon`，在会话处于执行中（`running`）状态时在外侧叠加了三颗公转星芒（`AgentOrbitRing`），造成待办条在长任务执行期产生不必要的视觉晃动与视觉噪声。收口落地：
 > - **① 图标插槽收归与星芒移除（`mobile/src/components/PlanWidget.tsx`）** —— 将待办菜单行条左侧类别图标从 `<RailOrbitIcon running={running}>` 恢复为纯净的 `<RailIconSlot>`，保留 20px 居中插槽（`h-5 w-5`）与中性浅灰 `ListTodo` 图标，彻底剥离执行态公转星芒；首字水平与垂直基准线绝对同轴贯通（残差 0px）。
 > - **② 行条类别图标规范对齐（`test/conformance/rails.conformance.test.ts` / 契约 49）** —— `orbitIconViolations` 守护集将待办行条移出星芒环绕集合，明确仅后台任务与动态工作流等长驻在途行条保留外侧星芒，待办行条作为任务清单保持沉静中性；契约 49 同步固化。
