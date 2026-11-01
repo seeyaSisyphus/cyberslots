@@ -227,7 +227,6 @@ describe('rails.conformance · 两端行条栈注册表（契约 80 / 492）', (
       orbitIconViolations(
         {
           'mobile/src/components/WorkflowRailPill.tsx': read('mobile/src/components/WorkflowRailPill.tsx'),
-          'mobile/src/components/PlanWidget.tsx': read('mobile/src/components/PlanWidget.tsx'),
           'mobile/src/components/BackgroundRailPill.tsx': read('mobile/src/components/BackgroundRailPill.tsx'),
         },
         'RailOrbitIcon',

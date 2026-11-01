@@ -58,6 +58,11 @@
   - **图标解耦与同构**：等待发送队列类别图标替换为 `<Clock size={12} />`（时钟图标），与桌面端 Composer 队列排队徽标及移动端输入框 busy 态发送钮（`Ic name="clock"`）保持跨端跨状态同构，准确表达「排队等待发送」时间语义，彻底消除与「回合目录」清单图标的歧义混淆。
   - **色彩中性化**：移除 `text-accent`，统一接入 `RailIconSlot className="text-ink-soft"`，与待办（`ListTodo`）、变更（`FileCode2`）等中性行条保持一致的视觉层级；契约 49 同步更正队列图标为 `Clock`。
   - **验证**：`mobile/src/pages/SessionPage.queueAnim.test.tsx` 2 例全绿；`SessionPage` 关联 5 套件 22 例全绿；`npm run typecheck:mobile` 与 `npm run typecheck:web` 双通过。`arch-budget-guard` 零增长通过。`agents-md check` 通过。待用户实测。
+- **移动端待办行条进行态去星芒环绕 · 类别图标中性化纯净呈现（2026-11-01 追加，功能设计与视觉体验收口，契约 49 修订）**：用户附带实拍截图反馈「待办菜单rail不要星芒环绕了」。核对确认：此前 2026-10-30 行条栈注册表收敛（契约 492）时，待办行条（`PlanWidget.tsx`）误套用了 `RailOrbitIcon`，在会话处于执行中（`running`）状态时在外侧叠加了三颗公转星芒（`AgentOrbitRing`），造成待办条在长任务执行期产生不必要的视觉晃动与视觉噪声。收口落地：
+  - **图标插槽收归与星芒移除（`mobile/src/components/PlanWidget.tsx`）**：将待办菜单行条左侧类别图标从 `<RailOrbitIcon running={running}>` 恢复为纯净的 `<RailIconSlot>`，保留 20px 居中插槽（`h-5 w-5`）与中性浅灰 `ListTodo` 图标，彻底剥离执行态公转星芒；首字水平与垂直基准线绝对同轴贯通（残差 0px）。
+  - **行条类别图标规范对齐（`test/conformance/rails.conformance.test.ts` / 契约 49）**：`orbitIconViolations` 守护集将待办行条移出星芒环绕集合，明确仅后台任务与动态工作流等长驻在途行条保留外侧星芒，待办行条作为任务清单保持沉静中性；契约 49 同步固化。
+  - **测试守卫闭环（`mobile/src/components/PlanWidget.test.tsx`）**：单测新增运行态 Header 按钮内部绝无 `.brand-sparkle` 与 `.engine-orbit-ring` 结构断言。
+  - **验证**：定向单测 `PlanWidget.test.tsx`、`rails.conformance.test.ts`、`SessionPage.planWidget.test.tsx` 3 套件 17 项全绿；`npm run typecheck` 全通过；`scope:check` 通过；按契约 417 未跑全量。**待用户实测**：手机端在会话运行中查看输入框上方待办行条，确认左侧待办图标安静常驻，无公转星芒环绕。
 - **动态工作流全景抽屉体验终极闭环（2026-10-21 追加，功能设计遗漏与交互体验深度收口）**：
   - **类别前置与光学对齐**：子代理角色类别（`agent.agentType`，如 `Explore` / `plan-critic`）作为核心主属性先于驱动模型名呈现；类别胶囊自带 `px-1`（4px 内边距），挂载 `-ml-1`（-4px 负外边距）精准抵消偏移，使其内部文字首字符严格对齐在 X = 22px 轴线上，与首行任务标题首字符绝对垂直同轴对齐，消除原先向右偏位 4px 的阶梯感；无类别项模型名纯文本首字同样对齐在 22px 轴线，零像素残差。
   - **移动端次行移除残片在途命令**：360px 窄屏下次行空间极度有限，实时工具命令被挤压截断为无意义的破碎省略号（如 `grep -n "u...`），不仅无法阅读还反噬版面；遵从用户裁决彻底移除移动端次行 `lastToolSummary`，将横向视口 100% 归还给模型名（`min-w-0 flex-1 truncate`），消除视觉碎屑；完整实时执行过程统一由右上角 `⤢` 放大按钮呼起的全屏抽屉承载；桌面端视口充裕继续保留。

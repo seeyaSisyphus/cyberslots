@@ -6,7 +6,7 @@
  */
 import { useRef, useState } from 'react';
 import { Circle, CircleCheck, ListTodo } from 'lucide-react';
-import { RailChevron, RailOrbitIcon, RailRow, RailRowButton } from './RailRow';
+import { RailChevron, RailIconSlot, RailRow, RailRowButton } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import type { RemoteMessage } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
@@ -89,9 +89,9 @@ export function PlanWidget({
             setOpen((v) => !v);
           }}
         >
-          <RailOrbitIcon running={running} className="text-ink-faint">
+          <RailIconSlot className="text-ink-faint">
             <ListTodo size={12} />
-          </RailOrbitIcon>
+          </RailIconSlot>
           <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
             {t('todoLabel')}
           </span>

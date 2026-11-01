@@ -77,8 +77,11 @@ describe('PlanWidget 移动端待办行条组件', () => {
 
     expect(host.textContent).toContain('待办');
     expect(host.textContent).toContain('1/3');
+    // 待办菜单行条进行态不再有星芒环绕（无 AgentOrbitRing / header 内无 brand-sparkle）
+    const headerBtn = host.querySelector('button[aria-expanded]') as HTMLButtonElement;
+    expect(headerBtn.querySelector('.brand-sparkle')).toBeNull();
+    expect(host.querySelector('.engine-orbit-ring')).toBeNull();
   });
-
   it('点击整行按钮切换展开与折叠状态', () => {
     const msgs: RemoteMessage[] = [
       {
