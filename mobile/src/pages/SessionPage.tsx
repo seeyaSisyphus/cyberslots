@@ -28,6 +28,7 @@ import { DeviceOverloadIndicator } from '../components/DeviceOverloadIndicator';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { BrandHero } from '../components/BrandHero';
 import { Sheet } from '../components/Sheet';
+import { EngineSwitchPicker } from '../components/EnginePicker';
 import { KeyboardInsetSpacer } from '../components/KeyboardInsetSpacer';
 import { MobileSelect } from '../components/SelectSheet';
 import { ContextRing, describeTowerFailure, ModelEffortPicker, TowerSwitch } from '../components/SessionToolbar';
@@ -1235,11 +1236,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 引擎选择定位：锚定引擎图标上方、左缘与图标左缘对齐（图标在最左，弹卡向右展开）；
   // 锚点缺失时给静态兜底位（引擎钮常驻，正常路径不会走到）。
   const enginePopupStyle = (): CSSProperties =>
-    popupAboveAnchor(engineBtnRef.current, { gap: 4, leftOffset: 6, maxWidth: 300 }) ?? {
+    popupAboveAnchor(engineBtnRef.current, { gap: 4, leftOffset: 6, maxWidth: 420 }) ?? {
       position: 'fixed',
       bottom: 60,
       left: 8,
-      width: Math.min(300, window.innerWidth - 16),
+      width: Math.min(420, window.innerWidth - 16),
       zIndex: 40,
     };
   // 标题操作菜单定位：点击标题后在标题正下方弹出，左缘与标题左缘对齐。
@@ -6762,72 +6763,23 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           <div
             ref={enginePopupRef}
             style={{ background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: engineMenu.leaving ? 'none' : undefined }}
-            className={`rounded-sheet p-4 shadow-2xl border border-white/10 ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            className={`rounded-sheet p-3.5 shadow-2xl border border-white/10 ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="text-[13px] font-medium text-ink">{isZh ? '切换引擎（将 fork 新会话）' : 'Switch Engine (forks new session)'}</div>
-            <p className="mt-1 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+            <div className="px-0.5 text-[13px] font-medium text-ink">{isZh ? '切换引擎（将 fork 新会话）' : 'Switch Engine (forks new session)'}</div>
+            <p className="mt-1 px-0.5 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
               {isZh ? '当前对话上下文完整保留在新分支中；原会话不受影响。' : 'Current context is carried over to the new branch; original session remains unchanged.'}
             </p>
-            <div className="mt-3 grid grid-cols-2 gap-2">
-              {engines.filter((e) => e.available).map((e) => {
-                const isCurrent = e.id === session.engine;
-                // dsh 是唯一有「模式」的引擎：切过去时必须一并定下 agent preset
-                // （引擎侧会话跑过首回合即锁死，事后改不了）。故它不渲染成单个按钮，
-                // 而是展开为「标题 + 每个模式一个按钮」—— 与桌面 EngineBadge 的
-                // dsh 模式子项同构。
-                if (e.id === 'dsh' && dshPresets.length > 0) {
-                  return (
-                    <div key={e.id} className="col-span-2 mt-1">
-                      <div className="mb-1.5 flex items-center gap-2 px-1 text-[11px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
-                        <EngineIcon engine="dsh" size={12} />
-                        {e.label}
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        {dshPresets.map((p) => (
-                          <button
-                            key={p.id}
-                            disabled={forkingEngine !== null || engineSwitchPlanning !== null}
-                            onClick={() => void requestEngineSwitch('dsh', p.id)}
-                            className="flex items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] text-ink transition active:scale-[0.98] active:bg-bg-hover"
-                            style={{
-                              border: isCurrent && p.isDefault
-                                ? '1px solid color-mix(in srgb, var(--accent) 55%, transparent)'
-                                : '1px solid color-mix(in srgb, var(--line) 60%, transparent)',
-                              background: isCurrent && p.isDefault ? 'color-mix(in srgb, var(--accent) 8%, transparent)' : undefined,
-                            }}
-                          >
-                            <span className="min-w-0 flex-1 truncate">{dshPresetLabel(p, locale)}</span>
-                            {(forkingEngine === 'dsh' || engineSwitchPlanning === 'dsh') && <BrandSpinner size={12} color="var(--accent)" />}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  );
-                }
-                return (
-                  <button
-                    key={e.id}
-                    disabled={forkingEngine !== null || engineSwitchPlanning !== null}
-                    onClick={() => void requestEngineSwitch(e.id)}
-                    className="flex items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] text-ink transition active:scale-[0.98] active:bg-bg-hover"
-                    style={{
-                      border: isCurrent
-                        ? '1px solid color-mix(in srgb, var(--accent) 55%, transparent)'
-                        : '1px solid color-mix(in srgb, var(--line) 60%, transparent)',
-                      background: isCurrent
-                        ? 'color-mix(in srgb, var(--accent) 8%, transparent)'
-                        : undefined,
-                    }}
-                  >
-                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                      <EngineIcon engine={e.id} size={14} />
-                    </span>
-                    <span className="min-w-0 flex-1 truncate">{e.label}</span>
-                    {(forkingEngine === e.id || engineSwitchPlanning === e.id) && <BrandSpinner size={12} color="var(--accent)" />}
-                  </button>
-                );
-              })}
+            <div className="mt-3">
+              <EngineSwitchPicker
+                open={showEnginePicker}
+                engines={engines}
+                currentEngine={session.engine}
+                currentPreset={session.agentPreset}
+                dshPresets={dshPresets}
+                disabled={forkingEngine !== null || engineSwitchPlanning !== null}
+                onSwitch={requestEngineSwitch}
+              />
             </div>
             {(forkingEngine || engineSwitchPlanning) && (
               <p className="mt-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>

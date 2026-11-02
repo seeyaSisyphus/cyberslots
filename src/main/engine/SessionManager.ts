@@ -138,7 +138,7 @@ import { collectImagePaths, degradeOnDeadline, throwIfAborted, transcribeForMode
 import { inlineImageMime } from './attachments';
 import { documentExtension, enrichTextWithDocuments } from './documents';
 import { prepareHandoverDocuments } from './handoverDocuments';
-import { isDocumentNativeForced, resolveNativeDocumentExtensions } from './documentPolicy';
+import { resolveNativeDocumentExtensions } from './documentPolicy';
 import { documentFailureCache } from './documentFailureCache';
 import { classifyTurnError, retryDelayMs, TURN_RETRY_TEXT } from './turnRetry';
 import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from './contextOverflowError';
@@ -154,7 +154,20 @@ import { formatEngineSwitchTitle, formatEngineSwitchDetail, fullHandoverBlocked,
 import { estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistoryWithStats, textSeedFits, type SeedStats } from './historySeed';
 import { estimateNativeTranscriptTokens, findClaudeTranscript, planSwitchMeasurement, prepareFileLevelFork, resolveCompactedHistory, serializeHandoverHistory } from './compactionHistory';
 import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from './sessionCwdBinding';
-import { codecFor, NativeInjectFailure, type NativeCodec, type NativeCodecContext, type NativeCodecStats } from './codec';
+import { codecFor, type NativeCodec, type NativeCodecStats } from './codec';
+import {
+  buildUnexpectedSeedDowngradeNote,
+  buildWorktreeMergeSummaryText,
+  emitRehomeOutcome,
+  formatNativeStatsSummary,
+  patchStoredSystemNote,
+  resolveRehomeNativeCodec,
+  runNativeHandover,
+  runPendingNativeHandover,
+  runPrepareCwdRehome,
+  shouldWarnMergeReturnTrimsContext,
+  type CwdRehomeHost,
+} from './sessionRehome';
 import { readWorkflowAgentTranscript } from './claude/workflowTranscript';
 import { readOmpSubagentTranscriptFile, OMP_SUBAGENT_TRANSCRIPT_MAX_ENTRIES } from './omp/subagentTranscript';
 import { buildDshTranscript } from './dsh/dshTranscript';
@@ -315,6 +328,7 @@ export function projectMetasForBroadcast(metas: SessionMeta[]): SessionMeta[] {
     if (
       m.contextSeed === undefined &&
       m.nativeHandoverPending === undefined &&
+      m.nativeRehomePending === undefined &&
       m.forkPendingFromId === undefined &&
       m.forkPendingLastTurnId === undefined
     ) {
@@ -323,6 +337,7 @@ export function projectMetasForBroadcast(metas: SessionMeta[]): SessionMeta[] {
     const copy: SessionMeta = { ...m };
     delete copy.contextSeed;
     delete copy.nativeHandoverPending;
+    delete copy.nativeRehomePending;
     // 惰性分叉的两个待就标记同理：**落盘不可剥**（重启后仍要分叉），但纯属主进程与
     // 适配器之间的状态 —— 两端渲染层不消费，下发只会暴露引擎内部概念。
     delete copy.forkPendingFromId;
@@ -848,6 +863,8 @@ export class SessionManager {
    *  **只存消息派生量 used**（`undefined` = 无 turn_end）：窗口 size 每次现算，
    *  因为它会被不改消息的路径独立改写（见 usageSnapshotFor 注释）。 */
   private readonly usageSeedCache = new Map<string, { stamp: string; used: number | undefined }>();
+  /** 合流裁剪预检按消息版本记忆化，避免移动端频繁 precheck 重序列化整份历史。 */
+  private readonly rehomeTrimCache = new Map<string, { signature: string; value: boolean }>();
   /** 本回合带着种子发出、且**尚未判定**是否该保留它（见 promptInner 的种子存活标记）。
    *  由 onEngineEvent 的 turn.ended(error) 分支置位 → 清种子那一步据此跳过。 */
   private readonly seedPreserve = new Set<string>();
@@ -2836,6 +2853,7 @@ export class SessionManager {
   private async startRuntimeInner(s: LiveSession, healBudget = 1): Promise<void> {
     const wasResume = !!s.meta.engineSessionId;
     const priorEngineSessionId = s.meta.engineSessionId;
+    const wasCwdRehome = cwdBoundResumeBlocked(s.meta, priorEngineSessionId);
     const startTs = Date.now();
     // 本 spawn 的世代号（见 LiveSession.runtimeGen）：收尾回写前逐处比对。
     const genAtStart = s.runtimeGen ?? 0;
@@ -3004,9 +3022,11 @@ export class SessionManager {
             contextSeedChars: s.meta.contextSeed?.length ?? 0,
             budget: seeded.budget,
           });
-          // **降级不静默**：引擎侧上下文确实丢了，必须让用户知道丢了什么、还剩什么。
-          // 走既有 appendSystemNote（→ noteAppended → 手机端 refetch），双端零新 UI。
-          await this.announceSeedDowngrade(s.meta.id, s.meta.engine, seeded.stats, seeded.budget);
+          if (wasCwdRehome && seeded.stats) {
+            await emitRehomeOutcome(this.rehomeHost(), s.meta.id, s.meta.engine, { kind: 'text-seed', stats: seeded.stats });
+          } else {
+            await this.announceSeedDowngrade(s.meta.id, s.meta.engine, seeded.stats, seeded.budget);
+          }
         }
       }
       // 收尾段还有两次 await（原生交接注入 / 降级补种）—— 复位可能落在其中：状态
@@ -4109,77 +4129,7 @@ export class SessionManager {
     history: UnifiedMessage[],
     agentPreset?: string,
   ): { engineSessionId: string; chars: number; path: string; stats: NativeCodecStats } | undefined {
-    if (codec.available && !codec.available()) {
-      // 能力闸门关（CLI 版本不在本程序支持的区间时才会走到）：不留静默 —— 记账 + 告警。
-      // 记账带**具体原因**（dsh 的协议/存储两道版本闸门各有下限，见 resolveDsh）：
-      // 一律同一句话会让「协议够但存储格式不够」这种最容易被误判成 bug 的情形查不动。
-      const reason = codec.unavailableReason?.() ?? 'native transcript handover not supported by this CLI/build';
-      compatAudit.record(codec.engine, 'rejected-method', `native transcript handover not supported by this CLI/build: ${reason}`);
-      log.warn('session', 'native transcript handover unsupported, falling back to text seed', {
-        engine: codec.engine,
-        cwd,
-        reason,
-        note: codec.capability.note,
-      });
-      return undefined;
-    }
-    // 新会话的引擎侧 id 由 codec 仲裁（缺省实现 = 随机 UUID）：它既是 resume 的
-    // 目标，也是产物文件名的主键 —— 两者不同源就 resume 不到（引擎不接受「指定
-    // id 但文件叫别的」）。codex 一侧还要查它自己的线程索引，避免产物被静默忽略。
-    // 本方法只服务**文件级** codec（有 encode + materialize）。协议级（只有 inject）
-    // 不走这里：它没有产物，且引擎会话此刻还不存在 → 由 forkToEngineInner 落
-    // `nativeHandoverPending` 标记、startRuntimeInner 的 injectPendingNativeHandover
-    // 在会话建好后注入。缺 encode/materialize 都视为调用方传错了 codec。
-    if (!codec.encode || !codec.materialize) {
-      throw new Error(`codec ${codec.engine} is protocol-level (no encode/materialize) — use the pending-inject path`);
-    }
-    const ctx: NativeCodecContext = {
-      sessionId: randomUUID(),
-      cwd,
-      model,
-      // agent preset（仅 dsh 消费）：写进会话 header 的创建事实，必须与适配器
-      // `session/create` 请求同源 —— 否则引擎按 header 收编、与请求值冲突。
-      agentPreset,
-      // 一次交接共用一个时间基准：**omp 的会话 id 前 48bit 必须等于产物文件名里的
-      // 毫秒时间戳**（探针实测的合成范式）。三处调用（newSessionId / encode /
-      // materialize）各自 Date.now() 会跨毫秒 → 不变量破裂。claude/codex 不受影响
-      // （它们各自的时间戳语义不变，只是从「每次取当前毫秒」变成「整次交接同一毫秒」）。
-      now: Date.now(),
-    };
-    try {
-      if (codec.newSessionId) ctx.sessionId = codec.newSessionId(ctx);
-      const { artifact, stats } = codec.encode(history, ctx);
-      const path = codec.materialize(artifact, ctx);
-      // 披露口径与文本种子**同单位**（字符数）：回执的 seedChars 被 cron 台账按
-      // 1 token/字符换算，两档换单位会让台账数字悄悄变味。注意 `artifact` 对**二进制
-      // 产物**的引擎（dsh）是 base64 承载的帧串 → 这里量到的是 base64 长度（虚高 1/3，
-      // 且不是 JSONL 字符数）；真字节数由 codec 在 `stats.extra.diskBytes` 里另报。
-      const chars = artifact.length;
-      log.info('session', 'native session artifact synthesized', {
-        engine: codec.engine,
-        engineSessionId: ctx.sessionId,
-        path,
-        chars,
-        turns: stats.turns,
-        toolCalls: stats.toolCalls,
-        images: stats.images,
-        imagesSkipped: stats.imagesSkipped,
-        skipped: stats.skipped,
-        // 引擎特有的补充披露（如 codex 的 threadIdIndex / historyMode）原样透传。
-        ...(stats.extra ?? {}),
-      });
-      return { engineSessionId: ctx.sessionId, chars, path, stats };
-    } catch (err) {
-      // CompatAuditKind 只有四档（unknown-event/rejected-method/parse-error/model-drift）：
-      // 本地「合成/落盘失败」最贴近 parse-error（我方解析/编码链路出错），不新增枚举。
-      compatAudit.record(codec.engine, 'parse-error', `native handover failed: ${err instanceof Error ? err.message : String(err)}`);
-      log.warn('session', 'native transcript handover failed, falling back to text seed', {
-        engine: codec.engine,
-        cwd,
-        engineSessionId: ctx.sessionId,
-      }, err);
-      return undefined;
-    }
+    return runNativeHandover(codec, cwd, model, history, agentPreset);
   }
 
   /**
@@ -4203,230 +4153,33 @@ export class SessionManager {
    * 将来若有引擎提供结构化导入面可直接接上。
    */
   private async injectPendingNativeHandover(s: LiveSession, adapter: EngineAdapter): Promise<void> {
-    const engine = s.meta.nativeHandoverPending;
-    if (!engine) return;
-    const sessionId = s.meta.id;
-    // 一次性标记：**先清**再干活（无论成败都不再重试 —— 见方法注释），清完落盘。
-    s.meta.nativeHandoverPending = undefined;
-    this.persistMetas();
-    // 标记与当前引擎不一致（引擎被换成别的/旧数据残留）：陈旧标记不能再注入，但也
-    // **不能只丢不管** —— 目标会话此刻是白纸，丢完不补种就是「历史凭空消失且无留痕」。
-    // 记账 + 补种，与其它回落分支同一口径（静默的假无损正是这一波要根除的问题）。
-    if (engine !== s.meta.engine) {
-      log.warn('session', 'stale native handover pending marker dropped', { sessionId, pendingEngine: engine, engine: s.meta.engine });
-      compatAudit.record(
-        engine,
-        'rejected-method',
-        `stale native handover marker dropped (session engine is now ${s.meta.engine}) — falling back to text seed`,
-      );
-      this.dropPendingHandoverReceipt(sessionId);
-      await this.seedHistoryFor(sessionId);
-      return;
-    }
-    const codec = codecFor(engine);
-    if (!codec?.inject || codec.encode) {
-      // 注册表契约变了（或该引擎现在没有协议级 codec）：不静默 —— 记账 + 告警 + 补种。
-      compatAudit.record(engine, 'rejected-method', 'protocol-level native injection unavailable for this engine');
-      log.warn('session', 'native injection pending but no protocol-level codec — falling back to text seed', {
-        sessionId,
-        engine,
-      });
-      this.dropPendingHandoverReceipt(sessionId);
-      await this.seedHistoryFor(sessionId);
-      return;
-    }
-    // codec 自带的可用性闸门（与文件级 nativeHandover 同一口径）：闸门关 = 本环境
-    // 下这条路没被实证可用 → 不注入、记账、回落种子。**闸门在 codec 手里，调用方
-    // 不能替它判** —— 「适配器有没有 transport」是另一件事（下一道闸门）。
-    if (codec.available && !codec.available()) {
-      compatAudit.record(engine, 'rejected-method', 'protocol-level native injection not supported in this environment');
-      log.warn('session', 'native injection pending but codec availability gate is closed — falling back to text seed', {
-        sessionId,
-        engine,
-        note: codec.capability.note,
-      });
-      this.dropPendingHandoverReceipt(sessionId);
-      await this.seedHistoryFor(sessionId);
-      return;
-    }
-    const engineSessionId = s.meta.engineSessionId;
-    if (!engineSessionId) {
-      // 走到这里说明适配器 `start()` 没给出引擎会话 id（异常契约）：没有注入目标
-      // —— 按失败处理（不猜一个 id 去写）。
-      compatAudit.record(engine, 'rejected-method', 'adapter returned no engine session id for injection');
-      log.warn('session', 'native injection skipped: no engine session id — falling back to text seed', { sessionId, engine });
-      this.dropPendingHandoverReceipt(sessionId);
-      await this.seedHistoryFor(sessionId);
-      return;
-    }
-    const history = this.getMessages(sessionId);
-    if (!history.length) {
-      // 无历史可注（fork 后被 undo 清空等）：与其它回落分支同口径撤掉预置回执 ——
-      // 否则台账会留下「走了原生交接」的账，而事实上什么都没交接。
-      log.info('session', 'native injection skipped: no history to inject', { sessionId, engine });
-      this.dropPendingHandoverReceipt(sessionId);
-      // fork/undo 到空：交接回执、占用与继承边界全部失效。尤其 forkSeedCount 不能留下，
-      // 否则后续新消息也会被 sliceInheritedHistory 当作种子继续隐藏。
-      s.meta.branchSeedTokens = undefined;
-      s.meta.forkSeedCount = undefined;
-      s.meta.raceHandoverReceipt = undefined;
-      this.usageSeedCache.delete(sessionId);
-      this.persistMetas();
-      this.forward(sessionId, { type: 'session.meta', patch: { forkSeedCount: undefined, raceHandoverReceipt: undefined } });
-      return;
-    }
-    // transport = 适配器提供的**不透明**句柄（各 codec 自知其形状）。缺席 = 该适配器
-    // 没有协议级注入面 → 按失败处理（不猜、不降级成别的通道）。
-    const transport = adapter.nativeInjectTransport?.();
-    if (transport === undefined) {
-      compatAudit.record(engine, 'rejected-method', 'adapter provides no native inject transport');
-      log.warn('session', 'native injection skipped: adapter has no inject transport — falling back to text seed', { sessionId, engine });
-      this.dropPendingHandoverReceipt(sessionId);
-      await this.seedHistoryFor(sessionId);
-      return;
-    }
-    try {
-      // 协议级注入同样只认冻结快照，不得在延迟窗口借宿主 parentId 再压缩一次。
-      const effective = s.meta.raceHandoverReceipt
-        ? history
-        : (await resolveCompactedHistory(s.meta, history, (sid) => this.sessions.get(sid)?.meta)).messages;
-      // 目标运行时此刻已就绪 → 用**与发送侧同一条**能力判定（documentPlan：引擎
-      // 协议能力 × 用户策略 × 模型模态 × 失败负缓存）：能原生收的文档读成 base64
-      // 交给 codec 内联，收不了的本地提取文本注入正文。绝不把历史 PDF 只留成路径。
-      //
-      // **模型元数据未知时不赌原生**：opencode 的目录可能尚未就绪（残余集 / settled:false），
-      // 此时模型是否支持 pdf 无从得知 —— 内联进 import 后引擎会按模型能力把媒体换成
-      // 「Cannot read ... does not support pdf input」，等于把 2026-10-29 的事故固化进历史。
-      // 宁可走本地提取（内容照样送达），也不赌一个查不到的模型。
-      const docPlan = this.documentPlan(s);
-      const modelDocs = s.adapter?.modelDocumentExtensions?.();
-      // 用户显式选「原生」时尊重其决定（他知道自己的模型）；auto 档在元数据缺失时才保守。
-      const docSettings = this.settings.get().documentAttachments;
-      const userForcedNative = docSettings
-        ? isDocumentNativeForced(s.meta.engine, s.meta.modelId || '', docSettings)
-        : false;
-      const nativeForHandover =
-        modelDocs === undefined && !userForcedNative ? new Set<string>() : docPlan.nativeExtensions;
-      const prepared = await prepareHandoverDocuments(effective, nativeForHandover);
-      const ctx: NativeCodecContext & { transport: unknown } = {
-        sessionId: engineSessionId,
-        cwd: s.meta.cwd,
-        model: s.meta.modelId,
-        now: Date.now(),
-        transport,
-        handoverDocuments: prepared.inline,
-      };
-      const stats = await codec.inject(prepared.messages, ctx);
-      // 成功回执（与文件级同口径：cron 台账据此如实披露交接了什么）。协议级没有
-      // 「产物字符数」可言 → seedChars 记 0，且 native:true 已声明该值不可用于
-      // token 换算（cron 见 native 即跳过 estTokens，见 CronService）。
-      if (s.meta.raceHandoverReceipt) {
-        s.meta.raceHandoverReceipt = { ...s.meta.raceHandoverReceipt, channel: 'native', turns: stats.turns, chars: 0, droppedTurns: 0, truncated: false, pending: undefined };
-        this.persistMetas();
-        this.forward(sessionId, { type: 'session.meta', patch: { raceHandoverReceipt: s.meta.raceHandoverReceipt } });
-      }
-      this.handoverReceipts.set(sessionId, {
-        mode: 'full',
-        turns: stats.turns,
-        droppedTurns: 0,
-        truncated: false,
-        seedChars: 0,
-        native: true,
-        nativeStats: { toolCalls: stats.toolCalls, images: stats.images, imagesSkipped: stats.imagesSkipped },
-      });
-      log.info('session', 'native injection into engine session completed', {
-        sessionId,
-        engine,
-        engineSessionId: ctx.sessionId,
-        turns: stats.turns,
-        toolCalls: stats.toolCalls,
-        images: stats.images,
-        imagesSkipped: stats.imagesSkipped,
-        skipped: stats.skipped,
-        ...(stats.extra ?? {}),
-      });
-      // 分割线在 fork 时只能写「待注入」（那一刻还不知道轮数）—— 这里把真账**写回
-      // 那条分割线的 `detail`**（诚实回执契约），**不在正文流再刷一条小作文**：
-      // 契约 310 明确要求交接明细只进 ⓘ 弹层，正文流重复刷屏正是它要根除的形态。
-      const capImages = codec.capability.images;
-      // 图片子句按**该引擎声明的能力**分两支（能力是唯一开关，不按引擎名硬编码）：
-      //   · images:true：报「N 张图片」，**没能内联**的那部分（超张数/超字节/坏字节）
-      //     另加「、M 张未内联」—— 两个数字同源于 images/imagesSkipped；
-      //   · images:false：图片**没有**内联（退化为路径文本，信息不丢），但用户仍有权
-      //     知道这次有多少张图没进上下文 → 只报「K 张图片未内联（退化为路径）」，
-      //     不报「0 张图片」（那会被读成「这次一张图都没有」）。
-      // 出现在哪一支**完全由 capability 决定**：当前注册表五个引擎都声明 true
-      //（claude/codex/omp/dsh/opencode 各有探针），下一支只剩「格式里装不下图」的
-      // 未来引擎与测试里的假 codec 会走到 —— 它必须在（能力驱动的意思就是不该删）。
-      // 两支的 K=0 都不拼这一句（避免被读成「这个格式装不下图」的自白，那是 capability.note 的事）。
-      const notInlinedZh = !capImages && stats.imagesSkipped ? `、${stats.imagesSkipped} 张图片未内联（退化为路径）` : '';
-      const notInlinedEn = !capImages && stats.imagesSkipped ? `, ${stats.imagesSkipped} images not inlined (fell back to paths)` : '';
-      const nativeDetailZh = capImages
-        ? `${stats.toolCalls} 次工具调用、${stats.images} 张图片${stats.imagesSkipped ? `、${stats.imagesSkipped} 张未内联` : ''}`
-        : `${stats.toolCalls} 次工具调用${notInlinedZh}`;
-      const nativeDetailEn = capImages
-        ? `${stats.toolCalls} tool calls, ${stats.images} images${stats.imagesSkipped ? `, ${stats.imagesSkipped} not inlined` : ''}`
-        : `${stats.toolCalls} tool calls${notInlinedEn}`;
-      const doneDetailZh = formatEngineSwitchDetail({
-        mode: 'pending-inject',
-        lang: 'zh',
-        turns: stats.turns,
-        nativeDetail: nativeDetailZh,
-        completed: true,
-      });
-      const doneDetailEn = formatEngineSwitchDetail({
-        mode: 'pending-inject',
-        lang: 'en',
-        turns: stats.turns,
-        nativeDetail: nativeDetailEn,
-        completed: true,
-      });
-      // 有分割线就回填（切引擎分支）；没有的（赛马建会话的 native-pending 通道）
-      // 才退回正文流公告 —— 那是**唯一**的呈现面，不能静默。
-      const patched = this.patchDividerDetail(sessionId, L(doneDetailZh, doneDetailEn));
-      if (!patched) {
-        await this.appendSystemNote(sessionId, {
-          kind: 'system',
-          id: randomUUID(),
-          turnId: -1,
-          text: L(
-            `✓ 原生注入完成：${stats.turns} 轮（${nativeDetailZh}）。`,
-            `✓ Native injection complete: ${stats.turns} turns (${nativeDetailEn}).`,
-          ),
-          createdAt: Date.now(),
-        });
-      }
-    } catch (err) {
-      // 回落文本种子 + 留痕（**不静默**）。CompatAuditKind 四档里最贴近 parse-error
-      //（我方注入链路出错），与 nativeHandover 的失败分支同一口径。
-      // 失败阶段决定 branchSeedTokens 的口径：只有「原生导入确实没发生」才把种子量
-      // 写回；回读失败时目标引擎**可能已收到**那份历史（客户端无法区分），按上界取和。
-      // session-destroyed（删占位成功、import 失败）留下的是**已删除**的会话 id：
-      // 下一次 prompt 会 POST 到不存在的会话（404 被吞、回合挂到看门狗）→ 清 id 并
-      // 关闭会话，让下次启动建新会话并投递种子。
-      const phase = err instanceof NativeInjectFailure ? err.phase : 'imported-unverified';
-      compatAudit.record(engine, 'parse-error', `native injection failed: ${err instanceof Error ? err.message : String(err)}`);
-      log.warn('session', 'native injection failed, falling back to text seed', { sessionId, engine, phase }, err);
-      this.dropPendingHandoverReceipt(sessionId);
-      // session-destroyed 的收尾必须**先于**回落种子的 await：磁盘/消息库写失败
-      // 不能让「清 id + 关闭」被跳过（否则下一次 prompt POST 到已删会话）。
-      if (phase === 'session-destroyed') {
-        s.meta.engineSessionId = undefined;
-        this.persistMetas();
-        await this.close(sessionId);
-      }
-      await this.seedHistoryFor(sessionId, { branchSeed: phase === 'imported-unverified' ? 'add' : undefined });
-      await this.appendSystemNote(sessionId, {
-        kind: 'system',
-        id: randomUUID(),
-        turnId: -1,
-        text: L(
-          '⚠ 原生注入未能核实（回读超时或不通过）：已回落为文本种子交接（历史仍会作为一条消息带给目标引擎，结构保真度较低）。注意：目标引擎**可能已收到**那份合成历史（真实失败与「写进去了但读不到」无法在客户端区分）——若发现上下文重复，可回退本次切换。',
-          '⚠ Native injection could not be verified (read-back timed out or mismatched): fell back to a text-seed handover (history is still delivered as one message, with lower structural fidelity). Note: the target engine **may already have received** the synthesized history (a real failure and a "written but unreadable" case are indistinguishable client-side) — if you see duplicated context, revert this switch.',
-        ),
-        createdAt: Date.now(),
-      });
-    }
+    await runPendingNativeHandover(
+      {
+        ...this.rehomeHost(),
+        dropPendingHandoverReceipt: (sid) => this.dropPendingHandoverReceipt(sid),
+        setCompletedHandoverReceipt: (sid, stats) => {
+          this.handoverReceipts.set(sid, {
+            mode: 'full',
+            turns: stats.turns,
+            droppedTurns: 0,
+            truncated: false,
+            seedChars: 0,
+            native: true,
+            nativeStats: { toolCalls: stats.toolCalls, images: stats.images, imagesSkipped: stats.imagesSkipped },
+          });
+        },
+        clearUsageSeedCache: (sid) => {
+          this.usageSeedCache.delete(sid);
+        },
+        forward: (sid, event) => this.forward(sid, event),
+        closeSession: (sid) => this.close(sid),
+        patchDividerDetail: (sid, detail) => this.patchDividerDetail(sid, detail),
+        documentNativeExtensions: (target) => this.documentPlan(target as LiveSession).nativeExtensions,
+        adapterModelDocumentExtensions: () => s.adapter?.modelDocumentExtensions?.(),
+        nativeInjectTransport: () => adapter.nativeInjectTransport?.(),
+      },
+      s,
+    );
   }
 
   /**
@@ -4459,32 +4212,14 @@ export class SessionManager {
     stats: SeedStats | undefined,
     budget: number | undefined,
   ): Promise<void> {
-    if (!stats) return;
-    const kept = Math.max(0, stats.turns - stats.droppedTurns);
-    const label = ENGINE_LABELS[engine] ?? engine;
-    const zh =
-      `⚠ ${label} 未能恢复自己的会话记录，已按新会话继续，并把本地历史重播为上下文：` +
-      `${kept}/${stats.turns} 轮完整带上（提问与回答原文、${stats.keptSubagentOutputs} 条子代理结论、` +
-      `最近 ${stats.keptToolOutputs} 条工具输出原文）` +
-      (stats.droppedToolOutputs > 0 ? `；较早的 ${stats.droppedToolOutputs} 条工具输出只留标题行` : '') +
-      (stats.droppedTurns > 0 ? `；最早 ${stats.droppedTurns} 轮只保留提问清单` : '') +
-      (stats.truncated ? '；另有尾部截断' : '') +
-      `（预算 ${budget ?? 0} 字符）。磁盘上的文件是当前真实状态、不受影响；` +
-      `若回答显得「失忆」，缺的是早期工具输出的原文，可在本机重新查看或让它重新读取文件。`;
-    const en =
-      `⚠ ${label} could not restore its own session; continuing in a fresh one with local history replayed as context: ` +
-      `${kept}/${stats.turns} turns carried in full (questions and answers verbatim, ${stats.keptSubagentOutputs} subagent conclusions, ` +
-      `the latest ${stats.keptToolOutputs} tool outputs)` +
-      (stats.droppedToolOutputs > 0 ? `; the earlier ${stats.droppedToolOutputs} tool outputs kept only as headlines` : '') +
-      (stats.droppedTurns > 0 ? `; the earliest ${stats.droppedTurns} turns reduced to their question list` : '') +
-      (stats.truncated ? '; plus a tail truncation' : '') +
-      ` (budget ${budget ?? 0} chars). Files on disk are unaffected and current; ` +
-      `if answers look amnesiac, what is missing is the raw text of early tool outputs.`;
+    const built = buildUnexpectedSeedDowngradeNote(engine, stats, budget);
+    if (!built) return;
     await this.appendSystemNote(sessionId, {
       kind: 'system',
       id: randomUUID(),
       turnId: -1,
-      text: L(zh, en),
+      text: built.text,
+      detail: built.detail,
       createdAt: Date.now(),
     });
   }
@@ -5093,29 +4828,10 @@ export class SessionManager {
     // 只报轮数会让「仅带最近 N 轮」看起来一字未少。子句**不在本文件拼装** —— 由
     // `@shared/engineSwitch` 的 formatEngineSwitchDetail 依下方传入的 `truncated`
     // 旗标产出（2026-10-09 核实：本地曾有一对同名死变量，实为重构遗留，勿再就地拼）。
-    const skippedImagesZh = native && native.stats.imagesSkipped ? `、${native.stats.imagesSkipped} 张未内联` : '';
-    const skippedImagesEn = native && native.stats.imagesSkipped ? `, ${native.stats.imagesSkipped} not inlined` : '';
-    // 图片子句按**该引擎声明的能力**出现：没有图片能力的格式不报「0 张图片」
-    //（那会被读成「这次一张图都没有」，真相是「这个格式装不下图」），但仍要报
-    //「K 张图片未内联（退化为路径）」—— 否则用户会以为历史里的图一声不响地没了。
-    // 能力是唯一开关，**不按引擎名硬编码**：声明 images:true（当前注册表五个引擎皆是）
-    // 走上一支「N 张图片 [+ M 张未内联]」；false 走下一支。上个分支的措辞**不得**在
-    // images:true 时出现（否则「引擎装了图」被说成「未内联」），反之亦然。
     const capImages = nativeCodec?.capability.images ?? false;
-    const notInlinedZh =
-      !capImages && native?.stats.imagesSkipped ? `、${native.stats.imagesSkipped} 张图片未内联（退化为路径）` : '';
-    const notInlinedEn =
-      !capImages && native?.stats.imagesSkipped ? `, ${native.stats.imagesSkipped} images not inlined (fell back to paths)` : '';
-    const nativeDetailZh = native
-      ? capImages
-        ? `${native.stats.toolCalls} 次工具调用、${native.stats.images} 张图片${skippedImagesZh}`
-        : `${native.stats.toolCalls} 次工具调用${notInlinedZh}`
-      : '';
-    const nativeDetailEn = native
-      ? capImages
-        ? `${native.stats.toolCalls} tool calls, ${native.stats.images} images${skippedImagesEn}`
-        : `${native.stats.toolCalls} tool calls${notInlinedEn}`
-      : '';
+    const nativeSummary = native ? formatNativeStatsSummary(capImages, native.stats) : undefined;
+    const nativeDetailZh = nativeSummary?.zh ?? '';
+    const nativeDetailEn = nativeSummary?.en ?? '';
     const handoverMode: EngineSwitchDividerMode = native
       ? 'native'
       : pendingInject
@@ -6702,6 +6418,8 @@ export class SessionManager {
    */
   async sessionWorkspaceUpdate(req: SessionWorkspaceUpdateRequest): Promise<SessionWorkspaceUpdateResult> {
     const s = this.require(req.sessionId);
+    // 工作区重建/热重启期间串行化后续调整，避免两次目录迁移交错覆盖会话锚点。
+    if (s.starting) await s.starting;
     if (s.meta.chatMode !== 'work') {
       throw new Error(L('纯聊天会话不能添加项目', 'Chat sessions cannot join a workspace'));
     }
@@ -6858,21 +6576,32 @@ export class SessionManager {
     // 只给本会话注入一次性目录公告（实体编辑不再有广播通道）。
     // label 走共享真源（与实体落库、手机端预览同一答案）——严禁在此内联再抄 basename 版。
     // 公告下沉 workspaceFacts：冻结引擎保留旧根清单逐字，其余引擎只写增量。
-    s.meta.contextSeed = joinSeed(
-      s.meta.contextSeed,
-      workspaceChangeNote({
-        label: workspaceName,
-        fallbackLabel: workspaceDisplayName(members),
-        activeCwd,
-        roots: members,
-        added,
-        removed,
-        activeChanged,
-        includeRoots: isFrozenEngine(s.meta.engine),
-      }),
-      warningNote(midJoinWarnings),
+    const needsRestart = activeChanged || added.length > 0 || removed.length > 0;
+    const adapter = needsRestart ? s.adapter : undefined;
+    s.adapter = undefined;
+    if (needsRestart) this.cancelTurnRetry(s.meta.id, 'closed', false);
+    const prepared = this.prepareCwdRehome(
+      s,
+      joinSeed(
+        workspaceChangeNote({
+          label: workspaceName,
+          fallbackLabel: workspaceDisplayName(members),
+          activeCwd,
+          roots: members,
+          added,
+          removed,
+          activeChanged,
+          includeRoots: isFrozenEngine(s.meta.engine),
+        }),
+        warningNote(midJoinWarnings),
+      ),
     );
-    this.persistMetas();
+    const restarting = this.trackStarting(s, (async () => {
+      await prepared;
+      if (adapter) await this.rehomeRuntime(s, adapter);
+    })());
+    void restarting.catch(() => undefined);
+    await prepared;
 
     log.info('session', 'session workspace updated', {
       sessionId: s.meta.id,
@@ -6884,16 +6613,6 @@ export class SessionManager {
       added,
       removed,
     });
-
-    // 引擎 cwd / --add-dir / writable_roots 都是 spawn 时定死的：
-    // 有运行中 adapter 就热重启并以原生 session 续接，权限与 cwd 立即生效。
-    // 纯 slot 顺序变化不影响引擎权限，不重启。
-    if (s.adapter && (activeChanged || added.length > 0 || removed.length > 0)) {
-      const adapter = s.adapter;
-      s.adapter = undefined;
-      const restarting = this.trackStarting(s, this.rehomeRuntime(s, adapter));
-      void restarting.catch(() => undefined);
-    }
 
     return { meta: { ...s.meta }, settings: nextSettings };
   }
@@ -6931,6 +6650,7 @@ export class SessionManager {
     // 旧号收尾」的缝（本函数的摘引用判据覆盖不到 dispose await 之前的那段窗口）。
     s.runtimeGen = (s.runtimeGen ?? 0) + 1;
     this.clearPendingSteerEcho(sessionId);
+    this.rehomeTrimCache.delete(sessionId);
     this.cancelTurnRetry(sessionId, 'closed', false);
     // 关闭/删除/回退重开会话时，投递在途的 prompt 也不能再落到旧 adapter。
     this.abortPendingDispatches(sessionId);
@@ -7162,8 +6882,44 @@ export class SessionManager {
 
   /** 合流预检（只读）；非 worktree 会话 = null。 */
   async worktreeMergePrecheck(sessionId: string): Promise<WorktreeMergePrecheck | null> {
-    const wt = this.sessions.get(sessionId)?.meta.worktree;
-    return wt ? worktreeService.mergePrecheck(wt) : null;
+    const s = this.sessions.get(sessionId);
+    if (!s?.meta.worktree) return null;
+    const pre = await worktreeService.mergePrecheck(s.meta.worktree);
+    const messages = this.getMessages(sessionId);
+    const modelId = s.meta.modelId || this.runtimeSnaps.get(sessionId)?.models?.current || '';
+    const nativeCapable = !!resolveRehomeNativeCodec({
+      engine: s.meta.engine,
+      effectiveModelId: modelId,
+      visionModelId: this.visionModelId(s.meta.engine, modelId),
+      visionSettings: this.settings.get().vision,
+      history: messages,
+    });
+    const budget = await this.replaySeedBudgetFor(sessionId);
+    const signature = JSON.stringify([
+      this.messageStore.stamp(sessionId),
+      s.meta.engineSessionId,
+      s.meta.engineSessionCwd,
+      s.meta.cwd,
+      s.meta.modelId,
+      s.meta.contextWindow,
+      nativeCapable,
+      budget,
+    ]);
+    const cached = this.rehomeTrimCache.get(sessionId);
+    let trims: boolean;
+    if (cached?.signature === signature) {
+      trims = cached.value;
+    } else {
+      const effectiveMessages = (await resolveCompactedHistory(s.meta, messages, (sid) => this.sessions.get(sid)?.meta)).messages;
+      trims = shouldWarnMergeReturnTrimsContext({
+        meta: s.meta,
+        nativeCapable,
+        messages: effectiveMessages,
+        budget,
+      });
+      this.rehomeTrimCache.set(sessionId, { signature, value: trims });
+    }
+    return trims ? { ...pre, returnTrimsContext: true } : pre;
   }
 
   /** 全部未归档 worktree 会话的轻量待合流汇总（侧栏/手机端「仅看待合流」筛选
@@ -7349,6 +7105,7 @@ export class SessionManager {
               `\nℹ ${stashedTotal} uncommitted change(s) in the source checkout were temporarily stashed and restored after the merge.`,
             )
           : '';
+      let mergeNote: { id: string; text: string } | undefined;
       if (ok && req.cleanup) {
         const kept: string[] = [];
         for (const e of uniqueWorktreeEntries(wt)) {
@@ -7358,19 +7115,7 @@ export class SessionManager {
           });
           if (r === 'kept') kept.push(e.path);
         }
-        const summary = rows.map((r) => `${r.branch} → ${r.baseTip?.slice(0, 8)}`).join(', ');
-        // kept：检出在 finalize 与 cleanup 之间被塞了未提交改动（外部终端/另一实例），
-        // 绝不强删——公告点名保留路径（此时分支也随检出保留，公告不提清理）。
-        const text =
-          kept.length > 0
-            ? L(
-                `✅ 隔离区改动已合并回源仓库（${summary}）。\n⚠ 检出仍有未提交改动，已保留未删：${kept.join('、')}`,
-                `✅ Merged back to the source repo (${summary}).\n⚠ Checkout(s) had uncommitted changes and were preserved: ${kept.join(', ')}`,
-              ) + stashNote
-            : L(
-                `✅ 隔离区改动已合并回源仓库（${summary}），隔离检出与任务分支已清理。`,
-                `✅ Merged back to the source repo (${summary}); isolated checkout and task branch cleaned up.`,
-              ) + stashNote;
+        const text = buildWorktreeMergeSummaryText({ rows, kept, stashNote });
         const note: UnifiedMessage = {
           kind: 'system',
           id: randomUUID(),
@@ -7378,6 +7123,7 @@ export class SessionManager {
           text,
           createdAt: Date.now(),
         };
+        mergeNote = { id: note.id, text };
         await this.appendSystemNote(s.meta.id, note);
       } else if (ok && stashedTotal > 0) {
         // 保留隔离区合并（cleanup=false）：无总结公告，但自动 stash 处置仍须披露。
@@ -7391,7 +7137,7 @@ export class SessionManager {
         await this.appendSystemNote(s.meta.id, note);
       }
       if (ok && req.returnToSource) {
-        await this.rebindFromWorktree(s, wt);
+        await this.rebindFromWorktree(s, wt, mergeNote);
         returned = true;
       }
       log.info('worktree', 'merge finalized', { sessionId: s.meta.id, ok, cleanup: req.cleanup, returned, entries: rows.map((r) => r.status).join(',') });
@@ -7400,7 +7146,7 @@ export class SessionManager {
   }
 
   /** 合流后会话回源：反映射 cwd/workspaceRoots、清 worktree 身份、公告 + 热重启。 */
-  private async rebindFromWorktree(s: LiveSession, wt: SessionWorktree): Promise<void> {
+  private async rebindFromWorktree(s: LiveSession, wt: SessionWorktree, mergeNote?: { id: string; text: string }): Promise<void> {
     this.pinEngineSessionCwd(s);
     s.meta.cwd = mapWorktreeToRoot(wt, s.meta.cwd);
     if (s.meta.workspaceRoots) s.meta.workspaceRoots = s.meta.workspaceRoots.map((r) => mapWorktreeToRoot(wt, r));
@@ -7410,13 +7156,15 @@ export class SessionManager {
       type: 'session.meta',
       patch: { cwd: s.meta.cwd, workspaceRoots: s.meta.workspaceRoots, worktree: undefined },
     });
-    s.meta.contextSeed = joinSeed(s.meta.contextSeed, rebindNote(s.meta.cwd));
-    this.persistMetas();
-    if (s.adapter) {
-      const adapter = s.adapter;
-      s.adapter = undefined;
-      void this.trackStarting(s, this.rehomeRuntime(s, adapter)).catch(() => undefined);
-    }
+    const adapter = s.adapter;
+    s.adapter = undefined;
+    const prepared = this.prepareCwdRehome(s, rebindNote(s.meta.cwd), mergeNote);
+    const restarting = this.trackStarting(s, (async () => {
+      await prepared;
+      if (adapter) await this.rehomeRuntime(s, adapter);
+    })());
+    void restarting.catch(() => undefined);
+    await prepared;
   }
 
   /**
@@ -7459,11 +7207,18 @@ export class SessionManager {
         patch: { cwd: s.meta.cwd, workspaceRoots: s.meta.workspaceRoots, worktree: created.worktree },
       });
       // 公告下沉 workspaceFacts（契约 202；冻结保留根清单，其余只说增量）。
-      s.meta.contextSeed = joinSeed(
-        s.meta.contextSeed,
+      const adapter = s.adapter;
+      s.adapter = undefined;
+      const prepared = this.prepareCwdRehome(
+        s,
         worktreeMigrateNote(created.worktree.branch, s.meta.cwd, s.meta.workspaceRoots, isFrozenEngine(s.meta.engine)),
       );
-      this.persistMetas();
+      const restarting = this.trackStarting(s, (async () => {
+        await prepared;
+        if (adapter) await this.rehomeRuntime(s, adapter);
+      })());
+      void restarting.catch(() => undefined);
+      await prepared;
       if (warnings.length > 0) {
         const note: UnifiedMessage = {
           kind: 'system',
@@ -7475,11 +7230,6 @@ export class SessionManager {
         await this.appendSystemNote(s.meta.id, note);
       }
       log.info('worktree', 'session migrated to worktree', { sessionId: s.meta.id, branch: created.worktree.branch, carried: req.carryChanges, warnings: warnings.length });
-      if (s.adapter) {
-        const adapter = s.adapter;
-        s.adapter = undefined;
-        void this.trackStarting(s, this.rehomeRuntime(s, adapter)).catch(() => undefined);
-      }
       return { meta: { ...s.meta }, warnings };
     });
   }
@@ -7577,17 +7327,38 @@ export class SessionManager {
    * 正文流公告（那才是它唯一的呈现面，绝不静默丢账）。
    */
   private patchDividerDetail(sessionId: string, detail: string): UnifiedMessage | undefined {
-    const messages = this.messageStore.get(sessionId);
-    const before = messages.findLast(
-      (m): m is Extract<UnifiedMessage, { kind: 'system' }> => m.kind === 'system' && m.text.startsWith('⇄ '),
+    return patchStoredSystemNote(
+      this.messageStore,
+      sessionId,
+      { kind: 'last-switch-divider' },
+      { detail },
+      (next, afterId) => this.forwardPatchedMessage(sessionId, next, afterId),
     );
-    if (!before) return undefined;
-    const next: UnifiedMessage = { ...before, detail };
-    if (!this.messageStore.patch(sessionId, before.id, () => next)) return undefined;
-    this.messageStore.flush(sessionId);
-    const idx = messages.findIndex((m) => m.id === before.id);
-    this.forwardPatchedMessage(sessionId, next, idx > 0 ? messages[idx - 1]!.id : null);
-    return next;
+  }
+
+  private rehomeHost(): CwdRehomeHost {
+    return {
+      getMessages: (sid) => this.getMessages(sid),
+      lookupSessionMeta: (sid) => this.sessions.get(sid)?.meta,
+      effectiveModelId: (sid, meta) => meta.modelId || this.runtimeSnaps.get(sid)?.models?.current || '',
+      visionModelId: (eng, modelId) => this.visionModelId(eng, modelId),
+      settings: () => this.settings.get(),
+      persistMetas: () => this.persistMetas(),
+      seedHistoryFor: (sid, opts) => this.seedHistoryFor(sid, opts),
+      patchNoteById: (sid, noteId, patch) =>
+        patchStoredSystemNote(this.messageStore, sid, { kind: 'id', id: noteId }, patch, (next, afterId) =>
+          this.forwardPatchedMessage(sid, next, afterId),
+        ),
+      appendSystemNote: (sid, note) => this.appendSystemNote(sid, note),
+    };
+  }
+
+  private async prepareCwdRehome(
+    s: LiveSession,
+    trailingNote: string | undefined,
+    mergeNote?: { id: string; text: string },
+  ): Promise<void> {
+    await runPrepareCwdRehome(this.rehomeHost(), s, trailingNote, mergeNote);
   }
 
   /**

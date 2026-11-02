@@ -749,3 +749,65 @@ describe('EngineCliVersionSection：升级交互', () => {
     expect(text).toContain('取消排队');
   });
 });
+
+describe('EngineCliVersionSection：多列水平严格对齐网格结构', () => {
+  it('每一行均采用统一的 6 列 Grid 结构，且缺少路径时仍严格保留占位列防止错位', async () => {
+    installApi({
+      versions: [
+        base({
+          engine: 'kimi',
+          state: 'current',
+          current: '2.4.1',
+          latest: '2.4.1',
+          channel: 'npm',
+          anchorEntry: 'C:/Program Files/nodejs/node_modules/kimi',
+        }),
+        base({
+          engine: 'pi',
+          state: 'unknown',
+          current: undefined,
+          latest: undefined,
+          channel: 'unknown',
+          anchorEntry: undefined,
+        }),
+        base({
+          engine: 'claude',
+          state: 'delegated',
+          current: '2.1.263',
+          latest: undefined,
+          channel: 'path',
+          anchorEntry: undefined,
+        }),
+      ],
+      updating: [],
+      queued: [],
+    });
+
+    await renderSection();
+
+    const gridRows = container.querySelectorAll(
+      'div[class*="grid-cols-[116px_136px_68px_minmax(0,1fr)_104px_112px]"]',
+    );
+    expect(gridRows.length).toBe(3);
+
+    gridRows.forEach((row) => {
+      // 必须严格拥有 6 个直接子元素对应 6 个列槽位
+      expect(row.children.length).toBe(6);
+      // 第 1 列：图标与名称
+      expect(row.children[0]?.querySelector('svg')).not.toBeNull();
+      // 第 6 列：操作区（固定右对齐）
+      expect(row.children[5]?.className).toContain('justify-end');
+    });
+
+    // kimi 行第 4 列：有路径文本
+    expect(gridRows[0]?.children[3]?.textContent).toContain('C:/Program Files/nodejs/node_modules/kimi');
+    // pi 与 claude 行第 4 列：无路径但有占位元素（children 数量恒为 6），状态和操作列绝不向前坍塌
+    expect(gridRows[1]?.children[3]?.textContent).toBe('');
+    expect(gridRows[2]?.children[3]?.textContent).toBe('');
+    // pi 第 5 列：未检测到
+    expect(gridRows[1]?.children[4]?.textContent).toContain('未检测到');
+    // claude 第 5 列：可委托更新；第 6 列：检查并更新按钮
+    expect(gridRows[2]?.children[4]?.textContent).toContain('可委托更新');
+    expect(gridRows[2]?.children[5]?.querySelector('button')?.textContent).toContain('检查并更新');
+  });
+});

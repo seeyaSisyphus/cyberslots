@@ -20,7 +20,7 @@ import type { RemoteSelectionRef } from '../rpc/protocol';
 import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
 import { CompactionCard } from './CompactionCard';
 import { ConfirmDialog } from './ConfirmDialog';
-import { parseEngineSwitchDivider } from '@shared/engineSwitch';
+import { parseEngineSwitchDivider, parseSystemNoteView } from '@shared/engineSwitch';
 import { errorCardView } from '@shared/errorDetail';
 import { buildAnnotationList, clampedQuote, retryWhileBusy } from '@shared/planAnnotation';
 import { usePlanAnnotation } from './usePlanAnnotation';
@@ -82,7 +82,6 @@ export function MessageBubble({
   // 图片灯箱：本气泡内任意图（附件预览/markdown 图）共用一个全屏查看器。
   const [zoom, setZoom] = useState<string | null>(null);
   // 系统公告需要按本机 locale 渲染（见下方 system 分支）。
-  const t = useT();
   const locale = useI18nStore((s) => s.locale);
   switch (msg.kind) {
     case 'user':
@@ -155,22 +154,7 @@ export function MessageBubble({
       if (msg.text.startsWith('⇄')) {
         return <EngineSwitchDivider msg={msg} />;
       }
-      // 安静的左对齐小字提示行（后台任务完成公告、goal 完成公告等），不加高亮框不居中。
-      // 结构化公告（notice.type='bgDone'）按**本机 locale** 重渲染：落盘 text 是桌面
-      // 合成那一刻的定型文案，手机语言独立于桌面（见 @shared/bgNotice）。
-      return (
-        <div
-          className="whitespace-pre-wrap text-[11.5px] leading-5 text-ink-faint min-w-0 max-w-full [overflow-wrap:anywhere] break-words"
-          style={{ color: 'var(--ink-faint)', overflowWrap: 'anywhere', wordBreak: 'break-word' }}
-        >
-          {msg.notice?.type === 'bgDone'
-            ? ((): string => {
-                const r = bgNoticeRender(msg.notice, bgNoticeSeparator(locale));
-                return t(r.key as MobileMsgKey, r.params);
-              })()
-            : sanitizeGoalSystemMessage(msg.text)}
-        </div>
-      );
+      return <SystemNoteBubble msg={msg} locale={locale} />;
 
     default:
       // turn_end 由 TurnStats 渲染（SessionPage 管线分流），不经过本组件。
@@ -289,6 +273,61 @@ function EngineSwitchDivider({ msg }: { msg: RemoteMessage & { kind: 'system' } 
           open={detailOpen}
           title={t('engineSwitchDetail')}
           message={switchView.detail}
+          cancelLabel={t('close')}
+          portal
+          onClose={() => setDetailOpen(false)}
+        />
+      )}
+    </>
+  );
+}
+
+/** 普通左对齐系统公告（契约 193 / 契约 310 同族）：紧凑正文 + 可选 ⓘ 弹层展示详情。 */
+function SystemNoteBubble({
+  msg,
+  locale,
+}: {
+  msg: RemoteMessage & { kind: 'system' };
+  locale: 'zh' | 'en';
+}): JSX.Element {
+  const [detailOpen, setDetailOpen] = useState(false);
+  const t = useT();
+  const rawText =
+    msg.notice?.type === 'bgDone'
+      ? ((): string => {
+          const r = bgNoticeRender(msg.notice, bgNoticeSeparator(locale));
+          return t(r.key as MobileMsgKey, r.params);
+        })()
+      : sanitizeGoalSystemMessage(msg.text);
+  const noteView = parseSystemNoteView({ text: rawText, detail: msg.detail });
+
+  return (
+    <>
+      <div
+        className="whitespace-pre-wrap text-[11.5px] leading-5 text-ink-faint min-w-0 max-w-full [overflow-wrap:anywhere] break-words"
+        style={{ color: 'var(--ink-faint)', overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+      >
+        <span>{noteView.text}</span>
+        {noteView.detail && (
+          <button
+            type="button"
+            data-action="system-note-detail"
+            onClick={() => {
+              haptics.impact('light');
+              setDetailOpen(true);
+            }}
+            className="ml-1 inline-flex h-4 w-4 shrink-0 align-text-bottom items-center justify-center rounded-full text-ink-faint active:bg-bg-hover active:text-ink transition"
+            aria-label={t('systemNoteDetail')}
+          >
+            <Info size={12} />
+          </button>
+        )}
+      </div>
+      {noteView.detail && detailOpen && (
+        <ConfirmDialog
+          open={detailOpen}
+          title={t('systemNoteDetail')}
+          message={noteView.detail}
           cancelLabel={t('close')}
           portal
           onClose={() => setDetailOpen(false)}
