@@ -55,6 +55,7 @@ import { RacePane } from './SettingsRace';
 import FadeScroll from './FadeScroll';
 import { IconButton } from './IconButton';
 import { Select } from './Select';
+import { SettingGroup, SettingInfoTip, SettingRow, Toggle, applySettingsSearchHighlights, clearSettingsSearchHighlights } from './SettingRow';
 import { EngineCliVersionSection } from './EngineCliVersionSection';
 import { ENGINE_CONFIG_CARDS, ENGINE_DEFAULTS_HINTS, useEngineCatalogReload } from './SettingsPi';
 
@@ -108,9 +109,14 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'folderPickerMode', 'folderPickerBuiltin', 'folderPickerNative',
     'folderPickerStart', 'folderPickerStartHome', 'folderPickerStartRoots',
     'deviceAlertTitle', 'deviceAlertThreshold', 'deviceAlertDuration', 'deviceAlertHint',
+    'settingsOpenAtLoginHint', 'settingsContextMenuHintWindows', 'settingsContextMenuHintLinux',
+    'motionPackHint', 'folderPickerModeHint', 'folderPickerStartHint', 'engineTurnTimeoutHint',
+    'errorRetryHint', 'codeCollapseThresholdHint', 'htmlPreviewEnabledHint', 'htmlPreviewExternalResourcesHint',
+    'settingsPanelWidthHint', 'settingsTreeMiniWidthHint', 'settingsZoomHint',
   ],
   permissions: [
-    'defaultPlanMode', 'defaultPermMode', 'workspaceTrustSection', 'fsGuardSection',
+    'defaultPlanMode', 'defaultPlanModeHint', 'defaultPermMode', 'defaultPermModeHint',
+    'workspaceTrustSection', 'fsGuardSection',
     'modeAgent', 'modePlan', 'permManual', 'permAuto', 'permYolo',
     'workspaceAutoTrustLabel', 'workspaceAutoTrustHint',
     'fsGuardHint', 'fsGuardPatternPlaceholder', 'fsGuardOpEdit', 'fsGuardOpDelete',
@@ -774,99 +780,144 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
     setTreeWDraft(String(next));
     if (next !== treeW) commit({ treeMiniWidth: next });
   };
+  const contextMenuHint = !contextMenu?.supported
+    ? undefined
+    : contextMenu.platform === 'win32'
+      ? t('settingsContextMenuHintWindows')
+      : contextMenu.platform
+        ? t('settingsContextMenuHintLinux')
+        : undefined;
+  const contextMenuStatus =
+    contextMenu && (!contextMenu.supported || contextMenu.readOnly || contextMenu.pathMismatch || contextMenu.queryFailed || contextMenu.backendLabel) ? (
+      <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-faint">
+        {!contextMenu.supported && <span>{t('settingsContextMenuNotSupported')}</span>}
+        {contextMenu.supported && contextMenu.backendLabel && (
+          <span>{t('settingsContextMenuActiveOn').replace('{backend}', contextMenu.backendLabel)}</span>
+        )}
+        {contextMenu.supported && contextMenu.readOnly === true && <span>{t('settingsContextMenuDevMode')}</span>}
+        {contextMenu.pathMismatch && (
+          <span className="inline-flex items-center gap-1 rounded-md bg-warn/10 px-2 py-0.5 text-warn">
+            <CircleAlert size={12} className="shrink-0" />
+            {t('settingsContextMenuMismatch')}
+          </span>
+        )}
+        {contextMenu.queryFailed && (
+          <span className="inline-flex items-center gap-1 rounded-md bg-warn/10 px-2 py-0.5 text-warn">
+            <CircleAlert size={12} className="shrink-0" />
+            {t('settingsContextMenuQueryFailed')}
+          </span>
+        )}
+      </div>
+    ) : undefined;
+
   return (
-    <div className="space-y-7">
-      <Section title={t('language')}>
-        <Segmented
-          value={settings.language}
-          options={[
-            { id: 'zh', label: t('langZh') },
-            { id: 'en', label: t('langEn') },
-          ]}
-          onChange={(language) => commit({ language: language as AppSettings['language'] })}
-        />
-      </Section>
-      <Section title={t('themeMode')}>
-        <Segmented
-          value={settings.themeMode}
-          options={[
-            { id: 'light', label: t('modeLight') },
-            { id: 'white', label: t('modeWhite') },
-            { id: 'dark', label: t('modeDark') },
-            { id: 'system', label: t('modeSystem') },
-          ]}
-          onChange={(themeMode) => commit({ themeMode: themeMode as AppSettings['themeMode'] })}
-        />
-      </Section>
-      <Section title={t('motionPack')}>
-        <Segmented
-          value={settings.motionPack ?? 'standard'}
-          options={[
-            { id: 'standard', label: t('motionStandard') },
-            { id: 'snappy', label: t('motionSnappy') },
-            { id: 'calm', label: t('motionCalm') },
-            { id: 'off', label: t('motionOff') },
-          ]}
-          onChange={(motionPack) => commit({ motionPack: motionPack as AppSettings['motionPack'] })}
-        />
-        <p className="text-[11px] leading-5 text-ink-faint">{t('motionPackHint')}</p>
-      </Section>
-      {/* 关闭时行为（Windows 专属）：非 Windows 不渲染，主进程也不生效。 */}
-      {navigator.userAgent.includes('Windows') && (
-        <Section title={t('closeBehavior')}>
+    <div className="space-y-4">
+      <SettingGroup>
+        <SettingRow label={t('language')}>
           <Segmented
-            value={settings.closeBehavior ?? 'tray'}
+            value={settings.language}
             options={[
-              { id: 'tray', label: t('closeToTray') },
-              { id: 'quit', label: t('closeQuit') },
+              { id: 'zh', label: t('langZh') },
+              { id: 'en', label: t('langEn') },
             ]}
-            onChange={(closeBehavior) => commit({ closeBehavior: closeBehavior as AppSettings['closeBehavior'] })}
+            onChange={(language) => commit({ language: language as AppSettings['language'] })}
           />
-          <p className="text-[11px] leading-5 text-ink-faint">{t('closeBehaviorHint')}</p>
-        </Section>
-      )}
-      <Section title={t('folderPickerMode')}>
-        <Segmented
-          value={settings.folderPickerMode ?? 'builtin'}
-          options={[
-            { id: 'builtin', label: t('folderPickerBuiltin') },
-            { id: 'native', label: t('folderPickerNative') },
-          ]}
-          onChange={(mode) => commit({ folderPickerMode: mode as AppSettings['folderPickerMode'] })}
-        />
-        <p className="text-[11px] leading-5 text-ink-faint">{t('folderPickerModeHint')}</p>
-        <Segmented
-          value={settings.folderPickerStart ?? 'home'}
-          options={[
-            { id: 'home', label: t('folderPickerStartHome') },
-            { id: 'roots', label: t('folderPickerStartRoots') },
-          ]}
-          onChange={(start) => commit({ folderPickerStart: start as AppSettings['folderPickerStart'] })}
-        />
-        <p className="text-[11px] leading-5 text-ink-faint">{t('folderPickerStartHint')}</p>
-      </Section>
-      <Section title={t('settingsOpenAtLogin')}>
-        <Toggle
-          checked={settings.openAtLogin === true && loginItem?.enabled === true}
-          disabled={!loginItem?.supported || loginItemBusy}
-          onChange={(v) => {
-            setLoginItemBusy(true);
-            void window.cyberslots
-              .appLoginItemSet(v)
-              .then((r) => {
-                // 先落系统真源、再回显、最后按真实结果写偏好（主进程侧会再幂等应用一次）：
-                // Linux 写 ~/.config/autostart 可能失败（只读/权限），Windows 注册表也可能被
-                // 安全软件拦下 —— 失败时开关与偏好都不得停在「已开」。
-                setLoginItem(r);
-                if (r.enabled !== (settings.openAtLogin === true)) commit({ openAtLogin: r.enabled });
-              })
-              .finally(() => setLoginItemBusy(false));
-          }}
-        />
-        <p className="text-[11px] leading-5 text-ink-faint">{t('settingsOpenAtLoginHint')}</p>
-      </Section>
-      <Section title={t('settingsContextMenu')}>
-        <div className="flex items-center gap-3">
+        </SettingRow>
+        <SettingRow label={t('themeMode')}>
+          <Segmented
+            value={settings.themeMode}
+            options={[
+              { id: 'light', label: t('modeLight') },
+              { id: 'white', label: t('modeWhite') },
+              { id: 'dark', label: t('modeDark') },
+              { id: 'system', label: t('modeSystem') },
+            ]}
+            onChange={(themeMode) => commit({ themeMode: themeMode as AppSettings['themeMode'] })}
+          />
+        </SettingRow>
+        <SettingRow label={t('motionPack')} hint={t('motionPackHint')}>
+          <Segmented
+            value={settings.motionPack ?? 'standard'}
+            options={[
+              { id: 'standard', label: t('motionStandard') },
+              { id: 'snappy', label: t('motionSnappy') },
+              { id: 'calm', label: t('motionCalm') },
+              { id: 'off', label: t('motionOff') },
+            ]}
+            onChange={(motionPack) => commit({ motionPack: motionPack as AppSettings['motionPack'] })}
+          />
+        </SettingRow>
+        <SettingRow label={t('settingsZoom')} hint={t('settingsZoomHint', { pct: Math.round(zoom * 100) })}>
+          <button
+            onClick={() => {
+              const next = Math.max(0.75, Math.min(1.5, Math.round((zoom - 0.1) * 100) / 100));
+              void window.cyberslots.appZoomSet(next).then(() => useChatStore.getState().refreshSettings());
+            }}
+            className="rounded-lg border border-line bg-bg-input px-2.5 py-1 text-ui transition hover:bg-bg-hover"
+          >
+            -
+          </button>
+          <span className="min-w-14 text-center font-mono text-ui tabular-nums">{Math.round(zoom * 100)}%</span>
+          <button
+            onClick={() => {
+              const next = Math.max(0.75, Math.min(1.5, Math.round((zoom + 0.1) * 100) / 100));
+              void window.cyberslots.appZoomSet(next).then(() => useChatStore.getState().refreshSettings());
+            }}
+            className="rounded-lg border border-line bg-bg-input px-2.5 py-1 text-ui transition hover:bg-bg-hover"
+          >
+            +
+          </button>
+          <button
+            onClick={() => {
+              void window.cyberslots.appZoomSet(1).then(() => useChatStore.getState().refreshSettings());
+            }}
+            className="rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          >
+            {t('settingsZoomReset')}
+          </button>
+        </SettingRow>
+        <SettingRow label={t('sendKey')}>
+          <Segmented
+            value={settings.sendKey}
+            options={[
+              { id: 'enter', label: t('sendEnter') },
+              { id: 'ctrl-enter', label: t('sendCtrlEnter') },
+            ]}
+            onChange={(sendKey) => commit({ sendKey: sendKey as AppSettings['sendKey'] })}
+          />
+        </SettingRow>
+      </SettingGroup>
+
+      <SettingGroup>
+        {navigator.userAgent.includes('Windows') && (
+          <SettingRow label={t('closeBehavior')}>
+            <Segmented
+              value={settings.closeBehavior ?? 'tray'}
+              options={[
+                { id: 'tray', label: t('closeToTray') },
+                { id: 'quit', label: t('closeQuit') },
+              ]}
+              onChange={(closeBehavior) => commit({ closeBehavior: closeBehavior as AppSettings['closeBehavior'] })}
+            />
+          </SettingRow>
+        )}
+        <SettingRow label={t('settingsOpenAtLogin')} hint={t('settingsOpenAtLoginHint')}>
+          <Toggle
+            checked={settings.openAtLogin === true && loginItem?.enabled === true}
+            disabled={!loginItem?.supported || loginItemBusy}
+            onChange={(v) => {
+              setLoginItemBusy(true);
+              void window.cyberslots
+                .appLoginItemSet(v)
+                .then((r) => {
+                  setLoginItem(r);
+                  if (r.enabled !== (settings.openAtLogin === true)) commit({ openAtLogin: r.enabled });
+                })
+                .finally(() => setLoginItemBusy(false));
+            }}
+          />
+        </SettingRow>
+        <SettingRow label={t('settingsContextMenu')} hint={contextMenuHint} status={contextMenuStatus}>
           <Toggle
             checked={contextMenu?.enabled === true}
             disabled={!contextMenu?.supported || contextMenu?.readOnly === true || contextMenuBusy}
@@ -881,242 +932,179 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
                 .finally(() => setContextMenuBusy(false));
             }}
           />
-          {contextMenu?.pathMismatch && (
-            <span className="flex items-center gap-1 rounded-md bg-warn/10 px-2 py-0.5 text-[11px] text-warn">
-              <CircleAlert size={12} className="shrink-0" />
-              {t('settingsContextMenuMismatch')}
-            </span>
-          )}
-          {/* 查询失败 ≠ 未启用：开关展示的是偏好回退值，必须提示「状态未知」。 */}
-          {contextMenu?.queryFailed && (
-            <span className="flex items-center gap-1 rounded-md bg-warn/10 px-2 py-0.5 text-[11px] text-warn">
-              <CircleAlert size={12} className="shrink-0" />
-              {t('settingsContextMenuQueryFailed')}
-            </span>
-          )}
-        </div>
-        {/* 文案按平台分流：Windows 走资源管理器注册表，Linux 走文件管理器动作文件；
-            生效后端显示名由主进程下发（渲染层不猜桌面环境）。 */}
-        <p className="text-[11px] leading-5 text-ink-faint">
-          {!contextMenu?.supported
-            ? t('settingsContextMenuNotSupported')
-            : contextMenu?.platform === 'win32'
-              ? t('settingsContextMenuHintWindows')
-              : contextMenu?.platform
-                ? t('settingsContextMenuHintLinux')
-                : t('settingsContextMenuHintUnsupported')}
-        </p>
-        {contextMenu?.supported && contextMenu?.backendLabel && (
-          <p className="text-[11px] leading-5 text-ink-faint">
-            {t('settingsContextMenuActiveOn').replace('{backend}', contextMenu.backendLabel)}
-          </p>
-        )}
-        {/* 有落点但当前不可写（开发模式）：禁用的开关必须说明原因，不留「点了没反应」。 */}
-        {contextMenu?.supported && contextMenu?.readOnly === true && (
-          <p className="text-[11px] leading-5 text-ink-faint">{t('settingsContextMenuDevMode')}</p>
-        )}
-      </Section>
-      <Section title={t('settingsZoom')}>
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => {
-              const next = Math.max(0.75, Math.min(1.5, Math.round((zoom - 0.1) * 100) / 100));
-              void window.cyberslots.appZoomSet(next).then(() => useChatStore.getState().refreshSettings());
-            }}
-            className="rounded-lg border border-line bg-bg-input px-3 py-1.5 text-ui transition hover:bg-bg-hover"
-          >
-            -
-          </button>
-          <span className="min-w-16 text-center font-mono text-ui tabular-nums">{Math.round(zoom * 100)}%</span>
-          <button
-            onClick={() => {
-              const next = Math.max(0.75, Math.min(1.5, Math.round((zoom + 0.1) * 100) / 100));
-              void window.cyberslots.appZoomSet(next).then(() => useChatStore.getState().refreshSettings());
-            }}
-            className="rounded-lg border border-line bg-bg-input px-3 py-1.5 text-ui transition hover:bg-bg-hover"
-          >
-            +
-          </button>
-          <button
-            onClick={() => {
-              void window.cyberslots.appZoomSet(1).then(() => useChatStore.getState().refreshSettings());
-            }}
-            className="rounded-lg px-2 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-          >
-            {t('settingsZoomReset')}
-          </button>
-        </div>
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('settingsZoomHint', { pct: Math.round(zoom * 100) })}</p>
-      </Section>
-      <Section title={t('settingsPanelWidth')}>
-        <div className="flex items-center gap-2">
-          <input
-            value={panelWDraft}
-            inputMode="numeric"
-            onChange={(e) => setPanelWDraft(e.target.value)}
-            onBlur={savePanelW}
-            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-            className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
+        </SettingRow>
+        <SettingRow label={t('folderPickerMode')} hint={t('folderPickerModeHint')}>
+          <Segmented
+            value={settings.folderPickerMode ?? 'builtin'}
+            options={[
+              { id: 'builtin', label: t('folderPickerBuiltin') },
+              { id: 'native', label: t('folderPickerNative') },
+            ]}
+            onChange={(mode) => commit({ folderPickerMode: mode as AppSettings['folderPickerMode'] })}
           />
-          <button
-            onClick={() => commit({ panelDefaultWidth: 800 })}
-            className="rounded-lg px-2 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-          >
-            {t('settingsWidthReset')}
-          </button>
-        </div>
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('settingsPanelWidthHint')}</p>
-      </Section>
-      <Section title={t('settingsTreeMiniWidth')}>
-        <div className="flex items-center gap-2">
-          <input
-            value={treeWDraft}
-            inputMode="numeric"
-            onChange={(e) => setTreeWDraft(e.target.value)}
-            onBlur={saveTreeW}
-            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-            className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
+        </SettingRow>
+        <SettingRow label={t('folderPickerStart')} hint={t('folderPickerStartHint')}>
+          <Segmented
+            value={settings.folderPickerStart ?? 'home'}
+            options={[
+              { id: 'home', label: t('folderPickerStartHome') },
+              { id: 'roots', label: t('folderPickerStartRoots') },
+            ]}
+            onChange={(start) => commit({ folderPickerStart: start as AppSettings['folderPickerStart'] })}
           />
-          <button
-            onClick={() => commit({ treeMiniWidth: 240 })}
-            className="rounded-lg px-2 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-          >
-            {t('settingsWidthReset')}
-          </button>
-        </div>
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('settingsTreeMiniWidthHint')}</p>
-      </Section>
-      <Section title={t('sendKey')}>
-        <Segmented
-          value={settings.sendKey}
-          options={[
-            { id: 'enter', label: t('sendEnter') },
-            { id: 'ctrl-enter', label: t('sendCtrlEnter') },
-          ]}
-          onChange={(sendKey) => commit({ sendKey: sendKey as AppSettings['sendKey'] })}
-        />
-      </Section>
-      <Section title={t('engineTurnTimeout')}>
-        <div className="flex items-center gap-2">
+        </SettingRow>
+      </SettingGroup>
+
+      <SettingGroup>
+        <SettingRow label={t('engineTurnTimeout')} hint={t('engineTurnTimeoutHint')}>
           <input
             value={timeoutDraft}
             inputMode="numeric"
             onChange={(e) => setTimeoutDraft(e.target.value)}
             onBlur={saveTimeout}
             onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-            className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
+            className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none"
           />
-        </div>
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('engineTurnTimeoutHint')}</p>
-      </Section>
-      <Section title={t('deviceAlertTitle')}>
-        <div className="grid max-w-md grid-cols-2 gap-3">
-          <label className="text-xs text-ink-soft">
-            {t('deviceAlertThreshold')}
-            <div className="relative mt-1 flex items-center">
-              <input
-                value={thresholdDraft}
-                inputMode="numeric"
-                onChange={(e) => setThresholdDraft(e.target.value)}
-                onBlur={saveThreshold}
-                onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-                className="w-full rounded-lg border border-line bg-bg-input px-2.5 py-1.5 pr-8 font-mono text-ui outline-none"
-              />
-              <span className="pointer-events-none absolute right-2.5 text-xs text-ink-faint">%</span>
-            </div>
-          </label>
-          <label className="text-xs text-ink-soft">
-            {t('deviceAlertDuration')}
-            <div className="relative mt-1 flex items-center">
-              <input
-                value={durationDraft}
-                inputMode="numeric"
-                onChange={(e) => setDurationDraft(e.target.value)}
-                onBlur={saveDuration}
-                onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-                className="w-full rounded-lg border border-line bg-bg-input px-2.5 py-1.5 pr-8 font-mono text-ui outline-none"
-              />
-              <span className="pointer-events-none absolute right-2.5 text-xs text-ink-faint">s</span>
-            </div>
-          </label>
-        </div>
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('deviceAlertHint')}</p>
-      </Section>
-      <Section title={t('errorRetry')}>
-        <div className="flex items-center justify-between">
+        </SettingRow>
+        <SettingRow
+          label={t('errorRetry')}
+          hint={t('errorRetryHint')}
+          extra={
+            retry.enabled ? (
+              <div className="grid max-w-md grid-cols-2 gap-3">
+                <label className="text-xs text-ink-soft">
+                  {t('errorRetryAttempts')}
+                  <input
+                    value={retryAttemptsDraft}
+                    inputMode="numeric"
+                    onChange={(e) => setRetryAttemptsDraft(e.target.value)}
+                    onBlur={saveRetryAttempts}
+                    onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+                    className="mt-1 w-full rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none"
+                  />
+                </label>
+                <label className="text-xs text-ink-soft">
+                  {t('errorRetryMaxDelay')}
+                  <input
+                    value={retryMaxDelayDraft}
+                    inputMode="numeric"
+                    onChange={(e) => setRetryMaxDelayDraft(e.target.value)}
+                    onBlur={saveRetryMaxDelay}
+                    onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+                    className="mt-1 w-full rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none"
+                  />
+                </label>
+              </div>
+            ) : undefined
+          }
+        >
           <Toggle checked={retry.enabled} onChange={(enabled) => commit({ errorRetry: { ...retry, enabled } })} />
-        </div>
-        <div className="mt-3 grid max-w-md grid-cols-2 gap-3">
-          <label className="text-xs text-ink-soft">
-            {t('errorRetryAttempts')}
-            <input
-              value={retryAttemptsDraft}
-              inputMode="numeric"
-              onChange={(e) => setRetryAttemptsDraft(e.target.value)}
-              onBlur={saveRetryAttempts}
-              onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-              className="mt-1 w-full rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
-            />
-          </label>
-          <label className="text-xs text-ink-soft">
-            {t('errorRetryMaxDelay')}
-            <input
-              value={retryMaxDelayDraft}
-              inputMode="numeric"
-              onChange={(e) => setRetryMaxDelayDraft(e.target.value)}
-              onBlur={saveRetryMaxDelay}
-              onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-              className="mt-1 w-full rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
-            />
-          </label>
-        </div>
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('errorRetryHint')}</p>
-      </Section>
-      <Section title={t('codeCollapseThreshold')}>
-        <div className="flex items-center gap-2">
+        </SettingRow>
+        <SettingRow
+          label={t('deviceAlertTitle')}
+          hint={t('deviceAlertHint')}
+          extra={
+            <div className="grid max-w-md grid-cols-2 gap-3">
+              <label className="text-xs text-ink-soft">
+                {t('deviceAlertThreshold')}
+                <div className="relative mt-1 flex items-center">
+                  <input
+                    value={thresholdDraft}
+                    inputMode="numeric"
+                    onChange={(e) => setThresholdDraft(e.target.value)}
+                    onBlur={saveThreshold}
+                    onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+                    className="w-full rounded-lg border border-line bg-bg-input px-2.5 py-1 pr-8 font-mono text-ui outline-none"
+                  />
+                  <span className="pointer-events-none absolute right-2.5 text-xs text-ink-faint">%</span>
+                </div>
+              </label>
+              <label className="text-xs text-ink-soft">
+                {t('deviceAlertDuration')}
+                <div className="relative mt-1 flex items-center">
+                  <input
+                    value={durationDraft}
+                    inputMode="numeric"
+                    onChange={(e) => setDurationDraft(e.target.value)}
+                    onBlur={saveDuration}
+                    onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+                    className="w-full rounded-lg border border-line bg-bg-input px-2.5 py-1 pr-8 font-mono text-ui outline-none"
+                  />
+                  <span className="pointer-events-none absolute right-2.5 text-xs text-ink-faint">s</span>
+                </div>
+              </label>
+            </div>
+          }
+        />
+      </SettingGroup>
+
+      <SettingGroup>
+        <SettingRow label={t('codeCollapseThreshold')} hint={t('codeCollapseThresholdHint')}>
           <input
             value={collapseDraft}
             inputMode="numeric"
             onChange={(e) => setCollapseDraft(e.target.value)}
             onBlur={saveCollapse}
             onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-            className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
+            className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none"
           />
-        </div>
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('codeCollapseThresholdHint')}</p>
-      </Section>
-      <Section title={t('htmlPreviewEnabled')}>
-        <div className="flex items-center justify-between">
+        </SettingRow>
+        <SettingRow label={t('htmlPreviewEnabled')} hint={t('htmlPreviewEnabledHint')}>
           <Toggle
             checked={settings.htmlPreviewEnabled !== false}
             onChange={(htmlPreviewEnabled) => commit({ htmlPreviewEnabled })}
           />
-        </div>
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('htmlPreviewEnabledHint')}</p>
-      </Section>
-      <Section title={t('htmlPreviewExternalResources')}>
-        <div className="flex items-center justify-between">
+        </SettingRow>
+        <SettingRow label={t('htmlPreviewExternalResources')} hint={t('htmlPreviewExternalResourcesHint')}>
           <Toggle
             checked={settings.htmlPreviewExternalResources === true}
             onChange={(htmlPreviewExternalResources) => commit({ htmlPreviewExternalResources })}
           />
-        </div>
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('htmlPreviewExternalResourcesHint')}</p>
-      </Section>
+        </SettingRow>
+        <SettingRow label={t('settingsPanelWidth')} hint={t('settingsPanelWidthHint')}>
+          <input
+            value={panelWDraft}
+            inputMode="numeric"
+            onChange={(e) => setPanelWDraft(e.target.value)}
+            onBlur={savePanelW}
+            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+            className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none"
+          />
+          <button
+            onClick={() => commit({ panelDefaultWidth: 800 })}
+            className="rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          >
+            {t('settingsWidthReset')}
+          </button>
+        </SettingRow>
+        <SettingRow label={t('settingsTreeMiniWidth')} hint={t('settingsTreeMiniWidthHint')}>
+          <input
+            value={treeWDraft}
+            inputMode="numeric"
+            onChange={(e) => setTreeWDraft(e.target.value)}
+            onBlur={saveTreeW}
+            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+            className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none"
+          />
+          <button
+            onClick={() => commit({ treeMiniWidth: 240 })}
+            className="rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+          >
+            {t('settingsWidthReset')}
+          </button>
+        </SettingRow>
+      </SettingGroup>
     </div>
   );
 }
 
-/** 存储 — 数据目录（userData 落盘位置）+ 程序日志（logs 落盘位置与入口）。
- *  日志本就在数据目录的 logs 子目录下，改数据目录日志随之迁移，成对收纳。 */
+/** 存储 — 数据目录（userData 落盘位置）+ 程序日志（logs 落盘位置与入口）。 */
 function StoragePane({ settings, commit }: PaneProps): JSX.Element {
-  const t = useT();
   return (
-    <div className="space-y-7">
+    <div className="space-y-4">
       <StorageUsageCard />
       <DataDirCard />
       <LogsCard settings={settings} commit={commit} />
-      <p className="text-[11px] leading-5 text-ink-faint">{t('storageHint')}</p>
     </div>
   );
 }
@@ -1125,40 +1113,33 @@ function StoragePane({ settings, commit }: PaneProps): JSX.Element {
 function PermissionsPane({ settings, commit }: PaneProps): JSX.Element {
   const t = useT();
   return (
-    <div className="space-y-7">
-      <Section title={t('defaultPlanMode')}>
-        <Segmented
-          value={settings.defaultPlanMode ? 'plan' : 'agent'}
-          options={[
-            { id: 'agent', label: t('modeAgent') },
-            { id: 'plan', label: t('modePlan') },
-          ]}
-          onChange={(v) => commit({ defaultPlanMode: v === 'plan' })}
-        />
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('defaultPlanModeHint')}</p>
-      </Section>
-      <Section title={t('defaultPermMode')}>
-        {/* 档位与 Composer 权限选择器一致（plan 由 Agent/Plan 开关承载，不在此列）。 */}
-        <Segmented
-          value={settings.defaultPermissionMode}
-          options={[
-            { id: 'default', label: t('permManual') },
-            { id: 'auto', label: t('permAuto') },
-            { id: 'yolo', label: t('permYolo') },
-          ]}
-          onChange={(defaultPermissionMode) => commit({ defaultPermissionMode: defaultPermissionMode as AppSettings['defaultPermissionMode'] })}
-        />
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('defaultPermModeHint')}</p>
-      </Section>
-      <Section title={t('workspaceTrustSection')}>
-        <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
-          <div className="min-w-0 flex-1">
-            <div className="text-ui font-medium">{t('workspaceAutoTrustLabel')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('workspaceAutoTrustHint')}</div>
-          </div>
+    <div className="space-y-6">
+      <SettingGroup>
+        <SettingRow label={t('defaultPlanMode')} hint={t('defaultPlanModeHint')}>
+          <Segmented
+            value={settings.defaultPlanMode ? 'plan' : 'agent'}
+            options={[
+              { id: 'agent', label: t('modeAgent') },
+              { id: 'plan', label: t('modePlan') },
+            ]}
+            onChange={(v) => commit({ defaultPlanMode: v === 'plan' })}
+          />
+        </SettingRow>
+        <SettingRow label={t('defaultPermMode')} hint={t('defaultPermModeHint')}>
+          <Segmented
+            value={settings.defaultPermissionMode}
+            options={[
+              { id: 'default', label: t('permManual') },
+              { id: 'auto', label: t('permAuto') },
+              { id: 'yolo', label: t('permYolo') },
+            ]}
+            onChange={(defaultPermissionMode) => commit({ defaultPermissionMode: defaultPermissionMode as AppSettings['defaultPermissionMode'] })}
+          />
+        </SettingRow>
+        <SettingRow label={t('workspaceAutoTrustLabel')} hint={t('workspaceAutoTrustHint')}>
           <Toggle checked={settings.workspaceAutoTrust} onChange={(v) => commit({ workspaceAutoTrust: v })} />
-        </div>
-      </Section>
+        </SettingRow>
+      </SettingGroup>
       <FsGuardSection settings={settings} commit={commit} />
     </div>
   );
@@ -1186,7 +1167,6 @@ function ToolsOverviewPane({ onOpenTool }: { onOpenTool: (id: ToolId) => void })
             </button>
           ))}
         </div>
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('toolOverviewHint')}</p>
       </Section>
     </div>
   );
@@ -1252,113 +1232,94 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
   };
     const bu = settings.browserUse;
   return (
-    <div className="space-y-7">
+    <div className="space-y-6">
       <Section title={t('browserUseSection')}>
-        <div className="space-y-3">
-          <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
-            <div className="min-w-0 flex-1">
-              <div className="text-ui font-medium">{t('browserUseLabel')}</div>
-              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseHint')}</div>
-            </div>
+        <SettingGroup>
+          <SettingRow label={t('browserUseLabel')} hint={t('browserUseHint')}>
             <Toggle checked={settings.browserUse.enabled} onChange={(v) => commit({ browserUse: { ...settings.browserUse, enabled: v } })} />
-          </div>
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('browserUseModeLabel')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseModeHint')}</div>
+          </SettingRow>
+          <SettingRow
+            label={t('browserUseModeLabel')}
+            hint={bu.mode === 'builtin' ? `${t('browserUseModeHint')} · ${t('browserUseModeBuiltinHint')}` : t('browserUseModeHint')}
+            extra={
+              bu.mode === 'everyday' ? (
+                <p className="text-[11px] leading-5 text-ink-faint">{t('browserUseModeEverydaySteps')}</p>
+              ) : undefined
+            }
+          >
             <Select
-                value={settings.browserUse.mode === 'everyday' ? 'everyday' : settings.browserUse.mode === 'builtin' ? 'builtin' : 'managed'}
-                onChange={(v) => commit({ browserUse: { ...settings.browserUse, mode: v === 'everyday' ? 'everyday' : v === 'builtin' ? 'builtin' : 'managed' } })}
-              className="mt-2 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
+              value={bu.mode === 'everyday' ? 'everyday' : bu.mode === 'builtin' ? 'builtin' : 'managed'}
+              onChange={(v) => commit({ browserUse: { ...bu, mode: v === 'everyday' ? 'everyday' : v === 'builtin' ? 'builtin' : 'managed' } })}
+              className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
             >
               <option value="managed">{t('browserUseModeManaged')}</option>
               <option value="everyday">{t('browserUseModeEveryday')}</option>
               <option value="builtin">{t('browserUseModeBuiltin')}</option>
             </Select>
-              {settings.browserUse.mode === 'builtin' && (
-              <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('browserUseModeBuiltinHint')}</p>
-            )}
-              {settings.browserUse.mode === 'everyday' && (
-              <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('browserUseModeEverydaySteps')}</p>
-            )}
-          </div>
-            {bu.mode === 'builtin' && (
-              <>
-                <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="text-ui font-medium">{t('browserUseAgentTabsLabel')}</div>
-                    <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseAgentTabsHint')}</div>
-                  </div>
-                  <Toggle checked={bu.agentTabs} onChange={(v) => commit({ browserUse: { ...bu, agentTabs: v } })} />
-                </div>
-                <div className="rounded-xl border border-line px-4 py-3">
-                  <div className="text-ui font-medium">{t('browserUseDevtoolsReadPolicyLabel')}</div>
-                  <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseDevtoolsReadPolicyHint')}</div>
-                  <Select
-                    value={bu.devtoolsReadPolicy}
-                    onChange={(v) => commit({ browserUse: { ...bu, devtoolsReadPolicy: v === 'session' ? 'session' : v === 'off' ? 'off' : 'ask' } })}
-                    className="mt-2 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
-                  >
-                    <option value="ask">{t('browserUseDevtoolsReadAsk')}</option>
-                    <option value="session">{t('browserUseDevtoolsReadSession')}</option>
-                    <option value="off">{t('browserUseDevtoolsReadOff')}</option>
-                  </Select>
-                </div>
-              </>
-            )}
-          <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
-            <div className="min-w-0 flex-1">
-              <div className="text-ui font-medium">{t('browserUseWarmStartLabel')}</div>
-              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseWarmStartHint')}</div>
-            </div>
-            <Toggle checked={settings.browserUse.warmStart} onChange={(v) => commit({ browserUse: { ...settings.browserUse, warmStart: v } })} />
-          </div>
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('browserNavWhitelist')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserNavWhitelistHint')}</div>
+          </SettingRow>
+          {bu.mode === 'builtin' && (
+            <>
+              <SettingRow label={t('browserUseAgentTabsLabel')} hint={t('browserUseAgentTabsHint')}>
+                <Toggle checked={bu.agentTabs} onChange={(v) => commit({ browserUse: { ...bu, agentTabs: v } })} />
+              </SettingRow>
+              <SettingRow label={t('browserUseDevtoolsReadPolicyLabel')} hint={t('browserUseDevtoolsReadPolicyHint')}>
+                <Select
+                  value={bu.devtoolsReadPolicy}
+                  onChange={(v) => commit({ browserUse: { ...bu, devtoolsReadPolicy: v === 'session' ? 'session' : v === 'off' ? 'off' : 'ask' } })}
+                  className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
+                >
+                  <option value="ask">{t('browserUseDevtoolsReadAsk')}</option>
+                  <option value="session">{t('browserUseDevtoolsReadSession')}</option>
+                  <option value="off">{t('browserUseDevtoolsReadOff')}</option>
+                </Select>
+              </SettingRow>
+            </>
+          )}
+          <SettingRow label={t('browserUseWarmStartLabel')} hint={t('browserUseWarmStartHint')}>
+            <Toggle checked={bu.warmStart} onChange={(v) => commit({ browserUse: { ...bu, warmStart: v } })} />
+          </SettingRow>
+          <SettingRow label={t('browserNavWhitelist')} hint={t('browserNavWhitelistHint')}>
             <input
               value={navDraft}
               onChange={(e) => setNavDraft(e.target.value)}
               onBlur={commitNavWhitelist}
               onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
+              placeholder="*.example.com"
+              className="w-64 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none placeholder:text-ink-faint"
             />
-          </div>
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('browserDevtoolsWhitelist')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserDevtoolsWhitelistHint')}</div>
+          </SettingRow>
+          <SettingRow label={t('browserDevtoolsWhitelist')} hint={t('browserDevtoolsWhitelistHint')}>
             <input
               value={devtoolsDraft}
               onChange={(e) => setDevtoolsDraft(e.target.value)}
               onBlur={commitDevtoolsWhitelist}
               onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-              className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
+              placeholder="*.example.com"
+              className="w-64 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none placeholder:text-ink-faint"
             />
-          </div>
-          <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
-            <div className="min-w-0 flex-1">
-              <div className="text-ui font-medium">{t('computerUseLabel')}</div>
-              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('computerUseHint')}</div>
-            </div>
+          </SettingRow>
+          <SettingRow label={t('computerUseLabel')} hint={t('computerUseHint')}>
             <Toggle checked={settings.computerUse} onChange={(v) => commit({ computerUse: v })} />
-          </div>
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('computerUseModeLabel')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('computerUseModeHint')}</div>
+          </SettingRow>
+          <SettingRow
+            label={t('computerUseModeLabel')}
+            hint={t('computerUseModeHint')}
+            extra={
+              settings.computerUseMode === 'background' ? (
+                <p className="text-[11px] leading-5 text-ink-faint">{t('computerUseModeBgHint')}</p>
+              ) : undefined
+            }
+          >
             <Select
               value={settings.computerUseMode === 'background' ? 'background' : 'foreground'}
               onChange={(v) => commit({ computerUseMode: v === 'background' ? 'background' : 'foreground' })}
-              className="mt-2 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
+              className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
             >
               <option value="foreground">{t('computerUseModeForeground')}</option>
               <option value="background">{t('computerUseModeBackground')}</option>
             </Select>
-            {settings.computerUseMode === 'background' && (
-              <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('computerUseModeBgHint')}</p>
-            )}
-          </div>
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('controlGlowLabel')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('controlGlowHint')}</div>
+          </SettingRow>
+          <SettingRow label={t('controlGlowLabel')} hint={t('controlGlowHint')}>
             <Select
               value={settings.controlGlow === 'both' || settings.controlGlow === 'browser' || settings.controlGlow === 'off' ? settings.controlGlow : 'computer'}
               onChange={(v) =>
@@ -1373,17 +1334,25 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
                           : 'both',
                 })
               }
-              className="mt-2 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
+              className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
             >
               <option value="both">{t('controlGlowBoth')}</option>
               <option value="browser">{t('controlGlowBrowser')}</option>
               <option value="computer">{t('controlGlowComputer')}</option>
               <option value="off">{t('controlGlowOff')}</option>
             </Select>
-          </div>
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('mcpEnginesLabel')}</div>
-            <div className="mt-2 flex flex-wrap gap-1.5">
+          </SettingRow>
+          <SettingRow
+            label={t('mcpEnginesLabel')}
+            extra={
+              explain ? (
+                <div className="rounded-md bg-warn/10 px-2.5 py-1 text-[11px] text-warn">
+                  {ENGINE_LABELS[explain]}：{t('mcpToolUnsupported')}
+                </div>
+              ) : undefined
+            }
+          >
+            <div className="flex flex-wrap gap-1.5">
               {engineOrder.map((id) => {
                 const support = MCP_TOOL_SUPPORT[id];
                 const blocked = support !== 'supported';
@@ -1402,13 +1371,8 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
                 );
               })}
             </div>
-            {explain && (
-              <div className="mt-2 rounded-md bg-warn/10 px-2.5 py-1 text-[11px] text-warn">
-                {ENGINE_LABELS[explain]}：{t('mcpToolUnsupported')}
-              </div>
-            )}
-          </div>
-        </div>
+          </SettingRow>
+        </SettingGroup>
       </Section>
     </div>
   );
@@ -1418,10 +1382,9 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
 function PetSection({ settings, commit }: PaneProps): JSX.Element {
   const t = useT();
   return (
-    <div className="space-y-7">
-      <Section title={t('petSection')}>
-        <div className="rounded-xl border border-line px-4 py-3">
-          <div className="text-ui font-medium">{t('petModeHint')}</div>
+    <Section title={t('petSection')}>
+      <SettingGroup>
+        <SettingRow label={t('petSection')}>
           <Segmented
             value={settings.pet}
             options={[
@@ -1431,9 +1394,9 @@ function PetSection({ settings, commit }: PaneProps): JSX.Element {
             ]}
             onChange={(v) => commit({ pet: v as AppSettings['pet'] })}
           />
-        </div>
-      </Section>
-    </div>
+        </SettingRow>
+      </SettingGroup>
+    </Section>
   );
 }
 
@@ -1443,48 +1406,52 @@ function TitleGenSection({ settings, commit }: PaneProps): JSX.Element {
   const titleGen = settings.titleGen ?? { mode: 'program', baseUrl: '', apiKey: '', model: '' };
   const patchTitleGen = (p: Partial<TitleGenSettings>): void => commit({ titleGen: { ...titleGen, ...p } });
   return (
-    <div className="space-y-7">
-      <Section title={t('titleGen')}>
-        <Segmented
-          value={titleGen.mode}
-          options={[
-            { id: 'program', label: t('titleGenProgram') },
-            { id: 'ai', label: t('titleGenAi') },
-          ]}
-          onChange={(mode) => patchTitleGen({ mode: mode as TitleGenSettings['mode'] })}
-        />
-        {titleGen.mode === 'ai' && (
-          <div className="mt-3 space-y-2">
-            <input
-              value={titleGen.baseUrl}
-              placeholder={t('titleGenBaseUrl')}
-              onChange={(e) => patchTitleGen({ baseUrl: e.target.value })}
-              className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
-            />
-            <input
-              type="password"
-              value={titleGen.apiKey}
-              placeholder={t('titleGenApiKey')}
-              onChange={(e) => patchTitleGen({ apiKey: e.target.value })}
-              className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
-            />
-            <input
-              value={titleGen.model}
-              placeholder={t('titleGenModel')}
-              onChange={(e) => patchTitleGen({ model: e.target.value })}
-              className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
-            />
-          </div>
-        )}
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('titleGenHint')}</p>
-      </Section>
-    </div>
+    <Section title={t('titleGen')}>
+      <SettingGroup>
+        <SettingRow
+          label={t('titleGen')}
+          hint={t('titleGenHint')}
+          extra={
+            titleGen.mode === 'ai' ? (
+              <div className="space-y-2">
+                <input
+                  value={titleGen.baseUrl}
+                  placeholder={t('titleGenBaseUrl')}
+                  onChange={(e) => patchTitleGen({ baseUrl: e.target.value })}
+                  className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
+                />
+                <input
+                  type="password"
+                  value={titleGen.apiKey}
+                  placeholder={t('titleGenApiKey')}
+                  onChange={(e) => patchTitleGen({ apiKey: e.target.value })}
+                  className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
+                />
+                <input
+                  value={titleGen.model}
+                  placeholder={t('titleGenModel')}
+                  onChange={(e) => patchTitleGen({ model: e.target.value })}
+                  className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
+                />
+              </div>
+            ) : undefined
+          }
+        >
+          <Segmented
+            value={titleGen.mode}
+            options={[
+              { id: 'program', label: t('titleGenProgram') },
+              { id: 'ai', label: t('titleGenAi') },
+            ]}
+            onChange={(mode) => patchTitleGen({ mode: mode as TitleGenSettings['mode'] })}
+          />
+        </SettingRow>
+      </SettingGroup>
+    </Section>
   );
 }
 
-/** Worktree 隔离 — 合流面板「让 AI 提交 / 让 AI 解决冲突」的指令模板覆盖
- *  （settings.worktreePrompts；占位符见各行小字，留空回落内置默认）。
- *  实时保存：同 TitleGenSection，每次改动直接 commit 写回。 */
+/** Worktree 隔离 — 合流面板「让 AI 提交 / 让 AI 解决冲突」的指令模板覆盖。 */
 function WorktreePromptsSection({ settings, commit }: PaneProps): JSX.Element {
   const t = useT();
   const prompts = settings.worktreePrompts ?? {};
@@ -1493,30 +1460,26 @@ function WorktreePromptsSection({ settings, commit }: PaneProps): JSX.Element {
   const textareaCls =
     'mt-1.5 w-full resize-y rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-[12px] leading-5 text-ink-soft outline-none transition focus:border-accent placeholder:text-ink-faint';
   return (
-    <div className="space-y-7">
-      <Section title={t('settingsToolWorktree')}>
-        <div className="space-y-4">
-          <div>
-            <div className="text-ui font-medium">{t('worktreePromptCommitLabel')}</div>
-            <textarea
-              value={prompts.commit ?? ''}
-              onChange={(e) => patchPrompts({ commit: e.target.value || undefined })}
-              rows={3}
-              className={textareaCls}
-            />
-            <span className="mt-1 block text-[11px] leading-5 text-ink-faint">{t('worktreePromptCommitHint')}</span>
+    <Section title={t('settingsToolWorktree')}>
+      <SettingGroup>
+        <div data-settings-row data-settings-hint={t('worktreePromptCommitHint')} className="group/row px-4 py-3">
+          <div className="flex items-center gap-1 text-ui font-medium">
+            <span>{t('worktreePromptCommitLabel')}</span>
+            <SettingInfoTip content={t('worktreePromptCommitHint')} />
           </div>
-          <div>
-            <div className="text-ui font-medium">{t('worktreePromptConflictLabel')}</div>
-            <textarea
-              value={prompts.conflictResolve ?? ''}
-              onChange={(e) => patchPrompts({ conflictResolve: e.target.value || undefined })}
-              rows={3}
-              className={textareaCls}
-            />
-            <span className="mt-1 block text-[11px] leading-5 text-ink-faint">{t('worktreePromptConflictHint')}</span>
-          </div>
-          <div className="flex justify-end">
+          <textarea
+            value={prompts.commit ?? ''}
+            onChange={(e) => patchPrompts({ commit: e.target.value || undefined })}
+            rows={3}
+            className={textareaCls}
+          />
+        </div>
+        <div data-settings-row data-settings-hint={t('worktreePromptConflictHint')} className="group/row px-4 py-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1 text-ui font-medium">
+              <span>{t('worktreePromptConflictLabel')}</span>
+              <SettingInfoTip content={t('worktreePromptConflictHint')} />
+            </div>
             <button
               onClick={() => commit({ worktreePrompts: {} })}
               className="text-[11px] text-ink-soft transition hover:text-ink"
@@ -1524,9 +1487,15 @@ function WorktreePromptsSection({ settings, commit }: PaneProps): JSX.Element {
               {t('worktreePromptReset')}
             </button>
           </div>
+          <textarea
+            value={prompts.conflictResolve ?? ''}
+            onChange={(e) => patchPrompts({ conflictResolve: e.target.value || undefined })}
+            rows={3}
+            className={textareaCls}
+          />
         </div>
-      </Section>
-    </div>
+      </SettingGroup>
+    </Section>
   );
 }
 
@@ -2578,7 +2547,7 @@ function FsGuardSection({ settings, commit }: PaneProps): JSX.Element {
     persist(row.pattern.trim() ? draft : draft.filter((r) => r.id !== row.id));
   };
   return (
-    <Section title={t('fsGuardSection')}>
+    <Section title={t('fsGuardSection')} hint={t('fsGuardHint')}>
       <div className="space-y-2">
         {draft.map((r) => (
           <div key={r.id} className="flex flex-wrap items-center gap-2">
@@ -2623,7 +2592,6 @@ function FsGuardSection({ settings, commit }: PaneProps): JSX.Element {
           <Plus size={13} /> {t('fsGuardAddRule')}
         </button>
       </div>
-      <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('fsGuardHint')}</p>
     </Section>
   );
 }
@@ -2791,11 +2759,11 @@ function DataDirCard(): JSX.Element {
   };
   const changed = !!pending && pending !== current;
   return (
-    <div className="rounded-xl border border-line bg-bg-panel/50 px-4 py-3.5">
-      <div className="mb-1 flex items-center gap-3">
+    <div data-settings-row data-settings-hint={t('dataDirHint')} className="group/row rounded-xl border border-line bg-bg-panel/50 px-4 py-3.5">
+      <div className="mb-2 flex items-center gap-1">
         <span className="text-[13px] font-semibold">{t('dataDir')}</span>
+        <SettingInfoTip content={t('dataDirHint')} />
       </div>
-      <div className="mb-2 text-[11px] leading-5 text-ink-faint">{t('dataDirHint')}</div>
       <div className="flex flex-wrap items-center gap-2">
         <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-faint" title={pending || current || ''}>
           {pending || current || t('dataDirCurrent')}
@@ -3068,9 +3036,10 @@ function StorageUsageCard(): JSX.Element {
   // 文本行 leading 跟随 26、items-baseline 锚定；按钮/色点/spinner 一律 self-center。
   const actionBtn = 'inline-flex shrink-0 items-center justify-center self-center rounded-lg border border-line px-2.5 text-[11px] leading-[24px] text-ink-soft transition hover:bg-bg-hover disabled:opacity-50';
   return (
-    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
-      <div className="mb-1 flex items-baseline gap-3">
+    <div data-settings-row data-settings-hint={t('storageUsageHint')} className="group/row rounded-xl border border-line bg-bg-panel px-4 py-3.5">
+      <div className="mb-1 flex items-baseline gap-1.5">
         <span className="text-[13px] font-semibold leading-[26px]">{t('storageUsage')}</span>
+        <SettingInfoTip content={t('storageUsageHint')} />
         <span className="flex-1" />
         {scanning && (
           <span className="self-center">
@@ -3081,7 +3050,6 @@ function StorageUsageCard(): JSX.Element {
           {t('storageRescan')}
         </button>
       </div>
-      <div className="mb-2 text-[11px] leading-5 text-ink-faint">{t('storageUsageHint')}</div>
       {!usage && scanning && (
         <div className="flex items-center gap-2 py-1.5 text-[11px] text-ink-faint">
           <BrandSpinner size={12} color="var(--accent)" /> {t('storageScanning')}
@@ -3267,12 +3235,11 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
             );
           })}
         </div>
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('enginesOverviewHint')}</p>
       </Section>
       {/* 引擎 CLI 版本与升级 — 紧接「支持的引擎」（同为「我有哪些引擎、什么状态」的语义），
           排在拖拽排序之前：版本落后是比排序更该先被看见的事。 */}
       <EngineCliVersionSection />
-      <Section title={t('engineOrder')}>
+      <Section title={t('engineOrder')} hint={t('engineOrderHint')}>
         <div className="w-full max-w-md space-y-1" onDragOver={(e) => e.preventDefault()}>
           {order.map((id, i) => {
             const dragging = dragId === id;
@@ -3313,7 +3280,6 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
             );
           })}
         </div>
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('engineOrderHint')}</p>
       </Section>
       {/* 跨引擎视角的兼容性诊断总卡（各引擎子页内另有单引擎过滤视图） */}
       <CompatAuditCard />
@@ -3471,12 +3437,12 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
   // `sysPromptHintKey`（导出以便单测钉住，见同目录的 .engineCopy 用例）。
   const sysPromptHint = t(sysPromptHintKey(engine));
   return (
-    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3">
-      <div className="mb-1 flex items-center gap-2">
+    <div data-settings-row data-settings-hint={t('engineDefaultHint')} className="group/row rounded-xl border border-line bg-bg-panel px-4 py-3">
+      <div className="mb-2.5 flex items-center gap-1.5">
         <Settings2 size={14} className="shrink-0 text-ink-faint" />
         <span className="text-[13px] font-semibold">{t('engineDefaultTitle')}</span>
+        <SettingInfoTip content={t('engineDefaultHint')} />
       </div>
-      <p className="mb-3 text-[11px] leading-5 text-ink-faint">{t('engineDefaultHint')}</p>
       <div className="space-y-2.5">
         <label className="flex items-center gap-2">
           <span className="w-24 shrink-0 text-[12px] text-ink-soft">{t('model')}</span>
@@ -3537,9 +3503,12 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
         {engine === 'dsh' && dshCatalog?.error && (
           <p className="pl-26 text-[11px] leading-4 text-warn">{t('dshUnavailable', { reason: dshCatalog.error })}</p>
         )}
-        <label className="flex items-start gap-2">
-          <span className="w-24 shrink-0 pt-2 text-[12px] text-ink-soft">{t('engineSystemPrompt')}</span>
-          <div className="min-w-0 flex-1 space-y-1.5">
+        <label className="group/row flex items-start gap-2">
+          <span className="flex w-24 shrink-0 items-center gap-1 pt-2 text-[12px] text-ink-soft">
+            <span>{t('engineSystemPrompt')}</span>
+            <SettingInfoTip content={sysPromptHint} />
+          </span>
+          <div className="min-w-0 flex-1">
             <textarea
               value={sysPromptDraft}
               onChange={(e) => setSysPromptDraft(e.target.value)}
@@ -3548,7 +3517,6 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
               rows={3}
               className="w-full resize-y rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-[12px] leading-5 text-ink-soft outline-none transition focus:border-accent placeholder:text-ink-faint"
             />
-            <p className="text-[11px] leading-5 text-ink-faint">{sysPromptHint}</p>
           </div>
         </label>
       </div>
@@ -4589,16 +4557,14 @@ function CompatAuditCard({ engine }: { engine?: EngineId }): JSX.Element {
   );
   const hasIssues = engines.some(([, list]) => (list?.length ?? 0) > 0);
   return (
-    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
-      <div className="mb-1 flex items-center gap-3">
+    <div data-settings-row data-settings-hint={t('auditHint')} className="group/row rounded-xl border border-line bg-bg-panel px-4 py-3.5">
+      <div className="mb-1 flex items-center gap-1.5">
         <span className="text-[13px] font-semibold">{t('auditTitle')}</span>
+        <SettingInfoTip content={t('auditHint')} />
         <span className="min-w-0 flex-1" />
         <span className={`rounded-md px-1.5 text-[10px] ${hasIssues ? 'bg-warn/10 text-warn' : 'bg-ok/10 text-ok'}`}>
           {hasIssues ? t('auditHasIssues') : t('auditNoIssues')}
         </span>
-      </div>
-      <div className="mb-2 text-[11px] leading-5 text-ink-faint">
-        {t('auditHint')}
       </div>
       {hasIssues && (
         <div className="mb-2 space-y-2">
@@ -4658,13 +4624,16 @@ function LogsCard({ settings, commit }: PaneProps): JSX.Element {
     if (next !== retention) commit({ logRetentionDays: next });
   };
   return (
-    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
-      <div className="mb-1 flex items-center gap-3">
+    <div data-settings-row data-settings-hint={`${t('logsHint')} ${t('logRetentionHint')}`} className="group/row rounded-xl border border-line bg-bg-panel px-4 py-3.5">
+      <div className="mb-2.5 flex items-center gap-1.5">
         <span className="text-[13px] font-semibold">{t('logsTitle')}</span>
+        <SettingInfoTip content={t('logsHint')} />
       </div>
-      <div className="mb-2 text-[11px] leading-5 text-ink-faint">{t('logsHint')}</div>
       <div className="mb-3 flex items-center gap-2">
-        <span className="shrink-0 text-[11px] text-ink-soft">{t('logRetentionDays')}</span>
+        <span className="flex shrink-0 items-center gap-1 text-[12px] text-ink-soft">
+          <span>{t('logRetentionDays')}</span>
+          <SettingInfoTip content={t('logRetentionHint')} />
+        </span>
         <input
           value={retentionDraft}
           inputMode="numeric"
@@ -4675,7 +4644,6 @@ function LogsCard({ settings, commit }: PaneProps): JSX.Element {
         />
         <span className="text-[11px] text-ink-faint">{t('logRetentionUnit')}</span>
       </div>
-      <p className="mb-3 text-[11px] leading-5 text-ink-faint">{t('logRetentionHint')}</p>
       <div className="flex items-center gap-2">
         <button
           onClick={() => void window.cyberslots.logsOpenDir()}
@@ -4922,24 +4890,20 @@ function NotificationsPane({ settings, commit }: PaneProps): JSX.Element {
     commit({ notifications: { ...settings.notifications, ...p } });
   };
 
-  const rows: Array<{ key: keyof NotificationSettings; label: MsgKey; hint: MsgKey }> = [
-    { key: 'taskComplete', label: 'notifyTaskComplete', hint: 'notifyTaskCompleteHint' },
-    { key: 'question', label: 'notifyQuestion', hint: 'notifyQuestionHint' },
-    { key: 'error', label: 'notifyError', hint: 'notifyErrorHint' },
+  const rows: Array<{ key: keyof NotificationSettings; label: MsgKey }> = [
+    { key: 'taskComplete', label: 'notifyTaskComplete' },
+    { key: 'question', label: 'notifyQuestion' },
+    { key: 'error', label: 'notifyError' },
   ];
 
   return (
-    <div className="space-y-3">
+    <SettingGroup>
       {rows.map((r) => (
-        <div key={r.key} className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
-          <div className="min-w-0 flex-1">
-            <div className="text-ui font-medium">{t(r.label)}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t(r.hint)}</div>
-          </div>
+        <SettingRow key={r.key} label={t(r.label)}>
           <Toggle checked={settings.notifications[r.key]} onChange={(v) => patch({ [r.key]: v })} />
-        </div>
+        </SettingRow>
       ))}
-    </div>
+    </SettingGroup>
   );
 }
 
@@ -5059,84 +5023,21 @@ function ShortcutsPane(): JSX.Element {
 }
 
 // -------------------------------------------------------------- primitives
-// ---------------------------------------------------------- settings search
-
-/** 设置行候选评分：搜索命中文本后向上找最有「配置行」语义的祖先。
- *  标题元素最高优；圆角描边卡片/分段控件其次；越细碎的元素得分越低，
- *  避免只高亮某个单选按钮而不是整条配置。 */
-function settingsRowScore(el: HTMLElement): number {
-  if (el.hasAttribute('data-settings-section-title')) return 8;
-  if (el.hasAttribute('data-settings-section')) return 1;
-  const cls = typeof el.className === 'string' ? el.className.split(/\s+/) : [];
-  const hasAll = (...tokens: string[]): boolean => tokens.every((tok) => cls.includes(tok));
-  if (hasAll('rounded-xl', 'border-line')) return 6;
-  if (hasAll('rounded-lg', 'border-line')) return 5;
-  if (el.tagName === 'LABEL') return 4;
-  if (hasAll('flex', 'items-center', 'justify-between')) return 4;
-  if (cls.includes('rounded-lg')) return 2;
-  if (cls.includes('mb-2.5') || cls.includes('mb-1.5')) return 1;
-  return 0;
-}
-
-function settingsHitForText(start: HTMLElement, pane: HTMLElement): HTMLElement | null {
-  let cur: HTMLElement | null = start;
-  let best: HTMLElement | null = null;
-  let bestScore = 0;
-  while (cur && cur !== pane) {
-    if (cur instanceof HTMLElement) {
-      const score = settingsRowScore(cur);
-      if (score > bestScore) {
-        best = cur;
-        bestScore = score;
-      }
-      if (cur.hasAttribute('data-settings-section')) break;
-    }
-    cur = cur.parentElement;
-  }
-  return best;
-}
-
-function collectSettingsSearchHits(pane: HTMLElement, rawQuery: string): HTMLElement[] {
-  const q = rawQuery.trim().toLocaleLowerCase();
-  if (!q) return [];
-  const walker = document.createTreeWalker(pane, NodeFilter.SHOW_TEXT);
-  const hits: HTMLElement[] = [];
-  const seen = new Set<HTMLElement>();
-  let node: Node | null = walker.nextNode();
-  while (node) {
-    const value = node.nodeValue;
-    const parent = node.parentElement;
-    if (value && parent instanceof HTMLElement && value.toLocaleLowerCase().includes(q)) {
-      const hit = settingsHitForText(parent, pane);
-      if (hit && !seen.has(hit)) {
-        seen.add(hit);
-        hits.push(hit);
-      }
-    }
-    node = walker.nextNode();
-  }
-  return hits;
-}
-
-function clearSettingsSearchHighlights(pane: HTMLElement): void {
-  pane.querySelectorAll<HTMLElement>('.settings-search-hit, .search-flash').forEach((el) => {
-    el.classList.remove('settings-search-hit');
-    el.classList.remove('search-flash');
-  });
-}
-
-function applySettingsSearchHighlights(pane: HTMLElement, rawQuery: string): HTMLElement[] {
-  const hits = collectSettingsSearchHits(pane, rawQuery);
-  hits.forEach((hit) => hit.classList.add('settings-search-hit'));
-  return hits;
-}
-
-
-
-export function Section({ title, children }: { title: string; children: React.ReactNode }): JSX.Element {
+export function Section({
+  title,
+  hint,
+  children,
+}: {
+  title: string;
+  hint?: React.ReactNode;
+  children: React.ReactNode;
+}): JSX.Element {
   return (
-    <section data-settings-section>
-      <div data-settings-section-title className="mb-2 text-[12px] font-semibold text-ink-soft">{title}</div>
+    <section data-settings-section className="group/section">
+      <div data-settings-section-title className="mb-2 flex items-center gap-1 text-[12px] font-semibold text-ink-soft">
+        <span>{title}</span>
+        {hint != null && <SettingInfoTip content={hint} />}
+      </div>
       {children}
     </section>
   );
@@ -5191,15 +5092,4 @@ export function Segmented({
   );
 }
 
-export function Toggle({ checked, onChange, disabled, ariaLabel }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean; ariaLabel?: string }): JSX.Element {
-  return (
-    <button
-      disabled={disabled}
-      aria-label={ariaLabel}
-      onClick={() => onChange(!checked)}
-      className={`h-5 w-9 shrink-0 rounded-full transition disabled:cursor-not-allowed disabled:opacity-40 ${checked ? 'bg-accent' : 'bg-bg-active'}`}
-    >
-      <span className={`block h-4 w-4 rounded-full bg-white shadow-sm transition ${checked ? 'translate-x-[18px]' : 'translate-x-0.5'}`} />
-    </button>
-  );
-}
+export { Toggle };

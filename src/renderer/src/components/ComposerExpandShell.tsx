@@ -2,6 +2,7 @@ import type { DragEventHandler, ReactNode, RefObject } from 'react';
 import { Maximize2, Minimize2 } from 'lucide-react';
 
 import { useT } from '../i18n';
+import { CHAT_CARD_FRAME, CHAT_OUTER_GUTTER, COMPOSER_INPUT_PX } from './chatColumnLayout';
 import { Tip } from './Tip';
 
 /**
@@ -37,11 +38,11 @@ export function ComposerExpandShell({
         data-composer-expanded={expanded ? '1' : undefined}
         className={
           expanded
-            ? 'absolute inset-0 z-30 flex flex-col bg-bg/85 px-6 pb-5 pt-2 backdrop-blur-xs'
-            : 'shrink-0 px-6 pb-5 pt-1'
+            ? `absolute inset-0 z-30 flex flex-col bg-bg/85 ${CHAT_OUTER_GUTTER} pb-5 pt-2 backdrop-blur-xs`
+            : `shrink-0 ${CHAT_OUTER_GUTTER} pb-5 pt-1`
         }
       >
-        <div ref={cardRef} className={`mx-auto w-full max-w-3xl ${expanded ? 'flex min-h-0 flex-1 flex-col' : ''}`}>
+        <div ref={cardRef} className={`${CHAT_CARD_FRAME} ${expanded ? 'flex min-h-0 flex-1 flex-col' : ''}`}>
           {!expanded && topRails}
           <div
             onDrop={onDrop}
@@ -67,9 +68,13 @@ export function resolveDesktopComposerClasses(opts: {
 }): { imagesRowClass: string; inputClass: string } {
   const reserveCorner = opts.showCornerToggle && !opts.archived;
   const imagesRowClass = `flex flex-wrap gap-2 pb-1 pl-3 pt-3 ${reserveCorner ? 'pr-11' : 'pr-3'}`;
-  const inputPadRight = reserveCorner && !opts.hasImages ? 'pr-11' : 'pr-4';
+  // 左右内边距走共享列几何单一真源（`COMPOSER_INPUT_PX` = 23px + 1px 边框 = 24px 直线端点）；
+  // 右上角收放钮压住首行右端时必须让位，而 `px-[…]` 是左右对称写法无法单边扩展，故拆成
+  // `pl-[23px] pr-11`（左侧重复同值字面量，保住 Tailwind JIT 静态可见）。
+  const reserveRightForCorner = reserveCorner && !opts.hasImages;
+  const inputPadding = reserveRightForCorner ? 'pl-[23px] pr-11' : COMPOSER_INPUT_PX;
   const inputHeight = opts.expanded ? 'min-h-0 flex-1' : 'max-h-32';
-  const inputClass = `no-scrollbar min-h-[3.25rem] overflow-y-auto pb-1 pl-4 pt-3 text-body ${inputPadRight} ${inputHeight}`;
+  const inputClass = `no-scrollbar min-h-[3.25rem] overflow-y-auto pb-1 pt-3 text-body ${inputPadding} ${inputHeight}`;
   return { imagesRowClass, inputClass };
 }
 

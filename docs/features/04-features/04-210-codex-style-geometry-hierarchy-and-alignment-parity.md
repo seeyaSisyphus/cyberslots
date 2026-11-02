@@ -27,16 +27,17 @@
   - 严格调整容器右内边距与底内边距为 $\text{Padding} = R_{\text{outer}} - R_{\text{btn}} = 8\text{px}$（桌面端 `pr-2 pb-2`）；
   - 内外圆心偏移量归零（$\Delta X = 0.00\text{px}, \Delta Y = 0.00\text{px}$），外沿环带在整条 90° 弧线上严格恒宽为 **`8.00px`**，彻底根除原先右偏 4px、下偏 2px 的歪椭圆与空旷留白。
 * **顶部挂件平直切点咬合（`TopRails`）**：
-  - 输入框上方叠层行条卡（等待发送队列、赛马状态）的左右内缩边距精确定位在圆角进入水平平直段的视觉拐弯切点 **`mx-[18px]`**；
-  - 避免了过小内缩（如 `mx-3`）导致挂件底角悬空刺入圆弧，又消除了过大内缩（`mx-6`）产生的多余横向空隙，宽度与咬合达到黄金极限。
+  - **（2026-11-02 修订，当前实现以此为准）** 外框为 `rounded-modal`（$R = 24\text{px}$）时，圆弧转水平直线的切点横坐标恒等于圆心，故左右内缩量必须等于 **`mx-6`**（24px），与内容列（`CHAT_CONTENT_COLUMN`）及 `EditCard` 外框同宽同轴；历史 `mx-[18px]` 是按 16px 圆角推算的过渡值，圆角升到 24px 后会让行条比正文列两边各外凸 6px，已废弃。
+  - 纪律：内缩量必须由外框半径 $R$ 推出，不得写死常数；`-mb-px` + `border-b-0` 与输入框共享同一条 1px 顶边框，左右竖线正落在切点上（实测起止与切点残差 0px）。
 
 ### 2.3 垂直贯穿对齐律（Vertical Left Guide Rule）
 
 输入卡片上下两行（上方多行文本输入区、下方工具栏按钮区）的起始位置建立同一条看不见的垂直左基准垂线：
-* **桌面端（$X = 16.00\text{px}$ 贯穿对齐）**：
-  - 上方 `ChipInput` 设置 `px-4`（首字“输”左墨迹在 $X = 16\text{px}$）；
-  - 下方控件行设置 `pl-[9px]`，搭配首位引擎按钮（28px 宽，内含 14px 图标居中，左留白 7px）：$9 + 7 = 16\text{px}$；
-  - 上方文字首字左边缘与下方引擎图标左边缘在 **$X = 16\text{px}$ 处 100% 垂直贯穿对齐**，消除此前 6px 的视觉错位。
+* **桌面端（$X = R$ 贯穿对齐，2026-11-02 修订）**：
+  - 基准不是固定 16px，而是**输入框外框圆角半径 $R$**：`rounded-modal` → $R = 24\text{px}$，上部水平直线切点即 $X = R$；
+  - 上方 `ChipInput` 设置 `px-[23px]`（叠 1px 外边框 = $24\text{px}$，首字墨迹与 placeholder 左缘均在 $X = R$）；
+  - 下方控件行设置 `pl-4`，搭配首位引擎按钮（28px 宽，内含 14px 图标居中、左留白 7px，含 1px 外边框）：$1 + 16 + 7 = 24\text{px}$；
+  - 上方文字首字左边缘与下方引擎图标左边缘在 **$X = R = 24\text{px}$ 处 100% 垂直贯穿对齐**，并同时与输入框上部水平直线左端点共线。历史 `px-4` + `pl-[9px]`（17px）是 16px 圆角时期的派生值，圆角变大后必须随 $R$ 联动，已废弃。
 * **移动端（$X = 16.25\text{px}$ 贯穿对齐）**：
   - 下方控件行设置 `px-2`（8px），引擎按钮（32px 宽，内含 15.5px 图标居中，左留白 8.25px）：$8 + 8.25 = 16.25\text{px}$；
   - 上方 `textarea` 左内边距精准匹配为 **`pl-[16.25px]`**；
@@ -90,7 +91,7 @@ $$\text{[输入框左边框]} \xrightarrow{\mathbf{16.25px}} \text{[引擎图标
 | **移动端弹层体系** | `mobile/src/components/Sheet.tsx`<br>`mobile/src/components/SearchSheet.tsx`<br>`mobile/src/components/ConfirmDialog.tsx`<br>`mobile/src/components/FolderBrowser.tsx`<br>`mobile/src/components/WorkspaceSheet.tsx` | 通栏贴底抽屉顶部圆角收敛为 `rounded-t-[20px]`；居中确认弹窗统一 `rounded-[22px]` 与药丸大按钮；全部抽屉关闭按钮规整为 `rounded-full` |
 | **移动端状态指示** | `mobile/src/components/ConnIndicator.tsx`<br>`mobile/src/App.tsx` | 底栏连接指示器与设置按钮升级为纯净半透明药丸胶囊（`rounded-full`），去除生硬实线描边与阴影；底栏增加顶部柔和微环境光晕 |
 | **移动端样式库** | `mobile/src/styles/index.css` | 新增 `.fade-text-right` 右侧羽化渐隐遮罩工具类 |
-| **桌面端输入核心** | `src/renderer/src/components/Composer.tsx` | 输入框外框升级 `rounded-[24px]`；底栏右下角内边距精准校准为 `pr-2 pb-2`，与停止/发送按钮达成 100% 同心圆环；底栏左侧 `pl-[9px]` 达成与上方文字 $X=16\text{px}$ 垂直贯穿对齐；移除 `AddMenu` 冗余 `ml-1.5`，整排图标 `gap-1.5` 恒定等距；TopRails 设为 `mx-[18px]` |
+| **桌面端输入核心** | `src/renderer/src/components/Composer.tsx` | 输入框外框升级 `rounded-[24px]`；底栏右下角内边距精准校准为 `pr-2 pb-2`，与停止/发送按钮达成 100% 同心圆环；底栏左侧 `pl-[9px]` 达成与上方文字 $X=16\text{px}$ 垂直贯穿对齐；移除 `AddMenu` 冗余 `ml-1.5`，整排图标 `gap-1.5` 恒定等距；TopRails 设为 `mx-[18px]`（**2026-11-02 修订，现状以此为准**：`ChipInput` 改 `px-[23px]`、底栏改 `pl-4`、TopRails 改 `mx-6`，统一对齐 $X = R = 24\text{px}$ 的上部直线切点，见 §2.2 / §2.3） |
 | **桌面端消息与卡片** | `src/renderer/src/components/MessageItem.tsx` | 用户提问气泡升级 `rounded-[20px]`，附件缩略图与代码胶囊升级 `rounded-xl`，调试卡与批注卡升级 `rounded-2xl`，Plan 全屏弹窗升级 `rounded-[24px]`，操作按钮全圆化 |
 | **桌面端模态大窗** | `src/renderer/src/components/GlobalSearchDialog.tsx`<br>`src/renderer/src/components/ArchivedView.tsx`<br>`src/renderer/src/components/ScheduledView.tsx`<br>`src/renderer/src/components/race/RaceSetup.tsx`<br>`src/renderer/src/components/race/RoleTuneDialog.tsx`<br>`src/renderer/src/components/UndoConfirmDialog.tsx`<br>`src/renderer/src/components/TrustDialog.tsx`<br>`src/renderer/src/components/SettingsSubagents.tsx`<br>`src/renderer/src/components/attachments.tsx`<br>`src/renderer/src/components/workspace/FilePreview.tsx` | 桌面端全量居中模态大窗统一为 **`rounded-[24px]`**；内部关闭按钮、确认/取消按钮全面收敛为 `rounded-full` 药丸胶囊 |
 | **研发与设计规范** | `AGENTS.md` | 沉淀第 111 条「双端现代几何层级与输入框同心贯穿对齐契约（强制）」 |

@@ -25,6 +25,7 @@ import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { Section, Toggle } from './SettingsView';
+import { SettingGroup, SettingInfoTip, SettingRow } from './SettingRow';
 import { useRoleCatalogs, enumerateRoleModelOptions } from './race/modelCatalogs';
 import type { ModelOption } from './race/modelCatalogs';
 import { filterModelOptions } from '@shared/modelCatalog';
@@ -126,18 +127,13 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
 
   return (
     <Section title={t('visionSection')}>
-      <div className="space-y-3">
-        <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
-          <div className="min-w-0 flex-1">
-            <div className="text-ui font-medium">{t('visionEnabledLabel')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('visionEnabledHint')}</div>
-          </div>
-          <Toggle checked={vision.enabled} onChange={(v) => patchVision({ enabled: v })} />
-        </div>
-
-        <div className="flex items-center gap-3 rounded-xl border border-line px-4 py-3">
-          <button
-            type="button"
+      <div className="space-y-4">
+        <SettingGroup>
+          <SettingRow label={t('visionEnabledLabel')} hint={t('visionEnabledHint')}>
+            <Toggle checked={vision.enabled} onChange={(v) => patchVision({ enabled: v })} />
+          </SettingRow>
+          <div className="flex items-center gap-3 px-4 py-2.5">
+            <button
             disabled={testState === 'running'}
             onClick={() => void runTest()}
             className="flex items-baseline gap-1.5 self-center rounded-lg bg-accent px-3 py-1 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
@@ -151,13 +147,17 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
           </button>
           {testState === 'ok' && <span className="text-[11.5px] text-green-600 dark:text-green-400">{testInfo}</span>}
           {testState === 'fail' && <span className="min-w-0 flex-1 break-all text-[11.5px] text-warn">{testInfo}</span>}
-        </div>
+          </div>
+        </SettingGroup>
 
-        <div className="grid gap-3 rounded-xl border border-line px-4 py-3 sm:grid-cols-2">
-          <label className="block">
-            <span className="text-ui font-medium">
-              {t('visionBaseUrl')}
-              <span className="ml-0.5 align-super text-[12px] font-semibold leading-none text-warn">{t('visionRequiredBadge')}</span>
+        <div className="grid gap-3 rounded-xl border border-line bg-bg-panel/40 px-4 py-3 sm:grid-cols-2">
+          <label data-settings-row data-settings-hint={t('visionBaseUrlHint')} className="group/row block">
+            <span className="flex items-center gap-1 text-ui font-medium">
+              <span>
+                {t('visionBaseUrl')}
+                <span className="ml-0.5 align-super text-[12px] font-semibold leading-none text-warn">{t('visionRequiredBadge')}</span>
+              </span>
+              <SettingInfoTip content={t('visionBaseUrlHint')} />
             </span>
             <input
               value={vision.baseUrl}
@@ -165,10 +165,12 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
               className={`${MONO_INPUT_CLS} mt-1.5 w-full ${!vision.baseUrl.trim() ? 'border-warn' : ''}`}
               placeholder="https://your-provider.com/v1"
             />
-            <span className="mt-1 block text-[11px] text-ink-faint">{t('visionBaseUrlHint')}</span>
           </label>
-          <label className="block">
-            <span className="text-ui font-medium">{t('visionApiKey')}</span>
+          <label data-settings-row data-settings-hint={t('visionApiKeyHint')} className="group/row block">
+            <span className="flex items-center gap-1 text-ui font-medium">
+              <span>{t('visionApiKey')}</span>
+              <SettingInfoTip content={t('visionApiKeyHint')} />
+            </span>
             <span className="relative mt-1.5 block">
               <input
                 type={showKey ? 'text' : 'password'}
@@ -179,16 +181,15 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
                 autoComplete="off"
               />
               <Tip content={showKey ? t('visionHideKey') : t('visionShowKey')}>
-              <button
-                type="button"
-                onClick={() => setShowKey((v) => !v)}
-                className={`${ICON_BTN_CLS} absolute right-1 top-1/2 -translate-y-1/2`}
-              >
-                {showKey ? <EyeOff size={13} /> : <Eye size={13} />}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setShowKey((v) => !v)}
+                  className={`${ICON_BTN_CLS} absolute right-1 top-1/2 -translate-y-1/2`}
+                >
+                  {showKey ? <EyeOff size={13} /> : <Eye size={13} />}
+                </button>
               </Tip>
             </span>
-            <span className="mt-1 block text-[11px] text-ink-faint">{t('visionApiKeyHint')}</span>
           </label>
           <label className="block">
             <span className="text-ui font-medium">
@@ -215,8 +216,11 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
                 className={`${INPUT_CLS} mt-1.5 w-full`}
               />
             </label>
-            <label className="block">
-              <span className="text-ui font-medium">{t('visionMaxTokens')}</span>
+            <label data-settings-row data-settings-hint={t('visionMaxTokensHint')} className="group/row block">
+              <span className="flex items-center gap-1 text-ui font-medium">
+                <span>{t('visionMaxTokens')}</span>
+                <SettingInfoTip content={t('visionMaxTokensHint')} />
+              </span>
               <input
                 type="number"
                 value={vision.maxTokens}
@@ -226,7 +230,6 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
                 onChange={(e) => patchVision({ maxTokens: Number(e.target.value) || vision.maxTokens })}
                 className={`${INPUT_CLS} mt-1.5 w-full`}
               />
-              <span className="mt-1 block text-[11px] text-ink-faint">{t('visionMaxTokensHint')}</span>
             </label>
             <label className="block">
               <span className="text-ui font-medium">{t('visionMaxSide')}</span>
@@ -240,8 +243,11 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
                 className={`${INPUT_CLS} mt-1.5 w-full`}
               />
             </label>
-            <label className="block">
-              <span className="text-ui font-medium">{t('visionMaxConcurrent')}</span>
+            <label data-settings-row data-settings-hint={t('visionMaxConcurrentHint')} className="group/row block">
+              <span className="flex items-center gap-1 text-ui font-medium">
+                <span>{t('visionMaxConcurrent')}</span>
+                <SettingInfoTip content={t('visionMaxConcurrentHint')} />
+              </span>
               <input
                 type="number"
                 value={vision.maxConcurrent}
@@ -251,10 +257,12 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
                 onChange={(e) => patchVision({ maxConcurrent: Number(e.target.value) || vision.maxConcurrent })}
                 className={`${INPUT_CLS} mt-1.5 w-full`}
               />
-              <span className="mt-1 block text-[11px] text-ink-faint">{t('visionMaxConcurrentHint')}</span>
             </label>
-            <label className="block">
-              <span className="text-ui font-medium">{t('visionDeadline')}</span>
+            <label data-settings-row data-settings-hint={t('visionDeadlineHint')} className="group/row block">
+              <span className="flex items-center gap-1 text-ui font-medium">
+                <span>{t('visionDeadline')}</span>
+                <SettingInfoTip content={t('visionDeadlineHint')} />
+              </span>
               <input
                 type="number"
                 value={vision.deadlineMs}
@@ -264,12 +272,14 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
                 onChange={(e) => patchVision({ deadlineMs: Number(e.target.value) || vision.deadlineMs })}
                 className={`${INPUT_CLS} mt-1.5 w-full`}
               />
-              <span className="mt-1 block text-[11px] text-ink-faint">{t('visionDeadlineHint')}</span>
             </label>
           </div>
-          <label className="block sm:col-span-2">
-            <span className="flex items-baseline justify-between">
-              <span className="text-ui font-medium">{t('visionPrompt')}</span>
+          <div data-settings-row data-settings-hint={t('visionPromptHint')} className="group/row block sm:col-span-2">
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1 text-ui font-medium">
+                <span>{t('visionPrompt')}</span>
+                <SettingInfoTip content={t('visionPromptHint')} />
+              </span>
               <button
                 type="button"
                 onClick={() => patchVision({ prompt: DEFAULT_VISION_PROMPT })}
@@ -277,28 +287,29 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
               >
                 {t('visionPromptReset')}
               </button>
-            </span>
+            </div>
             <textarea
               value={vision.prompt}
               onChange={(e) => patchVision({ prompt: e.target.value })}
               rows={9}
               className={`${INPUT_CLS} mt-1.5 w-full resize-y leading-5`}
             />
-            <span className="mt-1 block text-[11px] text-ink-faint">{t('visionPromptHint')}</span>
-          </label>
+          </div>
 
-          <div className="flex items-center justify-between gap-6 sm:col-span-2">
-            <div className="min-w-0 flex-1">
-              <div className="text-ui font-medium">{t('visionQueryConditioned')}</div>
-              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('visionQueryConditionedHint')}</div>
+          <div data-settings-row data-settings-hint={t('visionQueryConditionedHint')} className="group/row flex items-center justify-between gap-6 sm:col-span-2">
+            <div className="flex min-w-0 flex-1 items-center gap-1 text-ui font-medium">
+              <span>{t('visionQueryConditioned')}</span>
+              <SettingInfoTip content={t('visionQueryConditionedHint')} />
             </div>
             <Toggle checked={vision.queryConditioned} onChange={(v) => patchVision({ queryConditioned: v })} />
           </div>
         </div>
 
-        <div className="rounded-xl border border-line px-4 py-3">
-          <div className="text-ui font-medium">{t('visionTargets')}</div>
-          <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('visionTargetsHint')}</div>
+        <div data-settings-row data-settings-hint={t('visionTargetsHint')} className="group/row rounded-xl border border-line bg-bg-panel/40 px-4 py-3">
+          <div className="flex items-center gap-1 text-ui font-medium">
+            <span>{t('visionTargets')}</span>
+            <SettingInfoTip content={t('visionTargetsHint')} />
+          </div>
           <div className="mt-3 space-y-2">
             {vision.targets.map((target, i) => (
               <VisionTargetRow

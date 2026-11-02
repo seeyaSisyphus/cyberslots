@@ -41,8 +41,8 @@ import {
 } from 'lucide-react';
 
 import type { FsNode, SlashItem } from '@shared/ipc';
-import type { ChatSelection, CodexCatalogModel, EngineId, GoalControlAction, McpToolSupport, OmpModelEntry, OpencodeModelEntry, PermissionMode, SubagentRole, TowerBranchList } from '@shared/types';
-import { MCP_TOOL_SUPPORT, planModeEngineSupported, planModeSupported } from '@shared/types';
+import { MCP_TOOL_SUPPORT, planModeEngineSupported, planModeSupported, type ChatSelection, type CodexCatalogModel, type EngineId, type GoalControlAction, type McpToolSupport, type OmpModelEntry, type OpencodeModelEntry, type PermissionMode, type SubagentRole, type TowerBranchList } from '@shared/types';
+import { COMPOSER_BAR_PL, COMPOSER_TOP_RAILS_MX } from './chatColumnLayout';
 import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
@@ -1299,7 +1299,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             </div>
           )}
 
-          <div className={`flex items-center gap-1.5 pl-[9px] pr-2 pb-2 ${archived ? 'pointer-events-none opacity-60' : ''}`}>
+          <div className={`flex items-center gap-1.5 ${COMPOSER_BAR_PL} pr-2 pb-2 ${archived ? 'pointer-events-none opacity-60' : ''}`}>
             <EngineBadge sessionId={sessionId} onSwitchEngine={flushDraft} />
             {/* + 菜单（codex 同款）：选择文件 / 放大输入框 / 浏览器 / 电脑控制。
                 当输入框因右侧面板变窄时，按梯队承接从底栏退避的模式开关（Goal/Swarm/Race/Plan/Permission），
@@ -1587,7 +1587,7 @@ export function TopRails({
     slot('goal', hasGoal && <GoalBar sessionId={sessionId} onEdit={onEditGoal} />),
   ];
   return (
-    <div className="mx-6 -mb-px overflow-hidden empty:hidden rounded-t-xl border border-b-0 border-line bg-bg-panel">
+    <div className={`${COMPOSER_TOP_RAILS_MX} -mb-px overflow-hidden empty:hidden rounded-t-xl border border-b-0 border-line bg-bg-panel`}>
       <RailStack slots={railSlots} />
     </div>
   );

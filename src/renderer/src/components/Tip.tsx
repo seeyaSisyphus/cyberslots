@@ -34,6 +34,7 @@ import { createPortal } from 'react-dom';
 import { isPointInRect, pickAnchorRectIndex, type AnchorPointLike, type AnchorRectLike } from '@shared/tooltipAnchor';
 
 import { useAirspaceIntersection } from '../hooks/useAirspaceIntersection';
+import { useDismissOnAncestorScroll } from '../hooks/useDismissOnAncestorScroll';
 
 type Side = 'top' | 'bottom' | 'left' | 'right';
 type Align = 'start' | 'center' | 'end';
@@ -45,6 +46,9 @@ const EDGE_PAD = 8;       // 距视口边缘最小距离
 const PANEL_GRACE = 180;  // interactive 浮层：指针离开触发元素后的宽限（够穿越间隙进浮层）
 /** 可用空间下限：触发元素贴在视口边缘时理论剩余可能趋近 0，不能让内部滚动区被压成 0 高。 */
 const MIN_AVAIL_H = 120;
+
+/** pinOnClick 模式的全局单实例互斥槽：新开一个说明浮层时立即收起上一个，避免同屏叠多个气泡。 */
+let activePinTipClose: (() => void) | null = null;
 
 interface TipProps {
   content: ReactNode;
@@ -67,6 +71,17 @@ interface TipProps {
    * 用于长列表、目录结构等内容型浮层；普通文本提示保持 false（pointer-events: none 不拦截点击）。
    */
   interactive?: boolean;
+  /**
+   * 支持点击锁定常驻（默认 false）：
+   * - hover 进入延迟后展开预览；点击触发器升级为锁定常驻（pinned，绝不反向闪退关闭，契约 136）；
+   * - 锁定态下移出指针不关闭；再次点击触发器、点击外部、按 Esc（捕获阶段优先消费）或外层滚动容器滚动关闭；
+   * - 自动启用 interactive 指针宽限接管（支持浮层内划选文本复制与滚动）与全局单实例互斥。
+   */
+  pinOnClick?: boolean;
+  /** 内边距排版档位：默认 compact（4px 8px），card 用于多行说明卡（8px 12px） */
+  variant?: 'compact' | 'card';
+  /** 展开 / 锁定态变化通知（供 ⓘ 触发器同步高亮锚点样式） */
+  onOpenChange?: (state: { open: boolean; pinned: boolean }) => void;
   children: ReactElement;
 }
 
@@ -87,14 +102,7 @@ function InteractiveTipAirspace({
   return null;
 }
 
-/** 计算 tooltip 位置，返回 { top, left, actualSide, arrowOffset } */
-function calcPosition(
-  triggerRect: AnchorRectLike,
-  tipW: number,
-  tipH: number,
-  side: Side,
-  align: Align,
-): {
+interface TipPosition {
   top: number;
   left: number;
   actualSide: Side;
@@ -106,7 +114,16 @@ function calcPosition(
    * interactive 浮层用它给内部滚动区设 max-height（见 --tip-avail-h）。
    */
   availH: number;
-} {
+}
+
+/** 计算 tooltip 位置，返回 { top, left, actualSide, arrowOffset } */
+function calcPosition(
+  triggerRect: AnchorRectLike,
+  tipW: number,
+  tipH: number,
+  side: Side,
+  align: Align,
+): TipPosition {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const total = ARROW + GAP; // 箭头 + 间距
@@ -268,11 +285,26 @@ function resolveAnchorRect(
   return { rect: list[index]!, index };
 }
 
-export function Tip({ content, side = 'top', align = 'center', delay = DELAY, disabled, nowrap, maxWidth, onlyOverflow, interactive = false, children }: TipProps): ReactElement {
+export function Tip({
+  content,
+  side = 'top',
+  align = 'center',
+  delay = DELAY,
+  disabled,
+  nowrap,
+  maxWidth,
+  onlyOverflow,
+  interactive = false,
+  pinOnClick = false,
+  variant = 'compact',
+  onOpenChange,
+  children,
+}: TipProps): ReactElement {
+  const effectiveInteractive = interactive || pinOnClick;
   const [visible, setVisible] = useState(false);
   const [leaving, setLeaving] = useState(false);
-  const [pos, setPos] = useState<ReturnType<typeof calcPosition> | null>(null);
-
+  const [pinned, setPinned] = useState(false);
+  const [pos, setPos] = useState<TipPosition | null>(null);
   const triggerRef = useRef<HTMLElement>(null);
   const tipRef = useRef<HTMLDivElement>(null);
   const enterTimer = useRef<ReturnType<typeof setTimeout>>();
@@ -290,6 +322,9 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
   const panelHoveredRef = useRef(false);
   /** 指针离开触发元素后的宽限定时器：留出「穿越间隙进入浮层」的窗口。 */
   const graceTimer = useRef<ReturnType<typeof setTimeout>>();
+  const pinnedRef = useRef(false);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
 
   const show = useCallback(() => {
     clearTimeout(graceTimer.current);
@@ -305,34 +340,76 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
    * 浮层（panelHoveredRef）就保持展开 —— 否则浮层与触发元素之间的 4px 间隙会让指针在
    * 半途被判定为「已离开」而闪收，长列表根本来不及滚动。
    */
+  const collapse = useCallback((): void => {
+    pinnedRef.current = false;
+    setPinned(false);
+    setLeaving(true);
+    leaveTimer.current = setTimeout(() => {
+      setVisible(false);
+      setLeaving(false);
+    }, 100); // 与 tip-out 动画时长同步
+  }, []);
+
   const hide = useCallback(() => {
     clearTimeout(enterTimer.current);
     clearTimeout(graceTimer.current);
+    if (pinnedRef.current) return;
     if (!visible) { setVisible(false); return; }
-    const collapse = (): void => {
-      setLeaving(true);
-      leaveTimer.current = setTimeout(() => {
-        setVisible(false);
-        setLeaving(false);
-      }, 100); // 与 tip-out 动画时长同步
-    };
-    if (interactive) {
+    if (effectiveInteractive) {
       graceTimer.current = setTimeout(() => {
-        if (!panelHoveredRef.current) collapse();
+        if (!panelHoveredRef.current && !pinnedRef.current) collapse();
       }, PANEL_GRACE);
       return;
     }
     collapse();
-  }, [visible, interactive]);
+  }, [visible, effectiveInteractive, collapse]);
 
   const hideImmediate = useCallback(() => {
     clearTimeout(enterTimer.current);
     clearTimeout(leaveTimer.current);
     clearTimeout(graceTimer.current);
     panelHoveredRef.current = false;
+    pinnedRef.current = false;
+    setPinned(false);
     setVisible(false);
     setLeaving(false);
   }, []);
+
+  useEffect(() => {
+    onOpenChangeRef.current?.({ open: visible && !leaving, pinned: visible && !leaving && pinned });
+  }, [visible, leaving, pinned]);
+
+  useEffect(() => {
+    if (!pinOnClick || !visible) return;
+    if (activePinTipClose && activePinTipClose !== hideImmediate) {
+      activePinTipClose();
+    }
+    activePinTipClose = hideImmediate;
+    return () => {
+      if (activePinTipClose === hideImmediate) activePinTipClose = null;
+    };
+  }, [pinOnClick, visible, hideImmediate]);
+
+  useEffect(() => {
+    if (!pinOnClick || !visible || !pinned) return;
+    const onDocPointerDown = (e: PointerEvent): void => {
+      const target = e.target as Node | null;
+      if (target && (triggerRef.current?.contains(target) || tipRef.current?.contains(target))) return;
+      hideImmediate();
+    };
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      hideImmediate();
+    };
+    document.addEventListener('pointerdown', onDocPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onDocPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [pinOnClick, visible, pinned, hideImmediate]);
 
   /** 按触发元素当前锚定矩形重算 tip 位置（滚动/重排/指针换行时保持锚定，避免旧坐标漂移）。 */
   const evaluatePosition = useCallback(() => {
@@ -395,26 +472,32 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
     if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
     rafRef.current = requestAnimationFrame(() => {
       rafRef.current = undefined;
-      if (!pointerStillInside() && !(interactive && pointerInsidePanel())) {
+      if (!pinnedRef.current && !pointerStillInside() && !(effectiveInteractive && pointerInsidePanel())) {
         // 既不在触发元素上、也不在 interactive 浮层内 → 触发元素已被换走/指针真的离开了。
         hideImmediate();
         return;
       }
       evaluatePosition();
     });
-  }, [evaluatePosition, pointerStillInside, hideImmediate, interactive, pointerInsidePanel]);
+  }, [evaluatePosition, pointerStillInside, hideImmediate, effectiveInteractive, pointerInsidePanel]);
+  useDismissOnAncestorScroll(pinOnClick && visible && pinned, triggerRef, tipRef, hideImmediate);
 
   // 定位计算
   useEffect(() => {
     if (!visible || !triggerRef.current) return;
     evaluatePosition();
     const onDismiss = (e: Event): void => {
+      if (pinnedRef.current) {
+        // 锁定态的滚动关闭统一由 useDismissOnAncestorScroll（契约 444）处理；视口缩放仅重锚。
+        if (e.type === 'resize') scheduleReposition();
+        return;
+      }
       if (hoveredRef.current) {
         // 指针仍停在触发元素上：只重定位，不关闭——微滚动/内容收缩钳制不打断悬停阅读。
         scheduleReposition();
         return;
       }
-      if (interactive && pointerInsidePanel()) {
+      if (effectiveInteractive && pointerInsidePanel()) {
         // 指针在 interactive 浮层内：保持展开。
         const tip = tipRef.current;
         const inPanel = e.type === 'scroll' && tip != null && e.target instanceof Node && tip.contains(e.target);
@@ -432,7 +515,7 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
       if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
       rafRef.current = undefined;
     };
-  }, [visible, scheduleReposition, hideImmediate, interactive, pointerInsidePanel]);
+  }, [visible, scheduleReposition, hideImmediate, effectiveInteractive, pointerInsidePanel]);
 
   // 触发元素几何变化（面板开合导致链接重排换行、内容撑开等）也重锚：这类重排不一定
   // 伴随 scroll/resize 事件，只靠上面两个事件会让 tip 悬空在旧行位置上。
@@ -505,7 +588,7 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
     onPointerMove: (e: PointerEvent) => {
       pointerRef.current = { x: e.clientX, y: e.clientY };
       // interactive 浮层：宽限期内回到触发元素要撤销待收起。
-      if (interactive) clearTimeout(graceTimer.current);
+      if (effectiveInteractive) clearTimeout(graceTimer.current);
       // 同一元素内跨行移动（链接折行）：换片段即重锚，避免 tip 停在旧那一行。
       if (visible) scheduleReposition();
       if (typeof childProps.onPointerMove === 'function') (childProps.onPointerMove as (e: PointerEvent) => void)(e);
@@ -520,9 +603,38 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
       if (typeof childProps.onPointerLeave === 'function') (childProps.onPointerLeave as (e: PointerEvent) => void)(e);
     },
     onPointerDown: (e: PointerEvent) => {
-      hideImmediate(); // 点击立即关闭
+      if (pinOnClick) {
+        e.stopPropagation();
+      } else {
+        hideImmediate(); // 普通提示点击立即关闭
+      }
       if (typeof childProps.onPointerDown === 'function') (childProps.onPointerDown as (e: PointerEvent) => void)(e);
     },
+    ...(pinOnClick
+      ? {
+          onClick: (e: MouseEvent) => {
+            e.stopPropagation();
+            e.preventDefault();
+            clearTimeout(enterTimer.current);
+            clearTimeout(leaveTimer.current);
+            clearTimeout(graceTimer.current);
+            if (!visible || leaving) {
+              setLeaving(false);
+              pinnedRef.current = true;
+              setPinned(true);
+              setVisible(true);
+            } else if (!pinnedRef.current) {
+              // 悬停预览态下点击：升级为锁定常驻，绝不反向闪退关闭（契约 136）
+              pinnedRef.current = true;
+              setPinned(true);
+            } else {
+              hoveredRef.current = false;
+              collapse();
+            }
+            if (typeof childProps.onClick === 'function') (childProps.onClick as (e: MouseEvent) => void)(e);
+          },
+        }
+      : null),
   });
 
   const mounted = visible || leaving;
@@ -530,13 +642,14 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
   return (
     <>
       {trigger}
-      {mounted && interactive && <InteractiveTipAirspace tipRef={tipRef} active={visible} />}
+      {mounted && effectiveInteractive && <InteractiveTipAirspace tipRef={tipRef} active={visible} />}
       {mounted && createPortal(
         <div
           ref={tipRef}
           role="tooltip"
+          data-airspace-safe="tip-primitive-tracked-via-InteractiveTipAirspace"
           className={leaving ? 'tip-out' : 'tip-in'}
-          {...(interactive
+          {...(effectiveInteractive
             ? {
                 onPointerEnter: () => {
                   panelHoveredRef.current = true;
@@ -571,13 +684,13 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
               '0px',
             // 普通提示不拦截点击；interactive 浮层必须可滚动/可点选，改 auto 接管指针。
             // 离场动画期间一律放行（否则正在淡出的浮层会吞掉下方元素的点击）。
-            pointerEvents: leaving ? 'none' : interactive ? 'auto' : 'none',
+            pointerEvents: leaving ? 'none' : effectiveInteractive ? 'auto' : 'none',
             maxWidth: maxWidth ?? (nowrap ? 'none' : 280),
             whiteSpace: nowrap ? 'nowrap' : undefined,
             wordBreak: nowrap ? 'normal' : 'break-word',
-            padding: '4px 8px',
+            padding: variant === 'card' ? '8px 12px' : '4px 8px',
             fontSize: 12,
-            lineHeight: 1.4,
+            lineHeight: variant === 'card' ? 1.55 : 1.4,
             borderRadius: 6,
             background: 'var(--bg-panel)',
             color: 'var(--ink)',

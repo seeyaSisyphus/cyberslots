@@ -408,6 +408,44 @@ describe('OmpAdapter 后台任务 rail — 异步作业', () => {
     await adapter.dispose();
   });
 
+  it('★ agent_end{isTerminal} 不得清掉仍在 rail 上存活的异步作业（计数与 rail 同源）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame({
+      type: 'tool_execution_start',
+      toolCallId: 'call_bash',
+      toolName: 'bash',
+      args: { command: 'npm run typecheck' },
+      intent: '运行项目完整类型检查',
+    });
+    as.handleFrame({
+      type: 'tool_execution_end',
+      toolCallId: 'call_bash',
+      toolName: 'bash',
+      result: bashToolResult(),
+    });
+    expect(statusEvents(events).at(-1)).toMatchObject({ alive: 1 });
+
+    // 主回合收尾：模型已 `wait` 过后台作业，omp 认为没有 async delivery（isTerminal），
+    // 但作业本身仍在跑 —— 此刻**不得**出账，否则 rail 在跑、placeholder/看板却显示已空闲。
+    as.handleFrame({ type: 'agent_end', isTerminal: true });
+    expect(statusEvents(events).at(-1)).toMatchObject({ alive: 1 });
+    expect(settled(events)).toHaveLength(0);
+    expect(taskUpserts(events, 'async:0:bg_1')).toHaveLength(1);
+
+    // 作业真终态才出账 + rail 收口。
+    as.handleFrame({
+      type: 'tool_execution_update',
+      toolCallId: 'call_bash',
+      toolName: 'bash',
+      partialResult: bashToolResult({ state: 'completed' }),
+    });
+    expect(statusEvents(events).at(-1)).toMatchObject({ alive: 0 });
+    expect(settled(events)).toEqual([
+      expect.objectContaining({ taskId: 'async:0:bg_1', status: 'completed' }),
+    ]);
+    await adapter.dispose();
+  });
+
   it('async.type === task 不另建作业任务（子代理帧负责）', async () => {
     const { adapter, as, events } = makeAdapter();
     as.handleFrame({

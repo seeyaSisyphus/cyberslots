@@ -20,8 +20,8 @@ import { useChatStore } from '../store/chatStore';
 import { DEFAULT_ENGINE_ORDER, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
 import { useRoleCatalogs } from './race/modelCatalogs';
 import { Select } from './Select';
+import { SettingGroup, SettingRow, Toggle } from './SettingRow';
 import { Tip } from './Tip';
-
 function RaceSection({ title, children }: { title: string; children: ReactNode }): JSX.Element {
   return (
     <section data-settings-section>
@@ -65,50 +65,45 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
   };
 
   return (
-    <div className="space-y-8">
+    <div className="space-y-6">
       <RaceSection title={t('raceLineup')}>
-        <label className="flex cursor-pointer select-none items-center justify-between gap-6">
-          <div className="min-w-0 flex-1">
-            <div className="text-body">{t('raceEnableCDefault')}</div>
-            <div className="mt-0.5 text-[12px] text-ink-faint">{t('raceEnableCHint')}</div>
-          </div>
-          <input
-            type="checkbox"
-            checked={race.enableRacerC}
-            onChange={(e) => commit({ race: { ...race, enableRacerC: e.target.checked } })}
-          />
-        </label>
-        <div className="mt-4">
-          <div className="text-body">{t('racePreJudgeDefaultMode')}</div>
-          <div className="mt-0.5 text-[12px] text-ink-faint">{t('racePreJudgeDefaultModeHint')}</div>
-          <div className="relative mt-2 flex items-center gap-1 rounded-xl border border-line bg-bg-panel p-1">
-            {preJudgePill && (
-              <div
-                className="pointer-events-none absolute rounded-lg bg-bg shadow-sm transition-all duration-300 ease-out"
-                style={{ left: preJudgePill.left, top: preJudgePill.top, width: preJudgePill.width, height: preJudgePill.height }}
-              />
-            )}
-            {(['off', 'suggest', 'designate', 'auto'] as const).map((mode) => (
-              <button
-                key={mode}
-                ref={(el) => {
-                  preJudgeTabRefs.current[mode] = el;
-                }}
-                title={t(`racePreJudgeTooltip_${mode}`)}
-                onClick={() => commit({ race: { ...race, defaultPreJudgeMode: mode } })}
-                className={`relative flex-1 rounded-lg px-4 py-1.5 text-[12.5px] transition ${
-                  currentMode === mode ? 'font-medium text-ink' : 'text-ink-soft hover:text-ink'
-                }`}
-              >
-                <span className="grid">
-                  <span aria-hidden className="invisible whitespace-nowrap font-medium [grid-area:1/1]">
-                    {t(`racePreJudgeMode_${mode}`)}
-                  </span>
-                  <span className="whitespace-nowrap [grid-area:1/1]">{t(`racePreJudgeMode_${mode}`)}</span>
-                </span>
-              </button>
-            ))}
-          </div>
+        <SettingGroup>
+          <SettingRow label={t('raceEnableCDefault')}>
+            <Toggle
+              checked={race.enableRacerC}
+              onChange={(enableRacerC) => commit({ race: { ...race, enableRacerC } })}
+            />
+          </SettingRow>
+          <div data-settings-row className="px-4 py-3">
+            <div className="text-ui font-medium">{t('racePreJudgeDefaultMode')}</div>
+            <div className="relative mt-2 flex items-center gap-1 rounded-xl border border-line bg-bg-panel p-1">
+              {preJudgePill && (
+                <div
+                  className="pointer-events-none absolute rounded-lg bg-bg shadow-sm transition-all duration-300 ease-out"
+                  style={{ left: preJudgePill.left, top: preJudgePill.top, width: preJudgePill.width, height: preJudgePill.height }}
+                />
+              )}
+              {(['off', 'suggest', 'designate', 'auto'] as const).map((mode) => (
+                <Tip key={mode} content={t(`racePreJudgeTooltip_${mode}`)}>
+                  <button
+                    ref={(el) => {
+                      preJudgeTabRefs.current[mode] = el;
+                    }}
+                    onClick={() => commit({ race: { ...race, defaultPreJudgeMode: mode } })}
+                    className={`relative flex-1 rounded-lg px-4 py-1.5 text-[12.5px] transition ${
+                      currentMode === mode ? 'font-medium text-ink' : 'text-ink-soft hover:text-ink'
+                    }`}
+                  >
+                    <span className="grid">
+                      <span aria-hidden className="invisible whitespace-nowrap font-medium [grid-area:1/1]">
+                        {t(`racePreJudgeMode_${mode}`)}
+                      </span>
+                      <span className="whitespace-nowrap [grid-area:1/1]">{t(`racePreJudgeMode_${mode}`)}</span>
+                    </span>
+                  </button>
+                </Tip>
+              ))}
+            </div>
           {(currentMode === 'suggest' || currentMode === 'auto') &&
             (() => {
               const d: RaceRoleDefaultSetting = race.roles.preJudge ?? { engine: defaultFallbackEngine, modelId: '', effort: '' };
@@ -203,7 +198,8 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
                 </div>
               );
             })()}
-        </div>
+          </div>
+        </SettingGroup>
       </RaceSection>
 
       <RaceSection title={t('raceRoleDefaults')}>
@@ -296,7 +292,6 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
             </div>
           );
         })}
-        <p className="mt-2 text-[11.5px] leading-5 text-ink-faint">{t('racePaneHint')}</p>
       </RaceSection>
     </div>
   );

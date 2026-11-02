@@ -38,6 +38,7 @@ import { RaceSettingsPanel } from '../components/RaceSettingsPanel';
 import { MobileSelect } from '../components/SelectSheet';
 import { ModelVisibilitySheet } from '../components/ModelVisibilitySheet';
 import { Segmented } from '../components/Segmented';
+import { SettingAccordionScope, SettingGroup, SettingRow } from '../components/SettingRow';
 import { SubagentApplyStatusLine } from '../components/SubagentApplyStatusLine';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
@@ -471,10 +472,9 @@ function SubagentRolesSection({
   };
   return (
     <Section title={t('subagentSection')}>
-      <p className="mb-1 px-1 text-[11.5px] leading-relaxed text-ink-faint">
-        {t('subagentHint', { follow: t('engineDefaultFollow') })}
-        {scope === 'global' ? ` ${t('subagentScopeEngineHint')}` : ''}
-      </p>
+      {scope === 'global' && (
+        <p className="mb-1 px-1 text-[11.5px] leading-relaxed text-ink-faint">{t('subagentScopeEngineHint')}</p>
+      )}
       {/* 引擎内置代理：模型策略只读台账（claude 才有），块内唯一可改项是引擎侧 env 开关；
          写入复用本页设置保存通道（与角色模型覆盖同一条 commit → settings.update）。 */}
       <EngineBuiltinAgentsBlock engine={engine} commit={commit} modelLabels={modelLabels} />
@@ -499,7 +499,7 @@ function SubagentRolesSection({
           <SettingRow
             key={r.slug}
             label={r.displayName}
-            hint={(() => {
+            subtitle={(() => {
               const native = takeoverNativeFor(r.slug);
               return (
                 <>
@@ -571,14 +571,13 @@ function KimiSubagentSection({ models }: { models: readonly WireModelOption[] })
   };
   return (
     <Section title={t('kimiSubagentTitle')}>
-      <p className="px-1 text-[11.5px] leading-relaxed text-ink-faint">{t('kimiSubagentHint')}</p>
       {!cfg && <p className="px-1 text-[11.5px] text-warn">{t('kimiSubagentUpgrade')}</p>}
       <SettingGroup>
-        <SettingRow label={t('subagentModels')}>
+        <SettingRow label={t('subagentModels')} hint={t('kimiSubagentHint')}>
           <MobileSelect title={t('subagentModels')} value={model} options={options} disabled={!cfg || saving}
             onChange={(value) => void save({ model: value })} className="max-w-[190px]" listStyle="model" />
         </SettingRow>
-        <SettingRow label={t('kimiSubagentForce')} hint={t('kimiSubagentForceHint')}>
+        <SettingRow label={t('kimiSubagentForce')}>
           <Toggle checked={model !== 'inherit' && cfg?.force === true} disabled={!cfg || saving || model === 'inherit'}
             onChange={(force) => void save({ force })} />
         </SettingRow>
@@ -607,33 +606,6 @@ function Toggle({ checked, onChange, disabled }: { checked: boolean; onChange: (
         style={{ transform: checked ? 'translateX(18px)' : 'translateX(2px)' }}
       />
     </button>
-  );
-}
-function SettingGroup({ children, className = '' }: { children: ReactNode; className?: string }): JSX.Element {
-  return (
-    <div
-      className={`overflow-hidden rounded-2xl bg-bg-panel/75 divide-y divide-[color-mix(in_srgb,var(--line)_40%,transparent)] ${className}`}
-    >
-      {children}
-    </div>
-  );
-}
-
-function SettingRow({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }): JSX.Element {
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition">
-      <div className="min-w-0 flex-1">
-        <div className="text-[13px] font-medium text-ink leading-snug">
-          {label}
-        </div>
-        {hint && (
-          <div className="mt-0.5 text-[11.5px] text-ink-faint leading-normal">
-            {hint}
-          </div>
-        )}
-      </div>
-      <div className="shrink-0">{children}</div>
-    </div>
   );
 }
 
@@ -969,6 +941,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
       </div>
 
       <div ref={scrollerRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-5 pb-16 pt-1">
+        <SettingAccordionScope resetKey={category}>
         {category === 'general' && (
           <>
             <Section title={t('catGeneral')}>
@@ -1003,7 +976,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                     }}
                   />
                 </SettingRow>
-                <SettingRow label={t('hapticFeedbackLabel')} hint={t('hapticFeedbackHint')}>
+                <SettingRow label={t('hapticFeedbackLabel')}>
                   <Toggle checked={hapticEnabled} onChange={setHapticEnabled} />
                 </SettingRow>
 
@@ -1203,9 +1176,6 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                   </div>
                 ))}
               </SettingGroup>
-              <p className="mt-1.5 px-1 text-[11px] text-ink-faint">
-                {t('engineOrderHint')}
-              </p>
             </Section>
 
             <Section title={t('engineDefaults')}>
@@ -1323,7 +1293,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                     {selectedEngine === 'dsh' && enginePresets.length > 0 && (
                       <SettingRow
                         label={t('agentPreset')}
-                        hint={(() => {
+                        subtitle={(() => {
                           // 描述必须外显（手机端无 hover）：dsh 内置四档在 roster 里
                           // 没有 name/description，不显示这行用户只看到「PTC / 创造」。
                           const sel = enginePresets.find((p) => p.id === (engineDef.agentPreset ?? defaultPreset?.id ?? ''));
@@ -1697,7 +1667,6 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                     );
                   })}
                 </SettingGroup>
-                <div className="mt-2 px-1 text-[11.5px] leading-relaxed text-ink-faint">{t('relaySwitchHint')}</div>
               </Section>
             )}
 
@@ -1714,9 +1683,6 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                 </SettingGroup>
               </Section>
 
-            <div className="mt-4 rounded-2xl bg-bg-panel/75 p-3.5 text-[11.5px] leading-relaxed text-ink-faint">
-              {t('transferCodeHint')}
-            </div>
 
             <button
               type="button"
@@ -1741,6 +1707,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
             </div>
           </>
         )}
+        </SettingAccordionScope>
       </div>
 
       {/* 模型展示管理抽屉（portal 顶层，仅 opencode / omp 可达） */}

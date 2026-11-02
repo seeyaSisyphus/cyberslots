@@ -13,13 +13,15 @@
  *
  * 不测 Tip 浮层内部（那是 Tip 自己的用例范围），只用 role 定位按钮。
  */
-import { readFileSync } from 'node:fs';
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { BackToBottom } from './BackToBottom';
+import type { SessionMeta } from '@shared/types';
+import { useChatStore } from '../store/chatStore';
+import ChatView from './ChatView';
 
 const roots: Root[] = [];
 
@@ -63,11 +65,22 @@ describe('BackToBottom · 显示门禁与胶囊几何', () => {
     }
   });
 
-  it('消息内容根建立独立层叠上下文，内部任意 z-index 不得与视口控件竞争', () => {
-    const source = readFileSync('src/renderer/src/components/ChatView.tsx', 'utf8');
-    const contentRoot = source.match(/<div ref=\{contentRef\} className="([^"]+)"/);
+  it('消息内容根建立独立层叠上下文（isolate），内部任意 z-index 不得与视口控件竞争（契约 480）', async () => {
+    const sid = 's-isolate-check';
+    window.cyberslots = new Proxy({}, { get: () => () => Promise.resolve([]) }) as unknown as typeof window.cyberslots;
+    useChatStore.setState({
+      sessions: [{ id: sid, engine: 'codex', title: 't', cwd: '/ws', chatMode: 'work', status: 'idle', createdAt: 0, updatedAt: 0 } as SessionMeta],
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+    await act(async () => {
+      root.render(<ChatView sessionId={sid} />);
+    });
+    const contentRoot = host.querySelector('[data-chat-scroll]')?.firstElementChild as HTMLElement | null;
     expect(contentRoot).not.toBeNull();
-    expect(contentRoot![1]!.split(/\s+/)).toContain('isolate');
+    expect(contentRoot!.className.split(/\s+/)).toContain('isolate');
   });
 
   it('点击把回调透传出去（调用点据此回底）', async () => {

@@ -2550,6 +2550,15 @@ input[type='number']::-webkit-inner-spin-button {
   border-radius: 0.75rem;
 }
 
+.settings-search-hit[data-settings-row] {
+  border-radius: 0.5rem;
+}
+
+.settings-search-hit[data-hint-matched='true'] [data-setting-info-btn] {
+  opacity: 1;
+  color: var(--accent);
+}
+
 /* ============ 控制中边缘发光（browser/computer use 执行期提示）============
    工具执行期间屏幕四周浮现品牌金脉冲阴影，提示「程序正在自动控制」。
    pointer-events-none 不挡交互；z-[90] 低于启动蒙层(100)与弹层。

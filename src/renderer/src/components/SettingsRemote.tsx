@@ -19,8 +19,8 @@ import { rlog } from '../log/logger';
 import { confirmAction } from '../store/confirmStore';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
+import { SettingGroup, SettingInfoTip, SettingRow } from './SettingRow';
 import { Section, Segmented, Toggle } from './SettingsView';
-
 const INPUT_CLS = 'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint';
 const BTN_GHOST_CLS = 'shrink-0 rounded-lg border border-line px-3 py-1.5 text-ui transition hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-40';
 
@@ -332,19 +332,35 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
     <Section title={t('settingsToolRemote')}>
       <div className="space-y-3">
         {/* 总开关 */}
-        <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
-          <div className="min-w-0 flex-1">
-            <div className="text-ui font-medium">{t('remoteEnableLabel')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteEnableHint')}</div>
-          </div>
-          <Tip content={!status.safeStorageAvailable ? 'safeStorage unavailable' : undefined} disabled={status.safeStorageAvailable}>
-            <Toggle checked={status.enabled} disabled={!status.safeStorageAvailable} onChange={(v) => void configure(v)} />
-          </Tip>
-        </div>
+        <SettingGroup>
+          <SettingRow label={t('remoteEnableLabel')} hint={t('remoteEnableHint')}>
+            <Tip content={!status.safeStorageAvailable ? 'safeStorage unavailable' : undefined} disabled={status.safeStorageAvailable}>
+              <Toggle checked={status.enabled} disabled={!status.safeStorageAvailable} onChange={(v) => void configure(v)} />
+            </Tip>
+          </SettingRow>
+          <SettingRow label={t('remoteDeviceTrustLabel')} hint={t('remoteDeviceTrustHint')}>
+            <input
+              type="number"
+              min={DEVICE_TRUST_HOURS_MIN}
+              max={DEVICE_TRUST_HOURS_MAX}
+              step={1}
+              value={trustDraft}
+              onChange={(e) => {
+                trustTouched.current = true;
+                setTrustDraft(e.target.value);
+              }}
+              onBlur={commitDeviceTrust}
+              onKeyDown={(e) => e.key === 'Enter' && commitDeviceTrust()}
+              className={`${INPUT_CLS} w-20 font-mono text-[12px]`}
+              spellCheck={false}
+            />
+            <span className="text-[12px] text-ink-faint">{t('remoteDeviceTrustHours')}</span>
+          </SettingRow>
+        </SettingGroup>
 
         {/* 中继地址 + 连接状态 */}
-        <div className="rounded-xl border border-line px-4 py-3">
-          <div className="mb-1.5 flex items-baseline gap-2 text-ui font-medium">
+        <div data-settings-row data-settings-hint={t('remoteRelayUrlHint')} className="group/row rounded-xl border border-line bg-bg-panel/40 px-4 py-3">
+          <div className="mb-1.5 flex items-baseline gap-1.5 text-ui font-medium">
             <StatusDot status={status} />
             <span>
               {!status.enabled
@@ -355,6 +371,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
                     ? t('remoteStatusConnected')
                     : `${t('remoteStatusConnecting')}${status.reconnectAttempt > 1 ? ` (#${status.reconnectAttempt})` : ''}`}
             </span>
+            <SettingInfoTip content={t('remoteRelayUrlHint')} />
           </div>
           <input
             value={relayDraft}
@@ -367,7 +384,6 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
             className={`${INPUT_CLS} w-full font-mono text-[12px]`}
             spellCheck={false}
           />
-          <div className="mt-1 text-[11px] text-ink-faint">{t('remoteRelayUrlHint')}</div>
           {(relayInvalid || isWs) && <div className="mt-1 text-[11px] text-warn">{t('remoteRelayUrlHint')}</div>}
           {/* 分腿状态清单：每条腿的状态/重连计数/错误归属逐条列出——聚合「已连接」
               不再掩盖单腿故障（VPS 腿 4003 拒绝时一眼可见是哪条腿、什么原因）。 */}
@@ -388,9 +404,11 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
           )}
 
           {/* 额外中继地址（多归）：每条地址一腿，状态点来自 status.relays */}
-          <div className="mt-2.5 border-t border-line/60 pt-2.5">
-            <div className="text-[12px] text-ink-soft">{t('remoteExtraRelaysLabel')}</div>
-            <div className="mt-0.5 text-[11px] text-ink-faint">{t('remoteExtraRelaysHint')}</div>
+          <div data-settings-row data-settings-hint={t('remoteExtraRelaysHint')} className="group/row mt-2.5 border-t border-line/60 pt-2.5">
+            <div className="flex items-center gap-1 text-[12px] text-ink-soft">
+              <span>{t('remoteExtraRelaysLabel')}</span>
+              <SettingInfoTip content={t('remoteExtraRelaysHint')} />
+            </div>
             {status.relayExtraUrls.length > 0 && (
               <ul className="mt-1.5 space-y-1">
                 {status.relayExtraUrls.map((url) => {
@@ -428,11 +446,11 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
         </div>
 
         {/* 局域网中继（内置本机腿）：wss 自签证书，手机安装一次证书后局域网直连 */}
-        <div className="rounded-xl border border-line px-4 py-3">
+        <div data-settings-row data-settings-hint={t('remoteLanRelayHint')} className="group/row rounded-xl border border-line bg-bg-panel/40 px-4 py-3">
           <div className="flex items-center justify-between gap-6">
-            <div className="min-w-0 flex-1">
-              <div className="text-ui font-medium">{t('remoteLanRelayLabel')}</div>
-              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteLanRelayHint')}</div>
+            <div className="flex min-w-0 flex-1 items-center gap-1 text-ui font-medium">
+              <span>{t('remoteLanRelayLabel')}</span>
+              <SettingInfoTip content={t('remoteLanRelayHint')} />
             </div>
             <Toggle checked={status.lanRelay.enabled} disabled={!status.enabled} onChange={(v) => configureLanRelay(v)} />
           </div>
@@ -461,85 +479,56 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
           )}
         </div>
 
-        {/* 设备信任时长（小时） */}
-        <div className="rounded-xl border border-line px-4 py-3">
-          <div className="text-ui font-medium">{t('remoteDeviceTrustLabel')}</div>
-          <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteDeviceTrustHint')}</div>
-          <div className="mt-2 flex items-center gap-2">
-            <input
-              type="number"
-              min={DEVICE_TRUST_HOURS_MIN}
-              max={DEVICE_TRUST_HOURS_MAX}
-              step={1}
-              value={trustDraft}
-              onChange={(e) => {
-                trustTouched.current = true;
-                setTrustDraft(e.target.value);
-              }}
-              onBlur={commitDeviceTrust}
-              onKeyDown={(e) => e.key === 'Enter' && commitDeviceTrust()}
-              className={`${INPUT_CLS} w-28 font-mono text-[12px]`}
-              spellCheck={false}
-            />
-            <span className="text-[12px] text-ink-faint">{t('remoteDeviceTrustHours')}</span>
-          </div>
-        </div>
-
         {/* 手机端界面偏好 */}
-        <div className="rounded-xl border border-line px-4 py-3">
-          <div className="text-ui font-medium">{t('remoteMobilePrefsTitle')}</div>
-          <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteMobilePrefsHint')}</div>
-          <div className="mt-3 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <span className="text-[12px] text-ink-soft">{t('remoteMobileThemeLabel')}</span>
-              <Segmented
-                value={status.mobileTheme ?? 'dark'}
-                options={[
-                  { id: 'light', label: t('remoteMobileThemeLight') },
-                  { id: 'dark', label: t('remoteMobileThemeDark') },
-                  { id: 'system', label: t('remoteMobileThemeSystem') },
-                ]}
-                onChange={(val) => {
-                  const nextTheme = val as 'dark' | 'light' | 'system';
-                  void window.cyberslots
-                    .remoteConfigure({ enabled: status.enabled, mobileTheme: nextTheme })
-                    .then((next) => {
-                      setStatus(next);
-                      rlog.info('remote', 'mobile theme updated', { mobileTheme: nextTheme });
-                    })
-                    .catch((err) => rlog.error('remote', 'mobile theme update failed', undefined, err));
-                }}
-              />
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line/60 pt-2.5">
-              <span className="text-[12px] text-ink-soft">{t('remoteMobileLangLabel')}</span>
-              <Segmented
-                value={status.mobileLanguage ?? 'zh'}
-                options={[
-                  { id: 'zh', label: t('remoteMobileLangZh') },
-                  { id: 'en', label: t('remoteMobileLangEn') },
-                  { id: 'auto', label: t('remoteMobileLangAuto') },
-                ]}
-                onChange={(val) => {
-                  const nextLang = val as 'zh' | 'en' | 'auto';
-                  void window.cyberslots
-                    .remoteConfigure({ enabled: status.enabled, mobileLanguage: nextLang })
-                    .then((next) => {
-                      setStatus(next);
-                      rlog.info('remote', 'mobile language updated', { mobileLanguage: nextLang });
-                    })
-                    .catch((err) => rlog.error('remote', 'mobile language update failed', undefined, err));
-                }}
-              />
-            </div>
-          </div>
-        </div>
+        <SettingGroup>
+          <SettingRow label={t('remoteMobileThemeLabel')}>
+            <Segmented
+              value={status.mobileTheme ?? 'dark'}
+              options={[
+                { id: 'light', label: t('remoteMobileThemeLight') },
+                { id: 'dark', label: t('remoteMobileThemeDark') },
+                { id: 'system', label: t('remoteMobileThemeSystem') },
+              ]}
+              onChange={(val) => {
+                const nextTheme = val as 'dark' | 'light' | 'system';
+                void window.cyberslots
+                  .remoteConfigure({ enabled: status.enabled, mobileTheme: nextTheme })
+                  .then((next) => {
+                    setStatus(next);
+                    rlog.info('remote', 'mobile theme updated', { mobileTheme: nextTheme });
+                  })
+                  .catch((err) => rlog.error('remote', 'mobile theme update failed', undefined, err));
+              }}
+            />
+          </SettingRow>
+          <SettingRow label={t('remoteMobileLangLabel')}>
+            <Segmented
+              value={status.mobileLanguage ?? 'zh'}
+              options={[
+                { id: 'zh', label: t('remoteMobileLangZh') },
+                { id: 'en', label: t('remoteMobileLangEn') },
+                { id: 'auto', label: t('remoteMobileLangAuto') },
+              ]}
+              onChange={(val) => {
+                const nextLang = val as 'zh' | 'en' | 'auto';
+                void window.cyberslots
+                  .remoteConfigure({ enabled: status.enabled, mobileLanguage: nextLang })
+                  .then((next) => {
+                    setStatus(next);
+                    rlog.info('remote', 'mobile language updated', { mobileLanguage: nextLang });
+                  })
+                  .catch((err) => rlog.error('remote', 'mobile language update failed', undefined, err));
+              }}
+            />
+          </SettingRow>
+        </SettingGroup>
+
         {/* 手机画面观测与触控接管 */}
-        <div className="rounded-xl border border-line px-4 py-3">
+        <div data-settings-row data-settings-hint={t('remoteCastHint')} className="group/row rounded-xl border border-line bg-bg-panel/40 px-4 py-3">
           <div className="flex items-center justify-between gap-6">
-            <div className="min-w-0 flex-1">
-              <div className="text-ui font-medium">{t('remoteCastLabel')}</div>
-              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteCastHint')}</div>
+            <div className="flex min-w-0 flex-1 items-center gap-1 text-ui font-medium">
+              <span>{t('remoteCastLabel')}</span>
+              <SettingInfoTip content={t('remoteCastHint')} />
             </div>
             <Toggle
               checked={status.screencastInput.enabled}
@@ -618,36 +607,36 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
                 {pinNotice && <div className="mt-1 text-[11px] text-ok">{pinNotice}</div>}
               </div>
               {/* 口令有效期（固定窗口；修改立即作废现有放行） */}
-              <div>
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <span className="text-[12px] text-ink-soft">{t('remoteCastTtlLabel')}</span>
-                  <Segmented
-                    small
-                    value={String(status.screencastInput.ttlMin)}
-                    options={[5, 15, 30, 60, 120, 240, 480].map((m) => ({
-                      id: String(m),
-                      label: m < 60 ? t('remoteCastTtlMin').replace('{n}', String(m)) : t('remoteCastTtlHour').replace('{n}', String(m / 60)),
-                    }))}
-                    onChange={(v) => void configureCast({ ttlMin: Number(v) })}
-                  />
-                </div>
-                <div className="mt-1 text-[11px] text-ink-faint">{t('remoteCastTtlHint')}</div>
+              <div data-settings-row data-settings-hint={t('remoteCastTtlHint')} className="group/row flex flex-wrap items-center justify-between gap-3">
+                <span className="flex items-center gap-1 text-[12px] text-ink-soft">
+                  <span>{t('remoteCastTtlLabel')}</span>
+                  <SettingInfoTip content={t('remoteCastTtlHint')} />
+                </span>
+                <Segmented
+                  small
+                  value={String(status.screencastInput.ttlMin)}
+                  options={[5, 15, 30, 60, 120, 240, 480].map((m) => ({
+                    id: String(m),
+                    label: m < 60 ? t('remoteCastTtlMin').replace('{n}', String(m)) : t('remoteCastTtlHour').replace('{n}', String(m / 60)),
+                  }))}
+                  onChange={(v) => void configureCast({ ttlMin: Number(v) })}
+                />
               </div>
               {/* 源档位：日常浏览器 / 电脑桌面（off = 结构性禁止，pin = 口令放行） */}
-              <div>
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <span className="text-[12px] text-ink-soft">{t('remoteCastEverydayLabel')}</span>
-                  <Segmented
-                    small
-                    value={status.screencastInput.everyday}
-                    options={[
-                      { id: 'pin', label: t('remoteCastModePin') },
-                      { id: 'off', label: t('remoteCastModeOff') },
-                    ]}
-                    onChange={(v) => void configureCast({ everyday: v as 'off' | 'pin' })}
-                  />
-                </div>
-                <div className="mt-1 text-[11px] text-ink-faint">{t('remoteCastEverydayHint')}</div>
+              <div data-settings-row data-settings-hint={t('remoteCastEverydayHint')} className="group/row flex flex-wrap items-center justify-between gap-3">
+                <span className="flex items-center gap-1 text-[12px] text-ink-soft">
+                  <span>{t('remoteCastEverydayLabel')}</span>
+                  <SettingInfoTip content={t('remoteCastEverydayHint')} />
+                </span>
+                <Segmented
+                  small
+                  value={status.screencastInput.everyday}
+                  options={[
+                    { id: 'pin', label: t('remoteCastModePin') },
+                    { id: 'off', label: t('remoteCastModeOff') },
+                  ]}
+                  onChange={(v) => void configureCast({ everyday: v as 'off' | 'pin' })}
+                />
               </div>
               <div>
                 <div className="flex flex-wrap items-center justify-between gap-3">
@@ -683,9 +672,11 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
           )}
         </div>
         {/* Host Secret */}
-        <div className="rounded-xl border border-line px-4 py-3">
-          <div className="text-ui font-medium">{t('remoteHostSecret')}</div>
-          <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteHostSecretHint')}</div>
+        <div data-settings-row data-settings-hint={`${t('remoteHostSecretHint')} ${t('remoteSecretSyncHint')}`} className="group/row rounded-xl border border-line bg-bg-panel/40 px-4 py-3">
+          <div className="flex items-center gap-1 text-ui font-medium">
+            <span>{t('remoteHostSecret')}</span>
+            <SettingInfoTip content={`${t('remoteHostSecretHint')} ${t('remoteSecretSyncHint')}`} />
+          </div>
           <div className="mt-2 flex items-center gap-2">
             <input
               readOnly
@@ -714,17 +705,18 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
             )}
           </div>
           {secretError && <div className="mt-1 text-[11px] text-err">{secretError}</div>}
-          <div className="mt-1.5 text-[11px] leading-relaxed text-ink-faint">{t('remoteSecretSyncHint')}</div>
         </div>
 
         {/* 配对二维码 */}
-        <div className="rounded-xl border border-line px-4 py-3">
+        <div className="rounded-xl border border-line bg-bg-panel/40 px-4 py-3">
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="text-ui font-medium">{t('remoteGenerateQr')}</div>
-              <div className="mt-0.5 truncate text-[11.5px] text-ink-faint">
-                {qrDataUrl ? t('remoteQrExpires').replace('{s}', String(qrCountdown)) : t('settingsToolRemoteHint')}
-              </div>
+              {qrDataUrl && (
+                <div className="mt-0.5 truncate text-[11.5px] text-ink-faint">
+                  {t('remoteQrExpires').replace('{s}', String(qrCountdown))}
+                </div>
+              )}
             </div>
             <button
               onClick={() => void generateQr()}
@@ -768,11 +760,12 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
         </div>
 
         {/* 推送订阅设备 */}
-        <div className="rounded-xl border border-line px-4 py-3">
+        <div data-settings-row data-settings-hint={t('remotePushDevicesHint')} className="group/row rounded-xl border border-line bg-bg-panel/40 px-4 py-3">
           <div className="flex items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
               <Bell size={14} className="shrink-0 text-ink-soft" />
               <span className="text-ui font-medium">{t('remotePushDevices')}</span>
+              <SettingInfoTip content={t('remotePushDevicesHint')} />
               {pushDevices && pushDevices.length > 0 && (
                 <span className="rounded-full bg-bg-active px-1.5 py-0.5 text-[10px] leading-[14px] text-ink-soft">{pushDevices.length}</span>
               )}
@@ -786,7 +779,6 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
               <RefreshCw size={13} className={pushLoading ? 'opacity-40' : ''} />
             </button>
           </div>
-          <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remotePushDevicesHint')}</div>
           {pushDevices === null ? (
             <div className="mt-3 flex items-center gap-2 text-ink-faint">
               <BrandSpinner size={13} color="var(--accent)" />

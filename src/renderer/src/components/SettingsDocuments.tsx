@@ -14,6 +14,7 @@ import type { AppSettings, DocumentAttachmentSettings, DocumentModelOverride, En
 import { ENGINE_LABELS } from '@shared/types';
 import { useT } from '../i18n';
 import { Section } from './SettingsView';
+import { SettingGroup, SettingInfoTip, SettingRow } from './SettingRow';
 import { IconButton } from './IconButton';
 import { Select } from './Select';
 
@@ -83,52 +84,43 @@ export function DocumentsSection({ settings, commit }: DocumentsSectionProps): J
   };
 
   return (
-    <Section title={t('docSection')}>
-      <div className="space-y-3">
-        <p className="rounded-xl border border-line bg-bg-panel px-4 py-3 text-[11.5px] leading-5 text-ink-faint">
-          {t('docEngineAbilityHint')}
-        </p>
-
-        <div className="grid gap-3 sm:grid-cols-2">
-          <label className="block rounded-xl border border-line px-4 py-3">
-            <span className="text-ui font-medium">{t('docKimiKapLabel')}</span>
+    <Section title={t('docSection')} hint={`${t('docEngineAbilityHint')} ${t('docFailureCacheHint')}`}>
+      <div className="space-y-4">
+        <SettingGroup>
+          <SettingRow label={t('docKimiKapLabel')} hint={t('docKimiKapHint')}>
             <Select
               value={cfg.kimiKap}
               onChange={(v) => patch({ kimiKap: v as DocumentAttachmentSettings['kimiKap'] })}
-              className={`${SELECT_CLS} mt-2 w-full`}
+              className={SELECT_CLS}
             >
               <option value="auto">{t('docModeAuto')}</option>
               <option value="native">{t('docModeNative')}</option>
               <option value="extract">{t('docModeExtract')}</option>
             </Select>
-            <span className="mt-1.5 block text-[11px] leading-5 text-ink-faint">{t('docKimiKapHint')}</span>
-          </label>
-
-          <label className="block rounded-xl border border-line px-4 py-3">
-            <span className="text-ui font-medium">{t('docOpencodePdfLabel')}</span>
+          </SettingRow>
+          <SettingRow label={t('docOpencodePdfLabel')} hint={t('docOpencodePdfHint')}>
             <Select
               value={cfg.opencodePdf}
               onChange={(v) => patch({ opencodePdf: v as DocumentAttachmentSettings['opencodePdf'] })}
-              className={`${SELECT_CLS} mt-2 w-full`}
+              className={SELECT_CLS}
             >
               <option value="auto">{t('docModeAuto')}</option>
               <option value="native">{t('docModeNative')}</option>
               <option value="extract">{t('docModeExtract')}</option>
             </Select>
-            <span className="mt-1.5 block text-[11px] leading-5 text-ink-faint">{t('docOpencodePdfHint')}</span>
-          </label>
-        </div>
+          </SettingRow>
+          <SettingRow label={t('docOtherEnginesLabel')} hint={t('docOtherEnginesHint')}>
+            <span className="text-[12px] text-ink-faint">{t('docModeExtract')}</span>
+          </SettingRow>
+        </SettingGroup>
 
-        <div className="rounded-xl border border-line px-4 py-3">
-          <div className="text-ui font-medium">{t('docOtherEnginesLabel')}</div>
-          <div className="mt-1 text-[11px] leading-5 text-ink-faint">{t('docOtherEnginesHint')}</div>
-        </div>
+        <div data-settings-row data-settings-hint={t('docOverridesHint')} className="group/row rounded-xl border border-line bg-bg-panel/40 px-4 py-3">
+          <div className="flex items-center gap-1 text-ui font-medium">
+            <span>{t('docOverridesLabel')}</span>
+            <SettingInfoTip content={t('docOverridesHint')} />
+          </div>
 
-        <div className="rounded-xl border border-line px-4 py-3">
-          <div className="text-ui font-medium">{t('docOverridesLabel')}</div>
-          <div className="mt-1 text-[11px] leading-5 text-ink-faint">{t('docOverridesHint')}</div>
-
-          <div className="mt-3 space-y-2">
+          <div className="mt-2.5 space-y-2">
             {cfg.overrides.length === 0 && (
               <div className="rounded-lg bg-bg-hover px-3 py-2 text-[11.5px] text-ink-faint">{t('docOverrideEmpty')}</div>
             )}
@@ -193,8 +185,6 @@ export function DocumentsSection({ settings, commit }: DocumentsSectionProps): J
             </button>
           </div>
         </div>
-
-        <p className="text-[11px] leading-5 text-ink-faint">{t('docFailureCacheHint')}</p>
       </div>
     </Section>
   );

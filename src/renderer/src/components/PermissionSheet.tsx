@@ -27,6 +27,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
+import { CHAT_CONTENT_COLUMN, CHAT_OUTER_GUTTER } from './chatColumnLayout';
 
 import type { ScriptExplanation, UnifiedMessage } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
@@ -109,9 +110,9 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
   if (pending.length === 0) {
     if (!pendingBar) return null;
     return (
-      <div className="shrink-0 px-6 pb-2">
-        {/* 契约 80 同构：内层 px-6 收敛为 720px，与正文内容区及下方 TopRails 绝对同宽同轴对齐 */}
-        <div className="mx-auto max-w-3xl px-6">{pendingBar}</div>
+      <div className={`shrink-0 ${CHAT_OUTER_GUTTER} pb-2`}>
+        {/* 契约 80 / 契约 111 同构：复用单一真源列壳收敛至输入框上部直线端点 */}
+        <div className={CHAT_CONTENT_COLUMN}>{pendingBar}</div>
       </div>
     );
   }
@@ -146,9 +147,9 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
     ) : null;
 
   return (
-    <div className="shrink-0 px-6 pb-2">
-      {/* 契约 80 同构：内层 px-6 收敛为 720px，与正文内容区及下方 TopRails 绝对同宽同轴对齐 */}
-      <div className="mx-auto max-w-3xl px-6 space-y-2">
+    <div className={`shrink-0 ${CHAT_OUTER_GUTTER} pb-2`}>
+      {/* 契约 80 / 契约 111 同构：复用单一真源列壳收敛至输入框上部直线端点 */}
+      <div className={`${CHAT_CONTENT_COLUMN} space-y-2`}>
         {pendingBar}
         {current.kind === 'ask_user' ? (
           <QuestionCard
