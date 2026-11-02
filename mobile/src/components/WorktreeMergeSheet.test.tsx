@@ -677,4 +677,26 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     const after = (client.call as ReturnType<typeof vi.fn>).mock.calls.filter((c) => c[0] === 'worktree.mergePrecheck').length;
     expect(after).toBeGreaterThan(before);
   });
+
+  it('returnTrimsContext：勾选回主目录且为真时展示精简提示，取消勾选即收起', async () => {
+    precheckResult = {
+      precheck: precheck([entry({ commitsAhead: 2 })], { returnTrimsContext: true }),
+      lastRef: true,
+    };
+    await mount();
+    expect(host.textContent).toContain('回到主目录需重建引擎会话并精简早期工具输出');
+
+    const checkbox = host.querySelector('button[role="checkbox"]') as HTMLButtonElement;
+    await click(checkbox);
+    expect(host.textContent).not.toContain('回到主目录需重建引擎会话并精简早期工具输出');
+  });
+
+  it('nothing 清理回主目录路径同样展示 returnTrimsContext 提示', async () => {
+    precheckResult = {
+      precheck: precheck([entry({ commitsAhead: 0 })], { mergeable: false, nothingToMerge: true, returnTrimsContext: true }),
+      lastRef: true,
+    };
+    await mount();
+    expect(host.textContent).toContain('回到主目录需重建引擎会话并精简早期工具输出');
+  });
 });

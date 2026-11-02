@@ -436,4 +436,27 @@ describe('WorktreeMergePanel', () => {
     expect(input.value).toBe('');
     expect(document.body.querySelector('button[aria-label="清空标题"]')).toBeNull();
   });
+
+  it('returnTrimsContext：仅勾选回主目录且为真时显示静默副文案，取消勾选即隐藏', async () => {
+    mockPrecheck.mockResolvedValue({ ...precheckOf([entry()]), returnTrimsContext: true });
+    await mount();
+    expect(document.body.textContent).toContain('回到主目录需重建引擎会话并精简早期工具输出');
+
+    const checkbox = document.body.querySelector('button[role="checkbox"]') as HTMLButtonElement;
+    await act(async () => {
+      checkbox.click();
+    });
+    expect(document.body.textContent).not.toContain('回到主目录需重建引擎会话并精简早期工具输出');
+  });
+
+  it('nothing 清理回主目录路径同样展示 returnTrimsContext 提示', async () => {
+    mockPrecheck.mockResolvedValue({
+      ...precheckOf([entry({ commitsAhead: 0 })]),
+      mergeable: false,
+      nothingToMerge: true,
+      returnTrimsContext: true,
+    });
+    await mount();
+    expect(document.body.textContent).toContain('回到主目录需重建引擎会话并精简早期工具输出');
+  });
 });
