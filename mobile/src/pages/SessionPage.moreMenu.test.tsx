@@ -314,16 +314,12 @@ describe('SessionPage ＋ 菜单锚点冻结（弹出后横向抖动回归）', 
     expect(menuText).not.toContain('目标模式');
     expect(menuText).not.toContain('塔');
 
-    // 权限入口仍在，但可选值只有主进程投影的 default（Pi 无权限面）
+    // 契约 479：权限只有一档（Pi 无权限面）→ 整行不渲染，不存在可点的权限入口。
     const permTrigger = Array.from(container.querySelectorAll('button')).find(
       (b) => (b.textContent ?? '').trim() === '手动审批',
     );
-    expect(permTrigger).toBeTruthy();
-    await act(async () => {
-      permTrigger!.click();
-    });
+    expect(permTrigger).toBeUndefined();
     const options = Array.from(document.body.querySelectorAll('button')).map((b) => (b.textContent ?? '').trim());
-    expect(options).toContain('手动审批');
     expect(options).not.toContain('全自动');
     expect(options).not.toContain('YOLO');
 

@@ -230,22 +230,23 @@ function permissionTrigger(label: string): HTMLButtonElement | undefined {
   return Array.from(host.querySelectorAll('button')).find((b) => (b.textContent ?? '').trim() === label);
 }
 
-async function assertPermissionMenuOnlyDefault(): Promise<void> {
-  const trigger = permissionTrigger('手动审批');
-  expect(trigger).toBeTruthy();
-  await act(async () => {
-    trigger!.click();
-  });
+/**
+ * 契约 479：`runtime.modes.available` 只有一档时，手机端权限行整行不渲染
+ * （没有可切换的权限面）。Pi 归一后恒为 `['default']`，因此菜单里既没有
+ * `手动审批` 触发钮，也不该冒出 `全自动` / `YOLO` 选项。
+ */
+async function assertPermissionEntryHidden(): Promise<void> {
+  expect(permissionTrigger('手动审批')).toBeUndefined();
+  expect(permissionTrigger('全自动')).toBeUndefined();
+  expect(permissionTrigger('YOLO')).toBeUndefined();
   const optionTexts = Array.from(document.body.querySelectorAll('button')).map((b) => (b.textContent ?? '').trim());
-  // 至少两次 = 触发钮 + 抽屉选项（证明抽屉真的打开了，不是只看触发钮自证）
-  expect(optionTexts.filter((t) => t === '手动审批').length).toBeGreaterThanOrEqual(2);
   expect(optionTexts).not.toContain('全自动');
   expect(optionTexts).not.toContain('YOLO');
 }
 
 describe('Pi 未启动会话：主进程真实归一 → 手机端权限消费', () => {
   it.each(['auto', 'yolo'] as const)(
-    '全局 defaultPermissionMode=%s 新建 Pi：SessionManager.create → RemoteService → 手机端只显示 default',
+    '全局 defaultPermissionMode=%s 新建 Pi：SessionManager.create → RemoteService → 手机端整行隐藏权限入口（单档无可切换）',
     async (defaultMode) => {
       const sm = makeSessionManager(defaultMode);
       const session = await sm.create({ engine: 'pi', cwd: '' });
@@ -258,11 +259,11 @@ describe('Pi 未启动会话：主进程真实归一 → 手机端权限消费',
       seed(session, view);
       await mountSession();
       await openMoreMenu();
-      await assertPermissionMenuOnlyDefault();
+      await assertPermissionEntryHidden();
     },
   );
 
-  it.each(['auto', 'yolo'] as const)('旧盘/全局默认 %s → 真实 buildRuntimeView 收敛 default，手机端不出现 auto/yolo', async (staleMode) => {
+  it.each(['auto', 'yolo'] as const)('旧盘/全局默认 %s → 真实 buildRuntimeView 收敛 default，手机端不出现 auto/yolo 且权限行隐藏', async (staleMode) => {
     // staleMode 即「全局 defaultPermissionMode=auto/yolo 时恢复出的旧 meta」：
     // 恢复路径的收敛由 M9 的 SessionManager.permissionModes.test.ts 钉住；
     // 本用例从该 meta 开始，验证真实 RemoteService 投影 + 手机端消费。
@@ -275,14 +276,15 @@ describe('Pi 未启动会话：主进程真实归一 → 手机端权限消费',
     seed(session, view);
     await mountSession();
     await openMoreMenu();
-    await assertPermissionMenuOnlyDefault();
+    await assertPermissionEntryHidden();
   });
 
   it('对照：同一渲染路径下 codex 的 auto 仍正常显示（证明断言能红）', async () => {
     const session = metaOf({ id: 'codex-perm-integration', engine: 'codex', modelId: 'gpt-x', permissionMode: 'auto' });
     const svc = makeService(session);
     const view = svc.buildRuntimeView(session);
-    expect(view.modes).toEqual({ current: 'auto', available: ['auto'], planMode: false });
+    // codex 的权限面是三档（@shared/permissionModes 单一真源），轨道不能被 Pi 的单档隐藏连坐。
+    expect(view.modes).toEqual({ current: 'auto', available: ['default', 'auto', 'yolo'], planMode: false });
 
     seed(session, view);
     await mountSession();
@@ -295,5 +297,7 @@ describe('Pi 未启动会话：主进程真实归一 → 手机端权限消费',
     });
     const optionTexts = Array.from(document.body.querySelectorAll('button')).map((b) => (b.textContent ?? '').trim());
     expect(optionTexts.filter((t) => t === '全自动').length).toBeGreaterThanOrEqual(2);
+    expect(optionTexts).toContain('手动审批');
+    expect(optionTexts).toContain('YOLO');
   });
 });

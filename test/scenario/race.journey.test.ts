@@ -13,7 +13,8 @@
  * 引擎只用脚本替身；任何一层被改坏（编排器、SessionManager 的 race 分支、投影、持久化、共享判据），
  * 这里都会红。纪律见 harness.ts 文件头。
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { raceAwaitingDecision, raceOutcome } from '@shared/race';
@@ -33,13 +34,23 @@ const REBUTTAL = '## ⚔ 反驳\n对手方案未覆盖回滚。\n## 🤝 吸纳\
 const FINAL_PLAN =
   '## 目标\n把 X 改成 Y，保持其余行为不变。\n## 实施步骤\n1. 修改 a.ts 中的 X 为 Y；\n2. 同步修改 b.ts 的调用点；\n3. 补充对应单测。\n## 验收标准\n单测全绿，行为与方案一致，无越权写入，可通过回退本次提交完整回滚。\n## 约束与不做的事\n无。不改动 a.ts、b.ts 以外的任何文件，不引入新依赖，不调整公共接口签名，也不顺手重构周边代码。\n## 风险与回滚\n风险仅限调用点遗漏；遗漏由单测与审计兜底，回滚方式为整体回退本次改动。';
 
-/** 按 racePrompts 各环节提示词的稳定措辞识别环节；措辞漂移 → unmatched → until() 超时时直接点名。 */
+/**
+ * 按 racePrompts 各环节提示词的稳定措辞识别环节；措辞漂移 → unmatched → until() 超时时直接点名。
+ *
+ * Builder 回合会让 harness 真写一份 `a.ts` 并补发写工具直报：契约 483 起「审计 PASS
+ * 但改动摘要为空」一律驳回（零改动不得交付），场景必须提供真实改动。
+ */
 function raceScript(builder: () => string | typeof HANG): EngineScript {
   return ({ prompt }) => {
     if (prompt.includes('你是独立审计员')) return '## 审计结论\n实现与方案一致，未发现越权写入。\nVERDICT: PASS';
     if (prompt.includes('你是这场方案赛马的裁判')) return FINAL_PLAN;
     if (prompt.includes('这是其余') && prompt.includes('反驳')) return REBUTTAL;
-    if (prompt.includes('请严格按照下面这份')) return builder();
+    // 首发收到整份方案；中断恢复（J3/重试）收到的是「从中断点继续」文案。
+    if (prompt.includes('请严格按照下面这份') || prompt.includes('刚才的回合中断了')) {
+      const text = builder();
+      if (text === HANG) return HANG;
+      return { text, writes: [{ path: 'a.ts', content: "export const X = 'Y';\n" }] };
+    }
     if (prompt.includes('请针对下面的任务，独立产出')) return PLAN;
     return null;
   };
@@ -69,18 +80,22 @@ function bothEnds(world: World, g: RaceGroup) {
 
 describe('赛马全链旅程（场景）', () => {
   let world: World;
+  /** 赛马工作目录：Builder 真写文件，ChangeTracker 才能给出非空审计摘要（契约 483）。 */
+  let workDir = '';
   beforeEach(() => {
     state.dir = createUserDataDir();
+    workDir = mkdtempSync(join(tmpdir(), 'cs-race-cwd-'));
   });
   afterEach(async () => {
     await world?.shutdown().catch(() => undefined);
     removeUserDataDir(state.dir);
+    if (workDir) rmSync(workDir, { recursive: true, force: true });
   });
 
   it('J1 完赛 delivered：全链走通，双端读数一致，重启后终局态不变', async () => {
     world = createWorld(state.dir, raceScript(() => '已按方案完成改动，自检通过。'));
-    const host = await world.sessions.create({ engine: 'omp', cwd: '', title: '宿主对话' });
-    const g = world.races.create({ prompt: '把 X 改成 Y', cwd: '', roles: ROLES, parentSessionId: host.id });
+    const host = await world.sessions.create({ engine: 'omp', cwd: workDir, title: '宿主对话' });
+    const g = world.races.create({ prompt: '把 X 改成 Y', cwd: workDir, roles: ROLES, parentSessionId: host.id });
 
     // 规划 + 反驳自动推进，停在 judging 等人工采纳
     await until(world, 'judging', () => g.stage === 'judging');
@@ -137,8 +152,8 @@ describe('赛马全链旅程（场景）', () => {
 
   it('J2 judging 等待决策时重启：不被判为被打断，重启后可继续采纳到完赛', async () => {
     world = createWorld(state.dir, raceScript(() => '已按方案完成改动。'));
-    const host = await world.sessions.create({ engine: 'omp', cwd: '', title: '宿主对话' });
-    const g = world.races.create({ prompt: '把 X 改成 Y', cwd: '', roles: ROLES, parentSessionId: host.id });
+    const host = await world.sessions.create({ engine: 'omp', cwd: workDir, title: '宿主对话' });
+    const g = world.races.create({ prompt: '把 X 改成 Y', cwd: workDir, roles: ROLES, parentSessionId: host.id });
     await until(world, 'judging', () => g.stage === 'judging');
     await world.shutdown();
 
@@ -160,8 +175,8 @@ describe('赛马全链旅程（场景）', () => {
 
   it('J3 building 进行中重启：双端一致标记被打断，resume 重跑当前环节后完赛', async () => {
     world = createWorld(state.dir, raceScript(() => HANG));
-    const host = await world.sessions.create({ engine: 'omp', cwd: '', title: '宿主对话' });
-    const g = world.races.create({ prompt: '把 X 改成 Y', cwd: '', roles: ROLES, parentSessionId: host.id, preJudgeMode: 'designate', designateStrategy: 'adoptA' });
+    const host = await world.sessions.create({ engine: 'omp', cwd: workDir, title: '宿主对话' });
+    const g = world.races.create({ prompt: '把 X 改成 Y', cwd: workDir, roles: ROLES, parentSessionId: host.id, preJudgeMode: 'designate', designateStrategy: 'adoptA' });
     // designate 模式：judging 自动采纳并自动定稿，直达 building；执行者的回合被挂住
     await until(world, 'building 且执行者已收到方案', () => g.stage === 'building' && !!g.sessions.builder && (world.prompts.get(g.sessions.builder as string)?.length ?? 0) > 0, 60_000);
     await world.shutdown();
@@ -186,8 +201,8 @@ describe('赛马全链旅程（场景）', () => {
 
   it('J4 旧版 races.json（裸数组）：照常载入并恢复等待决策态，落盘升级为 v1 信封', async () => {
     world = createWorld(state.dir, raceScript(() => '已按方案完成改动。'));
-    const host = await world.sessions.create({ engine: 'omp', cwd: '', title: '宿主对话' });
-    const g = world.races.create({ prompt: '把 X 改成 Y', cwd: '', roles: ROLES, parentSessionId: host.id });
+    const host = await world.sessions.create({ engine: 'omp', cwd: workDir, title: '宿主对话' });
+    const g = world.races.create({ prompt: '把 X 改成 Y', cwd: workDir, roles: ROLES, parentSessionId: host.id });
     await until(world, 'judging', () => g.stage === 'judging');
     await world.shutdown();
 

@@ -8,6 +8,10 @@
  *   • 错误码映射正确性
  */
 
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 import { listRoots, listDirs } from './browse';
 
@@ -67,36 +71,30 @@ describe('fsBrowse', () => {
     expect(typeof result.truncated).toBe('boolean');
   });
 
-  it('listDirs: symlink 跟随判断目录类型', async () => {
-    // 创建临时 symlink（测试用）
+  it('listDirs: symlink 跟随判断目录类型', async (ctx) => {
     const fs = await import('node:fs/promises');
-    const path = await import('node:path');
-    
+    // 独立临时目录：不依赖测试文件所在路径（重构搬目录后 `import.meta.dirname/src`
+    // 不存在会让整段被 catch 吞掉，再在 catch 里调 it.skip 直接炸 Vitest 4）。
+    const dir = mkdtempSync(join(tmpdir(), 'browse-symlink-'));
+    const target = join(dir, 'real');
+    const link = join(dir, 'link');
     try {
-      const testDir = import.meta.dirname || process.cwd();
-      const symlinkPath = path.join(testDir, '__test_symlink__');
-      const targetPath = path.join(testDir, 'src');
-      
-      // 确保目标存在
-      const targetStat = await fs.stat(targetPath);
-      if (targetStat.isDirectory()) {
-        // 创建 symlink
-        await fs.symlink(targetPath, symlinkPath);
-        
-        try {
-          const result = await listDirs(symlinkPath);
-          
-          // symlink 指向的应该是目录，所以不应有 error
-          expect(result.error).toBeUndefined();
-          expect(result.path).toBe(symlinkPath);
-        } finally {
-          // 清理
-          await fs.unlink(symlinkPath);
-        }
+      mkdirSync(target);
+      try {
+        await fs.symlink(target, link);
+      } catch {
+        // 文件系统不支持 symlink（Windows 无权限等）：显式跳过，而不是在用例体内
+        // 再注册一个 it（Vitest 4 会抛 "Calling the test function inside another test function"）。
+        ctx.skip();
+        return;
       }
-    } catch {
-      // 若无法创建 symlink（权限不足等），跳过此测试
-      it.skip('symlink 测试需文件系统支持');
+      const result = await listDirs(link);
+      // symlink 指向的应该是目录，所以不应有 error；path 原样回显入参。
+      expect(result.error).toBeUndefined();
+      expect(result.path).toBe(link);
+      expect(result.dirs).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

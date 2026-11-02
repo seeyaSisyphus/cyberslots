@@ -205,7 +205,12 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
     const sm = makeSM();
     injectSession(sm, 's1');
     internals(sm).dispatchingBegin('s1');
-    expect(sm.turnElapsedFor('s1')?.ms).toBe(0);
+    // 墙钟断言取宽阈值（契约 238/203）：满载下起点到断言之间会走 0→1ms，
+    // 那是调度延迟不是行为差异；语义是「投递期已开表」而非毫秒数为 0。
+    const elapsed = sm.turnElapsedFor('s1');
+    expect(elapsed).not.toBeUndefined();
+    expect(elapsed!.ms).toBeGreaterThanOrEqual(0);
+    expect(elapsed!.ms).toBeLessThan(1_000);
     internals(sm).dispatchingEnd('s1');
     expect(sm.turnElapsedFor('s1')).toBeUndefined();
   });

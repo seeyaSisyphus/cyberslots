@@ -137,6 +137,8 @@ describe('MissionControl 顶栏与全局条带布局', () => {
   });
 
   it('赛马条目每行均拥有 w-full 与定宽 w-[88px] 右侧槽位，确保不同状态下进度条与阶段名垂直绝对对齐', async () => {
+    // 时间戳必须确定：条带按 updatedAt 倒序，若两条都取 Date.now()，满载时两次取值
+    // 可能跨毫秒 → r2 排到前面，行序断言假红（覆盖率 lane 实测）。
     useRaceStore.setState({
       races: {
         r1: {
@@ -144,8 +146,8 @@ describe('MissionControl 顶栏与全局条带布局', () => {
           sessionId: 's1',
           prompt: '正常进行赛马',
           stage: 'repairing',
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
+          createdAt: 1_000,
+          updatedAt: 2_000,
           roles: { racerA: 'a', racerB: 'b', judge: 'j' },
           sessions: {},
           eliminatedRoles: [],
@@ -157,8 +159,8 @@ describe('MissionControl 顶栏与全局条带布局', () => {
           prompt: '被打断的赛马',
           stage: 'repairing',
           interrupted: true,
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
+          createdAt: 1_000,
+          updatedAt: 1_000,
           roles: { racerA: 'a', racerB: 'b', judge: 'j' },
           sessions: {},
           eliminatedRoles: [],

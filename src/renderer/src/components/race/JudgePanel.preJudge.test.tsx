@@ -162,7 +162,10 @@ describe('JudgePanel · 初审评审中卡片高度稳定', () => {
 
     const seed = async (text: string): Promise<Element | null> => {
       await act(async () => {
+        // 预览取正文要先过 fork 继承切片（`sliceInheritedHistory` 需要会话 meta 的
+        // forkSeedCount）；此前只 seed ui 时预览恒为空，槽位高度测试因此假红。
         useChatStore.setState({
+          sessions: [{ id: 'sess-pre', forkSeedCount: 0, status: 'running' } as never],
           ui: { 'sess-pre': { messages: [{ kind: 'text', id: 't1', turnId: 1, text, createdAt: 1 }] } },
         } as never);
       });

@@ -526,7 +526,10 @@ function backToBottom(host: HTMLElement): boolean {
 }
 
 
-describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
+// v8 覆盖率插桩下，本套件每个用例是 CPU 密集的（几何替身 + 逐帧推进 + 大组件渲染）：
+// 实测 A 69.5s / B 38s / C 17s（无插桩时个位数秒）。默认 60s 会在覆盖率 lane 里
+// 稳定超时；统一给 180s（≈2.5x 实测上界），断言强度不变，只放宽墙钟预算（契约 417）。
+describe('SessionPage 定位事务（吸顶提问胶囊回跳）', { timeout: 180_000 }, () => {
   beforeEach(() => {
     vi.useFakeTimers();
     useI18nStore.getState().setLocale('zh');
@@ -629,7 +632,7 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
       await act(async () => root.unmount());
       host.remove();
     }
-  }, 60_000);
+  }, 180_000);
 
   it('B 抗回底：定位后注入前插漂移 / refetch 合并 / 图片增长，仍保持落点', async () => {
     const { root, host } = await mountPage(1600);
@@ -674,7 +677,7 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
       await act(async () => root.unmount());
       host.remove();
     }
-  }, 45_000);
+  }, 180_000);
 
   it('C 抗半程：飞行中反复内容高度变化 + 视口锚定场景，终态命中同一区间', async () => {
     const { root, host } = await mountPage(1600);
@@ -701,7 +704,7 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
       await act(async () => root.unmount());
       host.remove();
     }
-  }, 45_000);
+  }, 180_000);
 
   it('D 让位与恢复：手势立即解锁且不再改写 scrollTop；回到底部恢复跟随；无定时器泄漏', async () => {
     const { root, host } = await mountPage(1600);
@@ -754,7 +757,7 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
     } finally {
       host.remove();
     }
-  }, 45_000);
+  }, 180_000);
 
   it('E 短会话回归：短内容分支不抹掉粘性打断；用户向下手势后贴底跟随即恢复', async () => {
     allMessages = buildShortConversation(); // 高度表每条 50px → 合计 200px < 视口 240px
@@ -844,7 +847,7 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
       await act(async () => root.unmount());
       host.remove();
     }
-  }, 45_000);
+  }, 180_000);
 
   it('G 高亮不泄漏：连续定位到不同提问后，各颗 search-flash 都由自己的定时器摘干净', async () => {
     const { root, host } = await mountPage(1600);
@@ -876,7 +879,7 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
     } finally {
       host.remove();
     }
-  }, 45_000);
+  }, 180_000);
 
   it('H1 收缩钳位：落点近底时内容回缩把 scrollTop 钳到底后不得复挂贴底（用户现场主形态）', async () => {
     const { root, host } = await mountPage(1600);
@@ -929,7 +932,7 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
       await act(async () => root.unmount());
       host.remove();
     }
-  }, 45_000);
+  }, 180_000);
 
   it('J 跟随态不受钳位影响：贴底跟随时上方回缩把 scrollTop 钳到底，仍须继续跟随', async () => {
     const { root, host } = await mountPage(1600);
@@ -958,7 +961,7 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
       await act(async () => root.unmount());
       host.remove();
     }
-  }, 45_000);
+  }, 180_000);
 
   it('I 真实回底通道保留：手指慢拖停在底缘仍复挂跟随（防过度修复）', async () => {
     const { root, host } = await mountPage(1600);
@@ -983,7 +986,7 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
       await act(async () => root.unmount());
       host.remove();
     }
-  }, 45_000);
+  }, 180_000);
 
   it('L 贴底点按就地展开：click 引起的增高由 RO 同帧钉底，拖动仍保留惯性宽限（契约 467）', async () => {
     const { root, host } = await mountPage(1600);
@@ -1021,7 +1024,7 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
       await act(async () => root.unmount());
       host.remove();
     }
-  }, 45_000);
+  }, 180_000);
 
   // ────────────────────────────────────────────────────────────────────────
   // K 组：首屏刚上屏即点（不等 900ms 后台续载）+ 自动续载闸门与释放恢复 +
@@ -1171,7 +1174,7 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
     } finally {
       host.remove();
     }
-  }, 60_000);
+  }, 180_000);
 
   it('K2 在途 auto 批锁内被弃置、释放后重拉；历史继续补齐', async () => {
     const { root, host } = await mountPage(60);
@@ -1213,7 +1216,7 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
       await act(async () => root.unmount());
       host.remove();
     }
-  }, 60_000);
+  }, 180_000);
 
   it('K3 无关 RO 不空烧重定向预算：飞行中每 40ms 撑高尾部，smoothCalls 不增', async () => {
     const { root, host } = await mountPage(1600); // 历史已拉齐：排除自动续载这一变量
@@ -1248,7 +1251,7 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
       await act(async () => root.unmount());
       host.remove();
     }
-  }, 45_000);
+  }, 180_000);
 
   it('K4 救援页不被冻结：目标缺失触发的事务自救 loadOlder 在锁内照常落地，无反向段且落位正确', async () => {
     const { root, host } = await mountPage(200);
@@ -1305,7 +1308,7 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
       await act(async () => root.unmount());
       host.remove();
     }
-  }, 45_000);
+  }, 180_000);
 
   it('L 前插补全边界回合致折叠组改座：补偿锚点取视口可见项，落点提问全程不漂移', async () => {
     // 结构：每回合 [user, th1, textMID, th2, te]（textMID 是唯一 text 且位于过程块之间
@@ -1379,6 +1382,6 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
       await act(async () => root.unmount());
       host.remove();
     }
-  }, 60_000);
+  }, 180_000);
 
 });
