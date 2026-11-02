@@ -22,6 +22,7 @@ import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { RailDismissButton } from './RailDismissButton';
+import { RAIL_HEADER_BTN, RAIL_HEADER_ROW, RAIL_HINT_AFTER_LEAD_ICON } from './railLayout';
 import { Tip } from './Tip';
 
 export default function ShadowGitRail({ sessionId, refusal }: { sessionId: string; refusal: ShadowRefusal }): JSX.Element | null {
@@ -35,13 +36,13 @@ export default function ShadowGitRail({ sessionId, refusal }: { sessionId: strin
 
   return (
     <div className="group border-b border-line bg-bg-panel">
-      <div className="relative flex items-center py-1.5 pr-8">
-        <button onClick={() => setOpen(!open)} className="flex min-w-0 flex-1 items-center gap-2 pl-3 text-[12px] transition">
+      <div className={RAIL_HEADER_ROW}>
+        <button onClick={() => setOpen(!open)} className={RAIL_HEADER_BTN}>
           <ChevronRight size={12} className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`} />
           <span className="shrink-0 self-center text-warn">
             <ShieldAlert size={12} />
           </span>
-          <span className="min-w-0 truncate font-medium text-ink">{t(key, params)}</span>
+          <span data-rail-title className="min-w-0 truncate font-medium text-ink">{t(key, params)}</span>
           <span className="flex-1" />
         </button>
         <Tip content={t('shadowRefusalDismissHint')}>
@@ -53,7 +54,7 @@ export default function ShadowGitRail({ sessionId, refusal }: { sessionId: strin
         </Tip>
       </div>
       <CollapsibleGroup expanded={open}>
-        <div className="px-3 pb-2 pl-[34px] text-[11.5px] leading-5 text-ink-faint">{t(hintKey)}</div>
+        <div data-rail-hint className={`pb-2 ${RAIL_HINT_AFTER_LEAD_ICON} pr-3 text-[11.5px] leading-5 text-ink-faint`}>{t(hintKey)}</div>
       </CollapsibleGroup>
     </div>
   );

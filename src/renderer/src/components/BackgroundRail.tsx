@@ -28,6 +28,7 @@ import { useT } from '../i18n';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { RailDismissButton } from './RailDismissButton';
+import { RAIL_HEADER_BTN, RAIL_HEADER_ROW, RAIL_HINT_AFTER_ICON } from './railLayout';
 import { Tip } from './Tip';
 
 const NO_MESSAGES: UnifiedMessage[] = [];
@@ -198,7 +199,7 @@ export function BackgroundRail({
           <AgentOrbitRing size={24} radius={10} starSizes={[1.9, 1.5, 1.2]} strokeWidth={0.55} dashArray="1 2" />
         )}
       </span>
-      <span className="shrink-0 text-[12px] font-medium leading-[19px] text-ink">{t('bgRailTitle')}</span>
+      <span data-rail-first-text className="shrink-0 text-[12px] font-medium leading-[19px] text-ink">{t('bgRailTitle')}</span>
       {runningCount > 1 && (
         <span className="shrink-0 text-[11px] leading-[19px] tabular-nums text-ink-faint">
           ({runningCount})
@@ -230,13 +231,13 @@ export function BackgroundRail({
     <div className="group border-b border-line bg-bg-panel">
       {/* pr-8 (32px) 为右侧 EyeOff 关闭按钮预留绝对定位槽位（与 PlanWidget / ChangesBar 等
           各类行条右侧对齐贯通，勿改）。 */}
-      <div className="relative flex items-center py-1.5 pl-3 pr-8 text-[12px]">
+      <div className={`${RAIL_HEADER_ROW} text-[12px]`}>
         {countsOnly ? (
-          <div className="flex min-w-0 flex-1 items-center gap-2 text-left">{rowBody}</div>
+          <div className={RAIL_HEADER_BTN}>{rowBody}</div>
         ) : (
           <button
             onClick={() => setOpen((v) => !v)}
-            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+            className={RAIL_HEADER_BTN}
             aria-label={open ? t('bgRailCollapse') : t('bgRailExpand')}
           >
             {rowBody}
@@ -298,7 +299,7 @@ export function BackgroundRail({
                   />
                 </button>
                 {!messageId && detailOpen && hasDetail && (
-                  <div className="space-y-0.5 pb-1 pl-[3.25rem] pr-8 text-[11px] leading-[16px] text-ink-faint">
+                  <div data-rail-hint className={`space-y-0.5 pb-1 ${RAIL_HINT_AFTER_ICON} pr-8 text-[11px] leading-[16px] text-ink-faint`}>
                     {task.progressText != null && <div className="break-words">{task.progressText}</div>}
                     {task.lastEvent != null && (
                       <div className="break-words font-mono text-[10.5px]">{task.lastEvent}</div>

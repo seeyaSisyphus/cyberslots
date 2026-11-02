@@ -21,6 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { tokenPx } from '../test-utils/spacing';
 import ChatView from './ChatView';
 
 const SID = 's-column-align';
@@ -36,27 +37,6 @@ globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserv
 interface HBox {
   left: number;
   right: number;
-}
-
-const SPACING_PX: Record<string, number> = {
-  '0': 0,
-  '1': 4,
-  '1.5': 6,
-  '2': 8,
-  '2.5': 10,
-  '3': 12,
-  '4': 16,
-  '5': 20,
-  '6': 24,
-  '7': 28,
-  '8': 32,
-};
-
-function tokenPx(val: string): number {
-  const arb = /^\[(\d+(?:\.\d+)?)px\]$/.exec(val);
-  if (arb) return Number(arb[1]);
-  if (val in SPACING_PX) return SPACING_PX[val]!;
-  throw new Error(`Unhandled spacing token: ${val}`);
 }
 
 function parseBoxTokens(tokens: string[]): {

@@ -73,6 +73,26 @@
         "mobile/src/i18n/**"
       ]
     },
+    "256": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/RailAlignment.test.tsx",
+        "src/renderer/src/components/EditCard.align.test.tsx",
+        "src/renderer/src/components/BackgroundRail.test.tsx",
+        "test/conformance/rails.conformance.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/components/railLayout.ts",
+        "src/renderer/src/test-utils/railAlignment.ts",
+        "src/renderer/src/components/ChangesBar.tsx",
+        "src/renderer/src/components/PlanWidget.tsx",
+        "src/renderer/src/components/BackgroundRail.tsx",
+        "src/renderer/src/components/ShadowGitRail.tsx",
+        "src/renderer/src/components/TowerRail.tsx",
+        "src/renderer/src/components/ContextOverflowRail.tsx",
+        "src/renderer/src/components/Composer.tsx"
+      ]
+    },
     "344": {
       "kind": "process",
       "verify": [

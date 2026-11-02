@@ -109,7 +109,7 @@ import CronRail, { useCronRailState } from './CronRail';
 import TowerRail, { useTowerRailState } from './TowerRail';
 import { WorkflowRail, useWorkflowRailState } from './WorkflowRail';
 import { BackgroundRail, useBackgroundRailData } from './BackgroundRail';
-import { RailStack, type RailSlot } from './RailStack';
+import { anyRailSlotActive, RailStack, type RailSlot } from './RailStack';
 import { resolveVisibleChanges } from '@shared/changesVisibility';
 import { useChangedFiles } from './workspace/WorkspacePanel';
 
@@ -1586,6 +1586,8 @@ export function TopRails({
     slot('changes', visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} />),
     slot('goal', hasGoal && <GoalBar sessionId={sessionId} onEdit={onEditGoal} />),
   ];
+  // 空壳守卫（契约 492 ②）：可见槽位为空时整卡不渲染，杜绝零子节点的带边框空壳。
+  if (!anyRailSlotActive(railSlots)) return null;
   return (
     <div className={`${COMPOSER_TOP_RAILS_MX} -mb-px overflow-hidden empty:hidden rounded-t-xl border border-b-0 border-line bg-bg-panel`}>
       <RailStack slots={railSlots} />
