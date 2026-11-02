@@ -22,6 +22,7 @@ export function Segmented({
   size = 'sm',
   variant = 'default',
   fullWidth = false,
+  disabled = false,
   className = '',
 }: {
   value: string;
@@ -30,6 +31,7 @@ export function Segmented({
   size?: 'sm' | 'md';
   variant?: 'default' | 'accent';
   fullWidth?: boolean;
+  disabled?: boolean;
   className?: string;
 }): JSX.Element {
   const btnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -92,17 +94,19 @@ export function Segmented({
           <button
             key={o.id}
             type="button"
+            disabled={disabled}
             aria-pressed={active}
             ref={(el) => {
               btnRefs.current[o.id] = el;
             }}
             onClick={() => {
+              if (disabled) return;
               haptics.selection();
               onChange(o.id);
             }}
             className={`relative z-10 flex ${fullWidth ? 'flex-1 justify-center' : ''} items-center gap-1.5 ${innerRadiusCls} ${btnPaddingCls} ${
               active && isAccent ? 'font-semibold' : 'font-medium'
-            } transition active:scale-[0.98] ${active ? (isAccent ? 'text-accent' : 'text-ink') : 'text-ink-soft'}`}
+            } transition ${disabled ? 'cursor-not-allowed opacity-45' : 'active:scale-[0.98]'} ${active ? (isAccent ? 'text-accent' : 'text-ink') : 'text-ink-soft'}`}
           >
             {o.icon && <span className="shrink-0 self-center">{o.icon}</span>}
             <span className="whitespace-nowrap">{o.label}</span>

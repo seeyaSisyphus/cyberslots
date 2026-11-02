@@ -90,7 +90,7 @@ function seedSession(
       return Promise.resolve([
         { id: 'codex', label: 'Codex', available: true },
         { id: 'kimi', label: 'Kimi', available: true },
-        { id: 'opencode', label: 'OpenCode', available: true },
+        { id: 'opencode', label: 'opencode', available: true },
       ]);
     }
     if (method === 'session.fork') {
@@ -607,7 +607,7 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
     });
     await act(async () => {
       engineButton(host, 'Kimi').click();
-      engineButton(host, 'OpenCode').click();
+      engineButton(host, 'opencode').click();
       await new Promise((r) => setTimeout(r, 20));
     });
 
@@ -616,7 +616,7 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
 
     // 预检在途重开面板：目标引擎钮全部禁用（锁的界面投影，点击不静默丢失）
     await reopenPicker(host);
-    expect(engineButton(host, 'OpenCode').disabled).toBe(true);
+    expect(engineButton(host, 'opencode').disabled).toBe(true);
 
     // 结算第一次预检（全量装得下）→ 只 fork 一次，目标仍是第一次点的 Kimi
     await act(async () => {
@@ -659,7 +659,7 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
 
     // 取消后必须能再切（锁若留到决策框期，这里就永久禁用了）
     await reopenPicker(host);
-    const opencode = engineButton(host, 'OpenCode');
+    const opencode = engineButton(host, 'opencode');
     expect(opencode.disabled).toBe(false);
     await act(async () => {
       opencode.click();
@@ -695,7 +695,7 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
 
     // 降级路径同样要放锁：入口恢复可用，第二次选引擎仍会重新预检
     await reopenPicker(host);
-    const opencode = engineButton(host, 'OpenCode');
+    const opencode = engineButton(host, 'opencode');
     expect(opencode.disabled).toBe(false);
     await act(async () => {
       opencode.click();
@@ -777,6 +777,232 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
     expect(dialogButton(host, '仅带最近')).toBeUndefined();
     expect(dialogButton(host, '确定')).toBeUndefined();
     expect([...dlg!.querySelectorAll('button')].map((b) => b.textContent?.trim())).toEqual(['取消']);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  function waitMs(ms: number): Promise<void> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, ms);
+    return promise;
+  }
+
+  it('切换引擎弹层复用 EnginePicker：非 dsh 会话点 DSH 先展开模式附翼，再点模式触发预检与 fork（关闭重开后复位）', async () => {
+    seedSession('main-sess-1');
+    const base = callMock.getMockImplementation()!;
+    callMock.mockImplementation((method: string, params?: unknown) => {
+      if (method === 'engine.listAvailable') {
+        return Promise.resolve([
+          { id: 'codex', label: 'Codex', available: true },
+          { id: 'dsh', label: 'DeepSeek Harness', available: true },
+          { id: 'kimi', label: 'Kimi Code', available: true },
+        ]);
+      }
+      if (method === 'engine.settingsCatalog') {
+        return Promise.resolve({
+          dsh: {
+            models: [],
+            presets: [
+              { id: 'standard', isDefault: true },
+              { id: 'ptc' },
+              { id: 'minimal' },
+              { id: 'cordis' },
+            ],
+          },
+        });
+      }
+      return base(method, params);
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+    });
+
+    // 打开弹层（触发懒拉 settingsCatalog）
+    await reopenPicker(host);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // 当前为 codex：DSH 附翼收起，按钮展示短名 DSH
+    const popup = host.querySelector('.pop-in') as HTMLElement | null;
+    expect(popup).not.toBeNull();
+    expect(popup!.querySelector('.collapsible')?.classList.contains('open')).toBe(false);
+
+    // 1. 点击 DSH：仅展开底部模式条，不直接触发预检或 fork，且不展示冗长描述文案
+    const dshBtn = engineButton(popup!, 'DSH');
+    await act(async () => {
+      dshBtn.click();
+      await Promise.resolve();
+    });
+    expect(popup!.querySelector('.collapsible')?.classList.contains('open')).toBe(true);
+    expect(popup!.textContent).toContain('极简模式');
+    expect(popup!.textContent).not.toContain('处理代码、文件和资料');
+    expect(callMock.mock.calls.some((c) => c[0] === 'session.engineSwitchPlan')).toBe(false);
+    expect(callMock.mock.calls.some((c) => c[0] === 'session.forkToEngine')).toBe(false);
+
+    // 点遮罩关闭再重新打开：展开态复位回当前会话引擎（codex，附翼收起）
+    await act(async () => {
+      (popup!.parentElement as HTMLElement).click();
+      await waitMs(200);
+    });
+    await reopenPicker(host);
+    const reopenedPopup = host.querySelector('.pop-in') as HTMLElement;
+    expect(reopenedPopup.querySelector('.collapsible')?.classList.contains('open')).toBe(false);
+
+    // 2. 再次点 DSH 展开 → 点「极简模式」立即携带 agentPreset: 'minimal' 预检并 fork
+    await act(async () => {
+      engineButton(reopenedPopup, 'DSH').click();
+      await Promise.resolve();
+    });
+    const minimalBtn = engineButton(reopenedPopup, '极简模式');
+    await act(async () => {
+      minimalBtn.click();
+      await waitMs(20);
+    });
+
+    expect(callMock).toHaveBeenCalledWith('session.engineSwitchPlan', {
+      sessionId: 'main-sess-1',
+      engineId: 'dsh',
+      agentPreset: 'minimal',
+    });
+    expect(callMock).toHaveBeenCalledWith(
+      'session.forkToEngine',
+      { sessionId: 'main-sess-1', engineId: 'dsh', handover: { mode: 'full' }, agentPreset: 'minimal' },
+      120_000,
+    );
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('当前会话已是 DSH 时，打开切引擎弹层默认展开附翼并高亮当前 agentPreset，点其它模式一步直切', async () => {
+    useRemoteStore.setState({
+      sessionsLoaded: true,
+      sessions: [
+        {
+          id: 'dsh-sess-1',
+          title: 'DSH 会话',
+          engine: 'dsh',
+          agentPreset: 'minimal',
+          status: 'idle',
+          cwd: 'D:/proj',
+          updatedAt: now,
+          createdAt: now,
+        } as never,
+      ],
+    });
+    callMock.mockImplementation((method: string, params?: unknown) => {
+      if (method === 'session.getMeta') {
+        return Promise.resolve({
+          id: 'dsh-sess-1',
+          title: 'DSH 会话',
+          engine: 'dsh',
+          agentPreset: 'minimal',
+          status: 'idle',
+          cwd: 'D:/proj',
+          modelId: 'deepseek-chat',
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      if (method === 'session.getRuntime') {
+        return Promise.resolve({
+          models: { current: 'deepseek-chat', available: ['deepseek-chat'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+          capabilities: { fork: true },
+        });
+      }
+      if (method === 'session.getMessagesTail' || method === 'session.getMessages') {
+        return Promise.resolve({ total: 0, items: [] });
+      }
+      if (method === 'engine.listAvailable') {
+        return Promise.resolve([
+          { id: 'dsh', label: 'DeepSeek Harness', available: true },
+          { id: 'codex', label: 'Codex', available: true },
+        ]);
+      }
+      if (method === 'engine.settingsCatalog') {
+        return Promise.resolve({
+          dsh: {
+            models: [],
+            presets: [
+              { id: 'standard', isDefault: true },
+              { id: 'ptc' },
+              { id: 'minimal' },
+              { id: 'cordis' },
+            ],
+          },
+        });
+      }
+      if (method === 'session.engineSwitchPlan') {
+        return Promise.resolve({
+          tier: 'ok',
+          seedChars: 500,
+          estTokens: 500,
+          window: 128_000,
+          turns: 2,
+          targetModelId: 'deepseek-chat',
+          ratio: 0.004,
+        });
+      }
+      if (method === 'session.forkToEngine') {
+        const p = params as { engineId: string; agentPreset?: string };
+        return Promise.resolve({
+          newSessionId: 'dsh-sess-2',
+          inPlace: false,
+          session: {
+            id: 'dsh-sess-2',
+            title: 'DSH 会话',
+            engine: p.engineId,
+            agentPreset: p.agentPreset,
+            status: 'idle',
+            cwd: 'D:/proj',
+            createdAt: now + 100,
+            updatedAt: now + 100,
+          },
+        });
+      }
+      return Promise.resolve({});
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="dsh-sess-1" />);
+      await Promise.resolve();
+    });
+
+    await reopenPicker(host);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const popup = host.querySelector('.pop-in') as HTMLElement;
+    expect(popup.querySelector('.collapsible')?.classList.contains('open')).toBe(true);
+    expect(engineButton(popup, '极简模式').getAttribute('aria-pressed')).toBe('true');
+    expect(engineButton(popup, '标准模式').getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => {
+      engineButton(popup, 'PTC 模式').click();
+      await waitMs(20);
+    });
+
+    expect(callMock).toHaveBeenCalledWith(
+      'session.forkToEngine',
+      { sessionId: 'dsh-sess-1', engineId: 'dsh', handover: { mode: 'full' }, agentPreset: 'ptc' },
+      120_000,
+    );
 
     await act(async () => {
       root.unmount();

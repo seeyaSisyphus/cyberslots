@@ -1,6 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { EngineId } from '@shared/types';
 import { engineLabel } from '@shared/types';
+import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import type { EngineInfo } from '../rpc/protocol';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import { useI18nStore, useT } from '../i18n';
@@ -36,6 +37,10 @@ export interface EnginePickerProps {
    *  - 'hide'（默认，新建对话/自动任务）：直接过滤隐藏；
    *  - 'disable'（赛马角色选择）：保留原位列轴对齐、置灰禁点，明确提示未安装。 */
   unavailableMode?: 'hide' | 'disable';
+  /** 整体禁用（如会话切引擎预检 / fork 在途单飞锁期间）。 */
+  disabled?: boolean;
+  /** 隐藏 DSH 模式下方的一句话说明（会话内切引擎等点选模式即触发切换的紧凑动作面板使用）。 */
+  hidePresetDescription?: boolean;
   className?: string;
 }
 
@@ -52,6 +57,8 @@ export function EnginePicker({
   dshPresets,
   onSelectPreset,
   unavailableMode = 'hide',
+  disabled = false,
+  hidePresetDescription = false,
   className = '',
 }: EnginePickerProps): JSX.Element {
   const t = useT();
@@ -88,7 +95,7 @@ export function EnginePicker({
   if (dshPresets && dshPresets.length > 0) {
     lastPresetsRef.current = dshPresets;
   }
-  const showDshPreset = engineId === 'dsh' && !!dshPresets && dshPresets.length > 0;
+  const showDshPreset = engineSupportsAgentPreset(engineId) && !!dshPresets && dshPresets.length > 0;
   const presetsToRender = showDshPreset ? dshPresets : lastPresetsRef.current;
 
   return (
@@ -118,22 +125,23 @@ export function EnginePicker({
         )}
         {options.map((o) => {
           const active = o.id === engineId;
+          const itemDisabled = disabled || o.disabled;
           return (
             <button
               key={o.id}
               type="button"
-              disabled={o.disabled}
+              disabled={itemDisabled}
               title={o.disabled ? `${o.label}${t('raceNotInstalled')}` : undefined}
               ref={(el) => {
                 btnRefs.current[o.id] = el;
               }}
               onClick={() => {
-                if (o.disabled) return;
+                if (itemDisabled) return;
                 haptics.selection();
                 onSelect(o.id);
               }}
               className={`relative z-10 flex min-w-0 max-w-full items-center justify-self-start gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition ${
-                o.disabled
+                itemDisabled
                   ? 'cursor-not-allowed text-ink-faint opacity-40'
                   : `active:scale-[0.98] ${active ? 'text-ink' : 'text-ink-soft'}`
               }`}
@@ -169,7 +177,7 @@ export function EnginePicker({
                 // resolveEffectiveDshPreset 统一算出 —— 这里再自行兜底会与提交载荷
                 // 各算一套，出现「界面显示 A、保存 B」。
                 const activePresetId = agentPreset ?? '';
-                const sel = presetsToRender.find((p) => p.id === activePresetId);
+                const sel = hidePresetDescription ? undefined : presetsToRender.find((p) => p.id === activePresetId);
                 const desc = sel ? dshPresetDisplay(sel, locale).description : undefined;
                 return (
                   <>
@@ -178,10 +186,11 @@ export function EnginePicker({
                       value={activePresetId}
                       options={presetsToRender.map((p) => ({ id: p.id, label: dshPresetLabel(p, locale) }))}
                       onChange={onSelectPreset}
+                      disabled={disabled}
                       className="shrink-0"
                     />
-                    {/* 选中模式的一句话描述：手机端没有 hover，描述必须外显，否则用户只看到
-                        「PTC / 创造」两个词、不知道它们是什么（dsh 内置四档在 roster 里无描述）。 */}
+                    {/* 选中模式的一句话描述：手机端没有 hover，新建对话/自动任务等配置面默认外显；
+                        会话内切引擎属于直接触发动作面板，传 hidePresetDescription 保持紧凑直达。 */}
                     {desc && <span className="px-0.5 text-[11px] leading-4 text-ink-faint">{desc}</span>}
                   </>
                 );
@@ -191,5 +200,63 @@ export function EnginePicker({
         </div>
       </CollapsibleGroup>
     </div>
+  );
+}
+
+export interface EngineSwitchPickerProps {
+  open: boolean;
+  engines: EngineInfo[];
+  currentEngine: string;
+  currentPreset?: string;
+  dshPresets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
+  disabled?: boolean;
+  onSwitch: (engineId: string, agentPreset?: string) => void | Promise<void>;
+}
+
+/**
+ * 会话内「切换引擎」专用的动作型包装：
+ * 复用 EnginePicker 三列品牌网格与 DSH 模式附翼；点非 DSH 引擎一步直切，
+ * 点 DSH 平滑展开模式胶囊（不显冗余说明），点模式即切。
+ */
+export function EngineSwitchPicker({
+  open,
+  engines,
+  currentEngine,
+  currentPreset,
+  dshPresets,
+  disabled = false,
+  onSwitch,
+}: EngineSwitchPickerProps): JSX.Element {
+  const [selectedEngine, setSelectedEngine] = useState(currentEngine);
+  const prevOpenRef = useRef(open);
+
+  useLayoutEffect(() => {
+    if (open && !prevOpenRef.current) {
+      setSelectedEngine(currentEngine);
+    }
+    prevOpenRef.current = open;
+  }, [open, currentEngine]);
+
+  const activeEngine = selectedEngine || currentEngine;
+
+  return (
+    <EnginePicker
+      engines={engines}
+      engineId={activeEngine}
+      disabled={disabled}
+      hidePresetDescription
+      agentPreset={engineSupportsAgentPreset(currentEngine) ? currentPreset : undefined}
+      dshPresets={dshPresets}
+      onSelect={(id) => {
+        if (engineSupportsAgentPreset(id) && dshPresets && dshPresets.length > 0) {
+          setSelectedEngine(id);
+          return;
+        }
+        void onSwitch(id);
+      }}
+      onSelectPreset={(presetId) => {
+        void onSwitch(activeEngine, presetId);
+      }}
+    />
   );
 }

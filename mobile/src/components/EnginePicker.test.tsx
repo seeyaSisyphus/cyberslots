@@ -233,4 +233,50 @@ describe('EnginePicker 公共组件', () => {
     expect(host.textContent).toContain('标准模式');
     expect(host.textContent).not.toContain('处理代码、文件和资料');
   });
+
+  it('hidePresetDescription=true 时展示模式 Segmented 但不渲染描述文字', async () => {
+    await act(async () => {
+      root.render(
+        <EnginePicker
+          engines={MOCK_ENGINES}
+          engineId="dsh"
+          onSelect={vi.fn()}
+          agentPreset="standard"
+          dshPresets={MOCK_DSH_PRESETS}
+          onSelectPreset={vi.fn()}
+          hidePresetDescription
+        />,
+      );
+    });
+
+    expect(host.textContent).toContain('标准模式');
+    expect(host.textContent).not.toContain('处理代码、文件和资料');
+  });
+
+  it('disabled=true 时引擎与模式胶囊全部禁用且不触发回调', async () => {
+    const onSelect = vi.fn();
+    const onSelectPreset = vi.fn();
+    await act(async () => {
+      root.render(
+        <EnginePicker
+          engines={MOCK_ENGINES}
+          engineId="dsh"
+          onSelect={onSelect}
+          agentPreset="standard"
+          dshPresets={MOCK_DSH_PRESETS}
+          onSelectPreset={onSelectPreset}
+          disabled
+        />,
+      );
+    });
+
+    const buttons = Array.from(host.querySelectorAll('button'));
+    expect(buttons.length).toBeGreaterThan(0);
+    expect(buttons.every((b) => b.disabled)).toBe(true);
+    await act(async () => {
+      buttons.forEach((b) => b.click());
+    });
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(onSelectPreset).not.toHaveBeenCalled();
+  });
 });
