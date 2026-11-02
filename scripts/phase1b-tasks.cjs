@@ -1,9 +1,5 @@
 const fs = require('fs');
 const path = require('path');
-const { exec } = require('child_process');
-const { promisify } = require('util');
-
-const execAsync = promisify(exec);
 
 async function runPhase1b() {
   console.log("=== STARTING PHASE 1b: Composition Entry + RemoteHost Interface ===\n");

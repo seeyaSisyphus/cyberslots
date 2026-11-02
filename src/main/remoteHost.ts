@@ -7,15 +7,12 @@
  *   • 为 desktop-only 构建提供 stub 实现（返回 undefined）
  */
 
-import type { BrowserWindow } from 'electron';
 import type { SettingsStore } from './config/settings';
 import type { SessionManager } from './engine/SessionManager';
-import type { CronService } from './cron/CronService';
 import type { NotificationCenter } from './notify/NotificationCenter';
 import type { RaceManager } from './race/RaceManager';
 import type { BrowserService } from './browser/BrowserService';
 import type { ComputerService } from './computer/ComputerService';
-import type { TerminalService } from './terminal/TerminalService';
 
 /** RemoteHost 端口定义 —— core 层只依赖此接口，不直接 import remote 实现 */
 export interface RemoteHost {

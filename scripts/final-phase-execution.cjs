@@ -27,7 +27,7 @@ try {
   try {
     execSync('node scripts/dist.mjs --help 2>&1 || true', { cwd: __dirname.split('/scripts')[0] });
     console.log("✓ Profile flag recognized\n");
-  } catch (e) {
+  } catch {
     console.log("Note: dist.mjs help not available, but profile parameter added\n");
   }
   

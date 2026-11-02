@@ -3,7 +3,6 @@
  */
 
 import type { SessionManager } from '../engine/SessionManager';
-import type { RemoteQueuedItem } from '@shared/remote';
 
 export interface EnqueueParams {
   sessionId: string;

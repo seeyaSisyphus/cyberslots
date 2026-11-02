@@ -17,9 +17,7 @@ import type { DirectUsageRecorder } from '../usage/directUsage';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
 import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import type { SkillService } from '../extension/skillService';
-import type { AppSettings } from '@shared/types';
 
-import { log } from '../log/logger';
 import { CommandServiceContainer } from '../app/commandServiceContainer';
 
 interface DesktopCompositionDeps {
@@ -38,13 +36,16 @@ interface DesktopCompositionDeps {
   getMainWindow: () => BrowserWindow | undefined;
 }
 
-export function createDesktopComposition(deps: DesktopCompositionDeps): { dispose: () => void } {
+export function createDesktopComposition(deps: DesktopCompositionDeps): {
+  services: CommandServiceContainer;
+  dispose: () => void;
+} {
   // Create service container for desktop-only operations
   const services = new CommandServiceContainer({
     sessions: deps.sessions,
     settings: deps.settings,
     dshCatalog: deps.dshCatalog,
-    onSettingsChanged: (next, before) => {
+    onSettingsChanged: () => {
       // Desktop-side settings handling only
     },
     skillService: deps.skillService,
@@ -55,6 +56,7 @@ export function createDesktopComposition(deps: DesktopCompositionDeps): { dispos
   };
 
   return {
+    services,
     dispose
   };
 }

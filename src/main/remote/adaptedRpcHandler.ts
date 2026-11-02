@@ -11,7 +11,6 @@ import type { NotificationCenter } from '../notify/NotificationCenter';
 import type { TerminalService } from '../terminal/TerminalService';
 import type { ScreencastHub } from '../remote/screencastHub';
 import type { WebPushService } from '../remote/webPushService';
-import { setMainLang } from '../i18n';
 import { log } from '../log/logger';
 import { DeviceRegistry, RemoteError } from '../remote/deviceRegistry';
 import type { DshCatalogService } from '../engine/dsh/DshCatalog';

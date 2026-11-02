@@ -3,7 +3,7 @@
  */
 
 import type { DshCatalogService } from '../engine/dsh/DshCatalog';
-import type { RemoteEngineSettingsCatalog, RemoteEngineModelOption } from '@shared/remote';
+import type { RemoteEngineSettingsCatalog } from '@shared/remote';
 import { readEngineConfigs } from '../config/engineConfigs';
 import { fetchOmpCatalogCached } from '../engine/ompShared/resolveOmp';
 import { getPiCatalog } from '../engine/pi/piCatalog';

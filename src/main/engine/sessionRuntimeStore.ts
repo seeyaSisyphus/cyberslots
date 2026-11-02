@@ -2,7 +2,7 @@
  * SessionRuntimeStore — 会话运行时状态的单一权威写者。
  */
 
-import type { EngineEvent, PermissionMode } from '@shared/types';
+import type { PermissionMode } from '@shared/types';
 
 interface RuntimeSnapshot {
   models?: { current: string; available: string[] };
