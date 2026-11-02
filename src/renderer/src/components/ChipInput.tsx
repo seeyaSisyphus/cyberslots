@@ -30,6 +30,10 @@ import { buildBrandLogoNode } from './fileBrandLogos';
 
 export interface ChipInputHandle {
   focus(): void;
+  /** 聚焦并恢复光标落点：优先保留框内实时选区，否则恢复最近一次用户落点，从未落点则落到文末（契约 172）。 */
+  focusRestoringCaret(): void;
+  /** 收缩态下内容真实高度是否超过给定像素阈值（用于判定软折行快捷放大入口）。 */
+  isScrollOverflowing(thresholdPx: number): boolean;
   /** 在当前光标处插入代码选区引用胶囊（显示 `文件名 #L起-止`，序列化为 `名#L…(路径)`）。 */
   insertSelectionChip(sel: { id: string; fileName: string; rangeLabel: string; path: string }): void;
     /** 在当前光标处插入页面批注引用胶囊（🔖 前缀 + i18n 名称，序列化为 `名称(url)`）。 */
@@ -370,11 +374,9 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       }
       syncEmpty();
       captureDraft();
-      // 光标归位只在「输入框自己（或当前没有别的可编辑控件）持有焦点」时做。
-      // 放大输入框（ExpandDialog）正在编辑时，绝不能把文档选区塞进这个
-      // contenteditable：Chromium 会把选区所在的编辑宿主当作按键目标，下一次
-      // 按键就把焦点抢回来（表现为放大框里打字、光标却跳到原输入框末尾）。
-      // 旧选区若还留在框内也要清掉，否则同样会被当成按键目标。
+      // 光标归位只在「输入框自己（或当前没有别的可编辑控件）持有焦点」时做：
+      // 侧栏重命名或搜索框等外部编辑控件正持有焦点时，绝不能把文档选区塞进本
+      // contenteditable，否则 Chromium 会把选区所在的编辑宿主当作后续按键目标。
       const sel = window.getSelection();
       const active = document.activeElement;
       const otherEditableFocused =
@@ -397,6 +399,20 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     focus: () => {
       if (disabled) return;
       elRef.current?.focus();
+    },
+    focusRestoringCaret: () => {
+      const el = elRef.current;
+      if (!el || disabled) return;
+      const range = resolveInsertRange();
+      el.focus();
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+      lastRange.current = range.cloneRange();
+    },
+    isScrollOverflowing: (thresholdPx) => {
+      const el = elRef.current;
+      return !!el && el.scrollHeight > thresholdPx;
     },
     insertSelectionChip: ({ id, fileName, rangeLabel, path }) => {
       if (disabled) return;

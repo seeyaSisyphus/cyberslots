@@ -28,9 +28,11 @@ interface Props {
   starting: boolean;
   onActiveChange: (i: number) => void;
   onPick: (item: SlashItem) => void;
+  /** 输入框原地上浮态：菜单锚定在卡片内部底栏上方，避免顶穿会话标题栏出屏。 */
+  inside?: boolean;
 }
 
-export default function SlashMenu({ items, active, starting, onActiveChange, onPick }: Props): JSX.Element {
+export default function SlashMenu({ items, active, starting, onActiveChange, onPick, inside = false }: Props): JSX.Element {
   const t = useT();
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -43,7 +45,7 @@ export default function SlashMenu({ items, active, starting, onActiveChange, onP
   let lastKind: SlashItem['kind'] | null = null;
 
   return (
-    <div className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-2xl border border-line bg-bg-input shadow-lg">
+    <div className={`absolute z-30 overflow-hidden rounded-2xl border border-line bg-bg-input shadow-lg ${inside ? 'bottom-12 left-3 right-3' : 'bottom-full left-0 right-0 mb-2'}`}>
       <div ref={listRef} className="no-scrollbar max-h-72 overflow-y-auto py-1">
         {items.length === 0 &&
           (starting ? (

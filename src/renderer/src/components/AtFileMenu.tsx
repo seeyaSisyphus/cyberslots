@@ -16,12 +16,14 @@ interface Props {
   loading: boolean;
   onActiveChange: (index: number) => void;
   onPick: (node: FsNode) => void;
+  /** 输入框原地上浮态：菜单锚定在卡片内部底栏上方，避免顶穿会话标题栏出屏。 */
+  inside?: boolean;
 }
 
-export default function AtFileMenu({ query, items, active, loading, onActiveChange, onPick }: Props): JSX.Element {
+export default function AtFileMenu({ query, items, active, loading, onActiveChange, onPick, inside = false }: Props): JSX.Element {
   const t = useT();
   return (
-    <div className="absolute bottom-full left-0 right-0 z-30 mb-2 overflow-hidden rounded-sheet border border-line/70 bg-bg-input shadow-lg">
+    <div className={`absolute z-30 overflow-hidden rounded-sheet border border-line/70 bg-bg-input shadow-lg ${inside ? 'bottom-12 left-3 right-3' : 'bottom-full left-0 right-0 mb-2'}`}>
       <div className="flex items-center gap-2 border-b border-line px-3 py-1.5 text-[10.5px] text-ink-faint">
         <span className="font-mono text-accent">@{query || '*'}</span>
         <span className="min-w-0 flex-1 truncate">{t('atFilesHint')}</span>

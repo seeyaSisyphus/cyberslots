@@ -6,7 +6,7 @@
  * status line, and click-to-compact context ring.
  */
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ColumnOverlay from './ColumnOverlay';
 import { HeightMorph } from './HeightMorph';
@@ -24,8 +24,6 @@ import {
   Globe,
   GripVertical,
   Hand,
-  Image as ImageIcon,
-  Maximize2,
   Monitor,
   Paperclip,
   Pause,
@@ -58,6 +56,7 @@ import { useRaceStore } from '../store/raceStore';
 import { useT, useLang, type MsgKey, raceStageKey, subagentInheritLabel } from '../i18n';
 import { registerComposerHandler } from '../shortcuts';
 import { useComposerDraft } from '../hooks/useComposerDraft';
+import { DESKTOP_INPUT_OVERFLOW_HEIGHT, useComposerExpand } from '../hooks/useComposerExpand';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { usePermissionModes } from './permissionModes';
@@ -78,6 +77,12 @@ import { escapeAttr, splitChipMarkers, type ChipDraftSnapshot } from '../chipMar
 import { copyRich, copyText } from '../lib/clipboard';
 import { RaceHorse } from './RaceHorse';
 import RaceStatusPill, { activeComposerRace, racesForComposer } from './race/RaceStatusPill';
+import {
+  AddMenuExpandItem,
+  ComposerCornerExpandButton,
+  ComposerExpandShell,
+  resolveDesktopComposerClasses,
+} from './ComposerExpandShell';
 import ChipInput, { type ChipInputHandle } from './ChipInput';
 import SlashMenu from './SlashMenu';
 import AtFileMenu from './AtFileMenu';
@@ -241,10 +246,22 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     // 回退回填优先时才有有序快照；无快照则不写 draftSegments（保持原语义）。
     getDraftSegments: () => (restoredDraft.current ? draftSnapshotRef.current ?? undefined : undefined),
   });
-  const [expanded, setExpanded] = useState(false);
-  useEffect(() => {
-    if (archived) setExpanded(false);
-  }, [archived]);
+  const {
+    expanded,
+    collapsedHeight,
+    showCornerToggle,
+    slotRef: expandSlotRef,
+    collapse: collapseExpanded,
+    toggle: toggleExpanded,
+    canEscapeCollapse,
+  } = useComposerExpand({
+    sessionId,
+    text,
+    disabled: archived,
+    awaitingApproval: meta?.status === 'awaiting',
+    readScrollOverflow: () => chipRef.current?.isScrollOverflowing(DESKTOP_INPUT_OVERFLOW_HEIGHT) ?? false,
+    onFocusEditor: () => chipRef.current?.focusRestoringCaret(),
+  });
   const [ctxFullOpen, setCtxFullOpen] = useState(false);
   const [goalMode, setGoalMode] = useState(false);
   // 无会话级 MCP 注入面的引擎点 + 菜单的浏览器/电脑控制 → 同款瞬态提示。
@@ -260,10 +277,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const chipRef = useRef<ChipInputHandle>(null);
   const restoringDraft = useRef(false);
   const knownSelIds = useRef<Set<string>>(new Set());
-  // 「放大输入框」打开瞬间从 ChipInput 取到的原光标（排除胶囊文本的纯文本
-  // 偏移；null = 无可用落点）。只在 onExpand 写入、由 ExpandDialog 挂载时消费，
-  // 不参与渲染，故用 ref 而非 state（不额外触发重渲染）。
-  const expandCaretRef = useRef<number | null>(null);
+  // （原地上浮直接复用同一个 ChipInput 实例，无需跨编辑器搬运纯文本光标快照）
   // 「+ 选择文件」的隐藏系统文件选择器。
   const fileInputRef = useRef<HTMLInputElement>(null);
   // 控件条响应式收缩：右侧面板挤压变窄时，核心认知资产（模型名/发送按钮）死守到底。
@@ -469,6 +483,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       setAttachments([]);
       setGoalMode(false);
       chipRef.current?.setPlainText('');
+      collapseExpanded();
       // busy/投递/回退期间 goal 提交入 FIFO 队列 —— 否则主进程虽然会
       // 串行等待空闲，但可能抢在已排队普通消息之前动笔（按钮此时显示的就是
       // 「加入等待队列」图标，行为必须与图标一致）。例外：具备中途替换能力
@@ -499,6 +514,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     if (sels) useChatStore.getState().clearSelections(sessionId);
     // 清空行内胶囊（文件 + 选区），避免发送后胶囊残留在输入框里。
     chipRef.current?.setPlainText('');
+    collapseExpanded();
     // 在途注入：见 `injectable` 判据（等待后台任务/塔模式 → 立即注入当前回合）。
     // 引擎拒绝注入时 steerLive 内部自动降级入队（附件与选区一并带走）。
     if (injectable) {
@@ -891,6 +907,13 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
         return;
       }
     }
+    if (e.key === 'Escape' && !e.nativeEvent.isComposing && canEscapeCollapse()) {
+      e.preventDefault();
+      // 拦截冒泡：Esc 在上浮态优先收起大输入框并保留框内焦点，不触发 shortcuts.ts 焦点乒乓。
+      e.stopPropagation();
+      collapseExpanded();
+      return;
+    }
     if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
     // 发送键可配：Enter 发送（Shift+Enter 换行）/ Ctrl+Enter 发送（Enter 换行）
     if (sendKey === 'ctrl-enter') {
@@ -1146,59 +1169,78 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               ? t('inputPlaceholderCtrl')
               : t('inputPlaceholder');
 
+  const { imagesRowClass, inputClass } = resolveDesktopComposerClasses({
+    expanded,
+    showCornerToggle,
+    archived,
+    hasImages: images.length > 0,
+  });
+
   return (
-    <div className="shrink-0 px-6 pb-5 pt-1">
-      <div ref={cardRef} className="mx-auto max-w-3xl">
-        <TopRails
-          sessionId={sessionId}
-          onEditGoal={(goalText) => {
-            if (archived) return;
-            // 编辑 = 回填目标到输入框并进入目标模式，改完点发送即 UpdateGoal
-            setText(goalText);
-            setGoalMode(true);
-            chipRef.current?.focus();
-          }}
-          onEditItem={(item) => {
-            if (archived) return;
-            restoreMessage(item.text, item.attachments, item.selections);
-            if (item.goal) setGoalMode(true); // goal 队列项编辑后仍以 goal 提交
-            useChatStore.getState().removeQueued(sessionId, item.id);
-            chipRef.current?.focus();
-          }}
-          onViewSelection={(sels) => setViewingSels(sels)}
-        />
-        <div
-          onDrop={onDrop}
-          onDragOver={(e) => {
-            e.preventDefault();
-            e.dataTransfer.dropEffect = archived ? 'none' : 'copy';
-          }}
-          className="relative rounded-modal border border-line/70 bg-bg-input shadow-sm"
-        >
-          {/* @ 文件补全 — 与斜线菜单同位（仅工作区会话触发）*/}
+    <>
+      <ComposerExpandShell
+        expanded={expanded}
+        collapsedHeight={collapsedHeight}
+        slotRef={expandSlotRef}
+        cardRef={cardRef}
+        onDrop={onDrop}
+        onDragOver={(e) => {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = archived ? 'none' : 'copy';
+        }}
+        topRails={
+          <TopRails
+            sessionId={sessionId}
+            onEditGoal={(goalText) => {
+              if (archived) return;
+              // 编辑 = 回填目标到输入框并进入目标模式，改完点发送即 UpdateGoal
+              setText(goalText);
+              setGoalMode(true);
+              chipRef.current?.focus();
+            }}
+            onEditItem={(item) => {
+              if (archived) return;
+              restoreMessage(item.text, item.attachments, item.selections);
+              if (item.goal) setGoalMode(true); // goal 队列项编辑后仍以 goal 提交
+              useChatStore.getState().removeQueued(sessionId, item.id);
+              chipRef.current?.focus();
+            }}
+            onViewSelection={(sels) => setViewingSels(sels)}
+          />
+        }
+      >
+          <ComposerCornerExpandButton
+            visible={showCornerToggle}
+            expanded={expanded}
+            archived={archived}
+            onToggle={toggleExpanded}
+          />
+          {/* @ 文件补全 — 与斜线菜单同位（仅工作区会话触发；上浮态卡内底栏上方弹出防顶穿标题栏）*/}
           {atOpen && (
             <AtFileMenu
               query={atQuery ?? ''}
               items={atItems}
               active={atActiveClamped}
               loading={atLoading}
+              inside={expanded}
               onActiveChange={setAtActive}
               onPick={acceptAt}
             />
           )}
-          {/* 斜线命令菜单 — 悬浮于输入卡片正上方（输入 / 唤起）*/}
+          {/* 斜线命令菜单 — 悬浮于输入卡片正上方（输入 / 唤起；上浮态同构锚定卡内底栏上方）*/}
           {slashOpen && (
             <SlashMenu
               items={slashMatches}
               active={slashActiveClamped}
               starting={starting}
+              inside={expanded}
               onActiveChange={setSlashActive}
               onPick={acceptSlash}
             />
           )}
-          {/* 图片附件 — 输入框内顶部缩略图（点击放大，悬停右上角 × 移除）*/}
+          {/* 图片附件 — 输入框内顶部缩略图（点击放大，悬停右上角 × 移除；右上角收放钮在位时预留 pr-11）*/}
           {images.length > 0 && (
-            <div className="flex flex-wrap gap-2 px-3 pb-1 pt-3">
+            <div className={imagesRowClass}>
               {images.map((a, i) => (
                 <ImageThumb
                   key={a.path}
@@ -1240,7 +1282,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             onFileClick={(p) => void requestFilePreviewWithFeedback(sessionId, p)}
             onFullCopyCut={onFullCopyCut}
             placeholder={composerPlaceholder}
-            className="no-scrollbar max-h-32 min-h-[3.25rem] overflow-y-auto px-4 pb-1 pt-3 text-body"
+            className={inputClass}
           />
 
           {/* oh-my-pi 魔法关键词提示 — 正文里的 ultrathink/orchestrate/workflowz
@@ -1278,12 +1320,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               goalActive={goalActive}
               goalCapable={showGoal}
               onToggleGoal={toggleGoalMode}
-              onExpand={() => {
-                // 先把原输入框的落点抓下来（焦点已移去菜单/外部时取记忆的最后
-                // 光标），再开弹窗 —— ExpandDialog 无落点时统一兜底到末尾。
-                expandCaretRef.current = chipRef.current?.caretTextOffset() ?? null;
-                setExpanded(true);
-              }}
+              expanded={expanded}
+              onExpand={toggleExpanded}
               onPickFiles={() => fileInputRef.current?.click()}
               onToolBlocked={setToolBlocked}
             />
@@ -1441,26 +1479,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               </Tip>
             )}
           </div>
-        </div>
-      </div>
-
-      {expanded && (
-        <ExpandDialog
-          value={text}
-          caret={expandCaretRef.current}
-          images={images}
-          onChange={setText}
-          onSend={() => {
-            setExpanded(false);
-            send();
-          }}
-          onClose={() => setExpanded(false)}
-          onOpenImage={setLightbox}
-          onRemoveImage={removeAttachment}
-          onPasteImages={handleImagePaste}
-          onDropFiles={addFiles}
-        />
-      )}
+      </ComposerExpandShell>
 
       {ctxFullOpen && (
         <CtxFullDialog
@@ -1496,7 +1515,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       {/* 切引擎预检判「全量装不下」时的决策框。常挂载（DialogFrame 契约：
           open 驱动 + 离场动画），自身读 store，不占 Composer 的本地 state。 */}
       <EngineSwitchOverDialog />
-    </div>
+    </>
   );
 }
 
@@ -3986,6 +4005,7 @@ export function AddMenu({
   goalCapable = true,
   onToggleGoal,
   className,
+  expanded = false,
   onExpand,
   onPickFiles,
   onToolBlocked,
@@ -4006,6 +4026,7 @@ export function AddMenu({
   goalCapable?: boolean;
   onToggleGoal?: () => void;
   className?: string;
+  expanded?: boolean;
   onExpand: () => void;
   onPickFiles: () => void;
   onToolBlocked: (support: Exclude<McpToolSupport, 'supported'>) => void;
@@ -4119,16 +4140,14 @@ export function AddMenu({
             <Paperclip size={13} className="text-ink-faint" />
             {t('addFiles')}
           </button>
-          <button
+          <AddMenuExpandItem
+            expanded={expanded}
+            className={item}
             onClick={() => {
               setOpen(false);
               onExpand();
             }}
-            className={item}
-          >
-            <Maximize2 size={13} className="text-ink-faint" />
-            {t('expandInput')}
-          </button>
+          />
           <Tip content={blockedHint} disabled={!blockedHint}>
             <button onClick={() => openControl('browser')} className={item + blockedCls}>
               <Globe size={13} className="text-ink-faint" />
@@ -4262,146 +4281,6 @@ export function AddMenu({
   );
 }
 
-// ----------------------------------------------------------- expand modal
-
-function ExpandDialog({
-  value,
-  caret = null,
-  images,
-  onChange,
-  onSend,
-  onClose,
-  onOpenImage,
-  onRemoveImage,
-  onPasteImages,
-  onDropFiles,
-}: {
-  value: string;
-  /** 打开瞬间原输入框的光标偏移（排除胶囊文本的纯文本坐标系；null = 无落点）。 */
-  caret?: number | null;
-  /** 图片草稿（与主输入框同一份 state；就地呈现在编辑区卡片内部顶端）。 */
-  images: Attachment[];
-  onChange: (v: string) => void;
-  onSend: () => void;
-  onClose: () => void;
-  /** 点缩略图 → 灯箱（索引即本行序号，多图可左右切换）。 */
-  onOpenImage: (index: number) => void;
-  /** 移除单张草稿（撤销预览 URL 与出列由调用方统一处理）。 */
-  onRemoveImage: (path: string) => void;
-  /** 剪贴板图片（Ctrl+V）：返回 true = 已处理，调用方阻止默认粘贴。 */
-  onPasteImages: (items: DataTransferItem[]) => boolean;
-  /** 拖入 / 选中的文件（图片进附件，其余插行内胶囊）。 */
-  onDropFiles: (files: File[]) => void;
-}): JSX.Element {
-  const t = useT();
-  const taRef = useRef<HTMLTextAreaElement>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
-  // 挂载时把光标落到原输入框的落点（缺省/越界 → 末尾）：layout 阶段执行，
-  // 先于绘制、与 autoFocus 同一提交，改掉 textarea 挂载「光标恒在开头」的
-  // 默认行为；只跑一次，之后用户打字不再被重置。
-  const caretAtMount = useRef(caret);
-  useLayoutEffect(() => {
-    const ta = taRef.current;
-    if (!ta) return;
-    // autoFocus 已在同一提交内聚焦（子节点先于本 layout effect）；这里再 focus
-    // 一次是幂等兜底：万一聚焦排在后面，先拿到焦点也能保证落点不被覆盖回开头。
-    ta.focus();
-    const len = ta.value.length;
-    const c = caretAtMount.current;
-    const pos = c == null || c < 0 || c > len ? len : c;
-    ta.setSelectionRange(pos, pos);
-  }, []);
-  return (
-    /* 编辑类弹窗：点击空白处不关闭（防误触丢失大输入框里填了一半的内容） */
-    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent">
-      <div
-        onClick={(e) => e.stopPropagation()}
-        onDrop={(e) => {
-          e.preventDefault();
-          const files = Array.from(e.dataTransfer.files);
-          if (files.length) onDropFiles(files);
-        }}
-        onDragOver={(e) => {
-          e.preventDefault();
-          e.dataTransfer.dropEffect = 'copy';
-        }}
-        className="flex h-[70vh] w-[780px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in"
-      >
-        <div className="mb-3 flex items-center justify-between">
-          <span className="text-sm font-semibold">{t('longInputTitle')}</span>
-          <button onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink">
-            <X size={16} />
-          </button>
-        </div>
-        {/* 编辑区卡片：图片草稿行钉在卡片内部顶端（与主输入卡同构：缩略图 56px、
-            自适应换行），textarea 铺满卡片剩余高度，附件栏不随长文滚动滚走。 */}
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-line bg-bg-input transition focus-within:border-accent">
-          {images.length > 0 && (
-            <div className="flex flex-wrap gap-2 px-3 pb-0.5 pt-3">
-              {images.map((a, i) => (
-                <ImageThumb
-                  key={a.path}
-                  att={a}
-                  onOpen={() => onOpenImage(i)}
-                  onRemove={() => onRemoveImage(a.path)}
-                />
-              ))}
-            </div>
-          )}
-          <textarea
-            ref={taRef}
-            autoFocus
-            value={value}
-            onChange={(e) => onChange(e.target.value)}
-            onPaste={(e) => {
-              if (onPasteImages(Array.from(e.clipboardData?.items ?? []))) e.preventDefault();
-            }}
-            className={`no-scrollbar min-h-0 flex-1 resize-none bg-transparent px-4 pb-3 text-body leading-6 outline-none ${images.length > 0 ? 'pt-1.5' : 'pt-3'}`}
-          />
-        </div>
-        <div className="mt-3 flex items-center justify-between gap-2">
-          {/* 图片入口：弹窗遮住主输入卡的拖拽区后，仍需可发现的加图通道
-              （拖拽与 Ctrl+V 之外）。非图片文件不入此口——行内胶囊在主输入卡里，
-              弹窗期间插进去用户看不见。 */}
-          <input
-            ref={fileRef}
-            type="file"
-            accept="image/*"
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              const list = Array.from(e.target.files ?? []);
-              if (list.length) onDropFiles(list);
-              e.target.value = '';
-            }}
-          />
-          <Tip content={t('addImage')}>
-            <button
-              onClick={() => fileRef.current?.click()}
-              aria-label={t('addImage')}
-              className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-            >
-              <ImageIcon size={15} />
-            </button>
-          </Tip>
-          <div className="flex gap-2">
-            <button onClick={onClose} className="rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover">
-              {t('close')}
-            </button>
-            <button
-              onClick={onSend}
-              disabled={!value.trim() && images.length === 0}
-              className="rounded-lg bg-accent px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
-            >
-              {t('send')}
-            </button>
-          </div>
-        </div>
-      </div>
-    </ColumnOverlay>
-  );
-}
-
 // ------------------------------------------------------------- primitives
 
 function IconBtn({
@@ -4454,13 +4333,7 @@ function Dropdown({
    * 不渲染遮罩，改用 取消 按钮 / Esc 关闭。 */
   overlay?: boolean;
 }): JSX.Element {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  useEscClose(true, onClose);
   // fixed 模式：按锚点按钮 rect 对齐（bottom-9 同款 36px 上移 + 4px 间隙 → bottom = r.top - 4）。
   const anchorStyle = (): React.CSSProperties => {
     const r = anchor?.getBoundingClientRect();

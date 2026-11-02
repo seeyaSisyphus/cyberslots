@@ -20,7 +20,6 @@ const CONTENT_DIALOGS: ReadonlyArray<readonly [string, string]> = [
   ['SkillProposalCard.tsx', '技能提案详情（Markdown / SKILL.md 源码）'],
   ['TowerRail.tsx', 'Tower 收件箱正文'],
   ['GlobalSearchDialog.tsx', '全局搜索结果列表'],
-  ['Composer.tsx', '长文编辑 ExpandDialog'],
   ['UndoConfirmDialog.tsx', '回退确认文件清单'],
   ['workspace/SessionWorkspaceDialog.tsx', '会话工作区目录管理'],
   ['WorkspaceDialog.tsx', '工作区新建 / 编辑'],
