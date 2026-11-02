@@ -9,9 +9,9 @@
 |---|---|---|---|---|
 | BP-ENG-004 | 工作流卡聚合用量把累计快照逐拍累加，卡头按结算顺序膨胀 | 15 | engine | 聚合行取成员累计快照只增不减（`Math.max`），时长才增量 |
 | BP-UI-005 | 弹窗遮罩手写 bg-black/*，浅色模式呈水泥灰/泥浆黑脏块 | 6 | ui | LayerSurface 作用域默认遮罩 + ui-guard U8 静态零容忍门禁 |
+| BP-RACE-002 | 墙钟/负载敏感断言在满载或插桩下随机假红，CI 红得没有信息量 | 5 | race | 假时钟/固定时间戳 + 墙钟断言取区间 + 显式 ≥60s 预算与有界轮询 |
 | BP-PROC-001 | 门禁 selftest 写了但没接进 CI，门禁瞎了没人知道 | 3 | process | run-gates 派生式可达性判据 + 摘除反例 |
 | BP-ENG-005 | 版本缓存作废后在途探测迟到写回，升级后仍显示「未安装」 | 2 | engine | 作废代数 + 在途结果不写回（`cliVersionProbe` / `engineConfigs`） |
-| BP-UI-007 | 中止后已停止下方残留半截 Working…，公告又误开在途 | 2 | ui | 尾行重绘与渲染共用真实可见性；会话公告不重开在途 |
 
 ## 活跃模式
 
@@ -28,7 +28,7 @@
 | BP-ENG-009 | 适配器构造被 `as any` 工厂半迁移，host/emit 错位致引擎起步即抛 | 1 | engine | 装配回唯一真源、参数逐位对齐；`as any` 构造由装配守卫拦截 | ✅ 静态守卫 | 2026-10-30 |
 | BP-SHARED-001 | 按码元截断劈开 UTF-16 代理对，孤立代理项毒死 codex 整行 | 1 | shared | 走 `@shared/text` 的 `cutEnd`/`cutText`/`cutTail`；侧车成对写出 | ✅ 契约 456 | 2026-10-30 |
 | BP-RACE-001 | 双端赛马终局/续跑判据各自手写，同一场次两端结论相反 | 1 | race | 判据收口 `@shared/race` + `raceRoleState` | ✅ 契约 250 | 2026-10-22 |
-| BP-RACE-002 | 墙钟敏感断言在负载下随机假红，CI 红得没有信息量 | 1 | race | 假时钟 `vi.setSystemTime` + 确定性推进 | ✅ 单测锚点 | 2026-10-22 |
+| BP-RACE-002 | 墙钟/负载敏感断言在满载或插桩下随机假红，CI 红得没有信息量 | 5 | race | 假时钟/固定时间戳 + 墙钟断言取区间 + 显式 ≥60s 预算与有界轮询 | ✅ 单测锚点 | 2026-11-02 |
 | BP-BROWSER-001 | 工具服务 body 上限按域不同，vision dataUrl 被 64KB 拦截 | 1 | browser | 每域 `maxBodyBytes`（vision 32MB / 其余 64KB） | ✅ 单测锚点 | 2026-10-22 |
 | BP-BROWSER-002 | 串行化 registry 的 transition 内重入自身，失败清理变永久死锁 | 1 | browser | 失败清理走 `stopCurrent`，禁止 transition 内重入；补 start reject 重试用例 | ✅ 单测锚点 | 2026-10-26 |
 | BP-BROWSER-003 | response 先到 request 迟到被误判重定向，响应面被清空 | 1 | browser | `partial` + 无 `redirectResponse` 走同跳补全，不递增 hop | ✅ 单测锚点 | 2026-10-26 |
@@ -37,8 +37,7 @@
 | BP-UI-001 | early return/条件块内调用 Hook，React #310 整树黑屏 | 1 | ui | Hook 顶层无条件执行 + `hooks-guard` | ✅ 静态守卫 | 2026-08-27 |
 | BP-PROC-001 | 门禁 selftest 写了但没接进 CI，门禁瞎了没人知道 | 3 | process | run-gates 派生式可达性判据 + 摘除反例 | ✅ 静态守卫 | 2026-10-22 |
 | BP-PROC-002 | 棘轮门禁只比数量，等量替换（修一条新增一条）永远不报警 | 1 | process | 基线保存稳定身份键（非行号），新增身份即红、删除允许收紧，补等量替换反例 | ✅ selftest | 2026-10-26 |
-| BP-PROC-003 | 提交只带消费方不带被依赖新模块，HEAD 快照编译失败 | 1 | process | 提交前对 `git archive HEAD` 快照跑四配置 tsc（工作区绿 ≠ HEAD 绿） | ✅ 手工锚点 | 2026-10-26 |
-| BP-PROC-004 | 提交未跑类型检查，空值解引用进 HEAD（TS18048）致快照编译红 | 1 | process | 提交前必跑 `npm run typecheck`；读可选字段一律可选链 | ✅ 手工锚点 | 2026-10-29 |
+| BP-PROC-004 | 提交前未在 HEAD 快照跑类型检查：漏带被依赖模块 / 空值解引用 | 2 | process | 提交前对 `git archive HEAD` 跑四配置 tsc（工作区绿 ≠ HEAD 绿）；可选字段一律可选链 | ✅ 手工锚点 | 2026-10-29 |
 | BP-UI-002 | 文件选择器 accept 用扩展名 token，`.ts`→video/mp2t 触发 Android 相册 | 1 | ui | accept 只列 MIME（共享表 + `text/*` 兜底），禁扩展名 token | ✅ 单测锚点 | 2026-10-22 |
 | BP-UI-003 | 手势结束宽限期误伤点击展开，贴底内容被顶出视口再上浮闪动 | 1 | ui | 手势层区分 tap/drag，点按同步释放触摸态并补齐流式漂移，由容器 RO 同帧钉底 | ✅ 单测锚点 | 2026-10-26 |
 | BP-UI-004 | 目录/清单未就绪时按空集回写配置，已存值被静默抹掉 | 1 | ui | 目录不可用时原样保留已存值，只有就绪才做有效性收敛 | ✅ 单测锚点 | 2026-10-26 |
@@ -47,6 +46,7 @@
 | BP-UI-007 | 中止后已停止下方残留半截 Working…，公告又误开在途 | 2 | ui | 尾行重绘与渲染共用真实可见性；会话公告不重开在途 | ✅ 单测锚点 | 2026-10-27 |
 | BP-UI-008 | TopRails 门控误收未呈现项，无内容时外框塌陷为 2px 灰线 | 1 | ui | railsActive 剔除未呈现项 + 外框挂载 empty:hidden 双重防御 | ✅ 单测锚点 | 2026-10-28 |
 | BP-UI-009 | 未就绪表单用 absolute 遮罩覆盖，内部控件 z-index 未 isolate 穿透显形 | 1 | ui | 等待态改条件分支渲染（`loading ? <BrandHero /> : <Form />`）+ 控件容器加 `isolate` | ✅ 单测锚点 | 2026-10-30 |
+| BP-UI-010 | 离场/防抖定时器在卸载或宿主能力缺失后仍执行，迟到回调污染状态 | 2 | ui | 定时器句柄 `useRef` + 卸载 cleanup；调宿主 API 前 `typeof fn === 'function'` | ✅ 单测锚点 | 2026-11-02 |
 
 ## 归档
 

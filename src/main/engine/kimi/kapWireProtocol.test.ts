@@ -1,3 +1,11 @@
+/**
+ * Kap wire 代际选路单测 —— 契约 505。
+ *
+ * 三层自证：服务端自报（`/meta` 的 major.minor）→ 握手能力（`server_hello.max_event_buffer_size`
+ * 是否存在）→ 入站帧自证（`transcript.*` / `interaction` / legacy 事件）。`unknown` 是显式
+ * 未决态：没探测到不等于旧版本，不得静默发 legacy 订阅；pre-release 的完整 semver 也不参与
+ * 大小比较（2.4.1-canary 不得被降级成 2.3）。
+ */
 import { describe, expect, it } from 'vitest';
 
 import {

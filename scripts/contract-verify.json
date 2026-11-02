@@ -194,6 +194,16 @@
         "src/main/engine/**"
       ]
     },
+    "505": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/kimi/kapWireProtocol.test.ts",
+        "src/main/engine/kimi/KimiKapAdapter.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/kimi/**"
+      ]
+    },
     "506": {
       "kind": "invariant",
       "verify": [
@@ -201,6 +211,23 @@
       ],
       "owner": [
         "src/main/engine/omp/OmpAdapter.ts"
+      ]
+    },
+    "507": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/composerExpand.test.ts",
+        "src/renderer/src/components/Composer.expandCaret.test.tsx",
+        "mobile/src/pages/SessionPage.expand.test.tsx"
+      ],
+      "owner": [
+        "src/shared/composerExpand.ts",
+        "src/renderer/src/components/ComposerExpandShell.tsx",
+        "src/renderer/src/hooks/useComposerExpand.ts",
+        "mobile/src/components/ComposerExpandShell.tsx",
+        "mobile/src/hooks/useComposerExpand.ts",
+        "src/renderer/src/components/Composer.tsx",
+        "mobile/src/pages/SessionPage.tsx"
       ]
     }
   }

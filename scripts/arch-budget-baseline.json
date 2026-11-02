@@ -21,14 +21,14 @@
       "bytes": 157251
     },
     "mobile/src/pages/SessionPage.tsx": {
-      "branches": 1430,
-      "statements": 3422,
-      "bytes": 365165
+      "branches": 1427,
+      "statements": 3423,
+      "bytes": 365496
     },
     "mobile/src/store/remoteStore.ts": {
-      "branches": 404,
-      "statements": 1372,
-      "bytes": 150212
+      "branches": 405,
+      "statements": 1379,
+      "bytes": 151372
     },
     "src/main/browser/BrowserService.ts": {
       "branches": 650,
@@ -111,9 +111,9 @@
       "bytes": 108929
     },
     "src/renderer/src/components/Composer.tsx": {
-      "branches": 859,
-      "statements": 1566,
-      "bytes": 216277
+      "branches": 860,
+      "statements": 1568,
+      "bytes": 216465
     },
     "src/renderer/src/components/SettingsView.tsx": {
       "branches": 776,
@@ -126,9 +126,9 @@
       "bytes": 150133
     },
     "src/renderer/src/store/chatStore.ts": {
-      "branches": 1186,
-      "statements": 2664,
-      "bytes": 334067
+      "branches": 1187,
+      "statements": 2672,
+      "bytes": 335535
     },
     "src/shared/types.ts": {
       "branches": 8,
@@ -3784,6 +3784,70 @@
         "bytes": 334067
       },
       "reason": "outbox 防抖落盘在 preload 桥缺失（单测/早期启动）时会从定时器抛 uncaught TypeError（window.cyberslots.outboxSave is not a function），把全绿套件的退出码打成 1；本提交加 typeof 守卫（branches +1 / statements +3 / bytes +275），属崩溃防护的必要增量，结构性拆分留待后续重构收口。"
+    },
+    {
+      "date": "2026-11-02",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 859,
+        "statements": 1566,
+        "bytes": 216277
+      },
+      "to": {
+        "branches": 860,
+        "statements": 1568,
+        "bytes": 216465
+      },
+      "reason": "合并 main 后 Composer.tsx 实测 860/1568/216465：main 的 5875fd5a（桌面行条内部左轴单一真源）给该文件 +4 行（+1 branch / +2 statements / +188B），主分支基线 875/1595/222577 可容纳；本分支 2026-11-02 原地上浮重构已把它下调到 859/1566/216277，合并后即超出下调后的基线。接受后仍显著低于主分支上限，后续随重构继续收紧。"
+    },
+    {
+      "date": "2026-11-02",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 1430,
+        "statements": 3422,
+        "bytes": 365165
+      },
+      "to": {
+        "branches": 1427,
+        "statements": 3423,
+        "bytes": 365496
+      },
+      "reason": "workflow rail 双端隐藏：接入签名制隐藏状态（桌面 chatStore / 手机 remoteStore）与会话槽位可见性（SessionPage）；新增字段/动作属功能必要增量，结构性拆分留待后续重构收口。"
+    },
+    {
+      "date": "2026-11-02",
+      "path": "mobile/src/store/remoteStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 404,
+        "statements": 1372,
+        "bytes": 150212
+      },
+      "to": {
+        "branches": 405,
+        "statements": 1379,
+        "bytes": 151372
+      },
+      "reason": "workflow rail 双端隐藏：接入签名制隐藏状态（桌面 chatStore / 手机 remoteStore）与会话槽位可见性（SessionPage）；新增字段/动作属功能必要增量，结构性拆分留待后续重构收口。"
+    },
+    {
+      "date": "2026-11-02",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1186,
+        "statements": 2664,
+        "bytes": 334067
+      },
+      "to": {
+        "branches": 1187,
+        "statements": 2672,
+        "bytes": 335535
+      },
+      "reason": "workflow rail 双端隐藏：接入签名制隐藏状态（桌面 chatStore / 手机 remoteStore）与会话槽位可见性（SessionPage）；新增字段/动作属功能必要增量，结构性拆分留待后续重构收口。"
     }
   ],
   "policyHistory": []

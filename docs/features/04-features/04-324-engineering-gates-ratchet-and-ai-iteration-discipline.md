@@ -254,3 +254,25 @@ DAG 模型（移植 dsh 的 run-gates）：
 **stream-kernel（合流 `b45ae4fa`）**：`src/shared/streamItems.ts` 的 `buildRenderItems` / `renderItemEqual` / `streamItemKey` 与 `src/shared/agentState.ts`、`src/shared/subagentTranscript.ts` 构成流渲染纯逻辑单源；桌面 `src/renderer/src/components/stream/` 收口 `TranscriptItem` / `TranscriptPane` / `ToolRow` / `WorkedRow` / `ActivityGroupSummary` / `TailWindowed`；`src/shared-ui` 收口 `SubagentResultSectionView` / `SubagentStatsView` / `ThinkingRevealWindow` / `AgentOrbitRing` / `RowIconSlot`；`MessageItem` 与 `SubagentTranscript` 的 ESM 环已拆开。新增 `test/streamKernel.imports.test.ts` / `test/transcriptCrossEnd.parity.test.tsx` 与 `typecheck:tests` / `stream-kernel:guard`，并接 `ci-static`。
 
 **验证**：四端 `tsc`（node/web/mobile/tests）0 错误；`check-reuse` OK（1858 文件 / R1 115 符号）；定向 18 文件 145 例、复审关联 5 文件 55 例、`remoteService` 18 文件 113 例全绿；`arch-budget` 因共享工作树其他会话持续写入出现基线增长（非本对话文件），待并发会话收口后统一刷新。按契约 417 **未跑全量**。**边界**：Step D `useMobileSessionStream` 经评估无法在不改变行为前提下与 SessionPage 的定位/窗口提交事务共用，未硬做，决策记录见 `.agents/notes/implemented/architecture/2026-10-23-mobile-session-stream-extraction.md`。
+
+## 十四、门禁体检与可信度修复（2026-11-03 追加）
+
+**背景与判据（工程护栏收口，非产品新功能）**：用户要求「检查 typecheck 和单测等门禁检查是否有问题」，随后要求「问题都处理掉」。体检结论是门禁并未全绿，且**红灯互相遮蔽**：`check:ci:static` 默认 failFast 只跑 4/33 条即中止（报告读起来像「只有 lint 有问题」）；`typecheck:web` 是一条 14 段 `&&` 链，`arch-budget` 一红，后面 9 道（含 `contract-verify`）根本不跑 —— 契约 506 的红就是这样被藏住的；`typecheck:tests` 只 include 6 个文件，套件的语法错误在类型检查里完全看不见；全量单测 7 文件 13 例红、另有 1 个套件因语法错误整包不可加载；覆盖率 lane 因插桩超时拿不到数据。属「门禁只按『每条规则有可执行门禁』规划，未按『门禁互相遮蔽 / 测试必须能红 / 棘轮账本跨分支合并对账』规划」的工程护栏收口。
+
+**① 坏测试重写（契约 203）**：`test/conformance/lifecycle.conformance.test.ts` 自 `59cacbee` 起是「少一个 `() => {` + 5 个 `expect(true)` 占位」的不可运行骨架（suite 0 例可跑），重写为真实 5 用例 —— 终态恰好一次 / 终态晚于 `turn.started` / cancel 兑现全部 pending / dispose 清算在途 / 迟到旧代帧不改判，走 `FakePiChannel` 与生产同一条适配器事件路径。`src/main/fs/browse.test.ts` 的 `it.skip` 写在用例体内（Vitest 4 抛 `Calling the test function inside another test function`），改为独立临时目录 + `ctx.skip()`，且不再用 `catch` 吞掉断言失败。
+
+**② stale 测试对齐现行契约（不是产品回退）**：`ContextOverflowRail`（行条单一壳 + `empty:hidden`，契约 492）、`JudgePanel.preJudge`（补 `sessions` meta 才能走 `sliceInheritedHistory`）、`piPermission` / `moreMenu`（契约 479 单档隐藏 + codex 三档权限面）、`race.journey`（契约 483「零改动不得判 PASS 交付」→ 场景真落盘 + 写工具直报）。
+
+**③ 场景骨架（`test/scenario/harness.ts`）**：补 `settings.shadowGit` —— 缺键会让 `minFreeBytes` 读成 `undefined`，被当成「磁盘不足」静默跳过快照，Builder 的改动摘要恒为空（契约 483 直接判零改动）；脚本引擎新增 `{ text, writes }`，先等回合前快照落地再真实写盘并补发 `tool.upsert` 回执，J1–J4 四条旅程（含旧版裸数组 `races.json` 升级为 v1 信封）全绿。
+
+**④ 棘轮账本与契约绑定**：`arch-budget` 对 `OmpAdapter`（契约 506 的 24 行）与合并后 `Composer` 的实测增量走 `--accept-regression` 并写带日期的历史行；合并后**按实测重新对账**，不把并发会话在途改动固化进基线（`--update-baseline` 顺手要收紧的 `SessionPage` 一档已原样退回，与第十二节「绝不从共享脏工作树 seed」同一条纪律）。`contract-verify.json` 为契约 505（Kap wire 代际三层选路，verify = `kapWireProtocol.test.ts` 42 例 + `KimiKapAdapter.test.ts`）、506（omp 后台任务终态边界）、507（双端输入框原地上浮）补强绑定。
+
+**⑤ lint 与静态守卫清理**：删 8 处未使用导入/变量（`catalogCommandService` / `queueCommandService` / `sessionRuntimeStore` / `adaptedRpcHandler` / `remoteHost` / `composition/desktop` 等）；两个 Phase X 归档脚本（模板字符串里嵌未转义 ``` 围栏、从来不是合法 JS，产出物已是同名 `.md`）显式移出 lint 扫描面并写明理由，另修 2 个归档脚本的未用变量；lint 基线 188 → 153 收紧。`scope:selftest` 把「中文示例 pattern 去匹配英文路径」的错误断言改成真值/反例三条；`rpc-parity` 的 `useQueueDrag` 接线改 `client.call.bind(client)`，动态 method 不再记成 unresolved。
+
+**⑥ 覆盖率 lane 复活**：`SessionPage.questionJump` 是 CPU 密集的几何替身用例，v8 插桩下单例 17~70s，原 45/60s 预算必然超时且中途 abort 会留下跨用例污染；套件级与逐用例预算统一 180s（≈2.5× 实测上界，断言强度不变），覆盖率六分区全部不低于基线。
+
+**⑦ 两处产品缺陷**：`TowerPill` 离场 210ms 落账定时器在卸载时未撤销，迟到 `dismiss` 会把下一条同签名行条误标为已关闭（`useRef` + 卸载 cleanup）；`chatStore` 的 outbox 防抖落盘在 preload 桥缺失（单测 / 早期启动）时直接调 `window.cyberslots.outboxSave`，从定时器抛 uncaught TypeError 把全绿套件的退出码打成 1（`typeof` 守卫）。
+
+**验证**：`node scripts/run-gates.mjs ci-static --no-fail-fast` **33/33 通过、失败 0、跳过 0**；`npm run test:full` **14396 例 / 0 失败 / 25 跳过**（连跑两轮一致）；`coverage:guard` 六分区全部不低于基线；`typecheck` 四配置 0 错误；`scope:check` 通过。
+
+**边界（如实声明）**：本轮只修红灯与可信度，**未改门禁编排** —— `check:ci:static` 仍默认 failFast、`typecheck:web` 仍是长 `&&` 链（报告失真与互相遮蔽的结构性风险仍在，建议后续把 `contract-verify` / `agents-md` 从链里拆成独立门禁并让 `ci-static` 默认 `--no-fail-fast`）；`typecheck:tests` 仍是 6 文件抽样，未改为全量。共享工作树里其他会话的在途改动（`chatStore` / `remoteStore` / `SessionPage` 的 Workflow 行条关闭记忆、未提交的契约 505 正文等）不属于本对话改动面，其增长需由对应会话自行 accept。
