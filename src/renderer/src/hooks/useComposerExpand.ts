@@ -1,8 +1,20 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 
-import { DESKTOP_INPUT_OVERFLOW_HEIGHT, isOverExpandLineThreshold } from '@shared/composerExpand';
+import {
+  COMPOSER_COLLAPSE_BASE_MS,
+  COMPOSER_COLLAPSE_MAX_MS,
+  COMPOSER_EXPAND_BASE_MS,
+  COMPOSER_EXPAND_EASE,
+  COMPOSER_EXPAND_MAX_MS,
+  computeComposerExpandDurationMs,
+  deriveComposerExpandPhase,
+  DESKTOP_INPUT_OVERFLOW_HEIGHT,
+  isOverExpandLineThreshold,
+  type ComposerExpandPhase,
+} from '@shared/composerExpand';
 import { latestLegacyEscapeOrder } from '../layers/escapeOrder';
 import { useLayerEscape } from '../layers/useLayerEscape';
+import { MOTION_HEIGHT, MOTION_HEIGHT_MAX, resolveMotionMs } from '../lib/motionTokens';
 import { useOverlayHostStore } from '../store/overlayHostStore';
 
 export interface UseComposerExpandOptions {
@@ -59,12 +71,21 @@ export function useComposerExpand({
   readOverflowRef.current = readScrollOverflow;
 
   // 切会话或进入已归档只读态时复位上浮态。
+  const prevSessionIdRef = useRef(sessionId);
   useEffect(() => {
+    if (prevSessionIdRef.current === sessionId) return;
+    prevSessionIdRef.current = sessionId;
+    if (slotRef.current) slotRef.current.dataset.composerInstant = '1';
     setExpanded(false);
   }, [sessionId]);
 
+  const prevDisabledRef = useRef(disabled);
   useEffect(() => {
-    if (disabled) setExpanded(false);
+    if (disabled && !prevDisabledRef.current) {
+      if (slotRef.current) slotRef.current.dataset.composerInstant = '1';
+      setExpanded(false);
+    }
+    prevDisabledRef.current = disabled;
   }, [disabled]);
 
   // 新的工具审批/提问到达（上升沿）自动收起，避免遮挡上方内联 PermissionSheet。
@@ -79,7 +100,11 @@ export function useComposerExpand({
   // 收缩态下实时更新软折行超阈值信号；展开态下冻结测量（此时高度已被 flex-1 拉满）。
   useLayoutEffect(() => {
     if (expanded) return;
+    const slotEl = slotRef.current;
+    const wasFloating = slotEl?.dataset.composerFloating === '1';
+    if (wasFloating && slotEl) slotEl.dataset.composerMeasure = '1';
     const over = readOverflowRef.current?.() ?? false;
+    if (wasFloating && slotEl) delete slotEl.dataset.composerMeasure;
     setScrollOverflow(over);
   }, [text, expanded]);
 
@@ -131,6 +156,171 @@ export function useComposerExpand({
     collapse,
     toggle,
     canEscapeCollapse,
+  };
+}
+
+/**
+ * 桌面端 Composer 原地上浮与收起高度插值状态机：
+ * - 展开/收起期间通过 `bottom: 0` 锚定底栏，仅插值外层像素 `height` 与毛玻璃遮罩 `opacity`；
+ * - 落定于 `expanded` 后清除内联 `height` 与 `transition`，交回纯 `inset-0`，保证窗口与右侧面板缩放 0ms 瞬时跟随；
+ * - 支持动画途中反向打断、会话切换瞬时复位与减动效配置同步。
+ */
+export function useComposerFloatMotion(
+  expanded: boolean,
+  slotRef: RefObject<HTMLDivElement>,
+): {
+  phase: ComposerExpandPhase;
+  floating: boolean;
+  backdropRef: RefObject<HTMLDivElement>;
+} {
+  const [visualPhase, setVisualPhase] = useState<ComposerExpandPhase>(() =>
+    expanded ? 'expanded' : 'collapsed',
+  );
+  const backdropRef = useRef<HTMLDivElement>(null);
+  const phase = deriveComposerExpandPhase(expanded, visualPhase);
+  const prevPhaseRef = useRef<ComposerExpandPhase>(phase);
+
+  useLayoutEffect(() => {
+    const slotEl = slotRef.current;
+    const backdropEl = backdropRef.current;
+    const prevPhase = prevPhaseRef.current;
+    prevPhaseRef.current = phase;
+    if (!slotEl) return;
+
+    if (phase === 'collapsed' || phase === 'expanded') {
+      delete slotEl.dataset.composerInstant;
+      slotEl.style.transition = '';
+      slotEl.style.height = '';
+      if (backdropEl) {
+        backdropEl.style.transition = '';
+        backdropEl.style.opacity = phase === 'expanded' ? '1' : '0';
+      }
+      return;
+    }
+
+    const isExpanding = phase === 'expanding';
+    if (slotEl.dataset.composerInstant === '1') {
+      delete slotEl.dataset.composerInstant;
+      slotEl.style.transition = '';
+      slotEl.style.height = '';
+      setVisualPhase(isExpanding ? 'expanded' : 'collapsed');
+      return;
+    }
+
+    const measureNaturalHeight = (): number => {
+      slotEl.dataset.composerMeasure = '1';
+      slotEl.style.transition = 'none';
+      slotEl.style.height = 'auto';
+      const h = slotEl.getBoundingClientRect().height;
+      delete slotEl.dataset.composerMeasure;
+      return h;
+    };
+
+    const hostEl = slotEl.parentElement;
+    const hostHeight = hostEl ? hostEl.clientHeight : 0;
+    const fromHeight = isExpanding
+      ? prevPhase === 'collapsing'
+        ? slotEl.getBoundingClientRect().height
+        : measureNaturalHeight()
+      : prevPhase === 'expanded'
+        ? hostHeight
+        : slotEl.getBoundingClientRect().height;
+    const toHeight = isExpanding ? hostHeight : measureNaturalHeight();
+    const fromOpacity = isExpanding
+      ? prevPhase === 'collapsing' && backdropEl
+        ? getComputedStyle(backdropEl).opacity || '0'
+        : '0'
+      : prevPhase === 'expanding' && backdropEl
+        ? getComputedStyle(backdropEl).opacity || '1'
+        : '1';
+    const toOpacity = isExpanding ? '1' : '0';
+
+    const reduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const baseMs = resolveMotionMs(
+      MOTION_HEIGHT,
+      isExpanding ? COMPOSER_EXPAND_BASE_MS : COMPOSER_COLLAPSE_BASE_MS,
+    );
+    const maxMs = resolveMotionMs(
+      MOTION_HEIGHT_MAX,
+      isExpanding ? COMPOSER_EXPAND_MAX_MS : COMPOSER_COLLAPSE_MAX_MS,
+    );
+    const durationMs = reduced
+      ? 0
+      : computeComposerExpandDurationMs(toHeight - fromHeight, isExpanding, baseMs, maxMs);
+
+    if (durationMs <= 0 || hostHeight <= 0) {
+      slotEl.style.transition = '';
+      slotEl.style.height = '';
+      if (backdropEl) {
+        backdropEl.style.transition = '';
+        backdropEl.style.opacity = toOpacity;
+      }
+      setVisualPhase(isExpanding ? 'expanded' : 'collapsed');
+      return;
+    }
+
+    setVisualPhase(phase);
+    const ease = `var(--ease-spring, ${COMPOSER_EXPAND_EASE})`;
+    slotEl.style.transition = 'none';
+    slotEl.style.height = `${fromHeight}px`;
+    if (backdropEl) {
+      backdropEl.style.transition = 'none';
+      backdropEl.style.opacity = fromOpacity;
+    }
+    void slotEl.offsetHeight;
+
+    slotEl.style.transition = `height ${durationMs}ms ${ease}`;
+    slotEl.style.height = `${toHeight}px`;
+    if (backdropEl) {
+      backdropEl.style.transition = `opacity ${durationMs}ms ${ease}`;
+      backdropEl.style.opacity = toOpacity;
+    }
+
+    let settled = false;
+    const settle = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      ro?.disconnect();
+      slotEl.removeEventListener('transitionend', onEnd);
+      slotEl.style.transition = '';
+      slotEl.style.height = '';
+      if (backdropEl) {
+        backdropEl.style.transition = '';
+        backdropEl.style.opacity = toOpacity;
+      }
+      setVisualPhase(isExpanding ? 'expanded' : 'collapsed');
+    };
+    const onEnd = (e: TransitionEvent): void => {
+      if (e.target !== slotEl || e.propertyName !== 'height') return;
+      settle();
+    };
+    slotEl.addEventListener('transitionend', onEnd);
+    const timer = setTimeout(settle, durationMs + 60);
+    const ro =
+      isExpanding && hostEl && typeof ResizeObserver === 'function'
+        ? new ResizeObserver(() => {
+            const nextH = hostEl.clientHeight;
+            if (nextH > 0) slotEl.style.height = `${nextH}px`;
+          })
+        : null;
+    ro?.observe(hostEl!);
+
+    return () => {
+      settled = true;
+      clearTimeout(timer);
+      ro?.disconnect();
+      slotEl.removeEventListener('transitionend', onEnd);
+    };
+  }, [phase, slotRef]);
+
+  return {
+    phase,
+    floating: phase !== 'collapsed',
+    backdropRef,
   };
 }
 

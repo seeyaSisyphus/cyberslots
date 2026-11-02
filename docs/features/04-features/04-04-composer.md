@@ -202,4 +202,37 @@
   - 新增 `mobile/src/pages/SessionPage.queueAlign.test.tsx` 与 `src/renderer/src/components/Composer.queueAlign.test.tsx` 专项守卫；
   - 契约 49 / 441 补充右侧操作列 `h-5 w-5` 定宽与 $x = \text{width} - 22.0\text{px}$ 中线公理。
 
+## 双端输入框「原地上浮放大」与平滑阻尼过渡动画（2026-11-03，功能设计遗漏与动效体验收口，契约 507）
+
+### 1. 架构演化（从双编辑器弹窗收敛为原地上浮）
+此前双端长文输入采用独立遮罩弹层/抽屉（桌面 `ExpandDialog`，移动端 `ExpandedInputSheet`），引发双编辑器分裂、行内文件/选区胶囊被拍平至文末、底栏操作区与模式开关阉割、移动端双 ref 与输入法重复闪烁等结构性缺陷。
+重构后将放大输入框降维为同一个 Composer 卡片的高度布局态（`expanded: boolean`）：
+- **共享纯逻辑（`src/shared/composerExpand.ts`）**：定义 `ComposerExpandPhase`（四态状态机）、`deriveComposerExpandPhase`、`isOverExpandLineThreshold`、`computeCollapsedInputHeight`、`resolveExpandedCaret` 及阻尼过渡时长计算；
+- **桌面端（`src/renderer/src/hooks/useComposerExpand.ts` / `ComposerExpandShell.tsx`）**：`ChipInput` 单实例原位上浮，底栏完整保留；右上角配备 1:1 正圆 `Maximize2 / Minimize2` 收放按钮（超过 3 行渐进浮现）；`AtFileMenu` 与 `SlashMenu` 上浮态内部锚定底栏上方，防顶穿标题栏；`Dropdown` 走 `useEscClose` 与全局层序无缝对齐；
+- **移动端（`mobile/src/hooks/useComposerExpand.ts` / `ComposerExpandShell.tsx`）**：单实例 `<textarea>` 原位上浮，底栏操作区与语音输入 100% 复用；`pointerdown` 防失焦确保软键盘全程常驻；系统返回手势（`useBackIntercept`，契约 59）优雅收起。
+
+### 2. 平滑阻尼高度过渡与软键盘瞬移同频（契约 507）
+用户反馈原地上浮重构后展开与收起为布尔值瞬切，缺乏平滑过渡；同时明确要求「软键盘弹出收起必须保持瞬移零迟滞」。
+
+- **四态状态机（`deriveComposerExpandPhase`）**：
+  覆盖 `collapsed ↔ expanding ↔ expanded ↔ collapsing`，严格支持动画途中随时反向打断（如展开中途点收起，立即从当前半空像素高度与透明度反向平滑回落，零闪断、零位置跳跃）。
+- **底栏锚定 + 像素高度精确插值**：
+  - 展开与收起动画期间，外层 slot 保持 `bottom: 0; max-height: 100%` 锁定底边（契约 139 平滑阻尼减速曲线 `cubic-bezier(0.32, 0.72, 0, 1)`，时长按行程高度差在 210ms ~ 300ms 自适应）；
+  - 同步挂载 `data-composer-measure="1"` 瞬时无约束测得自然收缩高度（含正文多行内容与图片附件草稿），作为精确的插值起点或终点；收起期间编辑框保持 `flex: 1 1 0%` 随外框等比平滑收缩，落定瞬间与静态文档流实现 0px 无缝契合。
+- **独立毛玻璃遮罩层**：
+  将 `backdrop-blur` 从 slot 容器剥离至同级独立的 `[data-composer-backdrop]` 节点，动画期仅对合成透明度 `opacity` 做淡入淡出（0 ↔ 1），避免逐帧缩放引发模糊纹理高频重光栅（契约 462），并根除祖先 `backdrop-filter` 对内部 `fixed` 弹层包含块的劫持。
+- **软键盘瞬移零延迟保持**：
+  - 静止收缩态（回车撑高）与落定后的 `expanded` 态（纯 `absolute inset-0`，清空内联 `height` 与 `transition`）均**零过渡属性**；
+  - 软键盘弹出/收起、窗口拖拽及右侧面板开合触发的视口高度变化全程 0ms 原生瞬时跟随；
+  - 展开动画过程中若软键盘突然弹出收缩宿主高度，`ResizeObserver` 同帧动态重定向目标高度，底边始终紧贴键盘顶边平滑入位。
+
+### 3. 验证与回归锚点
+- 定向测试覆盖：
+  - 桌面端 `src/renderer/src/components/Composer.expandCaret.test.tsx`（光标落点保真、文件胶囊拓扑保真、4 行浮现展开按钮、双向阻尼过渡动画与半途反向打断）；
+  - 桌面端 `src/renderer/src/components/Composer.expandAttachments.test.tsx`（图片附件、灯箱分级 Esc 拦截、粘贴图片）；
+  - 移动端 `mobile/src/pages/SessionPage.expand.test.tsx`（单实例复用、底栏发送自收起、双收起按钮、自适应高度、落点继承、图片缩略图、双向阻尼过渡与软键盘瞬移不变）；
+  - 移动端 `mobile/src/pages/SessionPage.photo.test.tsx`、`SessionPage.voice.test.tsx`（相册唤起与语音输入闭环）；
+  - 共享层 `src/shared/composerExpand.test.ts`（四态状态机流转、行数阈值扫描、落点夹紧、时长计算）；
+- 契约 203 能红自检：故意破坏状态推导与过渡清理，测试精确转红，还原后全绿。
+
 > [← 返回总览](../index.md)

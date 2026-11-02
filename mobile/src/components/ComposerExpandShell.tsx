@@ -1,6 +1,7 @@
 import type { KeyboardEvent, ReactNode, RefObject } from 'react';
 import { Maximize2, Minimize2 } from 'lucide-react';
 
+import { useMobileComposerFloatMotion } from '../hooks/useComposerExpand';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 
@@ -27,30 +28,47 @@ export function MobileComposerExpandShell({
   footerStatus: ReactNode;
   children: ReactNode;
 }): JSX.Element {
+  const { phase, floating, backdropRef } = useMobileComposerFloatMotion(expanded, slotRef);
+  const settledExpanded = phase === 'expanded';
   return (
     <>
-      {expanded && <div aria-hidden="true" className="shrink-0" style={{ height: collapsedSlotHeight }} />}
+      {floating && <div aria-hidden="true" className="shrink-0" style={{ height: collapsedSlotHeight }} />}
+      {floating && (
+        <div
+          ref={backdropRef}
+          aria-hidden="true"
+          data-composer-backdrop=""
+          className="pointer-events-none absolute inset-0 z-20"
+          style={{
+            background: 'color-mix(in srgb, var(--bg) 92%, transparent)',
+            backdropFilter: 'blur(12px)',
+            WebkitBackdropFilter: 'blur(12px)',
+          }}
+        />
+      )}
       <div
         ref={slotRef}
         data-composer-expanded={expanded ? '1' : undefined}
+        data-composer-floating={floating ? '1' : undefined}
+        data-composer-phase={phase}
         className={
-          expanded
+          settledExpanded
             ? 'absolute inset-0 z-20 flex flex-col px-3.5 pt-1.5'
-            : 'shrink-0 px-3.5 pt-1'
+            : floating
+              ? 'absolute inset-x-0 bottom-0 z-20 flex max-h-full flex-col px-3.5 pt-1.5'
+              : 'shrink-0 px-3.5 pt-1'
         }
         style={{
-          background: expanded ? 'color-mix(in srgb, var(--bg) 92%, transparent)' : undefined,
-          backdropFilter: expanded ? 'blur(12px)' : undefined,
-          WebkitBackdropFilter: expanded ? 'blur(12px)' : undefined,
           paddingBottom: 'max(6px, env(safe-area-inset-bottom, 0px))',
         }}
       >
-        {!expanded && topRails}
+        {!floating && topRails}
         {aboveCard}
         <div
-          className={`relative rounded-modal shadow-[0_2px_12px_rgba(0,0,0,0.04)] transition ${
-            expanded ? 'flex min-h-0 flex-1 flex-col' : ''
-          }`}
+          data-composer-card=""
+          className={`relative rounded-modal transition-shadow duration-200 ${
+            floating ? 'flex min-h-0 flex-1 flex-col' : ''
+          } ${expanded ? 'shadow-xl' : 'shadow-[0_2px_12px_rgba(0,0,0,0.04)]'}`}
           style={{
             border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)',
             background: 'var(--bg-input)',
@@ -58,7 +76,7 @@ export function MobileComposerExpandShell({
         >
           {children}
         </div>
-        {!expanded && footerStatus}
+        {footerStatus}
       </div>
     </>
   );
@@ -78,7 +96,7 @@ export function resolveMobileComposerViewProps(opts: {
   const padRight = opts.expanded && !opts.hasAttachmentRows ? 'pr-11' : 'pr-4';
   const padTop = opts.hasAttachmentRows ? 'pt-1.5' : 'pt-2.5';
   const sizing = opts.expanded
-    ? 'min-h-0 flex-1 text-[15px] leading-relaxed'
+    ? 'min-h-0 flex-1 text-[13.5px] leading-[20px]'
     : 'max-h-[82px] min-h-[52px] text-[13.5px] leading-[20px]';
   const textareaClass = `no-scrollbar w-full resize-none overflow-y-auto bg-transparent pl-[18px] ${padRight} ${padTop} pb-1 outline-none ${sizing}`;
   const enterKeyHint = opts.touch || opts.expanded ? 'enter' : 'send';

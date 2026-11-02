@@ -478,4 +478,112 @@ describe('SessionPage 输入框原地上浮放大', () => {
       host.remove();
     }
   });
+
+  it('上浮与收起平滑阻尼过渡，且软键盘弹出/收起保持瞬时跟随零过渡迟滞', async () => {
+    seedSession('s-expand-anim');
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    let roCallback: ResizeObserverCallback | null = null;
+    const OrigRO = globalThis.ResizeObserver;
+    class MockRO {
+      private cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb;
+        roCallback = cb;
+      }
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {
+        if (roCallback === this.cb) roCallback = null;
+      }
+    }
+    globalThis.ResizeObserver = MockRO as unknown as typeof ResizeObserver;
+
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-expand-anim" />);
+      });
+      await act(async () => { await sleep(40); });
+
+      const textarea = host.querySelector('textarea')!;
+      await act(async () => {
+        typeIntoTextarea(textarea, '第一行\n第二行\n第三行\n第四行');
+      });
+
+      const slot = host.querySelector<HTMLElement>('[data-composer-phase]')!;
+      const bodyCol = slot.parentElement!;
+      let hostHeight = 560;
+      Object.defineProperty(bodyCol, 'clientHeight', {
+        get: () => hostHeight,
+        configurable: true,
+      });
+      slot.getBoundingClientRect = () =>
+        ({
+          x: 0,
+          y: 0,
+          top: 0,
+          left: 0,
+          right: 390,
+          bottom: slot.dataset.composerMeasure === '1' ? 118 : 260,
+          width: 390,
+          height: slot.dataset.composerMeasure === '1' ? 118 : 260,
+          toJSON: () => ({}),
+        }) as DOMRect;
+
+      const fireHeightEnd = async (): Promise<void> => {
+        const ev = Object.assign(new Event('transitionend', { bubbles: true }), {
+          propertyName: 'height',
+        });
+        await act(async () => {
+          slot.dispatchEvent(ev);
+        });
+      };
+
+      // 1. 点击放大 → 进入 expanding 动画态，高度平滑插值向 560px，底边锚定 bottom-0
+      const expandBtn = host.querySelector<HTMLButtonElement>('button[aria-label="放大输入框"]')!;
+      await act(async () => { expandBtn.click(); });
+      expect(slot.dataset.composerPhase).toBe('expanding');
+      expect(slot.className).toContain('bottom-0');
+      expect(slot.className).toContain('max-h-full');
+      expect(slot.style.height).toBe('560px');
+      expect(slot.style.transition).toContain('cubic-bezier(0.32, 0.72, 0, 1)');
+      const backdrop = host.querySelector<HTMLElement>('[data-composer-backdrop]')!;
+      expect(backdrop.style.opacity).toBe('1');
+
+      // 2. 展开途中软键盘瞬时弹出（宿主高度 560 -> 340）：底边紧贴键盘，目标高度同帧重定向到 340px
+      hostHeight = 340;
+      await act(async () => {
+        roCallback?.([], {} as ResizeObserver);
+      });
+      expect(slot.style.height).toBe('340px');
+
+      // 3. 上浮过渡结束 → 落定为纯 inset-0 且清空 style.height / style.transition，软键盘后续开合 0ms 瞬移
+      await fireHeightEnd();
+      expect(slot.dataset.composerPhase).toBe('expanded');
+      expect(slot.className).toContain('inset-0');
+      expect(slot.style.height).toBe('');
+      expect(slot.style.transition).toBe('');
+
+      // 4. 点击收起 → 进入 collapsing 动画态平滑回落至收缩高度 118px，播完后回归静态流
+      const collapseBtn = host.querySelector<HTMLButtonElement>('button[aria-label="收起"]')!;
+      await act(async () => { collapseBtn.click(); });
+      expect(slot.dataset.composerPhase).toBe('collapsing');
+      expect(slot.dataset.composerFloating).toBe('1');
+      expect(slot.style.height).toBe('118px');
+      expect(slot.style.transition).toContain('cubic-bezier(0.32, 0.72, 0, 1)');
+      expect(backdrop.style.opacity).toBe('0');
+
+      await fireHeightEnd();
+      expect(slot.dataset.composerPhase).toBe('collapsed');
+      expect(slot.dataset.composerFloating).toBeUndefined();
+      expect(host.querySelector('[data-composer-backdrop]')).toBeNull();
+      expect(host.querySelector('textarea')).toBe(textarea);
+    } finally {
+      globalThis.ResizeObserver = OrigRO;
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
 });

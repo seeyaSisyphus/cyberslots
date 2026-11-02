@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  COMPOSER_COLLAPSE_BASE_MS,
+  COMPOSER_COLLAPSE_MAX_MS,
+  COMPOSER_EXPAND_BASE_MS,
+  COMPOSER_EXPAND_MAX_MS,
   computeCollapsedInputHeight,
+  computeComposerExpandDurationMs,
+  deriveComposerExpandPhase,
   EXPAND_LINE_THRESHOLD,
   hasMinLines,
   isOverExpandLineThreshold,
@@ -40,5 +46,32 @@ describe('composerExpand 纯规则', () => {
     expect(resolveExpandedCaret(10, { start: -3, end: 50 })).toEqual({ start: 0, end: 10 });
     expect(resolveExpandedCaret(10, { start: 6, end: 2 })).toEqual({ start: 6, end: 6 });
     expect(resolveExpandedCaret(-5, { start: 3, end: 3 })).toEqual({ start: 0, end: 0 });
+  });
+
+  it('deriveComposerExpandPhase 覆盖全 8 种状态组合与半途反向打断', () => {
+    expect(deriveComposerExpandPhase(false, 'collapsed')).toBe('collapsed');
+    expect(deriveComposerExpandPhase(true, 'collapsed')).toBe('expanding');
+    expect(deriveComposerExpandPhase(true, 'expanding')).toBe('expanding');
+    expect(deriveComposerExpandPhase(true, 'expanded')).toBe('expanded');
+    expect(deriveComposerExpandPhase(false, 'expanded')).toBe('collapsing');
+    expect(deriveComposerExpandPhase(false, 'collapsing')).toBe('collapsing');
+    // 半途反向打断：展开未落定时收起 → 立即进入收起；收起未落定时展开 → 立即进入展开
+    expect(deriveComposerExpandPhase(false, 'expanding')).toBe('collapsing');
+    expect(deriveComposerExpandPhase(true, 'collapsing')).toBe('expanding');
+  });
+
+  it('computeComposerExpandDurationMs 零位移或减动效 token 返回 0，有效行程线性补偿并封顶', () => {
+    expect(computeComposerExpandDurationMs(0, true)).toBe(0);
+    expect(computeComposerExpandDurationMs(0.4, false)).toBe(0);
+    expect(computeComposerExpandDurationMs(Number.NaN, true)).toBe(0);
+    expect(computeComposerExpandDurationMs(400, true, 1, 1)).toBe(0);
+
+    const expMid = computeComposerExpandDurationMs(360, true);
+    expect(expMid).toBe(COMPOSER_EXPAND_BASE_MS + 30);
+    expect(computeComposerExpandDurationMs(2000, true)).toBe(COMPOSER_EXPAND_MAX_MS);
+
+    const colMid = computeComposerExpandDurationMs(-240, false);
+    expect(colMid).toBe(COMPOSER_COLLAPSE_BASE_MS + 20);
+    expect(computeComposerExpandDurationMs(2000, false)).toBe(COMPOSER_COLLAPSE_MAX_MS);
   });
 });

@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 
 import {
+  COMPOSER_EXPAND_EASE,
   computeCollapsedInputHeight,
+  computeComposerExpandDurationMs,
+  deriveComposerExpandPhase,
   isOverExpandLineThreshold,
   MOBILE_INPUT_THREE_LINE_HEIGHT,
   resolveExpandedCaret,
   type CaretRange,
+  type ComposerExpandPhase,
 } from '@shared/composerExpand';
 import { useBackIntercept } from './useBackIntercept';
 
@@ -57,16 +61,24 @@ export function useComposerExpand({
     hint: null,
   });
 
-  // 切会话时复位展开态与上一会话的落点记忆。
+  // 切会话或进入只读态时瞬时复位展开态与上一会话的落点记忆（不播收起动画）。
+  const prevSessionIdRef = useRef(sessionId);
   useEffect(() => {
+    if (prevSessionIdRef.current === sessionId) return;
+    prevSessionIdRef.current = sessionId;
+    if (slotRef.current) slotRef.current.dataset.composerInstant = '1';
     setExpanded(false);
     inputCaretRef.current = null;
   }, [sessionId]);
 
+  const prevDisabledRef = useRef(disabled);
   useEffect(() => {
-    if (disabled) setExpanded(false);
+    if (disabled && !prevDisabledRef.current) {
+      if (slotRef.current) slotRef.current.dataset.composerInstant = '1';
+      setExpanded(false);
+    }
+    prevDisabledRef.current = disabled;
   }, [disabled]);
-
   const rememberInputCaret = useCallback((el: HTMLTextAreaElement): void => {
     const start = typeof el.selectionStart === 'number' ? el.selectionStart : 0;
     const end = typeof el.selectionEnd === 'number' ? el.selectionEnd : start;
@@ -82,13 +94,23 @@ export function useComposerExpand({
       return;
     }
     const prevScrollTop = el.scrollTop;
+    const prevFlex = el.style.flex;
+    const prevMinH = el.style.minHeight;
+    const prevMaxH = el.style.maxHeight;
+    el.style.flex = 'none';
+    el.style.minHeight = '0px';
+    el.style.maxHeight = 'none';
     el.style.height = 'auto';
-    const nextHeight = computeCollapsedInputHeight(el.scrollHeight);
+    const rawScrollHeight = el.scrollHeight;
+    el.style.flex = prevFlex;
+    el.style.minHeight = prevMinH;
+    el.style.maxHeight = prevMaxH;
+    const nextHeight = computeCollapsedInputHeight(rawScrollHeight);
     el.style.height = `${nextHeight}px`;
     if (prevScrollTop > 0) {
       el.scrollTop = prevScrollTop;
     }
-    setScrollOverThree(el.scrollHeight > MOBILE_INPUT_THREE_LINE_HEIGHT);
+    setScrollOverThree(rawScrollHeight > MOBILE_INPUT_THREE_LINE_HEIGHT);
   }, [expanded, inputRef]);
 
   useLayoutEffect(() => {
@@ -168,5 +190,168 @@ export function useComposerExpand({
     expand,
     collapse,
     toggle,
+  };
+}
+
+/**
+ * 移动端输入框原地上浮与收起过渡状态机：
+ * - 动画期间底边锁定 `bottom: 0`（紧贴软键盘/安全区），仅插值外层像素 `height` 与毛玻璃背景 `opacity`；
+ * - 展开途中若软键盘瞬时弹出收缩父容器，`bottom: 0` 与 `max-h-full` 同帧跟手，ResizeObserver 同步重定向目标高度；
+ * - 落定于 `expanded` 后清除内联 `height` 与 `transition`，交回纯 `inset-0`，软键盘开合保持 0ms 瞬移不变。
+ */
+export function useMobileComposerFloatMotion(
+  expanded: boolean,
+  slotRef: RefObject<HTMLDivElement>,
+): {
+  phase: ComposerExpandPhase;
+  floating: boolean;
+  backdropRef: RefObject<HTMLDivElement>;
+} {
+  const [visualPhase, setVisualPhase] = useState<ComposerExpandPhase>(() =>
+    expanded ? 'expanded' : 'collapsed',
+  );
+  const backdropRef = useRef<HTMLDivElement>(null);
+  const phase = deriveComposerExpandPhase(expanded, visualPhase);
+  const prevPhaseRef = useRef<ComposerExpandPhase>(phase);
+
+  useLayoutEffect(() => {
+    const slotEl = slotRef.current;
+    const backdropEl = backdropRef.current;
+    const prevPhase = prevPhaseRef.current;
+    prevPhaseRef.current = phase;
+    if (!slotEl) return;
+
+    if (phase === 'collapsed' || phase === 'expanded') {
+      delete slotEl.dataset.composerInstant;
+      slotEl.style.transition = '';
+      slotEl.style.height = '';
+      if (backdropEl) {
+        backdropEl.style.transition = '';
+        backdropEl.style.opacity = phase === 'expanded' ? '1' : '0';
+      }
+      return;
+    }
+
+    const isExpanding = phase === 'expanding';
+    if (slotEl.dataset.composerInstant === '1') {
+      delete slotEl.dataset.composerInstant;
+      slotEl.style.transition = '';
+      slotEl.style.height = '';
+      setVisualPhase(isExpanding ? 'expanded' : 'collapsed');
+      return;
+    }
+
+    const measureNaturalHeight = (): number => {
+      slotEl.dataset.composerMeasure = '1';
+      slotEl.style.transition = 'none';
+      slotEl.style.height = 'auto';
+      const ta = slotEl.querySelector<HTMLTextAreaElement>('textarea');
+      const hadInlineHeight = !!ta?.style.height;
+      if (ta && !hadInlineHeight) {
+        ta.style.height = 'auto';
+        ta.style.height = `${computeCollapsedInputHeight(ta.scrollHeight)}px`;
+      }
+      const h = slotEl.getBoundingClientRect().height;
+      if (ta && !hadInlineHeight) {
+        ta.style.height = '';
+      }
+      delete slotEl.dataset.composerMeasure;
+      return h;
+    };
+
+    const hostEl = slotEl.parentElement;
+    const hostHeight = hostEl ? hostEl.clientHeight : 0;
+    const fromHeight = isExpanding
+      ? prevPhase === 'collapsing'
+        ? slotEl.getBoundingClientRect().height
+        : measureNaturalHeight()
+      : prevPhase === 'expanded'
+        ? hostHeight
+        : slotEl.getBoundingClientRect().height;
+    const toHeight = isExpanding ? hostHeight : measureNaturalHeight();
+    const fromOpacity = isExpanding
+      ? prevPhase === 'collapsing' && backdropEl
+        ? getComputedStyle(backdropEl).opacity || '0'
+        : '0'
+      : prevPhase === 'expanding' && backdropEl
+        ? getComputedStyle(backdropEl).opacity || '1'
+        : '1';
+    const toOpacity = isExpanding ? '1' : '0';
+
+    const reduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const durationMs = reduced ? 0 : computeComposerExpandDurationMs(toHeight - fromHeight, isExpanding);
+
+    if (durationMs <= 0 || hostHeight <= 0) {
+      slotEl.style.transition = '';
+      slotEl.style.height = '';
+      if (backdropEl) {
+        backdropEl.style.transition = '';
+        backdropEl.style.opacity = toOpacity;
+      }
+      setVisualPhase(isExpanding ? 'expanded' : 'collapsed');
+      return;
+    }
+
+    setVisualPhase(phase);
+    slotEl.style.transition = 'none';
+    slotEl.style.height = `${fromHeight}px`;
+    if (backdropEl) {
+      backdropEl.style.transition = 'none';
+      backdropEl.style.opacity = fromOpacity;
+    }
+    void slotEl.offsetHeight;
+
+    slotEl.style.transition = `height ${durationMs}ms ${COMPOSER_EXPAND_EASE}`;
+    slotEl.style.height = `${toHeight}px`;
+    if (backdropEl) {
+      backdropEl.style.transition = `opacity ${durationMs}ms ${COMPOSER_EXPAND_EASE}`;
+      backdropEl.style.opacity = toOpacity;
+    }
+
+    let settled = false;
+    const settle = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      ro?.disconnect();
+      slotEl.removeEventListener('transitionend', onEnd);
+      slotEl.style.transition = '';
+      slotEl.style.height = '';
+      if (backdropEl) {
+        backdropEl.style.transition = '';
+        backdropEl.style.opacity = toOpacity;
+      }
+      setVisualPhase(isExpanding ? 'expanded' : 'collapsed');
+    };
+    const onEnd = (e: TransitionEvent): void => {
+      if (e.target !== slotEl || e.propertyName !== 'height') return;
+      settle();
+    };
+    slotEl.addEventListener('transitionend', onEnd);
+    const timer = setTimeout(settle, durationMs + 60);
+    const ro =
+      isExpanding && hostEl && typeof ResizeObserver === 'function'
+        ? new ResizeObserver(() => {
+            const nextH = hostEl.clientHeight;
+            if (nextH > 0) slotEl.style.height = `${nextH}px`;
+          })
+        : null;
+    ro?.observe(hostEl!);
+
+    return () => {
+      settled = true;
+      clearTimeout(timer);
+      ro?.disconnect();
+      slotEl.removeEventListener('transitionend', onEnd);
+    };
+  }, [phase, slotRef]);
+
+  return {
+    phase,
+    floating: phase !== 'collapsed',
+    backdropRef,
   };
 }

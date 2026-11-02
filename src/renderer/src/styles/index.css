@@ -2622,6 +2622,27 @@ input[type='number']::-webkit-inner-spin-button {
   from { opacity: 1; transform: scale(1) translate(0, 0); }
   to   { opacity: 0; transform: scale(0.96) translate(var(--tip-dx, 0), var(--tip-dy, 0)); }
 }
+
+/* ============ 输入框原地上浮与收起过渡（ComposerExpandShell） ============
+   仅在显式上浮/收起动画期让编辑宿主随外框 flex 高度逐帧伸缩，底栏锚定在底边零跳变；
+   同步测量目标收缩高度（data-composer-measure='1'）时恢复固有收缩尺寸以精确取数。 */
+[data-composer-floating='1']:not([data-composer-measure='1']) [data-composer-input] {
+  min-height: 0;
+  max-height: none;
+  flex: 1 1 0%;
+}
+
+[data-composer-measure='1'] [data-composer-frame],
+[data-composer-measure='1'] [data-composer-card] {
+  flex: 0 0 auto;
+}
+
+[data-composer-measure='1'] [data-composer-input] {
+  flex: 0 0 auto;
+  min-height: 3.25rem;
+  max-height: 8rem;
+}
+
 /* ============ 契约 270：.truncate 轴向解耦（单一真源，勿下沉进 @layer） ============
    Tailwind 的 `.truncate` = overflow: hidden + text-overflow: ellipsis + nowrap。
    其中 `overflow: hidden` 会在行盒底边建立贴底裁剪矩形，把西文降部（g/j/p/q/y 的尾巴）
