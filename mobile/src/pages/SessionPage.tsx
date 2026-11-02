@@ -4929,7 +4929,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     hasSession: !!session,
     connState,
     moveQueued,
-    call: (method, params, timeoutMs) => client.call(method, params, timeoutMs),
+    call: client.call.bind(client),
     showToast,
     refreshQueuedSnapshot,
   });

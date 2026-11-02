@@ -42,7 +42,14 @@ export interface QueueDragOptions {
   hasSession: boolean;
   connState: QueueConnState;
   moveQueued: (sessionId: string, from: number, to: number) => void;
-  /** 已绑定的 RPC 调用（hook 不依赖 this）。 */
+  /**
+   * 已绑定的 RPC 调用（hook 不依赖 this）。
+   *
+   * 接线方必须交 `client.call.bind(client)`，**不要**再包一层
+   * `(method, ...) => client.call(method, ...)`：动态 method 的转发会让
+   * rpc-wire 门禁无法静态解析调用面（记成 unresolved），而真正的调用点
+   * （下面的 `call('session.moveQueued', …)`）本来就是可解析的字面量。
+   */
   call: (
     method: string,
     params: { sessionId: string; id: string; to: number },
