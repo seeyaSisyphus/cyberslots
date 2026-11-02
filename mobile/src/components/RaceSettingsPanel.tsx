@@ -6,6 +6,7 @@ import { BrandSpinner } from './BrandSpinner';
 import { RaceRoleConfigList } from './race/RaceRoleConfigList';
 import { MobileSelect, type SelectOption } from './SelectSheet';
 import { Segmented } from './Segmented';
+import { SettingGroup, SettingRow } from './SettingRow';
 import { haptics } from '../services/haptics';
 import { useT, type MobileMsgKey } from '../i18n';
 import type {
@@ -35,25 +36,6 @@ function Section({ title, children }: { title: string; children: ReactNode }): J
   );
 }
 
-function Group({ children }: { children: ReactNode }): JSX.Element {
-  return (
-    <div className="divide-y divide-[color-mix(in_srgb,var(--line)_40%,transparent)] overflow-hidden rounded-2xl bg-bg-panel/75">
-      {children}
-    </div>
-  );
-}
-
-function Row({ label, hint, children }: { label: string; hint?: string; children: ReactNode }): JSX.Element {
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
-      <div className="min-w-0 flex-1">
-        <div className="text-[13px] font-medium leading-snug text-ink">{label}</div>
-        {hint && <div className="mt-0.5 text-[11.5px] leading-normal text-ink-faint">{hint}</div>}
-      </div>
-      <div className="shrink-0">{children}</div>
-    </div>
-  );
-}
 
 function Toggle({ checked, onChange }: { checked: boolean; onChange: (value: boolean) => void }): JSX.Element {
   return (
@@ -160,13 +142,12 @@ export function RaceSettingsPanel({
         </div>
       )}
       <Section title={t('raceLineup')}>
-        <Group>
-          <Row label={t('raceEnableCDefault')} hint={t('raceEnableCHint')}>
+        <SettingGroup>
+          <SettingRow label={t('raceEnableCDefault')}>
             <Toggle checked={race.enableRacerC} onChange={(enableRacerC) => commit({ race: { enableRacerC } })} />
-          </Row>
+          </SettingRow>
           <div className="px-4 py-3">
             <div className="text-[13px] font-medium leading-snug text-ink">{t('racePreJudgeDefaultMode')}</div>
-            <div className="mt-0.5 text-[11.5px] leading-normal text-ink-faint">{t('racePreJudgeDefaultModeHint')}</div>
             <Segmented
               fullWidth
               className="mt-2.5 w-full"
@@ -181,7 +162,7 @@ export function RaceSettingsPanel({
             />
           </div>
           {currentMode === 'designate' && (
-            <Row label={t('raceFireDesignateStrategy')}>
+            <SettingRow label={t('raceFireDesignateStrategy')}>
               <MobileSelect<RemoteRaceAdoptStrategy>
                 title={t('raceFireDesignateStrategy')}
                 value={race.defaultDesignateStrategy ?? 'adoptA'}
@@ -190,9 +171,9 @@ export function RaceSettingsPanel({
                 textOverflow="fade"
                 className="w-full min-w-[170px] max-w-[220px]"
               />
-            </Row>
+            </SettingRow>
           )}
-        </Group>
+        </SettingGroup>
       </Section>
 
       <Section title={t('raceRoleDefaults')}>
@@ -209,7 +190,6 @@ export function RaceSettingsPanel({
             commit({ race: { roles: { [role]: patch as Partial<RemoteRaceRoleDefault> } } })
           }
         />
-        <p className="mt-2 px-1 text-[11.5px] leading-5 text-ink-faint">{t('racePaneHint')}</p>
       </Section>
     </>
   );

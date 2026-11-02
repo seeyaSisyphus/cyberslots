@@ -8,6 +8,7 @@ import { hiddenModelSlugs, modelProviderLabel, withCurrent, type ModelOption } f
 import { useChatStore } from '../store/chatStore';
 import { useEscClose } from '../hooks/useEscClose';
 import { Tip } from './Tip';
+import { SettingInfoTip } from './SettingRow';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { useT, subagentInheritLabel } from '../i18n';
@@ -115,16 +116,15 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
   const hidden = hiddenModelSlugs(settings, engine);
 
   return (
-    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3">
-      <div className="mb-1 flex items-center gap-2">
+    <div data-settings-row data-settings-hint={t('subagentRoleSettingsHint')} className="group/row rounded-xl border border-line bg-bg-panel px-4 py-3">
+      <div className="mb-2 flex items-center gap-1.5">
         <Settings2 size={14} className="shrink-0 text-ink-faint" />
         <span className="text-[13px] font-semibold">{t('subagentRoleSettingsTitle')}</span>
+        <SettingInfoTip content={t('subagentRoleSettingsHint')} />
         <span className="ml-auto shrink-0 rounded-md bg-bg-hover px-1.5 py-0.5 text-[10px] text-ink-faint">
           {t('subagentScopeEngineDefault')}
         </span>
       </div>
-      <p className="mb-3 text-[11px] leading-5 text-ink-faint">{t('subagentRoleSettingsHint')}</p>
-      {(engine === 'omp') && <p className="mb-3 text-[10.5px] leading-4 text-warn">{t('ompSubagentRoleHint')}</p>}
       <EngineBuiltinAgentsBlock engine={engine} />
       {/* 下发证据档：ack = 引擎回执（确认生效），assumed = 未回执/被拒（按投递处理）。
           没有档位就不渲染（未下发过 vs 引擎不支持回执，不编造）。 */}
@@ -291,15 +291,15 @@ export function KimiSubagentCard({ snap }: { snap?: EngineConfigsSnapshot | null
     void saveSettings({ kimiSubagentModel: { ...cfg, ...p } });
   };
   return (
-    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3">
-      <div className="mb-1 flex items-center gap-2">
+    <div data-settings-row data-settings-hint={t('kimiSubagentCardHint')} className="group/row rounded-xl border border-line bg-bg-panel px-4 py-3">
+      <div className="mb-2.5 flex items-center gap-1.5">
         <Settings2 size={14} className="shrink-0 text-ink-faint" />
         <span className="text-[13px] font-semibold">{t('kimiSubagentCardTitle')}</span>
+        <SettingInfoTip content={t('kimiSubagentCardHint')} />
         <span className="ml-auto shrink-0 rounded-md bg-bg-hover px-1.5 py-0.5 text-[10px] text-ink-faint">
           {t('subagentScopeEngine')}
         </span>
       </div>
-      <p className="mb-3 text-[11px] leading-5 text-ink-faint">{t('kimiSubagentCardHint')}</p>
       <div className="space-y-2.5">
         <label className="flex items-center gap-2">
           <span className="w-28 shrink-0 text-[12px] text-ink-soft">{t('subagentRoleModel')}</span>
@@ -325,7 +325,6 @@ export function KimiSubagentCard({ snap }: { snap?: EngineConfigsSnapshot | null
           <input type="checkbox" disabled={cfg.model === 'inherit'} checked={cfg.model !== 'inherit' && cfg.force} onChange={(e) => patch({ force: e.target.checked })} />
           <span className="text-[12px] text-ink-soft">{t('kimiSubagentForce')}</span>
         </label>
-        {cfg.model !== 'inherit' && cfg.force && <p className="text-[10.5px] leading-4 text-warn">{t('kimiSubagentForceHint')}</p>}
         {/* 生效状态：还在跑的 kimi 会话会挡着 server 换代；外部实例接管则明确说未应用。 */}
         {applyPending > 0 && (
           <p className="flex items-center gap-1.5 text-[11px] leading-5 text-ink-faint">
@@ -474,20 +473,20 @@ function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Elemen
     void saveSettings({ subagentRoles: { [engine]: nextRows } });
   };
   return (
-    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3">
-      <div className="mb-1 flex items-center gap-2">
+    <div
+      data-settings-row
+      data-settings-hint={engine === 'omp' ? `${t('builtinSubagentHint')} ${t('builtinSubagentOmpHint')}` : t('builtinSubagentHint')}
+      className="group/row rounded-xl border border-line bg-bg-panel px-4 py-3"
+    >
+      <div className="mb-2.5 flex items-center gap-1.5">
         <Settings2 size={14} className="shrink-0 text-ink-faint" />
         <span className="text-[13px] font-semibold">{t('subagentRoleSettingsTitle')}</span>
+        <SettingInfoTip content={engine === 'omp' ? `${t('builtinSubagentHint')} ${t('builtinSubagentOmpHint')}` : t('builtinSubagentHint')} />
         {/* 作用域 chip：一眼区分「只影响本对话」与「影响整个引擎」。 */}
         <span className="ml-auto shrink-0 rounded-md bg-bg-hover px-1.5 py-0.5 text-[10px] text-ink-faint">
           {subagentScope === 'global' ? t('subagentScopeEngine') : t('subagentScopeEngineDefault')}
         </span>
       </div>
-      <p className="mb-3 text-[11px] leading-5 text-ink-faint">{t('builtinSubagentHint')}</p>
-      {/* omp 专属：@smol/@slow 档位语义，别的引擎不适用（勿无条件渲染）。 */}
-      {(engine === 'omp') && (
-        <p className="mb-3 text-[11px] leading-5 text-ink-faint">{t('builtinSubagentOmpHint')}</p>
-      )}
       {/* 引擎级作用域警示：仅 scope='global' 的引擎（opencode）渲染 —— codex/omp 是
           会话作用域，改动只影响本对话，文案不适用。 */}
       {subagentCapability(engine)?.scope === 'global' && (

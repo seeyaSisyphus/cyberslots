@@ -18,6 +18,7 @@ import { useT } from '../i18n';
 import { confirmAction } from '../store/confirmStore';
 import { useChatStore } from '../store/chatStore';
 import { Section, Segmented, Toggle } from './SettingsView';
+import { SettingGroup, SettingInfoTip, SettingRow } from './SettingRow';
 import { IconButton } from './IconButton';
 import { Select } from './Select';
 
@@ -171,13 +172,11 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
   };
 
   return (
-    <div className="space-y-7">
+    <div className="space-y-6">
       {/* 通用 */}
       <Section title={t('settingsGeneral')}>
-        <div className="rounded-xl border border-line px-4 py-3">
-          <div className="text-ui font-medium">{t('webSetUrlOpen')}</div>
-          <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webSetUrlOpenHint')}</div>
-          <div className="mt-2">
+        <SettingGroup>
+          <SettingRow label={t('webSetUrlOpen')}>
             <Segmented
               value={browser.urlOpenPreference}
               options={[
@@ -187,44 +186,44 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
               ]}
               onChange={(v) => patch({ urlOpenPreference: v as WebBrowserSettings['urlOpenPreference'] })}
             />
-          </div>
-        </div>
+          </SettingRow>
 
-        <div className="mt-3 rounded-xl border border-line px-4 py-3">
-          <div className="text-ui font-medium">{t('webSecPermissions')}</div>
-          <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webSecPermissionsHint')}</div>
-          <div className="mt-2 space-y-2">
-            {PERMISSION_ROWS.map((row) => (
-              <div key={row.id} className="flex items-center justify-between gap-3">
-                <span className="min-w-0 flex-1 truncate text-[12px] text-ink-soft">{t(row.labelKey)}</span>
-                <Segmented
-                  value={browser.permissions?.[row.id] ?? 'ask'}
-                  options={[
-                    { id: 'allow', label: t('webPermAllow') },
-                    { id: 'ask', label: t('webPermAsk') },
-                    { id: 'deny', label: t('webPermDeny') },
-                  ]}
-                  onChange={(v) => patch({ permissions: { ...(browser.permissions ?? {}), [row.id]: v as WebPermissionPolicy } })}
-                />
+          <SettingRow
+            label={t('webSecPermissions')}
+            hint={t('webSecPermissionsHint')}
+            extra={
+              <div className="space-y-2">
+                {PERMISSION_ROWS.map((row) => (
+                  <div key={row.id} className="flex items-center justify-between gap-3">
+                    <span className="min-w-0 flex-1 truncate text-[12px] text-ink-soft">{t(row.labelKey)}</span>
+                    <Segmented
+                      value={browser.permissions?.[row.id] ?? 'ask'}
+                      options={[
+                        { id: 'allow', label: t('webPermAllow') },
+                        { id: 'ask', label: t('webPermAsk') },
+                        { id: 'deny', label: t('webPermDeny') },
+                      ]}
+                      onChange={(v) => patch({ permissions: { ...(browser.permissions ?? {}), [row.id]: v as WebPermissionPolicy } })}
+                    />
+                  </div>
+                ))}
               </div>
-            ))}
-          </div>
-        </div>
+            }
+          />
 
-        <div className="mt-3 flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
-          <div className="min-w-0 flex-1">
-            <div className="text-ui font-medium">{t('webSetPageNotify')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webSetPageNotifyHint')}</div>
-          </div>
-          <Toggle checked={browser.pageNotifications} onChange={(v) => patch({ pageNotifications: v })} />
-        </div>
+          <SettingRow label={t('webSetPageNotify')} hint={t('webSetPageNotifyHint')}>
+            <Toggle checked={browser.pageNotifications} onChange={(v) => patch({ pageNotifications: v })} />
+          </SettingRow>
+        </SettingGroup>
       </Section>
 
       {/* Chrome 数据导入（历史 → 地址栏建议；书签 → 内置浏览器书签条） */}
       <Section title={t('webChromeImportSection')}>
-        <div className="rounded-xl border border-line px-4 py-3">
-          <div className="text-ui font-medium">{t('webChromeImportSource')}</div>
-          <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webChromeImportHint')}</div>
+        <div data-settings-row data-settings-hint={`${t('webChromeImportHint')} ${t('webChromeImportPrivacy')}`} className="group/row rounded-xl border border-line bg-bg-panel/40 px-4 py-3">
+          <div className="flex items-center gap-1 text-ui font-medium">
+            <span>{t('webChromeImportSource')}</span>
+            <SettingInfoTip content={`${t('webChromeImportHint')} ${t('webChromeImportPrivacy')}`} />
+          </div>
           <Select
             value={chromeProfileId}
             onChange={(v) => setChromeProfileId(v)}
@@ -272,27 +271,21 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
               {importMsg.text}
             </div>
           )}
-          <div className="mt-2 text-[11px] leading-5 text-ink-faint">{t('webChromeImportPrivacy')}</div>
         </div>
       </Section>
 
       {/* 密码（V2 密码管理器） */}
       <Section title={t('webSecPassword')}>
         <div className="space-y-3">
-          <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
-            <div className="min-w-0 flex-1">
-              <div className="text-ui font-medium">{t('webSetPwManager')}</div>
-              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webSetPwManagerHint')}</div>
-            </div>
-            <Toggle checked={browser.passwordManager} onChange={(v) => patch({ passwordManager: v })} />
-          </div>
-
-          {pwSnap && !pwSnap.available && (
-            <div className="rounded-xl border border-line px-4 py-3 text-[11.5px] text-ink-faint">
-              {t('webPwUnavailable')}
-            </div>
-          )}
-
+          <SettingGroup>
+            <SettingRow
+              label={t('webSetPwManager')}
+              hint={t('webSetPwManagerHint')}
+              status={pwSnap && !pwSnap.available ? <span className="text-[11px] text-ink-faint">{t('webPwUnavailable')}</span> : undefined}
+            >
+              <Toggle checked={browser.passwordManager} onChange={(v) => patch({ passwordManager: v })} />
+            </SettingRow>
+          </SettingGroup>
           {pwSnap?.available && (
             <div className="rounded-xl border border-line px-4 py-3">
               <div className="flex items-center justify-between">
@@ -336,9 +329,11 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
           )}
 
           {pwSnap?.available && (
-            <div className="rounded-xl border border-line px-4 py-3">
-              <div className="text-ui font-medium">{t('webPwBlacklist')}</div>
-              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webPwBlacklistHint')}</div>
+            <div data-settings-row data-settings-hint={t('webPwBlacklistHint')} className="group/row rounded-xl border border-line bg-bg-panel/40 px-4 py-3">
+              <div className="flex items-center gap-1 text-ui font-medium">
+                <span>{t('webPwBlacklist')}</span>
+                <SettingInfoTip content={t('webPwBlacklistHint')} />
+              </div>
               {pwSnap.blacklist.length === 0 ? (
                 <div className="mt-2 text-[11.5px] text-ink-faint">{t('webPwBlacklistEmpty')}</div>
               ) : (
@@ -368,9 +363,11 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
       {/* 页面与归属 */}
       <Section title={t('webSecOwnership')}>
         <div className="space-y-3">
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('webSetRules')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webSetRulesHint')}</div>
+          <div data-settings-row data-settings-hint={t('webSetRulesHint')} className="group/row rounded-xl border border-line bg-bg-panel/40 px-4 py-3">
+            <div className="flex items-center gap-1 text-ui font-medium">
+              <span>{t('webSetRules')}</span>
+              <SettingInfoTip content={t('webSetRulesHint')} />
+            </div>
             {browser.ownershipRules.length > 0 && (
               <div className="mt-2 space-y-1.5">
                 {browser.ownershipRules.map((rule, i) => (
@@ -436,9 +433,11 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
             </div>
           </div>
 
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('webSetCerts')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webSetCertsHint')}</div>
+          <div data-settings-row data-settings-hint={t('webSetCertsHint')} className="group/row rounded-xl border border-line bg-bg-panel/40 px-4 py-3">
+            <div className="flex items-center gap-1 text-ui font-medium">
+              <span>{t('webSetCerts')}</span>
+              <SettingInfoTip content={t('webSetCertsHint')} />
+            </div>
             {browser.trustedCerts.length === 0 ? (
               <div className="mt-2 text-[11.5px] text-ink-faint">{t('webSetCertsEmpty')}</div>
             ) : (
@@ -469,116 +468,91 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
 
       {/* 登录与数据 */}
       <Section title={t('webSecData')}>
-        <div className="space-y-3">
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('webSetPartition')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webSetPartitionHint')}</div>
-            <div className="mt-2">
-              <Segmented
-                value={browser.partitionScope}
-                options={[
-                  { id: 'project', label: t('webSetPartitionProject') },
-                  { id: 'session', label: t('webSetPartitionSession') },
-                ]}
-                onChange={(v) => patch({ partitionScope: v as WebBrowserSettings['partitionScope'] })}
-              />
-            </div>
-          </div>
+        <SettingGroup>
+          <SettingRow label={t('webSetPartition')} hint={t('webSetPartitionHint')}>
+            <Segmented
+              value={browser.partitionScope}
+              options={[
+                { id: 'project', label: t('webSetPartitionProject') },
+                { id: 'session', label: t('webSetPartitionSession') },
+              ]}
+              onChange={(v) => patch({ partitionScope: v as WebBrowserSettings['partitionScope'] })}
+            />
+          </SettingRow>
 
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('webSetDataCleanup')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webClearAllHint')}</div>
-            <div className="mt-2.5 flex items-center gap-2">
-              <button
-                type="button"
-                disabled={clearState === 'busy'}
-                onClick={() => runClear(true)}
-                className="rounded-lg border border-line px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                {t('webClearAllCache')}
-              </button>
-              <button
-                type="button"
-                disabled={clearState === 'busy'}
-                onClick={() => runClear(false)}
-                className="rounded-lg border border-err/40 bg-err/10 px-3 py-1.5 text-ui text-err transition hover:bg-err/20 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                {t('webClearAllSiteData')}
-              </button>
-              {clearState === 'done' && <span className="text-[11.5px] text-ok">{t('webClearDone')}</span>}
-            </div>
-          </div>
-        </div>
+          <SettingRow label={t('webSetDataCleanup')} hint={t('webClearAllHint')}>
+            <button
+              type="button"
+              disabled={clearState === 'busy'}
+              onClick={() => runClear(true)}
+              className="rounded-lg border border-line px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {t('webClearAllCache')}
+            </button>
+            <button
+              type="button"
+              disabled={clearState === 'busy'}
+              onClick={() => runClear(false)}
+              className="rounded-lg border border-err/40 bg-err/10 px-3 py-1.5 text-ui text-err transition hover:bg-err/20 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {t('webClearAllSiteData')}
+            </button>
+            {clearState === 'done' && <span className="text-[11.5px] text-ok">{t('webClearDone')}</span>}
+          </SettingRow>
+        </SettingGroup>
       </Section>
 
       {/* 高级 */}
       <Section title={t('webSecAdvanced')}>
-        <div className="space-y-3">
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
-              <LimitField label={t('webSetTabLimit')} value={browser.tabLimit} onCommit={(n) => patch({ tabLimit: n })} />
-              <LimitField label={t('webSetViewLru')} value={browser.viewLruLimit} onCommit={(n) => patch({ viewLruLimit: n })} />
-            </div>
-            <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('webSetLimitHint')}</p>
+        <SettingGroup>
+          <div data-settings-row data-settings-hint={t('webSetLimitHint')} className="group/row flex flex-wrap items-center gap-x-6 gap-y-2 px-4 py-2.5">
+            <LimitField label={t('webSetTabLimit')} value={browser.tabLimit} onCommit={(n) => patch({ tabLimit: n })} />
+            <LimitField label={t('webSetViewLru')} value={browser.viewLruLimit} onCommit={(n) => patch({ viewLruLimit: n })} />
+            <SettingInfoTip content={t('webSetLimitHint')} />
           </div>
 
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('webSetViewport')}</div>
-            <div className="mt-2">
-              <Segmented
-                value={browser.viewportDefault}
-                options={[
-                  { id: 'adaptive', label: t('webSetViewportAdaptive') },
-                  ...WEB_VIEWPORT_PRESETS.map((p) => ({
-                    id: p.id as string,
-                    label: p.id === 'iphone14' ? 'iPhone 14' : p.id === 'ipad' ? 'iPad' : `${p.width}×${p.height}`,
-                  })),
-                ]}
-                onChange={(v) => patch({ viewportDefault: v as WebViewportPreset })}
-              />
-            </div>
-          </div>
+          <SettingRow label={t('webSetViewport')}>
+            <Segmented
+              value={browser.viewportDefault}
+              options={[
+                { id: 'adaptive', label: t('webSetViewportAdaptive') },
+                ...WEB_VIEWPORT_PRESETS.map((p) => ({
+                  id: p.id as string,
+                  label: p.id === 'iphone14' ? 'iPhone 14' : p.id === 'ipad' ? 'iPad' : `${p.width}×${p.height}`,
+                })),
+              ]}
+              onChange={(v) => patch({ viewportDefault: v as WebViewportPreset })}
+            />
+          </SettingRow>
 
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('webSetDevtools')}</div>
-            <div className="mt-2">
-              <Segmented
-                value={browser.devtoolsMode}
-                options={[
-                  { id: 'detach', label: t('webSetDevtoolsDetach') },
-                  { id: 'bottom', label: t('webSetDevtoolsBottom') },
-                  { id: 'right', label: t('webSetDevtoolsRight') },
-                ]}
-                onChange={(v) => patch({ devtoolsMode: v as WebBrowserSettings['devtoolsMode'] })}
-              />
-            </div>
-          </div>
+          <SettingRow label={t('webSetDevtools')}>
+            <Segmented
+              value={browser.devtoolsMode}
+              options={[
+                { id: 'detach', label: t('webSetDevtoolsDetach') },
+                { id: 'bottom', label: t('webSetDevtoolsBottom') },
+                { id: 'right', label: t('webSetDevtoolsRight') },
+              ]}
+              onChange={(v) => patch({ devtoolsMode: v as WebBrowserSettings['devtoolsMode'] })}
+            />
+          </SettingRow>
 
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('webSetAnnotateAction')}</div>
-            <div className="mt-2">
-              <Segmented
-                value={browser.annotateDefaultAction}
-                options={[
-                  { id: 'send', label: t('webSetAnnotateSend') },
-                  { id: 'collect', label: t('webSetAnnotateCollect') },
-                ]}
-                onChange={(v) => patch({ annotateDefaultAction: v as WebBrowserSettings['annotateDefaultAction'] })}
-              />
-            </div>
-          </div>
+          <SettingRow label={t('webSetAnnotateAction')}>
+            <Segmented
+              value={browser.annotateDefaultAction}
+              options={[
+                { id: 'send', label: t('webSetAnnotateSend') },
+                { id: 'collect', label: t('webSetAnnotateCollect') },
+              ]}
+              onChange={(v) => patch({ annotateDefaultAction: v as WebBrowserSettings['annotateDefaultAction'] })}
+            />
+          </SettingRow>
 
-          <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
-            <div className="min-w-0 flex-1">
-              <div className="text-ui font-medium">{t('webSetEnvConfirm')}</div>
-              <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webSetEnvConfirmHint')}</div>
-            </div>
+          <SettingRow label={t('webSetEnvConfirm')} hint={t('webSetEnvConfirmHint')}>
             <Toggle checked={browser.envAnnotateConfirm} onChange={(v) => patch({ envAnnotateConfirm: v })} />
-          </div>
+          </SettingRow>
 
-          <div className="rounded-xl border border-line px-4 py-3">
-            <div className="text-ui font-medium">{t('webSetNtlm')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webSetNtlmHint')}</div>
+          <SettingRow label={t('webSetNtlm')} hint={t('webSetNtlmHint')}>
             <input
               value={ntlmDraft}
               spellCheck={false}
@@ -586,10 +560,10 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
               onChange={(e) => setNtlmDraft(e.target.value)}
               onBlur={commitNtlm}
               onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-              className={`${INPUT_CLS} mt-2 w-full max-w-md font-mono`}
+              className={`${INPUT_CLS} w-64 font-mono`}
             />
-          </div>
-        </div>
+          </SettingRow>
+        </SettingGroup>
       </Section>
     </div>
   );

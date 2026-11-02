@@ -11,8 +11,8 @@ import type { STTSettings } from '@shared/stt';
 import { defaultSTTSettings, parseVertexServiceAccountJson } from '@shared/stt';
 import { useT } from '../i18n';
 import { Section, Toggle } from './SettingsView';
+import { SettingGroup, SettingInfoTip, SettingRow } from './SettingRow';
 import { Select } from './Select';
-
 interface VoiceSectionProps {
   settings: AppSettings;
   commit: (patch: Partial<AppSettings>) => void;
@@ -89,35 +89,23 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
   return (
     <Section title={t('sttSection')}>
       <div className="space-y-4">
-        {/* 全局开关 */}
-        <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
-          <div className="min-w-0 flex-1">
-            <div className="text-ui font-medium">{t('sttEnableLabel')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('sttEnableHint')}</div>
-          </div>
-          <Toggle checked={stt.enabled} onChange={(v) => patchStt({ enabled: v })} />
-        </div>
-
-        {stt.enabled && (
-          <div className="space-y-3.5 rounded-xl border border-line p-4">
-            {/* 识别服务选择：认证与存储在桌面完成（桌面签短期 token 给手机直连） */}
-            <div className="flex items-center justify-between gap-4">
-              <div className="min-w-0 flex-1">
-                <div className="text-ui font-medium">{t('sttProviderLabel')}</div>
-                <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('sttProviderHint')}</div>
-              </div>
+        <SettingGroup>
+          <SettingRow label={t('sttEnableLabel')} hint={t('sttEnableHint')}>
+            <Toggle checked={stt.enabled} onChange={(v) => patchStt({ enabled: v })} />
+          </SettingRow>
+          {stt.enabled && (
+            <SettingRow label={t('sttProviderLabel')} hint={t('sttProviderHint')}>
               <Select
-                className={`${SELECT_CLS} max-w-[220px]`}
+                className={`${SELECT_CLS} max-w-[240px]`}
                 value={stt.provider}
                 onChange={(v) => patchStt({ provider: v as STTSettings['provider'] })}
               >
                 <option value="tencent-asr">{t('sttProviderTencent')}</option>
                 <option value="gemini-vertex">{t('sttProviderVertex')}</option>
               </Select>
-            </div>
-          </div>
-        )}
-
+            </SettingRow>
+          )}
+        </SettingGroup>
         {stt.enabled && stt.provider === 'gemini-vertex' && (
           <div className="space-y-3.5 rounded-xl border border-line p-4">
             <div className="flex items-center gap-2 text-ui font-medium">
@@ -126,9 +114,10 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
             </div>
 
             {/* 整段 SA JSON 一键导入（主路径） */}
-            <div>
-              <label className="mb-1 block text-[11.5px] font-medium text-ink-soft">
-                {t('sttVertexPasteJson')}
+            <div data-settings-row data-settings-hint={t('sttVertexPasteJsonHint')} className="group/row">
+              <label className="mb-1 flex items-center gap-1 text-[11.5px] font-medium text-ink-soft">
+                <span>{t('sttVertexPasteJson')}</span>
+                <SettingInfoTip content={t('sttVertexPasteJsonHint')} />
               </label>
               <textarea
                 rows={3}
@@ -153,12 +142,10 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
                   patchVertex({ serviceAccountJson: raw });
                 }}
               />
-              {saJsonError ? (
+              {saJsonError && (
                 <div className="mt-1 text-[11px] text-err">
                   {t('sttVertexJsonInvalid')}：{saJsonError}
                 </div>
-              ) : (
-                <div className="mt-1 text-[11px] text-ink-faint">{t('sttVertexPasteJsonHint')}</div>
               )}
             </div>
 
@@ -203,9 +190,10 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
               />
             </div>
 
-            <div>
-              <label className="mb-1 block text-[11.5px] font-medium text-ink-soft">
-                {t('sttVertexPrivateKey')}
+            <div data-settings-row data-settings-hint={t('sttVertexPrivateKeyHint')} className="group/row">
+              <label className="mb-1 flex items-center gap-1 text-[11.5px] font-medium text-ink-soft">
+                <span>{t('sttVertexPrivateKey')}</span>
+                <SettingInfoTip content={t('sttVertexPrivateKeyHint')} />
               </label>
               <div className="relative">
                 <textarea
@@ -218,27 +206,17 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
                   <ShieldCheck size={14} />
                 </span>
               </div>
-              <div className="mt-1 text-[11px] text-ink-faint">{t('sttVertexPrivateKeyHint')}</div>
             </div>
           </div>
         )}
 
         {stt.enabled && stt.provider === 'tencent-asr' && (
-          <div className="space-y-3.5 rounded-xl border border-line p-4">
-            <div className="flex items-center gap-2 text-ui font-medium">
+          <div className="space-y-3.5 rounded-xl border border-line bg-bg-panel/40 p-4">
+            <div className="group/row flex items-center gap-1.5 text-ui font-medium">
               <Mic size={15} className="text-accent" />
-              <span>腾讯云 ASR（实时语音识别）</span>
+              <span>{t('sttProviderTencent')}</span>
+              <SettingInfoTip content={t('sttTencentFreeHint')} />
             </div>
-
-            {/* 免费额度与安全提示卡片 */}
-            <div className="flex items-start gap-2.5 rounded-lg border border-ok/30 bg-ok/5 px-3 py-2.5 text-[12px] text-ink-soft">
-              <ShieldCheck size={16} className="mt-0.5 shrink-0 text-ok" />
-              <div className="leading-relaxed">
-                <span className="font-medium text-ink">每月免费额度保障：</span>
-                {t('sttTencentFreeHint')}
-              </div>
-            </div>
-
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
                 <label className="mb-1 block text-[11.5px] font-medium text-ink-soft">
@@ -310,9 +288,10 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
             </div>
 
             {/* 热词表 ID 配置 */}
-            <div>
-              <label className="mb-1 block text-[11.5px] font-medium text-ink-soft">
-                {t('sttTencentHotwordId')}
+            <div data-settings-row data-settings-hint={t('sttTencentHotwordIdHint')} className="group/row">
+              <label className="mb-1 flex items-center gap-1 text-[11.5px] font-medium text-ink-soft">
+                <span>{t('sttTencentHotwordId')}</span>
+                <SettingInfoTip content={t('sttTencentHotwordIdHint')} />
               </label>
               <input
                 type="text"
@@ -321,9 +300,6 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
                 value={tencent.hotwordId ?? ''}
                 onChange={(e) => patchTencent({ hotwordId: e.target.value.trim() || undefined })}
               />
-              <div className="mt-1 text-[11px] text-ink-faint">
-                {t('sttTencentHotwordIdHint')}
-              </div>
             </div>
 
             {/* 偏好细项 */}

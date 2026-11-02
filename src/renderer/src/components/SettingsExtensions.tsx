@@ -23,8 +23,8 @@ import { useChatStore } from '../store/chatStore';
 import { useEscClose } from '../hooks/useEscClose';
 import { BrandSpinner } from './brand';
 import { Section, Segmented, Toggle } from './SettingsView';
+import { SettingGroup, SettingRow } from './SettingRow';
 import { IconButton } from './IconButton';
-
 interface ExtPaneProps {
   settings: AppSettings;
   commit: (patch: Partial<AppSettings>) => void;
@@ -525,13 +525,11 @@ export function McpServersSection({ settings, commit }: ExtPaneProps): JSX.Eleme
   return (
     <Section title={t('mcpSection')}>
       <div className="space-y-3">
-        <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
-          <div className="min-w-0 flex-1">
-            <div className="text-ui font-medium">{t('mcpManagerLabel')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('mcpManagerHint')}</div>
-          </div>
-          <Toggle checked={settings.mcpManager} onChange={(v) => commit({ mcpManager: v })} />
-        </div>
+        <SettingGroup>
+          <SettingRow label={t('mcpManagerLabel')} hint={t('mcpManagerHint')}>
+            <Toggle checked={settings.mcpManager} onChange={(v) => commit({ mcpManager: v })} />
+          </SettingRow>
+        </SettingGroup>
         {dropped > 0 && (
           <div className="flex items-baseline gap-1.5 rounded-xl border border-warn/40 bg-warn/10 px-4 py-2 text-[11.5px] text-warn">
             <TriangleAlert size={12} className="self-center" />
@@ -960,13 +958,11 @@ export function SkillsSection({ settings, commit }: ExtPaneProps): JSX.Element {
   return (
     <Section title={t('skillSection')}>
       <div className="space-y-3">
-        <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
-          <div className="min-w-0 flex-1">
-            <div className="text-ui font-medium">{t('skillManagerLabel')}</div>
-            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('skillManagerHint')}</div>
-          </div>
-          <Toggle checked={settings.skillManager} onChange={(v) => commit({ skillManager: v })} />
-        </div>
+        <SettingGroup>
+          <SettingRow label={t('skillManagerLabel')} hint={t('skillManagerHint')}>
+            <Toggle checked={settings.skillManager} onChange={(v) => commit({ skillManager: v })} />
+          </SettingRow>
+        </SettingGroup>
         {dropped > 0 && (
           <div className="flex items-baseline gap-1.5 rounded-xl border border-warn/40 bg-warn/10 px-4 py-2 text-[11.5px] text-warn">
             <TriangleAlert size={12} className="self-center" />
