@@ -468,26 +468,33 @@ export default function WorktreeMergePanel(): JSX.Element | null {
 
   /** 选项行：[x] 合并后删除隔离区并回到主目录（非末引用禁用 + Tip；busy 期间行内 spinner）。 */
   const cleanupRow = (
-    <div className="mt-3 flex items-center">
-      <Tip content={!lastRef ? t('worktreeMergeCleanupBlocked') : undefined} disabled={lastRef}>
-        <button
-          role="checkbox"
-          aria-checked={effectiveCleanup}
-          disabled={!lastRef || actionDisabled}
-          onClick={() => setCleanup(!cleanup)}
-          className={`flex items-center gap-2 text-ui ${!lastRef ? 'cursor-not-allowed text-ink-faint' : 'text-ink-soft'}`}
-        >
-          <span
-            className={`flex h-3.5 w-3.5 shrink-0 self-center items-center justify-center rounded border transition ${
-              effectiveCleanup ? 'border-accent bg-accent text-white' : 'border-line bg-bg-input'
-            }`}
+    <div className="mt-3">
+      <div className="flex items-center">
+        <Tip content={!lastRef ? t('worktreeMergeCleanupBlocked') : undefined} disabled={lastRef}>
+          <button
+            role="checkbox"
+            aria-checked={effectiveCleanup}
+            disabled={!lastRef || actionDisabled}
+            onClick={() => setCleanup(!cleanup)}
+            className={`flex items-center gap-2 text-ui ${!lastRef ? 'cursor-not-allowed text-ink-faint' : 'text-ink-soft'}`}
           >
-            {effectiveCleanup && <Check size={11} />}
-          </span>
-          <span className="self-center">{t('worktreeMergeCleanupOption')}</span>
-          {busy === 'finalize' && <BrandSpinner size={12} color="var(--accent)" className="self-center" />}
-        </button>
-      </Tip>
+            <span
+              className={`flex h-3.5 w-3.5 shrink-0 self-center items-center justify-center rounded border transition ${
+                effectiveCleanup ? 'border-accent bg-accent text-white' : 'border-line bg-bg-input'
+              }`}
+            >
+              {effectiveCleanup && <Check size={11} />}
+            </span>
+            <span className="self-center">{t('worktreeMergeCleanupOption')}</span>
+            {busy === 'finalize' && <BrandSpinner size={12} color="var(--accent)" className="self-center" />}
+          </button>
+        </Tip>
+      </div>
+      {effectiveCleanup && data?.returnTrimsContext && (
+        <p className="mt-1.5 text-[11px] leading-relaxed text-ink-faint">
+          {t('worktreeMergeCleanupTrimsContext')}
+        </p>
+      )}
     </div>
   );
 
@@ -762,7 +769,14 @@ export default function WorktreeMergePanel(): JSX.Element | null {
                 )}
               </div>
             )}
-            {view === 'nothing' && <p className="mb-2 text-ui text-ink-soft">{t('worktreeMergeNothing')}</p>}
+            {view === 'nothing' && (
+              <>
+                <p className="mb-2 text-ui text-ink-soft">{t('worktreeMergeNothing')}</p>
+                {data.returnTrimsContext && (
+                  <p className="mb-2 text-[11px] leading-relaxed text-ink-faint">{t('worktreeMergeCleanupTrimsContext')}</p>
+                )}
+              </>
+            )}
             {view === 'merge' && (
               <div className="mb-2 flex items-baseline gap-1.5 text-ui text-ink">
                 <GitMerge size={13} className="shrink-0 self-center text-accent" />
