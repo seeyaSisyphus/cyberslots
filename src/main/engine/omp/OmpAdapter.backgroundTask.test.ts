@@ -5,6 +5,8 @@
  * `handleFrame` 驱动真机帧形状（`.dev/omp-protocol-research/23-probe-subagent.md`）。
  *
  * 钉住的契约：
+ *   · 契约 506：引擎自报「终态 / 静默」信号有语义边界 —— 后台任务 `isTerminal`
+ *     不得清掉仍存活的作业账，rail 与计数同生同灭；
  *   · **只有 `detached:true` 的子代理才进 rail**（前台/阻塞式子代理只开卡，不上报）；
  *   · lifecycle started → upsert（running/subagent/可取消/父 toolCallId 归属）；
  *   · progress → 字段变化才 upsert（progressText / eventCount / lastEvent /

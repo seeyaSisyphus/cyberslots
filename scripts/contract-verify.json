@@ -173,6 +173,15 @@
       "owner": [
         "src/main/engine/**"
       ]
+    },
+    "506": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/omp/OmpAdapter.backgroundTask.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/omp/OmpAdapter.ts"
+      ]
     }
   }
 }
