@@ -14,6 +14,7 @@ import { BrandSpinner } from './brand';
 import { HeightMorph } from './HeightMorph';
 import { latestTurnId, planDismissKey, resolveVisiblePlan } from '@shared/planVisibility';
 import { RailDismissButton } from './RailDismissButton';
+import { RAIL_HEADER_BTN, RAIL_HEADER_ROW, RAIL_LEAD_GAP, RAIL_LEAD_ICON_SLOT, RAIL_LIST, RAIL_LIST_RIGHT_COMPACT } from './railLayout';
 import { Tip } from './Tip';
 
 const EMPTY_MESSAGES: UnifiedMessage[] = [];
@@ -38,13 +39,13 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
 
   return (
     <div className="group border-b border-line bg-bg-panel">
-      <div className="relative flex items-center py-1.5 pr-8">
+      <div className={RAIL_HEADER_ROW}>
         <button
           onClick={() => setOpen(!open)}
-          className="flex min-w-0 flex-1 items-center gap-2 pl-3 text-[12px] transition"
+          className={RAIL_HEADER_BTN}
         >
           <ChevronRight size={12} className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`} />
-          <span className="shrink-0 font-medium text-ink">{t('todoLabel')}</span>
+          <span data-rail-title className="shrink-0 font-medium text-ink">{t('todoLabel')}</span>
           {/* 收起态不展示当前任务文本 — 只留进度，详情点开看。 */}
           <span className="flex-1" />
           <span className="shrink-0 tabular-nums text-ink-faint">
@@ -60,10 +61,10 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
         </Tip>
       </div>
       <HeightMorph open={open}>
-        <ul className="max-h-44 space-y-1 overflow-y-auto px-3 pb-2 pt-0.5">
+        <ul className={`${RAIL_LIST} ${RAIL_LIST_RIGHT_COMPACT} max-h-44 space-y-1 overflow-y-auto pb-2 pt-0.5`}>
           {plan.entries.map((e, i) => (
-            <li key={i} className="flex items-start gap-2 text-ui transition hover:bg-bg-hover">
-              <span className="mt-0.5 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+            <li key={i} className={`flex items-start ${RAIL_LEAD_GAP} text-ui transition hover:bg-bg-hover`}>
+              <span className={`mt-0.5 ${RAIL_LEAD_ICON_SLOT}`}>
                 {e.status === 'completed' ? (
                   <CircleCheck size={13} className="shrink-0 text-ink-faint" />
                 ) : e.status === 'in_progress' ? (

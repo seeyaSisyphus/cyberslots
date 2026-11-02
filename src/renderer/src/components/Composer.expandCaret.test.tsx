@@ -259,4 +259,89 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
 
     act(() => h2.root.unmount());
   });
+
+  it('上浮与收起双向阻尼高度过渡：收起期间保持悬浮插值、支持半途反向打断、落定后清除内联过渡', () => {
+    useChatStore.setState({ drafts: { [SID]: '1\n2\n3\n4' } } as never);
+    const h = mountComposer();
+    const editor = inputEl(h.container);
+    const slot = h.container.querySelector<HTMLElement>('[data-composer-phase]')!;
+    expect(slot.dataset.composerPhase).toBe('collapsed');
+
+    let hostHeight = 620;
+    Object.defineProperty(h.container, 'clientHeight', {
+      get: () => hostHeight,
+      configurable: true,
+    });
+    let midFlightHeight = 280;
+    slot.getBoundingClientRect = () =>
+      ({
+        x: 0,
+        y: 0,
+        top: 0,
+        left: 0,
+        right: 760,
+        bottom: slot.dataset.composerMeasure === '1' ? 132 : midFlightHeight,
+        width: 760,
+        height: slot.dataset.composerMeasure === '1' ? 132 : midFlightHeight,
+        toJSON: () => ({}),
+      }) as DOMRect;
+
+    const fireHeightEnd = (): void => {
+      const ev = Object.assign(new Event('transitionend', { bubbles: true }), {
+        propertyName: 'height',
+      });
+      act(() => {
+        slot.dispatchEvent(ev);
+      });
+    };
+
+    // 1. 点击展开 → 进入 expanding 相位，高度向宿主高度插值，毛玻璃遮罩淡入
+    const expandBtn = h.container.querySelector<HTMLButtonElement>('button[aria-label="展开为大输入框"]')!;
+    act(() => expandBtn.click());
+    expect(slot.dataset.composerPhase).toBe('expanding');
+    expect(slot.dataset.composerFloating).toBe('1');
+    expect(slot.style.height).toBe('620px');
+    expect(slot.style.transition).toContain('cubic-bezier(0.32, 0.72, 0, 1)');
+    const backdrop = h.container.querySelector<HTMLElement>('[data-composer-backdrop]')!;
+    expect(backdrop).not.toBeNull();
+    expect(backdrop.style.opacity).toBe('1');
+
+    // 2. 过渡落定 → 进入 expanded 静止态，清空内联 height/transition（窗口/面板缩放 0ms 瞬时跟随）
+    fireHeightEnd();
+    expect(slot.dataset.composerPhase).toBe('expanded');
+    expect(slot.style.height).toBe('');
+    expect(slot.style.transition).toBe('');
+    expect(inputEl(h.container)).toBe(editor);
+
+    // 3. 点击收起 → 逻辑 expanded 即刻复位，视觉留在 collapsing 悬浮态平滑回落至 132px
+    const collapseBtn = h.container.querySelector<HTMLButtonElement>('button[aria-label="收起"]')!;
+    act(() => collapseBtn.click());
+    expect(isExpanded(h.container)).toBe(false);
+    expect(slot.dataset.composerPhase).toBe('collapsing');
+    expect(slot.dataset.composerFloating).toBe('1');
+    expect(slot.style.height).toBe('132px');
+    expect(slot.style.transition).toContain('cubic-bezier(0.32, 0.72, 0, 1)');
+    expect(backdrop.style.opacity).toBe('0');
+
+    // 4. 收起半途（280px）再次点击展开 → 无缝从当前半空高度反向进入 expanding
+    midFlightHeight = 280;
+    const reExpandBtn = h.container.querySelector<HTMLButtonElement>('button[aria-label="展开为大输入框"]')!;
+    act(() => reExpandBtn.click());
+    expect(slot.dataset.composerPhase).toBe('expanding');
+    expect(slot.style.height).toBe('620px');
+    fireHeightEnd();
+    expect(slot.dataset.composerPhase).toBe('expanded');
+
+    // 5. 再次收起并播完动画 → 回落 collapsed 静态文档流，卸载遮罩，单实例不重建
+    hostHeight = 620;
+    act(() => h.container.querySelector<HTMLButtonElement>('button[aria-label="收起"]')!.click());
+    expect(slot.dataset.composerPhase).toBe('collapsing');
+    fireHeightEnd();
+    expect(slot.dataset.composerPhase).toBe('collapsed');
+    expect(slot.dataset.composerFloating).toBeUndefined();
+    expect(h.container.querySelector('[data-composer-backdrop]')).toBeNull();
+    expect(inputEl(h.container)).toBe(editor);
+
+    act(() => h.root.unmount());
+  });
 });

@@ -22,6 +22,7 @@ import { fmtTokens } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { RailDismissButton } from './RailDismissButton';
+import { RAIL_HEADER_ROW } from './railLayout';
 import { Tip } from './Tip';
 
 /** 行条可见性（由 TopRails 调用，参与容器空壳守卫）。
@@ -71,7 +72,7 @@ export default function ContextOverflowRail({
     <div className="group border-b border-line bg-bg-panel">
       {/* pr-8 (32px) 为右侧 X 关闭按钮预留绝对定位槽位（与 PlanWidget / ChangesBar 等
           各类行条右侧对齐贯通，勿改）。 */}
-      <div className="relative flex items-center gap-2 py-1.5 pl-3 pr-8 text-[12px]">
+      <div className={`${RAIL_HEADER_ROW} gap-2 text-[12px]`}>
         <span className="shrink-0 self-center text-warn">
           <TriangleAlert size={12} />
         </span>

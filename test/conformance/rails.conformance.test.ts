@@ -15,11 +15,13 @@
  *   5. 顺序 = 数组下标（契约 80 的期望序列在此显式冻结）；
  *   6. `RailStack` 是 shared-ui 唯一实现，两端只是薄包装器。
  */
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
+
+import { DESKTOP_RAIL_ALIGNMENT, type RailAlignmentSpec } from '../../src/renderer/src/test-utils/railAlignment';
 
 const ROOT = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
 
@@ -257,5 +259,119 @@ describe('rails.conformance · 两端行条栈注册表（契约 80 / 492）', (
       components: { name: string }[];
     };
     expect(registry.components.some((c) => c.name === 'RailStack')).toBe(true);
+  });
+});
+
+
+// ---------------------------------------------------------------- 桌面行条内部左轴
+
+/** 桌面行条源码（对齐注册表的作用面）。 */
+const DESKTOP_RAIL_FILES = [
+  'src/renderer/src/components/ChangesBar.tsx',
+  'src/renderer/src/components/PlanWidget.tsx',
+  'src/renderer/src/components/ShadowGitRail.tsx',
+  'src/renderer/src/components/BackgroundRail.tsx',
+  'src/renderer/src/components/Composer.tsx',
+  'src/renderer/src/components/race/RaceStatusPill.tsx',
+  'src/renderer/src/components/TowerRail.tsx',
+  'src/renderer/src/components/ContextOverflowRail.tsx',
+] as const;
+
+/** 行条源码里必须出现的常量（按 spec.constants 或 header/list/hint 推导）。 */
+function requiredConstants(spec: RailAlignmentSpec): Array<'header' | 'btn' | 'list' | 'hint'> {
+  if (spec.constants) return spec.constants;
+  const req: Array<'header' | 'btn' | 'list' | 'hint'> = ['header', 'btn'];
+  if (spec.list !== undefined) req.push('list');
+  if (spec.hint !== undefined) req.push('hint');
+  return req;
+}
+
+/**
+ * 判据：登记行条必须真的消费 railLayout 常量（**剥注释 + 去 import** 后再匹配）。
+ * 只认 import 行会在「import 保留、使用删掉」时假绿；豁免项按 constants 显式列出
+ * 自己实际消费的常量，空数组表示尚未接入。
+ */
+export function railAlignmentViolations(files: Record<string, string>): string[] {
+  const bad: string[] = [];
+  for (const spec of DESKTOP_RAIL_ALIGNMENT) {
+    const rel = `src/renderer/src/components/${spec.file}`;
+    const src = files[rel];
+    if (src === undefined) {
+      bad.push(`${rel}: 文件不存在`);
+      continue;
+    }
+    // 剥注释、去 import：import 行本身不得充当「已接线」的证据。
+    // 逐条删 import（含副作用 import），避免 `import './x';` 无 from 时把后续代码一起吞掉。
+    const code = stripComments(src).replace(/^import\b[\s\S]*?;$/gm, ' ');
+    const uses = (name: string): boolean => new RegExp(`\\b${name}\\b`).test(code);
+    const req = requiredConstants(spec);
+    if (req.includes('header') && !uses('RAIL_HEADER_ROW')) bad.push(`${rel}: 主行未接 RAIL_HEADER_ROW`);
+    if (req.includes('btn') && !uses('RAIL_HEADER_BTN')) bad.push(`${rel}: 主行可点区未接 RAIL_HEADER_BTN`);
+    if (req.includes('list')) {
+      if (!uses('RAIL_LIST')) bad.push(`${rel}: 清单容器未接 RAIL_LIST`);
+      if (!uses('RAIL_LIST_ROW') && !uses('RAIL_LEAD_ICON_SLOT')) {
+        bad.push(`${rel}: 清单行未接行首槽常量（RAIL_LIST_ROW / RAIL_LEAD_ICON_SLOT）`);
+      }
+    }
+    if (req.includes('hint') && spec.hintConstant && !uses(spec.hintConstant)) {
+      bad.push(`${rel}: 提示未接 ${spec.hintConstant}`);
+    }
+  }
+  return bad;
+}
+
+/**
+ * 扫描 components 下所有 `from './railLayout'` / `from '../railLayout'` 的组件：
+ * 必须已在注册表登记，否则新增行条漏登记不会红。
+ */
+export function unregisteredRailImporters(root = ROOT): string[] {
+  const dir = 'src/renderer/src/components';
+  const walk = (rel: string, out: string[] = []): string[] => {
+    for (const e of readdirSync(path.join(root, rel), { withFileTypes: true })) {
+      const r = `${rel}/${e.name}`;
+      if (e.isDirectory()) walk(r, out);
+      else if (e.name.endsWith('.tsx') && !e.name.includes('.test.')) out.push(r);
+    }
+    return out;
+  };
+  const registered = new Set(DESKTOP_RAIL_ALIGNMENT.map((s) => `src/renderer/src/components/${s.file}`));
+  return walk(dir).filter((f) => {
+    if (f === 'src/renderer/src/components/railLayout.ts') return false;
+    if (registered.has(f)) return false;
+    const src = readFileSync(path.join(root, f), 'utf8');
+    return /from\s+['"](?:\.\.\/)?(?:\.\/)?railLayout['"]/.test(src);
+  });
+}
+
+describe('rails.conformance · 桌面行条内部左轴（契约 256）', () => {
+  it('登记行条全部消费 railLayout 常量（剥注释、去 import 后判真实接线）', () => {
+    const files = Object.fromEntries(DESKTOP_RAIL_FILES.map((f) => [f, read(f)]));
+    expect(railAlignmentViolations(files)).toEqual([]);
+  });
+
+  it('反例自检：只留 import / 只留注释 / 去掉常量引用都必须红', () => {
+    const files = Object.fromEntries(DESKTOP_RAIL_FILES.map((f) => [f, read(f)]));
+    const base = read('src/renderer/src/components/ChangesBar.tsx');
+    const noUsage = base.replaceAll('RAIL_HEADER_ROW', 'HEADER_ROW_LITERAL').replaceAll('RAIL_LIST_ROW', 'LIST_ROW_LITERAL');
+    expect(railAlignmentViolations({ ...files, 'src/renderer/src/components/ChangesBar.tsx': noUsage }).length).toBeGreaterThan(0);
+    const importOnly = "import { RAIL_HEADER_ROW, RAIL_HEADER_BTN, RAIL_LIST, RAIL_LIST_ROW } from './railLayout';\nexport const x = 1;\n";
+    expect(railAlignmentViolations({ ...files, 'src/renderer/src/components/ChangesBar.tsx': importOnly }).length).toBeGreaterThan(0);
+    const commentOnly = "// RAIL_HEADER_ROW RAIL_HEADER_BTN RAIL_LIST RAIL_LIST_ROW\nexport const x = 1;\n";
+    expect(railAlignmentViolations({ ...files, 'src/renderer/src/components/ChangesBar.tsx': commentOnly }).length).toBeGreaterThan(0);
+  });
+
+  it('豁免集合封闭：新增/删除豁免必须显式改测试', () => {
+    const exempt = DESKTOP_RAIL_ALIGNMENT.filter((s) => s.exempt).map((s) => s.file).sort();
+    expect(exempt).toEqual([
+      'BackgroundRail.tsx',
+      'Composer.tsx',
+      'ContextOverflowRail.tsx',
+      'TowerRail.tsx',
+      'race/RaceStatusPill.tsx',
+    ].sort());
+  });
+
+  it('所有消费 railLayout 的组件必须登记（新增行条漏登记会红）', () => {
+    expect(unregisteredRailImporters()).toEqual([]);
   });
 });

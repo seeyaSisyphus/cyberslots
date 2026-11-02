@@ -8,6 +8,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import type { BackgroundTaskView } from '@shared/backgroundTask';
+import { spacePx, widthPx } from '../test-utils/spacing';
 import { BackgroundRail, useBackgroundRailData, type BackgroundRailData } from './BackgroundRail';
 import { useChatStore } from '../store/chatStore';
 
@@ -280,5 +281,38 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     expect(host.querySelector('button[aria-label="展开后台任务"]')).toBeNull();
     // 进行态星芒环绕仍在
     expect(host.querySelector('svg.lucide-activity')).not.toBeNull();
+  });
+
+  it('展开详情提示与标题首字同列（36px，契约 256）', async () => {
+    await act(async () => {
+      root.render(<BackgroundRail sessionId={SID} data={railData} />);
+    });
+    const mainRow = host.querySelector('.relative') as HTMLElement;
+    const expandBtn = mainRow.querySelector('button[aria-label="展开后台任务"]') as HTMLButtonElement;
+    await act(async () => {
+      expandBtn.click();
+    });
+
+    // 标题首字 = 主行 pl + 按钮 pl + 16px 类别图标 + 按钮 gap。
+    const title = host.querySelector('[data-rail-first-text]') as HTMLElement;
+    expect(title).not.toBeNull();
+    const icon = expandBtn.querySelector('span.h-4') as HTMLElement;
+    const titleInset = spacePx(mainRow.className, 'pl')
+      + spacePx(expandBtn.className, 'pl')
+      + widthPx(icon.className)
+      + spacePx(expandBtn.className, 'gap');
+    expect(titleInset).toBe(36);
+
+    // 打开 task-2 的详情（有 progressText），提示必须与标题首字同列。
+    const taskBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => b.className.includes('pl-3 pr-8') && b.textContent?.includes('npm run build'),
+    ) as HTMLButtonElement | undefined;
+    expect(taskBtn).toBeTruthy();
+    await act(async () => {
+      taskBtn!.click();
+    });
+    const hint = host.querySelector('[data-rail-hint]') as HTMLElement | null;
+    expect(hint).not.toBeNull();
+    expect(spacePx(hint!.className, 'pl')).toBe(36);
   });
 });

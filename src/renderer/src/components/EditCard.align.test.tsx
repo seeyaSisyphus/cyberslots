@@ -13,6 +13,7 @@ import { createRoot } from 'react-dom/client';
 import type { SessionChangeEntry } from '@shared/ipc';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { spacePx } from '../test-utils/spacing';
 import { ToolCallItem } from './MessageItem';
 import ChangesBar from './ChangesBar';
 import { TopRails } from './Composer';
@@ -281,6 +282,59 @@ describe('EditCard 与变更卡水平对齐契约', () => {
     // 必须为 mx-6（左右各内缩 24px），与 768px 容器计算后完美等于内容区 720px，消除 12px 突兀断层
     expect(railsContainer?.className).toContain('mx-6');
     expect(railsContainer?.className).not.toContain('mx-[18px]');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('ChangesBar 展开清单左缘与标题首字同列（契约 256：禁止裸继承 pl-3 向左探出）', async () => {
+    const sessionId = 'test-session-changesbar-left-axis';
+    useChatStore.setState({
+      sessions: [
+        {
+          id: sessionId,
+          title: 'test',
+          cwd: 'D:\\test',
+          chatMode: 'work',
+          engine: 'opencode',
+          status: 'idle',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        } as unknown as SessionMeta,
+      ],
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <ChangesBar
+          sessionId={sessionId}
+          entries={[{ path: 'src/a.ts', name: 'a.ts', adds: 4, dels: 1, status: 'modified', sessions: 1 }]}
+        />,
+      );
+    });
+
+    const headerButton = host.querySelector('.relative button') as HTMLButtonElement | null;
+    expect(headerButton).not.toBeNull();
+    const chevron = headerButton!.querySelector('svg');
+    expect(chevron).not.toBeNull();
+    // 标题首字左缘 = 主行 pl（RAIL_HEADER_ROW 统一承担）+ 折叠箭头宽度 + 图标/文字间距。
+    const headerRow = headerButton!.parentElement!;
+    const titleInset = spacePx(headerRow.className, 'pl')
+      + Number(chevron!.getAttribute('width'))
+      + spacePx(headerButton!.className, 'gap');
+
+    const list = host.querySelector('ul') as HTMLUListElement | null;
+    const row = host.querySelector('li') as HTMLLIElement | null;
+    expect(list).not.toBeNull();
+    expect(row).not.toBeNull();
+    // 清单行正文左缘 = 列表容器 pl + 行首占位（行不得裸继承容器内边距，否则会向左探出 20px）。
+    const rowInset = spacePx(list!.className, 'pl') + spacePx(row!.className, 'pl');
+
+    expect(rowInset).toBe(titleInset);
+    expect(rowInset).toBe(32);
 
     await act(async () => root.unmount());
     host.remove();

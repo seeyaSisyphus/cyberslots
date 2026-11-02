@@ -53,6 +53,7 @@ import TowerGlyph from './TowerGlyph';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import DialogFrame, { COLUMN_DIALOG_WIDTH } from './DialogFrame';
 import { RailDismissButton } from './RailDismissButton';
+import { RAIL_HEADER_ROW } from './railLayout';
 import { Tip } from './Tip';
 
 const SUMMARY_TONE_CLASS: Record<TowerRailSummaryTone, string> = {
@@ -167,7 +168,7 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
     <div className="group border-b border-line bg-bg-panel">
       {/* pr-8 (32px) 为右侧 X 关闭按钮预留绝对定位槽位（与 PlanWidget / ChangesBar 等
           各类行条右侧对齐贯通，勿改）。 */}
-      <div className="relative flex items-center gap-2 py-1.5 pl-3 pr-8 text-[12px]">
+      <div className={`${RAIL_HEADER_ROW} gap-2 text-[12px]`}>
         <button
           onClick={() => setOpen(!open)}
           aria-expanded={open}

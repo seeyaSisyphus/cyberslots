@@ -2013,6 +2013,26 @@ html[data-kb-takeover='1'] .keyboard-inset-out {
     animation: none;
   }
 }
+
+/* ============ 输入框原地上浮与收起过渡（MobileComposerExpandShell） ============
+   仅在显式上浮/收起动画期内插值高度；静止展开态（inset-0）与收缩态均无高度过渡，
+   保证软键盘弹出/收起与换行撑高全程 0ms 瞬时跟手不变。 */
+[data-composer-floating='1']:not([data-composer-measure='1']) textarea {
+  min-height: 0;
+  max-height: none;
+  flex: 1 1 0%;
+}
+
+[data-composer-measure='1'] [data-composer-card] {
+  flex: 0 0 auto;
+}
+
+[data-composer-measure='1'] textarea {
+  flex: 0 0 auto;
+  min-height: 52px;
+  max-height: 82px;
+}
+
 /* ============ 契约 270：.truncate 轴向解耦（单一真源，勿下沉进 @layer） ============
    与桌面端 `src/renderer/src/styles/index.css` 同源同文（双端必须一致，U5 门禁校验）：
    Tailwind 的 `.truncate` = overflow: hidden + text-overflow: ellipsis + nowrap，

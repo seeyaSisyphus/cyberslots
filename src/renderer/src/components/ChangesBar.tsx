@@ -19,6 +19,7 @@ import { changeStatCh, DiffStat } from './changeStats';
 import { FileLabel } from './changedFilePath';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { RailDismissButton } from './RailDismissButton';
+import { RAIL_HEADER_BTN, RAIL_HEADER_ROW, RAIL_LIST, RAIL_LIST_RIGHT_SLOT, RAIL_LIST_ROW } from './railLayout';
 import { Tip } from './Tip';
 
 /** 中性标注 chip 的统一视觉：10px 小字号、弱描边/弱底、不抢路径与统计的主层级。
@@ -86,16 +87,16 @@ export default function ChangesBar({ sessionId, entries }: { sessionId: string; 
 
   return (
     <div className="group border-b border-line bg-bg-panel">
-      {/* 【各类别 rail 右侧对齐守卫】：pr-8 (32px) 为右侧 X 关闭按钮预留绝对定位槽位，
-          与 PlanWidget 等 TopRails 各类行条右侧文字边缘与 absolute right-1 关闭按钮绝对对齐贯通！
-          严禁随意改动此处的 pr-8 或 button 内边距！ */}
-      <div className="relative flex items-center py-1.5 pr-8">
+      {/* 【各类别 rail 右侧对齐守卫】：RAIL_HEADER_ROW 的 pr-8 (32px) 为右侧 X 关闭按钮预留
+          绝对定位槽位，与 PlanWidget 等 TopRails 各类行条右侧文字边缘与 absolute right-1
+          关闭按钮绝对对齐贯通！严禁随意改动 RAIL_HEADER_ROW / RAIL_HEADER_BTN！ */}
+      <div className={RAIL_HEADER_ROW}>
         <button
           onClick={() => setOpen(!open)}
-          className="flex min-w-0 flex-1 items-center gap-2 pl-3 text-[12px] transition"
+          className={RAIL_HEADER_BTN}
         >
           <ChevronRight size={12} className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`} />
-          <span className="shrink-0 font-medium text-ink">{t('wsChangesCount', { n: entries.length })}</span>
+          <span data-rail-title className="shrink-0 font-medium text-ink">{t('wsChangesCount', { n: entries.length })}</span>
           <span className="flex-1" />
           <DiffStat adds={adds} dels={dels} ch={statCh} />
         </button>
@@ -108,11 +109,14 @@ export default function ChangesBar({ sessionId, entries }: { sessionId: string; 
         </Tip>
       </div>
       <CollapsibleGroup expanded={open}>
-        <ul className="no-scrollbar max-h-44 space-y-1 overflow-y-auto pl-3 pr-8 pb-2 pt-0.5">
+        {/* 【左缘同列守卫（契约 256）】：标题首字 = pl-3 (12px) + ChevronRight 12px + gap-2 (8px) = 32px。
+            清单行必须在容器 pl-3 之外再补 20px 行首占位（pl-5），让文件名/统计与标题首字严格同列；
+            严禁只继承容器 pl-3 让行正文向左探出 20px（用户报障：文件变更清单左缘越过标题边界）。 */}
+        <ul className={`${RAIL_LIST} ${RAIL_LIST_RIGHT_SLOT} no-scrollbar max-h-44 space-y-1 overflow-y-auto pb-2 pt-0.5`}>
           {entries.map((e) => {
             const untracked = e.tracked === false;
             return (
-              <li key={e.path} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-ui transition hover:bg-bg-hover">
+              <li key={e.path} className={`flex flex-wrap items-baseline gap-x-2 gap-y-0.5 ${RAIL_LIST_ROW} text-ui transition hover:bg-bg-hover`}>
                 {untracked ? (
                   // 影子 git 不可见（嵌套仓库/目录外）：无行数、不提供 diff 跳转。
                   <>

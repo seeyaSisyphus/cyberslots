@@ -1,5 +1,6 @@
 # 4.4 Composer（输入区）
 - **主对话列横向同轴对齐与列壳单一真源（2026-11-02，功能设计遗漏收口，契约 111 改写 + 契约 80 强绑定，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：输入框外框为 `rounded-modal`（$R = 24\text{px}$）时，**圆弧转水平直线的切点左右恒为 $[cardLeft + R,\; cardRight - R]$**，输入框内部（placeholder / 正文 / 底栏首位图标）、上方行条、待答审批浮层、吸顶提问胶囊与主对话内容列必须全部对齐该端点。历史坑：`5fd8cba` 把外框由 16px 升到 24px 后切点内移 8px，而 `ChipInput` 的 `px-4`（含边框 17px）与底栏 `pl-[9px]`（图标左缘 17px）未联动，契约 111 又把「X=16px」写死 → 7px 错位；`ChatView` 比 `Composer` 少一层外层 24px 包裹（宽屏靠 `768 − 48 = 720` 巧合掩盖）+ 4px 纵向滚动条未补偿 → 窄列 / 长对话再外溢 20~24px。收口：新增 `src/renderer/src/components/chatColumnLayout.ts` 作为**唯一真源**（`CHAT_OUTER_GUTTER` / `CHAT_SCROLLER_GUTTER` = `pl-6 pr-5 [scrollbar-gutter:stable]` / `CHAT_SCROLL_OVERLAY_GUTTER` / `CHAT_CARD_FRAME` / `CHAT_CONTENT_COLUMN` / `COMPOSER_INPUT_PX` = `px-[23px]` / `COMPOSER_BAR_PL` = `pl-4` / `COMPOSER_TOP_RAILS_MX` = `mx-6`），`ChatView` / `Composer` / `QuestionPin` / `PermissionSheet` 全量消费；`TopRails` 以 `mx-6 -mb-px border-b-0` 与输入框共享 1px 顶边框，左右竖线正落切点。**新增控件或浮层时严禁手拼 `max-w-3xl` / `px-*`，必须走同源常量**。回归锚点 `ChatColumnAlign.test.tsx`：挂载真实 `<ChatView />`，在 `1100px` 长 / 短对话、`790px` 过渡列、`680px` 窄列四象限联立断言六层级 0px 残差（契约 203 已做改坏变红自检）。
+- **桌面行条内部左轴单一真源与几何/源码门禁（2026-11-03，功能设计遗漏收口，契约 256 强绑定，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：用户截图报「文件变更里面左侧还是超出了左侧边界」。根因不是少写一个 `pl-5`，而是「对齐」被当成元素属性来守：契约 256 是散文、长期未绑定；契约 492 的行条壳只在移动端落地，桌面 6 条行条各自手写 header/list，左轴出现 12/22/34/52 等手写值；既有测试只断言右侧 `pr-8` 类名，左侧无锚点。收口：新增 `src/renderer/src/components/railLayout.ts` 单一真源（`RAIL_HEADER_ROW` / `RAIL_HEADER_BTN` / `RAIL_LIST` + 右槽/紧凑右缘 / `RAIL_LIST_ROW` / `RAIL_LEAD_ICON_SLOT` + `RAIL_LEAD_GAP` / `RAIL_HINT_AFTER_LEAD_ICON` / `RAIL_HINT_AFTER_ICON` + 数值常量）；**不是全桌面统一 32px**，按各行条前导槽定绝对值：ChangesBar 32/32、PlanWidget 32/32（14px 图标槽 + 6px 间距）、ShadowGitRail 标题/提示 52（chevron 后还有 12px 盾牌）、BackgroundRail 36（16px 图标 + 8px 间距）、QueuePanel 保持 19px 槽 / 31px 契约口径、RaceStatusPill 58 与 TowerRail 52 显式豁免。门禁：`src/renderer/src/test-utils/railAlignment.ts` 注册表 + `RailAlignment.test.tsx` 几何断言（从真实 DOM 的 `[data-rail-title]` 累加前导图标宽度、逐 `<ul>` 断言标题/清单/提示同列与右侧槽）+ `test/conformance/rails.conformance.test.ts`（剥注释、去 import 后判真实接线；import-only / comment-only 反例；所有 `from './railLayout'` 的组件必须登记；豁免集合封闭）。契约 256 登记强绑定（4 verify + 9 owner）。附带修复 `TopRails` 的 `anyRailSlotActive` 空壳守卫（契约 492 ②）。回归锚点：`RailAlignment.test.tsx`、`BackgroundRail.test.tsx`、`EditCard.align.test.tsx`、`rails.conformance.test.ts`。验证：定向 10 文件 80 例 + Composer 22 文件 85 例全绿；`typecheck:web` tsc 0 错、`typecheck:tests` 通过、oxlint 0；按契约 417 未跑全量。**待用户实测**：展开文件变更 / 待办 / 影子 git 判拒 / 后台任务详情，确认左缘与标题首字同列。
 - 功能条布局（左→右）：引擎图标 → ＋ 附件 → 权限（✋/🛡️/🔥）→ 📋 计划（纯图标修饰开关，无文字）→ ⚡Swarm → 🏇Race → 🎯Goal ｜ 模型 → 思考深度（codex/opencode/omp/kimi/claude）→ 上下文圆环 → 展开 → 发送
 - **底栏模式开关单项精确识别收起与平滑动效（2026-09-10，功能设计遗漏与响应式交互收口）**：废除此前将低频与模式开关粗暴一刀切打包收纳及硬编码 `max-w-[100px]` 强行截断模型名的缺陷，重构为：① **自适应模型名称保护**：彻底移除 `max-w-[100px]`，采用 Flex 弹性流与 `max-w-[min(280px,44vw)]`，保证底栏在有空余空间时完整舒展呈现模型名称（如 `GLM-4-Plus`），不再误显 `GL...` 等人造省略号；② **单项精确识别收纳阶梯**：按留存优先级（Plan > Permission > Swarm > Race > Goal）逐个精确识别收起进 `+` 菜单（Goal < 530px、Race < 490px、Swarm < 450px、Permission < 410px、Plan < 370px；极限收窄时退避 ContextRing < 330px 与 Effort < 280px）；③ **`AnimatedBarItem` 200ms 平滑动效**：每个外置开关均由该组件包装，在宽度变窄收起或拉宽展开时，协同平滑过渡宽度（max-w）、不透明度（opacity）与缩放（scale），并以 `-mr-1.5` 抵消父级 `gap-1.5` 杜绝幽灵间隙；④ **`AddMenu` 逐项呈现与激活微标**：下拉菜单仅按需收录真正折叠进来的模式项，当折叠项中有生效中模式时，`+` 按钮右上角展示金色微标提醒。
 - **响应式退避历史演进**：此前曾采用 5 级硬断点粗暴隐藏（730/650/560/470/400px，涉及模式/思考深度/模型/权限）；自 2026-09-10 起已全量重构为上述单项精确识别阶梯与平滑动效机制，模型名与发送按钮死守到底。
@@ -200,5 +201,38 @@
 - **测试与门禁**：
   - 新增 `mobile/src/pages/SessionPage.queueAlign.test.tsx` 与 `src/renderer/src/components/Composer.queueAlign.test.tsx` 专项守卫；
   - 契约 49 / 441 补充右侧操作列 `h-5 w-5` 定宽与 $x = \text{width} - 22.0\text{px}$ 中线公理。
+
+## 双端输入框「原地上浮放大」与平滑阻尼过渡动画（2026-11-03，功能设计遗漏与动效体验收口，契约 507）
+
+### 1. 架构演化（从双编辑器弹窗收敛为原地上浮）
+此前双端长文输入采用独立遮罩弹层/抽屉（桌面 `ExpandDialog`，移动端 `ExpandedInputSheet`），引发双编辑器分裂、行内文件/选区胶囊被拍平至文末、底栏操作区与模式开关阉割、移动端双 ref 与输入法重复闪烁等结构性缺陷。
+重构后将放大输入框降维为同一个 Composer 卡片的高度布局态（`expanded: boolean`）：
+- **共享纯逻辑（`src/shared/composerExpand.ts`）**：定义 `ComposerExpandPhase`（四态状态机）、`deriveComposerExpandPhase`、`isOverExpandLineThreshold`、`computeCollapsedInputHeight`、`resolveExpandedCaret` 及阻尼过渡时长计算；
+- **桌面端（`src/renderer/src/hooks/useComposerExpand.ts` / `ComposerExpandShell.tsx`）**：`ChipInput` 单实例原位上浮，底栏完整保留；右上角配备 1:1 正圆 `Maximize2 / Minimize2` 收放按钮（超过 3 行渐进浮现）；`AtFileMenu` 与 `SlashMenu` 上浮态内部锚定底栏上方，防顶穿标题栏；`Dropdown` 走 `useEscClose` 与全局层序无缝对齐；
+- **移动端（`mobile/src/hooks/useComposerExpand.ts` / `ComposerExpandShell.tsx`）**：单实例 `<textarea>` 原位上浮，底栏操作区与语音输入 100% 复用；`pointerdown` 防失焦确保软键盘全程常驻；系统返回手势（`useBackIntercept`，契约 59）优雅收起。
+
+### 2. 平滑阻尼高度过渡与软键盘瞬移同频（契约 507）
+用户反馈原地上浮重构后展开与收起为布尔值瞬切，缺乏平滑过渡；同时明确要求「软键盘弹出收起必须保持瞬移零迟滞」。
+
+- **四态状态机（`deriveComposerExpandPhase`）**：
+  覆盖 `collapsed ↔ expanding ↔ expanded ↔ collapsing`，严格支持动画途中随时反向打断（如展开中途点收起，立即从当前半空像素高度与透明度反向平滑回落，零闪断、零位置跳跃）。
+- **底栏锚定 + 像素高度精确插值**：
+  - 展开与收起动画期间，外层 slot 保持 `bottom: 0; max-height: 100%` 锁定底边（契约 139 平滑阻尼减速曲线 `cubic-bezier(0.32, 0.72, 0, 1)`，时长按行程高度差在 210ms ~ 300ms 自适应）；
+  - 同步挂载 `data-composer-measure="1"` 瞬时无约束测得自然收缩高度（含正文多行内容与图片附件草稿），作为精确的插值起点或终点；收起期间编辑框保持 `flex: 1 1 0%` 随外框等比平滑收缩，落定瞬间与静态文档流实现 0px 无缝契合。
+- **独立毛玻璃遮罩层**：
+  将 `backdrop-blur` 从 slot 容器剥离至同级独立的 `[data-composer-backdrop]` 节点，动画期仅对合成透明度 `opacity` 做淡入淡出（0 ↔ 1），避免逐帧缩放引发模糊纹理高频重光栅（契约 462），并根除祖先 `backdrop-filter` 对内部 `fixed` 弹层包含块的劫持。
+- **软键盘瞬移零延迟保持**：
+  - 静止收缩态（回车撑高）与落定后的 `expanded` 态（纯 `absolute inset-0`，清空内联 `height` 与 `transition`）均**零过渡属性**；
+  - 软键盘弹出/收起、窗口拖拽及右侧面板开合触发的视口高度变化全程 0ms 原生瞬时跟随；
+  - 展开动画过程中若软键盘突然弹出收缩宿主高度，`ResizeObserver` 同帧动态重定向目标高度，底边始终紧贴键盘顶边平滑入位。
+
+### 3. 验证与回归锚点
+- 定向测试覆盖：
+  - 桌面端 `src/renderer/src/components/Composer.expandCaret.test.tsx`（光标落点保真、文件胶囊拓扑保真、4 行浮现展开按钮、双向阻尼过渡动画与半途反向打断）；
+  - 桌面端 `src/renderer/src/components/Composer.expandAttachments.test.tsx`（图片附件、灯箱分级 Esc 拦截、粘贴图片）；
+  - 移动端 `mobile/src/pages/SessionPage.expand.test.tsx`（单实例复用、底栏发送自收起、双收起按钮、自适应高度、落点继承、图片缩略图、双向阻尼过渡与软键盘瞬移不变）；
+  - 移动端 `mobile/src/pages/SessionPage.photo.test.tsx`、`SessionPage.voice.test.tsx`（相册唤起与语音输入闭环）；
+  - 共享层 `src/shared/composerExpand.test.ts`（四态状态机流转、行数阈值扫描、落点夹紧、时长计算）；
+- 契约 203 能红自检：故意破坏状态推导与过渡清理，测试精确转红，还原后全绿。
 
 > [← 返回总览](../index.md)

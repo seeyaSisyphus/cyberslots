@@ -24,6 +24,20 @@ export interface CaretRange {
   end: number;
 }
 
+/** 输入框原地上浮四态状态机（覆盖展开中、已展开、收起中与半途反向打断）。 */
+export type ComposerExpandPhase = 'collapsed' | 'expanding' | 'expanded' | 'collapsing';
+
+/** 双端统一阻尼减速曲线（契约 139）。 */
+export const COMPOSER_EXPAND_EASE = 'cubic-bezier(0.32, 0.72, 0, 1)';
+
+/** 上浮展开基础与封顶时长（ms）。 */
+export const COMPOSER_EXPAND_BASE_MS = 230;
+export const COMPOSER_EXPAND_MAX_MS = 300;
+
+/** 原位收起基础与封顶时长（ms）：回落略干脆，末端阻尼零回弹。 */
+export const COMPOSER_COLLAPSE_BASE_MS = 210;
+export const COMPOSER_COLLAPSE_MAX_MS = 270;
+
 /**
  * O(minLines) 扫描换行符判定是否达到指定行数，避免大段粘贴时 `split('\n')` 分配整组字符串。
  */
@@ -72,4 +86,37 @@ export function resolveExpandedCaret(
   const start = Math.min(Math.max(hint.start, 0), max);
   const end = Math.min(Math.max(hint.end, start), max);
   return { start, end };
+}
+
+/**
+ * 由目标布尔态 `expanded` 与当前视觉落定态 `visualPhase` 推导本帧生效相位：
+ * - 同帧立即进入 `expanding` / `collapsing`，杜绝首帧闪烁或提前回流；
+ * - 支持动画半途随时反向打断（`expanding -> collapsing` / `collapsing -> expanding`）。
+ */
+export function deriveComposerExpandPhase(
+  expanded: boolean,
+  visualPhase: ComposerExpandPhase,
+): ComposerExpandPhase {
+  if (expanded) {
+    return visualPhase === 'expanded' ? 'expanded' : 'expanding';
+  }
+  return visualPhase === 'collapsed' ? 'collapsed' : 'collapsing';
+}
+
+/**
+ * 按起止像素差计算平滑过渡时长：
+ * - 无位移（`< 1px`，如无布局的测试环境或同高）返回 `0`（同步落定，不挂定时器）；
+ * - 正常行程按 `deltaPx / 12` 温和补偿并夹紧在 `[baseMs, maxMs]`。
+ */
+export function computeComposerExpandDurationMs(
+  deltaPx: number,
+  expanding: boolean,
+  baseMs = expanding ? COMPOSER_EXPAND_BASE_MS : COMPOSER_COLLAPSE_BASE_MS,
+  maxMs = expanding ? COMPOSER_EXPAND_MAX_MS : COMPOSER_COLLAPSE_MAX_MS,
+): number {
+  if (!Number.isFinite(deltaPx) || Math.abs(deltaPx) < 1 || baseMs <= 4 || maxMs <= 4) {
+    return 0;
+  }
+  const safeMax = Math.max(baseMs, maxMs);
+  return Math.min(safeMax, Math.round(baseMs + Math.abs(deltaPx) / 12));
 }
