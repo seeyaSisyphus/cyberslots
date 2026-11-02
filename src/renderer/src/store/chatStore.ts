@@ -1372,9 +1372,13 @@ function flushOutboxPersist(get: () => ChatState): void {
     outboxTimer = undefined;
   }
   const outbox = get().queues;
-  void window.cyberslots
-    .outboxSave(outbox)
-    .catch((err) => rlog.error('chat', 'outbox save failed', { sessions: Object.keys(outbox).length }, err));
+  // 防抖定时器可能在测试/早期启动（preload 桥尚未注入）时触发：缺方法就静默跳过，
+  // 不能从定时器里抛 uncaught TypeError（会把全绿套件的退出码打成 1）。
+  const save = window.cyberslots?.outboxSave;
+  if (typeof save !== 'function') return;
+  void save(outbox).catch((err) =>
+    rlog.error('chat', 'outbox save failed', { sessions: Object.keys(outbox).length }, err),
+  );
 }
 
 /** 队列增删改后触发防抖落盘（重启恢复的唯一持久化通道）。 */
