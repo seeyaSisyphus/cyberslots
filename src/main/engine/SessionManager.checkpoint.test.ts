@@ -21,6 +21,7 @@ import { estimateRowCost, estimateRowCostUsd, findPricing, pricingTable } from '
 import { mergeSessionUsageTotals, summarizeMessages } from '@shared/usageSummary';
 import { serializeHistory } from './historySeed';
 import { SessionManager } from './SessionManager';
+import type { MessageStartupFacts } from './messageStore';
 
 // vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -300,7 +301,34 @@ describe('SessionManager 在途兜底记账', () => {
     expect(stats.totals.outputTokens).toBe(1500);
     expect(stats.totals.requests).toBe(12);
     // 新进程续号必须跳过崩溃回合号，否则下个真实回合复用 42 会顶掉台账行的去重键。
-    expect((sm2 as unknown as { sessionMaxTurnId: (s: string) => number }).sessionMaxTurnId('s1')).toBeGreaterThanOrEqual(42);
+    const facts = await (sm2 as unknown as {
+      messageStore: { readStartupFactsAsync(id: string, accept: (message: UnifiedMessage) => boolean): Promise<MessageStartupFacts> };
+    }).messageStore.readStartupFactsAsync('s1', () => false);
+    expect((sm2 as unknown as { sessionMaxTurnId: (s: string, f: MessageStartupFacts) => number }).sessionMaxTurnId('s1', facts)).toBeGreaterThanOrEqual(42);
+  });
+
+  it('启动事实降级时，续号回退全量历史取真实最大值', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'dsh');
+    mkdirSync(join(state.dir, 'messages'), { recursive: true });
+    writeFileSync(join(state.dir, 'messages', 's1.json'), JSON.stringify([
+      { kind: 'turn_end', id: 'old', turnId: 40, stopReason: 'end_turn', createdAt: 1 },
+      { kind: 'turn_end', id: 'new', turnId: 5, stopReason: 'end_turn', createdAt: 2 },
+    ]), 'utf8');
+    const facts: MessageStartupFacts = { hasHistory: true, maxTurnId: 0, degraded: true };
+    expect((sm as unknown as { sessionMaxTurnId: (s: string, f: MessageStartupFacts) => number }).sessionMaxTurnId('s1', facts)).toBe(40);
+  });
+
+  it('undo 台账参与续号，删除回合的高水位不复用', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'dsh');
+    const ledger = (sm as unknown as {
+      usageRollbackLedger: {
+        append(sessionId: string, engine: 'dsh', rows: Array<{ ts: number; turnId: number; calls: number; input: number; output: number; cached: number; model: string }>): Promise<void>;
+      };
+    }).usageRollbackLedger;
+    await ledger.append('s1', 'dsh', [{ ts: 1, turnId: 40, calls: 1, input: 10, output: 5, cached: 0, model: 'm' }]);
+    expect((sm as unknown as { sessionMaxTurnId: (s: string, f: MessageStartupFacts) => number }).sessionMaxTurnId('s1', { hasHistory: true, maxTurnId: 0 })).toBe(40);
   });
 
   it('旧数据兼容：已读但遗留 interrupted 的会话在恢复时清除状态', () => {

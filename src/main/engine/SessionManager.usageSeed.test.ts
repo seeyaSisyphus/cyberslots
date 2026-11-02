@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import { SessionManager } from './SessionManager';
+import type { MessageStartupFacts } from './messageStore';
 import { estimateSeedTokens } from './historySeed';
 
 // vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
@@ -74,26 +75,44 @@ function turnEnd(contextUsed: number, turnId: number): UnifiedMessage {
   };
 }
 
+function pendingFacts(): {
+  reading: Promise<MessageStartupFacts>;
+  release: (message: UnifiedMessage | undefined) => void;
+} {
+  let release!: (message: UnifiedMessage | undefined) => void;
+  const reading = new Promise<MessageStartupFacts>((resolve) => {
+    release = (message) => resolve({ hasHistory: !!message, maxTurnId: message?.turnId ?? 0, message });
+  });
+  return { reading, release };
+}
+
 /** 私有成员结构视图（与 SessionManager 的 private 字段名逐个对应；
  *  不做交叉类型 —— private 字段会把交叉缩减成 never）。 */
 type SMInternals = {
-  seedUsageOnStart(s: { meta: SessionMeta }): void;
+  seedUsageOnStart(s: { meta: SessionMeta }): Promise<void>;
+  messageStore: {
+    evict(id: string): Promise<void>;
+    readStartupFactsAsync(id: string, accept: (message: UnifiedMessage) => boolean): Promise<MessageStartupFacts>;
+  };
   saveMessages(id: string, msgs: UnifiedMessage[]): Promise<void>;
   forward(id: string, event: unknown): void;
   onEngineEvent(id: string, event: EngineEvent): void;
   lastUsageSnapshot: Map<string, { used: number; size: number }>;
-  sessions: Map<string, { meta: SessionMeta; adapter?: unknown }>;
+  sessions: Map<string, { meta: SessionMeta; adapter?: unknown; runtimeGen?: number }>;
   persistMetasTimer: ReturnType<typeof setTimeout> | null;
 };
 
 describe('SessionManager 恢复会话用量种子', () => {
-  it('无在册快照时从最后一条 turn_end 合成 resume-seed 帧并转发', async () => {
+  it('冷消息库经异步尾查从最后一条 turn_end 合成 resume-seed 帧并转发', async () => {
     const sm = makeSM();
     const smx = sm as unknown as SMInternals;
     injectSession(sm, 's1', 'codex', { contextWindow: 200000 });
     await smx.saveMessages('s1', [turnEnd(12000, 1), turnEnd(45000, 2)]);
+    await smx.messageStore.evict('s1');
+    const findLast = vi.spyOn(smx.messageStore, 'readStartupFactsAsync');
     const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
-    smx.seedUsageOnStart(smx.sessions.get('s1')!);
+    await smx.seedUsageOnStart(smx.sessions.get('s1')!);
+    expect(findLast).toHaveBeenCalledWith('s1', expect.any(Function));
     expect(forward).toHaveBeenCalledWith('s1', { type: 'usage.update', used: 45000, size: 200000, origin: 'resume-seed' });
     expect(smx.lastUsageSnapshot.get('s1')).toEqual({ used: 45000, size: 200000 });
   });
@@ -105,17 +124,95 @@ describe('SessionManager 恢复会话用量种子', () => {
     await smx.saveMessages('s1', [turnEnd(45000, 1)]);
     smx.lastUsageSnapshot.set('s1', { used: 60000, size: 200000 });
     const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
-    smx.seedUsageOnStart(smx.sessions.get('s1')!);
+    await smx.seedUsageOnStart(smx.sessions.get('s1')!);
     expect(forward).not.toHaveBeenCalled();
     expect(smx.lastUsageSnapshot.get('s1')).toEqual({ used: 60000, size: 200000 });
   });
 
-  it('无历史（全新会话）不播种', () => {
+  it('慢盘读取期间到达真实用量时，迟到的旧种子不得覆盖', async () => {
+    const sm = makeSM();
+    const smx = sm as unknown as SMInternals;
+    injectSession(sm, 's1', 'codex', { contextWindow: 200000 });
+    const { reading, release } = pendingFacts();
+    vi.spyOn(smx.messageStore, 'readStartupFactsAsync').mockReturnValue(reading);
+    const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
+    const pending = smx.seedUsageOnStart(smx.sessions.get('s1')!);
+    smx.lastUsageSnapshot.set('s1', { used: 60000, size: 200000 });
+    release(turnEnd(12000, 1));
+    await pending;
+    expect(forward).not.toHaveBeenCalled();
+    expect(smx.lastUsageSnapshot.get('s1')).toEqual({ used: 60000, size: 200000 });
+  });
+
+  it('慢读期间到达 size=0 的真实帧时，保留新 used 并只补已知窗口', async () => {
+    const sm = makeSM();
+    const smx = sm as unknown as SMInternals;
+    injectSession(sm, 's1', 'codex', { contextWindow: 200000 });
+    const { reading, release } = pendingFacts();
+    vi.spyOn(smx.messageStore, 'readStartupFactsAsync').mockReturnValue(reading);
+    const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
+    const pending = smx.seedUsageOnStart(smx.sessions.get('s1')!);
+    smx.lastUsageSnapshot.set('s1', { used: 60000, size: 0 });
+    release(turnEnd(12000, 1));
+    await pending;
+    expect(forward).toHaveBeenCalledWith('s1', { type: 'usage.update', used: 60000, size: 200000, origin: 'resume-seed' });
+    expect(smx.lastUsageSnapshot.get('s1')).toEqual({ used: 60000, size: 200000 });
+  });
+
+  it('branchSeedTokens 与 size=0 真实帧并存时同样保留真实 used', async () => {
+    const sm = makeSM();
+    const smx = sm as unknown as SMInternals;
+    injectSession(sm, 'b1', 'kimi', { contextWindow: 200000, branchSeedTokens: 80000 });
+    smx.lastUsageSnapshot.set('b1', { used: 60000, size: 0 });
+    const findLast = vi.spyOn(smx.messageStore, 'readStartupFactsAsync');
+    const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
+    await smx.seedUsageOnStart(smx.sessions.get('b1')!);
+    expect(findLast).not.toHaveBeenCalled();
+    expect(forward).toHaveBeenCalledWith('b1', { type: 'usage.update', used: 60000, size: 200000, origin: 'resume-seed' });
+  });
+
+  it('慢读期间会话替换或运行世代变化时，迟到种子一律丢弃', async () => {
+    for (const mode of ['replace', 'runtimeGen'] as const) {
+      const sm = makeSM();
+      const smx = sm as unknown as SMInternals;
+      injectSession(sm, 's1', 'codex', { contextWindow: 200000 });
+      const { reading, release } = pendingFacts();
+      vi.spyOn(smx.messageStore, 'readStartupFactsAsync').mockReturnValue(reading);
+      const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
+      const live = smx.sessions.get('s1')!;
+      const pending = smx.seedUsageOnStart(live);
+      if (mode === 'replace') smx.sessions.delete('s1');
+      else live.runtimeGen = (live.runtimeGen ?? 0) + 1;
+      release(turnEnd(12000, 1));
+      await pending;
+      expect(forward, mode).not.toHaveBeenCalled();
+      expect(smx.lastUsageSnapshot.has('s1'), mode).toBe(false);
+    }
+  });
+
+  it('慢读期间窗口更新后使用最新值，合成种子不得回写旧窗口', async () => {
+    const sm = makeSM();
+    const smx = sm as unknown as SMInternals;
+    injectSession(sm, 's1', 'codex', { contextWindow: 200000 });
+    const { reading, release } = pendingFacts();
+    vi.spyOn(smx.messageStore, 'readStartupFactsAsync').mockReturnValue(reading);
+    const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
+    const live = smx.sessions.get('s1')!;
+    const pending = smx.seedUsageOnStart(live);
+    live.meta.contextWindow = 500000;
+    release(turnEnd(12000, 1));
+    await pending;
+    expect(forward).toHaveBeenCalledWith('s1', { type: 'usage.update', used: 12000, size: 500000, origin: 'resume-seed' });
+    smx.onEngineEvent('s1', { type: 'usage.update', used: 12000, size: 200000, origin: 'resume-seed' });
+    expect(live.meta.contextWindow).toBe(500000);
+  });
+
+  it('无历史（全新会话）不播种', async () => {
     const sm = makeSM();
     const smx = sm as unknown as SMInternals;
     injectSession(sm, 's1', 'codex', { contextWindow: 200000 });
     const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
-    smx.seedUsageOnStart(smx.sessions.get('s1')!);
+    await smx.seedUsageOnStart(smx.sessions.get('s1')!);
     expect(forward).not.toHaveBeenCalled();
     expect(smx.lastUsageSnapshot.has('s1')).toBe(false);
   });
@@ -209,8 +306,10 @@ describe('SessionManager 恢复会话用量种子', () => {
     injectSession(sm, 'b1', 'kimi', { contextWindow: 200000, branchSeedTokens: 80000 });
     // 父历史里是「旧引擎的大读数」（900k），绝不能当分支占用
     await smx.saveMessages('b1', [turnEnd(900000, 1)]);
+    const findLast = vi.spyOn(smx.messageStore, 'readStartupFactsAsync');
     const forward = vi.spyOn(smx, 'forward').mockImplementation(() => undefined);
-    smx.seedUsageOnStart(smx.sessions.get('b1')!);
+    await smx.seedUsageOnStart(smx.sessions.get('b1')!);
+    expect(findLast).not.toHaveBeenCalled();
     expect(forward).toHaveBeenCalledWith('b1', { type: 'usage.update', used: 80000, size: 200000, origin: 'resume-seed' });
     // ★ M1 回归锚（2026-10-03 评审）：合成种子帧（origin:'resume-seed'，used 正是
     // branchSeedTokens）流经 usage.update 处理器时**不得**退役它自己 —— 否则

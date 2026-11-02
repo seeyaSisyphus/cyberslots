@@ -5,15 +5,20 @@
  * 淘汰先快照、删除清理三文件、阈值压缩、digest 稳定、reconcile 加载期生效。
  * 环境：纯 node（dir 注入 tmp 目录，不依赖 electron）。
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, appendFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, UnifiedMessage } from '@shared/types';
 
 import { MessageStore } from './messageStore';
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
+});
 
 const dirs: string[] = [];
 /** 本用例集建过的 store：收尾前必须先等它们的写链落地。
@@ -119,6 +124,161 @@ describe('messageStore', () => {
     // 自包含的 put 完整捞回。
     expect(msgs.map((m) => m.id)).toEqual(['later']);
     expect((await import('node:fs')).readdirSync(dir).some((f) => f.startsWith('s1.json.corrupt-'))).toBe(true);
+  });
+
+  it('readStartupFactsAsync：驻留会话直接从内存取启动事实', async () => {
+    const { store } = mkStore();
+    store.append('s1', textMsg('m1', '目标'));
+    store.append('s1', textMsg('m2', '尚未落盘的最新内容'));
+    const facts = await store.readStartupFactsAsync('s1', (m) => m.id === 'm1');
+    expect(facts.message).toEqual(textMsg('m1', '目标'));
+    expect(facts.hasHistory).toBe(true);
+  });
+
+  it('readStartupFactsAsync：在飞淘汰未落快照前不返回', async () => {
+    const { store } = mkStore();
+    const internal = store as unknown as { writeSnapshot(id: string, messages: UnifiedMessage[]): Promise<void> };
+    const writeSnapshot = internal.writeSnapshot.bind(store);
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const writeEntered = new Promise<void>((resolve) => { entered = resolve; });
+    internal.writeSnapshot = async (id, messages) => {
+      entered();
+      await gate;
+      return writeSnapshot(id, messages);
+    };
+    store.append('s1', textMsg('m1', '淘汰前内容'));
+    const evicting = store.evict('s1');
+    await writeEntered;
+    let settled = false;
+    const reading = store.readStartupFactsAsync('s1', (m) => m.id === 'm1').then((facts) => {
+      settled = true;
+      return facts;
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(settled).toBe(false);
+    release();
+    expect((await reading).message).toEqual(textMsg('m1', '淘汰前内容'));
+    await evicting;
+  });
+
+  it('readStartupFactsAsync：冷会话只逐条解析候选，非单调历史仍取真实最大回合号', async () => {
+    const { store, dir } = mkStore();
+    store.append('s1', textMsg('m1', '目标', 40));
+    store.append('s1', textMsg('m2', '引号 " 与括号 } { 以及反斜杠 \\，另有 "turnId":9999999999999999', 5));
+    await store.snapshot('s1');
+    await store.evict('s1');
+    const fresh = new MessageStore(() => dir);
+    const parse = vi.spyOn(JSON, 'parse');
+    const syncRead = vi.mocked(readFileSync);
+    syncRead.mockClear();
+    try {
+      const facts = await fresh.readStartupFactsAsync('s1', (m) => m.id === 'm1');
+      expect(facts).toMatchObject({ hasHistory: true, maxTurnId: 40 });
+      expect(facts.message).toEqual(textMsg('m1', '目标', 40));
+      expect(parse).toHaveBeenCalledTimes(2);
+      for (const [raw] of parse.mock.calls) expect(raw.trimStart().startsWith('{')).toBe(true);
+      expect(syncRead).not.toHaveBeenCalled();
+      expect(fresh.isResident('s1')).toBe(false);
+    } finally {
+      parse.mockRestore();
+      syncRead.mockClear();
+    }
+  });
+
+  it('readStartupFactsAsync：无命中时在字节与候选预算内放弃候选解析', async () => {
+    const { store, dir } = mkStore();
+    for (let i = 0; i < 300; i++) store.append('s1', textMsg(`m${i}`, 'x'));
+    store.append('huge', textMsg('huge', 'x'.repeat(5 * 1024 * 1024)));
+    await store.snapshot('s1');
+    await store.snapshot('huge');
+    await store.evict('s1');
+    await store.evict('huge');
+    const fresh = new MessageStore(() => dir);
+    const parse = vi.spyOn(JSON, 'parse');
+    try {
+      expect((await fresh.readStartupFactsAsync('s1', () => false)).message).toBeUndefined();
+      expect(parse).toHaveBeenCalledTimes(256);
+      parse.mockClear();
+      expect((await fresh.readStartupFactsAsync('huge', () => false)).message).toBeUndefined();
+      expect(parse).not.toHaveBeenCalled();
+    } finally {
+      parse.mockRestore();
+    }
+  });
+
+  it('readStartupFactsAsync：journal-only 历史仍识别存在性、最大回合号与候选', async () => {
+    const { store, dir } = mkStore();
+    store.fold('s1', turnEnd(42));
+    await settle(store);
+    const fresh = new MessageStore(() => dir);
+    const facts = await fresh.readStartupFactsAsync('s1', (m) => m.kind === 'turn_end');
+    expect(facts).toMatchObject({ hasHistory: true, maxTurnId: 42 });
+    expect(facts.message).toMatchObject({ kind: 'turn_end', turnId: 42 });
+  });
+
+  it('readStartupFactsAsync：journal 的新候选覆盖快照旧候选', async () => {
+    const { store, dir } = mkStore();
+    store.fold('s1', turnEnd(40));
+    await store.snapshot('s1');
+    store.fold('s1', turnEnd(42));
+    await settle(store);
+    const fresh = new MessageStore(() => dir);
+    expect((await fresh.readStartupFactsAsync('s1', (m) => m.kind === 'turn_end')).message).toMatchObject({ turnId: 42 });
+  });
+
+  it('readStartupFactsAsync：无关 remove 不屏蔽快照候选', async () => {
+    const { store, dir } = mkStore();
+    store.fold('s1', turnEnd(40));
+    await store.snapshot('s1');
+    store.append('s1', textMsg('other', '无关消息'));
+    expect(store.remove('s1', 'other')).toBe(true);
+    await settle(store);
+    const fresh = new MessageStore(() => dir);
+    expect((await fresh.readStartupFactsAsync('s1', (m) => m.kind === 'turn_end')).message).toMatchObject({ turnId: 40 });
+  });
+
+  it('readStartupFactsAsync：命中候选的 remove 必须屏蔽旧快照', async () => {
+    const { store, dir } = mkStore();
+    store.fold('s1', turnEnd(40));
+    await store.snapshot('s1');
+    const target = store.get('s1').find((m) => m.kind === 'turn_end')!;
+    expect(store.remove('s1', target.id)).toBe(true);
+    await settle(store);
+    const fresh = new MessageStore(() => dir);
+    expect((await fresh.readStartupFactsAsync('s1', (m) => m.kind === 'turn_end')).message).toBeUndefined();
+  });
+
+  it('readStartupFactsAsync：嵌套超大 turnId 不参与续号', async () => {
+    const { dir } = mkStore();
+    writeFileSync(snapFile(dir, 's1'), JSON.stringify([
+      { kind: 'turn_end', id: 'valid', turnId: 40, stopReason: 'end_turn', createdAt: 1, detail: { turnId: 9999999999999999 } },
+    ]), 'utf8');
+    const fresh = new MessageStore(() => dir);
+    expect((await fresh.readStartupFactsAsync('s1', () => false)).maxTurnId).toBe(40);
+  });
+
+  it('readStartupFactsAsync：快照读取失败仍保留 journal 事实并标 degraded', async () => {
+    const { store, dir } = mkStore();
+    store.fold('s1', turnEnd(42));
+    await settle(store);
+    mkdirSync(snapFile(dir, 's1'));
+    const fresh = new MessageStore(() => dir);
+    const facts = await fresh.readStartupFactsAsync('s1', (m) => m.kind === 'turn_end');
+    expect(facts).toMatchObject({ hasHistory: true, maxTurnId: 42, degraded: true });
+    expect(facts.message).toMatchObject({ kind: 'turn_end', turnId: 42 });
+  });
+
+  it('journal 重放后淘汰先固化快照，冷尾查不丢增量', async () => {
+    const { store, dir } = mkStore();
+    store.fold('s1', delta(1, 'journal 增量'));
+    await settle(store);
+    const fresh = new MessageStore(() => dir);
+    expect(fresh.get('s1')[0]).toMatchObject({ text: 'journal 增量' });
+    await fresh.evict('s1');
+    expect(existsSync(jrnlFile(dir, 's1'))).toBe(false);
+    expect(JSON.parse(readFileSync(snapFile(dir, 's1'), 'utf8'))[0]).toMatchObject({ text: 'journal 增量' });
   });
 
   it('truncateAfter：undo 截断落 journal，重放保持截断', async () => {

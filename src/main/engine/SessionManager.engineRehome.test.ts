@@ -133,6 +133,15 @@ describe('buildAdapter 接线：cwd 绑死引擎锚点失配抹掉 resumeSession
     await expect(buildResumePass(sm, match, 'old')).resolves.toBe('old');
   });
 
+  it('真实 buildAdapter 的 quietResumeFallback 不触发整份消息加载', async () => {
+    const sm = makeSM();
+    const getMessages = vi.spyOn(sm, 'getMessages');
+    const src = SRC();
+    const meta = metaOf('w3', 'dsh', { cwd: src, engineSessionId: 'old', engineSessionCwd: src });
+    await expect(buildResumePass(sm, meta, 'old')).resolves.toBe('old');
+    expect(getMessages).not.toHaveBeenCalled();
+  });
+
   it('opencode：锚点 ≠ cwd → resumeSessionId 同样被抹掉（directory 级会话存储）', async () => {
     const sm = makeSM();
     const meta = metaOf('w4', 'opencode', { cwd: SRC(), engineSessionId: 'old', engineSessionCwd: WT() });
