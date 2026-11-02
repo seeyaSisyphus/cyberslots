@@ -38,7 +38,7 @@
  * 居中图标槽 + gap-1.5，整行点按展开，左滑隐藏（SwipeRail）。
  */
 
-import { Fragment, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { RefreshCw, X } from 'lucide-react';
 
 import {
@@ -129,6 +129,19 @@ export function TowerPill({
   const dismiss = useRemoteStore((s) => s.dismissTower);
   const [open, setOpen] = useState(false);
   const [dismissingSig, setDismissingSig] = useState<string | null>(null);
+  // 离场动画的 210ms 落账定时器：卸载必须撤销，否则会在组件已卸载后写 store
+  //（迟到的 dismiss 会把「下一条/下一屏」的同一签名行条误标成已关闭；测试里表现为
+  //  跨用例污染 —— 上一个用例的关闭动画把下一个用例的行条直接抹掉）。
+  const dismissTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (dismissTimer.current !== null) {
+        clearTimeout(dismissTimer.current);
+        dismissTimer.current = null;
+      }
+    },
+    [],
+  );
   // 收尾二次确认开关 与 成员死亡解释目标。**必须在 early return 之前**
   // （hook 无条件顶层执行，hooks-guard 硬拦）。
   const [confirmTeardown, setConfirmTeardown] = useState(false);
@@ -163,7 +176,8 @@ export function TowerPill({
   const handleDismiss = (): void => {
     if (dismissing) return;
     setDismissingSig(signature);
-    setTimeout(() => {
+    dismissTimer.current = setTimeout(() => {
+      dismissTimer.current = null;
       dismiss(sessionId, signature);
       setDismissingSig(null);
     }, 210);

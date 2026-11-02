@@ -111,6 +111,23 @@ function dialogWith(text: string): HTMLElement {
   return el as HTMLElement;
 }
 
+/**
+ * 等弹层出现（最多 2s）：`onLoadInbox` 是异步结算，点击后立刻断言在满载 / v8
+ * 覆盖率插桩下会偶发「晚一拍」假红（同文件「读失败」用例已有同款宽限）。
+ * 断言仍是「必须出现」，只是不再一次定生死。
+ */
+async function dialogWithEventually(text: string, ms = 2_000): Promise<HTMLElement> {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    const el = [...document.body.children].find((c) => c.textContent?.includes(text));
+    if (el) return el as HTMLElement;
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    });
+  }
+  return dialogWith(text);
+}
+
 function reportButton(host: HTMLElement): HTMLButtonElement {
   const btn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '汇报');
   if (!btn) throw new Error('未找到「汇报」按钮：文案漂移或动作行未渲染');
@@ -411,7 +428,7 @@ describe('TowerPill · 收件箱查看器', () => {
     });
 
     // 半屏 Sheet（portal 到 body）里应出现发件人/收件人/主题/正文
-    const sheet = dialogWith('scope-approved M3');
+    const sheet = await dialogWithEventually('scope-approved M3');
     expect(sheet.textContent).toContain('塔收件箱');
     expect(sheet.textContent).toContain('tower');
     expect(sheet.textContent).toContain('fix-ustf');
@@ -447,7 +464,7 @@ describe('TowerPill · 收件箱查看器', () => {
     await act(async () => {
       buttonByText(host, '收件箱 60 条消息')!.click();
     });
-    expect(dialogWith('另有 10 条更早的消息未显示')).toBeTruthy();
+    expect(await dialogWithEventually('另有 10 条更早的消息未显示')).toBeTruthy();
   });
 
   it('★ 读失败如实说明原因，不假装空收件箱', async () => {
@@ -456,12 +473,9 @@ describe('TowerPill · 收件箱查看器', () => {
     });
     await act(async () => {
       buttonByText(host, '收件箱 3 条消息')!.click();
-      // 失败弹层要等 loader 的 rejection 结算后才挂载：act 默认只冲刷微任务，
-      // 全量并发下（3 worker 满载）偶发结算晚一拍 → 这里多等一个宏任务再断言。
-      // 断言本身不放松（仍然要求出现「读取收件箱失败」），只是不再一次定生死。
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
     });
-    expect(dialogWith('读取收件箱失败')).toBeTruthy();
+    // 失败弹层要等 loader 的 rejection 结算后才挂载：断言不放松，只给有界等待。
+    expect(await dialogWithEventually('读取收件箱失败')).toBeTruthy();
   });
 
   it('★ 未注入 loader → 条数退化为纯文本（不摆点了没反应的按钮）', async () => {
