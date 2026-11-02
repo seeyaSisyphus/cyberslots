@@ -91,6 +91,11 @@ const PHASE_KEY: Record<
   done: 'cliPhaseDone',
 };
 
+/** 引擎版本行网格列定义：图标+名称 / 版本号 / 渠道徽标 / 锚定路径 / 状态徽标 / 操作区。
+ *  六列固定列宽与自适应路径槽位确保全引擎在任意屏幕宽度下严格水平对齐。 */
+const ROW_GRID_CLS =
+  'grid grid-cols-[116px_136px_68px_minmax(0,1fr)_104px_112px] items-center gap-3 px-4 py-2.5';
+
 /** 弹窗里要展示的计划（含该引擎的可读名）。 */
 interface PendingUpdate {
   info: EngineCliVersionInfo;
@@ -408,12 +413,15 @@ export function EngineCliVersionSection(): JSX.Element {
               !isSettling;
             return (
               <div key={info.engine} className={i > 0 ? 'border-t border-line' : ''}>
-                <div className="flex items-center gap-3 px-4 py-2.5">
-                  <EngineIcon engine={info.engine} size={15} />
-                  <span className="w-[86px] shrink-0 truncate text-ui">{ENGINE_LABELS[info.engine]}</span>
+                <div className={ROW_GRID_CLS}>
+                  {/* 列 1：引擎图标与名称 */}
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <EngineIcon engine={info.engine} size={15} />
+                    <span className="truncate text-ui">{ENGINE_LABELS[info.engine]}</span>
+                  </div>
 
-                  {/* 版本迁移串：当前值淡、目标值强调。 */}
-                  <span className="flex min-w-0 flex-1 items-center gap-1.5 font-mono text-[11px]">
+                  {/* 列 2：版本迁移串（当前值淡、目标值强调） */}
+                  <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px]">
                     <span className="truncate text-ink-faint">{info.current ?? '—'}</span>
                     {info.latest && info.state === 'outdated' && (
                       <>
@@ -424,25 +432,37 @@ export function EngineCliVersionSection(): JSX.Element {
                     {info.latest && info.state !== 'outdated' && (
                       <span className="shrink-0 text-ink-faint/70">/ {info.latest}</span>
                     )}
-                  </span>
+                  </div>
 
-                  {/* 渠道徽标：决定升级是否可点，必须先于版本可见。 */}
-                  <span className="shrink-0 rounded bg-bg-hover px-1.5 py-0.5 text-[9.5px] text-ink-faint">
-                    {t(CHANNEL_KEY[info.channel])}
-                  </span>
+                  {/* 列 3：渠道徽标（决定升级是否可点，必须先于版本可见） */}
+                  <div className="flex min-w-0 items-center">
+                    <span className="inline-flex shrink-0 items-center rounded bg-bg-hover px-1.5 py-0.5 text-[9.5px] text-ink-faint">
+                      {t(CHANNEL_KEY[info.channel] ?? 'cliChannelUnknown')}
+                    </span>
+                  </div>
 
-                  {/* 锚定路径：让用户看清「升的是哪一份」。列表行文本必须 onlyOverflow。 */}
-                  {info.anchorEntry && (
-                    <Tip content={info.anchorEntry} onlyOverflow>
-                      <span className="hidden max-w-[180px] shrink-0 truncate font-mono text-[10px] text-ink-faint xl:inline">
-                        {info.anchorEntry}
-                      </span>
-                    </Tip>
-                  )}
+                  {/* 列 4：锚定路径（让用户看清「升的是哪一份」；无路径时占位以保整列水平对齐） */}
+                  <div className="min-w-0">
+                    {info.anchorEntry ? (
+                      <Tip content={info.anchorEntry} onlyOverflow>
+                        <span className="block truncate font-mono text-[10px] text-ink-faint">
+                          {info.anchorEntry}
+                        </span>
+                      </Tip>
+                    ) : (
+                      <span className="block" aria-hidden="true" />
+                    )}
+                  </div>
 
-                  <span className={`shrink-0 rounded-md px-1.5 text-[10px] ${badge.cls}`}>{t(badge.key)}</span>
+                  {/* 列 5：状态徽标 */}
+                  <div className="flex min-w-0 items-center">
+                    <span className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[10px] ${badge.cls}`}>
+                      {t(badge.key)}
+                    </span>
+                  </div>
 
-                  <span className="flex w-[112px] shrink-0 justify-end">
+                  {/* 列 6：操作区（固定宽且右对齐） */}
+                  <div className="flex items-center justify-end">
                     {isUpdating ? (
                       <span className="inline-flex items-center gap-1.5 text-[11px] text-ink-soft">
                         <BrandSpinner size={12} color="var(--accent)" />
@@ -470,7 +490,7 @@ export function EngineCliVersionSection(): JSX.Element {
                         {info.state === 'unmanaged' ? t('cliManual') : ''}
                       </span>
                     )}
-                  </span>
+                  </div>
                 </div>
 
                 {/* 升级进度：字节/速度/ETA 只在主进程观测得到时出现。
