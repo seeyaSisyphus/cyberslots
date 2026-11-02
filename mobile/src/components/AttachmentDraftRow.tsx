@@ -1,9 +1,8 @@
 /**
- * AttachmentDraftRow — 移动端输入面的附件草稿行、附件入口与长文放大输入框。
+ * AttachmentDraftRow — 移动端输入面的附件草稿行与附件选择入口。
  *
- * 为什么外移：`SessionPage.tsx` 已超通用体量预算（契约 452 祖父基线），新增的
- * 文档 chip 行、文件选择入口、隐藏 input 全部收在这里；同时把原本内联在页面里的
- * 图片缩略图行 / 文件引用胶囊行 / 长文放大输入框一并搬来，让页面只留接线。
+ * 为什么外移：`SessionPage.tsx` 已超通用体量预算（契约 452 祖父基线），文档 chip 行、
+ * 文件选择入口、隐藏 input 与图片/文件引用草稿行统一收口在此，页面只做接线。
  *
  * 几何契约（契约 70 / 85 / 38）：
  *  - 所有草稿行都在输入卡**内部顶端**、`overflow-x-auto no-scrollbar` 横向滚动；
@@ -11,15 +10,12 @@
  *  - 菜单行与「相册图片」严格同几何（`px-2.5 py-2` + `h-5` 插槽 = 36px 等高）。
  */
 
-import type { Ref, RefObject } from 'react';
-import { Image as ImageIcon, Mic, Paperclip, Square, X } from 'lucide-react';
+import type { RefObject } from 'react';
+import { Paperclip, X } from 'lucide-react';
 
 import { useT } from '../i18n';
 import type { DraftDocument, DraftFileRef, LocalImage } from '../store/remoteStore';
 import AttachmentChip from './AttachmentChip';
-import { BrandSpinner } from './BrandSpinner';
-import { Sheet } from './Sheet';
-import { VoiceInputOverlay } from './VoiceInputOverlay';
 import FileIcon from './workspace/fileIcons';
 
 /** 图片草稿缩略图行（主输入卡与长文放大框共用同一份几何）。 */
@@ -205,203 +201,5 @@ export function DocumentPickButton({ onPick }: { onPick: () => void }): JSX.Elem
     >
       <Paperclip size={15} />
     </button>
-  );
-}
-
-/**
- * ExpandedInputSheet — 长文放大输入框（原在 SessionPage 底部）。
- *
- * 搬到这里只为兑现契约 452（SessionPage 体量不得上涨）：组件本身早已是纯 props
- * 驱动，与主输入卡共用同一份草稿 state；外移后页面只剩一处 JSX 接线。
- */
-export function ExpandedInputSheet({
-  open,
-  value,
-  onChange,
-  sending,
-  onClose,
-  tailLoaded = true,
-  onSend,
-  hasImages,
-  hasFiles,
-  images = [],
-  onOpenImage,
-  onRemoveImage,
-  documents = [],
-  onRemoveDocument,
-  onPickDocuments,
-  onPasteImages,
-  sttAvailable,
-  sttActive,
-  sttReady,
-  sttVolume,
-  sttLiveText,
-  onToggleVoice,
-  onStopVoice,
-  textareaRef,
-  onRecordSelection,
-  onPickImages,
-}: {
-  open: boolean;
-  value: string;
-  onChange: (value: string) => void;
-  sending: boolean;
-  onClose: () => void;
-  tailLoaded?: boolean;
-  onSend: () => void;
-  hasImages: boolean;
-  hasFiles?: boolean;
-  /** 图片草稿（长文抽屉内就地呈现缩略图行；与主输入卡同一份 state）。 */
-  images?: LocalImage[];
-  /** 点缩略图 → 打开灯箱（索引即该行序号，多图可左右切换）。 */
-  onOpenImage?: (index: number) => void;
-  /** 移除单张草稿（撤销 blob URL 与出列由调用方统一处理）。 */
-  onRemoveImage?: (previewUrl: string) => void;
-  /** 非图片附件草稿（长文抽屉内就地呈现 chip 行；与主输入卡同一份 state）。 */
-  documents?: DraftDocument[];
-  /** 移除单个文档草稿（与主输入卡共用同一个 handler）。 */
-  onRemoveDocument?: (key: string) => void;
-  /** 唤起系统文件选择器（底栏文件按钮）。 */
-  onPickDocuments?: () => void;
-  onPasteImages?: (files: File[]) => void;
-  sttAvailable?: boolean;
-  sttActive?: boolean;
-  sttReady?: boolean;
-  sttVolume?: number;
-  sttLiveText?: string;
-  onToggleVoice?: () => void;
-  onStopVoice?: () => void;
-  textareaRef?: Ref<HTMLTextAreaElement>;
-  onRecordSelection?: (el: HTMLTextAreaElement) => void;
-  onPickImages?: () => void;
-}): JSX.Element {
-  const t = useT();
-  const canSend = Boolean(tailLoaded && (value.trim() || sttActive || hasImages || hasFiles || documents.length > 0));
-  return (
-    <Sheet open={open} onClose={onClose} dock fullHeight dismissable={false} cardClassName="h-[100dvh] flex flex-col">
-      <div className="flex h-full min-h-0 flex-1 flex-col px-4 pb-4 pt-3.5">
-        {/* 顶部标题栏 */}
-        <div className="mb-2.5 flex shrink-0 items-center justify-between select-none">
-          <span className="text-[15px] font-semibold text-[var(--ink)]">{t('longInputTitle')}</span>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={t('collapse')}
-            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--ink-faint)] transition active:scale-90 active:bg-[var(--bg-hover)] active:text-ink"
-          >
-            <X size={17} />
-          </button>
-        </div>
-        {/* 实时语音输入灵动微抽屉（放大输入框内） */}
-        {sttActive && (
-          <div className="mb-2 shrink-0">
-            <VoiceInputOverlay
-              active={sttActive}
-              ready={sttReady ?? false}
-              interimText={sttLiveText ?? ''}
-              volume={sttVolume ?? 0}
-              onComplete={onStopVoice}
-            />
-          </div>
-        )}
-
-        {/* 编辑区卡片：草稿行钉在卡片内部顶端（契约 70：与主输入卡同构，缩略图
-            44px + 横向滚动 + 角标内联不负坐标），textarea 铺满卡片剩余高度。 */}
-        <div
-          className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[22px] transition focus-within:ring-1 focus-within:ring-[var(--accent)]"
-          style={{ background: 'var(--bg-panel)' }}
-        >
-          {/* 草稿行与主输入卡同构（契约 70）：图片 / 文档 chip 钉在卡片内部顶端。 */}
-          <ImageDraftRow
-            images={images}
-            onOpen={onOpenImage}
-            onRemove={(url) => onRemoveImage?.(url)}
-            className="shrink-0"
-          />
-          <DocumentDraftRow docs={documents} onRemove={onRemoveDocument} className="shrink-0" />
-
-          {/* 长文输入 textarea：撑满卡片剩余高度，支持自动聚焦与换行，无生硬边框 */}
-          <textarea
-            ref={textareaRef}
-            autoFocus
-            value={value}
-            onChange={(e) => onChange(e.target.value)}
-            onSelect={(e) => onRecordSelection?.(e.currentTarget)}
-            onClick={(e) => onRecordSelection?.(e.currentTarget)}
-            onKeyUp={(e) => onRecordSelection?.(e.currentTarget)}
-            className={`no-scrollbar min-h-0 w-full flex-1 resize-none bg-transparent px-3.5 pb-3.5 text-[15px] leading-relaxed outline-none ${images.length > 0 || documents.length > 0 ? 'pt-1.5' : 'pt-3.5'}`}
-            onPaste={(e) => {
-              const items = Array.from(e.clipboardData?.items ?? []);
-              const imageItems = items.filter((it) => it.type.startsWith('image/'));
-              if (imageItems.length > 0) {
-                e.preventDefault();
-                const files = imageItems.map((it) => it.getAsFile()).filter((f): f is File => !!f);
-                onPasteImages?.(files);
-              }
-            }}
-            placeholder={t('inputPlaceholder')}
-            enterKeyHint="enter"
-            style={{ color: 'var(--ink)' }}
-          />
-        </div>
-
-        {/* 底部操作区：收起 / 文件 / 相册 / 语音 / 发送 —— shrink-0：键盘避让压缩
-            抽屉高度时该行必须留在可视区 */}
-        <div className="mt-3 flex shrink-0 items-center justify-between gap-2.5">
-          <button
-            type="button"
-            onClick={onClose}
-            className="flex h-9 items-center justify-center rounded-full px-4 text-[13px] font-medium text-[var(--ink)] transition active:scale-[0.98]"
-            style={{ background: 'var(--bg-panel)' }}
-          >
-            {t('collapse')}
-          </button>
-          <div className="flex items-center gap-2">
-            {onPickDocuments && <DocumentPickButton onPick={onPickDocuments} />}
-            {onPickImages && (
-              <button
-                type="button"
-                onClick={onPickImages}
-                aria-label={t('addImage')}
-                className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition-all duration-150 active:scale-90"
-                style={{ background: 'var(--bg-panel)' }}
-              >
-                <ImageIcon size={15} />
-              </button>
-            )}
-            {sttAvailable && onToggleVoice && (
-              <button
-                type="button"
-                onClick={onToggleVoice}
-                aria-label={sttActive ? t('voiceTapToStop') : t('sttTitle')}
-                aria-pressed={sttActive}
-                className={`relative flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 ${
-                  sttActive ? 'voice-recording-active text-white' : 'text-ink-soft'
-                }`}
-                style={{
-                  background: sttActive ? 'var(--err)' : 'var(--bg-panel)',
-                  boxShadow: sttActive ? '0 0 14px rgba(220, 38, 38, 0.35)' : 'none',
-                }}
-              >
-                {sttActive ? <Square size={12} fill="currentColor" /> : <Mic size={15} />}
-              </button>
-            )}
-            <button
-              type="button"
-              className="flex h-9 items-center justify-center gap-1.5 rounded-full px-5 text-[13px] font-medium text-white shadow-sm transition active:scale-[0.98] disabled:opacity-40"
-              onClick={onSend}
-              disabled={!canSend || sending}
-              style={{
-                background: 'var(--accent)',
-                opacity: !canSend || sending ? 0.4 : 1,
-              }}
-            >
-              {sending ? <BrandSpinner size={13} color="#fff" /> : null}
-              {t('send')}
-            </button>
-          </div>
-        </div>
-      </div>
-    </Sheet>
   );
 }

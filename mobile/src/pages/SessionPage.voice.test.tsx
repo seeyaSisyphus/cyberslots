@@ -4,7 +4,7 @@
  * 手机端语音输入（STT）交互回归：
  * 1. 语音输入时内容不实时回显到输入框，仅在结束时才回显；
  * 2. 点击发送时若未结束语音输入，自动结束语音输入并回显后发送；
- * 3. 输入框放大后（ExpandedInputSheet）内部也有语音输入按钮，支持录音与直接发送。
+ * 3. 输入框原地上浮放大后沿用底栏语音输入与发送按钮，支持单实例录音、直接发送并自动收起。
  */
 import { createRoot } from 'react-dom/client';
 import { act } from 'react';
@@ -245,7 +245,7 @@ describe('SessionPage 语音输入交互', () => {
     }
   });
 
-  it('输入框放大后内部有语音输入按钮，支持在放大框内录音并发送', async () => {
+  it('输入框原地上浮放大后沿用底栏语音与发送按钮，支持录音直发并自动收起', async () => {
     seedSession('s-voice-expand');
     const host = document.createElement('div');
     document.body.appendChild(host);
@@ -255,66 +255,62 @@ describe('SessionPage 语音输入交互', () => {
       await act(async () => {
         root.render(<SessionPage sessionId="s-voice-expand" />);
       });
-      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+      await act(async () => {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setTimeout(resolve, 40);
+        await promise;
+      });
 
-      // 打开 ＋ 菜单
+      const beforeTextarea = document.querySelector('textarea')!;
       const moreButton = Array.from(document.querySelectorAll('button')).find(
         (b) => b.getAttribute('aria-label') === '会话选项',
       )!;
       await act(async () => { moreButton.click(); });
 
-      // 点击放大输入框
       const expandButton = Array.from(document.querySelectorAll('button')).find(
         (b) => b.textContent?.includes('放大输入框'),
       )!;
       await act(async () => { expandButton.click(); });
-      await act(async () => { await new Promise((r) => setTimeout(r, 260)); });
 
-      // 此时有两个 textarea，第二个是放大输入框里的
+      // 原地上浮复用同一个单实例 textarea，不挂载第二份弹窗编辑器
+      expect(document.querySelector('[data-composer-expanded="1"]')).not.toBeNull();
       const textareas = Array.from(document.querySelectorAll('textarea'));
-      expect(textareas.length).toBe(2);
-      const expandedTextarea = textareas[1]!;
+      expect(textareas.length).toBe(1);
+      expect(textareas[0]).toBe(beforeTextarea);
 
-      // 放大输入框内必须有语音输入按钮
-      const voiceButtons = Array.from(document.querySelectorAll('button')).filter(
+      // 底栏语音输入按钮原位可用
+      const voiceButton = Array.from(document.querySelectorAll('button')).find(
         (b) => b.getAttribute('aria-label') === '语音输入',
-      );
-      // 主界面与放大输入框各有一个（或者至少放大输入框内有）
-      expect(voiceButtons.length).toBeGreaterThanOrEqual(1);
-      const expandedVoiceButton = voiceButtons[voiceButtons.length - 1]!;
-
-      // 在放大输入框中点击语音输入
+      )!;
+      expect(voiceButton).toBeTruthy();
       await act(async () => {
-        expandedVoiceButton.click();
+        voiceButton.click();
       });
       expect(mockStart).toHaveBeenCalled();
 
-      // 模拟转写
       await act(async () => {
         latestCallbacks?.onFinal?.('在大输入框中语音输入一段话');
       });
-      // 放大输入框此时也不应有文字回显
-      expect(expandedTextarea.value).toBe('');
+      expect(beforeTextarea.value).toBe('');
 
-      // 直接点击放大输入框内的发送按钮
-      const sendButtons = Array.from(document.querySelectorAll('button')).filter(
-        (b) => b.textContent?.trim() === '发送',
-      );
-      const expandedSendButton = sendButtons[sendButtons.length - 1]!;
-      expect(expandedSendButton).toBeTruthy();
-      expect(expandedSendButton.hasAttribute('disabled')).toBe(false);
+      // 点击原底栏发送按钮：自动收敛语音、发送并复位原地上浮态
+      const sendButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '发送',
+      )!;
+      expect(sendButton).toBeTruthy();
+      expect(sendButton.hasAttribute('disabled')).toBe(false);
 
       await act(async () => {
-        expandedSendButton.click();
+        sendButton.click();
       });
 
-      // 验证成功发送
       const sendCall = callMock.mock.calls.find(([method]) => method === 'session.send');
       expect(sendCall).toBeTruthy();
       expect(sendCall?.[1]).toMatchObject({
         sessionId: 's-voice-expand',
         text: '在大输入框中语音输入一段话',
       });
+      expect(document.querySelector('[data-composer-expanded="1"]')).toBeNull();
     } finally {
       await act(async () => root.unmount());
       host.remove();

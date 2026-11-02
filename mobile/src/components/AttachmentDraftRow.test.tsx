@@ -4,16 +4,16 @@
  * AttachmentDraftRow / useDocumentDrafts 纯行为契约：
  *  - 文档草稿行渲染 AttachmentChip，删除按钮回调携带稳定 key；
  *  - 隐藏 input 的 accept 由共享扩展名白名单派生，change 后把 FileList 交回；
- *  - 长文放大框（ExpandedInputSheet）的文档 chip 行 / 文件按钮 / 纯文档可发；
  *  - 队列/撤销回填时 `draftDocumentsFromPayload` 由 base64 精确反算 size，
- *    并给缺失 name 的旧载荷一个稳定兜底名。
+ *    并给缺失 name 的旧载荷一个稳定兜底名；
+ *  - AddFileMenuItem / DocumentPickButton 保持零参回调纪律（契约 358）。
  */
 import { createRoot } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { AddFileMenuItem, DocumentDraftRow, DocumentPickButton, ExpandedInputSheet, HiddenAttachmentInput } from './AttachmentDraftRow';
-import { draftDocumentsFromPayload, DRAFT_DOCUMENT_ACCEPT, triggerDocumentPicker } from '../services/attachments';
+import { AddFileMenuItem, DocumentDraftRow, DocumentPickButton, HiddenAttachmentInput } from './AttachmentDraftRow';
+import { draftDocumentsFromPayload, DRAFT_DOCUMENT_ACCEPT } from '../services/attachments';
 import { useI18nStore } from '../i18n';
 import type { DraftDocument } from '../store/remoteStore';
 
@@ -149,107 +149,6 @@ describe('draftDocumentsFromPayload（队列 / 撤销回填）', () => {
     const first = draftDocumentsFromPayload(payload)[0]!;
     const second = draftDocumentsFromPayload(payload)[0]!;
     expect(first.key).not.toBe(second.key);
-  });
-});
-
-/**
- * 长文放大框（验收步骤 2）：草稿 chip 行 / 文件按钮派发 / 纯文档可发。
- *
- * 可失败性（契约 203）：
- *  - 删掉 `ExpandedInputSheet` 里的 `<DocumentDraftRow documents={documents} …/>` → 第 1 条红；
- *  - 把 `DocumentPickButton` 的 `onClick={() => onPick()}` 改回 `onClick={onPick}` → 第 2 条红
- *    （`pick.mock.calls[0]` 会收到 MouseEvent）；
- *  - 把 `canSend` 的判据收回 `value.trim()`（只看文本）→ 第 3 条红（发送钮 disabled）。
- */
-describe('ExpandedInputSheet 附件接线', () => {
-  let host: HTMLDivElement;
-
-  beforeEach(() => {
-    host = document.createElement('div');
-    document.body.appendChild(host);
-    useI18nStore.setState({ locale: 'zh' });
-  });
-
-  afterEach(() => {
-    host.remove();
-  });
-
-  const base = {
-    open: true,
-    value: '',
-    onChange: () => undefined,
-    sending: false,
-    onClose: () => undefined,
-    hasImages: false,
-  };
-
-  it('documents 非空时卡片顶端渲染文档 chip（名称 + 体积），删除回调携带稳定 key', async () => {
-    const onRemoveDocument = vi.fn();
-    const root = createRoot(host);
-    await act(async () => {
-      root.render(<ExpandedInputSheet {...base} onSend={() => undefined} documents={[DOC]} onRemoveDocument={onRemoveDocument} />);
-    });
-
-    expect(host.textContent).toContain('需求规格.pdf');
-    expect(host.textContent).toContain('2.0 KB');
-    const removeBtn = host.querySelector('button[aria-label="移除附件 需求规格.pdf"]') as HTMLButtonElement | null;
-    expect(removeBtn).not.toBeNull();
-    await act(async () => {
-      removeBtn!.click();
-    });
-    expect(onRemoveDocument).toHaveBeenCalledWith('doc-key-1');
-
-    await act(async () => root.unmount());
-  });
-
-  it('文件按钮派发文档 input.click()，且回调以零参执行（不把 MouseEvent 漏给 triggerDocumentPicker）', async () => {
-    // 真实选择器 input 必须挂在文档上：detached 会走 warn 分支，但 click() 照常派发。
-    const input = document.createElement('input');
-    input.type = 'file';
-    document.body.appendChild(input);
-    const clickSpy = vi.spyOn(input, 'click').mockImplementation(() => undefined);
-    // 与 SessionPage 的 `onPickDocuments={pickDocuments}` 同形：首参透传给 triggerDocumentPicker。
-    const pick = vi.fn((onAfterTrigger?: () => void) => {
-      triggerDocumentPicker(input, onAfterTrigger);
-    });
-    const root = createRoot(host);
-    await act(async () => {
-      root.render(<ExpandedInputSheet {...base} onSend={() => undefined} onPickDocuments={pick} />);
-    });
-
-    const fileBtn = host.querySelector('button[aria-label="添加文件"]') as HTMLButtonElement | null;
-    expect(fileBtn).not.toBeNull();
-    await act(async () => {
-      fileBtn!.click();
-    });
-    expect(clickSpy).toHaveBeenCalledTimes(1);
-    // 零参：契约 358 的延迟回调只接受 `() => void`；收到事件对象会在 30ms 后抛
-    // TypeError（浏览器里是被当代码求值的 SyntaxError）。
-    expect(pick.mock.calls[0]).toEqual([]);
-
-    await act(async () => root.unmount());
-    clickSpy.mockRestore();
-    input.remove();
-  });
-
-  it('纯文档（无正文、无图片）可点发送（发送门禁不得只看文本）', async () => {
-    const onSend = vi.fn();
-    const root = createRoot(host);
-    await act(async () => {
-      root.render(<ExpandedInputSheet {...base} onSend={onSend} documents={[DOC]} />);
-    });
-
-    const send = Array.from(host.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === '发送',
-    ) as HTMLButtonElement | undefined;
-    expect(send).toBeTruthy();
-    expect(send!.disabled).toBe(false);
-    await act(async () => {
-      send!.click();
-    });
-    expect(onSend).toHaveBeenCalledTimes(1);
-
-    await act(async () => root.unmount());
   });
 });
 

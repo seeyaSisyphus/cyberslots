@@ -7,11 +7,12 @@
  *  - ＋ 菜单支持从系统相册选图片 / 从系统文件选择器选文档作附件发送。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, Clock, FileDown, FileText, Flame, GitBranch, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, Maximize2, Mic, Paperclip, Pencil, Pin, Plus, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
+import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, Clock, FileDown, FileText, Flame, GitBranch, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, Mic, Paperclip, Pencil, Pin, Plus, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
 import { useQueueDrag } from '../hooks/useQueueDrag';
 import { useVoiceInput } from '../hooks/useVoiceInput';
+import { useComposerExpand } from '../hooks/useComposerExpand';
 import type { ForkChatResult, RemoteEngineSettingsCatalog, RemoteEngineSwitchHandover, RemoteEngineSwitchPlan, RemoteMessage, RemoteQueuedItem, RemoteSelectionRef, RemoteSessionChangeEntry, RemoteSteerQueuedResult, RemoteTowerInboxView, RemoteTowerSnapshot, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { PROBE_ALIVE_TIMEOUT_MS, RpcError } from '../rpc/client';
 import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, fetchOlderRange, learnPageBytes, loadRuntime, loadTailWindow, refreshAllOnNavigate, scheduleAutoRefreshAll, useRemoteStore, workspaceFileRefs, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
@@ -58,7 +59,15 @@ import { addImageFiles, cacheUserImages, getCachedUserImages, sendTimeoutMs, tri
 import { imageDraftIssue, imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
 import { attachmentSendErrorMessage, attachmentTotalIssue, blockOnAttachmentTotal, blockOnDocumentIssue, documentDraftIssue, DRAFT_DOCUMENT_ACCEPT, draftDocumentsFromPayload, draftDocumentsToPayload, mergeAttachmentPayload } from '../services/attachments';
 import { makeUndoTimeoutMs, focusInputAtEnd, restoreQueuedDocuments, stopLossOnUndoTimeout, useDocumentDrafts, useDraftInputActions } from '../hooks/useDocumentDrafts';
-import { AddFileMenuItem, DocumentDraftRow, ExpandedInputSheet, FileChipDraftRow, HiddenAttachmentInput, ImageDraftRow } from '../components/AttachmentDraftRow';
+import { AddFileMenuItem, DocumentDraftRow, FileChipDraftRow, HiddenAttachmentInput, ImageDraftRow } from '../components/AttachmentDraftRow';
+import {
+  handleMobileComposerKeyDown,
+  MobileComposerBarExpandButton,
+  MobileComposerCornerCollapse,
+  MobileComposerExpandShell,
+  MobileMoreMenuExpandItem,
+  resolveMobileComposerViewProps,
+} from '../components/ComposerExpandShell';
 import { SlashSheet } from '../components/SlashSheet';
 import { UndoSheet } from '../components/UndoSheet';
 import { SelectionViewSheet, type SelectionViewTarget } from '../components/SelectionViewSheet';
@@ -116,9 +125,6 @@ const MAX_FILE_CHIPS = 20;
 // 画面观测行条驻留：acting 是秒级瞬逝信号，结束后再驻留 30s（期间转「操作了 ×」
 // 定格态仍可点开观测层），防「一闪而过来不及点」；驻留期再动作则续期。
 const LIVE_PILL_LINGER_MS = 30_000;
-
-/** 光标落点（主输入框/长文放大框通用坐标 = 文本字符下标）。 */
-type CaretHint = { start: number; end: number };
 
 /** 渐进式消息加载：首屏只取尾部一小窗，确认「最后一轮问答」完整后立即渲染；
  *  更早历史由后台静默分页前插；用户滚到顶时同一条加载管线给出可见反馈。
@@ -569,8 +575,27 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     },
     [sessionId, setDraftImages],
   );
-  // 发送成功清空 / 失败恢复四类草稿的统一入口（正文 + 图片 + 文件引用 + 文档）。
-  const { clear: clearDrafts, restore: restoreDrafts } = useDraftInputActions(sessionId, setInput, setImages, setDraftFiles, setDocs);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const {
+    expanded: showExpandedInput,
+    collapsedSlotHeight,
+    isOverThreeLines,
+    slotRef: composerSlotRef,
+    rememberInputCaret,
+    collapse: collapseExpandedInput,
+    toggle: toggleExpandedInput,
+  } = useComposerExpand({
+    sessionId,
+    input,
+    inputRef,
+    disabled: effectiveArchivedView,
+  });
+  // 发送成功清空 / 失败恢复四类草稿的统一入口（正文 + 图片 + 文件引用 + 文档），同时收起原地上浮态。
+  const { clear: clearDraftStorage, restore: restoreDrafts } = useDraftInputActions(sessionId, setInput, setImages, setDraftFiles, setDocs);
+  const clearDrafts = useCallback((): void => {
+    clearDraftStorage();
+    collapseExpandedInput();
+  }, [clearDraftStorage, collapseExpandedInput]);
   /** 移除一张图片草稿（撤销 blob 预览 URL + 出列）。主输入卡与长文抽屉共用同一份
    *  行为，防两处各自实现漂移（双端同构）。 */
   const removeDraftImage = useCallback(
@@ -698,7 +723,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 归档只读页：还原/删除管理动作（删除走 ConfirmDialog 二次确认）。
   const [archivedBusy, setArchivedBusy] = useState(false);
   const [confirmArchivedDelete, setConfirmArchivedDelete] = useState(false);
-  const [showExpandedInput, setShowExpandedInput] = useState(false);
   const [raceFireOpen, setRaceFireOpen] = useState(false);
   const [showPlanTip, setShowPlanTip] = useState(false);
   const [showGoalTip, setShowGoalTip] = useState(false);
@@ -769,8 +793,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [showCron, setShowCron] = useState(false);
   const [cronInitialCreate, setCronInitialCreate] = useState(false);
   const sessionCrons = useMemo(() => crons.filter((c) => c.sessionId === sessionId), [crons, sessionId]);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
-  const expandedInputRef = useRef<HTMLTextAreaElement | null>(null);
   // ── STT 语音识别状态机（共享 hook：四个 composer 同一套收尾冲刷/防丢字逻辑）──
   const {
     sttActive,
@@ -790,7 +812,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       // 归属会话即当前会话时才同步当前输入框光标（跨会话时不污染当前会话落点）。
       const ownerIsCurrent = ownerSessionId === sessionId;
       setDraft(ownerSessionId, next);
-      const targetEl = ownerIsCurrent ? (showExpandedInput ? expandedInputRef.current : inputRef.current) : null;
+      const targetEl = ownerIsCurrent ? inputRef.current : null;
       if (targetEl) {
         requestAnimationFrame(() => {
           try {
@@ -801,51 +823,20 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         });
       }
     },
-    // 开始录音前主动快照一次当前输入框（含长文放大框）光标位置。
+    // 开始录音前主动快照当前输入框光标位置。
     getSelection: () => {
-      const el = showExpandedInput ? expandedInputRef.current : inputRef.current;
+      const el = inputRef.current;
       return el ? { start: el.selectionStart, end: el.selectionEnd } : null;
     },
     onError: (message, phase) => {
       showToast(message || (phase === 'start' ? '无法启动语音识别，请检查麦克风权限' : '语音识别出错'));
     },
   });
-  /** 主输入框/长文框最近一次「用户落点」：只由 select/click/keyup/编辑事件写入，
-   *  程序化 focus 不写（否则自动聚焦的 0 会被当成用户意图）。 */
-  const inputCaretRef = useRef<CaretHint | null>(null);
-  /** 打开长文放大框瞬间的光标快照（null = 原输入框无可用落点 → 落到末尾）。 */
-  const expandCaretRef = useRef<CaretHint | null>(null);
-
-  /** 记用户落点（长文放大框打开时继承它） */
-  const rememberInputCaret = useCallback((el: HTMLTextAreaElement) => {
-    const start = typeof el.selectionStart === 'number' ? el.selectionStart : 0;
-    inputCaretRef.current = { start, end: typeof el.selectionEnd === 'number' ? el.selectionEnd : start };
-  }, []);
-
-  /** 用户驱动的光标/选区事件统一出口：同时喂 STT 落点与长文框继承落点 */
+  /** 用户驱动的光标/选区事件统一出口：同时喂 STT 落点与上浮放大恢复落点 */
   const trackCaret = useCallback((el: HTMLTextAreaElement) => {
     recordSelection(el);
     rememberInputCaret(el);
   }, [recordSelection, rememberInputCaret]);
-
-  /** 打开长文放大框：光标跟随原输入框（聚焦时取实时选区，否则用最近用户落点）；
-   *  两者都没有（从未聚焦/从未落点）→ 交给弹层落到末尾，绝不回到开头。 */
-  const openExpandedInput = useCallback((): void => {
-    const el = inputRef.current;
-    const live: CaretHint | null =
-      el && document.activeElement === el && typeof el.selectionStart === 'number'
-        ? { start: el.selectionStart, end: typeof el.selectionEnd === 'number' ? el.selectionEnd : el.selectionStart }
-        : null;
-    expandCaretRef.current = live ?? inputCaretRef.current;
-    setShowExpandedInput(true);
-  }, []);
-
-  /** 长文放大框 textarea 的挂载钩子（身份稳定：避免父级重渲染换 ref 身份时把用户光标抢回初始落点）。 */
-  const setExpandedTextareaEl = useCallback((node: HTMLTextAreaElement | null): void => {
-    expandedInputRef.current = node;
-    if (node) applyExpandCaret(node, expandCaretRef.current);
-  }, []);
-
 
   // 标题 ⋯ 菜单 / 引擎选择 / Plan Tip / Goal Tip 的触发钮锚点（弹层按实测坐标定位，不盖按钮）
   // 注：＋ 菜单已改 CSS 锚定（relative 容器 + absolute 卡片），不再需要实测锚点 ref
@@ -862,7 +853,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const engineMenu = useEnterLeave(showEnginePicker, 160);
   // ── 系统返回键拦截：对话内任何弹层打开时，back 只关弹层不退出对话 ──
   useBackIntercept(showMore, () => setShowMore(false), { modal: 'more-menu' });
-  useBackIntercept(showExpandedInput, () => setShowExpandedInput(false), { modal: 'expanded-input' });
   useBackIntercept(showPlanTip, () => setShowPlanTip(false), { modal: 'plan-tip' });
   useBackIntercept(showGoalTip, () => setShowGoalTip(false), { modal: 'goal-tip' });
   useBackIntercept(showTitleMenu, () => setShowTitleMenu(false), { modal: 'title-menu' });
@@ -1156,34 +1146,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const listRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  // ── 输入框高度随行数自适应（最大 3.5 行）与超出 3 行放大按钮显示 ──
-  const [scrollOverThree, setScrollOverThree] = useState(false);
-  const adjustInputHeight = useCallback(() => {
-    const el = inputRef.current;
-    if (!el) return;
-    const prevScrollTop = el.scrollTop;
-    el.style.height = 'auto';
-    // 初始保底 2 行 52px（契约 36 黄金触控比例），最大 3.5 行 82px
-    const nextHeight = Math.min(82, Math.max(52, el.scrollHeight));
-    el.style.height = `${nextHeight}px`;
-    if (prevScrollTop > 0) {
-      el.scrollTop = prevScrollTop;
-    }
-    // 3 行完整内容高度为 72px，超出 3 行（折行撑高 > 72px）标记为 true
-    setScrollOverThree(el.scrollHeight > 72);
-  }, []);
-
-  useLayoutEffect(() => {
-    adjustInputHeight();
-  }, [input, adjustInputHeight]);
-
-  useEffect(() => {
-    window.addEventListener('resize', adjustInputHeight);
-    return () => window.removeEventListener('resize', adjustInputHeight);
-  }, [adjustInputHeight]);
-
-  // 超出三行即大于等于四行时显示放大按钮（回车换行或折行撑高）
-  const isOverThreeLines = input.split('\n').length >= 4 || scrollOverThree;
   // ── 渐进式加载控制 ──
   /** 会话代次：切会话后所有在途 RPC/提交全部作废。 */
   const sessionGenRef = useRef(0);
@@ -5598,6 +5560,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
   // canOpenFileRef / streamCtx 已上移到早退分支之前（稳定身份 + 避免条件 hook）。
 
+  const { draftRowClass, textareaClass, enterKeyHint } = resolveMobileComposerViewProps({
+    touch: TOUCH,
+    expanded: showExpandedInput,
+    hasAttachmentRows,
+  });
 
   return (
     <div className="flex h-full flex-col">
@@ -5751,6 +5718,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         </button>
       </div>
 
+      {/* 主体列（夹在吸顶毛玻璃 Header 与底部软键盘避让垫高之间：输入区原地上浮时铺满本区） */}
+      <div className="relative flex min-h-0 min-w-0 w-full flex-1 flex-col">
       {/* 消息区（relative 承载「回到底部」钮；min-h-0 让内部滚动不撑破整页；overscroll
           由 .session-scroll 管控；滚动条 no-scrollbar 槽位恒 0，气泡宽度不随内容突变） */}
       <div className="relative min-h-0 min-w-0 w-full flex-1">
@@ -5908,61 +5877,73 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       {/* 输入区 —— 与桌面 Composer 同构：一张圆角卡片，无边框输入框 + 底部控件行融为一体。
           无分隔线（与桌面一致，卡片阴影自然分区）。 */}
       {!effectiveArchivedView && (
-      <div
-        className="shrink-0 px-3.5 pt-1"
-        style={{
-          paddingBottom: 'max(6px, env(safe-area-inset-bottom, 0px))',
-        }}
-      >
-        {/* 输入框上方的独立轻量悬浮行条卡：留 6px 呼吸间距，绝不削平输入框圆角 */}
-        {railsVis.mounted && (
-          <div
-            className={`mb-1.5 empty:hidden overflow-hidden rounded-[18px] backdrop-blur-xl ${railsVis.leaving ? 'rail-out' : 'rail-in'}`}
-            style={{
-              border: '1px solid color-mix(in srgb, var(--line) 45%, transparent)',
-              background: 'color-mix(in srgb, var(--bg-panel) 35%, transparent)',
-              boxShadow: '0 2px 12px rgba(0,0,0,0.04)',
-              pointerEvents: railsVis.leaving ? 'none' : undefined,
-            }}
-          >
-            <RailStack slots={railSlots} />
+      <MobileComposerExpandShell
+        expanded={showExpandedInput}
+        collapsedSlotHeight={collapsedSlotHeight}
+        slotRef={composerSlotRef}
+        topRails={
+          railsVis.mounted ? (
+            <div
+              className={`mb-1.5 empty:hidden overflow-hidden rounded-[18px] backdrop-blur-xl ${railsVis.leaving ? 'rail-out' : 'rail-in'}`}
+              style={{
+                border: '1px solid color-mix(in srgb, var(--line) 45%, transparent)',
+                background: 'color-mix(in srgb, var(--bg-panel) 35%, transparent)',
+                boxShadow: '0 2px 12px rgba(0,0,0,0.04)',
+                pointerEvents: railsVis.leaving ? 'none' : undefined,
+              }}
+            >
+              <RailStack slots={railSlots} />
+            </div>
+          ) : null
+        }
+        aboveCard={
+          <>
+            <Lightbox
+              srcs={images.map((im) => im.previewUrl)}
+              index={previewIndex}
+              onIndexChange={setPreviewIndex}
+              onClose={() => setPreviewIndex(null)}
+            />
+            {slashOpen && (
+              <SlashSheet
+                sessionId={sessionId}
+                query={slashQuery}
+                starting={session.status === 'starting'}
+                inside={showExpandedInput}
+                onPick={acceptSlash}
+                onDismiss={() => setSlashDismissed(input)}
+              />
+            )}
+            <VoiceInputOverlay
+              active={sttActive}
+              ready={sttReady}
+              interimText={sttLiveText}
+              volume={sttVolume}
+              onComplete={stopVoiceInput}
+            />
+          </>
+        }
+        footerStatus={
+          <div className="mt-1 flex items-center justify-center gap-1.5">
+            <DeviceOverloadIndicator compact />
+            <ConnIndicator compact />
           </div>
-        )}
-        <Lightbox
-          srcs={images.map((im) => im.previewUrl)}
-          index={previewIndex}
-          onIndexChange={setPreviewIndex}
-          onClose={() => setPreviewIndex(null)}
-        />
-        {/* 斜线命令菜单 — 贴输入卡正上方（与桌面 SlashMenu 同款位置）*/}
-        {slashOpen && (
-          <SlashSheet
-            sessionId={sessionId}
-            query={slashQuery}
-            starting={session.status === 'starting'}
-            onPick={acceptSlash}
-            onDismiss={() => setSlashDismissed(input)}
-          />
-        )}
-        {/* 实时语音输入灵动微抽屉 — 贴输入卡正上方，随输入框高度自然升降，去断层与遮挡 */}
-        <VoiceInputOverlay
-          active={sttActive && !showExpandedInput}
-          ready={sttReady}
-          interimText={sttLiveText}
-          volume={sttVolume}
-          onComplete={stopVoiceInput}
-        />
-        <div
-          className="relative rounded-modal shadow-[0_2px_12px_rgba(0,0,0,0.04)] transition"
-          style={{
-            border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)',
-            background: 'var(--bg-input)',
-          }}
-        >
+        }
+      >
+          <MobileComposerCornerCollapse expanded={showExpandedInput} onCollapse={collapseExpandedInput} />
           {/* 附件草稿行（图片 / 文件引用 / 文档）全部外移：契约 452 要求 SessionPage
               体量不涨；几何与删除角标纪律由 AttachmentDraftRow 单点维护。 */}
-          <ImageDraftRow images={images} onOpen={setPreviewIndex} onRemove={removeDraftImage} />
-          <DocumentDraftRow docs={docs} onRemove={removeDocument} />
+          <ImageDraftRow
+            images={images}
+            onOpen={setPreviewIndex}
+            onRemove={removeDraftImage}
+            className={draftRowClass}
+          />
+          <DocumentDraftRow
+            docs={docs}
+            onRemove={removeDocument}
+            className={draftRowClass}
+          />
           <FileChipDraftRow
             chips={fileChips}
             removeLabel={t('removeFileRef')}
@@ -5991,21 +5972,22 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 addImageFiles(files, images, setImages, showToast, { limit: imageLimit });
               }
             }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !TOUCH) {
-                e.preventDefault();
-                if (!tailLoaded) return;
-                void send();
-              }
-            }}
-            enterKeyHint={TOUCH ? 'enter' : 'send'}
+            onKeyDown={(e) =>
+              handleMobileComposerKeyDown(e, {
+                touch: TOUCH,
+                expanded: showExpandedInput,
+                tailLoaded,
+                onCollapse: collapseExpandedInput,
+                onSend: () => void send(),
+              })
+            }
+            enterKeyHint={enterKeyHint}
             rows={1}
             placeholder={goalMode ? t('inputPlaceholderGoal') : queueBusy ? (isZh ? '执行中…（发送即排队）' : 'Running… (send to queue)') : busy ? (isZh ? '引擎启动中…（发送后自动投递）' : 'Starting… (auto deliver)') : bgRunning ? t('inputBgRunning') : isPlan ? t('inputPlaceholderPlan') : t('inputPlaceholder')}
-            className={`no-scrollbar max-h-[82px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 ${hasAttachmentRows ? 'pt-1.5' : 'pt-2.5'} pb-1 text-[13.5px] leading-[20px] outline-none`}
-            style={{ color: 'var(--ink)' }}
+            className={textareaClass}
           />
           {/* 控件行：与桌面 Composer 同构 —— 左侧引擎/＋，弹性空位，模型/思考深度/上下文紧贴发送钮 */}
-          <div className="flex items-center px-2 pb-2">
+          <div className="flex shrink-0 items-center px-2 pb-2">
             <div className="flex shrink-0 items-center">
               <button
                 ref={engineBtnRef}
@@ -6086,19 +6068,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                             选择器派发先于弹层关闭动画（契约 358）。 */}
                         <AddFileMenuItem onPick={() => pickDocuments(() => setShowMore(false))} />
 
-                        <button
-                          onClick={() => {
-                            haptics.impact('light');
+                        <MobileMoreMenuExpandItem
+                          expanded={showExpandedInput}
+                          onToggleFromMenu={() => {
                             setShowMore(false);
-                            openExpandedInput();
+                            toggleExpandedInput();
                           }}
-                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                        >
-                          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                            <Maximize2 size={14} className="text-ink-soft" />
-                          </span>
-                          <span className="min-w-0 flex-1 text-ink">{t('expandInput')}</span>
-                        </button>
+                        />
 
                         {unfinishedRace ? (
                           <button
@@ -6261,21 +6237,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   </>
                 )}
               </div>
-              {/* 框里的内容超出三行（大于等于四行）时，加号右侧默认显示放大按钮 */}
-              {isOverThreeLines && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    haptics.impact('light');
-                    openExpandedInput();
-                  }}
-                  aria-label={t('expandInput')}
-                  title={t('expandInput')}
-                  className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition active:bg-bg-hover active:text-ink active:scale-90"
-                >
-                  <Maximize2 size={13.5} />
-                </button>
-              )}
+              <MobileComposerBarExpandButton
+                isOverThreeLines={isOverThreeLines}
+                expanded={showExpandedInput}
+                onToggle={toggleExpandedInput}
+              />
               {/* 核心知情交互：Plan 激活时动态浮出金色图标按钮，提供即时状态感知与点击弹出 Tip 退出能力。
                   pointerdown 必须 preventDefault：真机按下这一钮会先把输入框失焦 → 软键盘当场收起，
                   正在写的计划被拦腰打断（同 ModelVisibilitySheet 清空钮的触屏口径）。 */}
@@ -6441,13 +6407,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             )}
             </div>
           </div>
-        </div>
-        {/* 输入框下方细小延迟与连接状态指示 */}
-        <div className="mt-1 flex items-center justify-center gap-1.5">
-          <DeviceOverloadIndicator compact />
-          <ConnIndicator compact />
-        </div>
-      </div>
+      </MobileComposerExpandShell>
       )}
 
       {effectiveArchivedView && (
@@ -6480,6 +6440,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           </div>
         </div>
       )}
+      </div>
 
       {/* 输入法避让垫高：iOS Safari 等不收缩布局视口的平台，按 visualViewport
           遮挡高度把输入区整体抬到键盘上方；Android resizes-content 下恒 0，零补偿。
@@ -6721,38 +6682,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
       {/* 引擎选择弹层：锚定引擎图标上方弹出（左缘与图标左缘对齐，不盖住图标）；
           离场播 pop-out 后卸载（useEnterLeave 防硬切） */}
-      <ExpandedInputSheet
-        open={showExpandedInput}
-        value={input}
-        onChange={setInput}
-        sending={sending}
-        tailLoaded={tailLoaded}
-        onClose={() => setShowExpandedInput(false)}
-        onSend={() => {
-          if (!tailLoaded) return;
-          setShowExpandedInput(false);
-          void send();
-        }}
-        hasImages={images.length > 0}
-        hasFiles={fileChips.length > 0}
-        images={images}
-        onOpenImage={setPreviewIndex}
-        onRemoveImage={removeDraftImage}
-        documents={docs}
-        onRemoveDocument={removeDocument}
-        onPickDocuments={pickDocuments}
-        onPasteImages={(files) => addImageFiles(files, images, setImages, showToast, { limit: imageLimit })}
-        sttAvailable={Boolean(settings?.stt?.enabled)}
-        sttActive={sttActive}
-        sttReady={sttReady}
-        sttVolume={sttVolume}
-        sttLiveText={sttLiveText}
-        onToggleVoice={toggleVoiceInput}
-        onStopVoice={stopVoiceInput}
-        textareaRef={setExpandedTextareaEl}
-        onRecordSelection={trackCaret}
-        onPickImages={() => triggerImagePicker(fileInputRef.current)}
-      />
       {engineMenu.mounted && (
         <div
           className={`fixed inset-0 z-30 ${engineMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
@@ -7054,22 +6983,3 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   );
 }
 
-/** 长文放大框挂载时落点：有继承光标就跟随（clamp 到文本范围），没有则落到末尾——
- *  程序化聚焦会让浏览器把光标停在开头，绝不沿用这个默认值。 */
-function applyExpandCaret(el: HTMLTextAreaElement, hint: CaretHint | null): void {
-  const max = el.value.length;
-  if (document.activeElement !== el) {
-    try {
-      el.focus({ preventScroll: true });
-    } catch {
-      /* 老内核不支持 preventScroll 时忽略：聚焦仍由 autoFocus 兜底 */
-    }
-  }
-  const start = hint ? Math.min(Math.max(hint.start, 0), max) : max;
-  const end = hint ? Math.min(Math.max(hint.end, start), max) : max;
-  try {
-    el.setSelectionRange(start, end);
-  } catch {
-    /* 元素不可选中（极端内核）时静默忽略，禁止因此中断弹层挂载 */
-  }
-}

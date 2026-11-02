@@ -4,7 +4,7 @@
  * 手机端添加相册图片交互与安全唤起回归测试：
  * 1. 验证 file input 脱离 display: none（防止 iOS WebKit 静默拦截脚本 .click()）；
  * 2. 验证点击会话选项里的「相册图片」按钮时，在弹层关闭前同步触发 input.click()；
- * 3. 验证放大输入框（ExpandedInputSheet）中提供相册图片按钮并能正常唤起选图；
+ * 3. 验证原地上浮放大态（data-composer-expanded）沿用底栏会话选项，能正常唤起相册选图；
  * 4. 验证选图后图片草稿正常上屏并展示缩略图；
  * 5. 验证派发走 click() 单一通道（showPicker 的静默失败路径已收口，见 images.ts doc 3）。
  */
@@ -172,7 +172,7 @@ describe('SessionPage 相册图片点击与唤起保障', () => {
     expect(useRemoteStore.getState().draftImages['s1']?.length).toBe(1);
   });
 
-  it('放大输入框（ExpandedInputSheet）中提供相册图片按钮并能点击唤起选图', async () => {
+  it('原地上浮放大态沿用底栏会话选项，点击相册图片能正常唤起选图', async () => {
     await act(async () => {
       root.render(<SessionPage sessionId="s1" />);
     });
@@ -184,7 +184,7 @@ describe('SessionPage 相册图片点击与唤起保障', () => {
     expect(fileInput).not.toBeNull();
     const inputClickSpy = vi.spyOn(fileInput, 'click');
 
-    // 打开会话选项并点击放大输入框
+    // 打开会话选项并点击放大输入框 → 进入原地上浮态
     const moreBtn = container.querySelector('button[aria-label="会话选项"]') as HTMLButtonElement;
     await act(async () => {
       moreBtn.click();
@@ -198,17 +198,19 @@ describe('SessionPage 相册图片点击与唤起保障', () => {
     await act(async () => {
       expandBtn!.click();
     });
+    expect(container.querySelector('[data-composer-expanded="1"]')).not.toBeNull();
+
+    // 原地上浮态沿用底栏「会话选项」菜单唤起相册图片
+    await act(async () => {
+      moreBtn.click();
+    });
     await act(async () => {
       await waitDelay(50);
     });
-
-    // 在放大输入框内部找到相册图片按钮（aria-label 为添加图片）
-    const addImgBtn = container.querySelector('button[aria-label="添加图片"]') as HTMLButtonElement;
-    expect(addImgBtn).not.toBeNull();
-
-    // 点击添加图片按钮
+    const photoBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('相册图片'));
+    expect(photoBtn).not.toBeUndefined();
     await act(async () => {
-      addImgBtn.click();
+      photoBtn!.click();
     });
 
     expect(inputClickSpy).toHaveBeenCalledTimes(1);

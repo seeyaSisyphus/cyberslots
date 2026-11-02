@@ -22,6 +22,8 @@ interface Props {
   /** 选中候选。 */
   onPick: (name: string) => void;
   onDismiss: () => void;
+  /** 输入框原地上浮态：浮于卡片内部底栏上方，避免挤占或顶出标题栏下方空间。 */
+  inside?: boolean;
 }
 
 /** 过滤 + 排序：与桌面 Composer.slashMatches 同口径。 */
@@ -48,7 +50,7 @@ const SCOPE_BORDER: Record<RemoteSlashItem['scope'], string> = {
   project: 'border-accent/40 text-accent',
 };
 
-export function SlashSheet({ sessionId, query, starting, onPick, onDismiss }: Props): JSX.Element | null {
+export function SlashSheet({ sessionId, query, starting, onPick, onDismiss, inside = false }: Props): JSX.Element | null {
   const t = useT();
 
   const kindLabels: Record<RemoteSlashItem['kind'], string> = {
@@ -90,7 +92,7 @@ export function SlashSheet({ sessionId, query, starting, onPick, onDismiss }: Pr
 
   return (
     <div
-      className="view-enter mb-1.5 overflow-hidden rounded-2xl shadow-lg"
+      className={`view-enter overflow-hidden rounded-2xl shadow-lg ${inside ? 'absolute bottom-14 left-3.5 right-3.5 z-30' : 'mb-1.5'}`}
       style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
     >
       <div className="no-scrollbar max-h-56 overflow-y-auto py-1">
