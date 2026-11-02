@@ -147,3 +147,32 @@
 1. 手机端打开 kimi 会话，让 Agent 在后台跑一条长命令（如全量测试）→ 主回合收尾后，输入框提示「后台任务运行中」的同时，上方应出现「后台任务 · 运行中」行条（>1 个任务时带 `(n)`），左滑可隐藏。
 2. 后台任务全部结算（`alive + pending` 归零）→ 行条自动消失，不残留幽灵行条。
 3. 桌面端同场景：输入框上方同样出现 counts-only 行条；有任务级明细（omp 台账 / Monitor / 后台子代理卡）时仍展示明细，不被占位条顶掉。
+
+## 十四、后台任务 rail 与计数再收口：omp `agent_end{isTerminal}` 不得清掉存活作业（2026-11-02，功能设计遗漏收口，契约 506）
+
+用户附手机端截图报「现在还有问题，比如这个对话」——现象与第十三节相反：输入框上方 rail 明确显示「后台任务 · 运行项目完整类型检查 27.3s」，输入框 placeholder 却是普通的「输入消息…」，不再提示「后台任务运行中」。
+
+**实证（omp 会话落盘 + 消息库 + wire 定义）**：
+
+- 截图会话为 omp（`google-antigravity/gemini-3.8-flash`）。omp 会话文件的对应条目是 `bash` 工具的 `details.async = { state: 'running', jobId: 'bg_1', type: 'bash' }`，命令 `npm run typecheck`、标题「运行项目完整类型检查」—— 正是 rail 上那条。
+- 该会话消息库的 `turn_end` 是 `stopReason: 'end_turn'` 且**没有 `backgroundPending`**；主回合内模型调用过 `wait` 等这个后台作业，omp 随后以 `agent_end{isTerminal: true}` 收尾。
+- omp wire 对 `AgentEndEvent.isTerminal` 的定义是 *"False when a continuation or async delivery remains"* —— 它只表示「没有续跑 / 异步投递」，**不表示后台作业已经结束**。
+
+**根因（两本账对同一任务生命周期判断不同源）**：`OmpAdapter.onAgentEnd` 在 `isTerminal` 时调用 `settleBackgroundJobs()`，把 `backgroundLedger` 的账**整批出清**（`asyncGen` 也推进一代）；但 rail 台账 `background.task.*` 只按 `details.async.state` / `details.jobs[]` / `session_settled` 结算，任务仍在 `bgAsyncTaskIds` 里跑。于是 `background.status` 计数归零、`turn.ended` 不带 `backgroundPending`，而 rail 继续 running —— 输入框、看板分桶、侧栏筛选、手机排序全部按计数显示「已空闲」，与 rail 的「后台任务在跑」直接矛盾。这是 4.339（`isBackgroundRunning` 计数单一真源）与契约 502（计数兜底）留下的另一面：**明细与计数必须同生同灭**。
+
+**落地**：
+
+1. **`src/main/engine/omp/OmpAdapter.ts`** —— `settleBackgroundJobs()` 增加 `keepLiveAsyncJobs` 选项：`agent_end{isTerminal}` 路径调用时，**仍挂在 rail 上存活的异步作业 key（`bgAsyncTaskIds`，与 `bgKeys` 同形）保留其账**，只出清合成 key 与已无 rail 证据的 key；`session_settled` / 引擎退出 / 绝对上界兜底仍走原「整批出清 + rail 标 lost」。
+2. **完成语义同源** —— `turn.ended.backgroundPending` 本就取 `extra.backgroundPending || bgLedger.hasPending()`；保留存活账后，主进程的延迟完成（不盖 `completedAt`、不发完成通知、扣留队列）与 rail/placeholder/看板一致。后台作业终态帧到达时 `background.status` 归零 → 主进程 drain 结案；`session_settled` 仍是最终兜底。
+3. **规范沉淀** —— `docs/agents/engine.md` 新增契约 506：引擎自报的「终态 / 静默」信号必须按其 wire 语义使用，`isTerminal` 一类「没有后续投递」的信号不得当作「后台作业已结束」去清账；台账与计数只按作业自身终态或会话结算同生同灭。
+
+**验证**：
+
+- 新增回归用例（`OmpAdapter.backgroundTask.test.ts`）：`details.async{state:'running'}` → `agent_end{isTerminal:true}` 后 `background.status` 的 `alive` 必须仍为 1、rail 不得结算；作业真终态（`state:'completed'`）才归零 + `background.task.settled`。**已验证「能红」**：临时退回旧实现该用例如期失败（`alive: 0` vs 期望 `1`）。
+- `npx vitest run src/main/engine/omp/` → **18 文件 260 例全绿**；`npm run typecheck:node` 零错误；改动文件 `oxlint` 无违规。
+- `scope:check`：本任务 2 个文件在允许面内；列出的其余越界项为其他会话在途改动，未触碰。按契约 417 **未跑全量**。
+
+**待用户实测**：
+
+1. omp 会话让 Agent 后台跑长命令（如 `npm run typecheck`）并让主回合先收尾 → 输入框应显示「后台任务运行中（可继续输入）」，与上方 rail 同时存在，看板该会话留在「执行中」。
+2. 后台作业真正结束 → 计数归零，rail 消失，输入框恢复普通占位，看板按 `completedAt` 归位；不得出现「rail 还在跑、提示已空闲」或反向的任一组合。

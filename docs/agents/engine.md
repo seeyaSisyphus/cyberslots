@@ -226,3 +226,5 @@
 503. **压缩摘要轮的种子预算豁免契约（强制）**：交付用种子序列化（fork / 切引擎 keep-prose / `seedHistoryFor` / undo / contextLost）必须先识别 `compact-summary-` 摘要轮并**排除在预算裁剪之外**（摘要轮全文保留，其余历史按剩余预算 fit）；摘要内的文档正文作为独立附录，不参与 `serializeHistoryFitted` 的整轮省略；多跳交接的前任 `<compaction_summary>` 必须抽为摘要前段。任何把摘要当普通首轮交给 fitter 的实现都会在 40k 地板下静默丢掉整段压缩前历史（2026-10-30 缺陷）。
 
 504. **手动中止回合的未消费 steer 必须在 `turn.ended` 前权威结算契约（强制）**：适配器在用户中止导致回合收尾时，若仍有已受理但未确认消费的 steer，必须在发出 `turn.ended` 前逐条下发 `steer.cancelled`（reason:`engine`）并清账，严禁只清内部台账让 UI 等 60s 超时兜底；渲染层只清 `steering` 标记、保留队列项原位，`SteerEchoTracker` 同步取消待回显登记，`userStopLatch` 扣留自动派发，严禁超时补 `user.echo` 冒充已送达。受理即回显、不存在持久「引导中」态的引擎不制造该状态，也不适用本条。
+
+506. **引擎自报「终态 / 静默」信号的语义边界契约（强制）**：`agent_end.isTerminal` 一类信号只说明「没有 continuation / async delivery」，**不等于后台作业已结束**；适配器不得据此清掉仍挂在 rail 台账上存活的作业账，必须保留其 `background.status` 计数，直到作业自身终态帧或 `session_settled` / 引擎退出才同批出清。后台任务明细（rail）与计数（placeholder / 看板 / 侧栏 / 排序）只许同生同灭，任一方向的分叉都属缺陷。

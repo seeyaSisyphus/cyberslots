@@ -2486,10 +2486,24 @@ export class OmpAdapter implements EngineAdapter {
     this.bgLedger.settle({ key, onUnderflow: 'ignore', ...(title !== undefined ? { title } : {}) });
   }
 
-  /** 引擎自报的权威完结信号：把全部登记中的后台账一次出清（计数器归零并广播快照）。 */
-  private settleBackgroundJobs(): void {
+  /**
+   * 引擎自报的权威完结信号：把登记中的后台账出清（计数器归零并广播快照）。
+   *
+   * `keepLiveAsyncJobs`（`agent_end{isTerminal}` 专用）：wire 上 `isTerminal` 的语义是
+   * 「没有 continuation / async delivery」，**不等于「后台作业已结束」** —— 模型在主回合
+   * 内 `wait` 过后台作业、omp 认为没有更多注入时同样会 isTerminal，而作业本身可能仍在
+   * 跑（rail 上仍挂着 `bgAsyncTaskIds`）。这种 key 必须保留，否则 rail 显示「后台任务在
+   * 跑」、`bg` 计数却归零，placeholder / 看板 / 侧栏全部显示「已空闲」（2026-11-02 实测：
+   * 后台 `npm run typecheck` 仍在跑，主回合收尾后输入框不再提示「后台任务运行中」）。
+   * 其终态仍由 `details.async.state` / `details.jobs[]` / `session_settled` 结算。
+   */
+  private settleBackgroundJobs(opts?: { keepLiveAsyncJobs?: boolean }): void {
     this.clearAsyncWorkCeiling();
-    for (const key of [...this.bgKeys]) this.settleBackgroundJob(key);
+    for (const key of [...this.bgKeys]) {
+      // rail 上仍存活的异步作业：保留其账（key 与 rail taskId 同形，见 observeAsyncJob）。
+      if (opts?.keepLiveAsyncJobs && this.bgAsyncTaskIds.has(key)) continue;
+      this.settleBackgroundJob(key);
+    }
     // 整批出清 = 一代异步工作结束：推进代级，让**下一轮** `agent_end{awaitingAsyncWork}`
     // 能用全新 key 重新登记（否则旧 key 的 tombstone 会永久吞掉后续所有 `register`）。
     this.asyncGen += 1;
@@ -3801,7 +3815,9 @@ export class OmpAdapter implements EngineAdapter {
     // （固定 key 会让第二轮起永远登记不上，见 `asyncGen`）。登记同时武装**绝对上界**
     // 定时器 —— 终态信号（`isTerminal` / `session_settled`）丢失时兜底收账（红线 2）。
     if (awaiting) this.registerAsyncWork();
-    else if (frame.isTerminal === true) this.settleBackgroundJobs();
+    // `isTerminal` = 「没有 continuation / async delivery」，不是「后台作业已结束」：
+    // 仍挂在 rail 上的异步作业（`bgAsyncTaskIds`）必须留账，否则计数与 rail 分叉。
+    else if (frame.isTerminal === true) this.settleBackgroundJobs({ keepLiveAsyncJobs: true });
   }
 
   private onPromptResult(frame: OmpFrame): void {
