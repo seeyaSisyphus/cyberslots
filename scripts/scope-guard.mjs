@@ -400,7 +400,10 @@ function selftest() {
   expectMatch("src/main/engine/SessionManager.ts", "src/main/engine/*.ts", true);
   expectMatch("src/main/engine/deep/x.ts", "src/main/engine/*.ts", false);
   expectMatch("src/renderer/src/App.tsx", "src/main/**", false);
-  expectMatch("docs/features/index.md", "文档目录*/*.md", true);
+  // 非 ASCII 路径/通配符按字面匹配（曾把示例里的「文档目录」当真值断言成英文路径 → 自检恒红）
+  expectMatch("docs/features/index.md", "docs/*/*.md", true);
+  expectMatch("文档目录/功能.md", "文档目录*/*.md", true);
+  expectMatch("docs/features/index.md", "文档目录*/*.md", false);
   expectMatch("a.ts", "?.ts", true);
   expectMatch("abc.ts", "?.ts", false);
   expectMatch("Package.JSON", "package.json", true);
