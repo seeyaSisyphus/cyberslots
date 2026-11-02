@@ -66,6 +66,7 @@ import { RemoteQueueAckTracker } from './session/remoteQueueAckTracker';
 import { TurnClock } from './session/turnClock';
 import { SteerEchoTracker } from './session/steerEchoTracker';
 import { ShadowGitGuard } from './session/shadowGitGuard';
+import { maxTurnIdWithFallback, runUsageSeedOnStart } from './session/usageSeedStart';
 import { BackgroundTaskRegistry } from './backgroundTaskRegistry';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import { attributionWindowKind, commandMayWrite, editReceiptFor, shellNamedPaths } from './fileMutationRisk';
@@ -76,7 +77,7 @@ import { capabilityOf, isFrozenEngine, projectSessionCapabilities } from '@share
 import { readTowerSnapshot } from '../tower/towerSnapshot';
 import { readTowerInbox } from '../tower/towerInbox';
 import { readTowerBranches } from '../tower/towerBranches';
-import { MessageStore } from './messageStore';
+import { MessageStore, type MessageStartupFacts } from './messageStore';
 import type { FoldCtx } from '@shared/messageFold';
 import type { MessageOp } from '@shared/messageOps';
 import { log } from '../log/logger';
@@ -2886,11 +2887,14 @@ export class SessionManager {
         log.warn('session', 'resume target transcript missing — starting fresh with seeded history', {
           sessionId: s.meta.id,
           staleEngineSessionId: s.meta.engineSessionId,
-          localMessages: this.getMessages(s.meta.id).length,
         });
         s.meta.engineSessionId = undefined;
       }
-      adapter = await this.buildAdapter(s.meta, s.meta.engineSessionId);
+      const startupFacts = await this.messageStore.readStartupFactsAsync(
+        s.meta.id,
+        (candidate) => usageSeedFromMessages([candidate], s.meta.contextWindow) !== null,
+      );
+      adapter = await this.buildAdapter(s.meta, s.meta.engineSessionId, startupFacts);
       // ★ 复位竞态闸口（2026-10-09 对抗审核实证）：close 落在**本行之上**（buildAdapter
       // 在途）时，close 见到的 s.adapter 还是 undefined（摘引用对它 no-op），而此后
       // 会把引用赋回去 + 写 starting / engineSessionId —— 已复位会话被复活、引擎进程
@@ -2906,7 +2910,7 @@ export class SessionManager {
       }
       s.adapter = adapter;
       // 新适配器代：局部 turnId 从 1 重计 → 以会话已知最大回合号续号。
-      this.turnIdBase.set(s.meta.id, this.sessionMaxTurnId(s.meta.id));
+      this.turnIdBase.set(s.meta.id, this.sessionMaxTurnId(s.meta.id, startupFacts));
       // ★ 冷启动窗口下发（2026-09-27 实测事故）：适配器是**每次唤醒重建**的（空闲
       // 收口 idle-sweep / 崩溃热重启），而窗口字段（claude `lastContextSize`、dsh
       // `contextMax`）是实例内存、重建即归零。零值窗口只在引擎自报后才被填上 ——
@@ -3003,7 +3007,7 @@ export class SessionManager {
         priorEngineSessionId &&
         !continuedSession &&
         (!pendingSeed || !isForkBranch) &&
-        this.getMessages(s.meta.id).length > 0
+        startupFacts.hasHistory
       ) {
         // 序列化与预算口径收在 seedHistoryFor（**单一实现**：协议级注入失败回落
         // 也走同一句 —— 两处必须给同一份历史完整度）。
@@ -3044,7 +3048,9 @@ export class SessionManager {
         resumed: wasResume,
         ms: Date.now() - startTs,
       });
-      this.seedUsageOnStart(s);
+      void this.seedUsageOnStart(s, startupFacts).catch((err) => {
+        log.warn('session', 'usage seed on start failed', { sessionId: s.meta.id }, err);
+      });
       this.forward(s.meta.id, { type: 'session.status', status: 'idle' });
       // 新 adapter 常驻后立即做一次 LRU 收口：一次浏览大量会话时不用
       // 等 30s 周期扫描，超出上限的旧 idle 进程当场释放。
@@ -7381,17 +7387,18 @@ export class SessionManager {
     await this.appendSystemNote(s.meta.id, note);
   }
 
-  /** 恢复会话免跑回合即点亮上下文环（双端）：引擎懒启动 + 多数引擎 resume 不回推
-   *  用量，重启后 lastUsageSnapshot 为空。用消息库种子（usageSeedFromMessages =
-   *  最后一条 turn_end 的 contextUsed + 已落盘窗口）合成一帧 usage.update；
-   *  引擎随后的补拉/实报帧后到覆盖。只在无在册快照时播种 —— 同进程热重启（idle
-   *  sweep 后重唤醒）快照仍在且更新鲜，不盖。origin:'resume-seed' 标记为非实时
-   *  读数（种子可能陈旧，不代表引擎当前上报）。 */
-  private seedUsageOnStart(s: LiveSession): void {
-    if (this.lastUsageSnapshot.has(s.meta.id)) return;
-    const seed = usageSeedFromMessages(this.getMessages(s.meta.id), s.meta.contextWindow, s.meta.branchSeedTokens);
-    if (!seed) return;
-    this.onEngineEvent(s.meta.id, { type: 'usage.update', used: seed.used, size: seed.size, origin: 'resume-seed' });
+  private seedUsageOnStart(s: LiveSession, startupFacts?: MessageStartupFacts): Promise<void> {
+    return runUsageSeedOnStart({
+      getContextWindow: () => s.meta.contextWindow,
+      getBranchSeedTokens: () => s.meta.branchSeedTokens,
+      getSnapshot: () => this.lastUsageSnapshot.get(s.meta.id),
+      isCurrent: () => this.sessions.get(s.meta.id) === s,
+      getRuntimeGen: () => s.runtimeGen,
+      findLastMessage: (accept) => startupFacts
+        ? Promise.resolve(startupFacts.message)
+        : this.messageStore.readStartupFactsAsync(s.meta.id, accept).then((facts) => facts.message),
+      emit: (used, size) => this.onEngineEvent(s.meta.id, { type: 'usage.update', used, size, origin: 'resume-seed' }),
+    });
   }
 
   /** 远端 buildRuntimeView 的 usage 回落（与 bg / shadowRefusal 同构）：事件缓存
@@ -9348,7 +9355,7 @@ export class SessionManager {
 
   // ---------------------------------------------------------------- private
 
-  private async buildAdapter(meta: SessionMeta, resumeSessionId?: string): Promise<EngineAdapter> {
+  private async buildAdapter(meta: SessionMeta, resumeSessionId?: string, startupFacts?: MessageStartupFacts): Promise<EngineAdapter> {
     const settings = this.settings.get();
     // 引擎级系统提示词（设置-引擎-新会话默认）：claude/omp 走 --append-system-prompt、
     // codex 合并进 developer_instructions；kimi/opencode 无真注入面 → 已随 create()
@@ -9380,9 +9387,9 @@ export class SessionManager {
     // 必败（dsh session/conflict 永久卡死、omp/opencode 按 cwd 分目录找不到）
     // ——跳过 resume 直接新建，历史由 contextSeed 重播兜底。
     const effectiveResumeSessionId = cwdBoundResumeBlocked(meta, resumeSessionId) ? undefined : resumeSessionId;
-    // 空会话（无客户端历史）恢复失败时静默降级 — 没发过消息的线程
-    // 引擎侧常未落盘（no rollout），报错纯噪音。
-    const quietResumeFallback = effectiveResumeSessionId ? this.getMessages(meta.id).length === 0 : undefined;
+    const quietResumeFallback = effectiveResumeSessionId
+      ? !(startupFacts ?? await this.messageStore.readStartupFactsAsync(meta.id, () => false)).hasHistory
+      : undefined;
     // 多根工作区的其余根目录（提示注入只解决「认知」，有访问控制的
     // 引擎还需原生硬放行）。以会话级 workspaceRoots 快照为准 —— 会话
     // 可单独增删目录，不能反查工作区实体；热重启后立即按新集合生效。
@@ -9891,14 +9898,14 @@ export class SessionManager {
     return enriched;
   }
 
-  /** 会话已知最大回合号：运行态计数与磁盘历史取大（进程重启后首个适配器
-   *  代只能靠磁盘历史续号；分支会话复制来的历史也在磁盘文件里）。 */
-  private sessionMaxTurnId(sessionId: string): number {
-    let max = this.maxSessionTurnId.get(sessionId) ?? 0;
-    for (const m of this.getMessages(sessionId)) if (m.turnId > max) max = m.turnId;
-    // 兜底台账可能持有上进程崩溃回合的检查点行 —— 其全局号不在消息文件里，
-    // 不折入取大则重启后新回合会复用同号，把台账行的去重键顶掉（闪退部分漏计）。
-    for (const e of this.usageCheckpointLedger.entries()) {
+  private sessionMaxTurnId(sessionId: string, startupFacts: MessageStartupFacts): number {
+    let max = maxTurnIdWithFallback(
+      startupFacts,
+      Math.max(this.maxSessionTurnId.get(sessionId) ?? 0, startupFacts.maxTurnId),
+      () => this.getMessages(sessionId),
+    );
+    // 崩溃检查点与 undo 台账都参与取大，防新回合复用历史行号。
+    for (const e of [...this.usageCheckpointLedger.entries(), ...this.usageRollbackLedger.entries()]) {
       if (e.sessionId !== sessionId) continue;
       for (const r of e.rows) if (r.turnId !== undefined && r.turnId > max) max = r.turnId;
     }
@@ -10352,9 +10359,8 @@ export class SessionManager {
             s.meta.branchSeedTokens = undefined;
             this.usageSeedCache.delete(sessionId);
           }
-          // 窗口落盘（变更守卫，防每回合 churn）：这是引擎**实报**的真值，比目录解析更可信。
-          // 不落盘则重启后种子预算恒落 40k 地板（见 SessionMeta.contextWindow 注释）。
-          const windowChanged = s.meta.contextWindow !== event.size;
+          // 窗口只认引擎实报；resume-seed 是陈旧派生读数，不得回写持久化真值。
+          const windowChanged = event.origin !== 'resume-seed' && s.meta.contextWindow !== event.size;
           if (windowChanged) s.meta.contextWindow = event.size;
           if (windowChanged || retireBranchSeed) this.persistMetas();
         } else {

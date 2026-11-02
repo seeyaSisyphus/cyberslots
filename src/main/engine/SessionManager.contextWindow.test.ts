@@ -22,8 +22,9 @@ vi.mock('./modelContextWindow', () => ({
 }));
 
 import type { EngineAdapter } from './EngineAdapter';
-import type { EngineId, SessionMeta } from '@shared/types';
+import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import { SessionManager } from './SessionManager';
+import type { MessageStartupFacts } from './messageStore';
 
 function writeMessages(id: string, messages: unknown[]): void {
   mkdirSync(join(state.dir, 'messages'), { recursive: true });
@@ -31,7 +32,9 @@ function writeMessages(id: string, messages: unknown[]): void {
 }
 
 const dirs: string[] = [];
-afterEach(() => {
+const managers: SessionManager[] = [];
+afterEach(async () => {
+  for (const sm of managers.splice(0)) await sm.disposeAll().catch(() => undefined);
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 beforeEach(() => {
@@ -57,7 +60,7 @@ function metaOf(id: string, engine: EngineId): SessionMeta {
 }
 
 function makeSM(): SessionManager {
-  return new SessionManager(
+  const sm = new SessionManager(
     { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
     {} as never,
     {} as never,
@@ -66,6 +69,8 @@ function makeSM(): SessionManager {
     {} as never,
     { entries: () => [], record: () => undefined } as never,
   );
+  managers.push(sm);
+  return sm;
 }
 
 /** 桩适配器：只记录窗口下发（其余成员本路径零调用）。 */
@@ -355,6 +360,43 @@ describe('冷启动/唤醒后窗口下发（时序锚点）', () => {
     const live = liveFor(sm, 'c3', {});
     await runStart(sm, live);
     expect(seen).toEqual([]);
+  });
+
+  it('启动事实慢读期间事件循环仍推进，释放后 engine idle', async () => {
+    const sm = makeSM();
+    stubBuildAdapter(sm, []);
+    const live = liveFor(sm, 'slow', { contextWindow: 200_000 } as Partial<SessionMeta>);
+    let release!: (facts: MessageStartupFacts) => void;
+    const reading = new Promise<MessageStartupFacts>((resolve) => { release = resolve; });
+    const internals = sm as unknown as {
+      messageStore: {
+        readStartupFactsAsync(id: string, accept: (message: UnifiedMessage) => boolean): Promise<MessageStartupFacts>;
+      };
+      forward(id: string, event: unknown): void;
+    };
+    vi.spyOn(internals.messageStore, 'readStartupFactsAsync').mockReturnValue(reading);
+    const forward = vi.spyOn(internals, 'forward').mockImplementation(() => undefined);
+    const getMessages = vi.spyOn(sm, 'getMessages');
+    let ticked = false;
+    const timer = setTimeout(() => { ticked = true; }, 0);
+    const starting = runStart(sm, live);
+    const message: UnifiedMessage = {
+      kind: 'turn_end', id: 'te-2', turnId: 2, stopReason: 'end_turn', createdAt: 2,
+      usage: { inputTokens: 45000, outputTokens: 10, contextUsed: 45000 },
+    };
+    try {
+      await vi.waitFor(() => expect(ticked).toBe(true));
+      expect(forward).not.toHaveBeenCalledWith('slow', { type: 'session.status', status: 'idle' });
+      release({ hasHistory: true, maxTurnId: 2, message });
+      await expect(starting).resolves.toBeUndefined();
+      expect(forward).toHaveBeenCalledWith('slow', { type: 'session.status', status: 'idle' });
+      expect(forward).toHaveBeenCalledWith('slow', { type: 'usage.update', used: 45000, size: 200000, origin: 'resume-seed' });
+      expect(getMessages).not.toHaveBeenCalled();
+    } finally {
+      release({ hasHistory: false, maxTurnId: 0 });
+      clearTimeout(timer);
+      await starting.catch(() => undefined);
+    }
   });
 
   it('内存快照优先于持久化 meta（引擎实报值比落盘的旧值可信）', async () => {

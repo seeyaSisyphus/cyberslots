@@ -21,8 +21,8 @@
  *  4. 写路径全部经按会话串行的写链，journal append 与快照永不交错。
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
-import { appendFile, rm } from 'node:fs/promises';
+import { createReadStream, existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { appendFile, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { foldMessages, type FoldCtx } from '@shared/messageFold';
@@ -57,6 +57,160 @@ async function appendFileWithRetry(file: string, lines: string): Promise<void> {
       await new Promise<void>((resolve) => setTimeout(resolve, APPEND_RETRY_DELAYS_MS[attempt]!));
     }
   }
+}
+
+function quoteEscaped(raw: string, at: number): boolean {
+  let slashes = 0;
+  for (let i = at - 1; i >= 0 && raw[i] === '\\'; i--) slashes++;
+  return slashes % 2 === 1;
+}
+
+const TAIL_SCAN_MAX_BYTES = 4 * 1024 * 1024;
+const TAIL_SCAN_MAX_MESSAGES = 256;
+
+/** 只认对象数组；倒扫时跳过字符串内的括号，损坏或超预算一律按无候选降级。 */
+function findLastMessageInSnapshot(
+  raw: string,
+  accept: (message: UnifiedMessage) => boolean,
+): UnifiedMessage | undefined {
+  const floor = Math.max(0, raw.length - TAIL_SCAN_MAX_BYTES);
+  let candidates = 0;
+  let end = raw.length - 1;
+  while (end >= floor && raw.charCodeAt(end) <= 32) end--;
+  if (raw[end] === ']') end--;
+  while (end >= floor) {
+    while (end >= floor && raw.charCodeAt(end) <= 32) end--;
+    if (end < floor || raw[end] === ']') return undefined;
+    if (raw[end] !== '}') return undefined;
+    let depth = 0;
+    let inString = false;
+    let start = -1;
+    for (let i = end; i >= floor; i--) {
+      const ch = raw[i];
+      if (ch === '"' && !quoteEscaped(raw, i)) {
+        inString = !inString;
+        continue;
+      }
+      if (inString) continue;
+      if (ch === '}') depth++;
+      else if (ch === '{') {
+        depth--;
+        if (depth === 0) {
+          start = i;
+          break;
+        }
+      }
+    }
+    if (start < floor || ++candidates > TAIL_SCAN_MAX_MESSAGES) return undefined;
+    let message: UnifiedMessage;
+    try {
+      message = JSON.parse(raw.slice(start, end + 1)) as UnifiedMessage;
+    } catch {
+      return undefined;
+    }
+    if (accept(message)) return message;
+    end = start - 1;
+    while (end >= floor && raw.charCodeAt(end) <= 32) end--;
+    if (raw[end] === ',') end--;
+  }
+  return undefined;
+}
+
+export interface MessageStartupFacts {
+  hasHistory: boolean;
+  maxTurnId: number;
+  message?: UnifiedMessage;
+  degraded?: boolean;
+}
+
+function factsFromMessages(
+  messages: readonly UnifiedMessage[],
+  accept: (message: UnifiedMessage) => boolean,
+): MessageStartupFacts {
+  let maxTurnId = 0;
+  for (const message of messages) if (message.turnId > maxTurnId) maxTurnId = message.turnId;
+  return { hasHistory: messages.length > 0, maxTurnId, message: messages.findLast(accept) };
+}
+
+function maxTurnIdIn(text: string, current: number): number {
+  let max = current;
+  for (const match of text.matchAll(/"turnId"\s*:\s*(\d+)/g)) {
+    const turnId = Number(match[1]);
+    if (Number.isSafeInteger(turnId) && turnId <= 10_000_000 && turnId > max) max = turnId;
+  }
+  return max;
+}
+
+async function scanSnapshotFacts(
+  file: string,
+  accept: (message: UnifiedMessage) => boolean,
+): Promise<MessageStartupFacts> {
+  let hasHistory = false;
+  let maxTurnId = 0;
+  let carry = '';
+  let tailLength = 0;
+  const tailChunks: string[] = [];
+  try {
+    for await (const chunk of createReadStream(file, { encoding: 'utf8' })) {
+      const piece = String(chunk);
+      if (piece.includes('{')) hasHistory = true;
+      maxTurnId = maxTurnIdIn(carry + piece, maxTurnId);
+      carry = piece.slice(-32);
+      tailChunks.push(piece);
+      tailLength += piece.length;
+      while (tailLength > TAIL_SCAN_MAX_BYTES && tailChunks.length > 1) {
+        tailLength -= tailChunks[0]!.length;
+        tailChunks.shift();
+      }
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { hasHistory: false, maxTurnId: 0 };
+    log.warn('messageStore', 'startup snapshot read failed', { file }, err);
+    return { hasHistory: true, maxTurnId: 0, degraded: true };
+  }
+  const tail = tailChunks.join('').slice(-TAIL_SCAN_MAX_BYTES);
+  return { hasHistory, maxTurnId, message: findLastMessageInSnapshot(tail, accept) };
+}
+
+async function scanJournalFacts(
+  file: string,
+  accept: (message: UnifiedMessage) => boolean,
+): Promise<MessageStartupFacts & { blockFallback?: boolean; removedIds?: ReadonlySet<string> }> {
+  let raw: string;
+  try {
+    raw = await readFile(file, 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { hasHistory: false, maxTurnId: 0 };
+    log.warn('messageStore', 'startup journal read failed', { file }, err);
+    return { hasHistory: true, maxTurnId: 0, degraded: true };
+  }
+  const lines = raw.split('\n');
+  const removedIds = new Set<string>();
+  let blockFallback = false;
+  let message: UnifiedMessage | undefined;
+  for (let i = lines.length - 1, scanned = 0; i >= 0 && scanned < TAIL_SCAN_MAX_MESSAGES; i--, scanned++) {
+    const line = lines[i]!.trim();
+    if (!line) continue;
+    let op: MessageOp;
+    try {
+      op = JSON.parse(line) as MessageOp;
+    } catch {
+      break;
+    }
+    if (op.op === 'remove') {
+      removedIds.add(op.id);
+      continue;
+    }
+    if (op.op === 'truncate') {
+      blockFallback = true;
+      break;
+    }
+    if (op.op === 'put' && !removedIds.has(op.id) && accept(op.msg)) {
+      message = op.msg;
+      break;
+    }
+  }
+  return { hasHistory: lines.some((line) => line.trim().length > 0), maxTurnId: maxTurnIdIn(raw, 0), message, blockFallback, removedIds };
 }
 
 interface SessionState {
@@ -132,6 +286,39 @@ export class MessageStore {
   /** 会话消息（懒加载；返回副本，调用方不得据引用修改内部状态）。 */
   get(sessionId: string): UnifiedMessage[] {
     return this.state(sessionId).messages.slice();
+  }
+
+  /** 一次读取启动事实：流式取全历史最大回合号、历史存在性与尾部候选消息。 */
+  async readStartupFactsAsync(
+    sessionId: string,
+    accept: (message: UnifiedMessage) => boolean,
+  ): Promise<MessageStartupFacts> {
+    const resident = this.states.get(sessionId);
+    if (resident) {
+      resident.lastUsedAt = Date.now();
+      return factsFromMessages(resident.messages, accept);
+    }
+    const pending = this.pendingEvict.get(sessionId);
+    if (pending) await pending.chain.catch(() => undefined);
+    const revived = this.states.get(sessionId);
+    if (revived) return factsFromMessages(revived.messages, accept);
+    const [snapshot, journal] = await Promise.all([
+      scanSnapshotFacts(this.snapshotFile(sessionId), accept),
+      scanJournalFacts(this.journalFile(sessionId), accept),
+    ]);
+    const current = this.states.get(sessionId);
+    if (current) return factsFromMessages(current.messages, accept);
+    const latePending = this.pendingEvict.get(sessionId);
+    if (latePending) {
+      await latePending.chain.catch(() => undefined);
+      return this.readStartupFactsAsync(sessionId, accept);
+    }
+    return {
+      hasHistory: snapshot.hasHistory || journal.hasHistory,
+      maxTurnId: Math.max(snapshot.maxTurnId, journal.maxTurnId),
+      message: journal.message ?? (journal.blockFallback || journal.removedIds?.has(snapshot.message?.id ?? '') ? undefined : snapshot.message),
+      ...(snapshot.degraded || journal.degraded ? { degraded: true as const } : {}),
+    };
   }
 
   revOf(sessionId: string): number {
@@ -739,6 +926,7 @@ export class MessageStore {
       }
     }
     const jrnFile = this.journalFile(sessionId);
+    let replayedJournal = false;
     if (existsSync(jrnFile)) {
       let badTail = false;
       try {
@@ -756,6 +944,7 @@ export class MessageStore {
           }
         }
         if (ops.length > 0) {
+          replayedJournal = true;
           if (snapshotCorrupt) {
             messages = applyOpsTolerant(messages, ops);
           } else {
@@ -804,7 +993,8 @@ export class MessageStore {
       // 内存已是增量、磁盘仍是累计，修复按磁盘原始形态重跑一次，磁盘值被
       // 当成「本次的累计快照」再差分一遍（值被连乘削掉）。见
       // `claude/cumulativeUsageRepair`。
-      dirty: reconciled,
+      // journal 重放同样标脏：淘汰前必须把增量固化进快照，维持「未驻留 ⇒ 快照完整」。
+      dirty: reconciled || replayedJournal,
       pendingOps: [],
       journalOps: 0,
       journalBytes: 0,
