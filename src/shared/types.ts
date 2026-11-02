@@ -572,17 +572,14 @@ export interface SessionMeta {
    * 纯主进程内部状态，两端渲染层都不消费。
    */
   nativeHandoverPending?: EngineId;
+  /** 目录迁移注入的持久化锚点（主进程内部）。 */
+  nativeRehomePending?: { noteId?: string };
   /** 能力快照（启动过一次后才有）；缺省时 UI 按引擎 id 兼容兑底。 */
   capabilities?: SessionCapabilities;
   /** Codex 会话实际/预测生效的 multi-agent 版本（v2/v1/off）。
    *  首条 prompt 前由渲染层按 config+model 预测；CodexAdapter 观察到
    *  v1/v2 专有协作工具后回填实际值，供后续回合与重启后粘性使用。 */
   codexMultiAgentVersion?: CodexMultiAgentVersion;
-  /** kimi 会话实际走的通道：kap（kimi web REST+WS，全能力）/
-   *  acp（stdio，窄面兜底）。会话粒度一选定终身 — 两侧引擎代际
-   *  不同（v1/v2），跨通道 resume 不保证成功。 */
-  /** @deprecated 已无消费方：kimi 只有 KAP 一个通道，通道选择概念已废弃。
-   *  保留此注释位置以便旧 sessions.json 的残留键被识别为「历史字段」。 */
   /** 上次运行被打断（重启前仍 running/awaiting/starting 的会话）。
    *  由 loadPersistedMetas 打标，prompt() 续跑时清除；
    *  `at` = 打断时刻，UI 用它展示「进行到哪一步」的相对时间。 */

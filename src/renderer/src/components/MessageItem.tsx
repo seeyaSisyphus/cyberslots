@@ -6,7 +6,6 @@
  */
 
 import { memo, useEffect, useMemo, useState } from 'react';
-import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { subagentRoleBadge } from '@shared/subagentPresets';
 import { isVirtualPath } from '@shared/virtualPath';
 import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
@@ -14,13 +13,13 @@ import { isUserStoppedTurn } from '@shared/turnFold';
 import { assertNever, toolPresentationOf } from '@shared/toolPresentation';
 import { shouldRenderSubagentResult } from '@shared/subagentTranscript';
 import { isCompactionNotice } from '@shared/compaction';
-import { parseEngineSwitchDivider } from '@shared/engineSwitch';
 import { errorCardView } from '@shared/errorDetail';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { CompactionCard } from './CompactionCard';
 import { ReviewCard } from './ReviewCard';
 import { SkillProposalCard } from './SkillProposalCard';
 import { RowIconSlot } from './RowIconSlot';
+import { SystemMessageItem } from './SystemMessageItem';
 import { Collapsible } from './stream/leaves/Collapsible';
 import { MdCode } from './stream/leaves/MdCode';
 import { ShellCard } from './stream/leaves/ShellCard';
@@ -58,12 +57,10 @@ import type { PlanEntry, ToolCallContent, TurnUsageCost, UnifiedMessage } from '
 import { normalizeTurnUsage, type TurnMetrics } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
 import { openExecTranscript } from '../store/execTranscriptStore';
-import { translate } from '../i18n';
-import { bgNoticeRender, bgNoticeSeparator } from '@shared/bgNotice';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useRaceStore } from '../store/raceStore';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
-import { useT, type MsgKey } from '../i18n';
+import { useT } from '../i18n';
 import ColumnOverlay from './ColumnOverlay';
 import { BrandSpinner } from './brand';
 import MdLink from './MdLink';
@@ -96,16 +93,6 @@ export { Collapsible, ShellCard, SnapshotRun, ThinkingBlock, ToolLine };
  *  `SubagentTranscript` 已直接走叶子；`MessageItem.copyHtml/copyQuestion/canUndo`
  *  单测仍从本模块取。 */
 export { MdCode, UserBubble, buildQuestionCopyHtml, canUndoMessage };
-
-/** 系统提示行文案：结构化公告（bgDone）按当前语言重渲染，其余走引擎侧净化。
- *  非 hook 的 translate：本函数在 MessageItem 的渲染体内调用（与 i18n.ts 里
- *  「event-time system announcements」同一口径）。 */
-function systemNoticeText(msg: Extract<UnifiedMessage, { kind: 'system' }>): string {
-  if (msg.notice?.type !== 'bgDone') return sanitizeGoalSystemMessage(msg.text);
-  const lang = useChatStore.getState().settings?.language ?? 'zh';
-  const r = bgNoticeRender(msg.notice, bgNoticeSeparator(lang));
-  return translate(r.key as MsgKey, r.params);
-}
 
 function MessageItem({
   msg,
@@ -172,44 +159,8 @@ function MessageItem({
     case 'turn_end':
       return <TurnStats msg={msg} sessionId={sessionId} conclusionText={conclusionText ?? ''} turnCost={turnCost} turnMetrics={turnMetrics} />;
 
-    case 'system': {
-      // 引擎切换分割线：居中横线样式 —— 视觉连续的“原地换引擎”标记。
-      if (msg.text.startsWith('⇄')) {
-        const switchView = parseEngineSwitchDivider(msg);
-        return (
-          <div className="flex items-center gap-3 py-1 text-[11px] text-ink-faint">
-            <span className="h-px flex-1 bg-line" />
-            <div className="inline-flex items-center gap-1.5 shrink-0 max-w-full">
-              <span>{switchView.title}</span>
-              {switchView.detail && (
-                <Tip
-                  content={
-                    <div className="max-w-sm whitespace-pre-line text-xs leading-relaxed text-ink p-1">
-                      {switchView.detail}
-                    </div>
-                  }
-                >
-                  <span
-                    role="button"
-                    tabIndex={0}
-                    className="inline-flex h-4 w-4 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink cursor-pointer"
-                    aria-label="交接详情"
-                  >
-                    <Info size={12} />
-                  </span>
-                </Tip>
-              )}
-            </div>
-            <span className="h-px flex-1 bg-line" />
-          </div>
-        );
-      }
-      // 安静的左对齐小字提示行（goal 完成公告等），不加高亮框不居中。
-      // 结构化公告（notice.type='bgDone'）：按**当前语言**重渲染 —— 落盘 text 是
-      // 合成那一刻的定型文案，语言切换后它会过期（手机端更是独立 locale，见
-      // @shared/bgNotice）。无 notice 的老记录回退 text。
-      return <div className="whitespace-pre-wrap text-[11.5px] leading-5 text-ink-faint">{systemNoticeText(msg)}</div>;
-    }
+    case 'system':
+      return <SystemMessageItem msg={msg} />;
 
     default:
       return null;

@@ -692,6 +692,11 @@ export default function WorktreeMergeSheet(props: {
                 {t('worktreeMergeCleanupBlocked')}
               </p>
             )}
+            {data.returnTrimsContext && (
+              <p className="mt-2 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
+                {t('worktreeMergeCleanupTrimsContext')}
+              </p>
+            )}
             <div className="mt-4">
               <button
                 type="button"
@@ -755,6 +760,11 @@ export default function WorktreeMergeSheet(props: {
             {!lastRef && (
               <p className="mt-1.5 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
                 {t('worktreeMergeCleanupBlocked')}
+              </p>
+            )}
+            {cleanup && lastRef && data.returnTrimsContext && (
+              <p className="mt-1.5 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
+                {t('worktreeMergeCleanupTrimsContext')}
               </p>
             )}
             <div className="mt-4">

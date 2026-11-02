@@ -3007,6 +3007,46 @@ describe('turnFold 共享真源（录制 golden 对拍）', () => {
     });
   });
 
+  it('★ 带 detail 的普通系统公告（合流回源/目录切换）不阻断多阶段任务链折叠；⇄ 切换分割线仍作链边界', () => {
+    const mergeNoteWithDetail = {
+      kind: 'system',
+      id: 'sys-merge',
+      turnId: -1,
+      text: '✅ 隔离区改动已合并回源仓库（cs/1102 → 39df1d38），隔离检出与任务分支已清理。',
+      detail: '工作目录已切回源仓库，Oh My Pi 会话已在新目录原生接续。',
+      createdAt: 3.5,
+    };
+    const chainWithMergeNote = [
+      user(1, '请修复'),
+      tool(1, 'bash'),
+      { ...turnEnd(1, 500), backgroundPending: true },
+      mergeNoteWithDetail,
+      tool(2, 'bash'),
+      text(2, '最终结论'),
+      turnEnd(2, 600),
+    ];
+    const folded = foldFinishedTurns(buildStream(chainWithMergeNote), chainWithMergeNote);
+    expect(folded.filter((it) => it.type === 'worked')).toHaveLength(1);
+
+    const switchDividerWithDetail = {
+      ...mergeNoteWithDetail,
+      id: 'sys-switch',
+      text: '⇄ 已切换引擎 Codex → Oh My Pi · 原生交接',
+    };
+    const chainWithSwitch = [
+      user(1, '请修复'),
+      tool(1, 'bash'),
+      { ...turnEnd(1, 500), backgroundPending: true },
+      switchDividerWithDetail,
+      tool(2, 'bash'),
+      text(2, '最终结论'),
+      turnEnd(2, 600),
+    ];
+    const foldedSwitch = foldFinishedTurns(buildStream(chainWithSwitch), chainWithSwitch);
+    // 切引擎分割线带 detail 仍作为链边界拦截跨引擎折叠
+    expect(foldedSwitch.some((it) => it.type === 'msg' && it.msg.id === 'sys-switch')).toBe(true);
+  });
+
   it('同 turnId 撞号跨代按代折叠（key 带代号）', () => {
     const msgs = cases.find((c) => c.name === '同 turnId 撞号跨代')!.messages;
     const folded = foldFinishedTurns(buildStream(msgs), msgs);
