@@ -695,6 +695,8 @@ export interface WorktreeMergePrecheck {
   mergeable: boolean;
   /** 全部条目无新增提交（分支内容已被基线包含或为空）——无需合并，可直接清理。 */
   nothingToMerge: boolean;
+  /** 回到主目录需重建引擎会话且历史超重播预算将精简早期工具输出（仅无可用 NativeCodec 且超预算时为 true）。 */
+  returnTrimsContext?: boolean;
 }
 
 /** 合流第一步（worktree 内 merge 基分支）逐条目结果。 */
