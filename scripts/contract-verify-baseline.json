@@ -82,7 +82,6 @@
     108,
     109,
     110,
-    111,
     112,
     113,
     114,
@@ -326,7 +325,6 @@
     476,
     477,
     479,
-    480,
     481,
     482,
     483,
@@ -409,6 +407,14 @@
       "unbound": 345,
       "newlyBound": 0,
       "regressed": 1
+    }
+    ,
+    {
+      "date": "2026-11-02",
+      "reason": "契约 80/111 升级强绑定（ChatColumnAlign 整树联立几何断言 + chatColumnLayout 单一真源列壳），从存量未绑定基线移除 111（480 由 BackToBottom.test.tsx 点名一并收紧）",
+      "unbound": 343,
+      "newlyBound": 2,
+      "regressed": 0
     }
   ]
 }

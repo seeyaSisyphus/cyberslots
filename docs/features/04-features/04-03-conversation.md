@@ -1,5 +1,7 @@
 # 4.3 对话流
 
+- **对话内容列左右边界对齐输入框上部直线端点（2026-11-02，功能设计遗漏收口，契约 111 / 契约 80，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：`ChatView` 的 `contentRef` 不再单独手拼 `max-w-3xl px-6`，改为消费 `chatColumnLayout.ts` 的 `CHAT_CONTENT_COLUMN`；消息滚动容器补 `CHAT_SCROLLER_GUTTER`（`pl-6 pr-5 [scrollbar-gutter:stable]`：右侧 20px + 恒定 4px 细滚动条槽 = 24px），使内容列在长 / 短对话（有无滚动条）与宽 / 过渡（`768~816px`）/ 窄列（展开右侧面板）下恒为 `[24, W−24]`，与输入框 `rounded-modal` 24px 圆角的上部水平直线端点、placeholder 及底栏首图标零残差共线；吸顶提问胶囊（`QuestionPin`）与待答/审批浮层（`PermissionSheet`）同源同轴。详见 [§4.4](04-04-composer.md)。
+
 - **工具卡主体保真与活动组 files 唯一计数（2026-10-21，功能设计遗漏补齐 + 收口，契约 453，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
   - **① 搜索/命令行按主体渲染（`src/shared/turnFold.ts`）** —— `toolLabel` 对 `toolKind === 'search'` 直接取 pattern/查询原文，不再被 `locations` 或 `/` 截成目录名/`*.ts`；`execute` 取完整命令行（`Ran cd /home/x && npm test`）。read 剥 `[path#hash]` 信封（按最后一个 `#` 切，路径含 `#` 不丢）并补 `:selector`（`:N` / `:raw` / `:N+K` / 多区间 / 复合）。
   - **② files 按唯一文件计数（`src/shared/toolPresentation.ts`）** —— `summarizeActivity` 的 read 按 `readPathIdentity` 去重（`locations` → diff → title）：同一文件全文 + 行区间读多次只算 1 个文件；完整 read 选择器语法统一剥离，`artifact://` 参与、`http(s)://` 端口保留；分隔符 / `./` / 盘符大小写归一；**非路径标题（intent 短语 / 裸工具名）不作身份**，按调用计，绝不把不同文件误并。`total` / `failed` 仍按调用计。

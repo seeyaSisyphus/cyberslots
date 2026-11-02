@@ -1,5 +1,31 @@
 {
   "contracts": {
+    "80": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/ChatColumnAlign.test.tsx",
+        "src/renderer/src/components/EditCard.align.test.tsx",
+        "src/renderer/src/components/PermissionSheet.layout.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/chatColumnLayout.ts",
+        "src/renderer/src/components/Composer.tsx",
+        "src/renderer/src/components/PermissionSheet.tsx"
+      ]
+    },
+    "111": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/ChatColumnAlign.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/chatColumnLayout.ts",
+        "src/renderer/src/components/ChatView.tsx",
+        "src/renderer/src/components/Composer.tsx",
+        "src/renderer/src/components/QuestionPin.tsx",
+        "src/renderer/src/components/PermissionSheet.tsx"
+      ]
+    },
     "200": {
       "kind": "invariant",
       "verify": [

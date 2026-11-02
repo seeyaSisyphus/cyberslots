@@ -14,6 +14,7 @@ import type { UnifiedMessage } from '@shared/types';
 
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
+import { CHAT_CONTENT_COLUMN, CHAT_SCROLL_OVERLAY_GUTTER } from './chatColumnLayout';
 
 export default function QuestionPin({
   sessionId,
@@ -114,16 +115,15 @@ export default function QuestionPin({
   };
 
   return (
-    // 与消息列同轴：px-6 必须和内容列一样加在 max-w-3xl 列内部（宽屏下外层
-    // padding 约束不到内层 768px 列，胶囊会越出气泡右缘 24px）；右缘再扣掉
-    // 滚动条宽，与客户区的居中基准对齐。胶囊右对齐呼应用户气泡位置。
+    // 与消息列同轴：外层 pl-6 pr-5 + right: sbw 与 scrollRef 客户区包络完全同构，
+    // 内层 max-w-3xl px-6 与 contentRef 完全同构，宽/窄列下胶囊右缘均严格对齐用户气泡右缘。
     // overflow-hidden 裁掉上推时露出顶缘的部分（推出 = 滑出视口）。
-    <div style={{ right: sbw }} className="pointer-events-none absolute left-0 top-0 z-10 flex justify-center overflow-hidden">
+    <div style={{ right: sbw }} className={`pointer-events-none absolute left-0 top-0 z-10 flex justify-center overflow-hidden ${CHAT_SCROLL_OVERLAY_GUTTER}`}>
       {/* push===0（常态钉住）不输出 transform——常驻 transform 会让胶囊进合成层、
           文字丢 LCD 亚像素抗锯齿发虚（dpr=1）；上推接棒是瞬态，保留 transform 并取整
           （scrollTop/offsetTop 本即整数，round 仅防平滑滚动中途的分数位移残影）。 */}
       <div
-        className="flex w-full max-w-3xl justify-end px-6"
+        className={`flex justify-end ${CHAT_CONTENT_COLUMN}`}
         style={push ? { transform: `translateY(${Math.round(push)}px)` } : undefined}
       >
         <button

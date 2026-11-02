@@ -74,6 +74,7 @@ import { LayerScopeProvider } from '../layers/LayerScope';
 import { useStickToBottom } from '../hooks/useStickToBottom';
 import { IconButton } from './IconButton';
 import PopoverSurface from './PopoverSurface';
+import { CHAT_CONTENT_COLUMN, CHAT_SCROLLER_GUTTER } from './chatColumnLayout';
 
 const EMPTY_IDS: string[] = [];
 const EMPTY_TERMS: TerminalTab[] = [];
@@ -874,9 +875,10 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
 
           {/* 消息滚动区 — relative 供刻度条测量锚点；左缘叠加 codex 同款回合导航刻度 */}
           <div className="relative min-h-0 flex-1">
-            {/* tabIndex 使键盘可聚焦（Esc 焦点乒乓落点）：聚焦后原生方向键/PgUp/PgDn 滚动 */}
-            <div ref={scrollRef} onScroll={onScroll} tabIndex={0} data-chat-scroll="" className="relative h-full overflow-x-hidden overflow-y-auto outline-none">
-              <div ref={contentRef} className="isolate mx-auto flex min-h-full w-full min-w-0 max-w-3xl flex-col gap-4 px-6 py-6">
+            {/* tabIndex 使键盘可聚焦（Esc 焦点乒乓落点）：聚焦后原生方向键/PgUp/PgDn 滚动；
+                pl-6 pr-5 + [scrollbar-gutter:stable]：右侧恒留 4px 滚动条槽 + 20px = 24px，与左侧 pl-6 及下方 Composer 外层 px-6 完全对称同构。 */}
+            <div ref={scrollRef} onScroll={onScroll} tabIndex={0} data-chat-scroll="" className={`relative h-full overflow-x-hidden overflow-y-auto outline-none ${CHAT_SCROLLER_GUTTER}`}>
+              <div ref={contentRef} className={`isolate ${CHAT_CONTENT_COLUMN} flex min-h-full min-w-0 flex-col gap-4 py-6`}>
                 {messages.length === 0 && (
                   <div className="flex flex-1 flex-col items-center justify-center gap-3 text-ink-faint">
                     {/* 大场面拉霸仪式：启动中=等开奖；空会话=拉一把开聊 */}
