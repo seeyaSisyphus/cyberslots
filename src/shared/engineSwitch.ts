@@ -277,3 +277,57 @@ export function parseEngineSwitchDivider(msg: { text: string; detail?: string })
     title: text,
   };
 }
+
+export interface SystemNoteView {
+  text: string;
+  detail?: string;
+}
+
+const LEGACY_DOWNGRADE_ZH_PREFIX = '未能恢复自己的会话记录，已按新会话继续';
+const LEGACY_DOWNGRADE_ZH_MARKER = '，并把本地历史重播为上下文：';
+const LEGACY_DOWNGRADE_EN_PREFIX = 'could not restore its own session; continuing in a fresh one';
+const LEGACY_DOWNGRADE_EN_MARKER = ' with local history replayed as context:';
+
+/**
+ * 普通左对齐系统公告视图解析（契约 310 同族渐进式披露）：
+ * - 新记录自带结构化 `detail` 时原样透传；
+ * - 历史无 `detail` 的多行上下文重播长文自动提炼单行主标题，把统计账目拆入 `detail` 供双端 ⓘ 展示。
+ */
+export function parseSystemNoteView(msg: { text: string; detail?: string }): SystemNoteView {
+  const detail = msg.detail?.trim();
+  if (detail) {
+    return { text: msg.text, detail };
+  }
+  const text = msg.text.trim();
+  const zhMarkerAt = text.startsWith('⚠ ') && text.includes(LEGACY_DOWNGRADE_ZH_PREFIX)
+    ? text.indexOf(LEGACY_DOWNGRADE_ZH_MARKER)
+    : -1;
+  if (zhMarkerAt > 0) {
+    const rest = text.slice(zhMarkerAt + LEGACY_DOWNGRADE_ZH_MARKER.length).trim();
+    const turnsMatch = /^(\d+\/\d+\s*轮)完整带上/.exec(rest);
+    const trimmed = /只留标题行|只保留提问清单|尾部截断/.test(rest);
+    const suffix = turnsMatch
+      ? `（${turnsMatch[1]}历史已重播${trimmed ? ' · 早期上下文已精简' : ''}）`
+      : '';
+    return {
+      text: `${text.slice(0, zhMarkerAt)}${suffix}`,
+      detail: `本地历史已重播为新会话上下文：\n• ${rest}`,
+    };
+  }
+  const enMarkerAt = text.startsWith('⚠ ') && text.includes(LEGACY_DOWNGRADE_EN_PREFIX)
+    ? text.indexOf(LEGACY_DOWNGRADE_EN_MARKER)
+    : -1;
+  if (enMarkerAt > 0) {
+    const rest = text.slice(enMarkerAt + LEGACY_DOWNGRADE_EN_MARKER.length).trim();
+    const turnsMatch = /^(\d+\/\d+\s*turns) carried in full/.exec(rest);
+    const trimmed = /kept only as headlines|reduced to their question list|tail truncation/.test(rest);
+    const suffix = turnsMatch
+      ? ` (${turnsMatch[1]} replayed${trimmed ? ' · early context trimmed' : ''})`
+      : '';
+    return {
+      text: `${text.slice(0, enMarkerAt)}${suffix}`,
+      detail: `Local history was replayed as context in a fresh session:\n• ${rest}`,
+    };
+  }
+  return { text: msg.text };
+}

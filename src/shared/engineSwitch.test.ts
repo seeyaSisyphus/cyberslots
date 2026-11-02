@@ -4,6 +4,7 @@ import {
   formatEngineSwitchDetail,
   fullHandoverBlocked,
   parseEngineSwitchDivider,
+  parseSystemNoteView,
   useNativeHandover,
 } from './engineSwitch';
 
@@ -193,6 +194,45 @@ describe('engineSwitch', () => {
       expect(res.isSwitch).toBe(true);
       expect(res.title).toBe(shortText);
       expect(res.detail).toBeUndefined();
+    });
+  });
+
+  describe('parseSystemNoteView', () => {
+    it('显式带 detail 的系统公告原样透传 text 与 detail', () => {
+      const res = parseSystemNoteView({
+        text: '✅ 隔离区改动已合并回源仓库（cs/1102-redg → 39df1d38），隔离检出与任务分支已清理。',
+        detail: '  工作目录已切回源仓库，Oh My Pi 会话已在新目录原生接续。  ',
+      });
+      expect(res.text).toBe('✅ 隔离区改动已合并回源仓库（cs/1102-redg → 39df1d38），隔离检出与任务分支已清理。');
+      expect(res.detail).toBe('工作目录已切回源仓库，Oh My Pi 会话已在新目录原生接续。');
+    });
+
+    it('无 detail 的普通系统消息原样返回且 detail 为空', () => {
+      const res = parseSystemNoteView({ text: '🎯 Goal「修单测」执行完成 · 用时 12s' });
+      expect(res).toEqual({ text: '🎯 Goal「修单测」执行完成 · 用时 12s' });
+    });
+
+    it('★ 历史遗留 7 行中文重播长文自动收敛为单行摘要 + detail（截图原样复现）', () => {
+      const legacy =
+        '⚠ Oh My Pi 未能恢复自己的会话记录，已按新会话继续，并把本地历史重播为上下文：' +
+        '2/2 轮完整带上（提问与回答原文、0 条子代理结论、最近 53 条工具输出原文）（预算 524288 字符）。' +
+        '磁盘上的文件是当前真实状态、不受影响；若回答显得「失忆」，缺的是早期工具输出的原文，可在本机重新查看或让它重新读取文件。';
+      const res = parseSystemNoteView({ text: legacy });
+      expect(res.text).toBe('⚠ Oh My Pi 未能恢复自己的会话记录，已按新会话继续（2/2 轮历史已重播）');
+      expect(res.detail).toContain('最近 53 条工具输出原文');
+      expect(res.detail).toContain('524288');
+    });
+
+    it('历史遗留英文重播长文（含裁剪标记）同样自愈拆分', () => {
+      const legacyEn =
+        '⚠ Oh My Pi could not restore its own session; continuing in a fresh one with local history replayed as context: ' +
+        '5/5 turns carried in full (questions and answers verbatim, 0 subagent conclusions, the latest 10 tool outputs); ' +
+        'the earlier 8 tool outputs kept only as headlines (budget 40000 chars). Files on disk are unaffected and current.';
+      const res = parseSystemNoteView({ text: legacyEn });
+      expect(res.text).toBe(
+        '⚠ Oh My Pi could not restore its own session; continuing in a fresh one (5/5 turns replayed · early context trimmed)',
+      );
+      expect(res.detail).toContain('kept only as headlines');
     });
   });
 

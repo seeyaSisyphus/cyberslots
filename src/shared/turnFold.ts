@@ -462,10 +462,10 @@ export function foldFinishedTurns<T extends StreamMsg>(
           continue;
         }
         if (it.type === 'msg' && it.msg.kind === 'system') {
-          // 信息型 system（自动重试/MCP 降级等）不阻断折叠；切引擎分割线
-          // 带 detail，仍按链边界处理。
-          const systemDetail = (it.msg as { detail?: unknown }).detail;
-          if (i > finalEndIdx || systemDetail === undefined) continue;
+          // 信息型 system（合流回源公告、上下文同步说明、自动重试、MCP 降级等）不阻断折叠；
+          // 仅切引擎分割线（`⇄` 且带 detail）按链边界处理。
+          const hasDetail = 'detail' in it.msg && it.msg.detail !== undefined;
+          if (i > finalEndIdx || !hasDetail || !it.msg.text?.startsWith('⇄')) continue;
           return segment;
         }
         // 自动压缩/技能提案的回合可能没有 turn_end；compact 是纯记录卡，

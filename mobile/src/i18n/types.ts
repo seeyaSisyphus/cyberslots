@@ -88,6 +88,7 @@ export interface MobileTranslations {
   worktreeMergeNothingEmpty: string;
   worktreeMergeCleanupOnly: string;
   worktreeMergeCleanupOption: string;
+  worktreeMergeCleanupTrimsContext: string;
   worktreeMergeCleanupBlocked: string;
   worktreeMergeCommitsAhead: string;
   worktreeMergeBaseMoved: string;
@@ -1440,6 +1441,7 @@ export interface MobileTranslations {
   /** 关闭并取消该提问（真发应答，引擎收到「用户取消」）—— 与桌面 `dismissQuestion` 同义。 */
   dismissQuestion: string;
   engineSwitchDetail: string;
+  systemNoteDetail: string;
   imagePrev: string;
   imageNext: string;
   imageCounter: string;
