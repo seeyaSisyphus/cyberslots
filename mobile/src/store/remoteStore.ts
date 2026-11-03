@@ -511,6 +511,12 @@ interface RemoteStore extends PersistedState {
   dismissContextOverflow: (sessionId: string, signature: string) => void;
   /** 手动关闭塔（Tower）行条（记录塔状态签名；塔真推进后自动恢复显示）。 */
   dismissTower: (sessionId: string, signature: string) => void;
+  /** 会话 → 被手动左滑隐藏的 Workflow 行条签名（工作流态势快照，见
+   *  @shared/workflowRailState 的 `workflowRailSignature`）；任一工作流有真进展
+   *  （成员完成 / 状态跃迁 / 新跑完一场）即自动恢复显示。localStorage 持久。 */
+  workflowDismissed: Record<string, string | undefined>;
+  /** 隐藏 Workflow 行条（signature 传空串 = 撤销隐藏，清掉该会话的签名）。 */
+  dismissWorkflowRail: (sessionId: string, signature: string) => void;
   /** 请求展开该会话的模型选择抽屉（超窗行条「换大模型」快捷入口）。 */
   requestModelPicker: (sessionId: string) => void;
   /** 首页赛马提示条 → 被手动左滑隐藏的提示签名（关闭那一刻的赛马快照）；
@@ -570,6 +576,8 @@ const SHADOW_DISMISS_KEY = 'cs.shadowRefusalDismissed';
 const CTX_OVERFLOW_DISMISS_KEY = 'cs.contextOverflowDismissed';
 /** 手动关闭塔（Tower）行条的 localStorage 键（同构于桌面端 cs.towerDismissed）。 */
 const TOWER_DISMISS_KEY = 'cs.towerDismissed';
+/** 手动关闭 Workflow 行条的 localStorage 键（同构于桌面端 cs.workflowDismissed）。 */
+const WORKFLOW_DISMISS_KEY = 'cs.workflowDismissed';
 /** 手动关闭首页赛马提示条的 localStorage 键（按赛马 id 键控，重启保留）。 */
 const RACE_NOTICE_DISMISS_KEY = 'cs.raceNoticeDismissed';
 
@@ -742,6 +750,15 @@ export const useRemoteStore = create<RemoteStore>()(
         const next = { ...get().towerDismissed, [sessionId]: signature };
         persistDismissedMap(TOWER_DISMISS_KEY, next);
         set({ towerDismissed: next });
+      },
+      workflowDismissed: readDismissedMap(WORKFLOW_DISMISS_KEY),
+      dismissWorkflowRail: (sessionId, signature) => {
+        const next = { ...get().workflowDismissed };
+        // 空签名 = 撤销隐藏：删键而不是记空串（与 backgroundRailDismissed 同语义）。
+        if (signature) next[sessionId] = signature;
+        else delete next[sessionId];
+        persistDismissedMap(WORKFLOW_DISMISS_KEY, next);
+        set({ workflowDismissed: next });
       },
 
       requestModelPicker: (sessionId) => {

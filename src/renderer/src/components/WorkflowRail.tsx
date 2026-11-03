@@ -10,6 +10,10 @@
  * 交互心智：只看不跳、零视口破坏。点击整行直接呼起桌面端沉浸式工作流全景大窗（Workflow Modal），
  * 内部完整挂载 WorkflowCard（支持全阶段折叠、子代理成员列表、点击 ⤢ 下钻查看执行过程大窗）。
  * 大窗顶栏支持「‹ 1/7 ▾ ›」：不仅能前后翻阅，点击中间即可一键展开全部工作流概览清单并快速直达！
+ *
+ * 隐藏（契约 441 同款右侧槽位）：右侧 EyeOff 悬停浮现，记住当前态势签名，任一工作流有
+ * 真进展（成员完成 / 状态跃迁 / 新跑完一场）即自动重现。**有 in_progress 工作流时不提供
+ * 隐藏**——进行中的工作流是唯一实时态势信号，不可被关掉（`canDismissWorkflowRail`）。
  */
 
 import { useEffect, useMemo, useState } from 'react';
@@ -19,11 +23,13 @@ import { useChatStore } from '../store/chatStore';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { BrandSpinner } from './brand';
 import OverlaySurface from './OverlaySurface';
+import { RailDismissButton } from './RailDismissButton';
+import { Tip } from './Tip';
 import { useT } from '../i18n';
 import { fmtElapsed } from '@shared/format';
 import type { WorkflowRailState } from '@shared/workflowRailState';
 import type { UnifiedMessage } from '@shared/types';
-import { computeWorkflowRailState } from '@shared/workflowRailState';
+import { canDismissWorkflowRail, computeWorkflowRailState, resolveVisibleWorkflowRail } from '@shared/workflowRailState';
 import {
   workflowStatusLabelKey,
   workflowStatusTone,
@@ -67,17 +73,26 @@ const TONE_BADGE_CLASS: Record<WorkflowStatusTone, string> = {
 
 /** 会话级 Workflow 选举状态：直接订阅消息流（ui[sessionId].messages 是渲染层
  *  消息唯一真源），消息引用变化即重算 —— 无独立推送通道，与 PlanWidget 等
- *  其他 Rail 同口径。 */
+ *  其他 Rail 同口径。
+ *
+ *  **隐藏态也在这里收口**：返回 null 同时意味着「不占行条栈槽位」（Composer 的
+ *  `slot('workflow', …)` 直接读它），否则组件 return null、槽位仍 active，
+ *  下一条行条会画出一条上方没有内容的顶线。 */
 export function useWorkflowRailState(sessionId: string): WorkflowRailState | null {
   const messages = useChatStore((s) => s.ui[sessionId]?.messages ?? NO_MESSAGES);
-  return useMemo(() => computeWorkflowRailState(messages), [messages]);
+  const dismissed = useChatStore((s) => s.workflowDismissed[sessionId]);
+  return useMemo(
+    () => resolveVisibleWorkflowRail(computeWorkflowRailState(messages), dismissed),
+    [messages, dismissed],
+  );
 }
 
 export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element | null {
   // hooks 一律在 `if (!state …) return null` 之前无条件执行（契约 389）。
   const t = useT();
   const messages = useChatStore((s) => s.ui[sessionId]?.messages ?? NO_MESSAGES);
-  const state = useMemo(() => computeWorkflowRailState(messages), [messages]);
+  const state = useWorkflowRailState(sessionId);
+  const dismissWorkflowRail = useChatStore((s) => s.dismissWorkflowRail);
   const [modalOpen, setModalOpen] = useState(false);
   const [showListOverview, setShowListOverview] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -112,6 +127,8 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
 
   // 状态语义只有共享件一个来源（自带未知状态兜底，端内不再 `??`）。
   const railTone = workflowStatusTone(currentWorkflow.status);
+  // 进行中的工作流必须常驻（唯一实时态势信号），只有终态/排队中才允许手动隐藏。
+  const dismissible = canDismissWorkflowRail(state);
 
   // 查找对应的完整 tool_call 消息（供 WorkflowCard 完整挂载渲染）
   const currentMsg = messages.find(
@@ -121,7 +138,9 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
 
   return (
     <div className="group border-b border-line bg-bg-panel">
-      <div className="relative flex items-center py-1.5 px-3">
+      {/* pr-8 为右侧 EyeOff 隐藏按钮预留恒定操作槽（契约 441；与 PlanWidget /
+          BackgroundRail 等行条右缘贯通）。 */}
+      <div className="relative flex items-center py-1.5 pl-3 pr-8">
         <button
           onClick={() => {
             setShowListOverview(false);
@@ -154,13 +173,28 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
           <span className="min-w-0 flex-1" />
 
           {/* 右侧核心态势数据 */}
-          <div data-workflow-rail-count="1" className="flex items-center gap-1.5 shrink-0 font-mono text-[11.5px] tabular-nums pr-1">
+          <div data-workflow-rail-count="1" className="flex items-center gap-1.5 shrink-0 font-mono text-[11.5px] tabular-nums">
             {railTone === 'done' && <span className="text-success font-sans">✓</span>}
             <span className={TONE_TEXT_CLASS[railTone]}>
               {currentWorkflow.agentsDone}/{currentWorkflow.agentsTotal}
             </span>
           </div>
         </button>
+        {/* 手动隐藏：仅在无 in_progress 工作流且大窗关闭时提供（实时态势不可关；
+            大窗打开时按钮在遮罩之下仍可被 Tab 聚焦回车，会把大窗连带卸掉）。记住当前
+            态势签名，任一工作流有真进展即自动重现（与其它行条同语义）。 */}
+        {dismissible && !modalOpen && (
+          <Tip content={t('workflowDismissHint')}>
+            <RailDismissButton
+              label={t('workflowDismissHint')}
+              onClick={(e) => {
+                e.stopPropagation();
+                dismissWorkflowRail(sessionId, state.signature);
+              }}
+              className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
+            />
+          </Tip>
+        )}
       </div>
 
       {/* 沉浸式工作流全景大窗（契约 293 大弹窗 HUD 范式） */}

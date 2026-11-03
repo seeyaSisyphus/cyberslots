@@ -1167,3 +1167,73 @@ const isPhaseDone = totalAgents > 0 && (doneAgents + cancelledAgents === totalAg
 2. **桌面端**：点击输入框上方 Workflow rail 打开大窗，点击顶栏 `1/N ▾` 切换全量清单与卡片详情，确认弹窗高度保持 600px，绝不因列表项较少而坍缩成矮条。
 3. **双端卡头**：观察运行中的工作流卡片顶部胶囊，确认移动端显示 `4/5`、桌面端显示 `4/5 · N 个阶段`，数字不再重复。
 
+# 4.319.20 Workflow Rail 双端隐藏（桌面悬停 EyeOff · 移动端左滑 · 进行中不可隐藏 · 态势签名自愈 · 契约 49 / 441 / 492）
+
+## 1. 用户诉求与判据结论
+
+用户提出「workflow rail 也要支持滑动/点击隐藏」，并补充「如果没有进行中的 workflow，则可以隐藏」。
+
+核对确认：待办 / 变更 / 后台任务 / 塔 / 超窗等输入框上方行条早已有「隐藏 + 签名自愈」能力，唯独 Workflow 专属行条没有隐藏入口；行条隐藏能力只按通用状态条规划，遗漏了 Workflow 专属行条与「进行中实时态势不可关」的准入规则。判据结论：**功能设计遗漏收口**，不是纯代码 bug。
+
+## 2. 设计决策
+
+- **Snooze 语义沿用行条契约**：隐藏时记住当前工作流态势签名，任一真进展改变签名 → 行条自动重现；签名一致则保持隐藏。
+- **签名只认态势**：身份 / 状态 / 成员完成度 / 阶段数；**刻意不含耗时**（每秒重算会让隐藏后下一拍立刻复活）。
+- **进行中不可隐藏**：`in_progress` 工作流是输入框上方唯一实时态势信号，桌面不渲染 EyeOff，移动端禁用左滑；终态与 `pending` 可隐藏，`pending` 起跑后签名变化自动重现。
+- **双端同源**：签名、可见性、准入三个判据全部在 `src/shared/workflowRailState.ts`，端内只做样式与手势分流。
+- **交互形态**：桌面沿用契约 441 的右侧 32px 操作槽 + 悬停 EyeOff；移动端沿用契约 49 的 `SwipeRail` 左滑 + 撤销 Toast。
+
+## 3. 落地细节
+
+### 3.1 共享签名与准入（`src/shared/workflowRailState.ts`）
+
+- `WorkflowRailState` 新增 `signature` 字段，由 `computeWorkflowRailState` 统一生成。
+- `workflowRailSignature(state)` 组成：最新工作流身份、选中项身份与态势、全部在途项的 `messageId:status:agentsDone/agentsTotal:phaseCount`；不含 `elapsedTimeMs`。
+- `resolveVisibleWorkflowRail(state, dismissed)`：`state === null` 或 `state.signature === dismissed` → `null`，双端可见性与行条栈槽位共用。
+- `canDismissWorkflowRail(state)`：任一工作流 `status === 'in_progress'` → `false`；终态与 `pending` → `true`。
+
+### 3.2 桌面端（`src/renderer/src/components/WorkflowRail.tsx`）
+
+- `useWorkflowRailState` 订阅 `workflowDismissed[sessionId]`，返回 `resolveVisibleWorkflowRail(...)`；Composer 的 `slot('workflow', …)` 因此同步得到「隐藏即不占槽位」。
+- 主行右侧预留 `pr-8`（契约 441），`canDismissWorkflowRail(state) && !modalOpen` 时渲染 `RailDismissButton` + `Tip`；按钮平时 `opacity-0`，悬停 / 键盘聚焦浮现。大窗打开期间按钮不渲染，避免遮罩后的 EyeOff 被 Tab 聚焦回车误触而连带卸掉大窗。
+- 点击写入 `state.signature`；`dismissWorkflowRail` 落 `cs.workflowDismissed`，`deleteSession` 清理该会话记忆。
+
+### 3.3 移动端（`mobile/src/components/WorkflowRailPill.tsx` / `SwipeRail.tsx` / `SessionPage.tsx`）
+
+- `WorkflowRailPill` 包进 `SwipeRail`：轻滑露出「隐藏」胶囊、长滑直接隐藏；`dismissingSig` 驱动 210ms 离场动画，动画末尾用 `latestRef` 复核签名，态势已推进则不落隐藏键。
+- **Toast 只在真正落库后弹出**：`SwipeRail` 的 `onDismiss` 可返回 `false` / `Promise<false>`，未落库时（签名已变）不谎报「已隐藏」；210ms 定时器与结算器在撤销 / 卸载时 `clearTimeout` 并结算 `false`，撤销后不会被迟到回调写回。
+- 撤销 Toast 走 `dismissWorkflowRail(sessionId, '')`：空签名删键，不记空串。
+- `SwipeRail` 新增 `disabled`：进行中 workflow 时手势不吸附、不触发隐藏，已露出的胶囊立即收回，隐藏按钮 `disabled`。
+- `SessionPage` 的 `workflowHasWorkflow` 改用 `resolveVisibleWorkflowRail(computeWorkflowRailState(msgWindow.items), workflowDismissed)`，与 pill 同源，避免「组件 return null、槽位仍 active」的幽灵顶线。
+
+### 3.4 存储与文案
+
+- 桌面 `chatStore` / 手机 `remoteStore` 新增 `workflowDismissed` + `dismissWorkflowRail`，localStorage 键 `cs.workflowDismissed`（双端同键、各自域）。
+- 桌面 `workflowDismissHint`、手机 `workflowDismissToast` 中英文齐备。
+
+## 4. 关键文件与改动
+
+| 文件 | 改动 |
+|---|---|
+| `src/shared/workflowRailState.ts` | 新增 `signature`、`workflowRailSignature`、`resolveVisibleWorkflowRail`、`canDismissWorkflowRail` |
+| `src/renderer/src/components/WorkflowRail.tsx` | 可见性过滤、右侧 `pr-8` EyeOff + Tip、进行中 / 大窗打开时不渲染按钮 |
+| `src/renderer/src/store/chatStore.ts` | `workflowDismissed` 状态、`dismissWorkflowRail`、`deleteSession` 清账 |
+| `mobile/src/components/WorkflowRailPill.tsx` | SwipeRail 左滑隐藏、210ms 复核、撤销取消挂起定时器、Toast 落库后弹、准入禁用 |
+| `mobile/src/components/SwipeRail.tsx` | 新增 `disabled` 能力（手势/按钮/已露出态收回） |
+| `mobile/src/pages/SessionPage.tsx` | `workflowHasWorkflow` 与 pill 共用共享可见性判据 |
+| `mobile/src/store/remoteStore.ts` | `workflowDismissed` + `dismissWorkflowRail` |
+| `src/renderer/src/i18n/domains/misc.ts` / `mobile/src/i18n/{zh,en,types}.ts` | 隐藏提示 / 撤销 Toast 文案 |
+
+## 5. 验证
+
+- 定向测试：`npx vitest run src/shared/workflowRailState.test.ts src/renderer/src/components/WorkflowRail.test.tsx mobile/src/components/WorkflowRailPill.test.tsx mobile/src/components/SwipeRail.test.tsx` → 4 文件 / 55 例全绿。
+- 门禁与关联回归：`test/conformance/rails.conformance.test.ts` + `test/i18nParity.test.ts` → 19 例；`Composer.topRailsOrder` + `AirspaceMigration` + `RailAlignment` → 17 例；`SessionPage.planWidget` + `SessionPage.queueAlign` → 2 例；合计定向 11 文件 / **93 例全绿**。
+- `npm run typecheck` 四配置通过；`npm run check:ci:static` **33/33** 门禁通过；`npm run lint`、`npm run scope:check` 通过。
+- 按契约 417 **未跑全量**。
+
+## 6. 待用户实测
+
+1. **桌面**：终态 workflow 行条悬停右侧 EyeOff → 点击隐藏；再跑一场 workflow → 行条自动重现；进行中 workflow 右侧不出现 EyeOff。
+2. **手机**：终态行条左滑 → 点「隐藏」→ Toast 出现 → 点「撤销」恢复；进行中行条左滑无位移、无 Toast。
+3. **持久化**：刷新 / 重开会话后，已隐藏的终态行条仍隐藏，直到该会话有新的 workflow 真进展。
+

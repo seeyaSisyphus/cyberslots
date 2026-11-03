@@ -360,6 +360,7 @@ export interface MobileTranslations {
   subagentLongBodyCollapse: string;
   subagentAutoApproved: string;
   workflowTask: string;
+  workflowDismissToast: string;
   workflowDone: string;
   workflowFailed: string;
   workflowCanceled: string;

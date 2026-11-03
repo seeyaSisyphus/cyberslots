@@ -18,10 +18,20 @@ import { RAIL_TOP_LINE } from './RailRow';
 
 export interface SwipeRailProps {
   children: ReactNode;
-  onDismiss: () => void;
+  /**
+   * 触发隐藏。返回 `false` / `Promise<false>` 表示本次**没有真正落库**（例如
+   * 离场动画窗口内态势签名已变），此时不弹「已隐藏」Toast，避免谎报。
+   * 返回 `void` / `true`（或同步调用方）保持原有「立即弹 Toast」语义。
+   */
+  onDismiss: () => void | boolean | Promise<boolean>;
   onUndoDismiss?: () => void;
   dismissToastText: string;
   dismissing: boolean;
+  /**
+   * 禁用隐藏手势（如工作流进行中：行条承载实时态势，必须常驻）。
+   * 禁用时手势不吸附、不触发隐藏，已露出的胶囊也会立即收回。
+   */
+  disabled?: boolean;
   separator?: boolean;
   separatorBottom?: boolean;
   /** 外框附加类（调用方接管外观：如首页赛马卡的圆角卡片）。缺省 = 原 rails 行条外观。 */
@@ -40,6 +50,7 @@ export function SwipeRail({
   onUndoDismiss,
   dismissToastText,
   dismissing,
+  disabled = false,
   separator = false,
   separatorBottom = false,
   className,
@@ -110,17 +121,34 @@ export function SwipeRail({
   }, []);
 
   const executeDismiss = useCallback((): void => {
+    if (disabled) return;
     haptics.impact('light');
     closeReveal();
-    onDismiss();
-    showToast(dismissToastText, {
-      actionLabel: onUndoDismiss ? t('railUndo') : undefined,
-      onAction: onUndoDismiss,
-    });
-  }, [closeReveal, onDismiss, onUndoDismiss, dismissToastText, showToast, t]);
+    const notify = (): void => {
+      showToast(dismissToastText, {
+        actionLabel: onUndoDismiss ? t('railUndo') : undefined,
+        onAction: onUndoDismiss,
+      });
+    };
+    const result = onDismiss();
+    if (result instanceof Promise) {
+      // 异步落库型调用方（如 workflow rail 的 210ms 离场复核）：只在真正落库后弹
+      // Toast；签名已变 / 撤销 / 卸载时 resolve(false)，不谎报「已隐藏」。
+      void result.then((committed) => {
+        if (committed) notify();
+      });
+      return;
+    }
+    if (result !== false) notify();
+  }, [closeReveal, disabled, onDismiss, onUndoDismiss, dismissToastText, showToast, t]);
+
+  // 禁用（如工作流进行中）时立刻收回已露出的隐藏胶囊：不允许停留在可点态。
+  useEffect(() => {
+    if (disabled && (revealedRef.current || currentXRef.current !== 0)) closeReveal();
+  }, [disabled, closeReveal]);
 
   const onTouchStart = (e: React.TouchEvent): void => {
-    if (dismissing) return;
+    if (dismissing || disabled) return;
     clearTimers();
     const root = rootRef.current;
     if (root) root.classList.remove('swipe-settle');
@@ -134,7 +162,7 @@ export function SwipeRail({
   };
 
   const onTouchMove = (e: React.TouchEvent): void => {
-    if (dismissing) return;
+    if (dismissing || disabled) return;
     const touch = e.touches[0];
     const dx = touch.clientX - startXRef.current;
     const dy = touch.clientY - startYRef.current;
@@ -169,7 +197,7 @@ export function SwipeRail({
   };
 
   const onTouchEnd = (): void => {
-    if (dismissing || !swipingRef.current) return;
+    if (dismissing || disabled || !swipingRef.current) return;
     swipingRef.current = false;
     lockedDirectionRef.current = false;
 
@@ -210,6 +238,7 @@ export function SwipeRail({
   return (
     <div
       ref={rootRef}
+      data-swipe-disabled={disabled ? '' : undefined}
       className={`relative overflow-hidden bg-bg-panel ${dismissing ? 'rail-row-out' : 'rail-row-in'}${className ? ` ${className}` : ''}`}
       style={{
         ...style,
@@ -233,6 +262,7 @@ export function SwipeRail({
       >
         <button
           type="button"
+          disabled={disabled}
           onClick={(e) => {
             e.stopPropagation();
             executeDismiss();

@@ -29,6 +29,10 @@ export interface WorkflowRailState {
     elapsedTimeMs?: number;
   }>;
   selectedIndex: number;
+  /** 手动隐藏的比对签名：**只含会改变「工作流态势」的字段**（身份 / 状态 /
+   *  成员进度 / 阶段数），刻意不含 `elapsedTimeMs`（每秒变，隐藏后下一拍就会
+   *  复活）。见 `workflowRailSignature`。 */
+  signature: string;
 }
 
 type WorkflowRailItem = WorkflowRailState['allWorkflows'][number];
@@ -113,6 +117,68 @@ function priorityScore(status: ToolCallStatus): number {
   return 3;
 }
 
+/** 单条工作流的态势指纹：身份 + 状态 + 成员进度 + 阶段数。
+ *  **不含耗时**（每秒重算），否则手动隐藏后下一拍签名就变，行条立刻复活。 */
+function workflowItemSignature(w: WorkflowRailItem): string {
+  return `${w.messageId}:${w.status}:${w.agentsDone}/${w.agentsTotal}:${w.phaseCount}`;
+}
+
+/**
+ * 行条隐藏签名的唯一真源（双端共用）。
+ *
+ * 语义 = 「记住隐藏那一刻的工作流态势；任何真进展 → 签名变化 → 自动重现」：
+ *   · **最新工作流身份**（`allWorkflows` 已按 createdAt 升序）让「新跑完一场」也能
+ *     叫醒行条；**刻意不用 `allWorkflows.length`** —— 手机端向上翻历史会前插更旧的
+ *     窗口，长度变化但没有新进展，会把已隐藏的行条错误地重新弹出。
+ *   · 选中项单独入签名（终态条目不在 active 集合里，靠它捕获选中项收口）；
+ *   · 全部**在途**工作流逐条入签名（后台并行跑的另一场有成员完成时也该提醒，
+ *     只看选中项会漏）。
+ *
+ * 刻意不含 `elapsedTimeMs`（每秒重算）与任何墙钟量：耗时每拍都在变。
+ */
+export function workflowRailSignature(state: Omit<WorkflowRailState, 'signature'>): string {
+  const active = state.allWorkflows
+    .filter((w) => isWorkflowStatusActive(w.status))
+    .map(workflowItemSignature)
+    .join(',');
+  const selected = state.allWorkflows.find((w) => w.messageId === state.selectedMessageId);
+  const newest = state.allWorkflows[state.allWorkflows.length - 1];
+  return [
+    newest ? workflowItemSignature(newest) : '',
+    state.selectedMessageId,
+    selected ? workflowItemSignature(selected) : '',
+    active,
+  ].join('|');
+}
+
+/**
+ * 可见性判据：已隐藏签名与当前态势签名一致 → 不渲染（也不占行条栈槽位）。
+ *
+ * 两端都必须走这里（桌面 `useWorkflowRailState`、手机 SessionPage 的 railSlots
+ * 可见性 + `WorkflowRailPill`），否则「组件 return null 但槽位仍 active」会给
+ * 下一条行条画出一条上方没有内容的顶线（空壳/幽灵分隔线）。
+ */
+export function resolveVisibleWorkflowRail(
+  state: WorkflowRailState | null,
+  dismissed: string | undefined,
+): WorkflowRailState | null {
+  return state !== null && state.signature !== dismissed ? state : null;
+}
+
+/**
+ * 隐藏动作准入：**有 `in_progress` 工作流时不可隐藏**。
+ *
+ * 进行中的工作流是实时态势（成员完成 / 阶段推进），行条是它在输入框上方的唯一
+ * 常驻信号；允许隐藏等于让用户主动关掉「还在跑」的唯一提示。终态与 `pending`
+ * （排队中）可隐藏：pending 一旦起跑，签名从 pending→in_progress 变化，行条会
+ * 自动重现（无需额外规则）。
+ *
+ * 双端共用：桌面据此决定是否渲染 EyeOff 按钮，手机据此禁用 `SwipeRail` 手势。
+ */
+export function canDismissWorkflowRail(state: WorkflowRailState): boolean {
+  return !state.allWorkflows.some((w) => w.status === 'in_progress');
+}
+
 export function computeWorkflowRailState(messages: readonly unknown[]): WorkflowRailState | null {
   const workflows = messages
     .filter(
@@ -143,10 +209,14 @@ export function computeWorkflowRailState(messages: readonly unknown[]): Workflow
     return null;
   }
   
-  return {
+  const base = {
     selectedMessageId: best.messageId,
     allWorkflows: sorted,
     selectedIndex,
+  };
+  return {
+    ...base,
+    signature: workflowRailSignature(base),
   };
 }
 

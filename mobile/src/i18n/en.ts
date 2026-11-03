@@ -343,6 +343,7 @@ export const en: MobileTranslations = {
   subagentLongBodyCollapse: 'Collapse full text',
   subagentAutoApproved: 'Auto Approved',
   workflowTask: 'Dynamic workflow',
+  workflowDismissToast: 'Workflow hidden, will reappear on new progress',
   workflowDone: 'Done',
   workflowFailed: 'Failed',
   workflowCanceled: 'Canceled',

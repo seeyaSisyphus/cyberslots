@@ -15,6 +15,7 @@ import React from 'react';
 
 import { WorkflowRail } from './WorkflowRail';
 import { useChatStore } from '../store/chatStore';
+import { computeWorkflowRailState } from '@shared/workflowRailState';
 import type { UnifiedMessage } from '@shared/types';
 
 let host: HTMLDivElement;
@@ -73,6 +74,7 @@ describe('WorkflowRail 桌面端', () => {
         [sessionId]: makeSessionUi([]),
       },
       searchHighlight: null,
+      workflowDismissed: {},
     }));
   });
 
@@ -82,6 +84,7 @@ describe('WorkflowRail 桌面端', () => {
     });
     host.remove();
     document.body.innerHTML = '';
+    localStorage.removeItem('cs.workflowDismissed');
   });
 
   it('无 workflow 时整条不渲染（返回 null）', () => {
@@ -288,5 +291,81 @@ describe('WorkflowRail 桌面端', () => {
     const failedRowBadge = rowBadges.find((b) => b.textContent === '失败');
     expect(failedRowBadge, '清单行失败徽标必须是「失败」而不是「已中断」').toBeTruthy();
     expect(failedRowBadge?.className).toContain('text-err');
+  });
+
+  it('★ 终态工作流可隐藏：点击 EyeOff 记住态势签名，新工作流起跑后自动重现', () => {
+    // 「能红」点：不接 `dismissWorkflowRail` / 不读 `workflowDismissed` → 点击后行条
+    // 仍在（第一条断言红）；把签名写成含 elapsedTimeMs → 隐藏后下一拍就复活。
+    const done = makeDesktopWorkflowMsg('wf-done', 'done-workflow', 'completed', 4, 4);
+    useChatStore.setState((s) => ({
+      ui: { ...s.ui, [sessionId]: makeSessionUi([done]) },
+    }));
+    act(() => {
+      root.render(React.createElement(WorkflowRail, { sessionId }));
+    });
+
+    const expectedSig = computeWorkflowRailState([done])?.signature;
+    expect(expectedSig).toBeTruthy();
+    const dismissBtn = host.querySelector('[data-rail-dismiss]');
+    expect(dismissBtn, '终态工作流必须提供隐藏入口').not.toBeNull();
+    act(() => {
+      dismissBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(host.innerHTML, '点击隐藏后整条必须消失').toBe('');
+    expect(useChatStore.getState().workflowDismissed[sessionId]).toBe(expectedSig);
+    const persisted = JSON.parse(localStorage.getItem('cs.workflowDismissed') ?? '{}') as Record<string, string>;
+    expect(persisted[sessionId], '隐藏签名必须落 localStorage，刷新后仍生效').toBe(expectedSig);
+
+    // 新工作流起跑 → 态势签名变化 → 行条自动重现；进行中不提供隐藏入口。
+    const live = makeDesktopWorkflowMsg('wf-live', 'live-workflow', 'in_progress', 0, 2, 2000);
+    act(() => {
+      useChatStore.setState((s) => ({
+        ui: { ...s.ui, [sessionId]: makeSessionUi([done, live]) },
+      }));
+    });
+    act(() => {
+      root.render(React.createElement(WorkflowRail, { sessionId }));
+    });
+    expect(host.textContent).toContain('live-workflow');
+    expect(host.querySelector('[data-rail-dismiss]'), '进行中工作流必须常驻，不可隐藏').toBeNull();
+  });
+
+  it('★ 进行中工作流不提供隐藏入口（实时态势不可关）', () => {
+    const live = makeDesktopWorkflowMsg('wf-live', 'live-workflow', 'in_progress', 1, 3);
+    useChatStore.setState((s) => ({
+      ui: { ...s.ui, [sessionId]: makeSessionUi([live]) },
+    }));
+    act(() => {
+      root.render(React.createElement(WorkflowRail, { sessionId }));
+    });
+    expect(host.textContent).toContain('live-workflow');
+    expect(host.querySelector('[data-rail-dismiss]')).toBeNull();
+  });
+
+  it('★ 大窗打开期间不渲染行条隐藏按钮（遮罩后的 EyeOff 不得被 Tab 回车误触）', () => {
+    // 「能红」点：只判 `dismissible` 时，大窗打开后按钮仍在 DOM 中，Tab 可聚焦、
+    // 回车会隐藏行条并连带卸掉大窗；加 `!modalOpen` 后本条通过。
+    const done = makeDesktopWorkflowMsg('wf-done', 'done-workflow', 'completed', 4, 4);
+    useChatStore.setState((s) => ({
+      ui: { ...s.ui, [sessionId]: makeSessionUi([done]) },
+    }));
+    act(() => {
+      root.render(React.createElement(WorkflowRail, { sessionId }));
+    });
+    expect(host.querySelector('[data-rail-dismiss]')).not.toBeNull();
+
+    act(() => {
+      host.querySelector('button[aria-label="workflow-status"]')?.dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    expect(document.body.querySelector('.fixed.inset-0.z-40')).not.toBeNull();
+    expect(host.querySelector('[data-rail-dismiss]'), '大窗打开时隐藏按钮必须不可达').toBeNull();
+
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(document.body.querySelector('.fixed.inset-0.z-40')).toBeNull();
+    expect(host.querySelector('[data-rail-dismiss]'), '大窗关闭后隐藏按钮恢复').not.toBeNull();
   });
 });

@@ -13,6 +13,7 @@ import React from 'react';
 
 import WorkflowRailPill from './WorkflowRailPill';
 import { useI18nStore } from '../i18n';
+import { useRemoteStore } from '../store/remoteStore';
 import { clearWorkflowCardState } from '@shared/workflowCardState';
 import type { RemoteMessage } from '../rpc/protocol';
 
@@ -52,6 +53,7 @@ function makeWorkflowMsg(
 describe('WorkflowRailPill', () => {
   beforeEach(async () => {
     useI18nStore.getState().setLocale('zh');
+    useRemoteStore.setState({ workflowDismissed: {}, toast: null });
     // 卡片展开态在组件之外（跨挂载保留）；用例之间必须清账，否则前一个用例的折叠偏好
     // 会让本用例首帧就不是默认展开态。
     clearWorkflowCardState();
@@ -72,8 +74,32 @@ describe('WorkflowRailPill', () => {
     });
     host.remove();
     document.body.innerHTML = '';
+    localStorage.removeItem('cs.workflowDismissed');
     for (let i = 0; i < 20; i++) window.dispatchEvent(new PopStateEvent('popstate'));
   });
+
+  /** 左滑达到露出阈值，供隐藏 / 撤销 / 竞态用例复用。 */
+  const swipeToReveal = async (): Promise<void> => {
+    const track = host.querySelector('.swipe-track') as HTMLDivElement;
+    expect(track).not.toBeNull();
+    await act(async () => {
+      track.dispatchEvent(
+        new TouchEvent('touchstart', {
+          bubbles: true,
+          touches: [{ clientX: 200, clientY: 100 } as unknown as Touch],
+        }),
+      );
+      track.dispatchEvent(
+        new TouchEvent('touchmove', {
+          bubbles: true,
+          cancelable: true,
+          touches: [{ clientX: 165, clientY: 100 } as unknown as Touch],
+        }),
+      );
+      track.dispatchEvent(new TouchEvent('touchend', { bubbles: true }));
+    });
+    expect(track.style.transform).toBe('translateX(-68px)');
+  };
 
   it('无 workflow 消息时不渲染（返回 null）', () => {
     act(() => {
@@ -394,5 +420,140 @@ describe('WorkflowRailPill', () => {
     });
     expect(header!.getAttribute('aria-expanded')).toBe('true');
     expect(phaseBtn?.getAttribute('aria-expanded')).toBe('true');
+  });
+
+  it('★ 终态工作流左滑可隐藏：点击隐藏胶囊落库，态势进展后自动重现', async () => {
+    // 「能红」点：不接 SwipeRail / 不读 workflowDismissed → 点击后行条仍在；
+    // 把签名写成含耗时 → 隐藏后下一拍就复活。
+    const done = makeWorkflowMsg('msg-done', 'done-workflow', 'completed', 2, 2);
+    await act(async () => {
+      root.render(React.createElement(WorkflowRailPill, { sessionId: 's1', messages: [done] }));
+    });
+    expect(host.querySelector('[data-swipe-disabled]'), '终态工作流必须允许左滑').toBeNull();
+
+    const track = host.querySelector('.swipe-track') as HTMLDivElement;
+    expect(track).not.toBeNull();
+    await act(async () => {
+      track.dispatchEvent(
+        new TouchEvent('touchstart', {
+          bubbles: true,
+          touches: [{ clientX: 200, clientY: 100 } as unknown as Touch],
+        }),
+      );
+      track.dispatchEvent(
+        new TouchEvent('touchmove', {
+          bubbles: true,
+          cancelable: true,
+          touches: [{ clientX: 165, clientY: 100 } as unknown as Touch],
+        }),
+      );
+      track.dispatchEvent(new TouchEvent('touchend', { bubbles: true }));
+    });
+    expect(track.style.transform).toBe('translateX(-68px)');
+
+    const hideBtn = host.querySelector('button[aria-label="隐藏"]') as HTMLButtonElement;
+    expect(hideBtn).not.toBeNull();
+    await act(async () => {
+      hideBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    // 关闭键在离场动画末尾（210ms）才落库。
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 320));
+    });
+    expect(useRemoteStore.getState().workflowDismissed['s1']).toBeTruthy();
+    expect(host.innerHTML, '隐藏后整条必须消失').toBe('');
+    const persisted = JSON.parse(localStorage.getItem('cs.workflowDismissed') ?? '{}') as Record<string, string>;
+    expect(persisted['s1'], '隐藏签名必须落 localStorage，刷新后仍生效').toBeTruthy();
+
+    // 新工作流起跑 → 态势签名变化 → 行条自动重现。
+    const live = makeWorkflowMsg('msg-live', 'live-workflow', 'in_progress', 0, 3);
+    await act(async () => {
+      root.render(React.createElement(WorkflowRailPill, { sessionId: 's1', messages: [done, live] }));
+    });
+    expect(host.textContent).toContain('live-workflow');
+  });
+
+  it('★ 隐藏后撤销：删除隐藏键并让行条重新出现', async () => {
+    // 「能红」点：handleUndoDismiss 若只 setDismissingSig 不删 store 键 → 行条不回来；
+    // 若只删 store 键但没取消挂起定时器 → 210ms 后又被写回（review P2）。
+    const done = makeWorkflowMsg('msg-done', 'done-workflow', 'completed', 2, 2);
+    await act(async () => {
+      root.render(React.createElement(WorkflowRailPill, { sessionId: 's1', messages: [done] }));
+    });
+    await swipeToReveal();
+    await act(async () => {
+      (host.querySelector('button[aria-label="隐藏"]') as HTMLButtonElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 320));
+    });
+
+    const toast = useRemoteStore.getState().toast;
+    expect(toast?.message).toBe('工作流已隐藏，有新进展时会自动出现');
+    expect(toast?.actionLabel).toBe('撤销');
+    await act(async () => {
+      toast?.onAction?.();
+    });
+    expect(useRemoteStore.getState().workflowDismissed['s1']).toBeUndefined();
+    expect(host.textContent, '撤销后行条必须重新出现').toContain('done-workflow');
+  });
+
+  it('★ 210ms 窗口内态势推进：不落库、不弹「已隐藏」Toast', async () => {
+    // 「能红」点：Toast 若仍由 SwipeRail 在 onDismiss 前同步弹出 → 本条 toast 断言红；
+    // 若 210ms 后不复核签名 → workflowDismissed 断言红。
+    const done = makeWorkflowMsg('msg-done', 'done-workflow', 'completed', 2, 2);
+    await act(async () => {
+      root.render(React.createElement(WorkflowRailPill, { sessionId: 's1', messages: [done] }));
+    });
+    await swipeToReveal();
+    await act(async () => {
+      (host.querySelector('button[aria-label="隐藏"]') as HTMLButtonElement).dispatchEvent(
+        new MouseEvent('click', { bubbles: true }),
+      );
+    });
+
+    // 离场动画窗口内 pending 起跑 / 新工作流出现 → 签名变化，隐藏不应落库。
+    const live = makeWorkflowMsg('msg-live', 'live-workflow', 'in_progress', 0, 3);
+    await act(async () => {
+      root.render(React.createElement(WorkflowRailPill, { sessionId: 's1', messages: [done, live] }));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 320));
+    });
+
+    expect(useRemoteStore.getState().workflowDismissed['s1']).toBeUndefined();
+    expect(useRemoteStore.getState().toast, '未真正落库时不得谎报已隐藏').toBeNull();
+    expect(host.textContent).toContain('live-workflow');
+  });
+
+  it('★ 进行中工作流禁用左滑隐藏（实时态势不可关）', async () => {
+    const live = makeWorkflowMsg('msg-live', 'live-workflow', 'in_progress', 1, 3);
+    await act(async () => {
+      root.render(React.createElement(WorkflowRailPill, { sessionId: 's1', messages: [live] }));
+    });
+    expect(host.querySelector('[data-swipe-disabled]'), '进行中必须标记禁用隐藏手势').not.toBeNull();
+
+    const track = host.querySelector('.swipe-track') as HTMLDivElement;
+    await act(async () => {
+      track.dispatchEvent(
+        new TouchEvent('touchstart', {
+          bubbles: true,
+          touches: [{ clientX: 200, clientY: 100 } as unknown as Touch],
+        }),
+      );
+      track.dispatchEvent(
+        new TouchEvent('touchmove', {
+          bubbles: true,
+          cancelable: true,
+          touches: [{ clientX: 60, clientY: 100 } as unknown as Touch],
+        }),
+      );
+      track.dispatchEvent(new TouchEvent('touchend', { bubbles: true }));
+    });
+    expect(track.style.transform, '禁用时手势不得产生位移').toBe('translateX(0px)');
+    expect(useRemoteStore.getState().toast).toBeNull();
+    expect(host.textContent).toContain('live-workflow');
   });
 });

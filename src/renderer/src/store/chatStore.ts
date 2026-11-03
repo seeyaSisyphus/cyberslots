@@ -379,6 +379,10 @@ interface ChatState {
    *  按 **sessionId** 键控 —— 塔虽是工作区级单例，但行条是「持有塔的那个会话」
    *  的视图，与归属语义一致（不同于影子 git 判拒那种工作区级状态按会话键控的错配）。 */
   dismissedTower: Record<string, string | undefined>;
+  /** 会话 → 被手动关闭的 Workflow 行条签名（工作流态势快照，见
+   *  @shared/workflowRailState 的 `workflowRailSignature`）；任一工作流有真进展
+   *  （成员完成 / 状态跃迁 / 新跑完一场）即自动恢复显示。localStorage 持久。 */
+  workflowDismissed: Record<string, string | undefined>;
   /** 会话 → 「打开模型选择器」请求 nonce（超窗行条的「换大模型」快捷入口驱动
    *  ModelPicker 展开；消费即停在当前值，重复点击 +1 重开）。 */
   modelPickerRequests: Record<string, number | undefined>;
@@ -615,6 +619,9 @@ interface ChatState {
   dismissTower(sessionId: string, signature: string): void;
   /** 手动关闭输入框上方的后台任务行条（记录任务结构签名；任务集合/状态真变化后自动恢复显示）。 */
   dismissBackgroundRail(sessionId: string, signature: string): void;
+  /** 手动关闭输入框上方的 Workflow 行条（记录工作流态势签名；任一工作流有真进展后
+   *  自动恢复显示）。`signature` 传空串 = 撤销隐藏（删键，不记空串）。 */
+  dismissWorkflowRail(sessionId: string, signature: string): void;
   /** 请求展开该会话的模型选择器（超窗行条「换大模型」快捷入口）。 */
   requestModelPicker(sessionId: string): void;
   /** 触发该会话变更清单重取（接受/回退后调用；所有 useChangedFiles 实例同步刷新）。 */
@@ -930,6 +937,8 @@ const SHADOW_DISMISS_KEY = 'cs.shadowRefusalDismissed';
 const CTX_OVERFLOW_DISMISS_KEY = 'cs.contextOverflowDismissed';
 /** 塔（Tower）行条的关闭记忆键（同构；签名含 mission 状态，塔推进即复活）。 */
 const TOWER_DISMISS_KEY = 'cs.towerDismissed';
+/** Workflow 行条的关闭记忆键（同构；签名含工作流态势，任一工作流有进展即复活）。 */
+const WORKFLOW_DISMISS_KEY = 'cs.workflowDismissed';
 
 /** 「已关闭行条签名」读取：解析/校验口径在 @shared/dismissedRails（双端唯一真源），
  *  这里只做 localStorage 读写（shared 不碰 DOM 全局，见 check-reuse 的 R2）。 */
@@ -1630,6 +1639,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   dismissedShadowRefusal: readDismissMap(SHADOW_DISMISS_KEY),
   dismissedContextOverflow: readDismissMap(CTX_OVERFLOW_DISMISS_KEY),
   dismissedTower: readDismissMap(TOWER_DISMISS_KEY),
+  workflowDismissed: readDismissMap(WORKFLOW_DISMISS_KEY),
   modelPickerRequests: {},
   changesRefreshTick: {},
   diffComments: readDiffComments(),
@@ -3259,6 +3269,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ dismissedTower: next });
   },
 
+  dismissWorkflowRail(sessionId, signature) {
+    const next = { ...get().workflowDismissed };
+    // 空签名 = 撤销隐藏：删键而不是记空串（读取侧 `signature === dismissed`，
+    // 留空串虽不会误匹配，但会让签名表里多一条永不生效的脏记忆）。
+    if (signature) next[sessionId] = signature;
+    else delete next[sessionId];
+    persistDismissMap(WORKFLOW_DISMISS_KEY, next);
+    set({ workflowDismissed: next });
+  },
+
   dismissBackgroundRail(sessionId, signature) {
     // 会话级瞬态记忆（不落 localStorage）：任务结构签名变化即自动重现；
     // 跨重启保留没有意义（重启后引擎台账与消息流都会重新对账）。
@@ -4706,6 +4726,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       dismissedShadowRefusal: { ...s.dismissedShadowRefusal, [id]: undefined },
       dismissedContextOverflow: { ...s.dismissedContextOverflow, [id]: undefined },
       dismissedTower: { ...s.dismissedTower, [id]: undefined },
+      workflowDismissed: { ...s.workflowDismissed, [id]: undefined },
       modelPickerRequests: Object.fromEntries(Object.entries(s.modelPickerRequests).filter(([k]) => k !== id)),
       changesRefreshTick: Object.fromEntries(Object.entries(s.changesRefreshTick).filter(([k]) => k !== id)),
       diffComments: Object.fromEntries(Object.entries(s.diffComments).filter(([k]) => k !== id)),
@@ -4720,6 +4741,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     persistDismissMap(SHADOW_DISMISS_KEY, get().dismissedShadowRefusal);
     persistDismissMap(CTX_OVERFLOW_DISMISS_KEY, get().dismissedContextOverflow);
     persistDismissMap(TOWER_DISMISS_KEY, get().dismissedTower);
+    persistDismissMap(WORKFLOW_DISMISS_KEY, get().workflowDismissed);
     persistDiffComments(get().diffComments);
     scheduleOutboxPersist(get);
     // 其余按会话 id 键控的散表一并摘（会话已不存在，残留即泄漏）。

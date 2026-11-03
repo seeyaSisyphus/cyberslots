@@ -7,16 +7,24 @@
  *  - 方案 A 极简高信噪比排版：左侧名字 + 轻量角标，中间弹性留白，右侧核心完成度 + 状态微标 + 单一箭头
  *  - 交互心智：只看不跳、零视口破坏。点按整行直接呼起全景贴底抽屉（Sheet），抽屉内完整挂载
  *    WorkflowCard（全阶段折叠、子代理成员、用量、点击 ⤢ 过程下钻）。
+ *  - 左滑隐藏（SwipeRail）：记住当前态势签名，任一工作流有真进展即自动重现；带撤销 Toast。
+ *    **有 in_progress 工作流时禁用隐藏**（实时态势必须常驻，`canDismissWorkflowRail`）。
  *  - 抽屉顶栏支持「‹ 1/7 ▾ ›」：不仅能前后单步翻阅，点击中间即可一键展开全部工作流概览清单并快速直达！
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronLeft, ChevronRight, Infinity, X } from 'lucide-react';
 
 import { useT } from '../i18n';
-import { RailIconSlot, RailOrbitIcon, RailRowButton, RailShell } from './RailRow';
+import { RailIconSlot, RailOrbitIcon, RailRowButton } from './RailRow';
+import { SwipeRail } from './SwipeRail';
+import { useRemoteStore } from '../store/remoteStore';
 import type { WorkflowRailState } from '@shared/workflowRailState';
-import { computeWorkflowRailState } from '@shared/workflowRailState';
+import {
+  canDismissWorkflowRail,
+  computeWorkflowRailState,
+  resolveVisibleWorkflowRail,
+} from '@shared/workflowRailState';
 import { workflowStatusTone, type WorkflowStatusTone } from '@shared/workflowStatus';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { Sheet } from './Sheet';
@@ -58,9 +66,12 @@ export default function WorkflowRailPill({
   onLocate: _onLocate,
 }: WorkflowRailPillProps): JSX.Element | null {
   const t = useT();
+  const dismissed = useRemoteStore((s) => s.workflowDismissed[sessionId]);
+  const dismissWorkflowRail = useRemoteStore((s) => s.dismissWorkflowRail);
   const [showDetailSheet, setShowDetailSheet] = useState(false);
   const [showListOverview, setShowListOverview] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [dismissingSig, setDismissingSig] = useState<string | null>(null);
 
   // ── 系统返回键拦截：全量清单总览态先收起清单，抽屉详情态关闭整个抽屉（契约 59）──
   useBackIntercept(showDetailSheet, () => {
@@ -71,10 +82,30 @@ export default function WorkflowRailPill({
     setShowListOverview(false);
   }, { modal: 'workflow-rail-list' });
 
-  // 从传入的消息数组计算 workflow 状态（与桌面 computeWorkflowRailState 同构）
-  const state: WorkflowRailState | null = useMemo(() => {
-    return computeWorkflowRailState(messages ?? []);
-  }, [messages]);
+  // 从传入的消息数组计算 workflow 状态（与桌面 computeWorkflowRailState 同构）。
+  // 可见性也在这里收口：已隐藏且态势签名未变 → null（不占行条栈槽位）。
+  const state: WorkflowRailState | null = useMemo(
+    () => resolveVisibleWorkflowRail(computeWorkflowRailState(messages ?? []), dismissed),
+    [messages, dismissed],
+  );
+  // 关闭键在动画末尾（210ms 后）才落库，届时需用最新态势签名复核 —— 闭包里的
+  // state 是滑动瞬间的快照，这里持 ref 每渲染刷新锚点。
+  const latestRef = useRef<WorkflowRailState | null>(state);
+  latestRef.current = state;
+  // 离场落库定时器：卸载 / 撤销时必须撤销，避免迟到的 dismiss 把已撤销的隐藏写回
+  // （与 TowerPill 的 210ms 落账定时器同一生命周期纪律）。
+  const dismissTimerRef = useRef<number | null>(null);
+  // 落库结果结算器：SwipeRail 只在 resolve(true) 后弹「已隐藏」Toast，避免
+  // 「动画窗口内签名已变、实际没落库」时谎报（review finding）。
+  const dismissResolveRef = useRef<((committed: boolean) => void) | null>(null);
+  useEffect(() => () => {
+    if (dismissTimerRef.current !== null) {
+      window.clearTimeout(dismissTimerRef.current);
+      dismissTimerRef.current = null;
+    }
+    dismissResolveRef.current?.(false);
+    dismissResolveRef.current = null;
+  }, []);
 
   if (!state || state.allWorkflows.length === 0) {
     return null;
@@ -95,6 +126,55 @@ export default function WorkflowRailPill({
   // 桶，抽屉里显示成绿色「已完成」（与桌面 Rail 的 failed→转圈是同一类分叉）。
   const tone = workflowStatusTone(current.status);
   const running = tone === 'running';
+  // 进行中的工作流必须常驻（唯一实时态势信号）；终态/排队中才允许左滑隐藏。
+  const dismissible = canDismissWorkflowRail(state);
+  const signature = state.signature;
+  // 离场态派生自「正在关闭的签名」：210ms 窗口内工作流有真进展（签名变化）→
+  // 离场态自动失效，行条带新内容原地弹回。
+  const dismissing = dismissingSig !== null && dismissingSig === signature;
+
+  const handleDismiss = (): Promise<boolean> => {
+    if (!dismissible || dismissing) return Promise.resolve(false);
+    const clickedSig = signature;
+    setDismissingSig(clickedSig);
+    // 同一实例若还有上一笔未结算的离场（签名刚变、旧定时器尚未触发），先撤销并
+    // 结算 false，再开新一笔 —— 否则旧 Promise 永远悬着，SwipeRail 也拿不到结果。
+    if (dismissTimerRef.current !== null) {
+      window.clearTimeout(dismissTimerRef.current);
+      dismissTimerRef.current = null;
+    }
+    dismissResolveRef.current?.(false);
+    dismissResolveRef.current = null;
+    return new Promise<boolean>((resolve) => {
+      dismissResolveRef.current = resolve;
+      dismissTimerRef.current = window.setTimeout(() => {
+        dismissTimerRef.current = null;
+        setDismissingSig(null);
+        const latest = latestRef.current;
+        // 动画窗口内态势已推进 → 不落隐藏键（新内容必须可见），也不弹「已隐藏」。
+        if (!latest || latest.signature !== clickedSig) {
+          dismissResolveRef.current?.(false);
+          dismissResolveRef.current = null;
+          return;
+        }
+        dismissWorkflowRail(sessionId, clickedSig);
+        dismissResolveRef.current?.(true);
+        dismissResolveRef.current = null;
+      }, 210);
+    });
+  };
+
+  const handleUndoDismiss = (): void => {
+    // 撤销必须同时取消挂起的落库定时器，否则 210ms 后会把已撤销的隐藏写回。
+    if (dismissTimerRef.current !== null) {
+      window.clearTimeout(dismissTimerRef.current);
+      dismissTimerRef.current = null;
+    }
+    dismissResolveRef.current?.(false);
+    dismissResolveRef.current = null;
+    dismissWorkflowRail(sessionId, '');
+    setDismissingSig(null);
+  };
 
   // 从 messages 查找对应的完整消息对象（供 WorkflowCard 渲染）
   const currentMsg = (messages ?? []).find(
@@ -125,7 +205,15 @@ export default function WorkflowRailPill({
 
   return (
     <>
-      <RailShell separator={separator}>
+      <SwipeRail
+        onDismiss={handleDismiss}
+        onUndoDismiss={handleUndoDismiss}
+        dismissToastText={t('workflowDismissToast')}
+        dismissing={dismissing}
+        disabled={!dismissible}
+        separator={separator}
+        style={{ background: 'transparent' }}
+      >
         <RailRowButton
           onClick={() => {
             haptics.impact('light');
@@ -168,7 +256,7 @@ export default function WorkflowRailPill({
             <ChevronRight size={12} className="shrink-0" />
           </RailIconSlot>
         </RailRowButton>
-      </RailShell>
+      </SwipeRail>
 
       {/* 工作流全景抽屉（Sheet）：完整承载 WorkflowCard 与子代理下钻 */}
       <Sheet

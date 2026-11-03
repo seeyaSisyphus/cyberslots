@@ -94,6 +94,7 @@ import { ShadowGitPill } from '../components/ShadowGitPill';
 import PlanWidget from '../components/PlanWidget';
 import CronRail, { useCronRailView } from '../components/CronRail';
 import { resolveVisiblePlan } from '@shared/planVisibility';
+import { computeWorkflowRailState, resolveVisibleWorkflowRail } from '@shared/workflowRailState';
 import { resolveVisibleChanges } from '@shared/changesVisibility';
 import { shadowRefusalSignature } from '@shared/shadowGitNotice';
 import { useContextOverflowView, ContextOverflowPill } from '../components/ContextOverflowPill';
@@ -3843,12 +3844,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // ── 输入框上方 Rails 卡片整体进离场状态机（桌面 TopRails 同款）──
   // worktree 的 rail 永远在最顶上，其次定时任务去向等等。
   const cronRail = useCronRailView(sessionId);
-  // Workflow rail - 直接从消息窗口读取（通过 msgWindow.items）
-  const workflowHasWorkflow = useMemo(() => {
-    return msgWindow.items.some(
-      (m: any) => m.kind === 'tool_call' && (m.toolKind === 'workflow' || m.toolName?.toLowerCase() === 'workflow')
-    );
-  }, [msgWindow.items]);
+  // Workflow rail - 直接从消息窗口读取（通过 msgWindow.items）。
+  // 可见性判据与 pill 同源：已隐藏签名 === 当前态势签名 → 不占位（含 rails 容器，
+  // 防「组件 return null、槽位仍 active」留下空壳/幽灵顶线）。
+  const workflowDismissed = useRemoteStore((s) => s.workflowDismissed[sessionId]);
+  const workflowHasWorkflow = useMemo(
+    () => resolveVisibleWorkflowRail(computeWorkflowRailState(msgWindow.items), workflowDismissed) !== null,
+    [msgWindow.items, workflowDismissed],
+  );
   // 后台任务 rail（原生台账优先，无台账时回落 Monitor / 后台 Bash / 异步子代理
   // 消息派生；Workflow 仍由上面专属 rail 承载）。可见性判据与 pill 同源：
   // 任务签名 === 已隐藏签名 → 不占位（含 rails 容器，防留下空壳边框）。

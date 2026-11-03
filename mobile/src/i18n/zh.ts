@@ -343,6 +343,7 @@ export const zh: MobileTranslations = {
   subagentLongBodyCollapse: '折叠长正文',
   subagentAutoApproved: '已自动审批',
   workflowTask: '动态工作流',
+  workflowDismissToast: '工作流已隐藏，有新进展时会自动出现',
   workflowDone: '已完成',
   workflowFailed: '失败',
   workflowCanceled: '已取消',

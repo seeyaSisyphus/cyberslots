@@ -163,4 +163,46 @@ describe('SwipeRail 移动端行条横滑隐藏手势容器', () => {
 
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
+
+  it('disabled：手势不吸附、不触发隐藏，隐藏胶囊也不可点（实时态势不可关）', async () => {
+    // 「能红」点：把 disabled 只用于样式而漏在 onTouchStart/onTouchMove 的守卫里 →
+    // 长滑仍会触发 onDismiss，第一条断言红。
+    const onDismiss = vi.fn();
+    renderSwipeRail({ onDismiss, disabled: true });
+    const rail = host.querySelector('.rail-row-in') as HTMLElement;
+    expect(rail.getAttribute('data-swipe-disabled')).toBe('');
+    const hideBtn = host.querySelector('button[aria-label="隐藏"]') as HTMLButtonElement;
+    expect(hideBtn.disabled).toBe(true);
+
+    const track = host.querySelector('.swipe-track') as HTMLDivElement;
+    await act(async () => {
+      track.dispatchEvent(
+        new TouchEvent('touchstart', {
+          bubbles: true,
+          touches: [{ clientX: 200, clientY: 100 } as unknown as Touch],
+        }),
+      );
+      track.dispatchEvent(
+        new TouchEvent('touchmove', {
+          bubbles: true,
+          cancelable: true,
+          touches: [{ clientX: 60, clientY: 100 } as unknown as Touch], // dx = -140px
+        }),
+      );
+      track.dispatchEvent(new TouchEvent('touchend', { bubbles: true }));
+    });
+
+    expect(track.style.transform, '禁用时不得产生位移').toBe('translateX(0px)');
+    expect(onDismiss).not.toHaveBeenCalled();
+  });
+
+  it('onDismiss 返回 false（未真正落库）时不弹「已隐藏」Toast', async () => {
+    // 「能红」点：executeDismiss 若无视 onDismiss 返回值 → 本条 toast 断言红。
+    renderSwipeRail({ onDismiss: () => false });
+    const hideBtn = host.querySelector('button[aria-label="隐藏"]') as HTMLButtonElement;
+    await act(async () => {
+      hideBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(useRemoteStore.getState().toast).toBeNull();
+  });
 });
