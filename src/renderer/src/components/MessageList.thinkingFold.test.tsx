@@ -185,7 +185,7 @@ describe('thinking expand survives activity collapse', () => {
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[user('u1', 1), doneTool, oldThought, finishedTool, finishedThought]} />);
     });
-    expect(container.textContent).toContain('Explored 2 files');
+    expect(container.textContent).toContain('Read 2 files');
     expect(container.textContent).toContain('OLD REASONING BODY');
   });
 
@@ -197,7 +197,7 @@ describe('thinking expand survives activity collapse', () => {
     const { container, root } = await mount(<MessageList sessionId="s1" messages={initial} />);
 
     // 完成态摘要：先展开摘要，再展开其中已结束的思考。
-    clickButtonWithText(container, 'Explored 1 file');
+    clickButtonWithText(container, 'Read 1 file');
     clickButtonWithText(container, 'Thought for 1s');
     expect(container.textContent).toContain('OLD REASONING BODY');
 
@@ -213,7 +213,7 @@ describe('thinking expand survives activity collapse', () => {
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[...initial, finishedThought]} />);
     });
-    expect(container.textContent).toContain('Explored 1 file');
+    expect(container.textContent).toContain('Read 1 file');
     expect(container.textContent).toContain('OLD REASONING BODY');
   });
 
@@ -315,7 +315,7 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
     expect(text).not.toContain('2 agent queries');
   });
 
-  it('与 read / execute 混组：摘要按类别计数，展开组见 ListAgents 行', async () => {
+  it('与 read / execute 混组：折叠只报 3 tool calls，展开出分类明细并见 ListAgents 行', async () => {
     const { container } = await mount(
       <MessageList
         sessionId="s1"
@@ -323,9 +323,12 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
       />,
     );
     const text = container.textContent ?? '';
-    // 共享真源：commands 有值时首段 Ran，其后裸词（含 agent query 计数）。
-    expect(text).toContain('Ran 1 command · 1 file · 1 agent query');
-    clickButtonWithText(container, 'Ran 1 command');
+    // 共享真源：多类别折叠只报真实调用数，分类留给展开态（端内不拼接）。
+    expect(text).toContain('3 tool calls');
+    expect(text).not.toContain('Ran 1 command');
+    clickButtonWithText(container, '3 tool calls');
+    expect(container.textContent).toContain('1 command · 1 file read · 1 agent query');
+    expect(container.querySelector('[data-activity-breakdown]')).toBeTruthy();
     expect(container.textContent).toContain('Listed');
     expect(container.textContent).toContain('1 agent · 3 peers');
   });
@@ -342,9 +345,11 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
         ]}
       />,
     );
-    // 摘要按工具调用条数计（summarizeActivity）：两个 ListAgents = 2 agent queries。
-    expect(container.textContent).toContain('Explored 1 file · 2 agent queries');
-    clickButtonWithText(container, 'Explored 1 file');
+    // 摘要按工具调用条数计（summarizeActivity）：read + 两个 ListAgents = 3 次调用；
+    // 展开态按唯一文件 + agent 调用数出分类。
+    expect(container.textContent).toContain('3 tool calls');
+    clickButtonWithText(container, '3 tool calls');
+    expect(container.textContent).toContain('1 file read · 2 agent queries');
     expect(container.querySelectorAll('[data-snapshot-run]').length).toBe(1);
     expect(container.textContent).toContain('×2');
   });

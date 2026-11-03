@@ -225,7 +225,8 @@ describe('子代理转录懒渲染窗口', () => {
     // 统一入组后，2000 条 line 工具先并成**一个** tools 组：Worked for 内层先出组摘要，
     // 组摘要展开才是被窗口化的 120 条过程行（旧断言直接数 120 会红，正是分组语义变更）。
     expect(renderedProcessRows(host)).toBe(0);
-    await clickEl(groupSummaryButton(host, '2000 tools')!);
+    expect(host.textContent).toContain('2000 other tools'); // other 单类别：N other tools
+    await clickEl(groupSummaryButton(host, '2000 other tools')!);
     expect(renderedProcessRows(host)).toBe(120);
 
     await clickEl(innerShowEarlier(host, 'subagent-show-earlier-tools')!);
@@ -238,7 +239,7 @@ describe('子代理转录懒渲染窗口', () => {
       root.render(<SubagentTranscript entries={manyToolEntries(300)} closed={true} taskId="win-closed-all" />);
     });
     await clickEl(workedRowButton(host));
-    await clickEl(groupSummaryButton(host, '300 tools')!);
+    await clickEl(groupSummaryButton(host, '300 other tools')!);
     expect(renderedProcessRows(host)).toBe(120);
     for (let i = 0; i < 5 && innerShowEarlier(host, 'subagent-show-earlier-tools'); i++) {
       await clickEl(innerShowEarlier(host, 'subagent-show-earlier-tools')!);
@@ -255,7 +256,7 @@ describe('子代理转录懒渲染窗口', () => {
     expect(renderedItems(host)).toBe(1); // 300 条 read 并成一个 explore 组，整体折进 Worked for
     await clickEl(workedRowButton(host));
     expect(renderedProcessRows(host)).toBe(0); // 组摘要是折叠态
-    const summary = Array.from(host.querySelectorAll('button')).find((b) => /Explored/.test(b.textContent ?? ''));
+    const summary = Array.from(host.querySelectorAll('button')).find((b) => /Read 300 files/.test(b.textContent ?? ''));
     expect(summary).toBeTruthy();
 
     await clickEl(summary!);
@@ -278,7 +279,7 @@ describe('子代理转录懒渲染窗口', () => {
     expect(renderedProcessRows(host)).toBe(0);
 
     await clickEl(workedRowButton(host));
-    await clickEl(groupSummaryButton(host, '400 tools')!);
+    await clickEl(groupSummaryButton(host, '400 other tools')!);
     expect(renderedProcessRows(host)).toBe(120);
     expect(host.textContent).toContain('PROMPT_MARKER'); // 展开过程流也不把任务书挤走
   });
@@ -451,14 +452,22 @@ describe('子代理转录 · 旧 omp 污染自愈', () => {
     await act(async () => {
       root.render(<SubagentTranscript entries={entries} closed={false} taskId="legacy-tools" />);
     });
-    // 与主对话同一条管线：连续 execute + read 归入**同一个**活动组，摘要走共享
-    // formatActivitySummary（`Ran 1 command · 1 file`）；还原端内旧「execute/read 各成一组」
-    // 的本地摘要 → 这里会红。
-    expect(host.textContent).toContain('Ran 1 command · 1 file');
+    // 与主对话同一条管线：连续 execute + read 归入**同一个**活动组，折叠态只报
+    // 真实调用数，展开态由共享 formatActivitySummary 给出完整分类；还原端内旧
+    // 「execute/read 各成一组」的本地摘要 → 这里会红。
+    expect(host.textContent).toContain('2 tool calls');
+    expect(host.querySelector('[data-activity-breakdown]')).toBeNull(); // 折叠态不提前泄露分类
     expect(host.textContent).not.toContain('"cwd"'); // 原始入参绝不上卡面
-    const groupBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Ran 1 command'));
+    const groupBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('2 tool calls'));
     expect(groupBtn).toBeTruthy();
     await clickEl(groupBtn!);
+    const breakdown = host.querySelector<HTMLElement>('[data-activity-breakdown]');
+    expect(breakdown, '展开后缺少分类明细行').toBeTruthy();
+    expect(breakdown!.textContent).toBe('1 command · 1 file read');
+    // 窄容器自然换行、不截断（旧实现单行 truncate → 断言红）。
+    expect(breakdown!.className).toContain('pl-[22px]');
+    expect(breakdown!.className).toContain('whitespace-normal');
+    expect(breakdown!.className).not.toContain('truncate');
     expect(host.textContent).toContain('ls -la');
     expect(host.textContent).toContain('historySeed.ts');
     expect(host.textContent).toContain('Read');

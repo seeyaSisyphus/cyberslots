@@ -313,28 +313,61 @@ export function summarizeActivity(entries: readonly ActivityEntryView[]): Activi
 /** 英文单位词（双端共用的活动组摘要；不新增 i18n 键）。 */
 const n = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`;
 
+/** 活动组摘要的展示面：折叠头（默认）与展开后的完整分类。 */
+export type ActivitySummaryMode = 'collapsed' | 'expanded';
+
+/** 非零类别数：折叠头的「具体短语 vs N tool calls」与展开态是否出明细都看它。 */
+function activeCategoryCount(counts: ActivityCounts): number {
+  return [counts.commands, counts.reads, counts.searches, counts.fetches, counts.agents, counts.others].filter(
+    (c) => c > 0,
+  ).length;
+}
+
 /**
- * 活动组摘要（英文短词，与既有 `Ran` / `Explored` 口径一致）。
- *
- * 段序固定：commands → reads → searches → fetches → agents → others。
- * 首段动词只有一条二分规则：
- *  · commands > 0 → `Ran N commands`，其后各段裸词；
- *  · commands === 0 且 read/search/fetch > 0 → 整段以 `Explored ` 开头；
- *  · 否则无动词（agent-only / others-only / 混合）。
- * `total === 0` 返回空串（渲染端不得因此渲染空行）。
+ * 展开态分类段（顺序即展示顺序）：
+ * commands → files read → searches → fetches → agent queries → other tools。
  */
-export function formatActivitySummary(counts: ActivityCounts): string {
-  if (counts.total === 0) return '';
+function categorySegments(counts: ActivityCounts): string[] {
   const segments: string[] = [];
   if (counts.commands > 0) segments.push(n(counts.commands, 'command', 'commands'));
-  if (counts.reads > 0) segments.push(n(counts.reads, 'file', 'files'));
+  if (counts.reads > 0) segments.push(`${n(counts.reads, 'file', 'files')} read`);
   if (counts.searches > 0) segments.push(n(counts.searches, 'search', 'searches'));
   if (counts.fetches > 0) segments.push(n(counts.fetches, 'fetch', 'fetches'));
   if (counts.agents > 0) segments.push(n(counts.agents, 'agent query', 'agent queries'));
-  if (counts.others > 0) segments.push(n(counts.others, 'tool', 'tools'));
-  const explored = counts.commands === 0 && counts.reads + counts.searches + counts.fetches > 0;
-  const prefix = counts.commands > 0 ? 'Ran ' : explored ? 'Explored ' : '';
-  return `${prefix}${segments.join(' · ')}`;
+  if (counts.others > 0) segments.push(n(counts.others, 'other tool', 'other tools'));
+  return segments;
+}
+
+/**
+ * 单类别折叠短语：commands / reads 用专属动词，search / fetch 沿用既有 `Explored`，
+ * agents / others 无动词。调用方保证恰好一个类别非零。
+ */
+function singleCategorySummary(counts: ActivityCounts): string {
+  if (counts.commands > 0) return `Ran ${n(counts.commands, 'command', 'commands')}`;
+  if (counts.reads > 0) return `Read ${n(counts.reads, 'file', 'files')}`;
+  if (counts.searches > 0) return `Explored ${n(counts.searches, 'search', 'searches')}`;
+  if (counts.fetches > 0) return `Explored ${n(counts.fetches, 'fetch', 'fetches')}`;
+  if (counts.agents > 0) return n(counts.agents, 'agent query', 'agent queries');
+  return n(counts.others, 'other tool', 'other tools');
+}
+
+/**
+ * 活动组摘要（英文短词，与既有 `Ran` / `Explored` 口径一致）。
+ *
+ * `collapsed`（折叠头）：单类别保留具体短语（`Ran 1 command` / `Read 1 file` / …）；
+ * 多类别只报**真实调用数** `N tool calls` —— 分类数字之和因 read 按唯一文件去重
+ * 会小于 `counts.total`，不得求和（契约 453）。
+ * `expanded`（展开态）：仅多类别输出完整非零分类，段序见 `categorySegments`；
+ * 单类别展开为空串（头部已给同义短语，不再重复一行），零类别同样为空。
+ * `total === 0` 两种模式都返回空串（渲染端不得因此渲染空行）。
+ */
+export function formatActivitySummary(counts: ActivityCounts, mode: ActivitySummaryMode = 'collapsed'): string {
+  if (counts.total === 0) return '';
+  const categories = activeCategoryCount(counts);
+  if (mode === 'expanded') return categories > 1 ? categorySegments(counts).join(' · ') : '';
+  if (categories === 1) return singleCategorySummary(counts);
+  // 零类别但 total > 0 是手工构造的病态计数：仍报真实调用数，不产空头部。
+  return n(counts.total, 'tool call', 'tool calls');
 }
 
 /** 组图标与进行态动词：有命令走 shell（Running），否则 explore（Exploring）。 */

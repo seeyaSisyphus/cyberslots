@@ -217,8 +217,8 @@ describe('桌面端子代理过程流条目层懒渲染（尾部窗口）', () =
   it('单个工具组内 2000 条同样窗口化（一组连续 read 会全并进一组）', async () => {
     const host = await renderBody(readEntries(2000));
     expect(domItems(host).length).toBe(1); // 顶层只有组摘要行
-    expect(host.textContent).toContain('Explored 2000 files');
-    await clickText(host, 'Explored');
+    expect(host.textContent).toContain('Read 2000 files');
+    await clickText(host, 'Read 2000 files');
     const rendered = domItems(host);
     expect(rendered.length).toBe(1 + W);
     expect(rendered[1]!.textContent).toContain('f1880.ts');
@@ -478,7 +478,7 @@ describe('桌面端子代理卡：分隔线与左缘对齐（2026-09-26 裁决�
 
   it('展开工具组的手风琴左缘同轴（旧实现漏 `ml-[6px]` → 红）', async () => {
     const host = await renderBody(readEntries(3));
-    await clickText(host, 'Explored');
+    await clickText(host, 'Read 3 files');
     const rail = host.querySelector<HTMLElement>('div.border-l-2.border-line');
     expect(rail).toBeTruthy();
     expect(rail!.className).toContain('ml-[6px]');
