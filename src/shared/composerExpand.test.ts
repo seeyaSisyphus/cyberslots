@@ -66,12 +66,12 @@ describe('composerExpand 纯规则', () => {
     expect(computeComposerExpandDurationMs(Number.NaN, true)).toBe(0);
     expect(computeComposerExpandDurationMs(400, true, 1, 1)).toBe(0);
 
-    const expMid = computeComposerExpandDurationMs(360, true);
-    expect(expMid).toBe(COMPOSER_EXPAND_BASE_MS + 30);
+    const expMid = computeComposerExpandDurationMs(320, true);
+    expect(expMid).toBe(COMPOSER_EXPAND_BASE_MS + 40);
     expect(computeComposerExpandDurationMs(2000, true)).toBe(COMPOSER_EXPAND_MAX_MS);
 
     const colMid = computeComposerExpandDurationMs(-240, false);
-    expect(colMid).toBe(COMPOSER_COLLAPSE_BASE_MS + 20);
+    expect(colMid).toBe(COMPOSER_COLLAPSE_BASE_MS + 30);
     expect(computeComposerExpandDurationMs(2000, false)).toBe(COMPOSER_COLLAPSE_MAX_MS);
   });
 });

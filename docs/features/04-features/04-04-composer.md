@@ -212,27 +212,28 @@
 - **移动端（`mobile/src/hooks/useComposerExpand.ts` / `ComposerExpandShell.tsx`）**：单实例 `<textarea>` 原位上浮，底栏操作区与语音输入 100% 复用；`pointerdown` 防失焦确保软键盘全程常驻；系统返回手势（`useBackIntercept`，契约 59）优雅收起。
 
 ### 2. 平滑阻尼高度过渡与软键盘瞬移同频（契约 507）
-用户反馈原地上浮重构后展开与收起为布尔值瞬切，缺乏平滑过渡；同时明确要求「软键盘弹出收起必须保持瞬移零迟滞」。
+用户反馈原地上浮重构后展开与收起为布尔值瞬切，缺乏平滑过渡；同时明确要求「软键盘弹出收起必须保持瞬移零迟滞」，以及「输入框上浮不应该改变其他内容的状态，只是把其他内容盖住；收起后文件改动等 rail 不应重新出现并闪烁」。
 
-- **四态状态机（`deriveComposerExpandPhase`）**：
-  覆盖 `collapsed ↔ expanding ↔ expanded ↔ collapsing`，严格支持动画途中随时反向打断（如展开中途点收起，立即从当前半空像素高度与透明度反向平滑回落，零闪断、零位置跳跃）。
-- **底栏锚定 + 像素高度精确插值**：
-  - 展开与收起动画期间，外层 slot 保持 `bottom: 0; max-height: 100%` 锁定底边（契约 139 平滑阻尼减速曲线 `cubic-bezier(0.32, 0.72, 0, 1)`，时长按行程高度差在 210ms ~ 300ms 自适应）；
-  - 同步挂载 `data-composer-measure="1"` 瞬时无约束测得自然收缩高度（含正文多行内容与图片附件草稿），作为精确的插值起点或终点；收起期间编辑框保持 `flex: 1 1 0%` 随外框等比平滑收缩，落定瞬间与静态文档流实现 0px 无缝契合。
+- **周边内容（TopRails 等）原位零卸载与纯样式层叠覆盖**：
+  输入框原地上浮本质是卡片自身与半透明遮罩在纵向上覆盖住底层内容。移除原先 `{!floating && topRails}` 条件卸载逻辑，`topRails` 全程作为底层静态流保持在 DOM 中不动；等高占位盒（`placeholderRef`）仅承接输入卡片自身收缩高度，上浮时仅由半透明背景遮罩与输入卡片（桌面 `z-30` / 移动 `z-20`）向上滑升自然盖住底下的 `topRails` 与历史消息流，收起回落自然显露，彻底根除移动端行条 `.rail-in` 入场动画重播闪烁与桌面端已展开列表的折叠态丢失。
+- **双 `requestAnimationFrame` 首帧提交机制**：
+  对齐仓库 `HeightMorph` 范式：`useLayoutEffect` 首帧只锁定起始像素高度与遮罩透明度（`transition: none`），经双 `requestAnimationFrame` 确保起始帧真实提交给 GPU 合成层后，再挂上阻尼减速曲线 `cubic-bezier(0.32, 0.72, 0, 1)` 推向目标高度（大跨度行程时长按高度差在 240ms ~ 360ms 自适应，`deltaPx / 8`）；动画期间冻结父级软折行测量，杜绝同帧切换 `position: static ↔ absolute` 吃掉过渡或重排打断。
+- **移动端失焦展开软键盘唤醒平滑衔接**：
+  从失焦态（如 `＋ -> 放大输入框`）点击展开唤醒软键盘时，首段目标先按键盘弹起后的预估高度（`liveHostH * 0.56`）推进，待软键盘瞬移到位后由 `ResizeObserver` 无缝衔接精确高度（外接键盘未弹软键盘则 130ms 后平滑升满全屏）；既杜绝被晚到的软键盘顶边截断吃掉动画，又消除先冲高再回弹的二次抖动。静止 `expanded` 与 `collapsed` 态清空内联 `height` / `transition`，软键盘后续开合保持 0ms 瞬移不变。
+- **桌面端精准绝对定位内缩**：
+  floating 状态下采用 `left: 24, right: 24, bottom: 20`（落定 expanded 态 `top: 8`，最大高 `calc(100% - 28px)`），完美贴合列几何与切点；落定态与收缩态清空内联尺寸，窗口与右侧面板缩放保持 0ms 瞬时跟随。
 - **独立毛玻璃遮罩层**：
   将 `backdrop-blur` 从 slot 容器剥离至同级独立的 `[data-composer-backdrop]` 节点，动画期仅对合成透明度 `opacity` 做淡入淡出（0 ↔ 1），避免逐帧缩放引发模糊纹理高频重光栅（契约 462），并根除祖先 `backdrop-filter` 对内部 `fixed` 弹层包含块的劫持。
-- **软键盘瞬移零延迟保持**：
-  - 静止收缩态（回车撑高）与落定后的 `expanded` 态（纯 `absolute inset-0`，清空内联 `height` 与 `transition`）均**零过渡属性**；
-  - 软键盘弹出/收起、窗口拖拽及右侧面板开合触发的视口高度变化全程 0ms 原生瞬时跟随；
-  - 展开动画过程中若软键盘突然弹出收缩宿主高度，`ResizeObserver` 同帧动态重定向目标高度，底边始终紧贴键盘顶边平滑入位。
 
 ### 3. 验证与回归锚点
 - 定向测试覆盖：
-  - 桌面端 `src/renderer/src/components/Composer.expandCaret.test.tsx`（光标落点保真、文件胶囊拓扑保真、4 行浮现展开按钮、双向阻尼过渡动画与半途反向打断）；
+  - 桌面端 `src/renderer/src/components/Composer.expandCaret.test.tsx`（光标落点保真、文件胶囊拓扑保真、4 行浮现展开按钮、双 rAF 双向阻尼过渡动画、半途反向打断与 TopRails 全程原位零卸载零闪烁）；
   - 桌面端 `src/renderer/src/components/Composer.expandAttachments.test.tsx`（图片附件、灯箱分级 Esc 拦截、粘贴图片）；
-  - 移动端 `mobile/src/pages/SessionPage.expand.test.tsx`（单实例复用、底栏发送自收起、双收起按钮、自适应高度、落点继承、图片缩略图、双向阻尼过渡与软键盘瞬移不变）；
+  - 移动端 `mobile/src/pages/SessionPage.expand.test.tsx`（单实例复用、底栏发送自收起、双收起按钮、自适应高度、落点继承、图片缩略图、双 rAF 阻尼过渡、TopRails 原位零卸载与软键盘瞬移不变）；
   - 移动端 `mobile/src/pages/SessionPage.photo.test.tsx`、`SessionPage.voice.test.tsx`（相册唤起与语音输入闭环）；
   - 共享层 `src/shared/composerExpand.test.ts`（四态状态机流转、行数阈值扫描、落点夹紧、时长计算）；
-- 契约 203 能红自检：故意破坏状态推导与过渡清理，测试精确转红，还原后全绿。
-
+- 真实 Chromium 逐帧采样实证：
+  - 桌面端（宽窗口 `1000×640`）：`left=116, right=884, bottom=620` 全程 0px 偏移；展开 `top` 逐帧单调上滑 `464 → 401 → 322 → 221 → 133 → 88 → … → 8`，收起逐帧单调回落 `8 → 71 → 150 → 251 → 339 → … → 464`；`#d-rail` 全程同一 DOM 节点且 0px 位移；
+  - 移动端（粗指针触屏模拟 + 80ms 延迟唤醒 300px 软键盘）：卡片高度跨越软键盘弹出时刻全程严格单调递增 `94 → 131 → 178 → 239 → 289 → 313 → 331 → 353 → 366`（无截断、无回弹），收起 `366 → 325 → 272 → 205 → 157 → … → 94`；`#m-rail` 全程同一 DOM 节点零卸载。
+- 契约 203 能红自检：故意破坏状态推导、过渡清理或改回 `{!floating && topRails}`，测试精确转红，还原后全绿。
 > [← 返回总览](../index.md)

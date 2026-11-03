@@ -479,8 +479,13 @@ describe('SessionPage 输入框原地上浮放大', () => {
     }
   });
 
-  it('上浮与收起平滑阻尼过渡，且软键盘弹出/收起保持瞬时跟随零过渡迟滞', async () => {
+  it('上浮与收起双 rAF 阻尼过渡：行条全程原位零卸载不重播闪烁，且软键盘开合保持瞬移', async () => {
     seedSession('s-expand-anim');
+    useRemoteStore.setState({
+      queues: {
+        's-expand-anim': [{ id: 'q-m1', text: '排队项', createdAt: 1 }],
+      },
+    });
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -501,19 +506,53 @@ describe('SessionPage 输入框原地上浮放大', () => {
     }
     globalThis.ResizeObserver = MockRO as unknown as typeof ResizeObserver;
 
+    const origRaf = window.requestAnimationFrame;
+    const origCaf = window.cancelAnimationFrame;
+    let nextRafId = 1;
+    const activeRafs = new Map<number, FrameRequestCallback>();
+    const rafQueue: FrameRequestCallback[] = [];
+    window.requestAnimationFrame = ((cb: FrameRequestCallback): number => {
+      const id = nextRafId++;
+      activeRafs.set(id, cb);
+      rafQueue.push(cb);
+      return id;
+    }) as typeof window.requestAnimationFrame;
+    window.cancelAnimationFrame = ((id: number): void => {
+      activeRafs.delete(id);
+    }) as typeof window.cancelAnimationFrame;
+
+    const flushDoubleRaf = async (): Promise<void> => {
+      for (let step = 0; step < 2; step++) {
+        const batch = rafQueue.splice(0, rafQueue.length);
+        await act(async () => {
+          for (const cb of batch) {
+            const entry = [...activeRafs.entries()].find(([, fn]) => fn === cb);
+            if (entry) {
+              activeRafs.delete(entry[0]);
+              cb(performance.now());
+            }
+          }
+        });
+      }
+    };
+
     try {
       await act(async () => {
         root.render(<SessionPage sessionId="s-expand-anim" />);
       });
       await act(async () => { await sleep(40); });
 
+      const railBefore = host.querySelector<HTMLElement>('.rail-in')!;
+      expect(railBefore, '顶部行条容器应已挂载').not.toBeNull();
+
       const textarea = host.querySelector('textarea')!;
       await act(async () => {
+        textarea.focus();
         typeIntoTextarea(textarea, '第一行\n第二行\n第三行\n第四行');
       });
 
       const slot = host.querySelector<HTMLElement>('[data-composer-phase]')!;
-      const bodyCol = slot.parentElement!;
+      const bodyCol = slot.parentElement!.parentElement!;
       let hostHeight = 560;
       Object.defineProperty(bodyCol, 'clientHeight', {
         get: () => hostHeight,
@@ -526,9 +565,9 @@ describe('SessionPage 输入框原地上浮放大', () => {
           top: 0,
           left: 0,
           right: 390,
-          bottom: slot.dataset.composerMeasure === '1' ? 118 : 260,
+          bottom: slot.dataset.composerMeasure === '1' ? 118 : 220,
           width: 390,
-          height: slot.dataset.composerMeasure === '1' ? 118 : 260,
+          height: slot.dataset.composerMeasure === '1' ? 118 : 220,
           toJSON: () => ({}),
         }) as DOMRect;
 
@@ -541,18 +580,23 @@ describe('SessionPage 输入框原地上浮放大', () => {
         });
       };
 
-      // 1. 点击放大 → 进入 expanding 动画态，高度平滑插值向 560px，底边锚定 bottom-0
+      // 1. 点击放大 → 首帧锁定 118px，双 rAF 后向 560px 插值；rail 全程原位不卸载
       const expandBtn = host.querySelector<HTMLButtonElement>('button[aria-label="放大输入框"]')!;
       await act(async () => { expandBtn.click(); });
       expect(slot.dataset.composerPhase).toBe('expanding');
       expect(slot.className).toContain('bottom-0');
       expect(slot.className).toContain('max-h-full');
+      expect(slot.style.transition).toBe('none');
+      expect(slot.style.height).toBe('118px');
+      expect(host.querySelector('.rail-in'), '展开期间行条严禁从 DOM 卸载').toBe(railBefore);
+
+      await flushDoubleRaf();
       expect(slot.style.height).toBe('560px');
       expect(slot.style.transition).toContain('cubic-bezier(0.32, 0.72, 0, 1)');
       const backdrop = host.querySelector<HTMLElement>('[data-composer-backdrop]')!;
       expect(backdrop.style.opacity).toBe('1');
 
-      // 2. 展开途中软键盘瞬时弹出（宿主高度 560 -> 340）：底边紧贴键盘，目标高度同帧重定向到 340px
+      // 2. 展开途中软键盘瞬时弹出（宿主高度 560 -> 340）：底边紧贴键盘，目标高度同帧收敛到 340px
       hostHeight = 340;
       await act(async () => {
         roCallback?.([], {} as ResizeObserver);
@@ -565,12 +609,17 @@ describe('SessionPage 输入框原地上浮放大', () => {
       expect(slot.className).toContain('inset-0');
       expect(slot.style.height).toBe('');
       expect(slot.style.transition).toBe('');
+      expect(host.querySelector('.rail-in'), '展开落定态行条仍是原 DOM 实例').toBe(railBefore);
 
-      // 4. 点击收起 → 进入 collapsing 动画态平滑回落至收缩高度 118px，播完后回归静态流
+      // 4. 点击收起 → 首帧锁定 340px，双 rAF 后平滑回落至 118px，播完回归静态流且行条零重播闪烁
       const collapseBtn = host.querySelector<HTMLButtonElement>('button[aria-label="收起"]')!;
       await act(async () => { collapseBtn.click(); });
       expect(slot.dataset.composerPhase).toBe('collapsing');
       expect(slot.dataset.composerFloating).toBe('1');
+      expect(slot.style.transition).toBe('none');
+      expect(slot.style.height).toBe('340px');
+
+      await flushDoubleRaf();
       expect(slot.style.height).toBe('118px');
       expect(slot.style.transition).toContain('cubic-bezier(0.32, 0.72, 0, 1)');
       expect(backdrop.style.opacity).toBe('0');
@@ -579,9 +628,13 @@ describe('SessionPage 输入框原地上浮放大', () => {
       expect(slot.dataset.composerPhase).toBe('collapsed');
       expect(slot.dataset.composerFloating).toBeUndefined();
       expect(host.querySelector('[data-composer-backdrop]')).toBeNull();
+      expect(host.querySelector('.rail-in'), '收起完成后行条仍是同一 DOM 实例（不重播 rail-in）').toBe(railBefore);
       expect(host.querySelector('textarea')).toBe(textarea);
     } finally {
+      window.requestAnimationFrame = origRaf;
+      window.cancelAnimationFrame = origCaf;
       globalThis.ResizeObserver = OrigRO;
+      useRemoteStore.setState({ queues: {} });
       await act(async () => root.unmount());
       host.remove();
     }
