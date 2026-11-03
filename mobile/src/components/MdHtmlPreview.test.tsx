@@ -220,7 +220,7 @@ describe('MdHtmlPreview 手机端 HTML 实时预览', () => {
     await m.unmount();
   });
 
-  it('离屏先占位不挂 iframe，入视口才挂载、离屏再卸载', async () => {
+  it('离屏先占位，首次入视口挂载后保持 iframe，滚动往返不重建', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -233,12 +233,18 @@ describe('MdHtmlPreview 手机端 HTML 实时预览', () => {
     await act(async () => {
       MockIntersectionObserver.instances.at(-1)?.fire(true);
     });
-    expect(host.querySelector('iframe')).toBeTruthy();
+    const frame = host.querySelector('iframe');
+    expect(frame).toBeTruthy();
 
     await act(async () => {
       MockIntersectionObserver.instances.at(-1)?.fire(false);
     });
-    expect(host.querySelector('iframe')).toBeNull();
+    expect(host.querySelector('iframe')).toBe(frame);
+
+    await act(async () => {
+      MockIntersectionObserver.instances.at(-1)?.fire(true);
+    });
+    expect(host.querySelector('iframe')).toBe(frame);
 
     await act(async () => root.unmount());
     host.remove();

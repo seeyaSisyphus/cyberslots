@@ -20,8 +20,8 @@
  *   - 外部资源默认关闭（settings.htmlPreviewExternalResources ?? false），开启也只
  *     放行 https:（http:// / ws:// 永不放行，防内网探测）。
  *   - 超大文档：流式超 liveMaxBytes 不做跟随（占位），收尾超 maxBytes 直接不渲染。
- *   - 离屏懒挂载：IntersectionObserver 不可见时只留轻量占位，低端机不被历史
- *     消息里的成堆 HTML 预览拖垮内存。
+ *   - 离屏懒挂载：IntersectionObserver 首次入视口才挂 iframe，之后保持文档，
+ *     避免上下滚动时反复卸载重载；未看过的历史预览仍只占轻量占位。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Code2, Download, Globe, Maximize2, RotateCw } from 'lucide-react';
@@ -241,7 +241,7 @@ export default function MdHtmlPreview({ rawText, info, streaming, onShowSource }
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, [commitNow]);
 
-  // 懒挂载：离屏只留轻量占位，入视口（含前后 400px 预取边）才真正挂 iframe。
+  // 首次进入预取范围即挂载并保持，滚动往返不卸载 iframe、不重载文档。
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -251,7 +251,12 @@ export default function MdHtmlPreview({ rawText, info, streaming, onShowSource }
     }
     const observer = new IntersectionObserver(
       (entries) => {
-        for (const entry of entries) setVisible(entry.isIntersecting);
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          setVisible(true);
+          observer.disconnect();
+          break;
+        }
       },
       { rootMargin: '400px' },
     );

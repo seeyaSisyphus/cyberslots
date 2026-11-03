@@ -12,9 +12,9 @@
  * 产生副作用）；streaming true→false 时立即重发 final 版本，交互脚本才生效。
  * 同一 revision 幂等覆盖，只认最新一次发布结果（乱序返回不会顶掉新文档）。
  *
- * 内存/性能：IntersectionObserver 懒挂载（不可见只留占位，不挂 iframe），卸载
- * 时 release 主进程条目；超大文本按 shared 上限闸门拒绝发布（流式 256KB /
- * 收尾 2MB）。
+ * 内存/性能：IntersectionObserver 首次入视口才懒挂载，之后保持 iframe 避免
+ * 滚动往返重载；组件卸载时 release 主进程条目；超大文本按 shared 上限闸门
+ * 拒绝发布（流式 256KB / 收尾 2MB）。
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -169,7 +169,7 @@ export default function MdHtmlPreview({
     publishRef.current = publishNow;
   });
 
-  // 懒挂载：不可见的预览卡不挂 iframe（一屏历史 HTML 不把内存打爆）。
+  // 首次进入预取范围即挂载并保持，滚动往返不卸载 iframe、不重载文档。
   useEffect(() => {
     if (typeof IntersectionObserver !== 'function') return;
     const el = containerRef.current;
@@ -177,7 +177,9 @@ export default function MdHtmlPreview({
     const observer = new IntersectionObserver(
       (entries) => {
         const entry = entries[entries.length - 1];
-        if (entry) setVisible(entry.isIntersecting);
+        if (!entry?.isIntersecting) return;
+        setVisible(true);
+        observer.disconnect();
       },
       { rootMargin: '300px', threshold: 0 },
     );

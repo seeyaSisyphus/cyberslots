@@ -2,7 +2,7 @@
 
 > 对应源码：`src/shared/htmlPreview.ts`、`src/shared/zoomPan.ts`、`src/shared/appScrollbar.ts`、`src/main/preview/PreviewProtocol.ts`、`src/main/index.ts`、`src/main/ipc.ts`、`src/preload/index.ts`、`src/shared/ipc.ts`、`src/renderer/index.html`、`src/renderer/src/components/MdHtmlPreview.tsx`、`src/renderer/src/components/HtmlPreviewZoom.tsx`、`src/renderer/src/components/MdCodeBlock.tsx`、`src/renderer/src/mdFence.tsx`、`src/renderer/src/styles/index.css`、`mobile/src/components/MdHtmlPreview.tsx`、`mobile/src/components/HtmlPreviewZoom.tsx`、`mobile/src/components/htmlPreviewSandbox.ts`、`mobile/src/components/MdCodeBlock.tsx`、`src/main/config/settings.ts`、`src/main/remote/settingsProjection.ts`、`src/main/remote/rpcHandler.ts`、`src/renderer/src/components/SettingsView.tsx`、`mobile/src/pages/SettingsPage.tsx`
 >
-> 对应测试：`src/shared/htmlPreview.test.ts`（36，含应用滚动条注入回归）、`src/shared/zoomPan.test.ts`（38）、`src/main/preview/PreviewProtocol.test.ts`（21）、`src/renderer/src/components/MdHtmlPreview.test.tsx`（18）、`src/renderer/src/components/HtmlPreviewZoom.test.tsx`（19）、`mobile/src/components/MdHtmlPreview.test.tsx`（16）、`mobile/src/components/HtmlPreviewZoom.test.tsx`（19）、`src/main/remote/settingsProjection.test.ts`（12）、`src/main/remote/rpcHandler.settingsPatch.test.ts`（4）
+> 对应测试：`src/shared/htmlPreview.test.ts`（36，含应用滚动条注入回归）、`src/shared/zoomPan.test.ts`（38）、`src/main/preview/PreviewProtocol.test.ts`（21）、`src/renderer/src/components/MdHtmlPreview.test.tsx`（19）、`src/renderer/src/components/HtmlPreviewZoom.test.tsx`（19）、`mobile/src/components/MdHtmlPreview.test.tsx`（16）、`mobile/src/components/HtmlPreviewZoom.test.tsx`（19）、`src/main/remote/settingsProjection.test.ts`（12）、`src/main/remote/rpcHandler.settingsPatch.test.ts`（4）
 
 ---
 
@@ -61,7 +61,11 @@
 - **流式期恒 `script-src 'nonce-…'`**：只有注入的量高 runtime 能跑，**作者脚本一律不执行**（半截代码不会产生副作用、不会外呼），页面仍按 CSS 正常排版——即「看着页面长出来」。
 - **收尾/围栏闭合才切 `script-src 'unsafe-inline'`**（交互生效），且该分支**绝不携带 nonce**（CSP3 规则：带 nonce 会让同指令的 `'unsafe-inline'` 失效）。
 - 外部资源默认全禁；卡片可一键「允许外部资源」→ CSP 只追加 `https:`（`http:` / `ws:` / 内网地址**永久封死**，避免用预览做内网探测），`connect-src` 同理；`eval` 恒 false。
-- 节流：桌面 600ms 尾随节流发布 + 收尾立即重发；手机 800ms 节流 + 页面隐藏时跳过、回前台补一次；历史消息懒挂载（IntersectionObserver），离屏不挂 iframe。
+- 节流：桌面 600ms 尾随节流发布 + 收尾立即重发；手机 800ms 节流 + 页面隐藏时跳过、回前台补一次；历史消息懒挂载（IntersectionObserver）首次进入预取边即挂载并 `disconnect()`，之后保持同一 iframe，滚动往返不卸载、不重发（未看过的预览仍只占轻量占位）。
+
+### 懒挂载生命周期（2026-11-02 收口，功能设计遗漏）
+
+原实现把 `isIntersecting` 双向写进 `visible`：滚出预取边即卸载 iframe，滚回来重新挂载并重发文档 —— 页内滚动位置、交互与脚本状态全丢，且每次返回都有一次可见重建。收口为「首次进入预取边即挂载，之后保持」：桌面 `rootMargin: 300px`（`threshold: 0`）/ 手机 `400px`，首次相交后 `setVisible(true)` 并立即 `observer.disconnect()`；未看过的历史预览仍只占轻量占位，内存上限（流式 256KB / 收尾 2MB）与发布节流不变。代价是已看过的预览常驻 iframe，属「滚动会话连续性优先于离屏卸载」的明确取舍。回归锚点：`src/renderer/src/components/MdHtmlPreview.test.tsx` 19 例 / `mobile/src/components/MdHtmlPreview.test.tsx` 16 例，锁定「首次入视口后保持同一 iframe、发布次数不增」。
 
 ---
 
@@ -91,7 +95,7 @@
 
 - 设置（双端设置页可见、桌面 SSOT 投影到手机）：`settings.htmlPreviewEnabled`（默认 `true`，总开关）与 `settings.htmlPreviewExternalResources`（默认 `false`，预览默认是否允许外部资源）；链路落点为 `src/shared/types.ts`、`src/main/config/settings.ts`（DEFAULTS + migrate 收敛）、`src/shared/remote.ts` 与 `mobile/src/rpc/protocol.ts`（PublicSettings 双副本）、`src/main/remote/settingsProjection.ts`、`src/main/remote/rpcHandler.ts`（布尔白名单，非法值静默忽略）。
 - 图标按钮全部无文字（`title` + `aria-label`）：预览 ⇄ 源码（Eye / Code2）、刷新、外部资源、在浏览器打开、保存/分享、放大；文案 27 个 key 双端同集（桌面 `transcript.ts` / `settings.ts`，手机 `zh.ts` / `en.ts` / `types.ts`）。
-- 验证：本功能 **9 个测试文件 / 183 例全绿**（判定器 36（含 3 项滚动条注入回归） · 手势数学 38 · 协议与台账 21 · 桌面卡 18 + 放大 19 · 手机卡 16 + 放大 19 · 设置投影 12 + RPC 校验 4）；`npm run typecheck`（node + web，含 `hooks-guard` / `check-reuse`）0 错、`mobile tsc` 0 错、全量 `npx vitest run` 通过；Electron 真实主进程 E2E（协议 + 响应头 CSP + 子帧导航闸）与真实 Chromium 探针（srcdoc 沙箱语义、画布符号语义）通过；手机端对「y 取反 / 交互 iframe 撑回整页 / 忽略已拖动标记」做过**变异验证**，三种反向改动均立刻让对应用例变红。
+- 验证：本功能 **9 个测试文件 / 264 例全绿**（2026-11-02 实测：判定器 36（含 3 项滚动条注入回归） · 手势数学 38 · 协议与台账 21 · 桌面卡 19 + 放大 20 · 手机卡 16 + 放大 19 · 设置投影 66 + RPC 校验 29）；`npm run typecheck`（node + web，含 `hooks-guard` / `check-reuse`）0 错、`mobile tsc` 0 错、全量 `npx vitest run` 通过；Electron 真实主进程 E2E（协议 + 响应头 CSP + 子帧导航闸）与真实 Chromium 探针（srcdoc 沙箱语义、画布符号语义）通过；手机端对「y 取反 / 交互 iframe 撑回整页 / 忽略已拖动标记」做过**变异验证**，三种反向改动均立刻让对应用例变红。
 
 ---
 

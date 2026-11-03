@@ -27,16 +27,22 @@ let ioMode: 'visible' | 'hidden' = 'visible';
 let ioObserved = 0;
 
 /** jsdom 无 IntersectionObserver：用可切换可见性的最小实现顶替。 */
+let activeObserver: MockObserver | null = null;
 class MockObserver {
   private readonly cb: (entries: IntersectionObserverEntry[]) => void;
 
   constructor(cb: (entries: IntersectionObserverEntry[]) => void) {
     this.cb = cb;
+    activeObserver = this;
   }
 
   observe(): void {
     ioObserved += 1;
     if (ioMode === 'visible') this.cb([{ isIntersecting: true } as IntersectionObserverEntry]);
+  }
+
+  fire(isIntersecting: boolean): void {
+    this.cb([{ isIntersecting } as IntersectionObserverEntry]);
   }
 
   unobserve(): void {}
@@ -327,6 +333,31 @@ describe('桌面 MdHtmlPreview：闸门、懒挂载与释放', () => {
 
     expect(publishMock).toHaveBeenCalledTimes(1);
     expect(container.querySelector('iframe')).not.toBeNull();
+  });
+
+  it('首次入视口后保持同一 iframe，滚动往返不重新发布或卸载', async () => {
+    ioMode = 'hidden';
+    const { container } = await mount(<MdHtmlPreview {...props(DOC, false)} />);
+    expect(container.querySelector('iframe')).toBeNull();
+
+    await act(async () => {
+      activeObserver?.fire(true);
+    });
+    await flush();
+    const frame = frameOf(container);
+    expect(publishMock).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      activeObserver?.fire(false);
+    });
+    expect(frameOf(container)).toBe(frame);
+
+    await act(async () => {
+      activeObserver?.fire(true);
+    });
+    await flush();
+    expect(frameOf(container)).toBe(frame);
+    expect(publishMock).toHaveBeenCalledTimes(1);
   });
 
   it('内容变化走 600ms 尾随节流，不逐帧重建', async () => {
