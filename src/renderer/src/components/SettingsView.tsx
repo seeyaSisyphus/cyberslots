@@ -485,10 +485,10 @@ export default function SettingsView(): JSX.Element | null {
           <button onClick={close} className="mb-3 flex items-center gap-2 rounded-lg px-1 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
             <ArrowLeft size={15} /> {t('back')}
           </button>
-            {/* 设置搜索 — 按分类标签 + 具体配置项词条过滤导航；内容区按真实
-                DOM 文本命中到具体行。Esc 在输入框内优先清空搜索而不是关设置。 */}
+            {/* 设置搜索 — 放大镜对齐首列轴线（23.5px），文本对齐左缘（41px）；
+                按分类+词条过滤。Esc 在框内优先清空。 */}
             <div className="relative mb-3">
-              <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint" />
+              <Search size={15} className="pointer-events-none absolute left-1 top-1/2 -translate-y-1/2 text-ink-faint" />
               <input
                 value={settingsQuery}
                 onChange={(e) => setSettingsQuery(e.target.value)}
@@ -506,7 +506,7 @@ export default function SettingsView(): JSX.Element | null {
                 }}
                 placeholder={t('settingsSearchPlaceholder')}
                 aria-label={t('settingsSearchPlaceholder')}
-                className="w-full rounded-lg border border-line bg-bg-panel py-1.5 pl-8 pr-7 text-ui outline-none transition placeholder:text-ink-faint focus:border-accent"
+                className="w-full rounded-lg border border-line bg-bg-panel py-1.5 pl-[29px] pr-7 text-ui outline-none transition placeholder:text-ink-faint focus:border-accent"
               />
               {settingsQuery && (
                 <button
