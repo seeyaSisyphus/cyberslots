@@ -125,6 +125,7 @@ export const IPC = {
   sessionChangesRevertSafety: 'session:changes-revert-safety',
   sessionChangesUndoRevert: 'session:changes-undo-revert',
   sessionUndoPreview: 'session:undo-preview',
+  sessionMessageExists: 'session:message-exists',
   sessionUndo: 'session:undo',
   sessionSteer: 'session:steer',
   sessionCancelSteer: 'session:cancel-steer',
@@ -1776,6 +1777,9 @@ export interface CyberSlotsApi {
   sessionChangesUndoRevert(sessionId: string): Promise<string[]>;
   /** 回退到某提问将撤销的本会话文件清单 + 未归属变更计数；null = 该提问无快照（仅能移除消息）。 */
   sessionUndoPreview(sessionId: string, messageId: string): Promise<UndoPreview | null>;
+  /** 查询主进程权威消息库中是否存在指定消息 ID。用于区分「真正未落库」与
+   * 「已落库但未回填回合号」——后者属于异常状态，应由根本性修复处理。 */
+  sessionMessageExists(sessionId: string, messageId: string): Promise<boolean>;
   /** 执行回退：还原文件 + 截断消息 + 重置引擎上下文；返回被移除的提问供回填
    *（sentAsGoal 标记供回填时恢复目标模式 —— goal 提问重发仍走 setGoal 编辑语义）。 */
   sessionUndo(sessionId: string, messageId: string): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[]; sentAsGoal?: boolean }>;

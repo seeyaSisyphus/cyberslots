@@ -376,6 +376,9 @@ export function registerIpc(
   handle(IPC.sessionUndoPreview, (_e, sessionId: string, messageId: string) =>
     sessions.undoPreview(sessionId, messageId),
   );
+  handle(IPC.sessionMessageExists, (_e, sessionId: string, messageId: string) =>
+    sessions.messageExists(sessionId, messageId),
+  );
   handle(IPC.sessionUndo, (_e, sessionId: string, messageId: string) =>
     sessions.undoToMessage(sessionId, messageId),
   );

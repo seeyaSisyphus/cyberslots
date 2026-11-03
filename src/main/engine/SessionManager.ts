@@ -2699,6 +2699,12 @@ export class SessionManager {
       slashCommand: plan.expanded,
       historyNote: !!historyNote,
     });
+    // 交付引擎前的**最后一道中止闸**：落库/mark 之后的 vision/history 两段 await
+    // 都可能跨越很久，期间的中止若没有任何一处 await 抛出，就会静默漏到
+    // 「已落库、未送达」——库里留下 turnId=-1 的提问且无任何收尾信号。
+    // 这里显式抛出，让 prompt() 的 catch 统一走既有收尾（回滚已落库消息 +
+    // 广播 session.dispatchAborted + delivered:false），绝不自造事件字段。
+    throwIfAborted(signal);
     try {
       // 写入引擎前的最后一次安全门复验：视觉转写/引擎启动可能耗时数十秒，
       // 期间会话可能已进入 running/awaiting；自动发送必须按最新状态拒绝。
@@ -5075,6 +5081,12 @@ export class SessionManager {
     const s = this.sessions.get(sessionId);
     if (s?.meta.archived) return Promise.resolve(null);
     return s ? this.changes.undoPreview(sessionId, s.meta.cwd, messageId) : Promise.resolve(null);
+  }
+
+  /** 查询主进程权威消息库中是否存在指定消息 ID。 */
+  messageExists(sessionId: string, messageId: string): boolean {
+    const messages = this.getMessages(sessionId);
+    return messages.some((m) => m.kind === 'user' && m.id === messageId);
   }
 
   /**

@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-02.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-03.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -41,9 +41,9 @@
       "bytes": 77215
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2232,
-      "statements": 5113,
-      "bytes": 685323
+      "branches": 2233,
+      "statements": 5116,
+      "bytes": 686111
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 853,
@@ -3848,6 +3848,38 @@
         "bytes": 335535
       },
       "reason": "workflow rail 双端隐藏：接入签名制隐藏状态（桌面 chatStore / 手机 remoteStore）与会话槽位可见性（SessionPage）；新增字段/动作属功能必要增量，结构性拆分留待后续重构收口。"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2232,
+        "statements": 5113,
+        "bytes": 685323
+      },
+      "to": {
+        "branches": 2236,
+        "statements": 5129,
+        "bytes": 687886
+      },
+      "reason": "Defect B fix: postMarkAborts controller map and abort detection logic to broadcast session.dispatchAborted when prompt is silently aborted after marking"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "lower",
+      "from": {
+        "branches": 2236,
+        "statements": 5129,
+        "bytes": 687886
+      },
+      "to": {
+        "branches": 2233,
+        "statements": 5116,
+        "bytes": 686111
+      },
+      "reason": "实测下降：branches 2236→2233, statements 5129→5116, bytes 687886→686111"
     }
   ],
   "policyHistory": []
