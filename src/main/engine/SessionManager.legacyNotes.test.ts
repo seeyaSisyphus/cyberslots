@@ -214,6 +214,44 @@ describe('文件链接历史遗留系统消息加载期剥离（reconcilePersist
     expect(out.map((m) => m.id)).toEqual(['n_race', 'n_switch', 'n_seed']);
   });
 
+  it('★ 引擎内部工具面状态回显（xd://: mounted）历史残留加载期全部剥离', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1');
+
+    const mounted =
+      'xd://: mounted mcp__chrome_devtools_click, mcp__chrome_devtools_close_page, ' +
+      'mcp__chrome_devtools_drag, mcp__chrome_devtools_emulate';
+    // 实测会话：冷启动 + 两次 idle-sweep 恢复 → 同一文本 3 份；另有 unmounted 形态。
+    const legacy = [
+      { kind: 'system', id: 'n_m1', turnId: -1, text: mounted, createdAt: 1 },
+      { kind: 'user', id: 'u1', turnId: 1, text: '继续', createdAt: 2 },
+      { kind: 'system', id: 'n_m2', turnId: -1, text: mounted, createdAt: 3 },
+      { kind: 'system', id: 'n_m3', turnId: -1, text: mounted, createdAt: 4 },
+      {
+        kind: 'system',
+        id: 'n_u1',
+        turnId: -1,
+        text: 'xd://: unmounted mcp__chrome_devtools_click',
+        createdAt: 5,
+      },
+      // 保留面：普通公告与会话事实类公告原样留下。
+      { kind: 'system', id: 'n_ok', turnId: -1, text: 'MCP 注入面降级', createdAt: 6 },
+      {
+        kind: 'system',
+        id: 'n_switch',
+        turnId: -1,
+        text: '🔀 额度耗尽，已自动切换账号：a → b，正在继续任务…',
+        createdAt: 7,
+      },
+    ];
+
+    writeMessages('s1', legacy);
+
+    const out = sm.getMessages('s1');
+    expect(out.map((m) => m.id)).toEqual(['u1', 'n_ok', 'n_switch']);
+    expect(out.some((m) => m.kind === 'system' && m.text.startsWith('xd://:'))).toBe(false);
+  });
+
   it('普通回答或提问中提到该句子的非系统消息绝不被误删', () => {
     const sm = makeSM();
     injectSession(sm, 's1');

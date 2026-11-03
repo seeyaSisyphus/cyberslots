@@ -667,6 +667,19 @@ describe('foldMessages · 原 applyEnvelope 包裹层分支', () => {
     expect(out[0]).toMatchObject({ kind: 'system', turnId: -1, text: 'MCP 降级' });
   });
 
+  it('★ system.notice：引擎内部工具面状态回显（xd://: mounted）不落库 —— 跨引擎兜底', () => {
+    const mounted =
+      'xd://: mounted mcp__chrome_devtools_click, mcp__chrome_devtools_close_page, ' +
+      'mcp__chrome_devtools_drag, mcp__chrome_devtools_emulate';
+    const seed = [user('u1', 1, '你好')];
+    // 同一会话反复恢复（idle-sweep 后每次重建都重发）→ 一条都不追加，返回原数组。
+    expect(fold(seed, { type: 'system.notice', turnId: -1, text: mounted }, ctx)).toBe(seed);
+    expect(fold(seed, { type: 'system.notice', turnId: -1, text: 'xd://: unmounted mcp__a' }, ctx)).toBe(seed);
+    // 普通公告照旧追加（判据只认引擎回显前缀，不误伤会话公告）。
+    const kept = fold(seed, { type: 'system.notice', turnId: -1, text: 'MCP 注入面降级' }, ctx);
+    expect(kept).toHaveLength(2);
+  });
+
   it('modes.update：plan→build 标记 planExitRequestId 卡已实施；build→plan 不动', () => {
     const docCard = { ...text('d', 1, '# 方案'), planDoc: true, planExitRequestId: 'q1' };
     const out = fold([docCard], { type: 'modes.update', current: 'auto', available: [], planMode: false }, { ...ctx, planMode: true, engine: 'claude' });
