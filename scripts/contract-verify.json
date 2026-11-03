@@ -229,6 +229,17 @@
         "src/renderer/src/components/Composer.tsx",
         "mobile/src/pages/SessionPage.tsx"
       ]
+    },
+    "508": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/MessageItem.canUndo.test.tsx",
+        "src/main/engine/SessionManager.promptAbort.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/components/stream/leaves/UserBubble.tsx",
+        "src/main/engine/SessionManager.ts"
+      ]
     }
   }
 }

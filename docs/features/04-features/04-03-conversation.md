@@ -1,5 +1,14 @@
 # 4.3 对话流
 
+- **「回退到此处」入口的 `turnId=-1` 误判收口（2026-11-04，功能设计遗漏补齐，契约 508，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：omp 会话实拍——三条「继续处理中断的任务」气泡悬停只剩「复制提问」，回退入口**整块不渲染**（不是灰掉），而同会话后续提问正常；权威消息库里这三条**确实存在**，只是 `turnId` 恒为 -1（回合从未开始）。
+  - **① 根因** —— 判据把**回合号哨兵**当成了**落库判据**：原设计假设「落库的用户消息必被 `turn.started` 回填真实回合号」，因此 `turnId < 0` 一律视为「本地乐观气泡、库中必无此 id」。但「已落库却没拿到回合号」（回合未开始 / 投递中止 / 引擎重启）是合法存在的状态，这类提问回退本来能成功，入口却被永久隐藏且无任何解释。
+  - **② 纯判据层（`src/renderer/src/components/stream/leaves/UserBubble.tsx`）** —— `canUndoMessage` 仍是可点性单一真源，`turnId < 0` 改为回报 `reason: 'notPersisted'` 的**待裁决项**；新增 `resolveUndoEnabled(gate, persistedInStore)` 作为渲染与 `openUndo` 的**唯一出口**：只有 `notPersisted` 允许被主进程权威库存在性推翻，`archived / busy / readOnly / undoing / goal / raceRole` **永不被推翻**（它们对应主进程会硬拒的场景，整体放行只会造出「看着能点、点了必抛错」的假入口）；存在性未回或查询失败（`undefined`）按不可点处理。
+  - **③ 权威存在性通道** —— 新增 IPC `sessionMessageExists(sessionId, messageId)`（`src/shared/ipc.ts` 常量与 API、`src/preload/index.ts` 桥接、`src/main/ipc.ts` handler、`SessionManager.messageExists()`），按 messageId 在主进程权威消息库判定；组件**仅在 `notPersisted` 时**发起一次查询，其余拒因不查询、不裁决。
+  - **④ 主进程投递链加固（`SessionManager.promptInner`）** —— 落库/mark 之后、调用 `adapter.prompt` 之前补 `throwIfAborted(signal)` 作为交付前最后一道中止闸：中止不再可能静默漏到「已落库、未送达」，统一走 `prompt()` 既有收尾（回滚已落库消息 + 广播 `session.dispatchAborted` + `delivered:false`，事件字段全部取真实值，不自造 origin/persisted/phase）。
+  - **⑤ 明确不做（另案）** —— 会话 meta 陈旧 `status:'running'` 时 `busy` 仍按设计隐藏入口（不放出必被主进程硬拒的按钮），陈旧 running 对账属主进程权威台账（契约 278 域）；移动端 RPC 面未新增 `sessionMessageExists`（本轮只桌面判据）；同一现场提到的 `plan.update` 折叠 reorder 报错未在本轮处理。
+  - **⑥ 验证** —— 定向 3 文件 **19 例全绿**（`MessageItem.canUndo.test.tsx` 9 例：新增「已落库但无回合号放行 / 真乐观气泡维持不可点 / 未回按不可点 / 六类拒因永不推翻 / 门禁放行不受存在性影响」，含对「整体放行」错误公式的反例锚点；`SessionManager.promptAbort.test.ts` + `chatStore.dispatchAborted.test.ts` 10 例不回归）；`typecheck` node/web 0 错误；`ci-static` **33/33**；`scope:check` 通过；`arch-budget` 基线按实测收紧。按契约 417 **未跑全量**。**待用户实测**：对 `turnId=-1` 且已落库的提问，会话非忙时悬停出现回退入口、点击可正常回退；已归档 / 进行中会话入口仍按原规则隐藏。
+  - **行为口诀**：**「turnId 只是回合号，落库问主库；只有 notPersisted 可裁决，其余门禁不放行」**。
+
 - **对话内容列左右边界对齐输入框上部直线端点（2026-11-02，功能设计遗漏收口，契约 111 / 契约 80，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：`ChatView` 的 `contentRef` 不再单独手拼 `max-w-3xl px-6`，改为消费 `chatColumnLayout.ts` 的 `CHAT_CONTENT_COLUMN`；消息滚动容器补 `CHAT_SCROLLER_GUTTER`（`pl-6 pr-5 [scrollbar-gutter:stable]`：右侧 20px + 恒定 4px 细滚动条槽 = 24px），使内容列在长 / 短对话（有无滚动条）与宽 / 过渡（`768~816px`）/ 窄列（展开右侧面板）下恒为 `[24, W−24]`，与输入框 `rounded-modal` 24px 圆角的上部水平直线端点、placeholder 及底栏首图标零残差共线；吸顶提问胶囊（`QuestionPin`）与待答/审批浮层（`PermissionSheet`）同源同轴。详见 [§4.4](04-04-composer.md)。
 
 - **工具卡主体保真与活动组 files 唯一计数（2026-10-21，功能设计遗漏补齐 + 收口，契约 453，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
