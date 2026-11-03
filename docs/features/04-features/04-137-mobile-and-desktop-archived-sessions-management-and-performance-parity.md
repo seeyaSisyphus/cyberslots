@@ -155,3 +155,4 @@
 - **生命周期**：折叠态按行内 `useState` 持有、默认展开，`searchQuery.trim()` 变化时重置为展开（尾随空格不算换词），不引入跨行共享状态。
 - **涉及文件**：`src/renderer/src/components/ArchivedView.tsx`、`src/renderer/src/components/ArchivedView.test.tsx`（新增折叠切换、静态角标退化、标题匹配行直达与换词重置用例）。
 - **验证**：`npx vitest run src/renderer/src/components/ArchivedView.test.tsx` → 8 例全绿；变异自检：把 `foldable` 改为「一律折叠」时静态角标用例如期报红。
+- **后续演进（2026-11-03）**：归档搜索命中进入对话后返回原检索现场（关键词 / 结果 / 筛选 / 折叠 / 滚动），以及「重开不重复请求、范围变化只对账一次、失败保留结果」的返场体系，详见 [4.35.9 搜索结果返场](04-35-session-search.md) 与 [00-changelog.md](../00-changelog.md) 同日条目。

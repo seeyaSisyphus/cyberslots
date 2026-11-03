@@ -4,13 +4,13 @@
  */
 
 export const zh = {
-  engineHintCodex: "主引擎 · app-server · 直连 ~/.codex 配置/登录",
-  engineHintOpencode: "第二引擎 · HTTP · 直连 opencode 已连接的 provider（zen 免费模型免登录可用）",
-  engineHintKimi: "第三引擎 · ACP · 直连 ~/.kimi-code 配置",
-  engineHintClaude: "第四引擎 · stream-json · claude CLI（直连 ~/.claude 登录/ANTHROPIC_API_KEY，原生 plan/权限审批）",
-  engineHintDsh: "第五引擎 · HTTP+WS · 本地 dsh web（标准/极简等模式可选；DeepSeek 模型直连 ~/.dsh 凭据）",
-  engineHintOmp: "第六引擎 · RPC · oh-my-pi 原生 JSONL RPC（独立进程；host-tools 桥接 browser/computer；无 plan 模式）",
-  engineHintPi: "第七引擎 · RPC · Pi 原生 JSONL RPC（独立进程；会话级模型/思考档；原生 steer/压缩/技能；无 plan/子代理）",
+  engineHintCodex: "运行中热改 Goal · 子代理模型来源取证 · 惰性线程分叉 · 评审结论卡",
+  engineHintOpencode: "v2 切引擎结构化历史直导 · 引导中撤回 · 角色模型覆盖 · 原生 PDF 直发",
+  engineHintKimi: "Tower 控制塔（分支/收件箱）· Swarm 集群 · 原生 Goal · 统一子代理模型档",
+  engineHintClaude: "技能提案审核 · Workflow · Monitor 盯梢 · Team 花名册 · 内置代理接管 · Goal",
+  engineHintDsh: "Workflow · 会话模式轴（standard / minimal / ptc / cordis）· 原生 Goal",
+  engineHintOmp: "host-tools 原生桥接浏览器/桌面 · 子代理单兵中止 · 5 角色覆盖 · Goal · 魔法词提示",
+  engineHintPi: "会话级独立模型/思考档 · 扩展 UI 提问卡桥接 · 原生无感分叉 · 无子代理/Plan",
   enginePseudoWsOpencode: "opencode 无原生多根（非原生工作区）：引擎仍以首目录为唯一工作区，其余目录靠权限预放行 + 提示注入告知模型，搜索/LSP/文件监听不覆盖其余目录",
   enginePseudoWsKimi: "Kimi 无原生多根（非原生工作区）：其余目录仅靠提示注入告知模型，好在文件工具允许绝对路径访问工作区外",
   enginePseudoWsDsh: "DSH 无原生多根（非原生工作区）：会话 cwd 即唯一工作区，其余目录仅靠提示注入告知模型",
@@ -45,13 +45,13 @@ export const zh = {
 };
 
 export const en: Record<keyof typeof zh, string> = {
-  engineHintCodex: "Primary · app-server · direct to ~/.codex config/login",
-  engineHintOpencode: "Second · HTTP · direct to opencode-connected providers (zen free models, no login)",
-  engineHintKimi: "Third · ACP · direct to ~/.kimi-code config",
-  engineHintClaude: "Fourth · stream-json · claude CLI (direct ~/.claude login/ANTHROPIC_API_KEY, native plan/permission approval)",
-  engineHintDsh: "Fifth · HTTP+WS · local dsh web (Standard/Minimal/… selectable; DeepSeek models via ~/.dsh credentials)",
-  engineHintOmp: "Sixth · RPC · oh-my-pi native JSONL RPC (separate process; browser/computer via host-tools bridge; no plan mode)",
-  engineHintPi: "Seventh · RPC · Pi native JSONL RPC (separate process; session-scoped model/thinking; native steer/compaction/skills; no plan/subagents)",
+  engineHintCodex: "Live Goal edit · Subagent model source audit · Lazy thread fork · Review findings card",
+  engineHintOpencode: "v2 structured history import · Steer cancellation · Role model overrides · Native PDF attach",
+  engineHintKimi: "Tower control (branch/inbox) · Swarm mode · Native Goal · Unified subagent model tier",
+  engineHintClaude: "Skill proposals · Dynamic workflow · Monitor tasks · Team roster · Built-in agent takeover · Goal",
+  engineHintDsh: "Dynamic workflow · Session preset axis (standard/minimal/ptc/cordis) · Native Goal",
+  engineHintOmp: "host-tools direct browser/desktop bridge · Subagent cancellation · 5-role overrides · Goal · Magic keywords",
+  engineHintPi: "Session-scoped model & thinking · Extension UI dialog bridge · Seamless native fork · No subagent/plan",
   enginePseudoWsOpencode: "opencode has no native multi-root (non-native workspace): the engine still treats the first folder as the only workspace; other folders rely on pre-approved permissions + prompt injection; search/LSP/file-watch don’t cover them",
   enginePseudoWsKimi: "Kimi has no native multi-root (non-native workspace): other folders are conveyed only via prompt injection, though file tools allow absolute-path access outside the workspace",
   enginePseudoWsDsh: "DSH has no native multi-root (non-native workspace): the session cwd is the only workspace; other folders are conveyed only via prompt injection",

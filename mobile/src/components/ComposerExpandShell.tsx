@@ -1,4 +1,4 @@
-import type { KeyboardEvent, ReactNode, RefObject } from 'react';
+import { useRef, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { Maximize2, Minimize2 } from 'lucide-react';
 
 import { useMobileComposerFloatMotion } from '../hooks/useComposerExpand';
@@ -28,21 +28,29 @@ export function MobileComposerExpandShell({
   footerStatus: ReactNode;
   children: ReactNode;
 }): JSX.Element {
-  const { phase, floating, backdropRef } = useMobileComposerFloatMotion(expanded, slotRef);
+  const outerRef = useRef<HTMLDivElement>(null);
+  const { phase, floating, backdropRef, placeholderRef } = useMobileComposerFloatMotion(
+    expanded,
+    slotRef,
+    outerRef,
+  );
   const settledExpanded = phase === 'expanded';
   return (
-    <>
-      {floating && <div aria-hidden="true" className="shrink-0" style={{ height: collapsedSlotHeight }} />}
+    <div ref={outerRef} className="shrink-0 px-3.5 pt-1">
+      {topRails}
+      {floating && (
+        <div ref={placeholderRef} aria-hidden="true" style={{ height: collapsedSlotHeight }} />
+      )}
       {floating && (
         <div
           ref={backdropRef}
           aria-hidden="true"
           data-composer-backdrop=""
-          className="pointer-events-none absolute inset-0 z-20"
+          className={`absolute inset-0 z-20 opacity-0 ${expanded ? '' : 'pointer-events-none'}`}
           style={{
-            background: 'color-mix(in srgb, var(--bg) 92%, transparent)',
-            backdropFilter: 'blur(12px)',
-            WebkitBackdropFilter: 'blur(12px)',
+            background: 'color-mix(in srgb, var(--bg) 72%, transparent)',
+            backdropFilter: 'blur(4px)',
+            WebkitBackdropFilter: 'blur(4px)',
           }}
         />
       )}
@@ -56,13 +64,12 @@ export function MobileComposerExpandShell({
             ? 'absolute inset-0 z-20 flex flex-col px-3.5 pt-1.5'
             : floating
               ? 'absolute inset-x-0 bottom-0 z-20 flex max-h-full flex-col px-3.5 pt-1.5'
-              : 'shrink-0 px-3.5 pt-1'
+              : ''
         }
         style={{
           paddingBottom: 'max(6px, env(safe-area-inset-bottom, 0px))',
         }}
       >
-        {!floating && topRails}
         {aboveCard}
         <div
           data-composer-card=""
@@ -78,7 +85,7 @@ export function MobileComposerExpandShell({
         </div>
         {footerStatus}
       </div>
-    </>
+    </div>
   );
 }
 

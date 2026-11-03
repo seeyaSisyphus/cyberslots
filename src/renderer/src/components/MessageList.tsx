@@ -2,9 +2,10 @@
  * MessageList — 消息流渲染层（ChatView / SideChatPanel 共用）：
  * 1. 一段连续的工具活动聚合成**一个**可折叠组（qoder 风格）：
  *    - 进行中按类别动词 "Running"（有命令）/ "Exploring"（无命令），展开活动窗；
- *    - 结束自动折叠成按类别计数的英文摘要，例如
- *      "Ran 18 commands · 3 files · 1 search · 1 agent query" /
- *      "Explored 1 file · 1 search · 2 tools"；
+ *    - 结束自动折叠成一行摘要：单类别保留具体短语（"Ran N commands" / "Read N files" /
+ *      "Explored N searches" / …），多类别只报真实调用数 "N tool calls"；展开后
+ *      第二行给出完整分类（commands · files read · searches · fetches · agent
+ *      queries · other tools），其下才是原有导轨明细；
  *    - 同签名终态快照（ListAgents）相邻时收成一行 `×N`，展开可逐条查看。
  *    思考段并入组内渲染（Thought 行不切断分组）；产物卡（workflow/task/review/
  *    edit/monitor/compact/skillProposal）独立成卡并打断活动组。
@@ -26,6 +27,7 @@ import MessageItem, { Collapsible, RowIconSlot, ShellCard, SnapshotRun, Thinking
 import { ThinkingRevealWindow } from './ThinkingRevealWindow';
 import ExecTranscriptModalHost from './ExecTranscriptModalHost';
 import { ActivityGroupSummary } from './stream/ActivityGroupSummary';
+import { ToolImages } from './stream/leaves/ToolImages';
 import { ToolRow } from './stream/ToolRow';
 import { WorkedRow } from './stream/WorkedRow';
 import { BrandSpinner } from './brand';
@@ -44,6 +46,7 @@ import {
   activityCategoryOf,
   activityLeadKind,
   formatActivitySummary,
+  hasToolImages,
   summarizeActivity,
   toolPresentationOf,
   type ActivityCounts,
@@ -217,7 +220,7 @@ function MessageList({
 export default memo(MessageList);
 
 /** 已结束回合的过程总折叠行：一行 “Worked for Xm Xs”，点开还原现有
- *  分组明细（Thought/Explored/Ran 两级折叠都保留）。样式对齐 ToolSummary。 */
+ *  分组明细（Thought / Read / Ran 等分组摘要两级折叠都保留）。样式对齐 ToolSummary。 */
 function WorkedFor({
   durationMs,
   stageCount,
@@ -358,7 +361,8 @@ function ToolGroup({ entries }: { entries: GroupEntry[] }): JSX.Element {
 
   // 单条 line 工具的行组（agent / other）：不套 `1 agent query` 摘要，直接出行 ——
   // 紧邻思考之后的 ListAgents / MCP 仍带计数与行内语义。shell 单条与 read/search/fetch
-  // 单条继续走 ToolSummary（`Ran 1 command` / `Explored 1 file`），既有行为不变。
+  // 单条继续走 ToolSummary（`Ran 1 command` / `Read 1 file` / `Explored 1 search`），
+  // 单类别保留具体短语。
   if (counts.total === 1 && tools[0]) {
     const only = tools[0];
     const category = activityCategoryOf(only);
@@ -372,6 +376,7 @@ function ToolGroup({ entries }: { entries: GroupEntry[] }): JSX.Element {
     <ToolSummary
       lead={activityLeadKind(counts)}
       summary={formatActivitySummary(counts)}
+      breakdown={formatActivitySummary(counts, 'expanded')}
       groupSummary={groupSummary}
       failed={counts.failed}
       rows={rows}
@@ -499,6 +504,13 @@ function ActivityWindow({
   const revealed = entries.filter(
     (e): e is ThinkMsg => e.kind === 'thinking' && isThinkOpen(e.id) && !tailIds.has(e.id),
   );
+  /** 带图工具（`read_image` / `generate_image` / MCP 截图）：活动组尚未收口期间，
+   *  缩略图仍就地可见（与改前同体验）；组一收口就随摘要/行级折叠收起。
+   *  这样既满足「完成后随工具调用一起折叠」，又不会让运行中的图整整一个回合消失
+   *  （2026-11-03 红队审核 F1）。图片挂在 3 行定高活动窗**下方**，不参与开窗高度。 */
+  const imageEntries = entries.filter(
+    (e): e is ToolMsg => e.kind === 'tool_call' && hasToolImages(e),
+  );
   // 图标与进行态动词同源（activityLeadKind）：有命令走 shell（Running），否则 explore（Exploring）。
   const verb = activityLeadKind(counts) === 'shell' ? 'Running' : 'Exploring';
   return (
@@ -558,6 +570,12 @@ function ActivityWindow({
       {/* 兜底：被展开的思考行已滚出尾部视窗（不在 tail 内）时，正文仍渲染到视窗下方。 */}
       {revealed.map((r) => (
         <ThinkingRevealWindow key={r.id} text={r.text} streaming={r.streaming} tone="ink-faint" textClassName="text-[12.5px]" />
+      ))}
+      {/* 带图工具缩略图：组仍在活动态 → 图片就地可见；组收口后由摘要/行级折叠接管。 */}
+      {imageEntries.map((e) => (
+        <div key={`tool-images-${e.id}`} className="mt-1">
+          <ToolImages images={e.content?.images} />
+        </div>
       ))}
     </div>
   );
@@ -647,8 +665,9 @@ function CompactRow({
   );
 }
 
-/** 完成态摘要行：图标 + 概览（按类别计数），点击展开完整历史。
- *  展开区按「折叠后的行」渲染：思考 → ThinkingBlock、×N → SnapshotRun、
+/** 完成态摘要行：图标 + 概览（折叠态短语 / 多类别调用数），点击展开完整历史。
+ *  展开区顺序：共享分类明细（breakdown）→ 可选引擎摘要 → 原有导轨明细。
+ *  导轨按「折叠后的行」渲染：思考 → ThinkingBlock、×N → SnapshotRun、
  *  命令 → ShellCard（含输出查看）、其余 → ToolLine。
  *
  *  摘要行 chrome 已收口到桌面流内核 `./stream/ActivityGroupSummary`（与子代理转录
@@ -658,6 +677,7 @@ function CompactRow({
 function ToolSummary({
   lead,
   summary,
+  breakdown,
   groupSummary,
   failed,
   rows,
@@ -669,6 +689,8 @@ function ToolSummary({
   /** 图标来源（activityLeadKind）：有命令 shell，否则 explore。 */
   lead: 'shell' | 'explore';
   summary: string;
+  /** 展开态分类明细（共享 `formatActivitySummary(..., 'expanded')`）。 */
+  breakdown: string;
   groupSummary?: string;
   failed: number;
   rows: ToolRowData[];
@@ -682,6 +704,7 @@ function ToolSummary({
     <ActivityGroupSummary
       icon={<Icon size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />}
       summary={summary}
+      breakdown={breakdown}
       summaryClassName="text-ink-faint transition group-hover:text-ink-soft"
       failed={failed}
       groupSummary={groupSummary}

@@ -115,10 +115,18 @@ describe('SessionPage · 引导中可撤回 steer', () => {
     host.remove();
   });
 
-  async function renderPage(): Promise<void> {
+  async function renderPage(onRender?: React.ProfilerProps['onRender']): Promise<void> {
     root = createRoot(host);
     await act(async () => {
-      root!.render(<SessionPage sessionId={SID} />);
+      root!.render(
+        onRender ? (
+          <React.Profiler id="steer-test" onRender={onRender}>
+            <SessionPage sessionId={SID} />
+          </React.Profiler>
+        ) : (
+          <SessionPage sessionId={SID} />
+        ),
+      );
     });
     await flush();
   }
@@ -272,5 +280,58 @@ describe('SessionPage · 引导中可撤回 steer', () => {
     releaseSnapshot();
     await flush();
     expect(useRemoteStore.getState().queues[SID] ?? []).toHaveLength(0);
+  });
+
+  it('快照补泡触发钉底时，不覆盖滚动事件刚判定的离底态', async () => {
+    seed({ synced: true, steering: false, steerAcked: false });
+    const base = callSpy.getMockImplementation()!;
+    let steered = false;
+    callSpy.mockImplementation((method: string, ...args: unknown[]) => {
+      if (method === 'session.steerQueued') {
+        steered = true;
+        return Promise.resolve({ ok: true });
+      }
+      if (method === 'session.getQueued' && steered) return Promise.resolve({ sessionId: SID, items: [] });
+      return base(method, ...args);
+    });
+    let commits = 0;
+    await renderPage(() => {
+      commits += 1;
+    });
+
+    const scroller = host.querySelector('.session-scroll') as HTMLElement;
+    expect(scroller).toBeTruthy();
+    let scrollTop = 1340;
+    let pinWrites = 0;
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => 2000 });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => 600 });
+    Object.defineProperty(scroller, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: () => {
+        pinWrites += 1;
+        scrollTop = 1340;
+        scroller.dispatchEvent(new Event('scroll'));
+      },
+    });
+
+    await act(async () => {
+      scroller.dispatchEvent(new Event('scroll'));
+    });
+    expect(findButton('回到底部'), '前置条件：真实滚动事件必须先把页面判为离底').toBeTruthy();
+
+    await act(async () => {
+      findButton('引导')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    commits = 0;
+    await act(async () => {
+      useRemoteStore.setState({ streamBySession: { [SID]: { turnId: 1, text: 'steer 后新到的正文', ended: true } } });
+    });
+
+    expect(host.textContent).toContain('steer 后新到的正文');
+    expect(pinWrites, '前置条件：流式更新必须真实触发钉底写入').toBeGreaterThan(0);
+    expect(commits, '正文上屏与滴漏对齐外，不得再叠加 atBottom 往返提交').toBe(2);
+    expect(findButton('回到底部'), '滚动事件已判离底后，钉底 effect 不得再无条件写回 true').toBeTruthy();
   });
 });

@@ -1,5 +1,5 @@
 # 4.4 Composer（输入区）
-- **主对话列横向同轴对齐与列壳单一真源（2026-11-02，功能设计遗漏收口，契约 111 改写 + 契约 80 强绑定，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：输入框外框为 `rounded-modal`（$R = 24\text{px}$）时，**圆弧转水平直线的切点左右恒为 $[cardLeft + R,\; cardRight - R]$**，输入框内部（placeholder / 正文 / 底栏首位图标）、上方行条、待答审批浮层、吸顶提问胶囊与主对话内容列必须全部对齐该端点。历史坑：`5fd8cba` 把外框由 16px 升到 24px 后切点内移 8px，而 `ChipInput` 的 `px-4`（含边框 17px）与底栏 `pl-[9px]`（图标左缘 17px）未联动，契约 111 又把「X=16px」写死 → 7px 错位；`ChatView` 比 `Composer` 少一层外层 24px 包裹（宽屏靠 `768 − 48 = 720` 巧合掩盖）+ 4px 纵向滚动条未补偿 → 窄列 / 长对话再外溢 20~24px。收口：新增 `src/renderer/src/components/chatColumnLayout.ts` 作为**唯一真源**（`CHAT_OUTER_GUTTER` / `CHAT_SCROLLER_GUTTER` = `pl-6 pr-5 [scrollbar-gutter:stable]` / `CHAT_SCROLL_OVERLAY_GUTTER` / `CHAT_CARD_FRAME` / `CHAT_CONTENT_COLUMN` / `COMPOSER_INPUT_PX` = `px-[23px]` / `COMPOSER_BAR_PL` = `pl-4` / `COMPOSER_TOP_RAILS_MX` = `mx-6`），`ChatView` / `Composer` / `QuestionPin` / `PermissionSheet` 全量消费；`TopRails` 以 `mx-6 -mb-px border-b-0` 与输入框共享 1px 顶边框，左右竖线正落切点。**新增控件或浮层时严禁手拼 `max-w-3xl` / `px-*`，必须走同源常量**。回归锚点 `ChatColumnAlign.test.tsx`：挂载真实 `<ChatView />`，在 `1100px` 长 / 短对话、`790px` 过渡列、`680px` 窄列四象限联立断言六层级 0px 残差（契约 203 已做改坏变红自检）。
+- **主对话列横向同轴对齐与列壳单一真源（2026-11-02，功能设计遗漏收口，契约 111 改写 + 契约 80 强绑定，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：输入框外框虽为 `rounded-modal`（$R = 24\text{px}$），但在 $x = 16\text{px}$ 处圆弧距顶边平直落差仅 $1.3\text{px}$（视觉落平切点正是 $16\text{px}$ 处）；输入框内部（placeholder / 正文 / 底栏首位图标）、上方 TopRails 行条、待答审批浮层、吸顶提问胶囊与主对话内容列必须全部对齐该 16px 视觉切点。历史演进与踩坑：`5fd8cba` 把外框由 16px 升到 24px；改动前 `ChipInput` 的 `px-4`（16px + 1px 边框 = 17px）与底栏 `pl-[9px]`（图标在 17px）本已落在视觉切点上，错位根因在上面对话区 `ChatView` 的 `contentRef` 误用了 `px-6`（24px，过度内缩）且少一层外层包裹，右侧细滚动条 4px 又未对称补偿导致正文内缩 5~6px（窄列外溢 20~24px）；此前初次修复犯了教条主义错误，误把输入框文字推到 24px（`px-[23px]`），用户实测指出“收进去太多了、placeholder 改之前是对的”。现彻底确立以 16px 视觉切点为唯一基准：新增 `src/renderer/src/components/chatColumnLayout.ts` 作为**唯一真源**（`CHAT_OUTER_GUTTER` = `px-6` / `CHAT_SCROLLER_GUTTER` = `pl-6 pr-5 [scrollbar-gutter:stable]` / `CHAT_SCROLL_OVERLAY_GUTTER` / `CHAT_CARD_FRAME` / `CHAT_CONTENT_COLUMN` = `mx-auto w-full max-w-3xl px-4` 净宽 736px / `COMPOSER_INPUT_PX` = `px-4` / `COMPOSER_BAR_PL` = `pl-[9px]` / `COMPOSER_TOP_RAILS_MX` = `mx-4`），`ChatView` / `Composer` / `ComposerExpandShell` / `QuestionPin` / `PermissionSheet` 全量消费；`TopRails` 以 `mx-4 -mb-px border-b-0` 与输入框共享 1px 顶边框，左右竖线正落 16px 切点。**新增控件或浮层时严禁手拼 `max-w-3xl` / `px-*`，必须走同源常量**。回归锚点 `ChatColumnAlign.test.tsx`：挂载真实 `<ChatView />`，在 `1100px` 长/短对话、`790px` 过渡列、`680px` 窄列四象限联立断言七层级 0px 残差（契约 203 已做改坏变红自检）。
 - **桌面行条内部左轴单一真源与几何/源码门禁（2026-11-03，功能设计遗漏收口，契约 256 强绑定，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：用户截图报「文件变更里面左侧还是超出了左侧边界」。根因不是少写一个 `pl-5`，而是「对齐」被当成元素属性来守：契约 256 是散文、长期未绑定；契约 492 的行条壳只在移动端落地，桌面 6 条行条各自手写 header/list，左轴出现 12/22/34/52 等手写值；既有测试只断言右侧 `pr-8` 类名，左侧无锚点。收口：新增 `src/renderer/src/components/railLayout.ts` 单一真源（`RAIL_HEADER_ROW` / `RAIL_HEADER_BTN` / `RAIL_LIST` + 右槽/紧凑右缘 / `RAIL_LIST_ROW` / `RAIL_LEAD_ICON_SLOT` + `RAIL_LEAD_GAP` / `RAIL_HINT_AFTER_LEAD_ICON` / `RAIL_HINT_AFTER_ICON` + 数值常量）；**不是全桌面统一 32px**，按各行条前导槽定绝对值：ChangesBar 32/32、PlanWidget 32/32（14px 图标槽 + 6px 间距）、ShadowGitRail 标题/提示 52（chevron 后还有 12px 盾牌）、BackgroundRail 36（16px 图标 + 8px 间距）、QueuePanel 保持 19px 槽 / 31px 契约口径、RaceStatusPill 58 与 TowerRail 52 显式豁免。门禁：`src/renderer/src/test-utils/railAlignment.ts` 注册表 + `RailAlignment.test.tsx` 几何断言（从真实 DOM 的 `[data-rail-title]` 累加前导图标宽度、逐 `<ul>` 断言标题/清单/提示同列与右侧槽）+ `test/conformance/rails.conformance.test.ts`（剥注释、去 import 后判真实接线；import-only / comment-only 反例；所有 `from './railLayout'` 的组件必须登记；豁免集合封闭）。契约 256 登记强绑定（4 verify + 9 owner）。附带修复 `TopRails` 的 `anyRailSlotActive` 空壳守卫（契约 492 ②）。回归锚点：`RailAlignment.test.tsx`、`BackgroundRail.test.tsx`、`EditCard.align.test.tsx`、`rails.conformance.test.ts`。验证：定向 10 文件 80 例 + Composer 22 文件 85 例全绿；`typecheck:web` tsc 0 错、`typecheck:tests` 通过、oxlint 0；按契约 417 未跑全量。**待用户实测**：展开文件变更 / 待办 / 影子 git 判拒 / 后台任务详情，确认左缘与标题首字同列。
 - 功能条布局（左→右）：引擎图标 → ＋ 附件 → 权限（✋/🛡️/🔥）→ 📋 计划（纯图标修饰开关，无文字）→ ⚡Swarm → 🏇Race → 🎯Goal ｜ 模型 → 思考深度（codex/opencode/omp/kimi/claude）→ 上下文圆环 → 展开 → 发送
 - **底栏模式开关单项精确识别收起与平滑动效（2026-09-10，功能设计遗漏与响应式交互收口）**：废除此前将低频与模式开关粗暴一刀切打包收纳及硬编码 `max-w-[100px]` 强行截断模型名的缺陷，重构为：① **自适应模型名称保护**：彻底移除 `max-w-[100px]`，采用 Flex 弹性流与 `max-w-[min(280px,44vw)]`，保证底栏在有空余空间时完整舒展呈现模型名称（如 `GLM-4-Plus`），不再误显 `GL...` 等人造省略号；② **单项精确识别收纳阶梯**：按留存优先级（Plan > Permission > Swarm > Race > Goal）逐个精确识别收起进 `+` 菜单（Goal < 530px、Race < 490px、Swarm < 450px、Permission < 410px、Plan < 370px；极限收窄时退避 ContextRing < 330px 与 Effort < 280px）；③ **`AnimatedBarItem` 200ms 平滑动效**：每个外置开关均由该组件包装，在宽度变窄收起或拉宽展开时，协同平滑过渡宽度（max-w）、不透明度（opacity）与缩放（scale），并以 `-mr-1.5` 抵消父级 `gap-1.5` 杜绝幽灵间隙；④ **`AddMenu` 逐项呈现与激活微标**：下拉菜单仅按需收录真正折叠进来的模式项，当折叠项中有生效中模式时，`+` 按钮右上角展示金色微标提醒。
@@ -213,27 +213,28 @@
 - **移动端（`mobile/src/hooks/useComposerExpand.ts` / `ComposerExpandShell.tsx`）**：单实例 `<textarea>` 原位上浮，底栏操作区与语音输入 100% 复用；`pointerdown` 防失焦确保软键盘全程常驻；系统返回手势（`useBackIntercept`，契约 59）优雅收起。
 
 ### 2. 平滑阻尼高度过渡与软键盘瞬移同频（契约 507）
-用户反馈原地上浮重构后展开与收起为布尔值瞬切，缺乏平滑过渡；同时明确要求「软键盘弹出收起必须保持瞬移零迟滞」。
+用户反馈原地上浮重构后展开与收起为布尔值瞬切，缺乏平滑过渡；同时明确要求「软键盘弹出收起必须保持瞬移零迟滞」，以及「输入框上浮不应该改变其他内容的状态，只是把其他内容盖住；收起后文件改动等 rail 不应重新出现并闪烁」。
 
-- **四态状态机（`deriveComposerExpandPhase`）**：
-  覆盖 `collapsed ↔ expanding ↔ expanded ↔ collapsing`，严格支持动画途中随时反向打断（如展开中途点收起，立即从当前半空像素高度与透明度反向平滑回落，零闪断、零位置跳跃）。
-- **底栏锚定 + 像素高度精确插值**：
-  - 展开与收起动画期间，外层 slot 保持 `bottom: 0; max-height: 100%` 锁定底边（契约 139 平滑阻尼减速曲线 `cubic-bezier(0.32, 0.72, 0, 1)`，时长按行程高度差在 210ms ~ 300ms 自适应）；
-  - 同步挂载 `data-composer-measure="1"` 瞬时无约束测得自然收缩高度（含正文多行内容与图片附件草稿），作为精确的插值起点或终点；收起期间编辑框保持 `flex: 1 1 0%` 随外框等比平滑收缩，落定瞬间与静态文档流实现 0px 无缝契合。
+- **周边内容（TopRails 等）原位零卸载与纯样式层叠覆盖**：
+  输入框原地上浮本质是卡片自身与半透明遮罩在纵向上覆盖住底层内容。移除原先 `{!floating && topRails}` 条件卸载逻辑，`topRails` 全程作为底层静态流保持在 DOM 中不动；等高占位盒（`placeholderRef`）仅承接输入卡片自身收缩高度，上浮时仅由半透明背景遮罩与输入卡片（桌面 `z-30` / 移动 `z-20`）向上滑升自然盖住底下的 `topRails` 与历史消息流，收起回落自然显露，彻底根除移动端行条 `.rail-in` 入场动画重播闪烁与桌面端已展开列表的折叠态丢失。
+- **双 `requestAnimationFrame` 首帧提交机制**：
+  对齐仓库 `HeightMorph` 范式：`useLayoutEffect` 首帧只锁定起始像素高度与遮罩透明度（`transition: none`），经双 `requestAnimationFrame` 确保起始帧真实提交给 GPU 合成层后，再挂上阻尼减速曲线 `cubic-bezier(0.32, 0.72, 0, 1)` 推向目标高度（大跨度行程时长按高度差在 240ms ~ 360ms 自适应，`deltaPx / 8`）；动画期间冻结父级软折行测量，杜绝同帧切换 `position: static ↔ absolute` 吃掉过渡或重排打断。
+- **移动端失焦展开软键盘唤醒平滑衔接**：
+  从失焦态（如 `＋ -> 放大输入框`）点击展开唤醒软键盘时，首段目标先按键盘弹起后的预估高度（`liveHostH * 0.56`）推进，待软键盘瞬移到位后由 `ResizeObserver` 无缝衔接精确高度（外接键盘未弹软键盘则 130ms 后平滑升满全屏）；既杜绝被晚到的软键盘顶边截断吃掉动画，又消除先冲高再回弹的二次抖动。静止 `expanded` 与 `collapsed` 态清空内联 `height` / `transition`，软键盘后续开合保持 0ms 瞬移不变。
+- **桌面端精准绝对定位内缩**：
+  floating 状态下采用 `left: 24, right: 24, bottom: 20`（落定 expanded 态 `top: 8`，最大高 `calc(100% - 28px)`），完美贴合列几何与切点；落定态与收缩态清空内联尺寸，窗口与右侧面板缩放保持 0ms 瞬时跟随。
 - **独立毛玻璃遮罩层**：
   将 `backdrop-blur` 从 slot 容器剥离至同级独立的 `[data-composer-backdrop]` 节点，动画期仅对合成透明度 `opacity` 做淡入淡出（0 ↔ 1），避免逐帧缩放引发模糊纹理高频重光栅（契约 462），并根除祖先 `backdrop-filter` 对内部 `fixed` 弹层包含块的劫持。
-- **软键盘瞬移零延迟保持**：
-  - 静止收缩态（回车撑高）与落定后的 `expanded` 态（纯 `absolute inset-0`，清空内联 `height` 与 `transition`）均**零过渡属性**；
-  - 软键盘弹出/收起、窗口拖拽及右侧面板开合触发的视口高度变化全程 0ms 原生瞬时跟随；
-  - 展开动画过程中若软键盘突然弹出收缩宿主高度，`ResizeObserver` 同帧动态重定向目标高度，底边始终紧贴键盘顶边平滑入位。
 
 ### 3. 验证与回归锚点
 - 定向测试覆盖：
-  - 桌面端 `src/renderer/src/components/Composer.expandCaret.test.tsx`（光标落点保真、文件胶囊拓扑保真、4 行浮现展开按钮、双向阻尼过渡动画与半途反向打断）；
+  - 桌面端 `src/renderer/src/components/Composer.expandCaret.test.tsx`（光标落点保真、文件胶囊拓扑保真、4 行浮现展开按钮、双 rAF 双向阻尼过渡动画、半途反向打断与 TopRails 全程原位零卸载零闪烁）；
   - 桌面端 `src/renderer/src/components/Composer.expandAttachments.test.tsx`（图片附件、灯箱分级 Esc 拦截、粘贴图片）；
-  - 移动端 `mobile/src/pages/SessionPage.expand.test.tsx`（单实例复用、底栏发送自收起、双收起按钮、自适应高度、落点继承、图片缩略图、双向阻尼过渡与软键盘瞬移不变）；
+  - 移动端 `mobile/src/pages/SessionPage.expand.test.tsx`（单实例复用、底栏发送自收起、双收起按钮、自适应高度、落点继承、图片缩略图、双 rAF 阻尼过渡、TopRails 原位零卸载与软键盘瞬移不变）；
   - 移动端 `mobile/src/pages/SessionPage.photo.test.tsx`、`SessionPage.voice.test.tsx`（相册唤起与语音输入闭环）；
   - 共享层 `src/shared/composerExpand.test.ts`（四态状态机流转、行数阈值扫描、落点夹紧、时长计算）；
-- 契约 203 能红自检：故意破坏状态推导与过渡清理，测试精确转红，还原后全绿。
-
+- 真实 Chromium 逐帧采样实证：
+  - 桌面端（宽窗口 `1000×640`）：`left=116, right=884, bottom=620` 全程 0px 偏移；展开 `top` 逐帧单调上滑 `464 → 401 → 322 → 221 → 133 → 88 → … → 8`，收起逐帧单调回落 `8 → 71 → 150 → 251 → 339 → … → 464`；`#d-rail` 全程同一 DOM 节点且 0px 位移；
+  - 移动端（粗指针触屏模拟 + 80ms 延迟唤醒 300px 软键盘）：卡片高度跨越软键盘弹出时刻全程严格单调递增 `94 → 131 → 178 → 239 → 289 → 313 → 331 → 353 → 366`（无截断、无回弹），收起 `366 → 325 → 272 → 205 → 157 → … → 94`；`#m-rail` 全程同一 DOM 节点零卸载。
+- 契约 203 能红自检：故意破坏状态推导、过渡清理或改回 `{!floating && topRails}`，测试精确转红，还原后全绿。
 > [← 返回总览](../index.md)

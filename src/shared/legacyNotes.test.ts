@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isLegacyFileLinkNote, isLegacyTransientNote } from './legacyNotes';
+import { isLegacyFileLinkNote, isLegacyStrippedNote, isLegacyTransientNote } from './legacyNotes';
 
 describe('isLegacyFileLinkNote（文件报错公告加载期剥离判据）', () => {
   it('精准命中用户截图中的「在工作区内找不到文件: ...」及全角冒号变体', () => {
@@ -106,5 +106,29 @@ describe('isLegacyTransientNote（瞬态操作反馈公告加载期剥离判据�
     expect(isLegacyTransientNote('帮我看看为什么显示 导出失败：磁盘已满 这条提示')).toBe(false);
     expect(isLegacyTransientNote('为什么会出现「切换模型失败」？')).toBe(false);
     expect(isLegacyTransientNote('')).toBe(false);
+  });
+});
+
+describe('isLegacyStrippedNote（加载期剥离总判据）', () => {
+  const MOUNTED =
+    'xd://: mounted mcp__chrome_devtools_click, mcp__chrome_devtools_close_page, ' +
+    'mcp__chrome_devtools_drag, mcp__chrome_devtools_emulate';
+
+  it('★ 引擎内部工具面状态回显（omp xd://: mounted）纳入剥离 —— 历史 46 份残留自愈', () => {
+    expect(isLegacyStrippedNote(MOUNTED)).toBe(true);
+    expect(isLegacyStrippedNote('xd://: unmounted mcp__chrome_devtools_click')).toBe(true);
+    // 三族合一：原有两族判据仍生效（防止 union 改动把旧族挤掉）。
+    expect(isLegacyStrippedNote('在工作区内找不到文件: a.ts')).toBe(true);
+    expect(isLegacyStrippedNote('⚠ 切换模型失败：model not available')).toBe(true);
+  });
+
+  it('保留面不变：会话事实类公告与普通系统公告不剥离', () => {
+    expect(isLegacyStrippedNote('赛马成果已人工放行交付（最终方案 v1）。')).toBe(false);
+    expect(isLegacyStrippedNote('🔀 额度耗尽，已自动切换账号：a → b，正在继续任务…')).toBe(false);
+    expect(isLegacyStrippedNote('⚠ 上下文已满且自动压缩失败，排队消息未发送，请手动压缩后重试。')).toBe(false);
+    expect(isLegacyStrippedNote('后台任务已完成：运行测试')).toBe(false);
+    // 用户正文引用这条公告（不在开头）不受影响。
+    expect(isLegacyStrippedNote(`请解释 ${MOUNTED} 是什么意思`)).toBe(false);
+    expect(isLegacyStrippedNote('')).toBe(false);
   });
 });

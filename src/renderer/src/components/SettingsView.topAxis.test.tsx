@@ -104,4 +104,20 @@ describe('SettingsView 顶部轴线对齐', () => {
     expect(title!.textContent).toBe('快捷键');
     expect(title!.parentElement?.className).toContain('pt-[17px]');
   });
+
+  it('侧栏搜索框放大镜图标左偏移为 left-1（size=15），与导航首列图标纵向轴线（X=23.5px）对齐，输入框左内边距为 pl-[29px] 与导航文本同线', () => {
+    act(() => root.render(<SettingsView />));
+
+    const searchInput = container.querySelector<HTMLInputElement>('aside input');
+    expect(searchInput, '未找到 aside 搜索输入框').toBeTruthy();
+    expect(searchInput!.className).toContain('pl-[29px]');
+    expect(searchInput!.className).not.toContain('pl-8');
+
+    const searchIcon = searchInput!.parentElement?.querySelector('svg');
+    expect(searchIcon, '未找到搜索图标').toBeTruthy();
+    expect(searchIcon!.getAttribute('width')).toBe('15');
+    expect(searchIcon!.getAttribute('height')).toBe('15');
+    expect(searchIcon!.className.baseVal || searchIcon!.getAttribute('class')).toContain('left-1');
+    expect(searchIcon!.className.baseVal || searchIcon!.getAttribute('class')).not.toContain('left-2.5');
+  });
 });

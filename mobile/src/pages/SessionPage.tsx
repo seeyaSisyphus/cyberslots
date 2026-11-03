@@ -109,7 +109,7 @@ const TerminalOverlay = lazy(() => import('../components/TerminalOverlay'));
 import SideChatOverlay from '../components/SideChatOverlay';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useAnchoredPopup } from '../hooks/useAnchoredPopup';
-import { useBackIntercept } from '../hooks/useBackIntercept';
+import { replaceSessionRoute, useBackIntercept, useSessionSearchReturn } from './sessionSearchReturn';
 import { useDripText } from '../hooks/useDripText';
 import { useTurnCosts } from '../hooks/useTurnCosts';
 import { useLinger } from '../hooks/useLinger';
@@ -1296,6 +1296,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const steerCancelCapable = runtime?.capabilities?.steerCancel === true;
   const isPlan = !!(runtime?.modes?.planMode ?? session?.planMode);
 
+  const returnFromSession = useSessionSearchReturn(sessionId, effectiveArchivedView);
+
   const handleArchivedRestore = async (): Promise<void> => {
     if (archivedBusy) return;
     setArchivedBusy(true);
@@ -1314,8 +1316,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     setArchivedBusy(false);
     if (ok) {
       setConfirmArchivedDelete(false);
-      history.replaceState(null, '', '#archive');
-      window.dispatchEvent(new HashChangeEvent('hashchange'));
+      returnFromSession({ replace: true });
     }
   };
 
@@ -3402,8 +3403,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         showToast(isZh ? '已创建新会话' : 'New session created');
         // 切换引擎生成新会话时以 replaceState 覆盖当前主会话历史，
         // 确保后续按手机系统返回键时直接回到首页，而不会回溯到上一个主对话。
-        history.replaceState(null, '', `#session/${r.newSessionId}`);
-        window.dispatchEvent(new HashChangeEvent('hashchange'));
+        replaceSessionRoute(sessionId, r.newSessionId);
       }
     } catch (err) {
       // 失败原因必须透传：预检通过后 fork 期间历史可能又增长，主进程闸门会在
@@ -3487,8 +3487,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       showToast(t('forkChatCreated'));
       // fork 创建新分支时以 replaceState 覆盖当前主会话历史，
       // 确保后续按手机系统返回键时直接回到首页，而不会回溯到上一个主对话。
-      history.replaceState(null, '', `#session/${r.sessionId}`);
-      window.dispatchEvent(new HashChangeEvent('hashchange'));
+      replaceSessionRoute(sessionId, r.sessionId);
     } catch {
       showToast(t('forkChatFailed'));
     } finally {
@@ -4982,7 +4981,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (jumpLockRef.current.active) return; // 定位事务独占滚动写入权（写 scrollTop 会腰斩平滑滚动）
     if (stickToBottomRef.current && !touchActiveRef.current && !userInterruptRef.current && !upwardGestureRef.current) {
       el.scrollTop = el.scrollHeight;
-      setAtBottom(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shown, sending, enqueuing, turnBusy]);
@@ -5583,7 +5581,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         <button
           onClick={() => {
             haptics.impact('light');
-            location.hash = effectiveArchivedView ? '#archive' : '#home';
+            returnFromSession();
           }}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
           aria-label="返回首页"

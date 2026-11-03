@@ -208,3 +208,21 @@ if (inPlace) {
 ### 5. 沉淀规范与防线
 在根目录 `AGENTS.md`【移动端无硬线/无生硬嵌套框一体化规范】第 69 条中明确立下强制契约：
 > 切换引擎（`forkToEngine`）派生新会话前必须将原会话输入框正文草稿（`drafts`）与图片附件（`draftImages`）无损复制迁移至新会话，原会话草稿原位保留，杜绝切引擎后输入框清空造成用户打字与配图丢失。
+
+## 七、切换引擎弹层复用 EnginePicker（2026-11-03）
+
+### 1. 背景与判据
+手机端会话内切换引擎弹层此前在 `SessionPage.tsx` 手写了一套独立的引擎网格：DSH 的 4 个模式复用了与一级引擎相同的实心边框与字号，视觉上成为「4 个无图标的假引擎块」混在一级引擎里；`col-span-2` 强跨两列在奇数位后留下半行空洞，模式组与下方引擎零分隔、白卡内再套 11 个实线小盒，且浮层限宽 `300px` 把 `Claude Code` 截断。用户提出「是否可以复用新建对话里的组件」，属「同一套引擎/模式选择只规划了新建对话一处、会话内动作面板另写第二套」的功能设计遗漏收口。
+
+### 2. 落地
+- **公共动作型包装（`mobile/src/components/EnginePicker.tsx` 的 `EngineSwitchPicker`）**：直接复用 `EnginePicker` 三列定宽引擎网格与 DSH 模式附翼；弹层每次打开把选中引擎复位为当前会话引擎（`open` 上升沿），关闭重开不残留上一次悬停态；预检 / fork 在途统一传 `disabled` 禁用全部引擎与模式胶囊。
+- **交互路径统一为「叶子项点按即切」**：点非 DSH 引擎一步触发 `requestEngineSwitch(id)`；点 DSH 只把滑块移到 DSH 并平滑展开底部模式条（有可用模式时；不发起 RPC），点任一模式即以 `'dsh' + agentPreset` 预检并 fork；当前会话已是 DSH 时打开即展开附翼，并按 `session.agentPreset`（真实生效值）高亮，未回填时不猜默认。
+- **浮层几何（`mobile/src/pages/SessionPage.tsx`）**：`enginePopupStyle` 的 `maxWidth` 由 `300` 放宽到 `min(420, 100vw - 16)`，与底部输入卡左右齐平，三列网格与模式行完整排开；离场仍走 `useEnterLeave` 的 `pop-out`，遮罩点击关闭不变。
+- **网格按钮边距归正（`mobile/src/components/EnginePicker.tsx`）**：网格按钮补挂 `inline-flex w-fit` 并以 `ResizeObserver` 实时感知 `el` 几何更新；根除 WebKit 布局下 `omp` 等末列按钮被拉伸至全列宽导致的选中白底边框左右 padding 不对称（左 10px、右 31px 畸变彻底归正为两端严格 10px 对称）。
+- **全场景 100% 元素同构与四模式单行自适应（2026-11-03 追加，契约 265 修订）**：附翼全场景常驻保留金色小鲸鱼图标与「模式」标签（杜绝元素差异引发认知割裂）；Segmented 开启 `dense`（`px-1 py-1 text-[11px] gap-1`）紧凑档，四档模式在 337px 视口下自适应单行排齐不换行。
+- **模式说明小字全端移除（2026-11-03 追加）**：删除 `EnginePicker` 的 `dshPresetDisplay` 说明渲染与 `hidePresetDescription` 开关，新建对话、自动任务、切引擎三处都只留模式名胶囊；生效态一律看 `Segmented` 的 `aria-pressed` / 滑块高亮。用户裁决：面向专业用户，模式名已自解释，无需额外说明与指示符。
+
+### 3. 关键文件与验证
+- 文件：`mobile/src/components/EnginePicker.tsx`、`mobile/src/components/Segmented.tsx`、`mobile/src/pages/SessionPage.tsx`、`mobile/src/components/EnginePicker.test.tsx`、`mobile/src/components/Segmented.test.tsx`、`mobile/src/pages/HomePage.dshMode.test.tsx`、`mobile/src/components/CronSheet.dshPreset.test.tsx`、`mobile/src/pages/SessionPage.forkBack.test.tsx`。
+- 定向 5 文件 / **50 例全绿**；`npm run typecheck` 四配置 + 静态门全绿；`npm run build:mobile` 成功；真实 Chromium + 生产 CSS 探针：弹层卡片宽 `374 / 344 / 337px` 下四档模式按钮 `top` 全部相等、轨道无换行、omp 按钮与滑块尺寸严格吻合。按契约 417 **未跑全量**。
+- **待用户实测**：手机端重开新建对话与切引擎弹层（DSH 附翼均常驻小鲸鱼图标与「模式」标签，无说明小字，四模式单行排齐，选中 omp 时白底边框内边距两端严格对称）。

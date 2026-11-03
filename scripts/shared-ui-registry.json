@@ -75,6 +75,15 @@
       "copyRunTokens": 40
     },
     {
+      "name": "ActivitySummaryDetails",
+      "shared": "src/shared-ui/components/ActivitySummaryDetails.tsx",
+      "desktop": "src/renderer/src/components/stream/ActivitySummaryDetails.tsx",
+      "mobile": "mobile/src/components/ActivitySummaryDetails.tsx",
+      "exports": ["ActivitySummaryDetails"],
+      "wrapperBudget": { "lines": 4, "statements": 1, "tokens": 30 },
+      "copyRunTokens": 40
+    },
+    {
       "name": "RailDismissButton",
       "shared": "src/shared-ui/components/RailDismissButton.tsx",
       "desktop": "src/renderer/src/components/RailDismissButton.tsx",

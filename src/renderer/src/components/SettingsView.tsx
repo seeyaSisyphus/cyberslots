@@ -7,7 +7,7 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, CalendarDays, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, GitBranch, Globe, GripVertical, Info, Keyboard, Monitor, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Trash2, Wand2, X } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, CalendarDays, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, GitBranch, Globe, Info, Keyboard, Monitor, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Trash2, Wand2, X } from 'lucide-react';
 import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
 
@@ -183,11 +183,6 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'remoteHostSecret', 'remoteGenerateQr', 'remoteDevices', 'remotePushDevices',
   ],
 };
-
-/** 透明 1px 拖影 — 隐藏系统默认的半透明行快照（拖拽重排的视觉反馈
- *  改走 FLIP 实体位移，见引擎顺序列表）。 */
-const DRAG_BLANK_IMG = new Image();
-DRAG_BLANK_IMG.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
 export default function SettingsView(): JSX.Element | null {
   const t = useT();
@@ -475,10 +470,10 @@ export default function SettingsView(): JSX.Element | null {
           <button onClick={close} className="mb-3 flex items-center gap-2 rounded-lg px-1 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
             <ArrowLeft size={15} /> {t('back')}
           </button>
-            {/* 设置搜索 — 按分类标签 + 具体配置项词条过滤导航；内容区按真实
-                DOM 文本命中到具体行。Esc 在输入框内优先清空搜索而不是关设置。 */}
+            {/* 设置搜索 — 放大镜对齐首列轴线（23.5px），文本对齐左缘（41px）；
+                按分类+词条过滤。Esc 在框内优先清空。 */}
             <div className="relative mb-3">
-              <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint" />
+              <Search size={15} className="pointer-events-none absolute left-1 top-1/2 -translate-y-1/2 text-ink-faint" />
               <input
                 value={settingsQuery}
                 onChange={(e) => setSettingsQuery(e.target.value)}
@@ -496,7 +491,7 @@ export default function SettingsView(): JSX.Element | null {
                 }}
                 placeholder={t('settingsSearchPlaceholder')}
                 aria-label={t('settingsSearchPlaceholder')}
-                className="w-full rounded-lg border border-line bg-bg-panel py-1.5 pl-8 pr-7 text-ui outline-none transition placeholder:text-ink-faint focus:border-accent"
+                className="w-full rounded-lg border border-line bg-bg-panel py-1.5 pl-[29px] pr-7 text-ui outline-none transition placeholder:text-ink-faint focus:border-accent"
               />
               {settingsQuery && (
                 <button
@@ -3091,181 +3086,50 @@ function StorageUsageCard(): JSX.Element {
 
 function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngine: (id: EngineId) => void }): JSX.Element {
   const t = useT();
+  const engineOrder = useEngineOrder();
   const refreshEngineConfigsTracked = useChatStore((s) => s.refreshEngineConfigsTracked);
   const availability = useChatStore((s) => s.engineAvailability);
   const [snap, setSnap] = useState<EngineConfigsSnapshot | null>(null);
+
   useEffect(() => {
     void refreshEngineConfigsTracked().then((next) => {
       if (!next.stale) setSnap(next.snap);
     });
   }, [refreshEngineConfigsTracked]);
 
-  // 引擎列表顺序：拖拽排序 — 拖动中实时预览重排（FLIP 位移动画），
-  // 松手提交完整序列；取消（Esc/拖出）则弹回原序。
-  const engineOrder = useEngineOrder();
-  const [dragId, setDragId] = useState<EngineId | null>(null);
-  const [draft, setDraft] = useState<EngineId[] | null>(null);
-  const dropCommitted = useRef(false);
-  const rowRefs = useRef(new Map<EngineId, HTMLDivElement>());
-  const flipTops = useRef(new Map<EngineId, number>());
-  const order = draft ?? engineOrder;
-
-  /** 重排前先快照各行纵坐标 — 渲染后在 useLayoutEffect 里做 FLIP 反演位移。 */
-  const snapshotRows = (): void => {
-    flipTops.current.clear();
-    for (const [id, el] of rowRefs.current) flipTops.current.set(id, el.getBoundingClientRect().top);
-  };
-  useLayoutEffect(() => {
-    // FLIP：新位置先反向平移回旧位置，下一帧释放到 0 — 行以缓动曲线“让位”
-    // 而非瞬移。无快照时不动（仅拖拽/弹回引发的重排才有动画）。
-    for (const [id, el] of rowRefs.current) {
-      const prevTop = flipTops.current.get(id);
-      if (prevTop === undefined) continue;
-      const dy = prevTop - el.getBoundingClientRect().top;
-      if (!dy) continue;
-      el.style.transition = 'none';
-      el.style.transform = `translateY(${dy}px)`;
-      requestAnimationFrame(() => {
-        el.style.transition = 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1)';
-        el.style.transform = '';
-      });
-    }
-    flipTops.current.clear();
-  });
-
-  /** 拖到某行上方 → 把被拖引擎插到该行位置（预览序，未提交）。 */
-  const previewMove = (overId: EngineId): void => {
-    if (!dragId || dragId === overId) return;
-    const cur = draft ?? engineOrder;
-    const from = cur.indexOf(dragId);
-    const to = cur.indexOf(overId);
-    if (from < 0 || to < 0 || from === to) return;
-    const next = [...cur];
-    next.splice(from, 1);
-    next.splice(to, 0, dragId);
-    snapshotRows();
-    setDraft(next);
-  };
-  const commitDrag = (): void => {
-    if (draft && draft.join('|') !== engineOrder.join('|')) commit({ engineOrder: draft });
-    dropCommitted.current = true;
-  };
-  const endDrag = (): void => {
-    setDragId(null);
-    if (!dropCommitted.current && draft) {
-      // 未落在有效目标上（Esc/拖出窗口）→ 弹回原序（同样走 FLIP）。
-      snapshotRows();
-      setDraft(null);
-    }
-    dropCommitted.current = false;
-  };
-  // 提交后 settings 回到与预览序一致 → 静默释放 draft（无视觉跳变）。
-  useEffect(() => {
-    if (draft && !dragId && draft.join('|') === engineOrder.join('|')) setDraft(null);
-  }, [draft, dragId, engineOrder]);
-
-  /** 快照 → 安装态/版本（kimi/codex 无 CLI 探测，安装态用配置存在性近似，
-   *  版本号来自 npm 包/`--version` 探测；快照未到时回退 store 可用性，
-   *  undefined = 探测中）。 */
-  const statusOf = (id: EngineId): { installed?: boolean; version?: string } => {
-    if (!snap) return { installed: availability?.[id] };
-    switch (id) {
-      case 'codex':
-        return { installed: snap.codex.exists, version: snap.codex.version };
-      case 'kimi':
-        return { installed: snap.kimi.exists, version: snap.kimi.version };
-      case 'opencode':
-        return { installed: snap.opencode.installed, version: snap.opencode.version };
-      case 'omp':
-        return { installed: snap['omp'].installed, version: snap['omp'].version };
-      case 'claude':
-        return { installed: snap.claude.installed, version: snap.claude.version };
-      case 'dsh':
-        // 主进程 dsh 探测尚未填充时 snap.dsh 可能为 undefined — 防御性可选链。
-        return { installed: snap.dsh?.installed, version: snap.dsh?.version };
-      case 'pi':
-        // 主进程 Pi 探测尚未填充时 snap.pi 可能为 undefined — 防御性可选链。
-        return { installed: snap.pi?.installed, version: snap.pi?.version };
-    }
-  };
+  const statusOf = useCallback(
+    (id: EngineId): { installed?: boolean; version?: string } => {
+      if (!snap) return { installed: availability?.[id] };
+      switch (id) {
+        case 'codex':
+          return { installed: snap.codex.exists, version: snap.codex.version };
+        case 'kimi':
+          return { installed: snap.kimi.exists, version: snap.kimi.version };
+        case 'opencode':
+          return { installed: snap.opencode.installed, version: snap.opencode.version };
+        case 'omp':
+          return { installed: snap['omp'].installed, version: snap['omp'].version };
+        case 'claude':
+          return { installed: snap.claude.installed, version: snap.claude.version };
+        case 'dsh':
+          return { installed: snap.dsh?.installed, version: snap.dsh?.version };
+        case 'pi':
+          return { installed: snap.pi?.installed, version: snap.pi?.version };
+      }
+    },
+    [snap, availability],
+  );
 
   return (
     <div className="space-y-7">
-      <Section title={t('supportedEngines')}>
-        <div className="w-full space-y-1.5">
-          {engineOrder.map((id) => {
-            const { installed, version } = statusOf(id);
-            const off = installed === false;
-            return (
-              <button
-                key={id}
-                onClick={() => onOpenEngine(id)}
-                title={off ? t('engineNotInstalledHint') : undefined}
-                className={`flex w-full items-center gap-3 rounded-xl border border-line bg-bg-panel px-4 py-3 text-left transition hover:bg-bg-hover ${off ? 'opacity-55' : ''}`}
-              >
-                <EngineIcon engine={id} size={18} />
-                <span className="min-w-0 flex-1">
-                  <span className="block text-[13px] font-semibold">{ENGINE_LABELS[id]}</span>
-                  <span className="block truncate text-[11px] leading-5 text-ink-faint">{t(engineHintKey(id))}</span>
-                </span>
-                {installed === undefined ? (
-                  <BrandSpinner size={12} color="var(--accent)" />
-                ) : (
-                  <span className={`shrink-0 rounded-md px-1.5 text-[10px] ${installed ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'}`}>
-                    {installed ? `${t('setInstalled')}${version ? ` ${version}` : ''}` : t('engineNotInstalled')}
-                  </span>
-                )}
-                <ChevronRight size={14} className="shrink-0 text-ink-faint" />
-              </button>
-            );
-          })}
-        </div>
-      </Section>
-      {/* 引擎 CLI 版本与升级 — 紧接「支持的引擎」（同为「我有哪些引擎、什么状态」的语义），
-          排在拖拽排序之前：版本落后是比排序更该先被看见的事。 */}
-      <EngineCliVersionSection />
-      <Section title={t('engineOrder')} hint={t('engineOrderHint')}>
-        <div className="w-full max-w-md space-y-1" onDragOver={(e) => e.preventDefault()}>
-          {order.map((id, i) => {
-            const dragging = dragId === id;
-            return (
-              <div
-                key={id}
-                ref={(el) => {
-                  if (el) rowRefs.current.set(id, el);
-                  else rowRefs.current.delete(id);
-                }}
-                draggable
-                onDragStart={(e) => {
-                  setDragId(id);
-                  dropCommitted.current = false;
-                  e.dataTransfer.effectAllowed = 'move';
-                  // 隐藏系统拖影 — 行本体留在列表里随预览重排移动，
-                  // 观感是“实体在列表内滑动”而非半透明副本飘移。
-                  e.dataTransfer.setDragImage(DRAG_BLANK_IMG, 0, 0);
-                }}
-                onDragEnter={() => previewMove(id)}
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  commitDrag();
-                }}
-                onDragEnd={endDrag}
-                title={t('engineOrderDrag')}
-                className={`relative flex select-none items-center gap-2.5 rounded-lg border px-3 py-1.5 ${dragging
-                  ? 'z-10 cursor-grabbing border-accent/60 bg-bg-hover shadow-lg'
-                  : 'cursor-grab border-line bg-bg-input'
-                  }`}
-              >
-                <GripVertical size={13} className={`shrink-0 ${dragging ? 'text-accent' : 'text-ink-faint/60'}`} />
-                <span className="w-3 text-center text-[11px] tabular-nums text-ink-faint">{i + 1}</span>
-                <EngineIcon engine={id} size={14} />
-                <span className="flex-1 text-ui">{ENGINE_LABELS[id]}</span>
-              </div>
-            );
-          })}
-        </div>
-      </Section>
+      <EngineCliVersionSection
+        title={t('supportedEngines')}
+        hint={t('engineOrderHint')}
+        order={engineOrder}
+        onOrderCommit={(next) => void commit({ engineOrder: next })}
+        onOpenEngine={onOpenEngine}
+        statusOf={statusOf}
+      />
       {/* 跨引擎视角的兼容性诊断总卡（各引擎子页内另有单引擎过滤视图） */}
       <CompatAuditCard />
     </div>

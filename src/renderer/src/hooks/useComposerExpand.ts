@@ -97,14 +97,11 @@ export function useComposerExpand({
     prevAwaitingRef.current = awaitingApproval;
   }, [awaitingApproval]);
 
-  // 收缩态下实时更新软折行超阈值信号；展开态下冻结测量（此时高度已被 flex-1 拉满）。
+  // 收缩态下实时更新软折行超阈值信号；上浮/收起动画期与展开态冻结测量，避免打断高度插值。
   useLayoutEffect(() => {
     if (expanded) return;
-    const slotEl = slotRef.current;
-    const wasFloating = slotEl?.dataset.composerFloating === '1';
-    if (wasFloating && slotEl) slotEl.dataset.composerMeasure = '1';
+    if (slotRef.current?.dataset.composerFloating === '1') return;
     const over = readOverflowRef.current?.() ?? false;
-    if (wasFloating && slotEl) delete slotEl.dataset.composerMeasure;
     setScrollOverflow(over);
   }, [text, expanded]);
 
@@ -159,24 +156,30 @@ export function useComposerExpand({
   };
 }
 
+/** 桌面端上浮卡片相对会话列的上下内缩总和（top 8px + bottom 20px = 28px）。 */
+const DESKTOP_FLOAT_INSET_Y = 28;
+
 /**
  * 桌面端 Composer 原地上浮与收起高度插值状态机：
- * - 展开/收起期间通过 `bottom: 0` 锚定底栏，仅插值外层像素 `height` 与毛玻璃遮罩 `opacity`；
- * - 落定于 `expanded` 后清除内联 `height` 与 `transition`，交回纯 `inset-0`，保证窗口与右侧面板缩放 0ms 瞬时跟随；
- * - 支持动画途中反向打断、会话切换瞬时复位与减动效配置同步。
+ * - 周边内容（TopRails、消息流）原位不动、零卸载，上浮卡片纯靠层叠覆盖下方内容；
+ * - 首帧在 `useLayoutEffect` 锁定起始像素高度，经双 `requestAnimationFrame` 待首帧提交合成层后再挂 `transition` 推向目标高度，杜绝同帧切换 `position` 导致过渡被吞；
+ * - 落定于 `expanded` 或 `collapsed` 后清除内联 `height` 与 `transition`，保证窗口与右侧面板缩放 0ms 瞬时跟随。
  */
 export function useComposerFloatMotion(
   expanded: boolean,
   slotRef: RefObject<HTMLDivElement>,
+  outerRef: RefObject<HTMLDivElement>,
 ): {
   phase: ComposerExpandPhase;
   floating: boolean;
   backdropRef: RefObject<HTMLDivElement>;
+  placeholderRef: RefObject<HTMLDivElement>;
 } {
   const [visualPhase, setVisualPhase] = useState<ComposerExpandPhase>(() =>
     expanded ? 'expanded' : 'collapsed',
   );
   const backdropRef = useRef<HTMLDivElement>(null);
+  const placeholderRef = useRef<HTMLDivElement>(null);
   const phase = deriveComposerExpandPhase(expanded, visualPhase);
   const prevPhaseRef = useRef<ComposerExpandPhase>(phase);
 
@@ -216,16 +219,23 @@ export function useComposerFloatMotion(
       return h;
     };
 
-    const hostEl = slotEl.parentElement;
-    const hostHeight = hostEl ? hostEl.clientHeight : 0;
+    const hostEl = outerRef.current?.parentElement ?? slotEl.parentElement;
+    const rawHostHeight = hostEl ? hostEl.clientHeight : 0;
+    const expandedTargetH =
+      rawHostHeight > DESKTOP_FLOAT_INSET_Y ? rawHostHeight - DESKTOP_FLOAT_INSET_Y : 0;
+    const naturalH = measureNaturalHeight();
     const fromHeight = isExpanding
       ? prevPhase === 'collapsing'
         ? slotEl.getBoundingClientRect().height
-        : measureNaturalHeight()
+        : naturalH
       : prevPhase === 'expanded'
-        ? hostHeight
+        ? expandedTargetH
         : slotEl.getBoundingClientRect().height;
-    const toHeight = isExpanding ? hostHeight : measureNaturalHeight();
+    const toHeight = isExpanding ? expandedTargetH : naturalH;
+    if (placeholderRef.current && naturalH > 0) {
+      placeholderRef.current.style.height = `${naturalH}px`;
+    }
+
     const fromOpacity = isExpanding
       ? prevPhase === 'collapsing' && backdropEl
         ? getComputedStyle(backdropEl).opacity || '0'
@@ -251,7 +261,7 @@ export function useComposerFloatMotion(
       ? 0
       : computeComposerExpandDurationMs(toHeight - fromHeight, isExpanding, baseMs, maxMs);
 
-    if (durationMs <= 0 || hostHeight <= 0) {
+    if (durationMs <= 0 || expandedTargetH <= 0) {
       slotEl.style.transition = '';
       slotEl.style.height = '';
       if (backdropEl) {
@@ -270,19 +280,17 @@ export function useComposerFloatMotion(
       backdropEl.style.transition = 'none';
       backdropEl.style.opacity = fromOpacity;
     }
-    void slotEl.offsetHeight;
-
-    slotEl.style.transition = `height ${durationMs}ms ${ease}`;
-    slotEl.style.height = `${toHeight}px`;
-    if (backdropEl) {
-      backdropEl.style.transition = `opacity ${durationMs}ms ${ease}`;
-      backdropEl.style.opacity = toOpacity;
-    }
 
     let settled = false;
+    let rafA: number | undefined;
+    let rafB: number | undefined;
+    let timer: number | undefined;
+
     const settle = (): void => {
       if (settled) return;
       settled = true;
+      if (rafA !== undefined) cancelAnimationFrame(rafA);
+      if (rafB !== undefined) cancelAnimationFrame(rafB);
       clearTimeout(timer);
       ro?.disconnect();
       slotEl.removeEventListener('transitionend', onEnd);
@@ -299,11 +307,31 @@ export function useComposerFloatMotion(
       settle();
     };
     slotEl.addEventListener('transitionend', onEnd);
-    const timer = setTimeout(settle, durationMs + 60);
+
+    rafA = requestAnimationFrame(() => {
+      rafA = undefined;
+      rafB = requestAnimationFrame(() => {
+        rafB = undefined;
+        if (settled) return;
+        const liveHostH = hostEl ? hostEl.clientHeight : rawHostHeight;
+        const liveTargetH = isExpanding
+          ? Math.max(fromHeight, liveHostH - DESKTOP_FLOAT_INSET_Y)
+          : toHeight;
+        slotEl.style.transition = `height ${durationMs}ms ${ease}`;
+        slotEl.style.height = `${liveTargetH}px`;
+        if (backdropEl) {
+          backdropEl.style.transition = `opacity ${durationMs}ms ${ease}`;
+          backdropEl.style.opacity = toOpacity;
+        }
+        timer = window.setTimeout(settle, durationMs + 80);
+      });
+    });
+
     const ro =
       isExpanding && hostEl && typeof ResizeObserver === 'function'
         ? new ResizeObserver(() => {
-            const nextH = hostEl.clientHeight;
+            if (rafA !== undefined || rafB !== undefined || settled) return;
+            const nextH = hostEl.clientHeight - DESKTOP_FLOAT_INSET_Y;
             if (nextH > 0) slotEl.style.height = `${nextH}px`;
           })
         : null;
@@ -311,16 +339,19 @@ export function useComposerFloatMotion(
 
     return () => {
       settled = true;
+      if (rafA !== undefined) cancelAnimationFrame(rafA);
+      if (rafB !== undefined) cancelAnimationFrame(rafB);
       clearTimeout(timer);
       ro?.disconnect();
       slotEl.removeEventListener('transitionend', onEnd);
     };
-  }, [phase, slotRef]);
+  }, [phase, slotRef, outerRef]);
 
   return {
     phase,
     floating: phase !== 'collapsed',
     backdropRef,
+    placeholderRef,
   };
 }
 

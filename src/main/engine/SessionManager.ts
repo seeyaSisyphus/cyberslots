@@ -58,6 +58,7 @@ import type { SessionRaceResultPatchRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { McpServer, McpServerStdio } from '@agentclientprotocol/sdk';
 import type { EngineAdapter, SteerCancelResult } from './EngineAdapter';import { KimiKapAdapter } from './kimi/KimiKapAdapter';
+import { goalHasPendingWork } from '../quitGuard';
 import type { KapServerHost } from './kimi/KapServerHost';
 import { CodexAdapter } from './codex/CodexAdapter';
 import { codexDirectCatalogArgs } from './codex/directExposureCatalog';
@@ -768,26 +769,30 @@ export class SessionManager {
     // 常驻预算淘汰的忙碌保护：在跑回合 / 在途投递 / 隔离区写操作 / 后台任务账本
     // 非零的会话绝不可被淘汰（淘汰是「先快照再摘表」，撞上在写的会话会丢数据）。
     // 宁可暂时超预算，也不许淘汰在跑会话。
-    (sessionId) => this.isMessageResidentProtected(sessionId),
+    (sessionId) => this.hasPendingWork(sessionId),
   );
 
-  /** 会话消息常驻淘汰的保护判据（与 canSuspendAdapter 同源但更宽：已挂起 adapter
-   *  的会话仍可能有在途写链，同样不许淘汰）。 */
-  private isMessageResidentProtected(sessionId: string): boolean {
+  /** 会话在途工作判据（消息常驻淘汰 + 退出闸门共用）；已删会话不算，ignoreIdleAdapter 排除空闲进程。 */
+  hasPendingWork(sessionId: string, ignoreIdleAdapter = false): boolean {
     const s = this.sessions.get(sessionId);
     if (!s) return false; // 已删会话：允许淘汰（写链自持引用，删表不影响在途落盘）
-    if (s.adapter || s.starting) return true;
-    if (s.meta.status === 'running' || s.meta.status === 'awaiting' || s.meta.status === 'starting') return true;
-    if (this.dispatchingCount.has(sessionId)) return true;
-    if (this.pendingDispatchAborts.has(sessionId)) return true;
-    if (this.steerEcho.hasPending(sessionId)) return true;
-    if (this.undoingSessions.has(sessionId)) return true;
-    if (this.turnOpen.has(sessionId)) return true;
-    if (this.worktreeOpsBusy.has(sessionId)) return true;
-    if (this.seedInflight.has(sessionId)) return true;
-    if (this.goalStatus.get(sessionId) && this.goalStatus.get(sessionId) !== 'complete') return true;
-    if ((s.bgAlive ?? 0) > 0 || (s.bgPending ?? 0) > 0) return true;
-    return false;
+    if ((s.adapter && !ignoreIdleAdapter) || s.starting) return true;
+    return (
+      s.meta.status === 'running' ||
+      s.meta.status === 'awaiting' ||
+      s.meta.status === 'starting' ||
+      this.dispatchingCount.has(sessionId) ||
+      this.pendingDispatchAborts.has(sessionId) ||
+      this.steerEcho.hasPending(sessionId) ||
+      this.undoingSessions.has(sessionId) ||
+      this.turnOpen.has(sessionId) ||
+      this.worktreeOpsBusy.has(sessionId) ||
+      this.seedInflight.has(sessionId) ||
+      this.turnRetries.has(sessionId) ||
+      goalHasPendingWork(this.goalStatus.get(sessionId), ignoreIdleAdapter) ||
+      (s.bgAlive ?? 0) > 0 ||
+      (s.bgPending ?? 0) > 0
+    );
   }
   /** modes.update 折叠需要「事件生效前的 planMode」：meta 分支先更新会丢旧值，
    *  在该分支先 stash 到这里，foldCtxFor 消费后清除。 */

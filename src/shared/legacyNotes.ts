@@ -14,6 +14,8 @@
  * 前缀清单与渲染层现在的 Toast 文案一一对应（`showToast` 出口）。
  */
 
+import { isEngineProbeNotice } from './engineProbeNotice';
+
 const LEGACY_FILE_LINK_PREFIXES = [
   '在工作区内找不到文件：',
   '在工作区内找不到文件:',
@@ -137,12 +139,17 @@ export function isLegacyTransientNote(text: string): boolean {
 }
 
 /**
- * 「加载期应剥离」总判据（文件链接报错 ∪ 瞬态操作反馈）。
+ * 「加载期应剥离」总判据（文件链接报错 ∪ 瞬态操作反馈 ∪ 引擎内部状态回显）。
  *
  * 两个消费面必须锁步：`reconcilePersistedMessages`（内存剥离）与 `search`
  * （未驻留会话直读磁盘快照时的过滤 —— 剥离只标脏不等写盘，残留行会留在
  * 文件里，搜索面若不过滤会「搜得到、点进去没有」）。判据单一真源在此。
+ *
+ * 第三族（2026-11-03）：引擎内部工具面状态回显（omp `xd://: mounted …`，
+ * 判据见 `@shared/engineProbeNotice`）—— 它随适配器每次重建重发、对用户零价值；
+ * 旧实现无条件透传落库，单会话最多堆到 10 份。现在折叠层不再落库，历史行由此剥离。
+ * **保留面不变**：会话事实类公告一律不在此列。
  */
 export function isLegacyStrippedNote(text: string): boolean {
-  return isLegacyFileLinkNote(text) || isLegacyTransientNote(text);
+  return isLegacyFileLinkNote(text) || isLegacyTransientNote(text) || isEngineProbeNotice(text);
 }

@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SearchHit, SessionSummary } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { SearchSheet } from './SearchSheet';
+import { useSearchReturnStore } from '../services/searchReturn';
 import { t, useI18nStore } from '../i18n';
 
 const roots: Root[] = [];
@@ -91,6 +92,7 @@ const mockSessions: SessionSummary[] = [
 
 beforeEach(() => {
   vi.useFakeTimers();
+  useSearchReturnStore.getState().set(null);
   useI18nStore.setState({ locale: 'zh' });
   useRemoteStore.setState({
     sessions: mockSessions,
@@ -570,6 +572,65 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
     // 回车提交新词：脏态消失，提示隐藏
     await pressEnter(input);
     expect(container.textContent).not.toContain(t('searchPressEnter'));
+  });
+
+  it('命中后保留返场快照，重挂接管原历史帧并恢复结果、筛选与滚动', async () => {
+    history.replaceState(null, '', '#home');
+    const onClose = vi.fn();
+    const onSelect = vi.fn();
+    const first = await mount(<SearchSheet open onClose={onClose} onSelectSession={onSelect} />);
+    const input = first.container.querySelector('input')!;
+    await act(async () => typeInput(input, '搜索'));
+    await pressEnter(input);
+    const list = first.container.querySelector('.scroll-quiet.overflow-y-auto') as HTMLDivElement;
+    list.scrollTop = 120;
+    await act(async () => {
+      findGroupHeader(first.container, '移动端搜索体验升级')!.click();
+    });
+    await act(async () => {
+      Array.from(first.container.querySelectorAll('button')).find((b) => b.textContent?.includes('通知弹窗与搜索联动'))!.click();
+      await Promise.resolve();
+    });
+    const saved = useSearchReturnStore.getState().snapshot!;
+    expect(saved.originSessionId).toBe('s-mobile-2');
+    expect(saved.committedQuery).toBe('搜索');
+    expect(saved.scrollTop).toBe(120);
+    expect(saved.collapsedGroups).toEqual(['s-mobile-1']);
+    history.replaceState({ modal: 'mobile-search', entryKey: saved.entryKey }, '', '#home');
+    await act(async () => first.root.unmount());
+    const before = vi.mocked(client.call).mock.calls.filter((c) => c[0] === 'session.search').length;
+    const restored = await mount(<SearchSheet open onClose={onClose} onSelectSession={onSelect} />);
+    expect(restored.container.querySelector('input')?.value).toBe('搜索');
+    expect(restored.container.textContent).toContain('通知弹窗与搜索联动');
+    expect(findGroupHeader(restored.container, '移动端搜索体验升级')?.getAttribute('aria-expanded')).toBe('false');
+    expect((restored.container.querySelector('.scroll-quiet.overflow-y-auto') as HTMLDivElement).scrollTop).toBe(120);
+    expect(vi.mocked(client.call).mock.calls.filter((c) => c[0] === 'session.search')).toHaveLength(before);
+    await act(async () => restored.root.render(<SearchSheet open={false} onClose={onClose} onSelectSession={onSelect} />));
+    await act(async () => restored.root.render(<SearchSheet open onClose={onClose} onSelectSession={onSelect} />));
+    const freshInput = restored.container.querySelector('input')!;
+    expect(freshInput.value).toBe('');
+    await act(async () => vi.advanceTimersByTime(150));
+    expect(document.activeElement).toBe(freshInput);
+  });
+
+  it('恢复结果按当前搜索范围剔除已消失会话，计数同步收缩', async () => {
+    const snapshot = {
+      surface: 'mobile-home' as const,
+      originSessionId: 's-mobile-1', entryKey: 'return-test', query: '搜索', committedQuery: '搜索',
+      rawHits: [
+        { sessionId: 's-mobile-1', kind: 'content' as const, messageId: 'm-1', snippet: '移动端需要无硬线设计' },
+        { sessionId: 's-mobile-2', kind: 'content' as const, messageId: 'm-2', snippet: '通知弹窗与搜索联动' },
+      ],
+      filterMode: 'all' as const, collapsedGroups: [], scrollTop: 0,
+    };
+    useSearchReturnStore.getState().set(snapshot);
+    useRemoteStore.setState({ sessions: [mockSessions[0]!] });
+    history.replaceState({ modal: 'mobile-search', entryKey: 'return-test' }, '', '#home');
+    const { container } = await mount(<SearchSheet open onClose={vi.fn()} onSelectSession={vi.fn()} />);
+    expect(container.textContent).toContain('移动端需要无硬线设计');
+    expect(container.textContent).not.toContain('通知弹窗与搜索联动');
+    expect(container.textContent).toContain('1 处匹配');
+    expect(container.textContent).not.toContain('2 处匹配');
   });
 
   it('清空输入立即复位：回到最近活跃列表，无需回车、不发请求', async () => {

@@ -47,12 +47,10 @@ import { basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 import type {
-  EngineEvent,
   GoalControlAction,
   GoalInfo,
   PermissionMode,
   PermissionOptionView,
-  SubagentTranscriptEntry,
   UsageInfo,
   WorkflowRunView,
 } from '@shared/types';
@@ -81,6 +79,7 @@ import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { BackgroundLedger } from '../backgroundLedger';
+import { DshSubagentBackground } from './DshSubagentBackground';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { dshHome } from './resolveDsh';
 import { probeDshSession } from './dshSessionProbe';
@@ -469,7 +468,11 @@ export class DshAdapter implements EngineAdapter {
   /** 共享后台任务账本（契约 199）：workflow run 生命周期登记处 —— 活性守卫/双端徽标/
    *  延迟完成的唯一数据源。DSH 无「已完成待接续回合」通道（终态即完结），
    *  pendingChannel 关闭（pending 恒 0）。 */
-  private readonly bg: BackgroundLedger;
+  private readonly bg = new BackgroundLedger(
+    { emit: (s) => this.emit({ type: 'background.status', ...s }) },
+    { pendingChannel: false },
+  );
+  private readonly subagentBackground = new DshSubagentBackground(this.bg);
   private readonly catalog: DshCatalogService;
   private catalogModels: string[] = [];
 
@@ -489,10 +492,6 @@ export class DshAdapter implements EngineAdapter {
       () => this.opts.turnTimeoutMin ?? DEFAULT_TURN_WATCHDOG_MIN,
       (min) => this.onTurnWatchdogFire(min),
       () => this.onTurnWatchdogKill(),
-    );
-    this.bg = new BackgroundLedger(
-      { emit: (s) => this.emit({ type: 'background.status', ...s }) },
-      { pendingChannel: false },
     );
     // 首次命令目录落地信号（见字段注释）：resolve 一次即终态；后续再调用是 no-op。
     this.commandsReady = new Promise<void>((resolve) => {
@@ -527,7 +526,7 @@ export class DshAdapter implements EngineAdapter {
       if (this.disposed) return;
       // server 进程退出 = 全部在途 workflow run 陪葬（永无 run-end）：账本归零广播，
       // 对齐 claude handleProcessExit 的收敛纪律（alive 残留会把活性守卫永久卡住）。
-      this.bg.rollback();
+      this.subagentBackground.rollback();
       if (this.turnDone) {
         // `transient: true` + `code`：**回合中途 server 死亡是瞬时故障**（下次发送
         // 自动重启续接，如本条文案所承诺）。不声明就会被文案里的「中断/interrupted」
@@ -594,7 +593,7 @@ export class DshAdapter implements EngineAdapter {
     // 首订建立即广播归零：清掉 SessionManager 镜像里上一代适配器的残留计数
     //（本实例账本计数为零，但镜像只认事件流、不认实例更替）。同代 follow 重连
     // 不归零 —— 断档补齐后 run-end 仍会到达，计数保持有效。
-    this.bg.rollback();
+    this.subagentBackground.rollback();
 
     // 模型绑定：显式 slug → selectModel（effort 随绑）；否则采用目录默认路由
     // （follow 快照的 modelSelection 投影到达后再精化）。
@@ -675,6 +674,7 @@ export class DshAdapter implements EngineAdapter {
         cached: leftoverBg.cachedInputTokens,
       });
     }
+    this.subagentBackground.dispose();
     // 子代理实时流全关（退订 + 停表；disposed 已置位，尾条冲刷会被 emit 闸拦下 ——
     // 这正是想要的：进程要走了，卡面不再需要补帧）。
     for (const childId of [...this.childStreams.keys()]) this.stopChildStream(childId);
@@ -712,8 +712,6 @@ export class DshAdapter implements EngineAdapter {
     // 双双失效）。
     this.goalSnapshot = null;
     this.turnWatchdog.disarm();
-    // 账本清账不广播（销毁期：下一代 start 的首订归零会广播重建）。
-    this.bg.quietReset();
     this.turnDone?.();
     this.turnDone = undefined;
     // 共享 server 不杀 —— host 生命周期由主进程退出流程管理。
@@ -2047,13 +2045,13 @@ export class DshAdapter implements EngineAdapter {
    * @returns 是否已由子代理路径消费（true = 调用方不再走普通工具卡）。
    *
    * 两种形态：
-   *   · `started subagent <childId>`（continuable 派发回执）→ 只落回执文案，
+   *   · `started subagent <childId>`（continuable 派发回执）→ 登记后台账并落回执文案，
    *     卡**保持 in_progress**（真实终态由结算通知驱动，契约 199「一次派发一张卡」）；
    *   · 其余（前台 `run_in_background:false`：结果即子代理产物）→ 就地收卡。
    */
   private settleSubagentDispatch(callId: string, text: string, isError: boolean): boolean {
     if (!callId) return false;
-    const view = this.viewByCallId(callId);
+    const view = this.entryByCallId(callId)?.view;
     if (!view && !this.pendingSubagents.some((p) => p.callId === callId)) return false;
     const body = text.trim();
     const backgroundJob = SUBAGENT_BACKGROUND_RE.exec(body);
@@ -2069,9 +2067,9 @@ export class DshAdapter implements EngineAdapter {
       if (frame) this.emit(frame);
       return true;
     }
-    if (SUBAGENT_CREATED_RE.test(body) || SUBAGENT_FOREGROUND_RE.test(body)) {
-      // 回执只落文案，卡保持 in_progress —— childId 由随后到达的 `subagent/catalog`
-      // 正式登记（父流保证 catalog 在 tool/result 之前，实测 seq 217→219→220）。
+    const continuable = SUBAGENT_CREATED_RE.exec(body);
+    if (continuable || SUBAGENT_FOREGROUND_RE.test(body)) {
+      this.subagentBackground.register(continuable?.[1], view?.label ?? 'background subagent');
       const frame = buildToolCard({
         turnId: view?.turnId ?? this.turnId,
         toolCallId: callId,
@@ -2087,6 +2085,7 @@ export class DshAdapter implements EngineAdapter {
 
   /** 子代理终态（结算通知）：收卡 + 落结果正文（`text` 已剥宿主信封）。 */
   private settleSubagent(childId: string, summary: string, text: string): void {
+    this.subagentBackground.settle(childId);
     const view = this.subagents.get(childId);
     if (!view) {
       // 未认领的结算（本端接入前的历史子代理 / 他端创建）：如实记账，不造卡。
@@ -2325,8 +2324,8 @@ export class DshAdapter implements EngineAdapter {
    * 子会话流事件 → 卡面。**刻意不复用 `onEvent`**：那条路径服务父会话
    * （turnId/回合态/父卡面），子流是另一套归属。
    *
-   * 只消费四类：快照（模型早出 + 重连补档）、正文/思考增量、工具调用/结果。
-   * 其余（turn/start|end、usage、user/message…）对子代理卡无消费面，静默。
+   * 卡面只消费快照、正文/思考与工具活动；turn 边界额外维护后台计数。
+   * 其余（usage、user/message…）对子代理卡无消费面，静默。
    */
   private onChildEvent(childId: string, evt: DshNormalizedEvent): void {
     const state = this.childStreams.get(childId);
@@ -2336,6 +2335,7 @@ export class DshAdapter implements EngineAdapter {
       if (seq <= state.lastSeq) return;
       state.lastSeq = seq;
     }
+    this.subagentBackground.onTurnBoundary(childId, evt.kind);
     switch (evt.kind) {
       case 'followSnapshot': {
         // 路由模型早出：投影面是 {next ?? lastUsed} 的**生效路由**（与父卡模型徽标
@@ -2472,10 +2472,7 @@ export class DshAdapter implements EngineAdapter {
   private settleJobNotice(summary: string, text?: string): void {
     const status = jobSettlementStatus(summary);
     if (!status || status === 'running') return;
-    // 宿主通知正文里带 `background job <jobId> (subagent: <label>)`：jobId 是
-    // 共享后台账本的 key，先按它结算，再按 label 收卡。
-    const jobId = /background job (\S+)\s*\(/i.exec(text ?? '')?.[1];
-    if (jobId) this.bg.settle({ key: jobId, onUnderflow: 'ignore' });
+    this.subagentBackground.settleJobNotice(text);
     const view = [...this.subagents.values()].find((v) => !v.settled && summary.includes(v.label));
     if (!view) return;
     this.settleSubagentByCallId(
@@ -2491,11 +2488,11 @@ export class DshAdapter implements EngineAdapter {
    * 幂等：已收的卡不再重复收（迟到帧不得把终态翻回去）。
    */
   private settleSubagentByCallId(callId: string, status: 'completed' | 'failed' | 'canceled', text: string): void {
-    const view = this.viewByCallId(callId);
+    const childId = this.entryByCallId(callId)?.childId;
+    const view = this.entryByCallId(callId)?.view;
     if (view?.settled) {
       // continuable 子代理可能二次结算：卡已收，但子会话 tokenUsage 是累计值，
       // 必须再读一次按累计差补账。重复的同一结算帧差为 0，不会双计。
-      const childId = this.childIdOfCallId(callId);
       if (childId) {
         void this.hydrateSubagent(childId, callId, { skipProgress: true, usageOnly: true }).catch(() => undefined);
       }
@@ -2532,7 +2529,6 @@ export class DshAdapter implements EngineAdapter {
     // `.catch` 是**必须的**（fire-and-forget 的纪律）：补明细全程 best-effort，
     // 任何同步抛（如宿主桩无 conn）或异步失败都不得变成 unhandled rejection ——
     // 那会污染主进程日志，并让测试「用例全绿但退出码非 0」冲垮构建门禁。
-    const childId = this.childIdOfCallId(callId);
     if (childId) {
       // 先取 state 引用（stop 会从台账摘除）；`sawEntries` 在 **stop 之后**读 ——
       // close() 的尾条冲刷若把「还挂在节流窗口里的正文」落卡，那也算流过条目，
@@ -2549,17 +2545,6 @@ export class DshAdapter implements EngineAdapter {
   /** 按派发卡 id 找已认领台账项（`childId` = 映射键；未认领的派发返回 undefined）。 */
   private entryByCallId(callId: string): { childId: string; view: DshSubagentView } | undefined {
     for (const [childId, view] of this.subagents) if (view.callId === callId) return { childId, view };
-    return undefined;
-  }
-
-  /** 按派发卡 id 找子代理台账（未认领的派发返回 undefined）。 */
-  private viewByCallId(callId: string): DshSubagentView | undefined {
-    return this.entryByCallId(callId)?.view;
-  }
-
-  /** 按派发卡 id 找**已认领的子会话 id**（映射键；catalog 未到即 undefined）。 */
-  private childIdOfCallId(callId: string): string | undefined {
-    return this.entryByCallId(callId)?.childId;
   }
 
   // --------------------------------------------------------- question flow

@@ -2,9 +2,8 @@
  * TurnParts — 回合过程/统计的移动端渲染（桌面 MessageList / MessageItem 像素级移植）：
  *  - ActivityWindow：BrandSpinner + activity-text 流光动词 + 步数·用时 + 扫描线 +
  *    尾部 3 行渐隐视窗（底部行严格 = 最新条目，思考行手风琴展开）；
- *  - ToolSummary：完成态单行摘要（`@shared/toolPresentation.formatActivitySummary` 的
- *    类别计数：Ran N commands · N files · N searches · N agent queries …），
- *    点开完整明细（Thought 行 / 快照 ×N / 工具行）；
+ *  - ToolSummary：完成态摘要行（单类别具体短语 / 多类别 N tool calls），点开后
+ *    先出共享分类明细，再是原有明细（Thought 行 / 快照 ×N / 工具行）；
  *  - ThinkingBlock：流式中正文默认展开限高自动滚底，结束自动折叠成 Thought for Ns；
  *  - WorkedForRow：已结束回合总折叠行 + 通宽分隔线；
  *  - TurnStats：复制结论/回答 + 信息卡 + ↑↓·t/s·用时统计。
@@ -12,7 +11,7 @@
 
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 
-import { agentMessageDetail, collapseSnapshotRuns, isUserStoppedTurn, toolLabel, type CollapsedRow, type GroupEntryOf, type RenderItemOf, type ToolGroupItemOf } from '@shared/turnFold';
+import { agentMessageDetail, collapseSnapshotRuns, isUserStoppedTurn, toolGroupSummary, toolLabel, type CollapsedRow, type GroupEntryOf, type RenderItemOf, type ToolGroupItemOf } from '@shared/turnFold';
 import {
   activityCategoryOf,
   activityLeadKind,
@@ -29,7 +28,7 @@ type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
 type GroupEntry = GroupEntryOf<RemoteMessage>;
 type RenderItem = RenderItemOf<RemoteMessage>;
 import { fmtCostNative, fmtDurationShort, fmtElapsed, fmtInt, fmtTokens, fmtWorkedStages } from '@shared/format';
-import { toolGroupSummary } from '@shared/turnFold';
+
 import { findingLine, REVIEW_OUTCOME_LABEL_KEY } from '@shared/reviewFindings';
 import { copyText } from '../services/clipboard';
 import { ChevronDown, ChevronRight, CircleAlert, CircleCheck, Copy, Infinity, Radar } from 'lucide-react';
@@ -67,6 +66,7 @@ import { workflowMemberTally } from '@shared/workflowMembers';
 import { shouldRenderSubagentResult, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
 import { useLongBodyFold } from '@shared-ui/hooks/useLongBodyFold';
 import { BrandSpinner } from './BrandSpinner';
+import { ActivitySummaryDetails } from './ActivitySummaryDetails';
 import { FileTypeIcon } from './fileBrandLogos';
 import { DiffStat } from './changeStats';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
@@ -2690,11 +2690,12 @@ export function ActivityGroup({ group }: { group: ToolGroupItem }): JSX.Element 
     }
   }
 
-  // ③ 其余 → 类别计数摘要（Ran / Explored / agent-only 无动词），展开按折叠行渲染。
+  // ③ 其余 → 摘要行（单类别具体短语 / 多类别调用数）；展开首行是共享分类明细。
   return (
     <ToolSummary
       lead={lead}
       summary={formatActivitySummary(counts)}
+      breakdown={formatActivitySummary(counts, 'expanded')}
       groupSummary={groupSummary}
       failed={counts.failed}
       rows={rows}
@@ -2804,6 +2805,7 @@ function ActivityWindow({
 function ToolSummary({
   lead,
   summary,
+  breakdown,
   groupSummary,
   failed,
   rows,
@@ -2814,6 +2816,8 @@ function ToolSummary({
 }: {
   lead: 'shell' | 'explore';
   summary: string;
+  /** 展开态分类明细（共享 `formatActivitySummary(..., 'expanded')`）。 */
+  breakdown: string;
   groupSummary?: string;
   failed: number;
   rows: Array<CollapsedRow<GroupEntry>>;
@@ -2848,13 +2852,7 @@ function ToolSummary({
           <Ic name={open ? 'chevD' : 'chevR'} size={12} />
         </span>
       </button>
-      {/* 引擎摘要（第二行，与摘要文字左缘同轴）：模型原文，不翻译；不可点。 */}
-      {groupSummary && (
-        <div className="truncate pl-[22px] text-[11.5px] leading-[16px]" style={{ color: 'var(--ink-faint)' }} data-tool-group-summary>
-          {groupSummary}
-        </div>
-      )}
-      <Collapsible open={open}>
+      <ActivitySummaryDetails open={open} breakdown={breakdown} groupSummary={groupSummary} collapsible={(body) => <Collapsible open={open}>{body}</Collapsible>}>
         <div className="ml-[6px] mt-1.5 flex flex-col gap-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
           <ShowEarlierButton start={start} onClick={showEarlier} testId="subagent-show-earlier-tools" />
           {rows.slice(start).map((row) => {
@@ -2877,7 +2875,7 @@ function ToolSummary({
             );
           })}
         </div>
-      </Collapsible>
+      </ActivitySummaryDetails>
     </div>
   );
 }

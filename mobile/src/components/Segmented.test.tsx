@@ -134,4 +134,18 @@ describe('Segmented 移动端分段选择器', () => {
       expect(btn.className).toContain('justify-center');
     });
   });
+
+  it('dense 收敛横向内边距与字号（动作面板单行紧凑档）', async () => {
+    const { container } = await mount(
+      <Segmented value="all" options={options} onChange={vi.fn()} dense />,
+    );
+
+    const buttons = Array.from(container.querySelectorAll('button'));
+    expect(buttons).toHaveLength(3);
+    buttons.forEach((btn: HTMLButtonElement) => {
+      expect(btn.className.split(' ')).toContain('px-1');
+      expect(btn.className).toContain('text-[11px]');
+      expect(btn.className).toContain('gap-1');
+    });
+  });
 });

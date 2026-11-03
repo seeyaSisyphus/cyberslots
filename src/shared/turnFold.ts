@@ -12,7 +12,8 @@
  *    todo 工具行、裸 ``` / ~~~ 围栏碎片（会切断工具分组）；
  *  - 一段连续的活动工具（shell + line）聚成**一个**组；产物卡（workflow/task/
  *    review/edit/monitor/compact/skillProposal）独立渲染并打断分组；后台跨回合
- *    工具与带图工具不入组（会永久 active / 吞掉缩略图，见 @shared/toolPresentation）；
+ *    工具不入组（会永久 active），带图工具照常入组且缩略图随行级折叠
+ *    （见 @shared/toolPresentation）；
  *  - 相邻活动组合并；紧邻组前的 thinking 回拉并入组头（Thought 行开头）；
  *    工具间隙的思考并入所在组尾（不切断分组）。
  *
@@ -178,7 +179,8 @@ export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamIte
     if (m.kind === 'tool_call' && (m.toolName ?? '').toLowerCase().includes('todo')) continue;
     if (m.kind === 'tool_call') {
       const tool = m as unknown as ToolCallView;
-      // 连续活动（shell + line）共用一个组；产物卡/后台/带图工具不入组，打断分组。
+      // 连续活动（shell + line）共用一个组；产物卡/后台跨回合工具不入组，打断分组
+      // （带图工具照常入组，缩略图挂行级折叠）。
       if (joinsActivityGroup(tool)) {
         // 兼容派生值：组内只要出现过命令就是 'shell'（与 activityLeadKind 同口径）。
         const lead = toolPresentationOf(tool) === 'shell' ? 'shell' : 'explore';
