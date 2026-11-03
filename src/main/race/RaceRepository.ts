@@ -77,7 +77,10 @@ export function normalizeLoadedRoles(
       log.info('race', 'legacy role engine migrated: omp-rpc -> omp', { role, phase: 'load' });
     } else if (typeof engine !== 'string' || !Object.hasOwn(ENGINE_LABELS, engine)) {
       const fallback = fallbackEngine(role);
-      out[role] = { ...cfg, engine: fallback };
+      // 引擎回退必须同时清旧模型的 slug（如 gemini-* → codex），否则首跑 modelNotFound。
+      const next = { ...cfg, engine: fallback, modelId: '' } as Record<string, unknown>;
+      delete next.effort;
+      out[role] = next as unknown as RaceGroup['roles'][keyof RaceGroup['roles']];
       changed = true;
       log.warn('race', 'unknown role engine in races.json, falling back to default', {
         role,

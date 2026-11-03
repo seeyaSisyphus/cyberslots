@@ -65,7 +65,7 @@ beforeAll(() => {
 
   CWD = join(FX, 'cwd');
   mkdirSync(join(CWD, '.git'), { recursive: true });
-  // 通用技能（.agents/skills）：对 codex/opencode/dsh/antigravity 均可见（claude/kimi 的
+  // 通用技能（.agents/skills）：对 codex/opencode/dsh 均可见（claude/kimi 的
   // 可见性收窄与本次无关，不在此覆盖）。
   mkdirSync(join(CWD, '.agents', 'skills', 'probe-skill'), { recursive: true });
   SKILL_PATH = join(CWD, '.agents', 'skills', 'probe-skill', 'SKILL.md');
@@ -93,7 +93,7 @@ function textOf(route: SlashRoute | null): string {
 }
 
 describe('L1 isNativeSlashText · 引擎自解析名单', () => {
-  it('claude/kimi/omp 的命令形状为 true；opencode/codex/dsh/antigravity 恒 false', () => {
+  it('claude/kimi/omp 的命令形状为 true；opencode/codex/dsh 恒 false', () => {
     for (const engine of ['claude', 'kimi', 'omp'] as const) {
       expect(parsesSlashTextNatively(engine), engine).toBe(true);
       expect(isNativeSlashText(engine, '/compact'), engine).toBe(true);
@@ -109,7 +109,7 @@ describe('L1 isNativeSlashText · 引擎自解析名单', () => {
       // 普通文本不是命令。
       expect(isNativeSlashText(engine, '你好'), engine).toBe(false);
     }
-    for (const engine of ['opencode', 'codex', 'dsh', 'antigravity'] as const) {
+    for (const engine of ['opencode', 'codex', 'dsh'] as const) {
       expect(parsesSlashTextNatively(engine), engine).toBe(false);
       expect(isNativeSlashText(engine, '/compact'), engine).toBe(false);
     }
@@ -146,42 +146,7 @@ describe('L2 isNativeSlashText · POSIX 路径负例（startsWith 会误判）',
   });
 });
 
-describe('L3 planPromptDispatch · 冻结引擎（antigravity）seed 优先', () => {
-  it('有 seed：`SEED\\n\\n用户消息：<text>`，route 丢弃', () => {
-    const route: SlashRoute = { type: 'text', text: '技能正文' };
-    expect(
-      planPromptDispatch({ engine: 'antigravity', seed: 'SEED', route, text: '/x hi', nativeSlash: false }),
-    ).toEqual({ seedAttached: true, engineText: 'SEED\n\n用户消息：/x hi', route: null, expanded: false });
-  });
-
-  it('有 seed + command/skill 路由：同样 seed 优先（route 丢弃）', () => {
-    const command: SlashRoute = { type: 'command', name: 'x', args: 'hi', path: '/p/x.md' };
-    expect(
-      planPromptDispatch({ engine: 'antigravity', seed: 'SEED', route: command, text: '/x hi', nativeSlash: false }),
-    ).toEqual({ seedAttached: true, engineText: 'SEED\n\n用户消息：/x hi', route: null, expanded: false });
-  });
-});
-
-describe('L4 planPromptDispatch · 冻结引擎无 seed 的 text 路由仍要消费', () => {
-  it('engineText = route.text，route 置空，expanded=true（旧「读技能文件」文案不被吞）', () => {
-    const text = skillReadInstruction('/p/SKILL.md', 'hi');
-    const route: SlashRoute = { type: 'text', text };
-    const plan = planPromptDispatch({ engine: 'antigravity', seed: undefined, route, text: '/probe hi', nativeSlash: false });
-    expect(plan).toEqual({ seedAttached: false, engineText: text, route: null, expanded: true });
-    // 文案级对照：冻结引擎的旧形态逐字保留（不是原文 `/probe hi`）。
-    expect(plan.engineText).toContain('请读取技能文件 /p/SKILL.md');
-    expect(plan.engineText).not.toBe('/probe hi');
-  });
-
-  it('无 seed 的 command 路由保持 route（走既有原生分支）', () => {
-    const command: SlashRoute = { type: 'command', name: 'x', args: 'hi' };
-    expect(
-      planPromptDispatch({ engine: 'antigravity', seed: undefined, route: command, text: '/x hi', nativeSlash: false }),
-    ).toEqual({ seedAttached: false, engineText: '/x hi', route: command, expanded: false });
-  });
-});
-
-describe('L5 planPromptDispatch · 非冻结 text 路由把 seed 折进同一载荷', () => {
+describe('L5 planPromptDispatch · text 路由把 seed 折进同一载荷', () => {
   it('有 seed：`SEED\\n\\n<route.text>`，seedAttached=true（本条消费）', () => {
     const route: SlashRoute = { type: 'text', text: 'EXPANDED' };
     expect(
@@ -340,12 +305,6 @@ describe('L11-L15 routeSlashPrompt(expandForFacts) · 有事实/seed 时改客�
     expect(textOf(route)).not.toContain('请读取技能文件');
   });
 
-  it('L15 冻结引擎（antigravity）忽略 expandForFacts：仍是旧「读技能文件」文案', async () => {
-    expect(await routeSlashPrompt(CWD, 'antigravity', '/probe-skill hi', [], { expandForFacts: true })).toEqual({
-      type: 'text',
-      text: skillReadInstruction(SKILL_PATH, 'hi'),
-    });
-  });
 });
 
 /**

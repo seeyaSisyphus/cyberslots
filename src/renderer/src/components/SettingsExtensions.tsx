@@ -342,9 +342,7 @@ function McpServerRow({ entry, settings, commit, onEdit, onDelete }: {
         ? settings.browserUse.enabled
       : entry.builtin === 'computer'
         ? settings.computerUse
-        : entry.builtin === 'vision'
-          ? settings.vision.enabled
-          : null;
+        : null;
   const status = entry.lastTestStatus;
   const statusCls =
     status === 'connected'
@@ -412,9 +410,7 @@ function McpServerRow({ entry, settings, commit, onEdit, onDelete }: {
                 commit(
                   entry.builtin === 'browser'
                       ? { browserUse: { ...settings.browserUse, enabled: v } }
-                    : entry.builtin === 'computer'
-                      ? { computerUse: v }
-                      : { vision: { ...settings.vision, enabled: v } },
+                    : { computerUse: v },
                 )
               }
             />
@@ -424,7 +420,7 @@ function McpServerRow({ entry, settings, commit, onEdit, onDelete }: {
             <IconButton
               bare
               label={testing ? t('mcpTesting') : t('mcpTest')}
-              disabled={testing || entry.builtin === 'vision'}
+              disabled={testing}
               onClick={() => void test()}
               className={ICON_BTN_CLS}
             >
@@ -477,7 +473,7 @@ export function McpServersSection({ settings, commit }: ExtPaneProps): JSX.Eleme
     void window.cyberslots.extensionRegistryDropped().then((d) => setDropped(d.mcp)).catch(() => undefined);
   }, []);
 
-  const entries = useMemo(() => [...builtinMcpEntries(settings), ...settings.mcpServers], [settings]);
+  const entries = useMemo(() => [...builtinMcpEntries(), ...settings.mcpServers], [settings]);
 
   const saveEntry = (entry: McpServerEntry): void => {
     const exists = settings.mcpServers.some((e) => e.id === entry.id);

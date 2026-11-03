@@ -2,7 +2,7 @@
  * toolCard — 工具卡（`tool.upsert`）构造的唯一实现。
  *
  * 背景：7 个适配器各自手写工具卡构造，于是同一类坑被独立地写对又写错：
- *   · 标题未过 `shellCommandTitle` 清洗（claude 曾是唯一漏项，opencode / antigravity 至今未接）；
+ *   · 标题未过 `shellCommandTitle` 清洗（claude 曾是唯一漏项，opencode 至今未接）；
  *   · `content` 里写显式 `undefined` —— 渲染层是 `{...prev, ...next}` 浅合并，
  *     显式 undefined 会**擦掉**已存的键（KAP `content: { text }` 是现存反例）；
  *   · `fillEditCounts` 漏调（codex / dsh 从不调 → 编辑卡没有 +N/−N）；
@@ -226,7 +226,7 @@ export function isTerminalStatus(status: ToolCallStatus | undefined): boolean {
 }
 
 /** 标题清洗策略：`always` = 一切卡（omp/kimi ACP/dsh 现状）；`execute-only` = 仅命令卡
- *  （claude/codex 现状）；`never` = 不清（opencode/antigravity 现状）。 */
+ *  （claude/codex 现状）；`never` = 不清（opencode 现状）。 */
 export type TitleCleanPolicy = 'always' | 'execute-only' | 'never';
 
 export interface ToolCardFrame {

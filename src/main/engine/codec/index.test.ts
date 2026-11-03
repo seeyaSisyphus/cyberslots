@@ -27,7 +27,7 @@ const SUPPORTED: EngineId[] = [...FILE_LEVEL, ...PROTOCOL_LEVEL];
  * 可用后已**重新登记**（探针 `.dev/ocv2-probe/probe-import.mjs`：模型能复述
  * 导入的历史暗号）。
  */
-const UNSUPPORTED: EngineId[] = ['kimi', 'antigravity'];
+const UNSUPPORTED: EngineId[] = ['kimi'];
 
 describe('codecFor：原生交接能力矩阵', () => {
   it('登记在册的引擎返回实现，且 engine 字段与查询键一致', () => {

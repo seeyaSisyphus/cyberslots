@@ -168,7 +168,7 @@ describe('EngineCliVersionSection：状态呈现', () => {
   it('unmanaged 如实展示原因（原生安装）且无按钮', async () => {
     installApi({
       versions: [
-        base({ engine: 'antigravity', state: 'unmanaged', channel: 'native', reason: '原生安装分发，本程序不代为升级' }),
+        base({ engine: 'dsh', state: 'unmanaged', channel: 'native', reason: '原生安装分发，本程序不代为升级' }),
       ],
       updating: [],
       queued: [],

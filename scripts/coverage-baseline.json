@@ -1,42 +1,42 @@
 {
-  "$comment": "覆盖率棘轮基线（scripts/coverage-guard.mjs）。percent = 语句覆盖率，按顶层目录分区。门禁只拦「低于基线」的改动；提升后运行 `node scripts/coverage-guard.mjs --update-baseline` 收紧。确因删除死代码而合理下降时，手工下调本文件并在 PR 说明原因。src/shared-ui 基线由定向覆盖率（npx vitest run src/shared-ui --coverage）播种（当前 DiffStat/PlanetOrbit/RaceHorse/CompactionCardView），全量 coverage:guard 尚未运行。",
+  "$comment": "覆盖率棘轮基线（scripts/coverage-guard.mjs）。percent = 语句覆盖率，按顶层目录分区。门禁只拦「低于基线」的改动；提升后运行 `node scripts/coverage-guard.mjs --update-baseline` 收紧。确因删除死代码而合理下降时，手工下调本文件并在 PR 说明原因。 2026-11-03 手工下调 src/main 72.24→72.18：用户明确无 agy 会话，删除 antigravity 会话迁移与专项用例后按实测下调。",
   "generatedBy": "scripts/coverage-guard.mjs --update-baseline",
   "partitions": {
     "src/main": {
-      "percent": 57.21,
-      "covered": 25344,
-      "total": 44297,
-      "files": 221
+      "percent": 72.18,
+      "covered": 46178,
+      "total": 63980,
+      "files": 361
     },
     "src/renderer": {
-      "percent": 47.32,
-      "covered": 12427,
-      "total": 26259,
-      "files": 199
+      "percent": 57.92,
+      "covered": 16511,
+      "total": 28506,
+      "files": 262
     },
     "src/shared": {
-      "percent": 94.16,
-      "covered": 4286,
-      "total": 4552,
-      "files": 90
+      "percent": 94.84,
+      "covered": 6728,
+      "total": 7094,
+      "files": 127
     },
     "src/shared-ui": {
       "percent": 100,
-      "covered": 40,
-      "total": 40,
-      "files": 4
+      "covered": 120,
+      "total": 120,
+      "files": 14
     },
     "src/preload": {
       "percent": 0,
       "covered": 0,
-      "total": 565,
+      "total": 585,
       "files": 2
     },
     "mobile/src": {
-      "percent": 64.75,
-      "covered": 13051,
-      "total": 20155,
-      "files": 152
+      "percent": 71.4,
+      "covered": 16516,
+      "total": 23131,
+      "files": 191
     }
   }
 }

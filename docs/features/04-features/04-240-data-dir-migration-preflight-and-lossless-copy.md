@@ -81,7 +81,7 @@ async function checkDiskSpace(target: string): Promise<{ freeBytes: number | nul
 3. **符号链接与 Junction 复制为链接本身（不穿透）**：
    对符号链接与目录联选点（junction），先调用 `readlink` 提取其原始相对/绝对目标，在目标目录就地调用 `symlink` 重建对应链接（Windows 目录类型使用 `'junction'` 免管理员权限提权），并从 filter 中返回 `false` 阻止 Node.js 递归进入链接目标。若建链失败（如跨磁盘卷或特权受限）记录 `log.warn` 并平滑跳过，绝不让单个软链中断整库迁移；
 4. **既有防线保持**：
-   维持 `MIGRATE_SKIP`（跳过 Cache/GPUCache/SingletonLock 等 14 项 Chromium 纯易失项）与 `preserveTimestamps`（保留 mtime 避免视觉 MCP 缓存指纹失效导致重转写）。
+   维持 `MIGRATE_SKIP`（跳过 Cache/GPUCache/SingletonLock 等 14 项 Chromium 纯易失项）与 `preserveTimestamps`（保留 mtime，避免依赖时间戳的本地缓存因迁移整库失效）。
 
 ### 3.3 预扫 `prescanBytes` 并发覆盖修复与 `dirSize` 职责解耦
 

@@ -134,8 +134,6 @@ function seedSession(
                 droppedTurns: 0,
                 truncated: false,
                 keptSubagentOutputs: 3,
-                // 含图会话：预检不跑转写 → 上面的条数只是上界（决策框据此加一句披露）。
-                historyImagesBridged: true,
               },
             }
           : {}),
@@ -729,8 +727,8 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
     expect(text).toContain('较早的 7 条工具输出只保留标题行与改动标记');
     expect(text).toContain('子代理/任务卡结论 3 条不受裁剪');
     expect(text).toContain('151,000');
-    // 含图会话：条数是上界，必须当面说清（否则框里那个数会被当成承诺）。
-    expect(text).toContain('预检不做图片转写');
+    // 视觉子系统已移除：不再出现「含图会话条数只是上界」的披露（加回 → 红）。
+    expect(text).not.toContain('预检不做图片转写');
     // 不再出现「先压缩再试」那条无效建议（种子由 IR 历史全量重建，压缩不改交接量）。
     expect(text).not.toContain('压缩');
     // 有该档时确认键同样不渲染：除「取消」外**不存在第二条出路**（不存在「仍然全量切」）。

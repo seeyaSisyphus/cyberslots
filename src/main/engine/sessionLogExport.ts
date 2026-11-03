@@ -84,7 +84,7 @@ export function collectAppInfo(): SessionLogAppInfo {
 }
 
 /**
- * 设置快照脱敏：递归打码敏感字段名（apiKey/titleGen.apiKey/vision.apiKey 等
+ * 设置快照脱敏：递归打码敏感字段名（apiKey/titleGen.apiKey 等
  * 全部命中 /key/i）；mcpServers 的 transport（command/args/env/url/headers）
  * 可能夹带密钥，整块不带走只留 id 级摘要。
  */

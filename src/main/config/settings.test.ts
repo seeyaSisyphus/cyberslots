@@ -563,36 +563,41 @@ describe('引擎正名 omp-rpc → omp 迁移（幂等）', () => {
     expect(new SettingsStore(dir).get().mcpServers).toEqual(store.get().mcpServers);
   });
 
-  it('vision.targets 的 omp-rpc 目标并入 omp：models 并集去重，较新的旧目标 onError 优先', () => {
+  it('旧 vision 块（含明文 apiKey）在首次 get() 后被剔除并落盘（视觉子系统已移除）', () => {
     const dir = rawDir({
-      vision: {
-        targets: [
-          { engine: 'codex', models: ['codex/m'], onError: 'note' },
-          { engine: 'omp-rpc', models: ['legacy/a', 'legacy/b'], onError: 'block' },
-          { engine: 'omp', models: ['legacy/b', 'rpc/c'], onError: 'note' },
-        ],
-      },
+      onboardingCompleted: true,
+      vision: { enabled: true, apiKey: 'SECRET-VISION-KEY', baseUrl: 'https://vision.invalid/v1', model: 'glm-4v', targets: [] },
     });
-    const targets = new SettingsStore(dir).get().vision.targets;
-    expect(targets.find((t) => (t.engine as string) === 'omp-rpc')).toBeUndefined();
-    // 当前目标在前，旧目标模型去重后补在尾部；onError 取较新的旧目标值。
-    expect(targets.find((t) => t.engine === 'omp')).toEqual({
-      engine: 'omp',
-      models: ['legacy/b', 'rpc/c', 'legacy/a'],
-      onError: 'block',
-    });
-    // 幂等：同一目录重建实例（读路径迁移不改写磁盘，但结果稳定）。
-    expect(new SettingsStore(dir).get().vision.targets).toEqual(targets);
+    const store = new SettingsStore(dir);
+    const settings = store.get() as unknown as Record<string, unknown>;
+    expect('vision' in settings).toBe(false);
+    const disk = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as Record<string, unknown>;
+    expect(disk.vision).toBeUndefined();
+    expect(JSON.stringify(disk)).not.toContain('SECRET-VISION-KEY');
   });
 
-  it('vision.targets 只有 omp-rpc 目标（无 omp）→ 新建 omp 条目并保留 onError', () => {
+  it('vision 与旧身份字段共存：一次 get() 后两者都清干净，身份进 remote-identity.json', () => {
     const dir = rawDir({
-      vision: { targets: [{ engine: 'omp-rpc', models: ['legacy/a', ' legacy/b ', ''], onError: 'block' }] },
+      vision: { enabled: true, apiKey: 'SECRET', targets: [] },
+      remote: { hostId: '11111111-1111-4111-8111-111111111111', hostSecretEncrypted: 'enc-1', devices: [] },
     });
-    const targets = new SettingsStore(dir).get().vision.targets;
-    expect(targets).toHaveLength(1);
-    expect(targets[0]).toEqual({ engine: 'omp', models: ['legacy/a', 'legacy/b'], onError: 'block' });
-    expect(new SettingsStore(dir).get().vision.targets).toEqual(targets);
+    const store = new SettingsStore(dir);
+    expect(store.get().remote?.hostId).toBe('11111111-1111-4111-8111-111111111111');
+    const disk = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as Record<string, Record<string, unknown> | undefined>;
+    expect(disk.vision).toBeUndefined();
+    expect(disk.remote?.hostId).toBe('');
+    expect(disk.remote?.hostSecretEncrypted).toBe('');
+    const identity = JSON.parse(readFileSync(join(dir, 'remote-identity.json'), 'utf8')) as Record<string, unknown>;
+    expect(identity.hostId).toBe('11111111-1111-4111-8111-111111111111');
+  });
+
+  it('损坏的 settings.json 不被默认值覆盖（清理 persist 必须跳过损坏文件）', () => {
+    const dir = rawDir({});
+    const file = join(dir, 'settings.json');
+    const broken = '{"broken":';
+    writeFileSync(file, broken, 'utf8');
+    new SettingsStore(dir).get();
+    expect(readFileSync(file, 'utf8')).toBe(broken);
   });
 
   it('engineOrder 里的 omp-rpc 被消毒丢弃（缺失引擎按默认序补齐）', () => {
@@ -617,7 +622,8 @@ describe('引擎正名 omp-rpc → omp 迁移（幂等）', () => {
     // 退役 id → 当前 id；同一条目的模型/档位原样保留
     expect(roles.racerA).toEqual({ engine: 'omp', modelId: 'legacy/m', effort: 'high' });
     // 非法引擎回落该角色默认（racerB 默认 kimi），不静默保留脏值
-    expect(roles.racerB).toEqual({ engine: 'kimi', modelId: 'x', effort: 'low' });
+    // 引擎回退必须清旧 slug/effort（目标引擎目录里没有 bogus 的模型）。
+    expect(roles.racerB).toEqual({ engine: 'kimi', modelId: '' });
     // 合法引擎原样保留；未配置角色按默认补全
     expect(roles.judge).toEqual({ engine: 'omp', modelId: 'rpc/m' });
     expect(roles.builder).toEqual({ engine: 'codex', modelId: '', effort: '' });

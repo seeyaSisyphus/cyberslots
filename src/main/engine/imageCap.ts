@@ -2,12 +2,12 @@
  * imageCap — 引擎直发图片的大小防护（omp RPC base64 内联等通道专用）。
  *
  * 与 attachments.ts 分离的原因：本模块依赖 Electron nativeImage（压缩/解码），
- * 而 attachments.ts 被 visionBridge 等纯逻辑模块及其 node 环境单测引用，
+ * 而 attachments.ts 被纯逻辑模块及其 node 环境单测引用，
  * 必须保持零 Electron 依赖。
  *
  * 语义与 readInlineImage 一致（非白名单格式 / 读取失败返回 undefined，
  * 调用方退化路径引用）。两条收敛：
- *   · 最长边超过 maxSide 时等比压缩为 JPEG q80（与 VisionService 转写链路一致）；
+ *   · 最长边超过 maxSide 时等比压缩为 JPEG q80（控制单帧体积）；
  *   · 给定 maxBase64Chars（出站帧预算）时，按「先降质量、再降边长」的阶梯收敛，
  *     直到 base64 字符数落入预算；压不下则返回 undefined，由调用方按契约 465
  *     降级为 `[附件] path` 注记，绝不把超限帧交给传输层。
@@ -19,7 +19,7 @@ import { readFileSync } from 'node:fs';
 
 import { inlineImageMime, type InlineImage } from './attachments';
 
-/** 引擎直发图片的最长边上限（对齐 VisionService 默认 maxSide）。 */
+/** 引擎直发图片的最长边上限（与出站帧预算同源）。 */
 export const ENGINE_INLINE_MAX_SIDE = 2048;
 
 /** 预算收敛时的 JPEG 质量阶梯（先降质量，尽量保住分辨率）。 */

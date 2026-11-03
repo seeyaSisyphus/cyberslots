@@ -78,8 +78,6 @@ const PLAN_STREAMS_AS_TEXT: Record<EngineId, boolean> = {
   // —— 普通回复不该被提升成计划卡，故 false。
   'omp': false,
   codex: false,
-  // antigravity 冻结：未核查其计划通道，保持原行为（原排除式实现的缺省 = true）。
-  antigravity: true,
   dsh: true,
   // Pi 核心无计划模式/计划通道（PLAN_MODE_SUPPORT=false，planStream 面 unsupported）
   // → 计划只能经正文产出，普通回复不得被提升成计划卡。

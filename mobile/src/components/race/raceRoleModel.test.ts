@@ -12,7 +12,6 @@ const ENGINES: EngineInfo[] = [
   { id: 'codex', label: 'Codex', available: true },
   { id: 'dsh', label: 'DeepSeek Harness', available: true },
   { id: 'claude', label: 'Claude Code', available: true },
-  { id: 'antigravity', label: 'Antigravity', available: true },
   { id: 'opencode', label: 'opencode', available: false },
 ];
 
@@ -38,7 +37,7 @@ const CATALOG: RemoteEngineSettingsCatalog = {
 };
 
 describe('raceRoleModel', () => {
-  it('剥离模型 provider 前缀、改写 Claude 网关槽位、输出引擎短名并剔除冻结候选', () => {
+  it('剥离模型 provider 前缀、改写 Claude 网关槽位、输出引擎短名', () => {
     const codexState = deriveRaceRoleFieldState({
       role: 'racerA',
       value: { engine: 'codex', modelId: 'wb/glm-5.3', effort: 'high' },
@@ -51,7 +50,6 @@ describe('raceRoleModel', () => {
       followEffortLabel: '默认（最大档）',
     });
 
-    expect(codexState.selectableEngines.map((e) => e.id)).not.toContain('antigravity');
     expect(codexState.modelShortText).toBe('GLM 5.3');
     expect(codexState.presetWing).toBe('none');
 
@@ -100,7 +98,7 @@ describe('raceRoleModel', () => {
     expect(emptyModelState.effortDisabled).toBe(false);
   });
 
-  it('DSH 附翼按角色分流：builder 为 editable，只读角色为 readonly；冻结引擎整行只读', () => {
+  it('DSH 附翼按角色分流：builder 为 editable，只读角色为 readonly', () => {
     const builder = deriveRaceRoleFieldState({
       role: 'builder',
       value: { engine: 'dsh', modelId: 'deepseek-r1', effort: 'max', agentPreset: 'minimal' },
@@ -129,20 +127,6 @@ describe('raceRoleModel', () => {
     });
     expect(racer.presetWing).toBe('readonly');
     expect(racer.effectivePreset).toBe('standard');
-
-    const frozen = deriveRaceRoleFieldState({
-      role: 'racerA',
-      value: { engine: 'antigravity', modelId: 'legacy', effort: 'low' },
-      engines: ENGINES,
-      catalog: CATALOG,
-      locale: 'zh',
-      allowEmptyDefault: true,
-      showAgentPreset: true,
-      followModelLabel: '跟随引擎默认',
-      followEffortLabel: '默认（最大档）',
-    });
-    expect(frozen.frozen).toBe(true);
-    expect(frozen.effortDisabled).toBe(true);
   });
 
   it('切换引擎与物化目录：设置面清空回默认并清理残留 preset，发令面物化首项', () => {

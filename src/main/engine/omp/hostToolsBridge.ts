@@ -1,5 +1,5 @@
 /**
- * hostToolsBridge — 把 CS 既有的 MCP server（browser / computer / vision 内建形态，
+ * hostToolsBridge — 把 CS 既有的 MCP server（browser / computer 内建形态，
  * 以及扩展注册表里的通用 stdio / http 条目）桥接成 omp RPC 的 **host tools**。
  *
  * 为什么需要桥（决策 ④）：已退役的 ACP 壳走 `newSession.mcpServers` 把 MCP server

@@ -39,7 +39,7 @@ const DSH_SUBMENU_CLOSE_DELAY = 200;
 
 /** 快捷创建的引擎选择 — 建会话时定引擎，避免进会话后切引擎走 forkToEngine 产生分支。
  *  列表顺序跟随设置 engineOrder。multiRootBadge = 目标是多目录工作区，
- *  无原生多根的引擎（opencode/kimi/antigravity）行尾挂「非原生工作区」徽标。
+ *  无原生多根的引擎（opencode/kimi）行尾挂「非原生工作区」徽标。
  *  worktreeTarget（项目 cwd / 工作区 workspaceId）存在时弹层底部带「隔离
  *  worktree」开关行：打开菜单即重置为关并预查 git 可用性；勾选后点引擎
  *  创建请求带 worktree:{mode:'new'}。

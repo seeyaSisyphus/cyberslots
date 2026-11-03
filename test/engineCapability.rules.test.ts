@@ -140,9 +140,8 @@ const v = collectCapabilitySourceDrift(read({ [ADAPTER_SOURCE.kimi]: 'class A {}
 expect(v.some((x) => x.code === 'CAPABILITY_SOURCE_DRIFT' && x.engine === 'kimi')).toBe(true);
 });
 
-it('★ 版本门引擎（claude / antigravity）的「声明 native 但实例无实现」不判红', () => {
+it('★ 版本门引擎（claude）的「声明 native 但实例无实现」不判红', () => {
 expect(VERSION_GATED_ENGINES).toContain('claude');
-expect(VERSION_GATED_ENGINES).toContain('antigravity');
 const v = collectCapabilitySourceDrift(read({ [ADAPTER_SOURCE.claude]: 'class A {}' }));
 // 只可能因「unsupported 却有实现」红，不因「native 无实现」红。
 expect(v.every((x) => !x.detail.includes('声明 native 但源码无'))).toBe(true);
@@ -201,7 +200,7 @@ expect(m, `${rel} 未匹配到版本门声明 —— 声明形态变了，请同
 return [...m![1]!.matchAll(/'([^']+)'/g)].map((x) => x[1]!).sort();
 }
 
-it('★ 两处源码集合同源（含 claude/antigravity，语义逐字）', () => {
+it('★ 两处源码集合同源（仅 claude，语义逐字）', () => {
 // 为什么读源码而不是 import：`engineCapability.rules.ts` 被 parity-report.mjs 用
 // esbuild 打包（无 @shared 别名），import 主进程 audit 会让打包直接失败（实测）。
 // 故用「两处源码集合相等」看守漂移；任何一边改名单而另一边漏改即红。
@@ -215,7 +214,6 @@ const rules = versionGatedFrom(
 );
 expect(rules).toEqual(audit);
 expect(rules).toContain('claude');
-expect(rules).toContain('antigravity');
 // 运行时导出与源码声明一致（防导出被改成别的表达式）。
 expect([...VERSION_GATED_ENGINES].sort()).toEqual(audit);
 });

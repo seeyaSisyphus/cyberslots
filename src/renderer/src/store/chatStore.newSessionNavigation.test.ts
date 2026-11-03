@@ -52,7 +52,6 @@ beforeEach(() => {
     cronEditTask: null,
     sidebarSearchOpen: true,
     worktreeMergeSessionId: 's-wt',
-    agySwitchFor: 's-active',
     externalProjectTarget: null,
   });
   useRaceStore.setState({ activeRaceId: null, raceViews: {}, setupOpen: true, tuneOpen: true });
@@ -73,7 +72,6 @@ const expectOverlaysCleared = (): void => {
   // 会话作用域的合流面板：停在落地页/看板（activeSessionId 已 null）时导航
   // 不触发它的「切会话即收」边沿检测，必须由导航出口显式收起。
   expect(s.worktreeMergeSessionId).toBeNull();
-  expect(s.agySwitchFor).toBeNull();
   expect(useRaceStore.getState().setupOpen).toBe(false);
   expect(useRaceStore.getState().tuneOpen).toBe(false);
 };

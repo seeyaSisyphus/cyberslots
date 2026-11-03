@@ -28,7 +28,6 @@ vi.mock('../config/engineConfigs', () => ({
     opencode: {},
     // ⚠ 夹具必须带 omp 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
     'omp': {},
-    antigravity: {},
     claude: { installed: true },
     dsh: {},
   }),

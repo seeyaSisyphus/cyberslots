@@ -31,7 +31,6 @@ const ENGINE_SNAPSHOT = {
   codex: { exists: true, catalogModels: [], model: '', reasoningEffort: '', multiAgentV2: false, multiAgent: false, agentsEnabled: false },
   opencode: { installed: true },
   'omp': { installed: true },
-  antigravity: { installed: true },
   claude: { installed: true },
   dsh: { installed: false },
   pi: { installed: false, models: [] },

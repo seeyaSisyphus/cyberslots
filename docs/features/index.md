@@ -1,5 +1,27 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-11-03 追加（退役 Antigravity 引擎 —— 原第四引擎下线 · 适配器 / 账号额度自动切号 / 双端入口全删 · 用户无 agy 对话故不做任何恢复或存量迁移，详见 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户决策「把 antigravity 引擎相关代码也去掉」，并明确「我没有 agy 对话，不需要处理 agy 对话恢复的场景，无需处理任何 agy 相关场景」。落地：
+> - **① 删除面** —— `src/main/engine/antigravity/`（`AntigravityAdapter` / `resolveAntigravity` / `agyAccounts` 及测试）、`src/shared/agyPolicy.ts`、`AntigravityAccountDialog`、`scripts/agyClients.mjs` / `e2e-agy-accounts.ts` / 3 个 `probe-agy-*.mjs`；主进程 9 个 agy 账号/目录 IPC 与设置页账号卡、额度行、Composer 切号入口、chatStore 自动切号/预切/熔断/赛马救援、移动端入口全部删除。
+> - **② 引擎身份与能力表** —— `EngineId` 去掉 `'antigravity'`；`ENGINE_LABELS` / `MCP_TOOL_SUPPORT` / `PLAN_MODE_SUPPORT` / `ENGINE_CAPABILITIES` / `SUBAGENT_CARD_FIELDS` / 字形与墨迹表 / 隐藏模型表 / 权限表 / 赛马只读表 / 系统提示词降级表 / 引擎配置快照同批收窄；`FROZEN_ENGINES` / `isFrozenEngine` 谓词及其 workspaceFacts / slash / race / trust 消费点一并删除，剩余引擎回到非冻结语义。
+> - **③ 双端 UI 与门禁** —— 桌面设置引擎卡、引擎图标拱线、赛马模型目录、移动端 EnginePicker/EngineIcon/赛马角色编辑、约 100 个 `agy*`/引擎提示 i18n 键删除；能力矩阵、conformance/emitParity/anchors/subagentCard、stubAdapters、phase5、能力审计与 IPC/airspace/arch-budget/engine-literals/deps/lint/coverage 基线同步收紧。
+> - **④ 明确不做的兼容** —— 该项目**不保留** `EngineId` 死键，**不写** antigravity 会话→codex 迁移、不写 settings antigravity 旧键探测/一次性清理（vision 明文 apiKey 清理保留）。用户确认无 agy 对话，旧 agy 数据不在支持范围。cron/races 的未知引擎回退与清空失效模型 slug 是**通用兜底**，不含 agy 特判。
+> - **⑤ 有意保留** —— `OpenTarget` / `OpenerId` 的 `antigravity`（Antigravity IDE 外部打开器，非引擎）与 omp 的 `google-antigravity` provider 字符串、OMP 配额通道（数据面，正常保留）。
+> - **⑥ 验证** —— `npm run typecheck` 四配置 0 错误；`npm run check:ci:static` **33/33 全绿**；`npm run test:full` **14216 例通过 / 3 例失败**（均为 `ContextOverflowRail.test.tsx` 存量：测试期望 `.mx-6`，HEAD 代码为 `mx-4`，与本任务无关）；覆盖率 6 分区通过（删迁移代码后 `src/main` 基线按实测 72.24%→72.18% 手工下调）；`scope:check` 324 个改动全部在允许面内。**待用户实测**：设置页无 Antigravity 引擎卡/账号卡、引擎菜单无 Antigravity、用量页无 Antigravity 额度行、手机端入口下架、旧 PWA 不白屏。
+> - **行为口诀**：**「引擎退役就整条删除；没有存量就不写迁移，通用未知引擎兜底不夹带 agy 特判」**。
+>
+> 最后更新：2026-11-03（**退役 Antigravity 引擎** —— 适配器/账号额度/双端入口全删 · 无 agy 存量故不做恢复迁移 · 静态 33/33、全量 14216 例通过（3 例存量失败与本任务无关），待用户实测）
+
+> 🆕 **2026-11-03 追加（移除视觉转写 / Vision Bridge 子系统 —— 多模态时代图片原样直发 · 自动转写 / 历史补注 / 转写进度 / 视觉 MCP 全删 · 旧配置与旧手机包只读兼容，功能下线（用户决策），详见 [04-features/04-36-vision-mcp.md](04-features/04-36-vision-mcp.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户决策「去掉视觉转写相关代码，现在都是多模态模型，不需要视觉转写了」，并确认按 **A 档（整条 Vision Bridge 子系统移除）**执行，而不是只删自动转写或只删文本注入。视觉 MCP 的前提是「纯文本模型看不了图 → 先经视觉模型转写为文字」；当会话模型全部具备图片输入后该前提消失，转写反而多一次外部 API 调用、多一段发送等待与失败降级链路。落地：
+> - **① 删除面（22 文件）** —— `src/main/vision/` 整目录（VisionService 与 color / geometry / limiter / measure / stream 及测试）、`src/main/engine/visionBridge.ts`（+test）、`src/main/engine/session/HistoryImageCache.ts`（+test）、`src/shared/vision.ts` / `visionQuery.ts`（+tests）、`src/renderer/src/components/SettingsVision.tsx`、`scripts/e2e-vision-probe.ts`。
+> - **② 投递与交接（`src/main/engine/SessionManager.ts`）** —— prompt / steer / 斜杠命令 / 技能 / setGoal 的图片自动转写、历史图片补注、发送等待上限降级与 note/block 失败策略、`vision.progress` 事件、`session:vision-skip-history`、`textedImages` 全部删除；**文档附件本地提取（PDF / Word / Excel）与 `withoutForcedExtractedDocuments` 过滤保留**，图片与其余附件原样交给引擎；切引擎 / fork / undo / 赛马交接不再因「视觉名单命中」否决原生交接，文本种子中的历史图片回落为 `附件: <path>`。投递期取消语义改由通用 `AbortController` 承担（`throwIfAborted` 下沉到 `src/main/util/async.ts`）。
+> - **③ MCP / 设置 / 渲染层 / 手机端** —— `cyberslots-vision`（view_image / sample_color / measure / compare）从内置 MCP 装配、`mcpToolHints` 文案、`mcpServerScript` / `mcpLoopback` 的 vision 域与 32MB body 上限、设置页「视觉 MCP」整页、设置搜索与存储分类、i18n 文案、`chatStore.visionProgress` 与 `MessageList` 的转写指示/跳过按钮全部删除；手机端设置入口同步下架，`mobile` 写 patch 的 vision 字段删除。
+> - **④ 兼容与数据（有意的保留）** —— 旧 `settings.json` 的 `vision` 块（含明文 apiKey）在首次读取时 sanitize 后**一次性落盘剔除**（raw 判据 + 损坏文件不覆盖 + 与身份迁移合并一次写盘）；`PublicSettings.vision` 保留**只读桩 `{ enabled: false }`**（旧缓存 PWA 会读该字段，删掉会白屏，契约 99）；历史 `usage-direct-ledger.json` 的 `engine:'vision'` 行只读保留（仍入总额、不进引擎桶），不再产生新行；`userData/vision-mcp/` 残留文件不自动删除（已失效的本地 loopback 脚本/会话配置）。`imageCap`、`attachments` 多模态直发、`resolveClaudeActualModelId`、通用 `directUsage` 台账均保留。
+> - **关键文件**：`src/main/engine/SessionManager.ts`、`src/shared/types.ts`、`src/shared/ipc.ts`、`src/shared/extensionRegistry.ts`、`src/main/config/settings.ts`、`src/main/remote/settingsProjection.ts`、`src/main/remote/rpcHandler.ts`、`src/main/engine/historySeed.ts`、`src/main/engine/compactionHistory.ts`、`src/main/engine/mcpToolHints.ts`、`src/main/infra/mcpServerScript.ts`、`src/main/infra/mcpLoopback.ts`、`src/main/engine/session/raceHandover.ts`、`src/main/engine/session/raceHistoryInjector.ts`、`src/main/engine/sessionRehome.ts`、`src/main/util/async.ts`、`src/renderer/src/components/SettingsView.tsx`、`src/renderer/src/components/SettingsExtensions.tsx`、`src/renderer/src/components/MessageList.tsx`、`src/renderer/src/components/EngineSwitchOverDialog.tsx`、`src/renderer/src/store/chatStore.ts`、`src/renderer/src/i18n/domains/settings.ts`、`src/renderer/src/i18n/domains/onboarding.ts`、`mobile/src/rpc/protocol.ts`、`mobile/src/pages/SettingsPage.tsx`、`mobile/src/pages/SessionPage.tsx`。
+> - **⑤ 验证** —— `npm run typecheck` 四配置 0 错误；`npm run check:ci:static` **33/33 条全绿**；定向 **60 个改动/受影响测试文件、923 例全绿**；`npm run check:ci:behavior` 全量 **14271 例通过**（3 例失败均为 `ContextOverflowRail.test.tsx` 存量问题：该测试期望 `.mx-6`，而当前 HEAD 的 `chatColumnLayout.ts` 已是 `mx-4`，已在干净 HEAD 临时 worktree 复跑确认，与本任务无关）；覆盖率六分区均不低于基线；`scope:check` 139 个改动全部在允许面内；契约 203 能红自检 3 项（settings 清理 / registry 伪条目丢弃 / 投影恒 false）改坏即红后复原。**待用户实测**：设置页无「视觉 MCP」、发图无转写进度与图片描述、引擎工具清单无 `cyberslots-vision`、切引擎含图历史按原生/路径文本处理、旧手机端设置页不白屏。
+> - **行为口诀**：**「模型能看图，就别先把图翻译成字；转写链路整条下线，旧配置与旧包留只读桩」**。
+>
+> 最后更新：2026-11-03（**移除视觉转写 / Vision Bridge 子系统** —— 多模态图片原样直发 · 自动转写/历史补注/进度/视觉 MCP 全删 · 旧配置与旧手机包只读兼容 · 静态 33/33、全量 14271 例通过（3 例存量失败与本任务无关），待用户实测）
+
 > 🆕 **2026-11-03 追加（Workflow Rail 双端隐藏 —— 桌面悬停 EyeOff / 移动端左滑 · 进行中不可隐藏 · 态势签名自愈 · 契约 49 / 441 / 492，功能设计遗漏收口，详见 [04-features/04-319-claude-code-dynamic-workflow-card.md](04-features/04-319-claude-code-dynamic-workflow-card.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户提出「workflow rail 也要支持滑动/点击隐藏」，并补充「如果没有进行中的 workflow，则可以隐藏」。核对确认：待办 / 变更 / 后台任务 / 塔 / 超窗等输入框上方行条早已有「隐藏 + 签名自愈」能力，唯独 Workflow 专属行条没有隐藏入口；属「行条隐藏能力只按通用状态条规划，遗漏了 Workflow 专属行条与『进行中实时态势不可关』准入规则」的功能设计遗漏收口。落地：
 > - **① 共享签名与准入（`src/shared/workflowRailState.ts`）** —— `WorkflowRailState` 新增 `signature`；`workflowRailSignature` 只含工作流身份 / 状态 / 成员完成度 / 阶段数（**不含耗时**，避免隐藏后下一拍复活），覆盖最新工作流身份、选中项与全部在途项；`resolveVisibleWorkflowRail` 统一「已隐藏签名 === 当前签名 → 不占行条栈槽位」；`canDismissWorkflowRail` 规定**存在 `in_progress` 时不可隐藏**，终态与 `pending` 可隐藏（pending 起跑后签名变化自动重现）。
 > - **② 桌面端（`src/renderer/src/components/WorkflowRail.tsx`）** —— `useWorkflowRailState` 读取 `workflowDismissed[sessionId]` 并过滤；主行右侧预留 `pr-8` 操作槽，悬停浮现 `RailDismissButton`（EyeOff）+ `Tip`；`canDismissWorkflowRail` 为 false 时不渲染按钮。隐藏记忆按会话落 `cs.workflowDismissed`，`deleteSession` 一并清账。
@@ -6556,20 +6578,20 @@
 | 4.20 大模型赛马（竞争式规划工作流，DAG 编排） | [04-20-model-racing.md](04-features/04-20-model-racing.md) |
 | 4.21 引擎兼容性审计（优雅降级 + 全量记账） | [04-21-compat-audit.md](04-features/04-21-compat-audit.md) |
 | 4.22 品牌 loading 动效体系 | [04-22-brand-loading.md](04-features/04-22-brand-loading.md) |
-| 4.23 Antigravity 账号导入池与设置区块 | [04-23-antigravity-accounts.md](04-features/04-23-antigravity-accounts.md) |
+| 4.23 ~~Antigravity 账号导入池与设置区块~~（**已于 2026-11-03 随引擎退役删除**） | [04-23-antigravity-accounts.md](04-features/04-23-antigravity-accounts.md) |
 | 4.24 顶部钉住当前提问（QuestionPin） | [04-24-question-pin.md](04-features/04-24-question-pin.md) |
-| 4.25 Antigravity 额度不足自动切号 | [04-25-antigravity-failover.md](04-features/04-25-antigravity-failover.md) |
+| 4.25 ~~Antigravity 额度不足自动切号~~（**已于 2026-11-03 随引擎退役删除**） | [04-25-antigravity-failover.md](04-features/04-25-antigravity-failover.md) |
 | 4.26 kimi KAP（REST+WS 单通道） | [04-26-kimi-kap.md](04-features/04-26-kimi-kap.md) |
 | 4.27 应用内通知中心 | [04-27-notification-center.md](04-features/04-27-notification-center.md) |
 | 4.28 桌面萌宠（Desktop Pet） | [04-28-desktop-pet.md](04-features/04-28-desktop-pet.md) |
 | 4.29 browser use 浏览器工具（受管/日常/内置三宿主；快照/点击/填表/截图/等待/坐标 grounding；会话预热与执行提速；CDP 桥会话路由可靠性） | [04-29-browser-everyday.md](04-features/04-29-browser-everyday.md) |
-| 4.30 Antigravity 引擎 goal 模式（借 agy `/goal`，引擎原生自主目标） | [04-30-antigravity-goal.md](04-features/04-30-antigravity-goal.md) |
+| 4.30 ~~Antigravity 引擎 goal 模式~~（**已于 2026-11-03 随引擎退役删除**） | [04-30-antigravity-goal.md](04-features/04-30-antigravity-goal.md) |
 | 4.31 AI 回答代码块一键复制（语言标签 + 复制按钮） | [04-31-code-block-copy.md](04-features/04-31-code-block-copy.md) |
 | 4.32 computer use 桌面控制（受管桌面自动化，Windows-only；UIA/SendInput、截图坐标自动映射、侧车自愈与等待工具） | [04-32-computer-use.md](04-features/04-32-computer-use.md) |
 | 4.33 快捷键体系（应用内全局 / Composer / ChatView + 设置页说明） | [04-33-keyboard-shortcuts.md](04-features/04-33-keyboard-shortcuts.md) |
 | 4.34 统一扩展管理子系统（skill / MCP 注册表 + 会话投影） | [04-34-extension-management.md](04-features/04-34-extension-management.md) |
 | 4.35 全局会话搜索（跨会话检索标题 + 消息内容，Ctrl+F 跳转高亮） | [04-35-session-search.md](04-features/04-35-session-search.md) |
-| 4.36 视觉 MCP 精确属性处理（感知/测量分离：sample_color / measure / compare + query-conditioned + claude 别名解析 + computer 点击坐标 space 契约） | [04-36-vision-mcp.md](04-features/04-36-vision-mcp.md) |
+| 4.36 ~~视觉 MCP 精确属性处理~~（**已于 2026-11-03 移除**：多模态时代图片原样直发，自动转写 / 视觉 MCP 全删，仅存历史与兼容说明） | [04-36-vision-mcp.md](04-features/04-36-vision-mcp.md) |
 | 4.37 页面过渡动画体系（useOverlayTransition / useMenuAnimation + 统一 CSS 动画类，GPU 合成层提升 + useLayoutEffect 机制） | [04-37-page-transitions.md](04-features/04-37-page-transitions.md) |
 | 4.38 文档附件能力判定与本地文本提取（PDF / Word / Excel，引擎能力 ∩ 模型能力 + 用户覆盖 + 失败负缓存） | [04-38-document-attachments.md](04-features/04-38-document-attachments.md) |
 | 4.39 自动化输入安全门（用户/自动来源分流，`running/awaiting` 拦截自动发送，防审批弹窗被代答） | [04-39-automated-delivery-guard.md](04-features/04-39-automated-delivery-guard.md) |

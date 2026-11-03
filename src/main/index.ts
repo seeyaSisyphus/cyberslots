@@ -27,7 +27,6 @@ import { DshCatalogService } from './engine/dsh/DshCatalog';
 import { TerminalService } from './terminal/TerminalService';
 import { BrowserService } from './browser/BrowserService';
 import { ComputerService } from './computer/ComputerService';
-import { VisionService } from './vision/VisionService';
 import { getSharedSkillService } from './extension/skillService';
 import { refreshModelPricing, setHolidayCalendar } from './usage/pricing';
 import { holidayCalendar, loadHolidayCalendar, refreshHolidayCalendar } from './usage/holidayCalendar';
@@ -145,7 +144,6 @@ let race: RaceManager | undefined;
 let browser: BrowserService | undefined;
 let webBrowser: WebBrowserService | undefined;
 let computer: ComputerService | undefined;
-let vision: VisionService | undefined;
 let pet: PetWindow | undefined;
 let tray: Tray | undefined;
 let settingsStore: SettingsStore | undefined;
@@ -657,7 +655,7 @@ function startApp(): void {
     // 日志；server spawn 留到首个 kimi KAP 会话按需进行。
     void kapHost.detectAtStartup().catch(() => undefined);
     terminal = new TerminalService();
-    // 直连 API 用量台账（视觉转写/标题生成）—— 单一写入者，先于使用方构造。
+    // 直连 API 用量台账（标题生成）—— 单一写入者，先于使用方构造。
     const directUsage = new DirectUsageRecorder(join(app.getPath('userData'), 'usage-direct-ledger.json'));
     sessions = new SessionManager(settings, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage);
     // 启动影子 git 可观测性：JSONL 日志 + 性能监控（零侵入架构）。
@@ -721,7 +719,6 @@ function startApp(): void {
     // builtin 宿主依赖内置浏览器内核（构造顺序：webBrowser 先于 browser 建好）。
     browser = new BrowserService(settings, webBrowser);
     computer = new ComputerService(settings);
-    vision = new VisionService(settings, directUsage);
     // 统一扩展管理：skill 管理器（注册表 SSOT + 单点投影器；IPC handler 经它进出）。
     pet = new PetWindow(() => mainWindow, settings, sessions);
     const skillService = getSharedSkillService(settings);
@@ -729,10 +726,6 @@ function startApp(): void {
     // 前缀 `browser:`/`computer:` 拦截出引擎通道）+ 审批卡外发知悉的会话信息解析。
     sessions.setBrowserTools(browser);
     sessions.setComputerTools(computer);
-    sessions.setVisionTools(vision);
-    // 视觉 MCP 工具收到的相对路径按会话 cwd 解析（模型在引擎子进程里工作，
-    // 引擎 cwd = 会话 cwd；主进程自身 cwd 与会话无关，打包后直接读相对路径必失败）。
-    vision.setSessionCwdResolver((id) => sessions!.cwdOf(id));
     // computer launch cdp:true 的 CDP 接管委托：ComputerService 选空闲端口、给目标
     // 进程追加 --remote-debugging-port 启动后，由 BrowserService 把应用主窗口接管
     // 进该会话的页面桶（browser 工具集获得桌面应用 DOM 级操作能力）。
@@ -770,7 +763,6 @@ function startApp(): void {
     // 预热 MCP loopback 出口（flag 开时）：不拉 Chrome，只保证引擎 tools/call
     // 时 endpoint.json 已就位（Chrome 由首个工具调用懒启动）。
     void browser.warmEndpoint().catch((err) => log.warn('browser', 'warm endpoint failed', undefined, err));
-    void vision.warmEndpoint().catch((err) => log.warn('vision', 'warm endpoint failed', undefined, err));
     // 硬件监控单例：阈值来自设置（通用页可自定义）。**必须先于 initRemoteSafely
     // 建立** —— 手机端 RPC（settings.update）的回流回调在下面，两条写入路径
     // （桌面 IPC.settingsSet 与手机 settings.update）都要能即时热更新阈值。
@@ -901,7 +893,7 @@ function startApp(): void {
     setHolidayCalendar(loadHolidayCalendar(join(app.getPath('userData'), 'holiday-cn.json')));
     registerIpc(
       sessions, directUsage, settings, cron, opencodeHost, dshCatalog, terminal, race,
-      browser, computer, vision, skillService, pet, webBrowser,
+      browser, computer, skillService, pet, webBrowser,
       // 桌面改设置 → 与手机 RPC 路径同口径广播（渲染层经 onSettingsChanged 重载，
       // 在线手机端经 settings.updated 覆盖权威投影）。两条写入路径共用同一真源。
       // `before` 用于「派生投影是否需重算」的 before/after 判定（模型展示黑名单：

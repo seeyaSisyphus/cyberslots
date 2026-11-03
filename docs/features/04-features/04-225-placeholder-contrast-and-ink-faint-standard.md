@@ -28,7 +28,7 @@
   3. **桌面与移动端组件全量清理（彻底消除 `placeholder:text-ink-soft`）**：
      - 全量清理桌面端 20+ 个组件中遗留的 `placeholder:text-ink-soft`，统一迁移至标准 `placeholder:text-ink-faint`：
        - `SettingsWebBrowser.tsx`（`INPUT_CLS` 与 `MONO_INPUT_CLS`，彻底根除 NTLM 白名单输入框伪正文缺陷）；
-       - `SettingsVision.tsx`（`INPUT_CLS`、`MONO_INPUT_CLS` 与视觉模型搜索框）；
+       - ~~`SettingsVision.tsx`~~（已随视觉子系统移除）；
        - `SettingsDocuments.tsx`（`INPUT_CLS`）；
        - `SettingsExtensions.tsx`（`INPUT_CLS`、`KV_INPUT_CLS` 与 MCP JSON 文本域）；
        - `SettingsRemote.tsx`（`INPUT_CLS`）；

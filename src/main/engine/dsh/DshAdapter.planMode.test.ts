@@ -93,7 +93,6 @@ describe('dsh Plan 闸口（planModeSupported 按 preset 分档）', () => {
     expect(planModeEngineSupported('codex')).toBe(true);
     expect(planModeEngineSupported('opencode')).toBe(true);
     expect(planModeEngineSupported('kimi')).toBe(true);
-    expect(planModeEngineSupported('antigravity')).toBe(true);
   });
 });
 

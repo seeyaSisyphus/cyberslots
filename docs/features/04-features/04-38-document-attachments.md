@@ -20,7 +20,7 @@
 |---|---|---|
 | Kimi KAP | `.pdf .doc .docx .xls .xlsx` | `POST /files` 上传 + `{type:'file'}` 原生附件块 |
 | opencode | `.pdf` | 仅 PDF 有原生文档 file part；Word/Excel 仍本地提取 |
-| Kimi ACP / codex / claude / omp / antigravity | 未声明 | 当前无原生文档 part，文档固定本地提取 |
+| Kimi ACP / codex / claude / omp | 未声明 | 当前无原生文档 part，文档固定本地提取 |
 
 ## LLM 能力自动识别
 
@@ -74,7 +74,7 @@
 
 - `SessionManager.prompt / steer / command / skill / setGoal` 全链路统一：
   - 等 adapter 就绪后取 `documentPlan(s)`；
-  - 文档增强后再做图片视觉转写（原 Vision Bridge 顺序不变）；
+  - 文档增强后图片/附件原样交给引擎（视觉转写已随 Vision Bridge 子系统移除）；
   - 强制提取的文档从附件列表移除。
 - 发送失败兜底：`prompt` catch 中自动尝试把“不支持文档类型”错误写入负缓存。
 

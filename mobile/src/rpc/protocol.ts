@@ -489,10 +489,6 @@ export interface RemoteEngineSwitchFit {
   truncated: boolean;
   /** keptToolOutputs 的子集：子代理/任务卡的输出（豁免切点、永远保留）张数。 */
   keptSubagentOutputs: number;
-  /** 本会话历史含图片且会走视觉桥转写 —— 此时上面的数字是**上界**（预检刻意不跑
-   *  转写、fork 侧会转写并占用同一预算）：真实保留条数只会 ≤ keptToolOutputs，
-   *  分割线/回执报的是真值。true 时决策框必须加一句披露。 */
-  historyImagesBridged: boolean;
 }
 
 /** session.engineSwitchPlan 响应（桌面 EngineSwitchPlan 同构镜像）：纯测量结果。
@@ -1767,8 +1763,10 @@ export interface PublicSettings {
   /** 硬件高负载提醒阈值（CPU/内存百分比 + 持续秒数）。 */
   deviceMonitor?: DeviceMonitorSettings;
   notifications: { taskComplete: boolean; question: boolean; error: boolean };
-  /** 视觉转写（Vision Bridge）：桌面独占配置，手机端不提供入口；
-   *  保留该字段只为兼容仍在缓存里的旧版手机包（旧 JS 会读 settings.vision.enabled）。 */
+  /** 历史只读兼容字段（视觉转写子系统已移除）：主进程恒投影 `{enabled:false}`。
+   *  保留该字段只为兼容仍在缓存里的旧版手机包 —— 旧 JS 会读
+   *  `settings.vision.enabled`，删字段会让其设置页白屏（契约 99 / 04-125）。
+   *  新代码不得读取或写入。 */
   vision: { enabled: boolean };
   browserUse: { enabled: boolean; mode: string };
   computerUse: boolean;
@@ -1840,7 +1838,6 @@ export type PublicSettingsPatch = Partial<
   /** 重试设置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */
   errorRetry?: Partial<{ enabled: boolean; maxAttempts: number }>;
   notifications?: Partial<PublicSettings['notifications']>;
-  vision?: Partial<PublicSettings['vision']>;
   browserUse?: Partial<PublicSettings['browserUse']>;
   engineDefaults?: Partial<Record<EngineId, Partial<PublicEngineDefaults>>>;
   stt?: PublicSTTSettingsPatch;

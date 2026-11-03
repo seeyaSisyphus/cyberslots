@@ -4,7 +4,7 @@
  * 两个谓词分工（guard 态刻意重叠，不得互并）：
  *  - `sidechatIsolation` 判**路由**（plan / guard / none）；
  *  - `sidechatNeedsGuard` 判**拼文**（发送侧是否前置 `SIDECHAT_GUARD`）。
- * `none` 组（claude / dsh / omp / antigravity）是已登记的隔离缺口（既不进
+ * `none` 组（claude / dsh / omp）是已登记的隔离缺口（既不进
  * plan 也不挂 guard），收紧属行为变更、需产品裁决 —— 本测试只把现状逐字钉死。
  */
 import { describe, expect, it } from 'vitest';
@@ -36,8 +36,8 @@ describe('sidechatIsolation（引擎级三态，判路由）', () => {
     expect(sidechatIsolation('opencode')).toBe('guard');
   });
 
-  it('★ 负样本：dsh / omp / antigravity / undefined = none（已登记缺口，不得静默改判）', () => {
-    for (const engine of ['dsh', 'omp', 'antigravity'] as const) {
+  it('★ 负样本：dsh / omp / undefined = none（已登记缺口，不得静默改判）', () => {
+    for (const engine of ['dsh', 'omp'] as const) {
       expect(sidechatIsolation(engine), engine).toBe('none');
     }
     expect(sidechatIsolation(undefined)).toBe('none');
@@ -47,7 +47,7 @@ describe('sidechatIsolation（引擎级三态，判路由）', () => {
   it('★ 两谓词口径对账：guard 态必须同时判需要拼文；plan/none 态不拼', () => {
     expect(sidechatNeedsGuard('kimi')).toBe(true);
     expect(sidechatNeedsGuard('opencode')).toBe(true);
-    for (const engine of ['codex', 'dsh', 'omp', 'antigravity', 'newbie'] as const) {
+    for (const engine of ['codex', 'dsh', 'omp', 'newbie'] as const) {
       expect(sidechatNeedsGuard(engine), engine).toBe(false);
     }
     expect(SIDECHAT_GUARD.length).toBeGreaterThan(0);

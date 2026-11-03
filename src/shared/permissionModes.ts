@@ -18,9 +18,6 @@ export const PERMISSION_MODES: Record<EngineId, readonly PermissionMode[]> = {
   codex: ['default', 'auto', 'yolo'],
   opencode: ['default', 'auto', 'yolo'],
   omp: ['default', 'auto', 'yolo'],
-  // antigravity 冻结：保持既有三档。其 headless 默认 auto 由 create/switch 的
-  // 既有分支决定，本表只表态值域，不改变其行为。
-  antigravity: ['default', 'auto', 'yolo'],
   claude: ['default', 'auto', 'yolo'],
   dsh: ['default', 'auto', 'yolo'],
   // Pi 核心无权限面：无逐工具审批、无沙箱档位；只有中性档 default。

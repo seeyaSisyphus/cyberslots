@@ -337,14 +337,14 @@ useEffect(() => { fetch('/api/heavy').then(setData) }, []);
 
 ```typescript
 // ✅ 只记摘要
-log.error('scope', 'Vision processing failed', {
+log.error('scope', 'Attachment processing failed', {
   imageCount: 3,
   durationMs: 2400,
   error: errorMessage // ← 仅错误消息，不含正文
 });
 
 // ❌ 严禁记正文
-log.error('scope', 'Vision input dump', {
+log.error('scope', 'Attachment input dump', {
   images: base64EncodedImages, // ❌ 禁止
   promptText: userPrompt,      // ❌ 禁止
 });

@@ -57,7 +57,6 @@ function makeSM(engineDefaults: Record<string, { modelId?: string; effort?: stri
     engineDefaults,
     browserUse: { enabled: false },
     computerUse: undefined,
-    vision: { enabled: false, targets: [] },
     mcpManager: false,
     mcpServers: [],
   };

@@ -9,7 +9,7 @@
  * 下发，引擎会静默沿用残留档，界面与实际运行脱节（显示 High 实跑 Low）。
  *
  * 返回 undefined = 该引擎/模型无档位面（控件隐藏、不下发）：
- * antigravity 无档位面；omp / opencode 目录懒加载未就绪；模型无思考档
+ * omp / opencode 目录懒加载未就绪；模型无思考档
  * 声明（kimi 无可选档 / omp 非 reasoning / opencode 无 variants）。
  */
 
@@ -156,6 +156,6 @@ export function resolveEffectiveEffort(ctx: EffortResolveContext): EffectiveEffo
       return finalize(undefined, options, options[options.length - 1]!);
     }
     default:
-      return undefined; // antigravity 等：无档位面，不下发
+      return undefined; // 未知/无档位面：不下发
   }
 }

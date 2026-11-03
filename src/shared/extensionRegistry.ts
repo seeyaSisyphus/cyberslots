@@ -18,11 +18,10 @@ import type {
   SkillEngineFlags,
   SkillProjectionRecord,
   SkillTargetId,
-  VisionSettings,
 } from './types';
 import { LEGACY_ENGINE_ID_OMP_RPC } from './types';
 
-/** MCP 可投影引擎（opencode/antigravity 无注入面，不入集；kimi 仅 ACP 通道）。
+/** MCP 可投影引擎（opencode 无注入面，不入集；kimi 仅 ACP 通道）。
  *  omp 经 **host tools 桥**（`set_host_tools`）注入，注入面成立故入集。 */
 // pi 的注入面 = 官方扩展 API `pi.registerMcpServer`（per-session、不落盘），
 // 与 codex/claude/kimi/omp 同属「本程序可投影 MCP 注册表条目」的引擎。
@@ -36,7 +35,6 @@ export const SKILL_TARGET_IDS: SkillTargetId[] = ['codex', 'kimi', 'claude', 'op
 export const BUILTIN_MCP_SERVER_NAMES = {
   browser: 'cyberslots-browser',
   computer: 'cyberslots-computer',
-  vision: 'cyberslots-vision',
 } as const;
 
 /** MCP server 名字符集：TOML bare key 子集（codex `-c mcp_servers.<name>.*` 直接拼键）。 */
@@ -211,7 +209,11 @@ export function sanitizeMcpServerEntries(raw: unknown): SanitizeResult<McpServer
   let dropped = 0;
   for (const item of raw) {
     // builtin 伪条目不信任：内置条目由 builtinMcpEntries 按 flag 现合成，永不落盘。
-    if (isRecord(item) && (item.builtin === 'browser' || item.builtin === 'computer')) {
+    // 含已退役的 'vision' 伪值（视觉子系统已移除）—— 旧文件里若残留也一律丢弃。
+    if (
+      isRecord(item) &&
+      (item.builtin === 'browser' || item.builtin === 'computer' || item.builtin === 'vision')
+    ) {
       dropped++;
       continue;
     }
@@ -235,16 +237,14 @@ export function sanitizeManagedSkillEntries(raw: unknown): SanitizeResult<Manage
 }
 
 /** 内置 server 收编为注册表条目（仅数据与 UI 层）：只读展示、不参与投影计算
- *  （投影仍由 BrowserService/ComputerService/VisionService 原链路产生），
- *  browserUse/computerUse/vision.enabled flag 是启停的唯一事实源。现合成、
- *  永不落盘。engines 全量四引擎徽标（codex/kimi/omp/claude）仅作展示
+ *  （投影仍由 BrowserService/ComputerService 原链路产生），
+ *  browserUse/computerUse flag 是启停的唯一事实源。现合成、永不落盘。
+ *  engines 全量四引擎徽标（codex/kimi/omp/claude）仅作展示
  *  （实际注入面与 MCP_TOOL_SUPPORT 一致；kimi 仅 ACP 通道，omp 走 host
  *  tools 桥）。 */
-export function builtinMcpEntries(
-  settings: { browserUse?: unknown; computerUse: boolean; vision: VisionSettings },
-): McpServerEntry[] {
+export function builtinMcpEntries(): McpServerEntry[] {
   const engines: McpEngineFlags = { codex: true, kimi: true, 'omp': true, claude: true };
-  const mk = (kind: 'browser' | 'computer' | 'vision', name: string): McpServerEntry => ({
+  const mk = (kind: 'browser' | 'computer', name: string): McpServerEntry => ({
     id: `builtin-${kind}`,
     name,
     transport: { type: 'stdio', command: '', args: [], env: {} },
@@ -254,6 +254,5 @@ export function builtinMcpEntries(
   return [
     mk('browser', BUILTIN_MCP_SERVER_NAMES.browser),
     mk('computer', BUILTIN_MCP_SERVER_NAMES.computer),
-    ...(settings.vision.enabled ? [mk('vision', BUILTIN_MCP_SERVER_NAMES.vision)] : []),
   ];
 }

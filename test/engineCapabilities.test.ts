@@ -19,6 +19,7 @@ import { describe, expect, it } from 'vitest';
 import {
   CAPABILITY_FACE_IDS,
   CAPABILITY_FACE_META,
+  AGENT_PRESET_ENGINES,
   ENGINE_CAPABILITIES,
   FACE_ADAPTER_MEMBER,
   SNAPSHOT_BIT_FACE,
@@ -27,6 +28,7 @@ import {
   anchorExists,
   capabilityOf,
   checkCapabilityConsistency,
+  engineSupportsAgentPreset,
   engineSupportsGoalLiveEdit,
   projectSessionCapabilities,
   weakCapabilityReason,
@@ -378,14 +380,14 @@ describe('engineCapabilities · 子代理卡字段级表', () => {
   });
 
   it('★ 关键格钉死（防日后「顺手补全」把协议事实改掉）', () => {
-    // stats 有 claude（引擎自报）与 opencode（客户端累计观测）两家产；bgTracking 只有 agy。
+    // stats 有 claude（引擎自报）与 opencode（客户端累计观测）两家产。
     // ⚠ `opencode.model` 于 v1→v2 替换时由 unsupported **升为 native**（v2 的子代理
     // 跑在真子会话里并有权威自报模型）—— 此处随之改为钉死 native，防止被「顺手改回」。
     // ⚠ `opencode.stats` 同样在 v2 升为 native（子会话逐步用量 + 客户端累计：
     // 后台子代理在父回合收尾后产出的量由适配器携带并冲账）—— 一并钉死。
     expect(SUBAGENT_CARD_FIELD_IDS.map((f) => [f, SUBAGENT_CARD_FIELDS.claude[f].state])).toContainEqual(['stats', 'native']);
     expect(SUBAGENT_CARD_FIELDS.opencode.stats.state).toBe('native');
-    for (const e of ['kimi', 'codex', 'antigravity'] as const) {
+    for (const e of ['kimi', 'codex'] as const) {
       expect(SUBAGENT_CARD_FIELDS[e].stats.state, `${e}.stats`).toBe('unsupported');
     }
     // ⚠ `dsh` 三格（过程/用量/模型）于 2026-09-30 升为 native：结算后**一次**
@@ -401,8 +403,6 @@ describe('engineCapabilities · 子代理卡字段级表', () => {
     expect(SUBAGENT_CARD_FIELDS['omp'].transcript.state).toBe('native');
     expect(SUBAGENT_CARD_FIELDS['omp'].stats.state).toBe('native');
     expect(SUBAGENT_CARD_FIELDS['omp'].bgTracking.state).toBe('unsupported');
-    expect(SUBAGENT_CARD_FIELDS.antigravity.bgTracking.state).toBe('native');
-    expect(SUBAGENT_CARD_FIELDS.antigravity.background.state).toBe('unsupported');
     for (const e of ['kimi', 'codex', 'opencode', 'omp', 'claude'] as const) {
       expect(SUBAGENT_CARD_FIELDS[e].bgTracking.state, `${e}.bgTracking`).toBe('unsupported');
     }
@@ -420,9 +420,9 @@ const nativesOf = (face: CapabilityFaceId): CapabilityEngine[] =>
  * 任何表改动都会在这里先红并强制复审。集合值以当前协议事实为准逐字冻结。
  */
 describe('engineCapabilities · native 集钉板（表改动即红，强制复审）', () => {
-  it('★ goal native = 六家（含 antigravity；omp/opencode 为 unsupported）', () => {
+  it('★ goal native = 五家（omp/opencode 为 unsupported）', () => {
     // 2026-10 事实：opencode 的 goal 面为 unsupported（不是「顺手统一」的候选）。
-    expect(nativesOf('goal')).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp']);
+    expect(nativesOf('goal')).toEqual(['claude', 'codex', 'dsh', 'kimi', 'omp']);
   });
 
   it('★ goalLiveEdit native = 仅 codex', () => {
@@ -457,5 +457,18 @@ describe('engineCapabilities · native 集钉板（表改动即红，强制复�
     expect(m, 'OVERRIDE_ENGINES 声明形态变了 —— 请同步本断言').toBeTruthy();
     const overrideEngines = [...m![1]!.matchAll(/'([^']+)'/g)].map((x) => x[1]!).sort();
     expect(overrideEngines).toEqual(nativesOf('nativeDocumentAttach'));
+  });
+});
+
+
+describe('具名谓词单一真源（契约 450）', () => {
+  it('AGENT_PRESET_ENGINES 按 EngineId 穷举、取值只来自表，消费端无需再写引擎名列表', () => {
+    expect(Object.keys(AGENT_PRESET_ENGINES).sort()).toEqual(Object.keys(ENGINE_CAPABILITIES).sort());
+    expect(engineSupportsAgentPreset('dsh')).toBe(true);
+    for (const engine of Object.keys(AGENT_PRESET_ENGINES).filter((e) => e !== 'dsh')) {
+      expect(engineSupportsAgentPreset(engine), engine).toBe(false);
+    }
+    expect(engineSupportsAgentPreset(undefined)).toBe(false);
+    expect(engineSupportsAgentPreset('retired-engine')).toBe(false);
   });
 });

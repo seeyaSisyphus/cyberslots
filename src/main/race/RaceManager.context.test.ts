@@ -8,7 +8,6 @@ const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 vi.mock('electron', () => ({ app: { getPath: () => state.dir }, BrowserWindow: class {}, powerMonitor: { on: () => undefined }, safeStorage: { isEncryptionAvailable: () => false } }));
 vi.mock('../log/logger', () => ({ log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
-vi.mock('../engine/antigravity/agyAccounts', () => ({ preSwitchAgyIfLagging: vi.fn() }));
 
 import { RaceManager } from './RaceManager';
 import { RaceNotDeliveredError, shouldRetryTurnError } from './raceChainError';
@@ -31,7 +30,6 @@ function setup(prepareDir?: (dir: string) => void, reuseDir = false, hostAlive =
       { kind: 'user', id: 'u1', turnId: 1, text: 'host question', createdAt: 1 },
       { kind: 'text', id: 'a1', turnId: 1, text: 'host answer', streaming: false, createdAt: 2 },
     ]),
-    releaseRaceContext: () => undefined,
     metaOf: () => ({ forkSeedCount: 1 }),
     automatedPromptBlockingStatus: () => undefined,
     announceUser: vi.fn(),
@@ -83,8 +81,6 @@ describe('RaceManager · 冻结历史接线', () => {
     expect(snapshotTitles).toContain('J');
     expect(snapshotTitles).toContain('P');
     expect(snapshotTitles).not.toContain('AU');
-    await manager.spawn({ role: 'racerA', raceId: group.id, engine: 'antigravity', cwd: '/work', modelId: 'ag', permissionMode: 'auto', planMode: false, title: 'AG', parentSessionId: 'host' });
-    expect(snapshotTitles).not.toContain('AG');
     const before = prepared[0]!.createdAt;
     const countBeforeRetry = prepared.length;
     await manager.spawn({ role: 'racerA', raceId: group.id, engine: 'kimi', cwd: '/work', modelId: 'a2', permissionMode: 'auto', planMode: false, title: 'A2', parentSessionId: 'host' });
@@ -105,20 +101,6 @@ describe('RaceManager · 冻结历史接线', () => {
     await manager.spawn({ role: 'judge', raceId: group.id, engine: 'codex', cwd: '/work', modelId: 'j', permissionMode: 'default', planMode: true, title: 'J', parentSessionId: 'host' });
     expect(prepared.at(-1)?.messages.map((m) => m.id)).toEqual(['u0', 'u1', 'a1']);
     expect(prepared.at(-1)?.turns).toBe(2);
-  });
-
-  it('纯 Antigravity 席位不落无用快照，继续保留旧摘录', () => {
-    const { manager } = setup();
-    const agyRoles = {
-      racerA: { ...roles.racerA, engine: 'antigravity' as const },
-      racerB: { ...roles.racerB, engine: 'antigravity' as const },
-      judge: { ...roles.judge, engine: 'antigravity' as const },
-      builder: { ...roles.builder, engine: 'antigravity' as const },
-      auditor: { ...roles.auditor, engine: 'antigravity' as const },
-    };
-    const group = manager.create({ prompt: 'task', cwd: '/work', roles: agyRoles, parentSessionId: 'host', contextSeed: 'digest', contextRecipe: { version: 1, mode: 'conversation', includedIds: ['u1'] } });
-    expect(group.contextSnapshotId).toBeUndefined();
-    expect(group.contextSeed).toBe('digest');
   });
 
   it('user-only 的纯图片选择会把真实附件交给选手', () => {

@@ -32,7 +32,7 @@
 
 ### ⑤ 设置页内嵌选项 i18n、去除括号后缀与子行重复标题收口
 - **选项硬编码英文**：设置页内嵌的分段选择器（Segmented）中，浏览器控制模式（`Managed` / `Everyday` / `Built-in`）、桌面控制模式（`Foreground` / `Background`）、语音识别引擎（`Vertex AI (Gemini)` / `OpenAI Compatible` / `Native`）、计划模式（`Agent` / `Plan`）选项原先硬编码英文或写死中英混合，未接入 i18n 字典；
-- **中文包残留英文括号后缀**：中文包大量条目带英文括号（如 `视觉 MCP (Vision Bridge)`、`浏览器控制 (Browser Use)`、`语言 (Language)` 等），破坏中英文纯净分流并侵占移动端横向空间；
+- **中文包残留英文括号后缀**：中文包大量条目带英文括号（如 `浏览器控制 (Browser Use)`、`语言 (Language)` 等），破坏中英文纯净分流并侵占移动端横向空间；
 - **子行标题重名**：开启「浏览器控制」与「桌面控制」后，下方的模式选择行错误复用了父级开关 label，导致连续两行显示同样的“浏览器控制”/“桌面控制”；
 - **二级弹层 i18n 遗漏**：系统通知卡片（`PushSettings.tsx`）、已订阅推送设备管理（`PushDeviceManager.tsx`）、斜线命令补全菜单（`SlashSheet.tsx`）中残留硬编码中文。
 

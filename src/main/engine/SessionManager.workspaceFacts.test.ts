@@ -12,7 +12,7 @@
  *  · **技能真展开**：多根/待投递 seed 时技能内联**全文**（断言正文 marker，不是路径）；
  *  · **原生斜杠不破**：claude/kimi/omp 的 `/命令` 逐字透传、seed/回执/branchSeedTokens
  *    全部保留；POSIX 绝对路径消息不得被误判成命令（否则丢事实/seed）；
- *  · **冻结逐字**：antigravity 的初始多根 seed / seed 优先 / 文本路由 / 公告根清单不变；
+
  *  · **单根/chat 逐字不变**：`engineText === text`（保护 displayText / slashRoute 断言）。
  *
  * harness 同既有 SessionManager 单测：vi.mock electron + tmp userData + 直接注入 sessions
@@ -46,7 +46,6 @@ vi.mock('../log/logger', () => ({
 import type { EngineEvent, SessionMeta, UnifiedMessage } from '@shared/types';
 import { estimateSeedTokens } from './historySeed';
 import { SessionManager } from './SessionManager';
-import { skillReadInstruction } from '../slash/slashService';
 import { WORKSPACE_FACTS_MAX_CHARS, workspaceFactsText } from './workspaceFacts';
 
 const PROBE_SKILL_NAME = 'probe-skill';
@@ -94,7 +93,6 @@ function makeSM(extra: Record<string, unknown> = {}): SessionManager {
     engineDefaults: {},
     browserUse: { enabled: false },
     computerUse: undefined,
-    vision: { enabled: false, targets: [], deadlineMs: 90_000, timeoutMs: 45_000 },
     mcpManager: false,
     mcpServers: [],
     errorRetry: { enabled: false },
@@ -210,7 +208,7 @@ function mkDir(...segments: string[]): string {
   return p;
 }
 
-/** 在 root 下写通用技能（codex/kimi/opencode/omp/dsh/antigravity 都可见 generic）。 */
+/** 在 root 下写通用技能（codex/kimi/opencode/omp/dsh 都可见 generic）。 */
 function writeProbeSkill(root: string): string {
   const dir = join(root, '.agents', 'skills', PROBE_SKILL_NAME);
   mkdirSync(dir, { recursive: true });
@@ -1318,96 +1316,6 @@ describe('S23-S25：旧 worktree 门控 / 旧 seed 去重 / 单根与 chat 逐�
   });
 });
 
-// ------------------------------------------------------------------ S26-S29 antigravity 冻结逐字
-
-describe('S26-S29：antigravity 冻结（文本路由 / seed 优先 / 初始 seed / 公告根清单逐字）', () => {
-  it('S26 antigravity 无 seed + /probe-skill：逐字旧「请读取技能文件」文本，无事实', async () => {
-    const sm = makeSM();
-    const a = mkDir('s26-a');
-    const b = mkDir('s26-b');
-    writeProbeSkill(a);
-    const { adapter, calls } = fakeAdapter();
-    injectSession(sm, metaOf('s26', { engine: 'antigravity', cwd: a, workspaceRoots: [a, b] }), adapter);
-    const path = join(a, '.agents', 'skills', PROBE_SKILL_NAME, 'SKILL.md');
-
-    await expect(sm.prompt('s26', `/${PROBE_SKILL_NAME} hi`)).resolves.toEqual({ delivered: true });
-
-    expect(calls.prompt).toEqual([skillReadInstruction(path, 'hi')]);
-    expect(calls.prompt[0]!.includes(FACTS_HEADER)).toBe(false);
-    expect(calls.prompt[0]!.includes(PROBE_SKILL_BODY_MARKER)).toBe(false);
-  });
-
-  it('S27 antigravity 有 seed + /probe-skill：逐字 seed 优先（route 丢弃）', async () => {
-    const sm = makeSM();
-    const a = mkDir('s27-a');
-    const b = mkDir('s27-b');
-    writeProbeSkill(a);
-    const { adapter, calls } = fakeAdapter();
-    const seed = 'SEED-antigravity';
-    const live = injectSession(sm, metaOf('s27', { engine: 'antigravity', cwd: a, workspaceRoots: [a, b], contextSeed: seed }), adapter);
-
-    await expect(sm.prompt('s27', `/${PROBE_SKILL_NAME} hi`)).resolves.toEqual({ delivered: true });
-
-    expect(calls.prompt).toEqual([`${seed}\n\n用户消息：/${PROBE_SKILL_NAME} hi`]);
-    expect(live.meta.contextSeed).toBeUndefined();
-  });
-
-  it('S28 antigravity create 多根：初始 seed 逐字旧多根文案（含映射 roots）', async () => {
-    const a = mkDir('s28-a');
-    const b = mkDir('s28-b');
-    const sm = makeSM({
-      workspaces: [{ id: 'ws28', name: '双根工作区', folders: [a, b], createdAt: 1 }],
-    });
-    // create 会在后台起引擎：本用例只考 seed 组装，stub 掉 startRuntime 防真 spawn。
-    internals(sm).startRuntime = async () => undefined;
-
-    const meta = await sm.create({ engine: 'antigravity', cwd: '', workspaceId: 'ws28' });
-
-    expect(meta.workspaceRoots).toEqual([a, b]);
-    expect(meta.contextSeed).toBe(
-      `本会话绑定多根工作区「双根工作区」，包含以下根目录（当前工作目录是第一个，其余目录也属于本项目范围，可用绝对路径访问）：\n${a}\n${b}`,
-    );
-  });
-
-  it('S29 antigravity 中途增根：公告保留旧根清单逐字（含全部 roots）', async () => {
-    const sm = makeSM();
-    const a = mkDir('s29-a');
-    const b = mkDir('s29-b');
-    const live = injectSession(sm, metaOf('s29', { engine: 'antigravity', cwd: a, workspaceRoots: [a] }));
-
-    await sm.sessionWorkspaceUpdate({ sessionId: 's29', members: [a, b] });
-
-    const note = live.meta.contextSeed ?? '';
-    expect(note).toContain(`当前根目录列表（按 slot 顺序，均可用绝对路径访问）：\n${a}\n${b}`);
-    expect(countOf(note, a)).toBeGreaterThanOrEqual(2); // active cwd + 根清单
-  });
-
-  it('S29b antigravity worktreeMigrate：公告保留旧根清单逐字（含映射后 roots；源路径不出现）', async () => {
-    const sm = makeSM();
-    const repo = makeRepo();
-    const plain = mkDir('s29b-plain');
-    const live = injectSession(
-      sm,
-      metaOf('s29b', { engine: 'antigravity', cwd: repo, workspaceRoots: [repo, plain] }),
-    );
-
-    const result = await sm.worktreeMigrate({ sessionId: 's29b', carryChanges: false });
-    const mappedCwd = result.meta.cwd;
-    const mappedRoots = result.meta.workspaceRoots ?? [];
-    expect(result.meta.worktree).toBeDefined();
-    expect(mappedCwd, '迁移后 cwd = 隔离检出').not.toBe(repo);
-    expect(mappedRoots).toHaveLength(2);
-
-    const note = live.meta.contextSeed ?? '';
-    // 冻结引擎（antigravity）逐字保留旧公告的根清单（includeRoots=true）：
-    // 调用点把 isFrozenEngine(...) 写死 false 时，这两条断言必红（BP-WSF-002）。
-    expect(note).toContain('当前根目录列表：');
-    expect(note).toContain(mappedCwd);
-    for (const root of mappedRoots) expect(note).toContain(root);
-    expect(note.includes(repo), '源路径不得出现（清单是映射后路径）').toBe(false);
-  });
-});
-
 // ------------------------------------------------------------------ S30 预投递 shrink
 
 describe('S30：预投递 shrink 只收窄 seed，事实独立（≤400）且 branchSeedTokens 同步', () => {
@@ -1519,131 +1427,5 @@ describe('S31-S32：日志语义与远程/队列同路径；I12 事实不落盘'
     expect(user.text).toBe('普通消息');
     expect(JSON.stringify(messages), '消息库不得写入事实块').not.toContain(FACTS_HEADER);
     expect(JSON.stringify(sent), '广播（含 ops）不得携带事实块').not.toContain(FACTS_HEADER);
-  });
-});
-
-// ------------------------------------------------------------------ S35 视觉 base 不含事实
-
-/**
- * S35（spec §7.1 / §8.1 I1 后半句）：事实块必须在**视觉转写 / 历史补注之后**前置。
- *
- * 为什么单列：makeSM 默认 `vision.enabled=false` 且从不 setVisionTools，historyNote
- * 永远 undefined —— 把 `withWorkspaceFacts` 移到视觉之前，其余 46 例照样全绿。本用例
- * 同时钉两条独立的因果：
- *  1. 最终载荷以事实块开头，且 historyNote 出现在事实块**之后**（顺序固定）；
- *  2. 视觉转写的 base（问题感知 prompt 的 `【用户问题】`）不含事实块与额外根路径
- *     —— 根清单绝不发给视觉模型。
- */
-describe('S35：视觉转写/历史补注之后才前置事实（视觉 base 不含根清单）', () => {
-  it('★ S35 视觉启用 + 历史图片 + 本轮图片：prompt 以事实开头、historyNote 在事实之后；视觉 prompt 不含事实/额外根', async () => {
-    const sm = makeSM({
-      vision: {
-        enabled: true,
-        targets: [{ engine: 'opencode', models: ['test-model'], onError: 'note' }],
-        prompt: '请描述这张图片。',
-        queryConditioned: true,
-        deadlineMs: 90_000,
-        timeoutMs: 45_000,
-      },
-    });
-    const a = mkDir('s35-a');
-    const b = mkDir('s35-b');
-    const currentImage = join(a, 'current.png');
-    const historyImage = join(a, 'history.png');
-    const visionCalls: Array<{ path: string; prompt?: string }> = [];
-    sm.setVisionTools({
-      describeImagePath: async (path: string, opts?: { prompt?: string }) => {
-        visionCalls.push({ path, prompt: opts?.prompt });
-        return path === historyImage ? 'HISTORY_IMAGE_DESC' : 'CURRENT_IMAGE_DESC';
-      },
-    } as never);
-    const { adapter, calls } = fakeAdapter();
-    const historyMessage: UnifiedMessage = {
-      kind: 'user',
-      id: 's35-h1',
-      turnId: 1,
-      text: '历史带图',
-      attachments: [historyImage],
-      createdAt: 100,
-    };
-    injectSession(
-      sm,
-      metaOf('s35', { engine: 'opencode', cwd: a, workspaceRoots: [a, b] }),
-      adapter,
-      [historyMessage],
-    );
-
-    // 命中视觉关键词（「颜色」）→ transcribeForModel 生成问题感知 prompt，可取证 base。
-    const userText = '这个截图的按钮颜色是什么？';
-    await expect(sm.prompt('s35', userText, [currentImage])).resolves.toEqual({ delivered: true });
-
-    const sent = calls.prompt[0]!;
-    expect(sent.startsWith(FACTS_HEADER), '事实在视觉/历史之后前置 → 载荷以事实块开头').toBe(true);
-    expect(sent).toContain('【历史图片转写】');
-    expect(sent).toContain('HISTORY_IMAGE_DESC');
-    expect(sent).toContain('CURRENT_IMAGE_DESC');
-    const factsIdx = sent.indexOf(FACTS_HEADER);
-    const historyIdx = sent.indexOf('【历史图片转写】');
-    expect(factsIdx).toBe(0);
-    expect(historyIdx, 'historyNote 必须在事实块之后（顺序固定）').toBeGreaterThan(factsIdx);
-
-    // 视觉 base 取证：问题感知 prompt 里的用户问题 = 事实前置前的 engineText。
-    const currentCall = visionCalls.find((c) => c.path === currentImage);
-    expect(currentCall, '本轮图片必须被转写（否则上面 CURRENT_IMAGE_DESC 是假绿）').toBeDefined();
-    expect(currentCall!.prompt, '命中视觉关键词 → 应有问题感知 prompt').toBeDefined();
-    expect(currentCall!.prompt, '根清单不得发给视觉模型').not.toContain(FACTS_HEADER);
-    expect(currentCall!.prompt, '额外根不得发给视觉模型').not.toContain(b);
-    expect(currentCall!.prompt).toContain(userText);
-    expect(visionCalls.some((c) => c.path === historyImage), '历史图片也必须被转写').toBe(true);
-  });
-});
-
-// ------------------------------------------------------------------ S36 native 斜杠的 historyNote 后置
-
-/**
- * S36（R4 P2-3）：native 斜杠轮的 `historyNote` 必须**追加在命令之后**。
- *
- * 引擎要求命令在首行（Pi/claude/kimi/omp 都如此）：把历史图片补注前置会让 `/` 不再
- * 在行首，引擎不再展开命令。修复前形态 = `${historyNote}\n\n${engineText}`；本用例
- * 断言最终载荷以命令原文开头且 note 在其后，把顺序改回前置即红。
- */
-describe('S36：native 斜杠 + 历史图片 → historyNote 追加在命令之后（行首保留 /）', () => {
-  it('★ pi 原生斜杠 + 历史图片：载荷 = /命令 在前、historyNote 在后', async () => {
-    const sm = makeSM({
-      vision: {
-        enabled: true,
-        targets: [{ engine: 'pi', models: ['test-model'], onError: 'note' }],
-        prompt: '请描述这张图片。',
-        queryConditioned: true,
-        deadlineMs: 90_000,
-        timeoutMs: 45_000,
-      },
-    });
-    const a = mkDir('s36-a');
-    const historyImage = join(a, 'history.png');
-    sm.setVisionTools({
-      describeImagePath: async () => 'S36_HISTORY_DESC',
-    } as never);
-    const { adapter, calls } = fakeAdapter();
-    const historyMessage: UnifiedMessage = {
-      kind: 'user',
-      id: 's36-h1',
-      turnId: 1,
-      text: '历史带图',
-      attachments: [historyImage],
-      createdAt: 100,
-    };
-    // 单根 + 无 seed：expandForFacts=false，路由未命中 → 原生命令透传（本用例要测的形态）。
-    injectSession(sm, metaOf('s36', { engine: 'pi', cwd: a }), adapter, [historyMessage]);
-
-    await expect(sm.prompt('s36', '/engine-only hi')).resolves.toEqual({ delivered: true });
-
-    const sent = calls.prompt[0]!;
-    expect(sent.startsWith('/engine-only hi'), '命令必须在行首（前置 note 会让引擎不再展开）').toBe(true);
-    expect(sent).toContain('【历史图片转写】');
-    expect(sent).toContain('S36_HISTORY_DESC');
-    expect(sent.indexOf('【历史图片转写】')).toBeGreaterThan(sent.indexOf('/engine-only hi'));
-    // 反证：修复前的「note 前置」形态不得出现。
-    expect(sent.startsWith('【历史图片转写】')).toBe(false);
   });
 });

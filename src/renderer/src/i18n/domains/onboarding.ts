@@ -93,8 +93,6 @@ export const zh = {
   engineSwitchOverKeepProseTokens: "该档实际约 {chars} 字符（按 1 字符≈1 token 保守估算；占目标窗口 {pct}）",
   engineSwitchOverKeepProseDeclaredBudget:
     "目标窗口未知：本档按保守 {budget} 字符预算裁切（这是声明地板，不是目标窗口容量）。",
-  engineSwitchOverKeepProseUpperBound:
-    "（本会话含历史图片：预检不做图片转写，切过去时会补上转写描述并占用同一预算 —— 实际保留的工具输出只会比上面这个数少，切完的分割线报的是真值。）",
   // 兼容面：旧主进程/异常缺 `keepProseFit` 时仍如实说明；新主进程窗口未知时
   // 会给出 40k 声明预算的 fit，并在 `engineSwitchOverKeepProseDeclaredBudget` 披露。
   engineSwitchOverKeepProseNoWindow:
@@ -271,8 +269,6 @@ export const en: Record<keyof typeof zh, string> = {
     "This mode comes to about {chars} characters (conservative 1 char ≈ 1 token; {pct} of the target window)",
   engineSwitchOverKeepProseDeclaredBudget:
     "Target window unknown: this mode uses a conservative {budget}-character declared budget (not the target window's capacity).",
-  engineSwitchOverKeepProseUpperBound:
-    "(This chat has history images: the precheck does not transcribe them, while the handover will add their descriptions into the same budget — so the number of tool outputs actually kept can only be lower than the count above. The divider after the switch reports the real figure.)",
   engineSwitchOverKeepProseNoWindow:
     "\"Keep all prose (trims early tool output)\" is unavailable this time: the target engine has not reported a context window, and this mode computes its cutoff from that window (no guessing). Let it run one turn in the target engine so it reports a window, or switch to an engine/model that already reports one.",
   engineSwitchTargetModelMissing:

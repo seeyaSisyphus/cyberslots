@@ -30,7 +30,7 @@ interface DocumentsSectionProps {
  * 依据在主进程决策链里（`engine/documentPolicy.ts` 的 `resolveNativeDocumentExtensions`）：
  * 它**遍历 `engineNativeExtensions`** —— 未声明该能力的引擎集合为空，循环体一次都不进，
  * 用户覆盖（决策链第 2 步）**永不被查询** → 对这类引擎加覆盖规则是死配置。
- * 当前声明者只有 kimi（5 种扩展名）与 opencode（仅 .pdf）；codex / omp / claude / dsh / agy
+ * 当前声明者只有 kimi（5 种扩展名）与 opencode（仅 .pdf）；codex / omp / claude / dsh
  * 都未声明（codex 源码里也明写「原生文档 part（nativeDocumentExtensions 未声明）」）。
  *
  * ⚠ 新引擎接入时若给适配器加了 `nativeDocumentExtensions`，**必须同时**把它的 id 加到这里，

@@ -45,7 +45,7 @@
 
 | 级别 | 用途 | 落盘 |
 |---|---|---|
-| `debug` | 高频细节（ai-server stdout、agy 每回合 spawn 等） | 默认不落盘；`CS_LOG_LEVEL=debug` 环境变量开启 |
+| `debug` | 高频细节（ai-server stdout 等） | 默认不落盘；`CS_LOG_LEVEL=debug` 环境变量开启 |
 | `info` | 关键生命周期：启动、会话创建/关闭、引擎 spawn/ready、赛马阶段流转、定时任务触发/完成 | ✔ |
 | `warn` | 降级/重试/意外退出但可继续（KAP 降级 ACP、引擎进程意外退出、配额查询失败） | ✔ |
 | `error` | 失败：IPC handler 抛错、持久化失败、spawn 失败、未捕获异常 | ✔ |
@@ -59,7 +59,7 @@
 |---|---|
 | `app.startup` / `app.shutdown` / `app.window` / `app.error` | 启动流程、单例锁、孤儿清理、窗口、退出清理、主进程未捕获异常 |
 | `session` | 会话创建/prompt 回合（含耗时）/分叉/关闭/删除、引擎事件错误、持久化 |
-| `engine.codex` / `engine.kimi` / `engine.omp` / `engine.claude` / `engine.antigravity` | 引擎进程 spawn（命令行摘要）/意外退出（含 stderr 尾部）/spawn 失败/KAP WS 重连 |
+| `engine.codex` / `engine.kimi` / `engine.omp` / `engine.claude` / `engine.dsh` / `engine.pi` | 引擎进程 spawn（命令行摘要）/意外退出（含 stderr 尾部）/spawn 失败/KAP WS 重连 |
 | `host.opencode` / `host.kap` | 共享 server 进程 spawn/ready/exit |
 | `browser` / `browser.host` | browser use 工具服务：工具调用的摘要审计（动作类型/目标选择器或坐标/耗时/成功否——截图、页面 DOM、输入文本内容**绝不落盘**）、受管 Chrome spawn/就绪/退出、MCP 注册与降级 |
 | `proxy.codex` / `proxy.kimi` | 内置 ai-server 路由前端（本程序 utilityProcess 组件） |

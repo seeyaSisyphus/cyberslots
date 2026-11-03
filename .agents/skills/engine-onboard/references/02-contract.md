@@ -51,7 +51,7 @@ capabilities = { goal: !!adapter.setGoal, steer: !!adapter.steer, fork: !!adapte
 
 `snapshotInFlightUsage` 的硬约束：**口径必须与 `finishTurn` 构造的 `UsageInfo` 逐字段一致**、
 **不得清空/消费任何累计槽**、**严禁读跨回合残留值**（会把上回合用量记到本回合）。
-无可靠中途累计的引擎**应当不实现**（omp / kimi ACP / antigravity 就是缺席的）。
+无可靠中途累计的引擎**应当不实现**（omp / kimi ACP 就是缺席的）。
 
 `setContextWindow` 的硬约束：**引擎自报窗口优先** —— 实现方只在自己尚未从协议里学到窗口时
 用它兜底，后续任一自报值必须能覆盖它（claude 的 `result.modelUsage`、dsh 的 `request/context`

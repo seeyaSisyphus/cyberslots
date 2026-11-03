@@ -2,15 +2,6 @@
   "version": 1,
   "entries": [
     {
-      "signature": "src/renderer/src/components/AntigravityAccountDialog.tsx|A|fixed inset-0 z-40 flex items-center justify-center bg-black/30",
-      "file": "src/renderer/src/components/AntigravityAccountDialog.tsx",
-      "rule": "A",
-      "count": 1,
-      "snippet": "<div className=\"fixed inset-0 z-40 flex items-center justify-center bg-black/30\" onClick={close}>",
-      "reason": "Antigravity 账号弹窗（引擎冻结文件，禁止改动）；airspace 由 useAppAirspaceViewReasons 的 view.agySwitch 登记，fixed 根仅保留兼容底线。",
-      "reviewBy": "2026-11-20"
-    },
-    {
       "signature": "src/renderer/src/components/Composer.tsx|A|fixed inset-0 z-30",
       "file": "src/renderer/src/components/Composer.tsx",
       "rule": "A",
@@ -65,39 +56,12 @@
       "reviewBy": "2026-11-20"
     },
     {
-      "signature": "src/renderer/src/components/Select.tsx|A|fixed inset-0 z-[60] overlay-out overlay-in",
-      "file": "src/renderer/src/components/Select.tsx",
-      "rule": "A",
-      "count": 1,
-      "snippet": "<div className={`fixed inset-0 z-[60] ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />",
-      "reason": "通用 Select 下拉的透明 fixed 遮罩 + body portal；弹层位置随调用点变化。",
-      "reviewBy": "2026-11-20"
-    },
-    {
-      "signature": "src/renderer/src/components/Select.tsx|B|<> <div className={`fixed inset-0 z-[60] ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} /> <#6a95f6b8f5",
-      "file": "src/renderer/src/components/Select.tsx",
-      "rule": "B",
-      "count": 1,
-      "snippet": "createPortal( <> <div className={`fixed inset-0 z-[60] ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} /> <div ref={popRef} id={listId} role=\"listbox\" st…",
-      "reason": "通用 Select 下拉的透明 fixed 遮罩 + body portal；弹层位置随调用点变化。",
-      "reviewBy": "2026-11-20"
-    },
-    {
       "signature": "src/renderer/src/components/SelectionChip.tsx|A|fixed inset-0 z-30 cursor-default",
       "file": "src/renderer/src/components/SelectionChip.tsx",
       "rule": "A",
       "count": 1,
       "snippet": "<div className=\"fixed inset-0 z-30 cursor-default\" onClick={onClose} />",
       "reason": "输入框选区 chip 菜单的透明 fixed 遮罩；位于会话列内。",
-      "reviewBy": "2026-11-20"
-    },
-    {
-      "signature": "src/renderer/src/components/Tip.tsx|B|<div ref={tipRef} role=\"tooltip\" className={leaving ? 'tip-out' : 'tip-in'} {...(interactive ? { onPointerEnter: () => {#3750a5f1bc",
-      "file": "src/renderer/src/components/Tip.tsx",
-      "rule": "B",
-      "count": 1,
-      "snippet": "createPortal( <div ref={tipRef} role=\"tooltip\" className={leaving ? 'tip-out' : 'tip-in'} {...(interactive ? { onPointerEnter: () => { panelHoveredRef.current = true; clearTimeout(…",
-      "reason": "全局 tooltip 的 body portal；pointer-events-none 且瞬态。",
       "reviewBy": "2026-11-20"
     },
     {
@@ -221,6 +185,17 @@
         "src/renderer/src/components/Sidebar.tsx|A|fixed inset-0 z-40 overlay-out overlay-in",
         "src/renderer/src/components/Sidebar.tsx|B|<> <div className=\"fixed inset-0 z-10\" onClick={() => setOpen(false)} /> <div style={dropStyle()} className={`z-20 max-h#a603d0eac7",
         "src/renderer/src/components/Sidebar.tsx|B|<> <div className={`fixed inset-0 z-40 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} /> <di#dfb2f12533"
+      ],
+      "reason": "prune stale baseline entries"
+    },
+    {
+      "date": "2026-11-03",
+      "action": "prune",
+      "signatures": [
+        "src/renderer/src/components/AntigravityAccountDialog.tsx|A|fixed inset-0 z-40 flex items-center justify-center bg-black/30",
+        "src/renderer/src/components/Select.tsx|A|fixed inset-0 z-[60] overlay-out overlay-in",
+        "src/renderer/src/components/Select.tsx|B|<> <div className={`fixed inset-0 z-[60] ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} /> <#6a95f6b8f5",
+        "src/renderer/src/components/Tip.tsx|B|<div ref={tipRef} role=\"tooltip\" className={leaving ? 'tip-out' : 'tip-in'} {...(interactive ? { onPointerEnter: () => {#3750a5f1bc"
       ],
       "reason": "prune stale baseline entries"
     }

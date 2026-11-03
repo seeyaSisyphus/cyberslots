@@ -14,13 +14,14 @@ graph TB
     end
     
     subgraph Main["⚙️ src/main 主进程"]
-        subgraph Engine["🧩 Engine Adapters (6 engines)"]
+        subgraph Engine["🧩 Engine Adapters (7 engines)"]
             claude["ClaudeAdapter\n372K LOC ⚠️"]
             codex["CodexAdapter\n~200K LOC"]
             omp["OmpAdapter\n~150K LOC"]
             kimi["KimiAdapter\n~80K LOC"]
             opencode["OpencodeAdapter\n~90K LOC"]
-            agy["Antigravity\n冻结状态 ❄️"]
+            dsh["DshAdapter"]
+            pi["PiAdapter"]
         end
         
         subgraph Core["核心编排"]
@@ -213,7 +214,6 @@ graph TB
 │      - worktree:merge                                            │
 │      - browser:navigate                                          │
 │      - computer:execute                                          │
-│      - vision:processImage                                       │
 │                                                                   │
 └─────────────────────────────────────────────────────────────────┘
 ```

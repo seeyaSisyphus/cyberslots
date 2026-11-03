@@ -1,4 +1,4 @@
-import { engineSupportsAgentPreset, isFrozenEngine } from './engineCapabilities';
+import { engineSupportsAgentPreset } from './engineCapabilities';
 import { RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode, type RaceRole } from './race';
 import { LEGACY_ENGINE_ID_OMP_RPC, normalizeEngineId, type RaceRoleDefaultSetting, type RaceSettings } from './types';
 
@@ -43,18 +43,22 @@ export function sanitizePersistedRaceRoles(
     const fallback = defaultRoles[role]?.engine ?? defaultFallbackEngine;
     const normalized = normalizeEngineId(raw.engine);
     let engine: RaceRoleDefaultSetting['engine'];
+    let engineFellBack = false;
     if (normalized) {
       engine = normalized;
       if (raw.engine === LEGACY_ENGINE_ID_OMP_RPC) hooks?.onLegacyMigrated?.(role);
     } else {
       engine = fallback;
+      engineFellBack = true;
       hooks?.onUnknownEngine?.(role, typeof raw.engine === 'string' ? raw.engine : typeof raw.engine, fallback);
     }
     const agentPreset = sanitizeRaceRoleAgentPreset(role, engine, raw.agentPreset);
     out[role] = {
       engine,
-      modelId: typeof raw.modelId === 'string' ? raw.modelId : '',
-      ...(typeof raw.effort === 'string' ? { effort: raw.effort } : {}),
+      // 引擎已回退时旧 slug 在目标引擎目录里不存在：与 sessions 迁移同口径清空，
+      // 否则 codex 会带 gemini-* 启动并报 modelNotFound。
+      modelId: engineFellBack ? '' : typeof raw.modelId === 'string' ? raw.modelId : '',
+      ...(engineFellBack ? {} : typeof raw.effort === 'string' ? { effort: raw.effort } : {}),
       ...(agentPreset ? { agentPreset } : {}),
     };
   }
@@ -120,7 +124,7 @@ export function mergeRaceSettingsPatch(current: RaceSettings, raw: unknown): Rac
     if (!isRecord(value)) return null;
     const previous = next.roles[role] ?? { engine: 'codex', modelId: '', effort: '' };
     const engine = value.engine === undefined ? previous.engine : normalizeEngineId(value.engine);
-    if (!engine || isFrozenEngine(engine)) return null;
+    if (!engine) return null;
     const roleNext: RaceRoleDefaultSetting = { ...previous, engine };
     if (!mergeRoleString(roleNext, 'modelId', value.modelId, 200)) return null;
     if (!mergeRoleString(roleNext, 'effort', value.effort, 64)) return null;

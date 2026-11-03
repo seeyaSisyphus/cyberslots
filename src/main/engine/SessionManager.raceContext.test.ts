@@ -2,20 +2,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-const state = vi.hoisted(() => ({ dir: '', transcribeCalls: 0 }));
+const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 vi.mock('./modelContextWindow', () => ({ resolveModelContextWindow: async () => 128_000 }));
-vi.mock('./visionBridge', async (importOriginal) => {
-  const real = await importOriginal<typeof import('./visionBridge')>();
-  return {
-    ...real,
-    transcribeHistoryImages: vi.fn(async (_cfg: unknown, _engine: unknown, _model: unknown, paths: string[]) => {
-      state.transcribeCalls += 1;
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      return new Map(paths.map((path) => [path, { ok: true, text: `description:${path}` }]));
-    }),
-  };
-});
 import { SessionManager } from './SessionManager';
 import type { RaceContextSnapshot, RaceSessionHandover } from '@shared/raceContext';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
@@ -25,17 +14,11 @@ afterEach(() => {
   vi.restoreAllMocks();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
-function setup(
-  engineDefaults: Record<string, { modelId?: string; systemPrompt?: string }> = {},
-  visionEnabled = false,
-  visionTargets: Array<{ engine: 'kimi' | 'codex'; models: string[] }> = [],
-) {
+function setup(engineDefaults: Record<string, { modelId?: string; systemPrompt?: string }> = {}) {
   state.dir = mkdtempSync(join(tmpdir(), 'sm-race-context-'));
-  state.transcribeCalls = 0;
   dirs.push(state.dir);
-  const settings = { cnyRate: 7.2, workspaceAutoTrust: true, workspaces: [], engineDefaults, vision: { enabled: visionEnabled, targets: visionTargets }, browserUse: { enabled: false }, mcpManager: false, mcpServers: [] };
+  const settings = { cnyRate: 7.2, workspaceAutoTrust: true, workspaces: [], engineDefaults, browserUse: { enabled: false }, mcpManager: false, mcpServers: [] };
   const sm = new SessionManager({ get: () => settings } as never, {} as never, {} as never, {} as never, {} as never, {} as never, { entries: () => [], record: () => undefined } as never);
-  if (visionEnabled) sm.setVisionTools({} as never);
   const calls: string[] = [];
   (sm as unknown as { startRuntime: (live: { meta: { id: string } }) => Promise<void> }).startRuntime = vi.fn(async (live) => {
     calls.push(live.meta.id);
@@ -52,7 +35,6 @@ function handover(channel: 'text' | 'native-file' | 'native-pending'): RaceSessi
     messages, window: 128_000, seedTokens: 10,
     receipt: { channel: channel === 'text' ? 'text' : 'native', turns: 1, seedCount: 2, chars: 20, ...(channel !== 'native-file' ? { pending: true } : {}) },
     handover: channel === 'text' ? { channel, seed: 'history seed' } : channel === 'native-file' ? { channel, engineSessionId: 'native-1' } : { channel },
-    textedImages: channel === 'text' ? ['shot.png'] : [],
   };
 }
 const snapshot: RaceContextSnapshot = { version: 1, raceId: 'r', mode: 'conversation', messages, seedCount: 2, turns: 1, createdAt: 1 };
@@ -71,7 +53,6 @@ describe('SessionManager.create · 赛马历史预置', () => {
     expect(meta.contextSeedIsHandover).toBe(true);
     expect(meta.branchSeedTokens).toBe(10);
     expect(meta.engineSessionId).toBeUndefined();
-    expect((sm as unknown as { textedImages: Map<string, Set<string>> }).textedImages.get(meta.id)?.has('shot.png')).toBe(true);
   });
 
   it('文本待注入只在真实 prompt 投递成功后结算', async () => {
@@ -156,40 +137,5 @@ describe('SessionManager.create · 赛马历史预置', () => {
     const hits = await sm.search({ query: 'unique-role-output' });
     expect(hits).toHaveLength(1);
     expect(hits[0]?.sessionId).toBe(meta.id);
-  });
-
-  it('同一历史图片批次的并发转写只执行一次', async () => {
-    const { sm } = setup({}, true);
-    const history: UnifiedMessage[] = [{ kind: 'user', id: 'img', turnId: 1, text: '', attachments: ['shot.png'], createdAt: 1 }];
-    const invoke = (engine: 'kimi' | 'codex', modelId: string): Promise<Map<string, { ok: boolean; text?: string }>> => (sm as unknown as {
-      transcribeHistoryImagesFor: (sessionId: string, engine: 'kimi' | 'codex', modelId: string, messages: UnifiedMessage[]) => Promise<Map<string, { ok: boolean; text?: string }>>;
-    }).transcribeHistoryImagesFor('race:r', engine, modelId, history);
-    const [a, b] = await Promise.all([invoke('kimi', 'm'), invoke('codex', 'other')]);
-    expect(state.transcribeCalls).toBe(1);
-    expect(a.get('shot.png')?.text).toBe('description:shot.png');
-    expect(b.get('shot.png')?.text).toBe('description:shot.png');
-    sm.releaseRaceContext('r');
-    await invoke('kimi', 'm');
-    expect(state.transcribeCalls).toBe(2);
-  });
-
-  it('真实 prepare 在不同引擎的视觉桥角色间共享同一次转写', async () => {
-    const { sm } = setup({}, true, [{ engine: 'kimi', models: ['m'] }, { engine: 'codex', models: ['other'] }]);
-    const imageSnapshot: RaceContextSnapshot = {
-      ...snapshot,
-      messages: [
-        { kind: 'user', id: 'img', turnId: 1, text: '', attachments: ['shot.png'], createdAt: 1 },
-        { kind: 'text', id: 'a', turnId: 1, text: 'answer', streaming: false, createdAt: 2 },
-      ],
-    };
-    const [a, b] = await Promise.all([
-      sm.prepareRaceContextHandover(imageSnapshot, 'kimi', 'm', '/work'),
-      sm.prepareRaceContextHandover(imageSnapshot, 'codex', 'other', '/work'),
-    ]);
-    expect(state.transcribeCalls).toBe(1);
-    expect(a.handover.channel).toBe('text');
-    expect(b.handover.channel).toBe('text');
-    expect(a.textedImages).toEqual(['shot.png']);
-    expect(b.textedImages).toEqual(['shot.png']);
   });
 });

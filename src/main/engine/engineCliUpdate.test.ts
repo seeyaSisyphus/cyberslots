@@ -659,23 +659,9 @@ describe('computeEngineCliPlan — 状态判定', () => {
     expect(plan).toBeUndefined();
     // 不纳入 = 连 registry 都不该打（省一次外网往返）。
     expect(fetchStub.fn).not.toHaveBeenCalled();
-    // 原因文案必须与 antigravity（原生安装）区分开 —— 不能都推给「原生安装」。
+    // 原因文案必须与原生安装区分开 —— 不能都推给「原生安装」。
     expect(info.reason).toContain('不代为升级');
     expect(info.reason).not.toContain('原生安装');
-  });
-
-  it('antigravity 原生安装且冻结 → unmanaged/native，从不给计划', async () => {
-    const { info, plan } = await computeEngineCliPlan({
-      engine: 'antigravity',
-      settings,
-      currentVersion: '1.0.0',
-      force: true,
-    });
-    expect(info.state).toBe('unmanaged');
-    expect(info.channel).toBe('native');
-    expect(plan).toBeUndefined();
-    // 原生安装引擎不该去打 registry。
-    expect(fetchStub.fn).not.toHaveBeenCalled();
   });
 
   it('latest 查询走本机 npm registry（镜像用户不得看到假可更新）', async () => {
@@ -734,14 +720,6 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     expect(res.ok).toBe(false);
     expect(res.code).toBe('not-outdated');
     expect(stopEngine).not.toHaveBeenCalled();
-  });
-
-  it('不可升级位置 → not-upgradable', async () => {
-    // antigravity 是 nativeOnly（冻结、无自带更新器）：任何情况下都不给计划。
-    const d = deps({ readCurrent: async () => '1.0.0' });
-    const res = await runEngineCliUpdate('antigravity', settings, d);
-    expect(res.ok).toBe(false);
-    expect(res.code).toBe('not-upgradable');
   });
 
   it('unknown / not-installed 不得伪装成 not-outdated（否则 UI 会静默吞掉原因）', async () => {

@@ -22,7 +22,6 @@ import { toolGroupSummary } from '@shared/turnFold';
 import { WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { summarizeTurnMetrics, type TurnMetrics } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
-import { useT } from '../i18n';
 import MessageItem, { Collapsible, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine } from './MessageItem';
 import { ThinkingRevealWindow } from './ThinkingRevealWindow';
 import ExecTranscriptModalHost from './ExecTranscriptModalHost';
@@ -31,7 +30,6 @@ import { ToolRow } from './stream/ToolRow';
 import { WorkedRow } from './stream/WorkedRow';
 import { BrandSpinner } from './brand';
 import { buildTurnConclusions } from './turnConclusion';
-import { IconButton } from './IconButton';
 import {
   collapseSnapshotRuns,
   shouldShowWorkingTail,
@@ -91,11 +89,8 @@ function MessageList({
   const retryPending = !!retryState && retryState.phase !== 'exhausted';
   const searchHighlight = useChatStore((s) => s.searchHighlight);
   const highlightId = searchHighlight?.sessionId === sessionId ? searchHighlight.messageId : undefined;
-  // 主进程侧投递在途（cron/赛马等来源无 sending）：转写/引擎启动期同样算进行态。
+  // 主进程侧投递在途（cron/赛马等来源无 sending）：引擎启动/落库期同样算进行态。
   const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
-  // 视觉转写进行态（主进程 vision.progress）：独立于通用 Working… 指示 —
-  // 转写期发送在途/steer 期流仍活动，两种场景都要能看到转写进度。
-  const vision = useChatStore((s) => s.visionProgress[sessionId]);
   // 单条回答费用：收集当前消息流里的 turn_end 快照，交给主进程按当前
   // 费率表批量计算。version 用请求快照序列化值 —— 仅回合统计行的
   // usage/模型快照变化（含 kimi 迟到的 usage.update 回填）才重算，
@@ -202,25 +197,11 @@ function MessageList({
           </div>
         ),
       )}
-      {vision && (
-        <VisionIndicator
-          sessionId={sessionId}
-          done={vision.done}
-          total={vision.total}
-          startedAt={vision.startedAt}
-          currentDone={vision.currentDone}
-          currentTotal={vision.currentTotal}
-          historyDone={vision.historyDone}
-          historyTotal={vision.historyTotal}
-          imageIndex={vision.imageIndex}
-          text={vision.text}
-        />
-      )}
       {/* Working… 准入与手机端同源（@shared/turnFold.shouldShowWorkingTail）：除「无可见
           进行态」外还必须「流尾确有未收尾回合」——只按会话状态门控时，状态投影晚于
           消息流落地（推送乱序/丢帧）会在「已停止」统计行下留一行虚假进行态（契约 8
           双端同构；2026-10-13 真机报障）。 */}
-      {(status === 'running' || status === 'awaiting' || sending || dispatching) && !vision && shouldShowWorkingTail(messages) && <ActivityIndicator />}
+      {(status === 'running' || status === 'awaiting' || sending || dispatching) && shouldShowWorkingTail(messages) && <ActivityIndicator />}
       {/* 子代理执行过程大窗宿主：挂在**折叠之上**（本层正是折叠的决策者），故卡片被折进
           `Worked for` 后大窗照旧存活 —— 修「subagent 完成后弹窗被自动关掉」。 */}
       <ExecTranscriptModalHost sessionId={sessionId} messages={messages} />
@@ -732,111 +713,6 @@ function ActivityIndicator(): JSX.Element {
         <BrandSpinner size={14} className="shrink-0 text-accent" />
       </RowIconSlot>
       <span className="font-medium activity-text" data-text="Working…">Working…</span>
-    </div>
-  );
-}
-
-/** 视觉转写进行态指示（用户知情）：主进程 vision.progress 事件驱动。
- *  本次附件与历史补注两批分开显示：本次批进行时先报本次进度；本次批完成后
- *  若历史批仍在转写，切换为「本次图片已转写完成，正在转写历史图片…」，并给
- *  出「跳过历史转写」按钮 —— 用户常常只需要本轮图片，历史图片转写可随时关掉。
- *  text = 视觉模型流式输出的实时快照：指示行下方滚动预览、自动贴底；
- *  多图并发时显示最近产出增量的那张图（imageIndex 0 基，多图时标注图序）。 */
-function VisionIndicator({
-  sessionId,
-  done,
-  total,
-  startedAt,
-  currentDone,
-  currentTotal,
-  historyDone,
-  historyTotal,
-  imageIndex,
-  text,
-}: {
-  sessionId: string;
-  done: number;
-  total: number;
-  startedAt: number;
-  currentDone?: number;
-  currentTotal?: number;
-  historyDone?: number;
-  historyTotal?: number;
-  imageIndex?: number;
-  text?: string;
-}): JSX.Element {
-  const t = useT();
-  const skipHistoryVision = useChatStore((s) => s.skipHistoryVision);
-  const [skipping, setSkipping] = useState(false);
-  const [, setTick] = useState(0);
-  const streamRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const timer = setInterval(() => setTick((n) => n + 1), 1000);
-    return () => clearInterval(timer);
-  }, []);
-  // 流式预览自动贴底跟随最新输出。
-  useEffect(() => {
-    const el = streamRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [text]);
-  const sec = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
-  const curDone = currentDone ?? 0;
-  const curTotal = currentTotal ?? 0;
-  const histDone = historyDone ?? 0;
-  const histTotal = historyTotal ?? 0;
-  const currentActive = curTotal > 0 && curDone < curTotal;
-  const historyActive = histTotal > 0 && histDone < histTotal;
-  // 按钮只在本轮图片全部完成后出现：它跳过的是「本条消息之前」的历史图片，
-  // 本轮图片此时已转写完成，不在跳过范围内。
-  const showSkipHistory = historyActive && !currentActive;
-  let labelKey: 'visionTranscribing' | 'visionTranscribingCurrent' | 'visionCurrentDoneHistory' | 'visionTranscribingHistory' | 'visionTranscribedSending' =
-    'visionTranscribing';
-  let labelDone = done;
-  let labelTotal = total;
-  if (currentActive) {
-    labelKey = 'visionTranscribingCurrent';
-    labelDone = curDone;
-    labelTotal = curTotal;
-  } else if (historyActive) {
-    labelKey = curTotal > 0 ? 'visionCurrentDoneHistory' : 'visionTranscribingHistory';
-    labelDone = histDone;
-    labelTotal = histTotal;
-  } else if (total > 0 && done >= total) {
-    labelKey = 'visionTranscribedSending';
-  }
-  const onSkipHistory = (): void => {
-    if (skipping || !historyActive) return;
-    setSkipping(true);
-    void skipHistoryVision(sessionId).finally(() => setSkipping(false));
-  };
-  const label = t(labelKey, { done: labelDone, total: labelTotal, sec });
-  return (
-    <div className="flex flex-col gap-1">
-      <div className="flex items-center gap-1.5 text-ui">
-        {/* 与 ActivityIndicator 同规：品牌 spinner（Lv1）+ activity-text 双层流光文案 */}
-        <BrandSpinner size={14} className="self-center shrink-0 text-accent" />
-        <span className="font-medium activity-text" data-text={label}>{label}</span>
-        {showSkipHistory ? (
-          <IconButton
-            onClick={onSkipHistory}
-            disabled={skipping}
-            bare
-            label={t('visionSkipHistoryTitle')}
-            className="shrink-0 rounded-md border border-line bg-bg-panel px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-60"
-          >
-            {skipping ? t('visionSkippingHistory') : t('visionSkipHistory')}
-          </IconButton>
-        ) : null}
-      </div>
-      {text ? (
-        <div
-          ref={streamRef}
-          className="max-h-28 overflow-y-auto whitespace-pre-wrap rounded-lg border border-line bg-bg-panel px-2 py-1.5 font-mono text-[11px] leading-[1.5] text-ink-soft"
-        >
-          {imageIndex !== undefined && total > 1 ? `【图片 ${imageIndex + 1}】` : ''}
-          {text}
-        </div>
-      ) : null}
     </div>
   );
 }

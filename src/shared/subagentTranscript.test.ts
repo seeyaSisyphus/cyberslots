@@ -153,7 +153,7 @@ describe('isSummaryRedundantByTranscript', () => {
  *
  * 判据一句话：**卡上有派发任务书 ⇒ 回执行不呈现**。五引擎逐格核查（真实落盘数据佐证）：
  *   · 带任务书的四个通道（dsh / opencode / kimi KAP / omp task）→ 命中隐藏，回执纯冗余；
- *   · 拿不到任务书的两个通道（claude 后台 Bash 命令卡 / antigravity 异步委派）→ 保留 ——
+ *   · 拿不到任务书的通道（claude 后台 Bash 命令卡等）→ 保留 ——
  *     回执文案是它们**唯一**交代去向的地方，信息不得丢。
  */
 describe('isReceiptRowRedundant', () => {
@@ -161,7 +161,7 @@ describe('isReceiptRowRedundant', () => {
     expect(isReceiptRowRedundant(true, '调研 opencode 目录残缺的根因')).toBe(true);
   });
 
-  it('★ 回执但**无**任务书 → 不冗余（claude 后台 Bash / antigravity：回执是唯一交代去向的地方）', () => {
+  it('★ 回执但**无**任务书 → 不冗余（claude 后台 Bash：回执是唯一交代去向的地方）', () => {
     expect(isReceiptRowRedundant(true, undefined)).toBe(false);
     expect(isReceiptRowRedundant(true, '')).toBe(false);
     // 纯空白任务书不算「有任务书」（`captureTaskPrompt` 本就不产空白，此为兜底）。

@@ -61,7 +61,7 @@ Current `EngineAdapter` interface contains 30+ methods, leading to:
 
 ### Mitigation
 - Automated tooling: `scripts/refactor-to-capability-interfaces.mjs`
-- Progressive migration per engine (start simple like antigravity)
+- Progressive migration per engine (start simple with a single-protocol CLI engine)
 - CI warnings during transition period
 
 ## Discarded Options

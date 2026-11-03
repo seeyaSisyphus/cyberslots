@@ -29,7 +29,6 @@
 | BP-SHARED-001 | 按码元截断劈开 UTF-16 代理对，孤立代理项毒死 codex 整行 | 1 | shared | 走 `@shared/text` 的 `cutEnd`/`cutText`/`cutTail`；侧车成对写出 | ✅ 契约 456 | 2026-10-30 |
 | BP-RACE-001 | 双端赛马终局/续跑判据各自手写，同一场次两端结论相反 | 1 | race | 判据收口 `@shared/race` + `raceRoleState` | ✅ 契约 250 | 2026-10-22 |
 | BP-RACE-002 | 墙钟/负载敏感断言在满载或插桩下随机假红，CI 红得没有信息量 | 5 | race | 假时钟/固定时间戳 + 墙钟断言取区间 + 显式 ≥60s 预算与有界轮询 | ✅ 单测锚点 | 2026-11-02 |
-| BP-BROWSER-001 | 工具服务 body 上限按域不同，vision dataUrl 被 64KB 拦截 | 1 | browser | 每域 `maxBodyBytes`（vision 32MB / 其余 64KB） | ✅ 单测锚点 | 2026-10-22 |
 | BP-BROWSER-002 | 串行化 registry 的 transition 内重入自身，失败清理变永久死锁 | 1 | browser | 失败清理走 `stopCurrent`，禁止 transition 内重入；补 start reject 重试用例 | ✅ 单测锚点 | 2026-10-26 |
 | BP-BROWSER-003 | response 先到 request 迟到被误判重定向，响应面被清空 | 1 | browser | `partial` + 无 `redirectResponse` 走同跳补全，不递增 hop | ✅ 单测锚点 | 2026-10-26 |
 | BP-BROWSER-004 | 重定向同 requestId 只按 id 记结束/正文，新 hop 继承旧状态 | 1 | browser | 结束标记与异步回填按 `(id,hop)`，续跳整幅替换 | ✅ 单测锚点 | 2026-10-26 |

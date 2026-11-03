@@ -50,7 +50,7 @@ import { OmpAccountsGrid, QuotaRow, useOmpQuota, useProviderQuotas } from './Usa
 import { TimePanel } from './cron/TimePicker';
 
 // 字符数估算（approx）回合不参与统计；kimi KAP 通道有 turn.step.completed
-// 真实 usage 照常计入（omp 走 pi-ai 的真实 usage 上报，antigravity 走 agy
+// 真实 usage 照常计入（omp 走 pi-ai 的真实 usage 上报
 // result.usage，claude 走 result.usage + total_cost_usd）。
 // 引擎筛选按钮顺序跟随设置 engineOrder（useEngineOrder），与各处引擎选择列表一致。
 
@@ -137,8 +137,6 @@ export default function UsageView(): JSX.Element | null {
   const [data, setData] = useState<UsageStatsResult | null>(null);
   // 已配 key 供应商的套餐余量/余额（kimi/minimax/deepseek）
   const { quotas, refreshing: quotaRefreshing, refresh: refreshQuotas } = useProviderQuotas(open);
-  // Antigravity 余量已暂隐藏：不再拉取/展示当前活动账号额度（恢复时取消下面注释并加回 AgyQuotaRow）
-  // const { quota: agyActive, refreshing: agyRefreshing, refresh: refreshAgy } = useActiveAgyQuota(open);
   const { quota: ompActive, refreshing: ompRefreshing, refresh: refreshOmp } = useOmpQuota(open);
 
   const load = useCallback(async (): Promise<void> => {
@@ -310,7 +308,7 @@ export default function UsageView(): JSX.Element | null {
             </div>
           )}
 
-          {/* 套餐余量 — kimi/minimax/deepseek key 时展示（Antigravity 余量暂隐藏；恢复时条件加回 `|| agyActive?.email`） */}
+          {/* 套餐余量 — kimi/minimax/deepseek key 时展示 */}
           {(quotas && quotas.length > 0) && (
             <div className="mt-4 rounded-2xl border border-line bg-bg-panel p-5">
               <div className="mb-2.5 flex items-center justify-between">
@@ -331,7 +329,6 @@ export default function UsageView(): JSX.Element | null {
                 {quotas?.filter((q) => q.provider !== 'deepseek').map((q) => (
                   <QuotaRow key={q.provider} q={q} roomy />
                 ))}
-                {/* Antigravity 余量行（暂隐藏）：{agyActive?.email && <AgyQuotaRow data={agyActive} roomy />} */}
                 {quotas?.filter((q) => q.provider === 'deepseek').map((q) => (
                   <QuotaRow key={q.provider} q={q} roomy />
                 ))}

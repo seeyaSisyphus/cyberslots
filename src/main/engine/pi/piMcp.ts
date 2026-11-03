@@ -1,5 +1,5 @@
 /**
- * piMcp — 把 CyberSlots 的 MCP 来源（内置 browser/computer/vision 工具服务 + 用户
+ * piMcp — 把 CyberSlots 的 MCP 来源（内置 browser/computer 工具服务 + 用户
  * MCP 注册表）归一成 Pi 的 `mcpServers` 配置形状（1.4.0 `docs/mcp.md`）。
  *
  * 通道选择（为什么不是配置文件）：Pi 的配置文件只有用户全局 `~/.pi/agent/mcp.json`
@@ -56,7 +56,7 @@ export function piMcpConfigFromAcp(server: McpServer): PiMcpConfig | undefined {
 }
 
 /** 用户 MCP 注册表 → Pi 配置（只收 `engines.pi === true` 且非 builtin 的条目）。
- *  builtin 条目由内置工具服务链路（BrowserService/ComputerService/VisionService）
+ *  builtin 条目由内置工具服务链路（BrowserService/ComputerService）
  *  单独产出，注册表层不重复投影（与其它引擎同口径）。 */
 export function piMcpServersFromRegistry(entries: McpServerEntry[]): PiMcpServerSpec[] {
   const out: PiMcpServerSpec[] = [];

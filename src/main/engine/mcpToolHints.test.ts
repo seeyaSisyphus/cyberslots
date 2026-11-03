@@ -21,11 +21,11 @@ describe('mcpToolHints 文案组装', () => {
 
   it('英文界面走英文文案', () => {
     setMainLang('en');
-    expect(mcpInjectedToolHint({ browser: true, computer: false, vision: false })).toContain('[Tool notice]');
+    expect(mcpInjectedToolHint({ browser: true, computer: false })).toContain('[Tool notice]');
   });
 
   it('注入提示按实际注入列出 MCP server', () => {
-    const both = mcpInjectedToolHint({ browser: true, computer: true, vision: false });
+    const both = mcpInjectedToolHint({ browser: true, computer: true });
     expect(both).toContain('【工具提示】');
     expect(both).toContain('browser use（cyberslots-browser）');
     expect(both).toContain('computer use（cyberslots-computer）');
@@ -33,16 +33,22 @@ describe('mcpToolHints 文案组装', () => {
     expect(both).toContain('mcp__cyberslots-computer__screenshot');
     expect(both).toContain('mcp__cyberslots-browser__navigate_page');
     expect(both).toContain('list_mcp_resources');
-    const browserOnly = mcpInjectedToolHint({ browser: true, computer: false, vision: false });
+    const browserOnly = mcpInjectedToolHint({ browser: true, computer: false });
     expect(browserOnly).toContain('cyberslots-browser');
     expect(browserOnly).not.toContain('cyberslots-computer');
-    const computerOnly = mcpInjectedToolHint({ browser: false, computer: true, vision: false });
+    const computerOnly = mcpInjectedToolHint({ browser: false, computer: true });
     expect(computerOnly).not.toContain('cyberslots-browser');
     expect(computerOnly).toContain('cyberslots-computer');
+    // 视觉子系统已移除：任何组合都不得再出现 cyberslots-vision / view_image
+    // （把 vision 文案加回 → 本断言必须红）。
+    for (const hint of [both, browserOnly, computerOnly]) {
+      expect(hint).not.toContain('cyberslots-vision');
+      expect(hint).not.toContain('view_image');
+    }
   });
 
   it('两者均未注入返回空串（调用方跳过追加）', () => {
-    expect(mcpInjectedToolHint({ browser: false, computer: false, vision: false })).toBe('');
+    expect(mcpInjectedToolHint({ browser: false, computer: false })).toBe('');
   });
 });
 

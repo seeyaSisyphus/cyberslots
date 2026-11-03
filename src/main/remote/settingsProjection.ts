@@ -3,7 +3,7 @@
  *
  * SessionMeta → SessionSummary / SafeSessionMeta（白名单，新增内部字段默认不外泄）；
  * UnifiedMessage → RemoteMessage（剥附件/选区/工具正文/审批截图）；
- * AppSettings → PublicSettings（永不包含 apiKey/vision.baseUrl/remote 密钥）；
+ * AppSettings → PublicSettings（永不包含 apiKey/直连端点/remote 密钥）；
  * CronTask → RemoteCronTask（保留 prompt/attachments/cwd/workspaceId 供手机编辑回传）。
  */
 
@@ -829,8 +829,9 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     // 工作区会话在手机端只能按 cwd 散成项目组，自定义名字与成员清单永久不可见。
     workspaces: (s.workspaces ?? []).map(toRemoteWorkspaceEntry),
     notifications: s.notifications,
-    // 视觉转写为桌面独占配置（手机端无入口）：仍投影 enabled 只为旧版缓存包不崩。
-    vision: { enabled: s.vision.enabled },
+    // 历史只读兼容字段（视觉转写子系统已移除）：恒 false。旧版缓存手机包会读
+    // `settings.vision.enabled`，删字段会让其设置页白屏（契约 99 / 04-125）。
+    vision: { enabled: false },
     browserUse: { enabled: s.browserUse.enabled, mode: s.browserUse.mode },
     computerUse: s.computerUse,
     computerUseMode: s.computerUseMode,

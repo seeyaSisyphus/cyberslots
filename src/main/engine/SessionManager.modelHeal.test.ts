@@ -82,7 +82,6 @@ function makeSM(engineDefaults: Record<string, { modelId?: string }> = {}): Sess
     engineDefaults,
     browserUse: { enabled: false },
     computerUse: undefined,
-    vision: { enabled: false, targets: [] },
     mcpManager: false,
     mcpServers: [],
   };

@@ -6,7 +6,7 @@
  * busy 取遍真假，断言两版输出逐位相同。
  *
  * 支持压缩的引擎 = descriptor 里 compact 声明非 unsupported 的：codex / kimi /
- * opencode / omp / claude / dsh / pi（antigravity 声明 unsupported）。
+ * opencode / omp / claude / dsh / pi。
  */
 
 import { describe, expect, it } from 'vitest';
@@ -14,11 +14,10 @@ import { describe, expect, it } from 'vitest';
 import { ENGINE_CAPABILITIES } from '../src/shared/engineCapabilities';
 import type { EngineId } from '@shared/types';
 
-const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi'];
+const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi'];
 
 /** 支持压缩的引擎（compact 声明非 unsupported）—— Phase 5 必须对它们零回归。 */
 const compactCapableEngines = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].compact.state !== 'unsupported');
-const compactUnsupportedEngines = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].compact.state === 'unsupported');
 
 // ---------------------------------------------------------------- 判定函数
 
@@ -45,11 +44,9 @@ const bools = [false, true];
 describe('Phase 5 零行为回归 · 支持引擎逐位相同', () => {
   it('★ 前置断言：确有支持压缩的引擎（否则本组证明空转）', () => {
     expect(compactCapableEngines.length).toBeGreaterThan(0);
-    expect(compactUnsupportedEngines.length).toBeGreaterThan(0);
     // 新引擎必须在此表态：pi 为 native compact（降级成 unsupported / 从 ENGINES 漏登记，
     // 本行都先红 —— 防「新引擎没进回归集」的静默漏测）。
     expect(compactCapableEngines).toContain('pi');
-    expect(compactUnsupportedEngines).toEqual(['antigravity']);
   });
 
   it('★ ContextRing 压缩按钮：compactCapable ∈ {true, undefined} 时新旧逐位相同', () => {

@@ -8,8 +8,7 @@
 
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { EngineId, SessionMeta } from '@shared/types';
-import { FROZEN_ENGINES, isFrozenEngine } from '@shared/engineCapabilities';
+import type { SessionMeta } from '@shared/types';
 
 import { mainLang, setMainLang } from '../i18n';
 import {
@@ -30,7 +29,6 @@ function meta(over: Partial<FactsMeta> = {}): FactsMeta {
   return {
     cwd: '/home/u/proj',
     chatMode: 'work',
-    engine: 'opencode',
     workspaceRoots: ['/home/u/proj', '/home/u/ref'],
     worktree: undefined,
     ...over,
@@ -72,19 +70,6 @@ const WT = {
 
 afterEach(() => {
   setMainLang('zh');
-});
-
-describe('isFrozenEngine 表级钉板（契约 450：谓词单一真源 + 表级断言）', () => {
-  it('键集 = 全引擎；仅 antigravity 为 true；undefined 恒 false', () => {
-    const engines = Object.keys(FROZEN_ENGINES) as EngineId[];
-    // 键集钉板：漏引擎 = 冻结语义靠默认值静默继承（契约 200）。
-    expect([...engines].sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
-    for (const engine of engines) {
-      // 值钉板：把 omp/kimi 之类改成 true（多根会话从此永不注入事实）必须红。
-      expect(isFrozenEngine(engine), engine).toBe(engine === 'antigravity');
-    }
-    expect(isFrozenEngine(undefined)).toBe(false);
-  });
 });
 
 describe('workspaceFactsText', () => {
@@ -203,7 +188,6 @@ describe('workspaceFactsText', () => {
           added: ['/b'],
           removed: [],
           activeChanged: false,
-          includeRoots: false,
         }),
       ),
     ).toContain(`This conversation's workspace is now "WS"`);
@@ -224,10 +208,6 @@ describe('workspaceFactsText', () => {
     expect(rootLines).toHaveLength(process.platform === 'win32' ? 2 : 3);
   });
 
-  it('W10 冻结引擎（antigravity）→ undefined（行为保持现状）', () => {
-    expect(workspaceFactsText(meta({ engine: 'antigravity' }), ['/a', '/b'])).toBeUndefined();
-    expect(workspaceFactsText(meta({ engine: 'antigravity' }), ['/a', '/b'], '任意 seed')).toBeUndefined();
-  });
 });
 
 describe('workspaceChangeNote', () => {
@@ -238,13 +218,13 @@ describe('workspaceChangeNote', () => {
     activeChanged: false,
   } as const;
 
-  it('W11 非冻结：不列当前根清单；removed 列路径；仅切 active 只写 cwd', () => {
-    const added = workspaceChangeNote({ ...base, added: ['/w/b'], removed: [], includeRoots: false });
+  it('W11 不列当前根清单；removed 列路径；仅切 active 只写 cwd', () => {
+    const added = workspaceChangeNote({ ...base, added: ['/w/b'], removed: [] });
     expect(added).toBe('本会话工作区已更新为「工作区A」。\n当前工作目录（相对路径基准）：/w/a');
     expect(added).not.toContain('当前根目录列表');
     expect(added).not.toContain('/w/b'); // 新增路径由事实块逐发承载
 
-    const removed = workspaceChangeNote({ ...base, added: [], removed: ['/w/c'], includeRoots: false });
+    const removed = workspaceChangeNote({ ...base, added: [], removed: ['/w/c'] });
     expect(removed).toBe('本会话工作区已更新为「工作区A」。\n当前工作目录（相对路径基准）：/w/a\n已从本会话移除：/w/c');
 
     const active = workspaceChangeNote({
@@ -252,56 +232,21 @@ describe('workspaceChangeNote', () => {
       added: [],
       removed: [],
       activeChanged: true,
-      includeRoots: false,
     });
     expect(active).toBe('本会话当前工作目录已切换为：/w/a');
     expect(
-      workspaceChangeNote({ ...base, added: [], removed: [], activeChanged: false, includeRoots: false }),
+      workspaceChangeNote({ ...base, added: [], removed: [], activeChanged: false }),
     ).toBeUndefined();
   });
 
-  it('W12 冻结：逐字旧文案（含根清单、removed、active 括号句），中英各自成形', () => {
-    const zh = workspaceChangeNote({
-      ...base,
-      label: undefined,
-      added: ['/w/b'],
-      removed: ['/w/c'],
-      includeRoots: true,
-    });
-    expect(zh).toBe(
-      '本会话工作区已更新为「工作区A」。\n当前工作目录（相对路径基准）：/w/a' +
-        '\n当前根目录列表（按 slot 顺序，均可用绝对路径访问）：\n/w/a\n/w/b' +
-        '\n已从本会话移除：/w/c',
-    );
-    expect(
-      workspaceChangeNote({ ...base, added: [], removed: [], activeChanged: true, includeRoots: true }),
-    ).toBe('本会话当前工作目录已切换为：/w/a（其余根目录仍可用绝对路径访问）');
-
-    const en = inLang('en', () =>
-      workspaceChangeNote({ ...base, added: ['/w/b'], removed: ['/w/c'], includeRoots: true }),
-    );
-    expect(en).toBe(
-      'This conversation\'s workspace is now "工作区A".\nCurrent working directory (base for relative paths): /w/a' +
-        '\nCurrent roots in slot order (all accessible via absolute paths):\n/w/a\n/w/b' +
-        '\nRemoved from this conversation:\n/w/c',
-    );
-    expect(en).not.toContain('当前根目录列表');
-  });
 });
 
 describe('worktreeMigrateNote', () => {
-  it('W13 冻结含「当前根目录列表」；非冻结不含；roots 缺省回落 cwd', () => {
-    const frozen = worktreeMigrateNote('wt-1', '/w/a', ['/w/a', '/w/b'], true);
-    expect(frozen).toBe(
-      '本会话已迁移到隔离 worktree（分支 wt-1）继续工作，改动不再直接写入源目录。' +
-        '当前工作目录（相对路径基准）：/w/a\n当前根目录列表：\n/w/a\n/w/b',
-    );
-    const plain = worktreeMigrateNote('wt-1', '/w/a', ['/w/a', '/w/b'], false);
-    expect(plain).not.toContain('当前根目录列表');
-    expect(plain).toContain('分支 wt-1');
-    expect(plain).toContain('/w/a');
-    // 冻结引擎旧文案的 `roots ?? [cwd]` 兜底。
-    expect(worktreeMigrateNote('wt-1', '/w/a', undefined, true)).toContain('当前根目录列表：\n/w/a');
+  it('W13 只说迁移与分支，不再附根清单', () => {
+    const note = worktreeMigrateNote('wt-1', '/w/a');
+    expect(note).toContain('分支 wt-1');
+    expect(note).toContain('/w/a');
+    expect(note).not.toContain('当前根目录列表');
   });
 });
 

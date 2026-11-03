@@ -234,7 +234,6 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
             DEFAULT_DEVICE_MONITOR_CONFIG.overloadMinDurationSec,
         }
       : prev.deviceMonitor,
-    vision: patch.vision ? { ...prev.vision, ...patch.vision } : prev.vision,
     browserUse: patch.browserUse ? { ...prev.browserUse, ...patch.browserUse } : prev.browserUse,
     stt,
     race,

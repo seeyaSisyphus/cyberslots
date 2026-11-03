@@ -47,7 +47,7 @@ beforeEach(() => {
 
 function makeSM(engineDefaults: Record<string, { modelId?: string }> = {}): SessionManager {
   return new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaceAutoTrust: true, workspaces: [], engineDefaults, browserUse: { enabled: false }, computerUse: undefined, vision: { enabled: false, targets: [] }, mcpManager: false, mcpServers: [], errorRetry: { enabled: false }, notifications: { taskComplete: false, error: false } }) } as never,
+    { get: () => ({ cnyRate: 7.2, workspaceAutoTrust: true, workspaces: [], engineDefaults, browserUse: { enabled: false }, computerUse: undefined, mcpManager: false, mcpServers: [], errorRetry: { enabled: false }, notifications: { taskComplete: false, error: false } }) } as never,
     {} as never, {} as never, {} as never,
     { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
     {} as never, { entries: () => [], record: () => undefined } as never,

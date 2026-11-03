@@ -57,7 +57,6 @@
 | `Composer` | `MCP_TOOL_SUPPORT[engine]` | 浏览器/电脑控制菜单置灰 |
 | `Composer`/`SettingsView` | i18n 键 `mcpToolUnsupportedHint` | 置灰文案 |
 | `race/RoleTuneDialog`、`RaceFireSheet` | `engine === 'dsh' && role !== 'builder'` | dsh 仅 Builder 可选（只读沙箱下持久 shell 不可用） |
-| `Composer` | `isAgy` | agy 禁 `default` 权限档；账号切换入口 |
 
 **新引擎落在这些白名单外 = 走兜底分支**。要么显式加入，要么确认兜底可接受并写进矩阵。
 

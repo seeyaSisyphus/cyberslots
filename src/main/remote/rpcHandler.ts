@@ -340,7 +340,7 @@ const NONCE_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const REMOTE_ENGINE_IDS = Object.keys(ENGINE_LABELS) as EngineId[];
 
 /** 手机端可修改的公开设置白名单消毒。只允许改 PublicSettings 投影出来的字段，
- *  且嵌套对象必须与当前值合并，避免把 vision.apiKey / browserUse 内部字段冲掉。
+ *  且嵌套对象必须与当前值合并，避免把 browserUse 等内部字段冲掉。
  *
  *  返回值是 `SettingsWritePatch`：除最终设置值外，还可能携带 `*Delta` **命令字段**
  *  （此处只校验形状、原样透传，由调用方 `resolveHiddenModelsDeltaPatch` 对权威当前值
@@ -391,15 +391,8 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
       };
     }
   }
-  if (p.vision !== undefined) {
-    if (p.vision && typeof p.vision === 'object' && !Array.isArray(p.vision)) {
-      const v = p.vision as Record<string, unknown>;
-      patch.vision = {
-        ...current.vision,
-        enabled: typeof v.enabled === 'boolean' ? v.enabled : current.vision.enabled,
-      };
-    }
-  }
+  // 旧版缓存手机包可能仍 POST `vision`：视觉子系统已移除，字段被白名单静默丢弃
+  // （不报错、不写盘；投影恒 {enabled:false}，旧包开关表现为回弹）。
   if (p.browserUse !== undefined) {
     if (p.browserUse && typeof p.browserUse === 'object' && !Array.isArray(p.browserUse)) {
       const b = p.browserUse as Record<string, unknown>;
@@ -655,7 +648,6 @@ const CATALOG_LABEL_ENGINES: Record<EngineId, boolean> = {
   opencode: true,
   // omp 的模型目录来自 `fetchOmpCatalogCached` → 展示名同源可得。
   'omp': true,
-  antigravity: false,
   claude: false,
   dsh: true,
   // Pi 的模型目录来自活会话的 `get_available_models`（进程级缓存 `getPiCatalog`）——
@@ -753,7 +745,7 @@ function settleSegment<T>(p: Promise<T>, budgetMs: number, label: string): Promi
 
 /** 未选具体模型时的引擎级兜底思考档位 —— 与桌面 race/modelCatalogs.effortOptions
  *  同口径：codex/omp/claude 有引擎级兜底；kimi/opencode/dsh 必须由所选模型的声明
- *  决定（无声明 = 控件禁用）；antigravity 档位取决于具体模型 slug，不兜底。
+ *  决定（无声明 = 控件禁用）。
  *  手机端缺这层兜底时「默认模型保持跟随」就永远改不了思考深度。 */
 /** Pi 的档位值域是模型相关的，且目录只在活会话启动后才可得 —— 未就绪时返回空
  *  （手机端隐藏选择器/「跟随引擎」），不展示模型未必支持的七档超集。 */
@@ -766,14 +758,13 @@ function defaultEffortsFor(engine: EngineId): string[] {
 }
 
 function availabilityFromSnap(snap: EngineConfigsSnapshot): Record<EngineId, boolean> {
-  // 与渲染层 chatStore.applySnapshot 同口径：opencode/omp/antigravity/claude 真实探测，
+  // 与渲染层 chatStore.applySnapshot 同口径：opencode/omp/claude 真实探测，
   // kimi/codex 用配置存在性近似；dsh 只认安装态（引擎默认启用，无总开关）。
   return {
     kimi: snap.kimi.exists,
     codex: snap.codex.exists,
     opencode: snap.opencode.installed,
     'omp': snap['omp'].installed,
-    antigravity: snap.antigravity.installed,
     claude: snap.claude.installed,
     dsh: snap.dsh.installed,
     pi: snap.pi.installed,
@@ -988,7 +979,6 @@ export class RpcHandler {
       // 隐藏黑名单「引擎 → 字段」派生收口到 @shared/modelCatalog（此前 8 处各写一份）。
       const hidden = new Set(hiddenModelSlugs(settings, 'opencode'));
       const ompHidden = new Set(hiddenModelSlugs(settings, 'omp'));
-      const agyHidden = new Set(hiddenModelSlugs(settings, 'antigravity'));
       const out: RemoteEngineSettingsCatalog = {};
 
     // label 语义不变（预拼长名，兼容旧 PWA bundle）；provider/providerLabel 是加法字段
@@ -998,7 +988,7 @@ export class RpcHandler {
     for (const engine of REMOTE_ENGINE_IDS) {
       // 载荷契约：段不可得 → 不下发该键（手机端据此区分「确实没有该引擎目录」与
       // 「这次没拿到」，后者走「目录刷新失败 + 重试」而不是撒谎成「该模型不支持
-      // 自定义思考深度」）。codex/kimi/antigravity/claude 来自快照，恒可用。
+      // 自定义思考深度」）。codex/kimi/claude 来自快照，恒可用。
       if (!segUsable(engine)) continue;
       let models: RemoteEngineModelOption[] = [];
       if (engine === 'codex') {
@@ -1021,16 +1011,6 @@ export class RpcHandler {
         models = (ompCatalog?.models ?? [])
           .filter((m) => !ompHidden.has(m.slug))
           .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.reasoning === false ? [] : m.efforts?.length ? ['off', 'auto', ...m.efforts] : ['off', 'auto'], m.provider));
-      } else if (engine === 'antigravity') {
-        const staticModels: RemoteEngineModelOption[] = [
-          modelOption('claude-sonnet-4-6', 'Claude Sonnet 4.6 (Thinking)', ['low', 'medium', 'high']),
-          modelOption('claude-opus-4-6-thinking', 'Claude Opus 4.6 (Thinking)', []),
-          modelOption('gemini-3.1-pro-high', 'Gemini 3.1 Pro (High)', []),
-          modelOption('gemini-3.6-flash-high', 'Gemini 3.6 Flash (High)', []),
-          modelOption('gemini-3.6-flash-medium', 'Gemini 3.6 Flash (Medium)', []),
-          modelOption('gemini-3.5-flash-medium', 'Gemini 3.5 Flash (Medium)', []),
-        ];
-        models = staticModels.filter((m) => !agyHidden.has(m.value));
       } else if (engine === 'claude') {
         const labels = snap.claude.modelLabels;
         const base = [
@@ -1512,7 +1492,7 @@ export class RpcHandler {
     // 自动信任：与桌面 workspaceAutoTrust 同一语义，手机不弹确认。
     const cwd = meta.cwd;
     if (cwd) {
-      const engines = [...new Set(Object.values(cfg).map((c) => c?.engine).filter((e): e is EngineId => !!e && e !== 'antigravity'))];
+      const engines = [...new Set(Object.values(cfg).map((c) => c?.engine).filter((e): e is EngineId => !!e))];
       for (const engine of engines) {
         await trustService.confirm(engine, cwd).catch((err) => {
           log.warn(SCOPE, 'race auto trust failed', { engine, cwd }, err instanceof Error ? err : undefined);
@@ -2180,7 +2160,7 @@ export class RpcHandler {
   }
 
   /** settings.update — 手机端修改公开设置。只接受 PublicSettings 白名单字段，
-   *  内部与当前值合并后写回，避免冲掉 vision/browserUse 等未投影的内部字段。 */
+   *  内部与当前值合并后写回，避免冲掉 browserUse 等未投影的内部字段。 */
   private updateSettings(params: Record<string, unknown>): PublicSettings {
     const current = this.deps.settings.get();
     const sanitized = sanitizeRemotePublicPatch(params, current);

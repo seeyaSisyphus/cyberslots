@@ -93,7 +93,6 @@ function stubBridge(): void {
       claude: { modelLabels: {}, installed: false },
       opencode: { installed: false },
       omp: { installed: false },
-      antigravity: { installed: false },
       dsh: { installed: false },
     }),
     opencodeCatalogGet: async () => ({ models: [], defaults: {} }),

@@ -42,7 +42,6 @@ const CONFIG_SNAPSHOT = {
   codex: { exists: true, catalogModels: [], model: '', reasoningEffort: '', multiAgentV2: false, multiAgent: false, agentsEnabled: false },
   opencode: { installed: true },
   omp: { installed: true },
-  antigravity: { installed: true },
   claude: { installed: true },
   dsh: { installed: true },
   pi: { installed: true },
@@ -118,5 +117,12 @@ describe('useRoleCatalogs · defaultModel 取 omp 可见集首项', () => {
     await mountHost();
 
     expect(holder.current!.defaultModel('omp')).toBe('p/y');
+  });
+});
+describe('useRoleCatalogs · 未知引擎不落别家目录', () => {
+  it('已退役/未知引擎返回空集（绝不回退到 opencode 目录）', async () => {
+    seedStore({});
+    await mountHost();
+    expect(values('antigravity' as never)).toEqual([]);
   });
 });

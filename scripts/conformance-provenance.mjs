@@ -62,7 +62,6 @@ const FIXTURE_SOURCES = [
   { fixture: 'codex.subagentCardFields', file: 'src/main/engine/codex/CodexAdapter.subagentMeta.test.ts', title: '子线程 thread/started 的 agentRole 补类别徽标，且随帧带上已有模型元数据' },
   { fixture: 'opencode.subagentCardFields', file: 'src/main/engine/opencode/OpencodeAdapter.test.ts', title: '★ 运行中即有模型：子会话 session.created 的 model 在 tool.success 之前落卡' },
   { fixture: 'claude.subagentCardFields', file: 'src/main/engine/claude/ClaudeAdapter.subagents.test.ts', title: '顶层 tool_use_result 结构化报告写入卡片 model/stats' },
-  { fixture: 'antigravity.subagentCardFields', file: 'src/main/engine/antigravity/AntigravityAdapter.subagentStep.test.ts', title: '派发帧带 bgTracking=detached；不带 background（无终态事件，兜底收尾才是它的收尾路径）' },
   { fixture: 'dsh.subagentCardFields', file: 'src/main/engine/dsh/DshAdapter.subagent.test.ts', title: '★ 结算后补「实际模型（engine 权威）」「逐回合过程」「自耗用量」，且只发一次 RPC' },
 ];
 

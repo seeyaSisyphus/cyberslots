@@ -1,21 +1,20 @@
 /**
  * EngineIcon — 引擎品牌字形 React 壳（codex=OpenAI 结、kimi=K 字、
- * opencode=块状光标、omp=π 渐变、claude=珊瑚橙星、dsh=鲸鱼、antigravity=渐变拱线、
- * pi=官方三色像素 π）。
+ * opencode=块状光标、omp=π 渐变、claude=珊瑚橙星、dsh=鲸鱼、pi=官方三色像素 π）。
  * path / 渐变色标真源在 @shared/engineGlyphs（桌面 / 移动唯一一份），改字形只改 shared；
  * 本文件只保留渲染分支。
  */
 
 import { useId } from 'react';
 
-import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, engineGlyphInkTransform } from '@shared/engineGlyphs';
+import { ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, engineGlyphInkTransform } from '@shared/engineGlyphs';
 import { coerceEngineId } from '@shared/types';
 
 type EngineId = string;
 
 // 字形 path / 渐变色标真源在 @shared/engineGlyphs（桌面 / 移动唯一一份），
-// 本文件只保留渲染壳（黑鲸/拱线等渲染分支不动）。
-const ENGINE_PATHS: Record<Exclude<EngineId, 'antigravity'>, string> = ENGINE_GLYPH_PATHS;
+// 本文件只保留渲染壳。
+const ENGINE_PATHS: Record<string, string> = ENGINE_GLYPH_PATHS;
 
 export function EngineIcon({
   engine,
@@ -38,21 +37,6 @@ export function EngineIcon({
   const inkTransform = engineGlyphInkTransform(id);
   const wrapInk = (node: JSX.Element): JSX.Element =>
     inkTransform ? <g transform={inkTransform}>{node}</g> : node;
-  if (id === 'antigravity') {
-    return (
-      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className}>
-        <defs>
-          {/* userSpaceOnUse：拱线两脚近似水平线段，objectBoundingBox 渐变会失效 */}
-          <linearGradient id={gradId} gradientUnits="userSpaceOnUse" x1="2.5" y1="12" x2="21.5" y2="12">
-            {AGY_STOPS.map(([offset, color]) => (
-              <stop key={offset} offset={offset} stopColor={color} />
-            ))}
-          </linearGradient>
-        </defs>
-        {wrapInk(<path d={AGY_ARCH_PATH} stroke={`url(#${gradId})`} strokeWidth="3" strokeLinecap="round" />)}
-      </svg>
-    );
-  }
   // 墨迹光学归一已在上面算好，这里各分支只负责字形内容。
   // omp：π/TT 字形，粉→紫品牌对角渐变，不随主题。
   if (id === 'omp') {

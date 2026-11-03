@@ -24,20 +24,20 @@
 | 4.20 大模型赛马（竞争式规划工作流，DAG 编排） | [04-20-model-racing.md](04-20-model-racing.md) |
 | 4.21 引擎兼容性审计（优雅降级 + 全量记账） | [04-21-compat-audit.md](04-21-compat-audit.md) |
 | 4.22 品牌 loading 动效体系 | [04-22-brand-loading.md](04-22-brand-loading.md) |
-| 4.23 Antigravity 账号导入池与设置区块 | [04-23-antigravity-accounts.md](04-23-antigravity-accounts.md) |
+| 4.23 ~~Antigravity 账号导入池与设置区块~~（**已于 2026-11-03 随引擎退役删除**） | [04-23-antigravity-accounts.md](04-23-antigravity-accounts.md) |
 | 4.24 顶部钉住当前提问（QuestionPin） | [04-24-question-pin.md](04-24-question-pin.md) |
-| 4.25 Antigravity 额度不足自动切号 | [04-25-antigravity-failover.md](04-25-antigravity-failover.md) |
+| 4.25 ~~Antigravity 额度不足自动切号~~（**已于 2026-11-03 随引擎退役删除**） | [04-25-antigravity-failover.md](04-25-antigravity-failover.md) |
 | 4.26 kimi KAP（REST+WS 单通道） | [04-26-kimi-kap.md](04-26-kimi-kap.md) |
 | 4.27 应用内通知中心 | [04-27-notification-center.md](04-27-notification-center.md) |
 | 4.28 桌面萌宠（Desktop Pet） | [04-28-desktop-pet.md](04-28-desktop-pet.md) |
 | 4.29 browser use 日常浏览器模式（复用登录态与现有标签页） | [04-29-browser-everyday.md](04-29-browser-everyday.md) |
-| 4.30 Antigravity 引擎 goal 模式（借 agy `/goal`，引擎原生自主目标） | [04-30-antigravity-goal.md](04-30-antigravity-goal.md) |
+| 4.30 ~~Antigravity 引擎 goal 模式~~（**已于 2026-11-03 随引擎退役删除**） | [04-30-antigravity-goal.md](04-30-antigravity-goal.md) |
 | 4.31 AI 回答代码块一键复制（语言标签 + 复制按钮） | [04-31-code-block-copy.md](04-31-code-block-copy.md) |
 | 4.32 computer use 桌面控制（受管桌面自动化，Windows / Linux-X11 双平台） | [04-32-computer-use.md](04-32-computer-use.md) |
 | 4.33 快捷键体系（应用内全局 / Composer / ChatView + 设置页说明） | [04-33-keyboard-shortcuts.md](04-33-keyboard-shortcuts.md) |
 | 4.34 统一扩展管理子系统（skill / MCP 注册表 + 会话投影） | [04-34-extension-management.md](04-34-extension-management.md) |
 | 4.35 全局会话搜索（跨会话检索标题 + 消息内容 · Ctrl+F 跳转高亮 · 三端回车提交制与脏态解耦 · 主进程异步分批让位与双闸 O(1) LRU 索引缓存 · 契约 329） | [04-35-session-search.md](04-35-session-search.md) |
-| 4.36 视觉 MCP 精确属性处理（感知/测量分离：sample_color / measure / compare + query-conditioned + claude 别名解析） | [04-36-vision-mcp.md](04-36-vision-mcp.md) |
+| 4.36 ~~视觉 MCP 精确属性处理~~（**已于 2026-11-03 移除**：多模态时代图片原样直发，自动转写 / 视觉 MCP 全删，仅存历史与兼容说明） | [04-36-vision-mcp.md](04-36-vision-mcp.md) |
 | 4.37 页面过渡动画体系（useOverlayTransition / useMenuAnimation + 统一 CSS 动画类，GPU 合成层提升 + useLayoutEffect 机制） | [04-37-page-transitions.md](04-37-page-transitions.md) |
 | 4.38 文档附件能力判定与本地文本提取（PDF / Word / Excel，引擎能力 ∩ 模型能力 + 用户覆盖 + 失败负缓存） | [04-38-document-attachments.md](04-38-document-attachments.md) |
 | 4.39 自动化输入安全门（用户/自动来源分流，`running/awaiting` 拦截自动发送，防审批弹窗被代答） | [04-39-automated-delivery-guard.md](04-39-automated-delivery-guard.md) |

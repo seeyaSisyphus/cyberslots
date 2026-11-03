@@ -11,7 +11,7 @@ import { describe, expect, it } from 'vitest';
 import type { EngineId } from './types';
 import { PERMISSION_SWITCH_EFFECT, permissionSwitchEffect } from './permissionSwitchEffect';
 
-const ALL_ENGINES: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi'];
+const ALL_ENGINES: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi'];
 
 describe('permissionSwitchEffect 单一真源', () => {
   it('Record<EngineId> 穷举：每个引擎都有基线生效方式', () => {
@@ -40,10 +40,9 @@ describe('permissionSwitchEffect 单一真源', () => {
     }
   });
 
-  it('codex / antigravity：本回合不变（next-turn）；pi：无权限面', () => {
+  it('codex：本回合不变（next-turn）；pi：无权限面', () => {
     for (const to of ['default', 'auto', 'yolo'] as const) {
       expect(permissionSwitchEffect('codex', to)).toBe('next-turn');
-      expect(permissionSwitchEffect('antigravity', to)).toBe('next-turn');
       expect(permissionSwitchEffect('pi', to)).toBe('none');
     }
   });

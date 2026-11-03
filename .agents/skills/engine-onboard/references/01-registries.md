@@ -35,10 +35,9 @@
 | `CWD_BOUND_SESSION_ENGINES` | ★ 服务端「会话 id ↔ cwd 焊死」的引擎漏登记 → 换目录后 resume 必败、会话永久卡死 |
 | `CONTEXT_SEED_SYSTEM_PROMPT_ENGINES` | ★ 有真 system 注入面的误入 → 双份重复注入；无注入面的漏入 → 系统提示词静默丢失 |
 | `NATIVE_SLASH_ENGINES` | 引擎自解析斜杠却漏登记 → 斜杠被客户端当普通文本展开 |
-| `ENGINE_GLYPH_PATHS` | 图标渲染空白（`antigravity` 走专用描边分支，刻意 `Exclude`） |
+| `ENGINE_GLYPH_PATHS` | 图标渲染空白（引擎专用描边/多 path 分支不进表） |
 | `ENGINE_PSEUDO_WS_KEYS` | 「伪工作区」提示缺项（有原生多根的引擎不需要） |
 | `McpEngineId` / `MCP_ENGINE_IDS` | 扩展注册表条目不会投影到该引擎 |
-| `VISION_ENGINE_OPTIONS` | 无法被选为视觉转写目标 |
 | `OVERRIDE_ENGINES`（文档附件覆盖开关） | 无法被单独覆盖原生/提取策略 |
 | `buildAdapter` 分发 | ★ 抛「未知引擎」，引擎完全不可用 |
 | 移动端引擎名 | 见 `ENGINE_LABELS`：**不要新增手写拷贝** |
@@ -70,5 +69,5 @@
 { kind: 'legacy', fixTask: '…' }                          // 存量借款（门禁只警告；新引擎禁用）
 ```
 
-`waived` 的理由要**机制级**（「agy CLI 不暴露 agent 定义面」），不是「不支持」「待定」这类占位语
+`waived` 的理由要**机制级**（「某引擎 CLI 不暴露 agent 定义面」），不是「不支持」「待定」这类占位语
 （门禁会判 `WEAK_REASON`）。

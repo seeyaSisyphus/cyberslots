@@ -36,7 +36,6 @@ function snapOf(dshInstalled: boolean) {
     codex: { exists: true },
     opencode: { installed: true },
     'omp': { installed: true },
-    antigravity: { installed: true },
     claude: { installed: true },
     dsh: { installed: dshInstalled },
     // Pi 快照（新增引擎：EngineConfigsSnapshot 是 Record<EngineId,…>，夹具必须补格）。
@@ -51,7 +50,7 @@ function makeRpc(): RpcHandler {
       get: () =>
         ({
           language: 'zh',
-          engineOrder: ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'],
+          engineOrder: ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'],
           remote: { enabled: false },
         }) as unknown as AppSettings,
     } as never,

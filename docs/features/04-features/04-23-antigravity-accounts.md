@@ -1,14 +1,17 @@
-# 4.23 Antigravity 账号导入池与设置区块（第五引擎账号管理，2026-07-30）
-- **导入池铁律（用户拍板）**：本程序**只能使用用户显式导入的 Antigravity 账号**——列表/切号/额度扫描全部只认导入池，未导入的 cockpit 账号不列出、不切、不查（cockpit 库仅导入弹层只读扫描一次）；导入 = 拷贝凭据副本到 `userData/agy-accounts.json`（明文 JSON，用户选定；每条 `{id, email, refreshToken, idToken?, importedAt}`），**全程无 OAuth 登录流程**（refresh_token 实测不轮换可反复现刷，集成文档 §3.9）；移除只删本程序副本不碰 cockpit/keyring；凭据失效处置 = cockpit 重新登录后再导一次覆盖
-- **两条导入路径**：① cockpit 账号库勾选（候选弹层**只列未导入的账号**，已导入判定按 id 或邮箱双重匹配（文件导入的条目池内 id = 邮箱，只比 cockpit id 会漏判）；无 refresh_token 置灰不可选；全部导过时明示「已全部导入」；写入也按 id 或邮箱去重、命中保留原池内 id 只刷凭据，防同邮箱重复条目）；② 导出文件导入（支持顶层数组 `[{email, refresh_token}]`（cockpit 生态 accounts_export 格式，tags 等多余字段忽略）或 `{accounts:[…]}` 包装；字段名兼容 refresh_token/refreshToken、id_token/idToken；id_token 可缺（切号/查额都用 refresh_token 现刷）；按 email 去重覆盖且保留原池内 id；缺字段条目跳过并提示条数；格式不识别报错不动现有池；**兼任刷新凭据通道**（已导入账号不再进 cockpit 候选，重导覆盖走此路径））；文件选择框 + 解析全在主进程，renderer 不接触凭据内容；导入即拷贝，源导出文件可删
-- **设置 → 模型 →「Antigravity 账号」卡片**：头部 = 已导入计数 + 刷新额度钮（busy 态 BrandSpinner）；账号展示为**两列卡片网格**（cockpit 同款风格，用户拍板裁剪：不显示积分/标签/PRO 档位——只展示真实持有的信息）：邮箱 +「当前」徽标（或「切换」钮）+ 移除 ✕；内嵌额度面板两列只列 Claude 组的 5小时/7天两窗（Gemini 组不显示、分组名不显示，均主进程源头裁剪）：时间窗标签、剩余 %（>30% 绿 / 10–30% 橙 / <10% 红）、进度条、重置倒计时（「X天X小时后重置」）；不显示导入时间；**当前活动账号置顶 + 高亮描边**（仅展示层排序，其余保持导入顺序——与切号弹窗同一排序规则）；额度失败态兜底（单账号错误行内显示 / 整批失败提示点刷新重试，不永久停留「加载中」）
-- **手动切号（设置页）**：非当前账号卡片「切换」钮，复用切号弹窗同一 IPC（enterprise 现刷 → 构造 blob → CredWrite 覆写 keyring → 更新 google_accounts.json active），agy 下次调用即新账号；与会话内切号弹窗的区别 = 不携带「继续」会话续接（设置页无会话上下文）；切号弹窗同步改为只列导入池，空池空态指引去设置页导入
-- **主动切号门禁（设计遗漏收口）**：keyring 是**全局单槽即时生效**，在途 agy 进程启动时已绑定旧账号——**进行中任务中主动切号会把在飞回合与后续回合劈到两个账号**（账号不一致）。设置页手动「切换」钮因此加门禁：有进行中的 antigravity 任务时（`busyAgy` = ① antigravity 会话 `running/starting/awaiting` 或 `sending` 中，覆盖普通与会话赛马角色会话；② 兜底扫赛马组——进行中赛马含 agy 角色且角色会话尚未收录进会话表（`race.role` 事件竞态窗口）时保守计忙）→ 切换钮 `disabled` + 卡片内常驻 warn 提示行「有 N 个进行中的 Antigravity 任务（含赛马角色）…」实时更新；`switchTo` 内再挡一道防竞态。**切号弹窗是会话级恢复路径（额度耗尽兜底），不受此门禁限制**
-- **对话自动跟随公告**：切号 = 覆写 keyring 单槽，agy 每次调用实时读 → **所有 agy 会话（含赛马角色）下一回合自然用新账号**，「对话自动跟随」架构成立。设置页主动切成功后再向每个非赛马角色（不带 `raceId`、非 closed）antigravity 会话插入 `🔀 已主动切换账号:{from} → {to} — 本会话对话自动跟随新账号` 公告；**赛马角色会话（带 raceId）不插播**——由编排器下一回合自然换号（同自动切号惯例）；切号后另触发 `drainRaceRescue` 复活曾因互斥/熔断停滞的赛马选手（见 §4.25 步骤6）。i18n `agyBusySwitch` / `agyFollowAnnounce` 中英文键
-- **agy 默认模型 + 隐藏模型管理**（同卡片内）：默认模型下拉（settings.antigravityDefaultModel，全局设置与账号解耦，composer 未显式选模型时生效，空值 = 跟随 claude-sonnet-4-6）；隐藏模型列表（settings.antigravityHiddenModels，眼睛开关，openchamber 同款黑名单机制——只影响本程序内模型选择器/赛马配置，不限制 agy 实际可用模型；已隐藏的不进默认模型候选，当前默认除外）
-- **额度链路（与推理解耦，只扫导入池）**：enterprise client 现刷 → loadCodeAssist 取 project_id → retrieveUserQuotaSummary；全部 Google 请求走 `net.fetch`（Chromium 网络栈跟随系统代理）+ 15s 超时，并行扫描 + 单账号 best-effort；响应解析已按实测结构校准（`groups[].buckets[]`：window weekly/5h 两桶各出一行、remainingFraction 换算利用率、resetTime 换算倒计时、description 尾部提取组内模型清单），未知形态降级宽松字段猜测，解析出 0 组时 compatAudit 留档原始报文供校准（不静默丢数据）；60s TTL 缓存 + in-flight 去重，导入/移除后自动失效
-- **安全边界**：凭据与切号逻辑全在主进程，renderer 只拿脱敏快照（email/id/importedAt，无 token）；OAuth client secret 不落源码（环境变量或 gitignored `.dev/agy-clients.json`）
-- **空 error_message 红条兜底（本对话新增）**：agy `error_message` step 无 text/message 时，红条不再只显孤立「模型报告错误」，而是拼 `step_index`/`state` + 精简原始 step JSON（剔除 conversation_id/text_delta/text/message 噪音、截断 500 字），暴露空错误步真实字段以便定位（`AntigravityAdapter.describeEmptyError`）
-- 实现：`src/main/engine/antigravity/agyAccounts.ts`（导入池存储/候选扫描/文件导入/切号/额度 + `queryActiveAgyQuota` 当前账号余量）+ `AntigravityAdapter.ts`（默认模型兜底 / `describeEmptyError` 空错误诊断）+ IPC `agy:accounts-list / import-candidates / accounts-import / accounts-import-file / account-remove / account-switch / quota / active-quota`（`shared/ipc.ts`、`main/ipc.ts`、preload）+ `SettingsView.tsx`（AntigravityAccountsCard：账号 / 默认模型 / 隐藏模型）+ `Composer.tsx`（ModelPicker 隐藏过滤）/ `race/modelCatalogs.ts`（赛马隐藏过滤）+ `AntigravityAccountDialog.tsx`（导入池化 + 空态指引）；方案依据 `原内部文档`
+# 4.23 Antigravity 账号导入池与设置区块 —— 已于 2026-11-03 随引擎退役删除
 
-> [← 返回总览](../index.md)
+> **状态：功能已下线（用户决策，Antigravity 引擎整体退役）**。本文件保留为历史索引；不再有 `agy` 账号导入、切换、额度查询或设置页账号卡。
+
+## 原功能
+
+从 cockpit 账号库或导出文件导入账号凭据副本到 `userData/agy-accounts.json`，设置页与切号弹窗按导入池列账号、手动切换 keyring、查询 Claude 组 5 小时/7 天额度，并支持额度不足自动切号（§4.25）。
+
+## 删除面
+
+- `src/main/engine/antigravity/agyAccounts.ts`、`src/shared/agyPolicy.ts`、`AntigravityAccountDialog`。
+- 主进程 `agyAccountsList` / `agyImportCandidates` / `agyAccountsImport` / `agyAccountsImportFile` / `agyAccountRemove` / `agyAccountSwitch` / `agyQuota` / `agyActiveQuota` / `antigravityCatalogGet` IPC，preload 暴露与 chatStore 自动切号状态机。
+- 设置页「Antigravity 账号」卡、Composer 切号入口、移动端设置入口、`agy*` i18n 键与测试。
+
+## 有意保留
+
+旧 `userData/agy-accounts.json` 与 `~/.antigravity_cockpit` **不自动删除**（避免误删用户凭据，需手动清理）；`google-antigravity` 作为 omp provider 的数据面字符串与 OMP 配额通道不受影响。用户确认没有 agy 对话，本功能不提供任何恢复或迁移路径。

@@ -18,7 +18,6 @@ const mockChat = vi.hoisted(() => ({
   sessions: [{ id: 's1', status: 'running' as const }],
   sending: {},
   dispatching: {},
-  visionProgress: {},
   settings: {},
   undoing: {},
 }));

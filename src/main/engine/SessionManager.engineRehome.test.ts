@@ -53,7 +53,6 @@ function makeSM(settingsExtra: Record<string, unknown> = {}): SessionManager {
     engineDefaults: {},
     browserUse: { enabled: false },
     computerUse: undefined,
-    vision: { enabled: false, targets: [] },
     mcpManager: false,
     mcpServers: [],
     set: (patch: Record<string, unknown>) => ({ ...settings, ...patch }),

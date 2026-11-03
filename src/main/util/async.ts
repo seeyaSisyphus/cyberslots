@@ -1,11 +1,21 @@
 /**
  * async — 主进程通用异步小工具（全仓唯一实现）。
  *
- * `sleep` 此前在 6 个模块各写一遍一行实现（browser ×3、computer、remote、vision），
+ * `sleep` 此前在多个模块各写一遍一行实现（browser ×3、computer、remote 等），
  * `withTimeout` 只有 browser 一份。抽出的动机不是省那一行，而是「等待 / 超时口径」
  * 应当只有一处可改 —— 例如将来要统一改成 `.unref()` 不拖住进程退出，或注入可控时钟
  * 供单测快进。
  */
+
+/** 若信号已中止则抛出其 reason（缺省 AbortError）。
+ *
+ *  可选入参的形态（而非原生 `signal?.throwIfAborted()`）是为了让调用点保持
+ *  `throwIfAborted(signal)` 一行、语义单一：已中止 → 抛 `signal.reason`，
+ *  否则静默返回。主进程投递链路（引擎启动/落库/mark/下发前）共用此实现。 */
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (!signal?.aborted) return;
+  throw signal.reason ?? new DOMException('The operation was aborted', 'AbortError');
+}
 
 /** 等待 ms 毫秒后 resolve。 */
 export function sleep(ms: number): Promise<void> {
