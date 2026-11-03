@@ -2,8 +2,8 @@
 /**
  * 主对话列横向几何同轴对齐契约测试（契约 111 / 契约 80）：
  *
- * 唯一基准线 = 输入框外框（`rounded-modal` = 24px 圆角）去掉左右圆角过渡段后，
- * 上部水平直线的左右切点 `[cardLeft + 24, cardRight - 24]`。
+ * 唯一基准线 = 输入框外框（`rounded-modal` = 24px 圆角）上部水平直线的左右视觉切点 `[cardLeft + 16, cardRight - 16]`。
+ * （外框虽为 24px 饱满大圆角，但在 x=16px 处圆弧距顶边平直落差仅 1.3px，视觉上已完全落平进入平直段）。
  *
  * 无论宽列（≥816px）、过渡列（768~816px）还是展开右侧面板后的窄列（<768px），
  * 也无论短对话（未溢出）还是长对话（出现 4px 纵向滚动条）：
@@ -23,6 +23,7 @@ import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { tokenPx } from '../test-utils/spacing';
 import ChatView from './ChatView';
+import { COMPOSER_VISUAL_TANGENT_PX } from './chatColumnLayout';
 
 const SID = 's-column-align';
 const SCROLLBAR_W = 4; // index.css `*::-webkit-scrollbar { width: 4px }`
@@ -142,7 +143,7 @@ function resolveElementBoxes(
 
 const roots: Root[] = [];
 
-describe('ChatView × Composer × QuestionPin 横向 24px 直线端点严格对齐契约', () => {
+describe('ChatView × Composer × QuestionPin 横向 16px 视觉切点严格对齐契约（契约 111 / 契约 80）', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     document.body.innerHTML = '';
@@ -256,24 +257,31 @@ describe('ChatView × Composer × QuestionPin 横向 24px 直线端点严格对�
       vi.advanceTimersByTime(100);
     });
 
-    // ① 基准线：Composer 外框卡片去掉 24px 圆角后的上部水平直线左右端点
+    // ① 基准线：Composer 外框与内腔去掉圆角过渡段后的水平直线视觉切点（内缩 16px）
     const chipInput = columnHost.querySelector<HTMLElement>('[data-composer-input]')!;
     const composerCard = chipInput.parentElement!;
     const cardGeom = resolveElementBoxes(columnHost, composerCard, colWidth, hasOverflow);
     expect(cardGeom.radius).toBe(24);
-    const straightLine: HBox = {
-      left: cardGeom.borderBox.left + cardGeom.radius,
-      right: cardGeom.borderBox.right - cardGeom.radius,
+    expect(COMPOSER_VISUAL_TANGENT_PX).toBe(16);
+    // 外基准（外框列）：TopRails 外框、PermissionSheet、ChatView 内容列在此对齐
+    const outerStraight: HBox = {
+      left: cardGeom.borderBox.left + COMPOSER_VISUAL_TANGENT_PX,
+      right: cardGeom.borderBox.right - COMPOSER_VISUAL_TANGENT_PX,
     };
-
+    // 内基准（卡片内腔）：ChipInput、底栏首图标在此对齐（与外基准恰隔 1px 细边框）
+    const innerStraight: HBox = {
+      left: cardGeom.contentBox.left + COMPOSER_VISUAL_TANGENT_PX,
+      right: cardGeom.contentBox.right - COMPOSER_VISUAL_TANGENT_PX,
+    };
+    expect(innerStraight.left - outerStraight.left).toBe(1);
     // ② 对话区内容列（contentRef 内边界）=== 上部直线左右端点
     const contentRoot = scroller.firstElementChild as HTMLElement;
     const msgGeom = resolveElementBoxes(columnHost, contentRoot, colWidth, hasOverflow);
-    expect(msgGeom.contentBox).toEqual(straightLine);
+    expect(msgGeom.contentBox).toEqual(outerStraight);
 
-    // ③ 输入框 ChipInput（placeholder / 输入正文）左右边界 === 上部直线左右端点
+    // ③ 输入框 ChipInput（placeholder / 输入正文）左右边界 === 卡片内腔切点（px-4 = 16px）
     const inputGeom = resolveElementBoxes(columnHost, chipInput, colWidth, hasOverflow);
-    expect(inputGeom.contentBox).toEqual(straightLine);
+    expect(inputGeom.contentBox).toEqual(innerStraight);
 
     // ④ 底栏首位引擎图标（28px 圆钮居中 14px SVG → 左内缩 7px）左缘 === 上部直线左端点
     const bottomBar = composerCard.lastElementChild as HTMLElement;
@@ -283,26 +291,26 @@ describe('ChatView × Composer × QuestionPin 横向 24px 直线端点严格对�
     const engineIcon = engineBtn.querySelector('svg')!;
     expect(engineIcon.getAttribute('width')).toBe('14');
     const engineIconLeft = barGeom.contentBox.left + (28 - 14) / 2;
-    expect(engineIconLeft).toBe(straightLine.left);
+    expect(engineIconLeft).toBe(innerStraight.left);
 
     // ⑤ 吸顶提问胶囊（QuestionPin）内层列右缘 === 对话内容右缘 === 上部直线右端点
     const pinBtn = scrollWrap.querySelector<HTMLButtonElement>('button[title="回到这条提问"]')!;
     expect(pinBtn).not.toBeNull();
     const pinInner = pinBtn.parentElement!;
     const pinGeom = resolveElementBoxes(columnHost, pinInner, colWidth, hasOverflow);
-    expect(pinGeom.contentBox.right).toBe(straightLine.right);
+    expect(pinGeom.contentBox.right).toBe(outerStraight.right);
 
     // ⑥ TopRails 外框左右边界 === 上部直线左右端点（契约 80）
     const topRails = composerCard.previousElementSibling as HTMLElement;
     expect(topRails).not.toBeNull();
     const railsGeom = resolveElementBoxes(columnHost, topRails, colWidth, hasOverflow);
-    expect(railsGeom.borderBox).toEqual(straightLine);
+    expect(railsGeom.borderBox).toEqual(outerStraight);
 
     // ⑦ PermissionSheet 内层内容列左右边界 === 上部直线左右端点（契约 80 / 契约 111）
     const permOuter = scrollWrap.nextElementSibling as HTMLElement;
     const permInner = permOuter.firstElementChild as HTMLElement;
     expect(permInner).not.toBeNull();
     const permGeom = resolveElementBoxes(columnHost, permInner, colWidth, hasOverflow);
-    expect(permGeom.contentBox).toEqual(straightLine);
+    expect(permGeom.contentBox).toEqual(outerStraight);
   });
 });

@@ -88,11 +88,11 @@ export function resolveDesktopComposerClasses(opts: {
 }): { imagesRowClass: string; inputClass: string } {
   const reserveCorner = opts.showCornerToggle && !opts.archived;
   const imagesRowClass = `flex flex-wrap gap-2 pb-1 pl-3 pt-3 ${reserveCorner ? 'pr-11' : 'pr-3'}`;
-  // 左右内边距走共享列几何单一真源（`COMPOSER_INPUT_PX` = 23px + 1px 边框 = 24px 直线端点）；
-  // 右上角收放钮压住首行右端时必须让位，而 `px-[…]` 是左右对称写法无法单边扩展，故拆成
-  // `pl-[23px] pr-11`（左侧重复同值字面量，保住 Tailwind JIT 静态可见）。
+  // 左右内边距走共享列几何单一真源（`COMPOSER_INPUT_PX` = 16px 视觉切点）；
+  // 右上角收放钮压住首行右端时必须让位，而 `px-4` 是左右对称写法无法单边扩展，故拆成
+  // `pl-4 pr-11`（左侧重复同值字面量，保住 Tailwind JIT 静态可见）。
   const reserveRightForCorner = reserveCorner && !opts.hasImages;
-  const inputPadding = reserveRightForCorner ? 'pl-[23px] pr-11' : COMPOSER_INPUT_PX;
+  const inputPadding = reserveRightForCorner ? 'pl-4 pr-11' : COMPOSER_INPUT_PX;
   const inputHeight = opts.expanded ? 'min-h-0 flex-1' : 'max-h-32';
   const inputClass = `no-scrollbar min-h-[3.25rem] overflow-y-auto pb-1 pt-3 text-body ${inputPadding} ${inputHeight}`;
   return { imagesRowClass, inputClass };

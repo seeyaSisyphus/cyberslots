@@ -238,7 +238,7 @@ describe('EditCard 与变更卡水平对齐契约', () => {
     host.remove();
   });
 
-  it('TopRails 外层容器采用 mx-6，与内容区 max-w-3xl px-6（720px）保持绝对同宽同轴对齐', async () => {
+  it('TopRails 外层容器采用 mx-4，与内容区 max-w-3xl px-4（736px）保持绝对同宽同轴对齐', async () => {
     const sessionId = 'test-session-toprails-width';
     window.cyberslots = {
       ...window.cyberslots,
@@ -279,9 +279,10 @@ describe('EditCard 与变更卡水平对齐契约', () => {
 
     const railsContainer = host.querySelector('.rounded-t-xl');
     expect(railsContainer).not.toBeNull();
-    // 必须为 mx-6（左右各内缩 24px），与 768px 容器计算后完美等于内容区 720px，消除 12px 突兀断层
-    expect(railsContainer?.className).toContain('mx-6');
+    // 必须为 mx-4（左右各内缩 16px），与 768px 容器计算后完美等于内容区 736px 视觉切点
+    expect(railsContainer?.className).toContain('mx-4');
     expect(railsContainer?.className).not.toContain('mx-[18px]');
+    expect(railsContainer?.className).not.toContain('mx-6');
 
     await act(async () => root.unmount());
     host.remove();

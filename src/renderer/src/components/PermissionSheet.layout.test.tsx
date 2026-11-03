@@ -8,8 +8,8 @@ import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import PermissionSheet from './PermissionSheet';
 
-describe('PermissionSheet 容器 720px 同宽同轴对齐契约（对齐契约 80）', () => {
-  it('模型提问卡展开时，内层容器必须携带 px-6，与 768px max-w-3xl 计算后收敛为 720px 与正文对齐', async () => {
+describe('PermissionSheet 容器 736px 同宽同轴对齐契约（对齐契约 80）', () => {
+  it('模型提问卡展开时，内层容器必须携带 px-4，与 768px max-w-3xl 计算后收敛为 736px 与正文对齐', async () => {
     const sessionId = 'test-session-permission-sheet-layout';
     const askMsg: UnifiedMessage = {
       id: 'ask-1',
@@ -57,14 +57,14 @@ describe('PermissionSheet 容器 720px 同宽同轴对齐契约（对齐契约 8
     // 查找到包含卡片的内层容器（mx-auto max-w-3xl）
     const innerContainer = host.querySelector('.max-w-3xl');
     expect(innerContainer).not.toBeNull();
-    // 契约 80 同构：内层必须声明 px-6 将 768px 收敛为 720px，消除突出的 48px 错位
-    expect(innerContainer?.className).toContain('px-6');
+    // 契约 80 同构：内层必须声明 px-4 将 768px 收敛为 736px 视觉切点
+    expect(innerContainer?.className).toContain('px-4');
 
     await act(async () => root.unmount());
     host.remove();
   });
 
-  it('收起状态只有待答横条 (pendingBar) 时，内层容器也必须携带 px-6 收敛为 720px', async () => {
+  it('收起状态只有待答横条 (pendingBar) 时，内层容器也必须携带 px-4 收敛为 736px', async () => {
     const sessionId = 'test-session-permission-sheet-snoozed-layout';
     const askMsg: UnifiedMessage = {
       id: 'ask-2',
@@ -114,7 +114,7 @@ describe('PermissionSheet 容器 720px 同宽同轴对齐契约（对齐契约 8
 
     const innerContainer = host.querySelector('.max-w-3xl');
     expect(innerContainer).not.toBeNull();
-    expect(innerContainer?.className).toContain('px-6');
+    expect(innerContainer?.className).toContain('px-4');
 
     await act(async () => root.unmount());
     host.remove();
