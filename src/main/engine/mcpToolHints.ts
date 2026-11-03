@@ -3,7 +3,7 @@
  *  追加 contextSeed 的工具使用提示（发给引擎）。
  * 纯函数、无 electron 依赖，SessionManager.buildAdapter 的注入分支调用。
  *
- * 注：无注入面通道（kimi-KAP / opencode / antigravity）不再往会话消息流推
+ * 注：无注入面通道（kimi-KAP / opencode）不再往会话消息流推
  *  降级系统提示；可见说明改由渲染层「+」菜单置灰 + 悬浮提示承载
  *  （Composer.AddMenu 与渲染层 i18n 的 mcpToolUnsupportedHint）。
  */
@@ -44,11 +44,10 @@ export function codexDeveloperInstructionsArgs(codexCfg: CodexConfigSnapshot, hi
 
 /** 注入成功会话的 contextSeed 工具使用提示；按实际注入列出 MCP server。
  *  均未注入返回空串（调用方据此跳过，不往 contextSeed 追加空提示）。 */
-export function mcpInjectedToolHint(tools: { browser: boolean; computer: boolean; vision: boolean }): string {
+export function mcpInjectedToolHint(tools: { browser: boolean; computer: boolean }): string {
   const names: string[] = [];
   if (tools.browser) names.push(`browser use（${BUILTIN_MCP_SERVER_NAMES.browser}）`);
   if (tools.computer) names.push(`computer use（${BUILTIN_MCP_SERVER_NAMES.computer}）`);
-  if (tools.vision) names.push(`视觉 MCP（${BUILTIN_MCP_SERVER_NAMES.vision}）`);
   if (names.length === 0) return '';
   const list = names.join(' / ');
   // 工具名锚点（codex/claude 统一 mcp__<server>__<tool> 命名）+ 反探测声明：
@@ -58,7 +57,6 @@ export function mcpInjectedToolHint(tools: { browser: boolean; computer: boolean
   const probes: string[] = [];
   if (tools.computer) probes.push(`mcp__${BUILTIN_MCP_SERVER_NAMES.computer}__screenshot`);
   if (tools.browser) probes.push(`mcp__${BUILTIN_MCP_SERVER_NAMES.browser}__navigate_page`);
-  if (tools.vision) probes.push(`mcp__${BUILTIN_MCP_SERVER_NAMES.vision}__view_image`);
   const probe = probes.join(' / ');
   return L(
     `【工具提示】本会话已注入 ${list} MCP 工具。凡浏览器/桌面操作任务必须优先使用这些 MCP 工具；禁止用 shell/命令行/PowerShell 绕行（绕行不受用户审批管控）。写动作触发审批弹窗属正常流程。工具名形如 ${probe}。工具已由系统注入确认可用，无需主动探测；收到明确的浏览/桌面任务后再调用对应工具。不要用 list_mcp_resources 判定工具是否存在（resources 清单与 tools 无关）。`,

@@ -202,14 +202,16 @@ describe('手机端 ListAgents 工具行（流级）', () => {
     expect(text).not.toContain('1 agent query');
   });
 
-  it('混合活动组摘要按类别计数：Ran 1 command · 1 file · 1 agent query', async () => {
+  it('混合活动组：折叠只报 3 tool calls，展开出完整分类并见 ListAgents 行', async () => {
     await renderMessages([readTool(), listAgents(), executeTool()]);
 
-    const text = rowText(host);
-    expect(text).toContain('Ran 1 command · 1 file · 1 agent query');
-    const summary = buttonWithText('Ran 1 command · 1 file · 1 agent query');
+    // 多类别折叠只报真实调用数（端内不拼接分类）。
+    expect(rowText(host)).toContain('3 tool calls');
+    expect(rowText(host)).not.toContain('Ran 1 command');
+    const summary = buttonWithText('3 tool calls');
     expect(summary).toBeTruthy();
     await click(summary!);
+    expect(rowText(host)).toContain('1 command · 1 file read · 1 agent query');
     expect(rowText(host)).toContain('Listed 1 agent · 3 peers');
   });
 
@@ -315,6 +317,6 @@ describe('手机端 ListAgents 工具行（流级）', () => {
     expect(worked, '同回合过程块必须折进 Worked for').toBeTruthy();
     await click(worked!);
     // read 已折入 Worked for（展开可见）；background 行仍在顶层可见。
-    expect(host.textContent).toContain('Explored 1 file');
+    expect(host.textContent).toContain('Read 1 file');
   });
 });

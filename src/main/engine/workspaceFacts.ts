@@ -7,11 +7,9 @@
  * `promptInner` 的同一个 `engineText`。事实做成**每次派发的只读前缀**，一处接入即全覆盖，
  * 不需要新字段、新注入面、新落盘（进程重启后从 `meta` 重算）。
  *
- * 冻结引擎（antigravity）由 `engineCapabilities.isFrozenEngine` 声明式排除（契约 311/450），
  * 本文件不写任何 `engine === '...'` 字面量比较（engine-literals 门禁：新文件出现比较即红）。
  */
 
-import { isFrozenEngine } from '@shared/engineCapabilities';
 import type { SessionMeta } from '@shared/types';
 
 import { L } from '../i18n';
@@ -41,7 +39,6 @@ function uniqueRoots(roots: readonly string[]): string[] {
 
 /**
  * 本会话工作区事实块。返回 undefined = 不注入：
- * - 冻结引擎（antigravity）：行为保持现状（AGENTS.md 兼容底线）；
  * - `chatMode !== 'work'`：纯聊天会话的 cwd 是自管 scratch 目录，绝不能泄露（契约 47/230）；
  * - 隔离 worktree 会话：调用方把根目录**映射后**再传进来（`mapRootToWorktree`），源路径绝不
  *   出现在事实里（契约 369/47）；缺 `workspaceRoots` 快照或 worktree 没有 entries（无法映射）
@@ -50,11 +47,11 @@ function uniqueRoots(roots: readonly string[]): string[] {
  * - 去重后 < 2 根：cwd 就是模型已知的唯一根，再列一遍只是噪声。
  */
 export function workspaceFactsText(
-  meta: Pick<SessionMeta, 'cwd' | 'chatMode' | 'engine' | 'workspaceRoots' | 'worktree'>,
+  meta: Pick<SessionMeta, 'cwd' | 'chatMode' | 'workspaceRoots' | 'worktree'>,
   roots: readonly string[],
   seed?: string,
 ): string | undefined {
-  if (isFrozenEngine(meta.engine) || meta.chatMode !== 'work' || !meta.cwd) return undefined;
+  if (meta.chatMode !== 'work' || !meta.cwd) return undefined;
   // entries 缺键/为空 = 历史脏数据（pathRebase 对 worktree.entries 按可选处理）：无法映射，
   // 宁可不注入也不把源路径投给隔离会话。
   if (meta.worktree && (!meta.workspaceRoots?.length || !meta.worktree.entries?.length)) return undefined;
@@ -101,41 +98,26 @@ export interface WorkspaceChangeNoteInput {
   added: readonly string[];
   removed: readonly string[];
   activeChanged: boolean;
-  /** 冻结引擎（antigravity）保留旧文案里的根清单；其余引擎由事实块逐发承载。 */
-  includeRoots: boolean;
 }
 
 /**
  * 会话中途增/删根/切 active 的一次性公告。
- * - `includeRoots`（仅冻结引擎）复刻旧文案的根清单，行为逐字不变；
- * - 其余引擎只写增量：新增不列路径（事实块逐发承载），移除列路径（事实块不会再列）。
+ * 只写增量：新增不列路径（事实块逐发承载），移除列路径（事实块不会再列）。
  */
 export function workspaceChangeNote(input: WorkspaceChangeNoteInput): string | undefined {
-  const { label, fallbackLabel, activeCwd, roots, added, removed, activeChanged, includeRoots } = input;
+  const { label, fallbackLabel, activeCwd, added, removed, activeChanged } = input;
   const name = label ?? fallbackLabel;
   if (added.length || removed.length) {
-    // 根清单只在冻结引擎（antigravity）的旧文案里保留；双语各自成形，避免英文 UI 混入中文。
-    const rootsText = includeRoots
-      ? L(
-          `\n当前根目录列表（按 slot 顺序，均可用绝对路径访问）：\n${roots.join('\n')}`,
-          `\nCurrent roots in slot order (all accessible via absolute paths):\n${roots.join('\n')}`,
-        )
-      : '';
     const removedText = removed.length
       ? `\n${L(`已从本会话移除：${removed.join('\n')}`, `Removed from this conversation:\n${removed.join('\n')}`)}`
       : '';
     return L(
-      `本会话工作区已更新为「${name}」。\n当前工作目录（相对路径基准）：${activeCwd}${rootsText}${removedText}`,
-      `This conversation's workspace is now "${name}".\nCurrent working directory (base for relative paths): ${activeCwd}${rootsText}${removedText}`,
+      `本会话工作区已更新为「${name}」。\n当前工作目录（相对路径基准）：${activeCwd}${removedText}`,
+      `This conversation's workspace is now "${name}".\nCurrent working directory (base for relative paths): ${activeCwd}${removedText}`,
     );
   }
   if (activeChanged) {
-    return includeRoots
-      ? L(
-          `本会话当前工作目录已切换为：${activeCwd}（其余根目录仍可用绝对路径访问）`,
-          `Current working directory switched to: ${activeCwd} (other roots remain accessible via absolute paths)`,
-        )
-      : L(`本会话当前工作目录已切换为：${activeCwd}`, `Current working directory switched to: ${activeCwd}`);
+    return L(`本会话当前工作目录已切换为：${activeCwd}`, `Current working directory switched to: ${activeCwd}`);
   }
   return undefined;
 }
@@ -148,19 +130,11 @@ export function rebindNote(cwd: string): string {
   );
 }
 
-/** 迁移进隔离区公告：冻结引擎保留旧根清单，其余引擎只说迁移与分支（清单归事实块）。 */
-export function worktreeMigrateNote(
-  branch: string,
-  cwd: string,
-  roots: readonly string[] | undefined,
-  includeRoots: boolean,
-): string {
-  const rootsText = includeRoots
-    ? L(`\n当前根目录列表：\n${(roots ?? [cwd]).join('\n')}`, `\nRoots:\n${(roots ?? [cwd]).join('\n')}`)
-    : '';
+/** 迁移进隔离区公告：只说迁移与分支（根清单归事实块逐发承载）。 */
+export function worktreeMigrateNote(branch: string, cwd: string): string {
   return L(
-    `本会话已迁移到隔离 worktree（分支 ${branch}）继续工作，改动不再直接写入源目录。当前工作目录（相对路径基准）：${cwd}${rootsText}`,
-    `This conversation was migrated to an isolated worktree (branch ${branch}); changes no longer write to the source folders directly. Current working directory: ${cwd}${rootsText}`,
+    `本会话已迁移到隔离 worktree（分支 ${branch}）继续工作，改动不再直接写入源目录。当前工作目录（相对路径基准）：${cwd}`,
+    `This conversation was migrated to an isolated worktree (branch ${branch}); changes no longer write to the source folders directly. Current working directory: ${cwd}`,
   );
 }
 

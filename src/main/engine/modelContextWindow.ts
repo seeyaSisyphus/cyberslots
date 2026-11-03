@@ -209,7 +209,7 @@ export async function resolveModelContextWindow(
         return actual ? claudeModelWindows().lookup(actual) : undefined;
       }
       default:
-        // antigravity 冻结不在此覆盖（保持现状）；其余引擎无目录源。
+        // 其余引擎无目录源。
         return undefined;
     }
   } catch (err) {

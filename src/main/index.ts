@@ -3,7 +3,7 @@
  * Window management, single-instance lock, engine lifecycle & cleanup.
  */
 
-import { app, BrowserWindow, Menu, nativeImage, powerMonitor, shell, Tray } from 'electron';
+import { app, BrowserWindow, dialog, Menu, nativeImage, powerMonitor, shell, Tray } from 'electron';
 import { installPreviewProtocol, isAllowedPreviewFrameUrl, registerPreviewScheme, sanitizePreviewUrl } from './preview/PreviewProtocol';
 import { copyFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -27,7 +27,6 @@ import { DshCatalogService } from './engine/dsh/DshCatalog';
 import { TerminalService } from './terminal/TerminalService';
 import { BrowserService } from './browser/BrowserService';
 import { ComputerService } from './computer/ComputerService';
-import { VisionService } from './vision/VisionService';
 import { getSharedSkillService } from './extension/skillService';
 import { refreshModelPricing, setHolidayCalendar } from './usage/pricing';
 import { holidayCalendar, loadHolidayCalendar, refreshHolidayCalendar } from './usage/holidayCalendar';
@@ -42,6 +41,10 @@ import { toPublicSettings } from './remote/settingsProjection';
 import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
 import { WebBrowserService } from './webbrowser/WebBrowserService';
+import { loadOutbox } from './outbox';
+import { QuitConfirmation, countQueuedMessages, inspectQuitWork } from './quitGuard';
+import { QuitFlow, mainWindowCloseAction } from './quitFlow';
+import { engineCliUpdateQueued, engineCliUpdateRunning } from './engine/engineCliUpdate';
 
 import { getDeviceMonitor } from './system/deviceMonitor';
 import { createDiagnosisTrigger } from './system/diagnostics';
@@ -145,14 +148,15 @@ let race: RaceManager | undefined;
 let browser: BrowserService | undefined;
 let webBrowser: WebBrowserService | undefined;
 let computer: ComputerService | undefined;
-let vision: VisionService | undefined;
 let pet: PetWindow | undefined;
 let tray: Tray | undefined;
 let settingsStore: SettingsStore | undefined;
 let remote: RemoteService | undefined;
-/** 真实退出路径标记：before-quit 一旦触发（托盘退出 / 系统关机 / quit 模式
- *  关窗）即置位，窗口 close 不再走「缩到托盘」拦截。 */
+/** 真实退出路径标记：用户确认退出或系统关机后置位，窗口 close 不再走「缩到托盘」拦截。 */
 let quitting = false;
+/** 系统关机/重启路径：不再阻塞操作系统，也不弹任务确认。 */
+let osSessionEnding = false;
+let quitConfirmation: QuitConfirmation | undefined;
 
 
 function createWindow(appSettings: AppSettings): void {
@@ -223,15 +227,36 @@ function createWindow(appSettings: AppSettings): void {
   }
   log.info('app.window', 'main window created', { mode: appearance.mode, isDev, savedBounds });
 
-  // 关闭行为（Windows，默认缩到托盘）：拦截 close 转 hide，进程与任务常驻
-  // 后台，由托盘图标恢复/退出；设置为「直接关闭」或真实退出路径时不拦截。
+  // 托盘模式只隐藏；直接退出先拦下 close 进入确认，取消时原文档与滚动/草稿现场仍在。
   mainWindow.on('close', (event) => {
-    if (!quitting && process.platform === 'win32' && settingsStore?.get().closeBehavior === 'tray') {
+    const action = mainWindowCloseAction({
+      quitting,
+      osSessionEnding,
+      platform: process.platform,
+      closeBehavior: settingsStore?.get().closeBehavior ?? 'tray',
+    });
+    if (action === 'hide-to-tray') {
       event.preventDefault();
       mainWindow?.hide();
       log.info('app.window', 'window close intercepted, hide to tray');
+    } else if (action === 'request-quit') {
+      event.preventDefault();
+      app.quit();
     }
   });
+  if (process.platform === 'win32') {
+    // Windows 的 session-end 是确定的注销/关机信号；query-session-end 可被其他程序撤销，不能据此跳过确认。
+    mainWindow.on('session-end', () => {
+      osSessionEnding = true;
+    });
+  } else {
+    // macOS/Linux 的 shutdown 可能被其他程序取消；窗口重新可见说明会话继续。
+    const resumeSession = (): void => {
+      osSessionEnding = false;
+    };
+    mainWindow.on('focus', resumeSession);
+    mainWindow.on('show', resumeSession);
+  }
 
   // 子帧导航闸（HTML 预览安全边界）：预览 iframe 只允许留在 cs-preview:// 与
   // about:blank；模型产出的任何跳转（含 https 外链、file:、自定义 scheme）一律
@@ -657,7 +682,7 @@ function startApp(): void {
     // 日志；server spawn 留到首个 kimi KAP 会话按需进行。
     void kapHost.detectAtStartup().catch(() => undefined);
     terminal = new TerminalService();
-    // 直连 API 用量台账（视觉转写/标题生成）—— 单一写入者，先于使用方构造。
+    // 直连 API 用量台账（标题生成）—— 单一写入者，先于使用方构造。
     const directUsage = new DirectUsageRecorder(join(app.getPath('userData'), 'usage-direct-ledger.json'));
     sessions = new SessionManager(settings, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage);
     // 启动影子 git 可观测性：JSONL 日志 + 性能监控（零侵入架构）。
@@ -721,7 +746,6 @@ function startApp(): void {
     // builtin 宿主依赖内置浏览器内核（构造顺序：webBrowser 先于 browser 建好）。
     browser = new BrowserService(settings, webBrowser);
     computer = new ComputerService(settings);
-    vision = new VisionService(settings, directUsage);
     // 统一扩展管理：skill 管理器（注册表 SSOT + 单点投影器；IPC handler 经它进出）。
     pet = new PetWindow(() => mainWindow, settings, sessions);
     const skillService = getSharedSkillService(settings);
@@ -729,10 +753,6 @@ function startApp(): void {
     // 前缀 `browser:`/`computer:` 拦截出引擎通道）+ 审批卡外发知悉的会话信息解析。
     sessions.setBrowserTools(browser);
     sessions.setComputerTools(computer);
-    sessions.setVisionTools(vision);
-    // 视觉 MCP 工具收到的相对路径按会话 cwd 解析（模型在引擎子进程里工作，
-    // 引擎 cwd = 会话 cwd；主进程自身 cwd 与会话无关，打包后直接读相对路径必失败）。
-    vision.setSessionCwdResolver((id) => sessions!.cwdOf(id));
     // computer launch cdp:true 的 CDP 接管委托：ComputerService 选空闲端口、给目标
     // 进程追加 --remote-debugging-port 启动后，由 BrowserService 把应用主窗口接管
     // 进该会话的页面桶（browser 工具集获得桌面应用 DOM 级操作能力）。
@@ -766,11 +786,13 @@ function startApp(): void {
     powerMonitor.on('unlock-screen', () => {
       screenLocked = false;
     });
+    powerMonitor.on('shutdown', () => {
+      osSessionEnding = true;
+    });
     computer.setLockResolver(() => screenLocked);
     // 预热 MCP loopback 出口（flag 开时）：不拉 Chrome，只保证引擎 tools/call
     // 时 endpoint.json 已就位（Chrome 由首个工具调用懒启动）。
     void browser.warmEndpoint().catch((err) => log.warn('browser', 'warm endpoint failed', undefined, err));
-    void vision.warmEndpoint().catch((err) => log.warn('vision', 'warm endpoint failed', undefined, err));
     // 硬件监控单例：阈值来自设置（通用页可自定义）。**必须先于 initRemoteSafely
     // 建立** —— 手机端 RPC（settings.update）的回流回调在下面，两条写入路径
     // （桌面 IPC.settingsSet 与手机 settings.update）都要能即时热更新阈值。
@@ -901,7 +923,7 @@ function startApp(): void {
     setHolidayCalendar(loadHolidayCalendar(join(app.getPath('userData'), 'holiday-cn.json')));
     registerIpc(
       sessions, directUsage, settings, cron, opencodeHost, dshCatalog, terminal, race,
-      browser, computer, vision, skillService, pet, webBrowser,
+      browser, computer, skillService, pet, webBrowser,
       // 桌面改设置 → 与手机 RPC 路径同口径广播（渲染层经 onSettingsChanged 重载，
       // 在线手机端经 settings.updated 覆盖权威投影）。两条写入路径共用同一真源。
       // `before` 用于「派生投影是否需重算」的 before/after 判定（模型展示黑名单：
@@ -932,6 +954,53 @@ function startApp(): void {
     installPreviewProtocol();
 
     createWindow(settings.get());
+    quitConfirmation = new QuitConfirmation({
+      copy: {
+        title: L('赛博老虎机', 'CyberSlots'),
+        message: L('退出 CyberSlots？', 'Quit CyberSlots?'),
+        active: L(
+          '有任务尚未结束（当前回合、子代理、后台任务、赛马、引擎升级或排队消息）。退出会中断正在执行的工作。',
+          'Work is still in progress (a running turn, subagent, background task, race, engine update, or queued message). Quitting will interrupt it.',
+        ),
+        scheduled: L(
+          '应用关闭期间，已启用的定时任务不会运行。',
+          'Enabled scheduled tasks will not run while the application is closed.',
+        ),
+        both: L(
+          '有任务尚未结束；应用关闭期间，已启用的定时任务也不会运行。退出会中断正在执行的工作。',
+          'Work is still in progress, and enabled scheduled tasks will not run while the application is closed. Quitting will interrupt the running work.',
+        ),
+        quit: L('退出', 'Quit'),
+        cancel: L('取消', 'Cancel'),
+      },
+      inspect: () => {
+        const manager = sessions;
+        const snapshot = inspectQuitWork({
+          activeSessionCount: manager
+            ? manager.list().filter((session) => manager.hasPendingWork(session.id, true)).length
+            : 0,
+          races: race?.list() ?? [],
+          runningCronCount: cron?.runningCount() ?? 0,
+          runningCliUpdateCount: engineCliUpdateRunning().length,
+          queuedCliUpdateCount: engineCliUpdateQueued().length,
+          queuedMessageCount: countQueuedMessages(loadOutbox()),
+          tasks: cron?.list() ?? [],
+        });
+        log.info('app.shutdown', 'quit inspection', {
+          activeTasks: snapshot.activeTasks,
+          scheduledTasks: snapshot.scheduledTasks,
+        });
+        return snapshot;
+      },
+      show: (options) => dialog.showMessageBox(options),
+      focus: () => {
+        if (process.platform === 'darwin') app.focus({ steal: true });
+      },
+      ...(process.platform === 'win32'
+        ? { icon: nativeImage.createFromPath(appIconPath()) }
+        : {}),
+      onError: (phase, error) => log.warn('app.shutdown', `quit ${phase} failed`, undefined, error),
+    });
     ensureTray();
     // 等渲染层 did-finish-load 再启动 remote：target/preload 均就绪，
     // 远端 send 的 user.echo 不会落在加载窗口。
@@ -990,32 +1059,47 @@ function startApp(): void {
     app.quit();
   });
 
-  // Anti-orphan: every engine child dies with the app.
-  // 生产：首次 before-quit 先阻断，等 disposeAll 发完树杀再真退出，
-  // 避免孤儿进程握锁。dev 不阻断 —— electron-vite 热重启需旧进程
-  // 尽快退出（新旧重叠越短越好），dispose 尽力而为、不阻塑退出。
-  let cleanedUp = false;
-  app.on('before-quit', (event) => {
-    quitting = true;
-    log.info('app.shutdown', 'before-quit: disposing services', { cleanedUp, isDev });
-    remote?.dispose(); // 关闭 relay WSS + 退订回调
-    cron?.stop();
-    opencodeHost?.stop();
-    kapHost?.stop();
-    dshHost?.stop();
-    terminal?.disposeAll();
-    // 受管 Chrome/桌面侧车同步树杀（prod 路径还会在下方 await 链里再停一次，幂等）。
-    void browser?.stop();
-    void computer?.stop();
-    webBrowser?.dispose();
-    getDeviceMonitor().dispose();
-    if (cleanedUp || !sessions) return;
-    cleanedUp = true;
-    if (isDev) {
-      void sessions.disposeAll();
-      return;
-    }
-    event.preventDefault();
-    void Promise.allSettled([sessions.disposeAll(), browser?.stop(), computer?.stop()]).finally(() => app.quit());
+  // Anti-orphan: every engine child dies with the app. 时序由可测试的 QuitFlow 统一管理。
+  const quitFlow = new QuitFlow({
+    hasSessions: () => sessions !== undefined,
+    confirm: () => {
+      log.info('app.shutdown', 'quit requested; inspecting active work');
+      return quitConfirmation?.confirm();
+    },
+    disposeConfirmation: () => quitConfirmation?.dispose(),
+    setQuitting: () => {
+      quitting = true;
+    },
+    cleanup: () => {
+      log.info('app.shutdown', 'before-quit: disposing services', { isDev });
+      remote?.dispose();
+      cron?.stop();
+      opencodeHost?.stop();
+      kapHost?.stop();
+      dshHost?.stop();
+      terminal?.disposeAll();
+      void browser?.stop();
+      void computer?.stop();
+      webBrowser?.dispose();
+      getDeviceMonitor().dispose();
+      return {
+        detached: () => sessions!.disposeAll(),
+        awaited: () => Promise.allSettled([sessions!.disposeAll(), browser?.stop(), computer?.stop()]),
+      };
+    },
+    isDev: () => isDev,
+    osSessionEnding: () => osSessionEnding,
+    requestQuit: () => app.quit(),
+    restoreWindow: () => {
+      log.info('app.shutdown', 'quit cancelled');
+      // 正常关窗路径已在 close 阶段拦住；这里只兜底其它销毁来源。
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        if (settingsStore) createWindow(settingsStore.get());
+        else log.error('app.shutdown', 'quit cancelled without settings to restore the main window');
+      }
+    },
+    warn: (message) => log.warn('app.shutdown', message),
+    error: (message, error) => log.error('app.shutdown', message, undefined, error),
   });
+  app.on('before-quit', (event) => quitFlow.beforeQuit(event));
 }

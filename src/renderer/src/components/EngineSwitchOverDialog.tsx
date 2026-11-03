@@ -17,15 +17,13 @@
  * 目标窗口，切过去的第一条请求就必然超窗被拒（主进程硬闸门另有兜底，但摆一个
  * 注定失败的按钮只会让用户以为还有无损出路）。想真无损只能换窗口更大的模型。
  *
- * **窗口未知**（本机只剩 antigravity 会落到这一支）：keep-prose 的预算分母正是窗口，
+ * **窗口未知**（引擎未上报窗口时会落到这一支）：keep-prose 的预算分母正是窗口，
  * 没有分母就不可用 → 本框此时只给「取消」，并说明真实出路（换窗口更大的引擎/模型）。
  *
  * 文案里**不写**「先压缩本会话再切」：种子是从 IR 消息日志全量重建的，压缩只改
  * 引擎侧会话文件、不改 IR 历史 —— 压缩对交接量毫无作用，那条建议曾把用户支去
  * 做一件不会改变结果的事。框里的数字全部取自主进程预检（`keepProseFit`），与
- * 真正生成种子的是同一个函数、同一个预算：**不含图片转写时**框里说保留多少条、
- * 切完就是多少条；含图会话（`historyImagesBridged`）高保真侧会补上转写描述并占用
- * 同一预算，故框里的数是**上界**，此刻本框会自己加一句披露，切后的分割线报真值。
+ * 真正生成种子的是同一个函数、同一个预算，框里说保留多少条、切完就是多少条。
  */
 
 import { CircleAlert } from 'lucide-react';
@@ -67,8 +65,6 @@ export default function EngineSwitchOverDialog(): JSX.Element {
         plan?.window == null
           ? t('engineSwitchOverKeepProseDeclaredBudget', { budget: String(fit.budgetChars) })
           : '',
-        // 含图会话：上面的数字只是上界（预检不跑转写，fork 会跑并占用同一预算）。
-        fit.historyImagesBridged ? t('engineSwitchOverKeepProseUpperBound') : '',
       ]
         .filter(Boolean)
         .join(' ')

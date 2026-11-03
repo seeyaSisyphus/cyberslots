@@ -142,14 +142,6 @@ describe('mergeRaceSettingsPatch', () => {
   });
 
 
-  it('远程新设置通道不接受冻结引擎角色编辑', () => {
-    const current = settings();
-    expect(mergeRaceSettingsPatch(current, { roles: { racerA: { engine: 'antigravity' } } })).toBeNull();
-    current.roles.racerA = { engine: 'antigravity', modelId: 'legacy', effort: 'low' };
-    expect(mergeRaceSettingsPatch(current, { roles: { racerA: { modelId: 'new' } } })).toBeNull();
-    expect(mergeRaceSettingsPatch(current, { enableRacerC: true })?.enableRacerC).toBe(true);
-  });
-
   it('sanitizePersistedRaceRoles：迁移 omp-rpc、回退未知引擎、仅保留 builder 合法 agentPreset', () => {
     const migrated: string[] = [];
     const unknown: string[] = [];
@@ -171,7 +163,8 @@ describe('mergeRaceSettingsPatch', () => {
     );
     expect(roles.racerA).toEqual({ engine: 'omp', modelId: 'm1' });
     expect(roles.builder).toEqual({ engine: 'dsh', modelId: 'ds', effort: 'max', agentPreset: 'minimal' });
-    expect(roles.judge).toEqual({ engine: 'claude', modelId: 'j1' });
+    // 引擎回退时旧 slug 必须清空（codex/claude 目录里不存在 no-such-engine 的模型）。
+    expect(roles.judge).toEqual({ engine: 'claude', modelId: '' });
     expect(roles.broken).toBeUndefined();
     expect(migrated).toEqual(['racerA']);
     expect(unknown).toEqual(['judge']);

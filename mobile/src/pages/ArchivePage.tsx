@@ -19,6 +19,8 @@ import { StatusBadge } from '../components/StatusBadge';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { MobileSelect } from '../components/SelectSheet';
 import { SearchSheet } from '../components/SearchSheet';
+import { canAdoptMobileSearch } from '@shared/searchReturn';
+import { useSearchReturnStore } from '../services/searchReturn';
 import { ArchiveCleanupSheet } from '../components/ArchiveCleanupSheet';
 import { Ic } from '../components/TurnParts';
 import { haptics } from '../services/haptics';
@@ -800,7 +802,10 @@ export default function ArchivePage(): JSX.Element {
   /** 全局互斥：删除流程 / 批量还原 / 单条在途期间，锁死所有还原与删除类入口。 */
   const locked = deleting || batchRestoring || busyId !== null;
 
-  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(() => {
+    const snapshot = useSearchReturnStore.getState().snapshot;
+    return canAdoptMobileSearch(snapshot, 'mobile-archive', history.state);
+  });
   const [sortKey, setSortKey] = useState<ArchiveSortKey>('archivedAt');
   const [groupByProject, setGroupByProject] = useState<boolean>(readStoredGroup);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readStoredCollapsed);

@@ -109,8 +109,8 @@ describe('planReviewCarriesNote（重审可携带批注/附言的引擎集合，
     }
   });
 
-  it('★ 负样本：codex / omp / antigravity / undefined 一律 false', () => {
-    for (const engine of ['codex', 'omp', 'antigravity'] as const) {
+  it('★ 负样本：codex / omp / undefined 一律 false', () => {
+    for (const engine of ['codex', 'omp'] as const) {
       expect(planReviewCarriesNote(engine), engine).toBe(false);
     }
     expect(planReviewCarriesNote(undefined)).toBe(false);

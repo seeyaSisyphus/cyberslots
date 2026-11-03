@@ -51,7 +51,7 @@ import { app } from 'electron';
 
 import type { SlashItem } from '@shared/ipc';
 import type { EngineId, SlashCommandInfo } from '@shared/types';
-import { capabilityOf, isFrozenEngine } from '@shared/engineCapabilities';
+import { capabilityOf } from '@shared/engineCapabilities';
 import { codexHomeDir, kimiHomeDir } from '../config/engineConfigs';
 import { writeJsonAtomicSync } from '../util/atomicFile';
 import { isSamePath } from '../util/pathFlavor';
@@ -144,7 +144,7 @@ interface Root {
  * - codex：`runtimeWorkspaceRoots` / `-c writable_roots` 均为沙箱语义，实测
  *   skills/list 不变；能扩的是 `skills/extraRoots/set`，但它吃的是「技能目录」
  *   而非「工作区根」，且适配器从未调用 → **不扩**。
- * - kimi / dsh / antigravity：无多根通道。
+ * - kimi / dsh：无多根通道。
  *
  * 注：子目录按引擎各自声明（而非共用一个 `.claude/...` 常量）—— 将来登记
  * 别的引擎时不会误扫 claude 的路径。
@@ -439,7 +439,7 @@ const NATIVE_SLASH_ENGINES = new Set<EngineId>(['claude', 'kimi', 'omp', 'pi']);
  * 不变量：`MULTI_ROOT_SKILL_SUBDIRS` 登记的引擎必须是 `NATIVE_SLASH_ENGINES` 的
  * **子集**。因为 `routeSlashPrompt`（发送侧路由）不接额外根、只按 cwd 展开，
  * 它靠「本引擎原生透传」提前 return null 来规避。若将来把某个**非原生**引擎
- * （codex/opencode/dsh/antigravity —— 客户端展开模板者）登记进来，菜单会扫出
+ * （codex/opencode/dsh —— 客户端展开模板者）登记进来，菜单会扫出
  * 额外根条目、点击后 `routeSlashPrompt` 却按 cwd 找不到 → 菜单能选、发送即
  * 失败的分裂。届时必须同步给 `routeSlashPrompt` 传额外根。
  *
@@ -531,8 +531,6 @@ export interface PromptDispatchPlan {
 
 /**
  * 一次投递的「seed × 斜杠路由 × 原生斜杠」取舍（决策表单一直源）：
- * - 冻结引擎（antigravity）：seed 优先（route 丢弃）→ 无 seed 时 text 路由仍要消费
- *   （旧「读技能文件」/ 模板文案）→ 其余保持 route（旧行为逐字）；
  * - 原生斜杠：原文透传，seed **保留**到下一条（`/` 必须留在行首）；
  * - text 路由：seed 折进同一载荷（本条消费）；
  * - command/skill 路由：保持 route、seed 保留（原生 args 不能承载上下文）；
@@ -545,12 +543,7 @@ export function planPromptDispatch(input: {
   text: string;
   nativeSlash: boolean;
 }): PromptDispatchPlan {
-  const { engine, seed, route, text, nativeSlash } = input;
-  if (isFrozenEngine(engine)) {
-    if (seed) return { seedAttached: true, engineText: `${seed}\n\n用户消息：${text}`, route: null, expanded: false };
-    if (route?.type === 'text') return { seedAttached: false, engineText: route.text, route: null, expanded: true };
-    return { seedAttached: false, engineText: text, route, expanded: false };
-  }
+  const { seed, route, text, nativeSlash } = input;
   // **路由优先于原生透传**：native 引擎的应用扫描项（如 Pi 的 `.agents/skills`）由
   // 客户端原生通道执行（promptSkill/command）；只有「引擎自己的命令」才透传。
   if (route?.type === 'text') {
@@ -578,9 +571,8 @@ export function planPromptDispatch(input: {
  *   模板 = 技能全文 + base dir 提示，且有权限门 — 优于客户端文本展开）；
  * - codex skill → {type:'skill'} 原生注入（app-server v2，core 直读 SKILL.md
  *   全文注入，与 TUI $mention 等效 — 免「读文件」指令的一跳工具调用）；
- * - command（codex/antigravity，遗留 prompts 目录）→ 读 md 模板客户端展开
+ * - command（codex，遗留 prompts 目录）→ 读 md 模板客户端展开
  *   （$ARGUMENTS / $1..$9）；
- * - skill（antigravity）→ 展开为「读技能文件并执行」指令；
  * - **引擎命令注册表**（`commands/list` 推送，`engineCommands`）命中且该引擎声明
  *   `nativeSlashCommand: native` → `{type:'command'}`（走 adapter.command）。dsh 的
  *   命令只存在于注册表（无本地 prompts/commands 扫描根），宿主 prompt 通道自 0.1.2
@@ -618,9 +610,8 @@ export async function routeSlashPrompt(
   engineCommands?: readonly RegistryCommandInfo[],
   opts?: SlashRouteOptions,
 ): Promise<SlashRoute | null> {
-  // 原生 args 不能承载工作区上下文：有事实/seed 时改客户端全文展开。冻结引擎恒 false
-  // （AGENTS.md antigravity 冻结：行为保持现状）。
-  const expandForFacts = opts?.expandForFacts === true && !isFrozenEngine(engine);
+  // 原生 args 不能承载工作区上下文：有事实/seed 时改客户端全文展开。
+  const expandForFacts = opts?.expandForFacts === true;
   // 名字字符类含 '/'（opencode 子路径命令 sub/cmd）与 ':'（claude 命名空间）。
   const m = /^\/([A-Za-z0-9][\w:./-]*)(?:\s+([\s\S]*))?$/.exec(text.trim());
   if (!m) return null;
@@ -697,8 +688,8 @@ export async function routeSlashPrompt(
     if (capabilityOf(engine, 'nativeSkillPrompt')?.state === 'native') {
       return { type: 'skill', name: item.name, path: item.path, args };
     }
-    // 无原生技能注入面（dsh / antigravity）：通用激活指令 — 与 TUI 侧的斜杠展开等效
-    // （模型自行读 SKILL.md）；冻结引擎恒走这里（expandForFacts 恒 false），文案逐字不变。
+    // 无原生技能注入面（dsh）：通用激活指令 — 与 TUI 侧的斜杠展开等效
+    // （模型自行读 SKILL.md）。
     return { type: 'text', text: skillReadInstruction(item.path, args) };
   }
   // 本地扫描无源文件且注册表也没有（dsh 无 prompts/commands 扫描根，菜单项即注册表项）：

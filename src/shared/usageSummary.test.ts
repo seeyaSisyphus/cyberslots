@@ -28,7 +28,7 @@ describe('normalizeTurnUsage', () => {
     expect(normalizeTurnUsage(u)).toMatchObject({ calls: 3, estimatedCalls: true });
   });
 
-  it('omp/antigravity 原始语义（inputTokens 不含缓存）→ input 归一为 raw + cached', () => {
+  it('omp 原始语义（inputTokens 不含缓存）→ input 归一为 raw + cached', () => {
     const u: UsageInfo = { inputTokens: 8669, outputTokens: 656, cachedInputTokens: 88320 };
     expect(normalizeTurnUsage(u)).toMatchObject({ input: 96989, cached: 88320, output: 656 });
   });

@@ -26,7 +26,7 @@
 
 93. **跨端图片灯箱受控画廊与多图切换契约（强制）**：全应用图片放大预览（`Lightbox`）必须统一接入受控多图画廊契约（`srcs: ReadonlyArray<LightboxSlot>` + `index: number | null` + `onIndexChange`），严禁单图孤立查看；同组多图时桌面支持悬浮翻页箭头、等宽 `n / m` 计数与键盘 ←→ 键（焦点在输入框等可编辑区必须守卫让位），移动端 1x 原始大小时支持单指水平手势滑动换图（松手 $\ge 60\text{px}$ 或 $v \ge 0.4\text{px/ms}$ 切换，边界施加 0.35 柔和阻尼跟手反馈，放大态 $scale > 1$ 严格锁定平移），单图时彻底隐去箭头与计数；损坏/丢失图片槽位统一标记为不可用特殊值（`LIGHTBOX_FAILED`）并渲染「图片不可用」占位，左右导航自动跳过损坏槽位，绝不无限转圈。
 
-123. **跨端纯图片无文字消息发送与全链路放行契约（强制）**：双端主会话、Sidechat 与长文放大输入框（`ExpandedInputSheet`）发送状态机严禁将纯文本非空作为排他性条件，持有图片附件且转写/上传就绪时（`images.length > 0`）必须放行发送按钮；服务端远程 RPC 校验（`session.send` / `session.enqueue` / `session.steerQueued`）必须同时放行 `hasAttachments`，严禁在包含图片附件时因空文本报 `-32602 invalid_params: text` 阻断纯图片 Prompt 投递。
+123. **跨端纯图片无文字消息发送与全链路放行契约（强制）**：双端主会话、Sidechat 与长文放大输入框（`ExpandedInputSheet`）发送状态机严禁将纯文本非空作为排他性条件，持有图片附件且附件上传就绪时（`images.length > 0`）必须放行发送按钮；服务端远程 RPC 校验（`session.send` / `session.enqueue` / `session.steerQueued`）必须同时放行 `hasAttachments`，严禁在包含图片附件时因空文本报 `-32602 invalid_params: text` 阻断纯图片 Prompt 投递。
 
 130. **移动端远程终端触控原生滚动穿透与包含块遮罩 Portal 提升契约（强制）**：手机端远程终端全屏覆盖层（`TerminalOverlay`）内部的 xterm 容器（`.mobile-term-host`）必须声明 `.xterm-screen { pointer-events: none; }`，使触摸手势直接穿透至屏下原生滚动容器（`.xterm-viewport`），由浏览器 1:1 原生手势滚动与平台惯性 fling 接管，严禁依赖 xterm 自带的 touchmove 兜底逻辑（在移动端会被浏览器祖先滚动系统截断饿死，导致滑动投递率骤降至 8% 且无法回滚）；点按聚焦唤起软键盘由宿主点击事件（`onClick -> term.focus()`）补偿且仅限非只读视图；覆盖层内部的所有二级浮层与菜单（如设计说明浮层与桌面终端列表）必须通过 `createPortal(..., document.body)` 提升至顶层 body 并挂载 `z-50` 遮罩，严禁内嵌于带 `backdrop-filter: blur(...)` 的毛玻璃 Header 内部（防止浏览器形成包含块导致 fixed 遮罩塌缩为窄条，引发点击外部无法关闭及误穿透聚焦呼出键盘）。
 

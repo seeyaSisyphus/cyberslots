@@ -3,15 +3,19 @@
  *
  * 桌面端子代理过程流「工具组摘要行」文案契约：
  *  ① 与主对话 ToolGroup **同源**（@shared/toolPresentation 的 summarizeActivity /
- *     formatActivitySummary）——按类别计数：Ran N command(s) / Explored N file(s) ·
- *     M search(es) · K agent query/queries；
- *  ② 只数工具卡（组内思考行不计入），命令与读文件现在同属一个活动组（不再分家）；
- *  ③ 不随界面语言变化：中文环境下同样是英文（回归锚点 —— 此前走
+ *     formatActivitySummary）——折叠态单类别保留具体短语（Ran N command(s) /
+ *     Read N file(s) / Explored N search(es) / N agent query/queries），多类别只报
+ *     真实调用数 `N tool calls`；展开态由 shared 给出完整分类
+ *     （`N file(s) read` / `N other tool(s)` …），端内不重写；
+ *  ② 多类别折叠时不得提前出现分类明细（`data-activity-breakdown` 仅在展开后渲染，
+ *     自然换行、不 truncate）；
+ *  ③ 只数工具卡（组内思考行不计入），命令与读文件现在同属一个活动组（不再分家）；
+ *  ④ 不随界面语言变化：中文环境下同样是英文（回归锚点 —— 此前走
  *     subagentExplored/subagentRan i18n 会显示「探索了 N 项」，与正文不一致）。
  *
  * 「能红」：把本文件的摘要改回旧的「explore 拆 files/searches / shell 单独一组」本地
  * 实现（或旧的 explore/shell 两套分家判定）→ 混组用例只出现 `Ran 1 command` 而
- * 没有 `1 file`（红）。
+ * 没有 `1 file read`（红）；把 breakdown 移到折叠态渲染或挂 `truncate` → 样式用例红。
  */
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
@@ -42,39 +46,69 @@ async function render(entries: SubagentTranscriptEntry[]): Promise<HTMLElement> 
   return host;
 }
 
+/** 点击含指定文案的按钮（摘要头 / 组内行）。 */
+async function clickText(host: HTMLElement, text: string): Promise<void> {
+  const btn = [...host.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes(text));
+  if (!btn) throw new Error(`找不到按钮：${text}`);
+  await act(async () => {
+    btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+}
+
 describe('桌面端子代理过程流工具组摘要', () => {
   afterEach(() => {
     for (const root of roots.splice(0)) act(() => { root.unmount(); });
     document.body.innerHTML = '';
   });
 
-  it('explore 组：拆 files/searches 且复数正确；组内思考行不计入', async () => {
+  it('多类别：折叠只报 N tool calls，展开后才出完整分类（files read / searches / other tools）', async () => {
     const entries: SubagentTranscriptEntry[] = [
       { seq: 1, kind: 'think', text: '先摸底', ts: 1 },
       ...pair(2, 'Read', 'read', 'c1'),
       ...pair(4, 'Grep', 'search', 'c2'),
+      ...pair(6, 'mcp__x__y', 'other', 'c3'),
     ];
     const host = await render(entries);
-    expect(host.textContent).toContain('Explored 1 file · 1 search');
+    // 折叠态：真实调用数（思考行不计入），不提前泄露分类。
+    expect(host.textContent).toContain('3 tool calls');
+    expect(host.textContent).not.toContain('1 file read');
+    expect(host.querySelector('[data-activity-breakdown]')).toBeNull();
     // 中文 i18n 文案不得出现（与正文一致的英文标注）。
     expect(host.textContent).not.toContain('探索了');
     expect(host.textContent).not.toContain('运行了');
+
+    await clickText(host, '3 tool calls');
+    const breakdown = host.querySelector<HTMLElement>('[data-activity-breakdown]');
+    expect(breakdown, '展开后缺少分类明细行').toBeTruthy();
+    expect(breakdown!.textContent).toBe('1 file read · 1 search · 1 other tool');
+    // 窄容器自然换行、不截断（旧实现单行 truncate → 断言红）。
+    expect(breakdown!.className).toContain('whitespace-normal');
+    expect(breakdown!.className).toContain('pl-[22px]');
+    expect(breakdown!.className).not.toContain('truncate');
   });
 
-  it('shell 组：Ran N command(s)，单复数随数量走', async () => {
+  it('shell 组：单类别 Ran N command(s)，展开不重复同义分类行', async () => {
     const one = await render(pair(1, 'Bash', 'execute', 'c1'));
     expect(one.textContent).toContain('Ran 1 command');
     expect(one.textContent).not.toContain('Ran 1 commands');
+    await clickText(one, 'Ran 1 command');
+    // 先证明 Collapsible 确实打开（否则“无 breakdown”可能只是 no-op 假绿）。
+    const pane = [...one.querySelectorAll<HTMLElement>('div')].find((el) => el.style.gridTemplateRows === '1fr');
+    expect(pane, 'Collapsible 未打开').toBeTruthy();
+    expect(one.querySelector('[data-activity-breakdown]')).toBeNull();
 
     const two = await render([...pair(1, 'Bash', 'execute', 'c1'), ...pair(3, 'Bash', 'execute', 'c2')]);
     expect(two.textContent).toContain('Ran 2 commands');
   });
 
-  it('命令 + 读文件现在同属一个活动组：摘要按类别计数 `Ran 1 command · 1 file`', async () => {
+  it('命令 + 读文件同属一个活动组：折叠 `2 tool calls`，展开 `1 command · 1 file read`', async () => {
     // 旧实现把 shell / explore 拆成两个组 → 会出现两条摘要（Ran / Explored）。
     // 改回本地摘要（或恢复 explore/shell 分家）时本用例红。
     const host = await render([...pair(1, 'Read', 'read', 'c1'), ...pair(3, 'Bash', 'execute', 'c2')]);
-    expect(host.textContent).toContain('Ran 1 command · 1 file');
+    expect(host.textContent).toContain('2 tool calls');
+    expect(host.textContent).not.toContain('Ran 1 command');
+    await clickText(host, '2 tool calls');
+    expect(host.textContent).toContain('1 command · 1 file read');
     expect(host.textContent).not.toContain('Explored');
   });
 });

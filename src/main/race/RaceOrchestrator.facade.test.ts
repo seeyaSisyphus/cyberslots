@@ -77,7 +77,6 @@ const PUBLIC_FACADES: Array<[name: string, arity: number]> = [
   ['updateRole', 3],
   ['retryRacer', 2],
   ['stopRole', 2],
-  ['retryRacerIfMissing', 2],
   ['restartPlanning', 1],
   ['cancel', 1],
   ['dropSession', 1],

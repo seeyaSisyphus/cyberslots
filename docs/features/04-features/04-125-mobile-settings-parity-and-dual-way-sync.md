@@ -56,7 +56,7 @@
    - 选项联动：选择引擎后展示其默认模型、思考深度（`EffortPicker`）及系统提示词；
    - 系统提示词多行文本采用本地草稿状态管理，输入完成失焦后自动持久化；
    - 支持显式清空回到「跟随引擎默认」（`engineDefaultFollow`）；
-8. **下架桌面专有配置**：严格恪守「手机端设置项准入原则」，从手机端 UI 彻底下架「关闭窗口行为」（`closeBehavior`，Windows 专有行为）与「视觉 MCP」（`toolVision`，桌面端重度配置且手机发图自动复用服务端策略），并在 `PublicSettings` 协议投影层保留只读字段打标兼容历史 PWA 离线/缓存包。
+8. **下架桌面专有配置**：严格恪守「手机端设置项准入原则」，从手机端 UI 彻底下架「关闭窗口行为」（`closeBehavior`，Windows 专有行为）与「视觉 MCP」（`toolVision`，桌面端重度配置且手机发图自动复用服务端策略），并在 `PublicSettings` 协议投影层保留只读字段打标兼容历史 PWA 离线/缓存包（视觉 MCP 子系统已于 2026-11-03 整体移除，`settings.vision` 字段仅存只读桩 `{enabled:false}`）。
 
 ### 2.2 跨端增量合并与显式清空规范（`mergeEngineDefaultsPatch`）
 `engineDefaults` 是按引擎划分的配置表（`Partial<Record<EngineId, EngineDefaults>>`）。为解决跨端修改时整表覆盖踩踏：

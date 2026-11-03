@@ -37,7 +37,6 @@ function makeSM(): SessionManager {
     engineDefaults: {},
     browserUse: { enabled: false },
     computerUse: undefined,
-    vision: { enabled: false, targets: [] },
     mcpManager: false,
     mcpServers: [],
   };

@@ -151,14 +151,6 @@ const RACE_ROLE_SHORT_KEYS: Record<RaceRole, MsgKey> = {
 };
 export const raceRoleShortKey = (role: RaceRole): MsgKey => RACE_ROLE_SHORT_KEYS[role];
 
-/** agy 额度时间窗名：主进程以「5小时/7天」作为稳定数据标识（chatStore
- *  阈值比较依赖），展示层经此映射本地化；未知窗口名原样透传。 */
-export function agyWindowLabel(t: (k: MsgKey, p?: TParams) => string, group: string): string {
-  if (group === '5小时') return t('quota5h');
-  if (group === '7天') return t('quota7d');
-  return group;
-}
-
 /** 子代理「不覆盖」档的展示名。omp 的 scout/sonic 落 `@smol`、reviewer 落
  *  `@slow`（源自引擎启动时的默认模型），并不跟随当前主模型 —— 必须如实点出，
  *  否则用户会以为留空即跟随主模型（2026-09-16 用户实拍反馈）。 */
@@ -192,7 +184,6 @@ const ENGINE_HINT_KEYS: Record<EngineId, MsgKey> = {
   codex: 'engineHintCodex',
   opencode: 'engineHintOpencode',
   kimi: 'engineHintKimi',
-  antigravity: 'engineHintAntigravity',
   claude: 'engineHintClaude',
   dsh: 'engineHintDsh',
   'omp': 'engineHintOmp',
@@ -215,7 +206,6 @@ export function engineHintTooltip(
 const ENGINE_PSEUDO_WS_KEYS: Partial<Record<EngineId, MsgKey>> = {
   opencode: 'enginePseudoWsOpencode',
   kimi: 'enginePseudoWsKimi',
-  antigravity: 'enginePseudoWsAntigravity',
   dsh: 'enginePseudoWsDsh',
   pi: 'enginePseudoWsPi',
   // **omp 刻意不在列**：`--add-dir`（可重复）给出原生多根工作区 —— 真多根

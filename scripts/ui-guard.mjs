@@ -579,7 +579,7 @@ export function findSquashedGridTracks(sources) {
  * 在 AST 与 CSS 两端焊死防线：
  *  · U8a：桌面浮层原语（OverlaySurface / ColumnOverlay / LayerSurface / DialogFrame /
  *    PopoverSurface）及全屏/全容器遮罩节点（同时含 inset-0 与 fixed/absolute）严禁出现
- *    `bg-black/*` 硬编码深色遮罩（冻结的 AntigravityAccountDialog.tsx 除外）。
+ *    `bg-black/*` 硬编码深色遮罩。
  *  · U8b：会话列局部浮层（ColumnOverlay 或 mode="column" 的 OverlaySurface / LayerSurface）
  *    严禁挂载 `modal-backdrop`（必须保持 bg-transparent 零蒙层，防三栏局部毛玻璃补丁割裂）。
  *  · U8c：`src/renderer/src/styles/index.css` 的 `.modal-backdrop` 必须保持浅色低浓度
@@ -592,7 +592,7 @@ const OVERLAY_PRIMITIVE_TAGS = new Set([
   'DialogFrame',
   'PopoverSurface',
 ]);
-const FROZEN_U8_FILES = new Set(['src/renderer/src/components/AntigravityAccountDialog.tsx']);
+const FROZEN_U8_FILES = new Set();
 
 function attrStringsOf(sf, node, attrNames) {
   const out = [];

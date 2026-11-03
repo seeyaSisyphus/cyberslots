@@ -69,37 +69,6 @@ import type { EngineId } from './types';
 type CapabilityEngineId = EngineId;
 
 /**
- * **冻结引擎**（行为兼容声明，不是能力声明）：AGENTS.md「Antigravity 引擎冻结」要求该引擎
- * 保持现状 —— 不修改、不重构、不迁移、不顺手优化（除非它导致构建/启动/类型检查直接失败）；
- * 新功能（含子代理派发 / swarm）一律不覆盖。
- *
- * 为什么声明在本文件：本文件是 engine-literals 门禁（`scripts/check-engine-literals.mjs`，
- * 契约 311「能力判定禁止硬编码」/ 450「能力判定具名谓词单一真源」）**唯一的产品侧 EXEMPT 面**。
- * 冻结判定若写成 `engine === 'antigravity'` 散落到消费点，新文件会直接让门禁变红、存量文件
- * 会抬高计数；故收敛为这里的具名谓词，消费方只调 `isFrozenEngine`，不得再写第二份名单。
- *
- * `Record<EngineId, boolean>` 是**编译期穷举**（契约 200「能改为 `Record<EngineId, …>` 的
- * 声明点一律改」）：新增引擎必须显式表态是否冻结，漏填即 typecheck 红 —— 冻结语义不靠默认值
- * 静默继承。本声明**不改变** `ENGINE_CAPABILITIES` / `SUBAGENT_CARD_FIELDS` 的任何格子
- * （antigravity 仍按现状逐面登记）。
- */
-export const FROZEN_ENGINES: Record<EngineId, boolean> = {
-  kimi: false,
-  codex: false,
-  opencode: false,
-  omp: false,
-  antigravity: true,
-  claude: false,
-  dsh: false,
-  pi: false,
-};
-
-/** 引擎是否处于冻结期（AGENTS.md antigravity 冻结；名单见 `FROZEN_ENGINES`）。 */
-export function isFrozenEngine(engine: EngineId | undefined): boolean {
-  return engine !== undefined && FROZEN_ENGINES[engine];
-}
-
-/**
  * 引擎是否支持**会话级 agent preset 模式轴**（如 DSH 的 standard / minimal / ptc / cordis）。
  * 编译期按 `Record<EngineId, boolean>` 穷举，消费端严禁散写 `engine === 'dsh'`（契约 311 / 450）。
  */
@@ -108,7 +77,6 @@ export const AGENT_PRESET_ENGINES: Record<EngineId, boolean> = {
   codex: false,
   opencode: false,
   omp: false,
-  antigravity: false,
   claude: false,
   dsh: true,
   pi: false,
@@ -365,7 +333,7 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
     // 是否为真」，故此处的**映射名必须与适配器里的真实方法名逐字一致**。方法改名而映射
     // 漏改时（**未撞名**时，撞名例外见本段末）`present()` 为 false，后果不对称：**native
     // 侧误报** `DECLARED_NATIVE_WITHOUT_IMPL`（声明 native 却「查无此方法」；该告警对
-    // 版本门引擎 claude/antigravity 豁免，本面当前 native 引擎 dsh/opencode 不在门内），
+    // 版本门引擎 claude 豁免，本面当前 native 引擎 dsh/opencode 不在门内），
     // 而**本面（emulated 侧）漏报** —— emulated 分支只在 `present() === true` 时才 push
     // `EMULATED_WITH_IMPL`（见 `checkCapabilityConsistency` 的 emulated 分支），恒假的
     // 存在性判定换不来任何告警；仅当错留的映射名**撞上该 emulated 适配器已有的其它方法**
@@ -556,7 +524,6 @@ const U = (reason: string, ui: string): Cap => ({ state: 'unsupported', reason, 
  *
  * ⚠ 本表**只**表达引擎级能力上限。adapter 构造期版本门（claude/agy 旧 CLI 摘 goal）
  * 造成的实例级差异由快照投影层向下修正，**不**在此表分叉。
- * ⚠ antigravity 按现状登记（冻结面）：只如实记录它有什么，不改其任何逻辑。
  */
 export const ENGINE_CAPABILITIES = {
   // ---------------------------------------------------------------- kimi（KAP）
@@ -1008,142 +975,6 @@ export const ENGINE_CAPABILITIES = {
     contextLostSignal: U(
       'omp 无上下文丢失专用事件（协议没有 session.contextLost 形态）；超窗只有 `errorId` 位掩码，而它只出现在实时 assistant 帧、事后拉取拿不到 → 判据比专用事件弱',
       '上下文丢失提示由通用 error 卡承载，不显示专用 contextLost 文案',
-    ),
-  },
-
-  // ---------------------------------------------------------------- antigravity（冻结面：按现状登记）
-  antigravity: {
-    goal: N('test/conformance/capability.anchors.test.ts', 'antigravity.goal：setGoal 起 goal 回合并归一为 goal.update'),
-    goalLiveEdit: U(
-      'agy 的 goal 是「一次超长 headless 运行」，pause/clear 靠杀进程（无进程内暂停面），故无中途替换语义',
-      'busy 时隐藏 goal 编辑入口；goal 提交退回 FIFO 队列',
-    ),
-    steer: E(
-      'SessionManager.steerInner：无 adapter.steer 时返回 false，改走 FIFO 排队投递',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'antigravity 负锚点：不实现 steer（走 FIFO 排队降级）' },
-      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
-    ),
-    steerCancel: U(
-      'agy headless 没有 steer 通道（steer 面走客户端 FIFO 排队降级），不存在可撤回的引擎侧受理',
-      '引导中行不显示撤回图标（该引擎本就无引导中态）；排队项在回合结束后派发',
-    ),
-    fork: E(
-      'SessionManager.forkSession：无 adapter.fork 时走历史种子重放（serializeHistory 注入新会话）',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'antigravity 负锚点：不实现 fork（走种子重放降级）' },
-      { file: 'src/main/engine/SessionManager.seedGate.test.ts', title: '★ fork（全量档）后首发 prompt：种子原样送达，不被 40k 地板砍' },
-    ),
-    compact: U(
-      'agy headless 无压缩面（每回合一进程，会话上下文由 CLI 自管），协议无 compaction 端点',
-      '桌面/移动端隐藏压缩入口',
-    ),
-    swarm: U(
-      'agy 无会话级 swarm 模式开关（无模式位）',
-      '桌面不渲染 ⚡ Swarm 控件',
-    ),
-    tower: U(
-      'agy 无原生塔模式（无模式位，且该引擎已冻结：新功能一律不覆盖，保持现状）',
-      '桌面不渲染 🗼 塔 控件与塔行条',
-    ),
-    subagentRoles: U(
-      'agy CLI 不暴露 agent 定义面，只有单层派发回执；注册会造出永不下发/永不出卡的假入口',
-      '设置页不渲染子代理区（无逐角色编辑器）',
-    ),
-    builtinAgentSwitches: U(
-      'agy CLI 不暴露 agent 定义面，无进程级内置代理开关可下发',
-      '设置页不渲染内置代理开关区',
-    ),
-    builtinAgentTakeovers: U(
-      'agy CLI 不暴露 agent 定义面，无内置代理名可顶替',
-      '设置页不渲染同名接管区',
-    ),
-    nativeSlashCommand: U(
-      'agy 的原生命中走 CLI 自解析（斜杠原文透传），不走 command() 专用端点',
-      '斜杠路由按「引擎自解析」处理，不调 command()',
-    ),
-    // 命令目录：本端无目录读取路径（负探针见 engineCapabilityAudit.test.ts），故
-    // unsupported。契约 282 的如实口径：探针证明的是「本端没读」（本端未接线），
-    // **不是**「协议没有」—— 未枚举 agy CLI 的完整命令面，不得声称 CLI 无此端点。
-    // 冻结面只做登记，不改其任何行为（契约 200 逐面门禁）。
-    commandCatalog: U(
-      '本端未接线命令目录读取（负探针核实无读取方法）：斜杠原文由 CLI 自解析；agy headless CLI 是否暴露目录端点未经探针核实',
-      '菜单只出本端扫描项；发送侧路由不查引擎注册表（未命中即原样透传）',
-    ),
-    nativeSkillPrompt: U(
-      'agy 无 skill 输入项（无技能概念），无 promptSkill 通道',
-      '技能路由退回文本展开路径',
-    ),
-    nativeInject: U(
-      'agy 无协议级历史注入面（headless 每回合一进程），交接只能走文本种子重放',
-      '交接回落 historySeed 文本重放',
-    ),
-    nativeDocumentAttach: U(
-      'agy 未声明 nativeDocumentExtensions，且无图片内联通道（只能给路径让模型自己 view_file）',
-      '全部文档扩展名走「本地文本提取 + 注入」，设置页覆盖开关对它不可达',
-    ),
-    modelDocDetection: U(
-      'agy 无模型文档能力元数据面，无法自动识别',
-      '按「信任原生发送」的保守口径处理，不阻断发送',
-    ),
-    inFlightUsage: U(
-      'agy headless 无中途累计面（usage 只在回合 result 里一次给出），无可靠在途快照',
-      '收尾终账只用回合 result 的用量；中断回合无在途账（不编造数字）',
-    ),
-    contextWindowPush: U(
-      'agy 的窗口由 CLI 自报，无 setContextWindow 接缝',
-      '窗口只从引擎自报学；冷启动期占用环可能暂缺（自愈）',
-    ),
-    // agy 有 `answerPermission` 方法（EngineAdapter 必填接口）但**不发射** permission.request
-    // —— 该方法是空实现（headless 无交互面）。故本面 = unsupported（按「不产该事件族」判定，
-    // 而非按方法存在性）。这正是「接口存在性回答不了对不对」的实例。
-    askUserForm: U(
-      'agy headless 无交互式权限/提问面（权限由策略/flag 决定，不回传交互请求）；answerPermission 是必填接口的空实现，不发射 permission.request',
-      '不渲染提问卡；双端均无提问入口',
-    ),
-    askUserFreeText: U(
-      'agy 既不发射 permission.request（无提问卡），answerPermission 也是必填接口的空实现（AntigravityAdapter.ts:342 空体）—— 自由文本回答无通道可走',
-      '提问卡本就不渲染，故无自定义回答输入行可出；用户想补充说明只能在下一条消息里说',
-    ),
-    planStream: U(
-      'agy 无原生计划通道（计划以普通正文流产出），不发射 plan.update/plan.document',
-      '计划以普通正文卡呈现（planStreamsAsText 兜底口径）',
-    ),
-    backgroundLedger: U(
-      'agy 的异步委派无终态事件（bgTracking: detached），不存在后台计数事件源',
-      '子代理卡如实渲染「已派发 · 不再跟踪」，不显示后台计数徽章',
-    ),
-    usageMetering: U(
-      'agy 不发 usage.update（用量只在回合 result 里随 turn.ended 给出）',
-      '占用环在该会话回合结束后由 turn.ended 的用量回填；回合中无实时读数',
-    ),
-    goalState: N('test/conformance/capability.anchors.test.ts', 'antigravity.goalState：goal 相位变更经 emitGoalUpdate 归一为 goal.update'),
-    swarmState: U(
-      'agy 无 swarm 模式位，不存在 swarm.update 事件源',
-      '不渲染 swarm 回声控件',
-    ),
-    towerState: U(
-      'agy 无塔模式位，不存在 tower.update 事件源',
-      '不渲染塔回声控件（与 tower 面同为 unsupported）',
-    ),
-    subagentCards: N('test/conformance/capability.anchors.test.ts', 'antigravity.subagentCards：派发帧出子代理卡（bgTracking=detached）'),
-    // 字段级细化：agy 只产 `progress.line` + `receipt` + `bgTracking:'detached'` + `text`
-    // （AntigravityAdapter.ts:546-547）；不产 taskPrompt（headless 无派发入参面，任务文本经
-    // `content.text` 承载且 :797 自建 2000 字截断、**无截断旗标**）、不产 transcript
-    //（headless 不回传内部活动流）、不产 subagent.*（无模型/角色元数据面）、不产 stats。
-    // **不产 `background`** 是刻意正确的：`@shared/taskExecBadge:44-49` 明确「无终态通道的卡
-    // 不打 background（打了会被 turn.ended 兜底错误豁免）」，agy 以 `receipt` 正名派发即终态。
-    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'antigravity.subagentCardFields：卡字段映射逐格钉死（最小字段集 + detached）'),
-    thinkingTier: U(
-      'agy 无档位面（renderer/src/effort.ts 的 default 分支明写「antigravity 等：无档位面，不下发」）',
-      '档位选择器隐藏',
-    ),
-    steerAck: E(
-      'SessionManager.steerInner：无 adapter.steer 时不发 steer.confirmed，改走排队后由回合边界回显',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'antigravity 负锚点：不产 steer.confirmed（引擎无该事件）' },
-      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
-    ),
-    contextLostSignal: U(
-      'agy 无上下文丢失专用事件；会话丢失走通用 error 通道',
-      '上下文丢失提示由通用 error 卡承载',
     ),
   },
 
@@ -1622,36 +1453,6 @@ export const SUBAGENT_CARD_FIELDS = {
     ),
     agentType: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死'),
     model: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死'),
-  },
-
-  // ---------------------------------------------------------------- antigravity（冻结面）
-  antigravity: {
-    taskPrompt: U(
-      'agy headless 无派发入参面：任务文本经 content.text 承载（AntigravityAdapter.ts:547）且 :797 自建 2000 字截断、无截断旗标，不走 captureTaskPrompt',
-      '卡内不显「任务」段；任务文本以卡内正文形态呈现（展开区首段），无「已截断」提示（引擎侧截断无旗标）',
-    ),
-    transcript: U(
-      'agy headless 不回传子代理内部活动流（AntigravityAdapter.ts:538 注释「headless 不回传过程流」），只有一行固定派发文案',
-      '卡内过程区只有一行进度文案；不出现转录视图',
-    ),
-    resultText: N('test/conformance/capability.subagentCard.test.ts', 'antigravity.subagentCardFields：卡字段映射逐格钉死（最小字段集 + detached）'),
-    stats: U(
-      'agy headless 不回传子代理执行统计（无逐子代理用量/耗时/工具数），卡上无 stats 可映射',
-      '卡内不显用量区；因是派发回执卡（receipt）故不挂 statsMissing 文案（回执卡用量本就不会有）',
-    ),
-    background: U(
-      'agy 无逐任务终态事件（headless 结果由主代理转述），按 @shared/taskExecBadge 的互斥纪律刻意不打 background —— 打了会被 turn.ended 兜底错误豁免、卡永远转圈',
-      '不渲染「后台」微标；以 receipt 正名「派发回执」，卡面如实说明结果由主代理转述',
-    ),
-    bgTracking: N('test/conformance/capability.subagentCard.test.ts', 'antigravity.subagentCardFields：卡字段映射逐格钉死（最小字段集 + detached）'),
-    agentType: U(
-      'agy 的 subagent_info.role 只作为卡标题来源（AntigravityAdapter.ts:807 的 title 取值），协议无独立的类别元数据面映射到 content.subagent.agentType',
-      '卡头不显类别徽标（角色名已并入卡标题，重复渲染是冗余）',
-    ),
-    model: U(
-      'agy headless 不回传子代理模型（无 subagent.* 元数据面），卡上无 model 可映射',
-      '模型徽标不显示（卡头无模型标）',
-    ),
   },
 
   // ---------------------------------------------------------------- claude

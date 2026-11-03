@@ -146,18 +146,20 @@ export function TranscriptItem({ it, sessionId, leaves }: { it: TxStreamItem; se
   const [open, setOpen] = useState(false);
   // 摘要 / 快照折叠只随流项引用变化重算（ActivityWindow 那种每秒计时器不在这里，
   // 但组内条目可能上千，仍不在每次渲染重跑 parseAgentRoster）。
-  const { summary, rows } = useMemo(() => {
-    if (it.type !== 'tools') return { summary: '', rows: [] as Array<CollapsedRow<TxMessage>> };
+  const { summary, breakdown, rows } = useMemo(() => {
+    if (it.type !== 'tools') return { summary: '', breakdown: '', rows: [] as Array<CollapsedRow<TxMessage>> };
     const counts = summarizeActivity(it.entries as TxMessage[]);
     return {
       summary: formatActivitySummary(counts),
+      breakdown: formatActivitySummary(counts, 'expanded'),
       rows: collapseSnapshotRuns(it.entries as TxMessage[]),
     };
   }, [it]);
   if (it.type === 'tools') {
     // 摘要文案与主对话 ToolGroup 同源（@shared/toolPresentation 的
     // summarizeActivity / formatActivitySummary）：只数工具卡（不计思考行）、按类别
-    // 计数、复数随数量走；该行是引擎行为的英文标注，不随界面语言变化。
+    // 计数、复数随数量走；折叠态单类别给具体短语、多类别只报真实调用数，展开态
+    // 分类明细由 shared 生成。该行是引擎行为的英文标注，不随界面语言变化。
     //
     // 摘要行 chrome 在流内核 `./stream/ActivityGroupSummary`（与主对话同一份）；
     // 本件只注入过程流侧的差异：3px 竖条图标、小字常亮、密集导轨、组内窗口化。
@@ -169,6 +171,7 @@ export function TranscriptItem({ it, sessionId, leaves }: { it: TxStreamItem; se
       <ActivityGroupSummary
         icon={<span className="h-[12px] w-[3px] shrink-0 rounded-full bg-ink-faint/50" />}
         summary={summary}
+        breakdown={breakdown}
         summaryClassName="text-[12px] leading-[20px] text-ink-soft"
         railClassName="ml-[6px] mt-1 flex flex-col gap-0.5 border-l-2 border-line pb-0.5 pl-3.5"
         windowed

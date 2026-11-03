@@ -361,12 +361,6 @@ describe('SettingsPage 模型展示管理', () => {
     expect(document.body.textContent).not.toContain('正在使用的模型即使被隐藏');
   });
 
-  it('antigravity 无展示管理面（冻结期：不新增任何 agy 入口）', async () => {
-    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['antigravity'] }) });
-    await openEngines();
-    expect(host.textContent).not.toContain('管理展示的模型');
-  });
-
   it('★ 目录段缺失（「段不可得 → 不下发该键」）→ 报失败+可重试，**不谎报**「没有可管理的模型」', async () => {
     // 桌面按载荷契约「段不可得 → 不下发该键」投影：`catalog[engine]` 缺席**不等于**
     // 该引擎没有模型。若走空态分支，抽屉会说一句假话且**不给重试**，还和身后页面上的

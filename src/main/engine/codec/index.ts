@@ -3,7 +3,7 @@
  *
  * 调用方（SessionManager.nativeHandover / injectPendingNativeHandover）只认
  * `NativeCodec` 接口，不认任何具体引擎：**注册表里没有的引擎 = 没有原生交接能力**，
- * 一律回落文本种子（行为完全不变）。刻意**不为** kimi/antigravity 写「占位
+ * 一律回落文本种子（行为完全不变）。刻意**不为** kimi 写「占位
  * codec」—— 占位会让能力矩阵看起来已经覆盖，掩盖真实缺口（opencode 已是**真**
  * 协议级实现，不再是「占位」候选）。
  *

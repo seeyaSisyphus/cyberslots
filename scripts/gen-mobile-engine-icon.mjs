@@ -7,8 +7,8 @@ if (start < 0) throw new Error('ENGINE_PATHS not found');
 const body = src.slice(start);
 const out = `/**
  * EngineIcon — 引擎品牌字形（桌面 EngineIcon 同源拷贝：codex=OpenAI 结、
- * kimi=K 字、opencode=块状光标、omp=π 渐变、claude=珊瑚橙星、dsh=鲸鱼、
- * antigravity=渐变拱线）。修改桌面端字形时同步此文件。
+ * kimi=K 字、opencode=块状光标、omp=π 渐变、claude=珊瑚橙星、dsh=鲸鱼）。
+ * 修改桌面端字形时同步此文件。
  */
 
 import { useId } from 'react';

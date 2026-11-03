@@ -44,7 +44,7 @@ export const SUBAGENT_RECEIPT_NO_RESULT = '（派发回执：结果未回传）'
  *
  * 三条判据，任一命中即是（各有实证的写入点）：
  *  1. `toolKind === 'task'` —— claude（ClaudeAdapter.ts:2606）、codex（CodexAdapter.ts:1372）、
- *     omp（OmpAdapter.ts:1655）、Kimi KAP、antigravity 的**显式**归一化类目；
+ *     omp（OmpAdapter.ts:1655）、Kimi KAP 的**显式**归一化类目；
  *  2. `content.taskPrompt*` 三键任一在场 —— **唯一**写入者是子代理捕获点
  *     （`captureTaskPrompt` 的调用点：claude:3728 / codex:1430,1799 / omp:1317,1644 /
  *     opencode:1621 / KAP:2254），普通工具卡永远不写这三个键；

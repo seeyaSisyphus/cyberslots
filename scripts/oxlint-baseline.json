@@ -418,11 +418,6 @@
       "count": 1
     },
     {
-      "path": "src/main/engine/antigravity/AntigravityAdapter.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
       "path": "src/main/engine/claude/ClaudeAdapter.modelDrift.test.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 1
@@ -528,11 +523,6 @@
       "count": 1
     },
     {
-      "path": "src/main/engine/visionBridge.test.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 3
-    },
-    {
       "path": "src/main/pet/PetLiveAndBubble.test.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 2
@@ -569,11 +559,6 @@
     },
     {
       "path": "src/main/tower/towerSnapshot.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
-      "path": "src/main/vision/VisionService.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 1
     },
@@ -676,11 +661,6 @@
       "path": "src/renderer/src/components/SettingsRemote.tsx",
       "rule": "eslint(no-unused-vars)",
       "count": 4
-    },
-    {
-      "path": "src/renderer/src/components/SettingsView.tsx",
-      "rule": "typescript(no-floating-promises)",
-      "count": 1
     },
     {
       "path": "src/renderer/src/components/Tip.test.tsx",

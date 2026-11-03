@@ -39,7 +39,6 @@ const ADAPTER_SRC: Record<ParityEngine, string> = {
   codex: 'src/main/engine/codex/CodexAdapter.ts',
   opencode: 'src/main/engine/opencode/OpencodeAdapter.ts',
   'omp': 'src/main/engine/omp/OmpAdapter.ts',
-  antigravity: 'src/main/engine/antigravity/AntigravityAdapter.ts',
   claude: 'src/main/engine/claude/ClaudeAdapter.ts',
   dsh: 'src/main/engine/dsh/DshAdapter.ts',
   pi: 'src/main/engine/pi/PiAdapter.ts',
@@ -59,10 +58,10 @@ const EMIT_EVIDENCE: Record<string, RegExp> = {
   // agent.status.updated.towerMode 两处发射 —— 后者是「引擎自发退出 / 被别的
   // 会话接管让位」的唯一信号，故用宽松的 `tower\.update` 覆盖两条路径。
   towerState: /type: 'tower\.update'/,
-  // 子代理卡两条产出路径：① 直接 emit `tool.upsert`（agy/kimi 等）；
+  // 子代理卡两条产出路径：① 直接 emit `tool.upsert`（kimi 等）；
   // ② 经共享构造器 `buildToolCard` 产卡（kimi 部分路径 / claude / codex / dsh）。
   // 子代理卡的**精确**判据（不是任意 tool.upsert —— 那是通用工具卡）：
-  //   · `toolKind: 'task'`（kimi/codex/opencode/omp/agy/dsh 的字面量形态）；
+  //   · `toolKind: 'task'`（kimi/codex/opencode/omp/dsh 的字面量形态）；
   //   · `toolKind: subagent ? 'task' : kind`（claude 的三元形态，实测 2895 行）；
   //   · `type: 'subagents.update'`（角色配置回执族，codex/claude 另有）。
   // ⚠ 不能只认 `'task'`：dsh 的 `'task'` 还出现在 **backgroundKind（回合收尾原因）**
@@ -71,7 +70,7 @@ const EMIT_EVIDENCE: Record<string, RegExp> = {
   // 字段级细化面：证据 = 「该引擎走统一捕获器产出任务书」**或**「该引擎如实标注了
   // 字段缺席」。刻意**不含** `toolKind:'task'`（那会把 dsh 之外的一切都算命中，
   // 失去区分力）也不含 `buildToolContent`（各家都有它 —— 那是普通工具卡构造）。
-  // 逐引擎实测：五家 native 经 captureTaskPrompt；agy 命中 bgTracking:'detached'；
+  // 逐引擎实测：五家 native 经 captureTaskPrompt；
   // dsh 两者都有（任务书走统一捕获器、mode='unknown' 的子代理标 detached）。
   subagentCardFields: /captureTaskPrompt|bgTracking:\s*'detached'/,
   thinkingTier: /type: 'thinking\.update'/,
@@ -130,21 +129,15 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
 
   it('★ 关键格复核（易错处，逐格钉死）', () => {
     // thinkingTier：omp（RPC thinking_level_changed / config_update）native ——
-    // 把档位值域当一等事件发的引擎；其余六家 unsupported。
+    // 把档位值域当一等事件发的引擎；其余引擎 unsupported。
     expect(ENGINE_CAPABILITIES['omp'].thinkingTier.state).toBe('native');
     // pi 也把档位值域当一等事件（get_available_thinking_levels + thinking_level_changed）。
     expect(ENGINE_CAPABILITIES.pi.thinkingTier.state).toBe('native');
     expect(readSrc('pi')).toMatch(/type: 'thinking\.update'/);
-    for (const e of ['kimi', 'codex', 'opencode', 'claude', 'dsh', 'antigravity'] as const) {
+    for (const e of ['kimi', 'codex', 'opencode', 'claude', 'dsh'] as const) {
       expect(ENGINE_CAPABILITIES[e].thinkingTier.state, `${e}.thinkingTier`).toBe('unsupported');
     }
-    // askUserForm：agy 有 answerPermission 方法但**不发射** permission.request → unsupported。
-    expect(ENGINE_CAPABILITIES.antigravity.askUserForm.state).toBe('unsupported');
-    expect(readSrc('antigravity')).not.toMatch(/type: 'permission\.request'/);
-    // usageMetering / backgroundLedger：agy 无发射点。
-    expect(readSrc('antigravity')).not.toMatch(/type: 'usage\.update'/);
-    expect(readSrc('antigravity')).not.toMatch(/type: 'background\.status'/);
-    // backgroundLedger：dsh 有发射点（workflow run-start 登记共享账本），agy 无。
+    // backgroundLedger：dsh 有发射点（workflow run-start 登记共享账本）。
     expect(readSrc('dsh')).toMatch(/type: 'background\.status'/);
     // subagentCards：dsh 经 subagent 工具调用开子代理卡（toolKind='task'）。
     expect(ENGINE_CAPABILITIES.dsh.subagentCards.state).toBe('native');
@@ -154,7 +147,6 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     // （七格 native / 一格 unsupported，余下的 agentType 全链无此概念）。逐格理由在
     // `SUBAGENT_CARD_FIELDS.dsh`，此处只钉「证据正则的两端确实成立」。
     expect(ENGINE_CAPABILITIES.dsh.subagentCardFields.state).toBe('native');
-    expect(ENGINE_CAPABILITIES.antigravity.subagentCardFields.state).toBe('native');
     for (const e of ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'] as const) {
       expect(ENGINE_CAPABILITIES[e].subagentCardFields.state, `${e}.subagentCardFields`).toBe('native');
       expect(readSrc(e), `${e} 应有 captureTaskPrompt`).toMatch(/captureTaskPrompt/);
@@ -177,7 +169,7 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     expect(ENGINE_CAPABILITIES.claude.steerAck.state).toBe('native');
     expect(readSrc('claude')).toMatch(/type: 'steer\.confirmed'/);
     expect(readSrc('claude')).toMatch(/command_lifecycle/);
-    for (const e of ['kimi', 'omp', 'antigravity', 'pi'] as const) {
+    for (const e of ['kimi', 'omp', 'pi'] as const) {
       expect(ENGINE_CAPABILITIES[e].steerAck.state, `${e}.steerAck`).toBe('emulated');
     }
     // pi 的 emulated 有可执行理由：1.4.0 的 steer 不回声 per-message id，且官方在
@@ -192,7 +184,7 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
  *
  * 为什么单列一段：`askUserFreeText` 问的是「`answerPermission(…, note)` 里的 note
  * 有没有被读」，而 `answerPermission` 是 `EngineAdapter` 的**必填**方法（headless 的
- * agy 也有，是空实现）—— 存在性判据对这一面毫无区分力，`checkCapabilityConsistency`
+ * dsh 的 answerQuestionStep 也走同一方法）—— 存在性判据对这一面毫无区分力，`checkCapabilityConsistency`
  * 与上面的事件型对账都覆盖不到它。缺了这段，这一面就只是一句无人核对的注释，
  * 而这正是 2026-10-01 事故（渲染层漏 dsh）能发生的原因。
  *
@@ -309,10 +301,9 @@ describe('参数型面 · 声明 ↔ 源码消费点对账（askUserFreeText）'
     ).toEqual(['askUserFreeText']);
   });
 
-  it('★ 证据正则不是空转：确有引擎命中、也确有引擎不命中', () => {
+  it('★ 证据正则在真实源码上确有命中（负向鉴别由合成反例守卫）', () => {
     const hits = ENGINES.filter((e) => consumesFreeText(stripComments(readSrc(e))));
     expect(hits.length).toBeGreaterThan(0);
-    expect(hits.length).toBeLessThan(ENGINES.length);
   });
 
   it('★ 假绿通道封堵：只把证据形态抄进注释**不得**被判为消费（实测过的绕过路径）', () => {
@@ -351,13 +342,10 @@ describe('参数型面 · 声明 ↔ 源码消费点对账（askUserFreeText）'
     expect(consumesFreeText(stripComments("// const rawNote = note ?? '';\n// const value = noteHasText ? rawNote : option;"))).toBe(false);
   });
 
-  it('★ 关键格复核：dsh 是 native（本次事故的正主），agy 是 unsupported', () => {
+  it('★ 关键格复核：dsh 是 native（本次事故的正主）', () => {
     // dsh：DshAdapter.answerQuestionStep 把 note 作为 `custom` 回喂引擎。
     expect(ENGINE_CAPABILITIES.dsh.askUserFreeText.state).toBe('native');
     expect(readSrc('dsh')).toMatch(/custom:\s*noteText/);
-    // agy：answerPermission 是空实现（headless 无交互面）。
-    expect(ENGINE_CAPABILITIES.antigravity.askUserFreeText.state).toBe('unsupported');
-    expect(consumesFreeText(stripComments(readSrc('antigravity')))).toBe(false);
   });
 
   it('★ native 引擎清单与声明逐格一致（漏一家即红）', () => {

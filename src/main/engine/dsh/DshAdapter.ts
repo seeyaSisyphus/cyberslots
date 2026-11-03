@@ -47,12 +47,10 @@ import { basename } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 import type {
-  EngineEvent,
   GoalControlAction,
   GoalInfo,
   PermissionMode,
   PermissionOptionView,
-  SubagentTranscriptEntry,
   UsageInfo,
   WorkflowRunView,
 } from '@shared/types';

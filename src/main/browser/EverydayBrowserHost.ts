@@ -245,4 +245,4 @@ function launchHint(target: BrowserSpec, stderrTail: string): string {
   return tail ? `${base} 浏览器 stderr 尾部：${tail}` : base;
 }
 
-/** sleep 已下沉 util/async（browser ×3 / computer / remote / vision 共用唯一实现）。 */
+/** sleep 已下沉 util/async（browser ×3 / computer / remote 共用唯一实现）。 */

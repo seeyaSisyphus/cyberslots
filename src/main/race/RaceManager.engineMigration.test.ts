@@ -91,7 +91,8 @@ describe('RaceManager 存量角色引擎迁移', () => {
     const loaded = makeManager().get('r-legacy')!;
     expect(loaded.roles.racerA).toEqual({ engine: 'omp', modelId: 'legacy/m', effort: 'high' });
     // 未知引擎 → settings 中该角色默认（racerB=kimi），不静默跑错引擎
-    expect(loaded.roles.racerB).toEqual({ engine: 'kimi', modelId: 'x', effort: 'low' });
+    // 引擎回退必须清旧 slug/effort（目标引擎目录里没有 bogus 的模型）。
+    expect(loaded.roles.racerB).toEqual({ engine: 'kimi', modelId: '' });
     expect(loaded.roles.judge.engine).toBe('omp');
   });
 

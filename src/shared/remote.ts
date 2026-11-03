@@ -49,7 +49,7 @@ export interface RemoteEngineModelOption {
    *  剥成短名；`provider`/`providerLabel` 是给分组与组头用的加法字段。 */
   label: string;
   efforts: string[];
-  /** 引擎权威 provider id（分组键）。缺省 = 该引擎无 provider 概念（codex/claude/antigravity）。 */
+  /** 引擎权威 provider id（分组键）。缺省 = 该引擎无 provider 概念（codex/claude）。 */
   provider?: string;
   /** provider 友好名（组头文案）。缺省回落 provider。 */
   providerLabel?: string;
@@ -1537,6 +1537,9 @@ export interface PublicSettings {
   /** 硬件高负载提醒阈值（CPU/内存百分比 + 持续秒数）。 */
   deviceMonitor?: DeviceMonitorSettings;
   notifications: { taskComplete: boolean; question: boolean; error: boolean };
+  /** 历史只读兼容字段（视觉转写子系统已移除）：恒 false，仅为仍在缓存里的旧版
+   *  手机包保留 —— 旧 JS 会读 `settings.vision.enabled`，删字段会让其设置页白屏
+   *  （契约 99 / 04-125）。新代码不得读取或写入。 */
   vision: { enabled: boolean };
   browserUse: { enabled: boolean; mode: string };
   computerUse: boolean;

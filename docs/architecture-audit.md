@@ -2,7 +2,7 @@
 
 ## 执行摘要
 
-本文档基于对 Cyberslots 项目（约 **301 个桌面组件 + 224 个移动端组件 + 205 个共享模块 + 6 引擎适配器**）的全面代码审查，识别出架构层面的优化机会。核心问题集中在：**跨端逻辑复用不足、桌面代码与移动端投影混杂、IPC 通信复杂度高、AI 开发友好性有待提升**。
+本文档基于对 Cyberslots 项目（约 **301 个桌面组件 + 224 个移动端组件 + 205 个共享模块 + 7 引擎适配器**）的全面代码审查，识别出架构层面的优化机会。核心问题集中在：**跨端逻辑复用不足、桌面代码与移动端投影混杂、IPC 通信复杂度高、AI 开发友好性有待提升**。
 
 ---
 
@@ -12,7 +12,7 @@
 
 ```
 主进程 (src/main):          ~8,500 LOC (核心业务逻辑)
-├── engine/                6 引擎适配器 (claude, codex, omp, kimi, opencode, antigravity)
+├── engine/                7 引擎适配器 (claude, codex, omp, kimi, opencode, dsh, pi)
 ├── browser/               内置浏览器服务 (33K LOC)
 ├── computer/              电脑控制服务 (72K LOC)
 ├── race/                  赛马子系统
@@ -63,7 +63,8 @@
 │  │   ├── OmpAdapter                 │           │
 │  │   ├── KimiAdapter                │           │
 │  │   ├── OpencodeAdapter            │           │
-│  │   └── AntigravityAdapter (frozen)│           │
+│  │   ├── DshAdapter                  │           │
+│  │   └── PiAdapter                   │           │
 │  └───────┬──────────────────────────┘           │
 │          │                                      │
 │  ┌───────▼──────────────────────────┐           │
@@ -190,7 +191,8 @@ CodexAdapter.ts        ~200K
 OmpAdapter.ts          ~150K
 KimiAdapter.ts         ~80K
 OpencodeAdapter.ts     ~90K
-AntigravityAdapter     冻结状态
+DshAdapter.ts          —
+PiAdapter.ts           —
 ```
 
 **风险**：

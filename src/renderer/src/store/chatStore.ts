@@ -67,7 +67,7 @@ import type { SettingsWritePatch } from '@shared/remote';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { normalizeSubagentApplyStatus, shouldAnnounceSubagentApply } from '@shared/subagentApply';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
-import { isRaceActive, type RaceRole } from '@shared/race';
+import { isRaceActive } from '@shared/race';
 import { usageSeedFromMessages } from '@shared/usageSeed';
 import { fullHandoverBlocked } from '@shared/engineSwitch';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
@@ -80,17 +80,6 @@ import { ABS_PATH_RE, isPathInsideAnyRoot } from '@shared/localLinks';
 import { rootAffinityOf, sessionRootsOf } from '@shared/sessionRoots';
 import { type ChipDraftSnapshot } from '../chipMarkers';
 import { projectQueuedAttachments } from './queueAttachments';
-import {
-  agyWindowThreshold,
-  blockedEmailsOf,
-  clearRateWindow,
-  createRateWindow,
-  pickAgyPreSwitchTarget,
-  pickAgySwitchTarget,
-  rateWindowLimited,
-  recordRateWindowHit,
-  type RateWindow,
-} from '@shared/agyPolicy';
 import { isAnnotationSelection, isCodeSelection, isRaceArtifactSelection, isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
 import { applyOpsTolerant, messagesDigest } from '@shared/messageOps';
@@ -277,25 +266,6 @@ interface ChatState {
   dispatching: Record<string, boolean>;
   /** 回合级自动重试状态（turn.retry.* 事件驱动，瞬态不落盘）。 */
   turnRetry: Record<string, TurnRetryViewState | undefined>;
-  /** 视觉转写进行中状态（主进程 vision.progress 事件驱动，瞬态不落盘）——
-   *  消息流末尾据此显示「正在转写图片 done/total」而非干巴巴的 Working…。
-   *  text/imageIndex：视觉模型流式输出的实时快照（第 imageIndex 张图已累计
-   *  的完整文本，0 基），消息流末尾滚动预览（用户知情）。 */
-  visionProgress: Record<
-    string,
-    | {
-        done: number;
-        total: number;
-        startedAt: number;
-        currentDone?: number;
-        currentTotal?: number;
-        historyDone?: number;
-        historyTotal?: number;
-        imageIndex?: number;
-        text?: string;
-      }
-    | undefined
-  >;
   /** 中止请求在途标记 — 点击停止后到引擎确认中断期间，按钮显示进行中态。 */
   cancelling: Record<string, boolean>;
   /** 提问回退事务进行中（按会话）：确认弹窗立即关闭，进度改为非阻塞角标；
@@ -655,12 +625,6 @@ interface ChatState {
    *（切点由主进程按预检同一个函数算）。用户显式选定，同样清决策态。 */
   confirmEngineSwitchKeepProse(): Promise<void>;
   compactSession(): Promise<void>;
-  /** Antigravity 切号弹窗目标会话 id（null = 关闭）。低额/无额时自动置位。 */
-  agySwitchFor: string | null;
-  openAgySwitch(sessionId: string): void;
-  closeAgySwitch(): void;
-  /** 切换 Antigravity 账号（覆写 keyring）；continueSessionId 非空则切后自动发"继续"接回任务。 */
-  switchAgyAccount(accountId: string, continueSessionId?: string): Promise<{ email: string }>;
   sendPrompt(text: string, attachments?: string[], selections?: ChatSelection[]): Promise<void>;
   sendPromptTo(
     sessionId: string,
@@ -695,8 +659,6 @@ interface ChatState {
   cancelSession(sessionId: string): Promise<void>;
   /** 仅取消当前错误自动重试链（不触达普通停止按钮的 goal pause 等语义）。 */
   cancelTurnRetry(sessionId: string): Promise<void>;
-  /** 仅跳过当前在途的历史图片转写（不中止本次附件转写，也不中止回合）。 */
-  skipHistoryVision(sessionId: string): Promise<void>;
   /** 回退到某提问：主进程还原文件+截断持久化 → 本地截断消息 → 提问回填输入框。 */
   undoToMessage(sessionId: string, messageId: string): Promise<void>;
   /** 子代理配置生效进度（引擎 → 还在跑、挂起后会生效的会话数）。
@@ -1333,7 +1295,6 @@ function canEvictHistory(get: () => ChatState, sessionId: string): boolean {
   const s = get();
   if (s.activeSessionId === sessionId || pinnedHistories.has(sessionId)) return false;
   if (s.sending[sessionId] || s.dispatching[sessionId] || s.cancelling[sessionId] || s.undoing[sessionId]) return false;
-  if (s.visionProgress[sessionId]) return false;
   const meta = s.sessions.find((m) => m.id === sessionId);
   if (!meta) return false;
   if (meta.status === 'running' || meta.status === 'starting' || meta.status === 'awaiting') return false;
@@ -1609,7 +1570,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
   sending: {},
   dispatching: {},
   turnRetry: {},
-  visionProgress: {},
   cancelling: {},
   undoing: {},
   composerDrafts: {},
@@ -1665,7 +1625,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
   dshCatalogLoading: false,
   engineAvailability: null,
   openerAvailability: null,
-  agySwitchFor: null,
   compatAudit: null,
   browser: { status: 'off', actions: [], acting: false },
   computer: { status: 'off', locked: false, actions: [], acting: false },
@@ -1794,7 +1753,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           claudeModelLabels: snap.claude.modelLabels ?? null,
           // Pi 目录由活会话/懒探针写入；空 Pi 段不得清空已成功目录。
           ...piModelsPatch,
-          // 可用性：opencode/omp/antigravity/claude 有真实 CLI 探测；kimi/codex 用配置存在性
+          // 可用性：opencode/omp/claude 有真实 CLI 探测；kimi/codex 用配置存在性
           // 近似（装过并登录/初始化过才会有 config.toml）。
           engineAvailability: {
             kimi: snap.kimi.exists,
@@ -1802,7 +1761,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
             opencode: snap.opencode.installed,
             // omp 的安装态取自 oh-my-pi 快照（readEngineConfigs 未单开段）。
             'omp': snap['omp'].installed,
-            antigravity: snap.antigravity.installed,
             claude: snap.claude.installed,
             // dsh 默认启用：可用性只认安装态（与主进程 availabilityFromSnap 同口径）。
             dsh: snap.dsh.installed,
@@ -1865,7 +1823,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 模型目录预加载 — codex/kimi 随 refreshEngineConfigs 读取；omp 走
     // `omp models --json`（纯 CLI，无副作用）；opencode 目录要起 serve
     // 进程，仅检测到已安装时才预加载，避免为从不使用的引擎白起进程。
-    // claude/antigravity 是静态模型列表，无需目录。预加载后进入任何
+    // claude 是静态模型列表，无需目录。预加载后进入任何
     // 引擎的对话，模型选择器都无需再等首拉。
     void get().loadOmpCatalog();
     void get()
@@ -2228,7 +2186,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const trustWs = req.workspaceId ? get().settings?.workspaces.find((w) => w.id === req.workspaceId) : undefined;
     const trustCwd = trustWs?.folders[0] ?? req.cwd ?? '';
     // 自动信任开启时跳过预查 — 主进程卡口会静默落信任，不弹窗。
-    if (trustCwd && req.engine !== 'antigravity' && !get().settings?.workspaceAutoTrust) {
+    if (trustCwd && !get().settings?.workspaceAutoTrust) {
       const chk = await window.cyberslots.trustCheck({ engine: req.engine, cwd: trustCwd }).catch(() => undefined);
       if (chk && !chk.trusted) {
         useTrustStore.getState().requestTrust({ engine: req.engine, cwd: trustCwd, resume: () => get().createSession(req) });
@@ -2725,7 +2683,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 停在落地页/看板（已经 null）时导航不会触发，必须由导航出口显式收起。
       worktreeMergeSessionId: null,
     });
-    get().closeAgySwitch();
     const raceStore = useRaceStore.getState();
     raceStore.closeSetup();
     raceStore.closeTune();
@@ -3404,7 +3361,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       ? get().settings?.workspaces.find((w) => w.id === forkMeta.workspaceId)
       : undefined;
     const forkCwd = forkWs?.folders[0] ?? forkMeta?.cwd ?? '';
-    if (forkCwd && engine !== 'antigravity' && !get().settings?.workspaceAutoTrust) {
+    if (forkCwd && !get().settings?.workspaceAutoTrust) {
       const chk = await window.cyberslots.trustCheck({ engine, cwd: forkCwd }).catch(() => undefined);
       if (chk && !chk.trusted) {
         // 释放在途锁：本动作尚未真正开始（只是先问信任）。不释放的话，resume
@@ -3666,11 +3623,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
       piModels: get().piModels,
       ompThinking: get().ui[sessionId]?.thinking,
     });
-    // 步骤4：新会话首条消息前，agy 账号起跑预检（当前账号 blocked 或落后
-    // 池内最优 ≥20pp 则先切后发；cache-only，miss/无锁直接起跑）。
-    if (firstMessage && session?.engine === 'antigravity') {
-      await maybePreCheckAgyAccount(get, sessionId);
-    }
     try {
       const delivery = await window.cyberslots.sessionPrompt({
         sessionId,
@@ -3712,7 +3664,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           get().enqueueTo(sessionId, typedText, attachments, selections, { source: 'auto' });
           return;
         }
-        // superseded（agy 并发总闸拒绝）由调用方按场景静默吞（catchAutoResume），
+        // superseded（并发总闸拒绝）由调用方按场景静默吞，
         // 此处不重复记 error。
         if (!String(err?.message ?? err).includes('superseded')) {
           rlog.error('chat', 'sessionPrompt ipc failed', { sessionId, chars: finalText.length }, err);
@@ -3805,29 +3757,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
     } finally {
       set((s) => ({ sending: { ...s.sending, [sessionId]: false } }));
     }
-  },
-
-  openAgySwitch(sessionId) {
-    set({ agySwitchFor: sessionId });
-  },
-  closeAgySwitch() {
-    set({ agySwitchFor: null });
-  },
-  async switchAgyAccount(accountId, continueSessionId) {
-    const res = await window.cyberslots.agyAccountSwitch(accountId);
-    set({ agySwitchFor: null });
-    // 步骤6：手动切号成功同样复活曾因互斥/熔断停滞的赛马选手（精确补跑、幂等）。
-    drainRaceRescue();
-    // 切号后接回任务：赛马角色会话走 raceResume（重跑当前阶段，而非
-    // 把「继续」发给编排器不监听的隐藏角色会话）；普通会话发「继续」
-    // —— agy 从本地库重放整段历史给新账号，跨账号续接不丢上下文
-    // （实测坐实，见 原内部文档 §3.8）。
-    if (continueSessionId) {
-      const meta = get().sessions.find((m) => m.id === continueSessionId);
-      if (meta?.raceId) void window.cyberslots.raceResume(meta.raceId);
-      else void get().sendPromptTo(continueSessionId, '继续', undefined, undefined, undefined, undefined, 'auto').catch(catchAutoResume(continueSessionId, 'manual-switch'));
-    }
-    return res;
   },
 
   addSelection(sessionId, sel) {
@@ -3940,22 +3869,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
           clearCancelling(set, sessionId);
         }, 15_000),
       );
-    }
-  },
-
-  async skipHistoryVision(sessionId) {
-    try {
-      await window.cyberslots.sessionVisionSkipHistory(sessionId);
-    } catch (err) {
-      // 跳过请求失败要显性化；历史批若还在跑，按钮仍可再次点击。
-      const emsg = err instanceof Error ? err.message : String(err);
-      showToast({
-        message:
-          (get().settings?.language ?? 'zh') === 'zh'
-            ? `⚠ 跳过历史图片转写失败：${emsg}`
-            : `⚠ Failed to skip history image transcription: ${emsg}`,
-        kind: 'warn',
-      });
     }
   },
 
@@ -4754,7 +4667,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const queueTimer = queueDispatchTimers.get(id);
     if (queueTimer) clearTimeout(queueTimer);
     queueDispatchTimers.delete(id);
-    agyAutoSwitchSessionWins.delete(id);
     clearActivityThrottle(id);
     activityTerminalSessions.delete(id);
     activityLatestTurn.delete(id);
@@ -4952,273 +4864,6 @@ function stampTurnStart(set: SetFn, get: GetFn, sessionId: string): void {
   mutateUi(set, sessionId, (ui) => ({ ...ui, turnStartedAt: Date.now() }));
 }
 
-// ---------------------------------------------- antigravity 额度自动切号
-
-/** 自动切号全局互斥：keyring 是全局唯一一条，多路触发（多个失败回合/
- *  主动+兜底并发）只允许一个切换在途，其余静默跳过。 */
-let agyAutoSwitchInflight = false;
-
-// ---- 步骤3：连续切号熔断（会话级 + 全局级双窗口） ----
-
-/** 自动切号熔断滑动窗口（命中只记成功的自动切号；窗口算法见 shared/agyPolicy，
- *  惰性裁剪）：全局一份 + 每会话一份，任一窗口 10min 内 ≥3 次 → 停自动切号，
- *  回退手动弹窗。防止系统性故障时把整池挨个烧一遍（每次切号都伴随
- *  enterprise 现刷 + CredWrite，是最像滥用的行为模式）。 */
-const agyAutoSwitchGlobalWin: RateWindow = createRateWindow();
-const agyAutoSwitchSessionWins = new Map<string, RateWindow>();
-
-function agySessionWin(sessionId: string): RateWindow {
-  let w = agyAutoSwitchSessionWins.get(sessionId);
-  if (!w) {
-    w = createRateWindow();
-    agyAutoSwitchSessionWins.set(sessionId, w);
-  }
-  return w;
-}
-
-/** 判断自动切号是否已被熔断（会话级或全局级任一超限即拒）。 */
-function agyAutoSwitchRateLimited(sessionId: string): boolean {
-  const now = Date.now();
-  return rateWindowLimited(agyAutoSwitchGlobalWin, now) || rateWindowLimited(agySessionWin(sessionId), now);
-}
-
-/** 记录一次成功的自动切号（全局 + 该会话双窗口各记一笔）。 */
-function recordAgyAutoSwitch(sessionId: string): void {
-  const now = Date.now();
-  recordRateWindowHit(agyAutoSwitchGlobalWin, now);
-  recordRateWindowHit(agySessionWin(sessionId), now);
-}
-
-/** agy 引擎正常回合收尾清零（该会话 + 全局双窗口；证明当前账号恢复正常
- *  工作）。其它引擎的正常回合不清 agy 计数（见 turn.ended 调用侧判定）。 */
-function clearAgyAutoSwitchHistory(sessionId: string): void {
-  clearRateWindow(agyAutoSwitchGlobalWin);
-  clearRateWindow(agySessionWin(sessionId));
-}
-
-// ---- 步骤5：普通会话错误自动重试已上移到主进程（turn.retry.* 事件链）----
-
-/** 「继续」类自动补发的统一 catch：adapter 并发总闸的 superseded 拒绝静默
- *  （原回合收尾后由切号/补跑等正当路径接回），其余失败记 warn。防 void
- *  发射留 unhandled rejection。 */
-function catchAutoResume(sessionId: string, where: string): (e: unknown) => void {
-  return (e) => {
-    const msg = e instanceof Error ? e.message : String(e);
-    if (msg.includes('superseded')) return;
-    // 安全门拦截已在 sendPromptTo 内撤回气泡并转队列，不是失败。
-    if (msg.includes(AUTOMATED_PROMPT_BLOCKED)) return;
-    rlog.warn('chat', `agy auto-resume rejected (${where})`, { sessionId, err: msg });
-  };
-}
-
-/** 按 raceId + sessionId 反查选手角色（racerA/racerB/racerC）。
- *  赛马切号成功后据此精确补跑缺产物的那名选手，而非按阶段整跑。 */
-function raceRoleOfSession(raceId: string, sessionId: string): RaceRole | undefined {
-  const g = useRaceStore.getState().races[raceId];
-  if (!g?.sessions) return undefined;
-  const entry = (Object.entries(g.sessions) as Array<[RaceRole, string | undefined]>).find(([, sid]) => sid === sessionId);
-  return entry?.[0];
-}
-
-// ---- 步骤6：赛马并发停滞兜底（回归修复） ----
-
-/** 一次性 pending 标记（`${raceId}:${role}` 键，(raceId, role) 限定防跨场
- *  误触发）：autoSwitchAgy 因互斥/熔断早退时，停滞的赛马角色在此登记；
- *  后续任意切号成功或阶段推进时精确补跑。双 agy 席位同时耗尽时，抢不到
- *  inflight 锁/撞上熔断的一方正是靠这个机制复活。 */
-const pendingRaceRescue = new Map<string, { raceId: string; role?: RaceRole }>();
-
-/** 登记 pending（仅赛马角色会话）；role 反查不到记 undefined —— drain 时
- *  该条目降级 raceResume（阶段链已死、精确补跑无法推进时的唯一兜底出口）。 */
-function registerRaceRescuePending(get: GetFn, sessionId: string): void {
-  const meta = get().sessions.find((m) => m.id === sessionId);
-  if (!meta?.raceId) return;
-  const role = raceRoleOfSession(meta.raceId, sessionId);
-  pendingRaceRescue.set(`${meta.raceId}:${role ?? '?'}`, { raceId: meta.raceId, role });
-}
-
-/** pending 补跑出口：精确补跑优先（retryRacerIfMissing 只补缺产物选手，
- *  幂等）；role 缺失才降级 raceResume。一次性：先摘标记再触发，防重入。
- *  raceId 省略 = 全量 drain（任意切号成功场景：keyring 全局单槽，一次成功
- *  的切号对所有停滞赛马都意味着「有可用账号了」）。手动切号弹窗与设置页
- *  的切号成功路径同样调用本出口。 */
-export function drainRaceRescue(raceId?: string): void {
-  for (const [key, p] of [...pendingRaceRescue]) {
-    if (raceId !== undefined && p.raceId !== raceId) continue;
-    pendingRaceRescue.delete(key);
-    if (p.role) void window.cyberslots.raceRetryRacerIfMissing(p.raceId, p.role);
-    else void window.cyberslots.raceResume(p.raceId);
-  }
-}
-
-/** 阶段推进同样触发 pending 补跑：泳道级重试接管推进后，链上其它曾因
- *  互斥/熔断停滞的选手随新账号一起复活。订阅 raceStore 阶段变化
- *  （chatStore → raceStore 单向依赖，无环）。 */
-const raceRescueStageSeen = new Map<string, string>();
-useRaceStore.subscribe((s) => {
-  for (const [raceId, g] of Object.entries(s.races)) {
-    const prev = raceRescueStageSeen.get(raceId);
-    if (prev !== g.stage) {
-      raceRescueStageSeen.set(raceId, g.stage);
-      if (prev !== undefined) drainRaceRescue(raceId);
-    }
-  }
-  // 已删除的赛马顺手摘出，防 map 泄漏。
-  for (const raceId of [...raceRescueStageSeen.keys()]) if (!s.races[raceId]) raceRescueStageSeen.delete(raceId);
-});
-
-/** 自动切号编排：挑号 → 覆写 keyring → 按会话类型接回。
- *  - reason='exhausted'（兜底，回合已因额度失败）：切后接回任务 —— 赛马
- *    走 raceResume 重跑当前阶段，普通会话发「继续」；无合格目标则回退
- *    手动切号弹窗让用户定夺（等重置 or 挑个凑合的）。
- *  - reason='threshold'（主动，回合正常收尾）：只静默换 keyring（任务没失败，
- *    下一回合自然用新号），无合格目标则静默放弃、不打扰。 */
-async function autoSwitchAgy(get: GetFn, sessionId: string, reason: 'exhausted' | 'threshold'): Promise<void> {
-  // 步骤4.5：所有自动切号入口统一过总开关门控 —— 关闭即一键回到全手动
-  // （总回滚兜底语义；手动切号弹窗/按钮不经过这里，永远可用）。
-  if (!get().settings?.antigravityAutoSwitch) return;
-  // 步骤6：互斥/熔断早退且为赛马角色 → 登记一次性 pending（停滞兜底，
-  // 后续任意切号成功/阶段推进时精确补跑复活）。
-  if (agyAutoSwitchInflight) {
-    registerRaceRescuePending(get, sessionId);
-    return;
-  }
-  // 步骤3：熔断——会话级或全局级窗口内自动切号次数超限 → 不再自动切；
-  // exhausted / threshold 两路均公告 + 回退手动弹窗（手动切号不受限，是逃生口）。
-  if (agyAutoSwitchRateLimited(sessionId)) {
-    registerRaceRescuePending(get, sessionId);
-    const lang = (useChatStore.getState().settings?.language ?? 'zh') as 'zh' | 'en';
-    announceSystem(
-      sessionId,
-      lang === 'zh'
-        ? '⚠ 自动切号频率过高，已暂停自动切号，请手动切换账号后重试。'
-        : '⚠ Auto-switching rate too high — paused. Please switch accounts manually and retry.',
-    );
-    useChatStore.setState({ agySwitchFor: sessionId });
-    return;
-  }
-  const meta = get().sessions.find((m) => m.id === sessionId);
-  if (!meta || meta.engine !== 'antigravity') return;
-  const t5h = get().settings?.antigravityQuotaThreshold5h ?? 15;
-  const t7d = get().settings?.antigravityQuotaThreshold7d ?? 5;
-  agyAutoSwitchInflight = true;
-  try {
-    const [snap, quotas] = await Promise.all([window.cyberslots.agyAccountsList(), window.cyberslots.agyQuota(true)]);
-    // 冷却状态取自快照 blocked 表（main 侧池扫描强刷时已只刷非冷却账号，
-    // 坐实耗尽/恢复清除同样在 main 落表）——渲染层零额外探测。
-    const blockedEmails = blockedEmailsOf(snap.blocked, Date.now());
-    const target = pickAgySwitchTarget(quotas, snap.active, t5h, t7d, blockedEmails);
-    if (!target) {
-      // 无合格目标分两路：候选全在冷却期（全池冷却）→ 公告 + 回退手动弹窗
-      // （手动切号不受 blocked 约束，是逃生口），exhausted/threshold 两路一致；
-      // 否则 exhausted 弹手动窗、主动 threshold 静默放弃（旧行为）。
-      const candidates = quotas.filter((q) => q.email !== snap.active && (q.ok || blockedEmails.has(q.email)));
-      const allCooling = blockedEmails.size > 0 && candidates.length > 0 && candidates.every((q) => blockedEmails.has(q.email));
-      if (allCooling) {
-        announceSystem(
-          sessionId,
-          (useChatStore.getState().settings?.language ?? 'zh') === 'zh'
-            ? '⚠ 导入池账号全部处于额度冷却期，已停止自动切号 —— 请等重置或手动选择账号。'
-            : '⚠ All imported accounts are in quota cooldown — auto-switch paused. Wait for resets or pick an account manually.',
-        );
-        useChatStore.setState({ agySwitchFor: sessionId });
-      } else if (reason === 'exhausted') {
-        useChatStore.setState({ agySwitchFor: sessionId });
-      }
-      return;
-    }
-    const from = snap.active ?? '?';
-    await window.cyberslots.agyAccountSwitch(target.accountId);
-    // 步骤3：记录成功的自动切号（全局 + 会话双窗口熔断计数）。
-    recordAgyAutoSwitch(sessionId);
-    if (reason === 'exhausted') {
-      if (meta.raceId) {
-        useChatStore.setState({ agySwitchFor: null });
-        // 精确补跑该选手：切号耗时期间比赛阶段链可能已死，raceResume 按
-        // 阶段重跑会空转/打扰在跑选手；retryRacerIfMissing 只重建并重跑
-        // 缺产物的那名（切号完成后该选手必缺产物，除非对手已补齐）。
-        const role = raceRoleOfSession(meta.raceId, sessionId);
-        // 本选手由此处直接补跑 → 摘掉其 pending（若有）；其余曾因互斥/熔断
-        // 停滞的赛马选手由尾部 drainRaceRescue 一并复活。
-        pendingRaceRescue.delete(`${meta.raceId}:${role ?? '?'}`);
-        if (role) void window.cyberslots.raceRetryRacerIfMissing(meta.raceId, role);
-        else void window.cyberslots.raceResume(meta.raceId); // 反查不到角色兜底
-      } else {
-        announceSystem(
-          sessionId,
-          (useChatStore.getState().settings?.language ?? 'zh') === 'zh'
-            ? `🔀 额度耗尽，已自动切换账号：${from} → ${target.email}，正在继续任务…`
-            : `🔀 Quota exhausted — switched account automatically: ${from} → ${target.email}, resuming the task…`,
-        );
-        void get().sendPromptTo(sessionId, '继续', undefined, undefined, undefined, undefined, 'auto').catch(catchAutoResume(sessionId, 'auto-switch'));
-      }
-    } else if (!meta.raceId) {
-      // 主动预切：赛马靠编排器下一回合自然用新号，不插播公告；普通会话公告一条。
-      announceSystem(
-        sessionId,
-        (useChatStore.getState().settings?.language ?? 'zh') === 'zh'
-          ? `🔀 额度将尽（剩余低于阈值 5小时${t5h}%/7天${t7d}%），已自动切换账号：${from} → ${target.email}`
-          : `🔀 Quota running low (below thresholds 5h ${t5h}% / 7d ${t7d}%) — switched account automatically: ${from} → ${target.email}`,
-      );
-    }
-    // 步骤6：任意自动切号成功 → 曾因互斥/熔断停滞的赛马选手精确补跑
-    // （一次性、幂等；本次直接处理的选手 pending 已在上方摘掉）。
-    drainRaceRescue();
-  } catch {
-    if (reason === 'exhausted') useChatStore.setState({ agySwitchFor: sessionId });
-  } finally {
-    agyAutoSwitchInflight = false;
-  }
-}
-
-/** 主动阈值切号：回合正常收尾后查当前活动账号余量，任一窗低于其
- *  对应阈值（5小时/7天独立配置）就预切。
- *  赛马场景下若同场还有角色在跑则跳过（避免并行回合中途换全局 keyring；
- *  主动切是「未耗尽的预切」，晚一回合无害，交给下次收尾或兜底）。 */
-async function maybeProactiveSwitchAgy(get: GetFn, sessionId: string): Promise<void> {
-  const meta = get().sessions.find((m) => m.id === sessionId);
-  if (!meta || meta.engine !== 'antigravity') return;
-  if (meta.raceId) {
-    const siblingRunning = get().sessions.some(
-      (m) => m.raceId === meta.raceId && m.id !== sessionId && (m.status === 'running' || m.status === 'starting'),
-    );
-    if (siblingRunning) return;
-  }
-  const t5h = get().settings?.antigravityQuotaThreshold5h ?? 15;
-  const t7d = get().settings?.antigravityQuotaThreshold7d ?? 5;
-  try {
-    const q = await window.cyberslots.agyActiveQuota();
-    if (!q.ok || q.groups.length === 0) return;
-    if (q.groups.some((g) => 100 - g.utilization < agyWindowThreshold(g.group, t5h, t7d))) {
-      await autoSwitchAgy(get, sessionId, 'threshold');
-    }
-  } catch {
-    /* 主动检测失败不打扰 */
-  }
-}
-
-/** 步骤4：首条消息前预检查——当前账号已 blocked，或短板窗余量落后池内最优
- *  ≥20pp（滞后阈值防敏感误切）时先切后发。只读快照 + 60s TTL 缓存
- *  （cachedOnly），零强制刷新；缓存 miss/不新鲜 → 跳过预切，交回合后主动
- *  切换兜底，不阻塞首条消息。拿不到 inflight 锁 / 熔断 / 无合格目标 →
- *  autoSwitchAgy 内部早退，用当前账号直接起跑（宁可非最优不阻塞）。
- *  总开关门控在 autoSwitchAgy 入口（4.5）；赛马开局预检在 main 统一做。 */
-async function maybePreCheckAgyAccount(get: GetFn, sessionId: string): Promise<void> {
-  try {
-    if (!get().settings?.antigravityAutoSwitch) return;
-    const [snap, quotas] = await Promise.all([window.cyberslots.agyAccountsList(), window.cyberslots.agyQuota(false, true)]);
-    if (!snap.active) return;
-    if (!pickAgyPreSwitchTarget(quotas, snap.active, blockedEmailsOf(snap.blocked, Date.now()))) return;
-    // 命中预切条件 → 复用 threshold 路径（目标由 autoSwitchAgy 按统一选号
-    // 门槛重选；锁被占/熔断/无合格目标则静默放弃，直接起跑）。
-    await autoSwitchAgy(get, sessionId, 'threshold');
-  } catch {
-    // 预检查失败不打扰 — 用当前账号起跑
-  }
-}
-
-
-
 export interface SubagentRow extends SubagentRole {
   /** 会话覆盖 ⊕ 全局角色后的当前生效模型（'inherit' = 跟随主线程）。 */
   effective: string;
@@ -5270,7 +4915,7 @@ export function contextWindowForModel(
       //（保持旧值等引擎 usage 回推），**绝不**落 codex 目录 default。
       return snap.piModels.find((m) => m.slug === modelId)?.contextWindow;
     default:
-      // codex/antigravity/claude 统一以 codex 目录匹配（claude 模型不在目录里自然 miss）。
+      // codex/claude 统一以 codex 目录匹配（claude 模型不在目录里自然 miss）。
       return snap.codexCatalog.find((c) => c.slug === modelId)?.contextWindow;
   }
 }
@@ -5654,38 +5299,6 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
         return { ...ui, backgroundTasks: next };
       });
       return;
-    case 'vision.progress':
-      // 视觉转写进度（瞬态）：active 期间流末尾显示转写指示；startedAt 在
-      // 首个 active 事件锚定，后续 tick 复用（否则已用时秒数每帧归零）。
-      // text/imageIndex 只随流式增量事件到来（track 计数帧不携带），未到
-      // 的帧沿用上一份快照。
-      set((s) => {
-        if (!event.active) {
-          if (!s.visionProgress[sessionId]) return {};
-          const next = { ...s.visionProgress };
-          delete next[sessionId];
-          return { visionProgress: next };
-        }
-        const prev = s.visionProgress[sessionId];
-        const startedAt = prev?.startedAt ?? Date.now();
-        return {
-          visionProgress: {
-            ...s.visionProgress,
-            [sessionId]: {
-              done: event.done,
-              total: event.total,
-              currentDone: event.currentDone ?? prev?.currentDone,
-              currentTotal: event.currentTotal ?? prev?.currentTotal,
-              historyDone: event.historyDone ?? prev?.historyDone,
-              historyTotal: event.historyTotal ?? prev?.historyTotal,
-              startedAt,
-              imageIndex: event.imageIndex ?? prev?.imageIndex,
-              text: event.text ?? prev?.text,
-            },
-          },
-        };
-      });
-      return;
     case 'cron.enqueue':
       // 定时任务在绑定会话忙碌时插入排队队列（主进程转发）—— 与用户手打
       // 排队同一 FIFO，回合结束自动出队；source:'cron' 供队列项显示 ⏰ 角标。
@@ -5889,7 +5502,7 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
         }
       } else {
         set((s) => ({ goals: { ...s.goals, [sessionId]: g ?? undefined } }));
-        // blocked 终态（claude Stop hook 失效推断 / agy 回合崩退）：引擎不再自起，
+        // blocked 终态（claude Stop hook 失效推断 / 引擎回合崩退）：引擎不再自起，
         // 同 complete 推断路径放行排队消息防滞留（仅空闲时；回合在跑由 turn.ended
         // 统一处理，此处抢先补发会顺序倒置）。
         if (g?.status === 'blocked') {
@@ -6008,27 +5621,6 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
           }
         }
       }
-      if (event.stopReason !== 'error') {
-        // 正常收尾 → 清零 agy 自动切号熔断计数（仅 agy 引擎收尾才清；
-        // 其它引擎的正常回合不清 agy 计数）。错误重试由主进程
-        // turn.retry.* 事件链负责，渲染层不再自己计时。
-        if (get().sessions.find((m) => m.id === sessionId)?.engine === 'antigravity') clearAgyAutoSwitchHistory(sessionId);
-      } else if (event.quotaExhausted) {
-        // 额度耗尽：主进程不重试；等待 error 分支的切号/弹窗路径。
-      } else {
-        // 普通错误重试由主进程 turn.retry.* 事件链负责；额度耗尽等待 error 分支。
-      }
-      // Antigravity 主动阈值切号：回合【正常收尾】且开启自动切时，检测当前账号
-      // 余量，任一时间窗低于阈值则预切到有 buffer 的账号（赛马有同场角色在跑
-      // 则跳过）。耗尽【报错】的兜底切号不在这里 —— 由 reportQuotaExhaustion 的
-      // quotaExhausted 事件驱动（见 error 分支）；非额度类错误一律不弹切号窗。
-      if (
-        event.stopReason !== 'error' &&
-        get().settings?.antigravityAutoSwitch &&
-        get().sessions.find((m) => m.id === sessionId)?.engine === 'antigravity'
-      ) {
-        void maybeProactiveSwitchAgy(get, sessionId);
-      }
       // 用户点过停止 → 本次收尾不自动派发排队/不触自动压缩（否则刚中断就
       // 又自起新回合，看起来就是「停不下来」）。无论哪种 stopReason 都
       // 要消账，避免标记残留误伤后续正常回合。
@@ -6073,14 +5665,6 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       } else {
         // 错误卡由主进程折叠承载（ops 已在函数入口应用）。
         noteActivity(set, get, sessionId, event);
-      }
-      // 确认额度耗尽（adapter probe 坐实，事件自带 quotaEmail/resetSec；
-      // 冷却标记已在 main 落表，渲染层零重查）→ 开启自动切则自动切号接回，
-      // 否则兜底弹手动切号窗。仅此一条路径会弹切号窗 —— 非额度类错误不触发。
-      const isAntigravityErr = get().sessions.find((m) => m.id === sessionId)?.engine === 'antigravity';
-      if (event.quotaExhausted && isAntigravityErr) {
-        if (get().settings?.antigravityAutoSwitch) void autoSwitchAgy(get, sessionId, 'exhausted');
-        else set(() => ({ agySwitchFor: sessionId }));
       }
       return;
     }

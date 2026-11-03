@@ -87,7 +87,6 @@ export const scenarioSettings = {
     notifications: {},
     browserUse: { enabled: false },
     computerUse: undefined,
-    vision: { enabled: false, targets: [] },
     mcpManager: false,
     mcpServers: [],
     workspaceAutoTrust: true,

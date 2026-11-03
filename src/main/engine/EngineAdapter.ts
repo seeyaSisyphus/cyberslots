@@ -195,7 +195,7 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
    * 中途替换 goal（live edit）：busy 时 setGoal 立即生效 —— 不打断在跑回合、
    * 回合结束后引擎按新目标续跑。codex 的 thread/goal/* 是线程级元数据 RPC、
    * 与回合正交故支持；kimi replace 需先 cancel 会连坐杀在跑回合、claude
-   * setGoal 等引擎静默、agy 重启式 —— 均缺省（= 不支持，UI 在 busy 时隐藏
+   * setGoal 等引擎静默、重启式 —— 均缺省（= 不支持，UI 在 busy 时隐藏
    * 编辑入口，goal 提交退回 FIFO 队列）。
    */
   readonly supportsLiveGoalEdit?: boolean;
@@ -228,7 +228,7 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
    * 见 SessionManager.trackUsageCheckpoint）。必须与该适配器 finishTurn 构造
    * UsageInfo 的口径逐字段一致（codex 语义：inputTokens 含 cachedInputTokens
    * 子集）；纯只读——不得清空/消费任何累计槽；无可靠中途累计时返回 null
-   * 或不实现（kimi ACP / antigravity 缺席）。
+   * 或不实现（kimi ACP 缺席）。
    *
    * omp 实现在此处**额外**承担一件事：异步子代理的用量只能从子代理转写文件采集
    * （引擎不折进父会话，见 `omp/subagentUsage`），故快照前必须先收一次增量 ——

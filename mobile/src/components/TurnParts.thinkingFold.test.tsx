@@ -58,7 +58,7 @@ function thinking(id: string, streaming: boolean, text: string, createdAt: numbe
   } as Thinking;
 }
 
-function readTool(id: string, status: 'completed' | 'in_progress', createdAt: number): ReadTool {
+function readTool(id: string, status: 'completed' | 'in_progress' | 'failed', createdAt: number): ReadTool {
   return {
     kind: 'tool_call',
     id,
@@ -69,6 +69,21 @@ function readTool(id: string, status: 'completed' | 'in_progress', createdAt: nu
     toolName: 'read',
     status,
     createdAt,
+  } as ReadTool;
+}
+
+function executeTool(id: string, createdAt: number, groupSummary?: string): ReadTool {
+  return {
+    kind: 'tool_call',
+    id,
+    turnId: 1,
+    toolCallId: id,
+    title: 'npm test',
+    toolKind: 'execute',
+    toolName: 'bash',
+    status: 'completed',
+    createdAt,
+    ...(groupSummary ? { groupSummary } : {}),
   } as ReadTool;
 }
 
@@ -110,7 +125,7 @@ describe('mobile thinking expand survives activity collapse', () => {
     await act(async () => {
       root.render(<ActivityGroup group={group([doneTool, oldThought, finishedTool, finishedThought])} />);
     });
-    expect(container.textContent).toContain('Explored 2 files');
+    expect(container.textContent).toContain('Read 2 files');
     expect(container.textContent).toContain('OLD REASONING BODY');
   });
 
@@ -122,7 +137,7 @@ describe('mobile thinking expand survives activity collapse', () => {
     const { container, root } = await mount(<ActivityGroup group={initial} />);
 
     // 完成态摘要：先展开摘要，再展开其中已结束的思考。
-    clickButtonWithText(container, 'Explored 1 file');
+    clickButtonWithText(container, 'Read 1 file');
     clickButtonWithText(container, 'Thought for 1s');
     expect(container.textContent).toContain('OLD REASONING BODY');
 
@@ -138,7 +153,7 @@ describe('mobile thinking expand survives activity collapse', () => {
     await act(async () => {
       root.render(<ActivityGroup group={group([...initial.entries, finishedThought])} />);
     });
-    expect(container.textContent).toContain('Explored 1 file');
+    expect(container.textContent).toContain('Read 1 file');
     expect(container.textContent).toContain('OLD REASONING BODY');
   });
 
@@ -156,5 +171,36 @@ describe('mobile thinking expand survives activity collapse', () => {
     clickButtonWithText(container, 'Thinking');
     expect(container.textContent).toContain('OLD REASONING BODY');
     expect(container.textContent).toContain('NEW REASONING BODY');
+  });
+
+  it('多类别组：折叠 2 tool calls + 1 failed + 单份引擎摘要；展开 breakdown 在摘要前，收起仍单份', async () => {
+    const shell = executeTool('x1', 1000, '跑测试并修了两个用例');
+    const failedRead = readTool('r1', 'failed', 1100);
+    const { container } = await mount(<ActivityGroup group={group([shell, failedRead])} />);
+
+    // 折叠态：真实调用数 + 失败数 + 引擎摘要各一份；分类不提前泄露。
+    expect(container.textContent).toContain('2 tool calls');
+    expect(container.textContent).toContain('1 failed');
+    expect(container.querySelectorAll('[data-tool-group-summary]')).toHaveLength(1);
+    expect(container.querySelector('[data-tool-group-summary]')!.textContent).toBe('跑测试并修了两个用例');
+    expect(container.querySelector('[data-activity-breakdown]')).toBeNull();
+
+    clickButtonWithText(container, '2 tool calls');
+    expect(container.querySelectorAll('[data-tool-group-summary]')).toHaveLength(1);
+    const breakdown = container.querySelector<HTMLElement>('[data-activity-breakdown]');
+    expect(breakdown, '展开后缺少分类明细').toBeTruthy();
+    expect(breakdown!.textContent).toBe('1 command · 1 file read');
+    expect(breakdown!.className).toContain('pl-[22px]');
+    expect(breakdown!.className).toContain('whitespace-normal');
+    expect(breakdown!.className).not.toContain('truncate');
+
+    // 顺序：breakdown 在引擎摘要之前，摘要原文保持引擎投影。
+    const summary = container.querySelector('[data-tool-group-summary]')!;
+    expect(summary.textContent).toBe('跑测试并修了两个用例');
+    expect(breakdown!.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // 再收起：引擎摘要仍只有一份。
+    clickButtonWithText(container, '2 tool calls');
+    expect(container.querySelectorAll('[data-tool-group-summary]')).toHaveLength(1);
   });
 });

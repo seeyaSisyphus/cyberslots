@@ -255,7 +255,7 @@ const critics = await parallel([
     '## 红队评审路 D：跨端同构、UI/契约与安全边界挑刺（只读，严禁改任何文件）',
     '请读取候选方案 ' + draftPath + ' 并核对领域契约（' + domainDocs + '）：',
     '1) 双端同构、i18n 四处齐备与占位符一致（契约 206）、桌面 LayerSurface/airspace（契约 445）、顶层无条件 Hook（契约 389）、移动端交互契约；',
-    '2) 安全信任边界（路径防穿越、spawn 免 shell 拼接契约 408、敏感脱敏）、SCHEMA_VERSION 迁移备份、Antigravity 冻结区零触碰（额外洞察填入 breakthroughInsight，无则填 ""）。',
+    '2) 安全信任边界（路径防穿越、spawn 免 shell 拼接契约 408、敏感脱敏）、SCHEMA_VERSION 迁移备份（额外洞察填入 breakthroughInsight，无则填 ""）。',
   ].join('\n'), { label: 'critic:contracts-security', phase: 'W2b Critique', schema: PLAN_REVIEW_SCHEMA }),
 ]);
 const validCritics = critics.filter(Boolean);
@@ -332,7 +332,7 @@ const COMMON = [
   '唯一权威设计基线：' + SPEC + '（核对存量功能防误伤、关联联动清单与 BP-* 防线；若实施中实测发现新事实使局部设计需微调，须基于证据对齐而非盲从错误假设）；必读 AGENTS.md 与对应 docs/agents/<域>.md 契约。',
   '功能清单与缺陷记录核查（只读事实源，严禁写入修改）：动手前查阅相关的 docs/features/04-features/04-XX-*.md、docs/features/05-findings.md 与 docs/bug-patterns/index.md（命中打开 <ID>.md）——修改任何共享函数/组件/状态/协议前先核对全仓既有调用方，严禁误伤其他已上线功能或删改既有特例守卫；确保关联功能入口同步联动到位；严格遵循 BP-* 既有修复模式，绝不重犯历史错误！',
   '改动边界硬红线：只能修改 ' + SCOPE + ' 中 allowed 列表内的文件！',
-  '共享工作树并发保护（契约 359/368/208）：修改既有文件前必先 Read 最新内容再精确 Edit，绝对严禁整文件 Write 覆盖既有文件；严禁回退或触碰其他并发会话的改动；严禁触碰 antigravity 冻结区与未授权 docs/。',
+  '共享工作树并发保护（契约 359/368/208）：修改既有文件前必先 Read 最新内容再精确 Edit，绝对严禁整文件 Write 覆盖既有文件；严禁回退或触碰其他并发会话的改动；严禁未授权修改 docs/。',
   '测试纪律（契约 203/417）：只跑定向 npx vitest run <本次新增测试 + 受波及关联功能现有测试>，禁止无参全量 npm test；新增测试必须覆盖全出口并满足「改坏实现必红」。',
 ].join('\n');
 

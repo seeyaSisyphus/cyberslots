@@ -30,7 +30,7 @@ beforeEach(() => {
 
 function makeSM(): SessionManager {
   return new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaces: [], vision: { enabled: false, targets: [] } }) } as never,
+    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
     {} as never,
     {} as never,
     {} as never,

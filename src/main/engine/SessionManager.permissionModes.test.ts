@@ -13,7 +13,7 @@
  *  5. 切引擎的带档口径：源引擎无审批轴（Pi 只有 default）时不得把能力下限当成
  *     用户偏好带到目标会话 —— 必须回落 `settings.defaultPermissionMode`。
  *
- * 对照用例保证其他引擎行为不变（codex/kimi 仍可用 auto/yolo，antigravity 仍 auto）。
+ * 对照用例保证其他引擎行为不变（codex/kimi 仍可用 auto/yolo）。
  */
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -81,7 +81,6 @@ function makeSM(overrides: Record<string, unknown> = {}): SessionManager {
     engineDefaults: {},
     browserUse: { enabled: false },
     computerUse: undefined,
-    vision: { enabled: false, targets: [], deadlineMs: 90_000, timeoutMs: 45_000 },
     mcpManager: false,
     mcpServers: [],
     errorRetry: { enabled: false },
@@ -175,12 +174,6 @@ describe('创建：全局 auto/yolo 下的 Pi 会话', () => {
     expect((await smYolo.create({ engine: 'kimi', cwd: '' })).permissionMode).toBe('yolo');
   });
 
-  it('对照：antigravity 冻结行为不变（无显式档时仍 auto）', async () => {
-    const sm = makeSM({ defaultPermissionMode: 'default' });
-    stubNoSpawn(sm);
-
-    expect((await sm.create({ engine: 'antigravity', cwd: '' })).permissionMode).toBe('auto');
-  });
 });
 
 describe('写入口：未启动 adapter 也不得写入不支持的档', () => {

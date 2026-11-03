@@ -44,7 +44,6 @@ function makeSM(): SessionManager {
     workspaces: [],
     engineDefaults: {},
     browserUse: { enabled: false },
-    vision: { enabled: false, targets: [] },
     mcpManager: false,
     mcpServers: [],
     notifications: {},

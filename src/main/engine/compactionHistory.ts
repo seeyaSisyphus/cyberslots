@@ -52,7 +52,6 @@ import {
 } from './historySeed';
 import { resolveOmpResumeTarget } from './omp/resumeTarget';
 import { ompSessionStorage } from './ompShared/ompHome';
-import type { HistoryImageOutcome } from './visionBridge';
 
 const SUMMARY_OPEN_TAG = '<compaction_summary>';
 const SUMMARY_CLOSE_TAG = '</compaction_summary>';
@@ -595,7 +594,7 @@ function buildPreCompactionDigest(
   const chained = pullChainedSummaries(cleaned);
   // 继承摘要不参与 fitter 的整轮省略：先从预算里让出它的长度，再序列化本轮增量。
   const fittedBudget = Math.max(1, budgetChars - (chained.section ? chained.section.length + 2 : 0));
-  const fitted = serializeHistoryFitted(chained.messages, undefined, fittedBudget).text;
+  const fitted = serializeHistoryFitted(chained.messages, fittedBudget).text;
   const openTag = '<history>\n';
   const closeTag = '\n</history>';
   const start = fitted.indexOf(openTag);
@@ -909,15 +908,14 @@ function splitLeadingCompactionSummary(
  */
 export function serializeHandoverHistory(
   messages: UnifiedMessage[],
-  imageDescs: ReadonlyMap<string, HistoryImageOutcome> | undefined,
   budgetChars: number,
 ): SeedStats {
   const split = splitLeadingCompactionSummary(messages);
-  if (!split) return serializeHistoryFitted(messages, imageDescs, budgetChars);
-  const pinned = serializeHistoryWithStats(split.pinned, imageDescs, { budget: 'full' });
+  if (!split) return serializeHistoryFitted(messages, budgetChars);
+  const pinned = serializeHistoryWithStats(split.pinned, { budget: 'full' });
   const restBudget = Math.max(1, budgetChars - pinned.text.length);
   const rest: SeedStats = split.rest.length
-    ? serializeHistoryFitted(split.rest, imageDescs, restBudget)
+    ? serializeHistoryFitted(split.rest, restBudget)
     : { text: '', turns: 0, droppedTurns: 0, truncated: false, keptToolOutputs: 0, droppedToolOutputs: 0, keptSubagentOutputs: 0 };
   return {
     text: [pinned.text, rest.text].filter(Boolean).join('\n\n'),
@@ -1068,7 +1066,7 @@ export function planSwitchMeasurement(input: SwitchMeasurementInput): SwitchMeas
   // 种子字符数的下界；真实交接生成种子后还有一次「按实际长度补判」。
   const resolved = resolveCompactedHistorySync(srcMeta, history, lookupSession);
   const effectiveHistory = resolved.messages;
-  const measured = serializeHistoryWithStats(effectiveHistory, undefined, { budget: 'full' });
+  const measured = serializeHistoryWithStats(effectiveHistory, { budget: 'full' });
   const seedChars = effectiveHistory.length ? measured.text.length : 0;
   const textEstTokens = estimateSeedTokens(seedChars);
   const nativeEstTokens = nativeCapable ? estimateNativeTranscriptTokens(effectiveHistory, engine) : 0;

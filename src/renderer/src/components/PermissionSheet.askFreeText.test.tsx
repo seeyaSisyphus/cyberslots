@@ -113,27 +113,10 @@ describe('提问卡自定义回答：原生通道 vs 降级（单一真源 = eng
     expect(enqueued, 'dsh 的原生作答不得排进发送队列').toBe(0);
   });
 
-  it('★ antigravity（unsupported）：维持降级 —— 不带 note 应答 + 原文排进队列', async () => {
-    const sessionId = seed('antigravity');
-    const calls: Array<{ note?: string }> = [];
-    vi.stubGlobal('cyberslots', {
-      sessionAnswerPermission: (req: { note?: string }) => {
-        calls.push(req);
-        return Promise.resolve();
-      },
-    });
-
-    const { enqueued } = await submitNote(sessionId, '我的自定义回答');
-
-    expect(calls[0]?.note, '不支持的引擎不得把 note 当原生答案上送').toBeUndefined();
-    expect(enqueued, '降级路径必须把原文排进队列').toBe(1);
-  });
-
-  it('★ 真源谓词逐格：六家 native / agy 不支持 / 未知引擎保守判否', () => {
+  it('★ 真源谓词逐格：六家 native / 未知引擎保守判否', () => {
     for (const e of ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'] as const) {
       expect(engineSupportsAskUserFreeText(e), `${e} 应支持自由文本`).toBe(true);
     }
-    expect(engineSupportsAskUserFreeText('antigravity')).toBe(false);
     expect(engineSupportsAskUserFreeText(undefined)).toBe(false);
     expect(engineSupportsAskUserFreeText('newbie')).toBe(false);
   });

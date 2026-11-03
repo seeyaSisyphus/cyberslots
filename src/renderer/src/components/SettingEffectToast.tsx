@@ -51,8 +51,6 @@ function effectBodyKey(engine: EngineId | undefined, item: SettingEffectItem): M
       // 共用 oh-my-pi 文案（**不落 default 的 codex 文案**，否则用户以为改的是
       // codex 的权限模型）。
       return 'settingEffectPermOmp';
-    case 'antigravity':
-      return 'settingEffectPermAgy';
     case 'dsh':
       // dsh 的 setMode 是热切权限预设（不重启、不取消回合），与 opencode 同族；
       // 此前落到 default → 显示 codex 的文案（用户以为改了别的引擎）。

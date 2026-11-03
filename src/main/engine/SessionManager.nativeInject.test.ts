@@ -103,7 +103,6 @@ function makeSM(engineDefaults: Record<string, { modelId?: string; effort?: stri
     engineDefaults,
     browserUse: { enabled: false },
     computerUse: undefined,
-    vision: { enabled: false, targets: [] },
     // 文档附件策略：协议级注入会走 `documentPlan`（引擎能力 × 用户策略 × 模型模态），
     // 缺这组默认值时会在 `channelDefaultMode` 读到 undefined —— 与真实设置同形。
     documentAttachments: { kimiKap: 'auto', opencodePdf: 'auto', overrides: [] },

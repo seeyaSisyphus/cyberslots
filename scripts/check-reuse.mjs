@@ -1139,7 +1139,7 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
             );
           }
           if (/antigravity/i.test(text)) {
-            violations.push(`${relPath}:${at(node)}: R7-P shared-ui 禁止 antigravity 字符串（该引擎已冻结）`);
+            violations.push(`${relPath}:${at(node)}: R7-P shared-ui 禁止引擎字面量/已退役字符串`);
           }
         }
         if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
@@ -4658,7 +4658,7 @@ function selftest() {
     { path: 'src/main/platform/npmExecutable.ts', text: 'export function resolveNpmCliJs(): string | undefined { return undefined; }\n' },
     { path: 'src/main/platform/processEnv.ts', text: 'export function pathEntriesFor(env: Record<string, string | undefined>, platform: string): string[] { return [String(env.PATH) + platform]; }\n' },
     // 测试文件不参与 R1（用例里的本地桩无害）
-    { path: 'src/main/vision/limiter.test.ts', text: 'function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }\n' },
+    { path: 'src/main/util/async.test.ts', text: 'function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }\n' },
   ];
 
   const badViolations = checkSources(bad);

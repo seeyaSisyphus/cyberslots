@@ -24,7 +24,6 @@ import {
   COMPUTER_MCP,
   MCP_SCRIPT_TIMEOUT_MS,
   MCP_SERVER_CONFIGS,
-  VISION_MCP,
   buildMcpServerScript,
 } from './mcpServerScript';
 
@@ -34,11 +33,10 @@ interface JsonRpcMsg {
   error?: { message: string };
 }
 
-/** 三域各跑一遍：cfg 与预生成脚本一一对应（服务侧拿到的就是工厂产物）。 */
+/** 两域各跑一遍：cfg 与预生成脚本一一对应（服务侧拿到的就是工厂产物）。 */
 const DOMAINS = [
   { kind: 'browser', cfg: MCP_SERVER_CONFIGS.browser, mcp: BROWSER_MCP },
   { kind: 'computer', cfg: MCP_SERVER_CONFIGS.computer, mcp: COMPUTER_MCP },
-  { kind: 'vision', cfg: MCP_SERVER_CONFIGS.vision, mcp: VISION_MCP },
 ] as const;
 
 describe('MCP server 脚本（stdio → HTTP 转发）', () => {
@@ -170,13 +168,13 @@ describe('MCP server 脚本（stdio → HTTP 转发）', () => {
     expect(MCP_SCRIPT_TIMEOUT_MS).toBeGreaterThanOrEqual(150_000);
   });
 
-  it('三域 server 名一律取自 @shared/extensionRegistry（单一真源）', () => {
+  it('两域 server 名一律取自 @shared/extensionRegistry（单一真源），且不再有视觉域', () => {
     expect(MCP_SERVER_CONFIGS.browser.name).toBe(BUILTIN_MCP_SERVER_NAMES.browser);
     expect(MCP_SERVER_CONFIGS.computer.name).toBe(BUILTIN_MCP_SERVER_NAMES.computer);
-    expect(MCP_SERVER_CONFIGS.vision.name).toBe(BUILTIN_MCP_SERVER_NAMES.vision);
     expect(BROWSER_MCP.name).toBe(BUILTIN_MCP_SERVER_NAMES.browser);
     expect(COMPUTER_MCP.name).toBe(BUILTIN_MCP_SERVER_NAMES.computer);
-    expect(VISION_MCP.name).toBe(BUILTIN_MCP_SERVER_NAMES.vision);
+    // 视觉子系统已移除：配置面恰为两域（把 vision 配置加回 → 红）。
+    expect(Object.keys(MCP_SERVER_CONFIGS)).toEqual(['browser', 'computer']);
   });
 
   it('cfg 文本按 JSON 字面量转义注入（引号/反斜杠/换行不破坏脚本语法）', () => {

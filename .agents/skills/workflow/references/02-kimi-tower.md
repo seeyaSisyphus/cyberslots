@@ -78,7 +78,7 @@ Kimi 引擎的 `Tower*` 工具由两级独立开关门控，**模型自身没有
 对所有无未满足依赖的 `build` 任务并行调用 `TowerSpawn({ kind: 'worker', mission_id, name, instructions })`，在 `instructions` 中明确注入 CyberSlots worker 守则：
 - 在分配的 `.tower/worktrees/wt-N` 内工作，先读 `.dev/<topic>-spec.md`（绝对路径 `<repoRoot>/.dev/<topic>-spec.md`，核对联动清单与避坑防线）、相关 `docs/agents/<域>.md`、命中的 `docs/features/04-features/04-XX-*.md`（只读！）与 `docs/bug-patterns/index.md`（命中打开 `<ID>.md`）；
 - 在守住 `scope` 与 spec 不变量的前提下自主打磨最佳实现；若实测发现底层行为与 spec 预期不符，及时通过 `TowerSend(to="tower", ...)` 上报实测证据协同调整，绝不盲目硬写错误逻辑；修改任何共享符号前先 grep 全仓既有调用方，**严禁删改既有功能的特例守卫造成误伤**，确保关联入口同步联动，严格遵循 `BP-*` 修复模式；
-- 严禁修改 `scope` 之外的文件、严禁触碰 `antigravity` 冻结区、严禁修改 `docs/features/**` 或 `docs/bug-patterns/**`；
+- 严禁修改 `scope` 之外的文件、严禁修改 `docs/features/**` 或 `docs/bug-patterns/**`；
 - 编写覆盖全出口且满足「改坏实现必红」（契约 203）的定向单测，在 worktree 内同时跑通**本次新增单测 + 受波及既有功能的关联定向单测**与对应 `typecheck`；
 - **只 `git add` 源码与测试变更并 `git commit`**（严禁提交构建产物或临时文件），随后调 `TowerMission` 勾选全部 tasks、调 `TowerInbox` 清零未读，最后调 `TowerComplete({ report })` 发起评审请求。
 - 主塔派发完毕后**结束回合**等待 worker 完成唤醒。

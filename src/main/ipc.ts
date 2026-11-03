@@ -12,13 +12,12 @@ import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } fr
 import type { AnswerPermissionRequest, FsCreateKind, FsReplaceRequest, FsSearchRequest, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SkillProposalSaveFailureCode, SkillProposalSaveRequest, SkillProposalSaveResult, SkillProposalStatusRequest, SkillProposalStatusResult, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import { isErrorToolResultText, validateProposal } from '@shared/skillProposal';
-import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineCliUpdateProgress, EngineCliUpdateResult, EngineConfigsSnapshot, EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
+import type { AppSettings, CronRailDecision, CronTask, EngineCliUpdateProgress, EngineCliUpdateResult, EngineConfigsSnapshot, EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { DirectUsageRecorder } from './usage/directUsage';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig } from '@shared/race';
 import type { SessionManager } from './engine/SessionManager';
 import type { BrowserService } from './browser/BrowserService';
 import type { ComputerService } from './computer/ComputerService';
-import type { VisionService } from './vision/VisionService';
 import type { SkillService } from './extension/skillService';
 import { normalizeExpectedHash, skillProposalStatuses } from './extension/skillProposalStatus';
 import type { PetWindow } from './pet/PetWindow';
@@ -47,8 +46,6 @@ import type { SettingsWritePatch } from '@shared/remote';
 import { createApplicationServices, type ApplicationServices } from './composition/application';
 import { invalidateStorageUsage, scanStorageUsage } from './storage/storageUsage';
 import { fetchOmpCatalogCached } from './engine/ompShared/resolveOmp';
-import { fetchAntigravityCatalog } from './engine/antigravity/resolveAntigravity';
-import { listAgyAccounts, listAgyImportCandidates, importAgyAccounts, importAgyAccountsFromFile, removeAgyAccount, switchAgyAccount, queryAgyQuota, queryActiveAgyQuota } from './engine/antigravity/agyAccounts';
 import { applyWindowTheme } from './windowTheme';
 import { clampZoom, setZoomFactor } from './windowState';
 import { loginItemStatus, setLoginItemEnabled } from './platform/autostart';
@@ -116,8 +113,6 @@ function engineVersionFromSnapshot(snap: EngineConfigsSnapshot, engine: EngineId
       return snap.claude.version;
     case 'dsh':
       return snap.dsh?.version;
-    case 'antigravity':
-      return snap.antigravity.version;
     case 'pi':
       return snap.pi.version;
   }
@@ -180,7 +175,6 @@ export function registerIpc(
   race: RaceManager,
   browser: BrowserService,
   computer: ComputerService,
-  vision: VisionService,
   skillService: SkillService,
   pet?: PetWindow,
   webBrowser?: WebBrowserService,
@@ -254,7 +248,6 @@ export function registerIpc(
     sessions.cancelSubagents(sessionId, subagentIds),
   );
   handle(IPC.sessionRetryCancel, (_e, sessionId: string) => sessions.cancelAutoRetry(sessionId));
-  handle(IPC.sessionVisionSkipHistory, (_e, sessionId: string) => sessions.skipHistoryVision(sessionId));
   handle(IPC.sessionWarmUp, (_e, sessionId: string) => sessions.warmUp(sessionId));
   handle(IPC.sessionSetModel, (_e, sessionId: string, modelId: string) =>
     sessions.setModel(sessionId, modelId),
@@ -462,7 +455,6 @@ export function registerIpc(
   // 用户费率覆盖/排除注入费率模块（启动初始 + 每次变更）— 估算与设置页表同步生效。
   setUserPricing(settings.get().userPricing);
   setPricingExcluded(settings.get().pricingExcluded);
-  handle(IPC.visionTest, () => vision.testConnection());
   handle(IPC.settingsSet, (_e, rawPatch: SettingsWritePatch) => {
     // 公共写入链（权威 before / 增量黑名单归一 / 落库 / 语言·子代理·内置代理·kimi·
     // 费率副作用）收口在应用服务层，与手机 RPC `settings.update` 共用同一实现；
@@ -633,7 +625,6 @@ export function registerIpc(
         'omp': snap['omp'].version,
         claude: snap.claude.version,
         dsh: snap.dsh?.version,
-        antigravity: snap.antigravity.version,
         pi: snap.pi.version,
       },
       !!force,
@@ -725,35 +716,6 @@ export function registerIpc(
     // CLI 的旧可靠目录随 error 一起保留。
     return piCatalogSnapshotFromProbe(result);
   });
-  // antigravity 模型目录 — 主进程代理 `agy models`，进程级缓存。
-  let agyCatalogCache: AntigravityCatalog | undefined;
-  handle(IPC.antigravityCatalogGet, async (_e, force?: boolean) => {
-    if (!force && agyCatalogCache && !agyCatalogCache.error) return agyCatalogCache;
-    agyCatalogCache = await fetchAntigravityCatalog();
-    return agyCatalogCache;
-  });
-  // Antigravity 导入池 / 导入 / 切号 / 额度 — 凭据与切号逻辑全在主进程，renderer 只拿脱敏结果。
-  handle(IPC.agyAccountsList, (): AgyAccountsSnapshot => listAgyAccounts());
-  handle(IPC.agyImportCandidates, () => listAgyImportCandidates());
-  handle(IPC.agyAccountsImport, (_e, ids: string[]) => importAgyAccounts(Array.isArray(ids) ? ids : []));
-  // 从导出文件导入：文件选择 + 解析全在主进程，renderer 不接触凭据内容。
-  handle(IPC.agyAccountsImportFile, async (e) => {
-    const win = BrowserWindow.fromWebContents(e.sender);
-    const opts = {
-      ...withRememberedDir(DialogDirKey.ImportAccountFile),
-      properties: ['openFile'] as Array<'openFile'>,
-      filters: [{ name: 'JSON', extensions: ['json'] }],
-    };
-    const result = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
-    if (result.canceled || !result.filePaths[0]) return null;
-    rememberDirFrom(DialogDirKey.ImportAccountFile, result);
-    return importAgyAccountsFromFile(result.filePaths[0]);
-  });
-  handle(IPC.agyAccountRemove, (_e, id: string) => removeAgyAccount(id));
-  handle(IPC.agyAccountSwitch, (_e, accountId: string) => switchAgyAccount(accountId));
-  handle(IPC.agyQuota, (_e, force?: boolean, cachedOnly?: boolean) => queryAgyQuota(!!force, { cachedOnly: !!cachedOnly }));
-  // 当前活动账号额度 — 只 1 次往返（用量小窗/大窗常显），与扫全账号的 agyQuota 解耦。
-  handle(IPC.agyActiveQuota, (_e, force?: boolean) => queryActiveAgyQuota(!!force));
   // omp Claude 系列余量 — 调 `omp usage --json --provider google-antigravity`，无需活跃会话。
   handle(IPC.ompQuota, (_e, force?: boolean) => queryOmpQuota(!!force));
 
@@ -1057,7 +1019,6 @@ export function registerIpc(
     race.updateRole(raceId, role, cfg),
   );
   handle(IPC.raceRetryRacer, (_e, raceId: string, role: RaceRole) => race.retryRacer(raceId, role));
-  handle(IPC.raceRetryRacerIfMissing, (_e, raceId: string, role: RaceRole) => race.retryRacerIfMissing(raceId, role));
   handle(IPC.raceRevokeAdopt, (_e, raceId: string) => race.revokeAdopt(raceId));
   handle(IPC.raceRerunJudge, (_e, raceId: string) => race.rerunJudge(raceId));
   handle(IPC.raceEliminate, (_e, raceId: string, role: RaceRole) => race.eliminateRacer(raceId, role));

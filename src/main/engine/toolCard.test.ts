@@ -164,7 +164,7 @@ describe('toolCard · buildToolCard', () => {
     expect(read!.title).toBe('pwsh -Command "echo hi"');
   });
 
-  it("cleanTitle 'never'：完全不清（opencode/antigravity 现状）", () => {
+  it("cleanTitle 'never'：完全不清（opencode 现状）", () => {
     const ev = buildToolCard({ ...base, title: 'pwsh -Command "echo hi"', toolKind: 'execute' }, { cleanTitle: 'never' });
     expect(ev!.title).toBe('pwsh -Command "echo hi"');
   });

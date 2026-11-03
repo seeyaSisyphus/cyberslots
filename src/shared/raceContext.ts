@@ -56,8 +56,6 @@ export interface RaceSessionHandover {
   handover: { channel: 'text'; seed: string } | { channel: 'native-file'; engineSessionId: string } | { channel: 'native-pending' };
   /** 首回合前的上下文占用估算（按真实交接通道计算）。 */
   seedTokens: number;
-  /** 文本视觉桥已转写成功的图片路径，防止首条 prompt 再转写一次。 */
-  textedImages?: string[];
 }
 
 /** 远程不可信载荷的窄解析；坏配方不猜选择，回退既有 contextSeed 口径。 */

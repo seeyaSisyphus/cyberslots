@@ -30,7 +30,6 @@
 | BP-SHARED-001 | 按码元截断劈开 UTF-16 代理对，孤立代理项毒死 codex 整行 | 1 | shared | 走 `@shared/text` 的 `cutEnd`/`cutText`/`cutTail`；侧车成对写出 | ✅ 契约 456 | 2026-10-30 |
 | BP-RACE-001 | 双端赛马终局/续跑判据各自手写，同一场次两端结论相反 | 1 | race | 判据收口 `@shared/race` + `raceRoleState` | ✅ 契约 250 | 2026-10-22 |
 | BP-RACE-002 | 墙钟/负载敏感断言在满载或插桩下随机假红，CI 红得没有信息量 | 5 | race | 假时钟/固定时间戳 + 墙钟断言取区间 + 显式 ≥60s 预算与有界轮询 | ✅ 单测锚点 | 2026-11-02 |
-| BP-BROWSER-001 | 工具服务 body 上限按域不同，vision dataUrl 被 64KB 拦截 | 1 | browser | 每域 `maxBodyBytes`（vision 32MB / 其余 64KB） | ✅ 单测锚点 | 2026-10-22 |
 | BP-BROWSER-002 | 串行化 registry 的 transition 内重入自身，失败清理变永久死锁 | 1 | browser | 失败清理走 `stopCurrent`，禁止 transition 内重入；补 start reject 重试用例 | ✅ 单测锚点 | 2026-10-26 |
 | BP-BROWSER-003 | response 先到 request 迟到被误判重定向，响应面被清空 | 1 | browser | `partial` + 无 `redirectResponse` 走同跳补全，不递增 hop | ✅ 单测锚点 | 2026-10-26 |
 | BP-BROWSER-004 | 重定向同 requestId 只按 id 记结束/正文，新 hop 继承旧状态 | 1 | browser | 结束标记与异步回填按 `(id,hop)`，续跳整幅替换 | ✅ 单测锚点 | 2026-10-26 |
@@ -45,8 +44,8 @@
 | BP-UI-006 | 弹层卡片自身 transform 动画结束，整片重光栅闪一下 | 1 | ui | 位移迁全视口常驻 will-change:transform 轨道，卡片只保 opacity | ✅ 结构锚点/CDP | 2026-10-26 |
 | BP-UI-007 | 中止后已停止下方残留半截 Working…，公告又误开在途 | 2 | ui | 尾行重绘与渲染共用真实可见性；会话公告不重开在途 | ✅ 单测锚点 | 2026-10-27 |
 | BP-UI-008 | TopRails 门控误收未呈现项，无内容时外框塌陷为 2px 灰线 | 1 | ui | railsActive 剔除未呈现项 + 外框挂载 empty:hidden 双重防御 | ✅ 单测锚点 | 2026-10-28 |
+| BP-UI-009 | 未就绪表单用 absolute 遮罩覆盖，内部控件 z-index 未 isolate 穿透显形 | 1 | ui | 等待态改条件分支渲染（`loading ? <BrandHero /> : <Form />`）+ 控件容器加 `isolate` | ✅ 单测锚点 | 2026-10-30 |
 | BP-UI-010 | 离场/防抖定时器在卸载或宿主能力缺失后仍执行，迟到回调污染状态 | 2 | ui | 定时器句柄 `useRef` + 卸载 cleanup；调宿主 API 前 `typeof fn === 'function'` | ✅ 单测锚点 | 2026-11-02 |
-| BP-UI-011 | steer 快照落地后钉底重复写状态，React #185 整页崩 | 1 | ui | 滚动镜像状态只由 scroll 事件写；钉底 effect 只写 scrollTop | ✅ 契约 221 + 单测锚点 | 2026-11-03 |
 
 ## 归档
 
@@ -55,4 +54,3 @@
 | ID | 症状 | 次数 | 归档日期 | 备注 |
 |---|---|---|---|---|
 | BP-UI-001 | early return/条件块内调用 Hook，React #310 整树黑屏 | 1 | 2026-11-03 | `hooks-guard` 静态门禁长期覆盖（2026-08-27 至今未复发），已由门禁永久拦截 |
-| BP-UI-009 | 未就绪表单用 absolute 遮罩覆盖，内部控件 z-index 未 isolate 穿透显形 | 1 | 2026-11-03 | 等待态改条件分支渲染已成契约 90 + 单测锚点长期覆盖（2026-10-30 后未复发） |

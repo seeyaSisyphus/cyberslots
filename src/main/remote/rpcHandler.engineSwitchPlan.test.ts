@@ -24,7 +24,6 @@ vi.mock('../config/engineConfigs', () => ({
     opencode: { installed: true },
     // ⚠ 夹具必须带 omp 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
     'omp': { installed: true },
-    antigravity: { installed: true },
     claude: { installed: true },
     dsh: { installed: false },
     // Pi 快照（EngineConfigsSnapshot 是 Record<EngineId,…>：夹具补格，缺失即 TypeError）。

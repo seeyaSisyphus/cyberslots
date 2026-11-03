@@ -25,7 +25,9 @@ import { LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import { log } from '../log/logger';
 import { writeFileAtomic } from '../util/atomicFile';
 
-/** 台账 engine 维度：真引擎 + 主进程直连 API 调用源（视觉转写/标题生成）。 */
+/** 台账 engine 维度：真引擎 + 主进程直连 API 调用源（标题生成）。
+ *  `'vision'` 是**历史只读**字面量：视觉转写子系统已移除，不再产生新行，但
+ *  既有台账里的视觉行仍需可解析、且不得被当成未知引擎漏出/误入引擎桶。 */
 export type LedgerEngineId = EngineId | 'vision' | 'titlegen';
 
 

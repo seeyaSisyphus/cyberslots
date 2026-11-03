@@ -59,7 +59,6 @@ function makeSM(opts?: { kimiExternal?: boolean }): {
     cnyRate: 7.2,
     workspaces: [] as unknown[],
     engineDefaults: {},
-    vision: { enabled: false, targets: [] },
     subagentRoles: {},
     kimiSubagentModel: undefined as { model: string; force: boolean } | undefined,
   };

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -19,12 +19,12 @@ function makeRecorder(): { recorder: DirectUsageRecorder; file: string } {
 describe('DirectUsageRecorder', () => {
   it('同源多次记录：单条目多行、turnId 单调、questions=0、calls=1', async () => {
     const { recorder } = makeRecorder();
-    await recorder.record('vision', 'glm-4v', { prompt_tokens: 100, completion_tokens: 20 });
-    await recorder.record('vision', 'glm-4v', { prompt_tokens: 50, completion_tokens: 8, prompt_tokens_details: { cached_tokens: 30 } });
+    await recorder.record('titlegen', 'glm-4v', { prompt_tokens: 100, completion_tokens: 20 });
+    await recorder.record('titlegen', 'glm-4v', { prompt_tokens: 50, completion_tokens: 8, prompt_tokens_details: { cached_tokens: 30 } });
     const entries = recorder.entries();
     expect(entries).toHaveLength(1);
-    expect(entries[0]!.sessionId).toBe('__vision__');
-    expect(entries[0]!.engine).toBe('vision');
+    expect(entries[0]!.sessionId).toBe('__titlegen__');
+    expect(entries[0]!.engine).toBe('titlegen');
     expect(entries[0]!.rows).toHaveLength(2);
     const [first, second] = entries[0]!.rows;
     expect(first!.turnId).toBeLessThan(second!.turnId!);
@@ -37,20 +37,30 @@ describe('DirectUsageRecorder', () => {
     expect(second!.cached).toBe(30);
   });
 
-  it('双源互不干扰：vision 与 titlegen 各自独立条目与计数', async () => {
-    const { recorder } = makeRecorder();
-    await recorder.record('titlegen', 'deepseek-chat', undefined);
-    await recorder.record('vision', 'qwen-vl', { prompt_tokens: 1 });
-    const entries = recorder.entries().sort((a, b) => a.sessionId.localeCompare(b.sessionId));
-    expect(entries.map((e) => e.sessionId)).toEqual(['__titlegen__', '__vision__']);
+  it('历史台账：早期视觉转写写入的 engine:vision 行仍可读取（只读兼容，不再产生新行）', () => {
+    const { recorder, file } = makeRecorder();
+    writeFileSync(
+      file,
+      JSON.stringify([
+        {
+          sessionId: '__vision__',
+          engine: 'vision',
+          rows: [{ ts: 1, turnId: 1, calls: 1, input: 10, output: 2, cached: 0, model: 'glm-4v' }],
+        },
+      ]),
+    );
+    const entries = recorder.entries();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]!.engine).toBe('vision');
+    expect(entries[0]!.rows[0]!.input).toBe(10);
   });
 
   it('重启模拟：新实例从持久化最大 turnId 之后续计（防撞号丢行）', async () => {
     const { recorder, file } = makeRecorder();
-    await recorder.record('vision', 'glm-4v', { prompt_tokens: 1 });
-    await recorder.record('vision', 'glm-4v', { prompt_tokens: 2 });
+    await recorder.record('titlegen', 'glm-4v', { prompt_tokens: 1 });
+    await recorder.record('titlegen', 'glm-4v', { prompt_tokens: 2 });
     const reborn = new DirectUsageRecorder(file);
-    await reborn.record('vision', 'glm-4v', { prompt_tokens: 3 });
+    await reborn.record('titlegen', 'glm-4v', { prompt_tokens: 3 });
     expect(reborn.entries()[0]!.rows).toHaveLength(3);
     const ids = reborn.entries()[0]!.rows.map((r) => r.turnId);
     expect(new Set(ids).size).toBe(3);

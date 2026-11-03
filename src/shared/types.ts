@@ -22,7 +22,7 @@ import type { SkillProposalsView } from './skillProposal';
 // id 永久稳定（进会话元数据/设置/赛马角色/远端协议）。2026-10-21 由 `omp-rpc` 正名而来
 // —— 旧值只作为**存量数据/旧客户端**的兼容别名存在（`LEGACY_ENGINE_ID_OMP_RPC`），
 // 新代码一律不再产出。
-export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh' | 'pi';
+export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'claude' | 'dsh' | 'pi';
 
 /** Codex multi-agent 运行时版本（resolveCodexMultiAgentVersion 的三态结果）。 */
 export type CodexMultiAgentVersion = 'v2' | 'v1' | 'off';
@@ -134,7 +134,6 @@ export const ENGINE_LABELS: Record<EngineId, string> = {
   kimi: 'Kimi Code',
   opencode: 'opencode',
   omp: 'Oh My Pi',
-  antigravity: 'Antigravity',
   claude: 'Claude Code',
   dsh: 'DeepSeek Harness',
   pi: 'Pi',
@@ -148,7 +147,6 @@ export const ENGINE_SHORT_LABELS: Record<EngineId, string> = {
   opencode: 'opencode',
   // 空间敏感位也给全名「Oh My Pi」（8 字符，放得下）；品牌名不缩写。
   omp: 'Oh My Pi',
-  antigravity: 'Antigravity',
   claude: 'Claude Code',
   dsh: 'DSH',
   pi: 'Pi',
@@ -198,7 +196,7 @@ export function engineLabel(id: EngineId, opts?: { short?: boolean }): string {
 
 /** browser/computer 工具（每会话 MCP 注入）的引擎支持矩阵 —— 与主进程
  *  SessionManager.buildAdapter 的 logDegraded 分支保持同步：kimi 走唯一的 KAP
- *  通道，无注入面；opencode/antigravity/dsh 亦无注入面。
+ *  通道，无注入面；opencode/dsh 亦无注入面。
  *  注意：此矩阵只管 cyberslots 自家工具的挂载——引擎自身配置文件
  * （mcp.json / ~/.codex / opencode.json）里的 MCP 由引擎自己加载，不受影响。 */
 export type McpToolSupport = 'supported' | 'unsupported';
@@ -210,7 +208,6 @@ export const MCP_TOOL_SUPPORT: Record<EngineId, McpToolSupport> = {
   // 直连，见 `src/main/engine/omp/hostToolsBridge.ts`）——RPC 面没有 ACP 的
   // `mcpServers` 字段，注入面换桥但**支持**。
   'omp': 'supported',
-  antigravity: 'unsupported',
   claude: 'supported',
   dsh: 'unsupported',
   // Pi 核心**有** MCP（1.4.0 起 `@earendil-works/pi-mcp` + codemode）：配置面是
@@ -236,7 +233,6 @@ export const PLAN_MODE_SUPPORT: Record<EngineId, boolean> = {
   //（`plan.update` 仍按 native 表态，见 `@shared/engineCapabilities`）。引擎级不支持 →
   // UI Plan 入口隐藏（不是置灰）。
   'omp': false,
-  antigravity: true,
   claude: true,
   dsh: false,
   // Pi 核心没有 plan 模式（无 plan 通道、无只读沙箱）：Plan 轴整体隐藏（不是置灰）。
@@ -312,7 +308,7 @@ export interface PromptDeliveryResult {
   /** 中止时该条用户消息是否曾落库（落库即回滚，供调用方如实记账）。 */
   persisted?: boolean;
   /** 中止发生的阶段（判别用）。 */
-  phase?: 'runtime' | 'marking' | 'vision' | 'history' | 'appended';
+  phase?: 'runtime' | 'marking' | 'appended';
 }
 
 /** 自动发送被安全门拦截的错误哨兵（嵌在 Error.message 里，主/渲染层据此识别）。 */
@@ -745,7 +741,7 @@ export interface ToolCallContent {
   background?: boolean;
   /** 跟踪能力（跨引擎通用）：本应用**会不会**收到该子代理的终态事件。
    *  缺省 = 'live'（凡打 background 的生产者都保证有后续终态事件，见上）；
-   *  'detached' = 引擎协议面没有逐任务终态事件（如 antigravity headless 的
+   *  'detached' = 引擎协议面没有逐任务终态事件（如 headless 引擎的
    *  invoke_subagent），本应用只能确认「已派发」—— 卡面据此渲染中性微标，
    *  绝不让它看起来「会等到结果」。与 receipt 正交：receipt 说这段文字是什么，
    *  本字段说这个任务能不能被跟踪。 */
@@ -2169,15 +2165,6 @@ export interface EngineSwitchFit {
    *  单列是因为它是本档「信息密度最高的那部分一定在场」的凭据：用户据此判断这次
    *  交接有没有把「另一条会话的结论」带过去。 */
   keptSubagentOutputs: number;
-  /** 本会话历史含图片且会走视觉桥转写 —— 此时上面这组数字是**上界**，不是恒等值。
-   *
-   *  为什么会有差：预检**刻意不跑转写**（纯测量：零网络、零副作用、可在用户确认前
-   *  随意调用），而 fork 会把转写描述真写进种子，两者共用同一个预算 —— 多出来的
-   *  描述文本会把切点往前推，**实际保留的工具输出只会 ≤ keptToolOutputs**（回执、
-   *  分割线、公告报的是切完的真值，所以会出现「框里说 5 条、分割线说 3 条」）。
-   *  不含图片转写的会话（本字段 false）两条路径逐字符相同，数字恒等。
-   *  true 时**双端文案必须披露这一层**，否则框里那个数会被当成承诺。 */
-  historyImagesBridged: boolean;
   /** 轮内尾部硬截断（正文自身超窗的极端情形）。 */
   truncated: boolean;
 }
@@ -2288,27 +2275,7 @@ export type EngineEvent =
       /** 该条用户消息是否曾在权威消息库中落库（回滚前的状态）。 */
       persisted: boolean;
       /** 中止发生的阶段（判别用；'appended' = 已落库）。 */
-      phase: 'runtime' | 'marking' | 'vision' | 'history' | 'appended';
-    }
-  /** 视觉转写进度（瞬态状态提示，不进消息流、不落盘）——active=true 期间渲染层
-   *  在流末尾显示「正在转写图片 done/total」；active=false 清除。done/total 为
-   *  当条消息图片与历史补注图片两批的合计；转写开始（done=0）即推首帧。
-   *  currentDone/currentTotal、historyDone/historyTotal 为两批各自进度：
-   *  渲染层据此区分「正在转写本次图片」与
-   *  「本次已完成，正在转写历史图片」，并在历史批进行时提供跳过按钮。
-   *  text/imageIndex：流式转写时视觉模型输出的实时快照（第 imageIndex 张图
-   *  已累计的完整文本，0 基），渲染层滚动预览（用户知情）；节流推送。 */
-  | {
-      type: 'vision.progress';
-      active: boolean;
-      done: number;
-      total: number;
-      currentDone?: number;
-      currentTotal?: number;
-      historyDone?: number;
-      historyTotal?: number;
-      imageIndex?: number;
-      text?: string;
+      phase: 'runtime' | 'marking' | 'appended';
     }
   /** 主进程侧 prompt 投递在途（cron/赛马/回退重放等非渲染层来源）——收到消息到
    *  真正下发引擎之间可能隔着引擎启动与视觉转写（数十秒），期间渲染层据此把
@@ -2671,7 +2638,7 @@ export type McpTransport =
   | { type: 'sse'; url: string; headers: Record<string, string> }
   | { type: 'streamableHttp'; url: string; headers: Record<string, string> };
 
-/** MCP 条目可投影的引擎（opencode/antigravity 无注入面，不入集；kimi 仅 ACP
+/** MCP 条目可投影的引擎（opencode 无注入面，不入集；kimi 仅 ACP
  *  通道有注入面）。启用一律为 per-engine 显式布尔 —— 新引擎接入时存量条目
  *  默认不挂载，不静默扩权。 */
 export type McpEngineId = 'codex' | 'kimi' | 'omp' | 'claude' | 'pi';
@@ -2716,7 +2683,7 @@ export interface McpServerEntry {
    *  只读展示、不参与注册表投影计算（投影仍由 BrowserService/ComputerService
    *  原链路产生），browserUse/computerUse flag 是其启停的唯一事实源。
    *  持久化里的 builtin 条目不信任（migrate 剔除；读取时按 flag 现合成）。 */
-  builtin?: 'browser' | 'computer' | 'vision';
+  builtin?: 'browser' | 'computer';
   /** 工具级黑名单（字段先行；Phase 3 与工具清单缓存一起生效）。 */
   disabledTools?: string[];
   /** 最近一次连接测试状态（设置页测试按钮维护）。 */
@@ -2729,20 +2696,6 @@ export interface McpServerEntry {
   tools?: McpToolInfo[];
 }
 
-/** 视觉 MCP 引擎目标：引擎 + 模型名单（设置页从该引擎 catalog 勾选；空名单 = 不生效，
- *  不选就是没有，而非全部模型）。
- *  全按用户配置执行：勾选引擎且名单非空 = 挂载 cyberslots-vision MCP + 允许自动转写；
- *  模型名单 = 自动转写白名单（MCP server 注入是引擎级，无法按模型区分）。 */
-export interface VisionTarget {
-  engine: EngineId;
-  /** 勾选的目录模型 slug（运行时 matchVisionModel 精确匹配）。空数组 = 该目标不生效。 */
-  models: string[];
-  /** 转写失败策略：note = 图片退化为路径附注并提示（不污染会话）；
-   *  block = 阻止该条消息发送（用户明确失败必须可见）。 */
-  onError: 'note' | 'block';
-}
-
-/** 视觉 MCP（Vision Bridge）配置 —— 全按用户配置执行，不做模型能力自动猜测。 */
 /** 文档附件处理模式：auto = 按引擎/模型能力自动判定；native = 强制走引擎
  *  原生附件通道；extract = 强制客户端本地提取文本后发送。 */
 export type DocumentAttachmentMode = 'auto' | 'native' | 'extract';
@@ -2768,44 +2721,6 @@ export interface DocumentAttachmentSettings {
   opencodePdf: DocumentAttachmentMode;
   /** 模型级覆盖（按 engine + modelPattern 匹配，优先于上面两个默认值）。 */
   overrides: DocumentModelOverride[];
-}
-
-export interface VisionSettings {
-  /** 总开关（默认关）：开 = 按 targets 挂载 MCP + 命中模型自动转写。 */
-  enabled: boolean;
-  /** OpenAI 兼容视觉端点（默认空 —— 必填，不写死任何厂商；自动补 /v1）。 */
-  baseUrl: string;
-  /** 视觉模型 API key（明文存本机 settings.json；留空回退环境变量 VISION_API_KEY）。 */
-  apiKey: string;
-  /** 视觉模型名（默认空 —— 必填，不写死任何厂商）。 */
-  model: string;
-  /** 图片转写提示词模板（发给视觉模型的指令）。 */
-  prompt: string;
-  /** 单次转写超时 ms（默认 30000）。 */
-  timeoutMs: number;
-  /** 会话级转写总超时 ms（默认 45000）：visionTask + historyNoteTask 共享截止线，
-   *  超限后降级发送（多模态模型保留原图，文本模型保留原文），不阻塞用户。 */
-  deadlineMs: number;
-  /** 图片最长边压缩上限 px（默认 2048，超出先等比压缩再转写）。 */
-  maxSide: number;
-  /** 单次转写最大输出 token（默认 1024，范围 256–4096）。 */
-  maxTokens: number;
-  /** 全局并发转写上限（跨会话共享的信号量；默认 2，范围 1–8）。 */
-  maxConcurrent: number;
-  /** 问题感知转写（默认开）：检测用户文本里的视觉属性关键词（颜色/距离/
-   *  对齐/布局/位置/尺寸），命中时改写转写 prompt 让它针对性输出量化描述。 */
-  queryConditioned: boolean;
-  /** 引擎目标表（自动转写按引擎 + 模型命中执行）。 */
-  targets: VisionTarget[];
-}
-
-/** 设置页「测试连接」结果：用内置 1x1 图片真实走一遍端点/key/模型。 */
-export interface VisionTestResult {
-  ok: boolean;
-  /** 成功/失败耗时 ms。 */
-  ms?: number;
-  /** 失败原因（不包含密钥）。 */
-  error?: string;
 }
 
 /** skill 投影目标：引擎目录 + generic 跨引擎便捷项（~/.agents/skills，
@@ -3145,30 +3060,6 @@ export interface OmpConfigSnapshot {
   error?: string;
 }
 
-/** Antigravity CLI (`agy`) 只读快照（静态探测，不进会话）。永不写入。 */
-export interface AntigravityConfigSnapshot {
-  installed: boolean;
-  version?: string;
-  cliPath?: string;
-  /** cockpit 账号池目录（~/.antigravity_cockpit/accounts）存在性 — 仅展示。 */
-  configPath?: string;
-  configExists?: boolean;
-  error?: string;
-}
-
-/** `agy models` 两列文本解析后的单个模型条目（slug 即 --model 参数值）。 */
-export interface AntigravityModelEntry {
-  slug: string;
-  displayName?: string;
-  /** 思考档位（claude 系支持 low/medium/high；gemini flash slug 已含档位）。 */
-  efforts?: string[];
-}
-
-export interface AntigravityCatalog {
-  models: AntigravityModelEntry[];
-  error?: string;
-}
-
 /** Claude Code CLI (`claude`) 只读快照（静态探测，不进会话）。永不写入 ~/.claude。
  *  认证真源是 CLI 自身（OAuth token / ANTHROPIC_API_KEY），本程序不管理凭据。 */
 export interface ClaudeConfigSnapshot {
@@ -3189,75 +3080,6 @@ export interface ClaudeConfigSnapshot {
    *  deepseek-chat 时，运行时匹配的是 deepseek-chat 而非别名。 */
   actualModels?: Record<string, string>;
   error?: string;
-}
-
-/** 单个 Antigravity 账号（本程序导入池；凭据副本存 userData/agy-accounts.json）。 */
-export interface AgyAccount {
-  id: string;
-  email: string;
-  name?: string;
-  lastUsed?: number;
-  /** 导入时间戳。 */
-  importedAt?: number;
-}
-
-/** 导入池快照 + 当前活动账号。accounts 仅含用户显式导入的账号 —
- *  未导入的 cockpit 账号本程序不列出、不切号、不查额度。 */
-export interface AgyAccountsSnapshot {
-  accounts: AgyAccount[];
-  /** 当前 keyring/google_accounts 侧的活动邮箱。 */
-  active?: string;
-  /** cockpit 侧记录的当前账号 id（活动邮箱匹配不上时的回退）。 */
-  cockpitCurrentId?: string;
-  /** 额度耗尽冷却表：email → blockedUntil（ms 时间戳，纯内存不落盘）。
-   *  仅探测/查询坐实 ≥99.95 耗尽才落入；到期惰性失效（渲染层按时间戳
-   *  自行过滤），真实查询显示恢复即由主进程清除。选号第四道门槛与
-   *  看板「冷却中」占位共用本通道。 */
-  blocked?: Record<string, number>;
-  error?: string;
-}
-
-/** 导入弹层里的 cockpit 候选账号（只读扫描，仅导入时用）。 */
-export interface AgyImportCandidate {
-  id: string;
-  email: string;
-  name?: string;
-  /** 已在导入池中。 */
-  imported: boolean;
-  /** cockpit 账号文件里是否有 refresh_token（无则不可导入）。 */
-  hasToken: boolean;
-}
-
-/** 单个「分组周额度」（Gemini 组 / Claude+GPT 组）。 */
-export interface AgyQuotaGroup {
-  group: string;
-  /** 已用百分比 0–100。 */
-  utilization: number;
-  /** 距周额度重置的剩余秒数。 */
-  resetsInSeconds?: number;
-  /** 组内模型名（展示用）。 */
-  models?: string[];
-}
-
-/** 单个账号的额度查询结果（走 cockpit 链路，与推理解耦）。 */
-export interface AgyQuotaInfo {
-  email: string;
-  accountId: string;
-  ok: boolean;
-  error?: string;
-  groups: AgyQuotaGroup[];
-  queriedAt: number;
-}
-
-/** 「当前活动账号」的额度（用量小窗/大窗常显）。只查 keyring 侧活动账号，
- *  1 次网络往返，区别于 AgyQuotaInfo[]（扫全账号、切号弹窗用）。 */
-export interface AgyActiveQuota {
-  /** 当前活动邮箱（google_accounts.json active）；无则 undefined。 */
-  email?: string;
-  ok: boolean;
-  error?: string;
-  groups: AgyQuotaGroup[];
-  queriedAt: number;
 }
 
 export type OmpModelFamily = 'claude' | 'gemini' | 'openai';
@@ -3315,7 +3137,6 @@ export interface EngineConfigsSnapshot {
   opencode: OpencodeConfigSnapshot;
   /** oh-my-pi 的只读快照（`omp models --json` / `omp usage --json` 等）。 */
   'omp': OmpConfigSnapshot;
-  antigravity: AntigravityConfigSnapshot;
   claude: ClaudeConfigSnapshot;
   dsh: DshConfigSnapshot;
   pi: PiConfigSnapshot;
@@ -3619,7 +3440,7 @@ export interface AppSettings {
   folderPickerStart: FolderPickerStart;
   defaultPermissionMode: PermissionMode;
   /** 新建会话的初始计划模式开关（true = Plan，false = Agent）—— 与
-   *  SessionMeta.planMode 同构，随会话落盘。antigravity 无真 plan（适配器
+   *  SessionMeta.planMode 同构，随会话落盘。无真 plan 的引擎（适配器
    *  仅记账），后续移除该引擎，此处不做特判。 */
   defaultPlanMode: boolean;
   sendKey: 'enter' | 'ctrl-enter';
@@ -3643,24 +3464,6 @@ export interface AppSettings {
    *  **两态语义**：`[]` = 「一个都不隐藏」≠「未配置」（与相邻 `builtinAgentSwitches`
    *  的「空 = 不注入」三态字段刻意相反，见 `@shared/remote` 的 `mergeHiddenModelsDelta`）。 */
   ompHiddenModels: string[];
-  /** antigravity 新会话的默认模型 slug（空 = 用适配器内置默认 claude-sonnet-4-6）。
-   *  仅作用于「未显式选模型」的新会话；已有会话与显式选择不受影响。 */
-  antigravityDefaultModel?: string;
-  /** antigravity 隐藏模型黑名单（slug）。默认全显示，只影响本程序内的
-   *  模型选择器/赛马配置展示 — 不限制 agy 实际可用模型。 */
-  antigravityHiddenModels: string[];
-  /** 额度不足时自动切换 antigravity 账号（默认关）。开启后：回合结束
-   *  后主动检测当前账号余量，低于阈值就换到有 buffer 的账号（普通会话
-   *  静默换、赛马换后 raceResume）；真耗尽报错时作兜底。 */
-  antigravityAutoSwitch: boolean;
-  /** 自动切号 5 小时窗额度阈值（剩余百分比 0–100）。该窗剩余低于此值
-   *  即视为不足；5 小时窗桶小消耗快、最多 5 小时自愈，阈值宜设较高提前预切。 */
-  antigravityQuotaThreshold5h: number;
-  /** 自动切号 7 天窗额度阈值（剩余百分比 0–100）。7 天窗桶大恢复慢，
-   *  同样的剩余百分比可用时长远长于 5 小时窗，阈值宜设较低 —— 否则全池
-   *  账号 7 天窗同时低于阈值时合格集合恒空，自动切彻底失效。
-   *  挑目标账号时要求每个窗剩余都 ≥ 各自阈值（buffer 门槛防拖抽）。 */
-  antigravityQuotaThreshold7d: number;
   /** 引擎选择列表的展示顺序（新建会话、侧栏快捷创建、切换引擎、
    *  赛马角色下拉统一生效）。缺失/非法项由读取端剔除并补全到末尾。 */
   engineOrder: EngineId[];
@@ -3713,12 +3516,6 @@ export interface AppSettings {
   petPos?: { x: number; y: number };
   /** 文档附件处理策略（能力判定 + 用户覆盖 + 失败负缓存）。 */
   documentAttachments: DocumentAttachmentSettings;
-  /** 视觉 MCP（Vision Bridge）：给纯文本模型提供图片转写能力。启用后：
-   *  勾选引擎的会话发图片附件时自动先经视觉模型（默认 MiniMax-M3）转写为
-   *  文字描述再发给引擎；同时把 cyberslots-vision MCP server 注入勾选引擎
-   *  供模型主动看图。baseUrl/apiKey 显式用户配置；apiKey 明文存本机
-   *  settings.json（留空回退环境变量 MINIMAX_API_KEY）。全按用户配置执行。 */
-  vision: VisionSettings;
   /** 内置浏览器（WebContentsView dock + 页面批注）设置组（§11 设置页「浏览器」分类）。 */
   browser: WebBrowserSettings;
   /** 敏感目录权限控制表：命中规则的编辑/删除按 effect 处理（deny 直接拒绝 /

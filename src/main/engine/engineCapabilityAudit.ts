@@ -4,8 +4,8 @@
  * ## 为什么需要它
  *
  * `src/shared/engineCapabilities.ts` 的声明是**静态**的（引擎级能力上限），而实例
- * 实况受 adapter **构造期版本门**影响（claude 旧 CLI 摘 `setGoal`、agy 旧版摘
- * `setGoal`/`controlGoal`）。两者不一致有两种方向：
+ * 实况受 adapter **构造期版本门**影响（claude 旧 CLI 摘 `setGoal`/`controlGoal`）。
+ * 两者不一致有两种方向：
  *
  *   · **声明 ⊇ 实况**（版本门向下修正）：**正常**，不是错误 —— 快照投影会如实
  *     反映「本实例没有该能力」；
@@ -86,7 +86,7 @@ export function auditAdapterCapabilities(
       });
     }
     // 方向 ②：声明 native 但实例无实现 —— 只在**非版本门**情形下才是错误；
-    // 版本门（claude/agy 旧 CLI）造成的缺失是预期降级，故仅当该引擎**无已知版本门**
+    // 版本门（claude 旧 CLI）造成的缺失是预期降级，故仅当该引擎**无已知版本门**
     // 时才记账。已知版本门引擎的清单是显式的（见 VERSION_GATED）。
     if (decl.state === 'native' && !impl && !VERSION_GATED.has(engine)) {
       findings.push({
@@ -119,10 +119,9 @@ export function auditAdapterCapabilities(
  * 不记为声明漂移。
  *
  * 名单来源（实施时逐一核实）：
- *   · claude —— `claudeSupportsGoalCommand(opts.cliEntry)` 为假时摘 setGoal/controlGoal；
- *   · antigravity —— `agySupportsGoalCommand(opts.cliPath)` 为假时同样摘除。
+ *   · claude —— `claudeSupportsGoalCommand(opts.cliEntry)` 为假时摘 setGoal/controlGoal。
  */
-export const VERSION_GATED: ReadonlySet<EngineId> = new Set<EngineId>(['claude', 'antigravity']);
+export const VERSION_GATED: ReadonlySet<EngineId> = new Set<EngineId>(['claude']);
 
 /** 仅供测试：清空去重表。 */
 export function __resetCapabilityAuditDedupe(): void {

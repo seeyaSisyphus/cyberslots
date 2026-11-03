@@ -13,7 +13,6 @@
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { AntigravityAdapter } from '../../src/main/engine/antigravity/AntigravityAdapter';
 import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
 import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
 import { DshAdapter } from '../../src/main/engine/dsh/DshAdapter';
@@ -702,53 +701,6 @@ describe('锚点 · opencode', () => {
 // 其余面（usage / background / compact / ask / thinking / plan / subagent）由
 // `omp` 探针继续覆盖，不因本次移除产生免检格。
 
-// ---------------------------------------------------------------- antigravity
-
-function agy(): { adapter: AntigravityAdapter; as: { handleLine: (l: string, t: number) => void; handleSubagentStep: (s: Json, t: number) => void; goal: unknown }; events: EngineEvent[] } {
-  const events: EngineEvent[] = [];
-  const adapter = new AntigravityAdapter({ cwd: process.cwd(), quietResumeFallback: true }, (e) => events.push(e));
-  const as = adapter as unknown as {
-    handleLine: (l: string, t: number) => void;
-    handleSubagentStep: (s: Json, t: number) => void;
-    goal: unknown;
-  };
-  return { adapter, as, events };
-}
-
-describe('锚点 · antigravity（冻结面：只按现状登记）', () => {
-  it('antigravity.goal：setGoal 起 goal 回合并归一为 goal.update', async () => {
-    const { adapter, as, events } = agy();
-    // goal 态置位后经 emitGoalUpdate 广播（setGoal 的广播出口）。
-    (as as unknown as { goal: unknown }).goal = { objective: 'x', status: 'active', tokensUsed: 0, timeUsedSeconds: 0, rounds: 0 };
-    (adapter as unknown as { emitGoalUpdate: () => void }).emitGoalUpdate();
-    expect(of(events, 'goal.update').length).toBeGreaterThan(0);
-    await adapter.dispose();
-  });
-
-  it('antigravity.goalState：goal 相位变更经 emitGoalUpdate 归一为 goal.update', async () => {
-    const { adapter, as, events } = agy();
-    (as as unknown as { goal: unknown }).goal = { objective: 'x', status: 'active', tokensUsed: 0, timeUsedSeconds: 0, rounds: 0 };
-    (adapter as unknown as { emitGoalUpdate: () => void }).emitGoalUpdate();
-    expect(of(events, 'goal.update').length).toBeGreaterThan(0);
-    await adapter.dispose();
-  });
-
-  it('antigravity.subagentCards：派发帧出子代理卡（bgTracking=detached）', async () => {
-    const { adapter, as, events } = agy();
-    as.handleSubagentStep(
-      {
-        step_index: 3,
-        step_type: 'tool_use',
-        subagent_info: { role: 'Explore', conversation_id: 'conv-1' },
-        tool_info: { name: 'invoke_subagent', parameters: { task: '盘点 shared 层' } },
-      },
-      7,
-    );
-    expect(of(events, 'tool.upsert').some((u) => u.toolKind === 'task')).toBe(true);
-    await adapter.dispose();
-  });
-});
-
 // ---------------------------------------------------------------- claude
 
 function claude(): {
@@ -1262,24 +1214,6 @@ describe('锚点 · emulated 负锚点（证明不产原生面）', () => {
   it('opencode 负锚点：不实现 setSubagentModels（角色经 spawn 配置下发）', () => {
     const { adapter } = opencode();
     expect(adapter.setSubagentModels).toBeUndefined();
-    void adapter.dispose();
-  });
-
-  it('antigravity 负锚点：不实现 steer（走 FIFO 排队降级）', () => {
-    const { adapter } = agy();
-    expect(adapter.steer).toBeUndefined();
-    void adapter.dispose();
-  });
-
-  it('antigravity 负锚点：不实现 fork（走种子重放降级）', () => {
-    const { adapter } = agy();
-    expect(adapter.fork).toBeUndefined();
-    void adapter.dispose();
-  });
-
-  it('antigravity 负锚点：不产 steer.confirmed（引擎无该事件）', () => {
-    const { adapter } = agy();
-    expect(adapter.steerConfirmable).toBeUndefined();
     void adapter.dispose();
   });
 

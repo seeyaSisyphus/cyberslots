@@ -86,7 +86,8 @@ const LEGACY_TRANSIENT_PREFIXES = [
   '⚠ 回退失败：',
   '⚠ 回退失败:',
   '⚠ Undo failed:',
-  // 跳过历史图片转写（chatStore.skipHistoryVision）
+  // 历史遗留：「跳过历史图片转写」toast（该功能已随视觉子系统移除；
+  // 保留前缀只为识别旧消息里已落库的瞬态提示，勿据此恢复功能）
   '⚠ 跳过历史图片转写失败：',
   '⚠ 跳过历史图片转写失败:',
   '⚠ Failed to skip history image transcription:',

@@ -33,35 +33,11 @@ const OPENCODE_ENGINE: EngineId = 'opencode';
 export const CODEX_FALLBACK_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 // 思考档位标签统一由 @shared/format 的 effortLabel 提供（英文口径，刻意不本地化）。
 
-/** antigravity 静态模型清单（slug 取自 `agy models` 实测，见 headless-mode.md）。
- *  adapter 接受任意合法 slug；gemini flash slug 已含档位，claude 系支持 --effort。 */
-const ANTIGRAVITY_MODELS: ModelOption[] = [
-  { value: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6 (Thinking)' },
-  { value: 'claude-opus-4-6-thinking', label: 'Claude Opus 4.6 (Thinking)' },
-  { value: 'gemini-3.1-pro-high', label: 'Gemini 3.1 Pro (High)' },
-  { value: 'gemini-3.6-flash-high', label: 'Gemini 3.6 Flash (High)' },
-  { value: 'gemini-3.6-flash-medium', label: 'Gemini 3.6 Flash (Medium)' },
-  { value: 'gemini-3.5-flash-medium', label: 'Gemini 3.5 Flash (Medium)' },
-];
-const ANTIGRAVITY_CLAUDE_EFFORTS = ['low', 'medium', 'high'];
-
 /** Claude 思考档（/effort 斜杠命令的档位，与 ClaudeAdapter.CLAUDE_EFFORTS 对齐）。 */
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
-/** antigravity slug → 友好显示名（composer 模型选择器 + 设置页默认模型下拉 +
- *  回答信息 tooltip 共用；与 AntigravityAdapter.AGY_MODEL_SLUGS 对齐）。 */
-export const ANTIGRAVITY_LABELS: Record<string, string> = {
-  'claude-sonnet-4-6': 'Claude Sonnet 4.6 (Thinking)',
-  'claude-opus-4-6-thinking': 'Claude Opus 4.6 (Thinking)',
-  'gemini-3.1-pro-high': 'Gemini 3.1 Pro (High)',
-  'gemini-3.6-flash-high': 'Gemini 3.6 Flash (High)',
-  'gemini-3.6-flash-medium': 'Gemini 3.6 Flash (Medium)',
-  'gemini-3.5-flash-medium': 'Gemini 3.5 Flash (Medium)',
-};
-
-/** 静态品牌表（目录缺条目时的兜底）：antigravity 与 claude 的裸 slug 友好名。
- *  **只读引用**既有冻结表 —— antigravity 的清单与文案不在此改写（AGENTS.md 冻结条款）。 */
-const STATIC_LABELS: Readonly<Record<string, string>> = { ...ANTIGRAVITY_LABELS, ...CLAUDE_LABELS };
+/** 静态品牌表（目录缺条目时的兜底）：claude 的裸 slug 友好名。 */
+const STATIC_LABELS: Readonly<Record<string, string>> = { ...CLAUDE_LABELS };
 
 /** 目录条目 → `id → 展示名` 表（缺展示名的条目不進表，回落链继续往下走）。 */
 function catalogLabelMap<T>(
@@ -89,7 +65,7 @@ function kimiAliasGuard(models: readonly KimiConfigModel[] | null | undefined): 
 
 /** 模型 slug → 展示名的统一解析链（Composer 选择器与回答信息 tooltip 共用）：
  *  claude 自定义映射（第三方网关 env）→ codex 目录 displayName → omp 目录
- *  displayName → antigravity/claude 静态表 → 原始 slug。 */
+ *  displayName → claude 静态表 → 原始 slug。 */
 export function modelDisplayLabel(
   engine: EngineId | undefined,
   id: string,
@@ -153,7 +129,7 @@ export function modelDisplayLabel(
       lang,
     });
   }
-  // codex / antigravity / 未指定引擎：codex 目录展示名 → 静态品牌表 → 原 slug。
+  // codex / 未指定引擎：codex 目录展示名 → 静态品牌表 → 原 slug。
   return sharedModelDisplayLabel(id, {
     labels: catalogLabelMap(ctx.codexCatalog, (c) => c.slug, (c) => c.displayName),
     staticLabels: STATIC_LABELS,
@@ -237,11 +213,6 @@ export function enumerateRoleModelOptions(engine: EngineId, src: RoleCatalogSour
       })),
     );
   }
-  if (engine === 'antigravity') {
-    // AGENTS.md Antigravity 冻结：静态清单与文案原样保留，只把黑名单来源切到共享表。
-    const agyHidden = new Set(hidden);
-    return ANTIGRAVITY_MODELS.filter((m) => !agyHidden.has(m.value));
-  }
   if (engine === 'claude') {
     const labels = snap?.claude.modelLabels;
     const opts = CLAUDE_MODELS.map((m) => ({ ...m, label: claudeModelLabel(m.value, labels?.[m.value], lang) }));
@@ -270,15 +241,18 @@ export function enumerateRoleModelOptions(engine: EngineId, src: RoleCatalogSour
       })),
     );
   }
-  // 默认 fallthrough = opencode。
-  return visible(
-    (ocCatalog?.models ?? []).map((m) => ({
-      value: m.slug,
-      label: m.displayName ?? m.modelID,
-      group: m.providerID,
-      groupLabel: m.providerName ?? m.providerID,
-    })),
-  );
+  if (engine === OPENCODE_ENGINE) {
+    return visible(
+      (ocCatalog?.models ?? []).map((m) => ({
+        value: m.slug,
+        label: m.displayName ?? m.modelID,
+        group: m.providerID,
+        groupLabel: m.providerName ?? m.providerID,
+      })),
+    );
+  }
+  // 未知引擎（含已退役但漏归一的旧数据）不落别家目录：返回空集，让 UI 明确无候选。
+  return [];
 }
 
 export interface RoleCatalogs {
@@ -318,7 +292,7 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
     void loadDshCatalog();
   }, [active, loadOpencodeCatalog, loadOmpCatalog, loadDshCatalog, refreshEngineConfigsTracked]);
 
-  // 遵守设置页的隐藏黑名单 — 赛马配置里也不展示被隐藏的 opencode/omp/antigravity 模型。
+  // 遵守设置页的隐藏黑名单 — 赛马配置里也不展示被隐藏的 opencode/omp 模型。
   // 模型列表的隐藏过滤在 `enumerateRoleModelOptions` 内走共享 `hiddenModelSlugs`；
   // 这里的可见集只服务 `defaultModel`（默认值取同一份可见集首项）。
   const hidden = new Set(useChatStore((s) => s.settings?.opencodeHiddenModels) ?? []);
@@ -331,7 +305,6 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
     if (engine === 'codex') return snap?.codex.model ?? snap?.codex.catalogModels?.[0]?.slug ?? '';
     if (engine === 'kimi') return snap?.kimi.defaultModel ?? modelOptions('kimi')[0]?.value ?? '';
     if (engine === 'omp') return ompVisible[0]?.slug ?? '';
-    if (engine === 'antigravity') return 'claude-sonnet-4-6';
     if (engine === 'claude') return 'default';
     // dsh 目录无默认模型字段 — 取目录首项（空目录 = 引擎默认）。
     if (engine === 'dsh') return dshCatalog?.models[0]?.slug ?? '';
@@ -371,11 +344,6 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
       const entry = ompCatalog?.models.find((m) => m.slug === modelId);
       if (entry && entry.reasoning === false) return [];
       return entry?.efforts?.length ? [...OMP_BASE_EFFORTS, ...entry.efforts] : OMP_BASE_EFFORTS;
-    }
-    if (engine === 'antigravity') {
-      // 仅档位独立的 claude 系支持 low/medium/high；gemini flash slug 已含档位、
-      // claude …-thinking slug 同理烧死（实测 --effort 直报 not supported）→ 禁用控件。
-      return /^claude/i.test(modelId) && !/thinking/i.test(modelId) ? ANTIGRAVITY_CLAUDE_EFFORTS : [];
     }
     if (engine === 'claude') {
       // Claude 思考档是运行时 /effort 斜杠命令（适配器回合间热切），

@@ -12,8 +12,7 @@
  *     git checkout（`settings.dshSourceDir`）。对 rc 包做「一键升到 latest」＝ 替用户
  *     追预发布通道；而源码树形态下升全局包是假动作，代管用户检出更越过了本项目
  *     「永不写用户领地」的红线。见 ENGINE_CLI_SPECS 内注释。
- *   · **antigravity** —— 原生安装分发且已按用户决策冻结。
- * 两者的设置页快照 / 版本展示 / 各自的版本闸门照常工作，只是不提供升级动作。
+ * dsh 的设置页快照 / 版本展示 / 各自的版本闸门照常工作，只是不提供升级动作。
  *
  * ## 为什么需要它
  * 本程序早就有版本探测（`cliVersionProbe` / `engineConfigs`）与**以版本为闸的能力门**
@@ -183,12 +182,10 @@ interface SelfUpdater {
 
 interface EngineCliSpec {
   /** 声明的 npm 包名。锚定失败（PATH shim 形态）时用于兜底定位，并用于取 latest。
-   *  原生安装引擎（antigravity）为 undefined —— 它一律不可自动升级。 */
+   *  原生安装引擎为 undefined —— 它一律不可自动升级。 */
   npmPackage?: string;
   /** 解析当前生效的 CLI 启动形态（**不 spawn**，纯路径判定）。 */
   resolve: (settings: AppSettings) => ResolvedSpec;
-  /** 声明「本引擎只用原生分发，永不走 npm」——直接判 unmanaged，不做任何探测。 */
-  nativeOnly?: boolean;
   /** 原生/PATH 形态的委托更新器（npm 全局形态仍走 npm，不用它）。 */
   selfUpdater?: SelfUpdater;
   /** 当前版本读不到时，取最近一次版本探测失败的展示原因。
@@ -329,8 +326,6 @@ const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
   //     越过了本项目「永不写用户领地」的红线（同 ~/.codex、~/.claude 的处理）。
   // dsh 自身的版本闸门（assertDshProtocolVersion / dshNativeHandoverRefusal）与设置页
   // 的 CLI 路径 / 源码目录覆盖照常工作 —— 只是不提供自动升级动作。
-  // antigravity（agy）是原生安装且已按用户决策冻结：既无 npm 包也无升级面。
-  antigravity: { nativeOnly: true, resolve: () => ({ command: 'agy', args: [] }) },
 };
 
 // ------------------------------------------------------------- 锚定（核心）
@@ -1063,7 +1058,7 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
   };
 
   // 无 spec = 本功能**不覆盖**该引擎（如 dsh：未发稳定版 + 常以源码树运行）。
-  // 与 nativeOnly（antigravity：原生安装分发、已冻结）刻意分开报 —— 两者都不给升级
+  // 与「不覆盖该引擎」刻意分开报 —— 两者都不给升级
   // 动作，但原因不同，文案必须如实，不能都推给「原生安装」。
   if (!spec) {
     return {
@@ -1075,17 +1070,6 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
       },
     };
   }
-  if (spec.nativeOnly) {
-    return {
-      info: {
-        ...base,
-        state: 'unmanaged',
-        channel: 'native',
-        reason: L('原生安装分发，本程序不代为升级', 'Native distribution; not upgraded by this app'),
-      },
-    };
-  }
-
   // 解析当前生效形态（纯路径判定，不 spawn）。
   let resolved: ResolvedSpec;
   try {

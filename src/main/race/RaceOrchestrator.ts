@@ -105,10 +105,6 @@ export interface RaceSessionHost {
    *  每轮修复钉在 builder 会话的具体区间上（回看逐轮切分），拿不到就退化为
    *  整条泳道。 */
   prompt(sessionId: string, text: string, effort?: string, attachments?: string[], echoMessageId?: string): Promise<void>;
-  /** 开局首个 prompt 发出前的统一准备钩子（可选；如 agy 账号起跑预检 ——
-   *  对全部 agy 席位统一查一次，不逐席位查）。每次 runPlanning 入口调用，
-   *  实现方自行保证每场仅生效一次、失败不阻塞起跑。 */
-  beforeRacePrompts?(g: RaceGroup): Promise<void>;
   /** 取消会话当前回合（剔除选手时就地叫停其运行中回合）。 */
   cancelTurn(sessionId: string): void;
   /** Inject into a role's active turn. False means the adapter did not accept the steer. */
@@ -276,7 +272,7 @@ export class RaceOrchestrator {
       judgeId,
       withGuard(
         judgeFusePrompt(
-          taskWithRaceContext(g, cfg.engine),
+          taskWithRaceContext(g),
           this.racersOf(g).map((r) => ({
             label: this.racerLetter(r),
             plan: art[this.planKeyOf(r)] ?? '',
@@ -623,44 +619,6 @@ export class RaceOrchestrator {
     }, racer).finally(() => this.retrying.delete(tag));
   }
 
-  /** 额度耗尽切号后的断点续跑：【保留会话 + conversation_id】发「继续」
-   *  让该选手从断点接续（agy 额度小，切号是常规续命操作，不是重做 —— 已烧
-   *  的额度与产出不该作废）。续跑失败（如 conversation db 已被清、断点已脏）
-   *  兜底回退白纸重跑当前阶段。只补跑缺产物的那名选手，不动其余。 */
-  retryRacerIfMissing(raceId: string, role: RaceRole): void {
-    const g = this.groups.get(raceId);
-    if (!g || !raceCommandAllowed(g, { type: 'retryRacer', role }).ok) return;
-    if (!(RACER_ROLES as readonly string[]).includes(role)) return;
-    const racer = role as RacerRole;
-    const key = g.stage === 'planning' ? this.planKeyOf(racer) : this.rebutKeyOf(racer);
-    if (g.artifacts?.[key]) return; // 已有产物（切号期间对手/自己补齐）→ 不重跑
-    const tag = `${raceId}:${racer}`;
-    if (this.retrying.has(tag)) return;
-    this.retrying.add(tag);
-    const sid = g.sessions[racer];
-    this.clearInterrupted(g);
-    void this.safe(raceId, async () => {
-      if (sid) {
-        // 续接模式：不重建会话，agy 下一次 prompt 带 --conversation 续上。
-        try {
-          await this.runRacerTurn(g, racer, sid, key, continuePrompt());
-          this.advanceIfChainDead(g);
-          return;
-        } catch (err) {
-          // 被剔除/被打断是预期内静默退场，不兜底重跑（新链会接管）。
-          const msg = err instanceof Error ? err.message : String(err);
-          if (g.eliminated?.includes(racer) || msg.includes('superseded')) return;
-          log.warn('race', 'quota-resume continue failed, falling back to a fresh re-run', { raceId, racer }, err);
-          delete g.sessions[racer]; // 断点已不可续 → 弃旧会话，走白纸重跑
-        }
-      }
-      // 兜底白纸重跑（无会话可续 / 续接失败）。
-      const sessionId = await this.ensureRole(g, racer);
-      await this.runRacerTurn(g, racer, sessionId, key, this.racerStagePrompt(g, racer), g.stage === 'planning' ? g.attachments : undefined);
-      this.advanceIfChainDead(g);
-    }, racer).finally(() => this.retrying.delete(tag));
-  }
-
   /** 摘掉打断标记（重试/续跑 = 恢复运行），免得链被此路径拉活后
    *  「继续赛马」横幅卡死（resume 的防双发守卫会早退不再清它）。 */
   private clearInterrupted(g: RaceGroup): void {
@@ -923,7 +881,6 @@ export class RaceOrchestrator {
   private async runPlanning(g: RaceGroup): Promise<void> {
     this.chainActive.add(g.id);
     // 开局统一预检（首个 prompt 发出前）：cache-only，失败/无锁直接起跑。
-    await this.host.beforeRacePrompts?.(g);
     const myGen = this.gen.get(g.id) ?? 0;
     const racers = this.racersOf(g);
     const ids = await Promise.all(racers.map((r) => this.ensureRole(g, r)));
@@ -995,7 +952,7 @@ export class RaceOrchestrator {
     }
     // 从对话中发起时可携带用户摘录 —— 仅作背景资料注入规划回合。
     // 分发面（选手/裁判/初审收，执行与审计不收）见 taskWithSeed 的契约说明。
-    return withGuard(planPrompt(taskWithRaceContext(g, cfg.engine)), this.needsGuard(role, cfg));
+    return withGuard(planPrompt(taskWithRaceContext(g)), this.needsGuard(role, cfg));
   }
 
   /** ✂ 剔除选手（标记式，不删数据）：仅三人及以上在场且裁判选
@@ -1049,7 +1006,7 @@ export class RaceOrchestrator {
     let out: string;
     try {
       // 自动重试发「继续」断点续跑而非重发整段指令：选手阶段提示词还在
-      // 引擎会话里，模型侧瞬时错（agy 的 agent error 高发）接着断点干即可。
+      // 引擎会话里，模型侧瞬时错接着断点干即可。
       out = await this.runTurnWithRetry(g, sessionId, text, cfg, continuePrompt(), attachments);
     } catch (err) {
       // 回合进行中被剔除，或被主动打断（剔除唤醒/重跑规划叫停）
@@ -1169,7 +1126,7 @@ export class RaceOrchestrator {
         g,
         sessionId,
         withGuard(
-          preJudgePrompt(taskWithRaceContext(g, cfg.engine), racers, (g.eliminated ?? []).map((r) => this.racerLetter(r))),
+          preJudgePrompt(taskWithRaceContext(g), racers, (g.eliminated ?? []).map((r) => this.racerLetter(r))),
           this.needsGuard('preJudge', cfg),
         ),
         cfg,
@@ -1555,7 +1512,7 @@ export class RaceOrchestrator {
 
   /** 瞬时错误自动重试（用户主动中止/打断/剔除不重试 —— 对被剔者重发
    *  prompt 是灾难）；连续失败才上浮 race.error 交给用户。
-   *  retryText 非空时重试改发它而不是原指令 —— 断点续跑（agy 高频的
+   *  retryText 非空时重试改发它而不是原指令 —— 断点续跑（引擎高频的
    *  "Agent execution terminated" 模型侧瞬时错是主要受众）：会话上下文
    *  还在引擎侧，发「继续」让模型接着断点干，比重发整段指令从头再跑省
    *  token 且不丢已完成的半段产物。续跑便宜且幂等 → 给 2 次续跑机会
@@ -1673,11 +1630,11 @@ export class RaceOrchestrator {
     });
   }
 
-  /** kimi/agy/dsh 的只读角色需要提示词护栏（kimi/agy 没有只读沙箱；dsh minimal
+  /** kimi/dsh 的只读角色需要提示词护栏（kimi 没有只读沙箱；dsh minimal
    *  虽只剩受沙箱约束的持久 shell，但赛马泳道没有审批操作区、以 auto 自动批准
    *  跑，靠 READONLY_GUARD 兑底）。注意 dsh 的只读角色自 2026-09-30 起**已放开可选**
    *  （不再有 UI 层 Builder-only 前置闸），护栏是它们唯一的只读约束来源。 */
-  /** 判据单一真源即 `readOnlyMode`：不进 plan 的引擎（kimi/agy/dsh/omp）
+  /** 判据单一真源即 `readOnlyMode`：不进 plan 的引擎（kimi/dsh/omp）
    *  必须挂提示词护栏 —— 漏一处 = 只读角色既不进 plan 也不挂护栏（无任何只读约束）。 */
   private needsGuard(role: RaceRole, cfg: RaceRoleConfig): boolean {
     return role !== 'builder' && readOnlyMode(cfg.engine).planMode === false;

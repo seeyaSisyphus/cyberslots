@@ -18,7 +18,6 @@ const mockChat = vi.hoisted(() => ({
   sessions: [{ id: 's1', status: 'running' as const }],
   sending: {},
   dispatching: {},
-  visionProgress: {},
   settings: {},
   undoing: {},
 }));
@@ -185,7 +184,7 @@ describe('thinking expand survives activity collapse', () => {
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[user('u1', 1), doneTool, oldThought, finishedTool, finishedThought]} />);
     });
-    expect(container.textContent).toContain('Explored 2 files');
+    expect(container.textContent).toContain('Read 2 files');
     expect(container.textContent).toContain('OLD REASONING BODY');
   });
 
@@ -197,7 +196,7 @@ describe('thinking expand survives activity collapse', () => {
     const { container, root } = await mount(<MessageList sessionId="s1" messages={initial} />);
 
     // 完成态摘要：先展开摘要，再展开其中已结束的思考。
-    clickButtonWithText(container, 'Explored 1 file');
+    clickButtonWithText(container, 'Read 1 file');
     clickButtonWithText(container, 'Thought for 1s');
     expect(container.textContent).toContain('OLD REASONING BODY');
 
@@ -213,7 +212,7 @@ describe('thinking expand survives activity collapse', () => {
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[...initial, finishedThought]} />);
     });
-    expect(container.textContent).toContain('Explored 1 file');
+    expect(container.textContent).toContain('Read 1 file');
     expect(container.textContent).toContain('OLD REASONING BODY');
   });
 
@@ -316,7 +315,7 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
     expect(text).not.toContain('2 agent queries');
   });
 
-  it('与 read / execute 混组：摘要按类别计数，展开组见 ListAgents 行', async () => {
+  it('与 read / execute 混组：折叠只报 3 tool calls，展开出分类明细并见 ListAgents 行', async () => {
     const { container } = await mount(
       <MessageList
         sessionId="s1"
@@ -324,9 +323,12 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
       />,
     );
     const text = container.textContent ?? '';
-    // 共享真源：commands 有值时首段 Ran，其后裸词（含 agent query 计数）。
-    expect(text).toContain('Ran 1 command · 1 file · 1 agent query');
-    clickButtonWithText(container, 'Ran 1 command');
+    // 共享真源：多类别折叠只报真实调用数，分类留给展开态（端内不拼接）。
+    expect(text).toContain('3 tool calls');
+    expect(text).not.toContain('Ran 1 command');
+    clickButtonWithText(container, '3 tool calls');
+    expect(container.textContent).toContain('1 command · 1 file read · 1 agent query');
+    expect(container.querySelector('[data-activity-breakdown]')).toBeTruthy();
     expect(container.textContent).toContain('Listed');
     expect(container.textContent).toContain('1 agent · 3 peers');
   });
@@ -343,9 +345,11 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
         ]}
       />,
     );
-    // 摘要按工具调用条数计（summarizeActivity）：两个 ListAgents = 2 agent queries。
-    expect(container.textContent).toContain('Explored 1 file · 2 agent queries');
-    clickButtonWithText(container, 'Explored 1 file');
+    // 摘要按工具调用条数计（summarizeActivity）：read + 两个 ListAgents = 3 次调用；
+    // 展开态按唯一文件 + agent 调用数出分类。
+    expect(container.textContent).toContain('3 tool calls');
+    clickButtonWithText(container, '3 tool calls');
+    expect(container.textContent).toContain('1 file read · 2 agent queries');
     expect(container.querySelectorAll('[data-snapshot-run]').length).toBe(1);
     expect(container.textContent).toContain('×2');
   });
@@ -445,12 +449,13 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
     const { container } = await mount(
       <MessageList sessionId="s1" messages={[user('u1', 1), imageTool, readTool('r1', 1, 'completed', 1000)]} />,
     );
-    // 图片工具与 read 合并成同一个活动组摘要；图片单独计数（不冒充 file）。
-    expect(container.textContent).toContain('Explored 1 file · 1 image');
+    // 图片工具与 read 合并成同一个活动组：折叠态只报真实调用数，展开后才出分类明细。
+    expect(container.textContent).toContain('2 tool calls');
     // 折叠态不得露出缩略图（这正是 2026-11-03 用户截图报障的「图片单独放到外面」）。
     expect(container.querySelector('img')).toBeNull();
-    // 展开组：行可见 + 行内常驻图片标识（不展开行也知道里面有图）。
-    clickButtonWithText(container, 'Explored 1 file · 1 image');
+    // 展开组：分类明细单独计数（图片不冒充 file）+ 行内常驻图片标识。
+    clickButtonWithText(container, '2 tool calls');
+    expect(container.querySelector('[data-activity-breakdown]')?.textContent).toBe('1 file read · 1 image');
     expect(container.textContent).toContain('read_image');
     expect(container.querySelector('[data-tool-images]')).toBeTruthy();
     expect(container.querySelector('img')).toBeNull();
@@ -557,10 +562,11 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
     expect(container.textContent).toContain('Worked');
     expect(container.querySelector('img')).toBeNull();
     clickButtonWithText(container, 'Worked');
-    // 摘要按「命令 + 图片」计数，不再把图片冒充 file。
-    expect(container.textContent).toContain('Ran 1 command · 1 image');
+    // 折叠态只报真实调用数；展开分类按「命令 + 图片」计数，不再把图片冒充 file。
+    expect(container.textContent).toContain('2 tool calls');
     expect(container.querySelector('img')).toBeNull();
-    clickButtonWithText(container, 'Ran 1 command · 1 image');
+    clickButtonWithText(container, '2 tool calls');
+    expect(container.querySelector('[data-activity-breakdown]')?.textContent).toBe('1 command · 1 image');
     expect(container.querySelector('[data-tool-images]')).toBeTruthy();
     clickButtonWithText(container, 'read_image');
     expect(container.querySelector('img')).toBeTruthy();

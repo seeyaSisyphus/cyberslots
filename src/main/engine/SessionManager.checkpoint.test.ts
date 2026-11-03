@@ -48,7 +48,6 @@ function makeSM(): SessionManager {
         workspaces: [],
         errorRetry: { enabled: false },
         notifications: {},
-        vision: { enabled: false, targets: [], deadlineMs: 90_000, timeoutMs: 45_000 },
       }),
     } as never,
     {} as never,

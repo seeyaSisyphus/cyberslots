@@ -412,7 +412,7 @@ function TurnStats({
   const { isCopied, copy: copyText } = useCopyFeedback();
   const [infoOpen, setInfoOpen] = useState(false);
   const u = msg.usage;
-  // omp/antigravity 透传 API 原始语义：inputTokens 不含缓存命中，
+  // omp 透传 API 原始语义：inputTokens 不含缓存命中，
   // cachedInputTokens 单列。回合统计行也必须走 usageSummary 的归一
   // 口径（cached > rawInput 时 input = rawInput + cached），否则会出现
   // 缓存率 >100%（例：cached 88320 / rawInput 8669 = 1018.8%）。

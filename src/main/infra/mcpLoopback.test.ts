@@ -28,7 +28,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const logger = vi.hoisted(() => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }));
 vi.mock('../log/logger', () => ({ log: logger }));
 
-import { MCP_CALL_BODY_MAX, VISION_CALL_BODY_MAX, McpLoopback, type McpLoopbackCfg } from './mcpLoopback';
+import { MCP_CALL_BODY_MAX, McpLoopback, type McpLoopbackCfg } from './mcpLoopback';
 
 const SERVER_NAME = 'cyberslots-browser';
 const MANIFEST = JSON.stringify([
@@ -112,9 +112,8 @@ afterEach(async () => {
 });
 
 describe('loopback HTTP 出口', () => {
-  it('域上限口径：browser/computer 64KB、vision 32MB（vision 大 body 的常量锚点）', () => {
+  it('域上限口径：browser/computer 共用 64KB（vision 域与其 32MB 特例已随子系统移除）', () => {
     expect(MCP_CALL_BODY_MAX).toBe(64 * 1024);
-    expect(VISION_CALL_BODY_MAX).toBe(32 * 1024 * 1024);
   });
 
   it('GET /health 无需鉴权返回在线，并落盘 endpoint.json（脚本现读的端口真源）', async () => {
@@ -214,34 +213,6 @@ describe('loopback HTTP 出口', () => {
     });
     expect(r.status).toBe(500);
     expect(JSON.parse(r.body)).toEqual({ error: 'boom' });
-  });
-
-  it('★ vision scope：约 1MB 的 dataUrl body 能送达工具出口（32MB 上限回归）', async () => {
-    const onCall = vi.fn(async (_sessionId: string, _name: string, args: Record<string, unknown>) => ({
-      content: [{ type: 'text' as const, text: `len:${String(args.dataUrl).length}` }],
-    }));
-    const loop = makeLoop({
-      scope: 'vision',
-      serverName: 'cyberslots-vision',
-      maxBodyBytes: VISION_CALL_BODY_MAX,
-      onCall,
-    });
-    await loop.ensure();
-
-    const dataUrl = `data:image/png;base64,${'A'.repeat(1024 * 1024)}`;
-    // 回归锚点：旧实现把 browser/computer 的 64KB 上限套到 vision，这张图
-    // （真实截图量级）会被当超大 body 拒绝。
-    expect(dataUrl.length).toBeGreaterThan(MCP_CALL_BODY_MAX);
-
-    const r = await call(loop.port, {
-      token: tokenOf(loop),
-      client: 'mcp-stdio pid=1',
-      body: JSON.stringify({ sessionId: 's1', name: 'view_image', args: { dataUrl } }),
-    });
-    expect(r.status).toBe(200);
-    expect(onCall).toHaveBeenCalledTimes(1);
-    expect(onCall).toHaveBeenCalledWith('s1', 'view_image', { dataUrl });
-    expect(JSON.parse(r.body)).toEqual({ content: [{ type: 'text', text: `len:${dataUrl.length}` }] });
   });
 
   it('browser scope 64KB 上限仍生效：超长 body 拒绝，onCall 一次都不被调用', async () => {

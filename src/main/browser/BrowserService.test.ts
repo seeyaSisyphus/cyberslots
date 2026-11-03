@@ -1083,7 +1083,7 @@ describe('MCP 注册面（委托 McpLoopback，状态所有权唯一）', () => 
     expect(env.CYBERSLOTS_MCP_TOKEN).toMatch(/^[0-9a-f]{32}$/);
 
     // spec 创建点预热是异步的（fire-and-forget）：等 endpoint.json 落盘再 stop，
-    // 验证出口确实随服务生命周期收口（审计 ②：Browser 与 Computer/Vision 同口径）。
+    // 验证出口确实随服务生命周期收口（审计 ②：Browser 与 Computer 同口径）。
     const endpoint = join(dirname(spec!.args[0]!), 'endpoint.json');
     await vi.waitFor(() => expect(existsSync(endpoint)).toBe(true), { timeout: 5_000 });
 

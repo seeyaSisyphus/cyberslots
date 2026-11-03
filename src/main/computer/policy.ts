@@ -79,7 +79,7 @@ const TARGET_PROPS: Record<string, unknown> = {
   space: {
     type: 'string',
     enum: ['shot', 'screen'],
-    description: "Coordinate space: 'screen' = real desktop pixels (default; tree bbox output, vision measure screen output); 'shot' = pixel coords of the latest screenshot this session (auto-scaled back to the desktop).",
+    description: "Coordinate space: 'screen' = real desktop pixels (default; tree bbox output); 'shot' = pixel coords of the latest screenshot this session (auto-scaled back to the desktop).",
   },
 };
 

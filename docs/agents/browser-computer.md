@@ -20,7 +20,7 @@
     - **note 一次送达档**：`claude`（note 随 `deny message` 喂回）、`kimi`（KAP approvals 的 `feedback` 字段 —— 引擎侧实测 feedback 非空则不 `stopTurn`，把「User rejected the plan. Feedback: …」作为 tool result 喂回同一回合）、`opencode`（reject 附 message）；
     - **纯 custom 档**：`dsh` —— 计划评审是**提问卡**，引擎按 `custom` 判定反馈（`plan-mode` 的 plan-review 分支：`custom !== undefined` 即 keep-planning + feedback），故必须发 `optionId: null` + note（**不得**同时带 selected label）；
     - **应答后补发档**：其余（`omp` 等无 note 通道）—— 先答掉挂起卡结束旧回合，`omp` 还须显式 `session.cancel` 并等状态回落，再带 **nonce** 经忙拒（4009）退避重投 `session.send`；
-    - **正文卡直发档**：`codex` / `opencode` / `antigravity` 的计划是 `planDoc` 正文卡（无挂起卡可否决）—— 退化为发一条批注消息，同样必须带 nonce + 忙拒退避。
+    - **正文卡直发档**：`codex` / `opencode` 的计划是 `planDoc` 正文卡（无挂起卡可否决）—— 退化为发一条批注消息，同样必须带 nonce + 忙拒退避。
 
     **失败绝不静默**：任何一档失败都必须把批注原文还回草稿/输入框并如实 Toast（`planReviewBusy` / `planReviewFailed`）；批注缓存 key 必须含稳定 `sessionId + requestId/msgId`，**严禁用 body 文本作键**。手机端 `MessageBubble.PlanDocCard` 的批注入口必须经**显式门控**（`canReviewPlan`，仅主会话注入）—— 赛马泳道/子代理转录里 `session.send` 会被 4004 拒，批注只会进不可达草稿。
 

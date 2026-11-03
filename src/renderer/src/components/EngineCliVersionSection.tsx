@@ -83,7 +83,6 @@ const DEFAULT_FALLBACK_CHANNEL: Record<EngineId, NonNullable<EngineCliVersionInf
   codex: 'npm',
   opencode: 'npm',
   omp: 'npm',
-  antigravity: 'native',
   claude: 'npm',
   dsh: 'path',
   pi: 'npm',

@@ -32,7 +32,6 @@ type Bridge = {
   sessionSetModel: Mock;
   sessionSetMode: Mock;
   sessionSetPlanMode: Mock;
-  sessionVisionSkipHistory: Mock;
   sessionCompact: Mock;
   sessionMessagesGet: Mock;
 };
@@ -56,7 +55,6 @@ beforeEach(() => {
     sessionSetModel: vi.fn(async () => undefined),
     sessionSetMode: vi.fn(async () => 'default'),
     sessionSetPlanMode: vi.fn(async () => true),
-    sessionVisionSkipHistory: vi.fn(async () => undefined),
     sessionCompact: vi.fn(async () => undefined),
     sessionMessagesGet: vi.fn(async () => []),
   };
@@ -135,16 +133,6 @@ describe('瞬态操作反馈 → Toast（不落消息流）', () => {
     await useChatStore.getState().cancelSession(SID);
 
     expectToastOnly('goal 暂停失败');
-  });
-
-  it('skipHistoryVision：失败 → Toast（历史批仍可再次点击）', async () => {
-    bridge.sessionVisionSkipHistory = vi.fn(async () => {
-      throw new Error('vision busy');
-    });
-
-    await useChatStore.getState().skipHistoryVision(SID);
-
-    expectToastOnly('跳过历史图片转写失败');
   });
 
   it('undoToMessage：失败 → Toast 后仍 rethrow（确认弹窗就地展示 + 瞬态兜底）', async () => {
