@@ -21,6 +21,7 @@ export function ToolImages({ images }: { images?: string[] }): JSX.Element | nul
         <img
           key={i}
           src={src}
+          alt=""
           onClick={() => { if (!controlActive) setZoom(i); }}
           className="h-20 w-20 cursor-zoom-in rounded-md border border-line object-cover"
         />

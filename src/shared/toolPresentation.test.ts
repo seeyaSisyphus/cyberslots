@@ -189,12 +189,14 @@ describe('joinsActivityGroup：唯一入组判定', () => {
     }
   });
 
-  it('后台工具与带图工具不得入组（两条否决条件各自独立）', () => {
+  it('后台工具否决入组；带图工具照常入组（缩略图随行折叠）', () => {
     // 删掉 `!isBackgroundTool(msg)` → 后台 Bash 重新入组（整组永久 active），断言红。
     expect(joinsActivityGroup(tool({ toolKind: 'execute', background: true }))).toBe(false);
     expect(joinsActivityGroup(tool({ toolKind: 'execute', content: { background: true } }))).toBe(false);
-    // 删掉 `!hasToolImages(msg)` → 图片缩略图被组摘要吞掉，断言红。
-    expect(joinsActivityGroup(tool({ toolKind: 'other', content: { images: ['x'] } }))).toBe(false);
+    // 带图工具入组（2026-11-03 用户裁决）：图片改为随工具行折叠，折叠态不露出，
+    // 不再以正文兄弟块打断活动组。改回「带图不入组」→ 下面两条断言红。
+    expect(joinsActivityGroup(tool({ toolKind: 'read', content: { images: ['x'] } }))).toBe(true);
+    expect(joinsActivityGroup(tool({ toolKind: 'other', content: { images: ['x'] } }))).toBe(true);
     // 非后台非带图的命令照常入组（防止把整条判定写成永远 false 的假绿）。
     expect(joinsActivityGroup(tool({ toolKind: 'execute' }))).toBe(true);
   });
@@ -240,7 +242,24 @@ describe('summarizeActivity：只统计 tool_call，thinking 不计入', () => {
       entry('tool_call', { toolKind: 'other', toolName: 'ListAgents' }),
       entry('tool_call', { toolKind: 'other', toolName: 'mcp__x__y' }),
     ]);
-    expect(counts).toEqual({ commands: 1, reads: 2, searches: 1, fetches: 1, agents: 1, others: 1, total: 7, failed: 1 });
+    expect(counts).toEqual({ commands: 1, reads: 2, searches: 1, fetches: 1, agents: 1, images: 0, others: 1, total: 7, failed: 1 });
+  });
+
+  it('★ 带图工具按图片张数单独计数（不并进 files / others）', () => {
+    // 删掉 summarizeActivity 里的 hasToolImages 分支 → read_image 落回 reads，
+    // 摘要变 `1 file`，本用例红（2026-11-03 用户裁决：图片不是文件）。
+    const one = summarizeActivity([
+      entry('tool_call', { toolKind: 'read', toolName: 'read_image', title: 'read_image', content: { images: ['x'] } }),
+    ]);
+    expect(one).toMatchObject({ reads: 0, images: 1, total: 1 });
+
+    // 一次结果多图按**张数**计；同图重复读两次 → 2 images（无路径身份，不误并）。
+    const many = summarizeActivity([
+      entry('tool_call', { toolKind: 'other', toolName: 'mcp_shot', content: { images: ['a', 'b', 'c'] } }),
+      entry('tool_call', { toolKind: 'read', toolName: 'read_image', title: 'read_image', content: { images: ['x'] } }),
+      entry('tool_call', { toolKind: 'read', toolName: 'read_image', title: 'read_image', content: { images: ['x'] } }),
+    ]);
+    expect(many).toMatchObject({ reads: 0, others: 0, images: 5, total: 3 });
   });
 
   it('★ files 按唯一文件计数：同一文件多次读取只算一次（全文 + 任意选择器）', () => {
@@ -311,6 +330,7 @@ const counts = (over: Partial<ActivityCounts>): ActivityCounts => ({
   searches: 0,
   fetches: 0,
   agents: 0,
+  images: 0,
   others: 0,
   total: 0,
   failed: 0,
@@ -319,12 +339,15 @@ const counts = (over: Partial<ActivityCounts>): ActivityCounts => ({
 
 describe('formatActivitySummary：折叠头 / 展开态', () => {
   describe('collapsed（默认）：单类别保留具体短语，多类别只报真实调用数', () => {
-    // 六个类别单出口各自钉住：删掉任一分支 / 改单复数 / 换标签都会红。
+    // 七个计数出口各自钉住：删掉任一分支 / 改单复数 / 换标签都会红。
     const cases: Array<[Partial<ActivityCounts>, string]> = [
       [{ commands: 1, total: 1 }, 'Ran 1 command'],
       [{ commands: 2, total: 2 }, 'Ran 2 commands'],
       [{ reads: 1, total: 1 }, 'Read 1 file'],
       [{ reads: 2, total: 2 }, 'Read 2 files'],
+      // 图片单独成类（2026-11-03）：图片不是 file，单类别仍保留具体短语。
+      [{ images: 1, total: 1 }, 'Explored 1 image'],
+      [{ images: 2, total: 2 }, 'Explored 2 images'],
       [{ searches: 1, total: 1 }, 'Explored 1 search'],
       [{ searches: 2, total: 2 }, 'Explored 2 searches'],
       [{ fetches: 1, total: 1 }, 'Explored 1 fetch'],
@@ -333,12 +356,17 @@ describe('formatActivitySummary：折叠头 / 展开态', () => {
       [{ agents: 2, total: 2 }, '2 agent queries'],
       [{ others: 1, total: 1 }, '1 other tool'],
       [{ others: 2, total: 2 }, '2 other tools'],
-      // 多类别不再拼分类，只报 total（把 total 改成分类求和 → 最后一条去重用例红）。
+      // 多类别不再拼分类，只报 total（把 total 改成分类求和 → 去重用例红）。
+      [{ commands: 18, reads: 3, searches: 1, total: 22 }, '22 tool calls'],
       [{ commands: 1, reads: 1, total: 2 }, '2 tool calls'],
       [{ commands: 3, agents: 1, total: 4 }, '4 tool calls'],
+      [{ reads: 1, searches: 1, total: 2 }, '2 tool calls'],
+      [{ reads: 1, others: 1, total: 2 }, '2 tool calls'],
+      [{ commands: 2, reads: 1, images: 2, total: 5 }, '5 tool calls'],
+      [{ agents: 1, others: 2, total: 3 }, '3 tool calls'],
       [
-        { commands: 2, reads: 1, searches: 1, fetches: 1, agents: 1, others: 1, total: 7 },
-        '7 tool calls',
+        { commands: 2, reads: 1, images: 2, searches: 1, fetches: 1, agents: 1, others: 1, total: 9 },
+        '9 tool calls',
       ],
       // 单复数由 total 决定；手工构造 counts 才能钉住 `tool call` 单数形态。
       [{ commands: 1, others: 1, total: 1 }, '1 tool call'],
@@ -362,40 +390,41 @@ describe('formatActivitySummary：折叠头 / 展开态', () => {
   });
 
   describe('expanded：仅多类别输出完整非零分类（固定段序）', () => {
-    it('全类别单数：标签与段序 commands → files read → searches → fetches → agent queries → other tools', () => {
-      // 改任一段序 / 删掉 ` read` 后缀 / 把 others 标签改回 `tools` → 断言红。
+    it('全类别单数：标签与段序 commands → files read → images → searches → fetches → agent queries → other tools', () => {
+      // 改任一段序 / 删掉 ` read` 后缀 / 把 images 并回 files / 把 others 改回 `tools` → 断言红。
       expect(
         formatActivitySummary(
-          counts({ commands: 1, reads: 1, searches: 1, fetches: 1, agents: 1, others: 1, total: 6 }),
+          counts({ commands: 1, reads: 1, images: 1, searches: 1, fetches: 1, agents: 1, others: 1, total: 7 }),
           'expanded',
         ),
-      ).toBe('1 command · 1 file read · 1 search · 1 fetch · 1 agent query · 1 other tool');
+      ).toBe('1 command · 1 file read · 1 image · 1 search · 1 fetch · 1 agent query · 1 other tool');
     });
 
     it('全类别复数', () => {
-      // 单复数退化成同一词 / 丢掉 ` read` → 断言红。
+      // 单复数退化成同一词 / 丢掉 ` read` / images 数量丢失 → 断言红。
       expect(
         formatActivitySummary(
-          counts({ commands: 2, reads: 2, searches: 2, fetches: 2, agents: 2, others: 2, total: 12 }),
+          counts({ commands: 2, reads: 2, images: 2, searches: 2, fetches: 2, agents: 2, others: 2, total: 14 }),
           'expanded',
         ),
-      ).toBe('2 commands · 2 files read · 2 searches · 2 fetches · 2 agent queries · 2 other tools');
+      ).toBe('2 commands · 2 files read · 2 images · 2 searches · 2 fetches · 2 agent queries · 2 other tools');
     });
 
     it('稀疏类别保持全局段序（不按入参顺序 / 类别出现顺序排）', () => {
       expect(formatActivitySummary(counts({ commands: 1, agents: 1, others: 1, total: 3 }), 'expanded')).toBe(
         '1 command · 1 agent query · 1 other tool',
       );
-      expect(formatActivitySummary(counts({ fetches: 1, reads: 1, total: 2 }), 'expanded')).toBe(
-        '1 file read · 1 fetch',
+      expect(formatActivitySummary(counts({ fetches: 1, reads: 1, images: 1, total: 3 }), 'expanded')).toBe(
+        '1 file read · 1 image · 1 fetch',
       );
     });
 
     it('单类别展开为空串（头部已给具体短语，不重复同义行）', () => {
-      // 去掉 `categories > 1` 门控 → 以下六条各自多出一行，断言红。
+      // 去掉 `categories > 1` 门控 → 以下七条各自多出一行，断言红。
       const singles: Array<Partial<ActivityCounts>> = [
         { commands: 1, total: 1 },
         { reads: 1, total: 1 },
+        { images: 1, total: 1 },
         { searches: 1, total: 1 },
         { fetches: 1, total: 1 },
         { agents: 1, total: 1 },
@@ -431,7 +460,17 @@ describe('formatActivitySummary：折叠头 / 展开态', () => {
       entry('tool_call', { toolKind: 'read', locations: ['/p/a.ts'] }),
     ]);
     // reads 按唯一文件去重后分类之和 = 2，而 total 按调用计 = 3（契约 453）。
-    expect(c).toEqual({ commands: 1, reads: 1, searches: 0, fetches: 0, agents: 0, others: 0, total: 3, failed: 0 });
+    expect(c).toEqual({
+      commands: 1,
+      reads: 1,
+      images: 0,
+      searches: 0,
+      fetches: 0,
+      agents: 0,
+      others: 0,
+      total: 3,
+      failed: 0,
+    });
     expect(formatActivitySummary(c)).toBe('3 tool calls');
     expect(formatActivitySummary(c, 'expanded')).toBe('1 command · 1 file read');
 

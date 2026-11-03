@@ -4986,7 +4986,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (jumpLockRef.current.active) return; // 定位事务独占滚动写入权（写 scrollTop 会腰斩平滑滚动）
     if (stickToBottomRef.current && !touchActiveRef.current && !userInterruptRef.current && !upwardGestureRef.current) {
       el.scrollTop = el.scrollHeight;
-      setAtBottom(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shown, sending, enqueuing, turnBusy]);

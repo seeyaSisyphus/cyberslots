@@ -30,14 +30,13 @@ export type ComposerExpandPhase = 'collapsed' | 'expanding' | 'expanded' | 'coll
 /** 双端统一阻尼减速曲线（契约 139）。 */
 export const COMPOSER_EXPAND_EASE = 'cubic-bezier(0.32, 0.72, 0, 1)';
 
-/** 上浮展开基础与封顶时长（ms）。 */
-export const COMPOSER_EXPAND_BASE_MS = 230;
-export const COMPOSER_EXPAND_MAX_MS = 300;
+/** 上浮展开基础与封顶时长（ms）：大跨度纵向生长留足可感知的优雅减速段。 */
+export const COMPOSER_EXPAND_BASE_MS = 260;
+export const COMPOSER_EXPAND_MAX_MS = 360;
 
 /** 原位收起基础与封顶时长（ms）：回落略干脆，末端阻尼零回弹。 */
-export const COMPOSER_COLLAPSE_BASE_MS = 210;
-export const COMPOSER_COLLAPSE_MAX_MS = 270;
-
+export const COMPOSER_COLLAPSE_BASE_MS = 240;
+export const COMPOSER_COLLAPSE_MAX_MS = 340;
 /**
  * O(minLines) 扫描换行符判定是否达到指定行数，避免大段粘贴时 `split('\n')` 分配整组字符串。
  */
@@ -106,7 +105,7 @@ export function deriveComposerExpandPhase(
 /**
  * 按起止像素差计算平滑过渡时长：
  * - 无位移（`< 1px`，如无布局的测试环境或同高）返回 `0`（同步落定，不挂定时器）；
- * - 正常行程按 `deltaPx / 12` 温和补偿并夹紧在 `[baseMs, maxMs]`。
+ * - 正常行程按 `deltaPx / 8` 温和补偿并夹紧在 `[baseMs, maxMs]`。
  */
 export function computeComposerExpandDurationMs(
   deltaPx: number,
@@ -118,5 +117,5 @@ export function computeComposerExpandDurationMs(
     return 0;
   }
   const safeMax = Math.max(baseMs, maxMs);
-  return Math.min(safeMax, Math.round(baseMs + Math.abs(deltaPx) / 12));
+  return Math.min(safeMax, Math.round(baseMs + Math.abs(deltaPx) / 8));
 }

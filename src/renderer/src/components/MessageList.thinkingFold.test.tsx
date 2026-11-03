@@ -248,7 +248,8 @@ describe('thinking expand survives activity collapse', () => {
  *  · 删掉 `ToolGroup` 的「单条 line 工具」分支 → 紧邻思考的用例出现 `1 agent query`（红）；
  *  · 删掉 `rows = collapseSnapshotRuns(entries)`（改回逐条）→ `×2` 用例红；
  *  · ActivityWindow 不用 rows 开窗（改回 entries slice）→ 活动窗 `×N` 用例红；
- *  · 删掉 `joinsActivityGroup` 的 background / images 否决 → 后台折叠 / 图片可见用例红。
+ *  · 删掉 `joinsActivityGroup` 的 background 否决 → 后台折叠用例红；
+ *  · 把 `ToolImages` 挪出 `ToolLine` 的行级折叠 → 带图工具折叠态用例红。
  */
 describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', () => {
   it('单条 ListAgents：可见行是 `Listed 1 agent · 3 peers`（不是 `1 agent query` 摘要）', async () => {
@@ -432,23 +433,143 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
     expect(text).toContain('in background'); // 后台行没有被藏进组/Worked for
   });
 
-  it('带图工具不入组：图片缩略图不展开组摘要即可见', async () => {
+  it('带图工具入组并随行折叠：折叠态不露缩略图，展开组 + 展开该行才渲染', async () => {
+    // 真实形态：dsh `read_image`（toolKind=read，结果 content 带 text 信封 + 图片块）。
     const imageTool = {
       kind: 'tool_call',
       id: 'img1',
       turnId: 1,
       toolCallId: 'img1',
-      title: 'generate_image',
-      toolKind: 'other',
-      toolName: 'generate_image',
+      title: 'read_image',
+      toolKind: 'read',
+      toolName: 'read_image',
       status: 'completed',
       createdAt: 1000,
-      content: { text: 'ok', images: ['data:image/png;base64,AAAA'] },
+      content: { text: 'Read image 1400x1174', images: ['data:image/png;base64,AAAA'] },
     } as UnifiedMessage;
     const { container } = await mount(
       <MessageList sessionId="s1" messages={[user('u1', 1), imageTool, readTool('r1', 1, 'completed', 1000)]} />,
     );
-    // 图片行独立渲染（ToolLine 内 ToolImages），不依赖任何组展开。
+    // 图片工具与 read 合并成同一个活动组：折叠态只报真实调用数，展开后才出分类明细。
+    expect(container.textContent).toContain('2 tool calls');
+    // 折叠态不得露出缩略图（这正是 2026-11-03 用户截图报障的「图片单独放到外面」）。
+    expect(container.querySelector('img')).toBeNull();
+    // 展开组：分类明细单独计数（图片不冒充 file）+ 行内常驻图片标识。
+    clickButtonWithText(container, '2 tool calls');
+    expect(container.querySelector('[data-activity-breakdown]')?.textContent).toBe('1 file read · 1 image');
+    expect(container.textContent).toContain('read_image');
+    expect(container.querySelector('[data-tool-images]')).toBeTruthy();
+    expect(container.querySelector('img')).toBeNull();
+    // 展开该工具行：图才出现（图片随工具行折叠，不是正文兄弟块）。
+    clickButtonWithText(container, 'read_image');
+    expect(container.querySelector('img')).toBeTruthy();
+  });
+
+  it('单条带图工具也折成摘要行：图片不常驻', async () => {
+    const imageTool = {
+      kind: 'tool_call',
+      id: 'img1',
+      turnId: 1,
+      toolCallId: 'img1',
+      title: 'read_image',
+      toolKind: 'read',
+      toolName: 'read_image',
+      status: 'completed',
+      createdAt: 1000,
+      content: { text: 'Read image 1400x1174', images: ['data:image/png;base64,AAAA'] },
+    } as UnifiedMessage;
+    const { container } = await mount(<MessageList sessionId="s1" messages={[user('u1', 1), imageTool]} />);
+    expect(container.textContent).toContain('Explored 1 image');
+    expect(container.querySelector('img')).toBeNull();
+    clickButtonWithText(container, 'Explored 1 image');
+    clickButtonWithText(container, 'read_image');
+    expect(container.querySelector('img')).toBeTruthy();
+  });
+
+  it('有图无文本：行本身即可展开，展开前不渲染图片', async () => {
+    // 覆盖 `expandable = !!detail || hasToolImages(msg)` 的**图片分支**：MCP 截图等
+    // 结果只有图片块、没有 text 信封。若只留 `!!detail`，本用例点不开行 → 红。
+    const imageOnly = {
+      kind: 'tool_call',
+      id: 'img2',
+      turnId: 1,
+      toolCallId: 'img2',
+      title: 'mcp_screenshot',
+      toolKind: 'other',
+      toolName: 'mcp_screenshot',
+      status: 'completed',
+      createdAt: 1000,
+      content: { images: ['data:image/png;base64,BBBB'] },
+    } as UnifiedMessage;
+    const { container } = await mount(<MessageList sessionId="s1" messages={[user('u1', 1), imageOnly]} />);
+    // 单条 other 类 line 工具直接出行（CollapsedRows，不套组摘要）。
+    expect(container.textContent).toContain('mcp_screenshot');
+    expect(container.querySelector('img')).toBeNull(); // 折叠态不常驻
+    clickButtonWithText(container, 'mcp_screenshot');
+    expect(container.querySelector('img')).toBeTruthy(); // 行可展开是图片唯一入口
+  });
+
+  it('进行中的活动组：带图工具缩略图仍就地可见（不被活动窗吞掉）', async () => {
+    // 红队 F1：改前运行中图可见；若活动窗期间完全不渲染图片，属净回归。
+    // 能红：删掉 ActivityWindow 的 `imageEntries` 渲染块 → 第一条断言红。
+    const imageTool = {
+      kind: 'tool_call',
+      id: 'img3',
+      turnId: 1,
+      toolCallId: 'img3',
+      title: 'read_image',
+      toolKind: 'read',
+      toolName: 'read_image',
+      status: 'completed',
+      createdAt: 1000,
+      content: { images: ['data:image/png;base64,CCCC'] },
+    } as UnifiedMessage;
+    const running = bashTool('b1', 1, { status: 'in_progress', title: 'npm test' });
+    const { container } = await mount(
+      <MessageList sessionId="s1" messages={[user('u1', 1), imageTool, running]} />,
+    );
+    // 组还在活动态（有命令在跑）→ 图片就地可见。
+    expect(container.querySelector('img')).toBeTruthy();
+  });
+
+  it('回合收口后：图随组折叠，经 Worked for → 摘要 → 行三跳可达', async () => {
+    Object.defineProperty(window, 'cyberslots', {
+      configurable: true,
+      value: { turnUsageCosts: async () => [] },
+    });
+    const imageTool = {
+      kind: 'tool_call',
+      id: 'img4',
+      turnId: 1,
+      toolCallId: 'img4',
+      title: 'read_image',
+      toolKind: 'read',
+      toolName: 'read_image',
+      status: 'completed',
+      createdAt: 1000,
+      content: { images: ['data:image/png;base64,DDDD'] },
+    } as UnifiedMessage;
+    const { container } = await mount(
+      <MessageList
+        sessionId="s1"
+        messages={[
+          user('u1', 1),
+          imageTool,
+          bashTool('b2', 1, { status: 'completed', title: 'npm test' }),
+          turnEnd('e1', 1, 2000),
+        ]}
+      />,
+    );
+    expect(container.textContent).toContain('Worked');
+    expect(container.querySelector('img')).toBeNull();
+    clickButtonWithText(container, 'Worked');
+    // 折叠态只报真实调用数；展开分类按「命令 + 图片」计数，不再把图片冒充 file。
+    expect(container.textContent).toContain('2 tool calls');
+    expect(container.querySelector('img')).toBeNull();
+    clickButtonWithText(container, '2 tool calls');
+    expect(container.querySelector('[data-activity-breakdown]')?.textContent).toBe('1 command · 1 image');
+    expect(container.querySelector('[data-tool-images]')).toBeTruthy();
+    clickButtonWithText(container, 'read_image');
     expect(container.querySelector('img')).toBeTruthy();
   });
 });

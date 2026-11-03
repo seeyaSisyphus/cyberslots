@@ -77,6 +77,14 @@ const MOCK_ENGINES = [
 describe('CronSheet — DSH 模式交互与保存闭环', () => {
   let host: HTMLElement;
 
+  /** 模式生效态只看 Segmented 的 aria-pressed（说明小字已于 2026-11-03 移除）。 */
+  function presetPressed(label: string): boolean {
+    const btn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === label) as
+      | HTMLButtonElement
+      | undefined;
+    return btn?.getAttribute('aria-pressed') === 'true';
+  }
+
   beforeEach(() => {
     host = document.createElement('div');
     document.body.appendChild(host);
@@ -381,13 +389,14 @@ describe('CronSheet — DSH 模式交互与保存闭环', () => {
       dshBtn?.click();
     });
 
-    // 自定义模式选项渲染，且展示自定义描述
+    // 自定义模式选项渲染并高亮（说明小字已移除，仅保留模式名）
     const customBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '自定义工具模式');
     expect(customBtn).toBeDefined();
     await act(async () => {
       customBtn?.click();
     });
-    expect(host.textContent).toContain('专有研发自动化工具集');
+    expect(customBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(host.textContent).not.toContain('专有研发自动化工具集');
 
     // 保存
     const saveBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '保存');
@@ -427,9 +436,9 @@ describe('CronSheet — DSH 模式交互与保存闭环', () => {
       dshBtn?.click();
     });
 
-    // 外显的是 minimal 的描述（而不是 roster 默认 standard 的）
-    expect(host.textContent).toContain('只能使用终端工具');
-    expect(host.textContent).not.toContain('检索、编辑、终端、子代理等工具按需使用');
+    // 生效值 minimal 由滑块高亮（不再外显描述）
+    expect(presetPressed('极简模式')).toBe(true);
+    expect(presetPressed('标准模式')).toBe(false);
 
     const saveBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '保存');
     await act(async () => {
@@ -465,8 +474,8 @@ describe('CronSheet — DSH 模式交互与保存闭环', () => {
       dshBtn?.click();
     });
 
-    expect(host.textContent).toContain('检索、编辑、终端、子代理等工具按需使用');
-    expect(host.textContent).not.toContain('让模型编写插件');
+    expect(presetPressed('标准模式')).toBe(true);
+    expect(presetPressed('极简模式')).toBe(false);
 
     const saveBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '保存');
     await act(async () => {
@@ -512,8 +521,8 @@ describe('CronSheet — DSH 模式交互与保存闭环', () => {
       editBtn?.click();
     });
 
-    // 既有值（roster 内）优先于设置默认：外显 minimal 描述
-    expect(host.textContent).toContain('只能使用终端工具');
+    // 既有值（roster 内）优先于设置默认：滑块高亮 minimal
+    expect(presetPressed('极简模式')).toBe(true);
 
     const saveBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '保存');
     await act(async () => {

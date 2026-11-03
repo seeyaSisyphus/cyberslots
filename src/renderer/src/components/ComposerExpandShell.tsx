@@ -1,4 +1,4 @@
-import type { DragEventHandler, ReactNode, RefObject } from 'react';
+import { useRef, type DragEventHandler, type ReactNode, type RefObject } from 'react';
 import { Maximize2, Minimize2 } from 'lucide-react';
 
 import { useComposerFloatMotion } from '../hooks/useComposerExpand';
@@ -31,51 +31,60 @@ export function ComposerExpandShell({
   onDragOver: DragEventHandler<HTMLDivElement>;
   children: ReactNode;
 }): JSX.Element {
-  const { phase, floating, backdropRef } = useComposerFloatMotion(expanded, slotRef);
+  const outerRef = useRef<HTMLDivElement>(null);
+  const { phase, floating, backdropRef, placeholderRef } = useComposerFloatMotion(
+    expanded,
+    slotRef,
+    outerRef,
+  );
   const settledExpanded = phase === 'expanded';
   return (
-    <>
-      {floating && <div aria-hidden="true" className="shrink-0" style={{ height: collapsedHeight }} />}
-      {floating && (
-        <div
-          ref={backdropRef}
-          aria-hidden="true"
-          data-composer-backdrop=""
-          className="pointer-events-none absolute inset-0 z-30 bg-bg/85 backdrop-blur-xs"
-        />
-      )}
-      <div
-        ref={slotRef}
-        data-composer-expanded={expanded ? '1' : undefined}
-        data-composer-floating={floating ? '1' : undefined}
-        data-composer-phase={phase}
-        className={
-          settledExpanded
-            ? `absolute inset-0 z-30 flex flex-col ${CHAT_OUTER_GUTTER} pb-5 pt-2`
-            : floating
-              ? `absolute inset-x-0 bottom-0 z-30 flex max-h-full flex-col ${CHAT_OUTER_GUTTER} pb-5 pt-2`
-              : `shrink-0 ${CHAT_OUTER_GUTTER} pb-5 pt-1`
-        }
-      >
-        <div
-          ref={cardRef}
-          data-composer-frame=""
-          className={`${CHAT_CARD_FRAME} ${floating ? 'flex min-h-0 w-full flex-1 flex-col' : ''}`}
-        >
-          {!floating && topRails}
+    <div ref={outerRef} className={`shrink-0 ${CHAT_OUTER_GUTTER} pb-5 pt-1`}>
+      <div ref={cardRef} data-composer-frame="" className={CHAT_CARD_FRAME}>
+        {topRails}
+        {floating && (
+          <div ref={placeholderRef} aria-hidden="true" style={{ height: collapsedHeight }} />
+        )}
+        {floating && (
           <div
-            data-composer-card=""
-            onDrop={onDrop}
-            onDragOver={onDragOver}
-            className={`group/composer relative rounded-modal border border-line/70 bg-bg-input transition-shadow duration-200 ${
-              floating ? 'flex min-h-0 flex-1 flex-col' : ''
-            } ${expanded ? 'shadow-xl' : 'shadow-sm'}`}
-          >
-            {children}
-          </div>
+            ref={backdropRef}
+            aria-hidden="true"
+            data-composer-backdrop=""
+            className={`absolute inset-0 z-30 bg-bg/65 backdrop-blur-[2px] opacity-0 ${
+              expanded ? '' : 'pointer-events-none'
+            }`}
+          />
+        )}
+        <div
+          ref={slotRef}
+          data-composer-card=""
+          data-composer-expanded={expanded ? '1' : undefined}
+          data-composer-floating={floating ? '1' : undefined}
+          data-composer-phase={phase}
+          onDrop={onDrop}
+          onDragOver={onDragOver}
+          className={
+            floating
+              ? `group/composer absolute z-30 mx-auto flex min-h-0 max-w-3xl flex-col rounded-modal border border-line/70 bg-bg-input transition-shadow duration-200 ${
+                  expanded ? 'shadow-xl' : 'shadow-sm'
+                }`
+              : 'group/composer relative rounded-modal border border-line/70 bg-bg-input shadow-sm transition-shadow duration-200'
+          }
+          style={
+            floating
+              ? {
+                  left: 24,
+                  right: 24,
+                  bottom: 20,
+                  ...(settledExpanded ? { top: 8 } : { maxHeight: 'calc(100% - 28px)' }),
+                }
+              : undefined
+          }
+        >
+          {children}
         </div>
       </div>
-    </>
+    </div>
   );
 }
 

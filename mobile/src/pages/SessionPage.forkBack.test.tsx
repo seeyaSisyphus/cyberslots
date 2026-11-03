@@ -843,6 +843,7 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
       await Promise.resolve();
     });
     expect(popup!.querySelector('.collapsible')?.classList.contains('open')).toBe(true);
+    expect(popup!.textContent).toContain('模式');
     expect(popup!.textContent).toContain('极简模式');
     expect(popup!.textContent).not.toContain('处理代码、文件和资料');
     expect(callMock.mock.calls.some((c) => c[0] === 'session.engineSwitchPlan')).toBe(false);
