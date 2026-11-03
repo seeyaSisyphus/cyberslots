@@ -177,10 +177,11 @@ export default function ArchivedView(): JSX.Element | null {
   const savedScrollTop = useRef(0);
 
   const archiveScopeKey = useMemo(() => archived.map((s) => s.id).join('|'), [archived]);
+  const archiveScopeDirtyRef = useRef(false);
 
   // 回车提交检索（与 GlobalSearchDialog 同口径：打字零请求、无防抖）；
   // scope 变化时也按已提交词重查，保证新归档/刚删除的会话与结果一致。
-  const runSearch = useCallback((text: string) => {
+  const runSearch = useCallback((text: string, keepOnError = false) => {
     const q = text.trim();
     if (!q) {
       reqSeqRef.current += 1; // 作废在途请求，防止清空后旧结果回流。
@@ -198,7 +199,7 @@ export default function ArchivedView(): JSX.Element | null {
         setRawHits(hits);
       } catch {
         if (seq !== reqSeqRef.current) return;
-        setRawHits([]);
+        if (!keepOnError) setRawHits([]);
       } finally {
         if (seq === reqSeqRef.current) setSearching(false);
       }
@@ -400,17 +401,26 @@ export default function ArchivedView(): JSX.Element | null {
     }
   };
 
-  // 搜索时只在已提交词 / 归档范围变化后重查；关闭弹窗保留结果，重开时刷新。
+  // 重开弹窗不查；只有归档范围变化才对账，失败时保留当前可见现场。
   useEffect(() => {
-    if (!open) return;
-    runSearch(committedQuery);
-  }, [open, committedQuery, archiveScopeKey, runSearch]);
+    if (open) {
+      archiveScopeDirtyRef.current = false;
+      runSearch(committedQuery, true);
+    } else archiveScopeDirtyRef.current = true;
+  }, [archiveScopeKey, runSearch]);
+  useEffect(() => {
+    if (open) runSearch(committedQuery);
+  }, [committedQuery, runSearch]);
 
   // 关闭时不重置浏览状态：搜索词、按天清理面板、天数、预览模式都保留，
   // 重开归档弹窗应回到离开前的样子。只清理「确认弹窗」这类瞬态，避免
   // 重开时突然弹出一个旧确认框。
   useEffect(() => {
     if (open) {
+      if (archiveScopeDirtyRef.current) {
+        archiveScopeDirtyRef.current = false;
+        runSearch(committedQuery, true);
+      }
       // 列表 DOM 已重新挂载，恢复上次滚动位置（soft keep-alive）。
       const el = listRef.current;
       if (el) el.scrollTop = savedScrollTop.current;

@@ -62,7 +62,7 @@ function reconcile(): void {
     // 新增了弹层：从旧栈顶之上逐个 pushState。
     for (let i = prevLen; i < curLen; i++) {
       const state = cur[i]?.state ?? { modalBack: true };
-      history.pushState(state, '');
+      history.pushState(state, '', location.href);
     }
   } else if (delta < 0) {
     // 程序化关闭前 history 可能已经离开该弹层压入的条目（例如点击搜索结果
@@ -111,7 +111,10 @@ function handlePopState(): void {
   }
 
   const top = entries[entries.length - 1];
-  if (!top) return;
+  if (!top) {
+    window.dispatchEvent(new Event('cyberslots:page-back'));
+    return;
+  }
   if (top.closed) {
     // 落在幽灵记录上（理论上 reconcile 会提前清理，这里兜底）：交给 reconcile
     // 继续回退，不触发任何 onClose。
@@ -138,17 +141,35 @@ function ensureListener(): void {
  * @param onClose 系统返回时应执行的关闭动作。
  * @param state pushState 携带的标识（便于调试/测试；默认带 modalBack）。
  */
-export function useBackIntercept(active: boolean, onClose: () => void, state?: unknown): void {
+/** 页面本身消费系统返回；只在无可见弹层时触发，弹层返回仍由原栈优先处理。 */
+export function usePageBack(active: boolean, onBack: () => void): void {
+  const ref = useRef(onBack);
+  ref.current = onBack;
+  useEffect(() => {
+    if (!active) return;
+    ensureListener();
+    const handler = (): void => ref.current();
+    window.addEventListener('cyberslots:page-back', handler);
+    return () => window.removeEventListener('cyberslots:page-back', handler);
+  }, [active]);
+}
+
+export function useBackIntercept(active: boolean, onClose: () => void, state?: unknown, adoptCurrent = false): void {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const stateRef = useRef(state);
   stateRef.current = state;
+  const adoptCurrentRef = useRef(adoptCurrent);
+  adoptCurrentRef.current = adoptCurrent;
 
   useEffect(() => {
     if (!active) return;
 
     const id = nextEntryId++;
-    const entry: BackEntry = { id, onClose: () => onCloseRef.current(), state: stateRef.current, closed: false };
+    // 搜索返场落回点击结果前留下的虚拟帧：接管它，不能再压一条新历史。
+    const adopting = adoptCurrentRef.current && sameHistoryState(history.state, stateRef.current ?? { modalBack: true });
+    const entry: BackEntry = { id, onClose: () => onCloseRef.current(), state: adopting ? history.state : stateRef.current, closed: false };
+    if (adopting) prevEntries = [...prevEntries, entry];
     entries.push(entry);
     ensureListener();
     scheduleReconcile();

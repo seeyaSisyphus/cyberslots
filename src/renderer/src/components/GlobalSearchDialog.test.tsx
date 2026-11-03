@@ -287,12 +287,13 @@ describe('GlobalSearchDialog', () => {
 describe('GlobalSearchDialog group collapse', () => {
   async function setupSearch(query = '搜索'): Promise<{
     container: HTMLDivElement;
+    root: Root;
     input: HTMLInputElement;
     onClose: Mock;
     pressKey: (key: string) => Promise<void>;
   }> {
     const onClose = vi.fn();
-    const { container } = await mount(<GlobalSearchDialog open onClose={onClose} />);
+    const { container, root } = await mount(<GlobalSearchDialog open onClose={onClose} />);
     const input = container.querySelector('input')!;
     await act(async () => {
       typeInput(input, query);
@@ -304,7 +305,7 @@ describe('GlobalSearchDialog group collapse', () => {
         input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
       });
     };
-    return { container, input, onClose, pressKey };
+    return { container, root, input, onClose, pressKey };
   }
 
   function headerAt(container: HTMLElement, index: number): HTMLButtonElement {
@@ -319,6 +320,41 @@ describe('GlobalSearchDialog group collapse', () => {
     const hit = els.find((el) => /(^|\s)bg-bg-hover(\s|$)/.test(el.className));
     return hit ? Number(hit.getAttribute('data-hit-index')) : null;
   }
+
+  it('查看命中后重开恢复原搜索、折叠与游标，普通关闭仍清空', async () => {
+    const { container, root, input, onClose, pressKey } = await setupSearch();
+    await pressKey('ArrowUp');
+    const resultList = container.querySelector<HTMLDivElement>('.scroll-quiet.min-h-0.flex-1.overflow-y-auto')!;
+    resultList.scrollTop = 96;
+    await act(async () => headerAt(container, 0).click());
+    await act(async () => {
+      Array.from(container.querySelectorAll<HTMLButtonElement>('[data-hit-index]')).find((el) => el.textContent?.includes('在侧栏中支持搜索快捷键'))!.click();
+    });
+    expect(useChatStore.getState().activeSessionId).toBe('s-2');
+    await act(async () => root.render(<GlobalSearchDialog open={false} onClose={onClose} />));
+    await act(async () => root.render(<GlobalSearchDialog open onClose={onClose} />));
+    expect(input.value).toBe('搜索');
+    expect(container.textContent).not.toContain('搜索结果需要按会话聚合呈现');
+    expect(headerAt(container, 0).getAttribute('aria-expanded')).toBe('false');
+    expect(selectedIndex(container)).toBe(0);
+    expect(container.querySelector<HTMLDivElement>('.scroll-quiet.min-h-0.flex-1.overflow-y-auto')?.scrollTop).toBe(96);
+    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    await act(async () => root.render(<GlobalSearchDialog open={false} onClose={onClose} />));
+    await act(async () => root.render(<GlobalSearchDialog open onClose={onClose} />));
+    expect(input.value).toBe('');
+  });
+
+  it('离开搜索来源会话后重开不复活旧结果', async () => {
+    const { container, root, input, onClose } = await setupSearch();
+    await act(async () => {
+      Array.from(container.querySelectorAll<HTMLButtonElement>('[data-hit-index]')).find((el) => el.textContent?.includes('在侧栏中支持搜索快捷键'))!.click();
+    });
+    await act(async () => root.render(<GlobalSearchDialog open={false} onClose={onClose} />));
+    await act(async () => useChatStore.setState({ activeSessionId: 's-1' }));
+    await act(async () => root.render(<GlobalSearchDialog open onClose={onClose} />));
+    expect(input.value).toBe('');
+    expect(container.textContent).toContain('最近活跃对话');
+  });
 
   it('expands hits by default and toggles a session group on header click', async () => {
     const { container } = await setupSearch();

@@ -246,4 +246,24 @@
   - 全工程类型检查：`npm run typecheck`（Node + Web + Mobile + 四道 AST 守卫全部 0 错误）；
   - 改动面检查：`npm run scope:check` 通过。
 
+## 4.35.9 搜索结果返场：检索 → 查看对话 → 返回原检索现场（双端普通/归档搜索，2026-11-03）
+
+- **背景与用户诉求**：用户提出「搜索结果里点进去一个对话，如果发现要找的不是该对话返回，结果搜索结果就没有了，直接回到原始搜索页了。这块怎么设计」。期望把搜索纳入返回链路的一级：原始列表 → 搜索结果 → 对话 → **返回原搜索结果** → 再返回原始列表。
+- **根因与判据**：**功能设计遗漏（补齐）**。此前搜索只规划了「输入 → 回车 → 直达命中」单向链路：
+  1. 点击结果时 `SearchSheet.handlePick` / `GlobalSearchDialog.handleOpenHit` 关闭搜索，组件在关闭 effect 中清空关键词、已提交词、结果、筛选与折叠；
+  2. 来源页（首页 / 归档页）随路由卸载，局部状态一并丢失；
+  3. 对话页左上返回固定写 `location.hash = '#home' | '#archive'`，只能回到原始列表。
+  因此「返回」不是导航关系，而是重新开始一次空搜索。补齐后搜索现场成为**纯内存返场快照**，不写 URL、不持久化、不悬挂搜索弹层。
+- **落地细节**：
+  1. **共享纯件与快照（新增 `src/shared/searchReturn.ts`）** —— `SearchReturnSnapshot` 固定 `surface`（`mobile-home` / `mobile-archive` / `desktop-global`）、`originSessionId`、移动端历史帧 `entryKey`、`query` / `committedQuery`、`rawHits`、`filterMode`、`collapsedGroups`、`scrollTop`；`canRestoreSearch` 只认「surface 一致 + 已提交词非空 + origin 一致」，`canRestoreMobileSearch` 为移动端白名单判据，`canAdoptMobileSearch` 追加「`history.state` 的 `modal === 'mobile-search'` 且 `entryKey` 完全一致」，`rebaseSearchReturn` 负责 fork/切引擎后改指新会话，`pruneSearchHitsByScope` 按当前会话集合剔除失效命中。全部为无 DOM 依赖纯函数，双端共用（契约 202/455）。
+  2. **移动端快照与恢复（`mobile/src/components/SearchSheet.tsx` / 新增 `mobile/src/services/searchReturn.ts`）** —— 点击命中且 `committedQuery` 非空时原子写入快照（结果、折叠 `Set`、滚动位置均拷贝，不共享引用）；空白关键词的「最近活跃」不建快照；独立 zustand 内存槽，**不进 `remotePersist` 的 10 键白名单**，换主机 / 解除配对时由 `useRemoteStore.subscribe` 自动清空。恢复时 `HomePage` / `ArchivePage` 的 `searchOpen` 用 `useState` 惰性初始化直接为 `true`（不闪一帧原始列表、不额外压历史），`SearchSheet` 的关键词/结果/筛选/折叠同样走初始化器，**不重新发起 `session.search`**；`useLayoutEffect` 等首批结果完成布局后只回贴一次 `scrollTop`；恢复态不自动聚焦输入框（不弹软键盘），归档面同时清 `activeSwipeId` 防半滑开卡片。手动关闭、未提交新词、清空输入即失效；恢复只生效一次，之后再次打开回到全新的空搜索并正常聚焦。
+  3. **移动端结果对账（`SearchSheet.tsx`）** —— 每次渲染按当前范围派生过滤：普通搜索只保留 `sessions` 内的命中，归档搜索只保留 `archivedSessions` 内的命中；分组数量与分类计数都从过滤后的集合重算。普通搜索里已归档/已删除会话的幽灵命中也会消失（与桌面 `GlobalSearchDialog` 既有口径对齐），属有意的行为修正。
+  4. **移动端返回栈（`mobile/src/pages/sessionSearchReturn.ts` / `mobile/src/hooks/useBackIntercept.ts` / `HomePage` / `ArchivePage` / `SessionPage`）** —— `useBackIntercept` 在无可见弹层时派发 `cyberslots:page-back`，新增 `usePageBack` 只让页面级消费者接管（有弹层时仍先关弹层）；`useSessionSearchReturn` 统一页头返回与系统返回：快照命中且 `history.state` **已经是搜索帧**时不再二次 `back()`（系统已发生过一次 traversal），只有页头按钮场景才主动 `history.back()`；`useBackIntercept` 新增 `adoptCurrent`，仅在 `history.state` 与搜索帧标识完全匹配时接管该残帧，**不再 push 新帧**，并在 `pushState` 时显式带 `location.href` 保留 fragment；归档删除走 `goBack({ replace: true })`（`replaceState` + 合成 hashchange），不在历史里留下已删除会话；fork / 切引擎经 `replaceSessionRoute` 先 `rebaseSearchReturn` 改指新会话、再原位覆盖路由。
+  5. **桌面全局搜索（`src/renderer/src/components/GlobalSearchDialog.tsx` / 新增 `src/renderer/src/components/searchReturn.ts`）** —— 命中且 `committedQuery` 非空时保留「返场身份」（模块级内存变量，不落盘）；`GlobalSearchDialog` 常驻 App 树，重开时若 `activeSessionId` 仍是来源会话则原样保留关键词、结果、筛选、折叠与键盘游标，`useLayoutEffect` 一次性回贴 `scrollTop`；普通关闭（X / Esc / 遮罩）清空全部现场；切到其他会话后重开时判据不成立，完整清空并回到「最近活跃」空态，绝不复活旧搜索结果；命中仍调用 `closeNavigationOverlays()` 清设置/定时任务等遮挡层（契约 159），返场身份不复用 `setSearchPanelOpen` 的 `cause` 做业务判断（契约 316）。
+  6. **桌面归档搜索（`src/renderer/src/components/ArchivedView.tsx`）** —— 保留既有 soft keep-alive（关键词、清理面板、预览态、滚动位置跨关闭保留）；重开弹窗不再无条件重查，仅 `committedQuery` 变化时检索；关闭期间归档范围变化记 `archiveScopeDirtyRef`，重开只对账一次；对账请求失败时 `keepOnError` 保留当前可见结果，不再 `setRawHits([])` 清空。
+- **关键文件**：`src/shared/searchReturn.ts`、`src/shared/searchReturn.test.ts`、`mobile/src/services/searchReturn.ts`、`mobile/src/pages/sessionSearchReturn.ts`、`mobile/src/components/SearchSheet.tsx`、`mobile/src/components/SearchSheet.test.tsx`、`mobile/src/pages/HomePage.tsx`、`mobile/src/pages/HomePage.searchBack.test.tsx`、`mobile/src/pages/ArchivePage.tsx`、`mobile/src/pages/SessionPage.tsx`、`mobile/src/hooks/useBackIntercept.ts`、`mobile/src/hooks/useBackIntercept.test.tsx`、`src/renderer/src/components/searchReturn.ts`、`src/renderer/src/components/GlobalSearchDialog.tsx`、`src/renderer/src/components/GlobalSearchDialog.test.tsx`、`src/renderer/src/components/ArchivedView.tsx`、`src/renderer/src/components/ArchivedView.test.tsx`。
+- **验证**：定向 7 套件 / **75 例全绿**（`searchReturn` 纯件 · `SearchSheet` · `useBackIntercept` · `HomePage.searchBack` · `SessionPage.forkBack` · `GlobalSearchDialog` · `ArchivedView`）；覆盖「快照捕获与一次性恢复」「系统返回不二次后退」「接管残帧不新增 push」「归档删除 replace 回落」「范围收缩后幽灵命中与计数同步下降」「桌面重开恢复滚动/游标、普通关闭清空、切会话不复活」「归档重开不重复请求、失败保留结果」；`npm run typecheck` 四配置通过、`npm run lint` 通过、`arch-budget-guard` OK；两轮实现审核（首轮 1 阻断 4 主要 → 修复后复核阻断 0 / 主要 0）。按契约 417 **未跑全量**。
+- **待用户实测**：手机端搜索命中 → 系统返回应带回原关键词/结果/筛选/折叠/滚动且不弹键盘，再按返回只关搜索、第三次返回才离开来源页；页头返回与归档删除/还原后返回同样生效；桌面 Ctrl+F 重开恢复原滚动位置，切到别的会话后重开必须是空态。jsdom 无法证明真实 PWA / Android 历史栈行为，以上需真机验证。
+- **行为口诀**：**「命中先存现场，返回接管原帧；一次关搜索再离开，换会话不复活」**。
+
 > [← 返回总览](../index.md)
