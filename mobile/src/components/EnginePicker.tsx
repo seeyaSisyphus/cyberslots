@@ -3,7 +3,7 @@ import type { EngineId } from '@shared/types';
 import { engineLabel } from '@shared/types';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import type { EngineInfo } from '../rpc/protocol';
-import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
+import { dshPresetLabel } from '@shared/dshPresets';
 import { useI18nStore, useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { EngineIcon } from './EngineIcon';
@@ -39,8 +39,6 @@ export interface EnginePickerProps {
   unavailableMode?: 'hide' | 'disable';
   /** 整体禁用（如会话切引擎预检 / fork 在途单飞锁期间）。 */
   disabled?: boolean;
-  /** 隐藏 DSH 模式下方的一句话说明（会话内切引擎等点选模式即触发切换的紧凑动作面板使用）。 */
-  hidePresetDescription?: boolean;
   className?: string;
 }
 
@@ -58,7 +56,6 @@ export function EnginePicker({
   onSelectPreset,
   unavailableMode = 'hide',
   disabled = false,
-  hidePresetDescription = false,
   className = '',
 }: EnginePickerProps): JSX.Element {
   const t = useT();
@@ -87,7 +84,19 @@ export function EnginePicker({
       setPill(null);
       return;
     }
-    setPill({ left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight });
+    const sync = (): void => {
+      setPill((prev) => {
+        const next = { left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight };
+        return prev && prev.left === next.left && prev.top === next.top && prev.width === next.width && prev.height === next.height
+          ? prev
+          : next;
+      });
+    };
+    sync();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
   }, [engineId, options]);
 
   // 锁存最后一次非空的 presets，避免在折叠离场动画期间内容突变成空白（契约 265）。
@@ -140,7 +149,7 @@ export function EnginePicker({
                 haptics.selection();
                 onSelect(o.id);
               }}
-              className={`relative z-10 flex min-w-0 max-w-full items-center justify-self-start gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition ${
+              className={`relative z-10 inline-flex w-fit min-w-0 max-w-full items-center justify-self-start gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition ${
                 itemDisabled
                   ? 'cursor-not-allowed text-ink-faint opacity-40'
                   : `active:scale-[0.98] ${active ? 'text-ink' : 'text-ink-soft'}`
@@ -157,44 +166,31 @@ export function EnginePicker({
         })}
       </div>
 
-      {/* DSH 模式附翼（下半区）：仅在选中 dsh 且有可用预设时平滑展开 */}
+      {/* DSH 模式附翼（下半区）：仅在选中 dsh 且有可用预设时平滑展开。
+          全场景组件复用：无论新建对话还是切换引擎，均保留金色小鲸鱼图标与「模式」标签，
+          模式名自解释故不再渲染小字说明；Segmented 开启 dense 紧凑档自适应单行排齐。 */}
       <CollapsibleGroup open={showDshPreset}>
         <div
-          className="flex flex-wrap items-center gap-2.5 px-3 py-2"
+          className="flex items-center gap-1.5 px-2.5 py-1.5"
           style={{
             borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)',
           }}
         >
-          <div className="flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium" style={{ color: 'var(--ink-soft)' }}>
+          <div className="flex shrink-0 items-center gap-1 text-[11px] font-medium" style={{ color: 'var(--ink-soft)' }}>
             <EngineIcon engine="dsh" size={12} className="shrink-0 text-accent" />
             <span>{t('agentPreset')}</span>
           </div>
           {presetsToRender && presetsToRender.length > 0 && onSelectPreset && (
             <div className="flex min-w-0 flex-1 flex-col gap-1">
-              {(() => {
-                // 显示只认父级传入的**已解析**生效值：默认项（roster isDefault /
-                // settings.engineDefaults / 用户手选）由父级经
-                // resolveEffectiveDshPreset 统一算出 —— 这里再自行兜底会与提交载荷
-                // 各算一套，出现「界面显示 A、保存 B」。
-                const activePresetId = agentPreset ?? '';
-                const sel = hidePresetDescription ? undefined : presetsToRender.find((p) => p.id === activePresetId);
-                const desc = sel ? dshPresetDisplay(sel, locale).description : undefined;
-                return (
-                  <>
-                    <Segmented
-                      size="sm"
-                      value={activePresetId}
-                      options={presetsToRender.map((p) => ({ id: p.id, label: dshPresetLabel(p, locale) }))}
-                      onChange={onSelectPreset}
-                      disabled={disabled}
-                      className="shrink-0"
-                    />
-                    {/* 选中模式的一句话描述：手机端没有 hover，新建对话/自动任务等配置面默认外显；
-                        会话内切引擎属于直接触发动作面板，传 hidePresetDescription 保持紧凑直达。 */}
-                    {desc && <span className="px-0.5 text-[11px] leading-4 text-ink-faint">{desc}</span>}
-                  </>
-                );
-              })()}
+              <Segmented
+                size="sm"
+                dense
+                value={agentPreset ?? ''}
+                options={presetsToRender.map((p) => ({ id: p.id, label: dshPresetLabel(p, locale) }))}
+                onChange={onSelectPreset}
+                disabled={disabled}
+                className="shrink-0"
+              />
             </div>
           )}
         </div>
@@ -216,7 +212,7 @@ export interface EngineSwitchPickerProps {
 /**
  * 会话内「切换引擎」专用的动作型包装：
  * 复用 EnginePicker 三列品牌网格与 DSH 模式附翼；点非 DSH 引擎一步直切，
- * 点 DSH 平滑展开模式胶囊（不显冗余说明），点模式即切。
+ * 点 DSH 平滑展开模式胶囊（紧凑满宽单行、无说明小字），点模式即切。
  */
 export function EngineSwitchPicker({
   open,
@@ -244,7 +240,6 @@ export function EngineSwitchPicker({
       engines={engines}
       engineId={activeEngine}
       disabled={disabled}
-      hidePresetDescription
       agentPreset={engineSupportsAgentPreset(currentEngine) ? currentPreset : undefined}
       dshPresets={dshPresets}
       onSelect={(id) => {

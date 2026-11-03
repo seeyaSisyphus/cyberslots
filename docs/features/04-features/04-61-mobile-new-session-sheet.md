@@ -144,6 +144,7 @@ client.call<RemoteWorkspaceEntry[]>('workspace.list', {}) // → workspaces
    - 上半区引擎网格保持 `rounded-xl` 大按钮与白色滑块（Lv1 主入口，外框 `rounded-2xl p-1` 严格同心）；
    - 下半区模式选择降阶为 `Segmented size="sm"` 紧凑小胶囊（Lv2 次级附翼，外框 `rounded-xl p-0.5`，内层滑块与按钮严格锁定 `rounded-[10px]`），主从层级分明；
    - 左侧配备金色 `<EngineIcon engine="dsh" size={12} className="shrink-0 text-accent" />` 图标与 `t('agentPreset')`（“模式”/“Mode”），彻底根除语义缺失。
+   - **2026-11-03 调整**：附翼不再渲染模式说明小字（用户裁决：面向专业用户，模式名已自解释），仅保留左侧引擎微标与「模式」标签 + 模式胶囊；生效态只看 `Segmented` 滑块高亮（`aria-pressed`）。
 3. **微细线分割与物理平滑折叠（CollapsibleGroup）**：
    - 附翼顶部使用 `1px solid color-mix(in srgb, var(--line) 40%, transparent)` 半透明微细线自然划分；
    - 展开与折叠统一接入 `CollapsibleGroup`（240ms `grid-template-rows: 0fr ↔ 1fr` 贝塞尔过渡）；

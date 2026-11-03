@@ -34,6 +34,14 @@ describe('HomePage 新建对话 DSH 模式一体化附翼测试', () => {
   let host: HTMLDivElement;
   let createParams: Record<string, unknown> | null;
 
+  /** 模式生效态只看 Segmented 的 aria-pressed（说明小字已于 2026-11-03 移除）。 */
+  function presetPressed(label: string): boolean {
+    const btn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === label) as
+      | HTMLButtonElement
+      | undefined;
+    return btn?.getAttribute('aria-pressed') === 'true';
+  }
+
   beforeEach(() => {
     createParams = null;
     vi.spyOn(client, 'call').mockImplementation(async (method: string, params?: unknown): Promise<unknown> => {
@@ -200,8 +208,9 @@ describe('HomePage 新建对话 DSH 模式一体化附翼测试', () => {
     expect(dshBtn).not.toBeNull();
     await click(dshBtn);
 
-    // 设置默认值在 roster 内 → 显示它的描述（而不是 roster isDefault 的 standard）
-    expect(host.textContent).toContain('只能使用终端工具');
+    // 设置默认值在 roster 内 → 滑块高亮它（而不是 roster isDefault 的 standard）
+    expect(presetPressed('极简模式')).toBe(true);
+    expect(presetPressed('标准模式')).toBe(false);
 
     const chatBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Chat')) ?? null;
     await click(chatBtn);
@@ -219,12 +228,12 @@ describe('HomePage 新建对话 DSH 模式一体化附翼测试', () => {
 
     const dshBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'DSH') ?? null;
     await click(dshBtn);
-    expect(host.textContent).toContain('只能使用终端工具');
+    expect(presetPressed('极简模式')).toBe(true);
 
     const standardBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '标准模式') ?? null;
     expect(standardBtn).not.toBeNull();
     await click(standardBtn);
-    expect(host.textContent).toContain('检索、编辑、终端、子代理等工具按需使用');
+    expect(presetPressed('标准模式')).toBe(true);
 
     const chatBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Chat')) ?? null;
     await click(chatBtn);
@@ -242,8 +251,8 @@ describe('HomePage 新建对话 DSH 模式一体化附翼测试', () => {
     const dshBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'DSH') ?? null;
     await click(dshBtn);
 
-    expect(host.textContent).toContain('检索、编辑、终端、子代理等工具按需使用');
-    expect(host.textContent).not.toContain('让模型编写插件');
+    expect(presetPressed('标准模式')).toBe(true);
+    expect(presetPressed('极简模式')).toBe(false);
 
     const chatBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Chat')) ?? null;
     await click(chatBtn);
