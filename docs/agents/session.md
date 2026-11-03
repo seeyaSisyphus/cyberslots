@@ -142,3 +142,5 @@
 451. **工作流 run 终态成员落定单一真源契约（强制）**：工作流 run 进入终态时，`content.workflow.status` 与仍 running/queued 的成员必须在**同一处**落定，结局映射与计数只由 `@shared/workflowSettle`（`settleWorkflowView` / `workflowMemberCounts`）提供；Claude 通知 / 拒绝回执 / 进程退出、DSH `run-end`、中止折叠与加载期收敛四个出口共用，严禁任何出口只写 run 状态。已有结局（done / failed / cancelled）不得被 run 终态抹平；消息与视图都终态但不同（历史分叉）只落定成员、不改写任一方状态。
 
 500. **历史回合折叠形态只认持久事实、不得随实时会话状态闪变契约（强制）**：`@shared/turnFold.foldFinishedTurns` 的段准入判据必须**按段位分流**：其后已存在更新用户消息的**已闭合历史段**用该持久事实直接判已消停（消息库 append-only，引擎自起的接续回合只会追加到最后一条用户消息之后），**严禁消费实时会话状态**（`taskRunSettled` / `goalActive` / `retryPending`）—— 否则会话入场 warmUp 的 `starting` 窗口会让历史段的折叠形态先展开再收起（后台任务完成公告卡闪变）。实时信号只对**流尾段**（其后尚无更新用户消息、仍可能自动接续）生效；终端收起判据（终局后迟到 bgDone、活跃 goal 闸门、旧格式消息兜底）三处同此分流。与契约 210 / 278 同源：视图层不得用瞬时会话状态改判已落库事实。
+
+508. **退出闸门判据单一真源与关机不阻塞契约（强制）**：退出前的活跃工作检查必须复用共享真源 —— 会话在途一律 `SessionManager.hasPendingWork(id, true)`、赛马纯人工等待态一律 `@shared/race.raceWaitingForUser`、Goal 仅 `active` 计入、排队消息只读 `loadOutbox()` 计数，严禁在退出路径另写阶段判断或改写持久副本。系统关机 / 注销路径不得弹确认或阻塞退出，但仍须完成引擎子进程清理；空闲退出静默放行，取消退出不得销毁窗口现场。

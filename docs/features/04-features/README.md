@@ -42,7 +42,7 @@
 | 4.38 文档附件能力判定与本地文本提取（PDF / Word / Excel，引擎能力 ∩ 模型能力 + 用户覆盖 + 失败负缓存） | [04-38-document-attachments.md](04-38-document-attachments.md) |
 | 4.39 自动化输入安全门（用户/自动来源分流，`running/awaiting` 拦截自动发送，防审批弹窗被代答） | [04-39-automated-delivery-guard.md](04-39-automated-delivery-guard.md) |
 | 4.40 内置浏览器面板（WebContentsView dock + 页面批注 / 调试抽屉 / DOM 拾取 Design Mode / 侧栏折叠态三态指示） | [04-40-builtin-browser-panel.md](04-40-builtin-browser-panel.md) |
-| 4.41 桌面壳层与聊天 UX（窗口记位/缩放/开机自启品牌注册表值名与自愈迁移/托盘增强/会话导出/MCP 测试 + 工具清单/@ 文件补全/代码块折叠 + diff 着色/本地文件链接三键分流与打开偏好） | [04-41-desktop-shell-chat-ux.md](04-41-desktop-shell-chat-ux.md) |
+| 4.41 桌面壳层与聊天 UX（窗口记位/缩放/开机自启品牌注册表值名与自愈迁移/托盘增强/会话导出/MCP 测试 + 工具清单/@ 文件补全/代码块折叠 + diff 着色/本地文件链接三键分流与打开偏好/退出任务确认闸门（活跃任务与定时任务分流 · 取消不毁现场 · 关机不阻塞）） | [04-41-desktop-shell-chat-ux.md](04-41-desktop-shell-chat-ux.md) |
 | 4.42 AI 回答代码块自动折叠行数阈值可配置（设置 → 通用，默认 20，0 = 不折叠） | [04-42-code-collapse-threshold.md](04-42-code-collapse-threshold.md) |
 | 4.43 主题化自定义 Tooltip（替代原生 `title=`，Tip 组件 + 主题色板 + portal/避边 + 触发范围收口） | [04-43-custom-tooltip.md](04-43-custom-tooltip.md) |
 | 4.44 AI 回答「只复制最终结论」按钮（回合统计行新增 ClipboardCheck，只复制 Worked for 折叠区之外的最终结论） | [04-44-copy-final-conclusion.md](04-44-copy-final-conclusion.md) |

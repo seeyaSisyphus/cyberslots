@@ -289,6 +289,30 @@ export function raceIsOver(g: RaceOutcomeLike): boolean {
   return g.stage === 'done';
 }
 
+export interface RaceUserWaitFacts {
+  stage: RaceStage;
+  adopt?: unknown;
+  finalPlan?: string;
+  annotations: readonly unknown[];
+  finalPlanVersion: number;
+  preJudgeMode?: string;
+  preJudgeRecommendation?: unknown;
+  preJudgeSettled?: boolean;
+}
+
+/** judging 的纯人工等待态：重启可以原样恢复，不属于退出会打断的 AI 工作。 */
+export function raceWaitingForUser(g: RaceUserWaitFacts): boolean {
+  const preJudgeInflight =
+    g.stage === 'judging' &&
+    !!g.preJudgeMode &&
+    g.preJudgeMode !== 'off' &&
+    g.preJudgeMode !== 'designate' &&
+    !g.adopt &&
+    !g.preJudgeRecommendation &&
+    !g.preJudgeSettled;
+  return g.stage === 'judging' && !preJudgeInflight && (!g.adopt || (!!g.finalPlan && g.annotations.length < g.finalPlanVersion));
+}
+
 /**
  * 「一键继续」可直达判定（**跨端唯一真源**）：赛马被应用重启/回合异常打断，
  * 且停在可重跑的工作阶段 → `race.resume` 重跑当前阶段**不需要任何额外输入**，
