@@ -11,7 +11,7 @@
  * 6. 全流程无缝键盘与手势支持：软键盘自动避让，返回键（useBackIntercept）安全收起，轻量触觉反馈。
  */
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -40,6 +40,8 @@ import { mergeSessionUniverse, raceFamilyUniverse } from './sessionTree';
 import { raceHostSignals } from './RaceStatusPill';
 import { baseName as pathBaseName } from '@shared/format';
 import { isStaleSearch, searchEnterIntent } from '@shared/searchIntent';
+import { canAdoptMobileSearch, pruneSearchHitsByScope } from '@shared/searchReturn';
+import { useSearchReturnStore } from '../services/searchReturn';
 
 /** 水合竞态兜底：数组字段缺失时返回稳定引用，避免 useSyncExternalStore 无限重渲染。 */
 const EMPTY_ARR: never[] = [];
@@ -69,40 +71,66 @@ export function SearchSheet({
   renderSession?: (session: SessionSummary, content: ReactNode) => ReactNode;
 }) {
   const t = useT();
+  const surface = archivedOnly ? 'mobile-archive' : 'mobile-home';
+  const store = useSearchReturnStore.getState();
+  const pendingReturn = canAdoptMobileSearch(store.snapshot, surface, history.state) ? store.snapshot : null;
+  const [initialReturn] = useState(() => pendingReturn);
+  const preserveOnCloseRef = useRef(false);
+  const [entryKey] = useState(() => initialReturn?.entryKey ?? `mobile-search:${Date.now()}:${Math.random().toString(36).slice(2)}`);
+  const historyState = { modal: 'mobile-search', entryKey };
   const visibleSessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
   const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : (EMPTY_ARR as never)));
   const sessions = archivedOnly ? archivedSessions : visibleSessions;
   const connState = useRemoteStore((s) => s.connState);
   const races = useRemoteStore((s) => s.races);
 
-  const [query, setQuery] = useState('');
+  const [query, setQuery] = useState(initialReturn?.query ?? '');
   // 已提交搜索词（trim 后）：回车才更新。所有结果驱动（RPC 聚合、本地降级过滤、
   // filterMode 过滤、最近列表空态门、打开会话）一律以它为准，实时输入不驱动结果。
-  const [committedQuery, setCommittedQuery] = useState('');
-  const [filterMode, setFilterMode] = useState<FilterMode>('all');
-  const [rawHits, setRawHits] = useState<SearchHit[]>([]);
+  const [committedQuery, setCommittedQuery] = useState(initialReturn?.committedQuery ?? '');
+  const [filterMode, setFilterMode] = useState<FilterMode>(initialReturn?.filterMode ?? 'all');
+  const [rawHits, setRawHits] = useState<SearchHit[]>(initialReturn?.rawHits ?? []);
   const [searching, setSearching] = useState(false);
   // 折叠的会话分组：一个会话命中太多条时点标题收起，命中数角标保持可见
-  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set(initialReturn?.collapsedGroups));
 
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const scrollRestoreRef = useRef<number | null>(initialReturn?.scrollTop ?? null);
+  const restorePendingRef = useRef(initialReturn);
+  const prevOpenRef = useRef(open);
   const reqSeqRef = useRef(0);
-  // 系统返回键拦截：搜索抽屉打开时返回只关搜索
-  useBackIntercept(open, onClose, { modal: 'mobile-search' });
+  // 系统返回键拦截：搜索抽屉打开时返回只关搜索；返场接管原帧，不再新增历史。
+  useBackIntercept(open, onClose, historyState, restorePendingRef.current !== null);
+
+  useEffect(() => () => {
+    if (!preserveOnCloseRef.current) useSearchReturnStore.getState().set(null);
+  }, []);
 
   // 展开时清空并自动聚焦
   useEffect(() => {
+    const wasOpen = prevOpenRef.current;
+    prevOpenRef.current = open;
     if (open) {
+      const restoring = restorePendingRef.current !== null;
+      restorePendingRef.current = null;
+      if (restoring) useRemoteStore.getState().setActiveSwipeId(null);
+      else useSearchReturnStore.getState().set(null);
+      if (restoring) return;
       const timer = window.setTimeout(() => inputRef.current?.focus(), 150);
       return () => window.clearTimeout(timer);
-    } else {
+    } else if (wasOpen) {
       reqSeqRef.current += 1; // 收起时作废在途请求，防止迟到响应写回结果
-      setQuery('');
-      setCommittedQuery('');
-      setRawHits([]);
-      setSearching(false);
-      setFilterMode('all');
-      setCollapsedGroups(new Set());
+      if (!preserveOnCloseRef.current) {
+        useSearchReturnStore.getState().set(null);
+        scrollRestoreRef.current = null;
+        setQuery('');
+        setCommittedQuery('');
+        setRawHits([]);
+        setSearching(false);
+        setFilterMode('all');
+        setCollapsedGroups(new Set());
+      }
     }
   }, [open]);
 
@@ -186,9 +214,8 @@ export function SearchSheet({
     let titleCount = 0;
     let messageCount = 0;
 
-    for (const hit of rawHits) {
+    for (const hit of pruneSearchHitsByScope(rawHits, new Set(sessionMap.keys()))) {
       const sess = sessionMap.get(hit.sessionId);
-      if (archivedOnly && !sess) continue;
 
       if (!groupMap.has(hit.sessionId)) {
         groupMap.set(hit.sessionId, {
@@ -225,7 +252,14 @@ export function SearchSheet({
         messages: messageCount,
       },
     };
-  }, [rawHits, sessionMap, filterMode, archivedOnly]);
+  }, [rawHits, sessionMap, filterMode]);
+
+  useLayoutEffect(() => {
+    if (!open || scrollRestoreRef.current === null || groups.length === 0) return;
+    const top = scrollRestoreRef.current;
+    scrollRestoreRef.current = null;
+    if (listRef.current) listRef.current.scrollTop = top;
+  }, [open, groups.length]);
 
   // 最近活跃对话（空搜索态展示）。家族时间戳：分支活动把整棵树浮上来
   //（与 HomePage 默认排序同口径），父级自身时间保持真实。排序期由客户端
@@ -244,6 +278,22 @@ export function SearchSheet({
 
   const handlePick = (sessionId: string, messageId?: string): void => {
     haptics.impact('light');
+    preserveOnCloseRef.current = committedQuery.trim().length > 0;
+    if (preserveOnCloseRef.current) {
+      useSearchReturnStore.getState().set({
+        surface,
+        originSessionId: sessionId,
+        entryKey,
+        query,
+        committedQuery,
+        rawHits: [...rawHits],
+        filterMode,
+        collapsedGroups: [...collapsedGroups],
+        scrollTop: listRef.current?.scrollTop ?? 0,
+      });
+    } else {
+      useSearchReturnStore.getState().set(null);
+    }
     onSelectSession(sessionId, messageId);
     onClose();
   };
@@ -389,6 +439,7 @@ export function SearchSheet({
 
       {/* ── 内容列表区（去嵌套框，纯净呼吸） ── */}
       <div
+        ref={listRef}
         className="scroll-quiet min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 pb-8 pt-1"
         onScroll={() => {
           if (archivedOnly) useRemoteStore.getState().setActiveSwipeId(null);

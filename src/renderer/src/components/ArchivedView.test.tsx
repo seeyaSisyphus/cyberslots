@@ -194,6 +194,30 @@ describe('ArchivedView', () => {
     expect(highlight?.query).toBe('needle');
   });
 
+  it('关闭后重开恢复原搜索，不重复请求；范围对账失败仍保留结果', async () => {
+    await mount(<ArchivedView />);
+    const input = document.body.querySelector('input')!;
+    await act(async () => {
+      typeInput(input, 'needle');
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    const search = window.cyberslots.sessionSearch as unknown as Mock;
+    const calls = search.mock.calls.length;
+    await act(async () => useChatStore.setState({ archivedOpen: false }));
+    await act(async () => useChatStore.setState({ archivedOpen: true }));
+    expect(document.body.querySelector('input')?.value).toBe('needle');
+    expect(document.body.textContent).toContain('正文命中 needle 的上下文');
+    expect(search).toHaveBeenCalledTimes(calls);
+    await act(async () => useChatStore.setState({ archivedOpen: false }));
+    search.mockRejectedValueOnce(new Error('offline'));
+    const extra = { ...useChatStore.getState().sessions[0]!, id: 's-offline-extra' };
+    await act(async () => useChatStore.setState({ sessions: [...useChatStore.getState().sessions, extra] }));
+    expect(search).toHaveBeenCalledTimes(calls);
+    await act(async () => useChatStore.setState({ archivedOpen: true }));
+    expect(search).toHaveBeenCalledTimes(calls + 1);
+    expect(document.body.textContent).toContain('正文命中 needle 的上下文');
+  });
+
   it('collapses a session hit list from the match-count toggle without opening the session', async () => {
     // 折叠开关是独立小按钮：点它不得冒泡成「打开会话 / 切换选中」。
     const selectSessionSpy = vi.spyOn(useChatStore.getState(), 'selectSession');
