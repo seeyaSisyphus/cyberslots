@@ -10,8 +10,9 @@
  * 修法：`dispatchNextQueued` 单点设持久闩锁（覆盖全部 9 个调用点），
  * 解除点是「新回合起跑」或「用户再次主动发送」。
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { rlog } from '../log/logger';
 import { applyEnvelope, useChatStore } from './chatStore';
 
 const SID = 's-stop';
@@ -46,8 +47,13 @@ const queueLen = (): number => (useChatStore.getState().queues[SID] ?? []).lengt
 
 describe('用户中止后排队消息的派发闸门', () => {
   beforeEach(() => {
+    vi.spyOn(rlog, 'info').mockImplementation(() => undefined);
     stubBridge();
     seedQueue();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it('turn.ended 带 userStopped 盖章 → 本事件内不派发（既有语义）', () => {
@@ -55,11 +61,18 @@ describe('用户中止后排队消息的派发闸门', () => {
     expect(queueLen()).toBe(1);
   });
 
-  it('★ 其后的 session.dispatching 结束**不得**补派发（本次修复的缺陷路径）', () => {
+  it('★ 其后的 session.dispatching 结束不得补派发，并记录拦截原因', () => {
     push({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', userStopped: true } as never);
     // 这条路径历史上完全不看 userStopped —— 缺陷就在这里。
     push({ type: 'session.dispatching', active: false } as never);
     expect(queueLen()).toBe(1);
+    expect(rlog.info).toHaveBeenCalledWith('chat', 'queue dispatch decision', expect.objectContaining({
+      sessionId: SID,
+      outcome: 'user-stopped',
+      userStopped: true,
+      queueLength: 1,
+    }));
+    expect(JSON.stringify(vi.mocked(rlog.info).mock.calls)).not.toContain('排队的问题');
   });
 
   it('引擎按 interrupted 收尾（无 userStopped 盖章）同样扣留', () => {
