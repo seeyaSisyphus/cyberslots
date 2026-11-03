@@ -644,7 +644,7 @@ export class KapSubscriptionCoordinator {
   private fallback(id: string, kind: string): void {
     this.host.markLegacyFallback();
     this.host.audit('v2-ack-rejected', { id, kind });
-    this.host.notice(L('transcript 不可用，已降级 legacy 兼容', 'Transcript unavailable — downgraded to legacy compatibility'));
+    // 降级是自动兼容路径，legacy 事件仍可用；不向用户暴露内部协议名，只留审计。
     this.clearAck();
     this.clearProbe();
     try {

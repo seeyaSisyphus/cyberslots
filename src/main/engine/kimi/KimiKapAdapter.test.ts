@@ -3426,14 +3426,15 @@ describe('KimiKapAdapter v2 握手 / subscribe 2s ack 看护（B2/B3/M7）', () 
     await new Promise<void>((resolve) => wss.close(() => resolve()));
   });
 
-  it('2.4.1 ack 2s 无响应 → 一次性 legacy 降级（notice + close）', async () => {
+  it('2.4.1 ack 2s 无响应 → 一次性 legacy 静默降级（close，不弹 notice）', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, events, socket } = makeWireAdapter('2.4.1', true);
+      const { adapter, as, events, socket } = makeWireAdapter('2.4.1', true);
       expect(JSON.parse(socket.sent[0]!).type).toBe('subscribe_v2');
       await vi.advanceTimersByTimeAsync(2_100);
       expect(socket.closed).toBe(true);
-      expect(notices(events).some((n) => n.text.includes('legacy'))).toBe(true);
+      expect(as.legacyFallbackGen).toBe(1);
+      expect(notices(events).some((n) => n.text.includes('legacy'))).toBe(false);
       await adapter.dispose();
     } finally {
       vi.useRealTimers();
@@ -3457,14 +3458,15 @@ describe('KimiKapAdapter v2 握手 / subscribe 2s ack 看护（B2/B3/M7）', () 
     }
   });
 
-  it('2.4.1 ack 显式拒绝（code:1）→ 同代次一次性 legacy 降级', () => {
-    const { adapter, events, socket } = makeWireAdapter('2.4.1', true);
+  it('2.4.1 ack 显式拒绝（code:1）→ 同代次一次性 legacy 静默降级', () => {
+    const { adapter, as, events, socket } = makeWireAdapter('2.4.1', true);
     (adapter as unknown as { onAckFrame(p: Json, id: string): void }).onAckFrame({ code: 1 }, 'ack-1');
     expect(socket.closed).toBe(true);
-    expect(notices(events).some((n) => n.text.includes('legacy'))).toBe(true);
+    expect(as.legacyFallbackGen).toBe(1);
+    expect(notices(events).some((n) => n.text.includes('legacy'))).toBe(false);
   });
 
-  it('2.4.0 ack 成功但首个 prompt 后 2s 无 transcript → 一次性 legacy 降级', async () => {
+  it('2.4.0 ack 成功但首个 prompt 后 2s 无 transcript → 一次性 legacy 静默降级', async () => {
     vi.useFakeTimers();
     try {
       const { adapter, as, events, socket } = makeWireAdapter('2.4.0', true);
@@ -3473,7 +3475,8 @@ describe('KimiKapAdapter v2 握手 / subscribe 2s ack 看护（B2/B3/M7）', () 
       as.subscriptions.onPrompt();
       await vi.advanceTimersByTimeAsync(2_100);
       expect(socket.closed).toBe(true);
-      expect(notices(events).some((n) => n.text.includes('legacy'))).toBe(true);
+      expect(as.legacyFallbackGen).toBe(1);
+      expect(notices(events).some((n) => n.text.includes('legacy'))).toBe(false);
       await adapter.dispose();
     } finally {
       vi.useRealTimers();

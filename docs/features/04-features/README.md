@@ -27,7 +27,7 @@
 | 4.23 Antigravity 账号导入池与设置区块 | [04-23-antigravity-accounts.md](04-23-antigravity-accounts.md) |
 | 4.24 顶部钉住当前提问（QuestionPin） | [04-24-question-pin.md](04-24-question-pin.md) |
 | 4.25 Antigravity 额度不足自动切号 | [04-25-antigravity-failover.md](04-25-antigravity-failover.md) |
-| 4.26 kimi KAP 双通道 | [04-26-kimi-kap.md](04-26-kimi-kap.md) |
+| 4.26 kimi KAP（REST+WS 单通道） | [04-26-kimi-kap.md](04-26-kimi-kap.md) |
 | 4.27 应用内通知中心 | [04-27-notification-center.md](04-27-notification-center.md) |
 | 4.28 桌面萌宠（Desktop Pet） | [04-28-desktop-pet.md](04-28-desktop-pet.md) |
 | 4.29 browser use 日常浏览器模式（复用登录态与现有标签页） | [04-29-browser-everyday.md](04-29-browser-everyday.md) |

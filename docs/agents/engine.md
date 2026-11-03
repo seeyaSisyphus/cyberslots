@@ -227,4 +227,6 @@
 
 504. **手动中止回合的未消费 steer 必须在 `turn.ended` 前权威结算契约（强制）**：适配器在用户中止导致回合收尾时，若仍有已受理但未确认消费的 steer，必须在发出 `turn.ended` 前逐条下发 `steer.cancelled`（reason:`engine`）并清账，严禁只清内部台账让 UI 等 60s 超时兜底；渲染层只清 `steering` 标记、保留队列项原位，`SteerEchoTracker` 同步取消待回显登记，`userStopLatch` 扣留自动派发，严禁超时补 `user.echo` 冒充已送达。受理即回显、不存在持久「引导中」态的引擎不制造该状态，也不适用本条。
 
+505. **引擎协议代际选路必须服务端自报 + 握手能力 + 入站帧三层自证契约（强制）**：同一 CLI 的 stable / canary / 下一大版本可能并存不同 wire 代际时，禁止用本地 npm 包版本或固定 `protocol_version` 判定协议版本；必须按「服务端自报版本（`/meta` 的 major.minor）→ 握手能力（如 `server_hello.max_event_buffer_size` 是否存在）→ 入站帧自证（`interaction` / `transcript.*` / legacy 事件）」三层选路。`unknown` 必须保留为显式未决态，不得把「没探测到」当旧版本静默发 legacy 订阅，也不得用 pre-release 的完整 semver 大小比较代替代际判断。
+
 506. **引擎自报「终态 / 静默」信号的语义边界契约（强制）**：`agent_end.isTerminal` 一类信号只说明「没有 continuation / async delivery」，**不等于后台作业已结束**；适配器不得据此清掉仍挂在 rail 台账上存活的作业账，必须保留其 `background.status` 计数，直到作业自身终态帧或 `session_settled` / 引擎退出才同批出清。后台任务明细（rail）与计数（placeholder / 看板 / 侧栏 / 排序）只许同生同灭，任一方向的分叉都属缺陷。
