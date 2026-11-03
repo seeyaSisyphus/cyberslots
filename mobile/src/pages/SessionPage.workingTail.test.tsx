@@ -77,7 +77,8 @@ function seedSession(status: SessionSummary['status']): void {
 }
 
 const scrollEl = (): HTMLElement | null => document.querySelector<HTMLElement>('.session-scroll');
-const hasWorkingText = (): boolean => (scrollEl()?.textContent ?? '').includes('Working…');
+const hasWorkingText = (): boolean =>
+  Array.from(scrollEl()?.querySelectorAll<HTMLElement>('.activity-text[data-text="Working…"]') ?? []).some((el) => !el.closest('[hidden]'));
 
 describe('SessionPage 流尾 Working…：准入判据与尾行残影重绘保护', () => {
   let host: HTMLDivElement;
@@ -173,7 +174,7 @@ describe('SessionPage 流尾 Working…：准入判据与尾行残影重绘保�
     expect(hasWorkingText()).toBe(false);
   });
 
-  it('仅 turnBusy 先回落、消息流判据尚未变化时，卸载 Working… 也必须重绘', async () => {
+  it('仅 turnBusy 先回落：先隐藏驻留并停掉动画，再卸载尾行', async () => {
     await mountWith([user(1), readTool(1)]);
     const el = scrollEl()!;
     const frames = captureAnimationFrames();
@@ -182,13 +183,42 @@ describe('SessionPage 流尾 Working…：准入判据与尾行残影重绘保�
         seedSession('idle');
       });
       expect(hasWorkingText()).toBe(false);
+      const exitRow = el.querySelector<HTMLElement>('[data-tail-activity-exit="true"]');
+      expect(exitRow, '动画行必须先隐藏驻留，不能直接硬删').not.toBeNull();
+      expect(exitRow!.hidden).toBe(true);
+      expect(exitRow!.style.display).toBe('none');
+      expect(exitRow!.querySelector('.brand-sparkle')).toBeNull();
+      expect(exitRow!.querySelector('.activity-text[data-text="Working…"]')!.closest('[hidden]')).toBe(exitRow);
       expect(frames.callbacks.length).toBeGreaterThan(0);
       expect(el.style.opacity).toBe('0.999');
       await frames.flush();
       expect(el.style.opacity).toBe('');
+
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 70));
+      });
+      expect(el.querySelector('[data-tail-activity-exit]')).toBeNull();
+      expect(el.style.opacity).toBe('');
     } finally {
       frames.restore();
     }
+  });
+
+  it('隐藏驻留尚未卸载时新回合到来 → 取消退出，Working… 不被迟到定时器误删', async () => {
+    await mountWith([user(1), readTool(1)]);
+    await act(async () => {
+      seedSession('idle');
+    });
+    expect(scrollEl()!.querySelector('[data-tail-activity-exit="true"]')).not.toBeNull();
+    await act(async () => {
+      seedSession('running');
+    });
+    expect(scrollEl()!.querySelector('[data-tail-activity-exit="true"]')).toBeNull();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 70));
+    });
+    expect(hasWorkingText()).toBe(true);
+    expect(scrollEl()!.querySelector('[data-tail-activity-exit="true"]')).toBeNull();
   });
 
   it('尾行消失 / 本回合收口时触发一帧渲染面重建（残影重绘保护），随后自动复原', async () => {

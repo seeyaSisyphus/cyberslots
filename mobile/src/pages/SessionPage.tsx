@@ -5048,7 +5048,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   );
 
   const tailVisible =
-    tailLoaded && items.length > 0 && !hasVisibleActivity(shown) && (sending || enqueuing || (turnBusy && tailState.showWorking));
+      tailLoaded && items.length > 0 && !hasVisibleActivity(shown) && (sending || enqueuing || (turnBusy && tailState.showWorking)),
+    tailLabel = enqueuing ? '排队中…' : sending ? '派发中…' : 'Working…',
+    // 先隐藏但保留 DOM，让尾缘的伪元素与星芒动画退出渲染后再卸载。
+    tailVis = useEnterLeave(tailVisible, 50);
   const prevTailRef = useRef({ open: tailState.open, visible: tailVisible });
   useLayoutEffect(() => {
     const tailClosed = prevTailRef.current.open && !tailState.open;
@@ -5847,22 +5850,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 Working… 只在桌面侧出现 dispatching / running / awaiting 后显示，
                 且必须「流尾确有未收尾回合」（tailState.showWorking，契约 8）——
                 只按会话状态投影门控会在推送迟到/丢帧时给出虚假进行态。 */}
-            {tailVisible && (
-              sending || enqueuing ? (
-                <div className="flex items-center gap-1.5 text-[13px]">
-                  <BrandSpinner size={14} color="var(--accent)" />
-                  <span className="activity-text font-medium" data-text={enqueuing ? '排队中…' : '派发中…'}>
-                    {enqueuing ? '排队中…' : '派发中…'}
-                  </span>
-                </div>
-              ) : (
-                <div className="flex items-center gap-1.5 text-[13px]">
-                  <BrandSpinner size={14} color="var(--accent)" />
-                  <span className="activity-text font-medium" data-text="Working…">
-                    Working…
-                  </span>
-                </div>
-              )
+            {tailVis.mounted && (
+              <div
+                data-tail-activity-exit={!tailVisible}
+                hidden={!tailVisible}
+                className="items-center gap-1.5 text-[13px]"
+                style={{ display: tailVisible ? 'flex' : 'none' }}
+              >
+                <BrandSpinner size={14} color="var(--accent)" spinning={tailVisible} />
+                <span className="activity-text font-medium" data-text={tailLabel}>
+                  {tailLabel}
+                </span>
+              </div>
             )}
           </div>
         </div>
