@@ -10,7 +10,7 @@
  * 本文件把**类别（分派）**、**入组资格**、**活动组摘要**收敛成一份：
  *  · `toolPresentationOf` —— 两端 dispatch 的 switch 唯一来源；
  *  · `isResidentPresentation` —— 折进 Worked for 会藏掉交互入口的常驻卡门控；
- *  · `joinsActivityGroup` —— 唯一入组判定（含后台/带图两个否决条件）；
+ *  · `joinsActivityGroup` —— 唯一入组判定（后台跨回合是唯一否决条件）；
  *  · `activityCategoryOf` / `summarizeActivity` / `formatActivitySummary` —— 连续活动
  *    组的类别、计数与英文摘要（单复数、混合、只有 agent 都在这里）。
  *
@@ -140,22 +140,28 @@ export function isBackgroundTool(msg: ToolPresentationView): boolean {
   return msg.background === true || msg.content?.background === true;
 }
 
-/** 带图片产物的工具：缩略图在组摘要态不可见，禁止入组。 */
+/** 带图片产物的工具（`read_image` / `generate_image` / 插件与 MCP 截图）：
+ *  渲染层据此让该行**可展开** —— 缩略图随行折叠，不再以正文兄弟块常驻可见。 */
 export function hasToolImages(msg: ToolPresentationView): boolean {
   return (msg.content?.images?.length ?? 0) > 0;
 }
 
 /**
- * 唯一入组判定：presentation ∈ {shell,line} 且非后台、非带图。
+ * 唯一入组判定：presentation ∈ {shell,line} 且非后台。
  *
  * 后台工具入组会让整组永久 active（`foldFinishedTurns` 对含进行中条目的组不折叠），
- * 同回合其余过程块再也进不了 Worked for；带图工具的缩略图会被组摘要吞掉。
+ * 同回合其余过程块再也进不了 Worked for，故仍否决。
+ *
+ * **带图工具入组**（2026-11-03 用户裁决）：图片是工具结果的呈现细节，不是打断
+ * 过程流单独常驻的「正文兄弟块」。入组后缩略图只在该工具行展开时渲染
+ * （`ToolLine` 把 `ToolImages` 放进行级折叠），组摘要折叠态不会露出，也就不存在
+ * 「缩略图被组摘要吞掉」的问题。
  * 其余 7 类产物卡天然打断活动组（返回值自动为 false）。
  */
 export function joinsActivityGroup(msg: ToolPresentationView): boolean {
   const p = toolPresentationOf(msg);
   if (p !== 'shell' && p !== 'line') return false;
-  return !isBackgroundTool(msg) && !hasToolImages(msg);
+  return !isBackgroundTool(msg);
 }
 
 /** 活动组内的工具类别（thinking 行不参与统计）。 */
@@ -196,6 +202,9 @@ export interface ActivityCounts {
   searches: number;
   fetches: number;
   agents: number;
+  /** 工具输出图片张数（`read_image` / `generate_image` / MCP 截图）。
+   *  与 `reads` 互斥计数：图片不是「读了 N 个文件」，摘要必须如实说 image。 */
+  images: number;
   others: number;
   /** 工具调用条数（不含 thinking 行）。 */
   total: number;
@@ -265,7 +274,12 @@ function readFileKey(e: ActivityEntryView): string | undefined {
   return readPathIdentity(e.locations?.[0] ?? e.diff?.path ?? e.title);
 }
 
-/** 只统计 `kind === 'tool_call'`：thinking 行不计入任何类别（否则会被算进 others）。 */
+/** 只统计 `kind === 'tool_call'`：thinking 行不计入任何类别（否则会被算进 others）。
+ *
+ *  **带图工具按图片张数单独计数**（2026-11-03 用户裁决 + 契约 453 口径）：图片结果
+ *  不是「读了 N 个文件」——按 file 计会把 `read_image` 读成 `Explored 1 file`（同图
+ *  重复读还去重不了，属双错）。图片也不参与 `readFileKey` 去重（无路径身份），
+ *  按实际看到的图片张数如实计数；组摘要因此天然带上 `N image(s)` 的发现入口。 */
 export function summarizeActivity(entries: readonly ActivityEntryView[]): ActivityCounts {
   const counts: ActivityCounts = {
     commands: 0,
@@ -273,6 +287,7 @@ export function summarizeActivity(entries: readonly ActivityEntryView[]): Activi
     searches: 0,
     fetches: 0,
     agents: 0,
+    images: 0,
     others: 0,
     total: 0,
     failed: 0,
@@ -283,6 +298,11 @@ export function summarizeActivity(entries: readonly ActivityEntryView[]): Activi
     if (e.kind !== 'tool_call') continue;
     counts.total += 1;
     if (e.status === 'failed') counts.failed += 1;
+    // 图片先于类别分流：带图工具不并入 read/other（否则摘要会说「file」/「tool」）。
+    if (hasToolImages(e)) {
+      counts.images += e.content?.images?.length ?? 0;
+      continue;
+    }
     switch (activityCategoryOf(e)) {
       case 'command':
         counts.commands += 1;
@@ -316,10 +336,10 @@ const n = (count: number, one: string, many: string): string => `${count} ${coun
 /**
  * 活动组摘要（英文短词，与既有 `Ran` / `Explored` 口径一致）。
  *
- * 段序固定：commands → reads → searches → fetches → agents → others。
+ * 段序固定：commands → reads → images → searches → fetches → agents → others。
  * 首段动词只有一条二分规则：
  *  · commands > 0 → `Ran N commands`，其后各段裸词；
- *  · commands === 0 且 read/search/fetch > 0 → 整段以 `Explored ` 开头；
+ *  · commands === 0 且 read/image/search/fetch > 0 → 整段以 `Explored ` 开头；
  *  · 否则无动词（agent-only / others-only / 混合）。
  * `total === 0` 返回空串（渲染端不得因此渲染空行）。
  */
@@ -328,11 +348,12 @@ export function formatActivitySummary(counts: ActivityCounts): string {
   const segments: string[] = [];
   if (counts.commands > 0) segments.push(n(counts.commands, 'command', 'commands'));
   if (counts.reads > 0) segments.push(n(counts.reads, 'file', 'files'));
+  if (counts.images > 0) segments.push(n(counts.images, 'image', 'images'));
   if (counts.searches > 0) segments.push(n(counts.searches, 'search', 'searches'));
   if (counts.fetches > 0) segments.push(n(counts.fetches, 'fetch', 'fetches'));
   if (counts.agents > 0) segments.push(n(counts.agents, 'agent query', 'agent queries'));
   if (counts.others > 0) segments.push(n(counts.others, 'tool', 'tools'));
-  const explored = counts.commands === 0 && counts.reads + counts.searches + counts.fetches > 0;
+  const explored = counts.commands === 0 && counts.reads + counts.images + counts.searches + counts.fetches > 0;
   const prefix = counts.commands > 0 ? 'Ran ' : explored ? 'Explored ' : '';
   return `${prefix}${segments.join(' · ')}`;
 }

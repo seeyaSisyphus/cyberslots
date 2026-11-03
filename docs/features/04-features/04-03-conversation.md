@@ -119,4 +119,13 @@
   - **④ 验证** —— `npx tsc --noEmit -p mobile/tsconfig.json` **exit 0**（零报错）；定向 `npx vitest run mobile/src/components/StreamItems.memo.test.tsx mobile/src/components/TurnParts.taskCard.test.tsx` → **2 文件 74 例全绿**；按契约 417 **未跑全量**。**待用户实测 / 待下一轮定位**：折叠态「Worked for …」行下方不再有多余横线与 8px 空档；「正文被折进折叠区」仍为已知未修问题。
   - **行为口诀**：**「折叠态只留一行摘要，分隔线随展开进出；正文进不进折叠看分段判据，不在行内装饰上找」**。
 
+- **带图工具并入活动组并随行折叠 · 组摘要按图片张数计数 · 运行期活动窗下方仍可见（2026-11-03，功能设计遗漏收口，契约 431 修订，详见 [index.md](../index.md) 与 [00-changelog.md](../00-changelog.md) 同日条目）**：用户报障「这种 read image 工具调用，跟随工具调用完成后一起折叠起来就好了吧，不需要单独放到外面吧」。**根因**：`@shared/toolPresentation.joinsActivityGroup` 曾把「带图」列为入组否决条件（担心缩略图被组摘要吞掉），`ToolLine` 又把 `ToolImages` 渲染在行级折叠之外 —— 带图工具既不进组、图片又常驻可见，完成的 `read_image` 便夹在两条已折叠的组摘要之间单独占一大块，把连续工具活动切成两段。属「带图工具只按『缩略图必须常驻可见』规划，未规划『结果图片随工具行折叠、由组摘要计数披露』」的功能设计遗漏收口。落地：
+  - **① 统一入组（`src/shared/toolPresentation.ts`）** —— `joinsActivityGroup` 唯一否决条件收回「后台跨回合工具」；带图工具与 read/命令同组计数，`hasToolImages` 保留为行级可展开 / 图片标识判据。
+  - **② 缩略图随行折叠（`src/renderer/src/components/stream/leaves/ToolLine.tsx` / `ToolImages.tsx`）** —— `ToolImages` 移入行级 `Collapsible`；`expandable = 有文本明细 || 有图片`（有图无文本、MCP 截图等也能点开）；行尾常驻 `Image` 图标（>1 张带数字，附 `sr-only` 读法）并补 `aria-expanded`；折叠态不挂载 data URL 解码（原 `alt` 为空的可访问名）。
+  - **③ 图片单独计数（`@shared/toolPresentation`）** —— `ActivityCounts` 新增 `images`；带图工具先于类别分流、不并入 reads/others；摘要段序变为 `Ran N commands · N files · N images · …`，根除 `read_image` 显示成 `Explored 1 file` 的误导（一次结果多图按张数计；图片无路径身份，不按图去重）。
+  - **④ 运行期仍可见（`src/renderer/src/components/MessageList.tsx`）** —— 活动组尚未收口时，带图条目的缩略图渲染在 3 行活动窗**下方**；组一收口即随摘要/行级折叠收起，兼顾「完成后一起折叠」与「运行中图不整回合消失」。
+  - **⑤ 注释与规范同步** —— `src/shared/turnFold.ts` 两处「带图不入组」旧注释改为现语义；`docs/agents/ui.md` 契约 431 同步（入组、行级折叠、常驻图片标识、图片计数、活动窗期可见）。
+  - **⑥ 验证** —— 定向 6 套件 / **76 例全绿**（`toolPresentation` 41、`MessageList.thinkingFold` 19、`SubagentTranscript.toolSummary` 3、`MessageList.toolProgress` 5、`ToolLine.agentMessage` 3、`streamKernel.imports` 5）；契约 203 可失败性：恢复带图否决 / 把 `ToolImages` 移出 `Collapsible` / 把展开判据收回 `!!detail`，均精准转红。`npm run typecheck` 本改动 8 文件 0 error（整链仍被其他会话在途 `DshAdapter.ts` 拦截）；`check-reuse`、`ui-guard`、`agents-md check` 通过；按契约 417 **未跑全量**。**待用户实测**：发一张截图让 agent `read_image` 后继续跑命令 —— 运行中图片出现在活动条下方；工具全部完成、组收口后图片收起，摘要为 `Ran N commands · N images`；展开摘要可见行内图片角标，点行才出缩略图。
+  - **行为口诀**：**「带图入组不单列，图随行折有角标；组摘要按张数，活动窗下仍可见」**。
+
 > [← 返回总览](../index.md)

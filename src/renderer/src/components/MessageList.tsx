@@ -27,6 +27,7 @@ import MessageItem, { Collapsible, RowIconSlot, ShellCard, SnapshotRun, Thinking
 import { ThinkingRevealWindow } from './ThinkingRevealWindow';
 import ExecTranscriptModalHost from './ExecTranscriptModalHost';
 import { ActivityGroupSummary } from './stream/ActivityGroupSummary';
+import { ToolImages } from './stream/leaves/ToolImages';
 import { ToolRow } from './stream/ToolRow';
 import { WorkedRow } from './stream/WorkedRow';
 import { BrandSpinner } from './brand';
@@ -46,6 +47,7 @@ import {
   activityCategoryOf,
   activityLeadKind,
   formatActivitySummary,
+  hasToolImages,
   summarizeActivity,
   toolPresentationOf,
   type ActivityCounts,
@@ -518,6 +520,13 @@ function ActivityWindow({
   const revealed = entries.filter(
     (e): e is ThinkMsg => e.kind === 'thinking' && isThinkOpen(e.id) && !tailIds.has(e.id),
   );
+  /** 带图工具（`read_image` / `generate_image` / MCP 截图）：活动组尚未收口期间，
+   *  缩略图仍就地可见（与改前同体验）；组一收口就随摘要/行级折叠收起。
+   *  这样既满足「完成后随工具调用一起折叠」，又不会让运行中的图整整一个回合消失
+   *  （2026-11-03 红队审核 F1）。图片挂在 3 行定高活动窗**下方**，不参与开窗高度。 */
+  const imageEntries = entries.filter(
+    (e): e is ToolMsg => e.kind === 'tool_call' && hasToolImages(e),
+  );
   // 图标与进行态动词同源（activityLeadKind）：有命令走 shell（Running），否则 explore（Exploring）。
   const verb = activityLeadKind(counts) === 'shell' ? 'Running' : 'Exploring';
   return (
@@ -577,6 +586,12 @@ function ActivityWindow({
       {/* 兜底：被展开的思考行已滚出尾部视窗（不在 tail 内）时，正文仍渲染到视窗下方。 */}
       {revealed.map((r) => (
         <ThinkingRevealWindow key={r.id} text={r.text} streaming={r.streaming} tone="ink-faint" textClassName="text-[12.5px]" />
+      ))}
+      {/* 带图工具缩略图：组仍在活动态 → 图片就地可见；组收口后由摘要/行级折叠接管。 */}
+      {imageEntries.map((e) => (
+        <div key={`tool-images-${e.id}`} className="mt-1">
+          <ToolImages images={e.content?.images} />
+        </div>
       ))}
     </div>
   );

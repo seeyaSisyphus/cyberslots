@@ -189,12 +189,14 @@ describe('joinsActivityGroup：唯一入组判定', () => {
     }
   });
 
-  it('后台工具与带图工具不得入组（两条否决条件各自独立）', () => {
+  it('后台工具否决入组；带图工具照常入组（缩略图随行折叠）', () => {
     // 删掉 `!isBackgroundTool(msg)` → 后台 Bash 重新入组（整组永久 active），断言红。
     expect(joinsActivityGroup(tool({ toolKind: 'execute', background: true }))).toBe(false);
     expect(joinsActivityGroup(tool({ toolKind: 'execute', content: { background: true } }))).toBe(false);
-    // 删掉 `!hasToolImages(msg)` → 图片缩略图被组摘要吞掉，断言红。
-    expect(joinsActivityGroup(tool({ toolKind: 'other', content: { images: ['x'] } }))).toBe(false);
+    // 带图工具入组（2026-11-03 用户裁决）：图片改为随工具行折叠，折叠态不露出，
+    // 不再以正文兄弟块打断活动组。改回「带图不入组」→ 下面两条断言红。
+    expect(joinsActivityGroup(tool({ toolKind: 'read', content: { images: ['x'] } }))).toBe(true);
+    expect(joinsActivityGroup(tool({ toolKind: 'other', content: { images: ['x'] } }))).toBe(true);
     // 非后台非带图的命令照常入组（防止把整条判定写成永远 false 的假绿）。
     expect(joinsActivityGroup(tool({ toolKind: 'execute' }))).toBe(true);
   });
@@ -240,7 +242,24 @@ describe('summarizeActivity：只统计 tool_call，thinking 不计入', () => {
       entry('tool_call', { toolKind: 'other', toolName: 'ListAgents' }),
       entry('tool_call', { toolKind: 'other', toolName: 'mcp__x__y' }),
     ]);
-    expect(counts).toEqual({ commands: 1, reads: 2, searches: 1, fetches: 1, agents: 1, others: 1, total: 7, failed: 1 });
+    expect(counts).toEqual({ commands: 1, reads: 2, searches: 1, fetches: 1, agents: 1, images: 0, others: 1, total: 7, failed: 1 });
+  });
+
+  it('★ 带图工具按图片张数单独计数（不并进 files / others）', () => {
+    // 删掉 summarizeActivity 里的 hasToolImages 分支 → read_image 落回 reads，
+    // 摘要变 `1 file`，本用例红（2026-11-03 用户裁决：图片不是文件）。
+    const one = summarizeActivity([
+      entry('tool_call', { toolKind: 'read', toolName: 'read_image', title: 'read_image', content: { images: ['x'] } }),
+    ]);
+    expect(one).toMatchObject({ reads: 0, images: 1, total: 1 });
+
+    // 一次结果多图按**张数**计；同图重复读两次 → 2 images（无路径身份，不误并）。
+    const many = summarizeActivity([
+      entry('tool_call', { toolKind: 'other', toolName: 'mcp_shot', content: { images: ['a', 'b', 'c'] } }),
+      entry('tool_call', { toolKind: 'read', toolName: 'read_image', title: 'read_image', content: { images: ['x'] } }),
+      entry('tool_call', { toolKind: 'read', toolName: 'read_image', title: 'read_image', content: { images: ['x'] } }),
+    ]);
+    expect(many).toMatchObject({ reads: 0, others: 0, images: 5, total: 3 });
   });
 
   it('★ files 按唯一文件计数：同一文件多次读取只算一次（全文 + 任意选择器）', () => {
@@ -311,6 +330,7 @@ const counts = (over: Partial<ActivityCounts>): ActivityCounts => ({
   searches: 0,
   fetches: 0,
   agents: 0,
+  images: 0,
   others: 0,
   total: 0,
   failed: 0,
@@ -326,6 +346,9 @@ describe('formatActivitySummary：段序、单复数与首段动词', () => {
     [{ reads: 1, searches: 1, total: 2 }, 'Explored 1 file · 1 search'],
     [{ fetches: 1, total: 1 }, 'Explored 1 fetch'],
     [{ reads: 1, others: 1, total: 2 }, 'Explored 1 file · 1 tool'],
+    // 图片单独成段（2026-11-03）：图片不是 file；段序在 files 之后。
+    [{ images: 1, total: 1 }, 'Explored 1 image'],
+    [{ commands: 2, reads: 1, images: 2, total: 5 }, 'Ran 2 commands · 1 file · 2 images'],
     [{ agents: 1, total: 1 }, '1 agent query'],
     [{ agents: 2, total: 2 }, '2 agent queries'],
     [{ others: 1, total: 1 }, '1 tool'],
@@ -333,10 +356,10 @@ describe('formatActivitySummary：段序、单复数与首段动词', () => {
     [{ agents: 1, others: 2, total: 3 }, '1 agent query · 2 tools'],
     [{ searches: 2, total: 2 }, 'Explored 2 searches'],
     [{ fetches: 2, total: 2 }, 'Explored 2 fetches'],
-    // 全类别混合：段序固定 commands → files → searches → fetches → agents → tools。
+    // 全类别混合：段序固定 commands → files → images → searches → fetches → agents → tools。
     [
-      { commands: 2, reads: 1, searches: 1, fetches: 1, agents: 1, others: 1, total: 7 },
-      'Ran 2 commands · 1 file · 1 search · 1 fetch · 1 agent query · 1 tool',
+      { commands: 2, reads: 1, images: 2, searches: 1, fetches: 1, agents: 1, others: 1, total: 9 },
+      'Ran 2 commands · 1 file · 2 images · 1 search · 1 fetch · 1 agent query · 1 tool',
     ],
   ];
   for (const [c, expected] of cases) {
