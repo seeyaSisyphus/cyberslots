@@ -1470,7 +1470,7 @@ export default function HomePage(): JSX.Element {
                         allSessions={treeUniverse}
                         collapsedBranches={collapsedBranches}
                         onToggleBranch={toggleBranch}
-                        hideFolder={g.kind === 'project' || g.kind === 'chat'}
+                        hideFolder
                         step={groupSteps[g.key] ?? 0}
                         onExpandStep={() => {
                           setGroupSteps((prev) => ({

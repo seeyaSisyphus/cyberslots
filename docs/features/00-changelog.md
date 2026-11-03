@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-03 追加（移动端位置组内会话卡片去复读 —— 工作区组补齐隐藏目录行 · 元信息行与目录行同判据 · 相对时间统一上提至标题行，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-338-mobile-home-and-session-ux-refine.md](04-features/04-338-mobile-home-and-session-ux-refine.md) §2.8 同日条目）**：用户报障「移动端工作区内会话卡片重复显示项目名」。核对确认「组内隐藏冗余目录行」这一去重设计当初只规划到**同名项目组 / 聊天组**两类位置组入口，首页后来接入**命名工作区一级位置组**（契约 262 / 04-274）时未把该入口一并纳入 —— `HomePage` 长期以 `hideFolder={g.kind === 'project' || g.kind === 'chat'}` 判定，工作区组恒为「不隐藏」，且 `SessionCard` 内部对元信息行另按 `extraRoots` 分叉（多目录时即便隐藏目录行也照旧保留元信息行），导致多目录工作区组内逐卡复读「📁 目录名 + 其余目录 `+N` 胶囊」，与组头已承载的「工作区名 + ×N 目录数」重复。属「组内去重只按『项目组 / 聊天组』规划、漏了『工作区组』入口」的功能设计遗漏补齐。落地：
+> - **① 位置组统一隐藏目录行（`mobile/src/pages/HomePage.tsx`）** —— 分组视图下 `SessionListRows` 一律下发 `hideFolder`（不再按组类型分流），项目组 / 聊天组 / 工作区组三类位置组的组内会话卡片行为完全同构；置顶组（`PinnedGroup`，会话已脱离原分组）与平铺视图不经此路径，`hideFolder` 保持默认 `false`，目录行与元信息行照常呈现。
+> - **② 元信息行与目录行同判据（`mobile/src/components/SessionCard.tsx`）** —— `hideFolder` 为真时**整行**元信息行（📁 目录名 + 其余目录 `+N` 胶囊 + 行尾时间）不再渲染，不再按 `extraRoots` 分叉；目录身份只在脱离分组（置顶区）与平铺视图承载，组内由组头单点呈现。
+> - **③ 相对时间统一上提至标题行（`mobile/src/components/SessionCard.tsx`）** —— `hideFolder` 为真时相对时间恒定紧随赛马标右侧呈现（`shrink-0 self-center text-[11px] tabular-nums ml-1`），根除「有额外目录时时间掉到第二行、无额外目录时上提」的行位漂移。
+> - **关键文件**：`mobile/src/components/SessionCard.tsx`、`mobile/src/pages/HomePage.tsx`、`mobile/src/components/SessionCard.homeRefine.test.tsx`。
+> - **④ 验证** —— 定向单测 `mobile/src/components/SessionCard.homeRefine.test.tsx` **8 例全绿**（新增 2 例：多目录工作区会话在 `hideFolder=true` 时不出现目录名与 `+1` 胶囊；在 `hideFolder=false` 时目录行与 `+1` 胶囊照常呈现）；`npm run typecheck:mobile` 零错误；`npm run scope:check` 改动面封闭；按契约 417 **未跑全量**。**待用户实测**：手机端首页展开一个多目录工作区组，组内每张会话卡片不再出现 📁 目录名与 `+N` 胶囊，相对时间贴在标题行右侧；置顶区与平铺视图仍保留目录行。
+> - **行为口诀**：**「组内不复读目录，时间恒在标题行；置顶与平铺才见归属」**。
+>
+> 最后更新：2026-11-03（**移动端位置组内会话卡去复读** —— 工作区组补齐隐藏目录行 · 元信息行同判据 · 相对时间统一上提标题行 · 定向 8 例全绿，待用户实测）
+
 > 🆕 **2026-11-03 追加（退出任务确认闸门 —— 活跃任务 / 定时任务分流提示 · 取消不销毁窗口现场 · 系统关机不阻塞 · 关闭 / 托盘 / 二次退出三路收口，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-41-desktop-shell-chat-ux.md](04-features/04-41-desktop-shell-chat-ux.md) §十 同日条目）**：此前的退出路径只规划了「防孤儿清理」：非托盘模式点关闭、托盘「退出」、系统关机都直接拆服务退出，正在跑的回合 / 子代理 / 后台任务 / 赛马 / 引擎升级 / 排队消息会被静默打断，用户也不知道应用关闭期间已启用的定时任务不会运行 —— 属「退出只按『杀掉子进程』规划、未按『先盘任务再让用户决定』规划」的功能设计遗漏补齐。落地：
 > - **① 退出检查单一真源（新增 `src/main/quitGuard.ts`）** —— `inspectQuitWork` 把工作分成两类：`activeTasks`（有在途工作的会话 · 未结束且非纯人工等待的赛马 · 运行中的定时任务 · 运行中 / 排队中的引擎升级 · outbox 排队消息）与 `scheduledTasks`（已启用、未因归档暂停、且存在自动计划的任务）；`goalHasPendingWork` 在退出口径下只认 `active` Goal（`paused / blocked / usageLimited / budgetLimited` 不拦退出，但仍保护消息常驻）；`countQueuedMessages` 只读计数、不改写 outbox。
 > - **② 确认弹窗（`QuitConfirmation`，同文件）** —— 空闲且无定时任务时静默放行；按 `active` / `scheduled` / `both` 三档文案分别说明后果；默认按钮与 Esc 均为「取消」（`defaultId / cancelId = 1`），破坏性退出不能被回车误确认；检查抛错按「有活跃任务」处理（fail-closed），原生弹窗失败保持应用不退出；并发确认合并为同一个 Promise，`dispose()` 后迟到的批准不再生效；Windows 弹窗带应用图标。

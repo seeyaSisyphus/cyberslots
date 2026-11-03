@@ -44,7 +44,7 @@
   - 折叠态当组内存在活跃会话时挂载 `PlanetOrbit` 天体星轨动效并将图标点亮为品牌金；
   - 存在待决策（`awaiting`）或未读会话时，在组头会话计数右侧点亮琥珀/金色指示微标，根除折叠“盲盒”。
 - **`SessionCard` 去重与右对齐贯通**：
-  - 单目录工作区或普通对话隐藏冗余的父目录行（`hideFolder`）；
+  - 位置组（项目组 / 聊天组 / 工作区组）组内一律隐藏冗余的父目录行与元信息行（`hideFolder`），目录身份由组头单点承载；脱离分组的置顶区与平铺视图保留目录行（判定口径与演进见 §2.8）；
   - 标题行元素装配顺序标准化：标题占据弹性空间，赛马标（`🏇`）紧挨时间左侧呈现，相对时间在整行最右端通过 `shrink-0 tabular-nums ml-1` 像素级纵向贯通对齐；
   - 动态滚动侦测：列表触底（`atListBottom`）时自动淡出底部羽化渐变遮罩。
 
@@ -98,6 +98,18 @@
   - 确保相邻两行之间在物理上恒定只有一根极淡单层单向顶边线（$40\%$ 透明度），杜绝叠加发黑发重。
 - **移除指标嵌套框（去 Box-in-Box，契约 2）**：
   - 移除包裹右侧 diff 增减（`+N −N`）与后台任务指标（耗时、事件数）的多余浅白卡片边框与底色，还原为纯净幽灵流文本（`gap-1.5 font-mono text-[10.5px] tabular-nums`），彻底消除卡内割裂感。
+
+### 2.8 位置组内会话卡片去复读：工作区组补齐隐藏目录行（2026-11-03 · 功能设计遗漏补齐）
+
+- **问题与根因**：
+  - 用户报障「移动端工作区内会话卡片重复显示项目名」；
+  - 「组内隐藏冗余目录行」（`hideFolder`）最初只规划到**同名项目组 / 聊天组**两类位置组入口；首页后续接入**命名工作区一级位置组**（契约 262 / 04-274）时未把该入口一并纳入 —— `HomePage` 长期以 `hideFolder={g.kind === 'project' || g.kind === 'chat'}` 判定，工作区组恒为「不隐藏」；
+  - `SessionCard` 内部另有一层分叉：元信息行按 `(!hideFolder || extraRoots > 0)` 渲染，即多目录场景即便隐藏目录行也照旧保留元信息行 —— 结果是多目录工作区组内逐卡复读「📁 目录名 + 其余目录 `+N` 胶囊」，与组头已承载的「工作区名 + ×N 目录数」重复。
+- **改法**：
+  - **位置组统一隐藏（`HomePage.tsx`）**：分组视图下 `SessionListRows` 一律下发 `hideFolder`（不再按组类型分流），项目组 / 聊天组 / 工作区组三类位置组行为同构；置顶组（`PinnedGroup`，会话已脱离原分组）与平铺视图不经此路径，`hideFolder` 保持默认 `false`，目录行与元信息行照常呈现。
+  - **元信息行与目录行同判据（`SessionCard.tsx`）**：`hideFolder` 为真时整行元信息行（📁 目录名 + `+N` 胶囊 + 行尾时间）不再渲染，不再按 `extraRoots` 分叉。
+  - **相对时间统一上提（`SessionCard.tsx`）**：`hideFolder` 为真时相对时间恒定紧随赛马标右侧呈现（`shrink-0 self-center text-[11px] tabular-nums ml-1`），根除「有额外目录时时间掉到第二行、无额外目录时上提」的行位漂移。
+- **行为口诀**：**「组内不复读目录，时间恒在标题行；置顶与平铺才见归属」**。
 ---
 
 ## 3. 改动文件清单
@@ -105,9 +117,9 @@
 - `src/shared/groupExpand.ts`（新增）：双端展开阶梯单一真源（默认 7、停靠点 [7,17,32]、步进 [10,15]、步序映射、文案档位计算）。
 - `src/shared/groupExpand.test.ts`（新增）：阶梯单一真源规格单测。
 - `mobile/src/components/SessionListRows.tsx`：接入共享阶梯，方案 A 规约步进文案，收起至前 7 条。
-- `mobile/src/pages/HomePage.tsx`：大组阶梯展开阶段持久化（`cs.mobile.home.groupSteps`）。
+- `mobile/src/pages/HomePage.tsx`：大组阶梯展开阶段持久化（`cs.mobile.home.groupSteps`）；分组视图一律下发 `hideFolder`（位置组去复读，见 §2.8）。
 - `mobile/src/components/PositionGroupHeader.tsx`：组头组件提取，包含折叠态天体星轨与未读指示。
-- `mobile/src/components/SessionCard.tsx`：单目录隐藏、赛马标紧随时间、时间最右贯通对齐。
+- `mobile/src/components/SessionCard.tsx`：单目录隐藏、赛马标紧随时间、时间最右贯通对齐；目录行与元信息行同判据隐藏、相对时间恒定上提标题行（见 §2.8）。
 - `mobile/src/pages/SessionPage.tsx`：TopRails 独立悬浮 6px 留白、剔除 phantom retry 门控加挂 empty:hidden、输入框 24px 大胶囊、底栏 32px 齐高、发送钮对齐桌面端。
 - `mobile/src/components/TurnParts.tsx`：`EditCard` 尺寸（rounded-lg py-1.5）与半透底衬微调。
 - `mobile/src/components/SessionToolbar.tsx`：`ContextRing` 笔触与底轨优化。
@@ -120,7 +132,7 @@
 - `src/renderer/src/shortcuts.test.ts`：桌面快捷键默认可见 7 条断言更新。
 - `mobile/src/pages/HomePage.groupExpansion.test.tsx`（新增）：大组阶梯展开（7→17→32→40）与生命周期记忆单测。
 - `mobile/src/pages/HomePage.throttle.test.tsx`：大组限流与活跃会话全量保留单测。
-- `mobile/src/components/SessionCard.homeRefine.test.tsx`：会话卡片右对齐与赛马标单测。
+- `mobile/src/components/SessionCard.homeRefine.test.tsx`：会话卡片右对齐与赛马标单测；新增工作区组目录行去复读两例（`hideFolder=true` 无目录名 / 无 `+1` 胶囊，`hideFolder=false` 照常呈现）。
 - `mobile/src/components/SessionPage.sessionRefine.test.tsx`：对话页输入框、卡片精修与空壳行条不渲染单测。
 - `mobile/src/pages/SessionPage.worktreeBadge.test.tsx`：行条独立悬浮后容器类名断言更新。
 - `mobile/src/pages/SessionPage.loadingSend.test.tsx`：发送钮统一 disabled:opacity-30 类名断言更新。
@@ -140,3 +152,9 @@
   - `tsc` web 通过；
   - `node scripts/arch-budget-guard.mjs` 本任务文件零越界；
   - `node scripts/scope-guard.mjs` 声明范围内 100% 封闭，未跑全量（契约 417）。
+
+### 4.1 2026-11-03 补充验证（§2.8 位置组内会话卡片去复读）
+
+- **定向单元测试**：`mobile/src/components/SessionCard.homeRefine.test.tsx` **8/8 通过**（含新增 2 例：多目录工作区会话在 `hideFolder=true` 时断言不出现目录名与 `+1` 胶囊；在 `hideFolder=false` 时断言目录行与 `+1` 胶囊照常呈现）。
+- **门禁**：`npm run typecheck:mobile` 零错误通过；`npm run scope:check` 改动面封闭（8 个本任务改动全部在允许面内，含 5 个文档文件）；按契约 417 **未跑全量**。
+- **待用户实测**：手机端首页展开一个多目录工作区组，组内每张会话卡片不再出现 📁 目录名与 `+N` 胶囊，相对时间贴在标题行右侧；置顶区与平铺视图仍保留目录行。
