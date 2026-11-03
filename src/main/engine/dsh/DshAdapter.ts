@@ -1318,7 +1318,7 @@ export class DshAdapter implements EngineAdapter {
         //     取出来当标签，否则整屏卡面都是同一个词、完全无法分辨。
         const inner = isBareInterpreter(evt.name) ? invokeExpressionPayload(args) : undefined;
         const parts = dshToolCardParts(evt.name, args, mapToolKind(evt.name));
-        // 命令类卡：原始命令行（引擎给的完整参数文本）进 content.command —— 卡面 title
+        // 命令类卡：参数 JSON 的 command 字段还原为 shell 原文进 content.command —— 卡面 title
         // 只做展示清洗，展开区随时能查「到底怎么执行的」（Command 段）；不再写 text
         //（结果帧才写 text=输出，避免参数在结果到达前被当输出显示、或与 Command 段重复）。
         // 非命令类卡仍走 text 承载参数（ToolLine 只读 text）。编辑路径与内容回执按原生参数提取。

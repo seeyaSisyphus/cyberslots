@@ -7,6 +7,8 @@ import {
   mayMutateWorkspaceFiles,
   mayOpenAttributionWindow,
   shellNamedPaths,
+  shellPathMatches,
+  withSubagentAttribution,
 } from './fileMutationRisk';
 import type { ToolUpsertEvent } from './fileMutationRisk';
 
@@ -74,7 +76,7 @@ describe('mayOpenAttributionWindow', () => {
     }
   });
 
-  it('子代理任务不打开窗口（由子会话自己的台账归因）', () => {
+  it('子代理父卡不打开窗口（过程流里的实际工具事件单独归因）', () => {
     expect(mayOpenAttributionWindow({ toolKind: 'task', toolName: 'Task' })).toBe(false);
   });
 
@@ -141,6 +143,9 @@ describe('commandMayWrite', () => {
       'du -sh .',
       'df -h',
       'cat a.txt | grep b | head -n 3',
+      'cd /repo && grep -rn todo src',
+      'cd /repo && git status --short',
+      'cd /repo && ls -la',
     ]) {
       expect(commandMayWrite(command), command).toBe(false);
     }
@@ -167,6 +172,7 @@ describe('commandMayWrite', () => {
       'chmod +x run.sh',
       'chown user file',
       'ls > listing.txt',
+      'cd /repo && rm -f src/a.ts',
     ]) {
       expect(commandMayWrite(command), command).toBe(true);
     }
@@ -274,6 +280,87 @@ describe('shellNamedPaths', () => {
     expect(shellNamedPaths('dotnet format ./src')).toEqual(['./src']);
   });
 
+  it('Python：变量赋值与后续 open 写调用绑定，重复赋值不串路径', () => {
+    const command = `python3 - <<'PY'
+p='src/a.ts'
+s=open(p,encoding='utf-8').read()
+open(p,'w',encoding='utf-8').write(s)
+p='src/b.ts'
+s=open(p).read()
+open(p, 'a').write(s)
+readonly='docs/only-read.md'
+text=open(readonly).read()
+PY`;
+    expect(shellNamedPaths(command)).toEqual(['src/a.ts', 'src/b.ts']);
+  });
+
+  it('多行 shell：heredoc 后的 rm 仍是独立写入命令', () => {
+    const command = `python3 - <<'PY'
+p='src/a.ts'
+open(p,'w').write('x')
+PY
+rm -f src/legacy.test.ts
+npm run typecheck`;
+    expect(shellNamedPaths(command)).toEqual(['src/a.ts', 'src/legacy.test.ts']);
+  });
+
+  it('Python：直接 open 写路径；只读 open 不产证据', () => {
+    expect(shellNamedPaths("python3 - <<'PY'\nopen('src/direct.ts','w').write('x')\nPY")).toEqual(['src/direct.ts']);
+    expect(shellNamedPaths("python3 - <<'PY'\np='src/readonly.ts'\ns=open(p,encoding='utf-8').read()\nPY")).toEqual([]);
+  });
+
+  it('Python：自定义写函数的实参路径与字面路径循环', () => {
+    const command = `python3 - <<'PY'
+def edit(path, pairs):
+    s=open(path,encoding='utf-8').read()
+    open(path,'w',encoding='utf-8').write(s)
+edit('docs/a.md', [])
+edit("docs/b.md", [])
+for path in ['docs/c.md', 'docs/d.md']:
+    text=open(path).read()
+    open(path,'w').write(text)
+PY`;
+    expect(shellNamedPaths(command)).toEqual(['docs/a.md', 'docs/b.md', 'docs/c.md', 'docs/d.md']);
+  });
+
+  it('Python：列表变量与路径字典的批量写入', () => {
+    const command = `python3 - <<'PY'
+files=['src/a.ts', 'src/b.ts']
+for path in files:
+    open(path,'w').write('x')
+edits = {
+'src/c.ts': [],
+'src/d.ts': [],
+}
+for path, pairs in edits.items():
+    open(path,'w').write('x')
+PY`;
+    expect(shellNamedPaths(command)).toEqual(['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts']);
+  });
+
+  it('Python：Path.rglob 形成受限 glob，write_text/unlink 也算明确写入', () => {
+    const command = `python3 - <<'PY'
+from pathlib import Path
+for path in Path('src').rglob('*.test.ts'):
+    text=path.read_text()
+    path.write_text(text)
+for path in Path('src/legacy').glob('*.ts'):
+    path.unlink()
+PY`;
+    expect(shellNamedPaths(command)).toEqual(['src/**/*.test.ts', 'src/legacy/*.ts']);
+    expect(shellPathMatches(new Set(['src/**/*.test.ts']), 'src/a.test.ts')).toBe(true);
+    expect(shellPathMatches(new Set(['src/**/*.test.ts']), 'src/nested/a.test.ts')).toBe(true);
+    expect(shellPathMatches(new Set(['src/**/*.test.ts']), 'src/a.ts')).toBe(false);
+  });
+
+  it('shellPathMatches：目录后代与点号整树，精确路径不误吞 sibling', () => {
+    expect(shellPathMatches(new Set(['src/legacy']), 'src/legacy/a.ts')).toBe(true);
+    expect(shellPathMatches(new Set(['src/legacy']), 'src/legacy-two/a.ts')).toBe(false);
+    expect(shellPathMatches(new Set(['src/a.ts']), 'src/a.ts')).toBe(true);
+    expect(shellPathMatches(new Set(['src/a.ts']), 'src/b.ts')).toBe(false);
+    expect(shellPathMatches(new Set(['.']), 'any/path.ts')).toBe(true);
+  });
+
   it('没有路径形态的 token 时返回空数组（不臆造路径）', () => {
     expect(shellNamedPaths('ls -la')).toEqual([]);
     expect(shellNamedPaths('pwd')).toEqual([]);
@@ -348,5 +435,72 @@ describe('editReceiptFor（E2 内容回执判定）', () => {
         toolEvent({ toolKind: 'other', toolName: 'Fetch', title: 'Creating report', content: { diff: { path: 'a.txt', newText: 'x' } } }),
       ),
     ).toBeUndefined();
+  });
+});
+
+describe('withSubagentAttribution', () => {
+  it('Kimi 子代理编辑帧还原路径与回执，结果帧复用同一命名空间 id', () => {
+    const parent = toolEvent({
+      toolKind: 'task',
+      content: {
+        progress: {
+          transcript: [
+            {
+              kind: 'tool_call', seq: 35, ts: 1, toolCallId: 'call-edit', toolKind: 'edit', text: 'edit src/a.ts',
+              input: JSON.stringify({ path: 'src/a.ts', old_string: 'old', new_string: 'new' }),
+            },
+            { kind: 'tool_result', seq: 36, ts: 2, toolCallId: 'call-edit', ok: true },
+          ],
+        },
+      },
+    });
+    const events = withSubagentAttribution(parent);
+    expect(events[0]).toBe(parent);
+    expect(events).toHaveLength(3);
+    expect(events[1]).toMatchObject({
+      toolCallId: 't1:subagent:call-edit', status: 'in_progress', locations: ['src/a.ts'],
+      content: { diff: { path: 'src/a.ts', oldText: 'old', newText: 'new' } },
+    });
+    expect(events[2]).toMatchObject({ toolCallId: 't1:subagent:call-edit', status: 'completed' });
+  });
+
+  it('子代理 shell 帧保留命令与失败终态，非工具条目不展开', () => {
+    const events = withSubagentAttribution(toolEvent({
+      toolKind: 'task',
+      content: {
+        progress: {
+          transcript: [
+            { kind: 'text', seq: 1, ts: 1, text: '先做修改' },
+            {
+              kind: 'tool_call', seq: 2, ts: 2, toolCallId: 'call-shell', toolKind: 'execute',
+              input: JSON.stringify({ command: 'sed -i "s/a/b/" src/a.ts' }),
+            },
+            { kind: 'tool_result', seq: 3, ts: 3, toolCallId: 'call-shell', ok: false },
+          ],
+        },
+      },
+    }));
+    expect(events).toHaveLength(3);
+    expect(events[1]).toMatchObject({
+      toolCallId: 't1:subagent:call-shell', toolKind: 'execute', status: 'in_progress',
+      content: { command: 'sed -i "s/a/b/" src/a.ts' },
+    });
+    expect(events[2]).toMatchObject({ toolCallId: 't1:subagent:call-shell', status: 'failed' });
+  });
+
+  it('空 new_string 仍保留为有效编辑内容；无过程流时不展开', () => {
+    const empty = toolEvent({ toolKind: 'edit' });
+    expect(withSubagentAttribution(empty)).toEqual([empty]);
+    const events = withSubagentAttribution(toolEvent({
+      content: {
+        progress: {
+          transcript: [{
+            kind: 'tool_call', seq: 1, ts: 1, toolCallId: 'write', toolName: 'Write', toolKind: 'edit',
+            input: JSON.stringify({ path: 'src/empty.ts', content: '' }),
+          }],
+        },
+      },
+    }));
+    expect(events[1]?.content?.diff).toEqual({ path: 'src/empty.ts', newText: '' });
   });
 });

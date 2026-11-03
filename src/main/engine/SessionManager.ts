@@ -36,7 +36,6 @@ import {
   permissionModesFor,
 } from '@shared/permissionModes';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
-import { isVirtualPath } from '@shared/virtualPath';
 import { SUBAGENT_CAPABLE_ENGINES, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles } from '@shared/subagentPresets';
 import { isInheritedTurnEnd, normalizeTurnUsage, summarizeMessages } from '@shared/usageSummary';
@@ -69,7 +68,7 @@ import { ShadowGitGuard } from './session/shadowGitGuard';
 import { maxTurnIdWithFallback, runUsageSeedOnStart } from './session/usageSeedStart';
 import { BackgroundTaskRegistry } from './backgroundTaskRegistry';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
-import { attributionWindowKind, commandMayWrite, editReceiptFor, shellNamedPaths } from './fileMutationRisk';
+import { recoverHistoricalChangeEvidence, trackToolUpsertAttribution } from './fileMutationRisk';
 import { TurnOutputDurationTracker } from './outputDuration';
 import { compatAudit } from './compatAudit';
 import { auditAdapterCapabilities } from './engineCapabilityAudit';
@@ -510,6 +509,7 @@ export class SessionManager {
   private target: WebContents | undefined;
   /** 逐会话文件编辑台账 + 回退能力（变更面板接受/拒绝）。 */
   private readonly changes = new ChangeTracker();
+  private readonly recoveredChangeSessions = new Set<string>();
   /** 内部事件订阅（赛马编排器观察 turn.ended 等，与 renderer 转发并行）。 */
   private readonly localListeners = new Map<string, Set<(event: EngineEvent) => void>>();
   /** 会话元数据变更监听（托盘菜单刷新等低频主进程观察者）。 */
@@ -4971,11 +4971,20 @@ export class SessionManager {
     return roots.some((root) => isPathWithin(path, root));
   }
 
+  private async recoverHistoricalChanges(sessionId: string, root: string): Promise<void> {
+    if (this.recoveredChangeSessions.has(sessionId)) return;
+    await recoverHistoricalChangeEvidence(this.changes, sessionId, root, this.getMessages(sessionId));
+    this.recoveredChangeSessions.add(sessionId);
+  }
+
   /** 本会话 AI 编辑过的文件清单（含 +/- 与变更类型）。
    *  主对话会同时归并已挂接的赛马 Builder 会话变更（见 linkChanges）。 */
-  changesList(sessionId: string): Promise<SessionChangeEntry[]> {
+  async changesList(sessionId: string): Promise<SessionChangeEntry[]> {
     const s = this.sessions.get(sessionId);
-    return s ? this.changes.listMerged(sessionId, s.meta.cwd) : Promise.resolve([]);
+    if (!s) return [];
+    if (s.meta.status === 'idle') await this.recoverHistoricalChanges(sessionId, s.meta.cwd);
+    const includeSuspects = s.meta.worktree?.entries.some((entry) => entry.managed && entry.path === s.meta.cwd) === true;
+    return this.changes.listMerged(sessionId, s.meta.cwd, { includeSuspects });
   }
 
   /** 单文件编辑前/后内容（diff 视图）。主对话入口会解析到实际归属会话。 */
@@ -6655,6 +6664,7 @@ export class SessionManager {
     // 关闭/删除/回退重开会话时，投递在途的 prompt 也不能再落到旧 adapter。
     this.abortPendingDispatches(sessionId);
     this.clearSubagentTranscriptCache(sessionId);
+    this.recoveredChangeSessions.delete(sessionId);
     this.goalDispatchInFlight.delete(sessionId);
     const hadAdapter = !!s.adapter;
     // Detach BEFORE dispose: an in-flight startRuntime checks this reference
@@ -10564,77 +10574,7 @@ export class SessionManager {
         // 走函数末尾的统一 forward。与 cancelSteer 返回 'cancelled' 的显式转发幂等。
         this.cancelPendingSteerEcho(sessionId, event.messageId);
       } else if (event.type === 'tool.upsert') {
-        // 只有可能写文件的 shell/execute 工具才打开「无事件归因」窗口；编辑类
-        // 工具走 noteEdit 的路径直报（E2），子代理任务由子会话台账归因 ——
-        // 给它们开窗口只会把回合内的并发外部写入误挂到本对话。
-        const rawKind = event.toolKind ?? '';
-        const eventKind = rawKind.toLowerCase();
-        const kind: 'shell' | 'edit' | 'task' | 'other' = ['execute', 'shell', 'bash', 'command'].includes(eventKind)
-          ? 'shell'
-          : ['edit', 'write', 'delete', 'move'].includes(eventKind)
-            ? 'edit'
-            : eventKind === 'task'
-              ? 'task'
-              : 'other';
-        // 窗口类型由 fileMutationRisk 单一真源判定：未知 toolKind 但靠工具名/
-        // 标题识别为写类的工具（mcp__shell__bash / apply_patch…）同样按 shell
-        // 开窗 —— 在调用侧把它们映射成 'other' 会让 noteFileCapable 只记状态、
-        // 不开窗，写入从此既进不了清单也进不了审计轨。
-        const windowKind = attributionWindowKind(event);
-        if (windowKind === 'shell') {
-          const command = event.content?.command;
-          if (command) {
-            // 纯读命令（ls/cat/git status…）不开窗口：否则回合内并发的外部
-            // 写入会被工具时间窗误挂到本会话。可能写的命令再解析具名路径（E3）。
-            if (commandMayWrite(command)) {
-              this.changes.noteFileCapable(s.meta.id, event.toolCallId, event.status, windowKind);
-              // 按 toolCallId 登记：终态帧通常不带 command（Claude/Kimi/opencode），
-              // 失败时只能凭 id 精确撤销这份 E3 证据（见 noteToolTerminal）。
-              this.changes.noteShellPaths(s.meta.id, shellNamedPaths(command), s.meta.cwd, {
-                toolCallId: event.toolCallId,
-              });
-            }
-          } else {
-            this.changes.noteFileCapable(s.meta.id, event.toolCallId, event.status, windowKind);
-          }
-        }
-        // 文件编辑事件 → 标记本会话编辑过该文件（供变更面板过滤）。
-        const editish =
-          kind === 'edit' ||
-          /^(writing|editing|creating|deleting|moving|\u4fee\u6539|\u521b\u5efa|\u5220\u9664|\u5199\u5165)/i.test(event.title ?? '');
-        const editPaths = new Set<string>(event.locations ?? []);
-        if (event.content?.diff?.path) editPaths.add(event.content.diff.path);
-        const terminalBad = event.status === 'failed' || event.status === 'canceled';
-        // 内容不可见的成功写者：子代理任务与「没有任何路径的编辑」可能改写
-        // 任意文件 → 整回合的 E2 回执链都不可信（预测-实际校验退化为 unknown）。
-        if (!terminalBad && (kind === 'task' || (editish && editPaths.size === 0))) {
-          this.changes.noteOpaqueWrite(s.meta.id);
-        }
-        // 终态失败也要上报：in_progress 阶段的直报是乐观的，工具最终失败时
-        // ChangeTracker 必须凭 toolCallId 回收那份归属（否则同回合的并发外部
-        // 写入会被当成 E2 铁证错挂进回合/回退轨）。
-        if (editish) {
-          // 内容回执只由 content.diff 构造；ChangeTracker 只会把它绑定到
-          // 规范路径相同的 noteEdit，locations 里的其它路径不会误绑。
-          const receipt = editReceiptFor(event);
-          for (const p of editPaths) {
-            // omp 等引擎的内部 URL scheme（agent:// / pr:// / conflict:// …）
-            // 不是磁盘文件，不进变更台账。
-            if (isVirtualPath(p)) continue;
-            this.changes.noteEdit(s.meta.id, p, s.meta.cwd, {
-              toolCallId: event.toolCallId,
-              status: event.status,
-              ...(receipt ? { receipt } : {}),
-            });
-          }
-        }
-        // 终态收口必须与 toolKind/toolName/title/command **完全无关**：Claude 的
-        // 通用收卡终态帧与 Kimi 的 tool.result 只带 toolCallId/status/text，上面
-        // 所有门都会整段跳过。不在这里无条件收口，in_progress 登记的 shell 窗口/
-        // 具名路径与 E2 乐观归属会永久残留（失败命令点名的文件以 E3 错挂清单）。
-        if (event.status === 'completed' || event.status === 'failed' || event.status === 'canceled') {
-          this.changes.noteToolTerminal(s.meta.id, event.toolCallId, event.status);
-        }
+        trackToolUpsertAttribution(this.changes, s.meta.id, s.meta.cwd, event);
       } else if (event.type === 'session.contextLost') {
         // 引擎侧上下文已不可信（omp 上游「会话已在用」假回合 / 同族静默降级）：
         // 把当前消息历史序列化进 contextSeed，下一条 prompt 自动附带历史重播
