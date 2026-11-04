@@ -53,15 +53,12 @@ beforeEach(() => {
 
 function makeSM(): SessionManager {
   const sm = new SessionManager(
-    // settings 桩必须给出完整 vision 配置：`effectiveVisionDeadlineMs` 会读
-    // deadlineMs/timeoutMs（缺省会 TypeError），vision.enabled=false 则跳过转写。
     {
       get: () => ({
         cnyRate: 7.2,
         workspaces: [],
         errorRetry: { enabled: false },
         notifications: {},
-        vision: { enabled: false, targets: [], deadlineMs: 90_000, timeoutMs: 45_000 },
       }),
     } as never,
     {} as never,

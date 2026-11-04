@@ -23,8 +23,6 @@
  *   · `kimi`   —— `POST /sessions/{id}/profile` 写 `agent_config.model`（服务端会话级热切）。
  *   · `codex`  —— 适配器自陈「Applied on the next turn/start; codex has no hot-switch RPC」。
  *   · `opencode` —— 适配器自陈「下一次 prompt 生效（会话级切换在 syncSessionSelection 统一做）」。
- *   · `antigravity` —— headless 每回合一个进程，`setModel` 只记账 + 广播（冻结面：
- *     只如实登记，不改其行为）。
  *   · `dsh`    —— 见上：有热切换端点但生效条件受限，保守登记 `next-turn`。
  *
  * ## 未知引擎
@@ -44,7 +42,6 @@ export const MODEL_SWITCH_EFFECT: Record<EngineId, ModelSwitchEffect> = {
   // omp 的 `set_model` 是会话级 RPC 请求（有 data 回执，立即刷新目录/上下文水位）
   // —— 下一次模型调用即用新模型，故『hot』。
   'omp': 'hot',
-  antigravity: 'next-turn',
   claude: 'hot',
   dsh: 'next-turn',
   // Pi 的 `set_model` 是**会话级** RPC（1.4.0 默认 persist:false），有 data 回执且

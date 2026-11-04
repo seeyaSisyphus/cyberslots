@@ -18,13 +18,18 @@ interface DshFileEdit {
 type Args = Record<string, unknown> | undefined;
 type Diff = NonNullable<ToolCallContent['diff']>;
 
+export function dshExecuteCommand(args: string): string {
+  return stringOf(parseJsonObject(args)?.command) ?? args;
+}
+
 export function dshToolCardParts(name: string, args: string, mappedKind: string): DshToolCardParts {
   const fileEdit = mappedKind === 'edit' ? dshFileEdit(name, parseJsonObject(args)) : undefined;
   const toolKind = fileEdit?.toolKind ?? mappedKind;
+  const command = toolKind === 'execute' ? dshExecuteCommand(args) : args;
   const content = buildToolContent({
     ...(args
       ? toolKind === 'execute'
-        ? { command: args.slice(0, 20_000) }
+        ? { command: command.slice(0, 20_000) }
         : { text: args.slice(0, 20_000) }
       : {}),
     ...(fileEdit?.diff ? { diff: fileEdit.diff } : {}),

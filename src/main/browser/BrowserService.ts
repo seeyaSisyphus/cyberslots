@@ -270,7 +270,7 @@ export class BrowserService {
     onCall: (sessionId, name, args) => this.execute(sessionId, name, args),
     serverName: MCP_SERVER.name,
     serverScript: MCP_SERVER.script,
-    // browser 工具参数远小于 64KB：沿用原 /call 上限（大 body 只属 vision）。
+    // browser 工具参数远小于 64KB：沿用 64KB 的 /call 上限。
     maxBodyBytes: MCP_CALL_BODY_MAX,
   });
   /** 「本会话允许」授权记忆（内存态，stop 清空；键见 policy.grantKey）。 */
@@ -1841,7 +1841,7 @@ export class BrowserService {
     return this.mcp.codexArgs(sessionId);
   }
 
-  /** 未接线的引擎面（opencode 共享 server / antigravity / kimi-KAP）—— 降级记录。 */
+  /** 未接线的引擎面（opencode 共享 server / kimi-KAP）—— 降级记录。 */
   logDegraded(engine: EngineId): void {
     log.info(
       "browser",

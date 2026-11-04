@@ -291,7 +291,7 @@ export const useRaceStore = create<RaceState>((set, get) => ({
 
   async startRace(prompt, cwd, roles, parentSessionId, contextSeed, preJudgeMode, designateStrategy, designateComment, attachments, contextRecipe) {
     // workspaceTrust 预查：任一参赛引擎未信任该目录 → 弹信任框，确认后重试整场。
-    const trustEngines = [...new Set(Object.values(roles).map((r) => r?.engine).filter((e): e is NonNullable<typeof e> => !!e && e !== 'antigravity'))];
+    const trustEngines = [...new Set(Object.values(roles).map((r) => r?.engine).filter((e): e is NonNullable<typeof e> => !!e))];
     // 自动信任开启时跳过预查 — 主进程 create 卡口会逐会话静默落信任。
     const autoTrust = useChatStore.getState().settings?.workspaceAutoTrust ?? false;
     for (const engine of autoTrust ? [] : trustEngines) {

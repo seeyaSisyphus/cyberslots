@@ -20,17 +20,16 @@ describe('readOnlyMode（只读角色两轴）', () => {
     }
   });
 
-  it('kimi/antigravity = auto + 不进 plan（无人值守防审批死锁，只读靠提示词护栏）', () => {
+  it('kimi = auto + 不进 plan（无人值守防审批死锁，只读靠提示词护栏）', () => {
     expect(readOnlyMode('kimi')).toEqual({ permissionMode: 'auto', planMode: false });
-    expect(readOnlyMode('antigravity')).toEqual({ permissionMode: 'auto', planMode: false });
   });
 
   it('★ 集合钉死：八引擎逐家两轴（needsGuard 传递性口径 = planMode:false 五家）', () => {
     // RaceOrchestrator.needsGuard 已改为直接调用 readOnlyMode(...).planMode === false，
     // 故钉住本集合即传递性钉住「哪些引擎的只读角色必须挂 READONLY_GUARD 提示词护栏」。
-    // auto + 不进 plan 四家：kimi / antigravity / dsh / omp（无引擎级只读沙箱，
+    // auto + 不进 plan 三家：kimi / dsh / omp（无引擎级只读沙箱，
     // 或 plan 通道不可用/退出依赖无人可点的审批）。
-    const autoNoPlan: EngineId[] = ['kimi', 'antigravity', 'dsh', 'omp'];
+    const autoNoPlan: EngineId[] = ['kimi', 'dsh', 'omp'];
     // default + 进 plan 三家：codex / opencode / claude（引擎级真只读）。
     const defaultPlan: EngineId[] = ['codex', 'opencode', 'claude'];
     // default + 不进 plan 一家：pi（无权限面也无 plan 通道 —— permissionMode 只是惰性
@@ -47,7 +46,7 @@ describe('readOnlyMode（只读角色两轴）', () => {
     }
     // 分区穷举：三组互斥且并集恰为全部引擎（新增引擎未表态时本断言先红）。
     const all: EngineId[] = [
-      'kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi',
+      'kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi',
     ];
     const grouped = [...autoNoPlan, ...defaultPlan, ...defaultNoPlan];
     expect(new Set(grouped).size).toBe(all.length);

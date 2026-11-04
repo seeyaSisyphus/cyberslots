@@ -53,14 +53,13 @@ describe('SettingEffectToast 按引擎文案', () => {
     expect(text).not.toContain(zh.settingEffectPermCodex);
   });
 
-  it('八引擎各显其文案，且互不串台', () => {
+  it('七引擎各显其文案，且互不串台', () => {
     const expected: Array<[EngineId, string]> = [
       ['codex', zh.settingEffectPermCodex],
       ['opencode', zh.settingEffectPermOpencode],
       ['claude', zh.settingEffectPermClaude],
       ['kimi', zh.settingEffectPermKimi],
       ['omp', zh.settingEffectPermOmp],
-      ['antigravity', zh.settingEffectPermAgy],
       ['dsh', zh.settingEffectPermDsh],
       ['pi', zh.settingEffectPermPi],
     ];
@@ -108,8 +107,8 @@ describe('SettingEffectToast 模型项文案（共享生效判定）', () => {
     }
   });
 
-  it('★ 无热切换引擎（codex / opencode / antigravity / dsh）显示「下次提问生效」', () => {
-    for (const engine of ['codex', 'opencode', 'antigravity', 'dsh'] as const) {
+  it('★ 无热切换引擎（codex / opencode / dsh）显示「下次提问生效」', () => {
+    for (const engine of ['codex', 'opencode', 'dsh'] as const) {
       expect(renderModelToast(engine), engine).toContain(zh.settingEffectModelNextTurn);
       expect(renderModelToast(engine), engine).not.toContain(zh.settingEffectModelHot);
     }

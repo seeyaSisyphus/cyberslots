@@ -29,7 +29,7 @@ import { createServer, Server as NetServer } from 'node:net';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { sleep, withDeadline, withTimeout } from './async';
+import { sleep, throwIfAborted, withDeadline, withTimeout } from './async';
 import { findFreePort } from './net';
 
 beforeEach(() => {
@@ -180,6 +180,32 @@ describe('withTimeout', () => {
     // 定时器真被清掉：推过 deadline 不再有任何收口副作用（此处以 timer 数判定）。
     await vi.advanceTimersByTimeAsync(5_000);
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe('throwIfAborted', () => {
+  it('未中止 / 未传信号：静默返回', () => {
+    expect(() => throwIfAborted(undefined)).not.toThrow();
+    expect(() => throwIfAborted(new AbortController().signal)).not.toThrow();
+  });
+
+  it('已中止：抛 signal.reason 本身（删掉 reason 分支 → 自定义 reason 断言红）', () => {
+    const custom = new Error('user stopped');
+    const ctrl = new AbortController();
+    ctrl.abort(custom);
+    expect(() => throwIfAborted(ctrl.signal)).toThrow(custom);
+  });
+
+  it('abort() 无自定义 reason：抛 AbortError（DOMException）', () => {
+    const ctrl = new AbortController();
+    ctrl.abort();
+    try {
+      throwIfAborted(ctrl.signal);
+      expect.unreachable('should throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(DOMException);
+      expect((err as DOMException).name).toBe('AbortError');
+    }
   });
 });
 

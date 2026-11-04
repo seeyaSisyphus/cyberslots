@@ -55,13 +55,12 @@ describe('验收 7 · compat-audit 指纹零增量（可自动验证半边）', 
     expect(src).toMatch(/capability-decl-drift/);
   });
 
-  it('★ 版本门引擎（claude/antigravity）不因「native 无实现」误报', () => {
-    // 这两家的 adapter 会在旧 CLI 下主动摘方法 —— 审计必须知道这是预期降级。
+  it('★ 版本门引擎（claude）不因「native 无实现」误报', () => {
+    // claude 的 adapter 会在旧 CLI 下主动摘方法 —— 审计必须知道这是预期降级。
     expect(VERSION_GATED.has('claude')).toBe(true);
-    expect(VERSION_GATED.has('antigravity')).toBe(true);
     const stubs = buildStubAdapters();
     const recorded: string[] = [];
-    for (const engine of ['claude', 'antigravity'] as const) {
+    for (const engine of ['claude'] as const) {
       const a = stubs[engine]();
       // 模拟版本门：摘掉 goal 相关方法。
       const rec = a as unknown as Record<string, unknown>;

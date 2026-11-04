@@ -190,7 +190,6 @@ describe('快捷键 F2 · 选中会话原位重命名信号', () => {
         cronOpen: false,
         archivedOpen: false,
         sidebarSearchOpen: false,
-        agySwitchFor: null,
       });
       useSidebarLayoutStore.setState({ sidebarRenameRequest: null });
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F2', bubbles: true }));
@@ -213,7 +212,6 @@ describe('快捷键 F2 · 选中会话原位重命名信号', () => {
         cronOpen: prev.cronOpen,
         archivedOpen: prev.archivedOpen,
         sidebarSearchOpen: prev.sidebarSearchOpen,
-        agySwitchFor: prev.agySwitchFor,
       });
     }
   });

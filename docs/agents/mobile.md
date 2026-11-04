@@ -93,7 +93,7 @@
 
 96. **移动端列表容器滚动条槽位恒定防抖规范（强制）**：包含动态展开/折叠、筛选或分页切换的长列表容器（如首页 `HomePage` 会话列表、`ArchivePage` 归档列表）**严禁依赖全局默认滚动条**（触屏无 hover，全局桌面口径的 4px 滑块会常驻显形，见契约 357），必须显式二选一：①**保留滚动条** → 挂 `.scrollbar-stable`（`scrollbar-gutter: stable`）常驻预留槽位并搭配 `pl-4 pr-3` 呼吸补偿；②**隐藏滚动条**（如首页主列表，用户裁决「能滚动但不要滚动条」）→ 挂 `.no-scrollbar` 并搭配**对称 `pl-4 pr-4`**（`scrollbar-width: none` 会让 `scrollbar-gutter` 槽位归零，沿用 `pr-3` 只剩 12px 会左右失衡；实测卡片宽度须与改前逐像素一致）。不变式恒定：容器可用宽度绝不因内容增减或滚动条出现/消失而突变（4px~12px 横向抽搐、宽度缩放一律禁止），折叠展开与切 Tab 期间排版宽度绝对恒定。
 
-99. **移动端设置项准入与桌面专有入口彻底下架契约（强制）**：移动端设置页（`SettingsPage`）必须严格恪守「手机端设置项准入原则」——仅展示手机端能实际触发/参与且直接影响移动端体验的设置项；严禁将 Windows 桌面窗口专有行为（如 `closeBehavior` 缩到托盘/退出）或桌面独占重度配置（如 `vision` 视觉 MCP 转写模型/超时）在手机端保留任何交互入口造成认知割裂；为兼容历史 PWA 离线/缓存包（防止旧包读不到 `settings.closeBehavior` 或 `settings.vision.enabled` 发生白屏），公共投影（`settingsProjection.ts`）与协议类型（`protocol.ts`）必须保留只读字段打标兼容，无写入入口。
+99. **移动端设置项准入与桌面专有入口彻底下架契约（强制）**：移动端设置页（`SettingsPage`）必须严格恪守「手机端设置项准入原则」——仅展示手机端能实际触发/参与且直接影响移动端体验的设置项；严禁将 Windows 桌面窗口专有行为（如 `closeBehavior` 缩到托盘/退出）或桌面独占重度配置在手机端保留任何交互入口造成认知割裂；为兼容历史 PWA 离线/缓存包（防止旧包读不到 `settings.closeBehavior` 或 `settings.vision.enabled` 发生白屏；`vision` 已是历史只读桩，视觉 MCP 子系统已移除），公共投影（`settingsProjection.ts`）与协议类型（`protocol.ts`）必须保留只读字段打标兼容，无写入入口。
 
 101. **移动端弹出菜单测量式锚定与实体背景遮蔽契约（强制）**：移动端基于 `useEnterLeave` 状态机弹出的所有动态测量菜单与操作浮层（如切换引擎、标题操作、Plan/Goal 提示等；会话选项 ＋ 菜单已升级为纯 CSS 上下文锚定，见契约 175），内层卡片容器必须严格挂载测量式定位样式（`style={{ ...popupStyle(), background: 'var(--bg)', ... }}`）与实体主题底色（`var(--bg)`）；严禁漏传 style 导致卡片回退至 `fixed inset-0` 遮罩左上角（跑顶）或背景透明透视底层消息文字产生混淆；`popupStyle` 必须内置视口越界夹紧与 `!r` 几何缺失安全兜底。
 
@@ -174,3 +174,5 @@
 482. **移动端非提问审批卡结算与动作顺序契约（强制）**：非提问审批卡（`ApprovalCard`）动作按钮必须按 `allow_once` > `allow_always` > 其余稳定排序 —— 拒绝/取消类在左、允许类在右、`allow_once` 主操作最右；`approval.respond` 成功后必须立即从 `remoteStore.approvals` 乐观移除当前 `sessionId + requestId`（失败保留供重试，严禁只等主进程 `resolved` 推送才消失），已答历史 permission 必须按 `answeredOptionId` 隐藏 `PermissionWaitRow`，严禁把已回答记录显示成待审批。
 
 490. **移动端密集网格选择器结尾渐变羽化与选择抽屉占位符分流契约（强制）**：在多列并排的密集网格中（如赛马设置各角色默认配置行），`MobileSelect` 触发药丸禁止使用 `truncate` 硬省略号（`text-overflow: ellipsis` 强制为省略号预留过宽区域，硬吃掉 2~3 个字符），必须提供并使用 `textOverflow="fade"` 走 `.fade-text-right` 结尾 14px 渐变平滑羽化，让文本贴满可用空间；通用选择器抽屉（`SelectSheet`）搜索框占位符严禁硬编码或单一回落 `modelSearchPlaceholder`，必须按 `title` 智能区分引擎（`engineSearchPlaceholder`）与模型，并在调用点支持显式透传。
+
+509. **移动端位置组内会话卡片目录身份去复读契约（强制）**：移动端首页位置组（项目组 / 聊天组 / 工作区组）的组头已承载归属身份（组名 + 目录数），组内会话卡片**严禁**再复读目录身份（📁 目录名 + 其余目录 `+N` 胶囊）—— `hideFolder` 为真时目录行与元信息行整行不渲染，相对时间恒定上提至标题行右侧（`shrink-0 self-center tabular-nums ml-1`）；目录身份只在**脱离分组**的置顶区与平铺视图保留（`hideFolder` 默认 `false`），新增位置组类型必须一并纳入该判据，严禁按组类型分叉下发。

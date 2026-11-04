@@ -1,23 +1,14 @@
 /**
- * historySeed 单测：serializeHistory 的历史图片转写描述注入（成功/失败/
- * 未转写三种形态），以及无图片时与旧行为一致。
+ * historySeed 单测：种子序列化档位 / 预算 / 拟合快路径，以及图片附件
+ * 一律回落路径文本（视觉转写子系统已移除，种子不承担图片描述）。
  */
 
 import { describe, expect, it } from 'vitest';
 import { type UnifiedMessage } from '@shared/types';
-import { SEED_IMAGE_DESC_CAP, SEED_MAX_CHARS, SEED_OLD_TEXT_CAP, SEED_REPLAY_MAX_CHARS, SEED_TIGHT_RATIO, estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistoryFitted, serializeHistory, serializeHistoryWithStats , seedFittedDiagnostics, seedLadderDiagnostics, textSeedFits } from './historySeed';
-import type { HistoryImageOutcome } from './visionBridge';
+import { SEED_MAX_CHARS, SEED_OLD_TEXT_CAP, SEED_REPLAY_MAX_CHARS, SEED_TIGHT_RATIO, estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistoryFitted, serializeHistory, serializeHistoryWithStats , seedFittedDiagnostics, seedLadderDiagnostics, textSeedFits } from './historySeed';
 
 function userMsg(attachments?: string[], text = '看看这张图', id = 'u1'): UnifiedMessage {
   return { kind: 'user', id, turnId: -1, text, attachments, createdAt: Date.now() };
-}
-
-function okOutcome(text: string): HistoryImageOutcome {
-  return { ok: true, text };
-}
-
-function failOutcome(error: string): HistoryImageOutcome {
-  return { ok: false, error };
 }
 
 describe('replaySeedBudget（引擎丢上下文 → 重播的种子预算）', () => {
@@ -66,7 +57,7 @@ describe('serializeHistoryWithStats 档位（全量 / recentN）', () => {
 
   it('全量档：不丢轮次、正文/工具输出均不截断', () => {
     const msgs = history(8); // ≈7.3 万字，远超 SEED_MAX_CHARS
-    const stats = serializeHistoryWithStats(msgs, undefined, { budget: 'full' });
+    const stats = serializeHistoryWithStats(msgs, { budget: 'full' });
     expect(stats.turns).toBe(8);
     expect(stats.droppedTurns).toBe(0);
     // 最早轮次照样在场（不省略），且无任何「省略/截断」字样。
@@ -105,7 +96,7 @@ describe('serializeHistoryWithStats 档位（全量 / recentN）', () => {
     // 更早轮次的**正文**，与「最大可能保留信息」冲突。现在 recentTurns 只是分层档的
     // 全保真窗口参数，删掉它不会让任何一轮的正文消失（省略只由预算驱动）。
     const msgs = history(5);
-    const withSmall = serializeHistoryWithStats(msgs, undefined, { budget: SEED_MAX_CHARS, recentTurns: 2 });
+    const withSmall = serializeHistoryWithStats(msgs, { budget: SEED_MAX_CHARS, recentTurns: 2 });
     expect(withSmall.turns).toBe(5);
     expect(withSmall.droppedTurns).toBe(0); // 预算充裕 ⇒ 一轮不丢（旧语义是丢掉 3 轮）
     expect(withSmall.text).not.toContain('已省略');
@@ -119,7 +110,7 @@ describe('serializeHistoryWithStats 档位（全量 / recentN）', () => {
   });
 
   it('recentTurns ≥ 总轮数：与缺省档渲染同形（都按全保真，不省略）', () => {
-    const stats = serializeHistoryWithStats(history(3), undefined, { budget: SEED_MAX_CHARS, recentTurns: 10 });
+    const stats = serializeHistoryWithStats(history(3), { budget: SEED_MAX_CHARS, recentTurns: 10 });
     expect(stats.droppedTurns).toBe(0);
     expect(stats.text).not.toContain('已省略');
   });
@@ -127,8 +118,8 @@ describe('serializeHistoryWithStats 档位（全量 / recentN）', () => {
   it('recentTurns 非法值（0/NaN）不产生丢弃（只影响全保真窗口的夹取/回落）', () => {
     // 旧语义下 0 会「夹到 1」并丢掉 3 轮 —— 那条整轮丢弃路径已删除，故这里只断言
     // 「不丢轮、不抛错」。
-    expect(serializeHistoryWithStats(history(4), undefined, { recentTurns: 0 }).droppedTurns).toBe(0);
-    expect(serializeHistoryWithStats(history(4), undefined, { recentTurns: Number.NaN }).droppedTurns).toBe(0);
+    expect(serializeHistoryWithStats(history(4), { recentTurns: 0 }).droppedTurns).toBe(0);
+    expect(serializeHistoryWithStats(history(4), { recentTurns: Number.NaN }).droppedTurns).toBe(0);
   });
 
   it('缺省档与既有 serializeHistory 完全同源（存量行为不变）', () => {
@@ -137,7 +128,7 @@ describe('serializeHistoryWithStats 档位（全量 / recentN）', () => {
     // 缺省档：7 轮历史不预先省略（更早轮次压缩保留，仅超预算才整轮省略）。
     expect(serializeHistoryWithStats(msgs).droppedTurns).toBe(0);
     // 显式 recentTurns 也**不**触发整轮省略（只在预算不足时才省）——旧实现此处会丢 1 轮。
-    expect(serializeHistoryWithStats(msgs, undefined, { budget: SEED_MAX_CHARS, recentTurns: 6 }).droppedTurns).toBe(0);
+    expect(serializeHistoryWithStats(msgs, { budget: SEED_MAX_CHARS, recentTurns: 6 }).droppedTurns).toBe(0);
   });
 
   it('空历史：turns 0 / droppedTurns 0，仍输出标准骨架', () => {
@@ -158,7 +149,7 @@ describe('serializeHistoryWithStats 档位（全量 / recentN）', () => {
     // recentStart = 0，while 循环无处可丢，只能走尾部硬截断。
     const msgs: UnifiedMessage[] = [];
     for (let i = 1; i <= 8; i++) msgs.push(u(i), a(i, '长'.repeat(6_000)));
-    const stats = serializeHistoryWithStats(msgs, undefined, { budget: SEED_MAX_CHARS, recentTurns: 8 });
+    const stats = serializeHistoryWithStats(msgs, { budget: SEED_MAX_CHARS, recentTurns: 8 });
     expect(stats.truncated).toBe(true);
     expect(stats.droppedTurns).toBe(0); // 没有可省略的整轮 → 只靠 truncated 才披露得到
     expect(stats.text).toContain('更早内容已截断'); // 引擎可见的截断标记
@@ -167,8 +158,8 @@ describe('serializeHistoryWithStats 档位（全量 / recentN）', () => {
     expect(stats.text.length).toBeLessThanOrEqual(SEED_MAX_CHARS);
 
     // 对照：预算充裕 / 轮数在预算内时不置位。
-    expect(serializeHistoryWithStats(msgs, undefined, { budget: 'full' }).truncated).toBe(false);
-    expect(serializeHistoryWithStats([u(1), a(1)], undefined, {}).truncated).toBe(false);
+    expect(serializeHistoryWithStats(msgs, { budget: 'full' }).truncated).toBe(false);
+    expect(serializeHistoryWithStats([u(1), a(1)], {}).truncated).toBe(false);
   });
 
   it('★ 阶梯不再逐轮重渲：算术求省数 + 两侧真渲染验证，省数仍是最小的那个', () => {
@@ -180,7 +171,7 @@ describe('serializeHistoryWithStats 档位（全量 / recentN）', () => {
       msgs.push({ kind: 'user', id: `u${i}`, turnId: i, text: `问${i}`, createdAt: i });
       msgs.push({ kind: 'text', id: `a${i}`, turnId: i, text: `答${i}`, streaming: false, createdAt: i });
     }
-    const overhead = serializeHistoryWithStats([], undefined, { budget: SEED_MAX_CHARS }).text.length;
+    const overhead = serializeHistoryWithStats([], { budget: SEED_MAX_CHARS }).text.length;
     // 每省一轮省 11 字（15 字 body − 6 字摘要增量），总量 ~800 字：取 600 让「首个可行省数」
     // 落在区间内部（既非 0 也非上界），这样最小性才有判别力。
     const budget = overhead + 600;
@@ -188,7 +179,7 @@ describe('serializeHistoryWithStats 档位（全量 / recentN）', () => {
     const MARGINAL_CHARS = 11;
     for (const key of ['assembleCalls', 'modelHits', 'modelPessimistic', 'loopFallbacks'] as const) seedLadderDiagnostics[key] = 0;
 
-    const stats = serializeHistoryWithStats(msgs, undefined, { budget });
+    const stats = serializeHistoryWithStats(msgs, { budget });
     expect(stats.text.length).toBeLessThanOrEqual(budget);
     expect(stats.truncated).toBe(false);
     expect(stats.droppedTurns).toBeGreaterThan(0);
@@ -213,88 +204,23 @@ describe('serializeHistoryWithStats 档位（全量 / recentN）', () => {
   });
 });
 
-describe('serializeHistory 图片转写注入', () => {
-  it('命中转写成功的图片 → 描述块注入 user 行（含文件名与转写标记）', () => {
+describe('serializeHistory 图片附件（视觉转写已移除）', () => {
+  it('图片附件只渲染路径文本，绝不出现转写描述（把转写分支加回 → 红）', () => {
     const png = 'C:\\shots\\demo.png';
-    const seed = serializeHistory(
-      [userMsg([png])],
-      new Map([[png, okOutcome('截图显示：报错弹窗 \'Unhandled Rejection\'')]]),
-    );
-    expect(seed).toContain('【图片 1（demo.png，已由视觉模型转写）】');
-    expect(seed).toContain("报错弹窗 'Unhandled Rejection'");
-    // 图片描述出现后不再重复渲染路径文本
-    expect(seed).not.toContain(`附件: ${png}`);
-  });
-
-  it('多图：按附件顺序编号渲染', () => {
-    const a = 'C:\\shots\\a.png';
-    const b = 'C:\\shots\\b.png';
-    const seed = serializeHistory(
-      [userMsg([a, b])],
-      new Map([
-        [a, okOutcome('图A内容')],
-        [b, okOutcome('图B内容')],
-      ]),
-    );
-    expect(seed).toContain('【图片 1（a.png，已由视觉模型转写）】');
-    expect(seed).toContain('图A内容');
-    expect(seed).toContain('【图片 2（b.png，已由视觉模型转写）】');
-    expect(seed).toContain('图B内容');
-  });
-
-  it('转写失败 → 失败注记 + 原因，不丢图片信息', () => {
-    const png = 'C:\\shots\\bad.png';
-    const seed = serializeHistory(
-      [userMsg([png])],
-      new Map([[png, failOutcome('API 超时')]]),
-    );
-    expect(seed).toContain('【图片 1（bad.png，转写失败）】');
-    expect(seed).toContain('API 超时');
-  });
-
-  it('混合：成功与失败同轮并存，编号连续', () => {
-    const a = 'C:\\shots\\a.png';
-    const b = 'C:\\shots\\b.png';
-    const seed = serializeHistory(
-      [userMsg([a, b])],
-      new Map([
-        [a, okOutcome('好的描述')],
-        [b, failOutcome('401')],
-      ]),
-    );
-    expect(seed).toContain('【图片 1（a.png，已由视觉模型转写）】');
-    expect(seed).toContain('【图片 2（b.png，转写失败）】401');
-  });
-
-  it('未提供转写结果（未命中/开关关）→ 维持旧行为：只渲染路径文本', () => {
-    const png = 'C:\\shots\\raw.png';
     const seed = serializeHistory([userMsg([png])]);
     expect(seed).toContain(`附件: ${png}`);
     expect(seed).not.toContain('已由视觉模型转写');
+    expect(seed).not.toContain('【图片 1');
   });
 
-  it('部分图片有转写、部分没有 → 描述块与路径文本并存互不干扰', () => {
-    const png = 'C:\\shots\\a.png';
-    const txt = 'C:\\notes\\readme.txt';
-    const seed = serializeHistory(
-      [userMsg([png, txt])],
-      new Map([[png, okOutcome('图A')]]),
-    );
-    expect(seed).toContain('【图片 1（a.png，已由视觉模型转写）】');
-    expect(seed).toContain(`附件: ${txt}`);
+  it('多附件按原顺序渲染为附件清单（图片与非图片同列）', () => {
+    const a = 'C:\\shots\\a.png';
+    const b = 'C:\\notes\\readme.txt';
+    const seed = serializeHistory([userMsg([a, b])]);
+    expect(seed).toContain(`附件: ${a}, ${b}`);
   });
 
-  it('超长转写描述按 SEED_IMAGE_DESC_CAP 截断（防单张长描述撑爆种子预算）', () => {
-    const png = 'C:\\shots\\big.png';
-    const longDesc = '図'.repeat(SEED_IMAGE_DESC_CAP + 500); // 罕见汉字，种子样板里不会出现
-    const seed = serializeHistory([userMsg([png])], new Map([[png, okOutcome(longDesc)]]));
-    expect(seed).toContain('（截断 500 字）');
-    // 截断后的描述正文恰好 SEED_IMAGE_DESC_CAP 个字符
-    const bodyChars = (seed.match(/図/g) ?? []).length;
-    expect(bodyChars).toBe(SEED_IMAGE_DESC_CAP);
-  });
-
-  it('图片转写不改变非 user 消息渲染（助手正文/工具轨迹照旧）', () => {
+  it('图片附件不改变非 user 消息渲染（助手正文/工具轨迹照旧）', () => {
     const png = 'C:\\shots\\a.png';
     const messages: UnifiedMessage[] = [
       userMsg([png]),
@@ -310,10 +236,10 @@ describe('serializeHistory 图片转写注入', () => {
         createdAt: Date.now(),
       },
     ];
-    const seed = serializeHistory(messages, new Map([[png, okOutcome('图A')]]));
+    const seed = serializeHistory(messages);
     expect(seed).toContain('【助手】我来看一下');
     expect(seed).toContain('· [read] 读取 demo.png');
-    expect(seed).toContain('已由视觉模型转写');
+    expect(seed).toContain(`附件: ${png}`);
   });
 
   it('无历史（空数组）→ 仍输出标准种子骨架', () => {
@@ -344,11 +270,11 @@ describe('serializeHistoryFitted（正文全留、工具输出按预算从新往
   for (let i = 1; i <= 4; i++) msgs.push(u(i), a(i), tool(i));
   /** 「正文 + 工具标题行」的地板成本：全量档、一条输出都不带（= 该档丢弃量的基准线）。 */
   const floorLen = (): number =>
-    serializeHistoryWithStats(msgs, undefined, { budget: 'full', toolOutputFromIndex: msgs.length }).text.length;
+    serializeHistoryWithStats(msgs, { budget: 'full', toolOutputFromIndex: msgs.length }).text.length;
   const outOf = (n: number): string => `${'出'.repeat(999)}${n}`;
 
   it('正文一条不丢：最早轮次的提问与回答照常在场（与 recentN 档的本质区别）', () => {
-    const stats = serializeHistoryFitted(msgs, undefined, floorLen() + 1_000 * 2 + 50);
+    const stats = serializeHistoryFitted(msgs, floorLen() + 1_000 * 2 + 50);
     expect(stats.droppedTurns).toBe(0);
     expect(stats.text).not.toContain('已省略');
     for (const n of [1, 2, 3, 4]) {
@@ -358,7 +284,7 @@ describe('serializeHistoryFitted（正文全留、工具输出按预算从新往
   });
 
   it('工具输出从最新往回保留：预算只够两条时，恰好保留最后两条的输出', () => {
-    const stats = serializeHistoryFitted(msgs, undefined, floorLen() + 1_000 * 2 + 50);
+    const stats = serializeHistoryFitted(msgs, floorLen() + 1_000 * 2 + 50);
     expect(stats.keptToolOutputs).toBe(2);
     expect(stats.droppedToolOutputs).toBe(2);
     expect(stats.text).toContain(outOf(4));
@@ -368,7 +294,7 @@ describe('serializeHistoryFitted（正文全留、工具输出按预算从新往
   });
 
   it('被丢输出的工具调用仍留一行（工具名 + 标题）——「做过什么」不丢', () => {
-    const stats = serializeHistoryFitted(msgs, undefined, floorLen() + 1_000 * 2 + 50);
+    const stats = serializeHistoryFitted(msgs, floorLen() + 1_000 * 2 + 50);
     for (const n of [1, 2, 3, 4]) expect(stats.text).toContain(`· [bash] 跑命令 ${n}`);
   });
 
@@ -376,12 +302,12 @@ describe('serializeHistoryFitted（正文全留、工具输出按预算从新往
     // 兜底二分**正确但慢**（log2(N) 次全量序列化）—— 只看返回文本分辨不出走了哪条，
     // 所以这里钉住路径本身：地板量尺恰好 1 次、贪心命中 1 次、兜底 0 次。
     for (const key of ['greedyHits', 'binaryFallbacks', 'floorMeasurements'] as const) seedFittedDiagnostics[key] = 0;
-    const stats = serializeHistoryFitted(msgs, undefined, floorLen() + 1_000 * 2 + 50);
+    const stats = serializeHistoryFitted(msgs, floorLen() + 1_000 * 2 + 50);
     expect(seedFittedDiagnostics.floorMeasurements).toBe(1);
     expect(seedFittedDiagnostics.greedyHits).toBe(1);
     expect(seedFittedDiagnostics.binaryFallbacks).toBe(0);
     // 连正文都装不下的那档同样走贪心（起点 = 一条输出都不带），不因阶梯触发而兜底。
-    const tight = serializeHistoryFitted(msgs, undefined, floorLen() - 40);
+    const tight = serializeHistoryFitted(msgs, floorLen() - 40);
     expect(seedFittedDiagnostics.greedyHits).toBe(2);
     expect(seedFittedDiagnostics.binaryFallbacks).toBe(0);
     expect(tight.truncated).toBe(true);
@@ -392,7 +318,7 @@ describe('serializeHistoryFitted（正文全留、工具输出按预算从新往
     let prev = -1;
     for (const k of [0, 1, 2, 3, 4]) {
       const budget = floorLen() + 1_000 * k + 50;
-      const stats = serializeHistoryFitted(msgs, undefined, budget);
+      const stats = serializeHistoryFitted(msgs, budget);
       expect(stats.text.length).toBeLessThanOrEqual(budget);
       expect(stats.keptToolOutputs + stats.droppedToolOutputs).toBe(4); // 每条都被计数一次
       expect(stats.keptToolOutputs).toBeGreaterThanOrEqual(prev);
@@ -406,7 +332,7 @@ describe('serializeHistoryFitted（正文全留、工具输出按预算从新往
     // SEED_MAX_CHARS 的语义是「总预算」，信封不该游离在预算比较之外（否则超窗种子恰好
     // 卡在可用窗口边界时，吃掉的正·是给系统提示留的那点预留）。
     const budget = floorLen() - 40; // ≈224：低于地板（必走阶梯）且高于信封开销
-    const stats = serializeHistoryFitted(msgs, undefined, budget);
+    const stats = serializeHistoryFitted(msgs, budget);
     expect(stats.truncated).toBe(true);
     expect(stats.text.length).toBeLessThanOrEqual(budget);
     expect(stats.text).toContain('更早内容已截断');
@@ -414,7 +340,7 @@ describe('serializeHistoryFitted（正文全留、工具输出按预算从新往
     // 预算连信封都装不下时，只剩不可再压的底（信封 + 截断前缀 ≈141）—— 正文整段丢弃，
     // 如实返回这个底而不假装合规（旧实现的 `slice(-keep)` 在 keep=0 时会 slice(-0)，
     // 反而把最长的整段正文原样留下）。
-    const tiny = serializeHistoryFitted(msgs, undefined, 50);
+    const tiny = serializeHistoryFitted(msgs, 50);
     expect(tiny.truncated).toBe(true);
     expect(tiny.text).toContain('更早内容已截断');
     expect(tiny.text).not.toContain('提问 1');
@@ -485,10 +411,10 @@ describe('serializeHistoryFitted：子代理/任务卡的结果永远保留', ()
   }
   /** 地板 = 正文 + 全部工具标题行 + **子代理输出**（豁免项恒在，量尺与产出同开关）。 */
   const floorLen = (): number =>
-    serializeHistoryWithStats(msgs, undefined, { budget: 'full', toolOutputFromIndex: msgs.length, keepSubagentOutputs: true }).text.length;
+    serializeHistoryWithStats(msgs, { budget: 'full', toolOutputFromIndex: msgs.length, keepSubagentOutputs: true }).text.length;
 
   it('不受切点裁剪：预算只够普通输出两条时，最早那张子代理卡仍带全文', () => {
-    const stats = serializeHistoryFitted(msgs, undefined, floorLen() + 1_000 * 2 + 50);
+    const stats = serializeHistoryFitted(msgs, floorLen() + 1_000 * 2 + 50);
     expect(stats.keptToolOutputs).toBe(3); // 2 条普通（第 4、3 轮）+ 1 条子代理
     expect(stats.droppedToolOutputs).toBe(2); // 第 1、2 轮的普通输出被裁
     expect(stats.keptSubagentOutputs).toBe(1);
@@ -499,9 +425,9 @@ describe('serializeHistoryFitted：子代理/任务卡的结果永远保留', ()
 
   it('豁免不越预算：量尺与产出同开关 → 文本恒不超预算', () => {
     const budget = floorLen() + 1_000 * 2 + 50;
-    expect(serializeHistoryFitted(msgs, undefined, budget).text.length).toBeLessThanOrEqual(budget);
+    expect(serializeHistoryFitted(msgs, budget).text.length).toBeLessThanOrEqual(budget);
     // 收紧到地板 +1：普通输出条数为 0 才装得下，子代理输出仍在（豁免项不是预算之外的私货）。
-    const tight = serializeHistoryFitted(msgs, undefined, floorLen() + 1);
+    const tight = serializeHistoryFitted(msgs, floorLen() + 1);
     expect(tight.text.length).toBeLessThanOrEqual(floorLen() + 1);
     expect(tight.keptToolOutputs).toBe(1);
     expect(tight.droppedToolOutputs).toBe(4);
@@ -537,14 +463,14 @@ describe('serializeHistoryFitted：子代理/任务卡的结果永远保留', ()
     //    真渲染多出 ~25 字 → 溢出 → 无法再丢轮 → 尾部截断 → 自校退回二分。
     // 故「零兜底」这条断言正是候选面是否对齐的判据。
     const tool1Idx = withReceipt.findIndex((m) => m.id === 't1');
-    const bothToolsNoReceipt = serializeHistoryWithStats(withReceipt, undefined, {
+    const bothToolsNoReceipt = serializeHistoryWithStats(withReceipt, {
       budget: 'full',
       toolOutputFromIndex: tool1Idx, // 只留 tool1/tool2 的输出，回执卡（更早）被裁
       keepSubagentOutputs: true,
     }).text.length;
     const budget = bothToolsNoReceipt + 5;
     for (const key of ['greedyHits', 'binaryFallbacks', 'floorMeasurements'] as const) seedFittedDiagnostics[key] = 0;
-    const stats = serializeHistoryFitted(withReceipt, undefined, budget);
+    const stats = serializeHistoryFitted(withReceipt, budget);
     expect(stats.text.length).toBeLessThanOrEqual(budget);
     expect(stats.truncated).toBe(false);
     expect(seedFittedDiagnostics.binaryFallbacks).toBe(0); // 候选面对齐 ⇒ 不必兜底
@@ -552,7 +478,7 @@ describe('serializeHistoryFitted：子代理/任务卡的结果永远保留', ()
   });
 
   it('未打开该档（存量口径）→ 子代理输出与普通输出一视同仁，计数如实为 0', () => {
-    const stats = serializeHistoryWithStats(msgs, undefined, { budget: 'full', toolOutputFromIndex: msgs.length });
+    const stats = serializeHistoryWithStats(msgs, { budget: 'full', toolOutputFromIndex: msgs.length });
     expect(stats.text).not.toContain(out('代', 1));
     expect(stats.keptSubagentOutputs).toBe(0);
     expect(stats.keptToolOutputs).toBe(0);
@@ -560,7 +486,7 @@ describe('serializeHistoryFitted：子代理/任务卡的结果永远保留', ()
   });
 
   it('豁免的是输出正文，不是「这张卡存在过」：标题行照旧逐张在场', () => {
-    const stats = serializeHistoryFitted(msgs, undefined, floorLen() + 50);
+    const stats = serializeHistoryFitted(msgs, floorLen() + 50);
     expect(stats.text).toContain('· [task] 子代理 1');
     expect(stats.droppedToolOutputs).toBe(4); // 普通输出全裁，只剩标题行
   });
@@ -575,12 +501,12 @@ describe('serializeHistoryFitted：子代理/任务卡的结果永远保留', ()
       if (i === 8) many.push(subagent(8));
       many.push(tool(i));
     }
-    const floor = serializeHistoryWithStats(many, undefined, {
+    const floor = serializeHistoryWithStats(many, {
       budget: 'full',
       toolOutputFromIndex: many.length,
       keepSubagentOutputs: true,
     }).text.length;
-    const stats = serializeHistoryFitted(many, undefined, floor - 200);
+    const stats = serializeHistoryFitted(many, floor - 200);
     expect(stats.droppedTurns).toBeGreaterThan(0); // 确认真走到整轮省略阶梯
     expect(stats.truncated).toBe(true);
     // 文本里那张卡的输出出现几次，计数就必须是几次（逐条对得上，不是「大概」）。

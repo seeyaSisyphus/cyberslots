@@ -1,14 +1,13 @@
 /**
- * mcpLoopback — 内置 MCP 工具服务（browser / computer / vision）的 loopback 出口
- * 与注册面叶子模块（三服务共用，状态所有权唯一）。
+ * mcpLoopback — 内置 MCP 工具服务（browser / computer）的 loopback 出口
+ * 与注册面叶子模块（两服务共用，状态所有权唯一）。
  *
- * 为什么收口：三域各自手写了一份「Bearer token + /health + /call 转发 +
+ * 为什么收口：两域各自手写了一份「Bearer token + /health + /call 转发 +
  * endpoint.json 落盘 + server.mjs 物化 + ACP/claude/codex 注册规格」——实现逐字
- * 近似却已开始漂移（client 身份头审计只有 computer 有、args 双重编码容错只有
- * vision 有、listen 失败不清 http 状态导致本次运行内永久不可用、vision 的 claude
- * 配置还是裸写）。差异只该是目录 / 日志 scope / manifest / 工具执行出口 / server
- * 名与脚本 / `/call` body 上限（vision 收 dataUrl 图片，远大于 browser/computer
- * 的 64KB），故统一到本模块；服务侧只留一行委托（契约 202「公共件提取禁止半迁移」）。
+ * 近似却已开始漂移（client 身份头审计只有 computer 有、listen 失败不清 http 状态
+ * 导致本次运行内永久不可用）。差异只该是目录 / 日志 scope / manifest / 工具执行
+ * 出口 / server 名与脚本 / `/call` body 上限，故统一到本模块；服务侧只留一行委托
+ * （契约 202「公共件提取禁止半迁移」）。
  *
  * 叶子模块：不 import electron、不 import 任何服务或适配器；目录由调用方传入
  * （生产侧 = userData/<domain>-mcp），任意进程与单测可直接求值（契约 448）。
@@ -32,13 +31,8 @@ import { writeJsonAtomicSync } from '../util/atomicFile';
  *  防超大 body 打满内存。 */
 export const MCP_CALL_BODY_MAX = 64 * 1024;
 
-/** vision 的 /call 请求体上限：view_image / sample_color / measure / compare 接受
- *  dataUrl(s)（base64 图片），真实截图远超 64KB，旧 VisionService 无上限。32MB
- *  覆盖 compare 的多图 dataUrls。上限只防「无限大 body 打满内存」，不是业务配额。 */
-export const VISION_CALL_BODY_MAX = 32 * 1024 * 1024;
-
-/** 日志 scope（与各域服务一致：browser / computer / vision）。 */
-export type McpLoopbackScope = 'browser' | 'computer' | 'vision';
+/** 日志 scope（与各域服务一致：browser / computer）。 */
+export type McpLoopbackScope = 'browser' | 'computer';
 
 /** MCP 工具调用结果（MCP content 数组形状，stdio 脚本侧原样透传）。 */
 export interface McpToolResult {
@@ -59,8 +53,7 @@ export interface McpLoopbackCfg {
   serverName: string;
   /** 预生成的 stdio 脚本（infra/mcpServerScript 工厂产物）。 */
   serverScript: string;
-  /** /call 请求体上限（各域不同：browser/computer 用 MCP_CALL_BODY_MAX，
-   *  vision 用 VISION_CALL_BODY_MAX 以容纳 dataUrl 图片）。 */
+  /** /call 请求体上限（两域当前同为 MCP_CALL_BODY_MAX；字段留作按域覆盖的单一旋钮）。 */
   maxBodyBytes: number;
 }
 
@@ -305,7 +298,7 @@ export class McpLoopback {
         res.writeHead(401, { 'content-type': 'application/json' }).end('{"error":"unauthorized"}');
         return;
       }
-      // 上限按域取（vision 的 dataUrl 图片远超 browser/computer 的 64KB）。
+      // 上限按域取（各服务传入自己的 maxBodyBytes）。
       const body = await readBody(req, this.cfg.maxBodyBytes);
       const payload = JSON.parse(body) as { sessionId?: string; name?: string; args?: unknown };
       if (!payload.name) throw new Error('missing tool name');
@@ -375,7 +368,7 @@ function readBody(req: IncomingMessage, max: number): Promise<string> {
 
 /** 参数容错：个别引擎的 MCP 客户端会把 arguments 双重编码成 JSON 字符串传来
  *  （对象形态才是 MCP 标准）—— 能解则解，解不开交给工具参数校验如实报错
- *  （三域统一口径，审计修正 ③：此前只有 vision 有）。 */
+ *  （两域统一口径，审计修正 ③）。 */
 function normalizeArgs(raw: unknown): Record<string, unknown> {
   let value = raw;
   if (typeof value === 'string') {

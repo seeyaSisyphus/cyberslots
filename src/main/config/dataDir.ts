@@ -420,8 +420,8 @@ export async function migrateDataDir(
   try {
     for (const e of copyable) {
       emit(e.name, true);
-      // preserveTimestamps：vision 缓存按 path+size+mtime 指纹去重，
-      // 保留 mtime 避免迁移后整库重转写（白烧 API）。
+      // preserveTimestamps：保留原 mtime，避免迁移后依赖时间戳的缓存
+      // （按 path+size+mtime 指纹去重的本地缓存）整库失效、白烧外部 API。
       await cp(join(current, e.name), join(target, e.name), {
         recursive: true,
         force: true,

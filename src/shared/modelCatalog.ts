@@ -52,7 +52,7 @@ export interface ModelLabelSources {
   claudeAliases?: Readonly<Record<string, string>> | null;
   /** kimi 别名守卫：alias → 上游 model id。展示名与之相同时回落别名（用户自己写的名字优先）。 */
   aliasGuard?: Readonly<Record<string, string>> | null;
-  /** 目录缺条目时的静态品牌表（桌面注入 `ANTIGRAVITY_LABELS ?? CLAUDE_LABELS`；手机不传）。 */
+  /** 目录缺条目时的静态品牌表（桌面注入 CLAUDE_LABELS；手机不传）。 */
   staticLabels?: Readonly<Record<string, string>> | null;
   /** 目录缺条目时是否去掉 `provider/` 前缀。**kimi / codex 传 false**（`kimi/k3` 是真实模型键）。缺省 true。 */
   stripPrefix?: boolean;
@@ -88,7 +88,7 @@ export function modelDisplayLabel(
   if (stripPrefix) {
     const stripped = stripSlugPrefix(id);
     // 目录缺条目：先试去前缀（`wb/g:deepseek-flash` → `g:deepseek-flash`），
-    // 无前缀可去时才查静态品牌表（antigravity/claude 的裸 slug）。
+    // 无前缀可去时才查静态品牌表（claude 的裸 slug）。
     if (stripped !== id) return stripped;
   }
   return staticLabels?.[id] ?? id;
@@ -254,20 +254,18 @@ export function withCurrent<T extends ModelOption>(
 /** 隐藏黑名单字段（`AppSettings` 的键；手机 `PublicSettings` 投影同形同值域）。 */
 export type HiddenModelField = Extract<
   keyof AppSettings,
-  'opencodeHiddenModels' | 'ompHiddenModels' | 'antigravityHiddenModels'
+  'opencodeHiddenModels' | 'ompHiddenModels'
 >;
 
 /** 黑名单的**可读字段面**：桌面 `AppSettings` 与手机 `PublicSettings` 都结构满足
  *  （两边各持有同名字段），无需任何断言桥接。 */
 export type HiddenModelSettings = Readonly<Partial<Record<HiddenModelField, readonly string[]>>>;
 
-/** 引擎 → `AppSettings` 隐藏黑名单字段（**读**语义单一真源；含冻结的 antigravity ——
- *  只读不写，冻结条款禁止改其行为，但它的黑名单本来就是既有读面）。
+/** 引擎 → `AppSettings` 隐藏黑名单字段（**读**语义单一真源）。
  *  写语义仍由 `@shared/remote` 的 `HiddenModelsCarrier`（opencode/omp 增量）承担。 */
 export const HIDDEN_MODEL_FIELDS: Readonly<Partial<Record<EngineId, HiddenModelField>>> = {
   opencode: 'opencodeHiddenModels',
   omp: 'ompHiddenModels',
-  antigravity: 'antigravityHiddenModels',
 };
 
 /** 该引擎的隐藏黑名单（未知引擎 / 无设置 → `[]`）。 */

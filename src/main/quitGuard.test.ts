@@ -14,7 +14,7 @@ function race(stage: RaceQuitFacts['stage'], patch: Partial<RaceQuitFacts> = {})
   return { stage, annotations: [], finalPlanVersion: 1, ...patch };
 }
 
-describe('inspectQuitWork', () => {
+describe('inspectQuitWork（契约 508：退出闸门判据单一真源）', () => {
   const idle = {
     activeSessionCount: 0,
     races: [],

@@ -63,10 +63,13 @@ const SELF_REL = 'scripts/ipc-surface-parity-guard.mjs';
 /** 解析塌陷地板：低于任一值即视为「没扫到该扫的文件」，绝不静默绿。
  *  地板取当前实测值向下留余量（349/297/298/38 → 340/290/290/30），只防塌陷，
  *  不是存量棘轮；存量涨跌由 `--report` 的计数变化可见。 */
+// 地板按「当前受管面」记（棘轮只随合法退役下调）：2026-11 视觉转写 + antigravity
+// 引擎退役 + 清理唯一调用方已删的 race:retry-racer-if-missing，IPC 常量 / preload
+// invoke / main handler 收敛到 338 / 287 / 287。
 const DEFAULT_FLOORS = {
-  ipcKeys: 340,
-  preloadInvoke: 290,
-  mainHandler: 290,
+  ipcKeys: 338,
+  preloadInvoke: 287,
+  mainHandler: 287,
   mainSender: 30,
 };
 

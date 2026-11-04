@@ -15,7 +15,6 @@
  *               与交互模式补写；检查按 claude 语义向祖先目录逐级命中。
  *   omp/opencode 引擎无信任概念（项目配置/扩展/MCP 无条件加载执行）——只有
  *               本程序的存储 + SessionManager.create 卡口在挡。
- *   antigravity 按需求豁免，一律视为已信任。
  *
  * 卡口在 SessionManager.create（引擎进程/会话创建前）；渲染层经
  * trust.check / trust.confirm IPC 走「先查 → 弹窗 → 确认写入 → 重试」。
@@ -155,7 +154,7 @@ export class TrustService {
 
   async isTrusted(engine: EngineId, cwd: string): Promise<TrustCheckResult> {
     this.ensureLoaded();
-    if (!cwd || engine === 'antigravity') return { trusted: true, source: 'exempt' };
+    if (!cwd) return { trusted: true, source: 'exempt' };
     if (this.dirs.has(pathKeyOf(cwd))) return { trusted: true, source: 'store' };
     const native = await this.engineTrusted(engine, cwd).catch((err) => {
       log.warn('trust', 'engine trust check failed', { engine, cwd }, err instanceof Error ? err : undefined);

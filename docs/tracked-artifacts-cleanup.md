@@ -40,13 +40,10 @@ node scripts/verify-tracked-artifacts.mjs --update-baseline
 |---|---:|
 | `__patch_docs.py` | 8 |
 
-### oneshot-probe（72）— 一次性探针脚本，结论应沉淀进 docs/ 或测试
+### oneshot-probe（69）— 一次性探针脚本，结论应沉淀进 docs/ 或测试
 
 | 路径 | 字节 |
 |---|---:|
-| `scripts/probe-agy-goal.mjs` | 5,858 |
-| `scripts/probe-agy-quota.mjs` | 9,598 |
-| `scripts/probe-agy-turn-gate.mjs` | 13,714 |
 | `scripts/probe-app-region-inherit.mjs` | 8,043 |
 | `scripts/probe-browser-cdp.mjs` | 10,959 |
 | `scripts/probe-changetracker.mjs` | 16,230 |

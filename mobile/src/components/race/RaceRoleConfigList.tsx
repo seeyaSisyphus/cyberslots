@@ -243,14 +243,9 @@ export function RaceRoleConfigList({
                   <button
                     type="button"
                     data-role-field="engine"
-                    disabled={state.frozen}
                     aria-label={`${roleName} · ${t('engine')}`}
                     onClick={() => openFieldPicker(role, 'engine')}
-                    className={`min-w-0 rounded-lg px-2 py-1 text-left text-[11.5px] font-medium text-ink-soft transition ${
-                      state.frozen
-                        ? 'cursor-not-allowed opacity-40'
-                        : 'hover:bg-bg-hover/70 active:scale-[0.98] active:bg-bg-hover'
-                    }`}
+                    className="min-w-0 rounded-lg px-2 py-1 text-left text-[11.5px] font-medium text-ink-soft transition hover:bg-bg-hover/70 active:scale-[0.98] active:bg-bg-hover"
                   >
                     <span className="block overflow-hidden whitespace-nowrap fade-text-right">
                       {state.engineShortText}
@@ -260,16 +255,11 @@ export function RaceRoleConfigList({
                   <button
                     type="button"
                     data-role-field="model"
-                    disabled={state.frozen}
                     aria-label={`${roleName} · ${t('model')}`}
                     onClick={() => openFieldPicker(role, 'model')}
                     className={`min-w-0 rounded-lg px-2 py-1 text-left text-[11.5px] transition ${
                       modelMuted ? 'text-ink-faint' : 'text-ink-soft'
-                    } ${
-                      state.frozen
-                        ? 'cursor-not-allowed opacity-40'
-                        : 'hover:bg-bg-hover/70 active:scale-[0.98] active:bg-bg-hover'
-                    }`}
+                    } hover:bg-bg-hover/70 active:scale-[0.98] active:bg-bg-hover`}
                   >
                     <span className="block overflow-hidden whitespace-nowrap font-mono fade-text-right">
                       {modelDisplay}

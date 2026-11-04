@@ -3,15 +3,12 @@ import type { AppSettings, EngineId, SessionMeta, UnifiedMessage } from '@shared
 import { buildInitialContextSeed } from '../systemPromptSeed';
 import type { RaceContextSnapshot, RaceSessionHandover } from '@shared/raceContext';
 import type { NativeCodec } from '../codec';
-import type { HistoryImageOutcome } from '../visionBridge';
 import { estimateSeedTokens } from '../historySeed';
 import { joinSeed } from '../workspaceFacts';
 import { nativeRaceHandover, type NativeHandoverResult } from './raceHistoryInjector';
 
 export interface RaceHandoverHost {
   resolveWindow(engine: EngineId, modelId: string): Promise<number | undefined>;
-  isVisionBridged(engine: EngineId, modelId: string): boolean;
-  transcribe(sessionKey: string, engine: EngineId, modelId: string, messages: UnifiedMessage[]): Promise<Map<string, HistoryImageOutcome>>;
   encodeNative(codec: NativeCodec, cwd: string, model: string, history: UnifiedMessage[], preset?: string): NativeHandoverResult | undefined;
 }
 
@@ -23,27 +20,13 @@ export async function prepareRaceHandover(
   agentPreset: string | undefined,
   host: RaceHandoverHost,
 ): Promise<RaceSessionHandover> {
-  const visionBridged = host.isVisionBridged(engine, modelId);
-  const [window, images] = await Promise.all([
-    host.resolveWindow(engine, modelId),
-    visionBridged ? host.transcribe(`race:${snapshot.raceId}`, engine, modelId, snapshot.messages) : Promise.resolve(undefined),
-  ]);
-  return nativeRaceHandover(snapshot, engine, modelId, cwd, window, agentPreset, host.encodeNative, visionBridged, images);
+  const window = await host.resolveWindow(engine, modelId);
+  return nativeRaceHandover(snapshot, engine, modelId, cwd, window, agentPreset, host.encodeNative);
 }
 
 /** 降级补种：以最新历史重建种子，保留系统提示且不叠加任何旧历史段。 */
-export function raceSeedWithInitial(
-  meta: SessionMeta,
-  seed: string,
-  settings: AppSettings,
-  roots: readonly string[] | undefined,
-): string {
-  const workspace = meta.workspaceId ? settings.workspaces.find((w) => w.id === meta.workspaceId) : undefined;
-  const initial = buildInitialContextSeed(
-    workspace ? { name: workspace.name, folders: roots ? [...roots] : workspace.folders } : undefined,
-    settings.engineDefaults,
-    meta.engine,
-  );
+export function raceSeedWithInitial(meta: SessionMeta, seed: string, settings: AppSettings): string {
+  const initial = buildInitialContextSeed(settings.engineDefaults, meta.engine);
   return joinSeed(initial, seed) ?? seed;
 }
 

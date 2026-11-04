@@ -180,7 +180,6 @@ export const anyOverlayOpen = (): boolean => {
     c.cronOpen ||
     c.archivedOpen ||
     c.sidebarSearchOpen ||
-    !!c.agySwitchFor ||
     !!useWebSendGateStore.getState().pending ||
     r.setupOpen ||
     r.tuneOpen

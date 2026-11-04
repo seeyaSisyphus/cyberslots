@@ -41,7 +41,6 @@ function makeSM(): SessionManager {
     cnyRate: 7.2,
     workspaces: [] as unknown[],
     engineDefaults: {},
-    vision: { enabled: false, targets: [] },
     subagentRoles: {},
     kimiSubagentModel: undefined,
   };

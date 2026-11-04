@@ -243,10 +243,8 @@ describe('taskWithSeed', () => {
     expect(out).toContain('严禁承接其立场');
     expect(out).not.toContain('【前序对话脉络');
     const group = { prompt: '任务', contextSeed: '旧摘录', contextSnapshotId: 'r' };
-    expect(taskWithRaceContext(group, 'antigravity')).toContain('旧摘录');
-    expect(taskWithRaceContext(group, 'antigravity')).not.toContain('独立历史会话注入');
-    expect(taskWithRaceContext(group, 'codex')).toContain('独立历史会话注入');
-    expect(taskWithRaceContext(group, 'codex')).not.toContain('旧摘录');
+    expect(taskWithRaceContext(group)).toContain('独立历史会话注入');
+    expect(taskWithRaceContext(group)).not.toContain('旧摘录');
   });
 
   it('有摘录时任务书在前、摘录带「非任务本身」框注在后', () => {

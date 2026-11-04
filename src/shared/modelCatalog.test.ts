@@ -180,14 +180,12 @@ describe('隐藏黑名单', () => {
   const settings = {
     opencodeHiddenModels: ['oc/hidden'],
     ompHiddenModels: ['omp/hidden'],
-    antigravityHiddenModels: ['agy/hidden'],
   } as unknown as AppSettings;
 
   it('引擎 → 字段表命中；未知/缺设置 → []', () => {
     expect(HIDDEN_MODEL_FIELDS.opencode).toBe('opencodeHiddenModels');
     expect(hiddenModelSlugs(settings, 'opencode')).toEqual(['oc/hidden']);
     expect(hiddenModelSlugs(settings, 'omp')).toEqual(['omp/hidden']);
-    expect(hiddenModelSlugs(settings, 'antigravity')).toEqual(['agy/hidden']);
     expect(hiddenModelSlugs(settings, 'codex')).toEqual([]);
     expect(hiddenModelSlugs(null, 'omp')).toEqual([]);
     expect(hiddenModelSlugs(settings, undefined)).toEqual([]);

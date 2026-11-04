@@ -5,20 +5,18 @@
  */
 
 import type { RaceAdoptStrategy, RaceGroup, RacePreJudgeRecommendation, RaceRepairDecision, RaceRole } from '@shared/race';
-import type { EngineId } from '@shared/types';
 import { isConversationSeed } from '@shared/raceSeed';
-import { isFrozenEngine } from '@shared/engineCapabilities';
 import { L } from '../i18n';
 
 /**
  * Read-only guard for engines without a usable read-only sandbox
- * (kimi / antigravity — 两者在赛马里以 auto 自动批准跑，靠本护栏兑底).
+ * (kimi — 在赛马里以 auto 自动批准跑，靠本护栏兑底).
  * Codex/opencode/omp racers run in `plan` mode instead and don't need this.
  */
 export const READONLY_GUARD =
   '【只读约束】本轮只做分析与规划，严禁修改、创建或删除任何文件（包括把方案/报告写成 .md 等文档），也不要执行有副作用的命令。完整内容必须直接作为回复正文输出，不得以「见某文件」代替。';
 
-/** Prepend the read-only guard for kimi/agy read-only roles. */
+/** Prepend the read-only guard for kimi read-only roles. */
 export function withGuard(text: string, needsGuard: boolean): string {
   return needsGuard ? `${READONLY_GUARD}\n\n${text}` : text;
 }
@@ -53,9 +51,9 @@ export function taskWithSeed(prompt: string, seed?: string, inheritedHistory = f
   return `${prompt}\n\n${intro}\n${seed}`;
 }
 
-/** 赛马任务上下文唯一出口：普通规划角色吃冻结快照；Antigravity 冻结席位保持旧摘录。 */
-export function taskWithRaceContext(g: Pick<RaceGroup, 'prompt' | 'contextSeed' | 'contextSnapshotId'>, engine: EngineId): string {
-  const inherited = !!g.contextSnapshotId && !isFrozenEngine(engine);
+/** 赛马任务上下文唯一出口：规划角色吃用户发令时冻结的快照。 */
+export function taskWithRaceContext(g: Pick<RaceGroup, 'prompt' | 'contextSeed' | 'contextSnapshotId'>): string {
+  const inherited = !!g.contextSnapshotId;
   return taskWithSeed(g.prompt, inherited ? undefined : g.contextSeed, inherited);
 }
 
@@ -276,7 +274,7 @@ export function parseRepairDecision(transcript: string): {
   return { rejectedAll: false, decision: undefined };
 }
 
-/** 中断后的断点续接（agy 会话保留 conversation_id，模型带着原上下文接着
+/** 中断后的断点续接（引擎会话保留 conversation_id，模型带着原上下文接着
  *  跑）。提醒交卷口径，防模型在断点处跑偏成闲聊。仅用于竞速选手（规划/
  *  反驳阶段）— 这些阶段的产物本就要求直接作为正文输出。 */
 export function continuePrompt(): string {

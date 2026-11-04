@@ -166,7 +166,7 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
     expect(res.summarySource).toBe('native');
     expect(res.droppedMessages).toBe(5);
 
-    const serialized = serializeHistoryWithStats(res.messages, undefined, { budget: 'full' }).text;
+    const serialized = serializeHistoryWithStats(res.messages, { budget: 'full' }).text;
     expect(serialized).toContain('第二次权威压缩摘要：已完成模块 A 与接口 B。');
     expect(serialized).not.toContain('早期第一次旧摘要');
     expect(serialized).not.toContain('OLD_GIANT_OUTPUT_');
@@ -326,7 +326,7 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
     const dshRes = await resolveCompactedHistory(makeMeta({ engine: 'dsh', cwd, engineSessionId: dshSid }), dshIrWithoutCard);
     expect(dshRes.compacted).toBe(true);
     expect(dshRes.summarySource).toBe('native');
-    const dshText = serializeHistoryWithStats(dshRes.messages, undefined, { budget: 'full' }).text;
+    const dshText = serializeHistoryWithStats(dshRes.messages, { budget: 'full' }).text;
     expect(dshText).toContain('DSH 原生 zstd 压缩摘要');
     expect(dshText).not.toContain('HUGE_DSH_LOG_');
     expect(dshText).toContain('DSH 压缩后的最后一问');
@@ -365,7 +365,7 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
     const res = await resolveCompactedHistory(makeMeta({ engine: 'kimi', engineSessionId: 'remote-1' }), history);
     expect(res.compacted).toBe(true);
     expect(res.summarySource).toBe('digest');
-    const full = serializeHistoryWithStats(res.messages, undefined, { budget: 'full' }).text;
+    const full = serializeHistoryWithStats(res.messages, { budget: 'full' }).text;
     expect(full.length).toBeLessThan(SEED_MAX_CHARS + 5_000);
     expect(full).toContain('第一阶段需求说明');
     expect(full).toContain('第一阶段结论已定');
@@ -410,7 +410,7 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
       rest.push({ kind: 'text', id: `r${i}`, turnId: i + 1, text: 'A'.repeat(6_000), streaming: false, createdAt: i * 2 + 1 });
     }
 
-    const stats = serializeHandoverHistory([pinned, ack, ...rest], undefined, 40_000);
+    const stats = serializeHandoverHistory([pinned, ack, ...rest], 40_000);
     expect(stats.text).toContain('SUMMARY_END_MARKER');
     expect(stats.turns).toBe(9);
     // 前置事实：增量确实被预算省略/截断，摘要仍然活着。
@@ -508,8 +508,8 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
     const asyncRes = await resolveCompactedHistory(meta, history);
     const syncRes = resolveCompactedHistorySync(meta, history);
     expect(asyncRes.summarySource).toBe('digest');
-    expect(serializeHistoryWithStats(asyncRes.messages, undefined, { budget: 'full' }).text).toBe(
-      serializeHistoryWithStats(syncRes.messages, undefined, { budget: 'full' }).text,
+    expect(serializeHistoryWithStats(asyncRes.messages, { budget: 'full' }).text).toBe(
+      serializeHistoryWithStats(syncRes.messages, { budget: 'full' }).text,
     );
   });
 
@@ -596,7 +596,7 @@ describe('compactionHistory — 多轮压缩会话上下文切片、文件级分
     });
     // 同步函数：不是 Promise，且 effectiveHistory 里没有文档提取正文。
     expect(typeof (measured as unknown as { then?: unknown }).then).toBe('undefined');
-    expect(serializeHistoryWithStats(measured.effectiveHistory, undefined, { budget: 'full' }).text).not.toContain(
+    expect(serializeHistoryWithStats(measured.effectiveHistory, { budget: 'full' }).text).not.toContain(
       'SYNC MEASURE PDF',
     );
     expect(measured.plan.tier).toBe('ok');

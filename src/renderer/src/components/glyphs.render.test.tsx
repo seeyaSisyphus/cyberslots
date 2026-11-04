@@ -12,13 +12,13 @@ import { act, createElement, type ReactElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
 
-import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, engineGlyphInkTransform } from '@shared/engineGlyphs';
+import { ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, engineGlyphInkTransform } from '@shared/engineGlyphs';
 import { BRAND_LOGOS, brandSpecFor as sharedBrandSpecFor, brandSpecForFilename as sharedBrandSpecForFilename, type BrandLogoKey } from '@shared/fileBrandLogos';
 
 import { EngineIcon } from './EngineIcon';
 import { BrandLogoGlyph, brandSpecFor, brandSpecForFilename, buildBrandLogoNode, type BrandSpec } from './fileBrandLogos';
 
-const ENGINE_IDS = ['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi'] as const;
+const ENGINE_IDS = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh', 'pi'] as const;
 
 /** 挂载组件并返回渲染出的根元素（jsdom 环境）。 */
 function mount(node: ReactElement): { el: Element; unmount: () => void } {
@@ -101,7 +101,7 @@ describe('品牌字形壳 → @shared/fileBrandLogos（唯一真源贯通）', (
 
 
 describe('引擎字形壳 → @shared/engineGlyphs（唯一真源贯通）', () => {
-  it('8 个引擎 id 渲染出的字形 / 渐变与真源逐字节一致', () => {
+  it('7 个引擎 id 渲染出的字形 / 渐变与真源逐字节一致', () => {
     for (const id of ENGINE_IDS) {
       const { el, unmount } = mount(createElement(EngineIcon, { engine: id }));
       expect(el.tagName.toLowerCase()).toBe('svg');
@@ -113,13 +113,6 @@ describe('引擎字形壳 → @shared/engineGlyphs（唯一真源贯通）', () 
           PI_MARK_PATHS.map((p) => [p.d, p.fill]),
         );
         expect(el.querySelectorAll('stop')).toHaveLength(0);
-      } else if (id === 'antigravity') {
-        expect(el.getAttribute('viewBox')).toBe('0 0 24 24');
-        expect(el.getAttribute('fill')).toBe('none');
-        const path = el.querySelector('path');
-        expect(path?.getAttribute('d')).toBe(AGY_ARCH_PATH);
-        expect(path?.getAttribute('stroke-width')).toBe('3');
-        expect(stopPairs(el)).toEqual(AGY_STOPS.map(([offset, color]) => [offset, color]));
       } else {
         expect(el.getAttribute('viewBox')).toBe(id === 'dsh' ? '0 0 50 50' : '0 0 24 24');
         const path = el.querySelector('path');
@@ -150,7 +143,7 @@ describe('引擎字形壳 → @shared/engineGlyphs（唯一真源贯通）', () 
     legacy.unmount();
   });
 
-  it('字形墨迹光学归一（所有位置默认生效）：8 个引擎都包 <g transform>，以 DSH 鲸鱼为基准光学等重', () => {
+  it('字形墨迹光学归一（所有位置默认生效）：7 个引擎都包 <g transform>，以 DSH 鲸鱼为基准光学等重', () => {
     for (const id of ENGINE_IDS) {
       const { el, unmount } = mount(createElement(EngineIcon, { engine: id }));
       const inkGroup = [...el.children].find((c) => c.tagName.toLowerCase() === 'g');

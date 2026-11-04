@@ -6,7 +6,7 @@
  *
  * 覆盖三件事（都是对外可观察行为）：
  *  1. 执行中 + 热切换引擎（claude/omp/kimi/pi）→ 「已热切到引擎会话…」；
- *  2. 执行中 + 无热切换引擎（codex/opencode/dsh/agy）→ 「下次提问生效…」；
+ *  2. 执行中 + 无热切换引擎（codex/opencode/dsh）→ 「下次提问生效…」；
  *  3. 空闲（或仅引擎启动中）→ 保留中性「操作成功」（与桌面 effectBusy 同口径，
  *     不把「切换即对即将起跑的回合生效」谎报成等待）。
  *
@@ -112,8 +112,8 @@ describe('执行中切模型的生效提示（桌面同款）', () => {
     }
   });
 
-  it('★ 执行中 + 无热切换引擎（codex/opencode/dsh/antigravity）→ 下次提问生效', async () => {
-    for (const engine of ['codex', 'opencode', 'dsh', 'antigravity']) {
+  it('★ 执行中 + 无热切换引擎（codex/opencode/dsh）→ 下次提问生效', async () => {
+    for (const engine of ['codex', 'opencode', 'dsh']) {
       toasts.length = 0;
       seedSession(engine, 'awaiting');
       render(engine, true);

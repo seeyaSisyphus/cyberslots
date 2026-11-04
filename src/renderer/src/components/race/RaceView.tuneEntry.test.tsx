@@ -61,7 +61,6 @@ beforeEach(() => {
       claude: { modelLabels: null, installed: false },
       opencode: { installed: false },
       'omp': { installed: false },
-      antigravity: { installed: false },
       dsh: { installed: false },
       pi: { installed: false, models: [] },
     }),

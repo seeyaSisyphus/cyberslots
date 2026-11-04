@@ -48,9 +48,6 @@ function makeSM(): SessionManager {
         workspaces: [],
         errorRetry: { enabled: false },
         notifications: {},
-        // effectiveVisionDeadlineMs 会读 deadlineMs/timeoutMs（缺省会 TypeError）；
-        // enabled=false 则跳过转写（本用例不带附件）。
-        vision: { enabled: false, targets: [], deadlineMs: 90_000, timeoutMs: 45_000 },
       }),
     } as never,
     {} as never,

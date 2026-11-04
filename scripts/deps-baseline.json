@@ -2,17 +2,14 @@
   "violations": [
     "D4|src/main/cron/CronService.ts->src/main/engine/historySeed.ts",
     "D4|src/main/race/RaceManager.ts->src/main/engine/SessionManager.ts",
-    "D4|src/main/race/RaceManager.ts->src/main/engine/antigravity/agyAccounts.ts",
     "D4|src/main/race/RaceManager.ts->src/main/engine/automatedPromptGuard.ts",
     "D4|src/main/race/RaceOrchestrator.ts->src/main/engine/automatedPromptGuard.ts",
-    "D5|src/main/engine/antigravity/resolveAntigravity.ts->src/main/engine/kimi/resolveKimi.ts",
     "D5|src/main/engine/claude/resolveClaude.ts->src/main/engine/kimi/resolveKimi.ts",
     "D5|src/main/engine/codex/resolveCodex.ts->src/main/engine/kimi/resolveKimi.ts",
     "D6|src/main/composition/desktop.ts->src/main/cron/CronService.ts",
     "D6|src/main/composition/desktop.ts->src/main/race/RaceManager.ts",
     "D6|src/main/composition/full.ts->src/main/cron/CronService.ts",
     "D6|src/main/composition/full.ts->src/main/race/RaceManager.ts",
-    "D6|src/main/remoteHost.ts->src/main/cron/CronService.ts",
     "D6|src/main/remoteHost.ts->src/main/race/RaceManager.ts"
   ],
   "cycles": [
@@ -32,7 +29,6 @@
       "src/renderer/src/components/SettingsExtensions.tsx",
       "src/renderer/src/components/SettingsRemote.tsx",
       "src/renderer/src/components/SettingsView.tsx",
-      "src/renderer/src/components/SettingsVision.tsx",
       "src/renderer/src/components/SettingsVoice.tsx",
       "src/renderer/src/components/SettingsWebBrowser.tsx",
       "src/renderer/src/components/WorktreeManager.tsx"
@@ -73,6 +69,12 @@
       "reason": "2026-10-31 pack:dir 前置检查收口：Phase 1b 组合根把 CronService 装配上移到 src/main/composition/desktop.ts（与已登记的 composition/full.ts、remoteHost.ts 同性质），D6 白名单尚未覆盖；先登记为存量，待组合根改走端口注入后收紧。",
       "added": 1,
       "removed": 0
+    },
+    {
+      "date": "2026-11-03",
+      "reason": "Antigravity 引擎退役：删除 antigravity 目录后依赖图收敛",
+      "added": 0,
+      "removed": 3
     }
   ]
 }

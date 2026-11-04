@@ -9,7 +9,7 @@
  *   ② 锚定结果（prefix/package/packageRoot）与 `npm prefix -g` 的关系被如实判定；
  *   ③ latest 查询走本机 npm registry（镜像用户不能看到假「可更新」）；
  *   ④ 升级计划里的 `prefix` 确实是该包所在 npm 全局根（即 --prefix 会命中同一处）；
- *   ⑤ 不纳入的引擎（dsh 未发稳定版 / antigravity 原生冻结）**不出现在**计划表里。
+ *   ⑤ 不纳入的引擎（dsh 未发稳定版）**不出现在**计划表里。
  *
  * 注：dsh 曾被纳入后又移除（上游未发稳定版 + 常以源码树运行），本探针据此断言它
  * 不在 `computeAllEngineCliPlans` 的产出中 —— 防止日后误加回来。
@@ -95,7 +95,7 @@ console.log(`  registry      : ${mod.npmRegistryForProbe()}`);
 console.log(`  npm 全局根数  : ${mod.npmNodeModulesRoots().length}`);
 
 const settings = {
-  engineOrder: ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'antigravity'],
+  engineOrder: ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'],
   claudeCliPath: '',
   dshCliPath: '',
   dshSourceDir: '',
@@ -133,8 +133,8 @@ for (const info of infos) {
       `current=${info.current ?? '-'} latest=${info.latest ?? '-'} pkg=${info.package ?? '-'}`,
   );
 }
-// 纳入管理的 5 个 + antigravity（原生，恒 unmanaged 占位）＝ 6 条；dsh 刻意不在其中。
-ok('条目数 = 6（5 个可管理 + antigravity 原生占位）', infos.length === 6, `got ${infos.length}`);
+// 纳入管理的 5 个（kimi/codex/opencode/omp/claude）；dsh 不纳入自动升级。
+ok('条目数 = 5', infos.length === 5, `got ${infos.length}`);
 ok('dsh **不在**计划表里（未发稳定版，跳过）', !infos.some((i) => i.engine === 'dsh'));
 for (const engine of ['kimi', 'codex', 'opencode', 'claude']) {
   const info = infos.find((i) => i.engine === engine);
@@ -152,11 +152,7 @@ for (const engine of ['kimi', 'codex', 'opencode', 'claude']) {
     );
   }
 }
-ok(
-  'antigravity 判 unmanaged（原生安装，冻结不升级）',
-  infos.find((i) => i.engine === 'antigravity')?.state === 'unmanaged',
-  JSON.stringify(infos.find((i) => i.engine === 'antigravity')),
-);
+
 
 console.log('\n=== ② 锚定正确性（升级只动 npm 全局根里的那一份）===');
 for (const info of infos) {
@@ -226,9 +222,6 @@ ok(
   dshPlan.info.state === 'unmanaged' && !dshPlan.plan && dshPlan.info.reason?.includes('不代为升级'),
   JSON.stringify(dshPlan.info),
 );
-// antigravity：原生安装 + 冻结（原因文案与 dsh 区分）。
-const agyPlan = await mod.computeEngineCliPlan({ engine: 'antigravity', settings, currentVersion: '1.0.0', force: true });
-ok('antigravity 判 unmanaged/native 且不给计划', agyPlan.info.state === 'unmanaged' && agyPlan.info.channel === 'native' && !agyPlan.plan);
 
 console.log('\n=== ⑥ 版本比较口径（抢先通道不得误报可更新）===');
 const cv = mod.compareVersions;

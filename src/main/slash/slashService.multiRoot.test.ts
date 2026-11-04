@@ -76,7 +76,6 @@ describe('slashService 多根工作区', () => {
       ['opencode', 'extraSkill'],
       ['omp', 'extraSkill'],
       ['dsh', 'extraSkill'],
-      ['antigravity', 'extraSkill'],
     ];
     for (const [engine, name] of cases) {
       const items = await listSlashItems(CWD, engine as never, [{ name }], undefined, [EXTRA]);

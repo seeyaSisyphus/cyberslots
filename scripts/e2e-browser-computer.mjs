@@ -7,7 +7,7 @@
  *   脚本自身即 Electron 主进程入口，app ready 后用 esbuild 把
  *   src/main/browser/BrowserService.ts 与 src/main/computer/ComputerService.ts
  *   现场打包（packages external + @shared 别名）再 dynamic import —— 与
- *   scripts/e2e-agy-accounts.ts 的「esbuild + electron」模式同源，但一步到位。
+ *   与仓库既有 esbuild + electron 探针模式同源，但一步到位。
  *
  * 覆盖（全程只读，绝不在真实屏幕执行 click/type/hotkey/launch）：
  *   Browser 侧：

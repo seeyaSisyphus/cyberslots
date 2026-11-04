@@ -23,6 +23,7 @@ import { promisify } from 'node:util';
 import { app } from 'electron';
 
 import type { ShadowGitSettings, ShadowRefusal } from '@shared/types';
+import { cutText } from '@shared/text';
 import { log } from '../log/logger';
 import { dirSize } from '../fs/dirSize';
 import { withTracing, shadowEventBus, generateTraceId } from './shadowGitObserver';
@@ -617,6 +618,44 @@ export class ShadowGit {
     });
   }
 
+  private async stageForDiff(gitdir: string, root: string, paths?: readonly string[]): Promise<GitResult> {
+    const scoped = !!paths && paths.length > 0;
+    const spec = scoped ? [...paths] : ['.'];
+    const add = scoped
+      ? await this.git(gitdir, root, ['add', '-A', '--', ...spec])
+      : await this.git(gitdir, root, ['add', '-A']);
+    if (add.code === 0 || !paths?.length || add.timedOut) return add;
+
+    const retryPaths: string[] = [];
+    for (const path of paths) {
+      const status = await this.git(gitdir, root, [
+        'status',
+        '--ignored',
+        '--porcelain=v1',
+        '-z',
+        '--untracked-files=all',
+        '--',
+        path,
+      ]);
+      const entries = status.stdout.split('\0').filter(Boolean);
+      if (status.code === 0 && entries.length > 0 && entries.every((entry) => entry.startsWith('!! '))) continue;
+      retryPaths.push(path);
+    }
+    if (retryPaths.length === paths.length) return add;
+    if (retryPaths.length === 0) return { ...add, code: 0, stderr: '' };
+    return this.git(gitdir, root, ['add', '-A', '--', ...retryPaths]);
+  }
+
+  private diffError(...stages: Array<readonly [string, GitResult]>): string {
+    return stages
+      .filter(([, result]) => result.code !== 0)
+      .map(([stage, result]) => {
+        const detail = result.stderr.trim() || result.stdout.trim() || `exit code ${result.code}`;
+        return `${stage}: ${cutText(detail, 500)}${result.timedOut ? ' (timed out)' : ''}`;
+      })
+      .join('\n');
+  }
+
   /** 发一条 diff 事件（高频路径：JSONL 侧只落失败/慢样本，全量计数进指标）。 */
   private emitDiff(
     root: string,
@@ -726,9 +765,7 @@ export class ShadowGit {
       // 不带 paths 的 diffStat），口径不变。
       const scoped = !!paths && paths.length > 0;
       const spec = scoped ? [...paths] : ['.'];
-      const add = scoped
-        ? await this.git(gitdir, root, ['add', '-A', '--', ...spec])
-        : await this.git(gitdir, root, ['add', '-A']); // 刷新 index=工作树，纳入新建/删除
+      const add = await this.stageForDiff(gitdir, root, paths); // 刷新 index=工作树，纳入新建/删除
       // -z：路径输出机器可读（`STATUS\0path\0`），非 ASCII 路径不再被引号化。
       const nam = await this.git(gitdir, root, [
         'diff',
@@ -791,7 +828,8 @@ export class ShadowGit {
       // 可信判据：index 刷新成功，且至少一条 diff 命令成功。两条都失败 =
       // 基线悬空 / git 不可用 / 命令异常，空 Map 不代表「无差异」。
       const ok = add.code === 0 && (nam.code === 0 || numstatOk);
-      this.emitDiff(root, traceId, 'diffStat', hash, paths, startedAt, ok, out.size);
+      const error = ok ? undefined : this.diffError(['add', add], ['name-status', nam], ['numstat', num]);
+      this.emitDiff(root, traceId, 'diffStat', hash, paths, startedAt, ok, out.size, error);
       return { ok, changes: out };
     });
   }
@@ -1034,9 +1072,7 @@ export class ShadowGit {
       if (!gitdir) return { ok: false, changes: out };
       const scoped = !!paths && paths.length > 0;
       const spec = scoped ? [...paths] : ['.'];
-      const add = scoped
-        ? await this.git(gitdir, root, ['add', '-A', '--', ...spec])
-        : await this.git(gitdir, root, ['add', '-A']);
+      const add = await this.stageForDiff(gitdir, root, paths);
       // --no-abbrev：台账 lastWriteHash / 回退闸门按全长 hash 落账与比较
       // （缩写长度会随 core.abbrev 升位，跨进程比较会恒不等）。
       const raw = await this.git(gitdir, root, [
@@ -1083,7 +1119,8 @@ export class ShadowGit {
           out.set(file, { adds: 0, dels: 0, ...entry });
       // 可信判据与 diffStatChecked 同口径：index 刷新成功，且至少一条 diff 命令成功。
       const ok = add.code === 0 && (raw.code === 0 || numstatOk);
-      this.emitDiff(root, traceId, 'diffStat', hash, paths, startedAt, ok, out.size);
+      const error = ok ? undefined : this.diffError(['add', add], ['raw', raw], ['numstat', num]);
+      this.emitDiff(root, traceId, 'diffStat', hash, paths, startedAt, ok, out.size, error);
       return { ok, changes: out };
     });
   }
@@ -1332,6 +1369,7 @@ export class ShadowGit {
         // Phase 3: prune。
         const r = await this.git(gitdir, root, ['gc', '--prune=now', '--quiet']);
         if (r.code !== 0) {
+          const error = cutText(r.stderr.trim() || `git gc exited with code ${r.code}`, 500);
           shadowEventBus.emitEvent({
             timestamp: Date.now(),
             traceId,
@@ -1339,10 +1377,10 @@ export class ShadowGit {
             scope: 'gc',
             phase: 'prune',
             status: 'error',
-            error: r.stderr.slice(0, 500),
+            error,
           });
-          log.warn('changes', 'shadow git gc failed', { root, stderr: r.stderr.slice(0, 300) });
-          return null;
+          log.warn('changes', 'shadow git gc failed', { root, stderr: cutText(error, 300) });
+          throw new Error(`shadow git gc prune failed: ${error}`);
         }
         const after = await dirSize(gitdir);
 

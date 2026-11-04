@@ -3,14 +3,14 @@
  *
  * 单一真源收口三处消费面（设置默认 `RaceSettingsPanel`、发起赛马 `RaceFireSheet`、
  * 赛中调整 `RaceTuneSheet`）的：
- * 1. 引擎候选过滤（冻结引擎剔除、未安装引擎保留置灰，契约 488）；
+ * 1. 引擎候选过滤（未安装引擎保留置灰，契约 488）；
  * 2. 模型目录归一（`@shared/modelCatalog` 短名剥前缀 + provider 分组 + Claude 网关槽位正名，契约 321）；
  * 3. 思考深度候选派生（未选模型时设置面回退引擎级 `defaultEfforts`）；
  * 4. 空值哨兵分流（设置面允许空串「跟随默认」，发令/调参面自动物化具体值）；
  * 5. DSH 会话模式附翼判定与切换重置策略（契约 261 / 311 / 450，全程走具名能力谓词，零引擎字面量）。
  */
 
-import { engineSupportsAgentPreset, isFrozenEngine } from '@shared/engineCapabilities';
+import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { modelDisplayLabel, modelOptionsFromWire, type WireModelOption } from '@shared/modelCatalog';
 import type { RaceBuilderAgentPreset } from '@shared/raceSettings';
 import { engineLabel as getEngineLabel, type EngineId as SharedEngineId } from '@shared/types';
@@ -44,7 +44,6 @@ export interface DeriveRaceRoleFieldInput {
 }
 
 export interface DerivedRaceRoleFieldState {
-  frozen: boolean;
   selectableEngines: EngineInfo[];
   models: SelectOption[];
   efforts: SelectOption[];
@@ -69,8 +68,7 @@ export function deriveRaceRoleFieldState(input: DeriveRaceRoleFieldInput): Deriv
     followEffortLabel,
   } = input;
 
-  const frozen = isFrozenEngine(value.engine as SharedEngineId);
-  const selectableEngines = engines.filter((e) => !isFrozenEngine(e.id as SharedEngineId));
+  const selectableEngines = [...engines];
 
   const catalogEntry = catalog[value.engine];
   const modelEntries = catalogEntry?.models ?? [];
@@ -109,7 +107,7 @@ export function deriveRaceRoleFieldState(input: DeriveRaceRoleFieldInput): Deriv
     efforts.unshift({ value: '', label: followEffortLabel });
   }
 
-  const effortDisabled = frozen || (allowEmptyDefault ? efforts.length <= 1 : efforts.length === 0);
+  const effortDisabled = allowEmptyDefault ? efforts.length <= 1 : efforts.length === 0;
 
   const engineShortText = getEngineLabel(value.engine as SharedEngineId, { short: true });
   const modelShortText = value.modelId
@@ -127,7 +125,6 @@ export function deriveRaceRoleFieldState(input: DeriveRaceRoleFieldInput): Deriv
     role === 'builder' && value.agentPreset === 'minimal' ? 'minimal' : 'standard';
 
   return {
-    frozen,
     selectableEngines,
     models,
     efforts,

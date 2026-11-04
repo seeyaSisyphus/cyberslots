@@ -16,7 +16,6 @@ import { formatEngineSwitchDetail } from '@shared/engineSwitch';
 import type { WorktreeMergeFinalizeEntry } from '@shared/ipc';
 import type { AppSettings, EngineEvent, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
-import { isVisionTarget } from '@shared/vision';
 
 import { L } from '../i18n';
 import { log } from '../log/logger';
@@ -292,7 +291,7 @@ export function shouldWarnMergeReturnTrimsContext(params: {
   if (!CWD_BOUND_SESSION_ENGINES.has(params.meta.engine)) return false;
   if (params.nativeCapable) return false;
   if (!hasConversationalHistory(params.messages)) return false;
-  const stats = serializeHandoverHistory([...params.messages], undefined, params.budget);
+  const stats = serializeHandoverHistory([...params.messages], params.budget);
   return isSeedTrimmed(stats);
 }
 
@@ -383,14 +382,9 @@ export function runNativeHandover(
 export function resolveRehomeNativeCodec(params: {
   engine: EngineId;
   effectiveModelId: string;
-  visionModelId: string;
-  visionSettings: AppSettings['vision'];
   history: readonly UnifiedMessage[];
 }): NativeCodec | undefined {
   if (!hasConversationalHistory(params.history)) return undefined;
-  if (params.effectiveModelId && isVisionTarget(params.visionSettings, params.engine, params.visionModelId)) {
-    return undefined;
-  }
   const codec = codecFor(params.engine);
   if (!codec) return undefined;
   try {
@@ -408,7 +402,6 @@ export interface CwdRehomeHost {
   getMessages(sessionId: string): UnifiedMessage[];
   lookupSessionMeta(sessionId: string): SessionMeta | undefined;
   effectiveModelId(sessionId: string, meta: SessionMeta): string;
-  visionModelId(engine: EngineId, modelId: string): string;
   settings(): AppSettings;
   persistMetas(): void;
   seedHistoryFor(sessionId: string, opts?: { branchSeed?: 'replace' | 'add' }): Promise<{ wrote: boolean; stats?: SeedStats; budget?: number }>;
@@ -455,8 +448,6 @@ export async function runPrepareCwdRehome(
   const codec = resolveRehomeNativeCodec({
     engine: s.meta.engine,
     effectiveModelId: modelId,
-    visionModelId: host.visionModelId(s.meta.engine, modelId),
-    visionSettings: host.settings().vision,
     history: messages,
   });
   if (codec?.encode && codec.materialize) {

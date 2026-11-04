@@ -1558,7 +1558,7 @@ function ArchivedRow({
               }}
             />
           )}
-          {/* 引擎标签定宽居中 —— 不同长度引擎名（Codex ~ Antigravity）行间对齐。
+          {/* 引擎标签定宽居中 —— 不同长度引擎名行间对齐。
               文字用 ink-soft 不用 ink-faint：10px 小字在 bg-panel 底上 faint 对比
               仅 ~3.5:1，整行行首一片灰（实测用户反馈「文字特别淡」）。 */}
           <span className="w-[74px] shrink-0 truncate rounded-lg border border-line/40 bg-bg-panel/90 px-1.5 py-0.5 text-center font-mono text-[10px] text-ink-soft">

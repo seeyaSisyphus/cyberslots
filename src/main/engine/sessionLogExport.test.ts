@@ -65,13 +65,11 @@ describe('redactSettingsSnapshot', () => {
   it('masks sensitive keys recursively', () => {
     const settings = {
       titleGen: { mode: 'ai', baseUrl: 'https://api.example.com/v1', apiKey: 'sk-secret', model: 'g' },
-      vision: { enabled: true, apiKey: 'vk', model: 'm' },
       nested: { authToken: 't', keep: 1 },
     } as unknown as AppSettings;
     const out = redactSettingsSnapshot(settings) as Record<string, any>;
     expect(out.titleGen.apiKey).toBe('<redacted>');
     expect(out.titleGen.baseUrl).toBe('https://api.example.com/v1');
-    expect(out.vision.apiKey).toBe('<redacted>');
     expect(out.nested.authToken).toBe('<redacted>');
     expect(out.nested.keep).toBe(1);
   });

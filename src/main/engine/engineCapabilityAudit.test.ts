@@ -5,7 +5,7 @@
  *
  * `nativeSlashCommand` 问的是「能不能把命令**派发**进引擎」（`adapter.command` 方法存在性），
  * 本面问的是「能不能**读到引擎的命令目录**」（注册表/目录可读性）—— 两者正交：dsh/opencode
- * 两个都 native；omp/claude/kimi 有目录但没有 `command()` 派发面；codex/agy 两者都无。
+ * 两个都 native；omp/claude/kimi 有目录但没有 `command()` 派发面；codex 两者都无。
  * 本面存在的理由正是契约 282：「引擎无此能力」的结论必须靠**探针**区分「协议没有」与
  * 「本端没读」——`refreshCommands` 缺失可能是引擎不提供目录，也可能是本端漏接线，
  * 二者都必须落到可执行锚点上，而不是靠注释或引擎名分支（契约 311）。
@@ -51,7 +51,7 @@ afterAll(() => {
 });
 
 const FACE = 'commandCatalog' as const;
-const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi'];
+const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi'];
 
 /** `commands.update` 的载荷（本面对外归一形状 = `SlashCommandInfo[]`）。 */
 const catalogsOf = (events: EngineEvent[]): SlashCommandInfo[][] =>
@@ -174,11 +174,9 @@ describe('commandCatalog · 面登记与审计接缝', () => {
     );
   });
 
-  it('★ 负探针：codex / antigravity 声明 unsupported 且本端确无目录读取路径（契约 282 的「本端没读」侧）', () => {
-    for (const engine of ['codex', 'antigravity'] as const) {
-      expect(capabilityOf(engine, FACE)?.state, `${engine}.commandCatalog`).toBe('unsupported');
-    }
-    for (const rel of ['src/main/engine/codex/CodexAdapter.ts', 'src/main/engine/antigravity/AntigravityAdapter.ts']) {
+  it('★ 负探针：codex 声明 unsupported 且本端确无目录读取路径（契约 282 的「本端没读」侧）', () => {
+    expect(capabilityOf('codex', FACE)?.state, 'codex.commandCatalog').toBe('unsupported');
+    for (const rel of ['src/main/engine/codex/CodexAdapter.ts']) {
       const src = readSource(rel);
       // 本探针的**证力边界**（契约 282，勿过度解读）：它只证明「本端没接目录读取」
       // ——源码里既没有读取方法，也没有把目录归一为 commands.update 的发射点。

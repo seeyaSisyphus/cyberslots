@@ -80,8 +80,7 @@ describe('planStreamsAsText', () => {
     expect(planStreamsAsText('opencode')).toBe(true);
   });
 
-  it('antigravity（冻结未核查）与未知引擎保持原行为，仍需提升', () => {
-    expect(planStreamsAsText('antigravity')).toBe(true); // 未核查，保持原行为
+  it('未知引擎保持原行为，仍需提升', () => {
     expect(planStreamsAsText(undefined)).toBe(true);
   });
 });

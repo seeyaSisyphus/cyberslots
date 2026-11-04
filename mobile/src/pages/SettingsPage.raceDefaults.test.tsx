@@ -51,17 +51,12 @@ const CATALOG = {
     ],
     defaultEfforts: ['off', 'auto'],
   },
-  antigravity: {
-    models: [{ value: 'legacy', label: 'Legacy', efforts: ['low'] }],
-    defaultEfforts: [],
-  },
 };
 
 const ENGINES = [
   { id: 'codex', label: 'Codex', available: true },
   { id: 'opencode', label: 'opencode', available: true },
   { id: 'kimi', label: 'Kimi Code', available: true },
-  { id: 'antigravity', label: 'Antigravity', available: true },
   { id: 'claude', label: 'Claude Code', available: true },
   { id: 'dsh', label: 'DeepSeek Harness', available: true },
   { id: 'omp', label: 'Oh My Pi', available: true },
@@ -321,21 +316,6 @@ describe('SettingsPage 赛马默认设置', () => {
     expect(host.textContent).toContain('电脑端版本较旧，暂不支持在此修改');
     expect(host.querySelector('[data-race-role]')).toBeNull();
     expect(updateSettings).not.toHaveBeenCalled();
-  });
-
-  it('冻结引擎只读展示，且不出现在其他角色的新候选中', async () => {
-    const race = raceDefaults();
-    race.roles.racerA = { engine: 'antigravity', modelId: 'legacy', effort: 'low' };
-    useRemoteStore.setState({ settings: baseSettings({ race }) });
-    await openRace();
-
-    for (const trigger of roleTriggers('racerA')) expect(trigger.disabled).toBe(true);
-    await click(roleTriggers('racerB')[0]);
-    expect(sheetText('选手 B · 引擎')).not.toContain('Antigravity');
-    await click(sheetButtons('选手 B · 引擎', 'Codex')[0]);
-    expect(updateSettings).toHaveBeenLastCalledWith({
-      race: { roles: { racerB: { engine: 'codex', modelId: '', effort: '' } } },
-    });
   });
 
   it('复用 EnginePicker 三列图标网格（无搜索框），且支持设置 Builder 默认 DSH 模式与只读角色附翼同构', async () => {

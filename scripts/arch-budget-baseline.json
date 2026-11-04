@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-02.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-03.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -21,9 +21,9 @@
       "bytes": 157251
     },
     "mobile/src/pages/SessionPage.tsx": {
-      "branches": 1427,
+      "branches": 1426,
       "statements": 3423,
-      "bytes": 365496
+      "bytes": 365077
     },
     "mobile/src/store/remoteStore.ts": {
       "branches": 405,
@@ -33,17 +33,17 @@
     "src/main/browser/BrowserService.ts": {
       "branches": 650,
       "statements": 1730,
-      "bytes": 161592
+      "bytes": 161556
     },
     "src/main/config/settings.ts": {
-      "branches": 602,
-      "statements": 766,
-      "bytes": 77215
+      "branches": 571,
+      "statements": 729,
+      "bytes": 72566
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2232,
-      "statements": 5113,
-      "bytes": 685323
+      "branches": 2099,
+      "statements": 4819,
+      "bytes": 651942
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 853,
@@ -53,7 +53,7 @@
     "src/main/engine/claude/ClaudeAdapter.ts": {
       "branches": 1463,
       "statements": 3242,
-      "bytes": 392499
+      "bytes": 392487
     },
     "src/main/engine/codex/CodexAdapter.ts": {
       "branches": 649,
@@ -96,9 +96,9 @@
       "bytes": 101500
     },
     "src/main/remote/rpcHandler.ts": {
-      "branches": 1269,
-      "statements": 2402,
-      "bytes": 264416
+      "branches": 1262,
+      "statements": 2391,
+      "bytes": 263339
     },
     "src/main/webbrowser/WebBrowserService.ts": {
       "branches": 1041,
@@ -111,14 +111,14 @@
       "bytes": 108929
     },
     "src/renderer/src/components/Composer.tsx": {
-      "branches": 860,
-      "statements": 1568,
-      "bytes": 216465
+      "branches": 855,
+      "statements": 1562,
+      "bytes": 215312
     },
     "src/renderer/src/components/SettingsView.tsx": {
-      "branches": 776,
-      "statements": 1329,
-      "bytes": 255059
+      "branches": 682,
+      "statements": 1169,
+      "bytes": 228487
     },
     "src/renderer/src/components/workspace/FilePreview.tsx": {
       "branches": 643,
@@ -126,14 +126,14 @@
       "bytes": 150133
     },
     "src/renderer/src/store/chatStore.ts": {
-      "branches": 1187,
-      "statements": 2672,
-      "bytes": 335535
+      "branches": 1093,
+      "statements": 2470,
+      "bytes": 313417
     },
     "src/shared/types.ts": {
       "branches": 8,
-      "statements": 235,
-      "bytes": 220738
+      "statements": 223,
+      "bytes": 210755
     }
   },
   "history": [
@@ -3848,6 +3848,326 @@
         "bytes": 335535
       },
       "reason": "workflow rail 双端隐藏：接入签名制隐藏状态（桌面 chatStore / 手机 remoteStore）与会话槽位可见性（SessionPage）；新增字段/动作属功能必要增量，结构性拆分留待后续重构收口。"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 1427,
+        "statements": 3423,
+        "bytes": 365496
+      },
+      "to": {
+        "branches": 1426,
+        "statements": 3423,
+        "bytes": 365077
+      },
+      "reason": "实测下降：branches 1427→1426, bytes 365496→365077"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/main/browser/BrowserService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 650,
+        "statements": 1730,
+        "bytes": 161592
+      },
+      "to": {
+        "branches": 650,
+        "statements": 1730,
+        "bytes": 161570
+      },
+      "reason": "实测下降：bytes 161592→161570"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/main/config/settings.ts",
+      "action": "lower",
+      "from": {
+        "branches": 602,
+        "statements": 766,
+        "bytes": 77215
+      },
+      "to": {
+        "branches": 554,
+        "statements": 725,
+        "bytes": 71313
+      },
+      "reason": "实测下降：branches 602→554, statements 766→725, bytes 77215→71313"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/main/engine/claude/ClaudeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1463,
+        "statements": 3242,
+        "bytes": 392499
+      },
+      "to": {
+        "branches": 1463,
+        "statements": 3242,
+        "bytes": 392492
+      },
+      "reason": "实测下降：bytes 392499→392492"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "lower",
+      "from": {
+        "branches": 2232,
+        "statements": 5113,
+        "bytes": 685323
+      },
+      "to": {
+        "branches": 2094,
+        "statements": 4806,
+        "bytes": 650574
+      },
+      "reason": "实测下降：branches 2232→2094, statements 5113→4806, bytes 685323→650574"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1269,
+        "statements": 2402,
+        "bytes": 264416
+      },
+      "to": {
+        "branches": 1262,
+        "statements": 2391,
+        "bytes": 263339
+      },
+      "reason": "实测下降：branches 1269→1262, statements 2402→2391, bytes 264416→263339"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 860,
+        "statements": 1568,
+        "bytes": 216465
+      },
+      "to": {
+        "branches": 855,
+        "statements": 1562,
+        "bytes": 215434
+      },
+      "reason": "实测下降：branches 860→855, statements 1568→1562, bytes 216465→215434"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 776,
+        "statements": 1329,
+        "bytes": 255059
+      },
+      "to": {
+        "branches": 682,
+        "statements": 1171,
+        "bytes": 228618
+      },
+      "reason": "实测下降：branches 776→682, statements 1329→1171, bytes 255059→228618"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1187,
+        "statements": 2672,
+        "bytes": 335535
+      },
+      "to": {
+        "branches": 1093,
+        "statements": 2470,
+        "bytes": 313432
+      },
+      "reason": "实测下降：branches 1187→1093, statements 2672→2470, bytes 335535→313432"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/shared/types.ts",
+      "action": "lower",
+      "from": {
+        "branches": 8,
+        "statements": 235,
+        "bytes": 220738
+      },
+      "to": {
+        "branches": 8,
+        "statements": 223,
+        "bytes": 210755
+      },
+      "reason": "实测下降：statements 235→223, bytes 220738→210755"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/main/config/settings.ts",
+      "action": "accept",
+      "from": {
+        "branches": 554,
+        "statements": 725,
+        "bytes": 71313
+      },
+      "to": {
+        "branches": 555,
+        "statements": 725,
+        "bytes": 71779
+      },
+      "reason": "Antigravity 退役：新增存量会话/settings 幂等迁移分支（session→codex、旧键一次性清理），属功能下线必要兼容代码"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2094,
+        "statements": 4806,
+        "bytes": 650574
+      },
+      "to": {
+        "branches": 2096,
+        "statements": 4816,
+        "bytes": 651589
+      },
+      "reason": "Antigravity 退役：新增存量会话/settings 幂等迁移分支（session→codex、旧键一次性清理），属功能下线必要兼容代码"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 682,
+        "statements": 1171,
+        "bytes": 228618
+      },
+      "to": {
+        "branches": 682,
+        "statements": 1169,
+        "bytes": 228487
+      },
+      "reason": "实测下降：statements 1171→1169, bytes 228618→228487"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/main/browser/BrowserService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 650,
+        "statements": 1730,
+        "bytes": 161570
+      },
+      "to": {
+        "branches": 650,
+        "statements": 1730,
+        "bytes": 161556
+      },
+      "reason": "实测下降：bytes 161570→161556"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/main/config/settings.ts",
+      "action": "accept",
+      "from": {
+        "branches": 555,
+        "statements": 725,
+        "bytes": 71779
+      },
+      "to": {
+        "branches": 571,
+        "statements": 729,
+        "bytes": 72566
+      },
+      "reason": "antigravity 退役：旧赛马只读角色恢复 codex 只读沙箱 + settings 退役键结构化判据（防 MCP 名字误判重复写盘），均属迁移必要修复"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/main/engine/claude/ClaudeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1463,
+        "statements": 3242,
+        "bytes": 392492
+      },
+      "to": {
+        "branches": 1463,
+        "statements": 3242,
+        "bytes": 392487
+      },
+      "reason": "实测下降：bytes 392492→392487"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2096,
+        "statements": 4816,
+        "bytes": 651589
+      },
+      "to": {
+        "branches": 2099,
+        "statements": 4819,
+        "bytes": 651885
+      },
+      "reason": "antigravity 退役：旧赛马只读角色恢复 codex 只读沙箱 + settings 退役键结构化判据（防 MCP 名字误判重复写盘），均属迁移必要修复"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 855,
+        "statements": 1562,
+        "bytes": 215434
+      },
+      "to": {
+        "branches": 855,
+        "statements": 1562,
+        "bytes": 215312
+      },
+      "reason": "实测下降：bytes 215434→215312"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1093,
+        "statements": 2470,
+        "bytes": 313432
+      },
+      "to": {
+        "branches": 1093,
+        "statements": 2470,
+        "bytes": 313417
+      },
+      "reason": "实测下降：bytes 313432→313417"
+    },
+    {
+      "date": "2026-11-03",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2099,
+        "statements": 4819,
+        "bytes": 651885
+      },
+      "to": {
+        "branches": 2099,
+        "statements": 4819,
+        "bytes": 651942
+      },
+      "reason": "antigravity 退役：迁移注释如实披露 resume 失败可能提示一次（行为不变，仅文案）"
     }
   ],
   "policyHistory": []

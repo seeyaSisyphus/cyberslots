@@ -14,8 +14,7 @@
 | 回合生命周期编排 | claude 内联一份，其余用共享类 | claude `awaiting` 永久卡；codex turn id 空窗被踩两次 |
 
 **反证**：已提取到 `src/main/engine/*.ts` 的能力（`killTree` / `turnWatchdog` / `compatAudit` / `editCounts` /
-`shellCommand` / `compactionFormat` / `imageCap` / `sessionCwdBinding` / `systemPromptSeed` / `historySeed` /
-`visionBridge`）**接入后没有再出现过同类坑**。平台层尤其明显 —— 树杀、系统 Node 探测、npm 多根择优
+`shellCommand` / `compactionFormat` / `imageCap` / `sessionCwdBinding` / `systemPromptSeed` / `historySeed`）**接入后没有再出现过同类坑**。平台层尤其明显 —— 树杀、系统 Node 探测、npm 多根择优
 提取成共享件后，那三条 Windows 坑再未复发。
 
 ## 二、公共能力提取（落地 5 件）

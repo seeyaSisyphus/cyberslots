@@ -19,7 +19,6 @@ import ScheduledView from './components/ScheduledView';
 import WorktreeDeleteDialog from './components/WorktreeDeleteDialog';
 import WorktreeMergePanel from './components/WorktreeMergePanel';
 import ArchivedView from './components/ArchivedView';
-import AntigravityAccountDialog from './components/AntigravityAccountDialog';
 import GlobalSearchDialog from './components/GlobalSearchDialog';
 import TrustDialog from './components/TrustDialog';
 import { WindowControls } from './components/WindowControls';
@@ -94,7 +93,7 @@ function useTaskbarBadge(): void {
 
 export default function App(): JSX.Element {
   const t = useT();
-  // App 级视图 airspace（agySwitch / 赛马主视图）——状态住在 store / 冻结组件里，
+  // App 级视图 airspace（赛马主视图）——状态住在 store / 冻结组件里，
   // 只能在 App 顶层登记；view 类 reason 不渲染「网页已隐藏」提示。
   useAppAirspaceViewReasons();
   // DEV 现场审计：运行期拼出来的 fixed 层若压到 dock 原生 view，静态守卫看不见，
@@ -432,7 +431,6 @@ export default function App(): JSX.Element {
       <ArchivedView />
       <RaceSetup />
       <GlobalSearchDialog open={searchOpen} onClose={() => useChatStore.getState().setSearchPanelOpen(false, 'dialog')} />
-      <AntigravityAccountDialog />
       <TrustDialog />
       {passwordAskPopped && <WebPasswordSaveDialog anchor="global" />}
       <WebPermissionDialog />

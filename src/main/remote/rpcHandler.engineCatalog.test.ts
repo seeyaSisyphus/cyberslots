@@ -23,7 +23,6 @@ vi.mock('../config/engineConfigs', () => ({
     opencode: {},
     // ⚠ 夹具必须带 omp 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
     'omp': {},
-    antigravity: {},
     claude: { installed: true, modelLabels: { opus: 'k3-256k', sonnet: 'deepseek-flash' }, actualModels: { opus: 'k3-256k[1M]' } },
     dsh: {},
   }),
@@ -122,9 +121,9 @@ describe('engine.settingsCatalog — 模型展示管理面', () => {
     expect(catalog.opencode?.visibility?.rows[0]?.label).toBe('z');
   });
 
-  it('无展示管理面的引擎不下发 visibility（codex/kimi/claude/dsh/antigravity）', async () => {
+  it('无展示管理面的引擎不下发 visibility（codex/kimi/claude/dsh）', async () => {
     const catalog = (await makeRpc().handle('engine.settingsCatalog', {}, ctx)) as RemoteEngineSettingsCatalog;
-    for (const engine of ['codex', 'kimi', 'claude', 'dsh', 'antigravity'] as const) {
+    for (const engine of ['codex', 'kimi', 'claude', 'dsh'] as const) {
       expect(catalog[engine]?.visibility, `${engine} 不该有 visibility`).toBeUndefined();
     }
   });

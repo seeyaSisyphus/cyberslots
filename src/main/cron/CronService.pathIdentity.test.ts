@@ -25,7 +25,6 @@ vi.mock('../config/engineConfigs', () => ({
     codex: { exists: true },
     opencode: { installed: true },
     'omp': { installed: true },
-    antigravity: { installed: true },
     claude: { installed: true },
     dsh: { installed: true },
   })),
