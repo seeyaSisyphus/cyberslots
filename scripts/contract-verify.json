@@ -229,6 +229,27 @@
         "src/renderer/src/components/Composer.tsx",
         "mobile/src/pages/SessionPage.tsx"
       ]
+    },
+    "509": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/components/SessionCard.homeRefine.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/SessionCard.tsx",
+        "mobile/src/pages/HomePage.tsx"
+      ]
+    },
+    "510": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/MessageItem.canUndo.test.tsx",
+        "src/main/engine/SessionManager.promptAbort.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/components/stream/leaves/UserBubble.tsx",
+        "src/main/engine/SessionManager.ts"
+      ]
     }
   }
 }

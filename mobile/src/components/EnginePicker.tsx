@@ -1,6 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { EngineId } from '@shared/types';
-import { engineLabel } from '@shared/types';
+import { engineLabel, isKnownEngineId } from '@shared/types';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import type { EngineInfo } from '../rpc/protocol';
 import { dshPresetLabel } from '@shared/dshPresets';
@@ -60,10 +60,12 @@ export function EnginePicker({
 }: EnginePickerProps): JSX.Element {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
-  const visibleEngines = useMemo(
-    () => (unavailableMode === 'disable' ? engines : engines.filter((e) => e.available)),
-    [engines, unavailableMode],
-  );
+  const visibleEngines = useMemo(() => {
+    // 旧桌面宿主仍会投影已退役引擎 id（engine.listAvailable）：字形/展示名已同批删除，
+    // 留在网格里就是「原始 id + 空白图标」。展示层按在册集合收敛（桌面 useEngineOrder 同口径）。
+    const known = engines.filter((e) => isKnownEngineId(e.id));
+    return unavailableMode === 'disable' ? known : known.filter((e) => e.available);
+  }, [engines, unavailableMode]);
   const options = useMemo(
     () =>
       visibleEngines.map((e) => ({
@@ -149,7 +151,7 @@ export function EnginePicker({
                 haptics.selection();
                 onSelect(o.id);
               }}
-              className={`relative z-10 inline-flex w-fit min-w-0 max-w-full items-center justify-self-start gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition ${
+              className={`relative z-10 flex w-full min-w-0 items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 text-[12px] font-medium transition ${
                 itemDisabled
                   ? 'cursor-not-allowed text-ink-faint opacity-40'
                   : `active:scale-[0.98] ${active ? 'text-ink' : 'text-ink-soft'}`
@@ -168,15 +170,15 @@ export function EnginePicker({
 
       {/* DSH 模式附翼（下半区）：仅在选中 dsh 且有可用预设时平滑展开。
           全场景组件复用：无论新建对话还是切换引擎，均保留金色小鲸鱼图标与「模式」标签，
-          模式名自解释故不再渲染小字说明；Segmented 开启 dense 紧凑档自适应单行排齐。 */}
+          模式名自解释故不再渲染小字说明；Segmented 保持舒适舒展排齐。 */}
       <CollapsibleGroup open={showDshPreset}>
         <div
-          className="flex items-center gap-1.5 px-2.5 py-1.5"
+          className="flex items-center gap-2 px-3 py-2"
           style={{
             borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)',
           }}
         >
-          <div className="flex shrink-0 items-center gap-1 text-[11px] font-medium" style={{ color: 'var(--ink-soft)' }}>
+          <div className="flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium" style={{ color: 'var(--ink-soft)' }}>
             <EngineIcon engine="dsh" size={12} className="shrink-0 text-accent" />
             <span>{t('agentPreset')}</span>
           </div>
@@ -184,7 +186,6 @@ export function EnginePicker({
             <div className="flex min-w-0 flex-1 flex-col gap-1">
               <Segmented
                 size="sm"
-                dense
                 value={agentPreset ?? ''}
                 options={presetsToRender.map((p) => ({ id: p.id, label: dshPresetLabel(p, locale) }))}
                 onChange={onSelectPreset}

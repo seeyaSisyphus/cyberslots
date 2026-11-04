@@ -174,3 +174,5 @@
 482. **移动端非提问审批卡结算与动作顺序契约（强制）**：非提问审批卡（`ApprovalCard`）动作按钮必须按 `allow_once` > `allow_always` > 其余稳定排序 —— 拒绝/取消类在左、允许类在右、`allow_once` 主操作最右；`approval.respond` 成功后必须立即从 `remoteStore.approvals` 乐观移除当前 `sessionId + requestId`（失败保留供重试，严禁只等主进程 `resolved` 推送才消失），已答历史 permission 必须按 `answeredOptionId` 隐藏 `PermissionWaitRow`，严禁把已回答记录显示成待审批。
 
 490. **移动端密集网格选择器结尾渐变羽化与选择抽屉占位符分流契约（强制）**：在多列并排的密集网格中（如赛马设置各角色默认配置行），`MobileSelect` 触发药丸禁止使用 `truncate` 硬省略号（`text-overflow: ellipsis` 强制为省略号预留过宽区域，硬吃掉 2~3 个字符），必须提供并使用 `textOverflow="fade"` 走 `.fade-text-right` 结尾 14px 渐变平滑羽化，让文本贴满可用空间；通用选择器抽屉（`SelectSheet`）搜索框占位符严禁硬编码或单一回落 `modelSearchPlaceholder`，必须按 `title` 智能区分引擎（`engineSearchPlaceholder`）与模型，并在调用点支持显式透传。
+
+509. **移动端位置组内会话卡片目录身份去复读契约（强制）**：移动端首页位置组（项目组 / 聊天组 / 工作区组）的组头已承载归属身份（组名 + 目录数），组内会话卡片**严禁**再复读目录身份（📁 目录名 + 其余目录 `+N` 胶囊）—— `hideFolder` 为真时目录行与元信息行整行不渲染，相对时间恒定上提至标题行右侧（`shrink-0 self-center tabular-nums ml-1`）；目录身份只在**脱离分组**的置顶区与平铺视图保留（`hideFolder` 默认 `false`），新增位置组类型必须一并纳入该判据，严禁按组类型分叉下发。

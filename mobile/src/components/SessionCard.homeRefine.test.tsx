@@ -3,8 +3,8 @@
  *
  * SessionCard 首页克制优化单测：
  * 1. cleanActivityText 纯文本净噪：剥除 markdown 标题符号、代码围栏、反引号，表格竖线转中点；
- * 2. hideFolder 属性控制：同名项目组内展开时隐藏重复的 📁 <项目名>，相对时间上提至标题右侧；
- * 3. 未隐藏（置顶或多目录工作区）时保留目录行。
+ * 2. hideFolder 属性控制：同名项目组/工作区组内展开时隐藏重复的 📁 <项目名>，相对时间上提至标题右侧；
+ * 3. 未隐藏（置顶或平铺）时保留目录行（含多目录工作区 +N 胶囊）。
  */
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
@@ -66,7 +66,7 @@ describe('SessionCard hideFolder 降噪渲染', () => {
     host.remove();
   });
 
-  it('hideFolder=true 且 extraRoots=0 时隐藏重复的 📁 目录行，时间紧随标题', async () => {
+  it('hideFolder=true 时隐藏重复的 📁 目录行，时间紧随标题', async () => {
     await act(async () => {
       root.render(
         <SessionCard
@@ -131,5 +131,51 @@ describe('SessionCard hideFolder 降噪渲染', () => {
     const timeIndex = text.indexOf('7 分钟前');
     expect(raceIndex).toBeGreaterThan(-1);
     expect(timeIndex).toBeGreaterThan(raceIndex);
+  });
+
+  it('多目录工作区会话在 hideFolder=true 时依然隐藏目录行与 +1 胶囊，不与工作区组头重复', async () => {
+    const wsSession: SessionSummary = {
+      ...baseSession,
+      workspaceRoots: ['/workspace/cyberslots', '/workspace/paseo'],
+    };
+
+    await act(async () => {
+      root.render(
+        <SessionCard
+          session={wsSession}
+          onOpen={vi.fn()}
+          hideFolder={true}
+        />,
+      );
+    });
+
+    const text = host.textContent ?? '';
+    expect(text).toContain('类型检查与单元测试');
+    expect(text).toContain('7 分钟前');
+    expect(text).not.toContain('cyberslots');
+    expect(text).not.toContain('+1');
+  });
+
+  it('多目录工作区会话在 hideFolder=false（置顶或平铺）时正常渲染目录行与 +1 胶囊', async () => {
+    const wsSession: SessionSummary = {
+      ...baseSession,
+      workspaceRoots: ['/workspace/cyberslots', '/workspace/paseo'],
+    };
+
+    await act(async () => {
+      root.render(
+        <SessionCard
+          session={wsSession}
+          onOpen={vi.fn()}
+          hideFolder={false}
+        />,
+      );
+    });
+
+    const text = host.textContent ?? '';
+    expect(text).toContain('类型检查与单元测试');
+    expect(text).toContain('cyberslots');
+    expect(text).toContain('+1');
+    expect(text).toContain('7 分钟前');
   });
 });

@@ -263,18 +263,20 @@ function AnnotationSelectionCard({ sel, hasBottomMargin = false, onOpen }: { sel
  *  可点性与点击目标同源」）：判定与 `openUndo` 的守卫必须消费同一次求值结果，
  *  严禁在两处各写一遍（分叉会产生「看着能点却点不动 / 点了必然失败」）。
  *
- *  `turnId < 0` 拒用的依据：主进程权威消息库落库的用户消息**必然**会被
- *  `turn.started` 回填真实回合号（`@shared/messageFold` 的 turn.started 分支）；
- *  而渲染层本地构造的乐观气泡（`chatStore.sendPromptTo` / `setGoalTo` /
- *  `sendRaceResult`）恒为 `turnId: -1`。故「`turnId === -1` 且该会话当前无在途
- *  投递」= 这条消息**从未落库**（投递期中止/启动失败），库中找不到它，
- *  回退必然报「未找到该提问」—— 入口必须直接不可点，而不是让用户点了才失败。
+ *  `turnId < 0` 是**回合号哨兵**，不是落库判据：主进程落库时先写 -1，由
+ *  `turn.started` 回填真实回合号（`@shared/messageFold` 的 turn.started 分支）。
+ *  渲染层本地乐观气泡（`chatStore.sendPromptTo` / `setGoalTo` / `sendRaceResult`）
+ *  同样恒为 -1。故 -1 同时覆盖两种状态：**从未落库**（回退必报「未找到该提问」）
+ *  与**已落库但没拿到回合号**（回合从未开始/投递中止，回退其实可以成功）。
+ *  本函数无法区分两者，统一回报 `reason: 'notPersisted'` 作为**待裁决项**；
+ *  由 `UserBubble` 用主进程权威库存在性查询（`sessionMessageExists`）裁决，
+ *  且**只允许裁决这一项** —— readOnly / archived / busy / undoing / goal /
+ *  raceRole 各门禁永不被存在性结果推翻（否则会出现「看着能点却点了必抛错」）。
  *
  *  `dispatching` 必须计入 busy：主进程来源的投递在途（cron/赛马/远程/回退重放）
  *  期间视图同样可能持有尚未落库的气泡（`chatStore` 的 busy 判据在 PlanCard 等
  *  处已含它，此处补齐，消除仓内判据分叉）。 */
-export function canUndoMessage(opts: {
-  readOnly?: boolean;
+export function canUndoMessage(opts: {  readOnly?: boolean;
   archived: boolean;
   busy: boolean;
   undoing: boolean;
@@ -288,9 +290,26 @@ export function canUndoMessage(opts: {
   if (opts.busy) return { enabled: false, reason: 'busy' };
   if (opts.sentAsGoal) return { enabled: false, reason: 'goal' };
   if (opts.isRaceRole) return { enabled: false, reason: 'raceRole' };
-  // 未落库的本地气泡：库中必无此 id，回退必失败（见上方注释）。
+  // turnId < 0 = 回合号哨兵（非落库判据），notPersisted 是待裁决项：
+  // 由组件用主进程权威库存在性查询裁决（见函数注释），其余门禁不参与裁决。
   if (opts.turnId < 0) return { enabled: false, reason: 'notPersisted' };
   return { enabled: true };
+}
+
+export type UndoGate = ReturnType<typeof canUndoMessage>;
+
+/** 「回退到此处」最终可点性 —— 渲染与 openUndo 的唯一出口（判据不分叉）。
+ *
+ *  只有 `notPersisted` 允许被主进程权威库存在性裁决推翻：turnId=-1 既可能是
+ *  未落库的乐观气泡（库中无 id，回退必失败），也可能是已落库但没拿到回合号的
+ *  提问（回退可以成功），必须靠存在性区分。
+ *  其余拒因（archived / busy / readOnly / undoing / goal / raceRole）**永不被
+ *  存在性推翻** —— 它们对应主进程会硬拒的场景（已归档 / 会话进行中 / 正在回退），
+ *  放行只会造出「看着能点、点了必抛错」的假入口。
+ *  `persistedInStore === undefined`（查询未回/失败）按不可点处理。 */
+export function resolveUndoEnabled(gate: UndoGate, persistedInStore: boolean | undefined): boolean {
+  if (gate.enabled) return true;
+  return gate.reason === 'notPersisted' && persistedInStore === true;
 }
 
 /** 用户提问气泡 + hover 回退入口（Claude Code 的 Undo changes up to
@@ -352,11 +371,29 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
     isRaceRole,
     turnId: msg.turnId,
   });
-  const canUndo = undoGate.enabled;
+  // `notPersisted` 待裁决项：turnId=-1 只说明「没拿到回合号」，不代表未落库。
+  // 仅在这一种拒因下向主进程权威库求证存在性；其余拒因（archived/busy/readOnly/
+  // undoing/goal/raceRole）一律不查询、不可被推翻。
+  const needPersistedProbe = undoGate.reason === 'notPersisted';
+  const [persistedInStore, setPersistedInStore] = useState<boolean | undefined>(undefined);
+  useEffect(() => {
+    if (!needPersistedProbe) {
+      setPersistedInStore(undefined);
+      return;
+    }
+    let alive = true;
+    // 查询失败按「不可裁决」处理 = 维持不可点，绝不因 IPC 抖动放出必失败的入口。
+    void window.cyberslots.sessionMessageExists(sessionId, msg.id)
+      .then((exists) => { if (alive) setPersistedInStore(exists); })
+      .catch(() => { if (alive) setPersistedInStore(false); });
+    return () => { alive = false; };
+  }, [sessionId, msg.id, needPersistedProbe]);
+  // 可点性单一出口：渲染与 openUndo 共用，判据不分叉（契约「可点性与点击目标同源」）。
+  const canUndo = resolveUndoEnabled(undoGate, persistedInStore);
 
   const openUndo = (): void => {
-    // 与 canUndo 同源：直接消费同一次求值结果，绝不重写判据（防分叉）。
-    if (!undoGate.enabled) return;
+    // 与渲染同源：直接消费同一次求值结果，绝不重写判据（防分叉）。
+    if (!canUndo) return;
     setPreview(undefined);
     setUndoOpen(true);
     void window.cyberslots.sessionUndoPreview(sessionId, msg.id).then(setPreview).catch(() => setPreview(null));

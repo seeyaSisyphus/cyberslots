@@ -88,6 +88,7 @@ import { rlog } from '../log/logger';
 import { loadPiCatalogAction } from './piCatalogLoader';
 import { refreshEngineConfigsTrackedAction, type EngineConfigsRefreshResult } from './engineConfigsRefresh';
 import { handleRemoteSteerAck } from './remoteSteerAck';
+import { logQueueDispatchDecision, queueDispatchBlockReason } from './queueDispatchDiagnostics';
 import { useTrustStore } from './trustStore';
 import { gateWebSend, scanTextSensitive } from './webSendGateStore';
 import { useWebAcceptStore } from './webAcceptStore';
@@ -5845,21 +5846,6 @@ function noteActivity(set: SetFn, get: GetFn, sessionId: string, event: EngineEv
   );
 }
 
-/** 队列能否此刻出队：会话存在、不在 running/awaiting/starting，且没有其它
- *  在途投递/回退/停止/后台挂起。不满足时保留队首，由重试定时器稍后再看。 */
-function canDispatchQueuedNow(get: GetFn, sessionId: string): boolean {
-  const st = get();
-  const meta = st.sessions.find((m) => m.id === sessionId);
-  if (!meta) return false;
-  if (meta.status === 'running' || meta.status === 'awaiting' || meta.status === 'starting') return false;
-  if (st.sending[sessionId] || st.dispatching[sessionId] || st.cancelling[sessionId] || st.undoing[sessionId]) return false;
-  // 自动重试未结束（含耗尽后等待用户处理）时不派发队列：当前任务尚未完成。
-  if (st.turnRetry[sessionId]) return false;
-  const bg = st.ui[sessionId]?.bgPending;
-  if (bg && bg.alive + bg.pending > 0) return false;
-  return true;
-}
-
 /** 派发队列下一条（跳过 steering 项）。会话仍忙时不摘队，500ms 后重试。
  *  noRetry：一次性探测（不武装重试定时器）——session.dispatching 结束踢出队用，
  *  避免重试循环悬在整个回合上、覆盖 turn.ended 的 userStopped 扣留语义。 */
@@ -5868,19 +5854,36 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string, opts?: { 
   if (existing) clearTimeout(existing);
   queueDispatchTimers.delete(sessionId);
   const queue = [...(get().queues[sessionId] ?? [])];
+  const diagnostic = {
+    queueLength: queue.length,
+    steeringCount: queue.filter((q) => q.steering).length,
+    userStopped: userStopLatch.has(sessionId),
+    noRetry: opts?.noRetry === true,
+  };
   const idx = queue.findIndex((q) => !q.steering);
-  if (idx < 0) return;
+  if (idx < 0) {
+    logQueueDispatchDecision(get, sessionId, queue.length === 0 ? 'empty' : 'steering', diagnostic);
+    return;
+  }
   // 用户停止闩锁：本会话刚被用户中止过 → 不自动派发排队消息（保留在队列里，
   // 由用户自行删除、或在下一个回合起跑后再续发）。设在**单点**是刻意的 ——
   // 队列派发有 9 个调用点（turn.ended / session.dispatching 结束 / background
   // timeout / 重试链 / 回退补发 / 归档还原 …），逐个补判据必漏；实测缺陷正是
   // 「点中止后排队消息仍被自动发出」，而其中一个调用点根本不看 userStopped。
-  if (userStopLatch.has(sessionId)) return;
+  if (userStopLatch.has(sessionId)) {
+    logQueueDispatchDecision(get, sessionId, 'user-stopped', diagnostic);
+    return;
+  }
   const nextMeta = get().sessions.find((m) => m.id === sessionId);
   // 已归档会话只读：普通用户排队消息保持原样不派发（不重试），还原归档时
   // archiveSession 会重新触发 dispatchNextQueued；cron/auto 自动化来源仍可运行。
-  if (nextMeta?.archived && queue[idx]!.source !== 'cron' && queue[idx]!.source !== 'auto') return;
-  if (!canDispatchQueuedNow(get, sessionId)) {
+  if (nextMeta?.archived && queue[idx]!.source !== 'cron' && queue[idx]!.source !== 'auto') {
+    logQueueDispatchDecision(get, sessionId, 'archived', diagnostic);
+    return;
+  }
+  const blockedBy = queueDispatchBlockReason(get, sessionId);
+  if (blockedBy) {
+    logQueueDispatchDecision(get, sessionId, 'blocked', diagnostic, blockedBy);
     if (opts?.noRetry) return;
     queueDispatchTimers.set(
       sessionId,
@@ -5891,6 +5894,7 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string, opts?: { 
     );
     return;
   }
+  logQueueDispatchDecision(get, sessionId, 'dispatch', diagnostic);
   const [next] = queue.splice(idx, 1);
   set((s) => ({ queues: { ...s.queues, [sessionId]: queue } }));
   scheduleOutboxPersist(get);

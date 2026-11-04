@@ -107,6 +107,7 @@ const api: CyberSlotsApi = {
   sessionChangesRevertSafety: (sessionId) => ipcRenderer.invoke(IPC.sessionChangesRevertSafety, sessionId),
   sessionChangesUndoRevert: (sessionId) => ipcRenderer.invoke(IPC.sessionChangesUndoRevert, sessionId),
   sessionUndoPreview: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndoPreview, sessionId, messageId),
+  sessionMessageExists: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionMessageExists, sessionId, messageId),
   sessionUndo: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndo, sessionId, messageId),
   sessionSteer: (sessionId, text, attachments, messageId, displayText) =>
     ipcRenderer.invoke(IPC.sessionSteer, sessionId, text, attachments, messageId, displayText),
