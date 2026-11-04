@@ -219,7 +219,7 @@ if (inPlace) {
 - **交互路径统一为「叶子项点按即切」**：点非 DSH 引擎一步触发 `requestEngineSwitch(id)`；点 DSH 只把滑块移到 DSH 并平滑展开底部模式条（有可用模式时；不发起 RPC），点任一模式即以 `'dsh' + agentPreset` 预检并 fork；当前会话已是 DSH 时打开即展开附翼，并按 `session.agentPreset`（真实生效值）高亮，未回填时不猜默认。
 - **浮层几何（`mobile/src/pages/SessionPage.tsx`）**：`enginePopupStyle` 的 `maxWidth` 由 `300` 放宽到 `min(420, 100vw - 16)`，与底部输入卡左右齐平，三列网格与模式行完整排开；离场仍走 `useEnterLeave` 的 `pop-out`，遮罩点击关闭不变。
 - **网格按钮边距归正（`mobile/src/components/EnginePicker.tsx`）**：网格按钮补挂 `inline-flex w-fit` 并以 `ResizeObserver` 实时感知 `el` 几何更新；根除 WebKit 布局下 `omp` 等末列按钮被拉伸至全列宽导致的选中白底边框左右 padding 不对称（左 10px、右 31px 畸变彻底归正为两端严格 10px 对称）。
-- **全场景 100% 元素同构与四模式单行自适应（2026-11-03 追加，契约 265 修订）**：附翼全场景常驻保留金色小鲸鱼图标与「模式」标签（杜绝元素差异引发认知割裂）；Segmented 开启 `dense`（`px-1 py-1 text-[11px] gap-1`）紧凑档，四档模式在 337px 视口下自适应单行排齐不换行。
+- **全场景 100% 元素同构与四模式舒展自适应（2026-11-03 追加，契约 265 修订）**：附翼全场景常驻保留金色小鲸鱼图标与「模式」标签（杜绝元素差异引发认知割裂）；Segmented `size="sm"` 恢复 `px-2.5 py-1.5 text-[12px] gap-1.5` 舒适舒展排布，消除过度压缩导致的拥挤感与右侧留白，各端单行呈现不拥挤不换行。
 - **模式说明小字全端移除（2026-11-03 追加）**：删除 `EnginePicker` 的 `dshPresetDisplay` 说明渲染与 `hidePresetDescription` 开关，新建对话、自动任务、切引擎三处都只留模式名胶囊；生效态一律看 `Segmented` 的 `aria-pressed` / 滑块高亮。用户裁决：面向专业用户，模式名已自解释，无需额外说明与指示符。
 
 ### 3. 关键文件与验证

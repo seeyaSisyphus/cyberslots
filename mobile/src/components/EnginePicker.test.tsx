@@ -25,7 +25,7 @@ const MOCK_ENGINES: EngineInfo[] = [
   { id: 'dsh', label: 'DeepSeek Harness', available: true },
   { id: 'codex', label: 'Codex', available: true },
   { id: 'pi', label: 'Pi', available: true },
-  { id: 'unavailable_engine', label: 'Unavailable', available: false },
+  { id: 'kimi', label: 'Kimi Code', available: false },
 ];
 
 const MOCK_DSH_PRESETS = [
@@ -67,7 +67,7 @@ describe('EnginePicker 公共组件', () => {
     const labels = buttons.map((b) => b.textContent?.trim());
     expect(labels).toContain('Claude Code');
     expect(labels).toContain('DSH');
-    expect(labels).not.toContain('Unavailable');
+    expect(labels).not.toContain('Kimi Code');
 
     const dshBtn = buttons.find((b) => b.textContent?.includes('DSH'));
     expect(dshBtn).toBeDefined();
@@ -90,7 +90,7 @@ describe('EnginePicker 公共组件', () => {
     });
 
     const buttons = Array.from(host.querySelectorAll('button'));
-    const unavailBtn = buttons.find((b) => (b.textContent ?? '').trim() === 'unavailable_engine');
+    const unavailBtn = buttons.find((b) => (b.textContent ?? '').trim() === 'Kimi Code');
     expect(unavailBtn).toBeDefined();
     expect(unavailBtn?.disabled).toBe(true);
     await act(async () => {
@@ -99,6 +99,22 @@ describe('EnginePicker 公共组件', () => {
     expect(onSelect).not.toHaveBeenCalled();
   });
 
+
+  it('★ 旧宿主投影的已退役引擎 id 不进网格（不留「原始 id + 空白图标」）', async () => {
+    // 现场：手机 PWA 已更新、桌面宿主仍旧版 → engine.listAvailable 仍带已退役引擎 id。
+    // 去掉 `isKnownEngineId` 收敛 → 这里会多出纯文本 'antigravity' 一项，本断言转红。
+    const withGhost: EngineInfo[] = [
+      { id: 'claude', label: 'Claude Code', available: true },
+      { id: 'antigravity', label: 'antigravity', available: true },
+      { id: 'codex', label: 'Codex', available: true },
+    ];
+    await act(async () => {
+      root.render(<EnginePicker engines={withGhost} engineId="claude" onSelect={vi.fn()} />);
+    });
+
+    const labels = Array.from(host.querySelectorAll('button')).map((b) => (b.textContent ?? '').trim());
+    expect(labels).toEqual(['Claude Code', 'Codex']);
+  });
 
   it('引擎网格用定宽图标插槽 + 固定列网格：重排引擎顺序后列轴不漂移', async () => {
     // 用户可在设置里调整 engineOrder；倒序传入代表重排后的展示序。
@@ -291,8 +307,8 @@ describe('EnginePicker 公共组件', () => {
       (b) => b.textContent?.trim() === '标准模式',
     ) as HTMLButtonElement;
     expect(standardBtn).toBeDefined();
-    expect(standardBtn.className).toContain('text-[11px]');
-    expect(standardBtn.className).toContain('px-1');
+    expect(standardBtn.className).toContain('text-[12px]');
+    expect(standardBtn.className).toContain('px-2.5');
 
     // 引擎网格按钮带 inline-flex w-fit，杜绝端项拉伸导致白底边框内边距不对称
     const dshBtn = Array.from(host.querySelectorAll('button')).find(
