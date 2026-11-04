@@ -180,6 +180,28 @@ export function normalizeEngineId(value: unknown): EngineId | undefined {
   return Object.hasOwn(ENGINE_LABELS, id) ? id : undefined;
 }
 
+/** 是否为**当前仍在册**的引擎 id（旧 id 归一后判定；未知 / 已退役 id 为 false）。
+ *  展示层用它过滤宿主投影的引擎列表：退役引擎的字形与展示名已同批删除，只剩
+ *  「原始 id + 空白图标」两处幽灵。 */
+export function isKnownEngineId(value: unknown): boolean {
+  return normalizeEngineId(value) !== undefined;
+}
+
+/** 展示层引擎列表收敛：归一旧 id、丢弃未知（含已退役）id、保序去重。
+ *
+ *  为什么需要：手机 PWA 与桌面宿主是**两套独立部署物**（滚动升级）。旧宿主仍会在
+ *  `engine.listAvailable` / `settings.engineOrder` 里投影已退役引擎 id；新客户端直接渲染
+ *  只会画出「空白图标 + 原始 id」。桌面端 `useEngineOrder` 早已按已知集合收敛，本函数
+ *  给手机端同一口径（契约 447 引擎退役收口）。**只收敛展示，不改 wire / 持久化原值。** */
+export function filterKnownEngineIds(ids: readonly unknown[]): EngineId[] {
+  const out: EngineId[] = [];
+  for (const raw of ids) {
+    const id = normalizeEngineId(raw);
+    if (id && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
 /** 引擎展示名（**别名安全**）：先把退役 id 归一为当前 id 再查表，未知 id 原样返回。
  *
  *  为什么需要：手机 PWA 与桌面宿主是**两套独立部署物**（滚动升级）。新手机端先上线、

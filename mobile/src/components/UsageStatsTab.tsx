@@ -19,7 +19,7 @@ import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
 import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { formatTrendTickLabel, sameDay } from '@shared/dates';
-import { engineDisplayLabel } from '@shared/types';
+import { engineDisplayLabel, filterKnownEngineIds } from '@shared/types';
 import { COLOR_CACHE, COLOR_INPUT, COLOR_OUTPUT, COLOR_REQ, fmtAxis, niceCeil, smoothPath } from '@shared/usageChart';
 import { useT, useI18nStore, type MobileMsgKey } from '../i18n';
 
@@ -229,7 +229,9 @@ export default function UsageStatsTab(): JSX.Element {
     document.addEventListener('pointerdown', onPointerDown, true);
     return () => document.removeEventListener('pointerdown', onPointerDown, true);
   }, [groupingTipOpen]);
-  const engines = settings?.engineOrder ?? [];
+  // 筛选条只认当前在册引擎：旧桌面宿主仍会在 engineOrder 里投影已退役 id，
+  // 直接渲染会得到「空白图标 + 原始 id」的幽灵筛选项（字形与展示名已同批退役）。
+  const engines = useMemo(() => filterKnownEngineIds(settings?.engineOrder ?? []), [settings?.engineOrder]);
   const [engine, setEngine] = useState<string>('all');
   const [range, setRange] = useState<RangePreset>('today');
   const [data, setData] = useState<UsageStatsResult | null>(null);

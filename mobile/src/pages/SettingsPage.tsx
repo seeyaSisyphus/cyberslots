@@ -16,7 +16,7 @@ import {
 import { isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 // 移动端 EngineId 是 string 别名（跨进程协议值不做收窄），@shared 的判定按引擎
 // union 收窄 → 调用处显式断言；未知引擎由各函数自身兜底。
-import { engineDisplayLabel, type EngineId as SharedEngineId } from '@shared/types';
+import { engineDisplayLabel, filterKnownEngineIds, type EngineId as SharedEngineId } from '@shared/types';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 // 模型选择器条目的单一真源（短名 / provider 分组 / 隐藏过滤 / 当前值兜底）：与对话内
 // 模型列表、赛马、定时任务同一份实现（契约 202/455），本页不再自写 `modelOptionOf`。
@@ -677,7 +677,11 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   // 深链（如会话内「去引擎设置修改」）在**初值**就落到引擎页 —— 若等 effect 再改，
   // 首帧会先画出旧分类页与旧滚动位置、下一帧才切走（可见地闪一下）。
   const [category, setCategory] = useState<Category>(focusEngine ? 'engines' : savedCategory);
-  const [selectedEngine, setSelectedEngine] = useState<string>(focusEngine ?? settings?.engineOrder[0] ?? 'codex');
+  const [selectedEngine, setSelectedEngine] = useState<string>(focusEngine ?? filterKnownEngineIds(settings?.engineOrder ?? [])[0] ?? 'codex');
+  // 引擎页两处列表（排序行 / 默认模型胶囊）同源收敛：旧宿主投影的已退役 id
+  // 字形与展示名都已删除，留着就是「原始 id + 空白图标」的幽灵行（契约 447）。
+  // 排序提交也以收敛后的顺序为基，重排一次即顺带把幽灵 id 清出设置。
+  const engineOrder = useMemo(() => filterKnownEngineIds(settings?.engineOrder ?? []), [settings?.engineOrder]);
   // 滚动容器 ref + 跨重挂载回贴（契约 220：onScroll 记账 / layout 同拍写回 /
   // 异步内容长高持续重贴 / 值对账区分程序化回贴与用户滚动）。
   const scrollerRef = useRef<HTMLDivElement | null>(null);
@@ -792,7 +796,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   }
 
   const moveEngine = (index: number, dir: -1 | 1): void => {
-    const order = [...settings.engineOrder];
+    const order = [...engineOrder];
     const to = index + dir;
     if (to < 0 || to >= order.length) return;
     const [item] = order.splice(index, 1);
@@ -1091,7 +1095,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
           <>
             <Section title={t('engineOrder')}>
               <SettingGroup>
-                {settings.engineOrder.map((id, i) => (
+                {engineOrder.map((id, i) => (
                   <div
                     key={id}
                     className="flex items-center justify-between gap-2.5 px-4 py-3 transition hover:bg-bg-hover/30"
@@ -1113,7 +1117,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                       <button
                         type="button"
                         onClick={() => moveEngine(i, 1)}
-                        disabled={i === settings.engineOrder.length - 1}
+                        disabled={i === engineOrder.length - 1}
                         className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-soft hover:bg-bg-hover/80 hover:text-ink disabled:opacity-25 active:scale-90"
                         aria-label="下移"
                       >
@@ -1127,7 +1131,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
 
             <Section title={t('engineDefaults')}>
               <div className="no-scrollbar flex gap-1.5 overflow-x-auto pb-1">
-                {settings.engineOrder.map((id) => (
+                {engineOrder.map((id) => (
                   <button
                     key={id}
                     type="button"
