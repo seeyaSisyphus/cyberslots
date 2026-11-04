@@ -20,7 +20,6 @@ import { agentNewTabWithCleanup, isBuiltinHost, type BrowserHostLike } from "./h
 import type { PageRef } from "./pageRef";
 import { textResult, type PageToolResult } from "./toolResult";
 
-
 /**
  * 可选执行守卫（BrowserService 注入会话代次 + 桶身份 + abort 判据；缺省 =
  * 恒有效，保持既有直调语义）。每个 await 之后与关页/绑页/导航等副作用之前
