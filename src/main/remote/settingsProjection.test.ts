@@ -8,6 +8,7 @@ describe('toPublicSettings — 跨端设置补齐投影', () => {
       defaultPlanMode: false,
       engineOrder: ['codex'],
       notifications: { taskComplete: true, question: true, error: true },
+      // 历史磁盘形状：旧 vision 块即使 enabled=true 也只会被投影成恒 false 桩。
       vision: { enabled: true, apiKey: 'SECRET-KEY' },
       browserUse: { enabled: false, mode: 'managed' },
       computerUse: false,
@@ -27,6 +28,8 @@ describe('toPublicSettings — 跨端设置补齐投影', () => {
     expect(pub.htmlPreviewEnabled).toBe(true);
     expect(pub.htmlPreviewExternalResources).toBe(false);
     expect(JSON.stringify(pub)).not.toContain('SECRET-KEY');
+    // 视觉子系统已移除：投影恒 {enabled:false}（直通输入 → 红）。
+    expect(pub.vision).toEqual({ enabled: false });
   });
 
   it('工作区实体投影：给 id/名称/目录数与成员显示名，绝对路径绝不下发；旧存档缺失时回落空数组', () => {
@@ -65,7 +68,6 @@ function legacySettings(extra: Record<string, unknown> = {}): AppSettings {
     themeMode: 'dark',
     language: 'zh',
     notifications: { taskComplete: true, question: true, error: true },
-    vision: { enabled: false },
     browserUse: { enabled: false, mode: 'managed' },
     computerUse: false,
     computerUseMode: 'foreground',
@@ -155,12 +157,6 @@ describe('toPublicSettings — 模型展示黑名单投影', () => {
 
     const onlyRpc = toPublicSettings(legacySettings({ ompHiddenModels: ['rpc/z'] }));
     expect(onlyRpc).toMatchObject({ opencodeHiddenModels: [], ompHiddenModels: ['rpc/z'] });
-  });
-
-  it('antigravity 黑名单不下发（冻结期：不新增任何 agy 跨端面）', () => {
-    const pub = toPublicSettings(legacySettings({ antigravityHiddenModels: ['agy/x'] }));
-    expect(JSON.stringify(pub)).not.toContain('agy/x');
-    expect('antigravityHiddenModels' in pub).toBe(false);
   });
 });
 /**

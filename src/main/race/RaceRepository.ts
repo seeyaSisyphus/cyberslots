@@ -19,7 +19,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { raceTerminalPatch } from '@shared/raceMachine';
-import type { RaceGroup } from '@shared/race';
+import { raceWaitingForUser, type RaceGroup } from '@shared/race';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import type { EngineId } from '@shared/types';
 import { log } from '../log/logger';
@@ -77,7 +77,10 @@ export function normalizeLoadedRoles(
       log.info('race', 'legacy role engine migrated: omp-rpc -> omp', { role, phase: 'load' });
     } else if (typeof engine !== 'string' || !Object.hasOwn(ENGINE_LABELS, engine)) {
       const fallback = fallbackEngine(role);
-      out[role] = { ...cfg, engine: fallback };
+      // 引擎回退必须同时清旧模型的 slug（如 gemini-* → codex），否则首跑 modelNotFound。
+      const next = { ...cfg, engine: fallback, modelId: '' } as Record<string, unknown>;
+      delete next.effort;
+      out[role] = next as unknown as RaceGroup['roles'][keyof RaceGroup['roles']];
       changed = true;
       log.warn('race', 'unknown role engine in races.json, falling back to default', {
         role,
@@ -104,10 +107,7 @@ export function reconcileLoaded(groups: RaceGroup[], aliveSessionIds: ReadonlySe
   return groups.map((g) => {
     if (g.stage === 'done') return g;
     if (!g.parentSessionId || !aliveSessionIds.has(g.parentSessionId)) return { ...g, ...raceTerminalPatch('aborted') };
-    const preJudgeInflight =
-      g.stage === 'judging' && !!g.preJudgeMode && g.preJudgeMode !== 'off' && g.preJudgeMode !== 'designate' && !g.adopt && !g.preJudgeRecommendation && !g.preJudgeSettled;
-    const waitingUser = g.stage === 'judging' && !preJudgeInflight && (!g.adopt || (!!g.finalPlan && g.annotations.length < g.finalPlanVersion));
-    return { ...g, interrupted: !waitingUser };
+    return { ...g, interrupted: !raceWaitingForUser(g) };
   });
 }
 

@@ -81,7 +81,7 @@ export interface SessionCardProps {
   childrenCount?: number;
   childrenCollapsed?: boolean;
   onToggleChildren?: () => void;
-  /** 在同名项目组/聊天组内展开时隐藏重复的目录名，紧凑排布。 */
+  /** 在同名项目组/聊天组/工作区组内展开时隐藏重复的目录名，紧凑排布；置顶组或平铺时保留目录行。 */
   hideFolder?: boolean;
 }
 
@@ -656,14 +656,14 @@ export function SessionCard({
                         🏇
                       </span>
                     )}
-                    {hideFolder && extraRoots === 0 && (
+                    {hideFolder && (
                       <span className="shrink-0 self-center text-[11px] text-ink-faint tabular-nums ml-1 font-normal">
                         {relative(session.updatedAt)}
                       </span>
                     )}
                   </span>
-                  {/* 元信息行（items-baseline + 非文本项 self-center）：仅在未隐藏目录或有多目录时呈现。 */}
-                  {(!hideFolder || extraRoots > 0) && (
+                  {/* 元信息行（items-baseline + 非文本项 self-center）：仅在未隐藏目录时呈现（如置顶组脱离原位置时或平铺视图）。 */}
+                  {!hideFolder && (
                   <span className="mt-1 flex items-baseline gap-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
                     <span className="flex min-w-0 flex-1 items-baseline gap-1">
                       {session.chatMode === 'work' ? (

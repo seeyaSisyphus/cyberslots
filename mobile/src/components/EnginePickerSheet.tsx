@@ -4,14 +4,11 @@
  * 复用新建对话同款的 `EnginePicker` 三列定宽品牌图标网格 + 滑动高亮胶囊，
  * 专为赛马角色等「同屏多实例、按需弹出选引擎」场景设计：
  * - 无冗余搜索框（固定品牌网格一屏全览、单指直达）；
- * - 默认剔除冻结引擎（契约 488），未安装引擎原位置灰禁点（unavailableMode="disable"）；
+ * - 未安装引擎原位置灰禁点（unavailableMode="disable"）；
  * - 自包含挂载系统返回键独立栈帧（契约 59），点选可用引擎即触发回调并自动收起。
  */
-import { useMemo } from 'react';
 import { X } from 'lucide-react';
 
-import { isFrozenEngine } from '@shared/engineCapabilities';
-import type { EngineId as SharedEngineId } from '@shared/types';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useT } from '../i18n';
 import type { EngineInfo } from '../rpc/protocol';
@@ -26,8 +23,7 @@ export interface EnginePickerSheetProps {
   engines: readonly EngineInfo[];
   value: string;
   onChange: (engineId: string) => void;
-  /** 是否过滤冻结引擎（默认 true，契约 488）。 */
-  excludeFrozen?: boolean;
+  /** 是否用 portal 挂载（默认 true）。 */
   portal?: boolean;
 }
 
@@ -38,19 +34,12 @@ export function EnginePickerSheet({
   engines,
   value,
   onChange,
-  excludeFrozen = true,
   portal = true,
 }: EnginePickerSheetProps): JSX.Element | null {
   const t = useT();
   useBackIntercept(open, onClose, { modal: 'engine-picker-sheet' });
 
-  const candidateEngines = useMemo(
-    () =>
-      excludeFrozen
-        ? engines.filter((e) => !isFrozenEngine(e.id as SharedEngineId))
-        : [...engines],
-    [engines, excludeFrozen],
-  );
+  const candidateEngines = [...engines];
 
   return (
     <Sheet

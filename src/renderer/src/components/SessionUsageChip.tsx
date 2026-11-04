@@ -6,7 +6,7 @@
  * 其中赛马）+ 引擎支持度说明）。
  * 数据纯渲染层派生：求和当前会话消息里的 turn_end 行 —— fork / 切引擎会把
  * 完整历史复制进新会话消息文件，累计天然含切换前历史；归一口径与全局用量
- * 统计同 SSOT（@shared/usageSummary，approx 行不入统计、omp/antigravity
+ * 统计同 SSOT（@shared/usageSummary，approx 行不入统计、omp
  * 原始语义修正）。引擎不上报（kimi ACP）时数字位显示 — 并文字说明。
  * 费用与台账兜底回合（中断/已回退，无 turn_end 行）经 IPC 从主进程查询
  * （含高峰/错峰分段、CNY 折算），台账行的请求/token 并入合计数字。

@@ -398,14 +398,13 @@ describe('conformance · 用量口径（usage.update 的 used/size 语义）', (
     // 反向：覆盖清单不得混入非 native（过期/手滑名单会让「发免检」看似通过）。
     expect(covered.filter((e) => !natives.includes(e)), '覆盖清单含非 native 引擎').toEqual([]);
     // 并集：covered ∪ unsupported（下方负锚点用例）= 全部引擎。当前唯一缺口
-    // **antigravity**（声明 unsupported、由负锚点用例显式登记）—— 显式清单，不静默漏。
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].usageMetering.state === 'unsupported');
     expect([...new Set([...covered, ...unsupported])].sort()).toEqual([...ENGINES].sort());
   });
 
-  it('★ 声明 unsupported 的引擎必须过负锚点（agy 不发 usage.update）', () => {
+  it('★ 声明 unsupported 的引擎必须过负锚点（不发 usage.update）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].usageMetering.state === 'unsupported');
-    expect(unsupported).toEqual(['antigravity']);
+    expect(unsupported).toEqual([]);
   });
 
   it('★ 变异自检：把「当前占用」误判成「累计计费」必须判红', () => {
@@ -550,7 +549,7 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
     expect(missing, `backgroundLedger 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
     // 反向：覆盖清单不得混入非 native。
     expect(covered.filter((e) => !natives.includes(e)), '覆盖清单含非 native 引擎').toEqual([]);
-    // 并集：covered ∪ unsupported（下方负锚点用例）= 全部引擎。当前缺口 **antigravity**
+    // 并集：covered ∪ unsupported（下方负锚点用例）= 全部引擎。
     // 由「声明 unsupported 的引擎必须过负锚点」显式登记 —— 显式清单，不静默漏。
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].backgroundLedger.state === 'unsupported');
     expect([...new Set([...covered, ...unsupported])].sort()).toEqual([...ENGINES].sort());
@@ -558,8 +557,8 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无后台账本）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].backgroundLedger.state === 'unsupported');
-    // pi 核心无后台任务（run 结束即静止）→ 该事件族 unsupported（与 antigravity 同列）。
-    expect(unsupported.sort()).toEqual(['antigravity', 'pi']);
+    // pi 核心无后台任务（run 结束即静止）→ 该事件族 unsupported。
+    expect(unsupported.sort()).toEqual(['pi']);
   });
 
   it('★ 变异自检：alive 下溢成负数必须判红', () => {
@@ -659,7 +658,8 @@ describe('conformance · 压缩（compact 的进度卡与水位回流）', () =>
   });
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无 compact 面）', () => {
-    expect(nativesOf('compact')).not.toContain('antigravity');
+    const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].compact.state === 'unsupported');
+    expect(unsupported).toEqual([]);
   });
 
   it('★ 变异自检：压缩后 used 不回落（仍是压缩前值）必须判红', () => {
@@ -749,8 +749,9 @@ describe('conformance · 提问表单（ask 的多形态归一）', () => {
     expect(missing, `askUserForm 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
 
-  it('★ 声明 unsupported 的引擎必须过负锚点（agy headless 无交互提问面）', () => {
-    expect(nativesOf('askUserForm')).not.toContain('antigravity');
+  it('★ 声明 unsupported 的引擎必须过负锚点（无交互提问面）', () => {
+    const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].askUserForm.state === 'unsupported');
+    expect(unsupported).toEqual([]);
   });
 
   it('★ 变异自检：把「出了提问卡」写成「没出」必须判红', () => {
@@ -807,7 +808,7 @@ describe('conformance · 思考档（档位值域与下发）', () => {
     // 这正是「接口存在性回答不了对不对」的实例：它们都有 setModel/prompt 通道，
     // 但没有档位事件面。
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'unsupported');
-    expect(unsupported.sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'opencode']);
+    expect(unsupported.sort()).toEqual(['claude', 'codex', 'dsh', 'kimi', 'opencode']);
     // pi 与 omp 都把档位值域作为一等事件（thinking.update）发射。
     expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'native')).toEqual(['omp', 'pi']);
   });
@@ -997,8 +998,8 @@ describe('conformance · 计划文档（plan.document 归一）', () => {
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无原生计划通道）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].planStream.state === 'unsupported');
-    // pi 核心无计划模式/计划通道（与 antigravity 同列；opencode 已随 2.2.2 转 native）。
-    expect(unsupported.sort()).toEqual(['antigravity', 'pi']);
+    // pi 核心无计划模式/计划通道（opencode 已随 2.2.2 转 native）。
+    expect(unsupported.sort()).toEqual(['pi']);
   });
 
   it('★ 变异自检：计划文本被当普通正文投递（无 plan.document）必须判红', () => {

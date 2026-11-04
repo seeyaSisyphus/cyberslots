@@ -72,7 +72,6 @@ describe('contextWindowForModel', () => {
   it('returns undefined for unknown models / engines without catalog info', () => {
     expect(contextWindowForModel(snap, 'codex', 'nope')).toBeUndefined();
     expect(contextWindowForModel(snap, 'claude', 'claude-sonnet-4-6')).toBeUndefined();
-    expect(contextWindowForModel(snap, 'antigravity', 'gemini-3.1-pro-high')).toBeUndefined();
     expect(contextWindowForModel(snap, undefined, 'deepseek-v4')).toBeUndefined();
     expect(contextWindowForModel(snap, 'codex', '')).toBeUndefined();
   });

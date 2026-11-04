@@ -135,7 +135,6 @@ function register(): void {
     {} as never, // race
     {} as never, // browser
     {} as never, // computer
-    {} as never, // vision
     {} as never, // skillService
     undefined, // pet
     undefined, // webBrowser

@@ -596,9 +596,7 @@ export const DENY_RULES: readonly DenyRule[] = [
   {
     id: 'deny.hand-rolled-version-probe',
     roots: ['src/main/engine'],
-    // 冻结（`AGENTS.md:61-66`）的 antigravity 存量副本按冻结令不迁：
-    // `resolveAntigravity.ts` 的这四行与本规则形态完全同源，属**已知且登记**的例外。
-    allowedFiles: ['src/main/engine/cliVersionProbe.ts', 'src/main/engine/antigravity/resolveAntigravity.ts'],
+    allowedFiles: ['src/main/engine/cliVersionProbe.ts'],
     // 手写版本探测状态机复活：`PROBE_FAIL_TTL` / `cachedVersion` / `probeVersion(Async)`
     // 这组标识符就是「成功缓存一次 + 失败 TTL + 同步异步两版」的骨架。五家各一份时
     // 缝里长出了两类真实缺陷：入参（CLI 路径）变了不作废缓存（omp/opencode 漏，

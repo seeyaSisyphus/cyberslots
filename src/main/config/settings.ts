@@ -9,14 +9,13 @@ import { app } from 'electron';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type { AppSettings, BrowserUseSettings, DocumentAttachmentSettings, EngineDefaults, EngineId, MotionPack, PricingCurrency, PricingEntry, PricingTier, RaceRoleDefaultSetting, RemoteDeviceRecord, RemoteSettings, ShadowGitSettings, SubagentRole, UsageGroupingSettings, VisionTarget, WindowBounds } from '@shared/types';
+import type { AppSettings, BrowserUseSettings, DocumentAttachmentSettings, EngineDefaults, EngineId, MotionPack, PricingCurrency, PricingEntry, PricingTier, RaceRoleDefaultSetting, RemoteDeviceRecord, RemoteSettings, ShadowGitSettings, SubagentRole, UsageGroupingSettings, WindowBounds } from '@shared/types';
 import { LEGACY_ENGINE_ID_OMP_RPC, LEGACY_OMP_RPC_HIDDEN_MODELS_KEY, coerceEngineId } from '@shared/types';
 import { defaultSTTSettings, resolveVertexCredentialsPatch, type STTProviderType, type STTSettings } from '@shared/stt';
 import type { WebBrowserSettings } from '@shared/webBrowser';
 import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
 import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/extensionRegistry';
 import { DEFAULT_DEVICE_MONITOR_CONFIG, sanitizeDeviceThresholds } from '@shared/deviceMetrics';
-import { defaultVisionSettings } from '@shared/vision';
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
 import { sanitizePersistedRaceRoles } from '@shared/raceSettings';
@@ -30,7 +29,7 @@ import { SCHEMA_VERSION } from './schemaVersion';
 // 顺序即「全新安装的默认展示序」（engineOrder = [...ENGINE_IDS]）→ 必须与
 // `EngineIcon.tsx` 的 DEFAULT_ENGINE_ORDER 及 i18n 的 engineHint 序号（第N引擎）
 // 一致：新引擎一律**追加到末尾**（老用户 sanitizeEngineOrder 也是补到末尾）。
-const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'antigravity', 'claude', 'dsh', 'omp', 'pi'];
+const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'claude', 'dsh', 'omp', 'pi'];
 
 /** 远程控制设置消毒（docs/远程控制实施规格.md §4.8）：migrate()/set() 两条
  *  入口都走这里。结构非法整体回退 undefined；字段级非法丢弃/回默认并留痕。 */
@@ -329,61 +328,6 @@ function sanitizePetPos(raw: unknown): { x: number; y: number } | undefined {
     : undefined;
 }
 
-/** 视觉 MCP 配置消毒：字段级校验，非法回退默认；targets 只留合法引擎
- *  条目（engine 非合法/onError 非法整条丢弃，models 剔空串）。 */
-function sanitizeVision(raw: unknown): AppSettings['vision'] {
-  const d = defaultVisionSettings();
-  if (!raw || typeof raw !== 'object') return d;
-  const s = raw as Record<string, unknown>;
-  const targets = Array.isArray(s.targets)
-    ? s.targets
-        .filter(
-          (t): t is Record<string, unknown> =>
-          !!t && typeof t === 'object' && !Array.isArray(t) && ENGINE_IDS.includes((t as Record<string, unknown>).engine as EngineId),
-        )
-        .map(
-          (t): VisionTarget => ({
-          engine: t.engine as EngineId,
-          models: Array.isArray(t.models)
-            ? (t.models as unknown[]).filter((m): m is string => typeof m === 'string' && !!m.trim()).map((m) => m.trim())
-            : [],
-          onError: t.onError === 'block' ? 'block' : 'note',
-          }),
-        )
-    : d.targets;
-  return {
-    enabled: typeof s.enabled === 'boolean' ? s.enabled : d.enabled,
-    baseUrl: typeof s.baseUrl === 'string' && s.baseUrl.trim() ? s.baseUrl.trim() : d.baseUrl,
-    apiKey: typeof s.apiKey === 'string' ? s.apiKey : d.apiKey,
-    model: typeof s.model === 'string' && s.model.trim() ? s.model.trim() : d.model,
-    prompt: typeof s.prompt === 'string' && s.prompt.trim() ? s.prompt.trim() : d.prompt,
-    timeoutMs:
-      typeof s.timeoutMs === 'number' && Number.isFinite(s.timeoutMs)
-        ? Math.max(1_000, Math.min(120_000, Math.round(s.timeoutMs)))
-        : d.timeoutMs,
-    maxSide:
-      typeof s.maxSide === 'number' && Number.isFinite(s.maxSide)
-        ? Math.max(256, Math.min(4096, Math.round(s.maxSide)))
-        : d.maxSide,
-    maxTokens:
-      typeof s.maxTokens === 'number' && Number.isFinite(s.maxTokens)
-        ? Math.max(256, Math.min(8192, Math.round(s.maxTokens)))
-        : d.maxTokens,
-    maxConcurrent:
-      typeof s.maxConcurrent === 'number' && Number.isFinite(s.maxConcurrent)
-        ? Math.max(1, Math.min(8, Math.round(s.maxConcurrent)))
-        : d.maxConcurrent,
-    queryConditioned: typeof s.queryConditioned === 'boolean' ? s.queryConditioned : d.queryConditioned,
-    deadlineMs:
-      typeof s.deadlineMs === 'number' && Number.isFinite(s.deadlineMs)
-        ? Math.max(5_000, Math.min(300_000, Math.round(s.deadlineMs)))
-        : d.deadlineMs,
-    // 用户显式删光的空表保留（全按用户配置：删光 = 不对任何引擎生效），
-    // 仅缺字段/未配置时回退默认四引擎（codex/claude/omp/dsh）。
-    targets,
-  };
-}
-
 /** 文档附件策略消毒：非法字段回退默认；模型覆盖逐条校验，非法丢弃。 */
 function sanitizeDocumentAttachments(raw: unknown): DocumentAttachmentSettings {
   const d = DEFAULTS.documentAttachments;
@@ -625,11 +569,6 @@ const DEFAULTS: AppSettings = {
   workspaces: [],
   opencodeHiddenModels: [],
   ompHiddenModels: [],
-  antigravityDefaultModel: '',
-  antigravityHiddenModels: [],
-  antigravityAutoSwitch: false,
-  antigravityQuotaThreshold5h: 15,
-  antigravityQuotaThreshold7d: 5,
   engineOrder: [...ENGINE_IDS],
   engineTurnTimeoutMin: 30,
   /** 默认不预置角色：保持零配置零行为变化；模板经设置页「恢复出厂模板」写入。 */
@@ -653,7 +592,6 @@ const DEFAULTS: AppSettings = {
   computerUseMode: 'foreground',
   controlGlow: 'computer',
   pet: 'overlay',
-  vision: defaultVisionSettings(),
   documentAttachments: {
     kimiKap: 'auto',
     opencodePdf: 'auto',
@@ -745,11 +683,6 @@ const DEFAULTS: AppSettings = {
 /** 动效包消毒：只接受四个已知 profile，非法/缺失回退 standard。 */
 function sanitizeMotionPack(raw: unknown): MotionPack {
   return raw === 'snappy' || raw === 'calm' || raw === 'off' || raw === 'standard' ? raw : DEFAULTS.motionPack ?? 'standard';
-}
-
-/** 0–100 百分比取整消毒；非数值返回 undefined，由调用侧决定回退。 */
-function pct(v: unknown): number | undefined {
-  return typeof v === 'number' ? Math.max(0, Math.min(100, Math.round(v))) : undefined;
 }
 
 /** 0–720 分钟取整消毒；非数值返回 undefined，由调用侧决定回退。 */
@@ -891,8 +824,6 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     providers?: unknown;
     defaultModelId?: unknown;
     theme?: 'notion' | 'light' | 'dark';
-    /** 旧版单一切号阈值 — 拆 5h/7d 双阈值前的字段，迁移时双窗同值回填保持旧行为。 */
-    antigravityQuotaThreshold?: unknown;
     /** 旧版 claude 专属看门狗键 — 正名全引擎 engineTurnTimeoutMin 前的字段。 */
     claudeTurnTimeoutMin?: unknown;
     /** 退役引擎 id `omp-rpc` 的隐藏模型黑名单（2026-10-21 正名；migrate 时并入 ompHiddenModels）。 */
@@ -970,49 +901,6 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     }
   }
 
-  // ── 视觉目标 omp-rpc → omp（幂等；必须早于 sanitizeVision）──────────────
-  // sanitizeVision 按 ENGINE_IDS 过滤，而 ENGINE_IDS 已不含旧值：不先合并的话，
-  // 用户为旧 `omp-rpc` 勾选的视觉模型名单会在加载时被**静默丢弃**（omp 目标为空
-  // → isVisionTarget 恒 false → 自动转写静默失效，设置页也看不到残留线索）。
-  // 合并口径与上面几条一致：当前目标已有值优先；models 取并集（当前在前、去重）。
-  const visionRaw = s.vision as unknown as Record<string, unknown> | undefined;
-  const visionTargets = visionRaw && Array.isArray(visionRaw.targets) ? (visionRaw.targets as unknown[]) : undefined;
-  if (visionRaw && visionTargets) {
-    const isTargetRecord = (t: unknown): t is Record<string, unknown> =>
-      !!t && typeof t === 'object' && !Array.isArray(t);
-    const legacyTargets = visionTargets.filter(
-      (t): t is Record<string, unknown> => isTargetRecord(t) && t.engine === LEGACY_ENGINE_ID_OMP_RPC,
-    );
-    if (legacyTargets.length) {
-      const modelsOf = (t: Record<string, unknown>): string[] =>
-        Array.isArray(t.models)
-          ? t.models.filter((m): m is string => typeof m === 'string' && !!m.trim()).map((m) => m.trim())
-          : [];
-      const legacyModels = [...new Set(legacyTargets.flatMap(modelsOf))];
-      // 当前目标（omp）缺失时沿用旧条目的 onError；非法值交给 sanitizeVision 回落。
-      const legacyOnError = legacyTargets.find((t) => t.onError === 'block' || t.onError === 'note')?.onError;
-      const kept = visionTargets.filter((t) => !(isTargetRecord(t) && t.engine === LEGACY_ENGINE_ID_OMP_RPC));
-      const target = kept.find((t) => isTargetRecord(t) && t.engine === 'omp');
-      if (isTargetRecord(target)) {
-        target.models = [...new Set([...modelsOf(target), ...legacyModels])];
-        // 旧目标（omp-rpc，较新世代）的 onError 优先；它没有合法值时保留当前目标的值。
-        if (legacyOnError !== undefined) target.onError = legacyOnError;
-      } else {
-        kept.push({
-          engine: 'omp',
-          models: legacyModels,
-          ...(legacyOnError !== undefined ? { onError: legacyOnError } : {}),
-        });
-      }
-      visionRaw.targets = kept;
-      s.vision = visionRaw as unknown as AppSettings['vision'];
-      log.info('settings', 'vision targets migrated: omp-rpc -> omp', {
-        models: legacyModels.length,
-        phase: 'migrate',
-      });
-    }
-  }
-
   // ── 赛马角色默认引擎 omp-rpc → omp（幂等）────────────────────────────────
   // race.roles 仍可能存着旧值：不迁移则新开赛马在 spawnRole →
   // SessionManager.buildAdapter 抛「未知引擎」（且角色会话已按 omp 迁移时，
@@ -1083,17 +971,6 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     ompHiddenModels: Array.isArray(s.ompHiddenModels)
       ? s.ompHiddenModels.filter((x): x is string => typeof x === 'string')
       : [],
-    antigravityDefaultModel:
-      typeof s.antigravityDefaultModel === 'string' ? s.antigravityDefaultModel : DEFAULTS.antigravityDefaultModel,
-    antigravityHiddenModels: Array.isArray(s.antigravityHiddenModels)
-      ? s.antigravityHiddenModels.filter((x): x is string => typeof x === 'string')
-      : [],
-    antigravityAutoSwitch: typeof s.antigravityAutoSwitch === 'boolean' ? s.antigravityAutoSwitch : DEFAULTS.antigravityAutoSwitch,
-    // 旧版单阈值迁移：新字段缺失时用旧值同时回填两窗（行为与旧版完全一致）。
-    antigravityQuotaThreshold5h:
-      pct(s.antigravityQuotaThreshold5h) ?? pct(s.antigravityQuotaThreshold) ?? DEFAULTS.antigravityQuotaThreshold5h,
-    antigravityQuotaThreshold7d:
-      pct(s.antigravityQuotaThreshold7d) ?? pct(s.antigravityQuotaThreshold) ?? DEFAULTS.antigravityQuotaThreshold7d,
     engineOrder: sanitizeEngineOrder(s.engineOrder),
       subagentRoles: sanitizeSubagentRoles(s.subagentRoles),
       // 引擎内置代理开关（进程级 env 注入集）：非法条目丢弃，空表 = 不注入。
@@ -1125,7 +1002,6 @@ function migrate(stored: Record<string, unknown>): AppSettings {
         : DEFAULTS.controlGlow,
     pet: s.pet === 'overlay' ? 'overlay' : s.pet === 'desktop' ? 'desktop' : s.pet === 'off' ? 'off' : DEFAULTS.pet,
     petPos: sanitizePetPos(s.petPos),
-    vision: sanitizeVision(s.vision),
     documentAttachments: sanitizeDocumentAttachments(s.documentAttachments),
     browser: sanitizeBrowserSettings(s.browser),
     fsGuard: sanitizeFsGuardRules(s.fsGuard),
@@ -1230,8 +1106,8 @@ function sameDevices(a: RemoteDeviceRecord[], b: RemoteDeviceRecord[]): boolean 
 /** 把补丁里以引擎 id 为键/字段的退役值 `omp-rpc` 就地归一为 `omp`（幂等）。
  *
  *  `set()` **不跑 migrate**（旧版移动端 / 手编 IPC 载荷会直接写进来），而下游的
- *  `mergeEngineDefaultsPatch` / `sanitizeSubagentRoles` / `sanitizeVision` /
- *  `sanitizeDocumentAttachments` 一律按 `ENGINE_IDS` 白名单丢弃未知引擎 ——
+ *  `mergeEngineDefaultsPatch` / `sanitizeSubagentRoles` / `sanitizeDocumentAttachments`
+ *  一律按 `ENGINE_IDS` 白名单丢弃未知引擎 ——
  *  不在这里归一就是**静默落空**（用户改了设置却没生效，两端都不报错）。
  *  合并口径与 `migrate` 一致：当前引擎已有的显式值优先。 */
 function normalizeLegacyEngineIdsInPatch(patch: Partial<AppSettings>): Partial<AppSettings> {
@@ -1274,18 +1150,7 @@ function normalizeLegacyEngineIdsInPatch(patch: Partial<AppSettings>): Partial<A
     }
   }
 
-  // vision.targets / documentAttachments.overrides / race.roles：容器里的 engine 字段
-  if (out.vision && Array.isArray(out.vision.targets)) {
-    let touched = false;
-    const targets = out.vision.targets.map((t) => {
-      if ((t.engine as string) === legacy) {
-        touched = true;
-        return { ...t, engine: coerceEngineId(t.engine as string) };
-      }
-      return t;
-    });
-    if (touched) out.vision = { ...out.vision, targets };
-  }
+  // documentAttachments.overrides / race.roles：容器里的 engine 字段
   if (out.documentAttachments && Array.isArray(out.documentAttachments.overrides)) {
     let touched = false;
     const overrides = out.documentAttachments.overrides.map((o) => {
@@ -1368,11 +1233,22 @@ export class SettingsStore {
     if (this.cached) return this.cached;
     let settings = { ...DEFAULTS };
     let diskRemoteHadIdentity = false;
+    /** 磁盘上是否仍有旧 vision 配置块（含明文 apiKey）：首次读取时顺手剔除并落盘
+     *  （见下方一次性 persist）。 */
+    let diskHadVisionKey = false;
     if (existsSync(this.file)) {
       try {
         // BOM 容忍：外部工具（如 PowerShell）重写过的文件可能带 UTF-8 BOM。
         const raw = readFileSync(this.file, 'utf8').replace(/^\uFEFF/, '');
-        settings = migrate(JSON.parse(raw) as Record<string, unknown>);
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        // 判据必须在 migrate() **之前**取：migrate 是白名单重建，产物里永远没有退役键。
+        const has = (k: string): boolean => Object.prototype.hasOwnProperty.call(parsed, k);
+        // 视觉子系统已删除：旧 vision 配置块（含明文 apiKey）首次读取时剔除并落盘。
+        // 其他退役功能的旧键由 migrate/sanitize 白名单自然丢弃，不做额外探测。
+        const hadRetired = has('vision');
+        settings = migrate(parsed);
+        // 只有 migrate 成功才认账：损坏文件（catch 分支）绝不写盘覆盖原件。
+        diskHadVisionKey = hadRetired;
       } catch (err) {
         // 损坏留证：被截断的 JSON 往往大部分内容还在，留证才能事后人工捞回配置。
         this.settingsCorrupt = true;
@@ -1401,7 +1277,9 @@ export class SettingsStore {
       };
     }
     this.cached = settings;
-    if (diskRemoteHadIdentity) this.persist(settings);
+    // 一次性清理（与身份迁移合并为**一次**写盘）：退役功能键已不在 sanitize 产物里，
+    // persist 后磁盘上的旧 vision（含明文 apiKey）随之消失；不是 schema 迁移，故不产生 .bak。
+    if (diskRemoteHadIdentity || diskHadVisionKey) this.persist(settings);
     return settings;
   }
 
@@ -1440,7 +1318,6 @@ export class SettingsStore {
     if (patch.displayCurrency !== undefined) clean.displayCurrency = patch.displayCurrency === 'cny' ? 'cny' : 'usd';
     if (patch.cnyRate !== undefined && Number.isFinite(patch.cnyRate) && patch.cnyRate > 0) clean.cnyRate = patch.cnyRate;
     if (patch.usageGrouping !== undefined) clean.usageGrouping = sanitizeUsageGrouping(patch.usageGrouping);
-    if (patch.vision !== undefined) clean.vision = sanitizeVision(patch.vision);
     if (patch.documentAttachments !== undefined) clean.documentAttachments = sanitizeDocumentAttachments(patch.documentAttachments);
     if (patch.browser !== undefined) clean.browser = sanitizeBrowserSettings(patch.browser);
     if (patch.browserUse !== undefined) clean.browserUse = sanitizeBrowserUseSettings({ ...this.get().browserUse, ...patch.browserUse }, {});

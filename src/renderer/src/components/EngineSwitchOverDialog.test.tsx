@@ -148,7 +148,6 @@ const FIT = {
   droppedTurns: 0,
   truncated: false,
   keptSubagentOutputs: 3,
-  historyImagesBridged: false,
 };
 
 describe('EngineSwitchOverDialog · 正文全留档（keep-prose）', () => {
@@ -260,19 +259,7 @@ describe('EngineSwitchOverDialog · 正文全留档（keep-prose）', () => {
     expect(text).toContain('正文本身已超出窗口，最早 28 轮仍会整轮省略');
   });
 
-  it('含图会话（预检不跑转写）→ 明确说清上面的条数只是上界', async () => {
-    useChatStore.setState({
-      engineSwitchOver: {
-        sessionId: SID,
-        engine: TARGET,
-        plan: { ...PLAN, keepProseFit: { ...FIT, historyImagesBridged: true } },
-      },
-    });
-    const container = await mount(<EngineSwitchOverDialog />);
-    expect(container.textContent ?? '').toContain('预检不做图片转写');
-  });
-
-  it('不含图转写的会话 → 不刷这句免责（数字是恒等值）', async () => {
+  it('不再出现「图片转写只是上界」的免责句（视觉子系统已移除）', async () => {
     withFit();
     const container = await mount(<EngineSwitchOverDialog />);
     expect(container.textContent ?? '').not.toContain('预检不做图片转写');

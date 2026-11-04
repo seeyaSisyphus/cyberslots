@@ -8,7 +8,7 @@
  *     （「契约锚点必须存在且未被跳过」从人工核对变机器检查，方案 §Phase 3 #15）。
  *  ② `CAPABILITY_SOURCE_DRIFT` —— 命令型面的声明必须与源码实况一致：
  *     adapter-method 的 native 必须有实现、unsupported 必须没有实现。
- *     ⚠ **版本门引擎**（claude / antigravity）的「声明 native 但实例无实现」是**预期
+ *     ⚠ **版本门引擎**（claude）的「声明 native 但实例无实现」是**预期
  *     降级**（旧 CLI 摘方法），故对它们只查「unsupported 却有实现」这一个方向。
  *  ③ `CAPABILITY_CONSUMED_MISSING` —— 每个快照位必须有 ≥1 个 UI/编排消费点，
  *     否则是**死字段**（声明了没人用，形同虚设，方案 §Phase 3 #12）。
@@ -80,7 +80,6 @@ export const ADAPTER_SOURCE: Record<EngineId, string> = {
   codex: 'src/main/engine/codex/CodexAdapter.ts',
   opencode: 'src/main/engine/opencode/OpencodeAdapter.ts',
   'omp': 'src/main/engine/omp/OmpAdapter.ts',
-  antigravity: 'src/main/engine/antigravity/AntigravityAdapter.ts',
   claude: 'src/main/engine/claude/ClaudeAdapter.ts',
   dsh: 'src/main/engine/dsh/DshAdapter.ts',
   pi: 'src/main/engine/pi/PiAdapter.ts',
@@ -95,9 +94,8 @@ export const ADAPTER_SOURCE: Record<EngineId, string> = {
  * （platform=node，无 `@shared` 别名），而 audit → compatAudit 链带 `@shared/ipc` /
  * `@shared/engineCapabilities` 别名导入，打包会直接失败（实测）。故保留只读副本，
  * 由 `engineCapability.rules.test.ts` 的**两处源码集合同源断言**看守漂移。
- * antigravity 豁免语义逐字保留（冻结纪律：只动 test 侧引用，不改 main 侧语义）。
  */
-export const VERSION_GATED_ENGINES: readonly EngineId[] = ['claude', 'antigravity'];
+export const VERSION_GATED_ENGINES: readonly EngineId[] = ['claude'];
 
 /**
  * `SILENT_STUB` 豁免名单：接口注释已明写「只记账 + 标记待生效」的**同步记账方法**

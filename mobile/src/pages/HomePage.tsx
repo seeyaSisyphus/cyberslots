@@ -31,6 +31,8 @@ import { EngineIcon } from '../components/EngineIcon';
 import { EnginePicker } from '../components/EnginePicker';
 import { PlanetOrbit } from '../components/PlanetOrbit';
 import { SearchSheet } from '../components/SearchSheet';
+import { canAdoptMobileSearch } from '@shared/searchReturn';
+import { useSearchReturnStore } from '../services/searchReturn';
 import { FolderBrowser } from '../components/FolderBrowser';
 import { WorkspaceCreateSheet } from '../components/WorkspaceCreateSheet';
 import { WorktreeToggle } from '../components/WorktreeToggle';
@@ -448,7 +450,10 @@ export default function HomePage(): JSX.Element {
     [showToast, t],
   );
   // 会话全局搜索抽屉开关
-  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(() => {
+    const snapshot = useSearchReturnStore.getState().snapshot;
+    return canAdoptMobileSearch(snapshot, 'mobile-home', history.state);
+  });
   // 首页会话整理：按项目分组 + 排序（默认与桌面侧栏一致：项目分组、最近更新）
   // 初始值从 localStorage 恢复，用户选择后写回，下次进入首页保持同一视图偏好。
   const {
@@ -1465,7 +1470,7 @@ export default function HomePage(): JSX.Element {
                         allSessions={treeUniverse}
                         collapsedBranches={collapsedBranches}
                         onToggleBranch={toggleBranch}
-                        hideFolder={g.kind === 'project' || g.kind === 'chat'}
+                        hideFolder
                         step={groupSteps[g.key] ?? 0}
                         onExpandStep={() => {
                           setGroupSteps((prev) => ({

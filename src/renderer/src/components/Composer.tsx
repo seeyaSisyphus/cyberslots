@@ -309,8 +309,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 🎯 Goal 能力判定（底栏控件与回退回填共用单一真源）：看会话能力快照
   //（主进程侧 adapter 可选方法推送；kimi 只有 KAP 通道有 goal，ACP 降级会话
   //  没有）；未启动过时按 codex 兜底。
-  // 注：goal 面 native 集实为六家含 antigravity（engineCapabilities.ts），此处改判
-  // = 未启动会话提前显示 goal 入口的行为变更，产品裁决前冻结现状（只登记不改判）。
+  // 注：goal 面 native 集以 engineCapabilities.ts 为准；未启动会话按 codex 兜底。
   const goalCapable = meta?.capabilities?.goal ?? meta?.engine === 'codex';
   // 中途替换能力（codex 线程级元数据与回合正交）：busy 时 goal 提交直发替换
   // 原 goal 继续任务，不入 FIFO 队列；不支持的引擎 busy 提交仍排队、GoalBar
@@ -1905,7 +1904,6 @@ export function EngineBadge({
   const lang = useLang();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const beginEngineSwitch = useChatStore((s) => s.beginEngineSwitch);
-  const openAgySwitch = useChatStore((s) => s.openAgySwitch);
   const availability = useChatStore((s) => s.engineAvailability);
   // dsh 模式清单：dsh 项展开为「模式子项」时的数据源（其余引擎不读）。
   const dshCatalog = useChatStore((s) => s.dshCatalog);
@@ -1915,7 +1913,7 @@ export function EngineBadge({
   const engineSwitchPlanning = useChatStore((s) => s.engineSwitchPlanning);
   const [open, setOpen] = useState(false);
   if (!meta) return null;
-  // 五引擎：按设置 engineOrder 列出除当前引擎外的全部选项。
+  // 按设置 engineOrder 列出除当前引擎外的全部选项。
   const others = engineOrder.filter((e) => e !== meta.engine);
   // 多目录工作区会话切到无原生多根的引擎时挂「非原生工作区」徽标提醒。
   const ws = meta.workspaceId ? workspaces?.find((w) => w.id === meta.workspaceId) : undefined;
@@ -1939,23 +1937,6 @@ export function EngineBadge({
       </Tip>
       {open && !switching && (
         <Dropdown onClose={() => setOpen(false)}>
-          {meta.engine === 'antigravity' && (
-            <>
-              <DropdownItem
-                active={false}
-                onClick={() => {
-                  setOpen(false);
-                  openAgySwitch(sessionId);
-                }}
-              >
-                <span className="flex items-center gap-2">
-                  <EngineIcon engine="antigravity" size={13} />
-                  {t('agySwitchEntry')}
-                </span>
-              </DropdownItem>
-              <div className="my-1 border-t border-line" />
-            </>
-          )}
           <div className="px-3 pb-1 pt-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('continueWith')}</div>
           {others.map((other) => {
             // 未安装置灰展示（可见不可选）；尚未探测（null）时不置灰。
@@ -2029,7 +2010,7 @@ export function EngineBadge({
  *  否则被 overflow 裁剪链吃掉 → 「点了没反应、菜单弹不出来」）。 */
 export function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
-  const { options, current: shownCurrent, visible, isDisabled, select } = usePermissionModes(sessionId);
+  const { options, current: shownCurrent, visible, select } = usePermissionModes(sessionId);
   const [open, setOpen] = useState(false);
   const { menuOpen, leaving } = useMenuAnimation(open);
   // 触发钮锚点：本组件在底栏 AnimatedBarItem 内，菜单必须走 Dropdown 的 anchor 通道
@@ -2056,33 +2037,27 @@ export function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Elem
       {menuOpen && (
         <Dropdown onClose={() => setOpen(false)} leaving={leaving} anchor={btnRef.current}>
           {options.map((m) => {
-            const disabled = isDisabled(m);
             const Icon = PERM_ICONS[m];
             return (
               <DropdownItem
                 key={m}
                 active={m === shownCurrent}
                 onClick={() => {
-                  if (disabled) return;
                   setOpen(false);
                   select(m);
                 }}
               >
-                <Tip content={disabled ? t('headlessNoApproval') : undefined} disabled={!disabled}>
-                  <span
-                    className={`flex items-start gap-2 ${disabled ? 'cursor-not-allowed text-ink-faint opacity-40' : ''}`}
-                  >
-                    {/* 图标对齐标题首行：text-ui 行高 20px，3px 图标居中需下移 (20-13)/2；置灰项不着色 */}
-                    <Icon size={13} className={`mt-[3.5px] shrink-0 ${disabled ? '' : PERM_ICON_TINTS[m]}`} />
-                    <span className="block">
-                      {label(m)}
-                      {/* 副标题小字 — 选中态不继承 accent，保持弱化层级 */}
-                      <span className="mt-0.5 block whitespace-nowrap text-[11px] font-normal leading-4 text-ink-faint">
-                        {t(PERM_DESC_KEYS[m])}
-                      </span>
+                <span className="flex items-start gap-2">
+                  {/* 图标对齐标题首行：text-ui 行高 20px，3px 图标居中需下移 (20-13)/2 */}
+                  <Icon size={13} className={`mt-[3.5px] shrink-0 ${PERM_ICON_TINTS[m]}`} />
+                  <span className="block">
+                    {label(m)}
+                    {/* 副标题小字 — 选中态不继承 accent，保持弱化层级 */}
+                    <span className="mt-0.5 block whitespace-nowrap text-[11px] font-normal leading-4 text-ink-faint">
+                      {t(PERM_DESC_KEYS[m])}
                     </span>
                   </span>
-                </Tip>
+                </span>
               </DropdownItem>
             );
           })}
@@ -3791,7 +3766,7 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
   // 轮次进度（dsh / claude）：引擎侧自动续跑的**第几轮**。
   //   · dsh 有 maxGoalRounds → 主行「第 N 轮」、上限进 tip；
   //   · claude 来自 active_goal.iterations（通常无上限）→ 同样显示当前轮；
-  //   · codex/kimi/agy 无此字段 → null，展示退回 tokens 口径。
+  //   · codex/kimi 无此字段 → null，展示退回 tokens 口径。
   // 任一字段在场即渲染（maxGoalRounds 单独在场时按 0 起算，保持旧数据兼容）。
   const goalRounds =
     goal.roundsStarted === undefined && goal.maxGoalRounds === undefined
@@ -3804,7 +3779,7 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
   // 仅 Claude 的 blocked 是「Stop hook 结构性失效」且其 resume 只改本地状态、
   // 不会真正重启引擎 —— 这种情况下 resume 按钮是误导，只保留 edit/delete。
   // 其它引擎的 blocked/usageLimited/budgetLimited 仍可能通过 resume 恢复
-  // （如 agy 切号/充值后 relaunch），沿用原控制面。
+  // （如充值/重新登录后 relaunch），沿用原控制面。
   const claudeBlockedTerminal = meta?.engine === 'claude' && goal.status === 'blocked';
   // 中途替换能力（与 Composer 底栏同口径：能力快照优先、未启动按引擎能力表兜底）。
   const goalLiveEdit = meta?.capabilities?.goalLiveEdit ?? engineSupportsGoalLiveEdit(meta?.engine);

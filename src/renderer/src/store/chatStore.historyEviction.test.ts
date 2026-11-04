@@ -51,7 +51,6 @@ describe('history eviction', () => {
       dispatching: {},
       cancelling: {},
       undoing: {},
-      visionProgress: {},
       queues: {},
       drafts: {},
       draftAttachments: {},

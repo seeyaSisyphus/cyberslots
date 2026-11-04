@@ -30,7 +30,7 @@
  *   · `turn-end`     —— omp 的其他档位切换（含从 YOLO 降档）：本回合仍按旧档执行，重启
  *     在回合收尾后发生。降档时若引擎仍处 YOLO，本回合不会被收紧。
  *   · `next-turn`    —— codex 的审批策略在 `turn/start` 就随回合固定（`thread/settings/update`
- *     只服务引擎自发回合 / 下一回合）；antigravity headless 无运行时审批。本回合不变。
+ *     只服务引擎自发回合 / 下一回合）。
  *   · `none`         —— Pi 核心没有权限面（`setMode` 对 auto/yolo 显式失败），无档可切。
  *
  * 未知引擎一律回落 `next-turn`（最保守：绝不承诺「已生效」）。
@@ -53,7 +53,6 @@ export const PERMISSION_SWITCH_EFFECT: Record<EngineId, PermissionSwitchEffect> 
   codex: 'next-turn',
   opencode: 'live',
   omp: 'turn-end',
-  antigravity: 'next-turn',
   claude: 'live-pending',
   dsh: 'live',
   pi: 'none',

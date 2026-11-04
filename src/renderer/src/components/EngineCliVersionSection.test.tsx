@@ -168,7 +168,7 @@ describe('EngineCliVersionSection：状态呈现', () => {
   it('unmanaged 如实展示原因（原生安装）且无按钮', async () => {
     installApi({
       versions: [
-        base({ engine: 'antigravity', state: 'unmanaged', channel: 'native', reason: '原生安装分发，本程序不代为升级' }),
+        base({ engine: 'dsh', state: 'unmanaged', channel: 'native', reason: '原生安装分发，本程序不代为升级' }),
       ],
       updating: [],
       queued: [],
@@ -555,7 +555,7 @@ describe('EngineCliVersionSection：状态呈现', () => {
     expect(hasUpdateButton()).toBe(false);
   });
 
-  it('锚定路径可见（让用户看清升的是哪一份）', async () => {
+  it('锚定路径可见（收进渠道徽标提示，让用户看清升的是哪一份）', async () => {
     installApi({
       versions: [
         base({
@@ -569,8 +569,9 @@ describe('EngineCliVersionSection：状态呈现', () => {
       updating: [],
       queued: [],
     });
-    const text = await renderSection();
-    expect(text).toContain('C:/npm-global/node_modules/@moonshot-ai/kimi-code/dist/main.mjs');
+    await renderSection();
+    const el = container.querySelector('[title*="C:/npm-global/node_modules/@moonshot-ai/kimi-code"]');
+    expect(el, '渠道徽标应携带锚定路径提示').not.toBeNull();
   });
 
   it('queued 中的引擎显示「排队中」+ 说明 + 取消入口，且无升级按钮', async () => {
@@ -786,28 +787,27 @@ describe('EngineCliVersionSection：多列水平严格对齐网格结构', () =>
     await renderSection();
 
     const gridRows = container.querySelectorAll(
-      'div[class*="grid-cols-[116px_136px_68px_minmax(0,1fr)_104px_112px]"]',
+      'div[class*="grid-cols-[36px_minmax(0,1fr)_120px_56px_minmax(104px,auto)_24px]"]',
     );
     expect(gridRows.length).toBe(3);
 
     gridRows.forEach((row) => {
       // 必须严格拥有 6 个直接子元素对应 6 个列槽位
       expect(row.children.length).toBe(6);
-      // 第 1 列：图标与名称
-      expect(row.children[0]?.querySelector('svg')).not.toBeNull();
-      // 第 6 列：操作区（固定右对齐）
-      expect(row.children[5]?.className).toContain('justify-end');
+      // 第 2 列：图标与名称
+      expect(row.children[1]?.querySelector('svg')).not.toBeNull();
+      // 第 5 列：操作/状态区（右对齐）
+      expect(row.children[4]?.className).toContain('justify-end');
     });
 
-    // kimi 行第 4 列：有路径文本
-    expect(gridRows[0]?.children[3]?.textContent).toContain('C:/Program Files/nodejs/node_modules/kimi');
-    // pi 与 claude 行第 4 列：无路径但有占位元素（children 数量恒为 6），状态和操作列绝不向前坍塌
+    // kimi 行第 4 列：渠道徽标携带锚定路径
+    expect(gridRows[0]?.children[3]?.querySelector('[title*="node_modules/kimi"]')).not.toBeNull();
+    // pi 与 claude 行第 4 列：无路径但占位列不塌陷
     expect(gridRows[1]?.children[3]?.textContent).toBe('');
-    expect(gridRows[2]?.children[3]?.textContent).toBe('');
     // pi 第 5 列：未检测到
     expect(gridRows[1]?.children[4]?.textContent).toContain('未检测到');
-    // claude 第 5 列：可委托更新；第 6 列：检查并更新按钮
+    // claude 第 5 列：可委托更新，且包含检查并更新按钮
     expect(gridRows[2]?.children[4]?.textContent).toContain('可委托更新');
-    expect(gridRows[2]?.children[5]?.querySelector('button')?.textContent).toContain('检查并更新');
+    expect(gridRows[2]?.children[4]?.querySelector('button')?.textContent).toContain('检查并更新');
   });
 });

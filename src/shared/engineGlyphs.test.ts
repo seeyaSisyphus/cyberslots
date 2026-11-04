@@ -1,8 +1,7 @@
 /**
  * @shared/engineGlyphs 真源守门测试：6 个单 path 引擎字形 + pi 官方三色 mark
- * + 3 组渐变 + 拱线逐一比对**迁移前指纹**（FNV-1a 64），并钉死键集合 =
- * EngineId 去掉 antigravity / pi（antigravity 走 AGY_ARCH_PATH 的 stroke 分支，
- * pi 走 PI_MARK_PATHS 的多 path 分支，均不在单 path 表内）。
+ * + 品牌渐变逐一比对**迁移前指纹**（FNV-1a 64），并钉死键集合 =
+ * EngineId 去掉 pi（pi 走 PI_MARK_PATHS 的多 path 分支，不在单 path 表内）。
  *
  * 契约 478（引擎品牌字形必须使用官方 mark 原样内联）的绑定锚点：本文件把 pi 官方
  * 三色 mark（`logo-auto.svg` 原样）与其余引擎字形逐字节钉死 —— 任何「自绘近似」
@@ -14,7 +13,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { EngineId } from './types';
-import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_INK, ENGINE_GLYPH_OPTICAL_SCALES, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, engineGlyphInkTransform, type EngineGlyphId } from './engineGlyphs';
+import { ENGINE_GLYPH_INK, ENGINE_GLYPH_OPTICAL_SCALES, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, engineGlyphInkTransform, type EngineGlyphId } from './engineGlyphs';
 
 function fingerprint(input: string): string {
   let h = 0xcbf29ce484222325n;
@@ -35,17 +34,15 @@ const PATH_FINGERPRINTS: Record<EngineGlyphId, string> = {
   dsh: 'ee2dbb84f81fb75b',
 };
 
-/** 迁移前录制的拱线 / 渐变指纹（JSON 序列化串）。 */
+/** 迁移前录制的渐变指纹（JSON 序列化串）。 */
 const STOP_FINGERPRINTS = {
-  arch: '9beab761876ecd3a',
-  agy: '176c4cf56cfdad94',
   omp: 'b457506262c007fe',
   metal: 'cc6954c1f2c01f01',
 };
 
 describe('@shared/engineGlyphs 字形数据真源', () => {
-  it('键集合 = EngineId 去掉 antigravity / pi（无缺无多）', () => {
-    const expected: Array<Exclude<EngineId, 'antigravity' | 'pi'>> = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh'];
+  it('键集合 = EngineId 去掉 pi（无缺无多）', () => {
+    const expected: Array<Exclude<EngineId, 'pi'>> = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh'];
     expect([...Object.keys(ENGINE_GLYPH_PATHS)].sort()).toEqual([...expected].sort());
   });
 
@@ -63,12 +60,10 @@ describe('@shared/engineGlyphs 字形数据真源', () => {
     for (const p of PI_MARK_PATHS) expect(p.fill).toMatch(/^#[0-9a-f]{6}$/i);
   });
 
-  it('antigravity 拱线 + 三组品牌渐变字节未漂移', () => {
-    expect(fingerprint(AGY_ARCH_PATH)).toBe(STOP_FINGERPRINTS.arch);
-    expect(fingerprint(JSON.stringify(AGY_STOPS))).toBe(STOP_FINGERPRINTS.agy);
+  it('品牌渐变字节未漂移', () => {
     expect(fingerprint(JSON.stringify(OMP_STOPS))).toBe(STOP_FINGERPRINTS.omp);
     expect(fingerprint(JSON.stringify(METAL_STOPS))).toBe(STOP_FINGERPRINTS.metal);
-    for (const stops of [AGY_STOPS, OMP_STOPS, METAL_STOPS]) {
+    for (const stops of [OMP_STOPS, METAL_STOPS]) {
       for (const [offset, color] of stops) {
         expect(offset).toMatch(/^\d+%$/);
         expect(color).toMatch(/^#[0-9a-f]{6}$/i);
@@ -78,8 +73,8 @@ describe('@shared/engineGlyphs 字形数据真源', () => {
 
   it('光学归一墨迹表：覆盖全部引擎，墨迹落在各自官方视窗内且以 DSH 鲸鱼为基准光学等重', () => {
     // 双端所有图标位置共用一张表：少一个引擎就会出现「其他图标没白边、它还很小」。
-    expect(Object.keys(ENGINE_GLYPH_INK).sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
-    expect(Object.keys(ENGINE_GLYPH_OPTICAL_SCALES).sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
+    expect(Object.keys(ENGINE_GLYPH_INK).sort()).toEqual(['claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
+    expect(Object.keys(ENGINE_GLYPH_OPTICAL_SCALES).sort()).toEqual(['claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
     // DSH 是视觉基准：scale 保持 1.0 原汁原味
     expect(ENGINE_GLYPH_OPTICAL_SCALES.dsh).toBe(1.0);
     const viewBoxes: Record<EngineId, number> = {
@@ -90,7 +85,6 @@ describe('@shared/engineGlyphs 字形数据真源', () => {
       claude: 24,
       dsh: 50,
       pi: 800,
-      antigravity: 24,
     };
     for (const [id, ink] of Object.entries(ENGINE_GLYPH_INK) as Array<[EngineId, (typeof ENGINE_GLYPH_INK)[EngineId]]>) {
       expect(ink.vb, `${id} 视窗尺寸漂移`).toBe(viewBoxes[id]);

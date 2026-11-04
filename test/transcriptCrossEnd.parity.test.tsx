@@ -15,7 +15,8 @@
  * 1. 任务书恒为首项且 `data-msg-id === SUBAGENT_PROMPT_ID`（契约 189）；
  * 2. 尾部窗口条数 = `SUBAGENT_TRANSCRIPT_WINDOW`，点「显示更早」再放一窗（契约 225）；
  * 3. 终态整段折成 `Worked for`，点开才还原过程行；
- * 4. 活动组摘要同为英文（`Explored N files`，@shared/toolPresentation 单一真源）；
+ * 4. 活动组摘要同为英文（单类别 `Read N files`；多类别折叠 `N tool calls`、展开
+ *    breakdown `N command(s) · N file(s) read`，@shared/toolPresentation 单一真源）；
  * 5. 长正文阈值一致：4000 平铺、4001 默认收起（@shared/subagentTranscript 单一真源）；
  * 6. 回执 + 任务书 → 结果摘要段不渲染（`shouldRenderSubagentResult` 单一真源），
  *    且非回执且未被转录覆盖时仍渲染（证明第 6 条不是「恒不渲染」的空断言）。
@@ -119,6 +120,14 @@ function readEntries(n: number): SubagentTranscriptEntry[] {
     output: 'ok',
     ts: i + 1,
   }));
+}
+
+/** 命令 + 读取：同一活动组的多类别摘要（折叠只报调用数，展开出完整分类）。 */
+function mixedEntries(): SubagentTranscriptEntry[] {
+  return [
+    { seq: 1, kind: 'tool_call', text: 'Read f1.ts', toolCallId: 'c1', toolKind: 'read', output: 'ok', ts: 1 },
+    { seq: 2, kind: 'tool_call', text: 'Bash npm test', toolCallId: 'c2', toolKind: 'execute', output: 'ok', ts: 2 },
+  ];
 }
 
 /** 单条正文 fixture（长度精确可控：阈值判据是 `>`，恰好 4000 不算超大）。 */
@@ -225,15 +234,33 @@ describe('跨端子代理转录语义 parity', () => {
     expect(mobile.textContent, '移动：展开后过程行缺失').toContain('f1.ts');
   });
 
-  it('活动组摘要同为英文口径（Explored N files）', async () => {
+  it('活动组摘要同为英文口径（Read N files）', async () => {
     const entries = readEntries(3);
 
     const desktop = await mount(<DesktopTranscriptBody entries={entries} closed={false} sessionId="parity" />);
     const mobile = await mount(<MobileTranscriptBody entries={toMobile(entries)} closed={false} taskId="parity" />);
 
     // 摘要来自 @shared/toolPresentation（双端同一实现），英文是引擎行为标注、不随界面语言变。
-    expect(desktop.textContent).toContain('Explored 3 files');
-    expect(mobile.textContent).toContain('Explored 3 files');
+    expect(desktop.textContent).toContain('Read 3 files');
+    expect(mobile.textContent).toContain('Read 3 files');
+  });
+
+  it('多类别活动组：折叠 2 tool calls，展开 breakdown 均为 1 command · 1 file read（双端同构）', async () => {
+    const entries = mixedEntries();
+
+    const desktop = await mount(<DesktopTranscriptBody entries={entries} closed={false} sessionId="parity" />);
+    const mobile = await mount(<MobileTranscriptBody entries={toMobile(entries)} closed={false} taskId="parity" />);
+
+    for (const [end, host] of [['desktop', desktop], ['mobile', mobile]] as const) {
+      expect(host.textContent, `${end}: 折叠摘要不是真实调用数`).toContain('2 tool calls');
+      expect(host.querySelector('[data-activity-breakdown]'), `${end}: 折叠态不应泄露分类`).toBeNull();
+      const summary = buttonWithText(host, '2 tool calls');
+      expect(summary, `${end}: 摘要按钮缺失`).toBeTruthy();
+      await click(summary!);
+      const breakdowns = host.querySelectorAll('[data-activity-breakdown]');
+      expect(breakdowns, `${end}: 展开后 breakdown 行数不为 1`).toHaveLength(1);
+      expect(breakdowns[0]!.textContent, `${end}: breakdown 文案不对`).toBe('1 command · 1 file read');
+    }
   });
 
   it('长正文阈值一致：4000 平铺、4001 默认收起（双端同构）', async () => {

@@ -21,7 +21,6 @@ const BUCKETS: Record<string, StorageCategoryId> = {
   changes: 'changes',
   pasted: 'pasted',
   'browser-profile': 'browser',
-  'vision-mcp': 'vision',
   logs: 'logs',
   skills: 'skills',
   scratch: 'scratch',

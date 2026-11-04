@@ -20,7 +20,6 @@ function settings(extra: Record<string, unknown> = {}): AppSettings {
     language: 'zh',
     themeMode: 'dark',
     notifications: { taskComplete: true, question: true, error: true },
-    vision: { enabled: false },
     browserUse: { enabled: false, mode: 'managed' },
     errorRetry: { enabled: false, maxAttempts: 3, initialDelayMs: 1000, maxDelayMs: 60_000, jitterRatio: 0.2 },
     remote: { enabled: false, relayUrl: 'wss://relay.example', hostId: 'host', hostSecretEncrypted: 'x'.repeat(64), devices: [] },
@@ -32,6 +31,13 @@ function settings(extra: Record<string, unknown> = {}): AppSettings {
 }
 
 describe('sanitizeRemotePublicPatch — 手机端可写字段白名单', () => {
+  it('旧手机包 POST 已移除的 vision 字段：静默忽略、不报错、不产生 vision 写入', () => {
+    const patch = sanitizeRemotePublicPatch({ language: 'en', vision: { enabled: true } }, settings());
+    expect(patch).not.toBeNull();
+    expect(patch?.language).toBe('en');
+    expect(Object.prototype.hasOwnProperty.call(patch, 'vision')).toBe(false);
+  });
+
   it('此前被静默丢弃的字段现在能写：主题/语言/币种/汇率/代码折叠', () => {
     const patch = sanitizeRemotePublicPatch(
       { mobileTheme: 'light', mobileLanguage: 'en', displayCurrency: 'cny', cnyRate: 7.34567, codeCollapseThreshold: 42 },
@@ -327,14 +333,6 @@ describe('settings.update — 模型展示黑名单增量写', () => {
     expect(current().opencodeHiddenModels).toEqual(['a/x']);
   });
 
-  it('antigravity 黑名单**不可写**（引擎冻结期：不新增任何 agy 写入面）', async () => {
-    const patch = sanitizeRemotePublicPatch({ antigravityHiddenModels: ['x'] }, settings());
-    expect(patch?.antigravityHiddenModels).toBeUndefined();
-    const { rpc, current } = harness(settings({ antigravityHiddenModels: ['agy/keep'] }));
-    await rpc.handle('settings.update', { antigravityHiddenModels: ['agy/hack'] }, ctx);
-    expect(current().antigravityHiddenModels).toEqual(['agy/keep']);
-  });
-
   it('★ 真变化才逐会话重推 runtime；同集合重放不推（幂等重放不该惊动全部会话）', async () => {
     const { rpc, pushRuntimeFor } = harness(settings({ opencodeHiddenModels: ['a/x'] }));
     // 重复提交同一集合 = 无变化 → 一次都不推。
@@ -523,7 +521,6 @@ describe('settings.update — 赛马默认配置', () => {
     for (const race of [
       { roles: { mystery: { engine: 'codex' } } },
       { defaultPreJudgeMode: 'sometimes' },
-      { roles: { racerA: { engine: 'antigravity' } } },
     ]) {
       await expect(rpc.handle('settings.update', { race }, ctx)).rejects.toMatchObject({ code: -32602 });
     }

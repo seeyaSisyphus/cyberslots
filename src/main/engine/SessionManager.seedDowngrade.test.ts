@@ -38,7 +38,7 @@ beforeEach(() => {
 
 function makeSM(): SessionManager {
   return new SessionManager(
-    { get: () => ({ cnyRate: 7.2, workspaceAutoTrust: true, workspaces: [], engineDefaults: {}, browserUse: { enabled: false }, computerUse: undefined, vision: { enabled: false, targets: [] }, mcpManager: false, mcpServers: [], errorRetry: { enabled: false }, notifications: { taskComplete: false, error: false } }) } as never,
+    { get: () => ({ cnyRate: 7.2, workspaceAutoTrust: true, workspaces: [], engineDefaults: {}, browserUse: { enabled: false }, computerUse: undefined, mcpManager: false, mcpServers: [], errorRetry: { enabled: false }, notifications: { taskComplete: false, error: false } }) } as never,
     {} as never,
     {} as never,
     {} as never,

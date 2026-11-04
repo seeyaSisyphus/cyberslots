@@ -7,10 +7,15 @@
  *
  * `repeat`：同一签名快照被折成一行时的次数（由 `collapseSnapshotRuns` 派生），
  * 仅在 >1 时于行尾渲染 `×N`；默认不传 → 与既有单条工具行逐字同形。
+ *
+ * **图片随行折叠**（2026-11-03 用户裁决）：`read_image` / `generate_image` / MCP
+ * 截图等带图工具已在活动组内（`joinsActivityGroup` 不再否决带图工具），缩略图
+ * 必须挂在本行的折叠区里 —— 默认收起时只有一行工具名，绝不再以正文兄弟块常驻
+ * 露出。有图但无文本明细时本行同样可展开（否则图无入口）。
  */
 import { useState } from 'react';
 
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { ChevronDown, ChevronRight, Image as ImageIcon } from 'lucide-react';
 
 import { fmtDurationShort } from '@shared/format';
 import { agentMessageDetail, toolLabel } from '@shared/turnFold';
@@ -32,11 +37,15 @@ export function ToolLine({ msg, repeat }: { msg: Extract<UnifiedMessage, { kind:
   // 照常展示引擎原文。解析不出时 agentMessageDetail 返回 undefined → 回退原文。
   const detail = agentMessageDetail(msg) ?? msg.content?.text;
   const matches = msg.content?.matches;
+  // 展开入口 = 文本明细 或 工具输出图片（带图行即使无文本也必须能点开看图）。
+  const imageCount = msg.content?.images?.length ?? 0;
+  const expandable = !!detail || imageCount > 0;
   return (
     <div className="text-ui">
       <button
-        onClick={() => detail && setOpen(!open)}
-        className={`group flex w-full items-baseline gap-2 text-left ${detail ? '' : 'cursor-default'}`}
+        onClick={() => expandable && setOpen(!open)}
+        aria-expanded={expandable ? open : undefined}
+        className={`group flex w-full items-baseline gap-2 text-left ${expandable ? '' : 'cursor-default'}`}
         style={{ minHeight: 20 }}
       >
         <RowIconSlot>
@@ -68,19 +77,33 @@ export function ToolLine({ msg, repeat }: { msg: Extract<UnifiedMessage, { kind:
             ×{repeat}
           </span>
         )}
-        {detail &&
+        {/* 常驻图片标识（折叠态也有）：图片折进行级折叠后，只靠 hover 才现的 chevron
+            等于「图不见了」。图标常显、张数 >1 才带数字（2026-11-03 红队 F2）。 */}
+        {imageCount > 0 && (
+          <span
+            data-tool-images={imageCount}
+            className="flex shrink-0 items-center gap-0.5 self-center font-mono text-[10.5px] leading-[20px] tabular-nums text-ink-faint/80"
+          >
+            <ImageIcon size={11} strokeWidth={2} aria-hidden />
+            {imageCount > 1 ? imageCount : null}
+            <span className="sr-only">{`${imageCount} ${imageCount === 1 ? 'image' : 'images'}`}</span>
+          </span>
+        )}
+        {expandable &&
           (open ? (
             <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
           ) : (
             <ChevronRight size={12} className="shrink-0 self-center text-ink-faint opacity-0 transition group-hover:opacity-100" />
           ))}
       </button>
-      <Collapsible open={open && !!detail}>
-        <pre className="ml-[6px] mt-1 max-h-56 overflow-auto whitespace-pre-wrap border-l-2 border-line pl-3.5 font-mono text-[11.5px] leading-5 text-ink-faint">
-          {detail}
-        </pre>
+      <Collapsible open={open && expandable}>
+        {detail && (
+          <pre className="ml-[6px] mt-1 max-h-56 overflow-auto whitespace-pre-wrap border-l-2 border-line pl-3.5 font-mono text-[11.5px] leading-5 text-ink-faint">
+            {detail}
+          </pre>
+        )}
+        <ToolImages images={msg.content?.images} />
       </Collapsible>
-      <ToolImages images={msg.content?.images} />
     </div>
   );
 }

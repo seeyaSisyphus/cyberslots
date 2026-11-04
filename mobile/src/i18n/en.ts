@@ -658,8 +658,6 @@ export const en: MobileTranslations = {
     'This mode comes to about {chars} characters (conservative 1 char ≈ 1 token; {pct} of the target window)',
   engineSwitchOverKeepProseDeclaredBudget:
     "Target window unknown: this mode uses a conservative {budget}-character declared budget (not the target window's capacity).",
-  engineSwitchOverKeepProseUpperBound:
-    "(This chat has history images: the precheck does not transcribe them, while the handover will add their descriptions into the same budget — so the number of tool outputs actually kept can only be lower than the count above. The divider after the switch reports the real figure.)",
   engineSwitchOverKeepProseNoWindow:
     "\"Keep all prose (trims early tool output)\" is unavailable this time: the target engine has not reported a context window, and this mode computes its cutoff from that window (no guessing). Let it run one turn in the target engine so it reports a window, or switch to an engine/model that already reports one.",
   engineSwitchTargetModelMissing:

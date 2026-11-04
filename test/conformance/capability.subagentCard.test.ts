@@ -4,7 +4,7 @@
  * ## 与既有能力面的关系
  *
  * `subagentCards` 面问「会不会出卡」；本包问「卡上字段映射对不对」。二者引擎集合
- * 完全重合，但本包是**字段级**：8 字段 × 7 引擎逐格断言（矩阵真源 =
+ * 完全重合，但本包是**字段级**：8 字段 × 6 引擎逐格断言（矩阵真源 =
  * `@shared/engineCapabilities` 的 `SUBAGENT_CARD_FIELDS`）。
  *
  * ## 验收口径（与六面同构，但按字段级矩阵逐格核）
@@ -25,7 +25,6 @@
  *     （model/stats 同帧取自该用例）
  *   · claude → `ClaudeAdapter.subagents.test.ts`「顶层 tool_use_result 结构化报告写入卡片 model/stats」
  *     （background 帧另取自 `ClaudeAdapter.test.ts`「异步派发分支投 background 标记 upsert…」）
- *   · antigravity → `AntigravityAdapter.subagentStep.test.ts`「派发帧带 bgTracking=detached；不带 background」
  *   · dsh → `DshAdapter.subagent.test.ts`「★ 结算后补「实际模型（engine 权威）」「逐回合过程」「自耗用量」，且只发一次 RPC」
  *     （父流帧序另取自同文件「★ 派发即出子代理卡…」；子会话投影形状取自真机探针 `.dev/probe-dsh-subagent-session.mjs`）
  *
@@ -46,7 +45,6 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { AntigravityAdapter } from '../../src/main/engine/antigravity/AntigravityAdapter';
 import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
 import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
 import { DshAdapter } from '../../src/main/engine/dsh/DshAdapter';
@@ -76,7 +74,7 @@ type CapabilityEngine = EngineId;
 /**
  * 引擎键集 = `EngineId`（`omp` 是 oh-my-pi 的唯一接入形态；旧 ACP 壳已移除）。
  */
-const ENGINES: readonly CapabilityEngine[] = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'];
+const ENGINES: readonly CapabilityEngine[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'];
 
 /** 子会话**实时流**桩：childId → 监听器（宿主 `subscribeSubagent` 的测试替身）。 */
 const childStreamListeners = new Map<string, (evt: unknown) => void>();
@@ -378,19 +376,6 @@ function makeClaude(): Probe {
   return { events, feed: (frame) => as.handleLine(JSON.stringify(frame)), dispose: () => adapter.dispose() };
 }
 
-/** antigravity：handleSubagentStep 私有入口（**同步**，无需 feed 包装）。 */
-function makeAgy(): Probe & { subagentStep(step: Json): void } {
-  const events: EngineEvent[] = [];
-  const adapter = new AntigravityAdapter({ cwd: process.cwd(), quietResumeFallback: true }, (e) => events.push(e));
-  const as = adapter as unknown as { handleSubagentStep(s: Json, t: number): void };
-  return {
-    events,
-    subagentStep: (step) => as.handleSubagentStep(step, 7),
-    feed: (frame) => as.handleSubagentStep(frame, 7),
-    dispose: () => adapter.dispose(),
-  };
-}
-
 // ================================================================ 逐引擎驱动
 
 /** 驱动一轮「开卡 + 任务书 + 过程流 + 结果」的最小帧序列（各家形状不同）。 */
@@ -460,13 +445,8 @@ async function drive(engine: CapabilityEngine): Promise<Probe> {
       p.feed(subagentProgress());
       return p;
     }
-    case 'antigravity': {
-      const p = makeAgy();
-      p.subagentStep({ step_index: 3, step_type: 'tool_use', subagent_info: { role: 'Explore', conversation_id: 'conv-1' }, tool_info: { name: 'invoke_subagent', parameters: { task: '盘点 shared 层' } } });
-      return p;
-    }
     default: {
-      // 不可达兜底（7 引擎都已在上方穷举；dsh 经 `driveHydratingDsh` 走完整补明细路径）。
+      // 不可达兜底（6 引擎都已在上方穷举；dsh 经 `driveHydratingDsh` 走完整补明细路径）。
       return makeKimi();
     }
   }
@@ -504,16 +484,6 @@ describe('conformance · 子代理卡字段（taskPrompt）', () => {
     const p = await drive('claude');
     expect(cardContent(p.events)?.taskPrompt).toBe('审一审');
     cover('claude.taskPrompt');
-    await p.dispose();
-  });
-
-  it('★ agy 如实不产 taskPrompt（任务文本经 content.text 承载，无截断旗标）', async () => {
-    const p = await drive('antigravity');
-    const c = cardContent(p.events);
-    // 任务文本在 content.text 里（不是 taskPrompt）—— 这是 agy 的如实映射形态。
-    expect(c?.taskPrompt).toBeUndefined();
-    expect(c?.taskPromptTruncated).toBeUndefined();
-    expect(c?.text).toBe('盘点 shared 层');
     await p.dispose();
   });
 
@@ -649,15 +619,6 @@ describe('conformance · 子代理卡字段（过程流 transcript）', () => {
     await p.dispose();
   });
 
-  it('★ agy 如实不产 progress.transcript（headless 不回传内部活动流）', async () => {
-    const p = await drive('antigravity');
-    const progress = cardContent(p.events)?.progress as Json | undefined;
-    expect(progress?.transcript).toBeUndefined();
-    // 但有进度行（固定派发文案）。
-    expect(typeof progress?.line).toBe('string');
-    await p.dispose();
-  });
-
   it('omp.subagentCardFields：卡字段映射逐格钉死', async () => {
     const p = makeOmp();
     p.feed(subagentLifecycle({ status: 'started' }));
@@ -691,15 +652,6 @@ describe('conformance · 子代理卡字段（结果落点 resultText）', () =>
     const p = await drive('kimi');
     expect(cardContent(p.events)?.text).toBe('完整报告');
     cover('kimi.resultText');
-    await p.dispose();
-  });
-
-  it('agy：派发任务文本落 content.text（派发回执形态）', async () => {
-    const p = await drive('antigravity');
-    const c = cardContent(p.events);
-    expect(c?.text).toBe('盘点 shared 层');
-    expect(c?.receipt).toBe(true);
-    cover('antigravity.resultText');
     await p.dispose();
   });
 
@@ -746,8 +698,8 @@ describe('conformance · 子代理卡字段（结果落点 resultText）', () =>
   });
 
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    // resultText 的 native 引擎 = 七家产卡者（本包已覆盖 kimi/agy/claude/codex/opencode/omp/dsh）。
-    expect(nativesOf('resultText')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh']);
+    // resultText 的 native 引擎 = 六家产卡者（本包已覆盖 kimi/claude/codex/opencode/omp/dsh）。
+    expect(nativesOf('resultText')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh']);
   });
 
   it('★ 变异自检：结果为空串却当作有结果必须判红', () => {
@@ -888,15 +840,6 @@ describe('conformance · 子代理卡字段（后台 / 跟踪能力）', () => {
     await cl.dispose();
   });
 
-  it('★ agy：bgTracking=detached 且**刻意不打** background（无终态通道，兜底收尾是它的收尾路径）', async () => {
-    const p = await drive('antigravity');
-    const c = cardContent(p.events);
-    expect(c?.bgTracking).toBe('detached');
-    expect(c?.background).toBeUndefined();
-    cover('antigravity.bgTracking');
-    await p.dispose();
-  });
-
   it('omp.subagentCardFields：卡字段映射逐格钉死', async () => {
     const p = await drive('omp');
     // RPC 有**真终态事件**（subagent_lifecycle terminal + agent_end{isTerminal} +
@@ -914,15 +857,15 @@ describe('conformance · 子代理卡字段（后台 / 跟踪能力）', () => {
     await done.dispose();
   });
 
-  it('★ 声明 native 的引擎必须都在本面覆盖（bgTracking：agy + dsh）', () => {
+  it('★ 声明 native 的引擎必须都在本面覆盖（bgTracking：dsh）', () => {
     // dsh 的 `mode:'unknown'` 子代理无已知终态通道 → 如实标 detached（本包 dsh 锚点已覆盖）。
     // omp 有真终态通道 → 缺省即 live（**不打** detached 标），故不进 bgTracking 名单。
-    expect(nativesOf('bgTracking')).toEqual(['antigravity', 'dsh']);
+    expect(nativesOf('bgTracking')).toEqual(['dsh']);
     expect(nativesOf('background')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh']);
   });
 
   it('★ 变异自检：给无终态通道的卡打 background 必须判红', () => {
-    // agy 的如实形态是 {receipt, bgTracking:'detached'}；打成 background 会让卡永远转圈。
+    // 无终态通道的卡如实形态是 {receipt, bgTracking:'detached'}；打成 background 会让卡永远转圈。
     expect({ receipt: true, bgTracking: 'detached' }).not.toEqual({ receipt: true, bgTracking: 'detached', background: true });
   });
 });
@@ -1076,7 +1019,7 @@ describe('conformance · 子代理卡字段（角色 agentType / 模型 model）
  * 每引擎一条**锚点用例**：标题逐字登记在 `SUBAGENT_CARD_FIELDS` 的 `anchor.title`，
  * 由门禁 `anchorExists` 核对存在性（`NATIVE_ANCHOR_MISSING`）。
  *
- * 它与上面按字段分组的断言**互补**：上面的 `describe` 按字段横切（逐字段核七家），
+ * 它与上面按字段分组的断言**互补**：上面的 `describe` 按字段横切（逐字段核六家），
  * 这里按引擎纵切（一条用例覆盖该引擎的整行字段矩阵，即该引擎「该产的都产了、
  * 该没有的都没有」）。两条线都要有 —— 只有横切会漏「某引擎整行没被任何用例驱动」，
  * 只有纵切会漏「某字段在所有引擎上都没核」。
@@ -1139,22 +1082,6 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
     expect(after.model).toBe('p1/gpt-x');
     // 总上行 600（含缓存 100）+ 输出 23 —— 与父路 `inputTokens 含 cached` 同口径。
     expect((after.stats as Json).totalTokens).toBe(623);
-    await p.dispose();
-  });
-
-  it('antigravity.subagentCardFields：卡字段映射逐格钉死（最小字段集 + detached）', async () => {
-    const p = await drive('antigravity');
-    const c = cardContent(p.events)!;
-    // 产：text（任务文本）/ receipt / bgTracking=detached / progress.line。
-    expect(c.text).toBe('盘点 shared 层');
-    expect(c.receipt).toBe(true);
-    expect(c.bgTracking).toBe('detached');
-    expect(typeof (c.progress as Json).line).toBe('string');
-    // 不产：taskPrompt / transcript / subagent.* / stats / **background**（刻意不打）。
-    expect(c.taskPrompt).toBeUndefined();
-    expect((c.progress as Json).transcript).toBeUndefined();
-    expect(c.subagent).toBeUndefined();
-    expect(c.background).toBeUndefined();
     await p.dispose();
   });
 
@@ -1241,13 +1168,13 @@ describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
     expect(/stats:\s*\{\s*totalTokens:\s*detail\.totalTokens\s*\}/.test(src)).toBe(true);
   });
 
-  it('★ 穷举：字段表 7 引擎 × 8 字段无空格，且与面级 native 集合一致', () => {
+  it('★ 穷举：字段表 6 引擎 × 8 字段无空格，且与面级 native 集合一致', () => {
     for (const e of ENGINES) {
       for (const f of SUBAGENT_CARD_FIELD_IDS) {
         expect(SUBAGENT_CARD_FIELDS[e][f], `${e}.${f} 无声明`).toBeTruthy();
       }
     }
-    // 面级 native 的引擎（七家都产子代理卡）与字段表「至少有字段产」的引擎集合一致。
+    // 面级 native 的引擎（六家都产子代理卡）与字段表「至少有字段产」的引擎集合一致。
     const withFields = ENGINES.filter((e) =>
       SUBAGENT_CARD_FIELD_IDS.some((f) => SUBAGENT_CARD_FIELDS[e][f].state === 'native'),
     );

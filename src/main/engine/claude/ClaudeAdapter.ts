@@ -3,7 +3,7 @@
  * bidirectional stream-json mode over stdio and translates its NDJSON
  * event stream into engine-agnostic `EngineEvent`s.
  *
- * 与 antigravity headless（每回合一进程）不同：Claude Code 的
+ * 与 headless 引擎（每回合一进程）不同：Claude Code 的
  * `--input-format stream-json --output-format stream-json` 是「常驻进程 +
  * 多回合」模型，一个进程活到会话关闭，逐条 user 消息驱动一个回合，
  * 每回合以一条 `result` 事件收尾。协议要点（scripts/probe-claude.mjs 实测，
@@ -1961,7 +1961,7 @@ export class ClaudeAdapter implements EngineAdapter {
     for (const raw of Array.isArray(ev.tools) ? ev.tools : []) {
       const name = typeof raw === 'string' ? raw : str((raw as Record<string, unknown> | null)?.name);
       // MCP 工具（mcp__<server>__<tool>）是用户配置/会话动态项，不是上游新增内置工具；
-      // 本应用自己还会注入 browser/computer/vision 的 MCP server —— 逐工具报会永久误报。
+      // 本应用自己还会注入 browser/computer 的 MCP server —— 逐工具报会永久误报。
       if (!name || name.startsWith('mcp__')) continue;
       if (!KNOWN_CLAUDE_TOOLS.has(name)) this.recordSurfaceDrift(`init.tools:+${name}`);
     }

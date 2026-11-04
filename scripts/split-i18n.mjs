@@ -64,7 +64,6 @@ const GROUP_TO_DOMAIN = new Map([
   ['—— One-Man Army ——', 'mission'],
   ['—— 赛马（Race）——', 'race'],
   ['—— 引擎简介 / 非原生工作区提示（EngineIcon）——', 'engine'],
-  ['—— Antigravity 账号切换弹窗 ——', 'engine'],
   ['—— opencode 模型选择器 ——', 'engine'],
   ['—— 定时任务（ScheduledView）——', 'scheduled'],
   ['—— 工作区面板 / 文件预览 / diff / 文件树 ——', 'files'],

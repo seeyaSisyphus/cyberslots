@@ -26,15 +26,14 @@
 | BP-ENG-007 | 引擎重试「恢复」被任意同域帧清除，迟到旧帧假报 recovered | 1 | engine | 恢复只认当前链身份帧（`step.started` 的 assistantMessageID / `execution.succeeded`） | ✅ 单测锚点 | 2026-10-26 |
 | BP-ENG-008 | 自动压缩把摘要调用 usage 当上下文水位，占用环显示虚高 | 2 | engine | 水位取 `result.estimatedTokensAfter`，字段缺失保留原值不伪造 | ✅ 单测锚点 | 2026-10-29 |
 | BP-ENG-009 | 适配器构造被 `as any` 工厂半迁移，host/emit 错位致引擎起步即抛 | 1 | engine | 装配回唯一真源、参数逐位对齐；`as any` 构造由装配守卫拦截 | ✅ 静态守卫 | 2026-10-30 |
+| BP-ENG-010 | 后台派发未入共享账本，跨端徽标缺失且空闲回收误杀在跑子代理 | 1 | engine | 派发即 keyed register、终态 keyed settle；子会话终态只作宽限兜底 | ✅ 单测锚点 | 2026-11-03 |
 | BP-SHARED-001 | 按码元截断劈开 UTF-16 代理对，孤立代理项毒死 codex 整行 | 1 | shared | 走 `@shared/text` 的 `cutEnd`/`cutText`/`cutTail`；侧车成对写出 | ✅ 契约 456 | 2026-10-30 |
 | BP-RACE-001 | 双端赛马终局/续跑判据各自手写，同一场次两端结论相反 | 1 | race | 判据收口 `@shared/race` + `raceRoleState` | ✅ 契约 250 | 2026-10-22 |
 | BP-RACE-002 | 墙钟/负载敏感断言在满载或插桩下随机假红，CI 红得没有信息量 | 5 | race | 假时钟/固定时间戳 + 墙钟断言取区间 + 显式 ≥60s 预算与有界轮询 | ✅ 单测锚点 | 2026-11-02 |
-| BP-BROWSER-001 | 工具服务 body 上限按域不同，vision dataUrl 被 64KB 拦截 | 1 | browser | 每域 `maxBodyBytes`（vision 32MB / 其余 64KB） | ✅ 单测锚点 | 2026-10-22 |
 | BP-BROWSER-002 | 串行化 registry 的 transition 内重入自身，失败清理变永久死锁 | 1 | browser | 失败清理走 `stopCurrent`，禁止 transition 内重入；补 start reject 重试用例 | ✅ 单测锚点 | 2026-10-26 |
 | BP-BROWSER-003 | response 先到 request 迟到被误判重定向，响应面被清空 | 1 | browser | `partial` + 无 `redirectResponse` 走同跳补全，不递增 hop | ✅ 单测锚点 | 2026-10-26 |
 | BP-BROWSER-004 | 重定向同 requestId 只按 id 记结束/正文，新 hop 继承旧状态 | 1 | browser | 结束标记与异步回填按 `(id,hop)`，续跳整幅替换 | ✅ 单测锚点 | 2026-10-26 |
 | BP-REMOTE-001 | 单次 WebSocket 瞬断被当成线路持续不可用，自动换腿抢跑切备用 | 2 | remote | 探测胜者先挂起 + 3.5s/12s 恢复窗口确认失败后才换腿 | ✅ 单测锚点 | 2026-10-26 |
-| BP-UI-001 | early return/条件块内调用 Hook，React #310 整树黑屏 | 1 | ui | Hook 顶层无条件执行 + `hooks-guard` | ✅ 静态守卫 | 2026-08-27 |
 | BP-PROC-001 | 门禁 selftest 写了但没接进 CI，门禁瞎了没人知道 | 3 | process | run-gates 派生式可达性判据 + 摘除反例 | ✅ 静态守卫 | 2026-10-22 |
 | BP-PROC-002 | 棘轮门禁只比数量，等量替换（修一条新增一条）永远不报警 | 1 | process | 基线保存稳定身份键（非行号），新增身份即红、删除允许收紧，补等量替换反例 | ✅ selftest | 2026-10-26 |
 | BP-PROC-004 | 提交前未在 HEAD 快照跑类型检查：漏带被依赖模块 / 空值解引用 | 2 | process | 提交前对 `git archive HEAD` 跑四配置 tsc（工作区绿 ≠ HEAD 绿）；可选字段一律可选链 | ✅ 手工锚点 | 2026-10-29 |
@@ -54,4 +53,4 @@
 
 | ID | 症状 | 次数 | 归档日期 | 备注 |
 |---|---|---|---|---|
-| — | — | — | — | — |
+| BP-UI-001 | early return/条件块内调用 Hook，React #310 整树黑屏 | 1 | 2026-11-03 | `hooks-guard` 静态门禁长期覆盖（2026-08-27 至今未复发），已由门禁永久拦截 |

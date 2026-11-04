@@ -65,7 +65,7 @@ interface DiffEvent extends ShadowGitEvent {
 /** GC 事件。 */
 interface GcEvent extends ShadowGitEvent {
   scope: 'gc';
-  phase: 'projectRefs' | 'createRefs' | 'prune' | 'finish';
+  phase: 'main' | 'projectRefs' | 'createRefs' | 'prune' | 'finish';
   keptRefs?: number;
   beforeBytes?: number;
   afterBytes?: number;

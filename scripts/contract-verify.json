@@ -230,7 +230,17 @@
         "mobile/src/pages/SessionPage.tsx"
       ]
     },
-    "508": {
+    "509": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/components/SessionCard.homeRefine.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/SessionCard.tsx",
+        "mobile/src/pages/HomePage.tsx"
+      ]
+    },
+    "510": {
       "kind": "invariant",
       "verify": [
         "src/renderer/src/components/MessageItem.canUndo.test.tsx",

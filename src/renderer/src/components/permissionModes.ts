@@ -13,13 +13,9 @@
 import { useCallback } from 'react';
 
 import { permissionModesFor } from '@shared/permissionModes';
-import type { EngineId, PermissionMode } from '@shared/types';
+import type { PermissionMode } from '@shared/types';
 
 import { useChatStore } from '../store/chatStore';
-
-/** 无交互式审批、`default` 档不可用的引擎（antigravity headless）。Record 表而非
- *  engine 字面量比较（契约 311/450）。 */
-const NO_MANUAL_APPROVAL_ENGINES: Partial<Record<EngineId, true>> = { antigravity: true };
 
 export interface PermissionModesView {
   /** 引擎声明的可选档位（未声明 = 全量兜底）。 */
@@ -28,11 +24,9 @@ export interface PermissionModesView {
   current: PermissionMode;
   /** 是否渲染权限入口：只有一档 = 没有可切换的权限面（Pi）。 */
   visible: boolean;
-  /** 该档是否被引擎形态禁用（antigravity 的 default）。 */
-  isDisabled: (mode: PermissionMode) => boolean;
   /** 选中指定档位（运行中切换会弹生效说明）。 */
   select: (mode: PermissionMode) => void;
-  /** 加号菜单的循环切换（antigravity 跳过 default）。 */
+  /** 加号菜单的循环切换。 */
   cycle: () => void;
 }
 
@@ -51,28 +45,23 @@ export function usePermissionModes(sessionId: string): PermissionModesView {
   const rawCurrent = ui?.modes.current ?? 'default';
   const current = options.includes(rawCurrent) ? rawCurrent : (options[0] ?? 'default');
   const visible = options.length > 1;
-  const noManual = !!engine && NO_MANUAL_APPROVAL_ENGINES[engine] === true;
-
-  const isDisabled = useCallback((mode: PermissionMode) => noManual && mode === 'default', [noManual]);
 
   const select = useCallback(
     (mode: PermissionMode) => {
-      if (isDisabled(mode)) return;
       if (effectBusy && mode !== current) {
         useChatStore.getState().raiseSettingEffectNotice(engine, 'permission');
       }
       void setMode(mode);
     },
-    [current, effectBusy, engine, isDisabled, setMode],
+    [current, effectBusy, engine, setMode],
   );
 
   const cycle = useCallback(() => {
-    const opts = noManual ? options.filter((m) => m !== 'default') : options;
-    if (opts.length <= 1) return;
-    const idx = opts.indexOf(current);
-    const next = opts[(idx + 1) % opts.length]!;
+    if (options.length <= 1) return;
+    const idx = options.indexOf(current);
+    const next = options[(idx + 1) % options.length]!;
     select(next);
-  }, [current, noManual, options, select]);
+  }, [current, options, select]);
 
-  return { options, current, visible, isDisabled, select, cycle };
+  return { options, current, visible, select, cycle };
 }

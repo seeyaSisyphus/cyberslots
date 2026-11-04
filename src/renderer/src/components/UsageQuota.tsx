@@ -10,12 +10,12 @@ import { CalendarDays, CircleGauge, Clock } from 'lucide-react';
 import { Tip } from './Tip';
 
 
-import type { AgyActiveQuota, OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, QuotaProviderId, UsageStatsResult } from '@shared/types';
+import type { OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, QuotaProviderId, UsageStatsResult } from '@shared/types';
 import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
 import { useMenuAnimation, MENU_SWAP_MS } from '../hooks/useMenuAnimation';
 import { BrandSpinner } from './brand';
-import { agyWindowLabel, useT, type MsgKey } from '../i18n';
+import { useT, type MsgKey } from '../i18n';
 
 export const QUOTA_LABELS: Record<QuotaProviderId, string> = {
   kimi: 'Kimi',
@@ -32,14 +32,12 @@ function utilColor(u: number): string {
   return 'text-ok';
 }
 
-/** 剩余百分比 → 颜色（与 Antigravity 切号弹窗一致：>30 绿 / 10–30 橙 / <10 红）。 */
+/** 剩余百分比 → 颜色（>30 绿 / 10–30 橙 / <10 红）。 */
 function remainColor(remain: number): string {
   if (remain > 30) return 'text-ok';
   if (remain > 10) return 'text-warn';
   return 'text-err';
 }
-
-/** Antigravity 分组名已在主进程归一为时间窗标签（5小时/7天），直接展示。 */
 
 function currencySymbol(c: string): string {
   if (c === 'CNY' || c === 'RMB') return '¥';
@@ -74,30 +72,6 @@ export function useProviderQuotas(active: boolean): {
     if (active) refresh();
   }, [active, refresh]);
   return { quotas, refreshing, refresh };
-}
-
-/** 当前活动 Antigravity 账号的额度（只 1 次往返，与切号弹窗扫全账号解耦）。
- *  undefined = 加载中；无活动账号时 email 为空（渲染侧据此隐藏行，同 providerQuota 只显已配置供应商）。 */
-export function useActiveAgyQuota(active: boolean): {
-  quota: AgyActiveQuota | undefined;
-  refreshing: boolean;
-  refresh: (force?: boolean) => void;
-} {
-  const [quota, setQuota] = useState<AgyActiveQuota | undefined>(undefined);
-  const [refreshing, setRefreshing] = useState(false);
-  const refresh = useCallback((force = false): void => {
-    setRefreshing(true);
-    const minSpin = new Promise((r) => setTimeout(r, 600));
-    const query = window.cyberslots
-      .agyActiveQuota(force)
-      .then(setQuota)
-      .catch(() => setQuota({ ok: false, groups: [], queriedAt: Date.now() }));
-    void Promise.all([query, minSpin]).finally(() => setRefreshing(false));
-  }, []);
-  useEffect(() => {
-    if (active) refresh();
-  }, [active, refresh]);
-  return { quota, refreshing, refresh };
 }
 
 /** omp 全部 Google 账号的 Claude 系列余量（`omp usage --json`）。
@@ -190,7 +164,7 @@ function groupWindowsByChannel(windows: OmpQuotaWindow[]): AccountChannelGroup[]
 
 /** omp Claude 余量行：全量列出所有已登录 Google 账号，每账号 email + 时间窗余量。
  *  5h 用 Clock 图标，7d 用 CalendarDays 图标视觉区分。
- *  JSX 与 AgyQuotaRow 完全同构（供应商名列宽 / 窗口标签 / 百分比 / 倒计时成列对齐）。 */
+ *  JSX 与 QuotaRow 完全同构（供应商名列宽 / 窗口标签 / 百分比 / 倒计时成列对齐）。 */
 export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }): JSX.Element {
   const t = useT();
   return (
@@ -261,7 +235,7 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
   );
 }
 
-/** omp 账号卡片网格（大窗专用）：每个账号一张卡，风格与设置页 Antigravity 账号卡片完全一致。
+/** omp 账号卡片网格（大窗专用）：每个账号一张卡。
  *  有余量账号 border-accent/50，耗尽账号 border-line。resetsAt → countdown 字符串。
  *  5h/7d 用不同图标（Clock / CalendarDays）+ 标签色区分。
  *  仅 1 个 window 时内部单列排布，消除右侧空白。 */
@@ -446,81 +420,6 @@ export function QuotaRow({ q, roomy }: { q: ProviderQuotaInfo; roomy?: boolean }
   );
 }
 
-/** 当前活动 Antigravity 账号行：首行显账号邮箱，下方列 Claude 组的
- *  5小时/7天额度剩余量（Gemini 组及分组名已在主进程数据源裁掉）。
- *  roomy = 大窗宽松排版，缺省为悬浮小窗紧凑排版。
- *  布局与 QuotaRow 完全同构：外层 flex items-center，邮箱 + 额度行收进右侧
- *  同一个纵向容器，标题相对右侧全部行纵向居中（与 kimi/minimax 一致）；
- *  供应商名列宽、时间窗标签/百分比/倒计时列宽复用同一套尺寸，右侧容器起点
- *  即名列宽 + 行内 gap，保证跨供应商纵向成列。
- *  百分比为“剩余”语义（区别于 kimi/minimax 的“已用”），故显式加“剩”前缀。 */
-export function AgyQuotaRow({ data, roomy }: { data: AgyActiveQuota; roomy?: boolean }): JSX.Element {
-  const t = useT();
-  return (
-    <div className={`flex items-center ${roomy ? 'gap-5 text-ui leading-7' : 'gap-2 text-[11.5px] leading-5'}`}>
-      <span className={`shrink-0 font-medium text-ink-soft ${roomy ? 'w-24' : 'w-[68px]'}`}>Antigravity</span>
-      {/* 邮箱 + 额度行收进同一个纵向容器 — 标题与 QuotaRow 一样相对右侧全部行纵向居中；
-          容器起点 = 名列宽 + 行内 gap，与原 indent 缩进位置一致，额度行列对齐不变。 */}
-      <div className="min-w-0 flex-1">
-        {data.email ? (
-          <Tip content={data.email} side="bottom">
-            <div className="truncate text-ink-faint">
-              {data.email}
-            </div>
-          </Tip>
-        ) : null}
-        {!data.ok ? (
-          <Tip content={data.error} side="bottom">
-            <div className="truncate text-ink-faint">
-              {t('quotaFailed')}
-            </div>
-          </Tip>
-        ) : data.groups.length > 0 ? (
-          <div className={`flex min-w-0 ${roomy ? 'flex-wrap items-center gap-x-8 gap-y-0.5' : 'flex-col gap-1'}`}>
-            {data.groups.map((g) => {
-              const remain = Math.max(0, Math.round(100 - g.utilization));
-              const cd = countdown(g.resetsInSeconds ? Date.now() + g.resetsInSeconds * 1000 : undefined);
-              return roomy ? (
-                /* 宽松模式：与 QuotaRow 同宽成列（w-52 块 + w-12/w-12 子列，百分比右对齐） */
-                <span key={g.group} className="flex w-52 items-center whitespace-nowrap">
-                  <span className="w-14 text-ink-faint">{agyWindowLabel(t, g.group)}</span>
-                  <span className={`w-12 text-right font-semibold tabular-nums ${remainColor(remain)}`}>
-                    <span className="text-[0.85em] font-normal text-ink-faint">{t('quotaLeft')}</span>
-                    {remain}%
-                  </span>
-                  {cd && (
-                    <span className="ml-2 flex items-center gap-0.5 text-ink-faint">
-                      <Clock size={12} className="shrink-0 translate-y-[1.5px] self-center" />
-                      {cd}
-                    </span>
-                  )}
-                </span>
-              ) : (
-                /* 紧凑模式（悬浮小窗）：与 QuotaRow 同宽成列（w-11/w-11 子列，百分比右对齐） */
-                <span key={g.group} className="flex items-center whitespace-nowrap">
-                  <span className="w-[52px] text-ink-faint">{agyWindowLabel(t, g.group)}</span>
-                  <span className={`w-11 text-right font-semibold tabular-nums ${remainColor(remain)}`}>
-                    <span className="text-[0.85em] font-normal text-ink-faint">{t('quotaLeft')}</span>
-                    {remain}%
-                  </span>
-                  {cd && (
-                    <span className="ml-1.5 flex items-center gap-0.5 text-ink-faint">
-                      <Clock size={10} className="shrink-0 translate-y-[1.5px] self-center" />
-                      {cd}
-                    </span>
-                  )}
-                </span>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="text-ink-faint">—</div>
-        )}
-      </div>
-    </div>
-  );
-}
-
 // ------------------------------------------------------ sidebar flyout
 
 /** 侧栏底部用量入口：悬浮展示今日用量精简小窗（请求次数 + 总/上行/下行
@@ -538,8 +437,6 @@ export function UsageQuickButton(): JSX.Element {
   const lastFetchTs = useRef(0);
   const fetchingRef = useRef(false);
   const { quotas } = useProviderQuotas(open);
-  // Antigravity 余量已暂隐藏：不再拉取当前活动账号额度（恢复时取消注释并加回显示条件/行）
-  // const { quota: agyQuota } = useActiveAgyQuota(open);
   // omp 余量已从小窗移除（账号太多占满空间）——大窗（UsageView）仍展示完整列表
 
   useEffect(() => () => {
@@ -641,14 +538,12 @@ export function UsageQuickButton(): JSX.Element {
             </div>
           ) : quotas.length > 0 ? (
             <div className="mt-2.5 flex flex-col gap-2 border-t border-line pt-2.5">
-              {/* 排序：时间窗额度类（kimi/minimax）→ Antigravity → 余额类（deepseek）垫底 */}
+              {/* 排序：时间窗额度类（kimi/minimax）→ 余额类（deepseek）垫底 */}
               {quotas
                 .filter((q) => q.provider !== 'deepseek')
                 .map((q) => (
                   <QuotaRow key={q.provider} q={q} />
                 ))}
-              {/* Antigravity 余量行（暂隐藏）：当前活动 agy 账号 + Claude 组 5小时/7天剩余量
-                  {agyQuota?.email && <AgyQuotaRow data={agyQuota} />} */}
               {quotas
                 .filter((q) => q.provider === 'deepseek')
                 .map((q) => (

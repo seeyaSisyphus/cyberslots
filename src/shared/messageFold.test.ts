@@ -630,18 +630,18 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
 
 describe('foldMessages · 原 applyEnvelope 包裹层分支', () => {
   it('text.delta planDoc 提升：planMode + planStreamsAsText 引擎 + 像文档', () => {
-    // antigravity 是 planStreamsAsText=true 的引擎
+    // dsh 是 planStreamsAsText=true 的引擎
     const long = '# 方案\n\n- 要点一\n- 要点二';
-    const out = fold([], { type: 'text.delta', turnId: 1, text: long }, { ...ctx, planMode: true, engine: 'antigravity' });
+    const out = fold([], { type: 'text.delta', turnId: 1, text: long }, { ...ctx, planMode: true, engine: 'dsh' });
     expect((out[0] as { planDoc?: boolean }).planDoc).toBe(true);
     // codex 走原生计划通道，正文流不提升
     const no = fold([], { type: 'text.delta', turnId: 1, text: long }, { ...ctx, planMode: true, engine: 'codex' });
     expect((no[0] as { planDoc?: boolean }).planDoc).toBeFalsy();
     // 裸 JSON 不提升
-    const json = fold([], { type: 'text.delta', turnId: 1, text: '{"tool":1}' }, { ...ctx, planMode: true, engine: 'antigravity' });
+    const json = fold([], { type: 'text.delta', turnId: 1, text: '{"tool":1}' }, { ...ctx, planMode: true, engine: 'dsh' });
     expect((json[0] as { planDoc?: boolean }).planDoc).toBeFalsy();
     // 非 planMode 不提升
-    const off = fold([], { type: 'text.delta', turnId: 1, text: long }, { ...ctx, planMode: false, engine: 'antigravity' });
+    const off = fold([], { type: 'text.delta', turnId: 1, text: long }, { ...ctx, planMode: false, engine: 'dsh' });
     expect((off[0] as { planDoc?: boolean }).planDoc).toBeFalsy();
   });
 
@@ -665,6 +665,19 @@ describe('foldMessages · 原 applyEnvelope 包裹层分支', () => {
   it('system.notice：落 turnId=-1 的系统消息', () => {
     const out = fold([], { type: 'system.notice', turnId: 3, text: 'MCP 降级' }, ctx);
     expect(out[0]).toMatchObject({ kind: 'system', turnId: -1, text: 'MCP 降级' });
+  });
+
+  it('★ system.notice：引擎内部工具面状态回显（xd://: mounted）不落库 —— 跨引擎兜底', () => {
+    const mounted =
+      'xd://: mounted mcp__chrome_devtools_click, mcp__chrome_devtools_close_page, ' +
+      'mcp__chrome_devtools_drag, mcp__chrome_devtools_emulate';
+    const seed = [user('u1', 1, '你好')];
+    // 同一会话反复恢复（idle-sweep 后每次重建都重发）→ 一条都不追加，返回原数组。
+    expect(fold(seed, { type: 'system.notice', turnId: -1, text: mounted }, ctx)).toBe(seed);
+    expect(fold(seed, { type: 'system.notice', turnId: -1, text: 'xd://: unmounted mcp__a' }, ctx)).toBe(seed);
+    // 普通公告照旧追加（判据只认引擎回显前缀，不误伤会话公告）。
+    const kept = fold(seed, { type: 'system.notice', turnId: -1, text: 'MCP 注入面降级' }, ctx);
+    expect(kept).toHaveLength(2);
   });
 
   it('modes.update：plan→build 标记 planExitRequestId 卡已实施；build→plan 不动', () => {
@@ -743,7 +756,6 @@ describe('planDoc 工具件（从渲染层迁入）', () => {
     expect(planStreamsAsText('omp')).toBe(false);
     expect(planStreamsAsText('codex')).toBe(false);
     expect(planStreamsAsText('dsh')).toBe(true);
-    expect(planStreamsAsText('antigravity')).toBe(true); // 冻结，保持原行为
     expect(planStreamsAsText(undefined)).toBe(true);
   });
 
@@ -755,8 +767,6 @@ describe('planDoc 工具件（从渲染层迁入）', () => {
     for (const e of Object.keys(PLAN_MODE_SUPPORT) as (keyof typeof PLAN_MODE_SUPPORT)[]) {
       const face = ENGINE_CAPABILITIES[e]?.planStream;
       if (face?.state !== 'unsupported') continue;
-      // 冻结的 antigravity 不纳入本次收口（其计划通道未核查，保持原行为）。
-      if (e === 'antigravity') continue;
       expect(planStreamsAsText(e), `${e}: planStream=unsupported 却未开正文兜底`).toBe(true);
     }
   });
@@ -769,7 +779,7 @@ describe('planDoc 工具件（从渲染层迁入）', () => {
     // 必须保持 true，否则计划模式只剩待办行条、拿不到方案正文卡。
     expect(ENGINE_CAPABILITIES.opencode.planStream.state).toBe('native');
     expect(planStreamsAsText('opencode')).toBe(true);
-    // 行为验证：planMode + 像文档的正文 → 仍提升为 planDoc（与既有 antigravity 用例同形状）。
+    // 行为验证：planMode + 像文档的正文 → 仍提升为 planDoc（与 dsh 用例同形状）。
     const long = '# 方案\n\n- 先做 A\n- 再做 B';
     const out = fold([], { type: 'text.delta', turnId: 1, text: long }, { ...ctx, planMode: true, engine: 'opencode' });
     expect((out[0] as { planDoc?: boolean }).planDoc).toBe(true);

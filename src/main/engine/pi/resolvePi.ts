@@ -430,7 +430,7 @@ export function piAgentDir(): string {
  *  用户仓库里落文件）。官方文档明示扩展可在**当前会话**注册服务器且「不保存」
  *  （`docs/extensions.md#mcp-servers`）——这正是本程序需要的 per-session 注入面。
  *
- *  ⚠ 只注册 CyberSlots 自己的 browser/computer/vision 工具服务；**不注入任何审批/
+ *  ⚠ 只注册 CyberSlots 自己的 browser/computer 工具服务；**不注入任何审批/
  *  权限扩展**（Pi 核心没有权限面，用扩展假装有会改变用户项目里 pi 的安全语义）。 */
 const MCP_EXTENSION_FILE = 'cyberslots-mcp.mjs';
 /** 服务器配置经环境变量传入（扩展与宿主同一进程，env 是最小通道）。 */
@@ -470,7 +470,7 @@ export default function cyberslotsMcp(pi) {
   }
   // 官方要求：registration 不保存 —— 每次 extension load / runtime 重建（clone /
   // switch_session / reload）都必须重新注册，否则原生 fork 后源会话的工具全部消失。
-  // **逐条 catch**：一个非法用户条目不能让后面的内置 browser/computer/vision 也注册不上；
+  // **逐条 catch**：一个非法用户条目不能让后面的内置 browser/computer 也注册不上；
   // 全部尝试后聚合抛错（Pi 报 extension_error，本端映射为系统公告 + compatAudit）。
   const failures = [];
   for (const [name, config] of Object.entries(servers)) {

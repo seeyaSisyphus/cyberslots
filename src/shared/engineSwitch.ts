@@ -35,14 +35,14 @@ export function fullHandoverBlocked(
 }
 
 /** 全量档是否走原生交接（文件级 encode 或协议级延迟注入）。
- *  判据 = 预检 `nativeCapable`（已含 codec + available() + 非视觉桥 + 有历史 + 有目标模型）
- *  再叠加 fork 侧才成立的两项。**刻意不看 tier**：HEAD 的 `tier !== 'over'` 会让原生
+ *  判据 = 预检 `nativeCapable`（已含 codec + available() + 有历史 + 有目标模型）
+ *  再叠加 fork 侧才成立的项。**刻意不看 tier**：HEAD 的 `tier !== 'over'` 会让原生
  *  超窗档回落文本种子，而那条路必撞文本种子可投递闸门。 */
 export function useNativeHandover(
   plan: Pick<EngineSwitchPlan, 'nativeCapable'>,
-  opts: { mode: EngineSwitchHandoverMode; visionBridged: boolean; hasHistory: boolean },
+  opts: { mode: EngineSwitchHandoverMode; hasHistory: boolean },
 ): boolean {
-  return opts.mode === 'full' && plan.nativeCapable === true && !opts.visionBridged && opts.hasHistory;
+  return opts.mode === 'full' && plan.nativeCapable === true && opts.hasHistory;
 }
 
 export interface EngineSwitchDividerView {

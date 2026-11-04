@@ -37,7 +37,6 @@ function makeSM(roles: Record<string, unknown> = {}): { sm: SessionManager; sett
     cnyRate: 7.2,
     workspaces: [],
     engineDefaults: {},
-    vision: { enabled: false, targets: [] },
     subagentRoles: roles,
     kimiSubagentModel: undefined,
   };

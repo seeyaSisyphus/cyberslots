@@ -289,6 +289,30 @@ export function raceIsOver(g: RaceOutcomeLike): boolean {
   return g.stage === 'done';
 }
 
+export interface RaceUserWaitFacts {
+  stage: RaceStage;
+  adopt?: unknown;
+  finalPlan?: string;
+  annotations: readonly unknown[];
+  finalPlanVersion: number;
+  preJudgeMode?: string;
+  preJudgeRecommendation?: unknown;
+  preJudgeSettled?: boolean;
+}
+
+/** judging 的纯人工等待态：重启可以原样恢复，不属于退出会打断的 AI 工作。 */
+export function raceWaitingForUser(g: RaceUserWaitFacts): boolean {
+  const preJudgeInflight =
+    g.stage === 'judging' &&
+    !!g.preJudgeMode &&
+    g.preJudgeMode !== 'off' &&
+    g.preJudgeMode !== 'designate' &&
+    !g.adopt &&
+    !g.preJudgeRecommendation &&
+    !g.preJudgeSettled;
+  return g.stage === 'judging' && !preJudgeInflight && (!g.adopt || (!!g.finalPlan && g.annotations.length < g.finalPlanVersion));
+}
+
 /**
  * 「一键继续」可直达判定（**跨端唯一真源**）：赛马被应用重启/回合异常打断，
  * 且停在可重跑的工作阶段 → `race.resume` 重跑当前阶段**不需要任何额外输入**，
@@ -364,7 +388,7 @@ export interface RaceRoleMode {
 /**
  * Read-only mode per engine, mirroring the sidechat convention:
  * codex/opencode/claude 用 planMode:true（只读沙箱/plan agent）；kimi 与
- * antigravity 没有可用的只读沙箱 —— 赛马无人值守跑长链路，泳道又没有审批
+ * 部分引擎没有可用的只读沙箱 —— 赛马无人值守跑长链路，泳道又没有审批
  * 操作区：kimi 用 `default`（手动审批）会永久挂起（审批死锁）；agy headless
  * 不带 --dangerously-skip-permissions 时工具调用被软拒，选手连文件都读不了，
  * 只会产出一句「让我获取访问权限」就交卷。
@@ -396,7 +420,7 @@ export function readOnlyMode(engine: EngineId): RaceRoleMode {
   // 惰性字段；但**没有 plan 通道**，必须落 planMode:false 以挂 READONLY_GUARD
   //（`needsGuard` 的判据）。用中性 'default' 而不是 'auto'，避免向 UI 谎报「自动放行」。
   if (engine === 'pi') return { permissionMode: 'default', planMode: false };
-  return engine === 'kimi' || engine === 'antigravity' || engine === 'dsh' || engine === 'omp'
+  return engine === 'kimi' || engine === 'dsh' || engine === 'omp'
     ? { permissionMode: 'auto', planMode: false }
     : { permissionMode: 'default', planMode: true };
 }

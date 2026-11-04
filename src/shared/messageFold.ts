@@ -24,6 +24,7 @@ import type {
 } from './types';
 import { planModeSupported } from './types';
 import { pendingQuestionInsertIndex } from './messageOrder';
+import { isEngineProbeNotice } from './engineProbeNotice';
 import { buildErrorDetail, normalizeErrorMessage } from './errorDetail';
 import { healWorkflowCardMessage, isTerminalToolStatus, workflowViewHasActiveMembers } from './workflowSettle';
 
@@ -78,8 +79,6 @@ const PLAN_STREAMS_AS_TEXT: Record<EngineId, boolean> = {
   // —— 普通回复不该被提升成计划卡，故 false。
   'omp': false,
   codex: false,
-  // antigravity 冻结：未核查其计划通道，保持原行为（原排除式实现的缺省 = true）。
-  antigravity: true,
   dsh: true,
   // Pi 核心无计划模式/计划通道（PLAN_MODE_SUPPORT=false，planStream 面 unsupported）
   // → 计划只能经正文产出，普通回复不得被提升成计划卡。
@@ -897,6 +896,11 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
     }
 
     case 'system.notice':
+      // 引擎内部「工具面状态回显」（omp `xd://: mounted …`，判据 @shared/engineProbeNotice）
+      // **不进消息库**：它随适配器每次重建（idle-sweep 恢复）重发，落库即按恢复次数
+      // 线性堆积在会话首屏；对用户零价值（契约 306 瞬态反馈禁持久化）。这里是主进程
+      // 唯一的持久化入口 —— 任何引擎重发同一形态都不落库。
+      if (isEngineProbeNotice(event.text)) return messages;
       // 主进程/适配器会话内系统公告（MCP 注入面降级提示等）—— 落 kind:'system'
       // 消息（turnId -1 无回合哨兵）。
       return [

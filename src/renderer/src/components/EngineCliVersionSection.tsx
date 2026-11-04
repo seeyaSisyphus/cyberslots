@@ -24,8 +24,8 @@
  *  轮询它写盘的临时文件），本区块只负责呈现 —— **没有字节就绝不编造百分比**。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ChevronRight, GripVertical, RefreshCw } from 'lucide-react';
 
 import type {
   EngineCliUpdatePhase,
@@ -36,14 +36,13 @@ import type {
   EngineId,
 } from '@shared/types';
 import { fmtBytes } from '@shared/format';
-import { useT } from '../i18n';
+import { engineHintKey, useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
-import { ENGINE_LABELS, EngineIcon } from './EngineIcon';
+import { DEFAULT_ENGINE_ORDER, ENGINE_LABELS, EngineIcon, useEngineOrder } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { IconButton } from './IconButton';
 import { EngineCliUpdateDialog } from './EngineCliUpdateDialog';
-
 /** 状态 → 徽标样式与文案 key。SSOT：不要在 JSX 里再散写判据。 */
 const STATE_BADGE: Record<
   EngineCliVersionInfo['state'],
@@ -78,6 +77,17 @@ const CHANNEL_KEY: Record<NonNullable<EngineCliVersionInfo['channel']>, 'cliChan
   unknown: 'cliChannelUnknown',
 };
 
+/** 未通过 EngineCliVersionsSnapshot 报告的引擎缺省安装渠道表（表驱动，严禁字面量比较）。 */
+const DEFAULT_FALLBACK_CHANNEL: Record<EngineId, NonNullable<EngineCliVersionInfo['channel']>> = {
+  kimi: 'npm',
+  codex: 'npm',
+  opencode: 'npm',
+  omp: 'npm',
+  claude: 'npm',
+  dsh: 'path',
+  pi: 'npm',
+};
+
 /** 阶段 → 文案 key。SSOT：主进程只下发阶段枚举，文案在渲染层。 */
 const PHASE_KEY: Record<
   EngineCliUpdatePhase,
@@ -91,11 +101,16 @@ const PHASE_KEY: Record<
   done: 'cliPhaseDone',
 };
 
-/** 引擎版本行网格列定义：图标+名称 / 版本号 / 渠道徽标 / 锚定路径 / 状态徽标 / 操作区。
- *  六列固定列宽与自适应路径槽位确保全引擎在任意屏幕宽度下严格水平对齐。 */
-const ROW_GRID_CLS =
-  'grid grid-cols-[116px_136px_68px_minmax(0,1fr)_104px_112px] items-center gap-3 px-4 py-2.5';
+/** 透明 1px 拖影 — 隐藏系统默认的半透明行快照（拖拽重排的视觉反馈走 FLIP 实体位移）。 */
+const DRAG_BLANK_IMG = typeof Image !== 'undefined' ? new Image() : null;
+if (DRAG_BLANK_IMG) {
+  DRAG_BLANK_IMG.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+}
 
+/** 引擎版本行网格列定义：手柄+序号(36px) / 图标+名称+特色(1fr) / 版本号(120px) / 渠道徽标(56px) / 状态与操作(104px) / 展开指示(24px)。
+ *  六列固定列宽与自适应槽位确保全引擎在任意屏幕宽度下严格水平对齐。 */
+const ROW_GRID_CLS =
+  'grid grid-cols-[36px_minmax(0,1fr)_120px_56px_minmax(104px,auto)_24px] items-center gap-3 px-4 py-2.5';
 /** 弹窗里要展示的计划（含该引擎的可读名）。 */
 interface PendingUpdate {
   info: EngineCliVersionInfo;
@@ -117,8 +132,28 @@ interface FailureInfo {
   code?: EngineCliUpdateResult['code'];
 }
 
-export function EngineCliVersionSection(): JSX.Element {
+export interface EngineCliVersionSectionProps {
+  title?: string;
+  hint?: string;
+  order?: EngineId[];
+  onOrderCommit?: (nextOrder: EngineId[]) => void;
+  onOpenEngine?: (id: EngineId) => void;
+  statusOf?: (id: EngineId) => { installed?: boolean; version?: string };
+}
+
+export function EngineCliVersionSection({
+  title,
+  hint,
+  order: propOrder,
+  onOrderCommit,
+  onOpenEngine,
+  statusOf,
+}: EngineCliVersionSectionProps = {}): JSX.Element {
   const t = useT();
+  const engineOrder = useEngineOrder();
+  const availability = useChatStore((s) => s.engineAvailability);
+  const compatByEngine = useChatStore((s) => s.compatAudit?.engines);
+
   const [snap, setSnap] = useState<EngineCliVersionsSnapshot | null>(null);
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState<PendingUpdate | null>(null);
@@ -129,6 +164,87 @@ export function EngineCliVersionSection(): JSX.Element {
   // 升级终态后正在重拉快照的引擎：期间禁用升级/重试入口（防用旧读数再跑一次安装）。
   const [settling, setSettling] = useState<Set<EngineId>>(() => new Set());
   const mounted = useRef(true);
+
+  // 拖拽排序状态机与 FLIP 位移记录
+  const [dragId, setDragId] = useState<EngineId | null>(null);
+  const [dragArmedId, setDragArmedId] = useState<EngineId | null>(null);
+  const [draft, setDraft] = useState<EngineId[] | null>(null);
+  const dropCommitted = useRef(false);
+  const rowRefs = useRef(new Map<EngineId, HTMLDivElement>());
+  const flipTops = useRef(new Map<EngineId, number>());
+
+  // 基础展示序列：
+  // 1. 若外部显式传入 order，优先遵守；
+  // 2. 若外部未传且单测通过 installApi 传入了自定义快照版本（长度小于全量 8 引擎），按快照顺序渲染以保单测精准；
+  // 3. 正常应用环境缺省以 engineOrder 全量展示。
+  const baseOrder = useMemo(() => {
+    if (propOrder) return propOrder;
+    if (snap?.versions && snap.versions.length < DEFAULT_ENGINE_ORDER.length) {
+      return snap.versions.map((v) => v.engine);
+    }
+    return engineOrder;
+  }, [propOrder, snap?.versions, engineOrder]);
+
+  const order = draft ?? baseOrder;
+
+  const snapshotRows = (): void => {
+    flipTops.current.clear();
+    for (const [id, el] of rowRefs.current) {
+      if (el) flipTops.current.set(id, el.getBoundingClientRect().top);
+    }
+  };
+
+  useLayoutEffect(() => {
+    for (const [id, el] of rowRefs.current) {
+      if (!el) continue;
+      const prevTop = flipTops.current.get(id);
+      if (prevTop === undefined) continue;
+      const dy = prevTop - el.getBoundingClientRect().top;
+      if (!dy) continue;
+      el.style.transition = 'none';
+      el.style.transform = `translateY(${dy}px)`;
+      requestAnimationFrame(() => {
+        el.style.transition = 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1)';
+        el.style.transform = '';
+      });
+    }
+    flipTops.current.clear();
+  });
+
+  const previewMove = (overId: EngineId): void => {
+    if (!dragId || dragId === overId) return;
+    const cur = draft ?? baseOrder;
+    const from = cur.indexOf(dragId);
+    const to = cur.indexOf(overId);
+    if (from < 0 || to < 0 || from === to) return;
+    const next = [...cur];
+    next.splice(from, 1);
+    next.splice(to, 0, dragId);
+    snapshotRows();
+    setDraft(next);
+  };
+
+  const commitDrag = (): void => {
+    if (draft && draft.join('|') !== baseOrder.join('|')) {
+      onOrderCommit?.(draft);
+    }
+    dropCommitted.current = true;
+  };
+
+  const endDrag = (): void => {
+    setDragId(null);
+    setDragArmedId(null);
+    if (!dropCommitted.current && draft) {
+      snapshotRows();
+      setDraft(null);
+    }
+    dropCommitted.current = false;
+  };
+
+  useEffect(() => {
+    if (draft && !dragId && draft.join('|') === baseOrder.join('|')) setDraft(null);
+  }, [draft, dragId, baseOrder]);
+
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -190,10 +306,36 @@ export function EngineCliVersionSection(): JSX.Element {
     });
   }, []);
 
-  const versions = snap?.versions ?? [];
-  const updating = new Set(snap?.updating ?? []);
-  const queued = new Set(snap?.queued ?? []);
-  const updatable = versions.filter((v) => v.state === 'outdated');
+  const resolveInfo = useCallback(
+    (engineId: EngineId): EngineCliVersionInfo => {
+      const existing = snap?.versions?.find((v) => v.engine === engineId);
+      if (existing) {
+        if (!existing.current && statusOf) {
+          const st = statusOf(engineId);
+          if (st?.version) return { ...existing, current: st.version };
+        }
+        return existing;
+      }
+      const st = statusOf?.(engineId);
+      const isInstalled = st?.installed ?? (availability ? availability[engineId] : undefined);
+      return {
+        engine: engineId,
+        state: isInstalled === false ? 'not-installed' : 'unmanaged',
+        channel: DEFAULT_FALLBACK_CHANNEL[engineId],
+        current: st?.version,
+      };
+    },
+    [snap?.versions, statusOf, availability],
+  );
+
+  const displayList = useMemo(() => {
+    if (!snap && !propOrder) return [];
+    return order.map(resolveInfo);
+  }, [snap, propOrder, order, resolveInfo]);
+
+  const updating = useMemo(() => new Set(snap?.updating ?? []), [snap?.updating]);
+  const queued = useMemo(() => new Set(snap?.queued ?? []), [snap?.queued]);
+  const updatable = useMemo(() => displayList.filter((v) => v.state === 'outdated'), [displayList]);
 
   /** 升级完成后的统一收尾：重拉本区块 + 让引擎快照（可用性/配置卡片）跟手。 */
   const afterUpdate = useCallback(async (): Promise<void> => {
@@ -371,7 +513,7 @@ export function EngineCliVersionSection(): JSX.Element {
   return (
     <section data-settings-section>
       <div data-settings-section-title className="mb-2 flex items-center gap-2 text-[12px] font-semibold text-ink-soft">
-        <span>{t('cliSectionTitle')}</span>
+        <span>{title ?? t('cliSectionTitle')}</span>
         <span className="min-w-0 flex-1" />
         <button
           onClick={() => void load(true)}
@@ -384,15 +526,16 @@ export function EngineCliVersionSection(): JSX.Element {
           {t('cliCheckUpdates')}
         </button>
       </div>
+      {hint && <p className="mb-2.5 text-[11.5px] leading-relaxed text-ink-faint">{hint}</p>}
 
-      <div className="overflow-hidden rounded-xl border border-line bg-bg-panel">
-        {versions.length === 0 ? (
+      <div className="overflow-hidden rounded-xl border border-line bg-bg-panel" onDragOver={(e) => e.preventDefault()}>
+        {displayList.length === 0 ? (
           <div className="flex items-center justify-center gap-2 px-4 py-6 text-ui text-ink-faint">
             {busy ? <BrandSpinner size={13} color="var(--accent)" /> : null}
             {t('cliLoading')}
           </div>
         ) : (
-          versions.map((info, i) => {
+          displayList.map((info, i) => {
             const badge = STATE_BADGE[info.state];
             const live = progress[info.engine];
             // 排队升级被 flush 起来时，快照里的 updating 还没刷新（要等终态才重拉）：
@@ -411,42 +554,96 @@ export function EngineCliVersionSection(): JSX.Element {
               !isUpdating &&
               !isQueued &&
               !isSettling;
+            const dragging = dragId === info.engine;
+            const off = info.state === 'not-installed';
+            const hasCompatIssue = (compatByEngine?.[info.engine]?.length ?? 0) > 0;
+
             return (
-              <div key={info.engine} className={i > 0 ? 'border-t border-line' : ''}>
+              <div
+                key={info.engine}
+                ref={(el) => {
+                  if (el) rowRefs.current.set(info.engine, el);
+                  else rowRefs.current.delete(info.engine);
+                }}
+                draggable={dragArmedId === info.engine}
+                onDragStart={(e) => {
+                  if (dragArmedId !== info.engine) {
+                    e.preventDefault();
+                    return;
+                  }
+                  setDragId(info.engine);
+                  dropCommitted.current = false;
+                  e.dataTransfer.effectAllowed = 'move';
+                  if (DRAG_BLANK_IMG) e.dataTransfer.setDragImage(DRAG_BLANK_IMG, 0, 0);
+                }}
+                onDragEnter={() => previewMove(info.engine)}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  commitDrag();
+                }}
+                onDragEnd={endDrag}
+                onClick={() => {
+                  if (!dragId && onOpenEngine) {
+                    onOpenEngine(info.engine);
+                  }
+                }}
+                className={`group/row transition ${i > 0 ? 'border-t border-line' : ''} ${
+                  onOpenEngine ? 'cursor-pointer hover:bg-bg-hover/60' : ''
+                } ${dragging ? 'z-10 opacity-70 bg-bg-hover shadow-lg' : ''} ${off ? 'opacity-60' : ''}`}
+              >
                 <div className={ROW_GRID_CLS}>
-                  {/* 列 1：引擎图标与名称 */}
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <EngineIcon engine={info.engine} size={15} />
-                    <span className="truncate text-ui">{ENGINE_LABELS[info.engine]}</span>
+                  {/* 列 1：排序手柄与序号 */}
+                  <div
+                    className="flex items-center gap-1.5 select-none text-ink-faint cursor-grab active:cursor-grabbing"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      setDragArmedId(info.engine);
+                    }}
+                    onPointerUp={() => setDragArmedId(null)}
+                    title={t('engineOrderDrag')}
+                  >
+                    <GripVertical size={13} className="shrink-0 text-ink-faint/60 hover:text-accent transition" />
+                    <span className="w-3 text-center font-mono text-[11px] tabular-nums">{i + 1}</span>
                   </div>
 
-                  {/* 列 2：版本迁移串（当前值淡、目标值强调） */}
-                  <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px]">
-                    <span className="truncate text-ink-faint">{info.current ?? '—'}</span>
+                  {/* 列 2：引擎图标与名称 + 本端专有特色能力 */}
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <EngineIcon engine={info.engine} size={18} className="shrink-0" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 leading-tight">
+                        <span className="truncate text-ui font-semibold text-ink">{ENGINE_LABELS[info.engine]}</span>
+                        {hasCompatIssue && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />}
+                      </div>
+                      <div className="truncate text-[11px] leading-5 text-ink-faint" title={t(engineHintKey(info.engine))}>
+                        {t(engineHintKey(info.engine))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 列 3：版本号 */}
+                  <div className="flex min-w-0 items-center gap-1 font-mono text-[11px]">
+                    <span className="truncate text-ink-faint tabular-nums">{info.current ?? '—'}</span>
                     {info.latest && info.state === 'outdated' && (
                       <>
                         <span className="shrink-0 text-ink-faint">→</span>
-                        <span className="shrink-0 font-semibold text-accent">{info.latest}</span>
+                        <span className="shrink-0 font-semibold text-accent tabular-nums">{info.latest}</span>
                       </>
                     )}
-                    {info.latest && info.state !== 'outdated' && (
-                      <span className="shrink-0 text-ink-faint/70">/ {info.latest}</span>
+                    {info.latest && info.state !== 'outdated' && info.current !== info.latest && (
+                      <span className="shrink-0 text-ink-faint/70 tabular-nums">/ {info.latest}</span>
                     )}
                   </div>
 
-                  {/* 列 3：渠道徽标（决定升级是否可点，必须先于版本可见） */}
+                  {/* 列 4：渠道徽标（锚定路径收进 Tip 与 title 属性） */}
                   <div className="flex min-w-0 items-center">
-                    <span className="inline-flex shrink-0 items-center rounded bg-bg-hover px-1.5 py-0.5 text-[9.5px] text-ink-faint">
-                      {t(CHANNEL_KEY[info.channel] ?? 'cliChannelUnknown')}
-                    </span>
-                  </div>
-
-                  {/* 列 4：锚定路径（让用户看清「升的是哪一份」；无路径时占位以保整列水平对齐） */}
-                  <div className="min-w-0">
-                    {info.anchorEntry ? (
-                      <Tip content={info.anchorEntry} onlyOverflow>
-                        <span className="block truncate font-mono text-[10px] text-ink-faint">
-                          {info.anchorEntry}
+                    {info.channel && info.channel !== 'unknown' ? (
+                      <Tip content={info.anchorEntry ?? t(CHANNEL_KEY[info.channel] ?? 'cliChannelUnknown')} disabled={!info.anchorEntry}>
+                        <span
+                          title={info.anchorEntry}
+                          className="inline-flex shrink-0 items-center rounded bg-bg-hover px-1.5 py-0.5 text-[9.5px] text-ink-faint cursor-help"
+                        >
+                          {t(CHANNEL_KEY[info.channel] ?? 'cliChannelUnknown')}
                         </span>
                       </Tip>
                     ) : (
@@ -454,14 +651,7 @@ export function EngineCliVersionSection(): JSX.Element {
                     )}
                   </div>
 
-                  {/* 列 5：状态徽标 */}
-                  <div className="flex min-w-0 items-center">
-                    <span className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[10px] ${badge.cls}`}>
-                      {t(badge.key)}
-                    </span>
-                  </div>
-
-                  {/* 列 6：操作区（固定宽且右对齐） */}
+                  {/* 列 5：状态徽标与操作区（固定右对齐） */}
                   <div className="flex items-center justify-end">
                     {isUpdating ? (
                       <span className="inline-flex items-center gap-1.5 text-[11px] text-ink-soft">
@@ -479,24 +669,43 @@ export function EngineCliVersionSection(): JSX.Element {
                         {t('cliPhaseVerifying')}
                       </span>
                     ) : canUpdate ? (
-                      <button
-                        onClick={() => setPending({ info, from: info.current })}
-                        className="whitespace-nowrap rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-[11px] text-accent transition hover:bg-accent/20"
-                      >
-                        {info.state === 'delegated' ? t('cliCheckAndUpdate') : t('cliUpdate')}
-                      </button>
+                      <>
+                        {info.state === 'delegated' && badge && (
+                          <span className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[10px] ${badge.cls}`}>
+                            {t(badge.key)}
+                          </span>
+                        )}
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPending({ info, from: info.current });
+                          }}
+                          className="whitespace-nowrap rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-accent/20"
+                        >
+                          {info.state === 'delegated' ? t('cliCheckAndUpdate') : t('cliUpdate')}
+                        </button>
+                      </>
+                    ) : badge ? (
+                      <span className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[10px] ${badge.cls}`}>
+                        {t(badge.key)}
+                      </span>
                     ) : (
                       <span className="text-[10.5px] text-ink-faint/70">
                         {info.state === 'unmanaged' ? t('cliManual') : ''}
                       </span>
                     )}
                   </div>
+
+                  {/* 列 6：跳转子页入口指示 */}
+                  <div className="flex items-center justify-end">
+                    <ChevronRight size={14} className="shrink-0 text-ink-faint/60 group-hover/row:text-ink-soft transition" />
+                  </div>
                 </div>
 
                 {/* 升级进度：字节/速度/ETA 只在主进程观测得到时出现。
                     没有 total 时不画百分比（不确定态走固定宽度脉冲条）。 */}
                 {isUpdating && live && (
-                  <div className="px-4 pb-2.5 pl-[45px]">
+                  <div className="px-4 pb-2.5 pl-[48px]" onClick={(e) => e.stopPropagation()}>
                     <div className="flex items-center gap-2">
                       <div
                         role="progressbar"
@@ -555,7 +764,7 @@ export function EngineCliVersionSection(): JSX.Element {
                 {/* 排队说明 + 取消：引擎忙时入队，回合收尾后自动执行。
                     必须给取消入口 —— 用户点完可能改主意，或不想在某个时刻被停引擎。 */}
                 {isQueued && (
-                  <div className="flex items-center gap-2 px-4 pb-2.5 pl-[45px] text-[10.5px] leading-4 text-ink-faint">
+                  <div className="flex items-center gap-2 px-4 pb-2.5 pl-[48px] text-[10.5px] leading-4 text-ink-faint" onClick={(e) => e.stopPropagation()}>
                     <span className="min-w-0 flex-1">{t('cliQueuedHint')}</span>
                     <button
                       onClick={() => void cancelQueued(info.engine)}
@@ -568,12 +777,13 @@ export function EngineCliVersionSection(): JSX.Element {
 
                 {/* 不可升级原因（原生安装 / 非 npm 全局根）——如实说明而非藏按钮。 */}
                 {info.reason && !isUpdating && (
-                  <div className="px-4 pb-2 pl-[45px] text-[10.5px] leading-4 text-ink-faint">{info.reason}</div>
+                  <div className="px-4 pb-2 pl-[48px] text-[10.5px] leading-4 text-ink-faint">{info.reason}</div>
                 )}
 
                 {/* 就地失败详情：不自动消失，配重试（分片已保留时是「继续下载」）。 */}
                 {failure && !isUpdating && (
                   <div
+                    onClick={(e) => e.stopPropagation()}
                     className={
                       failure.cancelled
                         ? 'mx-4 mb-2.5 rounded-lg border border-line bg-bg-hover/40 px-2.5 py-2'

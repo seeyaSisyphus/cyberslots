@@ -1,11 +1,10 @@
 /**
- * mcpServerScript — 内置 MCP server（browser / computer / vision）的 stdio 脚本
- * 单一真源：一个工厂 + 三份配置，脚本模板只此一处。
+ * mcpServerScript — 内置 MCP server（browser / computer）的 stdio 脚本
+ * 单一真源：一个工厂 + 两份配置，脚本模板只此一处。
  *
- * 为什么收口：三域历史各持一份逐字近似的手写模板，computer 侧补了
- * `x-cyberslots-client` 身份头与 AbortSignal 超时，vision 侧没跟上（缺头、无
- * 超时）—— 差异只该是 server 名、状态资源 URI/名称与未就绪/超时文案。模板分家
- * 必然再次漂移（本仓已有先例），故统一到最严口径。
+ * 为什么收口：两域历史各持一份逐字近似的手写模板，差异只该是 server 名、
+ * 状态资源 URI/名称与未就绪/超时文案。模板分家必然再次漂移（本仓已有先例），
+ * 故统一到最严口径（`x-cyberslots-client` 身份头 + AbortSignal 超时）。
  *
  * 脚本零依赖（运行时物化到 userData/<domain>-mcp/server.mjs，经
  * ELECTRON_RUN_AS_NODE 拉起），以 stdio MCP 注册进各引擎（ACP mcpServers /
@@ -37,7 +36,7 @@ export interface McpServerScriptConfig {
   timeoutTextPrefix: string;
 }
 
-/** 三域配置（差异唯一清单）：server 名一律取自 @shared/extensionRegistry。 */
+/** 两域配置（差异唯一清单）：server 名一律取自 @shared/extensionRegistry。 */
 export const MCP_SERVER_CONFIGS = {
   browser: {
     name: BUILTIN_MCP_SERVER_NAMES.browser,
@@ -53,14 +52,7 @@ export const MCP_SERVER_CONFIGS = {
     notReadyText: 'CyberSlots 受管桌面未就绪（endpoint.json 缺失），请稍后重试',
     timeoutTextPrefix: 'CyberSlots computer tool call timed out: ',
   },
-  vision: {
-    name: BUILTIN_MCP_SERVER_NAMES.vision,
-    statusUri: 'cyberslots://vision/status',
-    statusName: 'CyberSlots 视觉 MCP 状态',
-    notReadyText: 'CyberSlots 视觉 MCP 未就绪（endpoint.json 缺失），请稍后重试',
-    timeoutTextPrefix: 'CyberSlots vision tool call timed out: ',
-  },
-} as const satisfies Record<'browser' | 'computer' | 'vision', McpServerScriptConfig>;
+} as const satisfies Record<'browser' | 'computer', McpServerScriptConfig>;
 
 /** 字符串字面量转义：JSON.stringify 对 string 恒返回字面量（含引号与转义），
  *  `??` 只为收敛类型。配置里出现引号/反斜杠/换行也不会破坏生成脚本的语法。 */
@@ -180,9 +172,4 @@ export const BROWSER_MCP = {
 export const COMPUTER_MCP = {
   name: MCP_SERVER_CONFIGS.computer.name,
   script: buildMcpServerScript(MCP_SERVER_CONFIGS.computer),
-} as const;
-
-export const VISION_MCP = {
-  name: MCP_SERVER_CONFIGS.vision.name,
-  script: buildMcpServerScript(MCP_SERVER_CONFIGS.vision),
 } as const;

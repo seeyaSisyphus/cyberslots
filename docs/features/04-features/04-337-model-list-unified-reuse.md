@@ -57,7 +57,7 @@ src/main/remote (rpcHandler / remoteService) ───────────�
 | 子代理三处下拉 | `SettingsSubagents.tsx` |
 | 定时任务两处下拉 | `ScheduledView.tsx` |
 | 赛马发起 / 调整角色 | `race/RaceSetup.tsx`、`race/RoleTuneDialog.tsx`（保留「目录为空才出引擎默认」） |
-| 视觉白名单（多选） | `SettingsVision.tsx`（`mode="multi"`；三态/全选/清空/计数留 wrapper；**不传 current**） |
+| 视觉白名单（多选） | ~~`SettingsVision.tsx`~~（**已于 2026-11-03 随视觉子系统移除**） |
 | 模型展示管理 | `SettingsView.tsx`（只共享分组与过滤，行渲染不动） |
 
 **移动端（10 面）**
@@ -98,7 +98,7 @@ src/main/remote (rpcHandler / remoteService) ───────────�
 - 桌面 `SettingsView` 三处模型下拉为压回字节棘轮未传 `emptyText`（筛选无匹配时下拉内无「无匹配」提示，搜索与过滤本身正常）。
 - `Select` 搜索态**空格不作为提交键**（否则无法检索 `GLM 5.3` 这类含空格模型名）；`children` 模式仍保留空格提交。
 - 手机 `CronSheet` 非 claude 引擎的「目录外当前值」兜底行显示原始 id（旧实现会剥 `provider/` 前缀）；claude 网关映射名已修复并有 2 条用例钉住。
-- `SettingsVision` 无专属单测（由 `ModelList` multi 用例 + 双端 tsc 覆盖）。
+- `SettingsVision` 无专属单测（已随视觉子系统移除；`ModelList` multi 用例与双端 tsc 覆盖其余消费方）。
 - 真机/像素未验证 → **待用户实测**（见 §10）。
 
 ## 10. 待用户实测（最小复现）

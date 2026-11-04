@@ -18,11 +18,9 @@ import type { EngineEvent, EngineId, UsageInfo } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from '@shared/race';
 import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
 import { RaceNotDeliveredError } from './raceChainError';
-import { isFrozenEngine } from '@shared/engineCapabilities';
 import { raceImageLimitForEngines } from '@shared/mobileImagePolicy';
 import { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
-import { preSwitchAgyIfLagging } from '../engine/antigravity/agyAccounts';
 import { automatedPromptBlockedError } from '../engine/automatedPromptGuard';
 import { L } from '../i18n';
 import { log } from '../log/logger';
@@ -120,7 +118,6 @@ export class RaceManager implements RaceSessionHost {
   private remoteEmitter: ((raceId: string, event: RaceEvent) => void) | undefined;
   private readonly orchestrator: RaceOrchestrator;
   /** 已做过开局账号预检的赛马（每场仅一次，内存态）。 */
-  private readonly preCheckedRaces = new Set<string>();
   /** 后台挂起的角色会话：turn.ended 时 backgroundPending=true（引擎后台任务
    *  存活或待接续）即会话未「消停」——该角色回合暂缓结算、不推进阶段，
    *  等无挂起回合收尾（典型为后台结果接续回合的 stopReason='background'
@@ -149,7 +146,6 @@ export class RaceManager implements RaceSessionHost {
       const retained = new Set(persisted.filter((g) => g.stage !== 'done' || now - g.updatedAt <= RACE_SNAPSHOT_RETAIN_MS).map((g) => g.id));
       for (const raceId of this.historyStore.retain(retained)) {
         this.historyCache.delete(raceId);
-        this.sessions.releaseRaceContext(raceId);
       }
     }
     this.orchestrator = new RaceOrchestrator(this, persisted);
@@ -191,7 +187,7 @@ export class RaceManager implements RaceSessionHost {
     const id = randomUUID();
     const recipe = req.contextRecipe ? parseRaceContextRecipe(req.contextRecipe) : undefined;
     if (req.contextRecipe && !recipe) throw new Error(L('上下文选择格式无效。', 'Invalid race context recipe.'));
-    const hasSnapshotRole = Object.entries(req.roles).some(([role, cfg]) => !!cfg && isPlanningRole(role as RaceRole) && !isFrozenEngine(cfg.engine));
+    const hasSnapshotRole = Object.entries(req.roles).some(([role, cfg]) => !!cfg && isPlanningRole(role as RaceRole));
     const snapshotWanted = recipe?.mode === 'conversation' && recipe.includedIds.length > 0 && hasSnapshotRole;
     let snapshot: ReturnType<typeof buildRaceContextSnapshot> = null;
     if (snapshotWanted) {
@@ -290,15 +286,6 @@ export class RaceManager implements RaceSessionHost {
     this.orchestrator.retryRacer(raceId, role);
   }
 
-  /** 额度耗尽切号后的精确补跑：仅当该选手当前阶段产物缺失时才重跑。
-   *  **刻意不加 rejectIfNotAllowed**：这是额度切号后的自动补跑路径（chatStore
-   *  drainRaceRescue 会按任意角色发起，非选手/非 planning-rebuttal 时编排器本就
-   *  静默跳过）。把它升级成 race.error 会在用户切号成功时凭空弹「操作未执行」，
-   *  属真实噪声；用户手动重试仍走 retryRacer 的可见闸。 */
-  retryRacerIfMissing(raceId: string, role: RaceRole): void {
-    this.orchestrator.retryRacerIfMissing(raceId, role);
-  }
-
   /** 单角色停止：只中止该角色当前回合（不终止整场赛马）。返回是否真有在飞回合被停。 */
   stopRole(raceId: string, role: RaceRole): boolean {
     if (!this.rejectIfNotAllowed(raceId, { type: 'stopRole', role })) return false;
@@ -365,8 +352,7 @@ export class RaceManager implements RaceSessionHost {
   async spawn(spec: RaceSpawnSpec): Promise<string> {
     const group = this.orchestrator.get(spec.raceId);
     if (!group) throw new Error(L('赛马不存在，无法创建角色。', 'Race not found; cannot create role.'));
-    // Antigravity 冻结：该席位继续走既有 contextSeed，不进入新增快照链路。
-    const expectsSnapshot = !isFrozenEngine(spec.engine) && isPlanningRole(spec.role) && group.contextSnapshotId === spec.raceId;
+    const expectsSnapshot = isPlanningRole(spec.role) && group.contextSnapshotId === spec.raceId;
     const snapshot = expectsSnapshot ? (this.historyCache.get(spec.raceId) ?? this.historyStore.load(spec.raceId)) : undefined;
     if (expectsSnapshot && snapshot) this.cacheSnapshot(snapshot);
     // 快照是用户发令时冻结的契约：丢失/损坏时不得静默换成无上下文赛马。
@@ -427,23 +413,6 @@ export class RaceManager implements RaceSessionHost {
         ),
         delivery.reason,
       );
-    }
-  }
-
-  /** 赛马开局账号预检（步骤4）：首个 prompt 发出前对全部 agy 席位统一检查
-   *  一次（不逐席位查）——cache-only 零网络，当前账号 blocked 或落后池内最优
-   *  ≥20pp 才切公共最优账号；每场仅一次。开关关闭即全手动（总回滚兜底）；
-   *  检查失败/拿不到锁 → 直接用当前账号起跑，不阻塞开局。 */
-  async beforeRacePrompts(g: RaceGroup): Promise<void> {
-    if (!this.settings.get().antigravityAutoSwitch) return;
-    if (this.preCheckedRaces.has(g.id)) return;
-    this.preCheckedRaces.add(g.id);
-    if (!Object.values(g.roles).some((c) => c?.engine === 'antigravity')) return;
-    try {
-      const r = await preSwitchAgyIfLagging();
-      if (r.switched) log.info('race', 'pre-race agy account switched', { raceId: g.id, from: r.from, to: r.to });
-    } catch (err) {
-      log.warn('race', 'pre-race agy account check failed (starting with current account)', { raceId: g.id }, err);
     }
   }
 

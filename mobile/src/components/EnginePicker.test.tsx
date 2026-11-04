@@ -6,8 +6,10 @@
  * 2. 选中非 dsh 时附翼不展开；
  * 3. 选中 dsh 且有 dshPresets 时附翼展开，渲染 Segmented 模式胶囊；
  * 4. 模式切换触发 onSelectPreset 回调；
- * 5. 选中模式外显对应的一句话描述；
- * 6. 切换引擎时附翼锁存上一帧预设，平滑折叠不突变成空白（契约 265）。
+ * 5. 模式附翼不再外显一句话说明（2026-11-03），生效态只看滑块高亮；
+ * 6. 切换引擎时附翼锁存上一帧预设，平滑折叠不突变成空白（契约 265）；
+ * 7. DSH 模式附翼常驻小鲸鱼图标与「模式」标签，模式胶囊紧凑排齐；
+ * 8. 引擎网格按钮挂载 inline-flex w-fit，杜绝末列按钮被拉伸致白底内边距不对称。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
@@ -162,7 +164,7 @@ describe('EnginePicker 公共组件', () => {
     expect(collapsible?.classList.contains('open')).toBe(false);
   });
 
-  it('选中 dsh 时附翼展开，展示模式 Segmented 与选中描述', async () => {
+  it('选中 dsh 时附翼展开，展示模式 Segmented 并高亮生效项', async () => {
     const onSelectPreset = vi.fn();
     await act(async () => {
       root.render(
@@ -186,8 +188,12 @@ describe('EnginePicker 公共组件', () => {
     expect(host.textContent).toContain('极简模式');
     expect(host.textContent).toContain('创造模式');
 
-    // 选中 standard 的描述外显
-    expect(host.textContent).toContain('处理代码、文件和资料');
+    // 生效项由滑块高亮，不再外显一句话描述（2026-11-03 移除）
+    const standardBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '标准模式',
+    );
+    expect(standardBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(host.textContent).not.toContain('处理代码、文件和资料');
 
     // 点击切换模式
     const ptcBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('PTC 模式'));
@@ -198,7 +204,7 @@ describe('EnginePicker 公共组件', () => {
     expect(onSelectPreset).toHaveBeenCalledWith('ptc');
   });
 
-  it('切换到 ptc 模式时外显 PTC 专属一句话描述', async () => {
+  it('切换到 ptc 模式时高亮 PTC 胶囊（不再外显描述）', async () => {
     await act(async () => {
       root.render(
         <EnginePicker
@@ -212,10 +218,14 @@ describe('EnginePicker 公共组件', () => {
       );
     });
 
-    expect(host.textContent).toContain('批量调用工具');
+    const ptcBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'PTC 模式',
+    );
+    expect(ptcBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(host.textContent).not.toContain('批量调用工具');
   });
 
-  it('父级未传生效值时不自作主张解析 roster 默认（显示与提交同源由父级保证）', async () => {
+  it('父级未传生效值时不自作主张解析 roster 默认（不预选任何模式）', async () => {
     await act(async () => {
       root.render(
         <EnginePicker
@@ -228,13 +238,15 @@ describe('EnginePicker 公共组件', () => {
       );
     });
 
-    // 预设项仍列出（用户可点选），但没有选中项就不外显任何默认描述 ——
+    // 预设项仍列出（用户可点选），但没有选中项就不预选任何模式 ——
     // 默认值必须由父级用 resolveEffectiveDshPreset 算出后显式传入。
     expect(host.textContent).toContain('标准模式');
-    expect(host.textContent).not.toContain('处理代码、文件和资料');
+    expect(
+      Array.from(host.querySelectorAll('button')).filter((b) => b.getAttribute('aria-pressed') === 'true'),
+    ).toHaveLength(0);
   });
 
-  it('hidePresetDescription=true 时展示模式 Segmented 但不渲染描述文字', async () => {
+  it('模式附翼不渲染一句话说明小字（仅模式胶囊，模式名自解释）', async () => {
     await act(async () => {
       root.render(
         <EnginePicker
@@ -244,13 +256,55 @@ describe('EnginePicker 公共组件', () => {
           agentPreset="standard"
           dshPresets={MOCK_DSH_PRESETS}
           onSelectPreset={vi.fn()}
-          hidePresetDescription
         />,
       );
     });
 
     expect(host.textContent).toContain('标准模式');
     expect(host.textContent).not.toContain('处理代码、文件和资料');
+  });
+
+  it('DSH 模式附翼常驻渲染金色小鲸鱼图标与「模式」标签，模式胶囊紧凑排布', async () => {
+    const onSelectPreset = vi.fn();
+    await act(async () => {
+      root.render(
+        <EnginePicker
+          engines={MOCK_ENGINES}
+          engineId="dsh"
+          onSelect={vi.fn()}
+          agentPreset="standard"
+          dshPresets={MOCK_DSH_PRESETS}
+          onSelectPreset={onSelectPreset}
+        />,
+      );
+    });
+
+    // 左侧「模式」标签与鲸鱼图标常驻（同构复用，契约 265）
+    const label = Array.from(host.querySelectorAll('span')).find(
+      (s) => s.textContent === '模式' && s.children.length === 0,
+    );
+    expect(label).toBeDefined();
+    const dshIcon = host.querySelector('svg');
+    expect(dshIcon).not.toBeNull();
+
+    const standardBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '标准模式',
+    ) as HTMLButtonElement;
+    expect(standardBtn).toBeDefined();
+    expect(standardBtn.className).toContain('text-[11px]');
+    expect(standardBtn.className).toContain('px-1');
+
+    // 引擎网格按钮带 inline-flex w-fit，杜绝端项拉伸导致白底边框内边距不对称
+    const dshBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('DSH'),
+    ) as HTMLButtonElement;
+    expect(dshBtn?.className).toContain('inline-flex');
+    expect(dshBtn?.className).toContain('w-fit');
+
+    await act(async () => {
+      standardBtn.click();
+    });
+    expect(onSelectPreset).toHaveBeenCalledWith('standard');
   });
 
   it('disabled=true 时引擎与模式胶囊全部禁用且不触发回调', async () => {

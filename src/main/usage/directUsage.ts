@@ -1,11 +1,13 @@
 /**
  * directUsage — 主进程直连 OpenAI 兼容 API 调用的用量记账。
  *
- * 覆盖两类不经引擎会话管线的调用：视觉转写（VisionService，transcribe /
- * measure / compare 共用 doFetch 内核）与 AI 标题生成（titleGen）。每笔成功
- * 请求沉淀一行 UsageRow 进独立台账（userData/usage-direct-ledger.json），
+ * 覆盖不经引擎会话管线的调用：AI 标题生成（titleGen）。每笔成功请求沉淀
+ * 一行 UsageRow 进独立台账（userData/usage-direct-ledger.json），
  * SessionManager.usageStats 叠加进时间桶/总量/按模型聚合 —— 按引擎聚合与
  * 引擎筛选不含它们（直连调用不属于任何引擎，engine 维度存伪源标识）。
+ *
+ * 历史台账里可能仍有视觉转写时期写入的 `engine:'vision'` 行：读侧照常返回
+ * （总量不丢），但本类型不再允许产生新视觉行（视觉子系统已移除）。
  *
  * 单一写入者：台账文件只归本类持有的这一个 UsageLedger 实例（多个实例各有
  * 独立写链 + mtime 缓存会互相覆盖）。record 只记成功请求；失败/重试中的
@@ -15,7 +17,7 @@
 import type { LedgerEngineId, UsageLedgerEntry, UsageRow } from './usageLedger';
 import { UsageLedger } from './usageLedger';
 
-export type DirectUsageSource = 'vision' | 'titlegen';
+export type DirectUsageSource = 'titlegen';
 
 /** OpenAI 兼容 chat/completions 响应的 usage 字段（流式 usage 帧/非流式响应同形）。 */
 export interface CompletionUsage {

@@ -279,15 +279,14 @@ describe('engineSwitch', () => {
 
   describe('useNativeHandover（原生通道构造判据）', () => {
     const native = { nativeCapable: true };
-    const opts = { mode: 'full' as const, visionBridged: false, hasHistory: true };
+    const opts = { mode: 'full' as const, hasHistory: true };
 
-    it('full + 原生可用 + 非视觉桥 + 有历史 → true', () => {
+    it('full + 原生可用 + 有历史 → true', () => {
       expect(useNativeHandover(native, opts)).toBe(true);
     });
 
-    it('keep-prose / 视觉桥 / 无历史 / 非原生 → false', () => {
+    it('keep-prose / 无历史 / 非原生 → false', () => {
       expect(useNativeHandover(native, { ...opts, mode: 'keep-prose' })).toBe(false);
-      expect(useNativeHandover(native, { ...opts, visionBridged: true })).toBe(false);
       expect(useNativeHandover(native, { ...opts, hasHistory: false })).toBe(false);
       expect(useNativeHandover({}, opts)).toBe(false);
       expect(useNativeHandover({ nativeCapable: false }, opts)).toBe(false);

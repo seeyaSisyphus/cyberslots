@@ -2632,9 +2632,10 @@ input[type='number']::-webkit-inner-spin-button {
   flex: 1 1 0%;
 }
 
-[data-composer-measure='1'] [data-composer-frame],
+[data-composer-measure='1'],
 [data-composer-measure='1'] [data-composer-card] {
   flex: 0 0 auto;
+  max-height: none;
 }
 
 [data-composer-measure='1'] [data-composer-input] {

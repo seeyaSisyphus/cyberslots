@@ -8,7 +8,7 @@
 
 `EngineEvent` 联合类型目前约 52 个变体，混合了：
 1. **引擎事件**（真正的协议帧）
-2. **主进程指令**（cron、remote、vision 等）
+2. **主进程指令**（cron、remote 等）
 3. **产品状态**（tower、swarm 等）
 
 这违反了文件头注释「nothing engine-specific leaks past this file」的意图。
@@ -38,7 +38,6 @@
 主进程和 UI 产生的控制事件：
 - `cron.enqueue`
 - `remote.enqueue` / `remote.steer` / `remote.remove` / `remote.move`
-- `vision.progress`
 - `session.dispatching`
 - `session.shadowRefusal`
 - `session.noteAppended`

@@ -657,8 +657,6 @@ export const zh: MobileTranslations = {
   engineSwitchOverKeepProseTokens: '该档实际约 {chars} 字符（按 1 字符≈1 token 保守估算；占目标窗口 {pct}）',
   engineSwitchOverKeepProseDeclaredBudget:
     '目标窗口未知：本档按保守 {budget} 字符预算裁切（这是声明地板，不是目标窗口容量）。',
-  engineSwitchOverKeepProseUpperBound:
-    '（本对话含历史图片：预检不做图片转写，切过去时会补上转写描述并占用同一预算 —— 实际保留的工具输出只会比上面这个数少，切完的分割线报的是真值。）',
   // 兼容面：旧主进程/异常缺 fit 时说明原因；新主进程窗口未知时给 40k 声明预算，
   // 并由 engineSwitchOverKeepProseDeclaredBudget 披露「不是窗口容量」。
   engineSwitchOverKeepProseNoWindow:

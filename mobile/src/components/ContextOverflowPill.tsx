@@ -52,7 +52,7 @@ export function ContextOverflowPill({
   const dismiss = useRemoteStore((s) => s.dismissContextOverflow);
   const compactSession = useRemoteStore((s) => s.compactSession);
   // 压缩能力快照（单一真源 = 主进程 capabilities.compact，与 SessionToolbar 同解）：
-  // 不支持的引擎（agy / dsh）**前置**隐藏压缩入口 —— 否则点按只发必败 IPC、
+  // 不支持的引擎（dsh）**前置**隐藏压缩入口 —— 否则点按只发必败 IPC、
   // 用户拿到一个失败 Toast，而行条本身是该状态下唯一就地出口。
   const compactCapable = useRemoteStore(
     (s) => s.runtimeBySession[sessionId]?.capabilities?.compact !== false,
@@ -120,7 +120,7 @@ export function ContextOverflowPill({
             <ChevronRight size={12} className="shrink-0" />
           </RailIconSlot>
         </RailRowButton>
-        {/* 「换大模型」第二条出路（桌面同构）：dsh/agy 不支持压缩时这是行条上
+        {/* 「换大模型」第二条出路（桌面同构）：dsh 不支持压缩时这是行条上
             唯一可行的出口（底栏模型胶囊虽然常驻，但契约 272 要求两条出路就地可达）。
             与整行压缩按钮**互为兄弟**（不嵌套）→ 点它不会冒泡到压缩；
             左滑露出态下由 SwipeRail 的 capture 层优先收回（本按钮与其同层，不会被拦）。 */}

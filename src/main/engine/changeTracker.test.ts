@@ -1067,6 +1067,9 @@ describe('ChangeTracker 精度优先归因（E2/E3/E4）', () => {
     expect(audited.widened).toBeGreaterThanOrEqual(1);
     // E4 条目应带 confidence='suspected'（新增字段）
     expect(audited.entries.find((e) => e.path === path)?.confidence).toBe('suspected');
+    const visible = await tracker.listMerged('suspect-s', root, { includeSuspects: true });
+    expect(visible.find((e) => e.path === path)?.confidence).toBe('suspected');
+    expect((await tracker.listMerged('suspect-s', root)).map((e) => e.path)).not.toContain(path);
   }, 60000);
 
   it('shell 具名路径（E3）：窗口内写具名文件进清单', async () => {
@@ -1084,6 +1087,27 @@ describe('ChangeTracker 精度优先归因（E2/E3/E4）', () => {
     expect(entries.map((e) => e.path)).toContain(path);
     // 有回合归因 → confirmed（E3），行数来自回合 stats。
     expect(entries.find((e) => e.path === path)?.confidence).toBe('confirmed');
+  }, 60000);
+
+  it('shell 具名目录（E3）：递归删除目录下的每个文件都进清单', async () => {
+    const tracker = new ChangeTracker();
+    const dir = join(root, 'removed-tree');
+    const first = join(dir, 'a.ts');
+    const nested = join(dir, 'nested', 'b.ts');
+    mkdirSync(join(dir, 'nested'), { recursive: true });
+    writeFileSync(first, 'a\n');
+    writeFileSync(nested, 'b\n');
+    await tracker.onTurnStart('named-tree-s', root);
+
+    tracker.noteFileCapable('named-tree-s', 'cmd-tree', 'in_progress', 'shell');
+    tracker.noteShellPaths('named-tree-s', ['removed-tree'], root);
+    rmSync(dir, { recursive: true, force: true });
+    tracker.noteFileCapable('named-tree-s', 'cmd-tree', 'completed', 'shell');
+    await tracker.scanTurnEnd('named-tree-s', root);
+
+    const entries = await tracker.list('named-tree-s', root);
+    expect(new Set(entries.map((e) => e.path))).toEqual(new Set([first, nested]));
+    expect(entries.every((e) => e.status === 'deleted' && e.confidence === 'confirmed')).toBe(true);
   }, 60000);
 
   it('跨会话窗口：别会话 shell 窗口覆盖的写入不被本会话认领', async () => {
@@ -2006,6 +2030,230 @@ describe('ChangeTracker 终态收口（P4：失败与不可知不留下/销毁�
 
     await changes.scanTurnEnd(sid, root);
     expect(await changes.list(sid, root)).toEqual([]);
+  }, 60000);
+
+  it('真实帧序（Kimi 子代理）：父会话收全子代理与主代理编辑', async () => {
+    const sid = 'terminal-subagent-all';
+    const childA = join(root, 'subagent-a.ts');
+    const childB = join(root, 'subagent-b.ts');
+    const mainFile = join(root, 'main-edit.ts');
+    writeFileSync(childA, 'a0\n');
+    writeFileSync(childB, 'b0\n');
+    writeFileSync(mainFile, 'm0\n');
+    const sm = makeSM();
+    injectSession(sm, sid, 'kimi', root);
+    const changes = changesOf(sm);
+    await changes.onTurnStart(sid, root);
+
+    emit(sm, sid, {
+      type: 'tool.upsert', turnId: 1, toolCallId: 'parent-task', toolKind: 'task', status: 'in_progress',
+      content: {
+        progress: {
+          transcript: [
+            {
+              kind: 'tool_call', seq: 1, ts: 1, toolCallId: 'child-a', toolKind: 'edit',
+              input: JSON.stringify({ path: childA, old_string: 'a0\n', new_string: 'a1\n' }),
+            },
+            {
+              kind: 'tool_call', seq: 2, ts: 2, toolCallId: 'child-b', toolKind: 'edit',
+              input: JSON.stringify({ path: childB, old_string: 'b0\n', new_string: 'b1\n' }),
+            },
+          ],
+        },
+      },
+    } as unknown as EngineEvent);
+    writeFileSync(childA, 'a1\n');
+    writeFileSync(childB, 'b1\n');
+    writeFileSync(mainFile, 'm1\n');
+    emit(sm, sid, {
+      type: 'tool.upsert', turnId: 1, toolCallId: 'parent-task', status: 'completed',
+      content: {
+        progress: {
+          transcript: [
+            { kind: 'tool_result', seq: 3, ts: 3, toolCallId: 'child-a', ok: true },
+            { kind: 'tool_result', seq: 4, ts: 4, toolCallId: 'child-b', ok: true },
+          ],
+        },
+      },
+    } as unknown as EngineEvent);
+    emit(sm, sid, {
+      type: 'tool.upsert', turnId: 1, toolCallId: 'main-edit', toolKind: 'edit', status: 'completed',
+      locations: [mainFile],
+    } as unknown as EngineEvent);
+
+    await changes.scanTurnEnd(sid, root);
+    const entries = await changes.list(sid, root);
+    expect(new Set(entries.map((e) => e.path))).toEqual(new Set([childA, childB, mainFile]));
+  }, 60000);
+
+  it('真实帧序（Kimi 子代理）：失败编辑回收，成功 sibling 保留', async () => {
+    const sid = 'terminal-subagent-failed';
+    const good = join(root, 'subagent-good.ts');
+    const bad = join(root, 'subagent-bad.ts');
+    writeFileSync(good, 'good0\n');
+    writeFileSync(bad, 'bad0\n');
+    const sm = makeSM();
+    injectSession(sm, sid, 'kimi', root);
+    const changes = changesOf(sm);
+    await changes.onTurnStart(sid, root);
+
+    emit(sm, sid, {
+      type: 'tool.upsert', turnId: 1, toolCallId: 'parent-task', toolKind: 'task', status: 'in_progress',
+      content: {
+        progress: {
+          transcript: [
+            {
+              kind: 'tool_call', seq: 1, ts: 1, toolCallId: 'child-good', toolKind: 'edit',
+              input: JSON.stringify({ path: good, old_string: 'good0\n', new_string: 'good1\n' }),
+            },
+            {
+              kind: 'tool_call', seq: 2, ts: 2, toolCallId: 'child-bad', toolKind: 'edit',
+              input: JSON.stringify({ path: bad, old_string: 'bad0\n', new_string: 'bad1\n' }),
+            },
+          ],
+        },
+      },
+    } as unknown as EngineEvent);
+    writeFileSync(good, 'good1\n');
+    writeFileSync(bad, 'bad1\n');
+    emit(sm, sid, {
+      type: 'tool.upsert', turnId: 1, toolCallId: 'parent-task', status: 'completed',
+      content: {
+        progress: {
+          transcript: [
+            { kind: 'tool_result', seq: 3, ts: 3, toolCallId: 'child-good', ok: true },
+            { kind: 'tool_result', seq: 4, ts: 4, toolCallId: 'child-bad', ok: false },
+          ],
+        },
+      },
+    } as unknown as EngineEvent);
+
+    await changes.scanTurnEnd(sid, root);
+    expect((await changes.list(sid, root)).map((e) => e.path)).toEqual([good]);
+  }, 60000);
+
+  it('历史补账：空闲会话首次 changesList 只恢复成功子代理编辑且幂等', async () => {
+    const sid = 'terminal-subagent-history';
+    const good = join(root, 'history-good.ts');
+    const bad = join(root, 'history-bad.ts');
+    writeFileSync(good, 'good0\n');
+    writeFileSync(bad, 'bad0\n');
+    const sm = makeSM();
+    injectSession(sm, sid, 'kimi', root);
+    const changes = changesOf(sm);
+    await changes.onTurnStart(sid, root);
+    await changes.scanTurnEnd(sid, root);
+    writeFileSync(good, 'good1\n');
+    writeFileSync(bad, 'bad1\n');
+    const history = vi.spyOn(sm, 'getMessages').mockReturnValue([{
+      kind: 'tool_call', turnId: 1, toolCallId: 'history-parent',
+      content: {
+        progress: {
+          transcript: [
+            {
+              kind: 'tool_call', seq: 1, ts: 1, toolCallId: 'history-good', toolKind: 'edit',
+              input: JSON.stringify({ path: good, old_string: 'good0\n', new_string: 'good1\n' }),
+            },
+            {
+              kind: 'tool_call', seq: 2, ts: 2, toolCallId: 'history-bad', toolKind: 'edit',
+              input: JSON.stringify({ path: bad, old_string: 'bad0\n', new_string: 'bad1\n' }),
+            },
+            { kind: 'tool_result', seq: 3, ts: 3, toolCallId: 'history-good', ok: true },
+            { kind: 'tool_result', seq: 4, ts: 4, toolCallId: 'history-bad', ok: false },
+          ],
+        },
+      },
+    }] as never);
+    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get(sid)!;
+    live.meta.status = 'running';
+    expect(await sm.changesList(sid)).toEqual([]);
+    expect(history).not.toHaveBeenCalled();
+
+    live.meta.status = 'idle';
+    expect((await sm.changesList(sid)).map((e) => e.path)).toEqual([good]);
+    expect((await sm.changesList(sid)).map((e) => e.path)).toEqual([good]);
+    expect(history).toHaveBeenCalledTimes(1);
+  }, 60000);
+
+  it('历史补账不把已接受文件重新打开为待接受', async () => {
+    const sid = 'terminal-subagent-accepted';
+    const path = join(root, 'history-accepted.ts');
+    writeFileSync(path, 'accepted0\n');
+    const sm = makeSM();
+    injectSession(sm, sid, 'kimi', root);
+    const changes = changesOf(sm);
+    await changes.onTurnStart(sid, root);
+    await changes.scanTurnEnd(sid, root);
+    writeFileSync(path, 'accepted1\n');
+    changes.noteEdit(sid, path, root);
+    await changes.accept(sid, root, path);
+    vi.spyOn(sm, 'getMessages').mockReturnValue([{
+      kind: 'tool_call', turnId: 1, toolCallId: 'accepted-parent',
+      content: {
+        progress: {
+          transcript: [
+            {
+              kind: 'tool_call', seq: 1, ts: 1, toolCallId: 'accepted-edit', toolKind: 'edit',
+              input: JSON.stringify({ path, old_string: 'accepted0\n', new_string: 'accepted1\n' }),
+            },
+            { kind: 'tool_result', seq: 2, ts: 2, toolCallId: 'accepted-edit', ok: true },
+          ],
+        },
+      },
+    }] as never);
+
+    const entries = await sm.changesList(sid);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.status).toBe('accepted');
+  }, 60000);
+
+  it('隔离工作区 changesList 显示 E4 suspected，普通会话保持保守', async () => {
+    const sid = 'terminal-managed-suspect';
+    const path = join(root, 'managed-suspect.txt');
+    writeFileSync(path, 'base\n');
+    const sm = makeSM();
+    injectSession(sm, sid, 'dsh', root);
+    const changes = changesOf(sm);
+    await changes.onTurnStart(sid, root);
+    changes.noteFileCapable(sid, 'managed-shell', 'in_progress', 'shell');
+    writeFileSync(path, 'shell write\n');
+    changes.noteFileCapable(sid, 'managed-shell', 'completed', 'shell');
+    await changes.scanTurnEnd(sid, root);
+
+    expect(await sm.changesList(sid)).toEqual([]);
+    const live = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get(sid)!;
+    live.meta.worktree = {
+      branch: 'cs/test',
+      entries: [{ sourceRepo: root, repoRoot: root, branch: 'cs/test', path: root, managed: true, baseCommit: '' }],
+    };
+    const entries = await sm.changesList(sid);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ path, confidence: 'suspected' });
+  }, 60000);
+
+  it('历史 shell 补账：JSON 命令与 heredoc 后删除恢复为 E3', async () => {
+    const sid = 'terminal-shell-history';
+    const deleted = join(root, 'history-shell-deleted.ts');
+    const modified = join(root, 'history-shell-modified.ts');
+    writeFileSync(deleted, 'delete me\n');
+    writeFileSync(modified, 'before\n');
+    const sm = makeSM();
+    injectSession(sm, sid, 'dsh', root);
+    const changes = changesOf(sm);
+    await changes.onTurnStart(sid, root);
+    await changes.scanTurnEnd(sid, root);
+    rmSync(deleted);
+    writeFileSync(modified, 'after\n');
+    const command = `python3 - <<'PY'\np='history-shell-modified.ts'\ns=open(p).read()\nopen(p,'w').write(s.replace('before','after'))\nPY\nrm -f history-shell-deleted.ts`;
+    vi.spyOn(sm, 'getMessages').mockReturnValue([{
+      kind: 'tool_call', turnId: 1, toolCallId: 'history-shell', toolKind: 'execute', status: 'completed',
+      content: { command: JSON.stringify({ command }) },
+    }] as never);
+
+    const entries = await sm.changesList(sid);
+    expect(new Set(entries.map((e) => e.path))).toEqual(new Set([deleted, modified]));
+    expect(entries.find((e) => e.path === deleted)?.status).toBe('deleted');
+    expect(entries.find((e) => e.path === modified)?.status).toBe('modified');
   }, 60000);
 
   it('匿名工具事件用稳定键：终态能关闭 in_progress 留下的开放 intent', async () => {

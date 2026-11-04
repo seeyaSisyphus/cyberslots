@@ -94,7 +94,6 @@ beforeEach(() => {
 
 function makeSM(
   engineDefaults: Record<string, { modelId?: string; effort?: string }> = {},
-  vision: { enabled?: boolean; targets?: { engine: string; models: string[] }[] } = {},
 ): SessionManager {
   const settings = {
     cnyRate: 7.2,
@@ -103,8 +102,6 @@ function makeSM(
     engineDefaults,
     browserUse: { enabled: false },
     computerUse: undefined,
-    // 缺省关 + 无目标：存量用例维持「不走视觉桥」的口径。
-    vision: { enabled: vision.enabled ?? false, targets: vision.targets ?? [] },
     mcpManager: false,
     mcpServers: [],
   };
@@ -378,7 +375,7 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
     injectSession(sm, metaOf('s1', 'codex'));
     // 单轮 130 万字符正文 → 全量种子超过 SEED_ABSOLUTE_MAX_CHARS（1.2M）。
     seedMessages(sm, 's1', history(2, 1_300_000));
-    state.window = 0; // 引擎未上报窗口：antigravity 恒此态、claude 未习得亦同
+    state.window = 0; // 引擎未上报窗口：claude 未习得时即此态
     const before = liveSessions(sm).size;
 
     const plan = await sm.planEngineSwitch('s1', 'kimi');
@@ -796,33 +793,6 @@ describe('原生 transcript 交接（claude 目标 + 全量档）', () => {
     expect(existsSync(join(fakeHome, '.claude'))).toBe(false);
   });
 
-  it('视觉桥名单命中的 claude 目标：不用原生档（声明「看不了图」时不能内联真图片块）', async () => {
-    const { existsSync } = await import('node:fs');
-    const sm = makeSM({ claude: { modelId: 'sonnet' } });
-    // 把 settings.vision 换成「claude 的 sonnet **实际下发的模型**需要视觉转写」。
-    // 名单匹配的是**实际模型 id**（claude 的 modelId 是别名，须先过
-    // resolveClaudeActualModelId —— 与真实转写链路传的是同一个值），故这里也按
-    // 同一条链算出名单项，而不是写死 'sonnet'。
-    const { resolveClaudeActualModelId } = await import('./claude/resolveClaude');
-    const actualModel = resolveClaudeActualModelId('sonnet');
-    expect(actualModel).toBeTruthy();
-    const priv = sm as unknown as { settings: { get: () => Record<string, unknown> } };
-    const base = priv.settings.get();
-    priv.settings = {
-      get: () => ({ ...base, vision: { enabled: true, targets: [{ engine: 'claude', models: [actualModel] }] } }),
-    } as never;
-    injectSession(sm, metaOf('s1', 'codex'));
-    seedMessages(sm, 's1', history(3));
-    state.window = 10_000_000;
-
-    const created = await sm.forkToEngine('s1', 'claude');
-    expect(created.engineSessionId).toBeUndefined();
-    expect(created.contextSeed).toBeTruthy();
-    expect(dividerOf(sm, created.id).find((t) => t.startsWith('⇄ '))!).toContain('全量交接');
-    expect(detailOf(sm, created.id).find((d) => d.includes('全量交接'))!).toContain('完整交接 3 轮');
-    expect(existsSync(join(fakeHome, '.claude'))).toBe(false);
-  });
-
   it('★ 写盘失败 → 回落文本种子，且 compatAudit + log 留痕（回落路径可达，不静默降级）', async () => {
     const sm = makeSM({ claude: { modelId: 'sonnet' } });
     injectSession(sm, metaOf('s1', 'codex'));
@@ -1048,8 +1018,6 @@ describe('keep-prose 档：正文全留、工具输出按预算从新往旧回�
     expect(fit.keptSubagentOutputs).toBe(1);
     expect(fit.keptToolOutputs).toBe(2);
     expect(fit.droppedToolOutputs).toBe(3);
-    // 本会话无图（或视觉关）→ 预检与真切逐字符同源，上面的数字是恒等值而非上界。
-    expect(fit.historyImagesBridged).toBe(false);
   });
 
   /** 含图历史：id 必须与 historyWithTools 里的 u1 区分开 —— messageStore 按 id 去重，
@@ -1059,30 +1027,17 @@ describe('keep-prose 档：正文全留、工具输出按预算从新往旧回�
     ...historyWithTools(),
   ];
 
-  it('★ 含图 + 视觉命中目标引擎/模型 → 预检标出「数字只是上界」（转写描述只在 fork 侧进种子）', async () => {
-    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } }, { enabled: true, targets: [{ engine: 'kimi', models: ['kimi-k2'] }] });
-    sm.setVisionTools({} as never); // 只要非空即可（预检不调用它，只判门闸）
+  it('含图历史：预检与 fork 用同一预算口径，不再有「数字只是上界」的披露字段', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
     injectSession(sm, metaOf('s1', 'codex'));
     seedMessages(sm, 's1', withImage());
     state.window = 1_000;
 
     const plan = await sm.planEngineSwitch('s1', 'kimi');
     expect(plan.tier).toBe('over');
-    expect(plan.keepProseFit!.historyImagesBridged).toBe(true);
-  });
-
-  it('含图但视觉没配到目标引擎/模型 → 不刷假免责（门闸与 fork 侧逐字同源）', async () => {
-    // 视觉只配了 claude，本次切到 kimi：fork 侧 isVisionTarget 为假 → 根本不转写，
-    // 种子与预检逐字符相同 → 标 true 会让框里那句「实际只会更少」与分割线自相矛盾。
-    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } }, { enabled: true, targets: [{ engine: 'claude', models: ['claude-sonnet-4-5'] }] });
-    sm.setVisionTools({} as never);
-    injectSession(sm, metaOf('s1', 'codex'));
-    seedMessages(sm, 's1', withImage());
-    state.window = 1_000;
-
-    const plan = await sm.planEngineSwitch('s1', 'kimi');
-    expect(plan.tier).toBe('over');
-    expect(plan.keepProseFit!.historyImagesBridged).toBe(false);
+    const fit = plan.keepProseFit!;
+    // 把「历史图片转写介入预算」的披露字段加回 → 红（视觉子系统已移除）。
+    expect((fit as unknown as Record<string, unknown>).historyImagesBridged).toBeUndefined();
   });
 
   it('切成功且正文一条不丢：最早轮次的提问与回答在场、早期工具输出只剩标题行', async () => {

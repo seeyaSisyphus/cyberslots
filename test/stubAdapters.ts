@@ -7,10 +7,9 @@
  * 所需的依赖换成空桩 —— 与各 adapter 自己的单测同一手法。
  *
  * ⚠ 构造期版本门会在这里生效（claude 未给 cliEntry 时 `claudeSupportsGoalCommand`
- * 的判定、agy 未给 cliPath 时同理）—— 那正是我们要如实反映的「实例实况」。
+ * 的判定）—— 那正是我们要如实反映的「实例实况」。
  */
 
-import { AntigravityAdapter } from '../src/main/engine/antigravity/AntigravityAdapter';
 import { ClaudeAdapter } from '../src/main/engine/claude/ClaudeAdapter';
 import { CodexAdapter } from '../src/main/engine/codex/CodexAdapter';
 import { DshAdapter } from '../src/main/engine/dsh/DshAdapter';
@@ -34,7 +33,6 @@ export function buildStubAdapters(): Record<EngineId, () => EngineAdapter> {
     codex: () => new CodexAdapter({ cwd: '.' }, () => undefined),
     opencode: () => new OpencodeAdapter({ cwd: '.' }, {} as never, {} as never, () => undefined),
     'omp': () => new OmpAdapter({ cwd: '.' }, () => undefined),
-    antigravity: () => new AntigravityAdapter({ cwd: process.cwd(), quietResumeFallback: true }, () => undefined),
     claude: () => new ClaudeAdapter({ cwd: '.' }, () => undefined),
     dsh: () =>
       new DshAdapter(

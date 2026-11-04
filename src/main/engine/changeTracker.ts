@@ -75,7 +75,7 @@ import type { ShadowGitSettings, ShadowRefusal, ToolCallStatus } from '@shared/t
 import { isVirtualPath } from '@shared/virtualPath';
 import { log } from '../log/logger';
 import { pathKeyOf, pathOpsForPaths, relativePathOr } from '../util/pathFlavor';
-import type { EditReceipt } from './fileMutationRisk';
+import { applyEvidence, mergeChanges, pathsFor, shellPathMatches, statForAttribution, type EditReceipt } from './fileMutationRisk';
 import { ShadowGit, gitBlobHashHex } from './shadowGit';
 import type { FileStatus } from './shadowGit';
 import { generateTraceId, shadowEventBus } from './shadowGitObserver';
@@ -727,6 +727,24 @@ export class ChangeTracker {
     }
   }
 
+  async baselineChangedPaths(sessionId: string, root: string): Promise<string[]> {
+    await this.awaitRebind(sessionId);
+    this.ensureLoaded(sessionId);
+    this.ensureCanonicalPaths(sessionId, root);
+    return pathsFor(this.state(sessionId).baselineHash, root, (r, h) => this.diffStatShared(r, h));
+  }
+
+  noteShellEvidence(sessionId: string, rawPath: string, root: string, candidates?: readonly string[]): string[] {
+    this.ensureLoaded(sessionId);
+    this.ensureCanonicalPaths(sessionId, root);
+    const { matched, dirty } = applyEvidence(this.state(sessionId), root, rawPath, candidates);
+    if (dirty) {
+      this.markLedgerDirty();
+      this.persist(sessionId);
+    }
+    return matched;
+  }
+
   /** 工具终态（与 toolKind/toolName/title/command **无关**）：只收证据、不建证据。
    *
    *  为什么需要它：Claude 的通用收卡终态帧只有 {turnId,toolCallId,status,content}，
@@ -1043,7 +1061,7 @@ export class ChangeTracker {
             if (pending.files.has(rel)) {
               mine.push(rel);
               tiers.set(rel, 'E2');
-            } else if (!this.ledgeredByOther(sessionId, root, rel) && shellNamed.has(rel)) {
+            } else if (!this.ledgeredByOther(sessionId, root, rel) && shellPathMatches(shellNamed, rel)) {
               mine.push(rel);
               tiers.set(rel, 'E3');
             } else {
@@ -1079,7 +1097,7 @@ export class ChangeTracker {
               }
               const times = this.changedInFileToolWindow(root, rel, fileToolWindows);
               const keepAsE3 =
-                pending.shellNamed?.has(rel) === true &&
+                shellPathMatches(pending.shellNamed ?? new Set<string>(), rel) === true &&
                 times !== null &&
                 !this.windowOfOther(sessionId, root, times) &&
                 !this.claimedByOther(sessionId, root, rel, pending.ts) &&
@@ -1375,7 +1393,7 @@ export class ChangeTracker {
     // 未具名 shell 窗口命中 = 可能有别的写者；具名 shell（E3 证据）仍允许校验，
     // mismatch 在 scanTurnEnd 里按 E3 兜底保留可见。
     const times = this.changedInFileToolWindow(root, rel, fileToolWindows);
-    if (times && !pending.shellNamed?.has(rel)) return 'unknown';
+    if (times && !shellPathMatches(pending.shellNamed ?? new Set<string>(), rel)) return 'unknown';
     const healthy = (list: EditReceipt[]): EditReceipt[] =>
       list.filter((r) => (pending.toolStatus?.get(r.toolCallId) ?? 'success') !== 'failed');
     const receipts = healthy(all);
@@ -1735,22 +1753,15 @@ export class ChangeTracker {
     this.persist(hostSessionId);
   }
 
-  /** 主对话口径的变更清单：本会话条目 + 已挂接 Builder 条目（按绝对路径去重）。
-   *  合并策略与 resolveOwner 严格一致：待接受条目优先于已接受条目；双方
-   *  同为待接受时保留主对话条目（主对话自己的归因永远优先展示）。 */
-  async listMerged(sessionId: string, root: string): Promise<SessionChangeEntry[]> {
-    const merged = new Map((await this.list(sessionId, root)).map((e) => [pathKeyOf(e.path), e] as const));
-    const host = this.sessions.get(sessionId);
-    if (!host) return [...merged.values()];
-    for (const [sourceId, sourceRoot] of host.linked) {
-      if (sourceId === sessionId || !sourceRoot) continue;
-      for (const e of await this.list(sourceId, sourceRoot)) {
-        const key = pathKeyOf(e.path);
-        const prev = merged.get(key);
-        if (!prev || (prev.status === 'accepted' && e.status !== 'accepted')) merged.set(key, e);
-      }
-    }
-    return [...merged.values()];
+  async listMerged(sessionId: string, root: string, opts?: { includeSuspects?: boolean }): Promise<SessionChangeEntry[]> {
+    const audited = opts?.includeSuspects ? (await this.auditList(sessionId, root)).entries : undefined;
+    return mergeChanges({
+      own: await this.list(sessionId, root),
+      audited,
+      linked: this.sessions.get(sessionId)?.linked ?? [],
+      hostSessionId: sessionId,
+      list: (sourceId, sourceRoot) => this.list(sourceId, sourceRoot),
+    });
   }
 
   /** 主对话口径的单文件 diff：解析到实际归属会话后取它的基线。 */
@@ -2618,21 +2629,14 @@ export class ChangeTracker {
     );
   }
 
-  /** 文件 mtime 或 ctime 是否落在任一可写文件工具执行窗口内（含容差）。
-   *  命中返回该文件的两种时间（供跨会话窗口否决复用同一次 stat）；文件已不
-   *  存在（删除类 diff）拿不到时间证据 → null，不归因，宁缺毋滥。 */
   private changedInFileToolWindow(
     root: string,
     rel: string,
     windows: Array<{ start: number; end: number }>,
   ): { mtimeMs: number; ctimeMs: number } | null {
     if (windows.length === 0) return null;
-    let st: ReturnType<typeof statSync>;
-    try {
-      st = statSync(join(root, rel));
-    } catch {
-      return null;
-    }
+    const st = statForAttribution(root, rel);
+    if (!st) return null;
     // mtime 与 ctime 任一落入窗口即视为「本回合工具窗口内被写」：某些编辑器
     // /工具只推进其中一个（保留 mtime 的原地改写、或 chmod/rename 抬 ctime）。
     const inWindow = (t: number): boolean =>

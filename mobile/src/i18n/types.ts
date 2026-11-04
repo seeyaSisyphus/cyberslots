@@ -592,7 +592,6 @@ export interface MobileTranslations {
   engineSwitchOverKeepProseTruncated: string;
   engineSwitchOverKeepProseTokens: string;
   engineSwitchOverKeepProseDeclaredBudget: string;
-  engineSwitchOverKeepProseUpperBound: string;
   engineSwitchOverKeepProseNoWindow: string;
   engineSwitchTargetModelMissing: string;
   engineSwitchPrecheckFailed: string;
@@ -707,7 +706,7 @@ export interface MobileTranslations {
   settingEffectPermOmpYolo: string;
   /** omp 其他档：引擎侧档位必须重启，重启延到本回合结束（降档不会立刻收紧）。 */
   settingEffectPermTurnEnd: string;
-  /** codex / antigravity：本回合不变，下一条消息起生效。 */
+  /** codex：本回合不变，下一条消息起生效。 */
   settingEffectPermNextTurn: string;
   /** Pi：无权限面。 */
   settingEffectPermNone: string;

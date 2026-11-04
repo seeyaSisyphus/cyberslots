@@ -16,7 +16,6 @@ const ENGINES: EngineInfo[] = [
   { id: 'kimi', label: 'Kimi Code', available: true },
   { id: 'codex', label: 'Codex', available: true },
   { id: 'opencode', label: 'opencode', available: false },
-  { id: 'antigravity', label: 'Antigravity', available: true },
   { id: 'pi', label: 'Pi', available: true },
 ];
 
@@ -37,7 +36,7 @@ describe('EnginePickerSheet', () => {
     document.body.innerHTML = '';
   });
 
-  it('复用 EnginePicker 三列品牌网格：无搜索框、默认剔除冻结引擎、未安装引擎置灰、点选触发回调并收起', async () => {
+  it('复用 EnginePicker 三列品牌网格：无搜索框、未安装引擎置灰、点选触发回调并收起', async () => {
     const onChange = vi.fn();
     const onClose = vi.fn();
 
@@ -59,8 +58,7 @@ describe('EnginePickerSheet', () => {
     expect(heading?.textContent).toBe('裁判 · 引擎');
     expect(document.body.querySelector('input')).toBeNull();
 
-    // 2. 剔除冻结引擎 Antigravity；DSH 展示短名且带品牌 SVG 图标
-    expect(document.body.textContent).not.toContain('Antigravity');
+    // 2. DSH 展示短名且带品牌 SVG 图标
     const buttons = Array.from(document.body.querySelectorAll('button'));
     const dshBtn = buttons.find((b) => (b.textContent ?? '').trim() === 'DSH');
     expect(dshBtn).toBeDefined();

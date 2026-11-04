@@ -56,7 +56,7 @@
 
 ### 成功率 / grounding（工具面 13 个）
 - 新增 read 级：`wait` / `wait_for_window`（见上）。
-- **截图坐标自动映射**：`captureScreenJpeg` 记录 `主屏尺寸 ↔ 压缩图尺寸`（`lastShotScale`）；`click/double_click/right_click/type/scroll` 的 x/y 默认按「最近截图坐标」自动换算回真实桌面像素，`space:"screen"` 表示模型给的就是桌面物理坐标（如 `vision.measure origin:"screen"` 的输出）。
+- **截图坐标自动映射**：`captureScreenJpeg` 记录 `主屏尺寸 ↔ 压缩图尺寸`（`lastShotScale`）；`click/double_click/right_click/type/scroll` 的 x/y 默认按「最近截图坐标」自动换算回真实桌面像素，`space:"screen"` 表示模型给的就是桌面物理坐标（原 `vision.measure` 的屏幕坐标联动已随视觉子系统移除）。
 - `screenshot` 工具返回图片 + 尺寸说明文本：「主屏 WxH → 已缩放为 w×h；后续坐标默认按本图坐标自动换算，桌面物理坐标请传 space:"screen"」。
 - `vision.measure` 的 `origin:"screen"` 屏幕坐标输出同步提示「computer click 请传 space:"screen"」，与 computer 侧 space 契约对齐。
 

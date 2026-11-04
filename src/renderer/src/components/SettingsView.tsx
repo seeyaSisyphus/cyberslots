@@ -7,22 +7,20 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, CalendarDays, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, GitBranch, Globe, GripVertical, Info, Keyboard, Monitor, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
+import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, CalendarDays, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, GitBranch, Globe, Info, Keyboard, Monitor, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Trash2, Wand2, X } from 'lucide-react';
 import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
 
-import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextMenuStatus, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, HolidayCalendarStatus, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, TitleGenSettings } from '@shared/types';
+import type { AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextMenuStatus, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, HolidayCalendarStatus, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
 import { windowToDisplay, windowToUtc } from '@shared/offpeakWindow';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import { hiddenModelsDeltaForToggle, type HiddenModelsDelta } from '@shared/remote';
 import type { DataDirInspect, DataDirMigrateProgress, StorageCategoryId, StorageUsage, ClaudeSkillProposalsProbeResult } from '@shared/ipc';
-import { isRaceActive } from '@shared/race';
-import { announceSystem, drainRaceRescue, useChatStore } from '../store/chatStore';
+import { useChatStore } from '../store/chatStore';
 import { useAirspaceLayer } from '../store/airspaceStore';
-import { useRaceStore } from '../store/raceStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
-import { agyWindowLabel, engineHintKey, translate, useLang, useT, type MsgKey } from '../i18n';
+import { engineHintKey, useLang, useT, type MsgKey } from '../i18n';
 import { ENGINE_LABELS, EngineIcon, useEngineOrder } from './EngineIcon';
 import { RaceHorse } from './RaceHorse';
 import { BrandHero, BrandMark, BrandSpinner } from './brand';
@@ -36,7 +34,6 @@ import {
   DEVICE_DURATION_MAX_SEC,
 } from '@shared/deviceMetrics';
 import { useRoleCatalogs } from './race/modelCatalogs';
-import { ANTIGRAVITY_LABELS } from './race/modelCatalogs';
 import { filterModelOptions, groupModelOptions, withCurrent } from '@shared/modelCatalog';
 import { useEscClose } from '../hooks/useEscClose';
 import { createPortal } from 'react-dom';
@@ -46,7 +43,6 @@ import { McpServersSection, SkillsSection } from './SettingsExtensions';
 import { WorktreeManager } from './WorktreeManager';
 import { SubagentRolesCard, KimiSubagentCard } from './SettingsSubagents';
 import { subagentCapability, type SubagentCapabilityLevel } from '@shared/subagentCapabilities';
-import { VisionSection } from './SettingsVision';
 import { DocumentsSection } from './SettingsDocuments';
 import { WebBrowserSection } from './SettingsWebBrowser';
 import { RemoteSection } from './SettingsRemote';
@@ -61,7 +57,7 @@ import { ENGINE_CONFIG_CARDS, ENGINE_DEFAULTS_HINTS, useEngineCatalogReload } fr
 
 type MainCategory = 'general' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
-type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-voice' | 'tool-vision' | 'tool-documents' | 'tool-mcp' | 'tool-skills' | 'tool-worktree' | 'tool-title' | 'tool-remote';
+type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-voice' | 'tool-documents' | 'tool-mcp' | 'tool-skills' | 'tool-worktree' | 'tool-title' | 'tool-remote';
 /** 导航分类：固定页 + 引擎分组（总览页 'engines' + 主进程每引擎一个子页，按 engineOrder 列出）
  *  + 工具分组（总览页 'tools' + 每工具一个子页）。 */
 type Category = MainCategory | 'engines' | 'tools' | EngineId | ToolId;
@@ -80,12 +76,11 @@ const CATEGORIES: Array<{ id: MainCategory; key: MsgKey; icon: React.ReactNode }
   { id: 'about', key: 'settingsAbout', icon: <Info size={15} /> },
 ];
 
-/** 工具分组子页 — 浏览器 / 桌面控制、视觉、MCP、技能、标题生成（原 ToolsPane + 通用页移入）。 */
+/** 工具分组子页 — 浏览器 / 桌面控制、文档、MCP、技能、标题生成（原 ToolsPane + 通用页移入）。 */
 const TOOL_CATEGORIES: Array<{ id: ToolId; key: MsgKey; icon: React.ReactNode; hintKey: MsgKey }> = [
   { id: 'tool-browser', key: 'settingsToolBrowser', icon: <Monitor size={15} />, hintKey: 'settingsToolBrowserHint' },
   { id: 'tool-webbrowser', key: 'settingsToolWebBrowser', icon: <Globe size={15} />, hintKey: 'settingsToolWebBrowserHint' },
   { id: 'tool-voice', key: 'settingsToolVoice', icon: <Mic size={15} />, hintKey: 'settingsToolVoiceHint' },
-  { id: 'tool-vision', key: 'settingsToolVision', icon: <Eye size={15} />, hintKey: 'settingsToolVisionHint' },
   { id: 'tool-documents', key: 'settingsToolDocuments', icon: <FileText size={15} />, hintKey: 'settingsToolDocumentsHint' },
   { id: 'tool-mcp', key: 'settingsToolMcp', icon: <Plug size={15} />, hintKey: 'settingsToolMcpHint' },
   { id: 'tool-skills', key: 'settingsToolSkills', icon: <Wand2 size={15} />, hintKey: 'settingsToolSkillsHint' },
@@ -145,7 +140,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'storageUsage', 'storageUsageTotal', 'storageUsageHint',
     'storageRescan', 'storageShadowClean', 'storageShadowGc',
     'storageCatShadow', 'storageCatMessages', 'storageCatChanges', 'storageCatPasted',
-    'storageCatBrowser', 'storageCatVision', 'storageCatLogs', 'storageCatSkills',
+    'storageCatBrowser', 'storageCatLogs', 'storageCatSkills',
     'storageCatScratch', 'storageCatChromium', 'storageCatOther',
   ],
   pricing: [
@@ -169,11 +164,6 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'sttSection', 'sttEnableLabel', 'sttTencentSecretId', 'sttTencentSecretKey', 'sttTencentAppId',
     'sttTencentEngine', 'sttTencentFilterPunc', 'sttTencentFilterModal', 'sttTencentConvertNum',
   ],
-  'tool-vision': [
-    'visionSection', 'visionEnabledLabel', 'visionBaseUrl', 'visionApiKey', 'visionModel',
-    'visionTimeout', 'visionMaxTokens', 'visionMaxSide', 'visionMaxConcurrent', 'visionDeadline',
-    'visionPrompt', 'visionQueryConditioned', 'visionTargets', 'visionOnError',
-  ],
   'tool-documents': [
     'docSection', 'docKimiKapLabel', 'docOpencodePdfLabel', 'docOtherEnginesLabel',
     'docOverridesLabel', 'docOverrideAdd', 'docFailureCacheHint',
@@ -193,11 +183,6 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'remoteHostSecret', 'remoteGenerateQr', 'remoteDevices', 'remotePushDevices',
   ],
 };
-
-/** 透明 1px 拖影 — 隐藏系统默认的半透明行快照（拖拽重排的视觉反馈
- *  改走 FLIP 实体位移，见引擎顺序列表）。 */
-const DRAG_BLANK_IMG = new Image();
-DRAG_BLANK_IMG.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
 export default function SettingsView(): JSX.Element | null {
   const t = useT();
@@ -485,10 +470,10 @@ export default function SettingsView(): JSX.Element | null {
           <button onClick={close} className="mb-3 flex items-center gap-2 rounded-lg px-1 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
             <ArrowLeft size={15} /> {t('back')}
           </button>
-            {/* 设置搜索 — 按分类标签 + 具体配置项词条过滤导航；内容区按真实
-                DOM 文本命中到具体行。Esc 在输入框内优先清空搜索而不是关设置。 */}
+            {/* 设置搜索 — 放大镜对齐首列轴线（23.5px），文本对齐左缘（41px）；
+                按分类+词条过滤。Esc 在框内优先清空。 */}
             <div className="relative mb-3">
-              <Search size={13} className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint" />
+              <Search size={15} className="pointer-events-none absolute left-1 top-1/2 -translate-y-1/2 text-ink-faint" />
               <input
                 value={settingsQuery}
                 onChange={(e) => setSettingsQuery(e.target.value)}
@@ -506,7 +491,7 @@ export default function SettingsView(): JSX.Element | null {
                 }}
                 placeholder={t('settingsSearchPlaceholder')}
                 aria-label={t('settingsSearchPlaceholder')}
-                className="w-full rounded-lg border border-line bg-bg-panel py-1.5 pl-8 pr-7 text-ui outline-none transition placeholder:text-ink-faint focus:border-accent"
+                className="w-full rounded-lg border border-line bg-bg-panel py-1.5 pl-[29px] pr-7 text-ui outline-none transition placeholder:text-ink-faint focus:border-accent"
               />
               {settingsQuery && (
                 <button
@@ -1179,8 +1164,6 @@ function ToolPane({ tool, settings, commit }: { tool: ToolId } & PaneProps): JSX
       return <BrowserDesktopSection settings={settings} commit={commit} />;
     case 'tool-webbrowser':
       return <WebBrowserSection settings={settings} commit={commit} />;
-    case 'tool-vision':
-      return <VisionSection settings={settings} commit={commit} />;
     case 'tool-documents':
       return <DocumentsSection settings={settings} commit={commit} />;
     case 'tool-mcp':
@@ -2987,7 +2970,6 @@ const STORAGE_CAT_KEYS: Record<StorageCategoryId, MsgKey> = {
   changes: 'storageCatChanges',
   pasted: 'storageCatPasted',
   browser: 'storageCatBrowser',
-  vision: 'storageCatVision',
   logs: 'storageCatLogs',
   skills: 'storageCatSkills',
   scratch: 'storageCatScratch',
@@ -3104,183 +3086,50 @@ function StorageUsageCard(): JSX.Element {
 
 function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngine: (id: EngineId) => void }): JSX.Element {
   const t = useT();
+  const engineOrder = useEngineOrder();
   const refreshEngineConfigsTracked = useChatStore((s) => s.refreshEngineConfigsTracked);
   const availability = useChatStore((s) => s.engineAvailability);
   const [snap, setSnap] = useState<EngineConfigsSnapshot | null>(null);
+
   useEffect(() => {
     void refreshEngineConfigsTracked().then((next) => {
       if (!next.stale) setSnap(next.snap);
     });
   }, [refreshEngineConfigsTracked]);
 
-  // 引擎列表顺序：拖拽排序 — 拖动中实时预览重排（FLIP 位移动画），
-  // 松手提交完整序列；取消（Esc/拖出）则弹回原序。
-  const engineOrder = useEngineOrder();
-  const [dragId, setDragId] = useState<EngineId | null>(null);
-  const [draft, setDraft] = useState<EngineId[] | null>(null);
-  const dropCommitted = useRef(false);
-  const rowRefs = useRef(new Map<EngineId, HTMLDivElement>());
-  const flipTops = useRef(new Map<EngineId, number>());
-  const order = draft ?? engineOrder;
-
-  /** 重排前先快照各行纵坐标 — 渲染后在 useLayoutEffect 里做 FLIP 反演位移。 */
-  const snapshotRows = (): void => {
-    flipTops.current.clear();
-    for (const [id, el] of rowRefs.current) flipTops.current.set(id, el.getBoundingClientRect().top);
-  };
-  useLayoutEffect(() => {
-    // FLIP：新位置先反向平移回旧位置，下一帧释放到 0 — 行以缓动曲线“让位”
-    // 而非瞬移。无快照时不动（仅拖拽/弹回引发的重排才有动画）。
-    for (const [id, el] of rowRefs.current) {
-      const prevTop = flipTops.current.get(id);
-      if (prevTop === undefined) continue;
-      const dy = prevTop - el.getBoundingClientRect().top;
-      if (!dy) continue;
-      el.style.transition = 'none';
-      el.style.transform = `translateY(${dy}px)`;
-      requestAnimationFrame(() => {
-        el.style.transition = 'transform 240ms cubic-bezier(0.22, 1, 0.36, 1)';
-        el.style.transform = '';
-      });
-    }
-    flipTops.current.clear();
-  });
-
-  /** 拖到某行上方 → 把被拖引擎插到该行位置（预览序，未提交）。 */
-  const previewMove = (overId: EngineId): void => {
-    if (!dragId || dragId === overId) return;
-    const cur = draft ?? engineOrder;
-    const from = cur.indexOf(dragId);
-    const to = cur.indexOf(overId);
-    if (from < 0 || to < 0 || from === to) return;
-    const next = [...cur];
-    next.splice(from, 1);
-    next.splice(to, 0, dragId);
-    snapshotRows();
-    setDraft(next);
-  };
-  const commitDrag = (): void => {
-    if (draft && draft.join('|') !== engineOrder.join('|')) commit({ engineOrder: draft });
-    dropCommitted.current = true;
-  };
-  const endDrag = (): void => {
-    setDragId(null);
-    if (!dropCommitted.current && draft) {
-      // 未落在有效目标上（Esc/拖出窗口）→ 弹回原序（同样走 FLIP）。
-      snapshotRows();
-      setDraft(null);
-    }
-    dropCommitted.current = false;
-  };
-  // 提交后 settings 回到与预览序一致 → 静默释放 draft（无视觉跳变）。
-  useEffect(() => {
-    if (draft && !dragId && draft.join('|') === engineOrder.join('|')) setDraft(null);
-  }, [draft, dragId, engineOrder]);
-
-  /** 快照 → 安装态/版本（kimi/codex 无 CLI 探测，安装态用配置存在性近似，
-   *  版本号来自 npm 包/`--version` 探测；快照未到时回退 store 可用性，
-   *  undefined = 探测中）。 */
-  const statusOf = (id: EngineId): { installed?: boolean; version?: string } => {
-    if (!snap) return { installed: availability?.[id] };
-    switch (id) {
-      case 'codex':
-        return { installed: snap.codex.exists, version: snap.codex.version };
-      case 'kimi':
-        return { installed: snap.kimi.exists, version: snap.kimi.version };
-      case 'opencode':
-        return { installed: snap.opencode.installed, version: snap.opencode.version };
-      case 'omp':
-        return { installed: snap['omp'].installed, version: snap['omp'].version };
-      case 'antigravity':
-        return { installed: snap.antigravity.installed, version: snap.antigravity.version };
-      case 'claude':
-        return { installed: snap.claude.installed, version: snap.claude.version };
-      case 'dsh':
-        // 主进程 dsh 探测尚未填充时 snap.dsh 可能为 undefined — 防御性可选链。
-        return { installed: snap.dsh?.installed, version: snap.dsh?.version };
-      case 'pi':
-        // 主进程 Pi 探测尚未填充时 snap.pi 可能为 undefined — 防御性可选链。
-        return { installed: snap.pi?.installed, version: snap.pi?.version };
-    }
-  };
+  const statusOf = useCallback(
+    (id: EngineId): { installed?: boolean; version?: string } => {
+      if (!snap) return { installed: availability?.[id] };
+      switch (id) {
+        case 'codex':
+          return { installed: snap.codex.exists, version: snap.codex.version };
+        case 'kimi':
+          return { installed: snap.kimi.exists, version: snap.kimi.version };
+        case 'opencode':
+          return { installed: snap.opencode.installed, version: snap.opencode.version };
+        case 'omp':
+          return { installed: snap['omp'].installed, version: snap['omp'].version };
+        case 'claude':
+          return { installed: snap.claude.installed, version: snap.claude.version };
+        case 'dsh':
+          return { installed: snap.dsh?.installed, version: snap.dsh?.version };
+        case 'pi':
+          return { installed: snap.pi?.installed, version: snap.pi?.version };
+      }
+    },
+    [snap, availability],
+  );
 
   return (
     <div className="space-y-7">
-      <Section title={t('supportedEngines')}>
-        <div className="w-full space-y-1.5">
-          {engineOrder.map((id) => {
-            const { installed, version } = statusOf(id);
-            const off = installed === false;
-            return (
-              <button
-                key={id}
-                onClick={() => onOpenEngine(id)}
-                title={off ? t('engineNotInstalledHint') : undefined}
-                className={`flex w-full items-center gap-3 rounded-xl border border-line bg-bg-panel px-4 py-3 text-left transition hover:bg-bg-hover ${off ? 'opacity-55' : ''}`}
-              >
-                <EngineIcon engine={id} size={18} />
-                <span className="min-w-0 flex-1">
-                  <span className="block text-[13px] font-semibold">{ENGINE_LABELS[id]}</span>
-                  <span className="block truncate text-[11px] leading-5 text-ink-faint">{t(engineHintKey(id))}</span>
-                </span>
-                {installed === undefined ? (
-                  <BrandSpinner size={12} color="var(--accent)" />
-                ) : (
-                  <span className={`shrink-0 rounded-md px-1.5 text-[10px] ${installed ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'}`}>
-                    {installed ? `${t('setInstalled')}${version ? ` ${version}` : ''}` : t('engineNotInstalled')}
-                  </span>
-                )}
-                <ChevronRight size={14} className="shrink-0 text-ink-faint" />
-              </button>
-            );
-          })}
-        </div>
-      </Section>
-      {/* 引擎 CLI 版本与升级 — 紧接「支持的引擎」（同为「我有哪些引擎、什么状态」的语义），
-          排在拖拽排序之前：版本落后是比排序更该先被看见的事。 */}
-      <EngineCliVersionSection />
-      <Section title={t('engineOrder')} hint={t('engineOrderHint')}>
-        <div className="w-full max-w-md space-y-1" onDragOver={(e) => e.preventDefault()}>
-          {order.map((id, i) => {
-            const dragging = dragId === id;
-            return (
-              <div
-                key={id}
-                ref={(el) => {
-                  if (el) rowRefs.current.set(id, el);
-                  else rowRefs.current.delete(id);
-                }}
-                draggable
-                onDragStart={(e) => {
-                  setDragId(id);
-                  dropCommitted.current = false;
-                  e.dataTransfer.effectAllowed = 'move';
-                  // 隐藏系统拖影 — 行本体留在列表里随预览重排移动，
-                  // 观感是“实体在列表内滑动”而非半透明副本飘移。
-                  e.dataTransfer.setDragImage(DRAG_BLANK_IMG, 0, 0);
-                }}
-                onDragEnter={() => previewMove(id)}
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  commitDrag();
-                }}
-                onDragEnd={endDrag}
-                title={t('engineOrderDrag')}
-                className={`relative flex select-none items-center gap-2.5 rounded-lg border px-3 py-1.5 ${dragging
-                  ? 'z-10 cursor-grabbing border-accent/60 bg-bg-hover shadow-lg'
-                  : 'cursor-grab border-line bg-bg-input'
-                  }`}
-              >
-                <GripVertical size={13} className={`shrink-0 ${dragging ? 'text-accent' : 'text-ink-faint/60'}`} />
-                <span className="w-3 text-center text-[11px] tabular-nums text-ink-faint">{i + 1}</span>
-                <EngineIcon engine={id} size={14} />
-                <span className="flex-1 text-ui">{ENGINE_LABELS[id]}</span>
-              </div>
-            );
-          })}
-        </div>
-      </Section>
+      <EngineCliVersionSection
+        title={t('supportedEngines')}
+        hint={t('engineOrderHint')}
+        order={engineOrder}
+        onOrderCommit={(next) => void commit({ engineOrder: next })}
+        onOpenEngine={onOpenEngine}
+        statusOf={statusOf}
+      />
       {/* 跨引擎视角的兼容性诊断总卡（各引擎子页内另有单引擎过滤视图） */}
       <CompatAuditCard />
     </div>
@@ -3326,17 +3175,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
   // 切换引擎子页时重读一次 — 配置文件是磁盘上的活物。
   useEffect(() => reload(), [engine]);
 
-  // antigravity 无 CLI 配置快照 — 账号导入池卡片自成一页。
-  if (engine === 'antigravity') {
-    return (
-      <div className="space-y-5">
-        <AntigravityAccountsCard />
-        <CompatAuditCard engine="antigravity" />
-      </div>
-    );
-  }
-
-  // 子代理卡映射表驱动（能力级别单一真源）；未注册能力的引擎（dsh/antigravity）不渲染。
+  // 子代理卡映射表驱动（能力级别单一真源）；未注册能力的引擎（dsh）不渲染。
   const subagentCard = SUBAGENT_CARD[subagentCapability(engine)?.level ?? 'none'];
 
   return (
@@ -3350,8 +3189,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
         </IconButton>
       </div>
 
-      {/* 本程序侧每引擎新会话默认（模型/思考深度）— antigravity 分支已提前返回，
-       *  其默认模型在账号专页设置。 */}
+      {/* 本程序侧每引擎新会话默认（模型/思考深度）。 */}
       <EngineDefaultsCard engine={engine} />
       {subagentCard?.(engine, { snap })}
 
@@ -4019,514 +3857,6 @@ function DshConfigCard({ snap }: { snap: DshConfigSnapshot | undefined }): JSX.E
           {snap.cliPath && <ReadonlyRow label="CLI" value={snap.cliPath} />}
           {snap.home && <ReadonlyRow label="DSH_HOME" value={snap.home} />}
           {snap.error && <div className="text-ui text-err">{snap.error}</div>}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** 额度重置倒计时（与切号弹窗同格式）。 */
-function fmtAgyReset(sec?: number): string {
-  if (sec == null || sec <= 0) return '';
-  const d = Math.floor(sec / 86400);
-  const h = Math.floor((sec % 86400) / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  if (d > 0) return translate('agyResetInDays', { d, h });
-  if (h > 0) return translate('agyResetInHours', { h, m });
-  return translate('agyResetInMins', { m });
-}
-
-/** Antigravity 账号导入池 — 列账号 + 额度总览 + 手动切号。本程序只使用
- *  在此显式导入的账号（切号弹窗/额度扫描只认导入池）。导入 = 从
- *  cockpit 账号库拷贝凭据副本到 userData/agy-accounts.json，不需任何
- *  OAuth 登录；移除仅删副本，不碰 cockpit / 当前 keyring。 */
-function AntigravityAccountsCard(): JSX.Element {
-  const t = useT();
-  const sessions = useChatStore((s) => s.sessions);
-  const sending = useChatStore((s) => s.sending);
-  const dispatching = useChatStore((s) => s.dispatching);
-  const races = useRaceStore((s) => s.races);
-  const [snap, setSnap] = useState<AgyAccountsSnapshot | null>(null);
-  const [quota, setQuota] = useState<Record<string, AgyQuotaInfo>>({});
-  const [quotaBusy, setQuotaBusy] = useState(false);
-  const [quotaFailed, setQuotaFailed] = useState(false);
-  const [importOpen, setImportOpen] = useState(false);
-  const [candidates, setCandidates] = useState<AgyImportCandidate[] | null>(null);
-  const [candError, setCandError] = useState<string | null>(null);
-  const [picked, setPicked] = useState<Set<string>>(new Set());
-  const [busy, setBusy] = useState(false);
-  const [fileBusy, setFileBusy] = useState(false);
-  const [switchingId, setSwitchingId] = useState<string | null>(null);
-  const [switchError, setSwitchError] = useState<string | null>(null);
-  // agy 新会话默认模型（全局设置，与账号解耦）— 未在 composer 显式选模型时生效。
-  const agyDefaultModel = useChatStore((s) => s.settings?.antigravityDefaultModel ?? '');
-  const agyEffortDef = useChatStore((s) => s.settings?.engineDefaults?.antigravity?.effort ?? '');
-  const agyHiddenList = useChatStore((s) => s.settings?.antigravityHiddenModels);
-  const agyAutoSwitch = useChatStore((s) => s.settings?.antigravityAutoSwitch ?? false);
-  const agyThreshold5h = useChatStore((s) => s.settings?.antigravityQuotaThreshold5h ?? 15);
-  const agyThreshold7d = useChatStore((s) => s.settings?.antigravityQuotaThreshold7d ?? 5);
-  const saveSettings = useChatStore((s) => s.saveSettings);
-  const settings = useChatStore((s) => s.settings);
-  const { effortOptions } = useRoleCatalogs(true);
-  const agyHidden = useMemo(() => new Set(agyHiddenList ?? []), [agyHiddenList]);
-  const agyEfforts = effortOptions('antigravity', agyDefaultModel);
-  const toggleAgyHidden = (slug: string): void => {
-    const next = new Set(agyHidden);
-    if (next.has(slug)) next.delete(slug);
-    else next.add(slug);
-    void saveSettings({ antigravityHiddenModels: [...next] });
-  };
-
-  const loadQuota = (force?: boolean): void => {
-    setQuotaBusy(true);
-    setQuotaFailed(false);
-    void window.cyberslots
-      .agyQuota(force)
-      .then((list) => {
-        const map: Record<string, AgyQuotaInfo> = {};
-        for (const q of list) map[q.accountId] = q;
-        setQuota(map);
-        setQuotaBusy(false);
-      })
-      .catch(() => {
-        // IPC 异常也要落地为失败态 — 否则行内永远停在「额度加载中」。
-        setQuotaBusy(false);
-        setQuotaFailed(true);
-      });
-  };
-  useEffect(() => {
-    void window.cyberslots.agyAccountsList().then((s) => {
-      setSnap(s);
-      if (s.accounts.length > 0) loadQuota();
-    });
-  }, []);
-
-  const openImport = (): void => {
-    setImportOpen(true);
-    setCandidates(null);
-    setCandError(null);
-    setPicked(new Set());
-    void window.cyberslots.agyImportCandidates().then((r) => {
-      setCandidates(r.candidates);
-      setCandError(r.error ?? null);
-    });
-  };
-  const togglePick = (id: string): void => {
-    const next = new Set(picked);
-    if (next.has(id)) next.delete(id);
-    else next.add(id);
-    setPicked(next);
-  };
-  const doImport = (): void => {
-    if (picked.size === 0 || busy) return;
-    setBusy(true);
-    void window.cyberslots.agyAccountsImport([...picked]).then((s) => {
-      setSnap(s);
-      setBusy(false);
-      setImportOpen(false);
-      loadQuota(true);
-    });
-  };
-  const remove = (id: string): void => {
-    void window.cyberslots.agyAccountRemove(id).then(setSnap);
-  };
-  /** 从导出文件（[{email, refresh_token}]）导入 — 文件选择/解析全在主进程。 */
-  const importFromFile = (): void => {
-    if (fileBusy) return;
-    setFileBusy(true);
-    window.cyberslots
-      .agyAccountsImportFile()
-      .then((s) => {
-        if (s) {
-          // null = 用户取消选择，不动现状。
-          setSnap(s);
-          loadQuota(true);
-        }
-      })
-      .finally(() => setFileBusy(false));
-  };
-  /** 手动切号（复用切号弹窗同一 IPC）：覆写 keyring，不携带会话续接。
-   *  主动切号门禁：有进行中的 antigravity 任务时拒绝 —— keyring 是全局
-   *  单槽、即时生效，中途切换会把在飞回合与后续回合劈到两个账号
-   *  （在途 agy 进程启动时已绑定旧账号，见集成文档 §3.9）。 */
-  const switchTo = (id: string): void => {
-    if (switchingId) return;
-    if (busyAgy > 0) return;
-    setSwitchingId(id);
-    setSwitchError(null);
-    const from = snap?.active;
-    window.cyberslots
-      .agyAccountSwitch(id)
-      .then((res) => {
-        void window.cyberslots.agyAccountsList().then(setSnap);
-        // 步骤6：手动切号成功 → 复活曾因互斥/熔断停滞的赛马选手（精确补跑、幂等）。
-        drainRaceRescue();
-        // 对话自动跟随：keyring 实时读取，各 antigravity 会话（含赛马角色）
-        // 下一回合自然用新账号。给普通会话（非赛马角色，角色会话带 raceId）
-        // 插一条跟随公告；赛马靠编排器下一回合自然换号，不插播（同自动切号惯例）。
-        for (const m of useChatStore.getState().sessions) {
-          if (m.engine === 'antigravity' && !m.raceId && m.status !== 'closed') {
-            announceSystem(m.id, t('agyFollowAnnounce', { from: from ?? '?', to: res.email }));
-          }
-        }
-      })
-      .catch((e) => setSwitchError(e instanceof Error ? e.message : String(e)))
-      .finally(() => setSwitchingId(null));
-  };
-
-  /** 进行中的 Antigravity 任务数（主动切号门禁）：
-   *  ① antigravity 会话 running/starting/awaiting 或正在发送 —— 覆盖普通
-   *     会话与赛马角色会话（角色会话也进 sessions 表，运行态同源）；
-   *  ② 兜底扫赛马组：进行中赛马含 antigravity 角色且角色会话尚未收录进
-   *     会话表（race.role 事件竞态窗口）时保守视为忙。 */
-  const busyAgy = useMemo(() => {
-    let n = 0;
-    for (const m of sessions) {
-      if (m.engine !== 'antigravity') continue;
-      if (m.status === 'running' || m.status === 'starting' || m.status === 'awaiting' || sending[m.id] || dispatching[m.id]) n++;
-    }
-    for (const g of Object.values(races)) {
-      if (!isRaceActive(g)) continue;
-      if (!Object.values(g.roles).some((r) => r?.engine === 'antigravity')) continue;
-      for (const sid of Object.values(g.sessions)) {
-        if (sid && !sessions.some((m) => m.id === sid)) {
-          n++;
-          break;
-        }
-      }
-    }
-    return n;
-  }, [sessions, sending, races]);
-
-  return (
-    <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
-      <div className="mb-1 flex items-center gap-3">
-        <span className="text-[13px] font-semibold">{t('agyAccountsTitle')}</span>
-        <span className="min-w-0 flex-1" />
-        {snap && (
-          <span className="rounded-md bg-bg-panel px-1.5 text-[10px] text-ink-faint">{t('agyImportedCount', { n: snap.accounts.length })}</span>
-        )}
-        <IconButton
-          bare
-          label={t('quotaRefresh')}
-          onClick={() => loadQuota(true)}
-          className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-        >
-          {quotaBusy ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={13} />}
-        </IconButton>
-      </div>
-      <div className="mb-3 text-[11px] leading-5 text-ink-faint">
-        {t('agyPoolHint')}
-      </div>
-      {/* agy 默认模型—未在 composer 显式选模型时生效（已隐藏的模型不列，当前默认除外） */}
-      <div className="mb-3 flex items-center gap-2">
-        <span className="shrink-0 text-[12px] text-ink-soft">{t('cfgActiveModel')}</span>
-        <Select
-          value={agyDefaultModel}
-          onChange={(v) => void saveSettings({ antigravityDefaultModel: v })}
-          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
-        >
-          <option value="">{t('agyFollowDefault', { model: ANTIGRAVITY_LABELS['claude-sonnet-4-6']! })}</option>
-          {Object.entries(ANTIGRAVITY_LABELS)
-            .filter(([slug]) => !agyHidden.has(slug) || slug === agyDefaultModel)
-            .map(([slug, label]) => (
-              <option key={slug} value={slug}>
-                {label}
-              </option>
-          ))}
-        </Select>
-      </div>
-      {/* agy 新会话默认思考深度（仅 claude 系模型有档位）— 与默认模型一起存 engineDefaults */}
-      <div className="mb-3 flex items-center gap-2">
-        <span className="shrink-0 text-[12px] text-ink-soft">{t('effort')}</span>
-        <Select
-          value={agyEffortDef}
-          onChange={(v) =>
-            void saveSettings({
-              engineDefaults: {
-                ...(settings?.engineDefaults ?? {}),
-                antigravity: { modelId: agyDefaultModel, effort: v },
-              },
-            })
-          }
-          disabled={!agyEfforts.length}
-          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:cursor-default disabled:opacity-40"
-        >
-          <option value="">{t('engineDefaultFollow')}</option>
-          {agyEfforts.map((e) => (
-            <option key={e} value={e}>
-              {effortLabel(e)}
-            </option>
-          ))}
-        </Select>
-      </div>
-      {/* 隐藏模型—只影响本程序内的模型选择器/赛马配置，不限制 agy 实际可用模型 */}
-      <div className="mb-3">
-        <div className="mb-1.5 text-[11px] leading-5 text-ink-faint">
-          {t('agyHideHint')}
-        </div>
-        <div className="overflow-hidden rounded-lg border border-line bg-bg-input">
-          {Object.entries(ANTIGRAVITY_LABELS).map(([slug, label], i) => {
-            const off = agyHidden.has(slug);
-            const isDefault = (agyDefaultModel || 'claude-sonnet-4-6') === slug;
-            return (
-              <div
-                key={slug}
-                className={`flex items-center gap-2.5 px-3 py-1.5 ${i > 0 ? 'border-t border-line' : ''} ${off ? 'opacity-45' : ''}`}
-                title={slug}
-              >
-                <span className="min-w-0 flex-1 truncate text-[12px]">{label}</span>
-                {isDefault && <span className="shrink-0 rounded bg-accent/15 px-1.5 text-[10px] text-accent">{t('defaultBadge')}</span>}
-                <IconButton
-                  onClick={() => toggleAgyHidden(slug)}
-                  bare
-                  label={off ? t('showWord') : t('hideWord')}
-                  className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-                >
-                  {off ? <EyeOff size={13} /> : <Eye size={13} />}
-                </IconButton>
-              </div>
-            );
-          })}
-        </div>
-      </div>
-      {/* 额度不足自动切号——开启后回合结束主动检测，低于阈值就换有 buffer 的账号；真耗尽报错作兜底 */}
-      <div className="mb-3 rounded-lg border border-line bg-bg-input px-3 py-2.5">
-        <label className="flex cursor-pointer items-center gap-2">
-          <input
-            type="checkbox"
-            checked={agyAutoSwitch}
-            onChange={(e) => void saveSettings({ antigravityAutoSwitch: e.target.checked })}
-          />
-          <span className="flex-1 text-[12px] font-medium">{t('agyAutoSwitchLabel')}</span>
-        </label>
-        <div className="mt-1 text-[11px] leading-5 text-ink-faint">
-          {t('agyAutoSwitchHint')}
-        </div>
-        {agyAutoSwitch && (
-          <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1.5">
-            {/* 5h 窗桶小消耗快但自愈快，阈值宜高；7d 窗桶大恢复慢，阈值宜低（否则全池同时不合格） */}
-            {(
-              [
-                [t('agyWin5h'), agyThreshold5h, 'antigravityQuotaThreshold5h'],
-                [t('agyWin7d'), agyThreshold7d, 'antigravityQuotaThreshold7d'],
-              ] as const
-            ).map(([label, value, key]) => (
-              <label key={key} className="flex items-center gap-2">
-                <span className="shrink-0 text-[12px] text-ink-soft">{label}{t('agyThresholdSuffix')}</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={100}
-                  value={value}
-                  onChange={(e) => {
-                    const v = Math.max(0, Math.min(100, Math.round(Number(e.target.value) || 0)));
-                    void saveSettings({ [key]: v });
-                  }}
-                  className="w-16 rounded-md border border-line bg-bg px-2 py-1 text-right font-mono text-[12px] outline-none transition focus:border-accent"
-                />
-                <span className="shrink-0 text-[11px] text-ink-faint">%</span>
-              </label>
-            ))}
-            <span className="basis-full text-[11px] leading-4 text-ink-faint">
-              {t('agyThresholdHint')}
-            </span>
-          </div>
-        )}
-      </div>
-      {!snap ? (
-        <div className="flex flex-col items-center gap-2 py-6 text-ui text-ink-faint">
-          <BrandHero size={48} />
-          {t('agyReadingPool')}
-        </div>
-      ) : (
-        <div className="space-y-1.5">
-          {snap.accounts.length === 0 && (
-            <div className="rounded-lg border border-dashed border-line px-3 py-2.5 text-[12px] text-ink-faint">
-              {t('agyNoneImported')}
-            </div>
-          )}
-          {/* 进行中任务门禁提示：存在在跑的 antigravity 任务（含赛马角色）时禁止主动切号 */}
-          {busyAgy > 0 && (
-            <div className="rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-[11.5px] leading-5 text-warn">
-              {t('agyBusySwitch', { n: busyAgy })}
-            </div>
-          )}
-          {/* 卡片网格：当前活动账号置顶，其余保持导入顺序（仅展示层排序）。 */}
-          <div className="grid grid-cols-2 gap-2">
-            {[...snap.accounts]
-              .sort((x, y) => (y.email === snap.active ? 1 : 0) - (x.email === snap.active ? 1 : 0))
-              .map((a) => {
-                const q = quota[a.id];
-                const isActive = snap.active && a.email === snap.active;
-                const switching = switchingId === a.id;
-                const coolingMs = snap.blocked?.[a.email];
-                const cooling = coolingMs !== undefined && coolingMs > Date.now();
-                return (
-                  <div
-                    key={a.id}
-                    className={`flex flex-col rounded-xl border p-2.5 transition-colors duration-300 ${isActive ? 'border-accent/50 bg-accent/5' : 'border-line bg-bg-input'}`}
-                  >
-                    <div className="mb-1.5 flex items-center gap-1.5">
-                      <span className="min-w-0 flex-1 truncate text-[12px] font-semibold" title={a.email}>
-                        {a.email}
-                      </span>
-                      {cooling && (
-                        <span className="shrink-0 rounded bg-warn/15 px-1.5 text-[10px] text-warn">
-                          {t('agyCooling')} · {fmtAgyReset(Math.max(1, Math.ceil((coolingMs - Date.now()) / 1000)))}
-                        </span>
-                      )}
-                      {isActive ? (
-                        <span className="shrink-0 rounded bg-accent/15 px-1.5 text-[10px] text-accent">{t('agyCurrent')}</span>
-                      ) : (
-                        <IconButton
-                          bare
-                          label={t('agySwitchToTitle')}
-                          onClick={() => switchTo(a.id)}
-                          disabled={!!switchingId || busyAgy > 0}
-                          className="flex shrink-0 items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-soft transition hover:bg-bg-hover disabled:opacity-50"
-                        >
-                          {switching && <BrandSpinner size={10} />}
-                          {t('agySwitchBtn')}
-                        </IconButton>
-                      )}
-                      <IconButton
-                        bare
-                        label={t('agyRemoveTitle')}
-                        onClick={() => remove(a.id)}
-                        className="shrink-0 rounded-md p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-err"
-                      >
-                        <X size={12} />
-                      </IconButton>
-                    </div>
-                    <div className="flex-1 rounded-lg bg-bg-panel px-2.5 py-2">
-                      {q && q.ok && q.groups.length > 0 ? (
-                        <div className="grid grid-cols-2 gap-x-3 gap-y-2">
-                          {q.groups.map((g) => {
-                            const remain = Math.max(0, Math.round(100 - g.utilization));
-                            const color = remain > 30 ? 'text-ok' : remain > 10 ? 'text-warn' : 'text-err';
-                            const bar = remain > 30 ? 'bg-ok' : remain > 10 ? 'bg-warn' : 'bg-err';
-                            return (
-                              <div key={g.group} className="min-w-0">
-                                <div className="flex items-baseline justify-between gap-1">
-                                  <span className="min-w-0 truncate text-[11px] font-medium text-ink-soft" title={g.models?.join(', ')}>
-                                    {agyWindowLabel(t, g.group)}
-                                  </span>
-                                  <span className={`shrink-0 font-mono text-[11px] ${color}`}>{remain}%</span>
-                                </div>
-                                <div className="relative mt-1 h-1.5 overflow-hidden rounded-full bg-bg-active/60">
-                                  <span className={`absolute inset-y-0 left-0 rounded-full ${bar}`} style={{ width: `${remain}%` }} />
-                                </div>
-                                {g.resetsInSeconds != null && (
-                                  <div className="mt-0.5 truncate text-[10px] text-ink-faint">{fmtAgyReset(g.resetsInSeconds)}</div>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      ) : q && !q.ok ? (
-                        <div className="text-[11px] text-ink-faint">{t('agyQuotaFailedDetail', { err: q.error?.slice(0, 60) ?? '' })}</div>
-                      ) : q ? (
-                        // ok 但 0 组：响应成功却解析不出分组（字段漂移，主进程已留档）——明示而非空白。
-                        <div className="text-[11px] text-ink-faint">{t('agyNoQuotaData')}</div>
-                      ) : quotaBusy ? (
-                        <div className="flex items-center gap-1.5 text-[11px] text-ink-faint">
-                          <BrandSpinner size={11} /> {t('agyQuotaLoading')}
-                        </div>
-                      ) : quotaFailed ? (
-                        <div className="text-[11px] text-ink-faint">{t('agyQuotaFailedRetry')}</div>
-                      ) : (
-                        <div className="text-[11px] text-ink-faint">{t('agyQuotaNotLoaded')}</div>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-          </div>
-          {switchError && <div className="text-[11.5px] text-err">{t('agySwitchFailed', { err: switchError })}</div>}
-          {snap.error && <div className="text-[11.5px] text-warn">{snap.error}</div>}
-
-          {!importOpen ? (
-            <div className="flex items-center gap-1.5">
-              <button
-                onClick={openImport}
-                className="flex items-center gap-1 rounded-lg border border-line px-2.5 py-1.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover"
-              >
-                <Plus size={13} /> {t('agyImportBtn')}
-              </button>
-              <IconButton
-                bare
-                label={t('agyImportFileTitle')}
-                onClick={importFromFile}
-                disabled={fileBusy}
-                className="flex items-center gap-1 rounded-lg border border-line px-2.5 py-1.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover disabled:opacity-50"
-              >
-                {fileBusy ? <BrandSpinner size={13} /> : <Upload size={13} />} {t('agyImportFileBtn')}
-              </IconButton>
-            </div>
-          ) : (
-            <div className="rounded-lg border border-line px-3 py-2.5">
-              <div className="mb-1.5 flex items-center gap-2">
-                <span className="text-[11.5px] font-medium">{t('agyPickAccounts')}</span>
-                <span className="flex-1" />
-                <button
-                  onClick={() => setImportOpen(false)}
-                  className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-                >
-                  <X size={13} />
-                </button>
-              </div>
-              {!candidates ? (
-                <div className="flex flex-col items-center gap-2 py-5 text-[11.5px] text-ink-faint">
-                  <BrandHero size={48} />
-                  {t('agyScanning')}
-                </div>
-              ) : candError ? (
-                <div className="py-2 text-[11.5px] text-err">{candError}</div>
-              ) : candidates.length === 0 ? (
-                <div className="py-2 text-[11.5px] text-ink-faint">{t('agyNoCandidates')}</div>
-              ) : candidates.every((c) => c.imported) ? (
-                // 已导入的不再列出 — 全部导过时明示而非空白；刷新凭据走文件导入。
-                <div className="py-2 text-[11.5px] text-ink-faint">{t('agyAllImported')}</div>
-              ) : (
-                <>
-                  <div className="max-h-56 space-y-0.5 overflow-y-auto">
-                    {candidates
-                      .filter((c) => !c.imported)
-                      .map((c) => {
-                        const disabled = !c.hasToken;
-                        return (
-                          <label
-                            key={c.id}
-                            className={`flex items-center gap-2 rounded-md px-1.5 py-1 text-[12px] ${disabled ? 'opacity-45' : 'cursor-pointer hover:bg-bg-hover'}`}
-                          >
-                            <input
-                              type="checkbox"
-                              disabled={disabled}
-                              checked={picked.has(c.id)}
-                              onChange={() => togglePick(c.id)}
-                            />
-                            <span className="min-w-0 flex-1 truncate">{c.email}</span>
-                            {disabled && <span className="shrink-0 text-[10px] text-warn">{t('agyNoToken')}</span>}
-                          </label>
-                        );
-                      })}
-                  </div>
-                  <div className="mt-2 flex items-center gap-2">
-                    <button
-                      onClick={doImport}
-                      disabled={picked.size === 0 || busy}
-                      className="flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-[11.5px] font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
-                    >
-                      {busy && <BrandSpinner size={12} />}
-                      {picked.size > 0 ? t('agyImportN', { n: picked.size }) : t('agyImportWord')}
-                    </button>
-                    <span className="text-[10.5px] text-ink-faint">{t('agyImportedNote')}</span>
-                  </div>
-                </>
-              )}
-            </div>
-          )}
         </div>
       )}
     </div>

@@ -5,10 +5,10 @@
  * （渲染层 SessionUsageChip）共用此处归一逻辑，禁止各自另写：
  * - approx 行（字符估算，kimi ACP 降级 / claude 兜底）→ null 不入统计；
  *   无 usage 的行与旧口径一致保留为 0 值行（calls 按 1 + 工具调用数）；
- * - 部分引擎（omp/antigravity）透传 API 原始值：inputTokens 不含缓存、
+ * - 部分引擎（omp）透传 API 原始值：inputTokens 不含缓存、
  *   cachedInputTokens 单列；cached > rawInput 判定后归一成 codex 语义
  *   （input 含缓存、cached 为其子集）；
- * - calls：引擎无逐调用信号（omp/antigravity/老数据）按
+ * - calls：引擎无逐调用信号（omp/老数据）按
  *   1 + 回合内工具调用数估算并标 estimated；omp 适配器写的工具循环
  *   估算（apiCallsEstimated）与引擎真实逐调用信号按原值计入。
  * - 单回合出口 summarizeTurnMetrics（回答信息 tip 的双端指标）：与
@@ -93,7 +93,7 @@ export interface SessionUsageSummary {
   turns: number;
   /** 有真实 token 数据（input+output+cached > 0）的回合数。 */
   countableTurns: number;
-  /** 无逐调用信号、按 1 + 工具调用数估算计入 calls 的回合数（omp/antigravity/老数据）。 */
+  /** 无逐调用信号、按 1 + 工具调用数估算计入 calls 的回合数（omp/老数据）。 */
   fallbackCallsTurns: number;
   /** API 请求次数合计（countable 行）。 */
   calls: number;

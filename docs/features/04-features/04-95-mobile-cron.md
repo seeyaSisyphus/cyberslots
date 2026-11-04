@@ -262,17 +262,18 @@
 ## 自动任务 DSH 模式选择支持与 EnginePicker 公共组件提取复用（2026-10-29 追加，契约 202 / 265 / 268 落实）
 
 - **判据（功能设计遗漏补齐与双端收口）**：
-  - 移动端首页新建会话抽屉（`HomePage.tsx`）此前已沉淀符合契约 265 的复合卡片选择器 `EnginePicker`（网格滑动胶囊 + 平滑展开 DSH 附翼 + 4 档模式 Segmented 胶囊 + 单行外显一句话描述）；
+  - 移动端首页新建会话抽屉（`HomePage.tsx`）此前已沉淀符合契约 265 的复合卡片选择器 `EnginePicker`（网格滑动胶囊 + 平滑展开 DSH 附翼 + 4 档模式 Segmented 胶囊；模式说明小字已于 2026-11-03 移除）；
   - 但该组件曾作为私有内联实现写死在 `HomePage.tsx`，未能公共化；自动任务 `CronSheet.tsx` 当年各自手造了一套独立的引擎选择（无头是粗糙的硬框按钮矩阵，绑定切引擎是 MobileSelect 下拉），形态完全割裂且均遗漏了 DSH 模式（`agentPreset`）的配置与透传通道；
   - 调度层缺陷：`CronService.upsert` 将单目标绑定任务（`sessionIds:['s1']`）折叠为 `sessionId`，导致 `run()` 误判非 multi 走 `singleBound` 分支，全程未调用 `switchTargetEngine`，单目标换引擎任务被静默跳过。
 - **落地实现**：
-  1. **公共组件提取（`mobile/src/components/EnginePicker.tsx` 新建，契约 202/265）**：抽取复合卡片为公共组件，`HomePage.tsx` 消除私有内联实现改用公共导入；`EnginePicker` 支持高亮默认项并外显对应一句话描述（`@shared/dshPresets`）；
+  1. **公共组件提取（`mobile/src/components/EnginePicker.tsx` 新建，契约 202/265）**：抽取复合卡片为公共组件，`HomePage.tsx` 消除私有内联实现改用公共导入；`EnginePicker` 支持高亮生效项（说明小字已于 2026-11-03 移除，生效态只看滑块）；
   2. **双形态 100% 视觉同构（`mobile/src/components/CronSheet.tsx`）**：无头运行与绑定对话「统一切换到」统一复用同一个 `EnginePicker`，彻底消解「两处形态不一致」的割裂感；复用父级 `catalog.dsh.presets` 杜绝重复网络请求；未手动选模式时保持 `undefined` 派发，严格尊重 `settings.engineDefaults.dsh.agentPreset` 主进程回退链；列表卡片同步补齐 DSH 模式微标呈现；
   3. **协议与主进程全生命周期打通（`src/shared/types.ts`、`src/shared/remote.ts`、`mobile/src/rpc/protocol.ts`、`src/main/cron/CronService.ts`）**：`CronTask` / `RemoteCronTask` 接口扩展可选 `agentPreset?: string` 并保持跨端 parity；`CronService.run()` 修复单目标绑定换引擎被漏判缺陷（`isMulti = bound.length > 1 || ... || Boolean(task.switchEngine)`），统一切引擎任务入 `runMulti` 处理生命周期；独立任务与兜底新建会话时通过 `this.sessions.create` 传入 `agentPreset`，换引擎分叉时通过 `this.sessions.forkToEngine` 传入 `agentPreset`；
   4. **全链路清洗与安全收口（`src/main/cron/CronService.ts`、`src/main/remote/rpcHandler.ts`、`src/main/remote/settingsProjection.ts`）**：提取单一真源纯函数 `sanitizeCronAgentPreset(task)`，在 `upsert`、`load`、`cronSave` 和 `toRemoteCronTask` 全生命周期统一收口：仅在有效执行引擎为 `dsh` 时保留非空合法字符串（trim + 64 字符上限），非 DSH 场景严格规整为 `undefined`，杜绝脏数据泄漏与非字符串对象引发前端崩溃。
 - **验证**：
   - 定向运行 8 个测试文件（包含 `mobile/src/components/EnginePicker.test.tsx`、`mobile/src/pages/HomePage.dshMode.test.tsx`、`mobile/src/components/CronSheet.dshPreset.test.tsx`、`src/main/cron/CronService.dshPreset.test.ts` 等）**72 项测试用例全部通过**；
   - `typecheck:node` 与 `typecheck:mobile` 零错误通过；`tsc web` 增量通过，`hooks-guard`、`airspace-guard`、`check-reuse`（R3 parity 及 R7 shared-ui）、`ui-guard` 全部通过；`scope:check` 封闭；按契约 417 未跑全量。**待用户实测**：手机端新建或编辑自动任务，无头模式点 DSH 展开模式胶囊；绑定对话点「统一切换到」展开同款选择器；选择极简模式后保存，执行任务时能正确以对应模式运行。
+- **2026-11-03 追加**：模式附翼统一移除一句话说明小字（用户裁决：面向专业用户，模式名自解释）；新建对话 / 自动任务 / 切引擎三处生效态一律只看 `Segmented` 滑块高亮（`aria-pressed`），不再依赖说明文本判断当前模式。
 ---
 
 ---

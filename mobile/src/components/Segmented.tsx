@@ -22,6 +22,7 @@ export function Segmented({
   size = 'sm',
   variant = 'default',
   fullWidth = false,
+  dense = false,
   disabled = false,
   className = '',
 }: {
@@ -31,6 +32,8 @@ export function Segmented({
   size?: 'sm' | 'md';
   variant?: 'default' | 'accent';
   fullWidth?: boolean;
+  /** 紧凑档（仅 `size='sm'`）：收窄横向内边距与字号，供动作面板单行满宽排布。 */
+  dense?: boolean;
   disabled?: boolean;
   className?: string;
 }): JSX.Element {
@@ -59,7 +62,12 @@ export function Segmented({
   const isAccent = variant === 'accent';
   const containerRadiusCls = isMd ? 'rounded-2xl p-1' : 'rounded-xl p-0.5';
   const innerRadiusCls = isMd ? 'rounded-xl' : 'rounded-[10px]';
-  const btnPaddingCls = isMd ? 'px-2.5 py-1.5 text-[12px]' : 'px-3 py-1.5 text-[12px]';
+  const btnPaddingCls = isMd
+    ? 'px-2.5 py-1.5 text-[12px]'
+    : dense
+      ? 'px-1 py-1 text-[11px]'
+      : 'px-3 py-1.5 text-[12px]';
+  const btnGapCls = dense ? 'gap-1' : 'gap-1.5';
   const containerBg = isAccent
     ? 'color-mix(in srgb, var(--ink) 4%, transparent)'
     : isMd
@@ -104,7 +112,7 @@ export function Segmented({
               haptics.selection();
               onChange(o.id);
             }}
-            className={`relative z-10 flex ${fullWidth ? 'flex-1 justify-center' : ''} items-center gap-1.5 ${innerRadiusCls} ${btnPaddingCls} ${
+            className={`relative z-10 flex ${fullWidth ? 'flex-1 justify-center' : ''} items-center ${btnGapCls} ${innerRadiusCls} ${btnPaddingCls} ${
               active && isAccent ? 'font-semibold' : 'font-medium'
             } transition ${disabled ? 'cursor-not-allowed opacity-45' : 'active:scale-[0.98]'} ${active ? (isAccent ? 'text-accent' : 'text-ink') : 'text-ink-soft'}`}
           >

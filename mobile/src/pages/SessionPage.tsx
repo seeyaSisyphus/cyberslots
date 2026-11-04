@@ -109,7 +109,7 @@ const TerminalOverlay = lazy(() => import('../components/TerminalOverlay'));
 import SideChatOverlay from '../components/SideChatOverlay';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useAnchoredPopup } from '../hooks/useAnchoredPopup';
-import { useBackIntercept } from '../hooks/useBackIntercept';
+import { replaceSessionRoute, useBackIntercept, useSessionSearchReturn } from './sessionSearchReturn';
 import { useDripText } from '../hooks/useDripText';
 import { useTurnCosts } from '../hooks/useTurnCosts';
 import { useLinger } from '../hooks/useLinger';
@@ -290,9 +290,7 @@ function isBridgeBubbleId(id: string): boolean {
 /** 「正文全留」档的取舍文案（预检 keepProseFit 的**唯一**消费点，与桌面同键同口径）。
  *  返回 '' = 该档不可用（窗口未知没有预算分母，主进程不给 keepProseFit）或预检缺席。
  *  句子按**真实取舍**拼：一条不裁 / 裁了几条 / 正文自身超窗 / 尾部截断 / 子代理保底
- *  —— 不含图片转写时，框里说保留多少条、主进程切完就是多少条（同一个
- *  serializeHistoryFitted）；含图会话（historyImagesBridged）另有转写描述占用同一预算，
- *  故上面的条数是**上界**，此时多拼一句披露（切后分割线报真值）。 */
+ *  —— 框里说保留多少条、主进程切完就是多少条（同一个 serializeHistoryFitted）。 */
 function keepProseFitDetail(
   t: (key: MobileMsgKey, params?: Record<string, string | number>) => string,
   plan: RemoteEngineSwitchPlan | null,
@@ -313,8 +311,6 @@ function keepProseFitDetail(
     plan.window == null
       ? t('engineSwitchOverKeepProseDeclaredBudget', { budget: groupDigits(fit.budgetChars) })
       : '',
-    // 含图会话：上面的保留条数只是上界（预检不跑转写，fork 会跑并占用同一预算）。
-    fit.historyImagesBridged ? t('engineSwitchOverKeepProseUpperBound') : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -1300,6 +1296,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const steerCancelCapable = runtime?.capabilities?.steerCancel === true;
   const isPlan = !!(runtime?.modes?.planMode ?? session?.planMode);
 
+  const returnFromSession = useSessionSearchReturn(sessionId, effectiveArchivedView);
+
   const handleArchivedRestore = async (): Promise<void> => {
     if (archivedBusy) return;
     setArchivedBusy(true);
@@ -1318,8 +1316,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     setArchivedBusy(false);
     if (ok) {
       setConfirmArchivedDelete(false);
-      history.replaceState(null, '', '#archive');
-      window.dispatchEvent(new HashChangeEvent('hashchange'));
+      returnFromSession({ replace: true });
     }
   };
 
@@ -1327,7 +1324,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 输入作为 objective 提交引擎原生 Goal（session.goalSet RPC）。与 Plan 互斥。
   // 能力判定同桌面口径：会话能力快照优先，未启动过按 codex 兜底；不支持的
   // 引擎菜单行整体隐藏（支持则保留，与桌面 Composer 同一口径）。
-  // 注：goal 面 native 集实为六家含 antigravity（engineCapabilities.ts），改判是
+  // 注：goal 面 native 集以 engineCapabilities.ts 为准，改判是
   // 未启动会话提前显示 goal 入口的行为变更，产品裁决前冻结现状（与桌面同口径）。
   const [goalMode, setGoalMode] = useState(false);
   const goalCapable = runtime?.capabilities?.goal ?? session?.engine === 'codex';
@@ -3406,8 +3403,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         showToast(isZh ? '已创建新会话' : 'New session created');
         // 切换引擎生成新会话时以 replaceState 覆盖当前主会话历史，
         // 确保后续按手机系统返回键时直接回到首页，而不会回溯到上一个主对话。
-        history.replaceState(null, '', `#session/${r.newSessionId}`);
-        window.dispatchEvent(new HashChangeEvent('hashchange'));
+        replaceSessionRoute(sessionId, r.newSessionId);
       }
     } catch (err) {
       // 失败原因必须透传：预检通过后 fork 期间历史可能又增长，主进程闸门会在
@@ -3491,8 +3487,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       showToast(t('forkChatCreated'));
       // fork 创建新分支时以 replaceState 覆盖当前主会话历史，
       // 确保后续按手机系统返回键时直接回到首页，而不会回溯到上一个主对话。
-      history.replaceState(null, '', `#session/${r.sessionId}`);
-      window.dispatchEvent(new HashChangeEvent('hashchange'));
+      replaceSessionRoute(sessionId, r.sessionId);
     } catch {
       showToast(t('forkChatFailed'));
     } finally {
@@ -4986,7 +4981,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (jumpLockRef.current.active) return; // 定位事务独占滚动写入权（写 scrollTop 会腰斩平滑滚动）
     if (stickToBottomRef.current && !touchActiveRef.current && !userInterruptRef.current && !upwardGestureRef.current) {
       el.scrollTop = el.scrollHeight;
-      setAtBottom(true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shown, sending, enqueuing, turnBusy]);
@@ -5587,7 +5581,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         <button
           onClick={() => {
             haptics.impact('light');
-            location.hash = effectiveArchivedView ? '#archive' : '#home';
+            returnFromSession();
           }}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
           aria-label="返回首页"

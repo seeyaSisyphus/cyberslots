@@ -1365,8 +1365,6 @@ export class CronService {
           return snap.opencode.installed;
         case 'omp':
           return snap['omp'].installed;
-        case 'antigravity':
-          return snap.antigravity.installed;
         case 'claude':
           return snap.claude.installed;
         case 'dsh':
@@ -1689,8 +1687,13 @@ export class CronService {
           });
         }
         const switchEngine = normalizeCronEngine(t.switchEngine, 'switchEngine', t, 'load');
+        // 引擎回退（未知/已退役）时旧模型 slug 在目标引擎目录里不存在：与 sessions
+        // 迁移同口径清空，否则 codex 会带 gemini-* 首跑报 modelNotFound。
+        const engineFellBack = !normalizedEngine;
+        const modelId = engineFellBack ? undefined : t.modelId;
+        const effort = engineFellBack ? undefined : t.effort;
         const agentPreset = sanitizeCronAgentPreset({ ...t, engine, switchEngine });
-        if (engine !== t.engine || switchEngine !== t.switchEngine || agentPreset !== t.agentPreset) engineMigrated = true;
+        if (engine !== t.engine || switchEngine !== t.switchEngine || agentPreset !== t.agentPreset || engineFellBack) engineMigrated = true;
         // id 形态**读时也收敛**（与 save 同策略）：历史落库值可能早于写入侧闸口
         // （手改 json / 旧版本），脏 id 会让 `attachDirFor` 拼出坍缩到托管根的路径。
         // 同 save：**不安全则换新 UUID** 而非 sanitize —— 两个不同脏 id（如 `.` 与
@@ -1708,9 +1711,9 @@ export class CronService {
             this.legacyAttachDirsToSweep.add(this.attachDirFor(t.id));
           }
           const rewritten = (t.attachments ?? []).map((p) => (typeof p === 'string' ? this.rebaseAttachPath(p, t.id, safeId) : p));
-          return { ...t, id: safeId, engine, switchEngine, agentPreset, attachments: rewritten.length ? rewritten : undefined, handover: n.value };
+          return { ...t, id: safeId, engine, switchEngine, agentPreset, modelId, effort, attachments: rewritten.length ? rewritten : undefined, handover: n.value };
         }
-        return { ...t, id: safeId, engine, switchEngine, agentPreset, handover: n.value };
+        return { ...t, id: safeId, engine, switchEngine, agentPreset, modelId, effort, handover: n.value };
       });
       // 引擎迁移立即落盘（幂等）：否则每次启动都重复归一 + 留痕，且磁盘上永远
       // 留着已移除的引擎名。落盘失败由 persist 内部 reportPersistError 兜底。

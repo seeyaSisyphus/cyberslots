@@ -15,7 +15,7 @@ toolName.toLowerCase() === 'task'  ||  toolKind === 'task'  ||  !!content.progre
 codex/KAP 走 `toolName='subagent' + toolKind='task'`。
 
 > ⚠️ **终态 upsert 必须原样保留 `progress`**：否则卡会从 TaskCard 掉回普通工具行
-> （omp / antigravity 的源码注释都专门警告过这一点）。同理 `toolKind='task'` 不能在收卡帧丢失。
+> （omp 的源码注释专门警告过这一点）。同理 `toolKind='task'` 不能在收卡帧丢失。
 
 ## 2. 任务卡逐字段
 
@@ -105,7 +105,9 @@ kimi KAP = `subagent.completed/failed`（id 取 `subagentId ?? agentId`）+ 事�
 - 统计侧实现：`UsageRow.byModel` → `SessionManager.rowSegments`（含残差）→ `usageStats`
   按模型桶 / `ownUsageCost` / `turnUsageCosts`（四个出口，见 04-pitfalls 元坑 11）。
 
-## 5. 八引擎能力矩阵（「完整」长什么样，以及对齐的现状）
+## 5. 引擎能力矩阵（「完整」长什么样，以及对齐的现状）
+
+> 历史列说明：`antigravity` 已于 2026-11-03 退役，下表该列仅作历史对照，不得作为新引擎模板。
 
 | 维度 | claude | codex | kimi KAP | opencode | omp | kimi ACP† | dsh | antigravity（冻结） |
 |---|---|---|---|---|---|---|---|---|

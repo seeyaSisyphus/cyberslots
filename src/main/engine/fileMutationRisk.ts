@@ -1,7 +1,73 @@
-import type { EngineEvent } from '@shared/types';
+import { statSync, type Stats } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+import type { SessionChangeEntry } from '@shared/ipc';
+import type { EngineEvent, UnifiedMessage } from '@shared/types';
+import { isVirtualPath } from '@shared/virtualPath';
+import { isAbsolutePath, pathKeyOf, pathOpsForPaths, relativePathOr } from '../util/pathFlavor';
+import { dshExecuteCommand } from './dsh/dshFileEdit';
 
 /** tool.upsert 事件的窄类型 — 只读取判断「工具是否可能改动工作区文件」所需字段。 */
 export type ToolUpsertEvent = Extract<EngineEvent, { type: 'tool.upsert' }>;
+
+type TranscriptInput = Record<string, unknown>;
+
+function parseTranscriptInput(raw: string | undefined): TranscriptInput {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as TranscriptInput) : {};
+  } catch {
+    return {};
+  }
+}
+
+function transcriptString(input: TranscriptInput, keys: readonly string[], allowEmpty = false): string | undefined {
+  for (const key of keys) {
+    const value = input[key];
+    if (typeof value === 'string' && (allowEmpty || value.length > 0)) return value;
+  }
+  return undefined;
+}
+
+/** 子代理过程流里的真实工具事件也走父会话归因；id 加父卡命名空间，避免多子代理撞号。 */
+export function withSubagentAttribution(event: ToolUpsertEvent): ToolUpsertEvent[] {
+  const transcript = event.content?.progress?.transcript;
+  if (!transcript || transcript.length === 0) return [event];
+  const out: ToolUpsertEvent[] = [event];
+  for (const entry of transcript) {
+    if (entry.kind !== 'tool_call' && entry.kind !== 'tool_result') continue;
+    const toolCallId = `${event.toolCallId}:subagent:${entry.toolCallId?.trim() || `seq-${entry.seq}`}`;
+    if (entry.kind === 'tool_result') {
+      out.push({ type: 'tool.upsert', turnId: event.turnId, toolCallId, status: entry.ok === false ? 'failed' : 'completed' });
+      continue;
+    }
+    const input = parseTranscriptInput(entry.input);
+    const path = transcriptString(input, ['path', 'file_path', 'filePath']);
+    const oldText = transcriptString(input, ['old_string', 'oldText'], true);
+    const newText = transcriptString(input, ['new_string', 'newText', 'content'], true);
+    const command = transcriptString(input, ['command']) ??
+      (['execute', 'shell', 'bash', 'command'].includes((entry.toolKind ?? '').toLowerCase()) && entry.input
+        ? entry.input
+        : undefined);
+    const status = entry.ok === false ? 'failed' : entry.ok === true && entry.streaming !== true ? 'completed' : 'in_progress';
+    const diff = path && (oldText !== undefined || newText !== undefined)
+      ? { path, ...(oldText === undefined ? {} : { oldText }), ...(newText === undefined ? {} : { newText }) }
+      : undefined;
+    out.push({
+      type: 'tool.upsert',
+      turnId: event.turnId,
+      toolCallId,
+      status,
+      ...(entry.text === undefined ? {} : { title: entry.text }),
+      ...(entry.toolKind === undefined ? {} : { toolKind: entry.toolKind }),
+      ...(entry.toolName === undefined ? {} : { toolName: entry.toolName }),
+      ...(path ? { locations: [path] } : {}),
+      ...(!command && !diff ? {} : { content: { ...(command ? { command } : {}), ...(diff ? { diff } : {}) } }),
+    });
+  }
+  return out;
+}
 
 /** 一次编辑工具的内容回执（E2「预测-实际」校验的唯一内容证据）。
  *
@@ -103,7 +169,7 @@ export function mayMutateWorkspaceFiles(event: Pick<ToolUpsertEvent, 'toolKind' 
  *
  * 与 mayMutateWorkspaceFiles 的分工：后者回答「这个工具有没有写文件能力」，
  * 前者回答「**要不要按工具执行窗口去兜底归因**」。编辑类工具自带路径直报
- * （noteEdit = E2 铁证），子代理任务由自己的会话台账归因，两者都不需要窗口；
+ * （noteEdit = E2 铁证）；子代理父卡不开窗口，过程流里的实际工具事件单独投影归因；
  * 只有 shell/execute（以及未知 toolKind，可能经工具名/标题识别为 shell）才需
  * 要按时间窗兜底。避免编辑/子代理工具把窗口内别人的并发写入误挂到本会话。
  */
@@ -142,7 +208,7 @@ export function attributionWindowKind(
 
 /** 明确只读、无写信号时返回 false 的基础命令。 */
 const READ_ONLY_BASE_COMMANDS = new Set([
-  'ls', 'dir', 'cat', 'type', 'head', 'tail', 'grep', 'rg', 'find', 'pwd',
+  'cd', 'ls', 'dir', 'cat', 'type', 'head', 'tail', 'grep', 'rg', 'find', 'pwd',
   'which', 'where', 'whoami', 'echo', 'printf', 'wc', 'sort', 'uniq', 'diff',
   'stat', 'file', 'du', 'df',
 ]);
@@ -192,7 +258,12 @@ function tokenizeShell(command: string): string[] {
       quote = ch;
       continue;
     }
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+    if (ch === '\n' || ch === '\r') {
+      flush();
+      out.push(';');
+      continue;
+    }
+    if (ch === ' ' || ch === '\t') {
       flush();
       continue;
     }
@@ -356,12 +427,140 @@ function isPathLikeToken(token: string, allowBare: boolean): boolean {
   );
 }
 
+function pythonWritesVariable(body: string, variable: string): boolean {
+  return new RegExp(`open\\(\\s*${variable}\\s*,\\s*(['"])([wax]\\+?)\\1`).test(body) ||
+    new RegExp(`${variable}\\.(?:write_text|unlink)\\(`).test(body) ||
+    new RegExp(`Path\\(\\s*${variable}\\s*\\)\\.(?:write_text|unlink)\\(`).test(body) ||
+    new RegExp(`os\\.remove\\(\\s*${variable}\\s*\\)`).test(body);
+}
+
+function pythonNamedPaths(command: string, add: (token: string | undefined, allowBare: boolean) => void): void {
+  const assignment = /(?:^|\n)\s*([A-Za-z_]\w*)\s*=\s*(['"])([^'"\n]+)\2/g;
+  const matches = [...command.matchAll(assignment)];
+  for (let i = 0; i < matches.length; i += 1) {
+    const match = matches[i]!;
+    const variable = match[1]!;
+    let end = command.length;
+    for (let j = i + 1; j < matches.length; j += 1) {
+      if (matches[j]![1] === variable) {
+        end = matches[j]!.index ?? end;
+        break;
+      }
+    }
+    const body = command.slice((match.index ?? 0) + match[0].length, end);
+    if (pythonWritesVariable(body, variable)) add(match[3], false);
+  }
+  const definitions = /(?:^|\n)\s*def\s+([A-Za-z_]\w*)\s*\(\s*([A-Za-z_]\w*)[^)]*\)\s*:/g;
+  const definitionMatches = [...command.matchAll(definitions)];
+  for (let i = 0; i < definitionMatches.length; i += 1) {
+    const match = definitionMatches[i]!;
+    const name = match[1]!;
+    const parameter = match[2]!;
+    const start = (match.index ?? 0) + match[0].length;
+    const end = definitionMatches[i + 1]?.index ?? command.length;
+    const body = command.slice(start, end);
+    if (!pythonWritesVariable(body, parameter)) continue;
+    const call = new RegExp(`${name}\\(\\s*(['"])([^'"\\n]+)\\1\\s*,`, 'g');
+    for (const invocation of command.matchAll(call)) add(invocation[2], false);
+  }
+  const loops = /(?:^|\n)\s*for\s+([A-Za-z_]\w*)\s+in\s+\[([^\]\n]+)\]\s*:/g;
+  const loopMatches = [...command.matchAll(loops)];
+  for (let i = 0; i < loopMatches.length; i += 1) {
+    const match = loopMatches[i]!;
+    const variable = match[1]!;
+    const start = (match.index ?? 0) + match[0].length;
+    const end = loopMatches[i + 1]?.index ?? command.length;
+    const body = command.slice(start, end);
+    if (!pythonWritesVariable(body, variable)) continue;
+    const literal = /(['"])([^'"\n]+)\1/g;
+    for (const item of match[2]!.matchAll(literal)) add(item[2], false);
+  }
+  const collectionLoops = /(?:^|\n)\s*for\s+([A-Za-z_]\w*)(?:\s*,\s*[A-Za-z_]\w*)*\s+in\s+([A-Za-z_]\w*)(\.items\(\))?\s*:/g;
+  for (const match of command.matchAll(collectionLoops)) {
+    const variable = match[1]!;
+    const collection = match[2]!;
+    const start = (match.index ?? 0) + match[0].length;
+    if (!pythonWritesVariable(command.slice(start), variable)) continue;
+    const assignment = new RegExp(`${collection}\\s*=\\s*`, 'g');
+    let assignedAt = -1;
+    for (const candidate of command.matchAll(assignment)) {
+      if ((candidate.index ?? 0) >= (match.index ?? 0)) break;
+      assignedAt = candidate.index ?? -1;
+    }
+    if (assignedAt < 0) continue;
+    const literal = command.slice(assignedAt, match.index);
+    if (match[3]) {
+      const key = /(?:^|\n)\s*(['"])([^'"\n]+)\1\s*:/g;
+      for (const item of literal.matchAll(key)) add(item[2], false);
+    } else {
+      const item = /(['"])([^'"\n]+)\1/g;
+      for (const value of literal.matchAll(item)) add(value[2], false);
+    }
+  }
+  const globLoops = /(?:^|\n)\s*for\s+([A-Za-z_]\w*)\s+in\s+Path\(\s*(['"])([^'"\n]+)\2\s*\)\.(r?glob)\(\s*(['"])([^'"\n]+)\5\s*\)\s*:/g;
+  const globMatches = [...command.matchAll(globLoops)];
+  for (let i = 0; i < globMatches.length; i += 1) {
+    const match = globMatches[i]!;
+    const variable = match[1]!;
+    const start = (match.index ?? 0) + match[0].length;
+    const end = globMatches[i + 1]?.index ?? command.length;
+    if (!pythonWritesVariable(command.slice(start, end), variable)) continue;
+    const base = match[3]!.replace(/[\\/]+$/, '');
+    const prefix = base === '.' ? '' : `${base}/`;
+    add(`${prefix}${match[4] === 'rglob' ? '**/' : ''}${match[6]}`, false);
+  }
+  const direct = /open\(\s*(['"])([^'"\n]+)\1\s*,\s*(['"])([wax]\+?)\3/g;
+  for (const match of command.matchAll(direct)) add(match[2], false);
+  const directPath = /Path\(\s*(['"])([^'"\n]+)\1\s*\)\.(?:write_text|unlink)\(/g;
+  for (const match of command.matchAll(directPath)) add(match[2], false);
+  const directRemove = /os\.remove\(\s*(['"])([^'"\n]+)\1\s*\)/g;
+  for (const match of command.matchAll(directRemove)) add(match[2], false);
+}
+
+function globRegExp(pattern: string): RegExp {
+  let source = '';
+  for (let i = 0; i < pattern.length; i += 1) {
+    const char = pattern[i]!;
+    if (char === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          source += '(?:.*/)?';
+          i += 2;
+        } else {
+          source += '.*';
+          i += 1;
+        }
+      } else {
+        source += '[^/]*';
+      }
+    } else {
+      source += /[\\^$.*+?()[\]{}|]/.test(char) ? `\\${char}` : char;
+    }
+  }
+  return new RegExp(`^${source}$`);
+}
+
+/** 具名文件、目录后代及受限 glob 的统一匹配；`.` 代表整棵工作树。 */
+export function shellPathMatches(named: ReadonlySet<string>, rel: string): boolean {
+  const normalizedRel = rel.replace(/\\/g, '/').replace(/^\.\//, '');
+  for (const raw of named) {
+    const pattern = raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+    if (!pattern || pattern === '.') return true;
+    if (pattern.includes('*')) {
+      if (globRegExp(pattern).test(normalizedRel)) return true;
+    } else if (normalizedRel === pattern || normalizedRel.startsWith(`${pattern}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * 从 shell 命令里提取「被点名的路径」（相对/绝对原样返回，引号已剥）。
  *
  * 覆盖：`>` / `>>` 目标、tee 参数、`sed -i` / `perl -i` 的文件参数、
- * rm/mv/cp/install/ln/touch/mkdir/truncate 的尾随参数、格式化器尾随路径。
- * 没有路径形态的 token 时返回 []（不臆造路径）。
+ * rm/mv/cp/install/ln/touch/mkdir/truncate 的尾随参数、格式化器尾随路径、
+ * Python `open()` 写调用的直接与变量绑定路径。没有路径形态的 token 时返回 []。
  */
 export function shellNamedPaths(command: string): string[] {
   const tokens = tokenizeShell(command);
@@ -372,6 +571,7 @@ export function shellNamedPaths(command: string): string[] {
     seen.add(token);
     out.push(token);
   };
+  pythonNamedPaths(command, add);
   for (const segment of shellSegments(tokens)) {
     // 重定向目标：`>` / `>>` 后的第一个 token。
     for (let i = 0; i < segment.length - 1; i++) {
@@ -422,4 +622,218 @@ export function shellNamedPaths(command: string): string[] {
     }
   }
   return out;
+}
+
+export interface ToolAttributionSink {
+  noteFileCapable(sessionId: string, toolCallId: string | undefined, status: ToolUpsertEvent['status'], kind: 'shell'): void;
+  noteShellPaths(sessionId: string, paths: readonly string[], root: string, opts?: { toolCallId?: string }): void;
+  noteOpaqueWrite(sessionId: string): void;
+  noteEdit(
+    sessionId: string,
+    rawPath: string,
+    root: string,
+    opts?: { toolCallId?: string; status?: ToolUpsertEvent['status']; receipt?: EditReceipt },
+  ): void;
+  noteToolTerminal(sessionId: string, toolCallId: string | undefined, status: NonNullable<ToolUpsertEvent['status']>): void;
+}
+
+function mutationPathsForEvent(event: ToolUpsertEvent): string[] | null {
+  const editish = ['edit', 'write', 'delete', 'move'].includes((event.toolKind ?? '').toLowerCase()) ||
+    /^(writing|editing|creating|deleting|moving|\u4fee\u6539|\u521b\u5efa|\u5220\u9664|\u5199\u5165)/i.test(event.title ?? '');
+  if (!editish) return null;
+  const paths = new Set<string>(event.locations ?? []);
+  if (event.content?.diff?.path) paths.add(event.content.diff.path);
+  return [...paths];
+}
+
+/** 主代理与过程流子代理共用同一条归因入口，SessionManager 只委托、不持有判定分支。 */
+export function trackToolUpsertAttribution(
+  sink: ToolAttributionSink,
+  sessionId: string,
+  root: string,
+  parentEvent: ToolUpsertEvent,
+): void {
+  for (const event of withSubagentAttribution(parentEvent)) {
+    const rawKind = event.toolKind ?? '';
+    const eventKind = rawKind.toLowerCase();
+    const kind: 'shell' | 'edit' | 'task' | 'other' = ['execute', 'shell', 'bash', 'command'].includes(eventKind)
+      ? 'shell'
+      : ['edit', 'write', 'delete', 'move'].includes(eventKind)
+        ? 'edit'
+        : eventKind === 'task'
+          ? 'task'
+          : 'other';
+    const windowKind = attributionWindowKind(event);
+    if (windowKind === 'shell') {
+      const command = event.content?.command;
+      if (command) {
+        if (commandMayWrite(command)) {
+          sink.noteFileCapable(sessionId, event.toolCallId, event.status, windowKind);
+          sink.noteShellPaths(sessionId, shellNamedPaths(command), root, { toolCallId: event.toolCallId });
+        }
+      } else {
+        sink.noteFileCapable(sessionId, event.toolCallId, event.status, windowKind);
+      }
+    }
+    const editPaths = mutationPathsForEvent(event);
+    const terminalBad = event.status === 'failed' || event.status === 'canceled';
+    if (!terminalBad && (kind === 'task' || editPaths?.length === 0)) sink.noteOpaqueWrite(sessionId);
+    if (editPaths) {
+      const receipt = editReceiptFor(event);
+      for (const p of editPaths) {
+        if (isVirtualPath(p)) continue;
+        sink.noteEdit(sessionId, p, root, {
+          toolCallId: event.toolCallId,
+          status: event.status,
+          ...(receipt ? { receipt } : {}),
+        });
+      }
+    }
+    if (event.status === 'completed' || event.status === 'failed' || event.status === 'canceled') {
+      sink.noteToolTerminal(sessionId, event.toolCallId, event.status);
+    }
+  }
+}
+
+/** 历史恢复只认已成功的路径级编辑；调用与结果先按 id 合并，失败/在途一律不补账。 */
+export function successfulSubagentEdits(parentEvent: ToolUpsertEvent): ToolUpsertEvent[] {
+  const merged = new Map<string, ToolUpsertEvent>();
+  for (const event of withSubagentAttribution(parentEvent).slice(1)) {
+    const prev = merged.get(event.toolCallId);
+    const terminal = event.status === 'completed' || event.status === 'failed' || event.status === 'canceled';
+    if (!prev || terminal) merged.set(event.toolCallId, { ...prev, ...event });
+  }
+  return [...merged.values()].filter((event) => event.status === 'completed' && (mutationPathsForEvent(event)?.length ?? 0) > 0);
+}
+
+function shellEvidencePaths(root: string, rawPath: string, candidates?: readonly string[]): string[] {
+  const ops = pathOpsForPaths(root, rawPath);
+  const abs = ops.resolve(root, rawPath);
+  const scope = relativePathOr(root, abs).split(/[\\/]/).join('/');
+  const named = new Set([scope]);
+  return (candidates ?? [scope]).filter((rel) => shellPathMatches(named, rel)).map((rel) => ops.join(root, rel));
+}
+
+export function applyEvidence(
+  state: {
+    touched: { has(path: string): boolean; set(path: string, ts: number): void };
+    evidence: { get(path: string): string | undefined; set(path: string, tier: 'E3'): void };
+  },
+  root: string,
+  rawPath: string,
+  candidates?: readonly string[],
+): { matched: string[]; dirty: boolean } {
+  if (!rawPath || isVirtualPath(rawPath)) return { matched: [], dirty: false };
+  const matched = shellEvidencePaths(root, rawPath, candidates);
+  let dirty = false;
+  for (const abs of matched) {
+    if (state.touched.has(abs) && state.evidence.get(abs) === 'E2') continue;
+    const isNew = !state.touched.has(abs);
+    const upgraded = state.evidence.get(abs) !== 'E3';
+    state.touched.set(abs, Date.now());
+    state.evidence.set(abs, 'E3');
+    dirty ||= isNew || upgraded;
+  }
+  return { matched, dirty };
+}
+
+export function statForAttribution(root: string, rel: string): Stats | null {
+  try {
+    return statSync(join(root, rel));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return null;
+    let dir = dirname(join(root, rel));
+    for (;;) {
+      try {
+        return statSync(dir);
+      } catch (ancestorErr) {
+        if ((ancestorErr as NodeJS.ErrnoException).code !== 'ENOENT' || dir === root) return null;
+        const parent = dirname(dir);
+        if (parent === dir) return null;
+        dir = parent;
+      }
+    }
+  }
+}
+
+export async function pathsFor(
+  baseline: string | null,
+  root: string,
+  diff: (root: string, hash: string) => Promise<ReadonlyMap<string, unknown>>,
+): Promise<string[]> {
+  return baseline ? [...(await diff(root, baseline)).keys()] : [];
+}
+
+export interface HistoricalChangeSink {
+  listMerged(sessionId: string, root: string): Promise<SessionChangeEntry[]>;
+  baselineChangedPaths(sessionId: string, root: string): Promise<string[]>;
+  noteEdit(sessionId: string, path: string, root: string, opts: { toolCallId: string; status: 'completed' }): void;
+  noteShellEvidence(sessionId: string, path: string, root: string, candidates?: readonly string[]): string[];
+}
+
+export async function recoverHistoricalChangeEvidence(
+  sink: HistoricalChangeSink,
+  sessionId: string,
+  root: string,
+  messages: readonly UnifiedMessage[],
+): Promise<void> {
+  const existing = new Set((await sink.listMerged(sessionId, root)).map((entry) => pathKeyOf(entry.path)));
+  const candidates = await sink.baselineChangedPaths(sessionId, root);
+  for (const message of messages) {
+    if (message.kind !== 'tool_call') continue;
+    if (message.content?.progress?.transcript) {
+      const edits = successfulSubagentEdits({
+        type: 'tool.upsert',
+        turnId: message.turnId,
+        toolCallId: message.toolCallId,
+        content: message.content,
+      });
+      for (const edit of edits) {
+        const paths = new Set<string>(edit.locations ?? []);
+        if (edit.content?.diff?.path) paths.add(edit.content.diff.path);
+        for (const path of paths) {
+          const abs = isAbsolutePath(path) ? path : join(root, path);
+          const key = pathKeyOf(abs);
+          if (isVirtualPath(path) || existing.has(key)) continue;
+          sink.noteEdit(sessionId, path, root, { toolCallId: edit.toolCallId, status: 'completed' });
+          existing.add(key);
+        }
+      }
+    }
+    if (message.toolKind === 'execute' && message.status !== 'failed' && message.status !== 'canceled') {
+      const command = dshExecuteCommand(message.content?.command ?? '');
+      if (!commandMayWrite(command)) continue;
+      for (const path of shellNamedPaths(command)) {
+        const abs = isAbsolutePath(path) ? path : join(root, path);
+        const key = pathKeyOf(abs);
+        if (isVirtualPath(path) || existing.has(key)) continue;
+        for (const recovered of sink.noteShellEvidence(sessionId, path, root, candidates)) {
+          existing.add(pathKeyOf(recovered));
+        }
+      }
+    }
+  }
+}
+
+export async function mergeChanges(args: {
+  own: SessionChangeEntry[];
+  audited?: SessionChangeEntry[];
+  linked: Iterable<readonly [string, string]>;
+  hostSessionId: string;
+  list(sessionId: string, root: string): Promise<SessionChangeEntry[]>;
+}): Promise<SessionChangeEntry[]> {
+  const merged = new Map(args.own.map((entry) => [pathKeyOf(entry.path), entry] as const));
+  for (const entry of args.audited ?? []) {
+    const key = pathKeyOf(entry.path);
+    if (!merged.has(key)) merged.set(key, entry);
+  }
+  for (const [sourceId, sourceRoot] of args.linked) {
+    if (sourceId === args.hostSessionId || !sourceRoot) continue;
+    for (const entry of await args.list(sourceId, sourceRoot)) {
+      const key = pathKeyOf(entry.path);
+      const prev = merged.get(key);
+      if (!prev || (prev.status === 'accepted' && entry.status !== 'accepted')) merged.set(key, entry);
+    }
+  }
+  return [...merged.values()];
 }

@@ -27,6 +27,8 @@ vi.mock('electron', () => ({
 }));
 
 import { ShadowGit } from './shadowGit';
+import { shadowEventBus } from './shadowGitObserver';
+import type { ShadowGitAllEvent } from './shadowGitObserver';
 
 describe('ShadowGit.diffStat 路径限定', () => {
   const root = join(userData, 'work');
@@ -101,5 +103,77 @@ describe('ShadowGit.diffStat 路径限定', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it('忽略文件不拖垮 scoped add，其他有效改动仍完整统计', async () => {
+    const git = new ShadowGit();
+    const ignoredRoot = join(userData, 'ignored');
+    mkdirSync(ignoredRoot, { recursive: true });
+    writeFileSync(join(ignoredRoot, '.gitignore'), 'ignored.txt\n');
+    writeFileSync(join(ignoredRoot, 'normal.txt'), 'before\n');
+    writeFileSync(join(ignoredRoot, 'ignored.txt'), 'before\n');
+    const hash = await git.snapshot(ignoredRoot);
+    expect(hash).toBeTruthy();
+
+    writeFileSync(join(ignoredRoot, 'normal.txt'), 'after\n');
+    writeFileSync(join(ignoredRoot, 'ignored.txt'), 'after\n');
+    const paths = ['normal.txt', 'ignored.txt'];
+    const result = await git.diffStatChecked(ignoredRoot, hash!, paths);
+    expect(result.ok).toBe(true);
+    expect([...result.changes.keys()]).toEqual(['normal.txt']);
+    expect(result.changes.get('normal.txt')).toEqual({ adds: 1, dels: 1, status: 'modified' });
+
+    const detailed = await git.diffStatDetailedChecked(ignoredRoot, hash!, paths);
+    expect(detailed.ok).toBe(true);
+    expect([...detailed.changes.keys()]).toEqual(['normal.txt']);
+    expect(detailed.changes.has('ignored.txt')).toBe(false);
+  });
+
+  it('非忽略的 add 失败仍保持 ok=false', async () => {
+    const git = new ShadowGit();
+    const invalidRoot = join(userData, 'invalid-path');
+    mkdirSync(invalidRoot, { recursive: true });
+    writeFileSync(join(invalidRoot, 'normal.txt'), 'before\n');
+    const hash = await git.snapshot(invalidRoot);
+    expect(hash).toBeTruthy();
+
+    const errors: string[] = [];
+    const onEvent = (event: ShadowGitAllEvent): void => {
+      if (event.scope === 'diff' && event.status === 'error') errors.push(event.error ?? '');
+    };
+    shadowEventBus.on('shadow-git-event', onEvent);
+    try {
+      const result = await git.diffStatChecked(invalidRoot, hash!, ['normal.txt', 'missing.txt']);
+      expect(result.ok).toBe(false);
+    } finally {
+      shadowEventBus.off('shadow-git-event', onEvent);
+    }
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain('add:');
+    expect(errors[0]?.length).toBeGreaterThan('add:'.length);
+  });
+
+  it('失败事件分别带 add / name-status/raw / numstat 的错误正文', async () => {
+    const git = new ShadowGit();
+    const errors: string[] = [];
+    const onEvent = (event: ShadowGitAllEvent): void => {
+      if (event.scope === 'diff' && event.status === 'error') errors.push(event.error ?? '');
+    };
+    shadowEventBus.on('shadow-git-event', onEvent);
+    try {
+      const missingHash = '0'.repeat(40);
+      expect((await git.diffStatChecked(root, missingHash, ['a.txt'])).ok).toBe(false);
+      expect((await git.diffStatDetailedChecked(root, missingHash, ['a.txt'])).ok).toBe(false);
+    } finally {
+      shadowEventBus.off('shadow-git-event', onEvent);
+    }
+
+    expect(errors).toHaveLength(2);
+    expect(errors[0]).toContain('name-status:');
+    expect(errors[0]).toContain('numstat:');
+    expect(errors[0]?.length).toBeGreaterThan('name-status:\nnumstat:'.length);
+    expect(errors[1]).toContain('raw:');
+    expect(errors[1]).toContain('numstat:');
+    expect(errors[1]?.length).toBeGreaterThan('raw:\nnumstat:'.length);
   });
 });

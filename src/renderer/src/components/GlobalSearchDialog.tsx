@@ -10,7 +10,7 @@
  * 6. 空状态下智能呈现最近活跃会话，支持一键直达。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -38,6 +38,7 @@ import { EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import DialogFrame, { COLUMN_DIALOG_WIDTH } from './DialogFrame';
 import { Tip } from './Tip';
+import { canRestoreSearchReturn, clearSearchReturn, retainSearchReturn } from './searchReturn';
 
 let searchNonce = 0;
 
@@ -138,6 +139,8 @@ export default function GlobalSearchDialog({
   const [committedQuery, setCommittedQuery] = useState('');
   const [searching, setSearching] = useState(false);
   const [cursor, setCursor] = useState(0);
+  const preserveOnCloseRef = useRef(false);
+  const restoreScrollTopRef = useRef<number | null>(null);
   // 折叠态按 sessionId 记录：折叠的分组只保留头部，命中行整段隐藏
   const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => new Set<string>());
   const inputRef = useRef<HTMLInputElement>(null);
@@ -150,17 +153,32 @@ export default function GlobalSearchDialog({
   // 弹窗打开时重置并自动聚焦
   useEffect(() => {
     if (open) {
-      setCursor(0);
+      if (!canRestoreSearchReturn(useChatStore.getState().activeSessionId)) {
+        clearSearchReturn();
+        restoreScrollTopRef.current = null;
+        setQuery('');
+        setCommittedQuery('');
+        setRawHits([]);
+        setSearching(false);
+        setFilterMode('all');
+        setCollapsedGroups(new Set());
+        setCursor(0);
+      }
       const timer = setTimeout(() => inputRef.current?.focus(), 50);
       return () => clearTimeout(timer);
     } else {
       reqSeqRef.current += 1; // 关闭时作废在途请求，防止迟到响应写回结果
-      setQuery('');
-      setCommittedQuery('');
-      setRawHits([]);
-      setSearching(false);
-      setCursor(0);
-      setCollapsedGroups(new Set<string>());
+      if (!preserveOnCloseRef.current) {
+        clearSearchReturn();
+        restoreScrollTopRef.current = null;
+        setQuery('');
+        setCommittedQuery('');
+        setRawHits([]);
+        setSearching(false);
+        setCursor(0);
+        setCollapsedGroups(new Set<string>());
+      }
+      preserveOnCloseRef.current = false;
     }
   }, [open]);
 
@@ -280,6 +298,13 @@ export default function GlobalSearchDialog({
     return buildGroupedSelectableItems(groups, filterMode, collapsedGroups);
   }, [normalizedQuery, recentSessions, groups, filterMode, collapsedGroups]);
 
+  useLayoutEffect(() => {
+    if (!open || restoreScrollTopRef.current === null || groups.length === 0) return;
+    const top = restoreScrollTopRef.current;
+    restoreScrollTopRef.current = null;
+    if (listRef.current) listRef.current.scrollTop = top;
+  }, [open, groups.length]);
+
   // 已提交搜索词变化时清空折叠态：结果集整体换血，旧分组的折叠不再有意义
   //（键在 committed 而非输入现值：打字不换血，回车提交才换血）
   useEffect(() => {
@@ -322,6 +347,10 @@ export default function GlobalSearchDialog({
 
   // 执行直达跳转
   const handleOpenHit = (item: SelectableHitItem): void => {
+    preserveOnCloseRef.current = committedQuery.trim().length > 0;
+    restoreScrollTopRef.current = preserveOnCloseRef.current ? listRef.current?.scrollTop ?? 0 : null;
+    if (preserveOnCloseRef.current) retainSearchReturn(item.sessionId);
+    else clearSearchReturn();
     // 搜索面板是全局入口（Ctrl+F 随处可开）：命中即「去看这条」，若设置页等
     // 覆盖层还盖着会切了看不见，先按导航口径清掉。
     useChatStore.getState().closeNavigationOverlays();

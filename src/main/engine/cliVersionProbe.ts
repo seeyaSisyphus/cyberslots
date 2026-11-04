@@ -2,7 +2,7 @@
  * cliVersionProbe — CLI 版本探测的**状态机唯一实现**（缓存 / 失败 TTL / 输入变化作废 /
  * in-flight 去重）+ 同步/异步 spawn 原语。
  *
- * 背景：5 个 `resolve*.ts`（claude / omp / opencode / dsh / antigravity）各自手写一份
+ * 背景：4 个 `resolve*.ts`（claude / omp / opencode / dsh）各自手写一份
  * 「成功缓存一次 + 失败缓存 5 分钟 + 同步/异步两版」的状态机，于是同一类错被独立地
  * 写对又写错（本次提取的实测差异）：
  *   · **输入变化不作废缓存**：claude 记 `probedEntry`、dsh 记 `probedKey`，而 omp /

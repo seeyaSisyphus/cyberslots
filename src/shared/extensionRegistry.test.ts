@@ -15,7 +15,6 @@ import {
   validateSkillEntry,
 } from './extensionRegistry';
 import type { ManagedSkillEntry, McpServerEntry } from './types';
-import { defaultVisionSettings } from './vision';
 
 const HASH = 'a'.repeat(64);
 
@@ -107,6 +106,14 @@ describe('sanitize（手编容错：非法丢弃计数、不阻塞）', () => {
     expect(r.dropped).toBe(3);
   });
 
+  it('mcpServers：已退役的 builtin:vision 伪条目必须丢弃（不能变成幽灵 server）', () => {
+    const r = sanitizeMcpServerEntries([
+      { id: 'v1', name: 'cyberslots-vision', transport: { type: 'stdio', command: 'x' }, builtin: 'vision' },
+    ]);
+    expect(r.entries).toEqual([]);
+    expect(r.dropped).toBe(1);
+  });
+
   it('skills：合法保留、非法计入 dropped', () => {
     const r = sanitizeManagedSkillEntries([validSkill(), { id: 'x' }, 42]);
     expect(r.entries).toEqual([validSkill()]);
@@ -131,22 +138,10 @@ describe('名字公共校验与内置条目合成', () => {
   });
 
   it('builtinMcpEntries 现合成两条只读内置条目（不落盘、不参与投影计算）', () => {
-    const list = builtinMcpEntries({ browserUse: true, computerUse: false, vision: defaultVisionSettings() });
+    const list = builtinMcpEntries();
     expect(list.map((e) => e.builtin)).toEqual(['browser', 'computer']);
     expect(list.map((e) => e.name)).toEqual([BUILTIN_MCP_SERVER_NAMES.browser, BUILTIN_MCP_SERVER_NAMES.computer]);
-  });
-
-  it('builtinMcpEntries vision 开关开时合成第三条内置条目', () => {
-    const list = builtinMcpEntries({
-      browserUse: false,
-      computerUse: false,
-      vision: { ...defaultVisionSettings(), enabled: true },
-    });
-    expect(list.map((e) => e.builtin)).toEqual(['browser', 'computer', 'vision']);
-    expect(list.map((e) => e.name)).toEqual([
-      BUILTIN_MCP_SERVER_NAMES.browser,
-      BUILTIN_MCP_SERVER_NAMES.computer,
-      BUILTIN_MCP_SERVER_NAMES.vision,
-    ]);
+    // 视觉子系统已移除：绝不合成 cyberslots-vision（把 vision 条目加回 → 本断言必须红）。
+    expect(list.map((e) => e.name)).not.toContain('cyberslots-vision');
   });
 });

@@ -8,12 +8,9 @@
  * thinking/turn_end 不入种子：内部推理跨模型重放易被模仿且性价比极低，
  * 统计行无信息量 —— 与 oh-my-pi 跨 provider 丢弃 thinking 的取舍一致。
  *
- * 图片增强：历史 user 消息里的图片附件在纯文本种子通道无法原样带过去。
- * 调用方（SessionManager）在序列化前用 transcribeHistoryImages 把白名单
- * 图片批量转写为文字描述，经 imageDescs 参数注入 —— user 行渲染为
- * 【图片 N（文件名，已由视觉模型转写）】描述 块（成功）或
- * 【图片 N（文件名，转写失败）】原因（失败）；未命中/未转写的图片维持
- * 旧行为：只渲染 `附件: path` 路径文本（信息不丢，零网络请求）。
+ * 图片附件：纯文本种子通道无法原样携带图片内容，user 行一律渲染为
+ * `附件: path` 路径文本（信息不丢、零网络请求）；图片内容本身由多模态
+ * 引擎通道承载（原生交接 / 当条消息附件），种子不承担图片转写。
  *
  * 档位（SeedOptions，交接用）：budget:'full' = 全量（不丢轮次、不做单条截断，缺省档）；
  *  budget:数字 = 按预算分层（最近若干轮全保真、更早轮次压缩，超预算才整轮省略）。
@@ -25,7 +22,6 @@ import { type PermissionOptionView, type UnifiedMessage } from '@shared/types';
 // 单向依赖：本模块只认 IR，subagentCard 也只 import @shared/types（无环，见其文件头）。
 import { isSubagentCard } from './codec/subagentCard';
 import { answeredLabel } from './codec/nativeShared';
-import type { HistoryImageOutcome } from './visionBridge';
 
 export const SEED_MAX_CHARS = 40_000; // 总预算（≈ 1–2 万 token，六引擎窗口均 ≥128k）
 /** 分层档的「最近 N 轮全保真」轮数（更早轮次压缩保留、超预算才整轮省略）。
@@ -35,10 +31,6 @@ export const SEED_RECENT_TURNS = 6;
 export const SEED_FULL_TEXT_CAP = 6_000; // 全保真轮次单条正文上限
 export const SEED_TOOL_OUT_CAP = 700; // 工具输出/补丁预览上限（仅全保真轮次）
 export const SEED_OLD_TEXT_CAP = 500; // 压缩轮次正文截断
-/** 历史图片转写描述单条上限（超出截断；描述已由视觉模型产出，正文保真
- *  优先于完整转存 —— 压缩轮次与全保真轮次同限，防单张长描述撑爆预算）。 */
-export const SEED_IMAGE_DESC_CAP = 1_200;
-
 /** 切引擎 tier 阈值真源（见 EngineSwitchPlan）：**可用窗口**占比 ≤ 此值 = ok；
  *  (阈值, 1] = tight（切得成，全量装得下 = 无损）；> 1 = over（装不下，拒绝）。
  *  **tight 不再驱动任何用户可见提示**（2026-10-01 用户裁定：无损交接不需要「接近上限」
@@ -56,7 +48,7 @@ export const SEED_RESERVE_RATIO = 0.25;
  *  目标，只求「可投递 + 尽量完整」。 */
 export const SEED_REPLAY_MAX_CHARS = 600_000;
 /** 全量种子的**绝对可投递上限**（与目标窗口无关的硬闸门）：窗口解析不到时
- *  （antigravity 恒不报窗口、claude 习得表未命中）tier 只能是 'unknown'，此时
+ *  （claude 习得表未命中时）tier 只能是 'unknown'，此时
  *  若没有这条上限，实测 7,754 万字符的种子会原样落 sessions.json、随 meta 广播
  *  给渲染层、并作为一条消息塞给引擎 —— 必然发不出去且仅在成功后才清种子。
  *  取值 = 2 × SEED_REPLAY_MAX_CHARS（现实最大窗口 1M 的两倍余量，超出即无窗口可容）。 */
@@ -144,13 +136,11 @@ function optionName(options: PermissionOptionView[], id?: string): string {
 }
 
 /** 单条消息 → transcript 片段；null = 不入种子。lastPlanId：只保留最终计划快照。
- *  imageDescs：path → 转写结果（来自 transcribeHistoryImages）；命中则把图片
- *  渲染为描述块而非路径文本。 */
+ *  图片附件一律渲染为路径文本（引擎侧图片内容由多模态通道承载，种子只有文本通道）。 */
 function seedLine(
   m: UnifiedMessage,
   full: boolean,
   lastPlanId: string | undefined,
-  imageDescs?: ReadonlyMap<string, HistoryImageOutcome>,
   uncapped = false,
   /** 本条的**工具输出正文**是否保留（缺省 = full）。「正文全留、工具输出按预算
    *  回填」档靠它把两个语义拆开：正文上限看 full/uncapped，工具输出看它。 */
@@ -159,25 +149,7 @@ function seedLine(
   switch (m.kind) {
     case 'user': {
       const extras: string[] = [];
-      if (m.attachments?.length) {
-        const imageBlocks: string[] = [];
-        const plain: string[] = [];
-        for (const path of m.attachments) {
-          const desc = imageDescs?.get(path);
-          if (desc) {
-            const name = path.split(/[\\/]/).pop() || path;
-            imageBlocks.push(
-              desc.ok
-                ? `【图片 ${imageBlocks.length + 1}（${name}，已由视觉模型转写）】\n${clip(desc.text ?? '', uncapped ? UNCAPPED : SEED_IMAGE_DESC_CAP)}`
-                : `【图片 ${imageBlocks.length + 1}（${name}，转写失败）】${desc.error ?? '未知错误'}`,
-            );
-          } else {
-            plain.push(path);
-          }
-        }
-        if (imageBlocks.length) extras.push(`图片转写:\n${imageBlocks.join('\n\n')}`);
-        if (plain.length) extras.push(`附件: ${plain.join(', ')}`);
-      }
+      if (m.attachments?.length) extras.push(`附件: ${m.attachments.join(', ')}`);
       if (m.selections?.length)
         extras.push(
           `引用: ${m.selections
@@ -236,15 +208,13 @@ function seedLine(
 }
 
 /** Maximal-fidelity transcript used as engine-switch / fallback-fork / undo context.
- *  imageDescs：历史图片的转写结果（见 transcribeHistoryImages），可选 ——
- *  缺省/未命中时图片按路径文本渲染（零网络请求的旧行为）。
+ *  图片附件按路径文本渲染（种子只有文本通道）。
  *  opts 见 SeedOptions：缺省 = SEED_MAX_CHARS + SEED_RECENT_TURNS（今天的行为）；
  *  budget:'full' = 全量档（不丢轮次、不做单条截断）。thinking / turn_end 两种
  *  消息任何档位都不入种子（既有取舍：跨模型重放内部推理易被模仿，统计行无信
  *  息量），这是全量档下唯一的「信息不完整」之处，由本注释显式声明。 */
 export function serializeHistoryWithStats(
   messages: UnifiedMessage[],
-  imageDescs?: ReadonlyMap<string, HistoryImageOutcome>,
   opts?: SeedOptions,
 ): SeedStats {
   // fullMode = 全量档（无预算、不丢轮次、单条也放开）。proseUncapped 只放开**单条上限**
@@ -313,7 +283,7 @@ export function serializeHistoryWithStats(
             if (subagent && keep) keptSubagent += 1;
           }
         }
-        return seedLine(m, full, lastPlanId, imageDescs, uncapped, keep);
+        return seedLine(m, full, lastPlanId, uncapped, keep);
       })
       .filter((l): l is string => l !== null)
       .join('\n');
@@ -500,12 +470,9 @@ export function serializeHistoryWithStats(
 }
 
 /** 缺省档薄封装（存量调用方与测试的唯一入口）：等价于
- *  `serializeHistoryWithStats(messages, imageDescs).text` —— 行为与今天一致。 */
-export function serializeHistory(
-  messages: UnifiedMessage[],
-  imageDescs?: ReadonlyMap<string, HistoryImageOutcome>,
-): string {
-  return serializeHistoryWithStats(messages, imageDescs).text;
+ *  `serializeHistoryWithStats(messages).text` —— 行为与今天一致。 */
+export function serializeHistory(messages: UnifiedMessage[]): string {
+  return serializeHistoryWithStats(messages).text;
 }
 
 /** 「正文全留、工具输出按预算回填」档的**预算真源**（字符）= 目标窗口扣除引擎自身
@@ -525,8 +492,8 @@ export function handoverSeedBudget(windowTokens: number | undefined): number {
 
 /** 全量**文本种子**能否作为一条消息投递（切引擎「原生失败回落」共用）。
  *  窗口已知按可用窗口（扣除引擎自身开销预留）判；窗口未知按绝对可投递上限判。
- *  **只该有一个实现**：预检的 seedChars 是下界（不含图片转写），fork 侧的实际种子
- *  才是真值 —— 两处各写一份就会出现「下界过、实际超限」的静默超限种子。 */
+ *  **只该有一个实现**：预检的 seedChars 与 fork 侧的实际种子必须同源，两处各写
+ *  一份就会出现「下界过、实际超限」的静默超限种子。 */
 export function textSeedFits(windowTokens: number | undefined, chars: number): boolean {
   return windowTokens && windowTokens > 0
     ? chars <= windowTokens * (1 - SEED_RESERVE_RATIO)
@@ -559,21 +526,20 @@ export function textSeedFits(windowTokens: number | undefined, chars: number): b
  *  两处各算一次等于允许两个数字漂移。 */
 export function serializeHistoryFitted(
   messages: UnifiedMessage[],
-  imageDescs: ReadonlyMap<string, HistoryImageOutcome> | undefined,
   budgetChars: number,
 ): SeedStats {
   // 量尺与产出**同一个开关**（keepSubagentOutputs:true 两处都开）：子代理输出豁免切点，
   // 若只在产出侧打开，量出的长度就不含这批豁免 → 切点偏晚、真种子超预算。
   const sizeAt = (k: number): number =>
-    serializeHistoryWithStats(messages, imageDescs, { budget: 'full', toolOutputFromIndex: k, keepSubagentOutputs: true })
+    serializeHistoryWithStats(messages, { budget: 'full', toolOutputFromIndex: k, keepSubagentOutputs: true })
       .text.length;
   // **地板必须是实测渲染量**（不是估算）：`lo === messages.length` 那一支不自校，
   // 它成立全靠「floor 是真渲染量的 + delta ≥ 0 ⇒ floor > 预算时丢光是唯一可行解」。
   // 若哪天把这里换成估算/近似量尺，那条分支立刻失效。
   const floor = sizeAt(messages.length); // 地板：只带正文 + 标题行 + 子代理输出（豁免恒在）
   seedFittedDiagnostics.floorMeasurements += 1;
-  const cut = cutoffByGreedy(messages, imageDescs, budgetChars, floor);
-  const fitted = renderFitted(messages, imageDescs, budgetChars, cut.lo);
+  const cut = cutoffByGreedy(messages, budgetChars, floor);
+  const fitted = renderFitted(messages, budgetChars, cut.lo);
   // 自校：预测与实际不符 → 退回二分。判据不能只比长度：预测偏低时真渲染会溢出并被
   // 尾部硬截断，而截断后的**长度恰好等于预算**（见预算口径），于是「预测 = 预算」与
   // 「真值 = 预算」长度相等而内容不同 —— 只比长度就漏过去了（结果是多留一张卡并白截
@@ -581,7 +547,7 @@ export function serializeHistoryFitted(
   // 两条判据都只在**渲染口径漂移**时触发，正常路径永不发生；留着是因为预检框的数字要当承诺用。
   if (cut.lo < messages.length && (fitted.truncated || fitted.text.length !== cut.predicted)) {
     seedFittedDiagnostics.binaryFallbacks += 1;
-    return fittedByBinarySearch(messages, imageDescs, budgetChars);
+    return fittedByBinarySearch(messages, budgetChars);
   }
   seedFittedDiagnostics.greedyHits += 1;
   return fitted;
@@ -600,11 +566,10 @@ export const seedLadderDiagnostics = { assembleCalls: 0, modelHits: 0, modelPess
 /** 按起点真渲染（预检与 fork 共用的唯一产出面）。 */
 function renderFitted(
   messages: UnifiedMessage[],
-  imageDescs: ReadonlyMap<string, HistoryImageOutcome> | undefined,
   budgetChars: number,
   lo: number,
 ): SeedStats {
-  return serializeHistoryWithStats(messages, imageDescs, {
+  return serializeHistoryWithStats(messages, {
     budget: budgetChars,
     proseUncapped: true,
     toolOutputFromIndex: lo,
@@ -618,11 +583,10 @@ function renderFitted(
  *  hi = messages.length，由既有阶梯（整轮省略 → 尾部硬截断）兜底并如实披露。 */
 function fittedByBinarySearch(
   messages: UnifiedMessage[],
-  imageDescs: ReadonlyMap<string, HistoryImageOutcome> | undefined,
   budgetChars: number,
 ): SeedStats {
   const sizeAt = (k: number): number =>
-    serializeHistoryWithStats(messages, imageDescs, { budget: 'full', toolOutputFromIndex: k, keepSubagentOutputs: true })
+    serializeHistoryWithStats(messages, { budget: 'full', toolOutputFromIndex: k, keepSubagentOutputs: true })
       .text.length;
   let lo = 0;
   let hi = messages.length;
@@ -631,7 +595,7 @@ function fittedByBinarySearch(
     if (sizeAt(mid) <= budgetChars) hi = mid;
     else lo = mid + 1;
   }
-  return renderFitted(messages, imageDescs, budgetChars, lo);
+  return renderFitted(messages, budgetChars, lo);
 }
 
 /** 贪心求切点：返回最小可行起点 `lo` 与该起点下的**预测**总长度。
@@ -647,7 +611,6 @@ function fittedByBinarySearch(
  *  注意它**只提供切点与预测值**，最终文本一律由 `renderFitted` 真渲染产出。 */
 function cutoffByGreedy(
   messages: UnifiedMessage[],
-  imageDescs: ReadonlyMap<string, HistoryImageOutcome> | undefined,
   budgetChars: number,
   floor: number,
 ): { lo: number; predicted: number } {
@@ -659,14 +622,14 @@ function cutoffByGreedy(
     const hasOut = typeof raw === 'string' && raw.trim().length > 0;
     // 候选面必须与**渲染**逐条对齐：派发回执卡即使一个字都没有 `content.text`，只要
     // `receipt === true` 就会渲染一行「（派发回执：结果未回传）」（真实形状：
-    // AntigravityAdapter 的 detached 回执卡 = { progress, receipt: true, bgTracking }）。
+    // detached 回执卡 = { progress, receipt: true, bgTracking }）。
     // 只按「有 text」筛会漏掉它的差额 → 预测偏低（自校能兜住，但白付一次兜底）。
     if (!hasOut && m.content?.receipt !== true) return;
     if (isSubagentCard(m)) return; // 豁免项恒在，不进裁剪面（见 keepSubagentOutputs）
     // `full` 只影响 keepOutput 的缺省值与正文上限；后者被 uncapped=true 覆盖，前者此处
     // 显式给出 —— 故这条差值对 full 的取值不敏感（若将来不再成立，自校会兜住）。
-    const withOut = seedLine(m, true, lastPlanId, imageDescs, true, true);
-    const withoutOut = seedLine(m, true, lastPlanId, imageDescs, true, false);
+    const withOut = seedLine(m, true, lastPlanId, true, true);
+    const withoutOut = seedLine(m, true, lastPlanId, true, false);
     if (withOut === null || withoutOut === null) return;
     droppable.push({ index, delta: withOut.length - withoutOut.length });
   });

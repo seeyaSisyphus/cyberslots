@@ -45,7 +45,6 @@ function makeSM(engineDefaults: Record<string, { effort?: string }> = {}): Sessi
         engineDefaults,
         browserUse: { enabled: false },
         computerUse: undefined,
-        vision: { enabled: false, targets: [] },
         mcpManager: false,
         mcpServers: [],
         errorRetry: { enabled: false },

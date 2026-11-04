@@ -372,7 +372,7 @@ export function agentStateOfToolStatus(status: ToolCallStatus | undefined): Work
 | `useStickToBottom` | 契约 221 唯一实现；内核只消费 |
 | `ExecTranscriptModalHost` / `execTranscriptStore` | 契约 343 生命周期；内核禁止 import |
 | `TaskCard`（桌面） | 依赖 `useChatStore` 10+ slice、`openExecTranscript`、`Tip`、`SubagentTranscript`；需先破环（§5 Step 15） |
-| `TurnStats` / `VisionIndicator` / `ActivityWindow` / `ActivityIndicator` | 主对话专属状态机/计时/视窗；第二阶段再议 |
+| `TurnStats` / `ActivityWindow` / `ActivityIndicator` | 主对话专属状态机/计时/视窗；第二阶段再议 |
 | `BrandSpinner` | 移动端有模块级 `document.addEventListener` + DOM 全局（R7-P 直接红）；维持 spinner 注入 |
 | `BackToBottom` | R5 已按端唯一实现，形态刻意不同（30px vs 36px） |
 | `buildTranscriptItems` | 桌面数据准备（prompt 注入顺序 + `turn_end` 过滤），不是纯表现 |

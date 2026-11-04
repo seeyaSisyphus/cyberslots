@@ -143,6 +143,156 @@ describe('dsh 子代理任务卡', () => {
     expect(cards.every((c) => c.status !== 'completed')).toBe(true);
   });
 
+  const bgStatus = (events: EngineEvent[]) =>
+    events.filter((e): e is Extract<EngineEvent, { type: 'background.status' }> => e.type === 'background.status');
+
+  it('★ continuable 回执入后台账本：主回合挂起，权威结算按 childId 出账且幂等', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(dispatchFrame(2, 'call-a', 'Map v2 event system', 'recon'));
+    h.feed(catalogFrame(3, CHILD_A, 'Map v2 event system'));
+    h.feed(resultFrame(4, 'call-a', `started subagent ${CHILD_A}`));
+
+    expect(bgStatus(h.events).map((e) => [e.change, e.alive, e.pending, e.title])).toEqual([
+      ['started', 1, 0, 'Map v2 event system'],
+    ]);
+    h.feed(wire('turn/end', 5, { turn: 1, reason: 'completed' }));
+    const ended = h.events.find((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    expect(ended?.backgroundPending).toBe(true);
+
+    const summary = `Background subagent ${CHILD_A} finished and will do no further work unless you send it more.`;
+    h.feed(settledFrame(6, CHILD_A, summary, 'done'));
+    h.feed(settledFrame(7, CHILD_A, summary, 'done'));
+    expect(bgStatus(h.events).map((e) => [e.change, e.alive, e.pending])).toEqual([
+      ['started', 1, 0],
+      ['terminated', 0, 0],
+    ]);
+  });
+
+  it('★ 结算通知丢失：子会话 turn/end 宽限后只结清后台计数，不伪造卡片完成', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = makeAdapter();
+      h.feed(wire('turn/start', 1, { turn: 1 }));
+      h.feed(dispatchFrame(2, 'call-a', 'Long review', 'recon'));
+      h.feed(catalogFrame(3, CHILD_A, 'Long review'));
+      h.feed(resultFrame(4, 'call-a', `started subagent ${CHILD_A}`));
+      h.feed(wire('turn/end', 5, { turn: 1, reason: 'completed' }));
+
+      feedChild(CHILD_A, wire('turn/end', 6, { turn: 1, reason: 'completed' }));
+      expect(bgStatus(h.events).map((e) => [e.change, e.alive, e.pending])).toEqual([['started', 1, 0]]);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(bgStatus(h.events).map((e) => [e.change, e.alive, e.pending])).toEqual([
+        ['started', 1, 0],
+        ['terminated', 0, 0],
+      ]);
+      expect(upserts(h.events).some((c) => c.status === 'completed')).toBe(false);
+
+      h.feed(settledFrame(7, CHILD_A, `Background subagent ${CHILD_A} finished and will do no further work unless you send it more.`, 'done'));
+      expect(bgStatus(h.events)).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ 权威结算在宽限内到达：不被子会话 turn/end 抢先清账，兜底定时器取消', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = makeAdapter();
+      h.feed(wire('turn/start', 1, { turn: 1 }));
+      h.feed(dispatchFrame(2, 'call-a', 'Ordered review', 'recon'));
+      h.feed(catalogFrame(3, CHILD_A, 'Ordered review'));
+      h.feed(resultFrame(4, 'call-a', `started subagent ${CHILD_A}`));
+      h.feed(wire('turn/end', 5, { turn: 1, reason: 'completed' }));
+      const timerCount = vi.getTimerCount();
+
+      feedChild(CHILD_A, wire('turn/end', 6, { turn: 1, reason: 'completed' }));
+      expect(bgStatus(h.events).map((e) => [e.change, e.alive, e.pending])).toEqual([['started', 1, 0]]);
+      h.feed(settledFrame(7, CHILD_A, `Background subagent ${CHILD_A} finished and will do no further work unless you send it more.`, 'done'));
+      expect(bgStatus(h.events).map((e) => [e.change, e.alive, e.pending])).toEqual([
+        ['started', 1, 0],
+        ['terminated', 0, 0],
+      ]);
+      expect(vi.getTimerCount()).toBe(timerCount);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(bgStatus(h.events)).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ catalog 未认领：权威结算仍按 childId 清账，且不凭空完成卡片', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(dispatchFrame(2, 'call-a', 'Unclaimed review', 'recon'));
+    h.feed(resultFrame(3, 'call-a', `started subagent ${CHILD_A}`));
+    h.feed(settledFrame(4, CHILD_A, `Background subagent ${CHILD_A} finished and will do no further work unless you send it more.`, 'done'));
+
+    expect(bgStatus(h.events).map((e) => [e.change, e.alive, e.pending])).toEqual([
+      ['started', 1, 0],
+      ['terminated', 0, 0],
+    ]);
+    expect(upserts(h.events).some((c) => c.status === 'completed')).toBe(false);
+  });
+
+  it('★ 宽限内子会话续跑：turn/start 撤销兜底，下一回合终态重新武装', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = makeAdapter();
+      h.feed(wire('turn/start', 1, { turn: 1 }));
+      h.feed(dispatchFrame(2, 'call-a', 'Continued review', 'recon'));
+      h.feed(catalogFrame(3, CHILD_A, 'Continued review'));
+      h.feed(resultFrame(4, 'call-a', `started subagent ${CHILD_A}`));
+      h.feed(wire('turn/end', 5, { turn: 1, reason: 'completed' }));
+      const timerCount = vi.getTimerCount();
+
+      feedChild(CHILD_A, wire('turn/end', 6, { turn: 1, reason: 'completed' }));
+      feedChild(CHILD_A, wire('turn/start', 7, { turn: 2 }));
+      expect(vi.getTimerCount()).toBe(timerCount);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(bgStatus(h.events).map((e) => [e.change, e.alive, e.pending])).toEqual([['started', 1, 0]]);
+
+      feedChild(CHILD_A, wire('turn/end', 8, { turn: 2, reason: 'completed' }));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(bgStatus(h.events).map((e) => [e.change, e.alive, e.pending])).toEqual([
+        ['started', 1, 0],
+        ['terminated', 0, 0],
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ 普通子流活动不是 turn 边界：不得武装结算兜底定时器', () => {
+    vi.useFakeTimers();
+    try {
+      const h = makeAdapter();
+      h.feed(wire('turn/start', 1, { turn: 1 }));
+      h.feed(dispatchFrame(2, 'call-a', 'Streaming review', 'recon'));
+      h.feed(catalogFrame(3, CHILD_A, 'Streaming review'));
+      h.feed(resultFrame(4, 'call-a', `started subagent ${CHILD_A}`));
+      h.feed(wire('turn/end', 5, { turn: 1, reason: 'completed' }));
+      const timerCount = vi.getTimerCount();
+
+      feedChild(CHILD_A, childChunk('still running'));
+      expect(vi.getTimerCount()).toBe(timerCount);
+      expect(bgStatus(h.events).map((e) => [e.change, e.alive, e.pending])).toEqual([['started', 1, 0]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ 子会话先于派发回执收尾：迟到回执不得重新挂一笔永久存活账', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(dispatchFrame(2, 'call-a', 'Fast review', 'recon'));
+    h.feed(catalogFrame(3, CHILD_A, 'Fast review'));
+    feedChild(CHILD_A, wire('turn/end', 4, { turn: 1, reason: 'completed' }));
+    h.feed(resultFrame(5, 'call-a', `started subagent ${CHILD_A}`));
+
+    expect(bgStatus(h.events)).toEqual([]);
+  });
+
   it('★ 结算通知收卡：终态 + 子代理正文落入 content.text（剥掉宿主信封）', () => {
     const h = makeAdapter();
     h.feed(wire('turn/start', 1, { turn: 1 }));
@@ -266,6 +416,10 @@ describe('dsh 子代理任务卡', () => {
 
     const settled = upserts(h.events).find((c) => c.status === 'completed');
     expect(settled?.toolCallId).toBe('call-a');
+    expect(bgStatus(h.events).map((e) => [e.change, e.alive, e.pending])).toEqual([
+      ['started', 1, 0],
+      ['terminated', 0, 0],
+    ]);
   });
 
   it('未认领的结算/目录事件如实记账，不凭空建卡', () => {

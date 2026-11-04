@@ -5,11 +5,6 @@
  */
 
 import type {
-  AgyAccountsSnapshot,
-  AgyActiveQuota,
-  AgyImportCandidate,
-  AgyQuotaInfo,
-  AntigravityCatalog,
   AppSettings,
   BrowserPanelState,
   ComputerPanelState,
@@ -59,7 +54,6 @@ import type {
   SkillTargetId,
   UsageStatsQuery,
   UsageStatsResult,
-  VisionTestResult,
   WindowAppearance,
   ScriptExplanation,
   WorkspaceInfo,
@@ -84,8 +78,6 @@ export const IPC = {
   /** 单独取消运行中的后台子代理（不打断主回合；引擎侧按 subagentId 硬杀）。 */
   sessionCancelSubagents: 'session:cancel-subagents',
   sessionRetryCancel: 'session:retry-cancel',
-  /** 仅跳过历史图片转写（本次附件转写与后续 prompt 投递继续）。 */
-  sessionVisionSkipHistory: 'session:vision-skip-history',
   sessionWarmUp: 'session:warm-up',
   sessionSetModel: 'session:set-model',
   /** KAP 会话锁接管（仅确认另一 Kimi Code 进程已退出时）。 */
@@ -172,8 +164,6 @@ export const IPC = {
   worktreeManageDeleteBranch: 'worktree:manage-delete-branch',
   settingsGet: 'settings:get',
   settingsSet: 'settings:set',
-  /** 视觉 MCP 配置连通性测试（内置 1x1 图片走一遍真实转写）。 */
-  visionTest: 'vision:test',
   dataDirGet: 'data-dir:get',
   dataDirSet: 'data-dir:set',
   dataDirInspect: 'data-dir:inspect',
@@ -235,19 +225,10 @@ export const IPC = {
   engineCliUpdateProgress: 'engine-cli:update-progress',
   opencodeCatalogGet: 'opencode:catalog-get',
   ompCatalogGet: 'omp:catalog-get',
-  antigravityCatalogGet: 'antigravity:catalog-get',
   dshCatalogGet: 'dsh:catalog-get',
   dshCatalogUpdated: 'dsh:catalog-updated',
   /** Pi 模型目录：无活会话时主进程起一次性 RPC 探针（懒调用，不在启动预热）。 */
   piCatalogGet: 'pi:catalog-get',
-  agyAccountsList: 'agy:accounts-list',
-  agyImportCandidates: 'agy:import-candidates',
-  agyAccountsImport: 'agy:accounts-import',
-  agyAccountsImportFile: 'agy:accounts-import-file',
-  agyAccountRemove: 'agy:account-remove',
-  agyAccountSwitch: 'agy:account-switch',
-  agyQuota: 'agy:quota',
-  agyActiveQuota: 'agy:active-quota',
   ompQuota: 'omp:quota',
   themeSync: 'window:theme-sync',
   badgeSet: 'window:badge-set',
@@ -338,7 +319,6 @@ export const IPC = {
   raceOverrideAudit: 'race:override-audit',
   raceUpdateRole: 'race:update-role',
   raceRetryRacer: 'race:retry-racer',
-  raceRetryRacerIfMissing: 'race:retry-racer-if-missing',
   raceEliminate: 'race:eliminate',
   raceRestartPlanning: 'race:restart-planning',
   raceCancel: 'race:cancel',
@@ -976,7 +956,6 @@ export type StorageCategoryId =
   | 'changes' // 变更台账
   | 'pasted' // 粘贴的图片
   | 'browser' // 内置浏览器 profile
-  | 'vision' // 视觉转写缓存
   | 'logs' // 程序日志
   | 'skills' // 托管技能
   | 'scratch' // 纯聊天临时目录
@@ -1530,7 +1509,7 @@ export interface TrustCheckRequest {
 }
 export interface TrustCheckResult {
   trusted: boolean;
-  /** store = 本程序记录；engine = 引擎原生状态；exempt = 免信任（chat/antigravity）。 */
+  /** store = 本程序记录；engine = 引擎原生状态；exempt = 免信任（chat）。 */
   source: 'store' | 'engine' | 'exempt';
 }
 
@@ -1680,8 +1659,6 @@ export interface CyberSlotsApi {
   ): Promise<{ cancelled: number; noop: number; failed: number }>;
   /** 仅取消当前错误自动重试链（waiting 清定时器；running 顺带中断当前重试回合）。 */
   sessionRetryCancel(sessionId: string): Promise<void>;
-  /** 仅跳过当前在途的历史图片转写（不中止本次附件转写，也不中止回合）。 */
-  sessionVisionSkipHistory(sessionId: string): Promise<void>;
   /** 预热：选中会话时立即唤醒引擎进程（恢复态不再懒启动）。 */
   sessionWarmUp(sessionId: string): Promise<void>;
   sessionSetSubagentModel(sessionId: string, engine: EngineId, slug: string, model: string): Promise<void>;
@@ -1831,8 +1808,6 @@ export interface CyberSlotsApi {
   /** 写入设置。形态见 `SettingsWritePatch`：设置字段 + 增量命令字段
    *  （`*Delta` 由主进程对权威当前值合并后剥离，绝不落盘）。 */
   settingsSet(patch: SettingsWritePatch): Promise<AppSettings>;
-  /** 视觉 MCP「测试连接」：验证 baseUrl/apiKey/model 配置可用（不传图）。 */
-  visionTest(): Promise<VisionTestResult>;
   /** 当前生效的数据目录（app.getPath('userData')）。 */
   dataDirGet(): Promise<string>;
   /** 设置数据目录指针（'' = 恢复默认）；目录不存在时下次启动自动创建。 */
@@ -1928,8 +1903,6 @@ export interface CyberSlotsApi {
   opencodeCatalogGet(force?: boolean): Promise<OpencodeCatalog>;
   /** omp 模型目录（主进程代理 `omp models --json`，带缓存）。 */
   ompCatalogGet(force?: boolean): Promise<OmpCatalog>;
-  /** antigravity 模型目录（主进程代理 `agy models`，带缓存）。 */
-  antigravityCatalogGet(force?: boolean): Promise<AntigravityCatalog>;
   /** dsh 模型目录（主进程代理 `session/modelCatalog`，按 server 代次缓存 + 失效信号重拉）。 */
   dshCatalogGet(force?: boolean): Promise<DshCatalog>;
   /** Pi 模型目录：主进程缓存命中直接返回；无活会话时起一次性只读 RPC 探针
@@ -1937,26 +1910,6 @@ export interface CyberSlotsApi {
   piCatalogGet(force?: boolean): Promise<PiCatalogSnapshot>;
   /** 订阅 dsh 目录更新（provider 注册落位 / 用户改 dsh 配置 → 主进程重拉后推全量）。 */
   onDshCatalogUpdated(listener: (catalog: DshCatalog) => void): () => void;
-  /** Antigravity 导入池快照（仅已导入账号 + 当前活动邮箱）。只读。 */
-  agyAccountsList(): Promise<AgyAccountsSnapshot>;
-  /** 扫描 cockpit 账号库生成导入候选（只读，仅供导入弹层展示）。 */
-  agyImportCandidates(): Promise<{ candidates: AgyImportCandidate[]; error?: string }>;
-  /** 把选中的 cockpit 账号凭据拷入导入池（按 id 覆盖更新）；返回新快照。 */
-  agyAccountsImport(ids: string[]): Promise<AgyAccountsSnapshot>;
-  /** 从导出文件（[{email, refresh_token}] 数组或 {accounts:[…]}）导入 —
-   *  主进程弹文件选择框并解析；取消选择返回 null。 */
-  agyAccountsImportFile(): Promise<AgyAccountsSnapshot | null>;
-  /** 从导入池移除账号（只删本程序副本，不碰 cockpit / keyring）。 */
-  agyAccountRemove(id: string): Promise<AgyAccountsSnapshot>;
-  /** 切换 Antigravity 账号（限导入池内；覆写 keyring + 更新 active）；返回新活动邮箱。
-   *  agy 下一次调用即以新账号执行（实时读 keyring）。 */
-  agyAccountSwitch(accountId: string): Promise<{ email: string }>;
-  /** Antigravity 分组周额度（扫导入池内全部账号，带缓存；force 跳缓存）。
-   *  cachedOnly = 只读 60s TTL 缓存、零网络（起跑预检用）：缓存 miss/不新鲜
-   *  返回空数组。 */
-  agyQuota(force?: boolean, cachedOnly?: boolean): Promise<AgyQuotaInfo[]>;
-  /** 当前活动 Antigravity 账号的额度（只 1 次往返，用量小窗/大窗常显；force 跳缓存）。 */
-  agyActiveQuota(force?: boolean): Promise<AgyActiveQuota>;
   /** omp 当前 session 账号的 Claude 系列余量（_omp/usage ext method；force 跳缓存）。 */
   ompQuota(force?: boolean): Promise<OmpQuota>;
   /** Push the resolved appearance to main so the native title bar matches. */
@@ -2301,7 +2254,6 @@ export interface CyberSlotsApi {
   /** 单选手重试：只补跑该选手当前阶段回合（另一侧不受影响）。 */
   raceRetryRacer(raceId: string, role: RaceRole): Promise<void>;
   /** 额度耗尽切号后的精确补跑：仅当该选手当前阶段产物缺失时才重跑。 */
-  raceRetryRacerIfMissing(raceId: string, role: RaceRole): Promise<void>;
   /** ✂ 剔除选手（三人以上在场且裁判选策略前；剩余 ≥2；不可逆）。 */
   raceEliminate(raceId: string, role: RaceRole): Promise<void>;
   /** 裁判选策略前回退：清空产物重跑双规划。 */

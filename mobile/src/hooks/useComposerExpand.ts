@@ -155,6 +155,9 @@ export function useComposerExpand({
     if (h && h > 0) setCollapsedSlotHeight(h);
     const el = inputRef.current;
     const alreadyFocused = !!el && document.activeElement === el;
+    if (!alreadyFocused && slotRef.current) {
+      slotRef.current.dataset.composerKbWake = '1';
+    }
     const live: CaretRange | null =
       alreadyFocused && typeof el.selectionStart === 'number'
         ? {
@@ -195,22 +198,26 @@ export function useComposerExpand({
 
 /**
  * 移动端输入框原地上浮与收起过渡状态机：
- * - 动画期间底边锁定 `bottom: 0`（紧贴软键盘/安全区），仅插值外层像素 `height` 与毛玻璃背景 `opacity`；
- * - 展开途中若软键盘瞬时弹出收缩父容器，`bottom: 0` 与 `max-h-full` 同帧跟手，ResizeObserver 同步重定向目标高度；
- * - 落定于 `expanded` 后清除内联 `height` 与 `transition`，交回纯 `inset-0`，软键盘开合保持 0ms 瞬移不变。
+ * - 周边内容（topRails、消息流）原位不动、零卸载，上浮卡片纯靠层叠覆盖下方内容；
+ * - 首帧在 `useLayoutEffect` 锁定起始像素高度，经双 `requestAnimationFrame` 待首帧提交合成层后再推向目标高度；
+ * - 从失焦态（如 `＋ -> 放大输入框`）展开唤醒软键盘导致宿主高度骤缩时，底边 0ms 瞬时贴合键盘顶缘，并从键盘上方收缩高度重新平滑上浮至顶栏；
+ * - 落定于 `expanded` 或 `collapsed` 后清除内联 `height` 与 `transition`，软键盘开合保持 0ms 瞬移不变。
  */
 export function useMobileComposerFloatMotion(
   expanded: boolean,
   slotRef: RefObject<HTMLDivElement>,
+  outerRef: RefObject<HTMLDivElement>,
 ): {
   phase: ComposerExpandPhase;
   floating: boolean;
   backdropRef: RefObject<HTMLDivElement>;
+  placeholderRef: RefObject<HTMLDivElement>;
 } {
   const [visualPhase, setVisualPhase] = useState<ComposerExpandPhase>(() =>
     expanded ? 'expanded' : 'collapsed',
   );
   const backdropRef = useRef<HTMLDivElement>(null);
+  const placeholderRef = useRef<HTMLDivElement>(null);
   const phase = deriveComposerExpandPhase(expanded, visualPhase);
   const prevPhaseRef = useRef<ComposerExpandPhase>(phase);
 
@@ -233,6 +240,8 @@ export function useMobileComposerFloatMotion(
     }
 
     const isExpanding = phase === 'expanding';
+    const kbWake = isExpanding && slotEl.dataset.composerKbWake === '1';
+    delete slotEl.dataset.composerKbWake;
     if (slotEl.dataset.composerInstant === '1') {
       delete slotEl.dataset.composerInstant;
       slotEl.style.transition = '';
@@ -259,16 +268,23 @@ export function useMobileComposerFloatMotion(
       return h;
     };
 
-    const hostEl = slotEl.parentElement;
+    const hostEl = outerRef.current?.parentElement ?? slotEl.parentElement;
     const hostHeight = hostEl ? hostEl.clientHeight : 0;
+    const naturalH = measureNaturalHeight();
     const fromHeight = isExpanding
       ? prevPhase === 'collapsing'
         ? slotEl.getBoundingClientRect().height
-        : measureNaturalHeight()
+        : naturalH
       : prevPhase === 'expanded'
         ? hostHeight
         : slotEl.getBoundingClientRect().height;
-    const toHeight = isExpanding ? hostHeight : measureNaturalHeight();
+    const toHeight = isExpanding ? hostHeight : naturalH;
+    if (placeholderRef.current && naturalH > 0) {
+      const padTop = parseFloat(getComputedStyle(slotEl).paddingTop || '0') || 0;
+      const staticSlotH = Math.max(0, naturalH - padTop);
+      if (staticSlotH > 0) placeholderRef.current.style.height = `${staticSlotH}px`;
+    }
+
     const fromOpacity = isExpanding
       ? prevPhase === 'collapsing' && backdropEl
         ? getComputedStyle(backdropEl).opacity || '0'
@@ -302,20 +318,21 @@ export function useMobileComposerFloatMotion(
       backdropEl.style.transition = 'none';
       backdropEl.style.opacity = fromOpacity;
     }
-    void slotEl.offsetHeight;
-
-    slotEl.style.transition = `height ${durationMs}ms ${COMPOSER_EXPAND_EASE}`;
-    slotEl.style.height = `${toHeight}px`;
-    if (backdropEl) {
-      backdropEl.style.transition = `opacity ${durationMs}ms ${COMPOSER_EXPAND_EASE}`;
-      backdropEl.style.opacity = toOpacity;
-    }
 
     let settled = false;
+    let rafA: number | undefined;
+    let rafB: number | undefined;
+    let timer: number | undefined;
+    let kbFallbackTimer: number | undefined;
+    let lastHostH = hostHeight;
+
     const settle = (): void => {
       if (settled) return;
       settled = true;
+      if (rafA !== undefined) cancelAnimationFrame(rafA);
+      if (rafB !== undefined) cancelAnimationFrame(rafB);
       clearTimeout(timer);
+      clearTimeout(kbFallbackTimer);
       ro?.disconnect();
       slotEl.removeEventListener('transitionend', onEnd);
       slotEl.style.transition = '';
@@ -331,27 +348,95 @@ export function useMobileComposerFloatMotion(
       settle();
     };
     slotEl.addEventListener('transitionend', onEnd);
-    const timer = setTimeout(settle, durationMs + 60);
+
+    const coarsePointer =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches;
+
+    rafA = requestAnimationFrame(() => {
+      rafA = undefined;
+      rafB = requestAnimationFrame(() => {
+        rafB = undefined;
+        if (settled) return;
+        const liveHostH = hostEl ? hostEl.clientHeight : hostHeight;
+        if (liveHostH > 0) lastHostH = liveHostH;
+        // 从失焦态（如 ＋ -> 放大输入框）展开即将唤醒软键盘时，首段目标先按键盘弹起后的预估高度推进，
+        // 待软键盘瞬移到位后由 ResizeObserver 无缝衔接精确高度（若连接外接键盘未弹软键盘，130ms 后平滑升满全屏），
+        // 既杜绝被晚到的软键盘顶边截断吃掉动画，又消除先冲高再回弹的二次抖动。
+        const liveTargetH = isExpanding
+          ? kbWake && coarsePointer && liveHostH > fromHeight + 160
+            ? Math.max(fromHeight + 80, Math.round(liveHostH * 0.56))
+            : liveHostH > 0
+              ? liveHostH
+              : toHeight
+          : toHeight;
+        const liveDur = computeComposerExpandDurationMs(liveTargetH - fromHeight, isExpanding) || durationMs;
+        slotEl.style.transition = `height ${liveDur}ms ${COMPOSER_EXPAND_EASE}`;
+        slotEl.style.height = `${liveTargetH}px`;
+        if (backdropEl) {
+          backdropEl.style.transition = `opacity ${liveDur}ms ${COMPOSER_EXPAND_EASE}`;
+          backdropEl.style.opacity = toOpacity;
+        }
+        timer = window.setTimeout(settle, liveDur + 80);
+        if (kbWake && coarsePointer && hostEl) {
+          kbFallbackTimer = window.setTimeout(() => {
+            if (settled) return;
+            const curHostH = hostEl.clientHeight;
+            if (curHostH > 0 && curHostH >= lastHostH - 20) {
+              slotEl.style.height = `${curHostH}px`;
+              clearTimeout(timer);
+              timer = window.setTimeout(settle, liveDur + 80);
+            }
+          }, 130);
+        }
+      });
+    });
+
     const ro =
       isExpanding && hostEl && typeof ResizeObserver === 'function'
         ? new ResizeObserver(() => {
+            if (rafA !== undefined || rafB !== undefined || settled) return;
             const nextH = hostEl.clientHeight;
-            if (nextH > 0) slotEl.style.height = `${nextH}px`;
+            if (nextH <= 0 || nextH === lastHostH) return;
+            lastHostH = nextH;
+            clearTimeout(kbFallbackTimer);
+            const curCardH = slotEl.getBoundingClientRect().height;
+            // 若软键盘瞬时弹出时卡片高度尚未超过新顶缘，直接平滑收敛到 nextH；
+            // 若极端慢内核下已越过 nextH，回退至键盘上方起点平滑上浮，保证展开过程肉眼可见。
+            if (curCardH >= nextH - 12 && nextH > fromHeight + 24) {
+              clearTimeout(timer);
+              slotEl.style.transition = 'none';
+              slotEl.style.height = `${fromHeight}px`;
+              void slotEl.offsetHeight;
+              const nextDur = computeComposerExpandDurationMs(nextH - fromHeight, true) || durationMs;
+              slotEl.style.transition = `height ${nextDur}ms ${COMPOSER_EXPAND_EASE}`;
+              slotEl.style.height = `${nextH}px`;
+              timer = window.setTimeout(settle, nextDur + 80);
+              return;
+            }
+            slotEl.style.height = `${nextH}px`;
+            clearTimeout(timer);
+            timer = window.setTimeout(settle, durationMs + 80);
           })
         : null;
     ro?.observe(hostEl!);
 
     return () => {
       settled = true;
+      if (rafA !== undefined) cancelAnimationFrame(rafA);
+      if (rafB !== undefined) cancelAnimationFrame(rafB);
       clearTimeout(timer);
+      clearTimeout(kbFallbackTimer);
       ro?.disconnect();
       slotEl.removeEventListener('transitionend', onEnd);
     };
-  }, [phase, slotRef]);
+  }, [phase, slotRef, outerRef]);
 
   return {
     phase,
     floating: phase !== 'collapsed',
     backdropRef,
+    placeholderRef,
   };
 }

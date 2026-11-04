@@ -214,7 +214,7 @@ export interface TranscriptEntryLike {
  * 刻意**不**剥离 `<usage>` 尾注：剥离后真机命中仍为 0，而尾注可能是 `stats` 块缺失时
  * 唯一的用量出处（8 张卡属此类）。
  *
- * 典型不命中（必须保留摘要段）：无转录的卡（antigravity 全部、omp 系、切引擎交接后
+ * 典型不命中（必须保留摘要段）：无转录的卡（omp 系、切引擎交接后
  * 只带 `content.text`）、错误/护栏/配额文案、摘要包裹正文（含额外前言）、真正不同。
  */
 export function isSummaryRedundantByTranscript(
@@ -269,7 +269,7 @@ export function isSummaryRedundantByTranscript(
  *   · 分档**按数据而非按引擎**（同一引擎两种形态都存在，故判据只看卡上的字段）：
  *     带任务书 → 隐藏（dsh / opencode / kimi KAP / omp task）；
  *     拿不到任务书 → 保留（claude 后台 **Bash** 命令卡：`toolInputContent` 对 Bash 不捕获；
- *     antigravity：任务文本经 `content.text` 承载而非 `taskPrompt`）—— 回执文案是它们
+ *     部分引擎：任务文本经 `content.text` 承载而非 `taskPrompt`）—— 回执文案是它们
  *     **唯一**交代去向的地方，信息不丢。
  *     注：kimi 并非恒带任务书（真机早期 33 张 `keys=[text,receipt]` 无任务书 → 落「保留」档）；
  *     omp 单发 task 的回执帧本身不带任务书，靠**同一 toolCallId 浅合并**与开卡帧凑齐。
