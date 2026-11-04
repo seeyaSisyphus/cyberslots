@@ -18,6 +18,7 @@ import {
   formatErrorEntriesResult,
   formatNetworkResult,
   formatStorageResult,
+  mockHitForNetworkEntry,
   type NetworkBodyOutcome,
 } from './dataTools';
 import { BUDGET } from './policy';
@@ -535,5 +536,53 @@ describe('formatStorageResult', () => {
     expect(parsed.values).toBe(false);
     expect('value' in parsed.entries[0]!).toBe(false);
     expect(parsed.entries[0]).toMatchObject({ key: 'token', chars: 8 });
+  });
+});
+
+describe('formatNetworkResult：Mock 命中对账', () => {
+  it('按 method + URL + 最近时间标记 ruleId/hitCount/stepIndex', () => {
+    const entry = netEntry({ ts: 1_000 });
+    const hits = [
+      { ruleId: 'old', method: 'GET', url: entry.url, ts: 100, hitCount: 1, stepIndex: 0 },
+      { ruleId: 'orders', method: 'GET', url: entry.url, ts: 900, hitCount: 2, stepIndex: 1 },
+      { ruleId: 'later', method: 'GET', url: entry.url, ts: 8_000, hitCount: 3, stepIndex: 0 },
+    ];
+    expect(mockHitForNetworkEntry(entry, hits)?.ruleId).toBe('orders');
+    const out = formatNetworkResult({ url: 'https://a.example/', title: 't', network: [entry] }, 10, false, undefined, hits);
+    const parsed = JSON.parse(out.text) as { entries: Array<Record<string, unknown>> };
+    expect(parsed.entries[0]).toMatchObject({
+      mocked: true,
+      mockRuleId: 'orders',
+      mockHitCount: 2,
+      mockSequenceIndex: 1,
+    });
+  });
+
+  it('方法、URL 不同或超出时间窗的请求不误报为 Mock', () => {
+    const entry = netEntry({ ts: 1_000 });
+    const hits = [
+      { ruleId: 'method', method: 'POST', url: entry.url, ts: 1_000, hitCount: 1, stepIndex: 0 },
+      { ruleId: 'url', method: 'GET', url: 'https://other.example/', ts: 1_000, hitCount: 1, stepIndex: 0 },
+      { ruleId: 'late', method: 'GET', url: entry.url, ts: 8_000, hitCount: 1, stepIndex: 0 },
+    ];
+    expect(mockHitForNetworkEntry(entry, hits)).toBeUndefined();
+    const out = formatNetworkResult({ url: 'https://a.example/', title: 't', network: [entry] }, 10, false, undefined, hits);
+    expect(out.text).not.toContain('mockRuleId');
+    expect(out.text).not.toContain('"mocked"');
+  });
+
+  it('同一命中在一次快照中只分配给一个网络条目', () => {
+    const first = netEntry({ id: 'n1', ts: 1_000 });
+    const second = netEntry({ id: 'n2', ts: 1_000 });
+    const hits = [{ ruleId: 'once', method: 'GET', url: first.url, ts: 1_000, hitCount: 1, stepIndex: 0 }];
+    const out = formatNetworkResult(
+      { url: 'https://a.example/', title: 't', network: [first, second] },
+      10,
+      false,
+      undefined,
+      hits,
+    );
+    const parsed = JSON.parse(out.text) as { entries: Array<{ mocked?: boolean }> };
+    expect(parsed.entries.filter((entry) => entry.mocked)).toHaveLength(1);
   });
 });

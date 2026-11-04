@@ -245,6 +245,28 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     expect(host.textContent).toBe('counts:0:bgPending:1:0');
   });
 
+  it('★ 台账存在但条目全被专属 rail 过滤（workflow）→ 不再出 counts 死行条（dsh 实证）', async () => {
+    useChatStore.setState({
+      ui: {
+        [SID]: {
+          messages: [],
+          bgPending: { alive: 1, pending: 0 },
+          backgroundTasks: {
+            generation: 1,
+            structuralRevision: 1,
+            tasks: [{ ...sampleTasks[0]!, id: 'wf-run', kind: 'workflow' }],
+          },
+        },
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(<BackgroundRailSourceProbe />);
+    });
+    // 在途 workflow 已由专属 rail 承载；通用 rail 不得再出一行不可展开的「运行中」。
+    expect(host.textContent).toBe('');
+  });
+
   it('计数归零且台账权威为空 → 仍不渲染（旧「绝不回落派生」语义不变）', async () => {
     useChatStore.setState({
       ui: {

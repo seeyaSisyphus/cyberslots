@@ -1,11 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 
 import {
-  COMPOSER_COLLAPSE_BASE_MS,
-  COMPOSER_COLLAPSE_MAX_MS,
-  COMPOSER_EXPAND_BASE_MS,
   COMPOSER_EXPAND_EASE,
-  COMPOSER_EXPAND_MAX_MS,
   computeComposerExpandDurationMs,
   deriveComposerExpandPhase,
   DESKTOP_INPUT_OVERFLOW_HEIGHT,
@@ -14,7 +10,6 @@ import {
 } from '@shared/composerExpand';
 import { latestLegacyEscapeOrder } from '../layers/escapeOrder';
 import { useLayerEscape } from '../layers/useLayerEscape';
-import { MOTION_HEIGHT, MOTION_HEIGHT_MAX, resolveMotionMs } from '../lib/motionTokens';
 import { useOverlayHostStore } from '../store/overlayHostStore';
 
 export interface UseComposerExpandOptions {
@@ -190,13 +185,22 @@ export function useComposerFloatMotion(
     prevPhaseRef.current = phase;
     if (!slotEl) return;
 
-    if (phase === 'collapsed' || phase === 'expanded') {
+    if (phase === 'collapsed') {
       delete slotEl.dataset.composerInstant;
       slotEl.style.transition = '';
       slotEl.style.height = '';
       if (backdropEl) {
         backdropEl.style.transition = '';
-        backdropEl.style.opacity = phase === 'expanded' ? '1' : '0';
+        backdropEl.style.opacity = '0';
+      }
+      return;
+    }
+    if (phase === 'expanded') {
+      delete slotEl.dataset.composerInstant;
+      slotEl.style.transition = '';
+      if (backdropEl) {
+        backdropEl.style.transition = '';
+        backdropEl.style.opacity = '1';
       }
       return;
     }
@@ -245,25 +249,17 @@ export function useComposerFloatMotion(
         : '1';
     const toOpacity = isExpanding ? '1' : '0';
 
-    const reduced =
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    const baseMs = resolveMotionMs(
-      MOTION_HEIGHT,
-      isExpanding ? COMPOSER_EXPAND_BASE_MS : COMPOSER_COLLAPSE_BASE_MS,
-    );
-    const maxMs = resolveMotionMs(
-      MOTION_HEIGHT_MAX,
-      isExpanding ? COMPOSER_EXPAND_MAX_MS : COMPOSER_COLLAPSE_MAX_MS,
-    );
-    const durationMs = reduced
+    // 优先遵循应用设置的动效包；仅当显式配置 off 时才短路过渡，防 Windows 媒体查询策略误杀。
+    const isMotionOff =
+      typeof document !== 'undefined' &&
+      document.documentElement.dataset.motionPack === 'off';
+    const durationMs = isMotionOff
       ? 0
-      : computeComposerExpandDurationMs(toHeight - fromHeight, isExpanding, baseMs, maxMs);
+      : computeComposerExpandDurationMs(toHeight - fromHeight, isExpanding);
 
     if (durationMs <= 0 || expandedTargetH <= 0) {
       slotEl.style.transition = '';
-      slotEl.style.height = '';
+      slotEl.style.height = isExpanding ? `${expandedTargetH}px` : '';
       if (backdropEl) {
         backdropEl.style.transition = '';
         backdropEl.style.opacity = toOpacity;
@@ -274,28 +270,29 @@ export function useComposerFloatMotion(
 
     setVisualPhase(phase);
     const ease = `var(--ease-spring, ${COMPOSER_EXPAND_EASE})`;
+    // 1. 锁定起始像素高度，强制浏览器同步重排（Force Layout Flush）将首帧固化进渲染管线，
+    // 彻底根除 Windows DWM 硬件加速合成器将高度初值与终值批量合并导致跳过动画的缺陷。
     slotEl.style.transition = 'none';
     slotEl.style.height = `${fromHeight}px`;
     if (backdropEl) {
       backdropEl.style.transition = 'none';
       backdropEl.style.opacity = fromOpacity;
     }
+    void slotEl.offsetHeight;
 
     let settled = false;
-    let rafA: number | undefined;
-    let rafB: number | undefined;
+    let rafId: number | undefined;
     let timer: number | undefined;
 
     const settle = (): void => {
       if (settled) return;
       settled = true;
-      if (rafA !== undefined) cancelAnimationFrame(rafA);
-      if (rafB !== undefined) cancelAnimationFrame(rafB);
+      if (rafId !== undefined) cancelAnimationFrame(rafId);
       clearTimeout(timer);
       ro?.disconnect();
       slotEl.removeEventListener('transitionend', onEnd);
       slotEl.style.transition = '';
-      slotEl.style.height = '';
+      slotEl.style.height = isExpanding ? `${toHeight}px` : '';
       if (backdropEl) {
         backdropEl.style.transition = '';
         backdropEl.style.opacity = toOpacity;
@@ -308,39 +305,34 @@ export function useComposerFloatMotion(
     };
     slotEl.addEventListener('transitionend', onEnd);
 
-    rafA = requestAnimationFrame(() => {
-      rafA = undefined;
-      rafB = requestAnimationFrame(() => {
-        rafB = undefined;
-        if (settled) return;
-        const liveHostH = hostEl ? hostEl.clientHeight : rawHostHeight;
-        const liveTargetH = isExpanding
-          ? Math.max(fromHeight, liveHostH - DESKTOP_FLOAT_INSET_Y)
-          : toHeight;
-        slotEl.style.transition = `height ${durationMs}ms ${ease}`;
-        slotEl.style.height = `${liveTargetH}px`;
-        if (backdropEl) {
-          backdropEl.style.transition = `opacity ${durationMs}ms ${ease}`;
-          backdropEl.style.opacity = toOpacity;
-        }
-        timer = window.setTimeout(settle, durationMs + 80);
-      });
+    // 2. 首帧确立后立即挂载阻尼缓动曲线并将高度推向目标值，启动平滑补间过渡。
+    rafId = requestAnimationFrame(() => {
+      rafId = undefined;
+      if (settled) return;
+      const liveHostH = hostEl ? hostEl.clientHeight : rawHostHeight;
+      const liveTargetH = isExpanding
+        ? Math.max(fromHeight, liveHostH - DESKTOP_FLOAT_INSET_Y)
+        : toHeight;
+      slotEl.style.transition = `height ${durationMs}ms ${ease}`;
+      slotEl.style.height = `${liveTargetH}px`;
+      if (backdropEl) {
+        backdropEl.style.transition = `opacity ${durationMs}ms ${ease}`;
+        backdropEl.style.opacity = toOpacity;
+      }
+      timer = window.setTimeout(settle, durationMs + 60);
     });
 
     const ro =
       isExpanding && hostEl && typeof ResizeObserver === 'function'
         ? new ResizeObserver(() => {
-            if (rafA !== undefined || rafB !== undefined || settled) return;
+            if (rafId !== undefined || settled) return;
             const nextH = hostEl.clientHeight - DESKTOP_FLOAT_INSET_Y;
             if (nextH > 0) slotEl.style.height = `${nextH}px`;
           })
         : null;
-    ro?.observe(hostEl!);
-
     return () => {
       settled = true;
-      if (rafA !== undefined) cancelAnimationFrame(rafA);
-      if (rafB !== undefined) cancelAnimationFrame(rafB);
+      if (rafId !== undefined) cancelAnimationFrame(rafId);
       clearTimeout(timer);
       ro?.disconnect();
       slotEl.removeEventListener('transitionend', onEnd);

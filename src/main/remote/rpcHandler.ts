@@ -103,6 +103,8 @@ import { sanitizeKimiSubagentModel, type SettingsStore } from '../config/setting
 import { readEngineConfigs } from '../config/engineConfigs';
 import { fetchOmpCatalogCached } from '../engine/ompShared/resolveOmp';
 import { getPiCatalog } from '../engine/pi/piCatalog';
+import { getQoderCatalog } from '../engine/qoder/qoderCatalog';
+import { warmQoderCatalog, qoderCatalogSnapshotFromProbe } from '../engine/qoder/qoderCatalogProbe';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
 import { buildSessionExportContent, exportFormatExtension, safeFileName } from '../engine/sessionExport';
 import { assertFsEditAllowed } from '../fs/guard';
@@ -653,6 +655,9 @@ const CATALOG_LABEL_ENGINES: Record<EngineId, boolean> = {
   // Pi 的模型目录来自活会话的 `get_available_models`（进程级缓存 `getPiCatalog`）——
   // 展示名（`Model.name`）同源可得。
   pi: true,
+  // Qoder ACP 的 models 只在活会话的 `session/new` 里（无进程级目录），
+  // 主进程不持有展示名目录 → 不做目录水合，手机端回落原始 slug。
+  qoder: false,
 };
 
 interface SendInFlightEntry {
@@ -754,6 +759,8 @@ function defaultEffortsFor(engine: EngineId): string[] {
   if (engine === 'codex') return ['low', 'medium', 'high', 'xhigh'];
   if (engine === 'claude') return ['low', 'medium', 'high', 'xhigh', 'max'];
   if (engine === 'omp') return ['off', 'auto'];
+  // qoder 的 ACP 没有 thought_level 选择器（实测只有 mode/model）→ 无档位面。
+  if (engine === 'qoder') return [];
   return [];
 }
 
@@ -768,6 +775,8 @@ function availabilityFromSnap(snap: EngineConfigsSnapshot): Record<EngineId, boo
     claude: snap.claude.installed,
     dsh: snap.dsh.installed,
     pi: snap.pi.installed,
+    // 旧宿主/旧手机端的快照可能还没有 qoder 段：缺省按不可用，不抛。
+    qoder: snap.qoder?.installed ?? false,
   };
 }
 
@@ -949,15 +958,21 @@ export class RpcHandler {
     const ocRaw = this.deps.opencodeHost ? this.deps.opencodeHost.getCatalog(force, refresh) : null;
     const ompRaw = fetchOmpCatalogCached(force);
     const dshRaw = this.deps.dshCatalog ? this.deps.dshCatalog.get(force) : null;
+    const qoderRaw = warmQoderCatalog({
+      explicitPath: this.deps.settings.get().qoderCliPath,
+      force: force || refresh,
+    }).then((r) => qoderCatalogSnapshotFromProbe(r));
     const ocP = ocRaw ? settleSegment(ocRaw, OPENCODE_CATALOG_BUDGET_MS, 'opencode') : Promise.resolve(null);
     const ompP = settleSegment(ompRaw, 0, 'omp');
     const dshP = dshRaw ? settleSegment(dshRaw, DSH_CATALOG_BUDGET_MS, 'dsh') : Promise.resolve(null);
-    const [ocCatalog, ompCatalog, dshCatalog] = await Promise.all([ocP, ompP, dshP]);
+    const qoderP = settleSegment(qoderRaw, 15_000, 'qoder');
+    const [ocCatalog, ompCatalog, dshCatalog, qoderCatalog] = await Promise.all([ocP, ompP, dshP, qoderP]);
     // 被放弃的段：结果非 null 说明它是**自己**落地的（含失败值），无需自愈回调；
     // null = 本次没拿到，等它的原 promise 落地后作废缓存。
     const pending: Promise<SegmentCatalog | null>[] = [];
     if (ocCatalog === null && ocRaw) pending.push(ocRaw);
     if (dshCatalog === null && dshRaw) pending.push(dshRaw);
+    if (qoderCatalog === null) pending.push(qoderRaw);
     // 段可用判据（三个数据源都把失败编码为 resolve 的 {models:[], error}，不是 reject）：
     //  - null（超预算/未注入该 host）→ 不可用；
     //  - 带 error 但有 presets → **可用但 models 空**：dsh 的 preset 清单是搭本目录的
@@ -973,6 +988,8 @@ export class RpcHandler {
       // Pi：目录只来自活会话（进程级缓存）。没有缓存 = 本次确实拿不到 → **不下发**
       // 该键（手机端显示「目录不可用」而不是谎报「该引擎没有模型」）。
       if (engine === 'pi') return !!getPiCatalog();
+      // Qoder：一次性 ACP 探针把目录写进程级缓存；本次拿到才下发该键。
+      if (engine === 'qoder') return !!qoderCatalog && !qoderCatalog.error;
       return true;
     };
       const settings = this.deps.settings.get();
@@ -1025,6 +1042,10 @@ export class RpcHandler {
       } else if (engine === 'pi') {
         models = (getPiCatalog()?.models ?? []).map((m) =>
           modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.thinkingLevels, m.provider),
+        );
+      } else if (engine === 'qoder') {
+        models = (qoderCatalog?.models ?? []).map((m) =>
+          modelOption(m.slug, m.displayName ?? m.slug, m.efforts ?? [], undefined),
         );
       } else if (engine === 'dsh') {
         // segUsable 已放行「带 error 但有 presets」的情形 → models 恒取空表，
@@ -2138,7 +2159,7 @@ export class RpcHandler {
   private async sessionGetRuntime(params: Record<string, unknown>): Promise<unknown> {
     const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
     let view = this.deps.service.buildRuntimeView(meta);
-    const needsThinking = !view.thinking && (meta.engine === 'kimi' || meta.engine === 'opencode' || meta.engine === 'dsh' || meta.engine === 'pi');
+    const needsThinking = !view.thinking && (meta.engine === 'kimi' || meta.engine === 'opencode' || meta.engine === 'dsh' || meta.engine === 'pi' || meta.engine === 'qoder');
     const needsLabels = !view.models.labels && CATALOG_LABEL_ENGINES[meta.engine];
     if (needsThinking || needsLabels) {
       await this.hydrateEngineCatalog(meta);
@@ -3002,6 +3023,19 @@ export class RpcHandler {
             displayName: m.displayName,
             contextWindow: m.contextWindow,
             efforts: m.thinkingLevels,
+            defaultEffort: m.defaultEffort,
+          }));
+        }
+      } else if (meta.engine === 'qoder') {
+        const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
+        efforts = info?.efforts;
+        defaultEffort = info?.defaultEffort;
+        const q = getQoderCatalog();
+        if (q) {
+          catalog = q.models.map((m) => ({
+            slug: m.slug,
+            displayName: m.displayName,
+            efforts: m.efforts,
             defaultEffort: m.defaultEffort,
           }));
         }

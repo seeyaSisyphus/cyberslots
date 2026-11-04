@@ -62,6 +62,7 @@ export function SearchSheet({
   onSelectSession,
   archivedOnly = false,
   renderSession,
+  onQueryChange,
 }: {
   open: boolean;
   onClose: () => void;
@@ -69,6 +70,8 @@ export function SearchSheet({
   /** 归档页专用：搜索范围与本地降级/最近列表都使用已归档会话投影。 */
   archivedOnly?: boolean;
   renderSession?: (session: SessionSummary, content: ReactNode) => ReactNode;
+  /** 搜索输入变化回调（用于宿主页面同步搜索高亮/小圆点指示）。 */
+  onQueryChange?: (query: string) => void;
 }) {
   const t = useT();
   const surface = archivedOnly ? 'mobile-archive' : 'mobile-home';
@@ -106,6 +109,11 @@ export function SearchSheet({
   useEffect(() => () => {
     if (!preserveOnCloseRef.current) useSearchReturnStore.getState().set(null);
   }, []);
+  // 初始返场有词时同步给宿主页
+  useEffect(() => {
+    if (initialReturn?.query) onQueryChange?.(initialReturn.query);
+  }, [initialReturn, onQueryChange]);
+
 
   // 展开时清空并自动聚焦
   useEffect(() => {
@@ -130,6 +138,7 @@ export function SearchSheet({
         setSearching(false);
         setFilterMode('all');
         setCollapsedGroups(new Set());
+        onQueryChange?.('');
       }
     }
   }, [open]);
@@ -178,6 +187,7 @@ export function SearchSheet({
 
   const handleInputChange = (val: string): void => {
     setQuery(val);
+    onQueryChange?.(val);
     // 打字零请求：仅更新输入框视觉值；输入清空立即复位到最近活跃列表态，不等回车
     if (!val.trim()) {
       reqSeqRef.current += 1; // 作废在途请求，防止慢响应把结果写回
@@ -350,6 +360,7 @@ export function SearchSheet({
                 setRawHits([]);
                 setSearching(false);
                 setCollapsedGroups(new Set());
+                onQueryChange?.('');
                 inputRef.current?.focus();
               }}
               className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-ink/10 text-ink-soft active:scale-90"

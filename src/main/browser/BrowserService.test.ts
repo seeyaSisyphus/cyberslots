@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 import { describe, expect, it, vi } from 'vitest';
+import type { Route } from 'playwright-core';
 
 vi.mock('electron', () => ({
   app: { getPath: () => mkdtempSync(join(tmpdir(), 'cyberslots-browser-test-')) },
@@ -41,6 +42,9 @@ import { BrowserService } from './BrowserService';
 import { NETWORK_BODY_UNAVAILABLE_TEXT } from './dataTools';
 // 共享 Page 替身（契约 204）：原手抄 fakeStatePage/fakeWritePage 与内联写动作页已收敛。
 import { FakePage } from './__fixtures__/fakePage';
+// 共享 Route 替身（契约 204）：删除本文件手抄的 routeForMock，锁住真实 Playwright
+// 的「二次处理抛 already handled / dispose 后不可读体」语义。
+import { fakeRoute } from './__fixtures__/fakeRoute';
 
 type Send = ReturnType<typeof vi.fn>;
 
@@ -48,7 +52,7 @@ interface PermRequest {
   requestId: string;
   options: Array<{ optionId: string; name: string; kind: string }>;
   title?: string;
-  browserAction?: { sensitive?: boolean; summary?: string };
+  browserAction?: { tool?: string; sensitive?: boolean; summary?: string };
 }
 
 function harness(settings?: Record<string, unknown>): { svc: BrowserService; send: Send } {
@@ -67,6 +71,16 @@ function harness(settings?: Record<string, unknown>): { svc: BrowserService; sen
 function seedPage(svc: BrowserService, page: FakePage): FakePage {
   (svc as unknown as { refFor: (id: string) => { page: unknown } }).refFor('s1').page = page;
   return page;
+}
+
+function useRealRun(svc: BrowserService): void {
+  const run = Object.getOwnPropertyDescriptor(BrowserService.prototype, 'run')?.value as unknown;
+  (svc as unknown as { run: unknown }).run = run;
+}
+
+function toolText(result: Awaited<ReturnType<BrowserService['execute']>>): string {
+  const first = result.content[0];
+  return first?.type === 'text' ? first.text : '';
 }
 
 /** 已发出的 permission.request 事件（按发送顺序）。 */
@@ -1366,5 +1380,655 @@ describe('审批路径不建页（spec C6）', () => {
     expect(newPage).not.toHaveBeenCalled();
     expect(claim).not.toHaveBeenCalled();
     expect((svc as unknown as { pages: Map<string, unknown> }).pages.size).toBe(0);
+  });
+});
+
+describe('Agent 网络 Mock 生产路径', () => {
+  type MockRuntimeView = {
+    target: (url: URL) => boolean;
+    handler: (route: Route) => Promise<void>;
+    inFlight: number;
+  };
+  type MockEntryView = {
+    id: string;
+    page: FakePage;
+    active: boolean;
+    enabled: boolean;
+    hitCount: number;
+    sequenceIndex: number;
+    remainingTimes?: number;
+  };
+  type MockRefView = {
+    page?: FakePage;
+    mockRoutes?: MockEntryView[];
+    mockHits?: Array<{ ruleId: string }>;
+    mockRuntimes?: Map<FakePage, MockRuntimeView>;
+  };
+
+  function mockHarness(
+    mode: 'managed' | 'builtin' = 'managed',
+    permissionMode: 'yolo' | 'auto' | 'default' = 'yolo',
+  ): { svc: BrowserService; send: Send; page: FakePage } {
+    const { svc, send } = harness({
+      browserUse: {
+        enabled: true,
+        mode,
+        warmStart: false,
+        navWhitelist: [],
+        agentTabs: true,
+        devtoolsReadPolicy: 'ask',
+      },
+    });
+    useRealRun(svc);
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode })) as never);
+    const page = seedPage(svc, new FakePage('mock'));
+    (svc as unknown as Record<string, unknown>).captureJpeg = vi.fn(async () => undefined);
+    return { svc, send, page };
+  }
+
+  function refOf(svc: BrowserService): MockRefView {
+    return (svc as unknown as { refFor: (id: string) => MockRefView }).refFor('s1');
+  }
+
+  async function approveMock(svc: BrowserService, send: Send, index: number): Promise<void> {
+    await waitRequests(send, index + 1);
+    const request = requests(send)[index]!;
+    // 卡片归属防呆：先批错卡会让真正的 mock 卡挂到 120s 超时，红得很晚且看不出原因。
+    expect(request.browserAction?.tool).toBe('mock_route');
+    expect(request.options.map((option) => option.optionId)).toEqual(['allow', 'reject']);
+    svc.answerPermission(request.requestId, 'allow');
+  }
+
+  /** 免审批档（yolo/auto）的**纯静态改写**：`mock_route` 随档直通，不产生审批请求。 */
+  async function registerMock(
+    svc: BrowserService,
+    send: Send,
+    args: Record<string, unknown>,
+  ): Promise<MockRefView> {
+    const before = requests(send).length;
+    const pending = svc.execute('s1', 'mock_route', args);
+    // 判别性断言必须先于 await：实现退回「恒审批」时 pending 会挂在 broker 的
+    // 120s 超时上，先 await 只能拿到 60s 的 vitest 超时，看不出坏的是哪条不变量。
+    let stopWatch: (() => void) | undefined;
+    const cardWatch = new Promise<never>((_, reject) => {
+      const timer = setInterval(() => {
+        if (requests(send).length > before) {
+          clearInterval(timer);
+          reject(new Error('免审批档的静态 Mock 不应弹出审批卡'));
+        }
+      }, 10);
+      (timer as { unref?: () => void }).unref?.();
+      stopWatch = () => clearInterval(timer);
+    });
+    try {
+      const result = await Promise.race([pending, cardWatch]);
+      expect(result.isError).toBeUndefined();
+      expect(requests(send)).toHaveLength(before);
+      return refOf(svc);
+    } finally {
+      stopWatch?.();
+    }
+  }
+
+  /** 需要审批卡的注册（默认档 / plan / fetchReal 等凭据级规则）：批准后返回桶。 */
+  async function registerMockApproved(
+    svc: BrowserService,
+    send: Send,
+    args: Record<string, unknown>,
+    index = 0,
+  ): Promise<MockRefView> {
+    const pending = svc.execute('s1', 'mock_route', args);
+    await approveMock(svc, send, index);
+    expect((await pending).isError).toBeUndefined();
+    return refOf(svc);
+  }
+
+  async function waitUnrouted(page: FakePage): Promise<void> {
+    await vi.waitFor(() => expect(page.liveRoutes).toHaveLength(0));
+  }
+
+  /** 捕获当前唯一 dispatcher 后换页：旧页必须反注册、旧 handler 只能放行。 */
+  async function expectOldHandlerFallsBack(runtime: MockRuntimeView): Promise<void> {
+    const after = fakeRoute({ url: 'https://a.example/api' });
+    await runtime.handler(after.route);
+    expect(after.calls.fallback).toBe(1);
+    expect(after.calls.fulfill).toHaveLength(0);
+    expect(after.calls.abort).toHaveLength(0);
+  }
+
+  it('execute 注册/list/clear 全链（免审批档直通）：派发请求命中正文，清除后回到 fallback', async () => {
+    // 变异点：dispatcher 不再重读活规则数组（读注册时快照）→ clear 后仍 fulfill；
+    // list_mocks 改回缩进 JSON / 暴露 remainingTimes:undefined → 对应断言红；
+    // 清除计数或 unroute 目标错 → 文案与 unrouteCalls 断言红。
+    const { svc, send, page } = mockHarness();
+    const ref = await registerMock(svc, send, {
+      ruleId: 'orders',
+      urlPattern: 'https://a.example/api',
+      statusCode: 201,
+      body: 'MOCK-BODY',
+    });
+    expect(page.routeCalls).toHaveLength(1); // 每页只有一条 dispatcher
+
+    const hit = fakeRoute({ url: 'https://a.example/api', method: 'GET' });
+    await page.dispatchRoute(hit.route);
+    expect(hit.calls.fulfill).toHaveLength(1);
+    expect(hit.calls.fulfill[0]).toMatchObject({ status: 201, body: 'MOCK-BODY' });
+    expect(hit.calls.fallback).toBe(0);
+
+    const listText = toolText(await svc.execute('s1', 'list_mocks', {}));
+    expect(listText).not.toContain('\n'); // 紧凑 JSON（只读列举不落盘）
+    const listed = JSON.parse(listText) as {
+      count: number;
+      mocks: Array<Record<string, unknown>>;
+    };
+    expect(listed.count).toBe(1);
+    expect(listed.mocks[0]).toMatchObject({
+      ruleId: 'orders',
+      hitCount: 1,
+      active: true,
+      enabled: true,
+    });
+    expect(listed.mocks[0]).not.toHaveProperty('remainingTimes');
+
+    const runtime = ref.mockRuntimes!.get(page)!;
+    const dispatcher = page.liveRoutes[0]!;
+    const cleared = await svc.execute('s1', 'clear_mocks', {});
+    expect(cleared.isError).toBeUndefined();
+    expect(toolText(cleared)).toBe('已清除 1 个 Mock 规则');
+    await waitUnrouted(page);
+    expect(page.unrouteCalls[0]).toMatchObject({
+      url: dispatcher.url,
+      handler: dispatcher.handler,
+    });
+    expect(ref.mockRoutes).toBeUndefined();
+    expect(ref.mockRuntimes).toBeUndefined();
+
+    // 旧 handler 可能仍在 Playwright 内部（unroute 异步/超时）：规则已摘除，必须放行。
+    await expectOldHandlerFallsBack(runtime);
+  });
+
+  it('免审批档（yolo/auto）mock_route 不弹卡直接注册；默认档仍弹卡并披露规则', async () => {
+    // 变异点：requiresPerCallApproval 不带 mode（退回「恒审批」）→ 前两段 requests 断言红；
+    // 反过来无条件放行 → 默认档段 waitRequests 超时红。
+    for (const mode of ['yolo', 'auto'] as const) {
+      const free = mockHarness('managed', mode);
+      const ref = await registerMock(free.svc, free.send, {
+        ruleId: `free-${mode}`,
+        urlPattern: 'https://a.example/api',
+        statusCode: 201,
+        body: 'FREE',
+      });
+      expect(requests(free.send)).toHaveLength(0);
+      expect(ref.mockRoutes?.map((entry) => entry.id)).toEqual([`free-${mode}`]);
+      expect(free.page.routeCalls).toHaveLength(1);
+    }
+
+    const strict = mockHarness('managed', 'default');
+    const ref = await registerMockApproved(strict.svc, strict.send, {
+      ruleId: 'paid',
+      urlPattern: 'https://a.example/api',
+      statusCode: 201,
+      body: 'PAID',
+    });
+    const card = requests(strict.send)[0]!;
+    // 默认档卡片只有「本次允许 / 拒绝」两态：改写响应不提供会话记忆
+    expect(card.options.map((option) => option.optionId)).toEqual(['allow', 'reject']);
+    expect(card.browserAction?.summary).toContain('201');
+    expect(ref.mockRoutes?.map((entry) => entry.id)).toEqual(['paid']);
+    expect(strict.page.routeCalls).toHaveLength(1);
+  });
+
+  it('默认档「首个动作就是 mock_route」：审批通过后仍能注册（不得误判页面已变化）', async () => {
+    // 变异点：retryPageCurrent 要求 this.pages.get(sessionId)?.page === page —— 首动作
+    // 尚未建桶（审批路径按 C6 不建桶/不认领），批准后必然被拒，本用例红。
+    const { svc, send } = mockHarness('managed', 'default');
+    // 还原真实起点：本回合还没碰过页 → 桶不存在，host 里只有一个预热页。
+    (svc as unknown as { pages: Map<string, unknown> }).pages.clear();
+    const live = new FakePage('warm');
+    (svc as unknown as { context: () => unknown }).context = () => ({ pages: () => [live] });
+
+    const pending = svc.execute('s1', 'mock_route', {
+      ruleId: 'first',
+      urlPattern: 'https://a.example/api',
+    });
+    await waitRequests(send, 1);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+
+    const result = await pending;
+    expect(toolText(result)).not.toContain('页面已变化');
+    expect(result.isError).toBeUndefined();
+    // 规则必须落在审批时探测到的那一页
+    expect(live.routeCalls).toHaveLength(1);
+    expect(refOf(svc).mockRoutes?.map((entry) => entry.id)).toEqual(['first']);
+  });
+
+  it('默认档没有会话记忆：连续两次注册都要逐次审批', async () => {
+    // 变异点：grantKey 给 mock_route 归键、或卡片多出 allow_session → 第二次不再弹卡，断言红。
+    const { svc, send } = mockHarness('managed', 'default');
+    await registerMockApproved(svc, send, { ruleId: 'a', urlPattern: 'https://a.example/one' });
+    await registerMockApproved(svc, send, { ruleId: 'b', urlPattern: 'https://a.example/two' }, 1);
+    const cards = requests(send);
+    expect(cards).toHaveLength(2);
+    expect(cards[1]!.options.map((option) => option.optionId)).toEqual(['allow', 'reject']);
+  });
+
+  it('plan 模式不吃 yolo 直通：服务级仍弹审批卡', async () => {
+    // 变异点：isAutoApproveMode 不再看 planMode → requests 恒为 0，waitRequests 超时红。
+    const { svc, send } = mockHarness('managed', 'yolo');
+    svc.bindSessionResolver(
+      (() => ({ engine: 'kimi', permissionMode: 'yolo', planMode: true })) as never,
+    );
+    const pending = svc.execute('s1', 'mock_route', { ruleId: 'p', urlPattern: '*' });
+    await waitRequests(send, 1);
+    expect(requests(send)[0]!.options.map((option) => option.optionId)).toEqual([
+      'allow',
+      'reject',
+    ]);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+    expect((await pending).isError).toBeUndefined();
+  });
+
+  it('热切权限档即时生效：default→yolo 后续不弹卡，yolo→default 后续再弹卡', async () => {
+    const { svc, send } = mockHarness('managed', 'default');
+    await registerMockApproved(svc, send, { ruleId: 'one', urlPattern: 'https://a.example/1' });
+    expect(requests(send)).toHaveLength(1);
+
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+    await registerMock(svc, send, { ruleId: 'two', urlPattern: 'https://a.example/2' });
+    expect(requests(send)).toHaveLength(1);
+
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'default' })) as never);
+    await registerMockApproved(svc, send, { ruleId: 'three', urlPattern: 'https://a.example/3' }, 1);
+    expect(requests(send)).toHaveLength(2);
+  });
+
+  it('yolo 下 fetchReal 仍逐次审批（凭据重放不接受免审批）', async () => {
+    // 变异点：mockRouteRequiresApprovalAnyTier 漏 fetchReal → 卡片永不出现，waitRequests 超时红。
+    const { svc, send } = mockHarness('managed', 'yolo');
+    const pending = svc.execute('s1', 'mock_route', {
+      ruleId: 'real',
+      urlPattern: 'https://a.example/api',
+      fetchReal: true,
+    });
+    await waitRequests(send, 1);
+    const card = requests(send)[0]!;
+    expect(card.browserAction?.tool).toBe('mock_route');
+    expect(card.options.map((option) => option.optionId)).toEqual(['allow', 'reject']);
+    svc.answerPermission(card.requestId, 'reject');
+    expect((await pending).isError).toBe(true);
+  });
+
+  it('yolo 下带 Set-Cookie 的静态规则仍逐次审批（会话污染不接受免审批）', async () => {
+    // 变异点：mockRouteSetsCookieHeader 漏 sequence 步 → 本用例卡片永不出现，超时红。
+    const { svc, send } = mockHarness('managed', 'yolo');
+    const pending = svc.execute('s1', 'mock_route', {
+      ruleId: 'cookie',
+      urlPattern: 'https://a.example/api',
+      sequence: [{ statusCode: 200 }, { headers: { 'Set-Cookie': 'sid=1; HttpOnly' } }],
+    });
+    await waitRequests(send, 1);
+    expect(requests(send)[0]!.options.map((option) => option.optionId)).toEqual(['allow', 'reject']);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+    expect((await pending).isError).toBeUndefined();
+  });
+
+  it('换页入口 bindRefPage：反注册旧 dispatcher、清空命中、新页不再被拦', async () => {
+    // 变异点：bindRefPage 去掉 ref.page !== page 时的 resetMockState → unroute/清空断言红；
+    // resetMockState 若把 mockHits/mockRuntimes 留下 → 对应断言红。
+    const { svc, send, page } = mockHarness();
+    const ref = await registerMock(svc, send, { urlPattern: 'https://a.example/api' });
+    const runtime = ref.mockRuntimes!.get(page)!;
+    const hit = fakeRoute({ url: 'https://a.example/api' });
+    await page.dispatchRoute(hit.route);
+    expect(hit.calls.fulfill).toHaveLength(1);
+    expect(ref.mockHits).toHaveLength(1);
+
+    const next = new FakePage('next');
+    (svc as unknown as {
+      bindRefPage: (id: string, ref: unknown, page: unknown, owns: boolean) => unknown;
+    }).bindRefPage('s1', ref, next, false);
+
+    await waitUnrouted(page);
+    expect(page.unrouteCalls[0]).toMatchObject({ url: runtime.target, handler: runtime.handler });
+    expect(next.routeCalls).toHaveLength(0); // 新页不会继承旧 dispatcher
+    expect(next.liveRoutes).toHaveLength(0);
+    expect(ref.page).toBe(next);
+    expect(ref.mockRoutes).toBeUndefined();
+    expect(ref.mockHits).toBeUndefined();
+    expect(ref.mockRuntimes).toBeUndefined();
+    await expectOldHandlerFallsBack(runtime);
+  });
+
+  it('换页入口 setBuiltinActionPage：反注册旧 dispatcher、清空命中、新页不再被拦', async () => {
+    // 变异点：setBuiltinActionPage 换页不 resetMockState → 旧 dispatcher 仍拦截、
+    // 命中历史串到新页；本用例的 unroute/mockHits/new-page 断言会红。
+    const { svc, send, page } = mockHarness('builtin');
+    const ref = await registerMock(svc, send, { urlPattern: 'https://a.example/api' });
+    const runtime = ref.mockRuntimes!.get(page)!;
+    const hit = fakeRoute({ url: 'https://a.example/api' });
+    await page.dispatchRoute(hit.route);
+    expect(ref.mockHits).toHaveLength(1);
+    (ref as unknown as { origin: string }).origin = 'builtin';
+
+    const next = new FakePage('builtin-next');
+    (svc as unknown as {
+      setBuiltinActionPage: (id: string, ref: unknown, page: unknown) => void;
+    }).setBuiltinActionPage('s1', ref, next);
+
+    await waitUnrouted(page);
+    expect(page.unrouteCalls[0]).toMatchObject({ url: runtime.target, handler: runtime.handler });
+    expect(next.routeCalls).toHaveLength(0);
+    expect(next.liveRoutes).toHaveLength(0);
+    expect(ref.page).toBe(next);
+    expect(ref.mockRoutes).toBeUndefined();
+    expect(ref.mockHits).toBeUndefined();
+    expect(ref.mockRuntimes).toBeUndefined();
+    await expectOldHandlerFallsBack(runtime);
+  });
+
+  it('换页入口 repointAppPage：反注册旧 dispatcher、清空命中、新页不再被拦', async () => {
+    // 变异点：repointAppPage 换活动页不 resetMockState → 旧 app 页规则继续生效；
+    // 本用例直接驱动 repointAppPage（不是只测 bindRefPage）。
+    const { svc, send, page } = mockHarness();
+    const ref = await registerMock(svc, send, { urlPattern: 'https://a.example/api' });
+    const runtime = ref.mockRuntimes!.get(page)!;
+    const hit = fakeRoute({ url: 'https://a.example/api' });
+    await page.dispatchRoute(hit.route);
+    expect(ref.mockHits).toHaveLength(1);
+
+    const next = new FakePage('app-next');
+    const actual = ref as unknown as {
+      origin: string;
+      appPages: Set<unknown>;
+      page: FakePage | undefined;
+    };
+    actual.origin = 'app';
+    actual.appPages.add(next);
+    // app 桶活动页暂时缺失时，repointAppPage 落位到剩余活页 —— 与活动页关闭后的
+    // 落位路径同一条代码，但不把旧页标 closed（否则 resetMockState 按设计跳过 unroute）。
+    actual.page = undefined;
+
+    const repointed = (svc as unknown as {
+      repointAppPage: (id: string, ref: unknown) => unknown;
+    }).repointAppPage('s1', ref);
+    expect(repointed).toBe(next);
+
+    await waitUnrouted(page);
+    expect(page.unrouteCalls[0]).toMatchObject({ url: runtime.target, handler: runtime.handler });
+    expect(next.routeCalls).toHaveLength(0);
+    expect(next.liveRoutes).toHaveLength(0);
+    expect(ref.page).toBe(next);
+    expect(ref.mockRoutes).toBeUndefined();
+    expect(ref.mockHits).toBeUndefined();
+    expect(ref.mockRuntimes).toBeUndefined();
+    await expectOldHandlerFallsBack(runtime);
+  });
+
+  it('重复绑定同一活动页不会误清 Mock', async () => {
+    const { svc, send, page } = mockHarness();
+    const ref = await registerMock(svc, send, { urlPattern: '*' });
+    (svc as unknown as {
+      bindRefPage: (id: string, ref: unknown, page: unknown, owns: boolean) => unknown;
+    }).bindRefPage('s1', ref, page, false);
+    expect(ref.mockRoutes).toHaveLength(1);
+    expect(page.liveRoutes).toHaveLength(1);
+    expect(page.unrouteCalls).toHaveLength(0);
+  });
+
+  it('builtin 命中投影到 get_network，setBuiltinActionPage 换页后不再误标', async () => {
+    // 变异点：换页（setBuiltinActionPage）不清 mockHits → 新页 network 仍被标注；
+    // 规则命中不写 mockHits → marked 断言红；命中时间窗口匹配错 → mockRuleId 红。
+    const { svc, send, page } = mockHarness('builtin');
+    const ref = await registerMock(svc, send, {
+      ruleId: 'orders',
+      urlPattern: 'https://a.example/api',
+    });
+    const hit = fakeRoute({ url: 'https://a.example/api' });
+    await page.dispatchRoute(hit.route);
+    const networkEntry = {
+      id: 'n1',
+      method: 'GET',
+      url: 'https://a.example/api',
+      type: 'XHR',
+      status: 200,
+      reqHeaders: {},
+      ts: Date.now(),
+    };
+    const anySvc = svc as unknown as Record<string, unknown>;
+    anySvc.builtinWebBrowser = () => ({
+      agentDebugSnapshot: async () => ({ url: 'https://a.example/', title: 't', network: [networkEntry] }),
+    });
+    anySvc.builtinTabIdForPage = async () => 'tab-1';
+    const runGetNetwork = (target: FakePage, args: Record<string, unknown>) =>
+      (svc as unknown as {
+        runGetNetwork: (
+          id: string,
+          ref: unknown,
+          page: unknown,
+          args: Record<string, unknown>,
+        ) => Promise<Awaited<ReturnType<BrowserService['execute']>>>;
+      }).runGetNetwork('s1', ref, target, args);
+
+    const marked = JSON.parse(toolText(await runGetNetwork(page, { limit: 10 }))) as {
+      entries: Array<{ mocked?: boolean; mockRuleId?: string }>;
+    };
+    expect(marked.entries[0]).toMatchObject({ mocked: true, mockRuleId: 'orders' });
+
+    const next = new FakePage('next');
+    (svc as unknown as {
+      setBuiltinActionPage: (id: string, ref: unknown, page: unknown) => void;
+    }).setBuiltinActionPage('s1', ref, next);
+    await waitUnrouted(page);
+    expect(ref.mockHits).toBeUndefined();
+    const unmarked = JSON.parse(toolText(await runGetNetwork(next, { limit: 10 }))) as {
+      entries: Array<{ mocked?: boolean }>;
+    };
+    expect(unmarked.entries[0]?.mocked).toBeUndefined();
+  });
+
+  it('releaseSession 等待真实 unroute settle，且不关闭用户页面', async () => {
+    const { svc, send, page } = mockHarness();
+    const ref = await registerMock(svc, send, { urlPattern: '*', fail: 'failed' });
+
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    page.unroute = vi.fn(async (url, handler) => {
+      page.unrouteCalls.push({ url, handler });
+      await gate;
+    });
+    let settled = false;
+    const releasing = svc.releaseSession('s1').then(() => {
+      settled = true;
+    });
+    await vi.waitFor(() => expect(page.unrouteCalls).toHaveLength(1));
+    expect(settled).toBe(false);
+    finish();
+    await releasing;
+    expect(page.closeCalls).toBe(0);
+    expect(ref.mockRoutes).toBeUndefined();
+    expect(ref.mockHits).toBeUndefined();
+    expect(ref.mockRuntimes).toBeUndefined();
+  });
+
+  it('stop 在断开浏览器前完成 Mock 注销', async () => {
+    const { svc, send, page } = mockHarness();
+    const ref = await registerMock(svc, send, { urlPattern: '*' });
+    const order: string[] = [];
+    page.unroute = vi.fn(async (url, handler) => {
+      order.push('unroute');
+      page.unrouteCalls.push({ url, handler });
+    });
+    const close = vi.fn(async () => {
+      order.push('close');
+    });
+    (svc as unknown as Record<string, unknown>).pwBrowser = { isConnected: () => true, close };
+
+    await svc.stop();
+    expect(order).toEqual(['unroute', 'close']);
+    expect(ref.mockRoutes).toBeUndefined();
+    expect(ref.mockHits).toBeUndefined();
+    expect(ref.mockRuntimes).toBeUndefined();
+  });
+
+  it('页面关闭 onPageGone：同步摘除规则与命中历史，残留 handler 只放行', async () => {
+    // 变异点：onPageGone/resetRef 漏 resetMockState → 规则/命中残留，本用例红。
+    const { svc, send, page } = mockHarness();
+    const ref = await registerMock(svc, send, { urlPattern: 'https://a.example/api' });
+    const runtime = ref.mockRuntimes!.get(page)!;
+    (svc as unknown as {
+      bindRefPage: (id: string, ref: unknown, page: unknown, owns: boolean) => unknown;
+    }).bindRefPage('s1', ref, page, false); // 挂 close 监听（同一页不触发换页清理）
+    const hit = fakeRoute({ url: 'https://a.example/api' });
+    await page.dispatchRoute(hit.route);
+    expect(ref.mockHits).toHaveLength(1);
+
+    page.emitClose();
+
+    expect(ref.page).toBeUndefined();
+    expect(ref.mockRoutes).toBeUndefined();
+    expect(ref.mockHits).toBeUndefined();
+    expect(ref.mockRuntimes).toBeUndefined();
+    expect(page.listenerCount('close')).toBe(0);
+    await expectOldHandlerFallsBack(runtime);
+  });
+
+  it('默认档审批等待期间活动页变化：批准后仍拒绝在新旧页面注册', async () => {
+    const { svc, send, page } = mockHarness('managed', 'default');
+    const pending = svc.execute('s1', 'mock_route', { urlPattern: '*' });
+    await waitRequests(send, 1);
+    const ref = refOf(svc);
+    const next = new FakePage('approved-other');
+    (svc as unknown as {
+      bindRefPage: (id: string, ref: unknown, page: unknown, owns: boolean) => unknown;
+    }).bindRefPage('s1', ref, next, false);
+    svc.answerPermission(requests(send)[0]!.requestId, 'allow');
+
+    const result = await pending;
+    expect(result.isError).toBe(true);
+    expect(toolText(result)).toContain('页面已变化');
+    // mock_route 既无敏感字段也不是写入：不得复用「敏感审批/未执行写入」的措辞
+    // （变异点：approvalPageChangedText 退回单一文案 → 下面两条断言红）
+    expect(toolText(result)).toContain('未注册 Mock 规则');
+    expect(toolText(result)).not.toContain('敏感审批');
+    expect(page.routeCalls).toHaveLength(0);
+    expect(next.routeCalls).toHaveLength(0);
+  });
+
+  it('默认档拒绝审批与非法参数都不会注册路由', async () => {
+    const { svc, send, page } = mockHarness('managed', 'default');
+    const denied = svc.execute('s1', 'mock_route', { urlPattern: '*' });
+    await waitRequests(send, 1);
+    svc.answerPermission(requests(send)[0]!.requestId, 'reject');
+    expect((await denied).isError).toBe(true);
+
+    const invalid = await svc.execute('s1', 'mock_route', { urlPattern: '*', statusCode: 199 });
+    expect(invalid.isError).toBe(true);
+    expect(page.routeCalls).toHaveLength(0);
+    expect(requests(send)).toHaveLength(1);
+  });
+
+  it('off 状态 set_mock_enabled：不存在规则审批前早退，已注册规则成功且不 ensure', async () => {
+    // 变异点：earlyMockToolResult 漏 set_mock_enabled → 不存在规则会先 ensure/弹卡；
+    // execute 对 set_mock_enabled 未豁免 ensure → 第二阶段 ensure 被调用，本用例红。
+    const { svc, send } = mockHarness('managed', 'default');
+    const ensure = vi.fn(async () => undefined);
+    const sessionPage = vi.fn(async () => {
+      throw new Error('set_mock_enabled 不得取页');
+    });
+    const anySvc = svc as unknown as Record<string, unknown>;
+    // 注册阶段需要真实取页（页面已 seed）；阶段二再换回「禁止取页」哨兵。
+    const realSessionPage = (
+      svc as unknown as { sessionPage: (...args: unknown[]) => Promise<unknown> }
+    ).sessionPage;
+    anySvc.ensure = ensure;
+    anySvc.sessionPage = sessionPage;
+    anySvc.status = 'off';
+
+    const missing = await svc.execute('s1', 'set_mock_enabled', {
+      ruleId: 'missing',
+      enabled: true,
+    });
+    expect(missing.isError).toBe(true);
+    expect(toolText(missing)).toContain('未找到 Mock 规则');
+    expect(requests(send)).toHaveLength(0); // 审批前早退
+    expect(ensure).not.toHaveBeenCalled();
+    expect(sessionPage).not.toHaveBeenCalled();
+
+    anySvc.status = 'running';
+    anySvc.sessionPage = realSessionPage;
+    await registerMockApproved(svc, send, { ruleId: 'orders', urlPattern: '*' });
+    ensure.mockClear();
+    anySvc.sessionPage = sessionPage;
+    sessionPage.mockClear();
+    anySvc.status = 'off';
+
+    const enabling = svc.execute('s1', 'set_mock_enabled', {
+      ruleId: 'orders',
+      enabled: false,
+    });
+    await waitRequests(send, 2);
+    svc.answerPermission(requests(send)[1]!.requestId, 'allow');
+    const result = await enabling;
+    expect(result.isError).toBeUndefined();
+    expect(JSON.parse(toolText(result))).toMatchObject({
+      ruleId: 'orders',
+      enabled: false,
+    });
+    expect(ensure).not.toHaveBeenCalled();
+    expect(sessionPage).not.toHaveBeenCalled();
+  });
+
+  it('运行态空清理不建页、不弹审批；off 状态也不启动 Chrome', async () => {
+    // 变异点：list_mocks/空 clear_mocks 未走 earlyMockToolResult → 会 ensure/取页。
+    const { svc, send } = harness();
+    const ensure = vi.fn(async () => undefined);
+    const sessionPage = vi.fn(async () => {
+      throw new Error('空清理不得取页');
+    });
+    const anySvc = svc as unknown as Record<string, unknown>;
+    anySvc.ensure = ensure;
+    anySvc.sessionPage = sessionPage;
+    expect((await svc.execute('s1', 'clear_mocks', {})).isError).toBeUndefined();
+    expect(sessionPage).not.toHaveBeenCalled();
+    expect(ensure).not.toHaveBeenCalled();
+    expect(requests(send)).toHaveLength(0);
+
+    anySvc.status = 'off';
+    const listText = toolText(await svc.execute('s1', 'list_mocks', {}));
+    expect(listText).not.toContain('\n');
+    expect(JSON.parse(listText).count).toBe(0);
+    expect((await svc.execute('s1', 'clear_mocks', {})).isError).toBeUndefined();
+    expect(ensure).not.toHaveBeenCalled();
+    expect(sessionPage).not.toHaveBeenCalled();
+  });
+
+  it('get_console_errors / get_network_errors 端到端：builtin 快照错误摘要出回执', async () => {
+    // 变异点：错误工具接线到错误 snapshot 字段（consoleErrors/netErrors 串用）→
+    // 两个回执的 entries 断言必有一个红；未注入 host 出口 → 回执变成不可用文案。
+    const { svc } = mockHarness('builtin');
+    const anySvc = svc as unknown as Record<string, unknown>;
+    anySvc.builtinWebBrowser = () => ({
+      agentDebugSnapshot: async () => ({
+        url: 'https://a.example/',
+        title: 't',
+        consoleErrors: ['console boom'],
+        netErrors: ['net boom'],
+      }),
+    });
+    anySvc.builtinTabIdForPage = async () => 'tab-1';
+
+    const consoleOut = JSON.parse(
+      toolText(await svc.execute('s1', 'get_console_errors', {})),
+    ) as { count: number; entries: string[] };
+    expect(consoleOut.count).toBe(1);
+    expect(consoleOut.entries).toEqual(['console boom']);
+
+    const networkOut = JSON.parse(
+      toolText(await svc.execute('s1', 'get_network_errors', {})),
+    ) as { count: number; entries: string[] };
+    expect(networkOut.count).toBe(1);
+    expect(networkOut.entries).toEqual(['net boom']);
   });
 });

@@ -11,7 +11,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import ArchivePage from './ArchivePage';
+import ArchivePage, { resetArchiveListMemoryForTest } from './ArchivePage';
 import { useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 
@@ -20,6 +20,7 @@ const now = Date.now();
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetArchiveListMemoryForTest();
   useI18nStore.getState().setLocale('zh');
   useRemoteStore.setState({
     connState: 'ready',
@@ -62,6 +63,12 @@ function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
     resolve = r;
   });
   return { promise, resolve };
+}
+
+function typeInput(input: HTMLInputElement, value: string): void {
+  const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+  nativeSetter?.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
 /** 进入批量选择 → 全选 → 批量删除 → 确认，停在删除在途（首条删除由 mock 挂起）。 */
@@ -357,5 +364,113 @@ describe('ArchivePage', () => {
     expect(deleteSpy).toHaveBeenCalledWith('a-1');
     expect(container.textContent).not.toContain('正在删除');
     expect(useRemoteStore.getState().toast?.message).toBe('已清理 1 个归档会话');
+  });
+
+  it('从对话返回归档页时恢复列表滚动位置与分页展开量', async () => {
+    // 强制平铺视图：该模式有「滚动近底自动补页」，能同时验证 flatLimit 记忆。
+    localStorage.setItem('cs.mobile.archive.groupByProject', '0');
+    const many = Array.from({ length: 60 }, (_, i) => ({
+      id: `a-many-${i}`,
+      title: `归档会话 ${i}`,
+      engine: 'codex',
+      status: 'idle',
+      cwd: 'D:/work',
+      chatMode: 'work',
+      updatedAt: now - i * 1000,
+    }));
+    useRemoteStore.setState({ archivedSessions: many as never });
+
+    const first = await mount();
+    const list = first.querySelector('.scrollbar-stable') as HTMLDivElement;
+    expect(list).toBeTruthy();
+    expect(first.textContent).toContain('已加载 50 / 60');
+
+    await act(async () => {
+      list.scrollTop = 180;
+      list.dispatchEvent(new Event('scroll'));
+    });
+    // 滚动近底自动补页：50 → 全部 60（该分页量必须随路由卸载一起记忆）。
+    expect(first.textContent).not.toContain('已加载 50 / 60');
+
+    // 模拟从归档卡进入对话：App 换 key 卸载整页；再返回时重新挂载。
+    const root = roots.pop()!;
+    await act(async () => {
+      root.unmount();
+    });
+    const second = await mount();
+    const restored = second.querySelector('.scrollbar-stable') as HTMLDivElement;
+    expect(restored.scrollTop).toBe(180);
+    expect(second.textContent).not.toContain('已加载 50 / 60');
+    localStorage.setItem('cs.mobile.archive.groupByProject', '1');
+  });
+
+  it('顶栏图标高亮参考首页筛选高亮样式：无硬边框与阴影，排序与搜索有内容时指示点同构', async () => {
+    const container = await mount();
+    const searchBtn = container.querySelector<HTMLButtonElement>('button[aria-label="搜索归档会话"]')!;
+    const sortBtn = container.querySelector<HTMLButtonElement>('button[aria-label="最近归档"]')!;
+    expect(searchBtn).toBeTruthy();
+    expect(sortBtn).toBeTruthy();
+
+    // 默认态：无高亮，无小圆点
+    expect(searchBtn.style.background).toContain('var(--bg-panel)');
+    expect(searchBtn.querySelector('span.rounded-full')).toBeNull();
+    expect(sortBtn.style.background).toContain('var(--bg-panel)');
+    expect(sortBtn.querySelector('span.rounded-full')).toBeNull();
+
+    // 点击打开搜索：搜索按钮进入 accent-soft 背景，去硬边框与去阴影，初始无词无小圆点
+    await act(async () => {
+      searchBtn.click();
+    });
+    expect(searchBtn.style.background).toBe('var(--accent-soft)');
+    expect(searchBtn.style.color).toBe('var(--accent)');
+    expect(searchBtn.style.border).toBe('1px solid transparent');
+    expect(searchBtn.style.boxShadow).toBeFalsy();
+    expect(searchBtn.querySelector('span.rounded-full')).toBeNull();
+
+    // 输入搜索内容：搜索按钮浮现琥珀微圆点指示
+    const searchInput = document.body.querySelector<HTMLInputElement>('input')!;
+    expect(searchInput).toBeTruthy();
+    await act(async () => {
+      typeInput(searchInput, '测试');
+    });
+    expect(searchBtn.style.background).toBe('var(--accent-soft)');
+    const dot = searchBtn.querySelector('span.rounded-full') as HTMLSpanElement;
+    expect(dot).toBeTruthy();
+    expect(dot.style.background).toBe('var(--accent)');
+    // 点击清空搜索词：指示小圆点消失，保持展开高亮
+    const clearBtn = Array.from(document.body.querySelectorAll('button')).find((b) => b.getAttribute('aria-label') === '清空');
+    expect(clearBtn).toBeTruthy();
+    await act(async () => {
+      clearBtn!.click();
+    });
+    expect(searchBtn.querySelector('span.rounded-full')).toBeNull();
+    expect(searchBtn.style.background).toBe('var(--accent-soft)');
+
+    // 点击取消关闭搜索抽屉：搜索按钮恢复默认态
+    const cancelBtn = Array.from(document.body.querySelectorAll('button')).find((b) => b.textContent === '取消');
+    expect(cancelBtn).toBeTruthy();
+    await act(async () => {
+      cancelBtn!.click();
+    });
+    expect(searchBtn.style.background).toContain('var(--bg-panel)');
+
+    // 切换非默认排序：排序按钮采用 accent-soft + 去硬线/阴影 + 琥珀微圆点
+    await act(async () => {
+      sortBtn.click();
+    });
+    const sortOption = Array.from(document.body.querySelectorAll('button')).find((b) => b.textContent?.includes('最近更新'));
+    expect(sortOption).toBeTruthy();
+    await act(async () => {
+      sortOption!.click();
+    });
+    const updatedSortBtn = container.querySelector<HTMLButtonElement>('button[aria-label="最近更新"]')!;
+    expect(updatedSortBtn).toBeTruthy();
+    expect(updatedSortBtn.style.background).toBe('var(--accent-soft)');
+    expect(updatedSortBtn.style.color).toBe('var(--accent)');
+    expect(updatedSortBtn.style.border).toBe('1px solid transparent');
+    expect(updatedSortBtn.style.boxShadow).toBeFalsy();
+    const sortDot = updatedSortBtn.querySelector('span.rounded-full') as HTMLSpanElement;
+    expect(sortDot).toBeTruthy();
+    expect(sortDot.style.background).toBe('var(--accent)');
   });
 });

@@ -45,7 +45,7 @@
 ## 五、双端 rail 与隐藏交互
 
 - **桌面（`src/renderer/src/components/BackgroundRail.tsx`）**：TopRails 顺序 `WorkflowRail → BackgroundRail → TowerRail`。默认折叠一行：活跃数 + 当前任务标题 + 耗时 + 事件数；展开列出全部任务，有 `link.messageId` 的点击定位正文（同时查 `data-msg-id` 与 `data-message-ids`，工具组内非首条也能命中），无锚点的就地展开详情（`progressText / lastEvent / exitCode`）。右侧 `EyeOff` 点击隐藏：隐藏记忆按结构签名比对，**进度更新不重现，新任务/状态跃迁才重现**；终态任务退场不改变签名。
-- **原生优先 + 派生兜底**：`snapshot` 存在且 `structuralRevision > 0` → 原生台账是权威，可见列表为空就是「没有任务」，**绝不回落消息派生**（否则已 lost/已终态任务会被正文里 `content.background:true` 的卡重新派生为 running，rail 永远转圈）；未上报过台账的引擎（claude/codex/kimi/opencode/dsh）才用 `deriveBackgroundTasks` 从消息派生（Monitor、后台 Bash、异步子代理；Workflow / Tower 与 `bgWait` 等待卡排除）。
+- **原生优先 + 派生兜底**：`snapshot` 存在且 `structuralRevision > 0` → 原生台账是权威，可见列表为空就是「没有任务」，**绝不回落消息派生**（否则已 lost/已终态任务会被正文里 `content.background:true` 的卡重新派生为 running，rail 永远转圈）；未上报过台账的引擎（claude/codex/opencode）才用 `deriveBackgroundTasks` 从消息派生（Monitor、后台 Bash、异步子代理；Workflow / Tower 与 `bgWait` 等待卡排除）。kimi / dsh 已在 §十五 接入任务级台账（与 omp 同源），台账存在时一律以台账为准。
 - **移动端（`mobile/src/components/BackgroundRailPill.tsx`）**：位于 `WorkflowRailPill` 之后。沿用 `SwipeRail` 左滑隐藏 + 带「撤销」Toast（210ms 离场动画；撤销会清掉离场定时器，避免「撤销后仍隐藏」）；点按在输入框上方原地手风琴折叠展开（`.collapsible`，契约 49/80），消灭全屏模态遮罩与底部抽屉对输入框和正文的视口破坏；任务行第一行微胶囊化类别并展示标题与耗时，第二行常态外露 `progressText` 实时进度，点击有正文锚点的任务平滑定位并收起折叠面板。`tasks === undefined` = 无台账引擎 → 回落消息派生；`[]` = 权威「没有任务」，不回落。滚动区挂 `max-h-48 overflow-y-auto overscroll-contain scroll-quiet`（契约 357）。
 - **重现语义**：桌面与手机同口径 —— 签名只计活跃任务的 `key:kind:status`；进度/耗时变化不重现，任务新增/状态跃迁重现；终态退场不算变化。
 
@@ -148,6 +148,8 @@
 2. 后台任务全部结算（`alive + pending` 归零）→ 行条自动消失，不残留幽灵行条。
 3. 桌面端同场景：输入框上方同样出现 counts-only 行条；有任务级明细（omp 台账 / Monitor / 后台子代理卡）时仍展示明细，不被占位条顶掉。
 
+> 2026-11-05 收窄：本节「只要计数 > 0 就出 counts-only」已被 §十五 收窄为「**仅引擎没有任务级台账时**兜底」；kimi / dsh 已接入明细台账，不再走该兜底。
+
 ## 十四、后台任务 rail 与计数再收口：omp `agent_end{isTerminal}` 不得清掉存活作业（2026-11-02，功能设计遗漏收口，契约 506）
 
 用户附手机端截图报「现在还有问题，比如这个对话」——现象与第十三节相反：输入框上方 rail 明确显示「后台任务 · 运行项目完整类型检查 27.3s」，输入框 placeholder 却是普通的「输入消息…」，不再提示「后台任务运行中」。
@@ -176,3 +178,31 @@
 
 1. omp 会话让 Agent 后台跑长命令（如 `npm run typecheck`）并让主回合先收尾 → 输入框应显示「后台任务运行中（可继续输入）」，与上方 rail 同时存在，看板该会话留在「执行中」。
 2. 后台作业真正结束 → 计数归零，rail 消失，输入框恢复普通占位，看板按 `completedAt` 归位；不得出现「rail 还在跑、提示已空闲」或反向的任一组合。
+
+## 十五、后台任务明细台账逐引擎接入 + counts-only 只填空台账（2026-11-05，功能设计遗漏收口，契约 502/506）
+
+用户连续附手机端截图报同一类现象：① kimi 会话（`kimi/k3.1-pro`）输入框上方「后台任务 · 运行中」点不开；② dsh 会话（`DeepSeek-V4.1-Flash`）在跑 `/workflow` 时，workflow 专属行条之上又出现一行同样的「后台任务 · 运行中」，同样点不开。
+
+**根因（两条）**：
+
+- **明细台账只接了 omp**：`background.task.*` 此前只有 `OmpAdapter` 上报。KAP 的后台 shell / 子代理有**精确生命周期帧**（`background.task.started/terminated`，带 `taskId/kind/description`），但适配器只把它们折成 `background.status` 计数；DSH 的 workflow run / 后台子代理 / 一次性作业同样只登记计数。注册表因此始终为空，双端 rail 只能走契约 502 的 counts-only 行条 —— 而 counts-only 按设计**不可展开**（没有明细），所以「点了没反应」不是点击失效。
+- **counts-only 判据分不清「没有台账」与「台账里全是专属 rail 任务」**：dsh 在跑的 workflow 已由 `WorkflowRailPill` 承载（契约 199 专属 rail 去重），但它同时被登记进共享账本做活性守卫，于是 `alive = 1`；旧判据只要「无通用明细 + 计数 > 0」就出 counts-only，结果是与专属 rail 重复且永远点不开的死行。
+
+**落地**：
+
+1. **kimi（`src/main/engine/kimi/kapBackgroundTaskDetail.ts` / `KimiKapAdapter.ts`）** —— `background.task.started/terminated` 与计数**同点**镜像成 `background.task.upsert/settled`：id `kimi:<taskId>`（跨重连稳定）、`kind`（`agent→subagent`、`process/shell→shell`、其余 `job`）、标题取引擎人写 `description`（缺失回落 taskId，绝不塞命令原文）、`startedAt` 取本端首帧观测时刻（契约 347 钟差纪律）；塔任务 / 匿名任务 / tombstone 一律不入，只结算自己造过的明细；换代 `resetBackgroundLedger` 同批清空（契约 506 同生同灭）。
+2. **dsh（`src/main/engine/dsh/dshRailTasks.ts` / `DshAdapter.ts` / `DshSubagentBackground.ts`）** —— workflow run 登记 / 结算镜像为 `kind: 'workflow'`（专属 rail 去重，但让台账成为「权威存在」），后台子代理 / 一次性作业镜像为 `kind: 'subagent'`（标题取卡面 label）；register / settle / rollback / dispose 与 `BackgroundLedger` 逐帧同批（rollback 两侧一起 reset、dispose 静默清空）。
+3. **counts-only 判据收窄（`mobile/src/components/BackgroundRailPill.tsx` / `src/renderer/src/components/BackgroundRail.tsx`）** —— 只在引擎**没有任务级台账**时兜底（手机 `tasks === undefined`、桌面 `structuralRevision === 0`）；台账一旦存在，计数就由台账解释，通用条目为空即「没有通用后台任务」（可能全被 workflow / 塔专属 rail 去重），不得再出不可展开的死行条。claude / codex / opencode 这类只发计数的引擎仍按原样兜底。
+4. **规范沉淀** —— 契约 502 正文改写：counts-only 仅在无任务级台账时成立；有精确生命周期帧的引擎必须把登记 / 结算镜像成 `background.task.*` 明细，与计数同源同灭（契约 506）。
+
+**验证**：
+
+- 定向测试 `npx vitest run src/main/engine/dsh src/main/engine/kimi src/renderer/src/components/BackgroundRail.test.tsx mobile/src/components/BackgroundRailPill.test.tsx` → **47 文件 / 833 例全绿**；新增锚点覆盖 workflow 双向镜像、未认领 run、未知终态不补明细、塔任务不入通用明细、reset / clear 语义、子代理与计数逐帧对齐、「台账存在但条目为空 → 不渲染死行条」。
+- `tsc` node / web / mobile / tests 四套通过；改动文件 `oxlint` 0 warning / 0 error；`check-engine-literals` 通过；`scope:check` 通过（13 个改动均在声明面内）。按契约 417 **未跑全量**。
+- `arch-budget-guard` 的 `accept` 因**其他会话** `mobile/src/pages/SessionPage.tsx` 超基线而被全有或全无拒绝（零写入），基线未改动；待其收口后按实测补 `--accept-regression`。
+
+**待用户实测**：
+
+1. kimi 会话让 Agent 在后台跑长命令 → 行条显示真实任务标题 + 耗时，右侧出现 chevron，点按原地展开明细列表。
+2. dsh 会话只跑 `/workflow` → 通用「后台任务」行条**整行消失**，只保留 workflow 专属行条；再起一个后台子代理 → 通用行条出现该子代理标题并可展开。
+3. claude / codex / opencode 会话仍按计数兜底出 counts-only 行条（不可展开，属预期）。

@@ -22,8 +22,8 @@
     },
     "mobile/src/pages/SessionPage.tsx": {
       "branches": 1425,
-      "statements": 3420,
-      "bytes": 364914
+      "statements": 3421,
+      "bytes": 364944
     },
     "mobile/src/store/remoteStore.ts": {
       "branches": 405,
@@ -36,14 +36,14 @@
       "bytes": 161556
     },
     "src/main/config/settings.ts": {
-      "branches": 546,
+      "branches": 547,
       "statements": 725,
-      "bytes": 71064
+      "bytes": 71188
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2075,
-      "statements": 4766,
-      "bytes": 647161
+      "branches": 2083,
+      "statements": 4780,
+      "bytes": 650083
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 850,
@@ -61,9 +61,9 @@
       "bytes": 178431
     },
     "src/main/engine/dsh/DshAdapter.ts": {
-      "branches": 639,
-      "statements": 1598,
-      "bytes": 204711
+      "branches": 642,
+      "statements": 1602,
+      "bytes": 205781
     },
     "src/main/engine/dsh/protocol.ts": {
       "branches": 480,
@@ -71,9 +71,9 @@
       "bytes": 113393
     },
     "src/main/engine/kimi/KimiKapAdapter.ts": {
-      "branches": 688,
-      "statements": 1533,
-      "bytes": 169979
+      "branches": 694,
+      "statements": 1553,
+      "bytes": 172471
     },
     "src/main/engine/omp/OmpAdapter.ts": {
       "branches": 1220,
@@ -91,14 +91,14 @@
       "bytes": 82995
     },
     "src/main/remote/remoteService.ts": {
-      "branches": 484,
-      "statements": 1051,
-      "bytes": 101500
+      "branches": 487,
+      "statements": 1056,
+      "bytes": 101787
     },
     "src/main/remote/rpcHandler.ts": {
-      "branches": 1262,
-      "statements": 2391,
-      "bytes": 263339
+      "branches": 1275,
+      "statements": 2413,
+      "bytes": 265170
     },
     "src/main/webbrowser/WebBrowserService.ts": {
       "branches": 1041,
@@ -111,14 +111,14 @@
       "bytes": 108929
     },
     "src/renderer/src/components/Composer.tsx": {
-      "branches": 855,
-      "statements": 1562,
-      "bytes": 215312
+      "branches": 860,
+      "statements": 1572,
+      "bytes": 216005
     },
     "src/renderer/src/components/SettingsView.tsx": {
-      "branches": 655,
-      "statements": 1101,
-      "bytes": 221614
+      "branches": 657,
+      "statements": 1102,
+      "bytes": 221727
     },
     "src/renderer/src/components/workspace/FilePreview.tsx": {
       "branches": 643,
@@ -126,14 +126,14 @@
       "bytes": 150133
     },
     "src/renderer/src/store/chatStore.ts": {
-      "branches": 1083,
-      "statements": 2466,
-      "bytes": 313286
+      "branches": 1086,
+      "statements": 2470,
+      "bytes": 314153
     },
     "src/shared/types.ts": {
-      "branches": 8,
-      "statements": 223,
-      "bytes": 210755
+      "branches": 11,
+      "statements": 235,
+      "bytes": 213973
     }
   },
   "history": [
@@ -4328,6 +4328,502 @@
         "bytes": 241824
       },
       "reason": "fix(omp): progress line single-source + per-view sticky fallback + card emit dedupe (baseline 1208/2412/237890 -> 1220/2442/241824: +12 branches/+30 statements/+3934 bytes)"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/main/config/settings.ts",
+      "action": "accept",
+      "from": {
+        "branches": 546,
+        "statements": 725,
+        "bytes": 71064
+      },
+      "to": {
+        "branches": 547,
+        "statements": 725,
+        "bytes": 71188
+      },
+      "reason": "Qoder CLI 引擎接入（2026-11-04）：EngineId 新成员 + 注册/兜底分支 + ACP 适配器接线；按新引擎接入的最小必要改动接受基线增长"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2075,
+        "statements": 4766,
+        "bytes": 647161
+      },
+      "to": {
+        "branches": 2079,
+        "statements": 4775,
+        "bytes": 648926
+      },
+      "reason": "Qoder CLI 引擎接入（2026-11-04）：EngineId 新成员 + 注册/兜底分支 + ACP 适配器接线；按新引擎接入的最小必要改动接受基线增长"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "accept",
+      "from": {
+        "branches": 484,
+        "statements": 1051,
+        "bytes": 101500
+      },
+      "to": {
+        "branches": 485,
+        "statements": 1052,
+        "bytes": 101730
+      },
+      "reason": "Qoder CLI 引擎接入（2026-11-04）：EngineId 新成员 + 注册/兜底分支 + ACP 适配器接线；按新引擎接入的最小必要改动接受基线增长"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1262,
+        "statements": 2391,
+        "bytes": 263339
+      },
+      "to": {
+        "branches": 1265,
+        "statements": 2395,
+        "bytes": 263969
+      },
+      "reason": "Qoder CLI 引擎接入（2026-11-04）：EngineId 新成员 + 注册/兜底分支 + ACP 适配器接线；按新引擎接入的最小必要改动接受基线增长"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 855,
+        "statements": 1562,
+        "bytes": 215312
+      },
+      "to": {
+        "branches": 860,
+        "statements": 1570,
+        "bytes": 215806
+      },
+      "reason": "Qoder CLI 引擎接入（2026-11-04）：EngineId 新成员 + 注册/兜底分支 + ACP 适配器接线；按新引擎接入的最小必要改动接受基线增长"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 655,
+        "statements": 1101,
+        "bytes": 221614
+      },
+      "to": {
+        "branches": 657,
+        "statements": 1102,
+        "bytes": 221743
+      },
+      "reason": "Qoder CLI 引擎接入（2026-11-04）：EngineId 新成员 + 注册/兜底分支 + ACP 适配器接线；按新引擎接入的最小必要改动接受基线增长"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1083,
+        "statements": 2466,
+        "bytes": 313286
+      },
+      "to": {
+        "branches": 1084,
+        "statements": 2467,
+        "bytes": 313576
+      },
+      "reason": "Qoder CLI 引擎接入（2026-11-04）：EngineId 新成员 + 注册/兜底分支 + ACP 适配器接线；按新引擎接入的最小必要改动接受基线增长"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/shared/types.ts",
+      "action": "accept",
+      "from": {
+        "branches": 8,
+        "statements": 223,
+        "bytes": 210755
+      },
+      "to": {
+        "branches": 8,
+        "statements": 224,
+        "bytes": 211643
+      },
+      "reason": "Qoder CLI 引擎接入（2026-11-04）：EngineId 新成员 + 注册/兜底分支 + ACP 适配器接线；按新引擎接入的最小必要改动接受基线增长"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1265,
+        "statements": 2395,
+        "bytes": 263969
+      },
+      "to": {
+        "branches": 1266,
+        "statements": 2395,
+        "bytes": 264076
+      },
+      "reason": "Qoder CLI 引擎接入（2026-11-04）：availabilityFromSnap 对旧宿主缺失 qoder 段做 optional 兜底（+1 branch / +107 bytes）"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/shared/types.ts",
+      "action": "accept",
+      "from": {
+        "branches": 8,
+        "statements": 224,
+        "bytes": 211643
+      },
+      "to": {
+        "branches": 11,
+        "statements": 234,
+        "bytes": 212836
+      },
+      "reason": "Qoder CLI 引擎接入（2026-11-04）：EngineId/标签/MCP/Plan 位 + QoderConfigSnapshot + qoderCliPath 声明"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2079,
+        "statements": 4775,
+        "bytes": 648926
+      },
+      "to": {
+        "branches": 2079,
+        "statements": 4775,
+        "bytes": 648957
+      },
+      "reason": "Qoder CLI 引擎接入（2026-11-04）：buildAdapter 透传 meta.effort（+31 bytes）"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 1425,
+        "statements": 3420,
+        "bytes": 364914
+      },
+      "to": {
+        "branches": 1425,
+        "statements": 3421,
+        "bytes": 365032
+      },
+      "reason": "在途会话的功能增量（Qoder 引擎接入、后台任务台账、输入框上浮动效、移动端流尾对齐）使这些已 grandfathered 大文件小幅增长；无新增越界、无重复实现，按契约 452 显式接受"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/main/engine/dsh/DshAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 639,
+        "statements": 1598,
+        "bytes": 204711
+      },
+      "to": {
+        "branches": 642,
+        "statements": 1602,
+        "bytes": 205781
+      },
+      "reason": "在途会话的功能增量（Qoder 引擎接入、后台任务台账、输入框上浮动效、移动端流尾对齐）使这些已 grandfathered 大文件小幅增长；无新增越界、无重复实现，按契约 452 显式接受"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 688,
+        "statements": 1533,
+        "bytes": 169979
+      },
+      "to": {
+        "branches": 694,
+        "statements": 1553,
+        "bytes": 172471
+      },
+      "reason": "在途会话的功能增量（Qoder 引擎接入、后台任务台账、输入框上浮动效、移动端流尾对齐）使这些已 grandfathered 大文件小幅增长；无新增越界、无重复实现，按契约 452 显式接受"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2079,
+        "statements": 4775,
+        "bytes": 648957
+      },
+      "to": {
+        "branches": 2079,
+        "statements": 4775,
+        "bytes": 649114
+      },
+      "reason": "在途会话的功能增量（Qoder 引擎接入、后台任务台账、输入框上浮动效、移动端流尾对齐）使这些已 grandfathered 大文件小幅增长；无新增越界、无重复实现，按契约 452 显式接受"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 485,
+        "statements": 1052,
+        "bytes": 101730
+      },
+      "to": {
+        "branches": 485,
+        "statements": 1052,
+        "bytes": 101652
+      },
+      "reason": "实测下降：bytes 101730→101652"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1266,
+        "statements": 2395,
+        "bytes": 264076
+      },
+      "to": {
+        "branches": 1265,
+        "statements": 2395,
+        "bytes": 264069
+      },
+      "reason": "实测下降：branches 1266→1265, bytes 264076→264069"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 860,
+        "statements": 1570,
+        "bytes": 215806
+      },
+      "to": {
+        "branches": 860,
+        "statements": 1570,
+        "bytes": 215836
+      },
+      "reason": "在途会话的功能增量（Qoder 引擎接入、后台任务台账、输入框上浮动效、移动端流尾对齐）使这些已 grandfathered 大文件小幅增长；无新增越界、无重复实现，按契约 452 显式接受"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2079,
+        "statements": 4775,
+        "bytes": 649114
+      },
+      "to": {
+        "branches": 2079,
+        "statements": 4776,
+        "bytes": 649109
+      },
+      "reason": "Qoder ACP 模型目录接入（2026-11-04）：设置页/赛马/手机端默认模型目录探针 + chatStore 投影 + 设置段，按新引擎最小必要改动接受基线增长"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "accept",
+      "from": {
+        "branches": 485,
+        "statements": 1052,
+        "bytes": 101652
+      },
+      "to": {
+        "branches": 487,
+        "statements": 1056,
+        "bytes": 101787
+      },
+      "reason": "Qoder ACP 模型目录接入（2026-11-04）：设置页/赛马/手机端默认模型目录探针 + chatStore 投影 + 设置段，按新引擎最小必要改动接受基线增长"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1265,
+        "statements": 2395,
+        "bytes": 264069
+      },
+      "to": {
+        "branches": 1275,
+        "statements": 2413,
+        "bytes": 265170
+      },
+      "reason": "Qoder ACP 模型目录接入（2026-11-04）：设置页/赛马/手机端默认模型目录探针 + chatStore 投影 + 设置段，按新引擎最小必要改动接受基线增长"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 860,
+        "statements": 1570,
+        "bytes": 215836
+      },
+      "to": {
+        "branches": 860,
+        "statements": 1572,
+        "bytes": 216005
+      },
+      "reason": "Qoder ACP 模型目录接入（2026-11-04）：设置页/赛马/手机端默认模型目录探针 + chatStore 投影 + 设置段，按新引擎最小必要改动接受基线增长"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1084,
+        "statements": 2467,
+        "bytes": 313576
+      },
+      "to": {
+        "branches": 1084,
+        "statements": 2469,
+        "bytes": 314070
+      },
+      "reason": "Qoder ACP 模型目录接入（2026-11-04）：设置页/赛马/手机端默认模型目录探针 + chatStore 投影 + 设置段，按新引擎最小必要改动接受基线增长"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/shared/types.ts",
+      "action": "accept",
+      "from": {
+        "branches": 11,
+        "statements": 234,
+        "bytes": 212836
+      },
+      "to": {
+        "branches": 11,
+        "statements": 235,
+        "bytes": 213416
+      },
+      "reason": "Qoder ACP 模型目录接入（2026-11-04）：设置页/赛马/手机端默认模型目录探针 + chatStore 投影 + 设置段，按新引擎最小必要改动接受基线增长"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1084,
+        "statements": 2469,
+        "bytes": 314070
+      },
+      "to": {
+        "branches": 1086,
+        "statements": 2470,
+        "bytes": 314153
+      },
+      "reason": "Qoder 模型 id 的 200K/400K/1M 变体窗口解析：QoderCatalogModelView.contextWindow + chatStore 窗口选择（+3 branches / +126B）"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/shared/types.ts",
+      "action": "accept",
+      "from": {
+        "branches": 11,
+        "statements": 235,
+        "bytes": 213416
+      },
+      "to": {
+        "branches": 11,
+        "statements": 235,
+        "bytes": 213542
+      },
+      "reason": "Qoder 模型 id 的 200K/400K/1M 变体窗口解析：QoderCatalogModelView.contextWindow + chatStore 窗口选择（+3 branches / +126B）"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 1425,
+        "statements": 3421,
+        "bytes": 365032
+      },
+      "to": {
+        "branches": 1425,
+        "statements": 3421,
+        "bytes": 364944
+      },
+      "reason": "实测下降：bytes 365032→364944"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2079,
+        "statements": 4776,
+        "bytes": 649109
+      },
+      "to": {
+        "branches": 2083,
+        "statements": 4780,
+        "bytes": 650021
+      },
+      "reason": "Qoder BYOK 排队/官方额度分类：error 事件新增 retryDelayMs、turnError 重试基准与额度字段（契约 120/331）"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 657,
+        "statements": 1102,
+        "bytes": 221743
+      },
+      "to": {
+        "branches": 657,
+        "statements": 1102,
+        "bytes": 221727
+      },
+      "reason": "实测下降：bytes 221743→221727"
+    },
+    {
+      "date": "2026-11-04",
+      "path": "src/shared/types.ts",
+      "action": "accept",
+      "from": {
+        "branches": 11,
+        "statements": 235,
+        "bytes": 213542
+      },
+      "to": {
+        "branches": 11,
+        "statements": 235,
+        "bytes": 213973
+      },
+      "reason": "Qoder BYOK 排队/官方额度分类：error 事件新增 retryDelayMs、turnError 重试基准与额度字段（契约 120/331）"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2083,
+        "statements": 4780,
+        "bytes": 650021
+      },
+      "to": {
+        "branches": 2083,
+        "statements": 4780,
+        "bytes": 650083
+      },
+      "reason": "merge main：03b34a48 的 SessionManager 变更（Qoder/重试）未同步基线，实测 +62 bytes；按契约 452 接受"
     }
   ],
   "policyHistory": []

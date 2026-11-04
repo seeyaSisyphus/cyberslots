@@ -97,6 +97,8 @@ import { OmpAdapter, OMP_GOAL_OVERLAY_YAML } from './omp/OmpAdapter';
 import { resolveOmpResumeTarget, sameOmpSessionRef } from './omp/resumeTarget';
 import type { HostMcpServerSpec } from './omp/hostToolsBridge';
 import { PiAdapter } from './pi/PiAdapter';
+import { QoderAdapter } from './qoder/QoderAdapter';
+import { qoderEffortsForModel } from './qoder/qoderCatalog';
 import { piEffortsForModel } from './pi/piCatalog';
 import { mergePiMcpServers, piMcpConfigFromAcp, piMcpServersFromRegistry } from './pi/piMcp';
 import { piSessionsDir } from './pi/resolvePi';
@@ -387,6 +389,8 @@ interface PendingTurnRetry {
   retryText?: string;
   /** 纠正提示在用户气泡中的短标签。 */
   retryDisplayText?: string;
+  /** 首次重试的基准延迟（产出点可覆盖全局 initialDelayMs；后续尝试沿用同一基准）。 */
+  baseDelayMs?: number;
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -402,6 +406,8 @@ interface TurnErrorEntry {
   retryText?: string;
   retryDisplayText?: string;
   retryMaxAttempts?: number;
+  /** 首次重试的基准延迟（见 EngineEvent.error.retryDelayMs）。 */
+  retryDelayMs?: number;
 }
 
 /** 挂起 → 立刻重 spawn 的串行等待上限：超时兜底放行，绝不把发送悬挂住。 */
@@ -697,6 +703,11 @@ export class SessionManager {
         // Pi 目录只来自活会话（`get_available_models` → 进程级缓存）。缓存未就绪
         // 返回 undefined（手机端用静态超集兜底），不编造档位。
         return piEffortsForModel(modelId);
+      }
+      if (engine === 'qoder') {
+        // Qoder 的档位来自 ACP configOptions 的 reasoning_effort；进程级目录由
+        // 一次性探针写入（模型级值域），未就绪返回 undefined（手机端隐藏）。
+        return qoderEffortsForModel(modelId);
       }
     } catch {
       /* 目录不可得静默（引擎未装/未启用等）：与 codex/kimi 分支同口径 */
@@ -1570,9 +1581,16 @@ export class SessionManager {
       message: error.message,
       ...(error.retryText ? { retryText: error.retryText } : {}),
       ...(error.retryDisplayText ? { retryDisplayText: error.retryDisplayText } : {}),
+      ...(error.retryDelayMs !== undefined ? { baseDelayMs: error.retryDelayMs } : {}),
     };
     this.turnRetries.set(sessionId, retry);
-    const delayMs = retryDelayMs(retry.attempt, cfg.initialDelayMs, cfg.maxDelayMs, cfg.jitterRatio);
+    const baseDelayMs = retry.baseDelayMs ?? cfg.initialDelayMs;
+    const delayMs = retryDelayMs(
+      retry.attempt,
+      baseDelayMs,
+      Math.max(cfg.maxDelayMs, baseDelayMs),
+      cfg.jitterRatio,
+    );
     const nextAt = Date.now() + delayMs;
     retry.timer = setTimeout(() => {
       if (this.turnRetries.get(sessionId)?.retryId === retryId) void this.fireTurnRetry(sessionId);
@@ -1608,6 +1626,7 @@ export class SessionManager {
       retryText?: string;
       retryDisplayText?: string;
       retryMaxAttempts?: number;
+      retryDelayMs?: number;
     },
     retryable: boolean,
   ): void {
@@ -1641,7 +1660,16 @@ export class SessionManager {
     if (error.retryMaxAttempts !== undefined) {
       retry.maxAttempts = Math.max(1, Math.min(retry.maxAttempts, error.retryMaxAttempts));
     }
-    const delayMs = retryDelayMs(retry.attempt, cfg.initialDelayMs, cfg.maxDelayMs, cfg.jitterRatio);
+    // 新失败若自带基准延迟（如排队窗口变化）→ 更新；否则沿用触发本链时的基准，
+    // 不把「65s 起步」的链在第二次失败时悄悄退回全局 5s。
+    if (error.retryDelayMs !== undefined) retry.baseDelayMs = error.retryDelayMs;
+    const baseDelayMs = retry.baseDelayMs ?? cfg.initialDelayMs;
+    const delayMs = retryDelayMs(
+      retry.attempt,
+      baseDelayMs,
+      Math.max(cfg.maxDelayMs, baseDelayMs),
+      cfg.jitterRatio,
+    );
     const nextAt = Date.now() + delayMs;
     if (retry.timer) clearTimeout(retry.timer);
     retry.timer = setTimeout(() => {
@@ -9089,6 +9117,39 @@ export class SessionManager {
         (event: EngineEvent) => this.onEngineEvent(meta.id, event),
       );
     }
+
+    if (meta.engine === 'qoder') {
+      // Qoder CLI 的 ACP server（`qodercli --acp`）：常驻进程 + JSON-RPC NDJSON。
+      // 模型/凭据/登录态完全委托 CLI 自身（`~/.qoder`，本程序只读不写）。
+      // 无真 system 注入面（ACP 没有 systemPrompt 字段）→ 系统提示词走 contextSeed
+      //（CONTEXT_SEED_SYSTEM_PROMPT_ENGINES 收录 qoder）；browser/computer 的 MCP
+      // 服务器经 session/new 的 mcpServers 注入，工具提示由 MCP 工具描述自解释。
+      const qoderMcpServers = [
+        ...acpMcpServers,
+        ...registryAcpServers(mcpEntries, 'qoder'),
+      ];
+      browserTools?.prewarm?.();
+      return new QoderAdapter(
+        {
+          cwd: meta.cwd,
+          modelId: meta.modelId,
+          effort: meta.effort,
+          // 不传 meta.contextWindow：ACP 默认按 1M 启动（用户确认）；旧会话学到的
+          // 200K 等值不得把默认窗口钉回去。未来若做窗口选择器，再由显式设置传入。
+          permissionMode: meta.permissionMode,
+          planMode: meta.planMode,
+          resumeSessionId: effectiveResumeSessionId,
+          forkFromSessionId: meta.forkPendingFromId,
+          quietResumeFallback,
+          extraDirs: extraRoots,
+          mcpServers: qoderMcpServers.length ? qoderMcpServers : undefined,
+          unattended: this.policyOf(meta).unattended,
+          turnTimeoutMin: settings.engineTurnTimeoutMin,
+          cliPath: settings.qoderCliPath || undefined,
+        },
+        (event: EngineEvent) => this.onEngineEvent(meta.id, event),
+      );
+    }
     if (meta.engine === 'claude') {
       // 常驻 `claude -p --input-format stream-json --output-format stream-json`
       // 子进程（双向 stream-json）。模型/凭据完全委托 claude 自身
@@ -10015,6 +10076,7 @@ export class SessionManager {
           retryText: event.retryText,
           retryDisplayText: event.retryDisplayText,
           retryMaxAttempts: event.retryMaxAttempts,
+          retryDelayMs: event.retryDelayMs,
         });
         // 引擎/供应商侧错误全量留痕（UI 通知可能关闭或被错过）。
         log.warn('session', 'engine error event', {

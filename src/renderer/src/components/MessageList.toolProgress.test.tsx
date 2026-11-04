@@ -185,7 +185,7 @@ describe('工具卡进度与组摘要渲染', () => {
     expect(container.querySelector('[data-tool-group-summary]')).toBeNull();
   });
 
-  it('完成态多类别组：折叠 2 tool calls + 1 failed + 单份引擎摘要；展开 breakdown 在前，收起仍单份', async () => {
+  it('完成态多类别组：折叠 Used 2 tools + 1 failed + 单份引擎摘要；展开 breakdown 在前，收起仍单份', async () => {
     const container = await mount(
       <MessageList
         sessionId="s1"
@@ -198,14 +198,14 @@ describe('工具卡进度与组摘要渲染', () => {
     );
 
     // 折叠态：真实调用数 + 失败数 + 引擎摘要各一份；分类不提前泄露。
-    expect(container.textContent).toContain('2 tool calls');
+    expect(container.textContent).toContain('Used 2 tools');
     expect(container.textContent).toContain('1 failed');
     expect(container.querySelectorAll('[data-tool-group-summary]')).toHaveLength(1);
     expect(container.querySelector('[data-tool-group-summary]')!.textContent).toBe('跑测试并修了两个用例');
     expect(container.querySelector('[data-activity-breakdown]')).toBeNull();
 
     // 展开：breakdown 文案正确，groupSummary 仍恰一份且排在 breakdown 之后。
-    clickButtonWithText(container, '2 tool calls');
+    clickButtonWithText(container, 'Used 2 tools');
     expect(container.querySelectorAll('[data-tool-group-summary]')).toHaveLength(1);
     const breakdown = container.querySelector('[data-activity-breakdown]');
     expect(breakdown?.textContent).toBe('1 command · 1 file read');
@@ -214,7 +214,7 @@ describe('工具卡进度与组摘要渲染', () => {
     expect(breakdown!.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     // 再收起：引擎摘要仍只有一份（不会折叠态/展开态各留一份）。
-    clickButtonWithText(container, '2 tool calls');
+    clickButtonWithText(container, 'Used 2 tools');
     expect(container.querySelectorAll('[data-tool-group-summary]')).toHaveLength(1);
   });
 });

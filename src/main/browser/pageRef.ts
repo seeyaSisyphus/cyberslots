@@ -3,13 +3,14 @@
  * `BrowserService.ts`，导致 `pageTools.ts` 只能 type-only 反向 import 宿主。类型搬到
  * 本叶子后，页面工具层只依赖「账本 + 页面桶形状」，不再在编译期绑回宿主。
  *
- * 边界：只 type import playwright-core / snapshot / snapshotWire，零运行时依赖。
+ * 边界：只 type import playwright-core / snapshot / snapshotWire / mockRouteSpec，零运行时依赖。
  */
 
 import type { Browser, CDPSession, Page } from "playwright-core";
 
 import type { UidRegistry } from "./snapshot";
 import type { DomInfoEntry } from "./snapshotWire";
+import type { MockRouteBucket } from "./mockRouteSpec";
 
 /** builtin 多页桶里的单页元数据（来自 WebBrowserService.agentListTargets）。 */
 export interface BuiltinPageMeta {
@@ -30,8 +31,7 @@ export interface BuiltinPageMeta {
  * origin='app'（CDP 接管）时桶内持有多页（appPages）：ref.page 始终是「活动页」
  * —— 面板截图/页面状态与全部工具动作都作用于它；活动页被关时落位桶内剩余页。
  */
-export interface PageRef {
-  page: Page | undefined;
+export interface PageRef extends MockRouteBucket {
   /** 惰性创建去重：并发首个调用共享同一次 newPage()（防重复开页）。 */
   creating: Promise<Page> | undefined;
   pageUrl: string | undefined;

@@ -30,6 +30,7 @@ import type {
   OmpQuota,
   PermissionMode,
   PiConfigModelView,
+  QoderCatalogModelView,
   PricingSourceEntry,
   PromptDeliveryResult,
   PromptOrigin,
@@ -229,6 +230,7 @@ export const IPC = {
   dshCatalogUpdated: 'dsh:catalog-updated',
   /** Pi 模型目录：无活会话时主进程起一次性 RPC 探针（懒调用，不在启动预热）。 */
   piCatalogGet: 'pi:catalog-get',
+  qoderCatalogGet: 'qoder:catalog-get',
   ompQuota: 'omp:quota',
   themeSync: 'window:theme-sync',
   badgeSet: 'window:badge-set',
@@ -1642,6 +1644,17 @@ export interface PiCatalogSnapshot {
   revision?: number;
 }
 
+/** `qoderCatalogGet` IPC 返回体：无活会话时由主进程一次性 ACP 探针拉取的目录。
+ *  `models` 为空时 `error` 说明原因（未登录/未安装/探针超时），调用方如实展示。 */
+export interface QoderCatalogSnapshot {
+  models: QoderCatalogModelView[];
+  error?: string;
+  /** 本次结果所属 CLI（identity 解析失败时缺省 = 无身份，调用方不得回落到旧 authority）。 */
+  cliIdentity?: string;
+  /** 目录缓存 revision（与配置快照对账）。 */
+  revision?: number;
+}
+
 export interface CyberSlotsApi {
   sessionCreate(req: SessionCreateRequest): Promise<SessionMeta>;
   /** workspaceTrust：打开项目/工作区前预查目录信任状态。 */
@@ -1908,6 +1921,8 @@ export interface CyberSlotsApi {
   /** Pi 模型目录：主进程缓存命中直接返回；无活会话时起一次性只读 RPC 探针
    *  （临时 cwd、no-session/no-extensions/no-mcp/no-tools）。force = 显式刷新。 */
   piCatalogGet(force?: boolean): Promise<PiCatalogSnapshot>;
+  /** Qoder ACP 模型目录：主进程缓存命中直接返回；无活会话时起一次性只读 ACP 探针。 */
+  qoderCatalogGet(force?: boolean): Promise<QoderCatalogSnapshot>;
   /** 订阅 dsh 目录更新（provider 注册落位 / 用户改 dsh 配置 → 主进程重拉后推全量）。 */
   onDshCatalogUpdated(listener: (catalog: DshCatalog) => void): () => void;
   /** omp 当前 session 账号的 Claude 系列余量（_omp/usage ext method；force 跳缓存）。 */

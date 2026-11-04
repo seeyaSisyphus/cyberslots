@@ -116,6 +116,19 @@ describe('SessionPage 流尾 Working…：准入判据与尾行残影重绘保�
     await mountWith([user(1), readTool(1)]);
     expect(hasWorkingText()).toBe(true);
   });
+  it('流尾 Working… 排版契约：包裹 14px RowIconSlot 且容器为 gap-2（与 ToolSummary 22px 轴线同轴）', async () => {
+    await mountWith([user(1), readTool(1)]);
+    const workingEl = Array.from(scrollEl()?.querySelectorAll<HTMLElement>('.activity-text[data-text="Working…"]') ?? []).find(
+      (el) => !el.closest('[hidden]'),
+    );
+    expect(workingEl).toBeTruthy();
+    const row = workingEl!.parentElement;
+    expect(row).toBeTruthy();
+    expect(row!.className).toContain('gap-2');
+    const slot = row!.querySelector('span.h-3\\.5.w-3\\.5');
+    expect(slot, '流尾指示器必须包裹 14px RowIconSlot（使图标中心落在 7px、文字落在 22px）').toBeTruthy();
+  });
+
 
   it('★ 核心回归：turn_end 已落消息流（已停止）而会话状态仍是 running → 不得再挂 Working…', async () => {
     // 报障时序：消息流已含 turn_end(cancelled) 且统计行已渲染「已停止」，

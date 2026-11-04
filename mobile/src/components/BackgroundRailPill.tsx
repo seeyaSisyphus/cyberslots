@@ -208,6 +208,10 @@ export function visibleBackgroundRailItems(
  * 行条可见性（会话页 railSlots.active 与行条本体**同源**，防两处判据漂移）。
  * 计数兜底与行条一致：无任务级明细但 `bg.alive + bg.pending > 0` 时同样可见 ——
  * 输入框 placeholder 已按同一计数提示「后台任务运行中」，rail 不得整条消失。
+ *
+ * **计数兜底只在引擎没有任务级台账时成立**（`tasks === undefined`）：台账一旦存在，
+ * 计数就由台账解释 —— 条目全被专属 rail（workflow / 塔）过滤掉时再出一行不可展开的
+ * 「后台任务 · 运行中」，就是与专属 rail 重复的死行（2026-11-04 dsh workflow 实证）。
  */
 export function hasVisibleBackgroundRail(args: {
   tasks: readonly RemoteBackgroundTask[] | undefined;
@@ -221,7 +225,7 @@ export function hasVisibleBackgroundRail(args: {
   const allItems = buildBackgroundRailItems(args.tasks, args.messages, now, args.clock);
   const visible = visibleBackgroundRailItems(allItems, now);
   const countsTotal = args.bg ? args.bg.alive + args.bg.pending : 0;
-  if (visible.length === 0 && countsTotal <= 0) return false;
+  if (visible.length === 0 && (countsTotal <= 0 || args.tasks !== undefined)) return false;
   // 签名用全量任务（含已退场终态）：退场不是「任务变化」，不得让已隐藏行条复现。
   const signature =
     visible.length === 0
@@ -273,10 +277,12 @@ export default function BackgroundRailPill({
   );
   const items = useMemo(() => visibleBackgroundRailItems(allItems, now), [allItems, now]);
   const activeCount = useMemo(() => items.filter(isActiveRailItem).length, [items]);
-  // 计数兜底：无任务级明细但引擎仍在报在途 → 出 counts-only 行条（与输入框
-  // placeholder 同一计数源），不可展开（没有内容可展开）。
+  // 计数兜底：**没有任务级台账**的引擎（claude / codex / opencode）仍在报在途 →
+  // 出 counts-only 行条（与输入框 placeholder 同一计数源），不可展开（没有内容可展开）。
+  // 台账存在时（`tasks !== undefined`）不走这条路：条目为空就是「没有通用后台任务」，
+  // 在途计数可能全属专属 rail（dsh workflow / 塔），出了也是重复的死行。
   const countsTotal = bg ? bg.alive + bg.pending : 0;
-  const countsOnly = items.length === 0 && countsTotal > 0;
+  const countsOnly = tasks === undefined && items.length === 0 && countsTotal > 0;
   // 签名用全量任务（含已退场终态）：退场不是「任务变化」，不得让已隐藏行条复现。
   // counts-only 用计数进签名：隐藏后任务数再变（新增/结算）即重现。
   const signature = countsOnly

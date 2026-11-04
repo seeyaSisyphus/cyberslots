@@ -150,6 +150,10 @@ export const NO_OVERLAY_TOOL_NAMES: ReadonlySet<string> = new Set([
   "get_console",
   "get_network",
   "get_storage",
+  "mock_route",
+  "list_mocks",
+  "clear_mocks",
+  "set_mock_enabled",
   "list_pages",
   "select_page",
 ]);

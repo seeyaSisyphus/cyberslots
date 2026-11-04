@@ -50,6 +50,8 @@ const PARITY_MEMBERS = [
   'setInputFiles',
   'getByText',
   'context',
+  'route',
+  'unroute',
 ] as const;
 
 /** 真实消费面里以**属性**（非函数）形式使用的成员：存在即可，不能是 undefined。 */

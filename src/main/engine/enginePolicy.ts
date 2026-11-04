@@ -56,6 +56,15 @@ const POLICIES: Partial<Record<EngineId, EngineResumePolicy>> = {
     sameRef: (a, b) => a === b,
     resolveRef: (ref) => ref,
   },
+  qoder: {
+    // Qoder 按项目目录落会话（~/.qoder/projects/<编码 cwd>/）；换目录后 resume
+    // 会把会话挂到错误的项目分区（工具仍在旧 cwd 跑），按 cwd 绑定处理。
+    shouldSkipResume: (meta, ref) => {
+      return !!ref && !!meta.engineSessionCwd && meta.engineSessionCwd !== meta.cwd;
+    },
+    sameRef: (a, b) => a === b,
+    resolveRef: (ref) => ref,
+  },
 };
 
 // 默认策略函数

@@ -33,6 +33,7 @@ import { ContextRing, ModelEffortPicker } from './SessionToolbar';
 import { Ic, useTurnTexts } from './TurnParts';
 import { RenderItemNode, buildRenderItems, renderItemKey, type StreamRenderContext } from './StreamItems';
 import { OverlayScrollThumb } from './OverlayScrollThumb';
+import { RowIconSlot } from './RowIconSlot';
 import { SessionIdContext } from './sessionScope';
 import { hasVisibleActivity, shouldShowWorkingTail } from '@shared/turnFold';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
@@ -899,8 +900,10 @@ export default function SideChatOverlay({
   }
 
   const workingRow = (
-    <div className="flex items-center gap-1.5 text-[13px]">
-      <BrandSpinner size={14} color="var(--accent)" />
+    <div className="flex items-center gap-2 text-[13px]">
+      <RowIconSlot>
+        <BrandSpinner size={14} color="var(--accent)" />
+      </RowIconSlot>
       <span className="activity-text font-medium" data-text={sending ? (isZh ? '派发中…' : 'Sending…') : 'Working…'}>
         {sending ? (isZh ? '派发中…' : 'Sending…') : 'Working…'}
       </span>

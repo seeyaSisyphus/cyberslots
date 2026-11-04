@@ -228,13 +228,22 @@ export function useMobileComposerFloatMotion(
     prevPhaseRef.current = phase;
     if (!slotEl) return;
 
-    if (phase === 'collapsed' || phase === 'expanded') {
+    if (phase === 'collapsed') {
       delete slotEl.dataset.composerInstant;
       slotEl.style.transition = '';
       slotEl.style.height = '';
       if (backdropEl) {
         backdropEl.style.transition = '';
-        backdropEl.style.opacity = phase === 'expanded' ? '1' : '0';
+        backdropEl.style.opacity = '0';
+      }
+      return;
+    }
+    if (phase === 'expanded') {
+      delete slotEl.dataset.composerInstant;
+      slotEl.style.transition = '';
+      if (backdropEl) {
+        backdropEl.style.transition = '';
+        backdropEl.style.opacity = '1';
       }
       return;
     }
@@ -280,11 +289,10 @@ export function useMobileComposerFloatMotion(
         : slotEl.getBoundingClientRect().height;
     const toHeight = isExpanding ? hostHeight : naturalH;
     if (placeholderRef.current && naturalH > 0) {
-      const padTop = parseFloat(getComputedStyle(slotEl).paddingTop || '0') || 0;
-      const staticSlotH = Math.max(0, naturalH - padTop);
-      if (staticSlotH > 0) placeholderRef.current.style.height = `${staticSlotH}px`;
+      // 占位块高度必须 1:1 严格对齐卡片在静态文档流中的真实高度，
+      // 严禁扣减内边距，确保收起落定卸载占位块交接回文档流瞬间高度残差严格为 0px，底下的消息列表绝无任何跳变闪烁。
+      placeholderRef.current.style.height = `${naturalH}px`;
     }
-
     const fromOpacity = isExpanding
       ? prevPhase === 'collapsing' && backdropEl
         ? getComputedStyle(backdropEl).opacity || '0'
@@ -318,6 +326,7 @@ export function useMobileComposerFloatMotion(
       backdropEl.style.transition = 'none';
       backdropEl.style.opacity = fromOpacity;
     }
+    void slotEl.offsetHeight;
 
     let settled = false;
     let rafA: number | undefined;
@@ -336,7 +345,7 @@ export function useMobileComposerFloatMotion(
       ro?.disconnect();
       slotEl.removeEventListener('transitionend', onEnd);
       slotEl.style.transition = '';
-      slotEl.style.height = '';
+      slotEl.style.height = isExpanding ? `${toHeight}px` : '';
       if (backdropEl) {
         backdropEl.style.transition = '';
         backdropEl.style.opacity = toOpacity;
