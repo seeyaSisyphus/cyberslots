@@ -47,6 +47,8 @@ node_modules/
 # ==== Build outputs ====
 out/
 dist/
+# 备用输出目录（本机验证 Linux 打包产物时使用）
+dist-new/
 # computer-sidecar 预编译产物（scripts/build-sidecar.mjs 在 dist 打包期生成）
 resources/computer-sidecar/sidecar.exe
 resources/computer-sidecar/sidecar.dist.json
