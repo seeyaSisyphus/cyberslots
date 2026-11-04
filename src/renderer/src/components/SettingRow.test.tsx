@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useChatStore } from '../store/chatStore';
 import { SettingGroup, SettingRow } from './SettingRow';
-import SettingsView from './SettingsView';
+import SettingsView, { Section } from './SettingsView';
 
 let container: HTMLDivElement;
 let root: Root;
@@ -250,5 +250,39 @@ describe('SettingRow & SettingInfoTip (desktop)', () => {
     const hit = container.querySelector<HTMLElement>('.settings-search-hit[data-hint-matched="true"]');
     expect(hit).toBeTruthy();
     expect(hit!.textContent).toContain('开机自启');
+  });
+
+  it('Section 包含多行时：Section 根节点不声明 group/section，各个 ⓘ 按钮只响应 group/row，避免 hover 单行时全部 ⓘ 级联浮现', () => {
+    act(() => {
+      root.render(
+        <Section title="文档附件" hint="区块说明">
+          <SettingGroup>
+            <SettingRow label="Kimi KAP 文档通道" hint="KAP 说明">
+              <span>自动</span>
+            </SettingRow>
+            <SettingRow label="opencode PDF" hint="opencode 说明">
+              <span>自动</span>
+            </SettingRow>
+          </SettingGroup>
+        </Section>,
+      );
+    });
+
+    const section = container.querySelector<HTMLElement>('section[data-settings-section]');
+    expect(section).toBeTruthy();
+    // 根节点绝不能挂载 group/section，否则 hover 任意子行都会激活整个 section 导致全量 ⓘ 浮现
+    expect(section!.className).not.toContain('group/section');
+
+    const titleEl = container.querySelector<HTMLElement>('[data-settings-section-title]');
+    expect(titleEl).toBeTruthy();
+    // 标题行自带 group/row，其 ⓘ 仅在 hover 标题行自身时显现
+    expect(titleEl!.className).toContain('group/row');
+
+    const allInfoBtns = container.querySelectorAll<HTMLButtonElement>('[data-setting-info-btn]');
+    expect(allInfoBtns).toHaveLength(3); // 标题 + 2行
+    allInfoBtns.forEach((btn) => {
+      expect(btn.className).toContain('group-hover/row:opacity-100');
+      expect(btn.className).not.toContain('group-hover/section:opacity-100');
+    });
   });
 });

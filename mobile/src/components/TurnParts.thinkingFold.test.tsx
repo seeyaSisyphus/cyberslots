@@ -173,19 +173,19 @@ describe('mobile thinking expand survives activity collapse', () => {
     expect(container.textContent).toContain('NEW REASONING BODY');
   });
 
-  it('多类别组：折叠 2 tool calls + 1 failed + 单份引擎摘要；展开 breakdown 在摘要前，收起仍单份', async () => {
+  it('多类别组：折叠 Used 2 tools + 1 failed + 单份引擎摘要；展开 breakdown 在摘要前，收起仍单份', async () => {
     const shell = executeTool('x1', 1000, '跑测试并修了两个用例');
     const failedRead = readTool('r1', 'failed', 1100);
     const { container } = await mount(<ActivityGroup group={group([shell, failedRead])} />);
 
     // 折叠态：真实调用数 + 失败数 + 引擎摘要各一份；分类不提前泄露。
-    expect(container.textContent).toContain('2 tool calls');
+    expect(container.textContent).toContain('Used 2 tools');
     expect(container.textContent).toContain('1 failed');
     expect(container.querySelectorAll('[data-tool-group-summary]')).toHaveLength(1);
     expect(container.querySelector('[data-tool-group-summary]')!.textContent).toBe('跑测试并修了两个用例');
     expect(container.querySelector('[data-activity-breakdown]')).toBeNull();
 
-    clickButtonWithText(container, '2 tool calls');
+    clickButtonWithText(container, 'Used 2 tools');
     expect(container.querySelectorAll('[data-tool-group-summary]')).toHaveLength(1);
     const breakdown = container.querySelector<HTMLElement>('[data-activity-breakdown]');
     expect(breakdown, '展开后缺少分类明细').toBeTruthy();
@@ -200,7 +200,7 @@ describe('mobile thinking expand survives activity collapse', () => {
     expect(breakdown!.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
     // 再收起：引擎摘要仍只有一份。
-    clickButtonWithText(container, '2 tool calls');
+    clickButtonWithText(container, 'Used 2 tools');
     expect(container.querySelectorAll('[data-tool-group-summary]')).toHaveLength(1);
   });
 });

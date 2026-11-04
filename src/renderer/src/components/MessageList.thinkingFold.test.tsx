@@ -315,7 +315,7 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
     expect(text).not.toContain('2 agent queries');
   });
 
-  it('与 read / execute 混组：折叠只报 3 tool calls，展开出分类明细并见 ListAgents 行', async () => {
+  it('与 read / execute 混组：折叠报 Used 3 tools，展开出分类明细并见 ListAgents 行', async () => {
     const { container } = await mount(
       <MessageList
         sessionId="s1"
@@ -324,9 +324,9 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
     );
     const text = container.textContent ?? '';
     // 共享真源：多类别折叠只报真实调用数，分类留给展开态（端内不拼接）。
-    expect(text).toContain('3 tool calls');
+    expect(text).toContain('Used 3 tools');
     expect(text).not.toContain('Ran 1 command');
-    clickButtonWithText(container, '3 tool calls');
+    clickButtonWithText(container, 'Used 3 tools');
     expect(container.textContent).toContain('1 command · 1 file read · 1 agent query');
     expect(container.querySelector('[data-activity-breakdown]')).toBeTruthy();
     expect(container.textContent).toContain('Listed');
@@ -347,8 +347,8 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
     );
     // 摘要按工具调用条数计（summarizeActivity）：read + 两个 ListAgents = 3 次调用；
     // 展开态按唯一文件 + agent 调用数出分类。
-    expect(container.textContent).toContain('3 tool calls');
-    clickButtonWithText(container, '3 tool calls');
+    expect(container.textContent).toContain('Used 3 tools');
+    clickButtonWithText(container, 'Used 3 tools');
     expect(container.textContent).toContain('1 file read · 2 agent queries');
     expect(container.querySelectorAll('[data-snapshot-run]').length).toBe(1);
     expect(container.textContent).toContain('×2');
@@ -450,11 +450,11 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
       <MessageList sessionId="s1" messages={[user('u1', 1), imageTool, readTool('r1', 1, 'completed', 1000)]} />,
     );
     // 图片工具与 read 合并成同一个活动组：折叠态只报真实调用数，展开后才出分类明细。
-    expect(container.textContent).toContain('2 tool calls');
+    expect(container.textContent).toContain('Used 2 tools');
     // 折叠态不得露出缩略图（这正是 2026-11-03 用户截图报障的「图片单独放到外面」）。
     expect(container.querySelector('img')).toBeNull();
     // 展开组：分类明细单独计数（图片不冒充 file）+ 行内常驻图片标识。
-    clickButtonWithText(container, '2 tool calls');
+    clickButtonWithText(container, 'Used 2 tools');
     expect(container.querySelector('[data-activity-breakdown]')?.textContent).toBe('1 file read · 1 image');
     expect(container.textContent).toContain('read_image');
     expect(container.querySelector('[data-tool-images]')).toBeTruthy();
@@ -563,9 +563,9 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
     expect(container.querySelector('img')).toBeNull();
     clickButtonWithText(container, 'Worked');
     // 折叠态只报真实调用数；展开分类按「命令 + 图片」计数，不再把图片冒充 file。
-    expect(container.textContent).toContain('2 tool calls');
+    expect(container.textContent).toContain('Used 2 tools');
     expect(container.querySelector('img')).toBeNull();
-    clickButtonWithText(container, '2 tool calls');
+    clickButtonWithText(container, 'Used 2 tools');
     expect(container.querySelector('[data-activity-breakdown]')?.textContent).toBe('1 command · 1 image');
     expect(container.querySelector('[data-tool-images]')).toBeTruthy();
     clickButtonWithText(container, 'read_image');

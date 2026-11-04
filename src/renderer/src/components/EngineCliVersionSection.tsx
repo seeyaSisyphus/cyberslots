@@ -86,6 +86,9 @@ const DEFAULT_FALLBACK_CHANNEL: Record<EngineId, NonNullable<EngineCliVersionInf
   claude: 'npm',
   dsh: 'path',
   pi: 'npm',
+  // Qoder CLI 官方安装脚本装的是原生独立可执行（~/.qoder/bin/qodercli），
+  // 升级委托厂商自带更新器（qodercli update）。
+  qoder: 'native',
 };
 
 /** 阶段 → 文案 key。SSOT：主进程只下发阶段枚举，文案在渲染层。 */
@@ -107,10 +110,10 @@ if (DRAG_BLANK_IMG) {
   DRAG_BLANK_IMG.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 }
 
-/** 引擎版本行网格列定义：手柄+序号(36px) / 图标+名称+特色(1fr) / 版本号(120px) / 渠道徽标(56px) / 状态与操作(104px) / 展开指示(24px)。
- *  六列固定列宽与自适应槽位确保全引擎在任意屏幕宽度下严格水平对齐。 */
+/** 引擎版本行网格列定义：手柄+序号(36px) / 图标+名称+特色(1fr) / 版本号(124px) / 渠道徽标(64px) / 状态与操作(156px) / 展开指示(20px)。
+ *  右侧各列严格固定定宽，弹性自适应完全收敛在列 2，确保全引擎在任意屏幕宽度下像素级绝对对齐。 */
 const ROW_GRID_CLS =
-  'grid grid-cols-[36px_minmax(0,1fr)_120px_56px_minmax(104px,auto)_24px] items-center gap-3 px-4 py-2.5';
+  'grid grid-cols-[36px_minmax(0,1fr)_124px_64px_156px_20px] items-center gap-3 px-4 py-2.5';
 /** 弹窗里要展示的计划（含该引擎的可读名）。 */
 interface PendingUpdate {
   info: EngineCliVersionInfo;
@@ -593,20 +596,23 @@ export function EngineCliVersionSection({
                 } ${dragging ? 'z-10 opacity-70 bg-bg-hover shadow-lg' : ''} ${off ? 'opacity-60' : ''}`}
               >
                 <div className={ROW_GRID_CLS}>
-                  {/* 列 1：排序手柄与序号 */}
-                  <div
-                    className="flex items-center gap-1.5 select-none text-ink-faint cursor-grab active:cursor-grabbing"
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      setDragArmedId(info.engine);
-                    }}
-                    onPointerUp={() => setDragArmedId(null)}
-                    title={t('engineOrderDrag')}
-                  >
-                    <GripVertical size={13} className="shrink-0 text-ink-faint/60 hover:text-accent transition" />
-                    <span className="w-3 text-center font-mono text-[11px] tabular-nums">{i + 1}</span>
+                  {/* 列 1：排序手柄与序号（水平中轴对齐，接入 Tip 组件） */}
+                  <div className="flex items-center justify-start self-center">
+                    <Tip content={t('engineOrderDrag')} side="top">
+                      <div
+                        data-drag-handle
+                        className="group/drag inline-flex items-center gap-1 select-none text-ink-faint/60 hover:text-ink cursor-grab active:cursor-grabbing rounded py-1 px-0.5 transition"
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          setDragArmedId(info.engine);
+                        }}
+                        onPointerUp={() => setDragArmedId(null)}
+                      >
+                        <GripVertical size={13} className="shrink-0 group-hover/drag:text-accent transition" />
+                        <span className="w-3.5 text-center font-mono text-[11px] tabular-nums leading-none">{i + 1}</span>
+                      </div>
+                    </Tip>
                   </div>
-
                   {/* 列 2：引擎图标与名称 + 本端专有特色能力 */}
                   <div className="flex min-w-0 items-center gap-2.5">
                     <EngineIcon engine={info.engine} size={18} className="shrink-0" />
@@ -621,22 +627,22 @@ export function EngineCliVersionSection({
                     </div>
                   </div>
 
-                  {/* 列 3：版本号 */}
-                  <div className="flex min-w-0 items-center gap-1 font-mono text-[11px]">
-                    <span className="truncate text-ink-faint tabular-nums">{info.current ?? '—'}</span>
+                  {/* 列 3：版本号（定宽 124px，左对齐） */}
+                  <div className="flex w-[124px] shrink-0 min-w-0 items-center gap-1 font-mono text-[11px] tabular-nums">
+                    <span className="truncate text-ink-faint">{info.current ?? '—'}</span>
                     {info.latest && info.state === 'outdated' && (
                       <>
                         <span className="shrink-0 text-ink-faint">→</span>
-                        <span className="shrink-0 font-semibold text-accent tabular-nums">{info.latest}</span>
+                        <span className="shrink-0 font-semibold text-accent">{info.latest}</span>
                       </>
                     )}
                     {info.latest && info.state !== 'outdated' && info.current !== info.latest && (
-                      <span className="shrink-0 text-ink-faint/70 tabular-nums">/ {info.latest}</span>
+                      <span className="shrink-0 text-ink-faint/70">/ {info.latest}</span>
                     )}
                   </div>
 
-                  {/* 列 4：渠道徽标（锚定路径收进 Tip 与 title 属性） */}
-                  <div className="flex min-w-0 items-center">
+                  {/* 列 4：渠道徽标（定宽 64px，居中对齐；锚定路径收进 Tip 与 title 属性） */}
+                  <div className="flex w-[64px] shrink-0 items-center justify-center">
                     {info.channel && info.channel !== 'unknown' ? (
                       <Tip content={info.anchorEntry ?? t(CHANNEL_KEY[info.channel] ?? 'cliChannelUnknown')} disabled={!info.anchorEntry}>
                         <span
@@ -647,12 +653,12 @@ export function EngineCliVersionSection({
                         </span>
                       </Tip>
                     ) : (
-                      <span className="block" aria-hidden="true" />
+                      <span className="block w-full" aria-hidden="true" />
                     )}
                   </div>
 
-                  {/* 列 5：状态徽标与操作区（固定右对齐） */}
-                  <div className="flex items-center justify-end">
+                  {/* 列 5：状态徽标与操作区（定宽 156px，右对齐；固定槽位杜绝错位） */}
+                  <div className="flex w-[156px] shrink-0 items-center justify-end gap-2">
                     {isUpdating ? (
                       <span className="inline-flex items-center gap-1.5 text-[11px] text-ink-soft">
                         <BrandSpinner size={12} color="var(--accent)" />
@@ -696,8 +702,8 @@ export function EngineCliVersionSection({
                     )}
                   </div>
 
-                  {/* 列 6：跳转子页入口指示 */}
-                  <div className="flex items-center justify-end">
+                  {/* 列 6：跳转子页入口指示（定宽 20px，右对齐） */}
+                  <div className="flex w-[20px] shrink-0 items-center justify-end">
                     <ChevronRight size={14} className="shrink-0 text-ink-faint/60 group-hover/row:text-ink-soft transition" />
                   </div>
                 </div>
