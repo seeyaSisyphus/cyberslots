@@ -45,6 +45,15 @@ describe('permissionModes 单一能力真源', () => {
       }
     }
   });
+
+  it('未知/已退役引擎按 default-only 兜底，不让脏存量数据抛错', () => {
+    const legacy = 'legacy-unknown' as EngineId;
+    expect(permissionModesFor(legacy)).toEqual(['default']);
+    expect(isPermissionModeSupported(legacy, 'default')).toBe(true);
+    expect(isPermissionModeSupported(legacy, 'auto')).toBe(false);
+    expect(normalizePermissionMode(legacy, 'yolo')).toBe('default');
+    expect(hasPermissionAxis(legacy)).toBe(false);
+  });
 });
 
 describe('hasPermissionAxis：只有 Pi 没有真正的审批轴', () => {
