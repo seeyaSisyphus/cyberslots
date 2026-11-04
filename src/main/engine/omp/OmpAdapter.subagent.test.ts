@@ -151,6 +151,138 @@ describe('OmpAdapter 子代理卡', () => {
     void adapter.dispose();
   });
 
+  it('★ lastIntent 与正文/思考 delta 交替：进度行锁定引擎 intent，不翻转', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame(lifecycle('started'));
+    as.handleFrame(progressFrame({ lastIntent: 'Waiting for reviewer output' }));
+    const subEvent = (assistantMessageEvent: Json) => ({
+      type: 'subagent_event',
+      payload: { id: 'SubOk', event: { type: 'message_update', assistantMessageEvent } },
+    });
+    as.handleFrame(subEvent({ type: 'text_delta', delta: 'Reading MessageUser template and hydration refs' }));
+    as.handleFrame(subEvent({ type: 'thinking_delta', delta: 'still reading' }));
+    // 结构事件强制冲刷尾条，确保正文尾行有机会抢行。
+    as.handleFrame({
+      type: 'subagent_event',
+      payload: {
+        id: 'SubOk',
+        event: { type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'ls' } },
+      },
+    });
+    const lines = cardsFor(events, 'call_1')
+      .map((c) => c.content?.progress?.line)
+      .filter((line): line is string => line !== undefined);
+    expect(lines.length).toBeGreaterThan(0);
+    expect(new Set(lines)).toEqual(new Set(['Waiting for reviewer output']));
+    void adapter.dispose();
+  });
+
+  it('★ 长 intent 卡面按 160 字截断，完整/截断不产生两帧翻转', () => {
+    const { adapter, as, events } = makeAdapter();
+    const long = 'x'.repeat(200);
+    as.handleFrame(lifecycle('started'));
+    as.handleFrame(progressFrame({ lastIntent: long }));
+    const lines = cardsFor(events, 'call_1')
+      .map((c) => c.content?.progress?.line)
+      .filter((line): line is string => line !== undefined);
+    expect(lines.length).toBeGreaterThan(0);
+    expect(lines.every((line) => line.length <= 160)).toBe(true);
+    expect(new Set(lines)).toEqual(new Set([long.slice(0, 160)]));
+    void adapter.dispose();
+  });
+
+  it('★ 工具调用打断正文后，新正文行不从旧段推导', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame(lifecycle('started'));
+    const subEvent = (assistantMessageEvent: Json) => ({
+      type: 'subagent_event',
+      payload: { id: 'SubOk', event: { type: 'message_update', assistantMessageEvent } },
+    });
+    as.handleFrame(subEvent({ type: 'text_delta', delta: 'old line' }));
+    as.handleFrame({
+      type: 'subagent_event',
+      payload: { id: 'SubOk', event: { type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'ls' } } },
+    });
+    as.handleFrame(subEvent({ type: 'text_delta', delta: 'new line' }));
+    expect(cardsFor(events, 'call_1').at(-1)?.content?.progress?.line).toBe('new line');
+    void adapter.dispose();
+  });
+
+  it('★ lastIntent 缺失：recentTools.intent 兜底；再无则正文尾行兜底', () => {
+    const current = makeAdapter();
+    current.as.handleFrame(lifecycle('started'));
+    current.as.handleFrame(
+      progressFrame({ lastIntent: undefined, recentTools: [{ tool: 'bash', intent: 'Listing files' }] }),
+    );
+    expect(cardsFor(current.events, 'call_1').at(-1)?.content?.progress?.line).toBe('Listing files');
+    void current.adapter.dispose();
+
+    const body = makeAdapter();
+    body.as.handleFrame(lifecycle('started'));
+    body.as.handleFrame(progressFrame({ lastIntent: undefined, recentTools: [] }));
+    body.as.handleFrame({
+      type: 'subagent_event',
+      payload: {
+        id: 'SubOk',
+        event: { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'alpha\nbody tail' } },
+      },
+    });
+    expect(cardsFor(body.events, 'call_1').at(-1)?.content?.progress?.line).toBe('body tail');
+    void body.adapter.dispose();
+  });
+
+  it('★ lastIntent 缺失时正文尾行优先于旧 recentTools，不被旧工具行顶掉', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame(lifecycle('started'));
+    as.handleFrame({
+      type: 'subagent_event',
+      payload: {
+        id: 'SubOk',
+        event: { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'body line' } },
+      },
+    });
+    as.handleFrame(
+      progressFrame({ lastIntent: undefined, recentTools: [{ tool: 'bash', intent: 'stale tool line' }] }),
+    );
+    expect(cardsFor(events, 'call_1').at(-1)?.content?.progress?.line).toBe('body line');
+    void adapter.dispose();
+  });
+
+  it('★ 相同 progress 帧不重复发卡；仅 model 变化仍更新卡面', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame(lifecycle('started'));
+    as.handleFrame(progressFrame());
+    const before = cardsFor(events, 'call_1').length;
+    as.handleFrame(progressFrame());
+    expect(cardsFor(events, 'call_1')).toHaveLength(before);
+    as.handleFrame(progressFrame({ resolvedModel: 'wb/new-model:max' }));
+    expect(cardsFor(events, 'call_1').at(-1)?.content?.subagent?.model).toBe('wb/new-model:max');
+    void adapter.dispose();
+  });
+
+  it('★ durationMs 按秒去重：同一秒内不重复发卡，跨秒更新 stats', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame(lifecycle('started'));
+    as.handleFrame(progressFrame({ durationMs: 100 }));
+    const before = cardsFor(events, 'call_1').length;
+    as.handleFrame(progressFrame({ durationMs: 900 }));
+    expect(cardsFor(events, 'call_1')).toHaveLength(before);
+    as.handleFrame(progressFrame({ durationMs: 1100 }));
+    expect(cardsFor(events, 'call_1').at(-1)?.content?.subagent?.stats?.totalDurationMs).toBe(1100);
+    void adapter.dispose();
+  });
+
+  it('★ 行未变的 300ms 尾沿不得重复发卡', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame(lifecycle('started'));
+    as.handleFrame(progressFrame());
+    const before = cardsFor(events, 'call_1').length;
+    as.handleFrame(progressFrame());
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    expect(cardsFor(events, 'call_1')).toHaveLength(before);
+    void adapter.dispose();
+  });
+
   it('subagent_event 的 toolcall_delta（工具入参 JSON）不得当正文进 transcript', () => {
     const { adapter, as, events } = makeAdapter();
     as.handleFrame(lifecycle('started'));

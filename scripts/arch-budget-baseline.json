@@ -76,9 +76,9 @@
       "bytes": 169979
     },
     "src/main/engine/omp/OmpAdapter.ts": {
-      "branches": 1208,
-      "statements": 2412,
-      "bytes": 237890
+      "branches": 1220,
+      "statements": 2442,
+      "bytes": 241824
     },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
       "branches": 693,
@@ -4298,7 +4298,7 @@
       "reason": "实测下降：branches 1093→1083, statements 2470→2466, bytes 313417→313286"
     },
     {
-      "date": "2026-11-04",
+      "date": "2026-11-05",
       "path": "src/main/engine/omp/OmpAdapter.ts",
       "action": "accept",
       "from": {
@@ -4311,7 +4311,23 @@
         "statements": 2412,
         "bytes": 237890
       },
-      "reason": "fix(omp): subagent progress line flutter - add _emitSig dedup field + emit guard (+1 branch/statement; +66 bytes)"
+      "reason": "fix(omp): subagent progress line flutter - add _emitSig dedup field + emit guard (+1 branch/+5 statements/+667 bytes)"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/main/engine/omp/OmpAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1208,
+        "statements": 2412,
+        "bytes": 237890
+      },
+      "to": {
+        "branches": 1220,
+        "statements": 2442,
+        "bytes": 241824
+      },
+      "reason": "fix(omp): progress line single-source + per-view sticky fallback + card emit dedupe (baseline 1208/2412/237890 -> 1220/2442/241824: +12 branches/+30 statements/+3934 bytes)"
     }
   ],
   "policyHistory": []
