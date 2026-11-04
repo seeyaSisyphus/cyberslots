@@ -302,6 +302,10 @@ export class FakePage {
   readonly uploadCalls: Array<{ selector?: string; files?: unknown }> = [];
   /** scroll_to_text 正反例共享记录；未命中也记录尝试后 reject。 */
   readonly scrollToTextCalls: Array<{ text: string; exact?: boolean }> = [];
+  readonly routeCalls: Array<{ url: Parameters<Page['route']>[0]; handler: Parameters<Page['route']>[1] }> = [];
+  readonly unrouteCalls: Array<{ url: Parameters<Page['unroute']>[0]; handler?: Parameters<Page['unroute']>[1] }> = [];
+  /** 仍在页面上的路由（unroute 按目标+handler 引用精确移除，与真实 Playwright 同口径）。 */
+  readonly liveRoutes: Array<{ url: Parameters<Page['route']>[0]; handler: Parameters<Page['route']>[1] }> = [];
   /** 归属上下文（Sessions / CdpApp 在 newPage 时回填）。 */
   ctx: FakeContext | undefined;
 
@@ -447,6 +451,41 @@ export class FakePage {
     if (this.gotoMode === 'hang') await new Promise<void>(() => {});
   }
 
+  route: Page['route'] = async (url, handler) => {
+    this.routeCalls.push({ url, handler });
+    this.liveRoutes.push({ url, handler });
+    return {
+      dispose: async () => {
+        await this.unroute(url, handler);
+      },
+      [Symbol.asyncDispose]: async () => {
+        await this.unroute(url, handler);
+      },
+    };
+  };
+
+  unroute: Page['unroute'] = async (url, handler) => {
+    this.unrouteCalls.push({ url, handler });
+    const index = this.liveRoutes.findIndex(
+      (entry) => entry.url === url && (handler === undefined || entry.handler === handler),
+    );
+    if (index >= 0) this.liveRoutes.splice(index, 1);
+  };
+
+  /**
+   * 派发一次页面请求到最近注册的存活 handler（等价真实 Playwright 的后注册先派发）。
+   *
+   * parity 边界（契约 204）：真实 `page.unroute` 移除当前 interceptor 时会把在途
+   * request 直接 `continue` 放行到网络；本替身不模拟这条（要模拟得让 fakeRoute 与
+   * Page 共享在途表）。因此「清理时在途请求不双发」不靠替身语义验证，而是靠
+   * dispatcher 的 `runtime.inFlight` + drain 断言（见 mockTools.test.ts H 段）。
+   */
+  async dispatchRoute(route: Parameters<Parameters<Page['route']>[1]>[0]): Promise<void> {
+    const entry = this.liveRoutes.at(-1);
+    if (!entry) throw new Error("fakePage: 没有存活的路由 handler");
+    await entry.handler(route, route.request());
+  }
+
   /** 永不 settle：waitAfterAction 的监听窗口自然超时放行（原手抄件语义）。 */
   waitForNavigation(): Promise<never> {
     return new Promise<never>(() => {});
@@ -531,7 +570,8 @@ export class FakePage {
 /**
  * 真实 `Page` 的公开面（spec §7.2 列表）：
  * `on` / `off` / `once` / `mainFrame` / `waitForLoadState` / `isClosed` /
- * `evaluate` / `url` / `title` / `close` / `setInputFiles` / `getByText`。
+ * `evaluate` / `url` / `title` / `close` / `setInputFiles` / `getByText` /
+ * `route` / `unroute`。
  *
  * 这是**手维护**的 Pick 面（类型级强断言，签名也必须兼容真实声明）；`goto` /
  * `screenshot` / `viewportSize` / `waitForSelector` / `mouse` / `keyboard` / `context` 等
@@ -558,6 +598,8 @@ export type PageParitySurface = Pick<
   | 'close'
   | 'setInputFiles'
   | 'getByText'
+  | 'route'
+  | 'unroute'
 >;
 
 type AssertAssignable<T extends U, U> = T;

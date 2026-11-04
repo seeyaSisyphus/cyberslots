@@ -1,0 +1,541 @@
+import type { Page, Route } from "playwright-core";
+
+import { log } from "../log/logger";
+import { sleep, withTimeout } from "../util/async";
+import { hostOf } from "./snapshotWire";
+import { textResult, type PageToolResult } from "./toolResult";
+import {
+  formatMockPattern,
+  isMockToolName,
+  matchesMockRequest,
+  MOCK_ROUTE_LIMITS,
+  mockResponseBodyBytes,
+  parseMockRouteArgs,
+  type MockAbortReason,
+  type MockPageRuntime,
+  type MockRequestHit,
+  type MockResponseStep,
+  type MockRouteBucket,
+  type MockRouteEntry,
+} from "./mockRouteSpec";
+
+
+const UNROUTE_TIMEOUT_MS = MOCK_ROUTE_LIMITS.unrouteTimeoutMs;
+const FETCH_REAL_TIMEOUT_MS = MOCK_ROUTE_LIMITS.fetchRealTimeoutMs;
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function mockToolErrorText(result: PageToolResult): string | undefined {
+  if (!result.isError) return undefined;
+  const first = result.content[0];
+  return first?.type === "text" ? first.text : "执行失败";
+}
+
+/** 可早退的 mock 工具（不建页、不 ensure、不弹审批）：`list_mocks` / 空清除 / 未命中规则。 */
+export function earlyMockToolResult(
+  tool: string,
+  ref: MockRouteBucket | undefined,
+  args: Record<string, unknown>,
+): PageToolResult | undefined {
+  if (tool === "list_mocks") return listMockRoutes(ref);
+  const known = ref?.mockRoutes ?? [];
+  if (tool === "clear_mocks") {
+    if (args.ruleId && !known.some((entry) => entry.id === args.ruleId)) {
+      return textResult(`未找到 Mock 规则：${String(args.ruleId)}`, true);
+    }
+    if (!args.ruleId && known.length === 0) return textResult("已清除 0 个 Mock 规则");
+    return undefined;
+  }
+  if (tool === "set_mock_enabled" && !known.some((entry) => entry.id === args.ruleId)) {
+    return textResult(`未找到 Mock 规则：${String(args.ruleId ?? "")}`, true);
+  }
+  return undefined;
+}
+
+/**
+ * 桶级重置（换页/关页/断连/会话回收）：**同步**摘除视图，再 best-effort 反注册 dispatcher。
+ *
+ * 同步性是硬要求：dispatcher handler 每次请求都重读 `ref.mockRoutes`，摘除后即便
+ * Playwright 侧 handler 还在（unroute 超时/失败），它也只会 `fallback()` 放行 ——
+ * 因此不存在「看不见却还在拦」的幽灵规则，也**绝不把失败项写回**（历史实现
+ * 回写 active=true 会造出「列表可见、实际不拦」的幽灵条目）。
+ */
+export function resetMockState(ref: MockRouteBucket): void {
+  for (const entry of ref.mockRoutes ?? []) entry.active = false;
+  ref.mockRoutes = undefined;
+  ref.mockHits = undefined;
+  const runtimes = ref.mockRuntimes;
+  ref.mockRuntimes = undefined;
+  if (runtimes) void unrouteRuntimes(runtimes);
+}
+
+async function unrouteRuntimes(runtimes: Map<Page, MockPageRuntime>): Promise<void> {
+  await Promise.all(
+    [...runtimes].map(async ([page, runtime]) => {
+      if (page.isClosed()) return;
+      try {
+        // 必须先等在途 handler 收尾：Playwright 移除当前 interceptor 会把在途
+        // 请求直接放行到真实网络，与 handler 里已发出的 route.fetch 叠加就是
+        // 二次真实请求（fetchReal 场景下会有重复副作用）。
+        await drainRuntime(runtime);
+        await withTimeout(
+          page.unroute(runtime.target, runtime.handler),
+          UNROUTE_TIMEOUT_MS,
+          "mock route unroute timed out",
+        );
+      } catch (error) {
+        // handler 已惰性化（规则数组已空），反注册失败不影响正确性，只留日志。
+        log.warn("browser", "mock dispatcher unroute failed", { reason: errorText(error) });
+      }
+    }),
+  );
+}
+
+/** 等在途 handler 收尾（上限 drainTimeoutMs），再摘路由 —— 否则真实请求会被重放第二次。 */
+async function drainRuntime(runtime: MockPageRuntime): Promise<void> {
+  const deadline = Date.now() + MOCK_ROUTE_LIMITS.drainTimeoutMs;
+  while (runtime.inFlight > 0 && Date.now() < deadline) await sleep(20);
+}
+
+function pruneClosedRoutes(ref: MockRouteBucket): MockRouteEntry[] {
+  const current = ref.mockRoutes ?? [];
+  const live = current.filter((entry) => {
+    const keep = !entry.page.isClosed();
+    if (!keep) entry.active = false;
+    return keep;
+  });
+  if (live.length !== current.length) ref.mockRoutes = live.length > 0 ? live : undefined;
+  const runtimes = ref.mockRuntimes;
+  if (runtimes) {
+    for (const page of [...runtimes.keys()]) if (page.isClosed()) runtimes.delete(page);
+    if (runtimes.size === 0) ref.mockRuntimes = undefined;
+  }
+  return live;
+}
+
+export async function clearMockRoutes(
+  ref: MockRouteBucket | undefined,
+  options: { ruleId?: string } = {},
+): Promise<{ cleared: number; failed: number; skippedClosed: number }> {
+  if (!ref) return { cleared: 0, failed: 0, skippedClosed: 0 };
+  const entries = ref.mockRoutes ?? [];
+  const targets = options.ruleId ? entries.filter((entry) => entry.id === options.ruleId) : entries;
+  if (targets.length === 0) return { cleared: 0, failed: 0, skippedClosed: 0 };
+  const removed = new Set(targets);
+  for (const entry of targets) entry.active = false;
+  const kept = entries.filter((entry) => !removed.has(entry));
+  ref.mockRoutes = kept.length > 0 ? kept : undefined;
+  const runtimes = ref.mockRuntimes;
+  let failed = 0;
+  let skippedClosed = 0;
+  for (const [page, runtime] of [...(runtimes ?? [])]) {
+    if (kept.some((entry) => entry.page === page)) continue;
+    if (page.isClosed()) {
+      runtimes?.delete(page);
+      skippedClosed++;
+      continue;
+    }
+    try {
+      await drainRuntime(runtime);
+      await withTimeout(
+        page.unroute(runtime.target, runtime.handler),
+        UNROUTE_TIMEOUT_MS,
+        "mock route unroute timed out",
+      );
+      // 只有真正摘掉才从表里删；失败保留 runtime，后续 reset/再清理还能重试。
+      runtimes?.delete(page);
+    } catch (error) {
+      failed++;
+      log.warn("browser", "mock dispatcher unroute failed", { reason: errorText(error) });
+    }
+  }
+  if (runtimes && runtimes.size === 0) ref.mockRuntimes = undefined;
+  return { cleared: targets.length, failed, skippedClosed };
+}
+
+export function listMockRoutes(ref: MockRouteBucket | undefined): PageToolResult {
+  const entries = (ref?.mockRoutes ?? []).filter((entry) => !entry.page.isClosed());
+  const mocks = entries.map((entry) => ({
+    ruleId: entry.id,
+    urlPattern: formatMockPattern(entry.urlPattern),
+    method: entry.config.match.method,
+    requestHeaderNames: Object.keys(entry.config.match.headers),
+    requestBodyChars: entry.config.match.body?.length,
+    requestBodyContainsChars: entry.config.match.bodyContains?.length,
+    resourceType: entry.config.match.resourceType,
+    steps: entry.config.steps.map((step) => ({
+      // fail 步骤没有响应体/状态码：以前这里固定显示 200，读起来像成功响应。
+      statusCode: step.fail ? undefined : step.statusCode ?? (entry.config.fetchReal ? undefined : 200),
+      fail: step.fail,
+      headerNames: Object.keys(step.headers),
+      bodyBytes: mockResponseBodyBytes(step),
+      delayMs: step.delayMs,
+    })),
+    sequenceIndex: entry.sequenceIndex,
+    times: entry.config.times,
+    remainingTimes: entry.remainingTimes,
+    fetchReal: entry.config.fetchReal,
+    enabled: entry.enabled,
+    active: entry.active,
+    currentPage: ref?.page === entry.page,
+    hitCount: entry.hitCount,
+    lastHitAt: entry.lastHitAt,
+  }));
+  // 紧凑 JSON（无缩进）：最坏 50 规则 × 10 步 ≈ 25KB，不值得为只读列举走落盘。
+  return textResult(JSON.stringify({ mocks, count: mocks.length }));
+}
+
+function responseBody(step: MockResponseStep): string | Buffer | undefined {
+  if (step.bodyBase64 !== undefined) return Buffer.from(step.bodyBase64, "base64");
+  return step.body;
+}
+
+/**
+ * 真实响应是否可安全改写（fetchReal 的硬闸）。
+ *
+ * 诚实口径：`route.fetch()` 在 Playwright 侧**必然整包缓冲**，没有大小上限选项，
+ * 所以这里只能在 fetch resolve 之后判 —— 8MB 闸省掉的是「我们这层再复制一份」，
+ * 不是「完全不驻留」。真的 SSE/长连接会在 fetch 阶段挂到超时（→ abort failed），
+ * 走不到这里；本函数只兜「响应头声明 text/event-stream 但已经结束」的形态。
+ */
+function realResponseRejection(headers: Record<string, string>): string | undefined {
+  const type = (headers["content-type"] ?? "").toLowerCase();
+  if (type.includes("text/event-stream")) return "event-stream";
+  const length = Number(headers["content-length"]);
+  if (Number.isFinite(length) && length > MOCK_ROUTE_LIMITS.fetchRealMaxBytes) return "too-large";
+  return undefined;
+}
+
+/** 覆盖头与真实头合并（统一小写键：`Content-Length` 一类大写写法也要能被删除）。 */
+function mergeHeaders(
+  real: Record<string, string>,
+  override: Record<string, string>,
+): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const [key, value] of Object.entries(real)) headers[key.toLowerCase()] = value;
+  for (const [key, value] of Object.entries(override)) headers[key.toLowerCase()] = value;
+  return headers;
+}
+
+/** 替换 body 时必须删掉长度/编码类头：Playwright 不会重算已存在的 content-length。 */
+function stripLengthHeaders(headers: Record<string, string>): void {
+  delete headers["content-length"];
+  delete headers["content-encoding"];
+  delete headers["transfer-encoding"];
+}
+
+async function abortQuietly(route: Route, reason: MockAbortReason): Promise<void> {
+  try {
+    await route.abort(reason);
+  } catch {
+    /* 页面已关闭或请求已结束 */
+  }
+}
+
+/** 投递结果：`skipped` = 请求被放回真实网络（规则已失效/不适用），不计命中。 */
+type MockDelivery = "delivered" | "aborted" | "skipped" | "failed";
+
+async function deliverMockStep(
+  route: Route,
+  entry: MockRouteEntry,
+  step: MockResponseStep,
+): Promise<MockDelivery> {
+  if (step.fail) {
+    await route.abort(step.fail);
+    return "aborted";
+  }
+  if (step.delayMs > 0) await sleep(step.delayMs);
+  if (!entry.active) {
+    // 规则已被清除：把请求交回下一条规则/真实网络（abort 会让页面莫名失败）。
+    await route.fallback();
+    return "skipped";
+  }
+  const body = responseBody(step);
+  const patched = body !== undefined || step.statusCode !== undefined || Object.keys(step.headers).length > 0;
+  if (entry.config.fetchReal && !patched) {
+    // 无任何覆盖：直接放行真实请求（零缓冲、零重放）。
+    await route.continue();
+    return "delivered";
+  }
+  if (!entry.config.fetchReal) {
+    await route.fulfill({ status: step.statusCode ?? 200, headers: step.headers, body: body ?? "" });
+    return "delivered";
+  }
+  const response = await route.fetch({ maxRedirects: 0, timeout: FETCH_REAL_TIMEOUT_MS });
+  try {
+    const rejection = realResponseRejection(response.headers());
+    if (rejection) {
+      log.warn("browser", "mock fetchReal rejected real response", { ruleId: entry.id, reason: rejection });
+      await abortQuietly(route, "blockedbyresponse");
+      return "aborted";
+    }
+    const headers = mergeHeaders(response.headers(), step.headers);
+    if (body !== undefined) stripLengthHeaders(headers);
+    await route.fulfill({
+      response,
+      status: step.statusCode ?? response.status(),
+      headers,
+      ...(body !== undefined ? { body } : {}),
+    });
+    // 凭据级副作用留痕：fetchReal 会用浏览器 Cookie 重放真实请求，事后必须能从日志
+    // 追到「哪条规则、哪个主机、什么方法/状态」。只记主机，不记 URL/正文/头值。
+    log.info("browser", "mock route replayed real request", {
+      ruleId: entry.id,
+      method: route.request().method(),
+      host: hostOf(route.request().url()),
+      status: step.statusCode ?? response.status(),
+    });
+    return "delivered";
+  } finally {
+    // 不 dispose 会按响应体积线性驻留内存（实测 20MB×5 轮 +144MB）。
+    await response.dispose().catch(() => undefined);
+  }
+}
+
+function recordMockHit(
+  ref: MockRouteBucket,
+  entry: MockRouteEntry,
+  route: Route,
+  stepIndex: number,
+  startedAt: number,
+): void {
+  const request = route.request();
+  const hit: MockRequestHit = {
+    ruleId: entry.id,
+    method: request.method(),
+    url: request.url(),
+    // 与 WebNetworkEntry.ts（请求开始时刻）同源：用匹配时刻而不是投递完成时刻，
+    // 否则 delayMs>1s / 慢 fetchReal 会让 get_network 的 1s 窗口漏标 mocked。
+    ts: startedAt,
+    hitCount: entry.hitCount,
+    stepIndex,
+  };
+  const hits = ref.mockHits ?? [];
+  hits.push(hit);
+  if (hits.length > MOCK_ROUTE_LIMITS.hitHistoryMax) hits.splice(0, hits.length - MOCK_ROUTE_LIMITS.hitHistoryMax);
+  ref.mockHits = hits;
+}
+
+async function matchEntry(entry: MockRouteEntry, route: Route): Promise<boolean> {
+  try {
+    const request = route.request();
+    if (!entry.matcher(new URL(request.url()))) return false;
+    const headers = Object.keys(entry.config.match.headers).length > 0
+      ? await request.allHeaders()
+      : request.headers();
+    return matchesMockRequest(entry.config.match, {
+      method: request.method(),
+      headers,
+      postData: request.postData() ?? "",
+      resourceType: request.resourceType(),
+    });
+  } catch (error) {
+    log.warn("browser", "mock route match failed", { ruleId: entry.id, reason: errorText(error) });
+    return false;
+  }
+}
+
+/** dispatcher 主循环：后注册的规则优先（等价于旧的 route fallback 链），无关请求 fallback 到网络。 */
+async function dispatchRoute(ref: MockRouteBucket, page: Page, route: Route): Promise<void> {
+  const entries = ref.mockRoutes ?? [];
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index];
+    if (!entry || !entry.active || entry.page !== page) continue;
+    if (!entry.enabled || entry.remainingTimes === 0) continue;
+    const startedAt = Date.now();
+    if (!(await matchEntry(entry, route))) continue;
+    // matchEntry 可能 await request.allHeaders()：预算判定与扣减必须回到同一同步块，
+    // 否则并发请求会同时通过 remainingTimes 检查并把预算扣成负数。
+    if (!entry.active || !entry.enabled || entry.remainingTimes === 0) continue;
+    if (entry.remainingTimes !== undefined) {
+      entry.remainingTimes = Math.max(0, entry.remainingTimes - 1);
+      if (entry.remainingTimes === 0) entry.enabled = false;
+    }
+    const stepIndex = entry.sequenceIndex;
+    const step = entry.config.steps[Math.min(stepIndex, entry.config.steps.length - 1)]!;
+    entry.sequenceIndex = Math.min(stepIndex + 1, entry.config.steps.length - 1);
+    let outcome: MockDelivery;
+    try {
+      outcome = await deliverMockStep(route, entry, step);
+    } catch (error) {
+      log.warn("browser", "mock route handler failed", { ruleId: entry.id, reason: errorText(error) });
+      await abortQuietly(route, "failed");
+      outcome = "failed";
+    }
+    // 只有真的交付/按规则中止才记账：被清理打断而 fallback 的请求走了真实网络，
+    // handler 自身抛错（如 fetch 失败）也没兑现任何 mock —— 记一条「已 mock 命中」
+    // 会让命中计数与 get_network 的 mocked 投影双双说谎。
+    if (outcome === "skipped" || outcome === "failed") return;
+    entry.hitCount++;
+    entry.lastHitAt = startedAt;
+    recordMockHit(ref, entry, route, stepIndex, startedAt);
+    return;
+  }
+  await route.fallback().catch((error: unknown) => {
+    log.warn("browser", "mock dispatcher fallback failed", { reason: errorText(error) });
+  });
+}
+
+/** 页面惰性安装 dispatcher：一条 route + 活规则数组（spec §2）。 */
+async function installRuntime(ref: MockRouteBucket, page: Page): Promise<MockPageRuntime | undefined> {
+  const runtimes = ref.mockRuntimes ?? new Map<Page, MockPageRuntime>();
+  const existing = runtimes.get(page);
+  if (existing) return existing;
+  const runtime: MockPageRuntime = {
+    target: () => true,
+    inFlight: 0,
+    handler: async (route) => {
+      runtime.inFlight++;
+      try {
+        await dispatchRoute(ref, page, route);
+      } finally {
+        runtime.inFlight--;
+      }
+    },
+  };
+  try {
+    await withTimeout(
+      page.route(runtime.target, runtime.handler),
+      MOCK_ROUTE_LIMITS.routeInstallTimeoutMs,
+      "mock route install timed out",
+    );
+  } catch (error) {
+    log.warn("browser", "mock dispatcher install failed", { reason: errorText(error) });
+    // Playwright 先入表再 await 通道：超时也可能已挂上 handler，补偿反注册。
+    await page.unroute(runtime.target, runtime.handler).catch(() => undefined);
+    return undefined;
+  }
+  ref.mockRuntimes = runtimes;
+  runtimes.set(page, runtime);
+  return runtime;
+}
+
+async function dropRuntimeIfUnused(ref: MockRouteBucket, page: Page): Promise<void> {
+  if ((ref.mockRoutes ?? []).some((entry) => entry.page === page)) return;
+  const runtimes = ref.mockRuntimes;
+  const runtime = runtimes?.get(page);
+  if (!runtimes || !runtime) return;
+  if (page.isClosed()) {
+    runtimes.delete(page);
+    if (runtimes.size === 0) ref.mockRuntimes = undefined;
+    return;
+  }
+  try {
+    await drainRuntime(runtime);
+    await withTimeout(
+      page.unroute(runtime.target, runtime.handler),
+      UNROUTE_TIMEOUT_MS,
+      "mock route unroute timed out",
+    );
+    runtimes.delete(page);
+    if (runtimes.size === 0) ref.mockRuntimes = undefined;
+  } catch (error) {
+    log.warn("browser", "mock dispatcher unroute failed", { reason: errorText(error) });
+  }
+}
+
+export async function runMockTool(
+  sessionId: string,
+  ref: MockRouteBucket,
+  page: Page | undefined,
+  tool: string,
+  args: Record<string, unknown>,
+  isCurrent: () => boolean,
+): Promise<PageToolResult> {
+  if (!isMockToolName(tool)) return textResult(`未实现的工具：${tool}`, true);
+  if (tool === "list_mocks") return listMockRoutes(ref);
+  if (tool === "set_mock_enabled") {
+    const entry = ref.mockRoutes?.find((item) => item.id === args.ruleId && !item.page.isClosed());
+    if (!entry) return textResult(`未找到 Mock 规则：${String(args.ruleId ?? "")}`, true);
+    entry.enabled = args.enabled === true;
+    if (entry.enabled && entry.remainingTimes === 0) {
+      // 预算耗尽的规则重新启用 = 开新一轮（次数与序列位置一并归零）。
+      entry.remainingTimes = entry.config.times;
+      entry.sequenceIndex = 0;
+    }
+    return textResult(
+      JSON.stringify({ ruleId: entry.id, enabled: entry.enabled, remainingTimes: entry.remainingTimes }),
+    );
+  }
+  if (tool === "clear_mocks") {
+    const result = await clearMockRoutes(ref, {
+      ...(typeof args.ruleId === "string" ? { ruleId: args.ruleId } : {}),
+    });
+    log.info("browser", "mock routes cleared", { sessionId, ...result });
+    if (result.cleared === 0) return textResult(`未找到 Mock 规则：${String(args.ruleId ?? "")}`, true);
+    const skipped = result.skippedClosed > 0 ? `，${result.skippedClosed} 个页面已关闭` : "";
+    if (result.failed > 0) {
+      return textResult(
+        `已清除 ${result.cleared} 个 Mock 规则，${result.failed} 个页面路由反注册失败（规则已失效，可重试）${skipped}`,
+        true,
+      );
+    }
+    return textResult(`已清除 ${result.cleared} 个 Mock 规则${skipped}`);
+  }
+
+  const parsed = parseMockRouteArgs(args);
+  if (!parsed.ok) return textResult(parsed.error, true);
+  if (!page) return textResult("mock_route 需要活动页面", true);
+  const { urlPattern, matcher, config } = parsed.value;
+  const bucket = pruneClosedRoutes(ref);
+  ref.mockRoutes = bucket;
+  const previousIndex = parsed.value.ruleId ? bucket.findIndex((entry) => entry.id === parsed.value.ruleId) : -1;
+  const previous = previousIndex >= 0 ? bucket[previousIndex] : undefined;
+  if (!previous && bucket.length >= MOCK_ROUTE_LIMITS.maxPerSession) {
+    if (bucket.length === 0) ref.mockRoutes = undefined;
+    return textResult(`每个会话最多注册 ${MOCK_ROUTE_LIMITS.maxPerSession} 个 Mock 路由`, true);
+  }
+  let id = parsed.value.ruleId ?? "";
+  if (!id) {
+    do {
+      id = `mock-${(ref.nextMockRouteId = (ref.nextMockRouteId ?? 0) + 1)}`;
+    } while (bucket.some((entry) => entry.id === id));
+  }
+
+  const runtime = await installRuntime(ref, page);
+  if (!runtime) {
+    if (bucket.length === 0 && ref.mockRoutes === bucket) ref.mockRoutes = undefined;
+    return textResult("注册 Mock 路由失败：页面已关闭或路由注册被拒绝；原规则未改动", true);
+  }
+  if (ref.page !== page || page.isClosed() || !isCurrent()) {
+    await dropRuntimeIfUnused(ref, page);
+    if (bucket.length === 0 && ref.mockRoutes === bucket) ref.mockRoutes = undefined;
+    return textResult("会话或页面已变化，新 Mock 路由未保留", true);
+  }
+
+  // installRuntime 最多等 5s：期间 resetMockState/clearMockRoutes 可能已把桶清空或替换。
+  // 绝不能把 await 前的快照写回（否则被清掉的规则会以 active=false 的幽灵条目复活）。
+  const live = ref.mockRoutes ?? [];
+  const stalePrevious = previous
+    ? live.findIndex((item) => item.id === previous.id)
+    : -1;
+  if (stalePrevious >= 0) {
+    live[stalePrevious]!.active = false;
+    live.splice(stalePrevious, 1);
+  }
+  const entry: MockRouteEntry = {
+    id,
+    page,
+    urlPattern,
+    matcher,
+    config,
+    active: true,
+    enabled: true,
+    hitCount: 0,
+    sequenceIndex: 0,
+    ...(config.times !== undefined ? { remainingTimes: config.times } : {}),
+  };
+  live.push(entry);
+  ref.mockRoutes = live;
+  log.info("browser", "mock route registered", {
+    sessionId,
+    ruleId: entry.id,
+    patternChars: urlPattern.length,
+    steps: config.steps.length,
+    fetchReal: config.fetchReal,
+    times: config.times,
+  });
+  return textResult(`已注册 Mock 规则 ${entry.id}：${formatMockPattern(urlPattern)}（steps: ${config.steps.length}）`);
+}

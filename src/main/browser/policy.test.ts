@@ -32,9 +32,10 @@ import {
 } from './policy';
 
 describe('工具清单与分级元数据', () => {
-    it('二十八个原语齐备且每个都带 tier', () => {
+    it('三十二个原语齐备且每个都带 tier', () => {
     const names = BROWSER_TOOLS.map((t) => t.name).sort();
     expect(names).toEqual([
+      'clear_mocks',
       'click',
       'click_at',
       'close_page',
@@ -51,7 +52,9 @@ describe('工具清单与分级元数据', () => {
       'go_back',
       'go_forward',
       'hover',
+      'list_mocks',
       'list_pages',
+      'mock_route',
       'navigate_page',
       'new_page',
       'press_key',
@@ -59,6 +62,7 @@ describe('工具清单与分级元数据', () => {
       'scroll_page',
       'scroll_to_text',
       'select_page',
+      'set_mock_enabled',
       'snapshot',
       'take_screenshot',
       'upload_file',
@@ -72,6 +76,7 @@ describe('工具清单与分级元数据', () => {
     expect(toolDef('find')!.tier).toBe('read');
     expect(toolDef('take_screenshot')!.tier).toBe('read');
     expect(toolDef('list_pages')!.tier).toBe('read');
+    expect(toolDef('list_mocks')!.tier).toBe('read');
     expect(toolDef('select_page')!.tier).toBe('read');
     expect(toolDef('navigate_page')!.tier).toBe('navigate');
     expect(toolDef('hover')!.tier).toBe('read');
@@ -80,7 +85,7 @@ describe('工具清单与分级元数据', () => {
       expect(toolDef('get_console_errors')!.tier).toBe('read');
       expect(toolDef('get_network_errors')!.tier).toBe('read');
       for (const n of ['get_console', 'get_network', 'get_storage']) expect(toolDef(n)!.tier).toBe('inspect');
-    for (const n of ['click', 'click_at', 'fill', 'fill_form', 'scroll_page', 'scroll_to_text', 'evaluate_script', 'go_back', 'go_forward', 'reload', 'new_page', 'close_page', 'press_key', 'upload_file']) {
+    for (const n of ['click', 'click_at', 'fill', 'fill_form', 'scroll_page', 'scroll_to_text', 'evaluate_script', 'go_back', 'go_forward', 'reload', 'new_page', 'close_page', 'press_key', 'upload_file', 'mock_route', 'clear_mocks', 'set_mock_enabled']) {
       expect(toolDef(n)!.tier).toBe('write');
     }
   });
@@ -112,6 +117,238 @@ describe('工具清单与分级元数据', () => {
     expect(validateArgs(toolDef('get_storage')!, { keys: ['token'] })).toBeUndefined();
   });
 
+
+describe('网络 Mock 工具策略', () => {
+  it('mock_route 默认档逐次审批且无会话记忆；免审批档只放行静态改写', () => {
+    // 变异点：requiresPerCallApproval 不带 mode（退回「恒审批」）→ 后两条 allow 断言红；
+    // 反过来无条件放行 → 前两条 approve 断言红；删掉 AnyTier 门 → 凭据级断言红。
+    for (const mode of [undefined, 'default'] as const) {
+      expect(decideGate(toolDef('mock_route')!, { urlPattern: '*' }, [], mode)).toEqual({
+        decision: 'approve',
+        reason: '拦截并改写网络响应必须经用户逐次审批',
+      });
+    }
+    for (const mode of ['auto', 'yolo'] as const) {
+      // 免审批档：纯静态改写（body/status/sequence/二进制）直通
+      expect(decideGate(toolDef('mock_route')!, { urlPattern: '*' }, [], mode)).toEqual({
+        decision: 'allow',
+      });
+      expect(
+        decideGate(toolDef('mock_route')!, { urlPattern: '*', statusCode: 500, body: 'x' }, [], mode)
+          .decision,
+      ).toBe('allow');
+      expect(
+        decideGate(
+          toolDef('mock_route')!,
+          { urlPattern: '*', sequence: [{ statusCode: 401 }, { statusCode: 200 }] },
+          [],
+          mode,
+        ).decision,
+      ).toBe('allow');
+      // 但「携带浏览器 Cookie 重放真实请求」与「写 Set-Cookie」超出页面 JS 能力面，
+      // 任何档位都逐次审批（Playwright 会补 ACAO/ACAC，页面因此能读跨域真实响应）
+      expect(
+        decideGate(toolDef('mock_route')!, { urlPattern: '*', fetchReal: true }, [], mode).decision,
+      ).toBe('approve');
+      expect(
+        decideGate(toolDef('mock_route')!, { urlPattern: '*', headers: { 'Set-Cookie': 'a=1' } }, [], mode)
+          .decision,
+      ).toBe('approve');
+      expect(
+        decideGate(
+          toolDef('mock_route')!,
+          { urlPattern: '*', sequence: [{ statusCode: 200 }, { headers: { 'set-cookie': 'a=1' } }] },
+          [],
+          mode,
+        ).decision,
+      ).toBe('approve');
+    }
+    // plan 期间不直通：即使 yolo 也回落到逐次审批
+    expect(decideGate(toolDef('mock_route')!, { urlPattern: '*' }, [], 'yolo', true).decision).toBe(
+      'approve',
+    );
+    // 读出方向的安全底线不受档位影响：yolo 下 localStorage 值仍逐次审批
+    expect(
+      decideGate(toolDef('get_storage')!, { values: true, keys: ['token'] }, [], 'yolo').decision,
+    ).toBe('approve');
+    expect(grantKey('s1', toolDef('mock_route')!, { urlPattern: '*' })).toBeUndefined();
+    expect(grantKey('s1', toolDef('mock_route')!, { urlPattern: '*', fetchReal: true })).toBeUndefined();
+    expect(grantKey('s1', toolDef('clear_mocks')!, {})).toBe('s1|tool:clear_mocks');
+    expect(decideGate(toolDef('list_mocks')!, {}, []).decision).toBe('allow');
+  });
+
+  it('参数预校验拒绝无效失败码与响应冲突，接受合法规则', () => {
+    expect(validateArgs(toolDef('mock_route')!, { urlPattern: '*', fail: 'cancelled' })).toContain('fail');
+    expect(validateArgs(toolDef('mock_route')!, { urlPattern: '*', fail: 'failed', body: 'x' })).toContain('不能');
+    expect(validateArgs(toolDef('mock_route')!, { urlPattern: '*', statusCode: 199 })).toContain('200-599');
+    expect(validateArgs(toolDef('mock_route')!, { urlPattern: 'https://example.com/*', body: '{}' })).toBeUndefined();
+  });
+
+  it('ruleId 管理、序列参数校验与摘要', () => {
+    expect(validateArgs(toolDef('set_mock_enabled')!, { ruleId: 'bad id', enabled: true })).toContain('ruleId');
+    expect(validateArgs(toolDef('set_mock_enabled')!, { ruleId: 'ok', enabled: 'yes' })).toContain('布尔');
+    expect(validateArgs(toolDef('clear_mocks')!, { ruleId: 'bad id' })).toContain('ruleId');
+    expect(validateArgs(toolDef('clear_mocks')!, { ruleId: 'ok' })).toBeUndefined();
+    const sequence = summarizeArgs('mock_route', {
+      urlPattern: '/auth',
+      method: 'post',
+      sequence: [{ statusCode: 401 }, { statusCode: 200 }],
+      fetchReal: true,
+    });
+    expect(sequence).toContain('POST');
+    expect(sequence).toContain('2 步响应');
+    // fetchReal 的 sequence 也必须披露「真实请求会被重发一次」（审批面知情同意的硬要求）
+    expect(sequence).toContain('真实响应改写');
+    expect(sequence).toContain('重发一次真实请求');
+    // 失败步数如实计数：fail 步骤不是「200 成功响应」
+    expect(
+      summarizeArgs('mock_route', {
+        urlPattern: '/auth',
+        sequence: [{ fail: 'timedout' }, { statusCode: 200 }],
+      }),
+    ).toContain('其中 1 步为失败');
+    expect(summarizeArgs('set_mock_enabled', { ruleId: 'r', enabled: false })).toBe('暂停 Mock 规则 r');
+    expect(summarizeArgs('clear_mocks', { ruleId: 'r' })).toBe('删除 Mock 规则 r');
+  });
+
+  it('审批与审计摘要披露规则/状态/正文长度，但不泄漏正文或 URL 密钥', () => {
+    const summary = approvalSummary('mock_route', {
+      urlPattern: 'https://example.com/api?token=secret-query',
+      statusCode: 503,
+      headers: { 'content-type': 'application/json' },
+      body: '{"password":"secret-body"}',
+      delayMs: 20,
+    });
+    expect(summary).toContain('503');
+    expect(summary).toContain('body 26 字符');
+    expect(summary).toContain('延迟 20ms');
+    expect(summary).toContain('headers: content-type');
+    expect(summary).not.toContain('secret-body');
+    expect(summary).not.toContain('secret-query');
+    const failed = summarizeArgs('mock_route', { urlPattern: '/api/\\d+/i', fail: 'timedout' });
+    expect(failed).toContain('/api/');
+    expect(failed).toContain('timedout');
+    const wildcard = summarizeArgs('mock_route', { urlPattern: '*.example.com/api?token=secret-wild' });
+    expect(wildcard).not.toContain('secret-wild');
+    expect(summarizeArgs('list_mocks', {})).toBe('列出 Mock 路由');
+    expect(summarizeArgs('clear_mocks', {})).toBe('清除全部 Mock 路由');
+  });
+
+  it('mock_route 的 urlPattern 描述明示新文法：完整 URL / /路径 / *通配，regex 已不支持', () => {
+    // 变异点：描述退回「regex/glob supported」或删掉非法 pattern 拒绝口径 → 本用例红。
+    const props = (toolDef('mock_route')!.inputSchema as {
+      properties: Record<string, { description?: string }>;
+    }).properties;
+    const description = props.urlPattern?.description ?? '';
+    expect(description).toMatch(/starting with \*/);
+    expect(description).toMatch(/no longer supported/i);
+    expect(description).toMatch(/rejected/i);
+    // 执行面与描述同源：`/api/i` 现在是路径（合法），`api*` 不再被当作 glob 放行。
+    expect(validateArgs(toolDef('mock_route')!, { urlPattern: '/api/i' })).toBeUndefined();
+    expect(validateArgs(toolDef('mock_route')!, { urlPattern: 'api*' })).toContain('urlPattern');
+  });
+
+  it('fetchReal 审批理由披露「重发一次」的方法与次数（GET 也有副作用，不再限制 method）', () => {
+    // 变异点：mockGateReason 对 fetchReal 仍返回无重发披露的旧文案 → 本用例红。
+    const gate = decideGate(
+      toolDef('mock_route')!,
+      { urlPattern: '/api', fetchReal: true, method: 'post', times: 3 },
+      [],
+      'default',
+    );
+    expect(gate.decision).toBe('approve'); // 默认档逐次审批
+    if (gate.decision !== 'approve') throw new Error('expected approve');
+    expect(gate.reason).toContain('POST');
+    expect(gate.reason).toContain('3 次');
+    expect(gate.reason).toContain('重发');
+
+    const bare = decideGate(toolDef('mock_route')!, { urlPattern: '*', fetchReal: true }, [], 'default');
+    expect(bare.decision).toBe('approve');
+    if (bare.decision !== 'approve') throw new Error('expected approve');
+    expect(bare.reason).toContain('任意方法');
+    expect(bare.reason).toContain('不限次数');
+
+    // 免审批档也照样逐次审批：route.fetch 由主进程带浏览器 Cookie 重放真实请求，
+    // Playwright 又自动补 ACAO/ACAC，页面因此能读跨域真实响应 —— 这是
+    // evaluate_script/navigate 不可达的数据外带路径。
+    const yolo = decideGate(toolDef('mock_route')!, { urlPattern: '*', fetchReal: true }, [], 'yolo');
+    expect(yolo.decision).toBe('approve');
+    if (yolo.decision !== 'approve') throw new Error('expected approve');
+    expect(yolo.reason).toContain('携带浏览器 Cookie');
+  });
+
+  it('Set-Cookie 规则任何档位都逐次审批，审批理由披露可覆盖真实 Cookie', () => {
+    // 变异点：删掉 mockRouteRequiresApprovalAnyTier 里的 set-cookie 分支 → allow 断言红；
+    // 理由退回通用文案 → 「Set-Cookie」断言红。
+    for (const mode of [undefined, 'default', 'auto', 'yolo'] as const) {
+      const gate = decideGate(
+        toolDef('mock_route')!,
+        { urlPattern: '*', headers: { 'set-cookie': 'sid=1; HttpOnly' } },
+        [],
+        mode,
+      );
+      expect(gate.decision).toBe('approve');
+      if (gate.decision !== 'approve') throw new Error('expected approve');
+      expect(gate.reason).toContain('Set-Cookie');
+      expect(gate.reason).toContain('真实站点的 Cookie');
+    }
+    // 大小写不敏感，且 sequence 步内的 set-cookie 同样生效
+    expect(
+      decideGate(
+        toolDef('mock_route')!,
+        { urlPattern: '*', sequence: [{ statusCode: 200 }, { headers: { 'Set-Cookie': 'a=1' } }] },
+        [],
+        'yolo',
+      ).decision,
+    ).toBe('approve');
+  });
+
+  it('fetchReal 摘要用「真实状态/真实正文」口径，不假装 200 / 0 字符；显式覆盖时回到显式值', () => {
+    // 变异点：statusCode 缺省默认回 200、body 缺省回 0 字符 → 前两条断言红。
+    const real = summarizeArgs('mock_route', { urlPattern: '/api', fetchReal: true });
+    expect(real).toContain('真实状态');
+    expect(real).toContain('真实正文');
+    expect(real).not.toContain('→ 200');
+    expect(real).not.toContain('body 0 字符');
+
+    const patched = summarizeArgs('mock_route', {
+      urlPattern: '/api',
+      fetchReal: true,
+      statusCode: 201,
+      body: 'x',
+    });
+    expect(patched).toContain('201');
+    expect(patched).toContain('body 1 字符');
+    expect(patched).not.toContain('真实状态');
+  });
+
+  it('sequence 摘要：fetchReal 披露重发；失败步数如实计数且不虚报', () => {
+    // 变异点：sequence 分支漏掉 real / failText → 对应用例红。
+    const withReal = summarizeArgs('mock_route', {
+      urlPattern: '/auth',
+      sequence: [{ statusCode: 401 }, { statusCode: 200 }],
+      fetchReal: true,
+    });
+    expect(withReal).toContain('2 步响应');
+    expect(withReal).toContain('真实响应改写');
+    expect(withReal).toContain('重发一次真实请求');
+    expect(withReal).not.toContain('失败');
+
+    const withFail = summarizeArgs('mock_route', {
+      urlPattern: '/auth',
+      sequence: [{ fail: 'timedout' }, { statusCode: 200 }],
+    });
+    expect(withFail).toContain('其中 1 步为失败');
+    expect(withFail).not.toContain('真实响应改写');
+  });
+
+  it('list_mocks 的未知参数在 validateArgs 预校验阶段被拒（与 schema additionalProperties=false 同源）', () => {
+    // 变异点：validateArgs 漏接 validateMockListArgs → 未知键一路带到执行面 → 本用例红。
+    expect(validateArgs(toolDef('list_mocks')!, {})).toBeUndefined();
+    expect(validateArgs(toolDef('list_mocks')!, { limit: 10 })).toContain('未知');
+    expect(validateArgs(toolDef('list_mocks')!, { ruleId: 'r' })).toContain('未知');
+  });
+});
 
 describe('navigate 域名白名单', () => {
   const wl = ['example.com', '*.foo.bar'];

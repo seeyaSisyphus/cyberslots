@@ -4,8 +4,10 @@
  *
  * 边界：本模块**只做纯整形**（切片 + 脱敏 + 截断 + JSON 序列化），入参是
  * `agentDebugSnapshot` / `agentStorageSnapshot` 的结构化快照与（includeBody 时）
- * 已取到的正文；采集、取体、落盘、日志、错误文案的接线全部留在 BrowserService。
- * 零 electron、零 playwright、零 fs —— 可直接单测（不需要 Chrome）。
+ * 已取到的正文；采集/取体/落盘/日志/错误文案的接线在 `consoleTool.ts` /
+ * `networkTool.ts` / `storageTool.ts` 三个工具叶子里（本模块不持有宿主）。
+ * 零 electron、零 playwright、零 fs —— 可直接单测（不需要 Chrome）；
+ * 唯一外部依赖是 `./policy` 的脱敏原语与 `BUDGET` 常量。
  *
  * 脱敏单一真源是 `./policy` 的 `redactUrlForTool` / `redactHeaders` /
  * `redactTextUrls` / `redactPostDataLike` / `truncate`：本模块只调用，不复制规则；
@@ -13,6 +15,7 @@
  */
 
 import type { WebConsoleEntry, WebNetworkEntry } from "@shared/webBrowser";
+import type { MockRequestHit } from "./mockRouteSpec";
 
 import {
   BUDGET,
@@ -126,6 +129,28 @@ export function formatConsoleResult(
   };
 }
 
+const MOCK_HIT_MATCH_WINDOW_MS = 1_000;
+
+export function mockHitForNetworkEntry(
+  entry: Pick<WebNetworkEntry, "method" | "url" | "ts">,
+  hits: readonly MockRequestHit[] | undefined,
+  consumed?: Set<MockRequestHit>,
+): MockRequestHit | undefined {
+  let nearest: MockRequestHit | undefined;
+  let nearestDelta = MOCK_HIT_MATCH_WINDOW_MS + 1;
+  for (const hit of hits ?? []) {
+    if (consumed?.has(hit)) continue;
+    if (hit.method.toUpperCase() !== entry.method.toUpperCase() || hit.url !== entry.url) continue;
+    const delta = Math.abs(hit.ts - entry.ts);
+    if (delta <= MOCK_HIT_MATCH_WINDOW_MS && delta < nearestDelta) {
+      nearest = hit;
+      nearestDelta = delta;
+    }
+  }
+  if (nearest) consumed?.add(nearest);
+  return nearest;
+}
+
 /** network 缓冲 → agent JSON：取最近 limit 条；URL/头/postData 脱敏。
  *  `includeBody` 时逐条挂 `body`（base64 就地解码 + 行内密钥掩码 + URL 脱敏 + 按 BUDGET 截断）
  *  或 `bodyUnavailable`（取体失败/未提供的原因文案，统一走 redactErrorEntry 出口）。 */
@@ -134,8 +159,10 @@ export function formatNetworkResult(
   limit: number,
   includeBody: boolean,
   bodies?: ReadonlyMap<string, NetworkBodyOutcome> | null,
+  mockHits?: readonly MockRequestHit[],
 ): DataToolOutput {
   const entries: Array<Record<string, unknown>> = [];
+  const consumedHits = new Set<MockRequestHit>();
   for (const e of snap.network.slice(-limit)) {
     const entry: Record<string, unknown> = {
       id: e.id,
@@ -150,6 +177,13 @@ export function formatNetworkResult(
       bodyTruncated: e.bodyTruncated,
       ts: e.ts,
     };
+    const mockHit = mockHitForNetworkEntry(e, mockHits, consumedHits);
+    if (mockHit) {
+      entry.mocked = true;
+      entry.mockRuleId = mockHit.ruleId;
+      entry.mockHitCount = mockHit.hitCount;
+      entry.mockSequenceIndex = mockHit.stepIndex;
+    }
     if (includeBody) {
       const outcome = bodies?.get(e.id);
       if (outcome && "body" in outcome) {

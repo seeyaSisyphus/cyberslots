@@ -91,11 +91,9 @@ import {
 import {
   axValueText,
   clampChars,
-  clampInt,
   clampWaitMs,
   collectDomInfo,
   collectFrameLoaders,
-  hostOf,
   isBlankPage,
   loaderSignature,
   numArg,
@@ -109,18 +107,16 @@ import {
   runListPages,
   runNewPage,
   runSelectPage,
-  textResult,
   type PageExecutionGuard,
   type PageToolHost,
 } from "./pageTools";
+import { textResult, type PageToolResult } from "./toolResult";
 import { admitUploadPath, uploadDeniedText } from "./uploadPath";
-import {
-  countNetworkBodyFailures,
-  formatConsoleResult,
-  formatErrorEntriesResult,
-  formatNetworkResult,
-  formatStorageResult,
-} from "./dataTools";
+import { clearMockRoutes, earlyMockToolResult, mockToolErrorText, resetMockState, runMockTool } from "./mockTools";
+import { isMockToolName } from "./mockRouteSpec";
+import { runNetworkErrorsTool, runNetworkTool, type NetworkToolHost } from "./networkTool";
+import { runConsoleErrorsTool, runConsoleTool, type ConsoleToolHost } from "./consoleTool";
+import { runStorageTool, type StorageToolHost } from "./storageTool";
 import { createPayloadSpiller, writePayloadFile } from "./payloadSpill";
 import {
   BUDGET,
@@ -130,6 +126,7 @@ import {
   grantKey,
   isAutoApproveMode,
   isDevtoolsWhitelisted,
+  requiresPerCallApproval,
   summarizeArgs,
   approvalSummary,
   toolDef,
@@ -185,14 +182,8 @@ const SETTLE_QUIET_CAP_MS = 600;
 /** snapshot 单次 CDP 采集（AX 树/FrameTree/DOM.getDocument）的硬预算：超时走降级链。 */
 const SNAPSHOT_COLLECT_TIMEOUT_MS = 10_000;
 
-/** MCP 工具调用结果（MCP content 数组形状，脚本侧原样透传）。 */
-interface ToolResult {
-  content: Array<
-    | { type: "text"; text: string }
-    | { type: "image"; data: string; mimeType: string }
-  >;
-  isError?: boolean;
-}
+/** 工具回执形状：单一真源在 toolResult.ts（契约 202），此处只保留本地别名。 */
+type ToolResult = PageToolResult;
 
 /** 审批卡外发知悉与免审批档判定所需的会话信息（由 SessionManager 侧注入解析器）。
  *  root = 会话工程根（builtin 模式建内置浏览器组时定 partition 用）。 */
@@ -209,6 +200,14 @@ type SessionInfoResolver = (
 
 /** 内置模式页面解析策略：create = 工具动作可静默建后台页；reuse = 观测旁路只复用已有页。 */
 type BuiltinBackgroundMode = "create" | "reuse";
+
+/** 审批后页面身份失配的统一文案：`mock_route` 既无敏感字段也不是写入，
+ *  复用「敏感审批/未执行写入」会让 agent 误以为命中了 password/支付目标。 */
+function approvalPageChangedText(tool: string): string {
+  return tool === "mock_route"
+    ? "审批后页面已变化，未注册 Mock 规则；请重新核对后再试"
+    : "敏感审批后页面已变化，未执行写入；请重新核对后再试";
+}
 
 export class BrowserService {
   private host: BrowserHostLike;
@@ -647,6 +646,11 @@ export class BrowserService {
       this.sessionGate.abort(sid);
       this.actionScopes.abort(sid, "disconnected");
     }
+    const mockCleanup = Promise.all(
+      [...this.pages.values()]
+        .filter((ref) => ref.origin !== "app")
+        .map((ref) => clearMockRoutes(ref)),
+    );
     for (const [sid, ref] of [...this.pages]) {
       if (ref.origin === "app") continue;
       // 在途 execute 可能仍持有该 ref：先标 stale + 清 page/uid/快照/DOM 缓存，
@@ -661,7 +665,7 @@ export class BrowserService {
     this.status = "off";
     this.error = undefined;
     this.pushState();
-    await stops;
+    await Promise.all([stops, mockCleanup]);
     await this.closeQuietly(browser, "teardown");
   }
 
@@ -681,7 +685,8 @@ export class BrowserService {
     const browser = this.pwBrowser;
     this.pwBrowser = undefined;
     this.connectedPort = 0;
-    await this.closeQuietly(browser, "stop");
+    await Promise.all([...this.pages.values()].map((ref) => clearMockRoutes(ref)))
+      .then(() => this.closeQuietly(browser, "stop"));
     // CDP 接管的 app 连接一并断开（connectOverCDP 的 close 只拆 WebSocket
     // 连接，不杀目标应用进程 —— 见 attachCdpApp 注释）；context 'page' 监听随摘。
     for (const [port, appRef] of this.cdpApps) {
@@ -689,9 +694,7 @@ export class BrowserService {
       appRef.offPage();
       await appRef.browser.close().catch(() => undefined);
     }
-    await Promise.all(
-      [...this.pages.values()].map((ref) => this.dropPageCdp(ref)),
-    );
+    await Promise.all([...this.pages.values()].map((ref) => this.dropPageCdp(ref)));
     this.pages.clear();
     this.ledger.clearWhere(() => true, "服务已停止");
     this.ledger.clearDormantBuiltin();
@@ -735,6 +738,7 @@ export class BrowserService {
       // origin='browser'/ownsPage=true —— 在 await 前取值会把该页漏成无人认领页。
       const refOwns = ref.origin === "browser" && ref.ownsPage;
       ref.offPage?.();
+      await clearMockRoutes(ref);
       this.resetRef(ref);
       if (refOwns && page && !page.isClosed())
         await page.close().catch(() => undefined);
@@ -831,6 +835,7 @@ export class BrowserService {
     ref: PageRef,
     reason = "页面已关闭或连接已换代",
   ): void {
+    resetMockState(ref);
     this.releaseRefPages(ref, reason);
     ref.offPage?.();
     void this.dropPageCdp(ref);
@@ -1364,6 +1369,9 @@ export class BrowserService {
     ref: PageRef,
     page: Page,
   ): void {
+    if (ref.page !== page) {
+      resetMockState(ref);
+    }
     this.clearBuiltinActionBinding(ref);
     ref.page = page;
     ref.pageUrl = page.url();
@@ -1475,6 +1483,9 @@ export class BrowserService {
       return ref.page;
     const next = [...ref.appPages].find((p) => !p.isClosed());
     if (!next) return undefined;
+    if (ref.page !== next) {
+      resetMockState(ref);
+    }
     void this.dropPageCdp(ref);
     ref.page = next;
     ref.screenshot = undefined;
@@ -1963,11 +1974,24 @@ export class BrowserService {
     let error: string | undefined;
     let actingGeneration: number | undefined;
     try {
+      if (isMockToolName(def.name) && def.name !== "mock_route") {
+        const earlyMock = await this.sessionGate.withLock(
+          sessionId,
+          async () => earlyMockToolResult(def.name, this.pages.get(sessionId), args),
+          abortCtl.signal,
+          execution,
+        );
+        if (earlyMock) {
+          ok = !earlyMock.isError;
+          error = mockToolErrorText(earlyMock);
+          return earlyMock;
+        }
+      }
       // 双保险：状态漏同步时（exit 钩子之外的路径）当场发现 CDP 断连就清场重拉。
       if (this.status === "running" && !this.pwBrowser?.isConnected())
         this.onChromeGone();
-      if (this.status !== "running") await this.ensure();
-      if (this.status !== "running") {
+      if (this.status !== "running" && def.name !== "set_mock_enabled" && def.name !== "clear_mocks") await this.ensure();
+      if (this.status !== "running" && def.name !== "set_mock_enabled" && def.name !== "clear_mocks") {
         error = `受管浏览器未就绪：${this.error ?? this.status}`;
         return textResult(error, true);
       }
@@ -2005,11 +2029,17 @@ export class BrowserService {
           );
         const memKey = grantKey(sessionId, def, args, contextHost);
         const remembered = !!memKey && this.grants.has(memKey);
-        const forcedApproval =
-          def.name === "get_storage" && args.values === true;
+        const forcedApproval = requiresPerCallApproval(
+          def,
+          args,
+          sessInfo?.permissionMode,
+          sessInfo?.planMode,
+        );
         // 敏感目标（password/支付字段）与 localStorage values 是安全底线：
-        // 不吃记忆与免审批档，仍逐次审批。get_network(includeBody) 不吃直通档
-        // 但吃「本会话允许」记忆与数据采集白名单（均为用户主动授权）。
+        // 不吃记忆与免审批档，仍逐次审批。`mock_route` 只在默认档逐次审批
+        // （免审批档随档直通，见 policy.requiresPerCallApproval）。
+        // get_network(includeBody) 不吃直通档但吃「本会话允许」记忆与数据采集白名单
+        // （均为用户主动授权）。
         // 数据采集白名单例外：命中站点的深读档（values/includeBody）视作用户
         // 预授权，优先于逐次审批底线（settings 页文案与工具描述同口径）。
         const networkBody = def.name === "get_network" && args.includeBody === true;
@@ -2034,7 +2064,7 @@ export class BrowserService {
             });
           }
         } else {
-          if (sensitive && (def.name === "fill" || def.name === "fill_form")) {
+          if (def.name === "mock_route" || (sensitive && (def.name === "fill" || def.name === "fill_form"))) {
             retryTarget = await this.resolveProbePage(sessionId).then((page) =>
               page ? { page, url: page.url() } : undefined,
             );
@@ -2082,11 +2112,18 @@ export class BrowserService {
       let sensitiveRetried = false;
       const retryPageCurrent = (page: Page): boolean => {
         const expectedUrl = retryTarget?.url ?? Reflect.get(page, Symbol.for("cs_probe_url"));
+        // 桶可能还没建、或已建但尚未绑页（本回合首个触页动作 —— 审批路径按 C6
+        // 只读探测，绝不建桶/认领）。「未绑定」不等于「页面变了」：
+        // · mock_route 没有敏感写入语义，首动作允许未绑定，只校验该页仍活着且 URL
+        //   未变，真正的身份复核交给 run() 在 sessionPage 绑定之后用 expectedPage 再做；
+        // · 敏感写入（fill/fill_form）保持严格：桶身份不符即拒，绝不靠 URL 兜底。
+        const bound = this.pages.get(sessionId)?.page;
+        const samePage = bound === page || (bound === undefined && def.name === "mock_route");
         return (
           !abortCtl.signal.aborted &&
           this.sessionGate.epochOf(sessionId) === sessionEpoch &&
           !page.isClosed() &&
-          this.pages.get(sessionId)?.page === page &&
+          samePage &&
           expectedUrl !== undefined &&
           page.url() === expectedUrl
         );
@@ -2101,7 +2138,7 @@ export class BrowserService {
             )
               return textResult("会话已回收或回合已结束，动作未执行", true);
             if (retryTarget && !retryPageCurrent(retryTarget.page))
-              return textResult("敏感审批后页面已变化，未执行写入；请重新核对后再试", true);
+              return textResult(approvalPageChangedText(def.name), true);
             assertWriteAllowed();
             if (sessionId) this.focusSessionId = sessionId;
             return this.run(
@@ -2253,6 +2290,11 @@ export class BrowserService {
     if (def.name === "new_page")
       return this.runNewPageScoped(sessionId, args, execution, guard);
     const ref = this.refFor(sessionId);
+    if (def.name === "set_mock_enabled" || def.name === "clear_mocks") {
+      return runMockTool(sessionId, ref, ref.page, def.name, args, () =>
+        !stale() && this.pages.get(sessionId) === ref,
+      );
+    }
     const page = await this.sessionPage(sessionId, ref);
     // 取页可能等待 newPage/桥绑定：await 后复读会话代次，已回收则绝不执行动作。
     if (stale()) return textResult("会话已回收或回合已结束，动作未执行", true);
@@ -2262,7 +2304,7 @@ export class BrowserService {
         expectedPage.isClosed() ||
         this.pages.get(sessionId)?.page !== expectedPage)
     )
-      return textResult("敏感审批后页面已变化，未执行写入；请重新核对后再试", true);
+      return textResult(approvalPageChangedText(def.name), true);
     // 手机端画面观测：仅当该会话正在推流时在 cast 页画空间标注；
     // cast 内部有 150ms cap + 全吞异常，绝不改变动作回执。fill 的注入被叶子
     // 阶段门挡下（敏感检查在 fill case 内），审批通过后由 W3 以 committed 画一次。
@@ -2888,15 +2930,22 @@ export class BrowserService {
         );
       }
       case "get_console_errors":
-        return this.runGetConsoleErrors(sessionId, ref, page);
+        return runConsoleErrorsTool(this as unknown as ConsoleToolHost, sessionId, ref, page);
       case "get_network_errors":
-        return this.runGetNetworkErrors(sessionId, ref, page);
+        return runNetworkErrorsTool(this as unknown as NetworkToolHost, sessionId, ref, page);
       case "get_console":
         return this.runGetConsole(sessionId, ref, page, args);
       case "get_network":
         return this.runGetNetwork(sessionId, ref, page, args);
       case "get_storage":
-        return this.runGetStorage(sessionId, ref, page, args);
+        return runStorageTool(this as unknown as StorageToolHost, sessionId, ref, page, args);
+      case "mock_route":
+      case "list_mocks":
+      case "clear_mocks":
+      case "set_mock_enabled":
+        return runMockTool(sessionId, ref, page, def.name, args, () =>
+          !stale() && this.pages.get(sessionId) === ref,
+        );
       default:
         return textResult(`未实现的工具：${def.name}`, true);
     }
@@ -3084,79 +3133,13 @@ export class BrowserService {
     return probeContextHost(this as unknown as ProbePageHost, sessionId);
   }
 
-  private async runGetConsoleErrors(
-    sessionId: string,
-    ref: PageRef,
-    page: Page,
-  ): Promise<ToolResult> {
-    const wb = this.builtinWebBrowser();
-    const tabId = wb
-      ? await this.builtinTabIdForPage(sessionId, ref, page)
-      : undefined;
-    if (!wb || !tabId)
-      return textResult("数据采集工具仅在 builtin 浏览器模式可用", true);
-    const snap = await wb
-      .agentDebugSnapshot(sessionId, tabId)
-      .catch(() => null);
-    if (!snap) return textResult("目标标签页采集缓冲不可用", true);
-    return textResult(formatErrorEntriesResult(snap, snap.consoleErrors).text);
-  }
-
-  private async runGetNetworkErrors(
-    sessionId: string,
-    ref: PageRef,
-    page: Page,
-  ): Promise<ToolResult> {
-    const wb = this.builtinWebBrowser();
-    const tabId = wb
-      ? await this.builtinTabIdForPage(sessionId, ref, page)
-      : undefined;
-    if (!wb || !tabId)
-      return textResult("数据采集工具仅在 builtin 浏览器模式可用", true);
-    const snap = await wb
-      .agentDebugSnapshot(sessionId, tabId)
-      .catch(() => null);
-    if (!snap) return textResult("目标标签页采集缓冲不可用", true);
-    return textResult(formatErrorEntriesResult(snap, snap.netErrors).text);
-  }
-
   private async runGetConsole(
     sessionId: string,
     ref: PageRef,
     page: Page,
     args: Record<string, unknown>,
   ): Promise<ToolResult> {
-    const wb = this.builtinWebBrowser();
-    const tabId = wb
-      ? await this.builtinTabIdForPage(sessionId, ref, page)
-      : undefined;
-    if (!wb || !tabId)
-      return textResult("数据采集工具仅在 builtin 浏览器模式可用", true);
-    const limit = clampInt(
-      args.limit,
-      BUDGET.devtoolsMaxLimit,
-      BUDGET.devtoolsDefaultLimit,
-    );
-    const snap = await wb
-      .agentDebugSnapshot(sessionId, tabId)
-      .catch(() => null);
-    if (!snap) return textResult("目标标签页采集缓冲不可用", true);
-    // 整形/脱敏在 dataTools.ts（纯函数）；采集与落盘接线留在本类。
-    const out = formatConsoleResult(snap, limit);
-    log.info("browser", "console buffer exported", {
-      sessionId,
-      origin: hostOf(snap.url),
-      count: out.count,
-    });
-    // 大载荷落盘；写文件失败/未超阈值 → 原样返回（既有行为兜底）。
-    return textResult(
-      this.payloadSpill.spillPayloadResult(
-        sessionId,
-        "get_console",
-        out.text,
-        BUDGET.payloadHeadMaxChars,
-      ) ?? out.text,
-    );
+    return runConsoleTool(this as unknown as ConsoleToolHost, sessionId, ref, page, args);
   }
 
   private async runGetNetwork(
@@ -3165,77 +3148,7 @@ export class BrowserService {
     page: Page,
     args: Record<string, unknown>,
   ): Promise<ToolResult> {
-    const wb = this.builtinWebBrowser();
-    const tabId = wb
-      ? await this.builtinTabIdForPage(sessionId, ref, page)
-      : undefined;
-    if (!wb || !tabId)
-      return textResult("数据采集工具仅在 builtin 浏览器模式可用", true);
-    const limit = clampInt(args.limit, 100, BUDGET.devtoolsDefaultLimit);
-    const includeBody = args.includeBody === true;
-    const snap = await wb
-      .agentDebugSnapshot(sessionId, tabId)
-      .catch(() => null);
-    if (!snap) return textResult("目标标签页采集缓冲不可用", true);
-    // includeBody：批量取体（缓冲优先/超时/熔断/OOPIF 路由在宿主侧）。
-    const bodies = includeBody
-      ? await wb.agentNetworkBodies(sessionId, tabId, snap.network.slice(-limit).map((e) => e.id))
-      : undefined;
-    const out = formatNetworkResult(snap, limit, includeBody, bodies);
-    log.info("browser", "network buffer exported", {
-      sessionId,
-      origin: hostOf(snap.url),
-      count: out.count,
-      includeBody,
-      failures: countNetworkBodyFailures(bodies),
-    });
-    // 大载荷落盘；写文件失败/未超阈值 → 原样返回（既有行为兜底）。
-    return textResult(
-      this.payloadSpill.spillPayloadResult(
-        sessionId,
-        "get_network",
-        out.text,
-        BUDGET.payloadHeadMaxChars,
-      ) ?? out.text,
-    );
-  }
-
-  private async runGetStorage(
-    sessionId: string,
-    ref: PageRef,
-    page: Page,
-    args: Record<string, unknown>,
-  ): Promise<ToolResult> {
-    const wb = this.builtinWebBrowser();
-    const tabId = wb
-      ? await this.builtinTabIdForPage(sessionId, ref, page)
-      : undefined;
-    if (!wb || !tabId)
-      return textResult("数据采集工具仅在 builtin 浏览器模式可用", true);
-    const values = args.values === true;
-    const keys = Array.isArray(args.keys)
-      ? (args.keys as unknown[])
-          .filter((k): k is string => typeof k === "string" && !!k.trim())
-          .map((k) => k.trim())
-      : undefined;
-    const snap = await wb
-      .agentStorageSnapshot(sessionId, tabId, values, keys)
-      .catch(() => null);
-    if (!snap)
-      return textResult(
-        "localStorage 不可用（非 http(s) 页或 CDP DOMStorage 域失败）",
-        true,
-      );
-    // 整形在 dataTools.ts（values=false 时不回传 value，只给 key/chars）。
-    const out = formatStorageResult(snap, values);
-    log.info("browser", "localStorage exported", {
-      sessionId,
-      origin: snap.origin,
-      count: out.count,
-      values,
-      keys: keys?.length ?? 0,
-    });
-    return textResult(out.text);
+    return runNetworkTool(this as unknown as NetworkToolHost, sessionId, ref, page, args);
   }
 
   // ------------------------------------------------------------ 大载荷落盘
@@ -3279,6 +3192,9 @@ export class BrowserService {
     if (rec.owner === undefined && !this.ledger.claim(rec.id, sessionId))
       throw new Error("页面已被其他会话认领，拒绝绑定");
     this.watchPage(sessionId, ref, page);
+    if (ref.page !== page) {
+      resetMockState(ref);
+    }
     void this.dropPageCdp(ref);
     ref.page = page;
     ref.origin = "browser";
@@ -3929,8 +3845,11 @@ export class BrowserService {
     // 完整路径不出主进程（手机端 ActionPreview 渲染 summary，spec §5.8）。
     const approvalText = approvalSummary(def.name, args);
     const preview = await this.buildPreview(def, args, approvalText, sessionId);
+    // 卡片选项恒按「无会话记忆」口径取（省略 mode）：能走到这里的 mock_route 要么是
+    // 默认档、要么是免审批档下的 fetchReal / Set-Cookie 凭据级规则，两者 memKey 均为
+    // undefined（grantKey 不给 mock 归键），给「本会话允许」只会是说了不记的假按钮。
     const forcedApproval =
-      def.name === "get_storage" && args.values === true;
+      requiresPerCallApproval(def, args);
     const approvalOptions: Array<{
       optionId: string;
       name: string;

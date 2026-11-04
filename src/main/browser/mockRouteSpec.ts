@@ -1,0 +1,539 @@
+import type { Page, Route } from "playwright-core";
+
+import { maskSensitiveInlineText } from "@shared/sensitiveText";
+import { cutText } from "@shared/text";
+import { redactTextUrls, redactUrlForTool } from "../util/urlRedact";
+
+export const MOCK_ROUTE_LIMITS = {
+  bodyMaxChars: 16_384,
+  delayMaxMs: 5_000,
+  maxPerSession: 50,
+  sequenceMaxLength: 10,
+  timesMax: 1_000,
+  hitHistoryMax: 200,
+  headerMaxCount: 20,
+  headerValueMaxChars: 4_096,
+  headerTotalMaxChars: 8_192,
+  urlPatternMaxChars: 2_048,
+  /** pattern 被 `*` 切出的非空字面量段上限：匹配成本 O(段数 × URL 长度) 的硬上界。 */
+  patternSegmentMax: 32,
+  requestBodyMaxChars: 4_096,
+  ruleIdMaxChars: 64,
+  /** fetchReal 真实响应上限（content-length 超限直接拒，避免主进程按体积驻留内存）。 */
+  fetchRealMaxBytes: 8 * 1024 * 1024,
+  fetchRealTimeoutMs: 10_000,
+  routeInstallTimeoutMs: 5_000,
+  unrouteTimeoutMs: 2_000,
+  /** 清理前排空在途 handler 的等待上限（避免「fetch 已发 + 原请求被放行」双发真实请求）。 */
+  drainTimeoutMs: 2_000,
+} as const;
+
+export const MOCK_ABORT_REASONS = [
+  "aborted",
+  "accessdenied",
+  "addressunreachable",
+  "blockedbyclient",
+  "blockedbyresponse",
+  "connectionaborted",
+  "connectionclosed",
+  "connectionfailed",
+  "connectionrefused",
+  "connectionreset",
+  "internetdisconnected",
+  "namenotresolved",
+  "timedout",
+  "failed",
+] as const;
+
+/** HTTP 方法白名单（policy 的 schema enum 与解析共用这一份，契约：单一真源）。 */
+export const MOCK_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] as const;
+const MOCK_METHOD_SET: ReadonlySet<string> = new Set(MOCK_METHODS);
+
+export type MockAbortReason = (typeof MOCK_ABORT_REASONS)[number];
+export type MockToolName = "mock_route" | "list_mocks" | "clear_mocks" | "set_mock_enabled";
+
+export interface MockResponseStep {
+  statusCode?: number;
+  headers: Record<string, string>;
+  body?: string;
+  bodyBase64?: string;
+  delayMs: number;
+  fail?: MockAbortReason;
+}
+
+export interface MockRequestMatch {
+  method?: string;
+  headers: Record<string, string>;
+  body?: string;
+  bodyContains?: string;
+  resourceType?: string;
+}
+
+export interface MockRouteConfig {
+  match: MockRequestMatch;
+  steps: MockResponseStep[];
+  times?: number;
+  fetchReal: boolean;
+}
+
+export interface MockRouteEntry {
+  id: string;
+  page: Page;
+  urlPattern: string;
+  /** URL 判定（唯一真源：Playwright 侧 dispatcher 只做「全匹配」谓词，判定都在这里）。 */
+  matcher: (url: URL) => boolean;
+  config: MockRouteConfig;
+  active: boolean;
+  enabled: boolean;
+  hitCount: number;
+  lastHitAt?: number;
+  sequenceIndex: number;
+  remainingTimes?: number;
+}
+
+export interface MockRequestHit {
+  ruleId: string;
+  method: string;
+  url: string;
+  ts: number;
+  hitCount: number;
+  stepIndex: number;
+}
+
+/** 每页一个 dispatcher：一条 route + 活规则数组（见 docs 注释与 spec §2）。 */
+export interface MockPageRuntime {
+  target: (url: URL) => boolean;
+  handler: (route: Route) => Promise<void>;
+  inFlight: number;
+}
+
+export interface MockRouteBucket {
+  page: Page | undefined;
+  mockRoutes?: MockRouteEntry[];
+  mockHits?: MockRequestHit[];
+  nextMockRouteId?: number;
+  mockRuntimes?: Map<Page, MockPageRuntime>;
+}
+
+export interface ParsedMockRoute {
+  ruleId?: string;
+  urlPattern: string;
+  matcher: (url: URL) => boolean;
+  config: MockRouteConfig;
+}
+
+export interface MockRequestLike {
+  method: string;
+  headers: Record<string, string>;
+  postData: string;
+  resourceType: string;
+}
+
+type ParseResult<T> = { ok: true; value: T } | { ok: false; error: string };
+type HeaderResult = ParseResult<Record<string, string>>;
+type StepResult = ParseResult<MockResponseStep>;
+
+export function isMockToolName(name: string): name is MockToolName {
+  return name === "mock_route" || name === "list_mocks" || name === "clear_mocks" || name === "set_mock_enabled";
+}
+
+export function formatMockPattern(pattern: string, maxChars = 160): string {
+  const text = redactTextUrls(maskSensitiveInlineText(redactUrlForTool(pattern)), "full");
+  // 截断必须留痕：上限 2048 的 pattern 只露前 160 字符却无省略号时，审批面与
+  // list_mocks 都会让调用方以为这就是完整规则（静默失真）。
+  return text.length > maxChars ? `${cutText(text, maxChars)}…` : text;
+}
+
+/** 规则是否在任一响应步骤里写入 `Set-Cookie`（单步或 sequence 步）。 */
+export function mockRouteSetsCookieHeader(args: Record<string, unknown>): boolean {
+  const steps = Array.isArray(args.sequence) ? args.sequence : [args];
+  return steps.some((step) => {
+    if (!step || typeof step !== "object" || Array.isArray(step)) return false;
+    const headers = (step as Record<string, unknown>).headers;
+    if (!headers || typeof headers !== "object" || Array.isArray(headers)) return false;
+    return Object.keys(headers).some((key) => key.toLowerCase() === "set-cookie");
+  });
+}
+
+/**
+ * `mock_route` 中**任何档位都必须逐次审批**的子能力（默认档本就审批，此判定
+ * 只影响免审批档 auto/yolo 是否直通）：
+ *
+ * - `fetchReal`：Playwright 的 `route.fetch()` 由主进程按浏览器 Cookie 重放真实
+ *   请求（Node http/https，不受 CORS/SameSite/第三方 Cookie 限制），
+ *   `route.fulfill()` 又会自动补 `access-control-allow-origin` +
+ *   `access-control-allow-credentials`（coreBundle 13395-13409），于是页面 JS
+ *   能读到**跨域真实响应** —— 这是 `evaluate_script` / `navigate_page` 不可达的
+ *   数据外带路径（含 HttpOnly / SameSite=Strict 凭据）。
+ * - `set-cookie` 响应头：`fulfill` 可直接写入 HttpOnly 与同站兄弟域 Cookie，
+ *   `document.cookie` 做不到（会话污染 / session fixation）。
+ *
+ * 静态响应、序列、延迟、abort、二进制正文不在此列：它们只写假数据，yolo 下
+ * `evaluate_script` 本就能等价改写，单独加闸不构成额外防线。
+ */
+export function mockRouteRequiresApprovalAnyTier(args: Record<string, unknown>): boolean {
+  return args.fetchReal === true || mockRouteSetsCookieHeader(args);
+}
+
+type MatchTarget = "pathname" | "pathQuery" | "href" | "originPath";
+
+interface CompiledPattern {
+  target: MatchTarget;
+  test: (text: string) => boolean;
+}
+
+/** 不同 pattern 形态对应的比较基准（spec §1.1；请求 URL 不带 fragment）。 */
+function targetText(url: URL, target: MatchTarget): string {
+  if (target === "pathname") return url.pathname;
+  if (target === "pathQuery") return `${url.pathname}${url.search}`;
+  if (target === "originPath") return `${url.origin}${url.pathname}`;
+  return `${url.origin}${url.pathname}${url.search}`;
+}
+
+/**
+ * 通配符匹配（**无回溯**）：`*` 匹配任意长度的任意字符（含 `/`），连续的 `*` 等价于一个。
+ *
+ * 成本上界：段数（≤ patternSegmentMax）× URL 长度，全部是原生 `indexOf` 扫描，
+ * 游标单调递增不重叠 —— 不存在灾难性回溯。历史实现把 glob 编译成
+ * `[^/]*` / `.*` 的 RegExp，`/a*a*a*a*b` 一类平坦量词链在非命中串上是
+ * 多项式级爆炸（实测 200 字符 60s 未返回），故彻底删除该路径（契约 282 实测）。
+ */
+function matchSegments(
+  segments: readonly string[],
+  starStart: boolean,
+  starEnd: boolean,
+  text: string,
+): boolean {
+  if (segments.length === 0) return true;
+  let cursor = 0;
+  let index = 0;
+  if (!starStart) {
+    const head = segments[0]!;
+    if (!text.startsWith(head)) return false;
+    cursor = head.length;
+    index = 1;
+  }
+  for (; index < segments.length; index++) {
+    const segment = segments[index]!;
+    const isLast = index === segments.length - 1;
+    if (isLast && starEnd) return text.indexOf(segment, cursor) >= 0;
+    if (isLast) {
+      // 末段必须**贴住串尾**：取最左出现的 indexOf 是不够的（`*/users` 对
+      // `https://h/api/users/list/users` 会先命中中间的 users 然后判否）。
+      const start = text.length - segment.length;
+      return start >= cursor && text.endsWith(segment);
+    }
+    const found = text.indexOf(segment, cursor);
+    if (found < 0) return false;
+    cursor = found + segment.length;
+  }
+  // 循环跑完说明最后一段已被上面的 isLast 分支处理（含尾段无通配时的精确收尾）；
+  // 只有「单段且非 * 开头」会走到这里 —— 它必须精确等于整串。
+  return starEnd || cursor === text.length;
+}
+
+function compileGlob(pattern: string, target: MatchTarget): CompiledPattern {
+  const segments = pattern.split("*").filter((part) => part.length > 0);
+  if (segments.length > MOCK_ROUTE_LIMITS.patternSegmentMax) {
+    throw new Error("too many wildcard segments");
+  }
+  const starStart = pattern.startsWith("*");
+  const starEnd = pattern.endsWith("*");
+  return { target, test: (text) => matchSegments(segments, starStart, starEnd, text) };
+}
+
+/**
+ * urlPattern 文法（注册期判定，顺序即优先级）：
+ * 1. 以 `/` 开头 → 路径模式（含 `?` 时连 query 一起比；按 WHATWG URL 归一）；
+ * 2. 可解析为 http(s) 绝对 URL → 按绝对 URL 比（去 hash，含 query）；
+ * 3. 以 `*` 开头 → 按 `origin + pathname`（不含 query/hash）glob；
+ * 4. 其余一律报错（例：`example.com/api`、`api*`）—— 避免「注册成功但永不命中」。
+ *
+ * 不再支持 `/regex/flags`：`/api/i` 现在就是路径 `/api/i`（任意用户正则进入主进程
+ * RegExp 必然可构造 ReDoS，实测 `/((a+))+$/i` 对 27 字符耗时 5.9s）。
+ */
+function compilePattern(pattern: string): CompiledPattern {
+  if (pattern.startsWith("/")) {
+    let normalized: URL;
+    try {
+      // 用 WHATWG URL 归一而不是 encodeURI：pathname 的百分号编码集与浏览器一致
+      // （`[`/`]`/`|` 保持字面量，`{`/`}`/空格/非 ASCII 编码），encodeURI 会把
+      // `[`/`]`/`|` 也编码，导致 `/api/[id]` 这类模式注册成功但永不命中。
+      normalized = new URL(pattern, "http://pattern.invalid");
+    } catch {
+      throw new Error("invalid path pattern");
+    }
+    const path = `${normalized.pathname}${normalized.search}`;
+    return compileGlob(path, normalized.search ? "pathQuery" : "pathname");
+  }
+  let parsed: URL | undefined;
+  try {
+    parsed = new URL(pattern);
+  } catch {
+    parsed = undefined;
+  }
+  if (parsed) {
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("only http(s) patterns");
+    }
+    parsed.hash = "";
+    return compileGlob(parsed.href, "href");
+  }
+  if (!pattern.startsWith("*")) throw new Error("pattern must be absolute URL, path, or wildcard");
+  return compileGlob(pattern, "originPath");
+}
+
+function patternMatcher(compiled: CompiledPattern): (url: URL) => boolean {
+  return (url) => {
+    try {
+      return compiled.test(targetText(url, compiled.target));
+    } catch {
+      return false;
+    }
+  };
+}
+
+function parseHeaders(raw: unknown, label: string): HeaderResult {
+  const value = raw === undefined ? {} : raw;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return { ok: false, error: `${label} 必须是字符串键值对象` };
+  }
+  const entries = Object.entries(value);
+  if (entries.length > MOCK_ROUTE_LIMITS.headerMaxCount) {
+    return { ok: false, error: `${label} 不得超过 ${MOCK_ROUTE_LIMITS.headerMaxCount} 项` };
+  }
+  const headers: Record<string, string> = {};
+  const seen = new Set<string>();
+  let totalChars = 0;
+  for (const [key, item] of entries) {
+    const normalized = key.toLowerCase();
+    if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(key) || ["__proto__", "prototype", "constructor"].includes(normalized) || seen.has(normalized)) {
+      return { ok: false, error: `${label} 含非法或大小写重复的头名：${key}` };
+    }
+    if (typeof item !== "string" || /[\x00-\x08\x0a-\x1f\x7f]/.test(item)) {
+      return { ok: false, error: `${label} 必须是无控制字符的字符串键值` };
+    }
+    seen.add(normalized);
+    if (item.length > MOCK_ROUTE_LIMITS.headerValueMaxChars) {
+      return { ok: false, error: `${label} 单值不得超过 ${MOCK_ROUTE_LIMITS.headerValueMaxChars} 字符` };
+    }
+    totalChars += key.length + item.length;
+    headers[key] = item;
+  }
+  if (totalChars > MOCK_ROUTE_LIMITS.headerTotalMaxChars) {
+    return { ok: false, error: `${label} 键值总长不得超过 ${MOCK_ROUTE_LIMITS.headerTotalMaxChars} 字符` };
+  }
+  return { ok: true, value: headers };
+}
+
+const MOCK_RESPONSE_STEP_KEYS = new Set(["statusCode", "headers", "body", "bodyBase64", "delayMs", "fail"]);
+const MOCK_ROUTE_ARG_KEYS = new Set([
+  "ruleId", "urlPattern", "method", "requestHeaders", "requestBody", "requestBodyContains", "resourceType",
+  "statusCode", "headers", "body", "bodyBase64", "delayMs", "fail", "fetchReal", "times", "sequence",
+]);
+
+function unknownKey(args: Record<string, unknown>, allowed: ReadonlySet<string>): string | undefined {
+  return Object.keys(args).find((key) => !allowed.has(key));
+}
+
+function parseBase64(value: unknown): ParseResult<string> {
+  if (typeof value !== "string") return { ok: false, error: "bodyBase64 必须是合法的 base64 字符串" };
+  const normalized = value.replace(/\s/g, "").replace(/^data:[^,]*;base64,/i, "");
+  if (normalized.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(normalized)) {
+    return { ok: false, error: "bodyBase64 必须是合法的 base64 字符串" };
+  }
+  const bytes = Buffer.from(normalized, "base64");
+  if (bytes.length > MOCK_ROUTE_LIMITS.bodyMaxChars) {
+    return { ok: false, error: `二进制 body 不得超过 ${MOCK_ROUTE_LIMITS.bodyMaxChars} 字节` };
+  }
+  return { ok: true, value: normalized };
+}
+
+function parseResponseStep(raw: unknown): StepResult {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, error: "响应步骤必须是对象" };
+  const args = raw as Record<string, unknown>;
+  const unknown = unknownKey(args, MOCK_RESPONSE_STEP_KEYS);
+  if (unknown) return { ok: false, error: `未知响应步骤参数：${unknown}` };
+  const statusCode = args.statusCode;
+  if (statusCode !== undefined && (typeof statusCode !== "number" || !Number.isInteger(statusCode) || statusCode < 200 || statusCode > 599)) {
+    return { ok: false, error: "statusCode 必须是 200-599 之间的整数" };
+  }
+  const delayMs = args.delayMs === undefined ? 0 : args.delayMs;
+  if (typeof delayMs !== "number" || !Number.isInteger(delayMs) || delayMs < 0 || delayMs > MOCK_ROUTE_LIMITS.delayMaxMs) {
+    return { ok: false, error: `delayMs 必须是 0-${MOCK_ROUTE_LIMITS.delayMaxMs} 之间的整数` };
+  }
+  const body = args.body;
+  if (body !== undefined && (typeof body !== "string" || body.length > MOCK_ROUTE_LIMITS.bodyMaxChars)) {
+    return { ok: false, error: `body 必须是字符串且不得超过 ${MOCK_ROUTE_LIMITS.bodyMaxChars} 字符` };
+  }
+  if (body !== undefined && args.bodyBase64 !== undefined) return { ok: false, error: "body 与 bodyBase64 互斥" };
+  let bodyBase64: string | undefined;
+  if (args.bodyBase64 !== undefined) {
+    const parsed = parseBase64(args.bodyBase64);
+    if (!parsed.ok) return parsed;
+    bodyBase64 = parsed.value;
+  }
+  const parsedHeaders = parseHeaders(args.headers, "headers");
+  if (!parsedHeaders.ok) return parsedHeaders;
+  let fail: MockAbortReason | undefined;
+  if (args.fail !== undefined) {
+    if (typeof args.fail !== "string" || !(MOCK_ABORT_REASONS as readonly string[]).includes(args.fail)) {
+      return { ok: false, error: `fail 必须是以下值之一：${MOCK_ABORT_REASONS.join(", ")}` };
+    }
+    fail = args.fail as MockAbortReason;
+    const hasResponse = Object.hasOwn(args, "statusCode") || Object.keys(parsedHeaders.value).length > 0 ||
+      (typeof body === "string" && body.length > 0) || (bodyBase64?.length ?? 0) > 0 || delayMs > 0;
+    if (hasResponse) return { ok: false, error: "fail 不能与响应字段同时提供" };
+  }
+  return {
+    ok: true,
+    value: {
+      ...(typeof statusCode === "number" ? { statusCode } : {}),
+      headers: parsedHeaders.value,
+      ...(typeof body === "string" ? { body } : {}),
+      ...(bodyBase64 !== undefined ? { bodyBase64 } : {}),
+      delayMs,
+      ...(fail ? { fail } : {}),
+    },
+  };
+}
+
+function parseRuleId(raw: unknown, required: boolean): ParseResult<string | undefined> {
+  if (raw === undefined && !required) return { ok: true, value: undefined };
+  if (typeof raw !== "string" || !new RegExp(`^[A-Za-z0-9_-]{1,${MOCK_ROUTE_LIMITS.ruleIdMaxChars}}$`).test(raw)) {
+    return { ok: false, error: `ruleId 必须是 1-${MOCK_ROUTE_LIMITS.ruleIdMaxChars} 位字母、数字、下划线或连字符` };
+  }
+  return { ok: true, value: raw };
+}
+
+export function parseMockRouteArgs(args: Record<string, unknown>): ParseResult<ParsedMockRoute> {
+  const unknown = unknownKey(args, MOCK_ROUTE_ARG_KEYS);
+  if (unknown) return { ok: false, error: `未知 mock_route 参数：${unknown}` };
+  const urlPattern = typeof args.urlPattern === "string" ? args.urlPattern.trim() : "";
+  if (!urlPattern) return { ok: false, error: "mock_route 需要非空 urlPattern 参数" };
+  if (urlPattern.length > MOCK_ROUTE_LIMITS.urlPatternMaxChars) {
+    return { ok: false, error: `urlPattern 不得超过 ${MOCK_ROUTE_LIMITS.urlPatternMaxChars} 字符` };
+  }
+  const parsedRuleId = parseRuleId(args.ruleId, false);
+  if (!parsedRuleId.ok) return parsedRuleId;
+
+  let method: string | undefined;
+  if (args.method !== undefined) {
+    if (typeof args.method !== "string" || !MOCK_METHOD_SET.has(args.method.toUpperCase())) {
+      return { ok: false, error: `method 必须是 ${MOCK_METHODS.join("/")} 之一` };
+    }
+    method = args.method.toUpperCase();
+  }
+  const requestHeaders = parseHeaders(args.requestHeaders, "requestHeaders");
+  if (!requestHeaders.ok) return requestHeaders;
+  if (args.requestBody !== undefined && args.requestBodyContains !== undefined) {
+    return { ok: false, error: "requestBody 与 requestBodyContains 互斥" };
+  }
+  for (const key of ["requestBody", "requestBodyContains"] as const) {
+    const value = args[key];
+    if (value !== undefined && (typeof value !== "string" || value.length > MOCK_ROUTE_LIMITS.requestBodyMaxChars)) {
+      return { ok: false, error: `${key} 必须是字符串且不得超过 ${MOCK_ROUTE_LIMITS.requestBodyMaxChars} 字符` };
+    }
+  }
+  if (args.resourceType !== undefined && (typeof args.resourceType !== "string" || !args.resourceType.trim() || args.resourceType.trim().length > 32)) {
+    return { ok: false, error: "resourceType 必须是 1-32 位非空字符串" };
+  }
+
+  const sequence = args.sequence;
+  if (sequence !== undefined && (!Array.isArray(sequence) || sequence.length === 0 || sequence.length > MOCK_ROUTE_LIMITS.sequenceMaxLength)) {
+    return { ok: false, error: `sequence 必须是 1-${MOCK_ROUTE_LIMITS.sequenceMaxLength} 个响应步骤` };
+  }
+  if (sequence !== undefined && ["statusCode", "headers", "body", "bodyBase64", "delayMs", "fail"].some((key) => Object.hasOwn(args, key))) {
+    return { ok: false, error: "sequence 不能与单步响应字段同时提供" };
+  }
+  const stepInputs = sequence ?? [Object.fromEntries(Object.entries(args).filter(([key]) => MOCK_RESPONSE_STEP_KEYS.has(key)))];
+  const steps: MockResponseStep[] = [];
+  for (const rawStep of stepInputs) {
+    const step = parseResponseStep(rawStep);
+    if (!step.ok) return step;
+    steps.push(step.value);
+  }
+  if (args.times !== undefined && (typeof args.times !== "number" || !Number.isInteger(args.times) || args.times < 1 || args.times > MOCK_ROUTE_LIMITS.timesMax)) {
+    return { ok: false, error: `times 必须是 1-${MOCK_ROUTE_LIMITS.timesMax} 之间的整数` };
+  }
+  if (args.fetchReal !== undefined && typeof args.fetchReal !== "boolean") return { ok: false, error: "fetchReal 必须是布尔值" };
+  const fetchReal = args.fetchReal === true;
+  if (fetchReal && steps.some((step) => step.fail)) return { ok: false, error: "fetchReal 不能与 fail 同时提供" };
+  if (JSON.stringify(args).length > 48_000) return { ok: false, error: "Mock 配置总大小不得超过 48000 字符，请减少步骤或正文" };
+
+  let compiled: CompiledPattern;
+  try {
+    compiled = compilePattern(urlPattern);
+  } catch (error) {
+    const segments = error instanceof Error && error.message === "too many wildcard segments";
+    return {
+      ok: false,
+      error: segments
+        ? `urlPattern 通配符段数不得超过 ${MOCK_ROUTE_LIMITS.patternSegmentMax}`
+        : "urlPattern 无效：请写完整 http(s) URL、以 / 开头的路径，或以 * 开头的通配符（不再支持 /正则/flags）",
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      ...(parsedRuleId.value ? { ruleId: parsedRuleId.value } : {}),
+      urlPattern,
+      matcher: patternMatcher(compiled),
+      config: {
+        match: {
+          ...(method ? { method } : {}),
+          headers: requestHeaders.value,
+          ...(typeof args.requestBody === "string" ? { body: args.requestBody } : {}),
+          ...(typeof args.requestBodyContains === "string" ? { bodyContains: args.requestBodyContains } : {}),
+          ...(typeof args.resourceType === "string" ? { resourceType: args.resourceType.trim().toLowerCase() } : {}),
+        },
+        steps,
+        ...(typeof args.times === "number" ? { times: args.times } : {}),
+        fetchReal,
+      },
+    },
+  };
+}
+
+export function validateMockRouteArgs(args: Record<string, unknown>): string | undefined {
+  const parsed = parseMockRouteArgs(args);
+  return parsed.ok ? undefined : parsed.error;
+}
+
+export function validateMockEnabledArgs(args: Record<string, unknown>): string | undefined {
+  const unknown = unknownKey(args, new Set(["ruleId", "enabled"]));
+  if (unknown) return `未知 set_mock_enabled 参数：${unknown}`;
+  const id = parseRuleId(args.ruleId, true);
+  if (!id.ok) return id.error;
+  return typeof args.enabled === "boolean" ? undefined : "enabled 必须是布尔值";
+}
+
+export function validateMockListArgs(args: Record<string, unknown>): string | undefined {
+  const unknown = unknownKey(args, new Set<string>());
+  return unknown ? `未知 list_mocks 参数：${unknown}` : undefined;
+}
+
+export function validateMockClearArgs(args: Record<string, unknown>): string | undefined {
+  const unknown = unknownKey(args, new Set(["ruleId"]));
+  if (unknown) return `未知 clear_mocks 参数：${unknown}`;
+  const id = parseRuleId(args.ruleId, false);
+  return id.ok ? undefined : id.error;
+}
+
+export function matchesMockRequest(match: MockRequestMatch, request: MockRequestLike): boolean {
+  if (match.method && request.method.toUpperCase() !== match.method) return false;
+  if (match.resourceType && request.resourceType.toLowerCase() !== match.resourceType) return false;
+  const actualHeaders = Object.fromEntries(Object.entries(request.headers).map(([key, value]) => [key.toLowerCase(), value]));
+  for (const [key, value] of Object.entries(match.headers)) {
+    if (actualHeaders[key.toLowerCase()] !== value) return false;
+  }
+  if (match.body !== undefined && request.postData !== match.body) return false;
+  if (match.bodyContains !== undefined && !request.postData.includes(match.bodyContains)) return false;
+  return true;
+}
+
+export function mockResponseBodyBytes(step: MockResponseStep): number {
+  return step.bodyBase64 !== undefined
+    ? Buffer.from(step.bodyBase64, "base64").length
+    : Buffer.byteLength(step.body ?? "", "utf8");
+}

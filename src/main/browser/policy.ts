@@ -20,6 +20,18 @@ import { pathBaseName } from "@shared/remote";
 import { maskSensitiveInlineText } from '@shared/sensitiveText';
 import { redactTextUrls, redactUrlForTool, stripUrlSensitive } from '../util/urlRedact';
 import { cutText, truncate } from "@shared/text";
+import {
+  formatMockPattern,
+  MOCK_ABORT_REASONS,
+  MOCK_METHODS,
+  MOCK_ROUTE_LIMITS,
+  mockRouteRequiresApprovalAnyTier,
+  mockRouteSetsCookieHeader,
+  validateMockClearArgs,
+  validateMockEnabledArgs,
+  validateMockListArgs,
+  validateMockRouteArgs,
+} from "./mockRouteSpec";
 
 // 审批闸口原语与文本截断的实现已下沉（GrantMemory / GRANT_MEMORY_MAX /
 // isAutoApproveMode → main/infra/approvalGate，truncate → @shared/text），
@@ -89,6 +101,42 @@ const UID_PROP = {
   type: "number",
   description:
     "uid of the element from the latest snapshot; takes precedence over selector. Fails with a re-snapshot hint when stale.",
+} as const;
+
+const MOCK_RESPONSE_STEP_PROPERTIES = {
+  statusCode: {
+    type: "integer",
+    minimum: 200,
+    maximum: 599,
+    description: "HTTP status code (default 200, or the real response status with fetchReal).",
+  },
+  headers: {
+    type: "object",
+    additionalProperties: { type: "string" },
+    maxProperties: MOCK_ROUTE_LIMITS.headerMaxCount,
+    description: "Response headers as string key/value pairs; merged with real headers when fetchReal is true.",
+  },
+  body: {
+    type: "string",
+    maxLength: MOCK_ROUTE_LIMITS.bodyMaxChars,
+    description: "Text response body; set content-type explicitly when needed.",
+  },
+  bodyBase64: {
+    type: "string",
+    maxLength: MOCK_ROUTE_LIMITS.bodyMaxChars * 2,
+    description: "Base64-encoded binary response body; mutually exclusive with body.",
+  },
+  delayMs: {
+    type: "integer",
+    minimum: 0,
+    maximum: MOCK_ROUTE_LIMITS.delayMaxMs,
+    description: "Response delay in milliseconds (default 0).",
+  },
+  fail: {
+    type: "string",
+    enum: [...MOCK_ABORT_REASONS],
+    description: "Abort with this Playwright error code; mutually exclusive with response fields.",
+  },
 } as const;
 
 export const BROWSER_TOOLS: BrowserToolDef[] = [
@@ -573,6 +621,118 @@ export const BROWSER_TOOLS: BrowserToolDef[] = [
       required: ["pageId"],
     },
   },
+  {
+    name: "mock_route",
+    tier: "write",
+    description:
+      "Intercept matching HTTP requests and return static, sequenced, binary, or real-response-patched data. " +
+      "Matches URL/path/wildcard plus optional method, request headers/body and resource type. " +
+      "Returns a ruleId for list_mocks, set_mock_enabled and clear_mocks; rules survive in-page navigation and are removed on active-tab change, page close, or session release. " +
+      "Static responses apply without approval in auto/yolo; rules using fetchReal (credential-bearing replay) or a Set-Cookie response header always require per-call approval. " +
+      "While any rule exists the page is routed through one interceptor handler: non-matching requests pass through, HTTP cache for the page is disabled, and each request costs about 1-2ms extra.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        ruleId: {
+          type: "string",
+          maxLength: MOCK_ROUTE_LIMITS.ruleIdMaxChars,
+          description: "Optional stable rule id (letters, digits, '_' and '-'). Reusing it replaces that rule.",
+        },
+        urlPattern: {
+          type: "string",
+          maxLength: MOCK_ROUTE_LIMITS.urlPatternMaxChars,
+          description:
+            "Absolute http(s) URL, path starting with /, or wildcard pattern starting with *. " +
+            "'*' matches any characters including '/'; consecutive '*s' are equivalent to one. " +
+            "A path containing '?' also matches the query string. Regex (/.../) is no longer supported. " +
+            "Patterns that are neither absolute URLs, nor /paths, nor *-wildcards are rejected.",
+        },
+        method: {
+          type: "string",
+          enum: [...MOCK_METHODS],
+          description: "Optional HTTP method filter.",
+        },
+        requestHeaders: {
+          type: "object",
+          additionalProperties: { type: "string" },
+          maxProperties: MOCK_ROUTE_LIMITS.headerMaxCount,
+          description: "Optional exact request-header filters (names are case-insensitive).",
+        },
+        requestBody: {
+          type: "string",
+          maxLength: MOCK_ROUTE_LIMITS.requestBodyMaxChars,
+          description: "Optional exact request-body filter.",
+        },
+        requestBodyContains: {
+          type: "string",
+          maxLength: MOCK_ROUTE_LIMITS.requestBodyMaxChars,
+          description: "Optional request-body substring, e.g. a GraphQL operationName.",
+        },
+        resourceType: {
+          type: "string",
+          maxLength: 32,
+          description: "Optional Playwright resource type such as document, xhr, fetch, image.",
+        },
+        ...MOCK_RESPONSE_STEP_PROPERTIES,
+        fetchReal: {
+          type: "boolean",
+          description:
+            "Fetch the real response and patch only supplied status/header/body fields. " +
+            "The real request is re-sent once per matched request (any method). " +
+            "Responses above 8MB with a content-length header, and event-stream responses, are rejected.",
+        },
+        times: {
+          type: "integer",
+          minimum: 1,
+          maximum: MOCK_ROUTE_LIMITS.timesMax,
+          description: "Disable automatically after this many matched requests.",
+        },
+        sequence: {
+          type: "array",
+          minItems: 1,
+          maxItems: MOCK_ROUTE_LIMITS.sequenceMaxLength,
+          description: "Ordered responses; the last step repeats when exhausted. Cannot be combined with single-step response fields.",
+          items: { type: "object", additionalProperties: false, properties: MOCK_RESPONSE_STEP_PROPERTIES },
+        },
+      },
+      required: ["urlPattern"],
+    },
+  },
+  {
+    name: "list_mocks",
+    tier: "read",
+    description:
+      "List this session's live mock rules with match/response configuration, enabled state, sequence progress and hit counts. Does not read page data.",
+    inputSchema: { type: "object", additionalProperties: false, properties: {} },
+  },
+  {
+    name: "set_mock_enabled",
+    tier: "write",
+    description: "Pause or resume one mock rule by ruleId without deleting its configuration or hit history.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        ruleId: { type: "string", description: "Rule id returned by mock_route/list_mocks." },
+        enabled: { type: "boolean", description: "true to resume, false to pause and pass requests through." },
+      },
+      required: ["ruleId", "enabled"],
+    },
+  },
+  {
+    name: "clear_mocks",
+    tier: "write",
+    description:
+      "Remove all mock routes registered by this session, or only the rule identified by ruleId. Uses the original page and handler and reports failures.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        ruleId: { type: "string", description: "Optional rule id to remove; omit to clear all session rules." },
+      },
+    },
+  },
 ];
 
 export function toolDef(name: string): BrowserToolDef | undefined {
@@ -693,6 +853,14 @@ export function validateArgs(
       }
       return undefined;
     }
+    case "mock_route":
+      return validateMockRouteArgs(args);
+    case "list_mocks":
+      return validateMockListArgs(args);
+    case "set_mock_enabled":
+      return validateMockEnabledArgs(args);
+    case "clear_mocks":
+      return validateMockClearArgs(args);
     case "get_storage": {
       if (args.values !== undefined && typeof args.values !== "boolean")
         return "get_storage 的 values 需要布尔值";
@@ -772,11 +940,55 @@ export type GateDecision =
   { decision: "allow" } | { decision: "approve"; reason: string };
 
 /**
+ * 「恒逐次审批、不吃会话记忆」的工具判定（调用方可省略 mode = 按默认档口径）。
+ *
+ * - `get_storage(values=true)`：读取用户真实登录态的 localStorage 值，属**读出**
+ *   方向的数据外带，与信任档无关 —— 任何档位（含 yolo）都逐次确认。
+ * - `mock_route`：**默认档**逐次审批且不提供记忆；**免审批档（auto/yolo）只放行
+ *   静态改写**。带 `fetchReal` 或 `set-cookie` 的规则任何档位都逐次审批 ——
+ *   前者由主进程携带浏览器 Cookie 重放真实请求、并被 Playwright 自动补
+ *   `access-control-allow-origin`，后者可直接写 HttpOnly/兄弟域 Cookie，两者
+ *   都超出 `evaluate_script` / `navigate_page` 的能力面（见
+ *   `mockRouteSpec.mockRouteRequiresApprovalAnyTier`）。
+ */
+export function requiresPerCallApproval(
+  def: BrowserToolDef,
+  args: Record<string, unknown>,
+  mode?: PermissionMode,
+  planMode?: boolean,
+): boolean {
+  if (def.name === "get_storage" && args.values === true) return true;
+  if (def.name === "mock_route") {
+    return !isAutoApproveMode(mode, planMode) || mockRouteRequiresApprovalAnyTier(args);
+  }
+  return false;
+}
+
+/** `mock_route` 审批理由：真实请求重放与 Set-Cookie 注入都必须让用户在审批面知情。 */
+function mockGateReason(args: Record<string, unknown>): string {
+  if (args.fetchReal === true) {
+    const method = typeof args.method === "string" ? args.method.toUpperCase() : "(页面的任意方法)";
+    const times = typeof args.times === "number" ? `${args.times} 次` : "不限次数";
+    return `拦截并改写网络响应必须经用户逐次审批；fetchReal 将携带浏览器 Cookie 向真实服务器重发 ${method} 请求（${times}）并回传真实正文`;
+  }
+  if (mockRouteSetsCookieHeader(args)) {
+    return "拦截并改写网络响应必须经用户逐次审批；响应头会写入 Set-Cookie（可覆盖真实站点的 Cookie，含 HttpOnly）";
+  }
+  return "拦截并改写网络响应必须经用户逐次审批";
+}
+
+/**
  * 动作出口闸口（纯判定，执行在 BrowserService）：
  * - read → 放行（只读动作在各 PermissionMode 下均无副作用）；
  * - navigate → 目标主机在白名单内放行，否则强制审批（导航改变页面状态
  *   且有钓鱼风险，不算只读）；
- * - write → 必须审批。
+ * - write → 必须审批；`mock_route` 的**静态改写**在免审批档（auto/yolo）随档直通，
+ *   其余档位恒逐次审批；带 `fetchReal` / `set-cookie` 的规则任何档位都逐次审批
+ *   （见 `requiresPerCallApproval`）。
+ *
+ * 不变量：任何「与档位无关」的硬闸都必须写进 `requiresPerCallApproval` 而不是只
+ * 写在这个函数里 —— 执行段（BrowserService）会用同一个谓词重算 `forcedApproval`
+ * 决定是否吃免审批档，两处不同源会出现「gate 说必须审批、执行段却直通」的静默旁路。
  */
 export function decideGate(
   def: BrowserToolDef,
@@ -792,7 +1004,7 @@ export function decideGate(
     // localStorage values 逐次审批；network includeBody 恒审批不吃直通档，
     // 但可经「本会话允许」记忆放行（用户主动授权的会话级许可）。
     if (
-      (def.name === "get_storage" && args.values === true) ||
+      requiresPerCallApproval(def, args) ||
       (def.name === "get_network" && args.includeBody === true)
     ) {
       return {
@@ -831,6 +1043,13 @@ export function decideGate(
     };
   }
 
+  if (requiresPerCallApproval(def, args, mode, planMode)) {
+    return {
+      decision: "approve",
+      // 理由按工具取：今后若有别的写工具进入该谓词，不得复用 Mock 的措辞。
+      reason: def.name === "mock_route" ? mockGateReason(args) : "写动作必须经用户审批",
+    };
+  }
   if (autoMode) return { decision: "allow" };
   return { decision: "approve", reason: "写动作必须经用户审批" };
 }
@@ -838,7 +1057,8 @@ export function decideGate(
 /**
  * 「本会话允许」授权记忆键（粒度决定放行范围）：
  * - write 工具：`${sessionId}|tool:${def.name}`（按工具粒度 —— 允许 click ≠
- *   允许 evaluate_script）；
+ *   允许 evaluate_script）；`mock_route` 默认档逐次审批、不提供记忆（免审批档
+ *   本就不弹卡，故也无键可言）；
  * - navigate 白名单外：`${sessionId}|nav:${host}`（URL 取小写主机名；非法 URL
  *   不可归键，永远逐次审批）；
  * - inspect：`${sessionId}|inspect:${tool}:${host}`（同域单工具粒度）；
@@ -852,6 +1072,7 @@ export function grantKey(
   args: Record<string, unknown>,
   contextHost?: string,
 ): string | undefined {
+  if (def.name === "mock_route") return undefined;
   if (def.tier === "write") return `${sessionId}|tool:${def.name}`;
   if (def.tier === "navigate") {
     const url = typeof args.url === "string" ? args.url : "";
@@ -1168,6 +1389,51 @@ export function summarizeArgs(
         ? `读取 localStorage 指定 ${n} 个键值`
         : "读取 localStorage 键清单";
     }
+    case "mock_route": {
+      const raw = typeof args.urlPattern === "string" ? args.urlPattern : "(无效规则)";
+      const pattern = formatMockPattern(raw);
+      const method = typeof args.method === "string" ? `${args.method.toUpperCase()} ` : "";
+      const real = args.fetchReal === true ? "，真实响应改写（每次命中重发一次真实请求）" : "";
+      if (Array.isArray(args.sequence)) {
+        const fails = args.sequence.filter(
+          (step) => !!step && typeof step === "object" && "fail" in step,
+        ).length;
+        const failText = fails > 0 ? `，其中 ${fails} 步为失败` : "";
+        return `拦截 ${method}${pattern} → ${args.sequence.length} 步响应${failText}${real}`;
+      }
+      if (typeof args.fail === "string") return `拦截 ${method}${pattern} → 失败 ${args.fail}`;
+      const headerEntries = args.headers && typeof args.headers === "object" && !Array.isArray(args.headers)
+        ? Object.entries(args.headers as Record<string, unknown>)
+        : [];
+      const rawType = headerEntries.find(([key]) => key.toLowerCase() === "content-type")?.[1];
+      const contentType = typeof rawType === "string" ? rawType.toLowerCase() : "";
+      // fetchReal 未指定状态码时真实状态在审批时尚未知，不能假装是 200。
+      const status = typeof args.statusCode === "number"
+        ? String(args.statusCode)
+        : args.fetchReal === true
+          ? "真实状态"
+          : "200";
+      const bodyChars = typeof args.body === "string"
+        ? `${args.body.length} 字符`
+        : typeof args.bodyBase64 === "string"
+          ? `base64 ${args.bodyBase64.length} 字符`
+          : args.fetchReal === true
+            ? "真实正文"
+            : "0 字符";
+      const scriptable = /html|javascript|ecmascript/.test(contentType) ? "，正文可被页面当脚本执行" : "";
+      const headerNames = headerEntries.map(([key]) => key);
+      const headers = headerNames.length > 0
+        ? `，headers: ${headerNames.slice(0, 5).join(",")}${headerNames.length > 5 ? "…" : ""}`
+        : "";
+      const delay = typeof args.delayMs === "number" && args.delayMs > 0 ? `，延迟 ${args.delayMs}ms` : "";
+      return `拦截 ${method}${pattern} → ${status}（body ${bodyChars}${scriptable}${headers}${delay}${real}）`;
+    }
+    case "list_mocks":
+      return "列出 Mock 路由";
+    case "set_mock_enabled":
+      return `${args.enabled === true ? "启用" : "暂停"} Mock 规则 ${String(args.ruleId ?? "(无效)")}`;
+    case "clear_mocks":
+      return args.ruleId ? `删除 Mock 规则 ${String(args.ruleId)}` : "清除全部 Mock 路由";
     case "list_pages":
       return "列出标签页";
     case "select_page":

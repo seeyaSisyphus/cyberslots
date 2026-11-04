@@ -18,15 +18,8 @@ import {
 } from "./pageIdentity";
 import { agentNewTabWithCleanup, isBuiltinHost, type BrowserHostLike } from "./hostTypes";
 import type { PageRef } from "./pageRef";
+import { textResult, type PageToolResult } from "./toolResult";
 
-/** 页面工具结果（MCP content 数组形状，脚本侧原样透传）。 */
-export interface PageToolResult {
-  content: Array<
-    | { type: "text"; text: string }
-    | { type: "image"; data: string; mimeType: string }
-  >;
-  isError?: boolean;
-}
 
 /**
  * 可选执行守卫（BrowserService 注入会话代次 + 桶身份 + abort 判据；缺省 =
@@ -94,13 +87,6 @@ export interface PageToolHost {
     url: string,
     timeout: number,
   ): Promise<void>;
-}
-
-export function textResult(text: string, isError = false): PageToolResult {
-  return {
-    content: [{ type: "text", text }],
-    ...(isError ? { isError: true } : {}),
-  };
 }
 
 /** 页面不可用统一文案（不存在 / 他人页同一出口，不泄漏对方 sessionId，I7）。 */
