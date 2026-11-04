@@ -17,7 +17,7 @@ import { adoptStrategyLabel, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS } from '../EngineIcon';
-import { useRoleModelLabel } from './modelCatalogs';
+import { useEngineModelLabel } from '../../hooks/useEngineCatalogs';
 import ArtifactZoom from './ArtifactZoom';
 import RaceLane from './RaceLane';
 import MdLink from '../MdLink';
@@ -75,7 +75,7 @@ export default function JudgePanel({ race, readOnly = false }: { race: RaceGroup
  *  推荐产出后显示 banner（结论一行 + 展开/采纳/忽略；详情弹窗由 banner 自持）。 */
 function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
   const t = useT();
-  const modelLabel = useRoleModelLabel();
+  const modelLabel = useEngineModelLabel();
   const adopt = useRaceStore((s) => s.adopt);
   const openTune = useRaceStore((s) => s.openTune);
   const restartPlanning = useRaceStore((s) => s.restartPlanning);
@@ -445,7 +445,7 @@ function Working({
   onRevoke?: () => void;
 }): JSX.Element {
   const t = useT();
-  const modelLabel = useRoleModelLabel();
+  const modelLabel = useEngineModelLabel();
   const openTune = useRaceStore((s) => s.openTune);
   const sessionId = race.sessions.judge;
   const cancelling = useChatStore((s) => (sessionId ? !!s.cancelling[sessionId] : false));

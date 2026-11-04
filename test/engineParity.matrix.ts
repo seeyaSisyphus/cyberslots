@@ -214,10 +214,14 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     stage: 'P3',
   },
   {
-    id: 'fallback.raceModelCatalogs',
+    id: 'fallback.engineModelCatalog',
     kind: 'fallback',
-    consequence: '★ 赛马模型目录 fallthrough 到 opencode → 选单里出现别的引擎的模型',
-    probe: { kind: 'regex-window', file: 'src/renderer/src/components/race/modelCatalogs.ts', anchor: 'const modelOptions', window: 55 },
+    consequence: '★ 引擎模型目录 fallthrough 到 opencode → 选单里出现别的引擎的模型',
+    // 探针跟**真源**走：2026-11-05 把枚举从 `race/modelCatalogs.ts` 提到
+    // `@shared/engineModelCatalog`（桌面与主进程共用），锚点改为枚举函数本身。
+    // 窗口 95 只罩函数体（117-203）与其上方的数据源/常量（无引擎字面量），
+    // 不罩文件末尾的 `OPENCODE_ENGINE` 常量（否则 opencode 的 waived 格会被判 stale）。
+    probe: { kind: 'regex-window', file: 'src/shared/engineModelCatalog.ts', anchor: 'export function enumerateEngineModelOptions', window: 95 },
     stage: 'P3',
   },
   {
@@ -252,14 +256,15 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     stage: 'P3',
   },
   {
-    id: 'fallback.defaultEffortsFor',
+    id: 'fallback.engineDefaultEfforts',
     kind: 'fallback',
     consequence: '手机端默认思考档落到空数组 → 档位选择器隐藏',
-    // 窗口收到 4：`defaultEffortsFor` 本身只有 6 行（三分支 + `return []`）。原为 25 ——
-    // 那会罩到**紧邻的 `availabilityFromSnap`**，其返回对象里有一行
-    // `antigravity: snap.antigravity.installed`（按引擎的**可用性**标志表，与本面无关），
+    // 探针跟**真源**走：2026-11-05 主进程的 `defaultEffortsFor` 删掉，改由
+    // `@shared/engineModelCatalog.engineDefaultEfforts` 统一（桌面与主进程共用）。
+    // 窗口 8 只罩该函数体（pi/codex/claude/omp 四个显式分支 + return []）：
+    // 原窗口 25 会罩到紧邻的 `availabilityFromSnap`（按引擎的可用性标志表，与本面无关），
     // 于是 agy 的豁免被判成「源码里提到了它」而红（实测 WAIVER_STALE 假阳性）。
-    probe: { kind: 'regex-window', file: 'src/main/remote/rpcHandler.ts', anchor: 'defaultEffortsFor', window: 4 },
+    probe: { kind: 'regex-window', file: 'src/shared/engineModelCatalog.ts', anchor: 'export function engineDefaultEfforts', window: 8 },
     stage: 'P3',
   },
   {
@@ -507,10 +512,10 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     dsh: R,
     pi: R,
   },
-  'fallback.raceModelCatalogs': {
+  'fallback.engineModelCatalog': {
     kimi: R,
     codex: R,
-    opencode: W('opencode 是该函数的 **fallthrough 目标**（末尾默认分支就是 opencode 目录），故刻意不具名'),
+    opencode: W('opencode 分支由具名常量 OPENCODE_ENGINE 表达（字面量探针不可见，故本格保持 waived）；末尾 return [] 才是未知引擎兜底，不再把 opencode 目录当 fallthrough 目标'),
     'omp': R,
     claude: R,
     dsh: R,
@@ -572,11 +577,11 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     dsh: R,
     pi: R,
   },
-  'fallback.defaultEffortsFor': {
-    // 窗口收窄（25 → 4）后暴露：这三家的 `R` 原本是**假通过** —— 探针只所以看得见它们，
-    // 是因为窗口罩到了紧邻的 `availabilityFromSnap`（按引擎的可用性标志表）。本表
-    // （`defaultEffortsFor`）**只列 codex/claude/omp**，其余一律 `return []`。
-    // 而这三家的档位另有来源（运行时目录，见 fallback.engineEffortsFor 面）→ 落到 [] 正确。
+  'fallback.engineDefaultEfforts': {
+    // 真源 `@shared/engineModelCatalog.engineDefaultEfforts`：只列 codex/claude/omp/pi
+    // （pi 显式空表 = 目录未就绪时不展示模型未必支持的七档超集），
+    // kimi/opencode/dsh 一律 `return []` —— 它们的档位来自运行时目录
+    // （`fallback.engineEffortsFor` 面），落到 [] 是该路径的正确兜底。
     kimi: W('kimi 的档位来自 providers 快照（engineEffortsFor 面），本静态表不列它 → 落到 [] 是该路径的正确兜底'),
     opencode: W('opencode 的档位来自运行时目录（engineEffortsFor 面），本静态表不列它'),
     dsh: W('dsh 的档位来自运行时目录（engineEffortsFor 面），本静态表不列它'),

@@ -66,7 +66,7 @@ import { BrandSpinner } from './brand';
 import MdLink from './MdLink';
 import { MdRender } from './MdRender';
 import { resolveEffectiveEffort } from '../effort';
-import { modelDisplayLabel } from './race/modelCatalogs';
+import { modelDisplayLabel } from '@shared/engineModelCatalog';
 import { Tip } from './Tip';
 import { WorkflowCard } from './WorkflowCard';
 import { SubagentSection, SubagentStats, SubagentTranscript } from './SubagentTranscript';

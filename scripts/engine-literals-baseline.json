@@ -18,7 +18,7 @@
     "src/main/race/RaceManager.ts": 2,
     "src/main/remote/raceProjection.ts": 1,
     "src/main/remote/remoteService.ts": 8,
-    "src/main/remote/rpcHandler.ts": 32,
+    "src/main/remote/rpcHandler.ts": 28,
     "src/main/slash/slashService.ts": 9,
     "src/main/trust/trustService.ts": 6,
     "src/renderer/src/components/Composer.tsx": 17,
@@ -29,10 +29,10 @@
     "src/renderer/src/components/SettingEffectToast.tsx": 7,
     "src/renderer/src/components/SettingsSubagents.tsx": 13,
     "src/renderer/src/components/SettingsView.tsx": 14,
-    "src/renderer/src/components/race/modelCatalogs.ts": 23,
     "src/renderer/src/effort.ts": 7,
     "src/renderer/src/store/chatStore.ts": 6,
     "src/shared/claudeModelLabels.ts": 1,
+    "src/shared/engineModelCatalog.ts": 27,
     "src/shared/messageFold.ts": 1,
     "src/shared/mobileImagePolicy.ts": 1,
     "src/shared/planAnnotation.ts": 4,
@@ -97,6 +97,13 @@
       "total": 258,
       "up": 0,
       "down": 21
+    },
+    {
+      "date": "2026-11-04",
+      "reason": "模块搬迁：race/modelCatalogs.ts（23 处）迁至 @shared/engineModelCatalog.ts，并把 rpcHandler 的 defaultEffortsFor 4 个引擎分支并入（该文件同减 4）；全仓总数 258 不变，非新增比较",
+      "total": 258,
+      "up": 1,
+      "down": 2
     }
   ]
 }

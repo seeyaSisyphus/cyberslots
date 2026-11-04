@@ -3,7 +3,8 @@
  * 纯逻辑单一真源（双端共用，引擎无关）。
  *
  * 由来（2026-10-27 用户实测）：同一个模型目录在两端被投影成多种形状 —— 桌面
- * `race/modelCatalogs.ts` 与手机 `SessionToolbar` 各写一份 `modelDisplayLabel`；分组
+ * `@shared/engineModelCatalog` 的引擎感知包装与手机 `SessionToolbar` 各写一份
+ * `modelDisplayLabel`；分组
  * 在渲染层各处各拼一次（桌面 Composer 的 `ompGroups`/`ocGroups`、手机 `ModelList`、
  * `SelectSheet`、两个「模型展示」面）；隐藏黑名单的「引擎 → 字段」派生散落 8 处。
  * 结果是同一个 provider 在对话内、设置页、赛马面板里显示不同的组头与长名，且
@@ -12,7 +13,7 @@
  * **零引擎字面量比较**（`scripts/check-engine-literals.mjs` 逐文件只减不增、新文件
  * 基线为 0）：引擎差异一律由调用方**注入数据源**（`labels` / `claudeAliases` /
  * `aliasGuard` / `staticLabels` / `stripPrefix`）或查表（`HIDDEN_MODEL_FIELDS`）表达，
- * 引擎枚举本身留在端内（桌面 `enumerateRoleModelOptions` / 主进程投影）。
+ * 引擎枚举在 `@shared/engineModelCatalog`（桌面与主进程共用，2026-11-05 从 race/ 迁出）。
  *
  * 依赖方向：`shared-ui → shared`；本文件只依赖 `./types` 与 `./claudeModelLabels`
  * 的纯函数，不引协议/设置模块（避免 shared 内部环）。
@@ -66,7 +67,7 @@ function stripSlugPrefix(id: string): string {
 }
 
 /**
- * 统一展示名解析（语义逐条 cut-paste 自桌面 `race/modelCatalogs.ts:94-164` 与手机
+ * 统一展示名解析（语义逐条 cut-paste 自桌面 `engineModelCatalog.ts` 的引擎感知包装与手机
  * `SessionToolbar.tsx:153-169`，**不重写**）：
  *  ① `claudeAliases` 存在 → `claudeModelLabel(id, claudeAliases[id], lang, opts)`
  *     （契约 171/260：claude 的 modelId 是别名槽位，第三方网关必须显示实际模型名）；

@@ -1,14 +1,18 @@
 // @vitest-environment jsdom
 // 需要 jsdom：渲染层模块（logger.ts 等）模块级访问 window。
 /**
- * `useRoleCatalogs`（赛马角色目录数据源）的 omp 黑名单/默认模型口径。
+ * `useEngineCatalogs`（引擎模型目录数据源）的 omp 黑名单/默认模型口径。
  *
  * oh-my-pi 只剩 `omp` 一个引擎（2026-10-21 由 `omp-rpc` 正名），模型目录只有一份
  * `ompCatalog`，展示黑名单为 `ompHiddenModels`。本文件钉住：
  *
  *   ① `modelOptions('omp')` 必须用 `ompHiddenModels` 过滤；
  *   ② `defaultModel('omp')` 必须取**同一份可见集**的首项（不再与别的引擎共用
- *      `ompVisible[0]` 那支旧口径 —— 「隐藏了目录首项却默认到它」就是一个静默错值）。
+ *      `ompVisible[0]` 那支旧口径 —— 「隐藏了目录首项却默认到它」就是一个静默错值）；
+ *   ③ 未知引擎返回空集，绝不回退到 opencode 目录。
+ *
+ * 快照来源是 `store/engineConfigsSnapshot` 单槽（不是 hook 自己的请求结果）——
+ * 用例直接种入单槽，模拟「胜出请求已写入」的生产路径。
  */
 
 import { act } from 'react';
@@ -18,8 +22,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineConfigsSnapshot, OmpCatalog } from '@shared/types';
 
-import { useChatStore } from '../../store/chatStore';
-import { useRoleCatalogs, type RoleCatalogs } from './modelCatalogs';
+import { useChatStore } from '../store/chatStore';
+import { resetEngineConfigsSnapshotForTest, setEngineConfigsSnapshot } from '../store/engineConfigsSnapshot';
+import { useEngineCatalogs, type EngineCatalogs } from './useEngineCatalogs';
 
 /** 目录首项是 p/x —— 「默认模型取可见集首项」的判据全靠这个顺序。 */
 const OMP_CATALOG: OmpCatalog = {
@@ -31,7 +36,7 @@ const OMP_CATALOG: OmpCatalog = {
 
 const roots: Root[] = [];
 /** 渲染期回填最新一次 hook 返回值（宿主组件本身不渲染 DOM）。 */
-const holder: { current: RoleCatalogs | null } = { current: null };
+const holder: { current: EngineCatalogs | null } = { current: null };
 
 /** 配置快照的最小真实形态（空目录）。`refreshEngineConfigsTracked` 的真实返回是
  *  `{ snap, stale }`，hook 只在非 stale 时 setSnap —— 测试替身必须同型；否则真实
@@ -48,7 +53,7 @@ const CONFIG_SNAPSHOT = {
 } as unknown as EngineConfigsSnapshot;
 
 function Host(): null {
-  holder.current = useRoleCatalogs(true);
+  holder.current = useEngineCatalogs(true);
   return null;
 }
 
@@ -64,6 +69,7 @@ async function mountHost(): Promise<void> {
 
 /** 目录/hook 只依赖这几项 store 状态：直接置入，避免真实 IPC 与懒加载副作用。 */
 function seedStore(settings: Record<string, unknown>): void {
+  setEngineConfigsSnapshot(CONFIG_SNAPSHOT);
   useChatStore.setState({
     settings: { language: 'zh', ...settings } as never,
     ompCatalog: OMP_CATALOG,
@@ -79,11 +85,12 @@ function seedStore(settings: Record<string, unknown>): void {
   } as never);
 }
 
-const values = (engine: Parameters<RoleCatalogs['modelOptions']>[0]): string[] =>
+const values = (engine: Parameters<EngineCatalogs['modelOptions']>[0]): string[] =>
   holder.current!.modelOptions(engine).map((o) => o.value);
 
 beforeEach(() => {
   holder.current = null;
+  resetEngineConfigsSnapshotForTest();
   (window as unknown as { cyberslots: unknown }).cyberslots = new Proxy(
     {},
     { get: () => () => Promise.resolve(undefined) },
@@ -98,10 +105,11 @@ afterEach(() => {
   }
   document.body.innerHTML = '';
   useChatStore.setState({ ompCatalog: null } as never);
+  resetEngineConfigsSnapshotForTest();
   vi.restoreAllMocks();
 });
 
-describe('useRoleCatalogs · omp 黑名单', () => {
+describe('useEngineCatalogs · omp 黑名单', () => {
   it('omp 列表按 omp 那一栏过滤', async () => {
     seedStore({ ompHiddenModels: ['p/x'] });
     await mountHost();
@@ -111,7 +119,7 @@ describe('useRoleCatalogs · omp 黑名单', () => {
   });
 });
 
-describe('useRoleCatalogs · defaultModel 取 omp 可见集首项', () => {
+describe('useEngineCatalogs · defaultModel 取 omp 可见集首项', () => {
   it('omp 栏隐藏首项时默认模型让位到下一可见项', async () => {
     seedStore({ ompHiddenModels: ['p/x'] });
     await mountHost();
@@ -119,10 +127,41 @@ describe('useRoleCatalogs · defaultModel 取 omp 可见集首项', () => {
     expect(holder.current!.defaultModel('omp')).toBe('p/y');
   });
 });
-describe('useRoleCatalogs · 未知引擎不落别家目录', () => {
+
+describe('useEngineCatalogs · 未知引擎不落别家目录', () => {
   it('已退役/未知引擎返回空集（绝不回退到 opencode 目录）', async () => {
     seedStore({});
     await mountHost();
     expect(values('antigravity' as never)).toEqual([]);
+  });
+});
+
+describe('useEngineCatalogs · 快照竞态（设置页 claude 模型列表）', () => {
+  it('自身请求被判 stale 时仍消费胜出快照 —— 列表不退化成静态别名', async () => {
+    const snap = {
+      ...CONFIG_SNAPSHOT,
+      claude: { installed: true, modelLabels: { sonnet: 'wb/g:deepseek-flash' } },
+    } as unknown as EngineConfigsSnapshot;
+    // 生产路径：胜出的是 EnginePane 的 force 请求（写入单槽），而本 hook 自己的
+    // 非 force 请求返回 stale=true。旧实现 `if (!next.stale) setSnap(...)` 会把它
+    // 丢掉 → 模型列表只剩内置别名（用户看到的「Claude Sonnet」）。
+    setEngineConfigsSnapshot(snap);
+    useChatStore.setState({
+      settings: { language: 'zh' } as never,
+      ompCatalog: null,
+      opencodeCatalog: null,
+      dshCatalog: null,
+      refreshEngineConfigsTracked: vi.fn(async () => ({ snap, stale: true })) as never,
+      loadOpencodeCatalog: vi.fn(async () => undefined) as never,
+      loadOmpCatalog: vi.fn(async () => undefined) as never,
+      loadDshCatalog: vi.fn(async () => undefined) as never,
+    } as never);
+
+    await mountHost();
+
+    const opts = holder.current!.modelOptions('claude');
+    expect(opts.find((o) => o.value === 'sonnet')?.label).toBe('wb/g:deepseek-flash（Sonnet）');
+    // value 仍是别名槽位（CLI `--model` 的下发真值），不是实际模型 id。
+    expect(opts.map((o) => o.value)).toContain('sonnet');
   });
 });

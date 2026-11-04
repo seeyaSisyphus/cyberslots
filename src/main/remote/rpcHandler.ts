@@ -32,6 +32,7 @@ import {
 } from '@shared/types';
 import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { collectProviderNames, hiddenModelSlugs } from '@shared/modelCatalog';
+import { CLAUDE_EFFORTS, claudeModelOptions, engineDefaultEfforts } from '@shared/engineModelCatalog';
 import { sanitizeCronTaskId } from '@shared/cronTaskId';
 import { inferDeathHypothesis } from '@shared/bootTrace';
 import { extractFileChips } from '@shared/fileChips';
@@ -636,7 +637,6 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
 
 /** 远程思考档水合兜底（与桌面 effort.ts / RemoteService.fallbackThinking 同口径）。 */
 const CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
-const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 /** 模型展示名取自**引擎目录**的引擎（`models.labels` 投影的来源）。
  *  Record 形状而非数组：新引擎接入时必须显式表态「展示名从哪来」，漏填编译不过。
@@ -741,20 +741,6 @@ type SegmentCatalog = { models: ReadonlyArray<unknown>; error?: string };
 function settleSegment<T>(p: Promise<T>, budgetMs: number, label: string): Promise<T | null> {
   const settled = budgetMs > 0 ? withTimeout(p, budgetMs, `${label} 目录探测超预算`) : p;
   return settled.catch(() => null);
-}
-
-/** 未选具体模型时的引擎级兜底思考档位 —— 与桌面 race/modelCatalogs.effortOptions
- *  同口径：codex/omp/claude 有引擎级兜底；kimi/opencode/dsh 必须由所选模型的声明
- *  决定（无声明 = 控件禁用）。
- *  手机端缺这层兜底时「默认模型保持跟随」就永远改不了思考深度。 */
-/** Pi 的档位值域是模型相关的，且目录只在活会话启动后才可得 —— 未就绪时返回空
- *  （手机端隐藏选择器/「跟随引擎」），不展示模型未必支持的七档超集。 */
-function defaultEffortsFor(engine: EngineId): string[] {
-  if (engine === 'pi') return [];
-  if (engine === 'codex') return ['low', 'medium', 'high', 'xhigh'];
-  if (engine === 'claude') return ['low', 'medium', 'high', 'xhigh', 'max'];
-  if (engine === 'omp') return ['off', 'auto'];
-  return [];
 }
 
 function availabilityFromSnap(snap: EngineConfigsSnapshot): Record<EngineId, boolean> {
@@ -1012,34 +998,13 @@ export class RpcHandler {
           .filter((m) => !ompHidden.has(m.slug))
           .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.reasoning === false ? [] : m.efforts?.length ? ['off', 'auto', ...m.efforts] : ['off', 'auto'], m.provider));
       } else if (engine === 'claude') {
-        const labels = snap.claude.modelLabels;
-        const actualModels = snap.claude.actualModels;
-        // 如果设置了自定义网关映射（modelLabels），显示实际模型名而非裸别名。
-        // 否则回退到内置别名槽位列表。
-        const base: Array<{ value: string; label: string }> = [];
-        if (labels && Object.keys(labels).length > 0 && actualModels) {
-          // 有自定义映射：按 actualModels 显示实际模型名，带别名后缀。
-          for (const [alias, mapping] of Object.entries(actualModels)) {
-            if (mapping !== alias) {
-              base.push({
-                value: mapping,
-                label: `${mapping} (${labels[alias] ?? alias})`,
-              });
-            }
-          }
-        }
-        if (base.length === 0) {
-          // 无自定义映射：使用内置别名槽位。
-          base.push(
-            { value: 'default', label: labels?.default ? `Default（${labels.default}）` : 'Default（跟随登录）' },
-            { value: 'sonnet', label: 'Claude Sonnet' },
-            { value: 'opus', label: 'Claude Opus' },
-            { value: 'haiku', label: 'Claude Haiku' },
-            { value: 'fable', label: 'Claude Fable' },
-          );
-          if (labels?.custom) base.push({ value: 'custom', label: `Custom（${labels.custom}）` });
-        }
-        models = base.map((m) => modelOption(m.value, m.label, ['low', 'medium', 'high', 'xhigh', 'max']));
+        // 与桌面设置/赛马/定时任务**同一份**枚举（@shared/engineModelCatalog）：
+        // value 恒为别名槽位（CLI `--model` 的下发真值），label 由 claudeModelLabel
+        // 正名（网关映射 → 实际模型名；未映射 → 内置友好名）。旧 PWA bundle 读到的
+        // 仍是同一套别名值，label 的「预拼长名」语义不变。
+        models = claudeModelOptions(snap.claude, settings.language).map((m) =>
+          modelOption(m.value, m.label, CLAUDE_EFFORTS),
+        );
       } else if (engine === 'pi') {
         models = (getPiCatalog()?.models ?? []).map((m) =>
           modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.thinkingLevels, m.provider),
@@ -1052,7 +1017,7 @@ export class RpcHandler {
       }
       out[engine] = {
         models,
-        defaultEfforts: defaultEffortsFor(engine),
+        defaultEfforts: engineDefaultEfforts(engine),
         // 模型展示管理行（**未过滤**黑名单）：`models` 已滤掉隐藏项，手机端若拿它
         // 渲染管理列表，刚隐藏的模型当场消失、再也点不回来。故管理面另给全量行
         // （只给 opencode/omp —— 其余引擎没有隐藏黑名单，无此面）。
@@ -2969,7 +2934,7 @@ export class RpcHandler {
         defaultEffort = entry?.defaultEffort ?? cfg?.defaultEffort;
         // 空表 = 拉取失败或引擎确实没有模型（两者不可区分）→ 不动展示名表，
         // 保留旧表防抖动（与 omp 分支同口径）。
-        // alias guard（与桌面 modelCatalogs kimi 分支同判据，契约 260 双端同构）：
+        // alias guard（与桌面 @shared/engineModelCatalog 的 kimi 分支同判据，契约 260 双端同构）：
         // 引擎 display_name 语义是 `displayName ?? name ?? id`，用户没写
         // display_name 的别名条目会回落到**上游模型 id**（实测：`Kimi K3` →
         // `kimi-k3-1`、`GLM 5.3` → `glm-5.3`）—— 那是技术 id 不是用户起的名，
@@ -3007,7 +2972,7 @@ export class RpcHandler {
         if (ompCatalog && !ompCatalog.error) catalog = ompCatalog.models;
       } else if (meta.engine === 'pi') {
         // Pi 档位值域按模型（目录就绪后由适配器写进进程级缓存）；目录未就绪时
-        // 返回 undefined，手机端用 defaultEffortsFor 的超集兜底。
+        // 返回 undefined，手机端用 engineDefaultEfforts 的超集兜底。
         const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
         efforts = info?.efforts;
         defaultEffort = info?.defaultEffort;

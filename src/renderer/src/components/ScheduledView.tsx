@@ -29,7 +29,8 @@ import { defaultOnceAt, OncePicker } from './cron/OncePicker';
 import { SessionPickerModal } from './cron/SessionPickerModal';
 import { RunDetailModal } from './cron/RunDetailModal';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
-import { modelDisplayLabel, useRoleCatalogs } from './race/modelCatalogs';
+import { modelDisplayLabel } from '@shared/engineModelCatalog';
+import { useEngineCatalogs } from '../hooks/useEngineCatalogs';
 import { withCurrent } from '@shared/modelCatalog';
 import { dshPresetLabel, resolveEffectiveDshPreset } from '@shared/dshPresets';
 import { FolderBrowserModal } from './FolderBrowserModal';
@@ -565,7 +566,7 @@ function TaskForm({
   const dshDefaultPreset = useChatStore((s) => s.settings?.engineDefaults?.dsh?.agentPreset);
   const engines = useEngineOrder();
   // 赛马配置同款目录数据源：引擎→模型→思考档位（懒加载 opencode/omp 目录）。
-  const role = useRoleCatalogs(true);
+  const role = useEngineCatalogs(true);
   const kimiModels = useChatStore((s) => s.kimiModels);
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
   // dsh 模式清单（与赛马面板同源；目录未到为空数组 = 不渲染模式行）。

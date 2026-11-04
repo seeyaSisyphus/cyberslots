@@ -76,8 +76,10 @@ describe('engine.settingsCatalog — claude 别名映射投影', () => {
     expect(catalog.claude?.modelLabels).toEqual({ opus: 'k3-256k', sonnet: 'deepseek-flash' });
     // 未配 ANTHROPIC_MODEL 时 default 槽位仍回落「跟随登录」（不回退既有行为）。
     expect(catalog.claude?.models.find((m) => m.value === 'default')?.label).toBe('Default（跟随登录）');
-    // 别名槽位行仍用内置展示名（真实模型名只走 modelLabels，不污染主模型下拉）。
-    expect(catalog.claude?.models.find((m) => m.value === 'opus')?.label).toBe('Claude Opus');
+    // 别名槽位行与桌面设置/赛马/定时任务**同一份** `claudeModelOptions`：
+    // label 由 `claudeModelLabel` 正名（网关映射 → 实际模型名），value 仍是别名槽位
+    // （CLI `--model` 的下发真值）。契约 171：已配置别名统一展示为「自定义名（别名短名）」。
+    expect(catalog.claude?.models.find((m) => m.value === 'opus')?.label).toBe('k3-256k（Opus）');
   });
 });
 

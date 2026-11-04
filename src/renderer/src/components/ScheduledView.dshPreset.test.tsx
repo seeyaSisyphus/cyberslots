@@ -32,7 +32,7 @@ function session(id: string): Record<string, unknown> {
   return { id, title: `会话 ${id}`, engine: 'codex', cwd: '', createdAt: 1, updatedAt: 1 };
 }
 
-/** 引擎配置快照：useRoleCatalogs 的目录懒加载会读它，缺字段会在 applySnapshot 崩。 */
+/** 引擎配置快照：useEngineCatalogs 的目录懒加载会读它，缺字段会在 applySnapshot 崩。 */
 const ENGINE_SNAPSHOT = {
   kimi: { exists: true, providers: [] },
   codex: { exists: true, catalogModels: [], model: '', reasoningEffort: '', multiAgentV2: false, multiAgent: false, agentsEnabled: false },

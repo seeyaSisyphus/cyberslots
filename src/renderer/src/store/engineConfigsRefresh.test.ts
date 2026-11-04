@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EngineConfigsSnapshot, PiConfigModelView } from '@shared/types';
 import { useChatStore } from './chatStore';
 import { piModelsPatchFromSnapshot, resetEngineConfigsRequestStateForTest } from './engineConfigsRefresh';
+import { getEngineConfigsSnapshot } from './engineConfigsSnapshot';
 import { resetPiCatalogLoaderForTest } from './piCatalogLoader';
 import { getPiCatalogRevision, resetPiCatalogRevision } from './piCatalogRevision';
 
@@ -171,5 +172,34 @@ describe('refreshEngineConfigsTracked × Pi 目录', () => {
     expect(getPiCatalogRevision()).toBe(2);
     // 不 rejection：能走到这里即已 resolve；再显式确认 Promise 状态。
     await expect(useChatStore.getState().refreshEngineConfigsTracked(false)).resolves.toMatchObject({ stale: false });
+  });
+});
+
+/**
+ * 快照单槽（2026-11-05 设置页模型列表回归的根因）。
+ *
+ * 生产竞态：设置页 `EnginePane` 在子组件 effect 之后立刻发起 force 刷新，
+ * 子组件（`useEngineCatalogs`）的非 force 请求当场被判 stale —— 旧实现让 hook
+ * 自己 await 那次请求并丢弃 stale 结果，于是永远拿不到快照（模型列表退化成
+ * 静态别名）。修法 = 胜出快照写入单槽、消费方订阅单槽。
+ */
+describe('refreshEngineConfigsTracked · 快照单槽', () => {
+  it('★ 被 force 超越的迟到结果不覆盖单槽；force 的结果胜出', async () => {
+    const a = deferred<EngineConfigsSnapshot>();
+    const b = engineSnapshot({ installed: true, version: 'fresh' });
+    installApi({
+      engineConfigsGet: vi.fn().mockReturnValueOnce(a.promise).mockResolvedValueOnce(b),
+    });
+
+    const pA = useChatStore.getState().refreshEngineConfigsTracked(false);
+    const pB = useChatStore.getState().refreshEngineConfigsTracked(true);
+    await pB;
+    expect(getEngineConfigsSnapshot()).toBe(b);
+
+    a.resolve(engineSnapshot({ installed: true, version: 'stale' }));
+    const resA = await pA;
+    expect(resA.stale).toBe(true);
+    // 迟到的 A 不得把单槽拽回旧快照。
+    expect(getEngineConfigsSnapshot()).toBe(b);
   });
 });

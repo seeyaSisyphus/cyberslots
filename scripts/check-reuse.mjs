@@ -89,10 +89,11 @@ const REPEAT_DENYLIST = [
   'fullHandoverBlocked',
   'useNativeHandover',
   // 模型目录派生（契约 202：短名 / provider 分组 / 搜索 / 当前值兜底 / 隐藏过滤
-  // 的唯一真源在 @shared/modelCatalog）。此前桌面 race/modelCatalogs.ts 与手机
-  // SessionToolbar 各写一份 modelDisplayLabel，分组散落 7 处、隐藏字段表 8 处。
-  // 注：`modelDisplayLabel` 不入册 —— 桌面 `race/modelCatalogs.ts` 保留同名薄适配器
-  // （公开 API 与展示位签名不变），实现委托共享件，不是第二份实现。
+  // 的唯一真源在 @shared/modelCatalog；引擎枚举在 @shared/engineModelCatalog）。
+  // 此前桌面 race/modelCatalogs.ts 与手机 SessionToolbar 各写一份 modelDisplayLabel，
+  // 分组散落 7 处、隐藏字段表 8 处。
+  // 注：`modelDisplayLabel` 不入册 —— @shared/engineModelCatalog 保留同名引擎感知
+  // 适配器（公开 API 与展示位签名不变），实现委托共享件，不是第二份实现。
   'modelProviderOf',
   'modelProviderLabel',
   'stripProviderPrefix',

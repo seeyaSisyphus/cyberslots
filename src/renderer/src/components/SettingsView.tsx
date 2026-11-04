@@ -33,7 +33,7 @@ import {
   DEVICE_DURATION_MIN_SEC,
   DEVICE_DURATION_MAX_SEC,
 } from '@shared/deviceMetrics';
-import { useRoleCatalogs } from './race/modelCatalogs';
+import { useEngineCatalogs } from '../hooks/useEngineCatalogs';
 import { filterModelOptions, groupModelOptions, withCurrent } from '@shared/modelCatalog';
 import { useEscClose } from '../hooks/useEscClose';
 import { createPortal } from 'react-dom';
@@ -3139,7 +3139,7 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
 /** 子代理卡映射表：能力级别 → 卡片渲染器（表驱动，禁止再写逐引擎分支）。
  *  新增 unified 级引擎须先提供专属卡并登记进 SUBAGENT_CAPABILITIES。
  *  `ctx.snap` 是本页刚读到的引擎配置快照：unified 卡用它把 kimi 模型按 config.toml 的
- *  provider 分组（与赛马/引擎默认同一份 `enumerateRoleModelOptions`），不必再起一个 hook。 */
+ *  provider 分组（与赛马/引擎默认同一份 `enumerateEngineModelOptions`），不必再起一个 hook。 */
 const SUBAGENT_CARD: Partial<
   Record<SubagentCapabilityLevel, (engine: EngineId, ctx: { snap: EngineConfigsSnapshot | null }) => JSX.Element>
 > = {
@@ -3241,7 +3241,7 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
   const lang = useLang();
   const settings = useChatStore((s) => s.settings);
   const saveSettings = useChatStore((s) => s.saveSettings);
-  const { modelOptions, effortOptions, dshCatalog } = useRoleCatalogs(true);
+  const { modelOptions, effortOptions, dshCatalog } = useEngineCatalogs(true);
   const dshCatalogLoading = useChatStore((s) => s.dshCatalogLoading);
   const def = settings?.engineDefaults?.[engine] ?? {};
   const models = modelOptions(engine);

@@ -89,7 +89,7 @@ import AtFileMenu from './AtFileMenu';
 import { isAnnotationSelection, isRaceArtifactSelection, isTerminalSelection, selectionLineCount, selectionRangeLabel } from '../selections';
 import { CLAUDE_EFFORTS, EFFORTS, OMP_BASE_EFFORTS, resolveEffectiveEffort } from '../effort';
 import { activeFirstRoots } from '../workspaceContext';
-import { modelDisplayLabel } from './race/modelCatalogs';
+import { modelDisplayLabel } from '@shared/engineModelCatalog';
 import {
   filterModelOptions,
   modelProviderLabel,

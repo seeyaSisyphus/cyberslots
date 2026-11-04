@@ -16,12 +16,12 @@ import ArtifactZoom from './ArtifactZoom';
 import EliminateButton from './EliminateButton';
 import MdLink from '../MdLink';
 import { MdRender } from '../MdRender';
-import { useRoleModelLabel } from './modelCatalogs';
+import { useEngineModelLabel } from '../../hooks/useEngineCatalogs';
 import { IconButton } from '../IconButton';
 
 export default function ArtifactsPreview({ race, fill = false }: { race: RaceGroup; fill?: boolean }): JSX.Element {
   const t = useT();
-  const modelLabel = useRoleModelLabel();
+  const modelLabel = useEngineModelLabel();
   const eliminateRacer = useRaceStore((s) => s.eliminateRacer);
   const art = race.artifacts ?? {};
   // 参赛选手（2–3 位，剔除者退场）动态排列；徽章统一品牌金、靠字母区分。

@@ -24,7 +24,8 @@ import { useChatStore } from '../../store/chatStore';
 import { needsPiCatalog } from '../../store/piCatalogLoader';
 import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
 import { effortLabel } from '@shared/format';
-import { maxEffort, useRoleCatalogs } from './modelCatalogs';
+import { maxEffort } from '@shared/engineModelCatalog';
+import { useEngineCatalogs } from '../../hooks/useEngineCatalogs';
 import { withCurrent } from '@shared/modelCatalog';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { Select } from '../Select';
@@ -53,7 +54,7 @@ export default function RoleTuneDialog(): JSX.Element | null {
   const race = useRaceStore((s) => (s.activeRaceId ? s.races[s.activeRaceId] : undefined));
   const availability = useChatStore((s) => s.engineAvailability);
   const engineOrder = useEngineOrder();
-  const { modelOptions, defaultModel, effortOptions } = useRoleCatalogs(open);
+  const { modelOptions, defaultModel, effortOptions } = useEngineCatalogs(open);
   const [drafts, setDrafts] = useState<Partial<Record<TuneRole, RoleDraft>> | null>(null);
   const [saving, setSaving] = useState(false);
   // 可调角色：环节内快捷入口走 `tuneableRolesForStage`（单一真源）；顶栏总控走

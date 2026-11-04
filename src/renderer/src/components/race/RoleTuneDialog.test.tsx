@@ -19,13 +19,16 @@ import type { RaceGroup } from '@shared/race';
 // 目录数据源会经 chatStore.refreshEngineConfigs 打 IPC（window.cyberslots），
 // 本组只断言「列出哪些角色行」，与目录无关 —— 桩掉避免 unhandled rejection
 // 污染退出码（AGENTS.md「测试基建自检」）。
-vi.mock('./modelCatalogs', () => ({
-  useRoleCatalogs: () => ({
+vi.mock('../../hooks/useEngineCatalogs', () => ({
+  useEngineCatalogs: () => ({
+    snap: null,
+    ocCatalog: null,
+    ompCatalog: null,
+    dshCatalog: null,
     modelOptions: () => [],
     defaultModel: () => '',
     effortOptions: () => [],
   }),
-  maxEffort: () => '',
 }));
 
 import RoleTuneDialog from './RoleTuneDialog';

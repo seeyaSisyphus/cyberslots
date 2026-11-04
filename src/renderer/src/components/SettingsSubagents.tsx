@@ -12,7 +12,7 @@ import { SettingInfoTip } from './SettingRow';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { useT, subagentInheritLabel } from '../i18n';
-import { enumerateRoleModelOptions, modelDisplayLabel } from './race/modelCatalogs';
+import { enumerateEngineModelOptions, modelDisplayLabel } from '@shared/engineModelCatalog';
 import { Select } from './Select';
 
 /** 子代理角色模型选项 = 可见模型（隐藏项剔除）+ **当前项保留**。
@@ -272,10 +272,10 @@ export function KimiSubagentCard({ snap }: { snap?: EngineConfigsSnapshot | null
   const applyPending = useChatStore((s) => s.subagentApply.kimi ?? 0);
   const applyDegraded = useChatStore((s) => s.subagentApplyDegraded.kimi);
   const cfg = settings?.kimiSubagentModel ?? { model: 'inherit', force: false };
-  /** 条目派生走与赛马/引擎默认模型**同一份** `enumerateRoleModelOptions`（短名 + provider
+  /** 条目派生走与赛马/引擎默认模型**同一份** `enumerateEngineModelOptions`（短名 + provider
    *  组头 + 隐藏过滤），不在本卡另写一份分组。快照未就绪（冷启动/读失败）时回落 store 的
    *  别名表 —— 与旧行为一致（只有别名，无组头），不至于把候选列表清空。 */
-  const grouped = enumerateRoleModelOptions('kimi', {
+  const grouped = enumerateEngineModelOptions('kimi', {
     snap: snap ?? null,
     ocCatalog: null,
     ompCatalog: null,

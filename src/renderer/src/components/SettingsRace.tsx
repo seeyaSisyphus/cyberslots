@@ -18,7 +18,7 @@ import type { AppSettings, EngineId, RaceRoleDefaultSetting } from '@shared/type
 import { adoptStrategyLabel, raceRoleKey, useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { DEFAULT_ENGINE_ORDER, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
-import { useRoleCatalogs } from './race/modelCatalogs';
+import { useEngineCatalogs } from '../hooks/useEngineCatalogs';
 import { Select } from './Select';
 import { SettingGroup, SettingRow, Toggle } from './SettingRow';
 import { Tip } from './Tip';
@@ -40,7 +40,7 @@ export interface RacePaneProps {
 
 export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
   const t = useT();
-  const { modelOptions, effortOptions } = useRoleCatalogs(true);
+  const { modelOptions, effortOptions } = useEngineCatalogs(true);
   const raceAvailability = useChatStore((s) => s.engineAvailability);
   const engineOrder = useEngineOrder();
   const race = settings.race ?? { enableRacerC: false, roles: {} };

@@ -7,6 +7,7 @@
 
 import type { EngineConfigsSnapshot, PiConfigModelView } from '@shared/types';
 import { getPiCatalogRevision, setPiCatalogRevision } from './piCatalogRevision';
+import { resetEngineConfigsSnapshotForTest, setEngineConfigsSnapshot } from './engineConfigsSnapshot';
 
 /** 配置快照的 Pi 目录段 → store 补丁（revision 对账，防旧快照清空新目录）。
  *
@@ -62,8 +63,14 @@ export function refreshEngineConfigsTrackedAction({
     // apply（生产 apply 会读满整个快照结构）、不推进 Pi 目录 revision、不写字段，
     // 但照常 resolve（stale 语义不变：被更新请求超越时仍为 true）。getSnap 的类型
     // 契约声明非空，这里的 undefined 是运行时兜底；消费方已核查不解引用该值
-    // （refreshEngineConfigs 的调用方均忽略返回值，useRoleCatalogs 用 `snap?.` 读取）。
-    if (!stale && snap) apply(snap, piModelsPatchFromSnapshot(snap));
+    // （refreshEngineConfigs 的调用方均忽略返回值，useEngineCatalogs 用 `snap?.` 读取）。
+    if (!stale && snap) {
+      // 胜出快照写入单槽：消费方（useEngineCatalogs）订阅它，而不是依赖「自己那次
+      // 请求恰好没被超越」—— 设置页 EnginePane 的 force 刷新会超越子组件的非 force
+      // 请求，旧实现因此永远拿不到快照（模型列表退化成静态别名）。
+      setEngineConfigsSnapshot(snap);
+      apply(snap, piModelsPatchFromSnapshot(snap));
+    }
     return { snap, stale };
   })();
   inflight = promise;
@@ -76,8 +83,9 @@ export function refreshEngineConfigsTrackedAction({
   return promise;
 }
 
-/** 测试用：清空代际/in-flight（模块级状态不随组件卸载重置）。 */
+/** 测试用：清空代际/in-flight 与快照单槽（模块级状态不随组件卸载重置）。 */
 export function resetEngineConfigsRequestStateForTest(): void {
   inflight = null;
   requestSeq = 0;
+  resetEngineConfigsSnapshotForTest();
 }

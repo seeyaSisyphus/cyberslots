@@ -55,7 +55,7 @@ function race(over: Partial<RaceGroup> = {}): RaceGroup {
 
 beforeEach(() => {
   // 审计现场泳道会水合角色会话（hydrateSession）；RoleTuneDialog 挂载时会经
-  // useRoleCatalogs 拉引擎配置与模型目录。缺 IPC 桩会中断水合 / 触发
+  // useEngineCatalogs 拉引擎配置与模型目录。缺 IPC 桩会中断水合 / 触发
   // unhandled rejection 把退出码打成 1（AGENTS.md「测试基建自检」，与
   // RaceView.repairReview.test 同因）。
   window.cyberslots = {

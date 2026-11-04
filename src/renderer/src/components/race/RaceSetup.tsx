@@ -3,7 +3,7 @@
  * Builder、审计）各自独立配置引擎/模型/思考档。发令后立即创建并开跑。
  *
  * 模型为下拉选择并预选各引擎默认值、思考深度默认最大档 —— 目录数据源
- * 见共用 hook `useRoleCatalogs`（与重试调参弹窗 RoleTuneDialog 共用）。
+ * 见共用 hook `useEngineCatalogs`（与重试调参弹窗 RoleTuneDialog 共用）。
  * 工作目录取当前激活会话的 cwd（work 模式）；纯聊天会话则各角色走草稿目录。
  */
 
@@ -45,7 +45,8 @@ import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
 import { Tip } from '../Tip';
 import { effortLabel } from '@shared/format';
 import ContextSeedEditor from './ContextSeedEditor';
-import { maxEffort, useRoleCatalogs } from './modelCatalogs';
+import { maxEffort } from '@shared/engineModelCatalog';
+import { useEngineCatalogs } from '../../hooks/useEngineCatalogs';
 import { withCurrent } from '@shared/modelCatalog';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
@@ -89,7 +90,7 @@ export default function RaceSetup(): JSX.Element | null {
   const raceDefaults = useChatStore((s) => s.settings?.race);
   const availability = useChatStore((s) => s.engineAvailability);
   const engineOrder = useEngineOrder();
-  const { snap, ocCatalog, dshCatalog, modelOptions, defaultModel, effortOptions } = useRoleCatalogs(open);
+  const { snap, ocCatalog, dshCatalog, modelOptions, defaultModel, effortOptions } = useEngineCatalogs(open);
   const [prompt, setPrompt] = useState('');
   const [roles, setRoles] = useState<Record<RaceRole, RoleDraft>>(DEFAULT_ROLES);
   const [includeC, setIncludeC] = useState(false);

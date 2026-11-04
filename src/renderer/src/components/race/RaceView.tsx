@@ -19,7 +19,7 @@ import { raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TP
 import { repairReviewRound } from '@shared/raceTranscript';
 import { countSeedEntries } from '@shared/raceSeed';
 import { useChatStore } from '../../store/chatStore';
-import { useRoleModelLabel } from './modelCatalogs';
+import { useEngineModelLabel } from '../../hooks/useEngineCatalogs';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS } from '../EngineIcon';
 import MdLink from '../MdLink';
@@ -37,7 +37,7 @@ import TuneEntryButton from './TuneEntryButton';
 import { useEscClose } from '../../hooks/useEscClose';
 import { IconButton } from '../IconButton';
 
-/** 角色副标题 = 「引擎 · 模型 · 思考档」。模型位走 useRoleModelLabel —— claude
+/** 角色副标题 = 「引擎 · 模型 · 思考档」。模型位走 useEngineModelLabel —— claude
  *  别名槽位被第三方网关转接时显示实际模型名，不把 sonnet 这类槽位名当模型名。 */
 function roleSubtitle(
   t: (key: MsgKey, params?: TParams) => string,
@@ -432,7 +432,7 @@ function DualLanes({
   onZoomRole: (role: RacerRole | null) => void;
 }): JSX.Element {
   const t = useT();
-  const modelLabel = useRoleModelLabel();
+  const modelLabel = useEngineModelLabel();
   const retryRacer = useRaceStore((s) => s.retryRacer);
   const eliminateRacer = useRaceStore((s) => s.eliminateRacer);
   const openTune = useRaceStore((s) => s.openTune);
@@ -542,7 +542,7 @@ export function RepairRoundView({
   onPickRound: (n: number) => void;
 }): JSX.Element {
   const t = useT();
-  const modelLabel = useRoleModelLabel();
+  const modelLabel = useEngineModelLabel();
   const [zoomed, setZoomed] = useState(false);
   const history = race.repairHistory ?? [];
   const entry = history.find((h) => h.round === round);
@@ -754,7 +754,7 @@ function AuditBody({ audit }: { audit: NonNullable<RaceGroup['audit']> }): JSX.E
  *  review=回看只读：无冲线放行按钮、无计时。 */
 export function AuditCard({ race, review = false, layout }: { race: RaceGroup; review?: boolean; layout: 'dock' | 'done' | 'full' }): JSX.Element {
   const t = useT();
-  const modelLabel = useRoleModelLabel();
+  const modelLabel = useEngineModelLabel();
   const overrideAudit = useRaceStore((s) => s.overrideAudit);
   const openTune = useRaceStore((s) => s.openTune);
   const [zoomed, setZoomed] = useState(false);
@@ -1043,7 +1043,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
  *  hideAudit=回看执行/修复阶段时只看泳道。 */
 function BuilderSection({ race, review = false, hideAudit = false }: { race: RaceGroup; review?: boolean; hideAudit?: boolean }): JSX.Element {
   const t = useT();
-  const modelLabel = useRoleModelLabel();
+  const modelLabel = useEngineModelLabel();
   const openTune = useRaceStore((s) => s.openTune);
   const [zoomed, setZoomed] = useState(false);
   const building = !review && (race.stage === 'building' || race.stage === 'repairing');
