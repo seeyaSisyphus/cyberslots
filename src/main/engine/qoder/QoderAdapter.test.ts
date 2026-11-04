@@ -616,7 +616,7 @@ describe('QoderAdapter provider 错误正文抑制', () => {
     await adapter.dispose();
   });
 
-  it('成功回合：被缓冲的 [Error] 正文按原样补发，不丢真实输出', async () => {
+  it('成功回合：纯 [Error] 正文仍被丢弃，不因 end_turn 回灌', async () => {
     let resolvePrompt: ((v: unknown) => void) | undefined;
     const pending = new Promise((resolve) => {
       resolvePrompt = resolve;
@@ -642,7 +642,41 @@ describe('QoderAdapter provider 错误正文抑制', () => {
     resolvePrompt?.({ stopReason: 'end_turn' });
     await turn;
 
-    expect(of(events, 'text.delta').at(-1)?.text).toBe(USAGE_LIMIT);
+    expect(of(events, 'text.delta')).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('成功回合：错误正文与真实回答同帧时只保留真实回答', async () => {
+    let resolvePrompt: ((v: unknown) => void) | undefined;
+    const pending = new Promise((resolve) => {
+      resolvePrompt = resolve;
+    });
+    const { adapter, events, channel } = harness({
+      respond: (method) => {
+        if (method === 'initialize') return { protocolVersion: 1 };
+        if (method === 'session/new') return { sessionId: 'sess-1' };
+        if (method === 'session/prompt') return pending;
+        return {};
+      },
+    });
+    await adapter.start();
+    const turn = adapter.prompt('hi');
+    channel.push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-1',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: `${USAGE_LIMIT}完美！让我详细总结一下。` },
+        },
+      },
+    });
+    resolvePrompt?.({ stopReason: 'end_turn' });
+    await turn;
+
+    const text = of(events, 'text.delta').map((e) => e.text).join('');
+    expect(text).toBe('完美！让我详细总结一下。');
     await adapter.dispose();
   });
 });

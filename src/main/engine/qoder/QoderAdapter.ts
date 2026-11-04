@@ -119,6 +119,22 @@ function isQoderProviderErrorText(text: string): boolean {
   });
 }
 
+/** 已知 qodercli provider 错误正文的完整块（可重复出现，也可能与真实正文同帧）。
+ *  只剥离开头的错误块，绝不吞掉后面的真实回答。 */
+const QODER_PROVIDER_ERROR_BLOCK_RE =
+  /^\s*(?:\[Error\]\s*)?(?:You['’]ve reached your usage limit[\s\S]*?(?:\[Upgrade Now\]\([^)]*\)|(?:resources|plan)\.)|Internal server error\.?(?:\s*Report Issue\s*\(input \/feedback\))?|Sorry, something went wrong\.?(?:\s*Please try again\.?)?(?:\s*Report Issue\s*\(input \/feedback\))?)\s*/i;
+
+/** 循环剥离开头的 provider 错误块；返回剩余真实正文（可能为空）。 */
+function stripLeadingProviderErrorBlocks(text: string): string {
+  let out = text;
+  for (let i = 0; i < 8; i += 1) {
+    const next = out.replace(QODER_PROVIDER_ERROR_BLOCK_RE, '');
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
 /** 从 settings 的 `providers` 收集自定义 provider id（只读键名与 `type`，
  *  apiKey / baseUrl 一律不碰、不记日志）。 */
 export function parseQoderByokProviderIds(raw: unknown): string[] {
@@ -1293,14 +1309,33 @@ export class QoderAdapter implements EngineAdapter {
     this.queueNoticeTimer = undefined;
   }
 
-  /** agent_message_chunk 的统一出口：provider 错误正文先缓冲，避免写进 transcript。 */
+  /** agent_message_chunk 的统一出口：provider 错误正文先缓冲，避免写进 transcript。
+   *
+   *  qodercli 有两种形态：
+   *   1. 纯错误正文单独成帧（旧逻辑已覆盖）；
+   *   2. 错误正文与真实回答拼在同一个 delta/同一段文本里
+   *      （实测：`[Error] You've reached ... Upgrade Now](url)` + 正常回答）。
+   *  因此不能只判断"整段是否以错误开头"，必须把开头的错误块剥掉、只下发剩余正文。
+   */
   private pushAgentText(text: string): void {
     if (this.pendingProviderError) {
       this.pendingProviderError += text;
-      if (isQoderProviderErrorText(this.pendingProviderError)) return;
-      const buffered = this.pendingProviderError;
+      const rest = stripLeadingProviderErrorBlocks(this.pendingProviderError);
+      if (rest === this.pendingProviderError) {
+        // 不是已知错误块：说明是误判（真实正文恰好以 [Error] 开头），原样补发。
+        this.pendingProviderError = '';
+        this.emit({ type: 'text.delta', turnId: this.turnId, text: rest });
+        return;
+      }
+      if (!rest) return; // 目前只有错误块，继续等后续分片。
       this.pendingProviderError = '';
-      this.emit({ type: 'text.delta', turnId: this.turnId, text: buffered + text });
+      this.emit({ type: 'text.delta', turnId: this.turnId, text: rest });
+      return;
+    }
+    const rest = stripLeadingProviderErrorBlocks(text);
+    if (rest !== text) {
+      if (rest) this.emit({ type: 'text.delta', turnId: this.turnId, text: rest });
+      else this.pendingProviderError = text; // 可能是不完整的错误块，先压住。
       return;
     }
     if (isQoderProviderErrorText(text)) {
@@ -1310,11 +1345,13 @@ export class QoderAdapter implements EngineAdapter {
     this.emit({ type: 'text.delta', turnId: this.turnId, text });
   }
 
-  /** 成功回合才补发；错误回合直接丢弃（错误卡已承载同一事实）。 */
+  /** 成功回合只补发"错误块之后"的真实正文；错误回合直接丢弃。 */
   private flushPendingProviderError(): void {
     const text = this.pendingProviderError;
     this.pendingProviderError = '';
-    if (text) this.emit({ type: 'text.delta', turnId: this.turnId, text });
+    if (!text) return;
+    const rest = stripLeadingProviderErrorBlocks(text);
+    if (rest && rest !== text) this.emit({ type: 'text.delta', turnId: this.turnId, text: rest });
   }
 
   private finishTurn(stopReason: string): void {
