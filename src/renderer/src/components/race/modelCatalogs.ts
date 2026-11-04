@@ -215,9 +215,22 @@ export function enumerateRoleModelOptions(engine: EngineId, src: RoleCatalogSour
   }
   if (engine === 'claude') {
     const labels = snap?.claude.modelLabels;
-    const opts = CLAUDE_MODELS.map((m) => ({ ...m, label: claudeModelLabel(m.value, labels?.[m.value], lang) }));
-    // custom 槽位仅在 settings.json/env 配置了 ANTHROPIC_CUSTOM_MODEL_OPTION 时出现。
-    if (labels?.custom) opts.push({ value: 'custom', label: claudeModelLabel('custom', labels.custom, lang) });
+    const actualModels = snap?.claude.actualModels;
+    // 如果设置了自定义网关映射（modelLabels），显示实际模型名而非裸别名。
+    // 否则回退到内置别名槽位列表。
+    const opts: ModelOption[] = [];
+    if (labels && Object.keys(labels).length > 0) {
+      // 有自定义映射：按 actualModels 显示实际模型名，带别名后缀。
+      for (const [alias, mapping] of Object.entries(actualModels ?? {})) {
+        const label = mapping !== alias ? `${mapping} (${claudeModelLabel(alias, labels[alias], lang)})` : claudeModelLabel(alias, labels[alias], lang);
+        opts.push({ value: mapping, label });
+      }
+    } else {
+      // 无自定义映射：使用内置别名槽位。
+      const builtins = CLAUDE_MODELS.map((m) => ({ ...m, label: claudeModelLabel(m.value, labels?.[m.value], lang) }));
+      if (labels?.custom) builtins.push({ value: 'custom', label: claudeModelLabel('custom', labels.custom, lang) });
+      opts.push(...builtins);
+    }
     return visible(opts);
   }
   if (engine === 'dsh') {

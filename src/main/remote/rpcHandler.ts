@@ -1013,14 +1013,32 @@ export class RpcHandler {
           .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.reasoning === false ? [] : m.efforts?.length ? ['off', 'auto', ...m.efforts] : ['off', 'auto'], m.provider));
       } else if (engine === 'claude') {
         const labels = snap.claude.modelLabels;
-        const base = [
-          { value: 'default', label: labels?.default ? `Default（${labels.default}）` : 'Default（跟随登录）' },
-          { value: 'sonnet', label: 'Claude Sonnet' },
-          { value: 'opus', label: 'Claude Opus' },
-          { value: 'haiku', label: 'Claude Haiku' },
-          { value: 'fable', label: 'Claude Fable' },
-        ];
-        if (labels?.custom) base.push({ value: 'custom', label: `Custom（${labels.custom}）` });
+        const actualModels = snap.claude.actualModels;
+        // 如果设置了自定义网关映射（modelLabels），显示实际模型名而非裸别名。
+        // 否则回退到内置别名槽位列表。
+        const base: Array<{ value: string; label: string }> = [];
+        if (labels && Object.keys(labels).length > 0 && actualModels) {
+          // 有自定义映射：按 actualModels 显示实际模型名，带别名后缀。
+          for (const [alias, mapping] of Object.entries(actualModels)) {
+            if (mapping !== alias) {
+              base.push({
+                value: mapping,
+                label: `${mapping} (${labels[alias] ?? alias})`,
+              });
+            }
+          }
+        }
+        if (base.length === 0) {
+          // 无自定义映射：使用内置别名槽位。
+          base.push(
+            { value: 'default', label: labels?.default ? `Default（${labels.default}）` : 'Default（跟随登录）' },
+            { value: 'sonnet', label: 'Claude Sonnet' },
+            { value: 'opus', label: 'Claude Opus' },
+            { value: 'haiku', label: 'Claude Haiku' },
+            { value: 'fable', label: 'Claude Fable' },
+          );
+          if (labels?.custom) base.push({ value: 'custom', label: `Custom（${labels.custom}）` });
+        }
         models = base.map((m) => modelOption(m.value, m.label, ['low', 'medium', 'high', 'xhigh', 'max']));
       } else if (engine === 'pi') {
         models = (getPiCatalog()?.models ?? []).map((m) =>
