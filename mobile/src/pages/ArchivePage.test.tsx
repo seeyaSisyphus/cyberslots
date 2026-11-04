@@ -11,7 +11,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import ArchivePage from './ArchivePage';
+import ArchivePage, { resetArchiveListMemoryForTest } from './ArchivePage';
 import { useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 
@@ -20,6 +20,7 @@ const now = Date.now();
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetArchiveListMemoryForTest();
   useI18nStore.getState().setLocale('zh');
   useRemoteStore.setState({
     connState: 'ready',
@@ -357,5 +358,43 @@ describe('ArchivePage', () => {
     expect(deleteSpy).toHaveBeenCalledWith('a-1');
     expect(container.textContent).not.toContain('正在删除');
     expect(useRemoteStore.getState().toast?.message).toBe('已清理 1 个归档会话');
+  });
+
+  it('从对话返回归档页时恢复列表滚动位置与分页展开量', async () => {
+    // 强制平铺视图：该模式有「滚动近底自动补页」，能同时验证 flatLimit 记忆。
+    localStorage.setItem('cs.mobile.archive.groupByProject', '0');
+    const many = Array.from({ length: 60 }, (_, i) => ({
+      id: `a-many-${i}`,
+      title: `归档会话 ${i}`,
+      engine: 'codex',
+      status: 'idle',
+      cwd: 'D:/work',
+      chatMode: 'work',
+      updatedAt: now - i * 1000,
+    }));
+    useRemoteStore.setState({ archivedSessions: many as never });
+
+    const first = await mount();
+    const list = first.querySelector('.scrollbar-stable') as HTMLDivElement;
+    expect(list).toBeTruthy();
+    expect(first.textContent).toContain('已加载 50 / 60');
+
+    await act(async () => {
+      list.scrollTop = 180;
+      list.dispatchEvent(new Event('scroll'));
+    });
+    // 滚动近底自动补页：50 → 全部 60（该分页量必须随路由卸载一起记忆）。
+    expect(first.textContent).not.toContain('已加载 50 / 60');
+
+    // 模拟从归档卡进入对话：App 换 key 卸载整页；再返回时重新挂载。
+    const root = roots.pop()!;
+    await act(async () => {
+      root.unmount();
+    });
+    const second = await mount();
+    const restored = second.querySelector('.scrollbar-stable') as HTMLDivElement;
+    expect(restored.scrollTop).toBe(180);
+    expect(second.textContent).not.toContain('已加载 50 / 60');
+    localStorage.setItem('cs.mobile.archive.groupByProject', '1');
   });
 });

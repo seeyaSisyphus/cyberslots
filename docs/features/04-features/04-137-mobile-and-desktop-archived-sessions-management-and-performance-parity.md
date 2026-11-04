@@ -156,3 +156,16 @@
 - **涉及文件**：`src/renderer/src/components/ArchivedView.tsx`、`src/renderer/src/components/ArchivedView.test.tsx`（新增折叠切换、静态角标退化、标题匹配行直达与换词重置用例）。
 - **验证**：`npx vitest run src/renderer/src/components/ArchivedView.test.tsx` → 8 例全绿；变异自检：把 `foldable` 改为「一律折叠」时静态角标用例如期报红。
 - **后续演进（2026-11-03）**：归档搜索命中进入对话后返回原检索现场（关键词 / 结果 / 筛选 / 折叠 / 滚动），以及「重开不重复请求、范围变化只对账一次、失败保留结果」的返场体系，详见 [4.35.9 搜索结果返场](04-35-session-search.md) 与 [00-changelog.md](../00-changelog.md) 同日条目。
+
+### 3.9 移动端归档列表从对话返回后恢复滚动位置与分页现场（契约 220，2026-11-05）
+
+- **背景与用户诉求**：用户提出「从归档对话列表，不搜索，点击进入对话再回去，能否保持归档对话列表的滚动位置」。
+- **根因与判据**：**功能设计遗漏（补齐）**。移动端 `App.tsx` 用 `key={route.page}` 切换路由，点归档卡进入 `#session/:id?archive=1` 时整页卸载 `ArchivePage`；滚动位置、排序与分页展开量都在组件局部 state，从对话返回 `#archive` 重新挂载后只能从顶部、50 条重新开始。桌面归档弹窗已有 soft keep-alive，不受影响。属「归档列表只按『列表 → 详情』单向规划、未按『返回原列表现场』规划」。
+- **落地细节**：
+  1. **运行期记忆（`mobile/src/pages/ArchivePage.tsx`）** —— 模块级保存 `scrollTop`、`sortKey`、平铺 `flatLimit` 与各分组 `groupKey → limit` 的展开量；只活在本次 App 运行期，刷新/冷启动不复活。新增 `resetArchiveListMemoryForTest()` 供单测隔离。
+  2. **共享两段式回贴（新增 `mobile/src/hooks/useScrollRestore.ts`，契约 220）** —— `onScroll` 实时记账；挂载时 layout effect 与 DOM 同拍写回目标（避免先闪一帧顶部）；`MutationObserver` + `ResizeObserver` 等内容/异步分页长高后持续重贴；`lastWritten` 值对账区分程序化回贴与用户真滚，用户一动即撤销待定；不手写 `Math.min(target, maxScroll)`，钳制交给浏览器。
+  3. **归档页接线** —— 滚动容器挂 `ref` 并接 `handleListScroll`；`sortKey` / `flatLimit` 从运行期记忆初始化；排序/分组变化时才把分页重置回 50（挂载时不重置，否则会把还原的展开量打回 50）；`GroupSessionList` 增加 `groupKey`，按组记忆「显示剩余」展开量。
+  4. **设置页同源收敛（`mobile/src/pages/SettingsPage.tsx`）** —— 原内联的两段式滚动回贴改接同一 `useScrollRestore`；深链 `focusEngine` 用 nonce 强制回顶，分类切换按分桶记忆恢复，删除重复实现。
+- **涉及文件**：`mobile/src/pages/ArchivePage.tsx`、`mobile/src/pages/ArchivePage.test.tsx`、`mobile/src/hooks/useScrollRestore.ts`、`mobile/src/hooks/useScrollRestore.test.tsx`、`mobile/src/pages/SettingsPage.tsx`。
+- **验证结果**：定向 8 套件 / **87 例全绿**（`ArchivePage`、`ArchivePage.searchSwipe`、`SettingsPage.*` 5 套件、`useScrollRestore`）；新增用例钉住「进入对话卸载 → 返回重新挂载后 scrollTop 恢复」「平铺分页 50 → 60 随卸载一起恢复」「程序化 scroll 不记账 / 用户滚动撤销待定 / 内容长高重贴 / deps 变化重贴」；`npm run typecheck:mobile` 通过，本改动文件 oxlint 0 违规；按契约 417 **未跑全量**。全量 `npm run lint` / `arch-budget-guard` 当前被其他会话在途文件拦红（`QoderAdapter.ts`、`settings.ts` 等），与本次无关。
+- **待用户实测**：手机端归档页向下滚一段（平铺可滚过 50 条、分组可展开「显示剩余」）→ 进入对话 → 返回，应回到离开前的位置且分页不回退；真机滚动惯性/系统返回需实机确认。

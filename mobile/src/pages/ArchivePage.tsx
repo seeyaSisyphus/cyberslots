@@ -26,6 +26,7 @@ import { Ic } from '../components/TurnParts';
 import { haptics } from '../services/haptics';
 import { useI18nStore, useT } from '../i18n';
 import { useBackIntercept } from '../hooks/useBackIntercept';
+import { useScrollRestore } from '../hooks/useScrollRestore';
 
 /** 移动端圆形多选指示器（radiobox 勾选框样式） */
 function SelectionRadiobox({
@@ -72,6 +73,23 @@ const GROUP_STORAGE_KEY = 'cs.mobile.archive.groupByProject';
 const COLLAPSED_STORAGE_KEY = 'cs.mobile.archive.collapsed';
 /** 稳定的空数组引用：store 选择器里回落用，避免每次渲染换引用触发重算。 */
 const EMPTY_WORKSPACES: WorkspaceRef[] = [];
+
+/** 归档页跨路由卸载的运行期记忆（同 HomePage.homeSavedScroll 口径；刷新/冷启动不复活）。
+ *  滚动位置 + 排序 + 已展开分页一起记：只回贴 scrollTop 而分页回到 50 条时，
+ *  浏览器会把位置钳在缩短后的列表末尾，看起来像「没恢复」。 */
+let archiveSavedScroll = 0;
+let archiveSavedSortKey: ArchiveSortKey = 'archivedAt';
+let archiveSavedFlatLimit = FLAT_PAGE_SIZE;
+/** 分组模式每个文件夹的「显示剩余」展开量（跨卸载保留，避免回到 50 条把位置钳断）。 */
+const archiveSavedGroupLimits = new Map<string, number>();
+
+/** 单测隔离：模块级记忆会跨用例串位，测试在 beforeEach/afterEach 调用。 */
+export function resetArchiveListMemoryForTest(): void {
+  archiveSavedScroll = 0;
+  archiveSavedSortKey = 'archivedAt';
+  archiveSavedFlatLimit = FLAT_PAGE_SIZE;
+  archiveSavedGroupLimits.clear();
+}
 
 function readStoredGroup(): boolean {
   try {
@@ -667,6 +685,7 @@ const ArchivedCard = memo(function ArchivedCard({
 
 /** 文件夹内部会话列表：支持首屏 50 条快速上屏，超大项目支持渐进展开剩余项。 */
 function GroupSessionList({
+  groupKey,
   sessions,
   busyId,
   locked,
@@ -677,6 +696,7 @@ function GroupSessionList({
   selectedIds,
   onToggleSelect,
 }: {
+  groupKey: string;
   sessions: SessionSummary[];
   busyId: string | null;
   /** 全局互斥在途（批量删除/批量还原）：锁死卡片滑动区的还原与删除入口。 */
@@ -688,7 +708,7 @@ function GroupSessionList({
   selectedIds?: Set<string>;
   onToggleSelect?: (id: string) => void;
 }): JSX.Element {
-  const [limit, setLimit] = useState(GROUP_PAGE_SIZE);
+  const [limit, setLimit] = useState(() => archiveSavedGroupLimits.get(groupKey) ?? GROUP_PAGE_SIZE);
   const visible = sessions.slice(0, limit);
   const remaining = sessions.length - limit;
 
@@ -710,7 +730,13 @@ function GroupSessionList({
       {remaining > 0 && (
         <button
           type="button"
-          onClick={() => setLimit((prev) => prev + 100)}
+          onClick={() =>
+            setLimit((prev) => {
+              const next = prev + 100;
+              archiveSavedGroupLimits.set(groupKey, next);
+              return next;
+            })
+          }
           className="flex w-full items-center justify-center gap-1.5 rounded-xl py-2 text-[12px] text-ink-faint transition active:scale-[0.98] active:bg-bg-hover active:text-ink"
           style={{ background: 'color-mix(in srgb, var(--bg-hover) 65%, transparent)' }}
         >
@@ -806,16 +832,32 @@ export default function ArchivePage(): JSX.Element {
     const snapshot = useSearchReturnStore.getState().snapshot;
     return canAdoptMobileSearch(snapshot, 'mobile-archive', history.state);
   });
-  const [sortKey, setSortKey] = useState<ArchiveSortKey>('archivedAt');
+  const [sortKey, setSortKey] = useState<ArchiveSortKey>(archiveSavedSortKey);
   const [groupByProject, setGroupByProject] = useState<boolean>(readStoredGroup);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readStoredCollapsed);
-  const [flatLimit, setFlatLimit] = useState(FLAT_PAGE_SIZE);
+  const [flatLimit, setFlatLimit] = useState(archiveSavedFlatLimit);
   const [skipGroupAnim, setSkipGroupAnim] = useState(false);
   const skipTimerRef = useRef<number | undefined>(undefined);
+  const listRef = useRef<HTMLDivElement>(null);
+  // 归档列表跨路由卸载恢复（契约 220）：滚动位置 + 分页展开量一起恢复，
+  // 避免只回贴 scrollTop、列表却只剩 50 条导致位置被浏览器钳到末尾。
+  const handleListScroll = useScrollRestore(listRef, archiveSavedScroll, (top) => {
+    archiveSavedScroll = top;
+  });
+  const listViewRef = useRef({ sortKey, groupByProject });
 
+  // 排序/分组变化时重新分页；挂载时不重置（否则会把还原的 flatLimit 打回 50）。
   useEffect(() => {
+    const prev = listViewRef.current;
+    if (prev.sortKey === sortKey && prev.groupByProject === groupByProject) return;
+    listViewRef.current = { sortKey, groupByProject };
     setFlatLimit(FLAT_PAGE_SIZE);
   }, [sortKey, groupByProject]);
+  // 运行期记忆：排序与已展开分页跨卸载保留（刷新/冷启动不复活）。
+  useEffect(() => {
+    archiveSavedSortKey = sortKey;
+    archiveSavedFlatLimit = flatLimit;
+  }, [sortKey, flatLimit]);
   useEffect(() => {
     try {
       localStorage.setItem(GROUP_STORAGE_KEY, groupByProject ? '1' : '0');
@@ -1415,7 +1457,9 @@ export default function ArchivePage(): JSX.Element {
 
       {/* 滚动列表区：滚动时自动收起在途滑动展开态 */}
       <div
+        ref={listRef}
         onScroll={(e) => {
+          handleListScroll(e);
           if (useRemoteStore.getState().activeSwipeId) {
             useRemoteStore.getState().setActiveSwipeId(null);
           }
@@ -1564,6 +1608,7 @@ export default function ArchivePage(): JSX.Element {
                   </div>
                   <FolderCollapsibleGroup open={!collapsedGroups[g.key]} skipAnim={skipGroupAnim}>
                     <GroupSessionList
+                      groupKey={g.key}
                       sessions={g.sessions}
                       busyId={busyId}
                       locked={locked}
