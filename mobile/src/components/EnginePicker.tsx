@@ -151,7 +151,7 @@ export function EnginePicker({
                 haptics.selection();
                 onSelect(o.id);
               }}
-              className={`relative z-10 inline-flex w-fit min-w-0 max-w-full items-center justify-self-start gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition ${
+              className={`relative z-10 flex w-full min-w-0 items-center justify-center gap-1.5 rounded-xl px-2 py-1.5 text-[12px] font-medium transition ${
                 itemDisabled
                   ? 'cursor-not-allowed text-ink-faint opacity-40'
                   : `active:scale-[0.98] ${active ? 'text-ink' : 'text-ink-soft'}`

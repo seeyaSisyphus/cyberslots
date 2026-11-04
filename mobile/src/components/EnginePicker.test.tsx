@@ -9,7 +9,7 @@
  * 5. 模式附翼不再外显一句话说明（2026-11-03），生效态只看滑块高亮；
  * 6. 切换引擎时附翼锁存上一帧预设，平滑折叠不突变成空白（契约 265）；
  * 7. DSH 模式附翼常驻小鲸鱼图标与「模式」标签，模式胶囊紧凑排齐；
- * 8. 引擎网格按钮挂载 inline-flex w-fit，杜绝末列按钮被拉伸致白底内边距不对称。
+ * 8. 引擎网格按钮满宽居中（w-full justify-center），各列等分居中且三列视觉间隙绝对均等。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
@@ -310,12 +310,12 @@ describe('EnginePicker 公共组件', () => {
     expect(standardBtn.className).toContain('text-[12px]');
     expect(standardBtn.className).toContain('px-2.5');
 
-    // 引擎网格按钮带 inline-flex w-fit，杜绝端项拉伸导致白底边框内边距不对称
+    // 引擎网格按钮满宽且居中（w-full justify-center），保证三列均匀居中对齐且滑块等宽
     const dshBtn = Array.from(host.querySelectorAll('button')).find(
       (b) => b.textContent?.includes('DSH'),
     ) as HTMLButtonElement;
-    expect(dshBtn?.className).toContain('inline-flex');
-    expect(dshBtn?.className).toContain('w-fit');
+    expect(dshBtn?.className).toContain('w-full');
+    expect(dshBtn?.className).toContain('justify-center');
 
     await act(async () => {
       standardBtn.click();
