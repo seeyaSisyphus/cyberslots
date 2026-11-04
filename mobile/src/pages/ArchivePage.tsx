@@ -832,6 +832,13 @@ export default function ArchivePage(): JSX.Element {
     const snapshot = useSearchReturnStore.getState().snapshot;
     return canAdoptMobileSearch(snapshot, 'mobile-archive', history.state);
   });
+  const [searchQuery, setSearchQuery] = useState(() => {
+    const snapshot = useSearchReturnStore.getState().snapshot;
+    return canAdoptMobileSearch(snapshot, 'mobile-archive', history.state)
+      ? (snapshot?.committedQuery || snapshot?.query || '')
+      : '';
+  });
+  const searchHasContent = searchQuery.trim().length > 0;
   const [sortKey, setSortKey] = useState<ArchiveSortKey>(archiveSavedSortKey);
   const [groupByProject, setGroupByProject] = useState<boolean>(readStoredGroup);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readStoredCollapsed);
@@ -1311,8 +1318,7 @@ export default function ArchivePage(): JSX.Element {
                 ? {
                     background: 'var(--accent-soft)',
                     color: 'var(--accent)',
-                    border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)',
-                    boxShadow: '0 2px 6px color-mix(in srgb, var(--accent) 15%, transparent)',
+                    border: '1px solid transparent',
                   }
                 : {
                     background: 'color-mix(in srgb, var(--bg-panel) 85%, transparent)',
@@ -1333,14 +1339,13 @@ export default function ArchivePage(): JSX.Element {
             disabled={locked}
             aria-label={t('archivedCleanup')}
             title={t('archivedCleanup')}
-            className="flex h-[34px] w-[34px] items-center justify-center rounded-full transition active:scale-90 disabled:opacity-50"
+            className="relative flex h-[34px] w-[34px] items-center justify-center rounded-full transition active:scale-90 disabled:opacity-50"
             style={
               preview || cleanupSheetOpen
                 ? {
                     background: 'var(--accent-soft)',
                     color: 'var(--accent)',
-                    border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)',
-                    boxShadow: '0 2px 6px color-mix(in srgb, var(--accent) 15%, transparent)',
+                    border: '1px solid transparent',
                   }
                 : {
                     background: 'color-mix(in srgb, var(--bg-panel) 85%, transparent)',
@@ -1350,6 +1355,12 @@ export default function ArchivePage(): JSX.Element {
             }
           >
             <CalendarX2 size={16} className="shrink-0" />
+            {preview && (
+              <span
+                className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full ring-2 ring-[var(--bg)]"
+                style={{ background: 'var(--accent)' }}
+              />
+            )}
           </button>
 
           <button
@@ -1360,14 +1371,29 @@ export default function ArchivePage(): JSX.Element {
             }}
             aria-label={t('archivedSearch')}
             title={t('archivedSearch')}
-            className="flex h-[34px] w-[34px] items-center justify-center rounded-full transition active:scale-90 active:bg-bg-hover"
-            style={{
-              background: 'color-mix(in srgb, var(--bg-panel) 85%, transparent)',
-              color: 'var(--ink-soft)',
-              border: '1px solid color-mix(in srgb, var(--line) 45%, transparent)',
-            }}
+            aria-expanded={searchOpen}
+            className="relative flex h-[34px] w-[34px] items-center justify-center rounded-full transition active:scale-90 active:bg-bg-hover"
+            style={
+              searchOpen || searchHasContent
+                ? {
+                    background: 'var(--accent-soft)',
+                    color: 'var(--accent)',
+                    border: '1px solid transparent',
+                  }
+                : {
+                    background: 'color-mix(in srgb, var(--bg-panel) 85%, transparent)',
+                    color: 'var(--ink-soft)',
+                    border: '1px solid color-mix(in srgb, var(--line) 45%, transparent)',
+                  }
+            }
           >
             <Search size={16} className="shrink-0" />
+            {searchHasContent && (
+              <span
+                className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full ring-2 ring-[var(--bg)]"
+                style={{ background: 'var(--accent)' }}
+              />
+            )}
           </button>
 
           <MobileSelect<ArchiveSortKey>
@@ -1396,8 +1422,7 @@ export default function ArchivePage(): JSX.Element {
                       ? {
                           background: 'var(--accent-soft)',
                           color: 'var(--accent)',
-                          border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)',
-                          boxShadow: '0 2px 6px color-mix(in srgb, var(--accent) 15%, transparent)',
+                          border: '1px solid transparent',
                         }
                       : {
                           background: 'color-mix(in srgb, var(--bg-panel) 85%, transparent)',
@@ -1663,8 +1688,15 @@ export default function ArchivePage(): JSX.Element {
 
       <SearchSheet
         open={searchOpen}
-        onClose={() => setSearchOpen(false)}
+        onClose={() => {
+          setSearchOpen(false);
+          const snapshot = useSearchReturnStore.getState().snapshot;
+          if (!canAdoptMobileSearch(snapshot, 'mobile-archive', history.state)) {
+            setSearchQuery('');
+          }
+        }}
         archivedOnly
+        onQueryChange={setSearchQuery}
         renderSession={(session, children) => (
           <ArchivedCard
             key={session.id}

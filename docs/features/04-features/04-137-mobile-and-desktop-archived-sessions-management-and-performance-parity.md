@@ -157,6 +157,25 @@
 - **验证**：`npx vitest run src/renderer/src/components/ArchivedView.test.tsx` → 8 例全绿；变异自检：把 `foldable` 改为「一律折叠」时静态角标用例如期报红。
 - **后续演进（2026-11-03）**：归档搜索命中进入对话后返回原检索现场（关键词 / 结果 / 筛选 / 折叠 / 滚动），以及「重开不重复请求、范围变化只对账一次、失败保留结果」的返场体系，详见 [4.35.9 搜索结果返场](04-35-session-search.md) 与 [00-changelog.md](../00-changelog.md) 同日条目。
 
+### 3.8 移动端归档工具栏图标高亮重构与搜索有内容指示（对齐首页筛选规范，契约 1/2，2026-11-05）
+
+1. **去硬线与去阴影（对齐首页筛选 `HomeFilter` 高亮公理）**：
+   - 彻底清除 `ArchivePage.tsx` 工具栏按钮（排序 `ArrowUpDown`、批量多选 `CheckSquare`、按天清理 `CalendarX2`、搜索 `Search`）在激活态下的厚重彩色边框 `1px solid color-mix(in srgb, var(--accent) 35%, transparent)` 与发光阴影 `boxShadow: 0 2px 6px color-mix(in srgb, var(--accent) 15%, transparent)`；
+   - 激活态统一采用纯净 `var(--accent-soft)` 柔和背景色、`var(--accent)` 前景色与 `border: 1px solid transparent`，彻底根治泥黄色描边发光光晕与生硬嵌套感（契约 1 去硬线与契约 2 去嵌套框）。
+
+2. **微圆点状态反馈双端同构**：
+   - 当非默认排序（`!isDefaultSort`）、按天清理处于预览模式（`preview`）或搜索输入有有效内容（`searchHasContent`）时，右上角浮现微圆点指示器（`h-1.5 w-1.5 rounded-full ring-2 ring-[var(--bg)] bg-[var(--accent)]`），与首页筛选指示点完全同构。
+
+3. **搜索状态与输入内容双向感知**：
+   - `SearchSheet` 增加 `onQueryChange?: (query: string) => void` 通道，在输入文字、点按清空（`X`）钮、关闭抽屉重置与返场初始化时向宿主页面同步搜索词；
+   - 归档页搜索按钮在 `searchOpen` 展开时呈现 `var(--accent-soft)` 高亮，输入非空检索词后进一步点亮右上角微圆点；关闭抽屉或清空后平滑复位。
+
+4. **涉及文件**：
+   - `mobile/src/pages/ArchivePage.tsx`、`mobile/src/components/SearchSheet.tsx`、`mobile/src/pages/ArchivePage.test.tsx`。
+
+5. **验证结果**：
+   - 定向单测 `mobile/src/pages/ArchivePage.test.tsx` 覆盖默认态、展开态、有词指示点、清空收敛与排序高亮，用例全绿通过。
+
 ### 3.9 移动端归档列表从对话返回后恢复滚动位置与分页现场（契约 220，2026-11-05）
 
 - **背景与用户诉求**：用户提出「从归档对话列表，不搜索，点击进入对话再回去，能否保持归档对话列表的滚动位置」。
