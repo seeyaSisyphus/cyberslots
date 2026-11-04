@@ -250,6 +250,19 @@
         "src/renderer/src/components/stream/leaves/UserBubble.tsx",
         "src/main/engine/SessionManager.ts"
       ]
+    },
+    "512": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/omp/OmpAdapter.subagent.test.ts",
+        "src/main/engine/omp/OmpAdapter.backgroundTask.test.ts",
+        "src/main/engine/omp/OmpAdapter.splitCards.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/omp/OmpAdapter.ts",
+        "src/main/engine/omp/subagentTranscript.ts",
+        "src/main/engine/subagentStream.ts"
+      ]
     }
   }
 }

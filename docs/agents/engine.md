@@ -230,3 +230,5 @@
 505. **引擎协议代际选路必须服务端自报 + 握手能力 + 入站帧三层自证契约（强制）**：同一 CLI 的 stable / canary / 下一大版本可能并存不同 wire 代际时，禁止用本地 npm 包版本或固定 `protocol_version` 判定协议版本；必须按「服务端自报版本（`/meta` 的 major.minor）→ 握手能力（如 `server_hello.max_event_buffer_size` 是否存在）→ 入站帧自证（`interaction` / `transcript.*` / legacy 事件）」三层选路。`unknown` 必须保留为显式未决态，不得把「没探测到」当旧版本静默发 legacy 订阅，也不得用 pre-release 的完整 semver 大小比较代替代际判断。
 
 506. **引擎自报「终态 / 静默」信号的语义边界契约（强制）**：`agent_end.isTerminal` 一类信号只说明「没有 continuation / async delivery」，**不等于后台作业已结束**；适配器不得据此清掉仍挂在 rail 台账上存活的作业账，必须保留其 `background.status` 计数，直到作业自身终态帧或 `session_settled` / 引擎退出才同批出清。后台任务明细（rail）与计数（placeholder / 看板 / 侧栏 / 排序）只许同生同灭，任一方向的分叉都属缺陷。
+
+512. **子代理进度行槽位单一写者契约（强制）**：`content.progress.line` 同一时刻只允许一个行源 —— 适配器自行用引擎 intent / 工具 intent 提供进度行时，`pushText` / `pushThink` 必须传 `line: false` 关闭共享件的正文尾行自动推导；引擎 intent 缺席需退回正文尾行时按 per-view 粘滞标志决定，严禁逐帧切换行源（同一槽位两个写者会高频互覆盖）。卡面进度帧可按 line / stats / model 等签名去重，但去重不得短路后台 rail 自己的字段去重，也不得吞掉终态、重试首帧与 transcript 帧。
