@@ -8984,7 +8984,6 @@ export class SessionManager {
           // cyberslots 会话 id 预分配为 DSH sessionId（新建/重启续接同一路径）。
           sessionId: meta.id,
           modelId: meta.modelId,
-          effort: meta.effort,
           permissionMode: meta.permissionMode,
           // dsh agent preset：meta → 适配器的唯一通路（漏了适配器永远拿不到值）。
           // meta 缺省时留 undefined，由适配器不带该字段请求 → dsh 侧默认兜底。
@@ -9039,7 +9038,6 @@ export class SessionManager {
         {
           cwd: meta.cwd,
           modelId: meta.modelId,
-          effort: meta.effort,
           permissionMode: meta.permissionMode,
           planMode: meta.planMode,
           // resume 主锚 = **会话文件绝对路径**（适配器 get_state 取得）：换 cwd 后
