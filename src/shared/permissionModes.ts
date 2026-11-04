@@ -22,6 +22,9 @@ export const PERMISSION_MODES: Record<EngineId, readonly PermissionMode[]> = {
   dsh: ['default', 'auto', 'yolo'],
   // Pi 核心无权限面：无逐工具审批、无沙箱档位；只有中性档 default。
   pi: ['default'],
+  // Qoder ACP 的会话模式清单（session/new.modes）含 default/auto/bypass 三档；
+  // 运行期若清单缺某档，setMode 显式失败（不静默改档）。
+  qoder: ['default', 'auto', 'yolo'],
 };
 
 /** 该引擎可用的权限档（只读，按 UI 展示顺序）。 */

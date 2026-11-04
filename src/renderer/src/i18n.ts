@@ -188,6 +188,7 @@ const ENGINE_HINT_KEYS: Record<EngineId, MsgKey> = {
   dsh: 'engineHintDsh',
   'omp': 'engineHintOmp',
   pi: 'engineHintPi',
+  qoder: 'engineHintQoder',
 };
 export const engineHintKey = (engine: EngineId): MsgKey => ENGINE_HINT_KEYS[engine];
 

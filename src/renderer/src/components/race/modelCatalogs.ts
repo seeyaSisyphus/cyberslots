@@ -11,7 +11,7 @@
 
 import { useEffect, useState } from 'react';
 
-import type { AppSettings, CodexCatalogModel, DshCatalog, EngineConfigsSnapshot, EngineId, KimiCatalogModel, KimiConfigModel, OmpCatalog, OpencodeCatalog, PiConfigModelView } from '@shared/types';
+import type { AppSettings, CodexCatalogModel, DshCatalog, EngineConfigsSnapshot, EngineId, KimiCatalogModel, KimiConfigModel, OmpCatalog, OpencodeCatalog, PiConfigModelView, QoderCatalogModelView } from '@shared/types';
 import {
   applyHiddenModels,
   hiddenModelSlugs,
@@ -75,6 +75,7 @@ export function modelDisplayLabel(
     opencodeCatalog?: OpencodeCatalog | null;
     dshCatalog?: DshCatalog | null;
     piModels?: PiConfigModelView[];
+    qoderModels?: QoderCatalogModelView[];
     kimiCatalog?: KimiCatalogModel[];
     /** config.toml 的用户别名表（`[models.X]`）—— 别名即用户选定的展示名，见下。 */
     kimiModels?: KimiConfigModel[];
@@ -113,6 +114,12 @@ export function modelDisplayLabel(
   if (engine === 'pi') {
     return sharedModelDisplayLabel(id, {
       labels: catalogLabelMap(ctx.piModels, (m) => m.slug, (m) => m.displayName),
+      lang,
+    });
+  }
+  if (engine === 'qoder') {
+    return sharedModelDisplayLabel(id, {
+      labels: catalogLabelMap(ctx.qoderModels, (m) => m.slug, (m) => m.displayName),
       lang,
     });
   }
@@ -161,6 +168,7 @@ export interface RoleCatalogSource {
   ompCatalog: OmpCatalog | null;
   dshCatalog: DshCatalog | null;
   piModels: readonly PiConfigModelView[];
+  qoderModels: readonly QoderCatalogModelView[];
   /** 设置快照：隐藏黑名单经共享 `hiddenModelSlugs` 读取（引擎→字段判断走共享表）。 */
   settings: AppSettings | null | undefined;
   lang: 'zh' | 'en';
@@ -169,7 +177,7 @@ export interface RoleCatalogSource {
 /** 引擎 → 模型选择项（短名 + provider 分组 + 隐藏过滤）的**唯一桌面枚举入口**。
  *  纯函数：不读 store、不碰 DOM，数据全部由 `src` 注入。 */
 export function enumerateRoleModelOptions(engine: EngineId, src: RoleCatalogSource): ModelOption[] {
-  const { snap, ocCatalog, ompCatalog, dshCatalog, piModels, lang } = src;
+  const { snap, ocCatalog, ompCatalog, dshCatalog, piModels, qoderModels, lang } = src;
   const hidden = hiddenModelSlugs(src.settings, engine);
   const visible = (options: ModelOption[]): ModelOption[] => [...applyHiddenModels(options, hidden)];
 
@@ -241,6 +249,15 @@ export function enumerateRoleModelOptions(engine: EngineId, src: RoleCatalogSour
       })),
     );
   }
+  if (engine === 'qoder') {
+    // 目录来自主进程一次性 ACP 探针（session/new + 逐模型 reasoning_effort）。
+    return visible(
+      qoderModels.map((m) => ({
+        value: m.slug,
+        label: m.displayName ?? m.slug,
+      })),
+    );
+  }
   if (engine === OPENCODE_ENGINE) {
     return visible(
       (ocCatalog?.models ?? []).map((m) => ({
@@ -273,6 +290,8 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const piModels = useChatStore((s) => s.piModels);
+  const qoderModels = useChatStore((s) => s.qoderModels);
+  const loadQoderCatalog = useChatStore((s) => s.loadQoderCatalog);
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
@@ -280,7 +299,7 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
   const settings = useChatStore((s) => s.settings);
   const [snap, setSnap] = useState<EngineConfigsSnapshot | null>(null);
   const modelOptions = (engine: EngineId): ModelOption[] =>
-    enumerateRoleModelOptions(engine, { snap, ocCatalog, ompCatalog, dshCatalog, piModels, settings, lang });
+    enumerateRoleModelOptions(engine, { snap, ocCatalog, ompCatalog, dshCatalog, piModels, qoderModels, settings, lang });
 
   useEffect(() => {
     if (!active) return;
@@ -290,7 +309,8 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
     void loadOpencodeCatalog();
     void loadOmpCatalog();
     void loadDshCatalog();
-  }, [active, loadOpencodeCatalog, loadOmpCatalog, loadDshCatalog, refreshEngineConfigsTracked]);
+    void loadQoderCatalog();
+  }, [active, loadOpencodeCatalog, loadOmpCatalog, loadDshCatalog, loadQoderCatalog, refreshEngineConfigsTracked]);
 
   // 遵守设置页的隐藏黑名单 — 赛马配置里也不展示被隐藏的 opencode/omp 模型。
   // 模型列表的隐藏过滤在 `enumerateRoleModelOptions` 内走共享 `hiddenModelSlugs`；
@@ -309,6 +329,7 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
     // dsh 目录无默认模型字段 — 取目录首项（空目录 = 引擎默认）。
     if (engine === 'dsh') return dshCatalog?.models[0]?.slug ?? '';
     if (engine === 'pi') return piModels[0]?.slug ?? '';
+    if (engine === 'qoder') return qoderModels[0]?.slug ?? '';
     if (ocCatalog) {
       const def = ocVisible.find((m) => ocCatalog.defaults[m.providerID] === m.modelID);
       return def?.slug ?? ocVisible[0]?.slug ?? '';
@@ -338,6 +359,9 @@ export function useRoleCatalogs(active: boolean): RoleCatalogs {
     if (engine === 'pi') {
       // 值域来自活会话目录投影（已按 thinkingLevelMap 过滤；非 reasoning 只有 off）。
       return piModels.find((m) => m.slug === modelId)?.efforts ?? [];
+    }
+    if (engine === 'qoder') {
+      return qoderModels.find((m) => m.slug === modelId)?.efforts ?? [];
     }
     if (engine === 'omp') {
       // 值域 = off/auto + 目录 thinking[] 精细档；非 reasoning 模型禁用控件。omp 同目录。

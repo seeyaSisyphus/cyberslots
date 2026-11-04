@@ -133,6 +133,18 @@ export function resolveEffectiveEffort(ctx: EffortResolveContext): EffectiveEffo
       if (options.length < 2) return undefined; // 非思考模型/目录未知 → 控件隐藏，不猜
       return finalize(ctx.override, options, entry?.defaultEffort ?? options[options.length - 1]!);
     }
+    case 'qoder': {
+      // 值域来自 ACP configOptions 的 reasoning_effort（运行时 thinking.update，带 model
+      // 归属）；模型不支持推理时没有该配置项 → 控件隐藏，不猜档位。
+      if (
+        ctx.ompThinking?.available.length &&
+        (!ctx.ompThinking.model || !ctx.activeModel || ctx.ompThinking.model === ctx.activeModel)
+      ) {
+        const options = ctx.ompThinking.available;
+        return finalize(ctx.override, options, ctx.ompThinking.current || options[options.length - 1]!);
+      }
+      return undefined;
+    }
     case 'dsh': {
       // 值域 = session/modelCatalog 目录 reasoning.efforts（my-gateway 组无声明 → 无档位面）。
       const entry = ctx.dshCatalog?.models.find((m) => m.slug === ctx.activeModel);

@@ -8,11 +8,12 @@
  * 用 Record 表而非 engine 字面量比较（契约 311/450），新增引擎只登记一张表。
  */
 
-import type { EngineId, OmpCatalog, OpencodeCatalog, PiConfigModelView } from '@shared/types';
+import type { EngineId, OmpCatalog, OpencodeCatalog, PiConfigModelView, QoderCatalogModelView } from '@shared/types';
 import { OMP_RUNTIME_PROVIDERS } from '@shared/types';
 import { filterHiddenSlugs, withCurrent } from '@shared/modelCatalog';
 
 import { needsPiCatalog } from '../store/piCatalogLoader';
+import { needsQoderCatalog } from '../store/qoderCatalogLoader';
 
 export { hiddenModelSlugs } from '@shared/modelCatalog';
 
@@ -24,6 +25,7 @@ export interface ModelPickerFallbackInput {
   ompCatalog: OmpCatalog | null | undefined;
   opencodeCatalog: OpencodeCatalog | null | undefined;
   piModels: readonly PiConfigModelView[];
+  qoderModels: readonly QoderCatalogModelView[];
   hidden: readonly string[];
 }
 
@@ -33,6 +35,7 @@ interface Slugs {
   ompSlugs: readonly string[];
   ocSlugs: readonly string[];
   piSlugs: readonly string[];
+  qoderSlugs: readonly string[];
 }
 
 type FallbackFn = (input: ModelPickerFallbackInput, slugs: Slugs) => string[];
@@ -55,6 +58,8 @@ const FALLBACKS: Partial<Record<EngineId, FallbackFn>> = {
   opencode: (_input, s) => pinCurrent(s.ocSlugs, s.current),
   pi: (_input, s) =>
     s.piSlugs.length ? [...s.piSlugs] : s.current ? [s.current] : [],
+  qoder: (_input, s) =>
+    s.qoderSlugs.length ? [...s.qoderSlugs] : s.current ? [s.current] : [],
 };
 
 /** 需要并入运行时 provider 的引擎（omp 的 codebuddy 等扩展模型）。 */
@@ -81,6 +86,7 @@ export function modelPickerFallback(input: ModelPickerFallbackInput): {
     ompSlugs,
     ocSlugs,
     piSlugs: needsPiCatalog(input.engine) ? input.piModels.map((m) => m.slug) : [],
+    qoderSlugs: needsQoderCatalog(input.engine) ? input.qoderModels.map((m) => m.slug) : [],
   };
   const fallback = input.engine ? FALLBACKS[input.engine] : undefined;
   let raw = input.runtimeAvailable.length

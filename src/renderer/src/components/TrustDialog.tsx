@@ -31,6 +31,7 @@ const TRUST_CONSEQUENCE_KEY: Record<EngineId, MsgKey> = {
   'omp': 'trustConsequenceOmp',
   dsh: 'trustConsequenceDsh',
   pi: 'trustConsequencePi',
+  qoder: 'trustConsequenceQoder',
 };
 
 export default function TrustDialog(): JSX.Element | null {

@@ -56,6 +56,8 @@ export const PERMISSION_SWITCH_EFFECT: Record<EngineId, PermissionSwitchEffect> 
   claude: 'live-pending',
   dsh: 'live',
   pi: 'none',
+  // Qoder 的 `session/set_mode` 是会话级热切；已弹出的审批卡仍需用户处理。
+  qoder: 'live-pending',
 };
 
 /**

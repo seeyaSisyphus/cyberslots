@@ -42,6 +42,7 @@ const ADAPTER_SRC: Record<ParityEngine, string> = {
   claude: 'src/main/engine/claude/ClaudeAdapter.ts',
   dsh: 'src/main/engine/dsh/DshAdapter.ts',
   pi: 'src/main/engine/pi/PiAdapter.ts',
+  qoder: 'src/main/engine/qoder/QoderAdapter.ts',
 };
 
 /**
@@ -76,7 +77,9 @@ const EMIT_EVIDENCE: Record<string, RegExp> = {
   thinkingTier: /type: 'thinking\.update'/,
   steerAck: /type: 'steer\.confirmed'/,
   contextLostSignal: /type: 'session\.contextLost'/,
-  askUserForm: /type: 'permission\.request'/,
+  // 只认「提问卡」而不是任意审批卡：`isQuestion: true` 才是表单通道；
+  // 审批卡（isQuestion:false）任何有权限面的引擎都会发，不能当提问面证据。
+  askUserForm: /isQuestion:\s*true/,
 };
 
 const readSrc = (engine: ParityEngine): string => readFileSync(join(ROOT, ADAPTER_SRC[engine]), 'utf8');

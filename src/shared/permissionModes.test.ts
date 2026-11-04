@@ -15,7 +15,7 @@ import {
   permissionModesFor,
 } from './permissionModes';
 
-const ALL_ENGINES: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi'];
+const ALL_ENGINES: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi', 'qoder'];
 
 describe('permissionModes 单一能力真源', () => {
   it('Record<EngineId> 穷举：每个引擎都有非空值域且必含 default', () => {

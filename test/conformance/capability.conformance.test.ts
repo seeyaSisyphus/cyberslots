@@ -35,6 +35,8 @@ import { KimiKapAdapter } from '../../src/main/engine/kimi/KimiKapAdapter';
 import { OmpAdapter } from '../../src/main/engine/omp/OmpAdapter';
 import { OpencodeAdapter } from '../../src/main/engine/opencode/OpencodeAdapter';
 import { PiAdapter } from '../../src/main/engine/pi/PiAdapter';
+import { QoderAdapter } from '../../src/main/engine/qoder/QoderAdapter';
+import { FakeQoderChannel } from '../../src/main/engine/qoder/fixtures/fakeChannel';
 import { FakePiChannel, type FakeResponder } from '../../src/main/engine/pi/fixtures/fakeChannel';
 import { ENGINE_CAPABILITIES, type CapabilityFaceId } from '@shared/engineCapabilities';
 import type { EngineEvent, EngineId } from '@shared/types';
@@ -255,6 +257,81 @@ function makePi(responder?: FakeResponder): Probe & { adapter: PiAdapter; channe
   };
 }
 
+function makeQoder(): Probe & { adapter: QoderAdapter; channel: () => FakeQoderChannel; ready: Promise<void> } {
+  const events: EngineEvent[] = [];
+  const ref: { channel?: FakeQoderChannel } = {};
+  const adapter = new QoderAdapter(
+    {
+      cwd: '.',
+      permissionMode: 'default',
+      turnTimeoutMin: 0,
+      probeVersion: () => '1.1.82',
+      resolveSpawn: () => ({ command: 'qodercli', args: ['--acp'], label: 'qodercli', installType: 'native' }),
+      createChannel: (transport) => {
+        const channel = new FakeQoderChannel({
+          ...transport,
+          respond: (method) => {
+            if (method === 'initialize') return { protocolVersion: 1 };
+            if (method === 'session/new') {
+              return {
+                sessionId: 'q1',
+                models: { currentModelId: 'qwen3-coder', availableModels: [{ modelId: 'qwen3-coder', name: 'Qwen3 Coder' }] },
+                modes: {
+                  currentModeId: 'default',
+                  availableModes: [
+                    { id: 'default', name: 'Default' },
+                    { id: 'auto', name: 'Auto' },
+                    { id: 'plan', name: 'Plan' },
+                  ],
+                },
+                configOptions: [
+                  {
+                    id: 'thought_level',
+                    name: 'Thinking',
+                    category: 'thought_level',
+                    type: 'select',
+                    currentValue: 'medium',
+                    options: [
+                      { value: 'low', name: 'Low' },
+                      { value: 'medium', name: 'Medium' },
+                      { value: 'high', name: 'High' },
+                    ],
+                  },
+                ],
+              };
+            }
+            if (method === 'session/prompt') {
+              return { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 2, totalTokens: 17 } };
+            }
+            if (method === 'session/fork') return { sessionId: 'q-fork' };
+            return {};
+          },
+        });
+        ref.channel = channel;
+        return channel;
+      },
+    },
+    (e) => events.push(e),
+  );
+  const ready = adapter.start().then(() => undefined);
+  return {
+    events,
+    feed: (frame) =>
+      ref.channel!.push({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: { sessionId: 'q1', update: frame },
+      }),
+    dispose: async () => {
+      await ready.catch(() => undefined);
+      await adapter.dispose();
+    },
+    adapter,
+    channel: () => ref.channel!,
+    ready,
+  };
+}
+
 // ================================================================ 面 1：用量口径
 
 /**
@@ -390,8 +467,20 @@ describe('conformance · 用量口径（usage.update 的 used/size 语义）', (
     await p.dispose();
   });
 
+  it('qoder：PromptResponse.usage → turn.ended 回合用量（ACP 原生三桶）', async () => {
+    const p = makeQoder();
+    await p.ready;
+    await p.adapter.prompt('hi');
+    expect(of(p.events, 'turn.ended').at(-1)?.usage).toMatchObject({
+      inputTokens: 12,
+      cachedInputTokens: 2,
+      outputTokens: 5,
+    });
+    await p.dispose();
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖（不许发免检）', () => {
-    const covered: EngineId[] = ['dsh', 'claude', 'codex', 'kimi', 'omp', 'opencode', 'pi'];
+    const covered: EngineId[] = ['dsh', 'claude', 'codex', 'kimi', 'omp', 'opencode', 'pi', 'qoder'];
     const natives = nativesOf('usageMetering');
     const missing = natives.filter((e) => !covered.includes(e));
     expect(missing, `usageMetering 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
@@ -557,8 +646,8 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无后台账本）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].backgroundLedger.state === 'unsupported');
-    // pi 核心无后台任务（run 结束即静止）→ 该事件族 unsupported。
-    expect(unsupported.sort()).toEqual(['pi']);
+    // pi 核心无后台任务（run 结束即静止）；qoder 的 ACP 无 task_* 事件族。
+    expect(unsupported.sort()).toEqual(['pi', 'qoder']);
   });
 
   it('★ 变异自检：alive 下溢成负数必须判红', () => {
@@ -659,7 +748,8 @@ describe('conformance · 压缩（compact 的进度卡与水位回流）', () =>
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无 compact 面）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].compact.state === 'unsupported');
-    expect(unsupported).toEqual([]);
+    // qoder：ACP 0.23 无压缩端点（自动压缩在引擎内部），手动 compact 不可达。
+    expect(unsupported).toEqual(['qoder']);
   });
 
   it('★ 变异自检：压缩后 used 不回落（仍是压缩前值）必须判红', () => {
@@ -751,7 +841,8 @@ describe('conformance · 提问表单（ask 的多形态归一）', () => {
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无交互提问面）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].askUserForm.state === 'unsupported');
-    expect(unsupported).toEqual([]);
+    // qoder：ACP 0.23 只有选项式审批，无 elicitation/AskUserQuestion 表单通道。
+    expect(unsupported).toEqual(['qoder']);
   });
 
   it('★ 变异自检：把「出了提问卡」写成「没出」必须判红', () => {
@@ -795,8 +886,10 @@ describe('conformance · 思考档（档位值域与下发）', () => {
     await p.dispose();
   });
 
+
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['codex', 'opencode', 'omp', 'claude', 'dsh', 'pi'];
+    const covered: EngineId[] = ['codex', 'opencode', 'omp', 'claude', 'dsh', 'pi', 'qoder'];
     const missing = nativesOf('thinkingTier').filter((e) => !covered.includes(e));
     expect(missing, `thinkingTier 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
@@ -810,7 +903,7 @@ describe('conformance · 思考档（档位值域与下发）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'unsupported');
     expect(unsupported.sort()).toEqual(['claude', 'codex', 'dsh', 'kimi', 'opencode']);
     // pi 与 omp 都把档位值域作为一等事件（thinking.update）发射。
-    expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'native')).toEqual(['omp', 'pi']);
+    expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'native')).toEqual(['omp', 'pi', 'qoder']);
   });
 
   it('★ 变异自检：档位值域为空仍声称有档位必须判红', () => {
@@ -986,12 +1079,49 @@ describe('conformance · 计划文档（plan.document 归一）', () => {
     await tool.dispose();
   });
 
+  it('qoder：session/update.plan → plan.update；ExitPlanMode 入参 → plan.document', async () => {
+    const p = makeQoder();
+    await p.ready;
+    p.feed({ sessionUpdate: 'plan', entries: [{ content: '读代码', status: 'in_progress' }] });
+    p.feed({ sessionUpdate: 'tool_call', toolCallId: 'plan-1', title: 'ExitPlanMode', status: 'in_progress', rawInput: { plan: '# 方案' } });
+    expect(of(p.events, 'plan.update').at(-1)?.entries).toEqual([{ content: '读代码', status: 'in_progress' }]);
+    expect(of(p.events, 'plan.document').at(-1)?.text).toBe('# 方案');
+    await p.dispose();
+  });
+
+
+  it('qoder：config_option_update 的 reasoning_effort → thinking.update（带 model 归属）', async () => {
+    const p = makeQoder();
+    await p.ready;
+    p.feed({
+      sessionUpdate: 'config_option_update',
+      configOptions: [
+        {
+          type: 'select',
+          id: 'reasoning_effort',
+          name: 'Reasoning effort',
+          category: 'thought_level',
+          currentValue: 'xhigh',
+          options: [
+            { value: 'xhigh', name: 'XHigh' },
+            { value: 'high', name: 'High' },
+          ],
+        },
+      ],
+    });
+    expect(of(p.events, 'thinking.update').at(-1)).toMatchObject({
+      current: 'xhigh',
+      available: ['xhigh', 'high'],
+      model: 'qwen3-coder',
+    });
+    await p.dispose();
+  });
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
     // opencode 2.2.2 接入：2.1.0+ 的 `todowrite` 成功帧 → plan.update（待办行条，
     // 无 plan.document）；先前的「v2 无待办面」结论已随上游 2.2.2 失效。
     // dsh 2026-10-02 接入：`todo/write` 全量快照 → plan.update（无 plan.document）。
     // omp 2026-10 接入：plan 不可达 → `todo_reminder` → plan.update（无 plan 模式）。
-    const covered: EngineId[] = ['kimi', 'codex', 'omp', 'claude', 'dsh', 'opencode'];
+    const covered: EngineId[] = ['kimi', 'codex', 'omp', 'claude', 'dsh', 'opencode', 'qoder'];
     const missing = nativesOf('planStream').filter((e) => !covered.includes(e));
     expect(missing, `planStream 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });

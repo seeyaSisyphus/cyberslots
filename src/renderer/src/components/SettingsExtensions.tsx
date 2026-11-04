@@ -68,7 +68,7 @@ function emptyDraft(): McpFormDraft {
     env: [],
     url: '',
     headers: [],
-    engines: { codex: true, kimi: true, 'omp': true, claude: true, pi: true },
+    engines: { codex: true, kimi: true, 'omp': true, claude: true, pi: true, qoder: false },
     disabledTools: '',
   };
 }
@@ -265,7 +265,7 @@ function JsonImportPanel({ existingNames, onImport, onClose }: {
           id: crypto.randomUUID(),
           name,
           transport: mapJsonTransport(val),
-          engines: { codex: true, kimi: true, 'omp': true, claude: true, pi: true },
+          engines: { codex: true, kimi: true, 'omp': true, claude: true, pi: true, qoder: false },
         });
         if (entry && !taken.has(entry.name)) {
           ok.push(entry);

@@ -26,6 +26,8 @@ import {
 } from '../../src/main/engine/omp/fixtures/rpcSamples';
 import { OpencodeAdapter } from '../../src/main/engine/opencode/OpencodeAdapter';
 import { PiAdapter } from '../../src/main/engine/pi/PiAdapter';
+import { QoderAdapter } from '../../src/main/engine/qoder/QoderAdapter';
+import { FakeQoderChannel } from '../../src/main/engine/qoder/fixtures/fakeChannel';
 import { FakePiChannel } from '../../src/main/engine/pi/fixtures/fakeChannel';
 import type { EngineEvent } from '@shared/types';
 
@@ -1831,4 +1833,218 @@ describe('capability anchors · pi（1.4.0 原生面）', () => {
     await done;
     await adapter.dispose();
   });
+});
+
+// ---------------------------------------------------------------- qoder（ACP）
+
+function qoder(opts?: { respond?: (method: string, params: unknown) => unknown }) {
+  const events: EngineEvent[] = [];
+  const ref: { channel?: FakeQoderChannel } = {};
+  const respond =
+    opts?.respond ??
+    ((method: string) => {
+      if (method === 'initialize') return { protocolVersion: 1 };
+      if (method === 'session/new') {
+        return {
+          sessionId: 'qoder-1',
+          models: { currentModelId: 'qwen3-coder', availableModels: [{ modelId: 'qwen3-coder', name: 'Qwen3 Coder' }] },
+          modes: {
+            currentModeId: 'default',
+            availableModes: [
+              { id: 'default', name: 'Default' },
+              { id: 'auto', name: 'Auto' },
+              { id: 'plan', name: 'Plan' },
+            ],
+          },
+          configOptions: [
+            {
+              id: 'thought_level',
+              name: 'Thinking',
+              category: 'thought_level',
+              type: 'select',
+              currentValue: 'medium',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'medium', name: 'Medium' },
+                { value: 'high', name: 'High' },
+              ],
+            },
+          ],
+        };
+      }
+      if (method === 'session/prompt') {
+        return { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5, cachedReadTokens: 2, totalTokens: 17 } };
+      }
+      if (method === 'session/fork') return { sessionId: 'qoder-fork' };
+      return {};
+    });
+  const adapter = new QoderAdapter(
+    {
+      cwd: '.',
+      permissionMode: 'default',
+      turnTimeoutMin: 30,
+      cancelGraceMs: 20,
+      probeVersion: () => '1.1.82',
+      resolveSpawn: () => ({ command: 'qodercli', args: ['--acp'], label: 'qodercli', installType: 'native' }),
+      createChannel: (transport) => {
+        const channel = new FakeQoderChannel({ ...transport, respond });
+        ref.channel = channel;
+        return channel;
+      },
+    },
+    (e) => events.push(e),
+  );
+  return { adapter, events, channel: () => ref.channel! };
+}
+
+describe('锚点 · qoder（ACP）', () => {
+  it('qoder.fork：session/fork 返回新 sessionId（原生分叉）', async () => {
+    const { adapter } = qoder();
+    await adapter.start();
+    await expect(adapter.fork()).resolves.toEqual({ engineSessionId: 'qoder-fork' });
+    await adapter.dispose();
+  });
+
+  it('qoder 负锚点：不实现 refreshCommands（目录随 available_commands_update 推送）', async () => {
+    const { adapter } = qoder();
+    await adapter.start();
+    expect((adapter as unknown as { refreshCommands?: unknown }).refreshCommands).toBeUndefined();
+    await adapter.dispose();
+  });
+
+  it('qoder 命令目录路径：available_commands_update → commands.update', async () => {
+    const { adapter, events, channel } = qoder();
+    await adapter.start();
+    channel().push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'qoder-1',
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [{ name: 'init', description: 'init project' }, { name: 'memory', description: 'memory' }],
+        },
+      },
+    });
+    expect(of(events, 'commands.update').at(-1)?.commands.map((c) => c.name)).toEqual(['init', 'memory']);
+    await adapter.dispose();
+  });
+
+  it('qoder.contextWindowPush：setContextWindow 下发后 usage.update 带 size', async () => {
+    const { adapter, events } = qoder();
+    await adapter.start();
+    adapter.setContextWindow(200_000);
+    expect(of(events, 'usage.update').at(-1)).toMatchObject({ size: 200_000 });
+    await adapter.dispose();
+  });
+
+  it('qoder.planStream：session/update.plan 与 ExitPlanMode 计划文档归一为 plan.update/plan.document', async () => {
+    const { adapter, events, channel } = qoder();
+    await adapter.start();
+    const turn = adapter.prompt('plan');
+    await Promise.resolve();
+    channel().push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'qoder-1',
+        update: { sessionUpdate: 'plan', entries: [{ content: '读代码', status: 'in_progress' }] },
+      },
+    });
+    channel().push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'qoder-1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'plan-1',
+          title: 'ExitPlanMode',
+          status: 'in_progress',
+          rawInput: { plan: '# 方案\n1. 改代码' },
+        },
+      },
+    });
+    await turn;
+    expect(of(events, 'plan.update').at(-1)?.entries).toEqual([{ content: '读代码', status: 'in_progress' }]);
+    expect(of(events, 'plan.document').at(-1)?.text).toBe('# 方案\n1. 改代码');
+    await adapter.dispose();
+  });
+
+  it('qoder.usageMetering：PromptResponse.usage 归一为 turn.ended 用量', async () => {
+    const { adapter, events } = qoder();
+    await adapter.start();
+    await adapter.prompt('hi');
+    expect(of(events, 'turn.ended').at(-1)?.usage).toMatchObject({
+      inputTokens: 12,
+      cachedInputTokens: 2,
+      outputTokens: 5,
+    });
+    await adapter.dispose();
+  });
+
+
+  it('qoder.thinkingTier：configOptions 的 reasoning_effort 归一为 thinking.update', async () => {
+    const { adapter, events, channel } = qoder();
+    await adapter.start();
+    channel().push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'qoder-1',
+        update: {
+          sessionUpdate: 'config_option_update',
+          configOptions: [
+            {
+              type: 'select',
+              id: 'reasoning_effort',
+              name: 'Reasoning effort',
+              category: 'thought_level',
+              currentValue: 'xhigh',
+              options: [
+                { value: 'xhigh', name: 'XHigh' },
+                { value: 'high', name: 'High' },
+                { value: 'medium', name: 'Medium' },
+                { value: 'low', name: 'Low' },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    expect(of(events, 'thinking.update').at(-1)).toMatchObject({
+      current: 'xhigh',
+      available: ['xhigh', 'high', 'medium', 'low'],
+      model: 'qwen3-coder',
+    });
+    await adapter.dispose();
+  });
+  it('qoder.subagentCards：Task 工具调用开子代理卡（toolKind=task）', async () => {
+    const { adapter, events, channel } = qoder();
+    await adapter.start();
+    const turn = adapter.prompt('hi');
+    await Promise.resolve();
+    channel().push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'qoder-1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'task-1',
+          title: 'Explore',
+          status: 'in_progress',
+          rawInput: { subagent_type: 'Explore', description: '找入口', prompt: '找出登录入口' },
+        },
+      },
+    });
+    await turn;
+    const card = of(events, 'tool.upsert').find((e) => e.toolCallId === 'task-1');
+    expect(card).toMatchObject({ toolKind: 'task' });
+    expect(card?.content?.subagent?.agentType).toBe('Explore');
+    expect(card?.content?.taskPrompt).toBe('找出登录入口');
+    await adapter.dispose();
+  });
+
+
 });
