@@ -46,6 +46,7 @@
 | BP-UI-008 | TopRails 门控误收未呈现项，无内容时外框塌陷为 2px 灰线 | 1 | ui | railsActive 剔除未呈现项 + 外框挂载 empty:hidden 双重防御 | ✅ 单测锚点 | 2026-10-28 |
 | BP-UI-009 | 未就绪表单用 absolute 遮罩覆盖，内部控件 z-index 未 isolate 穿透显形 | 1 | ui | 等待态改条件分支渲染（`loading ? <BrandHero /> : <Form />`）+ 控件容器加 `isolate` | ✅ 单测锚点 | 2026-10-30 |
 | BP-UI-010 | 离场/防抖定时器在卸载或宿主能力缺失后仍执行，迟到回调污染状态 | 2 | ui | 定时器句柄 `useRef` + 卸载 cleanup；调宿主 API 前 `typeof fn === 'function'` | ✅ 单测锚点 | 2026-11-02 |
+| BP-UI-011 | Tailwind 非预设 z-index 类漏写方括号致规则缺失，遮罩反骑内容全屏模糊 | 1 | ui | 必须使用预设阶梯（z-10/z-20/z-30）或显式任意值 z-[N]，单测断言层叠关系 | ✅ 单测锚点 | 2026-11-05 |
 
 ## 归档
 
