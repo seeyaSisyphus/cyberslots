@@ -44,6 +44,11 @@ import type { KapServerHost, KapServerInfo } from './KapServerHost';
 import { displayBody, planReviewChoices, recommendedPlanLabel, recommendedPlanOptionId } from './kapApprovalDisplay';
 import { KapAttachmentAssembler, type FileMeta } from './kapAttachments';
 import {
+  buildKapBackgroundTaskDetail,
+  kapBackgroundTaskDetailId,
+  kapBackgroundTaskTerminalStatus,
+} from './kapBackgroundTaskDetail';
+import {
   asRecord,
   classifyError,
   decideModeSync,
@@ -467,6 +472,9 @@ export class KimiKapAdapter implements EngineAdapter {
    *  后台 bash/agent 派发回执的 task_id 在此配对登记，「Waiting up to Ns for
    *  task <id>」等待卡据此把裸 id 换成可读名。 */
   private readonly bgTaskNames = new Map<string, string>();
+  /** 已镜像进 rail 台账（`background.task.upsert`）的任务 id —— 只结算自己造过的
+   *  明细：迟到/重复终态帧不得给从未上报的任务凭空补一条，reset 时同批清空。 */
+  private readonly bgTaskDetailIds = new Set<string>();
   /** 在途工具调用 id → 开卡标题（tool.result 收获 task_id 配对名用，到达即注销）。 */
   private readonly pendingToolTitles = new Map<string, string>();
   /** 全局事件按类型尾部去抖（多适配器会同时收到同一帧）。 */
@@ -3089,7 +3097,12 @@ export class KimiKapAdapter implements EngineAdapter {
 
   /** started → register（alive+1）；terminated → settle（alive−1，已为 0 也照记
    *  pending —— 引擎重启遗留的幽灵任务等 terminated 没有对应 started，事件本身
-   *  就是「有任务存在过」的证据）。计数变化由账本各自广播快照。 */
+   *  就是「有任务存在过」的证据）。计数变化由账本各自广播快照。
+   *
+   *  同一条事件还要**镜像进 rail 台账**（`background.task.*` 明细帧）：计数只够
+   *  撑起 counts-only 行条（不可展开，契约 502），KAP 明明带 description/kind/终态，
+   *  却让双端看不到「在跑什么」。明细与计数同源同灭（契约 506）：这里不入账的
+   *  任务（塔 / 匿名 / tombstone）两侧一起不入。 */
   private onBackgroundTask(type: string, p: Json): void {
     const info = (p.info ?? {}) as Json;
     const title = info.description == null ? undefined : String(info.description);
@@ -3100,6 +3113,7 @@ export class KimiKapAdapter implements EngineAdapter {
       if (!towerHandled) {
         if (taskId) this.bg.register(`g${this.wireGen}:${taskId}`, title === undefined ? undefined : { title });
         else this.bg.register();
+        this.upsertBackgroundTaskDetail(info);
       }
       // taskId → description，等待卡标题据此把裸 id 换成可读名。
       if (taskId && title !== undefined) this.bgTaskNames.set(taskId, title);
@@ -3108,7 +3122,31 @@ export class KimiKapAdapter implements EngineAdapter {
     if (!towerHandled) {
       if (taskId) this.settleKapTask(taskId, title);
       else this.bg.settle({ title, onUnderflow: 'compensate' });
+      this.settleBackgroundTaskDetail(info);
     }
+  }
+
+  /** 明细台账上报（rail 可展开列表的数据源）：同一 taskId 只首报一次 ——
+   *  重连补投的 started 帧不得把已结算明细复活成第二条。 */
+  private upsertBackgroundTaskDetail(info: Json): void {
+    const task = buildKapBackgroundTaskDetail(info);
+    if (!task || this.bgTaskDetailIds.has(task.id)) return;
+    this.bgTaskDetailIds.add(task.id);
+    this.emit({ type: 'background.task.upsert', task });
+  }
+
+  /** 明细台账结算：**只结算自己造过的明细**（注册表 settle 对未知 id 幂等，
+   *  未上报过的孤儿终态仍只做计数下溢补偿，不凭空长出可展开项）。 */
+  private settleBackgroundTaskDetail(info: Json): void {
+    const taskId = info.taskId == null ? '' : String(info.taskId);
+    if (!taskId) return;
+    const id = kapBackgroundTaskDetailId(taskId);
+    if (!this.bgTaskDetailIds.delete(id)) return;
+    this.emit({
+      type: 'background.task.settled',
+      taskId: id,
+      status: kapBackgroundTaskTerminalStatus(info.status),
+    });
   }
 
   /** keyed 结算；key 未在 live 且未 tombstone 的孤儿终态回退一次无 key 补偿。 */
@@ -3134,6 +3172,16 @@ export class KimiKapAdapter implements EngineAdapter {
    * 故一并归零并广播 —— 宁可暂时少计（下次事件即修正），绝不多计（卡死假态）。 */
   private resetBackgroundLedger(): void {
     this.towerBackground.reset();
+    this.resetBackgroundTaskDetails();
+  }
+
+  /** 明细台账随计数账本同批归零（契约 506）。**没有明细时不发 reset**：空台账帧
+   *  会凭空造出一个注册表，远端据此把「无明细引擎」误判成权威空台账而不再回落
+   *  消息派生（与 remoteService 的 `structuralRevision > 0` 门槛同因）。 */
+  private resetBackgroundTaskDetails(): void {
+    if (this.bgTaskDetailIds.size === 0) return;
+    this.bgTaskDetailIds.clear();
+    this.emit({ type: 'background.task.reset' });
   }
 
   /** 回合收尾快照：引擎侧仍有未完结的后台工作（存活 / 已完成待接续）。 */
