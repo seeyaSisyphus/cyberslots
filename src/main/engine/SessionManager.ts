@@ -10617,7 +10617,7 @@ export class SessionManager {
     }, 200);
   }
 
-  private persistMetasNow(): Promise<void> {
+  persistMetasNow(): Promise<void> {
     const file = this.metaFile;
     const run = async (): Promise<void> => {
       try {
