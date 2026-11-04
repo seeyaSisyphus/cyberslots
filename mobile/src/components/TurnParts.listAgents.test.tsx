@@ -202,13 +202,13 @@ describe('手机端 ListAgents 工具行（流级）', () => {
     expect(text).not.toContain('1 agent query');
   });
 
-  it('混合活动组：折叠只报 3 tool calls，展开出完整分类并见 ListAgents 行', async () => {
+  it('混合活动组：折叠只报 Used 3 tools，展开出完整分类并见 ListAgents 行', async () => {
     await renderMessages([readTool(), listAgents(), executeTool()]);
 
-    // 多类别折叠只报真实调用数（端内不拼接分类）。
-    expect(rowText(host)).toContain('3 tool calls');
+    // 多类别折叠报总览动作（端内不拼接分类）。
+    expect(rowText(host)).toContain('Used 3 tools');
     expect(rowText(host)).not.toContain('Ran 1 command');
-    const summary = buttonWithText('3 tool calls');
+    const summary = buttonWithText('Used 3 tools');
     expect(summary).toBeTruthy();
     await click(summary!);
     expect(rowText(host)).toContain('1 command · 1 file read · 1 agent query');
@@ -264,10 +264,10 @@ describe('手机端 ListAgents 工具行（流级）', () => {
       listAgents({ id: 'la-def-2', detail: undefined, detailDeferred: true, createdAt: 201 }),
     ]);
 
-    // 正文未随帧 → 签名 undefined → 两行独立（不折叠），行上只有动词。
-    expect(host.textContent).toContain('2 agent queries');
+    // 正文未随帧 → 签名 undefined → 两行独立（不折叠），行上出述职动词。
+    expect(host.textContent).toContain('Queried 2 agents');
     expect(host.textContent).not.toContain('×2');
-    const summary = buttonWithText('2 agent queries');
+    const summary = buttonWithText('Queried 2 agents');
     await click(summary!);
 
     const rowsBefore = [...host.querySelectorAll('button')].filter((b) => (b.textContent ?? '').trim() === 'Listed');

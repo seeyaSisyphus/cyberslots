@@ -13,8 +13,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useChatStore } from '../store/chatStore';
 import Composer from './Composer';
+import { resolveDesktopComposerClasses } from './ComposerExpandShell';
+import { COMPOSER_INPUT_PX } from './chatColumnLayout';
 import { TREE_NODE_MIME } from './workspace/FileTree';
-
 const SID = 's-expand-caret';
 const DRAFT = 'hello world';
 const EXPAND_LABEL = '展开为大输入框';
@@ -260,6 +261,31 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
     act(() => h2.root.unmount());
   });
 
+  it('排版层彻底移除 pr-11：全生命周期保持严格对齐的 COMPOSER_INPUT_PX，长文渲染同心微折角而不挤占正文', () => {
+    // 1. 各类状态（无论是否有图片、无论是否展开、无论是否浮现放大角标），inputClass 均零 pr-11 且包含 COMPOSER_INPUT_PX
+    const c1 = resolveDesktopComposerClasses({ expanded: false, showCornerToggle: false, archived: false, hasImages: false });
+    const c2 = resolveDesktopComposerClasses({ expanded: false, showCornerToggle: true, archived: false, hasImages: false });
+    const c3 = resolveDesktopComposerClasses({ expanded: true, showCornerToggle: true, archived: false, hasImages: false });
+    const c4 = resolveDesktopComposerClasses({ expanded: true, showCornerToggle: true, archived: false, hasImages: true });
+    for (const c of [c1, c2, c3, c4]) {
+      expect(c.inputClass).not.toContain('pr-11');
+      expect(c.inputClass).toContain(COMPOSER_INPUT_PX);
+      expect(c.imagesRowClass).not.toContain('pr-11');
+    }
+
+    // 2. DOM 实测：达到 4 行浮现右上角按钮，内部挂载与 24px 大圆角同心的微折角 svg
+    useChatStore.setState({ drafts: { [SID]: '1\n2\n3\n4' } } as never);
+    const h = mountComposer();
+    const btn = h.container.querySelector<HTMLButtonElement>('button[aria-label="展开为大输入框"]')!;
+    expect(btn).not.toBeNull();
+    const svg = btn.querySelector('svg');
+    expect(svg, '未展开长文态应渲染与卡片外圆角同心的微折角指示').not.toBeNull();
+    const chipInput = h.container.querySelector('[data-composer-input]')!;
+    expect(chipInput.className).not.toContain('pr-11');
+    expect(chipInput.className).toContain(COMPOSER_INPUT_PX);
+    act(() => h.root.unmount());
+  });
+
   it('上浮与收起双 rAF 阻尼高度过渡：TopRails 全程原位零卸载不闪烁、支持半途反向打断、落定清除内联过渡', () => {
     const rafQueue: FrameRequestCallback[] = [];
     const origRaf = window.requestAnimationFrame;
@@ -341,9 +367,11 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
       expect(slot.dataset.composerFloating).toBe('1');
       expect(slot.style.transition).toBe('none');
       expect(slot.style.height).toBe('132px');
-      const backdrop = h.container.querySelector<HTMLElement>('[data-composer-backdrop]')!;
-      expect(backdrop.style.opacity).toBe('0');
-      expect(frame.firstElementChild, '展开期间 TopRails 严禁从 DOM 卸载').toBe(railBefore);
+          const backdrop = h.container.querySelector<HTMLElement>('[data-composer-backdrop]')!;
+          expect(backdrop.style.opacity).toBe('0');
+          expect(backdrop.className, '桌面背景遮罩必须为 z-20').toContain('z-20');
+          expect(slot.className, '桌面输入框卡片必须为 z-30 严格浮于遮罩之上').toContain('z-30');
+          expect(frame.firstElementChild, '展开期间 TopRails 严禁从 DOM 卸载').toBe(railBefore);
 
       flushDoubleRaf();
       expect(slot.style.height).toBe('592px');
@@ -353,7 +381,7 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
       // 2. 过渡落定 → 进入 expanded 静止态，清空内联 height/transition（窗口/面板缩放 0ms 瞬时跟随）
       fireHeightEnd();
       expect(slot.dataset.composerPhase).toBe('expanded');
-      expect(slot.style.height).toBe('');
+      expect(slot.style.height, '展开落定态保持高度不坍塌以支持收起时平滑回落').toBe('592px');
       expect(slot.style.transition).toBe('');
       expect(frame.firstElementChild, '展开落定态 TopRails 保持原 DOM 实例').toBe(railBefore);
       expect(inputEl(h.container)).toBe(editor);

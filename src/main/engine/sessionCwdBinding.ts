@@ -25,7 +25,7 @@ import { isSameWorkspacePath } from '../workspace/workspacePaths';
  *  resume 直接新建，历史由 contextSeed 重播兜底。
  *  pi 同列：会话文件路径本身可跨目录打开，但 Pi 以**会话头里的 cwd** 运行工具 ——
  *  换目录后 resume 会让工具在旧目录里跑（UI 显示新 cwd，静默错位），故按 cwd 绑定处理。 */
-export const CWD_BOUND_SESSION_ENGINES = new Set<EngineId>(['dsh', 'omp', 'opencode', 'pi']);
+export const CWD_BOUND_SESSION_ENGINES = new Set<EngineId>(['dsh', 'omp', 'opencode', 'pi', 'qoder']);
 
 /**
  * 是否应跳过本次 resume：cwd 绑死引擎 + 有恢复目标 + 锚点 cwd 与当前 cwd

@@ -216,9 +216,15 @@ export function Select(props: SelectProps): JSX.Element {
   // 搜索框在打开后接管焦点（唯一 combobox 在输入框上；触发钮降为 button）。
   // 依赖 `open` 而非 `menuOpen`：关闭时 menuOpen 会在「离场动画」中间帧短暂变 false
   // 再变 true，若跟着 menuOpen 走会把焦点从触发钮抢回输入框（Esc 后焦点丢失）。
+  //
+  // **必须 preventScroll**：首帧弹层还没量到锚点（`box` 尚为 null，`position: fixed`
+  // 无 top/left → 停在文档末尾），此时 focus 搜索框会让浏览器把文档滚到底；设置页
+  // 的祖先滚动监听（契约 444）随即把刚打开的下拉关掉 —— 实测表现为「点开弹一下就
+  // 收回」（Qoder 目录 27 个模型 > 搜索阈值时才出现）。焦点只负责键盘接管，不应
+  // 触发任何滚动；弹层定位由上面的 layout effect 负责。
   useLayoutEffect(() => {
     if (!open || !searchMode) return;
-    inputRef.current?.focus();
+    inputRef.current?.focus({ preventScroll: true });
   }, [open, searchMode]);
 
   // 键盘高亮项滚进可视区。**只滚滚动容器自身**（改 scrollTop），不用 scrollIntoView：
@@ -256,7 +262,8 @@ export function Select(props: SelectProps): JSX.Element {
     setActive(at >= 0 ? at : (enabledIndexes[0] ?? 0));
     setQuery('');
     setOpen(true);
-    btnRef.current?.focus();
+    // 程序化焦点不得触发滚动：设置页祖先滚动监听会把刚打开的下拉关掉。
+    btnRef.current?.focus({ preventScroll: true });
   }, [listOptions, value, enabledIndexes]);
 
   const step = (dir: 1 | -1): void => {
@@ -275,7 +282,7 @@ export function Select(props: SelectProps): JSX.Element {
   const commit = (v: string): void => {
     onChange?.(v);
     setOpen(false);
-    btnRef.current?.focus();
+    btnRef.current?.focus({ preventScroll: true });
   };
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLElement>): void => {
@@ -295,7 +302,7 @@ export function Select(props: SelectProps): JSX.Element {
         setOpen(false);
         // 搜索框接管焦点时，关闭后必须把焦点还给触发钮（否则焦点落在 body，
         // 外层 useEscClose 的键盘语义与后续 Tab 序都会断）。
-        if (searchMode) btnRef.current?.focus();
+        if (searchMode) btnRef.current?.focus({ preventScroll: true });
         return;
       case 'Tab':
         setOpen(false);

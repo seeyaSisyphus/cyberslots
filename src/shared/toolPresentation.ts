@@ -52,6 +52,8 @@ export interface ToolPresentationView {
   skillProposals?: { items?: readonly unknown[] };
   task?: unknown;
   progress?: unknown;
+  /** 部分投影把 diff 平铺在顶层（手机端旧投影）；与 `content.diff` 同义。 */
+  diff?: { path?: string };
   content?: {
     text?: string;
     monitor?: unknown;
@@ -61,6 +63,8 @@ export interface ToolPresentationView {
     background?: boolean;
     /** 后台任务等待卡标记（kimi TaskOutput）：无 toolKind，靠它认 task 形态。 */
     bgWait?: boolean;
+    /** 结构化 diff（编辑结果的强信号）：即使 toolKind 落成 other 也按编辑卡呈现。 */
+    diff?: { path?: string };
   };
 }
 
@@ -125,7 +129,11 @@ export function toolPresentationOf(msg: ToolPresentationView): ToolPresentation 
   ) {
     return 'task';
   }
-  if (msg.toolKind === 'edit') return 'edit';
+  // 引擎给了结构化 diff 就是编辑结果：Qoder 的 ACP `kind` 恒为 `other`，且历史
+  // 消息已把 `toolKind` 落成 `other`（2026-11-04 真机：Edit 卡退化成活动组普通行，
+  // diff 明明在 content 里却不渲染）。只认 toolKind 会让存量会话永久不修，故 diff
+  // 在场一律按编辑卡呈现；`toolKind === 'edit'` 仍是最直接的真源。
+  if (msg.toolKind === 'edit' || msg.diff || msg.content?.diff) return 'edit';
   if (msg.toolKind === 'execute') return 'shell';
   return 'line';
 }
@@ -366,8 +374,8 @@ function categorySegments(counts: ActivityCounts): string[] {
 }
 
 /**
- * 单类别折叠短语：commands / reads 用专属动词，images / search / fetch 沿用既有
- * `Explored`，agents / others 无动词。调用方保证恰好一个类别非零。
+ * 单类别折叠短语（动宾短语叙事体系）：commands / reads / images / searches / fetches / agents / others
+ * 均带过去式完成动词（Ran / Read / Explored / Queried / Used）。调用方保证恰好一个类别非零。
  */
 function singleCategorySummary(counts: ActivityCounts): string {
   if (counts.commands > 0) return `Ran ${n(counts.commands, 'command', 'commands')}`;
@@ -375,17 +383,17 @@ function singleCategorySummary(counts: ActivityCounts): string {
   if (counts.images > 0) return `Explored ${n(counts.images, 'image', 'images')}`;
   if (counts.searches > 0) return `Explored ${n(counts.searches, 'search', 'searches')}`;
   if (counts.fetches > 0) return `Explored ${n(counts.fetches, 'fetch', 'fetches')}`;
-  if (counts.agents > 0) return n(counts.agents, 'agent query', 'agent queries');
-  return n(counts.others, 'other tool', 'other tools');
+  if (counts.agents > 0) return `Queried ${n(counts.agents, 'agent', 'agents')}`;
+  return `Used ${n(counts.others, 'tool', 'tools')}`;
 }
 
 /**
- * 活动组摘要（英文短词，与既有 `Ran` / `Explored` 口径一致）。
+ * 活动组摘要（动宾短语叙事体系：完成态动词 + 宾语；展开态出同位语分类清单）。
  *
- * `collapsed`（折叠头）：单类别保留具体短语（`Ran 1 command` / `Read 1 file` /
- * `Explored 1 image` / …）；多类别只报**真实调用数** `N tool calls` —— 分类数字之和
+ * `collapsed`（折叠头）：单类别保留具体述职动词（`Ran 1 command` / `Read 1 file` /
+ * `Explored 1 image` / …）；多类别统一汇报动作总览 `Used N tools` —— 分类数字之和
  * 因 read 按唯一文件去重会小于 `counts.total`，不得求和（契约 453）。
- * `expanded`（展开态）：仅多类别输出完整非零分类，段序见 `categorySegments`；
+ * `expanded`（展开态）：仅多类别输出完整非零分类清单（同位语细分），段序见 `categorySegments`；
  * 单类别展开为空串（头部已给同义短语，不再重复一行），零类别同样为空。
  * `total === 0` 两种模式都返回空串（渲染端不得因此渲染空行）。
  */
@@ -395,7 +403,7 @@ export function formatActivitySummary(counts: ActivityCounts, mode: ActivitySumm
   if (mode === 'expanded') return categories > 1 ? categorySegments(counts).join(' · ') : '';
   if (categories === 1) return singleCategorySummary(counts);
   // 零类别但 total > 0 是手工构造的病态计数：仍报真实调用数，不产空头部。
-  return n(counts.total, 'tool call', 'tool calls');
+  return `Used ${n(counts.total, 'tool', 'tools')}`;
 }
 
 /** 组图标与进行态动词：有命令走 shell（Running），否则 explore（Exploring）。 */

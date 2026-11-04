@@ -6,32 +6,33 @@
     "omp",
     "claude",
     "dsh",
-    "pi"
+    "pi",
+    "qoder"
   ],
   "counts": {
-    "src/main/cron/CronService.ts": 8,
-    "src/main/engine/SessionManager.ts": 30,
+    "src/main/cron/CronService.ts": 9,
+    "src/main/engine/SessionManager.ts": 32,
     "src/main/engine/documentPolicy.ts": 2,
-    "src/main/engine/modelContextWindow.ts": 7,
+    "src/main/engine/modelContextWindow.ts": 8,
     "src/main/extension/mcpImport.ts": 2,
-    "src/main/ipc.ts": 7,
+    "src/main/ipc.ts": 8,
     "src/main/race/RaceManager.ts": 2,
     "src/main/remote/raceProjection.ts": 1,
-    "src/main/remote/remoteService.ts": 8,
-    "src/main/remote/rpcHandler.ts": 32,
+    "src/main/remote/remoteService.ts": 9,
+    "src/main/remote/rpcHandler.ts": 37,
     "src/main/slash/slashService.ts": 9,
     "src/main/trust/trustService.ts": 6,
-    "src/renderer/src/components/Composer.tsx": 17,
+    "src/renderer/src/components/Composer.tsx": 18,
     "src/renderer/src/components/DshModeChip.tsx": 1,
     "src/renderer/src/components/MessageItem.tsx": 1,
     "src/renderer/src/components/NewSessionView.tsx": 3,
     "src/renderer/src/components/ScheduledView.tsx": 3,
-    "src/renderer/src/components/SettingEffectToast.tsx": 7,
+    "src/renderer/src/components/SettingEffectToast.tsx": 8,
     "src/renderer/src/components/SettingsSubagents.tsx": 13,
-    "src/renderer/src/components/SettingsView.tsx": 14,
-    "src/renderer/src/components/race/modelCatalogs.ts": 23,
-    "src/renderer/src/effort.ts": 7,
-    "src/renderer/src/store/chatStore.ts": 6,
+    "src/renderer/src/components/SettingsView.tsx": 15,
+    "src/renderer/src/components/race/modelCatalogs.ts": 27,
+    "src/renderer/src/effort.ts": 8,
+    "src/renderer/src/store/chatStore.ts": 7,
     "src/shared/claudeModelLabels.ts": 1,
     "src/shared/messageFold.ts": 1,
     "src/shared/mobileImagePolicy.ts": 1,
@@ -97,6 +98,34 @@
       "total": 258,
       "up": 0,
       "down": 21
+    },
+    {
+      "date": "2026-11-04",
+      "reason": "Qoder CLI 引擎接入（2026-11-04）：新引擎在注册/兜底面的显式具名分支（矩阵要求逐面表态），非散写引擎名",
+      "total": 276,
+      "up": 12,
+      "down": 0
+    },
+    {
+      "date": "2026-11-04",
+      "reason": "Qoder ACP 实测无 thought_level：移除 qoder 的档位分支（引擎字面量下降）",
+      "total": 273,
+      "up": 0,
+      "down": 3
+    },
+    {
+      "date": "2026-11-04",
+      "reason": "Qoder ACP 的 reasoning_effort 是模型级动态配置项：Composer/effort 需要按引擎分支消费运行时 thinking.update（引擎字面量 +2）",
+      "total": 275,
+      "up": 2,
+      "down": 0
+    },
+    {
+      "date": "2026-11-04",
+      "reason": "Qoder ACP 模型目录接入：rpcHandler 的 qoder 段/档位水合/needsThinking 分支（引擎字面量 +3）",
+      "total": 278,
+      "up": 1,
+      "down": 0
     }
   ]
 }

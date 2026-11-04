@@ -383,4 +383,25 @@ describe('Select items 模式（共享 ModelList 模型目录）', () => {
       window.removeEventListener('keydown', outer);
     }
   });
+
+  it('★ 打开时的程序化焦点必须 preventScroll（否则未定位弹层把文档滚到底 → 祖先滚动关闭）', async () => {
+    // 复现路径：首帧弹层还没量到锚点（box=null，position:fixed 无 top/left），
+    // 搜索框 focus 会滚动文档 → 设置页祖先滚动监听把刚打开的下拉关掉。
+    // 删掉任一 focus 的 preventScroll → 本断言红。
+    const inputFocus = vi.spyOn(HTMLInputElement.prototype, 'focus');
+    const buttonFocus = vi.spyOn(HTMLButtonElement.prototype, 'focus');
+    try {
+      const host = await mount(
+        <Select value="m0" items={ITEMS(9)} onChange={() => {}} searchPlaceholder="搜索模型" />,
+      );
+      await fire(itemsTrigger(host), 'click');
+      expect(inputFocus).toHaveBeenCalledWith({ preventScroll: true });
+      expect(buttonFocus).toHaveBeenCalledWith({ preventScroll: true });
+      // 菜单必须仍然打开（没有被自己触发的滚动关掉）。
+      expect(snapshot(host).menu).not.toBeNull();
+    } finally {
+      inputFocus.mockRestore();
+      buttonFocus.mockRestore();
+    }
+  });
 });

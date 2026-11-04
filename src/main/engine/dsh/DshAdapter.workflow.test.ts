@@ -658,3 +658,56 @@ describe('dsh workflow 共享后台账本', () => {
     expect(bgStatus(h.events)).toHaveLength(1);
   });
 });
+
+/**
+ * 后台 rail 台账镜像（契约 199/502/506）：DSH 的 workflow run 既进计数账本，也进
+ * 跨引擎任务台账（kind: 'workflow'，通用 rail 按结构化身份去重）。两类帧同点发射，
+ * 明细永不替计数加减 —— 只在计数之外回答「在跑什么」。
+ */
+describe('dsh 后台任务 rail 台账镜像（background.task.* 明细）', () => {
+  const detailUpserts = (events: EngineEvent[]) =>
+    events.filter(
+      (e): e is Extract<EngineEvent, { type: 'background.task.upsert' }> => e.type === 'background.task.upsert',
+    );
+  const detailSettles = (events: EngineEvent[]) =>
+    events.filter(
+      (e): e is Extract<EngineEvent, { type: 'background.task.settled' }> => e.type === 'background.task.settled',
+    );
+  const counts = (events: EngineEvent[]) =>
+    events.filter(
+      (e): e is Extract<EngineEvent, { type: 'background.status' }> => e.type === 'background.status',
+    );
+
+  it('run-start 入账为 kind workflow、标题取 run.name；run-end 按 stopReason 三分终态', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(workflowCall(2, 'call-rail', 'audit'));
+    h.feed(wire('tool-workflow/run-start', 3, { runId: 'R-rail', name: 'audit' }));
+    expect(detailUpserts(h.events).map((e) => e.task)).toMatchObject([
+      {
+        id: 'dsh:run:R-rail',
+        engine: 'dsh',
+        kind: 'workflow',
+        status: 'running',
+        title: 'audit',
+        cancellable: false,
+        tracking: 'live',
+        source: 'engine',
+      },
+    ]);
+    // 计数口径不变（同一登记点各走各的帧）。
+    expect(counts(h.events).map((e) => [e.change, e.alive])).toEqual([['started', 1]]);
+
+    h.feed(wire('tool-workflow/run-end', 4, { runId: 'R-rail', stopReason: 'cancelled' }));
+    expect(detailSettles(h.events).map((e) => [e.taskId, e.status])).toEqual([['dsh:run:R-rail', 'canceled']]);
+  });
+
+  it('未认领 run-start 同样镜像（与计数同纪律）；未镜像的 run-end 不凭空补细节', () => {
+    const h = makeAdapter();
+    h.feed(wire('tool-workflow/run-start', 1, { runId: 'R-orphan-rail', name: 'audit' }));
+    expect(detailUpserts(h.events).map((e) => e.task.id)).toEqual(['dsh:run:R-orphan-rail']);
+
+    h.feed(wire('tool-workflow/run-end', 2, { runId: 'ghost-rail', stopReason: 'completed' }));
+    expect(detailSettles(h.events)).toHaveLength(0);
+  });
+});

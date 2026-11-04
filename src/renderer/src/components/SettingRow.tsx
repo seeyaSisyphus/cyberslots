@@ -3,7 +3,7 @@
  *
  * 设计要点：
  * - 平时静止态零小字、零常驻 ⓘ 图标，整行仅呈现「标题 — 控件」；
- * - 鼠标移入某行（group-hover/row）或所在区块标题（group-hover/section）时淡出 ⓘ；
+ * - 鼠标移入某行或标题区（group-hover/row）时淡出 ⓘ；
  * - 悬停 ⓘ 180ms 快速预览 <Tip>，点击 ⓘ 升级为锁定常驻（支持划选文本复制、Esc 优先收起、外部点击收起）；
  * - 隐藏在 ⓘ 内的说明同步写入行根节点 `data-settings-hint`，供设置页全文搜索匹配定位；
  *   搜索仅命中隐藏说明时，`data-hint-matched="true"` 自动点亮该行的 ⓘ。
@@ -63,7 +63,7 @@ export function SettingInfoTip({
         data-pinned={state.pinned ? 'true' : undefined}
         aria-expanded={state.open}
         aria-label="Info"
-        className="inline-flex h-5 w-5 shrink-0 items-center justify-center self-center rounded-md text-ink-faint opacity-0 transition-[opacity,background-color,color] duration-150 hover:bg-bg-hover hover:text-ink focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent group-hover/row:opacity-100 group-hover/section:opacity-100 data-[open=true]:bg-accent/12 data-[open=true]:text-accent data-[open=true]:opacity-100 [@media(hover:none)]:opacity-60"
+        className="inline-flex h-5 w-5 shrink-0 items-center justify-center self-center rounded-md text-ink-faint opacity-0 transition-[opacity,background-color,color] duration-150 hover:bg-bg-hover hover:text-ink focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent group-hover/row:opacity-100 data-[open=true]:bg-accent/12 data-[open=true]:text-accent data-[open=true]:opacity-100 [@media(hover:none)]:opacity-60"
       >
         <Info size={13} />
       </button>

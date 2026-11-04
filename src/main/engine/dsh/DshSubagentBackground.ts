@@ -1,4 +1,5 @@
 import type { BackgroundLedger } from '../backgroundLedger';
+import type { DshRailTasks } from './dshRailTasks';
 
 const SUBAGENT_SETTLE_GRACE_MS = 5_000;
 
@@ -6,11 +7,16 @@ export class DshSubagentBackground {
   private readonly ended = new Set<string>();
   private readonly settleTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
-  constructor(private readonly bg: BackgroundLedger) {}
+  constructor(
+    private readonly bg: BackgroundLedger,
+    /** 明细台账镜像（计数与明细同批增删，契约 506）。 */
+    private readonly rail: DshRailTasks,
+  ) {}
 
   register(childId: string | undefined, title: string): void {
     if (!childId || this.ended.has(childId)) return;
     this.bg.register(childId, { title });
+    this.rail.subagentStart(childId, title);
   }
 
   onTurnBoundary(childId: string, kind: string): void {
@@ -42,20 +48,26 @@ export class DshSubagentBackground {
     this.ended.add(childId);
     const settled = this.bg.settle({ key: childId, onUnderflow: 'ignore', expectContinuation: false });
     if (settled) this.ended.delete(childId);
+    this.rail.subagentEnd(childId);
   }
 
   settleJobNotice(text: string | undefined): void {
     const jobId = /background job (\S+)\s*\(/i.exec(text ?? '')?.[1];
-    if (jobId) this.bg.settle({ key: jobId, onUnderflow: 'ignore' });
+    if (jobId) {
+      this.bg.settle({ key: jobId, onUnderflow: 'ignore' });
+      this.rail.subagentEnd(jobId);
+    }
   }
 
   rollback(): void {
     this.reset();
     this.bg.rollback();
+    this.rail.reset();
   }
 
   dispose(): void {
     this.reset();
+    this.rail.clear();
     this.bg.quietReset();
   }
 

@@ -298,6 +298,21 @@ describe('omp 批量 task 拆卡（N>1）', () => {
     void adapter.dispose();
   });
 
+  it('★ 同槽位重试同 line/stats：_emitSig 必须重置，新 run 首帧不被旧签名吞掉', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame(startSplit());
+    as.handleFrame(ackSplit());
+    as.handleFrame(progressFrame('A', 0, 'same-line'));
+    as.handleFrame(lifecycleFrame('A', 0, 'completed'));
+
+    as.handleFrame(lifecycleFrame('A', 0, 'started'));
+    as.handleFrame(progressFrame('A', 0, 'same-line'));
+    const card = lastCard(events, CARD_A)!;
+    expect(card.content?.progress?.line).toBe('same-line');
+    expect(card.content?.subagent?.stats?.totalTokens).toBe(10);
+    void adapter.dispose();
+  });
+
   it('结果回填后同槽位重试：清旧结果/resultSettled，新 run 可重新落结果', () => {
     const { adapter, as, events } = makeAdapter();
     as.handleFrame(startSplit());

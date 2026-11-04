@@ -1374,6 +1374,11 @@ body {
   pointer-events: none;
 }
 
+/* 弹出浮层全向羽化阴影：360° 环境微光晕 + 悬浮沉降，消除白底背景边界失真 */
+.popup-ambient-shadow {
+  box-shadow: 0 12px 36px -4px rgba(0, 0, 0, 0.22), 0 0 20px rgba(0, 0, 0, 0.1);
+}
+
 /* ===== 等待发送队列（桌面 QueuePanel 同款动效）===== */
 
 /* 新消息加入等待队列时，行从上方滑入淡入并平滑展开 */

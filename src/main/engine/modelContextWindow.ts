@@ -202,6 +202,12 @@ export async function resolveModelContextWindow(
         if (window === undefined) logWindowMiss('pi', modelId, catalog, !!catalog && slugKnown(catalog.models, modelId));
         return window;
       }
+      case 'qoder': {
+        // Qoder 的上下文窗口由 ACP `usage_update.size` 在回合内自报；ACP 的
+        // ModelInfo 不带窗口元数据，故静态查询如实 miss（调用方回退已学窗口 /
+        // 引擎自报值，绝不落 codex 目录编造）。
+        return undefined;
+      }
       case 'claude': {
         // modelId 是别名槽位；习得表按实际模型 id 登记（custom 槽位取
         // ANTHROPIC_CUSTOM_MODEL_OPTION 原值），lookup 内部兜变体后缀。

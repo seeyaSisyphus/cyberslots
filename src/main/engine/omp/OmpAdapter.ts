@@ -61,7 +61,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { BackgroundLedger } from '../backgroundLedger';
-import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
+import { SubagentStream, SUBAGENT_LINE_MAX, type SubagentProgressFrame } from '../subagentStream';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { TurnUsageAccumulator } from '../turnUsage';
 import {
@@ -399,6 +399,16 @@ function outputTailLines(raw: unknown): string[] | undefined {
     if (line !== undefined) lines.push(line);
   }
   return lines.length > 0 ? lines.slice(-20) : undefined;
+}
+
+/** 进度帧的引擎原生当前行：`lastIntent` → 最近工具的 intent/tool。
+ *  card 与 rail 共用这一个取值口径，避免两处各自 fallback 漂移（契约 354）。 */
+function engineProgressLine(progress: Record<string, unknown>): string | undefined {
+  const intent = str(progress.lastIntent);
+  if (intent !== undefined) return intent;
+  const recentTools = Array.isArray(progress.recentTools) ? progress.recentTools : undefined;
+  const lastTool = recentTools && recentTools.length > 0 ? recentTools[recentTools.length - 1] : undefined;
+  return isRecord(lastTool) ? (str(lastTool.intent) ?? str(lastTool.tool)) : undefined;
 }
 
 /** 子代理终态（lifecycle / progress / async-result）→ 后台任务终态。 */
@@ -800,6 +810,10 @@ interface SubagentView {
   /** 引擎侧子代理 id（取消通道的寻址键；与卡 id 不同 —— 批量派发时多 id 共用一张卡）。
    *  拆卡路径下可能先由 args 的 name 预建，再由 ack/lifecycle 的真实 id 覆盖（setViewId）。 */
   id: string;
+  /** emitSubagentCard 签名缓存（去重）：对 line/stats/模型/身份真变化才发。 */
+  _emitSig?: string;
+  /** 进度行源已锁定为引擎 intent：正文/思考 delta 不再自动顶行（per-view 粘滞）。 */
+  lineLockedToEngine?: boolean;
   /** 视图唯一键（`this.subagents` 的 map 键）：普通路径 `${cardId}::${id}`（同卡多成员
    *  各自一条，保留旧聚合语义），拆卡路径 = `cardId`（parent+slot 天然唯一）。
    *  `SubagentStream` 回调捕获它（不捕获可变 id）。 */
@@ -2275,6 +2289,10 @@ export class OmpAdapter implements EngineAdapter {
             ...(captured !== undefined ? { taskPrompt: captured.taskPrompt } : {}),
           });
         } else {
+          if (view.terminated) {
+            view._emitSig = undefined;
+            view.lineLockedToEngine = undefined;
+          }
           this.setViewId(view, id);
           const agent = str(entry.agent);
           if (agent !== undefined && (view.agentType === undefined || view.agentType === 'task')) {
@@ -2675,6 +2693,8 @@ export class OmpAdapter implements EngineAdapter {
     view.model = undefined;
     view.modelSource = undefined;
     view.line = '';
+    view.lineLockedToEngine = undefined;
+    view._emitSig = undefined;
     if (view.splitCard) view.runEpoch = (view.runEpoch ?? 1) + 1;
   }
 
@@ -2898,6 +2918,11 @@ export class OmpAdapter implements EngineAdapter {
     const cardId = this.splitCardId(parentToolCallId, slotIndex);
     const existing = this.subagents.get(cardId);
     if (existing) {
+      if (existing.terminated) {
+        // 槽位复用（ack 先于 lifecycle started）也是新 run：旧签名/旧行锁不得继承。
+        existing._emitSig = undefined;
+        existing.lineLockedToEngine = undefined;
+      }
       if (existing.id !== member.id) this.setViewId(existing, member.id);
       if (existing.title === undefined && member.title !== undefined) existing.title = member.title;
       if (existing.agentType === undefined && member.agent !== undefined) existing.agentType = member.agent;
@@ -3248,19 +3273,70 @@ export class OmpAdapter implements EngineAdapter {
     this.subagentUsage.observe(str(view.sessionFile) ?? str(progress.sessionFile));
     const intent = str(progress.lastIntent);
     if (intent) {
-      view.line = intent;
-      view.stream.setLine(intent);
+      view.lineLockedToEngine = true;
+      // 与 SubagentStream.setLine 的 160 字截断保持同源：否则长 intent 会先发完整行、
+      // 300ms 尾沿再发截断行，卡面仍会闪一下（`view.line` 是卡面真值，stream.line 是流真值）。
+      const line = intent.slice(0, SUBAGENT_LINE_MAX);
+      view.line = line;
+      view.stream.setLine(line);
+    } else if (view.line === '') {
+      // lastIntent 缺席时，引擎原生 currentTool 只作**初始**兜底；一旦正文尾行
+      // 出现（下方 delta 自动推导），正文就是更近的真值，不再用旧 recentTools 顶掉。
+      const fallback = engineProgressLine(progress);
+      if (fallback) {
+        view.line = fallback.slice(0, SUBAGENT_LINE_MAX);
+        view.stream.setLine(view.line);
+      }
     }
     if (terminalProgress) {
       this.onSubagentLifecycle(view, status, progress);
       return;
     }
-    this.emitSubagentCard(view, {
-      status: 'in_progress',
-      background: view.detached === true,
-      ...(view.stats !== undefined ? { stats: view.stats } : {}),
-    });
+    // **签名去重**：omp 的 progress 峰值 ~60 帧/秒，逐帧 emitSubagentCard 会浪费资源。
+    // 卡面签名相同只跳过卡帧，**后台 rail 仍要走自己的字段去重**（recentOutput/cost
+    // 等不在卡面签名里，提前 return 会把 rail 的输入掐断）。
+    const sig = this.subagentCardSig(view);
+    if (sig !== view._emitSig) {
+      view._emitSig = sig;
+      this.emitSubagentCard(view, {
+        status: 'in_progress',
+        background: view.detached === true,
+        ...(view.stats !== undefined ? { stats: view.stats } : {}),
+      });
+    }
     this.emitSubagentBackgroundProgress(view, progress);
+  }
+
+  /** 进度帧路径的卡面去重签名：覆盖 `emitSubagentCard` 在该路径会读到的视图字段。 */
+  private subagentCardSig(view: SubagentView): string {
+    return JSON.stringify({
+      line: view.line,
+      // durationMs 每帧重算（omp 约 6.7Hz）：按秒取整，避免签名帧帧不同导致去重失效；
+      // 卡面仍用 view.stats 的精确值，只是最多滞后 1s。
+      stats: view.stats
+        ? {
+            totalTokens: view.stats.totalTokens,
+            totalDurationMs:
+              view.stats.totalDurationMs !== undefined ? Math.floor(view.stats.totalDurationMs / 1000) : undefined,
+            totalToolUseCount: view.stats.totalToolUseCount,
+          }
+        : undefined,
+      model: view.model,
+      modelSource: view.modelSource,
+      agentType: view.agentType,
+      sessionFile: view.sessionFile,
+      taskPromptLen: view.taskPrompt?.length,
+      taskPromptTruncated: view.taskPromptTruncated,
+      title: view.title,
+      detached: view.detached === true,
+      id: view.id,
+      confirmed: view.confirmed,
+      terminated: view.terminated,
+      runEpoch: view.runEpoch,
+      resultLen: view.resultLen,
+      resultSource: view.resultSource,
+      resultSettled: view.resultSettled,
+    });
   }
 
   /** `subagent_event` = 子代理自己的 AgentSessionEvent（events 级订阅下的全量过程流）。 */
@@ -3282,8 +3358,12 @@ export class OmpAdapter implements EngineAdapter {
         // 也被 JSON 末行污染。工具调用本身由 `tool_execution_start`（完整 args）
         // 建卡，这里无需也不得代劳。
         if (delta !== undefined) {
-          if (innerType === 'thinking_delta') view.stream.pushThink(delta);
-          else if (innerType === 'text_delta') view.stream.pushText(delta);
+          // 引擎 intent 一旦出现过，行源就锁定为 intent（per-view 粘滞）：正文/思考
+          // delta 必须关掉自动行推导，否则会与 `lastIntent` 交替覆盖、逐帧翻转。
+          // 尚未收到过 intent 时保留共享件的正文尾行兜底（单一写者）。
+          const lineOpt = view.lineLockedToEngine ? { line: false as const } : undefined;
+          if (innerType === 'thinking_delta') view.stream.pushThink(delta, lineOpt);
+          else if (innerType === 'text_delta') view.stream.pushText(delta, lineOpt);
         }
         return;
       }
@@ -3296,6 +3376,8 @@ export class OmpAdapter implements EngineAdapter {
         // 子代理转录长期是裸 `bash` / `read` 行（2026-10-19 用户实拍收口）。
         const target = toolName !== undefined ? ompToolTarget(toolName, args, this.opts.cwd) : undefined;
         const toolKind = toolName !== undefined ? ompToolKind(toolName) : undefined;
+        // 工具调用打断正文：清掉尾缓冲，避免下一条正文从上一段末尾推导出陈旧行。
+        view.stream.clearLineSource();
         view.stream.pushToolCall({
           ...(toolCallId !== undefined ? { toolCallId } : {}),
           ...(toolName !== undefined ? { toolName } : {}),
@@ -3393,7 +3475,14 @@ export class OmpAdapter implements EngineAdapter {
   private onSubagentStream(viewKey: string, frame: SubagentProgressFrame): void {
     const view = this.subagents.get(viewKey);
     if (!view) return;
+    const hasTranscript = frame.transcript !== undefined && frame.transcript.length > 0;
+    const lineChanged = frame.line !== '' && frame.line !== view.line;
     if (frame.line) view.line = frame.line;
+    // `setLine` 的 300ms 尾沿定时器会在行未变时也回调一次；没有转录变化就跳过，
+    // 否则卡帧会被这条定时器反复重发（进度帧自己的去重签名管不到 stream 出口）。
+    const sig = this.subagentCardSig(view);
+    if (!hasTranscript && !lineChanged && sig === view._emitSig) return;
+    view._emitSig = sig;
     this.emitSubagentCard(view, {
       ...(view.terminated
         ? {}
@@ -3454,11 +3543,7 @@ export class OmpAdapter implements EngineAdapter {
     const taskId = this.subagentTaskId(view);
     if (!this.bgTaskSigs.has(taskId)) return;
 
-    const recentTools = Array.isArray(progress.recentTools) ? progress.recentTools : undefined;
-    const lastTool = recentTools && recentTools.length > 0 ? recentTools[recentTools.length - 1] : undefined;
-    const currentTool = isRecord(lastTool) ? (str(lastTool.intent) ?? str(lastTool.tool)) : undefined;
-    const lastIntent = str(progress.lastIntent);
-    const progressText = lastIntent ?? currentTool;
+    const progressText = engineProgressLine(progress)?.slice(0, SUBAGENT_LINE_MAX);
     const outputTail = outputTailLines(progress.recentOutput);
     const lastEvent = outputTail && outputTail.length > 0 ? outputTail[outputTail.length - 1] : undefined;
     const eventCount = num(progress.toolCount);

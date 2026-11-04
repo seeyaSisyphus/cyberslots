@@ -1355,7 +1355,7 @@ export class CronService {
   private async probeEngineUsable(engine: EngineId): Promise<boolean> {
     try {
       const s = this.settings.get();
-      const snap = await readEngineConfigs({ claudeCliPath: s.claudeCliPath, dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir, piCliPath: s.piCliPath });
+      const snap = await readEngineConfigs({ claudeCliPath: s.claudeCliPath, dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir, piCliPath: s.piCliPath, qoderCliPath: s.qoderCliPath });
       switch (engine) {
         case 'kimi':
           return snap.kimi.exists;
@@ -1371,6 +1371,8 @@ export class CronService {
           return snap.dsh.installed;
         case 'pi':
           return snap.pi.installed;
+        case 'qoder':
+          return snap.qoder.installed;
       }
     } catch {
       return true;

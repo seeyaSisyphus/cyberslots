@@ -80,6 +80,7 @@ import { compatAudit } from '../compatAudit';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { BackgroundLedger } from '../backgroundLedger';
 import { DshSubagentBackground } from './DshSubagentBackground';
+import { DshRailTasks } from './dshRailTasks';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { dshHome } from './resolveDsh';
 import { probeDshSession } from './dshSessionProbe';
@@ -472,7 +473,9 @@ export class DshAdapter implements EngineAdapter {
     { emit: (s) => this.emit({ type: 'background.status', ...s }) },
     { pendingChannel: false },
   );
-  private readonly subagentBackground = new DshSubagentBackground(this.bg);
+  /** 台账明细镜像（rail 可展开列表）：与 `bg` 同批登记/结算，只多给双端「在跑什么」。 */
+  private readonly railTasks = new DshRailTasks((e) => this.emit(e));
+  private readonly subagentBackground = new DshSubagentBackground(this.bg, this.railTasks);
   private readonly catalog: DshCatalogService;
   private catalogModels: string[] = [];
 
@@ -1725,6 +1728,10 @@ export class DshAdapter implements EngineAdapter {
     // 2026-10-08 claude 侧 workflow 未入账被空闲回收误杀的同型盲区。与 holdTool 同纪律：
     // 无条件且先于一切早退；run-end 对未映射 runId 的 keyed 结算天然空转，两边对称。
     this.bg.register(evt.runId, { title: evt.name });
+    // 同一登记点镜像进 rail 台账（kind: 'workflow' —— 通用 rail 会按结构化身份剔除，
+    // 但台账从此「权威存在」，双端不再为已由 workflow 专属 rail 承载的在途 run 伪造
+    // counts-only 行条）。与 bg 同纪律：无条件且先于一切早退。
+    this.railTasks.workflowStart(evt.runId, evt.name);
     const at = this.pendingWorkflows.findIndex((p) => p.name === evt.name);
     const idx = at >= 0 ? at : 0;
     const pending = this.pendingWorkflows[idx];
@@ -1825,6 +1832,12 @@ export class DshAdapter implements EngineAdapter {
     this.turnWatchdog.releaseTool(`workflow-run:${evt.runId}`);
     // 账本 keyed 结算与出账同点：未登记（跨代重建）整体空转，不误熄别人的徽章。
     this.bg.settle({ key: evt.runId, onUnderflow: 'ignore' });
+    // 明细同点结算（未镜像的 runId 在台账侧天然空转）。stopReason 词表映射与
+    // workflow 卡的终态三分一致：completed / cancelled / 其余按 error。
+    this.railTasks.workflowEnd(
+      evt.runId,
+      evt.stopReason === 'completed' ? 'completed' : evt.stopReason === 'cancelled' ? 'canceled' : 'failed',
+    );
     const callId = this.workflowRunToCallId.get(evt.runId);
     if (!callId) {
       // 跨代重建（run-start 是过去事件、不会重投）时唯一能留下痕迹的观测点 ——
@@ -2059,6 +2072,7 @@ export class DshAdapter implements EngineAdapter {
       // one-shot 后台作业：登记共享后台账本，回合收尾时 backgroundPending
       // 才能看见它；终态由 tool-jobs 通知按 jobId 结算。
       this.bg.register(backgroundJob[1]!, { title: view?.label ?? 'background subagent' });
+      this.railTasks.subagentStart(backgroundJob[1]!, view?.label ?? 'background subagent');
       const frame = buildToolCard({
         turnId: view?.turnId ?? this.turnId,
         toolCallId: callId,

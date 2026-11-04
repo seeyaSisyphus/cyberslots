@@ -100,6 +100,7 @@ import { resolveCodexCli } from './codex/resolveCodex';
 import { resolveKimiCli } from './kimi/resolveKimi';
 import { resolveOmpCli, lastOmpVersionError } from './ompShared/resolveOmp';
 import { PI_NPM_PACKAGE, resolvePiCli } from './pi/resolvePi';
+import { QODER_NPM_PACKAGE, resolveQoderCli } from './qoder/resolveQoder';
 import { resolveOpencodeCli } from './opencode/resolveOpencode';
 
 // --------------------------------------------------------------- 引擎声明表
@@ -304,6 +305,17 @@ const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
       updateArgs: ['update', 'self'],
       upToDatePattern: /already\s+up to date|is\s+up to date/i,
       manualPattern: /cannot self-update|update manually|please upgrade manually/i,
+    },
+  },
+  qoder: {
+    npmPackage: QODER_NPM_PACKAGE,
+    resolve: (settings) => resolveQoderCli([], settings.qoderCliPath),
+    // 官方安装脚本装原生二进制，自带 `qodercli update`（Auto-Upgrade 默认开启）。
+    // npm 兼容形态由本模块锚定 npm 全局根后执行 npm 安装。
+    selfUpdater: {
+      updateArgs: ['update'],
+      upToDatePattern: /(?:already|is)\s+up to date/i,
+      manualPattern: /update manually|please upgrade manually|auto-?upgrade is disabled/i,
     },
   },
   claude: {
