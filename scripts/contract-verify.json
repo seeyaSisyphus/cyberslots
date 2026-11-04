@@ -251,6 +251,23 @@
         "src/main/engine/SessionManager.ts"
       ]
     },
+    "511": {
+      "kind": "visual",
+      "verify": [
+        "src/shared-ui/components/RowIconSlot.surfaces.test.ts",
+        "src/shared-ui/components/RowIconSlot.test.tsx",
+        "mobile/src/pages/SessionPage.workingTail.test.tsx"
+      ],
+      "owner": [
+        "src/shared-ui/components/RowIconSlot.tsx",
+        "src/renderer/src/components/stream/ActivityGroupSummary.tsx",
+        "src/renderer/src/components/stream/leaves/ThinkingBlock.tsx",
+        "src/renderer/src/components/stream/leaves/ToolLine.tsx",
+        "src/renderer/src/components/MessageList.tsx",
+        "mobile/src/components/TurnParts.tsx",
+        "mobile/src/pages/SessionPage.tsx"
+      ]
+    },
     "512": {
       "kind": "invariant",
       "verify": [
