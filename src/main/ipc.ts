@@ -36,6 +36,7 @@ import { registerWebBrowserIpc, type WebBrowserService } from './webbrowser/WebB
 import { registerExternalCaptureIpc } from './webbrowser/externalCapture';
 import { readEngineConfigs } from './config/engineConfigs';
 import { warmPiCatalog, piCatalogSnapshotFromProbe } from './engine/pi/piCatalogProbe';
+import { warmQoderCatalog, qoderCatalogSnapshotFromProbe } from './engine/qoder/qoderCatalogProbe';
 import { probeClaudeSkillProposals } from './engine/claude/claudeSkillProposalProbe';
 import { computeAllEngineCliPlans, cancelEngineCliUpdate, engineCliUpdateQueued, engineCliUpdateRunning, flushQueuedEngineCliUpdate, runEngineCliUpdate, setEngineCliUpdateOutcomeListener, setEngineCliUpdateProgressListener } from './engine/engineCliUpdate';
 import { invalidateFailedCliVersionProbes } from './engine/cliVersionProbe';
@@ -115,15 +116,17 @@ function engineVersionFromSnapshot(snap: EngineConfigsSnapshot, engine: EngineId
       return snap.dsh?.version;
     case 'pi':
       return snap.pi.version;
+    case 'qoder':
+      return snap.qoder.version;
   }
 }
 
 function readEngineConfigsCached(
   force: boolean,
-  opts: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string; piCliPath?: string },
+  opts: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string; piCliPath?: string; qoderCliPath?: string },
 ): Promise<EngineConfigsSnapshot> {
   // 缓存键覆盖所有影响探测结果的设置项，改路径后下一次读取自动失效。
-  const key = `${opts.claudeCliPath ?? ''}|${opts.dshCliPath ?? ''}|${opts.dshSourceDir ?? ''}|${opts.piCliPath ?? ''}`;
+  const key = `${opts.claudeCliPath ?? ''}|${opts.dshCliPath ?? ''}|${opts.dshSourceDir ?? ''}|${opts.piCliPath ?? ''}|${opts.qoderCliPath ?? ''}`;
   const now = Date.now();
   if (
     !force &&
@@ -618,6 +621,7 @@ export function registerIpc(
       dshCliPath: s.dshCliPath,
       dshSourceDir: s.dshSourceDir,
       piCliPath: s.piCliPath,
+      qoderCliPath: s.qoderCliPath,
     });
     const versions = await computeAllEngineCliPlans(
       s,
@@ -629,6 +633,7 @@ export function registerIpc(
         claude: snap.claude.version,
         dsh: snap.dsh?.version,
         pi: snap.pi.version,
+        qoder: snap.qoder.version,
       },
       !!force,
     );
@@ -718,6 +723,13 @@ export function registerIpc(
     // 身份未解析时投影为空目录（不得回落到 authority 的旧模型）；已解析同一
     // CLI 的旧可靠目录随 error 一起保留。
     return piCatalogSnapshotFromProbe(result);
+  });
+  // Qoder ACP 模型目录 — 无活会话时起一次性只读 ACP 探针（initialize → session/new
+  // → 逐模型 reasoning_effort → 清理）。force = 显式刷新（绕过成功缓存与失败冷却）。
+  handle(IPC.qoderCatalogGet, async (_e, force?: boolean) => {
+    const s = settings.get();
+    const result = await warmQoderCatalog({ explicitPath: s.qoderCliPath, force: !!force });
+    return qoderCatalogSnapshotFromProbe(result);
   });
   // omp Claude 系列余量 — 调 `omp usage --json --provider google-antigravity`，无需活跃会话。
   handle(IPC.ompQuota, (_e, force?: boolean) => queryOmpQuota(!!force));

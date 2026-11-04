@@ -498,11 +498,11 @@ describe('engineParity 引擎清单对账', () => {
     expect(parityEngineDiff(missingDsh).unlisted).toEqual(['dsh']);
   });
 
-  it('★ NATIVE_SLASH_ENGINES 显式豁免：绑定仍恰好四家（含 pi），且 registry.nativeSlash 探针指向不变', () => {
+  it('★ NATIVE_SLASH_ENGINES 显式豁免：绑定仍恰好五家（含 pi/qoder），且 registry.nativeSlash 探针指向不变', () => {
     // 本集合是「引擎自解析斜杠原文」的透传短路，与能力表 nativeSlashCommand 面正交
     // （刻意不建第三份 face 真源）。故用「绑定值 + 矩阵探针」双钉死：任何一边漂移即红。
     const src = readFileSync(join(process.cwd(), 'src/main/slash/slashService.ts'), 'utf8');
-    expect(extractArrayItems(src, 'NATIVE_SLASH_ENGINES')).toEqual(['claude', 'kimi', 'omp', 'pi']);
+    expect(extractArrayItems(src, 'NATIVE_SLASH_ENGINES')).toEqual(['claude', 'kimi', 'omp', 'pi', 'qoder']);
     // 可失败性自检：漏一家的合成绑定必须与三家清单不等（证明抽取/断言不是恒真）。
     const synthetic = "const NATIVE_SLASH_ENGINES = new Set<EngineId>(['claude', 'kimi']);";
     expect(extractArrayItems(synthetic, 'NATIVE_SLASH_ENGINES')).not.toEqual([

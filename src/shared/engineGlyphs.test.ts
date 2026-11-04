@@ -1,7 +1,7 @@
 /**
- * @shared/engineGlyphs 真源守门测试：6 个单 path 引擎字形 + pi 官方三色 mark
+ * @shared/engineGlyphs 真源守门测试：6 个单 path 引擎字形 + pi 官方三色 mark + qoder 官方 Q 标
  * + 品牌渐变逐一比对**迁移前指纹**（FNV-1a 64），并钉死键集合 =
- * EngineId 去掉 pi（pi 走 PI_MARK_PATHS 的多 path 分支，不在单 path 表内）。
+ * EngineId 去掉 pi / qoder（二者走官方多 path 分支，不在单 path 表内）。
  *
  * 契约 478（引擎品牌字形必须使用官方 mark 原样内联）的绑定锚点：本文件把 pi 官方
  * 三色 mark（`logo-auto.svg` 原样）与其余引擎字形逐字节钉死 —— 任何「自绘近似」
@@ -13,7 +13,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { EngineId } from './types';
-import { ENGINE_GLYPH_INK, ENGINE_GLYPH_OPTICAL_SCALES, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, engineGlyphInkTransform, type EngineGlyphId } from './engineGlyphs';
+import { ENGINE_GLYPH_INK, ENGINE_GLYPH_OPTICAL_SCALES, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, QODER_MARK_PATH, QODER_MARK_STROKE_PATH, QODER_MARK_STROKE_WIDTH, QODER_MARK_VIEWBOX, engineGlyphInkTransform, type EngineGlyphId } from './engineGlyphs';
 
 function fingerprint(input: string): string {
   let h = 0xcbf29ce484222325n;
@@ -42,7 +42,7 @@ const STOP_FINGERPRINTS = {
 
 describe('@shared/engineGlyphs 字形数据真源', () => {
   it('键集合 = EngineId 去掉 pi（无缺无多）', () => {
-    const expected: Array<Exclude<EngineId, 'pi'>> = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh'];
+    const expected: Array<Exclude<EngineId, 'pi' | 'qoder'>> = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh'];
     expect([...Object.keys(ENGINE_GLYPH_PATHS)].sort()).toEqual([...expected].sort());
   });
 
@@ -51,6 +51,13 @@ describe('@shared/engineGlyphs 字形数据真源', () => {
       const d = ENGINE_GLYPH_PATHS[id as EngineGlyphId];
       expect({ id, fp: fingerprint(d) }, `引擎 ${id} 字形漂移：${fingerprint(d)} ≠ ${expected}`).toEqual({ id, fp: expected });
     }
+  });
+
+  it('qoder 官方 Q 标字节未漂移（favicon 原样，fill + 描边两条 path）', () => {
+    expect(QODER_MARK_VIEWBOX).toBe('0 0 206 206');
+    expect(QODER_MARK_STROKE_WIDTH).toBe(3.5);
+    expect(fingerprint(QODER_MARK_PATH)).toBe('cc3541bdf7ff4f98');
+    expect(fingerprint(QODER_MARK_STROKE_PATH)).toBe('9fc1ef00de4633f9');
   });
 
   it('pi 官方三色 mark 字节未漂移（logo-auto.svg 原样）', () => {
@@ -73,8 +80,8 @@ describe('@shared/engineGlyphs 字形数据真源', () => {
 
   it('光学归一墨迹表：覆盖全部引擎，墨迹落在各自官方视窗内且以 DSH 鲸鱼为基准光学等重', () => {
     // 双端所有图标位置共用一张表：少一个引擎就会出现「其他图标没白边、它还很小」。
-    expect(Object.keys(ENGINE_GLYPH_INK).sort()).toEqual(['claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
-    expect(Object.keys(ENGINE_GLYPH_OPTICAL_SCALES).sort()).toEqual(['claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
+    expect(Object.keys(ENGINE_GLYPH_INK).sort()).toEqual(['claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi', 'qoder']);
+    expect(Object.keys(ENGINE_GLYPH_OPTICAL_SCALES).sort()).toEqual(['claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi', 'qoder']);
     // DSH 是视觉基准：scale 保持 1.0 原汁原味
     expect(ENGINE_GLYPH_OPTICAL_SCALES.dsh).toBe(1.0);
     const viewBoxes: Record<EngineId, number> = {
@@ -85,6 +92,7 @@ describe('@shared/engineGlyphs 字形数据真源', () => {
       claude: 24,
       dsh: 50,
       pi: 800,
+      qoder: 206,
     };
     for (const [id, ink] of Object.entries(ENGINE_GLYPH_INK) as Array<[EngineId, (typeof ENGINE_GLYPH_INK)[EngineId]]>) {
       expect(ink.vb, `${id} 视窗尺寸漂移`).toBe(viewBoxes[id]);

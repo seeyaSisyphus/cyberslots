@@ -18,7 +18,7 @@ import type { EngineDefaults, EngineId } from '@shared/types';
  *  属真注入面，入集会双份重复。
  *  **omp 亦不入**（与 omp 同通道）：RPC 面同样吃 `--append-system-prompt`
  *  （见 `buildOmpArgs`），属真注入面 —— 入集会双份重复。 */
-export const CONTEXT_SEED_SYSTEM_PROMPT_ENGINES: ReadonlySet<EngineId> = new Set(['kimi', 'opencode', 'dsh']);
+export const CONTEXT_SEED_SYSTEM_PROMPT_ENGINES: ReadonlySet<EngineId> = new Set(['kimi', 'opencode', 'dsh', 'qoder']);
 
 /** 合并引擎系统提示词与系统工具提示：用户提示词在前（权重最高），工具提示
  *  在后；任一段为空则只保留另一段；两段全空返回 undefined（不注入）。 */
