@@ -94,7 +94,7 @@ function violationKey(v) {
   return `${v.path}|${v.rule}`;
 }
 
-function readBaseline() {
+function readBaselineEntries() {
   if (!fs.existsSync(BASELINE_FILE)) return [];
   let parsed;
   try {
@@ -103,7 +103,25 @@ function readBaseline() {
     throw new Error(`基线文件不是合法 JSON（${path.relative(ROOT, BASELINE_FILE)}）：${err.message}`);
   }
   const list = Array.isArray(parsed?.violations) ? parsed.violations : [];
-  return list.map((v) => (typeof v === 'string' ? v : violationKey(v))).filter(Boolean).sort();
+  return list
+    .map((v) => {
+      if (typeof v === 'string') {
+        const sep = v.lastIndexOf('|');
+        return sep < 0 ? null : { path: v.slice(0, sep), rule: v.slice(sep + 1), count: 1 };
+      }
+      return v && typeof v.path === 'string' && typeof v.rule === 'string'
+        ? { path: v.path, rule: v.rule, count: Number.isFinite(v.count) ? v.count : 1 }
+        : null;
+    })
+    .filter(Boolean);
+}
+
+function readBaseline() {
+  return readBaselineEntries().map(violationKey).sort();
+}
+
+function readBaselineCounts() {
+  return new Map(readBaselineEntries().map((v) => [violationKey(v), v.count]));
 }
 
 /** 纯函数：棘轮比较（新增 = 红；已消解 = 提示收紧）。 */
@@ -114,6 +132,13 @@ function evaluate(violations, baselineKeys) {
     added: violations.filter((v) => !known.has(violationKey(v))),
     resolved: [...known].filter((k) => !present.has(k)).sort(),
   };
+}
+
+/** 纯函数：暂存面按计数比较，存量额度内放行，同文件同规则新增仍拦截。 */
+function evaluateStaged(violations, baselineCounts) {
+  return violations
+    .map((v) => ({ ...v, addedCount: v.count - (baselineCounts.get(violationKey(v)) ?? 0) }))
+    .filter((v) => v.addedCount > 0);
 }
 
 function writeBaseline(violations) {
@@ -171,9 +196,9 @@ function cmdCheck() {
 /**
  * pre-commit 用：只检查暂存文件。
  *
- * 与全量 check 的区别是**不看基线**——暂存文件是你正在改的文件，它上面任何一条违规
- * 都该当场修掉，而不是「反正存量里有」。这正是钩子相对 CI 的价值：反馈发生在写代码的当下。
- * 无暂存文件时直接放行（如纯文档提交）。
+ * 与全量 check 共用同一份棘轮基线，但按 `路径|规则` 比较**当前计数**：
+ * 存量额度内放行（否则碰一下带历史违规的文件就只能 `--no-verify`），
+ * 同文件同规则多出或全新违规仍拦截。无暂存文件时直接放行（如纯文档提交）。
  */
 function cmdStaged() {
   let staged;
@@ -203,13 +228,18 @@ function cmdStaged() {
     throw new Error(`oxlint（staged）执行失败：${err.message}`);
   }
   const violations = toViolations(diagnostics);
-  if (violations.length) {
-    console.error(`[lint] staged 失败：${violations.length} 个文件有违规`);
-    for (const v of violations) console.error(`  ✗ ${v.path}  ← ${v.rule}（×${v.count}）`);
-    console.error('  提交被拦下。修掉后重新提交，或用 `git commit --no-verify` 显式跳过（不推荐）。');
+  const added = evaluateStaged(violations, readBaselineCounts());
+  if (added.length) {
+    console.error(`[lint] staged 失败：${added.length} 项超出基线额度`);
+    for (const v of added) {
+      console.error(`  ✗ ${v.path}  ← ${v.rule}（新增 ${v.addedCount} 处 / 当前 ${v.count} 处）`);
+    }
+    console.error('  提交被拦下。修掉新增违规后重新提交，或用 `git commit --no-verify` 显式跳过（不推荐）。');
     process.exit(1);
   }
-  console.log(`[lint] staged 通过：${files.length} 个暂存文件无违规。`);
+  const inherited = violations.reduce((sum, v) => sum + v.count, 0);
+  const suffix = inherited ? `（存量 ${inherited} 处在基线内）` : '';
+  console.log(`[lint] staged 通过：${files.length} 个暂存文件，无新增违规${suffix}。`);
 }
 
 function cmdUpdateBaseline() {
@@ -273,12 +303,32 @@ function cmdSelftest() {
     problems.push('[selftest] 已消解项未被识别');
   }
 
+  // 5) 暂存面按计数：存量额度内放行；同文件同规则多出、全新文件仍拦截。
+  const counts = new Map(vs.map((v) => [violationKey(v), v.count]));
+  if (evaluateStaged(vs, counts).length !== 0) {
+    problems.push('[selftest] 暂存面未放行基线额度内的存量违规');
+  }
+  if (evaluateStaged(vs, new Map()).length !== vs.length) {
+    problems.push('[selftest] 暂存面空基线下未把全部违规算作新增');
+  }
+  const over = evaluateStaged(
+    [{ path: 'src/main/a.ts', rule: 'eslint(no-unused-vars)', count: 3 }],
+    counts,
+  );
+  if (over.length !== 1 || over[0].addedCount !== 1) {
+    problems.push(`[selftest] 暂存面未识别同文件同规则的新增计数：${JSON.stringify(over)}`);
+  }
+  const fresh = evaluateStaged([{ path: 'src/main/c.ts', rule: 'eslint(no-unused-vars)', count: 1 }], counts);
+  if (fresh.length !== 1 || fresh[0].path !== 'src/main/c.ts') {
+    problems.push(`[selftest] 暂存面未识别全新违规：${JSON.stringify(fresh)}`);
+  }
+
   if (problems.length) {
     console.error('[lint] selftest 失败：');
     for (const p of problems) console.error('  ✗ ' + p);
     process.exit(1);
   }
-  console.log('[lint] selftest 通过：去重键、计数、棘轮新增/消解判定均符合预期。');
+  console.log('[lint] selftest 通过：去重键、计数、棘轮新增/消解与暂存面计数判定均符合预期。');
 }
 
 // -------------------------------------------------------------------- main

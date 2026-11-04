@@ -468,11 +468,6 @@
       "count": 3
     },
     {
-      "path": "src/main/engine/dsh/DshAdapter.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 2
-    },
-    {
       "path": "src/main/engine/dsh/DshCatalog.ts",
       "rule": "eslint(no-unused-vars)",
       "count": 1
