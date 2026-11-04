@@ -800,6 +800,8 @@ interface SubagentView {
   /** 引擎侧子代理 id（取消通道的寻址键；与卡 id 不同 —— 批量派发时多 id 共用一张卡）。
    *  拆卡路径下可能先由 args 的 name 预建，再由 ack/lifecycle 的真实 id 覆盖（setViewId）。 */
   id: string;
+  /** emitSubagentCard 签名缓存（去重）：对 line/stats/transcript 真变化才发。 */
+  _emitSig?: string;
   /** 视图唯一键（`this.subagents` 的 map 键）：普通路径 `${cardId}::${id}`（同卡多成员
    *  各自一条，保留旧聚合语义），拆卡路径 = `cardId`（parent+slot 天然唯一）。
    *  `SubagentStream` 回调捕获它（不捕获可变 id）。 */
@@ -3255,6 +3257,17 @@ export class OmpAdapter implements EngineAdapter {
       this.onSubagentLifecycle(view, status, progress);
       return;
     }
+    // **签名去重**：omp 的 progress 峰值 ~60 帧/秒，逐帧 emitSubagentCard 会浪费资源
+    // 并导致进度行闪跳（与正文尾行竞争写者）。只对 line/stats/transcript 真变化才发。
+    const sigFields = {
+      line: view.line,
+      tokens: view.stats?.totalTokens,
+      durationMs: view.stats?.totalDurationMs,
+      toolCount: view.stats?.totalToolUseCount,
+    };
+    const sig = JSON.stringify(sigFields);
+    if (sig === view._emitSig) return;
+    view._emitSig = sig;
     this.emitSubagentCard(view, {
       status: 'in_progress',
       background: view.detached === true,
@@ -3282,8 +3295,8 @@ export class OmpAdapter implements EngineAdapter {
         // 也被 JSON 末行污染。工具调用本身由 `tool_execution_start`（完整 args）
         // 建卡，这里无需也不得代劳。
         if (delta !== undefined) {
-          if (innerType === 'thinking_delta') view.stream.pushThink(delta);
-          else if (innerType === 'text_delta') view.stream.pushText(delta);
+          if (innerType === 'thinking_delta') view.stream.pushThink(delta, { line: false });
+          else if (innerType === 'text_delta') view.stream.pushText(delta, { line: false });
         }
         return;
       }
