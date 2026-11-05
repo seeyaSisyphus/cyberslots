@@ -132,3 +132,26 @@ src/main/remote (rpcHandler / remoteService) ───────────�
 - 终态：`tsc` web / node / mobile 三配置 0 错误；定向 **35 + 62 例全绿**；`check-reuse`（parity 114 条）、`check-engine-literals`（304 不变）、`npm run lint`（167 / 基线 188）通过；按契约 417 **未跑全量**。
 
 **待用户实测**：更新手机 PWA → 设置 → 引擎 → kimi code → 子代理模型，抽屉应出现 `Kimi` / `wb` 组头（右侧带计数）；点任意别名可保存，「跟随引擎默认」可回退。
+
+## 12. 2026-11-05 追加：引擎模型枚举出 race/ 收口到 `@shared/engineModelCatalog`（设置页/对话/手机同源 + Claude 网关实际模型名）
+
+**现象**：用户反馈「Claude Code 引擎设置里的模型列表，如果对接的是本地转接的，不要只显示 sonnet，应该显示具体的模型名。这个之前都是好的，现在怎么坏了。对话框里模型列表是对的，各个引擎，尤其 claude code 的模型列表最好做成复用的」。
+
+**判据**：属**功能设计遗漏 / 多入口行为不一致收口**（非纯代码 bug）—— 引擎模型枚举虽然被 Composer / MessageItem / ScheduledView / SettingsView / SettingsSubagents / SettingsRace 共用，却住在 `src/renderer/src/components/race/modelCatalogs.ts`（赛马域）；主进程 `rpcHandler` 又为手机端目录另写了一份 claude 选项枚举，两处分叉。设置页 `EnginePane` 的 force 刷新会超越子组件的非 force 请求，旧 hook 只认「自己那次没被超越」→ 设置页拿不到快照，模型列表退化成静态别名（只显示「Claude Sonnet」）。
+
+**改法**
+
+| 端 | 文件 | 改动 |
+|---|---|---|
+| 共享 | `src/shared/engineModelCatalog.ts`（新增） | 引擎 → 模型选项 / 思考档 / 默认模型 / 展示名的唯一纯函数真源：`enumerateEngineModelOptions` / `engineModelEfforts` / `engineModelDefault` / `claudeModelOptions` / `engineDefaultEfforts` / `modelDisplayLabel`；`claudeModelOptions.value` 恒为别名槽位，`label` 走 `claudeModelLabel`（网关映射 → `wb/g:deepseek-flash（Sonnet）`，未映射 → 内置友好名） |
+| 桌面 | `src/renderer/src/hooks/useEngineCatalogs.ts`（新增） | store 接线（快照单槽 + 各目录懒加载）；`useEngineModelLabel` 供赛马展示位使用 |
+| 桌面 | `src/renderer/src/store/engineConfigsSnapshot.ts`（新增）/ `engineConfigsRefresh.ts` | 胜出快照写单槽；`useSyncExternalStore` 订阅，`apply` 成功后才发布 |
+| 桌面 | `src/renderer/src/components/SettingsView.tsx` | `EnginePane` / `EnginesOverviewPane` 订阅单槽；本地快照仅冷启动兜底 |
+| 主进程 | `src/main/remote/rpcHandler.ts` | 手机端 `engine.settingsCatalog` claude 目录改调 `claudeModelOptions`；`defaultEfforts` 改调 `engineDefaultEfforts`，删除 `defaultEffortsFor` |
+| 清理 | `src/renderer/src/components/race/modelCatalogs.ts`（删除） | 测试迁至 `src/renderer/src/hooks/useEngineCatalogs.hiddenModels.test.tsx`；`race/` 只保留赛马组件 |
+
+**行为**：设置页 / 对话内 / 手机端同一引擎同一模型显示同一名字；Claude 未配置网关时回落内置别名（`Claude Sonnet` 等），配置 `ANTHROPIC_DEFAULT_*_MODEL(_NAME)` 时显示实际模型名并附别名（如 `wb/g:deepseek-flash（Sonnet）`）；`value` 始终是别名槽位，CLI `--model` 路由不受影响；omp/opencode 的 provider 分组、隐藏黑名单、pi 档位、kimi 分组保持原样。
+
+**验证**：真实 `~/.claude/settings.json` 探针（`readClaudeSnapshotAsync` → `claudeModelOptions`）输出 `sonnet → wb/g:deepseek-flash（Sonnet）` 等 5 个别名槽位；定向 `npx vitest run src/main/remote src/main/engine/claude` **103 文件 / 1099 例全绿**，设置页 + 共享目录 + 快照/竞态相关 **11 文件 / 99 例全绿**；`tsc` web / node / tests / mobile 四配置 0 错误；`npm run typecheck:web` 全静态门禁链通过；按契约 417 **未跑全量**。
+
+**待用户实测**：设置 → 引擎 → Claude Code →「新会话默认 → 模型」应显示 `wb/g:deepseek-flash（Sonnet）` 等实际模型名，不再只显示「Claude Sonnet」；对话内模型列表保持原样；手机端设置 → 引擎 → Claude Code → 默认模型同文案。
