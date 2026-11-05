@@ -312,19 +312,23 @@ export function EngineCliVersionSection({
   const resolveInfo = useCallback(
     (engineId: EngineId): EngineCliVersionInfo => {
       const existing = snap?.versions?.find((v) => v.engine === engineId);
-      if (existing) {
-        if (!existing.current && statusOf) {
-          const st = statusOf(engineId);
-          if (st?.version) return { ...existing, current: st.version };
-        }
-        return existing;
-      }
       const st = statusOf?.(engineId);
       const isInstalled = st?.installed ?? (availability ? availability[engineId] : undefined);
+      if (existing) {
+        let next = existing;
+        if (!next.current && st?.version) next = { ...next, current: st.version };
+        // 主进程仍报 unmanaged（旧宿主 / 竞态）但安装态已明确为 false：以安装态为准。
+        // 否则同一页里版本行说「无法自动升级」、引擎卡说「未检测到」，同一事实两套说法。
+        if (next.state === 'unmanaged' && !next.current && isInstalled === false) {
+          next = { ...next, state: 'not-installed', channel: 'unknown', reason: undefined };
+        }
+        return next;
+      }
       return {
         engine: engineId,
         state: isInstalled === false ? 'not-installed' : 'unmanaged',
-        channel: DEFAULT_FALLBACK_CHANNEL[engineId],
+        // 没装就不该再标「原生安装 / PATH」等渠道：那会被读成「装了但升不了」。
+        channel: isInstalled === false ? 'unknown' : DEFAULT_FALLBACK_CHANNEL[engineId],
         current: st?.version,
       };
     },

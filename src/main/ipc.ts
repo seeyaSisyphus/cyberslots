@@ -39,6 +39,7 @@ import { warmPiCatalog, piCatalogSnapshotFromProbe } from './engine/pi/piCatalog
 import { warmQoderCatalog, qoderCatalogSnapshotFromProbe } from './engine/qoder/qoderCatalogProbe';
 import { probeClaudeSkillProposals } from './engine/claude/claudeSkillProposalProbe';
 import { computeAllEngineCliPlans, cancelEngineCliUpdate, engineCliUpdateQueued, engineCliUpdateRunning, flushQueuedEngineCliUpdate, runEngineCliUpdate, setEngineCliUpdateOutcomeListener, setEngineCliUpdateProgressListener } from './engine/engineCliUpdate';
+import { engineCliReadingFromSnapshot, engineCliReadingsFromSnapshot } from './engine/engineCliReadings';
 import { invalidateFailedCliVersionProbes } from './engine/cliVersionProbe';
 import { inspectDataDir, migrateDataDir, scheduleOldDataDirRemoval, setDataDir } from './config/dataDir';
 import { isRaceActive } from '@shared/race';
@@ -97,29 +98,9 @@ function invalidateEngineConfigsSnapshot(): void {
   engineConfigsLoadingKey = '';
 }
 
-/** 快照 → 单引擎版本读数（engineCliUpdate 的 readCurrent 用）。
- *  与渲染层 statusOf / rpcHandler.availabilityFromSnap 同源口径：kimi/codex 的
- *  `exists` 是配置存在性而非 CLI 存在性，故这里只取 version，不据 exists 判安装。 */
-function engineVersionFromSnapshot(snap: EngineConfigsSnapshot, engine: EngineId): string | undefined {
-  switch (engine) {
-    case 'kimi':
-      return snap.kimi.version;
-    case 'codex':
-      return snap.codex.version;
-    case 'opencode':
-      return snap.opencode.version;
-    case 'omp':
-      return snap['omp'].version;
-    case 'claude':
-      return snap.claude.version;
-    case 'dsh':
-      return snap.dsh?.version;
-    case 'pi':
-      return snap.pi.version;
-    case 'qoder':
-      return snap.qoder.version;
-  }
-}
+/** 快照 → 单引擎计划读数（版本 + 安装态）的映射在
+ *  `engine/engineCliReadings`（唯一映射点，含各引擎 installed 口径说明）。
+ *  这里只消费：**只取 version 会丢掉「装没装」**，计划层就只能靠版本号猜。 */
 
 function readEngineConfigsCached(
   force: boolean,
@@ -623,20 +604,7 @@ export function registerIpc(
       piCliPath: s.piCliPath,
       qoderCliPath: s.qoderCliPath,
     });
-    const versions = await computeAllEngineCliPlans(
-      s,
-      {
-        kimi: snap.kimi.version,
-        codex: snap.codex.version,
-        opencode: snap.opencode.version,
-        'omp': snap['omp'].version,
-        claude: snap.claude.version,
-        dsh: snap.dsh?.version,
-        pi: snap.pi.version,
-        qoder: snap.qoder.version,
-      },
-      !!force,
-    );
+    const versions = await computeAllEngineCliPlans(s, engineCliReadingsFromSnapshot(snap), !!force);
     return {
       versions,
       updating: engineCliUpdateRunning(),
@@ -659,7 +627,7 @@ export function registerIpc(
         dshSourceDir: s.dshSourceDir,
         piCliPath: s.piCliPath,
       });
-      return engineVersionFromSnapshot(snap, e);
+      return engineCliReadingFromSnapshot(snap, e).version;
     },
   };
   /** 排队升级的低频兜底扫描句柄（见下方 setInterval 注释）。 */

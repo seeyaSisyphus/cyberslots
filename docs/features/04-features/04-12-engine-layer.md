@@ -491,4 +491,12 @@
   - **待用户实测**：`qoder login` 后新建 Qoder 会话发消息、工具卡/审批卡/计划卡/命令目录、模型与思考档、1M/200K/400K/1M 上下文环、停止/恢复/fork、设置页默认模型下拉与 BYOK 排队重试/官方额度提示。
   - **行为口诀**：**「ACP 走官方面，目录靠短命探针；窗口默认 1M，档位认 reasoning_effort；BYOK 排队同回合重试，官方额度即停链；工具类型认 name，diff 必出编辑卡；浮层焦点不滚动」**。
 
+- **引擎 CLI 版本表未安装状态归一（2026-11-05，功能设计遗漏收口，详见 [index.md](../index.md) 与 [00-changelog.md](../00-changelog.md) 同日条目）**：
+  - **背景与根因（功能设计遗漏：状态机统一但输入未归一）**：用户报障同一台机器 pi 与 qoder 均未安装，pi 行显示「未检测到」、qoder 行显示「无法自动升级」+「未探到版本（当前经 PATH 解析），无法确认安装状态」小字。两者事实相同（`installed: false`）却给出两套说法。根因链：① `engineVersionFromSnapshot` 只回传版本号，`PlanInput` 没有安装态字段；② PATH 形态 resolver 找不到 CLI 时返回裸命令名 + `installType:'path'`（只表示「可能在 PATH 上」），计划层把它当成已解析形态；③ `not-installed` 需要同时有 `latest`（仅 npm 形态）与空 `current`，PATH 形态不可达，只能落 `unmanaged` 兜底；④ 渲染层 `resolveInfo` 命中快照条目后直接返回，不再看 `installed`。
+  - **① 快照读数唯一映射（新增 `src/main/engine/engineCliReadings.ts`）**：`engineCliReadingsFromSnapshot` 同时返回 `{ version, installed }`，`Record<EngineId, …>` 编译期穷举。各引擎按快照真实语义取 installed：opencode / dsh / pi / qoder 是文件事实；omp / claude 的 installed 来自版本探测（`version !== undefined`），`false` 可能只是「装了但起不来」，按契约 336 只透传 true、false 收敛为未知；kimi / codex 不拿 config 存在性冒充 CLI 安装态。IPC `engine-cli:versions-get` 改传完整读数，不再丢弃 installed。
+  - **② 计划层收口（`src/main/engine/engineCliUpdate.ts`）**：`PlanInput` 增加 `installed?: boolean`；`installed === false` 且无版本读数、无探测根因时，在 resolver 之前直接判 `not-installed`（`channel:'unknown'`、无 reason），不再落 `unmanaged`，也不再输出「无法确认安装状态」。omp 的 Bun 版本门等「装了但起不来」保留 `unknown` + 根因；快照自相矛盾仍带版本时以版本为准。
+  - **③ 渲染层纠正（`src/renderer/src/components/EngineCliVersionSection.tsx` / `src/renderer/src/i18n/domains/settings.ts`）**：`resolveInfo` 在快照仍报 `unmanaged` 且无 current、但安装态明确 false 时覆盖为 `not-installed` 并清 reason；兜底分支未安装时不再显示渠道；`not-installed` 与 `unknown` 文案统一为「未检测到 / Not detected」，避免同一事实因引擎而异。
+  - **④ 验证**：定向 `npx vitest run src/main/engine/engineCliUpdate.test.ts src/main/engine/engineCliReadings.test.ts src/renderer/src/components/EngineCliVersionSection.test.tsx` → **3 文件 / 147 例全绿**（8 引擎参数化 `installed:false` → `not-installed`、快照映射逐引擎口径、渲染层 unmanaged→not-installed 覆盖与文案合并）；`npx vitest run src/main/ipc.application.test.ts` 4 例全绿；`npm run typecheck` 四配置 0 错误；`npm run scope:check` 通过；按契约 417 **未跑全量**。**待用户实测**：不安装 pi / qodercli，打开 设置 → 模型 → 引擎版本，两行都应显示「未检测到」、无行下原因小字、无升级按钮，并与引擎卡 / 新建会话可用性一致。
+  - **行为口诀**：**「同一事实同一态，输入先归一再判；没装不等探测败，装了起不来留根因」**。
+
 > [← 返回总览](../index.md)
