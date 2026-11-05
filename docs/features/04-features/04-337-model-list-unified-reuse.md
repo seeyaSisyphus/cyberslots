@@ -6,7 +6,7 @@
 
 判定为**功能设计遗漏 / 双处行为设计不一致的收口**（非纯代码 bug）：模型目录的展示口径从一开始就只按「单个入口」规划，同一份目录在两端被投影成多种形状 ——
 
-- **短展示名**两份：桌面 `race/modelCatalogs.ts` 的 `modelDisplayLabel`（富 ctx）与手机 `SessionToolbar` 内另写的精简版；
+- **短展示名**两份：桌面 `src/shared/engineModelCatalog.ts` 的 `modelDisplayLabel`（富 ctx）与手机 `SessionToolbar` 内另写的精简版；
 - **provider 分组** 7 份：`ModelList.groupModelItems`、`SelectSheet.grouped`、`ModelVisibilitySheet.buildVisibilityGroups`、`SettingsView` 可见性 groups memo、`Composer.ompGroups`、`Composer.ocGroups`、`SessionToolbar.groupModels`；
 - **隐藏黑名单「引擎 → 字段」派生** 8 处（`SettingsPage` / `remoteService` / `rpcHandler` / `settingsProjection` / `modelPickerFallback` / `modelCatalogs` / `SettingsSubagents` / `SettingsView` 三面）；
 - **选中态** 5 套、**搜索阈值与匹配字段** 6 套；
@@ -22,15 +22,15 @@ src/main/remote (rpcHandler / remoteService) ───────────�
 ```
 
 - 依赖方向严格 `renderer|mobile → shared-ui → shared`（契约 455；`check-reuse` R7-D 硬守卫）。
-- `src/shared/modelCatalog.ts` **零 `engine === 'x'` 比较**（`check-engine-literals` 逐文件只减不增、新文件基线 0）：引擎差异一律由调用方**注入数据源**（`labels` / `claudeAliases` / `aliasGuard` / `staticLabels` / `stripPrefix`）或查表（`HIDDEN_MODEL_FIELDS`），引擎枚举留在端内（桌面 `enumerateRoleModelOptions` / 主进程投影）。
+- `src/shared/modelCatalog.ts` **零 `engine === 'x'` 比较**（`check-engine-literals` 逐文件只减不增、新文件基线 0）：引擎差异一律由调用方**注入数据源**（`labels` / `claudeAliases` / `aliasGuard` / `staticLabels` / `stripPrefix`）或查表（`HIDDEN_MODEL_FIELDS`），引擎枚举在 `@shared/engineModelCatalog`（桌面与主进程共用；2026-11-05 从 race/ 迁出）。
 - `ModelList` 是**纯表现件**：禁 `useT` / store / `document` / `window` / portal / `fixed inset-0`；文案（`emptyText`）与弹层容器（`Select` / `Sheet`）留在端内。
 
 ## 3. 单一真源清单（收口后各一份）
 
 | # | 真源 | 落点 |
 |---|---|---|
-| 1 | 选择器条目类型 `ModelOption` | `@shared/modelCatalog`（`race/modelCatalogs.ts` 一行 `export type`） |
-| 2 | 短展示名解析 `modelDisplayLabel` | `@shared/modelCatalog`（桌面保留同名薄适配器，签名不变） |
+| 1 | 选择器条目类型 `ModelOption` | `@shared/modelCatalog`（`src/shared/engineModelCatalog.ts` 一行 `export type`） |
+| 2 | 短展示名解析 `modelDisplayLabel` | `@shared/modelCatalog`（`@shared/engineModelCatalog` 保留同名引擎感知适配器，签名不变） |
 | 3 | provider 分组键 `modelProviderOf` | 同上（权威表优先、缺表回落 slug 首个 `/`、**不改大小写**） |
 | 4 | provider 友好名 `modelProviderLabel` | 同上（静态品牌表 → 注入表 → 原值；`TRAEWORK` 不会盖掉 `Trae`） |
 | 5 | 分组归并 / 渲染序 `groupModelOptions` / `flattenModelGroups` | 同上（首次出现序；键盘下标与渲染序同源） |
@@ -120,10 +120,10 @@ src/main/remote (rpcHandler / remoteService) ───────────�
 | 端 | 文件 | 改动 |
 |---|---|---|
 | 手机 | `mobile/src/pages/SettingsPage.tsx`（`KimiSubagentSection`） | 候选改走 `modelOptionsFromWire`；哨兵 `inherit` 恒首位；当前已存别名不在目录里时由 `withCurrent` 补在哨兵之后（删掉手写幽灵行） |
-| 桌面 | `src/renderer/src/components/SettingsSubagents.tsx`（`KimiSubagentCard`） | 不再用 store 的 `kimiModels` 别名表（不带 provider）；新增可选 `snap` prop，走 `enumerateRoleModelOptions('kimi', …)`（与赛马 / 引擎默认同一份）；快照未就绪回落别名表 |
+| 桌面 | `src/renderer/src/components/SettingsSubagents.tsx`（`KimiSubagentCard`） | 不再用 store 的 `kimiModels` 别名表（不带 provider）；新增可选 `snap` prop，走 `enumerateEngineModelOptions('kimi', …)`（与赛马 / 引擎默认同一份）；快照未就绪回落别名表 |
 | 桌面 | `src/renderer/src/components/SettingsView.tsx`（`SUBAGENT_CARD` / `EnginePane`） | 卡表签名加 `ctx.snap`，把本页已读取的引擎配置快照传给 unified 卡（不新增 hook、不新增逐引擎分支） |
 
-**全量复核**：手机 10 面与桌面 10 面模型选择入口均在共享派生上（`modelOptionsFromWire` / `enumerateRoleModelOptions`），无第二份分组或短名实现。`Composer.tsx` 内 kimi 统一子代理那段 `DropdownItem` 平铺因 kimi 能力表 `scope: 'global'` 而不可达（`subagentCapability('kimi').scope === 'global'`），属死分支，只报告未改。
+**全量复核**：手机 10 面与桌面 10 面模型选择入口均在共享派生上（`modelOptionsFromWire` / `enumerateEngineModelOptions`），无第二份分组或短名实现。`Composer.tsx` 内 kimi 统一子代理那段 `DropdownItem` 平铺因 kimi 能力表 `scope: 'global'` 而不可达（`subagentCapability('kimi').scope === 'global'`），属死分支，只报告未改。
 
 **测试与验证**
 

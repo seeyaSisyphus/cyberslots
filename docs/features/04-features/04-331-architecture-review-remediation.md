@@ -50,7 +50,7 @@
 
 - **共享解析单一真源（`src/shared/dshPresets.ts`）** —— 新增 `resolveEffectiveDshPreset(presets, configured)`：`configured` 且**落在 roster 内**才生效 → 否则 roster `isDefault` → 首项 → `undefined`（空 roster 不硬编码 `standard`）。configured 失效时返回 roster 默认，与主进程 `agent-preset/not-found` 降级重建后的实际结果对齐，UI 不再显示一个已被引擎丢弃的值。
 - **手机端显示与提交同源** —— `EnginePicker` 抽出为纯展示叶子（新增 `mobile/src/components/EnginePicker.tsx`），删除「自行按 roster 默认兜底」的隐式行为，只呈现父级传入的生效值；`CronSheet` / `HomePage` 用同一解析结果同时驱动高亮与 `session.create` / `cron.save` 载荷，用户手选优先、目录后到不覆盖手选、切离 dsh 一律清除。
-- **桌面定时任务补齐入口** —— `ScheduledView` 复用 `useRoleCatalogs(true).dshCatalog.presets`（不新开 RPC），绑定模式（「统一切换到」选中 dsh）与无头模式（引擎选中 dsh）各出一档 `SlideTabs small` 模式选择；提交按目标引擎收敛，切换引擎时经同一函数算出生效值。
+- **桌面定时任务补齐入口** —— `ScheduledView` 复用 `useEngineCatalogs(true).dshCatalog.presets`（不新开 RPC），绑定模式（「统一切换到」选中 dsh）与无头模式（引擎选中 dsh）各出一档 `SlideTabs small` 模式选择；提交按目标引擎收敛，切换引擎时经同一函数算出生效值。
 - **写入口与运行入口同源（`src/main/cron/CronService.ts`）** —— `sanitizeCronAgentPreset()` 是任务落库的唯一闸口：只有「有效执行引擎 = dsh」（独立任务看 `engine`、绑定任务看 `switchEngine`）且值为合法非空字符串时保留（trim + ≤64 字符），其余一律规整为 `undefined`；存量加载走同一函数并在值变化时触发迁移标记。同引擎但 preset 不匹配时**明确失败**而不是「照常执行」：DSH 的 preset 是会话身份（首回合后 `agent-preset/locked`，无事后切换入口），任务卡显示 `minimal`、实际跑在 `standard` 会话里等于对用户撒谎，因此置 `error` 并给出「模式创建后不可更改，请新建会话或改用匹配模式的任务」。
 
 ### 行为口诀

@@ -833,7 +833,7 @@ transient?: boolean;  // 产出点显式声明的瞬时性
   尾支是 `['inherit']`（**不是** omp 目录）。
 - `settingEffectToast · agy`：该 switch **本来就有** `case 'antigravity'`（i18n 键也在册）→
   并未落 default。
-- `thinkingTier / defaultEffortsFor · agy`：已核实并成文 —— `renderer/src/effort.ts` 的
+- `thinkingTier / engineDefaultEfforts · agy`：已核实并成文 —— `renderer/src/effort.ts` 的
   default 分支注释即写「antigravity 等：无档位面，不下发」，落到 `[]`/undefined 是正确结果。
 
 **仍剩 3 条（全部 agy 冻结项，需决策而非写码）**：`contextSeedSysPrompt · agy`（其设置项
@@ -845,7 +845,7 @@ transient?: boolean;  // 产出点显式声明的瞬时性
 | 面 | 问题 | 处置 |
 |---|---|---|
 | `fallback.settingsViewSysPrompt` | 窗口 40 行必然罩住无关的 `{engine === 'omp' && …}` JSX → **把分派链整段删掉门禁照样绿** | 窗口收 8 行；**副产物**：暴露 dsh 的真实谎报（见上表） |
-| `fallback.defaultEffortsFor` | 窗口 25 行罩到紧邻的 `availabilityFromSnap`，其返回对象里一行 `antigravity: snap.antigravity.installed` 造成 WAIVER_STALE 假阳性；**更糟的是 kimi/opencode/dsh 的 `R` 是假通过** —— 它们只被那个邻居函数“看见”，本函数其实只列 codex/claude/omp | 窗口收 4 行；三家改正为 `W`（档位另有来源）；并借此**修复 `stripComments` 漏剥行尾注释**（`return undefined; // antigravity 等：无档位面` 曾被当成“源码提到了 agy”） |
+| `fallback.engineDefaultEfforts` | 2026-11-05 随引擎枚举收口迁到 `@shared/engineModelCatalog`：窗口 8 行只罩函数体（pi/codex/claude/omp 显式分支），qoder 走末尾 `return []`（waived）；不再罩 `availabilityFromSnap` | 窗口收 8 行；kimi/opencode/dsh 维持 `W`（档位另有来源）；历史副产物：修复 `stripComments` 漏剥行尾注释 |
 
 ## ⑩.3 顺手修掉的**已提交损坏**（与本次重构无关，属存量）
 

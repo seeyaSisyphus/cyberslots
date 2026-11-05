@@ -9,7 +9,7 @@
 经深入排查双端模型展示名的数据流向与解析链，该问题属于典型的**跨端展示名通道设计遗漏（移动端未规划目录型引擎的 displayName 投影，导致客户端退化为纯文本截断兜底）**：
 
 1. **桌面端解析链（直接消费本地完整目录）**：
-   - 桌面端主输入框（`Composer.tsx`）中的触发胶囊 `labelFor(activeId)` 与选择器列表项，统一接入 `src/renderer/src/components/race/modelCatalogs.ts` 的 `modelDisplayLabel(engine, id, ctx)`；
+   - 桌面端主输入框（`Composer.tsx`）中的触发胶囊 `labelFor(activeId)` 与选择器列表项，统一接入 `src/shared/engineModelCatalog.ts` 的 `modelDisplayLabel(engine, id, ctx)`；
    - 桌面端渲染层 `chatStore.ompCatalog` 在应用启动时已通过 IPC `ompCatalogGet` 异步预加载了完整的 OMP 模型目录；
    - 在 `modelDisplayLabel` 内部，针对 `engine === 'omp'` 显式执行 `const ompName = ctx.ompCatalog?.models.find((m) => m.slug === id)?.displayName; if (ompName) return ompName;`；
    - 因此桌面端能够精准拿到 `models.yml` 中配置的 `name`（经 `normalizeCatalog` 归一化为 `displayName: 'Global DeepSeek Flash'`）并直接渲染展示。

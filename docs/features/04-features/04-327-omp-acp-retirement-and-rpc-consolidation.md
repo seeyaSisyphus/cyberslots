@@ -46,7 +46,7 @@
 - `engineCapabilities.ts`：`ENGINE_CAPABILITIES.omp` 与 `SUBAGENT_CARD_FIELDS.omp` 两表删除、`CapabilityEngineId` 收窄
 - `engineGlyphs.ts`（字形 + 指纹）、`messageFold.ts`、`modelSwitchEffect.ts`、`subagentPresets.ts` / `subagentCapabilities.ts`、`vision.ts`（默认视觉目标）、`mobileImagePolicy.ts`、`extensionRegistry.ts`
 - 主进程：`SessionManager`（omp 分支/回算/thinking 水合）、`engineConfigs`、`settings`、`ipc`、`rpcHandler`、`remoteService`、`settingsProjection`、`cron`、`slash`、`mcpProjection`、`modelContextWindow`、`engineCliUpdate`（`ENGINE_CLI_FAMILY` 退化为单成员）、`ompQuota`（品牌共享，路径改 ompShared）、`race`
-- 双端 UI：`Composer` / `SettingsView` / `race/modelCatalogs` / `EngineIcon` / `chatStore` / `effort` / i18n（引擎提示序号按实际展示序修正：antigravity 第四、claude 第五、dsh 第六、omp-rpc 第七）/ 移动端同构
+- 双端 UI：`Composer` / `SettingsView` / `@shared/engineModelCatalog` / `EngineIcon` / `chatStore` / `effort` / i18n（引擎提示序号按实际展示序修正：antigravity 第四、claude 第五、dsh 第六、omp-rpc 第七）/ 移动端同构
 - 门禁：conformance、engineParity（`PARITY_ENGINES`）、engineCapabilities、emitParity、capabilityAuditFingerprint、stubAdapters、各测试夹具
 
 ## 5. 存量数据幂等迁移（三入口单一真源）

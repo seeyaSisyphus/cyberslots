@@ -54,7 +54,7 @@
 
 * `src/shared/claudeModelLabels.ts`：跨端共享模块，收敛 Claude Code 模型别名、友好标签、网关重定向名称格式化单一真源及 `short` 紧凑模式。
 * `src/shared/claudeModelLabels.test.ts`：共享层单元测试，覆盖网关映射短名拼装、`short` 纯自定义名、未映射友好名回落、default 中英双语与未知完整 ID 原样保留。
-* `src/renderer/src/components/race/modelCatalogs.ts`：彻底委托复用 `@shared/claudeModelLabels`，支持透传 `short` 紧凑参数。
+* `src/shared/engineModelCatalog.ts`：彻底委托复用 `@shared/claudeModelLabels`，支持透传 `short` 紧凑参数。
 * `src/renderer/src/components/Composer.tsx`：Composer 底栏复合触发胶囊接入 `short: true` 紧凑展示，选择器内部保持完整展示。
 * `src/renderer/src/components/Composer.modelPicker.test.tsx`：新增桌面端输入框胶囊紧凑展示与展开后完整展示的测试断言（补充 jsdom `matchMedia` stub）。
 * `src/shared/remote.ts` & `mobile/src/rpc/protocol.ts`：扩展 `SessionRuntimeView.models.labels?: Record<string, string>` 远程协议类型定义。

@@ -47,17 +47,17 @@
 |---|---|---|
 | `chatStore.contextWindowForModel` | codex 目录 | ★ ContextRing 占比全错且无报错 |
 | `Composer` 思考档链 | codex 语义 | ★ 档位名与档数全错 |
-| `race/modelCatalogs` `modelOptions`/`defaultModel` | **opencode**（fallthrough） | 赛马选单出现别家模型 |
+| `@shared/engineModelCatalog` `enumerateEngineModelOptions`/`engineModelDefault` | **opencode**（具名常量 `OPENCODE_ENGINE`；末尾 `return []` 兜底） | 选单出现别家模型 |
 | `SettingEffectToast` | codex 权限文案 | 误导用户 |
 | `SettingsSubagents` 模型源 | omp 目录 | 列出别家模型 |
 | `SettingsView` 系统提示说明 | 「有真注入面」 | 文案说谎 |
 | `race.readOnlyMode` | plan 沙箱组 | 无 Plan 面的引擎误配权限 |
-| `rpcHandler.defaultEffortsFor` | `[]` | 手机端档位选择器隐藏 |
+| `@shared/engineModelCatalog.engineDefaultEfforts` | `[]` | 手机端档位选择器隐藏 |
 | `SessionManager.engineEffortsFor` | `undefined` | 手机端档位值域无法回填 |
 | `planDoc.planStreamsAsText` | （已改为显式表） | 普通回复被提升成「计划卡」 |
 | `TrustDialog.TRUST_CONSEQUENCE_KEY` | （已改为显式表） | 信任弹窗后果文案为空 |
 
-> **走默认分支也可能是正确的**（例：opencode 就是 `modelCatalogs` 的 fallthrough 目标）。
+> **走默认分支也可能是正确的**（例：qoder 的静态档位表就落到 `return []`，矩阵登记为 waived）。
 > 门禁要求的不是「必须具名」，而是**必须表态**：要么具名，要么写 `waived` 说明
 > 「走默认即预期」——**沉默不算表态**。
 

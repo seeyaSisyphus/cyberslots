@@ -20,7 +20,7 @@ omp / dsh 两段都写了 `.catch(() => null)`，**唯独 opencode 段没有**�
 
 ### 4. 附带缺口：`defaultEfforts` 兜底未被消费
 
-服务端 `defaultEffortsFor` 专门为「未选模型 / 模型不在目录」这一档下发引擎级兜底档位（codex 四档 / claude 五档 / omp `off,auto`），注释明说「手机端缺这层兜底时『默认模型保持跟随』就永远改不了思考深度」，但只有 `SettingsPage` 消费了，`CronSheet` 未消费。
+服务端 `engineDefaultEfforts`（`@shared/engineModelCatalog`）专门为「未选模型 / 模型不在目录」这一档下发引擎级兜底档位（codex 四档 / claude 五档 / omp `off,auto`），注释明说「手机端缺这层兜底时『默认模型保持跟随』就永远改不了思考深度」，但只有 `SettingsPage` 消费了，`CronSheet` 未消费。
 
 ---
 

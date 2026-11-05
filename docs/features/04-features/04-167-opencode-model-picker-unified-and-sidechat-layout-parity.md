@@ -1,7 +1,7 @@
 # 4.167 桌面端 opencode 模型选择与思考深度收归统一 ModelPicker · 复合算力仪表盘与 Provider 分组归并 · 移动端 Sidechat 输入框圆角与底栏规范收口
 
 > 状态：✅ 已上线 · 2026-09-12
-> 涉及模块：桌面端输入框与分支面板（`src/renderer/src/components/Composer.tsx`、`src/renderer/src/components/SideChatPanel.tsx`、`src/renderer/src/components/race/modelCatalogs.ts`）、移动端分支覆盖层（`mobile/src/components/SideChatOverlay.tsx`）
+> 涉及模块：桌面端输入框与分支面板（`src/renderer/src/components/Composer.tsx`、`src/renderer/src/components/SideChatPanel.tsx`、`src/shared/engineModelCatalog.ts`）、移动端分支覆盖层（`mobile/src/components/SideChatOverlay.tsx`）
 > 已废弃清理：`src/renderer/src/components/OpencodeModelPicker.tsx`（彻底删除）
 > 影响范围：桌面主会话与 Sidechat 输入框模型选择、思考深度调节、快捷键循环切模型、移动端 Sidechat 输入框几何与语音交互
 > 对应测试：`mobile/src/pages/SessionPage.sidechat.test.tsx`、全工程 `npm run typecheck` 双配置（Node + Web）
@@ -50,7 +50,7 @@
 
 - **全局快捷键 `Ctrl+M` / `Ctrl+Shift+M` 循环切模型**：
   - `Composer.tsx` 的 `cycleModel` 函数全面接入 `isOpencode` 分支，利用 `ocSlugs` 与 `opencodeHiddenModels` 构建可见模型环，支持快捷键在可见 opencode 模型间正反向循环切换；
-- **统一模型展示名（`src/renderer/src/components/race/modelCatalogs.ts`）**：
+- **统一模型展示名（`src/shared/engineModelCatalog.ts`）**：
   - 在 `modelDisplayLabel` 纯函数中补齐 `opencodeCatalog` 支持；优先提取模型条目的友好展示名 `displayName`（如 `GLM-4-Plus`、`Claude 3.5 Sonnet`），在缺少目录时以复合 slug 容错兜底。
 
 ### ④ 移除老旧特殊分支与彻底清理冗余代码（Clean Cutover）
