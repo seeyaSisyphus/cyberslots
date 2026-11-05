@@ -184,7 +184,6 @@ export function RaceSettingsPanel({
           catalog={catalog}
           allowEmptyDefault
           showAgentPreset
-          variant="grouped"
           rowDataAttr="data-race-role"
           onChangeRole={(role, patch) =>
             commit({ race: { roles: { [role]: patch as Partial<RemoteRaceRoleDefault> } } })
