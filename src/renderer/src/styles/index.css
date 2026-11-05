@@ -126,20 +126,20 @@
 }
 
 [data-mode='white'] {
-  /* 纯白中性肤：与米色浅色同构的「无彩色单明度阶梯」——全部取中性灰，
-     不掺暖相。:root 米色阶梯内部「禁纯白」的约束只管米色自身成色；
-     本肤自成体系， accent/品牌金/代码 token 色沿用 :root 不变。 */
-  --bg-canvas: #ececec;
-  /* 窗口画布（标题栏+侧栏）：比内容浮层深一档，让左上大圆角可辨 */
+  /* 白色模式：高透气微冷浅色体系（对齐 VS Code Light Modern），
+     侧栏与标题栏（--bg-canvas）采用极浅空气冷灰（#f8f9fa），
+     消除沉重水泥灰与主区的生硬割裂感；各交互态在舒适明度区间平滑过渡。 */
+  --bg-canvas: #f8f9fa;
+  /* 窗口画布（标题栏+侧栏）：比内容区微暗 2.4%，形成轻柔自然的单平面层次 */
   --bg: #ffffff;
-  --bg-panel: #f7f7f7;
-  --bg-hover: #f0f0f0;
-  --bg-active: #d6d6d6;
+  --bg-panel: #f3f4f6;
+  --bg-hover: #eef0f3;
+  --bg-active: #e0e3e7;
   --bg-input: #ffffff;
-  --ink: #2b2c30;
-  --ink-soft: #5a5c63;
-  --ink-faint: #75787f;
-  --line: #e2e2e2;
+  --ink: #1f2328;
+  --ink-soft: #59636e;
+  --ink-faint: #8c959f;
+  --line: #e5e7eb;
   /* 流光高光端点：纯白肤同策略，对齐主墨色 var(--ink)。 */
   --shimmer-hi: var(--ink);
 }

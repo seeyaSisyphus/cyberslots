@@ -1,5 +1,16 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-11-06 追加（白色模式色彩阶梯重塑 —— 去水泥灰 · 微冷空气白 · 单平面微差，视觉设计收口且**只改颜色不动布局**，详见 [04-features/04-11-theme-window.md](04-features/04-11-theme-window.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附主界面与设置页截图指出「白色模式左侧对话列表和设置灰色太重，和对话区比较割裂，而且整体偏灰；VS Code 的 light 就做得很整体很自然」，并明确「不要改任何布局，只改颜色」。核对确认属视觉设计收口（非 bug）：原 `[data-mode='white']` 是「无彩色中性灰单明度阶梯」，为了让 `rounded-tl-[20px]` 主内容浮层与 `shadow-sm` 可辨，把 `--bg-canvas` 压到 `#ececec`（明度 92.5%）—— 与纯白主区落差 7.5%，大面积铺开即一堵水泥墙；`--bg-active: #d6d6d6`（84%）像铅灰补丁；`--bg-hover: #f0f0f0` 比画布还亮，悬停反而「反白」，光影层级反向。改法对齐 VS Code Light Modern 三条口径：
+> - **① 极微明度差** —— `--bg-canvas` `#ececec` → **`#f8f9fa`**（97.6%），与 `--bg` `#ffffff` 落差压到 2.4%：侧栏/标题栏与主区回到同一张纸上，浮层不再靠「背景压暗」区分。
+> - **② 微冷色相** —— 全套 token 由等值中性灰改为带 0.5%~1.5% 冷调的空气白（panel `#f3f4f6` / hover `#eef0f3` / active `#e0e3e7` / line `#e5e7eb` / ink `#1f2328`·`#59636e`·`#8c959f`），消除纯灰的「阴天 / 旧塑料」感。
+> - **③ 交互态减负** —— hover 比 canvas 略暗（修正反向）；active 由 84% 铅灰提到 88.5% 柔银，相对 canvas 对比度 **1.221:1**，`themeTokens.test.ts` 的 $\ge 1.2:1$ 可辨守卫口径不变。
+> - **④ 同一色板四处同步（防二次割裂）** —— 主进程窗口底色 + 原生 WCO 三键符号色 `src/main/windowTheme.ts`（`white: { bg: '#F8F9FA', symbol: '#1F2328' }`）；内置浏览器弹窗页签条 `src/renderer/popup.html`；失焦通知弹窗 `resources/notify-popup/notify-popup.html` + 窗口底色常量 `src/main/notify/NotifyPopupWindow.ts`（两者必须同值）；内置浏览器批注层 `src/main/webbrowser/annotationLayer.ts` 的 `PALETTE.white`。
+> - **关键文件**：`src/renderer/src/styles/index.css`、`src/main/windowTheme.ts`、`src/renderer/popup.html`、`resources/notify-popup/notify-popup.html`、`src/main/notify/NotifyPopupWindow.ts`、`src/main/webbrowser/annotationLayer.ts`。
+> - **⑤ 验证** —— 定向 `npx vitest run src/renderer/src/styles/themeTokens.test.ts src/main/windowTheme.test.ts` → **2 文件 / 12 例全绿**；`npx tsc --noEmit -p tsconfig.web.json` 与 `-p tsconfig.node.json` 均 0 错误；`scope-guard` 零越界；按契约 417 **未跑全量**（工作区另有其他对话未提交改动）。**待用户实测**：设置 → 明暗模式 → 白色 → 左侧会话列表与设置导航不再是深灰块、与对话区无明显断层；选中项为柔和浅银而非铅灰；按钮悬停底色略暗（不再反白）。
+> - **行为口诀**：**「白不等于灰：画布 97%、主区 100%，差 2.4% 就够分层；悬停要暗不要亮，选中要柔不要重」**。
+>
+> 最后更新：2026-11-06（**白色模式色彩阶梯重塑** —— 去水泥灰 · 微冷空气白 · 单平面微差 · 只改颜色不动布局 · 定向 12 例全绿，待用户实测）
+
 > 🆕 **2026-11-05 追加（AGENTS.md 二次瘦身 —— 全量契约标题索引外移 `docs/agents/INDEX.md` · AGENTS.md 只留 9 行领域路由 · 32KB 体积门禁，工程门禁补齐 / 注入面收口，详见 [04-features/04-323-agents-md-domain-split-and-title-index.md](04-features/04-323-agents-md-domain-split-and-title-index.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附 Kimi Code 截图（`AGENTS.md total 45.8 KB exceeds the recommended 32 KB`）问「如何瘦身而不影响执行效果、约束效果」，随后要求 `doc` / `doc-and-commit` 跟着改。核对确认：**47,175 字节中 35,687 字节（76%）是 502 条契约标题清单**，索引之后的核心规则仅 10,733 字节——光压核心散文到不了 32KB 以内；而**标题本身不约束行为**（契约正文早在 `docs/agents/*.md`、本就不注入上下文），标题清单在注入区的唯一价值是「提示有哪些相关契约」，按**改动面**路由（模型总知道自己改哪些文件）比按标题关键词回忆更可靠。落地：
 > - **① 索引外移（`scripts/agents-md.mjs`）** —— `buildIndex` 拆成 `buildFullIndex`（写 `docs/agents/INDEX.md`，502 条标题逐条保留、一字不减）与 `buildRoutes`（写 AGENTS.md 标记区）；`sync` 同时重生成两者，`check` 分别校验漂移。
 > - **② AGENTS.md 改为 9 行领域路由** —— 每领域一行「领域 → 文件：按改动面写的命中条件」（如 `src/main/engine/**` → `engine.md`、渲染层视觉 → `ui.md`），**行内不带契约条数**：新增契约只重写 `INDEX.md`、AGENTS.md 不动，减少多会话并发冲突；标记区内另写查找方式（按关键词查 `INDEX.md` → 领域文件搜 `^N\. \*\*` 读正文）。
