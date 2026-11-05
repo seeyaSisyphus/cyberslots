@@ -69,6 +69,7 @@ const resolveStub = vi.hoisted(() => ({
   opencode: { command: 'opencode', args: [], shell: true } as Record<string, unknown>,
   'omp': { command: 'omp', args: [], shell: true } as Record<string, unknown>,
   claude: { command: 'claude', args: [], shell: true } as Record<string, unknown>,
+  dsh: { command: 'dsh', args: [], shell: true, installType: 'path' } as Record<string, unknown>,
 }));
 vi.mock('./kimi/resolveKimi', () => ({ resolveKimiCli: () => resolveStub.kimi }));
 vi.mock('./codex/resolveCodex', () => ({ resolveCodexCli: () => resolveStub.codex }));
@@ -79,8 +80,9 @@ vi.mock('./ompShared/resolveOmp', () => ({
   lastOmpVersionError: () => ompVersionErrorStub.fn(),
 }));
 vi.mock('./claude/resolveClaude', () => ({ resolveClaudeCli: () => resolveStub.claude }));
-// dsh 刻意**不 mock**：本模块不 import 它（未纳入本功能），mock 一个不存在的依赖
-// 会掩盖「日后误加回来」的回归。
+// dsh：只对 npm 全局形态提供升级（next 通道）；源码树形态由 resolver 返回
+// node+bin.ts，编排层判 unmanaged。这里与其它解析器一样受控返回。
+vi.mock('./dsh/resolveDsh', () => ({ resolveDshCliForUpdate: () => resolveStub.dsh }));
 
 // spawnProbe：npm 安装子进程的受控应答（默认成功）。
 // 升级执行改走 spawnProbeWithProgress（进度/停滞），两条口共用同一 stub。
@@ -143,6 +145,15 @@ function primeLatest(version: string | undefined, ok = true): void {
   });
 }
 
+/** 让 registry 返回完整的 dist-tags（dsh 的 next 通道用）。 */
+function primeDistTags(tags: Record<string, string>): void {
+  fetchStub.fn.mockResolvedValue({
+    ok: true,
+    status: 200,
+    json: async () => ({ 'dist-tags': tags }),
+  });
+}
+
 /** 造一份「PATH 上的 npm」：bin 目录 + 该安装自己的 npm-cli.js。
  *  Windows 用 `%~dp0` 相对布局，POSIX 用 `$basedir` 相对布局 —— 与真实 shim 同形。 */
 function installPathNpm(root: string): { binDir: string; cli: string } {
@@ -172,6 +183,8 @@ const settings = { claudeCliPath: '', dshCliPath: '', dshSourceDir: '' } as neve
 
 beforeEach(() => {
   npmRoots.value = [NODE_MODULES];
+  // dsh 的解析形态按用例设置；这里复位到 PATH 缺省，避免上一个用例的 npm/源码树形态串台。
+  resolveStub.dsh = { command: 'dsh', args: [], shell: true, installType: 'path' };
   resetLatestCache();
   resetNpmGlobalPrefixCache();
   resetNpmRegistryCache();
@@ -719,8 +732,13 @@ describe('computeEngineCliPlan — 状态判定', () => {
     expect(path.plan?.method).toBe('self');
   });
 
-  it('dsh 完全不参与本功能（未发稳定版 → 无 spec → 不给计划，也不打 registry）', async () => {
-    primeLatest('9.9.9');
+  it('dsh 源码树形态：不代管用户 git 检出（unmanaged，不打 registry）', async () => {
+    resolveStub.dsh = {
+      command: 'node',
+      args: ['--import', 'tsx/esm', 'D:/src/dsh/apps/cli/src/bin.ts'],
+      installType: 'native',
+    };
+    primeDistTags({ next: '0.2.2-rc.1' });
     const { info, plan } = await computeEngineCliPlan({
       engine: 'dsh',
       settings: { ...(settings as object), dshSourceDir: 'D:/src/dsh' } as never,
@@ -729,11 +747,48 @@ describe('computeEngineCliPlan — 状态判定', () => {
     });
     expect(info.state).toBe('unmanaged');
     expect(plan).toBeUndefined();
-    // 不纳入 = 连 registry 都不该打（省一次外网往返）。
+    // 源码树 = 自定义 JS 入口：连 registry 都不该打。
     expect(fetchStub.fn).not.toHaveBeenCalled();
-    // 原因文案必须与原生安装区分开 —— 不能都推给「原生安装」。
-    expect(info.reason).toContain('不代为升级');
-    expect(info.reason).not.toContain('原生安装');
+    expect(info.reason).toContain('源码检出');
+  });
+
+  it('dsh npm 形态：走 next 通道（latest 是旧 rc），目标钉版本且 allow-scripts 覆盖原生依赖', async () => {
+    resolveStub.dsh = { command: `${NODE_MODULES}/@deepseek-ai/dsh/lib/bin.js`, args: [], installType: 'npm' };
+    primeNpm(PREFIX);
+    // 真机 registry 形态：latest 反而停在 0.2.1-rc.5，rc 发布在 next。
+    primeDistTags({ latest: '0.2.1-rc.5', next: '0.2.2-rc.1' });
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'dsh',
+      settings,
+      currentVersion: '0.2.2-alpha.2',
+      force: true,
+    });
+    expect(info).toMatchObject({
+      state: 'outdated',
+      channel: 'npm',
+      current: '0.2.2-alpha.2',
+      latest: '0.2.2-rc.1',
+    });
+    expect(plan).toMatchObject({ method: 'npm', to: '0.2.2-rc.1', package: '@deepseek-ai/dsh' });
+    expect(plan?.command).toContain('@deepseek-ai/dsh@0.2.2-rc.1');
+    expect(plan?.command).toContain(
+      '--allow-scripts=@deepseek-ai/dsh,@deepseek-ai/dsh-subprocess-local,koffi,node-pty,@google/genai,protobufjs',
+    );
+    expect(String(fetchStub.fn.mock.calls[0]![0])).toContain('@deepseek-ai%2Fdsh');
+  });
+
+  it('dsh 绝不按 registry latest 降级：next 也低于当前时判 ahead、不给计划', async () => {
+    resolveStub.dsh = { command: `${NODE_MODULES}/@deepseek-ai/dsh/lib/bin.js`, args: [], installType: 'npm' };
+    primeNpm(PREFIX);
+    primeDistTags({ latest: '0.2.1-rc.5', next: '0.2.2-rc.1' });
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'dsh',
+      settings,
+      currentVersion: '0.2.2-rc.2',
+      force: true,
+    });
+    expect(info.state).toBe('ahead');
+    expect(plan).toBeUndefined();
   });
 
   it('latest 查询走本机 npm registry（镜像用户不得看到假可更新）', async () => {

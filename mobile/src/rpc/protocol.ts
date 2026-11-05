@@ -707,6 +707,8 @@ export interface RemoteTaskCardView {
   /** 子代理实际模型与执行统计。 */
   subagent?: {
     model?: string;
+    /** 引擎侧同级唯一子代理名（dsh catalog v3；与 ToolCallContent.subagent.name 同源）。 */
+    name?: string;
     /** 模型来源：engine = 引擎自报（权威，claude 的 resolvedModel / codex spawn item 的 model）；
      *  inherited = 引擎未报，按引擎语义（子代理继承主模型）推断 —— 卡面必须以 ≈ 与权威值区分
      *  渲染，不得伪装成实测值（与桌面 ToolCallContent.subagent.modelSource 同形同口径）。 */

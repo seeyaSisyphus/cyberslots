@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 /**
- * 主对话列横向几何同轴对齐契约测试（契约 111 / 契约 80）：
+ * 主对话列横向几何同轴对齐契约测试（契约 111 / 契约 80 / 契约 514）：
  *
  * 内容列与输入框文本基准 = 输入框外框上部水平直线的左右视觉切点 `[cardLeft + 16, cardRight - 16]`。
- * TopRails 在此基础上每侧单独多内收 2px；正文、审批／提问列和输入框排版不随 rail 联动。
+ * TopRails 在此基础上每侧单独多内收 2px（契约 514 的回归锚点）；正文、审批／提问列和输入框排版不随 rail 联动。
  *
  * 无论宽列（≥816px）、过渡列（768~816px）还是展开右侧面板后的窄列（<768px），
  * 也无论短对话（未溢出）还是长对话（出现 4px 纵向滚动条）：
@@ -300,7 +300,7 @@ describe('ChatView × Composer × QuestionPin 16px 内容基准与 rail 独立 1
     const pinGeom = resolveElementBoxes(columnHost, pinInner, colWidth, hasOverflow);
     expect(pinGeom.contentBox.right).toBe(outerStraight.right);
 
-    // ⑥ 只有 TopRails 每侧额外内缩 2px；其余内容列保持原基准
+    // ⑥ 只有 TopRails 每侧额外内缩 2px；其余内容列保持原基准（契约 514）
     const topRails = composerCard.previousElementSibling as HTMLElement;
     expect(topRails).not.toBeNull();
     const railsGeom = resolveElementBoxes(columnHost, topRails, colWidth, hasOverflow);

@@ -425,7 +425,7 @@ describe('QoderAdapter 错误分类（BYOK 排队 vs 官方额度）', () => {
       code: 'qoder-upstream-queue',
       transient: false,
     });
-    expect(err?.message).toContain('自动重试未成功');
+    expect(err?.message).toContain('仍未成功');
     expect(err?.retryDelayMs).toBeUndefined();
     expect(err?.retryMaxAttempts).toBeUndefined();
     expect(err?.quotaExhausted).toBeUndefined();
@@ -706,7 +706,7 @@ describe('QoderAdapter BYOK 排队公告', () => {
     return { ...h, finish: () => finish };
   }
 
-  it('30 秒无产出 → 只发一次排队公告', async () => {
+  it('排队公告按 30s → 60s → 120s → 300s 递进续报已等待时长', async () => {
     vi.useFakeTimers();
     const { adapter, events, finish } = noticeHarness();
     await adapter.start();
@@ -716,8 +716,18 @@ describe('QoderAdapter BYOK 排队公告', () => {
     expect(of(events, 'system.notice')).toHaveLength(1);
     expect(of(events, 'system.notice')[0]?.text).toContain('排队中');
 
-    await vi.advanceTimersByTimeAsync(60_000);
-    expect(of(events, 'system.notice')).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(60_000); // t=90s
+    expect(of(events, 'system.notice')).toHaveLength(2);
+
+    await vi.advanceTimersByTimeAsync(120_000); // t=210s
+    expect(of(events, 'system.notice')).toHaveLength(3);
+
+    await vi.advanceTimersByTimeAsync(300_000); // t=510s
+    expect(of(events, 'system.notice')).toHaveLength(4);
+
+    await vi.advanceTimersByTimeAsync(300_000); // t=810s
+    expect(of(events, 'system.notice')).toHaveLength(5);
+    expect(of(events, 'system.notice').at(-1)?.text).toContain('810 秒');
 
     finish()?.({ stopReason: 'end_turn' });
     await turn;
@@ -743,3 +753,227 @@ describe('QoderAdapter BYOK 排队公告', () => {
     await adapter.dispose();
   });
 });
+
+  it('长回合之后的排队仍会重试（预算按排队片段计，不按回合时长）', async () => {
+    let attempt = 0;
+    const { adapter, events, channel } = harness({
+      modelId: 'qoder-hub/Kimi-K3.1-Pro-1M',
+      isByokModel: () => true,
+      queueMaxWaitMs: 50,
+      queueRetryDelayMs: 1,
+      respond: async (method) => {
+        if (method === 'initialize') return { protocolVersion: 1 };
+        if (method === 'session/new') return { sessionId: 'sess-1' };
+        if (method === 'session/prompt') {
+          attempt += 1;
+          if (attempt === 1) {
+            // 回合已经跑了远超预算的时长，此时才遇到排队。
+            await new Promise((resolve) => setTimeout(resolve, 80));
+            throw new QoderTransportError('Chat Completions 流内错误：upstream queue busy for this model; retry in 300s', 500);
+          }
+          return { stopReason: 'end_turn' };
+        }
+        return {};
+      },
+    });
+    await adapter.start();
+    await adapter.prompt('hi');
+
+    expect(of(events, 'error')).toHaveLength(0);
+    expect(of(events, 'turn.ended')[0]?.stopReason).toBe('end_turn');
+    expect(channel.calls.filter((c) => c.method === 'session/prompt')).toHaveLength(2);
+    await adapter.dispose();
+  });
+
+// ---------------------------------------- 连接被对端关闭（网关重启/网络抖动）
+
+describe('QoderAdapter 瞬时断连重试', () => {
+  const SOCKET_CLOSED = 'The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()';
+
+  it('socket 被关闭 → 同一 turn 内重试，不判成整轮失败', async () => {
+    let attempt = 0;
+    const { adapter, events, channel } = harness({
+      modelId: 'qoder-hub/Kimi-K3.1-Pro-1M',
+      isByokModel: () => true,
+      queueRetryDelayMs: 1,
+      respond: (method) => {
+        if (method === 'initialize') return { protocolVersion: 1 };
+        if (method === 'session/new') return { sessionId: 'sess-1' };
+        if (method === 'session/prompt') {
+          attempt += 1;
+          if (attempt === 1) throw new QoderTransportError(SOCKET_CLOSED, 500);
+          return { stopReason: 'end_turn' };
+        }
+        return {};
+      },
+    });
+    await adapter.start();
+    await adapter.prompt('hi');
+
+    expect(of(events, 'error')).toHaveLength(0);
+    expect(of(events, 'turn.started')).toHaveLength(1);
+    expect(of(events, 'turn.ended')[0]?.stopReason).toBe('end_turn');
+    expect(channel.calls.filter((c) => c.method === 'session/prompt')).toHaveLength(2);
+    const notices = of(events, 'system.notice').map((n) => n.text);
+    expect(notices.some((t) => t.includes('瞬时故障'))).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('连续断连超过上限才如实失败', async () => {
+    const { adapter, events } = harness({
+      modelId: 'qoder-hub/Kimi-K3.1-Pro-1M',
+      isByokModel: () => true,
+      queueRetryDelayMs: 1,
+      queueTransientMaxRetries: 1,
+      respond: (method) => {
+        if (method === 'initialize') return { protocolVersion: 1 };
+        if (method === 'session/new') return { sessionId: 'sess-1' };
+        if (method === 'session/prompt') throw new QoderTransportError(SOCKET_CLOSED, 500);
+        return {};
+      },
+    });
+    await adapter.start();
+    await expect(adapter.prompt('hi')).rejects.toThrow(SOCKET_CLOSED);
+
+    expect(of(events, 'error')).toHaveLength(1);
+    expect(of(events, 'error')[0]?.code).toBe('qoder-rpc-500');
+    await adapter.dispose();
+  });
+});
+
+// ------------------------------------------- hub 排队文案（native 通道，300s hold）
+
+/** hub hold 预算耗尽后经 qodercli 包装的真实文案（2026-11-05 线上实测）。 */
+const HUB_QUEUE_BUSY = 'Chat Completions 流内错误：upstream queue busy for this model; retry in 300s';
+
+describe('QoderAdapter hub 排队文案识别', () => {
+  it('upstream queue busy → 同一 turn 内重试，不判成引擎故障', async () => {
+    let attempt = 0;
+    const { adapter, events, channel } = harness({
+      modelId: 'qoder-hub/Ultimate-200K',
+      isByokModel: () => true,
+      queueMaxRetries: 1,
+      queueRetryDelayMs: 1,
+      respond: (method) => {
+        if (method === 'initialize') return { protocolVersion: 1 };
+        if (method === 'session/new') {
+          return {
+            sessionId: 'sess-1',
+            models: { currentModelId: 'qoder-hub/Ultimate-200K', availableModels: [{ modelId: 'qoder-hub/Ultimate-200K' }] },
+          };
+        }
+        if (method === 'session/prompt') {
+          attempt += 1;
+          if (attempt === 1) throw new QoderTransportError(HUB_QUEUE_BUSY, 500);
+          return { stopReason: 'end_turn' };
+        }
+        return {};
+      },
+    });
+    await adapter.start();
+    await adapter.prompt('hi');
+
+    expect(of(events, 'error')).toHaveLength(0);
+    expect(of(events, 'turn.started')).toHaveLength(1);
+    expect(of(events, 'turn.ended')[0]?.stopReason).toBe('end_turn');
+    expect(channel.calls.filter((c) => c.method === 'session/prompt')).toHaveLength(2);
+    await adapter.dispose();
+  });
+
+  it('重试耗尽 → qoder-upstream-queue，且不套「Qoder 引擎错误」前缀', async () => {
+    const { adapter, events } = harness({
+      modelId: 'qoder-hub/Ultimate-200K',
+      isByokModel: () => true,
+      queueMaxRetries: 1,
+      queueRetryDelayMs: 1,
+      respond: (method) => {
+        if (method === 'initialize') return { protocolVersion: 1 };
+        if (method === 'session/new') return { sessionId: 'sess-1' };
+        if (method === 'session/prompt') throw new QoderTransportError(HUB_QUEUE_BUSY, 500);
+        return {};
+      },
+    });
+    await adapter.start();
+    await expect(adapter.prompt('hi')).rejects.toThrow(HUB_QUEUE_BUSY);
+
+    const err = of(events, 'error').at(-1);
+    expect(err?.code).toBe('qoder-upstream-queue');
+    expect(err?.message).toContain('仍未成功');
+    expect(err?.message).not.toContain('Qoder 引擎错误');
+    expect(err?.message).not.toContain('upstream queue busy');
+    await adapter.dispose();
+  });
+
+  it('纯 [Error] Chat Completions 流内错误正文：不进 transcript', async () => {
+    let rejectPrompt: ((e: unknown) => void) | undefined;
+    const pending = new Promise((_resolve, reject) => {
+      rejectPrompt = reject;
+    });
+    const { adapter, events, channel } = harness({
+      modelId: 'qoder-hub/Ultimate-200K',
+      isByokModel: () => true,
+      queueMaxRetries: 0,
+      respond: (method) => {
+        if (method === 'initialize') return { protocolVersion: 1 };
+        if (method === 'session/new') return { sessionId: 'sess-1' };
+        if (method === 'session/prompt') return pending;
+        return {};
+      },
+    });
+    await adapter.start();
+    const turn = adapter.prompt('hi');
+    channel.push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-1',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: `[Error] ${HUB_QUEUE_BUSY}` },
+        },
+      },
+    });
+    rejectPrompt?.(new QoderTransportError(HUB_QUEUE_BUSY, 500));
+    await expect(turn).rejects.toThrow(HUB_QUEUE_BUSY);
+
+    expect(of(events, 'text.delta')).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('错误正文与真实回答同帧：只下发真实回答', async () => {
+    let resolvePrompt: ((v: unknown) => void) | undefined;
+    const pending = new Promise((resolve) => {
+      resolvePrompt = resolve;
+    });
+    const { adapter, events, channel } = harness({
+      modelId: 'qoder-hub/Ultimate-200K',
+      isByokModel: () => true,
+      respond: (method) => {
+        if (method === 'initialize') return { protocolVersion: 1 };
+        if (method === 'session/new') return { sessionId: 'sess-1' };
+        if (method === 'session/prompt') return pending;
+        return {};
+      },
+    });
+    await adapter.start();
+    const turn = adapter.prompt('hi');
+    channel.push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-1',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: `[Error] ${HUB_QUEUE_BUSY}\n好的，我继续。` },
+        },
+      },
+    });
+    resolvePrompt?.({ stopReason: 'end_turn' });
+    await turn;
+
+    const text = of(events, 'text.delta').map((e) => e.text).join('');
+    expect(text).toBe('好的，我继续。');
+    await adapter.dispose();
+  });
+});
+

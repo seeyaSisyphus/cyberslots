@@ -232,6 +232,11 @@ function mergeToolContent(
     if (mergedSub.agentType === undefined && prev?.subagent?.agentType !== undefined) {
       mergedSub.agentType = prev.subagent.agentType;
     }
+    // 子代理名（dsh catalog v3）只在认领帧出现；后续 model/stats 帧不带它，
+    // 不保活会让卡面名字在收口瞬间消失。
+    if (mergedSub.name === undefined && prev?.subagent?.name !== undefined) {
+      mergedSub.name = prev.subagent.name;
+    }
     if (mergedSub.transcriptIds === undefined && prev?.subagent?.transcriptIds !== undefined) {
       mergedSub.transcriptIds = prev.subagent.transcriptIds;
     }

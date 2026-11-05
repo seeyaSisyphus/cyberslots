@@ -1,4 +1,7 @@
-/** Codex spawn 启动错误归因：同步 throw 与异步 'error' 两条路径都必须可读。 */
+/** Codex spawn 启动错误归因：同步 throw 与异步 'error' 两条路径都必须可读。
+ *
+ * 契约 513：argv 过长（ENAMETOOLONG）必须转成带参数字符数与 MCP server 名的可读启动错误，
+ * 不得只留原生 errno。 */
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 

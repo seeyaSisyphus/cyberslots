@@ -971,6 +971,8 @@ export interface RosterMember {
   state?: string;
   /** 原文年龄（`"6m"`，取自 `started <age> ago`）—— 不转数字。 */
   age?: string;
+  /** 引擎原文描述（dsh `list_agents` 的 `— <description>` 尾巴；Claude 花名册无此字段）。 */
+  description?: string;
 }
 
 /**
@@ -988,12 +990,21 @@ export interface RosterMember {
  * ```
  * 注意这是**纯文本**、不是 JSON —— 旧口径（`parseResultJson`）必然解析失败，
  * 花名册信息整块被丢弃（用户只看到「Listed agents」一行）。
+ *
+ * **dsh `list_agents`（0.2.2-alpha.3 起）是另一种纯文本形态**：没有 header / 小节，
+ * 逐行 `name [status] — description`（根恒为 `lead`，后代是 `reviewer/checker`
+ * 路径）。两种形态互斥，解析器先试 Claude header/小节，未命中再试 dsh 逐行。
  */
 export interface AgentRoster {
-  /** 本会话名（`cyberslots-f9`）。 */
+  /** 本会话名（`cyberslots-f9`；仅 Claude 花名册有 header）。 */
   sessionName?: string;
-  /** 本会话短引用（`42ba04`）。 */
+  /** 本会话短引用（`42ba04`；仅 Claude 花名册有 header）。 */
   sessionRef?: string;
+  /** 花名册形态：claude = header/小节/· 分隔；dsh = 逐行 `name [status] — description`。
+   *  缺省按 claude 处理（历史数据）。 */
+  format?: 'claude' | 'dsh';
+  /** dsh 花名册的根成员（`lead [status] — root agent`）：它不是子代理，单列。 */
+  root?: RosterMember;
   subagents: RosterMember[];
   peers: RosterMember[];
   /** 未识别的小节（引擎将来加 section 不被静默吞）。 */
@@ -1020,6 +1031,48 @@ function parseRosterMemberLine(line: string, kind: 'subagent' | 'peer'): RosterM
 }
 
 /**
+ * dsh `list_agents`（0.2.2-alpha.3 起）的逐行花名册：
+ *   `<name> [<status>]` 或 `<name> [<status>] — <description>`
+ * 根名恒为 `lead`，后代名是 `reviewer/checker` 路径；状态词取引擎原文
+ * （running / inactive / corrupt / unsupported / unavailable），**不译不猜**。
+ * 名字里可以含 `/`，故按「首个空白 + `[...]`」切，不按 token 数量猜。
+ */
+function parseDshRosterLine(line: string): RosterMember | undefined {
+  // 状态词取 dsh `list_agents` 的协议枚举（running / inactive / corrupt /
+  // unsupported / unavailable）—— 收紧到枚举值，避免把任意 `x [y]` 文本误报成成员；
+  // 未来新增状态会落 rawLines（不丢内容），而不是被猜成成员。
+  const m = /^(\S+)\s+\[(running|inactive|corrupt|unsupported|unavailable)\](?:\s+—\s+(.*))?$/.exec(line);
+  if (!m) return undefined;
+  const name = m[1]!.trim();
+  const state = m[2]!.trim();
+  if (!name) return undefined;
+  const description = m[3]?.trim();
+  return { kind: 'subagent', name, state, ...(description ? { description } : {}) };
+}
+
+/**
+ * 解析 dsh 花名册：至少一行命中 `name [status]` 才认（避免把任意 `x [y]` 文本
+ * 误报成成员）；`lead` 根单列到 `root`，其余进 `subagents`。未命中行落 `rawLines`。
+ */
+function parseDshRoster(lines: readonly string[]): AgentRoster | undefined {
+  const roster: AgentRoster = { format: 'dsh', subagents: [], peers: [], extras: [], rawLines: [] };
+  let matched = 0;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    const member = parseDshRosterLine(line);
+    if (!member) {
+      roster.rawLines.push(line);
+      continue;
+    }
+    matched += 1;
+    if (roster.root === undefined && member.name === 'lead') roster.root = member;
+    else roster.subagents.push(member);
+  }
+  return matched > 0 ? roster : undefined;
+}
+
+/**
  * 解析 ListAgents 的纯文本花名册 → 结构化视图。**双端唯一实现**（契约 24）。
  *
  * 零启发式逐行解析：header 行 → 小节头（`Subagents (N):` / `Peer sessions (N):`）
@@ -1028,8 +1081,9 @@ function parseRosterMemberLine(line: string, kind: 'subagent' | 'peer'): RosterM
  * 判定：**header 命中即返回 roster**（即使 0 小节，未识别文本落 `rawLines`）——
  * 空团队的真实回包是 `This session is …` + `No reachable agents…`，旧口径因
  * 「无小节」把它整块判成解析失败，用户只看到「Listed」而看不到原因。有可识别
- * 小节但没有 header 仍返回 roster（保持既有容错）；**无 header 且无小节仍返回
- * `undefined`**（不把错误页 / 日志误报成空花名册，调用方回退 ToolLine 原文）。
+ * 小节但没有 header 仍返回 roster（保持既有容错）；无 header 且无小节时**再试
+ * dsh 的逐行形态**（`name [status] — description`），两者都不命中才返回
+ * `undefined`（不把错误页 / 日志误报成空花名册，调用方回退 ToolLine 原文）。
  */
 export function parseAgentRoster(text: string | undefined): AgentRoster | undefined {
   const src = (text ?? '').trim();
@@ -1074,7 +1128,10 @@ export function parseAgentRoster(text: string | undefined): AgentRoster | undefi
       roster.rawLines.push(t);
     }
   }
-  return header !== null || sawSection ? roster : undefined;
+  if (header !== null || sawSection) return { ...roster, format: 'claude' };
+  // 无 Claude header / 小节：再试 dsh 的逐行 `name [status] — description` 形态。
+  // 两种引擎的形态互斥（dsh 没有 header/section），故顺序探测不会互相误判。
+  return parseDshRoster(lines);
 }
 
 // ------------------------------------------------ 终态快照重复压缩（相邻折叠）
@@ -1093,7 +1150,7 @@ function firstNonEmptyText(...values: Array<string | undefined>): string | undef
 /**
  * 终态 ListAgents 快照的稳定签名（`undefined` = 不参与折叠）。
  *
- * 只认 `toolName === 'listagents'`（小写）且 status ∈ 终态集合
+ * 只认 `toolName ∈ {listagents, list_agents}`（小写）且 status ∈ 终态集合
  * `{completed, failed, canceled}`；`pending / in_progress / proposed` 一律 undefined。
  *
  * 正文取 `content.text` 与 `detail` 中**第一个非空者**（空串视为缺失，不能因为
@@ -1109,25 +1166,28 @@ function firstNonEmptyText(...values: Array<string | undefined>): string | undef
  */
 export function snapshotSignature(msg: ToolCallView): string | undefined {
   const toolName = (msg.toolName ?? '').toLowerCase();
-  if (toolName !== 'listagents') return undefined;
+  if (toolName !== 'listagents' && toolName !== 'list_agents') return undefined;
   const status = msg.status;
   if (!status || !SNAPSHOT_TERMINAL_STATUSES.has(status)) return undefined;
   const text = firstNonEmptyText(msg.content?.text, msg.detail);
   if (!text) return undefined;
   const roster = parseAgentRoster(text);
   if (!roster) return JSON.stringify({ v: 1, toolName, status, text: text.trim() });
-  const member = (m: RosterMember): { name: string; ref?: string; mode?: string; state?: string } => ({
+  const member = (m: RosterMember): { name: string; ref?: string; mode?: string; state?: string; description?: string } => ({
     name: m.name,
     ref: m.ref,
     mode: m.mode,
     state: m.state,
+    description: m.description,
   });
   return JSON.stringify({
     v: 1,
     toolName,
     status,
+    format: roster.format,
     sessionName: roster.sessionName,
     sessionRef: roster.sessionRef,
+    root: roster.root ? member(roster.root) : undefined,
     subagents: roster.subagents.map(member),
     peers: roster.peers.map(member),
     extras: roster.extras,
@@ -1173,13 +1233,18 @@ export function agentMessageView(call: { toolName?: string; content?: { text?: s
   const name = (call.toolName ?? '').toLowerCase();
   if (!isAgentToolName(name)) return undefined;
   const raw = call.content?.text ?? call.detail;
-  if (name === 'listagents') {
+  if (name === 'listagents' || name === 'list_agents') {
     // ListAgents 的结果是**纯文本花名册**（不是 JSON）—— 走 parseAgentRoster 取计数，
     // 解析成功才带数量；解析不出（在途 / 旧格式）只给动词（调用方回退原文）。
     const roster = parseAgentRoster(raw);
     if (roster) {
       // 与验收文案逐字一致：`Listed 0 agents · 0 peers` / `Listed 1 agent · 3 peers`。
       const count = (v: number, one: string, many: string): string => `${v} ${v === 1 ? one : many}`;
+      // dsh 的花名册是**单树**（根 lead + 后代），没有 peer 小节 —— 只报 agent 计数，
+      // 不硬凑一个恒 0 的 `· 0 peers`（那会被读成「查过对等会话」）。
+      if (roster.format === 'dsh') {
+        return { verb: 'Listed', object: count(roster.subagents.length, 'agent', 'agents') };
+      }
       return {
         verb: 'Listed',
         object: `${count(roster.subagents.length, 'agent', 'agents')} · ${count(roster.peers.length, 'peer', 'peers')}`,
@@ -1223,7 +1288,8 @@ export function agentMessageView(call: { toolName?: string; content?: { text?: s
  * **解析成功**时返回原文（真实花名册形态）；非花名册输入（如 JSON 数组）仍返回
  * `undefined`，保住既有「不猜格式」语义。 */
 export function agentMessageDetail(call: { toolName?: string; content?: { text?: string }; detail?: string }): string | undefined {
-  if ((call.toolName ?? '').toLowerCase() === 'listagents') {
+  const name = (call.toolName ?? '').toLowerCase();
+  if (name === 'listagents' || name === 'list_agents') {
     const raw = call.content?.text ?? call.detail;
     return parseAgentRoster(raw) ? raw : undefined;
   }

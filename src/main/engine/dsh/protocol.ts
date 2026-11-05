@@ -438,9 +438,10 @@ export type DshNormalizedEvent =
   | { kind: 'goalChange'; sessionId: string; operation: string; goal: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null }
   /** `subagent/catalog`：父会话里一条**子代理创建事实**（子会话 id + 模式 + 派发描述）。
    *  载荷**不带 callId** —— 与发起它的 `tool/call` 的关联由适配器按
-   *  「label === 派发 description」或结果文本 `started subagent <id>` 回填
-   *  （见 DshAdapter 的子代理台账；这是父流上唯一的子代理身份来源）。 */
-  | { kind: 'subagentCatalog'; sessionId: string; childId: string; childCreatedAt?: number; mode: string; label?: string; seq?: number; time?: number }
+   *  「label === 派发 description」回填（见 DshAdapter 的子代理台账；这是父流上
+   *  唯一的子代理身份来源）。`name` 是 0.2.2-alpha.3 起 v3 载荷新增的**同级唯一
+   *  子代理名**（`agent-1` / `reviewer/checker`），旧载荷缺省。 */
+  | { kind: 'subagentCatalog'; sessionId: string; childId: string; childCreatedAt?: number; mode: string; label?: string; name?: string; seq?: number; time?: number }
   /** 子代理**结算通知**（`user/message` 的 source.kind='subagent-settled'）——
    *  父流上**唯一**可靠的子代理终态信号（无逐子代理进度/用量通道）。
    *  `summary` 是宿主写的一行结算文案（「… finished and will do no further work…」/
@@ -465,6 +466,19 @@ export type DshNormalizedEvent =
    *  /plan 进、/plan off 出、exit_plan_mode 审批通过后都落一条。适配器据此
    *  校正 Plan 开关 UI 态。 */
   | { kind: 'planMode'; sessionId: string; active: boolean; seq?: number; time?: number }
+  /** 上下文压缩事件对（`compaction/start` / `compaction/end`，引擎保证**每个 compactionId
+   *  恰有一条 end**，成功与失败都会落，见 `compaction-basic/region.ts`）。
+   *
+   *  `sourceCommandId` 区分归属，**不是可选的装饰**：
+   *  - 有值 = 用户手动 `/compact`（命令通道，`commands/execute` 有阻塞式回执）——
+   *    卡由 `DshAdapter.compact()` 按回执逐档收，事件侧必须跳过，否则同一次压缩出两张卡；
+   *  - 无值 = 引擎**自动压缩**（阈值触发，没有 RPC 回执面）—— 卡只能由这对事件驱动，
+   *    这也是本端消费它们的唯一理由（此前整族登记静默，自动压缩对用户完全不可见）。
+   *
+   *  `error` 是引擎给出的中止/失败原因（`aborted` / `changed` / `persistence` 等），
+   *  原样进卡面（契约 349：失败绝不冒认成功、原因不得吞掉）。 */
+  | { kind: 'compactionStart'; sessionId: string; compactionId: string; sourceCommandId?: string; seq?: number; time?: number }
+  | { kind: 'compactionEnd'; sessionId: string; compactionId: string; sourceCommandId?: string; error?: string; seq?: number; time?: number }
   /** dsh 动态工作流（`workflow` 工具）的四条**持久**会话事件 —— 一次 run 的运行树
    *  唯一载体（dsh 自家 ui-workflow-run 也只认这四条）。与 Claude 的 `workflow_agent`
    *  快照不同：这里只有 label/phase/seq/childId/outcome，无 tokens/model 等富字段
@@ -560,11 +574,13 @@ const KNOWN_IGNORED_SESSION_EVENTS = new Set([
   'session/title', 'session/title-llm-request',
   'model/selection', 'agent-preset/selected',
   'tool/ptc-dispatch-start', 'tool/ptc-dispatch',
-  // 压缩族（用户触发 `/compact` 时落日志）：全部 **log-only**（服务端注释明确
-  // "no surfaceOp"），真正的历史替换由紧随其后的 user/message 承载 —— 本程序
-  // 不回放该类消息、上下文占用由 contextPressure 投影/下回合 usage 回流，故
-  // 静默。不登记会持续刷 unknown 审计噪音（一次压缩落 start+summary+end 三条）。
-  'compaction/start', 'compaction/summary', 'compaction/end', 'compaction/prune',
+  // 压缩族：`compaction/start` / `compaction/end` **已不在静默表**（2026-11-05 接线）：
+  // 自动压缩（阈值触发，无 RPC 回执面）此前对用户完全不可见 —— 上下文占用凭空下降、
+  // 对话流没有任何记录。两条事件归一为 `compactionStart` / `compactionEnd`，由适配器
+  // 出卡（手动 `/compact` 的卡仍由 `compact()` 按命令回执收，事件按 sourceCommandId 跳过）。
+  // 仍静默的只有 `compaction/summary`（整段摘要正文，卡面不需要、回放还会撑大事件流）
+  // 与 `compaction/prune`（图片/大块的剪枝审计，无用户面）。
+  'compaction/summary', 'compaction/prune',
   // 0.2.x 新增事件族：本程序不消费（模型注入 / 反馈 / 钩子 / 后台作业 / 团队 /
   // 调度 / 工作目录 / 原生产出物镜像 / 子代理描述符）—— 登记为刻意静默，避免
   // unknown 审计被新词汇灌满而掩盖真正的协议漂移。
@@ -860,6 +876,19 @@ function normalizeSessionEvent(sessionId: string, event: Record<string, unknown>
     // 措辞。minimal 下无此事件（plan-mode 未挂载）。
     case 'plan/mode':
       return { kind: 'planMode', sessionId, active: data.active === true };
+    // 压缩事件对：手动 `/compact` 与引擎自动压缩共用，`sourceCommandId` 区分归属
+    //（见 compactionStart 类型注释）。缺 compactionId 归一 unknown —— 「压缩发生
+    // 了但本端认不出是哪一次」必须在 compatAudit 里留痕，不得静默。
+    case 'compaction/start':
+    case 'compaction/end': {
+      const compactionId = strOr(data.compactionId) ?? '';
+      if (!compactionId) return { kind: 'unknown', sessionId, frameType: `event:${type}:no-compactionId`, raw: event };
+      const sourceCommandId = strOr(data.sourceCommandId);
+      const source = sourceCommandId === undefined ? {} : { sourceCommandId };
+      if (type === 'compaction/start') return { kind: 'compactionStart', sessionId, compactionId, ...source };
+      const error = strOr(data.error);
+      return { kind: 'compactionEnd', sessionId, compactionId, ...source, ...(error === undefined ? {} : { error }) };
+    }
     // 动态工作流四事件（运行树唯一载体）：全部浅读，缺关键字段则降级 unknown
     // （不静默 —— 静默会让「运行树不出来」在 compatAudit 里毫无痕迹）。
     case 'tool-workflow/run-start': {
@@ -1123,10 +1152,12 @@ function operationPhaseFallback(operation: string): string {
 /**
  * `subagent/catalog` → 子代理创建事实。
  *
- * 载荷（`@deepseek-ai/dsh-subagent` 的 `SubagentCatalogEvent`，实测 v0）：
- * `{version, childId, childCreatedAt, mode: 'one-shot'|'continuable'|'unknown', label?}`。
+ * 载荷（`@deepseek-ai/dsh-subagent` 的 `SubagentCatalogEvent`）：
+ * `{version, childId, childCreatedAt, mode: 'one-shot'|'continuable'|'unknown', label?, name?}`。
  * `label` = 派发工具调用的 `description` 入参（continuable 恒在，one-shot 可省）——
  * 它是本事件与发起它的 `tool/call` 之间**唯一的**关联线索（载荷没有 callId）。
+ * `name` 是 0.2.2-alpha.3 起 v3 载荷新增的同级唯一子代理名（`agent-1` /
+ * `reviewer/checker`）；旧载荷（v0–v2）缺省，调用方必须按「有值才建键」处理。
  *
  * `childId` 缺失即无意义（它是子代理卡的落点），return null 交调用方记账。
  * `mode` 未知/缺失时记为 `'unknown'`（v1 载荷允许该值；不编造 one-shot）。
@@ -1141,6 +1172,7 @@ function normalizeSubagentCatalog(sessionId: string, data: Record<string, unknow
     childCreatedAt: numOr(data.childCreatedAt),
     mode: strOr(data.mode) ?? 'unknown',
     label: strOr(data.label),
+    name: strOr(data.name),
   };
 }
 

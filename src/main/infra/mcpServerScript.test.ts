@@ -8,6 +8,9 @@
  * 错误出口（四路审核补强）：超时下界用**字面量**断言（不引用常量自身，否则常量
  * 被改小测试会跟着变绿）；endpoint 缺失 / HTTP 500 / stdin 非法 JSON 与无 id 通知 /
  * arguments 原样透传各一条真子进程用例。
+ *
+ * 契约 513：codex 的清单文件优先于 env；文件不可读且无旧 env 时必须显式报错退出，
+ * 绝不以 `tools/list = []` 冒充在线。
  */
 
 import { spawn, spawnSync } from 'node:child_process';

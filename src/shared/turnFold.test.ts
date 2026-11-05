@@ -3497,6 +3497,64 @@ describe('ListAgents 行计数（header-only / headerless 与单复数）', () =
   });
 });
 
+describe('dsh list_agents 纯文本花名册（0.2.2-alpha.3 形态）', () => {
+  const text = [
+    'lead [running] — root agent',
+    'reviewer [inactive] — reviews the patch',
+    'reviewer/checker [running] — checks the review',
+  ].join('\n');
+  const view = (value: string) => agentMessageView({ toolName: 'list_agents', content: { text: value } });
+
+  it('★ 逐行 name [status] — description：根 lead 单列，其余进 subagents', () => {
+    const roster = parseAgentRoster(text)!;
+    expect(roster.format).toBe('dsh');
+    expect(roster.root).toMatchObject({ name: 'lead', state: 'running', description: 'root agent' });
+    expect(roster.subagents).toEqual([
+      { kind: 'subagent', name: 'reviewer', state: 'inactive', description: 'reviews the patch' },
+      { kind: 'subagent', name: 'reviewer/checker', state: 'running', description: 'checks the review' },
+    ]);
+    expect(roster.rawLines).toEqual([]);
+  });
+
+  it('★ 行标签只报 agent 数（单树无 peers，不硬凑 · 0 peers）', () => {
+    expect(view(text)).toEqual({ verb: 'Listed', object: '2 agents' });
+    expect(view('lead [running] — root agent')).toEqual({ verb: 'Listed', object: '0 agents' });
+    expect(view('lead [running] — root agent\nreviewer [inactive] — x')).toEqual({ verb: 'Listed', object: '1 agent' });
+  });
+
+  it('★ 明细返回花名册原文（工具行展开）；未识别行落 rawLines 不丢', () => {
+    expect(agentMessageDetail({ toolName: 'list_agents', content: { text } })).toBe(text);
+    const mixed = `${text}\nunexpected line`;
+    const roster = parseAgentRoster(mixed)!;
+    expect(roster.rawLines).toEqual(['unexpected line']);
+    expect(roster.subagents).toHaveLength(2);
+  });
+
+  it('★ 状态词收紧到 dsh 枚举：任意 x [y] 文本不被误报成花名册', () => {
+    // 把状态正则放宽成 `[^\]]+` → 本用例红（`foo [bar]` 会被当成成员）。
+    expect(parseAgentRoster('foo [bar] — not a roster')).toBeUndefined();
+    expect(view('foo [bar] — not a roster')).toEqual({ verb: 'Listed' });
+  });
+
+  it('★ 快照签名认 dsh 名字与描述：不同成员/描述不折叠，同名同状态可折叠', () => {
+    const snap = (t: string) =>
+      snapshotSignature({
+        kind: 'tool_call',
+        id: 'a',
+        turnId: 1,
+        title: 'list_agents',
+        toolKind: 'other',
+        toolName: 'list_agents',
+        status: 'completed',
+        content: { text: t },
+      } as never);
+    expect(snap(text)).toBeTruthy();
+    expect(snap(text)).toBe(snap(text));
+    expect(snap(text)).not.toBe(snap('lead [running] — root agent\nreviewer [running] — reviews the patch'));
+    expect(snap(text)).not.toBe(snap('lead [running] — root agent\nreviewer [inactive] — changed description'));
+  });
+});
+
 describe('toolGroupSummary（引擎工具组摘要）', () => {
   const tool = (id: string, groupSummary?: string): { kind: 'tool_call'; id: string; content?: { groupSummary?: string } } =>
     ({ kind: 'tool_call', id, ...(groupSummary !== undefined ? { content: { groupSummary } } : {}) });

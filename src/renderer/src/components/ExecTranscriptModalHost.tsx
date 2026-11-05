@@ -205,6 +205,8 @@ export default function ExecTranscriptModalHost({
           : undefined;
       return {
         title: label,
+        // 引擎侧同级唯一子代理名（dsh catalog v3）：卡面与放大 header 的身份徽标。
+        name: legacyBatch ? undefined : msg.content?.subagent?.name,
         // task 卡没有逐成员快照，但卡自身状态就是它的执行状态（同一套词汇）。
         status: agentStateOfToolStatus(msg.status),
         closed: !live,
@@ -217,6 +219,7 @@ export default function ExecTranscriptModalHost({
     }
     return {
       title: label,
+      name: undefined,
       status: state,
       closed: !live,
       entries: dataFor?.entries ?? [],
@@ -274,6 +277,7 @@ export default function ExecTranscriptModalHost({
     <SubagentTranscriptModal
       open={shown != null}
       title={view.title}
+      name={view.name}
       status={view.status}
       entries={view.entries}
       closed={view.closed}

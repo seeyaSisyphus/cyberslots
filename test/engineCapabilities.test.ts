@@ -334,13 +334,13 @@ describe('engineCapabilities · 编译期穷举的运行时证据', () => {
  * 它的理由质量 / ui 非空 / native 锚点存在性本来无人核。这段补上那半边。
  */
 describe('engineCapabilities · 子代理卡字段级表', () => {
-  it('★ 穷举：7 引擎 × 8 字段无空格', () => {
+  it('★ 穷举：8 引擎 × 9 字段无空格', () => {
     for (const e of ENGINES) {
       for (const f of SUBAGENT_CARD_FIELD_IDS) {
         expect(SUBAGENT_CARD_FIELDS[e][f], `${e}.${f} 无声明`).toBeTruthy();
       }
     }
-    expect(SUBAGENT_CARD_FIELD_IDS.length).toBe(8);
+    expect(SUBAGENT_CARD_FIELD_IDS.length).toBe(9);
   });
 
   it('★ 逐格质量：unsupported 理由够具体且给了双端 UI 收敛；native 锚点存在且未 skip', () => {

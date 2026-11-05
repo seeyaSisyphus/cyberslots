@@ -14,7 +14,10 @@ export class DshSubagentBackground {
   ) {}
 
   register(childId: string | undefined, title: string): void {
-    if (!childId || this.ended.has(childId)) return;
+    // 已结算（tombstone）或**已在册**都不重复登记：旧版回执的兼容兜底可能先按
+    // UUID 登记，随后迟到的 catalog 认领又会登记同一 childId —— 账本重复登记会被
+    // 拒并刷日志，rail 也会重复 upsert。
+    if (!childId || this.ended.has(childId) || this.bg.isAlive(childId)) return;
     this.bg.register(childId, { title });
     this.rail.subagentStart(childId, title);
   }

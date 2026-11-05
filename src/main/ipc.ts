@@ -337,6 +337,7 @@ export function registerIpc(
     return attachCronRail(sessions, cron, meta, sessionId);
   });
   handle(IPC.sessionCompact, (_e, sessionId: string) => sessions.compact(sessionId));
+  handle(IPC.sessionContinue, (_e, sessionId: string) => sessions.continueTurn(sessionId));
   handle(IPC.sessionShadowRefusal, (_e, sessionId: string) => sessions.shadowRefusalFor(sessionId));
   handle(IPC.sessionChangesList, (_e, sessionId: string) => sessions.changesList(sessionId));
   handle(IPC.sessionChangesDiff, (_e, sessionId: string, path: string) =>

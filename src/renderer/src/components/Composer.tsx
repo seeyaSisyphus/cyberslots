@@ -3268,7 +3268,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
               <div className="mb-3 flex items-center">
                 <span className="text-ui font-medium text-ink">{kLabel(kEffort)}</span>
               </div>
-              <EffortSlider index={kIdx} count={kEfforts.length} onSelect={kSelect} />
+              <EffortSlider index={kIdx} count={kEfforts.length} onSelect={kSelect} value={kEffort} />
               <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
                 {kEfforts.map((e) => (
                   <span key={e}>{kLabel(e)}</span>
@@ -3323,7 +3323,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
               <div className="mb-3 flex items-center">
                 <span className="text-ui font-medium text-ink">{ompLabel(ompEffort)}</span>
               </div>
-              <EffortSlider index={ompIdx} count={ompEfforts.length} onSelect={ompSelect} />
+              <EffortSlider index={ompIdx} count={ompEfforts.length} onSelect={ompSelect} value={ompEffort} />
               <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
                 {ompEfforts.map((e) => (
                   <span key={e}>{ompLabel(e)}</span>
@@ -3364,7 +3364,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
               <div className="mb-3 flex items-center">
                 <span className="text-ui font-medium text-ink">{cLabel(cEffort)}</span>
               </div>
-              <EffortSlider index={cIdx} count={CLAUDE_EFFORTS.length} onSelect={cSelect} />
+              <EffortSlider index={cIdx} count={CLAUDE_EFFORTS.length} onSelect={cSelect} value={cEffort} />
               <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
                 {CLAUDE_EFFORTS.map((e) => (
                   <span key={e}>{cLabel(e)}</span>
@@ -3413,7 +3413,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             <div className="mb-3 flex items-center">
                 <span className="text-ui font-medium text-ink">{showFollowDefault ? t('effortFollowDefault') : label(effort)}</span>
             </div>
-            <EffortSlider index={idx} count={efforts.length} onSelect={select} />
+            <EffortSlider index={idx} count={efforts.length} onSelect={select} value={effort} />
             <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
               {efforts.map((e) => (
                 <span key={e}>{label(e)}</span>
@@ -3428,9 +3428,21 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
 
 /** 4-stop slider: filled cosmic stardust track up to the thumb, dots on the rest.
  *  星尘能量轨 + 聚光 Thumb；拉满档（xhigh/max）白矮星高能爆发。 */
-function EffortSlider({ index, count, onSelect }: { index: number; count: number; onSelect: (i: number) => void }): JSX.Element {
+function EffortSlider({ index, count, onSelect, value }: { index: number; count: number; onSelect: (i: number) => void; value?: string }): JSX.Element {
   const trackRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);
+  
+  // 单档位：不渲染滑轨，显示灰色提示文字
+  if (count === 1) {
+    return (
+      <div className="mt-3 rounded-lg border border-line bg-bg-hover px-3 py-2">
+        <p className="text-[11px] text-ink-faint">
+          该模型只有一个思考深度{value ?? ''}
+        </p>
+      </div>
+    );
+  }
+
   const steps = Math.max(1, count - 1);
   const safeIndex = Math.max(0, Math.min(steps, index));
   const safeRatio = safeIndex / steps;

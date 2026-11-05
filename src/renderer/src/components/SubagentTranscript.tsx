@@ -216,6 +216,7 @@ export function SubagentTranscript({
 export function SubagentTranscriptModal({
   open,
   title,
+  name,
   status,
   entries,
   closed,
@@ -232,6 +233,8 @@ export function SubagentTranscriptModal({
 }: {
   open: boolean;
   title: string;
+  /** 引擎侧同级唯一子代理名（dsh catalog v3；旧引擎/历史卡缺省）—— header 身份徽标。 */
+  name?: string;
   /** 被查看子代理的实时状态：header 徽标的数据源（缺省不挂徽标，不猜状态）。 */
   status?: WorkflowAgentState;
   entries: readonly SubagentTranscriptEntry[];
@@ -273,6 +276,15 @@ export function SubagentTranscriptModal({
       >
         <div className="flex shrink-0 items-center gap-2 border-b border-line px-5 py-2.5">
           <span className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{title}</span>
+          {/* 子代理名（dsh catalog v3）：实例身份；无 name 的旧引擎零变化。 */}
+          {name && (
+            <span
+              className="max-w-[10rem] shrink-0 truncate rounded bg-bg-hover px-1.5 py-0.5 font-mono text-[10.5px] text-ink-faint"
+              title={name}
+            >
+              {name}
+            </span>
+          )}
           {/* 停止（仅后台运行态）：放在状态徽标左侧、远离 ✕，防误触；内容仍只读。 */}
           {canCancel && onCancel && (
             <button

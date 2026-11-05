@@ -934,3 +934,54 @@ describe('dsh todo/write 归一化', () => {
     expect((evt as { todos: Array<{ content: string }> }).todos).toEqual([{ content: '留下', status: 'pending' }]);
   });
 });
+
+/**
+ * `compaction/start|end` → `compactionStart` / `compactionEnd` 归一化（2026-11-05 接线）。
+ *
+ * 这两条此前与 `compaction/summary|prune` 一起整族登记静默：手动 `/compact` 的卡由
+ * `compact()` 按命令回执收，看起来没问题；但**引擎自动压缩**（阈值触发，没有 RPC
+ * 回执面）因此对用户完全不可见 —— 上下文占用凭空下降、对话流没有任何记录。
+ *
+ * 归属靠 `sourceCommandId`：有值 = 手动 `/compact`（卡按命令回执收，事件侧跳过），
+ * 无值 = 自动压缩（卡只能由事件驱动）。缺 compactionId = 协议漂移 → unknown 记账。
+ */
+describe('dsh compaction 事件归一化', () => {
+  const frame = (type: 'compaction/start' | 'compaction/end', seq: number, data: unknown): Record<string, unknown> => ({
+    type: 'event',
+    event: { type, seq, time: seq + 1, data },
+  });
+
+  it('★ 自动压缩（无 sourceCommandId）：start/end 归一且不带该键', () => {
+    const start = normalizeFollowItem('ses1', frame('compaction/start', 21, { compactionId: 'automatic-1', turn: null }));
+    expect(start).toEqual({ kind: 'compactionStart', sessionId: 'ses1', compactionId: 'automatic-1', seq: 21, time: 22 });
+    expect(start).not.toHaveProperty('sourceCommandId');
+    const end = normalizeFollowItem('ses1', frame('compaction/end', 23, { compactionId: 'automatic-1', turn: null }));
+    expect(end).toEqual({ kind: 'compactionEnd', sessionId: 'ses1', compactionId: 'automatic-1', seq: 23, time: 24 });
+  });
+
+  it('★ 手动 /compact 的事件带 sourceCommandId（卡由命令回执收，事件侧据此跳过）', () => {
+    expect(normalizeFollowItem('ses1', frame('compaction/start', 9, { compactionId: 'compact-1', sourceCommandId: 'cmd-7', turn: null })))
+      .toEqual({ kind: 'compactionStart', sessionId: 'ses1', compactionId: 'compact-1', sourceCommandId: 'cmd-7', seq: 9, time: 10 });
+  });
+
+  it('★ 失败帧的 error 原样透传（卡面原因，契约 349）', () => {
+    expect(normalizeFollowItem('ses1', frame('compaction/end', 24, { compactionId: 'c1', turn: null, error: 'This operation was aborted' })))
+      .toEqual({ kind: 'compactionEnd', sessionId: 'ses1', compactionId: 'c1', error: 'This operation was aborted', seq: 24, time: 25 });
+  });
+
+  it('★ 缺 compactionId = 协议漂移 → unknown 记账，不静默吞', () => {
+    for (const type of ['compaction/start', 'compaction/end'] as const) {
+      expect(normalizeFollowItem('ses1', frame(type, 5, { turn: null }))).toMatchObject({
+        kind: 'unknown',
+        frameType: `event:${type}:no-compactionId`,
+      });
+    }
+  });
+
+  it('summary / prune 仍静默（无用户面：整段摘要正文 + 剪枝审计）', () => {
+    expect(normalizeFollowItem('ses1', frame('compaction/start', 6, { compactionId: 'c2' }))).toMatchObject({ kind: 'compactionStart' });
+    for (const type of ['compaction/summary', 'compaction/prune'] as const) {
+      expect(normalizeFollowItem('ses1', { type: 'event', event: { type, seq: 7, time: 8, data: {} } })).toBeNull();
+    }
+  });
+});

@@ -80,8 +80,15 @@ function dispatchFrame(seq: number, callId: string, description: string, prompt:
 }
 
 /** `subagent/catalog` 创建事实（载荷无 callId —— 这正是要缝合的缺口）。 */
-function catalogFrame(seq: number, childId: string, label: string, mode = 'continuable'): Record<string, unknown> {
-  return wire('subagent/catalog', seq, { version: 0, childId, childCreatedAt: 1790752580562, mode, label });
+function catalogFrame(seq: number, childId: string, label: string, mode = 'continuable', name?: string): Record<string, unknown> {
+  return wire('subagent/catalog', seq, {
+    version: name === undefined ? 0 : 3,
+    childId,
+    childCreatedAt: 1790752580562,
+    mode,
+    label,
+    ...(name === undefined ? {} : { name }),
+  });
 }
 
 /** `tool/result`（v4 一等工具消息）。 */
@@ -169,6 +176,34 @@ describe('dsh 子代理任务卡', () => {
     ]);
   });
 
+  it('★ 0.2.2-alpha.3：回执是名字不是 childId —— 账本按 catalog childId 登记/结算，卡面带 name', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(dispatchFrame(2, 'call-a', 'Map v2 event system', 'recon'));
+    // v3 catalog：childId 仍是权威寻址键，name 是同级唯一展示名。
+    h.feed(catalogFrame(3, CHILD_A, 'Map v2 event system', 'continuable', 'agent-1'));
+    // 新版回执 = `started subagent <name>`（不是 UUID）。旧实现会把 `agent-1`
+    // 当 childId 登记 → 结算按真 childId 永远结不掉（backgroundPending 恒真）。
+    h.feed(resultFrame(4, 'call-a', 'started subagent agent-1'));
+
+    expect(bgStatus(h.events).map((e) => [e.change, e.alive, e.pending, e.title])).toEqual([
+      ['started', 1, 0, 'Map v2 event system'],
+    ]);
+    // 认领帧把 name 落到卡面（折叠层保活，后续 model/stats 帧不擦）。
+    expect(upserts(h.events).some((c) => c.content?.subagent?.name === 'agent-1')).toBe(true);
+    h.feed(wire('turn/end', 5, { turn: 1, reason: 'completed' }));
+    const ended = h.events.find((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    expect(ended?.backgroundPending).toBe(true);
+
+    // 结算通知的 senderSessionId 仍是 childId（宿主只把 subject 换成了名字）。
+    const summary = 'Background subagent agent-1 finished and will do no further work unless you send it more.';
+    h.feed(settledFrame(6, CHILD_A, summary, 'done'));
+    expect(bgStatus(h.events).map((e) => [e.change, e.alive, e.pending])).toEqual([
+      ['started', 1, 0],
+      ['terminated', 0, 0],
+    ]);
+  });
+
   it('★ 结算通知丢失：子会话 turn/end 宽限后只结清后台计数，不伪造卡片完成', async () => {
     vi.useFakeTimers();
     try {
@@ -235,6 +270,17 @@ describe('dsh 子代理任务卡', () => {
     expect(upserts(h.events).some((c) => c.status === 'completed')).toBe(false);
   });
 
+  it('★ 回执先到（旧 UUID 形态）后 catalog 迟到：账本只登记一次（不重复 upsert/刷日志）', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(dispatchFrame(2, 'call-a', 'Late catalog', 'recon'));
+    // 旧版回执先到：catalog 未认领 → UUID 形态兼容兜底登记。
+    h.feed(resultFrame(3, 'call-a', `started subagent ${CHILD_A}`));
+    // catalog 迟到：认领点再次登记同一 childId → 必须被「已在册」守卫吞掉。
+    h.feed(catalogFrame(4, CHILD_A, 'Late catalog'));
+    expect(bgStatus(h.events).filter((e) => e.change === 'started')).toHaveLength(1);
+  });
+
   it('★ 宽限内子会话续跑：turn/start 撤销兜底，下一回合终态重新武装', async () => {
     vi.useFakeTimers();
     try {
@@ -287,10 +333,12 @@ describe('dsh 子代理任务卡', () => {
     h.feed(wire('turn/start', 1, { turn: 1 }));
     h.feed(dispatchFrame(2, 'call-a', 'Fast review', 'recon'));
     h.feed(catalogFrame(3, CHILD_A, 'Fast review'));
+    // 账本在 catalog 认领点登记（权威 childId）—— 子会话先收尾时进入 5s 宽限。
     feedChild(CHILD_A, wire('turn/end', 4, { turn: 1, reason: 'completed' }));
+    expect(bgStatus(h.events).map((e) => [e.change, e.alive])).toEqual([['started', 1]]);
+    // 迟到回执（token = UUID）不得再登记第二笔：账本已认领（view 在场）→ 兜底分支跳过。
     h.feed(resultFrame(5, 'call-a', `started subagent ${CHILD_A}`));
-
-    expect(bgStatus(h.events)).toEqual([]);
+    expect(bgStatus(h.events).map((e) => [e.change, e.alive])).toEqual([['started', 1]]);
   });
 
   it('★ 结算通知收卡：终态 + 子代理正文落入 content.text（剥掉宿主信封）', () => {
@@ -368,7 +416,8 @@ describe('dsh 子代理任务卡', () => {
   it('控制面工具（send_message / list_agents / interrupt_agent）不铸造成任务卡', () => {
     const h = makeAdapter();
     h.feed(wire('turn/start', 1, { turn: 1 }));
-    h.feed(wire('tool/call', 2, { turn: 1, step: 1, callId: 'call-s', name: 'send_message', arguments: '{"agent_id":"x","message":"hi"}' }));
+    // 0.2.2-alpha.3 起 send_message / interrupt_agent 的寻址参数是 `agent`（不再是 `agent_id`）。
+    h.feed(wire('tool/call', 2, { turn: 1, step: 1, callId: 'call-s', name: 'send_message', arguments: '{"agent":"x","message":"hi"}' }));
     h.feed(wire('tool/call', 3, { turn: 1, step: 1, callId: 'call-l', name: 'list_agents', arguments: '{}' }));
 
     expect(upserts(h.events).every((c) => c.toolKind !== 'task')).toBe(true);

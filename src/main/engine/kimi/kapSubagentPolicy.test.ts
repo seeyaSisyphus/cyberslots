@@ -13,7 +13,6 @@ function input(over: Partial<KapSubagentPolicyInput> = {}): KapSubagentPolicyInp
     swarmRole: 'child',
     parentCardTaken: false,
     knownParentTool: true,
-    legacy: false,
     ...over,
   };
 }
@@ -67,31 +66,6 @@ describe('kapSubagentPolicy 五类边界（唯一判定源）', () => {
       reason: 'nested',
     });
     expect(result.parentToolCallId).toBeUndefined();
-  });
-
-  it('旧引擎无 parentToolCallId → independent(legacy-no-parent)；旧引擎有父调用保留 adopt', () => {
-    const legacyNoParent = decideSubagentPlacement(
-      input({ legacy: true, parentToolCallId: undefined, parentFrameAgentId: undefined, knownParentTool: false }),
-    );
-    expect(legacyNoParent).toMatchObject({
-      placement: 'independent',
-      toolCallId: 'subagent:child-1',
-      reason: 'legacy-no-parent',
-    });
-
-    const legacyUnknown = decideSubagentPlacement(
-      input({ legacy: true, parentFrameAgentId: undefined, knownParentTool: false }),
-    );
-    expect(legacyUnknown).toMatchObject({ placement: 'independent', reason: 'legacy-no-parent' });
-
-    const legacyAdopt = decideSubagentPlacement(
-      input({ legacy: true, parentFrameAgentId: undefined, taskDetached: true }),
-    );
-    expect(legacyAdopt).toMatchObject({
-      placement: 'merge-parent',
-      toolCallId: 'tc-parent',
-      reason: 'background-child',
-    });
   });
 
   it('同父第二子代理 parentCardTaken → independent(parent-taken)', () => {

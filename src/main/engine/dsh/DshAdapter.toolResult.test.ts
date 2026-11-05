@@ -152,4 +152,42 @@ describe('dsh 工具卡对账（session-format v4）', () => {
     const failed = upserts(h.events).filter((c) => c.status === 'failed');
     expect(failed.map((c) => c.toolCallId)).toEqual(['call-x', 'call-y']);
   });
+
+  it('★ apply_patch 的 presentationMeta.diffs → content.diff（首份）+ locations（全部路径）', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(
+      wire('tool/call', 2, {
+        turn: 1,
+        step: 1,
+        callId: 'call-p',
+        name: 'apply_patch',
+        arguments: JSON.stringify({ input: '*** Begin Patch\n*** Update File: a.ts\n*** End Patch' }),
+      }),
+    );
+    h.feed(
+      wire('tool/result', 3, {
+        turn: 1,
+        step: 1,
+        meta: {
+          diffs: [
+            { path: 'a.ts', oldText: 'old', newText: 'new' },
+            { path: 'b.ts', oldText: 'x', newText: 'y' },
+          ],
+          stopped: false,
+        },
+        message: {
+          id: 'res-3',
+          role: 'tool',
+          source: { kind: 'tool', callId: 'call-p' },
+          toolCallId: 'call-p',
+          content: [{ type: 'text', text: 'applied' }],
+        },
+      }),
+    );
+    const settled = upserts(h.events).find((c) => c.toolCallId === 'call-p' && c.status === 'completed');
+    expect(settled?.content?.diff).toEqual({ path: 'a.ts', oldText: 'old', newText: 'new' });
+    // 全部路径进 locations → 变更归因（fileMutationRisk 的 mutationPathsForEvent）能逐文件认领。
+    expect(settled?.locations).toEqual(['a.ts', 'b.ts']);
+  });
 });

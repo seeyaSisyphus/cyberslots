@@ -6,7 +6,8 @@
  *    Worked for 的 items 里还套着各阶段的 turn_end —— 只剔顶层会漏，赛马/只读流
  *    展开外层时会重新看到统计行）；
  *  - `streamItemKey` / `streamItemEqual` / `renderItemEqual`：按身份比较、有疑判不等
- *    （契约 315 的 memo 身份语义，锚点另见 mobile StreamItems.memo.test.tsx）。
+ *    （契约 315 的 memo 身份语义，锚点另见 mobile StreamItems.memo.test.tsx）；
+ *    `holdOpen` 必须参与比较（契约 515：封口翻转不被 memo 吞掉）。
  *
  * 能红自检（已执行一次并还原）：把 `buildRenderItems` 里的 `strip` 改成只
  * `filter` 顶层、不递归 `.map` → 本文件「递归」用例必红。

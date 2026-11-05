@@ -45,9 +45,32 @@ function dshFileEdit(name: string, args: Args): DshFileEdit | undefined {
       return write(args);
     case 'str_replace_editor':
       return strReplaceEditor(args);
+    case 'apply_patch':
+      return applyPatch(args);
     default:
       return undefined;
   }
+}
+
+/**
+ * `apply_patch` 的入参是**一整段 patch 文本**（`*** Begin Patch` … `*** End Patch`），
+ * 路径藏在 `*** Add|Update|Delete File:` / `*** Move to:` 头行里。这里只做**路径**
+ * 提取（卡面 locations + 变更归因）；逐文件 old/new 正文由官方 `presentationMeta.diffs`
+ * 在结果帧补齐（见 DshAdapter 的 toolResult）。提取失败只返回空对象 —— 不猜路径，
+ * 卡面仍以 patch 原文展示。
+ */
+function applyPatch(args: Args): DshFileEdit {
+  const input = stringOf(args?.input);
+  if (!input) return {};
+  const paths: string[] = [];
+  for (const line of input.split(/\r?\n/)) {
+    const m = /^\*\*\* (?:Add|Update|Delete) File:\s*(.+)$/.exec(line)
+      ?? /^\*\*\* Move to:\s*(.+)$/.exec(line);
+    const path = m?.[1]?.trim();
+    if (path) paths.push(path);
+  }
+  const unique = [...new Set(paths)];
+  return unique.length ? { locations: unique } : {};
 }
 
 function edit(args: Args): DshFileEdit {

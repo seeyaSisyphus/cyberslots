@@ -399,14 +399,11 @@ export type TranscriptOp =
   | { op: 'meta.merge'; meta: TranscriptMetaMerge }
   | { op: 'items.remove'; ids: string[] };
 
-/** P 的 transcript 信封顶层还带会话 journal 字段；H 没有。两者都不作 watermark。 */
+/** 2.5 transcript 信封：无顶层 seq/epoch/volatile；逐 agent seq 在 payload 内。 */
 export interface TranscriptFrameEnvelope {
   type: 'transcript.reset' | 'transcript.ops';
   session_id: string;
   timestamp?: string;
-  seq?: number;
-  epoch?: string;
-  volatile?: boolean;
 }
 
 export interface TranscriptResetFrame extends TranscriptFrameEnvelope {

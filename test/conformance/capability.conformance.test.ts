@@ -31,6 +31,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
 import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
 import { DshAdapter } from '../../src/main/engine/dsh/DshAdapter';
+import type { DshNormalizedEvent } from '../../src/main/engine/dsh/protocol';
 import { KimiKapAdapter } from '../../src/main/engine/kimi/KimiKapAdapter';
 import { OmpAdapter } from '../../src/main/engine/omp/OmpAdapter';
 import { OpencodeAdapter } from '../../src/main/engine/opencode/OpencodeAdapter';
@@ -664,7 +665,9 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
  * omp → `omp/OmpAdapter.test.ts`（compact 命令回执 → 压缩卡）；
  * codex → `CodexAdapter.ts` compact() 的 thread/compact/start（端到端待真机，锚点见 capability.anchors）；
  * dsh → 真机实测（隔离 DSH_HOME 起 `dsh web`，带「未注册命令」对照）`commands/execute /compact`
- *   → `{kind:'success',text:'No compactable history yet.'}`；此处按 wire 面打桩覆盖三条路径。
+ *   → `{kind:'success',text:'No compactable history yet.'}`；此处按 wire 面打桩覆盖四条路径
+ *   （成功 / 未注册 / busy / noop）。命令通道**没有 surface 帧**（`compaction/*` 是
+ *   log-only），压缩卡由适配器自己起/收 —— 与其它引擎同一条「进度卡」契约。
  */
 describe('conformance · 压缩（compact 的进度卡与水位回流）', () => {
   afterEach(() => vi.unstubAllGlobals());
@@ -689,24 +692,64 @@ describe('conformance · 压缩（compact 的进度卡与水位回流）', () =>
   });
 
   it('dsh：/compact 经 commands/execute 发出（成功即结束；未注册与 busy 各有明确文案）', async () => {
-    // 路径 1：成功（引擎回 kind:'success'，如真实会话的 "No compactable history yet."）
-    // 同时断言**水位回流**：压缩后必须补发 usage.update（follow 的 projections 只在
-    // 快照里给、无实时推送，不主动取一次环会一直停在压缩前读数 → 用户以为没压成功）。
-    const ok = makeDshCompact({ matched: true, ok: true, text: 'Compaction finished.' }, { projectedTokens: 14_554, contextWindow: 1_000_000 });
+    // 路径 1：成功（引擎回 kind:'success'）—— 同时断言**压缩卡闭合**（契约 349：
+    // 命令通道没有任何 surface 帧，卡只能由适配器自己起/收）与**水位回流**：压缩后
+    // 必须补发 usage.update（follow 的 projections 只在快照里给、无实时推送，不主动
+    // 取一次环会一直停在压缩前读数 → 用户以为没压成功）。
+    const ok = makeDshCompact(
+      { matched: true, ok: true, text: 'Compacted 42 history items (~120000 tokens).' },
+      { projectedTokens: 14_554, contextWindow: 1_000_000 },
+    );
     await expect(ok.adapter.compact()).resolves.toBeUndefined();
     expect(ok.lines).toEqual(['/compact']);
     expect(of(ok.events, 'usage.update').at(-1)).toMatchObject({ used: 14_554, size: 1_000_000 });
+    const okCards = of(ok.events, 'tool.upsert').filter((u) => u.toolKind === 'compact');
+    expect(okCards.map((c) => c.status)).toEqual(['in_progress', 'completed']);
+    // 两帧必须同一张卡（不同 id = 正文里落两张）。
+    expect(new Set(okCards.map((c) => c.toolCallId)).size).toBe(1);
     await ok.adapter.dispose();
 
-    // 路径 2：未注册（minimal preset 未挂载 command-compact → ok:true 且无 result）
+    // 路径 2：未注册（minimal preset 未挂载 command-compact → ok:true 且无 result）。
+    // 卡面照样收 failed（「点了没反应」不可接受），错误同时上抛给 UI。
     const miss = makeDshCompact({ matched: false });
     await expect(miss.adapter.compact()).rejects.toThrow(/未挂载 \/compact|no \/compact/);
+    expect(of(miss.events, 'tool.upsert').filter((u) => u.toolKind === 'compact').at(-1)?.status).toBe('failed');
     await miss.adapter.dispose();
 
-    // 路径 3：引擎拒绝（占用中）—— 文案由引擎给出，原样上抛
+    // 路径 3：引擎拒绝（占用中）—— 文案由引擎给出，原样上抛，并原样进卡面 title。
     const busy = makeDshCompact({ matched: true, ok: false, text: 'Compaction is unavailable because this process has an active compaction, or the agent is not idle.' });
     await expect(busy.adapter.compact()).rejects.toThrow(/active compaction/);
+    const busyCard = of(busy.events, 'tool.upsert').filter((u) => u.toolKind === 'compact').at(-1);
+    expect(busyCard?.status).toBe('failed');
+    expect(busyCard?.title).toMatch(/active compaction/);
     await busy.adapter.dispose();
+
+    // 路径 4：noop（引擎成功回执 = 无可压缩历史）→ 灰卡「未发生压缩」，不冒认成功。
+    const noop = makeDshCompact({ matched: true, ok: true, text: 'No compactable history yet.' });
+    await expect(noop.adapter.compact()).resolves.toBeUndefined();
+    expect(of(noop.events, 'tool.upsert').filter((u) => u.toolKind === 'compact').map((c) => c.status)).toEqual([
+      'in_progress',
+      'canceled',
+    ]);
+    await noop.adapter.dispose();
+
+    // 路径 5：**引擎自动压缩**（阈值触发，无 RPC 回执面）—— 事件对是唯一可见性来源：
+    // start 起卡、end 收 completed（`isAuto` 前缀）。这条此前整族静默，用户只看到
+    // 占用凭空下降、对话流没有任何记录。
+    const auto = makeDshCompact({ matched: true }, { projectedTokens: 1_000, contextWindow: 1_000_000 });
+    const feed = (auto.adapter as unknown as { onEvent(e: DshNormalizedEvent): void }).onEvent.bind(auto.adapter);
+    feed({ kind: 'compactionStart', sessionId: 'ses1', compactionId: 'automatic-1' });
+    feed({ kind: 'compactionEnd', sessionId: 'ses1', compactionId: 'automatic-1' });
+    await vi.waitFor(() =>
+      expect(
+        of(auto.events, 'tool.upsert').filter((u) => u.toolKind === 'compact').map((c) => c.status),
+      ).toEqual(['in_progress', 'completed']),
+    );
+    // 手动路径的事件带 sourceCommandId —— 不得再建第二张卡（卡由命令回执收）。
+    feed({ kind: 'compactionStart', sessionId: 'ses1', compactionId: 'compact-1', sourceCommandId: 'cmd-7' });
+    feed({ kind: 'compactionEnd', sessionId: 'ses1', compactionId: 'compact-1', sourceCommandId: 'cmd-7' });
+    expect(of(auto.events, 'tool.upsert').filter((u) => u.toolKind === 'compact')).toHaveLength(2);
+    await auto.adapter.dispose();
   });
 
   it('omp：compact 命令回执 → 压缩卡（in_progress → completed，绝不冒认成功）', async () => {

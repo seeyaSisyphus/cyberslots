@@ -11,7 +11,10 @@
  * `--version` 报的是 Electron 自身版本（44.5.1 / 旧版 33.x），绝不能当 Node 版本。
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 // 闸口只跑 `node --version`；按命令名回造版本号，避免真 spawn。
 vi.mock('../spawnProbe', () => ({
@@ -31,7 +34,7 @@ function probeVersion(spec: { command: string; env?: NodeJS.ProcessEnv }): strin
   return spec.command.replace(/^node-/, 'v');
 }
 
-import { assertDshNodeRuntime } from './resolveDsh';
+import { assertDshNodeRuntime, resolveDshCliForUpdate } from './resolveDsh';
 
 describe('assertDshNodeRuntime · 源码树 Node 下限 = 24.9', () => {
   it('24.9 与更高版本放行', async () => {
@@ -57,5 +60,59 @@ describe('assertDshNodeRuntime · 源码树 Node 下限 = 24.9', () => {
     await expect(
       assertDshNodeRuntime('electron-33', { ...process.env, ELECTRON_RUN_AS_NODE: '1' }),
     ).rejects.toThrow(/20\.18/);
+  });
+});
+
+describe('resolveDshCliForUpdate · 升级锚定的形态判定', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+  const temp = (): string => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-update-resolve-'));
+    dirs.push(dir);
+    return dir;
+  };
+
+  it.skipIf(process.platform === 'win32')('★ POSIX npm bin 符号链接：realpath 后归 npm（不是 native）', () => {
+    const root = temp();
+    const binJs = join(root, 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
+    mkdirSync(dirname(binJs), { recursive: true });
+    writeFileSync(binJs, '#!/usr/bin/env node\n');
+    const link = join(root, 'bin', 'dsh');
+    mkdirSync(dirname(link), { recursive: true });
+    symlinkSync(binJs, link);
+    const resolved = resolveDshCliForUpdate({ cliPath: link });
+    expect(resolved.installType).toBe('npm');
+    expect(resolved.command).toBe(binJs);
+  });
+
+  it('原生可执行：不在 node_modules 布局 → native（不误当 npm 升级）', () => {
+    const root = temp();
+    const exe = join(root, 'bin', 'dsh');
+    mkdirSync(dirname(exe), { recursive: true });
+    writeFileSync(exe, 'binary');
+    const resolved = resolveDshCliForUpdate({ cliPath: exe });
+    expect(resolved.installType).toBe('native');
+  });
+
+  it('★ 源码树：node + bin.ts，installType=native（编排层判「源码检出」不代管）', () => {
+    const root = temp();
+    const binTs = join(root, 'apps', 'cli', 'src', 'bin.ts');
+    mkdirSync(dirname(binTs), { recursive: true });
+    writeFileSync(binTs, '// entry\n');
+    const resolved = resolveDshCliForUpdate({ sourceDir: root });
+    expect(resolved.installType).toBe('native');
+    expect(resolved.args).toEqual(['--import', 'tsx/esm', binTs]);
+    expect(/node(\.exe)?$/i.test(resolved.command) || resolved.command === process.execPath).toBe(true);
+  });
+
+  it('PATH 兜底：裸命令名 + path 形态（交给 shim 反查 npm 全局根）', () => {
+    expect(resolveDshCliForUpdate({})).toEqual({
+      command: 'dsh',
+      args: [],
+      installType: 'path',
+      shell: true,
+    });
   });
 });

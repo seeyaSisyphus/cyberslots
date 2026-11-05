@@ -1550,6 +1550,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           memberTaskPrompt: taskExecView?.taskPrompt,
         })}
         taskId={msg.id}
+        name={legacyBatch ? undefined : sub?.name}
         closed={!active}
         canCancel={canCancel}
         cancelBusy={cancelBusy || cancelRequested}

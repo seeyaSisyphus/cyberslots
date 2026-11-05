@@ -19,6 +19,7 @@ import { CompactionCard } from './CompactionCard';
 import { ReviewCard } from './ReviewCard';
 import { SkillProposalCard } from './SkillProposalCard';
 import { RowIconSlot } from './RowIconSlot';
+import { SubagentNameBadge } from './SubagentNameBadge';
 import { SystemMessageItem } from './SystemMessageItem';
 import { Collapsible } from './stream/leaves/Collapsible';
 import { MdCode } from './stream/leaves/MdCode';
@@ -196,7 +197,7 @@ function useRetryCountdown(nextAt?: number): number {
 
 function ErrorCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'error' }>; sessionId: string }): JSX.Element {
   const t = useT();
-  const sendPromptTo = useChatStore((s) => s.sendPromptTo);
+  const continueTurn = useChatStore((s) => s.continueTurn);
   const cancelTurnRetry = useChatStore((s) => s.cancelTurnRetry);
   const retry = msg.retry;
   const countdown = useRetryCountdown(retry?.nextAt);
@@ -343,7 +344,7 @@ function ErrorCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'e
               {t('errorRetryExhausted', { n: String(maxAttempts) })}
             </span>
             <button
-              onClick={() => void sendPromptTo(sessionId, '继续').catch(() => undefined)}
+              onClick={() => void continueTurn(sessionId)}
               className="inline-flex items-center gap-1 rounded-full border border-err/30 px-2.5 py-1 text-err transition hover:bg-err/10"
             >
               <RotateCcw size={12} />
@@ -1165,6 +1166,8 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
           {active && !wait && <AgentOrbitRing />}
         </span>
         <span className="min-w-0 flex-1 truncate text-ui text-ink">{legacyBatch ? legacyMembers.join(' · ') : msg.title || t('subagentTask')}</span>
+        {/* 子代理名（dsh catalog v3）：条件与样式收在叶子件里（arch-budget 棘轮）。 */}
+        <SubagentNameBadge name={sub?.name} legacy={legacyBatch} />
         {/* 类别徽标：子代理类型（Explore/Reviewer/…），无 agentType 的旧卡零变化。 */}
         {!legacyBatch && roleBadge && <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">{roleBadge.icon} {roleBadge.label}</span>}
         {!legacyBatch && modelBadge &&

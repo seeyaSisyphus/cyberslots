@@ -152,9 +152,21 @@ export function ContextRing({
   );
 }
 
-function EffortSlider({ index, count, onSelect }: { index: number; count: number; onSelect: (i: number) => void }): JSX.Element {
+function EffortSlider({ index, count, onSelect, value }: { index: number; count: number; onSelect: (i: number) => void; value?: string }): JSX.Element {
   const trackRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);
+  
+  // 单档位：不渲染滑轨，显示灰色提示文字
+  if (count === 1) {
+    return (
+      <div className="mt-3 rounded-lg border border-line bg-bg-hover px-3 py-2">
+        <p className="text-[11px] text-ink-faint">
+          该模型只有一个思考深度{value ?? ''}
+        </p>
+      </div>
+    );
+  }
+
   const steps = Math.max(1, count - 1);
   const safeIndex = Math.max(0, Math.min(steps, index));
   const safeRatio = safeIndex / steps;
@@ -247,7 +259,6 @@ export function EffortPicker({
   useBackIntercept(open, () => setOpen(false), { modal: 'effort-picker' });
   if (!runtime?.thinking) return null;
   const available = runtime.thinking.available.filter(Boolean);
-  if (available.length < 2) return null;
   const current = runtime.thinking.current;
   const followDefault = !current || !available.includes(current);
   const index = followDefault ? 0 : available.indexOf(current);
@@ -329,7 +340,7 @@ export function EffortPicker({
             <div className="mb-3 flex items-center">
               <span className="text-[12px] font-medium text-ink">{label}</span>
             </div>
-            <EffortSlider index={index} count={available.length} onSelect={select} />
+            <EffortSlider index={index} count={available.length} onSelect={select} value={current ?? ''} />
             <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
               {allLabels ? (
                 available.map((e, i) => (

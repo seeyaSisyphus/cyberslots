@@ -313,7 +313,7 @@ async function driveHydratingDsh(): Promise<Probe & { urls: string[]; preSettle:
       arguments: JSON.stringify({ description: '调研', prompt: '调研方案' }),
     }),
   );
-  feed(dshWire('subagent/catalog', 3, { version: 0, childId: 'child-1', childCreatedAt: 1, mode: 'continuable', label: '调研' }));
+  feed(dshWire('subagent/catalog', 3, { version: 3, childId: 'child-1', childCreatedAt: 1, mode: 'continuable', label: '调研', name: 'reviewer' }));
   feed(
     dshWire('tool/result', 4, {
       turn: 1,
@@ -323,7 +323,7 @@ async function driveHydratingDsh(): Promise<Probe & { urls: string[]; preSettle:
         role: 'tool',
         source: { kind: 'tool', callId: 'c1' },
         toolCallId: 'c1',
-        content: [{ type: 'text', text: 'started subagent child-1' }],
+        content: [{ type: 'text', text: 'started subagent reviewer' }],
       },
     }),
   );
@@ -1197,6 +1197,9 @@ describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
     expect(sub.model).toBe('deepseek-official/deepseek-flash');
     expect(sub.modelSource).toBe('engine');
     cover('dsh.model');
+    // v3 catalog 的同级唯一名字（0.2.2-alpha.3 起）：父流上唯一可得的实例身份。
+    expect(sub.name).toBe('reviewer');
+    cover('dsh.name');
     expect((sub.stats as Json).totalTokens).toBe(623);
     cover('dsh.stats');
     // 分派判据 `toolKind:'task'` 由本节末的源码级正锚点钉死（content 上没有该键）。
@@ -1241,7 +1244,7 @@ describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
     expect(/stats:\s*\{\s*totalTokens:\s*detail\.totalTokens\s*\}/.test(src)).toBe(true);
   });
 
-  it('★ 穷举：字段表 6 引擎 × 8 字段无空格，且与面级 native 集合一致', () => {
+  it('★ 穷举：字段表 6 引擎 × 9 字段无空格，且与面级 native 集合一致', () => {
     for (const e of ENGINES) {
       for (const f of SUBAGENT_CARD_FIELD_IDS) {
         expect(SUBAGENT_CARD_FIELDS[e][f], `${e}.${f} 无声明`).toBeTruthy();

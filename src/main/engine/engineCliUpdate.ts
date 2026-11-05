@@ -2,17 +2,18 @@
  * engineCliUpdate — 引擎 CLI「版本检测 + 一键升级已装引擎」的主进程唯一实现。
  *
  * ## 覆盖范围（重要）
- * 覆盖**已发布稳定版**的引擎：kimi / codex / opencode / omp / claude / pi。按安装形态分流：
+ * 覆盖：kimi / codex / opencode / omp / claude / pi / qoder / **dsh（仅 npm 全局形态）**。
+ * 按安装形态分流：
  *   · npm 全局根 → 本程序锚定后执行 npm 安装；
  *   · 原生安装 / 只能经 PATH 解析 → **委托引擎自带更新器**（omp `update`、
  *     claude `update`、opencode `upgrade`、codex `update`、kimi `upgrade --yes`）。
  *     不另造安装点、不代管安装/卸载/频道切换，只在用户显式点击后执行。
- * 刻意**不纳入**：
- *   · **dsh** —— 尚未发布稳定版（npm 上仍是 rc），且用户常以源码树形态运行自己的
- *     git checkout（`settings.dshSourceDir`）。对 rc 包做「一键升到 latest」＝ 替用户
- *     追预发布通道；而源码树形态下升全局包是假动作，代管用户检出更越过了本项目
- *     「永不写用户领地」的红线。见 ENGINE_CLI_SPECS 内注释。
- * dsh 的设置页快照 / 版本展示 / 各自的版本闸门照常工作，只是不提供升级动作。
+ * dsh 的两条特殊边界：
+ *   · **只走 `next` 通道**：dsh 仍是 rc，npm `latest` 反而停在更旧的 rc；spec 声明
+ *     `distTag:'next'`，安装目标钉到本次查到的版本，绝不降级；
+ *   · **源码树形态不代管**：`settings.dshSourceDir` 生效时 resolver 返回 node+bin.ts，
+ *     编排层按「自定义 JS 入口（源码检出）」判 unmanaged —— 升全局包是假动作，
+ *     代管用户 git 检出越过「永不写用户领地」红线。
  *
  * ## 为什么需要它
  * 本程序早就有版本探测（`cliVersionProbe` / `engineConfigs`）与**以版本为闸的能力门**
@@ -102,6 +103,7 @@ import { resolveOmpCli, lastOmpVersionError } from './ompShared/resolveOmp';
 import { PI_NPM_PACKAGE, resolvePiCli } from './pi/resolvePi';
 import { QODER_NPM_PACKAGE, resolveQoderCli } from './qoder/resolveQoder';
 import { resolveOpencodeCli } from './opencode/resolveOpencode';
+import { resolveDshCliForUpdate } from './dsh/resolveDsh';
 import type { EngineCliPlanReading } from './engineCliReadings';
 
 // --------------------------------------------------------------- 引擎声明表
@@ -186,6 +188,13 @@ interface EngineCliSpec {
   /** 声明的 npm 包名。锚定失败（PATH shim 形态）时用于兜底定位，并用于取 latest。
    *  原生安装引擎为 undefined —— 它一律不可自动升级。 */
   npmPackage?: string;
+  /** npm registry 的 dist-tag（缺省 `latest`）。dsh 的 rc 发布在 `next`，而 `latest`
+   *  反而停在更旧的 rc —— 用 latest 会得到「已领先/无更新」的假结论。 */
+  distTag?: string;
+  /** npm 11.19+ 的 install 脚本放行清单（顶层包名自动包含）。dsh 的传递原生依赖
+   *  （node-pty / koffi / subprocess helper 等）必须列全，否则升级 bump 到它们时
+   *  安装脚本被拦，装出一个「包在但跑不起来」的壳。 */
+  allowScripts?: readonly string[];
   /** 解析当前生效的 CLI 启动形态（**不 spawn**，纯路径判定）。 */
   resolve: (settings: AppSettings) => ResolvedSpec;
   /** 原生/PATH 形态的委托更新器（npm 全局形态仍走 npm，不用它）。 */
@@ -330,15 +339,26 @@ const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
       manualPattern: /please upgrade manually|update manually|updates are disabled/i,
     },
   },
-  // dsh **刻意不纳入**：尚未发布稳定版（本机 npm 上是 0.1.1-rc.2 / 上游 latest 仍是
-  // 0.2.0-rc.2 这类 rc），且用户常以源码树形态运行（settings.dshSourceDir 指向自己的
-  // git checkout，版本读的是源码树的 package.json）。
-  // 两条理由各自都足以排除自动升级：
-  //   · 对 rc 包做「一键升级到 latest」＝ 让程序替用户追预发布通道，语义不稳；
-  //   · 源码树形态下升全局包是**假动作**（版本读数根本不变），而「代管用户的 git 检出」
-  //     越过了本项目「永不写用户领地」的红线（同 ~/.codex、~/.claude 的处理）。
-  // dsh 自身的版本闸门（assertDshProtocolVersion / dshNativeHandoverRefusal）与设置页
-  // 的 CLI 路径 / 源码目录覆盖照常工作 —— 只是不提供自动升级动作。
+  // dsh：只对 **npm 全局形态**提供升级，且只走 `next` 通道。
+  //   · 源码树形态（settings.dshSourceDir 指向用户的 git checkout）仍**不代管**：
+  //     resolver 返回 node + bin.ts，编排层按「自定义 JS 入口（源码检出）」判
+  //     unmanaged —— 升全局包在源码树形态下是假动作，代管用户检出越过红线；
+  //   · rc 频道：npm `latest` 反而停在更旧的 rc，真正的发布在 `next`（distTag）；
+  //     安装目标钉到本次查到的 next 版本，`versionState` 已保证绝不降级；
+  //   · `allowScripts` 必须覆盖 dsh 的传递原生依赖（见字段注释）。
+  dsh: {
+    npmPackage: '@deepseek-ai/dsh',
+    distTag: 'next',
+    allowScripts: [
+      '@deepseek-ai/dsh-subprocess-local',
+      'koffi',
+      'node-pty',
+      '@google/genai',
+      'protobufjs',
+    ],
+    resolve: (settings) =>
+      resolveDshCliForUpdate({ cliPath: settings.dshCliPath, sourceDir: settings.dshSourceDir }),
+  },
 };
 
 // ------------------------------------------------------------- 锚定（核心）
@@ -635,7 +655,7 @@ function registryUrl(packageName: string): string {
   return `${base}/${path}`;
 }
 
-async function fetchLatest(packageName: string): Promise<string | undefined> {
+async function fetchLatest(packageName: string, tag: string): Promise<string | undefined> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), LATEST_TIMEOUT_MS);
   try {
@@ -644,8 +664,8 @@ async function fetchLatest(packageName: string): Promise<string | undefined> {
       headers: { accept: 'application/json' },
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = (await res.json()) as { 'dist-tags'?: { latest?: unknown } };
-    const latest = data['dist-tags']?.latest;
+    const data = (await res.json()) as { 'dist-tags'?: Record<string, unknown> };
+    const latest = data['dist-tags']?.[tag];
     return typeof latest === 'string' && latest.trim() ? latest.trim() : undefined;
   } finally {
     clearTimeout(timer);
@@ -653,29 +673,30 @@ async function fetchLatest(packageName: string): Promise<string | undefined> {
 }
 
 /** latest 查询（缓存 + 失败 TTL + 同键去重）。失败按 `LATEST_TTL_MS` 缓存 ——
- *  离线时不该每次开页都等一轮超时。 */
-function latestFor(packageName: string, force: boolean): Promise<string | undefined> {
-  const cached = latestCache.get(packageName);
+ *  离线时不该每次开页都等一轮超时。`tag` 缺省 latest；dsh 用 next（见 spec）。 */
+function latestFor(packageName: string, force: boolean, tag = 'latest'): Promise<string | undefined> {
+  const key = `${packageName}@${tag}`;
+  const cached = latestCache.get(key);
   if (!force && cached) {
     if (cached.value) return Promise.resolve(cached.value);
     if (cached.failedAt && Date.now() - cached.failedAt < LATEST_TTL_MS) return Promise.resolve(undefined);
   }
-  const running = latestInFlight.get(packageName);
+  const running = latestInFlight.get(key);
   if (running) return running;
-  const p = fetchLatest(packageName)
+  const p = fetchLatest(packageName, tag)
     .then((value) => {
-      latestCache.set(packageName, value ? { value } : { failedAt: Date.now() });
+      latestCache.set(key, value ? { value } : { failedAt: Date.now() });
       return value;
     })
     .catch((err) => {
-      latestCache.set(packageName, { failedAt: Date.now() });
-      log.warn('engine.update', 'latest version lookup failed', { packageName, registry: npmRegistry() }, err);
+      latestCache.set(key, { failedAt: Date.now() });
+      log.warn('engine.update', 'latest version lookup failed', { packageName, tag, registry: npmRegistry() }, err);
       return undefined;
     })
     .finally(() => {
-      if (latestInFlight.get(packageName) === p) latestInFlight.delete(packageName);
+      if (latestInFlight.get(key) === p) latestInFlight.delete(key);
     });
-  latestInFlight.set(packageName, p);
+  latestInFlight.set(key, p);
   return p;
 }
 
@@ -943,6 +964,18 @@ function displayCommand(command: string, args: readonly string[]): string {
   return [command, ...args].map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ');
 }
 
+/** npm 安装的 `--allow-scripts` 清单：顶层包 + spec 声明的传递原生依赖。 */
+function npmAllowScripts(packageName: string, spec: EngineCliSpec | undefined): string {
+  return [packageName, ...(spec?.allowScripts ?? [])].join(',');
+}
+
+/** npm 安装目标：非 `latest` 频道（dsh 的 `next`）钉到本次查到的版本，绝不按
+ *  registry `latest` 降级；普通引擎保持 `@latest`（既有行为）。 */
+function npmInstallTarget(spec: EngineCliSpec | undefined, latest: string | undefined): string {
+  const tag = spec?.distTag;
+  return tag !== undefined && tag !== 'latest' ? (latest ?? tag) : 'latest';
+}
+
 /** 版本状态判定（与 npm 链路共用同一口径）。 */
 function versionState(
   latest: string | undefined,
@@ -1168,7 +1201,7 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
     return { info: { ...base, state: 'unmanaged', channel: 'native' } };
   }
 
-  const latest = await latestFor(packageName, force);
+  const latest = await latestFor(packageName, force, spec.distTag);
 
   // 锚定失败（npm 包布局但不在已知全局根）：用声明包名兜底看看这台机器上装没装，
   // 但**不据此执行** —— 没有锚点就说不清 npm 会动哪一份。
@@ -1217,7 +1250,7 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
   }
 
   // 与执行形态对齐：npm 11.19+/12 默认拦 install 脚本，必须带 --allow-scripts。
-  const updateCommand = `npm install -g --prefix "${anchor.prefix}" --allow-scripts=${packageName} ${packageName}@latest`;
+  const updateCommand = `npm install -g --prefix "${anchor.prefix}" --allow-scripts=${npmAllowScripts(packageName, spec)} ${packageName}@${npmInstallTarget(spec, latest)}`;
   const info: EngineCliVersionInfo = {
     ...base,
     latest,
@@ -1872,13 +1905,16 @@ function spawnNpmInstall(plan: NpmUpdatePlan): Promise<SpawnProbeResult> {
   const registry = npmRegistry();
   const isOfficialRegistry = registry === 'https://registry.npmjs.org';
 
+  // 频道与 allow-scripts 都按引擎 spec 取：dsh 的 rc 在 `next`（latest 反而是旧版），
+  // 且其传递原生依赖必须一起放行。普通引擎保持 `@latest` / 仅顶层包。
+  const spec = ENGINE_CLI_SPECS[plan.engine];
   const args = [
     'install',
     '-g',
     '--prefix',
     plan.prefix,
-    `--allow-scripts=${plan.package}`,
-    `${plan.package}@latest`,
+    `--allow-scripts=${npmAllowScripts(plan.package, spec)}`,
+    `${plan.package}@${npmInstallTarget(spec, plan.to)}`,
   ];
   const launch = npmLaunch(args, plan.prefix);
 
