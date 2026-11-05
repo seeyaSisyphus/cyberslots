@@ -23,7 +23,7 @@ vi.mock('../config/engineConfigs', () => ({
     opencode: {},
     // ⚠ 夹具必须带 omp 段：`availabilityFromSnap` / `probeEngineUsable` 逐引擎读快照
     'omp': {},
-    claude: { installed: true, modelLabels: { opus: 'k3-256k', sonnet: 'deepseek-flash' }, actualModels: { opus: 'k3-256k[1M]' } },
+    claude: { installed: true, modelLabels: { opus: 'k3-256k', sonnet: 'deepseek-flash' } },
     dsh: {},
   }),
 }));

@@ -106,7 +106,7 @@ export interface EngineModelSource {
  *  友好名（`Claude Sonnet`）。`custom` 槽位仅在 `ANTHROPIC_CUSTOM_MODEL_OPTION`
  *  存在时追加（`modelLabels.custom` 即其展示名）。
  *
- *  **不得**改用 `actualModels` 的实际 id 作 value：CLI 的 `--model` 收的是别名，
+ *  **不得**改用别名映射里的实际 id 作 value：CLI 的 `--model` 收的是别名，
  *  实际 id 带 `[1M]` 窗口标记（不是模型身份），当 value 会破坏既有选择与路由。 */
 export function claudeModelOptions(
   snap: ClaudeConfigSnapshot | null | undefined,

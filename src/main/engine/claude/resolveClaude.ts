@@ -458,8 +458,8 @@ export interface ClaudeAliasModelMapping {
  *  重定向到自定义模型（可配套 …_MODEL_NAME 友好名），ANTHROPIC_MODEL（其次
  *  ANTHROPIC_DEFAULT_MODEL，2.1.236+）决定 default 档，
  *  ANTHROPIC_CUSTOM_MODEL_OPTION(_NAME) 决定 custom 档（未配置则无 custom 条目）。
- *  需要整表的场景（引擎快照 modelLabels/actualModels、视觉白名单按实际模型名
- *  识别）统一用它；单别名访问走 resolveClaudeActualModelId（本表的薄封装）。
+ *  需要整表的场景（引擎快照 modelLabels、运行时别名解析）统一用它；
+ *  单别名访问走 resolveClaudeActualModelId（本表的薄封装）。
  *  读 ~/.claude/settings.json 的 env 段，与 CLI 自身生效顺序一致；
  *  展示名不参与 spawn — 模型路由仍由 CLI 自身按 env 生效。 */
 export function readClaudeAliasModelMap(): Record<string, ClaudeAliasModelMapping> {
@@ -526,19 +526,14 @@ function buildClaudeSnapshot(
     // shell 模式（.cmd/自定义命令名）→ 显示原始命令供诊断。
     snap.cliPath =
       spec.command === process.execPath ? spec.args[0] : spec.shell ? explicitEntry?.trim() || spec.command : spec.command;
-    // 别名映射整表（SSOT：readClaudeAliasModelMap）→ 派生两个快照字段：
-    // modelLabels 只含被网关重定向的槽位（全空 = undefined 回落内置别名展示）；
-    // actualModels 是别名 → 实际下发模型 id（视觉白名单按实际模型名识别用，
-    // 与运行时 resolveClaudeActualModelId 同源同值）。
+    // 别名映射整表（SSOT：readClaudeAliasModelMap）→ 派生 modelLabels：
+    // 只含被网关重定向的槽位（全空 = undefined 回落内置别名展示）。
     const map = readClaudeAliasModelMap();
     const labels: Record<string, string> = {};
-    const actuals: Record<string, string> = {};
     for (const [alias, m] of Object.entries(map)) {
       if (m.label) labels[alias] = m.label;
-      actuals[alias] = m.actualId;
     }
     snap.modelLabels = Object.keys(labels).length ? labels : undefined;
-    snap.actualModels = actuals;
     if (snap.installed && auth) {
       snap.loggedIn = auth.loggedIn;
       snap.authMethod = auth.authMethod;

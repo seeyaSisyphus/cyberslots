@@ -3134,10 +3134,6 @@ export interface ClaudeConfigSnapshot {
    *  （下发模型 id，NAME 仅作展示名优先）
    *  推导）：别名（default/sonnet/opus/haiku/fable/custom）→ 自定义模型显示名。 */
   modelLabels?: Record<string, string>;
-  /** 别名 → 解析后的实际下发模型 id（resolveClaudeActualModelId，未经 NAME 美化）。
-   *  视觉 MCP 白名单等「按实际模型名识别」的场景用 —— 网关把 sonnet 重定向到
-   *  deepseek-chat 时，运行时匹配的是 deepseek-chat 而非别名。 */
-  actualModels?: Record<string, string>;
   error?: string;
 }
 

@@ -18,6 +18,7 @@ import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import { hiddenModelsDeltaForToggle, type HiddenModelsDelta } from '@shared/remote';
 import type { DataDirInspect, DataDirMigrateProgress, StorageCategoryId, StorageUsage, ClaudeSkillProposalsProbeResult } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
+import { useEngineConfigsSnapshot } from '../store/engineConfigsSnapshot';
 import { useAirspaceLayer } from '../store/airspaceStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { engineHintKey, useLang, useT, type MsgKey } from '../i18n';
@@ -3089,12 +3090,12 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
   const engineOrder = useEngineOrder();
   const refreshEngineConfigsTracked = useChatStore((s) => s.refreshEngineConfigsTracked);
   const availability = useChatStore((s) => s.engineAvailability);
-  const [snap, setSnap] = useState<EngineConfigsSnapshot | null>(null);
+  // 订阅胜出快照单槽：本页的 force/非 force 刷新都可能被更晚的请求超越，
+  // 旧实现只认「自己那次没被超越」→ 被超越时整页停在「读取配置中」。
+  const snap = useEngineConfigsSnapshot();
 
   useEffect(() => {
-    void refreshEngineConfigsTracked().then((next) => {
-      if (!next.stale) setSnap(next.snap);
-    });
+    void refreshEngineConfigsTracked().catch(() => undefined);
   }, [refreshEngineConfigsTracked]);
 
   const statusOf = useCallback(
@@ -3156,7 +3157,8 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
   const t = useT();
   const refreshEngineConfigsTracked = useChatStore((s) => s.refreshEngineConfigsTracked);
   const reloadCatalog = useEngineCatalogReload(engine);
-  const [snap, setSnap] = useState<EngineConfigsSnapshot | null>(null);
+  // 订阅胜出快照单槽（force 请求互相超越时旧实现只认自己那次，整页会停在「读取配置中」）。
+  const snap = useEngineConfigsSnapshot();
   // ↻ 刷新进行中 — 图标按钮 busy 态换 BrandSpinner（完成即停，回到 ↻）。
   const [reloadBusy, setReloadBusy] = useState(false);
 
@@ -3166,11 +3168,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
   const reload = (forceCatalog?: boolean): void => {
     setReloadBusy(true);
     // 显式点击刷新 → force 跳过主进程短 TTL 缓存，确保改完配置立刻可见。
-    const jobs: Promise<unknown>[] = [
-      refreshEngineConfigsTracked(true).then((next) => {
-        if (!next.stale) setSnap(next.snap);
-      }),
-    ];
+    const jobs: Promise<unknown>[] = [refreshEngineConfigsTracked(true)];
     if (forceCatalog) jobs.push(reloadCatalog(true));
     void Promise.allSettled(jobs).then(() => setReloadBusy(false));
   };
@@ -3209,7 +3207,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
           {engine === 'omp' && <OmpConfigCard snap={snap['omp']} />}
           {engine === 'claude' && <ClaudeConfigCard snap={snap.claude} />}
           {engine === 'dsh' && <DshConfigCard snap={snap.dsh} />}
-          {ENGINE_CONFIG_CARDS[engine]?.(snap, setSnap)}
+          {ENGINE_CONFIG_CARDS[engine]?.(snap, () => undefined)}
         </>
       )}
       <CompatAuditCard engine={engine} />

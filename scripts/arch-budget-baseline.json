@@ -112,13 +112,13 @@
     },
     "src/renderer/src/components/Composer.tsx": {
       "branches": 860,
-      "statements": 1572,
-      "bytes": 216011
+      "statements": 1571,
+      "bytes": 215953
     },
     "src/renderer/src/components/SettingsView.tsx": {
-      "branches": 657,
-      "statements": 1102,
-      "bytes": 221739
+      "branches": 655,
+      "statements": 1099,
+      "bytes": 221972
     },
     "src/renderer/src/components/workspace/FilePreview.tsx": {
       "branches": 643,
@@ -133,7 +133,7 @@
     "src/shared/types.ts": {
       "branches": 11,
       "statements": 235,
-      "bytes": 213973
+      "bytes": 213635
     }
   },
   "history": [
@@ -4952,6 +4952,54 @@
         "bytes": 314149
       },
       "reason": "实测下降：bytes 314153→314149"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 860,
+        "statements": 1572,
+        "bytes": 216011
+      },
+      "to": {
+        "branches": 860,
+        "statements": 1571,
+        "bytes": 215953
+      },
+      "reason": "实测下降：statements 1572→1571, bytes 216011→215953"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 657,
+        "statements": 1102,
+        "bytes": 221739
+      },
+      "to": {
+        "branches": 655,
+        "statements": 1099,
+        "bytes": 221972
+      },
+      "reason": "设置页配置卡改为订阅胜出快照单槽（修复 force 请求互相超越时停在读取配置中）；branches/statements 下降，仅注释与 import 增 233 字节"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/shared/types.ts",
+      "action": "lower",
+      "from": {
+        "branches": 11,
+        "statements": 235,
+        "bytes": 213973
+      },
+      "to": {
+        "branches": 11,
+        "statements": 235,
+        "bytes": 213635
+      },
+      "reason": "实测下降：bytes 213973→213635"
     }
   ],
   "policyHistory": []
