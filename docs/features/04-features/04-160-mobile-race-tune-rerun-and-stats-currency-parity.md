@@ -123,4 +123,37 @@
 
 ---
 
+## 六、2026-11-05 追加：赛马角色卡 token 行尾预估费用
+
+### 1. 诉求与判据
+
+用户在手机端赛马页截图反馈：「赛马环节结束选手的 token 数量后面可以加上预估费用」。当时选手卡与执行/审计卡只展示 `↑ 上行 / ↓ 下行` token，费用只在页面底部「赛马统计」卡按**阶段**汇总 —— token 已按角色累计、费用也早已按回合入账，缺的是「角色维度」的展示出口。判据：**展示面补齐**（非缺陷修复）。
+
+### 2. 设计要点
+
+- **只由主进程算价**（契约 376）：`raceProjection.roleView()` 调用 `sessionUsageCost()`，与「本对话累计用量」/ 宿主赛马归并同一出口（usageRowCache + 回退/检查点台账兜底 + 缓存与错峰折扣）；费率表恒不出主进程。
+- **只在赛马收场后取数**：`isTerminalStage(g.stage) || g.interrupted`。既贴合「赛马环节结束」语义，也避开生成期热路径 —— 角色流式输出每拍都会改 rev，`usageRowCache` 失配会重算并触发整表防抖落盘；收场后角色会话不再变化，缓存稳定（真实数据 5 场 / 26 个角色会话约 2.35ms/轮）。
+- **不谎报免费**：仅投影 `costUsd > 0`；未匹配费率的角色不显示 `¥0`（会被读成「免费」而非「价目未知」）。
+- **双符号**：`≈` 表示估算、`≥` 表示含未匹配费率的下限；`fmtCost` 已输出 `<¥0.07` / `<$0.01` 时不再叠前缀，杜绝 `≈<¥0.07`。
+- **币种同口径**：金额恒为 USD，端内按 `settings.displayCurrency` / `cnyRate` 折算，与赛马统计卡、用量页一致。
+
+### 3. 改动清单
+
+| 层 | 文件 | 要点 |
+|---|---|---|
+| 主进程投影 | `src/main/remote/raceProjection.ts` | 角色视图新增 `costUsd` / `costPartial`，仅在收场态取数 |
+| 跨端协议 | `src/shared/remote.ts` | `RemoteRaceRoleView` 可选字段；旧桌面缺省 → 不渲染，向后兼容 |
+| 手机端 | `mobile/src/pages/RacePage.tsx` | 新增 `RoleCost`；选手卡与执行角色卡 token 行尾渲染；只有台账费用也出行 |
+| 测试 | `src/main/remote/raceProjection.test.ts`<br>`mobile/src/pages/RacePage.test.tsx` | 收场/中断/进行中、双符号、仅台账费用、执行角色卡、小额不叠前缀 |
+
+### 4. 验证
+
+- 定向 `npx vitest run src/main/remote/raceProjection.test.ts mobile/src/pages/RacePage.test.tsx` → **2 文件 / 60 例全绿**；
+- 改动文件 `tsc`（mobile）与 `oxlint` 干净；`scope:check` 本任务文件零越界；
+- 独立子代理两轮只读复核通过（首轮提出的「生成期热路径」「`≈<¥0.07` 双重符号」「测试断言抓不住回归」均已修掉）；
+- 按契约 417 **未跑全量**。
+- **待用户实测**：结束或中断一场赛马后打开手机端赛马页，选手卡 / 执行角色卡 token 行尾应出现 `≈¥x.xx`；切换显示币种金额随之折算；含未匹配费率模型时显示 `≥` 或不显示，绝不显示 `¥0`。
+
+---
+
 > [← 返回功能列表总指引](../index.md) · [查阅变更日志](../00-changelog.md)

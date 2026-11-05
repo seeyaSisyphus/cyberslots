@@ -1268,6 +1268,11 @@ export interface RemoteRaceRoleView {
   /** 历史回合累计 token（kimi 无真实 token 时缺省）。 */
   inputTokens?: number;
   outputTokens?: number;
+  /** 该角色会话累计估算费用（USD；费率表恒在主进程，未匹配费率的回合不计入，
+   *  故缺省 = 无法估价而非免费）。与 `session.usageCost` 同一算价口径。 */
+  costUsd?: number;
+  /** 费用为**下限**（该角色有模型未匹配费率）。展示加 `≥`，不得谎报确定值。 */
+  costPartial?: boolean;
   /** 完整对话脉络的实际交接回执；user-only / builder / auditor 缺省。 */
   contextHandover?: import('./raceContext').RaceHandoverReceipt;
 }
