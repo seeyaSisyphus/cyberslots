@@ -104,4 +104,37 @@ describe('桌面端命令卡展开区', () => {
     expect(titleSpan?.className).toContain('truncate');
     expect(titleSpan?.className).not.toMatch(/\boverflow(-[xy])?-(hidden|clip|auto|scroll)\b/);
   });
+
+  it('契约 51：进行态 ShellCard 严禁挂 card-sweep，防止内层扫描线与外层底边框叠加变粗', async () => {
+    const activeMsg = {
+      ...shellMsg({ command: RAW }),
+      status: 'in_progress',
+    } as unknown as UnifiedMessage;
+    const el = await render(activeMsg);
+    expect(el.querySelector('.card-sweep')).toBeNull();
+  });
+
+  it('契约 2：ShellChip 采用轻背景 tag，严禁实线边框大框套小框', async () => {
+    const el = await render(
+      shellMsg({ command: RAW, background: true, receipt: true }),
+    );
+    const chips = el.querySelectorAll('button > span.rounded');
+    expect(chips.length).toBeGreaterThanOrEqual(2);
+    for (const chip of chips) {
+      expect(chip.className).toContain('bg-bg-hover');
+      expect(chip.className).not.toMatch(/\bborder\b/);
+    }
+  });
+
+  it('契约 356：进行态去 Running… 同义文字，由 BrandSpinner 图形动效承载', async () => {
+    const activeMsg = {
+      ...shellMsg({ command: RAW, elapsedMs: 4000 }),
+      status: 'in_progress',
+    } as unknown as UnifiedMessage;
+    const el = await render(activeMsg);
+    expect(el.textContent).not.toContain('Running…');
+    expect(el.textContent).toContain('4s');
+    const spinner = el.querySelector('path.brand-sparkle');
+    expect(spinner, '进行态必须由 BrandSpinner 承载').not.toBeNull();
+  });
 });

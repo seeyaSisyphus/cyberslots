@@ -4,6 +4,7 @@
  * 单行框：命令文本 + 右侧 Running…/Ran/Exit N/Failed，点击展开输出（运行中实时追底）。
  * 也作为 Shell 组内明细行复用。`ShellChip` 是卡头部的微标签（Shadcn 风格的极简 chip，
  * 尺寸不抢状态标签）。
+ * 契约 51：进行态采用微金描边 + 柔焦底衬光晕，严禁叠加 card-sweep 导致底边重影变粗。
  */
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 
@@ -14,12 +15,13 @@ import type { UnifiedMessage } from '@shared/types';
 
 import { useCopyFeedback } from '../../../hooks/useCopyFeedback';
 import { useT } from '../../../i18n';
+import { BrandSpinner } from '../../brand';
 import { Collapsible } from './Collapsible';
 
-/** 命令卡头部的微标签（Shadcn 风格的极简 chip，尺寸不抢状态标签）。 */
+/** 命令卡头部的微标签（轻柔中性底衬，去嵌套实线框，契约 2）。 */
 function ShellChip({ children }: { children: ReactNode }): JSX.Element {
   return (
-    <span className="shrink-0 rounded border border-line px-1 py-px text-[10px] leading-none text-ink-faint">{children}</span>
+    <span className="shrink-0 rounded bg-bg-hover px-1.5 py-0.5 text-[10px] leading-none text-ink-faint">{children}</span>
   );
 }
 
@@ -44,8 +46,10 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
   // 1s 内的工具闪一下数字比没有更吵；终态不显示（帧值可能早于真实结束，假精度）。
   const elapsed = active ? msg.content?.elapsedMs : undefined;
   const label = active ? (
-    <span className="flex shrink-0 items-baseline gap-1">
-      <span className="activity-text text-[11.5px] font-medium leading-none" data-text="Running…">Running…</span>
+    /* 契约 356：进行态已有 BrandSpinner 旋转动效与外框微金描边/光晕，
+       严禁堆叠同义 Running… 文字；≥2s 时显示耗时数字。 */
+    <span className="flex shrink-0 items-center gap-1.5 self-center">
+      <BrandSpinner size={12} />
       {elapsed != null && elapsed >= 2000 && (
         <span className="font-mono text-[10.5px] leading-none tabular-nums text-ink-faint">{fmtDurationShort(elapsed)}</span>
       )}
@@ -59,12 +63,15 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
   ) : (
     <span className="shrink-0 text-[11.5px] leading-none text-ink-faint">Ran</span>
   );
-
   return (
-    <div className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : 'border-line'}`}>
+    <div
+      className={`overflow-hidden rounded-lg border transition ${
+        active ? 'border-accent/35 shadow-[0_2px_12px_rgba(212,168,83,0.06)]' : 'border-line'
+      }`}
+    >
       <button
         onClick={() => expandable && setOpen(!open)}
-        className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${active ? 'card-sweep' : ''} ${
+        className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${
           expandable ? 'hover:bg-bg-hover' : 'cursor-default'
         }`}
       >
