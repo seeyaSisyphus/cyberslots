@@ -148,7 +148,7 @@
 
 ### 4. 验证
 
-- 定向 `npx vitest run src/main/remote/raceProjection.test.ts mobile/src/pages/RacePage.test.tsx` → **2 文件 / 57 例全绿（提交快照复跑）**；
+- 定向 `npx vitest run src/main/remote/raceProjection.test.ts mobile/src/pages/RacePage.test.tsx` → **2 文件全绿（HEAD 复跑）**；
 - 改动文件 `tsc`（mobile）与 `oxlint` 干净；`scope:check` 本任务文件零越界；
 - 独立子代理两轮只读复核通过（首轮提出的「生成期热路径」「`≈<¥0.07` 双重符号」「测试断言抓不住回归」均已修掉）；
 - 按契约 417 **未跑全量**。
