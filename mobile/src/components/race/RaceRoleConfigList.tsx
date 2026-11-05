@@ -65,10 +65,10 @@ export interface RaceRoleConfigListProps {
   catalog: RemoteEngineSettingsCatalog;
   /** true = 设置默认面（允许空串「跟随默认」）；false = 发令 / 赛中调参面（物化具体值）。 */
   allowEmptyDefault?: boolean;
-  /** 是否渲染 DSH 会话模式附翼（设置页 & 发令页传 true；赛中调整传 false）。 */
+  /** 是否渲染 DSH 会话模式附翼（设置页 / 发令页 / 赛中调整都传 true）。 */
   showAgentPreset?: boolean;
-  /** 容器外观：'grouped' = 一体化内嵌分组卡（契约 53）；'cards' = 独立紧凑卡组。 */
-  variant?: 'grouped' | 'cards';
+  /** 执行者 dsh 模式是否可改：角色会话未创建 = true；已创建 = false（只读锁形）。 */
+  builderPresetEditable?: boolean;
   /** 单角色聚焦态隐藏行内角色名（避免与抽屉头角色胶囊重复）。 */
   hideRoleName?: boolean;
   /** 逐角色附加元数据（环节归属徽标 / 修改标记）。 */
@@ -96,7 +96,7 @@ export function RaceRoleConfigList({
   catalog,
   allowEmptyDefault = false,
   showAgentPreset = false,
-  variant = 'grouped',
+  builderPresetEditable = true,
   hideRoleName = false,
   roleMeta,
   rowDataAttr = 'data-race-role',
@@ -133,6 +133,7 @@ export function RaceRoleConfigList({
       locale,
       allowEmptyDefault,
       showAgentPreset,
+      builderPresetEditable,
       followModelLabel: t('raceFollowEngineDefault'),
       followEffortLabel: t('raceEffortDefaultMax'),
     });
@@ -154,14 +155,15 @@ export function RaceRoleConfigList({
   const handleEnginePick = (nextEngine: string): void => {
     if (!activeRole || !activeValue) return;
     if (nextEngine === activeValue.engine) return;
-    onChangeRole(
-      activeRole,
-      buildRoleEngineSwitchPatch(activeRole, nextEngine, catalog, {
-        allowEmptyDefault,
-        showAgentPreset,
-        prevPreset: activeValue.agentPreset,
-      }),
-    );
+    const patch = buildRoleEngineSwitchPatch(activeRole, nextEngine, catalog, {
+      allowEmptyDefault,
+      showAgentPreset,
+      prevPreset: activeValue.agentPreset,
+    });
+    // 执行者会话已建（锁定档）时，换引擎不得顺手改写已固化的模式 ——
+    // 否则 dsh→codex→dsh 的往返会把草稿里的 minimal 静默重置成 standard。
+    if (activeRole === 'builder' && !builderPresetEditable) delete patch.agentPreset;
+    onChangeRole(activeRole, patch);
   };
 
   const handleModelPick = (nextModelId: string): void => {
@@ -179,17 +181,11 @@ export function RaceRoleConfigList({
     onChangeRole(activeRole, { effort: nextEffort });
   };
 
+  // 三面（设置默认 / 发令 / 赛中调整）共用同一套外观：一体化内嵌分组卡（契约 53）。
+  // 不再保留第二档容器外观 —— 那一档正是历史上两面观感分叉的来源。
   const containerCls =
-    variant === 'grouped'
-      ? 'divide-y divide-[color-mix(in_srgb,var(--line)_40%,transparent)] overflow-hidden rounded-2xl bg-bg-panel/75'
-      : 'space-y-1.5';
-
-  const itemCls =
-    variant === 'cards'
-      ? 'overflow-hidden rounded-xl border border-[color-mix(in_srgb,var(--line)_70%,transparent)] bg-bg-panel'
-      : '';
-
-  const rowPadCls = variant === 'grouped' ? 'px-3.5 py-2.5' : 'px-2.5 py-1.5';
+    'divide-y divide-[color-mix(in_srgb,var(--line)_40%,transparent)] overflow-hidden rounded-2xl bg-bg-panel/75';
+  const rowPadCls = 'px-3.5 py-2.5';
 
   return (
     <>
@@ -212,7 +208,7 @@ export function RaceRoleConfigList({
           const rowProps = { [rowDataAttr]: role };
 
           return (
-            <div key={role} {...rowProps} className={itemCls}>
+            <div key={role} {...rowProps}>
               <div className={`flex items-center gap-1.5 ${rowPadCls}`}>
                 <EngineIcon engine={val.engine} size={14} className="shrink-0" />
                 {!hideRoleName && (
@@ -289,13 +285,16 @@ export function RaceRoleConfigList({
                   左侧 w-3.5 (14px) 避让首行图标，w-14 与角色名同宽，控件左缘对齐上方引擎列 */}
               {state.presetWing === 'editable' && (
                 <div
+                  data-preset-wing="editable"
                   className={`flex flex-wrap items-center gap-1.5 ${rowPadCls}`}
                   style={{ borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' }}
                 >
                   <div className="w-3.5 shrink-0" aria-hidden="true" />
-                  <span className="w-14 shrink-0 text-[11.5px] font-medium text-ink-soft">
-                    {t('agentPreset')}
-                  </span>
+                  {!hideRoleName && (
+                    <span className="w-14 shrink-0 text-[11.5px] font-medium text-ink-soft">
+                      {t('agentPreset')}
+                    </span>
+                  )}
                   <Segmented
                     size="sm"
                     value={state.effectivePreset}
@@ -311,18 +310,21 @@ export function RaceRoleConfigList({
 
               {state.presetWing === 'readonly' && (
                 <div
+                  data-preset-wing="readonly"
                   className={`flex flex-wrap items-center gap-1.5 ${rowPadCls}`}
                   style={{ borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' }}
                 >
                   <div className="w-3.5 shrink-0" aria-hidden="true" />
-                  <span className="w-14 shrink-0 text-[11.5px] font-medium text-ink-soft">
-                    {t('agentPreset')}
-                  </span>
+                  {!hideRoleName && (
+                    <span className="w-14 shrink-0 text-[11.5px] font-medium text-ink-soft">
+                      {t('agentPreset')}
+                    </span>
+                  )}
                   <span
                     className="flex shrink-0 select-none items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-ink-faint"
                     style={{ border: '1px solid var(--line)' }}
                   >
-                    {t('agentPresetStandard')}
+                    {t(state.effectivePreset === 'minimal' ? 'agentPresetMinimal' : 'agentPresetStandard')}
                     <Lock size={10} strokeWidth={2.5} />
                   </span>
                   <button

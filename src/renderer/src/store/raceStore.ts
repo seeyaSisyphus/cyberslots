@@ -461,6 +461,10 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     if (!raceId) return;
     set((s) => ({ errors: { ...s.errors, [raceId]: undefined } }));
     await window.cyberslots.raceRerunJudge(raceId);
+    // 旧方案已在主进程作废（finalPlan 清空）：拉权威快照让裁判台回到
+    // 「裁判出方案」工作窗口、态势条裁判卡回到运行态 —— 不依赖
+    // ReviewStep 本地 pending 标记（导航/重开后本地态会丢）。
+    refreshRace(set, raceId);
   },
 
   async retryRacer(role) {

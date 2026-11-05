@@ -103,8 +103,15 @@ export interface FoldFinishedTurnsOptions {
   /** 会话是否有在途自动重试。语义同 goalActive（仅流尾段生效）。 */
   retryPending?: boolean;
   /** 允许生成外层任务链折叠；移动端存在分页 gap 时置 false，避免跨缺口
-   *  把不连续的回合误认为同一链，也保护 gap 回填锚点。 */
+   *  把不连续的回合误认为同一回合链，也保护 gap 回填锚点。 */
   allowTaskRunFold?: boolean;
+  /** 宿主回合是否**真实在途**（running / awaiting）；默认 false。
+   *
+   *  仅与 `hasTailOpenActivityGroup(messages)` 同时成立时，给最末 `tools`
+   *  渲染项打 `holdOpen: true`。冷启动 `starting`、发送前瞬态以及
+   *  idle / closed / error 都**不得**传 true —— 否则历史缺 `turn_end` 的
+   *  会话会被误判成仍在运行。 */
+  turnActive?: boolean;
 }
 
 /** 工具调用所需的最小结构：locations / title / toolKind，diff 路径两形态皆容。
@@ -144,6 +151,10 @@ export interface ToolGroupItemOf<T> {
    * 待该会话把断言迁到 `type` + entries 序列后，删除本字段与 buildStream 的 lead 写入。
    */
   gkind?: 'explore' | 'shell';
+  /** 流尾驻留（transient render projection）：仅当该组是当前在途回合的最后一个
+   *  非透明流项时由 `foldFinishedTurns` 写入 `true`。只存在于渲染投影，**不进入
+   *  消息库、协议或持久化**；`undefined` / `false` 等价。 */
+  holdOpen?: boolean;
 }
 
 /** 流项：单条消息 或 折叠工具组。 */
@@ -160,13 +171,35 @@ export type RenderItemOf<T> =
 
 type AnyMsg = StreamMsg | ToolCallView;
 
+/** 工具间隙的**空白流式正文**：必须照旧落成 msg 项（golden 锁定该形态），但
+ *  不是可见后继 —— 连续工具/思考不能因为它被拆成两个活动组。 */
+function isBlankStreamingText(it: StreamItemOf<AnyMsg>): boolean {
+  return (
+    it.type === 'msg' &&
+    it.msg.kind === 'text' &&
+    !it.msg.planDoc &&
+    it.msg.streaming === true &&
+    !(it.msg.text ?? '').trim()
+  );
+}
+
+/** 越过尾部空白流式正文，取仍可续写的活动组（视觉上该正文为空，顺序无感）。 */
+function trailingActivityGroup<T extends StreamMsg>(items: Array<StreamItemOf<T>>): ToolGroupItemOf<T> | undefined {
+  let i = items.length - 1;
+  if (items[i]?.type === 'tools') return items[i] as ToolGroupItemOf<T>;
+  while (i >= 0 && isBlankStreamingText(items[i] as StreamItemOf<AnyMsg>)) i--;
+  const prev = items[i];
+  return prev?.type === 'tools' ? prev : undefined;
+}
+
 export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamItemOf<T>> {
   const items: Array<StreamItemOf<T>> = [];
   for (const m of messages) {
     // 空计划不渲染（避免空 wrapper 撑大 flex gap）；会话级待办（turnId=0）
     // 不属于任何回合，只喂 PlanWidget，不落对话流。
     if (m.kind === 'plan' && ((m.entries ?? []).length === 0 || m.sessionLevel === true || m.turnId === 0)) continue;
-    // 已定稿的空 text 段跳过（流式中的保留——正在往里写）。
+    // 已定稿的空 text 段跳过（流式中的保留——golden 锁定该形态；它不切断分组，
+    // 见 trailingActivityGroup）。
     if (m.kind === 'text' && !m.streaming && !m.planDoc && !(m.text ?? '').trim()) continue;
     // 裸 ``` / ~~~ 围栏碎片：不是真实代码块，也会切断工具分组。
     if (m.kind === 'text' && !m.planDoc && isFenceOnlyText(m.text ?? '')) continue;
@@ -185,9 +218,11 @@ export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamIte
         // 兼容派生值：组内只要出现过命令就是 'shell'（与 activityLeadKind 同口径）。
         const lead = toolPresentationOf(tool) === 'shell' ? 'shell' : 'explore';
         const last = items[items.length - 1];
-        if (last && last.type === 'tools') {
-          last.entries.push(m as unknown as GroupEntryOf<T>);
-          if (lead === 'shell') last.gkind = 'shell';
+        // 尾部空白流式正文不切断分组：并回它前面的活动组。
+        const open = trailingActivityGroup(items);
+        if (open) {
+          open.entries.push(m as unknown as GroupEntryOf<T>);
+          if (lead === 'shell') open.gkind = 'shell';
           continue;
         }
         // 紧邻的前一段思考回拉并入新组（qoder：组可以 Thought 行开头）。
@@ -201,9 +236,9 @@ export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamIte
     }
     // 工具间隙的思考不切断分组 — 作为组内 Thought 行继续收集。
     if (m.kind === 'thinking') {
-      const last = items[items.length - 1];
-      if (last && last.type === 'tools') {
-        last.entries.push(m as unknown as GroupEntryOf<T>);
+      const open = trailingActivityGroup(items);
+      if (open) {
+        open.entries.push(m as unknown as GroupEntryOf<T>);
         continue;
       }
     }
@@ -274,7 +309,7 @@ export function foldFinishedTurns<T extends StreamMsg>(
       nextGen.set(m.turnId, gen + 1);
     }
   }
-  if (turnEnds.size === 0) return items;
+  if (turnEnds.size === 0) return applyTailHold(items, messages, options.turnActive);
 
   const view = items as unknown as Array<StreamItemOf<AnyMsg>>;
   const itemGenKey = (it: StreamItemOf<AnyMsg>): string => {
@@ -583,7 +618,36 @@ export function foldFinishedTurns<T extends StreamMsg>(
     }
   }
   if (afterUser) withTaskRuns.push(...foldSegment(pending, false));
-  return withTaskRuns;
+  return applyTailHold(withTaskRuns, messages, options.turnActive);
+}
+
+/**
+ * 给「流尾驻留」的活动组打上 `holdOpen`（瞬态渲染投影，不落库）。
+ *
+ * 双重门控（缺一不可）：
+ *  ① `turnActive === true` —— 宿主回合真实在途（冷启动 starting、发送前瞬态、
+ *     idle / closed / error 都不算）；
+ *  ② `hasTailOpenActivityGroup(messages)` —— 消息流里当前回合尚未被 turn_end
+ *     封闭，且最后一个非透明流项是活动组。
+ *
+ * 只给**最末** top-level `tools` 渲染项写 `holdOpen: true`。未答 permission 与
+ * 空白流式正文等透明项可能排在组后，但不会产生第二个 tools 项，故直接倒扫
+ * 取最后一个即可。未命中时原样返回（无参 / 旧调用输出保持不变，golden 不漂移）。
+ */
+function applyTailHold<T extends StreamMsg>(
+  items: Array<RenderItemOf<T>>,
+  messages: T[],
+  turnActive: boolean | undefined,
+): Array<RenderItemOf<T>> {
+  if (turnActive !== true || !hasTailOpenActivityGroup(messages)) return items;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i]!;
+    if (it.type !== 'tools') continue;
+    const next = items.slice();
+    next[i] = { ...it, holdOpen: true };
+    return next;
+  }
+  return items;
 }
 
 /**
@@ -640,21 +704,81 @@ export function hasInFlightTurn<T extends StreamMsg>(messages: T[]): boolean {
  * 流尾 Working… 指示器的准入判据（双端唯一真源：桌面 MessageList /
  * 手机 SessionPage、SideChatOverlay 共用，禁止端内各写一份）。
  *
- * 两个正交条件必须同时成立：
+ * 三个正交条件必须同时成立：
  *  ① 流尾**没有可见进行态**（hasVisibleActivity）——思考/工具/正文自带进行态标签时
  *     不再重复同一个词；
  *  ② 流尾**确实还有在跑的回合**（hasInFlightTurn）——回合已被 turn_end 封口即
  *     「本回合结束」，此刻在「已停止 / 已完成」统计行下再造一行 Working… 是**虚假
  *     进行态**：会话状态投影（推送乱序、断线窗口丢帧、旧快照回包）偶尔会晚于消息
- *     流落地，只按 status 门控就会出现「已停止 + Working… 同现」（契约 8 明令禁止）。
+ *     流落地，只按 status 门控就会出现「已停止 + Working… 同现」（契约 8 明令禁止）；
+ *  ③ 宿主回合真实在途时，流尾活动组**没有驻留**（`turnActive` + 尾组判据）——
+ *     组已用 Exploring/Running 顶栏表达进行态，不得再挂第二份。
  *
  * 空流（长度 0）返回 true：此时「有没有回合」无从判定，指示器由调用方自己的
  * 前置门控决定（桌面新建会话首投必须装死等引擎，不能因为列表为空就静默）。
  */
-export function shouldShowWorkingTail<T extends StreamMsg>(messages: T[]): boolean {
+export function shouldShowWorkingTail<T extends StreamMsg>(
+  messages: T[],
+  opts: { turnActive?: boolean } = {},
+): boolean {
+  // 流尾驻留：活动组仍在顶上跑（只是工具间隙没有 in_progress 条目），此时
+  // 再挂一行 Working… 就是第二份进行态。仅由宿主折算的 turnActive 触发。
+  if (opts.turnActive === true && hasTailOpenActivityGroup(messages)) return false;
   if (hasVisibleActivity(messages)) return false;
   if (messages.length === 0) return true;
   return hasInFlightTurn(messages);
+}
+
+/**
+ * 流尾是否驻留着一个**未封口**的活动组（双端唯一真源）。
+ *
+ * 判定只依赖消息流，与任何会话状态投影无关：
+ *  ① 当前回合尚无 `turn_end`（倒扫约定与 hasVisibleActivity / hasInFlightTurn 同规）；
+ *  ② 最后一个**非透明**流项是「会并入活动组」的 tool_call。
+ *
+ * 透明项（延续 buildStream 的过滤/合并口径，不算永久后继）：
+ *  - 尚未作答的 `permission`（批准后整行消失，不能先折叠再展开）；
+ *  - 非 planDoc 的空白正文（流式首字未到仍是同一工具阶段）；
+ *  - 已定稿空正文 / 裸围栏碎片 / 引擎内部记账文本 / todowrite·todoread；
+ *  - 空计划、会话级计划与 turnId=0 的待办快照；
+ *  - thinking（`buildStream` 会把它并入紧邻的 tools 组）。
+ *
+ * 永久后继（任一到达即返回 false → 组封口）：有实际字符的正文（流式或定稿）、
+ * planDoc、非空计划卡、EditCard / TaskCard / WorkflowCard / CompactionCard /
+ * SkillProposalCard 等独立产物卡（`joinsActivityGroup` 为 false）、`ask_user`、
+ * system / error / user 气泡、`turn_end`。空流或只有透明项同样返回 false。
+ */
+export function hasTailOpenActivityGroup<T extends StreamMsg>(messages: T[]): boolean {
+  const closedTurns = new Set<number>();
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.kind === 'turn_end') {
+      closedTurns.add(m.turnId);
+      continue;
+    }
+    if (closedTurns.has(m.turnId)) continue;
+    // 临时审批：仍渲染，但批准后会被过滤掉 —— 不构成封口。
+    if (m.kind === 'permission') continue;
+    if (m.kind === 'thinking') continue;
+    if (m.kind === 'text') {
+      if (m.planDoc) return false;
+      const text = m.text ?? '';
+      if (!text.trim() || isFenceOnlyText(text) || isEngineBookkeepingText(text)) continue;
+      return false;
+    }
+    if (m.kind === 'plan') {
+      // 与 buildStream 同规：空计划 / 会话级待办 / turnId=0 不落对话流。
+      if ((m.entries ?? []).length === 0 || m.sessionLevel === true || m.turnId === 0) continue;
+      return false;
+    }
+    if (m.kind === 'tool_call') {
+      if ((m.toolName ?? '').toLowerCase().includes('todo')) continue;
+      return joinsActivityGroup(m as unknown as ToolCallView);
+    }
+    // user / system / error / ask_user 等均为永久可见后继。
+    return false;
+  }
+  return false;
 }
 
 /** 原始工具名 → 英文过去式动词（qoder/claude code 风格明细行）。 */

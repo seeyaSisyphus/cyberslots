@@ -1292,6 +1292,7 @@ export const en: MobileTranslations = {
     agentPresetStandard: 'Standard',
     agentPresetMinimal: 'Minimal',
     raceDshPresetLockedWhy: 'Read-only roles (racers / judge / auditor) always run Standard mode; Minimal is only available for the Builder',
+    raceDshPresetSessionLockedWhy: 'The Builder session already exists; its mode is fixed for this race',
     raceFireRacerC: 'Enable racer C',
     raceFirePreJudgeLabel: 'AI pre-judge',
     raceFirePreJudgeOff: 'Off',
@@ -1338,6 +1339,7 @@ export const en: MobileTranslations = {
     raceFireAutoTrust: 'Participating engines will trust the workspace automatically',
     racePageBack: 'Back',
     racePageStop: 'Stop',
+    racePageStopArmed: 'Confirm stop?',
     raceStopRole: 'Stop this role',
     racePageResume: 'Resume',
     racePageEmpty: 'Race not found or not synced yet',
@@ -1449,7 +1451,6 @@ export const en: MobileTranslations = {
     raceRestartPlanningConfirmTitle: 'Re-run planning',
     raceRestartPlanningConfirmMsg: 'All racer plans and rebuttals will be cleared, and planning will re-run with the current config (new turns will be consumed).',
     raceRerunJudge: 'Re-draft plan',
-    raceRerunJudgeWorking: 'Judge re-drafting…',
     raceRevokeAdopt: 'Re-pick strategy',
     raceRetryStage: 'Retry current stage',
   // Export

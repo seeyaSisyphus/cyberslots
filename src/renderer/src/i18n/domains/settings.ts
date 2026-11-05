@@ -516,9 +516,11 @@ export const zh = {
   cliStateCurrent: "已是最新",
   cliStateAhead: "领先 latest",
   cliStateDelegated: "可委托更新",
+  // `not-installed`（快照确认没有 CLI）与 `unknown`（探测失败）对用户是同一结论，
+  // 共用「未检测到」；分成「未安装 / 未检测到」两套说法会让同一事实因引擎而异。
   cliStateUnknown: "未检测到",
   cliStateUnmanaged: "无法自动升级",
-  cliStateNotInstalled: "未安装",
+  cliStateNotInstalled: "未检测到",
   cliChannelNpm: "npm",
   cliChannelNpmBun: "npm·bun",
   cliChannelNpmExternal: "非 npm 全局",
@@ -1237,9 +1239,11 @@ export const en: Record<keyof typeof zh, string> = {
   cliStateCurrent: "Up to date",
   cliStateAhead: "Ahead of latest",
   cliStateDelegated: "Updater available",
+  // Same conclusion for `not-installed` (snapshot says the CLI is absent) and
+  // `unknown` (probe failed); two wordings would make one fact engine-dependent.
   cliStateUnknown: "Not detected",
   cliStateUnmanaged: "Cannot auto-update",
-  cliStateNotInstalled: "Not installed",
+  cliStateNotInstalled: "Not detected",
   cliChannelNpm: "npm",
   cliChannelNpmBun: "npm·bun",
   cliChannelNpmExternal: "Non-npm global",

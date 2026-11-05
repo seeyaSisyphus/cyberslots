@@ -14,7 +14,7 @@ import type { ToolGroupItemOf } from '@shared/turnFold';
 import type { RemoteMessage } from '../rpc/protocol';
 
 type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
-import { ActivityGroup } from './TurnParts';
+import { ActivityGroup } from './ActivityGroup';
 
 const roots: Root[] = [];
 
@@ -98,6 +98,65 @@ function clickButtonWithText(container: HTMLElement, text: string): void {
     button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
   });
 }
+
+describe('mobile activity tail hold', () => {
+  it('holdOpen 保持活动窗：工具间隙不折回摘要，下一工具续写同一组', async () => {
+    const entries = [readTool('t1', 'completed', 1000)];
+    const { container, root } = await mount(<ActivityGroup group={group(entries)} holdOpen />);
+    expect(container.textContent).toContain('Exploring');
+    expect(container.textContent).not.toContain('Read 1 file');
+
+    await act(async () => {
+      root.render(<ActivityGroup group={group([...entries, readTool('t2', 'in_progress', 1200)])} holdOpen />);
+    });
+    expect(container.textContent?.split('Exploring').length).toBe(2); // 只有一份顶栏
+    expect(container.textContent).toContain('t2');
+  });
+
+  it('holdOpen 翻转 false：摘要立即接顶栏，220ms 后预览卸载，后续帧不再重开', async () => {
+    const entries = [readTool('t1', 'completed', 1000)];
+    const { container, root } = await mount(<ActivityGroup group={group(entries)} holdOpen />);
+    expect(container.textContent).toContain('Exploring');
+
+    await act(async () => {
+      root.render(<ActivityGroup group={group(entries)} holdOpen={false} />);
+    });
+    expect(container.textContent).toContain('Read 1 file');
+    expect(container.textContent).not.toContain('Exploring');
+
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(container.textContent).toContain('Read 1 file');
+    expect(container.textContent).not.toContain('t1');
+
+    await act(async () => {
+      root.render(<ActivityGroup group={group(entries)} holdOpen={false} />);
+    });
+    expect(container.textContent?.split('Read 1 file').length).toBe(2);
+    expect(container.textContent).not.toContain('Exploring');
+  });
+
+  it('历史 / 冷启动（holdOpen 缺省且无在途条目）：首帧即静态摘要，不播活动窗', async () => {
+    const entries = [readTool('t1', 'completed', 1000)];
+    const { container } = await mount(<ActivityGroup group={group(entries)} />);
+    expect(container.textContent).toContain('Read 1 file');
+    expect(container.textContent).not.toContain('Exploring');
+  });
+
+  it('封口时用户正展开思考：落定到打开摘要，阅读现场不被收起', async () => {
+    const entries = [readTool('t1', 'completed', 1000), thinking('th1', false, 'OLD REASONING BODY', 1100)];
+    const { container, root } = await mount(<ActivityGroup group={group(entries)} holdOpen />);
+    clickButtonWithText(container, 'Thought for 1s');
+    expect(container.textContent).toContain('OLD REASONING BODY');
+
+    await act(async () => {
+      root.render(<ActivityGroup group={group(entries)} holdOpen={false} />);
+    });
+    expect(container.textContent).toContain('Read 1 file');
+    expect(container.textContent).toContain('OLD REASONING BODY');
+  });
+});
 
 describe('mobile thinking expand survives activity collapse', () => {
   it('keeps a user-expanded finished thought open when a later thinking ends', async () => {

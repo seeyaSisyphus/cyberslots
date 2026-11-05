@@ -2,8 +2,8 @@
 /**
  * 主对话列横向几何同轴对齐契约测试（契约 111 / 契约 80）：
  *
- * 唯一基准线 = 输入框外框（`rounded-modal` = 24px 圆角）上部水平直线的左右视觉切点 `[cardLeft + 16, cardRight - 16]`。
- * （外框虽为 24px 饱满大圆角，但在 x=16px 处圆弧距顶边平直落差仅 1.3px，视觉上已完全落平进入平直段）。
+ * 内容列与输入框文本基准 = 输入框外框上部水平直线的左右视觉切点 `[cardLeft + 16, cardRight - 16]`。
+ * TopRails 在此基础上每侧单独多内收 2px；正文、审批／提问列和输入框排版不随 rail 联动。
  *
  * 无论宽列（≥816px）、过渡列（768~816px）还是展开右侧面板后的窄列（<768px），
  * 也无论短对话（未溢出）还是长对话（出现 4px 纵向滚动条）：
@@ -23,7 +23,7 @@ import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { tokenPx } from '../test-utils/spacing';
 import ChatView from './ChatView';
-import { COMPOSER_VISUAL_TANGENT_PX } from './chatColumnLayout';
+import { COMPOSER_TOP_RAILS_EXTRA_INSET_PX, COMPOSER_VISUAL_TANGENT_PX } from './chatColumnLayout';
 
 const SID = 's-column-align';
 const SCROLLBAR_W = 4; // index.css `*::-webkit-scrollbar { width: 4px }`
@@ -143,7 +143,7 @@ function resolveElementBoxes(
 
 const roots: Root[] = [];
 
-describe('ChatView × Composer × QuestionPin 横向 16px 视觉切点严格对齐契约（契约 111 / 契约 80）', () => {
+describe('ChatView × Composer × QuestionPin 16px 内容基准与 rail 独立 18px 内缩契约（契约 111 / 契约 80）', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     document.body.innerHTML = '';
@@ -257,7 +257,7 @@ describe('ChatView × Composer × QuestionPin 横向 16px 视觉切点严格对�
       vi.advanceTimersByTime(100);
     });
 
-    // ① 基准线：Composer 外框与内腔去掉圆角过渡段后的水平直线视觉切点（内缩 16px）
+    // ① 内容列与 Composer 输入文字的基准保持 16px，不随 rail 的独立修正联动
     const chipInput = columnHost.querySelector<HTMLElement>('[data-composer-input]')!;
     const composerCard = chipInput.parentElement!;
     const cardGeom = resolveElementBoxes(columnHost, composerCard, colWidth, hasOverflow);
@@ -300,11 +300,15 @@ describe('ChatView × Composer × QuestionPin 横向 16px 视觉切点严格对�
     const pinGeom = resolveElementBoxes(columnHost, pinInner, colWidth, hasOverflow);
     expect(pinGeom.contentBox.right).toBe(outerStraight.right);
 
-    // ⑥ TopRails 外框左右边界 === 上部直线左右端点（契约 80）
+    // ⑥ 只有 TopRails 每侧额外内缩 2px；其余内容列保持原基准
     const topRails = composerCard.previousElementSibling as HTMLElement;
     expect(topRails).not.toBeNull();
     const railsGeom = resolveElementBoxes(columnHost, topRails, colWidth, hasOverflow);
-    expect(railsGeom.borderBox).toEqual(outerStraight);
+    expect(COMPOSER_TOP_RAILS_EXTRA_INSET_PX).toBe(2);
+    expect(railsGeom.borderBox).toEqual({
+      left: outerStraight.left + COMPOSER_TOP_RAILS_EXTRA_INSET_PX,
+      right: outerStraight.right - COMPOSER_TOP_RAILS_EXTRA_INSET_PX,
+    });
 
     // ⑦ PermissionSheet 内层内容列左右边界 === 上部直线左右端点（契约 80 / 契约 111）
     const permOuter = scrollWrap.nextElementSibling as HTMLElement;

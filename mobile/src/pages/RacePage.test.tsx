@@ -11,7 +11,7 @@ import type { Root } from 'react-dom/client';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { RemoteRaceGroup } from '../rpc/protocol';
+import type { PublicSettings, RemoteRaceGroup } from '../rpc/protocol';
 
 vi.mock('../rpc/client', async (importOriginal) =>
   (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal(), {
@@ -302,6 +302,97 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
     expect(container.textContent).not.toContain('44,509');
     expect(container.textContent).not.toContain('619,307');
     expect(container.textContent).not.toContain('9,040');
+  });
+
+  it('选手卡 Token 行尾追加预估费用（主进程算价，按显示币种折算；部分无价只报下限）', async () => {
+    const race = makeRace({
+      stage: 'done',
+      interrupted: false,
+      roleViews: {
+        racerA: { active: false, finished: true, status: 'idle', inputTokens: 43_100, outputTokens: 883, costUsd: 0.05 },
+        racerB: { active: false, finished: true, status: 'idle', inputTokens: 1_000, outputTokens: 20, costUsd: 0.3, costPartial: true },
+      },
+    });
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+      // 展示币种与用量页/统计卡同源：主进程只下发 USD，端内按汇率折算。
+      settings: { displayCurrency: 'cny', cnyRate: 7.2 } as unknown as PublicSettings,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    // A：0.05 USD → ≈¥0.36；B：0.3 USD 但含未匹配费率的模型 → ≥¥2.16。
+    // 元素级断言（RoleCost 根节点）：相邻 span 的 textContent 无空白，符号与
+    // 金额是拼在一起的，全局 toContain 无法区分「前缀错了」还是「没渲染」。
+    const costTexts = Array.from(container.querySelectorAll('[data-testid="race-role-cost"]')).map(
+      (el) => el.textContent?.trim() ?? '',
+    );
+    expect(costTexts).toContain('≈¥0.36');
+    expect(costTexts).toContain('≥¥2.16');
+    // 费用必须紧跟在 token 数量之后（同一行），不是另起一行。
+    const row = Array.from(container.querySelectorAll('div.inline-flex')).find(
+      (el) => el.textContent?.includes('43.1k') && el.textContent?.includes('¥0.36'),
+    );
+    expect(row).toBeTruthy();
+    expect(row?.textContent).toContain('↓');
+
+    // 复位展示币种，避免影响同文件后续用例（store 是单例）。挂载后的 store 写入
+    // 必须走 act，否则 React 会报 act(...) 警告。
+    act(() => {
+      useRemoteStore.setState({ settings: null });
+    });
+  });
+
+  it('仅台账费用（无 token 汇总）与执行角色卡同样展示；极小额不叠「≈」前缀', async () => {
+    const race = makeRace({
+      stage: 'done',
+      interrupted: false,
+      roles: {
+        racerA: { engine: 'codex', modelId: 'deepseek-flash', effort: 'high' },
+        racerB: { engine: 'kimi', modelId: 'k3-256k', effort: 'high' },
+        builder: { engine: 'codex', modelId: 'deepseek-flash', effort: 'high' },
+      },
+      sessions: { racerA: 'sess-a', racerB: 'sess-b', builder: 'sess-builder' },
+      roleViews: {
+        // 只有费用、没有 turn_end token 汇总：中断回合的台账费用，行仍须出现。
+        racerA: { active: false, finished: true, status: 'idle', costUsd: 0.005 },
+        racerB: { active: false, finished: true, status: 'idle' },
+        builder: { active: false, finished: true, status: 'idle', costUsd: 0.2 },
+      },
+    });
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+      settings: { displayCurrency: 'cny', cnyRate: 7.2 } as unknown as PublicSettings,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    // 0.005 USD → 0.036 CNY < 0.07 阈值：fmtCost 已给 `<¥0.07`，不得再拼前缀。
+    // 必须做元素级断言：相邻 span 的 textContent 无空白（旧实现会渲染成
+    // `≈<¥0.07`），`toContain('<¥0.07')` 在旧实现里同样通过，抓不到回归。
+    const costTexts = Array.from(container.querySelectorAll('[data-testid="race-role-cost"]')).map(
+      (el) => el.textContent?.trim() ?? '',
+    );
+    expect(costTexts).toContain('<¥0.07');
+    expect(costTexts.some((text) => text.startsWith('≈<') || text.startsWith('≥<'))).toBe(false);
+    // 执行角色卡（builder）同样带费用：0.2 USD → ≈¥1.44。
+    expect(costTexts).toContain('≈¥1.44');
+
+    act(() => {
+      useRemoteStore.setState({ settings: null });
+    });
   });
 
   it('顶栏方案一整改：纯图标返回/中止、单行大标题；所属对话面包屑已移除', async () => {
@@ -1120,5 +1211,144 @@ describe('RacePage · 审计执行过程去重', () => {
 
     const modelSpan = roleRow?.querySelector('span.font-mono');
     expect(modelSpan?.className).toContain('leading-[1.2]');
+  });
+});
+
+describe('RacePage · 选手卡片剔除按钮布局', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('三人在场时剔除按钮与状态文本同在 ml-auto 右侧容器内，贴靠状态文本', async () => {
+    const race = makeRace({
+      roles: {
+        racerA: { engine: 'codex', modelId: 'deepseek-flash', effort: 'high' },
+        racerB: { engine: 'kimi', modelId: 'k3-256k', effort: 'high' },
+        racerC: { engine: 'omp', modelId: 'claude-3-5', effort: 'high' },
+      },
+      sessions: { racerA: 'sess-a', racerB: 'sess-b', racerC: 'sess-c' },
+      roleViews: {
+        racerA: { active: true, finished: false, status: 'running', activity: '正在规划' },
+        racerB: { active: true, finished: false, status: 'running', activity: '正在规划' },
+        racerC: { active: true, finished: false, status: 'running', activity: '正在规划' },
+      },
+    });
+    useRemoteStore.setState({ races: [race] });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const buttons = Array.from(container.querySelectorAll('button'));
+    const eliminateBtn = buttons.find((b) => b.textContent?.includes('剔除'));
+    expect(eliminateBtn).toBeTruthy();
+
+    const rightContainer = eliminateBtn?.parentElement;
+    expect(rightContainer?.className).toContain('ml-auto');
+    expect(rightContainer?.className).toContain('items-center');
+
+    const statusSpan = rightContainer?.querySelector('span.whitespace-nowrap');
+    expect(statusSpan?.textContent).toBe('进行中');
+    expect(rightContainer?.querySelector('.font-mono')).toBeNull();
+  });
+});
+
+describe('RacePage · 顶栏中止二段确认', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    useI18nStore.setState({ locale: 'zh' });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    vi.useRealTimers();
+  });
+
+  it('点击中止按钮进入武装二段态，再次点击才触发 stopRace，3秒未确认自动复位', async () => {
+    const stopRace = vi.fn().mockResolvedValue(true);
+    useRemoteStore.setState({ stopRace });
+    const race = makeRace({ stage: 'planning', interrupted: false });
+    useRemoteStore.setState({ races: [race] });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const topBar = container.querySelector('div.flex.shrink-0.items-center.gap-2.px-3.py-2');
+    expect(topBar).toBeTruthy();
+    const buttons = Array.from(topBar!.querySelectorAll('button'));
+    const stopBtn = buttons.find((b) => b.getAttribute('aria-label') === '中止');
+    expect(stopBtn).toBeTruthy();
+    expect(stopBtn?.textContent).not.toContain('确认中止？');
+
+    // 第一次点击：武装态，不触发 stopRace
+    await act(async () => {
+      stopBtn!.click();
+    });
+    expect(stopRace).not.toHaveBeenCalled();
+    expect(stopBtn?.textContent).toContain('确认中止？');
+    expect(stopBtn?.getAttribute('aria-label')).toBe('确认中止？');
+
+    // 3秒后自动复位
+    act(() => {
+      vi.advanceTimersByTime(3100);
+    });
+    expect(stopBtn?.textContent).not.toContain('确认中止？');
+    expect(stopBtn?.getAttribute('aria-label')).toBe('中止');
+    expect(stopRace).not.toHaveBeenCalled();
+
+    // 再次点击进入武装态，并在3秒内二次点击：触发 stopRace
+    await act(async () => {
+      stopBtn!.click();
+    });
+    expect(stopBtn?.textContent).toContain('确认中止？');
+
+    await act(async () => {
+      stopBtn!.click();
+    });
+    expect(stopRace).toHaveBeenCalledWith('race-test-1');
+  });
+
+  it('赛马处于打断态时，按钮显示为「继续」，点击直接触发 resumeRace 无需二段确认', async () => {
+    const resumeRace = vi.fn().mockResolvedValue(true);
+    useRemoteStore.setState({ resumeRace });
+    const race = makeRace({ stage: 'planning', interrupted: true });
+    useRemoteStore.setState({ races: [race] });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const topBar = container.querySelector('div.flex.shrink-0.items-center.gap-2.px-3.py-2');
+    const buttons = Array.from(topBar!.querySelectorAll('button'));
+    const resumeBtn = buttons.find((b) => b.getAttribute('aria-label') === '继续');
+    expect(resumeBtn).toBeTruthy();
+
+    await act(async () => {
+      resumeBtn!.click();
+    });
+    expect(resumeRace).toHaveBeenCalledWith('race-test-1');
   });
 });

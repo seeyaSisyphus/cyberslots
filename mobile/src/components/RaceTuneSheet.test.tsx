@@ -262,4 +262,122 @@ describe('RaceTuneSheet 按环节可调角色', () => {
     expect(hasRoleRow('选手 A')).toBe(false);
     expect(hasRoleRow('执行者')).toBe(false);
   });
+
+  // 执行者 dsh 模式：preset 是创建角色会话时的参数 —— 会话未创建时可调（用户
+  // 「builder 都没开始呢，应该可以调整 dsh 模式」），创建后转只读锁形（与桌面
+  // RoleTuneDialog 同口径）。
+  const withDshBuilder = (over: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup =>
+    race('building', {
+      roles: { ...ROLES, builder: { engine: 'dsh', modelId: 'deepseek-r1', agentPreset: 'minimal' } },
+      ...over,
+    } as Partial<RemoteRaceGroup>);
+
+  it('执行者会话未创建 → 模式可切，预选极简模式', async () => {
+    await mount(withDshBuilder());
+    expect(host.querySelector('[data-preset-wing="editable"]')).not.toBeNull();
+    expect(host.textContent).toContain('极简模式');
+    const presetButtons = Array.from(host.querySelectorAll('[data-tune-role="builder"] button'));
+    expect(presetButtons.some((b) => (b.textContent ?? '').includes('标准模式'))).toBe(true);
+  });
+
+  it('切到极简模式后保存 → race.updateRole 载荷带 agentPreset=minimal（整链，不只看控件）', async () => {
+    await mount(
+      withDshBuilder({
+        roles: { ...ROLES, builder: { engine: 'dsh', modelId: 'deepseek-r1', agentPreset: 'standard' } },
+      }),
+    );
+    const row = host.querySelector('[data-tune-role="builder"]');
+    expect(row).not.toBeNull();
+    const minimalBtn = Array.from(row!.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('极简模式'),
+    );
+    expect(minimalBtn, '极简档按钮').toBeDefined();
+    await act(async () => {
+      minimalBtn!.click();
+    });
+
+    const saveBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('保存配置'),
+    );
+    expect(saveBtn, '保存按钮').toBeDefined();
+    await act(async () => {
+      saveBtn!.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    const calls = (client.call as unknown as { mock: { calls: unknown[][] } }).mock.calls;
+    const update = calls.find((c) => c[0] === 'race.updateRole');
+    expect(update, '必须真的调用 race.updateRole').toBeDefined();
+    const payload = update![1] as { role: string; cfg: { agentPreset?: string } };
+    expect(payload.role).toBe('builder');
+    expect(payload.cfg.agentPreset).toBe('minimal');
+  });
+
+  it('锁定态换引擎往返（dsh→codex→dsh）保存后仍带 agentPreset=minimal（整链）', async () => {
+    vi.spyOn(client, 'call').mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === 'engine.listAvailable') {
+        return [
+          { id: 'codex', label: 'Codex', available: true },
+          { id: 'dsh', label: 'DeepSeek Harness', available: true },
+          { id: 'kimi', label: 'Kimi Code', available: true },
+          { id: 'claude', label: 'Claude Code', available: true },
+        ];
+      }
+      if (method === 'engine.settingsCatalog') {
+        return {
+          codex: { models: [{ value: 'm', label: 'm', efforts: [], provider: 'openai', providerLabel: 'OpenAI' }] },
+          dsh: { models: [{ value: 'deepseek-r1', label: 'DeepSeek R1', efforts: [] }] },
+          kimi: { models: [{ value: 'k3', label: 'k3', efforts: [] }] },
+          claude: { models: [{ value: 'opus', label: 'opus', efforts: [] }] },
+        };
+      }
+      return {};
+    });
+    await mount(
+      withDshBuilder({
+        roles: { ...ROLES, builder: { engine: 'dsh', modelId: 'deepseek-r1', agentPreset: 'minimal' } },
+        sessions: { builder: 's1' },
+      }),
+    );
+    const engineBtn = (): HTMLButtonElement =>
+      host.querySelector('[data-tune-role="builder"] button[data-role-field="engine"]') as HTMLButtonElement;
+    const pickEngine = async (label: string): Promise<void> => {
+      await act(async () => {
+        engineBtn().click();
+      });
+      const btn = Array.from(document.body.querySelectorAll('button')).find(
+        (b) => !host.contains(b) && (b.textContent ?? '').trim() === label,
+      );
+      expect(btn, label).toBeDefined();
+      await act(async () => {
+        btn!.click();
+      });
+    };
+    await pickEngine('Codex');
+    await pickEngine('DSH');
+
+    const saveBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('保存配置'),
+    );
+    expect(saveBtn).toBeDefined();
+    await act(async () => {
+      saveBtn!.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    const calls = (client.call as unknown as { mock: { calls: unknown[][] } }).mock.calls;
+    const update = calls.find((c) => c[0] === 'race.updateRole');
+    expect(update).toBeDefined();
+    const payload = update![1] as { cfg: { agentPreset?: string } };
+    expect(payload.cfg.agentPreset).toBe('minimal');
+  });
+
+  it('执行者会话已创建 → 只读锁形展示当前模式，不再给可点档位', async () => {
+    await mount(withDshBuilder({ sessions: { builder: 's1' } }));
+    expect(host.textContent).toContain('极简模式');
+    expect(host.querySelector('[data-preset-wing="readonly"]')).not.toBeNull();
+    expect(host.querySelector('[data-preset-wing="editable"]')).toBeNull();
+    const presetButtons = Array.from(host.querySelectorAll('[data-tune-role="builder"] button'));
+    expect(presetButtons.some((b) => (b.textContent ?? '').includes('标准模式'))).toBe(false);
+  });
 });

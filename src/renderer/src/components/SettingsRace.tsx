@@ -7,21 +7,17 @@
  */
 
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { Lock } from 'lucide-react';
 
-import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
-import { effortLabel } from '@shared/format';
-import { withCurrent } from '@shared/modelCatalog';
-import { RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode } from '@shared/race';
+import { RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode, type RaceRole } from '@shared/race';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
-import type { AppSettings, EngineId, RaceRoleDefaultSetting } from '@shared/types';
-import { adoptStrategyLabel, raceRoleKey, useT } from '../i18n';
+import type { AppSettings, RaceRoleDefaultSetting } from '@shared/types';
+import { adoptStrategyLabel, useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
-import { DEFAULT_ENGINE_ORDER, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
+import { DEFAULT_ENGINE_ORDER, useEngineOrder } from './EngineIcon';
 import { useEngineCatalogs } from '../hooks/useEngineCatalogs';
-import { Select } from './Select';
 import { SettingGroup, SettingRow, Toggle } from './SettingRow';
 import { Tip } from './Tip';
+import { RaceRoleColumns, RaceRoleRows, type RaceRoleRowValue } from './race/RaceRoleRows';
 function RaceSection({ title, children }: { title: string; children: ReactNode }): JSX.Element {
   return (
     <section data-settings-section>
@@ -64,6 +60,24 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
     commit({ race: { ...race, roles: { ...race.roles, [role]: next } } });
   };
 
+  // 各角色当前值（未配置的角色用引擎默认占位，与旧内联实现同口径）。
+  const roleValues = RACE_ROLES.reduce<Partial<Record<RaceRole, RaceRoleRowValue>>>((acc, role) => {
+    acc[role] = race.roles[role] ?? { engine: defaultFallbackEngine, modelId: '', effort: '' };
+    return acc;
+  }, {});
+  /** 设置面：空模型/空档位 = 跟随引擎默认，故换引擎/模型时清空这两项。 */
+  const onRowChange = (role: RaceRole, p: Partial<RaceRoleRowValue>): void => {
+    if (p.engine !== undefined) {
+      patchRole(role, { engine: p.engine, modelId: '', effort: '' });
+      return;
+    }
+    if (p.modelId !== undefined) {
+      patchRole(role, { modelId: p.modelId, effort: '' });
+      return;
+    }
+    patchRole(role, p);
+  };
+
   return (
     <div className="space-y-6">
       <RaceSection title={t('raceLineup')}>
@@ -104,71 +118,20 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
                 </Tip>
               ))}
             </div>
-          {(currentMode === 'suggest' || currentMode === 'auto') &&
-            (() => {
-              const d: RaceRoleDefaultSetting = race.roles.preJudge ?? { engine: defaultFallbackEngine, modelId: '', effort: '' };
-              const mOpts = modelOptions(d.engine);
-              const effOpts = effortOptions(d.engine, d.modelId);
-              const modelItems = withCurrent(
-                [{ value: '', label: t('raceFollowEngineDefault') }, ...mOpts],
-                d.modelId,
-                (v) => ({ value: v, label: v }),
-              );
-              const showPresetReadonly = engineSupportsAgentPreset(d.engine);
-              return (
-                <div>
-                  <div className="mt-2 grid grid-cols-[88px_1fr_1.4fr_110px] items-center gap-2">
-                    <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey('preJudge'))}</span>
-                    <Select
-                      value={d.engine}
-                      onChange={(v) => patchRole('preJudge', { engine: v as EngineId, modelId: '', effort: '' })}
-                      className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                    >
-                      {engineOrder.map((eng) => (
-                        <option key={eng} value={eng} disabled={raceAvailability ? !raceAvailability[eng] : false}>
-                          {ENGINE_LABELS[eng]}
-                          {raceAvailability && !raceAvailability[eng] ? t('raceNotInstalled') : ''}
-                        </option>
-                      ))}
-                    </Select>
-                    <Select
-                      value={d.modelId}
-                      onChange={(v) => patchRole('preJudge', { modelId: v, effort: '' })}
-                      items={modelItems}
-                      searchPlaceholder={t('ocSearchModel')}
-                      className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                    />
-                    <Select
-                      value={d.effort ?? ''}
-                      onChange={(v) => patchRole('preJudge', { effort: v })}
-                      disabled={effOpts.length === 0}
-                      className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:opacity-60"
-                    >
-                      <option value="">{t('raceEffortDefaultMax')}</option>
-                      {effOpts.map((ef) => (
-                        <option key={ef} value={ef}>
-                          {effortLabel(ef)}
-                        </option>
-                      ))}
-                    </Select>
-                  </div>
-                  {showPresetReadonly && (
-                    <div className="mt-1.5 grid grid-cols-[88px_1fr] items-center gap-2">
-                      <span />
-                      <Tip content={t('raceDshPresetLockedWhy')}>
-                        <span className="flex w-fit cursor-help items-center gap-2 text-[11px] text-ink-faint">
-                          <span className="shrink-0">{t('agentPreset')}</span>
-                          <span className="flex items-center gap-1 rounded-md border border-line bg-bg-panel px-2 py-0.5">
-                            {t('agentPresetStandard')}
-                            <Lock size={10} />
-                          </span>
-                        </span>
-                      </Tip>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
+          {(currentMode === 'suggest' || currentMode === 'auto') && (
+            <div className="mt-2">
+              <RaceRoleRows
+                roles={['preJudge']}
+                values={{ preJudge: race.roles.preJudge ?? { engine: defaultFallbackEngine, modelId: '', effort: '' } }}
+                modelOptions={modelOptions}
+                effortOptions={effortOptions}
+                engineOrder={engineOrder}
+                availability={raceAvailability}
+                mode="followDefault"
+                onChange={onRowChange}
+              />
+            </div>
+          )}
           {currentMode === 'designate' &&
             (() => {
               const letters = ['A', 'B', ...(race.enableRacerC ? ['C'] : [])];
@@ -203,95 +166,17 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
       </RaceSection>
 
       <RaceSection title={t('raceRoleDefaults')}>
-        <div className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_110px] gap-2 px-1 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">
-          <span>{t('raceColRole')}</span>
-          <span>{t('engine')}</span>
-          <span>{t('model')}</span>
-          <span>{t('effort')}</span>
-        </div>
-        {RACE_ROLES.map((role) => {
-          const d: RaceRoleDefaultSetting = race.roles[role] ?? { engine: defaultFallbackEngine, modelId: '', effort: '' };
-          const mOpts = modelOptions(d.engine);
-          const effOpts = effortOptions(d.engine, d.modelId);
-          const modelItems = withCurrent(
-            [{ value: '', label: t('raceFollowEngineDefault') }, ...mOpts],
-            d.modelId,
-            (v) => ({ value: v, label: v }),
-          );
-          const showPreset = role === 'builder' && engineSupportsAgentPreset(d.engine);
-          const showPresetReadonly = role !== 'builder' && engineSupportsAgentPreset(d.engine);
-          return (
-            <div key={role}>
-              <div className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_110px] items-center gap-2">
-                <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey(role))}</span>
-                <Select
-                  value={d.engine}
-                  onChange={(v) => patchRole(role, { engine: v as EngineId, modelId: '', effort: '' })}
-                  className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                >
-                  {engineOrder.map((eng) => (
-                    <option key={eng} value={eng} disabled={raceAvailability ? !raceAvailability[eng] : false}>
-                      {ENGINE_LABELS[eng]}
-                      {raceAvailability && !raceAvailability[eng] ? t('raceNotInstalled') : ''}
-                    </option>
-                  ))}
-                </Select>
-                <Select
-                  value={d.modelId}
-                  onChange={(v) => patchRole(role, { modelId: v, effort: '' })}
-                  items={modelItems}
-                  searchPlaceholder={t('ocSearchModel')}
-                  className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                />
-                <Select
-                  value={d.effort ?? ''}
-                  onChange={(v) => patchRole(role, { effort: v })}
-                  disabled={effOpts.length === 0}
-                  className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:opacity-60"
-                >
-                  <option value="">{t('raceEffortDefaultMax')}</option>
-                  {effOpts.map((ef) => (
-                    <option key={ef} value={ef}>
-                      {effortLabel(ef)}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-              {showPreset && (
-                <div className="mb-1.5 grid grid-cols-[88px_1fr] items-center gap-2">
-                  <span />
-                  <Tip content={t('agentPresetLocked')}>
-                    <label className="flex items-center gap-2">
-                      <span className="shrink-0 text-[11px] text-ink-faint">{t('agentPreset')}</span>
-                      <Select
-                        value={d.agentPreset ?? 'standard'}
-                        onChange={(v) => patchRole(role, { agentPreset: v })}
-                        className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                      >
-                        <option value="standard">{t('agentPresetStandard')}</option>
-                        <option value="minimal">{t('agentPresetMinimal')}</option>
-                      </Select>
-                    </label>
-                  </Tip>
-                </div>
-              )}
-              {showPresetReadonly && (
-                <div className="mb-1.5 grid grid-cols-[88px_1fr] items-center gap-2">
-                  <span />
-                  <Tip content={t('raceDshPresetLockedWhy')}>
-                    <span className="flex w-fit cursor-help items-center gap-2 text-[11px] text-ink-faint">
-                      <span className="shrink-0">{t('agentPreset')}</span>
-                      <span className="flex items-center gap-1 rounded-md border border-line bg-bg-panel px-2 py-0.5">
-                        {t('agentPresetStandard')}
-                        <Lock size={10} />
-                      </span>
-                    </span>
-                  </Tip>
-                </div>
-              )}
-            </div>
-          );
-        })}
+        <RaceRoleColumns />
+        <RaceRoleRows
+          roles={RACE_ROLES}
+          values={roleValues}
+          modelOptions={modelOptions}
+          effortOptions={effortOptions}
+          engineOrder={engineOrder}
+          availability={raceAvailability}
+          mode="followDefault"
+          onChange={onRowChange}
+        />
       </RaceSection>
     </div>
   );

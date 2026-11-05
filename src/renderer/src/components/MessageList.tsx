@@ -14,7 +14,7 @@
  *    进行态标签，指示器不再重复同一个词（避免两行 Thinking 挨着）。
  */
 
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight, Telescope, TerminalSquare } from 'lucide-react';
 
 import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
@@ -94,6 +94,10 @@ function MessageList({
   const highlightId = searchHighlight?.sessionId === sessionId ? searchHighlight.messageId : undefined;
   // 主进程侧投递在途（cron/赛马等来源无 sending）：引擎启动/落库期同样算进行态。
   const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
+  // 宿主回合**真实在途**（活动组流尾驻留的唯一宿主信号）：冷启动 starting、
+  // 发送前 sending、投递期 dispatching 与 idle/closed/error 都不算 —— 否则历史
+  // 缺 turn_end 的会话会被误判成仍在跑。
+  const turnActive = status === 'running' || status === 'awaiting';
   // 单条回答费用：收集当前消息流里的 turn_end 快照，交给主进程按当前
   // 费率表批量计算。version 用请求快照序列化值 —— 仅回合统计行的
   // usage/模型快照变化（含 kimi 迟到的 usage.update 回填）才重算，
@@ -156,8 +160,8 @@ function MessageList({
     !dispatching &&
     !(bgPending && bgPending.alive + bgPending.pending > 0);
   const items = useMemo(
-    () => buildRenderItems(messages, { taskRunSettled, goalActive, retryPending }),
-    [messages, taskRunSettled, goalActive, retryPending],
+    () => buildRenderItems(messages, { taskRunSettled, goalActive, retryPending, turnActive }),
+    [messages, taskRunSettled, goalActive, retryPending, turnActive],
   );
   const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
   // 单回合过程指标（API 调用 / LLM 时间 / 工具调用与耗时）：回答信息 tip 用，
@@ -179,7 +183,7 @@ function MessageList({
           </div>
         ) : it.type === 'tools' ? (
           <div key={it.id} data-msg-id={it.entries[0]!.id} data-message-ids={it.entries.map((e) => e.id).join(' ')}>
-            <ToolGroup entries={it.entries} />
+            <ToolGroup entries={it.entries} holdOpen={it.holdOpen} />
           </div>
         ) : (
           <div
@@ -204,7 +208,7 @@ function MessageList({
           进行态」外还必须「流尾确有未收尾回合」——只按会话状态门控时，状态投影晚于
           消息流落地（推送乱序/丢帧）会在「已停止」统计行下留一行虚假进行态（契约 8
           双端同构；2026-10-13 真机报障）。 */}
-      {(status === 'running' || status === 'awaiting' || sending || dispatching) && shouldShowWorkingTail(messages) && <ActivityIndicator />}
+      {(status === 'running' || status === 'awaiting' || sending || dispatching) && shouldShowWorkingTail(messages, { turnActive }) && <ActivityIndicator />}
       {/* 子代理执行过程大窗宿主：挂在**折叠之上**（本层正是折叠的决策者），故卡片被折进
           `Worked for` 后大窗照旧存活 —— 修「subagent 完成后弹窗被自动关掉」。 */}
       <ExecTranscriptModalHost sessionId={sessionId} messages={messages} />
@@ -291,22 +295,26 @@ function WorkedFor({
 
 /** 工具活动组 —— 活动窗方案：
  *  进行中 = 状态行 + 1px 扫描线 + 历史视窗（按可见行数 20/40/60px 渐进，
- *  3 行封顶；新行从底部推入、旧行上移到顶部被渐隐遮罩吞掉），回合结束
- *  坍缩成单行摘要，点击展开完整历史（含各行的输出/diff 查看入口）。
- *  3 行后高度恒定不随步数增长，「进行→折叠」的高度突变只发生一次且在
- *  回合边界，页面跳动被压到最小。
+ *  3 行封顶；新行从底部推入、旧行上移到顶部被渐隐遮罩吞掉）。工具间隙由
+ *  `holdOpen` 驻留（连续工具续写同组），正文/产物卡/回合收尾到达时只做一次
+ *  220ms 阻尼收拢并退回单行摘要，点击可展开完整历史（含输出/diff 入口）。
+ *  3 行后高度恒定不随步数增长，同一活动组不再反复收放。
  *
  *  分类 / 入组 / 摘要 / 快照签名全部读 @shared/toolPresentation 与
  *  @shared/turnFold，端内只做呈现映射（契约 202/431）。 */
-function ToolGroup({ entries }: { entries: GroupEntry[] }): JSX.Element {
+function ToolGroup({ entries, holdOpen = false }: { entries: GroupEntry[]; holdOpen?: boolean }): JSX.Element {
   const tools = entries.filter((e): e is ToolMsg => e.kind === 'tool_call');
   const active = entries.some((e) =>
     e.kind === 'tool_call' ? e.status === 'in_progress' || e.status === 'pending' : e.streaming,
   );
+  // 活动窗展开条件 = 组内有真实在途条目 **或** 该组仍驻留在流尾（holdOpen）。
+  // 后者跨越工具间隙保持展开，连续工具直接续写同一组；永久后继到达时由
+  // 共享投影撤销 holdOpen，这里只观察到 true→false 的单次收拢。
+  const windowOpen = active || holdOpen;
 
-  // 活动窗 ↔ 完成摘要按 active 条件渲染会卸载/重挂载子树：用户手动展开的
+  // 活动窗 ↔ 完成摘要按 windowOpen 条件渲染会卸载/重挂载子树：用户手动展开的
   // 思考正文会在迟到的 thinking 流式开始→结束的往返切换中丢失。因此把两个
-  // 视图的展开状态都提升到 ToolGroup 级，active 边界切换不再吞掉用户展开。
+  // 视图的展开状态都提升到 ToolGroup 级，边界切换不再吞掉用户展开。
   // 用 Record 保存每条 thinking 的用户显式开合（默认态之外），天然支持
   // 多条思考同时展开 —— 点开历史思考不会挤掉正在流式自动展开的思考。
   const [summaryOpen, setSummaryOpen] = useState(false);
@@ -314,17 +322,30 @@ function ToolGroup({ entries }: { entries: GroupEntry[] }): JSX.Element {
   const setThinkOverride = (id: string, open: boolean): void => {
     setThinkOverrides((prev) => (prev[id] === open ? prev : { ...prev, [id]: open }));
   };
+  // 运行期 true→false 的单次阻尼收拢：顶栏立即换成可交互摘要，旧预览窗
+  // 220ms 收起后卸载。冷启动/历史首屏（prev=false）不播动画。
+  const [collapsing, setCollapsing] = useState(false);
 
-  // 组从活动态收拢为摘要的那一刻，若用户正展开着任意一条思考，保持摘要
-  // 打开，让正在阅读的正文连续可见，而不是随新 thinking 落幕一起被自动折回
-  // 单行摘要。useLayoutEffect 与本次渲染同帧修正，避免先闪一帧折叠再展开。
-  const prevActive = useRef(active);
+  // 组从展开收拢为摘要的那一刻，若用户正展开着任意一条思考，直接落定到
+  // 打开摘要，让正在阅读的正文连续可见（不播放自动收拢、不先闪一帧折叠）。
+  // useLayoutEffect 与本次渲染同帧修正。
+  const prevWindowOpen = useRef(windowOpen);
   useLayoutEffect(() => {
-    if (prevActive.current && !active && Object.values(thinkOverrides).some(Boolean)) {
+    const wasOpen = prevWindowOpen.current;
+    prevWindowOpen.current = windowOpen;
+    if (!wasOpen || windowOpen) return;
+    // 手动阅读现场（摘要已展开 / 任一思考已展开）：直接落定，不播自动收拢。
+    if (summaryOpen || Object.values(thinkOverrides).some(Boolean)) {
       setSummaryOpen(true);
+      return;
     }
-    prevActive.current = active;
-  }, [active, thinkOverrides]);
+    setCollapsing(true);
+  }, [windowOpen]); // 只在开合翻转时判定；手动状态取翻转当帧快照
+  useEffect(() => {
+    if (!collapsing) return;
+    const id = setTimeout(() => setCollapsing(false), 220);
+    return () => clearTimeout(id);
+  }, [collapsing]);
 
   // 引擎对这批工具调用的一行摘要（claude tool_use_summary）：折叠/进行中都显示，
   // 取组内最后一个非空 groupSummary（按 id 归组，不受到达顺序影响）。
@@ -337,9 +358,10 @@ function ToolGroup({ entries }: { entries: GroupEntry[] }): JSX.Element {
     () => ({ counts: summarizeActivity(entries), rows: collapseSnapshotRuns(entries) }),
     [entries],
   );
+  const lead = activityLeadKind(counts);
 
-  // 进行中 → 活动窗（不可折叠；1~3 行渐进增高，3 行后恒定）。
-  if (active) {
+  // 进行中 / 流尾驻留 → 活动窗（不可折叠；1~3 行渐进增高，3 行后恒定）。
+  if (windowOpen) {
     return (
       <ActivityWindow
         rows={rows}
@@ -349,6 +371,34 @@ function ToolGroup({ entries }: { entries: GroupEntry[] }): JSX.Element {
         thinkOverrides={thinkOverrides}
         onThinkOverride={setThinkOverride}
       />
+    );
+  }
+
+  // 收拢过渡：摘要行已是交互态（点击展开完整历史），旧预览窗阻尼收起后卸载。
+  if (collapsing) {
+    return (
+      <>
+        <ToolSummary
+          lead={lead}
+          summary={formatActivitySummary(counts)}
+          breakdown={formatActivitySummary(counts, 'expanded')}
+          groupSummary={groupSummary}
+          failed={counts.failed}
+          rows={rows}
+          open={summaryOpen}
+          onOpenChange={setSummaryOpen}
+          thinkOverrides={thinkOverrides}
+          onThinkOverride={setThinkOverride}
+        />
+        <DampedCollapse>
+          <ActivityPreview
+            rows={rows}
+            entries={entries}
+            thinkOverrides={thinkOverrides}
+            onThinkOverride={setThinkOverride}
+          />
+        </DampedCollapse>
+      </>
     );
   }
 
@@ -374,7 +424,7 @@ function ToolGroup({ entries }: { entries: GroupEntry[] }): JSX.Element {
   // 其余 → 单行摘要，点击展开完整历史（按 rows 逐行：思考 / SnapshotRun / ShellCard / ToolLine）。
   return (
     <ToolSummary
-      lead={activityLeadKind(counts)}
+      lead={lead}
       summary={formatActivitySummary(counts)}
       breakdown={formatActivitySummary(counts, 'expanded')}
       groupSummary={groupSummary}
@@ -476,41 +526,8 @@ function ActivityWindow({
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, []);
-  // 被点开的思考正文内联插到该 Thinking 行正下方（手风琴），视窗解除
-  // 定高/遮罩让出空间——用户主动展开，允许的高度变化。
-  // 桌面端默认：流式思考自动展开；用户点击仅覆盖被点的那一条；流式结束且
-  // 无用户操作时自动收起（与独立 ThinkingBlock 行为对齐）。多条思考可同时
-  // 展开（历史手动展开 + 最新流式自动展开互不挤占）。展开状态由 ToolGroup
-  // 持有，避免 active 边界切换卸载本组件时丢失。
-  const autoOpenId = [...entries].reverse().find((e) => e.kind === 'thinking' && e.streaming)?.id ?? null;
-  const isThinkOpen = (id: string): boolean => thinkOverrides[id] ?? (id === autoOpenId);
-  const toggleThink = (id: string): void => onThinkOverride(id, !isThinkOpen(id));
-  // steps 按 rows 内的工具条目总数计（不是行数）——折叠后的 ×N 仍是 N 次调用。
+  // steps 按工具条目总数计（不是行数）——折叠后的 ×N 仍是 N 次调用。
   const steps = counts.total;
-  // 先折叠、后开窗：tail 取最后 8 行。
-  const tail = rows.slice(-8);
-  const tailIds = new Set(tail.map((r) => r.entries[0]!.id));
-  const openInTail = tail.some((r) => {
-    const head = r.entries[0]!;
-    return head.kind === 'thinking' && isThinkOpen(head.id);
-  });
-  // 视窗行数封顶 3 行。折叠态 only render 最后 N 行 → 底部行严格 = 最新条目；
-  // 展开态 render 全 tail（行数仍按 min(8,3) 用于高度 fallback，正式高度靠内容自决）。
-  const windowRows = Math.min(tail.length, 3);
-  const visibleTail = openInTail ? tail : tail.slice(-windowRows);
-  const visibleRows = visibleTail.length;
-
-  // 被展开的思考行已滚出尾部视窗（不在 tail 内）时，正文仍渲染到视窗下方。
-  const revealed = entries.filter(
-    (e): e is ThinkMsg => e.kind === 'thinking' && isThinkOpen(e.id) && !tailIds.has(e.id),
-  );
-  /** 带图工具（`read_image` / `generate_image` / MCP 截图）：活动组尚未收口期间，
-   *  缩略图仍就地可见（与改前同体验）；组一收口就随摘要/行级折叠收起。
-   *  这样既满足「完成后随工具调用一起折叠」，又不会让运行中的图整整一个回合消失
-   *  （2026-11-03 红队审核 F1）。图片挂在 3 行定高活动窗**下方**，不参与开窗高度。 */
-  const imageEntries = entries.filter(
-    (e): e is ToolMsg => e.kind === 'tool_call' && hasToolImages(e),
-  );
   // 图标与进行态动词同源（activityLeadKind）：有命令走 shell（Running），否则 explore（Exploring）。
   const verb = activityLeadKind(counts) === 'shell' ? 'Running' : 'Exploring';
   return (
@@ -533,20 +550,79 @@ function ActivityWindow({
           {groupSummary}
         </div>
       )}
+      <ActivityPreview
+        rows={rows}
+        entries={entries}
+        thinkOverrides={thinkOverrides}
+        onThinkOverride={onThinkOverride}
+      />
+    </div>
+  );
+}
+
+/** 活动窗预览主体：扫描线 + 三行历史视窗 + 窗口外已展开思考 + 带图工具缩略图。
+ *
+ *  视窗**固定**取最后 3 行，不再因「有思考展开」回挂 tail 的旧 8 行 —— 流式思考
+ *  每次开始都会把已滚出的旧行重新挂回，造成活动窗高度抽动（2026-11 真机观感）。
+ *  最新思考仍在当前 3 行窗口内展开（手风琴）；已滚出窗口的思考正文由 revealed
+ *  槽位渲染，行本身不再复挂。进行中窗与 220ms 收拢过渡共用这一块 DOM，避免
+ *  为过渡新造第二套行渲染。 */
+function ActivityPreview({
+  rows,
+  entries,
+  thinkOverrides,
+  onThinkOverride,
+}: {
+  rows: ToolRowData[];
+  entries: GroupEntry[];
+  thinkOverrides: Record<string, boolean>;
+  onThinkOverride: (id: string, open: boolean) => void;
+}): JSX.Element {
+  // 被点开的思考正文内联插到该 Thinking 行正下方（手风琴），视窗解除
+  // 定高/遮罩让出空间——用户主动展开，允许的高度变化。
+  // 桌面端默认：流式思考自动展开；用户点击仅覆盖被点的那一条；流式结束且
+  // 无用户操作时自动收起（与独立 ThinkingBlock 行为对齐）。多条思考可同时
+  // 展开（历史手动展开 + 最新流式自动展开互不挤占）。展开状态由 ToolGroup
+  // 持有，避免窗口开合卸载本组件时丢失。
+  const autoOpenId = [...entries].reverse().find((e) => e.kind === 'thinking' && e.streaming)?.id ?? null;
+  const isThinkOpen = (id: string): boolean => thinkOverrides[id] ?? (id === autoOpenId);
+  const toggleThink = (id: string): void => onThinkOverride(id, !isThinkOpen(id));
+  // 视窗行数封顶 3 行；底部行严格 = 最新条目。展开的思考行若在窗口内，
+  // 解除定高让正文落地；**窗口本身不回挂更早的行**。
+  const windowRows = Math.min(rows.length, 3);
+  const visibleTail = rows.slice(-windowRows);
+  const visibleIds = new Set(visibleTail.flatMap((row) => row.entries.map((e) => e.id)));
+  const expandedInWindow = visibleTail.some((row) => {
+    const head = row.entries[0]!;
+    return head.kind === 'thinking' && isThinkOpen(head.id);
+  });
+  // 被展开的思考行已滚出当前窗口时，正文仍渲染到视窗下方（行本身不再复挂）。
+  const revealed = entries.filter(
+    (e): e is ThinkMsg => e.kind === 'thinking' && isThinkOpen(e.id) && !visibleIds.has(e.id),
+  );
+  /** 带图工具（`read_image` / `generate_image` / MCP 截图）：活动组尚未收口期间，
+   *  缩略图仍就地可见（与改前同体验）；组一收口就随摘要/行级折叠收起。
+   *  这样既满足「完成后随工具调用一起折叠」，又不会让运行中的图整整一个回合消失
+   *  （2026-11-03 红队审核 F1）。图片挂在 3 行定高活动窗**下方**，不参与开窗高度。 */
+  const imageEntries = entries.filter(
+    (e): e is ToolMsg => e.kind === 'tool_call' && hasToolImages(e),
+  );
+  return (
+    <>
       <div className="tool-scan my-[3px]" />
       <div
         className="overflow-hidden transition-[height] duration-150 ease-out"
         style={{
           // 行高 20px × N：1~2 行时视窗随之收窄，消除状态行与明细行之间的空档；
-          // N=3 后定高不再增长。思考行展开（手风琴）期间解除定高让正文落地。
+          // N=3 后定高不再增长。窗口内思考展开（手风琴）期间解除定高让正文落地。
           // 顶部渐隐遮罩仅在折叠态 + 有「被裁掉」的更早行时启用，提示用户
           // 上方还有历史（见 ToolSummary 展开入口）。
-          height: openInTail ? undefined : visibleRows * 20,
-          WebkitMaskImage: !openInTail && tail.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
-          maskImage: !openInTail && tail.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
+          height: expandedInWindow ? undefined : visibleTail.length * 20,
+          WebkitMaskImage: !expandedInWindow && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
+          maskImage: !expandedInWindow && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
         }}
       >
-        <div className={`flex flex-col ${openInTail ? '' : 'min-h-full justify-end'}`}>
+        <div className={`flex flex-col ${expandedInWindow ? '' : 'min-h-full justify-end'}`}>
           {visibleTail.map((row) => {
             const head = row.entries[0]!;
             const think = head.kind === 'thinking' ? head : undefined;
@@ -567,7 +643,7 @@ function ActivityWindow({
           })}
         </div>
       </div>
-      {/* 兜底：被展开的思考行已滚出尾部视窗（不在 tail 内）时，正文仍渲染到视窗下方。 */}
+      {/* 兜底：被展开的思考行已滚出当前视窗时，正文仍渲染到视窗下方。 */}
       {revealed.map((r) => (
         <ThinkingRevealWindow key={r.id} text={r.text} streaming={r.streaming} tone="ink-faint" textClassName="text-[12.5px]" />
       ))}
@@ -577,6 +653,27 @@ function ActivityWindow({
           <ToolImages images={e.content?.images} />
         </div>
       ))}
+    </>
+  );
+}
+
+/** 封口时的单次阻尼收拢：先以 1fr 挂载，下一帧切 0fr，220ms 同 house curve。
+ *  只收 DOM 高度，不做底部垫高/scrollTop 补偿 —— 贴底仍由既有 ResizeObserver 承接。 */
+function DampedCollapse({ children }: { children: ReactNode }): JSX.Element {
+  const [open, setOpen] = useState(true);
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => setOpen(false));
+    return () => cancelAnimationFrame(raf);
+  }, []);
+  return (
+    <div
+      className="grid overflow-hidden"
+      style={{
+        gridTemplateRows: open ? '1fr' : '0fr',
+        transition: 'grid-template-rows 220ms cubic-bezier(0.32, 0.72, 0, 1)',
+      }}
+    >
+      <div className="min-h-0 overflow-hidden">{children}</div>
     </div>
   );
 }

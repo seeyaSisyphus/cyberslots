@@ -43,7 +43,7 @@ import {
   phaseFromUpdaterLine,
   type EngineCliUpdateDeps,
 } from './engineCliUpdate';
-import type { EngineCliUpdateProgress } from '@shared/types';
+import type { EngineCliUpdateProgress, EngineId } from '@shared/types';
 
 // npmGlobal / 引擎解析器都要打真实文件系统；这里按需 mock 到受控布局。
 const npmRoots = vi.hoisted(() => ({ value: [] as string[] }));
@@ -442,6 +442,78 @@ describe('computeEngineCliPlan — 状态判定', () => {
     expect(info.channel).toBe('path');
     expect(info.reason).toBeTruthy();
     expect(plan).toBeUndefined();
+  });
+
+  it.each(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi', 'qoder'] as const)(
+    '%s：installed=false 且无版本读数 → not-installed（不再落 unmanaged / 不再输出「无法确认安装状态」）',
+    async (engine) => {
+      const { info, plan } = await computeEngineCliPlan({
+        engine,
+        settings,
+        currentVersion: undefined,
+        installed: false,
+        force: true,
+      });
+      expect(info.state).toBe('not-installed');
+      expect(info.current).toBeUndefined();
+      expect(info.channel).toBe('unknown');
+      // 「无法确认安装状态」这类原因小字必须消失：安装态已知，不是「无法确认」。
+      expect(info.reason).toBeUndefined();
+      expect(plan).toBeUndefined();
+      // 安装态已知：不该为了猜状态再打一次 registry。
+      expect(fetchStub.fn).not.toHaveBeenCalled();
+    },
+  );
+
+  it('installed=false 但有探测根因（omp 的 Bun 版本门）→ 不判未安装，保留根因', async () => {
+    resolveStub['omp'] = { command: 'C:/Users/x/.local/bin/omp.exe', args: [], installType: 'native' };
+    ompVersionErrorStub.fn.mockReturnValue('error: Bun runtime must be >= 1.4.4 (found v1.4.3)');
+    spawnProbeStub.fn.mockResolvedValue({
+      status: 1,
+      stdout: '',
+      stderr: 'error: Bun runtime must be >= 1.4.4 (found v1.4.3)',
+      timedOut: false,
+    });
+    const { info } = await computeEngineCliPlan({
+      engine: 'omp',
+      settings,
+      currentVersion: undefined,
+      installed: false,
+      force: true,
+    });
+    expect(info.state).not.toBe('not-installed');
+    expect(info.reason).toContain('Bun runtime');
+  });
+
+  it('installed=false 但快照仍带版本 → 以更强的「探到了版本」为准', async () => {
+    resolveStub['omp'] = { command: `${NODE_MODULES}/@oh-my-pi/pi-coding-agent/dist/cli.js`, args: [] };
+    primeLatest('18.14.0');
+    const { info } = await computeEngineCliPlan({
+      engine: 'omp',
+      settings,
+      currentVersion: '18.2.8',
+      installed: false,
+      force: true,
+    });
+    expect(info.state).not.toBe('not-installed');
+    expect(info.current).toBe('18.2.8');
+  });
+
+  it('computeAllEngineCliPlans 把快照读数里的 installed=false 透传给计划层', async () => {
+    const readings: Partial<Record<EngineId, { installed: boolean }>> = {
+      kimi: { installed: false },
+      codex: { installed: false },
+      opencode: { installed: false },
+      omp: { installed: false },
+      claude: { installed: false },
+      dsh: { installed: false },
+      pi: { installed: false },
+      qoder: { installed: false },
+    };
+    const plans = await computeAllEngineCliPlans(settings, readings, false);
+    expect(plans).toHaveLength(8);
+    for (const plan of plans) expect(plan.state).toBe('not-installed');
+    expect(fetchStub.fn).not.toHaveBeenCalled();
   });
 
   it('自定义 JS 入口（源码检出）→ unmanaged，不把用户 checkout 交给它自己的 update', async () => {
@@ -1225,7 +1297,7 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     primeLatest('2.0.0');
     resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
     // 升级开始前的权威读数（包目录尚在）：可更新 1.0.0 → 2.0.0。
-    const before = await computeAllEngineCliPlans(settings, { kimi: '1.0.0' }, false);
+    const before = await computeAllEngineCliPlans(settings, { kimi: { version: '1.0.0' } }, false);
     expect(before.find((v) => v.engine === 'kimi')).toMatchObject({
       state: 'outdated',
       current: '1.0.0',
@@ -1251,7 +1323,7 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
 
     // 替换窗口内：kimi 只剩裸命令名（npm 包目录/锚点暂时不可见）。
     resolveStub.kimi = { command: 'kimi', args: [], shell: true, installType: 'path' };
-    const during = await computeAllEngineCliPlans(settings, { kimi: undefined }, true);
+    const during = await computeAllEngineCliPlans(settings, { kimi: {} }, true);
     // 必须回放升级前的读数，而不是「未安装 / 无法自动升级」。
     expect(during.find((v) => v.engine === 'kimi')).toMatchObject({
       state: 'outdated',
@@ -1322,7 +1394,7 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     await vi.waitFor(() => expect(spawnProbeStub.fn).toHaveBeenCalled());
     // 替换窗口内：解析只剩裸命令名，实时重算会判 unmanaged。
     resolveStub.kimi = { command: 'kimi', args: [], shell: true, installType: 'path' };
-    const during = await computeAllEngineCliPlans(settings, { kimi: undefined }, true);
+    const during = await computeAllEngineCliPlans(settings, { kimi: {} }, true);
     expect(during.find((v) => v.engine === 'kimi')).toMatchObject({
       state: 'outdated',
       current: '1.0.0',

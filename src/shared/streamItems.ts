@@ -31,6 +31,8 @@ export function buildRenderItems<T extends StreamMsg>(
     goalActive?: boolean;
     retryPending?: boolean;
     allowTaskRunFold?: boolean;
+    /** 宿主回合真实在途（running / awaiting）；见 FoldFinishedTurnsOptions。 */
+    turnActive?: boolean;
   },
 ): Array<RenderItemOf<T>> {
   const foldOptions: FoldFinishedTurnsOptions = {
@@ -38,6 +40,7 @@ export function buildRenderItems<T extends StreamMsg>(
     goalActive: opts?.goalActive,
     retryPending: opts?.retryPending,
     allowTaskRunFold: opts?.allowTaskRunFold,
+    turnActive: opts?.turnActive,
   };
   const items = foldFinishedTurns(buildStream(messages), messages, foldOptions);
   if (!opts?.hideTurnStats) return items;
@@ -69,6 +72,9 @@ export function streamItemEqual<T extends StreamMsg>(a: StreamItemOf<T>, b: Stre
   if (a.type !== b.type) return false;
   if (a.type === 'msg') return b.type === 'msg' && a.msg === b.msg;
   if (b.type !== 'tools') return false;
+  // holdOpen 是渲染投影里的瞬态状态（封口翻转必须触发当帧重渲染）；
+  // undefined / false 等价 → 归一成布尔比较，避免旧调用与新调用无谓失配。
+  if (Boolean(a.holdOpen) !== Boolean(b.holdOpen)) return false;
   if (a.id !== b.id || a.entries.length !== b.entries.length) return false;
   for (let i = 0; i < a.entries.length; i++) {
     if (a.entries[i] !== b.entries[i]) return false;

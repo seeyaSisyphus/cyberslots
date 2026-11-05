@@ -1248,6 +1248,7 @@ export interface MobileTranslations {
     agentPresetStandard: string;
     agentPresetMinimal: string;
     raceDshPresetLockedWhy: string;
+    raceDshPresetSessionLockedWhy: string;
     raceFireRacerC: string;
     raceFirePreJudgeLabel: string;
     raceFirePreJudgeOff: string;
@@ -1302,6 +1303,7 @@ export interface MobileTranslations {
     // Race page
     racePageBack: string;
     racePageStop: string;
+    racePageStopArmed: string;
     raceStopRole: string;
     racePageResume: string;
     racePageEmpty: string;
@@ -1406,7 +1408,6 @@ export interface MobileTranslations {
     raceRestartPlanningConfirmTitle: string;
     raceRestartPlanningConfirmMsg: string;
     raceRerunJudge: string;
-    raceRerunJudgeWorking: string;
     raceRevokeAdopt: string;
     raceRetryStage: string;
   // Export

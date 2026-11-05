@@ -97,7 +97,7 @@ import {
 } from '@shared/remote';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
-import { mergeRaceSettingsPatch, RACE_ADOPT_STRATEGIES, RACE_PRE_JUDGE_MODES } from '@shared/raceSettings';
+import { mergeRaceSettingsPatch, RACE_ADOPT_STRATEGIES, RACE_PRE_JUDGE_MODES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { SUBAGENT_APPLY_RPC } from '@shared/subagentApply';
 import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
@@ -1755,7 +1755,9 @@ export class RpcHandler {
     if (!engine) throw new RemoteError(-32602, 'invalid_params: cfg.engine');
     const modelId = typeof raw.modelId === 'string' ? raw.modelId.trim().slice(0, 200) : prev?.modelId ?? '';
     const effort = typeof raw.effort === 'string' && raw.effort.trim() ? raw.effort.trim().slice(0, 64) : undefined;
-    race.updateRole(group.id, role as RaceRole, { engine, modelId, effort });
+    // dsh 模式是建会话参数：白名单归一（仅 builder + 支持 preset 的引擎），未提供沿用旧值。
+    const preset = sanitizeRaceRoleAgentPreset(role, engine, typeof raw.agentPreset === 'string' ? raw.agentPreset : prev?.agentPreset);
+    race.updateRole(group.id, role as RaceRole, { engine, modelId, effort, ...(preset ? { agentPreset: preset } : {}) });
     return toRemoteRaceGroup(group, this.deps.sessions);
   }
 

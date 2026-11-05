@@ -2,7 +2,7 @@
 
 ## 1. 概述与背景
 
-在 CyberSlots 会话消息流中，当 AI 引擎调用文件编辑类工具（`edit` / `write` / `patch`）时，桌面端与移动端均会以专属矩形卡片（`EditCard`，见 [§4.119](04-119-mobile-edit-card-parity-and-path-truncation.md) 与 [§4.135](04-135-edit-card-and-changes-bar-strict-alignment.md)）呈现。卡片由语言官方图标、纯文件名、进行态流光、完成后行数增删统计（`+N / −N`）、状态字母徽标（`A / M / D`）以及可点击展开的卡内 Diff 预览区构成。
+在 CyberSlots 会话消息流中，当 AI 引擎调用文件编辑类工具（`edit` / `write` / `patch`）时，桌面端与移动端均会以专属矩形卡片（`EditCard`，见 [§4.119](04-119-mobile-edit-card-parity-and-path-truncation.md) 与 [§4.135](04-135-edit-card-and-changes-bar-strict-alignment.md)）呈现。卡片由语言官方图标、纯文件名、进行态流光、完成后行尾统计簇（状态字母 `A / M / D` + 行数增删 `+N / −N`）以及可点击展开的卡内 Diff 预览区构成（2026-11-05 起字母并入统计簇首列，见 §3.5）。
 
 在多引擎实际使用（特别是接入 OMP 引擎与 ACP 协议模型，如 Gemini 3.8 Flash）中，用户连续提出疑问与反馈：
 1. **展开 Diff 显示为全文红绿大块**：用户展开编辑卡片排查代码时发现，明明只改动了几行样式或逻辑，卡内展开却是一整段巨大的红色旧文本与一整段巨大的绿色新文本，看起来如同“全文件重写替换”，阅读成本极高；
@@ -81,34 +81,11 @@ export function fillEditCounts(c: ToolCallContent | undefined): void {
 为根除没有明确事实支撑的虚假 `M` 字母，双端渲染层同步进行语义净化：
 
 - **状态判定严格化**：仅当 `msg.changeKind` 或 `c?.changeKind` 真实存在且有效（`add` / `delete` / `modify`）时，才计算并展示对应的状态字母；
-- **占位保位（Invisible Spacer）**：当引擎未上报 `changeKind` 时，字母节点添加 `invisible` 类与 `aria-hidden="true"`，保留 `w-[1ch]` 宽度；
+- **占位保位（Invisible Spacer）**：当引擎未上报 `changeKind` 时，统计簇首列以 `invisible` + `aria-hidden="true"` 占位（列宽由网格 `1ch` 轨道锁定，见 §3.5）；
 - **列网格防抖**：与 AGENTS.md 第 12 条 `DiffStat` 双列网格规范深度协同，保证多张卡片上下排布时，无论是否有状态字母，前面的增加数字列与删除数字列均绝对垂直贯通，消除水平跳变锯齿；
 - **桌面端悬浮说明**：对于既无行数变化亦无状态字母的纯文本回执卡片，桌面端悬浮 Tip 展示 `editNoChangeDetail`（中文：「引擎未提供本次编辑的明细」/ 英文：「No detailed changes provided by engine」），避免界面留白被误读为渲染故障。
 
-```tsx
-// src/renderer/src/components/MessageItem.tsx
-const hasLetter = c?.changeKind != null;
-const [letter, letterTone] =
-  c?.changeKind === 'add' ? ['A', 'text-ok'] : c?.changeKind === 'delete' ? ['D', 'text-err'] : ['M', 'text-warn'];
-
-// ...
-<span
-  className={`inline-block w-[1ch] text-center font-mono text-xs tabular-nums ${hasLetter ? letterTone : 'invisible'}`}
-  aria-hidden={hasLetter ? undefined : 'true'}
->
-  {letter}
-</span>
-```
-
-```tsx
-// mobile/src/components/TurnParts.tsx
-<span
-  className={`inline-block w-[1ch] text-center font-mono text-[12px] tabular-nums ${msg.changeKind ? letterTone : 'invisible'}`}
-  aria-hidden={msg.changeKind ? undefined : 'true'}
->
-  {letter}
-</span>
-```
+> 2026-11-05 演进：字母已迁入行尾统计簇、由 `DiffStat` 的 `letterSlot` 统一承载（见 §3.5），不再作为文件名的兄弟节点渲染；A/M/D 映射也从双端各自的三目收敛为共享组件内的单一常量。
 
 ### 3.4 双端展开 Diff 的 LCS 行级对比与 Hunk 折叠
 
@@ -118,6 +95,19 @@ const [letter, letterTone] =
 - **Hunk 折叠归约**：调用 `foldRows(rows)` 自动将超过阈值的连续未改动上下文行折叠为 `gap` 占位；
 - **折叠条交互**：未改动区域渲染为轻量中性条「N 行未改动」（支持点击动态展开/收起），双端多语言同步补齐 `diffUnmodifiedLines`；
 - **视觉瘦身**：以真实会话数据为例，460 行文件中微调 22 行的编辑调用，展开后从原先展示近 920 行的全量红绿块骤降为 11 个 Hunk 共 88 行关键代码 + 12 条折叠占位，核心变动一目了然。
+
+### 3.5 变更性质字母并入行尾统计簇（2026-11-05 用户裁决）
+
+早期实现把字母作为文件名的兄弟节点渲染（`[图标] 文件名 M ………… +N −N`）。用户实测 Qoder 编辑卡后指出「交互设计上，这个 M 的位置不合理」，具体三点：① **语义割裂** —— 字母（变更性质）与 `+N/−N`（变更规模）本是同一组事实，却被甩到行的两端；② **纵向不对齐** —— 字母左缘随文件名长度漂移，多张卡叠起来不在同一条竖线上；③ **主次颠倒** —— 文件名是主信息，字母紧贴它像后缀，真正有信息量的行数反被推到最右。裁决：字母并入右侧统计簇。
+
+实现（单一真源在共享表现层）：
+
+- **`DiffStat` 字母槽（`src/shared-ui/components/DiffStat.tsx`）** —— 新增可选 `letterSlot` / `changeKind`；`letterSlot` 开启时 `gridTemplateColumns` 变为 `1ch {addsCh}ch {delsCh}ch`，字母 `text-center` 占据首列；未上报 `changeKind` 时该列 `invisible` + `aria-hidden="true"` 占位，三槽（letter / adds / dels）跨卡列位恒定。A/M/D 映射与配色收敛为组件内 `CHANGE_LETTER` 常量（add→A 绿 / modify→M 琥珀 / delete→D 红），双端不再各写一份三目。
+- **双端 EditCard（`src/renderer/src/components/MessageItem.tsx` / `mobile/src/components/TurnParts.tsx`）** —— 删除文件名后的字母兄弟节点与本地 `[letter, letterTone]` 映射，改为 `changeKind={...} letterSlot`；文件名恢复完整可用宽度。
+- **消费方边界** —— `ChangesBar` / `WorkspacePanel` 不传 `letterSlot`，仍是原双列网格，列宽口径零变化。
+- **行为边界** —— 字母只随统计簇出现（完成态且 `adds/dels` 有非零值）：`failed` / `canceled` / 进行中不再单独展示字母，0 行变更的卡也不再有孤立字母。
+
+回归锚点：`src/shared-ui/components/DiffStat.test.tsx`（字母三态配色 + 未上报占位）、`src/renderer/src/components/EditCard.align.test.tsx` 与 `mobile/src/components/TurnParts.edit.test.tsx`（统计簇为卡头最后一个元素、字母是网格首列、未上报时槽位不塌陷）。
 
 ---
 

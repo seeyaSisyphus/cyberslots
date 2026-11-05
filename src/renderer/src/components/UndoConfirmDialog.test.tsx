@@ -35,7 +35,7 @@ async function mountDialog(ui: React.ReactElement): Promise<{ container: HTMLDiv
     root.render(ui);
   });
   // 确认弹窗经 ColumnOverlay → OverlaySurface window 模式 portal 到 body；
-  // 返回 body 作为查询根（确认后的进度角标仍是行内渲染，同样在 body 内）。
+  // 进度卡同样 portal 到 body（视口顶部通知层），返回 body 作为查询根。
   return { container: document.body as unknown as HTMLDivElement, root };
 }
 
@@ -123,6 +123,37 @@ describe('UndoConfirmDialog 非阻塞执行', () => {
     });
     expect(onClose).toHaveBeenCalledTimes(1);
 
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('进度卡挂在视口层（body），不被消息内容平面 isolate 吞掉', async () => {
+    const d = deferred<void>();
+    // 模拟 ChatView contentRef：消息内容平面 `isolate`（契约 480）。内容内部的
+    // z-index 只在本平面内比较 —— 卡片若留在里面，会被同列的 QuestionPin 提问
+    // 胶囊与右侧面板按 DOM 顺序盖住（用户反馈的遮挡）。
+    const host = document.createElement('div');
+    host.className = 'isolate';
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<UndoConfirmDialog preview={PREVIEW} onConfirm={() => d.promise} onClose={() => undefined} />);
+    });
+
+    act(() => {
+      button(document.body, '确认回退').click();
+    });
+
+    const card = document.querySelector<HTMLElement>('[data-airspace-safe="undo-progress-top-center"]');
+    expect(card).not.toBeNull();
+    expect(host.contains(card)).toBe(false);
+    expect(card?.parentElement).toBe(document.body);
+
+    await act(async () => {
+      d.resolve();
+      await d.promise;
+    });
     await act(async () => {
       root.unmount();
     });

@@ -171,6 +171,34 @@ describe('手机端流式渲染 memo 契约', () => {
     expect(mdCalls.n).toBe(beforeMd);
   });
 
+  it('holdOpen 翻转不被 memo 吞掉；封口后的后续滴漏帧继续命中身份比较', () => {
+    const tool: RemoteMessage = {
+      kind: 'tool_call',
+      id: 'k1',
+      turnId: 1,
+      title: 'read /p/a.ts',
+      toolKind: 'read',
+      toolName: 'read',
+      status: 'completed',
+      createdAt: 2,
+    } as RemoteMessage;
+    const msgs = [userMsg('u1', '问题'), tool];
+    const held = buildRenderItems(msgs, { turnActive: true });
+    const heldGroup = held.find((it) => it.type === 'tools');
+    expect(heldGroup?.type === 'tools' && heldGroup.holdOpen).toBe(true);
+
+    const sealedMsgs = [...msgs, textMsg('tx', '答', true)];
+    const sealed = buildRenderItems(sealedMsgs, { turnActive: true });
+    const sealedGroup = sealed.find((it) => it.type === 'tools');
+    expect(sealedGroup?.type === 'tools' && sealedGroup.holdOpen).toBeUndefined();
+    // 封口当帧：身份相同但 holdOpen 翻转 → 必须判不等（否则 ActivityWindow 不退出）。
+    expect(renderItemEqual(heldGroup!, sealedGroup!)).toBe(false);
+
+    // 封口后同一批消息重建：身份稳定 → 继续命中 memo（滴漏帧不整树重渲染）。
+    const rebuilt = buildRenderItems(sealedMsgs, { turnActive: true }).find((it) => it.type === 'tools');
+    expect(renderItemEqual(sealedGroup!, rebuilt!)).toBe(true);
+  });
+
   it('比较器纯函数：身份不同即判不等（有疑就重渲染）', () => {
     const a: RemoteMessage = textMsg('t1', '同样的正文');
     const b: RemoteMessage = textMsg('t1', '同样的正文');

@@ -35,7 +35,7 @@ import { RenderItemNode, buildRenderItems, renderItemKey, type StreamRenderConte
 import { OverlayScrollThumb } from './OverlayScrollThumb';
 import { RowIconSlot } from './RowIconSlot';
 import { SessionIdContext } from './sessionScope';
-import { hasVisibleActivity, shouldShowWorkingTail } from '@shared/turnFold';
+import { hasTailOpenActivityGroup, hasVisibleActivity, shouldShowWorkingTail } from '@shared/turnFold';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
 import { mergeStreamEcho } from './turnFold';
 import { useEnterLeave } from '../hooks/useEnterLeave';
@@ -772,6 +772,8 @@ export default function SideChatOverlay({
     void loadUserImages(missingUserImageIds);
   }, [missingUserImageIds, loadUserImages]);
   const taskRunSettled = !!branch && !running && !(runtime?.bg && runtime.bg.alive + runtime.bg.pending > 0);
+  // 流尾驻留的宿主信号：`running` 含 starting，冷启动不算真实在途（同 SessionPage）。
+  const turnActive = running && branch?.status !== 'starting';
   // 渲染管线唯一真源：@shared/streamItems.buildRenderItems（分组 → 回合折叠），
   // 与 SessionPage / 赛马泳道 / 子代理转录同一出口（契约 202/315）。
   const items = useMemo(
@@ -781,10 +783,13 @@ export default function SideChatOverlay({
         goalActive: runtime?.goal?.status === 'active',
         retryPending: !!runtime?.retry && runtime.retry.phase !== 'exhausted',
         allowTaskRunFold: !msgWindow.gap,
+        turnActive,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [shown, taskRunSettled, runtime?.goal?.status, runtime?.retry, msgWindow.gap],
+    [shown, taskRunSettled, runtime?.goal?.status, runtime?.retry, msgWindow.gap, turnActive],
   );
+  // 流尾活动组驻留：与 send / Working 分支共用（防止第二份进行态）。
+  const tailHold = turnActive && hasTailOpenActivityGroup(shown);
   const turnTexts = useTurnTexts(messages);
   // 审批/提问记录行不再过滤：none 隔离组引擎（claude/dsh/omp）的分支仍可能
   // 触发工具审批，记录行点击走 onOpenApproval 打开 ApprovalCard（P2-3）。
@@ -1035,7 +1040,7 @@ export default function SideChatOverlay({
             {/* 回合进行中指示：流尾已有可见活动则静默，防同词重复（同 SessionPage）；
                 并同样要求「流尾确有未收尾回合」——分支的回合状态投影也可能晚于消息流
                 落地，只按 busy 门控会在「已停止」统计行下留一行虚假 Working…（契约 8）。 */}
-            {tailLoaded && visibleItems.length > 0 && busy && !hasVisibleActivity(shown) && (sending || shouldShowWorkingTail(shown)) && workingRow}
+            {tailLoaded && visibleItems.length > 0 && busy && !hasVisibleActivity(shown) && !tailHold && (sending || shouldShowWorkingTail(shown, { turnActive })) && workingRow}
           </div>
         </div>
         <OverlayScrollThumb scrollRef={listRef} sessionId={sessionId} />

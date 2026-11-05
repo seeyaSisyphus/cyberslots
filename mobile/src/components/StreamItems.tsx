@@ -22,8 +22,8 @@ type RenderItem = RenderItemOf<RemoteMessage>;
 type StreamItem = StreamItemOf<RemoteMessage>;
 import { memo } from 'react';
 import { MessageBubble } from './MessageBubble';
+import { ActivityGroup } from './ActivityGroup';
 import {
-  ActivityGroup,
   PermissionWaitRow,
   QuestionRecordCard,
   ThinkingBlock,
@@ -88,7 +88,7 @@ const noopToast = (): void => undefined;
 
 /** 流项渲染：工具组 / 思考 / 独立工具 / 审批提问 / 其余消息气泡与统计行。 */
 export function StreamItemNode({ it, ctx }: { it: StreamItem; ctx: StreamRenderContext }): JSX.Element | null {
-  if (it.type === 'tools') return <ActivityGroup group={it} />;
+  if (it.type === 'tools') return <ActivityGroup group={it} holdOpen={it.holdOpen} />;
   const m = it.msg;
   if (m.kind === 'thinking') return <ThinkingBlock msg={m} />;
   if (m.kind === 'tool_call') return <ToolStandalone msg={m} />;

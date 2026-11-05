@@ -69,6 +69,31 @@ function makeHandler(stage = 'auditing', roles: RaceRoleConfigs = ROLES): {
 
 const cfg = { engine: 'kimi', modelId: 'k3' };
 
+describe('race.updateRole · dsh 模式（agentPreset）', () => {
+  it('builder 的 dsh 模式随 updateRole 下发（建会话前可调）', () => {
+    const roles: RaceRoleConfigs = { ...ROLES, builder: { engine: 'dsh', modelId: 'deepseek-r1' } };
+    const { raceUpdateRole, updates } = makeHandler('building', roles);
+    raceUpdateRole({
+      raceId: 'race-1',
+      role: 'builder',
+      cfg: { engine: 'dsh', modelId: 'deepseek-r1', agentPreset: 'minimal' },
+    });
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.cfg.agentPreset).toBe('minimal');
+  });
+
+  it('非 builder 的 preset 一律丢弃（主进程硬编码 standard，契约 261）', () => {
+    const { raceUpdateRole, updates } = makeHandler('planning');
+    raceUpdateRole({
+      raceId: 'race-1',
+      role: 'racerA',
+      cfg: { engine: 'dsh', modelId: 'deepseek-r1', agentPreset: 'minimal' },
+    });
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.cfg).not.toHaveProperty('agentPreset');
+  });
+});
+
 describe('race.updateRole · 角色白名单', () => {
   it('auditor 放行（报障：审计角色可换）', () => {
     const { raceUpdateRole, updates } = makeHandler();

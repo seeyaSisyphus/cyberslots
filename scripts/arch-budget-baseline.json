@@ -96,9 +96,9 @@
       "bytes": 101663
     },
     "src/main/remote/rpcHandler.ts": {
-      "branches": 1268,
-      "statements": 2396,
-      "bytes": 264029
+      "branches": 1270,
+      "statements": 2397,
+      "bytes": 264363
     },
     "src/main/webbrowser/WebBrowserService.ts": {
       "branches": 1041,
@@ -5016,6 +5016,22 @@
         "bytes": 216365
       },
       "reason": "EffortSlider 单档位提示文案"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1268,
+        "statements": 2396,
+        "bytes": 264029
+      },
+      "to": {
+        "branches": 1270,
+        "statements": 2397,
+        "bytes": 264363
+      },
+      "reason": "race.updateRole 必须透传 builder 的 dsh agentPreset（建会话参数）；RPC 校验层新增白名单归一 1 条语句、2 分支、334 字节"
     }
   ],
   "policyHistory": []

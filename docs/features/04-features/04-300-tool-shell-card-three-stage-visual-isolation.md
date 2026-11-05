@@ -91,3 +91,53 @@
 2. **全量工程门禁**：
    - `npm run typecheck`（Node + Web + Mobile + 4 道 AST 守卫）：100% 零错误通过。
    - `npm run scope:check`：改动严格收敛在声明的允许面内。
+
+---
+
+## 6. 2026-11-05 追加：卡头进行态收口（去同位叠线 · 轻背景微标签 · 星芒代文字）
+
+### 6.1 用户诉求与判据
+
+用户附 `npm run typecheck` 执行中截图：「底下那条线本来就有边框，有叠加一层流光线条，就变得很粗，不好看」；随后追问「里面 in background、dispatched 也有边框，大边框套小边框不好看，改成轻背景的 tag？running 有必要加文字吗？」
+
+判据：**交互设计收口**（三条既有规范早已定规，命令卡漏网，非新功能）：
+
+| 现象 | 既有规范 | 命令卡的实际实现 |
+| --- | --- | --- |
+| 卡底缘「边框 + 流光」叠成粗线 | 契约 51：小卡片外层已具边框时严禁内层再叠同色系 1px 扫描线（`EditCard` 已遵守） | 卡头 `button` 仍挂 `card-sweep`，`::after` 恰好落在 `bottom: 0`，与外框 1px 底边框**同位重叠** |
+| `in background` / `dispatched` 大框套小框 | 契约 2：去嵌套框，次级容器只用轻柔无边框底衬 | 微标签用 `border border-line` 实线框 |
+| 进行态只有 `Running…` 文字 | 契约 356：图形信号充足即去同义文字，文字只在无动画的终态作唯一出口 | 无任何图形动效，只能靠文字表达在途 |
+
+### 6.2 落地
+
+1. **去同位流光叠线（`src/renderer/src/components/stream/leaves/ShellCard.tsx` / `mobile/src/components/activityLeaves.tsx`）**
+   - 删除卡头 `card-sweep`；进行态由外框微金描边 `border-accent/35` + 柔焦底衬光晕 `shadow-[0_2px_12px_rgba(212,168,83,0.06)]` 承载（移动端外框改用同名 shadow，描边仍走 `color-mix(in srgb, var(--accent) 35%, transparent)`）。
+   - 底缘恢复单层纤细边框，圆角不再被平直流光切出生硬直边。
+
+2. **微标签改轻背景 tag**
+   - 桌面 `ShellChip`：`border border-line px-1 py-px` → `bg-bg-hover px-1.5 py-0.5`；移动端两处内联 chip 同步去掉 `style.border`，改为同款 `rounded bg-bg-hover`。
+   - 文字仍为 `text-[10px] leading-none text-ink-faint`，文案 `in background` / `dispatched` 与内联英文口径不变（不随界面语言）。
+
+3. **`Running…` 让位品牌星芒**
+   - 进行态右侧改 12px `BrandSpinner`（金色三星芒错峰脉冲）+ 耗时数字（仍保持「≥2s 才出」，避免 1s 内的数字闪烁）；容器从 `items-baseline` 改 `items-center self-center`，星芒与文字基线对齐。
+   - 终态四态文字 `Ran` / `Exit N` / `Failed` / `Canceled` 一字未改 —— 终态无动画信号，文字就是唯一出口。
+   - 副作用（正向）：单行命令卡省下约 55px，长命令如 `npm run typecheck` 不再被 `Running…` 挤到截断。
+
+### 6.3 关键文件
+
+- `src/renderer/src/components/stream/leaves/ShellCard.tsx`（桌面命令卡叶子）
+- `mobile/src/components/activityLeaves.tsx`（移动端命令卡叶子）
+- `src/renderer/src/components/MessageItem.shellCard.test.tsx`（桌面端三条守卫用例）
+- `mobile/src/components/TurnParts.shellBg.test.tsx`（移动端三条守卫用例）
+
+### 6.4 验证
+
+- 定向 `npx vitest run mobile/src/components/TurnParts.shellBg.test.tsx src/renderer/src/components/MessageItem.shellCard.test.tsx test/streamKernel.imports.test.ts` → **3 文件 / 19 例全绿**。
+- 可失败性（契约 203）：新增的「进行态严禁挂 `card-sweep`」「微标签必须 `bg-bg-hover` 且不含 `border`」「进行态不得出现 `Running…` 且星芒在位」三类断言，在改动前逐条精准转红（`card-sweep` / `1px solid var(--line)` / `Running…`），改动后复绿。
+- `npm run typecheck`（node / web / mobile / tests 四配置 + 静态门禁链）通过；`oxlint` 本任务 4 个文件 0 告警；`scope:check` 通过。按契约 417 **未跑全量**。
+- **待用户实测**：桌面与手机各触发一次 shell 命令，执行中底缘单线、右侧金色星芒 + 跳秒；带后台/派发标记的卡两个 tag 无实线框；结束后星芒消失、文字结局照旧。
+
+### 6.5 行为口诀
+
+**「边框只留外层一道，标签铺轻底；在途给星芒，终态才用字」**。
+

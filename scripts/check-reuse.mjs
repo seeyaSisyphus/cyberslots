@@ -209,6 +209,9 @@ const REPEAT_DENYLIST = [
   // 流尾 Working… 准入与「回合是否仍在途」判据（shared 单源化：双端门控 + 尾行
   // 重绘触发点，端内再抄一份就是「虚假进行态」口径分叉的起点，契约 8）
   'shouldShowWorkingTail',
+  // 流尾活动组驻留判据（shared 单源化：双端活动组展开 / Working 互斥共用同一份
+  // 「永久后继封口」口径；端内另写一份就会出现一处折叠一处展开的状态分叉）
+  'hasTailOpenActivityGroup',
   // 回合流构建 / 折叠 / 工具标签（shared 单源化）
   'toolLabel',
   // 代理间消息（SendMessage / ListAgents）行标签与明细的人话化（shared 单源化）

@@ -66,11 +66,20 @@ function msg(overrides: Partial<UnifiedMessage>): UnifiedMessage {
   return overrides as UnifiedMessage;
 }
 
-function sessionsMock(messages: Record<string, UnifiedMessage[]>, metas: SessionMeta[]): SessionManager {
+function sessionsMock(
+  messages: Record<string, UnifiedMessage[]>,
+  metas: SessionMeta[],
+  /** 角色会话累计费用（缺省 0 = 无费用可投影；与真实 `sessionUsageCost` 同出口）。 */
+  costs: Record<string, { costUsd: number; costPartial?: boolean }> = {},
+): SessionManager {
   return {
     list: () => metas,
     metaOf: (id: string) => metas.find((m) => m.id === id),
     getMessages: (id: string) => messages[id] ?? [],
+    sessionUsageCost: (id: string) => ({
+      costUsd: costs[id]?.costUsd ?? 0,
+      costPartial: costs[id]?.costPartial ?? false,
+    }),
   } as unknown as SessionManager;
 }
 
@@ -145,6 +154,50 @@ describe('raceProjection · toRemoteRaceGroup', () => {
     expect(r.roleViews.racerA?.activity).toBe('⚙ glob');
     expect(r.roleViews.racerA?.inputTokens).toBe(120);
     expect(r.roleViews.racerA?.outputTokens).toBe(30);
+  });
+
+  it('角色卡预估费用：按角色会话主进程算价投影（仅 >0 下发，部分无价标高下限）', () => {
+    // 费用只在收场后投影（done / interrupted）—— 生成期不进这条热路径。
+    const g = makeRace({ stage: 'done' });
+    const sessions = sessionsMock(
+      {},
+      [meta('sA', 'idle'), meta('sB', 'running')],
+      { sA: { costUsd: 12.2 }, sB: { costUsd: 0.3, costPartial: true } },
+    );
+    const r = toRemoteRaceGroup(g, sessions);
+    expect(r.roleViews.racerA?.costUsd).toBeCloseTo(12.2, 6);
+    // 全部回合都匹配费率 → 不是下限，展示可报确定值。
+    expect(r.roleViews.racerA?.costPartial).toBeUndefined();
+    expect(r.roleViews.racerB?.costUsd).toBeCloseTo(0.3, 6);
+    expect(r.roleViews.racerB?.costPartial).toBe(true);
+  });
+
+  it('无费用 / 未匹配费率的角色不下发 costUsd（不把「价目未知」谎报成免费）', () => {
+    const g = makeRace({ stage: 'done' });
+    const sessions = sessionsMock({}, [meta('sA', 'idle'), meta('sB', 'idle')]);
+    const r = toRemoteRaceGroup(g, sessions);
+    expect(r.roleViews.racerA?.costUsd).toBeUndefined();
+    expect(r.roleViews.racerB?.costUsd).toBeUndefined();
+    expect(r.roleViews.racerA?.costPartial).toBeUndefined();
+  });
+
+  it('赛马仍在进行时不取角色费用（收场后才投影，避开生成期热路径）', () => {
+    const sessions = sessionsMock({}, [meta('sA', 'idle'), meta('sB', 'idle')], {
+      sA: { costUsd: 0.8 },
+      sB: { costUsd: 0.9 },
+    });
+    const live = toRemoteRaceGroup(makeRace({ stage: 'auditing' }), sessions);
+    expect(live.roleViews.racerA?.costUsd).toBeUndefined();
+    expect(live.roleViews.racerB?.costUsd).toBeUndefined();
+    // 同一份会话数据：收场态（done）才投影。
+    const ended = toRemoteRaceGroup(makeRace({ stage: 'done' }), sessions);
+    expect(ended.roleViews.racerA?.costUsd).toBeCloseTo(0.8, 6);
+  });
+
+  it('进行中被中途叫停（interrupted）同样投影费用 —— 定格态也要能看账', () => {
+    const g = makeRace({ stage: 'auditing', interrupted: true });
+    const sessions = sessionsMock({}, [meta('sA', 'idle'), meta('sB', 'idle')], { sA: { costUsd: 1.25 } });
+    expect(toRemoteRaceGroup(g, sessions).roleViews.racerA?.costUsd).toBeCloseTo(1.25, 6);
   });
 
   it('在飞工具补「…」（桌面口径；投影此前漏了该后缀）', () => {
