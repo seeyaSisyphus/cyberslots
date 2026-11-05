@@ -37,8 +37,10 @@ export interface DeriveRaceRoleFieldInput {
   /** true = 设置默认面（注入空串哨兵，允许留空跟随引擎默认）；
    *  false = 发令 / 赛中调整面（物化具体模型与思考深度）。 */
   allowEmptyDefault: boolean;
-  /** 是否展示 DSH 会话模式附翼（设置页 & 发令页开启；赛中调整因会话已锁关闭）。 */
+  /** 是否展示 DSH 会话模式附翼（设置页 / 发令页 / 赛中调整都开启）。 */
   showAgentPreset: boolean;
+  /** 执行者 dsh 模式是否还可改：会话未创建 = true；已创建 = false（转只读锁形）。 */
+  builderPresetEditable?: boolean;
   followModelLabel: string;
   followEffortLabel: string;
 }
@@ -64,6 +66,7 @@ export function deriveRaceRoleFieldState(input: DeriveRaceRoleFieldInput): Deriv
     locale,
     allowEmptyDefault,
     showAgentPreset,
+    builderPresetEditable = true,
     followModelLabel,
     followEffortLabel,
   } = input;
@@ -116,10 +119,13 @@ export function deriveRaceRoleFieldState(input: DeriveRaceRoleFieldInput): Deriv
   const effortText = value.effort || '';
 
   const supportsPreset = showAgentPreset && engineSupportsAgentPreset(value.engine);
+  // 执行者的 preset 只在建会话前可改；会话建好后转只读（与桌面 RoleTuneDialog 同口径）。
   const presetWing: 'editable' | 'readonly' | 'none' = !supportsPreset
     ? 'none'
     : role === 'builder'
-      ? 'editable'
+      ? builderPresetEditable
+        ? 'editable'
+        : 'readonly'
       : 'readonly';
   const effectivePreset: RaceBuilderAgentPreset =
     role === 'builder' && value.agentPreset === 'minimal' ? 'minimal' : 'standard';

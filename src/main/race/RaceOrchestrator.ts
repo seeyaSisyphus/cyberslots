@@ -36,6 +36,7 @@ import type {
 } from '@shared/race';
 import { RACE_ROLES, RACER_ROLES, isWorkStage, raceOutcome, readOnlyMode, resolveRoleMode } from '@shared/race';
 import { raceCommandAllowed, raceTerminalPatch } from '@shared/raceMachine';
+import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { log } from '../log/logger';
 import { automatedPromptBlockedDisplayText } from '../engine/automatedPromptGuard';
 import {
@@ -455,6 +456,32 @@ export class RaceOrchestrator {
     // 不在这里归一/拒绝，要等到 spawnRole → buildAdapter 才炸 —— 此时赛马已落库、
     // 阶段链已开跑，用户只能看着一次注定失败的赛马跑完。
     cfg = this.normalizeRoleConfig(role, cfg);
+    // agentPreset 是 **建会话时的参数**（`createRaceRole` 逐字段透传）：调用方没提供
+    // （或提供的组合在当前引擎上无效）时必须**原样保留旧值** —— 下面各 update* 都是
+    // 整份替换角色配置，不保留就会在「只改思考档」时静默抹掉执行者的 dsh 极简模式；
+    // 也不能拿**新引擎**去归一旧值：dsh→codex→dsh 的两次保存会把 minimal 清成 standard。
+    // 真正的引擎适配留给 spawn 时的 `resolveRoleAgentPreset`（非 dsh 引擎一律忽略）。
+    // 非 builder 恒由主进程固定 standard，不接受外部改写（契约 261）。
+    const prevCfg = g.roles[role];
+    if (prevCfg) {
+      // 会话已创建 = preset 已随会话固化：主进程侧也只认旧值（UI 的门禁不能当唯一防线，
+      // 旧手机包/未来入口仍可能外发），且这样 preset 不会单独触发 updateBuilder 的 resume。
+      const locked = role === 'builder' && !!g.sessions.builder;
+      const engineSwitched = cfg.engine !== prevCfg.engine;
+      const mergedPreset =
+        role === 'builder'
+          ? locked
+            ? prevCfg.agentPreset
+            : // 未锁定（会话未建）：未换引擎且调用方没带 preset → 沿用旧值（防「只改思考档」
+              // 抹掉模式）；换了引擎则与发令面同口径 —— 换到不支持 preset 的引擎即清空。
+              sanitizeRaceRoleAgentPreset(
+                role,
+                cfg.engine,
+                cfg.agentPreset ?? (engineSwitched ? undefined : prevCfg.agentPreset),
+              )
+          : undefined;
+      cfg = { ...cfg, agentPreset: mergedPreset };
+    }
     if (role === 'judge') return this.updateJudge(g, cfg);
     if (role === 'builder') return this.updateBuilder(g, cfg);
     if (role === 'auditor') return this.updateAuditor(g, cfg);
@@ -538,7 +565,14 @@ export class RaceOrchestrator {
    *  赛马永久静默卡死（无恢复入口、重启不自愈）。 */
   private updateBuilder(g: RaceGroup, cfg: RaceRoleConfig): void {
     const prev = g.roles.builder;
-    if (prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
+    if (
+      prev.engine === cfg.engine &&
+      prev.modelId === cfg.modelId &&
+      prev.effort === cfg.effort &&
+      (prev.agentPreset ?? undefined) === (cfg.agentPreset ?? undefined)
+    ) {
+      return;
+    }
     const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
     // 先落配置：即便因守卫不动回合，配置也已生效（ensureRole 现读 g.roles）。
     g.roles = { ...g.roles, builder: cfg };

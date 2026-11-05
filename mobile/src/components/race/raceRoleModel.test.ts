@@ -129,6 +129,23 @@ describe('raceRoleModel', () => {
     expect(racer.effectivePreset).toBe('standard');
   });
 
+  it('执行者会话已创建 → preset 附翼转只读（builderPresetEditable=false）', () => {
+    const locked = deriveRaceRoleFieldState({
+      role: 'builder',
+      value: { engine: 'dsh', modelId: 'deepseek-r1', effort: 'max', agentPreset: 'minimal' },
+      engines: ENGINES,
+      catalog: CATALOG,
+      locale: 'zh',
+      allowEmptyDefault: false,
+      showAgentPreset: true,
+      builderPresetEditable: false,
+      followModelLabel: '跟随引擎默认',
+      followEffortLabel: '默认（最大档）',
+    });
+    expect(locked.presetWing).toBe('readonly');
+    expect(locked.effectivePreset).toBe('minimal');
+  });
+
   it('切换引擎与物化目录：设置面清空回默认并清理残留 preset，发令面物化首项', () => {
     expect(
       buildRoleEngineSwitchPatch('builder', 'codex', CATALOG, {

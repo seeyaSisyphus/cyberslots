@@ -92,10 +92,11 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
   let host: HTMLDivElement;
   let root: Root;
 
+  // 行锚点用 data-race-role（不依赖容器外观：容器已统一为 grouped，
+  // 精确锚点也避免把整张分组卡误当成某个角色行）。
   const getBuilderCard = (): HTMLElement => {
-    const cards = Array.from(host.querySelectorAll('.overflow-hidden'));
-    const found = cards.find((el) => el.querySelector('span')?.textContent?.includes('执行者'));
-    expect(found).toBeDefined();
+    const found = host.querySelector('[data-race-role="builder"]');
+    expect(found).not.toBeNull();
     return found as HTMLElement;
   };
 
@@ -137,7 +138,7 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
     expect(text).toContain('标准模式');
     // 附属行去除了重复的次级鲸鱼图标，由 w-3.5 占位让「模式」与上方角色名垂直对齐
     expect(getBuilderCard().querySelector('.text-accent')).toBeNull();
-    expect(getBuilderCard().querySelector('.w-3\\.5')).toBeDefined();
+    expect(getBuilderCard().querySelector('.w-3\\.5')).not.toBeNull();
     // 1. 点击思考深度按钮，验证能弹出思考深度并切换
     const builderCard = getBuilderCard();
     const mainButtons = Array.from(builderCard.querySelectorAll('button'));
@@ -311,10 +312,9 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
       await promise;
     });
 
-    // 定位选手 A 卡片
-    const cards = Array.from(host.querySelectorAll('.overflow-hidden'));
-    const racerACard = cards.find((el) => el.querySelector('span')?.textContent?.includes('选手 A'));
-    expect(racerACard).toBeDefined();
+    // 定位选手 A 行（data-race-role 锚点，不依赖卡片外观）
+    const racerACard = host.querySelector('[data-race-role="racerA"]');
+    expect(racerACard).not.toBeNull();
 
     // 点击选手 A 引擎按钮
     const racerAEngineBtn = Array.from(racerACard!.querySelectorAll('button'))[0];
@@ -348,7 +348,7 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
     expect(racerACard!.textContent).toContain('标准模式');
     // 附属行无重复次级鲸鱼图标，带 w-3.5 占位避让首行图标
     expect(racerACard!.querySelector('.text-accent')).toBeNull();
-    expect(racerACard!.querySelector('.w-3\\.5')).toBeDefined();
+    expect(racerACard!.querySelector('.w-3\\.5')).not.toBeNull();
     const racerAButtons = Array.from(racerACard!.querySelectorAll('button'));
     expect(racerAButtons.some((b) => b.textContent?.includes('极简模式'))).toBe(false);
     expect(racerACard!.textContent).not.toContain('只读角色');

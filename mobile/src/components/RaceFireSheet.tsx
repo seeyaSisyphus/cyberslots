@@ -605,7 +605,6 @@ export default function RaceFireSheet({
               catalog={catalog}
               allowEmptyDefault={false}
               showAgentPreset
-              variant="cards"
               active={open}
               onPickerOpenChange={setRolePickerOpen}
               onChangeRole={(role, patch) =>

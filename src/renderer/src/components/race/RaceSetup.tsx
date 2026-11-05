@@ -7,7 +7,7 @@
  * 工作目录取当前激活会话的 cwd（work 模式）；纯聊天会话则各角色走草稿目录。
  */
 
-import { Flag, Lock, Paperclip, X } from 'lucide-react';
+import { Flag, Paperclip, X } from 'lucide-react';
 
 import { BrandSpinner } from '../brand';
 import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from '../attachments';
@@ -36,22 +36,19 @@ import {
   type RaceSeedMode,
 } from '@shared/raceSeed';
 import { buildRaceContextRecipe } from '@shared/raceContext';
-import { adoptStrategyLabel, raceRoleKey, useT } from '../../i18n';
+import { adoptStrategyLabel, useT } from '../../i18n';
 import { useChatStore, type DraftAttachment } from '../../store/chatStore';
 import { showToast } from '../../store/toastStore';
 import { needsPiCatalog } from '../../store/piCatalogLoader';
 import { useRaceStore } from '../../store/raceStore';
-import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
-import { Tip } from '../Tip';
-import { effortLabel } from '@shared/format';
+import { useEngineOrder } from '../EngineIcon';
 import ContextSeedEditor from './ContextSeedEditor';
+import { RaceRoleColumns, RaceRoleRows, type RaceRoleRowValue } from './RaceRoleRows';
 import { maxEffort } from '@shared/engineModelCatalog';
 import { useEngineCatalogs } from '../../hooks/useEngineCatalogs';
-import { withCurrent } from '@shared/modelCatalog';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { IconButton } from '../IconButton';
-import { Select } from '../Select';
 import OverlaySurface from '../OverlaySurface';
 
 interface RoleDraft {
@@ -254,6 +251,18 @@ export default function RaceSetup(): JSX.Element | null {
       const effort = cur.effort && opts.includes(cur.effort) ? cur.effort : maxEffort(opts);
       return { ...prev, [role]: { ...cur, modelId, effort } };
     });
+  /** 共用行组件的字段变更入口：引擎/模型要连带重算默认模型与思考档。 */
+  const onRowChange = (role: RaceRole, p: Partial<RaceRoleRowValue>): void => {
+    if (p.engine !== undefined) {
+      onEngine(role, p.engine);
+      return;
+    }
+    if (p.modelId !== undefined) {
+      onModel(role, p.modelId);
+      return;
+    }
+    setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...p } }));
+  };
 
   // ---------------------------------------------------- 摘录条目交互
   const onToggleSeedItem = (id: string): void => {
@@ -445,115 +454,17 @@ export default function RaceSetup(): JSX.Element | null {
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_96px] gap-2 px-1 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">
-            <span>{t('raceColRole')}</span>
-            <span>{t('engine')}</span>
-            <span>{t('model')}</span>
-            <span>{t('effort')}</span>
-          </div>
-          {visibleRoles.map((role) => {
-            const d = roles[role];
-            const mOpts = modelOptions(d.engine);
-            const effOpts = effortOptions(d.engine, d.modelId);
-            // 目录为空时兜底「引擎默认」（哨兵条件保留）；当前值不在目录里时由共享
-            // `withCurrent` 补一项避免丢选（排在哨兵之后）。
-            const modelItems = withCurrent(
-              [
-                ...(mOpts.length === 0 ? [{ value: '', label: t('raceEngineDefault') }] : []),
-                ...mOpts,
-              ],
-              d.modelId,
-              (value) => ({ value, label: value }),
-            );
-            // dsh 模式选择只对 Builder 行呈现（选手/裁判/审计由主进程硬编码 standard）。
-            const showPreset = role === 'builder' && engineSupportsAgentPreset(d.engine);
-            // 只读角色配 dsh 时渲染只读模式行（resolveRoleAgentPreset 硬编码 standard）：
-            // 如实告知当前固定标准模式，Tip 说明原因；无下拉，与 Builder 行形态区分。
-            const showPresetReadonly = role !== 'builder' && engineSupportsAgentPreset(d.engine);
-            return (
-              <div key={role}>
-              <div className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_96px] items-center gap-2">
-                <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey(role))}</span>
-                <Select
-                  value={d.engine}
-                  onChange={(v) => onEngine(role, v as EngineId)}
-                  className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                >
-                  {engineOrder.map((eng) => (
-                    <option key={eng} value={eng} disabled={availability ? !availability[eng] : false}>
-                      {ENGINE_LABELS[eng]}
-                      {availability && !availability[eng] ? t('raceNotInstalled') : ''}
-                    </option>
-                  ))}
-                </Select>
-                <Select
-                  value={d.modelId}
-                  onChange={(v) => onModel(role, v)}
-                  items={modelItems}
-                  searchPlaceholder={t('ocSearchModel')}
-                  emptyText={t('ocNoMatch')}
-                  className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                />
-                {effOpts.length === 0 ? (
-                  <Select
-                    disabled
-                    value=""
-                    className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-faint opacity-60 outline-none"
-                  >
-                    <option value="">{t('raceEffortDefault')}</option>
-                  </Select>
-                ) : (
-                  <Select
-                    value={d.effort}
-                    onChange={(v) => setRoles((prev) => ({ ...prev, [role]: { ...prev[role], effort: v } }))}
-                    className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                  >
-                    {effOpts.map((ef) => (
-                      <option key={ef} value={ef}>
-                        {effortLabel(ef)}
-                      </option>
-                    ))}
-                  </Select>
-                )}
-              </div>
-              {/* dsh 模式（仅 Builder 行、仅 dsh 引擎）：独立一行而非塞进 4 列栅格 ——
-                  零栅格回归风险，且中文标签有充裕宽度。发令后不可改（dsh 侧 preset
-                  会话级锁定），故 tip 里明示。 */}
-              {showPreset && (
-                <div className="mb-1.5 grid grid-cols-[88px_1fr] items-center gap-2">
-                  <span />
-                  <Tip content={t('agentPresetLocked')}>
-                    <label className="flex items-center gap-2">
-                      <span className="shrink-0 text-[11px] text-ink-faint">{t('agentPreset')}</span>
-                      <Select
-                        value={d.agentPreset ?? 'standard'}
-                        onChange={(v) => setRoles((prev) => ({ ...prev, [role]: { ...prev[role], agentPreset: v } }))}
-                        className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                      >
-                        <option value="standard">{t('agentPresetStandard')}</option>
-                        <option value="minimal">{t('agentPresetMinimal')}</option>
-                      </Select>
-                    </label>
-                  </Tip>
-                </div>
-              )}
-              {showPresetReadonly && (
-                <div className="mb-1.5 grid grid-cols-[88px_1fr] items-center gap-2">
-                  <span />
-                  <Tip content={t('raceDshPresetLockedWhy')}>
-                    <span className="flex w-fit cursor-help items-center gap-2 text-[11px] text-ink-faint">
-                      <span className="shrink-0">{t('agentPreset')}</span>
-                      <span className="flex items-center gap-1 rounded-md border border-line bg-bg-panel px-2 py-0.5">
-                        {t('agentPresetStandard')}
-                        <Lock size={10} />
-                      </span>
-                    </span>
-                  </Tip>
-                </div>
-              )}
-              </div>
-            );
-          })}
+          <RaceRoleColumns />
+          <RaceRoleRows
+            roles={visibleRoles}
+            values={roles}
+            modelOptions={modelOptions}
+            effortOptions={effortOptions}
+            engineOrder={engineOrder}
+            availability={availability}
+            mode="concrete"
+            onChange={onRowChange}
+          />
         </div>
 
         <label className="mt-2 flex cursor-pointer select-none items-center gap-2 text-[12px] text-ink-soft">
@@ -616,63 +527,20 @@ export default function RaceSetup(): JSX.Element | null {
               </button>
             ))}
           </div>
-          {/* preJudge 角色配置行（仅 suggest/auto 显示）—— 引擎/模型/思考深度，同主角色表格列宽 */}
+          {/* preJudge 角色配置行（仅 suggest/auto 显示）—— 与主角色表同一行组件，
+              dsh 引擎下自动带只读「标准模式」附翼（契约 261 含初审）。 */}
           {(preJudgeMode === 'suggest' || preJudgeMode === 'auto') && (
-            <div className="mt-2 grid grid-cols-[88px_1fr_1.4fr_96px] items-center gap-2">
-              <span className="text-[12.5px] font-medium text-ink">{t('raceRolePreJudge')}</span>
-              <Select
-                value={roles.preJudge.engine}
-                onChange={(v) => onEngine('preJudge', v as EngineId)}
-                className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-              >
-                {engineOrder.map((eng) => (
-                  <option key={eng} value={eng} disabled={availability ? !availability[eng] : false}>
-                    {ENGINE_LABELS[eng]}
-                    {availability && !availability[eng] ? t('raceNotInstalled') : ''}
-                  </option>
-                ))}
-              </Select>
-              <Select
-                value={roles.preJudge.modelId}
-                onChange={(v) => onModel('preJudge', v)}
-                className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
-              >
-                {(() => {
-                  const mOpts = modelOptions(roles.preJudge.engine);
-                  return (
-                    <>
-                      {mOpts.length === 0 && <option value="">{t('raceEngineDefault')}</option>}
-                      {roles.preJudge.modelId && !mOpts.some((o) => o.value === roles.preJudge.modelId) && (
-                        <option value={roles.preJudge.modelId}>{roles.preJudge.modelId}</option>
-                      )}
-                      {mOpts.map((o) => (
-                        <option key={o.value} value={o.value}>{o.label}</option>
-                      ))}
-                    </>
-                  );
-                })()}
-              </Select>
-              {(() => {
-                const effOpts = effortOptions(roles.preJudge.engine, roles.preJudge.modelId);
-                if (effOpts.length === 0) return (
-                  <Select disabled value="" className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-faint opacity-60 outline-none">
-                    <option value="">{t('raceEffortDefault')}</option>
-                  </Select>
-                );
-                return (
-                  <Select
-                    value={roles.preJudge.effort}
-                    onChange={(v) => setRoles((prev) => ({ ...prev, preJudge: { ...prev.preJudge, effort: v } }))}
-                    className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                  >
-                    {effOpts.map((ef) => (
-                      <option key={ef} value={ef}>
-                        {effortLabel(ef)}
-                      </option>
-                    ))}
-                  </Select>
-                );
-              })()}
+            <div className="mt-2">
+              <RaceRoleRows
+                roles={['preJudge']}
+                values={roles}
+                modelOptions={modelOptions}
+                effortOptions={effortOptions}
+                engineOrder={engineOrder}
+                availability={availability}
+                mode="concrete"
+                onChange={onRowChange}
+              />
             </div>
           )}
           {preJudgeMode === 'designate' && (
