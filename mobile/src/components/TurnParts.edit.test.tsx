@@ -9,7 +9,8 @@ import type { RemoteMessage } from '../rpc/protocol';
 
 type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
 type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
-import { ToolStandalone, ToolLine, ActivityGroup } from './TurnParts';
+import { ActivityGroup } from './ActivityGroup';
+import { ToolStandalone, ToolLine } from './TurnParts';
 describe('TurnParts edit 工具渲染与长路径处理', () => {
   it('toolLabel 针对长物理路径能安全提取纯文件名与动词', () => {
     const editMsg: ToolCallMsg = {

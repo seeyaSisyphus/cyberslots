@@ -15,7 +15,9 @@ import type { UnifiedMessage } from '@shared/types';
 import MessageList from './MessageList';
 
 const mockChat = vi.hoisted(() => ({
-  sessions: [{ id: 's1', status: 'running' as const }],
+  // 完成态组摘要用例：idle 避免「流尾驻留」把组保持在活动窗（在途形态由
+  // SessionPage/驻留用例覆盖）。
+  sessions: [{ id: 's1', status: 'idle' as const }],
   sending: {},
   dispatching: {},
   settings: {},

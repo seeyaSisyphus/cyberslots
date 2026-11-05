@@ -18,7 +18,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { agentMessageDetail, agentMessageView, buildStream, collapseSnapshotRuns, foldFinishedTurns, hasInFlightTurn, hasVisibleActivity, isUserStoppedTurn, parseAgentRoster, shouldShowWorkingTail, snapshotSignature, toolGroupSummary, toolLabel } from './turnFold';
+import { agentMessageDetail, agentMessageView, buildStream, collapseSnapshotRuns, foldFinishedTurns, hasInFlightTurn, hasTailOpenActivityGroup, hasVisibleActivity, isUserStoppedTurn, parseAgentRoster, shouldShowWorkingTail, snapshotSignature, toolGroupSummary, toolLabel } from './turnFold';
 
 /** 录制 golden：键 = 语料名，值 = 规范化输出序列（录制自抽取前桌面实现）。 */
 const GOLDEN: Record<string, TurnFoldGolden> = {
@@ -3004,6 +3004,113 @@ describe('turnFold 共享真源（录制 golden 对拍）', () => {
     it('只有 turn_end 的异常流同样按「已收口」处理', () => {
       expect(hasInFlightTurn([turnEnd(1, 'end_turn')])).toBe(false);
       expect(shouldShowWorkingTail([turnEnd(1, 'end_turn')])).toBe(false);
+    });
+  });
+
+  // ── 活动组流尾驻留（holdOpen）：工具间隙保持展开、永久后继单次封口。
+  //    可失败性自检（契约 203）：删掉 hasTailOpenActivityGroup 的 permission /
+  //    空白 text 透明分支，或让 applyTailHold 忽略 turnActive，下列用例会转红。
+  describe('流尾活动组驻留与封口（hasTailOpenActivityGroup / holdOpen）', () => {
+    const user = (turnId: number, id = `u${turnId}`) => ({ kind: 'user', id, turnId, text: 'q', createdAt: 1 });
+    const tool = (turnId: number, id: string, over: Record<string, unknown> = {}) => ({
+      kind: 'tool_call',
+      id,
+      turnId,
+      toolName: 'read',
+      toolKind: 'read',
+      status: 'completed',
+      title: 'read /p/a.ts',
+      createdAt: 2,
+      ...over,
+    });
+    const turnEnd = (turnId: number, stopReason = 'end_turn') => ({ kind: 'turn_end', id: `e${turnId}`, turnId, stopReason, createdAt: 9 });
+    const holdOf = (items: Array<{ type: string; holdOpen?: boolean }>): Array<boolean | undefined> =>
+      items.filter((it) => it.type === 'tools').map((it) => it.holdOpen);
+
+    it('连续工具之间的等待空隙：流尾仍是活动组 → 驻留，不生成第二份 Working…', () => {
+      const gap = [user(1), tool(1, 't1'), tool(1, 't2')];
+      expect(hasTailOpenActivityGroup(gap)).toBe(true);
+      expect(shouldShowWorkingTail(gap, { turnActive: true })).toBe(false);
+      // 没有真实在途宿主时保持旧准入（历史静态会话不会假驻留）。
+      expect(shouldShowWorkingTail(gap)).toBe(true);
+      expect(shouldShowWorkingTail(gap, { turnActive: false })).toBe(true);
+
+      const items = foldFinishedTurns(buildStream(gap), gap, { turnActive: true });
+      expect(holdOf(items)).toEqual([true]);
+      // 未传 turnActive（存量调用）输出不变：不写 holdOpen。
+      expect(holdOf(foldFinishedTurns(buildStream(gap), gap))).toEqual([undefined]);
+    });
+
+    it('空白流式正文是透明项：不封口、不产生双活动组', () => {
+      const msgs = [
+        user(1),
+        tool(1, 't1'),
+        { kind: 'text', id: 'blank', turnId: 1, text: '   ', streaming: true, createdAt: 3 },
+        tool(1, 't2'),
+      ];
+      expect(hasTailOpenActivityGroup(msgs)).toBe(true);
+      expect(buildStream(msgs).filter((it) => it.type === 'tools')).toHaveLength(1);
+    });
+
+    it('未答 permission 透明；批准后整行消失仍并回原组（不先折再展）', () => {
+      const pending = [
+        user(1),
+        tool(1, 't1'),
+        { kind: 'permission', id: 'perm', turnId: 1, requestId: 'r1', title: '允许？', options: [], createdAt: 3 },
+      ];
+      expect(hasTailOpenActivityGroup(pending)).toBe(true);
+      const approvedThenNext = [user(1), tool(1, 't1'), tool(1, 't2')];
+      expect(hasTailOpenActivityGroup(approvedThenNext)).toBe(true);
+      expect(holdOf(foldFinishedTurns(buildStream(approvedThenNext), approvedThenNext, { turnActive: true }))).toEqual([true]);
+    });
+
+    it('ask_user / 正文首字 / planDoc / 独立产物卡 / system 到达即封口', () => {
+      const base = [user(1), tool(1, 't1')];
+      expect(hasTailOpenActivityGroup(base)).toBe(true);
+      expect(
+        hasTailOpenActivityGroup([...base, { kind: 'ask_user', id: 'q', turnId: 1, requestId: 'q1', title: '?', options: [], createdAt: 3 }]),
+      ).toBe(false);
+      expect(hasTailOpenActivityGroup([...base, { kind: 'text', id: 'tx', turnId: 1, text: '答', streaming: true, createdAt: 3 }])).toBe(false);
+      expect(hasTailOpenActivityGroup([...base, { kind: 'text', id: 'pd', turnId: 1, text: '计划', planDoc: true, createdAt: 3 }])).toBe(false);
+      expect(hasTailOpenActivityGroup([...base, tool(1, 'edit', { toolName: 'edit', toolKind: 'edit', title: 'edit /p/a.ts' })])).toBe(false);
+      expect(hasTailOpenActivityGroup([...base, tool(1, 'task', { toolName: 'task', toolKind: 'task' })])).toBe(false);
+      expect(hasTailOpenActivityGroup([...base, tool(1, 'wf', { toolName: 'workflow', toolKind: 'workflow' })])).toBe(false);
+      expect(hasTailOpenActivityGroup([...base, tool(1, 'cmp', { toolName: 'compact', toolKind: 'compact' })])).toBe(false);
+      expect(hasTailOpenActivityGroup([...base, tool(1, 'skill', { toolName: 'Skill', toolKind: 'skill_proposal' })])).toBe(false);
+      expect(hasTailOpenActivityGroup([...base, { kind: 'system', id: 's', turnId: -1, text: '公告', createdAt: 3 }])).toBe(false);
+      // 已封口后新工具只形成新组：旧组不再写 holdOpen，新组才驻留。
+      const afterText = [...base, { kind: 'text', id: 'tx', turnId: 1, text: '答', createdAt: 3 }, tool(1, 't2')];
+      expect(hasTailOpenActivityGroup(afterText)).toBe(true);
+      expect(holdOf(foldFinishedTurns(buildStream(afterText), afterText, { turnActive: true }))).toEqual([undefined, true]);
+    });
+
+    it('turn_end 封口：不驻留、不重复收拢；已封口组不再带 holdOpen', () => {
+      const msgs = [user(1), tool(1, 't1'), turnEnd(1)];
+      expect(hasTailOpenActivityGroup(msgs)).toBe(false);
+      expect(shouldShowWorkingTail(msgs, { turnActive: true })).toBe(false);
+      const items = foldFinishedTurns(buildStream(msgs), msgs, { turnActive: true });
+      expect(items.some((it) => it.type === 'tools')).toBe(false);
+      expect(items.some((it) => it.type === 'worked')).toBe(true);
+
+      // 用户停止：保留现场（不折叠），但同样不得驻留。
+      const stopped = [user(1), tool(1, 't1'), turnEnd(1, 'cancelled')];
+      expect(hasTailOpenActivityGroup(stopped)).toBe(false);
+      expect(foldFinishedTurns(buildStream(stopped), stopped, { turnActive: true }).some((it) => it.type === 'worked')).toBe(false);
+    });
+
+    it('独立完成态卡片在流尾：不命中驻留，Working… 正常补位', () => {
+      const msgs = [user(1), tool(1, 'edit', { toolName: 'edit', toolKind: 'edit', title: 'edit /p/a.ts' })];
+      expect(hasTailOpenActivityGroup(msgs)).toBe(false);
+      expect(shouldShowWorkingTail(msgs, { turnActive: true })).toBe(true);
+      expect(holdOf(foldFinishedTurns(buildStream(msgs), msgs, { turnActive: true }))).toEqual([]);
+    });
+
+    it('空流 / 只有透明项 / 历史缺 turn_end 但宿主非在途：不得产生假驻留', () => {
+      expect(hasTailOpenActivityGroup([])).toBe(false);
+      expect(hasTailOpenActivityGroup([user(1)])).toBe(false);
+      expect(hasTailOpenActivityGroup([user(1), tool(1, 't1')])).toBe(true);
+      // 历史缺 turn_end：消息流判据为真，但宿主 turnActive=false 时投影不得标记。
+      expect(holdOf(foldFinishedTurns(buildStream([user(1), tool(1, 't1')]), [user(1), tool(1, 't1')], { turnActive: false }))).toEqual([undefined]);
     });
   });
 

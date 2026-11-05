@@ -465,3 +465,5 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 511. **单行活动项左轴 22px 同轴与流尾指示器 RowIconSlot 居中契约（强制）**：全应用单行活动项（工具折叠摘要 `ToolSummary`、思考行 `ThinkingBlock`、单条工具行 `ToolLine`、流尾 `Working…` 指示器）图标必须统一包裹在 $14\text{px}$ 定宽居中插槽 `<RowIconSlot>` 内，行容器间距恒为 `gap-2`（$8\text{px}$）；使图标几何中心恒定锁定在 $x = 7\text{px}$ 轴线，文字首字母左缘恒定锚定在 $x = 14 + 8 = 22\text{px}$ 纵轴绝对垂直平齐，严禁裸放图标或缩小 gap 造成移动端文字错位。
 
 514. **桌面端 TopRails 独立圆角端点内缩契约（强制）**：桌面输入框上方行条外框在正文 16px 视觉切点基础上每侧额外内收 2px（`COMPOSER_TOP_RAILS_MX = mx-[18px]`、`COMPOSER_TOP_RAILS_EXTRA_INSET_PX = 2`），仅收行条；正文、提问/审批列、输入框文本与底栏图标仍保持 16px，严禁联动收窄。回归锚点 `ChatColumnAlign.test.tsx` 必须同时断言 16px 内容基准与 rail 额外 2px。
+
+515. **流尾活动组驻留与永久后继单次收拢契约（强制）**：活动窗展开条件必须是「组内存在在途条目 || `holdOpen`」，`holdOpen` 只由 `@shared/turnFold.applyTailHold` 在「宿主 `turnActive === true` 且 `hasTailOpenActivityGroup(messages)`」双重门控下写给最末 `tools` 项；宿主状态只以布尔注入，shared 严禁读 store / `session.status`。未答 permission、空白流式正文、todo 行、thinking 为透明项不封口；正文首字 / planDoc / 独立产物卡 / `ask_user` / user / system / error / `turn_end` 到达即封口且只自动收拢一次，已封口组不得二次自动展开。驻留期间流尾 `Working…` / 派发 / 排队指示器必须静默（同一 `turnActive` + 尾组判据），`streamItemEqual` 必须比较 `holdOpen`，保证封口翻转不被 memo 吞掉。

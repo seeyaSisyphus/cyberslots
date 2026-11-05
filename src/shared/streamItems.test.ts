@@ -150,6 +150,19 @@ describe('buildRenderItems', () => {
     expect(items.some((it) => it.type === 'worked' && it.key === 'task-e2')).toBe(false);
   });
 
+  it('opts 透传 turnActive：尾组写入 holdOpen，未传时输出保持旧形态', () => {
+    const msgs: TestMsg[] = [userMsg('u1', '问题'), readTool('k1', 1)];
+    const held = buildRenderItems(msgs, { turnActive: true });
+    const group = held.find((it) => it.type === 'tools');
+    expect(group?.type === 'tools' && group.holdOpen).toBe(true);
+    // 无参 / turnActive=false：不写瞬态标记（golden 与旧调用不受影响）。
+    expect(buildRenderItems(msgs).find((it) => it.type === 'tools')?.holdOpen).toBeUndefined();
+    expect(buildRenderItems(msgs, { turnActive: false }).find((it) => it.type === 'tools')?.holdOpen).toBeUndefined();
+    // 封口后（正文首字）不再驻留。
+    const sealed = [...msgs, textMsg('tx', '答', 1, true)];
+    expect(buildRenderItems(sealed, { turnActive: true }).find((it) => it.type === 'tools')?.holdOpen).toBeUndefined();
+  });
+
   it('泛型保真：端内消息的私有字段仍可下钻（T 未被宽化成 StreamMsg）', () => {
     const msgs: TestMsg[] = [{ kind: 'text', id: 't1', turnId: 1, text: '正文', marker: '端内字段' }];
     const first = buildRenderItems(msgs)[0]!;
@@ -181,6 +194,17 @@ describe('streamItemEqual（按身份比较，有疑判不等）', () => {
 
   it('流项类型不同 → 不等', () => {
     expect(streamItemEqual({ type: 'msg', msg: a }, { type: 'tools', id: 'tools-1', entries: [] })).toBe(false);
+  });
+
+  it('holdOpen：undefined / false 等价，true / false 不等（封口翻转不被 memo 吞掉）', () => {
+    const entries = [readTool('k1', 1)] as Array<GroupEntryOf<TestMsg>>;
+    const base: StreamItemOf<TestMsg> = { type: 'tools', id: 'tools-k1', entries };
+    expect(streamItemEqual(base, { ...base, holdOpen: false })).toBe(true);
+    expect(streamItemEqual({ ...base, holdOpen: true }, { ...base, holdOpen: true })).toBe(true);
+    expect(streamItemEqual({ ...base, holdOpen: true }, base)).toBe(false);
+    expect(streamItemEqual(base, { ...base, holdOpen: true })).toBe(false);
+    // renderItemEqual 走同一比较器，确保外层调用链也能感知翻转。
+    expect(renderItemEqual({ ...base, holdOpen: true }, base)).toBe(false);
   });
 
   it('工具组按 id + 逐条 entries 身份比较', () => {

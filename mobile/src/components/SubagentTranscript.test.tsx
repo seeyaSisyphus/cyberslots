@@ -448,6 +448,9 @@ describe('子代理转录 · 旧 omp 污染自愈', () => {
         ok: true,
         ts: 2,
       },
+      // 正文首字封口：活动组退回单行摘要，才能断言摘要文本与展开明细
+      //（流尾驻留期间组保持活动窗是预期行为）。
+      { seq: 3, kind: 'text', text: '工具跑完', ts: 3 },
     ];
     await act(async () => {
       root.render(<SubagentTranscript entries={entries} closed={false} taskId="legacy-tools" />);

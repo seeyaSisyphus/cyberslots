@@ -140,7 +140,12 @@ export default function RaceLaneSheet({
   const items = useMemo(
     () =>
       messages.length > 0 && !staleCache
-        ? buildRenderItems(messages, { hideTurnStats: true, taskRunSettled: state !== 'running' })
+        ? buildRenderItems(messages, {
+            hideTurnStats: true,
+            taskRunSettled: state !== 'running',
+            // 泳道复用同一渲染出口：只有该角色会话真实在跑时才对尾组驻留。
+            turnActive: state === 'running',
+          })
         : EMPTY_ITEMS,
     [messages, staleCache, state],
   );
