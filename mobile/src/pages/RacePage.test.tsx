@@ -1213,3 +1213,142 @@ describe('RacePage · 审计执行过程去重', () => {
     expect(modelSpan?.className).toContain('leading-[1.2]');
   });
 });
+
+describe('RacePage · 选手卡片剔除按钮布局', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('三人在场时剔除按钮与状态文本同在 ml-auto 右侧容器内，贴靠状态文本', async () => {
+    const race = makeRace({
+      roles: {
+        racerA: { engine: 'codex', modelId: 'deepseek-flash', effort: 'high' },
+        racerB: { engine: 'kimi', modelId: 'k3-256k', effort: 'high' },
+        racerC: { engine: 'omp', modelId: 'claude-3-5', effort: 'high' },
+      },
+      sessions: { racerA: 'sess-a', racerB: 'sess-b', racerC: 'sess-c' },
+      roleViews: {
+        racerA: { active: true, finished: false, status: 'running', activity: '正在规划' },
+        racerB: { active: true, finished: false, status: 'running', activity: '正在规划' },
+        racerC: { active: true, finished: false, status: 'running', activity: '正在规划' },
+      },
+    });
+    useRemoteStore.setState({ races: [race] });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const buttons = Array.from(container.querySelectorAll('button'));
+    const eliminateBtn = buttons.find((b) => b.textContent?.includes('剔除'));
+    expect(eliminateBtn).toBeTruthy();
+
+    const rightContainer = eliminateBtn?.parentElement;
+    expect(rightContainer?.className).toContain('ml-auto');
+    expect(rightContainer?.className).toContain('items-center');
+
+    const statusSpan = rightContainer?.querySelector('span.whitespace-nowrap');
+    expect(statusSpan?.textContent).toBe('进行中');
+    expect(rightContainer?.querySelector('.font-mono')).toBeNull();
+  });
+});
+
+describe('RacePage · 顶栏中止二段确认', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    useI18nStore.setState({ locale: 'zh' });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    vi.useRealTimers();
+  });
+
+  it('点击中止按钮进入武装二段态，再次点击才触发 stopRace，3秒未确认自动复位', async () => {
+    const stopRace = vi.fn().mockResolvedValue(true);
+    useRemoteStore.setState({ stopRace });
+    const race = makeRace({ stage: 'planning', interrupted: false });
+    useRemoteStore.setState({ races: [race] });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const topBar = container.querySelector('div.flex.shrink-0.items-center.gap-2.px-3.py-2');
+    expect(topBar).toBeTruthy();
+    const buttons = Array.from(topBar!.querySelectorAll('button'));
+    const stopBtn = buttons.find((b) => b.getAttribute('aria-label') === '中止');
+    expect(stopBtn).toBeTruthy();
+    expect(stopBtn?.textContent).not.toContain('确认中止？');
+
+    // 第一次点击：武装态，不触发 stopRace
+    await act(async () => {
+      stopBtn!.click();
+    });
+    expect(stopRace).not.toHaveBeenCalled();
+    expect(stopBtn?.textContent).toContain('确认中止？');
+    expect(stopBtn?.getAttribute('aria-label')).toBe('确认中止？');
+
+    // 3秒后自动复位
+    act(() => {
+      vi.advanceTimersByTime(3100);
+    });
+    expect(stopBtn?.textContent).not.toContain('确认中止？');
+    expect(stopBtn?.getAttribute('aria-label')).toBe('中止');
+    expect(stopRace).not.toHaveBeenCalled();
+
+    // 再次点击进入武装态，并在3秒内二次点击：触发 stopRace
+    await act(async () => {
+      stopBtn!.click();
+    });
+    expect(stopBtn?.textContent).toContain('确认中止？');
+
+    await act(async () => {
+      stopBtn!.click();
+    });
+    expect(stopRace).toHaveBeenCalledWith('race-test-1');
+  });
+
+  it('赛马处于打断态时，按钮显示为「继续」，点击直接触发 resumeRace 无需二段确认', async () => {
+    const resumeRace = vi.fn().mockResolvedValue(true);
+    useRemoteStore.setState({ resumeRace });
+    const race = makeRace({ stage: 'planning', interrupted: true });
+    useRemoteStore.setState({ races: [race] });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const topBar = container.querySelector('div.flex.shrink-0.items-center.gap-2.px-3.py-2');
+    const buttons = Array.from(topBar!.querySelectorAll('button'));
+    const resumeBtn = buttons.find((b) => b.getAttribute('aria-label') === '继续');
+    expect(resumeBtn).toBeTruthy();
+
+    await act(async () => {
+      resumeBtn!.click();
+    });
+    expect(resumeRace).toHaveBeenCalledWith('race-test-1');
+  });
+});
