@@ -33,16 +33,6 @@
 >
 > 最后更新：2026-11-05（**引擎 CLI 版本表未安装状态归一** —— installed 入参收口 · 未安装统一「未检测到」 · 渲染层早退纠正 · 定向 147 例全绿，待用户实测）
 
-> 🆕 **2026-11-05 追加（桌面端 TopRails 左右端点独立内收 2px —— 正文/输入框/审批列保持原 16px · 共享几何常量拆分 · 契约 514，视觉对齐收口，详见 [04-features/04-04-composer.md](04-features/04-04-composer.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户截图反馈「桌面端 rail 左右端点应刚好卡在输入框圆角结束处，现在稍稍超出来一点」，并确认「正文原本就不需要跟着收窄」。核对确认原共享几何将 TopRails 与正文、输入框文本绑定为同一 16px 基准；本轮仅将 TopRails 每侧内缩增至 18px（+2px），正文、提问/审批列、输入框 placeholder/正文与底栏首图标全部维持 16px，避免联动改变正文排版。落地：
-> - **① 共享几何拆分（`src/renderer/src/components/chatColumnLayout.ts`）** —— `COMPOSER_VISUAL_TANGENT_PX` 保持 16px 作为正文/输入框基准；新增 `COMPOSER_TOP_RAILS_EXTRA_INSET_PX = 2`，`COMPOSER_TOP_RAILS_MX` 独立为 `mx-[18px]`，不再与正文共用内缩值。
-> - **② 回归断言（`src/renderer/src/components/ChatColumnAlign.test.tsx`）** —— 明确断言正文/输入框仍为 16px，仅 TopRails 外框左右各额外内收 2px；清理行条旧 `mx-6` 选择器与重复静态类名断言，避免实现细节漂移。
-> - **③ 规范同步（`docs/agents/ui.md`）** —— 新增契约 514 记录 TopRails 独立 2px 例外，正文与输入框仍按 16px 视觉切点对齐。
-> - **关键文件**：`src/renderer/src/components/chatColumnLayout.ts`、`src/renderer/src/components/ChatColumnAlign.test.tsx`、`src/renderer/src/components/ContextOverflowRail.test.tsx`、`src/renderer/src/components/EditCard.align.test.tsx`、`docs/agents/ui.md`。
-> - **④ 验证** —— 定向 4 套件 / **33 例全绿**；`npm run typecheck` 四配置通过；真实桌面窗口截图核对 rail 左右边界比正文各多 2px，折叠侧栏后的列宽变化同样成立。按契约 417 **未跑全量**。
-> - **行为口诀**：**「正文守 16，rail 独收 2；共享常量分，互不联动」**。
->
-> 最后更新：2026-11-05（**桌面端 TopRails 左右端点独立内收 2px** —— 仅 rail · 正文/输入框保持 16px · 共享几何拆分 · 定向 33 例全绿）
-
 > 🆕 **2026-11-05 追加（codex 内置 MCP 工具清单改文件注入 —— browser(32)+computer(13) 全量保留 · Windows 32767 命令行上限根除 · 文件缺失显式失败 · spawn 超长可读归因 · 契约 513，功能设计遗漏收口，详见 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户 Windows 真机同时开启 browser use 与 computer use 后，所有 codex 会话均在 spawn 阶段报 `spawn ENAMETOOLONG`，codex 进程从未启动；claude / omp 正常，关掉任一工具域即可启动。核对确认属「codex MCP 注入只规划了 argv 内联、漏了 Windows 命令行长度上限与文件传输通道」的功能设计遗漏：codex 是唯一把完整工具清单经 `-c mcp_servers.<name>.env` 内联进 argv 的引擎，browser + computer 的 manifest 合计约 29k 字符，叠加 TOML 与 Windows 引号/反斜杠转义后超过 `CreateProcessW` 的 32767 字符上限；内置链路又不受注册表 `CODEX_ARGS_BUDGET=8000` 约束，最终以原生 errno 冒到会话错误卡。落地：
 > - **① 每会话 manifest 文件（`src/main/infra/mcpLoopback.ts`）** —— `codexArgs` 将完整 manifest 原样原子写入 `codex-manifest-<sessionId>.json`，argv 只传路径；删除内联 `CYBERSLOTS_MCP_MANIFEST`，新增 `CYBERSLOTS_MCP_MANIFEST_FILE`。工具清单不裁剪、不降级，browser 32 + computer 13 全量保留；实测复算命令行降至约 1,800 字符。
 > - **② 生成脚本优先读文件（`src/main/infra/mcpServerScript.ts`）** —— stdio MCP server 启动时优先读取 manifest 文件，保留旧 env 注入兼容；文件不可读且没有旧 env 时向 stderr 写明原因并退出，**绝不返回空 `tools/list` 冒充在线**。文件路径 env 键由 `MCP_MANIFEST_FILE_ENV` 单一常量同时供生产者与生成脚本使用。
@@ -53,6 +43,26 @@
 > - **行为口诀**：**「清单落文件，argv 只传路径；文件坏了就报错，绝不空表装在线」**。
 >
 > 最后更新：2026-11-05（**codex 内置 MCP 清单改文件注入** —— Windows 32767 上限根除 · browser 32 + computer 13 全量保留 · 文件缺失显式失败 · spawn 超长可读归因 · 契约 513 · 定向 176 例全绿，待 Windows 实测）
+
+> 🆕 **2026-11-05 追加（桌面端 TopRails 左右端点独立内收 2px —— 正文/输入框/审批列保持原 16px · 共享几何常量拆分 · 契约 514，视觉对齐收口，详见 [04-features/04-04-composer.md](04-features/04-04-composer.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户截图反馈「桌面端 rail 左右端点应刚好卡在输入框圆角结束处，现在稍稍超出来一点」，并确认「正文原本就不需要跟着收窄」。核对确认原共享几何将 TopRails 与正文、输入框文本绑定为同一 16px 基准；本轮仅将 TopRails 每侧内缩增至 18px（+2px），正文、提问/审批列、输入框 placeholder/正文与底栏首图标全部维持 16px，避免联动改变正文排版。落地：
+> - **① 共享几何拆分（`src/renderer/src/components/chatColumnLayout.ts`）** —— `COMPOSER_VISUAL_TANGENT_PX` 保持 16px 作为正文/输入框基准；新增 `COMPOSER_TOP_RAILS_EXTRA_INSET_PX = 2`，`COMPOSER_TOP_RAILS_MX` 独立为 `mx-[18px]`，不再与正文共用内缩值。
+> - **② 回归断言（`src/renderer/src/components/ChatColumnAlign.test.tsx`）** —— 明确断言正文/输入框仍为 16px，仅 TopRails 外框左右各额外内收 2px；清理行条旧 `mx-6` 选择器与重复静态类名断言，避免实现细节漂移。
+> - **③ 规范同步（`docs/agents/ui.md`）** —— 新增契约 514 记录 TopRails 独立 2px 例外，正文与输入框仍按 16px 视觉切点对齐。
+> - **关键文件**：`src/renderer/src/components/chatColumnLayout.ts`、`src/renderer/src/components/ChatColumnAlign.test.tsx`、`src/renderer/src/components/ContextOverflowRail.test.tsx`、`src/renderer/src/components/EditCard.align.test.tsx`、`docs/agents/ui.md`。
+> - **④ 验证** —— 定向 4 套件 / **33 例全绿**；`npm run typecheck` 四配置通过；真实桌面窗口截图核对 rail 左右边界比正文各多 2px，折叠侧栏后的列宽变化同样成立。按契约 417 **未跑全量**。
+> - **行为口诀**：**「正文守 16，rail 独收 2；共享常量分，互不联动」**。
+>
+> 最后更新：2026-11-05（**桌面端 TopRails 左右端点独立内收 2px** —— 仅 rail · 正文/输入框保持 16px · 共享几何拆分 · 定向 33 例全绿）
+
+> 🆕 **2026-11-05 追加（赛马「重新出方案」重出窗口状态收口 —— 旧方案主进程即时作废 · 版本进位 · 裁判卡回运行态 · 双端拆本地 pending 标记 · 契约 280，功能设计遗漏收口，详见 [04-features/04-160-mobile-race-tune-rerun-and-stats-currency-parity.md](04-features/04-160-mobile-race-tune-rerun-and-stats-currency-parity.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户报障「方案评审页点『重新出方案』后，旧最终方案仍常驻页面（只挂一条本地『裁判重新出方案中』提示），裁判卡仍显示『已冲线 🏁』与上次执行内容；退出再进赛马视图后本地提示丢失，页面完全回到旧方案评审态，看不出裁判在重跑（点开裁判卡执行过程才见新会话在跑）」。核对确认根因：`rerunJudge` 只叫停 + 弃用裁判会话，`g.finalPlan` 留到新方案到达才被覆盖 —— 重出窗口里 `raceRoleFinished(judge)=!!finalPlan` 仍为 true（裁判卡已冲线）、`awaitingFinalize` 仍为 true（旧方案常驻评审页），唯一表达「重出中」的是视图本地 pending 标记（导航即丢）。落地：
+> - **① 主进程权威翻案（`src/main/race/RaceOrchestrator.ts` · `rerunJudge`）** —— 同步作废旧方案：清 `g.finalPlan`、`finalPlanVersion` 进位、弃用旧裁判会话（`delete g.sessions.judge`，只断引用不删数据、旧会话历史仍可回看）、`touch` 落盘；`runFuse` 落盘口径同步（新方案以 v+1 落盘）；补齐 `retryWaits` 退避唤醒（与 `updateJudge` 换引擎同纪律），防旧链退避结束后对已弃用会话重发 prompt 把锚定旧方案的产物写回 `finalPlan`。
+> - **② 双端本地等待标记全数拆除（判定回归共享谓词）** —— 桌面 `JudgePanel.tsx` 删 `pending('rework')` 本地态（仅保留批注 revise 等待窗）；移动端 `RaceDecisionCard.tsx` 删 `pendingRework`；删除桌面 i18n `raceJudgeRework` / `raceExistingStrategy` 与移动端 `raceRerunJudgeWorking` 词条。重出窗口双端回到「裁判出方案」等待窗：投影 `awaitingFinalize=false` → 评审卡整体卸载；裁判卡 `raceRoleActive(judge)=!!adopt&&!finalPlan`（`@shared/raceRoleState`）回运行态。等待信号落在主进程持久化权威库，重进视图同一窗口、导航不丢（契约 280）。
+> - **③ 快照链路对齐** —— 桌面 `raceStore.rerunJudge` IPC 后 `refreshRace` 拉权威快照（裁判台即时切回 Working 窗）；移动端 `race.rerunJudge` RPC 响应就地覆盖 store（既有链路，无需二次拉取）。
+> - **关键文件**：`src/main/race/RaceOrchestrator.ts`、`src/main/race/RaceOrchestrator.rerunJudge.test.ts`、`src/renderer/src/components/race/JudgePanel.tsx`、`src/renderer/src/store/raceStore.ts`、`src/renderer/src/i18n/domains/race.ts`、`mobile/src/components/RaceDecisionCard.tsx`、`mobile/src/i18n/zh.ts`、`mobile/src/i18n/en.ts`、`mobile/src/i18n/types.ts`。
+> - **④ 验证** —— 新增 `RaceOrchestrator.rerunJudge.test.ts` 回归（旧方案同步作废 + 版本进位 + 新方案 v+1 落盘、退避期重跑唤醒旧链不双发）；赛马定向测试 **57 文件 / 684 例全绿**。按契约 417 未跑全量。**待用户实测（须重启应用让主进程加载新代码）**：评审页点「重新出方案」→ 旧方案立即消失、裁判卡回到运行态；退出重进赛马视图仍是同一等待窗口；新方案到达后以 v+1 复位评审页。
+> - **行为口诀**：**「重出即作废，等待落权威；导航不丢态，冲线让运行」**。
+>
+> 最后更新：2026-11-05（**赛马「重新出方案」重出窗口状态收口** —— 旧方案即时作废 + 版本进位 · 裁判卡回运行态 · 双端拆本地 pending · 定向 684 例全绿，待用户实测）
 
 > 🆕 **2026-11-05 追加（桌面引擎设置总览三表合一台账 · 纯净手柄与各列严格绝对对齐 · 移除冗余箭头与序号 · ⓘ 说明作用域精准收窄 · 8 引擎对接特色短文案升级，功能设计遗漏与信息架构收口，详见 [04-features/04-10-settings.md](04-features/04-10-settings.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户指出「引擎设置页，顶上一个支持的引擎列表，下面一个升级的列表，下面一个排序列表。重复三遍。而且本程序面向硬核用户，根本不需要介绍引擎，最多介绍下本程序对接的引擎特色功能比如 cc 的技能提案，cc 和 dsh 的 workflow，kimi 的 tower 等」，随后在实测中反馈「怎么鼠标悬浮到一行，所有 i 标签都显示出来了」「排序图标应该和整行的水平轴线对齐，抓手 hover 时没有使用程序的 tip 组件；版本号列、path tag 列各行没对齐」「右侧的箭头有必要吗」「左侧数字有必要吗」。核对确认四大根因：① 历史架构遗留了三重列表堆叠，且 `engineHint*` 遗留「主引擎 / 第二引擎 …」死序号描述与初级科普文本；② `Section` 根节点挂载 `group/section`，且 `SettingInfoTip` 监听了 `group-hover/section`，导致 hover 某一行时激活整个 section 触发所有 ⓘ 级联全显；③ 网格采用独立单行 Grid，列 5 包含 `auto` 且 Claude Code 行同时堆叠了「可委托更新」徽标与「检查并更新」按钮（撑到 150px），列 4 仅 56px 容不下「原生安装」（约 60px），导致弹性列 `1fr` 空间被反向挤压，各行版本号与渠道标签严重左偏错位；手柄直接使用原生 `title` 属性且未沿水平中轴居中；④ 行尾多余的移动端下钻箭头（`ChevronRight`）与行首数字序号制造了视觉噪点与心理模型混淆。属功能设计收口与信息架构重构。落地：
 > - **① 三表合一单张台账表（`src/renderer/src/components/EngineCliVersionSection.tsx` / `SettingsView.tsx`）** —— 移除 `EnginesOverviewPane` 内部重复平铺的支持列表与排序列表，收敛为由 `EngineCliVersionSection` 统一承载的单张台账表，全量 8 引擎（含 dsh、antigravity、qoder）统一入账展示。

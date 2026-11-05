@@ -1447,7 +1447,6 @@ export const zh: MobileTranslations = {
     raceRestartPlanningConfirmTitle: '重跑规划',
     raceRestartPlanningConfirmMsg: '将清空各选手已产出的方案与反驳，以当前配置重新规划（会重新消耗回合）。',
     raceRerunJudge: '重新出方案',
-    raceRerunJudgeWorking: '裁判重新出方案中…',
     raceRevokeAdopt: '重选策略',
     raceRetryStage: '重试当前阶段',
   // Export

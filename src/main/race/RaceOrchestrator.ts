@@ -313,9 +313,10 @@ export class RaceOrchestrator {
       }
       plan = retried;
     }
-    // 首次出方案为 v1；手动重新出方案（rerunJudge，如换裁判后）时 v+1
-    // 覆盖展示（旧方案文本在弃用的旧裁判会话历史中仍可回看）。
-    const version = g.finalPlan ? g.finalPlanVersion + 1 : 1;
+    // 首次出方案为 v1；手动重新出方案（rerunJudge）在作废旧方案时已把
+    // 版本号进位（见 rerunJudge），这里落盘即为 v+1（旧方案文本在弃用的
+    // 旧裁判会话历史中仍可回看）。
+    const version = g.finalPlan ? g.finalPlanVersion + 1 : g.finalPlanVersion;
     g.finalPlan = plan;
     g.finalPlanVersion = version;
     this.touch(g);
@@ -338,13 +339,27 @@ export class RaceOrchestrator {
       this.host.cancelTurn(judgeId);
       this.pendingTurns.get(judgeId)?.();
       this.pendingTurns.delete(judgeId);
+      // 自动重试退避同样要唤醒：不叫醒的话旧链会在退避结束后对已弃用的
+      // 旧会话重发 prompt，把锚定了旧方案的上个产物写回 finalPlan（与
+      // updateJudge 换引擎同一条纪律）。
+      this.retryWaits.get(judgeId)?.();
+      this.retryWaits.delete(judgeId);
       // 白纸重来：弃用旧裁判会话（只断引用不删数据，旧会话及历史
       // 照常持久化可回看），runFuse 里 ensureRole 以原配置重建全新
       // 会话 —— 避免上一版方案留在上文锚定新输出（与重跑规划、换
       // 引擎重建同义；fuse 提示词自包含全部输入，换会话不丢上下文）。
       delete g.sessions.judge;
-      this.touch(g);
     }
+    // 旧方案即时作废（版本号进位，新方案到达即 v+1）：重出期间双端回到
+    // 「裁判出方案」等待窗口（桌面 JudgePanel Working / 手机决策卡收起、
+    // 裁判卡按 raceRoleActive 回到运行态），而不是「旧方案常驻 + 裁判卡
+    // 已冲线」的自相矛盾；等待信号落在主进程权威库（契约 280），重新进入
+    // 赛马视图仍是同一状态，不再依赖视图本地 pending 标记。
+    if (g.finalPlan) {
+      g.finalPlan = undefined;
+      g.finalPlanVersion += 1;
+    }
+    this.touch(g);
     void this.safe(g.id, () => this.runFuse(g));
   }
 

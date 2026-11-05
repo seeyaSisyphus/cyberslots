@@ -1406,7 +1406,6 @@ export interface MobileTranslations {
     raceRestartPlanningConfirmTitle: string;
     raceRestartPlanningConfirmMsg: string;
     raceRerunJudge: string;
-    raceRerunJudgeWorking: string;
     raceRevokeAdopt: string;
     raceRetryStage: string;
   // Export

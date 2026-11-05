@@ -147,7 +147,6 @@ export default function RaceDecisionCard({
   const [note, setNote] = useState('');
   const [sending, setSending] = useState(false);
   const [pendingRevise, setPendingRevise] = useState(false);
-  const [pendingRework, setPendingRework] = useState(false);
   const [confirmRestart, setConfirmRestart] = useState(false);
   const [restartBusy, setRestartBusy] = useState(false);
   const [seenVersion, setSeenVersion] = useState(race.finalPlanVersion);
@@ -187,19 +186,20 @@ export default function RaceDecisionCard({
     return () => ro.disconnect();
   }, [race.awaitingFinalize, planText, race.finalPlanVersion, syncPlanScrollFade]);
 
-  // 修订/重出等待态解除：版本号前进（新方案到达）/ 裁判出错 / 赛马被打断。
+  // 修订等待态解除：版本号前进（新方案到达）/ 裁判出错 / 赛马被打断。
+  // 重新出方案不走本地等待标记：旧方案在主进程即时作废（finalPlan 清空、
+  // 版本进位），RPC 回传的投影已回到「裁判出方案」工作窗（awaitingFinalize
+  // = false），本评审卡整体卸载、裁判执行过程由裁判角色卡承载。
   const judgeStatus = race.roleViews.judge?.status;
   useEffect(() => {
     if (race.finalPlanVersion !== seenVersion) {
       setSeenVersion(race.finalPlanVersion);
       setPendingRevise(false);
-      setPendingRework(false);
     }
   }, [race.finalPlanVersion, seenVersion]);
   useEffect(() => {
     if (judgeStatus === 'error' || race.interrupted) {
       setPendingRevise(false);
-      setPendingRework(false);
     }
   }, [judgeStatus, race.interrupted]);
 
@@ -364,7 +364,7 @@ export default function RaceDecisionCard({
       setSending(false);
       if (!ok) showToast(t('raceDecisionError'));
     };
-    // 重新出方案：按既定策略白纸重出（v+1 覆盖），等待新版本号到达解除等待态。
+    // 重新出方案：按既定策略白纸重出（旧方案主进程即时作废、新方案 v+1 落盘）。
     const submitRerunJudge = async (): Promise<void> => {
       if (sending) return;
       setSending(true);
@@ -372,9 +372,7 @@ export default function RaceDecisionCard({
       setSending(false);
       if (!ok) {
         showToast(t('raceDecisionError'));
-        return;
       }
-      setPendingRework(true);
     };
     const hasNote = note.trim().length > 0;
     const planMaskStyle = planHasMoreDown
@@ -445,9 +443,9 @@ export default function RaceDecisionCard({
             </div>
           )}
 
-          {pendingRevise || pendingRework ? (
+          {pendingRevise ? (
             <div className="mt-2.5 flex items-center justify-center gap-1.5 py-1 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-              <BrandSpinner size={13} color="var(--accent)" /> {pendingRevise ? t('raceRevising') : t('raceRerunJudgeWorking')}
+              <BrandSpinner size={13} color="var(--accent)" /> {t('raceRevising')}
             </div>
           ) : (
             <>

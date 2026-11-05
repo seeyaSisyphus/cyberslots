@@ -1449,7 +1449,6 @@ export const en: MobileTranslations = {
     raceRestartPlanningConfirmTitle: 'Re-run planning',
     raceRestartPlanningConfirmMsg: 'All racer plans and rebuttals will be cleared, and planning will re-run with the current config (new turns will be consumed).',
     raceRerunJudge: 'Re-draft plan',
-    raceRerunJudgeWorking: 'Judge re-drafting…',
     raceRevokeAdopt: 'Re-pick strategy',
     raceRetryStage: 'Retry current stage',
   // Export
