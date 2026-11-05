@@ -27,11 +27,12 @@
  * 放行后由协议调用自然失败）。
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 import { resolveSystemNode as sharedResolveSystemNode } from '../systemNode';
+import { classifyEntry, type CliInstallType } from '../cliInstallType';
 
 import type { DshConfigSnapshot } from '@shared/types';
 import { L } from '../../i18n';
@@ -230,6 +231,57 @@ export function resolveDshLaunch(input: DshResolveInput, extraArgs: string[]): D
   }
   // 3) PATH 兜底（shell 解析 dsh / dsh.cmd）。
   return { command: 'dsh', args: extraArgs, label: 'dsh (PATH)', shell: true };
+}
+
+/** 升级链路用的 dsh CLI 解析结果（不 spawn；与 engineCliUpdate 的 ResolvedSpec 同形）。 */
+export interface DshUpdateResolved {
+  command: string;
+  args: string[];
+  installType?: CliInstallType;
+  shell?: boolean;
+}
+
+/**
+ * 解析「本程序实际在用的那一份 dsh」，供引擎 CLI 升级锚定（不 spawn）。
+ *
+ * 三档与 `resolveDshLaunch` 同序，但**额外给出安装形态**：
+ *   · 显式 `cliPath`：Windows 的 `.cmd/.bat/.ps1` npm shim 归 `path`（由 shim 反查
+ *     全局根）；POSIX 的 npm bin 常是指向包内 JS 的符号链接 —— 先 `realpath`，
+ *     再按 `node_modules` 布局归 `npm`。其它路径按 `classifyEntry` 如实归类；
+ *   · 源码树：`node + bin.ts`（`installType:'native'`）—— 编排层按 `isNodeDriven`
+ *     判「自定义 JS 入口（源码检出）」，**不代管用户 git 检出**；
+ *   · PATH `dsh`：`path`（由 shim 反查 npm 全局根）。
+ */
+export function resolveDshCliForUpdate(input: DshResolveInput): DshUpdateResolved {
+  const cli = input.cliPath?.trim();
+  if (cli && existsSync(cli)) {
+    // Windows npm shim：不能按 .cmd 所在目录判 native，交给 shim 内容反查。
+    if (/\.(cmd|bat|ps1)$/i.test(cli)) {
+      return { command: cli, args: [], installType: 'path', shell: true };
+    }
+    // POSIX npm bin 是符号链接：realpath 后按 node_modules 布局归 npm；
+    // 原生二进制 / 自定义 JS 检出则保持真实路径，由 classifyEntry 如实归类。
+    let real = cli;
+    try {
+      real = realpathSync(cli);
+    } catch {
+      /* 保留原路径，交给 classifyEntry */
+    }
+    return { command: real, args: [], installType: classifyEntry(real) };
+  }
+  const src = input.sourceDir?.trim();
+  if (src) {
+    const binTs = join(src, 'apps', 'cli', 'src', 'bin.ts');
+    if (existsSync(binTs)) {
+      const node = sharedResolveSystemNode();
+      return {
+        command: node ?? process.execPath,
+        args: ['--import', 'tsx/esm', binTs],
+        installType: 'native',
+      };
+    }
+  }
+  return { command: 'dsh', args: [], installType: 'path', shell: true };
 }
 
 /** `~` / `~/…` / `~\…` 展开（与 dsh `@deepseek-ai/dsh-home-paths` 的 `expandHomePath`
