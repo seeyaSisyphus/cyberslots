@@ -28,11 +28,12 @@ import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapsh
 import {
   ENGINE_LABELS,
   LEGACY_OMP_RPC_HIDDEN_MODELS_DELTA_KEY,
+  OMP_BASE_EFFORTS,
   coerceEngineId,
 } from '@shared/types';
 import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { collectProviderNames, hiddenModelSlugs } from '@shared/modelCatalog';
-import { CLAUDE_EFFORTS, claudeModelOptions, engineDefaultEfforts } from '@shared/engineModelCatalog';
+import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS, claudeModelOptions, engineDefaultEfforts } from '@shared/engineModelCatalog';
 import { sanitizeCronTaskId } from '@shared/cronTaskId';
 import { inferDeathHypothesis } from '@shared/bootTrace';
 import { extractFileChips } from '@shared/fileChips';
@@ -635,9 +636,6 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
 }
 
 
-/** 远程思考档水合兜底（与桌面 effort.ts / RemoteService.fallbackThinking 同口径）。 */
-const CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
-
 /** 模型展示名取自**引擎目录**的引擎（`models.labels` 投影的来源）。
  *  Record 形状而非数组：新引擎接入时必须显式表态「展示名从哪来」，漏填编译不过。
  *  kimi 不在列 —— 它的模型列表来自 providers 快照，alias 即展示名；
@@ -978,7 +976,7 @@ export class RpcHandler {
       if (!segUsable(engine)) continue;
       let models: RemoteEngineModelOption[] = [];
       if (engine === 'codex') {
-        models = (snap.codex.catalogModels ?? []).map((m) => modelOption(m.slug, m.displayName ?? m.slug, m.efforts?.length ? m.efforts : ['low', 'medium', 'high', 'xhigh']));
+        models = (snap.codex.catalogModels ?? []).map((m) => modelOption(m.slug, m.displayName ?? m.slug, m.efforts?.length ? m.efforts : CODEX_FALLBACK_EFFORTS));
       } else if (engine === 'kimi') {
         // kimi 的模型 id 是 config.toml 别名键（可无 `/`）→ provider 只能来自 config 分组。
         const kimiProviderOf = new Map<string, string>();
@@ -996,7 +994,7 @@ export class RpcHandler {
         // 目录来自 `omp models --json`，黑名单是 `ompHiddenModels`。
         models = (ompCatalog?.models ?? [])
           .filter((m) => !ompHidden.has(m.slug))
-          .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.reasoning === false ? [] : m.efforts?.length ? ['off', 'auto', ...m.efforts] : ['off', 'auto'], m.provider));
+          .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.reasoning === false ? [] : m.efforts?.length ? [...OMP_BASE_EFFORTS, ...m.efforts] : OMP_BASE_EFFORTS, m.provider));
       } else if (engine === 'claude') {
         // 与桌面设置/赛马/定时任务**同一份**枚举（@shared/engineModelCatalog）：
         // value 恒为别名槽位（CLI `--model` 的下发真值），label 由 claudeModelLabel
@@ -2918,7 +2916,7 @@ export class RpcHandler {
       if (meta.engine === 'codex') {
         const models = snap.codex.catalogModels;
         const entry = models?.find((m) => m.slug === meta.modelId);
-        efforts = entry?.efforts ?? CODEX_EFFORTS;
+        efforts = entry?.efforts ?? CODEX_FALLBACK_EFFORTS;
         defaultEffort = [snap.codex.reasoningEffort, entry?.defaultEffort, 'medium'].find((e) => e && efforts?.includes(e)) ?? efforts[efforts.length - 1];
         if (models) catalog = models;
       } else if (meta.engine === 'kimi') {

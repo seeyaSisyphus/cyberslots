@@ -131,13 +131,22 @@ describe('useEngineCatalogs · defaultModel 取 omp 可见集首项', () => {
 describe('useEngineCatalogs · 未知引擎不落别家目录', () => {
   it('已退役/未知引擎返回空集（绝不回退到 opencode 目录）', async () => {
     seedStore({});
+    // 目录**非空**：若实现把 opencode 当 fallthrough，这里会当场返回 prov/x。
+    useChatStore.setState({
+      opencodeCatalog: {
+        models: [{ slug: 'prov/x', providerID: 'prov', providerName: 'Prov', modelID: 'x' }],
+        defaults: {},
+      } as never,
+    });
     await mountHost();
+    expect(values('opencode')).toContain('prov/x');
     expect(values('antigravity' as never)).toEqual([]);
+    expect(holder.current!.defaultModel('antigravity' as never)).toBe('');
   });
 });
 
 describe('useEngineCatalogs · 快照竞态（设置页 claude 模型列表）', () => {
-  it('自身请求被判 stale 时仍消费胜出快照 —— 列表不退化成静态别名', async () => {
+  it('挂载后胜出快照写入单槽 → 订阅触发重渲染，列表不退化成静态别名', async () => {
     const snap = {
       ...CONFIG_SNAPSHOT,
       claude: { installed: true, modelLabels: { sonnet: 'wb/g:deepseek-flash' } },
@@ -145,7 +154,8 @@ describe('useEngineCatalogs · 快照竞态（设置页 claude 模型列表）',
     // 生产路径：胜出的是 EnginePane 的 force 请求（写入单槽），而本 hook 自己的
     // 非 force 请求返回 stale=true。旧实现 `if (!next.stale) setSnap(...)` 会把它
     // 丢掉 → 模型列表只剩内置别名（用户看到的「Claude Sonnet」）。
-    setEngineConfigsSnapshot(snap);
+    // 刻意**不在挂载前**种快照：必须验证「挂载后写入单槽 → useSyncExternalStore
+    // 订阅重渲染」这条真实路径（一次性 getSnapshot 的退化实现会漏过）。
     useChatStore.setState({
       settings: { language: 'zh' } as never,
       ompCatalog: null,
@@ -158,6 +168,12 @@ describe('useEngineCatalogs · 快照竞态（设置页 claude 模型列表）',
     } as never);
 
     await mountHost();
+    // 快照未到：内置别名（旧行为）。
+    expect(holder.current!.modelOptions('claude').find((o) => o.value === 'sonnet')?.label).toBe('Claude Sonnet');
+
+    await act(async () => {
+      setEngineConfigsSnapshot(snap);
+    });
 
     const opts = holder.current!.modelOptions('claude');
     expect(opts.find((o) => o.value === 'sonnet')?.label).toBe('wb/g:deepseek-flash（Sonnet）');

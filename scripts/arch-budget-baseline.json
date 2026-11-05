@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-04.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-05.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -53,7 +53,7 @@
     "src/main/engine/claude/ClaudeAdapter.ts": {
       "branches": 1463,
       "statements": 3242,
-      "bytes": 392487
+      "bytes": 392406
     },
     "src/main/engine/codex/CodexAdapter.ts": {
       "branches": 649,
@@ -92,13 +92,13 @@
     },
     "src/main/remote/remoteService.ts": {
       "branches": 484,
-      "statements": 1051,
-      "bytes": 101500
+      "statements": 1050,
+      "bytes": 101376
     },
     "src/main/remote/rpcHandler.ts": {
       "branches": 1256,
-      "statements": 2377,
-      "bytes": 262449
+      "statements": 2376,
+      "bytes": 262332
     },
     "src/main/webbrowser/WebBrowserService.ts": {
       "branches": 1041,
@@ -128,7 +128,7 @@
     "src/renderer/src/store/chatStore.ts": {
       "branches": 1083,
       "statements": 2466,
-      "bytes": 313286
+      "bytes": 313282
     },
     "src/shared/types.ts": {
       "branches": 8,
@@ -4360,6 +4360,70 @@
         "bytes": 221626
       },
       "reason": "模块搬迁：modelDisplayLabel 改由 @shared/engineModelCatalog 提供、useEngineCatalogs 从 hooks/ 引入；仅 import 路径变长（Composer +6 字节 / SettingsView +12 字节），无逻辑增长"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/main/engine/claude/ClaudeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1463,
+        "statements": 3242,
+        "bytes": 392487
+      },
+      "to": {
+        "branches": 1463,
+        "statements": 3242,
+        "bytes": 392406
+      },
+      "reason": "实测下降：bytes 392487→392406"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 484,
+        "statements": 1051,
+        "bytes": 101500
+      },
+      "to": {
+        "branches": 484,
+        "statements": 1050,
+        "bytes": 101376
+      },
+      "reason": "实测下降：statements 1051→1050, bytes 101500→101376"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1256,
+        "statements": 2377,
+        "bytes": 262449
+      },
+      "to": {
+        "branches": 1256,
+        "statements": 2376,
+        "bytes": 262332
+      },
+      "reason": "实测下降：statements 2377→2376, bytes 262449→262332"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1083,
+        "statements": 2466,
+        "bytes": 313286
+      },
+      "to": {
+        "branches": 1083,
+        "statements": 2466,
+        "bytes": 313282
+      },
+      "reason": "实测下降：bytes 313286→313282"
     }
   ],
   "policyHistory": []

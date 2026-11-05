@@ -72,6 +72,7 @@ import { shellCommandTitle } from '@shared/shellCommand';
 import { truncateOneLine } from '@shared/text';
 import { normalizeSkillProposals } from '@shared/skillProposal';
 import { settleWorkflowView } from '@shared/workflowSettle';
+import { CLAUDE_EFFORTS } from '@shared/engineModelCatalog';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot, SteerCancelResult } from '../EngineAdapter';
 import { buildToolCard, buildToolContent, syntheticCardId } from '../toolCard';
 import {
@@ -235,9 +236,6 @@ export function effectiveClaudeMode(mode: PermissionMode, plan: boolean): string
 /** 可选模型别名（`claude` 接受别名或全名；启动时静态下发填充选择器）。
  *  custom 槽位是否可用取决于 ANTHROPIC_CUSTOM_MODEL_OPTION，见 readClaudeModelSlugs。 */
 export const CLAUDE_MODEL_SLUGS = ['default', 'sonnet', 'opus', 'haiku', 'fable'];
-
-/** effort → Claude --effort（low/medium/high/xhigh/max）。 */
-export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 /** --effort 启动旗标的实际下发值：`xhigh` 是较新档位，旧版 CLI 的 argParser
  *  对未知档直接抛 InvalidArgumentError（**进程起不来**）—— 旗标恒钳到引擎

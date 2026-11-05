@@ -423,7 +423,7 @@ interface ChatState {
    *  force = 跳过主进程短 TTL 缓存（设置页显式刷新用）。 */
   refreshEngineConfigs(force?: boolean): Promise<EngineConfigsSnapshot>;
   /** 同上，但带请求代际：`stale=true` 表示该响应已被更新的请求超越，调用方
-   *  **不得**把它写回本地快照（EnginePane/SettingsPi/useRoleCatalogs 用）。 */
+   *  **不得**写回本地快照（EnginePane/SettingsPi/useEngineCatalogs 用）。 */
   refreshEngineConfigsTracked(force?: boolean): Promise<EngineConfigsRefreshResult>;
   /** 选择器展开等非显式场景的懒刷新：TTL 节流，避免每次展开都重读配置。 */
   maybeRefreshEngineConfigs(): Promise<void>;

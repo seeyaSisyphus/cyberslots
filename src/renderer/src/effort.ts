@@ -14,11 +14,14 @@
  */
 
 import { OMP_BASE_EFFORTS, type CodexCatalogModel, type DshCatalog, type EngineId, type KimiCatalogModel, type KimiConfigModel, type OmpCatalog, type OpencodeCatalog, type PiConfigModelView } from '@shared/types';
+import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS } from '@shared/engineModelCatalog';
 
-/** codex 系通用四档（无 catalog 声明时的兜底值域）。 */
-export const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
-/** claude 思考档（/effort 斜杠命令值域，与 ClaudeAdapter.CLAUDE_EFFORTS 对齐）。 */
-export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+/** codex 系通用四档（无 catalog 声明时的兜底值域）—— 与共享
+ *  `CODEX_FALLBACK_EFFORTS` 同源（主进程目录水合 / 远端兜底 / 渲染层解析）。 */
+export const EFFORTS = CODEX_FALLBACK_EFFORTS;
+/** claude 思考档（/effort 斜杠命令值域）—— 真源在 @shared/engineModelCatalog
+ *  （主进程目录水合 / 渲染层设置与赛马共用），此处 re-export 保持既有 import 路径。 */
+export { CLAUDE_EFFORTS };
 /** omp 档位面基础两档（精细档由目录 thinking[] 扩展；下发时适配器原值直发，
  *  超出模型值域的档由引擎按 ceiling 静默 clamp）
  *  —— 定义在 @shared/types 单一真源（主进程目录水合 / 远端兜底 / 渲染层解析

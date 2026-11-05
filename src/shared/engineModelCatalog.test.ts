@@ -186,4 +186,16 @@ describe('engineModelDefault · 默认模型', () => {
   it('claude 默认槽位恒为 default', () => {
     expect(engineModelDefault('claude', source())).toBe('default');
   });
+
+  it('未知引擎不落 opencode 目录（defaultModel 与 modelOptions 同口径返回空）', () => {
+    const src = source({
+      ocCatalog: {
+        models: [{ slug: 'prov/x', providerID: 'prov', providerName: 'Prov', modelID: 'x' }],
+        defaults: {},
+      } as never,
+    });
+    // 目录非空时 opencode 自己仍取首项（证明上面的空不是假通过）。
+    expect(engineModelDefault('opencode', src)).toBe('prov/x');
+    expect(engineModelDefault('antigravity' as never, src)).toBe('');
+  });
 });

@@ -63,13 +63,16 @@ export function refreshEngineConfigsTrackedAction({
     // apply（生产 apply 会读满整个快照结构）、不推进 Pi 目录 revision、不写字段，
     // 但照常 resolve（stale 语义不变：被更新请求超越时仍为 true）。getSnap 的类型
     // 契约声明非空，这里的 undefined 是运行时兜底；消费方已核查不解引用该值
-    // （refreshEngineConfigs 的调用方均忽略返回值，useEngineCatalogs 用 `snap?.` 读取）。
+    // （refreshEngineConfigs 的调用方均忽略返回值；useEngineCatalogs 订阅快照单槽，
+    //  不读返回值）。
     if (!stale && snap) {
+      // 先 apply（store 字段水合）成功、再发布快照单槽：apply 抛错时订阅者不应
+      // 看到一份「其余 store 字段还没跟上」的快照。
+      apply(snap, piModelsPatchFromSnapshot(snap));
       // 胜出快照写入单槽：消费方（useEngineCatalogs）订阅它，而不是依赖「自己那次
       // 请求恰好没被超越」—— 设置页 EnginePane 的 force 刷新会超越子组件的非 force
       // 请求，旧实现因此永远拿不到快照（模型列表退化成静态别名）。
       setEngineConfigsSnapshot(snap);
-      apply(snap, piModelsPatchFromSnapshot(snap));
     }
     return { snap, stale };
   })();

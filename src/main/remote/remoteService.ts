@@ -28,6 +28,7 @@ import { OMP_BASE_EFFORTS } from '@shared/types';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { filterHiddenSlugs, hiddenModelSlugs, visibleProviderNames } from '@shared/modelCatalog';
+import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS } from '@shared/engineModelCatalog';
 import { normalizePermissionMode, permissionModesFor } from '@shared/permissionModes';
 import { SUBAGENT_APPLY_EVENT, normalizeSubagentApplyStatus } from '@shared/subagentApply';
 import {
@@ -169,10 +170,6 @@ const STREAM_FLUSH_MS = 300;
 /** 远程终端输出攒批：PTY 输出是高频小 chunk，逐条推会打穿 per-conn 限速；
  *  150ms 窗口合并成一条 terminal.data（人眼感知仍近实时）。 */
 const TERMINAL_FLUSH_MS = 150;
-
-/** 思考深度兜底值域（与桌面 src/renderer/src/effort.ts 保持同口径）。 */
-const CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
-const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 /** 目录水合后的思考档兜底：efforts = 选择器值域；defaultEffort = 未显选时
  *  展示/下发的默认档（无默认声明的 opencode/dsh 保持 undefined → 跟随引擎）。 */
@@ -1562,7 +1559,7 @@ export class RemoteService {
         defaultEffort = fb?.defaultEffort ?? efforts[efforts.length - 1];
         break;
       case 'codex':
-        efforts = fb?.efforts?.length ? fb.efforts : CODEX_EFFORTS;
+        efforts = fb?.efforts?.length ? fb.efforts : CODEX_FALLBACK_EFFORTS;
         defaultEffort = fb?.defaultEffort && efforts.includes(fb.defaultEffort) ? fb.defaultEffort : 'medium';
         if (!efforts.includes(defaultEffort)) defaultEffort = efforts[efforts.length - 1];
         break;

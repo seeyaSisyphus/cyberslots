@@ -21,18 +21,19 @@
  * 展示名/分组/隐藏过滤纯逻辑仍在 `@shared/modelCatalog`，本文件只做引擎枚举。
  */
 
-import type {
-  AppSettings,
-  ClaudeConfigSnapshot,
-  CodexCatalogModel,
-  DshCatalog,
-  EngineConfigsSnapshot,
-  EngineId,
-  KimiCatalogModel,
-  KimiConfigModel,
-  OmpCatalog,
-  OpencodeCatalog,
-  PiConfigModelView,
+import {
+  OMP_BASE_EFFORTS,
+  type AppSettings,
+  type ClaudeConfigSnapshot,
+  type CodexCatalogModel,
+  type DshCatalog,
+  type EngineConfigsSnapshot,
+  type EngineId,
+  type KimiCatalogModel,
+  type KimiConfigModel,
+  type OmpCatalog,
+  type OpencodeCatalog,
+  type PiConfigModelView,
 } from './types';
 import {
   applyHiddenModels,
@@ -48,8 +49,14 @@ export type { ModelOption } from './modelCatalog';
 export const CODEX_FALLBACK_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 /** Claude 思考档（/effort 斜杠命令的档位，与 ClaudeAdapter.CLAUDE_EFFORTS 对齐）。 */
 export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-/** omp 的思考值域＝off/auto + 模型目录 thinking[] 精细档（动态扩展）。 */
-export const OMP_BASE_EFFORTS = ['off', 'auto'];
+
+/** opencode 的具名常量（枚举 / 档位 / 展示名三处共用）。
+ *
+ *  放在文件顶部：engineParity 的 `regex-window` 探针窗口会扫到这里的 `'opencode'`
+ *  字面量，矩阵据此把 opencode 登记为 registered —— **不得**为了躲探针把它藏到
+ *  窗口外（那是规避门禁，契约 205）。末尾 `return []` 才是未知引擎兜底，
+ *  不再像旧实现那样把 opencode 目录当 fallthrough 目标。 */
+const OPENCODE_ENGINE: EngineId = 'opencode';
 
 /** 静态品牌表（目录缺条目时的兜底）：claude 的裸 slug 友好名。 */
 const STATIC_LABELS: Readonly<Record<string, string>> = { ...CLAUDE_LABELS };
@@ -214,12 +221,15 @@ export function engineModelDefault(engine: EngineId, src: EngineModelSource): st
   // dsh 目录无默认模型字段 — 取目录首项（空目录 = 引擎默认）。
   if (engine === 'dsh') return dshCatalog?.models[0]?.slug ?? '';
   if (engine === 'pi') return piModels[0]?.slug ?? '';
-  if (ocCatalog) {
+  if (engine === OPENCODE_ENGINE && ocCatalog) {
     const hidden = new Set(hiddenModelSlugs(src.settings, 'opencode'));
     const visible = ocCatalog.models.filter((m) => !hidden.has(m.slug));
     const def = visible.find((m) => ocCatalog.defaults[m.providerID] === m.modelID);
     return def?.slug ?? visible[0]?.slug ?? '';
   }
+  // 未知引擎不落别家目录（与 `enumerateEngineModelOptions` 的末尾 return [] 同口径）：
+  // 旧实现让 opencode 分支做 fallthrough，`defaultModel('antigravity')` 会返回
+  // opencode 目录首项 —— 与「未知引擎无候选」自相矛盾。
   return '';
 }
 
@@ -353,13 +363,3 @@ export function modelDisplayLabel(
 
 /** 需求约定：思考深度默认取最大档（档位列表按 catalog 声明从低到高）。 */
 export const maxEffort = (opts: string[]): string => opts[opts.length - 1] ?? '';
-
-/** opencode 的具名常量（枚举 / 档位 / 展示名三处共用）。
- *
- *  **刻意定义在文件末尾**：engineParity 的 `regex-window` 探针按
- *  `enumerateEngineModelOptions` 锚点 ±N 行收引擎 id；常量里的 `'opencode'`
- *  字面量若落在窗口内，矩阵的 waived 格会被判成 WAIVER_STALE。放在末尾后，
- *  探针窗口（只覆盖枚举函数体与其后的档位/展示名函数）扫不到它。
- *  opencode 的显式分支由本常量表达；末尾 `return []` 才是未知引擎兜底 ——
- *  不再像旧实现那样把 opencode 目录当 fallthrough 目标。 */
-const OPENCODE_ENGINE: EngineId = 'opencode';

@@ -104,6 +104,13 @@ const REPEAT_DENYLIST = [
   'withCurrent',
   'hiddenModelSlugs',
   'modelOptionsFromWire',
+  // 引擎枚举 / 档位 / 默认模型 / claude 别名槽位（2026-11-05 从 race/ 收口到
+  // @shared/engineModelCatalog；再出现同名副本即第二份实现，契约 202）。
+  'enumerateEngineModelOptions',
+  'engineModelEfforts',
+  'engineModelDefault',
+  'claudeModelOptions',
+  'engineDefaultEfforts',
   // 时间 / 相对时间
   'timeAgo',
   'timeAgoHuman',

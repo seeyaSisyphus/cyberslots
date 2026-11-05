@@ -219,9 +219,10 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     consequence: '★ 引擎模型目录 fallthrough 到 opencode → 选单里出现别的引擎的模型',
     // 探针跟**真源**走：2026-11-05 把枚举从 `race/modelCatalogs.ts` 提到
     // `@shared/engineModelCatalog`（桌面与主进程共用），锚点改为枚举函数本身。
-    // 窗口 95 只罩函数体（117-203）与其上方的数据源/常量（无引擎字面量），
-    // 不罩文件末尾的 `OPENCODE_ENGINE` 常量（否则 opencode 的 waived 格会被判 stale）。
-    probe: { kind: 'regex-window', file: 'src/shared/engineModelCatalog.ts', anchor: 'export function enumerateEngineModelOptions', window: 95 },
+    // 窗口 84（±84 → 行 40-208）**恰好**覆盖顶部 OPENCODE_ENGINE 常量与枚举函数体
+    // （124-205），止于 `engineModelDefault`（212）之前 —— 后者也有同名引擎分支，
+    // 罩进来会让 R 格假通过（实测：删掉枚举里的 codex 分支仍会被它顶包）。
+    probe: { kind: 'regex-window', file: 'src/shared/engineModelCatalog.ts', anchor: 'export function enumerateEngineModelOptions', window: 84 },
     stage: 'P3',
   },
   {
@@ -515,7 +516,9 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
   'fallback.engineModelCatalog': {
     kimi: R,
     codex: R,
-    opencode: W('opencode 分支由具名常量 OPENCODE_ENGINE 表达（字面量探针不可见，故本格保持 waived）；末尾 return [] 才是未知引擎兜底，不再把 opencode 目录当 fallthrough 目标'),
+    // opencode 由具名常量 OPENCODE_ENGINE 表达；常量在文件顶部、落在探针窗口内，
+    // 字面量探针可识别 → 登记为 registered（不再用 waived 掩盖）。
+    opencode: R,
     'omp': R,
     claude: R,
     dsh: R,

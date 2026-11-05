@@ -22,6 +22,7 @@ import {
 import { engineRoleModelLabel } from '@shared/claudeModelLabels';
 import { useChatStore } from '../store/chatStore';
 import { useEngineConfigsSnapshot } from '../store/engineConfigsSnapshot';
+import { rlog } from '../log/logger';
 
 export interface EngineCatalogs {
   /** 最近一次胜出的引擎配置快照（供调用方的默认值回填 effect 做依赖）。 */
@@ -57,7 +58,11 @@ export function useEngineCatalogs(active: boolean): EngineCatalogs {
   useEffect(() => {
     if (!active) return;
     // 胜出结果由 engineConfigsRefresh 写入快照单槽（本 hook 订阅），这里只负责发起。
-    void refreshEngineConfigsTracked().catch(() => undefined);
+    void refreshEngineConfigsTracked().catch((err: unknown) => {
+      rlog.warn('engine', '引擎配置刷新失败（模型目录可能停留在上一次快照）', {
+        message: err instanceof Error ? err.message : String(err),
+      });
+    });
     void loadOpencodeCatalog();
     void loadOmpCatalog();
     void loadDshCatalog();
