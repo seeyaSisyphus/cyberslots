@@ -11,7 +11,9 @@
  *  · close 与 ensure 并发不丢 endpoint（close 收尾绝不删新 listener 的 endpoint）；
  *  · close 关端口 + 删 endpoint.json（幂等）；close 后 ensure 可重新拉起；
  *  · forgetSession 只删本会话 claude 配置与 codex manifest（全局单份文件绝不动）；
- *  · 注册面：脚本物化 / ACP spec / env 注入 / codex 参数 / claude 配置合并与原子写。
+ *  · 注册面：脚本物化 / ACP spec / env 注入 / codex 参数 / claude 配置合并与原子写；
+ *  · 契约 513：codex 的完整工具清单只落每会话文件、argv 只传路径（大型清单不内联、
+ *    原子写不留 .tmp-、forgetSession 清理）。
  *
  * 不依赖 electron：目录由用例传入临时目录，logger 走 mock。
  */
