@@ -254,6 +254,9 @@ interface LiveSession {
    *  台账帧的会话才有；`close()` 销毁时 `dispose()` 清定时器并丢弃台账。
    *  与 bgAlive/bgPending（旧式计数镜像）**各自独立**，互不推导。 */
   bgTasks?: BackgroundTaskRegistry;
+  /** 同一模型连续失败次数（2026-11-05 修复）：防止无效 slug 无限重试 spawn。
+   *  键 = modelId，值 = 当前连续失败计数；成功启动后清零。 */
+  modelFailureCount?: Map<string, number>;
 }
 
 /** 切引擎交接的**瞬时回执**：forkToEngineInner 写入，首条 prompt **投递成功即清**
@@ -2415,6 +2418,23 @@ export class SessionManager {
     const startTs = Date.now();
     // 本 spawn 的世代号（见 LiveSession.runtimeGen）：收尾回写前逐处比对。
     const genAtStart = s.runtimeGen ?? 0;
+
+    // **Backoff 前置检查（2026-11-05 修复）**：
+    // 熔断条件：s.modelFailureCount.get(modelId) ≥ 2 → 直接抛错不 spawn。
+    // 机制解释：每次 heal 成功后计数清零；若 heal 失败则计数递增。
+    // 同一模型连续 2 次 heal 失败 → 判定为该 slug 彻底失效，不再浪费时间在途重试。
+    if (s.modelFailureCount && s.meta.modelId) {
+      const failureCount = s.modelFailureCount.get(s.meta.modelId) ?? 0;
+      if (failureCount >= 2) {
+        log.warn('session', 'spawn skipped: model consecutive heal failures reached limit', {
+          sessionId: s.meta.id,
+          engine: s.meta.engine,
+          model: s.meta.modelId,
+          count: failureCount,
+        });
+        throw new Error(`Model ${s.meta.modelId} exceeded consecutive heal failure limit (${failureCount})`);
+      }
+    }
     // buildAdapter 也会抛（dsh 协议版本闸口、host ensure 失败等）：与 start()
     // 纳入同一 try 做 error 收尾 —— 否则会话永远停在 starting、无日志无错误卡。
     let adapter: EngineAdapter | undefined;
@@ -2503,6 +2523,12 @@ export class SessionManager {
         type: 'session.meta',
         patch: { capabilities: s.meta.capabilities },
       });
+
+      // 初始化模型失败计数器（如果不存在）
+      if (!s.modelFailureCount) {
+        s.modelFailureCount = new Map<string, number>();
+      }
+
       const { engineSessionId } = await adapter.start();
       // close() detached us mid-start: the session was closed/reset while
       // the engine handshake was in flight. Writing back engineSessionId /
@@ -2606,6 +2632,12 @@ export class SessionManager {
         resumed: wasResume,
         ms: Date.now() - startTs,
       });
+
+      // 成功启动后清零该模型的失败计数。
+      if (s.modelFailureCount && s.meta.modelId) {
+        s.modelFailureCount.delete(s.meta.modelId);
+      }
+
       void this.seedUsageOnStart(s, startupFacts).catch((err) => {
         log.warn('session', 'usage seed on start failed', { sessionId: s.meta.id }, err);
       });
@@ -2619,9 +2651,9 @@ export class SessionManager {
       // adapter → 迟到的启动失败。此刻 undo 已完成（消息截断、engineSessionId
       // 清空），回写 error 状态 + 红错会污染已回退干净的会话 — 静默收尾，
       // 下次 prompt 走全新启动。
-      // 世代号判据同时覆盖「close 落在 buildAdapter 窗口、且 buildAdapter 直接
-      // 抛错」的序：那时 adapter 尚未赋值，引用判据看不见 close，红错照样会写。
-      if ((s.runtimeGen ?? 0) !== genAtStart || (adapter !== undefined && s.adapter !== adapter)) {
+      // **唯一判据是 runtimeGen**：adapter 引用在 buildAdapter 抛错时尚未赋值，
+      // 无法反映 close（见 2026-10-09 事故）。只查世代号，不漏不掉。
+      if ((s.runtimeGen ?? 0) !== genAtStart) {
         log.info('session', 'engine runtime start raced close, late failure dropped', {
           sessionId: s.meta.id,
           engine: s.meta.engine,
@@ -2707,14 +2739,14 @@ export class SessionManager {
   }
 
   /**
-   * 模型失效自愈（2026-10-17 实机事故后的产品级修复；判据见 `./modelHeal`）。
+   * 模型失效自愈（2026-11-05）：同一模型连续失败两次即停止重试，避免无限 spawn。
    *
    * 只在**引擎原文**明确说 `Model "…" not found` 时生效，且只对 omp
    * （同一目录、同一错误格式，目录可离线拉取）。其它引擎维持原有失败语义，不猜。
    *
    * @param genAtStart 本次启动取的世代号：目录拉取是 await，回来时要确认会话没被
    *                  close/undo/delete（写 meta / 下发事件都不得落在已复位会话上）。
-   * @returns true = 已改写 `meta.modelId`（调用方重试一次），false = 不能自愈。
+   * @returns true = 已改写 `meta.modelId`（调用方重试一次），false = 不能自愈 / 已达熔断。
    */
   private async healUnavailableModel(s: LiveSession, err: unknown, genAtStart: number): Promise<boolean> {
     const engine = s.meta.engine;
@@ -2724,6 +2756,32 @@ export class SessionManager {
     if (s.desiredModel) return false;
     const msg = err instanceof Error ? err.message : String(err);
     if (!isModelNotFoundError(msg)) return false;
+
+    // 初始化失败计数器（如果不存在）
+    if (!s.modelFailureCount) {
+      s.modelFailureCount = new Map<string, number>();
+    }
+
+    const currentModel = s.meta.modelId;
+    // 同一 modelId 连续失败超过阈值（2 次）→ 熔断，不再自动替换。
+    // 注意：spawn 前已检查过，这里是兜底（例如 heal 递归场景）。
+    const failureCount = s.modelFailureCount.get(currentModel) ?? 0;
+    if (failureCount >= 2) {
+      log.warn('session', 'model heal skipped: consecutive failure limit reached', {
+        sessionId: s.meta.id,
+        engine,
+        model: currentModel,
+        count: failureCount,
+      });
+      return false;
+    }
+
+    // **预备递增计数器**：一旦进入 heal 流程，就视为一次失败尝试，后续无论成功/失败都保持该计数。
+    // - 成功 → 下次 spawn 前 backoff 检查会放行（因为计数未再增），但实际不会触发（heal 后 adapter 已重建）。
+    // - 失败 → 下次 spawn 前 backoff 检查会阻断（计数已达阈值）。
+    // 关键：计数在 heal 入口处递增，而非完成处，避免 catalog fetch / pickReplacementModel 中途失败导致的计数不准。
+    s.modelFailureCount.set(currentModel, failureCount + 1);
+
     try {
       // **强制重拉**：本次事故就是 provider 前缀整族改名（`wb/global:*` → `wb/g:*`），
       // 进程级缓存可能是改名**之前**水合的 —— 那时缓存里每个 slug 都已不存在，
@@ -2734,11 +2792,14 @@ export class SessionManager {
       const preferred = this.settings.get().engineDefaults?.[engine]?.modelId;
       const next = pickReplacementModel(s.meta.modelId, preferred, slugs);
       if (!next) return false;
+
+      // 调用方已在入口递增计数器，此处仅需记录本次替换尝试。
       log.warn('session', 'model unavailable → healed to fallback', {
         sessionId: s.meta.id,
         engine,
         from: s.meta.modelId,
         to: next,
+        attempt: failureCount + 1,
       });
       // 走统一事件入口（与适配器真实事件同一条路径）：meta 回写、runtimeSnap、
       // 上下文窗口同步、双端广播都在 onEngineEvent 里，不另开旁路 —— 否则手机端

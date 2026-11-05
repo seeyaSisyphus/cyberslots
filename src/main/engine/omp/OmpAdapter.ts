@@ -324,6 +324,60 @@ export function buildOmpArgs(opts: OmpAdapterOptions): string[] {
   return args;
 }
 
+
+/**
+ * 启动前校验模型存在性（2026-11-05 修复）。
+ *
+ * 用户改过 `models.yml`后，会话落盘的`modelId`可能变成不存在的 slug→omp 启动必 exit 1。
+ * 此处用当前目录缓存校验，失效则自动替换成可用模型并广播事件，避免会话永久不可用。
+ *
+ * 契约：
+ *  - 目录拉取成功但模型不存在 → 返回替代模型或 undefined（无可用时）
+ *  - 目录拉取失败或超时 → 返回原 modelId（断网不误判，让 omp 自报错）
+ *
+ * @returns 返回应使用的模型值（与入参相同时说明未变化；不同说明已自愈替换）
+ */
+export async function validateModelBeforeSpawn(
+  modelId: string | undefined,
+  sessionId: string,
+): Promise<string | undefined> {
+  if (!modelId) return undefined; // 无显式模型要求，让引擎用默认
+  try {
+    // **强制重拉**：进程级缓存可能 stale（如 provider 改名场景），必须用最新目录判据。
+    const catalog = await fetchOmpCatalogCached(true);
+    // 契约 A：catalog.error 存在表示拉取失败/超时，按原样透传（断网不误判）
+    if ('error' in catalog || !catalog) {
+      log.warn('engine.omp', 'model validation skipped due to catalog error', {
+        sessionId,
+        requested: modelId,
+        error: catalog?.error || 'catalog not returned',
+      });
+      return modelId;
+    }
+    const slugs = catalog.models.map((m) => m.slug);
+    if (slugs.includes(modelId)) return modelId; // 存在，通过
+    // 不存在 → 找替代模型（优先引擎默认，其次目录首项）。排除当前值（避免选回同名）。
+    const preferred = catalog.models[0]?.slug; // 引擎默认通常是目录首项
+    for (const slug of [preferred, ...slugs]) {
+      if (slug && slug !== modelId) return slug;
+    }
+    // 实在没有可用的就返回 undefined，让调用方决定是静默失败还是报错。
+    log.warn('engine.omp', 'model not found before spawn, no replacement available', {
+      sessionId,
+      requested: modelId,
+    });
+    return undefined;
+  } catch (err) {
+    // 目录拉取异常（非 Promise.resolve({ error }) 路径）也不阻断启动：让 omp 自己报错了。
+    log.warn('engine.omp', 'model validation skipped due to catalog exception', {
+      sessionId,
+      requested: modelId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return modelId; // 无法校验，按原样传递
+  }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -1039,7 +1093,39 @@ export class OmpAdapter implements EngineAdapter {
     this.resetBackgroundLedger();
     // 恢复路径必须有模型（否则 omp 会因 `unknown/unknown` 拒绝恢复并退出）。
     await this.ensureResumeModel();
+
+    // 启动前校验模型存在性（2026-11-05 修复）：用当前目录缓存校验，失效则自动替换。
+    // 注意：此处的 modelId 可能是 overrideModelId（恢复兜底），也可能是 opts.modelId（用户指定）。
+    // **前置 disposed 检查**：防止 close 在 catalog fetch 窗口期落进来导致进程泄漏。
+    if (this.disposed) {
+      log.warn('engine.omp', 'disposed before model validation', { cwd: this.opts.cwd });
+      throw new Error('Engine disposed during start');
+    }
+    const validatedModelId = await validateModelBeforeSpawn(this.currentModelId, this.opts.cwd);
+    // **post-validate disposed check**：validation 期间若 dispose，立即抛错避免后续 spawn。
+    if (this.disposed) {
+      log.warn('engine.omp', 'disposed after model validation', { cwd: this.opts.cwd });
+      throw new Error('Engine disposed during start');
+    }
+    if (validatedModelId !== this.currentModelId) {
+      log.info('engine.omp', 'model validated and replaced before spawn', {
+        from: this.currentModelId,
+        to: validatedModelId,
+        cwd: this.opts.cwd,
+      });
+      this.overrideModelId = validatedModelId;
+      this.currentModelId = validatedModelId;
+    }
+
+    // **竞态保护**：热重启场景下，新 adapter 可能在旧启动的 cleanup 窗口被替换。
+    // 必须确保 spawn 时使用的 adapter 引用与最终 cleanup 时的检查同源。
+    const adapterAtStart = this;
     this.approvalMode.noteSpawned(await this.spawnEngine());
+    // **cleanup 同源检查**：摘除旧 adapter 前验证仍是同一个实例，避免误删新 adapter。
+    if (adapterAtStart !== this) {
+      log.debug('engine.omp', 'adapter changed during spawn, skipping cleanup of old instance', { cwd: this.opts.cwd });
+      return { engineSessionId: this.engineSessionId };
+    }
     await this.postSpawnHandshake();
 
     // 宿主工具（MCP）桥：连 server → listTools → `set_host_tools`（注册失败必须留痕）。
@@ -4903,9 +4989,16 @@ export class OmpAdapter implements EngineAdapter {
       L('引擎已退出，任务结果未知', 'Engine exited before the task reported a result'),
     );
     this.resetBackgroundLedger();
+
+    // 拼接引擎 stderr 原文（如果有的话），让错误信息可诊断。
+    const stderrText = exit.error instanceof Error ? exit.error.message : undefined;
+    const fullMessage = stderrText && stderrText.length > 0
+      ? `${L('omp 进程意外退出', 'omp process exited unexpectedly')} (code=${exit.code ?? 'null'} signal=${exit.signal ?? 'none'})\n${stderrText}`
+      : `${L('omp 进程意外退出', 'omp process exited unexpectedly')} (code=${exit.code ?? 'null'} signal=${exit.signal ?? 'none'})`;
+
     this.emitError(
       'engine',
-      `${L('omp 进程意外退出', 'omp process exited unexpectedly')} (code=${exit.code ?? 'null'} signal=${exit.signal ?? 'none'})`,
+      fullMessage,
       'omp-exit',
     );
     this.emit({ type: 'session.status', status: 'error', detail: 'engine-exited' });

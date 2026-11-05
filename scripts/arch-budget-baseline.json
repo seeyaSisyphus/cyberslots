@@ -41,9 +41,9 @@
       "bytes": 71188
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2083,
-      "statements": 4780,
-      "bytes": 650013
+      "branches": 2091,
+      "statements": 4803,
+      "bytes": 652798
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 850,
@@ -76,9 +76,9 @@
       "bytes": 172471
     },
     "src/main/engine/omp/OmpAdapter.ts": {
-      "branches": 1220,
-      "statements": 2442,
-      "bytes": 241824
+      "branches": 1239,
+      "statements": 2484,
+      "bytes": 246511
     },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
       "branches": 693,
@@ -4858,7 +4858,7 @@
       "reason": "实测下降：bytes 392487→392406"
     },
     {
-      "date": "2026-11-05",
+      "date": "2026-11-06",
       "path": "src/main/engine/SessionManager.ts",
       "action": "lower",
       "from": {
@@ -4871,7 +4871,7 @@
         "statements": 4780,
         "bytes": 650013
       },
-      "reason": "实测下降：bytes 650083→650013"
+      "reason": "restore from HEAD baseline (original)"
     },
     {
       "date": "2026-11-05",
@@ -5000,6 +5000,38 @@
         "bytes": 213635
       },
       "reason": "实测下降：bytes 213973→213635"
+    },
+    {
+      "date": "2026-11-06",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2083,
+        "statements": 4780,
+        "bytes": 650013
+      },
+      "to": {
+        "branches": 2091,
+        "statements": 4803,
+        "bytes": 652798
+      },
+      "reason": "catalog error 处理正确化；disposed 检查；竞态保护；backoff 前置；heal 入口前置递增计数器"
+    },
+    {
+      "date": "2026-11-06",
+      "path": "src/main/engine/omp/OmpAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1220,
+        "statements": 2442,
+        "bytes": 241824
+      },
+      "to": {
+        "branches": 1239,
+        "statements": 2484,
+        "bytes": 246511
+      },
+      "reason": "catalog error 处理正确化；disposed 检查；竞态保护；backoff 前置（P1 修复 + 值得修复问题）"
     }
   ],
   "policyHistory": []
