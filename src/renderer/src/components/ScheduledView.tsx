@@ -1412,9 +1412,21 @@ function NewTaskButton({ onCreate }: { onCreate: () => void }): JSX.Element {
  * 思考深度滑块 — 与对话输入框 EffortPicker 同款（Composer.tsx 的 EffortSlider
  * 样式镜像）：星尘能量轨 + 聚光 Thumb；拉满档（xhigh/max）白矮星高能爆发。
  */
-function EffortSlider({ index, count, onSelect }: { index: number; count: number; onSelect: (i: number) => void }): JSX.Element {
+function EffortSlider({ index, count, onSelect, value }: { index: number; count: number; onSelect: (i: number) => void; value?: string }): JSX.Element {
   const trackRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);
+
+  // 单档位：不渲染滑轨，显示灰色提示文字
+  if (count === 1) {
+    return (
+      <div className="mt-3 rounded-lg border border-line bg-bg-hover px-3 py-2">
+        <p className="text-[11px] text-ink-faint">
+          该模型只有一个思考深度{value ?? ''}
+        </p>
+      </div>
+    );
+  }
+
   const steps = Math.max(1, count - 1);
   const safeIndex = Math.max(0, Math.min(steps, index));
   const safeRatio = safeIndex / steps;

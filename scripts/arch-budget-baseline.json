@@ -111,9 +111,9 @@
       "bytes": 108929
     },
     "src/renderer/src/components/Composer.tsx": {
-      "branches": 860,
-      "statements": 1571,
-      "bytes": 215953
+      "branches": 862,
+      "statements": 1574,
+      "bytes": 216365
     },
     "src/renderer/src/components/SettingsView.tsx": {
       "branches": 655,
@@ -5000,6 +5000,22 @@
         "bytes": 213635
       },
       "reason": "实测下降：bytes 213973→213635"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 860,
+        "statements": 1571,
+        "bytes": 215953
+      },
+      "to": {
+        "branches": 862,
+        "statements": 1574,
+        "bytes": 216365
+      },
+      "reason": "EffortSlider 单档位提示文案"
     }
   ],
   "policyHistory": []
