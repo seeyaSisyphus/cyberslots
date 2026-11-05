@@ -75,17 +75,19 @@ const TURN_WATCHDOG_DEFAULT_MIN = 30;
  *  `usage_update.size` 则以自报值覆盖）。 */
 const QODER_ACP_DEFAULT_CONTEXT_WINDOW = QODER_DEFAULT_CONTEXT_WINDOW;
 const CANCEL_RESPONSE_GRACE_MS = 10_000;
-/** BYOK 回合排队提示：30s 无任何产出 → 发一次可见公告（只一次）。 */
+/** BYOK 回合排队提示：30s 无任何产出 → 首次可见公告，之后按
+ *  30s → 60s → 120s → 300s（之后每 300s）续报已等待时长。 */
 const QODER_QUEUE_NOTICE_MS = 30_000;
+const QODER_QUEUE_NOTICE_DELAYS_MS = [QODER_QUEUE_NOTICE_MS, 60_000, 120_000, 300_000];
 /** BYOK 排队在**同一回合内**最多再重试几次（与 OpenCode 的引擎内重试同形）。
- *  hub 每次排队约 60s，120 次 ≈ 2 小时；这是防永久 429 的安全上限，
- *  正常上游队列会在之前放行。用户随时可以手动停止。 */
+ *  hub 每次 hold 到 300s 才回 429，真正生效的是下面 2 小时的墙钟预算（约 24 次）；
+ *  120 只是防永久 429 的硬上限。用户随时可以手动停止。 */
 const QODER_QUEUE_MAX_RETRIES = 120;
 /** 单个回合允许的排队总墙钟预算（默认 2 小时）。 */
 const QODER_QUEUE_MAX_WAIT_MS = 2 * 60 * 60_000;
 /** BYOK 上游瞬时故障（504/502/503/Internal server error）的同回合重试次数。 */
 const QODER_TRANSIENT_MAX_RETRIES = 3;
-/** 排队重试间隔：hub 已经等满 60s 才回 429，这里只留一个极短让出窗口。 */
+/** 排队重试间隔：hub 已经 hold 满 300s 才回 429，这里只留一个极短让出窗口。 */
 const QODER_QUEUE_RETRY_DELAY_MS = 1_000;
 /** 自定义/BYOK provider 的 `~/.qoder/settings.json` 类型值。 */
 const BYOK_PROVIDER_TYPES = new Set(['openai-compatible', 'anthropic-compatible']);
@@ -103,6 +105,12 @@ const QODER_PROVIDER_ERROR_PREFIXES = [
   '[Error] You’ve reached your usage limit',
   '[Error] Internal server error',
   '[Error] Sorry, something went wrong',
+  // hub 的排队/限流错误经 qodercli 包装后的正文（native 通道最常见）：
+  //   `[Error] Chat Completions 流内错误: upstream queue busy for this model; retry in 300s`
+  '[Error] Chat Completions 流内错误',
+  '[Error] Chat Completions stream error',
+  'Chat Completions 流内错误',
+  'Chat Completions stream error',
   "You've reached your usage limit",
   'You’ve reached your usage limit',
   'Internal server error.',
@@ -122,7 +130,7 @@ function isQoderProviderErrorText(text: string): boolean {
 /** 已知 qodercli provider 错误正文的完整块（可重复出现，也可能与真实正文同帧）。
  *  只剥离开头的错误块，绝不吞掉后面的真实回答。 */
 const QODER_PROVIDER_ERROR_BLOCK_RE =
-  /^\s*(?:\[Error\]\s*)?(?:You['’]ve reached your usage limit[\s\S]*?(?:\[Upgrade Now\]\([^)]*\)|(?:resources|plan)\.)|Internal server error\.?(?:\s*Report Issue\s*\(input \/feedback\))?|Sorry, something went wrong\.?(?:\s*Please try again\.?)?(?:\s*Report Issue\s*\(input \/feedback\))?)\s*/i;
+  /^\s*(?:\[Error\]\s*)?(?:You['’]ve reached your usage limit[\s\S]*?(?:\[Upgrade Now\]\([^)]*\)|(?:resources|plan)\.)|Internal server error\.?(?:\s*Report Issue\s*\(input \/feedback\))?|Sorry, something went wrong\.?(?:\s*Please try again\.?)?(?:\s*Report Issue\s*\(input \/feedback\))?|Chat Completions (?:流内错误|stream error)[：:]?[^\n]*)\s*/i;
 
 /** 循环剥离开头的 provider 错误块；返回剩余真实正文（可能为空）。 */
 function stripLeadingProviderErrorBlocks(text: string): string {
@@ -134,6 +142,15 @@ function stripLeadingProviderErrorBlocks(text: string): string {
   }
   return out;
 }
+
+/** hub 的排队/限流错误（native 通道）——**不是**额度耗尽，必须在同一回合内继续等：
+ *   - `upstream queue busy for this model; retry in 300s`（hold 预算耗尽）
+ *   - `upstream queue wait exceeded hard budget; ticket preserved for 300s`
+ *   - `upstream rate limit reached for this model; retry in 60s`（旧文案）
+ *  qodercli 会把它们包成 `Chat Completions 流内错误: …` 并抛 JSON-RPC 500，
+ *  所以只能按正文特征判定，不能依赖错误码。 */
+const QODER_QUEUE_LIKE_RE =
+  /upstream queue busy|queue busy for this model|upstream queue wait exceeded|upstream rate limit|rate limit reached for this model|retry in \d+s|排队中/i;
 
 /** 从 settings 的 `providers` 收集自定义 provider id（只读键名与 `type`，
  *  apiKey / baseUrl 一律不碰、不记日志）。 */
@@ -638,7 +655,10 @@ export class QoderAdapter implements EngineAdapter {
     let requestBlocks = blocks;
     let queueAttempt = 0;
     let transientAttempt = 0;
-    const queueStartedAt = Date.now();
+    // 排队预算的计时起点是**本次排队片段**的第一次失败，不是回合起点：
+    // 一个已经跑了 2 小时的正常回合，不该因为「回合太老」而连一次排队重试都不给
+    // （实测 2026-11-05 20:17：回合跑了 2h02m 后遇到上游排队，直接被判死）。
+    let queueEpisodeStart: number | undefined;
     const maxQueueRetries = Math.max(0, this.opts.queueMaxRetries ?? QODER_QUEUE_MAX_RETRIES);
     const maxQueueWaitMs = Math.max(0, this.opts.queueMaxWaitMs ?? QODER_QUEUE_MAX_WAIT_MS);
     const maxTransientRetries = Math.max(
@@ -652,6 +672,8 @@ export class QoderAdapter implements EngineAdapter {
         const rec = isRecord(res) ? res : {};
         const usage = turnUsage(rec);
         if (usage) feedUsage(this.turnUsage, usage);
+        // 上游已放行并产出：本次排队片段结束，预算与次数重新起算。
+        queueEpisodeStart = undefined;
         const stop = str(rec.stopReason) ?? 'end_turn';
         if (stop === 'cancelled') {
           this.finishTurn('cancelled');
@@ -683,11 +705,16 @@ export class QoderAdapter implements EngineAdapter {
         const quotaLike = /usage limit|quota|credit|billing|upgrade your subscription|额度|用量|配额|订阅/i.test(raw);
         // BYOK 的 5xx/504 常是上游首 token 超时或瞬时故障：与排队同形，
         // 都应在同一 turn 内重试，而不是把整轮判死（一次 504 曾烧掉 52 分钟）。
-        const transientLike = /internal server error|first token timeout|upstream timeout|bad gateway|service unavailable|\b50[234]\b/i.test(raw);
+        // 连接被对端关闭（网关重启/网络抖动/长流被中间设备掐断）与 5xx 同属瞬时故障：
+        // 不重试就会把一次可恢复的断连判成整轮失败（实测网关重启一次烧掉 38 分钟的回合）。
+        const transientLike = /internal server error|first token timeout|upstream timeout|bad gateway|service unavailable|socket connection was closed|socket hang up|other side closed|fetch failed|ECONNRESET|ECONNREFUSED|EPIPE|\b50[234]\b/i.test(raw);
+        // hub 排队/限流文案与"额度耗尽"必须分开：前者继续等，后者停链。
+        const queueLike = QODER_QUEUE_LIKE_RE.test(raw);
         const byok = this.isByokModel(this.model || this.opts.modelId || '');
-        const withinQueueBudget = Date.now() - queueStartedAt < maxQueueWaitMs;
-        const canRetryQueue = quotaLike && byok && queueAttempt < maxQueueRetries && withinQueueBudget;
-        const canRetryTransient = !quotaLike && transientLike && byok && transientAttempt < maxTransientRetries;
+        if (queueLike || transientLike) queueEpisodeStart ??= Date.now();
+        const withinQueueBudget = Date.now() - (queueEpisodeStart ?? Date.now()) < maxQueueWaitMs;
+        const canRetryQueue = (queueLike || quotaLike) && byok && queueAttempt < maxQueueRetries && withinQueueBudget;
+        const canRetryTransient = !queueLike && !quotaLike && transientLike && byok && transientAttempt < maxTransientRetries;
         if (canRetryQueue || canRetryTransient) {
           if (canRetryQueue) queueAttempt += 1;
           else transientAttempt += 1;
@@ -719,12 +746,18 @@ export class QoderAdapter implements EngineAdapter {
           requestBlocks = promptBlocks('继续', [], []);
           continue;
         }
-        if (quotaLike && byok) {
+        if ((queueLike || quotaLike) && byok) {
+          const budgetMin = Math.max(1, Math.round(maxQueueWaitMs / 60_000));
           this.turnError = {
-            message: L(
-              '上游排队持续，自动重试未成功；可稍后手动重试',
-              'Upstream is still queued; the automatic retry did not succeed. Retry manually later.',
-            ),
+            message: !withinQueueBudget
+              ? L(
+                  `上游排队超过 ${budgetMin} 分钟仍无容量；可稍后重试或换模型`,
+                  `Upstream stayed queued for more than ${budgetMin} minutes; retry later or switch models.`,
+                )
+              : L(
+                  `上游排队重试 ${queueAttempt} 次仍未成功；可稍后手动重试`,
+                  `Upstream queue did not clear after ${queueAttempt} automatic retries; retry manually later.`,
+                ),
             code: 'qoder-upstream-queue',
             transient: false,
             raw: normalizeErrorRaw(raw),
@@ -1279,27 +1312,40 @@ export class QoderAdapter implements EngineAdapter {
     return qoderIsByokModel(modelId, this.opts.byokProviderIds);
   }
 
-  /** BYOK 回合排队公告：30s 无任何产出才发一次（首个内容/工具/usage 帧即清）。 */
+  /** BYOK 回合排队公告：首个内容/工具/usage 帧即清。
+   *
+   *  hub 单次 hold 到 300s 才回 429，只发一条 30s 公告会让用户以为卡死；
+   *  这里按 30s → 60s → 120s → 300s（之后每 300s）递进续报已等待时长。
+   *  文案不写"约 N 秒后重试"——真实预算由 hub 决定，写死只会误导。 */
   private armQueueNotice(): void {
     this.clearQueueNotice();
     if (!this.isByokModel(this.model || this.opts.modelId || '')) return;
-    const timer = setTimeout(() => {
+    const startedAt = this.turnStartAt;
+    let step = 0;
+    const tick = (): void => {
       this.queueNoticeTimer = undefined;
       if (!this.turnActive || this.disposed) return;
+      const waited = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
       this.emit({
         type: 'system.notice',
         turnId: this.turnId,
         text: this.queueAttempt > 0
           ? L(
-              `上游仍在排队，正在进行第 ${this.queueAttempt} 次自动重试…`,
-              `Upstream is still queued; automatic retry #${this.queueAttempt} is running…`,
+              `上游仍在排队（已等待 ${waited} 秒），正在进行第 ${this.queueAttempt} 次自动重试…`,
+              `Upstream is still queued (${waited}s elapsed); automatic retry #${this.queueAttempt} is running…`,
             )
           : L(
-              '上游模型排队中（已等待约 30 秒），最长约 60 秒后会自动重试',
-              'Upstream model is queued (~30s elapsed); auto-retry after about 60s.',
+              `上游模型排队中（已等待 ${waited} 秒），会自动重试，可随时停止`,
+              `Upstream model is queued (${waited}s elapsed); it retries automatically. You can stop at any time.`,
             ),
       });
-    }, QODER_QUEUE_NOTICE_MS);
+      step += 1;
+      const next = QODER_QUEUE_NOTICE_DELAYS_MS[Math.min(step, QODER_QUEUE_NOTICE_DELAYS_MS.length - 1)];
+      const t = setTimeout(tick, next);
+      t.unref?.();
+      this.queueNoticeTimer = t;
+    };
+    const timer = setTimeout(tick, QODER_QUEUE_NOTICE_DELAYS_MS[0]);
     timer.unref?.();
     this.queueNoticeTimer = timer;
   }
