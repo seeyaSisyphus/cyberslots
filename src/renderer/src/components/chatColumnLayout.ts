@@ -1,8 +1,8 @@
 /**
  * 桌面主对话列横向几何单一真源（契约 111 / 契约 80）：
  *
- * 唯一横向基准线 = 输入框外框（`rounded-modal`）上部水平直线的左右视觉切点 `[cardLeft + 16, cardRight - 16]`。
- * （外框虽为 24px 饱满大圆角，但在 x=16px 处圆弧距顶边平直落差仅 1.3px，视觉上已完全落平进入平直段）。
+ * 主对话内容、吸顶提问胶囊、审批提问浮层与输入框文本的横向基准线 = `[cardLeft + 16, cardRight - 16]`。
+ * TopRails 单独内缩 18px：每侧仅比正文多收 2px，避免改变正文原有排版。
  *
  * 同一父列下的全部层级（消息内容区、吸顶提问胶囊、审批提问浮层、输入框行条与输入框自身）
  * 必须统一复用下列常量，严禁各组件手拼 `max-w-3xl` / `px-*` 导致窄列或出纵向滚动条时分叉：
@@ -13,12 +13,13 @@
  *  - 736px 上部直线对齐内容列（`ChatView` `contentRef` / `PermissionSheet` / `QuestionPin`）：`CHAT_CONTENT_COLUMN`（左右各内缩 16px）；
  *  - 输入框内部 `ChipInput`（16px 内边距，首字在 16px 切点）：`COMPOSER_INPUT_PX`；
  *  - 输入框底栏左侧（9px 内边距 + 7px 图标留白，图标在 16px 切点）：`COMPOSER_BAR_PL`；
- *  - 输入框上方 `TopRails`（左右各内缩 16px，左右竖线刚好落在视觉切点上）：`COMPOSER_TOP_RAILS_MX`。
+ *  - 输入框上方 `TopRails`（左右各内缩 18px，独立于正文基准）：`COMPOSER_TOP_RAILS_MX`。
  *
  * 注意：导出值必须保持完整 Tailwind 类名字面量，供 Tailwind JIT 静态扫描生成样式。
  */
 
 export const COMPOSER_VISUAL_TANGENT_PX = 16;
+export const COMPOSER_TOP_RAILS_EXTRA_INSET_PX = 2;
 
 export const CHAT_OUTER_GUTTER = 'px-6';
 export const CHAT_SCROLLER_GUTTER = 'pl-6 pr-5 [scrollbar-gutter:stable]';
@@ -29,4 +30,4 @@ export const CHAT_CONTENT_COLUMN = 'mx-auto w-full max-w-3xl px-4';
 
 export const COMPOSER_INPUT_PX = 'px-4';
 export const COMPOSER_BAR_PL = 'pl-[9px]';
-export const COMPOSER_TOP_RAILS_MX = 'mx-4';
+export const COMPOSER_TOP_RAILS_MX = 'mx-[18px]';

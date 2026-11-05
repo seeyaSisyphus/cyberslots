@@ -1,5 +1,15 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-11-05 追加（桌面端 TopRails 左右端点独立内收 2px —— 正文/输入框/审批列保持原 16px · 共享几何常量拆分 · 契约 514，视觉对齐收口，详见 [04-features/04-04-composer.md](04-features/04-04-composer.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户截图反馈「桌面端 rail 左右端点应刚好卡在输入框圆角结束处，现在稍稍超出来一点」，并确认「正文原本就不需要跟着收窄」。核对确认原共享几何将 TopRails 与正文、输入框文本绑定为同一 16px 基准；本轮仅将 TopRails 每侧内缩增至 18px（+2px），正文、提问/审批列、输入框 placeholder/正文与底栏首图标全部维持 16px，避免联动改变正文排版。落地：
+> - **① 共享几何拆分（`src/renderer/src/components/chatColumnLayout.ts`）** —— `COMPOSER_VISUAL_TANGENT_PX` 保持 16px 作为正文/输入框基准；新增 `COMPOSER_TOP_RAILS_EXTRA_INSET_PX = 2`，`COMPOSER_TOP_RAILS_MX` 独立为 `mx-[18px]`，不再与正文共用内缩值。
+> - **② 回归断言（`src/renderer/src/components/ChatColumnAlign.test.tsx`）** —— 明确断言正文/输入框仍为 16px，仅 TopRails 外框左右各额外内收 2px；清理行条旧 `mx-6` 选择器与重复静态类名断言，避免实现细节漂移。
+> - **③ 规范同步（`docs/agents/ui.md`）** —— 新增契约 514 记录 TopRails 独立 2px 例外，正文与输入框仍按 16px 视觉切点对齐。
+> - **关键文件**：`src/renderer/src/components/chatColumnLayout.ts`、`src/renderer/src/components/ChatColumnAlign.test.tsx`、`src/renderer/src/components/ContextOverflowRail.test.tsx`、`src/renderer/src/components/EditCard.align.test.tsx`、`docs/agents/ui.md`。
+> - **④ 验证** —— 定向 4 套件 / **33 例全绿**；`npm run typecheck` 四配置通过；真实桌面窗口截图核对 rail 左右边界比正文各多 2px，折叠侧栏后的列宽变化同样成立。按契约 417 **未跑全量**。
+> - **行为口诀**：**「正文守 16，rail 独收 2；共享常量分，互不联动」**。
+>
+> 最后更新：2026-11-05（**桌面端 TopRails 左右端点独立内收 2px** —— 仅 rail · 正文/输入框保持 16px · 共享几何拆分 · 定向 33 例全绿）
+
 > 🆕 **2026-11-05 追加（codex 内置 MCP 工具清单改文件注入 —— browser(32)+computer(13) 全量保留 · Windows 32767 命令行上限根除 · 文件缺失显式失败 · spawn 超长可读归因 · 契约 513，功能设计遗漏收口，详见 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户 Windows 真机同时开启 browser use 与 computer use 后，所有 codex 会话均在 spawn 阶段报 `spawn ENAMETOOLONG`，codex 进程从未启动；claude / omp 正常，关掉任一工具域即可启动。核对确认属「codex MCP 注入只规划了 argv 内联、漏了 Windows 命令行长度上限与文件传输通道」的功能设计遗漏：codex 是唯一把完整工具清单经 `-c mcp_servers.<name>.env` 内联进 argv 的引擎，browser + computer 的 manifest 合计约 29k 字符，叠加 TOML 与 Windows 引号/反斜杠转义后超过 `CreateProcessW` 的 32767 字符上限；内置链路又不受注册表 `CODEX_ARGS_BUDGET=8000` 约束，最终以原生 errno 冒到会话错误卡。落地：
 > - **① 每会话 manifest 文件（`src/main/infra/mcpLoopback.ts`）** —— `codexArgs` 将完整 manifest 原样原子写入 `codex-manifest-<sessionId>.json`，argv 只传路径；删除内联 `CYBERSLOTS_MCP_MANIFEST`，新增 `CYBERSLOTS_MCP_MANIFEST_FILE`。工具清单不裁剪、不降级，browser 32 + computer 13 全量保留；实测复算命令行降至约 1,800 字符。
 > - **② 生成脚本优先读文件（`src/main/infra/mcpServerScript.ts`）** —— stdio MCP server 启动时优先读取 manifest 文件，保留旧 env 注入兼容；文件不可读且没有旧 env 时向 stderr 写明原因并退出，**绝不返回空 `tools/list` 冒充在线**。文件路径 env 键由 `MCP_MANIFEST_FILE_ENV` 单一常量同时供生产者与生成脚本使用。

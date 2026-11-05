@@ -16,7 +16,6 @@ import { useChatStore } from '../store/chatStore';
 import { spacePx } from '../test-utils/spacing';
 import { ToolCallItem } from './MessageItem';
 import ChangesBar from './ChangesBar';
-import { TopRails } from './Composer';
 
 describe('EditCard 与变更卡水平对齐契约', () => {
   it('EditCard 渲染增删统计采用 DiffStat 网格，负号为 U+2212 真减号，且不再渲染右侧变更面板独立按钮', async () => {
@@ -233,56 +232,6 @@ describe('EditCard 与变更卡水平对齐契约', () => {
     expect(dismissBtn).not.toBeNull();
     expect(dismissBtn?.className).toContain('absolute');
     expect(dismissBtn?.className).toContain('right-1');
-
-    await act(async () => root.unmount());
-    host.remove();
-  });
-
-  it('TopRails 外层容器采用 mx-4，与内容区 max-w-3xl px-4（736px）保持绝对同宽同轴对齐', async () => {
-    const sessionId = 'test-session-toprails-width';
-    window.cyberslots = {
-      ...window.cyberslots,
-      sessionChangesList: vi.fn().mockResolvedValue([]),
-      worktreeMergePrecheck: vi.fn().mockResolvedValue({ entries: [] }),
-    };
-    useChatStore.setState({
-      sessions: [
-        {
-          id: sessionId,
-          title: 'test',
-          cwd: 'D:\\test',
-          chatMode: 'work',
-          engine: 'opencode',
-          status: 'idle',
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-        } as unknown as SessionMeta,
-      ],
-      queues: {
-        [sessionId]: [{ id: 'q1', text: 'queued item' }],
-      },
-    });
-    const host = document.createElement('div');
-    document.body.appendChild(host);
-    const root = createRoot(host);
-
-    await act(async () => {
-      root.render(
-        <TopRails
-          sessionId={sessionId}
-          onEditGoal={() => {}}
-          onEditItem={() => {}}
-          onViewSelection={() => {}}
-        />,
-      );
-    });
-
-    const railsContainer = host.querySelector('.rounded-t-xl');
-    expect(railsContainer).not.toBeNull();
-    // 必须为 mx-4（左右各内缩 16px），与 768px 容器计算后完美等于内容区 736px 视觉切点
-    expect(railsContainer?.className).toContain('mx-4');
-    expect(railsContainer?.className).not.toContain('mx-[18px]');
-    expect(railsContainer?.className).not.toContain('mx-6');
 
     await act(async () => root.unmount());
     host.remove();
