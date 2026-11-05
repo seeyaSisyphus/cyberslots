@@ -1576,8 +1576,6 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const { body, loading, ensure } = useMessageBody(msg);
   const effDetail = msg.detail ?? body?.detail;
   const counts = useMemo(() => (active ? null : changeCounts(msg)), [active, msg]);
-  const [letter, letterTone] =
-    msg.changeKind === 'add' ? ['A', 'text-ok'] : msg.changeKind === 'delete' ? ['D', 'text-err'] : ['M', 'text-warn'];
 
   return (
     <div
@@ -1608,11 +1606,6 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       >
         <FileTypeIcon name={file} size={13} />
         <span className="min-w-0 truncate font-mono text-ink">{file}</span>
-        {msg.changeKind && (
-          <span className={`shrink-0 font-mono text-[10px] font-medium ${letterTone}`}>
-            {letter}
-          </span>
-        )}
         <span className="flex-1" />
         {active ? (
           <span className="flex shrink-0 items-center gap-1.5 self-center">
@@ -1630,7 +1623,7 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         ) : msg.status === 'canceled' ? (
           <span className="shrink-0 text-[12px] text-ink-faint">Canceled</span>
         ) : counts && (counts.adds > 0 || counts.dels > 0) ? (
-          <DiffStat adds={counts.adds} dels={counts.dels} hideZero={true} />
+          <DiffStat adds={counts.adds} dels={counts.dels} hideZero={true} changeKind={msg.changeKind} letterSlot />
         ) : loading ? (
           // 取回中的反馈只替换既有尾部槽位内容（原本此处为空）：不新增行/容器。
           <span className="shrink-0 self-center">

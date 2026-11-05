@@ -87,6 +87,38 @@ describe('shared-ui DiffStat DOM 契约', () => {
     await unmount(mounted);
   });
 
+  it('letterSlot=true 时前置 1ch 变更性质列：add→A 绿 / modify→M 琥珀 / delete→D 红；未上报时 invisible 占位', async () => {
+    const cases = [
+      { changeKind: 'add' as const, letter: 'A', tone: 'text-ok' },
+      { changeKind: 'modify' as const, letter: 'M', tone: 'text-warn' },
+      { changeKind: 'delete' as const, letter: 'D', tone: 'text-err' },
+    ];
+    for (const c of cases) {
+      const mounted = await mount(
+        <DiffStat adds={3} dels={1} ch={{ addsCh: 2, delsCh: 2 }} changeKind={c.changeKind} letterSlot />,
+      );
+      const grid = mounted.host.querySelector('span') as HTMLSpanElement;
+      expect(grid.style.gridTemplateColumns).toBe('1ch 2ch 2ch');
+      const cells = Array.from(grid.children) as HTMLElement[];
+      expect(cells.length).toBe(3);
+      expect(cells[0]!.textContent).toBe(c.letter);
+      expect(cells[0]!.className).toContain(c.tone);
+      expect(cells[0]!.className).not.toContain('invisible');
+      expect(cells[0]!.getAttribute('aria-hidden')).toBeNull();
+      await unmount(mounted);
+    }
+
+    // 引擎未上报 changeKind：槽位仍在 DOM 中（invisible + aria-hidden），三槽列位不塌陷。
+    const mounted = await mount(<DiffStat adds={3} dels={1} ch={{ addsCh: 2, delsCh: 2 }} letterSlot />);
+    const grid = mounted.host.querySelector('span') as HTMLSpanElement;
+    expect(grid.style.gridTemplateColumns).toBe('1ch 2ch 2ch');
+    const slot = grid.children[0] as HTMLElement;
+    expect(slot.className).toContain('invisible');
+    expect(slot.getAttribute('aria-hidden')).toBe('true');
+
+    await unmount(mounted);
+  });
+
   it('className 透传追加在基础类名之后', async () => {
     const mounted = await mount(<DiffStat adds={1} dels={1} className="self-center" />);
 

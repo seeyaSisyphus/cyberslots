@@ -60,6 +60,55 @@ describe('TurnParts edit 工具渲染与长路径处理', () => {
     expect(host.textContent).toContain('−3');
     expect(host.textContent).toContain('M');
 
+    // M 字母并入右侧统计网格：作为 +12/−3 的前置 1ch 列（三槽同一网格），
+    // 不再是文件名的兄弟节点 —— 字母位置不随文件名长度漂移，跨卡纵向对齐。
+    const grid = host.querySelector('.inline-grid.tabular-nums') as HTMLElement;
+    const cells = Array.from(grid.children) as HTMLElement[];
+    expect(cells.length).toBe(3);
+    expect(cells[0]!.textContent).toBe('M');
+    expect(cells[0]!.className).toContain('text-center');
+    expect(grid.style.gridTemplateColumns).toMatch(/^1ch \d+ch \d+ch$/);
+    const nameSpan = Array.from(host.querySelectorAll('span')).find((s) => s.textContent === 'protocol.ts');
+    expect(nameSpan).toBeDefined();
+    expect(nameSpan!.nextElementSibling?.className).toContain('flex-1');
+    // 统计网格就是卡头行的最后一个元素（贴右侧内边距），字母随之落到行尾统计簇。
+    expect(host.querySelector('button')!.lastElementChild).toBe(grid);
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('引擎未上报 changeKind 时，统计簇仍保留 1ch 字母槽位（invisible + aria-hidden）保三槽列位对齐', async () => {
+    const noKindMsg: ToolCallMsg = {
+      kind: 'tool_call',
+      id: 'tc2b',
+      turnId: 1,
+      title: 'edit D:/ai-agent/cyberslots/mobile/src/rpc/legacy.ts',
+      toolKind: 'edit',
+      toolName: 'edit',
+      status: 'completed',
+      createdAt: 1000,
+      locations: ['D:/ai-agent/cyberslots/mobile/src/rpc/legacy.ts'],
+      additions: 5,
+      deletions: 1,
+    };
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<ToolStandalone msg={noKindMsg} />);
+    });
+
+    const grid = host.querySelector('.inline-grid.tabular-nums') as HTMLElement;
+    const slot = grid.firstElementChild as HTMLElement;
+    // 槽位仍在 DOM 中占位（不因未上报而塌陷），与有字母的卡保持同一列宽。
+    expect(grid.children.length).toBe(3);
+    expect(grid.style.gridTemplateColumns).toMatch(/^1ch \d+ch \d+ch$/);
+    expect(slot.className).toContain('invisible');
+    expect(slot.getAttribute('aria-hidden')).toBe('true');
+    expect(grid.textContent).toContain('+5');
+
     await act(async () => root.unmount());
     host.remove();
   });
