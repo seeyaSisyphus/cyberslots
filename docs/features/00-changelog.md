@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-05 追加（赛马角色卡 token 行尾预估费用 —— 收场后取数 · 主进程算价 · 未匹配费率不谎报 ¥0，展示面补齐，详见 [04-features/04-160-mobile-race-tune-rerun-and-stats-currency-parity.md](04-features/04-160-mobile-race-tune-rerun-and-stats-currency-parity.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附手机端赛马页截图指出「赛马环节结束选手的 token 数量后面可以加上预估费用」—— 选手卡与执行/审计卡只展示 `↑ 上行 / ↓ 下行`，费用只在页面底部「赛马统计」卡按**阶段**汇总，想确认「某个角色这一场烧了多少钱」得自己按模型与阶段反推。核对确认属展示面补齐：token 早已按角色累计、费用也早已按回合入账，唯独缺一个「角色维度」的费用出口。落地：
+> - **① 主进程投影（`src/main/remote/raceProjection.ts`）** —— 角色视图新增 `costUsd` / `costPartial`：费用取自 `sessionUsageCost()`（与「本对话累计用量」/ 宿主赛马归并同一算价出口，含 usageRowCache、回退/检查点台账兜底、缓存与错峰折扣；费率表恒不出主进程，契约 376）。**只在赛马收场后取数**（`done` 或被中断的定格态）：既贴合「赛马环节结束」的语义，也避开生成期热路径 —— 角色流式输出每拍都会改 rev，`usageRowCache` 随之失配重算并触发整表防抖落盘；收场后会话不再变化、缓存稳定（真实数据 5 场 / 26 个角色会话约 2.35ms/轮）。仅投影 >0 的金额，未匹配费率不显示 `¥0`（避免被读成「免费」）。
+> - **② 跨端协议（`src/shared/remote.ts`）** —— `RemoteRaceRoleView` 增加可选 `costUsd` / `costPartial`；旧桌面不下发时手机端不渲染，向后兼容；移动端 `rpc/protocol.ts` 直接 re-export，无协议投影分叉。
+> - **③ 手机端角色卡（`mobile/src/pages/RacePage.tsx`）** —— 新增 `RoleCost`：`≈` 表示估算、`≥` 表示含未匹配费率的下限；金额跟随 `settings.displayCurrency` / `cnyRate` 折算（与统计卡、用量页同口径）；`fmtCost` 已给 `<¥0.07` / `<$0.01` 时不再叠加前缀（杜绝 `≈<¥0.07`）；只有台账费用、没有 `turn_end` token 汇总的角色同样出行。token 行由 `grid-cols-2` 改 `inline-flex` 容纳第三项。
+> - **关键文件**：`src/main/remote/raceProjection.ts`、`src/main/remote/raceProjection.test.ts`、`src/shared/remote.ts`、`mobile/src/pages/RacePage.tsx`、`mobile/src/pages/RacePage.test.tsx`。
+> - **④ 验证** —— 定向 `npx vitest run src/main/remote/raceProjection.test.ts mobile/src/pages/RacePage.test.tsx` → **2 文件 / 60 例全绿**；投影侧覆盖「收场才投影 / interrupted 也投影 / 进行中不投影 / 未匹配费率不下发」，手机端覆盖「≈ 与 ≥ 双符号 / 仅台账费用 / 执行角色卡 / 极小额不叠前缀」；断言为 `RoleCost` 元素级（`data-testid="race-role-cost"`），旧实现或错误前缀均无法通过。改动文件 `tsc`（mobile）与 `oxlint` 干净；`scope:check` 本任务文件零越界；独立子代理两轮只读复核通过。按契约 417 **未跑全量**。**待用户实测**：结束或中断一场赛马后打开手机端赛马页 → 选手卡 / 执行角色卡 token 行尾出现 `≈¥x.xx`；切换设置显示币种金额随之折算；含未匹配费率模型时显示 `≥` 或不显示，绝不显示 `¥0`。
+> - **行为口诀**：**「费用跟着 token 走，收场才算账；无价不报零，小额不叠符」**。
+>
+> 最后更新：2026-11-05（**赛马角色卡 token 行尾预估费用** —— 收场后取数 · 主进程算价 · 未匹配费率不谎报 ¥0 · 定向 60 例全绿，待用户实测）
+
 > 🆕 **2026-11-05 追加（命令卡卡头进行态收口 —— 去同位流光叠线 · 微标签改轻背景 tag · `Running…` 让位品牌星芒，双端同构，详见 [index.md](index.md) 与 [04-features/04-300-tool-shell-card-three-stage-visual-isolation.md](04-features/04-300-tool-shell-card-three-stage-visual-isolation.md) 同日条目）**：用户附 `npm run typecheck` 执行中截图反馈「底下那条线本来就有边框，又叠了一层流光线条，变得很粗」，随后追问「in background / dispatched 也有边框，大边框套小边框不好看，改成轻背景 tag？running 有必要加文字吗？」。核对确认属**交互设计收口**（三条既有规范已定规、命令卡漏网）：① 命令卡是「外层已具边框的小卡片」，进行态却仍在卡头内层挂 `card-sweep`，1px 扫描线与外框底边**同位重叠**变粗、平直流光还把圆角切出生硬直边（契约 51 早已为 `EditCard` 定规）；② `in background` / `dispatched` 微标签用 `border border-line` 实线框，在已带边框的卡内形成**大框套小框**（契约 2 去嵌套框）；③ 进行态唯一信号是 `Running…` 文字，既占宽挤占命令文本，又与契约 356「图形信号充足即去同义文字」不一致。落地：
 > - **① 去同位流光叠线（双端 `ShellCard`）** —— 删除卡头 `card-sweep`；进行态改由外框微金描边（`border-accent/35`）+ 柔焦底衬光晕（`shadow-[0_2px_12px_rgba(212,168,83,0.06)]`）承载，底缘恢复单层纤细边框。
 > - **② 微标签改轻背景 tag** —— 桌面 `ShellChip` 与移动端内联 chip 由 `border border-line` 改为 `rounded bg-bg-hover px-1.5 py-0.5 text-[10px] leading-none text-ink-faint`：无边框、深浅主题下都平滑融入卡面，不再与卡外框形成嵌套框。
