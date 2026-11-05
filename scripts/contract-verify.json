@@ -280,6 +280,49 @@
         "src/main/engine/omp/subagentTranscript.ts",
         "src/main/engine/subagentStream.ts"
       ]
+    },
+    "513": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/infra/mcpLoopback.test.ts",
+        "src/main/infra/mcpServerScript.test.ts",
+        "src/main/engine/codex/CodexAdapter.spawnError.test.ts"
+      ],
+      "owner": [
+        "src/main/infra/mcpLoopback.ts",
+        "src/main/infra/mcpServerScript.ts",
+        "src/main/engine/codex/codexSpawnError.ts",
+        "src/main/engine/mcpServerNames.ts"
+      ]
+    },
+    "514": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/ChatColumnAlign.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/chatColumnLayout.ts",
+        "src/renderer/src/components/Composer.tsx"
+      ]
+    },
+    "515": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/turnFold.test.ts",
+        "src/shared/streamItems.test.ts",
+        "src/renderer/src/components/MessageList.thinkingFold.test.tsx",
+        "mobile/src/components/StreamItems.memo.test.tsx",
+        "mobile/src/pages/SessionPage.workingTail.test.tsx"
+      ],
+      "owner": [
+        "src/shared/turnFold.ts",
+        "src/shared/streamItems.ts",
+        "src/renderer/src/components/MessageList.tsx",
+        "mobile/src/components/StreamItems.tsx",
+        "mobile/src/components/ActivityGroup.tsx",
+        "mobile/src/components/activityTail.ts",
+        "mobile/src/pages/SessionPage.tsx"
+      ]
     }
   }
 }

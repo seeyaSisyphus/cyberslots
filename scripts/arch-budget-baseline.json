@@ -16,14 +16,14 @@
   },
   "grandfathered": {
     "mobile/src/components/TurnParts.tsx": {
-      "branches": 683,
-      "statements": 772,
-      "bytes": 157231
+      "branches": 509,
+      "statements": 583,
+      "bytes": 113124
     },
     "mobile/src/pages/SessionPage.tsx": {
-      "branches": 1425,
+      "branches": 1419,
       "statements": 3421,
-      "bytes": 364944
+      "bytes": 364791
     },
     "mobile/src/store/remoteStore.ts": {
       "branches": 405,
@@ -41,9 +41,9 @@
       "bytes": 71188
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2083,
-      "statements": 4780,
-      "bytes": 650013
+      "branches": 2085,
+      "statements": 4785,
+      "bytes": 651416
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 850,
@@ -61,19 +61,19 @@
       "bytes": 178431
     },
     "src/main/engine/dsh/DshAdapter.ts": {
-      "branches": 642,
-      "statements": 1602,
-      "bytes": 205781
+      "branches": 669,
+      "statements": 1672,
+      "bytes": 219548
     },
     "src/main/engine/dsh/protocol.ts": {
-      "branches": 480,
-      "statements": 769,
-      "bytes": 113393
+      "branches": 487,
+      "statements": 779,
+      "bytes": 116087
     },
     "src/main/engine/kimi/KimiKapAdapter.ts": {
-      "branches": 694,
-      "statements": 1553,
-      "bytes": 172471
+      "branches": 640,
+      "statements": 1434,
+      "bytes": 164153
     },
     "src/main/engine/omp/OmpAdapter.ts": {
       "branches": 1220,
@@ -127,13 +127,13 @@
     },
     "src/renderer/src/store/chatStore.ts": {
       "branches": 1086,
-      "statements": 2470,
-      "bytes": 314149
+      "statements": 2472,
+      "bytes": 314879
     },
     "src/shared/types.ts": {
       "branches": 11,
       "statements": 235,
-      "bytes": 213635
+      "bytes": 213912
     }
   },
   "history": [
@@ -5032,6 +5032,166 @@
         "bytes": 264363
       },
       "reason": "race.updateRole 必须透传 builder 的 dsh agentPreset（建会话参数）；RPC 校验层新增白名单归一 1 条语句、2 分支、334 字节"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "mobile/src/components/TurnParts.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 683,
+        "statements": 772,
+        "bytes": 157231
+      },
+      "to": {
+        "branches": 509,
+        "statements": 583,
+        "bytes": 113124
+      },
+      "reason": "实测下降：branches 683→509, statements 772→583, bytes 157231→113124"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 1425,
+        "statements": 3421,
+        "bytes": 364944
+      },
+      "to": {
+        "branches": 1419,
+        "statements": 3421,
+        "bytes": 364791
+      },
+      "reason": "实测下降：branches 1425→1419, bytes 364944→364791"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/main/engine/dsh/DshAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 642,
+        "statements": 1602,
+        "bytes": 205781
+      },
+      "to": {
+        "branches": 652,
+        "statements": 1640,
+        "bytes": 214820
+      },
+      "reason": "dsh 0.2.2-rc.1 对接适配：子代理名/后台账本、空 prompt 原生续跑、list_agents 花名册、apply_patch 卡；新逻辑已尽量下沉叶子件（dshContinuation/dshPatchCard/dshSubagentCard/nativeContinue/continueTurnAction），剩余为主文件内的必要接线与类型字段"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/main/engine/dsh/protocol.ts",
+      "action": "accept",
+      "from": {
+        "branches": 480,
+        "statements": 769,
+        "bytes": 113393
+      },
+      "to": {
+        "branches": 480,
+        "statements": 769,
+        "bytes": 113726
+      },
+      "reason": "dsh 0.2.2-rc.1 对接适配：子代理名/后台账本、空 prompt 原生续跑、list_agents 花名册、apply_patch 卡；新逻辑已尽量下沉叶子件（dshContinuation/dshPatchCard/dshSubagentCard/nativeContinue/continueTurnAction），剩余为主文件内的必要接线与类型字段"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 694,
+        "statements": 1553,
+        "bytes": 172471
+      },
+      "to": {
+        "branches": 640,
+        "statements": 1434,
+        "bytes": 164153
+      },
+      "reason": "实测下降：branches 694→640, statements 1553→1434, bytes 172471→164153"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2083,
+        "statements": 4780,
+        "bytes": 650013
+      },
+      "to": {
+        "branches": 2085,
+        "statements": 4785,
+        "bytes": 651416
+      },
+      "reason": "dsh 0.2.2-rc.1 对接适配：子代理名/后台账本、空 prompt 原生续跑、list_agents 花名册、apply_patch 卡；新逻辑已尽量下沉叶子件（dshContinuation/dshPatchCard/dshSubagentCard/nativeContinue/continueTurnAction），剩余为主文件内的必要接线与类型字段"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1086,
+        "statements": 2470,
+        "bytes": 314149
+      },
+      "to": {
+        "branches": 1086,
+        "statements": 2472,
+        "bytes": 314879
+      },
+      "reason": "dsh 0.2.2-rc.1 对接适配：子代理名/后台账本、空 prompt 原生续跑、list_agents 花名册、apply_patch 卡；新逻辑已尽量下沉叶子件（dshContinuation/dshPatchCard/dshSubagentCard/nativeContinue/continueTurnAction），剩余为主文件内的必要接线与类型字段"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/shared/types.ts",
+      "action": "accept",
+      "from": {
+        "branches": 11,
+        "statements": 235,
+        "bytes": 213635
+      },
+      "to": {
+        "branches": 11,
+        "statements": 235,
+        "bytes": 213912
+      },
+      "reason": "dsh 0.2.2-rc.1 对接适配：子代理名/后台账本、空 prompt 原生续跑、list_agents 花名册、apply_patch 卡；新逻辑已尽量下沉叶子件（dshContinuation/dshPatchCard/dshSubagentCard/nativeContinue/continueTurnAction），剩余为主文件内的必要接线与类型字段"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/main/engine/dsh/DshAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 652,
+        "statements": 1640,
+        "bytes": 214820
+      },
+      "to": {
+        "branches": 669,
+        "statements": 1672,
+        "bytes": 219548
+      },
+      "reason": "dsh 压缩卡全入口接线（契约349）：手动/斜杠 compact 逐档收卡（进度/完成/失败/取消）+ 自动压缩 compaction/start|end 事件出卡，DshAdapter +17 分支/+32 语句/+4.7KB、protocol +7 分支/+10 语句/+2.3KB；卡面与事件归一都是用户可见的必要分支"
+    },
+    {
+      "date": "2026-11-05",
+      "path": "src/main/engine/dsh/protocol.ts",
+      "action": "accept",
+      "from": {
+        "branches": 480,
+        "statements": 769,
+        "bytes": 113726
+      },
+      "to": {
+        "branches": 487,
+        "statements": 779,
+        "bytes": 116087
+      },
+      "reason": "dsh 压缩卡全入口接线（契约349）：手动/斜杠 compact 逐档收卡（进度/完成/失败/取消）+ 自动压缩 compaction/start|end 事件出卡，DshAdapter +17 分支/+32 语句/+4.7KB、protocol +7 分支/+10 语句/+2.3KB；卡面与事件归一都是用户可见的必要分支"
     }
   ],
   "policyHistory": []
