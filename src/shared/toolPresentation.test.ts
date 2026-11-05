@@ -152,6 +152,9 @@ describe('isAgentToolName：代理间消息工具的唯一集合', () => {
     expect(isAgentToolName('sendmessage')).toBe(true);
     expect(isAgentToolName('ListAgents')).toBe(true);
     expect(isAgentToolName('listagents')).toBe(true);
+    // dsh 的 snake_case 控制面工具（0.2.2 起花名册改为纯文本，走同一人话化路径）。
+    expect(isAgentToolName('send_message')).toBe(true);
+    expect(isAgentToolName('list_agents')).toBe(true);
     expect(isAgentToolName('Task')).toBe(false);
     expect(isAgentToolName(undefined)).toBe(false);
   });

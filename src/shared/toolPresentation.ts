@@ -187,7 +187,7 @@ export interface ActivityEntryView extends ToolPresentationView {
  * 代理间消息类工具名（SendMessage / ListAgents）的唯一集合 —— 新增 agent 工具只改这里。
  * 匹配按**工具名**（小写），不认识的名字自然落到既有兜底路径，无需逐引擎登记。
  */
-const AGENT_TOOL_NAMES = new Set(['sendmessage', 'listagents']);
+const AGENT_TOOL_NAMES = new Set(['sendmessage', 'listagents', 'send_message', 'list_agents']);
 
 export function isAgentToolName(toolName: string | undefined): boolean {
   return AGENT_TOOL_NAMES.has((toolName ?? '').toLowerCase());

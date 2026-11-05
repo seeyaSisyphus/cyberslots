@@ -43,6 +43,7 @@ function kimi(opts?: { unattended?: boolean }): {
     sessionId: string;
     api: (m: string, p: string, b?: Json) => Promise<unknown>;
     onEvent: (t: string, p: Json) => void;
+    onWsMessage: (m: Json) => void;
     surfaceApproval: (i: Json) => void;
   };
   events: EngineEvent[];
@@ -55,6 +56,7 @@ function kimi(opts?: { unattended?: boolean }): {
     sessionId: string;
     api: (m: string, p: string, b?: Json) => Promise<unknown>;
     onEvent: (t: string, p: Json) => void;
+    onWsMessage: (m: Json) => void;
     surfaceApproval: (i: Json) => void;
   };
   as.sessionId = 'sess-1';
@@ -1021,19 +1023,26 @@ describe('锚点 · dsh', () => {
 describe('锚点 · askUserFreeText（自由文本回答回喂引擎）', () => {
   it('kimi.askUserFreeText：note 原文以 kind:other 回喂引擎', async () => {
     const { adapter, as, events, calls } = kimi();
-    as.api = async (method, path, body) => {
-      calls.push({ method, path, body });
-      if (path.includes('/questions?status=pending')) {
-        return { items: [{ question_id: 'qid-1', questions: [{ id: 'q1', header: '范围', question: '选哪个？', options: [{ id: 'a', label: 'A' }] }] }] };
-      }
-      return {};
-    };
-    await (adapter as unknown as { pullQuestions: () => Promise<void> }).pullQuestions();
+    // 2.5 只有 interaction 推送面：用扁平帧驱动真实 ingress 出卡。
+    as.onWsMessage({
+      type: 'interaction',
+      session_id: 'sess-1',
+      interaction_id: 'qid-1',
+      status: 'pending',
+      kind: 'question',
+      request: {
+        questions: [{ id: 'q1', header: '范围', question: '选哪个？', options: [{ id: 'a', label: 'A' }] }],
+      },
+    });
     const card = of(events, 'permission.request')[0]!;
     adapter.answerPermission(card.requestId, undefined, '我的自定义回答');
-    await Promise.resolve();
-    const submit = calls.find((c) => c.path.includes('/questions/qid-1'));
-    expect(submit?.body).toMatchObject({ answers: { q1: { kind: 'other', text: '我的自定义回答' } } });
+    await new Promise((r) => setTimeout(r, 0));
+    const submit = calls.find((c) => c.path === '/sessions/sess-1/interactions/qid-1');
+    expect(submit?.body).toMatchObject({
+      kind: 'question',
+      answers: { q1: { kind: 'other', text: '我的自定义回答' } },
+      method: 'click',
+    });
     await adapter.dispose();
   });
 

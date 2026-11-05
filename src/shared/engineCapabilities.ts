@@ -471,20 +471,21 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
   // 本面是 `subagentCards` 的**字段级细化**（不是替换）：`subagentCards` 问「会不会出卡」，
   // 本面问「卡上的字段映射是否逐格表态并钉死」。二者引擎集合**完全重合**（七家都产卡：
   // 面级全 native，字段级逐格三态见 `SUBAGENT_CARD_FIELDS`）—— 面级声明**零新增信息量**，
-  // 本面的全部价值在字段表（8 字段 × 7 引擎逐格三态）+ 字段级 conformance 断言。
-  // 刻意不拆成 8 个面：这 8 个字段同生共死（同一 `buildToolContent` 产出、同一张卡承载、
+  // 本面的全部价值在字段表（9 字段 × 8 引擎逐格三态）+ 字段级 conformance 断言。
+  // 刻意不拆成 9 个面：这些字段同生共死（同一 `buildToolContent` 产出、同一张卡承载、
   // 同一批消费点），拆开只会产生「只支持 agentType 不支持 model」这类无操作意义的组合。
   subagentCardFields: {
     seam: 'event-family',
     normalized:
-      'tool.upsert 子代理卡的字段映射（逐字段三态见 SUBAGENT_CARD_FIELDS）：taskPrompt(+Truncated/Missing) / progress.transcript / content.text（结果落点）/ subagent.stats / background / bgTracking / subagent.agentType / subagent.model(+modelSource)',
+      'tool.upsert 子代理卡的字段映射（逐字段三态见 SUBAGENT_CARD_FIELDS）：taskPrompt(+Truncated/Missing) / progress.transcript / content.text（结果落点）/ subagent.stats / background / bgTracking / subagent.agentType / subagent.model(+modelSource) / subagent.name',
     consumers: [
-      '桌面 MessageItem.tsx（taskExecBadge/modelBadge/modelDrift/roleBadge/statsMissing）',
+      '桌面 MessageItem.tsx（taskExecBadge/modelBadge/modelDrift/roleBadge/statsMissing/nameBadge）',
       '移动端 TurnParts.tsx（同判据，共用 @shared/taskExecBadge）',
       '远端投影 settingsProjection.ts（字段逐项透传）',
+      '子代理执行过程大窗（桌面 SubagentTranscript / 移动端 SubagentTranscript 的 header 名字徽标）',
     ],
     degradation:
-      '字段合法缺席：stats 缺 → 卡内如实说明「用量不可得」（statsMissing）；taskPrompt 缺 → 中性占位（taskPromptMissing）；无终态通道 → bgTracking=detached 中性微标；引擎侧截断 → taskPromptTruncated 旗标如实标注',
+      '字段合法缺席：stats 缺 → 卡内如实说明「用量不可得」（statsMissing）；taskPrompt 缺 → 中性占位（taskPromptMissing）；无终态通道 → bgTracking=detached 中性微标；引擎侧截断 → taskPromptTruncated 旗标如实标注；name 缺 → 不渲染名字徽标（旧引擎/历史卡）',
   },
   thinkingTier: {
     seam: 'event-family',
@@ -1299,7 +1300,7 @@ export const ENGINE_CAPABILITIES = {
       '不渲染子代理任务卡；模型没有派生能力时 UI 不提供入口',
     ),
     subagentCardFields: U(
-      'Pi 无子代理概念（无任务书/过程流/结果/用量/模型元数据面），8 个卡字段全部无来源',
+      'Pi 无子代理概念（无任务书/过程流/结果/用量/模型元数据面），9 个卡字段全部无来源',
       '不渲染子代理卡，故字段级 UI（statsMissing/modelBadge/bgTracking）均不可达',
     ),
     thinkingTier: N(
@@ -1478,7 +1479,8 @@ export type SubagentCardFieldId =
   | 'background'
   | 'bgTracking'
   | 'agentType'
-  | 'model';
+  | 'model'
+  | 'name';
 
 /** 全部字段 id（顺序稳定，供遍历/报告）。 */
 export const SUBAGENT_CARD_FIELD_IDS: readonly SubagentCardFieldId[] = [
@@ -1490,6 +1492,7 @@ export const SUBAGENT_CARD_FIELD_IDS: readonly SubagentCardFieldId[] = [
   'bgTracking',
   'agentType',
   'model',
+  'name',
 ];
 
 // （字段 id → 归一化形状的说明写在 `CAPABILITY_FACE_META.subagentCardFields.normalized`
@@ -1533,6 +1536,10 @@ export const SUBAGENT_CARD_FIELDS = {
     ),
     agentType: N('test/conformance/capability.subagentCard.test.ts', 'kimi.subagentCardFields：卡字段映射逐格钉死'),
     model: N('test/conformance/capability.subagentCard.test.ts', 'kimi.subagentCardFields：卡字段映射逐格钉死'),
+    name: U(
+      'KAP 的 subagent 只有 task_id / agent_id 寻址键，协议没有逐子代理展示名字段；ACP 的 agent_name 是角色类别，不是实例名',
+      '卡面不渲染名字徽标（角色徽标仍按 agentType 显示）',
+    ),
   },
 
   // ---------------------------------------------------------------- codex（app-server）
@@ -1551,6 +1558,10 @@ export const SUBAGENT_CARD_FIELDS = {
     ),
     agentType: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性与 v2 thread/list 取证）'),
     model: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性与 v2 thread/list 取证）'),
+    name: U(
+      'codex spawn_agent 的 thread id 是寻址键；agentNickname 只出现在 thread/started 通知里，不是派发卡入参，本端不把通知昵称当卡面身份',
+      '卡面不渲染名字徽标（角色徽标仍按 agentRole 显示）',
+    ),
   },
 
   // ---------------------------------------------------------------- opencode
@@ -1569,6 +1580,10 @@ export const SUBAGENT_CARD_FIELDS = {
     // （`session.model.selected` / `session.created` 的 `model`）—— 协议**权威**可映射到卡面，
     // 故由 unsupported 升为 native（modelSource='engine'）。
     model: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（model 与 stats 均为 native）'),
+    name: U(
+      'opencode 的子代理以子会话 id 寻址，协议没有逐子代理展示名字段（session.created 不带实例名）',
+      '卡面不渲染名字徽标',
+    ),
   },
 
   // ---------------------------------------------------------------- omp（RPC 壳）
@@ -1590,6 +1605,10 @@ export const SUBAGENT_CARD_FIELDS = {
     ),
     agentType: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死'),
     model: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死'),
+    name: U(
+      'omp task 的 agent 名来自模型自选/工具入参，不是引擎权威字段；本端不把模型自选名当实例身份（同一名可重复）',
+      '卡面不渲染名字徽标',
+    ),
   },
 
   // ---------------------------------------------------------------- claude
@@ -1605,6 +1624,10 @@ export const SUBAGENT_CARD_FIELDS = {
     ),
     agentType: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
     model: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
+    name: U(
+      'claude Task 的 subagent_type 是角色类别，不是实例名；ListAgents 的 pin.name/ref 属于 agent-team 工具，不随 Task 派发卡下发',
+      '卡面不渲染名字徽标（角色徽标仍按 subagent_type 显示）',
+    ),
   },
 
   // ---------------------------------------------------------------- dsh
@@ -1635,10 +1658,13 @@ export const SUBAGENT_CARD_FIELDS = {
       '卡面不渲染角色徽标（`subagentRoleBadge` 收到空值即不产标，无占位空间）',
     ),
     model: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流四项 + 子会话补明细）'),
+    // `subagent/catalog` v3（0.2.2-alpha.3 起）带同级唯一 `name`（`agent-1` /
+    // `reviewer/checker`），是父流上唯一可得的实例身份；旧载荷（v0–v2）缺省。
+    name: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流四项 + 子会话补明细）'),
   },
   // ---------------------------------------------------------------- pi（无子代理面）
   // Pi 核心没有子代理工具（工具面是 read/bash/edit/write/grep/find/ls 等扁平工具），
-  // 也不存在派发帧/子会话/逐代理用量 —— 8 个字段**全部无来源**。逐格写死是刻意的：
+  // 也不存在派发帧/子会话/逐代理用量 —— 9 个字段**全部无来源**。逐格写死是刻意的：
   // 防下个接入者把「协议写错」伪装成「引擎不支持」（本表的存在理由）。
   pi: {
     taskPrompt: U(
@@ -1672,6 +1698,10 @@ export const SUBAGENT_CARD_FIELDS = {
     model: U(
       'Pi 无子代理模型面：会话只有当前主模型（set_model 是会话级单槽），无逐代理模型可报',
       '不渲染子代理卡，模型徽标不可达',
+    ),
+    name: U(
+      'Pi 无子代理面，不存在子代理实例名',
+      '不渲染子代理卡，名字徽标不可达',
     ),
   },
 
@@ -1714,6 +1744,10 @@ export const SUBAGENT_CARD_FIELDS = {
     model: U(
       'ACP 的 Task tool_call 不带子代理模型元数据（ModelInfo 只描述会话当前模型）',
       '子代理卡不显示模型徽标',
+    ),
+    name: U(
+      'ACP 的 Task tool_call 不带逐子代理实例名；rawInput.subagent_type 是角色类别，不是实例名',
+      '卡面不渲染名字徽标（角色徽标仍按 subagent_type 显示）',
     ),
   },
 } satisfies Record<CapabilityEngineId, Record<SubagentCardFieldId, CapabilityDeclaration>>;

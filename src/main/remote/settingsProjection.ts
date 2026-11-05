@@ -334,6 +334,8 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
     subagent: sub
       ? {
           model: sub.model,
+          // 子代理名（dsh catalog v3）同帧透传：手机端卡头/大窗用它展示实例身份。
+          name: sub.name,
           // 来源标必须与模型同帧透传：手机端靠它决定要不要加 ≈ 推断前缀
           //（漏传 = 手机上把推断值当实测值渲染，正是本次要修的静默误导）。
           modelSource: sub.modelSource,

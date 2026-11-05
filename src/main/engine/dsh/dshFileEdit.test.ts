@@ -27,3 +27,24 @@ describe('dshFileEdit · execute 命令原文', () => {
     expect(parts.content?.command).toBe('git status --short');
   });
 });
+
+describe('dshFileEdit · apply_patch 路径提取', () => {
+  it('★ 从 patch 头行提取 add/update/delete/move 路径并去重（变更归因）', () => {
+    const input = [
+      '*** Begin Patch',
+      '*** Update File: src/a.ts',
+      '*** Move to: src/b.ts',
+      '*** Add File: src/c.ts',
+      '*** Delete File: src/d.ts',
+      '*** End Patch',
+    ].join('\n');
+    const parts = dshToolCardParts('apply_patch', JSON.stringify({ input }), 'edit');
+    expect(parts.toolKind).toBe('edit');
+    expect(parts.locations).toEqual(['src/a.ts', 'src/b.ts', 'src/c.ts', 'src/d.ts']);
+  });
+
+  it('无 input / 无头行：不猜路径（locations 缺省，卡面仍以原文展示）', () => {
+    expect(dshToolCardParts('apply_patch', '{}', 'edit').locations).toBeUndefined();
+    expect(dshToolCardParts('apply_patch', JSON.stringify({ input: '*** Begin Patch\n*** End Patch' }), 'edit').locations).toBeUndefined();
+  });
+});

@@ -725,6 +725,10 @@ export interface ToolCallContent {
   /** 子代理实际模型与执行统计（claude Task/Agent、kimi KAP、codex）。 */
   subagent?: {
     model?: string;
+    /** 引擎侧同级唯一子代理名（dsh `subagent/catalog` v3 的 `name`，如 `agent-1` /
+     *  `reviewer/checker`；旧引擎缺省）。**展示用身份，不是寻址键** —— 子会话流、
+     *  取消与结算仍用引擎侧 id。 */
+    name?: string;
     /** 模型来源：engine = 引擎自报（权威，claude 的 resolvedModel / codex spawn item 的 model）；
      *  inherited = 引擎未报，按引擎语义（子代理继承主模型）推断；
      *  configured = 引擎未报，但该子代理**绑定了角色**且本应用为该角色配过模型 → 按角色配置推断

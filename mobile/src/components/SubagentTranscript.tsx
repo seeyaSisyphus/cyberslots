@@ -190,6 +190,7 @@ export function SubagentTranscript({ maxHeight = 260, ...props }: TranscriptProp
 export function SubagentTranscriptSheet({
   open,
   title,
+  name,
   onClose,
   canCancel,
   cancelBusy,
@@ -198,6 +199,8 @@ export function SubagentTranscriptSheet({
 }: TranscriptProps & {
   open: boolean;
   title: string;
+  /** 引擎侧同级唯一子代理名（dsh catalog v3；旧引擎/历史卡缺省）—— header 身份行。 */
+  name?: string;
   onClose: () => void;
   /** 单独停止（仅后台运行态）：能力由数据在场判定（卡上有引擎侧 ids），不按引擎名硬编码。 */
   canCancel?: boolean;
@@ -212,6 +215,9 @@ export function SubagentTranscriptSheet({
         <div className="min-w-0 flex-1">
           <div className="mb-1 text-[10.5px] text-ink-faint">{t('subagentTask')} · {t('subagentProcess')}</div>
           <div className="text-[14px] font-medium text-ink break-words">{title}</div>
+          {name && (
+            <div className="mt-0.5 truncate font-mono text-[10.5px] text-ink-faint">{name}</div>
+          )}
         </div>
         {canCancel && onCancel && (
           <button

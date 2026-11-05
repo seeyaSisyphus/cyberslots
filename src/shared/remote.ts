@@ -872,6 +872,8 @@ export interface RemoteTaskCardView {
   /** 子代理实际模型与执行统计。 */
   subagent?: {
     model?: string;
+    /** 引擎侧同级唯一子代理名（与 ToolCallContent.subagent.name 同源；旧引擎缺省）。 */
+    name?: string;
     /** 模型来源（与 ToolCallContent.subagent.modelSource 同源）：engine = 引擎自报权威值；
      *  inherited = 引擎未回报、按继承主模型推断 —— 手机端据此渲染 ≈ 前缀，杜绝与实测同形。 */
     modelSource?: 'engine' | 'inherited' | 'configured';
