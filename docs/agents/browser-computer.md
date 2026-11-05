@@ -2,7 +2,7 @@
 
 > 本文件是根 `AGENTS.md` 的分域正文（由 `scripts/agents-md.mjs` 拆分而来）。
 > 契约编号为全局稳定 ID，代码中以「契约 N」引用；**编号不随分域改变**。
-> 修改后运行 `node scripts/agents-md.mjs sync` 同步 `AGENTS.md` 索引区。
+> 修改后运行 `node scripts/agents-md.mjs sync` 重生成 `docs/agents/INDEX.md` 标题索引。
 
 ## 契约
 

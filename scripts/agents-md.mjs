@@ -4,14 +4,15 @@
  *
  * 背景：AGENTS.md 原为 ~475KB 单文件（含 332 条编号契约 + 头部架构散文 + 具名 UI 规范），
  * 作为引擎原生 repo-memory 每次请求全量注入，占满 20 万窗口的 ~60%。本脚本把它按领域拆到
- * `docs/agents/*.md`，AGENTS.md 只留核心 + 一页标题索引；契约编号是代码里「契约 N」引用的
- * 稳定 ID，跨分域保持不变。
+ * `docs/agents/*.md`；全量契约标题索引生成到 `docs/agents/INDEX.md`（不注入），AGENTS.md
+ * 只留核心 + 9 行领域路由，并受体积门禁约束（引擎对 AGENTS.md 的建议上限为 32KB）。
+ * 契约编号是代码里「契约 N」引用的稳定 ID，跨分域保持不变。
  *
  * 命令：
  *   node scripts/agents-md.mjs preview   # 只读：打印契约分域结果（迁移前核对）
  *   node scripts/agents-md.mjs migrate   # 一次性：AGENTS.md → docs/agents/*.md + 索引
- *   node scripts/agents-md.mjs sync      # 由 docs/agents/*.md 重生成 AGENTS.md 索引区
- *   node scripts/agents-md.mjs check     # 门禁（接进 typecheck）：编号唯一 / 索引无漂移 / 引用可解析
+ *   node scripts/agents-md.mjs sync      # 由 docs/agents/*.md 重生成 INDEX.md 与 AGENTS.md 路由区
+ *   node scripts/agents-md.mjs check     # 门禁（接进 typecheck）：编号唯一 / INDEX 与路由无漂移 / 引用可解析 / AGENTS.md 体积
  *   node scripts/agents-md.mjs check --selftest   # 合成反例自检（证明 check 真会红）
  *   node scripts/agents-md.mjs verify-migration   # 一次性：对照 .dev 基线断言契约正文逐字节未变
  *
@@ -24,23 +25,30 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const AGENTS = path.join(ROOT, 'AGENTS.md');
 const DIR = path.join(ROOT, 'docs', 'agents');
+const INDEX_FILE = path.join(DIR, 'INDEX.md');
 const BASELINE = path.join(ROOT, '.dev', 'agents-split-baseline.md');
+/** AGENTS.md 体积上限（字节）：取引擎建议的 32KB 的保守口径，超限即判红。 */
+const AGENTS_BUDGET_BYTES = 32000;
 const START = '<!-- agents-index:start -->';
 const END = '<!-- agents-index:end -->';
 const CONTRACT_HEADING = '## 契约';
 const CONTAINER_HEADING = '## 移动端无硬线'; // 误标题：实为「所有全局契约」的容器
 
-/** 领域清单（顺序 = 索引展示顺序）。 */
+/**
+ * 领域清单（顺序 = 路由 / 索引展示顺序）。
+ * `trigger` 是 AGENTS.md 路由区的命中条件：按「改动面（路径 / 界面 / 子系统）」写，
+ * 模型总知道自己在改哪些文件，按改动面路由比按契约标题关键词回忆更可靠。
+ */
 const DOMAINS = [
-  { key: 'mobile', file: 'mobile.md', title: '移动端 / PWA' },
-  { key: 'race', file: 'race.md', title: '赛马（模型竞速）' },
-  { key: 'engine', file: 'engine.md', title: '引擎适配层' },
-  { key: 'session', file: 'session.md', title: '会话 / 消息库 / 用量与费用' },
-  { key: 'remote', file: 'remote.md', title: '远程控制 / 中继 / 跨端' },
-  { key: 'worktree', file: 'worktree.md', title: '工作区 / Worktree / Git' },
-  { key: 'browser-computer', file: 'browser-computer.md', title: '内置浏览器 / 电脑控制' },
-  { key: 'ui', file: 'ui.md', title: '双端 UI 规范' },
-  { key: 'process', file: 'process.md', title: '工程流程 / 门禁 / 测试' },
+  { key: 'mobile', file: 'mobile.md', title: '移动端 / PWA', trigger: '`mobile/src/**` 任何改动；手机端交互、手势、抽屉/弹层、软键盘、触觉、PWA 安装与更新、语音输入（双端共享视觉另读 ui.md）' },
+  { key: 'race', file: 'race.md', title: '赛马（模型竞速）', trigger: '`src/main/race/**`、`src/renderer/src/components/race/**`、移动端赛马面板；角色/环节/审计/产物/rail/重跑' },
+  { key: 'engine', file: 'engine.md', title: '引擎适配层', trigger: '`src/main/engine/**`；协议帧、子代理/后台任务、提问与审批、模型目录、能力面、Goal、steer、切引擎、用量入账、CLI spawn/升级' },
+  { key: 'session', file: 'session.md', title: '会话 / 消息库 / 用量与费用', trigger: '会话生命周期、消息库、用量/费用（`src/main/usage`、`src/main/storage`）、定时/自动任务（`src/main/cron`）、归档/删除、侧栏会话列表、标题生成、压缩、错误重试' },
+  { key: 'remote', file: 'remote.md', title: '远程控制 / 中继 / 跨端', trigger: '`src/main/remote/**`；中继链路、跨端 RPC/推送/投影、跨端设置合并、手机端附件与图片链路、待审批投影' },
+  { key: 'worktree', file: 'worktree.md', title: '工作区 / Worktree / Git', trigger: '`src/main/worktree/**`、任何 git 子进程；影子 git、隔离工作区与合流、文件预览与变更清单、数据目录迁移' },
+  { key: 'browser-computer', file: 'browser-computer.md', title: '内置浏览器 / 电脑控制', trigger: '`src/main/webbrowser`、`src/main/browser`、`src/main/computer`；内置浏览器窗口/网络/下载/权限闸、录制、桌面侧车' },
+  { key: 'ui', file: 'ui.md', title: '双端 UI 规范', trigger: '渲染层任何视觉/交互改动（桌面及双端共享）：弹层/浮层、滚动与贴底、TopRails、输入框、Markdown/代码块、工具卡、圆角/动效/主题' },
+  { key: 'process', file: 'process.md', title: '工程流程 / 门禁 / 测试', trigger: '`scripts/**`、测试/门禁/构建/打包、i18n 新增键、原子写、开机自启注册、公共件提取与架构体量棘轮' },
 ];
 const ARCH_FILE = 'architecture.md';
 
@@ -150,7 +158,7 @@ function domainHeader(d) {
     '',
     '> 本文件是根 `AGENTS.md` 的分域正文（由 `scripts/agents-md.mjs` 拆分而来）。',
     '> 契约编号为全局稳定 ID，代码中以「契约 N」引用；**编号不随分域改变**。',
-    '> 修改后运行 `node scripts/agents-md.mjs sync` 同步 `AGENTS.md` 索引区。',
+    '> 修改后运行 `node scripts/agents-md.mjs sync` 重生成 `docs/agents/INDEX.md` 标题索引。',
     '',
   ].join('\n');
 }
@@ -176,17 +184,37 @@ function buildDomainFiles({ contractsByDomain, namedByDomain }) {
 
 // --------------------------------------------------------------- index
 
-function buildIndex(contractsByDomain) {
-  const lines = [];
+/** 全量契约标题索引（docs/agents/INDEX.md 全文；不注入上下文，供按关键词检索编号）。 */
+function buildFullIndex(contractsByDomain) {
+  const lines = [
+    '# 契约标题索引 — CyberSlots',
+    '',
+    '> 由 `node scripts/agents-md.mjs sync` 从 `docs/agents/<域>.md` 生成，**勿手改**；`agents-md check` 校验漂移。',
+    '> 用法：按关键词搜到编号与领域，再到领域文件搜 `^N\\. \\*\\*` 读正文。标题只是目录，约束在正文。',
+    '',
+  ];
   for (const d of DOMAINS) {
     const contracts = (contractsByDomain.get(d.key) || []).sort((a, b) => a.n - b.n);
     if (!contracts.length) continue;
-    lines.push(`### ${d.title} → [\`docs/agents/${d.file}\`](docs/agents/${d.file})`);
+    lines.push(`## ${d.title} → [\`${d.file}\`](${d.file})`);
     for (const c of contracts) lines.push(`${c.n}. ${c.title}`);
     lines.push('');
   }
-  while (lines.length && lines[lines.length - 1] === '') lines.pop();
   return lines.join('\n');
+}
+
+/**
+ * AGENTS.md 标记区：路由说明 + 每领域一行路由。
+ * 不含契约条数，新增契约只重写 INDEX.md、不改动 AGENTS.md（减少并发会话冲突）。
+ */
+function buildRoutes() {
+  return [
+    '**动手前按改动面命中下列领域（可多命中）**：打开对应 `docs/agents/<域>.md`，按关键词检索相关契约并读完正文再动手。契约正文只在领域文件，本区只做路由。',
+    '契约编号全局稳定，代码里以「契约 N」引用；查编号或按关键词找契约 → [`docs/agents/INDEX.md`](docs/agents/INDEX.md)（全量标题索引，生成物），再到领域文件搜 `^N\\. \\*\\*` 读正文。',
+    `新增/修改契约：编辑领域文件 \`## 契约\` 节，然后运行 \`node scripts/agents-md.mjs sync\`（重生成 INDEX.md 与本标记区，勿手改）。契约正文与标题**禁止回流 AGENTS.md**：\`agents-md check\` 守 AGENTS.md ≤ ${AGENTS_BUDGET_BYTES} 字节。`,
+    '',
+    ...DOMAINS.map((d) => `- **${d.title}** → [\`docs/agents/${d.file}\`](docs/agents/${d.file})：${d.trigger}`),
+  ].join('\n');
 }
 
 function replaceIndexRegion(text, indexBody) {
@@ -290,19 +318,16 @@ function cmdMigrate() {
     '',
     '各子系统架构与模块职责详见 [`docs/agents/architecture.md`](docs/agents/architecture.md)。',
     '',
-    '## 规则索引（强制）',
-    '',
-    '**动手前必须按领域读取对应规则文件**；本索引只列契约标题，**正文在 `docs/agents/<域>.md`**。',
-    '新增或修改强制契约：编辑对应领域文件，然后运行 `node scripts/agents-md.mjs sync` 重生成本索引区（勿手改标记区）。',
-    '代码中以「契约 N」引用契约编号（全局稳定 ID，编号不随分域改变）。',
+    '## 规则路由（强制）',
     '',
     START,
-    buildIndex(contractsByDomain),
+    buildRoutes(),
     END,
     ...coreSections.flatMap((s) => ['', s.trimEnd()]),
     '',
   ].join('\n');
   fs.writeFileSync(AGENTS, coreText, 'utf8');
+  fs.writeFileSync(INDEX_FILE, buildFullIndex(contractsByDomain), 'utf8');
 
   const total = all.length;
   console.log(`[agents-md] migrate 完成：契约 ${total} 条 → ${DOMAINS.length} 个领域文件；AGENTS.md ${read(AGENTS).length} 字符。`);
@@ -312,25 +337,32 @@ function cmdMigrate() {
 
 function cmdSync() {
   const { byDomain } = gatherFromDomainFiles();
-  const text = read(AGENTS);
-  fs.writeFileSync(AGENTS, replaceIndexRegion(text, buildIndex(byDomain)), 'utf8');
+  fs.writeFileSync(INDEX_FILE, buildFullIndex(byDomain), 'utf8');
+  fs.writeFileSync(AGENTS, replaceIndexRegion(read(AGENTS), buildRoutes()), 'utf8');
   const n = [...byDomain.values()].flat().length;
-  console.log(`[agents-md] sync 完成：索引区已按 ${n} 条契约重写。`);
+  console.log(`[agents-md] sync 完成：INDEX.md 已按 ${n} 条契约重写，AGENTS.md 路由区已同步。`);
 }
 
 // ----------------------------------------------------------------- check
 
-function checkCore(agentsText, flat, codeRefs, duplicates = []) {
+function checkCore({ agentsText, indexText, flat, codeRefs, duplicates = [] }) {
   const errors = [];
   // 1. 编号唯一（跨领域文件，由 gather 收集）
   for (const d of duplicates) errors.push(`契约编号 ${d.n} 在 ${d.a} 与 ${d.b} 重复`);
-  // 2. 索引区与领域文件一致
-  const idxBody = extractIndex(agentsText);
-  const expected = buildIndex(groupFlat(flat));
-  if (idxBody.trim() !== expected.trim()) {
-    errors.push('AGENTS.md 索引区与 docs/agents/*.md 漂移（运行 sync 重生成）');
+  // 2. AGENTS.md 路由区与 DOMAINS 一致
+  if (extractIndex(agentsText) !== buildRoutes().trim()) {
+    errors.push('AGENTS.md 路由区与 DOMAINS 漂移（运行 sync 重生成）');
   }
-  // 3. 代码引用可解析
+  // 3. INDEX.md 与领域文件一致
+  if (indexText.trim() !== buildFullIndex(groupFlat(flat)).trim()) {
+    errors.push('docs/agents/INDEX.md 与 docs/agents/*.md 漂移（运行 sync 重生成）');
+  }
+  // 4. AGENTS.md 体积预算（每次请求全量注入，超限即挤占上下文）
+  const bytes = Buffer.byteLength(agentsText, 'utf8');
+  if (bytes > AGENTS_BUDGET_BYTES) {
+    errors.push(`AGENTS.md 体积超限：${bytes} 字节 > ${AGENTS_BUDGET_BYTES}（契约正文/标题放 docs/agents/，勿回流 AGENTS.md）`);
+  }
+  // 5. 代码引用可解析
   for (const n of codeRefs) {
     if (!flat.has(n)) errors.push(`代码引用「契约 ${n}」在 docs/agents/ 中不存在`);
   }
@@ -389,12 +421,13 @@ function collectCodeRefs() {
 
 function cmdCheck(selftest) {
   const agentsText = read(AGENTS);
+  const indexText = fs.existsSync(INDEX_FILE) ? read(INDEX_FILE) : '';
   const { flat, duplicates } = gatherFromDomainFiles();
   const codeRefs = collectCodeRefs();
 
-  let errors = checkCore(agentsText, flat, codeRefs, duplicates);
+  let errors = checkCore({ agentsText, indexText, flat, codeRefs, duplicates });
 
-  if (selftest) errors = errors.concat(runSelftest(agentsText, flat));
+  if (selftest) errors = errors.concat(runSelftest({ agentsText, indexText, flat }));
 
   const cov = `契约 ${flat.size} 条 / 领域 ${DOMAINS.length} / 代码引用 ${codeRefs.size} 个编号`;
   if (errors.length) {
@@ -403,7 +436,7 @@ function cmdCheck(selftest) {
     if (errors.length > 40) console.error(`  … 其余 ${errors.length - 40} 条省略`);
     process.exit(1);
   }
-  console.log(`[agents-md] check 通过（${cov}）。`);
+  console.log(`[agents-md] check 通过（${cov} / AGENTS.md ${Buffer.byteLength(agentsText, 'utf8')}/${AGENTS_BUDGET_BYTES} 字节）。`);
 }
 
 /** 一次性迁移保真验证：对照 .dev/agents-split-baseline.md 断言契约正文逐字节未变。 */
@@ -424,17 +457,19 @@ function cmdVerifyMigration() {
   console.log(`[agents-md] verify-migration 通过（${cov}）：契约正文与拆分前逐字节一致。`);
 }
 
-/** 合成反例：证明编号重复 / 索引漂移 / 悬空引用 / 保真都会被判红。 */
-function runSelftest(agentsText, flat) {
+/** 合成反例：证明编号重复 / 路由漂移 / INDEX 漂移 / 体积超限 / 悬空引用 / 保真都会被判红。 */
+function runSelftest(good) {
   const errs = [];
-  const dupErr = checkCore(agentsText, flat, new Set(), [{ n: 999999, a: 'a', b: 'b' }])
-    .filter((e) => e.includes('重复'));
-  if (!dupErr.length) errs.push('[selftest] 编号重复未被检出');
-  const refErr = checkCore(agentsText, flat, new Set([987654])).filter((e) => e.includes('不存在'));
-  if (!refErr.length) errs.push('[selftest] 悬空代码引用未被检出');
-  const driftErr = checkCore(agentsText.replace(/^### /m, '### X '), flat, new Set()).filter((e) => e.includes('漂移'));
-  if (!driftErr.length) errs.push('[selftest] 索引漂移未被检出');
-  const baseErr = checkFidelity(flat, '# AGENTS.md\n## 移动端无硬线\n1. **X**：y\n').filter((e) => e.includes('内容保真'));
+  const base = { ...good, codeRefs: new Set() };
+  const redFor = (label, input, needle) => {
+    if (!checkCore({ ...base, ...input }).some((e) => e.includes(needle))) errs.push(`[selftest] ${label}未被检出`);
+  };
+  redFor('编号重复', { duplicates: [{ n: 999999, a: 'a', b: 'b' }] }, '重复');
+  redFor('悬空代码引用', { codeRefs: new Set([987654]) }, '不存在');
+  redFor('路由漂移', { agentsText: good.agentsText.replace(/^- \*\*/m, '- **X') }, '路由区');
+  redFor('INDEX 漂移', { indexText: `${good.indexText}\n987654. 伪造契约\n` }, 'INDEX.md');
+  redFor('体积超限', { agentsText: good.agentsText + 'x'.repeat(AGENTS_BUDGET_BYTES) }, '体积超限');
+  const baseErr = checkFidelity(good.flat, '# AGENTS.md\n## 移动端无硬线\n1. **X**：y\n').filter((e) => e.includes('内容保真'));
   if (!baseErr.length) errs.push('[selftest] 基线保真未被检出');
   return errs;
 }

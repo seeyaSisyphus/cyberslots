@@ -10,7 +10,7 @@
  * `npm test` 是否被执行，只检查：
  *   1. 人工全量入口 `test:full` 存在且指向 scripts/test-full.mjs；
  *   2. `test` / `test:coverage` 仍保留给 CI / 发布脚本；
- *   3. docs/agents/process.md 的契约 417 与 AGENTS.md 索引区不漂移；
+ *   3. docs/agents/process.md 的契约 417 与 docs/agents/INDEX.md 标题索引不漂移；
  *   4. engine-onboard skill 的「怎么跑」区块已改用 `npm run test:full`。
  */
 import { readFileSync } from 'node:fs';
@@ -18,14 +18,10 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const INDEX_START = '<!-- agents-index:start -->';
-const INDEX_END = '<!-- agents-index:end -->';
 
-function indexRegion(agentsMd) {
-  const start = agentsMd.indexOf(INDEX_START);
-  const end = agentsMd.indexOf(INDEX_END);
-  if (start === -1 || end === -1 || end <= start) return null;
-  return agentsMd.slice(start, end);
+/** INDEX.md 是 agents-md sync 的生成物：每条契约一行 `N. 标题`。 */
+function indexHas(agentsIndex, number) {
+  return new RegExp(`^${number}\\.\\s`, 'm').test(agentsIndex);
 }
 
 function runSection(skill) {
@@ -46,7 +42,7 @@ function contractSection(doc, number) {
 }
 
 /** 纯函数：返回问题列表；空数组 = 通过。 */
-function checkPolicy({ pkg, processDoc, agentsMd, engineOnboardSkill }) {
+function checkPolicy({ pkg, processDoc, agentsIndex, engineOnboardSkill }) {
   const problems = [];
   const scripts = pkg?.scripts ?? {};
 
@@ -82,11 +78,8 @@ function checkPolicy({ pkg, processDoc, agentsMd, engineOnboardSkill }) {
     problems.push('typecheck:web 未挂载真实策略校验（只挂 --selftest 等于门禁失明）');
   }
 
-  const index = indexRegion(agentsMd);
-  if (!index) {
-    problems.push('AGENTS.md 缺少 agents-index 标记区');
-  } else if (!index.includes('417.')) {
-    problems.push('AGENTS.md 索引区缺少契约 417（运行 node scripts/agents-md.mjs sync）');
+  if (!indexHas(agentsIndex, 417)) {
+    problems.push('docs/agents/INDEX.md 缺少契约 417（运行 node scripts/agents-md.mjs sync）');
   }
 
   if (!runSection(engineOnboardSkill).includes('npm run test:full')) {
@@ -100,7 +93,7 @@ function readActual() {
   return {
     pkg: JSON.parse(readFileSync(resolve(ROOT, 'package.json'), 'utf8')),
     processDoc: readFileSync(resolve(ROOT, 'docs/agents/process.md'), 'utf8'),
-    agentsMd: readFileSync(resolve(ROOT, 'AGENTS.md'), 'utf8'),
+    agentsIndex: readFileSync(resolve(ROOT, 'docs/agents/INDEX.md'), 'utf8'),
     engineOnboardSkill: readFileSync(resolve(ROOT, '.agents/skills/engine-onboard/SKILL.md'), 'utf8'),
   };
 }
@@ -125,9 +118,9 @@ function cmdSelftest() {
     },
   };
   const goodDoc = '417. 代理默认只跑定向单测，全量按需升级；test:full 是人工全量入口。';
-  const goodAgents = `${INDEX_START}\n417. 代理默认只跑定向单测\n${INDEX_END}`;
+  const goodIndex = '## 工程流程\n417. 代理默认只跑定向单测\n';
   const goodSkill = '## 怎么跑\n\n```bash\nnpm run test:full # 全量\n```\n';
-  const good = { pkg: goodPkg, processDoc: goodDoc, agentsMd: goodAgents, engineOnboardSkill: goodSkill };
+  const good = { pkg: goodPkg, processDoc: goodDoc, agentsIndex: goodIndex, engineOnboardSkill: goodSkill };
 
   const problems = [];
   const expectOk = (label, files) => {
@@ -148,7 +141,7 @@ function cmdSelftest() {
     'test:full',
   );
   expectRed('缺契约 417', { ...good, processDoc: '416. 其它契约' }, '契约 417');
-  expectRed('索引缺 417', { ...good, agentsMd: `${INDEX_START}\n416. 其它\n${INDEX_END}` }, '索引区缺少契约 417');
+  expectRed('索引缺 417', { ...good, agentsIndex: '## 工程流程\n416. 其它\n4170. 前缀相同\n' }, 'INDEX.md 缺少契约 417');
   expectRed('skill 未改', { ...good, engineOnboardSkill: 'npm test # 全量' }, 'npm run test:full');
   expectRed('缺关键词', { ...good, processDoc: '417. 只有全量' }, '定向');
   expectRed(

@@ -14,7 +14,7 @@ description: 仅斜线命令触发（技能含 commit 动作，禁止 AI 自动�
 
 - **执行期严禁修改任何代码**：本 skill 的职责是“写文档 + 提交已有改动”。在执行本 skill 期间，严禁修改任何业务代码、配置文件、构建脚本或测试代码（如 `src/**`、`mobile/src/**`、`scripts/**` 等）。
 - **严禁借口加注释改代码**：严禁借由“加代码注释防缺陷复发”、“顺手修 bug”、“重构格式”等任何借口动代码！所有代码文件在此阶段一律**只读**。代码改动与验证必须在进入本 skill 前已全部就绪。
-- **允许修改的文件白名单**：执行本 skill 期间**仅允许新建/编辑 `docs/features/**`（功能列表、changelog、模块文档）、`docs/bug-patterns/**`（纯代码 bug 避坑模式库）以及确需沉淀规范时的 `docs/agents/*.md` 与根目录 `AGENTS.md` 索引区**。除此以外的文件绝对禁止修改！
+- **允许修改的文件白名单**：执行本 skill 期间**仅允许新建/编辑 `docs/features/**`（功能列表、changelog、模块文档）、`docs/bug-patterns/**`（纯代码 bug 避坑模式库）以及确需沉淀规范时的 `docs/agents/*.md`（含 `agents-md sync` 生成的 `docs/agents/INDEX.md`）**。根目录 `AGENTS.md` 只剩核心规则 + 脚本生成的领域路由，**本 skill 禁止修改**。除此以外的文件绝对禁止修改！
 - **严禁包含任何敏感凭据与 IP 地址（绝对安全红线）**：文档、示例代码、配置说明、命令、测试记录、沉淀规范及 commit 提交信息中**绝对严禁出现任何真实的或形式上的 API Key、password、token、Secret、真实 IP 地址（公网/内网/局域网真实 IP）、密钥、密码等敏感信息**！凡需展示接口调用、环境变量、网络配置或测试示例，一律使用标准占位符（如 `<API_KEY>`、`<PASSWORD>`、`<SERVER_IP>`、`your-token`，或保留示例 IP/本地回环如 `127.0.0.1`、`localhost`）严格脱敏，绝不泄漏真实网络资产。
 
 ## 工作区与目标文档（先读这些）
@@ -51,7 +51,7 @@ description: 仅斜线命令触发（技能含 commit 动作，禁止 AI 自动�
 - **严禁修改代码与添加代码注释**：
   本 skill 处于文档维护与提交阶段，**严格禁止修改代码，亦禁止在代码中追加注释**。所有代码改动必须在进入本 skill 前已就绪，此阶段代码绝对只读！
 - **研发与设计规范沉淀（写进 `docs/agents/<域>.md`）**：
-  根 `AGENTS.md` 已瘦身为「核心 + 规则索引」，契约正文按领域拆分在 `docs/agents/*.md`（mobile / race / engine / session / remote / worktree / browser-computer / ui / process）。若所修 bug 或设计收口涉及**研发规范、设计规范、全局共性或多模块通用约束**（如样式去硬线、对齐公理、状态映射规则、高频避坑约定），用**精简准确的 2-3 句话**作为一条编号契约追加到**对应领域文件**的 `## 契约` 节末尾（编号取当前最大 +1，全局唯一）；随后运行 `node scripts/agents-md.mjs sync` 重生成 `AGENTS.md` 索引区（**勿手改索引标记区**）。**必须保持简洁精练**，严禁废话、严控篇幅、杜绝冗长。
+  根 `AGENTS.md` 已瘦身为「核心 + 领域路由」（每次请求全量注入，`agents-md check` 守 ≤ 32000 字节），契约正文按领域拆分在 `docs/agents/*.md`（mobile / race / engine / session / remote / worktree / browser-computer / ui / process），全量契约标题索引在 `docs/agents/INDEX.md`（sync 生成物）。若所修 bug 或设计收口涉及**研发规范、设计规范、全局共性或多模块通用约束**（如样式去硬线、对齐公理、状态映射规则、高频避坑约定），用**精简准确的 2-3 句话**作为一条编号契约追加到**对应领域文件**的 `## 契约` 节末尾（编号取当前最大 +1，全局唯一）；随后运行 `node scripts/agents-md.mjs sync` 重生成 `docs/agents/INDEX.md`，再跑 `node scripts/agents-md.mjs check` 确认通过；第四步 commit 时把领域文件与 `docs/agents/INDEX.md` 一并精确 `git add`。**严禁把契约正文或标题写进 `AGENTS.md`**，`INDEX.md` 与 `AGENTS.md` 标记区均为生成物、勿手改。**必须保持简洁精练**，严禁废话、严控篇幅、杜绝冗长。
 
 ### 纯代码 bug 的避坑记录（Bug Pattern Registry，强制）
 
@@ -154,8 +154,8 @@ git commit -m "feat(chat): ..."
 - [ ] `docs/bug-patterns/index.md` 活跃行 ≤30、无重复根因、无敏感信息
 - [ ] 文档范围未越界：只写了本对话的内容与本对话做出的修改（未替其他对话补写/重写、未顺手校正范围外文档）
 - [ ] 已核对最新代码：本对话所改功能未被后续对话更新就按本对话现状写；已被更新则以**最新代码**描述；已被回退/删除（干掉）则不写该功能并按最新代码清掉失效描述（勿按过时改动写）
-- [ ] 【核心禁令】执行本 skill 期间未修改任何代码文件（含源码、脚本、配置，未在代码中添加注释），严格只编写了文档（docs/ 与 AGENTS.md 索引区）
-- [ ] 若涉及研发/设计规范或全局共性约定，已用精练准确语言沉淀进 `docs/agents/<域>.md` 并跑 `agents-md.mjs sync`（保持简洁精练、严禁冗长废话）
+- [ ] 【核心禁令】执行本 skill 期间未修改任何代码文件（含源码、脚本、配置，未在代码中添加注释），严格只编写了 `docs/` 下的文档，根 `AGENTS.md` 未改动
+- [ ] 若涉及研发/设计规范或全局共性约定，已用精练准确语言沉淀进 `docs/agents/<域>.md` 并跑 `agents-md.mjs sync` + `agents-md.mjs check`（INDEX.md 无漂移、契约未回流 AGENTS.md，INDEX.md 已随领域文件一并提交；保持简洁精练、严禁冗长废话）
 - [ ] `> 最后更新：` 行日期与摘要已更新
 - [ ] 源码 + 文档已一起 commit，提交信息风格对齐，未 push
 - [ ] commit 流程未使用 `git stash` / `git checkout .` / `git reset --hard` / `git add .`——只 `git add <具体文件>`

@@ -1,5 +1,17 @@
 # 更新记录
 
+> 🆕 **2026-11-05 追加（AGENTS.md 二次瘦身 —— 全量契约标题索引外移 `docs/agents/INDEX.md` · AGENTS.md 只留 9 行领域路由 · 32KB 体积门禁，工程门禁补齐 / 注入面收口，详见 [index.md](index.md) 与 [04-features/04-323-agents-md-domain-split-and-title-index.md](04-features/04-323-agents-md-domain-split-and-title-index.md) 同日条目）**：用户附 Kimi Code 截图（`AGENTS.md total 45.8 KB exceeds the recommended 32 KB`）问「如何瘦身而不影响执行效果、约束效果」，随后要求 `doc` / `doc-and-commit` 跟着改。核对确认：**47,175 字节中 35,687 字节（76%）是 502 条契约标题清单**，索引之后的核心规则仅 10,733 字节——光压核心散文到不了 32KB 以内；而**标题本身不约束行为**（契约正文早在 `docs/agents/*.md`、本就不注入上下文），标题清单在注入区的唯一价值是「提示有哪些相关契约」，按**改动面**路由（模型总知道自己改哪些文件）比按标题关键词回忆更可靠。落地：
+> - **① 索引外移（`scripts/agents-md.mjs`）** —— `buildIndex` 拆成 `buildFullIndex`（写 `docs/agents/INDEX.md`，502 条标题逐条保留、一字不减）与 `buildRoutes`（写 AGENTS.md 标记区）；`sync` 同时重生成两者，`check` 分别校验漂移。
+> - **② AGENTS.md 改为 9 行领域路由** —— 每领域一行「领域 → 文件：按改动面写的命中条件」（如 `src/main/engine/**` → `engine.md`、渲染层视觉 → `ui.md`），**行内不带契约条数**：新增契约只重写 `INDEX.md`、AGENTS.md 不动，减少多会话并发冲突；标记区内另写查找方式（按关键词查 `INDEX.md` → 领域文件搜 `^N\. \*\*` 读正文）。
+> - **③ 体积棘轮** —— `check` 新增 `AGENTS.md ≤ 32000` 字节硬门禁（超限判红并提示「契约勿回流」），`--selftest` 补「路由漂移 / INDEX 漂移 / 超体积」三类反例。
+> - **④ `scripts/test-policy-guard.mjs` 迁移** —— 契约 417 的索引断言从 AGENTS.md 改到 `INDEX.md`，并用 `^417\.\s` 正则避免 `4170.` 前缀误命中。
+> - **⑤ 两个 skill 同步（`.agents/skills/doc`、`doc-and-commit`）** —— 白名单去掉根 `AGENTS.md`（**禁止把契约写回去**），沉淀流程改为「领域文件追加 → `agents-md.mjs sync` → `check`」；`doc-and-commit` 提交时把 `INDEX.md` 与领域文件一并精确 `git add`。
+> - **关键文件**：`AGENTS.md`、`docs/agents/INDEX.md`（新增）、`docs/agents/*.md`（文件头一行）、`scripts/agents-md.mjs`、`scripts/test-policy-guard.mjs`、`.agents/skills/doc/SKILL.md`、`.agents/skills/doc-and-commit/SKILL.md`、`docs/agents/process.md`（契约 519）。
+> - **⑥ 验证** —— `node scripts/agents-md.mjs check --selftest` 通过（503 条契约 / 235 个代码引用编号 / **AGENTS.md 14,052 / 32,000 字节**）；标题零丢失：`git show HEAD:AGENTS.md` 索引区标题与 `INDEX.md` 逐条比对 → **502 条完全一致**；`test-policy-guard` 真校验 + `--selftest`、`verify-artifacts` 通过；`scope:check` 本任务 15 文件零越界；按契约 417 **未跑全量**（工作区另有其他对话 73 个未提交改动）。**待用户实测**：Kimi Code 新开对话不再出现 32 KB 提示；让它改移动端界面时按路由主动打开 `mobile.md` / `ui.md`。
+> - **行为口诀**：**「正文在领域文件，标题在 INDEX，AGENTS 只指路；指路不许写正文，超 32KB 就红」**。
+>
+> 最后更新：2026-11-05（**AGENTS.md 二次瘦身** —— 标题索引外移 INDEX.md · 9 行领域路由 · 32KB 体积门禁 · 502 条标题零丢失，待用户实测）
+
 > 🆕 **2026-11-05 追加（赛马角色配置面双端收口 —— 桌面四份角色行合一 · 执行者 dsh 模式建会话前可调 · 移动端三面统一分组卡，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 同日条目）**：用户先问「赛马里调整角色为何不是复用的新建赛马时角色选择器组件？双端都是」，随后指出「我 builder 都没开始呢，应该可以调整 dsh 模式的啊」。核对确认属**功能设计遗漏 / 交互收口**：①桌面发令（`RaceSetup`）、调整角色（`RoleTuneDialog`）、设置默认（`SettingsRace`）与发令内 AI 初审行各自手写同构行，列宽漂成 72 / 88 / 110px、角色名前有无引擎微标也不一致，契约 261 的「主行四维同构」只能靠文字纪律兜；②调整角色自始未提供 dsh 模式（`agentPreset`）控件，而 preset 是**建会话参数**（`createRaceRole` 逐字段透传），执行者会话尚未创建时本可安全调整；③移动端虽已共用 `RaceRoleConfigList`，但发令面 `variant="cards"`、调整面 `grouped`，同一组件两套外观。落地：
 > - **① 桌面角色行唯一实现（`src/renderer/src/components/race/RaceRoleRows.tsx`）** —— 新增 `RACE_ROLE_GRID`（88px / 1fr / 1.4fr / 96px）+ `RaceRoleColumns` + `RaceRoleRows`，发令主表、发令 AI 初审行、设置默认主表与预审行、调整角色弹窗五处调用点全部接入，旧内联实现同批删除；`mode`（`concrete` / `followDefault`）表达「是否物化默认值」，`builderPresetEditable` 表达模式可改性，`meta` / `variant` / `rowDataAttr` 承载环节徽标与外观档；角色行统一带引擎微标。
 > - **② preset 可调判据（双端同源）** —— 门控 = `!race.sessions.builder`：会话未创建时渲染可切换的标准 / 极简分段；已创建转只读锁形并**如实展示当前模式**（桌面 `agentPresetLocked`、移动端新增 `raceDshPresetSessionLockedWhy` ⓘ）。锁定态换引擎往返（dsh→codex→dsh）不再把 minimal 重置成 standard。
