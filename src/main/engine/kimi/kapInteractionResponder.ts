@@ -2,8 +2,8 @@
  * interaction 应答（审批 / 提问 / 失败归类）的搬运叶子。
  *
  * 只保留与协议无关的编排：POST 成功才收卡、失败按错误码归类（契约 496）并
- * 决定保留/收卡/提示。宿主注入 post/notice/audit/resolve 与当前会话的
- * interaction 轴，适配器保留同名 private shim。
+ * 决定保留/收卡/提示。宿主注入 post/notice/audit/resolve 与当前会话 id，
+ * 适配器保留同名 private shim。
  */
 
 import { L } from '../../i18n';
@@ -14,8 +14,8 @@ import { buildApprovalBody, classifyInteractionError } from './kapInteractionWir
 type Json = Record<string, unknown>;
 
 export interface KapInteractionResponderHost {
-  /** 当前会话 id 与 interaction 轴（legacy vs interaction）。 */
-  session(): { sessionId: string; interaction: boolean };
+  /** 当前会话 id（kimi-code 2.5.0 起只有 interaction 应答面）。 */
+  session(): { sessionId: string };
   /** POST 已鉴权 REST；失败原样抛出（由 interactionError 归类）。 */
   post(path: string, body: Json): Promise<unknown>;
   /** 推一条用户可见 system.notice（已是本地化文案）。 */
@@ -33,14 +33,7 @@ export class KapInteractionResponder {
     input: { optionId?: string | string[]; note?: string; selectedLabel?: string },
   ): void {
     const body = buildApprovalBody(input);
-    const { sessionId, interaction } = this.host.session();
-    if (!interaction) {
-      const { kind: _kind, ...legacy } = body;
-      void this.host
-        .post(`/sessions/${sessionId}/approvals/${requestId}`, legacy)
-        .catch((err) => this.interactionError(requestId, err));
-      return;
-    }
+    const { sessionId } = this.host.session();
     void this.host
       .post(`/sessions/${sessionId}/interactions/${requestId}`, body)
       .then(() => this.host.resolve(requestId))
@@ -48,17 +41,10 @@ export class KapInteractionResponder {
   }
 
   respondQuestion(qid: string, body: Json): void {
-    const { sessionId, interaction } = this.host.session();
-    if (interaction) {
-      void this.host
-        .post(`/sessions/${sessionId}/interactions/${qid}`, body)
-        .then(() => this.host.resolve(qid))
-        .catch((err) => this.interactionError(qid, err));
-      return;
-    }
-    const { kind: _kind, ...legacy } = body;
+    const { sessionId } = this.host.session();
     void this.host
-      .post(`/sessions/${sessionId}/questions/${qid}`, legacy)
+      .post(`/sessions/${sessionId}/interactions/${qid}`, body)
+      .then(() => this.host.resolve(qid))
       .catch((err) => this.interactionError(qid, err));
   }
 

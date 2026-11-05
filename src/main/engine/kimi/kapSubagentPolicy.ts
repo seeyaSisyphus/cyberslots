@@ -23,7 +23,6 @@ export type KapSubagentReason =
   | 'background-child'
   | 'swarm-member'
   | 'nested'
-  | 'legacy-no-parent'
   | 'parent-taken'
   | 'no-ref';
 
@@ -44,7 +43,6 @@ export interface KapSubagentPolicyInput {
   swarmIndex?: number;
   parentCardTaken: boolean;
   knownParentTool: boolean;
-  legacy: boolean;
 }
 
 export interface KapSubagentPolicyResult {
@@ -101,8 +99,7 @@ function parentToolId(input: KapSubagentPolicyInput): string | undefined {
 /**
  * 五类边界。判定顺序固定：swarm → 无父 ref → 父卡已占 → 嵌套 → 前台/后台归并。
  *
- * `legacy` 只表示旧引擎线；它在有父工具调用时保留既有 adopt 行为，不能因为
- * 没有 parentFrameAgentId 就降级成独立卡（171 例回归）。
+ * 2.5 只有 transcript 线：父帧 `agentRefs` 是唯一权威，不再有旧引擎 fallback。
  */
 export function decideSubagentPlacement(input: KapSubagentPolicyInput): KapSubagentPolicyResult {
   const agentId = asText(input.agentId);
@@ -127,27 +124,13 @@ export function decideSubagentPlacement(input: KapSubagentPolicyInput): KapSubag
     reason,
   });
 
-  // swarmIndex 在旧引擎线是唯一可用的成员信号；保留旧行为（v2 只认 agentRefs.role）。
-  if (input.swarmRole === 'member' || (input.legacy && input.swarmIndex !== undefined)) {
-    return independent('swarm-member');
-  }
+  // v2 以 `agentRefs.role` 为准；`swarmIndex` 在场同样是成员信号。
+  if (input.swarmRole === 'member' || input.swarmIndex !== undefined) return independent('swarm-member');
 
   const parentId = parentToolId(input);
   const parentInMain =
-    input.parentInMainTimeline ?? input.parentFrameAgentId === 'main';
-  if (input.legacy) {
-    if (parentId === undefined || !input.knownParentTool) return independent('legacy-no-parent');
-    if (input.parentCardTaken) return independent('parent-taken');
-    return {
-      ...base,
-      placement: 'merge-parent',
-      toolCallId: parentId,
-      runInBackground: input.taskDetached === true,
-      parentToolCallId: parentId,
-      reason: input.taskDetached === true ? 'background-child' : 'foreground-child',
-    };
-  }
-
+    input.parentInMainTimeline ??
+    (input.parentFrameAgentId === undefined ? true : input.parentFrameAgentId === 'main');
   if (parentId === undefined || !input.knownParentTool) {
     const nestedParent =
       input.parentFrameAgentId !== undefined

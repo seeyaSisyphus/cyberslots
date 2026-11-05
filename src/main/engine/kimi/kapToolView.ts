@@ -1,7 +1,7 @@
 /**
- * legacy（KAP 2.3.x）工具卡展示纯函数 — 从 KimiKapAdapter 原样下沉。
+ * KAP 工具卡展示纯函数 — 从 KimiKapAdapter 原样下沉。
  *
- * 这里的 4000 字截断只服务 legacy 路径；v2 数据层全文走 kapCommon.stringifyOutputFull。
+ * 2.5 transcript 是数据层全文；展示层只做结构化投影，不做 4000 截断。
  * `displayView` 刻意留在 adapter：它是 `captureTaskPrompt` 的唯一真实调用点，
  * 搬走会丢掉子代理任务卡的源码证据（契约 189 / capability parity）。
  */
@@ -12,18 +12,6 @@ import { L } from '../../i18n';
 import { asRecord } from './kapCommon';
 
 type Json = Record<string, unknown>;
-
-/** legacy 工具输出摘录：字符串/JSON 均 4000 字符封顶（v2 禁用本函数）。 */
-export function stringifyOutput(output: unknown): string | undefined {
-  if (output == null) return undefined;
-  if (typeof output === 'string') return output.length > 4000 ? `${output.slice(0, 4000)}…` : output;
-  try {
-    const s = JSON.stringify(output);
-    return s.length > 4000 ? `${s.slice(0, 4000)}…` : s;
-  } catch {
-    return String(output);
-  }
-}
 
 /** TodoList display → 计划面板条目（done→completed，未知状态安全回落 pending）。 */
 export function mapTodoEntries(raw: unknown): PlanEntry[] | undefined {

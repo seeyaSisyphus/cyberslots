@@ -12,7 +12,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
 import type { AddressInfo } from 'node:net';
 
-import type { EngineEvent, PermissionMode } from '@shared/types';
+import { ASK_BACK_OPTION_ID, type EngineEvent, type PermissionMode } from '@shared/types';
 import { compatAudit } from '../compatAudit';
 import { KapApiError, KimiKapAdapter, mapKapPerm, mapModeToKap } from './KimiKapAdapter';
 import type { KapServerHost } from './KapServerHost';
@@ -645,26 +645,25 @@ describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
     await adapter.dispose();
   });
 
-  it('★ 事件流确证丢失（冷订阅重试耗尽）→ 在途子代理卡收 canceled；迟到终态仍能翻 completed（对抗评审主2）', async () => {
+  it('★ 冷订阅 not_found 重试耗尽 → 子代理卡收 canceled + 会话终止；迟到终态不再复活（2.5 口径）', async () => {
     const { adapter, as, events } = makeEventAdapter();
     as.onEvent('subagent.spawned', { subagentId: 'sa-x', subagentName: 'coder', description: '慢活', runInBackground: true });
     as.onEvent('assistant.delta', { agentId: 'sa-x', delta: '在跑' });
-    // 模拟「订阅重试耗尽」（`subscribeRetries >= 3`）：此刻事件流已确证回不来。
-    // `ws` 必须为真值 —— 恢复路径的第一道守卫是 `!this.ws` 早退。
-    const internals = as as unknown as { subscribeRetries: number; ws: unknown; recoverColdSubscription(): Promise<void> };
+    // 2.5：not_found 两次即终止；`ws` 必须为真值 —— 恢复路径第一道守卫是 `!this.ws`。
+    const internals = as as unknown as { subscribeRetries: number; ws: unknown; terminatedByEngine: boolean; recoverColdSubscription(): Promise<void> };
     internals.ws = { readyState: 1, OPEN: 1, send: () => undefined };
-    internals.subscribeRetries = 3;
+    internals.subscribeRetries = 2;
     await internals.recoverColdSubscription();
     const cards = () => upserts(events).filter((e) => e.toolCallId === 'subagent:sa-x');
     const canceled = cards().at(-1)!;
     expect(canceled.status).toBe('canceled');
     expect(canceled.content?.text).toContain('事件流已断开');
     expect(canceled.content?.background).toBe(false);
-    // 迟到终态仍能把它收成 completed（cancelOpenSubagentCards 刻意不删视图）
+    expect(internals.terminatedByEngine).toBe(true);
+    expect(events.some((e) => e.type === 'error' && e.message.includes('会话'))).toBe(true);
+    // 终止后迟到终态不再复活（旧实现会翻 completed；2.5 以会话不存在为权威）。
     as.onEvent('subagent.completed', { subagentId: 'sa-x', resultSummary: '晚到的结果' });
-    const done = cards().at(-1)!;
-    expect(done.status).toBe('completed');
-    expect(done.content?.text).toContain('晚到的结果');
+    expect(cards().at(-1)?.status).toBe('canceled');
     // 幂等：重复进入恢复路径不重发 canceled 帧
     await internals.recoverColdSubscription();
     expect(cards().filter((e) => e.status === 'canceled')).toHaveLength(1);
@@ -733,16 +732,12 @@ describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
  * ② terminated 下溢补偿（alive 已为 0 不减、不变负，pending 照加）；③ turn.ended
  * 各发射点带 backgroundPending 快照；④ 引擎自发回合（bgTurn / compact 同族）开始
  * 消费 pendingCont（护 0）；⑤ 30s 无人认领兜底清零 + timeout 事件（fake timers）；
- * ⑥ 归零判据换代化（2026-10-08）：首次附着 / ack 判出换代（epoch 不同或缺 epoch
- * 保守）/ resync_required 断档才归零广播 reset —— 同 epoch 干净续订保留计数
- *（纯抖动重连不再清零活性账本，防后台任务在跑时被空闲回收误杀）。
+ * ⑥ kimi-code 2.5.0 起不再有 legacy 游标 ack；账本只在 server 换代时由
+ * `drainLedgerForGeneration` 归零，普通重连保留计数。
  */
 type BgInternals = EventInternals & {
-  resetBackgroundLedger(): void;
-  onAckFrame(p: Json): void;
+  drainLedgerForGeneration(): void;
   onWsMessage(msg: Json): void;
-  lastSeq: number;
-  epoch: string | undefined;
   towerMembers: Map<string, boolean>;
 };
 
@@ -1060,11 +1055,11 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
 
   it('rail 明细：换代 reset 同批清空；无明细时不发空 reset', async () => {
     const { adapter, as, events } = makeBgAdapter();
-    as.resetBackgroundLedger();
+    as.drainLedgerForGeneration();
     expect(detailResets(events)).toHaveLength(0);
 
     as.onEvent('background.task.started', { info: { ...taskInfo, taskId: 'bash-3' } });
-    as.resetBackgroundLedger();
+    as.drainLedgerForGeneration();
     expect(detailResets(events)).toHaveLength(1);
 
     // reset 后迟到的终态不再结算（明细已随账本清空，不留幽灵可展开项）。
@@ -1157,80 +1152,12 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
     }
   });
 
-  it('（重）连握手归零账本并广播 reset 自愈', async () => {
+  it('换代 drain 归零账本并广播 reset 自愈', async () => {
     const { adapter, as, events } = makeBgAdapter();
     as.onEvent('background.task.started', { info: taskInfo });
-    as.resetBackgroundLedger();
+    as.drainLedgerForGeneration();
     const seq = bgStatuses(events);
     expect(seq.at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
-    await adapter.dispose();
-  });
-
-  it('同 epoch 干净续订：游标 ack 不归零，活性计数保留（纯抖动重连不再清零）', async () => {
-    // 2026-10-08 事故锚点：旧实现 ws.on('open') 无条件归零 —— 后台任务在跑时
-    // 一次抖动重连就把活性计数清零，主对话回 idle 后被空闲回收树杀。
-    const { adapter, as, events } = makeBgAdapter();
-    as.onEvent('background.task.started', { info: taskInfo });
-    as.lastSeq = 100;
-    as.epoch = 'E1';
-    as.onAckFrame({ cursors: { 'sess-1': { seq: 100, epoch: 'E1' } }, accepted: ['sess-1'] });
-    expect(bgStatuses(events).map((e) => e.change)).toEqual(['started']);
-    await adapter.dispose();
-  });
-
-  it('换代续订（ack 游标 epoch ≠ 既有 epoch）：归零广播 reset，塔成员台账同判据迁移', async () => {
-    const { adapter, as, events } = makeBgAdapter();
-    as.onEvent('background.task.started', { info: taskInfo });
-    as.towerMembers.set('worker-1', true);
-    as.lastSeq = 100;
-    as.epoch = 'E1';
-    as.onAckFrame({ cursors: { 'sess-1': { seq: 100, epoch: 'E2' } }, accepted: ['sess-1'] });
-    expect(bgStatuses(events).map((e) => e.change)).toEqual(['started', 'reset']);
-    // 塔成员台账随账本一并归零并广播（旧计数不再可信）。
-    expect(as.towerMembers.size).toBe(0);
-    const tm = events.filter((e) => e.type === 'tower.members');
-    expect(tm.length).toBeGreaterThan(0);
-    await adapter.dispose();
-  });
-
-  it('续订 ack 缺游标 / 缺 epoch（老服务端说不清代际）：保守归零', async () => {
-    // 缺整个游标。
-    const first = makeBgAdapter();
-    first.as.onEvent('background.task.started', { info: taskInfo });
-    first.as.lastSeq = 100;
-    first.as.epoch = 'E1';
-    first.as.onAckFrame({ accepted: ['sess-1'] });
-    expect(bgStatuses(first.events).map((e) => e.change)).toEqual(['started', 'reset']);
-    await first.adapter.dispose();
-    // 游标在但无 epoch 键。
-    const second = makeBgAdapter();
-    second.as.onEvent('background.task.started', { info: taskInfo });
-    second.as.lastSeq = 100;
-    second.as.epoch = 'E1';
-    second.as.onAckFrame({ cursors: { 'sess-1': { seq: 100 } }, accepted: ['sess-1'] });
-    expect(bgStatuses(second.events).map((e) => e.change)).toEqual(['started', 'reset']);
-    await second.adapter.dispose();
-  });
-
-  it('首次附着 ack：采纳服务端游标并归零广播（清镜像残留）', async () => {
-    const { adapter, as, events } = makeBgAdapter();
-    expect(as.lastSeq).toBe(0);
-    as.onAckFrame({ cursors: { 'sess-1': { seq: 42, epoch: 'E1' } }, accepted: ['sess-1'] });
-    expect(as.lastSeq).toBe(42);
-    expect(as.epoch).toBe('E1');
-    expect(bgStatuses(events).map((e) => e.change)).toEqual(['reset']);
-    await adapter.dispose();
-  });
-
-  it('resync_required（durable 断档不可重放）：账本归零广播 + 游标对齐', async () => {
-    const { adapter, as, events } = makeBgAdapter();
-    as.onEvent('background.task.started', { info: taskInfo });
-    as.lastSeq = 100;
-    as.epoch = 'E1';
-    as.onWsMessage({ type: 'resync_required', payload: { current_seq: 120, epoch: 'E2' } });
-    expect(bgStatuses(events).map((e) => e.change)).toEqual(['started', 'reset']);
-    expect(as.lastSeq).toBe(120);
-    expect(as.epoch).toBe('E2');
     await adapter.dispose();
   });
 });
@@ -1604,7 +1531,7 @@ describe('KimiKapAdapter plan_review 计划全文（无人值守）', () => {
     // 无 plan_exit 挂起提问 → 带 id 会让手机端合成一张永不可答的评审卡。
     expect(docs[0]!.questionRequestId).toBeUndefined();
     // 自动批准照旧（防角色会话死锁），且不出审批卡。
-    expect(calls.some((c) => c.path === '/sessions/sess-1/approvals/ap-1' && c.body?.decision === 'approved')).toBe(true);
+    expect(calls.some((c) => c.path === '/sessions/sess-1/interactions/ap-1' && c.body?.decision === 'approved')).toBe(true);
     expect(events.some((e) => e.type === 'permission.request')).toBe(false);
     await adapter.dispose();
   });
@@ -1620,7 +1547,7 @@ describe('KimiKapAdapter plan_review 计划全文（无人值守）', () => {
     const internals = as as unknown as { api: (m: string, p: string, b?: Json) => Promise<unknown> };
     const origApi = internals.api;
     internals.api = async (m, p, b) => {
-      if (p.includes('/approvals/')) seq.push('approve');
+      if (p.includes('/interactions/')) seq.push('approve');
       return origApi(m, p, b);
     };
     const origPush = events.push.bind(events);
@@ -1642,7 +1569,7 @@ describe('KimiKapAdapter plan_review 计划全文（无人值守）', () => {
       tool_input_display: { kind: 'command', command: 'rg -n scroll mobile/src' },
     });
     expect(events.some((e) => e.type === 'plan.document')).toBe(false);
-    expect(calls.some((c) => c.path === '/sessions/sess-1/approvals/ap-2')).toBe(true);
+    expect(calls.some((c) => c.path === '/sessions/sess-1/interactions/ap-2')).toBe(true);
     await adapter.dispose();
   });
 
@@ -1661,15 +1588,15 @@ describe('KimiKapAdapter plan_review 计划全文（无人值守）', () => {
     if (!req) throw new Error('missing permission request');
     adapter.answerPermission(req.requestId, 'reject', '请把第二步拆细一点');
     await new Promise((r) => setTimeout(r, 0));
-    const call = calls.find((c) => c.path.includes('/approvals/'));
-    expect(call?.body).toEqual({ decision: 'rejected', feedback: '请把第二步拆细一点' });
+    const call = calls.find((c) => c.path.includes('/interactions/'));
+    expect(call?.body).toEqual({ kind: 'approval', decision: 'rejected', feedback: '请把第二步拆细一点' });
     // 无批注的普通拒绝仍是不带 feedback 的原形（引擎据此 stopTurn）。
     as.surfaceApproval({ ...planItem, approval_id: 'ap-note-empty' });
     const req2 = events.filter((e): e is Extract<EngineEvent, { type: 'permission.request' }> => e.type === 'permission.request')[1];
     adapter.answerPermission(req2!.requestId, 'reject');
     await new Promise((r) => setTimeout(r, 0));
-    const call2 = calls.filter((c) => c.path.includes('/approvals/')).at(-1);
-    expect(call2?.body).toEqual({ decision: 'rejected' });
+    const call2 = calls.filter((c) => c.path.includes('/interactions/')).at(-1);
+    expect(call2?.body).toEqual({ kind: 'approval', decision: 'rejected' });
     await adapter.dispose();
   });
 
@@ -1708,7 +1635,7 @@ describe('KimiKapAdapter plan_review 计划全文（无人值守）', () => {
     ]);
     adapter.answerPermission(req!.requestId, 'plan:1');
     await new Promise((r) => setTimeout(r, 0));
-    expect(calls.find((c) => c.path.includes('/approvals/'))?.body).toEqual({ decision: 'approved', selected_label: ' 方案 B  ' });
+    expect(calls.find((c) => c.path.includes('/interactions/'))?.body).toEqual({ kind: 'approval', decision: 'approved', selected_label: ' 方案 B  ' });
     await adapter.dispose();
   });
 
@@ -1745,7 +1672,7 @@ describe('KimiKapAdapter plan_review 计划全文（无人值守）', () => {
       },
     });
     expect(events.some((e) => e.type === 'plan.document')).toBe(true);
-    expect(calls.find((c) => c.path.includes('/approvals/'))?.body).toEqual({ decision: 'approved', selected_label: '方案 B (Recommended)' });
+    expect(calls.find((c) => c.path.includes('/interactions/'))?.body).toEqual({ kind: 'approval', decision: 'approved', selected_label: '方案 B (Recommended)' });
     calls.length = 0;
     as.syncModeFromEngine({ plan: false });
     expect(calls).toHaveLength(0);
@@ -1811,7 +1738,7 @@ describe('KimiKapAdapter 权限档热切放行在途审批', () => {
     events.length = 0;
     await adapter.setMode('yolo');
     expect(
-      calls.some((c) => c.path === '/sessions/sess-1/approvals/ap-shell' && c.body?.decision === 'approved'),
+      calls.some((c) => c.path === '/sessions/sess-1/interactions/ap-shell' && c.body?.decision === 'approved'),
     ).toBe(true);
     const resolved = events.filter(
       (e): e is Extract<EngineEvent, { type: 'permission.resolved' }> => e.type === 'permission.resolved',
@@ -1826,7 +1753,7 @@ describe('KimiKapAdapter 权限档热切放行在途审批', () => {
     events.length = 0;
     await adapter.setMode('auto');
     expect(
-      calls.some((c) => c.path === '/sessions/sess-1/approvals/ap-shell' && c.body?.decision === 'approved'),
+      calls.some((c) => c.path === '/sessions/sess-1/interactions/ap-shell' && c.body?.decision === 'approved'),
     ).toBe(true);
     await adapter.dispose();
   });
@@ -1848,7 +1775,7 @@ describe('KimiKapAdapter 权限档热切放行在途审批', () => {
     });
     events.length = 0;
     await adapter.setMode('yolo');
-    const approve = calls.find((c) => c.path === '/sessions/sess-1/approvals/ap-plan');
+    const approve = calls.find((c) => c.path === '/sessions/sess-1/interactions/ap-plan');
     expect(approve?.body?.decision).toBe('approved');
     expect(approve?.body?.selected_label).toBe('方案 B (Recommended)');
     await adapter.dispose();
@@ -1864,7 +1791,7 @@ describe('KimiKapAdapter 权限档热切放行在途审批', () => {
       expect(reqs).toHaveLength(1);
       expect(reqs[0]!.requestId).toBe('ap-shell');
       // 不得静默自动批准（否则绕过引擎侧危险命令守卫）。
-      expect(calls.some((c) => c.path.includes('/approvals/'))).toBe(false);
+      expect(calls.some((c) => c.path.includes('/interactions/'))).toBe(false);
       await adapter.dispose();
     }
   });
@@ -2235,43 +2162,6 @@ describe('实测漂移集：不再落 unknown-event（compat-audit 对齐锚点�
   });
 });
 
-describe('交互推送通道（event.approval.requested / event.question.requested）', () => {
-  it('审批推送：载荷与 REST 列表项同形 → 直接出审批卡，不必再拉一次列表', async () => {
-    const { adapter, as, events } = makeEventAdapter();
-    // 拉取路径（api）必须一次都不走：推送的「快一拍」收益不能被回落吃掉。
-    const apiSpy = vi.fn(async () => ({}));
-    as.api = apiSpy;
-    as.onEvent('event.approval.requested', {
-      approval_id: 'ap-1',
-      tool_name: 'Bash',
-      action: 'run',
-      tool_call_id: 'tc-9',
-      tool_input_display: { kind: 'command', command: 'rm -rf /tmp/x' },
-    });
-
-    const req = events.find((e) => e.type === 'permission.request') as { requestId?: string; title?: string; toolCallId?: string };
-    expect(req?.requestId).toBe('ap-1');
-    expect(req?.toolCallId).toBe('tc-9');
-    expect(req?.title).toContain('Bash');
-    expect(apiSpy).not.toHaveBeenCalled();
-    await adapter.dispose();
-  });
-
-  it('提问推送：按 question_id 出逐问卡；重复推送幂等（不重复出卡）', async () => {
-    const { adapter, as, events } = makeEventAdapter();
-    const payload = {
-      question_id: 'q-1',
-      questions: [{ id: 'q0', question: '选哪个？', options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }] }],
-    };
-    as.onEvent('event.question.requested', payload);
-    as.onEvent('event.question.requested', payload);
-
-    const asks = events.filter((e) => e.type === 'permission.request' && (e as { isQuestion?: boolean }).isQuestion === true);
-    expect(asks).toHaveLength(1);
-    await adapter.dispose();
-  });
-});
-
 describe('子代理第三终态：subagent.cancelled', () => {
   it('取消 → 卡收敛为 canceled（此前漏收会让卡永远停在 in_progress）', async () => {
     const { adapter, as, events } = makeEventAdapter();
@@ -2285,26 +2175,6 @@ describe('子代理第三终态：subagent.cancelled', () => {
 
     const card = upserts(events).filter((e) => e.toolCallId === 'subagent:sa-c1').at(-1);
     expect(card?.status).toBe('canceled');
-    await adapter.dispose();
-  });
-});
-
-describe('agent.status.updated 的 awaiting_approval 相位', () => {
-  it('相位片段只当「有审批在等」的信号去拉全量列表 —— 不拿它出卡', async () => {
-    // phase.approval 只有 {approvalId, toolCallId}（引擎 legacyStatus.ts），
-    // 缺 tool_name/action/tool_input_display：直接出卡会得到一张空标题卡。
-    // 旧代码按 `approval_id` 判定并直接 surfaceApproval(phase.approval) —— 键名错
-    // （恒不命中）+ 形状错（命中即空卡），两个 bug 互相掩盖。
-    const { adapter, as, events } = makeEventAdapter();
-    const apiSpy = vi.fn(async () => ({ items: [] }));
-    as.api = apiSpy;
-
-    as.onEvent('agent.status.updated', {
-      phase: { kind: 'awaiting_approval', approval: { approvalId: 'ap-9', toolCallId: 'tc-9' } },
-    });
-
-    expect(apiSpy).toHaveBeenCalledWith('GET', expect.stringContaining('/approvals?status=pending'));
-    expect(events.filter((e) => e.type === 'permission.request')).toHaveLength(0);
     await adapter.dispose();
   });
 });
@@ -2372,44 +2242,6 @@ describe('实测漂移集：白名单接入的反向自检', () => {
   });
 });
 
-describe('交互推送的子代理来源：不被子代理流路由吞掉', () => {
-  it('信封 agentId = 子代理 id 的审批推送 → 仍出审批卡（先于流路由分派）', async () => {
-    // 上游 interactionAgentId 取发起交互的 agent id：子代理发起的审批其
-    // agentId 正是该子代理 —— 若先走子代理流路由（onSubagentStream 只认
-    // delta/tool/step 五类），推送会被静默吞掉，只剩 work_changed 轮询兜底。
-    const { adapter, as, events } = makeEventAdapter();
-    // 先让该子代理在册（spawned 开卡），再模拟带其 agentId 的审批推送。
-    as.onEvent('subagent.spawned', { subagentId: 'sa-ix', subagentName: 'explore', description: '查证' });
-    as.onEvent('event.approval.requested', {
-      agentId: 'sa-ix',
-      approval_id: 'ap-sub',
-      tool_name: 'Bash',
-      action: 'run',
-      tool_call_id: 'tc-sub-1',
-      tool_input_display: { kind: 'command', command: 'npm test' },
-    });
-
-    const req = events.find((e) => e.type === 'permission.request') as { requestId?: string };
-    expect(req?.requestId).toBe('ap-sub');
-    await adapter.dispose();
-  });
-
-  it('信封 agentId = 子代理 id 的提问推送 → 同样到达', async () => {
-    const { adapter, as, events } = makeEventAdapter();
-    as.onEvent('subagent.spawned', { subagentId: 'sa-q', subagentName: 'explore', description: '查证' });
-    as.onEvent('event.question.requested', {
-      agentId: 'sa-q',
-      question_id: 'q-sub',
-      questions: [{ id: 'q0', question: '继续吗？', options: [{ id: 'y', label: '是' }] }],
-    });
-
-    const asks = events.filter((e) => e.type === 'permission.request' && (e as { isQuestion?: boolean }).isQuestion === true);
-    expect(asks).toHaveLength(1);
-    await adapter.dispose();
-  });
-});
-
-
 // ---------------------------------------------------------------- KAP 会话占用 / 全局事件
 
 type RetryInternals = AdapterInternals & {
@@ -2418,8 +2250,6 @@ type RetryInternals = AdapterInternals & {
   active?: { promptId: string; localTurn: number; resolve(reason: string): void } | undefined;
   bgTurn?: unknown;
   compactTurn?: number;
-  lastSeq: number;
-  epoch: string | undefined;
   curModel: string;
   turnWatchdog: { feed(): void };
   onEvent(type: string, p: Json): void;
@@ -2806,15 +2636,13 @@ describe('KimiKapAdapter KapApiError / 40931 退避', () => {
     await adapter.dispose();
   });
 
-  it('__global__ event.model_catalog.changed: 强制刷目录，不动 lastSeq/epoch/看门狗/onEvent', async () => {
+  it('__global__ event.model_catalog.changed: 强制刷目录，不喂看门狗/onEvent', async () => {
     vi.useFakeTimers();
     const catalog = [{ model: 'kimi-k3', displayName: 'Kimi K3' }];
     const catalogMock = vi.fn(async (_force?: boolean) => catalog);
     const { adapter, as, events } = makeRetryAdapter({
       fetchModelCatalog: catalogMock,
     } as unknown as Partial<KapServerHost>);
-    as.lastSeq = 42;
-    as.epoch = 'session-epoch';
     as.curModel = 'kimi-k3';
     const feed = vi.spyOn(as.turnWatchdog, 'feed');
     const onEvent = vi.spyOn(as, 'onEvent');
@@ -2822,8 +2650,6 @@ describe('KimiKapAdapter KapApiError / 40931 退避', () => {
     as.onWsMessage({
       type: 'event.model_catalog.changed',
       session_id: '__global__',
-      seq: 1,
-      epoch: 'global-epoch',
       payload: { changed: [], unchanged: [], failed: [] },
     });
     await vi.advanceTimersByTimeAsync(1_000);
@@ -2832,22 +2658,8 @@ describe('KimiKapAdapter KapApiError / 40931 退避', () => {
     const models = events.filter((e) => e.type === 'models.update');
     expect(models).toHaveLength(1);
     expect((models[0] as Extract<EngineEvent, { type: 'models.update' }>).catalog).toEqual(catalog);
-    expect(as.lastSeq).toBe(42);
-    expect(as.epoch).toBe('session-epoch');
     expect(feed).not.toHaveBeenCalled();
     expect(onEvent).not.toHaveBeenCalled();
-
-    as.onWsMessage({
-      type: 'session.meta.updated',
-      session_id: 'sess-1',
-      seq: 43,
-      epoch: 'session-epoch',
-      payload: {},
-    });
-    expect(as.lastSeq).toBe(43);
-    expect(as.epoch).toBe('session-epoch');
-    expect(feed).toHaveBeenCalledTimes(1);
-    expect(onEvent).toHaveBeenCalledTimes(1);
     await adapter.dispose();
   });
 
@@ -3295,6 +3107,64 @@ describe('KimiKapAdapter v2 interaction 帧（单卡入口）', () => {
     });
     await adapter.dispose();
   });
+  it('question 两问：第一答出第二卡，第二答合并一次 POST（多选保留数组）', async () => {
+    const { adapter, as, calls, events } = makeV2Adapter();
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'int-q3',
+        kind: 'question',
+        request: {
+          questions: [
+            { id: 'q_0', question: '第一问', options: [{ id: 'a', label: 'A' }] },
+            { id: 'q_1', question: '第二问', multi_select: true, options: [{ id: 'b', label: 'B' }, { id: 'c', label: 'C' }] },
+          ],
+        },
+      }),
+    );
+    expect(events.filter((e) => e.type === 'permission.request')).toHaveLength(1);
+    adapter.answerPermission('int-q3#0', 'a');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(events.filter((e) => e.type === 'permission.request')).toHaveLength(2);
+    expect(calls.some((c) => c.path.endsWith('/interactions/int-q3'))).toBe(false);
+    adapter.answerPermission('int-q3#1', ['b', 'c']);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(calls.find((c) => c.path === '/sessions/sess-1/interactions/int-q3')?.body).toEqual({
+      kind: 'question',
+      answers: {
+        q_0: { kind: 'single', option_id: 'a' },
+        q_1: { kind: 'multi', option_ids: ['b', 'c'] },
+      },
+      method: 'click',
+    });
+    await adapter.dispose();
+  });
+
+  it('question 第二问回退：收当前卡并重出第一问，不提交引擎', async () => {
+    const { adapter, as, calls, events } = makeV2Adapter();
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'int-q4',
+        kind: 'question',
+        request: {
+          questions: [
+            { id: 'q_0', question: '第一问', options: [{ id: 'a', label: 'A' }] },
+            { id: 'q_1', question: '第二问', options: [{ id: 'b', label: 'B' }] },
+          ],
+        },
+      }),
+    );
+    adapter.answerPermission('int-q4#0', 'a');
+    await new Promise((r) => setTimeout(r, 0));
+    events.length = 0;
+    adapter.answerPermission('int-q4#1', ASK_BACK_OPTION_ID);
+    await new Promise((r) => setTimeout(r, 0));
+    const cards = events.filter((e) => e.type === 'permission.request');
+    expect(cards).toHaveLength(1);
+    expect(cards[0]?.requestId).toBe('int-q4#0');
+    expect(calls.some((c) => c.path.endsWith('/interactions/int-q4'))).toBe(false);
+    await adapter.dispose();
+  });
+
 });
 
 describe('KimiKapAdapter v2 transcript 帧（既有事件词汇）', () => {
@@ -3461,9 +3331,8 @@ function makeWireAdapter(version: string, buffer = true): {
     ws?: FakeSocket;
     serverHello?: Json;
     lastMeta?: Json;
-    legacyFallbackGen?: number;
-    subscriptions: { onPrompt(): void };
-    onAckFrame(p: Json, id: string): void;
+    subscriptions: { onAck(p: Json, id: string, code?: number): void };
+    onEvent(type: string, p: Json): void;
     onServerHello(msg: Json): void;
     onWsMessage(msg: Json): void;
     attachedAt: number;
@@ -3514,31 +3383,48 @@ describe('KimiKapAdapter v2 握手 / subscribe 2s ack 看护（B2/B3/M7）', () 
     await new Promise<void>((resolve) => wss.close(() => resolve()));
   });
 
-  it('2.4.1 ack 2s 无响应 → 一次性 legacy 静默降级（close，不弹 notice）', async () => {
-    vi.useFakeTimers();
-    try {
-      const { adapter, as, events, socket } = makeWireAdapter('2.4.1', true);
-      expect(JSON.parse(socket.sent[0]!).type).toBe('subscribe_v2');
-      await vi.advanceTimersByTimeAsync(2_100);
-      expect(socket.closed).toBe(true);
-      expect(as.legacyFallbackGen).toBe(1);
-      expect(notices(events).some((n) => n.text.includes('legacy'))).toBe(false);
-      await adapter.dispose();
-    } finally {
-      vi.useRealTimers();
-    }
+  it('2.4.x 低于 2.5 baseline → refreshWireProfile 明确抛出版本错误', async () => {
+    const { adapter } = makeEventAdapter();
+    const host = {
+      fetchServerMeta: async () => ({
+        serverVersion: '2.4.1',
+        serverId: 'srv-old',
+        startedAt: '2026-10-30T00:00:00.000Z',
+        capabilities: {},
+        fetchedAt: Date.now(),
+      }),
+    } as unknown as KapServerHost;
+    (adapter as unknown as { opts: { host: KapServerHost } }).opts.host = host;
+    const internals = adapter as unknown as {
+      refreshWireProfile(server: { origin: string; token: string; gen: number }, reason: 'start'): Promise<boolean>;
+    };
+    await expect(
+      internals.refreshWireProfile({ origin: 'http://x', token: 't', gen: 1 }, 'start'),
+    ).rejects.toThrow(/2\.5\.0/);
+    await adapter.dispose();
   });
 
-  it('2.5 ack 2s 无响应 → 重试一次后显式 error（不降级 legacy）', async () => {
+  it('client_hello ack 不得误当 subscribe_v2 ack（按请求 id 关联）', async () => {
+    const { adapter, as, events, socket } = makeWireAdapter('2.5.0', true);
+    const subscribeId = JSON.parse(socket.sent[0]!).id as string;
+    as.subscriptions.onAck({}, 'hello-1', 0);
+    expect(socket.sent).toHaveLength(1);
+    expect(events.some((e) => e.type === 'error')).toBe(false);
+    as.subscriptions.onAck({ accepted: ['sess-1'] }, subscribeId, 0);
+    expect(events.some((e) => e.type === 'error')).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('2.5 ack 2s 无响应 → 重发一次 subscribe_v2，再超时显式 error（不降级）', async () => {
     vi.useFakeTimers();
     try {
-      const { adapter, as, events, socket } = makeWireAdapter('2.5.0-canary', true);
+      const { adapter, events, socket } = makeWireAdapter('2.5.0', true);
+      expect(socket.sent.filter((x) => JSON.parse(x).type === 'subscribe_v2')).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(2_100);
       expect(socket.sent.filter((x) => JSON.parse(x).type === 'subscribe_v2')).toHaveLength(2);
       expect(events.some((e) => e.type === 'error')).toBe(false);
       await vi.advanceTimersByTimeAsync(2_100);
       expect(events.some((e) => e.type === 'error')).toBe(true);
-      expect(as.legacyFallbackGen).toBeUndefined();
       expect(socket.closed).toBe(false);
       await adapter.dispose();
     } finally {
@@ -3546,39 +3432,43 @@ describe('KimiKapAdapter v2 握手 / subscribe 2s ack 看护（B2/B3/M7）', () 
     }
   });
 
-  it('2.4.1 ack 显式拒绝（code:1）→ 同代次一次性 legacy 静默降级', () => {
-    const { adapter, as, events, socket } = makeWireAdapter('2.4.1', true);
-    (adapter as unknown as { onAckFrame(p: Json, id: string): void }).onAckFrame({ code: 1 }, 'ack-1');
-    expect(socket.closed).toBe(true);
-    expect(as.legacyFallbackGen).toBe(1);
-    expect(notices(events).some((n) => n.text.includes('legacy'))).toBe(false);
+  it('2.5 ack 顶层 code:1 显式拒绝 → 直接 error，不再重发', async () => {
+    const { adapter, as, events, socket } = makeWireAdapter('2.5.0', true);
+    const subscribeId = JSON.parse(socket.sent[0]!).id as string;
+    as.subscriptions.onAck({}, subscribeId, 1);
+    expect(socket.sent).toHaveLength(1);
+    expect(events.some((e) => e.type === 'error')).toBe(true);
+    await adapter.dispose();
   });
 
-  it('2.4.0 ack 成功但首个 prompt 后 2s 无 transcript → 一次性 legacy 静默降级', async () => {
-    vi.useFakeTimers();
-    try {
-      const { adapter, as, events, socket } = makeWireAdapter('2.4.0', true);
-      expect(JSON.parse(socket.sent[0]!).type).toBe('subscribe_v2');
-      as.onAckFrame({ accepted: ['sess-1'] }, 'ack-1');
-      as.subscriptions.onPrompt();
-      await vi.advanceTimersByTimeAsync(2_100);
-      expect(socket.closed).toBe(true);
-      expect(as.legacyFallbackGen).toBe(1);
-      expect(notices(events).some((n) => n.text.includes('legacy'))).toBe(false);
-      await adapter.dispose();
-    } finally {
-      vi.useRealTimers();
-    }
+  it('2.5 work_changed.pending_interaction → 重发 subscribe_v2 触发 pending 回放', async () => {
+    const { adapter, as, socket } = makeWireAdapter('2.5.0', true);
+    expect(socket.sent.filter((x) => JSON.parse(x).type === 'subscribe_v2')).toHaveLength(1);
+    as.onWsMessage({
+      type: 'event.session.work_changed',
+      session_id: 'sess-1',
+      payload: { pending_interaction: 'approval' },
+    });
+    expect(socket.sent.filter((x) => JSON.parse(x).type === 'subscribe_v2')).toHaveLength(2);
+    await adapter.dispose();
+  });
+
+  it('2.5 agent.status.updated.awaiting_approval → 重发 subscribe_v2 补拉', async () => {
+    const { adapter, as, socket } = makeWireAdapter('2.5.0', true);
+    as.onEvent('agent.status.updated', { phase: { kind: 'awaiting_approval' } });
+    expect(socket.sent.filter((x) => JSON.parse(x).type === 'subscribe_v2')).toHaveLength(2);
+    await adapter.dispose();
   });
 
   it('v2 not_found 重试两次后显式 error + 终止，不静默', async () => {
-    const { adapter, as, events } = makeWireAdapter('2.5.0-canary', true);
+    const { adapter, as, events, socket } = makeWireAdapter('2.5.0-canary', true);
     as.api = async (method, path) => {
       if (method === 'GET' && path.startsWith('/sessions/sess-1')) return { archived: false };
       return {};
     };
     for (let i = 0; i < 3; i += 1) {
-      as.onAckFrame({ not_found: ['sess-1'] }, `ack-${i}`);
+      const id = JSON.parse(socket.sent.at(-1)!).id as string;
+      as.subscriptions.onAck({ not_found: ['sess-1'] }, id);
       await new Promise((r) => setTimeout(r, 0));
     }
     expect(events.some((e) => e.type === 'error' && e.message.includes('会话'))).toBe(true);
@@ -4103,9 +3993,9 @@ describe('KimiKapAdapter v2 长工具输出 / resync / meta 身份 / legacy erro
     const { adapter } = makeEventAdapter();
     const meta = (over: Json): Json => ({ capabilities: {}, fetchedAt: Date.now(), ...over });
     const seq = [
-      meta({ serverVersion: '2.4.1', serverId: 'srv-1', startedAt: 't1' }),
+      meta({ serverVersion: '2.5.0', serverId: 'srv-1', startedAt: 't1' }),
       meta({ failure: 'timeout' }),
-      meta({ serverVersion: '2.4.1', serverId: 'srv-1', startedAt: 't2' }),
+      meta({ serverVersion: '2.5.0', serverId: 'srv-1', startedAt: 't2' }),
     ];
     const host = {
       fetchServerMeta: async () => seq.shift(),

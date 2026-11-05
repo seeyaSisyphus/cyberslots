@@ -12,8 +12,8 @@
  *  - REST 信封 { code, msg, data, request_id }，code 0 = 成功。
  *  - goal / plan / permission 的写路径是 POST /sessions/{id}/profile
  *    的 agent_config（prompts 路由只消费 model/thinking/permission）。
- *  - WS 鉴权走子协议 `kimi-code.bearer.<token>`；事件信封带 seq/epoch，
- *    volatile 事件（*.delta 等）不推进 seq、断线不重放。
+ *  - WS 鉴权走子协议 `kimi-code.bearer.<token>`；2.5 的 transcript 帧无顶层
+ *    seq/epoch，逐 agent seq 在 payload 内。
  */
 
 import { randomUUID } from 'node:crypto';
@@ -78,7 +78,7 @@ import {
   type KapInteractionFrame,
 } from './kapInteractionWire';
 import { decideSubagentPlacement, mapTaskTerminal } from './kapSubagentPolicy';
-import { displaySummary, displayViewCore, mapTodoEntries, stringifyOutput, type KapToolView } from './kapToolView';
+import { displaySummary, displayViewCore, mapTodoEntries, type KapToolView } from './kapToolView';
 import {
   buildKapInternalEvent,
   engineTurnOrdinal,
@@ -90,9 +90,9 @@ import { KapTranscriptStore } from './kapTranscriptStore';
 import type { KapHello, KapServerMeta, KapWireProfile } from './kapWireProtocol';
 import {
   applyInboundEvidence,
-  decideLegacyAck,
   isInteractionFrame,
   isTranscriptFrame,
+  KAP_MIN_VERSION,
   nextWireGen,
   parseServerHello,
   selectKapWire,
@@ -125,7 +125,7 @@ const GOAL_POLL_INTERVAL_MS = 30_000;
 const OCCUPIED_RETRY_DELAYS_MS = [1_000, 2_000, 4_000] as const;
 
 /** KAP 全局事件信封的 session_id（GLOBAL_SESSION_ID）——全局 journal 与会话
- *  journal 分离，绝不能拿它推进会话 lastSeq/epoch 或喂会话看门狗。 */
+ *  journal 分离，绝不能拿它推进会话游标或喂会话看门狗。 */
 const KAP_GLOBAL_SESSION_ID = '__global__';
 /** 全局目录/配置/插件刷新合并窗口（多适配器会同时收到同一帧）。 */
 const GLOBAL_REFRESH_DEBOUNCE_MS = 1_000;
@@ -215,9 +215,8 @@ const KNOWN_IGNORED_EVENTS = new Set([
   'agent.disposed', // 同族（上游会发：sessionEventBroadcaster enqueueDurable；本机实测集未观测到，归并处理）
   'permission.approval.requested', // 仅驱动引擎内部 phase 重算，无客户端载荷
   'permission.approval.resolved',
-  // 交互**结算**侧：审批/提问的推送侧已处理（见 onEvent 的 event.approval.requested /
-  // event.question.requested），结算侧暂不接 —— 跨宿主（用户在 kimi web 里作答）
-  // 的卡片消解仍未接线，属既有缺口，非本次引入。
+  // 交互结算：推送侧由 interaction ingress 直接出卡；跨宿主 ended 由 interaction
+  // ended 收卡。以下旧事件名只作兜底忽略，2.5 不再发送。
   'event.approval.resolved',
   'event.question.answered',
   // 计划修订快照只有 key/sha/bytes，正文由 plan_review 审批卡承载。
@@ -303,7 +302,7 @@ export class KimiKapAdapter implements EngineAdapter {
   readonly nativeDocumentExtensions: ReadonlySet<string> = new Set(['.pdf', '.doc', '.docx', '.xls', '.xlsx']);
   private server: KapServerInfo | undefined;
   private ws: WebSocket | undefined;
-  /** v2 wire 选路（2.4+ transcript/interaction；<2.4 全 legacy）。 */
+  /** v2 wire 选路（kimi-code 2.5.0 基准；旧版本明确 unsupported）。 */
   private wire?: KapWireProfile;
   /** 适配器本地逻辑代次：首次取 server.gen，后续 gen/serverId 变化才 ++（任务 key 前缀）。 */
   private wireGen = -1;
@@ -321,8 +320,6 @@ export class KimiKapAdapter implements EngineAdapter {
   private pendingResendAt = 0;
   /** 終态任务幂等表（有界 1024）；只防重复 settle，不参与 alive/pending 计算。 */
   private readonly terminalTaskTombstones = new Set<string>();
-  /** 2.4.x v2 ack 被拒后的一次性 legacy 兼容代次。 */
-  private legacyFallbackGen?: number;
   /** wire turn → localTurn（主/子代理同一入口；active 回合不二次分配）。 */
   private readonly turnBindings = new Map<string, number>();
   private sessionId = '';
@@ -427,16 +424,13 @@ export class KimiKapAdapter implements EngineAdapter {
   });
   /** interaction 应答编排（post/notice/audit/resolve 回调注入；同名 private shim 在下方）。 */
   private readonly interactionResponder = new KapInteractionResponder({
-    session: () => ({ sessionId: this.sessionId, interaction: this.wire?.interaction === 'interaction' }),
+    session: () => ({ sessionId: this.sessionId }),
     post: (path, body) => this.api('POST', path, body),
     notice: (text) => this.emit({ type: 'system.notice', turnId: -1, text }),
     audit: (kind, summary) => this.audit(kind, summary),
     resolve: (id) => this.resolveInteraction(id),
   });
 
-  /** WS 游标（durable 事件推进；重连时带上续订）。 */
-  private lastSeq = 0;
-  private epoch: string | undefined;
   private wsBackoff = WS_RECONNECT_MIN_MS;
   private helloTimeouts = 0;
   /** Cold-session subscribe recovery attempts (bounded, reset on accept). */
@@ -590,15 +584,8 @@ export class KimiKapAdapter implements EngineAdapter {
     });
     this.subscriptions = new KapSubscriptionCoordinator({
       wire: () => this.wire,
-      gen: () => this.wireGen,
-      legacyFallbackGen: () => this.legacyFallbackGen,
-      markLegacyFallback: () => {
-        this.legacyFallbackGen = this.wireGen;
-      },
-      hasHelloBuffer: () => this.serverHello?.maxEventBufferSize !== undefined,
       sessionId: () => this.sessionId,
       watermarks: () => this.transcriptIngress.watermarks(),
-      cursor: () => ({ seq: this.lastSeq, ...(this.epoch === undefined ? {} : { epoch: this.epoch }) }),
       accepted: () => {
         this.subscribeRetries = 0;
         this.transcriptIngress.onSubscribed();
@@ -613,7 +600,6 @@ export class KimiKapAdapter implements EngineAdapter {
       },
       engineError: (message) => this.emit({ type: 'error', source: 'engine', message }),
       audit: (kind, summary) => this.audit(kind, summary),
-      notice,
     });
     // 周期 tick：750ms 延迟配对 / 2s lost task / reset 2s 差分收尾都靠它（B-1/B7）。
     this.startTranscriptTick();
@@ -897,7 +883,6 @@ export class KimiKapAdapter implements EngineAdapter {
         this.active.promptId = String(submitted.prompt_id ?? '');
         this.active.submitDone = true;
       }
-      this.subscriptions.onPrompt();
       this.flushPendingCancel();
 
       const reason = await done;
@@ -969,15 +954,11 @@ export class KimiKapAdapter implements EngineAdapter {
   async cancel(): Promise<void> {
     // 先取消挂起的审批/提问 — abort 只停回合，不撤销 pending 交互的话，
     // 引擎可能继续等审批、回合迟迟不收尾（实测「停止无效」的主要形态之一）。
-    const v2 = this.wire?.interaction === 'interaction';
     for (const requestId of [...this.pendingApprovals]) {
-      if (v2) this.respondApproval(requestId, {});
-      else this.answerPermission(requestId);
+      this.respondApproval(requestId, {});
     }
-    if (v2) {
-      for (const flow of [...this.questionFlows.values()]) {
-        this.respondQuestion(flow, buildQuestionBody({ dismissed: true }));
-      }
+    for (const flow of [...this.questionFlows.values()]) {
+      this.respondQuestion(flow, buildQuestionBody({ dismissed: true }));
     }
     this.cancelAllInteractions();
     if (this.active) {
@@ -1025,7 +1006,7 @@ export class KimiKapAdapter implements EngineAdapter {
     this.emit({ type: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
     // 切到自动档：把在途挂起审批一次性放行（引擎侧 permission_mode 生效前的
     // 兜底，与 dsh / opencode 同款）—— 否则已出卡的审批会一直等用户，
-    // yolo 形同虚设。answerPermission 统一出口：回 KAP approvals + 本地
+    // yolo 形同虚设。answerPermission 统一出口：回 KAP interaction + 本地
     // resolved（收卡）；plan_review 走推荐项 label 回填 selected_label。
     if (mode === 'auto' || mode === 'yolo') {
       for (const id of [...this.pendingApprovals]) {
@@ -1369,94 +1350,54 @@ export class KimiKapAdapter implements EngineAdapter {
     this.goalPoller.sync(status);
   }
 
-  // -------------------------------------------------- approvals/questions
+  // ------------------------------------------------------------ interaction
 
   answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
-    const v2 = this.wire?.interaction === 'interaction';
     if (this.pendingApprovals.has(requestId)) {
       const selectedLabel = typeof optionId === 'string' ? this.planOptionLabels.get(requestId)?.get(optionId) : undefined;
       if (this.planOptionLabels.has(requestId) && optionId !== undefined && optionId !== 'reject') {
         this.desiredPlan = false;
         this.planActiveAck = false;
       }
-      if (v2) {
-        // v2：先 POST 成功再收卡（40001/网络失败保留卡片可重试）。
-        this.respondApproval(requestId, { optionId, note, selectedLabel });
-        return;
-      }
-      this.pendingApprovals.delete(requestId);
-      this.planOptionLabels.delete(requestId);
+      // 先 POST 成功再收卡（40001/网络失败保留卡片可重试）。
       this.respondApproval(requestId, { optionId, note, selectedLabel });
-    } else if (this.questionSteps.has(requestId)) {
-      const { flow, idx } = this.questionSteps.get(requestId)!;
-      // 回上一题：收掉当前卡（不带 optionId → 前端按取消收卡），同一 requestId
-      // 重出前一题的卡；引擎侧不感知，flow 挂起等改答。首题收到回切兜底按跳过。
-      if (!note?.trim() && optionId === ASK_BACK_OPTION_ID) {
-        if (idx > 0) {
-          this.questionSteps.delete(requestId);
-          this.emit({ type: 'permission.resolved', requestId });
-          this.surfaceQuestionStep(flow, idx - 1);
-          return;
-        }
-        optionId = 'skip';
-      }
-      const item = flow.items[idx] ?? {};
-      const subId = String(item.id ?? `q${idx}`);
-      const noteText = note?.trim();
-      if (v2) {
-        // 关闭整卡（无选项、无自定义答案）走 dismissed，绝不能冒充 skipped。
-        if (optionId === undefined && !noteText) {
-          this.respondQuestion(flow, buildQuestionBody({ dismissed: true }));
-          return;
-        }
-        flow.answers[subId] = buildQuestionAnswer(item, { optionId, note });
-        if (idx + 1 < flow.items.length) {
-          this.questionSteps.delete(requestId);
-          this.emit({ type: 'permission.resolved', requestId });
-          this.surfaceQuestionStep(flow, idx + 1);
-          return;
-        }
-        // 最后一题：POST 成功前不得 resolved（失败保留最后一张卡）。
-        this.respondQuestion(flow, buildQuestionBody({ answers: flow.answers as Record<string, never>, method: 'click' }));
-        return;
-      }
-      this.questionSteps.delete(requestId);
-      flow.answers[subId] = noteText
-        ? { kind: 'other', text: noteText }
-        : !optionId || optionId === 'skip'
-          ? { kind: 'skipped' }
-          : item.multi_select === true
-            ? { kind: 'multi', option_ids: Array.isArray(optionId) ? optionId : [optionId] }
-            : { kind: 'single', option_id: optionId };
-      this.emit({ type: 'permission.resolved', requestId, optionId, note: noteText });
-      if (idx + 1 < flow.items.length) {
-        this.surfaceQuestionStep(flow, idx + 1);
-        return;
-      }
-      this.questionFlows.delete(flow.qid);
-      this.respondQuestion(flow, { answers: flow.answers, method: 'click' });
-      if (this.pendingApprovals.size === 0 && this.questionSteps.size === 0) this.turnWatchdog.resume();
-      if (this.active || this.bgTurn) this.emit({ type: 'session.status', status: 'running' });
-      return;
-    } else {
       return;
     }
-    this.emit({ type: 'permission.resolved', requestId, optionId, note: note?.trim() });
-    if (this.pendingApprovals.size === 0 && this.questionSteps.size === 0) this.turnWatchdog.resume();
-    if (this.active || this.bgTurn) this.emit({ type: 'session.status', status: 'running' });
+    if (!this.questionSteps.has(requestId)) return;
+    const { flow, idx } = this.questionSteps.get(requestId)!;
+    // 回上一题：收掉当前卡（不带 optionId → 前端按取消收卡），同一 requestId
+    // 重出前一题的卡；引擎侧不感知，flow 挂起等改答。首题收到回切兜底按跳过。
+    if (!note?.trim() && optionId === ASK_BACK_OPTION_ID) {
+      if (idx > 0) {
+        this.questionSteps.delete(requestId);
+        this.emit({ type: 'permission.resolved', requestId });
+        this.surfaceQuestionStep(flow, idx - 1);
+        return;
+      }
+      optionId = 'skip';
+    }
+    const item = flow.items[idx] ?? {};
+    const subId = String(item.id ?? `q${idx}`);
+    const noteText = note?.trim();
+    // 关闭整卡（无选项、无自定义答案）走 dismissed，绝不能冒充 skipped。
+    if (optionId === undefined && !noteText) {
+      this.respondQuestion(flow, buildQuestionBody({ dismissed: true }));
+      return;
+    }
+    flow.answers[subId] = buildQuestionAnswer(item, { optionId, note });
+    if (idx + 1 < flow.items.length) {
+      this.questionSteps.delete(requestId);
+      this.emit({ type: 'permission.resolved', requestId });
+      this.surfaceQuestionStep(flow, idx + 1);
+      return;
+    }
+    // 最后一题：POST 成功前不得 resolved（失败保留最后一张卡）。
+    this.respondQuestion(flow, buildQuestionBody({ answers: flow.answers as Record<string, never>, method: 'click' }));
   }
 
   /** 会话终态时收掉所有交互卡（实现见 kapInteractionResponder.cancelAll）。 */
   private cancelAllInteractions(): void {
     this.interactionLifecycle.cancelAll();
-  }
-
-  private async pullApprovals(): Promise<void> {
-    if (this.terminatedByEngine) return;
-    const data = await this.api<Json>('GET', `/sessions/${this.sessionId}/approvals?status=pending`);
-    for (const item of (Array.isArray(data.items) ? data.items : []) as Json[]) {
-      this.surfaceApproval(item);
-    }
   }
 
   private surfaceApproval(item: Json): void {
@@ -1544,14 +1485,6 @@ export class KimiKapAdapter implements EngineAdapter {
     this.surfaceQuestionStep(flow, 0);
   }
 
-  private async pullQuestions(): Promise<void> {
-    if (this.terminatedByEngine) return;
-    const data = await this.api<Json>('GET', `/sessions/${this.sessionId}/questions?status=pending`);
-    for (const item of (Array.isArray(data.items) ? data.items : []) as Json[]) {
-      this.adoptQuestion(item);
-    }
-  }
-
   /** 逐问出卡：子问题 idx → 一张 ask_user 卡（多问时标题带 (n/N) 进度）。 */
   private surfaceQuestionStep(flow: QuestionFlow, idx: number): void {
     if (this.terminatedByEngine) return;
@@ -1619,8 +1552,15 @@ export class KimiKapAdapter implements EngineAdapter {
       meta: this.lastMeta,
       hello: this.serverHello,
       gen: this.wireGen,
-      legacyFallbackGen: this.legacyFallbackGen,
     });
+    if (this.wire.transport === 'unsupported') {
+      throw new Error(
+        L(
+          `Kimi Code 版本过低（当前 ${this.wire.serverVersion ?? '未知'}，最低要求 ${KAP_MIN_VERSION}），请升级 kimi-code 后重试`,
+          `Kimi Code is too old (current ${this.wire.serverVersion ?? 'unknown'}, minimum ${KAP_MIN_VERSION}); upgrade kimi-code and retry`,
+        ),
+      );
+    }
     log.info('engine.kimi', 'kap wire profile', {
       sessionId: this.sessionId,
       reason,
@@ -1640,7 +1580,6 @@ export class KimiKapAdapter implements EngineAdapter {
       meta: this.lastMeta,
       hello: this.serverHello,
       gen: this.wireGen,
-      legacyFallbackGen: this.legacyFallbackGen,
     });
     if (this.ws?.readyState === WebSocket.OPEN) this.sendSubscription(this.ws);
   }
@@ -1649,9 +1588,6 @@ export class KimiKapAdapter implements EngineAdapter {
     this.subscriptions.send(ws);
   }
 
-  private onV2Ack(p: Json, id: string): void {
-    this.subscriptions.onAck(p, id);
-  }
   private onInteractionFrame(msg: KapInteractionFrame): void {
     if (this.wire) {
       const evidence = {
@@ -1661,7 +1597,7 @@ export class KimiKapAdapter implements EngineAdapter {
       };
       const next = applyInboundEvidence(this.wire, evidence);
       if (next !== this.wire) {
-        if (this.wire.interaction === 'legacy') this.audit('wire-mismatch', { kind: 'interaction' });
+        if (this.wire.interaction === undefined) this.audit('wire-mismatch', { kind: 'interaction' });
         this.wire = next;
       }
     }
@@ -1679,12 +1615,10 @@ export class KimiKapAdapter implements EngineAdapter {
       if (next !== this.wire) this.wire = next;
     }
     if (msg.type === 'transcript.reset') {
-      this.subscriptions.onTranscript();
       this.transcriptIngress.onReset(msg);
       return;
     }
     if (msg.type !== 'transcript.ops') return;
-    this.subscriptions.onTranscript();
     this.turnWatchdog.feed();
     this.transcriptIngress.onOps(msg);
   }
@@ -1724,10 +1658,9 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   private requestPendingInteractions(): void {
-    const now = Date.now();
-    if (now - this.pendingResendAt < 1_000) return;
-    this.pendingResendAt = now;
-    if (this.wire?.events === 'transcript' && this.ws?.readyState === WebSocket.OPEN) this.sendSubscription(this.ws);
+    if (Date.now() - this.pendingResendAt < 1_000) return;
+    this.pendingResendAt = Date.now();
+    if (this.wire?.transport === 'v2' && this.ws?.readyState === WebSocket.OPEN) this.sendSubscription(this.ws);
   }
 
   /** 30min 对账（实现见 kapInteractionResponder.reconcile）。 */
@@ -1748,8 +1681,10 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   private drainLedgerForGeneration(): void {
-    this.bg.drain();
-    while (this.bg.pending > 0) this.bg.claimPending();
+    // 换代重建必须用 rollback（reset），不能用 drain（timeout）：旧代任务不该播完成公告。
+    this.bg.rollback();
+    // 契约 506：明细台账与计数同生同灭；换代时 rail 不得留下旧明细。
+    this.resetBackgroundTaskDetails();
     this.towerBackground.resetGeneration();
     this.terminalTaskTombstones.clear();
     this.turnBindings.clear();
@@ -1838,6 +1773,17 @@ export class KimiKapAdapter implements EngineAdapter {
           this.onWsMessage(msg);
           if (String(msg.type) === 'server_hello') {
             this.helloTimeouts = 0;
+            if (this.wire?.transport === 'unsupported') {
+              finish(
+                new Error(
+                  L(
+                    `Kimi Code 版本过低（2.4 及以下 legacy server），最低要求 ${KAP_MIN_VERSION}，请升级 kimi-code 后重试`,
+                    `Kimi Code is too old (2.4 or older legacy server); minimum ${KAP_MIN_VERSION} — upgrade kimi-code and retry`,
+                  ),
+                ),
+              );
+              return;
+            }
             finish();
           }
         } catch (err) {
@@ -1853,9 +1799,7 @@ export class KimiKapAdapter implements EngineAdapter {
         if (!settled) finish(new Error('KAP server_hello closed before handshake'));
         this.ws = undefined;
         this.subscriptions.reset();
-        // 断连期间不再跑 pending 兜底计时（停表但不动计数 —— 认领不可能到达，
-        // 让 TTL 到点清零会把「后台仍在跑」误报成消停）；重连后由 onAckFrame
-        // 按换代判据决定是否归零重建（同 epoch 干净续订保留计数）。
+        // 断连期间停表但不动计数；重连后由 ack/transcript 重新对齐。
         this.bg.suspendPendingTtl();
         if (!this.disposed) {
           log.warn('engine.kimi', 'kap ws closed, scheduling reconnect', { sessionId: this.sessionId, backoffMs: this.wsBackoff });
@@ -1892,37 +1836,23 @@ export class KimiKapAdapter implements EngineAdapter {
           void this.refreshStatus().catch(() => undefined);
           void this.reconcileActivePrompt().catch(() => undefined);
         })
-        .catch(() => this.scheduleReconnect());
+        .catch(() => {
+          if (this.wire?.transport === 'unsupported') {
+            this.emit({
+              type: 'error',
+              source: 'engine',
+              message: L(
+                `Kimi Code 版本过低，最低要求 ${KAP_MIN_VERSION}，请升级 kimi-code 后重试`,
+                `Kimi Code is too old; minimum ${KAP_MIN_VERSION} — upgrade kimi-code and retry`,
+              ),
+            });
+            return;
+          }
+          this.scheduleReconnect();
+        });
     }, delay);
   }
 
-  /** 断线窗口可能丢 prompt.completed（durable 但缓冲可溢出）— 重连后
-   *  对账：引擎侧已无我方在途 prompt 则解挂等待，防回合永久悬挂。 */
-  /** subscribe ack: adopt the server cursor on first attach (starts the
-   *  durable watermark without replaying pre-attach history) and recover
-   *  cold-session rejections. */
-  private onAckFrame(p: Json, id: string): void {
-    if (this.wire?.events === 'transcript') {
-      this.onV2Ack(p, id);
-      return;
-    }
-    const decision = decideLegacyAck({
-      payload: p,
-      sessionId: this.sessionId,
-      lastSeq: this.lastSeq,
-      epoch: this.epoch,
-    });
-    if (decision.seedSeq !== undefined) this.lastSeq = decision.seedSeq;
-    if (decision.seedEpoch !== undefined) this.epoch = decision.seedEpoch;
-    if (decision.resetLedger) this.resetBackgroundLedger();
-    if (decision.resetRetries) this.subscribeRetries = 0;
-    if (decision.recoverCold) void this.recoverColdSubscription();
-  }
-
-  /** kap-server accepts subscriptions for LIVE sessions only
-   *  (getLiveSessionById); a persisted-but-cold session is acked not_found.
-   *  Hydrate via the prompts route (resumeSessionById), then re-subscribe
-   *  with the durable cursor so journaled events in the gap replay back. */
   /** 收掉所有仍开着的子代理卡（事件流确证回不来时的收敛唯一出口，形态照抄 claude 的
    *  `cancelOpenSubagentCards`）：先 `close()` 兑现尾条，再发 `canceled` 并翻回
    *  `background:false`。**刻意不删视图** —— 迟到的终态帧若真到了，仍能把它收成
@@ -1949,58 +1879,36 @@ export class KimiKapAdapter implements EngineAdapter {
 
   private async recoverColdSubscription(): Promise<void> {
     if (this.disposed || !this.ws) return;
-    if (this.wire?.events === 'transcript') {
-      // v2 不 GET /prompts：not_found 只做冷会话探测（archived/deleted/临时）。
-      if (this.subscribeRetries >= 2) {
-        // 两次重试仍 not_found：必须给用户明确结果，绝不静默停在空闲会话。
-        this.audit('v2-session-not-found', { id: this.sessionId, count: this.subscribeRetries });
-        this.emit({
-          type: 'error',
-          source: 'engine',
-          message: L(
-            'Kimi 会话不存在或已失效（重试后仍无法订阅），请重载或新建会话',
-            'Kimi session is missing or invalid (subscription still failed after retries); reload or create a new session',
-          ),
-        });
-        this.cancelOpenSubagentCards();
-        this.onSessionTerminatedByEngine(false);
-        return;
-      }
-      this.subscribeRetries++;
-      try {
-        const sess = await this.api<Json>('GET', `/sessions/${this.sessionId}`);
-        if (sess.archived === true || sess.is_archived === true) this.onSessionTerminatedByEngine(true);
-      } catch (err) {
-        log.warn('engine.kimi', 'kap cold-session probe failed', { sessionId: this.sessionId, error: errorMessage(err) });
-        return;
-      }
-      const v2ws = this.ws;
-      if (!v2ws || v2ws.readyState !== WebSocket.OPEN) return;
-      this.sendSubscription(v2ws);
-      return;
-    }
-    if (this.subscribeRetries >= 3) {
-      log.warn('engine.kimi', 'kap subscribe still rejected after hydration retries', { sessionId: this.sessionId });
-      // **事件流已确证回不来**：在途子代理的终态帧再也不会到达 —— 此刻把开着的子代理卡
-      // 收 `canceled`（对齐 claude 的引擎死亡路径 cancelOpenSubagentCards），否则卡永远
-      // 转圈（对抗评审 M4：本改动把「唯一那张卡」暴露在该风险下）。
-      // 刻意**只挂这一处**：epoch 变化单凭本身不能证明子代理已死（流重连也会 bump），
-      // 在那个信号上收卡会误收还在跑的卡 —— 误收比漏收更糟。
+    // 2.5 不 GET /prompts：not_found 只做冷会话探测（archived/deleted/临时）。
+    if (this.subscribeRetries >= 2) {
+      // 两次重试仍 not_found：必须给用户明确结果，绝不静默停在空闲会话。
+      this.audit('v2-session-not-found', { id: this.sessionId, count: this.subscribeRetries });
+      this.emit({
+        type: 'error',
+        source: 'engine',
+        message: L(
+          'Kimi 会话不存在或已失效（重试后仍无法订阅），请重载或新建会话',
+          'Kimi session is missing or invalid (subscription still failed after retries); reload or create a new session',
+        ),
+      });
       this.cancelOpenSubagentCards();
+      this.onSessionTerminatedByEngine(false);
       return;
     }
     this.subscribeRetries++;
     try {
-      await this.api('GET', `/sessions/${this.sessionId}/prompts`);
+      const sess = await this.api<Json>('GET', `/sessions/${this.sessionId}`);
+      if (sess.archived === true || sess.is_archived === true) {
+        this.onSessionTerminatedByEngine(true);
+        return;
+      }
     } catch (err) {
-      log.warn('engine.kimi', 'kap cold-session hydrate failed', { sessionId: this.sessionId, error: errorMessage(err) });
+      log.warn('engine.kimi', 'kap cold-session probe failed', { sessionId: this.sessionId, error: errorMessage(err) });
       return;
     }
-    const ws = this.ws;
-    if (!ws || ws.readyState !== ws.OPEN) return;
-    const cursors = this.lastSeq > 0 ? { [this.sessionId]: { seq: this.lastSeq, epoch: this.epoch } } : undefined;
-    ws.send(JSON.stringify({ type: 'subscribe', id: randomUUID(), payload: { session_ids: [this.sessionId], cursors } }));
-    log.info('engine.kimi', 'kap re-subscribed after hydration', { sessionId: this.sessionId, attempt: this.subscribeRetries });
+    const v2ws = this.ws;
+    if (!v2ws || v2ws.readyState !== WebSocket.OPEN) return;
+    this.sendSubscription(v2ws);
   }
 
   private async reconcileActivePrompt(): Promise<void> {
@@ -2056,49 +1964,26 @@ export class KimiKapAdapter implements EngineAdapter {
       this.onTranscriptFrame(msg);
       return;
     }
-    // __global__ 是独立 journal：只做目录/配置/插件/归档刷新，绝不推进游标/看门狗。
+    // __global__ 是独立 journal：只做目录/配置/插件/归档刷新，不喂看门狗。
     if (msg.session_id === KAP_GLOBAL_SESSION_ID) {
       this.onGlobalEvent(type, payload);
       return;
     }
-    if (msg.seq === undefined) {
-      if (type === 'ack') {
-        this.onAckFrame(payload, String(msg.id ?? ''));
-        return;
-      }
-      if (type === 'ping') {
-        this.ws?.send(JSON.stringify({ type: 'pong', payload }));
-        return;
-      }
-      if (type === 'resync_required') {
-        if (payload.current_seq != null) this.lastSeq = Number(payload.current_seq);
-        if (payload.epoch != null) this.epoch = String(payload.epoch);
-        this.resetBackgroundLedger();
-        void this.refreshCatalog(true).catch(() => undefined);
-        void this.refreshStatus().catch(() => undefined);
-        return;
-      }
-      // v2 会话控制帧（H 无顶层 seq）；reset 不喂看门狗。
-      if (this.wire?.events === 'transcript' && msg.session_id === this.sessionId) this.onV2SessionEvent(type, payload);
+    // ack/ping 是连接控制面，必须先于 seq 闸门（2.5.x 若给控制帧加 seq 也不能吞）。
+    if (type === 'ack') {
+      this.subscriptions.onAck(payload, String(msg.id ?? ''), typeof msg.code === 'number' ? msg.code : undefined);
       return;
     }
-    if (msg.session_id !== undefined && msg.session_id !== this.sessionId) return;
-    // v2 下 legacy agent 事件已被 transcript 投影取代：只保留会话控制面
-    // （P 的 work_changed/session.meta.updated 仍带 seq），其余丢弃防双份。
-    if (this.wire?.events === 'transcript') {
-      this.onV2SessionEvent(type, payload);
+    if (type === 'ping') {
+      this.ws?.send(JSON.stringify({ type: 'pong', payload }));
       return;
     }
-    if (msg.volatile !== true) {
-      this.lastSeq = Number(msg.seq ?? this.lastSeq);
-      if (msg.epoch != null) this.epoch = String(msg.epoch);
-    }
-    this.turnWatchdog.feed();
-    this.onEvent(type, payload);
+    // v2 会话控制帧（无顶层 seq）；reset 不喂看门狗。
+    if (msg.session_id === this.sessionId) this.onV2SessionEvent(type, payload);
   }
 
   /** 全局事件（session_id === '__global__'）：目录/配置/插件/归档删除。
-   *  不触碰会话游标、epoch、看门狗、后台账本或 active/bgTurn 槽位
+   *  不触碰会话看门狗、后台账本或 active/bgTurn 槽位
    *  （归档/删除终态是唯一例外：必须解挂在途回合）。 */
   private onGlobalEvent(type: string, p: Json): void {
     if (this.disposed || this.terminatedByEngine) return;
@@ -2288,16 +2173,6 @@ export class KimiKapAdapter implements EngineAdapter {
     if (type === 'turn.retry' || type === 'permission.resolved') {
       const event = buildKapInternalEvent(type, p);
       if (event) this.emit(event);
-      return;
-    }
-    // 交互**推送**（审批/提问）必须**先于子代理流路由**：信封 agentId =
-    // interactionAgentId（发起交互的 agent），子代理发起的审批/提问其 agentId
-    // 正是该子代理 —— 命中 subagents 表就会被 onSubagentStream 静默吞掉（它只认
-    // delta/tool/step 五类），推送通道对子代理来源不可达（兜底仍靠 work_changed
-    // 轮询，只是丢掉快一拍）。生命周期事件同因先路由，见下方注释。
-    if (type === 'event.approval.requested' || type === 'event.question.requested') {
-      if (type === 'event.approval.requested') this.surfaceApproval(p);
-      else this.adoptQuestion(p);
       return;
     }
     // 后台任务挂起计数是会话级账本（子代理发起的后台任务也计入）—— 先于
@@ -2570,8 +2445,8 @@ export class KimiKapAdapter implements EngineAdapter {
         const towerToolName = this.towerToolNames.get(toolCallId);
         this.towerBackground.revoke(toolCallId, p.isError === true);
         const wasAgentCall = this.agentToolCalls.has(toolCallId);
-        // v2 数据层全文（契约 225）；legacy 保留既有 4000 截断口径。
-        const text = this.wire?.events === 'transcript' ? stringifyOutputFull(p.output) : stringifyOutput(p.output);
+        // 2.5 transcript 是数据层全文（契约 225）；不再走 legacy 4000 截断。
+        const text = stringifyOutputFull(p.output);
         // 后台派发回执里的 task_id 配对可读名（回执 description 段优先，
         // 缺省回退发起卡标题/命令行），供后续等待卡把裸 id 换成名字。
         if (text) {
@@ -2607,7 +2482,7 @@ export class KimiKapAdapter implements EngineAdapter {
           // 跟着「活儿」走（对齐 claude：派发侧刻意保持 in_progress，等子代理自己的终态帧）。
           // 写 completed 会让卡立刻转灰，而过程流随后还要往同一张卡上落 —— 那正是
           // 「灰色已完成却看不到过程」的观感来源（2026-09-21 报障）。
-          // 未归并（swarm / 嵌套 / 旧引擎）→ 这张父卡没有别的收尾路径，保持原语义：
+          // 未归并（swarm / 嵌套 / 无父 ref）→ 这张父卡没有别的收尾路径，保持原语义：
           // 回执即终态。
           const merged = [...this.subagents.values()].some((v) => v.toolCallId === toolCallId);
           const card = buildToolCard({
@@ -2631,7 +2506,7 @@ export class KimiKapAdapter implements EngineAdapter {
           status: p.isError === true ? 'failed' : 'completed',
           // 塔工具名只在**结果**帧复挂（其它工具保持原状，避免无谓的卡面变化）。
           toolName: towerToolName,
-          // text 可能为 undefined（stringifyOutput 对 null 输出）—— 经 buildToolContent
+          // text 可能为 undefined（stringifyOutputFull 对 null 输出）—— 经 buildToolContent
           // 「有值才建键」，绝不写显式 undefined：渲染层 `{...prev, ...next}` 浅合并下
           // 显式 undefined 会**擦掉**开卡帧 / 回执帧已写入的 text（本处修复的现存缺陷）。
           content: buildToolContent({ text }),
@@ -2649,14 +2524,9 @@ export class KimiKapAdapter implements EngineAdapter {
         return;
       case 'event.session.work_changed': {
         const pending = String(p.pending_interaction ?? 'none');
-        if (this.wire?.interaction === 'interaction') {
-          if (pending !== 'none') this.requestPendingInteractions();
-        } else if (pending === 'approval') void this.pullApprovals().catch(() => undefined);
-        else if (pending === 'question') void this.pullQuestions().catch(() => undefined);
+        if (pending !== 'none') this.requestPendingInteractions();
         return;
       }
-      // event.approval.requested / event.question.requested 在 onEvent 顶部
-      // 先于子代理流路由分派（见该处注释），不在此重复。
       case 'goal.updated': {
         this.emitGoal((p.snapshot ?? null) as Json | null);
         return;
@@ -2808,7 +2678,7 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   /** agent.status.updated（volatile）：上下文水位 / 模型 / 模式热同步 +
-   *  awaiting_approval 内嵌审批直达（比 work_changed → 拉取快一拍）。 */
+   *  awaiting_approval 只作为补拉 subscribe_v2 的信号（interaction 帧仍是唯一推送面）。 */
   private onAgentStatus(p: Json, fromMain: boolean): void {
     if (!fromMain) return;
     const used = p.contextTokens == null ? undefined : Number(p.contextTokens);
@@ -2841,19 +2711,8 @@ export class KimiKapAdapter implements EngineAdapter {
     }
     const phase = p.phase as Json | undefined;
     if (phase?.kind === 'awaiting_approval') {
-      if (this.wire?.interaction === 'interaction') {
-        this.requestPendingInteractions();
-        return;
-      }
-      // legacy / bootstrap（interaction 轴未定但走 legacy 事件）：拉旧 REST 列表。
-      // phase 里的 `approval` 只有 `{approvalId, toolCallId}`（引擎 legacyStatus.ts
-      // 核实，camelCase；0.36→HEAD 一贯）——**不含** tool_name/action/
-      // tool_input_display，出卡所需的字段一个都没有，故这里只把它当「有审批在等」
-      // 的信号去拉全量列表。真正的推送通道是 `event.approval.requested`
-      //（载荷 = toWireApproval 全量），见 onEvent 对应分支。
-      // 旧代码按 `approval_id` 判定并直接把 phase 片段当 REST 项用：键名错（恒不命中）
-      // + 形状错（即便命中也会出一张空标题卡），两个 bug 叠在一起正好互相掩盖。
-      void this.pullApprovals().catch(() => undefined);
+      // interaction 帧是唯一推送通道；phase 只作为「有审批在等」的补拉信号。
+      this.requestPendingInteractions();
     }
   }
 
@@ -2877,7 +2736,7 @@ export class KimiKapAdapter implements EngineAdapter {
       const rawName = p.subagentName == null ? undefined : String(p.subagentName);
       const desc = p.description == null ? '' : String(p.description);
       const parentTc = String(p.parentToolCallId ?? '');
-      // 五类边界唯一真源（kapSubagentPolicy）：legacy 输出保持既有形态。
+      // 五类边界唯一真源（kapSubagentPolicy）。
       const policy = decideSubagentPlacement({
         agentId: id,
         subagentName: rawName,
@@ -2889,7 +2748,6 @@ export class KimiKapAdapter implements EngineAdapter {
         swarmIndex: idx,
         parentCardTaken: [...this.subagents.values()].some((v) => v.toolCallId === parentTc),
         knownParentTool: p.v2 === true ? parentTc !== '' : this.agentToolCalls.has(parentTc),
-        legacy: p.v2 !== true,
       });
       const spawnResult = this.towerBackground.spawn({
         agentId: id,
@@ -2915,7 +2773,7 @@ export class KimiKapAdapter implements EngineAdapter {
       };
       if (spawnAccepted) {
         this.subagents.set(id, view);
-        if (p.v2 === true) void this.seedSubagentHistory(id).catch(() => undefined);
+        void this.seedSubagentHistory(id).catch(() => undefined);
       } else {
         this.subagents.get(id)?.stream.close();
         this.subagents.delete(id);
@@ -2934,7 +2792,7 @@ export class KimiKapAdapter implements EngineAdapter {
           status: spawnAccepted ? 'in_progress' : 'canceled',
           // background 三态：**后台派发一律 true**（不论是否归并 —— 它跨回合存活，
           // turn.ended 兜底据此不收它，等子代理自己的终态帧）；其余独立卡（swarm /
-          // 嵌套 / 旧引擎）也 true；前台归并卡与父调用同生命周期，不建键。
+          // 嵌套 / 无父 ref）也 true；前台归并卡与父调用同生命周期，不建键。
           content: buildToolContent({
             subagent:
               p.model == null && rawName !== TOWER_WORKER_PROFILE
@@ -2973,7 +2831,7 @@ export class KimiKapAdapter implements EngineAdapter {
     const usage = p.usage as Json | undefined;
     if (!(view.usageSteps ?? 0) && !view.usageTakenByTask) {
       this.addStepUsage(usage, { model: view.model });
-      if (p.v2 === true && usage) view.usageTakenByTask = true;
+      if (usage) view.usageTakenByTask = true;
     }
     const summary =
       type === 'subagent.completed'
@@ -2981,8 +2839,8 @@ export class KimiKapAdapter implements EngineAdapter {
         : type === 'subagent.failed'
           ? String(p.error ?? '')
           : '';
-    // v2 摘要全文（契约 225）；legacy 保留既有 2000 截断。
-    const summaryText = p.v2 === true ? summary : summary.length > 2000 ? `${summary.slice(0, 2000)}…` : summary;
+    // transcript 摘要全文（契约 225）。
+    const summaryText = summary;
     const card = buildToolCard({
       turnId,
       toolCallId: view.toolCallId,
@@ -3160,19 +3018,6 @@ export class KimiKapAdapter implements EngineAdapter {
     }
     if (this.bg.settle({ key, title, onUnderflow: 'compensate' })) return;
     this.bg.settle({ title, onUnderflow: 'compensate' });
-  }
-
-  /** 账本归零并广播 reset 自愈渲染层（rollback 只发 reset，无发 terminated 的能力
-   * —— 回滚不得播完成公告）。调用点（全部是「断线窗口事件已不可重放」的判据）：
-   * 首次附着的 ack / 游标续订 ack 判出换代（epoch 不同或缺 epoch 保守）/
-   * resync_required（durable 断档）。
-   *
-   * 塔成员台账同属「事件代际」：断线窗口可能已丢 spawned/终态帧，旧计数不再可信
-   *（引擎重连后若塔仍在跑，后续 subagent 事件会重建；已终结的不会重复上报），
-   * 故一并归零并广播 —— 宁可暂时少计（下次事件即修正），绝不多计（卡死假态）。 */
-  private resetBackgroundLedger(): void {
-    this.towerBackground.reset();
-    this.resetBackgroundTaskDetails();
   }
 
   /** 明细台账随计数账本同批归零（契约 506）。**没有明细时不发 reset**：空台账帧

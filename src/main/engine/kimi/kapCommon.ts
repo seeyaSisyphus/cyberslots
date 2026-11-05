@@ -7,7 +7,6 @@ import type { GoalInfo, PermissionMode } from '@shared/types';
 
 import { L } from '../../i18n';
 import {
-  buildLegacySubscribe,
   buildSubscribeV2,
   decideV2Ack,
   type KapWireProfile,
@@ -461,91 +460,78 @@ export interface KapSubscriptionSocket {
 /** 订阅协调器宿主：只暴露状态读写与既有事件出口，决策全部留在本叶子。 */
 export interface KapSubscriptionHost {
   wire(): KapWireProfile | undefined;
-  gen(): number;
-  legacyFallbackGen(): number | undefined;
-  markLegacyFallback(): void;
-  hasHelloBuffer(): boolean;
   sessionId(): string;
   watermarks(): Record<string, number>;
-  cursor(): { seq: number; epoch?: string };
   accepted(): void;
   recoverCold(): void;
   resync(): void;
   engineError(message: string): void;
   audit(kind: string, summary: KapAuditSummary): void;
-  notice(text: string): void;
 }
 
 const SUBSCRIBE_ACK_TIMEOUT_MS = 2_000;
-const TRANSCRIPT_PROBE_TIMEOUT_MS = 2_000;
 
 /**
- * subscribe_v2 的 2s ack 看护与 2.4.0 首个 prompt 的 transcript 探针。
- * - 2.4.x：ack 超时或显式拒绝 → 同代次一次性 legacy 降级（可见 notice）；
- * - 2.5+/未知：重试一次 subscribe_v2，仍失败 → 显式 error（绝不静默）；
- * - 2.4.0 ack 成功但首个 prompt 后 2s 无 reset/ops → 同代次一次性 legacy 降级。
+ * subscribe_v2 的 2s ack 看护（kimi-code 2.5.0 基准）。
+ * - 2.5+：ack 超时/拒绝 → 重试一次 subscribe_v2，仍失败 → 显式 error；
+ * - 旧 server 不再走 legacy：版本低于 2.5.0 由 wire 选路直接判 unsupported。
  */
 export class KapSubscriptionCoordinator {
   private ackTimer: NodeJS.Timeout | undefined;
-  private probeTimer: NodeJS.Timeout | undefined;
   private ackRetries = 0;
   private lastResyncAt = 0;
-  private awaitTranscript = false;
-  private promptProbed = false;
   private socket: KapSubscriptionSocket | undefined;
+  /** 当前 subscribe_v2 请求 id：只认该 id 的 ack，client_hello ack 不得误当订阅回执。 */
+  private subscribeRequestId: string | undefined;
 
   constructor(private readonly host: KapSubscriptionHost) {}
 
   send(socket: KapSubscriptionSocket): void {
     this.socket = socket;
     const wire = this.host.wire();
-    if (wire?.events === 'transcript') {
-      this.sendV2();
-      return;
-    }
-    if (wire?.transport !== 'legacy') {
-      this.host.audit('transport-unknown', { id: this.host.sessionId() });
-      this.host.notice(
-        L('Kimi 引擎版本未知，未能建立事件订阅', 'Kimi engine version is unknown — event subscription not established'),
+    if (wire?.transport === 'unsupported') {
+      this.host.audit('transport-unsupported', { id: this.host.sessionId() });
+      this.host.engineError(
+        L(
+          'Kimi Code 版本过低：本程序以 2.5.0 为最低版本，请升级 kimi-code 后重试',
+          'Kimi Code is too old: this app requires 2.5.0 or newer — upgrade kimi-code and retry',
+        ),
       );
       return;
     }
-    const cursor = this.host.cursor();
-    socket.send(
-      JSON.stringify(
-        buildLegacySubscribe(
-          this.host.sessionId(),
-          cursor.seq > 0 ? cursor : undefined,
-          randomUUID(),
+    if (wire?.transport !== 'v2') {
+      this.host.audit('transport-unknown', { id: this.host.sessionId() });
+      this.host.engineError(
+        L(
+          'Kimi Code 版本未知，未能建立事件订阅；请确认已安装 2.5.0 或更高版本',
+          'Kimi Code version is unknown — event subscription not established; make sure 2.5.0 or newer is installed',
         ),
-      ),
-    );
+      );
+      return;
+    }
+    this.sendV2();
   }
 
-  onAck(payload: Record<string, unknown>, id: string): void {
+  onAck(payload: Record<string, unknown>, id: string, code?: number): void {
+    if (this.subscribeRequestId !== undefined && id !== this.subscribeRequestId) {
+      this.host.audit('ack-ignored', { id });
+      return;
+    }
     this.clearAck();
     const now = Date.now();
-    const wire = this.host.wire();
     const decision = decideV2Ack({
       payload,
       sessionId: this.host.sessionId(),
-      majorMinor: wire?.majorMinor,
-      hasHelloBuffer: this.host.hasHelloBuffer(),
-      legacyFallbackGen: this.host.legacyFallbackGen(),
-      gen: this.host.gen(),
       subscribeRetries: this.ackRetries,
       now,
       lastResyncAt: this.lastResyncAt,
+      code,
     });
     switch (decision.action) {
       case 'accepted':
         this.ackRetries = 0;
         this.host.accepted();
-        this.awaitTranscript = wire?.degraded === '2.4.0-legacy';
         break;
-      case 'legacy-fallback':
-        this.fallback(id, 'v2 ack rejected');
-        return;
       case 'retry-subscribe':
         this.ackRetries += 1;
         this.sendV2();
@@ -567,32 +553,11 @@ export class KapSubscriptionCoordinator {
     }
   }
 
-  /** 任何 transcript.reset/ops 都是「v2 确实在推送」的证据。 */
-  onTranscript(): void {
-    this.awaitTranscript = false;
-    this.clearProbe();
-  }
-
-  /** 首个 prompt 已提交：2.4.0 需要 2s 内看到 transcript，否则降级 legacy。 */
-  onPrompt(): void {
-    if (!this.awaitTranscript || this.promptProbed) return;
-    this.promptProbed = true;
-    this.clearProbe();
-    this.probeTimer = setTimeout(() => {
-      this.probeTimer = undefined;
-      if (!this.awaitTranscript) return;
-      this.fallback(this.host.sessionId(), '2.4.0 transcript probe timeout');
-    }, TRANSCRIPT_PROBE_TIMEOUT_MS);
-    this.probeTimer.unref?.();
-  }
-
-  /** 新连接/关闭：清计时器与一次性探针状态（重连后重新判定）。 */
+  /** 新连接/关闭：清计时器（重连后重新判定）。 */
   reset(): void {
     this.clearAck();
-    this.clearProbe();
     this.ackRetries = 0;
-    this.awaitTranscript = false;
-    this.promptProbed = false;
+    this.subscribeRequestId = undefined;
   }
 
   dispose(): void {
@@ -603,9 +568,9 @@ export class KapSubscriptionCoordinator {
   private sendV2(): void {
     const socket = this.socket;
     if (!socket) return;
-    socket.send(
-      JSON.stringify(buildSubscribeV2(this.host.sessionId(), this.host.watermarks(), randomUUID())),
-    );
+    const frame = buildSubscribeV2(this.host.sessionId(), this.host.watermarks(), randomUUID());
+    this.subscribeRequestId = frame.id;
+    socket.send(JSON.stringify(frame));
     // 同一连接的重复重发（pending 回放）不得刷新首包的 2s 期限，否则 ack 永远等不到。
     if (this.ackTimer === undefined) this.armAck();
   }
@@ -620,16 +585,6 @@ export class KapSubscriptionCoordinator {
   }
 
   private onAckTimeout(): void {
-    const wire = this.host.wire();
-    const on24Line = wire?.majorMinor?.major === 2 && wire.majorMinor.minor === 4;
-    if (
-      on24Line &&
-      this.host.hasHelloBuffer() &&
-      this.host.legacyFallbackGen() !== this.host.gen()
-    ) {
-      this.fallback(this.host.sessionId(), 'subscribe_v2 ack timeout');
-      return;
-    }
     if (this.ackRetries < 1) {
       this.ackRetries += 1;
       this.sendV2();
@@ -637,34 +592,17 @@ export class KapSubscriptionCoordinator {
     }
     this.host.audit('v2-ack-rejected', { id: this.host.sessionId() });
     this.host.engineError(
-      L('Kimi transcript 订阅无响应，未能接收事件', 'Kimi transcript subscription got no acknowledgement — no events received'),
+      L(
+        'Kimi transcript 订阅无响应，未能接收事件；请确认 kimi-code 2.5.0+ 正常运行',
+        'Kimi transcript subscription got no acknowledgement — make sure kimi-code 2.5.0+ is running',
+      ),
     );
-  }
-
-  private fallback(id: string, kind: string): void {
-    this.host.markLegacyFallback();
-    this.host.audit('v2-ack-rejected', { id, kind });
-    // 降级是自动兼容路径，legacy 事件仍可用；不向用户暴露内部协议名，只留审计。
-    this.clearAck();
-    this.clearProbe();
-    try {
-      this.socket?.close();
-    } catch {
-      /* already closed */
-    }
   }
 
   private clearAck(): void {
     if (this.ackTimer !== undefined) {
       clearTimeout(this.ackTimer);
       this.ackTimer = undefined;
-    }
-  }
-
-  private clearProbe(): void {
-    if (this.probeTimer !== undefined) {
-      clearTimeout(this.probeTimer);
-      this.probeTimer = undefined;
     }
   }
 }

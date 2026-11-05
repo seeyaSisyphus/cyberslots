@@ -1,7 +1,7 @@
 /**
- * KAP interaction 帧 → legacy 卡片形状 / 应答体 / 错误码分类（纯函数）。
+ * KAP interaction 帧 → 卡片形状 / 应答体 / 错误码分类（纯函数）。
  *
- * 协议事实（2.4.x，`probe-2 §4.7` / `probe-1 §5`）：
+ * 协议事实（2.5，`probe-2 §4.7` / `probe-1 §5`）：
  * - 帧是**扁平**的：没有 `seq`/`epoch`/`payload` 包装；
  * - approval 的可展示字段都在 `request`，`tool_call_id` 只在帧顶层；
  * - question 的 `question.id`（`q_0`）是提交 `answers` 的唯一 key，不能被
