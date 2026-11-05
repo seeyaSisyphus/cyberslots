@@ -314,4 +314,17 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
   nativeInjectTransport?(): unknown;
 }
 
+/**
+ * 原生「继续生成」facet（契约 486：新增能力走独立 facet，不再平铺主接口）。
+ *
+ * 语义 = 向引擎发**空 content** 的 prompt，续跑上一回合失败且可续的请求
+ * （dsh 0.2.2-rc.1 的 `conversationContinuation` 投影）。调用方在返回 false 时
+ * 回落「发送文本『继续』」的通用路径 —— 故不支持该协议的引擎不实现本 facet，
+ * 无需在 UI 侧按引擎名分支。
+ */
+export interface Continuable {
+  /** @returns true = 已受理并起跑；false = 当前不可续跑（不产生任何回合）。 */
+  continueTurn(): Promise<boolean>;
+}
+
 export type EngineEventSink = (event: EngineEvent) => void;

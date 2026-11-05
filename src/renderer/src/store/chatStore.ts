@@ -10,6 +10,7 @@ import { useRaceStore } from './raceStore';
 // 瞬态操作反馈统一出口（契约 306）：失败/回执这类**一次性 UI 反馈**绝不落消息流，
 // 一律走全局轻量 Toast（严禁 announceSystem → sessionAppendNote 持久化落盘）。
 import { showCompactSessionError, showToast } from './toastStore';
+import { runContinueTurn } from './continueTurnAction';
 // 非 hook 取词（store 内没有 React 上下文）：i18n.ts 反向 import 本 store 的
 // useChatStore.getState()，但只在 translate() 调用时读取 —— 初始化期互不触碰，
 // 循环 import 安全；本文件不新增任何顶层 useChatStore 依赖。
@@ -712,6 +713,9 @@ interface ChatState {
   markSessionRead(id: string): Promise<void>;
   /** 错误卡一键重试：重发该会话最后一条用户提问（未水合时直接读持久化历史）。 */
   retryLast(sessionId: string): Promise<boolean>;
+  /** 原生「继续生成」：以空 prompt 续跑失败回合（dsh `conversationContinuation`）。
+   *  true = 引擎已受理；false = 不支持/不可续 —— 调用方回落 `sendPromptTo('继续')`。 */
+  continueTurn(sessionId: string): Promise<boolean>;
   /** 卡面 steer：运行中注入指令（kimi KAP `prompts:steer` / codex 原生），
    *  不可注入降级排队（连同附件与选区一并入队，不丢内容），
    *  空闲/出错会话直接作为新提问发送。 */
@@ -4191,6 +4195,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (!lastUser || lastUser.kind !== 'user') return false;
     await get().sendPromptTo(sessionId, lastUser.text, lastUser.attachments, undefined, lastUser.selections);
     return true;
+  },
+
+  async continueTurn(sessionId) {
+    return runContinueTurn({
+      archived: get().sessions.find((m) => m.id === sessionId)?.archived === true,
+      native: () => window.cyberslots.sessionContinue(sessionId),
+      fallback: () => get().sendPromptTo(sessionId, '继续'),
+      onError: (err) =>
+        rlog.warn('chat', 'sessionContinue ipc failed', { sessionId, err: String(err) }),
+    });
   },
 
   async steerLive(sessionId, text, attachments, selections) {

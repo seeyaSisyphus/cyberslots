@@ -187,6 +187,37 @@ describe('报错卡 · 原文展开', () => {
 });
 
 describe('报错卡 · 与重试行共存', () => {
+  it('★ 重试当前任务调用原生 continue（回落逻辑在 store 内，组件不再分支）', async () => {
+    const continueSpy = vi.spyOn(useChatStore.getState(), 'continueTurn').mockResolvedValue(true);
+    try {
+      const el = await render(errMsg({ retry: { attempt: 3, maxAttempts: 3, exhausted: true } }));
+      const btn = [...el.querySelectorAll('button')].find((b) => b.textContent?.includes('重试当前任务'));
+      expect(btn, '应存在「重试当前任务」按钮').toBeTruthy();
+      await act(async () => {
+        btn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      expect(continueSpy).toHaveBeenCalledWith('s-err');
+    } finally {
+      continueSpy.mockRestore();
+    }
+  });
+
+  it('★ store.continueTurn：原生不可续时回落发送文本「继续」', async () => {
+    const sendSpy = vi.spyOn(useChatStore.getState(), 'sendPromptTo').mockResolvedValue(undefined as never);
+    const prev = (window as unknown as { cyberslots?: unknown }).cyberslots;
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      ...(prev as object | undefined),
+      sessionContinue: vi.fn().mockResolvedValue(false),
+    };
+    try {
+      expect(await useChatStore.getState().continueTurn('s-err')).toBe(false);
+      expect(sendSpy).toHaveBeenCalledWith('s-err', '继续');
+    } finally {
+      (window as unknown as { cyberslots?: unknown }).cyberslots = prev;
+      sendSpy.mockRestore();
+    }
+  });
+
   it('重试态与原文入口互不干扰（同一张卡内共存）', async () => {
     const el = await render(
       errMsg({

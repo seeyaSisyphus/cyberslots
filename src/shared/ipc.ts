@@ -110,6 +110,8 @@ export const IPC = {
   sessionForkEngine: 'session:fork-engine',
   sessionEngineSwitchPlan: 'session:engine-switch-plan',
   sessionCompact: 'session:compact',
+  /** 原生「继续生成」（空 prompt 续跑失败回合；不支持/不可续时返回 false，调用方回落文本）。 */
+  sessionContinue: 'session:continue',
   sessionShadowRefusal: 'session:shadow-refusal',
   sessionChangesList: 'session:changes-list',
   sessionChangesDiff: 'session:changes-diff',
@@ -1748,6 +1750,9 @@ export interface CyberSlotsApi {
    *（调用方须显式传 recent 档 —— 有损只能由用户选定）。 */
   sessionForkEngine(sessionId: string, engine: EngineId, opts?: EngineSwitchOptions): Promise<SessionMeta>;
   sessionCompact(sessionId: string): Promise<void>;
+  /** 原生「继续生成」（空 prompt 续跑失败回合）。true = 引擎已受理并起跑；
+   *  false = 该引擎不支持 / 当前不可续跑 —— 调用方回落发送文本「继续」。 */
+  sessionContinue(sessionId: string): Promise<boolean>;
   /** 本会话所属工作区的影子 git 判拒状态（null = 未拒用）：行条可见性真源，
    *  切会话/重连后补拉（事件只在状态变化时下发）。 */
   sessionShadowRefusal(sessionId: string): Promise<ShadowRefusal | null>;
