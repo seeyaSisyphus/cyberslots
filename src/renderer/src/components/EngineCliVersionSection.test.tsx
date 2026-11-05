@@ -752,7 +752,7 @@ describe('EngineCliVersionSection：升级交互', () => {
 });
 
 describe('EngineCliVersionSection：多列水平严格对齐网格结构', () => {
-  it('每一行均采用统一的 6 列 Grid 结构，且缺少路径时仍严格保留占位列防止错位', async () => {
+  it('每一行均采用统一的 5 列 Grid 结构，移除多余下钻箭头且缺少路径时仍严格保留占位列防止错位', async () => {
     installApi({
       versions: [
         base({
@@ -786,17 +786,19 @@ describe('EngineCliVersionSection：多列水平严格对齐网格结构', () =>
 
     await renderSection();
     const gridRows = container.querySelectorAll(
-      'div[class*="grid-cols-[36px_minmax(0,1fr)_124px_64px_156px_20px]"]',
+      'div[class*="grid-cols-[20px_minmax(0,1fr)_124px_64px_156px]"]',
     );
     expect(gridRows.length).toBe(3);
 
     gridRows.forEach((row) => {
-      // 必须严格拥有 6 个直接子元素对应 6 个列槽位
-      expect(row.children.length).toBe(6);
-      // 第 1 列：排序手柄无原生 title（由 Tip 组件承载，契约 219）
+      // 必须严格拥有 5 个直接子元素对应 5 个列槽位
+      expect(row.children.length).toBe(5);
+      // 第 1 列：排序手柄定宽 20px 居中且无原生 title、无数字序号（契约 219 / 356）
+      expect(row.children[0]?.className).toContain('w-[20px]');
       const handle = row.children[0]?.querySelector('[data-drag-handle]');
       expect(handle).not.toBeNull();
       expect(handle?.getAttribute('title')).toBeNull();
+      expect(row.children[0]?.textContent).toBe('');
       // 第 2 列：图标与名称
       expect(row.children[1]?.querySelector('svg')).not.toBeNull();
       // 第 3 列：版本号定宽槽位
@@ -806,8 +808,6 @@ describe('EngineCliVersionSection：多列水平严格对齐网格结构', () =>
       // 第 5 列：操作/状态区（定宽右对齐）
       expect(row.children[4]?.className).toContain('w-[156px]');
       expect(row.children[4]?.className).toContain('justify-end');
-      // 第 6 列：下钻箭头槽位
-      expect(row.children[5]?.className).toContain('w-[20px]');
     });
 
     // kimi 行第 4 列：渠道徽标携带锚定路径

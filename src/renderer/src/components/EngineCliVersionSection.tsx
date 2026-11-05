@@ -25,7 +25,7 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, GripVertical, RefreshCw } from 'lucide-react';
+import { GripVertical, RefreshCw } from 'lucide-react';
 
 import type {
   EngineCliUpdatePhase,
@@ -110,10 +110,10 @@ if (DRAG_BLANK_IMG) {
   DRAG_BLANK_IMG.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 }
 
-/** 引擎版本行网格列定义：手柄+序号(36px) / 图标+名称+特色(1fr) / 版本号(124px) / 渠道徽标(64px) / 状态与操作(156px) / 展开指示(20px)。
+/** 引擎版本行网格列定义：手柄(20px) / 图标+名称+特色(1fr) / 版本号(124px) / 渠道徽标(64px) / 状态与操作(156px)。
  *  右侧各列严格固定定宽，弹性自适应完全收敛在列 2，确保全引擎在任意屏幕宽度下像素级绝对对齐。 */
 const ROW_GRID_CLS =
-  'grid grid-cols-[36px_minmax(0,1fr)_124px_64px_156px_20px] items-center gap-3 px-4 py-2.5';
+  'grid grid-cols-[20px_minmax(0,1fr)_124px_64px_156px] items-center gap-3 px-4 py-2.5';
 /** 弹窗里要展示的计划（含该引擎的可读名）。 */
 interface PendingUpdate {
   info: EngineCliVersionInfo;
@@ -596,12 +596,12 @@ export function EngineCliVersionSection({
                 } ${dragging ? 'z-10 opacity-70 bg-bg-hover shadow-lg' : ''} ${off ? 'opacity-60' : ''}`}
               >
                 <div className={ROW_GRID_CLS}>
-                  {/* 列 1：排序手柄与序号（水平中轴对齐，接入 Tip 组件） */}
-                  <div className="flex items-center justify-start self-center">
+                  {/* 列 1：排序手柄（绝对居中，接入 Tip 组件） */}
+                  <div className="flex w-[20px] shrink-0 items-center justify-center self-center">
                     <Tip content={t('engineOrderDrag')} side="top">
                       <div
                         data-drag-handle
-                        className="group/drag inline-flex items-center gap-1 select-none text-ink-faint/60 hover:text-ink cursor-grab active:cursor-grabbing rounded py-1 px-0.5 transition"
+                        className="group/drag flex h-6 w-5 items-center justify-center select-none text-ink-faint/50 hover:text-ink cursor-grab active:cursor-grabbing rounded hover:bg-bg-hover/60 transition"
                         onPointerDown={(e) => {
                           e.stopPropagation();
                           setDragArmedId(info.engine);
@@ -609,7 +609,6 @@ export function EngineCliVersionSection({
                         onPointerUp={() => setDragArmedId(null)}
                       >
                         <GripVertical size={13} className="shrink-0 group-hover/drag:text-accent transition" />
-                        <span className="w-3.5 text-center font-mono text-[11px] tabular-nums leading-none">{i + 1}</span>
                       </div>
                     </Tip>
                   </div>
@@ -700,11 +699,6 @@ export function EngineCliVersionSection({
                         {info.state === 'unmanaged' ? t('cliManual') : ''}
                       </span>
                     )}
-                  </div>
-
-                  {/* 列 6：跳转子页入口指示（定宽 20px，右对齐） */}
-                  <div className="flex w-[20px] shrink-0 items-center justify-end">
-                    <ChevronRight size={14} className="shrink-0 text-ink-faint/60 group-hover/row:text-ink-soft transition" />
                   </div>
                 </div>
 
