@@ -1,5 +1,15 @@
 # 4.12 引擎层
 
+## codex 内置 MCP 工具清单改文件注入（2026-11-05，功能设计遗漏收口，契约 513）
+
+- **背景与根因（功能设计遗漏）**：用户 Windows 真机同时开启 browser use 与 computer use 后，所有 codex 会话均在 spawn 阶段报 `spawn ENAMETOOLONG`，codex 进程从未启动；claude / omp 正常，关掉任一工具域即可启动。codex 是唯一把完整 MCP 工具清单经 `-c mcp_servers.<name>.env` 内联进 argv 的引擎：browser（32 工具）+ computer（13 工具）的 manifest 合计约 29k 字符，叠加 TOML 与 Windows 引号/反斜杠转义后超过 `CreateProcessW` 的 32767 字符上限。既有 `CODEX_ARGS_BUDGET=8000` 只约束扩展注册表条目，内置 browser / computer 链路没有长度闸口，最终以原生 errno 冒到会话错误卡。属「codex MCP 注入只规划了 argv 内联、漏了 Windows 命令行长度上限与文件传输通道」的功能设计遗漏。
+- **① 每会话 manifest 文件（`src/main/infra/mcpLoopback.ts`）**：`codexArgs` 把完整 manifest 原样原子写入 `codex-manifest-<sessionId>.json`，argv 只传 `CYBERSLOTS_MCP_MANIFEST_FILE` 路径；内联 `CYBERSLOTS_MCP_MANIFEST` 从 codex env 删除。工具清单不裁剪、不降级，browser 32 + computer 13 全量保留；按用户复算命令行由约 37.6k 字符降至约 1.8k。`forgetSession` 同步回收该文件，`server.mjs` / `endpoint.json` 等全局单份文件不动。
+- **② 生成脚本优先读文件（`src/main/infra/mcpServerScript.ts`）**：stdio MCP server 启动时优先读取 manifest 文件，保留旧 env 注入兼容；文件不可读且没有旧 env 时向 stderr 写明原因并 `exit(1)`，**绝不返回空 `tools/list` 冒充在线**。文件路径 env 键由 `MCP_MANIFEST_FILE_ENV` 单一常量同时供生产者与生成脚本使用，避免两侧字面量漂移。
+- **③ spawn 超长可读归因（`src/main/engine/codex/codexSpawnError.ts` / `CodexAdapter.ts`）**：同步 throw 与异步 child `error` 两条路径统一处理 `ENAMETOOLONG`，转为 `cli.args-too-long`；错误文案与日志带参数字符数与 MCP server 名，不再只留 `spawn ENAMETOOLONG`；其他 spawn 错误维持原 `cli.not-found` 归因。同步 spawn 构造下沉为叶子函数 `spawnCodexProcess`，`CodexAdapter` 体量不超过架构棘轮基线。
+- **关键文件**：`src/main/infra/mcpLoopback.ts`、`src/main/infra/mcpServerScript.ts`、`src/main/engine/codex/codexSpawnError.ts`、`src/main/engine/codex/CodexAdapter.ts`、`src/main/infra/mcpLoopback.test.ts`、`src/main/infra/mcpServerScript.test.ts`、`src/main/engine/codex/CodexAdapter.spawnError.test.ts`。
+- **验证**：定向 `mcpLoopback` / `mcpServerScript` / `CodexAdapter.spawnError` / `BrowserService` / `ComputerService` **5 文件 / 176 例全绿**；覆盖超 30k 字符 manifest 不进入 argv、文件内容逐字保真、文件缺失显式退出与旧 env 回落、会话文件清理、同步/异步 `ENAMETOOLONG` 与普通 ENOENT 归因；三条变异自检（恢复 env 内联 / 禁用文件读取 / 改回 `cli.not-found`）均按预期转红后复原；`npm run typecheck` 四配置及静态门禁链通过；按契约 417 **未跑全量**。**待用户实测（Windows）**：同时开启 browser + computer → 新建 codex 会话正常启动、工具数为 32 + 13、命令行总长低于 32767；会话销毁后 `codex-manifest-<sessionId>.json` 被清理；claude / omp 注入行为不变。
+- **行为口诀**：**「清单落文件，argv 只传路径；文件坏了就报错，绝不空表装在线」**。
+
 ## Antigravity 引擎退役（2026-11-03，用户决策）
 
 用户要求「把 antigravity 引擎相关代码也去掉」，并明确「没有 agy 对话，不需要处理 agy 对话恢复的场景，无需处理任何 agy 相关场景」。本轮按**整条引擎退役**执行：

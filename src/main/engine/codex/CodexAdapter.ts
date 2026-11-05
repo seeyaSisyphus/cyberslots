@@ -7,7 +7,7 @@
  * 本程序只做进程级参数覆盖（MCP 注入、catalog 补丁、developer_instructions）。
  */
 
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { open } from 'node:fs/promises';
 import { StringDecoder } from 'node:string_decoder';
@@ -72,13 +72,14 @@ import { L } from '../../i18n';
 import { killEngineTree, awaitEngineTreeExit } from '../killTree';
 import { EngineStartError } from '../engineError';
 import { mcpServerNamesFromCodexArgs } from '../mcpServerNames';
+import { codexSpawnError, spawnCodexProcess } from './codexSpawnError';
 import { tomlScalar } from '../../extension/mcpProjection';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { withTimeout } from '../../util/async';
 import { errorMessage, forkThreadWithRecovery, NdjsonRpc, readNextCursor, RpcError, timeoutMsg } from './rpc';
-import { codexSpawnEnv, resolveCodexCli } from './resolveCodex';
+import { resolveCodexCli } from './resolveCodex';
 import { formatCompactionTitle } from '../compactionFormat';
 
 const INIT_TIMEOUT_MS = 30_000;
@@ -596,14 +597,7 @@ export class CodexAdapter implements EngineAdapter {
       ],
       this.opts.cliEntry,
     );
-    const child = spawn(spec.command, spec.args, {
-      cwd: this.opts.cwd,
-      shell: spec.shell ?? false,
-      env: codexSpawnEnv(spec.managedRoot),
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true, // 防止 Windows 下闪出 cmd 控制台窗口
-    });
-    this.child = child;
+    const child = (this.child = spawnCodexProcess(spec, this.opts.cwd));
     log.info('engine.codex', 'engine spawned', {
       command: spec.command,
       args: spec.args.join(' '),
@@ -676,10 +670,7 @@ export class CodexAdapter implements EngineAdapter {
       this.onServerRequest.bind(this),
     );
     if (this.spawnError) {
-      throw new EngineStartError(
-        { source: 'client', cause: 'environment', impact: 'blocking', phase: 'spawn', code: 'cli.not-found' },
-        `${L('无法启动 codex CLI', 'Failed to launch the codex CLI')}: ${this.spawnError.message}`,
-      );
+      throw codexSpawnError(this.spawnError, spec.command, spec.args);
     }
 
     try {
@@ -695,10 +686,7 @@ export class CodexAdapter implements EngineAdapter {
     } catch (err) {
       const spawnError = this.spawnError as Error | undefined;
       if (spawnError) {
-        throw new EngineStartError(
-          { source: 'client', cause: 'environment', impact: 'blocking', phase: 'spawn', code: 'cli.not-found' },
-          `${L('无法启动 codex CLI', 'Failed to launch the codex CLI')}: ${spawnError.message}`,
-        );
+        throw codexSpawnError(spawnError, spec.command, spec.args);
       }
       throw err;
     }

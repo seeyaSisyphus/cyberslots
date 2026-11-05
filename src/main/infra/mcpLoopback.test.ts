@@ -10,7 +10,7 @@
  *  · listen 失败后清 http 状态，下一次 ensure 可重试成功（审计 ①）；
  *  · close 与 ensure 并发不丢 endpoint（close 收尾绝不删新 listener 的 endpoint）；
  *  · close 关端口 + 删 endpoint.json（幂等）；close 后 ensure 可重新拉起；
- *  · forgetSession 只删本会话 claude 配置（全局单份文件绝不动）；
+ *  · forgetSession 只删本会话 claude 配置与 codex manifest（全局单份文件绝不动）；
  *  · 注册面：脚本物化 / ACP spec / env 注入 / codex 参数 / claude 配置合并与原子写。
  *
  * 不依赖 electron：目录由用例传入临时目录，logger 走 mock。
@@ -29,6 +29,7 @@ const logger = vi.hoisted(() => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(),
 vi.mock('../log/logger', () => ({ log: logger }));
 
 import { MCP_CALL_BODY_MAX, McpLoopback, type McpLoopbackCfg } from './mcpLoopback';
+import { MCP_MANIFEST_FILE_ENV } from './mcpServerScript';
 
 const SERVER_NAME = 'cyberslots-browser';
 const MANIFEST = JSON.stringify([
@@ -375,11 +376,17 @@ describe('生命周期（ensure / close）', () => {
 });
 
 describe('会话文件回收', () => {
-  it('forgetSession 只删本会话 claude 配置（server.mjs 等全局单份文件绝不动）', async () => {
+  it('forgetSession 只删本会话 claude 配置与 codex manifest（全局单份文件绝不动）', async () => {
     const loop = makeLoop();
     const s1 = loop.claudeConfigPath('s1');
     const s2 = loop.claudeConfigPath('s2');
+    loop.codexArgs('s1');
+    loop.codexArgs('s2');
+    const manifest1 = join(dir, 'codex-manifest-s1.json');
+    const manifest2 = join(dir, 'codex-manifest-s2.json');
     const script = join(dir, 'server.mjs');
+    expect(existsSync(manifest1)).toBe(true);
+    expect(existsSync(manifest2)).toBe(true);
     expect(existsSync(s1)).toBe(true);
     expect(existsSync(script)).toBe(true);
 
@@ -387,6 +394,8 @@ describe('会话文件回收', () => {
 
     expect(existsSync(s1)).toBe(false);
     expect(existsSync(s2)).toBe(true);
+    expect(existsSync(manifest1)).toBe(false);
+    expect(existsSync(manifest2)).toBe(true);
     expect(existsSync(script)).toBe(true);
 
     // 空 id / 不存在的会话：幂等，不抛也不误删。
@@ -429,6 +438,31 @@ describe('注册面（脚本物化 / ACP / claude / codex）', () => {
     const codex = loop.codexArgs('s1');
     expect(codex.join(' ')).toContain(SERVER_NAME);
     expect(codex.join(' ')).toContain('server.mjs');
+    expect(codex.join(' ')).toContain(`${MCP_MANIFEST_FILE_ENV}=`);
+    expect(codex.join(' ')).not.toContain('CYBERSLOTS_MCP_MANIFEST=');
+    expect(codex.join(' ')).not.toContain(MANIFEST);
+    expect(codex.join(' ').length).toBeLessThan(8000);
+    const manifestFile = join(dir, 'codex-manifest-s1.json');
+    expect(readFileSync(manifestFile, 'utf8')).toBe(MANIFEST);
+    expect(codex.join(' ')).toContain(manifestFile);
+  });
+
+  it('大型 codex manifest 不内联 argv，文件逐字保真（Windows 32767 上限回归）', () => {
+    const manifest = JSON.stringify(
+      Array.from({ length: 45 }, (_, index) => ({
+        name: `tool_${index}`,
+        description: `user's tool ${index} ${'x'.repeat(700)}`,
+        inputSchema: { type: 'object', properties: {} },
+      })),
+    );
+    expect(manifest.length).toBeGreaterThan(30_000);
+    const loop = makeLoop({ manifestJson: () => manifest });
+
+    const args = loop.codexArgs('large');
+    expect(args.join(' ').length).toBeLessThan(8000);
+    expect(args.join(' ')).not.toContain(manifest);
+    expect(readFileSync(join(dir, 'codex-manifest-large.json'), 'utf8')).toBe(manifest);
+    expect(readdirSync(dir).filter((name) => name.includes('.tmp-'))).toEqual([]);
   });
 
   it('claude 配置：合并用户 mcpServers，坏 JSON 只留受管项并留痕；原子写不留 tmp', async () => {

@@ -232,3 +232,5 @@
 506. **引擎自报「终态 / 静默」信号的语义边界契约（强制）**：`agent_end.isTerminal` 一类信号只说明「没有 continuation / async delivery」，**不等于后台作业已结束**；适配器不得据此清掉仍挂在 rail 台账上存活的作业账，必须保留其 `background.status` 计数，直到作业自身终态帧或 `session_settled` / 引擎退出才同批出清。后台任务明细（rail）与计数（placeholder / 看板 / 侧栏 / 排序）只许同生同灭，任一方向的分叉都属缺陷。
 
 512. **子代理进度行槽位单一写者契约（强制）**：`content.progress.line` 同一时刻只允许一个行源 —— 适配器自行用引擎 intent / 工具 intent 提供进度行时，`pushText` / `pushThink` 必须传 `line: false` 关闭共享件的正文尾行自动推导；引擎 intent 缺席需退回正文尾行时按 per-view 粘滞标志决定，严禁逐帧切换行源（同一槽位两个写者会高频互覆盖）。卡面进度帧可按 line / stats / model 等签名去重，但去重不得短路后台 rail 自己的字段去重，也不得吞掉终态、重试首帧与 transcript 帧。
+
+513. **跨平台命令行注入必须为 MCP 工具清单保留文件通道契约（强制）**：凡经 argv / shell 传递每会话 MCP 清单的引擎（如 codex `-c mcp_servers.*.env`），完整工具清单严禁内联进命令行，必须原子落每会话文件并只传路径，会话回收时清理；文件缺失/损坏且无兼容 env 时 MCP server 必须显式报错退出，不得返回空 `tools/list` 冒充在线。spawn 遇到 `ENAMETOOLONG` 必须转为带参数字符数与 MCP server 名的可读启动错误，不得只留原生 errno。
