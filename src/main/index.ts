@@ -15,6 +15,7 @@ import { migrateDataDirSchemas, VERSIONED_FILES } from './config/schemaVersion';
 import { SettingsStore } from './config/settings';
 import { L, setMainLang } from './i18n';
 import { SessionManager } from './engine/SessionManager';
+import { markInterruptedOnQuit } from './engine/sessionInterruptedOnQuit';
 import { compatAudit } from './engine/compatAudit';
 import { enableObservability } from './engine/shadowGitObserver';
 import { CronService } from './cron/CronService';
@@ -1072,6 +1073,15 @@ function startApp(): void {
     },
     cleanup: () => {
       log.info('app.shutdown', 'before-quit: disposing services', { isDev });
+      // 必须在任何 host.stop()/adapter.dispose() 之前盖章：dsh/opencode 的共享宿主
+      // stop 与 Pi 的 dispose 会把 status 改成 error/closed 并盖 completedAt，等重启
+      // 时再按 wasActive 推断就会落进「待处理/最近完成」而不是总控台「被打断」列。
+      const markInterrupted = sessions ? markInterruptedOnQuit(sessions) : Promise.resolve(0);
+      void markInterrupted
+        .then((count) => {
+          if (count > 0) log.info('app.shutdown', 'interrupted sessions marked', { count });
+        })
+        .catch((err) => log.warn('app.shutdown', 'mark interrupted sessions failed', undefined, err));
       remote?.dispose();
       cron?.stop();
       opencodeHost?.stop();
@@ -1083,8 +1093,8 @@ function startApp(): void {
       webBrowser?.dispose();
       getDeviceMonitor().dispose();
       return {
-        detached: () => sessions!.disposeAll(),
-        awaited: () => Promise.allSettled([sessions!.disposeAll(), browser?.stop(), computer?.stop()]),
+        detached: () => Promise.allSettled([markInterrupted, sessions!.disposeAll()]),
+        awaited: () => Promise.allSettled([markInterrupted, sessions!.disposeAll(), browser?.stop(), computer?.stop()]),
       };
     },
     isDev: () => isDev,

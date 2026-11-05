@@ -34,7 +34,6 @@ export function MobileComposerExpandShell({
     slotRef,
     outerRef,
   );
-  const settledExpanded = phase === 'expanded';
   return (
     <div ref={outerRef} className="shrink-0 px-3.5 pt-1">
       {topRails}
@@ -46,7 +45,7 @@ export function MobileComposerExpandShell({
           ref={backdropRef}
           aria-hidden="true"
           data-composer-backdrop=""
-          className={`absolute inset-0 z-20 opacity-0 ${expanded ? '' : 'pointer-events-none'}`}
+          className={`absolute inset-0 z-10 opacity-0 ${expanded ? '' : 'pointer-events-none'}`}
           style={{
             background: 'color-mix(in srgb, var(--bg) 72%, transparent)',
             backdropFilter: 'blur(4px)',
@@ -60,11 +59,9 @@ export function MobileComposerExpandShell({
         data-composer-floating={floating ? '1' : undefined}
         data-composer-phase={phase}
         className={
-          settledExpanded
-            ? 'absolute inset-0 z-20 flex flex-col px-3.5 pt-1.5'
-            : floating
-              ? 'absolute inset-x-0 bottom-0 z-20 flex max-h-full flex-col px-3.5 pt-1.5'
-              : ''
+          floating
+            ? 'absolute inset-x-0 bottom-0 z-20 flex max-h-full flex-col px-3.5 pt-1'
+            : ''
         }
         style={{
           paddingBottom: 'max(6px, env(safe-area-inset-bottom, 0px))',
@@ -73,9 +70,9 @@ export function MobileComposerExpandShell({
         {aboveCard}
         <div
           data-composer-card=""
-          className={`relative rounded-modal transition-shadow duration-200 ${
+          className={`relative rounded-modal shadow-[0_2px_12px_rgba(0,0,0,0.04)] ${
             floating ? 'flex min-h-0 flex-1 flex-col' : ''
-          } ${expanded ? 'shadow-xl' : 'shadow-[0_2px_12px_rgba(0,0,0,0.04)]'}`}
+          }`}
           style={{
             border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)',
             background: 'var(--bg-input)',
@@ -99,8 +96,10 @@ export function resolveMobileComposerViewProps(opts: {
   textareaClass: string;
   enterKeyHint: 'enter' | 'send';
 } {
-  const draftRowClass = opts.expanded ? 'shrink-0 pr-11' : '';
-  const padRight = opts.expanded && !opts.hasAttachmentRows ? 'pr-11' : 'pr-4';
+  const draftRowClass = '';
+  // 左右内边距恢复自然对称，彻底消除破坏排版的全局 pr-11 让位；
+  // 角落操作按钮悬浮在顶部留白层上方，正文每一行右侧绝对平齐。
+  const padRight = 'pr-4';
   const padTop = opts.hasAttachmentRows ? 'pt-1.5' : 'pt-2.5';
   const sizing = opts.expanded
     ? 'min-h-0 flex-1 text-[13.5px] leading-[20px]'
@@ -109,7 +108,6 @@ export function resolveMobileComposerViewProps(opts: {
   const enterKeyHint = opts.touch || opts.expanded ? 'enter' : 'send';
   return { draftRowClass, textareaClass, enterKeyHint };
 }
-
 export function handleMobileComposerKeyDown(
   e: KeyboardEvent<HTMLTextAreaElement>,
   opts: {
@@ -135,29 +133,17 @@ export function handleMobileComposerKeyDown(
   }
 }
 
-export function MobileComposerCornerCollapse({
-  expanded,
-  onCollapse,
-}: {
-  expanded: boolean;
-  onCollapse: () => void;
-}): JSX.Element | null {
-  const t = useT();
-  if (!expanded) return null;
-  return (
-    <button
-      type="button"
-      onPointerDown={(e) => e.preventDefault()}
-      onClick={() => {
-        haptics.impact('light');
-        onCollapse();
-      }}
-      aria-label={t('collapse')}
-      className="absolute right-2 top-2 z-10 flex h-8 w-8 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
-    >
-      <Minimize2 size={15} />
-    </button>
-  );
+/**
+ * 移动端卡片内部：彻底不渲染任何展开/缩小图标（按用户决策收口）。
+ * 输入框内部 100% 保持纯粹文本区，所有展开与缩小操作统一收敛在底栏工具区（工具条按钮与 ＋ 菜单）。
+ */
+export function MobileComposerCornerCollapse(_props: {
+  expanded?: boolean;
+  isOverThreeLines?: boolean;
+  onToggle?: () => void;
+  onCollapse?: () => void;
+}): null {
+  return null;
 }
 
 export function MobileComposerBarExpandButton({

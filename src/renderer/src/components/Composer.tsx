@@ -600,6 +600,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
         ompCatalog: s.ompCatalog,
         opencodeCatalog: s.opencodeCatalog,
         piModels: s.piModels,
+        qoderModels: s.qoderModels,
         hidden: hiddenModelSlugs(s.settings, meta.engine),
       });
     };
@@ -2490,6 +2491,7 @@ export function ModelPicker({
   const override = useChatStore((s) => s.efforts[sessionId]);
   const cfgDefault = useChatStore((s) => s.codexDefaultEffort);
   const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
+  const qoderModels = useChatStore((s) => s.qoderModels);
 
   const catalogSlugs = catalog.map((c) => c.slug);
   // 与 Ctrl+M 共用同一目录 fallback（R2 P2）：runtime → 引擎目录 → current，
@@ -2502,6 +2504,7 @@ export function ModelPicker({
     ompCatalog,
     opencodeCatalog: ocCatalog,
     piModels,
+    qoderModels,
     hidden: hiddenModelSlugs(settings, meta?.engine),
   });
   const [open, setOpen] = useState(false);
@@ -2639,6 +2642,15 @@ export function ModelPicker({
       domainKnown = !!dEntry;
       newOptions = dEntry?.efforts ?? [];
       defaultEffort = dEntry?.defaultEffort;
+    } else if (meta?.engine === 'qoder') {
+      // 运行时 `thinking.update`（带 model 归属）来自 ACP configOptions 的
+      // reasoning_effort；只有支持推理的模型才会出现，未就绪时隐藏控件。
+      const rtOptions = ompThinking?.model === id && ompThinking.available.length ? ompThinking.available : undefined;
+      if (rtOptions) {
+        newOptions = [...rtOptions];
+        defaultEffort = ompThinking?.current ?? rtOptions[rtOptions.length - 1];
+        domainKnown = true;
+      }
     } else if (meta?.engine === 'pi') {
       // 运行时 `thinking.update`（带 model 归属）优先：它由引擎的
       // get_available_thinking_levels 归一，与当前模型严格同源。

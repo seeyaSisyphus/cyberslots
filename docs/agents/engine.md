@@ -221,7 +221,7 @@
 
 499. **无事件通道引擎的上下文水位必须在回合内主动取数契约（强制）**：引擎协议不提供上下文占用事件时（如 omp RPC 的 `contextUsage` 只出现在 `get_state` / `get_session_stats` 的响应里），适配器**必须**在回合内设置取数点 —— 每次模型调用完成即拉一次真实水位并发 `usage.update`，严禁只在回合收尾后取一次（2026-10-30 omp 实测：长回合期间占用卡整轮停在旧值，直到压缩或回合末才跳变）；并发取数的响应乱序到达时，**只有较新且已成功投影的读数**可更新水位，旧响应不得覆盖新值（但仍可作为其调用方的返回值，如压缩卡的后值），取数失败一律静默降级、严禁伪造数值，水位恒取引擎真实读数、不得由逐消息 usage 估算。
 
-502. **后台任务「在途」必须双端有可视信号（计数兜底）契约（强制）**：输入框 placeholder / 会话徽标按 `bgPending`（`bg.alive + bg.pending`）判定「后台任务运行中」时，rail 必须以**同一计数源**兜底 —— 引擎只发 `background.status` 计数（claude / codex / opencode / kimi / dsh 均不喂 `background.task.*` 任务级台账）、后台命令也不产出 `content.background` 工具卡时，双端仍要出 counts-only 行条（标题 + 在途数 + 进行态星芒，**不可展开**），严禁「有提示、无 rail」。计数进隐藏签名（`bgPending:<alive>:<pending>`），任务数变化即重现；任务级明细存在时仍优先明细，计数兜底只填空集。
+502. **后台任务「在途」必须双端有可视信号（计数兜底）契约（强制）**：输入框 placeholder / 会话徽标按 `bgPending`（`bg.alive + bg.pending`）判定「后台任务运行中」时，rail 必须以**同一计数源**兜底，严禁「有提示、无 rail」；但兜底**只在引擎没有任务级台账时成立**（手机 `runtime.backgroundTasks === undefined`、桌面 `structuralRevision === 0`）—— 台账一旦存在，计数就由台账解释，通用条目为空即「没有通用后台任务」（可能全被 workflow / 塔专属 rail 去重，契约 199），不得再出不可展开的 counts-only 死行条（2026-11-04 dsh workflow 实证）。凡引擎协议存在**精确生命周期帧**的后台工作（KAP `background.task.started/terminated`、DSH workflow run / 后台子代理 / job 登记），适配器必须把登记 / 结算镜像成 `background.task.upsert / settled / reset`，与计数同源同灭（契约 506），让双端 rail 展示真实标题 / 类型 / 耗时并可展开；只发计数、无明细的引擎（claude / codex / opencode）仍出 counts-only 行条（标题 + 在途数 + 进行态星芒，**不可展开**）。计数进隐藏签名（`bgPending:<alive>:<pending>`），任务数变化即重现；任务级明细存在时仍优先明细。
 
 503. **压缩摘要轮的种子预算豁免契约（强制）**：交付用种子序列化（fork / 切引擎 keep-prose / `seedHistoryFor` / undo / contextLost）必须先识别 `compact-summary-` 摘要轮并**排除在预算裁剪之外**（摘要轮全文保留，其余历史按剩余预算 fit）；摘要内的文档正文作为独立附录，不参与 `serializeHistoryFitted` 的整轮省略；多跳交接的前任 `<compaction_summary>` 必须抽为摘要前段。任何把摘要当普通首轮交给 fitter 的实现都会在 40k 地板下静默丢掉整段压缩前历史（2026-10-30 缺陷）。
 
@@ -230,3 +230,5 @@
 505. **引擎协议代际选路必须服务端自报 + 握手能力 + 入站帧三层自证契约（强制）**：同一 CLI 的 stable / canary / 下一大版本可能并存不同 wire 代际时，禁止用本地 npm 包版本或固定 `protocol_version` 判定协议版本；必须按「服务端自报版本（`/meta` 的 major.minor）→ 握手能力（如 `server_hello.max_event_buffer_size` 是否存在）→ 入站帧自证（`interaction` / `transcript.*` / legacy 事件）」三层选路。`unknown` 必须保留为显式未决态，不得把「没探测到」当旧版本静默发 legacy 订阅，也不得用 pre-release 的完整 semver 大小比较代替代际判断。
 
 506. **引擎自报「终态 / 静默」信号的语义边界契约（强制）**：`agent_end.isTerminal` 一类信号只说明「没有 continuation / async delivery」，**不等于后台作业已结束**；适配器不得据此清掉仍挂在 rail 台账上存活的作业账，必须保留其 `background.status` 计数，直到作业自身终态帧或 `session_settled` / 引擎退出才同批出清。后台任务明细（rail）与计数（placeholder / 看板 / 侧栏 / 排序）只许同生同灭，任一方向的分叉都属缺陷。
+
+512. **子代理进度行槽位单一写者契约（强制）**：`content.progress.line` 同一时刻只允许一个行源 —— 适配器自行用引擎 intent / 工具 intent 提供进度行时，`pushText` / `pushThink` 必须传 `line: false` 关闭共享件的正文尾行自动推导；引擎 intent 缺席需退回正文尾行时按 per-view 粘滞标志决定，严禁逐帧切换行源（同一槽位两个写者会高频互覆盖）。卡面进度帧可按 line / stats / model 等签名去重，但去重不得短路后台 rail 自己的字段去重，也不得吞掉终态、重试首帧与 transcript 帧。

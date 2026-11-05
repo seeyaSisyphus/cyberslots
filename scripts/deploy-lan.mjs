@@ -12,6 +12,7 @@
 import { execSync, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import https from 'node:https';
+import { networkInterfaces } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
@@ -19,6 +20,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MOBILE_DIST = path.join(ROOT, 'mobile', 'dist');
 const RELAY_MOBILE_SRC = path.join(ROOT, 'resources', 'relay-server', 'mobile');
 const RELAY_JS_SRC = path.join(ROOT, 'resources', 'relay-server', 'relay.js');
+const RELAY_PORT = 9190;
 
 const UNPACKED_DIRS = [
   path.join(ROOT, 'dist', 'win-unpacked'),
@@ -136,9 +138,35 @@ function testGet(urlStr) {
   });
 }
 
+/** RFC1918 私网地址判定 —— 与主进程 `src/main/remote/lanRelay.ts` 的证书 SAN 口径一致：
+ *  只认 10/8、172.16-31/12、192.168/16。剔除：
+ *  - 169.254/16 APIPA 链路本地（未接线的网卡/蓝牙 PAN/虚拟口，每次协商随机跳变）；
+ *  - 198.18/15 基准保留段（代理软件 TUN 虚拟网卡）、CGNAT 100.64/10 等手机不可达地址。
+ *  只有落在这一集合里的地址才会被签进自签证书 SAN，打印出去才能被手机真正信任。 */
+function isPrivateLanIp(ip) {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const a = parts[0];
+  const b = parts[1];
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
+/** 本机全部私网 IPv4（排序去重）。写死某个网段的历史地址会在换网络/换网卡后
+ *  变成一条打不开的链接，必须运行时探测。 */
+function lanIps() {
+  const out = new Set();
+  for (const list of Object.values(networkInterfaces())) {
+    for (const ni of list ?? []) {
+      const isV4 = ni.family === 'IPv4' || ni.family === 4;
+      if (isV4 && !ni.internal && isPrivateLanIp(ni.address)) out.add(ni.address);
+    }
+  }
+  return [...out].sort();
+}
+
 
 // 测试 index.html
-const homeRes = await testGet('https://127.0.0.1:9190/');
+const homeRes = await testGet(`https://127.0.0.1:${RELAY_PORT}/`);
 if (homeRes.ok && homeRes.status === 200) {
   const entry = homeRes.body.match(/index-[^"]*\.js/)?.[0] || 'unknown';
   console.log(`✓ 局域网 HTTPS Web 根路径访问成功！HTTP 200，入口脚本: ${entry}`);
@@ -147,7 +175,7 @@ if (homeRes.ok && homeRes.status === 200) {
   // 其引用的 assets 尚未拷完」的窗口，此时手机冷启动会拿到 HTML 顶替 JS（MIME 拦下、
   // 应用不启动）并被 immutable 缓存一年。这里就地核验，把这个窗口暴露在部署日志里。
   if (entry !== 'unknown') {
-    const assetRes = await testGet(`https://127.0.0.1:9190/assets/${entry}`);
+    const assetRes = await testGet(`https://127.0.0.1:${RELAY_PORT}/assets/${entry}`);
     const ct = String(assetRes.headers?.['content-type'] || '');
     if (assetRes.ok && assetRes.status === 200 && /javascript|ecmascript/i.test(ct)) {
       console.log(`✓ 入口脚本可取且 MIME 正确（${ct}）`);
@@ -164,7 +192,7 @@ if (homeRes.ok && homeRes.status === 200) {
 }
 
 // 测试 version.json
-const verRes = await testGet('https://127.0.0.1:9190/version.json');
+const verRes = await testGet(`https://127.0.0.1:${RELAY_PORT}/version.json`);
 if (verRes.ok && verRes.status === 200) {
   console.log(`✓ 局域网版本对账接口正常！返回:`, verRes.body.trim());
 } else {
@@ -172,6 +200,25 @@ if (verRes.ok && verRes.status === 200) {
 }
 
 console.log('\n== [5/5] 本地局域网部署完成 ==');
-console.log(`手机同一 WiFi 访问: https://192.168.1.100:9190/`);
-console.log(`局域网 WSS 中继: wss://192.168.1.100:9190`);
+const lanCandidates = lanIps();
+if (lanCandidates.length === 0) {
+  console.log('⚠️ 未探测到本机私网 IPv4 地址，无法给出手机访问地址。');
+  console.log('   请确认已连上路由器/Wi-Fi，并查看本机局域网 IP 后访问 https://<本机IP>:9190/');
+} else {
+  // 实测每个候选地址：只有真正能握手并回 200 的才当作可用地址打印，
+  // 免得把「探测到但路由不通/被防火墙拦」的地址当成可用的交出去。
+  const reachable = [];
+  for (const ip of lanCandidates) {
+    const res = await testGet(`https://${ip}:${RELAY_PORT}/`);
+    if (res.ok && res.status === 200) reachable.push(ip);
+  }
+  const shown = reachable.length > 0 ? reachable : lanCandidates;
+  for (const ip of shown) {
+    console.log(`手机同一 WiFi 访问: https://${ip}:${RELAY_PORT}/`);
+    console.log(`局域网 WSS 中继: wss://${ip}:${RELAY_PORT}`);
+  }
+  if (reachable.length === 0) {
+    console.log('   （以上地址本机自测未通过；若手机打不开，请检查防火墙与是否同一网段）');
+  }
+}
 process.exit(0);

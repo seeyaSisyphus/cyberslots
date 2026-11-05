@@ -78,7 +78,7 @@ function toNameValuePairs(dict: Record<string, string>): Array<{ name: string; v
  *   · omp：**host tools 桥**（`set_host_tools`）—— RPC 面没有 mcpServers 字段，
  *     但 server 规格形状逐字相同（stdio: name/command/args/env[{name,value}]，
  *     http/sse: name/url/headers[{name,value}]），故同一函数投影后交给桥。 */
-export function registryAcpServers(entries: McpServerEntry[], engine: 'kimi' | 'omp'): McpServer[] {
+export function registryAcpServers(entries: McpServerEntry[], engine: 'kimi' | 'omp' | 'qoder'): McpServer[] {
   const out: McpServer[] = [];
   for (const entry of entries) {
     if (entry.builtin || entry.engines[engine] !== true) continue;

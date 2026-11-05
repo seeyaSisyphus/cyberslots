@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionMeta } from '@shared/types';
 import { SessionManager } from './SessionManager';
+import { markInterruptedOnQuit } from './sessionInterruptedOnQuit';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -142,4 +143,65 @@ describe('SessionManager.hasPendingWork', () => {
       expect(manager.hasPendingWork('goal', true)).toBe(false);
     },
   );
+});
+
+describe('markInterruptedOnQuit', () => {
+  it('marks only user-facing sessions with pending work', async () => {
+    const { manager, internals } = makeManager();
+    inject(internals, 'running', { meta: meta('running', 'running') });
+    inject(internals, 'background', { bgPending: 1 });
+    inject(internals, 'idle');
+    inject(internals, 'race', { meta: { ...meta('race'), raceId: 'race-1' } });
+    inject(internals, 'sidechat', { meta: { ...meta('sidechat'), sidechat: true } });
+    inject(internals, 'archived', { meta: { ...meta('archived'), archived: true } });
+
+    const count = await markInterruptedOnQuit(manager);
+    const byId = new Map(manager.list().map((m) => [m.id, m]));
+
+    expect(count).toBe(2);
+    expect(byId.get('running')?.interrupted).toMatchObject({ at: expect.any(Number) });
+    expect(byId.get('background')?.interrupted).toMatchObject({ at: expect.any(Number) });
+    expect(byId.get('idle')?.interrupted).toBeUndefined();
+    expect(byId.get('race')?.interrupted).toBeUndefined();
+    expect(byId.get('sidechat')?.interrupted).toBeUndefined();
+    expect(byId.get('archived')?.interrupted).toBeUndefined();
+    expect(byId.get('running')?.unread).toBe(true);
+  });
+
+  it('does nothing when no session has pending work', async () => {
+    const { manager, internals } = makeManager();
+    inject(internals, 'idle');
+
+    expect(await markInterruptedOnQuit(manager)).toBe(0);
+  });
+
+  it('persists the marks so the next SessionManager restores them as interrupted', async () => {
+    const first = makeManager();
+    inject(first.internals, 'running', { meta: meta('running', 'running') });
+    await markInterruptedOnQuit(first.manager);
+
+    const second = makeManager();
+    const restored = second.manager.list().find((m) => m.id === 'running');
+
+    expect(restored?.status).toBe('closed');
+    expect(restored?.interrupted).toMatchObject({ at: expect.any(Number) });
+    expect(restored?.unread).toBe(true);
+  });
+
+  it('keeps the mark when engine disposal closes the session before restart', async () => {
+    const first = makeManager();
+    const live = inject(first.internals, 'running', { meta: meta('running', 'running') });
+    await markInterruptedOnQuit(first.manager);
+
+    // 模拟 disposeAll 期间适配器把回合收成 closed + completedAt（Pi/dsh/opencode 路径）。
+    live.meta.status = 'closed';
+    live.meta.completedAt = Date.now();
+    await (first.manager as unknown as { persistMetasNow(): Promise<void> }).persistMetasNow();
+
+    const second = makeManager();
+    const restored = second.manager.list().find((m) => m.id === 'running');
+
+    expect(restored?.status).toBe('closed');
+    expect(restored?.interrupted).toMatchObject({ at: expect.any(Number) });
+  });
 });

@@ -197,6 +197,25 @@ describe('OmpAdapter 后台任务 rail — 子代理', () => {
     await adapter.dispose();
   });
 
+  it('★ 卡面签名不变但 recentOutput/cost 变化：后台 rail 仍更新（去重不得掐断 rail 输入）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame(lifecycle('started'));
+    as.handleFrame(progressFrame());
+    const before = taskUpserts(events, SUB_TASK_ID).length;
+
+    // line/stats/model 全部不变，只有 rail 自己的字段变化。
+    as.handleFrame(progressFrame({ recentOutput: ['line one', 'line two', 'line three'], cost: 0.02 }));
+
+    const after = taskUpserts(events, SUB_TASK_ID);
+    expect(after).toHaveLength(before + 1);
+    expect(after.at(-1)!.task).toMatchObject({
+      lastEvent: 'line three',
+      outputTail: ['line one', 'line two', 'line three'],
+      detail: expect.objectContaining({ cost: 0.02 }),
+    });
+    await adapter.dispose();
+  });
+
   it('lifecycle 终态：completed → settled completed；aborted → canceled', async () => {
     {
       const { adapter, as, events } = makeAdapter();

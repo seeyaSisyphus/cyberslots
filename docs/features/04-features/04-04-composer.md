@@ -211,30 +211,47 @@
 - **共享纯逻辑（`src/shared/composerExpand.ts`）**：定义 `ComposerExpandPhase`（四态状态机）、`deriveComposerExpandPhase`、`isOverExpandLineThreshold`、`computeCollapsedInputHeight`、`resolveExpandedCaret` 及阻尼过渡时长计算；
 - **桌面端（`src/renderer/src/hooks/useComposerExpand.ts` / `ComposerExpandShell.tsx`）**：`ChipInput` 单实例原位上浮，底栏完整保留；右上角配备 1:1 正圆 `Maximize2 / Minimize2` 收放按钮（超过 3 行渐进浮现）；`AtFileMenu` 与 `SlashMenu` 上浮态内部锚定底栏上方，防顶穿标题栏；`Dropdown` 走 `useEscClose` 与全局层序无缝对齐；
 - **移动端（`mobile/src/hooks/useComposerExpand.ts` / `ComposerExpandShell.tsx`）**：单实例 `<textarea>` 原位上浮，底栏操作区与语音输入 100% 复用；`pointerdown` 防失焦确保软键盘全程常驻；系统返回手势（`useBackIntercept`，契约 59）优雅收起。
-
 ### 2. 平滑阻尼高度过渡与软键盘瞬移同频（契约 507）
 用户反馈原地上浮重构后展开与收起为布尔值瞬切，缺乏平滑过渡；同时明确要求「软键盘弹出收起必须保持瞬移零迟滞」，以及「输入框上浮不应该改变其他内容的状态，只是把其他内容盖住；收起后文件改动等 rail 不应重新出现并闪烁」。
 
 - **周边内容（TopRails 等）原位零卸载与纯样式层叠覆盖**：
-  输入框原地上浮本质是卡片自身与半透明遮罩在纵向上覆盖住底层内容。移除原先 `{!floating && topRails}` 条件卸载逻辑，`topRails` 全程作为底层静态流保持在 DOM 中不动；等高占位盒（`placeholderRef`）仅承接输入卡片自身收缩高度，上浮时仅由半透明背景遮罩与输入卡片（桌面 `z-30` / 移动 `z-20`）向上滑升自然盖住底下的 `topRails` 与历史消息流，收起回落自然显露，彻底根除移动端行条 `.rail-in` 入场动画重播闪烁与桌面端已展开列表的折叠态丢失。
-- **双 `requestAnimationFrame` 首帧提交机制**：
-  对齐仓库 `HeightMorph` 范式：`useLayoutEffect` 首帧只锁定起始像素高度与遮罩透明度（`transition: none`），经双 `requestAnimationFrame` 确保起始帧真实提交给 GPU 合成层后，再挂上阻尼减速曲线 `cubic-bezier(0.32, 0.72, 0, 1)` 推向目标高度（大跨度行程时长按高度差在 240ms ~ 360ms 自适应，`deltaPx / 8`）；动画期间冻结父级软折行测量，杜绝同帧切换 `position: static ↔ absolute` 吃掉过渡或重排打断。
+  输入框原地上浮本质是卡片自身与半透明遮罩在纵向上覆盖住底层内容。移除原先 `{!floating && topRails}` 条件卸载逻辑，`topRails` 全程作为底层静态流保持在 DOM 中不动；等高占位盒（`placeholderRef`）仅承接输入卡片自身收缩高度，上浮时仅由半透明背景遮罩（桌面遮罩 `z-20` / 卡片 `z-30`，移动端遮罩 `z-10` / 卡片 `z-20`）与输入卡片向上滑升自然盖住底下的 `topRails` 与历史消息流，收起回落自然显露，彻底根除移动端行条 `.rail-in` 入场动画重播闪烁与桌面端已展开列表的折叠态丢失。
+- **双 `requestAnimationFrame` + 首帧强制重排（Force Layout Flush）**：
+  对齐仓库 `HeightMorph` 范式：`useLayoutEffect` 首帧只锁定起始像素高度与遮罩透明度（`transition: none`），执行 `void slotEl.offsetHeight` 强制刷新几何管线，杜绝 Windows DWM 硬件加速合成器将高度初值与终值批量合并导致跳过动画；经双 rAF 提交首帧后挂载阻尼减速曲线 `cubic-bezier(0.32, 0.72, 0, 1)`（240ms ~ 360ms）平滑推向目标高度；落定态保持高度不坍塌以支持收起时平滑回落，杜绝 0 微秒跳缩；解耦系统减动效媒体查询误杀。
 - **移动端失焦展开软键盘唤醒平滑衔接**：
   从失焦态（如 `＋ -> 放大输入框`）点击展开唤醒软键盘时，首段目标先按键盘弹起后的预估高度（`liveHostH * 0.56`）推进，待软键盘瞬移到位后由 `ResizeObserver` 无缝衔接精确高度（外接键盘未弹软键盘则 130ms 后平滑升满全屏）；既杜绝被晚到的软键盘顶边截断吃掉动画，又消除先冲高再回弹的二次抖动。静止 `expanded` 与 `collapsed` 态清空内联 `height` / `transition`，软键盘后续开合保持 0ms 瞬移不变。
 - **桌面端精准绝对定位内缩**：
-  floating 状态下采用 `left: 24, right: 24, bottom: 20`（落定 expanded 态 `top: 8`，最大高 `calc(100% - 28px)`），完美贴合列几何与切点；落定态与收缩态清空内联尺寸，窗口与右侧面板缩放保持 0ms 瞬时跟随。
-- **独立毛玻璃遮罩层**：
-  将 `backdrop-blur` 从 slot 容器剥离至同级独立的 `[data-composer-backdrop]` 节点，动画期仅对合成透明度 `opacity` 做淡入淡出（0 ↔ 1），避免逐帧缩放引发模糊纹理高频重光栅（契约 462），并根除祖先 `backdrop-filter` 对内部 `fixed` 弹层包含块的劫持。
+  floating 状态下采用 `left: 24, right: 24, bottom: 20, maxHeight: 'calc(100% - 28px)'`，水平与垂直物理贴合列几何与切点；落定态与收缩态清空内联尺寸，窗口与右侧面板缩放保持 0ms 瞬时跟随。
+- **独立毛玻璃遮罩层与层叠安全**：
+  将 `backdrop-blur` 从 slot 容器剥离至同级独立的 `[data-composer-backdrop]` 节点，动画期仅对合成透明度 `opacity` 做淡入淡出（0 ↔ 1），避免逐帧缩放引发模糊纹理高频重光栅（契约 462）；严格控制层级关系（移动端遮罩 `z-10`、卡片 `z-20`；桌面端遮罩 `z-20`、卡片 `z-30`），严禁使用无效 Tailwind 类（如 `z-25`）导致卡片退化为 `z-index: auto` 被遮罩反骑覆盖造成全屏模糊（BP-UI-011）。
 
-### 3. 验证与回归锚点
+### 3. 文字全宽零缩进排版与按需微折角（Corner Affordance）
+用户针对早期设计指出「右上角放大按钮在输入框里独占一列，改变了文字本来的右侧边界，留下空空的一列」以及「不是长文时第一二行右侧没对齐」。
+- **彻底废除全局 `pr-11` 让位**：
+  左右内边距走共享切点单一真源（桌面 `COMPOSER_INPUT_PX = px-4`，移动端 `pl-[18px] pr-4`），整篇正文从第一行到最后一行右边缘绝对垂直齐平，右侧大白边与犬牙交错彻底消除。
+- **桌面端同心微折角（Corner Affordance）渐进舒展**：
+  - 短文态（< 3 行且未溢出）：右上角 100% 纯净（零节点、零微标、零弧线），消除视觉噪音；
+  - 长文收缩态（≥ 3 行或滚动溢出）：在卡片内圆角上沿（文字顶部的呼吸留白安全区，不占用正文文档流）如呼吸般淡入一段与卡片 24px 外圆角严格同心的微折角线（`CornerAffordanceArc`）；鼠标移入时随阻尼动效弹性舒展为 `h-7 w-7` 正圆毛玻璃圆钮（`Maximize2`），移开平滑收回微折角，全程文字纹丝不动、零换行抖动；
+  - 展开大框态：正文绝对全宽，右上角默认全隐形，鼠标划向右上角才浮现收起圆钮（`Minimize2` + `Esc` 微标），右侧零空列。
+- **移动端卡片内部纯净化与底栏工具区单手收口**：
+  根据用户决策，移动端输入框卡片内部彻底不渲染任何展开/缩小图标，全部收敛至输入框底栏工具区（长文 `＋` 菜单右侧浮现 `Maximize2` 展开图标，展开后原地切换为 `Minimize2` 收起图标），配合系统返回手势（`useBackIntercept`，契约 59）单手黄金区操作闭环。
+
+### 4. 去除大弹窗悬浮重阴影，恒定保持常态微贴地感
+针对展开后「底部样式悬浮感更强了、没必要改样式」的用户反馈，彻底纠正浮层化倾向：
+- 剔除展开态擅自切换的 `shadow-xl` 大弹窗重投影，输入卡片阴影无论展开还是收缩，恒定锁定为原本的微阴影（移动端 `shadow-[0_2px_12px_rgba(0,0,0,0.04)]`，桌面端 `shadow-sm`）；
+- 移动端浮动容器统一对齐 `px-3.5 pt-1`，彻底消除大黑晕弧形投影与突兀浮岛感，与底部状态栏和键盘自然咬合。
+
+### 5. 验证与回归锚点
 - 定向测试覆盖：
-  - 桌面端 `src/renderer/src/components/Composer.expandCaret.test.tsx`（光标落点保真、文件胶囊拓扑保真、4 行浮现展开按钮、双 rAF 双向阻尼过渡动画、半途反向打断与 TopRails 全程原位零卸载零闪烁）；
+  - 桌面端 `src/renderer/src/components/Composer.expandCaret.test.tsx`（光标落点保真、文件胶囊拓扑保真、4 行浮现展开按钮、双 rAF 双向阻尼过渡动画、半途反向打断、TopRails 全程原位零卸载零闪烁、排版层零 pr-11 让位、遮罩与卡片 `z-20`/`z-30` 层叠关系断言）；
   - 桌面端 `src/renderer/src/components/Composer.expandAttachments.test.tsx`（图片附件、灯箱分级 Esc 拦截、粘贴图片）；
-  - 移动端 `mobile/src/pages/SessionPage.expand.test.tsx`（单实例复用、底栏发送自收起、双收起按钮、自适应高度、落点继承、图片缩略图、双 rAF 阻尼过渡、TopRails 原位零卸载与软键盘瞬移不变）；
+  - 移动端 `mobile/src/pages/SessionPage.expand.test.tsx`（单实例复用、底栏发送自收起、自适应高度、落点继承、图片缩略图、双 rAF 阻尼过渡、TopRails 原位零卸载、软键盘瞬移不变、卡片内部零角落图标、排版零 pr-11、遮罩与卡片 `z-10`/`z-20` 层叠关系断言）；
   - 移动端 `mobile/src/pages/SessionPage.photo.test.tsx`、`SessionPage.voice.test.tsx`（相册唤起与语音输入闭环）；
   - 共享层 `src/shared/composerExpand.test.ts`（四态状态机流转、行数阈值扫描、落点夹紧、时长计算）；
-- 真实 Chromium 逐帧采样实证：
-  - 桌面端（宽窗口 `1000×640`）：`left=116, right=884, bottom=620` 全程 0px 偏移；展开 `top` 逐帧单调上滑 `464 → 401 → 322 → 221 → 133 → 88 → … → 8`，收起逐帧单调回落 `8 → 71 → 150 → 251 → 339 → … → 464`；`#d-rail` 全程同一 DOM 节点且 0px 位移；
-  - 移动端（粗指针触屏模拟 + 80ms 延迟唤醒 300px 软键盘）：卡片高度跨越软键盘弹出时刻全程严格单调递增 `94 → 131 → 178 → 239 → 289 → 313 → 331 → 353 → 366`（无截断、无回弹），收起 `366 → 325 → 272 → 205 → 157 → … → 94`；`#m-rail` 全程同一 DOM 节点零卸载。
-- 契约 203 能红自检：故意破坏状态推导、过渡清理或改回 `{!floating && topRails}`，测试精确转红，还原后全绿。
+- 真实 Chromium 逐帧采样与探针实证：
+  - 桌面端（宽窗口 `1000×640`）：水平位置全程零偏移，展开与收起 top 逐帧单调平滑；`#d-rail` 全程同一 DOM 节点且 0px 位移；
+  - 移动端触屏模拟 + 80ms 延迟唤醒软键盘：展开高度平滑收敛，跨越软键盘弹出时刻无二次抖动与回弹；`#m-rail` 全程同一 DOM 节点零卸载；
+  - 堆叠层级探针：`{ bZ: "10", sZ: "20", topElId: "slot" }`，输入框卡片 100% 处于遮罩上方；
+  - 排版切点实测：输入框左右 padding 严格对称（16px），前 3 行文字右边缘与可用宽残差均 `< 1字符`，零提前折行。
+- 契约 203 能红自检：故意破坏状态推导、过渡清理、改回 `{!floating && topRails}`、改回 `pl-4 pr-11` 或改回 `z-25`，测试均精准转红，还原后全绿。
 > [← 返回总览](../index.md)

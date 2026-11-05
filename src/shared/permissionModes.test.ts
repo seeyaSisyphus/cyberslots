@@ -15,7 +15,7 @@ import {
   permissionModesFor,
 } from './permissionModes';
 
-const ALL_ENGINES: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi'];
+const ALL_ENGINES: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi', 'qoder'];
 
 describe('permissionModes 单一能力真源', () => {
   it('Record<EngineId> 穷举：每个引擎都有非空值域且必含 default', () => {
@@ -44,6 +44,15 @@ describe('permissionModes 单一能力真源', () => {
         expect(normalizePermissionMode(engine, mode)).toBe(mode);
       }
     }
+  });
+
+  it('未知/已退役引擎按 default-only 兜底，不让脏存量数据抛错', () => {
+    const legacy = 'legacy-unknown' as EngineId;
+    expect(permissionModesFor(legacy)).toEqual(['default']);
+    expect(isPermissionModeSupported(legacy, 'default')).toBe(true);
+    expect(isPermissionModeSupported(legacy, 'auto')).toBe(false);
+    expect(normalizePermissionMode(legacy, 'yolo')).toBe('default');
+    expect(hasPermissionAxis(legacy)).toBe(false);
   });
 });
 

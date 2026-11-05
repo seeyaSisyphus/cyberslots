@@ -15,7 +15,7 @@
  * 1. 任务书恒为首项且 `data-msg-id === SUBAGENT_PROMPT_ID`（契约 189）；
  * 2. 尾部窗口条数 = `SUBAGENT_TRANSCRIPT_WINDOW`，点「显示更早」再放一窗（契约 225）；
  * 3. 终态整段折成 `Worked for`，点开才还原过程行；
- * 4. 活动组摘要同为英文（单类别 `Read N files`；多类别折叠 `N tool calls`、展开
+ * 4. 活动组摘要同为英文（单类别 `Read N files`；多类别折叠 `Used N tools`、展开
  *    breakdown `N command(s) · N file(s) read`，@shared/toolPresentation 单一真源）；
  * 5. 长正文阈值一致：4000 平铺、4001 默认收起（@shared/subagentTranscript 单一真源）；
  * 6. 回执 + 任务书 → 结果摘要段不渲染（`shouldRenderSubagentResult` 单一真源），
@@ -245,16 +245,16 @@ describe('跨端子代理转录语义 parity', () => {
     expect(mobile.textContent).toContain('Read 3 files');
   });
 
-  it('多类别活动组：折叠 2 tool calls，展开 breakdown 均为 1 command · 1 file read（双端同构）', async () => {
+  it('多类别活动组：折叠 Used 2 tools，展开 breakdown 均为 1 command · 1 file read（双端同构）', async () => {
     const entries = mixedEntries();
 
     const desktop = await mount(<DesktopTranscriptBody entries={entries} closed={false} sessionId="parity" />);
     const mobile = await mount(<MobileTranscriptBody entries={toMobile(entries)} closed={false} taskId="parity" />);
 
     for (const [end, host] of [['desktop', desktop], ['mobile', mobile]] as const) {
-      expect(host.textContent, `${end}: 折叠摘要不是真实调用数`).toContain('2 tool calls');
+      expect(host.textContent, `${end}: 折叠摘要不是真实调用数`).toContain('Used 2 tools');
       expect(host.querySelector('[data-activity-breakdown]'), `${end}: 折叠态不应泄露分类`).toBeNull();
-      const summary = buttonWithText(host, '2 tool calls');
+      const summary = buttonWithText(host, 'Used 2 tools');
       expect(summary, `${end}: 摘要按钮缺失`).toBeTruthy();
       await click(summary!);
       const breakdowns = host.querySelectorAll('[data-activity-breakdown]');

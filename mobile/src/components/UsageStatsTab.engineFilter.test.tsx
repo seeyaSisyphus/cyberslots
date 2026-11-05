@@ -118,6 +118,31 @@ describe('UsageStatsTab 引擎筛选自适应展开胶囊', () => {
     expect(host.textContent).toContain('全部引擎 · 今日 用量');
   });
 
+  it('★ 旧宿主投影的已退役引擎 id 不进筛选条（不留「原始 id + 空白图标」幽灵项）', async () => {
+    // 现场：手机 PWA 已更新、桌面宿主仍旧版 → settings.engineOrder 仍带已退役引擎 id。
+    // 展示层不收敛时这里会多出一颗空白图标按钮（aria-label 只有原始 id）。去掉
+    // `filterKnownEngineIds` → 本断言转红。
+    useRemoteStore.setState({ connState: 'ready', settings: mockSettings(['claude', 'antigravity', 'omp']) });
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'usage.stats') return mockStats();
+      if (method === 'usage.providerQuota') return [];
+      if (method === 'usage.ompQuota') return { ok: false, accounts: [], queriedAt: Date.now() };
+      return null;
+    });
+
+    await renderTab();
+
+    const allBtn = host.querySelector('button[aria-label="全部"]') as HTMLButtonElement;
+    expect(allBtn).toBeTruthy();
+    expect(host.querySelector('button[aria-label="antigravity"]')).toBeNull();
+
+    // 筛选行里除「全部」外的每一项都必须有引擎字形（无空白圆片），且顺序保持宿主序。
+    const row = allBtn.parentElement as HTMLElement;
+    const engineBtns = Array.from(row.querySelectorAll('button')).filter((b) => b !== allBtn);
+    expect(engineBtns.map((b) => b.getAttribute('aria-label'))).toEqual(['Claude Code', 'Oh My Pi']);
+    for (const btn of engineBtns) expect(btn.querySelector('svg')).toBeTruthy();
+  });
+
   it('点击引擎按钮：该项展开文字，全部按钮收拢为纯图标，副标题同步更新', async () => {
     const hapticsSpy = vi.spyOn(haptics, 'selection');
     const statsCalls: unknown[] = [];

@@ -83,11 +83,11 @@ export function useBackgroundRailData(sessionId: string): BackgroundRailData | n
     if (native.length > 0) {
       return { tasks: native, signature: backgroundTaskSignature(nativeAll), source: 'native' };
     }
-    // 计数兜底（契约 502）：claude / codex / opencode / kimi / dsh 只发
-    // `background.status` 的 alive/pending 计数，**不喂任务级台账**（`background.task.*`
-    // 只有 omp 一条链路）；后台命令也不一定产出 `content.background` 工具卡。旧实现
-    // 只认任务级明细，于是输入框说「后台任务运行中」、rail 却整条消失（2026-10-31
-    // kimi 跑后台全量测试的实证）。计数与 placeholder 同源，必须同样可见。
+    // 计数兜底（契约 502）：**没有任务级台账**的引擎（claude / codex / opencode）
+    // 只发 `background.status` 的 alive/pending 计数；后台命令也不一定产出
+    // `content.background` 工具卡。旧实现只认任务级明细，于是输入框说「后台任务运行中」、
+    // rail 却整条消失（2026-10-31 kimi 跑后台全量测试的实证）。计数与 placeholder 同源，
+    // 必须同样可见 —— 但**只在台账缺席时**（台账存在时计数已由台账解释，见下）。
     const countsOnly = (): BackgroundRailData | null => {
       const alive = bgPending?.alive ?? 0;
       const pending = bgPending?.pending ?? 0;
@@ -101,10 +101,12 @@ export function useBackgroundRailData(sessionId: string): BackgroundRailData | n
       };
     };
     // 注册表确实上报过任务（structuralRevision > 0）→ 以原生为准：可见列表为空就是
-    // 「没有任务明细」，**绝不回落消息派生**。否则已 lost / 已终态的任务会被正文里那张
-    // `content.background:true` 的卡重新派生为 running（rail 永远转圈）。
-    // 未上报过（claude/codex/opencode 等）才用消息派生兜底。
-    if (snapshot && snapshot.structuralRevision > 0) return countsOnly();
+    // 「没有通用后台任务」，**绝不回落消息派生**（否则已 lost / 已终态的任务会被正文里
+    // 那张 `content.background:true` 的卡重新派生为 running），也**不再出 counts-only
+    // 行条** —— 台账里的任务可能全被专属 rail（workflow / 塔）去重过滤，此时再出一行
+    // 不可展开的「运行中」就是与专属 rail 重复的死行（2026-11-04 dsh workflow 实证）。
+    // 未上报过（claude/codex/opencode 等）才用消息派生 + 计数兜底。
+    if (snapshot && snapshot.structuralRevision > 0) return null;
     const derived = deriveBackgroundTasks(messages, at, engine);
     if (derived.length === 0) return countsOnly();
     return { tasks: derived, signature: backgroundTaskSignature(derived), source: 'derived' };

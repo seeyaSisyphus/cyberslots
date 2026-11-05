@@ -79,6 +79,7 @@ type RetryEntry = {
   message: string;
   retryText?: string;
   retryDisplayText?: string;
+  baseDelayMs?: number;
   timer?: ReturnType<typeof setTimeout>;
 };
 
@@ -92,6 +93,7 @@ type TurnErrorEntry = {
   retryText?: string;
   retryDisplayText?: string;
   retryMaxAttempts?: number;
+  retryDelayMs?: number;
 };
 
 const turnErrorOf = (sm: SessionManager): Map<string, TurnErrorEntry> =>
@@ -315,5 +317,126 @@ describe('SessionManager 上游超窗拒收的真值回灌', () => {
     expect(turnErrorOf(sm).get('s1')?.code).toBeUndefined();
     endTurn(sm, 's1', 3, 'error');
     expect(retriesOf(sm).get('s1')).toMatchObject({ failedTurnId: 3, phase: 'waiting' });
+  });
+});
+
+// ------------------------------------------- 产出点指定首次退避（上游排队 65s）
+
+/**
+ * BYOK 网关的排队预算是 60s：重试若仍按全局 5s 起步，会在队列里空转并把
+ * 「排队」误报成失败。产出点用 `retryDelayMs` 声明首次退避的基准，后续尝试
+ * 仍走全局指数退避 + jitter。
+ */
+describe('SessionManager 回合重试的产出点退避基准', () => {
+  type Sink = { forward: (id: string, e: EngineEvent) => void };
+
+  function captureFrames(sm: SessionManager): EngineEvent[] {
+    const frames: EngineEvent[] = [];
+    (sm as unknown as Sink).forward = (_id, e) => frames.push(e);
+    return frames;
+  }
+
+  it('★ retryDelayMs=65000 → scheduled.delayMs 落在 65s ± jitter 内（不是全局 5s）', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp');
+    const frames = captureFrames(sm);
+    turnErrorOf(sm).set('s1', {
+      turnId: 1,
+      source: 'provider',
+      message: '上游模型排队/限流',
+      code: 'qoder-upstream-queue',
+      transient: true,
+      retryMaxAttempts: 1,
+      retryDelayMs: 65_000,
+    });
+    endTurn(sm, 's1', 1, 'error');
+
+    const scheduled = frames.find((e) => e.type === 'turn.retry.scheduled');
+    expect(scheduled).toBeDefined();
+    const delayMs = scheduled && 'delayMs' in scheduled ? scheduled.delayMs : 0;
+    expect(delayMs).toBeGreaterThanOrEqual(65_000 * (1 - ERROR_RETRY.jitterRatio));
+    expect(delayMs).toBeLessThanOrEqual(65_000 * (1 + ERROR_RETRY.jitterRatio));
+    // 基准落在链上：第二次失败仍以 65s 为起点，不悄悄退回全局 5s。
+    expect(retriesOf(sm).get('s1')?.baseDelayMs).toBe(65_000);
+  });
+
+  it('★ retryMaxAttempts=1 → 只调度一次；第二次失败直接 exhausted', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp');
+    const frames = captureFrames(sm);
+    const promptSpy = vi.spyOn(sm, 'prompt').mockResolvedValue({} as never);
+    turnErrorOf(sm).set('s1', {
+      turnId: 1,
+      source: 'provider',
+      message: '上游模型排队/限流',
+      code: 'qoder-upstream-queue',
+      transient: true,
+      retryMaxAttempts: 1,
+      retryDelayMs: 65_000,
+    });
+    endTurn(sm, 's1', 1, 'error');
+    expect(frames.filter((e) => e.type === 'turn.retry.scheduled')).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(65_000 * (1 + ERROR_RETRY.jitterRatio) + 1);
+    expect(promptSpy).toHaveBeenCalledTimes(1);
+    expect(retriesOf(sm).get('s1')?.phase).toBe('running');
+
+    // 重试回合再次失败（activeTurnId 尚未回填也接受）→ 上限 1，直接耗尽。
+    seedError(sm, 's1', 2, '上游模型排队/限流');
+    endTurn(sm, 's1', 2, 'error');
+    expect(frames.some((e) => e.type === 'turn.retry.exhausted')).toBe(true);
+    expect(frames.filter((e) => e.type === 'turn.retry.scheduled')).toHaveLength(1);
+    expect(retriesOf(sm).has('s1')).toBe(false);
+  });
+
+  it('★ 官方额度耗尽（quotaExhausted）不调度重试', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp');
+    const frames = captureFrames(sm);
+    turnErrorOf(sm).set('s1', {
+      turnId: 1,
+      source: 'provider',
+      message: 'Qoder 账号额度已用完',
+      code: 'qoder-quota-exhausted',
+      transient: false,
+      quotaExhausted: true,
+    });
+    endTurn(sm, 's1', 1, 'error');
+
+    expect(frames.some((e) => e.type === 'turn.retry.scheduled')).toBe(false);
+    expect(retriesOf(sm).has('s1')).toBe(false);
+  });
+
+  it('★ 第二次失败未带 retryDelayMs → 沿用链上 65s 基准（attempt=2 退避 ≈130s）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp');
+    const frames = captureFrames(sm);
+    vi.spyOn(sm, 'prompt').mockResolvedValue({} as never);
+    turnErrorOf(sm).set('s1', {
+      turnId: 1,
+      source: 'provider',
+      message: '上游模型排队/限流',
+      code: 'qoder-upstream-queue',
+      transient: true,
+      retryDelayMs: 65_000,
+    });
+    endTurn(sm, 's1', 1, 'error');
+    await vi.advanceTimersByTimeAsync(65_000 * (1 + ERROR_RETRY.jitterRatio) + 1);
+
+    // 重试回合再次失败，但这次产出点没带基准延迟 → 必须沿用链上的 65s。
+    turnErrorOf(sm).set('s1', {
+      turnId: 2,
+      source: 'provider',
+      message: '上游模型排队/限流',
+      code: 'qoder-upstream-queue',
+      transient: true,
+    });
+    endTurn(sm, 's1', 2, 'error');
+
+    const scheduled = frames.filter((e) => e.type === 'turn.retry.scheduled').at(-1);
+    const delayMs = scheduled && 'delayMs' in scheduled ? scheduled.delayMs : 0;
+    expect(delayMs).toBeGreaterThanOrEqual(130_000 * (1 - ERROR_RETRY.jitterRatio));
+    expect(delayMs).toBeLessThanOrEqual(130_000 * (1 + ERROR_RETRY.jitterRatio));
+    expect(retriesOf(sm).get('s1')?.baseDelayMs).toBe(65_000);
   });
 });

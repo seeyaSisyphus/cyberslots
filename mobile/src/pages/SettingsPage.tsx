@@ -1,8 +1,9 @@
 /** SettingsPage — 查看 + 修改桌面公开设置（像素级对齐桌面设置页的分段控件/开关/卡片行）。 */
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowDown, ArrowUp, ChevronRight, RotateCw } from 'lucide-react';
 import { useAutoUpdate } from '../hooks/useAutoUpdate';
+import { useScrollRestore } from '../hooks/useScrollRestore';
 
 import { two } from '@shared/dates';
 import {
@@ -15,7 +16,7 @@ import {
 import { isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 // 移动端 EngineId 是 string 别名（跨进程协议值不做收窄），@shared 的判定按引擎
 // union 收窄 → 调用处显式断言；未知引擎由各函数自身兜底。
-import { engineDisplayLabel, type EngineId as SharedEngineId } from '@shared/types';
+import { engineDisplayLabel, filterKnownEngineIds, type EngineId as SharedEngineId } from '@shared/types';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 // 模型选择器条目的单一真源（短名 / provider 分组 / 隐藏过滤 / 当前值兜底）：与对话内
 // 模型列表、赛马、定时任务同一份实现（契约 202/455），本页不再自写 `modelOptionOf`。
@@ -676,86 +677,37 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   // 深链（如会话内「去引擎设置修改」）在**初值**就落到引擎页 —— 若等 effect 再改，
   // 首帧会先画出旧分类页与旧滚动位置、下一帧才切走（可见地闪一下）。
   const [category, setCategory] = useState<Category>(focusEngine ? 'engines' : savedCategory);
-  const [selectedEngine, setSelectedEngine] = useState<string>(focusEngine ?? settings?.engineOrder[0] ?? 'codex');
-  // 滚动容器 ref + 待定回贴目标（同桌面 SettingsView 的两段式：先同拍写、再等异步内容长高重贴）。
+  const [selectedEngine, setSelectedEngine] = useState<string>(focusEngine ?? filterKnownEngineIds(settings?.engineOrder ?? [])[0] ?? 'codex');
+  // 引擎页两处列表（排序行 / 默认模型胶囊）同源收敛：旧宿主投影的已退役 id
+  // 字形与展示名都已删除，留着就是「原始 id + 空白图标」的幽灵行（契约 447）。
+  // 排序提交也以收敛后的顺序为基，重排一次即顺带把幽灵 id 清出设置。
+  const engineOrder = useMemo(() => filterKnownEngineIds(settings?.engineOrder ?? []), [settings?.engineOrder]);
+  // 滚动容器 ref + 跨重挂载回贴（契约 220：onScroll 记账 / layout 同拍写回 /
+  // 异步内容长高持续重贴 / 值对账区分程序化回贴与用户滚动）。
   const scrollerRef = useRef<HTMLDivElement | null>(null);
-  const restoreTargetRef = useRef<number | null>(null);
-  // 最近一次程序化写入后的实际落点 —— onScroll 靠它区分「我们的回贴」与「用户真滚了」。
-  const lastWrittenRef = useRef<number | null>(null);
+  /** 深链重置版本：同一分类内再次深链时也要重新回贴到顶部。 */
+  const [scrollRestoreNonce, setScrollRestoreNonce] = useState(0);
   // 深链是「带着目的进来」→ 引擎页旧记忆位置作废、从头看（否则落在半截）。
   // 初值分支已在 useState 里落到 engines，这里处理**挂载后 prop 变化**（同一实例内
-  // 再次深链）；首帧那次不必重复写。
+  // 再次深链），并显式失效该分类记忆；回贴由 useScrollRestore 统一兑现。
   useEffect(() => {
     if (!focusEngine) return;
     savedScrollByCategory.delete('engines');
-    restoreTargetRef.current = 0;
-    lastWrittenRef.current = 0;
-    if (scrollerRef.current) scrollerRef.current.scrollTop = 0;
     setSelectedEngine(focusEngine);
     setCategory('engines');
+    setScrollRestoreNonce((n) => n + 1);
   }, [focusEngine]);
   // 分类变化即记账（含用户点分类、深链改分类）；重挂载时初值来自 savedCategory，故此处
   // 只在真实切换时写，首帧渲染不会把初值又写一遍（写了也是同值，无副作用）。
   useEffect(() => {
     savedCategory = category;
   }, [category]);
-  // 滚动回贴：与 DOM 提交同拍写回该分类的记忆位置（layout effect，避免先闪一帧顶部）。
-  useLayoutEffect(() => {
-    const scroller = scrollerRef.current;
-    if (!scroller) return;
-    const target = savedScrollByCategory.get(category) ?? 0;
-    restoreTargetRef.current = target;
-    scroller.scrollTop = target;
-    lastWrittenRef.current = scroller.scrollTop;
-  }, [category]);
-
-  // 滚动回贴（二）：引擎页目录是异步 RPC（实测 4–46s），首帧内容矮 → 上面写的
-  // scrollTop 被钳在半截。等内容长高期间持续重贴，直到能承载目标或用户主动滚动。
-  // 内容变化以 MutationObserver 捕获（目录到达 = React 插入新行）；容器自身尺寸
-  // 变化（转屏/软键盘）用 ResizeObserver 兜底 —— 与 useEdgeFade 同款守卫口径。
-  useEffect(() => {
-    const scroller = scrollerRef.current;
-    if (!scroller) return;
-    const reapply = (): void => {
-      const target = restoreTargetRef.current;
-      if (target === null) return;
-      // 值对账（**先于**任何写入）：当前值已偏离我们上次写入的落点 → 用户动过了，
-      // 立即放弃待定。不能只靠 onScroll 事件判定 —— scroll 事件是异步任务，可能
-      // 晚于本次回调（MutationObserver 是微任务、ResizeObserver 在渲染步前），
-      // 那样会把用户拽回旧位置，且随后的 scroll 事件读到的正是被拽回的值、
-      // 恰等于 lastWritten 而被误当作程序化回贴 → 这次滚动连账都不记。
-      if (scroller.scrollTop !== lastWrittenRef.current) {
-        restoreTargetRef.current = null;
-        return;
-      }
-      // 直接写目标、**不自行钳制**：钳是浏览器的事（内容不够高时它自己会截断），
-      // 手写 `Math.min(target, scrollHeight - clientHeight)` 反而引入「高度不可测」
-      // 这一额外依赖（jsdom 恒 0、真实浏览器布局前也可能为 0）→ 会把位置钳成 0。
-      if (scroller.scrollTop !== target) scroller.scrollTop = target;
-      lastWrittenRef.current = scroller.scrollTop;
-      // 目标被完整接受 → 回贴完成，撤下待定（此后由 onScroll 正常记账）。
-      if (scroller.scrollTop >= target) restoreTargetRef.current = null;
-    };
-    const mo = new MutationObserver(reapply);
-    mo.observe(scroller, { childList: true, subtree: true });
-    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(reapply) : null;
-    ro?.observe(scroller);
-    reapply();
-    return () => {
-      mo.disconnect();
-      ro?.disconnect();
-    };
-  }, [category]);
-
-  /** 滚动实时记账：与 `lastWrittenRef` 相等 = 我们自己的程序化回贴，跳过；
-   *  不等 = 用户真的滚了 → 撤销待定窗口，免得后续把用户拽回旧位置。 */
-  const handleScroll = (e: React.UIEvent<HTMLDivElement>): void => {
-    const top = e.currentTarget.scrollTop;
-    if (top === lastWrittenRef.current) return;
-    lastWrittenRef.current = null;
-    restoreTargetRef.current = null;
-    savedScrollByCategory.set(category, top);
-  };
+  const handleScroll = useScrollRestore(
+    scrollerRef,
+    focusEngine && scrollRestoreNonce === 0 ? 0 : (savedScrollByCategory.get(category) ?? 0),
+    (top) => savedScrollByCategory.set(category, top),
+    [category, scrollRestoreNonce],
+  );
   const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState(false);
@@ -844,7 +796,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   }
 
   const moveEngine = (index: number, dir: -1 | 1): void => {
-    const order = [...settings.engineOrder];
+    const order = [...engineOrder];
     const to = index + dir;
     if (to < 0 || to >= order.length) return;
     const [item] = order.splice(index, 1);
@@ -1143,7 +1095,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
           <>
             <Section title={t('engineOrder')}>
               <SettingGroup>
-                {settings.engineOrder.map((id, i) => (
+                {engineOrder.map((id, i) => (
                   <div
                     key={id}
                     className="flex items-center justify-between gap-2.5 px-4 py-3 transition hover:bg-bg-hover/30"
@@ -1165,7 +1117,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                       <button
                         type="button"
                         onClick={() => moveEngine(i, 1)}
-                        disabled={i === settings.engineOrder.length - 1}
+                        disabled={i === engineOrder.length - 1}
                         className="flex h-7 w-7 items-center justify-center rounded-lg text-ink-soft hover:bg-bg-hover/80 hover:text-ink disabled:opacity-25 active:scale-90"
                         aria-label="下移"
                       >
@@ -1179,7 +1131,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
 
             <Section title={t('engineDefaults')}>
               <div className="no-scrollbar flex gap-1.5 overflow-x-auto pb-1">
-                {settings.engineOrder.map((id) => (
+                {engineOrder.map((id) => (
                   <button
                     key={id}
                     type="button"

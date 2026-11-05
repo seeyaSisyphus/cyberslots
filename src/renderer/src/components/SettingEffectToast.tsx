@@ -59,6 +59,9 @@ function effectBodyKey(engine: EngineId | undefined, item: SettingEffectItem): M
       // Pi 核心**没有权限面**：只支持 default，auto/yolo 会被适配器显式拒绝；
       // 文案必须如实说明「没有可切换的权限档」，不得套别家语义。
       return 'settingEffectPermPi';
+    case 'qoder':
+      // Qoder 的 session/set_mode 是会话级热切；已弹出的审批卡仍需用户处理。
+      return 'settingEffectPermQoder';
     default:
       // 兜底：未知引擎按「已热同步」表述（最保守，不承诺重启/不承诺生效时机）。
       // 注意新引擎接入时必须显式具名 —— 落这里等于套用别家语义（门禁的

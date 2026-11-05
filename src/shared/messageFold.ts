@@ -83,6 +83,9 @@ const PLAN_STREAMS_AS_TEXT: Record<EngineId, boolean> = {
   // Pi 核心无计划模式/计划通道（PLAN_MODE_SUPPORT=false，planStream 面 unsupported）
   // → 计划只能经正文产出，普通回复不得被提升成计划卡。
   pi: true,
+  // Qoder ACP 有原生 plan 帧（session/update.plan）与 ExitPlanMode 计划文档；
+  // 计划走原生通道，不靠 planDoc 正文提升（普通回复不得被提升成计划卡）。
+  qoder: false,
 };
 
 /** 计划是否经正文流产出（= 需要靠 planDoc 提升才有计划卡）。
@@ -293,6 +296,25 @@ function mergeToolContent(
 
 /** turn.retry.* 的错误卡脚注定位：优先本回合错误卡；某些适配器的 error 事件
  *  不带 turnId（落 -1）→ 退化为最近一张错误卡。返回 -1 = 没有可打的卡。 */
+/** BYOK 排队状态行：文本前缀是适配器与折叠层共用的唯一标记（两种语言都覆盖）。 */
+const QUEUE_NOTICE_RE =
+  /^(上游(?:模型)?(?:仍在)?排队|上游已恢复|Upstream (?:model )?(?:is )?(?:still )?(?:queued|queue)|Upstream recovered)/i;
+
+function isQueueNoticeText(text: string): boolean {
+  return QUEUE_NOTICE_RE.test(String(text ?? '').trim());
+}
+
+/** 最近一条可合并的排队状态行。用户重新发话即视为新一段，不跨段合并。 */
+function lastQueueNoticeIndex(messages: UnifiedMessage[]): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!m) continue;
+    if (m.kind === 'user') return -1;
+    if (m.kind === 'system' && isQueueNoticeText(m.text)) return i;
+  }
+  return -1;
+}
+
 function lastErrorCardIndex(messages: UnifiedMessage[], turnId: number): number {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
@@ -834,6 +856,28 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
     }
 
     case 'error': {
+      // BYOK 上游排队不是错误卡：并入最近一条排队状态行（灰色），避免每次重试
+      // 都新增一张红卡。事件本身仍会进入 SessionManager 的重试分类。
+      if (event.code === 'qoder-upstream-queue') {
+        const text = normalizeErrorMessage(event.message) ?? event.message;
+        const idx = lastQueueNoticeIndex(messages);
+        if (idx >= 0) {
+          const next = [...messages];
+          const prev = next[idx] as Extract<UnifiedMessage, { kind: 'system' }>;
+          next[idx] = { ...prev, text };
+          return next;
+        }
+        return [
+          ...messages,
+          {
+            kind: 'system',
+            id: uuid(),
+            turnId: -1,
+            text,
+            createdAt: now,
+          },
+        ];
+      }
       // 标准错误事实（detail）优先；旧适配器仍只发 source/code/status/raw，
       // 这里兜底归一。原文的脱敏与截断在适配层出口完成（见 @shared/errorDetail），
       // 此处只做形状归一；全空则不带 detail（卡面维持现状，不渲染空 meta 行）。
@@ -895,18 +939,36 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       return changed ? next : messages;
     }
 
-    case 'system.notice':
+    case 'system.notice': {
       // 引擎内部「工具面状态回显」（omp `xd://: mounted …`，判据 @shared/engineProbeNotice）
       // **不进消息库**：它随适配器每次重建（idle-sweep 恢复）重发，落库即按恢复次数
       // 线性堆积在会话首屏；对用户零价值（契约 306 瞬态反馈禁持久化）。这里是主进程
       // 唯一的持久化入口 —— 任何引擎重发同一形态都不落库。
       if (isEngineProbeNotice(event.text)) return messages;
+      // BYOK 上游排队是可合并的状态行：30s 公告、60s 超时、重试尝试都更新同一条，
+      // 不按尝试次数堆叠。
+      if (isQueueNoticeText(event.text)) {
+        const idx = lastQueueNoticeIndex(messages);
+        if (idx >= 0) {
+          const next = [...messages];
+          const prev = next[idx] as Extract<UnifiedMessage, { kind: 'system' }>;
+          next[idx] = { ...prev, text: event.text };
+          return next;
+        }
+      }
       // 主进程/适配器会话内系统公告（MCP 注入面降级提示等）—— 落 kind:'system'
       // 消息（turnId -1 无回合哨兵）。
       return [
         ...messages,
-        { kind: 'system', id: uuid(), turnId: -1, text: event.text, createdAt: now },
+        {
+          kind: 'system',
+          id: uuid(),
+          turnId: -1,
+          text: event.text,
+          createdAt: now,
+        },
       ];
+    }
 
     case 'modes.update': {
       // plan→build 切换（plan_exit approved / 用户发消息触发）：自动标记有

@@ -22,16 +22,21 @@ export const PERMISSION_MODES: Record<EngineId, readonly PermissionMode[]> = {
   dsh: ['default', 'auto', 'yolo'],
   // Pi 核心无权限面：无逐工具审批、无沙箱档位；只有中性档 default。
   pi: ['default'],
+  // Qoder ACP 的会话模式清单（session/new.modes）含 default/auto/bypass 三档；
+  // 运行期若清单缺某档，setMode 显式失败（不静默改档）。
+  qoder: ['default', 'auto', 'yolo'],
 };
 
 /** 该引擎可用的权限档（只读，按 UI 展示顺序）。 */
 export function permissionModesFor(engine: EngineId): readonly PermissionMode[] {
-  return PERMISSION_MODES[engine];
+  // 未知/已退役引擎（旧数据、滚动升级、手编载荷）按 default-only 兜底：
+  // 这里若直接索引会抛错，一条脏 meta 就能让整个 sessions.json 加载中断。
+  return PERMISSION_MODES[engine] ?? ['default'];
 }
 
 /** 该引擎是否支持指定权限档。 */
 export function isPermissionModeSupported(engine: EngineId, mode: PermissionMode): boolean {
-  return PERMISSION_MODES[engine].includes(mode);
+  return permissionModesFor(engine).includes(mode);
 }
 
 /** 把候选权限档收敛到该引擎可用的值域；不支持（或缺失）时回落 default。
@@ -45,7 +50,7 @@ export function normalizePermissionMode(engine: EngineId, mode: PermissionMode |
 /** 该引擎是否拥有**真正的审批轴**：值域只有中性一档时（Pi），那一档是能力下限，
  *  不是用户的选择 —— 切引擎/派生时不得把它当「用户偏好」带到目标会话。 */
 export function hasPermissionAxis(engine: EngineId): boolean {
-  return PERMISSION_MODES[engine].length > 1;
+  return permissionModesFor(engine).length > 1;
 }
 
 /**

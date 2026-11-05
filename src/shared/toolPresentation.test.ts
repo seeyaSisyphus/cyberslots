@@ -107,6 +107,10 @@ describe('toolPresentationOf：固定分派顺序（顺序即优先级）', () =
     // 注：toolKind 互斥，把 shell 判定挪到 edit 之前**不会**改变行为（实测），
     // 所以不以「挪顺序」作锚点，只以「删除分支」作锚点。
     expect(toolPresentationOf(tool({ toolKind: 'edit' }))).toBe('edit');
+    // ★ 存量消息的 toolKind 已被落成 other（Qoder ACP kind=other）：diff 在场仍必须
+    //   按编辑卡呈现，否则历史会话永久退化成活动组普通行。
+    expect(toolPresentationOf(tool({ toolKind: 'other', content: { diff: { path: '/tmp/a.ts' } } }))).toBe('edit');
+    expect(toolPresentationOf(tool({ toolKind: 'other', diff: { path: '/tmp/a.ts' } }))).toBe('edit');
     expect(toolPresentationOf(tool({ toolKind: 'execute' }))).toBe('shell');
     expect(toolPresentationOf(tool({ toolKind: 'read', toolName: 'read' }))).toBe('line');
   });
@@ -345,31 +349,29 @@ describe('formatActivitySummary：折叠头 / 展开态', () => {
       [{ commands: 2, total: 2 }, 'Ran 2 commands'],
       [{ reads: 1, total: 1 }, 'Read 1 file'],
       [{ reads: 2, total: 2 }, 'Read 2 files'],
-      // 图片单独成类（2026-11-03）：图片不是 file，单类别仍保留具体短语。
       [{ images: 1, total: 1 }, 'Explored 1 image'],
       [{ images: 2, total: 2 }, 'Explored 2 images'],
       [{ searches: 1, total: 1 }, 'Explored 1 search'],
       [{ searches: 2, total: 2 }, 'Explored 2 searches'],
       [{ fetches: 1, total: 1 }, 'Explored 1 fetch'],
       [{ fetches: 2, total: 2 }, 'Explored 2 fetches'],
-      [{ agents: 1, total: 1 }, '1 agent query'],
-      [{ agents: 2, total: 2 }, '2 agent queries'],
-      [{ others: 1, total: 1 }, '1 other tool'],
-      [{ others: 2, total: 2 }, '2 other tools'],
-      // 多类别不再拼分类，只报 total（把 total 改成分类求和 → 去重用例红）。
-      [{ commands: 18, reads: 3, searches: 1, total: 22 }, '22 tool calls'],
-      [{ commands: 1, reads: 1, total: 2 }, '2 tool calls'],
-      [{ commands: 3, agents: 1, total: 4 }, '4 tool calls'],
-      [{ reads: 1, searches: 1, total: 2 }, '2 tool calls'],
-      [{ reads: 1, others: 1, total: 2 }, '2 tool calls'],
-      [{ commands: 2, reads: 1, images: 2, total: 5 }, '5 tool calls'],
-      [{ agents: 1, others: 2, total: 3 }, '3 tool calls'],
+      [{ agents: 1, total: 1 }, 'Queried 1 agent'],
+      [{ agents: 2, total: 2 }, 'Queried 2 agents'],
+      [{ others: 1, total: 1 }, 'Used 1 tool'],
+      [{ others: 2, total: 2 }, 'Used 2 tools'],
+      // 多类别出统一归纳动词 Used N tools。
+      [{ commands: 18, reads: 3, searches: 1, total: 22 }, 'Used 22 tools'],
+      [{ commands: 1, reads: 1, total: 2 }, 'Used 2 tools'],
+      [{ commands: 3, agents: 1, total: 4 }, 'Used 4 tools'],
+      [{ reads: 1, searches: 1, total: 2 }, 'Used 2 tools'],
+      [{ reads: 1, others: 1, total: 2 }, 'Used 2 tools'],
+      [{ commands: 2, reads: 1, images: 2, total: 5 }, 'Used 5 tools'],
+      [{ agents: 1, others: 2, total: 3 }, 'Used 3 tools'],
       [
         { commands: 2, reads: 1, images: 2, searches: 1, fetches: 1, agents: 1, others: 1, total: 9 },
-        '9 tool calls',
+        'Used 9 tools',
       ],
-      // 单复数由 total 决定；手工构造 counts 才能钉住 `tool call` 单数形态。
-      [{ commands: 1, others: 1, total: 1 }, '1 tool call'],
+      [{ commands: 1, others: 1, total: 1 }, 'Used 1 tool'],
     ];
     for (const [c, expected] of cases) {
       it(expected, () => {
@@ -381,11 +383,11 @@ describe('formatActivitySummary：折叠头 / 展开态', () => {
       // 把默认值改成 expanded（或删除默认值导致 undefined 走 expanded）→ 断言红。
       const c = counts({ commands: 1, reads: 1, total: 2 });
       expect(formatActivitySummary(c)).toBe(formatActivitySummary(c, 'collapsed'));
-      expect(formatActivitySummary(c)).toBe('2 tool calls');
+      expect(formatActivitySummary(c)).toBe('Used 2 tools');
     });
 
     it('零类别但 total > 0（手工构造）不产空头部', () => {
-      expect(formatActivitySummary(counts({ total: 3 }))).toBe('3 tool calls');
+      expect(formatActivitySummary(counts({ total: 3 }))).toBe('Used 3 tools');
     });
   });
 
@@ -471,10 +473,10 @@ describe('formatActivitySummary：折叠头 / 展开态', () => {
       total: 3,
       failed: 0,
     });
-    expect(formatActivitySummary(c)).toBe('3 tool calls');
+    expect(formatActivitySummary(c)).toBe('Used 3 tools');
     expect(formatActivitySummary(c, 'expanded')).toBe('1 command · 1 file read');
 
-    // 单类别内重复读取仍走具体短语：files 口径是唯一文件，不因 total 变多。
+    // 单类别内重复读取仍走具体述职动词：files 口径是唯一文件，不因 total 变多。
     const dupReads = summarizeActivity([
       entry('tool_call', { toolKind: 'read', locations: ['/p/a.ts'] }),
       entry('tool_call', { toolKind: 'read', locations: ['/p/a.ts'] }),

@@ -22,7 +22,7 @@ import type { SkillProposalsView } from './skillProposal';
 // id 永久稳定（进会话元数据/设置/赛马角色/远端协议）。2026-10-21 由 `omp-rpc` 正名而来
 // —— 旧值只作为**存量数据/旧客户端**的兼容别名存在（`LEGACY_ENGINE_ID_OMP_RPC`），
 // 新代码一律不再产出。
-export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'claude' | 'dsh' | 'pi';
+export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'claude' | 'dsh' | 'pi' | 'qoder';
 
 /** Codex multi-agent 运行时版本（resolveCodexMultiAgentVersion 的三态结果）。 */
 export type CodexMultiAgentVersion = 'v2' | 'v1' | 'off';
@@ -137,6 +137,7 @@ export const ENGINE_LABELS: Record<EngineId, string> = {
   claude: 'Claude Code',
   dsh: 'DeepSeek Harness',
   pi: 'Pi',
+  qoder: 'Qoder CLI',
 };
 
 /** 引擎短名（空间敏感位：移动端网格、赛马发令角色行、紧凑徽标等）。
@@ -150,6 +151,7 @@ export const ENGINE_SHORT_LABELS: Record<EngineId, string> = {
   claude: 'Claude Code',
   dsh: 'DSH',
   pi: 'Pi',
+  qoder: 'Qoder',
 };
 
 /** 已退役的引擎 id：2026-10-21 引擎正名 `omp-rpc` → `omp`（oh-my-pi 只剩一条协议壳）。
@@ -176,6 +178,28 @@ export function normalizeEngineId(value: unknown): EngineId | undefined {
   if (typeof value !== 'string') return undefined;
   const id = coerceEngineId(value);
   return Object.hasOwn(ENGINE_LABELS, id) ? id : undefined;
+}
+
+/** 是否为**当前仍在册**的引擎 id（旧 id 归一后判定；未知 / 已退役 id 为 false）。
+ *  展示层用它过滤宿主投影的引擎列表：退役引擎的字形与展示名已同批删除，只剩
+ *  「原始 id + 空白图标」两处幽灵。 */
+export function isKnownEngineId(value: unknown): boolean {
+  return normalizeEngineId(value) !== undefined;
+}
+
+/** 展示层引擎列表收敛：归一旧 id、丢弃未知（含已退役）id、保序去重。
+ *
+ *  为什么需要：手机 PWA 与桌面宿主是**两套独立部署物**（滚动升级）。旧宿主仍会在
+ *  `engine.listAvailable` / `settings.engineOrder` 里投影已退役引擎 id；新客户端直接渲染
+ *  只会画出「空白图标 + 原始 id」。桌面端 `useEngineOrder` 早已按已知集合收敛，本函数
+ *  给手机端同一口径（契约 447 引擎退役收口）。**只收敛展示，不改 wire / 持久化原值。** */
+export function filterKnownEngineIds(ids: readonly unknown[]): EngineId[] {
+  const out: EngineId[] = [];
+  for (const raw of ids) {
+    const id = normalizeEngineId(raw);
+    if (id && !out.includes(id)) out.push(id);
+  }
+  return out;
 }
 
 /** 引擎展示名（**别名安全**）：先把退役 id 归一为当前 id 再查表，未知 id 原样返回。
@@ -216,6 +240,9 @@ export const MCP_TOOL_SUPPORT: Record<EngineId, McpToolSupport> = {
   // （扩展文件由 `src/main/engine/pi/resolvePi.ts` 生成，经 `--extension` 加载）——
   // 不写用户全局配置、不在用户仓库落文件、也不注入任何审批扩展。
   pi: 'supported',
+  // Qoder ACP 的 `session/new` 自带 `mcpServers`（stdio 必支持，http/sse 由
+  // `mcpCapabilities` 自报），本端按会话注入注册表条目与内置工具服务。
+  qoder: 'supported',
 };
 
 /** 引擎是否支持 Plan 模式独立开关。dsh 行恒 false —— 它只表示「不看 preset 的
@@ -237,6 +264,9 @@ export const PLAN_MODE_SUPPORT: Record<EngineId, boolean> = {
   dsh: false,
   // Pi 核心没有 plan 模式（无 plan 通道、无只读沙箱）：Plan 轴整体隐藏（不是置灰）。
   pi: false,
+  // Qoder ACP 的会话模式清单可能含 plan 档；运行时以 session/new 的 modes 为准
+  //（没有 plan 档时 setPlanMode(true) 显式失败，不伪造开启）。
+  qoder: true,
 };
 
 /**
@@ -2544,7 +2574,12 @@ export type EngineEvent =
       retryDisplayText?: string;
       /** 本错误自动重试的次数上限（与全局 `errorRetry.maxAttempts` 取较小者）。
        *  缺省 = 沿用全局；用于「已污染上下文、只值得再试一次」的形态。 */
-      retryMaxAttempts?: number }
+      retryMaxAttempts?: number;
+      /** 该错误**首次**自动重试的基准延迟（毫秒）。缺省 = 沿用全局
+       *  `errorRetry.initialDelayMs`；后续尝试仍受全局 `maxDelayMs` 与 jitter 约束
+       *  （指数退避 + 对称抖动照常生效，本字段只替换「首次」的起点）。
+       *  典型用途：上游排队窗口已知（如 BYOK 网关 60s 排队预算 → 65s 后再试）。 */
+      retryDelayMs?: number }
   /** 引擎侧对话上下文已不可信（典型信号：上游把「会话已在用」冲突以正常文本
    *  流回、或 adapter 静默降级新建了引擎会话）——主进程据此把当前消息历史
    *  序列化进 contextSeed，下一条 prompt 自动附带历史重播种子。仅主进程消费，
@@ -2641,7 +2676,7 @@ export type McpTransport =
 /** MCP 条目可投影的引擎（opencode 无注入面，不入集；kimi 仅 ACP
  *  通道有注入面）。启用一律为 per-engine 显式布尔 —— 新引擎接入时存量条目
  *  默认不挂载，不静默扩权。 */
-export type McpEngineId = 'codex' | 'kimi' | 'omp' | 'claude' | 'pi';
+export type McpEngineId = 'codex' | 'kimi' | 'omp' | 'claude' | 'pi' | 'qoder';
 export type McpEngineFlags = Partial<Record<McpEngineId, boolean>>;
 
 /** MCP tools/list 返回的工具摘要（连接测试成功后缓存到注册表条目）。
@@ -3008,7 +3043,31 @@ export interface PiConfigModelView {
   defaultEffort?: string;
 }
 
+/** Qoder ACP 模型目录的只读投影（设置页/赛马/手机端共用）。
+ *  ACP 的 `session/new` 只给 modelId/name/description；`efforts` 由一次性探针
+ *  逐个 `session/set_model` 读 `reasoning_effort` 配置项得到（无该配置项 = []）。 */
+export interface QoderCatalogModelView {
+  /** ACP modelId（`session/set_model` 的值）。 */
+  slug: string;
+  displayName?: string;
+  description?: string;
+  /** 该模型支持的思考档（`reasoning_effort` 值域；无 = 不支持推理）。 */
+  efforts: string[];
+  defaultEffort?: string;
+  /** 模型 id 变体自带的上下文窗口（`-200K/-400K/-1M`）；无后缀 = 未声明。 */
+  contextWindow?: number;
+}
+
 /** Pi CLI 只读快照（目录/凭据由 Pi 管理；`models` 为进程内缓存，无会话时为空）。 */
+/** Qoder CLI（`qodercli --acp`）只读快照：模型目录/登录态由 CLI 自身管理，
+ *  本程序只读版本与可执行路径。 */
+export interface QoderConfigSnapshot {
+  installed: boolean;
+  version?: string;
+  cliPath?: string;
+  error?: string;
+}
+
 export interface PiConfigSnapshot {
   installed: boolean;
   version?: string;
@@ -3140,6 +3199,7 @@ export interface EngineConfigsSnapshot {
   claude: ClaudeConfigSnapshot;
   dsh: DshConfigSnapshot;
   pi: PiConfigSnapshot;
+  qoder: QoderConfigSnapshot;
 }
 
 // ------------------------------------------------- 引擎 CLI 版本与升级
@@ -3489,6 +3549,8 @@ export interface AppSettings {
   dshCliPath?: string;
   /** Pi CLI 显式路径覆盖（空 = 自动解析：npm 全局包 → PATH）。 */
   piCliPath?: string;
+  /** Qoder CLI 显式路径覆盖（空 = 自动解析：~/.local/bin → ~/.qoder/bin → PATH）。 */
+  qoderCliPath?: string;
   /** DSH 源码树目录（从源码运行的开发形态）：目录下存在 apps/cli/src/bin.ts 时
    *  经 `node --import tsx/esm <dir>/apps/cli/src/bin.ts --profile web` 启动。
    *  空 = 不使用源码树。 */

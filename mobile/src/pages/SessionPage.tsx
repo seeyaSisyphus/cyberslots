@@ -107,6 +107,7 @@ import { lazy, Suspense } from 'react';
 // 远程终端为低频功能：xterm（~300KB）拆成独立 chunk，首次打开终端时才加载。
 const TerminalOverlay = lazy(() => import('../components/TerminalOverlay'));
 import SideChatOverlay from '../components/SideChatOverlay';
+import { RowIconSlot } from '../components/RowIconSlot';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useAnchoredPopup } from '../hooks/useAnchoredPopup';
 import { replaceSessionRoute, useBackIntercept, useSessionSearchReturn } from './sessionSearchReturn';
@@ -5848,10 +5849,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               <div
                 data-tail-activity-exit={!tailVisible}
                 hidden={!tailVisible}
-                className="items-center gap-1.5 text-[13px]"
+                className="items-center gap-2 text-[13px]"
                 style={{ display: tailVisible ? 'flex' : 'none' }}
               >
-                <BrandSpinner size={14} color="var(--accent)" spinning={tailVisible} />
+                <RowIconSlot>
+                  <BrandSpinner size={14} color="var(--accent)" spinning={tailVisible} />
+                </RowIconSlot>
                 <span className="activity-text font-medium" data-text={tailLabel}>
                   {tailLabel}
                 </span>
@@ -6677,8 +6680,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         </div>
       </Sheet>
 
-      {/* 引擎选择弹层：锚定引擎图标上方弹出（左缘与图标左缘对齐，不盖住图标）；
-          离场播 pop-out 后卸载（useEnterLeave 防硬切） */}
+      {/* 引擎选择弹层：锚定图标上方弹出，离场播 pop-out 后卸载 */}
       {engineMenu.mounted && (
         <div
           className={`fixed inset-0 z-30 ${engineMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
@@ -6688,7 +6690,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           <div
             ref={enginePopupRef}
             style={{ background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: engineMenu.leaving ? 'none' : undefined }}
-            className={`rounded-sheet p-3.5 shadow-2xl border border-white/10 ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            className={`rounded-sheet p-3.5 border border-line/60 popup-ambient-shadow ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="px-0.5 text-[13px] font-medium text-ink">{isZh ? '切换引擎（将 fork 新会话）' : 'Switch Engine (forks new session)'}</div>

@@ -2,8 +2,8 @@
  * MessageList — 消息流渲染层（ChatView / SideChatPanel 共用）：
  * 1. 一段连续的工具活动聚合成**一个**可折叠组（qoder 风格）：
  *    - 进行中按类别动词 "Running"（有命令）/ "Exploring"（无命令），展开活动窗；
- *    - 结束自动折叠成一行摘要：单类别保留具体短语（"Ran N commands" / "Read N files" /
- *      "Explored N searches" / …），多类别只报真实调用数 "N tool calls"；展开后
+ *    - 结束自动折叠成一行摘要：单类别保留具体动作短语（"Ran N commands" / "Read N files" /
+ *      "Explored N searches" / …），多类别统一汇报动作总览 "Used N tools"；展开后
  *      第二行给出完整分类（commands · files read · searches · fetches · agent
  *      queries · other tools），其下才是原有导轨明细；
  *    - 同签名终态快照（ListAgents）相邻时收成一行 `×N`，展开可逐条查看。
@@ -362,7 +362,7 @@ function ToolGroup({ entries }: { entries: GroupEntry[] }): JSX.Element {
   // 单条 line 工具的行组（agent / other）：不套 `1 agent query` 摘要，直接出行 ——
   // 紧邻思考之后的 ListAgents / MCP 仍带计数与行内语义。shell 单条与 read/search/fetch
   // 单条继续走 ToolSummary（`Ran 1 command` / `Read 1 file` / `Explored 1 search`），
-  // 单类别保留具体短语。
+  // 单类别保留具体动作短语。
   if (counts.total === 1 && tools[0]) {
     const only = tools[0];
     const category = activityCategoryOf(only);

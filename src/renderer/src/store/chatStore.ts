@@ -31,6 +31,7 @@ import type {
   DiffComment,
   DshCatalog,
   PiConfigModelView,
+  QoderCatalogModelView,
   KimiConfigModel,
   EngineConfigsSnapshot,
   EngineEvent,
@@ -61,7 +62,7 @@ import type {
   WebDebugCard,
   WorkspaceInfo,
 } from '@shared/types';
-import type { CronRailActResult, SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability, PiCatalogSnapshot, WorktreeDeletePrecheck, WorktreePendingSummary } from '@shared/ipc';
+import type { CronRailActResult, SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability, PiCatalogSnapshot, QoderCatalogSnapshot, WorktreeDeletePrecheck, WorktreePendingSummary } from '@shared/ipc';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import type { SettingsWritePatch } from '@shared/remote';
 import { subagentCapability } from '@shared/subagentCapabilities';
@@ -86,6 +87,8 @@ import { applyOpsTolerant, messagesDigest } from '@shared/messageOps';
 import { buildRaceResultReport } from '@shared/raceResultReport';
 import { rlog } from '../log/logger';
 import { loadPiCatalogAction } from './piCatalogLoader';
+import { loadQoderCatalogAction } from './qoderCatalogLoader';
+import { qoderContextWindowFromModelId } from '@shared/qoderModel';
 import { refreshEngineConfigsTrackedAction, type EngineConfigsRefreshResult } from './engineConfigsRefresh';
 import { handleRemoteSteerAck } from './remoteSteerAck';
 import { logQueueDispatchDecision, queueDispatchBlockReason } from './queueDispatchDiagnostics';
@@ -443,6 +446,9 @@ interface ChatState {
   /** Pi 模型目录投影（主进程 `getPiCatalog`；无活会话时为空，绝不落别家目录）。 */
   piModels: PiConfigModelView[];
   loadPiCatalog(force?: boolean): Promise<PiCatalogSnapshot | undefined>;
+  /** Qoder ACP 模型目录（主进程一次性 ACP 探针；无活会话时为空）。 */
+  qoderModels: QoderCatalogModelView[];
+  loadQoderCatalog(force?: boolean): Promise<QoderCatalogSnapshot | undefined>;
   /** dsh 模型目录（懒加载 — 主进程读 DSH host 配置归一化，无凭据时为空目录）。 */
   dshCatalog: DshCatalog | null;
   /** dsh 目录拉取在途标记（源码树形态 dsh web 冷启动可达十几秒 — UI 据此显「读取中」）。 */
@@ -1622,6 +1628,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   opencodeCatalog: null,
   ompCatalog: null,
   piModels: [],
+  qoderModels: [],
   dshCatalog: null,
   dshCatalogLoading: false,
   engineAvailability: null,
@@ -1737,6 +1744,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
     });
   },
 
+  async loadQoderCatalog(force) {
+    return loadQoderCatalogAction({
+      get: () => get(),
+      set: (patch) => set(patch),
+      force,
+    });
+  },
+
   /** 配置文件是磁盘上的活物（主进程带短 TTL 缓存现读）— 这里是渲染层唯一的重读入口。 */
   async refreshEngineConfigsTracked(force) {
     return refreshEngineConfigsTrackedAction({
@@ -1766,6 +1781,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             // dsh 默认启用：可用性只认安装态（与主进程 availabilityFromSnap 同口径）。
             dsh: snap.dsh.installed,
             pi: !!snap.pi?.installed,
+            qoder: !!snap.qoder?.installed,
           },
         });
       },
@@ -4887,7 +4903,7 @@ function mutateUi(set: SetFn, sessionId: string, fn: (ui: SessionUiState) => Ses
 /** 引擎+模型 → 目录里声明的上下文窗口大小（token）。目录无此模型或未声明
  *  窗口时返回 undefined（保持原值，等引擎 usage 回推）。 */
 export function contextWindowForModel(
-  snap: Pick<ChatState, 'codexCatalog' | 'kimiModels' | 'opencodeCatalog' | 'ompCatalog' | 'dshCatalog' | 'piModels'>,
+  snap: Pick<ChatState, 'codexCatalog' | 'kimiModels' | 'opencodeCatalog' | 'ompCatalog' | 'dshCatalog' | 'piModels' | 'qoderModels'>,
   engine: EngineId | undefined,
   modelId: string,
   /** kimi KAP 目录（会话 ui 里的那一份，见 SessionUiState.models.catalog）。 */
@@ -4915,6 +4931,9 @@ export function contextWindowForModel(
       // 窗口来自活会话的模型目录投影（`piModels`）；目录未就绪返回 undefined
       //（保持旧值等引擎 usage 回推），**绝不**落 codex 目录 default。
       return snap.piModels.find((m) => m.slug === modelId)?.contextWindow;
+    case 'qoder':
+      // 模型 id 变体自带 200K/400K/1M 后缀时用该档；否则 ACP 默认 1M。
+      return snap.qoderModels.find((m) => m.slug === modelId)?.contextWindow ?? qoderContextWindowFromModelId(modelId) ?? 1_000_000;
     default:
       // codex/claude 统一以 codex 目录匹配（claude 模型不在目录里自然 miss）。
       return snap.codexCatalog.find((c) => c.slug === modelId)?.contextWindow;

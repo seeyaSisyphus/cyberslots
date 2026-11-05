@@ -3115,6 +3115,8 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
           return { installed: snap.dsh?.installed, version: snap.dsh?.version };
         case 'pi':
           return { installed: snap.pi?.installed, version: snap.pi?.version };
+        case 'qoder':
+          return { installed: snap.qoder?.installed, version: snap.qoder?.version };
       }
     },
     [snap, availability],
@@ -3232,7 +3234,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
  */
 export function sysPromptHintKey(engine: EngineId): MsgKey {
   if (engine === 'codex') return 'engineSystemPromptCodex';
-  if (engine === 'kimi' || engine === 'opencode' || engine === 'dsh') return 'engineSystemPromptContextSeed';
+  if (engine === 'kimi' || engine === 'opencode' || engine === 'dsh' || engine === 'qoder') return 'engineSystemPromptContextSeed';
   return 'engineSystemPromptAppend';
 }
 
@@ -4363,8 +4365,8 @@ export function Section({
   children: React.ReactNode;
 }): JSX.Element {
   return (
-    <section data-settings-section className="group/section">
-      <div data-settings-section-title className="mb-2 flex items-center gap-1 text-[12px] font-semibold text-ink-soft">
+    <section data-settings-section>
+      <div data-settings-section-title className="group/row mb-2 flex items-center gap-1 text-[12px] font-semibold text-ink-soft">
         <span>{title}</span>
         {hint != null && <SettingInfoTip content={hint} />}
       </div>

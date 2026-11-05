@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC, engineDisplayLabel, engineLabel } from './types';
+import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC, engineDisplayLabel, engineLabel, filterKnownEngineIds, isKnownEngineId } from './types';
 
 describe('engineDisplayLabel（展示层别名安全）', () => {
   it('★ 退役 id omp-rpc 显示为当前引擎「Oh My Pi」（全名与短名一致）', () => {
@@ -29,5 +29,25 @@ describe('engineDisplayLabel（展示层别名安全）', () => {
     expect(engineDisplayLabel('omp')).toBe('Oh My Pi');
     expect(engineDisplayLabel('dsh')).toBe('DeepSeek Harness');
     expect(engineDisplayLabel('dsh', { short: true })).toBe('DSH');
+  });
+});
+
+describe('filterKnownEngineIds / isKnownEngineId（展示层列表收敛）', () => {
+  it('★ 未知（含已退役）id 被丢弃，当前 id 保序保留、重复去重', () => {
+    // 场景：旧桌面宿主仍把已退役引擎 id 投影进 settings.engineOrder / engine.listAvailable。
+    // 去掉过滤 → 手机上会多出一个「原始 id + 空白图标」的幽灵引擎（本次回归的现场）。
+    expect(filterKnownEngineIds(['kimi', 'antigravity', 'dsh', 'kimi', 'codex'])).toEqual(['kimi', 'dsh', 'codex']);
+    expect(filterKnownEngineIds(['antigravity'])).toEqual([]);
+  });
+
+  it('旧 id 归一后按当前引擎保留（omp-rpc → omp）', () => {
+    expect(filterKnownEngineIds([LEGACY_ENGINE_ID_OMP_RPC, 'pi'])).toEqual(['omp', 'pi']);
+    expect(isKnownEngineId(LEGACY_ENGINE_ID_OMP_RPC)).toBe(true);
+  });
+
+  it('非字符串载荷不炸、不猜（RPC 旧宿主/手编载荷兜底）', () => {
+    expect(filterKnownEngineIds([null, 42, {}, 'kimi'])).toEqual(['kimi']);
+    expect(isKnownEngineId('newbie')).toBe(false);
+    expect(isKnownEngineId(undefined)).toBe(false);
   });
 });

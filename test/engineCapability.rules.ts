@@ -83,6 +83,7 @@ export const ADAPTER_SOURCE: Record<EngineId, string> = {
   claude: 'src/main/engine/claude/ClaudeAdapter.ts',
   dsh: 'src/main/engine/dsh/DshAdapter.ts',
   pi: 'src/main/engine/pi/PiAdapter.ts',
+  qoder: 'src/main/engine/qoder/QoderAdapter.ts',
 };
 
 /**

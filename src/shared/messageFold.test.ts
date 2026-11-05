@@ -490,6 +490,36 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(out[0]).toMatchObject({ kind: 'error', turnId: -1, message: 'boom' });
   });
 
+  it('BYOK 排队：30s 公告与超时错误合并为一条灰色提示，不产错误卡', () => {
+    let out = fold([], { type: 'system.notice', turnId: 1, text: '上游模型排队中（已等待约 30 秒）' }, ctx);
+    out = fold(
+      out,
+      {
+        type: 'error',
+        turnId: 1,
+        message: '上游排队超时，本轮未执行；正在自动重试',
+        source: 'provider',
+        code: 'qoder-upstream-queue',
+      },
+      ctx,
+    );
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({
+      kind: 'system',
+      text: '上游排队超时，本轮未执行；正在自动重试',
+    });
+
+    out = fold(out, { type: 'system.notice', turnId: 2, text: '上游仍在排队，正在进行自动重试…' }, ctx);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ kind: 'system', text: '上游仍在排队，正在进行自动重试…' });
+
+    // 用户重新发话后不再并入上一段排队状态。
+    out = [...out, user('u-new', 3, '新问题')];
+    out = fold(out, { type: 'system.notice', turnId: 3, text: '上游排队中（新的排队）' }, ctx);
+    expect(out).toHaveLength(3);
+    expect(out[2]).toMatchObject({ kind: 'system', text: '上游排队中（新的排队）' });
+  });
+
   /**
    * 报错卡分层信息透传 —— 回归锚点。
    *

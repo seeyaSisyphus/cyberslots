@@ -132,6 +132,16 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
     expect(host.innerHTML).toBe('');
   });
 
+  it('★ 台账存在但通用条目为空（全被专属 rail 过滤）→ 不出 counts 死行条（dsh workflow 实证）', () => {
+    // dsh 在跑 workflow：主进程台账里有这条 run（kind workflow），远端投影按专属
+    // rail 去重后是空数组 —— 权威空 ≠ 无台账，不得再出一行点不开的「运行中」。
+    render({ sessionId: 's1', messages: [], tasks: [], bg: { alive: 1, pending: 0 } });
+    expect(host.innerHTML).toBe('');
+    expect(
+      hasVisibleBackgroundRail({ tasks: [], messages: [], bg: { alive: 1, pending: 0 }, dismissed: undefined, now: NOW }),
+    ).toBe(false);
+  });
+
   it('★ hasVisibleBackgroundRail 与行条同源：counts-only 可见、计数归零不可见、隐藏后按签名判定', () => {
     const base = { tasks: undefined, messages: [] as unknown[], now: NOW };
     expect(hasVisibleBackgroundRail({ ...base, bg: { alive: 1, pending: 0 }, dismissed: undefined })).toBe(true);

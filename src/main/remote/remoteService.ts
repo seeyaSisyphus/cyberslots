@@ -1574,6 +1574,12 @@ export class RemoteService {
         efforts = fb.efforts;
         defaultEffort = fb.defaultEffort;
         break;
+      case 'qoder':
+        // ACP 的 reasoning_effort 是模型级配置项（探针目录）；无该模型声明 → 隐藏。
+        if (!meta.modelId || !fb?.efforts?.length) return undefined;
+        efforts = fb.efforts;
+        defaultEffort = fb.defaultEffort;
+        break;
       case 'pi':
         // 档位值域**只能**来自活会话的模型目录（`getPiCatalog` → engineEffortsFor →
         // setThinkingFallback）；目录未水合 / 非思考模型（仅 off）→ 无档位面，控件

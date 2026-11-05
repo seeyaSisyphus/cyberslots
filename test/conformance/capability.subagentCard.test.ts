@@ -57,6 +57,8 @@ import {
   subagentProgress,
 } from '../../src/main/engine/omp/fixtures/rpcSamples';
 import { OpencodeAdapter } from '../../src/main/engine/opencode/OpencodeAdapter';
+import { QoderAdapter } from '../../src/main/engine/qoder/QoderAdapter';
+import { FakeQoderChannel } from '../../src/main/engine/qoder/fixtures/fakeChannel';
 import {
   SUBAGENT_CARD_FIELD_IDS,
   SUBAGENT_CARD_FIELDS,
@@ -1095,6 +1097,77 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
     expect((c.subagent as Json).modelSource).toBeUndefined();
     expect(c.bgTracking).toBeUndefined();
     await p.dispose();
+  });
+
+  it('qoder.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）', async () => {
+    const events: EngineEvent[] = [];
+    const ref: { channel?: FakeQoderChannel } = {};
+    const adapter = new QoderAdapter(
+      {
+        cwd: '.',
+        permissionMode: 'default',
+        turnTimeoutMin: 30,
+        probeVersion: () => '1.1.82',
+        resolveSpawn: () => ({ command: 'qodercli', args: ['--acp'], label: 'qodercli', installType: 'native' }),
+        createChannel: (transport) => {
+          const channel = new FakeQoderChannel({
+            ...transport,
+            respond: (method) => {
+              if (method === 'initialize') return { protocolVersion: 1 };
+              if (method === 'session/new') return { sessionId: 'q1' };
+              if (method === 'session/prompt') return { stopReason: 'end_turn' };
+              return {};
+            },
+          });
+          ref.channel = channel;
+          return channel;
+        },
+      },
+      (e) => events.push(e),
+    );
+    await adapter.start();
+    const turn = adapter.prompt('hi');
+    await Promise.resolve();
+    ref.channel!.push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'q1',
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'q-task',
+          title: 'Explore',
+          status: 'in_progress',
+          rawInput: { subagent_type: 'Explore', description: '找入口', prompt: '找出登录入口' },
+        },
+      },
+    });
+    ref.channel!.push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'q1',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'q-task',
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: '入口在 login.ts' } }],
+        },
+      },
+    });
+    await turn;
+    const c = cardContent(events)!;
+    expect(c.taskPrompt).toBe('找出登录入口');
+    expect(c.text).toBe('入口在 login.ts');
+    expect((c.subagent as Json).agentType).toBe('Explore');
+    // ACP 没有过程流 / 逐子代理用量 / 后台终态 / 模型元数据 —— 逐格如实不产。
+    expect(c.progress).toBeUndefined();
+    expect((c.subagent as Json).stats).toBeUndefined();
+    expect(c.background).toBeUndefined();
+    expect(c.bgTracking).toBeUndefined();
+    expect((c.subagent as Json).model).toBeUndefined();
+    cover('qoder.taskPrompt', 'qoder.resultText', 'qoder.agentType');
+    await adapter.dispose();
   });
 });
 

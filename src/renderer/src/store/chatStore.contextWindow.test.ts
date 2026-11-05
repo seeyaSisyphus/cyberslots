@@ -39,6 +39,9 @@ const snap = {
   piModels: [
     { slug: 'anthropic/claude-sonnet-4', provider: 'anthropic', modelID: 'claude-sonnet-4', contextWindow: 200_000, efforts: ['off', 'high', 'max'], defaultEffort: 'max' },
   ],
+  qoderModels: [
+    { slug: 'auto', displayName: 'Auto (default)', efforts: [] },
+  ],
 };
 
 describe('contextWindowForModel', () => {
@@ -67,6 +70,10 @@ describe('contextWindowForModel', () => {
   it('resolves the pi catalog context window (and never falls back to codex)', () => {
     expect(contextWindowForModel(snap, 'pi', 'anthropic/claude-sonnet-4')).toBe(200_000);
     expect(contextWindowForModel(snap, 'pi', 'anthropic/nope')).toBeUndefined();
+  });
+
+  it('qoder defaults to the ACP 1M window (never falls back to codex)', () => {
+    expect(contextWindowForModel(snap, 'qoder', 'auto')).toBe(1_000_000);
   });
 
   it('returns undefined for unknown models / engines without catalog info', () => {

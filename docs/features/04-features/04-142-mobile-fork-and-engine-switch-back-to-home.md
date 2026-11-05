@@ -221,8 +221,9 @@ if (inPlace) {
 - **三列网格等分居中与对称滑块（`mobile/src/components/EnginePicker.tsx`）**：网格按钮挂载 `w-full min-w-0 items-center justify-center` 并在单元格中心居中对齐；根除左对齐时短名字项（DSH / Pi）向左挤占导致的中间列视觉偏左与右侧大段空旷（实测中间列与左右两列间隙绝对均等），选中白底滑块等宽三等分滑动覆盖。
 - **全场景 100% 元素同构与四模式舒展自适应（2026-11-03 追加，契约 265 修订）**：附翼全场景常驻保留金色小鲸鱼图标与「模式」标签（杜绝元素差异引发认知割裂）；Segmented `size="sm"` 恢复 `px-2.5 py-1.5 text-[12px] gap-1.5` 舒适舒展排布，消除过度压缩导致的拥挤感与右侧留白，各端单行呈现不拥挤不换行。
 - **模式说明小字全端移除（2026-11-03 追加）**：删除 `EnginePicker` 的 `dshPresetDisplay` 说明渲染与 `hidePresetDescription` 开关，新建对话、自动任务、切引擎三处都只留模式名胶囊；生效态一律看 `Segmented` 的 `aria-pressed` / 滑块高亮。用户裁决：面向专业用户，模式名已自解释，无需额外说明与指示符。
+- **浮层自适应描边与 360° 全向轻度羽化阴影（2026-11-03 追加，契约 101 修订）**：卡片边框由 `border-white/10`（在浅色模式下白底叠白线完全隐形）替换为自适应 `border-line/60`；以 `.popup-ambient-shadow`（`0 12px 36px -4px rgba(0,0,0,0.22), 0 0 20px rgba(0,0,0,0.1)`）替换单向下偏的 `shadow-2xl`，使卡片四周（特别是顶部与底层正文交汇处）具有 20px 柔和环境光晕，白底卡片在纯白背景上方轮廓一眼可辨，无需整屏变暗遮罩（方案 B 零过度设计）。
 
 ### 3. 关键文件与验证
-- 文件：`mobile/src/components/EnginePicker.tsx`、`mobile/src/components/Segmented.tsx`、`mobile/src/pages/SessionPage.tsx`、`mobile/src/components/EnginePicker.test.tsx`、`mobile/src/components/Segmented.test.tsx`、`mobile/src/pages/HomePage.dshMode.test.tsx`、`mobile/src/components/CronSheet.dshPreset.test.tsx`、`mobile/src/pages/SessionPage.forkBack.test.tsx`。
-- 定向 5 文件 / **50 例全绿**；`npm run typecheck` 四配置 + 静态门全绿；`npm run build:mobile` 成功；真实 Chromium + 生产 CSS 探针：弹层卡片宽 `374 / 344 / 337px` 下四档模式按钮 `top` 全部相等、轨道无换行、omp 按钮与滑块尺寸严格吻合。按契约 417 **未跑全量**。
-- **待用户实测**：手机端重开新建对话与切引擎弹层（DSH 附翼均常驻小鲸鱼图标与「模式」标签，无说明小字，四模式单行排齐，选中 omp 时白底边框内边距两端严格对称）。
+- 文件：`mobile/src/components/EnginePicker.tsx`、`mobile/src/components/Segmented.tsx`、`mobile/src/pages/SessionPage.tsx`、`mobile/src/styles/index.css`、`mobile/src/components/EnginePicker.test.tsx`、`mobile/src/components/Segmented.test.tsx`、`mobile/src/pages/HomePage.dshMode.test.tsx`、`mobile/src/components/CronSheet.dshPreset.test.tsx`、`mobile/src/pages/SessionPage.forkBack.test.tsx`、`docs/agents/mobile.md`。
+- 定向 5 文件 / **50 例全绿**；`npm run typecheck` 四配置 + 静态门全绿；`npm run build:mobile` 成功；真实 Chromium + 生产 CSS 探针实测弹层卡片宽 `374 / 344 / 337px` 下四档模式按钮 `top` 全部相等、轨道无换行、omp 按钮与滑块尺寸严格吻合。按契约 417 **未跑全量**。
+- **待用户实测**：手机端新建对话与切引擎弹层确认为同款组件（含鲸鱼图标与「模式」标签），无说明小字，四模式单行排齐，选中 omp 时白底边框内边距两端严格对称，浅色白底下弹层具有自适应细线边框与 360° 柔和环境羽化阴影。

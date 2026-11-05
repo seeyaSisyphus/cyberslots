@@ -4,8 +4,7 @@
  * 手机端会话输入框「原地上浮放大」回归契约：
  * - 单实例复用同一个 `<textarea>`（不挂载第二份全屏抽屉编辑器），编辑与草稿零搬运；
  * - 上浮态解除 82px 内联限高铺满主体区，收起或发送后恢复 52px~82px 自适应高度；
- * - 超出 3 行在 `＋` 右侧浮现快捷放大钮，上浮态提供右上角与底栏双收起入口且 pointerdown 防失焦；
- * - 从 `＋` 菜单展开时精准继承上次用户落点，无落点则落到文末（绝不落回 0）；
+ * - 超出 3 行在 `＋` 右侧浮现快捷放大钮，展开与缩小操作统统收敛至底栏工具区，卡片内部零角落按钮干扰；
  * - 图片附件草稿行就地保留在卡片顶端，纯图片（无文本）保持底栏发送钮可点。
  */
 import { createRoot } from 'react-dom/client';
@@ -18,9 +17,9 @@ vi.mock('../rpc/client', async (importOriginal) =>
 );
 
 import SessionPage from './SessionPage';
+import { resolveMobileComposerViewProps } from '../components/ComposerExpandShell';
 import { useRemoteStore, client } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
-
 const callMock = vi.spyOn(client, 'call');
 const now = 1_700_000_000_000;
 
@@ -251,7 +250,8 @@ describe('SessionPage 输入框原地上浮放大', () => {
       });
       expect(host.querySelector('[data-composer-expanded="1"]')).not.toBeNull();
       const collapseButtons = host.querySelectorAll('button[aria-label="收起"]');
-      expect(collapseButtons.length).toBe(2);
+      expect(collapseButtons.length, '移动端全页仅底栏工具条渲染一个收起按钮').toBe(1);
+      expect(host.querySelector('.absolute.right-2.top-2'), '卡片右上角区域彻底不渲染任何展开或缩小按钮').toBeNull();
     } finally {
       await act(async () => root.unmount());
       host.remove();
@@ -595,7 +595,8 @@ describe('SessionPage 输入框原地上浮放大', () => {
       expect(slot.style.transition).toContain('cubic-bezier(0.32, 0.72, 0, 1)');
       const backdrop = host.querySelector<HTMLElement>('[data-composer-backdrop]')!;
       expect(backdrop.style.opacity).toBe('1');
-
+      expect(backdrop.className, '背景遮罩必须为 z-10').toContain('z-10');
+      expect(slot.className, '输入框浮动卡片必须为 z-20 确保严格浮于遮罩之上不被模糊滤镜覆盖').toContain('z-20');
       // 2. 展开途中软键盘瞬时弹出（宿主高度 560 -> 340）：底边紧贴键盘，目标高度同帧收敛到 340px
       hostHeight = 340;
       await act(async () => {
@@ -606,8 +607,9 @@ describe('SessionPage 输入框原地上浮放大', () => {
       // 3. 上浮过渡结束 → 落定为纯 inset-0 且清空 style.height / style.transition，软键盘后续开合 0ms 瞬移
       await fireHeightEnd();
       expect(slot.dataset.composerPhase).toBe('expanded');
-      expect(slot.className).toContain('inset-0');
-      expect(slot.style.height).toBe('');
+      expect(slot.className).toContain('bottom-0');
+      expect(slot.className).toContain('max-h-full');
+      expect(slot.style.height, '展开落定态保持高度不坍塌以支持收起时平滑回落').toBe('560px');
       expect(slot.style.transition).toBe('');
       expect(host.querySelector('.rail-in'), '展开落定态行条仍是原 DOM 实例').toBe(railBefore);
 
@@ -637,6 +639,17 @@ describe('SessionPage 输入框原地上浮放大', () => {
       useRemoteStore.setState({ queues: {} });
       await act(async () => root.unmount());
       host.remove();
+    }
+  });
+
+  it('移动端排版彻底消除 pr-11：全生命周期保持自然对称，展开态正文右边缘不产生空列', () => {
+    const v1 = resolveMobileComposerViewProps({ touch: true, expanded: false, hasAttachmentRows: false });
+    const v2 = resolveMobileComposerViewProps({ touch: true, expanded: true, hasAttachmentRows: false });
+    const v3 = resolveMobileComposerViewProps({ touch: true, expanded: true, hasAttachmentRows: true });
+    for (const v of [v1, v2, v3]) {
+      expect(v.textareaClass).not.toContain('pr-11');
+      expect(v.textareaClass).toContain('pr-4');
+      expect(v.draftRowClass).not.toContain('pr-11');
     }
   });
 });

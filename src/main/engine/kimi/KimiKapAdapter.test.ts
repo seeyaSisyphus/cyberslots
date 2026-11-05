@@ -754,6 +754,17 @@ function makeBgAdapter(): { adapter: KimiKapAdapter; as: BgInternals; events: En
 const bgStatuses = (events: EngineEvent[]) =>
   events.filter((e): e is Extract<EngineEvent, { type: 'background.status' }> => e.type === 'background.status');
 
+/** rail 台账明细帧（与计数账本互不推导，见契约 502/506）。 */
+const detailUpserts = (events: EngineEvent[]) =>
+  events.filter(
+    (e): e is Extract<EngineEvent, { type: 'background.task.upsert' }> => e.type === 'background.task.upsert',
+  );
+const detailSettles = (events: EngineEvent[]) =>
+  events.filter(
+    (e): e is Extract<EngineEvent, { type: 'background.task.settled' }> => e.type === 'background.task.settled',
+  );
+const detailResets = (events: EngineEvent[]) => events.filter((e) => e.type === 'background.task.reset');
+
 const turnEnds = (events: EngineEvent[]) =>
   events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
 
@@ -982,6 +993,83 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
     as.onEvent('background.task.terminated', { info: { ...taskInfo, status: 'completed', endedAt: 2 } });
     const seq = bgStatuses(events);
     expect(seq.map((e) => [e.change, e.alive, e.pending])).toEqual([['terminated', 0, 1]]);
+    await adapter.dispose();
+  });
+
+  it('rail 明细：后台 shell 的 started/terminated 双向镜像（标题/类型/终态），计数口径不变', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    as.onEvent('background.task.started', { info: taskInfo });
+    const ups = detailUpserts(events);
+    expect(ups).toHaveLength(1);
+    expect(ups[0]!.task).toMatchObject({
+      id: 'kimi:t-1',
+      engine: 'kimi',
+      kind: 'shell',
+      status: 'running',
+      title: '跑测试',
+      cancellable: false,
+      tracking: 'live',
+      source: 'engine',
+    });
+    // 明细不得改变计数（同一条事件两个消费面，口径互不推导 —— 契约 502）。
+    expect(bgStatuses(events).map((e) => [e.change, e.alive, e.pending])).toEqual([['started', 1, 0]]);
+
+    as.onEvent('background.task.terminated', { info: { ...taskInfo, status: 'killed', endedAt: 2 } });
+    expect(detailSettles(events).map((e) => [e.taskId, e.status])).toEqual([['kimi:t-1', 'canceled']]);
+    expect(bgStatuses(events).map((e) => [e.change, e.alive, e.pending])).toEqual([
+      ['started', 1, 0],
+      ['terminated', 0, 1],
+    ]);
+    await adapter.dispose();
+  });
+
+  it('rail 明细：subagent 任务按子代理归档并带工具调用锚点；重复 started 不重复上报', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    const info = {
+      ...taskInfo,
+      taskId: 'agent-9',
+      kind: 'agent',
+      subagentType: 'explorer',
+      parentToolCallId: 'tc-9',
+    };
+    as.onEvent('background.task.started', { info });
+    as.onEvent('background.task.started', { info });
+    const ups = detailUpserts(events);
+    expect(ups).toHaveLength(1);
+    expect(ups[0]!.task).toMatchObject({
+      id: 'kimi:agent-9',
+      kind: 'subagent',
+      link: { toolCallId: 'tc-9' },
+      detail: { agentType: 'explorer' },
+    });
+    await adapter.dispose();
+  });
+
+  it('rail 明细：孤儿终态不造明细；塔任务不镜像（专属 rail 去重）', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    as.onEvent('background.task.terminated', { info: { ...taskInfo, taskId: 'bash-ghost', status: 'completed' } });
+    expect(detailSettles(events)).toHaveLength(0);
+
+    const tower = { ...taskInfo, taskId: 'agent-t1', kind: 'agent', agentId: 'a-t1', subagentType: 'tower-worker' };
+    as.onEvent('background.task.started', { info: tower });
+    as.onEvent('background.task.terminated', { info: { ...tower, status: 'completed', endedAt: 2 } });
+    expect(detailUpserts(events)).toHaveLength(0);
+    expect(detailSettles(events)).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('rail 明细：换代 reset 同批清空；无明细时不发空 reset', async () => {
+    const { adapter, as, events } = makeBgAdapter();
+    as.resetBackgroundLedger();
+    expect(detailResets(events)).toHaveLength(0);
+
+    as.onEvent('background.task.started', { info: { ...taskInfo, taskId: 'bash-3' } });
+    as.resetBackgroundLedger();
+    expect(detailResets(events)).toHaveLength(1);
+
+    // reset 后迟到的终态不再结算（明细已随账本清空，不留幽灵可展开项）。
+    as.onEvent('background.task.terminated', { info: { ...taskInfo, taskId: 'bash-3', status: 'completed' } });
+    expect(detailSettles(events)).toHaveLength(0);
     await adapter.dispose();
   });
 

@@ -22,7 +22,7 @@ import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, BranchR
 import { baseName, timeAgo } from '@shared/format';
 import { raceTerminalNeedsAttention } from '@shared/race';
 import { raceNoticeSignature, resolveVisibleRaceNotice } from '@shared/raceNotice';
-import { engineLabel, type EngineId } from '@shared/types';
+import { engineLabel, isKnownEngineId, type EngineId } from '@shared/types';
 import { SwipeRail } from '../components/SwipeRail';
 import { mobileRaceHintForSession, raceHostSignals } from '../components/RaceStatusPill';
 import { appendEmptyPositionGroups, groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
@@ -656,10 +656,13 @@ export default function HomePage(): JSX.Element {
       setHasScrolledTop(homeSavedScroll > 2);
     }
   }, [sessionsLoaded]);
-  /** 默认选中排序首位可用引擎（同桌面 engineOrder 首个 available）。 */
+  /** 默认选中排序首位可用引擎（同桌面 engineOrder 首个 available）。
+   *  先按在册引擎收敛：旧宿主会把已退役 id 混进 engine.listAvailable，不收敛时
+   *  默认选中可能落到没有字形/展示名的幽灵引擎上（契约 447 退役收口）。 */
   const adoptEngines = (list: EngineInfo[]): void => {
-    setEngines(list);
-    setEngineId((cur) => (cur && list.some((e) => e.id === cur && e.available) ? cur : (list.find((e) => e.available)?.id ?? '')));
+    const known = list.filter((e) => isKnownEngineId(e.id));
+    setEngines(known);
+    setEngineId((cur) => (cur && known.some((e) => e.id === cur && e.available) ? cur : (known.find((e) => e.available)?.id ?? '')));
   };
 
   /** 拉引擎/项目/工作区列表。缓存新鲜 → 同步采用、零 RPC 直接返回；
