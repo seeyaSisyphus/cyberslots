@@ -1,5 +1,15 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-11-05 追加（回退执行中进度卡挂到视口层 —— 不再被提问胶囊与右侧面板遮挡 · 契约 480 补齐 · 功能设计遗漏收口，详见 [04-features/04-19-undo-to-prompt.md](04-features/04-19-undo-to-prompt.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附截图反馈「回退消息的执行 message 提示，被对话气泡和右侧面板遮挡」——「正在回退文件与消息…」卡片右半被右侧 Sidechat 面板切断（正文只剩「本对话在回…」），同时被顶部提问胶囊气泡压住。**判据：功能设计遗漏 —— 顶部通知位只规划了「统一 `top-12` / `z-[70]` 样式 + `topOverlayStore` 单槽仲裁」，漏掉了「挂载层级」这一维：Toast / 通知气泡 / 设置生效 / 网页通知都挂在 App 根（视口层），唯独回退进度卡由 `UserBubble` 就地渲染，落在 `ChatView` 的 `contentRef`（`isolate`，契约 480）里。** 内容平面是独立层叠上下文，卡片 `z-[70]` 只在本平面内比较 —— 同列更靠后的 `QuestionPin` 提问胶囊（`z-10`）与 ChatView 根下更靠后的右侧面板按 DOM 顺序整块盖住它。落地：
+> - **① 视口级挂载（`src/renderer/src/components/UndoConfirmDialog.tsx`）** —— 执行中 / 失败态进度卡改为 `createPortal(..., document.body)`，元素显式声明 `data-airspace-safe="undo-progress-top-center"`（顶部居中带，物理上够不到右侧 dock 原生视图，符合 airspace 守卫的显式豁免口径）；`fixed inset-x-0 top-12 z-[70]` 从此以视口为包含块、在 body 级层叠中与 Toast 同层参与比较。关闭 ×（只隐藏卡、不取消事务）、失败态无条件展示、顶部通知单槽仲裁语义全部不变。
+> - **② 回归锚点（`src/renderer/src/components/UndoConfirmDialog.test.tsx`）** —— 新增「进度卡挂在视口层，不被消息内容平面 `isolate` 吞掉」用例：把弹窗挂进带 `isolate` 的容器（模拟 `contentRef`），断言卡片不在该容器内且直挂 `document.body`；临时去掉 portal 后该用例精准转红，随后还原（契约 203 可失败性自检）。
+> - **③ 规范同步（`docs/agents/ui.md` 契约 480）** —— 补一句「视口级顶部通知必须挂视口层，严禁留在消息内容平面内」。
+> - **关键文件**：`src/renderer/src/components/UndoConfirmDialog.tsx`、`src/renderer/src/components/UndoConfirmDialog.test.tsx`、`docs/agents/ui.md`。
+> - **④ 验证** —— 定向 `UndoConfirmDialog`（8 例）+ `AirspaceMigration` + `ColumnOverlay` 共 **25 例全绿**；`npm run typecheck` 四配置与静态门禁链（`airspace-guard` 新增 0 处）通过；按契约 417 **未跑全量**。**待用户实测**：真实会话里点提问下方「↺ 回退到此处」→ 确认后顶部卡片完整可见、不被提问胶囊与右侧面板遮挡，× 仍只关卡不取消事务。
+> - **行为口诀**：**「顶部通知挂视口，别在内容平面里比 z」**。
+>
+> 最后更新：2026-11-05（**回退进度卡挂视口层** —— 不再被提问胶囊与右侧面板遮挡 · 契约 480 补齐 · 定向 25 例全绿，待用户实测）
+
 > 🆕 **2026-11-05 追加（活动组流尾驻留 —— 工具间隙不往复收放 · 永久后继单次 220ms 收拢 · 双端流尾 Working 互斥 · 桌面思考旧行回挂根除 · 契约 515，功能设计遗漏收口，详见 [04-features/04-03-conversation.md](04-features/04-03-conversation.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户反馈连续工具调用（4~10 次搜索 / 读文件 / 命令）之间，活动窗在「工具已完成、下一工具未到」的 1~10 秒间隙里反复折叠成摘要、下一工具到达再展开，顶栏文案与流尾 `Working…` 同步闪烁；桌面端每次流式思考开始还会把已滚出窗口的旧 5 行重新挂回。核对确认属「活动组展开条件只按组内 `in_progress` 条目、未规划『该工具阶段仍驻留流尾』语义」的功能设计遗漏。
 > - **① 共享尾组判据与瞬态投影（`src/shared/turnFold.ts`）** —— 新增纯函数 `hasTailOpenActivityGroup`（只读消息流：当前回合无 `turn_end`，且最后一个非透明流项是并入活动组的 `tool_call`）与 `applyTailHold`：仅当 `turnActive === true` 且尾组未封口时，给最末 top-level `tools` 项写 `holdOpen: true`；未命中原样返回（无参调用与录制 golden 不漂移）。透明项 / 永久后继口径与 `buildStream` 逐条同源：未答 `permission`、空白流式正文、裸围栏碎片、引擎记账文本、todo 行、thinking 不封口；正文首字 / planDoc / 独立产物卡（Edit·Task·Workflow·Compaction·SkillProposal）/ `ask_user` / user / system / error / `turn_end` 立即封口。
 > - **② Working 互斥与 memo 身份（`src/shared/turnFold.ts` · `src/shared/streamItems.ts`）** —— `shouldShowWorkingTail(messages, { turnActive })` 在尾组驻留时返回 false（活动窗顶栏已表达进行态，不再挂第二份）；`hasVisibleActivity` 既有事实语义不变。`streamItemEqual` 对 `holdOpen` 做布尔归一比较：封口翻转当帧破 memo 恰一次，其后滴漏帧继续命中（契约 315）。

@@ -451,7 +451,7 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 
 476. **浅色暖黄主题单一明度阶梯与输入/终端全场景禁纯白契约（强制）**：桌面浅色模式遵循单一色相暖黄米调（$H \approx 45^\circ \sim 48^\circ$），严禁混入纯冷白（`#ffffff` / `#fffef8`）破坏色温统一；`--bg-input` 必须严格收敛在温润象牙暖纸阶梯（`#fcf8ec`，明度 $L \approx 95.7\%$，居于主底 `--bg: #fffcf0` 与面板 `--bg-panel: #f9f6ea` 之间），全应用对话输入框（`Composer`）、全屏长文放大框、终端（`TerminalPanel` xterm 引擎与容器）、新建会话选择框（`NewSessionView`）、所有 `<Select>` 组件触发框与其弹出选项菜单（`role="listbox"`）、用量与上下文小窗等一律统一消费 `--bg-input`；处于画布层（`--bg-canvas: #f0ecdf`）的设置页侧栏搜索框等控件禁止使用 `--bg-input` 制造突兀白块，必须使用 `--bg-panel`（`#f9f6ea`）平滑融入侧栏底色。
 
-480. **消息内容平面层叠隔离与视口控件不可穿透契约（强制）**：桌面消息内容根必须建立独立层叠上下文（`contentRef` 挂 `isolate`），内容内部任何 `z-index` 只在本平面内比较，严禁越过滚动区抢占贴底按钮、QuestionPin、TurnRail 等视口控件；严禁用抬高视口控件 `z-index` 的方式与内容层比大小。全局模态/灯箱仍由 `LayerRoot` / `LayerSurface` 的语义优先级与打开序列统一管理，业务组件不得自建全屏层。
+480. **消息内容平面层叠隔离与视口控件不可穿透契约（强制）**：桌面消息内容根必须建立独立层叠上下文（`contentRef` 挂 `isolate`），内容内部任何 `z-index` 只在本平面内比较，严禁越过滚动区抢占贴底按钮、QuestionPin、TurnRail 等视口控件；严禁用抬高视口控件 `z-index` 的方式与内容层比大小。全局模态/灯箱仍由 `LayerRoot` / `LayerSurface` 的语义优先级与打开序列统一管理，业务组件不得自建全屏层。**反向同理（2026-11-05 补齐）**：视口级顶部通知（Toast / 回退进度卡 / 设置生效 / 网页通知）必须挂在视口层（App 根或 `document.body` portal），严禁在消息内容平面内就地渲染 —— `isolate` 会把它们的 `z-index` 锁死在本平面，被同列 `QuestionPin` 与右侧面板按 DOM 顺序覆盖（回归锚点 `UndoConfirmDialog.test.tsx`）。
 
 491. **弹窗顶栏与操作栏去实体硬线契约（强制）**：桌面模态弹窗的顶栏（标题行）与操作栏（按钮行）**一律不得**挂载 `border-b` / `border-t` 实体分割线 —— 弹窗边界只由卡片自身的 `border border-line` + `shadow-2xl` 表达，顶栏与正文、操作栏与正文之间的分隔一律靠留白节奏（`px-4 pt-3.5 pb-2` / `px-4 py-2` / `px-4 pb-3.5 pt-2`）承担；弹窗右上角关闭/取消钮必须为 1:1 正圆圆钮（契约 234），不得出现方块悬浮底。
 

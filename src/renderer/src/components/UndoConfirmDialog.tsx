@@ -9,6 +9,7 @@
  */
 
 import { useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AlertTriangle, X } from 'lucide-react';
 
 import { baseName } from '@shared/format';
@@ -94,9 +95,16 @@ export default function UndoConfirmDialog({
 
   // 执行中：顶部居中一条（未拿到槽位则等，避免与更高优先级通知重叠）。
   // 失败：**无条件展示**（错误面不被仲裁门控，见上）。
+  //
+  // 必须 portal 到视口层（body），**不能留在消息内容平面里**：本组件由
+  // `UserBubble` 就地挂载，祖先 `ChatView` 的 contentRef 带 `isolate`（契约 480），
+  // 内容内部任何 z-index 只在该平面内比较 —— `z-[70]` 出不去，卡片会被同列更靠后的
+  // 视口控件（QuestionPin 提问胶囊 `z-10`）与右侧面板按 DOM 顺序整块盖住。
+  // 顶部通知位（Toast / 通知气泡 / 设置生效）本来就都挂在 App 根，这里补齐同一层。
   if ((busy || error) && (granted || error)) {
-    return (
+    return createPortal(
       <div
+        data-airspace-safe="undo-progress-top-center"
         role="status"
         aria-live="polite"
         className="pointer-events-none fixed inset-x-0 top-12 z-[70] flex justify-center px-4 select-none pop-in"
@@ -121,7 +129,8 @@ export default function UndoConfirmDialog({
             {error ?? t('undoRunningHint')}
           </p>
         </div>
-      </div>
+      </div>,
+      document.body,
     );
   }
   // 进度态但未拿到槽位：先不渲染（等更高优先级通知退场后自然补位）。
