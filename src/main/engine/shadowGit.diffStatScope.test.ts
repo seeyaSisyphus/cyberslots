@@ -129,7 +129,27 @@ describe('ShadowGit.diffStat 路径限定', () => {
     expect(detailed.changes.has('ignored.txt')).toBe(false);
   });
 
-  it('非忽略的 add 失败仍保持 ok=false', async () => {
+  it('不存在且未跟踪的旧路径不拖垮 scoped add，有效改动仍完整统计', async () => {
+    const git = new ShadowGit();
+    const missingRoot = join(userData, 'missing-path');
+    mkdirSync(missingRoot, { recursive: true });
+    writeFileSync(join(missingRoot, 'normal.txt'), 'before\n');
+    const hash = await git.snapshot(missingRoot);
+    expect(hash).toBeTruthy();
+
+    writeFileSync(join(missingRoot, 'normal.txt'), 'after\n');
+    const paths = ['normal.txt', 'missing.txt'];
+    const result = await git.diffStatChecked(missingRoot, hash!, paths);
+    expect(result.ok).toBe(true);
+    expect([...result.changes.keys()]).toEqual(['normal.txt']);
+    expect(result.changes.get('normal.txt')).toEqual({ adds: 1, dels: 1, status: 'modified' });
+
+    const detailed = await git.diffStatDetailedChecked(missingRoot, hash!, paths);
+    expect(detailed.ok).toBe(true);
+    expect([...detailed.changes.keys()]).toEqual(['normal.txt']);
+  });
+
+  it('真实 add 失败仍保持 ok=false', async () => {
     const git = new ShadowGit();
     const invalidRoot = join(userData, 'invalid-path');
     mkdirSync(invalidRoot, { recursive: true });
@@ -143,7 +163,7 @@ describe('ShadowGit.diffStat 路径限定', () => {
     };
     shadowEventBus.on('shadow-git-event', onEvent);
     try {
-      const result = await git.diffStatChecked(invalidRoot, hash!, ['normal.txt', 'missing.txt']);
+      const result = await git.diffStatChecked(invalidRoot, hash!, ['normal.txt', '../outside.txt']);
       expect(result.ok).toBe(false);
     } finally {
       shadowEventBus.off('shadow-git-event', onEvent);

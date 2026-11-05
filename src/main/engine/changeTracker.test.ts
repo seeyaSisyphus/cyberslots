@@ -3280,3 +3280,27 @@ describe('ChangeTracker 补充审核修复（R1/R2/B1-B4/B6）', () => {
     expect(preview?.stale ?? []).not.toContain(path);
   }, 60000);
 });
+
+
+describe('ChangeTracker shadow maintenance safety', () => {
+  it('非删除模式保留整个影子仓库，显式清理才删除并点名仓库', async () => {
+    const root = join(userData, 'sweep-safety');
+    mkdirSync(root, { recursive: true });
+    writeFileSync(join(root, 'a.txt'), 'before\n');
+    const shadow = new ShadowGit();
+    expect(await shadow.snapshot(root)).toBeTruthy();
+    const repoName = ShadowGit.repoNameFor(root);
+    expect(await shadow.listRepos()).toContain(repoName);
+
+    const tracker = new ChangeTracker();
+    const preserved = await tracker.sweepShadow(new Set(), { removeOrphans: false });
+    expect(preserved.removedRepos).toBe(0);
+    expect(preserved.removedRepoNames).toEqual([]);
+    expect(await shadow.listRepos()).toContain(repoName);
+
+    const removed = await tracker.sweepShadow(new Set(), { removeOrphans: true });
+    expect(removed.removedRepos).toBeGreaterThanOrEqual(1);
+    expect(removed.removedRepoNames).toContain(repoName);
+    expect(await shadow.listRepos()).not.toContain(repoName);
+  });
+});

@@ -89,6 +89,29 @@ describe('projectShadowLogLine', () => {
     });
     expect(line).toMatchObject({ scope: 'heal', phase: 'reset', staleBaseline: 'aaaa1111...', newBaseline: 'bbbb2222...' });
   });
+
+  it('⑥ maintain 事件带 readiness、删除开关、数量与仓库名', () => {
+    const repoName = 'a'.repeat(40);
+    const line = lineOf({
+      ...base,
+      scope: 'maintain',
+      phase: 'clean',
+      sessionCatalogReady: true,
+      orphanRemovalEnabled: false,
+      removedRepos: 1,
+      removedTmpPacks: 2,
+      removedRepoNames: [repoName],
+      freedBytes: 123,
+    });
+    expect(line).toMatchObject({
+      sessionCatalogReady: true,
+      orphanRemovalEnabled: false,
+      removedRepos: 1,
+      removedTmpPacks: 2,
+      removedRepoNames: [repoName],
+      freedBytes: 123,
+    });
+  });
 });
 
 describe('shouldPersistShadowLog', () => {
