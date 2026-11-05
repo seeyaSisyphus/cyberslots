@@ -1,6 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import type { ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 
-import { formatDshStderrTail } from './DshServerHost';
+import { describe, expect, it, vi } from 'vitest';
+
+import { DshServerHost, formatDshStderrTail, type DshServerInfo } from './DshServerHost';
 
 describe('DSH stderr 首尾保留', () => {
   it('长 Node stack 必须保留根因首行，而不是只剩栈尾', () => {
@@ -24,5 +27,61 @@ describe('DSH stderr 首尾保留', () => {
   it('没有根因行时退化为末 6 行', () => {
     const out = formatDshStderrTail(['a', 'b', 'c', 'd', 'e', 'f', 'g']);
     expect(out.split('\n')).toEqual(['b', 'c', 'd', 'e', 'f', 'g']);
+  });
+});
+
+describe('DSH 宿主换代', () => {
+  function hostWithRetiring(child: ChildProcess): { host: DshServerHost; starts: () => number } {
+    const host = Object.create(DshServerHost.prototype) as DshServerHost;
+    let starts = 0;
+    Object.assign(host, {
+      info: undefined,
+      child: undefined,
+      starting: undefined,
+      retiring: child,
+      start: async (): Promise<DshServerInfo> => {
+        starts++;
+        return { origin: 'http://127.0.0.1:1', gen: 2 };
+      },
+    });
+    return { host, starts: () => starts };
+  }
+
+  it('旧进程实际退出前 ensure 不得启动新宿主', async () => {
+    const child = new EventEmitter() as EventEmitter & { exitCode: number | null; signalCode: NodeJS.Signals | null };
+    child.exitCode = null;
+    child.signalCode = null;
+    const { host, starts } = hostWithRetiring(child as unknown as ChildProcess);
+
+    const pending = host.ensure();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(starts()).toBe(0);
+
+    child.exitCode = 0;
+    child.emit('exit');
+    await expect(pending).resolves.toEqual({ origin: 'http://127.0.0.1:1', gen: 2 });
+    expect(starts()).toBe(1);
+  });
+
+  it('旧进程超时未退出则拒绝换代，绝不双宿主并行', async () => {
+    vi.useFakeTimers();
+    try {
+      const child = new EventEmitter() as EventEmitter & { exitCode: number | null; signalCode: NodeJS.Signals | null };
+      child.exitCode = null;
+      child.signalCode = null;
+      const { host, starts } = hostWithRetiring(child as unknown as ChildProcess);
+
+      const outcome = host.ensure().then(
+        () => ({ kind: 'resolved' as const }),
+        (error: unknown) => ({ kind: 'rejected' as const, error }),
+      );
+      await vi.advanceTimersByTimeAsync(10_000);
+      const settled = await outcome;
+      expect(settled.kind).toBe('rejected');
+      if (settled.kind === 'rejected') expect(String(settled.error)).toMatch(/尚未退出|still running/);
+      expect(starts()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

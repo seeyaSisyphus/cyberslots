@@ -638,7 +638,7 @@ export class ShadowGit {
         path,
       ]);
       const entries = status.stdout.split('\0').filter(Boolean);
-      if (status.code === 0 && entries.length > 0 && entries.every((entry) => entry.startsWith('!! '))) continue;
+      if (status.code === 0 && entries.every((entry) => entry.startsWith('!! '))) continue;
       retryPaths.push(path);
     }
     if (retryPaths.length === paths.length) return add;

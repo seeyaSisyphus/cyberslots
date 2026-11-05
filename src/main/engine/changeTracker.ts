@@ -2406,27 +2406,26 @@ export class ChangeTracker {
     log.info('changes', 'shadow repo destroyed (last session of root deleted)', { root });
   }
 
-  /** 孤儿清扫：删除无任何活会话引用的影子仓库 + 各仓库陈旧 tmp_pack 垃圾。 */
-  async sweepShadow(liveRoots: ReadonlySet<string>): Promise<{ removedRepos: number; removedTmpPacks: number; freedBytes: number }> {
+  /** 只有显式清理模式才允许删除无活引用的整个影子仓库。 */
+  async sweepShadow(
+    liveRoots: ReadonlySet<string>,
+    opts: { removeOrphans: boolean },
+  ): Promise<{ removedRepos: number; removedTmpPacks: number; freedBytes: number; removedRepoNames: string[] }> {
     const liveNames = new Set<string>();
     for (const root of liveRoots) if (root) liveNames.add(ShadowGit.repoNameFor(root));
-    let removedRepos = 0;
-    let removedTmpPacks = 0;
-    let freedBytes = 0;
+    let removedTmpPacks = 0, freedBytes = 0;
+    const removedRepoNames: string[] = [];
     for (const name of await this.shadow.listRepos()) {
-      if (liveNames.has(name)) {
+      if (opts.removeOrphans && !liveNames.has(name)) {
+        freedBytes += await this.shadow.destroyRepo(name);
+        removedRepoNames.push(name);
+      } else {
         const t = await this.shadow.cleanStaleTmpPacks(name);
         removedTmpPacks += t.removed;
         freedBytes += t.freedBytes;
-      } else {
-        freedBytes += await this.shadow.destroyRepo(name);
-        removedRepos++;
       }
     }
-    if (removedRepos > 0 || removedTmpPacks > 0) {
-      log.info('changes', 'shadow repo sweep done', { removedRepos, removedTmpPacks, freedBytes });
-    }
-    return { removedRepos, removedTmpPacks, freedBytes };
+    return { removedRepos: removedRepoNames.length, removedTmpPacks, freedBytes, removedRepoNames };
   }
 
   /** 安全 gc（refs 投影 + gc --prune=now；详见 ShadowGit.gc）。

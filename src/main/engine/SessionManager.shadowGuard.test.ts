@@ -9,7 +9,7 @@
  *  - sm.shadowMaintenance('clean'|'gc') 经真实门面委托到 ChangeTracker 并保持单飞；
  *  - cwd='' 会话不进入 liveRoots、不触发 gcShadow。
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -19,6 +19,7 @@ import type { ShadowCleanResult } from '@shared/ipc';
 import type { EngineEvent, SessionMeta, ShadowRefusal } from '@shared/types';
 
 import { SessionManager } from './SessionManager';
+import { ShadowGit } from './shadowGit';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -86,7 +87,7 @@ interface SmInternals {
   changes: {
     onShadowRefused?: (root: string, refusal: ShadowRefusal) => void;
     onShadowRecovered?: (root: string) => void;
-    sweepShadow: (liveRoots: ReadonlySet<string>) => Promise<ShadowCleanResult>;
+    sweepShadow: (liveRoots: ReadonlySet<string>, opts: { removeOrphans: boolean }) => Promise<ShadowCleanResult>;
     gcShadow: (root: string, keepSessionIds: string[]) => Promise<{ beforeBytes: number; afterBytes: number } | null>;
   };
 }
@@ -151,7 +152,7 @@ describe('SessionManager ShadowGitGuard 接线', () => {
     expect(forwarded).toHaveLength(6);
   });
 
-  it('shadowMaintenance(clean) 委托 sweepShadow、不跑 gc、cwd=空不进入 liveRoots', async () => {
+  it('shadowMaintenance(clean) 委托显式删除模式、不跑 gc、cwd=空不进入 liveRoots', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', '/root-x');
     injectSession(sm, 's2', '/other');
@@ -169,10 +170,10 @@ describe('SessionManager ShadowGitGuard 接线', () => {
     expect(res.clean).toEqual(EMPTY_CLEAN);
     expect(gc).not.toHaveBeenCalled();
     expect(sweep).toHaveBeenCalledTimes(1);
-    expect(sweep).toHaveBeenCalledWith(new Set(['/root-x', '/other']));
+    expect(sweep).toHaveBeenCalledWith(new Set(['/root-x', '/other']), { removeOrphans: true });
   });
 
-  it('shadowMaintenance(gc) 每个非空 root 各一次 gcShadow 并聚合', async () => {
+  it('shadowMaintenance(gc) 每个非空 root 各一次 gcShadow，清扫禁止删除整仓', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', '/root-x');
     injectSession(sm, 's2', '/other');
@@ -192,8 +193,44 @@ describe('SessionManager ShadowGitGuard 接线', () => {
     expect(gc).toHaveBeenCalledWith('/root-x', ['s1']);
     expect(gc).toHaveBeenCalledWith('/other', ['s2']);
     expect(res.gc).toEqual({ repos: 1, beforeBytes: 100, afterBytes: 40 });
-    // cwd='' 不进入 liveRoots
-    expect(sweep).toHaveBeenCalledWith(new Set(['/root-x', '/other']));
+    expect(sweep).toHaveBeenCalledWith(new Set(['/root-x', '/other']), { removeOrphans: false });
+  });
+
+  it('sessions.json 损坏时 readiness=false，显式清理也不触达 sweep/gc', async () => {
+    writeFileSync(join(state.dir, 'sessions.json'), '{not json');
+    const sm = makeSM();
+    const changes = internals(sm).changes;
+    const sweep = vi.fn(async (_roots: ReadonlySet<string>) => EMPTY_CLEAN);
+    const gc = vi.fn(async () => ({ beforeBytes: 1, afterBytes: 1 }));
+    changes.sweepShadow = sweep;
+    changes.gcShadow = gc;
+
+    const res = await sm.shadowMaintenance('clean');
+
+    expect(res).toEqual({ clean: EMPTY_CLEAN, gc: null });
+    expect(sweep).not.toHaveBeenCalled();
+    expect(gc).not.toHaveBeenCalled();
+  });
+
+  it('部分会话时启动维护真实链路仍保留所有影子仓库', async () => {
+    const sm = makeSM();
+    const included = join(state.dir, 'included');
+    const omitted = join(state.dir, 'omitted');
+    mkdirSync(included, { recursive: true });
+    mkdirSync(omitted, { recursive: true });
+    writeFileSync(join(included, 'a.txt'), 'a\n');
+    writeFileSync(join(omitted, 'b.txt'), 'b\n');
+    const shadow = new ShadowGit();
+    expect(await shadow.snapshot(included)).toBeTruthy();
+    expect(await shadow.snapshot(omitted)).toBeTruthy();
+    const includedRepo = ShadowGit.repoNameFor(included);
+    const omittedRepo = ShadowGit.repoNameFor(omitted);
+    injectSession(sm, 's1', included);
+
+    const res = await sm.shadowMaintenance('startup');
+
+    expect(res.clean.removedRepos).toBe(0);
+    expect(await shadow.listRepos()).toEqual(expect.arrayContaining([includedRepo, omittedRepo]));
   });
 
   it('shadowMaintenance 单飞：并发两次同一 promise，settle 后可重入', async () => {

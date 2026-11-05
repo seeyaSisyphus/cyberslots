@@ -1022,8 +1022,8 @@ function startApp(): void {
         }, 120);
       }
     });
-    // shadow-git 启动维护（延迟 20s 避开启动竞争）：孤儿仓库/陈旧 tmp 垃圾
-    // 清扫 + 到期（>7 天）安全 gc；失败只留痕不阻断。
+    // shadow-git 启动维护（延迟 20s 避开启动竞争）：只清陈旧 tmp 垃圾，
+    // 不删整个仓库；到期（>7 天）安全 gc，失败只留痕不阻断。
     setTimeout(() => {
       void sessions
         ?.shadowMaintenance('startup')

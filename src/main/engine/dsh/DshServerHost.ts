@@ -3,7 +3,7 @@
  *
  * 全部 dsh 会话共享一个 server 进程（dsh web 本身即单 host 多 session 设计）。
  * 生命周期模式沿用 KapServerHost/OpencodeServerHost：starting promise 去重、
- * exit 自清理、退出树杀、代际计数 + onExit 通知 + 懒重启。
+ * exit 自清理、退出树杀、父死看门狗、换代等旧进程退出 + onExit 通知 + 懒重启。
  *
  * 0.1.5-rc.1 协议实读的关键事实（rc8 与 0.1.2 旧面均已不存在）：
  * - 就绪信号 = stdout 的 `dsh web: http://127.0.0.1:<port>/?token=<t>` 行
@@ -32,8 +32,9 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { findFreePort } from '../../util/net';
 import { compatAudit } from '../compatAudit';
-import { killEngineTree } from '../killTree';
+import { awaitEngineTreeExit, killEngineTree } from '../killTree';
 import { EngineStartError } from '../engineError';
+import { spawnDshParentWatchdog } from './dshParentWatchdog';
 import {
   DSH_EVENTS_ENDPOINT,
   DSH_EVENTS_OPEN_PAYLOAD,
@@ -111,6 +112,8 @@ export class DshServerHost {
   private cookie = '';
   private generation = 0;
   private starting: Promise<DshServerInfo> | undefined;
+  private watchdog: ChildProcess | undefined;
+  private retiring: ChildProcess | undefined;
   private readonly stderrTail: string[] = [];
   private readonly exitListeners = new Set<() => void>();
 
@@ -190,7 +193,10 @@ export class DshServerHost {
       return this.ensure();
     }
     if (this.starting) return this.starting;
-    this.starting = this.start().finally(() => {
+    this.starting = (async () => {
+      await this.awaitRetirement();
+      return this.start();
+    })().finally(() => {
       this.starting = undefined;
     });
     return this.starting;
@@ -210,11 +216,20 @@ export class DshServerHost {
     const child = spawn(spec.command, spec.args, {
       cwd: spec.cwd,
       shell: spec.shell ?? false,
+      detached: process.platform !== 'win32',
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
       env: spec.env ?? process.env,
     });
     this.child = child;
+    if (child.pid) {
+      const watchdog = spawnDshParentWatchdog(child.pid);
+      this.watchdog = watchdog;
+      watchdog.once('error', (err) => {
+        log.error('dsh.host', 'dsh parent watchdog failed', { pid: child.pid }, err);
+        if (this.watchdog === watchdog) this.stop();
+      });
+    }
     this.stderrTail.length = 0;
     log.info('dsh.host', 'dsh web spawned', { command: spec.label, port, pid: child.pid });
 
@@ -240,7 +255,8 @@ export class DshServerHost {
       this.cookie = cookie;
     } catch (err) {
       if (this.child === child) this.child = undefined;
-      killEngineTree(child);
+      this.stopWatchdog();
+      this.retire(child);
       throw err;
     }
 
@@ -743,6 +759,7 @@ export class DshServerHost {
   // ------------------------------------------------------------ lifecycle
 
   private reset(): void {
+    this.stopWatchdog();
     this.child = undefined;
     this.info = undefined;
     this.cookie = '';
@@ -751,10 +768,34 @@ export class DshServerHost {
     for (const fn of [...this.exitListeners]) fn();
   }
 
+  private stopWatchdog(): void {
+    const watchdog = this.watchdog;
+    this.watchdog = undefined;
+    if (watchdog) killEngineTree(watchdog, { group: process.platform !== 'win32' });
+  }
+
+  private retire(child: ChildProcess): void {
+    this.retiring = child;
+    killEngineTree(child, { group: process.platform !== 'win32' });
+  }
+
+  private async awaitRetirement(): Promise<void> {
+    const child = this.retiring;
+    if (!child) return;
+    if (child.exitCode === null && child.signalCode === null) await awaitEngineTreeExit(child, 10_000);
+    if (child.exitCode === null && child.signalCode === null) {
+      throw new Error(L(
+        '旧 dsh 进程尚未退出，已阻止新进程同时接管会话；请重试',
+        'The previous dsh process is still running; a concurrent replacement was blocked. Please retry',
+      ));
+    }
+    if (this.retiring === child) this.retiring = undefined;
+  }
+
   stop(): void {
     const child = this.child;
     this.reset();
-    if (child) killEngineTree(child);
+    if (child) this.retire(child);
   }
 }
 
