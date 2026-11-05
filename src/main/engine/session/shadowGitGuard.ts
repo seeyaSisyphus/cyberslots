@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { ShadowCleanResult, ShadowGcResult, ShadowMaintResult } from '@shared/ipc';
@@ -11,13 +11,27 @@ import { generateTraceId, shadowEventBus } from '../shadowGitObserver';
 /** shadow-git 安全 gc 的触发间隔（启动维护按此节流；手动压缩不受限）。 */
 export const SHADOW_GC_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 
+export function sessionCatalogReadyFromFile(metaFile: string): boolean {
+  try {
+    return !existsSync(metaFile) || Array.isArray(JSON.parse(readFileSync(metaFile, 'utf8')));
+  } catch {
+    return false;
+  }
+}
+
+export interface ShadowCleanDetails extends ShadowCleanResult {
+  removedRepoNames?: string[];
+}
+
 export interface ShadowGitGuardHost {
   /** 全量会话快照（含 cwd=''；模块内逐字跳过空 cwd，保持原逻辑位置）。 */
   listSessions(): Array<{ id: string; cwd: string }>;
+  /** 会话目录是否已可信加载；读取失败时所有维护都必须 fail-closed。 */
+  sessionCatalogReady(): boolean;
   /** 下发渲染层（晚绑定：`(id, e) => this.forward(id, e)`，禁止构造期缓存）。 */
   forward(sessionId: string, event: EngineEvent): void;
   /** 清扫孤儿仓库 + 陈旧 tmp_pack（晚绑定委托 ChangeTracker）。 */
-  sweepShadow(liveRoots: ReadonlySet<string>): Promise<ShadowCleanResult>;
+  sweepShadow(liveRoots: ReadonlySet<string>, opts: { removeOrphans: boolean }): Promise<ShadowCleanDetails>;
   /** 安全 gc（晚绑定委托 ChangeTracker）。 */
   gcShadow(root: string, keepSessionIds: string[]): Promise<{ beforeBytes: number; afterBytes: number } | null>;
   /** 调用时现取 userData 路径（不 import electron）。 */
@@ -92,23 +106,46 @@ export class ShadowGitGuard {
   }
 
   /**
-   * shadow-git 维护：孤儿仓库 + 陈旧 tmp_pack 垃圾清扫（每次都做）；安全 gc
-   * 按模式触发（'gc' 强制 / 'startup' 距上次 >7 天；'clean' 不做）。活引用
-   * = 现存全部会话 meta 的 cwd（含归档/赛马角色会话；chat 模式 cwd='' 不算）。
+   * 陈旧 tmp_pack 每次都清；整仓删除只开放给用户显式 clean。启动/GC 的会话
+   * 快照可能为空或受其他实例影响，绝不能据此把影子仓库判成孤儿。
    */
   private async run(mode: 'startup' | 'clean' | 'gc'): Promise<ShadowMaintResult> {
     const traceId = generateTraceId();
     const startedAt = Date.now();
+    const sessions = this.host.listSessions();
+    const sessionIdsCount = sessions.reduce((n, s) => n + (s.cwd ? 1 : 0), 0);
+    if (!this.host.sessionCatalogReady()) {
+      const clean = { removedRepos: 0, removedTmpPacks: 0, freedBytes: 0 };
+      log.warn('session', 'shadow-git maintenance skipped — session catalog not ready', { mode, sessionIdsCount });
+      shadowEventBus.emitEvent({
+        timestamp: Date.now(),
+        traceId,
+        root: '',
+        scope: 'maintain',
+        phase: mode,
+        status: 'warn',
+        durationMs: Date.now() - startedAt,
+        sessionIdsCount,
+        sessionCatalogReady: false,
+        orphanRemovalEnabled: false,
+        removedRepos: 0,
+        removedTmpPacks: 0,
+        freedBytes: 0,
+        reason: 'session-catalog-not-ready',
+      });
+      return { clean, gc: null };
+    }
     try {
       const byRoot = new Map<string, string[]>();
-      for (const s of this.host.listSessions()) {
+      for (const s of sessions) {
         const cwd = s.cwd;
         if (!cwd) continue;
         const ids = byRoot.get(cwd) ?? [];
         ids.push(s.id);
         byRoot.set(cwd, ids);
       }
-      const clean = await this.host.sweepShadow(new Set(byRoot.keys()));
+      const orphanRemovalEnabled = mode === 'clean';
+      const clean = await this.host.sweepShadow(new Set(byRoot.keys()), { removeOrphans: orphanRemovalEnabled });
       let gc: ShadowGcResult | null = null;
       const due = this.now() - this.readMarker() > SHADOW_GC_INTERVAL_MS;
       if (mode === 'gc' || (mode === 'startup' && due)) {
@@ -124,8 +161,6 @@ export class ShadowGitGuard {
         this.writeMarker();
         log.info('session', 'shadow-git gc finished', { mode, repos: gc.repos, beforeBytes: gc.beforeBytes, afterBytes: gc.afterBytes });
       }
-      // 一轮维护只落**一条**结果事件（成功/失败二选一），与 gc 内部的
-      // projectRefs/createRefs/prune 分段共用同一 traceId，整链可一次 grep 到底。
       shadowEventBus.emitEvent({
         timestamp: Date.now(),
         traceId,
@@ -134,9 +169,14 @@ export class ShadowGitGuard {
         phase: mode,
         status: 'success',
         durationMs: Date.now() - startedAt,
-        sessionIdsCount: [...byRoot.values()].reduce((n, ids) => n + ids.length, 0),
+        sessionIdsCount,
+        sessionCatalogReady: true,
+        orphanRemovalEnabled,
         reposProcessed: gc?.repos ?? 0,
-        freedBytes: gc ? gc.beforeBytes - gc.afterBytes : clean.freedBytes,
+        removedRepos: clean.removedRepos,
+        removedTmpPacks: clean.removedTmpPacks,
+        removedRepoNames: clean.removedRepoNames,
+        freedBytes: clean.freedBytes + (gc ? gc.beforeBytes - gc.afterBytes : 0),
       });
       return { clean, gc };
     } catch (error) {
@@ -149,6 +189,9 @@ export class ShadowGitGuard {
         status: 'error',
         error: error instanceof Error ? error.message : String(error),
         durationMs: Date.now() - startedAt,
+        sessionIdsCount,
+        sessionCatalogReady: true,
+        orphanRemovalEnabled: mode === 'clean',
       });
       throw error;
     }

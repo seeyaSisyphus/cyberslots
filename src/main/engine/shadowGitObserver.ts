@@ -101,8 +101,14 @@ interface MaintainEvent extends ShadowGitEvent {
   scope: 'maintain';
   phase: 'startup' | 'clean' | 'gc';
   sessionIdsCount?: number;
+  sessionCatalogReady?: boolean;
+  orphanRemovalEnabled?: boolean;
   reposProcessed?: number;
+  removedRepos?: number;
+  removedTmpPacks?: number;
+  removedRepoNames?: string[];
   freedBytes?: number;
+  reason?: 'session-catalog-not-ready';
   error?: string;
   durationMs?: number;
 }
@@ -218,7 +224,12 @@ const LOG_DETAIL_FIELDS = [
   'staleBaseline',
   'newBaseline',
   'sessionIdsCount',
+  'sessionCatalogReady',
+  'orphanRemovalEnabled',
   'reposProcessed',
+  'removedRepos',
+  'removedTmpPacks',
+  'removedRepoNames',
   'freedBytes',
   'error',
 ] as const;

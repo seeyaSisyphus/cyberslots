@@ -18,7 +18,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ShadowCleanResult } from '@shared/ipc';
 import type { EngineEvent, ShadowRefusal } from '@shared/types';
 
-import { SHADOW_GC_INTERVAL_MS, ShadowGitGuard, type ShadowGitGuardHost } from './shadowGitGuard';
+import { sessionCatalogReadyFromFile, SHADOW_GC_INTERVAL_MS, ShadowGitGuard, type ShadowGitGuardHost } from './shadowGitGuard';
+import { shadowEventBus, type ShadowGitAllEvent } from '../shadowGitObserver';
 
 vi.mock('../../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -36,9 +37,10 @@ interface Harness {
   guard: ShadowGitGuard;
   forwarded: Forwarded[];
   sessions: Array<{ id: string; cwd: string }>;
-  sweepCalls: Array<ReadonlySet<string>>;
+  sweepCalls: Array<{ liveRoots: ReadonlySet<string>; removeOrphans: boolean }>;
   gcCalls: Array<{ root: string; ids: string[] }>;
   setNow: (value: number) => void;
+  setCatalogReady: (value: boolean) => void;
   setSweep: (impl: (liveRoots: ReadonlySet<string>) => Promise<ShadowCleanResult>) => void;
   setGc: (impl: (root: string, ids: string[]) => Promise<{ beforeBytes: number; afterBytes: number } | null>) => void;
 }
@@ -50,8 +52,9 @@ function makeHarness(opts: { userDataDir?: string } = {}): Harness {
   const dir = opts.userDataDir ?? dirs[dirs.length - 1]!;
   const forwarded: Forwarded[] = [];
   const sessions: Array<{ id: string; cwd: string }> = [];
-  const sweepCalls: Array<ReadonlySet<string>> = [];
+  const sweepCalls: Array<{ liveRoots: ReadonlySet<string>; removeOrphans: boolean }> = [];
   const gcCalls: Array<{ root: string; ids: string[] }> = [];
+  let catalogReady = true;
   let sweepImpl: (liveRoots: ReadonlySet<string>) => Promise<ShadowCleanResult> = async () => EMPTY_CLEAN;
   let gcImpl: (root: string, ids: string[]) => Promise<{ beforeBytes: number; afterBytes: number } | null> = async () => ({
     beforeBytes: 10,
@@ -59,9 +62,10 @@ function makeHarness(opts: { userDataDir?: string } = {}): Harness {
   });
   const host: ShadowGitGuardHost = {
     listSessions: () => sessions,
+    sessionCatalogReady: () => catalogReady,
     forward: (sessionId, event) => forwarded.push({ sessionId, event }),
-    sweepShadow: (liveRoots) => {
-      sweepCalls.push(liveRoots);
+    sweepShadow: (liveRoots, opts) => {
+      sweepCalls.push({ liveRoots, removeOrphans: opts.removeOrphans });
       return sweepImpl(liveRoots);
     },
     gcShadow: (root, ids) => {
@@ -79,6 +83,9 @@ function makeHarness(opts: { userDataDir?: string } = {}): Harness {
     gcCalls,
     setNow: (value) => {
       nowMs = value;
+    },
+    setCatalogReady: (value) => {
+      catalogReady = value;
     },
     setSweep: (impl) => {
       sweepImpl = impl;
@@ -165,6 +172,19 @@ describe('ShadowGitGuard 判拒状态', () => {
   });
 });
 
+describe('sessionCatalogReadyFromFile', () => {
+  it('缺失或合法数组可读，非数组与坏 JSON 均 fail-closed', () => {
+    const file = join(dirs[0]!, 'sessions.json');
+    expect(sessionCatalogReadyFromFile(file)).toBe(true);
+    writeFileSync(file, '[]');
+    expect(sessionCatalogReadyFromFile(file)).toBe(true);
+    writeFileSync(file, '{}');
+    expect(sessionCatalogReadyFromFile(file)).toBe(false);
+    writeFileSync(file, '{bad');
+    expect(sessionCatalogReadyFromFile(file)).toBe(false);
+  });
+});
+
 describe('ShadowGitGuard 维护', () => {
   it('maintenance 单飞：并发两次返回同一 promise，settle 后可重入', async () => {
     const h = makeHarness();
@@ -195,7 +215,7 @@ describe('ShadowGitGuard 维护', () => {
     expect(sweepCount).toBe(2);
   });
 
-  it('clean 不跑 gc 且 result.gc=null；liveRoots 只含非空 cwd', async () => {
+  it('显式 clean 才允许删除孤儿仓库，且不跑 gc', async () => {
     const h = makeHarness();
     h.sessions.push({ id: 'a', cwd: '/root-x' }, { id: 'b', cwd: '/other' }, { id: 'empty', cwd: '' });
 
@@ -203,11 +223,49 @@ describe('ShadowGitGuard 维护', () => {
 
     expect(res.gc).toBeNull();
     expect(h.gcCalls).toHaveLength(0);
-    expect(h.sweepCalls).toHaveLength(1);
-    expect(h.sweepCalls[0]).toEqual(new Set(['/root-x', '/other']));
+    expect(h.sweepCalls).toEqual([{ liveRoots: new Set(['/root-x', '/other']), removeOrphans: true }]);
   });
 
-  it('gc 强制跑、聚合 repos/bytes 并写 marker', async () => {
+  it('startup/gc 即使空会话也只清临时文件，绝不删除整仓', async () => {
+    const h = makeHarness();
+
+    await h.guard.maintenance('startup');
+    await h.guard.maintenance('gc');
+
+    expect(h.sweepCalls).toEqual([
+      { liveRoots: new Set(), removeOrphans: false },
+      { liveRoots: new Set(), removeOrphans: false },
+    ]);
+  });
+
+  it('会话目录不可信时所有维护 fail-closed，并落可读诊断事件', async () => {
+    const h = makeHarness();
+    h.setCatalogReady(false);
+    const events: ShadowGitAllEvent[] = [];
+    const onEvent = (event: ShadowGitAllEvent): void => {
+      if (event.scope === 'maintain') events.push(event);
+    };
+    shadowEventBus.on('shadow-git-event', onEvent);
+    try {
+      const res = await h.guard.maintenance('clean');
+      expect(res).toEqual({ clean: EMPTY_CLEAN, gc: null });
+    } finally {
+      shadowEventBus.off('shadow-git-event', onEvent);
+    }
+
+    expect(h.sweepCalls).toHaveLength(0);
+    expect(h.gcCalls).toHaveLength(0);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      status: 'warn',
+      reason: 'session-catalog-not-ready',
+      sessionCatalogReady: false,
+      orphanRemovalEnabled: false,
+      removedRepos: 0,
+    });
+  });
+
+  it('gc 强制跑、聚合 repos/bytes 并写 marker，且不删孤儿仓库', async () => {
     const h = makeHarness();
     h.sessions.push({ id: 'a', cwd: '/root-x' }, { id: 'b', cwd: '/root-x' }, { id: 'c', cwd: '/other' });
     h.setGc(async (root) => (root === '/other' ? null : { beforeBytes: 100, afterBytes: 40 }));
@@ -220,6 +278,7 @@ describe('ShadowGitGuard 维护', () => {
     ]);
     expect(res.gc).toEqual({ repos: 1, beforeBytes: 100, afterBytes: 40 });
     expect(res.clean).toEqual(EMPTY_CLEAN);
+    expect(h.sweepCalls[0]?.removeOrphans).toBe(false);
     expect(JSON.parse(readFileSync(markerPath(dirs[0]!), 'utf8'))).toEqual({ lastGc: nowMs });
   });
 
@@ -236,6 +295,7 @@ describe('ShadowGitGuard 维护', () => {
     const due = await h.guard.maintenance('startup');
     expect(due.gc).toEqual({ repos: 1, beforeBytes: 10, afterBytes: 5 });
     expect(h.gcCalls).toHaveLength(1);
+    expect(h.sweepCalls.every((call) => !call.removeOrphans)).toBe(true);
   });
 
   it('marker 损坏读回 0（startup 视为到期）', async () => {
@@ -267,7 +327,7 @@ describe('ShadowGitGuard 维护', () => {
 
     await h.guard.maintenance('gc');
 
-    expect(h.sweepCalls[0]).toEqual(new Set(['/root-x']));
+    expect(h.sweepCalls[0]).toEqual({ liveRoots: new Set(['/root-x']), removeOrphans: false });
     expect(h.gcCalls).toEqual([{ root: '/root-x', ids: ['x'] }]);
   });
 });

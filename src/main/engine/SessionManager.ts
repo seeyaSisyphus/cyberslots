@@ -56,7 +56,9 @@ import type { SessionCreateRequest } from '@shared/ipc';
 import type { SessionRaceResultPatchRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { McpServer, McpServerStdio } from '@agentclientprotocol/sdk';
-import type { EngineAdapter, SteerCancelResult } from './EngineAdapter';import { KimiKapAdapter } from './kimi/KimiKapAdapter';
+import type { Continuable, EngineAdapter, SteerCancelResult } from './EngineAdapter';
+import { requestNativeContinue } from './nativeContinue';
+import { KimiKapAdapter } from './kimi/KimiKapAdapter';
 import { goalHasPendingWork } from '../quitGuard';
 import type { KapServerHost } from './kimi/KapServerHost';
 import { CodexAdapter } from './codex/CodexAdapter';
@@ -65,7 +67,7 @@ import { ChangeTracker } from './changeTracker';
 import { RemoteQueueAckTracker } from './session/remoteQueueAckTracker';
 import { TurnClock } from './session/turnClock';
 import { SteerEchoTracker } from './session/steerEchoTracker';
-import { ShadowGitGuard } from './session/shadowGitGuard';
+import { sessionCatalogReadyFromFile, ShadowGitGuard } from './session/shadowGitGuard';
 import { maxTurnIdWithFallback, runUsageSeedOnStart } from './session/usageSeedStart';
 import { BackgroundTaskRegistry } from './backgroundTaskRegistry';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
@@ -932,12 +934,12 @@ export class SessionManager {
       confirm: (cwd) => this.kimiTrustConfirm(cwd),
     });
     this.sweepWorktreeWorkspaceEntities();
-    // 影子 git 判拒/维护的 host 全部晚绑定：sessions 表在构造后填充，forward 也会
-    // 被测试替换；userDataDir 现取，与旧实现 marker 路径语义一致。
+    // ShadowGit host 晚绑定；维护时复核会话目录可读。
     this.shadowGuard = new ShadowGitGuard({
       listSessions: () => [...this.sessions.values()].map((s) => ({ id: s.meta.id, cwd: s.meta.cwd })),
+      sessionCatalogReady: () => sessionCatalogReadyFromFile(this.metaFile),
       forward: (sessionId, event) => this.forward(sessionId, event),
-      sweepShadow: (liveRoots) => this.changes.sweepShadow(liveRoots),
+      sweepShadow: (liveRoots, opts) => this.changes.sweepShadow(liveRoots, opts),
       gcShadow: (root, keepSessionIds) => this.changes.gcShadow(root, keepSessionIds),
       userDataDir: () => app.getPath('userData'),
     });
@@ -4534,6 +4536,35 @@ export class SessionManager {
     } finally {
       this.compactingSessions.delete(sessionId);
     }
+  }
+
+  /**
+   * 原生「继续生成」：调用实现了 `Continuable` facet 的适配器，以空 prompt 续跑
+   * 上一回合失败且可续的请求（dsh `conversationContinuation`）。
+   *
+   * @returns true = 引擎已受理并起跑；false = 该引擎不支持 / 当前不可续跑 ——
+   *          调用方回落「发送文本『继续』」的通用路径。**不等待回合结束**：
+   *          回合进度由 `turn.started` / `turn.ended` 事件驱动。
+   *
+   * 不做能力位硬编码：判据是适配器实例是否实现 facet（契约 311/450 的
+   * 「能力面单一真源」在 facet 形态下的等价物；UI 侧永远先试原生、失败回落，
+   * 故不需要额外的快照位）。
+   */
+  async continueTurn(sessionId: string): Promise<boolean> {
+    const s = this.sessions.get(sessionId);
+    if (!s) return false;
+    return requestNativeContinue({
+      archived: s.meta.archived,
+      status: s.meta.status,
+      ensureRuntime: () => this.ensureRuntime(s),
+      adapter: () => s.adapter as (EngineAdapter & Partial<Continuable>) | undefined,
+      onError: (err) =>
+        log.warn('session', 'native continue unavailable', {
+          sessionId,
+          engine: s.meta.engine,
+          err: err instanceof Error ? err.message : String(err),
+        }),
+    });
   }
 
   /** 压缩在途的会话集（主进程权威，跨渲染层重挂载存活）。 */
