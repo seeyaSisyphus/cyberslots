@@ -47,7 +47,7 @@ import { ApprovalCard } from '../components/ApprovalCard';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import CronSheet from '../components/CronSheet';
 import WorktreeMergeSheet from '../components/WorktreeMergeSheet';
-import { hasInFlightTurn, hasVisibleActivity, shouldShowWorkingTail } from '@shared/turnFold';
+import { hasInFlightTurn, hasVisibleActivity, shouldShowTailIndicator, turnActiveOf } from '../components/activityTail';
 import { fmtTurnElapsed } from '@shared/format';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
 import { mergeStreamEcho } from '../components/turnFold';
@@ -4986,14 +4986,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shown, sending, enqueuing, turnBusy]);
 
-  // 流尾 Working… 准入（契约 8）与「本回合是否仍在途」两项判据：同源 @shared/turnFold，
-  // 一次 memo 出（长会话下每次渲染重扫纯属白烧）。准入除「无可见进行态」外还必须
-  // 「流尾确实还有未收尾的回合」——否则会话状态投影迟到/丢帧时会在「已停止」统计行
-  // 下再造一行虚假 Working…（2026-10-13 真机报障形态之一）。
-  const tailState = useMemo(
-    () => ({ open: hasInFlightTurn(shown), showWorking: shouldShowWorkingTail(shown) }),
-    [shown],
-  );
+  const tailState = useMemo(() => ({ open: hasInFlightTurn(shown) }), [shown]);
 
   // ── 尾行残影重绘保护（2026-10-13 真机实拍：中止回答后「已停止」统计行下方透出
   //    半截 Working… 字形）──
@@ -5037,13 +5030,25 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         // 分页 gap 下不要跨缺口拼任务链：既不把不连续回合误认为同一链，
         // 也保住 gap 回填锚点语义。
         allowTaskRunFold: !msgWindow.gap,
+        turnActive: turnActiveOf(session?.status),
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [shown, taskRunSettled, activeGoal?.status, runtime?.retry, msgWindow.gap],
+    [shown, taskRunSettled, activeGoal?.status, runtime?.retry, msgWindow.gap, session?.status],
   );
 
-  const tailVisible =
-      tailLoaded && items.length > 0 && !hasVisibleActivity(shown) && (sending || enqueuing || (turnBusy && tailState.showWorking)),
+  const tailVisible = useMemo(
+      () =>
+        shouldShowTailIndicator(shown, {
+          status: session?.status,
+          turnBusy,
+          sending,
+          enqueuing,
+          tailLoaded,
+          itemCount: items.length,
+        }),
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+      [shown, session?.status, turnBusy, sending, enqueuing, tailLoaded, items.length],
+    ),
     tailLabel = enqueuing ? '排队中…' : sending ? '派发中…' : 'Working…',
     // 先隐藏但保留 DOM，让尾缘的伪元素与星芒动画退出渲染后再卸载。
     tailVis = useEnterLeave(tailVisible, 50);

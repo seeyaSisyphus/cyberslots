@@ -1405,8 +1405,6 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   const panelPath = msg.locations?.[0] ?? c?.diff?.path;
   const canOpenPanel =
     !active && !proposed && msg.status === 'completed' && isWork && !!panelPath && !isVirtualPath(panelPath);
-  const [letter, letterTone] =
-    c?.changeKind === 'add' ? ['A', 'text-ok'] : c?.changeKind === 'delete' ? ['D', 'text-err'] : ['M', 'text-warn'];
   const clickable = canOpenPanel || hasDetail;
   // 完成态但引擎既没给行数也没给 changeKind（omp/kimi/claude 的纯文本回执）：
   // 卡面只余文件名，Tip 里诚实注明缺明细，避免「光秃秃」被误读为展示 bug。
@@ -1452,11 +1450,6 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
         >
           <FileTypeIcon name={file} />
           <span className="min-w-0 truncate font-mono text-ink">{file}</span>
-          {c?.changeKind && (
-            <span className={`shrink-0 font-mono text-[11px] font-medium ${letterTone}`}>
-              {letter}
-            </span>
-          )}
           <span className="flex-1" />
           {active ? (
             <span className="flex shrink-0 items-center gap-1.5 self-center">
@@ -1470,7 +1463,14 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
           ) : msg.status === 'canceled' ? (
             <span className="shrink-0 text-[12px] text-ink-faint">Canceled</span>
           ) : counts && (counts.adds > 0 || counts.dels > 0) ? (
-            <DiffStat adds={counts.adds} dels={counts.dels} ch={statCh} hideZero={true} />
+            <DiffStat
+              adds={counts.adds}
+              dels={counts.dels}
+              ch={statCh}
+              hideZero={true}
+              changeKind={c?.changeKind}
+              letterSlot
+            />
           ) : null}
         </button>
       </Tip>

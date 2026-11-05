@@ -66,3 +66,33 @@
 - `node scripts/agents-md.mjs verify-migration`：基线 332 条契约正文**逐字节一致**。
 - `node scripts/agents-md.mjs check --selftest`：四类反例均判红（门禁非恒真）。
 - `npm run typecheck:node` + `npm run typecheck:web`（含新门禁）通过。
+
+---
+
+## 五、后续演进（2026-11-05）：标题索引外移 + 领域路由 + 32KB 体积门禁
+
+### 1. 触发与判据
+
+用户附 Kimi Code 截图（`AGENTS.md total 45.8 KB exceeds the recommended 32 KB`）问「如何瘦身而不影响执行效果、约束效果」，随后要求 `doc` / `doc-and-commit` 一并改。实测构成：**47,175 字节中 35,687 字节（76%）是 502 条契约标题清单**，索引之后的核心规则仅 10,733 字节。
+
+判据：**标题不约束行为**——契约正文早在 `docs/agents/*.md`、本就不进注入上下文；标题清单在注入区的唯一价值是「提示有哪些相关契约」，而按**改动面**（改哪些路径 / 哪个界面）路由比按标题关键词回忆更可靠。因此属**工程门禁补齐 / 注入面收口**，不是删规则。
+
+### 2. 改法
+
+- **索引外移**：`scripts/agents-md.mjs` 的 `buildIndex` 拆为 `buildFullIndex`（写 `docs/agents/INDEX.md`，502 条标题逐条保留、一字不减）与 `buildRoutes`（写 AGENTS.md 标记区）；`sync` 同时重生成两者，`check` 分别校验漂移。
+- **AGENTS.md 改为 9 行领域路由**：每领域一行「领域 → 文件：按改动面写的命中条件」（如 `src/main/engine/**` → `engine.md`），**行内不带契约条数** —— 新增契约只重写 `INDEX.md`，AGENTS.md 不动，减少多会话并发冲突；标记区内另写查找方式（按关键词查 `INDEX.md` → 领域文件搜 `^N\. \*\*` 读正文）。
+- **体积棘轮**：`check` 新增 `AGENTS.md ≤ 32000` 字节硬门禁（超限判红并提示「契约勿回流」），`--selftest` 补「路由漂移 / INDEX 漂移 / 超体积」三类反例。
+- **`scripts/test-policy-guard.mjs`**：契约 417 的索引断言从 AGENTS.md 改到 `INDEX.md`，并用 `^417\.\s` 正则避免 `4170.` 前缀误命中。
+- **两个 skill 同步**：白名单去掉根 `AGENTS.md`（禁止把契约写回去），沉淀流程改为「领域文件追加 → `sync` → `check`」；`doc-and-commit` 提交时把 `INDEX.md` 与领域文件一并精确 `git add`。
+- **规范沉淀**：`docs/agents/process.md` 契约 519（AGENTS.md 只做领域路由 + 32KB 预算 + 生成物纪律）。
+
+### 3. 验证
+
+- `node scripts/agents-md.mjs check --selftest`：503 条契约 / 235 个代码引用编号 / **AGENTS.md 14,052 / 32,000 字节**；四类漂移与超体积反例均判红。
+- 标题零丢失：`git show HEAD:AGENTS.md` 索引区标题与 `docs/agents/INDEX.md` 逐条比对 → **502 条完全一致**。
+- `node scripts/test-policy-guard.mjs` 真校验与 `--selftest` 通过；`node scripts/verify-artifacts.mjs` 通过；`scope:check` 本任务 15 个文件零越界。
+- 按契约 417 **未跑全量**（工作区另有其他对话 73 个未提交改动）。**待用户实测**：Kimi Code 新开对话不再出现 32 KB 提示；改移动端界面时模型按路由主动打开 `mobile.md` / `ui.md`。
+
+### 4. 已知未收口
+
+`docs/ai-dev-checklist.md`、`docs/architecture-analysis-optimization.md`、`docs/architecture-refactor-plan.md`、`docs/architecture-review-and-improvement.md`、`docs/architecture-visualization.md` 里仍写着「AGENTS.md 规则索引 / 索引区」。它们是历史分析文档、不是 agent 执行指令，本轮不动。

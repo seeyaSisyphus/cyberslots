@@ -102,6 +102,7 @@ import { resolveOmpCli, lastOmpVersionError } from './ompShared/resolveOmp';
 import { PI_NPM_PACKAGE, resolvePiCli } from './pi/resolvePi';
 import { QODER_NPM_PACKAGE, resolveQoderCli } from './qoder/resolveQoder';
 import { resolveOpencodeCli } from './opencode/resolveOpencode';
+import type { EngineCliPlanReading } from './engineCliReadings';
 
 // --------------------------------------------------------------- 引擎声明表
 
@@ -884,6 +885,13 @@ export interface PlanInput {
   settings: AppSettings;
   /** 快照里的当前版本（来自 engineConfigs；undefined = 未探到/未安装）。 */
   currentVersion?: string;
+  /** 快照明确给出的安装态。`false` = 确认没有该 CLI：计划层在 resolver 之前直接判
+   *  `not-installed`，不再拿版本读数缺失去猜安装状态；`undefined` = 未知（旧快照 /
+   *  无该字段），维持原判据。
+   *
+   *  **绝不能**把「版本探测失败」当成 false 传进来：装了但起不来（如 omp 的 Bun
+   *  版本门）必须保留 `unknown` + 根因，否则会把可修复的故障误报成没装。 */
+  installed?: boolean;
   force: boolean;
 }
 
@@ -1056,7 +1064,7 @@ async function computeSelfPlan(
 }
 
 export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliPlanInternal> {
-  const { engine, settings, currentVersion, force } = input;
+  const { engine, settings, currentVersion, installed, force } = input;
   const spec = ENGINE_CLI_SPECS[engine];
   // 探不到版本时带上最近一次失败的根因（目前由 omp 声明）。它不是「未安装」的
   // 证据，只是「读不出版本」的解释；state 稍后按锚定结果纠正。
@@ -1082,6 +1090,25 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
       },
     };
   }
+  // 快照明确说「没有这个 CLI」时，安装态是**已知事实**，不能再拿版本读数缺失
+  // 去猜。必须在 resolver 之前收口：PATH 形态的 resolver 找不到时会返回裸命令名
+  // （`installType:'path'` 只表示「可能在 PATH 上」，不是「不存在」），继续往下会
+  // 落进 `unmanaged` 兜底并输出「无法确认安装状态」—— 同一事实两套说法。
+  //
+  // 两个例外保持原判据：
+  //   · 有版本探测根因（omp 的 Bun 版本门）= 装了但起不来，保留 unknown + 根因；
+  //   · 版本号仍在 = 快照自相矛盾，以更强的「探到了版本」为准。
+  if (installed === false && !currentVersion && !currentError) {
+    return {
+      info: {
+        ...base,
+        current: undefined,
+        state: 'not-installed',
+        channel: 'unknown',
+      },
+    };
+  }
+
   // 解析当前生效形态（纯路径判定，不 spawn）。
   let resolved: ResolvedSpec;
   try {
@@ -2362,10 +2389,11 @@ async function runEngineCliUpdateCore(
 }
 
 /** 全部引擎的计划（设置页「引擎版本」Section 的数据源）。
- *  `currentVersions` 由调用方从 engineConfigs 快照传入（复用其 10s 缓存）。 */
+ *  `readings` 由调用方从 engineConfigs 快照传入（复用其 10s 缓存），同时携带
+ *  **版本与安装态** —— 只传版本会让计划层退回「靠版本号猜安装态」的旧病。 */
 export async function computeAllEngineCliPlans(
   settings: AppSettings,
-  currentVersions: Partial<Record<EngineId, string | undefined>>,
+  readings: Partial<Record<EngineId, EngineCliPlanReading>>,
   force: boolean,
 ): Promise<EngineCliVersionInfo[]> {
   const engines = Object.keys(ENGINE_CLI_SPECS) as EngineId[];
@@ -2377,8 +2405,15 @@ export async function computeAllEngineCliPlans(
         const stable = stableInfo.get(engine);
         if (stable) return stable;
       }
+      const reading = readings[engine];
       const info = (
-        await computeEngineCliPlan({ engine, settings, currentVersion: currentVersions[engine], force })
+        await computeEngineCliPlan({
+          engine,
+          settings,
+          currentVersion: reading?.version,
+          installed: reading?.installed,
+          force,
+        })
       ).info;
       // 探针 await 期间升级可能刚好开始（排队 flush / 另一入口）：此时算出的读数
       // 可能落在替换窗口里，仍以稳定快照为准。

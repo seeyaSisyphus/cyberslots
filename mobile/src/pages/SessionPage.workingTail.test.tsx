@@ -45,6 +45,18 @@ const readTool = (turnId: number): Msg =>
     title: 'read /p/a.ts',
     createdAt: 1_100 + turnId,
   }) as Msg;
+/** 独立产物卡（edit）：不入活动组 → 流尾不是工具阶段，Working 正常补位。 */
+const editTool = (turnId: number): Msg =>
+  ({
+    kind: 'tool_call',
+    id: `edit${turnId}`,
+    turnId,
+    toolName: 'edit',
+    toolKind: 'edit',
+    status: 'completed',
+    title: 'edit /p/a.ts',
+    createdAt: 1_150 + turnId,
+  }) as Msg;
 const turnEnd = (turnId: number, stopReason: string): Msg =>
   ({ kind: 'turn_end', id: `e${turnId}`, turnId, stopReason, createdAt: 1_200 + turnId }) as Msg;
 
@@ -112,12 +124,18 @@ describe('SessionPage 流尾 Working…：准入判据与尾行残影重绘保�
     host.remove();
   });
 
-  it('本回合未收尾（尾部只有已完成的工具卡）→ 静默空窗照常显示 Working…', async () => {
+  it('本回合未收尾且流尾是活动组 → 组驻留展开，不挂第二份 Working…', async () => {
     await mountWith([user(1), readTool(1)]);
+    expect(hasWorkingText()).toBe(false);
+    // 活动窗仍在（Exploring 顶栏 + 已完成工具行），没有退回单行摘要。
+    expect(scrollEl()?.textContent ?? '').toContain('Exploring');
+  });
+  it('流尾是独立产物卡（edit）且回合在途 → Working… 正常补位', async () => {
+    await mountWith([user(1), editTool(1)]);
     expect(hasWorkingText()).toBe(true);
   });
   it('流尾 Working… 排版契约：包裹 14px RowIconSlot 且容器为 gap-2（与 ToolSummary 22px 轴线同轴）', async () => {
-    await mountWith([user(1), readTool(1)]);
+    await mountWith([user(1), editTool(1)]);
     const workingEl = Array.from(scrollEl()?.querySelectorAll<HTMLElement>('.activity-text[data-text="Working…"]') ?? []).find(
       (el) => !el.closest('[hidden]'),
     );
@@ -188,7 +206,7 @@ describe('SessionPage 流尾 Working…：准入判据与尾行残影重绘保�
   });
 
   it('仅 turnBusy 先回落：先隐藏驻留并停掉动画，再卸载尾行', async () => {
-    await mountWith([user(1), readTool(1)]);
+    await mountWith([user(1), editTool(1)]);
     const el = scrollEl()!;
     const frames = captureAnimationFrames();
     try {
@@ -218,7 +236,7 @@ describe('SessionPage 流尾 Working…：准入判据与尾行残影重绘保�
   });
 
   it('隐藏驻留尚未卸载时新回合到来 → 取消退出，Working… 不被迟到定时器误删', async () => {
-    await mountWith([user(1), readTool(1)]);
+    await mountWith([user(1), editTool(1)]);
     await act(async () => {
       seedSession('idle');
     });

@@ -214,6 +214,75 @@ describe('赛马按环节调整角色（roleTune）', () => {
     expect(g.roles.auditor.effort).toBe('high');
   }, 60000);
 
+  it('T7 执行者会话未创建时改 dsh 模式：只落配置，不 spawn、不误重跑', async () => {
+    const { host, spawns, prompts } = makeHarness({});
+    const g = makeGroup({
+      stage: 'planning',
+      roles: { ...ROLES, builder: { engine: 'dsh', modelId: 'deepseek-r1' } },
+      sessions: {},
+    });
+    const orch = new RaceOrchestrator(host, [g]);
+
+    orch.updateRole(g.id, 'builder', { engine: 'dsh', modelId: 'deepseek-r1', agentPreset: 'minimal' });
+    await flush();
+
+    // preset 是建会话参数：此刻只改配置，不做任何会话动作。
+    expect(g.roles.builder.agentPreset).toBe('minimal');
+    expect(spawns).toHaveLength(0);
+    expect(prompts).toHaveLength(0);
+  }, 60000);
+
+  it('T8 只改思考档不得抹掉执行者的 dsh 模式（整份替换回归）', async () => {
+    const { host } = makeHarness({});
+    const g = makeGroup({
+      stage: 'planning',
+      roles: { ...ROLES, builder: { engine: 'dsh', modelId: 'deepseek-r1', agentPreset: 'minimal' } },
+      sessions: {},
+    });
+    const orch = new RaceOrchestrator(host, [g]);
+
+    // 调参面只外发 engine/modelId/effort —— 主进程必须原样保留 agentPreset。
+    orch.updateRole(g.id, 'builder', { engine: 'dsh', modelId: 'deepseek-r1', effort: 'max' });
+    await flush();
+
+    expect(g.roles.builder.effort).toBe('max');
+    expect(g.roles.builder.agentPreset).toBe('minimal');
+  }, 60000);
+
+  it('T10 未锁定换引擎到不支持 preset 的引擎 → 与发令面同口径清空模式', async () => {
+    const { host } = makeHarness({});
+    const g = makeGroup({
+      stage: 'planning',
+      roles: { ...ROLES, builder: { engine: 'dsh', modelId: 'deepseek-r1', agentPreset: 'minimal' } },
+      sessions: {},
+    });
+    const orch = new RaceOrchestrator(host, [g]);
+
+    orch.updateRole(g.id, 'builder', { engine: 'codex', modelId: 'm' });
+    await flush();
+
+    expect(g.roles.builder.engine).toBe('codex');
+    expect(g.roles.builder.agentPreset).toBeUndefined();
+  }, 60000);
+
+  it('T9 执行者会话已创建后外发 preset：主进程只认旧值，且不误触发 resume', async () => {
+    const { host, spawns, prompts } = makeHarness({});
+    const g = makeGroup({
+      stage: 'building',
+      roles: { ...ROLES, builder: { engine: 'dsh', modelId: 'deepseek-r1', agentPreset: 'standard' } },
+      sessions: { builder: 'role-builder-1' },
+    });
+    const orch = new RaceOrchestrator(host, [g]);
+
+    // UI 已锁，但旧手机包/未来入口仍可能外发 —— 主进程必须拒绝改配置，更不能白跑一轮。
+    orch.updateRole(g.id, 'builder', { engine: 'dsh', modelId: 'deepseek-r1', agentPreset: 'minimal' });
+    await flush();
+
+    expect(g.roles.builder.agentPreset).toBe('standard');
+    expect(spawns).toHaveLength(0);
+    expect(prompts).toHaveLength(0);
+  }, 60000);
+
   it('T6 修复回环里 builder 在跑时改审计员：不重跑本回合，但弃用空闲审计会话（换引擎真生效）', async () => {
     const { host, spawns, prompts, cancels } = makeHarness({});
     const g = makeGroup({

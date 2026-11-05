@@ -2,7 +2,7 @@
 
 > 本文件是根 `AGENTS.md` 的分域正文（由 `scripts/agents-md.mjs` 拆分而来）。
 > 契约编号为全局稳定 ID，代码中以「契约 N」引用；**编号不随分域改变**。
-> 修改后运行 `node scripts/agents-md.mjs sync` 同步 `AGENTS.md` 索引区。
+> 修改后运行 `node scripts/agents-md.mjs sync` 重生成 `docs/agents/INDEX.md` 标题索引。
 
 ## 具名规范
 
@@ -63,3 +63,5 @@
 455. **跨端纯表现组件共享层与包装器契约（强制）**：双端逐字同构的纯表现 React 组件必须下沉到 `src/shared-ui/components/` 并在 `scripts/shared-ui-registry.json` 登记，依赖方向只能是 renderer/mobile → shared-ui → shared；共享层禁止 i18n hook / 全局 store / 平台服务 / DOM 全局 / 模块级副作用，文案与平台组件由包装器以 `labels` / `spinner` 注入，包装器只许纯 re-export 或 memo 适配器且公开 API 不变。新增/改动由 `scripts/check-reuse.mjs` 的 R7-P/D/W/C 与 `--selftest` 硬性守卫：半迁移、方向倒置、未登记、接线缺失一律红。
 
 456. **文本截断的 UTF-16 代理对安全契约（强制）**：任何按字符数截断/切片的代码（错误体、快照、批注引文、工具输出、侧车字段封顶）**必须走 `@shared/text` 的 `cutEnd` / `cutText` / `cutTail` 单一真源**，严禁裸 `slice(0, max)` —— 刀口落在 UTF-16 代理对中间（emoji / 增补平面字符占 2 码元）会劈出**孤立代理项**：`JSON.stringify` 落成 `\ud83d` 裸转义后整行毒死 codex（Rust serde_json 拒收孤立代理转义），落 UTF-8 即 U+FFFD 实损。硬纪律三条：①**刀口让位于代理对**（宁可短一位，绝不劈两半）；②**「已截断 N 字符」标注记回退后的实长**，不记名义上限；③**外部字符串源同样要收口**——C# 侧车 `Cap` 须在 `max-1` 处是高代理项时退一位，`MiniJson.WriteString` 须成对写出完整代理对、把孤立代理项显式写成 `\uFFFD` 转义（绝不把原始代理项写进行流）。
+
+519. **AGENTS.md 只做领域路由与体积预算契约（强制）**：根 `AGENTS.md` 每次请求全量注入，只许保留项目速览、核心规则与 `docs/agents/<域>.md` 的**领域路由**（按改动面写命中条件，如路径/界面/子系统），**契约正文与标题一律禁止回流**——全量标题索引是 `node scripts/agents-md.mjs sync` 生成的 `docs/agents/INDEX.md`，路由区与 `INDEX.md` 均为生成物、勿手改。`agents-md check`（挂 `typecheck:web`）守 `AGENTS.md` ≤ 32000 字节并校验路由区 / `INDEX.md` 与领域文件无漂移，超限或漂移即红；新增契约只许改领域文件后跑 `sync` + `check`，严禁直接编辑 `AGENTS.md` 正文。

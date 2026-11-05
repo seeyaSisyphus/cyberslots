@@ -194,6 +194,46 @@ describe('EngineCliVersionSection：状态呈现', () => {
     expect(hasUpdateButton()).toBe(false);
   });
 
+  it('not-installed 与 unknown 共用「未检测到」（同一事实不因引擎而异）', async () => {
+    installApi({
+      versions: [
+        base({ engine: 'pi', state: 'not-installed', channel: 'unknown' }),
+        base({ engine: 'qoder', state: 'unknown', channel: 'unknown' }),
+      ],
+      updating: [],
+      queued: [],
+    });
+    const text = await renderSection();
+    expect((text.match(/未检测到/g) ?? []).length).toBe(2);
+    expect(text).not.toContain('未安装');
+  });
+
+  it('快照仍报 unmanaged 但 installed=false → 以安装态改判 not-installed，并去掉原因小字', async () => {
+    installApi({
+      versions: [
+        base({
+          engine: 'qoder',
+          state: 'unmanaged',
+          channel: 'path',
+          reason: '未探到版本（当前经 PATH 解析），无法确认安装状态',
+        }),
+      ],
+      updating: [],
+      queued: [],
+    });
+    await renderSection();
+    await act(async () => {
+      root.render(
+        <EngineCliVersionSection statusOf={(id) => (id === 'qoder' ? { installed: false } : {})} />,
+      );
+    });
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('未检测到');
+    expect(text).not.toContain('无法自动升级');
+    expect(text).not.toContain('无法确认安装状态');
+    expect(hasUpdateButton()).toBe(false);
+  });
+
   it('delegated（原生/PATH 自带更新器）→ 给「检查并更新」入口，弹窗如实说明由更新器决定', async () => {
     installApi({
       versions: [

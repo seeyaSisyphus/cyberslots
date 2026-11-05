@@ -15,7 +15,9 @@ import type { UnifiedMessage } from '@shared/types';
 import MessageList from './MessageList';
 
 const mockChat = vi.hoisted(() => ({
-  sessions: [{ id: 's1', status: 'running' as const }],
+  // 默认 idle：这些用例钉的是**完成态**摘要/折叠呈现，不能让「流尾驻留」把
+  // 组永久展开。需要真实在途的用例在 describe 内切换成 running。
+  sessions: [{ id: 's1', status: 'idle' as 'idle' | 'running' }],
   sending: {},
   dispatching: {},
   settings: {},
@@ -159,6 +161,13 @@ function clickButtonWithText(container: HTMLElement, text: string): void {
 }
 
 describe('thinking expand survives activity collapse', () => {
+  beforeEach(() => {
+    mockChat.sessions[0]!.status = 'running';
+  });
+  afterEach(() => {
+    mockChat.sessions[0]!.status = 'idle';
+  });
+
   it('keeps a user-expanded finished thought open when a later thinking ends', async () => {
     const oldThought = thinking('th1', 1, false, 'OLD REASONING BODY', 1100);
     const doneTool = readTool('t1', 1, 'completed', 1000);
@@ -178,39 +187,56 @@ describe('thinking expand survives activity collapse', () => {
     });
     expect(container.textContent).toContain('OLD REASONING BODY');
 
-    // 新 thinking 结束、工具组收拢为摘要：旧思考正文保持连续可见。
+    // 新 thinking 结束、工具组仍驻留在流尾：不切回摘要，旧思考正文保持连续可见。
     const finishedTool = readTool('t2', 1, 'completed', 1200);
     const finishedThought = thinking('th2', 1, false, 'NEW REASONING BODY', 2000);
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[user('u1', 1), doneTool, oldThought, finishedTool, finishedThought]} />);
     });
-    expect(container.textContent).toContain('Read 2 files');
+    expect(container.textContent).toContain('Exploring');
     expect(container.textContent).toContain('OLD REASONING BODY');
   });
 
-  it('keeps summary and thought expanded across a late streaming round-trip', async () => {
+  it('keeps a manual thought open across a late thinking round-trip while the group holds', async () => {
     const oldThought = thinking('th1', 1, false, 'OLD REASONING BODY', 1100);
     const doneTool = readTool('t1', 1, 'completed', 1000);
     const initial: UnifiedMessage[] = [user('u1', 1), doneTool, oldThought];
 
     const { container, root } = await mount(<MessageList sessionId="s1" messages={initial} />);
 
-    // 完成态摘要：先展开摘要，再展开其中已结束的思考。
-    clickButtonWithText(container, 'Read 1 file');
+    // 流尾驻留：组保持活动窗，手动展开已结束的思考。
     clickButtonWithText(container, 'Thought for 1s');
     expect(container.textContent).toContain('OLD REASONING BODY');
 
-    // 迟到的 thinking 流式进入同一组：组重新切回活动窗，用户展开不能丢。
+    // 迟到的 thinking 流式进入同一组：用户展开不能丢。
     const streamingThought = thinking('th2', 1, true, 'NEW REASONING BODY', 2000);
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[...initial, streamingThought]} />);
     });
     expect(container.textContent).toContain('OLD REASONING BODY');
 
-    // 迟到 thinking 结束、组再次收拢为摘要：摘要与旧思考正文都保持展开。
+    // 迟到 thinking 结束：组仍驻留（不切摘要），旧思考正文保持展开。
     const finishedThought = thinking('th2', 1, false, 'NEW REASONING BODY', 2000);
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[...initial, finishedThought]} />);
+    });
+    expect(container.textContent).toContain('Exploring');
+    expect(container.textContent).toContain('OLD REASONING BODY');
+  });
+
+  it('封口时若用户正展开思考：直接落定到打开摘要，不收起阅读现场', async () => {
+    const oldThought = thinking('th1', 1, false, 'OLD REASONING BODY', 1100);
+    const doneTool = readTool('t1', 1, 'completed', 1000);
+    const initial: UnifiedMessage[] = [user('u1', 1), doneTool, oldThought];
+
+    const { container, root } = await mount(<MessageList sessionId="s1" messages={initial} />);
+    clickButtonWithText(container, 'Thought for 1s');
+    expect(container.textContent).toContain('OLD REASONING BODY');
+
+    // 正文首字到达 → 永久封口；用户展开的思考必须继续可见（摘要自动展开）。
+    const finalText: UnifiedMessage = { kind: 'text', id: 'tx', turnId: 1, text: '最终结论', createdAt: 3000 } as UnifiedMessage;
+    await act(async () => {
+      root.render(<MessageList sessionId="s1" messages={[...initial, finalText]} />);
     });
     expect(container.textContent).toContain('Read 1 file');
     expect(container.textContent).toContain('OLD REASONING BODY');
@@ -233,6 +259,123 @@ describe('thinking expand survives activity collapse', () => {
     clickButtonWithText(container, 'Thought for 1s');
     expect(container.textContent).toContain('OLD REASONING BODY');
     expect(container.textContent).toContain('NEW REASONING BODY');
+  });
+});
+
+/** 活动组流尾驻留（holdOpen）与封口：工具间隙不折叠、永久后继只收拢一次。 */
+describe('activity tail hold', () => {
+  beforeEach(() => {
+    mockChat.sessions[0]!.status = 'running';
+    // turn_end 会触发单条回答费用查询（与本次被测行为无关）。
+    Object.defineProperty(window, 'cyberslots', {
+      configurable: true,
+      value: { turnUsageCosts: async () => [] },
+    });
+  });
+  afterEach(() => {
+    mockChat.sessions[0]!.status = 'idle';
+  });
+
+  const editTool = (id: string, turnId: number, createdAt: number): UnifiedMessage =>
+    ({
+      kind: 'tool_call',
+      id,
+      turnId,
+      toolCallId: id,
+      title: `edit ${id}`,
+      toolKind: 'edit',
+      toolName: 'edit',
+      status: 'completed',
+      createdAt,
+    }) as UnifiedMessage;
+
+  it('连续工具间隙：组保持活动窗，下一工具续写同一组，不挂 Working…', async () => {
+    const initial: UnifiedMessage[] = [user('u1', 1), readTool('t1', 1, 'completed', 1000)];
+    const { container, root } = await mount(<MessageList sessionId="s1" messages={initial} />);
+    expect(container.textContent).toContain('Exploring');
+    expect(container.textContent).not.toContain('Working…');
+    expect(container.textContent).not.toContain('Read 1 file');
+
+    await act(async () => {
+      root.render(<MessageList sessionId="s1" messages={[...initial, readTool('t2', 1, 'in_progress', 1200)]} />);
+    });
+    expect(countText(container.textContent ?? '', 'Exploring')).toBe(1);
+    expect(container.textContent).toContain('t2');
+  });
+
+  it('正文首字封口：摘要立即接顶栏，预览窗 220ms 收拢；后续滴漏帧不再重开', async () => {
+    const initial: UnifiedMessage[] = [user('u1', 1), readTool('t1', 1, 'completed', 1000)];
+    const firstText: UnifiedMessage = { kind: 'text', id: 'tx', turnId: 1, text: '答', streaming: true, createdAt: 2000 } as UnifiedMessage;
+    const { container, root } = await mount(<MessageList sessionId="s1" messages={initial} />);
+    expect(container.textContent).toContain('Exploring');
+
+    await act(async () => {
+      root.render(<MessageList sessionId="s1" messages={[...initial, firstText]} />);
+    });
+    // 同帧：顶栏已是可交互摘要，活动窗顶栏不再存在。
+    expect(container.textContent).toContain('Read 1 file');
+    expect(container.textContent).not.toContain('Exploring');
+
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(container.textContent).toContain('Read 1 file');
+
+    // 后续滴漏帧（同 id、更长正文）不得再次展开活动组。
+    await act(async () => {
+      root.render(
+        <MessageList
+          sessionId="s1"
+          messages={[...initial, { ...firstText, text: '答'.repeat(40) } as UnifiedMessage]}
+        />,
+      );
+    });
+    expect(countText(container.textContent ?? '', 'Read 1 file')).toBe(1);
+    expect(container.textContent).not.toContain('Exploring');
+  });
+
+  it('直接结束于工具尾部：turn_end 收口为 Worked for，不留活动窗', async () => {
+    const msgs: UnifiedMessage[] = [user('u1', 1), readTool('t1', 1, 'completed', 1000), turnEnd('e1', 1, 2000)];
+    const { container } = await mount(<MessageList sessionId="s1" messages={msgs} />);
+    expect(container.textContent).toContain('Worked for');
+    expect(container.textContent).not.toContain('Exploring');
+  });
+
+  it('已封口后 turn_end 不二次收拢：最终形态稳定且不重开', async () => {
+    const sealed: UnifiedMessage[] = [
+      user('u1', 1),
+      readTool('t1', 1, 'completed', 1000),
+      { kind: 'text', id: 'tx', turnId: 1, text: '结论', createdAt: 2000 } as UnifiedMessage,
+      turnEnd('e1', 1, 3000),
+    ];
+    const { container, root } = await mount(<MessageList sessionId="s1" messages={sealed} />);
+    expect(container.textContent).toContain('Worked for');
+    expect(container.textContent).not.toContain('Exploring');
+    await act(async () => {
+      root.render(<MessageList sessionId="s1" messages={[...sealed]} />);
+    });
+    expect(countText(container.textContent ?? '', 'Worked for')).toBe(1);
+    expect(container.textContent).not.toContain('Exploring');
+  });
+
+  it('独立产物卡在流尾且回合在途：Working… 正常补位，不产生状态真空', async () => {
+    const { container } = await mount(
+      <MessageList sessionId="s1" messages={[user('u1', 1), editTool('edit1', 1, 1000)]} />,
+    );
+    expect(container.textContent).toContain('Working…');
+  });
+
+  it('流式思考只挂当前三行窗口：已滚出的旧行不再回挂', async () => {
+    const rows = Array.from({ length: 6 }, (_, i) => readTool(`row-${i}`, 1, 'completed', 1000 + i));
+    const live = thinking('th-live', 1, true, 'LIVE REASONING', 2000);
+    const { container } = await mount(<MessageList sessionId="s1" messages={[user('u1', 1), ...rows, live]} />);
+    // 最新思考自动展开；窗口只容最后 3 行（row-4 / row-5 / 思考行）。
+    expect(container.textContent).toContain('LIVE REASONING');
+    expect(container.textContent).toContain('row-5');
+    expect(container.textContent).not.toContain('row-0');
+    expect(container.textContent).not.toContain('row-1');
+    expect(container.textContent).not.toContain('row-2');
+    expect(container.textContent).not.toContain('row-3');
   });
 });
 

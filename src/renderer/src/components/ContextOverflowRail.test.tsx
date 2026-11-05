@@ -268,25 +268,18 @@ describe('TopRails 集成：超窗行条真的挂在输入框上方（真实渲�
   it('★ 超窗时行条出现在 TopRails 容器内（不是只测纯函数）', async () => {
     await mountTopRails();
     expect(host.textContent).toContain('已超出当前模型窗口');
-    // 挂在 rails 卡（mx-6 容器）里，与变更/待办同区。
-    const railCard = host.querySelector('.mx-6');
+    // 挂在带圆角的 rails 卡里，与变更/待办同区；间距由共享列几何负责。
+    const railCard = host.querySelector('.rounded-t-xl');
     expect(railCard).not.toBeNull();
     expect(railCard?.textContent ?? '').toContain('已超出当前模型窗口');
   });
 
-  it('★ 不超窗时 TopRails 只剩空壳且被 empty:hidden 隐藏（不出现可见空卡）', async () => {
+  it('★ 不超窗时 TopRails 整块不渲染', async () => {
     useChatStore.setState((st) => ({
       ui: { ...st.ui, [SID]: { ...st.ui[SID]!, usage: { used: 100_000, size: SIZE } } },
     }));
     await mountTopRails();
-    // 契约 492：行条壳单一真源常驻（顺序=注册表），空态由 `empty:hidden` 在
-    // CSS 层隐藏。断言「壳内零子节点 + 隐藏类在位」—— 去掉任一条件，空卡就会
-    // 重新可见（保留 2026-09-30 审核 F1 的真实意图）。
-    const shell = host.querySelector('.mx-6');
-    expect(shell).not.toBeNull();
-    expect(shell!.childElementCount).toBe(0);
-    expect(shell!.textContent).toBe('');
-    expect(shell!.className).toContain('empty:hidden');
+    expect(host.firstElementChild).toBeNull();
   });
 });
 
@@ -401,13 +394,8 @@ describe('空壳守卫：关闭态不得留带边框空卡（2026-09-30 审核 F
       root.render(<TopRails sessionId={SID} onEditGoal={() => {}} onEditItem={() => {}} onViewSelection={() => {}} />);
     });
     await act(async () => {});
-    // 契约 492 单一壳：壳可以留在 DOM（empty:hidden 在 CSS 层隐藏），但不得
-    // 有任何子节点 / 文本；去掉隐藏类就是可见空卡。
-    const shell = host.querySelector('.mx-6');
-    expect(shell).not.toBeNull();
-    expect(shell!.childElementCount).toBe(0);
-    expect(shell!.textContent).toBe('');
-    expect(shell!.className).toContain('empty:hidden');
+    // 唯一可见行条已关闭时，不得留下带边框的空壳。
+    expect(host.firstElementChild).toBeNull();
   });
 });
 

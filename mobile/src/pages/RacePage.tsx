@@ -29,7 +29,7 @@ import RaceTuneSheet from '../components/RaceTuneSheet';
 import { auditSummaryFallback, mobileMemberStatus, mobileRaceRolesForStage } from '../components/RaceStatusPill';
 import { RACE_STAGE_ORDER, isTerminalStage, tuneableRolesForStage } from '@shared/race';
 import { raceCircuitRank } from '@shared/raceRoleState';
-import { fmtTokens } from '@shared/format';
+import { fmtCost, fmtTokens } from '@shared/format';
 import { formatRaceArtifactSnippet } from '@shared/selectionChips';
 import type { RemoteRaceArtifactKind, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
 
@@ -162,6 +162,33 @@ function artifactRoleOf(kind: RemoteRaceArtifactKind): RemoteRaceRole {
 }
 
 
+/** 角色卡预估费用：紧随 token 数量。
+ *  - `≈` = 估算值；`≥` = 有模型未匹配费率，仅报下限；金额恒由主进程下发 USD，
+ *    端内按设置币种折算（与用量页 / 赛马统计卡同口径，契约 376）。
+ *  - `fmtCost` 已用 `<¥0.07` / `<$0.01` 表达极小额时**不再叠前缀**，否则会拼成
+ *    `≈<¥0.07` 这种双重比较符。 */
+function RoleCost({
+  costUsd,
+  costPartial,
+  currency,
+  cnyRate,
+}: {
+  costUsd?: number;
+  costPartial?: boolean;
+  currency: 'usd' | 'cny';
+  cnyRate: number;
+}): JSX.Element | null {
+  if (!((costUsd ?? 0) > 0)) return null;
+  const text = fmtCost(costUsd ?? 0, currency, cnyRate);
+  const mark = text.startsWith('<') ? '' : costPartial ? '≥' : '≈';
+  return (
+    <span data-testid="race-role-cost" className="inline-flex items-center gap-1 whitespace-nowrap">
+      {mark && <span className="font-semibold text-ink-soft">{mark}</span>}
+      <span>{text}</span>
+    </span>
+  );
+}
+
 /** 选手与实施角色引擎图标圆片（运行态挂载行星引力公转星轨 Loading 动效） */
 function RacerEngineBadge({
   engine,
@@ -210,6 +237,11 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const sessions = useRemoteStore((s) => s.sessions);
   const sessionsLoaded = useRemoteStore((s) => s.sessionsLoaded);
   const refreshSessions = useRemoteStore((s) => s.refreshSessions);
+  // 角色卡费用展示币种：与用量页 / 赛马统计卡同口径（主进程按费率表算 USD，
+  // 展示层只做币种折算，费率表恒不外发 —— 契约 376）。
+  const raceSettings = useRemoteStore((s) => s.settings);
+  const currency = (raceSettings?.displayCurrency ?? 'usd') as 'usd' | 'cny';
+  const cnyRate = raceSettings?.cnyRate ?? 7.2;
 
   useEffect(() => {
     if (!sessionsLoaded) void refreshSessions();
@@ -245,6 +277,16 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   useEffect(() => {
     setErrorDismissed(false);
   }, [raceId, race?.error]);
+  // 顶栏中止二段确认：点击进入 3s 武装态，再次点击执行中止；3s 未确认自动复位。
+  const [stopArmed, setStopArmed] = useState(false);
+  useEffect(() => {
+    if (!stopArmed) return;
+    const timer = window.setTimeout(() => setStopArmed(false), 3000);
+    return () => window.clearTimeout(timer);
+  }, [stopArmed]);
+  useEffect(() => {
+    setStopArmed(false);
+  }, [raceId, race?.interrupted]);
   const parentSession = useMemo(
     () => (race?.parentSessionId ? sessions.find((s) => s.id === race.parentSessionId) : undefined),
     [sessions, race?.parentSessionId],
@@ -567,18 +609,41 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
           <button
             type="button"
             onClick={() => {
-              if (race.interrupted) void resumeRace(race.id).then(() => showToast(t('racePageResume')));
-              else void stopRace(race.id).then(() => showToast(t('racePageStop')));
+              if (race.interrupted) {
+                setStopArmed(false);
+                void resumeRace(race.id).then(() => showToast(t('racePageResume')));
+              } else if (stopArmed) {
+                setStopArmed(false);
+                void stopRace(race.id).then(() => showToast(t('racePageStop')));
+              } else {
+                setStopArmed(true);
+              }
             }}
-            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition active:scale-90 ${
+            className={`flex h-8 shrink-0 items-center justify-center transition active:scale-90 ${
               race.interrupted
-                ? 'text-accent active:bg-accent/10'
-                : 'text-ink-faint active:text-err active:bg-err/10 hover:text-ink-soft'
+                ? 'w-8 rounded-full text-accent active:bg-accent/10'
+                : stopArmed
+                  ? 'gap-1 rounded-full px-2.5 text-[11px] font-medium'
+                  : 'w-8 rounded-full text-ink-faint active:text-err active:bg-err/10 hover:text-ink-soft'
             }`}
-            aria-label={race.interrupted ? t('racePageResume') : t('racePageStop')}
-            title={race.interrupted ? t('racePageResume') : t('racePageStop')}
+            style={
+              !race.interrupted && stopArmed
+                ? { background: 'var(--err)', color: '#fff' }
+                : undefined
+            }
+            aria-label={race.interrupted ? t('racePageResume') : stopArmed ? t('racePageStopArmed') : t('racePageStop')}
+            title={race.interrupted ? t('racePageResume') : stopArmed ? t('racePageStopArmed') : t('racePageStop')}
           >
-            {race.interrupted ? <Play size={14} className="translate-x-[0.5px]" /> : <Square size={12} fill="currentColor" />}
+            {race.interrupted ? (
+              <Play size={14} className="translate-x-[0.5px]" />
+            ) : stopArmed ? (
+              <>
+                <Square size={10} fill="currentColor" />
+                <span>{t('racePageStopArmed')}</span>
+              </>
+            ) : (
+              <Square size={12} fill="currentColor" />
+            )}
           </button>
         )}
       </div>
@@ -900,18 +965,20 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                           {t('raceWinnerBadge')}
                         </span>
                       )}
-                      {canEliminate && (
-                        <EliminateLaneButton
-                          onConfirm={() =>
-                            void eliminateRacer(race.id, role).then((ok) => {
-                              if (!ok) showToast(t('raceDecisionError'));
-                            })
-                          }
-                        />
-                      )}
-                      <span className="ml-auto shrink-0 whitespace-nowrap text-[10.5px] leading-none" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
-                        {statusText}
-                      </span>
+                      <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                        {canEliminate && (
+                          <EliminateLaneButton
+                            onConfirm={() =>
+                              void eliminateRacer(race.id, role).then((ok) => {
+                                if (!ok) showToast(t('raceDecisionError'));
+                              })
+                            }
+                          />
+                        )}
+                        <span className="whitespace-nowrap text-[10.5px] leading-none" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
+                          {statusText}
+                        </span>
+                      </div>
                     </div>
                     {view?.activity && (
                       <div
@@ -921,8 +988,8 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                         {view.activity}
                       </div>
                     )}
-                    {(view?.inputTokens != null || view?.outputTokens != null) && (
-                      <div className="mt-1.5 inline-grid grid-cols-2 gap-x-4 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+                    {view && (view.inputTokens != null || view.outputTokens != null || (view.costUsd ?? 0) > 0) && (
+                      <div className="mt-1.5 inline-flex items-center gap-x-4 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
                         <span className="inline-flex items-center gap-1">
                           <span className="font-semibold text-ink-soft">↑</span>
                           <span>{fmtTokens(view.inputTokens)}</span>
@@ -931,6 +998,12 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                           <span className="font-semibold text-ink-soft">↓</span>
                           <span>{fmtTokens(view.outputTokens)}</span>
                         </span>
+                        <RoleCost
+                          costUsd={view.costUsd}
+                          costPartial={view.costPartial}
+                          currency={currency}
+                          cnyRate={cnyRate}
+                        />
                       </div>
                     )}
                     <div className="mt-2 flex items-center gap-0.5 border-t pt-1.5" style={{ borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)' }}>
@@ -1014,8 +1087,8 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                         {view.activity}
                       </div>
                     )}
-                    {(view?.inputTokens != null || view?.outputTokens != null) && (
-                      <div className="mt-1.5 inline-grid grid-cols-2 gap-x-4 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+                    {view && (view.inputTokens != null || view.outputTokens != null || (view.costUsd ?? 0) > 0) && (
+                      <div className="mt-1.5 inline-flex items-center gap-x-4 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
                         <span className="inline-flex items-center gap-1">
                           <span className="font-semibold text-ink-soft">↑</span>
                           <span>{fmtTokens(view.inputTokens)}</span>
@@ -1024,6 +1097,12 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                           <span className="font-semibold text-ink-soft">↓</span>
                           <span>{fmtTokens(view.outputTokens)}</span>
                         </span>
+                        <RoleCost
+                          costUsd={view.costUsd}
+                          costPartial={view.costPartial}
+                          currency={currency}
+                          cnyRate={cnyRate}
+                        />
                       </div>
                     )}
                     <div className="mt-2 flex items-center gap-0.5 border-t pt-1.5" style={{ borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)' }}>

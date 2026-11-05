@@ -558,4 +558,55 @@
 - 新增 `mobile/src/components/RaceFireSheet.loading.test.tsx` 涵盖 loading 期间等待态隔离、模式选项与表单不挂载，以及 RPC 返回后表单物化全链路；
 - 契约 203 能红检验：临时恢复旧代码（loading 时挂载表单）精准转红，还原修复即绿；
 - 定向测试：`RaceFireSheet` 全套 5 文件 30 项全绿、`Segmented.test.tsx` 5 例全绿；`npm run typecheck:mobile` 通过。
+
+## 移动端赛马选手卡动作分层与整场中止二段确认（2026-11-05 追加，契约 516 / 517）
+
+**背景与判据（交互设计收口）**：用户先问「赛马剔除按钮是否应该和暂停和调整按钮放一起？」，讨论后裁决**保留顶栏原位、改为贴靠右侧「进行中」状态**（底栏是纯图标流控区，塞入不可逆高危动作会带来误触与形态冲突）；随后追问「现在点击中止有确认吗」，并要求「中止也做二段确认」。两条都属设计收口：
+
+1. **选手卡顶栏职责混杂** —— 顶栏本是「身份与状态层」，`✂ 剔除` 却插在选手标识与型号名之间：窄屏下型号名被两头挤压、右侧尚有余量就被打省略号（契约 257 的型号名自适应被前置按钮破坏），且按钮随「在场 ≥3 人 + 阶段窗口」条件渲染，出现/消失时顶栏列宽跳动。
+2. **整场中止缺误触防护** —— 单角色停止（`stopRaceRole`）与整场中止（`stopRace`）已严格解耦（契约 74），但两者都是「单次点击即生效」：触屏顶栏急停键一次误触就打断在飞回合。
+
+**① 剔除按钮归入右侧簇（`mobile/src/pages/RacePage.tsx`）**：
+- `EliminateLaneButton` 与状态文本一并包进 `ml-auto flex shrink-0 items-center gap-1.5` 容器；顶栏左侧只留「图标 + 选手标识 + 型号名」，型号名独占全部剩余弹性宽度；
+- 武装态从 `✂ 剔除` 变宽为 `✂ 确认剔除？` 时宽度由中间剩余空间吸收，右侧不换行掉阶；二段确认交互与 3s 自动复位不变。
+
+**② 顶栏整场中止二段确认（同文件）**：
+- 新增 `stopArmed` 状态：首次点击只进入武装态 —— 32px 正圆原地展开为红底白字胶囊 `■ 确认中止？`（高度恒定 32px，不跳版），**不调用 `stopRace`**；
+- 二次点击才执行中止；**3 秒未确认自动复位**（与剔除 / 人工放行同一套二段确认心智），`raceId` 换场或赛马进入打断态时立即复位；
+- 打断态的「▶ 继续」保持**单次点击直通** —— 恢复不是破坏性动作，不加阻尼。
+
+**③ i18n 三处齐备（契约 206）**：新增 `racePageStopArmed` 入 `mobile/src/i18n/types.ts` / `zh.ts`（`确认中止？`）/ `en.ts`（`Confirm stop?`）。
+
+**④ 研发规范沉淀**：`docs/agents/race.md` 新增契约 516（整场中止二段确认、单角色停止保持即时）与 517（选手卡顶栏只放身份与型号，剔除等破坏性动作归右侧簇），并运行 `node scripts/agents-md.mjs sync`。
+
+**验证**：
+- 定向 `npx vitest run mobile/src/pages/RacePage.test.tsx` → **38 例全绿**，新增三组用例：剔除按钮与状态同处 `ml-auto` 右侧簇（且该簇内不含型号名节点）、中止首次点击不触发 `stopRace` 且 3s 后自动复位、二次点击才调用 `stopRace`、打断态「继续」单次直通；
+- 契约 203 能红自检：改坏右侧簇断言与武装态文案，对应用例精准转红，还原后全绿；
+- `npm run typecheck` node / web / mobile / tests 四配置 0 错误；改动文件 `oxlint` 零违规；`scope-guard` 全部改动在允许面内；按契约 417 **未跑全量**。
+## 赛马角色配置面双端收口 · 执行者 dsh 模式建会话前可调（2026-11-05 追加，契约 261 / 350 / 518）
+
+**用户诉求**：先问「赛马里调整角色为何不是复用的新建赛马时角色选择器组件？双端都是」，随后指出「我 builder 都没开始呢，应该可以调整 dsh 模式的啊」。
+
+**判据：功能设计遗漏 / 交互收口** —— ①桌面发令（`RaceSetup`）、调整角色（`RoleTuneDialog`）、设置默认（`SettingsRace`）与发令内 AI 初审行各自手写同构 JSX，列宽漂成 72 / 88 / 110px、角色名前有无引擎微标也不一致，契约 261 的「主行四维同构」只能靠文字纪律兜；②调整角色自始未提供 dsh 模式（`agentPreset`）控件，而 preset 是**建会话参数**（`RaceRoleConfig.agentPreset` 注释与 `RaceManager.createRaceRole` 逐字段透传均写明），执行者会话尚未创建时本可安全调整；③移动端虽已共用 `RaceRoleConfigList`，但发令面 `variant="cards"`、调整面 `grouped`，同一组件两套外观。
+
+**落地**：
+
+- **① 桌面角色行唯一实现（`src/renderer/src/components/race/RaceRoleRows.tsx`）**：新增 `RACE_ROLE_GRID`（88px / 1fr / 1.4fr / 96px，表头与数据行共用同一常量）、`RaceRoleColumns`、`RaceRoleRows`；发令主表、发令 AI 初审行、设置默认主表与预审行、调整角色弹窗五处调用点全部接入，旧内联实现同批删除。`mode`（`concrete` / `followDefault`）区分「发令/调参物化具体值」与「设置允许空串跟随默认」，`variant`（`plain` / `card`）只表达容器外观，`meta` 承载总控档环节徽标，`rowDataAttr` 保留 `data-tune-role` 回归锚点；角色行统一带引擎微标。
+- **② preset 可调判据（双端同源）**：门控 = `!race.sessions.builder`（会话未创建）。可切态渲染标准 / 极简分段（桌面 `Select`、移动端 `Segmented`）；已创建转只读锁形并如实展示当前模式 —— 桌面 Tip 用 `agentPresetLocked`（模式在会话创建时确定），移动端新增 ⓘ 文案 `raceDshPresetSessionLockedWhy`（执行者会话已创建，模式随会话固定）。锁定态换引擎往返（dsh→codex→dsh）不得改动已固化模式：桌面 `onRowChange` 仅在可改时重算 preset，移动端 `handleEnginePick` 在锁定时删除 `patch.agentPreset`。
+- **③ 保存链路与主进程兜底**：两端调参草稿（`RoleDraft`）与 dirty / `changedRoles` 判定纳入 `agentPreset`，仅在当前引擎支持 preset 时外发。RPC `race.updateRole` 以 `sanitizeRaceRoleAgentPreset` 做 builder + 引擎白名单归一；`RaceOrchestrator.updateRole` 中央合并（各 `update*` 均为整份替换，不合并就会丢字段）：会话已创建只认旧值（UI 门禁不是唯一防线）、未锁定且未换引擎沿用旧值（防只改思考档抹掉模式）、未锁定换引擎按发令口径清空；`updateBuilder` 幂等判据纳入 preset，纯 preset 变更不再白跑一轮 `resume`。
+- **④ 移动端三面统一外观（`mobile/src/components/race/RaceRoleConfigList.tsx`）**：删除 `variant` 档位，设置默认 / 发令 / 赛中调整统一为一体化内嵌分组卡（契约 53）、行距 `px-3.5 py-2.5`；`hideRoleName` 单角色聚焦时模式附翼不再留 56px 角色名列空位；新增 `data-preset-wing="editable|readonly"` 断言锚点。`RoundUp`：发令页 `RaceFireSheet` 原 `cards` 档随收口移除。
+
+**关键文件**：`src/renderer/src/components/race/RaceRoleRows.tsx`、`src/renderer/src/components/race/RaceRoleRows.test.tsx`、`src/renderer/src/components/race/RaceSetup.tsx`、`src/renderer/src/components/race/RoleTuneDialog.tsx`、`src/renderer/src/components/SettingsRace.tsx`、`src/main/race/RaceOrchestrator.ts`、`src/main/remote/rpcHandler.ts`、`mobile/src/components/RaceTuneSheet.tsx`、`mobile/src/components/RaceFireSheet.tsx`、`mobile/src/components/race/RaceRoleConfigList.tsx`、`mobile/src/components/race/raceRoleModel.ts`。
+
+**验证**：
+
+- `npx tsc --noEmit -p tsconfig.web.json --composite false` 与 `-p tsconfig.node.json --composite false` → 0 错误；
+- 定向 `npx vitest run src/renderer/src/components/race/RaceRoleRows.test.tsx src/renderer/src/components/race/RoleTuneDialog.test.tsx src/main/race/RaceOrchestrator.roleTune.test.ts src/main/remote/rpcHandler.raceUpdateRole.test.ts mobile/src/components/RaceTuneSheet.test.tsx mobile/src/components/RaceFireSheet.dsh.test.tsx mobile/src/components/race/raceRoleModel.test.ts` → **7 文件 / 72 例全绿**；
+- 覆盖：建会话前可切 / 建会话后只读锁形 / 换引擎往返不丢 minimal（两端整链）/ 保存载荷带 `agentPreset` / 主进程锁定拒写（T9）/ 只改思考档保留模式（T8）/ 未锁定换引擎清空（T10）/ 非 builder 丢弃 preset；
+- `check-reuse` / `ui-guard` / `hooks-guard` / `airspace-guard` 通过；按契约 417 **未跑全量**。
+
+**待用户实测**：执行者未开跑时在总控档切「极简模式」并保存 → 开跑后实际使用极简；执行者开跑后再打开调整角色 → 显示「极简模式 🔒」且不可点；锁定态 dsh→codex 保存、再改回 dsh 保存 → 仍为极简；移动端新建赛马 / 调整角色 / 设置默认三处角色列表外观一致（一体化分组卡）。
+
+**行为口诀**：**「角色行只留一份，模式看会话有没有；没建可切，建了锁死；换引擎往返不丢值」**。
+
 > [← 返回总览](../index.md)

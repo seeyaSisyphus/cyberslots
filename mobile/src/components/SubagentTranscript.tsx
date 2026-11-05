@@ -60,7 +60,7 @@ function toRemote(m: TranscriptMessage): RemoteMessage {
 export function buildMobileTranscriptItems(entries: readonly RemoteTranscriptEntry[], closed: boolean, taskPrompt?: string) {
   const messages = buildTranscriptMessages(entries, { closed }).map(toRemote);
   if (taskPrompt?.trim()) messages.unshift({ kind: 'user', id: SUBAGENT_PROMPT_ID, turnId: 0, text: taskPrompt, createdAt: entries[0]?.ts ?? 0 });
-  return buildRenderItems(messages, { hideTurnStats: true });
+  return buildRenderItems(messages, { hideTurnStats: true, turnActive: !closed });
 }
 
 type TranscriptProps = {

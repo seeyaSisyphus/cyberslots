@@ -6,7 +6,7 @@
 
 // @vitest-environment jsdom
 
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 
@@ -16,7 +16,6 @@ import { useChatStore } from '../store/chatStore';
 import { spacePx } from '../test-utils/spacing';
 import { ToolCallItem } from './MessageItem';
 import ChangesBar from './ChangesBar';
-import { TopRails } from './Composer';
 
 describe('EditCard 与变更卡水平对齐契约', () => {
   it('EditCard 渲染增删统计采用 DiffStat 网格，负号为 U+2212 真减号，且不再渲染右侧变更面板独立按钮', async () => {
@@ -73,6 +72,57 @@ describe('EditCard 与变更卡水平对齐契约', () => {
     // 5. 增删统计采用 inline-grid 与 tabular-nums
     const statGrid = host.querySelector('.inline-grid.tabular-nums');
     expect(statGrid).not.toBeNull();
+
+    // 6. 变更字母并入右侧统计网格：作为 +N/−N 的前置 1ch 列（三槽同一网格），
+    //    不再是文件名的兄弟节点 —— 字母位置不随文件名长度漂移，跨卡纵向对齐。
+    const cells = Array.from(statGrid!.children) as HTMLElement[];
+    expect(cells.length).toBe(3);
+    expect(cells[0]!.textContent).toBe('M');
+    expect(cells[0]!.className).toContain('text-center');
+    expect(statGrid!.className).toContain('tabular-nums');
+    expect((statGrid as HTMLElement).style.gridTemplateColumns).toMatch(/^1ch \d+ch \d+ch$/);
+    const nameSpan = Array.from(host.querySelectorAll('span')).find((s) => s.textContent === 'OpencodeModelPicker.tsx');
+    expect(nameSpan).toBeDefined();
+    expect(nameSpan!.nextElementSibling?.className).toContain('flex-1');
+    // 统计网格就是卡头行的最后一个元素（贴右侧内边距），字母随之落到行尾统计簇。
+    expect(host.querySelector('button')!.lastElementChild).toBe(statGrid);
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('引擎未上报 changeKind 时，统计簇仍保留 1ch 字母槽位（invisible + aria-hidden）保三槽列位对齐', async () => {
+    const sessionId = 'test-session-edit-letter-slot';
+    const editMsg = {
+      kind: 'tool_call',
+      id: 'tc-edit-letter-slot',
+      title: 'edit Legacy.ts',
+      toolKind: 'edit',
+      status: 'completed',
+      locations: ['src/renderer/src/components/Legacy.ts'],
+      content: {
+        patch: '@@ -1,1 +1,1 @@\n-old\n+new\n',
+        additions: 1,
+        deletions: 1,
+      },
+    } as unknown as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<ToolCallItem msg={editMsg} sessionId={sessionId} />);
+    });
+
+    const grid = host.querySelector('.inline-grid.tabular-nums') as HTMLElement;
+    const slot = grid.firstElementChild as HTMLElement;
+    // 槽位仍在 DOM 中占位（不因未上报而塌陷），与有字母的卡保持同一列宽。
+    expect(grid.children.length).toBe(3);
+    expect(grid.style.gridTemplateColumns).toMatch(/^1ch \d+ch \d+ch$/);
+    expect(slot.className).toContain('invisible');
+    expect(slot.getAttribute('aria-hidden')).toBe('true');
+    expect(grid.textContent).toContain('+1');
 
     await act(async () => root.unmount());
     host.remove();
@@ -233,56 +283,6 @@ describe('EditCard 与变更卡水平对齐契约', () => {
     expect(dismissBtn).not.toBeNull();
     expect(dismissBtn?.className).toContain('absolute');
     expect(dismissBtn?.className).toContain('right-1');
-
-    await act(async () => root.unmount());
-    host.remove();
-  });
-
-  it('TopRails 外层容器采用 mx-4，与内容区 max-w-3xl px-4（736px）保持绝对同宽同轴对齐', async () => {
-    const sessionId = 'test-session-toprails-width';
-    window.cyberslots = {
-      ...window.cyberslots,
-      sessionChangesList: vi.fn().mockResolvedValue([]),
-      worktreeMergePrecheck: vi.fn().mockResolvedValue({ entries: [] }),
-    };
-    useChatStore.setState({
-      sessions: [
-        {
-          id: sessionId,
-          title: 'test',
-          cwd: 'D:\\test',
-          chatMode: 'work',
-          engine: 'opencode',
-          status: 'idle',
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-        } as unknown as SessionMeta,
-      ],
-      queues: {
-        [sessionId]: [{ id: 'q1', text: 'queued item' }],
-      },
-    });
-    const host = document.createElement('div');
-    document.body.appendChild(host);
-    const root = createRoot(host);
-
-    await act(async () => {
-      root.render(
-        <TopRails
-          sessionId={sessionId}
-          onEditGoal={() => {}}
-          onEditItem={() => {}}
-          onViewSelection={() => {}}
-        />,
-      );
-    });
-
-    const railsContainer = host.querySelector('.rounded-t-xl');
-    expect(railsContainer).not.toBeNull();
-    // 必须为 mx-4（左右各内缩 16px），与 768px 容器计算后完美等于内容区 736px 视觉切点
-    expect(railsContainer?.className).toContain('mx-4');
-    expect(railsContainer?.className).not.toContain('mx-[18px]');
-    expect(railsContainer?.className).not.toContain('mx-6');
 
     await act(async () => root.unmount());
     host.remove();

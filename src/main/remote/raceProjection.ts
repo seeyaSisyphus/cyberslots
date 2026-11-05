@@ -6,7 +6,7 @@
  */
 
 import type { RaceGroup, RaceRole } from '@shared/race';
-import { RACE_ROLES, preJudgeFailed, raceAwaitingDecision } from '@shared/race';
+import { RACE_ROLES, isTerminalStage, preJudgeFailed, raceAwaitingDecision } from '@shared/race';
 import { raceLatestActivity, raceRoleActive, raceRoleFinished } from '@shared/raceRoleState';
 import { buildSeedItems, serializeContextSeed } from '@shared/raceSeed';
 import { sliceInheritedHistory } from '@shared/raceContext';
@@ -32,6 +32,20 @@ function roleView(g: RaceGroup, role: RaceRole, sessions: SessionManager): Remot
   const meta = sessionId ? sessions.metaOf(sessionId) : undefined;
   const { messages, handover } = raceRoleMessages(sessions, sessionId, meta);
   const tokens = roleTokens(messages);
+  // 角色卡 token 行尾的预估费用：**必须走主进程算价**（费率表恒不外发，
+  // 契约 376），且与「本对话累计用量」/宿主赛马归并同一出口 `sessionUsageCost`
+  //（同一份 usageRowCache + 台账兜底 + 缓存/错峰折扣）。只投影 >0 的金额：
+  // 未匹配费率的角色模型 costUsd=0，展示 ¥0 会被读成「免费」而非「价目未知」。
+  //
+  // **只在收场后取数**（done / 被中断的定格态）：需求就是「赛马环节结束后」看
+  // 费用；同时这是一条热路径 —— 角色流式输出每拍都会改 rev，`usageRowCache`
+  // 随之失配并重算，且 miss 路径会 `schedulePersistUsageRowCache`（整表原子写）。
+  // 若在生成期每轮 race.list 都取，等于每 2.5–5s 全量重算 + 防抖落盘一次。
+  // 收场后角色会话不再变化，缓存稳定，费用也只在这之后才有展示意义。
+  const cost =
+    sessionId && (isTerminalStage(g.stage) || g.interrupted === true)
+      ? sessions.sessionUsageCost(sessionId)
+      : undefined;
   return {
     status: meta?.status,
     // 态势判据一律走 @shared/raceRoleState（与桌面 RacePitWall/RaceStatusPill
@@ -42,6 +56,7 @@ function roleView(g: RaceGroup, role: RaceRole, sessions: SessionManager): Remot
     failed: role === 'preJudge' && preJudgeFailed(g) ? true : undefined,
     contextHandover: handover,
     ...tokens,
+    ...(cost && cost.costUsd > 0 ? { costUsd: cost.costUsd, ...(cost.costPartial ? { costPartial: true } : {}) } : {}),
   };
 }
 

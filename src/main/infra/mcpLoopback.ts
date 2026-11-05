@@ -24,8 +24,9 @@ import { join } from 'node:path';
 import type { McpServerStdio } from '@agentclientprotocol/sdk';
 
 import { codexMcpOverrideArgs } from '../extension/mcpProjection';
+import { MCP_MANIFEST_FILE_ENV } from './mcpServerScript';
 import { log } from '../log/logger';
-import { writeJsonAtomicSync } from '../util/atomicFile';
+import { writeFileAtomicSync, writeJsonAtomicSync } from '../util/atomicFile';
 
 /** /call 请求体上限（browser / computer 工具参数远小于此）：超限立刻拒绝并销毁连接，
  *  防超大 body 打满内存。 */
@@ -45,7 +46,7 @@ export interface McpLoopbackCfg {
   dir: string;
   /** 日志 scope。 */
   scope: McpLoopbackScope;
-  /** tools/list 清单（每会话注入 env；调用方按设置现算，故为函数）。 */
+  /** tools/list 清单（每会话经 env 或 manifest 文件注入；调用方按设置现算，故为函数）。 */
   manifestJson: () => string;
   /** /call 转发到服务侧工具执行出口（审批/审计/预算都在那里完成）。 */
   onCall: (sessionId: string, name: string, args: Record<string, unknown>) => Promise<McpToolResult>;
@@ -140,15 +141,17 @@ export class McpLoopback {
     log.info(this.cfg.scope, 'mcp loopback closed');
   }
 
-  /** 会话回收（幂等）：只删本会话物化的 `claude-mcp-<sid>.json`（claude 合并配置
-   *  的输入源，每次 spawn 会重新物化，删之安全）。`server.mjs` / `endpoint.json`
-   *  是全局单份，绝不能在此删。空 sessionId 早退（否则会删成 `claude-mcp-.json`）。 */
+  /** 会话回收（幂等）：只删本会话物化的 claude 配置与 codex manifest（每次 spawn
+   *  都会重新物化，删之安全）。`server.mjs` / `endpoint.json` 是全局单份，绝不能在此删。
+   *  空 sessionId 早退，避免删成不带会话身份的文件。 */
   forgetSession(sessionId: string): void {
     if (!sessionId) return;
-    try {
-      rmSync(this.claudeConfigFile(sessionId), { force: true });
-    } catch {
-      /* 忽略：文件不存在/被占用都不影响会话销毁本身 */
+    for (const file of [this.claudeConfigFile(sessionId), this.codexManifestFile(sessionId)]) {
+      try {
+        rmSync(file, { force: true });
+      } catch {
+        /* 忽略：文件不存在/被占用都不影响会话销毁本身 */
+      }
     }
   }
 
@@ -200,10 +203,16 @@ export class McpLoopback {
    *  mcpProjection；spawn 走 argv 无 shell 转义）。 */
   codexArgs(sessionId: string): string[] {
     this.warm();
+    // codex 只能经 argv 注入 MCP env；browser + computer 的完整 manifest 内联后会
+    // 超过 Windows CreateProcess 的 32767 字符上限。清单原样落每会话文件，argv 只传路径。
+    const manifest = this.cfg.manifestJson();
+    const env = this.manifestEnv(sessionId, manifest);
+    delete env.CYBERSLOTS_MCP_MANIFEST;
+    env[MCP_MANIFEST_FILE_ENV] = this.writeCodexManifest(sessionId, manifest);
     return codexMcpOverrideArgs(this.cfg.serverName, {
       command: process.execPath,
       args: [this.scriptPath()],
-      env: this.manifestEnv(sessionId),
+      env,
     });
   }
 
@@ -328,6 +337,13 @@ export class McpLoopback {
     }
   }
 
+  private writeCodexManifest(sessionId: string, manifest: string): string {
+    this.ensureDir();
+    const file = this.codexManifestFile(sessionId);
+    writeFileAtomicSync(file, manifest);
+    return file;
+  }
+
   private ensureDir(): void {
     mkdirSync(this.cfg.dir, { recursive: true });
   }
@@ -338,6 +354,10 @@ export class McpLoopback {
 
   private claudeConfigFile(sessionId: string): string {
     return join(this.cfg.dir, `claude-mcp-${sessionId}.json`);
+  }
+
+  private codexManifestFile(sessionId: string): string {
+    return join(this.cfg.dir, `codex-manifest-${sessionId}.json`);
   }
 
   private removeEndpoint(): void {

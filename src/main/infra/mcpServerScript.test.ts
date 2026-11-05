@@ -24,6 +24,7 @@ import {
   COMPUTER_MCP,
   MCP_SCRIPT_TIMEOUT_MS,
   MCP_SERVER_CONFIGS,
+  MCP_MANIFEST_FILE_ENV,
   buildMcpServerScript,
 } from './mcpServerScript';
 
@@ -175,6 +176,52 @@ describe('MCP server 脚本（stdio → HTTP 转发）', () => {
     expect(COMPUTER_MCP.name).toBe(BUILTIN_MCP_SERVER_NAMES.computer);
     // 视觉子系统已移除：配置面恰为两域（把 vision 配置加回 → 红）。
     expect(Object.keys(MCP_SERVER_CONFIGS)).toEqual(['browser', 'computer']);
+  });
+
+  it('codex manifest 文件优先于 env，tools/list 返回完整清单；文件不可读时回落 env', async () => {
+    const file = join(dir, 'manifest-file.mjs');
+    const manifestFile = join(dir, 'manifest.json');
+    const fromFile = [
+      { name: 'browser_click', description: 'click', inputSchema: { type: 'object', properties: {} } },
+      { name: 'computer_type', description: "type user's text", inputSchema: { type: 'object', properties: { text: { type: 'string' } } } },
+    ];
+    writeFileSync(file, BROWSER_MCP.script, 'utf8');
+    writeFileSync(manifestFile, JSON.stringify(fromFile), 'utf8');
+
+    const fileProc = runScript(file, {
+      [MCP_MANIFEST_FILE_ENV]: manifestFile,
+      CYBERSLOTS_MCP_MANIFEST: '[]',
+    });
+    try {
+      fileProc.send({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+      const reply = await fileProc.next();
+      expect((reply.result as { tools: unknown }).tools).toEqual(fromFile);
+    } finally {
+      fileProc.kill();
+    }
+
+    const fallbackProc = runScript(file, { [MCP_MANIFEST_FILE_ENV]: join(dir, 'missing.json') });
+    try {
+      fallbackProc.send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+      const reply = await fallbackProc.next();
+      const tools = (reply.result as { tools: Array<{ name: string }> }).tools;
+      expect(tools.map((tool) => tool.name)).toEqual(['take_screenshot']);
+    } finally {
+      fallbackProc.kill();
+    }
+  }, 60_000);
+
+  it('codex manifest 文件不可读且没有旧 env：明确报错退出，绝不伪装成空工具清单', () => {
+    const file = join(dir, 'manifest-unavailable.mjs');
+    writeFileSync(file, BROWSER_MCP.script, 'utf8');
+    const env: NodeJS.ProcessEnv = { ...process.env, [MCP_MANIFEST_FILE_ENV]: join(dir, 'missing-codex-manifest.json') };
+    delete env.CYBERSLOTS_MCP_MANIFEST;
+
+    const result = spawnSync(process.execPath, [file], { env, encoding: 'utf8' });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('CyberSlots MCP manifest file unavailable:');
+    expect(result.stderr).toContain('missing-codex-manifest.json');
+    expect(result.stdout).toBe('');
   });
 
   it('cfg 文本按 JSON 字面量转义注入（引号/反斜杠/换行不破坏脚本语法）', () => {

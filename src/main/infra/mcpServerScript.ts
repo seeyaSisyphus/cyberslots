@@ -9,7 +9,8 @@
  * 脚本零依赖（运行时物化到 userData/<domain>-mcp/server.mjs，经
  * ELECTRON_RUN_AS_NODE 拉起），以 stdio MCP 注册进各引擎（ACP mcpServers /
  * claude --mcp-config / codex -c mcp_servers.*）：tools/list 清单由 env
- * CYBERSLOTS_MCP_MANIFEST 注入，tools/call 一律转发主进程 loopback HTTP 出口
+ * CYBERSLOTS_MCP_MANIFEST 或文件路径 CYBERSLOTS_MCP_MANIFEST_FILE 注入（codex 走后者，
+ * 避免 Windows 命令行上限），tools/call 一律转发主进程 loopback HTTP 出口
  * （端口现读 CYBERSLOTS_MCP_PORTFILE + Bearer CYBERSLOTS_MCP_TOKEN），审批/审计/
  * 预算全部在主进程侧完成；resources 只暴露一个在线探测状态资源，无业务数据。
  *
@@ -22,6 +23,8 @@ import { BUILTIN_MCP_SERVER_NAMES } from '@shared/extensionRegistry';
 /** tools/call 转发超时（主进程最坏路径 = 审批 120s + 工具 30s；留 30s 余量，
  *  防引擎侧无限挂起）。 */
 export const MCP_SCRIPT_TIMEOUT_MS = 180_000;
+/** codex 的完整工具清单文件路径 env 键：生产者与生成脚本共用，禁止两侧各写字面量。 */
+export const MCP_MANIFEST_FILE_ENV = 'CYBERSLOTS_MCP_MANIFEST_FILE';
 
 export interface McpServerScriptConfig {
   /** MCP server 名（initialize.serverInfo.name，同时是各引擎的注册键）。 */
@@ -75,7 +78,21 @@ const NOT_READY_TEXT = ${lit(cfg.notReadyText)};
 const TIMEOUT_TEXT_PREFIX = ${lit(cfg.timeoutTextPrefix)};
 const ONLINE_TEXT = ${lit(onlineText)};
 
-const MANIFEST = JSON.parse(process.env.CYBERSLOTS_MCP_MANIFEST || '[]');
+const MANIFEST_FILE = process.env.${MCP_MANIFEST_FILE_ENV} || '';
+function loadManifest() {
+  if (MANIFEST_FILE) {
+    try { return JSON.parse(fs.readFileSync(MANIFEST_FILE, 'utf8')); } catch (err) {
+      // 仅旧注入仍有 env 清单时才允许回落；codex 不传 env，失败必须显式退出，
+      // 绝不以 tools/list=[] 冒充「在线但没有工具」。
+      if (process.env.CYBERSLOTS_MCP_MANIFEST === undefined) {
+        process.stderr.write('CyberSlots MCP manifest file unavailable: ' + ((err && err.message) || String(err)) + '\\n');
+        process.exit(1);
+      }
+    }
+  }
+  try { return JSON.parse(process.env.CYBERSLOTS_MCP_MANIFEST || '[]'); } catch { return []; }
+}
+const MANIFEST = loadManifest();
 const PORTFILE = process.env.CYBERSLOTS_MCP_PORTFILE || '';
 const TOKEN = process.env.CYBERSLOTS_MCP_TOKEN || '';
 const SESSION_ID = process.env.CYBERSLOTS_SESSION_ID || '';

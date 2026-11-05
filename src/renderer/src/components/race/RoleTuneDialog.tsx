@@ -12,37 +12,31 @@ import { SlidersHorizontal, X } from 'lucide-react';
 
 import { BrandSpinner } from '../brand';
 import { IconButton } from '../IconButton';
-import { EngineIcon } from '../EngineIcon';
 import { useEffect, useState } from 'react';
 
 import type { EngineId } from '@shared/types';
-import type { RaceRole, TuneRolePhase } from '@shared/race';
+import type { RaceRole } from '@shared/race';
 import { allTuneableRoles, tuneableRolesForStage, tuneRolePhase } from '@shared/race';
-import { raceRoleKey, useT, type MsgKey } from '../../i18n';
+import { raceRoleKey, useT } from '../../i18n';
 import { useRaceStore } from '../../store/raceStore';
 import { useChatStore } from '../../store/chatStore';
 import { needsPiCatalog } from '../../store/piCatalogLoader';
-import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
-import { effortLabel } from '@shared/format';
+import { useEngineOrder } from '../EngineIcon';
 import { maxEffort } from '@shared/engineModelCatalog';
+import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
+import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { useEngineCatalogs } from '../../hooks/useEngineCatalogs';
-import { withCurrent } from '@shared/modelCatalog';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
-import { Select } from '../Select';
+import { RaceRoleColumns, RaceRoleRows, type RaceRoleRowMeta, type RaceRoleRowValue } from './RaceRoleRows';
 
 type TuneRole = RaceRole;
-
-/** 环节归属徽标文案（总控档逐角色标注「当前环节 / 待执行 / 已过」）。 */
-const PHASE_KEY: Record<TuneRolePhase, MsgKey> = {
-  current: 'raceTunePhaseCurrent',
-  upcoming: 'raceTunePhaseUpcoming',
-  past: 'raceTunePhasePast',
-};
 
 interface RoleDraft {
   engine: EngineId;
   modelId: string;
   effort: string;
+  /** dsh agent preset：执行者会话创建前可改，创建后只读（随草稿原样回传，避免被整份替换抹掉）。 */
+  agentPreset?: string;
 }
 
 export default function RoleTuneDialog(): JSX.Element | null {
@@ -83,7 +77,7 @@ export default function RoleTuneDialog(): JSX.Element | null {
     const next: Partial<Record<TuneRole, RoleDraft>> = {};
     for (const r of roles) {
       const cfg = race.roles[r];
-      if (cfg) next[r] = { engine: cfg.engine, modelId: cfg.modelId, effort: cfg.effort ?? '' };
+      if (cfg) next[r] = { engine: cfg.engine, modelId: cfg.modelId, effort: cfg.effort ?? '', agentPreset: cfg.agentPreset };
     }
     setDrafts(next);
     // deps 含 race.stage：编辑中阶段推进（如 building→auditing）会按新环节
@@ -99,22 +93,48 @@ export default function RoleTuneDialog(): JSX.Element | null {
 
   const patch = (role: TuneRole, p: Partial<RoleDraft>): void =>
     setDrafts((prev) => (prev?.[role] ? { ...prev, [role]: { ...prev[role]!, ...p } } : prev));
+  // 执行者会话一旦创建，preset 随会话固化：此后面板只读展示，且换引擎不得顺手改它
+  // （否则 dsh→codex→dsh 的往返会把 minimal 静默重置成 standard）。
+  const builderPresetEditable = !race.sessions.builder;
   const dirty = tuneRoles.some((r) => {
     const d = drafts[r];
     const cfg = race.roles[r];
-    return !!d && !!cfg && (d.engine !== cfg.engine || d.modelId.trim() !== cfg.modelId || (d.effort || undefined) !== (cfg.effort || undefined));
+    return (
+      !!d &&
+      !!cfg &&
+      (d.engine !== cfg.engine ||
+        d.modelId.trim() !== cfg.modelId ||
+        (d.effort || undefined) !== (cfg.effort || undefined) ||
+        (d.agentPreset || undefined) !== (cfg.agentPreset || undefined))
+    );
   });
 
-  const onEngine = (role: TuneRole, engine: EngineId): void => {
-    const modelId = defaultModel(engine);
-    patch(role, { engine, modelId, effort: maxEffort(effortOptions(engine, modelId)) });
-  };
+  // 总控档逐角色标注环节归属：当前环节（保存即重跑）/ 待执行（只落配置）/ 已过。
+  const phaseMeta: Partial<Record<TuneRole, RaceRoleRowMeta>> = {};
+  if (overall) for (const r of tuneRoles) phaseMeta[r] = { phase: tuneRolePhase(r, race.stage) };
 
-  const onModel = (role: TuneRole, modelId: string): void => {
-    const d = drafts[role];
-    if (!d) return;
-    const opts = effortOptions(d.engine, modelId);
-    patch(role, { modelId, effort: d.effort && opts.includes(d.effort) ? d.effort : maxEffort(opts) });
+  const onRowChange = (role: TuneRole, p: Partial<RaceRoleRowValue>): void => {
+    if (p.engine !== undefined) {
+      const engine = p.engine;
+      const modelId = defaultModel(engine);
+      const next: Partial<RoleDraft> = { engine, modelId, effort: maxEffort(effortOptions(engine, modelId)) };
+      // 仅"可改"档跟着引擎重算 preset；锁定档保持草稿原值，让往返改引擎不丢已固化的模式。
+      if (role === 'builder' && builderPresetEditable) {
+        next.agentPreset = engineSupportsAgentPreset(engine)
+          ? (sanitizeRaceRoleAgentPreset('builder', engine, drafts[role]?.agentPreset) ?? 'standard')
+          : undefined;
+      }
+      patch(role, next);
+      return;
+    }
+    if (p.modelId !== undefined) {
+      const d = drafts[role];
+      if (!d) return;
+      const opts = effortOptions(d.engine, p.modelId);
+      patch(role, { modelId: p.modelId, effort: d.effort && opts.includes(d.effort) ? d.effort : maxEffort(opts) });
+      return;
+    }
+    patch(role, p);
   };
 
   const save = async (): Promise<void> => {
@@ -124,7 +144,16 @@ export default function RoleTuneDialog(): JSX.Element | null {
       for (const role of tuneRoles) {
         const d = drafts[role];
         if (!d) continue;
-        await updateRole(role, { engine: d.engine, modelId: d.modelId.trim(), effort: d.effort || undefined });
+        await updateRole(role, {
+          engine: d.engine,
+          modelId: d.modelId.trim(),
+          effort: d.effort || undefined,
+          // 仅执行者带 preset；其他角色由主进程硬编码 standard，不必外发。
+          // 仅在当前引擎支持 preset 时外发；换到非 dsh 后旧值由主进程原样保留（不参与路由）。
+          ...(role === 'builder' && d.agentPreset && engineSupportsAgentPreset(d.engine)
+            ? { agentPreset: d.agentPreset }
+            : {}),
+        });
       }
       closeTune();
     } finally {
@@ -164,92 +193,22 @@ export default function RoleTuneDialog(): JSX.Element | null {
           </IconButton>
         </div>
 
-        <div className="mb-1.5 grid grid-cols-[72px_1fr_1.4fr_96px] gap-2 px-1 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">
-          <span>{t('raceColRole')}</span>
-          <span>{t('engine')}</span>
-          <span>{t('model')}</span>
-          <span>{t('effort')}</span>
-        </div>
+        <RaceRoleColumns />
         <div className="space-y-2">
-          {tuneRoles.map((role) => {
-          const d = drafts[role];
-          if (!d) return null;
-          const mOpts = modelOptions(d.engine);
-          const effOpts = effortOptions(d.engine, d.modelId);
-          // 总控档标注环节归属：当前环节（保存即重跑）/ 待执行（只落配置）/ 已过。
-          const phase = overall ? tuneRolePhase(role, race.stage) : null;
-          // 目录为空时兜底「引擎默认」；当前值不在目录里时由共享 `withCurrent`
-          // 补一项（排在哨兵之后），避免丢选。
-          const modelItems = withCurrent(
-            [
-              ...(mOpts.length === 0 ? [{ value: '', label: t('raceEngineDefault') }] : []),
-              ...mOpts,
-            ],
-            d.modelId,
-            (value) => ({ value, label: value }),
-          );
-          return (
-            <div key={role} data-tune-role={role} className="rounded-xl border border-line/60 bg-bg-panel/70 px-3 py-2.5">
-              <div className="mb-1.5 grid grid-cols-[72px_1fr_1.4fr_96px] items-center gap-2">
-                <div className="flex min-w-0 flex-col">
-                  <span className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-medium text-ink">
-                    <EngineIcon engine={d.engine} size={13} className="shrink-0" />
-                    <span className="truncate">{t(raceRoleKey(role))}</span>
-                  </span>
-                  {phase && (
-                    <span
-                      data-tune-phase={phase}
-                      className="mt-0.5 truncate text-[10px] leading-none text-ink-faint"
-                    >
-                      {t(PHASE_KEY[phase])}
-                    </span>
-                  )}
-                </div>
-              <Select
-                value={d.engine}
-                onChange={(v) => onEngine(role, v as EngineId)}
-                className="rounded-lg border border-line/60 bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-              >
-                {engineOrder.map((eng) => (
-                  <option key={eng} value={eng} disabled={availability ? !availability[eng] : false}>
-                    {ENGINE_LABELS[eng]}
-                    {availability && !availability[eng] ? t('raceNotInstalled') : ''}
-                  </option>
-                ))}
-              </Select>
-              <Select
-                value={d.modelId}
-                onChange={(v) => onModel(role, v)}
-                items={modelItems}
-                searchPlaceholder={t('ocSearchModel')}
-                emptyText={t('ocNoMatch')}
-                className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
-              />
-              {effOpts.length === 0 ? (
-                <Select
-                  disabled
-                  value=""
-                  className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-faint opacity-60 outline-none"
-                >
-                  <option value="">{t('raceEffortDefault')}</option>
-                </Select>
-              ) : (
-                <Select
-                  value={d.effort}
-                  onChange={(v) => patch(role, { effort: v })}
-                  className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                >
-                  {effOpts.map((ef) => (
-                    <option key={ef} value={ef}>
-                      {effortLabel(ef)}
-                    </option>
-                  ))}
-                </Select>
-              )}
-              </div>
-            </div>
-          );
-        })}
+          <RaceRoleRows
+            roles={tuneRoles}
+            values={drafts}
+            modelOptions={modelOptions}
+            effortOptions={effortOptions}
+            engineOrder={engineOrder}
+            availability={availability}
+            mode="concrete"
+            builderPresetEditable={builderPresetEditable}
+            meta={phaseMeta}
+            rowDataAttr="data-tune-role"
+            variant="card"
+            onChange={onRowChange}
+          />
         </div>
 
         <p className="mt-3 px-1 text-[11.5px] leading-relaxed text-ink-faint">

@@ -300,9 +300,11 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
   const openTune = useRaceStore((s) => s.openTune);
   const rerunJudge = useRaceStore((s) => s.rerunJudge);
   const [note, setNote] = useState('');
-  // 提交批注（revise）/重新出方案（rework）后进入等待态，新版本号到达
-  // 时解除；回合被中止/报错（错误横幅出现）也要解除，否则永远卡在转圈态。
-  const [pending, setPending] = useState<'revise' | 'rework' | null>(null);
+  // 提交批注（revise）后进入等待态，新版本号到达时解除；回合被中止/报错
+  // （错误横幅出现）也要解除，否则永远卡在转圈态。重新出方案不走本地标记：
+  // 旧方案在主进程即时作废（finalPlan 清空、版本进位），权威快照一到本组件
+  // 整体切走（JudgePanel 裁判出方案 Working 窗口），导航重进也不丢状态。
+  const [pending, setPending] = useState<'revise' | null>(null);
   const [seenVersion, setSeenVersion] = useState(race.finalPlanVersion);
   const [zoomed, setZoomed] = useState(false);
   const error = useRaceStore((s) => (s.activeRaceId ? s.errors[s.activeRaceId] : undefined));
@@ -322,10 +324,10 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
           「待决策提示」而是本场产出物之一（桌面此前只有 AdoptStep 有入口，
           一采纳就再也看不到，2026-09-30 用户报障）。 */}
       {race.preJudgeRecommendation && <PreJudgeBanner preJudge={race.preJudgeRecommendation} />}
-      {/* 最终方案卡：header 固定，方案内容区内滚（占满剩余高度）。
-          重新出方案（rework）期间隐藏——新方案将 v+1 整体覆盖，旧内容
-          此时已过期，留着只会误导（批注修订 revise 是增量改，保留作基准）。 */}
-      {pending !== 'rework' && (
+      {/* 最终方案卡：header 固定，方案内容区内滚（占满剩余高度）。仅批注
+          修订（revise）窗口渲染：revise 是增量改，旧方案保留作基准；重新
+          出方案由主进程作废旧方案 + 权威快照驱动，本组件整体切走，旧方案
+          不再常驻误导。 */}
       <div className="flex min-h-0 flex-1 flex-col rounded-2xl border border-line bg-bg-panel p-5">
         <div className="mb-2 flex shrink-0 items-center gap-2">
           <span className="text-[14px] font-semibold">{t('raceFinalPlan')}</span>
@@ -349,7 +351,6 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
           <MdRender text={race.finalPlan ?? ''} className="md-body text-[13px]" a={MdLink} />
         </div>
       </div>
-      )}
 
       {zoomed && race.finalPlan && (
         <ArtifactZoom
@@ -366,15 +367,7 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
       )}
 
       {pending ? (
-        <Working
-          race={race}
-          label={
-            pending === 'revise'
-              ? t('raceJudgeRevising')
-              : t('raceJudgeRework', { strategy: race.adopt ? adoptStrategyLabel(t, race.adopt.strategy) : t('raceExistingStrategy') })
-          }
-          onStop={stopJudge}
-        />
+        <Working race={race} label={t('raceJudgeRevising')} onStop={stopJudge} />
       ) : readOnly ? null : (
         <div className="mt-4 shrink-0">
           <textarea
@@ -397,10 +390,7 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
             )}
             <Tip content={t('raceRerunJudgeTitle')}>
             <button
-              onClick={() => {
-                setPending('rework');
-                void rerunJudge();
-              }}
+              onClick={() => void rerunJudge()}
               className="rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
             >
               {t('raceRerunJudge')}

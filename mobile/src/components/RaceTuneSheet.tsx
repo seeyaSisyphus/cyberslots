@@ -26,6 +26,7 @@ import {
   type RaceRoleItemMeta,
 } from './race/RaceRoleConfigList';
 import { materializeRoleCatalogDefaults } from './race/raceRoleModel';
+import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { Sheet } from './Sheet';
 import type {
   EngineId,
@@ -48,6 +49,8 @@ interface RoleDraft {
   engine: EngineId;
   modelId: string;
   effort: string;
+  /** dsh agent preset：执行者会话创建前可改，创建后只读；原样回传避免被整份替换抹掉。 */
+  agentPreset?: string;
 }
 
 export default function RaceTuneSheet({
@@ -98,7 +101,14 @@ export default function RaceTuneSheet({
     const init: Partial<Record<TuneRole, RoleDraft>> = {};
     for (const r of roles) {
       const cfg = race.roles[r];
-      if (cfg) init[r] = { engine: cfg.engine, modelId: cfg.modelId ?? '', effort: cfg.effort ?? '' };
+      if (cfg) {
+        init[r] = {
+          engine: cfg.engine,
+          modelId: cfg.modelId ?? '',
+          effort: cfg.effort ?? '',
+          agentPreset: cfg.agentPreset,
+        };
+      }
     }
     setDrafts(init);
     setOrig(init);
@@ -131,7 +141,14 @@ export default function RaceTuneSheet({
   const changedRoles = tuneRoles.filter((r) => {
     const d = drafts[r];
     const o = orig[r];
-    return !!d && !!o && (d.engine !== o.engine || d.modelId !== o.modelId || d.effort !== o.effort);
+    return (
+      !!d &&
+      !!o &&
+      (d.engine !== o.engine ||
+        d.modelId !== o.modelId ||
+        d.effort !== o.effort ||
+        (d.agentPreset || undefined) !== (o.agentPreset || undefined))
+    );
   });
   const dirty = changedRoles.length > 0;
 
@@ -149,6 +166,10 @@ export default function RaceTuneSheet({
         engine: d.engine,
         modelId: d.modelId,
         effort: d.effort || undefined,
+        // 仅在当前引擎支持 preset 时外发；换到非 dsh 后旧值由主进程原样保留。
+        ...(role === 'builder' && d.agentPreset && engineSupportsAgentPreset(d.engine)
+          ? { agentPreset: d.agentPreset }
+          : {}),
       });
       if (!res) {
         ok = false;
@@ -172,7 +193,13 @@ export default function RaceTuneSheet({
     for (const role of tuneRoles) {
       const d = drafts[role];
       const o = orig[role];
-      const roleDirty = !!d && !!o && (d.engine !== o.engine || d.modelId !== o.modelId || d.effort !== o.effort);
+      const roleDirty =
+        !!d &&
+        !!o &&
+        (d.engine !== o.engine ||
+          d.modelId !== o.modelId ||
+          d.effort !== o.effort ||
+          (d.agentPreset || undefined) !== (o.agentPreset || undefined));
       const phase = overall ? tuneRolePhase(role, race.stage) : null;
       out[role] = {
         phaseLabel: phase ? t(PHASE_KEY[phase]) : undefined,
@@ -240,9 +267,9 @@ export default function RaceTuneSheet({
                 engines={engines}
                 catalog={catalog}
                 allowEmptyDefault={false}
-                showAgentPreset={false}
-                variant="grouped"
-                hideRoleName={!!singleRole}
+                showAgentPreset
+                builderPresetEditable={!race.sessions.builder}
+                  hideRoleName={!!singleRole}
                 roleMeta={roleMeta}
                 rowDataAttr="data-tune-role"
                 active={open}

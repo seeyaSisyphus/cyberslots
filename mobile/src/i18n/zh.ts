@@ -1291,6 +1291,7 @@ export const zh: MobileTranslations = {
     agentPresetStandard: '标准模式',
     agentPresetMinimal: '极简模式',
     raceDshPresetLockedWhy: '只读角色（选手 / 裁判 / 审计）固定标准模式，极简模式仅执行者可选',
+    raceDshPresetSessionLockedWhy: '执行者会话已创建，模式随会话固定，本场不可再改',
     raceFireRacerC: '启用第三选手',
     raceFirePreJudgeLabel: 'AI 初审',
     raceFirePreJudgeOff: '关闭',
@@ -1337,6 +1338,7 @@ export const zh: MobileTranslations = {
     raceFireAutoTrust: '参赛引擎将自动信任当前工作目录',
     racePageBack: '返回',
     racePageStop: '中止',
+    racePageStopArmed: '确认中止？',
     raceStopRole: '停止此角色',
     racePageResume: '继续',
     racePageEmpty: '赛马不存在或尚未同步',
@@ -1447,7 +1449,6 @@ export const zh: MobileTranslations = {
     raceRestartPlanningConfirmTitle: '重跑规划',
     raceRestartPlanningConfirmMsg: '将清空各选手已产出的方案与反驳，以当前配置重新规划（会重新消耗回合）。',
     raceRerunJudge: '重新出方案',
-    raceRerunJudgeWorking: '裁判重新出方案中…',
     raceRevokeAdopt: '重选策略',
     raceRetryStage: '重试当前阶段',
   // Export

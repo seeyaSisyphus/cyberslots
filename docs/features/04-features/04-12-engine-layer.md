@@ -1,5 +1,15 @@
 # 4.12 引擎层
 
+## codex 内置 MCP 工具清单改文件注入（2026-11-05，功能设计遗漏收口，契约 513）
+
+- **背景与根因（功能设计遗漏）**：用户 Windows 真机同时开启 browser use 与 computer use 后，所有 codex 会话均在 spawn 阶段报 `spawn ENAMETOOLONG`，codex 进程从未启动；claude / omp 正常，关掉任一工具域即可启动。codex 是唯一把完整 MCP 工具清单经 `-c mcp_servers.<name>.env` 内联进 argv 的引擎：browser（32 工具）+ computer（13 工具）的 manifest 合计约 29k 字符，叠加 TOML 与 Windows 引号/反斜杠转义后超过 `CreateProcessW` 的 32767 字符上限。既有 `CODEX_ARGS_BUDGET=8000` 只约束扩展注册表条目，内置 browser / computer 链路没有长度闸口，最终以原生 errno 冒到会话错误卡。属「codex MCP 注入只规划了 argv 内联、漏了 Windows 命令行长度上限与文件传输通道」的功能设计遗漏。
+- **① 每会话 manifest 文件（`src/main/infra/mcpLoopback.ts`）**：`codexArgs` 把完整 manifest 原样原子写入 `codex-manifest-<sessionId>.json`，argv 只传 `CYBERSLOTS_MCP_MANIFEST_FILE` 路径；内联 `CYBERSLOTS_MCP_MANIFEST` 从 codex env 删除。工具清单不裁剪、不降级，browser 32 + computer 13 全量保留；按用户复算命令行由约 37.6k 字符降至约 1.8k。`forgetSession` 同步回收该文件，`server.mjs` / `endpoint.json` 等全局单份文件不动。
+- **② 生成脚本优先读文件（`src/main/infra/mcpServerScript.ts`）**：stdio MCP server 启动时优先读取 manifest 文件，保留旧 env 注入兼容；文件不可读且没有旧 env 时向 stderr 写明原因并 `exit(1)`，**绝不返回空 `tools/list` 冒充在线**。文件路径 env 键由 `MCP_MANIFEST_FILE_ENV` 单一常量同时供生产者与生成脚本使用，避免两侧字面量漂移。
+- **③ spawn 超长可读归因（`src/main/engine/codex/codexSpawnError.ts` / `CodexAdapter.ts`）**：同步 throw 与异步 child `error` 两条路径统一处理 `ENAMETOOLONG`，转为 `cli.args-too-long`；错误文案与日志带参数字符数与 MCP server 名，不再只留 `spawn ENAMETOOLONG`；其他 spawn 错误维持原 `cli.not-found` 归因。同步 spawn 构造下沉为叶子函数 `spawnCodexProcess`，`CodexAdapter` 体量不超过架构棘轮基线。
+- **关键文件**：`src/main/infra/mcpLoopback.ts`、`src/main/infra/mcpServerScript.ts`、`src/main/engine/codex/codexSpawnError.ts`、`src/main/engine/codex/CodexAdapter.ts`、`src/main/infra/mcpLoopback.test.ts`、`src/main/infra/mcpServerScript.test.ts`、`src/main/engine/codex/CodexAdapter.spawnError.test.ts`。
+- **验证**：定向 `mcpLoopback` / `mcpServerScript` / `CodexAdapter.spawnError` / `BrowserService` / `ComputerService` **5 文件 / 176 例全绿**；覆盖超 30k 字符 manifest 不进入 argv、文件内容逐字保真、文件缺失显式退出与旧 env 回落、会话文件清理、同步/异步 `ENAMETOOLONG` 与普通 ENOENT 归因；三条变异自检（恢复 env 内联 / 禁用文件读取 / 改回 `cli.not-found`）均按预期转红后复原；`npm run typecheck` 四配置及静态门禁链通过；按契约 417 **未跑全量**。**待用户实测（Windows）**：同时开启 browser + computer → 新建 codex 会话正常启动、工具数为 32 + 13、命令行总长低于 32767；会话销毁后 `codex-manifest-<sessionId>.json` 被清理；claude / omp 注入行为不变。
+- **行为口诀**：**「清单落文件，argv 只传路径；文件坏了就报错，绝不空表装在线」**。
+
 ## Antigravity 引擎退役（2026-11-03，用户决策）
 
 用户要求「把 antigravity 引擎相关代码也去掉」，并明确「没有 agy 对话，不需要处理 agy 对话恢复的场景，无需处理任何 agy 相关场景」。本轮按**整条引擎退役**执行：
@@ -480,5 +490,13 @@
   - **验证** —— Qoder 定向 + 能力门禁 + 相关 UI 回归 **9 套件 / 368 例全绿**（`QoderAdapter` 20、`qoderCatalog` 2、`capability.anchors` 127、`capability.subagentCard` 57、`capability.conformance` 55、`engineParity` 26、`engineCapabilityEmitParity` 11、`toolPresentation` 56、`Select` 14）；`npm run typecheck` 四配置 0 错误；`npm run check:ci:static` **33/33**；真实 `qodercli --acp` 探针实测 initialize/session/new/session/prompt/set_mode/available_commands_update 帧（含 `reasoning_effort` 与 200K/400K/1M 变体）。按契约 417 **未跑全量**。
   - **待用户实测**：`qoder login` 后新建 Qoder 会话发消息、工具卡/审批卡/计划卡/命令目录、模型与思考档、1M/200K/400K/1M 上下文环、停止/恢复/fork、设置页默认模型下拉与 BYOK 排队重试/官方额度提示。
   - **行为口诀**：**「ACP 走官方面，目录靠短命探针；窗口默认 1M，档位认 reasoning_effort；BYOK 排队同回合重试，官方额度即停链；工具类型认 name，diff 必出编辑卡；浮层焦点不滚动」**。
+
+- **引擎 CLI 版本表未安装状态归一（2026-11-05，功能设计遗漏收口，详见 [index.md](../index.md) 与 [00-changelog.md](../00-changelog.md) 同日条目）**：
+  - **背景与根因（功能设计遗漏：状态机统一但输入未归一）**：用户报障同一台机器 pi 与 qoder 均未安装，pi 行显示「未检测到」、qoder 行显示「无法自动升级」+「未探到版本（当前经 PATH 解析），无法确认安装状态」小字。两者事实相同（`installed: false`）却给出两套说法。根因链：① `engineVersionFromSnapshot` 只回传版本号，`PlanInput` 没有安装态字段；② PATH 形态 resolver 找不到 CLI 时返回裸命令名 + `installType:'path'`（只表示「可能在 PATH 上」），计划层把它当成已解析形态；③ `not-installed` 需要同时有 `latest`（仅 npm 形态）与空 `current`，PATH 形态不可达，只能落 `unmanaged` 兜底；④ 渲染层 `resolveInfo` 命中快照条目后直接返回，不再看 `installed`。
+  - **① 快照读数唯一映射（新增 `src/main/engine/engineCliReadings.ts`）**：`engineCliReadingsFromSnapshot` 同时返回 `{ version, installed }`，`Record<EngineId, …>` 编译期穷举。各引擎按快照真实语义取 installed：opencode / dsh / pi / qoder 是文件事实；omp / claude 的 installed 来自版本探测（`version !== undefined`），`false` 可能只是「装了但起不来」，按契约 336 只透传 true、false 收敛为未知；kimi / codex 不拿 config 存在性冒充 CLI 安装态。IPC `engine-cli:versions-get` 改传完整读数，不再丢弃 installed。
+  - **② 计划层收口（`src/main/engine/engineCliUpdate.ts`）**：`PlanInput` 增加 `installed?: boolean`；`installed === false` 且无版本读数、无探测根因时，在 resolver 之前直接判 `not-installed`（`channel:'unknown'`、无 reason），不再落 `unmanaged`，也不再输出「无法确认安装状态」。omp 的 Bun 版本门等「装了但起不来」保留 `unknown` + 根因；快照自相矛盾仍带版本时以版本为准。
+  - **③ 渲染层纠正（`src/renderer/src/components/EngineCliVersionSection.tsx` / `src/renderer/src/i18n/domains/settings.ts`）**：`resolveInfo` 在快照仍报 `unmanaged` 且无 current、但安装态明确 false 时覆盖为 `not-installed` 并清 reason；兜底分支未安装时不再显示渠道；`not-installed` 与 `unknown` 文案统一为「未检测到 / Not detected」，避免同一事实因引擎而异。
+  - **④ 验证**：定向 `npx vitest run src/main/engine/engineCliUpdate.test.ts src/main/engine/engineCliReadings.test.ts src/renderer/src/components/EngineCliVersionSection.test.tsx` → **3 文件 / 147 例全绿**（8 引擎参数化 `installed:false` → `not-installed`、快照映射逐引擎口径、渲染层 unmanaged→not-installed 覆盖与文案合并）；`npx vitest run src/main/ipc.application.test.ts` 4 例全绿；`npm run typecheck` 四配置 0 错误；`npm run scope:check` 通过；按契约 417 **未跑全量**。**待用户实测**：不安装 pi / qodercli，打开 设置 → 模型 → 引擎版本，两行都应显示「未检测到」、无行下原因小字、无升级按钮，并与引擎卡 / 新建会话可用性一致。
+  - **行为口诀**：**「同一事实同一态，输入先归一再判；没装不等探测败，装了起不来留根因」**。
 
 > [← 返回总览](../index.md)
