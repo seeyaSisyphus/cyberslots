@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-05.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-07.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -111,9 +111,9 @@
       "bytes": 108929
     },
     "src/renderer/src/components/Composer.tsx": {
-      "branches": 862,
+      "branches": 866,
       "statements": 1574,
-      "bytes": 216365
+      "bytes": 216628
     },
     "src/renderer/src/components/SettingsView.tsx": {
       "branches": 655,
@@ -5224,6 +5224,22 @@
         "bytes": 246511
       },
       "reason": "catalog error 处理正确化；disposed 检查；竞态保护；backoff 前置（P1 修复 + 值得修复问题）"
+    },
+    {
+      "date": "2026-11-07",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 862,
+        "statements": 1574,
+        "bytes": 216365
+      },
+      "to": {
+        "branches": 866,
+        "statements": 1574,
+        "bytes": 216628
+      },
+      "reason": "EffortSlider 单档位小灰字及刻度条件展示"
     }
   ],
   "policyHistory": []

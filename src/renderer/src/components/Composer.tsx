@@ -2884,16 +2884,18 @@ export function ModelPicker({
                           onSelect={handleEffortSelect}
                         />
                       </div>
-                      <div className="flex justify-between px-0.5 text-[10px] text-ink-faint transition-opacity duration-200">
-                        {resolved.options.map((e) => (
-                          <span
-                            key={e}
-                            className={`transition-colors duration-150 ${e === resolved.value ? 'font-semibold text-ink' : ''}`}
-                          >
-                            {effortItemLabel(e)}
-                          </span>
-                        ))}
-                      </div>
+                      {resolved.options.length > 1 && (
+                        <div className="flex justify-between px-0.5 text-[10px] text-ink-faint transition-opacity duration-200">
+                          {resolved.options.map((e) => (
+                            <span
+                              key={e}
+                              className={`transition-colors duration-150 ${e === resolved.value ? 'font-semibold text-ink' : ''}`}
+                            >
+                              {effortItemLabel(e)}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   ) : null}
                 </HeightMorph>
@@ -3269,11 +3271,13 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
                 <span className="text-ui font-medium text-ink">{kLabel(kEffort)}</span>
               </div>
               <EffortSlider index={kIdx} count={kEfforts.length} onSelect={kSelect} value={kEffort} />
-              <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
-                {kEfforts.map((e) => (
-                  <span key={e}>{kLabel(e)}</span>
-                ))}
-              </div>
+              {kEfforts.length > 1 && (
+                <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
+                  {kEfforts.map((e) => (
+                    <span key={e}>{kLabel(e)}</span>
+                  ))}
+                </div>
+              )}
             </div>
           </>
         )}
@@ -3324,11 +3328,13 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
                 <span className="text-ui font-medium text-ink">{ompLabel(ompEffort)}</span>
               </div>
               <EffortSlider index={ompIdx} count={ompEfforts.length} onSelect={ompSelect} value={ompEffort} />
-              <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
-                {ompEfforts.map((e) => (
-                  <span key={e}>{ompLabel(e)}</span>
-                ))}
-              </div>
+              {ompEfforts.length > 1 && (
+                <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
+                  {ompEfforts.map((e) => (
+                    <span key={e}>{ompLabel(e)}</span>
+                  ))}
+                </div>
+              )}
             </div>
           </>
         )}
@@ -3365,11 +3371,13 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
                 <span className="text-ui font-medium text-ink">{cLabel(cEffort)}</span>
               </div>
               <EffortSlider index={cIdx} count={CLAUDE_EFFORTS.length} onSelect={cSelect} value={cEffort} />
-              <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
-                {CLAUDE_EFFORTS.map((e) => (
-                  <span key={e}>{cLabel(e)}</span>
-                ))}
-              </div>
+              {CLAUDE_EFFORTS.length > 1 && (
+                <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
+                  {CLAUDE_EFFORTS.map((e) => (
+                    <span key={e}>{cLabel(e)}</span>
+                  ))}
+                </div>
+              )}
             </div>
           </>
         )}
@@ -3414,11 +3422,13 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
                 <span className="text-ui font-medium text-ink">{showFollowDefault ? t('effortFollowDefault') : label(effort)}</span>
             </div>
             <EffortSlider index={idx} count={efforts.length} onSelect={select} value={effort} />
-            <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
-              {efforts.map((e) => (
-                <span key={e}>{label(e)}</span>
-              ))}
-            </div>
+            {efforts.length > 1 && (
+              <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
+                {efforts.map((e) => (
+                  <span key={e}>{label(e)}</span>
+                ))}
+              </div>
+            )}
           </div>
         </>
       )}
@@ -3433,13 +3443,11 @@ function EffortSlider({ index, count, onSelect, value }: { index: number; count:
   const [isDragging, setIsDragging] = useState(false);
   
   // 单档位：不渲染滑轨，显示灰色提示文字
-  if (count === 1) {
+  if (count <= 1) {
     return (
-      <div className="mt-3 rounded-lg border border-line bg-bg-hover px-3 py-2">
-        <p className="text-[11px] text-ink-faint">
-          该模型只有一个思考深度{value ?? ''}
-        </p>
-      </div>
+      <p className="py-1 text-[11px] text-ink-faint">
+        该模型只有一个思考深度
+      </p>
     );
   }
 

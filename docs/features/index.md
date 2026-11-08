@@ -1,5 +1,15 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-11-08 追加（思考深度单档位显示收口 —— 单档不再渲染不可用滑轨 · 无背景色块小灰字 · 去掉重复档名刻度，功能设计遗漏补齐，详见 [04-features/04-04-composer.md](04-features/04-04-composer.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附输入框算力弹层截图反馈「当模型只有一个思考深度档位时，dsh 左右两个 max 但没法切换位置，opencode 左侧一个 max 右侧一个跟随默认，codex 等也有类似问题」。核对确认属**功能设计遗漏**：思考深度控件只按「多档可切」规划 —— 滑轨、底部档名刻度与下发值域都假定 `options.length >= 2`，单档模型落进同一模板后表现为「一条拉不动的滑轨 + 首尾重复的档名」，既无信息量又误导用户以为可切。
+> - **① 单档位不渲染滑轨（`src/renderer/src/components/Composer.tsx` / `src/renderer/src/components/ScheduledView.tsx` / `mobile/src/components/SessionToolbar.tsx`）** —— `EffortSlider` 在 `count <= 1` 时直接返回**无背景、无边框**的小灰字（`py-1 text-[11px] text-ink-faint`）「该模型只有一个思考深度」，不再画星尘能量轨与 Thumb；判据由 `count === 1` 收紧为 `count <= 1`，空值域也不会落进滑轨分支（`steps = max(1, -1)` 的空轨道）。
+> - **② 去掉重复档名刻度** —— 算力仪表盘（`ModelPicker`）与 `EffortPicker` 的 kimi / omp / claude / codex·opencode 四个分支，底部档名行改为**仅 `options.length > 1` 时渲染**；单档位不再多出第二个 `Max`，而弹层标题与底栏触发胶囊仍显示实际档名（所见即所得不变）。
+> - **③ 只改呈现层** —— `resolveEffectiveEffort` 的档位解析、`explicit` 语义与 `sendPromptTo` 下发值均未动；单档模型照旧按该档下发或跟随引擎默认。移动端 `ModelEffortPicker` 仍以 `hasEffort = available.length >= 2` 整块隐藏单档思考区（不显示灰字提示），本次未改其可见性判据。
+> - **关键文件**：`src/renderer/src/components/Composer.tsx`、`src/renderer/src/components/ScheduledView.tsx`、`mobile/src/components/SessionToolbar.tsx`、`scripts/arch-budget-baseline.json`（`Composer.tsx` 分支/字节棘轮 accept，理由「EffortSlider 单档位小灰字及刻度条件展示」）。
+> - **④ 验证** —— `node scripts/hooks-guard.mjs`（1068 文件）、`node scripts/scope-guard.mjs --scope .dev/scope-single-effort.json`、`git diff --check` 通过；定向 `npx vitest run src/renderer/src/effort.test.ts src/renderer/src/store/chatStore.effortsHydration.test.ts` 与 `mobile/src/components/SessionToolbar.{labels,modelPending,subagents}.test.tsx` → **5 文件 / 44 例全绿**；`arch-budget-guard` 对本任务文件无违规，整体红在任务外 `mobile/src/store/remoteStore.ts` 增长（他人未提交改动）；按契约 417 **未跑全量**。**待用户实测**：把 dsh / opencode / codex 切到只有一个思考档的模型并打开算力弹层，应看到「思考深度 Max」+ 一行无底色小灰字，滑轨与底部重复 `Max` 都不再出现；多档模型行为不变。
+> - **行为口诀**：**「一档不给滑轨：灰字说清，档名只说一次」**。
+>
+> 最后更新：2026-11-08（**思考深度单档位显示收口** —— 单档不渲染滑轨 · 无背景小灰字 · 去掉重复档名刻度 · 定向 44 例全绿，待用户实测）
+
 > 🆕 **2026-11-08 追加（用量自动合并渠道归因与计费口径补齐 —— 在途/台账保留 wb/g 渠道 · Claude 别名解析 · 嵌套 WB 与冒号渠道 · 原始分段费率优先 · `:free/:max` 不再误配 Pro，功能设计遗漏收口，契约 216 补强，详见 [04-features/04-16-usage-stats.md](04-features/04-16-usage-stats.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附用量页截图反馈「今天用 wb/g:deepseek-flash，怎么计入的是 deepseek 官方渠道」。核对确认属**功能设计遗漏**：自动合并的渠道身份只按「归一后的计费键 + 少量显式前缀」规划，读侧又在聚合前把 `model` 归一覆盖、丢掉 `display`；Claude 在途检查点只有 `sonnet` 别名；嵌套 WB 冒号形态、用户自定义分段费率与 `:free/:max` 变体也未覆盖。落地：
 > - **① 原始身份贯穿（`src/main/engine/SessionManager.ts`）** —— 回退/删除/直连/检查点四类台账不再预归一覆盖 `model`；`rowSegments` 对行级与分段 `display` 先解析 Claude 别名、再剥 `[1M]`；`turnUsageCosts` 显式保留原始 `display`。
 > - **② 渠道规则（`src/main/usage/usageGrouping.ts`）** —— 渠道判断改为按 `display`；补嵌套 `wb:g:` / `wb:cn:` 与通用冒号 fallback；裸 `deepseek-*` / `cantus` 规则不再吞其它供应商；`kimi` / `google-antigravity` 冒号与斜杠同桶同名。
