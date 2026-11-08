@@ -1,15 +1,20 @@
 /**
  * ThinkingBlock — 思考块叶子（自 `MessageItem.tsx` 逐字搬出）。
  *
- * 无边框。流式中：图标 + `activity-text` 双层流光 "Thinking"，正文默认展开限高
- * 5 行自动滚底（无滚动条，向上卷入顶部时文字渐隐柔化、无块状阴影）；结束后自动折叠成
- * "Thought for Ns"，点击展开全文。也作为 Explore 组内的 Thought 明细行复用（MessageList）。
+ * 无边框。**默认单行锁高（含流式）**：图标 + `activity-text` 双层流光 "Thinking"
+ * + 同行单行实时预览（段落首行步进 / 在写短句兜底，右缘 48px 渐隐）；结束后同行
+ * 换成 "Thought for Ns" + 首行微摘要，**高度不变（ΔH = 0）**，不做「自动展开 5 行
+ * 再自动收起」的风箱式抽动（与 deepseek-harness `ReasoningRow` 同构）。
+ * 用户点击才展开完整正文（限高 5 行自动滚底 / 终态 288px），且用户展开后不随
+ * 流式结束自动合拢。也作为 Explore 组内的 Thought 明细行复用（MessageList）。
  */
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 import { Brain, ChevronDown, ChevronRight } from 'lucide-react';
 
 import { fmtElapsed as fmtDuration } from '@shared/format';
+import { TEXT_RIGHT_FADE_MASK } from '@shared/fadeMasks';
+import { thinkingPreview } from '@shared/thinkingPreview';
 
 import { RowIconSlot } from '../../RowIconSlot';
 import { ThinkingRevealWindow } from '../../ThinkingRevealWindow';
@@ -32,12 +37,12 @@ export function ThinkingBlock({
   onExpandedChange?: (open: boolean) => void;
 }): JSX.Element {
   const controlled = expanded !== undefined;
-  // 用户点击覆盖默认态；流式结束时复位 null → 自动折叠。
+  // 默认一律折叠（含流式中）；用户点击展开/收起，展开后不随流式结束自动合拢
+  // （旧行为「结束复位 userOpen → 自动折叠」会打断用户正在阅读的正文）。
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  useEffect(() => {
-    if (!streaming && !controlled) setUserOpen(null);
-  }, [streaming, controlled]);
-  const open = controlled ? expanded : userOpen ?? streaming;
+  const open = controlled ? expanded : userOpen ?? false;
+  // 同行单行预览（双端单源）：折叠态才显示；展开后正文取代预览。
+  const preview = useMemo(() => (open ? '' : thinkingPreview(text, streaming)), [open, text, streaming]);
 
   // 流式中每秒走表；结束后用 store 定格的 durationMs（历史消息可能没有）。
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -59,6 +64,15 @@ export function ThinkingBlock({
         ) : (
           <span className="text-ink-soft transition group-hover:text-ink">
             Thought{elapsed != null && elapsed > 0 ? ` for ${fmtDuration(elapsed)}` : ''}
+          </span>
+        )}
+        {preview && (
+          <span
+            data-thinking-preview
+            className="min-w-0 flex-1 truncate text-ink-faint"
+            style={streaming ? { WebkitMaskImage: TEXT_RIGHT_FADE_MASK, maskImage: TEXT_RIGHT_FADE_MASK } : undefined}
+          >
+            {preview}
           </span>
         )}
         {!streaming &&

@@ -75,7 +75,7 @@ export function ThinkingRevealWindow({
   };
 
   return (
-    <div className={`ml-[6px] mt-1.5 border-l-2 border-line pl-3.5 ${className}`.trim()}>
+    <div data-thinking-body className={`ml-[6px] mt-1.5 border-l-2 border-line pl-3.5 ${className}`.trim()}>
       {/* 滚动视窗：向上卷入顶部时以柔和文字渐隐遮罩柔化，避免半截字硬切
           （低浓度 + 宽羽化带，不产生生硬暗带）；不加块状阴影层。 */}
       <div

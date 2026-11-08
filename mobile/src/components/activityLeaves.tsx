@@ -10,10 +10,12 @@
  * TurnParts 保留同名 re-export 维持公开面（契约 202）。
  */
 
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { agentMessageDetail, toolLabel } from '@shared/turnFold';
 import { fmtDurationShort } from '@shared/format';
+import { TEXT_RIGHT_FADE_MASK } from '@shared/fadeMasks';
+import { thinkingPreview } from '@shared/thinkingPreview';
 import type { RemoteMessage } from '../rpc/protocol';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useT } from '../i18n';
@@ -196,12 +198,14 @@ export function Collapsible({ open, children }: { open: boolean; children: React
   );
 }
 
-/** 思考块 — 手机端默认折叠（含流式中）：思考流不经实时通道（thinking.delta 只
+/** 思考块 — 默认单行锁高（含流式中）：思考流不经实时通道（thinking.delta 只
  *  触发节流 invalidate 由 refetch 分段拉取），自动展开只能看到「一大段→停顿→
  *  又一大段」的跳动，且思考链长、流式阅读价值低 —— 折叠态 = 状态行（Thinking
- *  流光 + 秒表），用户点击才展开查看（opt-in，展开后流式自动贴底）；结束自动
- *  折叠成 "Thought for Ns"。与组内 ThinkRow 的点击展开行为全端一致。
- *  用户点击覆盖默认态，流式结束复位 null 触发自动折叠。 */
+ *  流光 + 秒表 + **同行单行实时预览**：段落首行步进 / 在写短句兜底，右缘 48px
+ *  渐隐），用户点击才展开查看（opt-in，展开后流式自动贴底）；结束后同行换成
+ *  "Thought for Ns" + 首行微摘要，**高度不变（ΔH = 0）**。与组内 ThinkRow、桌面
+ *  ThinkingBlock、deepseek-harness ReasoningRow 的点击展开行为全端一致。
+ *  用户点击覆盖默认态，展开后不随流式结束自动合拢（不打断阅读现场）。 */
 export function ThinkingBlock({
   msg,
   expanded,
@@ -215,11 +219,10 @@ export function ThinkingBlock({
   const { text, streaming, createdAt, durationMs } = msg;
   const controlled = expanded !== undefined;
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  useEffect(() => {
-    if (!streaming && !controlled) setUserOpen(null);
-  }, [streaming, controlled]);
-  // 默认一律折叠（含流式中）；用户点击展开/收起。
+  // 默认一律折叠（含流式中）；用户点击展开/收起，展开后不随流式结束复位。
   const open = controlled ? expanded : userOpen ?? false;
+  // 同行单行预览（双端单源）：折叠态才显示；展开后正文取代预览。
+  const preview = useMemo(() => (open ? '' : thinkingPreview(text ?? '', streaming === true)), [open, text, streaming]);
 
   // 流式中每秒走表；结束后用定格的 durationMs
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -249,6 +252,18 @@ export function ThinkingBlock({
           </span>
         ) : (
           <span style={{ color: 'var(--ink-soft)' }}>Thought{elapsed != null && elapsed > 0 ? ` for ${fmtDurationShort(elapsed)}` : ''}</span>
+        )}
+        {preview && (
+          <span
+            data-thinking-preview
+            className="min-w-0 flex-1 truncate"
+            style={{
+              color: 'var(--ink-faint)',
+              ...(streaming ? { WebkitMaskImage: TEXT_RIGHT_FADE_MASK, maskImage: TEXT_RIGHT_FADE_MASK } : {}),
+            }}
+          >
+            {preview}
+          </span>
         )}
         {!!text && (
           <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
@@ -655,6 +670,8 @@ export function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessa
   const running = msg.streaming;
   const hasText = !!msg.text;
   const verb = running ? 'Thinking' : `Thought${msg.durationMs ? ` for ${fmtDurationShort(msg.durationMs)}` : ''}`;
+  // 同行单行预览（双端单源）：行高恒 20px，流式结束只换文案不换高度（ΔH = 0）。
+  const preview = useMemo(() => (expanded ? '' : thinkingPreview(msg.text ?? '', msg.streaming === true)), [expanded, msg]);
   return (
     <>
       <button
@@ -675,6 +692,18 @@ export function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessa
         <span className={`shrink-0 text-[12px] leading-[20px] ${running ? 'activity-text font-medium' : ''}`} data-text={verb} style={{ color: running ? undefined : 'var(--ink-soft)' }}>
           {verb}
         </span>
+        {preview && (
+          <span
+            data-thinking-preview
+            className="min-w-0 flex-1 truncate text-[12px] leading-[20px]"
+            style={{
+              color: 'var(--ink-faint)',
+              ...(running ? { WebkitMaskImage: TEXT_RIGHT_FADE_MASK, maskImage: TEXT_RIGHT_FADE_MASK } : {}),
+            }}
+          >
+            {preview}
+          </span>
+        )}
         {hasText && (
           <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
             <Ic name={expanded ? 'chevD' : 'chevR'} size={12} />

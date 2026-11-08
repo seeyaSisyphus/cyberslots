@@ -492,6 +492,7 @@ export function readClaudeAliasModelMap(): Record<string, ClaudeAliasModelMappin
  *  claude 会话的 modelId 存的是别名（sonnet/opus/haiku/fable/default/custom），
  *  而非实际模型名 —— 名单按实际模型名精确匹配时需先解析。 */
 export function resolveClaudeActualModelId(alias: string): string {
+  if (alias !== 'default' && alias !== 'custom' && !CLAUDE_ALIAS_KEYS.some(([name]) => name === alias)) return alias;
   return readClaudeAliasModelMap()[alias]?.actualId ?? alias;
 }
 

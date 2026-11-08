@@ -18,7 +18,7 @@
     "mobile/src/components/TurnParts.tsx": {
       "branches": 506,
       "statements": 582,
-      "bytes": 112845
+      "bytes": 112854
     },
     "mobile/src/pages/SessionPage.tsx": {
       "branches": 1419,
@@ -26,9 +26,9 @@
       "bytes": 364791
     },
     "mobile/src/store/remoteStore.ts": {
-      "branches": 405,
-      "statements": 1379,
-      "bytes": 151372
+      "branches": 409,
+      "statements": 1389,
+      "bytes": 152214
     },
     "src/main/browser/BrowserService.ts": {
       "branches": 644,
@@ -41,9 +41,9 @@
       "bytes": 71188
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2093,
-      "statements": 4808,
-      "bytes": 654196
+      "branches": 2091,
+      "statements": 4802,
+      "bytes": 653687
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 849,
@@ -111,9 +111,9 @@
       "bytes": 108929
     },
     "src/renderer/src/components/Composer.tsx": {
-      "branches": 862,
+      "branches": 866,
       "statements": 1574,
-      "bytes": 216365
+      "bytes": 216628
     },
     "src/renderer/src/components/SettingsView.tsx": {
       "branches": 655,
@@ -5226,6 +5226,22 @@
       "reason": "catalog error 处理正确化；disposed 检查；竞态保护；backoff 前置（P1 修复 + 值得修复问题）"
     },
     {
+      "date": "2026-11-07",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 862,
+        "statements": 1574,
+        "bytes": 216365
+      },
+      "to": {
+        "branches": 866,
+        "statements": 1574,
+        "bytes": 216628
+      },
+      "reason": "EffortSlider 单档位小灰字及刻度条件展示"
+    },
+    {
       "date": "2026-11-08",
       "path": "mobile/src/components/TurnParts.tsx",
       "action": "lower",
@@ -5288,6 +5304,54 @@
         "bytes": 164846
       },
       "reason": "kimi diff preservation: add pendingToolContent cache to fix change list display"
+    },
+    {
+      "date": "2026-11-08",
+      "path": "mobile/src/components/TurnParts.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 506,
+        "statements": 582,
+        "bytes": 112845
+      },
+      "to": {
+        "branches": 506,
+        "statements": 582,
+        "bytes": 112854
+      },
+      "reason": "合并 main 进 cs/1108-fbiw：两侧分别在同一文件上加码，合并后实测高于任一侧基线（TurnParts bytes 112845→112854；remoteStore branches 405→409/statements 1379→1389/bytes 151372→152214），按合并后真实体量记录"
+    },
+    {
+      "date": "2026-11-08",
+      "path": "mobile/src/store/remoteStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 405,
+        "statements": 1379,
+        "bytes": 151372
+      },
+      "to": {
+        "branches": 409,
+        "statements": 1389,
+        "bytes": 152214
+      },
+      "reason": "合并 main 进 cs/1108-fbiw：两侧分别在同一文件上加码，合并后实测高于任一侧基线（TurnParts bytes 112845→112854；remoteStore branches 405→409/statements 1379→1389/bytes 151372→152214），按合并后真实体量记录"
+    },
+    {
+      "date": "2026-11-08",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "lower",
+      "from": {
+        "branches": 2093,
+        "statements": 4808,
+        "bytes": 654196
+      },
+      "to": {
+        "branches": 2091,
+        "statements": 4802,
+        "bytes": 653687
+      },
+      "reason": "实测下降：branches 2093→2091, statements 4808→4802, bytes 654196→653687"
     }
   ],
   "policyHistory": []

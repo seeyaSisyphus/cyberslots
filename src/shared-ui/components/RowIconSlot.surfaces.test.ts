@@ -59,17 +59,17 @@ const SURFACES: readonly Surface[] = [
   },
   {
     label: '移动端 ToolSummary',
-    file: 'mobile/src/components/TurnParts.tsx',
+    file: 'mobile/src/components/ActivityGroup.tsx',
     marker: 'function ToolSummary({',
   },
   {
     label: '移动端 ThinkingBlock',
-    file: 'mobile/src/components/TurnParts.tsx',
+    file: 'mobile/src/components/activityLeaves.tsx',
     marker: 'export function ThinkingBlock({',
   },
   {
     label: '移动端 ToolLine',
-    file: 'mobile/src/components/TurnParts.tsx',
+    file: 'mobile/src/components/activityLeaves.tsx',
     marker: 'export function ToolLine({ msg, repeat, children }',
   },
   {

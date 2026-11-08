@@ -1,5 +1,56 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-11-08 追加（移动端上下文占用事件面补齐 —— `remoteStore.handleEvent` 新增 `usage.update` 分支 · 压缩完成/换模型后 ContextRing 与上下文弹窗同帧刷新 · 与桌面 `chatStore` 同口径，功能设计遗漏补齐，详见 [04-features/04-198-mobile-context-ring-compact.md](04-features/04-198-mobile-context-ring-compact.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附手机端 Kimi 会话截图反馈两处上下文占用异常：①上下文弹窗显示 784.3k（窗口 1.05M），手动触发压缩后压缩卡从 312k 起算，起始水位与弹窗读数未对齐；②压缩完成后上下文弹窗仍停在压缩前占用，未即时刷新。核对确认属**功能设计遗漏（双端事件面收口）**：桌面 `chatStore` 对 `usage.update` 有独立处理（更新 `ui[sessionId].usage` 并清超窗关闭记忆），移动端 `remoteStore.handleEvent` 此前只处理 `session.runtime` 推送、没有 `usage.update` 分支，压缩/换模型等水位变化缺少同口径落点。
+> - **① 补齐 `usage.update` 分支（`mobile/src/store/remoteStore.ts`）** —— `handleEvent` 新增 `case 'usage.update'`：读取 `sessionId` / `used` / `size`，写回 `runtimeBySession[sessionId].usage`；runtime 缓存缺失时跳过（不伪造新快照），`session.runtime` 既有推送链保持不变。
+> - **② 超窗关闭记忆同步清理** —— 写入后调用 `clearCtxOverflowDismissIfResolved(set, get, sid, { used, size })`，与桌面 `chatStore` 的 `usage.update` 处理器及手机端 `session.runtime` / `setRuntime` 同口径；状态解除后下次超窗重新提示。
+> - **关键文件**：`mobile/src/store/remoteStore.ts`。
+> - **③ 验证** —— `npx vitest run mobile/src/store` → **14 文件 / 141 例全绿**（remoteStore 14 个测试套件含 streamEnd / rpcShapeGuard / settingsPush 等）；`mobile/src/store/remoteStore.ts` 无 TypeScript 错误（项目级 `typecheck:mobile` 当前被任务外 antigravity 未完成改动阻断：`engineConfigs.ts` / `rpcHandler.ts` / `engineCapabilities.ts` 等缺 `antigravity` 键）；`arch-budget-guard` 对本文件新增分支报棘轮超基线（branches 409 > 405 / statements 1389 > 1379 / bytes 152214 > 151372），需后续代码会话接受基线或压缩实现。按契约 417 **未跑全量**。**待用户实测**：Kimi 会话手动压缩前后打开上下文弹窗，读数应与压缩卡起止值一致，压缩完成后弹窗即时刷新。
+> - **行为口诀**：**「水位变化有事件，移动端也要落账；压缩前后一个数，弹窗不许停旧值」**。
+>
+> 最后更新：2026-11-08（**移动端上下文占用事件面补齐** —— `usage.update` 分支 · 压缩完成/换模型同帧刷新 · 定向 141 例全绿，待用户实测）
+
+> 🆕 **2026-11-08 追加（思考深度单档位显示收口 —— 单档不再渲染不可用滑轨 · 无背景色块小灰字 · 去掉重复档名刻度，功能设计遗漏补齐，详见 [04-features/04-04-composer.md](04-features/04-04-composer.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附输入框算力弹层截图反馈「当模型只有一个思考深度档位时，dsh 左右两个 max 但没法切换位置，opencode 左侧一个 max 右侧一个跟随默认，codex 等也有类似问题」。核对确认属**功能设计遗漏**：思考深度控件只按「多档可切」规划 —— 滑轨、底部档名刻度与下发值域都假定 `options.length >= 2`，单档模型落进同一模板后表现为「一条拉不动的滑轨 + 首尾重复的档名」，既无信息量又误导用户以为可切。
+> - **① 单档位不渲染滑轨（`src/renderer/src/components/Composer.tsx` / `src/renderer/src/components/ScheduledView.tsx` / `mobile/src/components/SessionToolbar.tsx`）** —— `EffortSlider` 在 `count <= 1` 时直接返回**无背景、无边框**的小灰字（`py-1 text-[11px] text-ink-faint`）「该模型只有一个思考深度」，不再画星尘能量轨与 Thumb；判据由 `count === 1` 收紧为 `count <= 1`，空值域也不会落进滑轨分支（`steps = max(1, -1)` 的空轨道）。
+> - **② 去掉重复档名刻度** —— 算力仪表盘（`ModelPicker`）与 `EffortPicker` 的 kimi / omp / claude / codex·opencode 四个分支，底部档名行改为**仅 `options.length > 1` 时渲染**；单档位不再多出第二个 `Max`，而弹层标题与底栏触发胶囊仍显示实际档名（所见即所得不变）。
+> - **③ 只改呈现层** —— `resolveEffectiveEffort` 的档位解析、`explicit` 语义与 `sendPromptTo` 下发值均未动；单档模型照旧按该档下发或跟随引擎默认。移动端 `ModelEffortPicker` 仍以 `hasEffort = available.length >= 2` 整块隐藏单档思考区（不显示灰字提示），本次未改其可见性判据。
+> - **关键文件**：`src/renderer/src/components/Composer.tsx`、`src/renderer/src/components/ScheduledView.tsx`、`mobile/src/components/SessionToolbar.tsx`、`scripts/arch-budget-baseline.json`（`Composer.tsx` 分支/字节棘轮 accept，理由「EffortSlider 单档位小灰字及刻度条件展示」）。
+> - **④ 验证** —— `node scripts/hooks-guard.mjs`（1068 文件）、`node scripts/scope-guard.mjs --scope .dev/scope-single-effort.json`、`git diff --check` 通过；定向 `npx vitest run src/renderer/src/effort.test.ts src/renderer/src/store/chatStore.effortsHydration.test.ts` 与 `mobile/src/components/SessionToolbar.{labels,modelPending,subagents}.test.tsx` → **5 文件 / 44 例全绿**；`arch-budget-guard` 对本任务文件无违规，整体红在任务外 `mobile/src/store/remoteStore.ts` 增长（他人未提交改动）；按契约 417 **未跑全量**。**待用户实测**：把 dsh / opencode / codex 切到只有一个思考档的模型并打开算力弹层，应看到「思考深度 Max」+ 一行无底色小灰字，滑轨与底部重复 `Max` 都不再出现；多档模型行为不变。
+> - **行为口诀**：**「一档不给滑轨：灰字说清，档名只说一次」**。
+>
+> 最后更新：2026-11-08（**思考深度单档位显示收口** —— 单档不渲染滑轨 · 无背景小灰字 · 去掉重复档名刻度 · 定向 44 例全绿，待用户实测）
+
+> 🆕 **2026-11-08 追加（用量自动合并渠道归因与计费口径补齐 —— 在途/台账保留 wb/g 渠道 · Claude 别名解析 · 嵌套 WB 与冒号渠道 · 原始分段费率优先 · `:free/:max` 不再误配 Pro，功能设计遗漏收口，契约 216 补强，详见 [04-features/04-16-usage-stats.md](04-features/04-16-usage-stats.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附用量页截图反馈「今天用 wb/g:deepseek-flash，怎么计入的是 deepseek 官方渠道」。核对确认属**功能设计遗漏**：自动合并的渠道身份只按「归一后的计费键 + 少量显式前缀」规划，读侧又在聚合前把 `model` 归一覆盖、丢掉 `display`；Claude 在途检查点只有 `sonnet` 别名；嵌套 WB 冒号形态、用户自定义分段费率与 `:free/:max` 变体也未覆盖。落地：
+> - **① 原始身份贯穿（`src/main/engine/SessionManager.ts`）** —— 回退/删除/直连/检查点四类台账不再预归一覆盖 `model`；`rowSegments` 对行级与分段 `display` 先解析 Claude 别名、再剥 `[1M]`；`turnUsageCosts` 显式保留原始 `display`。
+> - **② 渠道规则（`src/main/usage/usageGrouping.ts`）** —— 渠道判断改为按 `display`；补嵌套 `wb:g:` / `wb:cn:` 与通用冒号 fallback；裸 `deepseek-*` / `cantus` 规则不再吞其它供应商；`kimi` / `google-antigravity` 冒号与斜杠同桶同名。
+> - **③ 费率（`src/main/usage/pricing.ts` / `src/main/race/RaceManager.ts` / `src/shared/modelName.ts`）** —— 原始 `display` 分段链优先于归一裸名（全局 / 会话 / 单回合 / 赛马四出口），支持 `[1M]` 存量用户键；逐层剥网关、深度按分段数；`:free/:max` / 窗口变体只精确匹配，不再被短前缀误配到 Pro；非 Claude 别名不再重复读取配置。
+> - **关键文件**：`src/main/engine/SessionManager.ts`、`src/main/usage/usageGrouping.ts`、`src/main/usage/pricing.ts`、`src/main/race/RaceManager.ts`、`src/shared/modelName.ts`、`src/main/engine/claude/resolveClaude.ts` 及对应 6 个测试文件。
+> - **④ 验证** —— 相关 **196 例全绿**（含在途→完成、四来源、四计费出口、真实费率表反例；新增反例均先红后绿）；两轮子代理复审无 P0/P1/P2；`typecheck:node` / `typecheck:mobile` / `typecheck:tests` 与 web TypeScript 本体通过。全量套件 15461 通过 / 33 失败均为任务外移动端改动与未跟踪包；完整 typecheck / lint 仍被任务外 `mobile/src/store/remoteStore.ts` 架构棘轮与 `SessionToolbar.tsx` 未使用变量阻断。**待用户实测（须重启应用）**：WB 回合进行中与完成后均显示 `wb/g:deepseek-flash`、不再另立 DeepSeek 官方行；Token / 费用合计不变；配置 `wb/g:` 专属费率时按定制价计算。
+> - **行为口诀**：**「原始名保渠道，裸名查费率；先分段后裸名，变体只精确匹配」**。
+>
+> 最后更新：2026-11-08（**用量自动合并渠道归因与计费口径补齐** —— 在途/台账保留 WB 渠道 · Claude 别名与嵌套冒号识别 · 原始分段费率优先 · 变体不再误配 Pro · 相关 196 例全绿，待用户实测）
+
+> 🆕 **2026-11-08 追加（kimi-code 2.5.0 基准化 —— 移除 2.4 及以下 KAP 兼容 · 旧版明确 unsupported · subscribe_v2 + transcript + interaction 单栈，协议代际收口，契约 505 修订，详见 [04-features/04-26-kimi-kap.md](04-features/04-26-kimi-kap.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户确认 kimi-code 2.5.0 已发布，要求以其为最低基准并删除旧版本兼容。原实现按 2.4.x/2.5 双代际规划，保留 2.4.1 v2 ack 失败静默降级 legacy、2.4.0 transcript probe、legacy subscribe/旧 approvals/questions、`lastSeq/epoch` 游标与 `pullApprovals/pullQuestions`；2.5 stable 成为基准后这些路径既无收益，又会在 meta 缺失时半启动或静默重连。落地：
+> - **① 版本闸门（`kapWireProtocol.ts`）** —— `KAP_MIN_VERSION = '2.5.0'`；`/meta.server_version` < 2.5.0 → `unsupported`，启动/重连直接报升级错误；`server_hello.max_event_buffer_size` 是 2.4 及以下专有负信号，出现即拒绝；`unknown` 仍是显式未决态，不猜测旧版本、不静默发 legacy。
+> - **② 订阅收口（`kapCommon.ts` / `KimiKapAdapter.ts`）** —— 只发 `subscribe_v2`；ack 按请求 id 关联（`client_hello` ack 不再误当订阅回执），2s 无响应重发一次后显式 error，`code:1` 直接拒绝；删除 legacy subscribe/游标/resync/2.4.0 probe/fallback。
+> - **③ 交互与投影收口** —— interaction 应答只走 `POST /sessions/{id}/interactions/{id}`；删除旧 `event.approval.*` / `event.question.*`、`pullApprovals/pullQuestions`；transcript 信封去掉顶层 seq/epoch/volatile；子代理策略删除旧引擎分支，工具卡不再保留 legacy 4000 截断；换代 drain 同时清计数与 rail 明细（契约 506）。
+> - **关键文件**：`src/main/engine/kimi/kapWireProtocol.ts`、`kapCommon.ts`、`KimiKapAdapter.ts`、`kapInteractionResponder.ts`、`kapSubagentPolicy.ts`、`kapToolView.ts`、`kapTranscriptTypes.ts` 及测试；`test/conformance/capability.anchors.test.ts` 的 kimi 自由文本锚点改走 interaction 帧。
+> - **④ 验证** —— `npx vitest run src/main/engine/kimi` **15 文件 / 379 例全绿**；`test/conformance/capability.anchors.test.ts` **127 例全绿**；`npm run typecheck` 全链通过；`lint-guard` 148/148；`arch-budget` adapter 639 branches / 1434 statements / 163509 bytes，低于基线。按契约 417 **未跑全量**。**待用户实测**：本机 kimi 2.5.0 新建/恢复会话，transcript 正文/工具/usage/子代理正常；把 CLI 换回 2.4 时应看到明确升级错误而不是静默 legacy。
+> - **行为口诀**：**「2.5 是底线，旧版直接拒；订阅只发 v2，交互只走 interaction；ack 认请求 id，换代明细同清」**。
+>
+> 最后更新：2026-11-08（**kimi-code 2.5.0 基准化** —— 删除 2.4 及以下 legacy 兼容 · 旧版明确 unsupported · 订阅/交互单栈 · 定向 379 + 127 例全绿，待用户实测）
+
+> 🆕 **2026-11-08 追加（思考行单行锁高与同行实时预览 —— 思考收放零跳变 · 双端同构 · 段落首行步进 + 在写短句兜底，功能设计遗漏收口，借鉴 deepseek-harness `ReasoningRow`，详见 [04-features/04-03-conversation.md](04-features/04-03-conversation.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：上一轮「活动组流尾驻留」落地后，用户继续反馈「思考过程结束后折叠起来还会引起画面位置跳变」。核对确认属**功能设计遗漏**——思考行把「流式可读」实现成「自动展开 5 行正文 → 结束后自动收起」，未规划零高度差展示。桌面三条路径：①活动窗内轮间思考每次流式开始解除 3 行定高、挂出约 126px 正文，结束单帧卸载，活动窗在 60px↔186px 之间风箱式抽动；②回合开场独立思考被首个工具拉进组时整棵卸载，单帧瞬跌约 80~100px；③独立思考结束进正文时阻尼收起仍上移约 126px。手机端虽默认全折叠无跳变，但只显示光秃秃 `Thinking`，看不出模型在想什么。
+> - **① 共享预览提取（新增 `src/shared/thinkingPreview.ts`）** —— `thinkingPreview(text, streaming)` 为双端唯一真源：流式 = 最新一个「首行已换行」的段落首行（章节标题稳态步进，同段内文不翻页），首行未换行 / 一段到底时回退「当前在写短句」（按 `。！？!?；;` 切段，**刻意不含 ASCII `.`** 防文件路径 / 版本号被切碎）；结算后 = 首行微摘要。先过 `stripThinkTagResidue`，再剥行首标题 / 列表 / 引用符与 `**`、压平空白。注册 `check-reuse.mjs` REPEAT_DENYLIST 防端内复制。
+> - **② 双端思考行默认单行锁高** —— 桌面 `stream/leaves/ThinkingBlock.tsx` 默认 `open = false`（含流式）；`MessageList.tsx` 的 `ActivityPreview` 删除 `autoOpenId`，活动窗内只有用户点击（`thinkOverrides`）才展开，`CompactRow` 同行出预览。移动端 `activityLeaves.tsx` 的 `ThinkingBlock` / `ThinkRow` 同样同行预览。展开状态不再由流式状态驱动，活动窗行高恒 20px，思考开始 / 结束 `ΔH = 0`。
+> - **③ 同行预览视觉（`@shared/fadeMasks` 新增 `TEXT_RIGHT_FADE_MASK`）** —— 流式预览右缘 48px 渐隐（不用跳动省略号）；终态 `truncate`；展开后预览让位正文。预览与正文分别以 `data-thinking-preview` / `data-thinking-body` 作为回归锚点（后者加在 shared-ui `ThinkingRevealWindow` 外层）。
+> - **④ 用户展开不随流式结束收起** —— 双端删除「`!streaming` 复位 `userOpen`」逻辑：用户点开阅读的正文在思考结束后保持展开，不再打断阅读现场。
+> - **⑤ 顺带修复存量守卫漂移（`src/shared-ui/components/RowIconSlot.surfaces.test.ts`）** —— 移动端 ToolSummary / ThinkingBlock / ToolLine 三处锚点仍指向上一轮已抽空的 `TurnParts.tsx`（HEAD 即红），改指 `ActivityGroup.tsx` / `activityLeaves.tsx`，契约 511 守卫恢复覆盖真实实现。
+> - **关键文件**：`src/shared/thinkingPreview.ts`、`src/shared/fadeMasks.ts`、`src/shared-ui/components/ThinkingRevealWindow.tsx`、`src/renderer/src/components/stream/leaves/ThinkingBlock.tsx`、`src/renderer/src/components/MessageList.tsx`、`mobile/src/components/activityLeaves.tsx`、`scripts/check-reuse.mjs` 及双端 5 个测试套件。
+> - **⑥ 验证** —— 定向 27 文件 / **233 例全绿**；契约 203 可失败性自检：恢复流式自动展开 → 桌面 2 例红；恢复流式结束复位展开态 → 1 例红（首轮被 `<Collapsible>` 离场动画掩盖，已补「推进 300ms 再断言」）；废掉共享提取 → 共享 + 移动 5 例红。`tsc` web + mobile 双配置干净；`check-reuse` + `--selftest`、`arch-budget-guard`、`airspace-guard`、`ui-guard`（U6 曾抓 truncate+overflow 混用，已拆类名）、`oxlint` 通过；`scope:check` 13 个改动全部在允许面内。按契约 417 **未跑全量**。**待用户实测**：桌面发起需 4~10 次连续工具的任务，间隙期活动窗不再伸缩、上方提问气泡不位移，思考行右侧可见当前推理短句；开场思考并入首个工具组不再瞬跌；流式中点开正文后结束不被合上；390px 视口与 SideChat / 赛马泳道同构。
+> - **行为口诀**：**「思考锁一行，预览同一行；结束只换字，展开不再收」**。
+>
+> 最后更新：2026-11-08（**思考行单行锁高与同行实时预览** —— 思考收放零跳变 · 段落首行步进 + 在写短句兜底 · 双端同构 · 定向 233 例全绿，待用户实测）
+
 > 🆕 **2026-11-06 追加（dsh 宿主父死清理与换代互斥 —— 主进程异常退出不留孤儿 dsh web · 旧写句柄释放后才允许新宿主 · 会话恢复不再撞 session/writer-held，功能设计遗漏补齐，详见 [04-features/04-47-dsh-engine.md](04-features/04-47-dsh-engine.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附手机端截图反馈 dsh 会话发送持续报 `session "…" is already owned by an active write handle`。核对本机日志确认属**功能设计遗漏**：dsh 宿主生命周期只规划了「应用正常退出时树杀」，漏了主进程崩溃/热重启后子进程的自清理；2026-11-05 21:23 启动的 dsh web 未随主进程退出，21:42 新主进程又启动第二个宿主，旧宿主继续持有会话写句柄，新宿主恢复同一会话即被 `session/writer-held` 拒绝。落地：
 > - **① 父死看门狗（新增 `src/main/engine/dsh/dshParentWatchdog.ts`）** —— 托管 spawn 时同时拉起独立看门狗：stdin 断链为主信号、5s 父/子 pid 探活兜底；POSIX 对独立进程组先 SIGTERM、3s 后 SIGKILL，Windows 走 `taskkill /T /F`。
 > - **② 宿主生命周期收口（`src/main/engine/dsh/DshServerHost.ts`）** —— dsh web 改为独立进程组；正常 stop / 启动失败统一停看门狗并树杀；换代 `ensure` 先等旧进程真正退出（10s 上限），仍未退出则拒绝启动新宿主并给可重试错误，绝不让两个宿主并行接管同一会话。

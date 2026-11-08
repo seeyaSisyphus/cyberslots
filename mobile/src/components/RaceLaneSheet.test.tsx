@@ -254,7 +254,9 @@ describe("RaceLaneSheet 执行过程渲染", () => {
     expect(r.host.textContent ?? "").toContain("Running");
     expect(r.host.textContent ?? "").toContain("Thinking");
     expect(r.host.textContent ?? "").toContain("Bash");
-    expect(r.host.textContent ?? "").not.toContain("Let me search common dev directories.");
+    // 思考默认单行锁高：完整正文不自动展开，同行预览展示主题（ΔH = 0）。
+    expect(r.host.querySelector("[data-thinking-body]")).toBeNull();
+    expect(r.host.querySelector("[data-thinking-preview]")?.textContent).toContain("Let me search common dev directories.");
     const thinkBtn = Array.from(r.host.querySelectorAll("button")).find((b) =>
       (b.textContent ?? "").includes("Thinking"),
     );

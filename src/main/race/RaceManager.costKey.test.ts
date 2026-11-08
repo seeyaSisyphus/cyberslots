@@ -104,11 +104,14 @@ describe('赛马费用计费键（费率表按裸模型名建键）', () => {
     }
   });
 
-  it('归一结果符合预期（供应商分段剥离，模型名本体保留）', () => {
+  it('归一结果符合预期（供应商分段剥离，模型名与变体后缀保留）', () => {
     expect(SessionManager.normalizeModelName('wb/g:deepseek-flash')).toBe('deepseek-flash');
     expect(SessionManager.normalizeModelName('workbuddy/cn:deepseek-v4.1-flash')).toBe('deepseek-v4.1-flash');
     expect(SessionManager.normalizeModelName('trae/glm-5.3')).toBe('glm-5.3');
     expect(SessionManager.normalizeModelName('trae/kimi-k3')).toBe('kimi-k3');
+    expect(SessionManager.normalizeModelName('deepseek-flash:free')).toBe('deepseek-flash:free');
+    expect(SessionManager.normalizeModelName('deepseek-v4.1-flash:max')).toBe('deepseek-v4.1-flash:max');
+    expect(SessionManager.normalizeModelName('cantus:1m')).toBe('cantus:1m');
   });
 
   it('★ claude 别名槽位靠 resolvedModel 归一 —— 会话 meta 只有 `sonnet` 查不到表', () => {
@@ -221,6 +224,16 @@ describe('RaceManager 角色回合费用出口（端到端）', () => {
       const cost = await settleCostFor('stealth/union-alpha');
       expect(cost).toBeDefined();
       expect(cost).toBeGreaterThan(0);
+    } finally {
+      setUserPricing([]);
+    }
+  }, 60_000);
+
+  it('★ WB 分段自定义费率优先于裸名内置费率（真实赛马出口）', async () => {
+    setUserPricing([{ model: 'wb/g:deepseek-flash', input: 100, output: 200, cacheRead: 10, currency: 'cny' }]);
+    try {
+      const cost = await settleCostFor('wb/g:deepseek-flash', 'wb/g:deepseek-flash[1M]');
+      expect(cost).toBeCloseTo(102 / 7.2, 12);
     } finally {
       setUserPricing([]);
     }

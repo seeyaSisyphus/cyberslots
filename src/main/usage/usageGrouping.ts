@@ -19,7 +19,7 @@
  */
 
 import type { PricingEntry } from '@shared/types';
-import { stripGatewayChain, stripGatewaySegments, stripModelTierSuffix } from '@shared/modelName';
+import { isModelVariantSuffix, stripGatewayChain, stripGatewaySegments, stripModelTierSuffix } from '@shared/modelName';
 
 import { pricingFingerprint } from './pricing';
 
@@ -43,23 +43,25 @@ interface FamilyRule {
  *   `deepseek-official/wb/g:deepseek-flash` 实际是 WorkBuddy 国际（用户裁决）；
  * - `qoder/` / `trae/` 等显式前缀排在 `cantus` 家族规则之前 —— `trae/cantus`
  *   归 trae，只有裸 `cantus`（无前缀）才落到 qoder；
- * - 裸 `deepseek-*` 归 DS 官方（与 `deepseek-official/*` 同组，避免同名两行）。
+ * - 裸 `deepseek-*` 与 `deepseek(-official)/deepseek-*` 同归 DS 官方；
+ *   其它供应商前缀必须走各自渠道，不能经归一裸名反推成官方。
  */
 const CHANNEL_RULES: readonly ChannelRule[] = [
   { field: 'display', re: /(?:^|\/)(?:workbuddy|wb)\/(?:g|global):/i, channel: 'workbuddy-intl' },
+  { field: 'display', re: /(?:^|\/)(?:workbuddy|wb):(?:g|global):/i, channel: 'workbuddy-intl' },
   { field: 'display', re: /(?:^|\/)(?:workbuddy|wb)\/cn:/i, channel: 'workbuddy-cn' },
+  { field: 'display', re: /(?:^|\/)(?:workbuddy|wb):cn:/i, channel: 'workbuddy-cn' },
   { field: 'display', re: /^wb:/i, channel: 'workbuddy-intl' },
   { field: 'display', re: /(?:^|\/)wb\//i, channel: 'workbuddy-intl' },
   { field: 'display', re: /^qoder\//i, channel: 'qoder' },
   { field: 'display', re: /^trae\//i, channel: 'trae' },
-  { field: 'display', re: /^google-antigravity\//i, channel: 'antigravity' },
-  { field: 'display', re: /^kimi\//i, channel: 'kimi-official' },
+  { field: 'display', re: /^google-antigravity[/:]/i, channel: 'antigravity' },
+  { field: 'display', re: /^kimi[/:]/i, channel: 'kimi-official' },
   { field: 'display', re: /^k3\.1[- ]?pro/i, channel: 'kimi-official' },
-  { field: 'billingKey', re: /^cantus\b/i, channel: 'qoder' },
-  // 裸 `deepseek-*` 与 `deepseek-official/deepseek-*` 同归官方（避免同名两行）；
-  // 刻意不写 `^deepseek-official/` 的 display 规则 —— 否则该前缀下的**非 deepseek
-  // 模型**也会拿到空前缀，与裸名撞出重复 label（渠道 fallback 会给它带前缀）。
-  { field: 'billingKey', re: /^deepseek-/i, channel: 'deepseek-official' },
+  { field: 'display', re: /^cantus\b/i, channel: 'qoder' },
+  // 同时限定供应商与 deepseek 家族：`deepseek-official/claude-*` 仍走 fallback，
+  // 不会拿到官方的空前缀并与裸 claude 名撞 label。
+  { field: 'display', re: /^(?:(?:deepseek-official|deepseek)[/:])?deepseek-(?!official[/:])/i, channel: 'deepseek-official' },
 ];
 
 /** 家族规则（有序，首条命中）。 */
@@ -90,12 +92,19 @@ const FAMILY_LABEL: Readonly<Record<string, string>> = {
   'gemini-4-argon': 'gemini 4 argon',
 };
 
-/** 通用 fallback：display 首段即渠道（`opencode/foo` → opencode）。 */
+/** 通用 fallback：display 的供应商首段即渠道（`opencode/foo` / `openrouter:foo`）。
+ *  冒号首段含数字时不当供应商（`qwen3.8-27b:free` 是模型 + 变体）。 */
 function fallbackChannel(display: string): { channel: string; prefix: string } {
-  const slash = display.indexOf('/');
+  const source = stripModelTierSuffix(display);
+  const slash = source.indexOf('/');
   if (slash > 0) {
-    const seg = display.slice(0, slash).trim().toLowerCase();
+    const seg = source.slice(0, slash).trim().toLowerCase();
     if (seg) return { channel: seg, prefix: `${seg}/` };
+  }
+  const colon = source.indexOf(':');
+  if (colon > 0 && !isModelVariantSuffix(source.slice(source.lastIndexOf(':') + 1))) {
+    const seg = source.slice(0, colon).trim().toLowerCase();
+    if (seg && !/\d/.test(seg)) return { channel: seg, prefix: `${seg}/` };
   }
   return { channel: '', prefix: '' };
 }

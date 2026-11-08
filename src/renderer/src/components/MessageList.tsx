@@ -20,7 +20,8 @@ import { ChevronDown, ChevronRight, Telescope, TerminalSquare } from 'lucide-rea
 import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
 import { fmtDurationShort, fmtElapsed } from '@shared/format';
 import { toolGroupSummary } from '@shared/turnFold';
-import { WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
+import { TEXT_RIGHT_FADE_MASK, WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
+import { thinkingPreview } from '@shared/thinkingPreview';
 import { summarizeTurnMetrics, type TurnMetrics } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
 import MessageItem, { Collapsible, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine } from './MessageItem';
@@ -580,12 +581,11 @@ function ActivityPreview({
 }): JSX.Element {
   // 被点开的思考正文内联插到该 Thinking 行正下方（手风琴），视窗解除
   // 定高/遮罩让出空间——用户主动展开，允许的高度变化。
-  // 桌面端默认：流式思考自动展开；用户点击仅覆盖被点的那一条；流式结束且
-  // 无用户操作时自动收起（与独立 ThinkingBlock 行为对齐）。多条思考可同时
-  // 展开（历史手动展开 + 最新流式自动展开互不挤占）。展开状态由 ToolGroup
-  // 持有，避免窗口开合卸载本组件时丢失。
-  const autoOpenId = [...entries].reverse().find((e) => e.kind === 'thinking' && e.streaming)?.id ?? null;
-  const isThinkOpen = (id: string): boolean => thinkOverrides[id] ?? (id === autoOpenId);
+  // 双端与 deepseek-harness 同构：思考默认**单行锁高（含流式）**，同行展示实时预览 /
+  // 首行微摘要，不再自动展开再自动收起（那是活动窗 ±126px 风箱式抽动的根因）。
+  // 只有用户点击才展开（thinkOverrides），且流式结束不自动合拢用户展开的正文；
+  // 多条手动展开可同时存在。展开状态由 ToolGroup 持有，避免窗口开合卸载丢失。
+  const isThinkOpen = (id: string): boolean => thinkOverrides[id] === true;
   const toggleThink = (id: string): void => onThinkOverride(id, !isThinkOpen(id));
   // 视窗行数封顶 3 行；底部行严格 = 最新条目。展开的思考行若在窗口内，
   // 解除定高让正文落地；**窗口本身不回挂更早的行**。
@@ -692,6 +692,11 @@ function CompactRow({
   expanded?: boolean;
   onToggle?: () => void;
 }): JSX.Element {
+  // 思考行同行预览（单源 @shared/thinkingPreview）；非思考行恒为空串、不渲染预览槽位。
+  const thinkPreview = useMemo(
+    () => (entry.kind === 'thinking' ? thinkingPreview(entry.text ?? '', entry.streaming === true) : ''),
+    [entry],
+  );
   if (entry.kind === 'thinking') {
     const running = entry.streaming;
     const hasText = !!entry.text;
@@ -710,6 +715,17 @@ function CompactRow({
           <span className={`h-[12px] w-[3px] shrink-0 rounded-full ${running ? 'bg-accent tool-tick-run' : 'bg-ink-faint/50'}`} />
         </RowIconSlot>
         <span className={`shrink-0 text-[12px] leading-[20px] ${running ? 'activity-text font-medium' : 'text-ink-soft'}`} data-text={verb}>{verb}</span>
+        {/* 同行单行预览：流式 = 段落首行步进 / 在写短句 + 右缘渐隐；终态 = 首行微摘要。
+            行高恒 20px，流式结束只换文案不换高度（ΔH = 0）。 */}
+        {!expanded && hasText && thinkPreview && (
+          <span
+            data-thinking-preview
+            className="min-w-0 flex-1 truncate text-[12px] leading-[20px] text-ink-faint"
+            style={running ? { WebkitMaskImage: TEXT_RIGHT_FADE_MASK, maskImage: TEXT_RIGHT_FADE_MASK } : undefined}
+          >
+            {thinkPreview}
+          </span>
+        )}
         {hasText &&
           (expanded ? (
             <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />

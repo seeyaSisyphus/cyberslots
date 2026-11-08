@@ -1417,13 +1417,11 @@ function EffortSlider({ index, count, onSelect, value }: { index: number; count:
   const [isDragging, setIsDragging] = useState(false);
 
   // 单档位：不渲染滑轨，显示灰色提示文字
-  if (count === 1) {
+  if (count <= 1) {
     return (
-      <div className="mt-3 rounded-lg border border-line bg-bg-hover px-3 py-2">
-        <p className="text-[11px] text-ink-faint">
-          该模型只有一个思考深度{value ?? ''}
-        </p>
-      </div>
+      <p className="py-1 text-[11px] text-ink-faint">
+        该模型只有一个思考深度
+      </p>
     );
   }
 

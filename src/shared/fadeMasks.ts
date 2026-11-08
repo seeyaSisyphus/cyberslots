@@ -25,3 +25,10 @@ export const BODY_TOP_FADE_MASK =
  * 用途 = 工具活动窗折叠态（工具行 / 思考行）尾部窗口。
  */
 export const WINDOW_TOP_FADE_MASK = 'linear-gradient(to bottom, transparent 0, #000 22px)';
+
+/**
+ * 单行文本右缘渐隐：末尾 48px 内由实色过渡到全透。
+ * 用途 = 思考行「流式同行预览」——流式中不用跳动的省略号，右缘柔化提示还有下文；
+ * 终态预览不用它（走 `truncate` 省略号）。
+ */
+export const TEXT_RIGHT_FADE_MASK = 'linear-gradient(to right, #000 0, #000 calc(100% - 48px), transparent 100%)';

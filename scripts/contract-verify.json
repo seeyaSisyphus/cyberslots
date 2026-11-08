@@ -323,6 +323,20 @@
         "mobile/src/components/activityTail.ts",
         "mobile/src/pages/SessionPage.tsx"
       ]
+    },
+    "520": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/thinkingPreview.test.ts",
+        "src/renderer/src/components/MessageList.thinkingFold.test.tsx",
+        "mobile/src/components/TurnParts.thinkingFold.test.tsx"
+      ],
+      "owner": [
+        "src/shared/thinkingPreview.ts",
+        "src/renderer/src/components/stream/leaves/ThinkingBlock.tsx",
+        "src/renderer/src/components/MessageList.tsx",
+        "mobile/src/components/activityLeaves.tsx"
+      ]
     }
   }
 }

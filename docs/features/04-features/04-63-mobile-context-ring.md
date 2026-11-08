@@ -22,6 +22,8 @@
 
 > 数据通路无需新增 RPC / 桌面侧改动——纯消费侧补齐。
 
+> 2026-11-08 补齐：`mobile/src/store/remoteStore.ts` 的 `handleEvent` 增加 `usage.update` 兜底分支（更新 `runtimeBySession[sessionId].usage` 并清理超窗关闭记忆），与桌面 `chatStore` 同口径，详见 [04-198](04-198-mobile-context-ring-compact.md) §3.5；`session.runtime` 既有推送链不变。
+
 ## 视觉与阈值（与桌面同口径）
 
 - 圆环 = 双圆叠加：底圆 `var(--line)` 描边、上圆 `var(--ink-faint)` / `var(--warn)` / `var(--err)` 按阈值染色，`strokeDasharray` 控制弧长
