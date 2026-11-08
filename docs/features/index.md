@@ -20,6 +20,16 @@
 >
 > 最后更新：2026-11-08（**用量自动合并渠道归因与计费口径补齐** —— 在途/台账保留 WB 渠道 · Claude 别名与嵌套冒号识别 · 原始分段费率优先 · 变体不再误配 Pro · 相关 196 例全绿，待用户实测）
 
+> 🆕 **2026-11-08 追加（kimi-code 2.5.0 基准化 —— 移除 2.4 及以下 KAP 兼容 · 旧版明确 unsupported · subscribe_v2 + transcript + interaction 单栈，协议代际收口，契约 505 修订，详见 [04-features/04-26-kimi-kap.md](04-features/04-26-kimi-kap.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户确认 kimi-code 2.5.0 已发布，要求以其为最低基准并删除旧版本兼容。原实现按 2.4.x/2.5 双代际规划，保留 2.4.1 v2 ack 失败静默降级 legacy、2.4.0 transcript probe、legacy subscribe/旧 approvals/questions、`lastSeq/epoch` 游标与 `pullApprovals/pullQuestions`；2.5 stable 成为基准后这些路径既无收益，又会在 meta 缺失时半启动或静默重连。落地：
+> - **① 版本闸门（`kapWireProtocol.ts`）** —— `KAP_MIN_VERSION = '2.5.0'`；`/meta.server_version` < 2.5.0 → `unsupported`，启动/重连直接报升级错误；`server_hello.max_event_buffer_size` 是 2.4 及以下专有负信号，出现即拒绝；`unknown` 仍是显式未决态，不猜测旧版本、不静默发 legacy。
+> - **② 订阅收口（`kapCommon.ts` / `KimiKapAdapter.ts`）** —— 只发 `subscribe_v2`；ack 按请求 id 关联（`client_hello` ack 不再误当订阅回执），2s 无响应重发一次后显式 error，`code:1` 直接拒绝；删除 legacy subscribe/游标/resync/2.4.0 probe/fallback。
+> - **③ 交互与投影收口** —— interaction 应答只走 `POST /sessions/{id}/interactions/{id}`；删除旧 `event.approval.*` / `event.question.*`、`pullApprovals/pullQuestions`；transcript 信封去掉顶层 seq/epoch/volatile；子代理策略删除旧引擎分支，工具卡不再保留 legacy 4000 截断；换代 drain 同时清计数与 rail 明细（契约 506）。
+> - **关键文件**：`src/main/engine/kimi/kapWireProtocol.ts`、`kapCommon.ts`、`KimiKapAdapter.ts`、`kapInteractionResponder.ts`、`kapSubagentPolicy.ts`、`kapToolView.ts`、`kapTranscriptTypes.ts` 及测试；`test/conformance/capability.anchors.test.ts` 的 kimi 自由文本锚点改走 interaction 帧。
+> - **④ 验证** —— `npx vitest run src/main/engine/kimi` **15 文件 / 379 例全绿**；`test/conformance/capability.anchors.test.ts` **127 例全绿**；`npm run typecheck` 全链通过；`lint-guard` 148/148；`arch-budget` adapter 639 branches / 1434 statements / 163509 bytes，低于基线。按契约 417 **未跑全量**。**待用户实测**：本机 kimi 2.5.0 新建/恢复会话，transcript 正文/工具/usage/子代理正常；把 CLI 换回 2.4 时应看到明确升级错误而不是静默 legacy。
+> - **行为口诀**：**「2.5 是底线，旧版直接拒；订阅只发 v2，交互只走 interaction；ack 认请求 id，换代明细同清」**。
+>
+> 最后更新：2026-11-08（**kimi-code 2.5.0 基准化** —— 删除 2.4 及以下 legacy 兼容 · 旧版明确 unsupported · 订阅/交互单栈 · 定向 379 + 127 例全绿，待用户实测）
+
 > 🆕 **2026-11-08 追加（思考行单行锁高与同行实时预览 —— 思考收放零跳变 · 双端同构 · 段落首行步进 + 在写短句兜底，功能设计遗漏收口，借鉴 deepseek-harness `ReasoningRow`，详见 [04-features/04-03-conversation.md](04-features/04-03-conversation.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：上一轮「活动组流尾驻留」落地后，用户继续反馈「思考过程结束后折叠起来还会引起画面位置跳变」。核对确认属**功能设计遗漏**——思考行把「流式可读」实现成「自动展开 5 行正文 → 结束后自动收起」，未规划零高度差展示。桌面三条路径：①活动窗内轮间思考每次流式开始解除 3 行定高、挂出约 126px 正文，结束单帧卸载，活动窗在 60px↔186px 之间风箱式抽动；②回合开场独立思考被首个工具拉进组时整棵卸载，单帧瞬跌约 80~100px；③独立思考结束进正文时阻尼收起仍上移约 126px。手机端虽默认全折叠无跳变，但只显示光秃秃 `Thinking`，看不出模型在想什么。
 > - **① 共享预览提取（新增 `src/shared/thinkingPreview.ts`）** —— `thinkingPreview(text, streaming)` 为双端唯一真源：流式 = 最新一个「首行已换行」的段落首行（章节标题稳态步进，同段内文不翻页），首行未换行 / 一段到底时回退「当前在写短句」（按 `。！？!?；;` 切段，**刻意不含 ASCII `.`** 防文件路径 / 版本号被切碎）；结算后 = 首行微摘要。先过 `stripThinkTagResidue`，再剥行首标题 / 列表 / 引用符与 `**`、压平空白。注册 `check-reuse.mjs` REPEAT_DENYLIST 防端内复制。
 > - **② 双端思考行默认单行锁高** —— 桌面 `stream/leaves/ThinkingBlock.tsx` 默认 `open = false`（含流式）；`MessageList.tsx` 的 `ActivityPreview` 删除 `autoOpenId`，活动窗内只有用户点击（`thinkOverrides`）才展开，`CompactRow` 同行出预览。移动端 `activityLeaves.tsx` 的 `ThinkingBlock` / `ThinkRow` 同样同行预览。展开状态不再由流式状态驱动，活动窗行高恒 20px，思考开始 / 结束 `ΔH = 0`。
