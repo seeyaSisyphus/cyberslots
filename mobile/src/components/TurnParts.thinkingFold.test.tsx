@@ -225,11 +225,74 @@ describe('mobile thinking expand survives activity collapse', () => {
 
     const { container } = await mount(<ActivityGroup group={initial} />);
 
-    // 手机端默认全折叠；先后展开历史思考和流式思考，两条正文应同时可见。
+    // 默认全折叠（含流式）：流式思考只有同行单行预览，正文不自动展开。
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
+    const previews = [...container.querySelectorAll('[data-thinking-preview]')].map((el) => el.textContent);
+    expect(previews).toContain('NEW REASONING BODY');
+
+    // 先后展开历史思考和流式思考，两条正文应同时可见。
     clickButtonWithText(container, 'Thought for 1s');
     clickButtonWithText(container, 'Thinking');
     expect(container.textContent).toContain('OLD REASONING BODY');
     expect(container.textContent).toContain('NEW REASONING BODY');
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(2);
+  });
+
+  it('活动窗内流式思考单行锁高：预览同行、窗口高度恒定，结束只换预览文案', async () => {
+    const entries = [
+      readTool('t1', 'completed', 1000),
+      readTool('t2', 'completed', 1050),
+      readTool('t3', 'completed', 1100),
+      thinking('th1', true, '**第一段标题**\n内文\n\n**第二段标题**\n内文 B', 1200),
+    ];
+    const { container, root } = await mount(<ActivityGroup group={group(entries)} holdOpen />);
+    const windowBox = (): HTMLElement | null => container.querySelector<HTMLElement>('[class*="transition-[height]"]');
+    // 流式中：3 行视窗定高 60px，正文不自动展开，预览 = 最新已完成段落首行。
+    // 能红：恢复「流式思考自动展开 / openInTail 解除定高」→ height 变为 ''，断言红。
+    expect(windowBox()?.style.height).toBe('60px');
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
+    expect(container.querySelector('[data-thinking-preview]')?.textContent).toBe('第二段标题');
+
+    // 思考结束：预览切换为全文首行微摘要，高度纹丝不动。
+    const finished = [
+      ...entries.slice(0, 3),
+      thinking('th1', false, '**第一段标题**\n内文\n\n**第二段标题**\n内文 B', 1200),
+    ];
+    await act(async () => {
+      root.render(<ActivityGroup group={group(finished)} holdOpen />);
+    });
+    expect(windowBox()?.style.height).toBe('60px');
+    expect(container.querySelector('[data-thinking-preview]')?.textContent).toBe('第一段标题');
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
+  });
+
+  it('活动窗内手动展开流式思考：流式结束 + 推进离场动画后正文仍不收起', async () => {
+    const entries = [readTool('t1', 'completed', 1000), thinking('th1', true, '**排查思路**\n正文细节', 1200)];
+    const { container, root } = await mount(<ActivityGroup group={group(entries)} holdOpen />);
+    clickButtonWithText(container, 'Thinking');
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+
+    const finished = [readTool('t1', 'completed', 1000), thinking('th1', false, '**排查思路**\n正文细节', 1200)];
+    await act(async () => {
+      root.render(<ActivityGroup group={group(finished)} holdOpen />);
+    });
+    // 推进超过 Collapsible 离场动画：若流式结束复位了用户展开态，正文此刻已卸载。
+    await act(async () => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(container.textContent).toContain('正文细节');
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+  });
+
+  it('摘要明细里的已结束思考：同行首行微摘要，点击展开全文', async () => {
+    const entries = [readTool('t1', 'completed', 1000), thinking('th1', false, '第一行\n\n内文', 1100)];
+    const { container } = await mount(<ActivityGroup group={group(entries)} />);
+    clickButtonWithText(container, 'Read 1 file');
+    // ToolSummary 明细里的 ThinkingBlock：折叠态预览 = 首行，正文不渲染。
+    expect(container.querySelector('[data-thinking-preview]')?.textContent).toBe('第一行');
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
+    clickButtonWithText(container, 'Thought for 1s');
+    expect(container.textContent).toContain('内文');
   });
 
   it('多类别组：折叠 Used 2 tools + 1 failed + 单份引擎摘要；展开 breakdown 在摘要前，收起仍单份', async () => {

@@ -1,5 +1,27 @@
 # 更新记录
 
+> 🆕 **2026-11-08 追加（用量自动合并渠道归因与计费口径补齐 —— 在途/台账保留 wb/g 渠道 · Claude 别名解析 · 嵌套 WB 与冒号渠道 · 原始分段费率优先 · `:free/:max` 不再误配 Pro，功能设计遗漏收口，契约 216 补强，详见 [index.md](index.md) 与 [04-features/04-16-usage-stats.md](04-features/04-16-usage-stats.md) 同日条目）**：用户附用量页截图反馈「今天用 wb/g:deepseek-flash，怎么计入的是 deepseek 官方渠道」。核对确认属**功能设计遗漏**：自动合并的渠道身份只按「归一后的计费键 + 少量显式前缀」规划，读侧又在聚合前把 `model` 归一覆盖、丢掉 `display`；Claude 在途检查点只有 `sonnet` 别名；嵌套 WB 冒号形态、用户自定义分段费率与 `:free/:max` 变体也未覆盖。落地：
+> - **① 原始身份贯穿（`src/main/engine/SessionManager.ts`）** —— 回退/删除/直连/检查点四类台账不再预归一覆盖 `model`；`rowSegments` 对行级与分段 `display` 先解析 Claude 别名、再剥 `[1M]`；`turnUsageCosts` 显式保留原始 `display`。
+> - **② 渠道规则（`src/main/usage/usageGrouping.ts`）** —— 渠道判断改为按 `display`；补嵌套 `wb:g:` / `wb:cn:` 与通用冒号 fallback；裸 `deepseek-*` / `cantus` 规则不再吞其它供应商；`kimi` / `google-antigravity` 冒号与斜杠同桶同名。
+> - **③ 费率（`src/main/usage/pricing.ts` / `src/main/race/RaceManager.ts` / `src/shared/modelName.ts`）** —— 原始 `display` 分段链优先于归一裸名（全局 / 会话 / 单回合 / 赛马四出口），支持 `[1M]` 存量用户键；逐层剥网关、深度按分段数；`:free/:max` / 窗口变体只精确匹配，不再被短前缀误配到 Pro；非 Claude 别名不再重复读取配置。
+> - **关键文件**：`src/main/engine/SessionManager.ts`、`src/main/usage/usageGrouping.ts`、`src/main/usage/pricing.ts`、`src/main/race/RaceManager.ts`、`src/shared/modelName.ts`、`src/main/engine/claude/resolveClaude.ts` 及对应 6 个测试文件。
+> - **④ 验证** —— 相关 **196 例全绿**（含在途→完成、四来源、四计费出口、真实费率表反例；新增反例均先红后绿）；两轮子代理复审无 P0/P1/P2；`typecheck:node` / `typecheck:mobile` / `typecheck:tests` 与 web TypeScript 本体通过。全量套件 15461 通过 / 33 失败均为任务外移动端改动与未跟踪包；完整 typecheck / lint 仍被任务外 `mobile/src/store/remoteStore.ts` 架构棘轮与 `SessionToolbar.tsx` 未使用变量阻断。**待用户实测（须重启应用）**：WB 回合进行中与完成后均显示 `wb/g:deepseek-flash`、不再另立 DeepSeek 官方行；Token / 费用合计不变；配置 `wb/g:` 专属费率时按定制价计算。
+> - **行为口诀**：**「原始名保渠道，裸名查费率；先分段后裸名，变体只精确匹配」**。
+>
+> 最后更新：2026-11-08（**用量自动合并渠道归因与计费口径补齐** —— 在途/台账保留 WB 渠道 · Claude 别名与嵌套冒号识别 · 原始分段费率优先 · 变体不再误配 Pro · 相关 196 例全绿，待用户实测）
+
+> 🆕 **2026-11-08 追加（思考行单行锁高与同行实时预览 —— 思考收放零跳变 · 双端同构 · 段落首行步进 + 在写短句兜底，功能设计遗漏收口，借鉴 deepseek-harness `ReasoningRow`，详见 [index.md](index.md) 与 [04-features/04-03-conversation.md](04-features/04-03-conversation.md) 同日条目）**：上一轮「活动组流尾驻留」落地后，用户继续反馈「思考过程结束后折叠起来还会引起画面位置跳变」。核对确认属**功能设计遗漏**——思考行把「流式可读」实现成「自动展开 5 行正文 → 结束后自动收起」，未规划零高度差展示。桌面三条路径：①活动窗内轮间思考每次流式开始解除 3 行定高、挂出约 126px 正文，结束单帧卸载，活动窗在 60px↔186px 之间风箱式抽动；②回合开场独立思考被首个工具拉进组时整棵卸载，单帧瞬跌约 80~100px；③独立思考结束进正文时阻尼收起仍上移约 126px。手机端虽默认全折叠无跳变，但只显示光秃秃 `Thinking`，看不出模型在想什么。
+> - **① 共享预览提取（新增 `src/shared/thinkingPreview.ts`）** —— `thinkingPreview(text, streaming)` 为双端唯一真源：流式 = 最新一个「首行已换行」的段落首行（章节标题稳态步进，同段内文不翻页），首行未换行 / 一段到底时回退「当前在写短句」（按 `。！？!?；;` 切段，**刻意不含 ASCII `.`** 防文件路径 / 版本号被切碎）；结算后 = 首行微摘要。先过 `stripThinkTagResidue`，再剥行首标题 / 列表 / 引用符与 `**`、压平空白。注册 `check-reuse.mjs` REPEAT_DENYLIST 防端内复制。
+> - **② 双端思考行默认单行锁高** —— 桌面 `stream/leaves/ThinkingBlock.tsx` 默认 `open = false`（含流式）；`MessageList.tsx` 的 `ActivityPreview` 删除 `autoOpenId`，活动窗内只有用户点击（`thinkOverrides`）才展开，`CompactRow` 同行出预览。移动端 `activityLeaves.tsx` 的 `ThinkingBlock` / `ThinkRow` 同样同行预览。展开状态不再由流式状态驱动，活动窗行高恒 20px，思考开始 / 结束 `ΔH = 0`。
+> - **③ 同行预览视觉（`@shared/fadeMasks` 新增 `TEXT_RIGHT_FADE_MASK`）** —— 流式预览右缘 48px 渐隐（不用跳动省略号）；终态 `truncate`；展开后预览让位正文。预览与正文分别以 `data-thinking-preview` / `data-thinking-body` 作为回归锚点（后者加在 shared-ui `ThinkingRevealWindow` 外层）。
+> - **④ 用户展开不随流式结束收起** —— 双端删除「`!streaming` 复位 `userOpen`」逻辑：用户点开阅读的正文在思考结束后保持展开，不再打断阅读现场。
+> - **⑤ 顺带修复存量守卫漂移（`src/shared-ui/components/RowIconSlot.surfaces.test.ts`）** —— 移动端 ToolSummary / ThinkingBlock / ToolLine 三处锚点仍指向上一轮已抽空的 `TurnParts.tsx`（HEAD 即红），改指 `ActivityGroup.tsx` / `activityLeaves.tsx`，契约 511 守卫恢复覆盖真实实现。
+> - **关键文件**：`src/shared/thinkingPreview.ts`、`src/shared/fadeMasks.ts`、`src/shared-ui/components/ThinkingRevealWindow.tsx`、`src/renderer/src/components/stream/leaves/ThinkingBlock.tsx`、`src/renderer/src/components/MessageList.tsx`、`mobile/src/components/activityLeaves.tsx`、`scripts/check-reuse.mjs` 及双端 5 个测试套件。
+> - **⑥ 验证** —— 定向 27 文件 / **233 例全绿**；契约 203 可失败性自检：恢复流式自动展开 → 桌面 2 例红；恢复流式结束复位展开态 → 1 例红（首轮被 `<Collapsible>` 离场动画掩盖，已补「推进 300ms 再断言」）；废掉共享提取 → 共享 + 移动 5 例红。`tsc` web + mobile 双配置干净；`check-reuse` + `--selftest`、`arch-budget-guard`、`airspace-guard`、`ui-guard`（U6 曾抓 truncate+overflow 混用，已拆类名）、`oxlint` 通过；`scope:check` 13 个改动全部在允许面内。按契约 417 **未跑全量**。**待用户实测**：桌面发起需 4~10 次连续工具的任务，间隙期活动窗不再伸缩、上方提问气泡不位移，思考行右侧可见当前推理短句；开场思考并入首个工具组不再瞬跌；流式中点开正文后结束不被合上；390px 视口与 SideChat / 赛马泳道同构。
+> - **行为口诀**：**「思考锁一行，预览同一行；结束只换字，展开不再收」**。
+>
+> 最后更新：2026-11-08（**思考行单行锁高与同行实时预览** —— 思考收放零跳变 · 段落首行步进 + 在写短句兜底 · 双端同构 · 定向 233 例全绿，待用户实测）
+
 > 🆕 **2026-11-06 追加（dsh 宿主父死清理与换代互斥 —— 主进程异常退出不留孤儿 dsh web · 旧写句柄释放后才允许新宿主 · 会话恢复不再撞 session/writer-held，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-47-dsh-engine.md](04-features/04-47-dsh-engine.md) 同日条目）**：用户附手机端截图反馈 dsh 会话发送持续报 `session "…" is already owned by an active write handle`。核对本机日志确认属**功能设计遗漏**：dsh 宿主生命周期只规划了「应用正常退出时树杀」，漏了主进程崩溃/热重启后子进程的自清理；2026-11-05 21:23 启动的 dsh web 未随主进程退出，21:42 新主进程又启动第二个宿主，旧宿主继续持有会话写句柄，新宿主恢复同一会话即被 `session/writer-held` 拒绝。落地：
 > - **① 父死看门狗（新增 `src/main/engine/dsh/dshParentWatchdog.ts`）** —— 托管 spawn 时同时拉起独立看门狗：stdin 断链为主信号、5s 父/子 pid 探活兜底；POSIX 对独立进程组先 SIGTERM、3s 后 SIGKILL，Windows 走 `taskkill /T /F`。
 > - **② 宿主生命周期收口（`src/main/engine/dsh/DshServerHost.ts`）** —— dsh web 改为独立进程组；正常 stop / 启动失败统一停看门狗并树杀；换代 `ensure` 先等旧进程真正退出（10s 上限），仍未退出则拒绝启动新宿主并给可重试错误，绝不让两个宿主并行接管同一会话。

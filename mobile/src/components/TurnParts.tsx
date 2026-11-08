@@ -4,7 +4,7 @@
  *    尾部 3 行渐隐视窗（底部行严格 = 最新条目，思考行手风琴展开）；
  *  - ToolSummary：完成态摘要行（单类别具体短语 / 多类别 N tool calls），点开后
  *    先出共享分类明细，再是原有明细（Thought 行 / 快照 ×N / 工具行）；
- *  - ThinkingBlock：流式中正文默认展开限高自动滚底，结束自动折叠成 Thought for Ns；
+ *  - ThinkingBlock：默认单行锁高（含流式），同行实时预览 / 首行微摘要，点击展开全文；
  *  - WorkedForRow：已结束回合总折叠行 + 通宽分隔线；
  *  - TurnStats：复制结论/回答 + 信息卡 + ↑↓·t/s·用时统计。
  */

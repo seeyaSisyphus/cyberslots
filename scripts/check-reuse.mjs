@@ -212,6 +212,10 @@ const REPEAT_DENYLIST = [
   // 流尾活动组驻留判据（shared 单源化：双端活动组展开 / Working 互斥共用同一份
   // 「永久后继封口」口径；端内另写一份就会出现一处折叠一处展开的状态分叉）
   'hasTailOpenActivityGroup',
+  // 思考行「单行同行预览」提取（shared 单源化：双端 ThinkingBlock / 活动窗 CompactRow /
+  // ThinkRow 共用同一份「段落首行步进 + 在写短句兜底 + 首行微摘要」口径；端内另写一份
+  // 就会出现同一模型同一思考、两端预览文案不同的分叉）
+  'thinkingPreview',
   // 回合流构建 / 折叠 / 工具标签（shared 单源化）
   'toolLabel',
   // 代理间消息（SendMessage / ListAgents）行标签与明细的人话化（shared 单源化）

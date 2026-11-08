@@ -1,5 +1,15 @@
 # 4.3 对话流
 
+- **思考行单行锁高与同行实时预览（2026-11-08，功能设计遗漏收口，契约 520 / 契约 511，借鉴 deepseek-harness `ReasoningRow`，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：上一轮「活动组流尾驻留」后，用户继续反馈「思考过程结束后折叠起来还会引起画面位置跳变」。**根因**：思考行把「流式可读」实现成「自动展开 5 行正文 → 结束后自动收起」，未规划零高度差展示——活动窗内轮间思考每次流式开始解除 3 行定高（挂出约 126px 正文）、结束单帧卸载，活动窗在 60px↔186px 间风箱式抽动；回合开场独立思考被首个工具拉进组时整棵卸载瞬跌约 80~100px；独立思考结束进正文时阻尼收起仍上移约 126px。手机端虽默认全折叠无跳变，但只有光秃秃 `Thinking`，看不出进展。
+  - **① 共享预览提取（新增 `src/shared/thinkingPreview.ts`）** —— `thinkingPreview(text, streaming)`：流式 = 最新一个「首行已换行」的段落首行（章节标题稳态步进，同段内文不翻页），首行未换行 / 一段到底时回退「当前在写短句」（句末标点 `。！？!?；;`，**不含 ASCII `.`** 防路径 / 版本号切碎）；结算后 = 首行微摘要；先过 `stripThinkTagResidue`，剥行首标题 / 列表 / 引用符与 `**`。`check-reuse.mjs` REPEAT_DENYLIST 登记防端内复制。
+  - **② 双端单行锁高** —— 桌面 `stream/leaves/ThinkingBlock.tsx` 默认 `open = false`（含流式）；`MessageList.tsx` `ActivityPreview` 删除 `autoOpenId`（活动窗内仅用户点击 `thinkOverrides` 展开），`CompactRow` 同行出预览；移动 `activityLeaves.tsx` 的 `ThinkingBlock` / `ThinkRow` 同构。展开态不再由流式状态驱动，活动窗行高恒 20px，思考开始 / 结束 `ΔH = 0`。
+  - **③ 视觉与锚点** —— `@shared/fadeMasks` 新增 `TEXT_RIGHT_FADE_MASK`（流式右缘 48px 渐隐，终态 `truncate`，展开后预览让位正文）；回归锚点 `data-thinking-preview` / `data-thinking-body`（后者在 shared-ui `ThinkingRevealWindow` 外层）。
+  - **④ 阅读现场保留** —— 双端删除「`!streaming` 复位 `userOpen`」：用户点开的正文在思考结束后保持展开。
+  - **⑤ 存量守卫修复** —— `RowIconSlot.surfaces.test.ts` 移动端三处锚点由已抽空的 `TurnParts.tsx` 改指 `ActivityGroup.tsx` / `activityLeaves.tsx`（HEAD 即红）。
+  - **⑥ 关键文件** —— `src/shared/thinkingPreview.ts`、`src/shared/fadeMasks.ts`、`src/shared-ui/components/ThinkingRevealWindow.tsx`、`src/renderer/src/components/stream/leaves/ThinkingBlock.tsx`、`src/renderer/src/components/MessageList.tsx`、`mobile/src/components/activityLeaves.tsx`、`scripts/check-reuse.mjs`。
+  - **⑦ 验证** —— 定向 27 文件 / **233 例全绿**；契约 203 变异自检（恢复自动展开 / 恢复流式结束复位 / 废掉共享提取分别转红，其中复位用例需推进 300ms 越过 `<Collapsible>` 离场动画才有判别力）；`tsc` web + mobile 干净；`check-reuse` + `--selftest`、`arch-budget`、`airspace`、`ui-guard`（U6）、`oxlint` 通过；`scope:check` 通过。按契约 417 **未跑全量**。**待用户实测**：连续工具链间隙活动窗不伸缩、上方提问气泡不位移，思考行右侧显示当前推理短句；开场思考并入首个工具组不瞬跌；流式中展开正文后结束不被合上；390px 视口与 SideChat / 赛马泳道同构。
+  - **行为口诀**：**「思考锁一行，预览同一行；结束只换字，展开不再收」**。
+
 - **活动组流尾驻留与永久后继单次收拢（2026-11-05，功能设计遗漏收口，契约 515 / 契约 315 / 契约 452，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：用户反馈连续工具调用之间（工具已完成、下一工具尚未到达的 1~10 秒间隙）活动窗反复折叠成摘要、下一工具到达再展开，顶栏文案与流尾 `Working…` 同步闪烁；桌面端每次流式思考开始还会把已滚出窗口的旧 5 行重新挂回。**根因**：活动组展开条件只读「组内是否存在 `in_progress` 条目」，未规划「该工具阶段仍驻留流尾、尚未被永久后继封口」的语义，属于功能设计遗漏。
   - **① 共享尾组判据（`src/shared/turnFold.ts`）** —— 新增 `hasTailOpenActivityGroup(messages)`：只读消息流，当前回合尚无 `turn_end` 且最后一个非透明流项是并入活动组的 `tool_call` 时返回 true。透明项（未答 `permission`、空白流式正文、裸围栏碎片、引擎记账文本、todo 行、thinking）不封口；永久后继（正文首字、planDoc、独立产物卡、`ask_user`、user / system / error、`turn_end`）立即封口，口径与 `buildStream` 逐条同源。
   - **② 瞬态投影（`applyTailHold` / `FoldFinishedTurnsOptions.turnActive`）** —— 仅当 `turnActive === true` 且尾组未封口时给最末 top-level `tools` 项写 `holdOpen: true`；`turnActive` 默认 false，无参调用与录制 golden 输出不变。`ToolGroupItemOf` 只多一个渲染投影字段，不进消息库 / 协议 / 持久化。
