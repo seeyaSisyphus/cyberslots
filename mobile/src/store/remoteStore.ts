@@ -1767,6 +1767,27 @@ export const useRemoteStore = create<RemoteStore>()(
             clearCtxOverflowDismissIfResolved(set, get, sid, view.usage);
             break;
           }
+          case 'usage.update': {
+            // 上下文占用更新（压缩完成/换模型后水位变化）：更新 runtime 投影并触发 UI 刷新。
+            // 与桌面 chatStore.ts usage.update 处理器同口径（契约 27）。
+            const sid = String(p.sessionId);
+            const used = Number(p.used ?? 0);
+            const size = Number(p.size ?? 0);
+            const cur = get().runtimeBySession[sid];
+            if (cur) {
+              set({
+                runtimeBySession: {
+                  ...get().runtimeBySession,
+                  [sid]: {
+                    ...cur,
+                    usage: { used, size },
+                  },
+                },
+              });
+              clearCtxOverflowDismissIfResolved(set, get, sid, { used, size });
+            }
+            break;
+          }
           case 'approval.new': {
             const card = p as unknown as PendingApproval;
             set({ approvals: [...get().approvals.filter((a) => !(a.sessionId === card.sessionId && a.requestId === card.requestId)), card] });

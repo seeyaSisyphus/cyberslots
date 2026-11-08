@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-08 追加（移动端上下文占用事件面补齐 —— `remoteStore.handleEvent` 新增 `usage.update` 分支 · 压缩完成/换模型后 ContextRing 与上下文弹窗同帧刷新 · 与桌面 `chatStore` 同口径，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-198-mobile-context-ring-compact.md](04-features/04-198-mobile-context-ring-compact.md) 同日条目）**：用户附手机端 Kimi 会话截图反馈两处上下文占用异常：①上下文弹窗显示 784.3k（窗口 1.05M），手动触发压缩后压缩卡从 312k 起算，起始水位与弹窗读数未对齐；②压缩完成后上下文弹窗仍停在压缩前占用，未即时刷新。核对确认属**功能设计遗漏（双端事件面收口）**：桌面 `chatStore` 对 `usage.update` 有独立处理（更新 `ui[sessionId].usage` 并清超窗关闭记忆），移动端 `remoteStore.handleEvent` 此前只处理 `session.runtime` 推送、没有 `usage.update` 分支，压缩/换模型等水位变化缺少同口径落点。
+> - **① 补齐 `usage.update` 分支（`mobile/src/store/remoteStore.ts`）** —— `handleEvent` 新增 `case 'usage.update'`：读取 `sessionId` / `used` / `size`，写回 `runtimeBySession[sessionId].usage`；runtime 缓存缺失时跳过（不伪造新快照），`session.runtime` 既有推送链保持不变。
+> - **② 超窗关闭记忆同步清理** —— 写入后调用 `clearCtxOverflowDismissIfResolved(set, get, sid, { used, size })`，与桌面 `chatStore` 的 `usage.update` 处理器及手机端 `session.runtime` / `setRuntime` 同口径；状态解除后下次超窗重新提示。
+> - **关键文件**：`mobile/src/store/remoteStore.ts`。
+> - **③ 验证** —— `npx vitest run mobile/src/store` → **14 文件 / 141 例全绿**（remoteStore 14 个测试套件含 streamEnd / rpcShapeGuard / settingsPush 等）；`mobile/src/store/remoteStore.ts` 无 TypeScript 错误（项目级 `typecheck:mobile` 当前被任务外 antigravity 未完成改动阻断：`engineConfigs.ts` / `rpcHandler.ts` / `engineCapabilities.ts` 等缺 `antigravity` 键）；`arch-budget-guard` 对本文件新增分支报棘轮超基线（branches 409 > 405 / statements 1389 > 1379 / bytes 152214 > 151372），需后续代码会话接受基线或压缩实现。按契约 417 **未跑全量**。**待用户实测**：Kimi 会话手动压缩前后打开上下文弹窗，读数应与压缩卡起止值一致，压缩完成后弹窗即时刷新。
+> - **行为口诀**：**「水位变化有事件，移动端也要落账；压缩前后一个数，弹窗不许停旧值」**。
+>
+> 最后更新：2026-11-08（**移动端上下文占用事件面补齐** —— `usage.update` 分支 · 压缩完成/换模型同帧刷新 · 定向 141 例全绿，待用户实测）
+
 > 🆕 **2026-11-08 追加（思考深度单档位显示收口 —— 单档不再渲染不可用滑轨 · 无背景色块小灰字 · 去掉重复档名刻度，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-04-composer.md](04-features/04-04-composer.md) 同日条目）**：用户附输入框算力弹层截图反馈「当模型只有一个思考深度档位时，dsh 左右两个 max 但没法切换位置，opencode 左侧一个 max 右侧一个跟随默认，codex 等也有类似问题」。核对确认属**功能设计遗漏**：思考深度控件只按「多档可切」规划 —— 滑轨、底部档名刻度与下发值域都假定 `options.length >= 2`，单档模型落进同一模板后表现为「一条拉不动的滑轨 + 首尾重复的档名」，既无信息量又误导用户以为可切。
 > - **① 单档位不渲染滑轨（`src/renderer/src/components/Composer.tsx` / `src/renderer/src/components/ScheduledView.tsx` / `mobile/src/components/SessionToolbar.tsx`）** —— `EffortSlider` 在 `count <= 1` 时直接返回**无背景、无边框**的小灰字（`py-1 text-[11px] text-ink-faint`）「该模型只有一个思考深度」，不再画星尘能量轨与 Thumb；判据由 `count === 1` 收紧为 `count <= 1`，空值域也不会落进滑轨分支（`steps = max(1, -1)` 的空轨道）。
 > - **② 去掉重复档名刻度** —— 算力仪表盘（`ModelPicker`）与 `EffortPicker` 的 kimi / omp / claude / codex·opencode 四个分支，底部档名行改为**仅 `options.length > 1` 时渲染**；单档位不再多出第二个 `Max`，而弹层标题与底栏触发胶囊仍显示实际档名（所见即所得不变）。

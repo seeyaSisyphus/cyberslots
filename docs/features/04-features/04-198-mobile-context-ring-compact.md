@@ -94,6 +94,16 @@
 | `compactUnsupported` | 当前引擎不支持上下文压缩 | Compaction not supported by engine |
 | `compactStart` | 开始压缩 | Start Compacting |
 
+### 3.5 压缩后上下文占用即时刷新（`mobile/src/store/remoteStore.ts`，2026-11-08 补齐）
+
+**用户反馈**：手机端 Kimi 会话里，上下文弹窗显示 784.3k（窗口 1.05M），手动触发压缩后压缩卡从 312k 起算，起始水位与弹窗读数未对齐；压缩完成后弹窗仍停在压缩前占用，未即时刷新。
+
+**根因（功能设计遗漏 · 双端事件面收口）**：桌面 `chatStore` 对 `usage.update` 有独立处理（更新 `ui[sessionId].usage` 并调用 `clearOverflowDismissIfResolved`），移动端 `remoteStore.handleEvent` 此前只处理 `session.runtime` 推送、没有 `usage.update` 分支 —— 压缩完成/换模型等水位变化在移动端缺少同口径落点。
+
+**改法**：`handleEvent` 新增 `case 'usage.update'`：读取 `sessionId` / `used` / `size`，写回 `runtimeBySession[sessionId].usage`；写入后调用 `clearCtxOverflowDismissIfResolved(set, get, sid, { used, size })`，与桌面 `chatStore` 的 `usage.update` 处理器及手机端 `session.runtime` / `setRuntime` 同口径。runtime 缓存缺失时跳过，不伪造新快照；`session.runtime` 既有推送链保持不变。
+
+**验证**：`npx vitest run mobile/src/store` → **14 文件 / 141 例全绿**；`mobile/src/store/remoteStore.ts` 无 TypeScript 错误（项目级 `typecheck:mobile` 当前被任务外 antigravity 未完成改动阻断）；`arch-budget-guard` 对本文件新增分支报棘轮超基线（branches 409 > 405 / statements 1389 > 1379 / bytes 152214 > 151372），需后续代码会话接受基线或压缩实现。**待用户实测**：Kimi 会话手动压缩前后打开上下文弹窗，读数应与压缩卡起止值一致，压缩完成后弹窗即时刷新。
+
 ---
 
 ## 4. 研发与设计契约沉淀（`AGENTS.md`）
