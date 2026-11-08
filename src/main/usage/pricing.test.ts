@@ -14,6 +14,7 @@ import {
   estimateRowCost,
   estimateRowCostUsd,
   findPricing,
+  findPricingWithGatewayFallback,
   pricingFingerprint,
   pricingTable,
   setHolidayCalendar,
@@ -79,6 +80,58 @@ describe('findPricing', () => {
   it('未知模型返回 undefined', () => {
     expect(findPricing('totally-unknown', BUILTIN_TABLE_FOR_TEST)).toBeUndefined();
     expect(findPricing('', BUILTIN_TABLE_FOR_TEST)).toBeUndefined();
+  });
+
+  it('嵌套网关逐层回退：中间层专属费率优先于裸名，未配置时才落裸名', () => {
+    const table = [
+      { model: 'wb/deepseek-flash', input: 99, output: 88, cacheRead: 0.5 },
+      { model: 'deepseek-flash', input: 1, output: 2, cacheRead: 0.1 },
+    ];
+    expect(findPricingWithGatewayFallback('deepseek-official/wb/deepseek-flash', table)?.model).toBe('wb/deepseek-flash');
+    expect(findPricingWithGatewayFallback('deepseek-official/other/deepseek-flash', table)?.model).toBe('deepseek-flash');
+    expect(findPricingWithGatewayFallback('deepseek-official/wb/deepseek-flash', [table[1]!])?.model).toBe('deepseek-flash');
+  });
+
+  it('混排斜杠与冒号的 wb/g 专属费率也不被跳过', () => {
+    const table = [
+      { model: 'wb/g:deepseek-flash', input: 77, output: 66, cacheRead: 0.5 },
+      { model: 'deepseek-flash', input: 1, output: 2, cacheRead: 0.1 },
+    ];
+    expect(findPricingWithGatewayFallback('deepseek-official/wb/g:deepseek-flash', table)?.model).toBe('wb/g:deepseek-flash');
+    expect(findPricingWithGatewayFallback('wb/g:deepseek-flash[1M]', table)?.model).toBe('wb/g:deepseek-flash');
+  });
+
+  it('存量带 [1M] 的用户费率条目仍按原键命中', () => {
+    const table = [{ model: 'wb/g:deepseek-flash[1M]', input: 77, output: 66, cacheRead: 0.5 }];
+    expect(findPricingWithGatewayFallback('wb/g:deepseek-flash[1M]', table)?.model).toBe('wb/g:deepseek-flash[1M]');
+  });
+
+  it('深层网关也能回落裸名，完全未知时返回 undefined', () => {
+    const table = [{ model: 'deepseek-flash', input: 1, output: 2, cacheRead: 0.1 }];
+    expect(findPricingWithGatewayFallback('a/b/c/d/deepseek-flash', table)?.model).toBe('deepseek-flash');
+    expect(findPricingWithGatewayFallback('a/b/c/d/not-in-table', table)).toBeUndefined();
+  });
+
+  it('free/max/窗口变体不得剥成后缀同名费率', () => {
+    const table = [
+      { model: 'free', input: 9, output: 9, cacheRead: 0 },
+      { model: 'max', input: 9, output: 9, cacheRead: 0 },
+      { model: '1m', input: 9, output: 9, cacheRead: 0 },
+    ];
+    expect(findPricingWithGatewayFallback('openrouter/qwen:free', table)).toBeUndefined();
+    expect(findPricingWithGatewayFallback('deepseek-flash:max', table)).toBeUndefined();
+    expect(findPricingWithGatewayFallback('cantus:1m', table)).toBeUndefined();
+  });
+
+  it('真实费率表下 :max 不得被更短前缀误配到 Pro 档', () => {
+    expect(findPricingWithGatewayFallback('wb/deepseek-v4.1-flash:max', BUILTIN_TABLE_FOR_TEST)).toBeUndefined();
+    expect(findPricingWithGatewayFallback('openrouter/deepseek/deepseek-v4.1-flash:free', BUILTIN_TABLE_FOR_TEST)).toBeUndefined();
+    expect(findPricingWithGatewayFallback('wb/deepseek-v4.1-flash', BUILTIN_TABLE_FOR_TEST)?.model).toBe('deepseek-v4.1-flash');
+  });
+
+  it('无连字符模型 + 网关变体可命中精确费率，双冒号变体不得错配', () => {
+    expect(findPricingWithGatewayFallback('qoder:cantus:1m', [{ model: 'cantus:1m', input: 1, output: 2, cacheRead: 0 }])?.model).toBe('cantus:1m');
+    expect(findPricingWithGatewayFallback('claude-sonnet-4.5:1m:free', [{ model: '1m:free', input: 5, output: 5, cacheRead: 0 }])).toBeUndefined();
   });
 
   it('Kimi 裸名/空格名与 kimi-k3 互认，k3-256k 命中半价独立条目', () => {

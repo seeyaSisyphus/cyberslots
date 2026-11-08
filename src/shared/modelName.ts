@@ -39,11 +39,30 @@ export function stripModelVariantSuffix(name: string): string {
  *  变体后缀/小写，是完整计费归一；本函数只做「分段剥离」这一步，供身份比对
  *  键复用 —— 两侧判据分叉会让「同一模型在帧侧与 result 侧认不出来」）。
  */
+export function isModelVariantSuffix(suffix: string): boolean {
+  return /^(?:free|max|high|medium|low)$/i.test(suffix) || /^\d+(?:\.\d+)?[kKmM]$/.test(suffix);
+}
+
+export function stripGatewayPrefixOnce(name: string): string {
+  const slash = name.indexOf('/');
+  if (slash > 0 && slash < name.length - 1) return name.slice(slash + 1);
+  const parts = name.split(':');
+  if (parts.length < 2) return name;
+  if (isModelVariantSuffix(parts.at(-1) ?? '')) {
+    const modelIndex = parts.length - 2;
+    let i = 0;
+    while (i < modelIndex && !/\d/.test(parts[i]!)) i++;
+    return i > 0 ? parts.slice(i).join(':') : name;
+  }
+  return !/\d/.test(parts[0]!) ? parts.slice(1).join(':') : name;
+}
+
 export function stripGatewaySegments(name: string): string {
   const slash = name.indexOf('/');
   const head = slash >= 0 && slash < name.length - 1 ? name.slice(slash + 1) : name;
   if (!head.includes(':')) return head;
   const parts = head.split(':');
+  if (isModelVariantSuffix(parts.at(-1) ?? '')) return stripGatewayPrefixOnce(head);
   let i = 0;
   while (i < parts.length - 1 && !/\d/.test(parts[i]!)) i++;
   return i > 0 ? parts.slice(i).join(':') : head;
@@ -73,9 +92,10 @@ export function stripGatewayChain(name: string): string {
  *  - 空格分隔的窗口档：`Cantus 400K` / `Cantus 1M` / `Ultimate 200K` /
  *    `Kimi-K3.1-Pro 1M` —— 窗口不是模型身份；
  *  - 末尾括号补注：`Sonus (Sonus 400K)` —— 整段丢弃；
- *  - 末尾思考档：`gemini-4-argon-high` / `gemini-4-argon-medium`。
+ *  - 末尾思考档：`gemini-4-argon-high` / `gemini-4-argon-medium`；
+ *  - 冒号思考/窗口档：`deepseek-v4.1-flash:max` / `sonus:high` / `cantus:1m`。
  *
- *  **只剥空格分隔的窗口档，不剥连字符形态**：`k3-256k` 是**独立模型**
+ *  **空格与冒号档位都剥，但不剥连字符形态**：`k3-256k` 是**独立模型**
  *  （费率表里与 `kimi-k3` 不同价），不是 `k3` 的窗口变体 —— 剥了会把两个不同
  *  计费模型错误合并。`deepseek-v4-pro` / `claude-haiku-4-5` / `gpt-5.4-mini`
  *  同样不受影响（末段不是 `high|medium|low`）。
@@ -93,5 +113,8 @@ export function stripModelTierSuffix(name: string): string {
   out = out.replace(/[- ](?:high|medium|low)$/i, '').trim();
   // 空格分隔的窗口档：`Ultimate 200K` / `Cantus 400K` / `Kimi-K3.1-Pro 1M`。
   out = out.replace(/\s+\d+(?:\.\d+)?\s*[kKmM]$/, '').trim();
+  // 冒号思考/窗口档：`deepseek-v4.1-flash:max` / `sonus:high` / `cantus:1m`。
+  const colon = out.lastIndexOf(':');
+  if (colon > 0 && isModelVariantSuffix(out.slice(colon + 1))) out = out.slice(0, colon).trim();
   return out || name.trim();
 }

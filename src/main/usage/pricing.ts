@@ -24,7 +24,7 @@ import { writeFile as writeFileAsync } from 'node:fs/promises';
 
 import type { HolidayCalendar, OffpeakTimezone, PricingCurrency, PricingEntry, PricingSourceEntry, PricingTier } from '@shared/types';
 import { inOffpeakAt } from '@shared/offpeakWindow';
-import { stripGatewayChain } from '@shared/modelName';
+import { isModelVariantSuffix, stripGatewayPrefixOnce, stripModelVariantSuffix } from '@shared/modelName';
 import { log } from '../log/logger';
 
 // ------------------------------------------------------------- 费率结构
@@ -192,13 +192,15 @@ export function findPricing(model: string, table: readonly PricingEntry[]): Pric
   if (!model) return undefined;
   const query = model.trim().toLowerCase();
   if (!query) return undefined;
+  // `:max` / `:free` 等变体必须精确匹配，禁止更短前缀把 V4.1 Flash 误配到 V4 Pro。
+  const exactOnly = isModelVariantSuffix(stripModelVariantSuffix(query).split(':').at(-1) ?? '');
   let hit: PricingEntry | undefined;
   const mvs = queryVariants(query);
   for (const e of table) {
     for (const v of modelVariants(e.model)) {
       for (const m of mvs) {
         if (m === v) return e;
-        if (m.startsWith(`${v}-`) && (!hit || e.model.length > hit.model.length)) hit = e;
+        if (!exactOnly && m.startsWith(`${v}-`) && (!hit || e.model.length > hit.model.length)) hit = e;
       }
     }
   }
@@ -218,12 +220,21 @@ export function findPricingWithGatewayFallback(
   table: readonly PricingEntry[],
 ): PricingEntry | undefined {
   if (!model) return undefined;
-  let query = model.trim().toLowerCase();
-  if (!query) return undefined;
-  for (let i = 0; i < 4; i += 1) {
+  const rawQuery = model.trim().toLowerCase();
+  const strippedQuery = stripModelVariantSuffix(rawQuery);
+  if (!rawQuery) return undefined;
+  let query = rawQuery;
+  let expanded = strippedQuery === rawQuery;
+  const candidates = rawQuery.split(/[/:]/).length + 1;
+  for (let i = 0; i < candidates; i += 1) {
     const hit = findPricing(query, table);
     if (hit) return hit;
-    const next = stripGatewayChain(query).toLowerCase();
+    if (!expanded) {
+      query = strippedQuery;
+      expanded = true;
+      continue;
+    }
+    const next = stripGatewayPrefixOnce(query).toLowerCase();
     if (!next || next === query) return undefined;
     query = next;
   }

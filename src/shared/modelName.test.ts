@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { stripGatewaySegments, stripModelVariantSuffix } from './modelName';
+import { stripGatewayPrefixOnce, stripGatewaySegments, stripModelTierSuffix, stripModelVariantSuffix } from './modelName';
 
 describe('stripModelVariantSuffix', () => {
   it('剥单标记：实测形态全命中', () => {
@@ -56,6 +56,24 @@ describe('stripGatewaySegments（身份比对口径：剥供应商分段）', ()
 
   it('首段含数字的原样保留（`:free` 是变体后缀不是供应商）', () => {
     expect(stripGatewaySegments('qwen3.8-27b:free')).toBe('qwen3.8-27b:free');
+  });
+
+  it('无数字模型名的 free/max/窗口变体也保留，不得把后缀当模型', () => {
+    expect(stripGatewaySegments('deepseek-flash:free')).toBe('deepseek-flash:free');
+    expect(stripGatewaySegments('deepseek-v4.1-flash:max')).toBe('deepseek-v4.1-flash:max');
+    expect(stripGatewaySegments('cantus:1m')).toBe('cantus:1m');
+  });
+
+  it('无连字符模型 + 网关变体仍剥网关；双冒号变体不继续剥', () => {
+    expect(stripGatewaySegments('wb/g:cantus:1m')).toBe('cantus:1m');
+    expect(stripGatewaySegments('wb:global:cantus:max')).toBe('cantus:max');
+    expect(stripGatewayPrefixOnce('claude-sonnet-4.5:1m:free')).toBe('claude-sonnet-4.5:1m:free');
+  });
+
+  it('冒号思考/窗口档不参与分组身份', () => {
+    expect(stripModelTierSuffix('deepseek-v4.1-flash:max')).toBe('deepseek-v4.1-flash');
+    expect(stripModelTierSuffix('sonus:max')).toBe('sonus');
+    expect(stripModelTierSuffix('cantus:1m')).toBe('cantus');
   });
 
   it('斜杠前缀剥一层；裸名原样；幂等', () => {

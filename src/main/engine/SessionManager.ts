@@ -39,7 +39,7 @@ import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { SUBAGENT_CAPABLE_ENGINES, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles } from '@shared/subagentPresets';
 import { isInheritedTurnEnd, normalizeTurnUsage, summarizeMessages } from '@shared/usageSummary';
-import { stripModelVariantSuffix } from '@shared/modelName';
+import { stripGatewaySegments, stripModelVariantSuffix } from '@shared/modelName';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { sessionPolicyFor, type SessionPolicy } from '@shared/sessionPolicy';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
@@ -7659,18 +7659,10 @@ export class SessionManager {
     // 去 provider 前缀（`deepseek/deepseek-v4-flash` → `deepseek-v4-flash`），全引擎生效。
     const slash = name.indexOf('/');
     if (slash >= 0 && slash < name.length - 1) name = name.slice(slash + 1);
-    // 去冒号前缀（`wb:global:deepseek-v4.1-flash` → `deepseek-v4.1-flash`）：那是
-    // cc-switch 生成目录里的**供应商/账号分段**（`wb:` / `global:` / `deepseek:`）。
-    // 只剥**左侧**连续的无数字段，遇到第一个含数字的段即停 —— 模型名必带版本号，
-    // 而供应商名是裸词。两条反例都对得上：`deepseek:deepseek-flash`（全段无数字）
-    // 剥到只剩末段 `deepseek-flash`；`qwen3.8-27b:free`（首段就有数字）原样保留，
-    // 不把 `:free` 这类**变体后缀**当供应商切掉。 */
-    if (name.includes(':')) {
-      const parts = name.split(':');
-      let i = 0;
-      while (i < parts.length - 1 && !/\d/.test(parts[i]!)) i++;
-      if (i > 0) name = parts.slice(i).join(':');
-    }
+    // 去冒号前缀（`wb:global:deepseek-v4.1-flash` → `deepseek-v4.1-flash`）：
+    // 与共享身份归一同一个实现，供应商分段才剥；`:free` / `:max` / 窗口档是
+    // 模型变体后缀，不得把后缀本身误当模型名。 */
+    name = stripGatewaySegments(name);
     // 剥掉 `[...]`（含内容）、收尾去空格并转小写；剥空则回落空串（= 引擎默认桶）。
     name = name.replace(/\[[^\]]*\]/g, '').trim().toLowerCase();
     return name;
@@ -8119,7 +8111,8 @@ export class SessionManager {
       if (!turn || typeof turn.messageId !== 'string') continue;
       const u = normalizeTurnUsage(turn.usage);
       if (!u || u.input + u.output + u.cached <= 0) continue;
-      const model = SessionManager.normalizeModelName(turn.resolvedModel || turn.modelId || meta.modelId || '');
+      const rawModel = turn.resolvedModel || turn.modelId || meta.modelId || '';
+      const model = SessionManager.normalizeModelName(rawModel);
       // 段走**与统计侧同一条** `rowSegments`（含归一与**残差归行模型**）：codex 之类
       // 只给「具名子代理」段的引擎，Σ段 < 回合总量 —— 主线程那部分若不在气泡里计费，
       // 单回合费用会漏计（且子代理模型未命中费率时整条气泡都不显示，比改动前更差）。
@@ -8132,6 +8125,7 @@ export class SessionManager {
         cached: u.cached,
         contextUsed: u.contextUsed,
         model,
+        display: rawModel,
         byModel: turn.usage?.byModel,
       });
       let nativeSum = 0;
@@ -8140,7 +8134,7 @@ export class SessionManager {
       let mixed = false;
       let priced = false;
       for (const s of segs) {
-        const entry = findPricingWithGatewayFallback(s.model, table);
+        const entry = findPricingWithGatewayFallback(s.display, table) ?? findPricingWithGatewayFallback(s.model, table);
         if (!entry) continue;
         priced = true;
         const cur = entryCurrency(entry);
@@ -8380,7 +8374,7 @@ export class SessionManager {
         if (isDuplicate(r)) continue;
         const rowEngine = r.engine || e.engine;
         if (query.engine && rowEngine !== query.engine) continue;
-        accumUnique({ ...r, model: SessionManager.normalizeModelName(r.model) }, rowEngine, e.sessionId);
+        accumUnique(r, rowEngine, e.sessionId);
       }
     }
     // 已删除会话：用量台账叠加（删除时沉淀，不受会话删除影响）。
@@ -8395,7 +8389,7 @@ export class SessionManager {
         if (rowFpVariants(r).some((k) => liveRowFp.has(k)) || isDuplicate(r)) continue;
         const rowEngine = r.engine || e.engine;
         if (query.engine && rowEngine !== query.engine) continue;
-        accumUnique({ ...r, model: SessionManager.normalizeModelName(r.model) }, rowEngine, e.sessionId);
+        accumUnique(r, rowEngine, e.sessionId);
       }
     }
     // 直连 API 调用（标题生成）台账叠加：计入时间桶/总量/按模型，
@@ -8405,7 +8399,7 @@ export class SessionManager {
       for (const e of this.directUsage.entries()) {
         for (const r of e.rows) {
           if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
-          accumUnique({ ...r, model: SessionManager.normalizeModelName(r.model) }, e.engine, e.sessionId);
+          accumUnique(r, e.engine, e.sessionId);
         }
       }
     }
@@ -8427,7 +8421,7 @@ export class SessionManager {
         if (isDuplicate(r)) continue;
         const rowEngine = r.engine || e.engine;
         if (query.engine && rowEngine !== query.engine) continue;
-        accumUnique({ ...r, model: SessionManager.normalizeModelName(r.model) }, rowEngine, e.sessionId);
+        accumUnique(r, rowEngine, e.sessionId);
       }
     }
     totals.totalTokens = totals.inputTokens + totals.outputTokens;
@@ -8477,14 +8471,14 @@ export class SessionManager {
     // 变体后缀）—— `normalizeModelName` 幂等，对已归一的活会话行零影响。
     const mainModel = SessionManager.normalizeModelName(row.model);
     // 行级显示名：优先抽取时留下的原样名（`display`），缺省回落 `model`（旧数据/
-    // 台账行未记 display）—— 台账行落账时冻结的 `model` 已归一，此时 display 也归一，
-    // 与历史行为一致（旧行本来就显示归一名）。
+    // 台账行未记 display）。Claude 别名在检查点里只有 `sonnet` 等槽位，展示也必须
+    // 解析成实际后端模型，否则渠道信息会丢失并与官方裸名撞行。
     // **剥窗口/档位变体后缀**（`[1M]` / `[262k]`）：那不是模型身份的一部分，只是
     // CLI 对变体加的标记；用户裁决「Claude code 里模型 id 是带 1M 的，显示到用户
     // 界面的不带 1M」。**供应商分段保留**（`wb:global:` 不剥，见 stripModelVariantSuffix）。
     // 读时剥 = 旧台账/旧 usage-row-cache 里的 `[1M]` 一并归一（幂等），故无需升
     // USAGE_ROW_CACHE_VERSION —— 升版本会整份弃缓存，而本改动对已剥过的行零影响。
-    const mainDisplay = stripModelVariantSuffix(row.display || row.model);
+    const mainDisplay = stripModelVariantSuffix(resolveClaudeActualModelId(row.display || row.model));
     // **坏上下文水位读侧过滤**（opencode 回归期 60f389c37 把会话累计计费量当水位写进
     // 台账，实测 15.5M~45.1M；见 `@shared/usageSeed` 判据）：命中即视同「未知」，
     // `selectContextTier` 返回 undefined → 自然回落基准/错峰档。**只读侧过滤、绝不
@@ -8498,9 +8492,9 @@ export class SessionManager {
       const model = SessionManager.normalizeModelName(s.model);
       return {
         model,
-        // 分段展示名同口径剥变体后缀（`k3-256k[1M]` → `k3-256k`）——与行级
+        // 分段展示名同口径解析别名并剥变体后缀（`k3-256k[1M]` → `k3-256k`）——与行级
         // `mainDisplay` 一致，否则同一模型在行级与分段级显示成两个名字。
-        display: stripModelVariantSuffix(s.model),
+        display: stripModelVariantSuffix(resolveClaudeActualModelId(s.model)),
         input: s.inputTokens,
         output: s.outputTokens,
         cached: s.cachedInputTokens ?? 0,
@@ -8554,9 +8548,8 @@ export class SessionManager {
   /** 段级计费（USD 口径）—— `usageStats` 与 `ownUsageCost` 共用的唯一算术：
    *  各段**各查各的费率**（子代理模型有自己的价），未命中费率的段 costUsd=0 且
    *  不挂 pricing（调用侧据此标 costPartial / 不显示该段费率详情）。
-   *  查费率一律用 `model`（归一裸名），`display` 只随行下传供展示 —— 二者
-   *  在 `rowSegments` 里已分离，此处**不得**改用 display 查价（带 `[1M]` /
-   *  供应商分段的原样名查不到费率）。 */
+   *  先按 `display` 的原始分段链查用户定制费率，落空再按 `model` 的归一裸名
+   *  查官方条目；原始名只在查价时使用，分组身份仍由二者分别承担。 */
   private static priceRowSegments(
     row: UsageRow,
     cnyRate: number,
@@ -8564,7 +8557,7 @@ export class SessionManager {
   ): Array<{ model: string; display: string; input: number; output: number; cached: number; calls?: number; costUsd: number; pricing?: PricingEntry }> {
     return SessionManager.rowSegments(row).map((s) => {
       if (s.input + s.output + s.cached <= 0) return { ...s, costUsd: 0 };
-      const entry = findPricingWithGatewayFallback(s.model, table);
+      const entry = findPricingWithGatewayFallback(s.display, table) ?? findPricingWithGatewayFallback(s.model, table);
       if (!entry) return { ...s, costUsd: 0 };
       return { ...s, costUsd: estimateRowCostUsd(entry, row.ts, s.input, s.output, s.cached, cnyRate, s.contextUsed), pricing: entry };
     });

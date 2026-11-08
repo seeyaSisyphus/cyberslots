@@ -37,20 +37,65 @@ describe('resolveUsageGroup — 渠道 + 家族', () => {
     expect(c.label).toBe('qoder/k3.1 pro');
   });
 
-  it('WorkBuddy 国际的四种写法同组；裸 deepseek-flash 是 DS 官方另一组', () => {
+  it('WorkBuddy 国际的各种写法同组；裸 deepseek-flash 是 DS 官方另一组', () => {
     const keys = [
       group('wb/g:deepseek-flash', 'deepseek-flash'),
       group('wb/global:deepseek-flash', 'deepseek-flash'),
       group('wb:global:deepseek-flash', 'deepseek-flash'),
       group('deepseek-official/wb/g:deepseek-flash', 'deepseek-flash'),
+      group('deepseek-official/wb:global:deepseek-flash', 'deepseek-flash'),
       group('workbuddy/global:deepseek-flash', 'deepseek-flash'),
     ].map((g) => g.key);
     expect(new Set(keys).size).toBe(1);
     expect(group('wb/g:deepseek-flash', 'deepseek-flash').label).toBe('wb/g:deepseek-flash');
+    expect(group('deepseek-official/wb:global:deepseek-flash', 'deepseek-flash').label).toBe('wb/g:deepseek-flash');
     const official = group('deepseek-flash', 'deepseek-flash');
     expect(official.key).not.toBe(keys[0]);
     expect(official.label).toBe('deepseek-flash');
     expect(group('deepseek-official/deepseek-flash', 'deepseek-flash').key).toBe(official.key);
+  });
+
+  it('WorkBuddy 中国站的各种写法同组，且不与国际站混桶', () => {
+    const cn = [
+      group('workbuddy/cn:deepseek-v4.1-flash', 'deepseek-v4.1-flash'),
+      group('wb/cn:deepseek-v4.1-flash', 'deepseek-v4.1-flash'),
+      group('wb:cn:deepseek-v4.1-flash', 'deepseek-v4.1-flash'),
+      group('deepseek-official/wb:cn:deepseek-v4.1-flash', 'deepseek-v4.1-flash'),
+    ];
+    expect(new Set(cn.map((g) => g.key)).size).toBe(1);
+    expect(cn.every((g) => g.label === 'wb/cn:deepseek-v4.1-flash')).toBe(true);
+    expect(cn[0]!.key).not.toBe(group('wb/g:deepseek-v4.1-flash', 'deepseek-v4.1-flash').key);
+  });
+
+  it('裸名规则只归官方，不得吞掉其它供应商的 DeepSeek / Cantus', () => {
+    const official = group('deepseek-flash', 'deepseek-flash');
+    for (const display of ['deepseek/deepseek-flash', 'deepseek:deepseek-flash', 'deepseek-official:deepseek-flash']) {
+      expect(group(display, 'deepseek-flash').key).toBe(official.key);
+    }
+    for (const display of ['openrouter/deepseek-flash', 'openrouter:deepseek-flash']) {
+      const other = group(display, 'deepseek-flash');
+      expect(other.key).not.toBe(official.key);
+      expect(other.label).toBe('openrouter/deepseek-flash');
+    }
+    const cantus = group('openrouter/cantus', 'cantus');
+    expect(cantus.key).not.toBe(group('cantus', 'cantus').key);
+    expect(cantus.label).toBe('openrouter/cantus');
+  });
+
+  it('冒号档位不复制渠道或模型前缀，kimi/antigravity 冒号与斜杠同桶同名', () => {
+    expect(group('sonus:max', 'sonus:max')).toEqual(group('sonus', 'sonus'));
+    expect(group('wb/g:cantus:max', 'cantus:max')).toEqual(group('wb/g:cantus', 'cantus'));
+    expect(group('kimi:k3', 'k3')).toEqual(group('kimi/k3', 'k3'));
+    expect(group('google-antigravity:gemini-4-argon-high', 'gemini-4-argon-high')).toEqual(
+      group('google-antigravity/gemini-4-argon-high', 'gemini-4-argon-high'),
+    );
+  });
+
+  it('通用冒号供应商在变体后缀下仍保留渠道，不与官方同名裂行', () => {
+    expect(group('openrouter:qwen:free', 'qwen:free')).toEqual(group('openrouter/qwen:free', 'qwen:free'));
+    const other = group('openrouter:deepseek-flash:free', 'deepseek-flash:free');
+    expect(other.label).toBe('openrouter/deepseek-flash');
+    expect(other.key).not.toBe(group('deepseek-flash', 'deepseek-flash').key);
   });
 
   it('Ultimate / Sonus 的窗口档与括号补注不参与身份（billing 用真实形态）', () => {

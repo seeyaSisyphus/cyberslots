@@ -24,7 +24,7 @@ import type { SettingsStore } from '../config/settings';
 import { automatedPromptBlockedError } from '../engine/automatedPromptGuard';
 import { L } from '../i18n';
 import { log } from '../log/logger';
-import { estimateRowCostUsd, findPricing, findPricingWithGatewayFallback, pricingTable } from '../usage/pricing';
+import { estimateRowCostUsd, findPricingWithGatewayFallback, pricingTable } from '../usage/pricing';
 import { RaceOrchestrator, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
 import { RaceRepository } from './RaceRepository';
 import { inlineOmpLocalArtifacts } from './engineArtifacts';
@@ -642,12 +642,11 @@ export class RaceManager implements RaceSessionHost {
     const output = usage.outputTokens ?? 0;
     if (!input && !output) return undefined;
     const raw = resolvedModel?.trim() || this.sessions.sessionModelOf(sessionId) || '';
-    // 首选**归一后的计费键**；万未命中再回落到**原样值**查一次。回落不是冗余：
-    // 用户可以在设置里按分段原样名自定义费率（本机 `userPricing` 就有
-    // `stealth/union-alpha`），归一会把它剥成 `union-alpha` —— 只认归一结果就等于
-    // 把用户亲手配的那条费率作废。回落只在首选 miss 时发生，不会改动已命中行的取值。
+    // 先按原始分段查用户专属费率，未命中再按归一计费键查官方裸名条目。
+    // 顺序不能反：裸 `deepseek-flash` 在内置表有价时，`wb/g:deepseek-flash`
+    // 的用户定制价也必须优先，而不是被内置价抢先短路。
     const table = pricingTable();
-    const entry = findPricingWithGatewayFallback(SessionManager.normalizeModelName(raw), table) ?? findPricing(raw, table);
+    const entry = findPricingWithGatewayFallback(raw, table) ?? findPricingWithGatewayFallback(SessionManager.normalizeModelName(raw), table);
     if (!entry) return undefined;
     const cached = Math.min(usage.cachedInputTokens ?? 0, input);
     return estimateRowCostUsd(entry, Date.now(), input, output, cached, this.settings.get().cnyRate, contextUsed);

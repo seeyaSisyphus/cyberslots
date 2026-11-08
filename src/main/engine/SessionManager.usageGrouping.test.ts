@@ -13,13 +13,20 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { SessionMeta } from '@shared/types';
+import type { EngineEvent, SessionMeta } from '@shared/types';
 import type { UsageRow } from '../usage/usageLedger';
 import { setUserPricing } from '../usage/pricing';
 import { SessionManager } from './SessionManager';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
+vi.mock('../engine/claude/resolveClaude', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../engine/claude/resolveClaude')>();
+  return {
+    ...mod,
+    resolveClaudeActualModelId: (alias: string) => alias === 'sonnet' ? 'wb/g:deepseek-flash[1M]' : mod.resolveClaudeActualModelId(alias),
+  };
+});
 
 const dirs: string[] = [];
 
@@ -181,6 +188,186 @@ describe('SessionManager 用量自动合并', () => {
       costPartial: false,
     });
     expect(stats.byModel[0]!.costUsd).toBeGreaterThan(0);
+  });
+
+  it('所有台账来源都保留原始渠道名，WB 与 DeepSeek 官方不混桶', async () => {
+    const { sm, setEnabled } = harness([]);
+    const t0 = Date.now() - 10_000;
+    const wbRows = [1, 2, 3, 4].map((turnId) => row({
+      turnId,
+      ts: t0 + turnId,
+      model: turnId <= 2 ? 'deepseek-flash' : 'deepseek-official/wb/g:deepseek-flash',
+      display: turnId <= 2 ? 'deepseek-official/wb/g:deepseek-flash' : undefined,
+      input: 100 + turnId,
+      output: turnId,
+      cached: 10 + turnId,
+    }));
+    const official = row({ turnId: 5, ts: t0 + 5, model: 'deepseek-official/deepseek-flash', display: undefined, input: 50, output: 5, cached: 15 });
+    const internals = sm as unknown as {
+      usageRollbackLedger: { append(s: string, e: 'dsh', rows: UsageRow[]): Promise<void>; flush(): Promise<void> };
+      usageLedger: { append(s: string, e: 'dsh', rows: UsageRow[]): Promise<void>; flush(): Promise<void> };
+      usageCheckpointLedger: { append(s: string, e: 'dsh', rows: UsageRow[]): Promise<void>; flush(): Promise<void> };
+      directUsage: { entries: () => Array<{ sessionId: string; engine: 'titlegen'; rows: UsageRow[] }> };
+    };
+    await Promise.all([
+      internals.usageRollbackLedger.append('s1', 'dsh', [wbRows[0]!]),
+      internals.usageLedger.append('gone', 'dsh', [wbRows[1]!]),
+      internals.usageCheckpointLedger.append('s1', 'dsh', [wbRows[3]!, official]),
+    ]);
+    internals.directUsage.entries = () => [{ sessionId: '__titlegen__', engine: 'titlegen', rows: [wbRows[2]!] }];
+    await Promise.all([
+      internals.usageRollbackLedger.flush(),
+      internals.usageLedger.flush(),
+      internals.usageCheckpointLedger.flush(),
+    ]);
+    setEnabled(true);
+    const stats = statsOf(sm);
+    const byModel = Object.fromEntries(stats.byModel.map((m) => [m.model, m]));
+    expect(Object.keys(byModel).sort()).toEqual(['deepseek-flash', 'wb/g:deepseek-flash']);
+    expect(byModel['wb/g:deepseek-flash']).toMatchObject({
+      requests: 4,
+      inputTokens: 410,
+      outputTokens: 10,
+      cachedTokens: 50,
+      unpriced: false,
+      costPartial: false,
+    });
+    expect(byModel['wb/g:deepseek-flash']!.costUsd).toBeGreaterThan(0);
+    expect(byModel['deepseek-flash']).toMatchObject({ requests: 1, inputTokens: 50 });
+    expect(stats.byModel.reduce((sum, m) => sum + m.requests, 0)).toBe(stats.totals.requests);
+    expect(stats.byModel.reduce((sum, m) => sum + m.inputTokens, 0)).toBe(stats.totals.inputTokens);
+    expect(stats.byModel.reduce((sum, m) => sum + m.outputTokens, 0)).toBe(stats.totals.outputTokens);
+    expect(stats.byModel.reduce((sum, m) => sum + m.cachedTokens, 0)).toBe(stats.totals.cachedTokens);
+    expect(stats.byModel.reduce((sum, m) => sum + m.costUsd, 0)).toBeCloseTo(stats.totals.costUsd, 12);
+  });
+
+  it('生产计费出口优先使用 WB 分段自定义费率（全局 / 会话 / 单回合）', () => {
+    setUserPricing([{ model: 'wb/g:deepseek-flash', input: 100, output: 200, cacheRead: 10, currency: 'cny' }]);
+    const usage = { inputTokens: 1_000_000, outputTokens: 10_000, cachedInputTokens: 0, apiCalls: 1 };
+    const { sm, setEnabled } = harness([
+      row({ turnId: 1, model: 'deepseek-flash', display: 'deepseek-official/wb/g:deepseek-flash', input: 1_000_000, output: 10_000 }),
+    ]);
+    setEnabled(true);
+    expect(statsOf(sm).byModel[0]?.costUsd).toBeCloseTo(102 / 7.2, 12);
+    expect(sm.sessionUsageCost('s1').costUsd).toBeCloseTo(102 / 7.2, 12);
+    expect(sm.turnUsageCosts('s1', [{
+      messageId: 'm1',
+      createdAt: Date.now(),
+      resolvedModel: 'deepseek-official/wb/g:deepseek-flash',
+      usage,
+    }])).toEqual([{ messageId: 'm1', cost: 102, currency: 'cny' }]);
+  });
+
+  it('claude 别名在途与完成回合保持同桶同名，且总量不变', async () => {
+    const { sm, setEnabled } = harness([]);
+    const internals = sm as unknown as {
+      sessions: Map<string, {
+        meta: SessionMeta;
+        adapter: { snapshotInFlightUsage: () => { inputTokens: number; outputTokens: number; cachedInputTokens: number; apiCalls: number } } | null;
+      }>;
+      trackUsageCheckpoint: (sessionId: string, event: EngineEvent) => void;
+      sweepUsageCheckpoints: () => void;
+      usageRows: () => UsageRow[];
+      usageCheckpointLedger: { flush(): Promise<void> };
+    };
+    const live = internals.sessions.get('s1')!;
+    live.meta = { ...live.meta, engine: 'claude', modelId: 'sonnet' };
+    live.adapter = {
+      snapshotInFlightUsage: () => ({ inputTokens: 100, outputTokens: 10, cachedInputTokens: 20, apiCalls: 1 }),
+    };
+    internals.trackUsageCheckpoint('s1', { type: 'turn.started', turnId: 1 });
+    internals.sweepUsageCheckpoints();
+    await internals.usageCheckpointLedger.flush();
+    setEnabled(true);
+    const before = statsOf(sm);
+    expect(before.byModel).toHaveLength(1);
+    expect(before.byModel[0]).toMatchObject({ model: 'wb/g:deepseek-flash', requests: 1, inputTokens: 100 });
+
+    internals.usageRows = () => [row({
+      turnId: 1,
+      model: 'deepseek-flash',
+      display: 'wb/g:deepseek-flash[1M]',
+      input: 100,
+      output: 10,
+      cached: 20,
+    })];
+    internals.trackUsageCheckpoint('s1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    await internals.usageCheckpointLedger.flush();
+    const after = statsOf(sm);
+    const { questions: beforeQuestions, ...beforeUsage } = before.totals;
+    const { questions: afterQuestions, ...afterUsage } = after.totals;
+    expect(afterUsage).toEqual(beforeUsage);
+    expect(afterQuestions).toBe(beforeQuestions + 1);
+    expect(after.byModel).toHaveLength(1);
+    expect(after.byModel[0]).toMatchObject({ model: 'wb/g:deepseek-flash', requests: 1, inputTokens: 100 });
+  });
+
+  it('同桶有价 + 无价 → costPartial 在全局与会话面板一致', () => {
+    setUserPricing([{ model: 'cantus 400k', input: 1, output: 2, cacheRead: 0.1 }]);
+    const { sm, setEnabled } = harness([
+      row({ turnId: 1, model: 'cantus 400k', display: 'qoder/Cantus 400K', input: 100 }),
+      row({ turnId: 2, model: 'cantus 1m', display: 'qoder/Cantus 1M', input: 50 }),
+    ]);
+    setEnabled(true);
+    expect(statsOf(sm).byModel[0]).toMatchObject({ model: 'qoder/cantus', costPartial: true, unpriced: false });
+    const cost = sm.sessionUsageCost('s1');
+    expect(cost.costPartial).toBe(true);
+    expect(cost.byModel[0]).toMatchObject({ model: 'qoder/cantus', costPartial: true });
+  });
+
+  it('同桶不同费率 → 保留合计但不挂单一条目', () => {
+    setUserPricing([
+      { model: 'cantus 400k', input: 1, output: 2, cacheRead: 0.1 },
+      { model: 'cantus 1m', input: 9, output: 18, cacheRead: 0.9 },
+    ]);
+    const { sm, setEnabled } = harness([
+      row({ turnId: 1, model: 'cantus 400k', display: 'qoder/Cantus 400K', input: 100 }),
+      row({ turnId: 2, model: 'cantus 1m', display: 'qoder/Cantus 1M', input: 50 }),
+    ]);
+    setEnabled(true);
+    const stats = statsOf(sm);
+    expect(stats.byModel[0]).toMatchObject({ model: 'qoder/cantus', unpriced: false, costPartial: false });
+    expect(stats.byModel[0]!.pricing).toBeUndefined();
+    expect(stats.byModel[0]!.costUsd).toBeCloseTo(stats.totals.costUsd, 12);
+  });
+
+  it('free/max/窗口变体不得命中后缀同名费率，档位按分组身份剥离', () => {
+    setUserPricing([{ model: 'free', input: 9, output: 9, cacheRead: 0 }]);
+    const { sm, setEnabled } = harness([
+      row({ turnId: 1, model: 'openrouter/qwen:free', display: 'openrouter/qwen:free', input: 100 }),
+    ]);
+    setEnabled(true);
+    expect(statsOf(sm).byModel[0]).toMatchObject({ model: 'openrouter/qwen', unpriced: true, costUsd: 0 });
+  });
+
+  it('已归一且无 display 的历史行与显式官方名同桶（渠道判据由单测钉住）', () => {
+    const { sm, setEnabled } = harness([
+      row({ turnId: 1, model: 'deepseek-flash', display: undefined, input: 100 }),
+      row({ turnId: 2, model: 'deepseek-flash', display: 'deepseek-official/deepseek-flash', input: 50 }),
+    ]);
+    setEnabled(true);
+    const stats = statsOf(sm);
+    expect(stats.byModel).toHaveLength(1);
+    expect(stats.byModel[0]).toMatchObject({ model: 'deepseek-flash', inputTokens: 150, requests: 2 });
+  });
+
+  it('byModel 分段里的 claude 别名也解析到实际渠道', () => {
+    const { sm, setEnabled } = harness([
+      row({
+        turnId: 1,
+        model: 'sonnet',
+        display: undefined,
+        input: 100,
+        output: 10,
+        cached: 20,
+        byModel: [{ model: 'sonnet', inputTokens: 100, outputTokens: 10, cachedInputTokens: 20, calls: 1 }],
+      }),
+    ]);
+    setEnabled(true);
+    const stats = statsOf(sm);
+    expect(stats.byModel).toHaveLength(1);
+    expect(stats.byModel[0]).toMatchObject({ model: 'wb/g:deepseek-flash', inputTokens: 100 });
+    expect(stats.byModel[0]!.pricing?.model).toBe('deepseek-flash');
   });
 
   it('sessionUsageCost 同口径：会话面板也合并且保留 unpriced', () => {

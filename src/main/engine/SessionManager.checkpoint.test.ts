@@ -141,13 +141,13 @@ describe('SessionManager 在途兜底记账', () => {
     const rows = checkpointRows(sm, 's1');
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ turnId: 7, calls: 4, input: 300, output: 100, cached: 50, model: 'gateway/deepseek-v4-pro', questions: 0 });
-    // 聚合：token/请求入账；模型名归一剥掉 provider 前缀；提问数保持 0。
+    // 聚合：token/请求入账；展示保留 provider，费率查询才归一裸名；提问数保持 0。
     const stats = statsOf(sm);
     expect(stats.totals.questions).toBe(0);
     expect(stats.totals.requests).toBe(4);
     expect(stats.totals.inputTokens).toBe(300);
     expect(stats.totals.outputTokens).toBe(100);
-    expect(stats.byModel.find((m) => m.model === 'deepseek-v4-pro')?.inputTokens).toBe(300);
+    expect(stats.byModel.find((m) => m.model === 'gateway/deepseek-v4-pro')?.inputTokens).toBe(300);
     expect(stats.byEngine.find((e) => e.engine === 'dsh')?.outputTokens).toBe(100);
   });
 
