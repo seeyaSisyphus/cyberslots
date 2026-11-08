@@ -251,6 +251,11 @@ interface SubagentView {
   stream: SubagentStream;
 }
 
+/** 在途工具调用 id → 开卡时的结构化 content（用于 tool.result 时保留结构化 diff）。
+ *  KAP 协议在 tool.result 只返回纯文本输出，但 structured diff 在 tool.start
+ *  的 display.before/after 中已经到达；这里缓存以便终态时合并（契约 202）。 */
+const pendingToolContent = new Map<string, ToolCallContent | undefined>();
+
 /** 一次 question 下发的全量子问题 + 已收集答案（按子问题 id 记账）。 */
 interface QuestionFlow {
   qid: string;
@@ -766,6 +771,8 @@ export class KimiKapAdapter implements EngineAdapter {
     this.bgReceiptToolCalls.clear();
     this.bgTaskNames.clear();
     this.pendingToolTitles.clear();
+    // 契约 202「禁止半迁移」：清空工具调用缓存（KAP 协议 diff/command 结构数据）。
+    pendingToolContent.clear();
     if (this.active) {
       // 尽力中止在途回合；共享 server 不归本 adapter 停。
       // ⚠ skill 槽的记账键是 'skill:<name>' 合成键，拼进 URL 只会吃 40402
@@ -2095,6 +2102,8 @@ export class KimiKapAdapter implements EngineAdapter {
     this.stopGoalPoll();
     this.interactionIngress.resetAll();
     this.transcriptIngress.resetAll();
+    // 契约 202「禁止半迁移」：清空工具调用缓存（KAP 协议 diff/command 结构数据）。
+    pendingToolContent.clear();
     // 终态后不再有事件能收卡/消解交互：主动收掉子代理卡、审批/提问卡与 GoalBar，
     // 否则 UI 会留下永远转圈的子代理卡和可点击但必然失败的审批卡。
     this.cancelAllInteractions();
@@ -2408,7 +2417,14 @@ export class KimiKapAdapter implements EngineAdapter {
           },
           { cwd: this.opts.cwd },
         );
-        if (card) this.emit(card);
+        if (card) {
+          // 缓存开卡时的结构化 content（diff/command 等），供 tool.result 时保留（KAP 协议
+          // result 帧只返回纯文本输出，会浅合并擦掉 structured data）；契约 202「禁止半迁移」。
+          if (content && Object.keys(content).length > 0) {
+            pendingToolContent.set(toolCallId, buildToolContent(content));
+          }
+          this.emit(card);
+        }
         return;
       }
       case 'tool.progress': {
@@ -2500,16 +2516,22 @@ export class KimiKapAdapter implements EngineAdapter {
           return;
         }
         this.agentToolCalls.delete(toolCallId);
+        // 开卡时如果有结构化 content（diff/command 等），需要保留：KAP 的 tool.result
+        // 只返回纯文本输出，用 { text } 浅合并会擦掉 structured data（契约 202）。
+        const cachedContent = pendingToolContent.get(toolCallId);
+        pendingToolContent.delete(toolCallId);
+        // 合并 cachedContent 和 text：cachedContent 可能包含 diff/command 等结构化数据，
+        // text 是引擎输出的正文；buildToolContent 会对有值的字段构建对象（契约 202）。
         const card = buildToolCard({
           turnId,
           toolCallId,
           status: p.isError === true ? 'failed' : 'completed',
           // 塔工具名只在**结果**帧复挂（其它工具保持原状，避免无谓的卡面变化）。
           toolName: towerToolName,
-          // text 可能为 undefined（stringifyOutputFull 对 null 输出）—— 经 buildToolContent
-          // 「有值才建键」，绝不写显式 undefined：渲染层 `{...prev, ...next}` 浅合并下
-          // 显式 undefined 会**擦掉**开卡帧 / 回执帧已写入的 text（本处修复的现存缺陷）。
-          content: buildToolContent({ text }),
+          content: buildToolContent({ 
+            ...cachedContent,
+            text,
+          }),
         });
         if (card) this.emit(card);
         return;

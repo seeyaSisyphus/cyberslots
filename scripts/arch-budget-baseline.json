@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-05.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-08.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -16,9 +16,9 @@
   },
   "grandfathered": {
     "mobile/src/components/TurnParts.tsx": {
-      "branches": 509,
-      "statements": 583,
-      "bytes": 113124
+      "branches": 506,
+      "statements": 582,
+      "bytes": 112845
     },
     "mobile/src/pages/SessionPage.tsx": {
       "branches": 1419,
@@ -46,9 +46,9 @@
       "bytes": 654196
     },
     "src/main/engine/changeTracker.ts": {
-      "branches": 850,
-      "statements": 2022,
-      "bytes": 187518
+      "branches": 849,
+      "statements": 2018,
+      "bytes": 187502
     },
     "src/main/engine/claude/ClaudeAdapter.ts": {
       "branches": 1463,
@@ -56,9 +56,9 @@
       "bytes": 392406
     },
     "src/main/engine/codex/CodexAdapter.ts": {
-      "branches": 649,
+      "branches": 648,
       "statements": 1431,
-      "bytes": 178431
+      "bytes": 177875
     },
     "src/main/engine/dsh/DshAdapter.ts": {
       "branches": 669,
@@ -71,9 +71,9 @@
       "bytes": 116087
     },
     "src/main/engine/kimi/KimiKapAdapter.ts": {
-      "branches": 640,
-      "statements": 1434,
-      "bytes": 164153
+      "branches": 641,
+      "statements": 1443,
+      "bytes": 164846
     },
     "src/main/engine/omp/OmpAdapter.ts": {
       "branches": 1239,
@@ -5224,6 +5224,70 @@
         "bytes": 246511
       },
       "reason": "catalog error 处理正确化；disposed 检查；竞态保护；backoff 前置（P1 修复 + 值得修复问题）"
+    },
+    {
+      "date": "2026-11-08",
+      "path": "mobile/src/components/TurnParts.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 509,
+        "statements": 583,
+        "bytes": 113124
+      },
+      "to": {
+        "branches": 506,
+        "statements": 582,
+        "bytes": 112845
+      },
+      "reason": "实测下降：branches 509→506, statements 583→582, bytes 113124→112845"
+    },
+    {
+      "date": "2026-11-08",
+      "path": "src/main/engine/changeTracker.ts",
+      "action": "lower",
+      "from": {
+        "branches": 850,
+        "statements": 2022,
+        "bytes": 187518
+      },
+      "to": {
+        "branches": 849,
+        "statements": 2018,
+        "bytes": 187502
+      },
+      "reason": "实测下降：branches 850→849, statements 2022→2018, bytes 187518→187502"
+    },
+    {
+      "date": "2026-11-08",
+      "path": "src/main/engine/codex/CodexAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 649,
+        "statements": 1431,
+        "bytes": 178431
+      },
+      "to": {
+        "branches": 648,
+        "statements": 1431,
+        "bytes": 177875
+      },
+      "reason": "实测下降：branches 649→648, bytes 178431→177875"
+    },
+    {
+      "date": "2026-11-08",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 640,
+        "statements": 1434,
+        "bytes": 164153
+      },
+      "to": {
+        "branches": 641,
+        "statements": 1443,
+        "bytes": 164846
+      },
+      "reason": "kimi diff preservation: add pendingToolContent cache to fix change list display"
     }
   ],
   "policyHistory": []
