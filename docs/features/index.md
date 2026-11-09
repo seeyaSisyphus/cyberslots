@@ -1,5 +1,16 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-11-09 追加（费率估算只认厂商官方价 —— 在线源白名单 · 官方人民币内置行 · 缓存代数，功能设计遗漏补齐，详见 [04-features/04-16-usage-stats.md](04-features/04-16-usage-stats.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户拿一张用量卡问「这些用量预估 ¥3,449？对吗」。核对确认属**功能设计遗漏**：在线费率表按「开放目录有什么就用什么」全量采信，漏了「渠道/代理商不是费率真源」这条边界。models.dev 同一模型常有几十个转售行，原实现全 provider 遍历 + `out.has` 先到先得，实测 `k3.1-pro` 被 venice 的 $3.75/$18.75/$0.375 命中（官方 $2/$10/$0.2 的 **1.875 倍**），单会话估算从 ¥1,664 虚高到 ¥3,449。落地：
+> - **① 在线源白名单（`OFFICIAL_PRICING_PROVIDERS`）** —— 只采信 18 个厂商官方 provider 且按厂商限定自有家族：Kimi/DeepSeek/GLM/MiniMax 取各自 `kimi-`/`deepseek-`/`glm-`/`minimax-`；平台只取自有模型（百炼→qwen/qwq/qvq、火山→豆包、腾讯 TokenHub→`hy`、阶跃/小米/LongCat 各自家族）；国际 `openai`/`anthropic`/`google`/`xai`。聚合转售渠道（openrouter / nearai / venice / 302ai / nano-gpt / llmgateway / kilo / deepinfra / novita / fireworks…）、代理型（`google-vertex` 整条删除——它托管 llama/mistral/codestral/`glm-5.2-maas`/`claude-*-default` 等别家模型，Gemini 本体由 `google` 提供）、订阅套餐（`*-coding-plan` / `*-token-plan`，cost 全 0 天然跳过）一律不采信。真实目录 1,753+ 行收敛为 **160 行**、转售污染 0 行。
+> - **② 官方人民币内置行补齐** —— `kimi-k3.1-pro`(13/68/1.30)、`kimi-k3.1-pro-highspeed`(26/136/1.30)、`minimax-m3.1-flash`(1/4/0.10)，并按官网逐代列出 K2 系列（`kimi-k2.7-code` 6.5/27/1.3、`-highspeed` 13/54/2.6、`kimi-k2.6` 6.5/27/1.1）—— 内置有 `kimi-k2` 兜底行，缺条目会经点线变体落进兜底档少算约 10 倍；highspeed 必须与普通版成对，否则被段前缀按半价计。
+> - **③ 缓存代数 + 原子写** —— `PRICING_CACHE_VERSION` 升到 3：旧缓存条目已丢 provider 出处、无法判定谁是官方，整份不采信并重拉；空数组也清 `onlineEntries`（防旧行复活）；`fetchedAt` 只决定是否重取；落盘改 `writeJsonAtomic`。**改白名单必须 +1 代数**。
+> - **④ 日期后缀别名取最新 + 币种统一** —— 官方目录带 `-YYMMDD` 后缀而引擎上报无后缀名，补去后缀别名，同 base 多快照取日期最大（实测混排差 9 倍价）；`zhipuai`/`zai` 都入 CNY 回标集合。
+> - **关键文件**：`src/main/usage/pricing.ts`、`src/main/usage/pricing.test.ts`。
+> - **验证** —— `pricing.test.ts` **65 例全绿**；`src/main/usage` + `RaceManager.costKey` + UI 三态共 **11 文件 / 148 例全绿**；`typecheck:node` 0 错、`oxlint` 0 警告、`check-reuse` OK；真实目录 160 行、转售污染 0；本机历史 2,871 行重算无价上行降至 0.62%。四路子代理对抗审核关闭 1 高危（`google-vertex` 全量采信）、1 中危（负例未钉死）、7 低危；按契约 417 **未跑全量**。**待用户实测**：重启应用后用量页 `kimi/k3.1 pro` 行应从 ¥3,449 变 ≈**¥1,669**，费率悬浮显示 `kimi-k3.1-pro · CNY / 1M tokens · 13 / 68 / 1.30`。
+> - **行为口诀**：**「只认厂商一手价，转售与包月一概不认；家族兜底行必须逐代列全，改白名单就换代数」**。
+>
+> 最后更新：2026-11-09（**费率估算只认厂商官方价** —— 在线源白名单 · 官方人民币内置行 · 缓存代数 · 日期别名取最新；定向 65 例与 148 例全绿，待用户实测）
+
 > 🆕 **2026-11-09 追加（进行中 fork / 切引擎改为崩溃重启式历史收敛 —— 新分支保留全部已产生内容却不再永久 Thinking/Running · 源会话继续执行 · worktree 复制当前文件并披露非原子快照，功能设计遗漏补齐，详见 [04-features/04-08-sidechat.md](04-features/04-08-sidechat.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户报「回合正在 Thinking / Running 时切换引擎或 fork，新对话仍永远显示进行中」。核对确认属**功能设计遗漏**：派生路径只规划了「把源历史复制到新会话」，漏了「新会话没有源回合的后续终态事件」这一执行所有权边界。`SessionManager.fork()` / `forkToEngineInner()` 把含 `thinking.streaming=true`、`tool_call.status='in_progress'` 的原始消息直接写入新分支消息库，而活动态恢复 `reconcilePersistedMessages` 只在冷加载执行，热写入分支不会重跑 → 卡片永远转圈。落地：
 > - **① 单一恢复函数（`src/main/engine/historyRecovery.ts`）** —— 抽出 `recoverInterruptedMessages`：冷加载用 `restart` 模式保留既有语义；派生导入用 `handover` 模式，把所有非终态工具收为 `canceled` 并同批收口 Workflow 视图/成员，未答审批与提问落 `__cancelled__`，计划 `in_progress → pending`，Thinking/正文 `streaming → false`。写时复制、幂等、正文/工具输出/diff/附件全部保留。
 > - **② 预检与实切同快照（`SessionManager.handoverHistorySnapshot`）** —— `fork()`、`planEngineSwitch()`、`forkToEngineInner()` 共用同一恢复结果；分支消息库、文本种子、原生 codec 和协议级延迟注入不再各取一份。源会话忙时继续操作，不再额外冷唤醒源引擎。

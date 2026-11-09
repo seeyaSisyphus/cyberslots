@@ -6,7 +6,10 @@
  * - 内置静态表：按各官方定价页核对的快照（cyberslots 常用模型 + 家族兜底），
  *   国内模型直接录人民币原价，含 DeepSeek 2026-08-16 起的高峰/错峰分段计价；
  * - 在线刷新：启动后台尝试拉 https://models.dev/api.json（开放数据源，
- *   15s 超时、7 天节流、失败静默）。models.dev 只提供 USD 归一价，因此
+ *   15s 超时、7 天节流、失败静默），**但只采信厂商自己的条目**
+ *   （`OFFICIAL_PRICING_PROVIDERS` 白名单：聚合/转售渠道与订阅套餐一律不用，
+ *   百炼只取 qwen、火山只取豆包 —— 费率估算只走厂商官方价）；
+ *   models.dev 只提供 USD 归一价，因此
  *   在线 USD 条目不覆盖同名内置 CNY 原价条目；对已知国内厂商的在线条目按
  *   快照汇率回标 CNY（精确原价仍以官网/用户覆盖为准）；
  * - 费用估算统一折算为 USD 汇总（CNY 条目按 settings.cnyRate 折算），
@@ -20,12 +23,12 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
-import { writeFile as writeFileAsync } from 'node:fs/promises';
 
 import type { HolidayCalendar, OffpeakTimezone, PricingCurrency, PricingEntry, PricingSourceEntry, PricingTier } from '@shared/types';
 import { inOffpeakAt } from '@shared/offpeakWindow';
 import { isModelVariantSuffix, stripGatewayPrefixOnce, stripModelVariantSuffix } from '@shared/modelName';
 import { log } from '../log/logger';
+import { writeJsonAtomic } from '../util/atomicFile';
 
 // ------------------------------------------------------------- 费率结构
 
@@ -102,12 +105,27 @@ const BUILTIN_PRICING: PricingEntry[] = [
   // V3.2 时代（官网人民币标价，不分段）
   { model: 'deepseek-chat', currency: 'cny', input: cny(0.28), output: cny(0.42), cacheRead: cny(0.028) },
   { model: 'deepseek-reasoner', currency: 'cny', input: cny(0.55), output: cny(2.19), cacheRead: cny(0.14) },
-  // Kimi（Moonshot，官网人民币标价）
+  // Kimi（Moonshot，官网人民币标价：platform.kimi.com/docs/pricing/chat）
+  // K3.1 Pro 官网 13 / 68 / 缓存命中 1.30（Highspeed 翻倍 26 / 136，命中同价）。
+  // 两条必须都在：`kimi-k3.1-pro` 是 `kimi-k3.1-pro-highspeed` 的段前缀，
+  // 少了 Highspeed 行会把它按普通版半价计（2 倍偏低）。
+  { model: 'kimi-k3.1-pro', currency: 'cny', input: 13.0, output: 68.0, cacheRead: 1.30 },
+  { model: 'kimi-k3.1-pro-highspeed', currency: 'cny', input: 26.0, output: 136.0, cacheRead: 1.30 },
   { model: 'kimi-k3', currency: 'cny', input: 20.0, output: 100.0, cacheRead: 2.0 },
   { model: 'k3-256k', currency: 'cny', input: 10.0, output: 50.0, cacheRead: 1.0 },
+  // K2 系列（官网同页；2026-12 月底下线）。**必须逐条列出**：下面有 `kimi-k2`
+  // 家族兜底行（0.6/2.5/0.15），缺条目时 `kimi-k2.7-code` 这类名字会经点线变体
+  // 段前缀落进兜底档 —— 低估约 10 倍。离线/在线刷新失败时只有内置表可用，
+  // 所以这里不能只靠 models.dev 兜。
+  { model: 'kimi-k2.7-code-highspeed', currency: 'cny', input: 13.0, output: 54.0, cacheRead: 2.60 },
+  { model: 'kimi-k2.7-code', currency: 'cny', input: 6.5, output: 27.0, cacheRead: 1.30 },
+  { model: 'kimi-k2.6', currency: 'cny', input: 6.5, output: 27.0, cacheRead: 1.10 },
   { model: 'kimi-k2-thinking', currency: 'cny', input: cny(0.6), output: cny(2.5), cacheRead: cny(0.15) },
   { model: 'kimi-k2', currency: 'cny', input: cny(0.6), output: cny(2.5), cacheRead: cny(0.15) },
-  // MiniMax（官网人民币标价；M3 按上下文长度分档，下为「永久五折」生效价）
+  // MiniMax（官网人民币标价：platform.minimaxi.com/docs/pricing/overview）
+  // M3.1-Flash 1 / 4 / 缓存命中 0.10 —— 缺这行时 `minimax-m3.1-flash` 的点线
+  // 变体会段前缀落进 `minimax-m3` 档（2.1 / 8.4 / 0.42，缓存价 4.2 倍偏高）。
+  { model: 'minimax-m3.1-flash', currency: 'cny', input: 1.0, output: 4.0, cacheRead: 0.10 },
   {
     model: 'minimax-m3',
     currency: 'cny',
@@ -326,9 +344,17 @@ const MODELS_DEV_URL = 'https://models.dev/api.json';
 const REFRESH_EVERY_MS = 7 * 24 * 3_600_000;
 const FETCH_TIMEOUT_MS = 15_000;
 
-/** models.dev 中官网人民币标价的国内厂商 id（开放目录无原币字段，只能按厂商归类）。 */
+/** models.dev 中「官网人民币标价」的国内厂商 id（开放目录无原币字段，只能按厂商归类）。
+ *  `-cn` 后缀站与主站同币种口径（如 `moonshotai` / `moonshotai-cn` 都按人民币官网价回标）。
+ *
+ *  目录值全是 USD 归一价（实测 deepseek 闲时 0.15 USD × 7.2 ≈ 官方 ¥1），所以
+ *  官方人民币计价的站一律入册、由 `toNative` 回标 CNY；`zhipuai`（国内站）与
+ *  `zai`（国际站）都入册，避免同一厂商在设置页一半显示 ¥、一半显示 $。
+ *  名单里有当前不在白名单的 id（`baidu` / `tencent` 等），保留只为放开时不必
+ *  再想币种。 */
 const CNY_MODELS_DEV_PROVIDERS = new Set([
   'alibaba',
+  'alibaba-cn',
   'baidu',
   'baidu-cloud',
   'bytedance',
@@ -336,15 +362,20 @@ const CNY_MODELS_DEV_PROVIDERS = new Set([
   'longcat',
   'minimax-cn',
   'moonshotai',
+  'moonshotai-cn',
   'stepfun',
   'tencent',
+  'tencent-tokenhub',
   'volcengine',
   'xiaomi',
   'zai',
   'zhipu',
+  'zhipuai',
 ]);
 
 interface PricingCacheFile {
+  /** 缓存格式代数（缺省 = 1：全量 provider 未过滤的旧缓存）。 */
+  version?: number;
   fetchedAt: number;
   models: PricingEntry[];
 }
@@ -452,19 +483,33 @@ export function refreshModelPricing(file: string): Promise<void> {
     } catch (err) {
       log.warn('usage', 'model pricing cache unreadable, refetching', { file }, err);
     }
-    if (!cache || !Array.isArray(cache.models) || Date.now() - cache.fetchedAt >= REFRESH_EVERY_MS) {
-      const fresh = await fetchModelsDev();
+    // **认代数，不认内容**：只有当代缓存可采信。旧缓存（无 version）混着聚合/
+    // 转售渠道行，且条目已丢 provider 出处、无法再判定谁是官方 —— 整份不采信，
+    // 重拉一次（拉不到就只用内置表）。future 代数同样视为未知：只重取、不迁移。
+    // `usable` 只认「代数 + 数组」；`fetchedAt` 仅决定要不要重取（无效/过期都重取）。
+    const usable = !!cache && Array.isArray(cache.models) && cache.version === PRICING_CACHE_VERSION;
+    const fetchedAt = cache?.fetchedAt;
+    const stale = !usable || !Number.isFinite(fetchedAt) || Date.now() - fetchedAt! >= REFRESH_EVERY_MS;
+    if (stale) {
+      const fresh = await fetchModelsDev().catch((err) => {
+        log.warn('usage', 'model pricing refresh failed, keeping cached/builtin table', { file }, err);
+        return undefined;
+      });
       if (fresh) {
-        cache = { fetchedAt: Date.now(), models: fresh };
+        cache = { version: PRICING_CACHE_VERSION, fetchedAt: Date.now(), models: fresh };
         try {
-          await writeFileAsync(file, JSON.stringify(cache), 'utf8');
+          // 原子写：直写失败（ENOSPC 等）会把缓存截成半截 JSON，下次启动只能丢掉
+          // 整份重拉（见 atomicFile.ts 记的截断事故）。
+          await writeJsonAtomic(file, cache);
         } catch (err) {
           log.warn('usage', 'model pricing cache write failed', { file }, err);
         }
         log.info('usage', 'model pricing refreshed from models.dev', { count: fresh.length });
       }
     }
-    if (cache?.models?.length) {
+    // 空数组是**可信的当代缓存**（表达「在线表为空」），也要清表：留着上一轮的
+    // onlineEntries 会让旧行复活。
+    if (cache && Array.isArray(cache.models) && cache.version === PRICING_CACHE_VERSION) {
       onlineEntries = cache.models;
       mergedTable = null;
     }
@@ -477,43 +522,128 @@ export function refreshModelPricing(file: string): Promise<void> {
   return refreshInFlight;
 }
 
-/** 拉取并归一 models.dev 全量文本模型费率；失败返回 undefined。
+/** models.dev 采信名单：**只收厂商自己的条目**，且按厂商限定模型家族。
+ *
+ *  用户裁决（2026-11-09）：费率估算只走厂商订的官方费率。
+ *  - **聚合/转售渠道一律不采信**（openrouter / nearai / venice / 302ai / nano-gpt /
+ *    llmgateway / requesty / kilo / deepinfra / novita / fireworks …）：它们的价是
+ *    加价转售。此前从全量 provider 里「先到先得」，同一模型几十行转售价会把官方行
+ *    顶掉 —— 实测 `k3.1-pro` 被 venice 的 $3.75/$18.75/$0.375 命中（官方
+ *    $2/$10/$0.2 的 1.875 倍），单会话估算从 ¥1,664 虚高到 ¥3,449。
+ *  - **平台一律只取自有模型家族**：百炼（alibaba*）只取 qwen/qwq/qvq，火山
+ *    （volcengine）只取豆包；它们转售的 DeepSeek/Kimi/GLM 走各自厂商官方费率，
+ *    不取平台加价。
+ *  - **同厂镜像/转售平台整条不收**：`google-vertex` 被删掉 —— 它托管 llama /
+ *    mistral / codestral / `glm-5.2-maas` / `deepseek-v3.x-maas` 与
+ *    `claude-*-default`（别家模型，归一后的 key 会直接冒充官方），而 Gemini
+ *    本体全部由 `google` 提供（实测 vertex 独有 key 无一不是转售行）。
+ *    `google-vertex-anthropic` 与各 `*-coding-plan` / `*-token-plan` 同理。
+ *    cost 全 0 的行另有 `num()` 兜底跳过（0 视作无值）。
+ *
+ *  数组顺序即优先级（同 key 先到先得）：国内官方站先于国际官方站。 */
+const OFFICIAL_PRICING_PROVIDERS: ReadonlyArray<{ id: string; models: RegExp }> = [
+  { id: 'moonshotai-cn', models: /^kimi-/ },
+  { id: 'moonshotai', models: /^kimi-/ },
+  { id: 'deepseek', models: /^deepseek-/ },
+  { id: 'zhipuai', models: /^glm-/ },
+  { id: 'zai', models: /^glm-/ },
+  { id: 'minimax-cn', models: /^minimax-/ },
+  { id: 'minimax', models: /^minimax-/ },
+  // 平台侧：只取平台自有模型家族（不取平台转售的第三方模型）
+  { id: 'alibaba-cn', models: /^q(wen|wq|vq)/ },
+  { id: 'alibaba', models: /^q(wen|wq|vq)/ },
+  { id: 'volcengine', models: /^doubao/ },
+  // 腾讯 TokenHub（混元 hy* 自有模型）：本仓赛马真机角色模型 `hy4-preview`
+  // 只有这里给价（hy3 系列 cost 全 0 → `num()` 天然跳过）。
+  { id: 'tencent-tokenhub', models: /^hy/ },
+  // 其余国内官方平台（自有模型只有这些家族；目录里没有转售行）
+  { id: 'stepfun', models: /^step-/ },
+  { id: 'xiaomi', models: /^mimo/ },
+  { id: 'longcat', models: /^longcat/ },
+  // 国际厂商官方（`mistral` 刻意不收：其官方目录混着 `glm-5-2` / `zai-glm-5-2`
+  // 这类转售行，要收必须逐家族白名单；本机无用量，需要时再加）
+  { id: 'openai', models: /./ },
+  { id: 'anthropic', models: /./ },
+  { id: 'google', models: /./ },
+  { id: 'xai', models: /./ },
+];
+
+/** 缓存格式代数：升级后旧缓存里的聚合渠道行必须作废（见 `refreshModelPricing`
+ *  的降级分支），否则「只取官方费率」要等 7 天节流后再生效。
+ *  **改白名单/家族正则时必须 +1**：代数是缓存失效的唯一开关，缓存里不存
+ *  provider 出处，无法在加载时按新白名单二次过滤 —— 漏 bump 会让跑过旧版本
+ *  的机器继续带着旧行最长 7 天。 */
+const PRICING_CACHE_VERSION = 3;
+
+/** models.dev 原始数据 → 采信条目（纯函数，导出供单测：白名单、家族过滤、
+ *  去重顺序、国内原价折算全在这里，`fetchModelsDev` 只负责网络）。
  *  models.dev 只提供 USD 归一价：国际厂商条目保持 USD；已知国内厂商条目按
  *  快照汇率回标 CNY（精确官网人民币原价优先使用内置表/用户覆盖）。 */
+export function modelsDevPricingEntries(
+  data: Record<string, { models?: Record<string, ModelsDevModel> }>,
+): PricingEntry[] {
+  const out = new Map<string, PricingEntry>();
+  const aliasKeys = new Map<string, { entry: PricingEntry; stamp: string }>();
+  for (const { id, models: matcher } of OFFICIAL_PRICING_PROVIDERS) {
+    const provider = data[id];
+    if (!provider) continue;
+    const currency: PricingCurrency = CNY_MODELS_DEV_PROVIDERS.has(id) ? 'cny' : 'usd';
+    const toNative = (v: number): number => (currency === 'cny' ? Number((v * CNY_SNAPSHOT_RATE).toFixed(2)) : v);
+    for (const [modelId, m] of Object.entries(provider.models ?? {})) {
+      if (m?.status?.toLowerCase() === 'deprecated') continue;
+      const mods = Array.isArray(m?.modalities?.output) ? m.modalities.output : undefined;
+      if (mods?.length && !mods.includes('text')) continue;
+      const input = num(m?.cost?.input);
+      const output = num(m?.cost?.output);
+      if (input == null && output == null) continue;
+      // 归一（**models.dev 目录专用简化版**，与 SessionManager.normalizeModelName 刻意分叉）：
+      // 只做「去 provider 前缀 / 剥 ':' 段 / '@'→'-' / 转小写 / 剥尾部 [1M]」。
+      // 差别：不解析 Claude 别名槽位、只剥一层前缀 —— 这里生成的是**费率表 key**，
+      // 表内条目名必须保持目录原样，多归一反而会让同名条目互相覆盖。
+      let key = modelId.slice(modelId.lastIndexOf('/') + 1).split(':')[0]!.replace(/@/g, '-').toLowerCase();
+      if (key.endsWith('[1m]')) key = key.slice(0, -4);
+      if (!key || key.includes('embed') || key.includes('whisper') || key.includes('tts') || key.includes('realtime')) continue;
+      if (!matcher.test(key)) continue;
+      if (out.has(key)) continue;
+      const entry: PricingEntry = {
+        model: key,
+        currency,
+        input: toNative(input ?? 0),
+        output: toNative(output ?? 0),
+        cacheRead: toNative(num(m?.cost?.cache_read) ?? 0),
+      };
+      out.set(key, entry);
+      // 官方目录常用「-YYMMDD / -YYYYMMDD」版本后缀（火山 `doubao-seed-2-0-pro-260215`、
+      // 智谱 `glm-4.6-260101`…），而引擎上报的是无后缀名；`findPricing` 只支持
+      // 「查询名以条目名开头」的前缀匹配，条目更长时匹配不到 —— 故补一条去后缀
+      // 别名。别名先入暂存表，结束时只补空缺，绝不覆盖真名条目（避免别名抢位
+      // 把后面 provider 的同名真条目挡在 `out.has(key)` 之外）。
+      // 同一 base 出现多个日期快照时**取日期最大的一条**（不能靠目录顺序：
+      // 实测两个快照混排时差 9 倍价）。6 位年份补成 20xx 再比，避免 '251228'
+      // 与 '20251228' 字符串序错位。
+      const suffix = /-(\d{8}|\d{6})$/.exec(key);
+      if (suffix) {
+        const alias = key.slice(0, suffix.index);
+        const stamp = suffix[1]!.length === 6 ? `20${suffix[1]}` : suffix[1]!;
+        const prev = aliasKeys.get(alias);
+        if (!prev || stamp > prev.stamp) aliasKeys.set(alias, { entry, stamp });
+      }
+    }
+  }
+  for (const [alias, { entry }] of aliasKeys) if (!out.has(alias)) out.set(alias, { ...entry, model: alias });
+  return [...out.values()];
+}
+
+/** 拉取并归一 models.dev 文本模型费率（按 `OFFICIAL_PRICING_PROVIDERS` 白名单）；
+ *  失败返回 undefined。 */
 async function fetchModelsDev(): Promise<PricingEntry[] | undefined> {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   try {
     const res = await fetch(MODELS_DEV_URL, { signal: ctrl.signal });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = (await res.json()) as Record<string, { name?: string; models?: Record<string, ModelsDevModel> }>;
-    const out = new Map<string, PricingEntry>();
-    for (const [providerId, provider] of Object.entries(data)) {
-      const currency: PricingCurrency = CNY_MODELS_DEV_PROVIDERS.has(providerId.toLowerCase()) ? 'cny' : 'usd';
-      const toNative = (v: number): number => (currency === 'cny' ? Number((v * CNY_SNAPSHOT_RATE).toFixed(2)) : v);
-      for (const [modelId, m] of Object.entries(provider.models ?? {})) {
-        if (m?.status?.toLowerCase() === 'deprecated') continue;
-        const mods = Array.isArray(m?.modalities?.output) ? m.modalities.output : undefined;
-        if (mods?.length && !mods.includes('text')) continue;
-        const input = num(m?.cost?.input);
-        const output = num(m?.cost?.output);
-        if (input == null && output == null) continue;
-        // 归一与 normalizeModelName 同口径：去 provider 前缀、剥 ':' 段、转小写。
-        let key = modelId.slice(modelId.lastIndexOf('/') + 1).split(':')[0]!.replace(/@/g, '-').toLowerCase();
-        if (key.endsWith('[1m]')) key = key.slice(0, -4);
-        if (!key || key.includes('embed') || key.includes('whisper') || key.includes('tts') || key.includes('realtime')) continue;
-        if (!out.has(key)) {
-          out.set(key, {
-            model: key,
-            currency,
-            input: toNative(input ?? 0),
-            output: toNative(output ?? 0),
-            cacheRead: toNative(num(m?.cost?.cache_read) ?? 0),
-          });
-        }
-      }
-    }
-    return [...out.values()];
+    const data = (await res.json()) as Record<string, { models?: Record<string, ModelsDevModel> }>;
+    return modelsDevPricingEntries(data);
   } finally {
     clearTimeout(timer);
   }

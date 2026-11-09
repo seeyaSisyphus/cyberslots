@@ -4,7 +4,11 @@
  * models.dev 数据归一。
  */
 
-import { describe, expect, it } from 'vitest';
+import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { describe, expect, it, vi } from 'vitest';
 
 import { inOffpeakAt, inWindow } from '@shared/offpeakWindow';
 import {
@@ -15,8 +19,10 @@ import {
   estimateRowCostUsd,
   findPricing,
   findPricingWithGatewayFallback,
+  modelsDevPricingEntries,
   pricingFingerprint,
   pricingTable,
+  refreshModelPricing,
   setHolidayCalendar,
   setPricingExcluded,
   setUserPricing,
@@ -516,5 +522,279 @@ describe('effectivePricingTable 冲突检测', () => {
     expect(row.ignoredSyncFp).not.toBe(row.official!.fp);
     expect(hasConflict(row)).toBe(true);
     setUserPricing([]);
+  });
+});
+
+describe('modelsDevPricingEntries（只采信厂商官方条目）', () => {
+  const cost = (input: number, output: number, cacheRead = 0) => ({ cost: { input, output, cache_read: cacheRead } });
+
+  it('厂商官方 provider 采信，聚合/转售渠道一律不采信', () => {
+    const entries = modelsDevPricingEntries({
+      moonshotai: { models: { 'kimi-k3.1-pro': cost(2, 10, 0.2) } },
+      // 同一模型的转售行：$3.75 是官方 $2 的 1.875 倍（真实事故数）
+      venice: { models: { 'kimi-k3-1-pro': cost(3.75, 18.75, 0.375) } },
+      openrouter: { models: { 'moonshotai/kimi-k3.1-pro': cost(2, 10, 0.2) } },
+      nearai: { models: { 'moonshotai/kimi-k3.1-pro': cost(2, 10, 0.2) } },
+    });
+    expect(entries.map((e) => e.model)).toEqual(['kimi-k3.1-pro']);
+    // 官方 moonshotai $2 按官网人民币口径回标（×7.2 快照汇率 = 14.4）；
+    // 若被 venice 的 $3.75 命中会变成 27。
+    expect(entries[0]!.input).toBe(14.4);
+    expect(entries.some((e) => e.model === 'kimi-k3-1-pro')).toBe(false);
+  });
+
+  it('聚合渠道排在官方之前也不采信（真实目录里转售商就在下标 0）', () => {
+    const entries = modelsDevPricingEntries({
+      // JSON 顺序模拟真实目录：空转售商在前
+      unorouter: { models: { 'claude-sonnet-5': cost(9.9, 9.9, 9.9) } },
+      boundless: { models: { 'gpt-6-sol': cost(8.8, 8.8, 8.8) } },
+      openai: { models: { 'gpt-6-sol': cost(2, 10, 0.2) } },
+      anthropic: { models: { 'claude-sonnet-5': cost(2, 10, 0.2) } },
+    });
+    expect(entries.map((e) => e.model).sort()).toEqual(['claude-sonnet-5', 'gpt-6-sol']);
+    expect(entries.find((e) => e.model === 'gpt-6-sol')!.input).toBe(2);
+    expect(entries.find((e) => e.model === 'claude-sonnet-5')!.input).toBe(2);
+  });
+
+  it('google-vertex 整条不收：别家模型（llama/mistral/codestral/glm-maas/claude@default）一条都进不来', () => {
+    const entries = modelsDevPricingEntries({
+      google: { models: { 'gemini-3.8-flash': cost(0.75, 3.75, 0.075) } },
+      'google-vertex': {
+        models: {
+          'gemini-3.8-flash': cost(0.75, 3.75, 0.075), // 与 google 同价，由 google 先到
+          'meta/llama-4-scout-17b-16e-instruct-maas': cost(0.25, 0.8),
+          'mistral-medium-3': cost(0.4, 2),
+          'codestral-2': cost(0.3, 1.5),
+          'glm-5.2-maas': cost(1.4, 4.4),
+          'claude-sonnet-5@default': cost(2, 10, 0.2),
+        },
+      },
+      'google-vertex-anthropic': { models: { 'claude-opus-5': cost(5, 25, 0.5) } },
+    });
+    expect(entries.map((e) => e.model)).toEqual(['gemini-3.8-flash']);
+  });
+
+  it('百炼只取 qwen 系列：平台转售的 DeepSeek/Kimi 不入表', () => {
+    const entries = modelsDevPricingEntries({
+      alibaba: {
+        models: {
+          'qwen3.8-max': cost(2, 6, 0.25),
+          'qvq-max': cost(1.2, 4.8),
+          'deepseek-v4.1-flash': cost(0.3, 1.19),
+          'kimi-k3': cost(1, 2),
+        },
+      },
+    });
+    expect(entries.map((e) => e.model).sort()).toEqual(['qvq-max', 'qwen3.8-max']);
+  });
+
+  it('火山只取豆包系列：平台上转售的 DeepSeek 不入表', () => {
+    const entries = modelsDevPricingEntries({
+      volcengine: {
+        models: {
+          'doubao-seed-2-0-pro-260215': cost(0.47, 2.37, 0.095),
+          'deepseek-v4-pro-ga-260813': cost(1.33, 4.0, 0.04),
+        },
+      },
+    });
+    // 原键 + 去版本后缀别名（引擎上报的是无后缀名，前缀匹配方向接不住更长的键）
+    expect(entries.map((e) => e.model)).toEqual(['doubao-seed-2-0-pro-260215', 'doubao-seed-2-0-pro']);
+    expect(entries.some((e) => e.model.includes('deepseek'))).toBe(false);
+  });
+
+  it('腾讯 TokenHub 自有混元模型在册（赛马真机角色 hy4-preview 靠它给价）', () => {
+    const entries = modelsDevPricingEntries({
+      'tencent-tokenhub': {
+        models: {
+          'hy4-preview': { cost: { input: 0.834, output: 2.501, cache_read: 0.042 } },
+          hy3: { cost: { input: 0, output: 0, cache_read: 0 } }, // 套餐 0 元 → 跳过
+          'glm-5': { cost: { input: 0.1, output: 0.2 } }, // 平台转售第三方 → 不取
+        },
+      },
+    });
+    expect(entries.map((e) => e.model)).toEqual(['hy4-preview']);
+    expect(entries[0]!.input).toBe(6); // 0.834 × 7.2 快照汇率（CNY 原价回标）
+  });
+
+  it('qwq（Qwen 推理系列）与 qwen 同属自有家族，转售第三方仍不进', () => {
+    const entries = modelsDevPricingEntries({
+      alibaba: {
+        models: {
+          'qwq-plus': cost(1.6, 6.4),
+          'qwen3.8-max': cost(2, 6, 0.25),
+          'glm-5.3': cost(1.1, 3.8),
+        },
+      },
+    });
+    expect(entries.map((e) => e.model).sort()).toEqual(['qwen3.8-max', 'qwq-plus']);
+  });
+
+  it('同一 base 多个日期快照：别名取日期最大的一条（不靠目录顺序）', () => {
+    const entries = modelsDevPricingEntries({
+      volcengine: {
+        models: {
+          'doubao-seed-2-1-pro-260101': cost(9, 9), // 旧快照（价格高 9 倍）
+          'doubao-seed-2-1-pro-260628': cost(1, 5),
+        },
+      },
+    });
+    const alias = entries.find((e) => e.model === 'doubao-seed-2-1-pro');
+    expect(alias?.input).toBe(7.2); // 取 260628（1 USD × 7.2），不是 260101 的 64.8
+  });
+
+  it('订阅套餐（cost 全 0）与代理型 anthropic 镜像不入表', () => {
+    const entries = modelsDevPricingEntries({
+      'kimi-code-plan-cn': { models: { 'k3.1-pro': cost(0, 0) } },
+      'alibaba-token-plan': { models: { 'qwen3.8-max': cost(0, 0) } },
+      'google-vertex-anthropic': { models: { 'claude-sonnet-5': cost(2, 10, 0.2) } },
+      anthropic: { models: { 'claude-sonnet-5': cost(2, 10, 0.2) } },
+    });
+    expect(entries.map((e) => e.model)).toEqual(['claude-sonnet-5']);
+  });
+
+  it('同 key 官方优先：国内官方站先于国际站（列表顺序即优先级）', () => {
+    const entries = modelsDevPricingEntries({
+      moonshotai: { models: { 'kimi-k3.1-pro': cost(2, 10, 0.2) } },
+      'moonshotai-cn': { models: { 'kimi-k3.1-pro': cost(1.9437, 10.1671, 0.1944) } },
+    });
+    expect(entries).toHaveLength(1);
+    expect(entries[0]!.currency).toBe('cny');
+    expect(entries[0]!.input).toBe(13.99); // 1.9437 × 7.2 快照汇率
+  });
+});
+
+describe('内置官方费率（官网人民币原价）', () => {
+  it('K3.1 Pro 与 Highspeed 各归各档，不被 kimi-k3 / 互相段前缀吞掉', () => {
+    const pro = findPricing('k3.1-pro', BUILTIN_TABLE_FOR_TEST)!;
+    expect(pro.model).toBe('kimi-k3.1-pro');
+    expect([pro.input, pro.output, pro.cacheRead]).toEqual([13, 68, 1.3]);
+
+    // 点线互换名（转售商常用 kimi-k3-1-pro）必须落同一官方档
+    expect(findPricing('kimi-k3-1-pro', BUILTIN_TABLE_FOR_TEST)?.model).toBe('kimi-k3.1-pro');
+
+    const fast = findPricing('kimi-k3.1-pro-highspeed', BUILTIN_TABLE_FOR_TEST)!;
+    expect(fast.model).toBe('kimi-k3.1-pro-highspeed');
+    expect([fast.input, fast.output]).toEqual([26, 136]);
+  });
+
+  it('K2 系列逐条内置：不被 kimi-k2 家族兜底档吞掉（离线少 10 倍）', () => {
+    const k27 = findPricing('kimi-k2.7-code', BUILTIN_TABLE_FOR_TEST)!;
+    expect(k27.model).toBe('kimi-k2.7-code');
+    expect([k27.input, k27.output, k27.cacheRead]).toEqual([6.5, 27, 1.3]);
+
+    const fast = findPricing('kimi-k2.7-code-highspeed', BUILTIN_TABLE_FOR_TEST)!;
+    expect(fast.model).toBe('kimi-k2.7-code-highspeed');
+    expect([fast.input, fast.output]).toEqual([13, 54]);
+
+    const k26 = findPricing('kimi-k2.6', BUILTIN_TABLE_FOR_TEST)!;
+    expect(k26.model).toBe('kimi-k2.6');
+    expect([k26.input, k26.output, k26.cacheRead]).toEqual([6.5, 27, 1.1]);
+
+    // 点线互换名同样落最新代（不被兜底档吞）
+    expect(findPricing('kimi-k2-7-code', BUILTIN_TABLE_FOR_TEST)?.model).toBe('kimi-k2.7-code');
+  });
+
+  it('MiniMax M3.1-Flash 有自己的行，不被 minimax-m3 段前缀吞掉', () => {
+    const m31 = findPricing('minimax-m3.1-flash', BUILTIN_TABLE_FOR_TEST)!;
+    expect(m31.model).toBe('minimax-m3.1-flash');
+    expect([m31.input, m31.output, m31.cacheRead]).toEqual([1, 4, 0.1]);
+  });
+});
+
+describe('refreshModelPricing 缓存代数与刷新出口', () => {
+  const oldCache = {
+    fetchedAt: Date.now(), // 未过 7 天节流：旧代码会直接采信这批行
+    models: [
+      // 转售商点线互换名（真实事故键，官方 $2 的 1.875 倍）
+      { model: 'kimi-k3-1-pro', currency: 'usd', input: 3.75, output: 18.75, cacheRead: 0.375 },
+      // 国际行同样不可辨出处（旧条目已丢 provider），不得采信
+      { model: 'gemini-3.8-flash', currency: 'usd', input: 9.99, output: 9.99, cacheRead: 9.99 },
+    ],
+  };
+
+  it('旧缓存（无 version）整份不采信：拉取失败时只用内置官方表', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cs-pricing-'));
+    const file = join(dir, 'model-pricing.json');
+    await writeFile(file, JSON.stringify(oldCache), 'utf8');
+    vi.stubGlobal('fetch', () => Promise.reject(new Error('offline')));
+    try {
+      await refreshModelPricing(file);
+      const t = pricingTable();
+      // 转售行没有机会被命中：只剩内置官方档（官网 ¥13/68/1.3）
+      expect(t.some((e) => e.model === 'kimi-k3-1-pro')).toBe(false);
+      const kimi = findPricing('k3.1-pro', t)!;
+      expect([kimi.input, kimi.output, kimi.cacheRead]).toEqual([13, 68, 1.3]);
+      // 国际旧行同样不采信（宁缺勿假：宁可无价也不用出处不明的价）
+      expect(findPricing('gemini-3.8-flash', t)).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('拉取成功：落盘当前代数，聚合/转售渠道行不入表（只留官方 provider）', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cs-pricing-'));
+    const file = join(dir, 'model-pricing.json');
+    await writeFile(file, JSON.stringify(oldCache), 'utf8');
+    vi.stubGlobal('fetch', () =>
+      Promise.resolve({
+        ok: true,
+        json: async () => ({
+          moonshotai: { models: { 'kimi-k3.1-pro': { cost: { input: 2, output: 10, cache_read: 0.2 } } } },
+          venice: { models: { 'kimi-k3-1-pro': { cost: { input: 3.75, output: 18.75, cache_read: 0.375 } } } },
+          openrouter: { models: { 'moonshotai/kimi-k3.1-pro': { cost: { input: 2, output: 10, cache_read: 0.2 } } } },
+        }),
+      }),
+    );
+    try {
+      await refreshModelPricing(file);
+      const written = JSON.parse(await readFile(file, 'utf8')) as { version?: number; models: Array<{ model: string }> };
+      expect(written.version).toBe(3);
+      expect(written.models.map((e) => e.model)).toEqual(['kimi-k3.1-pro']);
+      // 内置 CNY 官方价仍然优先于在线行（moonshotai 按官网人民币口径回标）
+      expect(findPricing('k3.1-pro', pricingTable())?.input).toBe(13);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('空的当代缓存也要清表：不复活上一轮在线行', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cs-pricing-'));
+    const file = join(dir, 'model-pricing.json');
+    vi.stubGlobal('fetch', () =>
+      Promise.resolve({
+        ok: true,
+        json: async () => ({ openai: { models: { 'gpt-6-sol': { cost: { input: 2, output: 10, cache_read: 0.2 } } } } }),
+      }),
+    );
+    try {
+      await refreshModelPricing(file);
+      expect(findPricing('gpt-6-sol', pricingTable())?.model).toBe('gpt-6-sol');
+      // 第二轮：合法当代缓存但内容为空 → 在线表必须清空（宁可无价也不留旧行）
+      await writeFile(file, JSON.stringify({ version: 3, fetchedAt: Date.now(), models: [] }), 'utf8');
+      vi.stubGlobal('fetch', () => Promise.reject(new Error('offline')));
+      await refreshModelPricing(file);
+      expect(pricingTable().some((e) => e.model === 'gpt-6-sol' && e.currency === 'usd')).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('写盘失败不影响本次生效（内存表已更新，不抛错）', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cs-pricing-'));
+    // 目标是目录：写必然失败（EISDIR）
+    const file = join(dir, 'as-dir');
+    await mkdir(file);
+    vi.stubGlobal('fetch', () =>
+      Promise.resolve({
+        ok: true,
+        json: async () => ({ openai: { models: { 'gpt-6-sol': { cost: { input: 2, output: 10, cache_read: 0.2 } } } } }),
+      }),
+    );
+    try {
+      await expect(refreshModelPricing(file)).resolves.toBeUndefined();
+      expect(findPricing('gpt-6-sol', pricingTable())?.model).toBe('gpt-6-sol');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

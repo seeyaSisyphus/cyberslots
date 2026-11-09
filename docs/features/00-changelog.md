@@ -1,5 +1,16 @@
 # 更新记录
 
+> 🆕 **2026-11-09 追加（费率估算只认厂商官方价 —— 在线源白名单 · 官方人民币内置行 · 缓存代数，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-16-usage-stats.md](04-features/04-16-usage-stats.md) 同日条目）**：用户拿一张用量卡问「这些用量预估 ¥3,449？对吗」。核对确认属**功能设计遗漏**：在线费率表按「开放目录有什么就用什么」全量采信，漏了「渠道/代理商不是费率真源」这条边界。models.dev 同一模型常有几十个转售行，原实现全 provider 遍历 + 先到先得，实测 `k3.1-pro` 被 venice 的 $3.75/$18.75/$0.375 命中（官方 $2/$10/$0.2 的 **1.875 倍**），单会话估算从 ¥1,664 虚高到 ¥3,449。落地：
+> - **① 在线源白名单（`OFFICIAL_PRICING_PROVIDERS`）** —— 只采信 18 个厂商官方 provider 且按厂商限定自有家族；平台只取自有模型（百炼→qwen/qwq/qvq、火山→豆包、腾讯 TokenHub→`hy`、阶跃/小米/LongCat 各自家族）；聚合转售渠道、代理型（`google-vertex` 整条删除）、订阅套餐（cost 全 0 天然跳过）一律不采信。真实目录 1,753+ 行收敛为 **160 行**、转售污染 0 行。
+> - **② 官方人民币内置行补齐** —— `kimi-k3.1-pro`(13/68/1.30)、`-highspeed`(26/136/1.30)、`minimax-m3.1-flash`(1/4/0.10) + 官网逐代 K2 系列（`kimi-k2.7-code` 6.5/27/1.3、`-highspeed` 13/54/2.6、`kimi-k2.6` 6.5/27/1.1）：内置有 `kimi-k2` 兜底行，缺条目会经点线变体落进兜底档少算约 10 倍；highspeed 必须与普通版成对，否则被段前缀按半价计。
+> - **③ 缓存代数 + 原子写** —— `PRICING_CACHE_VERSION` 升到 3：旧缓存无 provider 出处、整份不采信并重拉；空数组也清 `onlineEntries`；`fetchedAt` 只决定是否重取；落盘改 `writeJsonAtomic`。**改白名单必须 +1 代数**。
+> - **④ 日期后缀别名取最新 + 币种统一** —— 官方目录带 `-YYMMDD` 后缀而引擎上报无后缀名，补去后缀别名，同 base 多快照取日期最大（实测混排差 9 倍价）；`zhipuai`/`zai` 都入 CNY 回标集合。
+> - **关键文件**：`src/main/usage/pricing.ts`、`src/main/usage/pricing.test.ts`。
+> - **验证** —— `pricing.test.ts` **65 例全绿**、`src/main/usage` + `RaceManager.costKey` + UI 三态共 **11 文件 / 148 例全绿**；`typecheck:node` 0 错、`oxlint` 0 警告、`check-reuse` OK；真实目录 160 行、转售污染 0；本机历史 2,871 行重算无价上行降至 0.62%。四路子代理对抗审核关闭 1 高危 / 1 中危 / 7 低危；按契约 417 **未跑全量**。**待用户实测**：重启后用量页 `kimi/k3.1 pro` 行应从 ¥3,449 变 ≈**¥1,669**。
+> - **行为口诀**：**「只认厂商一手价，转售与包月一概不认；家族兜底行必须逐代列全，改白名单就换代数」**。
+>
+> 最后更新：2026-11-09（**费率估算只认厂商官方价** —— 在线源白名单 · 官方人民币内置行 · 缓存代数 · 日期别名取最新；定向 65 例与 148 例全绿，待用户实测）
+
 > 🆕 **2026-11-09 追加（进行中 fork / 切引擎改为崩溃重启式历史收敛 —— 新分支保留全部已产生内容却不再永久 Thinking/Running · 源会话继续执行 · worktree 复制当前文件并披露非原子快照，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-08-sidechat.md](04-features/04-08-sidechat.md) 同日条目）**：用户报「回合正在 Thinking / Running 时切换引擎或 fork，新对话仍永远显示进行中」。核对确认属**功能设计遗漏**：派生路径只规划了「复制历史」，漏了「新分支没有源回合后续终态事件」这一执行所有权边界。原实现把含 `thinking.streaming=true`、`tool_call.status='in_progress'` 的原始消息直接写入分支消息库，而活动态恢复只在冷加载执行，热写入分支不会重跑。落地：
 > - **① 单一恢复函数（`src/main/engine/historyRecovery.ts`）** —— `recoverInterruptedMessages` 增加 `restart` / `handover` 两种所有权语义：后者把所有非终态工具收为 `canceled` 并同批收口 Workflow，未答审批/提问落 `__cancelled__`，计划回 `pending`，流式正文与 Thinking 收尾；写时复制、幂等，正文/输出/diff/附件不丢。
 > - **② 同一快照贯穿（`SessionManager.handoverHistorySnapshot`）** —— fork、切引擎预检与实切共用恢复结果，消息库、文本种子、原生 codec、协议级延迟注入同源；源会话进行中仍可操作。
