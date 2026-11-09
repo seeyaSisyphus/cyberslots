@@ -53,6 +53,7 @@ export const PERMISSION_SWITCH_EFFECT: Record<EngineId, PermissionSwitchEffect> 
   codex: 'next-turn',
   opencode: 'live',
   omp: 'turn-end',
+  antigravity: 'live-pending',
   claude: 'live-pending',
   dsh: 'live',
   pi: 'none',

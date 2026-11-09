@@ -7,6 +7,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
 import type { AppSettings, UsageStatsResult } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import UsageView from './UsageView';
@@ -160,5 +161,74 @@ describe('UsageView 折线图图例点击显隐', () => {
         Object.defineProperty(HTMLElement.prototype, 'clientWidth', origDesc);
       }
     }
+  });
+
+  it('Antigravity 整卡展示三通道，单账号刷新失败保留旧额度并显示原因', async () => {
+    const pool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1,
+      accounts: [{
+        slot: 1,
+        isolated: false,
+        status: 'ready',
+        quota: {
+          queriedAt: 1,
+          windows: [
+            { channel: 'thirdParty', window: '5h', remainingFraction: 0.82 },
+            { channel: 'gemini', window: 'weekly', remainingFraction: 0.4 },
+            { channel: 'argon', window: 'weekly', remainingFraction: 0.65 },
+          ],
+        },
+      }],
+    };
+    const getAccounts = vi.fn()
+      .mockResolvedValueOnce(pool)
+      .mockResolvedValueOnce({
+        ...pool,
+        accounts: [{ ...pool.accounts[0]!, status: 'auth-required', error: 'quota timeout' }],
+      });
+    window.cyberslots.antigravityAccountsGet = getAccounts;
+    const { container } = await mount(<UsageView />);
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 650);
+      await promise;
+    });
+
+    expect(container.textContent).toContain('Antigravity');
+    expect(container.textContent).toContain('账号 1');
+    expect(container.textContent).toContain('Claude / GPT');
+    expect(container.textContent).toContain('Gemini Argon');
+    expect(container.textContent).toContain('82%');
+
+    const heading = [...container.querySelectorAll('h2')].find((item) => item.textContent === 'Antigravity')!;
+    const refresh = heading.parentElement?.querySelector('button');
+    expect(refresh).toBeTruthy();
+    await act(async () => {
+      refresh!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 650);
+      await promise;
+    });
+
+    expect(getAccounts).toHaveBeenLastCalledWith(true);
+    expect(container.textContent).toContain('82%');
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('quota timeout');
+  });
+
+  it('未验证账号的能力说明不显示为查询失败', async () => {
+    window.cyberslots.antigravityAccountsGet = vi.fn(async (): Promise<AntigravityAccountPoolSnapshot> => ({
+      activeSlot: 1,
+      queriedAt: 1,
+      accounts: [{ slot: 2, isolated: true, status: 'unverified', error: 'shared OS credentials' }],
+    }));
+    const { container } = await mount(<UsageView />);
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 50);
+      await promise;
+    });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).not.toContain('shared OS credentials');
   });
 });

@@ -21,6 +21,7 @@ import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { resetPiCatalogRevision } from '../store/piCatalogRevision';
 import { BrandSpinner } from './brand';
+import { AntigravityConfigCard } from './SettingsAntigravity';
 import { Tip } from './Tip';
 
 export function PiConfigCard({
@@ -177,6 +178,8 @@ export function useEngineCatalogReload(engine: EngineId): (force: boolean) => Pr
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
+  const loadAntigravityCatalog = useChatStore((s) => s.loadAntigravityCatalog);
+  const loadQoderCatalog = useChatStore((s) => s.loadQoderCatalog);
   return useCallback(
     (force: boolean): Promise<void> => {
       if (!force) return Promise.resolve();
@@ -185,10 +188,12 @@ export function useEngineCatalogReload(engine: EngineId): (force: boolean) => Pr
         opencode: loadOpencodeCatalog,
         dsh: loadDshCatalog,
         pi: (force) => loadPiCatalog(force).then(() => undefined),
+        antigravity: (force) => loadAntigravityCatalog(force).then(() => undefined),
+        qoder: (force) => loadQoderCatalog(force).then(() => undefined),
       };
       return loaders[engine]?.(true) ?? Promise.resolve();
     },
-    [engine, loadOmpCatalog, loadOpencodeCatalog, loadDshCatalog, loadPiCatalog],
+    [engine, loadOmpCatalog, loadOpencodeCatalog, loadDshCatalog, loadPiCatalog, loadAntigravityCatalog, loadQoderCatalog],
   );
 }
 
@@ -198,6 +203,7 @@ export const ENGINE_CONFIG_CARDS: Partial<
   Record<EngineId, (snap: EngineConfigsSnapshot, onSnap: (snap: EngineConfigsSnapshot) => void) => JSX.Element>
 > = {
   pi: (snap, onSnap) => <PiConfigCard snap={snap.pi} onSnap={onSnap} />,
+  antigravity: (snap, onSnap) => <AntigravityConfigCard snap={snap.antigravity} onSnap={onSnap} />,
 };
 
 /** 「每引擎新会话默认」卡内的目录来源提示（当前只有 Pi；空目录时如实说明）。 */

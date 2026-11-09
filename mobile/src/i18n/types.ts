@@ -1623,6 +1623,34 @@ export interface MobileTranslations {
   turnOutlineEmpty: string;
   turnOutlineOrderAsc: string;
   turnOutlineOrderDesc: string;
+
+  antigravityAccountsTitle: string;
+  antigravityAccountsHint: string;
+  antigravityAccountN: string;
+  antigravityDefaultProfile: string;
+  antigravityIsolatedProfile: string;
+  antigravityAccountCurrent: string;
+  antigravityUseAccount: string;
+  antigravityAccountReady: string;
+  antigravityAccountAuthRequired: string;
+  antigravityAccountRestricted: string;
+  antigravityAccountError: string;
+  antigravityAccountUnknown: string;
+  antigravityAccountVerifying: string;
+  antigravityAccountUnverified: string;
+  antigravityRefreshQuotas: string;
+  antigravityLogin: string;
+  antigravityLoginUrlHint: string;
+  antigravityLoginCopy: string;
+  antigravityLoginCodeHint: string;
+  antigravityLoginCodePlaceholder: string;
+  antigravityLoginSubmit: string;
+  antigravityLoginCancel: string;
+  antigravityLoginWaiting: string;
+  antigravityCopied: string;
+  antigravityCopyFailed: string;
+  antigravityAutoSwitch: string;
+  antigravityAutoSwitchHint: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;

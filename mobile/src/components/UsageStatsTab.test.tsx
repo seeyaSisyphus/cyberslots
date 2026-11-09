@@ -6,9 +6,16 @@ import { act } from 'react';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 
 import type { PublicSettings, UsageStatsResult } from '../rpc/protocol';
+import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
 import UsageStatsTab, { loadSavedModelSort, saveModelSort, type ModelSortState } from './UsageStatsTab';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
+
+/** `antigravity.accounts` 的合法空快照 — 旧用例的 RPC mock 也要覆盖这个方法。 */
+function emptyAntigravityPool(): AntigravityAccountPoolSnapshot {
+  return { activeSlot: 1, accounts: [], queriedAt: Date.now() };
+}
+
 describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
   beforeEach(() => {
     global.ResizeObserver = class {
@@ -100,6 +107,7 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
       if (method === 'usage.stats') return mockUsageStats;
       if (method === 'usage.providerQuota') return [];
       if (method === 'usage.ompQuota') return { ok: false, accounts: [], queriedAt: Date.now() };
+      if (method === 'antigravity.accounts') return emptyAntigravityPool();
       return null;
     });
 
@@ -197,7 +205,13 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
       byEngine: [],
     };
 
-    vi.spyOn(client, 'call').mockResolvedValue(mockUsageStats);
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'usage.stats') return mockUsageStats;
+      if (method === 'usage.providerQuota') return [];
+      if (method === 'usage.ompQuota') return { ok: false, accounts: [], queriedAt: Date.now() };
+      if (method === 'antigravity.accounts') return emptyAntigravityPool();
+      return null;
+    });
 
     const host = document.createElement('div');
     document.body.appendChild(host);
@@ -231,7 +245,13 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
       byEngine: [],
     };
 
-    vi.spyOn(client, 'call').mockResolvedValue(mockUsageStats);
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'usage.stats') return mockUsageStats;
+      if (method === 'usage.providerQuota') return [];
+      if (method === 'usage.ompQuota') return { ok: false, accounts: [], queriedAt: Date.now() };
+      if (method === 'antigravity.accounts') return emptyAntigravityPool();
+      return null;
+    });
 
     const host = document.createElement('div');
     document.body.appendChild(host);
@@ -296,6 +316,7 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
           ],
         };
       }
+      if (method === 'antigravity.accounts') return emptyAntigravityPool();
       return null;
     });
 
@@ -342,6 +363,7 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
           },
         ];
       }
+      if (method === 'antigravity.accounts') return emptyAntigravityPool();
       return null;
     });
 
@@ -392,6 +414,7 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
       if (method === 'usage.stats') return mockUsageStats;
       if (method === 'usage.ompQuota') return { ok: true, accounts: [] };
       if (method === 'usage.providerQuota') return [];
+      if (method === 'antigravity.accounts') return emptyAntigravityPool();
       return null;
     });
 
@@ -463,6 +486,7 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
           },
         ];
       }
+      if (method === 'antigravity.accounts') return emptyAntigravityPool();
       return null;
     });
 
@@ -504,6 +528,7 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
         if (method === 'usage.stats') return sameDayStats;
         if (method === 'usage.ompQuota') return { ok: true, accounts: [] };
         if (method === 'usage.providerQuota') return [];
+        if (method === 'antigravity.accounts') return emptyAntigravityPool();
         return null;
       });
 

@@ -10,6 +10,7 @@ import { CalendarDays, CircleGauge, Clock } from 'lucide-react';
 import { Tip } from './Tip';
 
 
+import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
 import type { OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, QuotaProviderId, UsageStatsResult } from '@shared/types';
 import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
@@ -98,6 +99,57 @@ export function useOmpQuota(active: boolean): {
   }, [active, refresh]);
   return { quota, refreshing, refresh };
 }
+
+/** Antigravity 账号池（`antigravityAccountsGet`）只读快照。
+ *  刷新失败时保留上一份快照（不闪空），并把错误就地返回给调用方展示。 */
+export function useAntigravityAccountPool(active: boolean): {
+  pool: AntigravityAccountPoolSnapshot | undefined;
+  refreshing: boolean;
+  error: string | undefined;
+  refresh: (force?: boolean) => void;
+} {
+  const [pool, setPool] = useState<AntigravityAccountPoolSnapshot | undefined>(undefined);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | undefined>(undefined);
+  const refresh = useCallback((force = false): void => {
+    // 老 preload / 局部桥接（单测夹具）可能没有这个方法：静默跳过，
+    // 不让整张用量页因可选数据源缺失而崩掉。
+    if (typeof window.cyberslots?.antigravityAccountsGet !== 'function') return;
+    setRefreshing(true);
+    setError(undefined);
+    const minSpin = new Promise((r) => setTimeout(r, 600));
+    const query = window.cyberslots
+      .antigravityAccountsGet(force)
+      .then(setPool)
+      .catch((cause: unknown) => {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      });
+    void Promise.all([query, minSpin]).finally(() => setRefreshing(false));
+  }, []);
+  useEffect(() => {
+    if (active) refresh();
+  }, [active, refresh]);
+  // 首屏拿到的快照可能带着 `refreshing: true`（后台正在逐个账号查 /usage）。
+  // 轮询只取快照、不触发新查询，直到后台刷新收尾。
+  useEffect(() => {
+    if (!pool?.refreshing) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void window.cyberslots
+        .antigravityAccountsGet(false)
+        .then((next) => {
+          if (!cancelled) setPool(next);
+        })
+        .catch(() => undefined);
+    }, 1500);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [pool]);
+  return { pool, refreshing: refreshing || pool?.refreshing === true, error, refresh };
+}
+
 /** windowId/resetsAt → 是否为 7d/weekly 周额度窗口。 */
 function isWeekly(w: OmpQuotaWindow): boolean {
   const lo = w.windowId.toLowerCase();
@@ -144,6 +196,8 @@ function channelTheme(channel?: string): { badge: string; name: string } {
 
 interface AccountChannelGroup {
   channel: string;
+  /** 通道展示名覆盖（如 thirdParty 归入 claude 后展示「Claude / GPT」）。 */
+  channelLabel?: string;
   windows: OmpQuotaWindow[];
 }
 
@@ -159,7 +213,11 @@ function groupWindowsByChannel(windows: OmpQuotaWindow[]): AccountChannelGroup[]
   }
   return Object.keys(grouped)
     .sort((a, b) => (CHANNEL_ORDER[a] ?? 99) - (CHANNEL_ORDER[b] ?? 99))
-    .map((channel) => ({ channel, windows: grouped[channel]! }));
+    .map((channel) => ({
+      channel,
+      channelLabel: grouped[channel]!.find((w) => w.channelLabel)?.channelLabel,
+      windows: grouped[channel]!,
+    }));
 }
 
 /** omp Claude 余量行：全量列出所有已登录 Google 账号，每账号 email + 时间窗余量。
@@ -235,9 +293,10 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
   );
 }
 
-/** omp 账号卡片网格（大窗专用）：每个账号一张卡。
+/** omp / Antigravity 账号卡片网格（大窗专用）：每个账号一张卡。
+ *  标题优先 `label`（如 Antigravity 槽位名），缺省回落 email。
  *  有余量账号 border-accent/50，耗尽账号 border-line。resetsAt → countdown 字符串。
- *  5h/7d 用不同图标（Clock / CalendarDays）+ 标签色区分。
+ *  5h/7d 用不同图标（Clock / CalendarDays）+ 标签色区分；`channelLabel` 覆盖通道徽标。
  *  仅 1 个 window 时内部单列排布，消除右侧空白。 */
 export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
   const t = useT();
@@ -253,17 +312,31 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
         const hasRemain = account.windows.some((w) => (w.remainingFraction ?? 0) > 0);
         const hasCd = account.windows.some((w) => Boolean(countdown(w.resetsAt)));
         const groups = groupWindowsByChannel(account.windows);
+        const title = account.label ?? account.email;
+        if (account.pending) {
+          return (
+            <div key={title ?? i} className="flex flex-col rounded-xl border border-line bg-bg p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="min-w-0 truncate text-[12px] font-semibold text-ink">{title ?? '—'}</div>
+              </div>
+              <div className="flex flex-1 items-center gap-2 rounded-lg bg-bg-panel/80 p-2.5 text-[11px] text-ink-faint">
+                <BrandSpinner size={12} color="var(--accent)" />
+                {t('quotaLoading')}
+              </div>
+            </div>
+          );
+        }
         return (
           <div
-            key={account.email ?? i}
+            key={title ?? i}
             className={`flex flex-col rounded-xl border p-3 transition-colors ${
               hasRemain ? 'border-accent/40 bg-accent/[0.03]' : 'border-line bg-bg'
             }`}
           >
             <div className="mb-2 flex items-center justify-between gap-2">
-              <Tip content={account.email} side="bottom">
+              <Tip content={title} side="bottom">
                 <div className="min-w-0 truncate text-[12px] font-semibold text-ink">
-                  {account.email ?? '—'}
+                  {title ?? '—'}
                 </div>
               </Tip>
               {hasRemain && (
@@ -281,7 +354,7 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
                     <div key={g.channel} className="flex flex-col gap-1.5">
                       <div className="flex items-center justify-between">
                         <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold ${theme.badge}`}>
-                          {theme.name}
+                          {g.channelLabel ?? theme.name}
                         </span>
                       </div>
                       <div className="grid grid-cols-1 gap-2">

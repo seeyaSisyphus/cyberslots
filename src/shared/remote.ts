@@ -440,10 +440,13 @@ export interface RpcEvent {
 
 // ─── 数据投影 ───
 
+export { mergeSessionListTitles, mergeSessionTitle } from './sessionTitle';
+
 export interface SessionSummary {
   id: string;
   engine: EngineId;
   title: string;
+  titleUpdatedAt?: number;
   cwd: string;
   /** 命名多目录工作区实体 id（普通项目/聊天会话缺省）——手机端首页按工作区聚合分组，
    *  不随 active 目录切换而分裂；实体已删（孤儿）时消费侧按 cwd 回落项目分组。 */
@@ -492,6 +495,7 @@ export type SafeSessionMeta = Pick<
   | 'id'
   | 'engine'
   | 'title'
+  | 'titleUpdatedAt'
   | 'cwd'
   | 'chatMode'
   | 'modelId'
@@ -1551,6 +1555,7 @@ export interface PublicSettings {
   browserUse: { enabled: boolean; mode: string };
   computerUse: boolean;
   computerUseMode: string;
+  antigravityAutoSwitch?: boolean;
     engineTurnTimeoutMin: number;
     /** 每引擎新会话默认（模型/思考深度/系统提示词/agent preset） 设置页引擎分类用。
      *  注意：这是**内联类型**（非引用 EngineDefaults）—— 加字段时两处都要改，

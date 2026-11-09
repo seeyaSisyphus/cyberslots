@@ -140,8 +140,8 @@ describe('useEngineCatalogs · 未知引擎不落别家目录', () => {
     });
     await mountHost();
     expect(values('opencode')).toContain('prov/x');
-    expect(values('antigravity' as never)).toEqual([]);
-    expect(holder.current!.defaultModel('antigravity' as never)).toBe('');
+    expect(values('retired-engine' as never)).toEqual([]);
+    expect(holder.current!.defaultModel('retired-engine' as never)).toBe('');
   });
 });
 

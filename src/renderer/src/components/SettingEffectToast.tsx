@@ -29,6 +29,18 @@ const ITEM_NAME_KEYS: Record<SettingEffectItem, MsgKey> = {
   subagents: 'settingEffectItemSubagents',
 };
 
+const PERMISSION_EFFECT_KEYS: Record<EngineId, MsgKey> = {
+  codex: 'settingEffectPermCodex',
+  opencode: 'settingEffectPermOpencode',
+  claude: 'settingEffectPermClaude',
+  kimi: 'settingEffectPermKimi',
+  omp: 'settingEffectPermOmp',
+  antigravity: 'settingEffectPermAntigravity',
+  dsh: 'settingEffectPermDsh',
+  pi: 'settingEffectPermPi',
+  qoder: 'settingEffectPermQoder',
+};
+
 /** 设置项 + 引擎 → 生效方式说明的 i18n key（每引擎一套，见 i18n/domains/settings）。 */
 function effectBodyKey(engine: EngineId | undefined, item: SettingEffectItem): MsgKey {
   if (item === 'subagents') return 'settingEffectSubagents';
@@ -38,36 +50,7 @@ function effectBodyKey(engine: EngineId | undefined, item: SettingEffectItem): M
     // 禁止在渲染层就地硬编码引擎名列表）；本处只做「文案键」映射。
     return modelSwitchIsHot(engine) ? 'settingEffectModelHot' : 'settingEffectModelNextTurn';
   }
-  switch (engine) {
-    case 'codex':
-      return 'settingEffectPermCodex';
-    case 'opencode':
-      return 'settingEffectPermOpencode';
-    case 'claude':
-      return 'settingEffectPermClaude';
-    case 'kimi':
-      return 'settingEffectPermKimi';
-    case 'omp':
-      // 共用 oh-my-pi 文案（**不落 default 的 codex 文案**，否则用户以为改的是
-      // codex 的权限模型）。
-      return 'settingEffectPermOmp';
-    case 'dsh':
-      // dsh 的 setMode 是热切权限预设（不重启、不取消回合），与 opencode 同族；
-      // 此前落到 default → 显示 codex 的文案（用户以为改了别的引擎）。
-      return 'settingEffectPermDsh';
-    case 'pi':
-      // Pi 核心**没有权限面**：只支持 default，auto/yolo 会被适配器显式拒绝；
-      // 文案必须如实说明「没有可切换的权限档」，不得套别家语义。
-      return 'settingEffectPermPi';
-    case 'qoder':
-      // Qoder 的 session/set_mode 是会话级热切；已弹出的审批卡仍需用户处理。
-      return 'settingEffectPermQoder';
-    default:
-      // 兜底：未知引擎按「已热同步」表述（最保守，不承诺重启/不承诺生效时机）。
-      // 注意新引擎接入时必须显式具名 —— 落这里等于套用别家语义（门禁的
-      // fallback.settingEffectToast 面就是盯这条）。
-      return 'settingEffectPermCodex';
-  }
+  return PERMISSION_EFFECT_KEYS[engine ?? 'codex'] ?? PERMISSION_EFFECT_KEYS.codex;
 }
 
 export default function SettingEffectToast(): JSX.Element | null {

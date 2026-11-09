@@ -43,7 +43,9 @@ export function useEngineCatalogs(active: boolean): EngineCatalogs {
   const ompCatalog = useChatStore((s) => s.ompCatalog);
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const piModels = useChatStore((s) => s.piModels);
+  const antigravityModels = useChatStore((s) => s.antigravityModels);
   const qoderModels = useChatStore((s) => s.qoderModels);
+  const loadAntigravityCatalog = useChatStore((s) => s.loadAntigravityCatalog);
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
@@ -52,7 +54,7 @@ export function useEngineCatalogs(active: boolean): EngineCatalogs {
   const settings = useChatStore((s) => s.settings);
   const lang = settings?.language ?? 'zh';
 
-  const source: EngineModelSource = { snap, ocCatalog, ompCatalog, dshCatalog, piModels, qoderModels, settings, lang };
+  const source: EngineModelSource = { snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, qoderModels, settings, lang };
   const modelOptions = (engine: EngineId): ModelOption[] => enumerateEngineModelOptions(engine, source);
   const defaultModel = (engine: EngineId): string => engineModelDefault(engine, source);
   const effortOptions = (engine: EngineId, modelId: string): string[] => engineModelEfforts(engine, modelId, source);
@@ -68,8 +70,9 @@ export function useEngineCatalogs(active: boolean): EngineCatalogs {
     void loadOpencodeCatalog();
     void loadOmpCatalog();
     void loadDshCatalog();
+    void loadAntigravityCatalog();
     void loadQoderCatalog();
-  }, [active, loadOpencodeCatalog, loadOmpCatalog, loadDshCatalog, loadQoderCatalog, refreshEngineConfigsTracked]);
+  }, [active, loadOpencodeCatalog, loadOmpCatalog, loadDshCatalog, loadAntigravityCatalog, loadQoderCatalog, refreshEngineConfigsTracked]);
 
   return { snap, ocCatalog, ompCatalog, dshCatalog, modelOptions, defaultModel, effortOptions };
 }

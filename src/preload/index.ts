@@ -204,6 +204,12 @@ const api: CyberSlotsApi = {
   ompCatalogGet: (force) => ipcRenderer.invoke(IPC.ompCatalogGet, force),
   dshCatalogGet: (force) => ipcRenderer.invoke(IPC.dshCatalogGet, force),
   piCatalogGet: (force) => ipcRenderer.invoke(IPC.piCatalogGet, force),
+  antigravityCatalogGet: (force, slot) => ipcRenderer.invoke(IPC.antigravityCatalogGet, force, slot),
+  antigravityAccountsGet: (refresh) => ipcRenderer.invoke(IPC.antigravityAccountsGet, refresh),
+  antigravityAccountSelect: (slot) => ipcRenderer.invoke(IPC.antigravityAccountSelect, slot),
+  antigravityAccountLogin: (slot) => ipcRenderer.invoke(IPC.antigravityAccountLogin, slot),
+  antigravityAccountAuthSubmit: (slot, input) => ipcRenderer.invoke(IPC.antigravityAccountAuthSubmit, slot, input),
+  antigravityAccountLoginCancel: (slot) => ipcRenderer.invoke(IPC.antigravityAccountLoginCancel, slot),
   qoderCatalogGet: (force) => ipcRenderer.invoke(IPC.qoderCatalogGet, force),
   onDshCatalogUpdated: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, catalog: DshCatalog): void => listener(catalog);

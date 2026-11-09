@@ -13,8 +13,10 @@
  * 声明（kimi 无可选档 / omp 非 reasoning / opencode 无 variants）。
  */
 
-import { OMP_BASE_EFFORTS, type CodexCatalogModel, type DshCatalog, type EngineId, type KimiCatalogModel, type KimiConfigModel, type OmpCatalog, type OpencodeCatalog, type PiConfigModelView } from '@shared/types';
+import { OMP_BASE_EFFORTS, type CodexCatalogModel, type DshCatalog, type EngineId, type KimiCatalogModel, type KimiConfigModel, type OmpCatalog, type OpencodeCatalog, type PiConfigModelView, type QoderCatalogModelView } from '@shared/types';
 import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS } from '@shared/engineModelCatalog';
+import type { AntigravityCatalogModelView } from '@shared/antigravity';
+import { acpEffortModels, acpEffortSelectionSupported, resolveAcpEffortSelection } from './components/antigravityEffort';
 
 /** codex 系通用四档（无 catalog 声明时的兜底值域）—— 与共享
  *  `CODEX_FALLBACK_EFFORTS` 同源（主进程目录水合 / 远端兜底 / 渲染层解析）。 */
@@ -59,6 +61,8 @@ export interface EffortResolveContext {
   dshCatalog: DshCatalog | null | undefined;
   /** Pi 模型目录投影（活会话写入主进程缓存后经 engineConfigs 下发；空 = 未知）。 */
   piModels?: PiConfigModelView[];
+  antigravityModels?: readonly AntigravityCatalogModelView[];
+  qoderModels?: readonly QoderCatalogModelView[];
   /** omp 运行时推送的 thinking 配置选项值域（优先于静态目录）。
    *  model = 该值域所属模型；与 activeModel 不符即整份作废（见 omp 分支）。 */
   ompThinking?: { current: string; available: string[]; model?: string };
@@ -70,6 +74,12 @@ function finalize(override: string | undefined, options: string[], fallback: str
 }
 
 export function resolveEffectiveEffort(ctx: EffortResolveContext): EffectiveEffort | undefined {
+  if (acpEffortSelectionSupported(ctx.engine)) {
+    const models = acpEffortModels(ctx.engine, { antigravity: ctx.antigravityModels ?? [], qoder: ctx.qoderModels ?? [] });
+    const selection = resolveAcpEffortSelection(ctx.ompThinking, ctx.activeModel ?? '', models);
+    if (selection.newOptions.length < 2) return undefined;
+    return finalize(ctx.override, selection.newOptions, selection.defaultEffort ?? selection.newOptions[selection.newOptions.length - 1]!);
+  }
   switch (ctx.engine) {
     case 'kimi': {
       // 值域优先取 KAP 目录（引擎权威面，含未在 config.toml 声明过的模型；off 行
@@ -135,18 +145,6 @@ export function resolveEffectiveEffort(ctx: EffortResolveContext): EffectiveEffo
       const options = entry?.efforts ?? [];
       if (options.length < 2) return undefined; // 非思考模型/目录未知 → 控件隐藏，不猜
       return finalize(ctx.override, options, entry?.defaultEffort ?? options[options.length - 1]!);
-    }
-    case 'qoder': {
-      // 值域来自 ACP configOptions 的 reasoning_effort（运行时 thinking.update，带 model
-      // 归属）；模型不支持推理时没有该配置项 → 控件隐藏，不猜档位。
-      if (
-        ctx.ompThinking?.available.length &&
-        (!ctx.ompThinking.model || !ctx.activeModel || ctx.ompThinking.model === ctx.activeModel)
-      ) {
-        const options = ctx.ompThinking.available;
-        return finalize(ctx.override, options, ctx.ompThinking.current || options[options.length - 1]!);
-      }
-      return undefined;
     }
     case 'dsh': {
       // 值域 = session/modelCatalog 目录 reasoning.efforts（my-gateway 组无声明 → 无档位面）。

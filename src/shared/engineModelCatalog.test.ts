@@ -41,6 +41,7 @@ const source = (over: Partial<EngineModelSource> = {}): EngineModelSource => ({
   ompCatalog: null,
   dshCatalog: null,
   piModels: [],
+  antigravityModels: [],
   qoderModels: [],
   settings: null,
   lang: 'zh',

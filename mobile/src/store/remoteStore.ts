@@ -17,8 +17,8 @@ import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import { t } from '../i18n';
 import { subscribeForeground } from '../hooks/useForeground';
 import { dualStorage } from './storage';
-import type {
-  CronRun,
+import {
+  type CronRun,
   EngineInfo,
   PendingApproval,
   PublicSettings,
@@ -50,6 +50,14 @@ import type {
   CronRailDecision,
   WorktreePendingSummary,
 } from '../rpc/protocol';
+import {
+  archivedPatchFor,
+  mergeVisibleSessions,
+  nextArchivedListEpoch,
+  refreshArchivedSessionsAction,
+  renameSessionAction,
+  upsertSession,
+} from './sessionListReconcile';
 import {
   RpcClient,
   RpcError,
@@ -434,8 +442,9 @@ interface RemoteStore extends PersistedState {
   archiveSession: (sessionId: string) => Promise<void>;
   /** 主动压缩会话上下文（ContextRing 卡片按钮）：成功刷新 runtime 与消息，失败 toast。 */
   compactSession: (sessionId: string) => Promise<void>;
-  /** 重命名会话（标题菜单）：乐观更新 + RPC，失败回滚重拉并 toast。 */
-  renameSession: (sessionId: string, title: string) => Promise<void>;
+  /** 重命名会话（标题菜单）：乐观更新 + RPC；成功返回 true，失败回滚（仅当仍是本次
+   *  乐观值时）并重拉后返回 false —— 调用方只许在 true 时提示成功/关闭弹层。 */
+  renameSession: (sessionId: string, title: string) => Promise<boolean>;
   /** 置顶/取消置顶（标题菜单）：乐观更新 + RPC，失败回滚重拉并 toast。 */
   pinSession: (sessionId: string, pinned: boolean) => Promise<void>;
   /** 锁定/解锁对话（标题菜单）：乐观更新 + RPC，失败回滚重拉并 toast。 */
@@ -901,6 +910,7 @@ export const useRemoteStore = create<RemoteStore>()(
 
       refreshAll: async (reason?: string) => {
         const epoch = ++sessionListEpoch;
+        const archivedEpoch = nextArchivedListEpoch();
         // 触发源归因（2026-10-08 补）：真机只测得到「有突发」（单窗 76 次被限流 ≈ 5.3/s），
         // 测不到**是谁触发的** —— 这台手机上 refreshAll 有 15 个调用点，逐点猜无法收口。
         // 这里只累计不落盘（一次整轮 9 个请求，上报本身也会变成负载），由页面就绪时
@@ -954,15 +964,16 @@ export const useRemoteStore = create<RemoteStore>()(
         // settings 以 engineOrder 为形状锚（与 settings.updated 推送路径 :1345 同口径）。
         const safeSettings =
           stR.ok && stR.v && Array.isArray(stR.v.engineOrder) ? stR.v : get().settings;
+        const archivedPatch = archivedPatchFor(archivedEpoch, get().archivedSessions, safeArchived);
         if (epoch !== sessionListEpoch) {
-          set({ archivedSessions: safeArchived, archivedLoaded: true, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings });
+          set({ ...archivedPatch, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings });
         } else if (sR.ok && Array.isArray(sR.v)) {
           // 注：此处**不**给 sessions 兜底成 get().sessions —— 形状异常时应整体跳过本次
           // 对账（保留 dispatching/stream 等本地进行态），而非拿旧列表重跑 stripStaleActivity。
           // stripStaleActivity 会清「status=idle 且有 dispatching」的条目，而投递在途
           // （消息在途、回合未开始）时 status 恰为 idle —— 误清会让折叠组星轨不亮。
-          const visible = sR.v.filter((s) => !isSessionBuried(s.id));
-          set({ sessions: visible, archivedSessions: safeArchived, archivedLoaded: true, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings, sessionsLoaded: true, ...stripStaleActivity(visible, get().dispatching, get().streamBySession) });
+          const visible = mergeVisibleSessions(get().sessions, sR.v.filter((s) => !isSessionBuried(s.id)));
+          set({ ...archivedPatch, sessions: visible, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings, sessionsLoaded: true, ...stripStaleActivity(visible, get().dispatching, get().streamBySession) });
         }
         void reconcilePushNotifications([
           ...safeNotifications.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
@@ -1068,7 +1079,7 @@ export const useRemoteStore = create<RemoteStore>()(
           // 旧回包作废（已有更新请求发出）；墓碑滤掉旧快照里刚划走的会话。
           // 形状守卫：非数组回包保持现值，勿把 `{}` 写进 sessions（下游 filter 会崩）。
           if (epoch === sessionListEpoch && Array.isArray(sessions)) {
-            const visible = sessions.filter((s) => !isSessionBuried(s.id));
+            const visible = mergeVisibleSessions(get().sessions, sessions.filter((s) => !isSessionBuried(s.id)));
             set({ sessions: visible, sessionsLoaded: true, ...stripStaleActivity(visible, get().dispatching, get().streamBySession) });
           }
         } catch {
@@ -1077,16 +1088,12 @@ export const useRemoteStore = create<RemoteStore>()(
         void get().refreshDigests(); // 列表与摘要同轮（sessions tab 回访即刷新卡片）
       },
 
-      refreshArchivedSessions: async () => {
-        try {
-          const archivedSessions = await client.call<SessionSummary[]>('session.listArchived');
-          set({ archivedSessions, archivedLoaded: true });
-        } catch {
-          // 旧桌面没有 session.listArchived / 断连窗口：标记已加载；已有旧列表时保留，避免网络抖动清空页面。
-          const prev = get().archivedSessions;
-          set({ archivedSessions: Array.isArray(prev) ? prev : [], archivedLoaded: true });
-        }
-      },
+      refreshArchivedSessions: () =>
+        refreshArchivedSessionsAction({
+          call: (method) => client.call(method),
+          current: () => get().archivedSessions,
+          set: (patch) => set(patch),
+        }),
 
       refreshRaces: async (sessionId) => {
         try {
@@ -1381,7 +1388,7 @@ export const useRemoteStore = create<RemoteStore>()(
         // 归档墓碑：与 session.updated 推送同口径，刚划走的会话不被在途回声写回首页。
         if (isSessionBuried(summary.id)) return;
         set({
-          sessions: [summary, ...get().sessions.filter((s) => s.id !== summary.id)],
+          sessions: upsertSession(get().sessions, summary),
           sessionsLoaded: true,
         });
       },
@@ -1523,16 +1530,18 @@ export const useRemoteStore = create<RemoteStore>()(
         }
       },
 
-      renameSession: async (sessionId, title) => {
-        // 乐观更新：列表与详情页标题即时生效；服务端 listChanged 推送随后对账。
-        set({ sessions: get().sessions.map((s) => (s.id === sessionId ? { ...s, title } : s)) });
-        try {
-          await client.call('session.rename', { sessionId, title });
-        } catch {
-          get().showToast('重命名失败');
-          void get().refreshSessions(); // 回滚乐观更新并与桌面对齐
-        }
-      },
+      renameSession: (sessionId, title) =>
+        renameSessionAction(
+          {
+            sessions: () => get().sessions,
+            setSessions: (updater) => set((s) => ({ sessions: updater(s.sessions) })),
+            call: (method, params) => client.call(method, params),
+            isBuried: isSessionBuried,
+            refresh: () => get().refreshSessions(),
+          },
+          sessionId,
+          title,
+        ),
 
         pinSession: async (sessionId, pinned) => {
           set({ sessions: get().sessions.map((s) => (s.id === sessionId ? { ...s, pinned } : s)) });
@@ -1694,8 +1703,9 @@ export const useRemoteStore = create<RemoteStore>()(
             // 无条件前插会把卡片复活，且复活不会从 archivedSessions 摘除，造成
             // 首页/归档页双列表同现。
             if (isSessionBuried(summary.id)) break;
-            const sessions = get().sessions.filter((s) => s.id !== summary.id);
-            set({ sessions: [summary, ...sessions] });
+            set({
+              sessions: upsertSession(get().sessions, summary),
+            });
             scheduleDigestRefresh(); // 卡片摘要随状态翻转跟进（防抖合并）
             // dispatching/stream 残留自愈：会话回到 idle/error/closed 而本地仍标
             // 执行中（false 事件在断线窗口丢失时），就地清除防「永远执行中」。
@@ -1768,8 +1778,6 @@ export const useRemoteStore = create<RemoteStore>()(
             break;
           }
           case 'usage.update': {
-            // 上下文占用更新（压缩完成/换模型后水位变化）：更新 runtime 投影并触发 UI 刷新。
-            // 与桌面 chatStore.ts usage.update 处理器同口径（契约 27）。
             const sid = String(p.sessionId);
             const used = Number(p.used ?? 0);
             const size = Number(p.size ?? 0);

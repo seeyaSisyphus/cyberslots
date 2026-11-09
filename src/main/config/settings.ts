@@ -17,7 +17,7 @@ import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
 import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/extensionRegistry';
 import { DEFAULT_DEVICE_MONITOR_CONFIG, sanitizeDeviceThresholds } from '@shared/deviceMetrics';
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
-import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
+import { mergeEngineDefaultsPatch, sanitizeCliSettings } from '@shared/engineDefaults';
 import { sanitizePersistedRaceRoles } from '@shared/raceSettings';
 import { builtinAgentSwitchKey, engineBuiltinAgent, mergeSubagentRolesPatch } from '@shared/subagentPresets';
 import { isValidSubagentModel } from '@shared/subagentCapabilities';
@@ -29,7 +29,7 @@ import { SCHEMA_VERSION } from './schemaVersion';
 // 顺序即「全新安装的默认展示序」（engineOrder = [...ENGINE_IDS]）→ 必须与
 // `EngineIcon.tsx` 的 DEFAULT_ENGINE_ORDER 及 i18n 的 engineHint 序号（第N引擎）
 // 一致：新引擎一律**追加到末尾**（老用户 sanitizeEngineOrder 也是补到末尾）。
-const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'claude', 'dsh', 'omp', 'pi', 'qoder'];
+const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'claude', 'dsh', 'omp', 'pi', 'qoder', 'antigravity'];
 
 /** 远程控制设置消毒（docs/远程控制实施规格.md §4.8）：migrate()/set() 两条
  *  入口都走这里。结构非法整体回退 undefined；字段级非法丢弃/回默认并留痕。 */
@@ -580,6 +580,8 @@ const DEFAULTS: AppSettings = {
   dshSourceDir: '',
   piCliPath: '',
   qoderCliPath: '',
+  antigravityCliPath: '',
+  antigravityAutoSwitch: false,
   browserUse: {
     enabled: false,
     mode: 'managed',
@@ -984,13 +986,9 @@ function migrate(stored: Record<string, unknown>): AppSettings {
         : {}),
 
     claudeMcpConfig: typeof s.claudeMcpConfig === 'string' ? s.claudeMcpConfig : DEFAULTS.claudeMcpConfig,
-    claudeCliPath: typeof s.claudeCliPath === 'string' ? s.claudeCliPath : DEFAULTS.claudeCliPath,
     claudeSkillProposals:
       typeof s.claudeSkillProposals === 'boolean' ? s.claudeSkillProposals : DEFAULTS.claudeSkillProposals,
-    dshCliPath: typeof s.dshCliPath === 'string' ? s.dshCliPath : DEFAULTS.dshCliPath,
-    dshSourceDir: typeof s.dshSourceDir === 'string' ? s.dshSourceDir : DEFAULTS.dshSourceDir,
-    piCliPath: typeof s.piCliPath === 'string' ? s.piCliPath : DEFAULTS.piCliPath,
-    qoderCliPath: typeof s.qoderCliPath === 'string' ? s.qoderCliPath : DEFAULTS.qoderCliPath,
+    ...sanitizeCliSettings(s as Record<string, unknown>, DEFAULTS),
     // 活性看门狗分钟数（全引擎）：0–720 取整；0 = 关闭（超长无人值守任务显式放手）。
     engineTurnTimeoutMin: timeoutMin(s.engineTurnTimeoutMin) ?? timeoutMin(s.claudeTurnTimeoutMin) ?? DEFAULTS.engineTurnTimeoutMin,
     workspaceAutoTrust: typeof s.workspaceAutoTrust === 'boolean' ? s.workspaceAutoTrust : DEFAULTS.workspaceAutoTrust,

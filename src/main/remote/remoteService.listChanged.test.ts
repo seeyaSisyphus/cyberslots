@@ -149,6 +149,19 @@ describe('RemoteService.session.listChanged 推送收敛', () => {
     svc.dispose();
   });
 
+  it('改名补丁的 session.updated 携带标题与版本戳', () => {
+    const { svc } = harness([meta('a', { title: '新标题', titleUpdatedAt: 20 })]);
+    const payloads: unknown[] = [];
+    (svc as unknown as { push: (m: string, p?: unknown) => void }).push = (_m, p) => payloads.push(p);
+    (svc as unknown as { ingestEnvelope: (e: unknown) => void }).ingestEnvelope({
+      sessionId: 'a',
+      event: { type: 'session.meta', patch: { title: '新标题', titleUpdatedAt: 20 } },
+    });
+    vi.advanceTimersByTime(50);
+    expect(payloads[0]).toMatchObject({ id: 'a', title: '新标题', titleUpdatedAt: 20 });
+    svc.dispose();
+  });
+
   it('连续触发合并成一次（防抖窗内不重复推）', () => {
     const { svc, pushes } = harness([meta('a')]);
     svc.scheduleListChanged();

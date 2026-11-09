@@ -1,6 +1,6 @@
 /**
  * systemPromptSeed — 引擎级系统提示词的纯函数组装（无 electron 依赖，可单测）。
- *  claude/omp/codex 走 buildAdapter 真注入（mergeSystemPrompt）；kimi/opencode
+ *  claude/omp/codex 走 buildAdapter 真注入（mergeSystemPrompt）；kimi/opencode/dsh/qoder
  *  无真注入面 → 降级拼进 contextSeed（buildInitialContextSeed，首条用户消息）。
  *  多根工作区认知由每次派发的工作区事实块承载（一次性 seed 首条后即清，会失忆）。
  *  与引擎注入面的对应关系见各引擎适配器（--append-system-prompt /

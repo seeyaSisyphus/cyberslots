@@ -23,6 +23,7 @@ import type { CronRailSkipReason } from '@shared/ipc';
 import type { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
 import { readEngineConfigs } from '../config/engineConfigs';
+import { engineAvailabilityFromSnapshot } from '@shared/engineAvailability';
 import { cronMatches, validateCron } from './cronMatch';
 import { normalizeCronHandover } from './cronHandover';
 import { L } from '../i18n';
@@ -1355,25 +1356,8 @@ export class CronService {
   private async probeEngineUsable(engine: EngineId): Promise<boolean> {
     try {
       const s = this.settings.get();
-      const snap = await readEngineConfigs({ claudeCliPath: s.claudeCliPath, dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir, piCliPath: s.piCliPath, qoderCliPath: s.qoderCliPath });
-      switch (engine) {
-        case 'kimi':
-          return snap.kimi.exists;
-        case 'codex':
-          return snap.codex.exists;
-        case 'opencode':
-          return snap.opencode.installed;
-        case 'omp':
-          return snap['omp'].installed;
-        case 'claude':
-          return snap.claude.installed;
-        case 'dsh':
-          return snap.dsh.installed;
-        case 'pi':
-          return snap.pi.installed;
-        case 'qoder':
-          return snap.qoder.installed;
-      }
+      const snap = await readEngineConfigs({ claudeCliPath: s.claudeCliPath, dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir, piCliPath: s.piCliPath, qoderCliPath: s.qoderCliPath, antigravityCliPath: s.antigravityCliPath });
+      return engineAvailabilityFromSnapshot(snap)[engine];
     } catch {
       return true;
     }
@@ -1388,7 +1372,8 @@ export class CronService {
    */
   private autoTitleFirstPrompt(sessionId: string, text: string): void {
     const meta = this.sessions.list().find((s) => s.id === sessionId);
-    if (!meta || !(meta.title === '新会话' || meta.title === 'New chat')) return;
+    // 分支（fork / 切引擎）不自动命名：标题继承自源会话，任务消息不该覆盖它。
+    if (!meta || meta.parentId || !(meta.title === '新会话' || meta.title === 'New chat')) return;
     const startTitle = meta.title;
     const fallback = text.trim().slice(0, 24) || startTitle;
     const applyFallback = (): void => {

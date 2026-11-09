@@ -108,4 +108,20 @@ describe('handleIpc — 失败日志', () => {
     await expect(registered()({})).rejects.toBe(err);
     expect(log.error).toHaveBeenLastCalledWith('web', 'handler failed', expect.anything(), err);
   });
+
+  it('通道可覆盖参数摘要：授权码与 localhost 回调 URL 均不进入日志', async () => {
+    const secret = '4/test-only-authorization-code';
+    const input = `http://localhost:12345/callback?code=${secret}&state=test`;
+    handleIpc('t:auth', () => { throw new Error('invalid authorization'); }, 'ipc', (args) => [
+      { slot: args[0], input: { len: typeof args[1] === 'string' ? args[1].length : 0 } },
+    ]);
+    await expect(registered()({}, 2, input)).rejects.toThrow('invalid authorization');
+    const call = vi.mocked(log.error).mock.calls.at(-1);
+    expect(call?.[2]).toEqual({
+      channel: 't:auth',
+      args: [{ slot: 2, input: { len: input.length } }],
+    });
+    expect(JSON.stringify(call)).not.toContain(secret);
+    expect(JSON.stringify(call)).not.toContain(input);
+  });
 });

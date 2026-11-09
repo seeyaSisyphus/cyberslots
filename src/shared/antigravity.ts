@@ -1,0 +1,198 @@
+import {
+  filterKnownEngineIds,
+  type EngineId,
+  type OmpAccountQuota,
+  type OmpQuota,
+  type OmpQuotaChannel,
+  type OmpQuotaWindow,
+} from './types';
+
+const ACCOUNT_POOL_ENGINES: Partial<Record<EngineId, true>> = { antigravity: true };
+
+export function antigravityAccountPoolSupported(engine: string | undefined): boolean {
+  return engine !== undefined && filterKnownEngineIds([engine]).some((id) => ACCOUNT_POOL_ENGINES[id] === true);
+}
+
+export const ANTIGRAVITY_ACCOUNT_SLOTS = [1, 2, 3, 4] as const;
+export type AntigravityAccountSlotId = (typeof ANTIGRAVITY_ACCOUNT_SLOTS)[number];
+export type AntigravityQuotaChannel = 'argon' | 'gemini' | 'thirdParty';
+export type AntigravityQuotaWindowId = '5h' | 'weekly';
+
+export function isAntigravityAccountSlot(value: unknown): value is AntigravityAccountSlotId {
+  return typeof value === 'number' && ANTIGRAVITY_ACCOUNT_SLOTS.includes(value as AntigravityAccountSlotId);
+}
+
+const ANTIGRAVITY_EFFORT_SUFFIX = /^(.*)-(low|medium|high)$/i;
+const ANTIGRAVITY_EFFORT_LEVELS = ['low', 'medium', 'high'] as const;
+
+/** 同基名的**另一个**思考档是否在场（`gemini-4-argon-low` 的兄弟是
+ *  `gemini-4-argon-medium/high`）。这是「后缀是档位」与「后缀是模型名的一部分」
+ *  的唯一可靠区分：`gpt-oss-120b-medium` 没有 `gpt-oss-120b-low/high` 兄弟，
+ *  剥后缀会得到一个不存在的模型。 */
+function hasEffortSibling(modelId: string, base: string, available: readonly string[]): boolean {
+  return ANTIGRAVITY_EFFORT_LEVELS.some((level) => {
+    const sibling = `${base}-${level}`;
+    return sibling !== modelId && available.includes(sibling);
+  });
+}
+
+/** 旧目录把「模型 × 思考深度」暴露成独立 modelId（`gemini-4-argon-high`）。
+ *  新目录只保留 canonical 基名；这里把旧 id 归一。**基名缺席但同族档位在场**
+ *  时同样折叠（新 agy 的 `availableModels` 就是「只有 variant 矩阵、没有基名」
+ *  的形态）；没有任何同族档位的 `gpt-oss-120b-medium` 这类基名自带 medium 的
+ *  模型不会被误剥。 */
+export function antigravityCanonicalModelId(modelId: string, available: readonly string[]): string {
+  if (!modelId) return modelId;
+  const match = ANTIGRAVITY_EFFORT_SUFFIX.exec(modelId);
+  if (!match) return modelId;
+  const base = match[1]!;
+  if (available.includes(base)) return base;
+  return hasEffortSibling(modelId, base, available) ? base : modelId;
+}
+
+/** 旧 modelId 里编码的思考深度（基名存在或同族档位在场时返回）。 */
+export function antigravityEffortFromModelId(modelId: string, available: readonly string[]): string | undefined {
+  const match = ANTIGRAVITY_EFFORT_SUFFIX.exec(modelId);
+  if (!match) return undefined;
+  const base = match[1]!;
+  if (available.includes(base) || hasEffortSibling(modelId, base, available)) return match[2]!.toLowerCase();
+  return undefined;
+}
+
+export interface AntigravityQuotaWindowView {
+  channel: AntigravityQuotaChannel;
+  window: AntigravityQuotaWindowId;
+  remainingFraction: number;
+  resetsAt?: number;
+}
+
+export interface AntigravityAccountQuotaView {
+  windows: AntigravityQuotaWindowView[];
+  queriedAt: number;
+}
+
+export interface AntigravityLoginView {
+  status: 'starting' | 'waiting-for-code' | 'finishing' | 'ready' | 'error';
+  authorizationUrl?: string;
+  error?: string;
+}
+
+export interface AntigravityAccountView {
+  slot: AntigravityAccountSlotId;
+  isolated: boolean;
+  status: 'unknown' | 'ready' | 'auth-required' | 'restricted' | 'unverified' | 'error';
+  /** 该槽是否已有独立凭据（槽 1 恒为 true）。用量页据此在额度尚未返回时
+   *  先画出账号卡，而不是等 `/usage` 查完才整段出现。 */
+  configured?: boolean;
+  /** 已登录账号的邮箱（来自 agy token 的 id_token_email；拿不到则缺省）。 */
+  email?: string;
+  quota?: AntigravityAccountQuotaView;
+  error?: string;
+  cooldownUntil?: number;
+  cooldowns?: Partial<Record<AntigravityQuotaChannel, number>>;
+  login?: AntigravityLoginView;
+}
+
+export interface AntigravityAccountPoolSnapshot {
+  activeSlot: AntigravityAccountSlotId;
+  accounts: AntigravityAccountView[];
+  queriedAt: number;
+  /** true = 后台正在刷新额度；前端可据此轮询拿更新，不必阻塞首屏。 */
+  refreshing?: boolean;
+}
+
+export interface AntigravityCatalogModelView {
+  slug: string;
+  displayName?: string;
+  description?: string;
+  efforts: string[];
+  defaultEffort?: string;
+  contextWindow?: number;
+}
+
+export interface AntigravityConfigSnapshot {
+  installed: boolean;
+  version?: string;
+  cliPath?: string;
+  error?: string;
+}
+
+// ------------------------------------------------- 只读额度投影（双端同口径）
+
+const ANTIGRAVITY_OMP_CHANNEL: Record<AntigravityQuotaChannel, OmpQuotaChannel> = {
+  thirdParty: 'claude',
+  gemini: 'gemini',
+  argon: 'gemini-argon',
+};
+
+const ANTIGRAVITY_CHANNEL_ORDER: Record<AntigravityQuotaChannel, number> = {
+  thirdParty: 0,
+  gemini: 1,
+  argon: 2,
+};
+
+const ANTIGRAVITY_WINDOW_ORDER: Record<AntigravityQuotaWindowId, number> = {
+  '5h': 0,
+  weekly: 1,
+};
+
+export interface AntigravityOmpQuotaOptions {
+  /** 账号卡片标题（槽位名，如「账号 1」）。不传回落到 `Account N`；
+   *  绝不从邮箱或凭据推导 —— 本投影只读快照里的槽位/状态/额度字段。 */
+  slotLabel?: (slot: AntigravityAccountSlotId) => string;
+}
+
+/**
+ * AntigravityAccountPoolSnapshot → OmpQuota 纯只读投影（双端共用）。
+ *
+ * 通道映射：thirdParty → claude（展示名「Claude / GPT」）、gemini → gemini、
+ * argon → gemini-argon。仅保留有真实 `/usage` 数据的账号；不读取凭据，
+ * 也不把槽位名塞进 email（由 `label` 承载）。
+ */
+export function antigravityAccountPoolToOmpQuota(
+  snapshot: AntigravityAccountPoolSnapshot,
+  options: AntigravityOmpQuotaOptions = {},
+): OmpQuota {
+  const accounts: OmpAccountQuota[] = [];
+  for (const account of snapshot.accounts) {
+    // 明确未配置的槽不投影（防止删号后残留的额度缓存继续出现在用量页）。
+    if (account.configured === false) continue;
+    const windows = account.quota?.windows;
+    if (!windows || windows.length === 0) {
+      // 已配置但尚未查回额度的槽先出一张 pending 卡：账号名立即可见，
+      // 额度由后续轮询补齐。已失败/受限的槽不伪装成「查询中」，交给错误条。
+      if (account.configured === true && account.status === 'unknown' && !account.login) {
+        accounts.push({
+          label: account.email ?? options.slotLabel?.(account.slot) ?? `Account ${account.slot}`,
+          windows: [],
+          pending: true,
+        });
+      }
+      continue;
+    }
+    const projected: OmpQuotaWindow[] = windows
+      .map((bucket) => {
+        const channel = ANTIGRAVITY_OMP_CHANNEL[bucket.channel];
+        return {
+          rank: [ANTIGRAVITY_CHANNEL_ORDER[bucket.channel], ANTIGRAVITY_WINDOW_ORDER[bucket.window]] as const,
+          window: {
+            family: channel === 'claude' ? 'claude' : 'gemini',
+            channel,
+            ...(bucket.channel === 'thirdParty' ? { channelLabel: 'Claude / GPT' } : {}),
+            windowId: bucket.window,
+            windowLabel: bucket.window,
+            remainingFraction: bucket.remainingFraction,
+            resetsAt: bucket.resetsAt,
+            status: bucket.remainingFraction <= 0 ? 'exhausted' : 'ok',
+          } satisfies OmpQuotaWindow,
+        };
+      })
+      .sort((a, b) => a.rank[0] - b.rank[0] || a.rank[1] - b.rank[1])
+      .map((entry) => entry.window);
+    accounts.push({
+      label: account.email ?? options.slotLabel?.(account.slot) ?? `Account ${account.slot}`,
+      windows: projected,
+    });
+  }
+  return { ok: true, accounts, queriedAt: snapshot.queriedAt };
+}

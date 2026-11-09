@@ -12,7 +12,7 @@
 import { stringify } from 'smol-toml';
 
 import type { McpServer } from '@agentclientprotocol/sdk';
-import type { McpServerEntry } from '@shared/types';
+import type { McpEngineId, McpServerEntry } from '@shared/types';
 
 /** codex `-c` 覆盖参数总字符数硬上限：给 spawn 覆盖参数与基础命令行留余量后的
  *  保守预算（Windows 命令行上限 32767）。超出即抛 McpProjectionError，绝不静默截断。 */
@@ -78,7 +78,7 @@ function toNameValuePairs(dict: Record<string, string>): Array<{ name: string; v
  *   · omp：**host tools 桥**（`set_host_tools`）—— RPC 面没有 mcpServers 字段，
  *     但 server 规格形状逐字相同（stdio: name/command/args/env[{name,value}]，
  *     http/sse: name/url/headers[{name,value}]），故同一函数投影后交给桥。 */
-export function registryAcpServers(entries: McpServerEntry[], engine: 'kimi' | 'omp' | 'qoder'): McpServer[] {
+export function registryAcpServers(entries: McpServerEntry[], engine: McpEngineId): McpServer[] {
   const out: McpServer[] = [];
   for (const entry of entries) {
     if (entry.builtin || entry.engines[engine] !== true) continue;

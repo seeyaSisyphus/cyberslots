@@ -26,8 +26,11 @@
  * 每面附一条「把期望写错必须判红」的用例：守卫自己腐烂时这条先炸。
  */
 
+import { readFileSync } from 'node:fs';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { createAntigravityHarness, waitFor, type AntigravityHarnessOptions } from '../../src/main/engine/antigravity/fixtures/fakeAgent';
 import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
 import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
 import { DshAdapter } from '../../src/main/engine/dsh/DshAdapter';
@@ -50,6 +53,69 @@ const ENGINES = Object.keys(ENGINE_CAPABILITIES) as EngineId[];
 /** 该面声明为 native 的引擎（验收口径：这些必须全过）。 */
 const nativesOf = (face: CapabilityFaceId): EngineId[] =>
   ENGINES.filter((e) => ENGINE_CAPABILITIES[e][face].state === 'native');
+
+/** 本测试文件源码（静态取证用）。 */
+const SELF_SRC = readFileSync(new URL(import.meta.url), 'utf8');
+
+/**
+ * 取「本面那个 describe 块」里真实存在的 `<engine>：` 用例所属引擎集合。
+ *
+ * 为什么必须回去读源码：此前每个「声明 native 的引擎必须都在本面覆盖」块都把覆盖
+ * 清单写成**手写常量**，只跟 `nativesOf(face)` 做集合比较 —— 清单里写了谁，只能证明
+ * 「有人填了这个名字」，证明不了**这一面**真有用例。实测 `compact` 面清单列了
+ * kimi / codex / opencode，而该 describe 块里只有 claude / dsh / omp / pi 四条，
+ * 门禁照样绿（2026-11-09 审核发现）。
+ *
+ * 取证范围 = 调用点所在的 describe 块：向前找最近顶层 `describe(`，向后找下一个顶格 `});`。
+ * 用例标题约定 `<engine>：…`。
+ */
+function enginesTestedInFace(face: CapabilityFaceId): Set<EngineId> {
+  const call = SELF_SRC.indexOf(`assertFaceCoverage('${face}'`);
+  if (call < 0) throw new Error(`assertFaceCoverage 未在源码中找到：${face}`);
+  const from = SELF_SRC.lastIndexOf('\ndescribe(', call);
+  const to = SELF_SRC.indexOf('\n});', call);
+  const block = SELF_SRC.slice(from < 0 ? 0 : from, to < 0 ? SELF_SRC.length : to);
+  const ids = new Set<EngineId>();
+  // 标题必须在**同一行**紧跟 `it(`：允许跨行会让相邻用例的标题被算进来（假绿）。
+  for (const m of block.matchAll(/it\(\s*['"`]([a-z]+)：/g)) {
+    if ((ENGINES as string[]).includes(m[1]!)) ids.add(m[1] as EngineId);
+  }
+  return ids;
+}
+
+/**
+ * 面覆盖硬断言（三重 + 棘轮）：
+ *   ① native 全覆盖；② 清单不含非 native；③ **本面**每个引擎真有一条用例。
+ * ①② 只防「名单漏填/手滑」，③ 才防「填了名字但这一面根本没探针」—— 后者是
+ * 2026-11-09 审核发现的真洞（只有 ①② 时门禁全绿而实际发免检）。
+ *
+ * `knownGaps` 是**只减不增**的存量缺口名单，双向校验：补上用例却没从名单删除同样判红。
+ */
+function assertFaceCoverage(face: CapabilityFaceId, covered: EngineId[], knownGaps: EngineId[] = []): void {
+  const natives = nativesOf(face);
+  const missing = natives.filter((e) => !covered.includes(e));
+  expect(missing, `${face} 声明 native 但覆盖清单缺项：${missing.join(', ')}`).toEqual([]);
+  expect(covered.filter((e) => !natives.includes(e)), `${face} 覆盖清单含非 native 引擎`).toEqual([]);
+  const tested = enginesTestedInFace(face);
+  const phantom = covered.filter((e) => !tested.has(e) && !knownGaps.includes(e));
+  expect(phantom, `${face} 覆盖清单列了但本面无该引擎用例（发免检）：${phantom.join(', ')}`).toEqual([]);
+  const stale = knownGaps.filter((e) => tested.has(e));
+  expect(stale, `${face} 已补探针但 knownGaps 未收紧：${stale.join(', ')}`).toEqual([]);
+}
+
+/** antigravity 走真实 ACP stdio 子进程（不 spawn 真 agy）；start 后交给用例。 */
+async function withAntigravity(
+  options: AntigravityHarnessOptions,
+  run: (harness: ReturnType<typeof createAntigravityHarness>) => Promise<void>,
+): Promise<void> {
+  const harness = createAntigravityHarness(options);
+  try {
+    await harness.adapter.start();
+    await run(harness);
+  } finally {
+    await harness.cleanup();
+  }
+}
 
 /** 取某类型事件。 */
 const of = <T extends EngineEvent['type']>(events: EngineEvent[], type: T): Extract<EngineEvent, { type: T }>[] =>
@@ -468,6 +534,20 @@ describe('conformance · 用量口径（usage.update 的 used/size 语义）', (
     await p.dispose();
   });
 
+  it('antigravity：PromptResponse.usage → turn.ended 回合用量（ACP 原生三桶）', async () => {
+    await withAntigravity({
+      promptHandler: `result(message.id, { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 7, cachedReadTokens: 20, cachedWriteTokens: 0, totalTokens: 127 } });`,
+    }, async (h) => {
+      await h.adapter.prompt('hi');
+      expect(of(h.events, 'turn.ended').at(-1)?.usage).toMatchObject({
+        inputTokens: 120,
+        cachedInputTokens: 20,
+        outputTokens: 7,
+        totalTokens: 127,
+      });
+    });
+  });
+
   it('qoder：PromptResponse.usage → turn.ended 回合用量（ACP 原生三桶）', async () => {
     const p = makeQoder();
     await p.ready;
@@ -481,12 +561,8 @@ describe('conformance · 用量口径（usage.update 的 used/size 语义）', (
   });
 
   it('★ 声明 native 的引擎必须都在本面覆盖（不许发免检）', () => {
-    const covered: EngineId[] = ['dsh', 'claude', 'codex', 'kimi', 'omp', 'opencode', 'pi', 'qoder'];
-    const natives = nativesOf('usageMetering');
-    const missing = natives.filter((e) => !covered.includes(e));
-    expect(missing, `usageMetering 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
-    // 反向：覆盖清单不得混入非 native（过期/手滑名单会让「发免检」看似通过）。
-    expect(covered.filter((e) => !natives.includes(e)), '覆盖清单含非 native 引擎').toEqual([]);
+    const covered: EngineId[] = ['dsh', 'claude', 'codex', 'kimi', 'omp', 'opencode', 'pi', 'qoder', 'antigravity'];
+    assertFaceCoverage('usageMetering', covered);
     // 并集：covered ∪ unsupported（下方负锚点用例）= 全部引擎。当前唯一缺口
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].usageMetering.state === 'unsupported');
     expect([...new Set([...covered, ...unsupported])].sort()).toEqual([...ENGINES].sort());
@@ -634,11 +710,7 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
 
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
     const covered: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'];
-    const natives = nativesOf('backgroundLedger');
-    const missing = natives.filter((e) => !covered.includes(e));
-    expect(missing, `backgroundLedger 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
-    // 反向：覆盖清单不得混入非 native。
-    expect(covered.filter((e) => !natives.includes(e)), '覆盖清单含非 native 引擎').toEqual([]);
+    assertFaceCoverage('backgroundLedger', covered);
     // 并集：covered ∪ unsupported（下方负锚点用例）= 全部引擎。
     // 由「声明 unsupported 的引擎必须过负锚点」显式登记 —— 显式清单，不静默漏。
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].backgroundLedger.state === 'unsupported');
@@ -647,8 +719,8 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无后台账本）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].backgroundLedger.state === 'unsupported');
-    // pi 核心无后台任务（run 结束即静止）；qoder 的 ACP 无 task_* 事件族。
-    expect(unsupported.sort()).toEqual(['pi', 'qoder']);
+    // pi 核心无后台任务（run 结束即静止）；qoder/antigravity 的 ACP 无 task_* 事件族。
+    expect(unsupported.sort()).toEqual(['antigravity', 'pi', 'qoder']);
   });
 
   it('★ 变异自检：alive 下溢成负数必须判红', () => {
@@ -785,14 +857,14 @@ describe('conformance · 压缩（compact 的进度卡与水位回流）', () =>
 
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
     const covered: EngineId[] = ['claude', 'kimi', 'opencode', 'omp', 'codex', 'dsh', 'pi'];
-    const missing = nativesOf('compact').filter((e) => !covered.includes(e));
-    expect(missing, `compact 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
+    // 存量缺口（只减不增）：这三家走端点/命令通道，本面暂无探针；补上后须从此清单删除。
+    assertFaceCoverage('compact', covered, ['kimi', 'codex', 'opencode']);
   });
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无 compact 面）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].compact.state === 'unsupported');
-    // qoder：ACP 0.23 无压缩端点（自动压缩在引擎内部），手动 compact 不可达。
-    expect(unsupported).toEqual(['qoder']);
+    // agy / qoder：ACP 没有完整压缩方法与水位回流契约，不走第二协议补齐。
+    expect(unsupported).toEqual(['antigravity', 'qoder']);
   });
 
   it('★ 变异自检：压缩后 used 不回落（仍是压缩前值）必须判红', () => {
@@ -876,10 +948,35 @@ describe('conformance · 提问表单（ask 的多形态归一）', () => {
     await p.dispose();
   });
 
+  it('antigravity：ACP elicitation 逐问 → permission.request 提问卡', async () => {
+    await withAntigravity({
+      promptHandler: `
+        send({ jsonrpc: '2.0', id: 88, method: 'elicitation/create', params: { sessionId: state.sessionId, mode: 'form', message: 'Configure the task', requestedSchema: { type: 'object', title: 'Task settings', properties: { mode: { type: 'string', title: 'Mode', enum: ['fast', 'safe'] } }, required: ['mode'] } } });
+      `,
+      responseHandler: `
+        if (message.id === 88 && message.result) {
+          result(lastPromptId, { stopReason: 'end_turn' });
+          continue;
+        }
+      `,
+    }, async (h) => {
+      const turn = h.adapter.prompt('ask me');
+      await waitFor(() => of(h.events, 'permission.request').length === 1);
+      expect(of(h.events, 'permission.request')[0]).toMatchObject({
+        requestId: 'elicitation-1:0',
+        isQuestion: true,
+        title: 'Mode',
+      });
+      expect(of(h.events, 'permission.request')[0]?.options?.some((option) => option.optionId === 'skip')).toBe(true);
+      h.adapter.answerPermission('elicitation-1:0', 'fast');
+      await turn;
+    });
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh', 'pi'];
-    const missing = nativesOf('askUserForm').filter((e) => !covered.includes(e));
-    expect(missing, `askUserForm 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
+    const covered: EngineId[] = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh', 'pi', 'antigravity'];
+    // 存量缺口（只减不增）：这三家在其它面已有探针，问表单面尚未补，逐条补上后须删除本条。
+    assertFaceCoverage('askUserForm', covered, ['opencode', 'claude', 'dsh']);
   });
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无交互提问面）', () => {
@@ -896,11 +993,12 @@ describe('conformance · 提问表单（ask 的多形态归一）', () => {
 // ================================================================ 面 5：思考档
 
 /**
- * fixture 出处：omp → `omp/OmpAdapter.test.ts`（thinking_level_changed → thinking.update）。
- * ⚠ 本面**只有 omp 声明 native**：其余六家的档位走 spawn flag / 请求体
+ * fixture 出处：omp → `omp/OmpAdapter.test.ts`（thinking_level_changed → thinking.update）；
+ * pi/qoder/antigravity → 各自的 `configOptions` / 档位事件族（见下）。
+ * native = omp / pi / qoder / antigravity；其余五家的档位只走 spawn flag / 请求体
  * （claude `--effort`、codex `collaborationMode.reasoning_effort`、opencode `body.variant`、
- * kimi `agent_config.thinking`、dsh `selectModel.reasoningEffort`、agy `--effort`），
- * 无回推事件 —— 这是「接口存在性回答不了对不对」的实例（它们都有 setModel，但没有档位事件面）。
+ * kimi `agent_config.thinking`、dsh `selectModel.reasoningEffort`），无回推事件 ——
+ * 这是「接口存在性回答不了对不对」的实例（它们都有 setModel，但没有档位事件面）。
  */
 describe('conformance · 思考档（档位值域与下发）', () => {
   it('omp：thinking_level_changed → thinking.update（带档位值域，事件即生效实证）', async () => {
@@ -931,22 +1029,48 @@ describe('conformance · 思考档（档位值域与下发）', () => {
 
 
 
+  it('antigravity：configOptions.thought_level → thinking.update（含 model 归属）', async () => {
+    await withAntigravity({
+      promptHandler: `
+        const thought = state.configOptions.find((option) => option.id === 'thought_level');
+        thought.currentValue = 'high';
+        update({ sessionUpdate: 'config_option_update', configOptions: state.configOptions });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    }, async (h) => {
+      expect(of(h.events, 'thinking.update').at(-1)).toMatchObject({
+        current: 'medium',
+        available: ['low', 'medium', 'high'],
+        model: 'gemini-4-argon',
+      });
+      await h.adapter.prompt('hi');
+      expect(of(h.events, 'thinking.update').at(-1)).toMatchObject({
+        current: 'high',
+        available: ['low', 'medium', 'high'],
+        model: 'gemini-4-argon',
+      });
+    });
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['codex', 'opencode', 'omp', 'claude', 'dsh', 'pi', 'qoder'];
-    const missing = nativesOf('thinkingTier').filter((e) => !covered.includes(e));
-    expect(missing, `thinkingTier 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
+    // 只列 native：本面 native 恒为 omp / pi / qoder / antigravity（其余五家档位走
+    // spawn flag / 请求体，无 thinking.update 回推）。旧清单混入 claude/codex/dsh/opencode，
+    // 被 ② 号断言抓出（2026-11-09 门禁硬化）。
+    const covered: EngineId[] = ['omp', 'pi', 'qoder', 'antigravity'];
+    // 存量缺口（只减不增）：qoder 的 thinking.update 尚无本面探针。
+    assertFaceCoverage('thinkingTier', covered, ['qoder']);
   });
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无档位值域事件）', () => {
-    // 经源码核实：**只有 omp**把档位值域作为一等事件
-    // （thinking.update）发射；其余六家的档位走 spawn flag / 请求体（effort /
+    // 经源码核实：只有 omp / pi / qoder / antigravity 把档位值域作为一等事件
+    // （thinking.update）发射；其余五家的档位走 spawn flag / 请求体（effort /
     // reasoning_effort / variant / thinking），无回推事件 → 该事件族 unsupported。
     // 这正是「接口存在性回答不了对不对」的实例：它们都有 setModel/prompt 通道，
     // 但没有档位事件面。
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'unsupported');
     expect(unsupported.sort()).toEqual(['claude', 'codex', 'dsh', 'kimi', 'opencode']);
-    // pi 与 omp 都把档位值域作为一等事件（thinking.update）发射。
-    expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'native')).toEqual(['omp', 'pi', 'qoder']);
+    // pi / omp / qoder / antigravity 都把档位值域作为一等事件（thinking.update）发射。
+    expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'native')).toEqual(['omp', 'pi', 'antigravity', 'qoder']);
   });
 
   it('★ 变异自检：档位值域为空仍声称有档位必须判红', () => {
@@ -1159,14 +1283,29 @@ describe('conformance · 计划文档（plan.document 归一）', () => {
     });
     await p.dispose();
   });
+  it('antigravity：ACP plan → plan.update；ExitPlanMode 入参 → plan.document', async () => {
+    await withAntigravity({
+      promptHandler: `
+        update({ sessionUpdate: 'plan', entries: [{ content: '读代码', priority: 'medium', status: 'in_progress' }] });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'plan-1', title: 'ExitPlanMode', status: 'in_progress', rawInput: { plan: '# 方案\\n1. 改代码' } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    }, async (h) => {
+      await h.adapter.prompt('plan');
+      expect(of(h.events, 'plan.update').at(-1)?.entries).toEqual([
+        { content: '读代码', status: 'in_progress', priority: 'medium' },
+      ]);
+      expect(of(h.events, 'plan.document').at(-1)?.text).toBe('# 方案\n1. 改代码');
+    });
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
     // opencode 2.2.2 接入：2.1.0+ 的 `todowrite` 成功帧 → plan.update（待办行条，
     // 无 plan.document）；先前的「v2 无待办面」结论已随上游 2.2.2 失效。
     // dsh 2026-10-02 接入：`todo/write` 全量快照 → plan.update（无 plan.document）。
     // omp 2026-10 接入：plan 不可达 → `todo_reminder` → plan.update（无 plan 模式）。
-    const covered: EngineId[] = ['kimi', 'codex', 'omp', 'claude', 'dsh', 'opencode', 'qoder'];
-    const missing = nativesOf('planStream').filter((e) => !covered.includes(e));
-    expect(missing, `planStream 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
+    const covered: EngineId[] = ['kimi', 'codex', 'omp', 'claude', 'dsh', 'opencode', 'qoder', 'antigravity'];
+    assertFaceCoverage('planStream', covered);
   });
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无原生计划通道）', () => {

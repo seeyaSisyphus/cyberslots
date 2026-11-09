@@ -17,7 +17,7 @@
  *  不传 opts = 40k 预算 + SEED_RECENT_TURNS 轮全保真的分层档。
  */
 
-import { type PermissionOptionView, type UnifiedMessage } from '@shared/types';
+import { type EngineId, type PermissionOptionView, type UnifiedMessage } from '@shared/types';
 // 子代理/任务卡的判据（五引擎单一真源）—— 「结果永远保留」档要按它挑出不参与回填的卡。
 // 单向依赖：本模块只认 IR，subagentCard 也只 import @shared/types（无环，见其文件头）。
 import { isSubagentCard } from './codec/subagentCard';
@@ -53,6 +53,11 @@ export const SEED_REPLAY_MAX_CHARS = 600_000;
  *  给渲染层、并作为一条消息塞给引擎 —— 必然发不出去且仅在成功后才清种子。
  *  取值 = 2 × SEED_REPLAY_MAX_CHARS（现实最大窗口 1M 的两倍余量，超出即无窗口可容）。 */
 export const SEED_ABSOLUTE_MAX_CHARS = 1_200_000;
+/** Antigravity ACP 单次文本投递上限（字符）：2026-11-09 实测 24k / 48k / 96k 字符
+ *  的单条 prompt 全部 end_turn，头/中/尾标记均被模型复述 → 96k 通过。取通过值
+ *  ×0.6 ≈ 57.6k：最坏 CJK（3 字节/字符）约 173KB，仍低于此前观察到的约 180KB
+ *  单条截断阈值，并给 JSON 转义留余量。 */
+const HANDOVER_SINGLE_PROMPT_LIMITS: Partial<Record<EngineId, number>> = { antigravity: 57_600 };
 /** 「丢上下文 → 重播」的种子预算（字符）：取本会话已知窗口的一半（另一半留给
  *  系统提示/工具定义/本轮消息/输出），夹在 [SEED_MAX_CHARS, SEED_REPLAY_MAX_CHARS]。
  *  窗口未知（引擎从未上报）→ 回落缺省预算 —— 宁可少带，不可发不出去。 */
@@ -128,6 +133,12 @@ function clip(s: string, max: number): string {
  *  另留 SEED_RESERVE_RATIO 的余量，不给「精确」承诺。 */
 export function estimateSeedTokens(chars: number): number {
   return chars;
+}
+
+/** 原文安全重放时只去掉最后一条失败提问及其错误尾帧，保留此前完整历史。 */
+export function dropTailUser(messages: readonly UnifiedMessage[]): UnifiedMessage[] {
+  const index = messages.findLastIndex((message) => message.kind === 'user');
+  return index < 0 ? [...messages] : messages.slice(0, index);
 }
 
 function optionName(options: PermissionOptionView[], id?: string): string {
@@ -485,19 +496,20 @@ export function serializeHistory(messages: UnifiedMessage[]): string {
  *  预算是 40k 而可用只有 37.5k，理论上这条出路在小窗口上仍可能超窗。现实六个引擎
  *  窗口都 ≥128k（该档又只在 over 档、窗口已知时提供），故保留地板而不夹这一刀：
  *  夹了会让「预算」这个数在双端文案里变得难以解释。 */
-export function handoverSeedBudget(windowTokens: number | undefined): number {
-  if (!windowTokens || windowTokens <= 0) return SEED_MAX_CHARS;
-  return Math.max(SEED_MAX_CHARS, Math.floor(windowTokens * (1 - SEED_RESERVE_RATIO)));
+export function handoverSeedBudget(windowTokens: number | undefined, engine?: EngineId): number {
+  const base = !windowTokens || windowTokens <= 0 ? SEED_MAX_CHARS : Math.max(SEED_MAX_CHARS, Math.floor(windowTokens * (1 - SEED_RESERVE_RATIO)));
+  return Math.min(base, engine ? HANDOVER_SINGLE_PROMPT_LIMITS[engine] ?? base : base);
 }
 
 /** 全量**文本种子**能否作为一条消息投递（切引擎「原生失败回落」共用）。
  *  窗口已知按可用窗口（扣除引擎自身开销预留）判；窗口未知按绝对可投递上限判。
  *  **只该有一个实现**：预检的 seedChars 与 fork 侧的实际种子必须同源，两处各写
  *  一份就会出现「下界过、实际超限」的静默超限种子。 */
-export function textSeedFits(windowTokens: number | undefined, chars: number): boolean {
+export function textSeedFits(windowTokens: number | undefined, chars: number, engine?: EngineId): boolean {
+  const protocolLimit = engine ? HANDOVER_SINGLE_PROMPT_LIMITS[engine] ?? SEED_ABSOLUTE_MAX_CHARS : SEED_ABSOLUTE_MAX_CHARS;
   return windowTokens && windowTokens > 0
-    ? chars <= windowTokens * (1 - SEED_RESERVE_RATIO)
-    : chars <= SEED_ABSOLUTE_MAX_CHARS;
+    ? chars <= Math.min(windowTokens * (1 - SEED_RESERVE_RATIO), protocolLimit)
+    : chars <= protocolLimit;
 }
 
 /** 「正文全留、工具输出按预算回填」档 —— 大历史切引擎的出路（预检 over 档的推荐项）。

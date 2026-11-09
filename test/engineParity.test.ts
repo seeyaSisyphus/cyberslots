@@ -14,6 +14,7 @@ import {
   extractObjectKeys,
   extractSwitchCases,
   extractWindowIds,
+  observe,
   formatViolations,
   stripComments,
   weakReason,
@@ -91,10 +92,41 @@ describe('engineParity 门禁自检（合成样本）', () => {
     expect(extractObjectKeys(src2, 'ENGINE_LABELS_TYPO')).toBeUndefined();
   });
 
+  it('绑定对象定位跳过函数返回类型的 =>，不会把返回对象误当声明体', () => {
+    const src = 'const providers: Partial<Record<EngineId, (id: string) => { efforts: string[] }>> = { pi: piEffort, antigravity: agyEffort };';
+    expect(extractObjectKeys(src, 'providers')).toEqual(['pi', 'antigravity']);
+  });
+
   it('数组 / Set 收项：只认带引号的项', () => {
     expect(extractArrayItems("const A: string[] = ['dsh', 'omp', 'opencode'];", 'A')).toEqual(['dsh', 'omp', 'opencode']);
     expect(extractArrayItems("const S = new Set<string>(['kimi', 'claude']);", 'S')).toEqual(['kimi', 'claude']);
     expect(extractArrayItems('const A = [x, y];', 'A')).toEqual([]);
+  });
+
+  it('multi 探针取多个真实来源的并集，任一来源缺失都必须报错', () => {
+    __setSource('multi-a.ts', "async function build() { if (meta.engine === 'omp') return createOmp(); }");
+    __setSource('multi-b.ts', 'const providers = { qoder: qoderEffort, antigravity: agyEffort };');
+    const probes = [
+      { kind: 'regex-window', file: 'multi-a.ts', anchor: 'build', window: 2 },
+      { kind: 'binding-object', file: 'multi-b.ts', binding: 'providers' },
+    ] as const;
+    expect(observe({ kind: 'multi', probes: [...probes] })).toEqual({ ids: new Set(['omp', 'qoder', 'antigravity']), weak: false });
+    __setSource('multi-b.ts', undefined);
+    expect(observe({ kind: 'multi', probes: [...probes] })).toEqual({ error: 'PROBE_FILE_MISSING multi-b.ts' });
+    __setSource('multi-a.ts', undefined);
+  });
+
+  it('函数体探针不收函数外引擎名；multi 对指定引擎要求全来源命中', () => {
+    __setSource('virtual-build.ts', "private async buildAdapter() { if (meta.engine === 'kimi') return createKimi(); }\nconst unrelated = 'claude';");
+    expect(observe({ kind: 'function-body', file: 'virtual-build.ts', anchor: 'private async buildAdapter' })).toEqual({ ids: new Set(['kimi']), weak: false });
+    __setSource('strict-a.ts', 'const A = { qoder: true };');
+    __setSource('strict-b.ts', 'const B = {};');
+    const probes = [
+      { kind: 'binding-object', file: 'strict-a.ts', binding: 'A' },
+      { kind: 'binding-object', file: 'strict-b.ts', binding: 'B' },
+    ] as const;
+    expect(observe({ kind: 'multi', probes: [...probes] })).toEqual({ ids: new Set(['qoder']), weak: false });
+    expect(observe({ kind: 'multi', strictEngines: ['qoder'], probes: [...probes] })).toEqual({ ids: new Set(), weak: false });
   });
 
   it('switch 收 case：锚点**之前**的 case 不算（作用域化）', () => {
@@ -498,11 +530,11 @@ describe('engineParity 引擎清单对账', () => {
     expect(parityEngineDiff(missingDsh).unlisted).toEqual(['dsh']);
   });
 
-  it('★ NATIVE_SLASH_ENGINES 显式豁免：绑定仍恰好五家（含 pi/qoder），且 registry.nativeSlash 探针指向不变', () => {
+  it('★ NATIVE_SLASH_ENGINES 显式豁免：绑定仍恰好六家（含 agy/pi/qoder），且 registry.nativeSlash 探针指向不变', () => {
     // 本集合是「引擎自解析斜杠原文」的透传短路，与能力表 nativeSlashCommand 面正交
     // （刻意不建第三份 face 真源）。故用「绑定值 + 矩阵探针」双钉死：任何一边漂移即红。
     const src = readFileSync(join(process.cwd(), 'src/main/slash/slashService.ts'), 'utf8');
-    expect(extractArrayItems(src, 'NATIVE_SLASH_ENGINES')).toEqual(['claude', 'kimi', 'omp', 'pi', 'qoder']);
+    expect(extractArrayItems(src, 'NATIVE_SLASH_ENGINES')).toEqual(['claude', 'kimi', 'omp', 'antigravity', 'pi', 'qoder']);
     // 可失败性自检：漏一家的合成绑定必须与三家清单不等（证明抽取/断言不是恒真）。
     const synthetic = "const NATIVE_SLASH_ENGINES = new Set<EngineId>(['claude', 'kimi']);";
     expect(extractArrayItems(synthetic, 'NATIVE_SLASH_ENGINES')).not.toEqual([
@@ -582,5 +614,13 @@ describe('engineParity 门禁接线（ci-static + npm 入口）', () => {
       "const AGGREGATES = {\n  'ci-static': [\n    'lint',\n    'wfcard:probe',\n  ],\n};",
     );
     expect(quoted(pruned!)).not.toContain('engine-parity:guard');
+  });
+});
+
+
+describe('engineEffortsFor 门面委托', () => {
+  it('SessionManager 统一委托 providers 注册表，不用调用点对象键冒充注册项', () => {
+    const src = readFileSync(join(process.cwd(), 'src/main/engine/SessionManager.ts'), 'utf8');
+    expect(src).toMatch(/async engineEffortsFor[\s\S]*?return resolveEngineEffortsFor\(engine, modelId, \{ opencode: this\.opencodeHost, dsh: this\.dshCatalog/);
   });
 });

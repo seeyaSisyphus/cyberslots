@@ -122,7 +122,7 @@ describe('UsageStatsTab 引擎筛选自适应展开胶囊', () => {
     // 现场：手机 PWA 已更新、桌面宿主仍旧版 → settings.engineOrder 仍带已退役引擎 id。
     // 展示层不收敛时这里会多出一颗空白图标按钮（aria-label 只有原始 id）。去掉
     // `filterKnownEngineIds` → 本断言转红。
-    useRemoteStore.setState({ connState: 'ready', settings: mockSettings(['claude', 'antigravity', 'omp']) });
+    useRemoteStore.setState({ connState: 'ready', settings: mockSettings(['claude', 'retired-engine', 'omp']) });
     vi.spyOn(client, 'call').mockImplementation(async (method) => {
       if (method === 'usage.stats') return mockStats();
       if (method === 'usage.providerQuota') return [];
@@ -134,7 +134,7 @@ describe('UsageStatsTab 引擎筛选自适应展开胶囊', () => {
 
     const allBtn = host.querySelector('button[aria-label="全部"]') as HTMLButtonElement;
     expect(allBtn).toBeTruthy();
-    expect(host.querySelector('button[aria-label="antigravity"]')).toBeNull();
+    expect(host.querySelector('button[aria-label="retired-engine"]')).toBeNull();
 
     // 筛选行里除「全部」外的每一项都必须有引擎字形（无空白圆片），且顺序保持宿主序。
     const row = allBtn.parentElement as HTMLElement;

@@ -15,6 +15,7 @@ import type { ErrorDetail, ErrorRawDetail } from './errorDetail';
 import type { SubagentActivity } from './subagentLiveness';
 import type { BackgroundTaskSnapshot, BackgroundTaskStatus, BackgroundTaskView } from './backgroundTask';
 import type { SkillProposalsView } from './skillProposal';
+export type { EngineConfigsSnapshot } from './engineConfigs';
 
 // ---------------------------------------------------------------- engines
 
@@ -22,7 +23,7 @@ import type { SkillProposalsView } from './skillProposal';
 // id 永久稳定（进会话元数据/设置/赛马角色/远端协议）。2026-10-21 由 `omp-rpc` 正名而来
 // —— 旧值只作为**存量数据/旧客户端**的兼容别名存在（`LEGACY_ENGINE_ID_OMP_RPC`），
 // 新代码一律不再产出。
-export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'claude' | 'dsh' | 'pi' | 'qoder';
+export type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh' | 'pi' | 'qoder';
 
 /** Codex multi-agent 运行时版本（resolveCodexMultiAgentVersion 的三态结果）。 */
 export type CodexMultiAgentVersion = 'v2' | 'v1' | 'off';
@@ -134,6 +135,7 @@ export const ENGINE_LABELS: Record<EngineId, string> = {
   kimi: 'Kimi Code',
   opencode: 'opencode',
   omp: 'Oh My Pi',
+  antigravity: 'Antigravity',
   claude: 'Claude Code',
   dsh: 'DeepSeek Harness',
   pi: 'Pi',
@@ -148,6 +150,7 @@ export const ENGINE_SHORT_LABELS: Record<EngineId, string> = {
   opencode: 'opencode',
   // 空间敏感位也给全名「Oh My Pi」（8 字符，放得下）；品牌名不缩写。
   omp: 'Oh My Pi',
+  antigravity: 'Antigravity',
   claude: 'Claude Code',
   dsh: 'DSH',
   pi: 'Pi',
@@ -232,6 +235,7 @@ export const MCP_TOOL_SUPPORT: Record<EngineId, McpToolSupport> = {
   // 直连，见 `src/main/engine/omp/hostToolsBridge.ts`）——RPC 面没有 ACP 的
   // `mcpServers` 字段，注入面换桥但**支持**。
   'omp': 'supported',
+  antigravity: 'supported',
   claude: 'supported',
   dsh: 'unsupported',
   // Pi 核心**有** MCP（1.4.0 起 `@earendil-works/pi-mcp` + codemode）：配置面是
@@ -260,6 +264,7 @@ export const PLAN_MODE_SUPPORT: Record<EngineId, boolean> = {
   //（`plan.update` 仍按 native 表态，见 `@shared/engineCapabilities`）。引擎级不支持 →
   // UI Plan 入口隐藏（不是置灰）。
   'omp': false,
+  antigravity: true,
   claude: true,
   dsh: false,
   // Pi 核心没有 plan 模式（无 plan 通道、无只读沙箱）：Plan 轴整体隐藏（不是置灰）。
@@ -432,7 +437,9 @@ export interface SessionMeta {
   /** engineSessionId 建立时的 cwd（仅 cwd 绑死会话存储的引擎维护：dsh/omp/opencode）。
    *  与 meta.cwd 失配 = 会话已被合流回源/迁移换目录，resume 必败应跳过重开。 */
   engineSessionCwd?: string;
+  antigravityAccountSlot?: import('./antigravity').AntigravityAccountSlotId;
   title: string;
+  titleUpdatedAt?: number;
   /** Working directory ('' = pure-chat mode, no workspace bound). */
   cwd: string;
   chatMode: 'chat' | 'work';
@@ -454,14 +461,9 @@ export interface SessionMeta {
   agentPreset?: string;
   status: SessionStatus;
   createdAt: number;
-  /** 最近一次真实活动时刻（回合开跑/收尾/元数据变更只刷本会话自身；
-   *  fork/切引擎子分支的活动不物理改写祖先 —— 家族冒泡只发生在排序期，
-   *  见 `@shared/sessionFamily`）。展示时间与排序解耦：卡片显示本体时间，
-   *  排序用家族时间戳。 */
+  /** 最近真实对话活动时间；fork/切引擎不改写祖先，家族冒泡仅在排序期发生。 */
   updatedAt: number;
-  /** 最近一个回合的完成时刻（turn.ended 盖章）— 总控台「最近完成」列
-   *  的排序/时间展示专用。updatedAt 会被已读/改名/切模型等展示态操作刷新，
-   *  不能表达「完成顺序」；缺省（旧数据/从未跑完）回落 updatedAt。 */
+  /** 最近回合完成时刻，供总控台排序与展示；缺省回落 updatedAt。 */
   completedAt?: number;
   pinned: boolean;
   /** 锁定对话：锁定时禁止归档，必须解锁后才能归档（防止重要对话被误归档/删除）。 */
@@ -2680,7 +2682,7 @@ export type McpTransport =
 /** MCP 条目可投影的引擎（opencode 无注入面，不入集；kimi 仅 ACP
  *  通道有注入面）。启用一律为 per-engine 显式布尔 —— 新引擎接入时存量条目
  *  默认不挂载，不静默扩权。 */
-export type McpEngineId = 'codex' | 'kimi' | 'omp' | 'claude' | 'pi' | 'qoder';
+export type McpEngineId = 'codex' | 'kimi' | 'omp' | 'antigravity' | 'claude' | 'pi' | 'qoder';
 export type McpEngineFlags = Partial<Record<McpEngineId, boolean>>;
 
 /** MCP tools/list 返回的工具摘要（连接测试成功后缓存到注册表条目）。
@@ -3169,16 +3171,18 @@ export interface OmpQuotaWindow {
   remainingFraction: number | undefined;
   /** 重置时刻 (ms epoch)；undefined = 接口未给 */
   resetsAt: number | undefined;
-  /** ok / warning / exhausted */
+  channelLabel?: string;
   status: string;
 }
 
 /** omp 单个账号的额度余量（含 Claude / Gemini 系列时间窗）。 */
 export interface OmpAccountQuota {
+  label?: string;
   /** 账号 email；undefined = 接口未返回 */
   email?: string;
-  /** 各模型系列及时间窗余量。 */
   windows: OmpQuotaWindow[];
+  /** 额度后台查询中。 */
+  pending?: boolean;
 }
 
 /** omp via `omp usage --json` 查到的全部 Google 账号额度余量。 */
@@ -3188,18 +3192,6 @@ export interface OmpQuota {
   /** 每个 google-antigravity 账号一条，顺序与 CLI 输出一致。 */
   accounts: OmpAccountQuota[];
   queriedAt: number;
-}
-
-export interface EngineConfigsSnapshot {
-  kimi: KimiConfigSnapshot;
-  codex: CodexConfigSnapshot;
-  opencode: OpencodeConfigSnapshot;
-  /** oh-my-pi 的只读快照（`omp models --json` / `omp usage --json` 等）。 */
-  'omp': OmpConfigSnapshot;
-  claude: ClaudeConfigSnapshot;
-  dsh: DshConfigSnapshot;
-  pi: PiConfigSnapshot;
-  qoder: QoderConfigSnapshot;
 }
 
 // ------------------------------------------------- 引擎 CLI 版本与升级
@@ -3545,6 +3537,8 @@ export interface AppSettings {
    *  可填完整路径（cli.js/.cmd/.exe）或 PATH 上的命令名（如 cc）；
    *  不支持 shell 别名（Set-Alias/alias 非可执行文件，spawn 无法解析）。 */
   claudeCliPath?: string;
+  antigravityCliPath?: string;
+  antigravityAutoSwitch?: boolean;
   /** DSH CLI 路径覆盖（空 = 自动探测 PATH 上的 dsh / 源码树）。 */
   dshCliPath?: string;
   /** Pi CLI 显式路径覆盖（空 = 自动解析：npm 全局包 → PATH）。 */

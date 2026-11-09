@@ -1,0 +1,216 @@
+/**
+ * 真实 ACP stdio fake agent 的共享测试夹具。
+ *
+ * 为什么放 fixture 而不是各测试文件各自内联：`AntigravityAdapter.test.ts` 与
+ * `test/conformance/capability.anchors.test.ts` 必须驱动**同一份**真实子进程行为
+ * （真实 `AntigravityAcpProcess`），避免 conformance 复制一份会漂移的 fake agent。
+ * ACP 侧按行收发 JSON-RPC，只依赖 Node 标准库。
+ */
+
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import type { EngineEvent } from '@shared/types';
+
+import { AntigravityAdapter, type AntigravityAdapterOptions } from '../AntigravityAdapter';
+
+export const FAKE_AGENT_SESSION_ID = 'session-new';
+
+const initialize = {
+  protocolVersion: 1,
+  agentCapabilities: {
+    loadSession: true,
+    promptCapabilities: { image: true, audio: false, embeddedContext: true },
+    sessionCapabilities: { resume: {}, close: {}, load: {}, list: {}, additionalDirectories: {} },
+    _meta: { antigravity: { systemPrompt: { append: true } } },
+  },
+  agentInfo: { name: 'Antigravity ACP Server', version: '1.5.3' },
+  authMethods: [{ id: 'oauth-personal', name: 'Log in with Google' }],
+};
+
+const models = {
+  currentModelId: 'gemini-4-argon-medium',
+  availableModels: [
+    { modelId: 'gemini-4-argon-medium', name: 'Gemini 4 Argon (Medium)' },
+    { modelId: 'gemini-3.8-flash-low', name: 'Gemini 3.8 Flash (Low)' },
+    { modelId: 'claude-sonnet-5-5-high', name: 'Claude Sonnet 5.5 (High)' },
+  ],
+};
+
+const configOptions = [
+  {
+    id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'gemini-4-argon',
+    options: [{ value: 'gemini-4-argon', name: 'Gemini 4 Argon' }, { value: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' }],
+  },
+  {
+    id: 'thought_level', name: 'Thinking Level', category: 'thought_level', type: 'select', currentValue: 'medium',
+    options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }],
+  },
+  {
+    id: 'mode', name: 'Mode', category: 'mode', type: 'select', currentValue: 'default',
+    options: [{ value: 'default', name: 'Default' }, { value: 'accept-edits', name: 'Accept edits' }, { value: 'plan', name: 'Plan' }],
+  },
+];
+
+export interface FakeAgentBehavior {
+  /** 注入 `session/prompt` 处理的 JS 片段（可读 `message` / `promptCount` / `state` / `update` / `result` / `send`）。 */
+  promptHandler: string;
+  /** 注入任意入站消息处理的 JS 片段（可读 `message` / `promptCount` / `lastPromptId` / `state` / `update` / `result` / `send`）。 */
+  responseHandler?: string;
+  /** `session/load` 返回错误（可注入受限账号等真实错误面）。 */
+  loadError?: boolean | string;
+  /** `session/load` 期间重放一帧 agent_message_chunk（复刻恢复帧抑制）。 */
+  replayOnLoad?: boolean;
+  /** 模拟未提供 mode 配置的旧版/降级 ACP 会话。 */
+  omitMode?: boolean;
+}
+
+/** 生成 fake ACP agent 的脚本文本（每个请求追加到 `logPath` 供测试核对 wire 面）。 */
+export function fakeAgentSource(logPath: string, behavior: FakeAgentBehavior): string {
+  const state = {
+    sessionId: FAKE_AGENT_SESSION_ID,
+    models,
+    modes: {
+      currentModeId: 'default',
+      availableModes: [{ id: 'default', name: 'Default' }, { id: 'accept-edits', name: 'Accept edits' }, { id: 'plan', name: 'Plan' }],
+    },
+    configOptions: behavior.omitMode ? configOptions.filter((option) => option.id !== 'mode') : configOptions,
+  };
+  return `
+const fs = require('node:fs');
+const logPath = ${JSON.stringify(logPath)};
+const state = ${JSON.stringify(state)};
+let buffer = '';
+let promptCount = 0;
+let lastPromptId = 0;
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n');
+const record = (message) => fs.appendFileSync(logPath, JSON.stringify(message) + '\\n');
+const result = (id, value) => send({ jsonrpc: '2.0', id, result: value });
+const update = (update) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: state.sessionId, update } });
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => {
+  buffer += chunk;
+  for (;;) {
+    const index = buffer.indexOf('\\n');
+    if (index < 0) break;
+    const line = buffer.slice(0, index);
+    buffer = buffer.slice(index + 1);
+    if (!line.trim()) continue;
+    const message = JSON.parse(line);
+    record(message);
+    ${behavior.responseHandler ?? ''}
+    if (message.method === 'initialize') { result(message.id, ${JSON.stringify(initialize)}); continue; }
+    if (message.method === 'session/new') {
+      result(message.id, state);
+      update({ sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'compact', description: 'Compact now' }, { name: 'goal', description: 'Run a goal' }] });
+      continue;
+    }
+    if (message.method === 'session/load') {
+      ${behavior.loadError
+        ? `send({ jsonrpc: '2.0', id: message.id, error: { code: -32001, message: ${JSON.stringify(typeof behavior.loadError === 'string' ? behavior.loadError : 'conversation not found')} } });`
+        : behavior.replayOnLoad
+          ? `update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'REPLAY_MUST_NOT_RENDER' } }); result(message.id, state);`
+          : `result(message.id, state);`}
+      continue;
+    }
+    if (message.method === 'session/set_model') { result(message.id, {}); continue; }
+    if (message.method === 'session/set_config_option') {
+      for (const option of state.configOptions) if (option.id === message.params.configId) option.currentValue = message.params.value;
+      result(message.id, { configOptions: state.configOptions });
+      continue;
+    }
+    if (message.method === 'session/prompt') {
+      promptCount += 1;
+      lastPromptId = message.id;
+      ${behavior.promptHandler}
+      continue;
+    }
+    if (message.method === 'session/close') { result(message.id, {}); continue; }
+    if (message.method === 'session/cancel') { continue; }
+  }
+});
+process.stdin.resume();
+`;
+}
+
+/**
+ * 写一个可被真实 `runAntigravityHeadless` spawn 的假 headless CLI。
+ *
+ * 前置一段统一日志：每次调用把 `process.argv.slice(2)` 追加到 `logPath`，仅用于
+ * `/usage` 只读管理查询的结构化结果测试。`source` 自带 shebang 时先剥离。
+ */
+export function writeHeadlessScript(dir: string, source: string, name = 'headless.cjs', logPath?: string): string {
+  const script = join(dir, name);
+  const body = source.replace(/^#![^\n]*\n/, '');
+  const prelude = [
+    '#!/usr/bin/env node',
+    logPath ? `require('node:fs').appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(process.argv.slice(2)) + '\\n');` : '',
+    body,
+  ].join('\n');
+  writeFileSync(script, prelude);
+  chmodSync(script, 0o755);
+  return script;
+}
+
+export interface AntigravityHarnessOptions extends FakeAgentBehavior {
+  /** 覆盖适配器构造参数（`cwd` / `probeVersion` / `resolveSpawn` 由夹具固定）。 */
+  adapter?: Partial<AntigravityAdapterOptions>;
+}
+
+export interface AntigravityHarness {
+  adapter: AntigravityAdapter;
+  events: EngineEvent[];
+  dir: string;
+  /** 已收到的 ACP 入站消息（JSON-RPC 原形）。 */
+  requests: () => Array<Record<string, unknown>>;
+  cleanup: () => Promise<void>;
+}
+
+function readJsonl(path: string): Array<Record<string, unknown>> {
+  if (!existsSync(path)) return [];
+  return readFileSync(path, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
+/** 起一个真实 ACP stdio fake agent 并构造真实适配器。 */
+export function createAntigravityHarness(options: AntigravityHarnessOptions): AntigravityHarness {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-conformance-'));
+  const logPath = join(dir, 'requests.jsonl');
+  const script = join(dir, 'agent.cjs');
+  writeFileSync(script, fakeAgentSource(logPath, options));
+
+  const events: EngineEvent[] = [];
+  const adapter = new AntigravityAdapter(
+    {
+      cwd: dir,
+      modelId: 'gemini-4-argon-medium',
+      probeVersion: () => '1.5.3',
+      resolveSpawn: () => ({ command: process.execPath, args: [script], label: 'fake agy', installType: 'native' }),
+      ...options.adapter,
+    },
+    (event) => events.push(event),
+  );
+
+  let cleaned = false;
+  return {
+    adapter,
+    events,
+    dir,
+    requests: () => readJsonl(logPath),
+    cleanup: async () => {
+      if (cleaned) return;
+      cleaned = true;
+      await adapter.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+/** 轮询等待条件成立（子进程事件没有同步 Promise 可等）。 */
+export async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const start = Date.now();
+  while (!predicate()) {
+    if (Date.now() - start > timeoutMs) throw new Error('condition timed out');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}

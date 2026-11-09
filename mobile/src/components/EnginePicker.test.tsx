@@ -102,10 +102,10 @@ describe('EnginePicker 公共组件', () => {
 
   it('★ 旧宿主投影的已退役引擎 id 不进网格（不留「原始 id + 空白图标」）', async () => {
     // 现场：手机 PWA 已更新、桌面宿主仍旧版 → engine.listAvailable 仍带已退役引擎 id。
-    // 去掉 `isKnownEngineId` 收敛 → 这里会多出纯文本 'antigravity' 一项，本断言转红。
+    // 去掉 `isKnownEngineId` 收敛 → 这里会多出纯文本 'retired-engine' 一项，本断言转红。
     const withGhost: EngineInfo[] = [
       { id: 'claude', label: 'Claude Code', available: true },
-      { id: 'antigravity', label: 'antigravity', available: true },
+      { id: 'retired-engine' as EngineInfo['id'], label: 'retired-engine', available: true },
       { id: 'codex', label: 'Codex', available: true },
     ];
     await act(async () => {

@@ -420,8 +420,7 @@ const nativesOf = (face: CapabilityFaceId): CapabilityEngine[] =>
  * 任何表改动都会在这里先红并强制复审。集合值以当前协议事实为准逐字冻结。
  */
 describe('engineCapabilities · native 集钉板（表改动即红，强制复审）', () => {
-  it('★ goal native = 五家（omp/opencode 为 unsupported）', () => {
-    // 2026-10 事实：opencode 的 goal 面为 unsupported（不是「顺手统一」的候选）。
+  it('★ goal native = 五家（agy ACP 无 Goal 面；omp/opencode 为 unsupported）', () => {
     expect(nativesOf('goal')).toEqual(['claude', 'codex', 'dsh', 'kimi', 'omp']);
   });
 

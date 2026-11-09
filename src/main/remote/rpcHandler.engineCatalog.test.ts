@@ -32,6 +32,14 @@ vi.mock('../config/engineConfigs', () => ({
 // 工厂只捕获 `ompModels` 的绑定（读发生在 async 调用时），故模块级 `let` 声明在其后也安全
 //（与同文件 `ocModels`、以及 rpcHandler.modelLabels.test.ts 的 `ompCatalog` 同一手法）。
 vi.mock('../engine/ompShared/resolveOmp', () => ({ fetchOmpCatalogCached: async () => ({ models: ompModels }) }));
+vi.mock('./antigravityAccounts', async (importOriginal) => ({
+  ...await importOriginal<typeof import('./antigravityAccounts')>(),
+  warmAntigravityAccountCatalog: () => ({ raw: Promise.resolve({ models: [] }), settled: Promise.resolve({ models: [] }) }),
+}));
+vi.mock('../engine/qoder/qoderCatalogProbe', () => ({
+  warmQoderCatalog: async () => ({ ok: true, models: 0, cliIdentity: 'test-qoder' }),
+  qoderCatalogSnapshotFromProbe: () => ({ models: [] }),
+}));
 
 import type { RemoteEngineSettingsCatalog } from '@shared/remote';
 import type { AppSettings } from '@shared/types';

@@ -18,6 +18,7 @@ export const PERMISSION_MODES: Record<EngineId, readonly PermissionMode[]> = {
   codex: ['default', 'auto', 'yolo'],
   opencode: ['default', 'auto', 'yolo'],
   omp: ['default', 'auto', 'yolo'],
+  antigravity: ['default', 'auto', 'yolo'],
   claude: ['default', 'auto', 'yolo'],
   dsh: ['default', 'auto', 'yolo'],
   // Pi 核心无权限面：无逐工具审批、无沙箱档位；只有中性档 default。

@@ -211,3 +211,33 @@ describe('resolveEffectiveEffort — pi 档位面（运行时快照 + 目录投�
     expect(r).toBeUndefined();
   });
 });
+
+
+describe('resolveEffectiveEffort — ACP 引擎档位', () => {
+  it('Antigravity 运行时 thinking 优先，界面与下发共用生效档', () => {
+    const r = resolveEffectiveEffort(ompCtx({
+      engine: 'antigravity', activeModel: 'gemini-3.8-flash-low', override: 'medium',
+      ompThinking: { current: 'low', available: ['low', 'medium'], model: 'gemini-3.8-flash-low' },
+      antigravityModels: [{ slug: 'gemini-3.8-flash-low', efforts: ['low'], defaultEffort: 'low' }],
+    }));
+    expect(r).toMatchObject({ value: 'medium', options: ['low', 'medium'], explicit: true });
+  });
+
+  it('Antigravity 目录兜底使用本模型 defaultEffort；少于两档隐藏', () => {
+    const r = resolveEffectiveEffort(ompCtx({
+      engine: 'antigravity', activeModel: 'gemini-3.8-flash-low',
+      antigravityModels: [{ slug: 'gemini-3.8-flash-low', efforts: ['low', 'medium'], defaultEffort: 'low' }],
+    }));
+    expect(r?.value).toBe('low');
+    expect(resolveEffectiveEffort(ompCtx({ engine: 'antigravity', activeModel: 'unknown', antigravityModels: [] }))).toBeUndefined();
+  });
+
+  it('Qoder 读取自己的目录，不落 Antigravity 或 codex 值域', () => {
+    const r = resolveEffectiveEffort(ompCtx({
+      engine: 'qoder', activeModel: 'q-model',
+      qoderModels: [{ slug: 'q-model', efforts: ['minimal', 'medium'], defaultEffort: 'medium' }],
+      antigravityModels: [{ slug: 'q-model', efforts: ['low', 'high'], defaultEffort: 'high' }],
+    }));
+    expect(r).toMatchObject({ value: 'medium', options: ['minimal', 'medium'], explicit: true });
+  });
+});

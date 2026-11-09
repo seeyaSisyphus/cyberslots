@@ -21,6 +21,7 @@
  * 展示名/分组/隐藏过滤纯逻辑仍在 `@shared/modelCatalog`，本文件只做引擎枚举。
  */
 
+import { antigravityCanonicalModelId, type AntigravityCatalogModelView } from './antigravity';
 import {
   OMP_BASE_EFFORTS,
   type AppSettings,
@@ -53,11 +54,8 @@ export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 /** opencode 的具名常量（枚举 / 档位 / 展示名三处共用）。
  *
- *  放在文件顶部：engineParity 的 `regex-window` 探针窗口会扫到这里的 `'opencode'`
- *  字面量，矩阵据此把 opencode 登记为 registered —— **不得**为了躲探针把它藏到
- *  窗口外（那是规避门禁，契约 205）。末尾 `return []` 才是未知引擎兜底，
- *  不再像旧实现那样把 opencode 目录当 fallthrough 目标。 */
-const OPENCODE_ENGINE: EngineId = 'opencode';
+ *  opencode 与其他引擎同列 readers 表；未知引擎返回 []，不落 opencode 目录。 */
+const OPENCODE_ENGINE = 'opencode' as const;
 
 /** 静态品牌表（目录缺条目时的兜底）：claude 的裸 slug 友好名。 */
 const STATIC_LABELS: Readonly<Record<string, string>> = { ...CLAUDE_LABELS };
@@ -93,6 +91,7 @@ export interface EngineModelSource {
   ompCatalog: OmpCatalog | null;
   dshCatalog: DshCatalog | null;
   piModels: readonly PiConfigModelView[];
+  antigravityModels: readonly AntigravityCatalogModelView[];
   qoderModels: readonly QoderCatalogModelView[];
   /** 设置快照：隐藏黑名单经共享 `hiddenModelSlugs` 读取（引擎→字段判断走共享表）。 */
   settings: AppSettings | null | undefined;
@@ -124,95 +123,56 @@ export function claudeModelOptions(
 /** 引擎 → 模型选择项（短名 + provider 分组 + 隐藏过滤）的**唯一枚举入口**。
  *  纯函数：不读 store、不碰 DOM，数据全部由 `src` 注入。 */
 export function enumerateEngineModelOptions(engine: EngineId, src: EngineModelSource): ModelOption[] {
-  const { snap, ocCatalog, ompCatalog, dshCatalog, piModels, qoderModels, lang } = src;
+  const { snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, qoderModels, lang } = src;
   const hidden = hiddenModelSlugs(src.settings, engine);
   const visible = (options: ModelOption[]): ModelOption[] => [...applyHiddenModels(options, hidden)];
 
-  if (engine === 'codex') {
-    return visible((snap?.codex.catalogModels ?? []).map((m) => ({ value: m.slug, label: m.displayName ?? m.slug })));
-  }
-  if (engine === 'kimi') {
-    // provider 只认 config.toml 的 `[providers.<id>]` 归属；同一别名多处声明时取首个
-    // （与旧实现的 `Set` 去重 + 首次出现序一致）。无 provider 表 → 不分组。
-    const providers = snap?.kimi.providers ?? [];
-    const providerOf = new Map<string, string>();
-    for (const p of providers) {
-      for (const m of p.models) if (!providerOf.has(m.alias)) providerOf.set(m.alias, p.id);
-    }
-    const seen = new Set<string>();
-    const out: ModelOption[] = [];
-    for (const p of providers) {
-      for (const m of p.models) {
-        if (seen.has(m.alias)) continue;
-        seen.add(m.alias);
-        const group = providerOf.get(m.alias);
-        out.push({
-          value: m.alias,
-          label: m.alias,
-          ...(group ? { group, groupLabel: modelProviderLabel(group) } : {}),
-        });
+  const readers: Record<EngineId, () => ModelOption[]> = {
+    codex: () => visible((snap?.codex.catalogModels ?? []).map((m) => ({ value: m.slug, label: m.displayName ?? m.slug }))),
+    kimi: () => {
+      const providerOf = new Map<string, string>();
+      const seen = new Set<string>();
+      const out: ModelOption[] = [];
+      for (const p of snap?.kimi.providers ?? []) {
+        for (const m of p.models) {
+          if (!providerOf.has(m.alias)) providerOf.set(m.alias, p.id);
+          if (seen.has(m.alias)) continue;
+          seen.add(m.alias);
+          const group = providerOf.get(m.alias);
+          out.push({ value: m.alias, label: m.alias, ...(group ? { group, groupLabel: modelProviderLabel(group) } : {}) });
+        }
       }
-    }
-    return visible(out);
-  }
-  if (engine === 'omp') {
-    // **绝不落下方 opencode fallthrough**（那会出别家模型）。黑名单取
-    // `ompHiddenModels`，与桌面 Composer、主进程 rpcHandler / remoteService、
-    // 手机端同口径。
-    return visible(
-      (ompCatalog?.models ?? []).map((m) => ({
-        value: m.slug,
-        label: m.displayName ?? m.modelID,
-        group: m.provider,
-        groupLabel: modelProviderLabel(m.provider),
-      })),
-    );
-  }
-  if (engine === 'claude') {
-    return visible(claudeModelOptions(snap?.claude, lang));
-  }
-  if (engine === 'dsh') {
-    return visible(
-      (dshCatalog?.models ?? []).map((m) => ({
-        value: m.slug,
-        label: m.displayName ?? m.model,
-        group: m.provider,
-        groupLabel: modelProviderLabel(m.provider),
-      })),
-    );
-  }
-  if (engine === 'pi') {
-    // 目录来自活会话的 get_available_models（主进程缓存投影）。
-    return visible(
-      piModels.map((m) => ({
-        value: m.slug,
-        label: m.displayName ?? m.modelID,
-        group: m.provider,
-        groupLabel: modelProviderLabel(m.provider),
-      })),
-    );
-  }
-  if (engine === 'qoder') {
-    // 目录来自主进程一次性 ACP 探针（session/new + 逐模型 reasoning_effort）。
-    return visible(
-      qoderModels.map((m) => ({
-        value: m.slug,
-        label: m.displayName ?? m.slug,
-      })),
-    );
-  }
-  if (engine === OPENCODE_ENGINE) {
-    return visible(
-      (ocCatalog?.models ?? []).map((m) => ({
-        value: m.slug,
-        label: m.displayName ?? m.modelID,
-        group: m.providerID,
-        groupLabel: m.providerName ?? m.providerID,
-      })),
-    );
-  }
-  // 未知引擎（含已退役但漏归一的旧数据）不落别家目录：返回空集，让 UI 明确无候选。
-  return [];
+      return visible(out);
+    },
+    omp: () => visible((ompCatalog?.models ?? []).map((m) => ({
+      value: m.slug,
+      label: m.displayName ?? m.modelID,
+      group: m.provider,
+      groupLabel: modelProviderLabel(m.provider),
+    }))),
+    claude: () => visible(claudeModelOptions(snap?.claude, lang)),
+    dsh: () => visible((dshCatalog?.models ?? []).map((m) => ({
+      value: m.slug,
+      label: m.displayName ?? m.model,
+      group: m.provider,
+      groupLabel: modelProviderLabel(m.provider),
+    }))),
+    pi: () => visible(piModels.map((m) => ({
+      value: m.slug,
+      label: m.displayName ?? m.modelID,
+      group: m.provider,
+      groupLabel: modelProviderLabel(m.provider),
+    }))),
+    antigravity: () => visible(antigravityModels.map((m) => ({ value: m.slug, label: m.displayName ?? m.slug }))),
+    qoder: () => visible(qoderModels.map((m) => ({ value: m.slug, label: m.displayName ?? m.slug }))),
+    opencode: () => visible((ocCatalog?.models ?? []).map((m) => ({
+      value: m.slug,
+      label: m.displayName ?? m.modelID,
+      group: m.providerID,
+      groupLabel: m.providerName ?? m.providerID,
+    }))),
+  };
+  return readers[engine]?.() ?? [];
 }
 
 /** 引擎的默认模型（新会话/角色未显式指定时）。
@@ -221,7 +181,7 @@ export function enumerateEngineModelOptions(engine: EngineId, src: EngineModelSo
  *  否则「隐藏了目录首项却默认到它」是静默错值）；dsh/pi 目录无默认字段 → 首项；
  *  claude 的默认槽位恒为 `default`（跟随登录/`ANTHROPIC_MODEL`）。 */
 export function engineModelDefault(engine: EngineId, src: EngineModelSource): string {
-  const { snap, ocCatalog, ompCatalog, dshCatalog, piModels, qoderModels } = src;
+  const { snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, qoderModels } = src;
   if (engine === 'codex') return snap?.codex.model ?? snap?.codex.catalogModels?.[0]?.slug ?? '';
   if (engine === 'kimi') return snap?.kimi.defaultModel ?? enumerateEngineModelOptions('kimi', src)[0]?.value ?? '';
   if (engine === 'omp') {
@@ -229,10 +189,14 @@ export function engineModelDefault(engine: EngineId, src: EngineModelSource): st
     return (ompCatalog?.models ?? []).find((m) => !hidden.has(m.slug))?.slug ?? '';
   }
   if (engine === 'claude') return 'default';
-  // dsh 目录无默认模型字段 — 取目录首项（空目录 = 引擎默认）。
-  if (engine === 'dsh') return dshCatalog?.models[0]?.slug ?? '';
-  if (engine === 'pi') return piModels[0]?.slug ?? '';
-  if (engine === 'qoder') return qoderModels[0]?.slug ?? '';
+  const defaults: Partial<Record<EngineId, () => string>> = {
+    dsh: () => dshCatalog?.models[0]?.slug ?? '',
+    pi: () => piModels[0]?.slug ?? '',
+    antigravity: () => antigravityModels[0]?.slug ?? '',
+    qoder: () => qoderModels[0]?.slug ?? '',
+  };
+  const readDefault = defaults[engine];
+  if (readDefault) return readDefault();
   if (engine === OPENCODE_ENGINE && ocCatalog) {
     const hidden = new Set(hiddenModelSlugs(src.settings, 'opencode'));
     const visible = ocCatalog.models.filter((m) => !hidden.has(m.slug));
@@ -248,7 +212,7 @@ export function engineModelDefault(engine: EngineId, src: EngineModelSource): st
 /** 该引擎 + 模型支持的思考档位（无声明 → 空数组 = 控件禁用）。
  *  值域来自各引擎目录/配置的声明；codex/omp/claude 有引擎级兜底。 */
 export function engineModelEfforts(engine: EngineId, modelId: string, src: EngineModelSource): string[] {
-  const { snap, ocCatalog, ompCatalog, dshCatalog, piModels, qoderModels } = src;
+  const { snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, qoderModels } = src;
   if (engine === 'codex') {
     const entry = snap?.codex.catalogModels?.find((m) => m.slug === modelId);
     return entry?.efforts?.length ? entry.efforts : CODEX_FALLBACK_EFFORTS;
@@ -262,19 +226,17 @@ export function engineModelEfforts(engine: EngineId, modelId: string, src: Engin
   if (engine === OPENCODE_ENGINE) {
     return ocCatalog?.models.find((m) => m.slug === modelId)?.efforts ?? [];
   }
-  if (engine === 'dsh') {
-    // 值域来自 DshModelEntry.efforts 声明（DeepSeek adapter：off/low/high/max）；
-    // 无声明的模型禁用控件。
-    return dshCatalog?.models.find((m) => m.slug === modelId)?.efforts ?? [];
-  }
-  if (engine === 'pi') {
-    // 值域来自活会话目录投影（已按 thinkingLevelMap 过滤；非 reasoning 只有 off）。
-    return piModels.find((m) => m.slug === modelId)?.efforts ?? [];
-  }
-  if (engine === 'qoder') {
-    // qoder 的 reasoning_effort 是模型级动态配置项（ACP 目录逐模型声明）。
-    return qoderModels.find((m) => m.slug === modelId)?.efforts ?? [];
-  }
+  const catalogEfforts: Partial<Record<EngineId, () => string[] | undefined>> = {
+    dsh: () => dshCatalog?.models.find((m) => m.slug === modelId)?.efforts,
+    pi: () => piModels.find((m) => m.slug === modelId)?.efforts,
+    antigravity: () => {
+      const canonical = antigravityCanonicalModelId(modelId, antigravityModels.map((m) => m.slug));
+      return antigravityModels.find((m) => m.slug === canonical)?.efforts;
+    },
+    qoder: () => qoderModels.find((m) => m.slug === modelId)?.efforts,
+  };
+  const readEfforts = catalogEfforts[engine];
+  if (readEfforts) return readEfforts() ?? [];
   if (engine === 'omp') {
     // 值域 = off/auto + 目录 thinking[] 精细档；非 reasoning 模型禁用控件。omp 同目录。
     const entry = ompCatalog?.models.find((m) => m.slug === modelId);
@@ -316,6 +278,7 @@ export function modelDisplayLabel(
     opencodeCatalog?: OpencodeCatalog | null;
     dshCatalog?: DshCatalog | null;
     piModels?: PiConfigModelView[];
+    antigravityModels?: AntigravityCatalogModelView[];
     qoderModels?: QoderCatalogModelView[];
     kimiCatalog?: KimiCatalogModel[];
     /** config.toml 的用户别名表（`[models.X]`）—— 别名即用户选定的展示名，见下。 */
@@ -346,23 +309,14 @@ export function modelDisplayLabel(
       lang,
     });
   }
-  if (engine === 'dsh') {
-    return sharedModelDisplayLabel(id, {
-      labels: catalogLabelMap(ctx.dshCatalog?.models, (m) => m.slug, (m) => m.displayName),
-      lang,
-    });
-  }
-  if (engine === 'pi') {
-    return sharedModelDisplayLabel(id, {
-      labels: catalogLabelMap(ctx.piModels, (m) => m.slug, (m) => m.displayName),
-      lang,
-    });
-  }
-  if (engine === 'qoder') {
-    return sharedModelDisplayLabel(id, {
-      labels: catalogLabelMap(ctx.qoderModels, (m) => m.slug, (m) => m.displayName),
-      lang,
-    });
+  const catalogs: Partial<Record<EngineId, readonly { slug: string; displayName?: string }[] | undefined>> = {
+    dsh: ctx.dshCatalog?.models,
+    pi: ctx.piModels,
+    antigravity: ctx.antigravityModels,
+    qoder: ctx.qoderModels,
+  };
+  if (engine && engine in catalogs) {
+    return sharedModelDisplayLabel(id, { labels: catalogLabelMap(catalogs[engine], (m) => m.slug, (m) => m.displayName), lang });
   }
   if (engine === 'kimi') {
     // 目录 `display_name` 的语义是 `displayName ?? name ?? id`（引擎 catalog.ts 核实）：

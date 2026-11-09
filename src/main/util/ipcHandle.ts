@@ -24,7 +24,7 @@ import { log } from '../log/logger';
 export type IpcHandler = (e: Electron.IpcMainInvokeEvent, ...args: any[]) => unknown;
 
 /** 值可原样记的字段名（以这些词结尾 = 标识/路径/枚举类，日志规范明确允许）。 */
-const IDENT_KEY = /(id|path|url|origin|dir|file|name|kind|mode|type|lang|channel|action|tier|scope|code|host|provider|engine)$/i;
+const IDENT_KEY = /(id|path|url|origin|dir|file|name|kind|mode|type|lang|channel|action|tier|scope|host|provider|engine)$/i;
 /** 原样记的值：ASCII 可打印、无空白、长度上限 —— 正文（含空格的英文句、CJK）一律被排除。 */
 const SCALAR_MAX = 200;
 const ASCII_NO_SPACE = /^[\x21-\x7e]{1,200}$/;
@@ -90,7 +90,12 @@ export function summarizeIpcArgs(args: unknown[]): unknown {
 }
 
 /** 注册一个带统一错误日志（含通道名 + 入参摘要）的 invoke handler。`scope` 缺省 `ipc`。 */
-export function handleIpc(channel: string, fn: IpcHandler, scope = 'ipc'): void {
+export function handleIpc(
+  channel: string,
+  fn: IpcHandler,
+  scope = 'ipc',
+  summarize: (args: unknown[]) => unknown = summarizeIpcArgs,
+): void {
   ipcMain.handle(channel, async (e, ...args) => {
     try {
       return await fn(e, ...args);
@@ -98,7 +103,7 @@ export function handleIpc(channel: string, fn: IpcHandler, scope = 'ipc'): void 
       // err 原样交给 logger（不筛 Error）：`throw 'string'` 这类非 Error 抛值
       // 也要能落进 err 字段 —— logger 的 serializeErr 接受任意值，此前的
       // `instanceof Error` 筛法会把它们静默丢成 undefined。
-      log.error(scope, 'handler failed', { channel, args: summarizeIpcArgs(args) }, err);
+      log.error(scope, 'handler failed', { channel, args: summarize(args) }, err);
       throw err;
     }
   });

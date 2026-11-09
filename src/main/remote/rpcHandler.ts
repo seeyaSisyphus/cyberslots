@@ -32,6 +32,8 @@ import {
   coerceEngineId,
 } from '@shared/types';
 import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
+import { engineAvailabilityFromSnapshot } from '@shared/engineAvailability';
+import { antigravityAccountRpc, hydrateAntigravityAccountCatalog, warmAntigravityAccountCatalog } from './antigravityAccounts';
 import { collectProviderNames, hiddenModelSlugs } from '@shared/modelCatalog';
 import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS, claudeModelOptions, engineDefaultEfforts } from '@shared/engineModelCatalog';
 import { sanitizeCronTaskId } from '@shared/cronTaskId';
@@ -411,6 +413,9 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
   if (p.computerUse !== undefined) {
     if (typeof p.computerUse === 'boolean') patch.computerUse = p.computerUse;
   }
+  if (p.antigravityAutoSwitch !== undefined) {
+    if (typeof p.antigravityAutoSwitch === 'boolean') patch.antigravityAutoSwitch = p.antigravityAutoSwitch;
+  }
   if (p.computerUseMode !== undefined) {
     if (p.computerUseMode === 'foreground' || p.computerUseMode === 'background') patch.computerUseMode = p.computerUseMode;
   }
@@ -638,24 +643,23 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
 }
 
 
-/** 模型展示名取自**引擎目录**的引擎（`models.labels` 投影的来源）。
- *  Record 形状而非数组：新引擎接入时必须显式表态「展示名从哪来」，漏填编译不过。
- *  kimi 不在列 —— 它的模型列表来自 providers 快照，alias 即展示名；
- *  claude 也不在列 —— 它走别名映射（同步读 env，不经目录水合）。 */
-const CATALOG_LABEL_ENGINES: Record<EngineId, boolean> = {
+/** 可从引擎目录补水合运行时模型/思考档的引擎。
+ *  Record 形状而非数组：新引擎接入时必须显式表态「目录从哪来」，漏填编译不过。
+ *  kimi 另有 providers 快照兜底，claude 走同步别名映射，不经目录水合。 */
+const CATALOG_RUNTIME_ENGINES: Record<EngineId, boolean> = {
   kimi: false,
   codex: true,
   opencode: true,
   // omp 的模型目录来自 `fetchOmpCatalogCached` → 展示名同源可得。
   'omp': true,
+  antigravity: true,
   claude: false,
   dsh: true,
   // Pi 的模型目录来自活会话的 `get_available_models`（进程级缓存 `getPiCatalog`）——
   // 展示名（`Model.name`）同源可得。
   pi: true,
-  // Qoder ACP 的 models 只在活会话的 `session/new` 里（无进程级目录），
-  // 主进程不持有展示名目录 → 不做目录水合，手机端回落原始 slug。
-  qoder: false,
+  // Qoder 的 ACP 探针会写进程级目录；水合成功后投影展示名与思考档。
+  qoder: true,
 };
 
 interface SendInFlightEntry {
@@ -747,21 +751,7 @@ function settleSegment<T>(p: Promise<T>, budgetMs: number, label: string): Promi
 }
 
 
-function availabilityFromSnap(snap: EngineConfigsSnapshot): Record<EngineId, boolean> {
-  // 与渲染层 chatStore.applySnapshot 同口径：opencode/omp/claude 真实探测，
-  // kimi/codex 用配置存在性近似；dsh 只认安装态（引擎默认启用，无总开关）。
-  return {
-    kimi: snap.kimi.exists,
-    codex: snap.codex.exists,
-    opencode: snap.opencode.installed,
-    'omp': snap['omp'].installed,
-    claude: snap.claude.installed,
-    dsh: snap.dsh.installed,
-    pi: snap.pi.installed,
-    // 旧宿主/旧手机端的快照可能还没有 qoder 段：缺省按不可用，不抛。
-    qoder: snap.qoder?.installed ?? false,
-  };
-}
+const availabilityFromSnap = engineAvailabilityFromSnapshot;
 
 /** 单飞重探：并发调用共享同一 Promise（失败同样传播，调用方各自兜）；
  *  完成/失败都清在途标记。 */
@@ -772,6 +762,8 @@ function startEngineSnapLoad(settings: SettingsStore): Promise<EngineConfigsSnap
     dshCliPath: settings.get().dshCliPath,
     dshSourceDir: settings.get().dshSourceDir,
     piCliPath: settings.get().piCliPath,
+    qoderCliPath: settings.get().qoderCliPath,
+    antigravityCliPath: settings.get().antigravityCliPath,
   };
   const p = readEngineConfigs(opts).then((snap) => {
     enginesCache = { at: Date.now(), snap };
@@ -931,55 +923,41 @@ export class RpcHandler {
     refresh = false,
   ): Promise<{ data: RemoteEngineSettingsCatalog; pending: Promise<SegmentCatalog | null>[] }> {
     const snap = await loadEngineSnap(force, this.deps.settings);
-    // 三段各自结算：opencode 段此前**没有** .catch，而其 getCatalog 首行 `await
-    // ensure()` 在 serve 启动失败/超时（30s）时会 reject → Promise.all 整体 reject
-    // → 整个聚合 RPC 报错、目录恒空。这是与 dsh 挂起并列的第二条根因，补 catch 修掉。
-    //
-    // 自愈回调必须挂在**原始段 promise**（不是 settle 包装后的那个）上：包装后的
-    // promise 在预算到点时就已 settle 为 null，之后再 .then 只会立刻拿到 null，
-    // 自愈永不触发。原始 promise 才携带「段最终到底拿到了什么」。
+    // 各段独立降级；缓存自愈只订阅原始 promise，而非已到期的预算包装。
     const ocRaw = this.deps.opencodeHost ? this.deps.opencodeHost.getCatalog(force, refresh) : null;
     const ompRaw = fetchOmpCatalogCached(force);
     const dshRaw = this.deps.dshCatalog ? this.deps.dshCatalog.get(force) : null;
+    const probeForce = force || refresh;
     const qoderRaw = warmQoderCatalog({
       explicitPath: this.deps.settings.get().qoderCliPath,
-      force: force || refresh,
+      force: probeForce,
     }).then((r) => qoderCatalogSnapshotFromProbe(r));
-    const ocP = ocRaw ? settleSegment(ocRaw, OPENCODE_CATALOG_BUDGET_MS, 'opencode') : Promise.resolve(null);
-    const ompP = settleSegment(ompRaw, 0, 'omp');
-    const dshP = dshRaw ? settleSegment(dshRaw, DSH_CATALOG_BUDGET_MS, 'dsh') : Promise.resolve(null);
-    const qoderP = settleSegment(qoderRaw, 15_000, 'qoder');
-    const [ocCatalog, ompCatalog, dshCatalog, qoderCatalog] = await Promise.all([ocP, ompP, dshP, qoderP]);
+    const agy = warmAntigravityAccountCatalog(this.deps.settings.get().antigravityCliPath, probeForce, settleSegment);
+    const ps = {
+      oc: ocRaw ? settleSegment(ocRaw, OPENCODE_CATALOG_BUDGET_MS, 'opencode') : Promise.resolve(null),
+      omp: settleSegment(ompRaw, 0, 'omp'),
+      dsh: dshRaw ? settleSegment(dshRaw, DSH_CATALOG_BUDGET_MS, 'dsh') : Promise.resolve(null),
+      qoder: settleSegment(qoderRaw, 15_000, 'qoder'),
+      agy: agy.settled,
+    };
+    const [ocCatalog, ompCatalog, dshCatalog, qoderCatalog, agyCatalog] = await Promise.all([ps.oc, ps.omp, ps.dsh, ps.qoder, ps.agy]);
     // 被放弃的段：结果非 null 说明它是**自己**落地的（含失败值），无需自愈回调；
     // null = 本次没拿到，等它的原 promise 落地后作废缓存。
-    const pending: Promise<SegmentCatalog | null>[] = [];
-    if (ocCatalog === null && ocRaw) pending.push(ocRaw);
-    if (dshCatalog === null && dshRaw) pending.push(dshRaw);
-    if (qoderCatalog === null) pending.push(qoderRaw);
-    // 段可用判据（三个数据源都把失败编码为 resolve 的 {models:[], error}，不是 reject）：
-    //  - null（超预算/未注入该 host）→ 不可用；
-    //  - 带 error 但有 presets → **可用但 models 空**：dsh 的 preset 清单是搭本目录的
-    //    车下发的（见下方 presets 分支），整键省略会让手机新建页的模式选择器
-    //    从「Standard/Minimal 兜底」变成「无清单」；preset 与模型目录本就各自降级。
-    //  - 带 error 且无 presets → 不可用（不下发该键）。
-    //  - 真实空目录（无 error、models 为空）→ 可用，如实表达「确实没有」。
+    const r: Array<Promise<SegmentCatalog> | null> = [ocRaw, dshRaw, qoderRaw, agy.raw];
+    const pending = r
+      .filter((_, index) => [ocCatalog, dshCatalog, qoderCatalog, agyCatalog][index] === null)
+      .filter((raw): raw is Promise<SegmentCatalog> => raw !== null);
     const segUsable = (engine: EngineId): boolean => {
-      if (engine === 'opencode') return !!ocCatalog && !ocCatalog.error;
-      // omp 的目录段（同一次拉取的 ompCatalog）。
-      if (engine === 'omp') return !!ompCatalog && !ompCatalog.error;
       if (engine === 'dsh') return !!dshCatalog && (!dshCatalog.error || (dshCatalog.presets?.length ?? 0) > 0);
-      // Pi：目录只来自活会话（进程级缓存）。没有缓存 = 本次确实拿不到 → **不下发**
-      // 该键（手机端显示「目录不可用」而不是谎报「该引擎没有模型」）。
       if (engine === 'pi') return !!getPiCatalog();
-      // Qoder：一次性 ACP 探针把目录写进程级缓存；本次拿到才下发该键。
-      if (engine === 'qoder') return !!qoderCatalog && !qoderCatalog.error;
-      return true;
+      const segments: Partial<Record<EngineId, SegmentCatalog | null>> = { opencode: ocCatalog, omp: ompCatalog, qoder: qoderCatalog, antigravity: agyCatalog };
+      const segment = segments[engine];
+      return segment ? !segment.error : !(engine in segments);
     };
-      const settings = this.deps.settings.get();
-      // 隐藏黑名单「引擎 → 字段」派生收口到 @shared/modelCatalog（此前 8 处各写一份）。
-      const hidden = new Set(hiddenModelSlugs(settings, 'opencode'));
-      const ompHidden = new Set(hiddenModelSlugs(settings, 'omp'));
-      const out: RemoteEngineSettingsCatalog = {};
+    const settings = this.deps.settings.get();
+    const hidden = new Set(hiddenModelSlugs(settings, 'opencode'));
+    const ompHidden = new Set(hiddenModelSlugs(settings, 'omp'));
+    const out: RemoteEngineSettingsCatalog = {};
 
     // label 语义不变（预拼长名，兼容旧 PWA bundle）；provider/providerLabel 是加法字段
     // （providerLabel 缺省时由消费端按静态 provider 表回落，见 @shared/modelCatalog）。
@@ -1023,8 +1001,8 @@ export class RpcHandler {
         models = (getPiCatalog()?.models ?? []).map((m) =>
           modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.modelID}`, m.thinkingLevels, m.provider),
         );
-      } else if (engine === 'qoder') {
-        models = (qoderCatalog?.models ?? []).map((m) =>
+      } else if (engine === 'qoder' || engine === 'antigravity') {
+        models = ((engine === 'qoder' ? qoderCatalog : agyCatalog)?.models ?? []).map((m) =>
           modelOption(m.slug, m.displayName ?? m.slug, m.efforts ?? [], undefined),
         );
       } else if (engine === 'dsh') {
@@ -1245,6 +1223,12 @@ export class RpcHandler {
         return getProviderQuotas(params.force === true);
       case 'usage.ompQuota':
         return queryOmpQuota(params.force === true);
+      case 'antigravity.accounts':
+      case 'antigravity.accountSelect':
+      case 'antigravity.accountLogin':
+      case 'antigravity.accountAuthSubmit':
+      case 'antigravity.accountLoginCancel':
+        return antigravityAccountRpc(method, params, this.deps.settings.get().antigravityCliPath);
       case 'session.usageCost':
         return this.sessionUsageCost(params);
       case 'session.turnUsageCosts':
@@ -2141,8 +2125,8 @@ export class RpcHandler {
   private async sessionGetRuntime(params: Record<string, unknown>): Promise<unknown> {
     const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
     let view = this.deps.service.buildRuntimeView(meta);
-    const needsThinking = !view.thinking && (meta.engine === 'kimi' || meta.engine === 'opencode' || meta.engine === 'dsh' || meta.engine === 'pi' || meta.engine === 'qoder');
-    const needsLabels = !view.models.labels && CATALOG_LABEL_ENGINES[meta.engine];
+    const needsThinking = !view.thinking && (CATALOG_RUNTIME_ENGINES[meta.engine] || meta.engine === 'kimi');
+    const needsLabels = !view.models.labels && CATALOG_RUNTIME_ENGINES[meta.engine];
     if (needsThinking || needsLabels) {
       await this.hydrateEngineCatalog(meta);
       view = this.deps.service.buildRuntimeView(meta);
@@ -2619,7 +2603,8 @@ export class RpcHandler {
   private autoTitleRemote(sessionId: string, text: string, stripFileRefPaths?: readonly string[]): void {
     const sessions = this.deps.sessions;
     const meta = sessions.list().find((s) => s.id === sessionId);
-    if (!meta || !(meta.title === '新会话' || meta.title === 'New chat')) return;
+    // 分支（fork / 切引擎）不自动命名：标题继承自源会话，首条消息不该覆盖它。
+    if (!meta || meta.parentId || !(meta.title === '新会话' || meta.title === 'New chat')) return;
     const startTitle = meta.title;
     // 魔法贴标记前置的消息：命名时先剥掉已知文件引用标记，防标题变成
     // 「main.ts(D:/proj/mai…」；剥空（纯标记消息）回退原文截取。
@@ -3008,6 +2993,14 @@ export class RpcHandler {
             defaultEffort: m.defaultEffort,
           }));
         }
+      } else if (meta.engine === 'antigravity') {
+        ({ efforts, defaultEffort, catalog } = await hydrateAntigravityAccountCatalog(
+          this.deps.settings.get().antigravityCliPath,
+          meta.antigravityAccountSlot,
+          meta.modelId,
+          settleSegment,
+          (modelId, catalogKey) => this.deps.sessions.engineEffortsFor(meta.engine, modelId, catalogKey),
+        ));
       } else if (meta.engine === 'qoder') {
         const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
         efforts = info?.efforts;
@@ -3772,9 +3765,8 @@ export class RpcHandler {
 
   /** session.rename — 手机端重命名会话标题（桌面 ChatView 同款能力）。
    *  不拦 busy：重命名只改 meta 展示态，与引擎回合无冲突（同桌面口径）。
-   *  成功后 touch→persistMetas→onMetasChanged 链路自动推 session.listChanged，
-   *  手机端重拉列表即得新标题（本地另有乐观更新先行动画）。 */
-  private sessionRename(params: Record<string, unknown>): Record<string, never> {
+   *  返回权威投影，手机端据标题版本戳拒绝改名前生成的迟到推送与列表快照。 */
+  private sessionRename(params: Record<string, unknown>): SessionSummary {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
     const title = str(params.title, 'title', 200).trim();
@@ -3782,7 +3774,7 @@ export class RpcHandler {
     if (title.length > 80) throw new RemoteError(-32602, 'invalid_params: title too long');
     sessions.rename(meta.id, title);
     log.info(SCOPE, 'session renamed via remote', { sessionId: meta.id });
-    return {};
+    return toSessionSummary(meta);
   }
 
   private async sessionSetModel(params: Record<string, unknown>): Promise<Record<string, never>> {

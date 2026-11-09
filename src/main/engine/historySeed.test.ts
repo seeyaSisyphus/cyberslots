@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { type UnifiedMessage } from '@shared/types';
-import { SEED_MAX_CHARS, SEED_OLD_TEXT_CAP, SEED_REPLAY_MAX_CHARS, SEED_TIGHT_RATIO, estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistoryFitted, serializeHistory, serializeHistoryWithStats , seedFittedDiagnostics, seedLadderDiagnostics, textSeedFits } from './historySeed';
+import { SEED_MAX_CHARS, SEED_OLD_TEXT_CAP, SEED_REPLAY_MAX_CHARS, SEED_TIGHT_RATIO, dropTailUser, estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistoryFitted, serializeHistory, serializeHistoryWithStats , seedFittedDiagnostics, seedLadderDiagnostics, textSeedFits } from './historySeed';
 
 function userMsg(attachments?: string[], text = '看看这张图', id = 'u1'): UnifiedMessage {
   return { kind: 'user', id, turnId: -1, text, attachments, createdAt: Date.now() };
@@ -361,6 +361,20 @@ describe('handoverSeedBudget（「正文全留」档的预算真源）', () => {
   });
 });
 
+describe('Antigravity 单条投递预算（独立于模型上下文窗口）', () => {
+  it('全量与 keep-prose 共用 57.6k 上限（实测 96k 通过 ×0.6），其他引擎不受新参数影响', () => {
+    expect(handoverSeedBudget(1_000_000, 'antigravity')).toBe(57_600);
+    // 窗口未知时仍回落 40k 缺省预算：57.6k 是协议上限，不该把「宁可少带」的缺省抬高。
+    expect(handoverSeedBudget(undefined, 'antigravity')).toBe(SEED_MAX_CHARS);
+    expect(textSeedFits(1_000_000, 57_600, 'antigravity')).toBe(true);
+    expect(textSeedFits(1_000_000, 57_601, 'antigravity')).toBe(false);
+    expect(textSeedFits(undefined, 57_600, 'antigravity')).toBe(true);
+    expect(textSeedFits(undefined, 57_601, 'antigravity')).toBe(false);
+    expect(handoverSeedBudget(1_000_000)).toBe(750_000);
+    expect(textSeedFits(undefined, 40_000)).toBe(true);
+  });
+});
+
 describe('textSeedFits（全量文本种子可投递性唯一判据）', () => {
   it('窗口已知：按可用窗口（0.75W）判，边界含等号', () => {
     expect(textSeedFits(200_000, 150_000)).toBe(true);
@@ -512,6 +526,17 @@ describe('serializeHistoryFitted：子代理/任务卡的结果永远保留', ()
     // 文本里那张卡的输出出现几次，计数就必须是几次（逐条对得上，不是「大概」）。
     expect(stats.keptSubagentOutputs).toBe(stats.text.split(out('代', 8)).length - 1);
     expect(stats.keptSubagentOutputs).toBe(1);
+  });
+});
+
+describe('dropTailUser（原文安全重放）', () => {
+  it('去掉失败提问与错误尾帧，但保留此前历史；无提问时内容不变', () => {
+    const first = userMsg(undefined, 'original', 'u1');
+    const answer = { kind: 'text', id: 'a1', turnId: 1, text: 'answer', streaming: false, createdAt: 2 } as const;
+    const failed = userMsg(undefined, 'retry me', 'u2');
+    const error = { kind: 'error', id: 'e1', turnId: 2, message: 'quota', createdAt: 3 } as const;
+    expect(dropTailUser([first, answer, failed, error])).toEqual([first, answer]);
+    expect(dropTailUser([answer])).toEqual([answer]);
   });
 });
 

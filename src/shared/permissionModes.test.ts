@@ -5,7 +5,7 @@
  * normalize 把不支持的值透传出去，手机端就会再次出现「可发起不支持的 setMode」。
  */
 import { describe, expect, it } from 'vitest';
-import type { EngineId } from './types';
+import { ENGINE_LABELS, type EngineId } from './types';
 import {
   PERMISSION_MODES,
   hasPermissionAxis,
@@ -15,7 +15,7 @@ import {
   permissionModesFor,
 } from './permissionModes';
 
-const ALL_ENGINES: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi', 'qoder'];
+const ALL_ENGINES = Object.keys(ENGINE_LABELS) as EngineId[];
 
 describe('permissionModes 单一能力真源', () => {
   it('Record<EngineId> 穷举：每个引擎都有非空值域且必含 default', () => {

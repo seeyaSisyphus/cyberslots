@@ -24,14 +24,14 @@
 | 4.20 大模型赛马（竞争式规划工作流，DAG 编排） | [04-20-model-racing.md](04-20-model-racing.md) |
 | 4.21 引擎兼容性审计（优雅降级 + 全量记账） | [04-21-compat-audit.md](04-21-compat-audit.md) |
 | 4.22 品牌 loading 动效体系 | [04-22-brand-loading.md](04-22-brand-loading.md) |
-| 4.23 ~~Antigravity 账号导入池与设置区块~~（**已于 2026-11-03 随引擎退役删除**） | [04-23-antigravity-accounts.md](04-23-antigravity-accounts.md) |
+| 4.23 Antigravity 账号池与设置区块（**2026-11-09 随引擎重新接入恢复**，见 4.342） | [04-23-antigravity-accounts.md](04-23-antigravity-accounts.md) |
 | 4.24 顶部钉住当前提问（QuestionPin） | [04-24-question-pin.md](04-24-question-pin.md) |
-| 4.25 ~~Antigravity 额度不足自动切号~~（**已于 2026-11-03 随引擎退役删除**） | [04-25-antigravity-failover.md](04-25-antigravity-failover.md) |
+| 4.25 Antigravity 额度不足自动切号（**2026-11-09 随引擎重新接入恢复**，默认关闭、硬额度坐实后串行切换，见 4.342） | [04-25-antigravity-failover.md](04-25-antigravity-failover.md) |
 | 4.26 kimi KAP（REST+WS 单通道） | [04-26-kimi-kap.md](04-26-kimi-kap.md) |
 | 4.27 应用内通知中心 | [04-27-notification-center.md](04-27-notification-center.md) |
 | 4.28 桌面萌宠（Desktop Pet） | [04-28-desktop-pet.md](04-28-desktop-pet.md) |
 | 4.29 browser use 日常浏览器模式（复用登录态与现有标签页） | [04-29-browser-everyday.md](04-29-browser-everyday.md) |
-| 4.30 ~~Antigravity 引擎 goal 模式~~（**已于 2026-11-03 随引擎退役删除**） | [04-30-antigravity-goal.md](04-30-antigravity-goal.md) |
+| 4.30 ~~Antigravity 引擎 goal 模式~~（**2026-11-09 重新接入时 ACP 仍无 Goal，保持 unsupported**） | [04-30-antigravity-goal.md](04-30-antigravity-goal.md) |
 | 4.31 AI 回答代码块一键复制（语言标签 + 复制按钮） | [04-31-code-block-copy.md](04-31-code-block-copy.md) |
 | 4.32 computer use 桌面控制（受管桌面自动化，Windows / Linux-X11 双平台） | [04-32-computer-use.md](04-32-computer-use.md) |
 | 4.33 快捷键体系（应用内全局 / Composer / ChatView + 设置页说明） | [04-33-keyboard-shortcuts.md](04-33-keyboard-shortcuts.md) |
@@ -325,3 +325,4 @@
 | 4.339 双端「后台运行中」统一归入进行中（看板分桶 · 侧栏筛选 · 萌宠态势 · 手机端排序与星轨环 · `isBackgroundRunning` 单一判据） | [04-339-dual-end-background-running-lane-and-orbit-parity.md](04-339-dual-end-background-running-lane-and-orbit-parity.md) |
 | 4.340 移动端赛马设置引擎搜索占位符与角色配置药丸文本渐变羽化（消除硬省略号 · 搜索引擎占位分流 · MobileSelect textOverflow="fade" · 契约 490） | [04-340-mobile-race-settings-search-placeholder-and-text-fade.md](04-340-mobile-race-settings-search-placeholder-and-text-fade.md) |
 | 4.341 UTF-16 代理对安全截断（`cutText` / `cutTail` / `cutEnd` 截断唯一真源 · 18 处裸 slice 刀口迁移 · C# 侧车 `Cap` 与 `MiniJson.WriteString` 同批加固 · 按同类实现`truncateText`） | [04-341-utf16-surrogate-safe-truncation.md](04-341-utf16-surrogate-safe-truncation.md) |
+| 4.342 Antigravity ACP 引擎接入、四账号额度池与协议边界（ACP 主链路 · 三通道五窗口额度 · 逐回合用量 · canonical 模型目录 · 57.6k 交接预算 · 跨端标题版本 · 工具卡历史收敛 · 六场景审核修复） | [04-342-antigravity-acp-boundary.md](04-342-antigravity-acp-boundary.md) |

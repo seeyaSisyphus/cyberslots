@@ -5,7 +5,8 @@ import { beforeEach, describe, expect, it } from 'vitest';
 
 import type { SessionMeta } from '@shared/types';
 
-import { contextWindowForModel, syncUsageContextWindow, useChatStore } from './chatStore';
+import { useChatStore } from './chatStore';
+import { contextWindowForModel, syncUsageContextWindow } from './modelContextWindow';
 
 const snap = {
   codexCatalog: [
@@ -38,6 +39,9 @@ const snap = {
   },
   piModels: [
     { slug: 'anthropic/claude-sonnet-4', provider: 'anthropic', modelID: 'claude-sonnet-4', contextWindow: 200_000, efforts: ['off', 'high', 'max'], defaultEffort: 'max' },
+  ],
+  antigravityModels: [
+    { slug: 'gemini-3.8-flash-low', displayName: 'Gemini 3.8 Flash (Low)', efforts: ['low', 'medium', 'high'] },
   ],
   qoderModels: [
     { slug: 'auto', displayName: 'Auto (default)', efforts: [] },
@@ -81,6 +85,8 @@ describe('contextWindowForModel', () => {
     expect(contextWindowForModel(snap, 'claude', 'claude-sonnet-4-6')).toBeUndefined();
     expect(contextWindowForModel(snap, undefined, 'deepseek-v4')).toBeUndefined();
     expect(contextWindowForModel(snap, 'codex', '')).toBeUndefined();
+    expect(contextWindowForModel({ ...snap, codexCatalog: [{ slug: 'sonnet', contextWindow: 123_000 }] }, 'claude', 'sonnet')).toBeUndefined();
+    expect(contextWindowForModel(snap, 'retired-engine' as never, 'deepseek-v4')).toBeUndefined();
   });
 
   it('returns undefined when the matched catalog entry has no window declared', () => {

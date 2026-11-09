@@ -6,16 +6,19 @@
  *   ① 门禁按「文件 + 用例标题」字面量核对存在性（`anchorExists`），集中便于维护；
  *   ② 每个锚点都用**最小事件入口**驱动真实适配器（不 spawn、不连网），与各 adapter
  *      自己的单测同一手法 —— 帧形状取自那些已被真机探针证实的用例。
+ *      antigravity 例外：生产适配器只有子进程通道（无内存 channel 注入点），故用官方
+ *      `resolveSpawn` 注入真实 ACP stdio fake agent（仍不连网、不 spawn 真 agy）。
  *
  * 约定：一个能力面 × 一个引擎 = 一条 `it`；`it` 标题**逐字**登记在 descriptor 里。
  * 改标题必须同步改 descriptor（否则 `NATIVE_ANCHOR_MISSING` 红）。
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
 import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
 import { DshAdapter } from '../../src/main/engine/dsh/DshAdapter';
+import { createAntigravityHarness, waitFor, type AntigravityHarnessOptions } from '../../src/main/engine/antigravity/fixtures/fakeAgent';
 import { KimiKapAdapter } from '../../src/main/engine/kimi/KimiKapAdapter';
 import { OmpAdapter } from '../../src/main/engine/omp/OmpAdapter';
 import {
@@ -1841,6 +1844,209 @@ describe('capability anchors · pi（1.4.0 原生面）', () => {
     channel.emit({ type: 'agent_settled', aborted: false });
     await done;
     await adapter.dispose();
+  });
+});
+
+// ---------------------------------------------------------------- antigravity（ACP）
+
+describe('锚点 · antigravity（ACP）', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
+  });
+  const agy = (options: AntigravityHarnessOptions) => {
+    const h = createAntigravityHarness(options);
+    cleanups.push(h.cleanup);
+    return h;
+  };
+
+  it('antigravity.steer：在途 session/prompt 接管同一回合（返回 true）', async () => {
+    const h = agy({
+      promptHandler: `
+        if (promptCount === 1) continue;
+        result(message.id - 1, { stopReason: 'end_turn' });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    const turn = h.adapter.prompt('write a long answer');
+    await waitFor(() => h.requests().some((message) => message.method === 'session/prompt'));
+    await expect(h.adapter.steer('take over this turn')).resolves.toBe(true);
+    await turn;
+    expect(h.requests().filter((message) => message.method === 'session/prompt')).toHaveLength(2);
+    expect(of(h.events, 'turn.ended')).toHaveLength(1);
+  });
+
+  it('antigravity 负锚点：不实现 adapter.fork（initialize 未广告 fork）', async () => {
+    const h = agy({ promptHandler: `result(message.id, { stopReason: 'end_turn' });` });
+    await h.adapter.start();
+    expect((h.adapter as unknown as { fork?: unknown }).fork).toBeUndefined();
+  });
+
+  it('antigravity 负锚点：不实现 refreshCommands（目录随 available_commands_update 推送）', async () => {
+    const h = agy({ promptHandler: `result(message.id, { stopReason: 'end_turn' });` });
+    await h.adapter.start();
+    expect((h.adapter as unknown as { refreshCommands?: unknown }).refreshCommands).toBeUndefined();
+  });
+
+  it('antigravity 命令目录路径：available_commands_update → commands.update', async () => {
+    const h = agy({
+      promptHandler: `
+        update({ sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'memory', description: 'Remember this' }, { name: 'goal', description: 'Run a goal' }] });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    // 回合内推送（session/new 后的首帧可能早于适配器落 sessionId，生产同一通道两种时序）。
+    await h.adapter.prompt('hi');
+    expect(of(h.events, 'commands.update').at(-1)?.commands.map((command) => command.name)).toEqual(['memory', 'goal']);
+  });
+
+  it('antigravity.contextWindowPush：setContextWindow 下发后 usage.update 带 size', async () => {
+    const h = agy({ promptHandler: `result(message.id, { stopReason: 'end_turn' });` });
+    await h.adapter.start();
+    h.adapter.setContextWindow(200_000);
+    expect(of(h.events, 'usage.update').at(-1)).toMatchObject({ size: 200_000 });
+  });
+
+  it('antigravity.askUserForm：ACP elicitation 逐问出 permission.request 卡', async () => {
+    const h = agy({
+      promptHandler: `
+        send({ jsonrpc: '2.0', id: 88, method: 'elicitation/create', params: { sessionId: state.sessionId, mode: 'form', message: 'Configure the task', requestedSchema: { type: 'object', title: 'Task settings', properties: { mode: { type: 'string', title: 'Mode', enum: ['fast', 'safe'] }, note: { type: 'string', title: 'Instructions', description: 'Free-form notes' } }, required: ['mode', 'note'] } } });
+      `,
+      responseHandler: `
+        if (message.id === 88 && message.result) {
+          result(lastPromptId, { stopReason: 'end_turn' });
+          continue;
+        }
+      `,
+    });
+    await h.adapter.start();
+    const turn = h.adapter.prompt('ask me');
+    await waitFor(() => of(h.events, 'permission.request').length === 1);
+    expect(of(h.events, 'permission.request')[0]).toMatchObject({
+      requestId: 'elicitation-1:0',
+      isQuestion: true,
+      title: '(1/2) Mode',
+    });
+    expect(of(h.events, 'permission.request')[0]?.options?.some((option) => option.optionId === 'skip')).toBe(true);
+    h.adapter.answerPermission('elicitation-1:0', 'safe');
+    await waitFor(() => of(h.events, 'permission.request').length === 2);
+    expect(of(h.events, 'permission.request')[1]).toMatchObject({
+      requestId: 'elicitation-1:1',
+      isQuestion: true,
+      title: '(2/2) Instructions',
+    });
+    h.adapter.answerPermission('elicitation-1:1', undefined, 'note');
+    await turn;
+  });
+
+  it('antigravity.askUserFreeText：note 原文按表单字段回喂 elicitation content', async () => {
+    const h = agy({
+      promptHandler: `
+        send({ jsonrpc: '2.0', id: 89, method: 'elicitation/create', params: { sessionId: state.sessionId, mode: 'form', message: 'Free-form?', requestedSchema: { type: 'object', title: 'Free text', properties: { note: { type: 'string', title: 'Instructions', description: 'Free-form notes' } }, required: ['note'] } } });
+      `,
+      responseHandler: `
+        if (message.id === 89 && message.result) {
+          result(lastPromptId, { stopReason: 'end_turn' });
+          continue;
+        }
+      `,
+    });
+    await h.adapter.start();
+    const turn = h.adapter.prompt('ask me');
+    await waitFor(() => of(h.events, 'permission.request').length === 1);
+    h.adapter.answerPermission('elicitation-1:0', undefined, '  keep spacing  ');
+    await turn;
+    const response = h.requests().find((message) => message.id === 89 && message.result);
+    expect(response?.result).toMatchObject({ action: 'accept', content: { note: '  keep spacing  ' } });
+  });
+
+  it('antigravity.planStream：ACP plan 与 ExitPlanMode 归一为 plan.update/plan.document', async () => {
+    const h = agy({
+      promptHandler: `
+        update({ sessionUpdate: 'plan', entries: [{ content: '读代码', priority: 'medium', status: 'in_progress' }] });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'plan-1', title: 'ExitPlanMode', status: 'in_progress', rawInput: { plan: '# 方案\\n1. 改代码' } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('plan');
+    expect(of(h.events, 'plan.update').at(-1)?.entries).toEqual([{ content: '读代码', status: 'in_progress', priority: 'medium' }]);
+    expect(of(h.events, 'plan.document').at(-1)?.text).toBe('# 方案\n1. 改代码');
+  });
+
+  it('antigravity.usageMetering：PromptResponse.usage 归一为 turn.ended 用量', async () => {
+    const h = agy({
+      promptHandler: `result(message.id, { stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 7, cachedReadTokens: 20, cachedWriteTokens: 0, totalTokens: 127 } });`,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('hi');
+    expect(of(h.events, 'turn.ended').at(-1)?.usage).toMatchObject({
+      inputTokens: 120,
+      cachedInputTokens: 20,
+      outputTokens: 7,
+      totalTokens: 127,
+    });
+  });
+
+  it('antigravity.subagentCards：invoke_subagent 开子代理任务卡', async () => {
+    const h = agy({
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'task-1', title: 'invoke_subagent', status: 'in_progress', rawInput: { name: 'invoke_subagent', subagent_type: 'Explore', prompt: '找出登录入口' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'task-1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: '入口在 login.ts' } }] });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('hi');
+    const card = of(h.events, 'tool.upsert').filter((event) => event.toolCallId === 'task-1').at(-1);
+    expect(card).toMatchObject({ toolKind: 'task' });
+    expect(card?.content?.taskPrompt).toBe('找出登录入口');
+    expect(card?.content?.subagent?.agentType).toBe('Explore');
+    expect(card?.content?.text).toBe('入口在 login.ts');
+  });
+
+  it('antigravity.thinkingTier：configOptions.thought_level 归一为 thinking.update', async () => {
+    const h = agy({
+      promptHandler: `
+        const thought = state.configOptions.find((option) => option.id === 'thought_level');
+        thought.currentValue = 'high';
+        update({ sessionUpdate: 'config_option_update', configOptions: state.configOptions });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    expect(of(h.events, 'thinking.update').at(-1)).toMatchObject({
+      current: 'medium',
+      available: ['low', 'medium', 'high'],
+      model: 'gemini-4-argon',
+    });
+    await h.adapter.prompt('hi');
+    expect(of(h.events, 'thinking.update').at(-1)).toMatchObject({
+      current: 'high',
+      available: ['low', 'medium', 'high'],
+      model: 'gemini-4-argon',
+    });
+  });
+
+  it('antigravity 负锚点：不产 steer.confirmed（无独立确认帧）', async () => {
+    const h = agy({
+      promptHandler: `
+        if (promptCount === 1) continue;
+        result(message.id - 1, { stopReason: 'end_turn' });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    // 诚实降级：不设置 steerConfirmable → SessionManager 在 steer 受理后立即回显。
+    expect((h.adapter as unknown as { steerConfirmable?: boolean }).steerConfirmable).toBeUndefined();
+    const turn = h.adapter.prompt('hi');
+    await waitFor(() => h.requests().some((message) => message.method === 'session/prompt'));
+    expect(await h.adapter.steer('change direction')).toBe(true);
+    await turn;
+    expect(of(h.events, 'steer.confirmed')).toEqual([]);
+    expect(of(h.events, 'steer.cancelled')).toEqual([]);
   });
 });
 

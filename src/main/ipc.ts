@@ -37,6 +37,9 @@ import { registerExternalCaptureIpc } from './webbrowser/externalCapture';
 import { readEngineConfigs } from './config/engineConfigs';
 import { warmPiCatalog, piCatalogSnapshotFromProbe } from './engine/pi/piCatalogProbe';
 import { warmQoderCatalog, qoderCatalogSnapshotFromProbe } from './engine/qoder/qoderCatalogProbe';
+import { warmAntigravityCatalog, antigravityCatalogSnapshotFromProbe } from './engine/antigravity/antigravityCatalogProbe';
+import { antigravityAccountPool } from './engine/antigravity/accountPool';
+import { isAntigravityAccountSlot, type AntigravityAccountSlotId } from '@shared/antigravity';
 import { probeClaudeSkillProposals } from './engine/claude/claudeSkillProposalProbe';
 import { computeAllEngineCliPlans, cancelEngineCliUpdate, engineCliUpdateQueued, engineCliUpdateRunning, flushQueuedEngineCliUpdate, runEngineCliUpdate, setEngineCliUpdateOutcomeListener, setEngineCliUpdateProgressListener } from './engine/engineCliUpdate';
 import { engineCliReadingFromSnapshot, engineCliReadingsFromSnapshot } from './engine/engineCliReadings';
@@ -71,7 +74,7 @@ import { notificationCenter } from './notify/NotificationCenter';
 import { log, logDir, writeRendererLogs, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { loadOutbox, saveOutbox } from './outbox';
 import { listDirs, listRoots, listStart } from './fs/browse';
-import { handleIpc as handle } from './util/ipcHandle';
+import { handleIpc as handle, summarizeIpcArgs } from './util/ipcHandle';
 
 // 本文件 180+ 个 handler 统一走主进程唯一包装（见 util/ipcHandle.ts）；别名保持既有调用点不变。
 
@@ -104,10 +107,10 @@ function invalidateEngineConfigsSnapshot(): void {
 
 function readEngineConfigsCached(
   force: boolean,
-  opts: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string; piCliPath?: string; qoderCliPath?: string },
+  opts: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string; piCliPath?: string; qoderCliPath?: string; antigravityCliPath?: string },
 ): Promise<EngineConfigsSnapshot> {
   // 缓存键覆盖所有影响探测结果的设置项，改路径后下一次读取自动失效。
-  const key = `${opts.claudeCliPath ?? ''}|${opts.dshCliPath ?? ''}|${opts.dshSourceDir ?? ''}|${opts.piCliPath ?? ''}|${opts.qoderCliPath ?? ''}`;
+  const key = `${opts.claudeCliPath ?? ''}|${opts.dshCliPath ?? ''}|${opts.dshSourceDir ?? ''}|${opts.piCliPath ?? ''}|${opts.qoderCliPath ?? ''}|${opts.antigravityCliPath ?? ''}`;
   const now = Date.now();
   if (
     !force &&
@@ -581,7 +584,7 @@ export function registerIpc(
   // 不会再因 spawnSync 卡住主进程。非显式场景复用缓存；设置页显式「刷新」传 force。
   handle(IPC.engineConfigsGet, (_e, force?: boolean) => {
     const s = settings.get();
-    return readEngineConfigsCached(!!force, { claudeCliPath: s.claudeCliPath ?? '', dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir, piCliPath: s.piCliPath });
+    return readEngineConfigsCached(!!force, { claudeCliPath: s.claudeCliPath ?? '', dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir, piCliPath: s.piCliPath, qoderCliPath: s.qoderCliPath, antigravityCliPath: s.antigravityCliPath });
   });
   // Claude ProposeSkills 能力探针（设置页开关用；5min 缓存，force = 重新检测）。
   handle(IPC.claudeSkillProposalsProbe, (_e, force?: boolean) => {
@@ -604,6 +607,7 @@ export function registerIpc(
       dshSourceDir: s.dshSourceDir,
       piCliPath: s.piCliPath,
       qoderCliPath: s.qoderCliPath,
+      antigravityCliPath: s.antigravityCliPath,
     });
     const versions = await computeAllEngineCliPlans(s, engineCliReadingsFromSnapshot(snap), !!force);
     return {
@@ -627,6 +631,8 @@ export function registerIpc(
         dshCliPath: s.dshCliPath,
         dshSourceDir: s.dshSourceDir,
         piCliPath: s.piCliPath,
+        qoderCliPath: s.qoderCliPath,
+        antigravityCliPath: s.antigravityCliPath,
       });
       return engineCliReadingFromSnapshot(snap, e).version;
     },
@@ -693,6 +699,30 @@ export function registerIpc(
     // CLI 的旧可靠目录随 error 一起保留。
     return piCatalogSnapshotFromProbe(result);
   });
+  const accountPool = (): ReturnType<typeof antigravityAccountPool> =>
+    antigravityAccountPool({ rootDir: join(app.getPath('userData'), 'antigravity'), cliPath: settings.get().antigravityCliPath });
+  const accountSlot = (slot: unknown): AntigravityAccountSlotId => {
+    if (!isAntigravityAccountSlot(slot)) throw new Error('Invalid Antigravity account slot');
+    return slot;
+  };
+  // 模型目录按 catalogKey（CLI 身份 + 账号槽）分键：每个槽各有自己的目录缓存，
+  // 并发探测互不顶掉（见 antigravityCatalogProbe 的分键 generation/inflight）。
+  // 第二个参数缺省 = activeSlot（既有调用只传 force，语义不变）；显式传槽时按该
+  // 会话/账号取目录，切槽（accountSelect）后读到的本来就是目标槽自己的目录键。
+  handle(IPC.antigravityCatalogGet, async (_e, force?: boolean, slot?: unknown) => {
+    const s = settings.get();
+    const pool = accountPool();
+    const target = slot === undefined ? pool.activeSlot : accountSlot(slot);
+    const result = await warmAntigravityCatalog({ cliPath: s.antigravityCliPath, account: pool.account(target), force: !!force });
+    return antigravityCatalogSnapshotFromProbe(result);
+  });
+  handle(IPC.antigravityAccountsGet, (_e, refresh?: boolean) => accountPool().queryAll(!!refresh));
+  handle(IPC.antigravityAccountSelect, (_e, slot: unknown) => accountPool().setActiveSlot(accountSlot(slot)));
+  handle(IPC.antigravityAccountLogin, (_e, slot: unknown) => accountPool().login(accountSlot(slot)));
+  handle(IPC.antigravityAccountAuthSubmit, (_e, slot: unknown, input: string) => accountPool().submitLogin(accountSlot(slot), input), 'ipc', (args) => [
+    { slot: (summarizeIpcArgs([args[0]]) as unknown[])[0], input: { len: typeof args[1] === 'string' ? (args[1] as string).length : 0 } },
+  ]);
+  handle(IPC.antigravityAccountLoginCancel, (_e, slot: unknown) => accountPool().cancelLogin(accountSlot(slot)));
   // Qoder ACP 模型目录 — 无活会话时起一次性只读 ACP 探针（initialize → session/new
   // → 逐模型 reasoning_effort → 清理）。force = 显式刷新（绕过成功缓存与失败冷却）。
   handle(IPC.qoderCatalogGet, async (_e, force?: boolean) => {

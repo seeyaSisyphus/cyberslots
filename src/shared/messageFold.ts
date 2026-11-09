@@ -78,6 +78,7 @@ const PLAN_STREAMS_AS_TEXT: Record<EngineId, boolean> = {
   //（`plan.update`，按 native 表态，见 `@shared/engineCapabilities` 的 planStream 面）
   // —— 普通回复不该被提升成计划卡，故 false。
   'omp': false,
+  antigravity: false,
   codex: false,
   dsh: true,
   // Pi 核心无计划模式/计划通道（PLAN_MODE_SUPPORT=false，planStream 面 unsupported）

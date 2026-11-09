@@ -1,6 +1,8 @@
-# 4.30 Antigravity 引擎 goal 模式 —— 已于 2026-11-03 随引擎退役删除
+# 4.30 Antigravity 引擎 goal 模式 —— 仍不支持（2026-11-09 重新接入时 ACP 无 Goal）
 
-> **状态：功能已下线（用户决策，Antigravity 引擎整体退役）**。本文件保留为历史索引；`agy` 适配器与 `/goal` 通道均已删除，不再有 antigravity goal 回合。
+> **当前状态：未恢复**。2026-11-09 重新接入走 ACP 主链路，ACP 没有 Goal 创建/暂停/恢复/清除与状态生命周期，`goal` / `goalLiveEdit` / `goalState` 保持 `unsupported`。详见 [04-342-antigravity-acp-boundary.md](04-342-antigravity-acp-boundary.md)。
+>
+> 下文为 2026-11-03 退役时的历史记录，仅作沿革参考。
 
 ## 原功能
 

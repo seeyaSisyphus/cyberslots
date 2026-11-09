@@ -22,6 +22,7 @@ import { hostname } from 'node:os';
 import { app, BrowserWindow, powerMonitor } from 'electron';
 import type WebSocket from 'ws';
 
+import { antigravityCanonicalModelId } from '@shared/antigravity';
 import type { AppSettings, EngineEventEnvelope, EngineId, NotificationCenterItem, SessionMeta } from '@shared/types';
 import { isActiveBackgroundTask, isGenericBackgroundTask, type BackgroundTaskView } from '@shared/backgroundTask';
 import { OMP_BASE_EFFORTS } from '@shared/types';
@@ -1361,23 +1362,32 @@ export class RemoteService {
     // fork 后 warmUp 完成前 models.update 还没到，手机端模型抽屉若只有当前模型，
     // 「换大模型」就是死路。目录水合过就先用它；事件缓存/快照一旦有真实列表优先。
     const fallbackModels = this.modelFallbacks[meta.engine];
+    const cachedModels = c.models ?? snap?.models;
+    // 旧 Antigravity 会话的 modelId 带深度后缀（`…-high`），目录已改成 canonical
+    // 基名；先归一，避免当前值在列表里多出一条旧 variant。
+    const canonicalizeId = (id: string, list: readonly string[]): string => meta.engine === 'antigravity'
+      ? antigravityCanonicalModelId(id, fallbackModels?.length ? fallbackModels : list)
+      : id;
+    const canonicalizeList = (list: readonly string[]): string[] => meta.engine === 'antigravity'
+      ? [...new Set(list.map((id) => canonicalizeId(id, list)))]
+      : [...list];
+    const currentModelId = canonicalizeId(meta.modelId, cachedModels?.available ?? []);
     // 列表必须始终含当前模型（选择器/后续消费方都以 available 为真值）；
     // 目录里可能没有会话正选着的模型（旧目录/已下架），事件缓存也可能给出
     // 一份不含当前模型的新目录（切到刚新增的模型时）。
     const ensureCurrent = (list: string[]): string[] =>
-      list.includes(meta.modelId) ? list : [meta.modelId, ...list];
-    const fallbackWithCurrent = fallbackModels?.length ? ensureCurrent(fallbackModels) : undefined;
-    const cachedModels = c.models ?? snap?.models;
+      list.includes(currentModelId) ? list : [currentModelId, ...list];
+    const fallbackWithCurrent = fallbackModels?.length ? ensureCurrent(canonicalizeList(fallbackModels)) : undefined;
     const rawModels = cachedModels
       ? {
-          current: cachedModels.current ?? meta.modelId,
+          current: cachedModels.current ? canonicalizeId(cachedModels.current, cachedModels.available ?? []) : currentModelId,
           available: cachedModels.available?.length
-            ? ensureCurrent(cachedModels.available)
+            ? ensureCurrent(canonicalizeList(cachedModels.available))
             : (fallbackWithCurrent ?? cachedModels.available ?? []),
         }
       : {
-          current: meta.modelId,
-          available: fallbackWithCurrent ?? [meta.modelId],
+          current: currentModelId,
+          available: fallbackWithCurrent ?? [currentModelId],
         };
     // 本轮计时快照（**每次现算**，见下方 return 处注释）：一次 build 只取一次，
     // 保证 ms 与 id 来自同一次采样（分两次取可能跨回合，配对错位）。
@@ -1425,10 +1435,10 @@ export class RemoteService {
     // 窗口里仍是旧值（Pi 要等 set_model → get_available_thinking_levels →
     // set_thinking_level 三个 RPC 才回推 models.update），拿它比对会让旧模型的
     // thinking.update 继续冒充新模型的档位。
-    const activeModel = meta.modelId || models.current;
+    const activeModel = currentModelId || models.current;
     if (thinking && thinking.model && thinking.model !== activeModel) thinking = undefined;
     if (thinking && !thinking.available.some(Boolean)) thinking = undefined;
-    if (!thinking) thinking = this.fallbackThinking(meta);
+    if (!thinking) thinking = this.fallbackThinking(meta, currentModelId);
     if (thinking) {
       // 显式思考深度覆盖：meta.effort 是用户主动指定的 SSOT，必须优先覆盖缓存/快照中
       // 的旧 current（若在当前可用档位内），防手机端调用 setEffort 后视图仍返回旧值。
@@ -1538,17 +1548,29 @@ export class RemoteService {
     return filterHiddenSlugs(available, hiddenModelSlugs(this.deps.settings.get(), meta.engine), meta.modelId);
   }
 
-  /** 不发 thinking.update 的引擎的思考档兜底（口径对齐桌面 effort.ts）：
-   *  codex 无目录也出通用四档；claude 固定五档、默认 max；omp 至少 off/auto；
-   *  kimi/opencode/dsh/pi 必须命中模型目录声明（pi 的目录来自活会话
-   *  `get_available_models` 的进程级投影，缓存未就绪 = 无声明）。current =
-   *  会话显式选档 → 目录默认档 → ''（opencode/dsh 无默认声明时手机显示「跟随默认」）；
-   *  值域外的陈旧档按未选处理（同桌面 resolveEffectiveEffort）。 */
-  private fallbackThinking(meta: SessionMeta): SessionRuntimeView['thinking'] {
-    const fb = this.thinkingFallbacks.get(`${meta.engine}|${meta.modelId}`);
+  /** 思考档兜底：静态引擎用既有档位；目录型引擎必须命中该会话的模型声明。
+   *  current = 显式选档 → 目录默认档 → ''；值域外的陈旧档按未选处理。 */
+  private fallbackThinking(meta: SessionMeta, modelId = meta.modelId): SessionRuntimeView['thinking'] {
+    const fb = this.thinkingFallbacks.get(`${meta.engine}|${modelId}`)
+      ?? this.thinkingFallbacks.get(`${meta.engine}|${meta.modelId}`);
     let efforts: string[] | undefined;
     let defaultEffort: string | undefined;
-    switch (meta.engine) {
+    const catalogRules: Partial<Record<EngineId, { minimum: number; defaultToLast: boolean }>> = {
+      kimi: { minimum: 2, defaultToLast: true },
+      pi: { minimum: 2, defaultToLast: true },
+      opencode: { minimum: 1, defaultToLast: false },
+      dsh: { minimum: 1, defaultToLast: false },
+      antigravity: { minimum: 1, defaultToLast: false },
+      qoder: { minimum: 1, defaultToLast: false },
+    };
+    const catalogRule = catalogRules[meta.engine];
+    if (catalogRule) {
+      if (!modelId || !fb?.efforts?.length || fb.efforts.length < catalogRule.minimum) return undefined;
+      efforts = fb.efforts;
+      defaultEffort = fb.defaultEffort && efforts.includes(fb.defaultEffort)
+        ? fb.defaultEffort
+        : catalogRule.defaultToLast ? efforts[efforts.length - 1] : undefined;
+    } else switch (meta.engine) {
       case 'claude':
         efforts = CLAUDE_EFFORTS;
         defaultEffort = 'max';
@@ -1562,33 +1584,6 @@ export class RemoteService {
         efforts = fb?.efforts?.length ? fb.efforts : CODEX_FALLBACK_EFFORTS;
         defaultEffort = fb?.defaultEffort && efforts.includes(fb.defaultEffort) ? fb.defaultEffort : 'medium';
         if (!efforts.includes(defaultEffort)) defaultEffort = efforts[efforts.length - 1];
-        break;
-      case 'kimi':
-        if (!meta.modelId || !fb?.efforts?.length || fb.efforts.length < 2) return undefined;
-        efforts = fb.efforts;
-        defaultEffort = fb.defaultEffort && efforts.includes(fb.defaultEffort) ? fb.defaultEffort : efforts[efforts.length - 1];
-        break;
-      case 'opencode':
-      case 'dsh':
-        if (!meta.modelId || !fb?.efforts?.length) return undefined;
-        efforts = fb.efforts;
-        defaultEffort = fb.defaultEffort;
-        break;
-      case 'qoder':
-        // ACP 的 reasoning_effort 是模型级配置项（探针目录）；无该模型声明 → 隐藏。
-        if (!meta.modelId || !fb?.efforts?.length) return undefined;
-        efforts = fb.efforts;
-        defaultEffort = fb.defaultEffort;
-        break;
-      case 'pi':
-        // 档位值域**只能**来自活会话的模型目录（`getPiCatalog` → engineEffortsFor →
-        // setThinkingFallback）；目录未水合 / 非思考模型（仅 off）→ 无档位面，控件
-        // 隐藏 —— 不猜全档、也不静态给 default max。与桌面 effort.ts 的 pi 分支
-        // 同口径（`options.length < 2` 即隐藏）。默认档 = 目录声明的默认档（用户口径
-        // 「默认 max」，模型不支持时目录已向下收敛）。
-        if (!meta.modelId || !fb?.efforts?.length || fb.efforts.length < 2) return undefined;
-        efforts = fb.efforts;
-        defaultEffort = fb.defaultEffort && efforts.includes(fb.defaultEffort) ? fb.defaultEffort : efforts[efforts.length - 1];
         break;
       default:
         return undefined;

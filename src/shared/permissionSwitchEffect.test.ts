@@ -8,10 +8,10 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import type { EngineId } from './types';
+import { ENGINE_LABELS, type EngineId } from './types';
 import { PERMISSION_SWITCH_EFFECT, permissionSwitchEffect } from './permissionSwitchEffect';
 
-const ALL_ENGINES: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi', 'qoder'];
+const ALL_ENGINES = Object.keys(ENGINE_LABELS) as EngineId[];
 
 describe('permissionSwitchEffect 单一真源', () => {
   it('Record<EngineId> 穷举：每个引擎都有基线生效方式', () => {

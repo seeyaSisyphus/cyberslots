@@ -39,6 +39,7 @@ const ADAPTER_SRC: Record<ParityEngine, string> = {
   codex: 'src/main/engine/codex/CodexAdapter.ts',
   opencode: 'src/main/engine/opencode/OpencodeAdapter.ts',
   'omp': 'src/main/engine/omp/OmpAdapter.ts',
+  antigravity: 'src/main/engine/antigravity/AntigravityAdapter.ts',
   claude: 'src/main/engine/claude/ClaudeAdapter.ts',
   dsh: 'src/main/engine/dsh/DshAdapter.ts',
   pi: 'src/main/engine/pi/PiAdapter.ts',
@@ -67,7 +68,7 @@ const EMIT_EVIDENCE: Record<string, RegExp> = {
   //   · `type: 'subagents.update'`（角色配置回执族，codex/claude 另有）。
   // ⚠ 不能只认 `'task'`：dsh 的 `'task'` 还出现在 **backgroundKind（回合收尾原因）**
   //   与 `mapToolKind` 之外的地方 —— 但卡面判据只认 `toolKind: 'task'` 这个键值对。
-  subagentCards: /toolKind:\s*(?:subagent\s*\?\s*)?'task'|type: 'subagents\.(update|conflict)'/,
+  subagentCards: /toolKind:\s*(?:subagent\s*\?\s*)?'task'|kind === 'task'|type: 'subagents\.(update|conflict)'/,
   // 字段级细化面：证据 = 「该引擎走统一捕获器产出任务书」**或**「该引擎如实标注了
   // 字段缺席」。刻意**不含** `toolKind:'task'`（那会把 dsh 之外的一切都算命中，
   // 失去区分力）也不含 `buildToolContent`（各家都有它 —— 那是普通工具卡构造）。
@@ -145,6 +146,11 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     // subagentCards：dsh 经 subagent 工具调用开子代理卡（toolKind='task'）。
     expect(ENGINE_CAPABILITIES.dsh.subagentCards.state).toBe('native');
     expect(readSrc('dsh')).toMatch(/toolKind:\s*'task'/);
+    expect(ENGINE_CAPABILITIES.antigravity.subagentCards.state).toBe('native');
+    expect(stripComments(readSrc('antigravity'))).toMatch(/kind === 'task'/);
+    expect(EMIT_EVIDENCE.subagentCards!.test('toolKind: kind,\n  status,')).toBe(false);
+    const withoutCard = readSrc('antigravity').replace("kind === 'task' ? this.subagentView(rawInput, update, status) : undefined", 'undefined');
+    expect(EMIT_EVIDENCE.subagentCards!.test(stripComments(withoutCard))).toBe(false);
     // subagentCardFields（字段级细化）：dsh 产卡且**如实标注缺席字段** —— 走统一捕获器
     // 拿任务书、对 mode='unknown' 的子代理标 detached、结算后读子会话补模型/过程/用量
     // （七格 native / 一格 unsupported，余下的 agentType 全链无此概念）。逐格理由在
@@ -208,7 +214,7 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
  * 已记录的 F2/F3「锚点按子串判」同源的假绿通道。故这里复用该模块自持的剥注释实现
  *（不复用 parity guard 的 stripComments：那条会剥掉字符串里的 ` // `）。
  */
-const FREE_TEXT_EVIDENCE = /noteText\s*=\s*note\?\.trim\(\)|value:\s*noteText\s*\?\?\s*\(Array\.isArray/;
+const FREE_TEXT_EVIDENCE = /noteText\s*=\s*note\?\.trim\(\)|value:\s*noteText\s*\?\?\s*\(Array\.isArray|elicitationValue\(field, optionId, note\)/;
 
 /** Pi 原值保真的两段证据：原值赋值 + 真消费点（顺序无关，各扫一遍）。
  *  消费点必须把 `rawNote` **原值**放上三分支（`noteHasText ? rawNote : …`）：
@@ -225,7 +231,7 @@ const consumesFreeText = (src: string): boolean =>
 /** 去注释后的源码（`//` 行注释 + `/* … *​/` 块注释）；字符串字面量内的 `//` 不误剥。
  *
  *  **已知局限（诚实声明）**：不识别**正则字面量** —— `/noteText = note?.trim()/`
- *  这类正则会因其中的 `//` 被当作行注释起点而截断其后内容。当前 7 个适配器里
+ *  这类正则会因其中的 `//` 被当作行注释起点而截断其后内容。当前 8 个适配器里
  *  没有「含 `//` 的正则字面量」（已逐文件扫过），故无现行假绿；若将来出现，
  *  该行的证据匹配可能失真。改法：加正则字面量状态（前一个非空白字符是
  *  `(`/`,`/`=`/`:`/`!`/`&`/`|`/`?`/`{`/`;`/`return` 时进入正则态）。
@@ -353,6 +359,6 @@ describe('参数型面 · 声明 ↔ 源码消费点对账（askUserFreeText）'
 
   it('★ native 引擎清单与声明逐格一致（漏一家即红）', () => {
     const native = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].askUserFreeText.state === 'native');
-    expect(native).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi']);
+    expect(native).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi', 'antigravity']);
   });
 });

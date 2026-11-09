@@ -4,6 +4,7 @@
  * (types only) so both sides can import it.
  */
 
+import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId, AntigravityCatalogModelView } from './antigravity';
 import type {
   AppSettings,
   BrowserPanelState,
@@ -232,6 +233,12 @@ export const IPC = {
   dshCatalogUpdated: 'dsh:catalog-updated',
   /** Pi 模型目录：无活会话时主进程起一次性 RPC 探针（懒调用，不在启动预热）。 */
   piCatalogGet: 'pi:catalog-get',
+  antigravityCatalogGet: 'antigravity:catalog-get',
+  antigravityAccountsGet: 'antigravity:accounts-get',
+  antigravityAccountSelect: 'antigravity:account-select',
+  antigravityAccountLogin: 'antigravity:account-login',
+  antigravityAccountAuthSubmit: 'antigravity:account-auth-submit',
+  antigravityAccountLoginCancel: 'antigravity:account-login-cancel',
   qoderCatalogGet: 'qoder:catalog-get',
   ompQuota: 'omp:quota',
   themeSync: 'window:theme-sync',
@@ -1657,6 +1664,13 @@ export interface QoderCatalogSnapshot {
   revision?: number;
 }
 
+export interface AntigravityCatalogSnapshot {
+  models: AntigravityCatalogModelView[];
+  error?: string;
+  cliIdentity?: string;
+  revision?: number;
+}
+
 export interface CyberSlotsApi {
   sessionCreate(req: SessionCreateRequest): Promise<SessionMeta>;
   /** workspaceTrust：打开项目/工作区前预查目录信任状态。 */
@@ -1926,6 +1940,13 @@ export interface CyberSlotsApi {
   /** Pi 模型目录：主进程缓存命中直接返回；无活会话时起一次性只读 RPC 探针
    *  （临时 cwd、no-session/no-extensions/no-mcp/no-tools）。force = 显式刷新。 */
   piCatalogGet(force?: boolean): Promise<PiCatalogSnapshot>;
+  /** Antigravity ACP 模型目录：主进程缓存命中直接返回；无活会话时起一次性只读 ACP 探针。 */
+  antigravityCatalogGet(force?: boolean, slot?: number): Promise<AntigravityCatalogSnapshot>;
+  antigravityAccountsGet(refresh?: boolean): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityAccountSelect(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityAccountLogin(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityAccountAuthSubmit(slot: AntigravityAccountSlotId, input: string): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityAccountLoginCancel(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   /** Qoder ACP 模型目录：主进程缓存命中直接返回；无活会话时起一次性只读 ACP 探针。 */
   qoderCatalogGet(force?: boolean): Promise<QoderCatalogSnapshot>;
   /** 订阅 dsh 目录更新（provider 注册落位 / 用户改 dsh 配置 → 主进程重拉后推全量）。 */

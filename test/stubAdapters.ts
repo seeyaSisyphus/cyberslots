@@ -18,6 +18,7 @@ import { OmpAdapter } from '../src/main/engine/omp/OmpAdapter';
 import { OpencodeAdapter } from '../src/main/engine/opencode/OpencodeAdapter';
 import { PiAdapter } from '../src/main/engine/pi/PiAdapter';
 import { QoderAdapter } from '../src/main/engine/qoder/QoderAdapter';
+import { AntigravityAdapter } from '../src/main/engine/antigravity/AntigravityAdapter';
 import type { EngineAdapter } from '../src/main/engine/EngineAdapter';
 import type { EngineId } from '@shared/types';
 
@@ -34,6 +35,7 @@ export function buildStubAdapters(): Record<EngineId, () => EngineAdapter> {
     codex: () => new CodexAdapter({ cwd: '.' }, () => undefined),
     opencode: () => new OpencodeAdapter({ cwd: '.' }, {} as never, {} as never, () => undefined),
     'omp': () => new OmpAdapter({ cwd: '.' }, () => undefined),
+    antigravity: () => new AntigravityAdapter({ cwd: '.' }, () => undefined),
     claude: () => new ClaudeAdapter({ cwd: '.' }, () => undefined),
     dsh: () =>
       new DshAdapter(

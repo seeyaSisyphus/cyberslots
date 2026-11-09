@@ -13,6 +13,7 @@ import { builtinRoleInheritAlias } from '@shared/subagentPresets';
 import type { EngineId } from '@shared/types';
 import { useChatStore } from './store/chatStore';
 
+import { zh as zhAntigravity, en as enAntigravity } from './i18n/domains/antigravity';
 import { zh as zhComposer, en as enComposer } from './i18n/domains/composer';
 import { zh as zhEngine, en as enEngine } from './i18n/domains/engine';
 import { zh as zhFiles, en as enFiles } from './i18n/domains/files';
@@ -29,6 +30,7 @@ import { zh as zhUsage, en as enUsage } from './i18n/domains/usage';
 import { zh as zhWorkspace, en as enWorkspace } from './i18n/domains/workspace';
 
 const zh = {
+  ...zhAntigravity,
   ...zhComposer,
   ...zhEngine,
   ...zhFiles,
@@ -46,6 +48,7 @@ const zh = {
 };
 
 const en: Record<MsgKey, string> = {
+  ...enAntigravity,
   ...enComposer,
   ...enEngine,
   ...enFiles,
@@ -99,7 +102,7 @@ export function translate(key: MsgKey, params?: TParams): string {
   return lookup(lang, key, params);
 }
 
-const ZH_DOMAINS = [zhComposer, zhEngine, zhFiles, zhMisc, zhMission, zhOnboarding, zhPanels, zhRace, zhScheduled, zhSettings, zhShell, zhTranscript, zhUsage, zhWorkspace] as const;
+const ZH_DOMAINS = [zhAntigravity, zhComposer, zhEngine, zhFiles, zhMisc, zhMission, zhOnboarding, zhPanels, zhRace, zhScheduled, zhSettings, zhShell, zhTranscript, zhUsage, zhWorkspace] as const;
 const zhKeys = new Set(Object.keys(zh));
 for (const domain of ZH_DOMAINS) {
   for (const key of Object.keys(domain)) {
@@ -187,6 +190,7 @@ const ENGINE_HINT_KEYS: Record<EngineId, MsgKey> = {
   claude: 'engineHintClaude',
   dsh: 'engineHintDsh',
   'omp': 'engineHintOmp',
+  antigravity: 'engineHintAntigravity',
   pi: 'engineHintPi',
   qoder: 'engineHintQoder',
 };

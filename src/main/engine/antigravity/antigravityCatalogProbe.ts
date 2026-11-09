@@ -1,0 +1,250 @@
+import type { SessionConfigOption } from '@agentclientprotocol/sdk';
+
+import { antigravityCanonicalModelId } from '@shared/antigravity';
+
+import { log } from '../../log/logger';
+import { sleep } from '../../util/async';
+import { withDeadline } from '../../util/async';
+import { compatAudit } from '../compatAudit';
+import {
+  createAntigravityAcpProcess,
+  type AntigravityAcpProcess,
+  type AntigravityAcpProcessOptions,
+} from './AntigravityAcpProcess';
+import type { AntigravityAccountEnvironment } from './accountEnvironment';
+import { configOption, configValues } from './antigravityAcp';
+import {
+  antigravityCatalogViews,
+  getAntigravityCatalog,
+  rememberAntigravityCatalog,
+  setAntigravityCatalogAuthority,
+} from './antigravityCatalog';
+import { isAntigravityAuthRequired, isRecord, str } from './antigravityProtocol';
+import { antigravityCliIdentity, resolveAntigravityCli, type AntigravitySpawnSpec } from './resolveAntigravity';
+
+export const ANTIGRAVITY_CATALOG_PROBE_TIMEOUT_MS = 20_000;
+const FAIL_TTL_MS = 60_000;
+const MAX_MODELS = 32;
+
+export interface AntigravityCatalogProbeResult {
+  ok: boolean;
+  models: number;
+  error?: string;
+  skipped?: 'cached' | 'cooldown';
+  cliIdentity?: string;
+}
+
+export interface AntigravityCatalogProbeOptions {
+  cliPath?: string;
+  account?: AntigravityAccountEnvironment;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  force?: boolean;
+  timeoutMs?: number;
+  settleMs?: number;
+  resolveSpawn?: (args: string[], explicitPath?: string) => AntigravitySpawnSpec;
+  createProcess?: (options: AntigravityAcpProcessOptions) => AntigravityAcpProcess;
+}
+
+/** 在途探测：**按 catalogKey 分键**。账号槽/CLI 身份不同 = 不同目录，彼此
+ *  并发时各自持有自己的在途 promise（旧实现是单个全局槽：第二个槽起探测会
+ *  顶掉第一个槽的登记）。 */
+const inflight = new Map<string, Promise<AntigravityCatalogProbeResult>>();
+const failedAt = new Map<string, number>();
+/** 每个 catalogKey 各自的代数：只有**同一目录**的更新探测才能让旧探测的迟到
+ *  结果失效；槽 2 的探测绝不能把槽 1 的并发结果当成过期丢弃。 */
+const generations = new Map<string, number>();
+
+function cached(cliIdentity: string): AntigravityCatalogProbeResult {
+  return { ok: true, models: getAntigravityCatalog(cliIdentity)?.models.length ?? 0, skipped: 'cached', cliIdentity };
+}
+
+function thinkingOf(options: SessionConfigOption[]): { efforts: string[]; defaultEffort?: string } {
+  const option = configOption(options, 'thought_level');
+  return {
+    efforts: configValues(option),
+    ...(typeof option?.currentValue === 'string' ? { defaultEffort: option.currentValue } : {}),
+  };
+}
+
+/** 模型名去掉尾部「(Low/Medium/High)」——深度由独立选择器承载，不再写进名字。 */
+function modelNameWithoutEffort(name: string): string {
+  return name.replace(/\s*\((?:low|medium|high)\)\s*$/i, '').trim() || name;
+}
+
+/** configOptions.model 的 canonical 选项（ACP 权威模型身份）。 */
+function canonicalModelOptions(options: SessionConfigOption[]): Array<{ slug: string; name?: string; description?: string }> {
+  const option = configOption(options, 'model');
+  if (!option || !('options' in option) || !Array.isArray(option.options)) return [];
+  const out: Array<{ slug: string; name?: string; description?: string }> = [];
+  const push = (item: unknown): void => {
+    if (!isRecord(item)) return;
+    const slug = str(item.value);
+    if (!slug) return;
+    const name = str(item.name);
+    const description = str(item.description);
+    out.push({ slug, ...(name ? { name } : {}), ...(description ? { description } : {}) });
+  };
+  for (const item of option.options) {
+    const nested = isRecord(item) ? (item as { options?: unknown }).options : undefined;
+    if (Array.isArray(nested)) {
+      for (const child of nested) push(child);
+    } else {
+      push(item);
+    }
+  }
+  return out;
+}
+
+/** 没有 model configOptions 时的兜底：把 availableModels 的 variant 矩阵按基名折叠。 */
+function fallbackModelOptions(availableModels: ReadonlyArray<{ modelId: string; name?: string }>): Array<{ slug: string; name?: string }> {
+  const ids = availableModels.map((model) => model.modelId).filter(Boolean);
+  const seen = new Set<string>();
+  const out: Array<{ slug: string; name?: string }> = [];
+  for (const model of availableModels) {
+    if (!model.modelId) continue;
+    const slug = antigravityCanonicalModelId(model.modelId, ids);
+    if (seen.has(slug)) continue;
+    seen.add(slug);
+    out.push({ slug, ...(model.name ? { name: model.name } : {}) });
+  }
+  return out;
+}
+
+export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions = {}): Promise<AntigravityCatalogProbeResult> {
+  const spec = (options.resolveSpawn ?? resolveAntigravityCli)(options.account?.acpArgs ?? ['acp'], options.cliPath);
+  const cliIdentity = options.account?.catalogKey ?? spec.entry ?? antigravityCliIdentity(options.cliPath) ?? spec.command;
+  const env = options.account?.env ?? options.env;
+  setAntigravityCatalogAuthority(cliIdentity);
+  if (!options.force && getAntigravityCatalog(cliIdentity)) return Promise.resolve(cached(cliIdentity));
+  const failed = failedAt.get(cliIdentity);
+  if (!options.force && failed && Date.now() - failed < FAIL_TTL_MS) {
+    return Promise.resolve({ ok: false, models: 0, error: 'Antigravity catalog probe recently failed', skipped: 'cooldown', cliIdentity });
+  }
+  const key = `${cliIdentity}|${options.force ? 'force' : 'normal'}|${env?.GEMINI_HOME ?? ''}`;
+  const pending = inflight.get(key);
+  if (pending) return pending;
+  const currentGeneration = (generations.get(cliIdentity) ?? 0) + 1;
+  generations.set(cliIdentity, currentGeneration);
+  const timeoutMs = options.timeoutMs ?? ANTIGRAVITY_CATALOG_PROBE_TIMEOUT_MS;
+  const promise = (async (): Promise<AntigravityCatalogProbeResult> => {
+    const acpProcess = (options.createProcess ?? createAntigravityAcpProcess)({
+      command: spec.command,
+      args: spec.args,
+      cwd: options.cwd ?? process.cwd(),
+      env,
+      ...(spec.shell ? { shell: true } : {}),
+      handlers: {
+        sessionUpdate: async () => undefined,
+        requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+      },
+    });
+    try {
+      const deadline = <T>(promise: Promise<T>, phase: string): Promise<T> => withDeadline(promise, timeoutMs, () => new Error(`Antigravity catalog ${phase} timed out`));
+      await deadline(acpProcess.connection.initialize({
+        protocolVersion: 1,
+        clientInfo: { name: 'CyberSlots-Catalog', version: '0.1.0' },
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      }), 'initialize');
+      const session = await deadline(acpProcess.connection.newSession({ cwd: options.cwd ?? process.cwd(), mcpServers: [] }), 'session/new');
+      // 模型身份取 configOptions.model 的 canonical 基名；availableModels 只是
+      // 「基名 × 深度」的展示矩阵，不能直接铺成模型列表。
+      const configModels = canonicalModelOptions(session.configOptions ?? []);
+      const advertised = session.models?.availableModels ?? [];
+      const sourceModels: Array<{ slug: string; name?: string; description?: string }> =
+        configModels.length ? configModels : fallbackModelOptions(advertised);
+      const sourceIds = sourceModels.map((model) => model.slug);
+      const initialModel = antigravityCanonicalModelId(
+        str(configOption(session.configOptions ?? [], 'model')?.currentValue) ?? session.models?.currentModelId ?? '',
+        sourceIds,
+      );
+      const initialThinking = thinkingOf(session.configOptions ?? []);
+      const models = sourceModels.slice(0, MAX_MODELS).map((model) => ({
+        slug: model.slug,
+        ...(model.name ? { displayName: modelNameWithoutEffort(model.name) } : {}),
+        ...(model.description ? { description: model.description } : {}),
+        efforts: model.slug === initialModel ? [...initialThinking.efforts] : [],
+        ...(model.slug === initialModel && initialThinking.defaultEffort ? { defaultEffort: initialThinking.defaultEffort } : {}),
+      }));
+      for (const model of models) {
+        try {
+          await deadline(acpProcess.connection.unstable_setSessionModel({ sessionId: session.sessionId, modelId: model.slug }), 'session/set_model');
+          if ((options.settleMs ?? 60) > 0) await sleep(options.settleMs ?? 60);
+          let configs: SessionConfigOption[] = session.configOptions ?? [];
+          try {
+            const loaded = await deadline(acpProcess.connection.loadSession({
+              sessionId: session.sessionId,
+              cwd: options.cwd ?? process.cwd(),
+              mcpServers: [],
+            }), 'session/load');
+            configs = loaded.configOptions ?? configs;
+          } catch {
+            // 老版本/受限服务不返回 loadSession 配置时，用一次幂等的 set_config_option
+            // 读取最新 configOptions（不改变当前值）。
+            const current = configOption(configs, 'thought_level')?.currentValue;
+            if (typeof current === 'string') {
+              const response = await deadline(acpProcess.connection.setSessionConfigOption({
+                sessionId: session.sessionId,
+                configId: 'thought_level',
+                value: current,
+              }), 'session/set_config_option');
+              configs = response.configOptions;
+            }
+          }
+          const thinking = thinkingOf(configs);
+          model.efforts = thinking.efforts;
+          if (thinking.defaultEffort) model.defaultEffort = thinking.defaultEffort;
+          else delete model.defaultEffort;
+        } catch (error) {
+          compatAudit.record('antigravity', 'rejected-method', `catalog model probe failed: ${model.slug}`, error instanceof Error ? error.message : String(error));
+        }
+      }
+      if (initialModel) {
+        await acpProcess.connection.unstable_setSessionModel({ sessionId: session.sessionId, modelId: initialModel }).catch((error) => {
+          compatAudit.record('antigravity', 'rejected-method', 'catalog restore initial model failed', error instanceof Error ? error.message : String(error));
+        });
+      }
+      await acpProcess.connection.closeSession({ sessionId: session.sessionId }).catch((error) => {
+        compatAudit.record('antigravity', 'rejected-method', 'catalog session/close failed', error instanceof Error ? error.message : String(error));
+      });
+      if (generations.get(cliIdentity) === currentGeneration) {
+        rememberAntigravityCatalog(models, cliIdentity);
+        failedAt.delete(cliIdentity);
+      }
+      log.info('engine.antigravity', 'catalog probe ok', { cliIdentity, models: models.length });
+      return { ok: true, models: models.length, cliIdentity };
+    } catch (error) {
+      const auth = isAntigravityAuthRequired(error);
+      const message = auth
+        ? 'Antigravity CLI 未登录：请先运行 agy acp --login 完成官方登录'
+        : error instanceof Error ? error.message : String(error);
+      if (generations.get(cliIdentity) === currentGeneration) failedAt.set(cliIdentity, Date.now());
+      compatAudit.record('antigravity', 'protocol-mismatch', auth ? 'catalog auth required' : 'catalog probe failed', message);
+      log.warn('engine.antigravity', 'catalog probe failed', { cliIdentity, error: message });
+      return { ok: false, models: 0, error: message, cliIdentity };
+    } finally {
+      await acpProcess.dispose();
+    }
+  })();
+  inflight.set(key, promise);
+  void promise.finally(() => {
+    if (inflight.get(key) === promise) inflight.delete(key);
+  });
+  return promise;
+}
+
+export function antigravityCatalogSnapshotFromProbe(result: AntigravityCatalogProbeResult): {
+  models: ReturnType<typeof antigravityCatalogViews>;
+  cliIdentity?: string;
+  revision?: number;
+  error?: string;
+} {
+  const cliIdentity = result.cliIdentity;
+  const catalog = cliIdentity ? getAntigravityCatalog(cliIdentity) : undefined;
+  return {
+    models: antigravityCatalogViews(cliIdentity),
+    ...(cliIdentity ? { cliIdentity } : {}),
+    ...(catalog ? { revision: catalog.revision } : {}),
+    ...(result.ok ? {} : { error: result.error }),
+  };
+}
