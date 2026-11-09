@@ -383,10 +383,13 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
       expect(slot.style.transition).toContain('cubic-bezier(0.32, 0.72, 0, 1)');
       expect(backdrop.style.opacity).toBe('1');
 
-      // 2. 过渡落定 → 进入 expanded 静止态，清空内联 height/transition（窗口/面板缩放 0ms 瞬时跟随）
+      // 2. 过渡落定 → 进入 expanded 静止态，切换为 calc(100% - 28px)（窗口纵向缩放 0ms 瞬时跟随且点击收起不坍塌）
       fireHeightEnd();
       expect(slot.dataset.composerPhase).toBe('expanded');
-      expect(slot.style.height, '展开落定态保持高度不坍塌以支持收起时平滑回落').toBe('592px');
+      expect(
+        slot.style.height,
+        '展开落定态绑定 calc(100% - 28px) 随窗口缩放自适应且收起点击瞬间不坍塌',
+      ).toBe('calc(100% - 28px)');
       expect(slot.style.transition).toBe('');
       expect(frame.firstElementChild, '展开落定态 TopRails 保持原 DOM 实例').toBe(railBefore);
       expect(inputEl(h.container)).toBe(editor);

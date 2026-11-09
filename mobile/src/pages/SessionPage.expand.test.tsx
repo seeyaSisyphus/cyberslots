@@ -604,22 +604,27 @@ describe('SessionPage 输入框原地上浮放大', () => {
       });
       expect(slot.style.height).toBe('340px');
 
-      // 3. 上浮过渡结束 → 落定保持当前宿主高度（340px），不回跳至软键盘弹出前的旧高度
+      // 3. 上浮过渡结束 → 落定切换为自适应 100% 宿主高度：软键盘收起后宿主高度翻倍（340 -> 560）时 0ms 瞬时撑满全屏，绝不残留半屏定高
       await fireHeightEnd();
       expect(slot.dataset.composerPhase).toBe('expanded');
       expect(slot.className).toContain('bottom-0');
       expect(slot.className).toContain('max-h-full');
-      expect(slot.style.height, '展开落定态保持最新目标高度不坍塌且不回跳旧高度').toBe('340px');
+      expect(
+        slot.style.height,
+        '展开落定态必须绑定 100% 宿主高度，防软键盘收起后输入框卡在半屏像素高度',
+      ).toBe('100%');
       expect(slot.style.transition).toBe('');
       expect(host.querySelector('.rail-in'), '展开落定态行条仍是原 DOM 实例').toBe(railBefore);
 
-      // 4. 点击收起 → 首帧锁定 340px，双 rAF 后平滑回落至 118px，transitionend 落定瞬间锁住 118px 防单帧闪烁，提交后回归静态流
+      // 4. 展开落定态下收起软键盘（宿主高度 340 -> 560），输入框保持 100% 满屏；随后点击收起 → 首帧从当前满屏高度 560px 平滑回落至 118px
+      hostHeight = 560;
+      expect(slot.style.height).toBe('100%');
       const collapseBtn = host.querySelector<HTMLButtonElement>('button[aria-label="收起"]')!;
       await act(async () => { collapseBtn.click(); });
       expect(slot.dataset.composerPhase).toBe('collapsing');
       expect(slot.dataset.composerFloating).toBe('1');
       expect(slot.style.transition).toBe('none');
-      expect(slot.style.height).toBe('340px');
+      expect(slot.style.height).toBe('560px');
 
       await flushDoubleRaf();
       expect(slot.style.height).toBe('118px');

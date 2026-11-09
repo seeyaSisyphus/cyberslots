@@ -241,6 +241,9 @@ export function useMobileComposerFloatMotion(
     if (phase === 'expanded') {
       delete slotEl.dataset.composerInstant;
       slotEl.style.transition = '';
+      // 展开落定态必须绑定自适应 100% 宿主高度而非固定像素值：
+      // 手机端软键盘收起/弹起导致宿主容器高度翻倍或收缩时，0ms 瞬时撑满全屏，绝不残留半屏定高。
+      slotEl.style.height = '100%';
       if (backdropEl) {
         backdropEl.style.transition = '';
         backdropEl.style.opacity = '1';
@@ -254,7 +257,7 @@ export function useMobileComposerFloatMotion(
     if (slotEl.dataset.composerInstant === '1') {
       delete slotEl.dataset.composerInstant;
       slotEl.style.transition = '';
-      slotEl.style.height = '';
+      slotEl.style.height = isExpanding ? '100%' : '';
       setVisualPhase(isExpanding ? 'expanded' : 'collapsed');
       return;
     }
@@ -279,14 +282,15 @@ export function useMobileComposerFloatMotion(
 
     const hostEl = outerRef.current?.parentElement ?? slotEl.parentElement;
     const hostHeight = hostEl ? hostEl.clientHeight : 0;
+    const currentRectH = slotEl.getBoundingClientRect().height;
     const naturalH = measureNaturalHeight();
     const fromHeight = isExpanding
       ? prevPhase === 'collapsing'
-        ? slotEl.getBoundingClientRect().height
+        ? currentRectH
         : naturalH
       : prevPhase === 'expanded'
         ? hostHeight
-        : slotEl.getBoundingClientRect().height;
+        : currentRectH;
     const toHeight = isExpanding ? hostHeight : naturalH;
     if (placeholderRef.current && naturalH > 0) {
       // 占位块高度必须 1:1 严格对齐卡片在静态文档流中的真实高度，
@@ -310,7 +314,7 @@ export function useMobileComposerFloatMotion(
 
     if (durationMs <= 0 || hostHeight <= 0) {
       slotEl.style.transition = '';
-      slotEl.style.height = '';
+      slotEl.style.height = isExpanding ? '100%' : '';
       if (backdropEl) {
         backdropEl.style.transition = '';
         backdropEl.style.opacity = toOpacity;
@@ -346,10 +350,10 @@ export function useMobileComposerFloatMotion(
       ro?.disconnect();
       slotEl.removeEventListener('transitionend', onEnd);
       slotEl.style.transition = '';
-      // 收起与展开落定瞬间均维持当前目标像素高度（settledTargetH），
-      // 严禁在 React 提交 phase='collapsed' 移除 data-composer-floating='1' 之前抢先清空 height=''，
+      // 展开落定切换为 100% 跟随宿主高度（软键盘收起/弹起时 0ms 瞬时贴合全屏，不卡在半屏像素高度）；
+      // 收起落定瞬间维持目标像素高度（settledTargetH），严禁在 React 提交 phase='collapsed' 移除 floating 前抢先清空 height=''，
       // 待上方 phase==='collapsed' 的 useLayoutEffect 在移除 floating 的同一帧原子清空 height=''。
-      slotEl.style.height = `${settledTargetH}px`;
+      slotEl.style.height = isExpanding ? '100%' : `${settledTargetH}px`;
       if (backdropEl) {
         backdropEl.style.transition = '';
         backdropEl.style.opacity = toOpacity;

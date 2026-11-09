@@ -160,6 +160,7 @@ export function useComposerExpand({
 
 /** 桌面端上浮卡片相对会话列的上下内缩总和（top 8px + bottom 20px = 28px）。 */
 const DESKTOP_FLOAT_INSET_Y = 28;
+const DESKTOP_EXPANDED_CSS_HEIGHT = `calc(100% - ${DESKTOP_FLOAT_INSET_Y}px)`;
 
 /**
  * 桌面端 Composer 原地上浮与收起高度插值状态机：
@@ -208,6 +209,7 @@ export function useComposerFloatMotion(
     if (phase === 'expanded') {
       delete slotEl.dataset.composerInstant;
       slotEl.style.transition = '';
+      slotEl.style.height = DESKTOP_EXPANDED_CSS_HEIGHT;
       if (backdropEl) {
         backdropEl.style.transition = '';
         backdropEl.style.opacity = '1';
@@ -219,7 +221,7 @@ export function useComposerFloatMotion(
     if (slotEl.dataset.composerInstant === '1') {
       delete slotEl.dataset.composerInstant;
       slotEl.style.transition = '';
-      slotEl.style.height = '';
+      slotEl.style.height = isExpanding ? DESKTOP_EXPANDED_CSS_HEIGHT : '';
       setVisualPhase(isExpanding ? 'expanded' : 'collapsed');
       return;
     }
@@ -237,14 +239,15 @@ export function useComposerFloatMotion(
     const rawHostHeight = hostEl ? hostEl.clientHeight : 0;
     const expandedTargetH =
       rawHostHeight > DESKTOP_FLOAT_INSET_Y ? rawHostHeight - DESKTOP_FLOAT_INSET_Y : 0;
+    const currentRectH = slotEl.getBoundingClientRect().height;
     const naturalH = measureNaturalHeight();
     const fromHeight = isExpanding
       ? prevPhase === 'collapsing'
-        ? slotEl.getBoundingClientRect().height
+        ? currentRectH
         : naturalH
       : prevPhase === 'expanded'
         ? expandedTargetH
-        : slotEl.getBoundingClientRect().height;
+        : currentRectH;
     const toHeight = isExpanding ? expandedTargetH : naturalH;
     if (placeholderRef.current && naturalH > 0) {
       placeholderRef.current.style.height = `${naturalH}px`;
@@ -269,7 +272,7 @@ export function useComposerFloatMotion(
 
     if (durationMs <= 0 || expandedTargetH <= 0) {
       slotEl.style.transition = '';
-      slotEl.style.height = isExpanding ? `${expandedTargetH}px` : '';
+      slotEl.style.height = isExpanding ? DESKTOP_EXPANDED_CSS_HEIGHT : '';
       if (backdropEl) {
         backdropEl.style.transition = '';
         backdropEl.style.opacity = toOpacity;
@@ -303,13 +306,13 @@ export function useComposerFloatMotion(
       ro?.disconnect();
       slotEl.removeEventListener('transitionend', onEnd);
       slotEl.style.transition = '';
-      // 收起与展开落定瞬间均维持当前目标像素高度（settledTargetH），
-      // 严禁在 React 异步提交 phase='collapsed' 移除 data-composer-floating='1' 之前抢先清空 height=''：
+      // 展开落定切换为 calc(100% - 28px) 随窗口缩放 0ms 瞬时自适应，且收起点击瞬间不会坍塌；
+      // 收起落定瞬间维持目标像素高度（settledTargetH），严禁在 React 异步提交 phase='collapsed' 移除 data-composer-floating='1' 之前抢先清空 height=''：
       // 否则在 transitionend/setTimeout 与 React MessageChannel 提交之间的渲染帧内，
       // 卡片仍带 data-composer-floating='1'（[data-composer-input] 为 flex:1; max-height:none; min-height:0），
       // 提前清空 height='' 会导致多行文本瞬间撑开至全高或单行文本瞬间塌缩，下一帧再弹回造成收起结束闪烁；
       // 待 React 同步提交 phase==='collapsed' 时，由上方 useLayoutEffect 在移除 floating 的同一帧原子清空 height=''。
-      slotEl.style.height = `${settledTargetH}px`;
+      slotEl.style.height = isExpanding ? DESKTOP_EXPANDED_CSS_HEIGHT : `${settledTargetH}px`;
       if (backdropEl) {
         backdropEl.style.transition = '';
         backdropEl.style.opacity = toOpacity;
@@ -351,6 +354,7 @@ export function useComposerFloatMotion(
             }
           })
         : null;
+    ro?.observe(hostEl!);
     return () => {
       settled = true;
       if (rafId !== undefined) cancelAnimationFrame(rafId);
