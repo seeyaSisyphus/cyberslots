@@ -1017,6 +1017,44 @@ describe('KapTranscriptIngress tool / meta / background 出口', () => {
     expect('output' in (results[1]?.payload ?? {})).toBe(false);
   });
 
+  it.each([
+    {
+      name: 'Edit',
+      args: { path: '/tmp/a.ts', old_string: 'a', new_string: 'b' },
+      display: { kind: 'file_io', operation: 'edit', path: '/tmp/a.ts', before: 'a', after: 'b' },
+    },
+    {
+      name: 'Agent',
+      args: { description: '调查', prompt: '读代码', subagent_type: 'explore' },
+      display: { kind: 'agent_call', agent_name: 'explore', prompt: '读代码' },
+    },
+  ])('tool.call.delta 先到：正式 started 必须补全 $name 的结构化开卡，后续帧不得重复开卡', ({ name, args, display }) => {
+    const h = makeHarness();
+    const toolCallId = `tc-delta-${name}`;
+    h.ingress.onReset(resetFrame('main', { meta: { activity: 'idle' } }, 1));
+    h.ingress.onOps(opsFrame('main', [turnOp(liveTurn()), stepOp(stepOf())], 2));
+    const inputText = JSON.stringify(args);
+    h.ingress.onOps(
+      opsFrame('main', [frameOp(toolFrame(toolCallId, { name, input: undefined, inputText }))], 3),
+    );
+    h.ingress.onOps(
+      opsFrame('main', [frameOp(toolFrame(toolCallId, { name, input: args, inputText, display }))], 4),
+    );
+    h.ingress.onOps(
+      opsFrame(
+        'main',
+        [frameOp(toolFrame(toolCallId, { name, input: args, inputText, display, progress: { kind: 'stdout', text: 'next' } }))],
+        5,
+      ),
+    );
+
+    const starts = h.events.filter((e) => e.type === 'tool.call.started');
+    expect(starts).toHaveLength(2);
+    expect(starts[0]?.payload).toMatchObject({ toolCallId, name });
+    expect(starts[0]?.payload.display).toBeUndefined();
+    expect(starts[1]?.payload).toMatchObject({ toolCallId, name, args, display });
+  });
+
   it('TodoList 工具帧被抑制（只由 todo.upsert 出计划）', () => {
     const h = makeHarness();
     h.ingress.onReset(resetFrame('main', { meta: { activity: 'idle' } }, 1));

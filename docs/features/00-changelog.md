@@ -1,5 +1,10 @@
 # 更新记录
 
+> 🆕 **2026-11-09 追加（Kimi/KAP 工具卡结构化开卡补全 —— delta 占位帧不再吞正式 started · Agent/Edit 恢复任务卡与编辑卡，纯代码时序 bug，不新增功能条目）**：用户附手机端截图反馈 Kimi 会话中 subagent 与编辑卡消失，Agent/Edit 退化为普通工具行。核对确认属**纯代码时序 bug（实现与既定卡片设计不符）**：KAP 先发 `tool.call.delta`（仅 `inputText`），适配层首帧即开卡并记入 `toolOpened`；随后携带 `args/display` 的正式 `tool.call.started` 因「已开卡」被跳过，`agent_call` / `file_io` 丢失，消息落为 `toolKind: 'other'`。修复：`src/main/engine/kimi/kapTranscriptIngressBase.ts` 新增 `toolEnriched` 状态，允许同一 `toolCallId` 在 delta 占位后由首个结构化 started 补全一次，后续进度帧不重复开卡；reset 同步清账。回归：`kapTranscriptIngress.test.ts` 覆盖 Agent/Edit 的 delta→started→progress 帧序。验证：新用例在旧实现上 2 条转红、修复后通过；Kimi 相关 3 文件 **215 例全绿**；`npm run typecheck`、`git diff --check` 通过；`scope:check` 受并行会话在途改动阻断（本对话提交的 3 个文件均在声明范围）；按契约 417 **未跑全量**。**待用户实测**：重启主进程后新触发的 Agent/Edit 恢复任务卡/编辑卡；已落盘的退化旧消息因原始结构未保存不会自动复原。
+> - **行为口诀**：**「delta 可占位，started 必补全；同 id 只补一次，进度不重开」**。
+>
+> 最后更新：2026-11-09（**Kimi/KAP 工具卡结构化开卡补全** —— delta 占位不再吞正式 started · Agent/Edit 恢复 · 定向 215 例全绿，待用户实测）
+
 > 🆕 **2026-11-09 追加（桌面端输入框放大按钮收敛至底栏工具区 —— 彻底废除右上角悬浮层与微折角 · 根除正文文字遮挡与小框小条反向错位 · 双端一致收口至工具栏，交互设计收口，详见 [index.md](index.md)、[04-features/04-04-composer.md](04-features/04-04-composer.md) 同日条目与契约 507）**：用户实机反馈「桌面端也把放大输入框的按钮放到输入框工具栏吧，现在会盖住文字，而且输入框小的时候那个小条方向也不对」。核对确认属**交互设计收口（双端一致性补齐）**：此前移动端已将卡片内展开按钮彻底下架至底栏工具区，桌面端保留的右上角同心微折角在输入框收缩或紧凑尺寸时弧线视觉朝向反置，且长行文字或第一行末尾会被右上角悬浮圆钮遮挡。落地：
 > - **① 彻底移除右上角悬浮层（`src/renderer/src/components/ComposerExpandShell.tsx`）** —— 移除 `CornerAffordanceArc` 弧线及 `group/corner absolute right-2 top-2` 浮动容器；右上角与卡片内部彻底保持纯净零节点，正文每一行右侧边缘绝对垂直齐平，杜绝任何图层遮挡文字。
 > - **② 迁入底部工具栏左侧控制组末尾（`src/renderer/src/components/Composer.tsx`）** —— `ComposerCornerExpandButton` 移至底栏左侧控制区（Goal 按钮右侧、`flex-1` 弹性占位左侧）；短文态（< 4 行）不显露以保底栏纯净，长文（≥ 4 行）或展开大框态内联浮现 `Maximize2` / `Minimize2`，`onMouseDown` 阻止默认失焦以完整保留光标与选区；点击或 Esc 平滑展开/收起。
