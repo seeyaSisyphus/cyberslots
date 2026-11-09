@@ -132,14 +132,14 @@
   --bg-canvas: #f8f9fa;
   /* 窗口画布（标题栏+侧栏）：比内容区微暗 2.4%，形成轻柔自然的单平面层次 */
   --bg: #ffffff;
-  --bg-panel: #f3f4f6;
-  --bg-hover: #eef0f3;
+  --bg-panel: #f8f9fb;
+  --bg-hover: #f1f3f5;
   --bg-active: #e0e3e7;
   --bg-input: #ffffff;
   --ink: #1f2328;
   --ink-soft: #59636e;
   --ink-faint: #8c959f;
-  --line: #e5e7eb;
+  --line: #e8eaed;
   /* 流光高光端点：纯白肤同策略，对齐主墨色 var(--ink)。 */
   --shimmer-hi: var(--ink);
 }

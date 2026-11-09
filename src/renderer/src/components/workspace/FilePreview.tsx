@@ -2817,7 +2817,7 @@ function NumberedSource({
         if (e.shiftKey) evalSelection();
       }}
     >
-      <div ref={gutterRef} className="pv-gutter-col sticky left-0 z-10 shrink-0 select-none bg-bg-panel pb-2 pt-2 text-right text-ink-faint">
+      <div ref={gutterRef} className="pv-gutter-col sticky left-0 z-10 shrink-0 select-none bg-bg pb-2 pt-2 text-right text-ink-faint">
         {topSpacer > 0 && <div style={{ height: topSpacer }} />}
         {slice.map((r) => {
           if (r.kind === 'fold') {

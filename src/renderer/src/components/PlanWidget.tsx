@@ -38,7 +38,7 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
   const done = plan.entries.filter((e) => e.status === 'completed').length;
 
   return (
-    <div className="group border-b border-line bg-bg-panel">
+    <div className="group border-b border-line bg-bg-panel/60">
       <div className={RAIL_HEADER_ROW}>
         <button
           onClick={() => setOpen(!open)}

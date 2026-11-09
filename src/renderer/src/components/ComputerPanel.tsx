@@ -53,7 +53,7 @@ export default function ComputerPanel({ width }: { width: number }): JSX.Element
   const showOwnerHint = !!ownerId && ownerId !== activeSessionId && (ownerMinsLeft === undefined || ownerMinsLeft > 0);
   const ownerName = ownerId ? (sessions.find((s) => s.id === ownerId)?.title ?? ownerId.slice(0, 8)) : '';
   return (
-    <aside className="panel-in flex min-h-0 shrink-0 flex-col bg-bg-panel" style={{ width }}>
+    <aside className="panel-in flex min-h-0 shrink-0 flex-col bg-bg" style={{ width }}>
       {/* 头部：状态点 + 状态文案 + 启停按钮（starting 时按钮锁死并转品牌 spinner） */}
       <div className="flex shrink-0 items-baseline gap-2 border-b border-line px-3 py-2">
         <Monitor size={14} className="shrink-0 self-center text-accent" />

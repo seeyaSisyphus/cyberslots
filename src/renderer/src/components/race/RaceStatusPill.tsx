@@ -514,7 +514,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
   };
 
   return (
-    <div className="border-b border-line bg-bg-panel">
+    <div className="border-b border-line bg-bg-panel/60">
       <div className="flex items-center gap-2 px-3 py-1.5 text-[12px]">
         <button
           type="button"

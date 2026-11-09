@@ -69,7 +69,7 @@ export default function ContextOverflowRail({
   if (dismissed === signature) return null;
 
   return (
-    <div className="group border-b border-line bg-bg-panel">
+    <div className="group border-b border-line bg-bg-panel/60">
       {/* pr-8 (32px) 为右侧 X 关闭按钮预留绝对定位槽位（与 PlanWidget / ChangesBar 等
           各类行条右侧对齐贯通，勿改）。 */}
       <div className={`${RAIL_HEADER_ROW} gap-2 text-[12px]`}>

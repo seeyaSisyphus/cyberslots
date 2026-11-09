@@ -313,7 +313,7 @@ export default function SearchPanel({ sessionId, roots, width, hidden }: Props):
 
   return (
     // hidden↔visible 切换重播 panel-in 滑入动画（TerminalPanel 同款容器模式）。
-    <div className={`${hidden ? 'hidden' : 'panel-in flex'} min-h-0 shrink-0 flex-col bg-bg-panel`} style={{ width }}>
+    <div className={`${hidden ? 'hidden' : 'panel-in flex'} min-h-0 shrink-0 flex-col bg-bg`} style={{ width }}>
       {/* 查询表单：回车执行；左侧 chevron 展开替换行；Aa / .* 切换大小写与正则；多根时可选范围。 */}
       <div className="flex items-center gap-1.5 border-b border-line px-2.5 py-2">
         <Tip content={t('wspReplaceToggle')}>

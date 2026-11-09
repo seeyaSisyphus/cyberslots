@@ -499,7 +499,7 @@ function DiffRow({ row: r, hasComments, onAddComment, addCommentTitle }: { row: 
   const tint = r.t === 'add' ? 'bg-ok/10' : r.t === 'del' ? 'bg-err/10' : '';
   return (
     <div className={`group flex w-max min-w-full whitespace-pre ${r.t === 'add' ? 'bg-ok/10' : r.t === 'del' ? 'bg-err/10' : ''}`}>
-      <span className="sticky left-0 z-10 flex shrink-0 bg-bg-panel pl-2">
+      <span className="sticky left-0 z-10 flex shrink-0 bg-bg pl-2">
         {tint && <span aria-hidden className={`pointer-events-none absolute inset-0 ${tint}`} />}
         <span className="relative w-9 shrink-0 select-none pr-2 text-right text-ink-faint/70">{r.oldN ?? ''}</span>
         <span className="relative flex w-9 shrink-0 select-none items-center justify-end gap-0.5 pr-1 text-right text-ink-faint/70">
@@ -552,7 +552,7 @@ function DiffPaneRow({
   const n = side === 'before' ? r.oldN : r.newN;
   return (
     <div className={`group flex h-5 w-max min-w-full whitespace-pre ${tint}`}>
-      <span className="sticky left-0 z-10 flex shrink-0 items-center bg-bg-panel pl-2">
+      <span className="sticky left-0 z-10 flex shrink-0 items-center bg-bg pl-2">
         {tint && <span aria-hidden className={`pointer-events-none absolute inset-0 ${tint}`} />}
         <span className="relative w-9 shrink-0 select-none pr-2 text-right text-ink-faint/70">{n ?? ''}</span>
         <span className={`relative w-3 shrink-0 select-none ${r.t === 'add' ? 'text-ok' : r.t === 'del' ? 'text-err' : 'text-transparent'}`}>
