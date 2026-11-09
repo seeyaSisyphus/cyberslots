@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-09 追加（桌面端输入框放大按钮收敛至底栏工具区 —— 彻底废除右上角悬浮层与微折角 · 根除正文文字遮挡与小框小条反向错位 · 双端一致收口至工具栏，交互设计收口，详见 [index.md](index.md)、[04-features/04-04-composer.md](04-features/04-04-composer.md) 同日条目与契约 507）**：用户实机反馈「桌面端也把放大输入框的按钮放到输入框工具栏吧，现在会盖住文字，而且输入框小的时候那个小条方向也不对」。核对确认属**交互设计收口（双端一致性补齐）**：此前移动端已将卡片内展开按钮彻底下架至底栏工具区，桌面端保留的右上角同心微折角在输入框收缩或紧凑尺寸时弧线视觉朝向反置，且长行文字或第一行末尾会被右上角悬浮圆钮遮挡。落地：
+> - **① 彻底移除右上角悬浮层（`src/renderer/src/components/ComposerExpandShell.tsx`）** —— 移除 `CornerAffordanceArc` 弧线及 `group/corner absolute right-2 top-2` 浮动容器；右上角与卡片内部彻底保持纯净零节点，正文每一行右侧边缘绝对垂直齐平，杜绝任何图层遮挡文字。
+> - **② 迁入底部工具栏左侧控制组末尾（`src/renderer/src/components/Composer.tsx`）** —— `ComposerCornerExpandButton` 移至底栏左侧控制区（Goal 按钮右侧、`flex-1` 弹性占位左侧）；短文态（< 4 行）不显露以保底栏纯净，长文（≥ 4 行）或展开大框态内联浮现 `Maximize2` / `Minimize2`，`onMouseDown` 阻止默认失焦以完整保留光标与选区；点击或 Esc 平滑展开/收起。
+> - **关键文件**：`src/renderer/src/components/ComposerExpandShell.tsx`、`src/renderer/src/components/Composer.tsx`、`src/renderer/src/components/Composer.expandCaret.test.tsx`、`docs/agents/ui.md`（契约 507）。
+> - **③ 验证** —— 定向 `npx vitest run src/renderer/src/components/Composer.expandCaret.test.tsx src/shared/composerExpand.test.ts mobile/src/pages/SessionPage.expand.test.tsx` → **3 文件 / 22 例全绿**（覆盖底栏内联渲染、右上角零遮挡、mousedown 防失焦、长文/展开态动态切换）；按契约 203 能红自检验证有效拦截；`oxlint --deny-warnings` 0 警告 0 错误；`arch-budget-guard`（OK，`Composer.tsx` 体量不增）；`hooks-guard`、`git diff --check` 通过；按契约 417 **未跑全量**。**待用户实测**：桌面端输入框输入 1~3 行时右上角与底栏均无干扰；输入达 4 行及以上时底栏左侧工具区浮现 `⤢` 放大按钮，右上角文字完全无遮盖；点击平滑原地上浮放大，按钮就地变为收起图标，首行文字右侧直达边缘零遮挡；再点或按 Esc 平滑收起。
+> - **行为口诀**：**「卡内零遮挡，角标不下凡；收放归底栏，正文畅通展」**。
+>
+> 最后更新：2026-11-09（**桌面端输入框放大按钮收敛至底栏工具区** —— 废除右上角悬浮层与微折角 · 根除正文遮挡与反向错位 · 双端一致收口至工具栏 · 定向 22 例全绿，待用户实测）
+
+
 > 🆕 **2026-11-09 追加（思考行同行预览视觉收口与跨端活动窗交互对齐 —— 彻底移除渐隐遮罩统一干净单行 truncate · 按钮 w-full min-w-0 防溢出 · 展开思考视窗恒定 3 行 · 桌面子代理转录接入统一活动窗，视觉与交互规范收口，方案 A 落地，契约 520 修订，详见 [index.md](index.md)、[04-features/04-03-conversation.md](04-features/04-03-conversation.md) 同日条目与契约 520）**：用户实机反馈思考预览「末尾渐隐遮罩（`TEXT_RIGHT_FADE_MASK`）不好看」：48px 渐隐导致短句（如 `So my "还有 X 处" list`）未达行宽边界即被擦除半截发虚，浅灰字叠加 alpha 衰减对比度塌陷，与 `truncate` 叠加导致半透明省略号糊成灰雾；同时长首段思考撑破内容区宽度、手机端展开思考回挂至 8 行、桌面子代理转录交互未同构。核对确认属**视觉与交互规范收口**。落地：
 > - **① 方案 A：彻底移除渐隐遮罩** —— 移除 `TEXT_RIGHT_FADE_MASK` 在双端 4 处思考预览的遮罩挂载（`ThinkingBlock.tsx`、`ActivityWindow.tsx`、移动端 `ThinkingBlock` / `ThinkRow`），流式与终态统一使用干净实色单行 `min-w-0 flex-1 truncate text-ink-faint`；短句完整清晰不擦字，超宽长句在右缘干脆以 `…` 截断，与工具行视觉规范统一，流式结束时预览区零样式跳变；`TEXT_RIGHT_FADE_MASK` 常量标记 `@deprecated` 留作历史兼容。
 > - **② 容器与按钮定宽约束（`w-full min-w-0`）** —— 双端 `ThinkingBlock` 的 `<button>` 补充 `w-full min-w-0`（根容器补 `min-w-0`），根除 Chromium 下 button 按 fit-content 定宽导致长预览撑破内容区引发横向滚动的缺陷。

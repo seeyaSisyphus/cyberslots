@@ -9,7 +9,7 @@ import { Tip } from './Tip';
 /**
  * ComposerExpandShell — 桌面端输入框「原地上浮」表现层外壳与收放控件族。
  *
- * 将展开/收缩双态的等高占位盒、列内覆盖定位、卡片布局及右上角渐进披露圆钮收口于此，
+ * 将展开/收缩双态的等高占位盒、列内覆盖定位、卡片布局及底栏工具区收放按钮收口于此，
  * 保持 Composer 主组件职责聚焦于草稿与控制条编排。
  */
 export function ComposerExpandShell({
@@ -94,48 +94,18 @@ export function resolveDesktopComposerClasses(opts: {
 }): { imagesRowClass: string; inputClass: string } {
   const imagesRowClass = 'flex flex-wrap gap-2 pb-1 pl-3 pt-3 pr-3';
   // 左右内边距走共享列几何单一真源（`COMPOSER_INPUT_PX` = 16px 视觉切点，契约 111）；
-  // 彻底废除破坏排版的全局 pr-11 让位，正文右边缘全程垂直齐平，右上角按钮悬浮在顶部呼吸留白区。
+  // 彻底废除破坏排版的全局 pr-11 让位，收放按钮统一收敛至底栏工具区，正文右边缘全程垂直齐平。
   const inputHeight = opts.expanded ? 'min-h-0 flex-1' : 'max-h-32';
   const inputClass = `no-scrollbar min-h-[3.25rem] overflow-y-auto pb-1 pt-3 text-body ${COMPOSER_INPUT_PX} ${inputHeight}`;
   return { imagesRowClass, inputClass };
 }
 
-/** 与 24px 外圆角严格同心贴合的极淡微折角线（Corner Affordance 指示线索）。 */
-function CornerAffordanceArc({ className }: { className?: string }): JSX.Element {
-  return (
-    <svg
-      width="14"
-      height="14"
-      viewBox="0 0 14 14"
-      fill="none"
-      xmlns="http://www.w3.org/2000/svg"
-      className={className}
-      aria-hidden="true"
-    >
-      <path
-        d="M 2 12 A 10 10 0 0 1 12 2"
-        stroke="currentColor"
-        strokeWidth="1.25"
-        strokeLinecap="round"
-      />
-      <path
-        d="M 7.5 2 H 12 V 6.5"
-        stroke="currentColor"
-        strokeWidth="1.25"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
-
 /**
- * 桌面端卡片右上角同心微折角与弹性舒展按钮：
- * 1. 短文态（未达 3 行）：完全不渲染（零视觉噪音，避免 Cherry Studio 短文常驻污渍的硬伤）；
- * 2. 长文收缩态：平时贴附于内圆角上方呈现一段极淡的 24px 同心微弧（Corner Affordance）；
- *    鼠标悬停时从微弧弹性萌发/展开为 1:1 正圆毛玻璃圆钮（Maximize2）；移开自动缩回；
- * 3. 展开大框态：正文绝对铺满，默认全隐形，鼠标移向右上角才浮现收起圆钮（Minimize2 / Esc），右侧零空列；
- * 4. 浮于绝对留白安全区，正文零避让、零犬牙交错、右侧垂直线绝对对齐。
+ * 桌面端底栏工具区快捷收放按钮（对齐移动端 MobileComposerBarExpandButton）：
+ * 1. 卡片内部（含右上角）彻底不渲染任何浮动按钮或折角弧线，杜绝遮挡正文或窄框弧线方向错位；
+ * 2. 短文收缩态（未达 4 行）：底栏不显露，保持零视觉噪音（仍可从 + 菜单按需展开）；
+ * 3. 长文收缩态（>= 4 行）或已展开态：在输入框底栏工具条内联浮现收放按钮（Maximize2 / Minimize2），
+ *    mousedown 阻止默认失焦以完整保留编辑框光标与选区。
  */
 export function ComposerCornerExpandButton({
   visible,
@@ -153,46 +123,21 @@ export function ComposerCornerExpandButton({
   const label = expanded ? t('collapse') : t('expandInput');
   const tipContent = expanded ? `${t('collapse')} (Esc)` : t('expandInput');
   return (
-    <div
-      className={`group/corner absolute right-2 top-2 z-10 flex h-7 w-7 items-center justify-center ${
-        expanded
-          ? 'opacity-0 transition-opacity duration-150 group-hover/composer:opacity-100 group-focus-within/composer:opacity-100 hover:!opacity-100'
-          : ''
-      }`}
-    >
-      <Tip content={tipContent}>
-        <button
-          aria-label={label}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={onToggle}
-          className="relative flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:text-ink focus-visible:outline-none"
-        >
-          {!expanded && (
-            <span
-              className="pointer-events-none absolute inset-0 flex items-center justify-center transition-all duration-200 ease-out group-hover/corner:scale-75 group-hover/corner:opacity-0"
-            >
-              <CornerAffordanceArc className="text-ink-faint/60" />
-            </span>
-          )}
-          <span
-            className={`flex h-7 w-7 items-center justify-center rounded-full transition-all duration-200 ease-spring ${
-              expanded
-                ? 'border border-line/60 bg-bg-panel/90 shadow-xs backdrop-blur-xs'
-                : 'border border-transparent group-hover/corner:border-line/60 group-hover/corner:bg-bg-panel/90 group-hover/corner:shadow-xs group-hover/corner:backdrop-blur-xs'
-            }`}
-          >
-            {expanded ? (
-              <Minimize2 size={13.5} />
-            ) : (
-              <Maximize2
-                size={13}
-                className="opacity-0 transition-all duration-200 ease-spring group-hover/corner:scale-100 group-hover/corner:opacity-100 scale-75"
-              />
-            )}
-          </span>
-        </button>
-      </Tip>
-    </div>
+    <Tip content={tipContent}>
+      <button
+        type="button"
+        aria-label={label}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={onToggle}
+        className="flex shrink-0 items-center rounded-full px-2.5 py-1 text-ui text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-[0.98]"
+      >
+        {expanded ? (
+          <Minimize2 size={13} className="shrink-0" />
+        ) : (
+          <Maximize2 size={13} className="shrink-0" />
+        )}
+      </button>
+    </Tip>
   );
 }
 

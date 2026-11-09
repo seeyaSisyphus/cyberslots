@@ -1209,12 +1209,6 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
           />
         }
       >
-          <ComposerCornerExpandButton
-            visible={showCornerToggle}
-            expanded={expanded}
-            archived={archived}
-            onToggle={toggleExpanded}
-          />
           {/* @ 文件补全 — 与斜线菜单同位（仅工作区会话触发；上浮态卡内底栏上方弹出防顶穿标题栏）*/}
           {atOpen && (
             <AtFileMenu
@@ -1380,6 +1374,12 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                 </button>
               </Tip>
             </AnimatedBarItem>
+            <ComposerCornerExpandButton
+              visible={showCornerToggle}
+              expanded={expanded}
+              archived={archived}
+              onToggle={toggleExpanded}
+            />
 
             <div className="flex-1" />
 

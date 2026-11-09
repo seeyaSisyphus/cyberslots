@@ -232,7 +232,7 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
     act(() => h.root.unmount());
   });
 
-  it('超出 3 行浮现右上角快捷放大钮（mousedown 防失焦），发送后自动收起原地上浮态', () => {
+  it('超出 3 行在底栏工具条浮现快捷放大钮（mousedown 防失焦、零右上角遮挡），发送后自动收起原地上浮态', () => {
     useChatStore.setState({ drafts: { [SID]: '1\n2\n3' } } as never);
     const h = mountComposer();
     expect(h.container.querySelector('button[aria-label="展开为大输入框"]')).toBeNull();
@@ -241,28 +241,33 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
     useChatStore.setState({ drafts: { [SID]: '1\n2\n3\n4' } } as never);
     const h2 = mountComposer();
 
-    const cornerExpand = h2.container.querySelector<HTMLButtonElement>('button[aria-label="展开为大输入框"]');
-    expect(cornerExpand, '达到 4 行应浮现右上角快捷放大按钮').not.toBeNull();
+    const barExpand = h2.container.querySelector<HTMLButtonElement>('button[aria-label="展开为大输入框"]');
+    expect(barExpand, '达到 4 行应在底栏工具区浮现快捷放大按钮').not.toBeNull();
+    expect(h2.container.querySelector('.right-2.top-2'), '输入框右上角严禁渲染浮动按钮或折角弧线遮挡文字').toBeNull();
+    const sendBtn = h2.container.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!;
+    expect(barExpand!.parentElement, '放大按钮应与发送按钮同处底栏工具区').toBe(sendBtn.parentElement);
 
     const md = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
     act(() => {
-      cornerExpand!.dispatchEvent(md);
+      barExpand!.dispatchEvent(md);
     });
-    expect(md.defaultPrevented, '右上角按钮 mousedown 应阻止默认失焦').toBe(true);
+    expect(md.defaultPrevented, '底栏放大按钮 mousedown 应阻止默认失焦').toBe(true);
 
-    act(() => cornerExpand!.click());
+    act(() => barExpand!.click());
     expect(isExpanded(h2.container)).toBe(true);
-    expect(h2.container.querySelector('button[aria-label="收起"]')).not.toBeNull();
+    const collapseBtn = h2.container.querySelector<HTMLButtonElement>('button[aria-label="收起"]');
+    expect(collapseBtn).not.toBeNull();
+    expect(collapseBtn!.parentElement, '展开后收起按钮同样位于底栏工具区').toBe(sendBtn.parentElement);
+    expect(h2.container.querySelector('.right-2.top-2'), '展开态右上角同样零浮动按钮遮挡文字').toBeNull();
 
-    const sendBtn = h2.container.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!;
     act(() => sendBtn.click());
     expect(isExpanded(h2.container)).toBe(false);
 
     act(() => h2.root.unmount());
   });
 
-  it('排版层彻底移除 pr-11：全生命周期保持严格对齐的 COMPOSER_INPUT_PX，长文渲染同心微折角而不挤占正文', () => {
-    // 1. 各类状态（无论是否有图片、无论是否展开、无论是否浮现放大角标），inputClass 均零 pr-11 且包含 COMPOSER_INPUT_PX
+  it('排版层彻底移除 pr-11 与右上角角标：全生命周期保持严格对齐的 COMPOSER_INPUT_PX，收放按钮收敛至底栏工具条', () => {
+    // 1. 各类状态（无论是否有图片、无论是否展开、无论是否浮现放大按钮），inputClass 均零 pr-11 且包含 COMPOSER_INPUT_PX
     const c1 = resolveDesktopComposerClasses({ expanded: false, showCornerToggle: false, archived: false, hasImages: false });
     const c2 = resolveDesktopComposerClasses({ expanded: false, showCornerToggle: true, archived: false, hasImages: false });
     const c3 = resolveDesktopComposerClasses({ expanded: true, showCornerToggle: true, archived: false, hasImages: false });
@@ -273,13 +278,13 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
       expect(c.imagesRowClass).not.toContain('pr-11');
     }
 
-    // 2. DOM 实测：达到 4 行浮现右上角按钮，内部挂载与 24px 大圆角同心的微折角 svg
+    // 2. DOM 实测：达到 4 行在底栏渲染 Maximize2 按钮，无右上角绝对定位遮挡层
     useChatStore.setState({ drafts: { [SID]: '1\n2\n3\n4' } } as never);
     const h = mountComposer();
     const btn = h.container.querySelector<HTMLButtonElement>('button[aria-label="展开为大输入框"]')!;
     expect(btn).not.toBeNull();
-    const svg = btn.querySelector('svg');
-    expect(svg, '未展开长文态应渲染与卡片外圆角同心的微折角指示').not.toBeNull();
+    expect(btn.querySelector('svg'), '底栏未展开长文态应直接渲染清晰的 Maximize2 图标').not.toBeNull();
+    expect(h.container.querySelector('.right-2.top-2')).toBeNull();
     const chipInput = h.container.querySelector('[data-composer-input]')!;
     expect(chipInput.className).not.toContain('pr-11');
     expect(chipInput.className).toContain(COMPOSER_INPUT_PX);
