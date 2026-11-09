@@ -169,9 +169,10 @@ $$\text{delay} = \min\left(\text{maxDelayMs}, \text{initialDelayMs} \times \text
 
 自动重试机制确立了四项严格的安全边界红线：
 
-1. **发送队列强阻塞（`canDispatchQueuedNow`）**：
-   - 在重试进行中（`waiting` / `running`）与重试耗尽后（`exhausted`），队列派发判定器 `canDispatchQueuedNow` 均强制返回 `false`；
-   - 严禁在当前任务失败时跳过失败项自动发送队列中的下一条消息，防止产生上下文错乱与级联任务破坏。
+1. **发送队列强阻塞（`queueDispatchBlockReason`）**：
+   - 唯一闸口是 `src/renderer/src/store/queueDispatchDiagnostics.ts` 的 `queueDispatchBlockReason(sessionId)`：返回非 `null` 即阻断，其中重试进行中（渲染层 `phase` 为 `waiting` / `running`）返回 `turn-retry`，耗尽后该条目仍在（`exhausted`）时同样阻断；
+   - 严禁在当前任务失败时跳过失败项自动发送队列中的下一条消息，防止产生上下文错乱与级联任务破坏；
+   - **与续发的关系**（见 6.1）：恢复 / 撤销把重试条目清空后闸口不再返回 `turn-retry`，此时续发是「状态已离开重试链」的结果，不是绕过本条阻断。
 2. **模型隔离与绝对不自动切模型**：
    - 重试过程严格锁定当前会话的 `meta.engine`、`meta.modelId` 与思考深度配置，绝不进行任何自动换模型操作；
    - 避免未授权切换贵模型或降级弱模型破坏输出质量。
@@ -181,14 +182,19 @@ $$\text{delay} = \min\left(\text{maxDelayMs}, \text{initialDelayMs} \times \text
 4. **用户意图最高优先级**：
    - 重试退避期间，用户若手动键入新消息发送，或点击停止按钮、归档会话、关闭会话，自动重试定时器即刻取消，绝不与用户操作发生冲突。
 
-### 6.1 恢复后队列续发（2026-11-09 补齐）
+### 6.1 恢复 / 撤销后队列续发（2026-11-09 补齐，同日审核补漏）
 
-原实现只在 `turn.retry.recovered` 清除重试状态，队列派发依赖后续 `turn.ended` / `session.status` 等事件；Kimi KAP 若回合成功收尾但对应 step 终态帧缺失，重试链会永久停在 `waiting`，`queueDispatchBlockReason` 持续返回 `turn-retry`，等待队列被无声扣留。现约定：
+原实现只在 `turn.retry.recovered` 清除重试状态，队列派发全靠后续某个允许的派发触发点；Kimi KAP 若回合已收尾而对应 step 终态帧缺失，引擎侧链停在 `scheduled`、渲染层条目停在 `waiting`，`queueDispatchBlockReason` 持续返回 `turn-retry`，等待队列被无声扣留（且此后不再有事件来踢）。现约定：
 
-- **引擎侧统一结清**：`KapTranscriptIngressTasks.recoverRetries(agentId, wireTurnId)` 在主 agent 回合 `completed` 时扫描同一 `wireTurnId` 下所有未终结的重试链，逐条发 `turn.retry.recovered` 后再发 `turn.ended`；单步 `recoverRetry` 复用同一 `markRetryRecovered`，`retryByStep` 仅在仍指向该链时删除。
-- **渲染侧恢复即续发**：`chatStore` 收到 `turn.retry.recovered` 清除 `turnRetry` 后，若该会话等待队列非空立即调用 `dispatchNextQueued`；派发仍由 `queueDispatchBlockReason` 统一闸口校验（running / sending / dispatching / background 与用户停止闩锁均照旧拦截并 500ms 重试）。
-- **回归锚点**：`src/main/engine/kimi/kapTranscriptIngress.test.ts` 的「成功回合收尾必须结清仍在 waiting 的 retry」；`src/renderer/src/store/chatStore.retryQueue.test.ts` 的「recovered 后空闲会话自动派发队首且仅一次」「recovered 时仍在运行则不抢发，回合收尾后再发」。
-- **验证**：相关 6 个测试文件 **246/246 全绿**（含上述两文件 38 例）；`npm run typecheck` 全链通过；按契约 417 升级 `npm run test:full`，15618 例通过 / 34 例失败均为任务外模块，不涉及本次重试与队列路径。
+- **引擎侧全终态结清（KAP）**：主 agent 回合进入终态时按状态分流 —— `completed` 走 `recoverRetries(agentId, wireTurnId)`、`cancelled` 走 `cancelRetries(agentId, wireTurnId)`、`failed` 走 `exhaustRetries(agentId, wireTurnId)`，三者都排在 `turn.ended` **之前**；`settleIdleTurns` / `handleRemoved`（回合消失）与 `resetWireProjection` / `resetAll`（投影重建、断线换代）同批结清。回合隔离只按 `chain.wireTurnId` 精确匹配。
+- **一次收尾只上报一条**：`recoverRetries` 同一波只对一条链发 `turn.retry.recovered`，被同 step 新链取代的陈旧链静默置态。逐链上报会让渲染层重复触发派发。
+- **中止不是自愈**：`cancelled` 走 `turn.retry.cancelled`（物化在 `buildKapInternalEvent`），不复用 `recovered` —— 否则错误卡会打出「（已自动恢复）」，把被中断的重试说成自愈。
+- **渲染侧清后按闸口续发**：`turn.retry.recovered` / `turn.retry.cancelled` 清掉条目后，若该会话等待队列非空立即调用 `dispatchNextQueued`；`recovered` 仅在事件 `retryId` 与本条目一致时才清（provider 链与客户端链共用同一个渲染槽，迟到旧链不得清新条目）。真正发不发仍由 6 的单一闸口裁决：`running` / `sending` / `dispatching` / `background` 命中则 500ms 后重试；**用户停止闩锁与归档保护在 `dispatchNextQueued` 前置一次性 `return`，不武装重试定时器**。
+- **出队到发送的在途闩**：`dispatchNextQueued` 出队即 `splice`，但 `sendPromptTo` / `setGoalTo` 要 500ms 后才调用、`sending` 那时才置位。这段窗口内任何重入（一次收尾连来的第二条结算事件、`recovered` 紧跟 `turn.ended`）都会再摘一条，绕开「一次只发一条、等下个回合收尾再发下一条」的串行语义；`queueDispatchArmed` 让窗口内重入判 `in-flight` 直接让位。
+- **回归锚点**（均已验证可失败性，回退对应实现即红）：
+  - `src/main/engine/kimi/kapTranscriptIngress.test.ts`：「成功回合收尾必须结清仍在 waiting 的 retry」「无关回合收尾不得结清其它回合的重试链」「同回合多条重试链只上报一条 recovered」「回合被中止（cancelled）必须撤销等待中的重试链并上报 cancelled」；
+  - `src/renderer/src/store/chatStore.retryQueue.test.ts`：「recovered 后空闲会话自动派发队首且仅一次」「recovered 时仍在运行则不抢发，回合收尾后再发」「同一次收尾连来两条 recovered 只发一条」「回合中止（turn.retry.cancelled）清后同样续发队首」「陈旧链的 recovered 不得清掉更新中的条目」。
+- **验证**：`npx vitest run src/main/engine/kimi/kapTranscriptIngress.test.ts src/renderer/src/store/chatStore.retryQueue.test.ts` → **2 文件 / 46 例全绿**（ingress 41 + retryQueue 5）；`typecheck:node` / `typecheck:web`(tsc 本体) / `typecheck:mobile` / `typecheck:tests` 0 错误；按契约 417 **未跑全量**。
 
 ---
 
@@ -214,7 +220,9 @@ $$\text{delay} = \min\left(\text{maxDelayMs}, \text{initialDelayMs} \times \text
 | `src/preload/index.ts` | 预加载桥 | 暴露 `sessionRetryCancel(sessionId)` 预加载接口 |
 | `src/main/ipc.ts` | 主进程 IPC | 注册 `IPC.sessionRetryCancel` 处理器，桥接 `SessionManager.cancelAutoRetry` |
 | `src/main/engine/SessionManager.ts` | 核心编排 | 接入重试生命周期管理、waiting 期事件绝对隔离、未读状态机守卫（重试中 `unread: false`）、就地取消与中断处理 |
-| `src/renderer/src/store/chatStore.ts` | 状态归约 | 监听重试事件更新错误卡状态、`turnErrorRetryInFlight` 终态未读保真、`canDispatchQueuedNow` 队列阻塞、就地取消方法 |
+| `src/renderer/src/store/chatStore.ts` | 状态归约 | 监听重试事件更新错误卡状态、`turnErrorRetryInFlight` 终态未读保真、`queueDispatchBlockReason` 队列阻塞（2026-11-09 起含 recovered / cancelled 清后续发与 `queueDispatchArmed` 出队在途闩）、就地取消方法 |
+| `src/renderer/src/store/queueDispatchDiagnostics.ts` | 闸口真源 | `queueDispatchBlockReason` 返回阻断原因（含 `turn-retry`）、`in-flight` 派发结局与结构化诊断日志 |
+| `src/main/engine/kimi/kapTranscriptIngressBase.ts` / `kapTranscriptIngressTasks.ts` | 引擎侧结清 | 终态三分解（`recoverRetries` / `cancelRetries` / `exhaustRetries`）、回合消失与投影重建出口同批结清（2026-11-09 补齐） |
 | `src/renderer/src/components/MessageItem.tsx` | UI 交互 | 错误卡重试倒计时、执行中展示、恢复成功标签、耗尽后重试当前任务按钮、「取消」按钮及操作回调 |
 | `src/renderer/src/components/SettingsView.tsx` | 设置面板 | 桌面端通用设置面板新增「错误自动重试」控制区块与说明 |
 | `src/renderer/src/i18n.ts` | 多语言 | 补齐重试中英文文案（`errorRetry*` 系列词条） |
@@ -229,7 +237,10 @@ $$\text{delay} = \min\left(\text{maxDelayMs}, \text{initialDelayMs} \times \text
    - 验证 chatStore 判定：验证 `turnErrorRetryInFlight` 在 waiting/running 返回 true，在 exhausted、已恢复、成功收尾及无重试条目的终态错误下恒返回 false；
 2. **全量静态类型检查**：
    - 运行 `npm run typecheck`（`typecheck:node` 与 `typecheck:web` 双配置 + `hooks-guard`）：100% 编译通过，无类型错误与 Hook 违规；
-3. **交互与场景覆盖验证**：
+3. **重试链结清 × 等待队列（2026-11-09 补齐，含审核补漏）**：
+   - `npx vitest run src/main/engine/kimi/kapTranscriptIngress.test.ts src/renderer/src/store/chatStore.retryQueue.test.ts` → **2 文件 / 46 例全绿**（ingress 41 + retryQueue 5）；
+   - 新增 6 条锚点均验证**可失败性**（回退对应实现即精准转红）：无关回合隔离、多链只上报一条、cancelled 结清与物化、双 recovered 只发一条（在途闩）、cancelled 清后续发、陈旧链不清新条目。
+4. **交互与场景覆盖验证**：
    - 验证网络错误触发自动重试时，会话列表不出现未读红点；
    - 验证等待倒计时与执行中点击「取消」按钮，重试状态即刻停止，定时器安全释放；
    - 验证重试成功后原错误卡展示 `（已自动恢复）`，会话恢复正常交互；

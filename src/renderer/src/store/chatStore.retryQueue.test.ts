@@ -12,10 +12,18 @@ function stubBridge(): void {
   (window as unknown as { cyberslots?: unknown }).cyberslots = bridge;
 }
 
-function seed(status: 'idle' | 'running' = 'idle'): void {
+// 注意：`dispatchNextQueued` 的「已出队待发」闩是**模块级**的（`queueDispatchArmed`）。
+// 凡断言过派发的用例都必须把假时钟推进到 ≥500ms，让那条定时器跑完解闩；
+// 否则 `vi.clearAllTimers()` 会把它留下，后续用例会被误判为在途而永不派发。
+function seed(status: 'idle' | 'running' = 'idle', queueCount = 1): void {
+  const items = Array.from({ length: queueCount }, (_, i) => ({
+    id: `q${i + 1}`,
+    text: i === 0 ? '排队的问题' : `排队的问题${i + 1}`,
+    source: 'user' as const,
+  }));
   useChatStore.setState({
     sessions: [{ id: SID, status, title: 't', engine: 'kimi' } as never],
-    queues: { [SID]: [{ id: 'q1', text: '排队的问题', source: 'user' } as never] },
+    queues: { [SID]: items as never },
     ui: { [SID]: { messages: [], hydrated: true, modes: { planMode: false } } as never },
     turnRetry: {
       [SID]: { retryId: 'r1', turnId: 1, attempt: 1, maxAttempts: 3, phase: 'waiting', message: '503' },
@@ -74,5 +82,38 @@ describe('自动重试恢复后的等待队列', () => {
     expect(queueLen()).toBe(0);
     await vi.advanceTimersByTimeAsync(500);
     expect(sendPromptTo).toHaveBeenCalledTimes(1);
+  });
+
+  it('同一次收尾连来两条 recovered 只发一条：出队到发送的窗口内不得再摘队列', async () => {
+    seed('idle', 2);
+    // 主进程一次回合收尾可能补发多条重试结算（陈旧链），渲染层不得逐条再摘一条排队消息。
+    push({ type: 'turn.retry.recovered', turnId: 1, retryId: 'r1', attempts: 1 });
+    push({ type: 'turn.retry.recovered', turnId: 1, retryId: 'r1', attempts: 1 });
+    expect(queueLen()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(600);
+    expect(sendPromptTo).toHaveBeenCalledTimes(1);
+    expect(queueLen()).toBe(1);
+  });
+
+  it('回合中止（turn.retry.cancelled）清后同样续发队首', async () => {
+    seed();
+    push({ type: 'turn.retry.cancelled', turnId: 1, retryId: 'r1' });
+
+    expect(useChatStore.getState().turnRetry[SID]).toBeUndefined();
+    expect(queueLen()).toBe(0);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(sendPromptTo).toHaveBeenCalledTimes(1);
+    expect(sendPromptTo).toHaveBeenCalledWith(SID, '排队的问题', undefined, undefined, undefined, undefined, 'user');
+  });
+
+  it('陈旧链的 recovered（retryId 不匹配）不得清掉更新中的条目、也不派发', async () => {
+    seed();
+    push({ type: 'turn.retry.recovered', turnId: 1, retryId: 'r0', attempts: 1 });
+
+    expect(useChatStore.getState().turnRetry[SID]?.retryId).toBe('r1');
+    expect(queueLen()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(sendPromptTo).not.toHaveBeenCalled();
   });
 });

@@ -114,6 +114,10 @@ export function buildKapInternalEvent(
         ...(message === undefined ? {} : { message }),
         ...(source === undefined ? {} : { source }),
       };
+    case 'cancelled':
+      // 回合被中止 / 消失时的撤销（不是「重试成功」，不得复用 recovered 语义 ——
+      // 错误卡会因此打出「（已自动恢复）」，把一次被中断的重试说成自愈）。
+      return { type: 'turn.retry.cancelled', turnId, retryId };
     default:
       return undefined;
   }
@@ -142,7 +146,7 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     if (!state) return;
     const proj = this.projection(agentId);
     const meta = snapshot.meta ?? state.meta;
-    if (agentId === MAIN_AGENT_ID) this.projectMeta(agentId, state);
+    this.projectMeta(agentId, state);
     this.seedTodos(agentId, state, snapshot.todos ?? []);
     this.seedInteractions(agentId, snapshot.interactions ?? []);
     this.seedTasks(agentId, state);
@@ -349,6 +353,7 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
       task.detached === undefined ? task.kind !== 'shell' : task.detached === true;
     const ref = proj.parentRefs.get(taskAgentId);
     const title = strOf(task.description) ?? taskId;
+    if (task.kind === 'subagent') this.noteSubagentModel(taskAgentId, task.model);
     this.projectTaskOutputTail(agentId, state, task);
     if (!terminal) {
       if (task.stateReason && prev?.stateReason !== task.stateReason && prev?.spawned) {
@@ -463,7 +468,7 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
       subagentId: taskAgentId,
       ...(ref?.displayName === undefined ? {} : { subagentName: ref.displayName }),
       ...(task.description === undefined ? {} : { description: task.description }),
-      ...(task.model === undefined ? {} : { model: task.model }),
+      ...(view.model === undefined && task.model === undefined ? {} : { model: task.model ?? view.model }),
       ...(ref === undefined ? {} : { parentToolCallId: ref.parentToolCallId }),
       ...(ref?.role === 'member' ? { swarmIndex: ref.order } : {}),
       ...(ref === undefined ? {} : { swarmRole: ref.role, parentFrameAgentId: ref.parentAgentId }),
@@ -560,7 +565,7 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
           ? { error: extra.error ?? (state === 'lost' ? 'lost' : '') }
           : {}),
         ...(usage === undefined ? {} : { usage }),
-        ...(extra.model === undefined ? {} : { model: extra.model }),
+        ...(extra.model === undefined && view.model === undefined ? {} : { model: extra.model ?? view.model }),
         v2: true,
       });
     }
@@ -756,6 +761,8 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
       if (turn.originKind === 'user') continue;
       proj.startedTurns.delete(wireTurnId);
       proj.endedTurns.add(wireTurnId);
+      // 空闲差分收尾同属「回合消失」：不结清重试链，条目会停在 waiting 扣住队列。
+      if (agentId === MAIN_AGENT_ID) this.cancelRetries(agentId, wireTurnId);
       this.emit('turn.ended', {
         agentId,
         turnId: this.ordinal(agentId, wireTurnId),
@@ -779,6 +786,8 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
       if (!started) continue;
       proj.startedTurns.delete(wireTurnId);
       proj.endedTurns.add(wireTurnId);
+      // 引擎侧回合被移除（归档/清理）也是「回合消失」，重试链一并撤销。
+      if (agentId === MAIN_AGENT_ID) this.cancelRetries(agentId, wireTurnId);
       this.emit('turn.ended', {
         agentId,
         turnId: this.ordinal(agentId, wireTurnId),
@@ -972,10 +981,46 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
 
   protected override recoverRetries(agentId: string, wireTurnId: string): void {
     const proj = this.projection(agentId);
+    // **同一波只上报一条**：渲染层每会话只持一条重试条目，逐链补发会让它重复派发队列
+    //（出队到真正发送有 500ms 窗口）。被同 step 新链取代的陈旧链静默置态即可。
+    let notified = false;
     for (const chain of proj.retries.values()) {
       if (chain.wireTurnId !== wireTurnId) continue;
-      if (chain.phase === 'recovered' || chain.phase === 'exhausted') continue;
+      if (chain.phase !== 'scheduled' && chain.phase !== 'started') continue;
+      const current = proj.retryByStep.get(chain.stepId) === chain.retryId;
+      if (notified || !current) {
+        chain.phase = 'recovered';
+        chain.emitted.add('recovered');
+        if (current) proj.retryByStep.delete(chain.stepId);
+        continue;
+      }
       this.markRetryRecovered(agentId, proj, chain);
+      notified = true;
+    }
+  }
+
+  /** 回合被中止 / 回合消失 / 投影重建：未终结的重试链统一撤销并向渲染层上报一次。 */
+  protected override cancelRetries(agentId: string, wireTurnId?: string): void {
+    if (agentId !== MAIN_AGENT_ID) return;
+    const proj = this.projection(agentId);
+    let notified = false;
+    const settled = new Set<string>();
+    for (const chain of proj.retries.values()) {
+      if (wireTurnId !== undefined && chain.wireTurnId !== wireTurnId) continue;
+      if (chain.phase !== 'scheduled' && chain.phase !== 'started') continue;
+      chain.phase = 'cancelled';
+      chain.emitted.add('cancelled');
+      settled.add(chain.retryId);
+      if (notified) continue; // 同 recoverRetries：一波只上报一条
+      notified = true;
+      this.emit('turn.retry', {
+        turnId: this.ensureTurnLocal(agentId, chain.wireTurnId),
+        retryId: chain.retryId,
+        phase: 'cancelled',
+      });
+    }
+    for (const [stepId, retryId] of [...proj.retryByStep]) {
+      if (settled.has(retryId)) proj.retryByStep.delete(stepId);
     }
   }
 

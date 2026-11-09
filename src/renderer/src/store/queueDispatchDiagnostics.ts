@@ -20,7 +20,14 @@ export type QueueDispatchBlockReason =
   | 'undoing'
   | 'turn-retry'
   | 'background';
-export type QueueDispatchOutcome = 'empty' | 'steering' | 'user-stopped' | 'archived' | 'blocked' | 'dispatch';
+export type QueueDispatchOutcome =
+  | 'empty'
+  | 'steering'
+  | 'user-stopped'
+  | 'archived'
+  | 'in-flight'
+  | 'blocked'
+  | 'dispatch';
 
 interface QueueDispatchGateState {
   hasSession: boolean;

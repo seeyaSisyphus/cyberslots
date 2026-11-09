@@ -1126,6 +1126,11 @@ const cancelWatchdogs = new Map<string, ReturnType<typeof setTimeout>>();
 /** dispatchNextQueued 的空闲重试定时器（sessionId → timer）：队列已就绪但会话
  *  仍 sending/dispatching 时保留队首，等待这些瞬态结束再补发。 */
 const queueDispatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/** 「已出队、尚未真正发送」窗口（sessionId）。出队即 splice，但 `sendPromptTo` 要
+ *  500ms 后才调用、`sending` 那时才置位；这段状态仍空闲的窗口里，任何同拍的第二次
+ *  派发触发都会再摘一条，绕开串行语义。出队置位、该定时器内发送前解除（同一同步块
+ *  紧接着置 `sending`，无 await 空窗）。 */
+const queueDispatchArmed = new Set<string>();
 /** 每会话最近一次 turn.started 的回合号：用于识别迟到的旧回合 turn.ended
  *  （background 自发回合的 local turnId 可能小于当前回合），避免旧收尾
  *  把新回合的活动行锁进终态。
@@ -5579,6 +5584,9 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       return;
     }
     case 'turn.retry.recovered': {
+      // 只清本链：provider 链与客户端链共用同一个渲染槽，迟到旧链不得清新条目。
+      const cur = get().turnRetry[sessionId];
+      if (cur && cur.retryId !== event.retryId) return;
       set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
       if (get().queues[sessionId]?.length) dispatchNextQueued(get, set, sessionId);
       return;
@@ -5601,7 +5609,10 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       return;
     }
     case 'turn.retry.cancelled': {
+      // 回合被中止 / 消失（归档、resync 重建）：与 recovered 同款「清后派发」，
+      // 否则清理晚于 turn.ended 时队列没人踢。是否真发仍由 dispatchNextQueued 裁决。
       set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
+      if (get().queues[sessionId]?.length) dispatchNextQueued(get, set, sessionId);
       return;
     }
     case 'turn.ended': {
@@ -5899,6 +5910,11 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string, opts?: { 
     logQueueDispatchDecision(get, sessionId, queue.length === 0 ? 'empty' : 'steering', diagnostic);
     return;
   }
+  // 在途窗口内的重入一律让位：不武装重试定时器，在途那条发出后由它的回合收尾再续。
+  if (queueDispatchArmed.has(sessionId)) {
+    logQueueDispatchDecision(get, sessionId, 'in-flight', diagnostic);
+    return;
+  }
   // 用户停止闩锁：本会话刚被用户中止过 → 不自动派发排队消息（保留在队列里，
   // 由用户自行删除、或在下一个回合起跑后再续发）。设在**单点**是刻意的 ——
   // 队列派发有 9 个调用点（turn.ended / session.dispatching 结束 / background
@@ -5930,6 +5946,7 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string, opts?: { 
   }
   logQueueDispatchDecision(get, sessionId, 'dispatch', diagnostic);
   const [next] = queue.splice(idx, 1);
+  queueDispatchArmed.add(sessionId);
   set((s) => ({ queues: { ...s.queues, [sessionId]: queue } }));
   scheduleOutboxPersist(get);
   // 手机端桥接信号：队列行随快照消失到气泡经历史落账之间有空窗（手机只剩
@@ -5951,6 +5968,7 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string, opts?: { 
     /* 推送失败静默：空窗不补气泡，回显经 refetch 落账（旧行为） */
   }
   setTimeout(() => {
+    queueDispatchArmed.delete(sessionId);
     if (next!.goal) {
       void get().setGoalTo(sessionId, next!.text, next!.attachments);
       return;
