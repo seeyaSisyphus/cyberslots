@@ -226,6 +226,14 @@
   floating 状态下采用 `left: 24, right: 24, bottom: 20, maxHeight: 'calc(100% - 28px)'`，水平与垂直物理贴合列几何与切点；落定态与收缩态清空内联尺寸，窗口与右侧面板缩放保持 0ms 瞬时跟随。
 - **独立毛玻璃遮罩层与层叠安全**：
   将 `backdrop-blur` 从 slot 容器剥离至同级独立的 `[data-composer-backdrop]` 节点，动画期仅对合成透明度 `opacity` 做淡入淡出（0 ↔ 1），避免逐帧缩放引发模糊纹理高频重光栅（契约 462）；严格控制层级关系（移动端遮罩 `z-10`、卡片 `z-20`；桌面端遮罩 `z-20`、卡片 `z-30`），严禁使用无效 Tailwind 类（如 `z-25`）导致卡片退化为 `z-index: auto` 被遮罩反骑覆盖造成全屏模糊（BP-UI-011）。
+- **收起落定高度原子交接与布局树防重构（根除动画结束瞬间闪烁）**：
+  真实 Chromium 逐帧探针揭示收起落定瞬间闪烁的深层根因：
+  1. 原生 `transitionend` / `timer` 回调内触发的 `settle()` 提前清空 `slotEl.style.height = ''`，而 React 18 将 `setVisualPhase('collapsed')` 延迟至下一微/宏任务提交；在这 1 个真实绘制帧内，卡片仍处于 `data-composer-floating="1"`（样式为 `flex: 1 1 0%; min-height: 0; max-height: none`），高度变为 auto 导致长文本输入框瞬间撑开至全高（+68px 暴涨）或单行输入框瞬间塌缩（-16px 跌落），下一帧 React 移除 floating 时才恢复约束造成剧烈闪烁；
+  2. 卡片外框在 floating 切回 collapsed 时从 `flex flex-col` 退回 `display: block`，触发 Blink `ReattachLayoutTree` 销毁并重建整个编辑容器布局树。
+  根治方案：
+  1. `settle()` 在过渡结束瞬间保持目标像素高度不变（`slotEl.style.height = `${settledTargetH}px``），待 React 提交 `phase === 'collapsed'` 移除 floating 的同一帧内，由 `useLayoutEffect` 同步原子清空 `style.height = ''`，实现 0 帧过渡缝隙；
+  2. `ComposerExpandShell` 卡片外框在收缩态恒定保持 `flex flex-col`，消除布局树重建，实现稳态落定零闪烁；
+  3. 收起落定通过 `composer-collapsed` 事件同步补测软折行超阈值信号，消除动画期冻结导致的状态漂移。
 
 ### 3. 文字全宽零缩进排版与双端收放按钮收敛至底栏工具区（契约 507）
 用户早期指出「右上角放大按钮在输入框里独占一列，改变了文字本来的右侧边界，留下空空的一列」以及「不是长文时第一二行右侧没对齐」；后续在实机体验中进一步指出「桌面端把放大输入框按钮也放到工具栏吧，现在右上角会盖住文字，而且输入框较小时小条方向也不对」。

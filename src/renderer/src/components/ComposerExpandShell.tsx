@@ -65,7 +65,7 @@ export function ComposerExpandShell({
           className={
             floating
               ? 'group/composer absolute z-30 mx-auto flex min-h-0 max-w-3xl flex-col rounded-modal border border-line/70 bg-bg-input shadow-sm'
-              : 'group/composer relative rounded-modal border border-line/70 bg-bg-input shadow-sm'
+              : 'group/composer relative flex flex-col rounded-modal border border-line/70 bg-bg-input shadow-sm'
           }
           style={
             floating

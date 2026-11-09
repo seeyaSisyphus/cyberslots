@@ -329,6 +329,7 @@ export function useMobileComposerFloatMotion(
     void slotEl.offsetHeight;
 
     let settled = false;
+    let settledTargetH = toHeight;
     let rafA: number | undefined;
     let rafB: number | undefined;
     let timer: number | undefined;
@@ -345,7 +346,10 @@ export function useMobileComposerFloatMotion(
       ro?.disconnect();
       slotEl.removeEventListener('transitionend', onEnd);
       slotEl.style.transition = '';
-      slotEl.style.height = isExpanding ? `${toHeight}px` : '';
+      // 收起与展开落定瞬间均维持当前目标像素高度（settledTargetH），
+      // 严禁在 React 提交 phase='collapsed' 移除 data-composer-floating='1' 之前抢先清空 height=''，
+      // 待上方 phase==='collapsed' 的 useLayoutEffect 在移除 floating 的同一帧原子清空 height=''。
+      slotEl.style.height = `${settledTargetH}px`;
       if (backdropEl) {
         backdropEl.style.transition = '';
         backdropEl.style.opacity = toOpacity;
@@ -380,6 +384,7 @@ export function useMobileComposerFloatMotion(
               ? liveHostH
               : toHeight
           : toHeight;
+        settledTargetH = liveTargetH;
         const liveDur = computeComposerExpandDurationMs(liveTargetH - fromHeight, isExpanding) || durationMs;
         slotEl.style.transition = `height ${liveDur}ms ${COMPOSER_EXPAND_EASE}`;
         slotEl.style.height = `${liveTargetH}px`;
@@ -393,6 +398,7 @@ export function useMobileComposerFloatMotion(
             if (settled) return;
             const curHostH = hostEl.clientHeight;
             if (curHostH > 0 && curHostH >= lastHostH - 20) {
+              settledTargetH = curHostH;
               slotEl.style.height = `${curHostH}px`;
               clearTimeout(timer);
               timer = window.setTimeout(settle, liveDur + 80);
@@ -409,6 +415,7 @@ export function useMobileComposerFloatMotion(
             const nextH = hostEl.clientHeight;
             if (nextH <= 0 || nextH === lastHostH) return;
             lastHostH = nextH;
+            settledTargetH = nextH;
             clearTimeout(kbFallbackTimer);
             const curCardH = slotEl.getBoundingClientRect().height;
             // 若软键盘瞬时弹出时卡片高度尚未超过新顶缘，直接平滑收敛到 nextH；

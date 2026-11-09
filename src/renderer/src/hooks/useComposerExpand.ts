@@ -95,7 +95,14 @@ export function useComposerExpand({
   // 收缩态下实时更新软折行超阈值信号；上浮/收起动画期与展开态冻结测量，避免打断高度插值。
   useLayoutEffect(() => {
     if (expanded) return;
-    if (slotRef.current?.dataset.composerFloating === '1') return;
+    const slotEl = slotRef.current;
+    if (slotEl?.dataset.composerFloating === '1') {
+      const syncOnCollapsed = (): void => {
+        setScrollOverflow(readOverflowRef.current?.() ?? false);
+      };
+      slotEl.addEventListener('composer-collapsed', syncOnCollapsed, { once: true });
+      return () => slotEl.removeEventListener('composer-collapsed', syncOnCollapsed);
+    }
     const over = readOverflowRef.current?.() ?? false;
     setScrollOverflow(over);
   }, [text, expanded]);
@@ -193,6 +200,9 @@ export function useComposerFloatMotion(
         backdropEl.style.transition = '';
         backdropEl.style.opacity = '0';
       }
+      if (prevPhase !== 'collapsed') {
+        slotEl.dispatchEvent(new Event('composer-collapsed'));
+      }
       return;
     }
     if (phase === 'expanded') {
@@ -281,6 +291,7 @@ export function useComposerFloatMotion(
     void slotEl.offsetHeight;
 
     let settled = false;
+    let settledTargetH = toHeight;
     let rafId: number | undefined;
     let timer: number | undefined;
 
@@ -292,7 +303,13 @@ export function useComposerFloatMotion(
       ro?.disconnect();
       slotEl.removeEventListener('transitionend', onEnd);
       slotEl.style.transition = '';
-      slotEl.style.height = isExpanding ? `${toHeight}px` : '';
+      // 收起与展开落定瞬间均维持当前目标像素高度（settledTargetH），
+      // 严禁在 React 异步提交 phase='collapsed' 移除 data-composer-floating='1' 之前抢先清空 height=''：
+      // 否则在 transitionend/setTimeout 与 React MessageChannel 提交之间的渲染帧内，
+      // 卡片仍带 data-composer-floating='1'（[data-composer-input] 为 flex:1; max-height:none; min-height:0），
+      // 提前清空 height='' 会导致多行文本瞬间撑开至全高或单行文本瞬间塌缩，下一帧再弹回造成收起结束闪烁；
+      // 待 React 同步提交 phase==='collapsed' 时，由上方 useLayoutEffect 在移除 floating 的同一帧原子清空 height=''。
+      slotEl.style.height = `${settledTargetH}px`;
       if (backdropEl) {
         backdropEl.style.transition = '';
         backdropEl.style.opacity = toOpacity;
@@ -313,6 +330,7 @@ export function useComposerFloatMotion(
       const liveTargetH = isExpanding
         ? Math.max(fromHeight, liveHostH - DESKTOP_FLOAT_INSET_Y)
         : toHeight;
+      settledTargetH = liveTargetH;
       slotEl.style.transition = `height ${durationMs}ms ${ease}`;
       slotEl.style.height = `${liveTargetH}px`;
       if (backdropEl) {
@@ -327,7 +345,10 @@ export function useComposerFloatMotion(
         ? new ResizeObserver(() => {
             if (rafId !== undefined || settled) return;
             const nextH = hostEl.clientHeight - DESKTOP_FLOAT_INSET_Y;
-            if (nextH > 0) slotEl.style.height = `${nextH}px`;
+            if (nextH > 0) {
+              settledTargetH = nextH;
+              slotEl.style.height = `${nextH}px`;
+            }
           })
         : null;
     return () => {

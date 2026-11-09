@@ -416,14 +416,32 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
       fireHeightEnd();
       expect(slot.dataset.composerPhase).toBe('expanded');
 
-      // 5. 再次收起并播完动画 → 回落 collapsed 静态文档流，TopRails 未发生重挂载，单实例不重建
+      // 5. 再次收起并播完动画 → transitionend 落定瞬间（React 提交 collapsed 前）必须锁住 132px 防单帧闪烁，提交后原子清空 height 并保持 flex-col 布局树稳定
       hostHeight = 620;
+      expect(slot.className, '收缩态卡片应保持 flex-col 避免收起结束重建布局树').toContain('flex-col');
       act(() => h.container.querySelector<HTMLButtonElement>('button[aria-label="收起"]')!.click());
       expect(slot.dataset.composerPhase).toBe('collapsing');
       flushDoubleRaf();
+      let settleFrameHeight: string | undefined;
+      let settleFrameFloating: string | undefined;
+      slot.addEventListener(
+        'transitionend',
+        () => {
+          settleFrameHeight = slot.style.height;
+          settleFrameFloating = slot.dataset.composerFloating;
+        },
+        { once: true },
+      );
       fireHeightEnd();
+      expect(settleFrameFloating, 'transitionend 同步回调期 React 尚未卸载 floating').toBe('1');
+      expect(
+        settleFrameHeight,
+        '收起 transitionend 落定瞬间（floating 尚未卸载前）严禁提前清空 height 导致多行文本撑开闪烁',
+      ).toBe('132px');
       expect(slot.dataset.composerPhase).toBe('collapsed');
       expect(slot.dataset.composerFloating).toBeUndefined();
+      expect(slot.style.height, 'React 提交 collapsed 卸载 floating 的同一帧原子清空内联 height').toBe('');
+      expect(slot.className).toContain('flex-col');
       expect(h.container.querySelector('[data-composer-backdrop]')).toBeNull();
       expect(frame.firstElementChild, '收起完成后 TopRails 仍是同一 DOM 实例（零重播闪烁）').toBe(railBefore);
       expect(inputEl(h.container)).toBe(editor);
