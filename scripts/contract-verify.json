@@ -334,6 +334,48 @@
         "mobile/src/pages/SessionPage.tsx"
       ]
     },
+    "516": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/pages/RacePage.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/pages/RacePage.tsx"
+      ]
+    },
+    "517": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/pages/RacePage.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/pages/RacePage.tsx"
+      ]
+    },
+    "518": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/race/RaceOrchestrator.roleTune.test.ts",
+        "mobile/src/components/RaceTuneSheet.test.tsx",
+        "src/renderer/src/components/race/RaceRoleRows.test.tsx"
+      ],
+      "owner": [
+        "src/main/race/RaceOrchestrator.ts",
+        "mobile/src/components/RaceTuneSheet.tsx",
+        "src/renderer/src/components/race/RaceRoleRows.tsx",
+        "src/renderer/src/components/race/RaceSetup.tsx"
+      ]
+    },
+    "519": {
+      "kind": "process",
+      "verify": [
+        "scripts/agents-md.mjs"
+      ],
+      "owner": [
+        "AGENTS.md",
+        "docs/agents/INDEX.md"
+      ]
+    },
     "520": {
       "kind": "invariant",
       "verify": [
@@ -361,6 +403,19 @@
         "src/main/engine/kimi/kapTranscriptIngressTasks.ts",
         "src/renderer/src/store/chatStore.ts",
         "src/renderer/src/store/queueDispatchDiagnostics.ts"
+      ]
+    },
+    "523": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/kimi/KimiKapAdapter.test.ts",
+        "src/main/engine/kimi/kapTranscriptIngress.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/kimi/kapSubagentHistory.ts",
+        "src/main/engine/kimi/KimiKapAdapter.ts",
+        "src/main/engine/kimi/kapTranscriptIngressBase.ts",
+        "src/main/engine/kimi/kapTranscriptIngressTasks.ts"
       ]
     }
   }

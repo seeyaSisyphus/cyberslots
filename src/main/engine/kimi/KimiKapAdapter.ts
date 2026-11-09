@@ -170,6 +170,8 @@ const SUBAGENT_LIFECYCLE_TYPES = new Set([
   // 引擎的**第三个终态**（events-zod 的 subagentCancelledEventSchema）：漏收会让
   // 被取消的子代理卡永远停在 in_progress（实测已落 compatAudit unknown-event）。
   'subagent.cancelled',
+  // 开卡后才拿到的子代理模型（旧版引擎的 spawned/task 不带 model，只有子 agent 自己的 meta 带）。
+  'subagent.model.updated',
 ]);
 
 /** 已知且刻意不渲染的 KAP 事件 — 不进兼容审计（不是协议漂移）。 */
@@ -239,6 +241,8 @@ interface SubagentView {
   title: string;
   /** 子代理自报模型（spawned 帧的 `model`）—— 子代理用量按模型分账用。 */
   model?: string;
+  /** 塔 worker 档案名（`content.subagent` 整对象随帧覆盖，补发 model 时须带上以免擦掉）。 */
+  agentType?: string;
   /** 已因「事件流确证丢失」收过 canceled 帧（`cancelOpenSubagentCards` 的幂等位）。 */
   cancelled?: boolean;
   /** 已并入回合统计的逐步 usage 条数 — >0 时终态 cumulative usage 不重复并入（防双计）。 */
@@ -367,8 +371,8 @@ export class KimiKapAdapter implements EngineAdapter {
    *  也要补全 turn 生命周期，否则 UI 状态装死（同 CodexAdapter 的教训）。 */
   private bgTurn: { engineTurnId: number; localTurn: number } | undefined;
   /** 手动 compact 的合成回合（compaction.* 事件无 turn 边界）。 */
-  private resetCompactCompletion: { turnId: number; cardId: string } | undefined;
   private compactTurn: number | undefined;
+  private resetCompactCompletion: { turnId: number; cardId: string } | undefined;
   /** 压缩卡的合成 id —— **每次压缩唯一**（见 toolCard.syntheticCardId），按回合键控：
    *  起跑/完成/取消帧共享同一 id 配对，换回合自动重新取号。
    *  为什么不能用常量 `kap-compact-turn`：消息折叠只按 toolCallId 认卡（跨回合配对是
@@ -2224,8 +2228,8 @@ export class KimiKapAdapter implements EngineAdapter {
 
     switch (type) {
       case 'turn.started': {
-        this.resetCompactCompletion = undefined;
         if (!fromMain) return;
+        this.resetCompactCompletion = undefined;
         // 我方发起的回合（prompt / skill 激活）：补记引擎回合 id。
         if (this.active) {
           // ⚠ 只认主 agent 的边界：turn.started 整帧丢失时 mainAgentId 尚未习得，
@@ -2571,8 +2575,8 @@ export class KimiKapAdapter implements EngineAdapter {
         }
         return;
       }
-        this.resetCompactCompletion = undefined;
       case 'compaction.started': {
+        this.resetCompactCompletion = undefined;
         if (this.compactTurn === undefined && !this.active && !this.bgTurn) {
           // compact 与 goal 续跑同属自发回合族（stopReason='background' 收尾）——
           // 同样认领一个待接续结果（护 0，见 turn.started 分支注释）。
@@ -2599,9 +2603,9 @@ export class KimiKapAdapter implements EngineAdapter {
         const r = (p.result ?? {}) as Json;
         const before = Number(r.tokensBefore ?? 0);
         const after = Number(r.tokensAfter ?? 0);
+        const size = this.lastCtx?.size;
         const resetCompletion = this.resetCompactCompletion;
         this.resetCompactCompletion = undefined;
-        const size = this.lastCtx?.size;
         if (this.compactTurn !== undefined) {
           // 同 id 合并刷新「正在压缩…」行 — 见 compaction.started 的 transcript 注释。
           const t = formatCompactionTitle(before, after, size, false);
@@ -2639,9 +2643,9 @@ export class KimiKapAdapter implements EngineAdapter {
         return;
       }
       case 'compaction.blocked':
+      case 'compaction.cancelled': {
         const fromReset = p.cause === 'transcript-reset';
         this.resetCompactCompletion = undefined;
-      case 'compaction.cancelled': {
         if (this.compactTurn !== undefined) {
           const localTurn = this.compactTurn;
           const cardId = this.compactCardIdFor();
@@ -2779,6 +2783,7 @@ export class KimiKapAdapter implements EngineAdapter {
         // 子代理模型（spawned 帧自报）——子代理的 token 按它分账；缺席时由统计侧
         // 残差规则归到行模型，绝不丢账。
         ...(p.model == null ? {} : { model: String(p.model) }),
+        ...(rawName === TOWER_WORKER_PROFILE ? { agentType: rawName } : {}),
         stream: new SubagentStream({
           emit: (frame) => this.emitSubagentProgress(toolCallId, frame),
         }),
@@ -2824,6 +2829,20 @@ export class KimiKapAdapter implements EngineAdapter {
     const view = this.subagents.get(id);
     if (!view) return;
     if (type === 'subagent.started') return; // spawned 已开卡
+    if (type === 'subagent.model.updated') {
+      const model = p.model == null ? '' : String(p.model);
+      if (!model || view.model === model) return;
+      view.model = model;
+      const card = buildToolCard({
+        turnId,
+        toolCallId: view.toolCallId,
+        content: buildToolContent({
+          subagent: { model, ...(view.agentType === undefined ? {} : { agentType: view.agentType }) },
+        }),
+      });
+      if (card) this.emit(card);
+      return;
+    }
     if (type === 'subagent.suspended') {
       view.stream.setLine(`${L('已挂起：', 'Suspended: ')}${String(p.reason ?? '')}`, { force: true });
       return;
@@ -3104,6 +3123,7 @@ export class KimiKapAdapter implements EngineAdapter {
     }
     return this.compactCardId.id;
   }
+
   private emitCompactCard(input: {
     turnId: number;
     toolCallId: string;
@@ -3123,7 +3143,6 @@ export class KimiKapAdapter implements EngineAdapter {
       this.emit({ type: 'session.status', status: 'idle' });
     }
   }
-
 
   private async refreshStatus(): Promise<void> {
     const s = await this.api<Json>('GET', `/sessions/${this.sessionId}/status`);

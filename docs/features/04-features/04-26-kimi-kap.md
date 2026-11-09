@@ -234,6 +234,27 @@
 
 **行为口诀**：**「成功收卡带答案，裸事件才算取消；已答的卡不许再翻成已跳过」**。
 
+## 2026-11-10 收口（子代理模型名补显与历史补种超时防过程流空白）
+
+**用户反馈**：手机端截图显示，Kimi 派生的 Plan / Explore 子代理卡标题仅展示类型与徽标，标签旁缺失模型名；点击展开卡片后，弹窗内仅显示任务书，中间执行过程流全空。
+
+**根因（功能设计遗漏）**：
+1. **模型名展示遗漏**：生产环境安装的 Kimi CLI 2.5.0 在 `subagent.spawned` 与任务帧中均未提供 `model` 字段（仅 upstream 开发源码在任务帧携带）。该版引擎中子代理模型通过子 Agent 自身发出的 `agent.status.updated`（`meta.agent.model`）上报，而 `KapTranscriptIngress` 此前对非主 Agent 状态全量丢弃，导致卡片无法取得模型信息。
+2. **过程流永久空白遗漏**：子代理开卡时通过 `KapSubagentHistory.seed()` 调用 REST 接口拉取历史，历史就绪（`markHistoryReady`）前实时过程事件全部积压在 live 缓冲队列。若 REST 请求挂起卡死（缺少超时），live 缓冲达到 2000 条上限后丢弃头部帧（产生 `subagent-history-buffer-overflow`），且永远无法触发 `flushBuffer` 放行实时流，造成展开弹窗永久空白。
+
+**改法**：
+- **① 子代理模型多源补显与动态更新（`kapTranscriptIngressBase.ts` / `kapTranscriptIngressTasks.ts` / `KimiKapAdapter.ts`）**：`KapTranscriptIngress` 从子 Agent 自身 `meta.agent.model` 与 task 中提取模型；开卡前先到的随 `subagent.spawned` 带出，开卡后到的补发 `subagent.model.updated` 事件；`KimiKapAdapter` 订阅该事件并通过 `buildToolCard` 更新 `content.subagent.model`，同时保留已有 `agentType` 等元数据。
+- **② 单页 REST 历史拉取 15s 硬超时（`kapSubagentHistory.ts`）**：增加 `HISTORY_PAGE_TIMEOUT_MS = 15_000` 超时保护，超时后在卡内流注入提示通知「子代理历史读取失败，live 流继续」（不干扰主界面）并记录 `subagent-history-failed` 兼容审计；`finally` 保证必调 `markHistoryReady` 放行 live 实时流，杜绝无限卡死。
+- **③ 契约沉淀**：新增契约 523（子代理历史补种超时与模型跨代自愈契约），绑定真实测试用例。
+
+**回归锚点**：
+- `src/main/engine/kimi/KimiKapAdapter.test.ts`：新增 `子代理 model 开卡后才到（subagent.model.updated）：补发 content.subagent.model 且不擦类别` 与 `子代理历史补种：单页 REST 卡死超时后按失败处理并放行 live（markHistoryReady 必达）`；
+- `src/main/engine/kimi/kapTranscriptIngress.test.ts`：新增 `旧版引擎 task/spawned 不带 model：子 agent 自身 meta.agent.model 补显`（覆盖开卡前随 spawned 带出、开卡后补发更新两种时序）。
+
+**验证**：`npx vitest run src/main/engine/kimi/KimiKapAdapter.test.ts -t "子代理"` 32/32 全绿；`npx vitest run src/main/engine/kimi/kapTranscriptIngress.test.ts -t "旧版引擎 task/spawned 不带 model"` 2/2 全绿；`agents-md sync/check` 与 `contract-verify` 全绿；按契约 417 未跑全量。**待用户实测**：Kimi 引擎派发子代理后，卡片标签旁展示模型名；点开弹窗可正常滚动查看执行过程流。
+
+**行为口诀**：**「子代模型随帧补，超时放行保实时；开卡前后皆有账，过程不堵字不空」**。
+
 ## ⏳ kimi 升级时必查清单（挂账项）
 
 > 以下各项**当前实现已按现有引擎能力定稿**，属上游行为/字段所限的降级或语义差异；**每次 kimi-code 升级时必须逐条复核**，上游变化即可摘除并改走新行为。

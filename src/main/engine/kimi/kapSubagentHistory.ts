@@ -47,11 +47,26 @@ export interface KapSubagentHistoryHost {
   markHistoryReady(agentId: string): void;
   audit(kind: string, summary: KapAuditSummary): void;
   sessionId(): string;
+  /** 单页 REST 超时（缺省 `HISTORY_PAGE_TIMEOUT_MS`；测试注入用）。 */
+  pageTimeoutMs?: number;
 }
 
 const MAX_HISTORY_PAGES = 5;
 const MAX_HISTORY_TURNS = 500;
 const MAX_HISTORY_BYTES = 8 * 1024 * 1024;
+/** 单页超时：补种期间 live 帧都在缓冲里（并有 2000 条上限会丢头部），REST 卡死会让子代理过程流
+ *  一直空白。超时按失败处理（提示 + 放行 live），迟到的响应被丢弃，不会乱序混入。 */
+export const HISTORY_PAGE_TIMEOUT_MS = 15_000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`history page timeout ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
 
 export class KapSubagentHistory {
   constructor(private readonly host: KapSubagentHistoryHost) {}
@@ -73,7 +88,10 @@ export class KapSubagentHistory {
         const query =
           `agent_id=${encodeURIComponent(agentId)}&page_size=100` +
           (beforeTurn === undefined ? '' : `&before_turn=${encodeURIComponent(beforeTurn)}`);
-        const data = await this.host.api('GET', `/sessions/${this.host.sessionId()}/transcript?${query}`);
+        const data = await withTimeout(
+          this.host.api('GET', `/sessions/${this.host.sessionId()}/transcript?${query}`),
+          this.host.pageTimeoutMs ?? HISTORY_PAGE_TIMEOUT_MS,
+        );
         const items = Array.isArray(data.items) ? (data.items as Json[]) : [];
         for (const turn of items) {
           turns += 1;

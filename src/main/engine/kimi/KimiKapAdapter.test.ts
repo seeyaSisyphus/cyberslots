@@ -348,8 +348,8 @@ describe('KimiKapAdapter 压缩卡 id 唯一性（常量 id 撞号回归）', ()
     expect(all).toHaveLength(2);
     // 取消帧就地刷新同一张卡（toolKind 走 'other' 是既有语义：不落在压缩完成态上）。
     expect(all[1]!.id).toBe(started[0]!.id);
-    expect(all[1]!.title).toBe('上下文压缩未执行（引擎端取消）');
     expect(all[1]!.toolKind).toBe('other');
+    expect(all[1]!.title).toBe('上下文压缩未执行（引擎端取消）');
   });
 });
 const agentCallDisplay = { kind: 'agent_call', agent_name: 'explore', prompt: '去调查' };
@@ -400,6 +400,24 @@ describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
     expect(card[0]!.content).toMatchObject({ taskPrompt: '去调查', taskPromptTruncated: false });
     // 类别徽标数据源 = display.agent_name。
     expect(card[0]!.content?.subagent?.agentType).toBe('explore');
+    await adapter.dispose();
+  });
+
+  it('子代理 model 开卡后才到（subagent.model.updated）：补发 content.subagent.model 且不擦类别', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', { toolCallId: 'tc-1', name: 'Agent', display: agentCallDisplay });
+    as.onEvent('subagent.spawned', {
+      subagentId: 'sa-1',
+      subagentName: 'explore',
+      description: '调查',
+      parentToolCallId: 'tc-1',
+      runInBackground: false,
+    });
+    expect(upserts(events).some((e) => e.content?.subagent?.model !== undefined)).toBe(false);
+    as.onEvent('subagent.model.updated', { subagentId: 'sa-1', model: 'k3-pro' });
+    as.onEvent('subagent.model.updated', { subagentId: 'sa-1', model: 'k3-pro' });
+    const withModel = upserts(events).filter((e) => e.toolCallId === 'tc-1' && e.content?.subagent?.model === 'k3-pro');
+    expect(withModel).toHaveLength(1);
     await adapter.dispose();
   });
 
@@ -3871,6 +3889,7 @@ describe('KimiKapAdapter 对账/状态/收卡/reset 差分（B4/B5/B6/B7/B8）',
       });
       await vi.advanceTimersByTimeAsync(2_100);
       expect(events.some((e) => e.type === 'turn.ended' && e.backgroundKind === 'compact')).toBe(true);
+      expect((as as unknown as { compactTurn?: number }).compactTurn).toBeUndefined();
       const unknown = events.find(
         (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert' && e.title?.includes('上下文压缩') === true,
       );
@@ -3886,7 +3905,6 @@ describe('KimiKapAdapter 对账/状态/收卡/reset 差分（B4/B5/B6/B7/B8）',
       expect(completed[0]).toMatchObject({ toolCallId: unknown!.toolCallId, status: 'completed' });
       expect(completed[0]!.title).toContain('已压缩上下文');
       expect(events.filter((e) => e.type === 'turn.ended' && e.backgroundKind === 'compact')).toHaveLength(endCount);
-      expect((as as unknown as { compactTurn?: number }).compactTurn).toBeUndefined();
       await adapter.dispose();
     } finally {
       vi.useRealTimers();
@@ -4165,6 +4183,35 @@ describe('子代理历史补种 / 公开面 parity（A-04 / A-02）', () => {
     expect(entries.some((e) => e.kind === 'tool_result' && e.output === 'ok')).toBe(true);
     expect(notices.some((n) => n.includes('更早的子代理历史'))).toBe(true);
     expect(audits).toContain('subagent-history-capped');
+  });
+
+  it('子代理历史补种：单页 REST 卡死超时后按失败处理并放行 live（markHistoryReady 必达）', async () => {
+    const notices: string[] = [];
+    const audits: string[] = [];
+    let ready = 0;
+    const history = new KapSubagentHistory({
+      getView: () => ({
+        stream: {
+          pushText: () => undefined,
+          pushNotice: () => undefined,
+          setLine: () => undefined,
+          pushToolCall: () => undefined,
+          pushToolResult: () => undefined,
+        },
+      }),
+      api: () => new Promise<Record<string, unknown>>(() => undefined),
+      pushNotice: (_v, text) => notices.push(text),
+      markHistoryReady: () => {
+        ready += 1;
+      },
+      audit: (kind) => audits.push(kind),
+      sessionId: () => 'sess-1',
+      pageTimeoutMs: 20,
+    });
+    await history.seed('child-1');
+    expect(ready).toBe(1);
+    expect(audits).toContain('subagent-history-failed');
+    expect(notices.some((n) => n.includes('子代理历史读取失败') || n.includes('Subagent history read failed'))).toBe(true);
   });
 
   it('A-02：真实 KapTranscriptStore 与 FakeTranscriptStore 公开面 parity（七方法）', () => {
