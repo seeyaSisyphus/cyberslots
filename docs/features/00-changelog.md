@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-09 追加（Kimi/KAP 自动压缩被空闲兜底误判为引擎取消 —— 会话 idle 2 秒不再伪造 cancelled · 投影重置改报结果未知 · 迟到 completed 同卡回填，纯代码 bug（违反契约 307「兜底只向漏收容错」与 349「压缩卡不得冒认状态」），不新增功能条目）**：用户附手机端截图反馈「为何压缩还先显示个上下文压缩未执行」。核对消息库确认：截图中的「上下文压缩未执行（引擎端取消）」是上一轮自动压缩留下的卡，下面「正在压缩上下文…」是本次手动压缩；前者由客户端空闲兜底生成，并非本次引擎拒绝。根因是 KAP 在普通回合结束时把 transcript `activity` 标为 `idle`（即使自动压缩仍在运行），适配器又把 `compactionActive` 纳入 2 秒空闲收尾，超时即合成 `compaction.cancelled`，且所有取消共用「引擎端取消」文案；每次压缩使用新卡 id，旧取消卡因此与下一次进行卡并存。
+> - **① 去掉伪取消（`src/main/engine/kimi/kapTranscriptIngressTasks.ts` / `src/main/engine/kimi/kapTranscriptIngressBase.ts`）** —— `settleIdleTurns` 不再收尾 `compactionActive`，`projectMeta` 也不再因压缩在跑而启动空闲宽限；压缩只由引擎真实 `completed` / `blocked` / `cancelled` 或 transcript 重置收尾。
+> - **② 区分真实取消与本地重置（`src/main/engine/kimi/KimiKapAdapter.ts`）** —— transcript 重置合成取消时携带 `cause: 'transcript-reset'`，卡面改为「上下文压缩结果未知（会话投影已重置）」；真实引擎取消仍保持「上下文压缩未执行（引擎端取消）」原文。重置时保留原卡 id，迟到 `completed` 到达后按同一卡回填成功，不重复结束合成回合。
+> - **③ 压缩卡收尾去重** —— 抽出 `emitCompactCard` / `finishCompactTurn`，起跑、完成、取消与迟到回填共用同一卡面构造和回合收尾口径。
+> - **关键文件**：`src/main/engine/kimi/KimiKapAdapter.ts`、`src/main/engine/kimi/KimiKapAdapter.test.ts`、`src/main/engine/kimi/kapTranscriptIngressBase.ts`、`src/main/engine/kimi/kapTranscriptIngressTasks.ts`。
+> - **④ 验证** —— 新增两条回归（自动压缩 idle 超 2 秒不得伪取消且完成同卡收尾 / reset 缺失结局只报未知且迟到 completed 回填原卡）在旧实现上均先转红；最终 `npx vitest run src/main/engine/kimi/KimiKapAdapter.test.ts src/main/engine/kimi/kapTranscriptIngress.test.ts` → **2 文件 / 215 例全绿**；`typecheck:node` / `typecheck:mobile` / `typecheck:tests` 与 web TypeScript 本体通过，agents-md / notes / deps / engine-literals / contract-verify / test-policy 门禁通过。完整 `npm run typecheck` 仍被同文件并行会话改动导致的 `arch-budget-guard` 超线阻断；`npm run lint` 被任务外 `mobile/src/components/SessionToolbar.tsx` 未使用变量阻断。按契约 417 **未跑全量**。**待用户实测（须重启应用）**：普通回合结束后自动压缩持续超过 2 秒时，只应看到「正在压缩上下文…」并最终成功，不再先冒「引擎端取消」；已落盘的旧取消卡不会自动删除。
+> - **行为口诀**：**「idle 不等于压缩结束，取消只认引擎；重置只报未知，迟到完成回填」**。
+>
+> 最后更新：2026-11-09（**Kimi/KAP 自动压缩误取消修复** —— idle 2 秒不伪造 cancelled · 重置只报结果未知 · 迟到 completed 回填原卡 · 定向 215 例全绿，待用户实测）
+
 > 🆕 **2026-11-09 追加（思考结束后收拢行外预览 —— 落幕后不再向外泄漏思考片段 · 折叠指示箭头紧随 Thought for Xs 状态 · 完整正文按需展开，功能设计遗漏与交互体验收口，契约 520 修订 / 契约 15，详见 [index.md](index.md)、[04-features/04-03-conversation.md](04-features/04-03-conversation.md) 同日条目与契约 520）**：用户实测附手机端截图反馈「thought for 51.5s右边那段，思考结束后就无需再把思考过程展示到外面了」：此前设计在思考落幕后保留「首行微摘要」，导致思考结束后行外仍挂着 raw 思考片段（如 `User asks "..."` 或思考起点句），既增加视觉噪声，又因占位导致折叠箭头右推产生视觉漂移。核对确认属**功能设计遗漏 / 交互体验收口**。落地：
 > - **① 思考落幕行外预览收拢（`src/shared/thinkingPreview.ts`）** —— `thinkingPreview(text, streaming)` 在 `!streaming`（思考已结束/落幕）时直接返回空字符串 `''`。仅在流式进行中（`streaming: true`）保留段落首行步进与在写短句兜底预览；思考结束后行外自动收起预览槽位，外露仅保留干净的 `Thought for Xs`。
 > - **② 折叠箭头紧随状态文案（契约 15 对齐）** —— 行外预览槽位收拢后，双端折叠指示箭头（`chevR`/`chevD`）自然紧挨在 `Thought for Xs` 文本之后（`gap-2`），杜绝原先预览槽位 `flex-1` 将箭头推至视口最右边缘产生视觉断层。

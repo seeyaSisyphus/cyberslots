@@ -838,7 +838,7 @@ export abstract class KapTranscriptIngressBase {
       if (proj.resetCompactionDue !== undefined && proj.resetCompactionDue <= now) {
         proj.resetCompactionDue = undefined;
         proj.compactionActive = false;
-        this.emit('compaction.cancelled', {});
+        this.emit('compaction.cancelled', { cause: 'transcript-reset' });
       }
       for (const [taskId, lost] of [...proj.lostTasks]) {
         if (lost.dueAt > now) continue;
@@ -1182,7 +1182,7 @@ export abstract class KapTranscriptIngressBase {
       const hasNonUserLive = [...proj.startedTurns.values()].some(
         (turn) => turn.originKind !== 'user',
       );
-      if (hasNonUserLive || proj.compactionActive) proj.idleGraceAt = this.now() + IDLE_SETTLE_GRACE_MS;
+      if (hasNonUserLive) proj.idleGraceAt = this.now() + IDLE_SETTLE_GRACE_MS;
     }
   }
 

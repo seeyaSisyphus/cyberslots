@@ -367,6 +367,7 @@ export class KimiKapAdapter implements EngineAdapter {
    *  也要补全 turn 生命周期，否则 UI 状态装死（同 CodexAdapter 的教训）。 */
   private bgTurn: { engineTurnId: number; localTurn: number } | undefined;
   /** 手动 compact 的合成回合（compaction.* 事件无 turn 边界）。 */
+  private resetCompactCompletion: { turnId: number; cardId: string } | undefined;
   private compactTurn: number | undefined;
   /** 压缩卡的合成 id —— **每次压缩唯一**（见 toolCard.syntheticCardId），按回合键控：
    *  起跑/完成/取消帧共享同一 id 配对，换回合自动重新取号。
@@ -2222,6 +2223,7 @@ export class KimiKapAdapter implements EngineAdapter {
 
     switch (type) {
       case 'turn.started': {
+        this.resetCompactCompletion = undefined;
         if (!fromMain) return;
         // 我方发起的回合（prompt / skill 激活）：补记引擎回合 id。
         if (this.active) {
@@ -2568,6 +2570,7 @@ export class KimiKapAdapter implements EngineAdapter {
         }
         return;
       }
+        this.resetCompactCompletion = undefined;
       case 'compaction.started': {
         if (this.compactTurn === undefined && !this.active && !this.bgTurn) {
           // compact 与 goal 续跑同属自发回合族（stopReason='background' 收尾）——
@@ -2581,17 +2584,13 @@ export class KimiKapAdapter implements EngineAdapter {
           // 进度反馈走完成态工具行而非 text.delta：正文会触发 trackTurnText
           // 懒重置，压缩回合若插在赛马两次交接之间会把 transcript 洗成压缩
           // 提示文本；completed 态不进重置分支，完成时同 id 合并刷新标题。
-          const card = buildToolCard(
-            {
-              turnId: this.compactTurn,
-              toolCallId: this.compactCardIdFor(),
-              title: L('正在压缩上下文…', 'Compacting context…'),
-              toolKind: 'compact',
-              status: 'in_progress',
-            },
-            { cwd: this.opts.cwd },
-          );
-          if (card) this.emit(card);
+          this.emitCompactCard({
+            turnId: this.compactTurn,
+            toolCallId: this.compactCardIdFor(),
+            title: L('正在压缩上下文…', 'Compacting context…'),
+            toolKind: 'compact',
+            status: 'in_progress',
+          });
         }
         return;
       }
@@ -2599,73 +2598,63 @@ export class KimiKapAdapter implements EngineAdapter {
         const r = (p.result ?? {}) as Json;
         const before = Number(r.tokensBefore ?? 0);
         const after = Number(r.tokensAfter ?? 0);
+        const resetCompletion = this.resetCompactCompletion;
+        this.resetCompactCompletion = undefined;
         const size = this.lastCtx?.size;
         if (this.compactTurn !== undefined) {
           // 同 id 合并刷新「正在压缩…」行 — 见 compaction.started 的 transcript 注释。
           const t = formatCompactionTitle(before, after, size, false);
-          const card = buildToolCard(
-            {
-              turnId: this.compactTurn,
-              toolCallId: this.compactCardIdFor(),
-              title: L(t.zh, t.en),
-              toolKind: 'compact',
-              status: 'completed',
-            },
-            { cwd: this.opts.cwd },
-          );
-          if (card) this.emit(card);
-          this.emit({ type: 'turn.ended', turnId: this.compactTurn, stopReason: 'background', backgroundKind: 'compact', backgroundPending: this.hasBackgroundPending() });
-          this.compactTurn = undefined;
-          // （id 按回合键控，无需手工复位）
-          // 合成回合收尾：同清在途转录节流定时器。
-          this.cancelSubagentCoalescers();
-          if (!this.active && !this.bgTurn && !this.terminatedByEngine) {
-            this.emit({ type: 'session.status', status: 'idle' });
-          }
+          this.emitCompactCard({
+            turnId: this.compactTurn,
+            toolCallId: this.compactCardIdFor(),
+            title: L(t.zh, t.en),
+            toolKind: 'compact',
+            status: 'completed',
+          });
+          this.finishCompactTurn(this.compactTurn);
+        } else if (resetCompletion && !this.active && !this.bgTurn) {
+          const t = formatCompactionTitle(before, after, size, false);
+          this.emitCompactCard({
+            turnId: resetCompletion.turnId,
+            toolCallId: resetCompletion.cardId,
+            title: L(t.zh, t.en),
+            toolKind: 'compact',
+            status: 'completed',
+          });
         } else if (this.active) {
           // 引擎内部压缩（活跃回合内发生，无合成回合）：完成态工具行提示 ——
           // completed 不进 trackTurnText 重置分支，赛马 transcript 无损；
           // 进行中状态不发（in_progress 会触发重置）。
           const t = formatCompactionTitle(before, after, size, true);
-          const card = buildToolCard(
-            {
-              turnId: this.turnId,
-              toolCallId: syntheticCardId('kap-compact'),
-              title: L(t.zh, t.en),
-              toolKind: 'compact',
-              status: 'completed',
-            },
-            { cwd: this.opts.cwd },
-          );
-          if (card) this.emit(card);
+          this.emitCompactCard({
+            turnId: this.turnId,
+            toolCallId: syntheticCardId('kap-compact'),
+            title: L(t.zh, t.en),
+            toolKind: 'compact',
+            status: 'completed',
+          });
         }
         void this.refreshStatus().catch(() => undefined);
         return;
       }
       case 'compaction.blocked':
+        const fromReset = p.cause === 'transcript-reset';
+        this.resetCompactCompletion = undefined;
       case 'compaction.cancelled': {
         if (this.compactTurn !== undefined) {
-          // 压缩未执行/被取消：按 background 收尾（'cancelled' 会被 chatStore
-          // 当「用户点停止」抑制队列派发 —— 引擎端取消不该背这个语义）。
-          const card = buildToolCard(
-            {
-              turnId: this.compactTurn,
-              toolCallId: this.compactCardIdFor(),
-              title: L('上下文压缩未执行（引擎端取消）', 'Context compaction was not performed (cancelled engine-side)'),
-              toolKind: 'other',
-              status: 'completed',
-            },
-            { cwd: this.opts.cwd },
-          );
-          if (card) this.emit(card);
-          this.emit({ type: 'turn.ended', turnId: this.compactTurn, stopReason: 'background', backgroundKind: 'compact', backgroundPending: this.hasBackgroundPending() });
-          this.compactTurn = undefined;
-          // （id 按回合键控，无需手工复位）
-          // 合成回合收尾：同清在途转录节流定时器。
-          this.cancelSubagentCoalescers();
-          if (!this.active && !this.bgTurn && !this.terminatedByEngine) {
-            this.emit({ type: 'session.status', status: 'idle' });
-          }
+          const localTurn = this.compactTurn;
+          const cardId = this.compactCardIdFor();
+          if (fromReset) this.resetCompactCompletion = { turnId: localTurn, cardId };
+          this.emitCompactCard({
+            turnId: localTurn,
+            toolCallId: cardId,
+            title: fromReset
+              ? L('上下文压缩结果未知（会话投影已重置）', 'Context compaction outcome unknown (session projection reset)')
+              : L('上下文压缩未执行（引擎端取消）', 'Context compaction was not performed (cancelled engine-side)'),
+            toolKind: 'other',
+            status: 'completed',
+          });
+          this.finishCompactTurn(localTurn);
         } else if (type === 'compaction.blocked') {
           // 无合成回合（多因回合进行中）：手动压缩竞态下原本毫无反馈 —— 显性化。
           this.emit({ type: 'error', source: 'engine', message: L('压缩未执行：引擎正忙或上下文不足', 'Compaction not performed: engine busy or insufficient context') });
@@ -3114,6 +3103,26 @@ export class KimiKapAdapter implements EngineAdapter {
     }
     return this.compactCardId.id;
   }
+  private emitCompactCard(input: {
+    turnId: number;
+    toolCallId: string;
+    title: string;
+    toolKind: 'compact' | 'other';
+    status: 'in_progress' | 'completed';
+  }): void {
+    const card = buildToolCard(input, { cwd: this.opts.cwd });
+    if (card) this.emit(card);
+  }
+
+  private finishCompactTurn(turnId: number): void {
+    this.emit({ type: 'turn.ended', turnId, stopReason: 'background', backgroundKind: 'compact', backgroundPending: this.hasBackgroundPending() });
+    this.compactTurn = undefined;
+    this.cancelSubagentCoalescers();
+    if (!this.active && !this.bgTurn && !this.terminatedByEngine) {
+      this.emit({ type: 'session.status', status: 'idle' });
+    }
+  }
+
 
   private async refreshStatus(): Promise<void> {
     const s = await this.api<Json>('GET', `/sessions/${this.sessionId}/status`);

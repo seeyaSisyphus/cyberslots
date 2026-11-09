@@ -752,10 +752,6 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
 
   protected override settleIdleTurns(agentId: string): void {
     const proj = this.projection(agentId);
-    if (proj.compactionActive) {
-      proj.compactionActive = false;
-      this.emit('compaction.cancelled', {});
-    }
     for (const [wireTurnId, turn] of [...proj.startedTurns]) {
       if (turn.originKind === 'user') continue;
       proj.startedTurns.delete(wireTurnId);
