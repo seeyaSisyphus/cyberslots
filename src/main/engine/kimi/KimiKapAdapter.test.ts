@@ -348,6 +348,7 @@ describe('KimiKapAdapter 压缩卡 id 唯一性（常量 id 撞号回归）', ()
     expect(all).toHaveLength(2);
     // 取消帧就地刷新同一张卡（toolKind 走 'other' 是既有语义：不落在压缩完成态上）。
     expect(all[1]!.id).toBe(started[0]!.id);
+    expect(all[1]!.title).toBe('上下文压缩未执行（引擎端取消）');
     expect(all[1]!.toolKind).toBe('other');
   });
 });
@@ -3803,21 +3804,58 @@ describe('KimiKapAdapter 对账/状态/收卡/reset 差分（B4/B5/B6/B7/B8）',
     }
   });
 
-  it('B7：reset 前 compaction live → 2s 后 compaction.cancelled（compactTurn 收尾）', async () => {
+  it('普通回合 idle 后自动压缩仍在跑：2s 不得合成取消，完成回执同卡收尾', async () => {
     vi.useFakeTimers();
     try {
       const { adapter, as, events } = makeV2Adapter();
-      as.onWsMessage({
-        type: 'transcript.ops',
-        session_id: 'sess-1',
-        seq: 1,
-        payload: {
+      const sendOps = (seq: number, ops: Json[]): void =>
+        as.onWsMessage({
           type: 'transcript.ops',
-          agent_id: 'main',
-          seq: 1,
-          ops: [{ op: 'marker.upsert', item: { kind: 'marker', markerId: 'cmp-1', marker: 'compaction', payload: { phase: 'started' } } }],
-        },
-      });
+          session_id: 'sess-1',
+          seq,
+          payload: { type: 'transcript.ops', agent_id: 'main', seq, ops },
+        });
+      sendOps(1, [
+        { op: 'marker.upsert', item: { kind: 'marker', markerId: 'cmp-live', marker: 'compaction', payload: { phase: 'started' } } },
+      ]);
+      const started = events.find(
+        (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert' && e.toolKind === 'compact',
+      );
+      expect(started?.status).toBe('in_progress');
+      sendOps(2, [{ op: 'meta.merge', meta: { activity: 'idle' } }]);
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(events.some((e) => e.type === 'tool.upsert' && e.title?.includes('引擎端取消'))).toBe(false);
+      expect((as as unknown as { compactTurn?: number }).compactTurn).toBeDefined();
+      sendOps(3, [
+        { op: 'marker.upsert', item: { kind: 'marker', markerId: 'cmp-done', marker: 'compaction', payload: { phase: 'completed', result: { tokensBefore: 827_000, tokensAfter: 49_600 } } } },
+      ]);
+      const completed = events.filter(
+        (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert' && e.toolKind === 'compact',
+      );
+      expect(completed).toHaveLength(2);
+      expect(completed[1]).toMatchObject({ toolCallId: started!.toolCallId, status: 'completed' });
+      expect(completed[1]!.title).toContain('已压缩上下文');
+      expect((as as unknown as { compactTurn?: number }).compactTurn).toBeUndefined();
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('B7：reset 缺失压缩结局只报结果未知；迟到 completed 仍收尾原卡', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeV2Adapter();
+      const sendOps = (seq: number, ops: Json[]): void =>
+        as.onWsMessage({
+          type: 'transcript.ops',
+          session_id: 'sess-1',
+          seq,
+          payload: { type: 'transcript.ops', agent_id: 'main', seq, ops },
+        });
+      sendOps(1, [
+        { op: 'marker.upsert', item: { kind: 'marker', markerId: 'cmp-1', marker: 'compaction', payload: { phase: 'started' } } },
+      ]);
       expect((as as unknown as { compactTurn?: number }).compactTurn).toBeDefined();
       events.length = 0;
       as.onWsMessage({
@@ -3833,6 +3871,21 @@ describe('KimiKapAdapter 对账/状态/收卡/reset 差分（B4/B5/B6/B7/B8）',
       });
       await vi.advanceTimersByTimeAsync(2_100);
       expect(events.some((e) => e.type === 'turn.ended' && e.backgroundKind === 'compact')).toBe(true);
+      const unknown = events.find(
+        (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert' && e.title?.includes('上下文压缩') === true,
+      );
+      expect(unknown?.title).toBe('上下文压缩结果未知（会话投影已重置）');
+      const endCount = events.filter((e) => e.type === 'turn.ended' && e.backgroundKind === 'compact').length;
+      sendOps(3, [
+        { op: 'marker.upsert', item: { kind: 'marker', markerId: 'cmp-2', marker: 'compaction', payload: { phase: 'completed', result: { tokensBefore: 827_000, tokensAfter: 49_600 } } } },
+      ]);
+      const completed = events.filter(
+        (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert' && e.toolKind === 'compact',
+      );
+      expect(completed).toHaveLength(1);
+      expect(completed[0]).toMatchObject({ toolCallId: unknown!.toolCallId, status: 'completed' });
+      expect(completed[0]!.title).toContain('已压缩上下文');
+      expect(events.filter((e) => e.type === 'turn.ended' && e.backgroundKind === 'compact')).toHaveLength(endCount);
       expect((as as unknown as { compactTurn?: number }).compactTurn).toBeUndefined();
       await adapter.dispose();
     } finally {

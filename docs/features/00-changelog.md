@@ -1,18 +1,38 @@
 # 更新记录
 
+> 🆕 **2026-11-09 追加（Kimi/KAP 自动压缩被空闲兜底误判为引擎取消 —— 会话 idle 2 秒不再伪造 cancelled · 投影重置改报结果未知 · 迟到 completed 同卡回填，纯代码 bug（违反契约 307「兜底只向漏收容错」与 349「压缩卡不得冒认状态」），不新增功能条目）**：用户附手机端截图反馈「为何压缩还先显示个上下文压缩未执行」。核对消息库确认：截图中的「上下文压缩未执行（引擎端取消）」是上一轮自动压缩留下的卡，下面「正在压缩上下文…」是本次手动压缩；前者由客户端空闲兜底生成，并非本次引擎拒绝。根因是 KAP 在普通回合结束时把 transcript `activity` 标为 `idle`（即使自动压缩仍在运行），适配器又把 `compactionActive` 纳入 2 秒空闲收尾，超时即合成 `compaction.cancelled`，且所有取消共用「引擎端取消」文案；每次压缩使用新卡 id，旧取消卡因此与下一次进行卡并存。
+> - **① 去掉伪取消（`src/main/engine/kimi/kapTranscriptIngressTasks.ts` / `src/main/engine/kimi/kapTranscriptIngressBase.ts`）** —— `settleIdleTurns` 不再收尾 `compactionActive`，`projectMeta` 也不再因压缩在跑而启动空闲宽限；压缩只由引擎真实 `completed` / `blocked` / `cancelled` 或 transcript 重置收尾。
+> - **② 区分真实取消与本地重置（`src/main/engine/kimi/KimiKapAdapter.ts`）** —— transcript 重置合成取消时携带 `cause: 'transcript-reset'`，卡面改为「上下文压缩结果未知（会话投影已重置）」；真实引擎取消仍保持「上下文压缩未执行（引擎端取消）」原文。重置时保留原卡 id，迟到 `completed` 到达后按同一卡回填成功，不重复结束合成回合。
+> - **③ 压缩卡收尾去重** —— 抽出 `emitCompactCard` / `finishCompactTurn`，起跑、完成、取消与迟到回填共用同一卡面构造和回合收尾口径。
+> - **关键文件**：`src/main/engine/kimi/KimiKapAdapter.ts`、`src/main/engine/kimi/KimiKapAdapter.test.ts`、`src/main/engine/kimi/kapTranscriptIngressBase.ts`、`src/main/engine/kimi/kapTranscriptIngressTasks.ts`。
+> - **④ 验证** —— 新增两条回归（自动压缩 idle 超 2 秒不得伪取消且完成同卡收尾 / reset 缺失结局只报未知且迟到 completed 回填原卡）在旧实现上均先转红；最终 `npx vitest run src/main/engine/kimi/KimiKapAdapter.test.ts src/main/engine/kimi/kapTranscriptIngress.test.ts` → **2 文件 / 215 例全绿**；`typecheck:node` / `typecheck:mobile` / `typecheck:tests` 与 web TypeScript 本体通过，agents-md / notes / deps / engine-literals / contract-verify / test-policy 门禁通过。完整 `npm run typecheck` 仍被同文件并行会话改动导致的 `arch-budget-guard` 超线阻断；`npm run lint` 被任务外 `mobile/src/components/SessionToolbar.tsx` 未使用变量阻断。按契约 417 **未跑全量**。**待用户实测（须重启应用）**：普通回合结束后自动压缩持续超过 2 秒时，只应看到「正在压缩上下文…」并最终成功，不再先冒「引擎端取消」；已落盘的旧取消卡不会自动删除。
+> - **行为口诀**：**「idle 不等于压缩结束，取消只认引擎；重置只报未知，迟到完成回填」**。
+>
+> 最后更新：2026-11-09（**Kimi/KAP 自动压缩误取消修复** —— idle 2 秒不伪造 cancelled · 重置只报结果未知 · 迟到 completed 回填原卡 · 定向 215 例全绿，待用户实测）
+
+> 🆕 **2026-11-09 追加（思考结束后收拢行外预览 —— 落幕后不再向外泄漏思考片段 · 折叠指示箭头紧随 Thought for Xs 状态 · 完整正文按需展开，功能设计遗漏与交互体验收口，契约 520 修订 / 契约 15，详见 [index.md](index.md)、[04-features/04-03-conversation.md](04-features/04-03-conversation.md) 同日条目与契约 520）**：用户实测附手机端截图反馈「thought for 51.5s右边那段，思考结束后就无需再把思考过程展示到外面了」：此前设计在思考落幕后保留「首行微摘要」，导致思考结束后行外仍挂着 raw 思考片段（如 `User asks "..."` 或思考起点句），既增加视觉噪声，又因占位导致折叠箭头右推产生视觉漂移。核对确认属**功能设计遗漏 / 交互体验收口**。落地：
+> - **① 思考落幕行外预览收拢（`src/shared/thinkingPreview.ts`）** —— `thinkingPreview(text, streaming)` 在 `!streaming`（思考已结束/落幕）时直接返回空字符串 `''`。仅在流式进行中（`streaming: true`）保留段落首行步进与在写短句兜底预览；思考结束后行外自动收起预览槽位，外露仅保留干净的 `Thought for Xs`。
+> - **② 折叠箭头紧随状态文案（契约 15 对齐）** —— 行外预览槽位收拢后，双端折叠指示箭头（`chevR`/`chevD`）自然紧挨在 `Thought for Xs` 文本之后（`gap-2`），杜绝原先预览槽位 `flex-1` 将箭头推至视口最右边缘产生视觉断层。
+> - **③ 完整思考正文按需展开保持不变** —— 用户点击单行即可展开 `ThinkingRevealWindow` 查看完整推导正文；展开后不随流式生命周期自动收起，阅读体验平滑连贯。
+> - **关键文件**：`src/shared/thinkingPreview.ts`、`src/shared/thinkingPreview.test.ts`、`src/renderer/src/components/MessageList.thinkingFold.test.tsx`、`mobile/src/components/TurnParts.thinkingFold.test.tsx`、`docs/agents/ui.md`（契约 520 修订）。
+> - **④ 验证** —— 定向运行 3 个测试文件 / **57 例全绿**（含结算后空预览断言、桌面与移动端思考结束后外层不渲染 `data-thinking-preview`、点击展开全文断言）；`check-reuse.mjs` 通过；`typecheck:mobile` / `typecheck:tests` 通过；`scope:check` 通过。按契约 417 **未跑全量**。**待用户实测**：流式思考时同行正常显示实时步进预览，思考结束后状态变为 `Thought for Xs >`，右侧不再残留思考首行预览；点击整行或箭头可正常展开/折叠完整思考正文。
+> - **行为口诀**：**「思考中看步进，落幕后收外露；点击看全貌，箭头紧随行」**。
+>
+> 最后更新：2026-11-09（**思考结束后收拢行外预览** —— 落幕不再泄漏思考片段 · 箭头紧随 Thought for Xs · 完整正文按需展开 · 定向 57 例全绿，待用户实测）
+
+> 🆕 **2026-11-09 追加（Kimi/KAP 工具卡终态帧保留开卡结构化 content —— 纯代码 bug（实现与契约 200「文件变更归因」及 `toolCard` 既定 content 纪律不符），不新增功能条目）**：用户反馈 Kimi 会话看不到变更（编辑卡与右侧变更清单）。核对确认属**纯代码 bug，非功能设计遗漏**：KAP 的 `tool.result` 只回纯文本 output，适配器终态卡用 `buildToolContent({ text })` 重建 content，而开卡帧（`tool.call.started` 的 `display` `before`/`after` 投影出的 `content.diff` 与 `locations`）里的结构化数据没随终态帧下发。折叠层浅合并本会保留上一帧的 `diff`（卡面观感可能侥幸不坏），**丢的是事件层的路径证据** —— `SessionManager` 对每个 `tool.upsert` 都走 `trackToolUpsertAttribution`，终态帧 `mutationPathsForEvent` 取不到路径即被判成「无路径的编辑」→ `noteOpaqueWrite` 把整回合标成「含内容不可见写者」，`verifyReceiptChain` 恒 `unknown`，回执链证据整轮作废（契约 200 已把这一面列为逐面门禁必登项，dsh / omp 先例在先）。**范围说明**：用户看到的「看不到变更」另有并行成因（KAP `tool.call.delta` 占位帧吞掉正式 started，见同日另一条目），本条只覆盖**终态帧丢结构化 content**这一条；两者叠加才是完整现象。
+> - **① 开卡缓存（`src/main/engine/kimi/KimiKapAdapter.ts`）** —— 新增模块级 `pendingToolContent`（`toolCallId` → 开卡时的 `buildToolContent` 结果），`tool.call.started` 建卡成功且确有结构化 content 时登记。
+> - **② 终态合并重建** —— `tool.result` 取出缓存后 `buildToolContent({ ...cachedContent, text })`：终态帧既保留 `diff`（含 `fillEditCounts` 算出的 +N/−M）、`command` 等结构化字段，又不丢引擎输出正文；取用即删，适配器 `dispose` 与会话终态收口两处 `clear()` 防跨回合 / 跨会话残留。
+> - **关键文件**：`src/main/engine/kimi/KimiKapAdapter.ts`、`scripts/arch-budget-baseline.json`（kimi 适配器体量 accept：branches 640→641 / statements 1434→1443 / bytes 164153→164846）；`docs/agents/engine.md`（契约 200 补登 kimi 这一踩点）。
+> - **③ 验证** —— 隔离检出内 `npx vitest run src/main/engine/kimi/KimiKapAdapter.test.ts` **174 例全绿**，`npm run typecheck`（node / web 双侧含治理门禁）通过、`arch-budget-guard` OK；合回源仓库后复跑同一测试文件 **176/177**，唯一失败为任务外的 B7「reset 缺失压缩结局」用例（工作区存在其它会话未提交改动，与本改动无关）。按契约 417 **未跑全量**。**本改动无配套回归锚点**（`KimiKapAdapter.test.ts` 尚未覆盖「终态帧仍带 `content.diff.path`」）。**待用户实测**：Kimi 会话里让模型改一个文件，编辑卡保留 +N/−M 与卡内 diff、右侧变更清单能列出该文件且可正常接受/回退；本修复的可见面有限（`verified` 按设计不渲染徽标），主要价值是**事件层数据完整 + 台账不再整轮误判**。
+> - **行为口诀**：**「开卡内容留底，终态合并别顶掉；纯文本回执不收结构化，归因链才有据」**。
+>
+> 最后更新：2026-11-09（**Kimi/KAP 工具卡终态帧保留开卡结构化 content** —— `pendingToolContent` 缓存 + 终态合并重建 · 编辑卡 diff 与变更台账归因证据不再丢失 · 纯代码 bug，不入功能列表）
+
 > 🆕 **2026-11-09 追加（Kimi/KAP 工具卡结构化开卡补全 —— delta 占位帧不再吞正式 started · Agent/Edit 恢复任务卡与编辑卡，纯代码时序 bug，不新增功能条目）**：用户附手机端截图反馈 Kimi 会话中 subagent 与编辑卡消失，Agent/Edit 退化为普通工具行。核对确认属**纯代码时序 bug（实现与既定卡片设计不符）**：KAP 先发 `tool.call.delta`（仅 `inputText`），适配层首帧即开卡并记入 `toolOpened`；随后携带 `args/display` 的正式 `tool.call.started` 因「已开卡」被跳过，`agent_call` / `file_io` 丢失，消息落为 `toolKind: 'other'`。修复：`src/main/engine/kimi/kapTranscriptIngressBase.ts` 新增 `toolEnriched` 状态，允许同一 `toolCallId` 在 delta 占位后由首个结构化 started 补全一次，后续进度帧不重复开卡；reset 同步清账。回归：`kapTranscriptIngress.test.ts` 覆盖 Agent/Edit 的 delta→started→progress 帧序。验证：新用例在旧实现上 2 条转红、修复后通过；Kimi 相关 3 文件 **215 例全绿**；`npm run typecheck`、`git diff --check` 通过；`scope:check` 受并行会话在途改动阻断（本对话提交的 3 个文件均在声明范围）；按契约 417 **未跑全量**。**待用户实测**：重启主进程后新触发的 Agent/Edit 恢复任务卡/编辑卡；已落盘的退化旧消息因原始结构未保存不会自动复原。
 > - **行为口诀**：**「delta 可占位，started 必补全；同 id 只补一次，进度不重开」**。
 >
 > 最后更新：2026-11-09（**Kimi/KAP 工具卡结构化开卡补全** —— delta 占位不再吞正式 started · Agent/Edit 恢复 · 定向 215 例全绿，待用户实测）
-
-> 🆕 **2026-11-09 追加（桌面端输入框放大按钮收敛至底栏工具区 —— 彻底废除右上角悬浮层与微折角 · 根除正文文字遮挡与小框小条反向错位 · 双端一致收口至工具栏，交互设计收口，详见 [index.md](index.md)、[04-features/04-04-composer.md](04-features/04-04-composer.md) 同日条目与契约 507）**：用户实机反馈「桌面端也把放大输入框的按钮放到输入框工具栏吧，现在会盖住文字，而且输入框小的时候那个小条方向也不对」。核对确认属**交互设计收口（双端一致性补齐）**：此前移动端已将卡片内展开按钮彻底下架至底栏工具区，桌面端保留的右上角同心微折角在输入框收缩或紧凑尺寸时弧线视觉朝向反置，且长行文字或第一行末尾会被右上角悬浮圆钮遮挡。落地：
-> - **① 彻底移除右上角悬浮层（`src/renderer/src/components/ComposerExpandShell.tsx`）** —— 移除 `CornerAffordanceArc` 弧线及 `group/corner absolute right-2 top-2` 浮动容器；右上角与卡片内部彻底保持纯净零节点，正文每一行右侧边缘绝对垂直齐平，杜绝任何图层遮挡文字。
-> - **② 迁入底部工具栏左侧控制组末尾（`src/renderer/src/components/Composer.tsx`）** —— `ComposerCornerExpandButton` 移至底栏左侧控制区（Goal 按钮右侧、`flex-1` 弹性占位左侧）；短文态（< 4 行）不显露以保底栏纯净，长文（≥ 4 行）或展开大框态内联浮现 `Maximize2` / `Minimize2`，`onMouseDown` 阻止默认失焦以完整保留光标与选区；点击或 Esc 平滑展开/收起。
-> - **关键文件**：`src/renderer/src/components/ComposerExpandShell.tsx`、`src/renderer/src/components/Composer.tsx`、`src/renderer/src/components/Composer.expandCaret.test.tsx`、`docs/agents/ui.md`（契约 507）。
-> - **③ 验证** —— 定向 `npx vitest run src/renderer/src/components/Composer.expandCaret.test.tsx src/shared/composerExpand.test.ts mobile/src/pages/SessionPage.expand.test.tsx` → **3 文件 / 22 例全绿**（覆盖底栏内联渲染、右上角零遮挡、mousedown 防失焦、长文/展开态动态切换）；按契约 203 能红自检验证有效拦截；`oxlint --deny-warnings` 0 警告 0 错误；`arch-budget-guard`（OK，`Composer.tsx` 体量不增）；`hooks-guard`、`git diff --check` 通过；按契约 417 **未跑全量**。**待用户实测**：桌面端输入框输入 1~3 行时右上角与底栏均无干扰；输入达 4 行及以上时底栏左侧工具区浮现 `⤢` 放大按钮，右上角文字完全无遮盖；点击平滑原地上浮放大，按钮就地变为收起图标，首行文字右侧直达边缘零遮挡；再点或按 Esc 平滑收起。
-> - **行为口诀**：**「卡内零遮挡，角标不下凡；收放归底栏，正文畅通展」**。
->
-> 最后更新：2026-11-09（**桌面端输入框放大按钮收敛至底栏工具区** —— 废除右上角悬浮层与微折角 · 根除正文遮挡与反向错位 · 双端一致收口至工具栏 · 定向 22 例全绿，待用户实测）
 
 > 🆕 **2026-11-09 追加（思考行同行预览视觉收口与跨端活动窗交互对齐 —— 彻底移除渐隐遮罩统一干净单行 truncate · 按钮 w-full min-w-0 防溢出 · 展开思考视窗恒定 3 行 · 桌面子代理转录接入统一活动窗，视觉与交互规范收口，方案 A 落地，契约 520 修订，详见 [index.md](index.md)、[04-features/04-03-conversation.md](04-features/04-03-conversation.md) 同日条目与契约 520）**：用户实机反馈思考预览「末尾渐隐遮罩（`TEXT_RIGHT_FADE_MASK`）不好看」：48px 渐隐导致短句（如 `So my "还有 X 处" list`）未达行宽边界即被擦除半截发虚，浅灰字叠加 alpha 衰减对比度塌陷，与 `truncate` 叠加导致半透明省略号糊成灰雾；同时长首段思考撑破内容区宽度、手机端展开思考回挂至 8 行、桌面子代理转录交互未同构。核对确认属**视觉与交互规范收口**。落地：
 > - **① 方案 A：彻底移除渐隐遮罩** —— 移除 `TEXT_RIGHT_FADE_MASK` 在双端 4 处思考预览的遮罩挂载（`ThinkingBlock.tsx`、`ActivityWindow.tsx`、移动端 `ThinkingBlock` / `ThinkRow`），流式与终态统一使用干净实色单行 `min-w-0 flex-1 truncate text-ink-faint`；短句完整清晰不擦字，超宽长句在右缘干脆以 `…` 截断，与工具行视觉规范统一，流式结束时预览区零样式跳变；`TEXT_RIGHT_FADE_MASK` 常量标记 `@deprecated` 留作历史兼容。
@@ -23,6 +43,15 @@
 > - **行为口诀**：**「短句不擦字，长句干脆省；行宽锁视口，三行恒同构」**。
 >
 > 最后更新：2026-11-09（**思考行同行预览视觉收口与跨端活动窗交互对齐** —— 彻底移除渐隐遮罩统一干净单行 truncate · 按钮 w-full min-w-0 防溢出 · 展开思考视窗恒定 3 行 · 桌面子代理转录接入统一活动窗 · 定向 69 例全绿，待用户实测）
+
+> 🆕 **2026-11-09 追加（桌面端输入框放大按钮收敛至底栏工具区 —— 彻底废除右上角悬浮层与微折角 · 根除正文文字遮挡与小框小条反向错位 · 双端一致收口至工具栏，交互设计收口，详见 [index.md](index.md)、[04-features/04-04-composer.md](04-features/04-04-composer.md) 同日条目与契约 507）**：用户实机反馈「桌面端也把放大输入框的按钮放到输入框工具栏吧，现在会盖住文字，而且输入框小的时候那个小条方向也不对」。核对确认属**交互设计收口（双端一致性补齐）**：此前移动端已将卡片内展开按钮彻底下架至底栏工具区，桌面端保留的右上角同心微折角在输入框收缩或紧凑尺寸时弧线视觉朝向反置，且长行文字或第一行末尾会被右上角悬浮圆钮遮挡。落地：
+> - **① 彻底移除右上角悬浮层（`src/renderer/src/components/ComposerExpandShell.tsx`）** —— 移除 `CornerAffordanceArc` 弧线及 `group/corner absolute right-2 top-2` 浮动容器；右上角与卡片内部彻底保持纯净零节点，正文每一行右侧边缘绝对垂直齐平，杜绝任何图层遮挡文字。
+> - **② 迁入底部工具栏左侧控制组末尾（`src/renderer/src/components/Composer.tsx`）** —— `ComposerCornerExpandButton` 移至底栏左侧控制区（Goal 按钮右侧、`flex-1` 弹性占位左侧）；短文态（< 4 行）不显露以保底栏纯净，长文（≥ 4 行）或展开大框态内联浮现 `Maximize2` / `Minimize2`，`onMouseDown` 阻止默认失焦以完整保留光标与选区；点击或 Esc 平滑展开/收起。
+> - **关键文件**：`src/renderer/src/components/ComposerExpandShell.tsx`、`src/renderer/src/components/Composer.tsx`、`src/renderer/src/components/Composer.expandCaret.test.tsx`、`docs/agents/ui.md`（契约 507）。
+> - **③ 验证** —— 定向 `npx vitest run src/renderer/src/components/Composer.expandCaret.test.tsx src/shared/composerExpand.test.ts mobile/src/pages/SessionPage.expand.test.tsx` → **3 文件 / 22 例全绿**（覆盖底栏内联渲染、右上角零遮挡、mousedown 防失焦、长文/展开态动态切换）；按契约 203 能红自检验证有效拦截；`oxlint --deny-warnings` 0 警告 0 错误；`arch-budget-guard`（OK，`Composer.tsx` 体量不增）；`hooks-guard`、`git diff --check` 通过；按契约 417 **未跑全量**。**待用户实测**：桌面端输入框输入 1~3 行时右上角与底栏均无干扰；输入达 4 行及以上时底栏左侧工具区浮现 `⤢` 放大按钮，右上角文字完全无遮盖；点击平滑原地上浮放大，按钮就地变为收起图标，首行文字右侧直达边缘零遮挡；再点或按 Esc 平滑收起。
+> - **行为口诀**：**「卡内零遮挡，角标不下凡；收放归底栏，正文畅通展」**。
+>
+> 最后更新：2026-11-09（**桌面端输入框放大按钮收敛至底栏工具区** —— 废除右上角悬浮层与微折角 · 根除正文遮挡与反向错位 · 双端一致收口至工具栏 · 定向 22 例全绿，待用户实测）
 
 > 🆕 **2026-11-09 追加（Kimi/KAP 成功回合结清重试链 + 恢复事件续发等待队列 —— 回合完成不再残留 waiting · `turn.retry.recovered` 即派发队首 · 重试状态机 × 等待队列交汇点收口，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-189-turn-error-auto-retry-and-cancel.md](04-features/04-189-turn-error-auto-retry-and-cancel.md)、[04-features/04-26-kimi-kap.md](04-features/04-26-kimi-kap.md) 同日条目）**：用户实测 Kimi 会话在自动重试恢复、回合成功收尾后，等待队列仍不自动派发。核对确认属**功能设计遗漏（重试状态机 × 等待队列交汇点未对齐）**：① KAP transcript 入口只在 `step.completed` 路径调用 `recoverRetry`，若对应 step 的终态帧未到达而回合已 `completed`，重试链永久停在 `waiting`，渲染层 `queueDispatchBlockReason` 持续判 `turn-retry` 并每 500ms 空转；② 渲染层 `turn.retry.recovered` 只清重试状态、不触发队列派发，依赖后续无关事件兜底。落地：
 > - **① 成功回合统一结清（`src/main/engine/kimi/kapTranscriptIngressBase.ts` / `kapTranscriptIngressTasks.ts`）** —— 主 agent 回合 `state === 'completed'` 时先 `recoverRetries(agentId, wireTurnId)`：遍历同一 `wireTurnId` 下仍在 `scheduled` / `started` 的链，逐条经 `markRetryRecovered` 发 `turn.retry.recovered` 并清 `retryByStep`（仅当该映射仍指向本链），随后才发 `turn.ended`；单步 `recoverRetry` 复用同一结算函数。无关回合仍由 `wireTurnId` / `phaseRetryOwnsStep` 过滤，不会被误清。
@@ -41,6 +70,18 @@
 > - **行为口诀**：**「成功收卡带答案，裸事件才算取消；已答的卡不许再翻成已跳过」**。
 >
 > 最后更新：2026-11-09（**Kimi KAP 提问卡作答回显闭环** —— 单题/末题收卡回带 optionId/note · 折叠层已作答卡不降级 · 定向 238 + 518 例全绿，待用户实测）
+
+> 🆕 **2026-11-09 追加（引擎「检查更新」在途统一显示「检查中」 —— 不再过早展示「无法自动升级」· 旧目标版本/原因小字/可更新计数同步收起 · 升级与重试入口锁住 · npm 全局根探测失败与确定结论分流，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 同日条目）**：用户附设置页引擎截图反馈「检查更新执行中，各个引擎不要显示『无法自动升级』，不合理，因为还在检查中」。核对确认属**功能设计遗漏**：版本表只按「检查完成后的结论」规划，漏了「检查在途」这一状态 —— `engineCliVersionsGet` 是一次返回**全量快照**的 invoke（逐引擎 `npm prefix -g` / registry / 自带更新器 check，最长约 15s），返回前渲染层只有上一轮读数，点下按钮的瞬间整列仍是旧 `unmanaged`（「无法自动升级」）徽标与旧 `reason` 小字。同类语义错位一处：`npm prefix -g` **读不到**（npm 不可用/超时）与「确认装在 pnpm/nvm 非全局根」共用同一分支，探测失败被写成「安装位置不在 npm 全局根（…）」，把用户引向错误方向。
+> - **① 请求级检查态（`src/renderer/src/components/EngineCliVersionSection.tsx`）** —— 新增 `checkingAll`，**只对显式 force（按钮 / 升级终态后的重拉）置位**，首屏静默 `load(false)` 不遮已有读数；成功、IPC reject、被新请求顶掉三种收尾统一在 `finally` 且带请求代次守卫（`gen === loadGen.current`），不会残留。
+> - **② 在途不呈现上一轮结论** —— 状态列优先显示「检查中」+ `BrandSpinner`（`升级中 / 排队中 / 校验中` 优先级更高，它们是在途动作而非待查结论）；同时收起旧状态徽标、`reason` 小字、目标版本（`→ latest` / `/ latest`）与底部「N 个可更新」计数，版本号列只留已安装的 `current`、渠道徽标降透明度表示是上一轮读数，列表容器加 `aria-busy`。
+> - **③ 写入口同时锁住** —— `canUpdate` 增加 `!checkingAll`，失败卡的「重试 / 继续下载 / 重新检查」同步 `disabled`：此刻的 `state` 还是旧读数，据它发起升级会拿旧结论做破坏性动作（停引擎 + 替换 CLI）。
+> - **④ 删掉逐引擎「稳定读数」判据（本对话首版的错误设计，审核后改掉）** —— 按「有 `current` 且非 `unknown`/`not-installed`」逐引擎清除会把 `not-installed` / `unknown` / 无版本号的 `delegated` **永久吞成「检查中」**；且全量快照下渲染层根本不知道哪个引擎先查完，逐引擎集合是伪精度。`load` 的 `useCallback` 依赖同时恢复为空数组 —— 首版把 `snap` 放进依赖，`setSnap` 换引用后 effect 重入形成**自激重拉**（真机 IPC 每次返回新对象），设置页会持续探测 CLI 并反复重渲染。
+> - **⑤ npm 全局根探测失败分流（`src/main/engine/engineCliUpdate.ts`）** —— 读不到 prefix 判 `unmanaged` + `channel: 'unknown'`，原因指向 npm 本身并提示修复后点「检查更新」重试；确认在非全局根时才保留 `npm-external` 与实际位置说明。`computeAllEngineCliPlans(force)` 先 `resetNpmGlobalPrefixCache()` 整批重探一次 —— 失败结果原先进程级缓存到重启，修好 npm 也翻不了身（nvm/volta 切换后旧 prefix 同样会锚错位置）。
+> - **关键文件**：`src/renderer/src/components/EngineCliVersionSection.tsx`、`src/renderer/src/i18n/domains/settings.ts`（`cliChecking`）、`src/main/engine/engineCliUpdate.ts`、`EngineCliVersionSection.test.tsx`、`engineCliUpdate.test.ts`、`docs/agents/engine.md`（契约 336 修订）。
+> - **⑥ 验证** —— 定向 `npx vitest run src/renderer/src/components/EngineCliVersionSection.test.tsx src/main/engine/engineCliUpdate.test.ts` → **2 文件 / 140 例全绿**（渲染层 37 例含新增「检查在途收起旧结论并在终态一次性恢复」「IPC reject 清理」「排队优先级」「并发旧响应丢弃」「首屏只请求一次」；主进程 103 例含「探测失败不出现『安装位置不在 npm 全局根』」「force 重探后 unmanaged→outdated」）；`typecheck:node` / web `tsc` / `typecheck:tests` 均 exit 0；`oxlint`（5 个改动文件）0 warning 0 error；`git diff --check` 与 `scope:check` 通过；按契约 417 **未跑全量**。**待用户实测**：设置 → 引擎 → 引擎版本点「检查更新」，所有行先显示「检查中」且无「无法自动升级」/旧目标版本/可更新计数，结束后各行恢复真实状态（含「未检测到」等无版本号终态）且无任何行卡在「检查中」；断网点击应清掉检查中并保留上一轮读数；npm 故障时行内原因应指向「无法读取 npm 全局根」，修好 npm 后点「检查更新」直接恢复、无需重启应用。
+> - **行为口诀**：**「检查在途不下结论：徽标、原因、目标、计数一起收起；探测失败不等于确定结论」**。
+>
+> 最后更新：2026-11-09（**引擎检查更新在途状态补齐** —— 统一「检查中」· 旧结论全收起 · 写入口锁住 · npm 全局根探测失败与确定结论分流 · 定向 140 例全绿，待用户实测）
 
 > 🆕 **2026-11-08 追加（移动端上下文占用事件面补齐 —— `remoteStore.handleEvent` 新增 `usage.update` 分支 · 压缩完成/换模型后 ContextRing 与上下文弹窗同帧刷新 · 与桌面 `chatStore` 同口径，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-198-mobile-context-ring-compact.md](04-features/04-198-mobile-context-ring-compact.md) 同日条目）**：用户附手机端 Kimi 会话截图反馈两处上下文占用异常：①上下文弹窗显示 784.3k（窗口 1.05M），手动触发压缩后压缩卡从 312k 起算，起始水位与弹窗读数未对齐；②压缩完成后上下文弹窗仍停在压缩前占用，未即时刷新。核对确认属**功能设计遗漏（双端事件面收口）**：桌面 `chatStore` 对 `usage.update` 有独立处理（更新 `ui[sessionId].usage` 并清超窗关闭记忆），移动端 `remoteStore.handleEvent` 此前只处理 `session.runtime` 推送、没有 `usage.update` 分支，压缩/换模型等水位变化缺少同口径落点。
 > - **① 补齐 `usage.update` 分支（`mobile/src/store/remoteStore.ts`）** —— `handleEvent` 新增 `case 'usage.update'`：读取 `sessionId` / `used` / `size`，写回 `runtimeBySession[sessionId].usage`；runtime 缓存缺失时跳过（不伪造新快照），`session.runtime` 既有推送链保持不变。

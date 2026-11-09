@@ -260,7 +260,7 @@ describe('mobile thinking expand survives activity collapse', () => {
     expect(thinkRow.className).toContain('w-full');
     expect(thinkRow.className).toContain('min-w-0');
 
-    // 思考结束：预览切换为全文首行微摘要，高度纹丝不动。
+    // 思考结束：行外预览收拢不再外露，高度纹丝不动。
     const finished = [
       ...entries.slice(0, 3),
       thinking('th1', false, '**第一段标题**\n内文\n\n**第二段标题**\n内文 B', 1200),
@@ -269,7 +269,7 @@ describe('mobile thinking expand survives activity collapse', () => {
       root.render(<ActivityGroup group={group(finished)} holdOpen />);
     });
     expect(windowBox()?.style.height).toBe('60px');
-    expect(container.querySelector('[data-thinking-preview]')?.textContent).toBe('第一段标题');
+    expect(container.querySelector('[data-thinking-preview]')).toBeNull();
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
   });
 
@@ -304,14 +304,14 @@ describe('mobile thinking expand survives activity collapse', () => {
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
   });
 
-  it('摘要明细里的已结束思考：同行首行微摘要，点击展开全文', async () => {
+  it('摘要明细里的已结束思考：折叠态外层不再展示预览，点击展开全文', async () => {
     const entries = [readTool('t1', 'completed', 1000), thinking('th1', false, '第一行\n\n内文', 1100)];
     const { container } = await mount(<ActivityGroup group={group(entries)} />);
     clickButtonWithText(container, 'Read 1 file');
-    // ToolSummary 明细里的 ThinkingBlock：折叠态预览 = 首行，正文不渲染。
-    expect(container.querySelector('[data-thinking-preview]')?.textContent).toBe('第一行');
-    // 行宽约束回归：button 必须 w-full + min-w-0（button 默认 fit-content，长预览会撑破内容区）。
-    const row = container.querySelector('[data-thinking-preview]')!.closest('button')!;
+    // ToolSummary 明细里的 ThinkingBlock：折叠态外层不再展示预览，正文不渲染。
+    expect(container.querySelector('[data-thinking-preview]')).toBeNull();
+    // 行宽约束回归：button 必须 w-full + min-w-0（button 默认 fit-content，避免容器撑破）。
+    const row = Array.from(container.querySelectorAll('button')).find((b) => (b.textContent ?? '').includes('Thought'))!;
     expect(row.className).toContain('w-full');
     expect(row.className).toContain('min-w-0');
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
