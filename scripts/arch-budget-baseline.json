@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-08.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-09.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -81,9 +81,9 @@
       "bytes": 246511
     },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
-      "branches": 693,
-      "statements": 1619,
-      "bytes": 184127
+      "branches": 695,
+      "statements": 1623,
+      "bytes": 184622
     },
     "src/main/engine/pi/PiAdapter.ts": {
       "branches": 401,
@@ -5352,6 +5352,22 @@
         "bytes": 653687
       },
       "reason": "实测下降：branches 2093→2091, statements 4808→4802, bytes 654196→653687"
+    },
+    {
+      "date": "2026-11-09",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 693,
+        "statements": 1619,
+        "bytes": 184127
+      },
+      "to": {
+        "branches": 695,
+        "statements": 1623,
+        "bytes": 184622
+      },
+      "reason": "修复 opencode v2 引擎自起接续回合包络缺失（bug fix: session.execution.started handler）"
     }
   ],
   "policyHistory": []
