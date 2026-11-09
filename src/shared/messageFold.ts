@@ -721,26 +721,31 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
         // 空值由来源语义决定 —— 适配器对纯空白已发 `note: undefined`，其余引擎
         // 本就发 trim 后的值，这里不再做第二次裁剪。
         const effectiveNote = event.note || (m.kind === 'ask_user' ? m.answeredNote : undefined);
+        // 已作答卡再收**裸**收卡事件（适配器成功收卡未回带载荷 / 取消 / 对账收卡）
+        // 不得回退成「已跳过」：裸事件只对**从未作答**的卡解释为用户取消。否则
+        // 单题提问的成功收卡（`resolve()` 只发 requestId）会把刚选好的选项抹成
+        // `__cancelled__`（2026-11-09 实测：记录卡显示「已跳过」）。
+        const settled = m.answeredOptionId;
         if (m.kind === 'ask_user') {
           if (Array.isArray(event.optionId)) {
             return {
               ...m,
               answeredOptionIds: event.optionId,
-              answeredOptionId: event.optionId[0] ?? (effectiveNote ? '__note__' : '__cancelled__'),
+              answeredOptionId: event.optionId[0] ?? settled ?? (effectiveNote ? '__note__' : '__cancelled__'),
               answeredNote: effectiveNote,
               resolvedAt: now,
             };
           }
           return {
             ...m,
-            answeredOptionId: event.optionId ?? (effectiveNote ? '__note__' : '__cancelled__'),
+            answeredOptionId: event.optionId ?? settled ?? (effectiveNote ? '__note__' : '__cancelled__'),
             answeredNote: effectiveNote,
             resolvedAt: now,
           };
         }
         return {
           ...m,
-          answeredOptionId: Array.isArray(event.optionId) ? event.optionId[0] ?? '__cancelled__' : event.optionId ?? '__cancelled__',
+          answeredOptionId: Array.isArray(event.optionId) ? event.optionId[0] ?? settled ?? '__cancelled__' : event.optionId ?? settled ?? '__cancelled__',
           resolvedAt: now,
         };
       });

@@ -205,6 +205,23 @@
 - **[RETIRED] 历史双通道**：当前代码已单 KAP（`KimiAdapter.ts` 不存在，`SessionManager` 单 KAP 选路）；本文件 2026-11-01 已把标题与首段改为单通道并保留历史说明，ACP 降级细节不再作为现状描述。
 - **行为口诀**：**「2.5 是底线，旧版直接拒；订阅只发 v2，交互只走 interaction；ack 认请求 id，换代明细同清」**。
 
+## 2026-11-09 收口（提问卡成功收卡回带作答 —— 单题/末题不再误显示「已跳过」）
+
+**用户反馈**：手机端会话截图里，AskUserQuestion 选了「走 ACP」的选项，流内记录卡却显示「已跳过」。
+
+**根因（功能设计遗漏：提问收卡多入口只规划了取消一条）**：`KapInteractionLifecycle.resolve` 是审批/提问共用的「统一收卡」通道，只按「取消收卡」设计，未规划「成功收卡要把本次作答原样带回」；KAP 2.5 协议收口（`86057242`）后，多题流切题与末题 `respondQuestion()` 成功收卡都只发裸 `permission.resolved`（无 `optionId` / `note`），而 `messageFold` 对裸事件一律收敛为 `__cancelled__` —— 已作答卡被改写成「已跳过」。实测消息库两张单题卡（requestId 均为 `#0`）的 `answeredOptionId` 都是 `__cancelled__`，选项与 note 全丢。
+
+**改法**：
+
+- **① 适配器回带作答（`src/main/engine/kimi/KimiKapAdapter.ts` / `kapInteractionResponder.ts`）**：新增 `KapAnswerEcho`；`respondQuestion(qid, body, answer?)` 成功后把 `answer` 透传给 `resolve(id, answer?)`；`KapInteractionLifecycle.resolve` 仅当本次收卡只剩单张 step 时把 `optionId` / `note` 并入 `permission.resolved`，多 step 同时收卡（对账/终态）仍只发裸事件、按取消收口。多题流切题分支同步回带。
+- **② 折叠层防御（`src/shared/messageFold.ts`）**：`permission.resolved` 的 `answeredOptionId` 解析改为 `event.optionId ?? 已有值 ?? (note ? '__note__' : '__cancelled__')`：裸事件只对**从未作答**的卡表示取消，已作答卡不再被降级为「已跳过」；多选 `answeredOptionIds` 同步保留。
+
+**回归锚点**：`src/main/engine/kimi/KimiKapAdapter.test.ts` 新增/加强 3 例（单题作答回带 `optionId`、自定义回答回带 `note`、多题流两问分别回带）；`src/shared/messageFold.test.ts` 新增 1 例（已作答卡再收裸事件不回退，覆盖单选 / 多选 / 自定义 note）。
+
+**验证**：`npx vitest run src/shared/messageFold.test.ts src/main/engine/kimi/KimiKapAdapter.test.ts` → **2 文件 / 238 例全绿**；`npx vitest run src/main/engine/kimi test/engineCapabilityEmitParity.test.ts test/conformance/capability.anchors.test.ts` → **17 文件 / 518 例全绿**；`typecheck:node` / `typecheck:web`（tsc + 静态门禁）/ `typecheck:mobile` / `typecheck:tests` 通过（总 `npm run typecheck` 仍被任务外契约 516–519 绑定缺失阻断）。按契约 417 **未跑全量**。**待用户实测（须重启应用让主进程加载新代码）**：Kimi 会话单题/多题提问卡选任一选项提交 → 记录卡显示所选选项名；自由文本回答显示 `Other: 原文`；关闭提问仍按取消显示「已跳过」。
+
+**行为口诀**：**「成功收卡带答案，裸事件才算取消；已答的卡不许再翻成已跳过」**。
+
 ## ⏳ kimi 升级时必查清单（挂账项）
 
 > 以下各项**当前实现已按现有引擎能力定稿**，属上游行为/字段所限的降级或语义差异；**每次 kimi-code 升级时必须逐条复核**，上游变化即可摘除并改走新行为。

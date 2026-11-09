@@ -302,6 +302,23 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect((msgs[0] as { answeredOptionId?: string }).answeredOptionId).toBe('__cancelled__');
   });
 
+  it('permission.resolved：已作答卡再收裸事件不回退为「已跳过」（单题成功收卡不带载荷）', () => {
+    // 契约 521：成功收卡必须回带作答载荷；裸事件只对从未作答的卡表示取消。
+    const mkQ = () => fold([], { type: 'permission.request', turnId: 1, requestId: 'q1', isQuestion: true, title: 't', options: [] }, ctx);
+    // 预设选项作答后，适配器只发裸 requestId 收卡 → 必须保留原选项
+    let msgs = fold(mkQ(), { type: 'permission.resolved', requestId: 'q1', optionId: 'a' }, ctx);
+    msgs = fold(msgs, { type: 'permission.resolved', requestId: 'q1' }, ctx);
+    expect(msgs[0]).toMatchObject({ answeredOptionId: 'a' });
+    // 自定义回答同理：answeredNote 与 __note__ 哨兵都不得被抹掉
+    msgs = fold(mkQ(), { type: 'permission.resolved', requestId: 'q1', note: '自己写' }, ctx);
+    msgs = fold(msgs, { type: 'permission.resolved', requestId: 'q1' }, ctx);
+    expect(msgs[0]).toMatchObject({ answeredOptionId: '__note__', answeredNote: '自己写' });
+    // 多选作答：id 集同样保留
+    msgs = fold(mkQ(), { type: 'permission.resolved', requestId: 'q1', optionId: ['a', 'b'] }, ctx);
+    msgs = fold(msgs, { type: 'permission.resolved', requestId: 'q1' }, ctx);
+    expect(msgs[0]).toMatchObject({ answeredOptionIds: ['a', 'b'], answeredOptionId: 'a' });
+  });
+
   it('turn.ended：中断回合未终态工具卡标取消；正常收尾 task 卡收敛完成；background 卡豁免', () => {
     const cards = [
       tool('a', 1, 'c-normal', 'in_progress'),

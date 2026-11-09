@@ -3062,7 +3062,7 @@ describe('KimiKapAdapter v2 interaction 帧（单卡入口）', () => {
   });
 
   it('question flow：answers 键 = question.id（q_0），一次 POST /interactions', async () => {
-    const { adapter, as, calls } = makeV2Adapter();
+    const { adapter, as, calls, events } = makeV2Adapter();
     as.onWsMessage(
       interactionFrame({
         interaction_id: 'int-q1',
@@ -3086,6 +3086,29 @@ describe('KimiKapAdapter v2 interaction 帧（单卡入口）', () => {
       kind: 'question',
       answers: { q_0: { kind: 'single', option_id: 'opt_0_0' } },
       method: 'click',
+    });
+    // 单题（末题）成功收卡必须回带作答：否则记录卡被折叠成「已跳过」
+    expect(events.filter((e) => e.type === 'permission.resolved').at(-1)).toMatchObject({
+      requestId: 'int-q1#0',
+      optionId: 'opt_0_0',
+    });
+    await adapter.dispose();
+  });
+
+  it('question flow：自定义回答成功收卡回带 note（单题不误判已跳过）', async () => {
+    const { adapter, as, events } = makeV2Adapter();
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'int-q5',
+        kind: 'question',
+        request: { questions: [{ id: 'q_0', question: '选一个', options: [{ id: 'opt_0_0', label: 'A' }] }] },
+      }),
+    );
+    adapter.answerPermission('int-q5#0', undefined, '  自己写  ');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(events.filter((e) => e.type === 'permission.resolved').at(-1)).toMatchObject({
+      requestId: 'int-q5#0',
+      note: '自己写',
     });
     await adapter.dispose();
   });
@@ -3125,6 +3148,11 @@ describe('KimiKapAdapter v2 interaction 帧（单卡入口）', () => {
     adapter.answerPermission('int-q3#0', 'a');
     await new Promise((r) => setTimeout(r, 0));
     expect(events.filter((e) => e.type === 'permission.request')).toHaveLength(2);
+    // 切题收卡回带本题作答（否则第一题记录卡显示「已跳过」）
+    expect(events.filter((e) => e.type === 'permission.resolved').at(-1)).toMatchObject({
+      requestId: 'int-q3#0',
+      optionId: 'a',
+    });
     expect(calls.some((c) => c.path.endsWith('/interactions/int-q3'))).toBe(false);
     adapter.answerPermission('int-q3#1', ['b', 'c']);
     await new Promise((r) => setTimeout(r, 0));
@@ -3135,6 +3163,11 @@ describe('KimiKapAdapter v2 interaction 帧（单卡入口）', () => {
         q_1: { kind: 'multi', option_ids: ['b', 'c'] },
       },
       method: 'click',
+    });
+    // 末题成功收卡同样回带作答（多选保留数组）
+    expect(events.filter((e) => e.type === 'permission.resolved').at(-1)).toMatchObject({
+      requestId: 'int-q3#1',
+      optionId: ['b', 'c'],
     });
     await adapter.dispose();
   });

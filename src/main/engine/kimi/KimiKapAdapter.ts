@@ -97,7 +97,7 @@ import {
   parseServerHello,
   selectKapWire,
 } from './kapWireProtocol';
-import { KapInteractionLifecycle, KapInteractionResponder } from './kapInteractionResponder';
+import { KapInteractionLifecycle, KapInteractionResponder, type KapAnswerEcho } from './kapInteractionResponder';
 import {
   KapSubagentHistory,
   pushSubagentNotice,
@@ -433,7 +433,7 @@ export class KimiKapAdapter implements EngineAdapter {
     post: (path, body) => this.api('POST', path, body),
     notice: (text) => this.emit({ type: 'system.notice', turnId: -1, text }),
     audit: (kind, summary) => this.audit(kind, summary),
-    resolve: (id) => this.resolveInteraction(id),
+    resolve: (id, answer) => this.resolveInteraction(id, answer),
   });
 
   private wsBackoff = WS_RECONNECT_MIN_MS;
@@ -1394,12 +1394,13 @@ export class KimiKapAdapter implements EngineAdapter {
     flow.answers[subId] = buildQuestionAnswer(item, { optionId, note });
     if (idx + 1 < flow.items.length) {
       this.questionSteps.delete(requestId);
-      this.emit({ type: 'permission.resolved', requestId });
+      this.emit({ type: 'permission.resolved', requestId, optionId, note: noteText });
       this.surfaceQuestionStep(flow, idx + 1);
       return;
     }
-    // 最后一题：POST 成功前不得 resolved（失败保留最后一张卡）。
-    this.respondQuestion(flow, buildQuestionBody({ answers: flow.answers as Record<string, never>, method: 'click' }));
+    // 最后一题：POST 成功前不得 resolved（失败保留最后一张卡）；成功后收卡必须
+    // 回带本次作答，否则单题/末题卡会被折叠层按裸事件判成「已跳过」。
+    this.respondQuestion(flow, buildQuestionBody({ answers: flow.answers as Record<string, never>, method: 'click' }), { optionId, note: noteText });
   }
 
   /** 会话终态时收掉所有交互卡（实现见 kapInteractionResponder.cancelAll）。 */
@@ -1651,8 +1652,8 @@ export class KimiKapAdapter implements EngineAdapter {
     this.interactionResponder.respondApproval(requestId, input);
   }
 
-  private respondQuestion(flow: QuestionFlow, body: Json): void {
-    this.interactionResponder.respondQuestion(flow.qid, body);
+  private respondQuestion(flow: QuestionFlow, body: Json, answer?: KapAnswerEcho): void {
+    this.interactionResponder.respondQuestion(flow.qid, body, answer);
   }
 
   private interactionError(id: string, err: unknown): void {
@@ -1660,8 +1661,8 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   /** 按 interaction_id 收掉审批/提问全部 step（实现见 kapInteractionResponder.resolve）。 */
-  private resolveInteraction(interactionId: string): void {
-    this.interactionLifecycle.resolve(interactionId);
+  private resolveInteraction(interactionId: string, answer?: KapAnswerEcho): void {
+    this.interactionLifecycle.resolve(interactionId, answer);
   }
 
   private requestPendingInteractions(): void {

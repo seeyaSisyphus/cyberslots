@@ -234,3 +234,5 @@
 512. **子代理进度行槽位单一写者契约（强制）**：`content.progress.line` 同一时刻只允许一个行源 —— 适配器自行用引擎 intent / 工具 intent 提供进度行时，`pushText` / `pushThink` 必须传 `line: false` 关闭共享件的正文尾行自动推导；引擎 intent 缺席需退回正文尾行时按 per-view 粘滞标志决定，严禁逐帧切换行源（同一槽位两个写者会高频互覆盖）。卡面进度帧可按 line / stats / model 等签名去重，但去重不得短路后台 rail 自己的字段去重，也不得吞掉终态、重试首帧与 transcript 帧。
 
 513. **跨平台命令行注入必须为 MCP 工具清单保留文件通道契约（强制）**：凡经 argv / shell 传递每会话 MCP 清单的引擎（如 codex `-c mcp_servers.*.env`），完整工具清单严禁内联进命令行，必须原子落每会话文件并只传路径，会话回收时清理；文件缺失/损坏且无兼容 env 时 MCP server 必须显式报错退出，不得返回空 `tools/list` 冒充在线。spawn 遇到 `ENAMETOOLONG` 必须转为带参数字符数与 MCP server 名的可读启动错误，不得只留原生 errno。
+
+521. **提问卡成功收卡必须回带作答载荷契约（强制）**：`permission.resolved` 必须携带用户实际作答（`optionId` / `note`）才能让折叠层把记录卡定格为「已答」；适配器成功收卡（含单题末题、多题流切题）必须原样回带本次作答，裸事件只对**从未作答**的卡表示取消。折叠层不得把已有 `answeredOptionId` / `answeredNote` 的卡降级为 `__cancelled__`（已跳过）；统一收卡通道重构时成功与取消语义必须分离。

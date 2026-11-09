@@ -13,6 +13,12 @@ import { buildApprovalBody, classifyInteractionError } from './kapInteractionWir
 
 type Json = Record<string, unknown>;
 
+/** 成功收卡时回带的作答载荷：折叠层据此把记录卡定格为「已答」，丢了就成「已跳过」。 */
+export interface KapAnswerEcho {
+  optionId?: string | string[];
+  note?: string;
+}
+
 export interface KapInteractionResponderHost {
   /** 当前会话 id（kimi-code 2.5.0 起只有 interaction 应答面）。 */
   session(): { sessionId: string };
@@ -21,8 +27,8 @@ export interface KapInteractionResponderHost {
   /** 推一条用户可见 system.notice（已是本地化文案）。 */
   notice(text: string): void;
   audit(kind: string, summary: KapAuditSummary): void;
-  /** 本地收卡（只发本地 resolved，不回写引擎）。 */
-  resolve(id: string): void;
+  /** 本地收卡（只发本地 resolved，不回写引擎）；`answer` 为本次成功作答载荷。 */
+  resolve(id: string, answer?: KapAnswerEcho): void;
 }
 
 export class KapInteractionResponder {
@@ -40,11 +46,11 @@ export class KapInteractionResponder {
       .catch((err) => this.interactionError(requestId, err));
   }
 
-  respondQuestion(qid: string, body: Json): void {
+  respondQuestion(qid: string, body: Json, answer?: KapAnswerEcho): void {
     const { sessionId } = this.host.session();
     void this.host
       .post(`/sessions/${sessionId}/interactions/${qid}`, body)
-      .then(() => this.host.resolve(qid))
+      .then(() => this.host.resolve(qid, answer))
       .catch((err) => this.interactionError(qid, err));
   }
 
@@ -108,8 +114,10 @@ export interface KapInteractionLifecycleHost {
 export class KapInteractionLifecycle {
   constructor(private readonly host: KapInteractionLifecycleHost) {}
 
-  /** 按 interaction_id 收掉审批/提问全部 step；两集合都空才恢复看门狗。 */
-  resolve(interactionId: string): void {
+  /** 按 interaction_id 收掉审批/提问全部 step；两集合都空才恢复看门狗。
+   *  `answer` 只在「本次成功作答的卡」路径传入：单题/末题 POST 成功后收卡必须
+   *  原样回带 optionId/note，否则折叠层会把已作答卡按裸事件收敛成「已跳过」。 */
+  resolve(interactionId: string, answer?: KapAnswerEcho): void {
     let hit = false;
     if (this.host.pendingApprovals.delete(interactionId)) {
       this.host.planOptionLabels.delete(interactionId);
@@ -117,9 +125,20 @@ export class KapInteractionLifecycle {
       hit = true;
     }
     const steps = [...this.host.questionSteps.keys()].filter((id) => id.startsWith(`${interactionId}#`));
+    // 多 step 同时收卡（对账/终态）无法把一份答案归属到多张卡，只按取消收口。
+    const echo = answer && steps.length === 1 ? answer : undefined;
     for (const requestId of steps) {
       this.host.questionSteps.delete(requestId);
-      this.host.emit({ type: 'permission.resolved', requestId });
+      this.host.emit(
+        echo
+          ? {
+              type: 'permission.resolved',
+              requestId,
+              ...(echo.optionId === undefined ? {} : { optionId: echo.optionId }),
+              ...(echo.note ? { note: echo.note } : {}),
+            }
+          : { type: 'permission.resolved', requestId },
+      );
     }
     if (steps.length > 0) {
       this.host.questionFlows.delete(interactionId);

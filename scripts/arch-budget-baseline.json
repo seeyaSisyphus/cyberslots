@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-08.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-09.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -73,7 +73,7 @@
     "src/main/engine/kimi/KimiKapAdapter.ts": {
       "branches": 641,
       "statements": 1443,
-      "bytes": 164846
+      "bytes": 165125
     },
     "src/main/engine/omp/OmpAdapter.ts": {
       "branches": 1239,
@@ -5352,6 +5352,38 @@
         "bytes": 653687
       },
       "reason": "实测下降：branches 2093→2091, statements 4808→4802, bytes 654196→653687"
+    },
+    {
+      "date": "2026-11-09",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 641,
+        "statements": 1443,
+        "bytes": 164846
+      },
+      "to": {
+        "branches": 641,
+        "statements": 1443,
+        "bytes": 164872
+      },
+      "reason": "fix(askuser): 补齐 permission.resolved optionId/note 透传以修复自定义回答状态定格缺陷"
+    },
+    {
+      "date": "2026-11-09",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 641,
+        "statements": 1443,
+        "bytes": 164872
+      },
+      "to": {
+        "branches": 641,
+        "statements": 1443,
+        "bytes": 165125
+      },
+      "reason": "fix(askuser): 末题收卡回带 optionId/note（KapAnswerEcho 透传），修复单题提问记录卡误显示已跳过"
     }
   ],
   "policyHistory": []
