@@ -257,6 +257,9 @@ describe('thinking expand survives activity collapse', () => {
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
     const previews = (): string[] => [...container.querySelectorAll('[data-thinking-preview]')].map((el) => el.textContent ?? '');
     expect(previews()).toContain('NEW REASONING BODY');
+    const previewEl = container.querySelector('[data-thinking-preview]') as HTMLElement;
+    expect(previewEl.style.maskImage || previewEl.style.webkitMaskImage).toBe('');
+    expect(previewEl.className).toContain('truncate');
 
     // 点击历史已结束思考：旧正文展开，流式思考仍保持单行预览，互不挤占。
     clickButtonWithText(container, 'Thought for 1s');
@@ -403,6 +406,14 @@ describe('activity tail hold', () => {
     const { container, root } = await mount(<MessageList sessionId="s1" messages={[user('u1', 1), live]} />);
     // 独立 ThinkingBlock 同样默认单行：预览 = 已完成段落首行，正文不自动展开。
     expect(container.querySelector('[data-thinking-preview]')?.textContent).toBe('排查思路');
+    const previewEl = container.querySelector('[data-thinking-preview]') as HTMLElement;
+    expect(previewEl.style.maskImage || previewEl.style.webkitMaskImage).toBe('');
+    expect(previewEl.className).toContain('truncate');
+    // 行宽约束回归：button 必须 w-full + min-w-0（button 默认 fit-content，长预览会撑破内容区）。
+    const row = container.querySelector('[data-thinking-preview]')!.closest('button')!;
+    expect(row.className).toContain('w-full');
+    expect(row.className).toContain('min-w-0');
+    expect(row.parentElement?.className).toContain('min-w-0');
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
 
     clickButtonWithText(container, 'Thinking');

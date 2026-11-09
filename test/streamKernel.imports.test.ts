@@ -76,7 +76,7 @@ const ALLOWED_PREFIXES = ['@shared/', '@shared-ui/'];
  *  `RowIconSlot` 是 Step 4 的 shared-ui 薄包装器；`MdRender` 是 markdown 唯一壳
  *  （契约 277）；`useStickToBottom` 是桌面贴底唯一实现（契约 221）。 */
 const ALLOWED_RELATIVE_TARGETS = new Set(
-  ['../Tip', '../RowIconSlot', '../MdRender', '../brand', '../../i18n', '../../hooks/useStickToBottom'].map((p) =>
+  ['../Tip', '../RowIconSlot', '../MdRender', '../brand', '../ThinkingRevealWindow', '../../i18n', '../../hooks/useStickToBottom'].map((p) =>
     resolve(STREAM_DIR, p),
   ),
 );

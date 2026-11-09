@@ -27,6 +27,7 @@ import { useT } from '../../i18n';
 import { MdRender } from '../MdRender';
 import { RowIconSlot } from '../RowIconSlot';
 import { ActivityGroupSummary } from './ActivityGroupSummary';
+import { ActivityWindow } from './ActivityWindow';
 import { ToolRow } from './ToolRow';
 
 /** 折叠状态机已收口到 `@shared-ui/hooks/useLongBodyFold`；本件 re-export 保持既有公开面。 */
@@ -141,21 +142,39 @@ export function NoticeLine({
 
 /** 单条流项：工具组折一行摘要；其余按主对话同款视觉分派。
  *  开合状态提在函数顶（条件 hook 会触发 React #310 黑屏，项目守卫强制）。 */
-export function TranscriptItem({ it, sessionId, leaves }: { it: TxStreamItem; sessionId?: string; leaves: TranscriptLeaves }): JSX.Element {
+export function TranscriptItem({ it, sessionId, leaves, live = false }: { it: TxStreamItem; sessionId?: string; leaves: TranscriptLeaves; live?: boolean }): JSX.Element {
   const { UserBubble, ThinkingBlock, Collapsible } = leaves;
   const [open, setOpen] = useState(false);
+  // 活动窗内思考展开态（与主对话同构：只有用户点击才展开，流式结束不自动合拢）。
+  const [thinkOverrides, setThinkOverrides] = useState<Record<string, boolean>>({});
   // 摘要 / 快照折叠只随流项引用变化重算（ActivityWindow 那种每秒计时器不在这里，
   // 但组内条目可能上千，仍不在每次渲染重跑 parseAgentRoster）。
-  const { summary, breakdown, rows } = useMemo(() => {
-    if (it.type !== 'tools') return { summary: '', breakdown: '', rows: [] as Array<CollapsedRow<TxMessage>> };
-    const counts = summarizeActivity(it.entries as TxMessage[]);
+  const { summary, breakdown, rows, counts } = useMemo(() => {
+    if (it.type !== 'tools') {
+      return { summary: '', breakdown: '', rows: [] as Array<CollapsedRow<TxMessage>>, counts: null };
+    }
+    const activity = summarizeActivity(it.entries as TxMessage[]);
     return {
-      summary: formatActivitySummary(counts),
-      breakdown: formatActivitySummary(counts, 'expanded'),
+      summary: formatActivitySummary(activity),
+      breakdown: formatActivitySummary(activity, 'expanded'),
       rows: collapseSnapshotRuns(it.entries as TxMessage[]),
+      counts: activity,
     };
   }, [it]);
   if (it.type === 'tools') {
+    // 运行中的尾组：与主对话同款活动窗（3 行视窗 + 驻留 + 思考单行预览）。
+    // 终态组 / 历史组仍走摘要行，保持「完整转录可回溯」。
+    if (live && counts) {
+      return (
+        <ActivityWindow
+          rows={rows}
+          counts={counts}
+          entries={it.entries as TxMessage[]}
+          thinkOverrides={thinkOverrides}
+          onThinkOverride={(id, open) => setThinkOverrides((prev) => ({ ...prev, [id]: open }))}
+        />
+      );
+    }
     // 摘要文案与主对话 ToolGroup 同源（@shared/toolPresentation 的
     // summarizeActivity / formatActivitySummary）：只数工具卡（不计思考行）、按类别
     // 计数、复数随数量走；折叠态单类别给具体短语、多类别只报真实调用数，展开态

@@ -229,6 +229,9 @@ describe('mobile thinking expand survives activity collapse', () => {
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
     const previews = [...container.querySelectorAll('[data-thinking-preview]')].map((el) => el.textContent);
     expect(previews).toContain('NEW REASONING BODY');
+    const previewEl = container.querySelector('[data-thinking-preview]') as HTMLElement;
+    expect(previewEl.style.maskImage || previewEl.style.webkitMaskImage).toBe('');
+    expect(previewEl.className).toContain('truncate');
 
     // 先后展开历史思考和流式思考，两条正文应同时可见。
     clickButtonWithText(container, 'Thought for 1s');
@@ -252,6 +255,10 @@ describe('mobile thinking expand survives activity collapse', () => {
     expect(windowBox()?.style.height).toBe('60px');
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
     expect(container.querySelector('[data-thinking-preview]')?.textContent).toBe('第二段标题');
+    // 活动窗 ThinkRow 同样必须 w-full + min-w-0，长预览不得撑破 3 行视窗。
+    const thinkRow = container.querySelector('[data-thinking-preview]')!.closest('button')!;
+    expect(thinkRow.className).toContain('w-full');
+    expect(thinkRow.className).toContain('min-w-0');
 
     // 思考结束：预览切换为全文首行微摘要，高度纹丝不动。
     const finished = [
@@ -264,6 +271,19 @@ describe('mobile thinking expand survives activity collapse', () => {
     expect(windowBox()?.style.height).toBe('60px');
     expect(container.querySelector('[data-thinking-preview]')?.textContent).toBe('第一段标题');
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
+  });
+
+  it('活动窗展开思考仍只保留 3 行窗口：不回挂更早的行（手机端不扩容到 6 条）', async () => {
+    const tools = Array.from({ length: 6 }, (_, i) => readTool(`row-${i}`, 'completed', 1000 + i));
+    const entries = [...tools, thinking('th1', true, '标题\n正文', 2000)];
+    const { container } = await mount(<ActivityGroup group={group(entries)} holdOpen />);
+    clickButtonWithText(container, 'Thinking');
+    expect(container.textContent).toContain('正文');
+    // 视窗固定最后 3 行：row-4 / row-5 / 思考行；row-0..row-3 不得回挂。
+    // 能红：恢复 `tail = rows.slice(-8)` + `openInTail ? tail : …` → row-3 出现。
+    expect(container.textContent).toContain('row-5');
+    expect(container.textContent).not.toContain('row-3');
+    expect(container.textContent).not.toContain('row-0');
   });
 
   it('活动窗内手动展开流式思考：流式结束 + 推进离场动画后正文仍不收起', async () => {
@@ -290,6 +310,10 @@ describe('mobile thinking expand survives activity collapse', () => {
     clickButtonWithText(container, 'Read 1 file');
     // ToolSummary 明细里的 ThinkingBlock：折叠态预览 = 首行，正文不渲染。
     expect(container.querySelector('[data-thinking-preview]')?.textContent).toBe('第一行');
+    // 行宽约束回归：button 必须 w-full + min-w-0（button 默认 fit-content，长预览会撑破内容区）。
+    const row = container.querySelector('[data-thinking-preview]')!.closest('button')!;
+    expect(row.className).toContain('w-full');
+    expect(row.className).toContain('min-w-0');
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
     clickButtonWithText(container, 'Thought for 1s');
     expect(container.textContent).toContain('内文');

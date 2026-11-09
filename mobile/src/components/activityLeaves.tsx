@@ -14,7 +14,6 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import { agentMessageDetail, toolLabel } from '@shared/turnFold';
 import { fmtDurationShort } from '@shared/format';
-import { TEXT_RIGHT_FADE_MASK } from '@shared/fadeMasks';
 import { thinkingPreview } from '@shared/thinkingPreview';
 import type { RemoteMessage } from '../rpc/protocol';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
@@ -234,33 +233,30 @@ export function ThinkingBlock({
   const elapsed = streaming ? nowTick - createdAt : durationMs;
 
   return (
-    <div>
+    <div className="min-w-0">
       <button
         onClick={() => {
           haptics.impact('light');
           if (controlled) onExpandedChange?.(!open);
           else setUserOpen(!open);
         }}
-        className="flex items-center gap-2 py-0.5 text-left text-[13px]"
+        className="flex w-full min-w-0 items-center gap-2 py-0.5 text-left text-[13px]"
       >
         <RowIconSlot style={{ color: streaming ? 'var(--accent)' : 'var(--ink-soft)' }}>
           <Ic name="brain" size={13} />
         </RowIconSlot>
         {streaming ? (
-          <span className="activity-text font-medium" data-text="Thinking">
+          <span className="activity-text shrink-0 whitespace-nowrap font-medium" data-text="Thinking">
             Thinking
           </span>
         ) : (
-          <span style={{ color: 'var(--ink-soft)' }}>Thought{elapsed != null && elapsed > 0 ? ` for ${fmtDurationShort(elapsed)}` : ''}</span>
+          <span className="shrink-0 whitespace-nowrap" style={{ color: 'var(--ink-soft)' }}>Thought{elapsed != null && elapsed > 0 ? ` for ${fmtDurationShort(elapsed)}` : ''}</span>
         )}
         {preview && (
           <span
             data-thinking-preview
             className="min-w-0 flex-1 truncate"
-            style={{
-              color: 'var(--ink-faint)',
-              ...(streaming ? { WebkitMaskImage: TEXT_RIGHT_FADE_MASK, maskImage: TEXT_RIGHT_FADE_MASK } : {}),
-            }}
+            style={{ color: 'var(--ink-faint)' }}
           >
             {preview}
           </span>
@@ -680,7 +676,7 @@ export function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessa
           haptics.impact('light');
           onToggle();
         }}
-        className={`flex w-full items-baseline gap-2 text-left ${hasText ? '' : 'cursor-default'}`}
+        className={`flex w-full min-w-0 items-baseline gap-2 text-left ${hasText ? '' : 'cursor-default'}`}
         style={{ minHeight: 20 }}
       >
         <RowIconSlot>
@@ -696,10 +692,7 @@ export function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessa
           <span
             data-thinking-preview
             className="min-w-0 flex-1 truncate text-[12px] leading-[20px]"
-            style={{
-              color: 'var(--ink-faint)',
-              ...(running ? { WebkitMaskImage: TEXT_RIGHT_FADE_MASK, maskImage: TEXT_RIGHT_FADE_MASK } : {}),
-            }}
+            style={{ color: 'var(--ink-faint)' }}
           >
             {preview}
           </span>

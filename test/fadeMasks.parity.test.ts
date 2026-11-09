@@ -81,10 +81,10 @@ describe('顶部渐隐遮罩唯一真源', () => {
       if (rel === SOURCE_OF_TRUTH) continue;
       expect(src, `${rel} 用了遮罩常量但未从真源导入`).toContain("from '@shared/fadeMasks'");
     }
-    // 尾部窗口带只作用于「工具活动窗折叠态」（桌面 MessageList + 手机 TurnParts 各一；
+    // 尾部窗口带只作用于「工具活动窗折叠态」（桌面 ActivityWindow + 手机 ActivityGroup 各一；
     // 真源自身持有常量声明，不算消费点）
     expect(filesContaining('WINDOW_TOP_FADE_MASK').filter((f) => f !== SOURCE_OF_TRUTH)).toEqual(
-      ['mobile/src/components/TurnParts.tsx', 'src/renderer/src/components/MessageList.tsx'].sort(),
+      ['mobile/src/components/ActivityGroup.tsx', 'src/renderer/src/components/stream/ActivityWindow.tsx'].sort(),
     );
   });
 });
