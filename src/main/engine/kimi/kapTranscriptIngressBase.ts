@@ -450,7 +450,7 @@ export function goalToLegacySnapshot(goal: GoalInfo | null): Record<string, unkn
   };
 }
 
-export type KapRetryPhase = 'scheduled' | 'started' | 'recovered' | 'exhausted';
+export type KapRetryPhase = 'scheduled' | 'started' | 'recovered' | 'exhausted' | 'cancelled';
 
 // ------------------------------------------------------------ ingress 状态
 
@@ -529,6 +529,8 @@ export interface SubagentViewState {
   buffer: BufferedEvent[];
   bufferBytes: number;
   overflowAudited: boolean;
+  /** 子代理自身 `meta.agent.model`（或 task.model）—— 开卡前先到则随 spawned 带出，开卡后到则补发更新。 */
+  model?: string;
 }
 
 export interface AgentProjection {
@@ -703,6 +705,10 @@ export abstract class KapTranscriptIngressBase {
   protected abstract startRetry(agentId: string, proj: AgentProjection, stepId: string): void;
   protected abstract recoverRetry(agentId: string, proj: AgentProjection, stepId: string): void;
   protected abstract recoverRetries(agentId: string, wireTurnId: string): void;
+  /** 回合被中止 / 消失 / 投影重建时的重试链结清出口。**必须与 `recoverRetries` 成对**：
+   *  只管 `completed` 会让退避窗口点停止后的条目永远停在 waiting，队列被扣死。
+   *  `wireTurnId` 缺省 = 该 agent 全部未终结链。 */
+  protected abstract cancelRetries(agentId: string, wireTurnId?: string): void;
   protected abstract phaseRetryOwnsStep(proj: AgentProjection, stepId: string): boolean;
   protected abstract emitPromptTerminal(
     agentId: string,
@@ -875,6 +881,8 @@ export abstract class KapTranscriptIngressBase {
   }
 
   resetAll(): void {
+    // 整树重建前同样结清：此后没有回合能结清它们。emit 自带 disposed 守卫。
+    for (const agentId of [...this.agents.keys()]) this.cancelRetries(agentId);
     this.agents.clear();
     this.subagents.clear();
     this.seenAgents.clear();
@@ -987,6 +995,9 @@ export abstract class KapTranscriptIngressBase {
 
   protected resetWireProjection(agentId: string): void {
     const proj = this.projection(agentId);
+    // 重建前撤销并上报：静默清空会让条目停在 waiting 扣死队列，且断线窗口内若重试
+    // 已结束，此后没有回合能结清它。
+    this.cancelRetries(agentId);
     proj.startedTurns.clear();
     proj.endedTurns.clear();
     proj.skeleton = undefined;
@@ -1052,7 +1063,12 @@ export abstract class KapTranscriptIngressBase {
     const skeleton = proj.skeleton?.wireTurnId === wireTurnId ? proj.skeleton : undefined;
     const promptId = strOf(header.triggerPromptId) ?? started?.promptId ?? skeleton?.promptId;
     if (agentId === MAIN_AGENT_ID) {
+      // 终态三分解：completed 结清 / failed 耗尽 / cancelled 撤销，三条都必须落到渲染层。
       if (header.state === 'completed') this.recoverRetries(agentId, wireTurnId);
+      else if (header.state === 'cancelled') this.cancelRetries(agentId, wireTurnId);
+      // 耗尽必须在 turn.ended 之前（与 completed 同序）：渲染层在 turn.ended 当场定未读，
+      // 晚到就修正不回来（彻底失败的回合被误判「自愈中」压灭未读）。
+      else if (header.state === 'failed') this.exhaustRetries(agentId, wireTurnId);
       if (started) {
         const endedAtMs = isoMs(header.endedAt);
         const startedAtMs = isoMs(header.startedAt);
@@ -1077,7 +1093,6 @@ export abstract class KapTranscriptIngressBase {
     proj.endedTurns.add(wireTurnId);
     proj.startedTurns.delete(wireTurnId);
     if (skeleton) proj.skeleton = undefined;
-    if (header.state === 'failed') this.exhaustRetries(agentId, wireTurnId);
   }
 
   protected ensureStarted(
@@ -1124,8 +1139,22 @@ export abstract class KapTranscriptIngressBase {
     return localTurn;
   }
 
+  /** 记子代理模型；已开卡则补发 `subagent.model.updated`（旧版引擎的 task/spawned 不带 model，
+   *  只有子 agent 自己的 meta.agent.model 带）。未开卡的随后续 spawned 一并带出。 */
+  protected noteSubagentModel(agentId: string, model: string | undefined): void {
+    if (agentId === MAIN_AGENT_ID || model === undefined || model === '') return;
+    const view = this.subagentView(agentId);
+    if (view.model === model) return;
+    view.model = model;
+    if (!view.spawned || view.terminal) return;
+    this.route(agentId, 'subagent.model.updated', { subagentId: agentId, model });
+  }
+
   protected projectMeta(agentId: string, state: Readonly<KapAgentState>): void {
-    if (agentId !== MAIN_AGENT_ID) return;
+    if (agentId !== MAIN_AGENT_ID) {
+      this.noteSubagentModel(agentId, strOf(asRecord(state.meta.agent)?.model));
+      return;
+    }
     const proj = this.projection(agentId);
     const meta = state.meta;
     this.projectGoal(agentId, proj, meta.goal);

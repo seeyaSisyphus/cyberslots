@@ -222,3 +222,18 @@ describe('RemoteService Pi 思考档目录水合', () => {
     expect(second.view().thinking).toEqual({ current: 'low', available: SONNET_LEVELS, model: SONNET });
   });
 });
+
+describe('RemoteService Antigravity 思考档目录兜底', () => {
+  it('使用该会话 catalogKey 水合的目录值域与默认档', () => {
+    const h = makeService({ ...piMeta('gemini-3.8-flash-low'), engine: 'antigravity', antigravityAccountSlot: 2 });
+    h.svc.setThinkingFallback('antigravity', 'gemini-3.8-flash-low', ['low', 'medium'], 'low');
+    expect(h.view().thinking).toEqual({ current: 'low', available: ['low', 'medium'] });
+    expect(h.effort()).toBe('low');
+  });
+
+  it('没有目录声明时不编造档位', () => {
+    const h = makeService({ ...piMeta('gemini-3.8-flash-low'), engine: 'antigravity' });
+    expect(h.view().thinking).toBeUndefined();
+    expect(h.effort()).toBeUndefined();
+  });
+});

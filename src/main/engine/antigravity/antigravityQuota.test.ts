@@ -1,0 +1,201 @@
+import { describe, expect, it } from 'vitest';
+
+import type { AntigravityHeadlessResult } from './antigravityHeadless';
+import {
+  AntigravityUsageError,
+  antigravityChannelForModel,
+  antigravityQuotaResetAt,
+  antigravityQuotaStatus,
+  antigravityRequiredQuotaWindows,
+  classifyAntigravityAccountError,
+  parseAntigravityUsage,
+} from './antigravityQuota';
+
+const RESET_5H = Date.parse('2026-11-09T13:00:00.000Z');
+const RESET_GEMINI_WEEKLY = Date.parse('2026-11-15T00:00:00.000Z');
+const RESET_3P_5H = Date.parse('2026-11-09T14:00:00.000Z');
+const RESET_3P_WEEKLY = Date.parse('2026-11-16T00:00:00.000Z');
+const RESET_ARGON_WEEKLY = Date.parse('2026-11-17T00:00:00.000Z');
+
+/** 真实 `/usage` 形状：三类分组、共五桶（Gemini 2 + thirdParty 2 + Argon 1）。 */
+const REAL_USAGE: AntigravityHeadlessResult = {
+  status: 'SUCCESS',
+  response: 'usage',
+  command: {
+    name: 'usage',
+    data: {
+      groups: [
+        {
+          name: 'Gemini Models',
+          buckets: [
+            { window: '5h', remaining_fraction: 0.82, reset_time: '2026-11-09T13:00:00.000Z' },
+            { window: 'weekly', remaining_fraction: 0.41, reset_time: '2026-11-15T00:00:00.000Z' },
+          ],
+        },
+        {
+          name: 'Claude and GPT models',
+          buckets: [
+            { window: '5h', remaining_fraction: 0, reset_time: '2026-11-09T14:00:00.000Z' },
+            { window: 'weekly', remaining_fraction: 0, reset_time: '2026-11-16T00:00:00.000Z' },
+          ],
+        },
+        {
+          name: 'Gemini 4 Argon',
+          buckets: [
+            { window: 'weekly', remaining_fraction: 0.67, reset_time: '2026-11-17T00:00:00.000Z' },
+          ],
+        },
+      ],
+    },
+  },
+};
+
+describe('antigravityQuota', () => {
+  it.each([
+    ['gemini-4-argon-high', 'argon'],
+    ['Gemini 4 Argon (High)', 'argon'],
+    ['claude-sonnet-4-6', 'thirdParty'],
+    ['claude-opus-4-6-thinking', 'thirdParty'],
+    ['gpt-oss-120b', 'thirdParty'],
+    ['gpt-5.2', 'thirdParty'],
+    ['gemini-3.1-pro-high', 'gemini'],
+    ['gemma-4-local', 'gemini'],
+    ['', 'unknown'],
+    ['qwen3-coder', 'unknown'],
+  ])('模型 %s → 通道 %s', (model, expected) => {
+    expect(antigravityChannelForModel(model)).toBe(expected);
+  });
+
+  it('Argon 先判，避免被普通 Gemini 规则吞掉', () => {
+    expect(antigravityChannelForModel('gemini-4-argon-medium')).toBe('argon');
+    expect(antigravityRequiredQuotaWindows('argon')).toEqual(['weekly']);
+  });
+
+  it('普通 Gemini 与第三方池都必须同时检查 5 小时和周窗口', () => {
+    expect(antigravityRequiredQuotaWindows('gemini')).toEqual(['5h', 'weekly']);
+    expect(antigravityRequiredQuotaWindows('thirdParty')).toEqual(['5h', 'weekly']);
+  });
+
+  it('真实三类五桶样本：通道、窗口、余量与 reset 时间逐格解析', () => {
+    const quota = parseAntigravityUsage(REAL_USAGE, 1_700_000_000_000);
+    expect(quota.queriedAt).toBe(1_700_000_000_000);
+    expect(quota.windows).toEqual([
+      { channel: 'gemini', window: '5h', remainingFraction: 0.82, resetsAt: RESET_5H },
+      { channel: 'gemini', window: 'weekly', remainingFraction: 0.41, resetsAt: RESET_GEMINI_WEEKLY },
+      { channel: 'thirdParty', window: '5h', remainingFraction: 0, resetsAt: RESET_3P_5H },
+      { channel: 'thirdParty', window: 'weekly', remainingFraction: 0, resetsAt: RESET_3P_WEEKLY },
+      { channel: 'argon', window: 'weekly', remainingFraction: 0.67, resetsAt: RESET_ARGON_WEEKLY },
+    ]);
+    expect(antigravityQuotaStatus(quota, 'gemini')).toBe('available');
+    expect(antigravityQuotaStatus(quota, 'thirdParty')).toBe('exhausted');
+    expect(antigravityQuotaStatus(quota, 'argon')).toBe('available');
+  });
+
+  it('Argon 只认独立周桶：weekly 有余额即 available，weekly 为 0 即 exhausted', () => {
+    const weeklyOnly = (remaining: number) =>
+      parseAntigravityUsage(
+        {
+          status: 'SUCCESS',
+          response: '',
+          command: {
+            name: 'usage',
+            data: { groups: [{ name: 'Gemini 4 Argon', buckets: [{ window: 'weekly', remaining_fraction: remaining }] }] },
+          },
+        },
+        1,
+      );
+    expect(antigravityQuotaStatus(weeklyOnly(1), 'argon')).toBe('available');
+    expect(antigravityQuotaStatus(weeklyOnly(0), 'argon')).toBe('exhausted');
+    // 同一份 quota 里没有 Gemini 5h/周桶 → 普通 Gemini 不得被 Argon 周桶代偿。
+    expect(antigravityQuotaStatus(weeklyOnly(1), 'gemini')).toBe('unknown');
+  });
+
+  it('缺桶 / 未知模型不判 exhausted（未知 ≠ 耗尽）', () => {
+    const gemini5hOnly = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        response: '',
+        command: {
+          name: 'usage',
+          data: { groups: [{ name: 'Gemini Models', buckets: [{ window: '5h', remaining_fraction: 0 }] }] },
+        },
+      },
+      1,
+    );
+    expect(antigravityQuotaStatus(gemini5hOnly, 'gemini')).toBe('unknown');
+    expect(antigravityQuotaStatus(gemini5hOnly, 'thirdParty')).toBe('unknown');
+    expect(antigravityQuotaStatus(gemini5hOnly, 'argon')).toBe('unknown');
+    expect(antigravityQuotaStatus(undefined, 'gemini')).toBe('unknown');
+    expect(antigravityQuotaStatus(parseAntigravityUsage(REAL_USAGE, 1), 'unknown')).toBe('unknown');
+  });
+
+  it('resetAt 取所需窗口的最大值，忽略非本通道与非必需窗口', () => {
+    const quota = parseAntigravityUsage(REAL_USAGE, 1);
+    expect(antigravityQuotaResetAt(quota, 'gemini')).toBe(RESET_GEMINI_WEEKLY);
+    expect(antigravityQuotaResetAt(quota, 'thirdParty')).toBe(RESET_3P_WEEKLY);
+    expect(antigravityQuotaResetAt(quota, 'argon')).toBe(RESET_ARGON_WEEKLY);
+    const noResets = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        response: '',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [{ name: 'Gemini Models', buckets: [{ window: '5h', remaining_fraction: 1 }, { window: 'weekly', remaining_fraction: 1 }] }],
+          },
+        },
+      },
+      1,
+    );
+    expect(antigravityQuotaResetAt(noResets, 'gemini')).toBeUndefined();
+  });
+
+  it('非 SUCCESS 按 auth / restricted / unavailable 分类，且保留原始诊断', () => {
+    const thrown = (result: AntigravityHeadlessResult): AntigravityUsageError => {
+      try {
+        parseAntigravityUsage(result, 1);
+      } catch (error) {
+        expect(error).toBeInstanceOf(AntigravityUsageError);
+        return error as AntigravityUsageError;
+      }
+      throw new Error('expected parseAntigravityUsage to throw');
+    };
+    expect(thrown({ status: 'ERROR', response: '', error: 'authentication required' }).kind).toBe('auth-required');
+    expect(thrown({ status: 'ERROR', response: '', error: '403 permission denied' }).kind).toBe('restricted');
+    expect(thrown({ status: 'ERROR', response: '', error: 'upstream exploded' }).kind).toBe('unavailable');
+    expect(classifyAntigravityAccountError('not signed in')).toBe('auth-required');
+    expect(classifyAntigravityAccountError('account suspended')).toBe('restricted');
+    expect(classifyAntigravityAccountError('network timeout')).toBe('unavailable');
+  });
+
+  it('结构化额度缺失或桶格式不完整 → protocol 错误', () => {
+    const protocol = (result: AntigravityHeadlessResult): void => {
+      expect(() => parseAntigravityUsage(result, 1)).toThrowError(
+        expect.objectContaining({ name: 'AntigravityUsageError', kind: 'protocol' }),
+      );
+    };
+    protocol({ status: 'SUCCESS', response: '' });
+    protocol({ status: 'SUCCESS', response: '', command: { name: 'login', data: { groups: [] } } });
+    protocol({ status: 'SUCCESS', response: '', command: { name: 'usage', data: {} } });
+    protocol({
+      status: 'SUCCESS',
+      response: '',
+      command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [{ window: 'weekly', remaining_fraction: 1.01 }] }] } },
+    });
+    protocol({
+      status: 'SUCCESS',
+      response: '',
+      command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [{ window: 'weekly' }] }] } },
+    });
+    protocol({
+      status: 'SUCCESS',
+      response: '',
+      command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [{ window: 'monthly', remaining_fraction: 1 }] }] } },
+    });
+    protocol({
+      status: 'SUCCESS',
+      response: '',
+      command: { name: 'usage', data: { groups: [{ name: 'Unknown pool', buckets: [{ window: 'weekly', remaining_fraction: 1 }] }] } },
+    });
+  });
+});

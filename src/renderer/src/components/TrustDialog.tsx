@@ -29,6 +29,7 @@ const TRUST_CONSEQUENCE_KEY: Record<EngineId, MsgKey> = {
   claude: 'trustConsequenceClaude',
   opencode: 'trustConsequenceOpencode',
   'omp': 'trustConsequenceOmp',
+  antigravity: 'trustConsequenceAntigravity',
   dsh: 'trustConsequenceDsh',
   pi: 'trustConsequencePi',
   qoder: 'trustConsequenceQoder',

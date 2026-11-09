@@ -630,7 +630,8 @@ function legacyOmpToolCall(
  * @param opts.closed 子代理是否已终态（卡 completed/failed/canceled）。
  *                true 才封 turn_end 让整段折成 `Worked for`；进行中不封 ——
  *                否则实时过程流一出现就被折叠看不见（同 foldFinishedTurns
- *                「进行中回合永不折叠」契约）。
+ *                「进行中回合永不折叠」契约）。closed 同时裁定无后续帧的工具卡：
+ *                有 output → completed，无 output 的 dangling 工具 → canceled。
  * @returns 可直接喂 `buildStream` / `foldFinishedTurns` 的消息数组（时序升序）。
  *          **不含 user** —— 任务书气泡由端内渲染层另行注入（见 SUBAGENT_PROMPT_ID）。
  */
@@ -679,8 +680,20 @@ export function buildTranscriptMessages(
         const legacy = legacyOmpToolCall(e);
         // 执行中增量输出（streaming）不等于终态：引擎先推 partial output，终态由
         // 随后的 tool_result 或转录关闭（closed）裁定 —— 否则手机/桌面会在工具还在
-        // 跑时提前显示「已完成」。
+        // 跑时提前显示「已完成」。显式 ok 优先（ok:false → failed、ok:true → completed，
+        // 即使没有 output）；closed 时：有 output → completed；没有 output 的
+        // dangling 工具 → canceled（终帧丢失也绝不永久转圈）。
         const streaming = e.streaming === true && opts?.closed !== true;
+        const status =
+          e.ok === false
+            ? 'failed'
+            : e.ok === true
+              ? 'completed'
+              : e.output != null && !streaming
+                ? 'completed'
+                : e.output == null && opts?.closed === true
+                  ? 'canceled'
+                  : 'in_progress';
         out.push({
           id,
           turnId: 0,
@@ -693,7 +706,7 @@ export function buildTranscriptMessages(
           toolKind: e.toolKind ?? legacy?.toolKind ?? 'other',
           // 自足工具条目（引擎把结果写回同一条目）：output 即终态。分离式
           // （kimi/claude 另发 tool_result）由下方配对分支回填。
-          status: e.ok === false ? 'failed' : e.output != null && !streaming ? 'completed' : 'in_progress',
+          status,
           content: { text: e.output ?? e.input },
           createdAt: e.ts,
         });

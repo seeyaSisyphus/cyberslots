@@ -54,6 +54,7 @@ import { IconButton } from './IconButton';
 import { Select } from './Select';
 import { SettingGroup, SettingInfoTip, SettingRow, Toggle, applySettingsSearchHighlights, clearSettingsSearchHighlights } from './SettingRow';
 import { EngineCliVersionSection } from './EngineCliVersionSection';
+import { engineCliReadingFromSnapshot } from '@shared/engineCliReadings';
 import { ENGINE_CONFIG_CARDS, ENGINE_DEFAULTS_HINTS, useEngineCatalogReload } from './SettingsPi';
 
 type MainCategory = 'general' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
@@ -3101,24 +3102,7 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
   const statusOf = useCallback(
     (id: EngineId): { installed?: boolean; version?: string } => {
       if (!snap) return { installed: availability?.[id] };
-      switch (id) {
-        case 'codex':
-          return { installed: snap.codex.exists, version: snap.codex.version };
-        case 'kimi':
-          return { installed: snap.kimi.exists, version: snap.kimi.version };
-        case 'opencode':
-          return { installed: snap.opencode.installed, version: snap.opencode.version };
-        case 'omp':
-          return { installed: snap['omp'].installed, version: snap['omp'].version };
-        case 'claude':
-          return { installed: snap.claude.installed, version: snap.claude.version };
-        case 'dsh':
-          return { installed: snap.dsh?.installed, version: snap.dsh?.version };
-        case 'pi':
-          return { installed: snap.pi?.installed, version: snap.pi?.version };
-        case 'qoder':
-          return { installed: snap.qoder?.installed, version: snap.qoder?.version };
-      }
+      return engineCliReadingFromSnapshot(snap, id);
     },
     [snap, availability],
   );

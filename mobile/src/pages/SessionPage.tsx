@@ -48,6 +48,7 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import CronSheet from '../components/CronSheet';
 import WorktreeMergeSheet from '../components/WorktreeMergeSheet';
 import { hasInFlightTurn, hasVisibleActivity, shouldShowTailIndicator, turnActiveOf } from '../components/activityTail';
+import { submitRenameFlow } from './sessionRename';
 import { fmtTurnElapsed } from '@shared/format';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
 import { mergeStreamEcho } from '../components/turnFold';
@@ -3531,19 +3532,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     setSidechat(null);
   };
 
-  /** 重命名提交：store action 乐观更新 + RPC，失败 toast + 回滚（action 内处理）。 */
-  const submitRename = async (): Promise<void> => {
-    const next = renameDraft.trim();
-    if (!next || renaming) return;
-    setRenaming(true);
-    try {
-      await renameSession(sessionId, next);
-      setShowRename(false);
-      showToast(isZh ? '已重命名' : 'Renamed');
-    } finally {
-      setRenaming(false);
-    }
-  };
+  /** 重命名提交：store action 乐观更新 + RPC，失败回滚（action 内处理）。
+   *  弹层只在**成功**时关闭并提示成功；失败保留输入与弹层，只提示失败。 */
+  const submitRename = (): Promise<void> =>
+    submitRenameFlow({ text: renameDraft, renaming, setRenaming, setShowRename, showToast, isZh, sessionId, renameSession });
 
   /** 工作区调整：先拉最新 SafeSessionMeta（含 workspaceRoots 投影）再开弹层。 */
   const openWorkspaceSheet = async (): Promise<void> => {

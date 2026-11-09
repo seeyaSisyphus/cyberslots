@@ -13,7 +13,7 @@ import { Tip } from './Tip';
 import { TriangleAlert } from 'lucide-react';
 import { useId, useMemo } from 'react';
 
-import { ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, QODER_MARK_PATH, QODER_MARK_STROKE_PATH, QODER_MARK_STROKE_WIDTH, QODER_MARK_VIEWBOX, engineGlyphInkTransform, type EngineGlyphId } from '@shared/engineGlyphs';
+import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, QODER_MARK_PATH, QODER_MARK_STROKE_PATH, QODER_MARK_STROKE_WIDTH, QODER_MARK_VIEWBOX, engineGlyphInkTransform, type EngineGlyphId } from '@shared/engineGlyphs';
 import type { EngineId } from '@shared/types';
 import { ENGINE_LABELS, ENGINE_SHORT_LABELS, coerceEngineId, engineLabel } from '@shared/types';
 import { enginePseudoWsKey, useT } from '../i18n';
@@ -29,7 +29,7 @@ export { ENGINE_LABELS, ENGINE_SHORT_LABELS, engineLabel };
 // 新增引擎一律**追加到末尾**（与 dsh 当时一致）：`useEngineOrder` 对已有用户把
 // settings.engineOrder 里缺失的引擎补到末尾，中插会与真实展示序不符。
 // omp（「Oh My Pi」）是 oh-my-pi 的唯一接入形态。
-export const DEFAULT_ENGINE_ORDER: EngineId[] = ['codex', 'opencode', 'kimi', 'claude', 'dsh', 'omp', 'pi', 'qoder'];
+export const DEFAULT_ENGINE_ORDER: EngineId[] = ['codex', 'opencode', 'kimi', 'claude', 'dsh', 'omp', 'pi', 'qoder', 'antigravity'];
 
 /** 「非原生工作区」琥珀警示小图标 — 多目录工作区选引擎处标注无原生多根的引擎，
  *  悬浮显「非原生工作区 — 完整说明」；不用文字徽标以免撑宽/截断引擎名。
@@ -82,6 +82,20 @@ export function EngineIcon({
   const inkTransform = engineGlyphInkTransform(id);
   const wrapInk = (node: JSX.Element): JSX.Element =>
     inkTransform ? <g transform={inkTransform}>{node}</g> : node;
+  if (id === 'antigravity') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className}>
+        <defs>
+          <linearGradient id={gradId} gradientUnits="userSpaceOnUse" x1="2.5" y1="20.5" x2="21.5" y2="3.5">
+            {AGY_STOPS.map(([offset, color]) => (
+              <stop key={offset} offset={offset} stopColor={color} />
+            ))}
+          </linearGradient>
+        </defs>
+        {wrapInk(<path d={AGY_ARCH_PATH} stroke={`url(#${gradId})`} strokeWidth={3} strokeLinecap="round" />)}
+      </svg>
+    );
+  }
   // omp：π/TT 字形，粉→紫品牌对角渐变，不随主题。
   if (id === 'omp') {
     return (

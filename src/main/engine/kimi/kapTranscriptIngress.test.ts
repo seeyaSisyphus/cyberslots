@@ -872,6 +872,129 @@ describe('KapTranscriptIngress goal / retry / compaction / notice', () => {
     expect(recoveredAt).toBeLessThan(endedAt);
   });
 
+  it('无关回合收尾不得结清其它回合的重试链（wireTurnId 隔离）', () => {
+    const h = makeHarness();
+    h.ingress.onReset(resetFrame('main', { meta: { activity: 'idle' } }));
+    h.ingress.onOps(opsFrame('main', [turnOp(liveTurn('t1')), turnOp(liveTurn('t2'))], 2));
+    h.ingress.onOps(
+      opsFrame(
+        'main',
+        [
+          {
+            op: 'meta.merge',
+            meta: {
+              agent: {
+                phase: {
+                  kind: 'retrying',
+                  turnId: 1,
+                  stepId: 't1.1',
+                  failedAttempt: 0,
+                  nextAttempt: 1,
+                  maxAttempts: 3,
+                  delayMs: 500,
+                  errorName: 'rate_limit',
+                  since: 10_000,
+                },
+              },
+            },
+          },
+        ],
+        3,
+      ),
+    );
+    // t2 先完成：t1 的链必须原样留在 waiting（隔离靠 wireTurnId，不靠任何猜测）
+    h.ingress.onOps(opsFrame('main', [turnOp(liveTurn('t2', { state: 'completed', endedAt: 2_500 }))], 4));
+    expect(h.events.filter((e) => e.type === 'turn.retry' && e.payload.phase === 'recovered')).toHaveLength(0);
+    // t1 随后完成：只结清自己那一条
+    h.ingress.onOps(opsFrame('main', [turnOp(liveTurn('t1', { state: 'completed', endedAt: 3_000 }))], 5));
+    expect(h.events.filter((e) => e.type === 'turn.retry' && e.payload.phase === 'recovered')).toHaveLength(1);
+  });
+
+  it('同回合多条重试链只上报一条 recovered（陈旧链静默置态，防渲染层重复派发队列）', () => {
+    const h = makeHarness();
+    h.ingress.onReset(resetFrame('main', { meta: { activity: 'idle' } }));
+    h.ingress.onOps(opsFrame('main', [turnOp(liveTurn('t1'))], 2));
+    // 同一 step 连续两次重试调度：第一次的链被第二次取代，两条都留在 `retries` 里。
+    for (const [seq, failedAttempt, nextAttempt] of [
+      [3, 0, 1],
+      [4, 1, 2],
+    ] as const) {
+      h.ingress.onOps(
+        opsFrame(
+          'main',
+          [
+            {
+              op: 'meta.merge',
+              meta: {
+                agent: {
+                  phase: {
+                    kind: 'retrying',
+                    turnId: 1,
+                    stepId: 't1.1',
+                    failedAttempt,
+                    nextAttempt,
+                    maxAttempts: 3,
+                    delayMs: 500,
+                    errorName: 'rate_limit',
+                    since: 10_000,
+                  },
+                },
+              },
+            },
+          ],
+          seq,
+        ),
+      );
+    }
+    h.ingress.onOps(opsFrame('main', [turnOp(liveTurn('t1', { state: 'completed', endedAt: 2_500 }))], 5));
+
+    const phases = h.events.filter((e) => e.type === 'turn.retry').map((e) => e.payload.phase);
+    expect(phases.filter((p) => p === 'scheduled')).toHaveLength(2);
+    // 关键断言：收尾只发一条 recovered。多条会让渲染层在 500ms 出队窗口内连摘多条排队消息。
+    expect(phases.filter((p) => p === 'recovered')).toHaveLength(1);
+  });
+
+  it('回合被中止（cancelled）必须撤销等待中的重试链并上报 cancelled，而非 recovered', () => {
+    const h = makeHarness();
+    h.ingress.onReset(resetFrame('main', { meta: { activity: 'idle' } }));
+    h.ingress.onOps(opsFrame('main', [turnOp(liveTurn('t1'))], 2));
+    h.ingress.onOps(
+      opsFrame(
+        'main',
+        [
+          {
+            op: 'meta.merge',
+            meta: {
+              agent: {
+                phase: {
+                  kind: 'retrying',
+                  turnId: 1,
+                  stepId: 't1.1',
+                  failedAttempt: 0,
+                  nextAttempt: 1,
+                  maxAttempts: 3,
+                  delayMs: 500,
+                  errorName: 'rate_limit',
+                  since: 10_000,
+                },
+              },
+            },
+          },
+        ],
+        3,
+      ),
+    );
+    h.ingress.onOps(opsFrame('main', [turnOp(liveTurn('t1', { state: 'cancelled', endedAt: 2_500 }))], 4));
+
+    const retries = h.events.filter((e) => e.type === 'turn.retry').map((e) => e.payload);
+    expect(retries.map((r) => r.phase)).toEqual(['scheduled', 'cancelled']);
+    // 中止不是自愈：必须物化成 turn.retry.cancelled，不能复用 recovered（错误卡会误报「已自动恢复」）
+    expect(buildKapInternalEvent('turn.retry', retries[1]!)).toMatchObject({ type: 'turn.retry.cancelled' });
+    const cancelledAt = h.events.findIndex((e) => e.type === 'turn.retry' && e.payload.phase === 'cancelled');
+    const endedAt = h.events.findIndex((e) => e.type === 'turn.ended');
+    expect(cancelledAt).toBeLessThan(endedAt);
+  });
+
   it('step.retry 路径也可见；turn failed 映射 exhausted', () => {
     const h = makeHarness();
     h.ingress.onReset(resetFrame('main', { meta: { activity: 'idle' } }));
@@ -1248,6 +1371,42 @@ describe('KapTranscriptIngress task / subagent / interaction / todo / prompt', (
     expect(h.events.length).toBe(before);
     expect(h.store.stateOf('main')?.meta.goal).toBeUndefined();
     expect(h.store.stateOf('sa1')?.seeded).toBe(true);
+  });
+
+  it.each([
+    { name: '开卡前子 agent meta 先到 → 随 spawned 带出', metaFirst: true },
+    { name: '开卡后子 agent meta 才到 → 补发 subagent.model.updated', metaFirst: false },
+  ])('旧版引擎 task/spawned 不带 model：子 agent 自身 meta.agent.model 补显 · $name', ({ metaFirst }) => {
+    const h = makeHarness();
+    h.ingress.onReset(resetFrame('main', { meta: { activity: 'idle' } }));
+    h.ingress.onOps(opsFrame('main', [turnOp(liveTurn()), stepOp(stepOf())], 2));
+    h.ingress.onOps(
+      opsFrame(
+        'main',
+        [frameOp(toolFrame('tc-parent', { name: 'Agent', display: { kind: 'agent_call', agent_name: 'plan' }, agentRefs: [{ agentId: 'sa1', role: 'child' }] }))],
+        3,
+      ),
+    );
+    const metaOps = opsFrame('sa1', [{ op: 'meta.merge', meta: { agent: { model: 'k3-pro' } } }], 2);
+    if (metaFirst) h.ingress.onOps(metaOps);
+    h.ingress.onOps(
+      opsFrame('main', [taskOp({ taskId: 'task-1', kind: 'subagent', state: 'running', agentId: 'sa1', detached: true, description: '审核' })], 4),
+    );
+    if (!metaFirst) h.ingress.onOps(metaOps);
+    h.ingress.markSubagentHistory('sa1', 'ready');
+
+    const spawned = h.events.find((e) => e.type === 'subagent.spawned');
+    const updates = h.events.filter((e) => e.type === 'subagent.model.updated');
+    if (metaFirst) {
+      expect(spawned?.payload).toMatchObject({ subagentId: 'sa1', model: 'k3-pro' });
+      expect(updates).toHaveLength(0);
+    } else {
+      expect(spawned?.payload.model).toBeUndefined();
+      expect(updates).toHaveLength(1);
+      expect(updates[0]?.payload).toMatchObject({ subagentId: 'sa1', model: 'k3-pro' });
+    }
+    h.ingress.onOps(opsFrame('sa1', [{ op: 'meta.merge', meta: { agent: { model: 'k3-pro' } } }], 9));
+    expect(h.events.filter((e) => e.type === 'subagent.model.updated')).toHaveLength(updates.length);
   });
 
   it('无父 ref 的子代理在 750ms 宽限后独立出卡；swarm 成员带展示序号', () => {

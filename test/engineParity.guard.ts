@@ -95,7 +95,13 @@ function matchBracket(src: string, open: number): number {
  *  必须先跳过类型注解：`const X: EngineId[] = [...]` 里 `EngineId[]` 的 `[]` 会被
  *  误判成数组字面量（实测导致 6 个面整表假阴性 —— 所有引擎都报「未登记」）。 */
 function firstLiteralOpen(src: string, from: number): number {
-  const eq = src.indexOf('=', from);
+  let eq = -1;
+  for (let i = from; i < src.length; i++) {
+    if (src[i] === '=' && src[i + 1] !== '>' && src[i + 1] !== '=' && src[i - 1] !== '=') {
+      eq = i;
+      break;
+    }
+  }
   if (eq < 0) return -1;
   for (let i = eq + 1; i < src.length; i++) {
     const ch = src[i]!;
@@ -276,6 +282,15 @@ export function collectEngineIdsFromText(text: string, engines: readonly string[
 
 // ---------------------------------------------------------------- 观测
 
+export function extractFunctionBodyIds(src: string, anchor: string): string[] | undefined {
+  const at = src.indexOf(anchor);
+  if (at < 0) return undefined;
+  const open = src.indexOf('{', at);
+  const close = matchBracket(src, open);
+  if (open < 0 || close < 0) return undefined;
+  return collectEngineIdsFromText(stripComments(src.slice(open + 1, close)));
+}
+
 export interface Observation {
   ids: Set<string>;
   /** 粗探针（`file-presence`）：只报告不失败。 */
@@ -286,6 +301,26 @@ export type Observed = Observation | { error: string };
 
 /** 按探针抽取实际「该面提到了哪些引擎」。 */
 export function observe(probe: Probe): Observed {
+  if (probe.kind === 'multi') {
+    const ids = new Set<string>();
+    let weak = false;
+    for (const item of probe.probes) {
+      const observed = observe(item);
+      if ('error' in observed) return observed;
+      for (const id of observed.ids) ids.add(id);
+      weak ||= observed.weak;
+    }
+    if (probe.strictEngines) {
+      const observations = probe.probes.map((item) => observe(item));
+      for (const observed of observations) {
+        if ('error' in observed) return observed;
+      }
+      for (const id of probe.strictEngines) {
+        if (!observations.every((observed) => observed.ids.has(id))) ids.delete(id);
+      }
+    }
+    return { ids, weak };
+  }
   const src = readSource(probe.file);
   if (src === undefined) return { error: `PROBE_FILE_MISSING ${probe.file}` };
   let ids: string[] | undefined;
@@ -299,6 +334,9 @@ export function observe(probe: Probe): Observed {
       break;
     case 'switch-cases':
       ids = extractSwitchCases(src, probe.anchor);
+      break;
+    case 'function-body':
+      ids = extractFunctionBodyIds(src, probe.anchor);
       break;
     case 'regex-window':
       ids = extractWindowIds(src, probe.anchor, probe.window);

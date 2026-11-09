@@ -7,7 +7,7 @@
 
 import { useId } from 'react';
 
-import { ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, QODER_MARK_PATH, QODER_MARK_STROKE_PATH, QODER_MARK_STROKE_WIDTH, QODER_MARK_VIEWBOX, engineGlyphInkTransform } from '@shared/engineGlyphs';
+import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS, PI_MARK_PATHS, PI_MARK_VIEWBOX, QODER_MARK_PATH, QODER_MARK_STROKE_PATH, QODER_MARK_STROKE_WIDTH, QODER_MARK_VIEWBOX, engineGlyphInkTransform } from '@shared/engineGlyphs';
 import { coerceEngineId } from '@shared/types';
 
 type EngineId = string;
@@ -38,6 +38,20 @@ export function EngineIcon({
   const wrapInk = (node: JSX.Element): JSX.Element =>
     inkTransform ? <g transform={inkTransform}>{node}</g> : node;
   // 墨迹光学归一已在上面算好，这里各分支只负责字形内容。
+  if (id === 'antigravity') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className}>
+        <defs>
+          <linearGradient id={gradId} gradientUnits="userSpaceOnUse" x1="2.5" y1="20.5" x2="21.5" y2="3.5">
+            {AGY_STOPS.map(([offset, color]) => (
+              <stop key={offset} offset={offset} stopColor={color} />
+            ))}
+          </linearGradient>
+        </defs>
+        {wrapInk(<path d={AGY_ARCH_PATH} stroke={`url(#${gradId})`} strokeWidth={3} strokeLinecap="round" />)}
+      </svg>
+    );
+  }
   // omp：π/TT 字形，粉→紫品牌对角渐变，不随主题。
   if (id === 'omp') {
     return (

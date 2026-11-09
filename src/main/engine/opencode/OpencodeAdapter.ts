@@ -414,9 +414,31 @@ export class OpencodeAdapter implements EngineAdapter {
     emit: (s) => this.emit({ type: 'background.status', ...s }),
     log: (m, f) => log.info('engine.opencode', m, f),
   });
-  /** 自发回合包络标记 + 细分。 */
+  /** 自发回合包络标记 + 细分。
+   *
+   *  `envelopeKind` 决定自发回合收尾时的 `backgroundKind`（压缩 vs 普通任务），
+   *  而「这回合是压缩」的事实由 `session.compaction.started` 给出 —— 它与开络的
+   *  `session.execution.started` **谁先到不确定**：先到就记进 `envelopeKind`，
+   *  后到就落 `envelopeKindPending` 等开络时认领（此前该字段零赋值点，
+   *  压缩类自发回合的 `backgroundKind:'compact'` 语义一直是坏的）。 */
   private spontaneous = false;
   private envelopeKind: 'task' | 'compact' | undefined;
+  /** 开络前已知的包络细分（压缩帧先于执行帧到达时暂存）。 */
+  private envelopeKindPending: 'compact' | undefined;
+
+  /**
+   * 「本回合在途」的**唯一判据**：有 prompt 回合（`turnDone`）**或**自发接续回合
+   * （`spontaneous`）在进行。
+   *
+   * 为什么必须并起来：自发回合没有 prompt 在途，`turnDone` 恒为空。任何 `!turnDone
+   * → 丢弃` 的守卫都会把接续回合的正文/思考/用量/重试信号一起静默吞掉 ——
+   * 真机实证：后台子代理结束后引擎续跑 13 分钟，工具卡落了 97 张而 `text` 与
+   * `thinking` 各 0 行（2026-11-09）。新增「回合在途」判据一律走本 getter，
+   * 不要再各自写 `!this.turnDone`。
+   */
+  private get turnActive(): boolean {
+    return !!this.turnDone || this.spontaneous;
+  }
   /** 子会话（子代理）订阅台账。 */
   private readonly childSessions = new Map<string, ChildSubagentView>();
   private readonly childUnsubs = new Map<string, () => void>();
@@ -627,7 +649,7 @@ export class OpencodeAdapter implements EngineAdapter {
       );
       if (card) this.emit(card);
     }
-    if (this.turnDone) {
+    if (this.turnActive) {
       // 回合进行中服务器停机 = 真错误。**必须带 code/transient**：① 瞬时故障
       //（下次发送自动重启续接），不带则文案里的「中断」命中终态黑名单→永不重试；
       // ② turnError 是单槽，看门狗强杀路径也会走到这里，不带标记会覆盖掉那条。
@@ -1250,7 +1272,7 @@ export class OpencodeAdapter implements EngineAdapter {
 
   /** 看门狗火灾 = server 连续 min 分钟无本会话 SSE 事件。interrupt fire-and-forget。 */
   private onTurnWatchdogFire(min: number): void {
-    if (!this.turnDone) return;
+    if (!this.turnActive) return;
     log.warn('engine.opencode', 'turn watchdog fired — no SSE activity', { idleMin: min, turnId: this.turnId, sessionId: this.sessionID });
     this.emit({
       type: 'error',
@@ -1266,7 +1288,7 @@ export class OpencodeAdapter implements EngineAdapter {
 
   /** 重启共享 serve 进程：host 懒重启 + 会话服务端持久化（ensureLive 原 id 续接）。 */
   private onTurnWatchdogKill(): void {
-    if (!this.turnDone) return;
+    if (!this.turnActive) return;
     log.warn('engine.opencode', 'interrupt failed to recover the turn — restarting shared opencode server', { sessionId: this.sessionID });
     this.emit({
       type: 'error',
@@ -2531,7 +2553,7 @@ export class OpencodeAdapter implements EngineAdapter {
       }
       // -------------------------------------------- 文本 / 推理（真增量）
       case 'session.text.delta': {
-        if (this.cancelRequested || !this.turnDone) return;
+        if (this.cancelRequested || !this.turnActive) return;
         const delta = String(d.delta ?? '');
         if (!delta) return;
         for (const p of this.splitter.push(delta)) {
@@ -2540,7 +2562,7 @@ export class OpencodeAdapter implements EngineAdapter {
         return;
       }
       case 'session.reasoning.delta': {
-        if (this.cancelRequested || !this.turnDone) return;
+        if (this.cancelRequested || !this.turnActive) return;
         const delta = String(d.delta ?? '');
         if (delta) this.emit({ type: 'thinking.delta', turnId: this.turnId, text: delta });
         return;
@@ -2583,7 +2605,7 @@ export class OpencodeAdapter implements EngineAdapter {
         this.stepSeq++;
         this.lastStepTokens = t;
         const used = t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite;
-        if (used > 0 && this.turnDone) {
+        if (used > 0 && this.turnActive) {
           this.emit({ type: 'usage.update', used, size: this.entryOf(this.modelId)?.contextWindow ?? 0 });
         }
         return;
@@ -2621,6 +2643,10 @@ export class OpencodeAdapter implements EngineAdapter {
         // 「压缩前」水位只补空缺，绝不覆盖 —— `compact()` 起跑时已按当时水位记过；
         // 这里再写一次会把基准换成压缩**后**的值，卡片就成 `? → N` 或前值虚高。
         if (this.compactionBefore === undefined) this.compactionBefore = this.contextUsed();
+        // 包络细分：压缩帧可能先于/晚于开络帧到达，两种顺序都要认得出「这回合是压缩」。
+        // 有 prompt 在途（用户回合内的 /compact）不登记 —— 那类收尾走 prompt 回合。
+        if (this.spontaneous) this.envelopeKind = 'compact';
+        else if (!this.turnDone) this.envelopeKindPending = 'compact';
         return;
       }
       case 'session.compaction.ended': {
@@ -2744,7 +2770,7 @@ export class OpencodeAdapter implements EngineAdapter {
       }
       case 'session.retry.scheduled':
         // 契约 425：回合外/重放的迟到帧不得公告。
-        if (this.turnDone) this.engineRetry.scheduled(d);
+        if (this.turnActive) this.engineRetry.scheduled(d);
         return;
       case 'session.execution.started': {
         // v2 引擎自起接续（后台子代理结束后的自动续跑）：**唯一触发点**。
@@ -3263,6 +3289,9 @@ export class OpencodeAdapter implements EngineAdapter {
   private openSpontaneousTurn(): void {
     if (this.spontaneous) return;
     this.spontaneous = true;
+    // 认领开络前已到达的包络细分（压缩帧先到的那一半竞态）。
+    this.envelopeKind = this.envelopeKindPending;
+    this.envelopeKindPending = undefined;
     const turnId = ++this.turnId;
     this.turnStartedAt = Date.now();
     this.turnUsage.reset();
@@ -3285,6 +3314,8 @@ export class OpencodeAdapter implements EngineAdapter {
     this.turnDone = () => undefined;
     this.finishTurn('background', kind ?? 'task');
     this.turnDone = prev;
+    // 收尾即清细分：否则下一个普通接续回合会继承 'compact'，收尾打出错误的 backgroundKind。
+    this.envelopeKind = undefined;
   }
 
   private emitModels(): void {

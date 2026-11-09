@@ -36,8 +36,8 @@ describe('filterKnownEngineIds / isKnownEngineId（展示层列表收敛）', ()
   it('★ 未知（含已退役）id 被丢弃，当前 id 保序保留、重复去重', () => {
     // 场景：旧桌面宿主仍把已退役引擎 id 投影进 settings.engineOrder / engine.listAvailable。
     // 去掉过滤 → 手机上会多出一个「原始 id + 空白图标」的幽灵引擎（本次回归的现场）。
-    expect(filterKnownEngineIds(['kimi', 'antigravity', 'dsh', 'kimi', 'codex'])).toEqual(['kimi', 'dsh', 'codex']);
-    expect(filterKnownEngineIds(['antigravity'])).toEqual([]);
+    expect(filterKnownEngineIds(['kimi', 'retired-engine', 'dsh', 'kimi', 'codex'])).toEqual(['kimi', 'dsh', 'codex']);
+    expect(filterKnownEngineIds(['retired-engine'])).toEqual([]);
   });
 
   it('旧 id 归一后按当前引擎保留（omp-rpc → omp）', () => {

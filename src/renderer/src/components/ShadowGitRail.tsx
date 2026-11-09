@@ -35,7 +35,7 @@ export default function ShadowGitRail({ sessionId, refusal }: { sessionId: strin
   const { key, hintKey, params } = shadowRefusalRender(refusal);
 
   return (
-    <div className="group border-b border-line bg-bg-panel">
+    <div className="group border-b border-line bg-bg-panel/60">
       <div className={RAIL_HEADER_ROW}>
         <button onClick={() => setOpen(!open)} className={RAIL_HEADER_BTN}>
           <ChevronRight size={12} className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`} />

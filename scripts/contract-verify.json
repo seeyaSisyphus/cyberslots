@@ -26,6 +26,16 @@
         "src/renderer/src/components/PermissionSheet.tsx"
       ]
     },
+    "120": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/store/chatStore.retryQueue.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/store/chatStore.ts",
+        "src/renderer/src/store/queueDispatchDiagnostics.ts"
+      ]
+    },
     "200": {
       "kind": "invariant",
       "verify": [
@@ -338,6 +348,19 @@
         "src/renderer/src/components/MessageList.tsx",
         "mobile/src/components/activityLeaves.tsx",
         "mobile/src/components/ActivityGroup.tsx"
+      ]
+    },
+    "522": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/kimi/kapTranscriptIngress.test.ts",
+        "src/renderer/src/store/chatStore.retryQueue.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/kimi/kapTranscriptIngressBase.ts",
+        "src/main/engine/kimi/kapTranscriptIngressTasks.ts",
+        "src/renderer/src/store/chatStore.ts",
+        "src/renderer/src/store/queueDispatchDiagnostics.ts"
       ]
     }
   }

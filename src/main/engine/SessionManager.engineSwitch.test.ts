@@ -328,6 +328,18 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
     expect(detail).toContain('全部 5 轮的提问与回答都在场');
   });
 
+  it('切引擎分支继承标题：源仍是默认哨兵时沿祖先链取最近的非默认标题', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    injectSession(sm, metaOf('root', 'codex', { title: '浅色模式侧栏配色' }));
+    injectSession(sm, metaOf('s1', 'codex', { title: '新会话', parentId: 'root' }));
+    seedMessages(sm, 's1', history(2));
+    state.window = 10_000_000;
+
+    const created = await sm.forkToEngine('s1', 'kimi');
+    expect(created.title).toBe('浅色模式侧栏配色');
+    expect(created.parentId).toBe('s1');
+  });
+
   it('full 档切成功：分割线报告全量轮数与 ≈tokens', async () => {
     const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
     injectSession(sm, metaOf('s1', 'codex'));
@@ -1179,6 +1191,84 @@ describe('forkToEngine 分支会话的上下文窗口与占用种子（2026-10-0
   });
 });
 
+describe('forkToEngine · 源会话进行中', () => {
+  it('★ running 源切到 kimi（文本种子）：正文/Thinking/工具保留，分支收口、种子标被中断，源不变', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    injectSession(sm, metaOf('s1', 'codex', { status: 'running' }));
+    const thinking: UnifiedMessage = {
+      kind: 'thinking', id: 'th1', turnId: 1, text: '仍在推理的内容', streaming: true, createdAt: 2,
+    };
+    const tool: UnifiedMessage = {
+      kind: 'tool_call', id: 'tc1', turnId: 1, toolCallId: 'call-1', title: '正在读取文件',
+      toolKind: 'read', status: 'in_progress', content: { text: '已读取一半' }, createdAt: 3,
+    };
+    seedMessages(sm, 's1', [...history(1), thinking, tool]);
+    state.window = 10_000_000; // 大窗口：避免 full 档 over，聚焦恢复语义
+
+    const created = await sm.forkToEngine('s1', 'kimi');
+
+    // 文本种子走的是恢复后的历史：工具有「被中断」标记，正文在种子内。
+    const seed = seedOf(sm, created.id);
+    expect(seed).toContain('提问 1 请继续处理这一段');
+    expect(seed).toContain('被中断');
+
+    // 分支消息：正文/Thinking/工具内容保留，进行中状态收口。
+    const branch = sm.getMessages(created.id);
+    expect(branch.some((m) => m.kind === 'text' && m.text === '回答 1 的内容')).toBe(true);
+    expect(branch.find((m) => m.kind === 'thinking')).toMatchObject({ text: '仍在推理的内容', streaming: false });
+    expect(branch.find((m) => m.kind === 'tool_call')).toMatchObject({
+      status: 'canceled',
+      content: { text: '已读取一半' },
+    });
+    expect(dividerOf(sm, created.id).some((t) => t.includes('派生期间有任务执行'))).toBe(true);
+
+    // 源会话原样保留，仍可继续执行。
+    const source = sm.getMessages('s1');
+    expect(source.find((m) => m.kind === 'thinking')).toMatchObject({ streaming: true });
+    expect(source.find((m) => m.kind === 'tool_call')).toMatchObject({ status: 'in_progress' });
+  });
+
+  it('★ running + 空历史：不得原地 close 源会话，改为新建分支并公告', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    const live = injectSession(sm, metaOf('s1', 'codex', { status: 'running', engineSessionId: 'codex-native' }));
+    state.window = 10_000_000;
+
+    const created = await sm.forkToEngine('s1', 'kimi');
+
+    // 源会话必须原地保留：不是 in-place 换引擎，也不能被 close。
+    expect(created.id).not.toBe('s1');
+    expect(created.parentId).toBe('s1');
+    const src = liveSessions(sm).get('s1')!;
+    expect(src.meta).toBe(live.meta);
+    expect(src.meta.engine).toBe('codex');
+    expect(src.meta.status).toBe('running');
+    expect(src.meta.engineSessionId).toBe('codex-native');
+    // 空历史 + 忙源：分支照建，公告如实披露派生期间有任务执行。
+    expect(dividerOf(sm, created.id).some((t) => t.includes('派生期间有任务执行'))).toBe(true);
+  });
+
+  it('★ 入口安静但 close 前出现新消息：拒绝原地切换且源会话不动', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    const live = injectSession(sm, metaOf('s1', 'codex', { status: 'idle' }));
+    state.window = 10_000_000;
+    // 第一次快照为空（入口安静）；随后源会话收到新消息（close 前复检命中）。
+    let calls = 0;
+    const spy = vi.spyOn(sm, 'getMessages').mockImplementation(() => {
+      calls += 1;
+      return calls === 1 ? [] : [{ kind: 'user', id: 'u-new', turnId: 1, text: '刚发出的提问', createdAt: 2 }];
+    });
+    try {
+      await expect(sm.forkToEngine('s1', 'kimi')).rejects.toThrow(/请等当前回合结束后重试/);
+      expect(live.meta.engine).toBe('codex');
+      expect(live.meta.status).toBe('idle');
+      expect(liveSessions(sm).has('s1')).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(sm.getMessages('s1')).toEqual([]);
+  });
+});
+
 describe('多轮已压缩会话 1M→1M 切引擎 / fork 与原生交接超窗门禁', () => {
   let fakeHome = '';
   let prevHome: string | undefined;
@@ -1436,5 +1526,31 @@ describe('多轮已压缩会话 1M→1M 切引擎 / fork 与原生交接超窗�
     expect(forkedOverflow.engineSessionId).toBeUndefined();
     expect(forkedOverflow.contextSeed).toBeDefined();
     expect(forkedOverflow.branchSeedTokens!).toBeLessThanOrEqual(1_000_000);
+  });
+});
+
+describe('Antigravity 单条投递上限与当前消息优先', () => {
+  it('大窗口也拒绝超限全量；keep-prose 实际种子受限且当前消息置前', async () => {
+    const sm = makeSM({ antigravity: { modelId: 'gemini-3.8-flash-low' } });
+    injectSession(sm, metaOf('s1', 'omp'));
+    seedMessages(sm, 's1', history(200, 60_000));
+    state.window = 1_000_000;
+
+    const plan = await sm.planEngineSwitch('s1', 'antigravity');
+    expect(plan.tier).toBe('over');
+    expect(plan.keepProseFit?.budgetChars).toBe(57_600);
+    expect(plan.keepProseFit?.seedChars).toBeLessThanOrEqual(57_600);
+    await expect(sm.forkToEngine('s1', 'antigravity', { handover: { mode: 'full' } })).rejects.toThrow(/单次投递上限/);
+    state.window = 0;
+    await expect(sm.forkToEngine('s1', 'antigravity', { handover: { mode: 'full' } })).rejects.toThrow(/40,000/);
+
+    const created = await sm.forkToEngine('s1', 'antigravity', { handover: { mode: 'keep-prose' } });
+    const { texts } = attachAdapter(sm, created.id, async () => undefined);
+    await sm.prompt(created.id, '接着处理最新截图');
+    expect(texts[0]).toBeDefined();
+    expect(texts[0]!.startsWith('用户消息：接着处理最新截图\n\n')).toBe(true);
+    expect(texts[0]).toContain('提问 1 请继续处理这一段');
+    expect(texts[0]!.length).toBeLessThanOrEqual(57_700);
+    expect(seedOf(sm, created.id)).toBe('');
   });
 });

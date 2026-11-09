@@ -429,7 +429,7 @@ export type RegistryCommandInfo = SlashCommandInfo & { source?: string };
  *  + skill:name 引擎侧解析）与 KAP（适配器拦截走 :activate）；
  *  **omp**（`available_commands_update` 推送命令目录即自解析的证据）——
  *  同样透传，不得让客户端展开。 */
-const NATIVE_SLASH_ENGINES = new Set<EngineId>(['claude', 'kimi', 'omp', 'pi', 'qoder']);
+const NATIVE_SLASH_ENGINES = new Set<EngineId>(['claude', 'kimi', 'omp', 'antigravity', 'pi', 'qoder']);
 // 豁免说明：本集合 = 引擎自解析斜杠文本的**透传短路**，与能力表的
 // `nativeSlashCommand` / `nativeSkillPrompt` 面正交；membership 由
 // test/engineParity 的 registry.nativeSlash 面看守，刻意不建 32 面表新 face
@@ -529,12 +529,14 @@ export interface PromptDispatchPlan {
   expanded: boolean;
 }
 
+const SEED_USER_FIRST_ENGINES: ReadonlySet<EngineId> = new Set(['antigravity']);
+
 /**
  * 一次投递的「seed × 斜杠路由 × 原生斜杠」取舍（决策表单一直源）：
  * - 原生斜杠：原文透传，seed **保留**到下一条（`/` 必须留在行首）；
  * - text 路由：seed 折进同一载荷（本条消费）；
  * - command/skill 路由：保持 route、seed 保留（原生 args 不能承载上下文）；
- * - 普通文本：seed 前置。
+ * - 普通文本：seed 前置（agy 当前用户消息前置）。
  */
 export function planPromptDispatch(input: {
   engine: EngineId;
@@ -558,7 +560,11 @@ export function planPromptDispatch(input: {
   if (route) return { seedAttached: false, engineText: text, route, expanded: false };
   return {
     seedAttached: !!seed,
-    engineText: seed ? `${seed}\n\n用户消息：${text}` : text,
+    engineText: seed
+      ? SEED_USER_FIRST_ENGINES.has(input.engine)
+        ? `用户消息：${text}\n\n${seed}`
+        : `${seed}\n\n用户消息：${text}`
+      : text,
     route: null,
     expanded: false,
   };

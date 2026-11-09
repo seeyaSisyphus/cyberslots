@@ -17,6 +17,7 @@ import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
+import { antigravityAccountPoolToOmpQuota, type AntigravityAccountPoolSnapshot } from '@shared/antigravity';
 import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { formatTrendTickLabel, sameDay } from '@shared/dates';
 import { engineDisplayLabel, filterKnownEngineIds } from '@shared/types';
@@ -232,6 +233,7 @@ export default function UsageStatsTab(): JSX.Element {
   // 筛选条只认当前在册引擎：旧桌面宿主仍会在 engineOrder 里投影已退役 id，
   // 直接渲染会得到「空白图标 + 原始 id」的幽灵筛选项（字形与展示名已同批退役）。
   const engines = useMemo(() => filterKnownEngineIds(settings?.engineOrder ?? []), [settings?.engineOrder]);
+  const antigravityEnabled = engines.includes('antigravity');
   const [engine, setEngine] = useState<string>('all');
   const [range, setRange] = useState<RangePreset>('today');
   const [data, setData] = useState<UsageStatsResult | null>(null);
@@ -239,6 +241,9 @@ export default function UsageStatsTab(): JSX.Element {
   const [error, setError] = useState(false);
   const [quotas, setQuotas] = useState<ProviderQuotaInfo[] | undefined>(undefined);
   const [omp, setOmp] = useState<OmpQuota | undefined>(undefined);
+  const [antigravityPool, setAntigravityPool] = useState<AntigravityAccountPoolSnapshot | undefined>(undefined);
+  const [antigravityRefreshing, setAntigravityRefreshing] = useState(false);
+  const [antigravityError, setAntigravityError] = useState<string | undefined>(undefined);
   const [sort, setSort] = useState<ModelSortState>(() => loadSavedModelSort());
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
   const sortBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -285,6 +290,19 @@ export default function UsageStatsTab(): JSX.Element {
       .catch(() => setOmp({ ok: false, accounts: [], queriedAt: Date.now() }));
   }, []);
 
+  // Antigravity 账号池走独立的 `antigravity.accounts`：与统计/其他套餐余量互不牵连。
+  // 失败只记错误、不清空已拿到的快照（刷新期间不闪空）。
+  const loadAntigravity = useCallback((refresh: boolean): void => {
+    if (!antigravityEnabled || connState !== 'ready') return;
+    setAntigravityRefreshing(true);
+    setAntigravityError(undefined);
+    void client
+      .call<AntigravityAccountPoolSnapshot>('antigravity.accounts', { refresh }, 60_000)
+      .then((snapshot) => setAntigravityPool(snapshot))
+      .catch((cause: unknown) => setAntigravityError(cause instanceof Error ? cause.message : String(cause)))
+      .finally(() => setAntigravityRefreshing(false));
+  }, [antigravityEnabled, connState]);
+
   useEffect(() => {
     void load();
     const id = window.setInterval(() => void load(), REFRESH_MS);
@@ -294,6 +312,29 @@ export default function UsageStatsTab(): JSX.Element {
   useEffect(() => {
     loadQuotas();
   }, [loadQuotas]);
+
+  useEffect(() => {
+    loadAntigravity(false);
+  }, [loadAntigravity]);
+
+  // 首屏快照带 `refreshing` 时后台仍在逐个账号查 /usage：轮询拿更新，
+  // 账号卡先显示、额度后补齐，不阻塞统计/其他套餐余量。
+  useEffect(() => {
+    if (!antigravityPool?.refreshing || !antigravityEnabled || connState !== 'ready') return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void client
+        .call<AntigravityAccountPoolSnapshot>('antigravity.accounts', { refresh: false }, 60_000)
+        .then((snapshot) => {
+          if (!cancelled) setAntigravityPool(snapshot);
+        })
+        .catch(() => undefined);
+    }, 1500);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [antigravityPool, antigravityEnabled, connState]);
 
   const totals = data?.totals;
   const freshInput = Math.max(0, (totals?.inputTokens ?? 0) - (totals?.cachedTokens ?? 0));
@@ -330,6 +371,18 @@ export default function UsageStatsTab(): JSX.Element {
       return dir * ((av as number) - (bv as number));
     });
   }, [data?.byModel, sort, lang]);
+  const antigravityQuota = useMemo(
+    () =>
+      antigravityPool
+        ? antigravityAccountPoolToOmpQuota(antigravityPool, {
+            slotLabel: (slot) => t('antigravityAccountN', { n: slot }),
+          })
+        : undefined,
+    [antigravityPool, t],
+  );
+  // 有真实 quota 的账号才出卡；初次失败且没有快照时仍给一张带错误信息的卡，而不是静默消失。
+  const antigravityAccountErrors = antigravityPool?.accounts.filter((account) => account.error && (account.status === 'error' || account.quota !== undefined)) ?? [];
+  const showAntigravity = (antigravityQuota?.accounts.length ?? 0) > 0 || antigravityError !== undefined || antigravityAccountErrors.length > 0;
   const chipCls = (on: boolean): React.CSSProperties => ({
     border: `1px solid ${on ? 'var(--accent)' : 'var(--line)'}`,
     background: on ? 'var(--accent-soft)' : 'var(--bg-input)',
@@ -547,9 +600,47 @@ export default function UsageStatsTab(): JSX.Element {
               <h2 className="mb-2 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>Oh My Pi</h2>
               <div className="space-y-2">
                 {omp.accounts.map((acc, i) => (
-                  <OmpAccountRow key={acc.email ?? i} account={acc} lang={lang} />
+                  <OmpAccountRow key={acc.label ?? acc.email ?? i} account={acc} lang={lang} />
                 ))}
               </div>
+            </div>
+          )}
+          {/* Antigravity 账号池额度 — 与 Oh My Pi 同构，三通道分组 */}
+          {showAntigravity && (
+            <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+              <div className="mb-2 flex items-center justify-between">
+                <h2 className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{engineDisplayLabel('antigravity')}</h2>
+                <button
+                  type="button"
+                  aria-label={t('antigravityRefreshQuotas')}
+                  disabled={antigravityRefreshing || antigravityPool?.refreshing === true || connState !== 'ready'}
+                  onClick={() => {
+                    haptics.impact('light');
+                    loadAntigravity(true);
+                  }}
+                  className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ink-faint)] transition active:scale-95 active:bg-[var(--bg-hover)] disabled:opacity-40"
+                >
+                  {antigravityRefreshing || antigravityPool?.refreshing === true ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={13} />}
+                </button>
+              </div>
+              {antigravityError && (
+                <div role="alert" className="mb-2 text-[11px]" style={{ color: 'var(--err)' }}>
+                  {t('antigravityAccountError')}
+                  {antigravityError ? ` · ${antigravityError}` : ''}
+                </div>
+              )}
+              {antigravityAccountErrors.length > 0 && (
+                <div role="alert" className="mb-2 text-[11px]" style={{ color: 'var(--err)' }}>
+                  {antigravityAccountErrors.map((account) => `${t('antigravityAccountN', { n: account.slot })} · ${account.error}`).join('；')}
+                </div>
+              )}
+              {antigravityQuota && antigravityQuota.accounts.length > 0 && (
+                <div className="space-y-2">
+                  {antigravityQuota.accounts.map((account, i) => (
+                    <OmpAccountRow key={account.label ?? account.email ?? i} account={account} lang={lang} />
+                  ))}
+                </div>
+              )}
             </div>
           )}
           {/* 趋势图 */}
@@ -691,7 +782,7 @@ function mobileWindowLabel(w: OmpQuotaWindow, lang: string): string {
 
 /** 按通道分组（不是 family）：argon 与 gemini 主池 family 同为 gemini，
  *  只有 channel 能区分；旧版桌面投影无 channel 时回落 family。 */
-function groupMobileWindows(windows: OmpQuotaWindow[]): Array<{ channel: string; windows: OmpQuotaWindow[] }> {
+function groupMobileWindows(windows: OmpQuotaWindow[]): Array<{ channel: string; channelLabel?: string; windows: OmpQuotaWindow[] }> {
   const grouped: Record<string, OmpQuotaWindow[]> = {};
   for (const w of windows) {
     const c = w.channel ?? w.family ?? 'claude';
@@ -700,18 +791,38 @@ function groupMobileWindows(windows: OmpQuotaWindow[]): Array<{ channel: string;
   const order: Record<string, number> = { claude: 0, gemini: 1, 'gemini-argon': 2 };
   return Object.keys(grouped)
     .sort((a, b) => (order[a] ?? 99) - (order[b] ?? 99))
-    .map((channel) => ({ channel, windows: grouped[channel]! }));
+    .map((channel) => ({
+      channel,
+      channelLabel: grouped[channel]!.find((w) => w.channelLabel)?.channelLabel,
+      windows: grouped[channel]!,
+    }));
 }
 
-function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lang: string }): JSX.Element {
+export function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lang: string }): JSX.Element {
   const groups = groupMobileWindows(account.windows);
+  const title = account.label ?? account.email;
   const hasRemain = account.windows.some((w) => (w.remainingFraction ?? 0) > 0);
+  if (account.pending) {
+    return (
+      <div className="rounded-xl p-3 text-[11.5px]" style={{ background: 'var(--bg-input)' }}>
+        {title && (
+          <div className="mb-2.5 flex items-center justify-between gap-2">
+            <span className="truncate font-medium text-[12px]" style={{ color: 'var(--ink)' }}>{title}</span>
+          </div>
+        )}
+        <div className="flex items-center gap-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+          <BrandSpinner size={12} color="var(--accent)" />
+          {lang === 'zh' ? '额度查询中…' : 'Checking quota…'}
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="rounded-xl p-3 text-[11.5px]" style={{ background: 'var(--bg-input)' }}>
-      {account.email && (
+      {title && (
         <div className="mb-2.5 flex items-center justify-between gap-2">
           <span className="truncate font-medium text-[12px]" style={{ color: 'var(--ink)' }}>
-            {account.email}
+            {title}
           </span>
           {hasRemain && (
             <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: 'var(--ok)' }} />
@@ -730,7 +841,7 @@ function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lang: stri
             <div key={g.channel} className="space-y-1.5">
               <div className="flex items-center gap-1.5">
                 <span className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-semibold ${fam.badgeClass}`}>
-                  {fam.name}
+                  {g.channelLabel ?? fam.name}
                 </span>
               </div>
               <div

@@ -4,8 +4,8 @@
  * ## 与既有能力面的关系
  *
  * `subagentCards` 面问「会不会出卡」；本包问「卡上字段映射对不对」。二者引擎集合
- * 完全重合，但本包是**字段级**：8 字段 × 6 引擎逐格断言（矩阵真源 =
- * `@shared/engineCapabilities` 的 `SUBAGENT_CARD_FIELDS`）。
+ * 完全重合，但本包是**字段级**：9 字段 × 7 引擎逐格断言（矩阵真源 =
+ * `@shared/engineCapabilities` 的 `SUBAGENT_CARD_FIELDS`；pi 无子代理面）。
  *
  * ## 验收口径（与六面同构，但按字段级矩阵逐格核）
  *
@@ -49,6 +49,7 @@ import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
 import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
 import { DshAdapter } from '../../src/main/engine/dsh/DshAdapter';
 import { normalizeFollowItem } from '../../src/main/engine/dsh/protocol';
+import { createAntigravityHarness } from '../../src/main/engine/antigravity/fixtures/fakeAgent';
 import { KimiKapAdapter } from '../../src/main/engine/kimi/KimiKapAdapter';
 import { OmpAdapter } from '../../src/main/engine/omp/OmpAdapter';
 import {
@@ -76,7 +77,7 @@ type CapabilityEngine = EngineId;
 /**
  * 引擎键集 = `EngineId`（`omp` 是 oh-my-pi 的唯一接入形态；旧 ACP 壳已移除）。
  */
-const ENGINES: readonly CapabilityEngine[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'];
+const ENGINES = Object.keys(SUBAGENT_CARD_FIELDS) as CapabilityEngine[];
 
 /** 子会话**实时流**桩：childId → 监听器（宿主 `subscribeSubagent` 的测试替身）。 */
 const childStreamListeners = new Map<string, (evt: unknown) => void>();
@@ -448,8 +449,7 @@ async function drive(engine: CapabilityEngine): Promise<Probe> {
       return p;
     }
     default: {
-      // 不可达兜底（6 引擎都已在上方穷举；dsh 经 `driveHydratingDsh` 走完整补明细路径）。
-      return makeKimi();
+      throw new Error(`No subagent driver for ${engine}`);
     }
   }
 }
@@ -506,7 +506,7 @@ describe('conformance · 子代理卡字段（taskPrompt）', () => {
   });
 
   it('★ 声明 native 的引擎必须都在本面覆盖（不许发免检）', () => {
-    const covered: CapabilityEngine[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'];
+    const covered: CapabilityEngine[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'antigravity', 'qoder'];
     const missing = nativesOf('taskPrompt').filter((e) => !covered.includes(e));
     expect(missing, `taskPrompt 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
@@ -701,7 +701,7 @@ describe('conformance · 子代理卡字段（结果落点 resultText）', () =>
 
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
     // resultText 的 native 引擎 = 六家产卡者（本包已覆盖 kimi/claude/codex/opencode/omp/dsh）。
-    expect(nativesOf('resultText')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh']);
+    expect(nativesOf('resultText')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'antigravity', 'qoder']);
   });
 
   it('★ 变异自检：结果为空串却当作有结果必须判红', () => {
@@ -1006,7 +1006,7 @@ describe('conformance · 子代理卡字段（角色 agentType / 模型 model）
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
     // dsh 只有 model 一列 native：agentType 全链无此概念（子会话的 `subagent` 投影
     // 也只承载 mode/label），故不进 agentType 的名单。
-    expect(nativesOf('agentType')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude']);
+    expect(nativesOf('agentType')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'antigravity', 'qoder']);
     expect(nativesOf('model')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh']);
   });
 
@@ -1097,6 +1097,34 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
     expect((c.subagent as Json).modelSource).toBeUndefined();
     expect(c.bgTracking).toBeUndefined();
     await p.dispose();
+  });
+
+  it('antigravity.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）', async () => {
+    const h = createAntigravityHarness({
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'task-1', title: 'invoke_subagent', status: 'in_progress', rawInput: { name: 'invoke_subagent', subagent_type: 'Explore', prompt: '找出登录入口' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'task-1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: '入口在 login.ts' } }] });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    try {
+      await h.adapter.start();
+      await h.adapter.prompt('hi');
+      const c = cardContent(h.events)!;
+      expect(c.taskPrompt).toBe('找出登录入口');
+      expect(c.text).toBe('入口在 login.ts');
+      expect((c.subagent as Json).agentType).toBe('Explore');
+      // agy ACP 没有过程流 / 逐子代理用量 / 后台终态 / 模型元数据 / 实例名 —— 逐格如实不产。
+      expect(c.progress).toBeUndefined();
+      expect((c.subagent as Json).stats).toBeUndefined();
+      expect(c.background).toBeUndefined();
+      expect(c.bgTracking).toBeUndefined();
+      expect((c.subagent as Json).model).toBeUndefined();
+      expect((c.subagent as Json).name).toBeUndefined();
+      cover('antigravity.taskPrompt', 'antigravity.resultText', 'antigravity.agentType');
+    } finally {
+      await h.cleanup();
+    }
   });
 
   it('qoder.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）', async () => {
@@ -1244,7 +1272,7 @@ describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
     expect(/stats:\s*\{\s*totalTokens:\s*detail\.totalTokens\s*\}/.test(src)).toBe(true);
   });
 
-  it('★ 穷举：字段表 6 引擎 × 9 字段无空格，且与面级 native 集合一致', () => {
+  it('★ 穷举：字段表全引擎 × 9 字段无空格，且与面级 native 集合一致', () => {
     for (const e of ENGINES) {
       for (const f of SUBAGENT_CARD_FIELD_IDS) {
         expect(SUBAGENT_CARD_FIELDS[e][f], `${e}.${f} 无声明`).toBeTruthy();
@@ -1254,7 +1282,7 @@ describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
     const withFields = ENGINES.filter((e) =>
       SUBAGENT_CARD_FIELD_IDS.some((f) => SUBAGENT_CARD_FIELDS[e][f].state === 'native'),
     );
-    expect(withFields.sort()).toEqual([...ENGINES].sort());
+    expect(withFields.sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'qoder']);
   });
 
   it('★ 字段级 native 的每格都必须在本包有对应断言（防「声明了没测」）', () => {

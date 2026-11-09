@@ -102,6 +102,7 @@ import { resolveKimiCli } from './kimi/resolveKimi';
 import { resolveOmpCli, lastOmpVersionError } from './ompShared/resolveOmp';
 import { PI_NPM_PACKAGE, resolvePiCli } from './pi/resolvePi';
 import { QODER_NPM_PACKAGE, resolveQoderCli } from './qoder/resolveQoder';
+import { resolveAntigravityCli } from './antigravity/resolveAntigravity';
 import { resolveOpencodeCli } from './opencode/resolveOpencode';
 import { resolveDshCliForUpdate } from './dsh/resolveDsh';
 import type { EngineCliPlanReading } from './engineCliReadings';
@@ -326,6 +327,14 @@ const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
       updateArgs: ['update'],
       upToDatePattern: /(?:already|is)\s+up to date/i,
       manualPattern: /update manually|please upgrade manually|auto-?upgrade is disabled/i,
+    },
+  },
+  antigravity: {
+    resolve: (settings) => resolveAntigravityCli([], settings.antigravityCliPath),
+    selfUpdater: {
+      updateArgs: ['update'],
+      upToDatePattern: /(?:already|is)\s+up to date|no updates available/i,
+      manualPattern: /update manually|please upgrade manually|download interrupted/i,
     },
   },
   claude: {

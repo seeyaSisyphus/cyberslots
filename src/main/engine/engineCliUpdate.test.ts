@@ -43,7 +43,7 @@ import {
   phaseFromUpdaterLine,
   type EngineCliUpdateDeps,
 } from './engineCliUpdate';
-import type { EngineCliUpdateProgress, EngineId } from '@shared/types';
+import { ENGINE_LABELS, type EngineCliUpdateProgress, type EngineId } from '@shared/types';
 
 // npmGlobal / 引擎解析器都要打真实文件系统；这里按需 mock 到受控布局。
 const npmRoots = vi.hoisted(() => ({ value: [] as string[] }));
@@ -522,9 +522,10 @@ describe('computeEngineCliPlan — 状态判定', () => {
       dsh: { installed: false },
       pi: { installed: false },
       qoder: { installed: false },
+      antigravity: { installed: false },
     };
     const plans = await computeAllEngineCliPlans(settings, readings, false);
-    expect(plans).toHaveLength(8);
+    expect(plans).toHaveLength(Object.keys(ENGINE_LABELS).length);
     for (const plan of plans) expect(plan.state).toBe('not-installed');
     expect(fetchStub.fn).not.toHaveBeenCalled();
   });

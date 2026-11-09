@@ -80,6 +80,7 @@ export const ADAPTER_SOURCE: Record<EngineId, string> = {
   codex: 'src/main/engine/codex/CodexAdapter.ts',
   opencode: 'src/main/engine/opencode/OpencodeAdapter.ts',
   'omp': 'src/main/engine/omp/OmpAdapter.ts',
+  antigravity: 'src/main/engine/antigravity/AntigravityAdapter.ts',
   claude: 'src/main/engine/claude/ClaudeAdapter.ts',
   dsh: 'src/main/engine/dsh/DshAdapter.ts',
   pi: 'src/main/engine/pi/PiAdapter.ts',

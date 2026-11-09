@@ -108,6 +108,12 @@ describe('turnRetry 语言无关分类（⑤.1）', () => {
  * 会把整码判成终态。白名单放在文本表之前，且只做整码全等。
  */
 describe('turnRetry 结构化错误码语义（契约 496）', () => {
+  it('Antigravity 账号受限在 provider 默认重试之前短路', () => {
+    expect(classifyTurnError('provider', 'provider request failed', {
+      code: 'antigravity-account-restricted',
+    }).retryable).toBe(false);
+  });
+
   it('policyCapacityUnavailable 按容量瞬时受限重试，不被码名里的 policy 判成终态', () => {
     // codex-rs app-server-protocol v2 shared.rs：CodexErrorInfo::PolicyCapacityUnavailable
     // 注释原文「Capacity is unavailable on a route restricted by server policy」。

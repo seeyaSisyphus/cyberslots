@@ -189,14 +189,17 @@
 - **验证**：`npx vitest run src/main/engine/kimi` → 15 文件 / 379 例全绿；`npx vitest run test/conformance/capability.anchors.test.ts` → 127 例全绿；`npm run typecheck` 全链通过；`node scripts/lint-guard.mjs` 148/148；`arch-budget` adapter 639 branches / 1434 statements / 163509 bytes，低于基线；按契约 417 未跑全量。**待用户实测**：本机 kimi 2.5.0 新建/恢复会话，transcript 正文/工具/usage/子代理正常；把 CLI 换回 2.4 时应看到明确升级错误而不是静默 legacy。
 - **行为口诀**：**「2.5 是底线，旧版直接拒；订阅只发 v2，交互只走 interaction；ack 认请求 id，换代明细同清」**。
 
-## 2026-11-09 补口（成功回合结清重试链，等待队列不再滞留，功能设计遗漏补齐）
+## 2026-11-09 结清收口（重试链全终态结清 + 恢复/撤销后续发等待队列）
 
-> 用户实测 Kimi 会话在自动重试恢复后，回合已完成但等待队列不自动派发。根因属「重试生命周期 × 等待队列」交汇点未规划：KAP transcript 只在 `step.completed` 调用 `recoverRetry`，回合级 `completed` 若先到（或对应 step 终态帧缺失），重试链永久停在 `waiting`，渲染层 `queueDispatchBlockReason` 持续判 `turn-retry`。
+> 用户实测 Kimi 会话在自动重试恢复后，回合已完成但等待队列不自动派发。根因属「重试生命周期 × 等待队列」交汇点未规划：KAP transcript 只在单步 `step.state === 'completed'` 分支调 `recoverRetry`，回合级 `completed` 若先到（或对应 step 终态帧缺失），引擎侧链停在 `scheduled`、渲染层条目停在 `waiting`，渲染层闸口持续判 `turn-retry` 扣留队列，且此后不再有事件来踢。完整方案与闸口语义见 [04-189 §6.1](04-189-turn-error-auto-retry-and-cancel.md)，此处只记 KAP 侧落地：
 
-- **改法（`kapTranscriptIngressBase.ts` / `kapTranscriptIngressTasks.ts`）**：`endTurn` 在主 agent `header.state === 'completed'` 时先调 `recoverRetries(agentId, wireTurnId)`，把同一 wire 回合下所有 `scheduled` / `started` 链经 `markRetryRecovered` 结清（发 `turn.retry.recovered`，仅当 `retryByStep` 仍指向该链时删除映射），随后照常发 `turn.ended`；`recoverRetry` 与 `exhaustRetries` 的既有边界不变。
-- **渲染侧**：`chatStore` 的 `turn.retry.recovered` 分支清 `turnRetry` 后立即尝试 `dispatchNextQueued`；是否派发仍由 `queueDispatchBlockReason` 单点裁决，用户停止闩锁 / 归档 / 在途态保护均不变。
-- **验证**：定向 2 个新增锚点文件 → **38 例全绿**；扩展相关 6 个测试文件 → **246/246 全绿**；`npm run typecheck` 全链通过；按契约 417 升级 `npm run test:full` → 15618 例通过 / 34 例失败，失败均为任务外模块，本次重试与队列路径用例全过。**待用户实测**：Kimi 会话在等待队列有消息时触发自动重试，恢复完成后队列首条自动发出且仅一次。
-- **行为口诀**：**「回合完成先结账，重试不许挂空挡；recovered 一到就派队，忙时闸口照旧拦」**。
+- **终态三分解**：`endTurn` 按 `header.state` 分流 —— `completed` → `recoverRetries(agentId, wireTurnId)`、`cancelled` → `cancelRetries(agentId, wireTurnId)`（新，物化 `turn.retry.cancelled`）、`failed` → `exhaustRetries(agentId, wireTurnId)`，三者都排在 `turn.ended` **之前**（`failed` 旧实现排在之后，会让渲染层在 `turn.ended` 当场误判为「自愈中」而压灭未读红点）。
+- **回合消失 / 投影重建也结清**：`settleIdleTurns`、`handleRemoved`、`resetWireProjection`、`resetAll` 四个出口同批调用 `cancelRetries`；否则断线换代或引擎侧归档后，条目永远停在 `waiting` 且已无回合可结清。
+- **一次收尾只上报一条**：`recoverRetries` 同一波只对一条链发 `recovered`，被同 step 新链取代的陈旧链静默置态（`retryByStep` 只在仍指向该链时删除）。触发条件（哪些 step / 回合进入恢复）不变，变化在 `retryByStep` 清理改为条件删除，避免误删新链。
+- **隔离只按 `wireTurnId`**：`recoverRetries` / `cancelRetries` / `exhaustRetries` 均按 `chain.wireTurnId` 精确匹配；`phaseRetryOwnsStep` 只用于「是否起新重试」判据，**不参与**回合结清。
+- **渲染侧**：`turn.retry.recovered` / `turn.retry.cancelled` 清条目后立即尝试 `dispatchNextQueued`，是否派发仍由 `queueDispatchBlockReason` 单点裁决（用户停止闩锁 / 归档 / 在途态保护均不变）。
+- **验证**：`npx vitest run src/main/engine/kimi/kapTranscriptIngress.test.ts src/renderer/src/store/chatStore.retryQueue.test.ts` → **2 文件 / 46 例全绿**（ingress 41 + retryQueue 5）；新增锚点覆盖无关回合隔离、多链只上报一条、cancelled 结清与物化，均已验证可失败性；按契约 417 **未跑全量**。**待用户实测**：Kimi 会话排队多条消息后触发一次可恢复错误，恢复完成应只发队首一条；退避窗口点停止，队列应保留而非卡在重试态。
+- **行为口诀**：**「完成结清、中止撤销、失败耗尽；一次收尾只报一条」**。
 
 ## 2026-11-01 对接收口（2.5 transcript/interaction 基础；2.4 兼容已于 2026-11-06 删除）
 

@@ -9,10 +9,12 @@
  */
 
 import type { EngineId, OmpCatalog, OpencodeCatalog, PiConfigModelView, QoderCatalogModelView } from '@shared/types';
+import { antigravityCanonicalModelId, type AntigravityCatalogModelView } from '@shared/antigravity';
 import { OMP_RUNTIME_PROVIDERS } from '@shared/types';
 import { filterHiddenSlugs, withCurrent } from '@shared/modelCatalog';
 
 import { needsPiCatalog } from '../store/piCatalogLoader';
+import { needsAntigravityCatalog } from '../store/antigravityCatalogLoader';
 import { needsQoderCatalog } from '../store/qoderCatalogLoader';
 
 export { hiddenModelSlugs } from '@shared/modelCatalog';
@@ -25,6 +27,7 @@ export interface ModelPickerFallbackInput {
   ompCatalog: OmpCatalog | null | undefined;
   opencodeCatalog: OpencodeCatalog | null | undefined;
   piModels: readonly PiConfigModelView[];
+  antigravityModels: readonly AntigravityCatalogModelView[];
   qoderModels: readonly QoderCatalogModelView[];
   hidden: readonly string[];
 }
@@ -35,6 +38,7 @@ interface Slugs {
   ompSlugs: readonly string[];
   ocSlugs: readonly string[];
   piSlugs: readonly string[];
+  antigravitySlugs: readonly string[];
   qoderSlugs: readonly string[];
 }
 
@@ -58,6 +62,8 @@ const FALLBACKS: Partial<Record<EngineId, FallbackFn>> = {
   opencode: (_input, s) => pinCurrent(s.ocSlugs, s.current),
   pi: (_input, s) =>
     s.piSlugs.length ? [...s.piSlugs] : s.current ? [s.current] : [],
+  antigravity: (_input, s) =>
+    s.antigravitySlugs.length ? [...s.antigravitySlugs] : s.current ? [s.current] : [],
   qoder: (_input, s) =>
     s.qoderSlugs.length ? [...s.qoderSlugs] : s.current ? [s.current] : [],
 };
@@ -77,7 +83,12 @@ export function modelPickerFallback(input: ModelPickerFallbackInput): {
   current: string;
   available: string[];
 } {
-  const current = input.current;
+  const agyEngine = needsAntigravityCatalog(input.engine);
+  const agySlugs = agyEngine ? input.antigravityModels.map((m) => m.slug) : [];
+  // 旧会话 modelId 可能带 `-high` 后缀；目录现在是 canonical 基名，先归一再比对。
+  const current = agyEngine
+    ? antigravityCanonicalModelId(input.current, agySlugs)
+    : input.current;
   const ompSlugs = input.engine ? OMP_SLUG_GETTERS[input.engine]?.(input.ompCatalog) ?? [] : [];
   const ocSlugs = input.engine ? OC_SLUG_GETTERS[input.engine]?.(input.opencodeCatalog) ?? [] : [];
   const slugs: Slugs = {
@@ -86,6 +97,7 @@ export function modelPickerFallback(input: ModelPickerFallbackInput): {
     ompSlugs,
     ocSlugs,
     piSlugs: needsPiCatalog(input.engine) ? input.piModels.map((m) => m.slug) : [],
+    antigravitySlugs: needsAntigravityCatalog(input.engine) ? input.antigravityModels.map((m) => m.slug) : [],
     qoderSlugs: needsQoderCatalog(input.engine) ? input.qoderModels.map((m) => m.slug) : [],
   };
   const fallback = input.engine ? FALLBACKS[input.engine] : undefined;
@@ -109,6 +121,11 @@ export function modelPickerFallback(input: ModelPickerFallbackInput): {
     }
   }
 
+  // 运行时事件缓存可能仍是旧 variant 列表；按 canonical 目录折叠后去重，
+  // 避免同一模型以 (Low/Medium/High) 多行残留。
+  if (agyEngine && agySlugs.length) {
+    raw = [...new Set(raw.map((id) => antigravityCanonicalModelId(id, agySlugs)))];
+  }
   const available = filterHiddenSlugs(raw, input.hidden, current);
   return { current, available };
 }

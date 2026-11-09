@@ -9,7 +9,8 @@
  *  ③ `toolCall` → `tool_call` 条目：text=工具名、input=参数原文、toolCallId=callId、toolKind=映射值；
  *  ④ `toolResult` → `tool_result` 条目：toolCallId 与 ③ **逐字相同**（工具卡靠它对账配对），
  *    ok = !isError；
- *  ⑤ 空 text / thinking / output 不产条目（没有内容可显示的条目在卡面只是一段空白）；
+ *  ⑤ 空 text / thinking 不产条目；`toolResult` 的 output 为空时：已配对 → 保留终态信号，
+ *    孤儿 → 剔除（无名空卡没有可显示内容）；
  *  ⑥ seq 自 0 连续递增（渲染层 foldMessage 按 seq 合并去重），ts 恒 0（归一化事件不带时间，
  *    编出来的时序会在卡面显示并不存在的耗时与先后）；
  *  ⑦ **两代 wire 形态**在协议边界各走一遍真实归一化（`normalizeFollowItem`，即
@@ -199,9 +200,16 @@ describe('buildDshTranscript · 工具调用与结果', () => {
     expect(buildDshTranscript([result('call-orphan', '孤立结果', false)]).entries).toEqual([]);
   });
 
-  it('★ 空 output 不产条目（无内容可显示，只剩一张空结果卡）', () => {
-    const { entries } = buildDshTranscript([call('call-3', 'pwsh', '{}'), result('call-3', '', false)]);
-    expect(entries.map((e) => e.kind)).toEqual(['tool_call']);
+  it('★ 已配对的空 output 结果保留终态信号；孤儿空结果仍剔除', () => {
+    // 成功但无输出：保留 tool_result（output 空串、ok:true），否则工具卡永远 in_progress。
+    const paired = buildDshTranscript([call('call-3', 'pwsh', '{}'), result('call-3', '', false)]);
+    expect(paired.entries.map((e) => e.kind)).toEqual(['tool_call', 'tool_result']);
+    expect(paired.entries[1]).toMatchObject({ toolCallId: 'call-3', output: '', ok: true });
+    // 失败且无输出：同样保留，且 ok:false 让卡面收口成 failed。
+    const failed = buildDshTranscript([call('call-4', 'pwsh', '{}'), result('call-4', '', true)]);
+    expect(failed.entries[1]).toMatchObject({ toolCallId: 'call-4', output: '', ok: false });
+    // 孤儿空结果：窗口里没有调用可显示，保留只会多一张无名空卡。
+    expect(buildDshTranscript([result('call-orphan-empty', '', false)]).entries).toEqual([]);
   });
 });
 

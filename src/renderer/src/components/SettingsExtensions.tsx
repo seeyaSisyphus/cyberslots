@@ -68,7 +68,7 @@ function emptyDraft(): McpFormDraft {
     env: [],
     url: '',
     headers: [],
-    engines: { codex: true, kimi: true, 'omp': true, claude: true, pi: true, qoder: false },
+    engines: { codex: true, kimi: true, 'omp': true, antigravity: false, claude: true, pi: true, qoder: false },
     disabledTools: '',
   };
 }

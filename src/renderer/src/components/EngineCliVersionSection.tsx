@@ -91,6 +91,7 @@ const DEFAULT_FALLBACK_CHANNEL: Record<EngineId, NonNullable<EngineCliVersionInf
   claude: 'npm',
   dsh: 'npm',
   pi: 'npm',
+  antigravity: 'native',
   // Qoder CLI 官方安装脚本装的是原生独立可执行（~/.qoder/bin/qodercli），
   // 升级委托厂商自带更新器（qodercli update）。
   qoder: 'native',

@@ -40,6 +40,21 @@ let kimiCatalog: KimiCatalogModel[] = [];
 vi.mock('../engine/ompShared/resolveOmp', () => ({
   fetchOmpCatalogCached: async () => ompCatalog,
 }));
+vi.mock('../engine/antigravity/accountPool', () => ({
+  antigravityAccountPool: () => ({
+    activeSlot: 2,
+    account: () => ({ slot: 2, isolated: true, credentialIsolated: true, acpArgs: [], catalogKey: 'test-agy-account-2' }),
+  }),
+}));
+vi.mock('../engine/antigravity/antigravityCatalogProbe', () => ({
+  warmAntigravityCatalog: async () => ({ ok: true, models: 1 }),
+  antigravityCatalogSnapshotFromProbe: () => ({ models: [{ slug: 'gemini-3.8-flash-low', displayName: 'Gemini 3.8 Flash', efforts: ['low', 'medium'], defaultEffort: 'low' }] }),
+}));
+vi.mock('./antigravityAccounts', async (importOriginal) => ({
+  ...await importOriginal<typeof import('./antigravityAccounts')>(),
+
+
+}));
 
 import type { AppSettings, KimiCatalogModel, SessionMeta } from '@shared/types';
 import { RpcHandler, type RpcCtx } from './rpcHandler';
@@ -66,24 +81,31 @@ const KIMI_META = {
   sidechat: false,
 } as unknown as SessionMeta;
 
-function makeHandler(): {
+function makeHandler(extra: SessionMeta[] = []): {
   rpc: RpcHandler;
   labelCalls: Array<{ engine: string; labels: Record<string, string> }>;
   fallbackCalls: Array<{ engine: string; models: string[] }>;
   providerCalls: Array<{ engine: string; providers: Record<string, string> }>;
+  effortCalls: unknown[][];
+  thinkingCalls: unknown[][];
 } {
   const labelCalls: Array<{ engine: string; labels: Record<string, string> }> = [];
   const fallbackCalls: Array<{ engine: string; models: string[] }> = [];
   const providerCalls: Array<{ engine: string; providers: Record<string, string> }> = [];
+  const effortCalls: unknown[][] = [];
+  const thinkingCalls: unknown[][] = [];
   const rpc = new RpcHandler({
     settings: {
       get: () => ({ language: 'zh', remote: { enabled: false } }) as unknown as AppSettings,
       set: (p: Partial<AppSettings>) => p as AppSettings,
     } as never,
     sessions: {
-      list: () => [OMP_META, KIMI_META],
+      list: () => [OMP_META, KIMI_META, ...extra],
       warmUp: async () => undefined,
-      engineEffortsFor: async () => ({ efforts: ['off', 'auto'], defaultEffort: 'auto' }),
+      engineEffortsFor: async (...args: unknown[]) => {
+        effortCalls.push(args);
+        return { efforts: ['low', 'medium'], defaultEffort: 'low' };
+      },
       kimiCatalog: async () => kimiCatalog,
       isUndoing: () => false,
     } as never,
@@ -95,7 +117,7 @@ function makeHandler(): {
       push: vi.fn(),
       buildRuntimeView: () => ({ models: { current: OMP_META.modelId, available: [OMP_META.modelId] }, modes: { current: 'default', available: ['default'], planMode: false } }),
       pushRuntimeFor: vi.fn(),
-      setThinkingFallback: vi.fn(),
+      setThinkingFallback: (...args: unknown[]) => { thinkingCalls.push(args); },
       setModelLabels: (engine: string, labels: Record<string, string>) => {
         labelCalls.push({ engine, labels });
       },
@@ -109,7 +131,7 @@ function makeHandler(): {
     webPush: {} as never,
     onSettingsChanged: vi.fn(),
   } as never);
-  return { rpc, labelCalls, fallbackCalls, providerCalls };
+  return { rpc, labelCalls, fallbackCalls, providerCalls, effortCalls, thinkingCalls };
 }
 
 describe('session.warmUp — 目录模型展示名水合', () => {
@@ -189,5 +211,21 @@ describe('session.warmUp — kimi 目录 provider 投影（手机端分组权威
     const h = makeHandler();
     await h.rpc.handle('session.warmUp', { sessionId: 's2' }, ctx);
     expect(h.providerCalls).toEqual([]);
+  });
+});
+
+
+describe('session.warmUp — Antigravity 目录身份与档位水合', () => {
+  it('按会话槽位探测目录，effort/catalogKey 同源，不落最近账号', async () => {
+    const meta = {
+      id: 'agy-1', engine: 'antigravity', modelId: 'gemini-3.8-flash-low', antigravityAccountSlot: 2,
+      permissionMode: 'default', planMode: false, archived: false, sidechat: false,
+    } as unknown as SessionMeta;
+    const h = makeHandler([meta]);
+    await h.rpc.handle('session.warmUp', { sessionId: meta.id }, ctx);
+    expect(h.effortCalls).toEqual([['antigravity', meta.modelId, 'test-agy-account-2']]);
+    expect(h.thinkingCalls).toEqual([['antigravity', meta.modelId, ['low', 'medium'], 'low']]);
+    expect(h.labelCalls).toEqual([{ engine: 'antigravity', labels: { 'gemini-3.8-flash-low': 'Gemini 3.8 Flash' } }]);
+    expect(h.fallbackCalls).toEqual([{ engine: 'antigravity', models: ['gemini-3.8-flash-low'] }]);
   });
 });

@@ -62,6 +62,7 @@ import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { usePermissionModes } from './permissionModes';
 import { hiddenModelSlugs, modelPickerFallback } from './modelPickerFallback';
 import { needsPiCatalog } from '../store/piCatalogLoader';
+import { acpEffortModels, acpEffortSelectionSupported, resolveAcpEffortSelection } from './antigravityEffort';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
@@ -600,6 +601,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
         ompCatalog: s.ompCatalog,
         opencodeCatalog: s.opencodeCatalog,
         piModels: s.piModels,
+        antigravityModels: s.antigravityModels,
         qoderModels: s.qoderModels,
         hidden: hiddenModelSlugs(s.settings, meta.engine),
       });
@@ -637,6 +639,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
         ompCatalog: s.ompCatalog,
         dshCatalog: s.dshCatalog,
         piModels: s.piModels,
+        antigravityModels: s.antigravityModels,
+        qoderModels: s.qoderModels,
         ompThinking: ui?.thinking,
       });
       if (!resolved || resolved.options.length < 2) return;
@@ -1589,7 +1593,7 @@ export function TopRails({
   // 空壳守卫（契约 492 ②）：可见槽位为空时整卡不渲染，杜绝零子节点的带边框空壳。
   if (!anyRailSlotActive(railSlots)) return null;
   return (
-    <div className={`${COMPOSER_TOP_RAILS_MX} -mb-px overflow-hidden empty:hidden rounded-t-xl border border-b-0 border-line bg-bg-panel`}>
+    <div className={`${COMPOSER_TOP_RAILS_MX} -mb-px overflow-hidden empty:hidden rounded-t-xl border border-b-0 border-line bg-bg`}>
       <RailStack slots={railSlots} />
     </div>
   );
@@ -1652,7 +1656,7 @@ function QueuePanel({
   if (queue.length === 0) return null;
 
   return (
-    <div className="border-b border-line bg-bg-panel">
+    <div className="border-b border-line bg-bg-panel/60">
       <button
         key={bump}
         onClick={() => setOpen(!open)}
@@ -2491,6 +2495,7 @@ export function ModelPicker({
   const override = useChatStore((s) => s.efforts[sessionId]);
   const cfgDefault = useChatStore((s) => s.codexDefaultEffort);
   const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
+  const antigravityModels = useChatStore((s) => s.antigravityModels);
   const qoderModels = useChatStore((s) => s.qoderModels);
 
   const catalogSlugs = catalog.map((c) => c.slug);
@@ -2504,6 +2509,7 @@ export function ModelPicker({
     ompCatalog,
     opencodeCatalog: ocCatalog,
     piModels,
+    antigravityModels,
     qoderModels,
     hidden: hiddenModelSlugs(settings, meta?.engine),
   });
@@ -2578,6 +2584,8 @@ export function ModelPicker({
     ompCatalog,
     dshCatalog,
     piModels,
+    antigravityModels,
+    qoderModels,
     ompThinking,
   });
 
@@ -2608,10 +2616,7 @@ export function ModelPicker({
     }
     void setModel(id, sessionId);
 
-    // 解析新模型的思考深度合法值域与默认档。
-    // domainKnown=false（目标模型的档位值域未知，如 omp 静态目录未就绪且运行时
-    // 未推送）时不清不猜：清掉 override 反而丢用户选择，解析期
-    // （resolveEffectiveEffort）自会按当前可用值域兜底，界面同样不会停在旧模型。
+    // 档位值域与默认档由当前引擎的运行时声明与目录共同决定；未知时保留用户选择。
     let newOptions: string[] = [];
     let defaultEffort: string | undefined;
     let domainKnown = false;
@@ -2642,15 +2647,9 @@ export function ModelPicker({
       domainKnown = !!dEntry;
       newOptions = dEntry?.efforts ?? [];
       defaultEffort = dEntry?.defaultEffort;
-    } else if (meta?.engine === 'qoder') {
-      // 运行时 `thinking.update`（带 model 归属）来自 ACP configOptions 的
-      // reasoning_effort；只有支持推理的模型才会出现，未就绪时隐藏控件。
-      const rtOptions = ompThinking?.model === id && ompThinking.available.length ? ompThinking.available : undefined;
-      if (rtOptions) {
-        newOptions = [...rtOptions];
-        defaultEffort = ompThinking?.current ?? rtOptions[rtOptions.length - 1];
-        domainKnown = true;
-      }
+    } else if (acpEffortSelectionSupported(meta?.engine)) {
+      const models = acpEffortModels(meta?.engine, { antigravity: antigravityModels, qoder: qoderModels });
+      ({ newOptions, defaultEffort, domainKnown } = resolveAcpEffortSelection(ompThinking, id, models));
     } else if (meta?.engine === 'pi') {
       // 运行时 `thinking.update`（带 model 归属）优先：它由引擎的
       // get_available_thinking_levels 归一，与当前模型严格同源。
@@ -3162,6 +3161,8 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   const ompThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const piModels = useChatStore((s) => s.piModels);
+  const antigravityModels = useChatStore((s) => s.antigravityModels);
+  const qoderModels = useChatStore((s) => s.qoderModels);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   const kimiModels = useChatStore((s) => s.kimiModels);
@@ -3206,9 +3207,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   useEffect(() => {
     if (isDsh) void loadDshCatalog();
   }, [isDsh, loadDshCatalog]);
-  // claude：思考档 = /effort 斜杠命令的档位（low/medium/high/xhigh/max），
-  // 运行时回合间热切（scripts/probe-claude-effort.mjs 实测）。未显选时展示
-  // 默认 max 但不写 override（sendPromptTo 以该默认档显式下发）。
+  // claude：思考档 = /effort 斜杠命令；未显选时展示 max 并显式下发。
   // 注：isClaude 分支在下方实体解析后（需 activeModel/open 已就绪）统一处理。
   // 档位列表优先取 catalog 里当前模型声明的档位。
   // 引擎未运行时回退到持久化的 meta.modelId。
@@ -3228,6 +3227,8 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
     ompCatalog,
     dshCatalog,
     piModels,
+    antigravityModels,
+    qoderModels,
     ompThinking,
   });
   // kimi：值域来自 config.toml 声明（off + support_efforts，always_thinking
@@ -3839,7 +3840,7 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
   const goalTokenTip = `${t('goalTokensTitle', { n: fmtTokens(goal.tokensUsed) })}${goal.tokenBudget ? t('goalTokensBudget', { n: fmtTokens(goal.tokenBudget) }) : ''}`;
 
   return (
-    <div className="border-b border-line bg-bg-panel">
+    <div className="border-b border-line bg-bg-panel/60">
       <div className="flex items-baseline gap-2 px-3 py-1.5 text-[12px]">
         {/* 计数 tip 按引擎口径：dsh 只给轮次（不给 token 计量），其余引擎给 tokens/预算。
             两者互斥——dsh 的 tokensUsed 恒 0，挂 token tip 会显示「已用 0 tokens」。 */}

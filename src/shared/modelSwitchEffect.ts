@@ -42,6 +42,7 @@ export const MODEL_SWITCH_EFFECT: Record<EngineId, ModelSwitchEffect> = {
   // omp 的 `set_model` 是会话级 RPC 请求（有 data 回执，立即刷新目录/上下文水位）
   // —— 下一次模型调用即用新模型，故『hot』。
   'omp': 'hot',
+  antigravity: 'hot',
   claude: 'hot',
   dsh: 'next-turn',
   // Pi 的 `set_model` 是**会话级** RPC（1.4.0 默认 persist:false），有 data 回执且

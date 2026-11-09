@@ -7,7 +7,7 @@
 // 把这次广播当成「内容未变」整表丢弃，直到下一次无关活动把 updatedAt 顶起来。
 // 本用例锚定：任何展示态字段变化（即使 updatedAt 不变）都必须判为变化。
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { SessionMeta } from '@shared/types';
 
@@ -110,5 +110,84 @@ describe('sessionMetasEqual（metas 广播去重判据）', () => {
     expect(useChatStore.getState().sessions).toBe(before);
     cb([meta('a', { title: '清除 iPad 锁屏密码' })]);
     expect(useChatStore.getState().sessions[0]!.title).toBe('清除 iPad 锁屏密码');
+
+    cb([meta('a', { title: '手机新标题', titleUpdatedAt: 20, status: 'running' })]);
+    cb([meta('a', { title: '迟到旧标题', titleUpdatedAt: 10, status: 'idle' })]);
+    expect(useChatStore.getState().sessions[0]).toMatchObject({ title: '手机新标题', titleUpdatedAt: 20, status: 'idle' });
+  });
+});
+
+/**
+ * 其余「整表/整条回包覆盖」路径的标题合并（同一根因的未覆盖出口）：
+ * `sessionWorkspaceUpdate` 的 `{...m, ...res.meta}`、通知激活的全量 sessionList、
+ * runCronNow 1.2s 后的全量 sessionList。这些路径此前都是**原样覆盖**，主进程
+ * 回包里迟到的旧标题会把桌面刚收到的新标题（手机端自动命名）直接打回旧值 ——
+ * 与 2026-10-17 的广播去重事故同源，只是入口不同。
+ */
+describe('sessionList/sessionMeta 覆盖路径的标题版本合并', () => {
+  const install = (overrides: Record<string, unknown>): void => {
+    const host = window as unknown as { cyberslots?: unknown };
+    host.cyberslots = new Proxy(overrides, {
+      get(t, p) {
+        if (typeof p !== 'string') return undefined;
+        if (p in t) return t[p];
+        return p.startsWith('on') ? () => () => {} : async () => undefined;
+      },
+    });
+  };
+
+  it('sessionWorkspaceUpdate：回包 meta 的旧标题不覆盖本地更高 titleUpdatedAt', async () => {
+    useChatStore.setState({
+      sessions: [meta('a', { title: '手机新标题', titleUpdatedAt: 20 })],
+      efforts: {},
+      settings: {} as never,
+    });
+    install({
+      sessionWorkspaceUpdate: async () => ({
+        settings: {},
+        meta: meta('a', { title: '旧标题', titleUpdatedAt: 10 }),
+      }),
+    });
+    await useChatStore.getState().sessionWorkspaceUpdate('a', ['/repo']);
+    expect(useChatStore.getState().sessions[0]).toMatchObject({ title: '手机新标题', titleUpdatedAt: 20 });
+  });
+
+  it('通知激活：回拉 sessionList 的旧标题不覆盖其他会话的本地新标题', async () => {
+    useChatStore.setState({
+      sessions: [meta('a', { title: '手机新标题', titleUpdatedAt: 20 })],
+      efforts: {},
+      activeSessionId: 'a',
+      ui: {},
+    });
+    install({
+      sessionList: async () => [meta('a', { title: '旧标题', titleUpdatedAt: 10 }), meta('target')],
+      sessionMessagesGet: async () => [],
+    });
+    await useChatStore.getState().activateSessionFromNotification('target');
+    expect(useChatStore.getState().sessions.find((m) => m.id === 'a')).toMatchObject({
+      title: '手机新标题',
+      titleUpdatedAt: 20,
+    });
+    // 通知目标仍要被定位到（合并只影响标题版本，不吞新会话）。
+    expect(useChatStore.getState().activeSessionId).toBe('target');
+  });
+
+  it('runCronNow：1.2s 后的全量回拉按标题版本合并', async () => {
+    useChatStore.setState({
+      sessions: [meta('a', { title: '手机新标题', titleUpdatedAt: 20 })],
+      efforts: {},
+    });
+    install({
+      cronRunNow: async () => undefined,
+      sessionList: async () => [meta('a', { title: '旧标题', titleUpdatedAt: 10 })],
+    });
+    vi.useFakeTimers();
+    try {
+      await useChatStore.getState().runCronNow('t1');
+      await vi.advanceTimersByTimeAsync(1300);
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(useChatStore.getState().sessions[0]).toMatchObject({ title: '手机新标题', titleUpdatedAt: 20 });
   });
 });

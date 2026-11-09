@@ -604,16 +604,16 @@ describe('SessionPage 输入框原地上浮放大', () => {
       });
       expect(slot.style.height).toBe('340px');
 
-      // 3. 上浮过渡结束 → 落定为纯 inset-0 且清空 style.height / style.transition，软键盘后续开合 0ms 瞬移
+      // 3. 上浮过渡结束 → 落定保持当前宿主高度（340px），不回跳至软键盘弹出前的旧高度
       await fireHeightEnd();
       expect(slot.dataset.composerPhase).toBe('expanded');
       expect(slot.className).toContain('bottom-0');
       expect(slot.className).toContain('max-h-full');
-      expect(slot.style.height, '展开落定态保持高度不坍塌以支持收起时平滑回落').toBe('560px');
+      expect(slot.style.height, '展开落定态保持最新目标高度不坍塌且不回跳旧高度').toBe('340px');
       expect(slot.style.transition).toBe('');
       expect(host.querySelector('.rail-in'), '展开落定态行条仍是原 DOM 实例').toBe(railBefore);
 
-      // 4. 点击收起 → 首帧锁定 340px，双 rAF 后平滑回落至 118px，播完回归静态流且行条零重播闪烁
+      // 4. 点击收起 → 首帧锁定 340px，双 rAF 后平滑回落至 118px，transitionend 落定瞬间锁住 118px 防单帧闪烁，提交后回归静态流
       const collapseBtn = host.querySelector<HTMLButtonElement>('button[aria-label="收起"]')!;
       await act(async () => { collapseBtn.click(); });
       expect(slot.dataset.composerPhase).toBe('collapsing');
@@ -626,9 +626,22 @@ describe('SessionPage 输入框原地上浮放大', () => {
       expect(slot.style.transition).toContain('cubic-bezier(0.32, 0.72, 0, 1)');
       expect(backdrop.style.opacity).toBe('0');
 
+      let settleFrameHeight: string | undefined;
+      let settleFrameFloating: string | undefined;
+      slot.addEventListener(
+        'transitionend',
+        () => {
+          settleFrameHeight = slot.style.height;
+          settleFrameFloating = slot.dataset.composerFloating;
+        },
+        { once: true },
+      );
       await fireHeightEnd();
+      expect(settleFrameFloating).toBe('1');
+      expect(settleFrameHeight, '收起落定瞬间（floating 卸载前）必须锁住 118px 防闪烁').toBe('118px');
       expect(slot.dataset.composerPhase).toBe('collapsed');
       expect(slot.dataset.composerFloating).toBeUndefined();
+      expect(slot.style.height).toBe('');
       expect(host.querySelector('[data-composer-backdrop]')).toBeNull();
       expect(host.querySelector('.rail-in'), '收起完成后行条仍是同一 DOM 实例（不重播 rail-in）').toBe(railBefore);
       expect(host.querySelector('textarea')).toBe(textarea);

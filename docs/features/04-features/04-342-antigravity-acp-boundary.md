@@ -1,0 +1,94 @@
+# 4.342 Antigravity ACP 引擎接入、账号池与协议边界
+
+> 2026-11-09：Antigravity 以 **ACP 主链路**重新接入（替代 2026-11-03 的整引擎退役）。
+> 普通对话与能力只走 ACP；账号池必需的 `/usage` 只读额度查询保留 stream-json。
+> 本文是当前实现、边界与升级复核清单。
+
+## 1. 定位与协议边界
+
+- 引擎身份 `antigravity` 重新进入 `EngineId`、能力表、双端引擎选择器、赛马/子代理模型目录。
+- **主链路 ACP**：`initialize`、`session/new|load|resume|close`、`prompt`、`steer`、`cancel`、权限问答、elicitation 表单、图片与嵌入资源、命令目录、模型/思考档、逐回合 usage。
+- **唯一例外**：账号池的 `/usage` 只读额度查询走 stream-json；它不是对话通道，不进入 `AntigravityAdapter`。
+- **compact / Goal**：ACP 没有完整生命周期与水位契约，如实声明 `unsupported`，双端入口隐藏，不用 headless 补齐。`/compact`、`/goal` 若作为普通文本发送，只进入 ACP `session/prompt`。
+- **其他 ACP 缺口**：后台任务启动/完成通知与续跑事件、上下文窗口 `size`、原生 fork/delete、逐子代理过程流与用量、Goal 状态。缺口与升级条件见 §11。
+
+## 2. 引擎接入与双端能力
+
+- 适配器：`src/main/engine/antigravity/AntigravityAdapter.ts`。负责 ACP 进程生命周期、帧归一、工具卡、权限/提问应答、steer、取消与进程树销毁、会话恢复、system prompt append、模型/档位/模式切换、逐回合用量。
+- **能力面**：MCP 注入、Plan、多工作目录、原生图片、elicitation、steer 为支持；fork 走历史种子降级；后台任务账本、子代理过程流、逐子代理用量、compact、Goal 不支持。声明与 `src/shared/engineCapabilities.ts` 逐面一致。
+- **双端**：桌面/手机模型选择器、权限卡、提问卡、设置页、用量页；引擎名与短名统一为 `Antigravity`，不再显示 `AGY`。
+- **真实链路**：agy 1.5.3 实测 ACP `initialize`、`session/new`、模型目录（Claude Opus/Sonnet、Gemini Argon/Flash、GPT-OSS）、权限审批、图片、elicitation、子代理、steer、会话恢复与三通道五窗口额度。
+
+## 3. 账号池与额度
+
+- **4 个固定槽位**：账号 1 使用默认配置；账号 2–4 使用独立 `HOME`、`GEMINI_HOME` 与 ACP 数据目录，并禁用系统 keyring，凭据以官方 CLI 文件形式落在各自槽位。
+- **登录**：只走官方 `agy` OAuth；应用生成一次性授权 URL，接收授权码/回调后仅写入官方 CLI stdin，**不读取、不复制、不落盘 refresh token**，日志与远程快照不含授权码。
+- **额度**：`/usage` 返回三组五窗口 —— Gemini 5 小时/周、Claude 与 GPT 共享 5 小时/周、Argon 仅周。冷却按「账号 + 通道 + 时间窗」记录，任一必需窗口耗尽才阻塞该通道。
+- **首屏性能**：`antigravity.accounts` 立即返回当前快照（含槽位与上次额度），后台按槽位串行刷新；前端按 `refreshing` 轮询补齐。账号卡先出现，其他用量内容不被阻塞。冷启动先展示 `quota-cache.json` 的上次成功额度（只有比例/重置时刻，无凭据），随后由后台刷新覆盖。
+- **自动切号**：默认关闭、需用户显式开启；只有「硬额度错误 + 同槽 `/usage` 坐实」才允许串行切换；403 / ToS 熔断整条链；候选成功交接后才提交 `activeSlot`；同一时刻只允许一个切换事务。
+- **邮箱显示**：独立槽优先读 token 的 `id_token_email`，缺失时回退该槽自己的 agy 认证日志；默认槽读默认日志。日志只读尾部并带 mtime/大小缓存。
+- **安全边界**：不做二进制 patch、设备指纹、独立代理轮换、内部 quota API 轮询；登录与额度查询串行，避免同槽并发进程。
+
+## 4. 用量口径
+
+- ACP `PromptResponse.usage` 实测为**逐回合值**，不是进程累计：同一进程三轮实测 `7009 → 12153 → 12235`，第三轮只增加新内容而非前两轮之和。适配器每轮**整份入账**，不再做累计差分；`contextUsed = inputTokens`。
+- `apiCalls` 按 `1 + 本回合去重工具调用数` 估算并带估算标记，不再写死为 1。
+- steer 只以**最新一次 prompt 响应**结算整回合用量，先到的旧响应不重复入账。
+- 恢复会话由新进程重新开始计数；不跨进程做累计相减。
+
+## 5. 模型目录
+
+- ACP `session.models.availableModels` 是「模型 × 思考深度」的展示矩阵；权威模型身份在 `configOptions.model.options`（canonical 基名），`thought_level` 是独立选择器。
+- 目录探针以 canonical 模型生成列表，逐个模型读 `thought_level` 档位与默认值；模型行显示 canonical 名称，思考深度只在「模型 & 思考深度」选择器出现。
+- 旧会话 variant modelId（如 `gemini-4-argon-high`）统一归一为基名，并还原后缀中的思考深度；`gpt-oss-120b-medium` 这类基名自带 `medium` 的模型不剥后缀。
+- 目录探测按 `catalogKey`（账号槽/CLI 身份）分键，并发账号不互相丢弃结果；IPC `antigravityCatalogGet` 支持显式槽位。
+
+## 6. 跨引擎交接
+
+- Antigravity 单条文本投递上限 **57,600 字符**（2026-11-09 实测 24k/48k/96k 均可完整接收，取 96k × 0.6 留 JSON 转义与 UTF-8 余量）。窗口未知时回落 40k 保守预算。
+- 「正文全留」与全量交接共用同一预算；全量档超限时**切换前预检直接拒绝**，不再发送后被 agy 静默截断。
+- keep-prose 实际种子受限，最新用户消息**置于历史之前**，避免当前意图被历史尾部截断；同一任务跨账号/跨引擎续跑时只发送任务断点与「检查现状后继续」，不重复执行已完成的写操作。
+
+## 7. 跨端标题版本
+
+- `SessionMeta` / `SessionSummary` 新增单调 `titleUpdatedAt`；主进程改名后立即广播 `session.meta` 并递增版本，RPC 回执返回权威会话投影。
+- 桌面与手机统一按版本合并标题：旧推送/旧列表只能更新状态等字段，不能把标题回退；手机客户端本地乐观更新失败时按原快照回滚，只有成功才关闭弹层并提示「已重命名」。
+- 旧桌面（`session.rename` 只回 `{}`）用 2 分钟 pending 标题账顶住无版本旧列表；收到带版本回执或同标题回声即结算。
+- 迟到的 rename 回执不复活已归档/已删除会话；归档列表独立 epoch，重叠刷新不让旧回包覆盖新回包。
+- 引擎回写的 `session.meta.title` 不得覆盖用户改名：`titleUpdatedAt` 在场时忽略引擎标题。
+
+## 8. 工具卡分类与历史收敛
+
+- live 分类只认结构化证据：`rawInput.name` / `rawInput.toolName` 分别匹配子代理集合，任一命中即 task；`kind === 'execute'` 或 `rawInput.CommandLine` 存在时直接 execute；title 不再参与类型判定，仅作展示。
+- `taskPrompt` 只在 task 卡捕获；普通命令带 `description`/`task` 不再被当成子代理任务书。
+- 历史收敛只降级「title 兜底造成」的误判卡：`toolKind === 'task' && content.command && toolName === content.command`，且无 `subagent / taskPrompt / taskPromptMissing / taskPromptTruncated / progress / bgWait / background / receipt / bgTracking` 九项证据；跨引擎历史不改写。
+- 终端输出去重只作用于上述误判卡，且只处理两份完全对称的重复；正常 execute/read/search 卡的合法 `A\nA` 不碰。收敛幂等，冷加载后二次加载不再改写，诊断日志只记会话 id 与计数。
+
+## 9. SessionManager 与其他加固
+
+- **会话挂起**：存在未终态工具卡（running/in_progress/pending）时不得被 idle-sweep 回收；已判结果未知的卡不算在途。
+- **加载收敛**：只有回合 `stopReason` 为 aborted/canceled 或回合中途被杀才写 `canceled`；后台任务成功但未收到终态的卡保留运行态并标记结果未知，不伪造成功或取消。
+- **fork / 换引擎**：分支继承 `antigravityAccountSlot` 与标题；源会话忙或历史已被恢复时禁用原生分叉，改走种子并公告。
+- **cwd 绑定**：Antigravity 纳入 cwd 绑死引擎；worktree 合流/迁移导致 cwd 变化时写 `engineSessionCwd`，下次启动走新会话 + 种子，不再用旧 conversationId 在旧目录执行工具。
+- **账号池并发**：同槽登录用 in-flight 复用，保证一个槽只起一个 CLI；失败/取消清理登录视图；未登录槽不可选中，强制刷新跳过空槽。
+- **桌面列表**：工作区回包、通知激活、`runCronNow` 回拉均走标题版本合并；目录探针按 `catalogKey` 分键；conformance 期望对齐 canonical 模型 id。
+
+## 10. 验证
+
+- 定向测试 **608 例全绿**：Antigravity 适配器/用量/工具卡/目录/账号池/登录、SessionManager 账号交接与加固、历史种子与恢复、跨端标题、双端改名/归档竞态、conformance 锚点与子代理卡、桌面/手机额度卡。
+- `npm run typecheck` 的 TypeScript 四套（node / web / mobile / tests）无类型错误；`npx electron-vite build` 与 `npm run build:mobile` 成功。
+- 真实 agy 探针：用量逐回合语义、24k/48k/96k 单条预算、账号 2 独立 HOME 的真实回合与额度查询。
+- 共享工作树的 `arch-budget` / `lint` 仍被并行会话改动阻断（`KimiKapAdapter.ts`、`SessionManager.ts` 的回合状态逻辑、`SessionToolbar.tsx` 未使用变量），与本功能文件无关；本功能涉及的 `chatStore`、`remoteStore`、`SessionPage` 已低于各自基线。按契约 417 未跑全量。
+
+## 11. 待官方能力与升级复核清单
+
+- **compact**：需 ACP 正式压缩入口、完成状态与压缩后水位回流；四项齐全后再恢复适配器方法、native 声明、压缩卡、双端入口与 conformance 正锚点。
+- **Goal**：需创建/暂停/恢复/清除、active/paused/complete/blocked 状态事件、用量与续跑语义；齐全后再恢复 `setGoal` / `controlGoal` / `goal.update` 与双端 GoalBar。
+- **后台任务**：需 task_started / task_notification / 完成后续跑事件；当前 ACP 只有回合内工具事件，后台完成结果不会自动回到消息库。
+- **上下文窗口**：需 `usage_update` 的 `size` 或模型 context window 元数据；当前只有逐回合 `inputTokens` 可作 `contextUsed`，UI 不显示百分比环。
+- **额度**：ACP 需提供账号级剩余量、窗口、重置时间与模型池分项，才能替换 `/usage` 的 stream-json 例外。
+- 每次恢复能力必须同步 `src/shared/engineCapabilities.ts`、适配器、双端入口、能力锚点与 conformance；不得只恢复实现而漏声明，也不得只改声明而假报支持。
+
+## 行为口诀
+
+**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，切号先坐实再串行；用量按回合整份记账，模型按基名分档；交接先量预算，标题只认新版本」**

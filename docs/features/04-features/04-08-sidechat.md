@@ -53,4 +53,22 @@
 
 **验证**：`SideChatOverlay.attachments.test.tsx` 5 例（含 hideUndo 隐藏断言）、`useComposerDraft.test.tsx` 7 例、`SideChatPanel.undo` 与 Composer 关联套件全绿；四端 `tsc` 0 错误。**待用户实测**：手机 SideChat 长按菜单无「回退到此处」；多分支 Tab 切换草稿不串；none 隔离组引擎审批卡可正常应答。
 
+## 进行中 fork / 切引擎按崩溃重启收敛（2026-11-09 追加，功能设计遗漏补齐）
+
+**用户诉求与判据**：源回合正在进行 Thinking / Running 时创建分支或切换引擎，新会话会永久显示 Thinking/Running。判据为**功能设计遗漏** —— 派生只规划了“复制消息”，没有规划“新会话不继承源回合的后续终态事件”；原实现把 `streaming:true` 与 `in_progress` 原样写进新消息库，而活动态恢复只在冷加载运行。因此用户既不能丢进行中的半截内容（该回合可能已改代码），也不能让分支继续伪装成执行者。
+
+**实现**：
+- **① 统一恢复单一真源（`src/main/engine/historyRecovery.ts`）**：`recoverInterruptedMessages(messages, { mode })` 保留两种所有权语义。`restart` 沿用冷加载；`handover` 将所有非终态工具卡收为 `canceled` 并同批 `healWorkflowCardMessage` 收口聚合视图/成员，未答审批与提问落 `__cancelled__`，计划 `in_progress → pending`，正文与 Thinking 的 `streaming → false`。消息写时复制、幂等，正文、工具入参/输出、diff、附件与已有子代理转录原样保留。
+- **② 一份快照贯穿预检与实切（`SessionManager.handoverHistorySnapshot`）**：`fork()`、`planEngineSwitch()`、`forkToEngineInner()` 共用恢复结果；分支消息库、文本种子、原生 codec 与协议级延迟注入均消费同一份历史。源会话忙时允许操作且不冷唤醒源引擎。
+- **③ 原生 fork 仅作安静优化**：源忙或历史发生过恢复时，file/native/lazy fork 一律禁用，改走恢复后的历史；源安静且无恢复时保持原有原生 fork。空历史忙源不再原地 `close()`，避免中止在途首次投递。
+- **④ worktree 当前文件 + 非原子披露**：仍从父任务分支实时 tip 建独立检出并携带未提交改动（用户选择 b）；派生期间源有任务执行时，分支追加会话事实公告，说明代码按复制时现状携带、可能包含进行中改动、消息与文件不是原子快照。
+- **⑤ 共享收口**：子代理转录在 `closed` 且无终态证据时不再永久 `in_progress`；DSH 已配对空 `tool_result` 保留为成功/失败证据，显式 `ok:true` 即使无 output 也按 completed。
+- **刻意不做**：不新增 `detached` 状态、SnapshotSeam、假 `turn_end` 或第二份 `engineMessages` 投影；不改业务卡片/手机页面/各引擎 codec 的“进行中 fork”分支。
+
+**关键文件**：`src/main/engine/historyRecovery.ts`、`src/main/engine/SessionManager.ts`、`src/main/engine/dsh/dshTranscript.ts`、`src/shared/subagentTranscript.ts`、`src/main/engine/SessionManager.codexFork.test.ts`、`src/main/engine/SessionManager.engineSwitch.test.ts`、`src/main/engine/historyRecovery.test.ts`。
+
+**验证**：定向 11 文件 **367 例全绿**；`src/shared` 目录 **139 文件 / 2249 例全绿**；node/web/mobile/tests 四配置 tsc 通过、`check-reuse` 通过；新增锚点均做反例自检（禁用 handover 收口、恢复原生 fork 或退回 `bgFallbackSettled` 时对应用例转红）。完整 `npm run typecheck` 当前被并行会话造成的 `arch-budget` 体量门禁阻断，`lint` 仍有任务外 `mobile/src/components/SessionToolbar.tsx` 违规；按契约 417 **未跑全量**。**待用户实测**：进行中 fork/切引擎后新分支保留当时内容但无永久 Thinking/Running；源会话继续执行且后续进展不流入分支；worktree 复制当前文件并出现非原子公告；重启应用、重进分支并续聊后旧在途态不复活。
+
+**行为口诀**：**「内容全带走，执行权不带走；源会话继续跑，分支只做静态快照」**。
+
 > [← 返回总览](../index.md)

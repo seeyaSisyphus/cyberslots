@@ -162,6 +162,14 @@ describe('L5 planPromptDispatch · text 路由把 seed 折进同一载荷', () =
   });
 });
 
+describe('Antigravity planPromptDispatch · 当前用户消息优先', () => {
+  it('当前消息置于历史之前，避免被历史截断', () => {
+    expect(
+      planPromptDispatch({ engine: 'antigravity', seed: 'OLD_HISTORY', route: null, text: 'CURRENT_TASK', nativeSlash: false }),
+    ).toEqual({ seedAttached: true, engineText: '用户消息：CURRENT_TASK\n\nOLD_HISTORY', route: null, expanded: false });
+  });
+});
+
 describe('L6 planPromptDispatch · 非冻结原生斜杠原文透传', () => {
   it('seed 保留（seedAttached=false），engineText 逐字等于原文，无任何前缀', () => {
     for (const engine of ['claude', 'kimi', 'omp'] as const) {

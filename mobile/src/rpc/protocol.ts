@@ -19,6 +19,8 @@ import type { ReviewFindings } from '@shared/types';
 
 export const REMOTE_PROTOCOL_VERSION = 1;
 
+export { mergeSessionListTitles, mergeSessionTitle, upsertSessionSummary } from '@shared/sessionTitle';
+
 export interface RpcRequest {
   jsonrpc: '2.0';
   id: number;
@@ -260,6 +262,7 @@ export interface SessionSummary {
   id: string;
   engine: EngineId;
   title: string;
+  titleUpdatedAt?: number;
   cwd: string;
   /** 命名多目录工作区实体 id（普通项目/聊天会话缺省）——首页按工作区聚合分组，
    *  不随 active 目录切换而分裂；实体已删（孤儿）时消费侧按 cwd 回落项目分组。 */
@@ -1773,6 +1776,7 @@ export interface PublicSettings {
   browserUse: { enabled: boolean; mode: string };
   computerUse: boolean;
   computerUseMode: string;
+  antigravityAutoSwitch?: boolean;
   engineTurnTimeoutMin: number;
   engineDefaults: Partial<Record<EngineId, PublicEngineDefaults>>;
   /** 子代理角色表（每引擎；与桌面 settings.subagentRoles 同源同形）。 */
@@ -2079,12 +2083,19 @@ export interface OmpQuotaWindow {
   windowLabel: string;
   remainingFraction: number | undefined;
   resetsAt: number | undefined;
+  /** 可选通道展示名（如 Antigravity 的 thirdParty 归入 claude 通道后展示
+   *  「Claude / GPT」）；缺省回落通道徽标名，旧数据行为不变。 */
+  channelLabel?: string;
   status: string;
 }
 
 export interface OmpAccountQuota {
+  /** 账号展示名（如 Antigravity 账号槽位「账号 1」）；缺省回落 email。 */
+  label?: string;
   email?: string;
   windows: OmpQuotaWindow[];
+  /** true = 账号已存在、额度仍在后台查询（首屏先出账号卡）。 */
+  pending?: boolean;
 }
 
 export interface OmpQuota {

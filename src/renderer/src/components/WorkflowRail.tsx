@@ -137,7 +137,7 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
   );
 
   return (
-    <div className="group border-b border-line bg-bg-panel">
+    <div className="group border-b border-line bg-bg-panel/60">
       {/* pr-8 为右侧 EyeOff 隐藏按钮预留恒定操作槽（契约 441；与 PlanWidget /
           BackgroundRail 等行条右缘贯通）。 */}
       <div className="relative flex items-center py-1.5 pl-3 pr-8">

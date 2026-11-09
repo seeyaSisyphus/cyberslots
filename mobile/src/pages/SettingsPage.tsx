@@ -30,6 +30,8 @@ import {
 } from '@shared/deviceMetrics';
 
 import { BrandSpinner } from '../components/BrandSpinner';
+import { AntigravityAccounts } from '../components/settings/AntigravityAccounts';
+import { antigravityAccountPoolSupported } from '@shared/antigravity';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EngineIcon } from '../components/EngineIcon';
 import { PushDeviceManager } from '../components/PushDeviceManager';
@@ -1278,6 +1280,16 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                 </>
               )}
             </Section>
+            {antigravityAccountPoolSupported(selectedEngine) && (
+              <>
+                <SettingGroup>
+                  <SettingRow label={t('antigravityAutoSwitch')} hint={t('antigravityAutoSwitchHint')}>
+                    <Toggle checked={settings.antigravityAutoSwitch === true} onChange={(checked) => commit({ antigravityAutoSwitch: checked })} />
+                  </SettingRow>
+                </SettingGroup>
+                <AntigravityAccounts />
+              </>
+            )}
 
             {/* 模型展示管理（opencode / omp）：**独立 Section**，不塞进上面 engineDefaults 的
                 SettingGroup —— 目录 RPC 失败时那一整块 SettingGroup 不渲染，入口会连着重试

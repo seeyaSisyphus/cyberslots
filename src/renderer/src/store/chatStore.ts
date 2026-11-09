@@ -17,6 +17,7 @@ import { runContinueTurn } from './continueTurnAction';
 import { translate } from '../i18n';
 
 import { AUTOMATED_PROMPT_BLOCKED, planModeSupported } from '@shared/types';
+import type { AntigravityCatalogModelView } from '@shared/antigravity';
 import { cleanGoalObjective } from '@shared/goal';
 import type {
   AnnotationSelection,
@@ -63,9 +64,9 @@ import type {
   WebDebugCard,
   WorkspaceInfo,
 } from '@shared/types';
-import type { CronRailActResult, SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability, PiCatalogSnapshot, QoderCatalogSnapshot, WorktreeDeletePrecheck, WorktreePendingSummary } from '@shared/ipc';
+import type { CronRailActResult, SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability, AntigravityCatalogSnapshot, PiCatalogSnapshot, QoderCatalogSnapshot, WorktreeDeletePrecheck, WorktreePendingSummary } from '@shared/ipc';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
-import type { SettingsWritePatch } from '@shared/remote';
+import { mergeSessionListTitles, mergeSessionTitle, type SettingsWritePatch } from '@shared/remote';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { normalizeSubagentApplyStatus, shouldAnnounceSubagentApply } from '@shared/subagentApply';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
@@ -74,8 +75,6 @@ import { usageSeedFromMessages } from '@shared/usageSeed';
 import { fullHandoverBlocked } from '@shared/engineSwitch';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
 import { buildRecordingSelectionText } from '@shared/selectionChips';
-import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/dismissedRails';
-import { isContextOverflow } from '@shared/contextWindowNotice';
 import type { WebAnnotation, WebAnnotationEvent, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalAnnotationPayload, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import { liveProjectKeys, pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { ABS_PATH_RE, isPathInsideAnyRoot } from '@shared/localLinks';
@@ -84,12 +83,15 @@ import { type ChipDraftSnapshot } from '../chipMarkers';
 import { projectQueuedAttachments } from './queueAttachments';
 import { isAnnotationSelection, isCodeSelection, isRaceArtifactSelection, isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
+import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
+import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap, readDismissMap } from './dismissMap';
+import { engineAvailabilityFromSnapshot } from '@shared/engineAvailability';
 import { applyOpsTolerant, messagesDigest } from '@shared/messageOps';
 import { buildRaceResultReport } from '@shared/raceResultReport';
 import { rlog } from '../log/logger';
 import { loadPiCatalogAction } from './piCatalogLoader';
+import { loadAntigravityCatalogAction } from './antigravityCatalogLoader';
 import { loadQoderCatalogAction } from './qoderCatalogLoader';
-import { qoderContextWindowFromModelId } from '@shared/qoderModel';
 import { refreshEngineConfigsTrackedAction, type EngineConfigsRefreshResult } from './engineConfigsRefresh';
 import { handleRemoteSteerAck } from './remoteSteerAck';
 import { logQueueDispatchDecision, queueDispatchBlockReason } from './queueDispatchDiagnostics';
@@ -182,7 +184,7 @@ export interface SettingEffectNotice {
   item: SettingEffectItem;
 }
 
-interface ChatState {
+export interface ChatState {
   sessions: SessionMeta[];
   ui: Record<string, SessionUiState>;
   activeSessionId: string | null;
@@ -447,6 +449,9 @@ interface ChatState {
   /** Pi 模型目录投影（主进程 `getPiCatalog`；无活会话时为空，绝不落别家目录）。 */
   piModels: PiConfigModelView[];
   loadPiCatalog(force?: boolean): Promise<PiCatalogSnapshot | undefined>;
+  /** Antigravity ACP 模型目录（主进程一次性 ACP 探针；无活会话时为空）。 */
+  antigravityModels: AntigravityCatalogModelView[];
+  loadAntigravityCatalog(force?: boolean): Promise<AntigravityCatalogSnapshot | undefined>;
   /** Qoder ACP 模型目录（主进程一次性 ACP 探针；无活会话时为空）。 */
   qoderModels: QoderCatalogModelView[];
   loadQoderCatalog(force?: boolean): Promise<QoderCatalogSnapshot | undefined>;
@@ -906,30 +911,10 @@ const PLAN_DISMISS_KEY = 'cs.planDismissed';
 /** 手动关闭行条的 localStorage 键（按会话 id 键控，重启保留）。 */
 const CHANGES_DISMISS_KEY = 'cs.changesDismissed';
 const SHADOW_DISMISS_KEY = 'cs.shadowRefusalDismissed';
-/** 上下文超窗行条的关闭记忆键（同构于 cs.shadowRefusalDismissed）。 */
-const CTX_OVERFLOW_DISMISS_KEY = 'cs.contextOverflowDismissed';
 /** 塔（Tower）行条的关闭记忆键（同构；签名含 mission 状态，塔推进即复活）。 */
 const TOWER_DISMISS_KEY = 'cs.towerDismissed';
 /** Workflow 行条的关闭记忆键（同构；签名含工作流态势，任一工作流有进展即复活）。 */
 const WORKFLOW_DISMISS_KEY = 'cs.workflowDismissed';
-
-/** 「已关闭行条签名」读取：解析/校验口径在 @shared/dismissedRails（双端唯一真源），
- *  这里只做 localStorage 读写（shared 不碰 DOM 全局，见 check-reuse 的 R2）。 */
-function readDismissMap(key: string): Record<string, string | undefined> {
-  try {
-    return parseDismissedSignatures(localStorage.getItem(key));
-  } catch {
-    return {};
-  }
-}
-
-function persistDismissMap(key: string, value: Record<string, string | undefined>): void {
-  try {
-    localStorage.setItem(key, serializeDismissedSignatures(value));
-  } catch {
-    // 存储不可用时静默降级 — 仅本次运行内生效。
-  }
-}
 
 /** diff 行批注的 localStorage 键（按会话 id 键控；localStorage 大小有上限，
  *  仅保留 JSON 文本，长会话手动清理已发送批注即可）。 */
@@ -1126,6 +1111,11 @@ const cancelWatchdogs = new Map<string, ReturnType<typeof setTimeout>>();
 /** dispatchNextQueued 的空闲重试定时器（sessionId → timer）：队列已就绪但会话
  *  仍 sending/dispatching 时保留队首，等待这些瞬态结束再补发。 */
 const queueDispatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/** 「已出队、尚未真正发送」窗口（sessionId）。出队即 splice，但 `sendPromptTo` 要
+ *  500ms 后才调用、`sending` 那时才置位；这段状态仍空闲的窗口里，任何同拍的第二次
+ *  派发触发都会再摘一条，绕开串行语义。出队置位、该定时器内发送前解除（同一同步块
+ *  紧接着置 `sending`，无 await 空窗）。 */
+const queueDispatchArmed = new Set<string>();
 /** 每会话最近一次 turn.started 的回合号：用于识别迟到的旧回合 turn.ended
  *  （background 自发回合的 local turnId 可能小于当前回合），避免旧收尾
  *  把新回合的活动行锁进终态。
@@ -1632,6 +1622,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   opencodeCatalog: null,
   ompCatalog: null,
   piModels: [],
+  antigravityModels: [],
   qoderModels: [],
   dshCatalog: null,
   dshCatalogLoading: false,
@@ -1748,6 +1739,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
     });
   },
 
+  async loadAntigravityCatalog(force) {
+    return loadAntigravityCatalogAction({
+      get: () => get(),
+      set: (patch) => set(patch),
+      force,
+    });
+  },
+
   async loadQoderCatalog(force) {
     return loadQoderCatalogAction({
       get: () => get(),
@@ -1773,20 +1772,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           claudeModelLabels: snap.claude.modelLabels ?? null,
           // Pi 目录由活会话/懒探针写入；空 Pi 段不得清空已成功目录。
           ...piModelsPatch,
-          // 可用性：opencode/omp/claude 有真实 CLI 探测；kimi/codex 用配置存在性
-          // 近似（装过并登录/初始化过才会有 config.toml）。
-          engineAvailability: {
-            kimi: snap.kimi.exists,
-            codex: snap.codex.exists,
-            opencode: snap.opencode.installed,
-            // omp 的安装态取自 oh-my-pi 快照（readEngineConfigs 未单开段）。
-            'omp': snap['omp'].installed,
-            claude: snap.claude.installed,
-            // dsh 默认启用：可用性只认安装态（与主进程 availabilityFromSnap 同口径）。
-            dsh: snap.dsh.installed,
-            pi: !!snap.pi?.installed,
-            qoder: !!snap.qoder?.installed,
-          },
+          engineAvailability: engineAvailabilityFromSnapshot(snap),
         });
       },
     });
@@ -1891,12 +1877,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     metasUnsubscribe?.();
     metasUnsubscribe = window.cyberslots.onSessionMetasChanged((list) => {
       if (!list) return;
-      const prev = get().sessions;
+      const next = mergeSessionListTitles(get().sessions, list);
       // 内容未变不触发订阅者重渲染（每回合状态落盘都会推一次）。判据必须逐字段：
       // 改名/归档/置顶等展示态变更不刷 updatedAt，只比时间戳会把标题广播整表丢掉
       //（手机端自动命名的标题在桌面永远不生效，直到下一次无关活动）。
-      if (sessionMetasEqual(prev, list)) return;
-      set((s) => ({ sessions: list, efforts: seedEffortsFromMetas(s.efforts, list) }));
+      if (sessionMetasEqual(get().sessions, next)) return;
+      set((s) => ({ sessions: next, efforts: seedEffortsFromMetas(s.efforts, next) }));
     });
     // 定时任务列表变更推送（主进程侧触发消耗：一次性任务自动停用/删除、
     // lastRunAt/lastResult 回写；手机远程编辑等）→ 直接应用全量列表。
@@ -2192,7 +2178,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
     set((s) => ({
       settings: res.settings,
-      sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, ...res.meta } : m)),
+      // 工作区变更的回包可能带**旧标题**（主进程回写的是它读到的 meta）：
+      // 手机端已自动命名、桌面已有更高 titleUpdatedAt 时不得被这次覆盖打回。
+      sessions: s.sessions.map((m) => (m.id === sessionId ? mergeSessionTitle(m, { ...m, ...res.meta }) : m)),
     }));
     return res.ambiguous ? { ambiguous: res.ambiguous } : undefined;
   },
@@ -2293,8 +2281,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 通知可能来自刚创建、渲染层列表尚未同步的会话 — 重拉一次再定位。
       try {
         const list = await window.cyberslots.sessionList();
-        set((s) => ({ sessions: list, efforts: seedEffortsFromMetas(s.efforts, list) }));
-        meta = list.find((m) => m.id === sessionId);
+        // 全量回拉同样按 titleUpdatedAt 合并：回包可能比本地旧（手机端刚改名、
+        // 桌面已有更新标题），整表替换会把新标题打回旧值。
+        const next = mergeSessionListTitles(get().sessions, list);
+        set((s) => ({ sessions: next, efforts: seedEffortsFromMetas(s.efforts, next) }));
+        meta = next.find((m) => m.id === sessionId);
       } catch (err) {
         rlog.error('chat', 'notification activate: sessionList failed', { sessionId }, err);
         return;
@@ -3608,7 +3599,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((s) => ({ sending: { ...s.sending, [sessionId]: true } }));
     // First user message becomes the session title.
     const session = get().sessions.find((s) => s.id === sessionId);
-    const firstMessage = !!(session && isDefaultTitle(session.title));
+    // 分支（fork / 切引擎）不自动命名：分支标题继承自源会话，首条消息只属于
+    // 新分支，拿它覆盖「整段对话的名字」会造成切引擎后提问即改名。
+    const firstMessage = !!(session && !session.parentId && isDefaultTitle(session.title));
     if (firstMessage) {
       const sel0 = selections?.[0];
       const selTitle = sel0
@@ -3642,6 +3635,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       ompCatalog: get().ompCatalog,
       dshCatalog: get().dshCatalog,
       piModels: get().piModels,
+      antigravityModels: get().antigravityModels,
+      qoderModels: get().qoderModels,
       ompThinking: get().ui[sessionId]?.thinking,
     });
     try {
@@ -4474,7 +4469,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }));
     // 首条消息即会话标题（与普通提问同规则）。
     const session = get().sessions.find((s) => s.id === sessionId);
-    if (session && isDefaultTitle(session.title)) {
+    if (session && !session.parentId && isDefaultTitle(session.title)) {
       autoTitleSession(get, set, sessionId, objective, objective.slice(0, 24) || session.title);
     }
     // 在途标记（同 sendPrompt）：goal 下发期间（引擎懒启动/视觉转写/首回合
@@ -4803,10 +4798,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
   async runCronNow(id, onlySessionIds) {
     await window.cyberslots.cronRunNow(id, onlySessionIds);
     // Refresh sessions shortly after — the run creates a new visible session.
+    // 全量回拉按 titleUpdatedAt 合并：定时任务触发的列表快照可能早于一次
+    // 手机端自动命名，整表替换会把桌面刚收到的新标题打回旧值。
     setTimeout(() => {
       void window.cyberslots
         .sessionList()
-        .then((sessions) => set((s) => ({ sessions, efforts: seedEffortsFromMetas(s.efforts, sessions) })));
+        .then((sessions) => set((s) => {
+          const next = mergeSessionListTitles(s.sessions, sessions);
+          return { sessions: next, efforts: seedEffortsFromMetas(s.efforts, next) };
+        }));
     }, 1200);
   },
 
@@ -4914,92 +4914,6 @@ function mutateUi(set: SetFn, sessionId: string, fn: (ui: SessionUiState) => Ses
   set((s) => ({ ui: { ...s.ui, [sessionId]: fn(s.ui[sessionId] ?? emptyUi()) } }));
 }
 
-/** 引擎+模型 → 目录里声明的上下文窗口大小（token）。目录无此模型或未声明
- *  窗口时返回 undefined（保持原值，等引擎 usage 回推）。 */
-export function contextWindowForModel(
-  snap: Pick<ChatState, 'codexCatalog' | 'kimiModels' | 'opencodeCatalog' | 'ompCatalog' | 'dshCatalog' | 'piModels' | 'qoderModels'>,
-  engine: EngineId | undefined,
-  modelId: string,
-  /** kimi KAP 目录（会话 ui 里的那一份，见 SessionUiState.models.catalog）。 */
-  kimiCatalog?: KimiCatalogModel[],
-): number | undefined {
-  if (!modelId || !engine) return undefined;
-  switch (engine) {
-    case 'kimi':
-      // KAP 目录是引擎权威面（含未在 config.toml 声明过的模型）；config 别名表
-      // 兜住用户自建别名（目录里没有该 alias）。两者按各自 id 命中，缺省即 undefined
-      // （保持原值等引擎 usage 回推，绝不猜）。
-      return (
-        kimiCatalog?.find((m) => m.model === modelId)?.maxContextSize ??
-        snap.kimiModels.find((m) => m.alias === modelId)?.maxContextSize
-      );
-    case 'omp':
-      // 窗口来自 `ompCatalog` —— 绝不落到下方 codex 目录 default（那会让
-      // ContextRing 占比全错且无报错）。
-      return snap.ompCatalog?.models.find((m) => m.slug === modelId)?.contextWindow;
-    case 'opencode':
-      return snap.opencodeCatalog?.models.find((m) => m.slug === modelId)?.contextWindow;
-    case 'dsh':
-      return snap.dshCatalog?.models.find((m) => m.slug === modelId)?.contextWindow;
-    case 'pi':
-      // 窗口来自活会话的模型目录投影（`piModels`）；目录未就绪返回 undefined
-      //（保持旧值等引擎 usage 回推），**绝不**落 codex 目录 default。
-      return snap.piModels.find((m) => m.slug === modelId)?.contextWindow;
-    case 'qoder':
-      // 模型 id 变体自带 200K/400K/1M 后缀时用该档；否则 ACP 默认 1M。
-      return snap.qoderModels.find((m) => m.slug === modelId)?.contextWindow ?? qoderContextWindowFromModelId(modelId) ?? 1_000_000;
-    default:
-      // codex/claude 统一以 codex 目录匹配（claude 模型不在目录里自然 miss）。
-      return snap.codexCatalog.find((c) => c.slug === modelId)?.contextWindow;
-  }
-}
-
-/** 模型切换后立即把 ContextRing/ContextBar 的窗口大小同步到新模型。引擎侧
- *  usage.update 要等下个回合才带新模型的 size（codex/opencode/omp/claude 的
- *  setModel 都不发 usage），期间圆圈占比会停留在旧模型窗口——短→长切换的
- *  体感就是「没更新」。目录已知新窗口且 usage 已存在时更新 size（used 是真实
- *  已用 token，不受切换影响）；目录未知则保持原值，等引擎下个回合回推。
- *  超窗提示是**派生状态**：双端输入框上方行条按 `@shared/contextWindowNotice`
- *  的 `isContextOverflow` 实时显隐（切回大窗口即消失），主进程与渲染层都
- *  不再往消息流写「已超过新模型窗口」公告。 */
-export function syncUsageContextWindow(
-  get: GetFn,
-  set: SetFn,
-  sessionId: string,
-  modelId: string,
-): void {
-  const s = get();
-  const usage = s.ui[sessionId]?.usage;
-  if (!usage || usage.size <= 0) return;
-  const meta = s.sessions.find((m) => m.id === sessionId);
-  if (!meta) return;
-  const size = contextWindowForModel(s, meta.engine, modelId, s.ui[sessionId]?.models.catalog);
-  if (!size || size <= 0 || size === usage.size) return;
-  mutateUi(set, sessionId, (ui) => (ui.usage ? { ...ui, usage: { ...ui.usage, size } } : ui));
-  clearOverflowDismissIfResolved(set, get, sessionId, { used: usage.used, size });
-}
-
-/** 超窗状态解除即清关闭记忆：换回大窗口模型 / 压缩完成之后，用户此前对这条
- *  提示的「已读」不再有意义 —— 之后再次超窗是新事件、必须重新提示。
- *  每一处 usage 写入后调用（状态由 used/size 实时派生，见 @shared/contextWindowNotice）。
- *
- *  **只在窗口已知（size>0）且已不再超窗时才清**：size=0 是「窗口未知」而非
- *  「状态解除」，清掉会让同一状态（窗口恢复上报后签名依旧相同）重新弹一遍
- *  —— 与 ShadowGitRail 的「同原因同规模 = 同一状态」关闭语义相悖。 */
-function clearOverflowDismissIfResolved(
-  set: SetFn,
-  get: GetFn,
-  sessionId: string,
-  usage: { used: number; size: number } | undefined,
-): void {
-  if (!usage || !(usage.size > 0)) return;
-  if (isContextOverflow(usage.used, usage.size)) return;
-  if (get().dismissedContextOverflow[sessionId] === undefined) return;
-  const next = { ...get().dismissedContextOverflow, [sessionId]: undefined };
-  persistDismissMap(CTX_OVERFLOW_DISMISS_KEY, next);
-  set(() => ({ dismissedContextOverflow: next }));
-}
-
 /** 默认标题哨兵：主进程按当前语言建会话（新会话 / New chat），两种都视为未命名。 */
 function isDefaultTitle(title: string | undefined): boolean {
   return title === '新会话' || title === 'New chat';
@@ -5037,7 +4951,7 @@ function autoTitleSession(get: () => ChatState, set: SetFn, sessionId: string, s
  *  入口」复用同一套命名（截取式 + 可选 AI 覆盖）。 */
 export function autoTitleIfDefault(sessionId: string, sourceText: string): void {
   const session = useChatStore.getState().sessions.find((s) => s.id === sessionId);
-  if (!session || !isDefaultTitle(session.title)) return;
+  if (!session || session.parentId || !isDefaultTitle(session.title)) return;
   autoTitleSession(
     useChatStore.getState,
     (fn) => useChatStore.setState(fn),
@@ -5255,7 +5169,7 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
     }
     case 'session.meta':
       set((s) => {
-        const sessions = s.sessions.map((m) => (m.id === sessionId ? { ...m, ...event.patch } : m));
+        const sessions = s.sessions.map((m) => (m.id === sessionId ? mergeSessionTitle(m, { ...m, ...event.patch }) : m));
         // effort 随 meta patch 回推时同步内存 override（主进程持久化链路的
         // 镜像；正常路径渲染层先写，此处兜底一致性）。
         let efforts = s.efforts;
@@ -5579,6 +5493,9 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       return;
     }
     case 'turn.retry.recovered': {
+      // 只清本链：provider 链与客户端链共用同一个渲染槽，迟到旧链不得清新条目。
+      const cur = get().turnRetry[sessionId];
+      if (cur && cur.retryId !== event.retryId) return;
       set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
       if (get().queues[sessionId]?.length) dispatchNextQueued(get, set, sessionId);
       return;
@@ -5601,7 +5518,10 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       return;
     }
     case 'turn.retry.cancelled': {
+      // 回合被中止 / 消失（归档、resync 重建）：与 recovered 同款「清后派发」，
+      // 否则清理晚于 turn.ended 时队列没人踢。是否真发仍由 dispatchNextQueued 裁决。
       set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
+      if (get().queues[sessionId]?.length) dispatchNextQueued(get, set, sessionId);
       return;
     }
     case 'turn.ended': {
@@ -5899,6 +5819,11 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string, opts?: { 
     logQueueDispatchDecision(get, sessionId, queue.length === 0 ? 'empty' : 'steering', diagnostic);
     return;
   }
+  // 在途窗口内的重入一律让位：不武装重试定时器，在途那条发出后由它的回合收尾再续。
+  if (queueDispatchArmed.has(sessionId)) {
+    logQueueDispatchDecision(get, sessionId, 'in-flight', diagnostic);
+    return;
+  }
   // 用户停止闩锁：本会话刚被用户中止过 → 不自动派发排队消息（保留在队列里，
   // 由用户自行删除、或在下一个回合起跑后再续发）。设在**单点**是刻意的 ——
   // 队列派发有 9 个调用点（turn.ended / session.dispatching 结束 / background
@@ -5930,6 +5855,7 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string, opts?: { 
   }
   logQueueDispatchDecision(get, sessionId, 'dispatch', diagnostic);
   const [next] = queue.splice(idx, 1);
+  queueDispatchArmed.add(sessionId);
   set((s) => ({ queues: { ...s.queues, [sessionId]: queue } }));
   scheduleOutboxPersist(get);
   // 手机端桥接信号：队列行随快照消失到气泡经历史落账之间有空窗（手机只剩
@@ -5951,6 +5877,7 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string, opts?: { 
     /* 推送失败静默：空窗不补气泡，回显经 refetch 落账（旧行为） */
   }
   setTimeout(() => {
+    queueDispatchArmed.delete(sessionId);
     if (next!.goal) {
       void get().setGoalTo(sessionId, next!.text, next!.attachments);
       return;

@@ -102,7 +102,7 @@ export default function WorktreeMergeBar({
   const label = mergeInProgress ? t('worktreeBarConflict') : t('worktreeBarPending', { n: totalAhead });
 
   return (
-    <div className="border-b border-line bg-bg-panel">
+    <div className="border-b border-line bg-bg-panel/60">
       <div className="flex items-baseline gap-2 px-3 py-1.5 text-[12px]">
         <button onClick={open} className="flex min-w-0 flex-1 cursor-pointer items-baseline gap-2 text-left">
           {busy ? (

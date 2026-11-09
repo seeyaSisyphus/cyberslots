@@ -285,7 +285,7 @@ export default function RightDock({
   }, []);
 
   return (
-    <div className="relative flex min-h-0 shrink-0 flex-col border-l border-line bg-bg-panel">
+    <div className="relative flex min-h-0 shrink-0 flex-col border-x border-line bg-bg">
       {/* 左缘拖拽把手 — 始终控制全局面板宽度（所有 tab 共享） */}
       <div
         onPointerDown={(e) => {
@@ -329,7 +329,7 @@ export default function RightDock({
           </div>
           {/* tab 溢出渐隐：覆盖式渐变，不再 mask 整个 tab 条（mask 会让
               tab 小字失去 ClearType，表现为右侧顶部文字发虚）。 */}
-          <EdgeFade axis="x" from="panel" start={stripFade.start} end={stripFade.end} />
+          <EdgeFade axis="x" from="main" start={stripFade.start} end={stripFade.end} />
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5 pr-2">

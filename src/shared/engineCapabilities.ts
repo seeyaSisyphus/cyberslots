@@ -36,7 +36,7 @@
  * ## 运行时两层模型（与 SessionManager 的接缝）
  *
  *   · 本表表达**引擎级能力上限**（静态、编译期穷举）；
- *   · adapter **构造期版本门**（claude 旧 CLI 摘 goal、agy 旧版摘 goal）对快照做
+ *   · adapter **构造期版本门**（claude 旧 CLI 摘 goal）对快照做
  *     **向下修正**（实例实况 ⊆ 声明）。
  *   断言方向恒为「实例实况 ⊆ 声明」，且「声明 native 必有实现路径」。
  *
@@ -77,6 +77,7 @@ export const AGENT_PRESET_ENGINES: Record<EngineId, boolean> = {
   codex: false,
   opencode: false,
   omp: false,
+  antigravity: false,
   claude: false,
   dsh: true,
   pi: false,
@@ -99,8 +100,8 @@ export type CapabilitySeam =
    * 命令型：**必填方法的一个可选参数**是否被真正消费。
    *
    * 为什么需要第三类接缝：`answerPermission(requestId, optionId?, note?)` 是
-   * `EngineAdapter` 的**必填**方法（headless 的 agy 也有，是空实现），故「方法存在性」
-   * 对 `note` 这一参数毫无区分力 —— 存在性判据会把 agy 也判成「支持自由文本」。
+   * `EngineAdapter` 的**必填**方法，故「方法存在性」对 `note` 这一参数毫无区分力 ——
+   * 存在性判据会把只实现普通审批的引擎也误判成「支持自由文本」。
    * 与 `askUserForm` 把「必填方法的空实现」显式排除在外是同一条教训（见该面注释）。
    *
    * 本接缝**不进** `FACE_ADAPTER_MEMBER`（没有专属成员名可查），门禁改由
@@ -393,17 +394,17 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
   askUserForm: {
     // **事件族**（不是 adapter 方法）：本面问的是「引擎会不会向用户提问」= 会不会发
     // `permission.request`。`answerPermission` 只是回执通道，且是 EngineAdapter 的
-    // **必填**方法（headless 的 agy 也有，是空实现）—— 按方法存在性判定会把 agy
-    // 误判成「支持提问」。这正是「接口存在性回答不了对不对」的实例。
+    // **必填**方法 —— 按方法存在性判定会把只有普通审批的引擎误判成「支持提问」。
+    // 这正是「接口存在性回答不了对不对」的实例。
     seam: 'event-family',
     normalized: 'permission.request（含 ask 表单形态）→ answerPermission(requestId, optionId?, note?)',
     consumers: ['桌面 ChatView 提问卡', '移动端提问卡', '编排层 SessionManager.answerPermission'],
-    degradation: '不发射该族（headless 无交互面）：引擎自行决定，客户端不渲染提问卡',
+    degradation: '不发射该族：引擎自行决定，客户端不渲染提问卡',
   },
   askUserFreeText: {
     // **与 askUserForm 正交的第二问**：前者问「引擎会不会向用户提问」，本面问
     // 「提问卡上用户不选预设、直接敲自由文本时，这条回答能不能原样喂回引擎」。
-    // 两者独立：dsh 两个都是 native；agy 两个都不支持；kimi 两个都支持。
+    // 两者独立：dsh / kimi / agy 的 ACP 表单与自由文本回喂都有原生路径。
     //
     // 为什么必须单独立面：桌面 `PermissionSheet` 的提问卡底部有一个「自定义回答」
     // 输入行，它在**引擎不支持**时走的是「取消提问 + 原文排进发送队列」的降级 ——
@@ -524,7 +525,7 @@ const U = (reason: string, ui: string): Cap => ({ state: 'unsupported', reason, 
  * 三态声明全表 —— **编译期穷举**：`satisfies Record<EngineId, Record<CapabilityFaceId, Cap>>`
  * 保证「新增引擎不填表」与「新增面不表态」都在 typecheck 阶段直接红。
  *
- * ⚠ 本表**只**表达引擎级能力上限。adapter 构造期版本门（claude/agy 旧 CLI 摘 goal）
+ * ⚠ 本表**只**表达引擎级能力上限。adapter 构造期版本门（claude 旧 CLI 摘 goal）
  * 造成的实例级差异由快照投影层向下修正，**不**在此表分叉。
  */
 export const ENGINE_CAPABILITIES = {
@@ -1319,6 +1320,114 @@ export const ENGINE_CAPABILITIES = {
     ),
   },
 
+  // ---------------------------------------------------------------- antigravity（ACP；/usage 只读管理查询除外）
+  antigravity: {
+    goal: U(
+      'agy ACP 没有 Goal 创建、控制与状态生命周期方法；按用户决策不再经 headless /goal 补齐（docs/features/04-features/04-340-antigravity-acp-boundary.md）',
+      '双端隐藏 Goal 入口，等待官方 ACP 提供完整 Goal 能力后再接',
+    ),
+    goalLiveEdit: U(
+      'agy ACP 无 Goal 面，因此也没有 busy 时替换目标的语义',
+      '双端无 Goal 编辑入口（与 goal 面同为 unsupported）',
+    ),
+    steer: N('test/conformance/capability.anchors.test.ts', 'antigravity.steer：在途 session/prompt 接管同一回合（返回 true）'),
+    steerCancel: U(
+      'agy ACP 能注入在途 prompt，但没有按 messageId 撤回已受理输入的端点；session/cancel 只能整回合中止',
+      '引导中行不显示撤回图标；只能整回合停止',
+    ),
+    fork: E(
+      'SessionManager.forkSession：agy 1.5.3 未广告 session/fork，走 historySeed 文本重放',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'antigravity 负锚点：不实现 adapter.fork（initialize 未广告 fork）' },
+      { file: 'src/main/engine/SessionManager.seedGate.test.ts', title: '★ fork（全量档）后首发 prompt：种子原样送达，不被 40k 地板砍' },
+    ),
+    compact: U(
+      'agy ACP 没有 compact 方法与压缩结果/水位回流契约；按用户决策不再经 headless /compact 补齐（docs/features/04-features/04-340-antigravity-acp-boundary.md）',
+      '双端隐藏压缩入口，等待官方 ACP 提供完整压缩能力后再接',
+    ),
+    swarm: U(
+      'agy ACP 没有会话级 swarm 模式位（initialize/session/new 无该配置项），多代理由工具按需派发',
+      '桌面不渲染 ⚡ Swarm 控件',
+    ),
+    tower: U(
+      'agy ACP 没有控制塔/mission/worktree 成员台账方法，无法投影塔状态',
+      '不渲染塔开关与塔行条',
+    ),
+    subagentRoles: U(
+      'agy ACP 的 session/new 没有逐角色模型定义面（只有 mcpServers/additionalDirectories），本端不写用户 agent 文件',
+      '设置页不渲染逐角色模型编辑器',
+    ),
+    builtinAgentSwitches: U(
+      'agy ACP 没有引擎内置代理的进程级开关注入面，本端不改 CLI 内置代理策略',
+      '设置页不渲染内置代理开关区',
+    ),
+    builtinAgentTakeovers: U(
+      'agy ACP 没有把本应用角色顶到引擎原生 agent 名上注册的通道，自定义 agent 只能经 CLI 自有文件管理',
+      '设置页不渲染同名接管区',
+    ),
+    nativeSlashCommand: U(
+      'agy 没有独立 command() 端点；斜杠原文只经 ACP session/prompt 透传，不在适配器内另接 headless 命令通道',
+      '斜杠路由按引擎自解析处理，不调 command()',
+    ),
+    commandCatalog: E(
+      'AntigravityAdapter.onSessionUpdate：available_commands_update → commands.update（ACP 无目录拉取端点）',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'antigravity 负锚点：不实现 refreshCommands（目录随 available_commands_update 推送）' },
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'antigravity 命令目录路径：available_commands_update → commands.update' },
+    ),
+    nativeSkillPrompt: U(
+      'agy ACP 的 prompt 只有 text/image/resource_link 内容块，没有独立 skill 输入项；技能走斜杠原文或文件展开',
+      '技能路由退回读技能文件全文 + base dir 提示的文本展开路径',
+    ),
+    nativeInject: U(
+      'agy ACP 的 session/load 只能打开已有会话，不能向其中写入合成历史；跨引擎交接不能伪装成原生注入',
+      '换引擎交接回落 historySeed 文本重放',
+    ),
+    nativeDocumentAttach: U(
+      'agy ACP 的 promptCapabilities 只有 image/embeddedContext，没有可承诺的原生文档 part',
+      '全部文档扩展名走本地文本提取 + 注入，设置页覆盖开关不可达',
+    ),
+    modelDocDetection: U(
+      'agy ACP 的模型条目只有 modelId/name，没有文档模态元数据，无法自动识别',
+      '按信任原生发送的保守口径处理；文档实际走本地提取',
+    ),
+    inFlightUsage: U(
+      'agy ACP 只在 PromptResponse 给回合 token 总量，回合中途没有 token 桶帧；usage_update 只有上下文水位，不能当在途 token 账',
+      '中途检查点拿不到在途量（不实现快照方法），崩溃回合只保留已落账的结算行',
+    ),
+    contextWindowPush: N('test/conformance/capability.anchors.test.ts', 'antigravity.contextWindowPush：setContextWindow 下发后 usage.update 带 size'),
+    askUserForm: N('test/conformance/capability.anchors.test.ts', 'antigravity.askUserForm：ACP elicitation 逐问出 permission.request 卡'),
+    askUserFreeText: N('test/conformance/capability.anchors.test.ts', 'antigravity.askUserFreeText：note 原文按表单字段回喂 elicitation content'),
+    planStream: N('test/conformance/capability.anchors.test.ts', 'antigravity.planStream：ACP plan 与 ExitPlanMode 归一为 plan.update/plan.document'),
+    backgroundLedger: U(
+      'agy ACP 没有 task_started/task_notification/background_tasks 生命周期事件族，无法维护可靠后台台账',
+      '后台计数恒 0（UI 不显示后台态），回合边界即结束',
+    ),
+    usageMetering: N('test/conformance/capability.anchors.test.ts', 'antigravity.usageMetering：PromptResponse.usage 归一为 turn.ended 用量'),
+    goalState: U(
+      'agy ACP 没有 Goal 状态事件源；适配器不再经 headless 合成 goal.update（docs/features/04-features/04-340-antigravity-acp-boundary.md）',
+      'GoalBar / GoalStatusPill 不出现（与 goal 面同为 unsupported）',
+    ),
+    swarmState: U(
+      'agy ACP 没有 swarm 模式位，不存在 swarm.update 事件源',
+      '不渲染 swarm 回声控件',
+    ),
+    towerState: U(
+      'agy ACP 没有塔模式位，不存在 tower.update 事件源',
+      '不渲染塔回声控件（与 tower 面同为 unsupported）',
+    ),
+    subagentCards: N('test/conformance/capability.anchors.test.ts', 'antigravity.subagentCards：invoke_subagent 开子代理任务卡'),
+    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'antigravity.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）'),
+    thinkingTier: N('test/conformance/capability.anchors.test.ts', 'antigravity.thinkingTier：configOptions.thought_level 归一为 thinking.update'),
+    steerAck: E(
+      'SessionManager.steerInner：agy ACP 没有独立 steer 消费确认帧，steer 成功后立即回显',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'antigravity 负锚点：不产 steer.confirmed（无独立确认帧）' },
+      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+    ),
+    contextLostSignal: U(
+      'agy ACP 没有上下文丢失专用事件；会话丢失走 session/load 失败与 resumeDowngraded 通道',
+      '上下文丢失提示由通用 error 卡承载',
+    ),
+  },
+
   // ---------------------------------------------------------------- qoder（ACP）
   // 协议面 = Qoder CLI 的 ACP server（`qodercli --acp`）。ACP 0.23 自带
   // session/new(models/modes/configOptions) / prompt(usage) / update(工具/计划/命令/水位) /
@@ -1702,6 +1811,49 @@ export const SUBAGENT_CARD_FIELDS = {
     name: U(
       'Pi 无子代理面，不存在子代理实例名',
       '不渲染子代理卡，名字徽标不可达',
+    ),
+  },
+
+  // ---------------------------------------------------------------- antigravity（ACP 子代理卡）
+  antigravity: {
+    taskPrompt: N(
+      'test/conformance/capability.subagentCard.test.ts',
+      'antigravity.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）',
+      'invoke_subagent 的真实派发入参经 captureTaskPrompt 归一，不用展示摘要代替任务书。',
+    ),
+    transcript: U(
+      'agy ACP 没有 parent_tool_use_id 或子代理转录帧，拿不到子代理内部过程流',
+      '子代理卡不渲染过程流区（展开只看到任务书与结果）',
+    ),
+    resultText: N(
+      'test/conformance/capability.subagentCard.test.ts',
+      'antigravity.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）',
+      'tool_call_update 的 content/rawOutput 是子代理结果正文，不把派发回执当结果。',
+    ),
+    stats: U(
+      'agy ACP 没有逐子代理 token/时长/工具次数元数据，不能把主会话累计拆成虚假的子代理统计',
+      '子代理卡不显示 stats 微标（statsMissing 缺省即不渲染）',
+    ),
+    background: U(
+      'agy ACP 没有跨回合后台子代理终态事件，无法确认子代理是否在父回合后继续运行',
+      '子代理卡不显示后台徽标',
+    ),
+    bgTracking: U(
+      'agy ACP 只有子代理结果帧，没有跨回合持续跟踪通道；本端不伪造 live 终态',
+      '子代理卡不伪造持续跟踪状态，终态只认引擎结果帧',
+    ),
+    agentType: N(
+      'test/conformance/capability.subagentCard.test.ts',
+      'antigravity.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）',
+      'rawInput.subagent_type/type_name/role 是引擎自报角色类别，按优先级保真映射。',
+    ),
+    model: U(
+      'agy ACP 的 invoke_subagent 工具帧不带逐子代理模型元数据，当前会话模型不能冒充子代理模型',
+      '子代理卡不显示模型徽标',
+    ),
+    name: U(
+      'agy ACP 的 invoke_subagent 不带逐子代理实例名；type_name/role 是角色类别，不是实例名',
+      '卡面不渲染名字徽标（角色徽标仍按 type_name/role 显示）',
     ),
   },
 

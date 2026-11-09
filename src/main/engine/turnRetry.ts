@@ -41,6 +41,7 @@ const TRANSIENT_ERROR_CODES = new Set([
   // 路由策略受限的容量瞬时不足（带 retry_after）—— 不是内容安全策略拒绝。
   'policycapacityunavailable',
 ]);
+const TERMINAL_ERROR_CODES = new Set(['antigravity-account-restricted', 'antigravity-account-unverified']);
 
 export interface TurnErrorHints {
   /** 语言无关的英文原文或引擎错误码（`error` 事件的 `code`）。 */
@@ -97,6 +98,7 @@ export function classifyTurnError(
   if (h.quotaExhausted) return NOT_RETRYABLE;
   // 结构化码的语义取自协议枚举，不取自码名字面：先于两张文本表短路（契约 496）。
   if (h.code && TRANSIENT_ERROR_CODES.has(h.code.trim().toLowerCase())) return retryableFor(source);
+  if (h.code && TERMINAL_ERROR_CODES.has(h.code.trim().toLowerCase())) return NOT_RETRYABLE;
   const text = String(message ?? '').toLowerCase();
   const probe = h.code ? h.code.toLowerCase() : text;
   if (NEVER_RETRY_RE.test(probe)) return NOT_RETRYABLE;

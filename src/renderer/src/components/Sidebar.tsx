@@ -196,7 +196,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
                 // 并关闭设置页等覆盖层。
                 useChatStore.getState().openNewSession();
               }}
-              className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-line bg-bg-panel pl-[7px] pr-3 py-2 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-line bg-bg pl-[7px] pr-3 py-2 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
             >
               <Plus size={14} /> {t('newSession')}
             </button>
