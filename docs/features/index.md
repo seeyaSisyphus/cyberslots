@@ -1,5 +1,46 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-11-09 追加（进行中 fork / 切引擎改为崩溃重启式历史收敛 —— 新分支保留全部已产生内容却不再永久 Thinking/Running · 源会话继续执行 · worktree 复制当前文件并披露非原子快照，功能设计遗漏补齐，详见 [04-features/04-08-sidechat.md](04-features/04-08-sidechat.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户报「回合正在 Thinking / Running 时切换引擎或 fork，新对话仍永远显示进行中」。核对确认属**功能设计遗漏**：派生路径只规划了「把源历史复制到新会话」，漏了「新会话没有源回合的后续终态事件」这一执行所有权边界。`SessionManager.fork()` / `forkToEngineInner()` 把含 `thinking.streaming=true`、`tool_call.status='in_progress'` 的原始消息直接写入新分支消息库，而活动态恢复 `reconcilePersistedMessages` 只在冷加载执行，热写入分支不会重跑 → 卡片永远转圈。落地：
+> - **① 单一恢复函数（`src/main/engine/historyRecovery.ts`）** —— 抽出 `recoverInterruptedMessages`：冷加载用 `restart` 模式保留既有语义；派生导入用 `handover` 模式，把所有非终态工具收为 `canceled` 并同批收口 Workflow 视图/成员，未答审批与提问落 `__cancelled__`，计划 `in_progress → pending`，Thinking/正文 `streaming → false`。写时复制、幂等、正文/工具输出/diff/附件全部保留。
+> - **② 预检与实切同快照（`SessionManager.handoverHistorySnapshot`）** —— `fork()`、`planEngineSwitch()`、`forkToEngineInner()` 共用同一恢复结果；分支消息库、文本种子、原生 codec 和协议级延迟注入不再各取一份。源会话忙时继续操作，不再额外冷唤醒源引擎。
+> - **③ 原生 fork 只作安静优化** —— 源忙或历史发生过恢复时禁止 file/native/lazy fork，统一走恢复后历史；源安静且无需恢复时原行为不变。空历史忙源不再走原地切引擎，避免 `close()` 中止在途首次投递。
+> - **④ worktree 按用户选择复制当前文件** —— 保留现有未提交改动携带语义；派生期间源有任务执行时追加会话事实公告，明确代码按复制时现状携带、可能含进行中改动，消息与文件不是原子快照。
+> - **⑤ 共享转录与 DSH 空结果收口** —— `subagentTranscript` 在 `closed` 且无终态证据时不再永久 `in_progress`；DSH 已配对但正文为空的 `tool_result` 保留为成功/失败终态信号，显式 `ok:true` 即使无 output 也按 completed。
+> - **未新增** `detached` 状态、SnapshotSeam、假 `turn_end` 或第二份 `engineMessages` 投影；业务卡片、手机页面和引擎 codec 不需要理解“进行中 fork”。
+> - **关键文件**：`src/main/engine/historyRecovery.ts`、`src/main/engine/SessionManager.ts`、`src/main/engine/dsh/dshTranscript.ts`、`src/shared/subagentTranscript.ts`、`SessionManager.codexFork.test.ts`、`SessionManager.engineSwitch.test.ts`。
+> - **验证** —— 定向 11 文件 / **367 例全绿**；`src/shared` 目录 **139 文件 / 2249 例全绿**；node/web/mobile/tests 四配置 tsc 通过，`check-reuse` 通过；五路对抗审核的本任务 P0/P1 均已关闭并做反例自检。完整 `npm run typecheck` 当前被并行会话造成的 `arch-budget` 体量门禁阻断；`lint` 仍有任务外 `mobile/src/components/SessionToolbar.tsx` 违规；按契约 417 **未跑全量**。**待用户实测**：在长 Thinking/命令执行且正在改代码的回合中 fork 或切引擎，新会话应保留当时的正文、Thinking、工具输出与代码，但不显示永久 Thinking/Running；源会话继续执行且后续进展不流入分支；重启应用、重进分支并再发新消息后旧在途态不复活。
+> - **行为口诀**：**「内容全带走，执行权不带走；源会话继续跑，分支只做静态快照」**。
+>
+> 最后更新：2026-11-09（**进行中 fork / 切引擎崩溃重启式收敛** —— 完整保留内容但剥离执行所有权 · 预检/实切/种子/codec 同快照 · worktree 当前文件与非原子披露 · 定向 367 例与 shared 2249 例全绿，待用户实测）
+
+> 🆕 **2026-11-09 追加（Antigravity 完整 ACP 引擎接入 + 四账号额度池 + 用量/模型目录/跨端标题/工具卡收口 —— 双端可用的第八引擎 · 逐回合用量 · 57.6k 交接预算 · 六场景审核修复，功能设计补齐 + 纯 bug 修复，详见 [04-features/04-342-antigravity-acp-boundary.md](04-features/04-342-antigravity-acp-boundary.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户要求把 Antigravity 重新接成完整引擎，并在此后逐项解决真实使用中暴露的问题：ACP 主链路接入、四账号额度池、模型目录、用量统计、大历史交接、跨端改名、工具卡与后台任务。落地：
+> - **① ACP 主链路（`src/main/engine/antigravity/`）** —— initialize / session new·load·resume·close / prompt / steer / cancel / 权限问答 / elicitation / 图片与资源 / 命令目录 / 模型与思考档 / 逐回合 usage；compact 与 Goal 因 ACP 无完整生命周期保持 unsupported，双端入口隐藏，不用 headless 补齐。
+> - **② 账号池与额度（`accountPool.ts` / 双端账号卡）** —— 4 槽：账号 1 默认配置，2–4 独立 HOME + 文件凭据 + 禁用系统 keyring；官方 OAuth 登录，授权码只进 CLI stdin；`/usage` 三通道五窗口；首屏 stale-while-revalidate + pending 卡 + 冷启动 quota-cache；串行自动切号默认关闭，硬额度 + `/usage` 坐实才切，403 熔断。
+> - **③ 用量与模型目录** —— `PromptResponse.usage` 实测为逐回合值（7009→12153→12235），删除进程累计差分、整份入账；`apiCalls = 1 + 去重工具调用`；模型目录改以 canonical `configOptions.model` + 独立 `thought_level` 生成，旧 variant id 归一，13 行合并为 5 行。
+> - **④ 跨引擎交接** —— Antigravity 单条投递预算 57.6k 字符（实测 24k/48k/96k 均可接收，取 96k×0.6）；全量档超限切换前预检拒绝；最新用户消息置前；任务断点续跑不重复执行写操作。
+> - **⑤ 跨端标题版本（`titleUpdatedAt`）** —— 改名即时广播 + RPC 权威回执；桌面/手机按版本合并，旧帧不能回退标题；手机失败回滚、旧桌面 pending 账、归档墓碑与 epoch、迟到回执不复活会话。
+> - **⑥ 工具卡与历史收敛** —— live 分类只认结构化工具名，命令原文含 `subagent` 不再误成任务卡；终端输出同文只留一份；历史收敛只降级 `toolName === command` 的误判 task 卡并带九项豁免，幂等且跨引擎历史不动。
+> - **⑦ 六场景审核修复** —— 标题回写保护、idle-sweep 不杀在途工具、加载不伪造 canceled、fork 继承账号槽、种子预算统一、cwd 绑定；账号池并发登录单飞；conformance canonical 期望；目录探针按 catalogKey 分键；未登录槽不可选。
+> - **关键文件**：`src/main/engine/antigravity/`、`src/main/engine/SessionManager.ts`、`src/main/engine/historySeed.ts`、`src/shared/antigravity.ts`、`src/shared/sessionTitle.ts`、`src/renderer/src/store/chatStore.ts`、`mobile/src/store/remoteStore.ts`、`src/renderer/src/components/AntigravityAccountsCard.tsx`、`mobile/src/components/settings/AntigravityAccounts.tsx`。
+> - **验证** —— 定向 **608 例全绿**；TypeScript 四套 0 错误；`npx electron-vite build` 与 `npm run build:mobile` 成功；真实 agy 1.5.3 验证用量语义、24k/48k/96k 预算、账号 2 独立 HOME 与额度；按契约 417 未跑全量。共享工作树 `arch-budget` / `lint` 仍被并行会话改动阻断（KimiKapAdapter / SessionManager 回合状态逻辑 / SessionToolbar），与本功能无关。**待用户实测**：桌面/手机新建 Antigravity 会话、权限与提问卡、账号 3/4 登录、自动切号开关、大历史切引擎。
+> - **行为口诀**：**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，切号先坐实再串行；用量按回合整份记账，模型按基名分档；交接先量预算，标题只认新版本」**。
+>
+> 最后更新：2026-11-09（**Antigravity 完整 ACP 引擎接入 + 四账号额度池** —— 逐回合用量 · 57.6k 交接预算 · 模型 canonical 合并 · 跨端标题版本 · 工具卡历史收敛 · 六场景审核修复 · 定向 608 例全绿，待用户实测）
+
+> 🆕 **2026-11-09 追加（opencode v2 自起接续回合包络接回 —— 后台任务结束后引擎续跑不再误报完成 · 正文与思考不再静默丢弃 · 完成语义改为静默窗复核 · 契约 523，功能设计遗漏补齐 + 门禁硬化，详见 [04-features/04-14-opencode.md](04-features/04-14-opencode.md) 与 [00-changelog.md](00-changelog.md) 同日条目）****：用户报障 opencode 会话「后台任务结束后引擎自动续跑，但界面全程空闲，且任务还在跑就弹了完成通知」——回合 19 在 10:27 收尾时带 `backgroundPending=true`，子代理陆续结束后引擎续跑 17 分钟、落 97 张工具卡，而 `10:35:31` 就发出了 `taskComplete`；这 17 分钟的正文与思考**一个字都没进消息库**（`text`/`thinking` 各 0 行）。根因：**v1→v2 协议重写删掉了「引擎自起工作」的回合包络触发点、把整套包络代码留成死代码** —— `openSpontaneousTurn()` 全仓零调用点，`spontaneous` 恒为 `false`，依赖它的 6 处分支永不成立；上游 TUI 自己在用的 `session.execution.started` 也被放进忽略表。落地：
+> - **① 触发点接回（`src/main/engine/opencode/OpencodeAdapter.ts`）** —— 该事件从 `KNOWN_IGNORED_SSE` 摘出并新增 handler：无 prompt 回合在途时开络（`turn.started` + `session.status running`），五处收尾分支随之复活。
+> - **② 「回合在途」判据收口（`turnActive = turnDone || spontaneous`）** —— 自发回合 `turnDone` 恒空，`!turnDone → 丢弃` 的守卫把接续回合的正文/思考/用量/重试公告/看门狗全部吞掉（**「正文 0 行」的直接成因**）；新增单一 getter 并接管六处判据。
+> - **③ `envelopeKind` 补齐** —— 该字段此前零赋值点，压缩类自发回合的 `backgroundKind:'compact'` 一直是坏的；现由 `compaction.started` 登记、开络认领、收尾即清。
+> - **④ 完成语义不再抢跑（`SessionManager` 路径 B）** —— 账本归零与接续回合的 `turn.started` 同批到达、顺序无保证；原判据只看「此刻无活跃回合」就盖章报喜。改为**静默窗复核**（1.5s 后复查「账本仍归零 + 无活跃回合 + 窗口内无新引擎事件」），复用 `adapterLastUsedAt` 这条此前只用于「能不能杀」的活性信号回答「在不在跑」。
+> - **⑤ 回合开启即置忙（`SessionManager` turn.started 分支）** —— 该分支原先不写 status，只认 `session.status` 的会话在引擎开跑后仍显示空闲；现补 `status='running'` 并同步计时/`updatedAt`/落盘。
+> - **关键文件**：`src/main/engine/opencode/OpencodeAdapter.ts`、`src/main/engine/SessionManager.ts`、`src/main/engine/opencode/OpencodeAdapter.test.ts`、`test/conformance/capability.conformance.test.ts`、`scripts/arch-budget-baseline.json`。
+> - **⑥ 门禁硬化 + 回归锚点** —— conformance 的「native 必须本面覆盖」断言原为手写常量自证（实测 `compact` 面列了 kimi/codex/opencode 却零用例仍绿），改为回读源码按 `<engine>：` 标题在**所属 describe 块**内取证，并对既有缺口加只减不增的 `knownGaps` 棘轮（当场抓出 askUserForm 三家、thinkingTier 的 qoder）；同时恢复 v1 被删的两条锚点的 **v2 版**：自起接续全链路（正文/思考落库）与压缩自发回合（`backgroundKind=compact`）。
+> - **⑦ 未做（如实登记）** —— 「回合包络」尚无能力面（`CapabilityFaceId` 无此项，编译期/运行期都无声）；opencode 仍不订阅 `pendingChannel`。两项需独立任务。
+> - **验证** —— `OpencodeAdapter.test.ts` **149 例全绿**（含两条新锚点，均已验可失败性：把正文守卫退回 `!turnDone` → 落库断言红；摘掉开络 handler → 开关断言红）；`capability.conformance.test.ts` **59 例全绿**；四配置 typecheck 0 错误；按契约 417 **未跑全量**。**待用户实测**：opencode 会话派后台子代理，续跑期间应见停止钮 + Working… + 计时、正文思考正常；`taskComplete` 只在引擎真正静默后出现。
+> - **行为口诀**：**「引擎自起也要开络：正文别丢，忙态别掉；账本归零不算停手，静默窗后才报完成」**。
+>
+> 最后更新：2026-11-09（**opencode v2 自起接续包络接回** —— 续跑期间忙态/正文归位 · 完成通知改为引擎静默后才发 · conformance 覆盖断言可执行化 · 定向 149 + 59 例全绿，待用户实测）
+
 > 🆕 **2026-11-09 追加（白色模式与右侧面板同平面纯白化 · TopRails极浅底衬与侧栏按钮浮起层次收口 —— 消除大面积灰底压迫感 · 1px细线优雅分界 · 保持全部既有布局尺寸，视觉与交互层次收口，只改颜色与边框、不改任何布局，详见 [04-features/04-11-theme-window.md](04-features/04-11-theme-window.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户实测附图指出白色主题下「rail 和右侧面板的灰色背景还是太重了，看上去整个主题就是偏灰的」，要求不大幅改变既有布局、位置与尺寸，仅优化颜色与边框等基本样式。核对确认此前右侧面板及输入框上方行条（TopRails）直接使用了较深的 `--bg-panel`，在白色模式下导致大面积暗灰块堆叠，削弱了纯白主题的通透感，使整体视觉偏灰沉闷。落地四项收口：
 > - **① 右侧面板与右快捷 Rail 同平面纯白化（`bg-bg` + 1px 细线分割）** —— RightDock 根容器、顶栏及所有子面板（`WorkspacePanel`、`FileTree`、`DiffView`、`FilePreview`、`SearchPanel`、`SideChatPanel`、`PlanDocPanel`、`BrowserPanel`、`ComputerPanel`）和最右侧快捷图标栏统一收归主白底 `bg-bg`，通过原有 1px `border-line` 细线清晰界定，与主对话流同处主内容平面，彻底根除右侧大面积灰底压迫感。
 > - **② TopRails 行条栈轻量化底衬** —— 输入框上方行条栈（`TopRails`）外壳与展开列表区统一为纯白 `bg-bg`，折叠行条头（`ChangesBar`、`PlanWidget`、`BackgroundRail`、`WorkflowRail`、`TowerRail`、`ShadowGitRail`、`ContextOverflowRail`、`WorktreeMergeBar`、`CronRail`、`RaceStatusPill` 等）调整为极浅底衬 `bg-bg-panel/60`，折叠与展开态层次分明、轻盈不抢眼。
@@ -63,7 +104,7 @@
 >
 > 最后更新：2026-11-09（**引擎检查更新在途状态补齐** —— 统一「检查中」· 旧结论全收起 · 写入口锁住 · npm 全局根探测失败与确定结论分流 · 定向 140 例全绿，待用户实测）
 
-> 🆕 **2026-11-09 追加（Antigravity 对话能力只走 ACP · compact / Goal 待官方支持 · `/usage` 为唯一只读管理例外，详见 [04-features/04-340-antigravity-acp-boundary.md](04-features/04-340-antigravity-acp-boundary.md)）**：用户明确「如果 ACP 不支持的能力就不对接，不要走两套协议」，随后裁定必需的额度查询暂保留 stream-json。现撤出 headless compact / Goal 的适配器实现与正锚点，能力表将 `compact` / `goal` / `goalLiveEdit` / `goalState` 如实降为 `unsupported`，双端入口随能力面隐藏；`/compact`、`/goal` 文本只经 ACP `session/prompt`，不再本地拦截。账号池、`/usage` 额度展示及串行自动切号保留，且只读管理查询不得进入对话适配器。后续须待官方 ACP 提供完整方法与状态/水位契约后再逐项恢复，升级复核清单见模块文档。
+> 🆕 **2026-11-09 追加（Antigravity 对话能力只走 ACP · compact / Goal 待官方支持 · `/usage` 为唯一只读管理例外，详见 [04-features/04-342-antigravity-acp-boundary.md](04-features/04-342-antigravity-acp-boundary.md)）**：用户明确「如果 ACP 不支持的能力就不对接，不要走两套协议」，随后裁定必需的额度查询暂保留 stream-json。现撤出 headless compact / Goal 的适配器实现与正锚点，能力表将 `compact` / `goal` / `goalLiveEdit` / `goalState` 如实降为 `unsupported`，双端入口随能力面隐藏；`/compact`、`/goal` 文本只经 ACP `session/prompt`，不再本地拦截。账号池、`/usage` 额度展示及串行自动切号保留，且只读管理查询不得进入对话适配器。后续须待官方 ACP 提供完整方法与状态/水位契约后再逐项恢复，升级复核清单见模块文档。
 >
 > 最后更新：2026-11-09（**Antigravity ACP 单一对话协议边界** —— compact / Goal 不再经 headless 补齐 · `/usage` 唯一例外 · 缺口与升级复核清单已入文档）
 

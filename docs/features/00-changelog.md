@@ -1,5 +1,46 @@
 # 更新记录
 
+> 🆕 **2026-11-09 追加（进行中 fork / 切引擎改为崩溃重启式历史收敛 —— 新分支保留全部已产生内容却不再永久 Thinking/Running · 源会话继续执行 · worktree 复制当前文件并披露非原子快照，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-08-sidechat.md](04-features/04-08-sidechat.md) 同日条目）**：用户报「回合正在 Thinking / Running 时切换引擎或 fork，新对话仍永远显示进行中」。核对确认属**功能设计遗漏**：派生路径只规划了「复制历史」，漏了「新分支没有源回合后续终态事件」这一执行所有权边界。原实现把含 `thinking.streaming=true`、`tool_call.status='in_progress'` 的原始消息直接写入分支消息库，而活动态恢复只在冷加载执行，热写入分支不会重跑。落地：
+> - **① 单一恢复函数（`src/main/engine/historyRecovery.ts`）** —— `recoverInterruptedMessages` 增加 `restart` / `handover` 两种所有权语义：后者把所有非终态工具收为 `canceled` 并同批收口 Workflow，未答审批/提问落 `__cancelled__`，计划回 `pending`，流式正文与 Thinking 收尾；写时复制、幂等，正文/输出/diff/附件不丢。
+> - **② 同一快照贯穿（`SessionManager.handoverHistorySnapshot`）** —— fork、切引擎预检与实切共用恢复结果，消息库、文本种子、原生 codec、协议级延迟注入同源；源会话进行中仍可操作。
+> - **③ 原生 fork 只作安静优化** —— 源忙或历史发生恢复时禁用 file/native/lazy fork；空历史忙源改为新建分支而非原地 `close()`，不中止源投递。
+> - **④ worktree 当前文件复制 + 非原子披露** —— 保留未提交改动携带；源派生期间有任务执行时公告“可能含进行中改动，消息与文件不是原子快照”。
+> - **⑤ 共享转录与 DSH 空结果** —— 避免已关闭子代理转录永久转圈；保留 DSH 已配对空 `tool_result`，显式 `ok:true` 无 output 也按 completed。
+> - **未新增** `detached`、SnapshotSeam、假 `turn_end` 或双投影。
+> - **关键文件**：`src/main/engine/historyRecovery.ts`、`src/main/engine/SessionManager.ts`、`src/main/engine/dsh/dshTranscript.ts`、`src/shared/subagentTranscript.ts`、`SessionManager.codexFork.test.ts`、`SessionManager.engineSwitch.test.ts`。
+> - **验证** —— 定向 **367 例全绿**、shared 目录 **2249 例全绿**；四配置 tsc 与 `check-reuse` 通过；完整 typecheck 当前被并行会话 `arch-budget` 阻断，`lint` 有任务外移动端违规；按契约 417 **未跑全量**。**待用户实测**：进行中 fork/切引擎后新分支无永久 Thinking/Running、源会话继续执行；重启并续聊后旧状态不复活。
+> - **行为口诀**：**「内容全带走，执行权不带走；源会话继续跑，分支只做静态快照」**。
+>
+> 最后更新：2026-11-09（**进行中 fork / 切引擎崩溃重启式收敛** —— 保留完整内容 · 剥离执行所有权 · 同快照交接 · worktree 非原子披露 · 定向 367 例与 shared 2249 例全绿，待用户实测）
+
+> 🆕 **2026-11-09 追加（Antigravity 完整 ACP 引擎接入 + 四账号额度池 + 用量/模型目录/跨端标题/工具卡收口 —— 双端可用的第八引擎 · 逐回合用量 · 57.6k 交接预算 · 六场景审核修复，功能设计补齐 + 纯 bug 修复，详见 [04-features/04-342-antigravity-acp-boundary.md](04-features/04-342-antigravity-acp-boundary.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户要求把 Antigravity 重新接成完整引擎，并在此后逐项解决真实使用中暴露的问题：ACP 主链路接入、四账号额度池、模型目录、用量统计、大历史交接、跨端改名、工具卡与后台任务。落地：
+> - **① ACP 主链路（`src/main/engine/antigravity/`）** —— initialize / session new·load·resume·close / prompt / steer / cancel / 权限问答 / elicitation / 图片与资源 / 命令目录 / 模型与思考档 / 逐回合 usage；compact 与 Goal 因 ACP 无完整生命周期保持 unsupported，双端入口隐藏，不用 headless 补齐。
+> - **② 账号池与额度（`accountPool.ts` / 双端账号卡）** —— 4 槽：账号 1 默认配置，2–4 独立 HOME + 文件凭据 + 禁用系统 keyring；官方 OAuth 登录，授权码只进 CLI stdin；`/usage` 三通道五窗口；首屏 stale-while-revalidate + pending 卡 + 冷启动 quota-cache；串行自动切号默认关闭，硬额度 + `/usage` 坐实才切，403 熔断。
+> - **③ 用量与模型目录** —— `PromptResponse.usage` 实测为逐回合值（7009→12153→12235），删除进程累计差分、整份入账；`apiCalls = 1 + 去重工具调用`；模型目录改以 canonical `configOptions.model` + 独立 `thought_level` 生成，旧 variant id 归一，13 行合并为 5 行。
+> - **④ 跨引擎交接** —— Antigravity 单条投递预算 57.6k 字符（实测 24k/48k/96k 均可接收，取 96k×0.6）；全量档超限切换前预检拒绝；最新用户消息置前；任务断点续跑不重复执行写操作。
+> - **⑤ 跨端标题版本（`titleUpdatedAt`）** —— 改名即时广播 + RPC 权威回执；桌面/手机按版本合并，旧帧不能回退标题；手机失败回滚、旧桌面 pending 账、归档墓碑与 epoch、迟到回执不复活会话。
+> - **⑥ 工具卡与历史收敛** —— live 分类只认结构化工具名，命令原文含 `subagent` 不再误成任务卡；终端输出同文只留一份；历史收敛只降级 `toolName === command` 的误判 task 卡并带九项豁免，幂等且跨引擎历史不动。
+> - **⑦ 六场景审核修复** —— 标题回写保护、idle-sweep 不杀在途工具、加载不伪造 canceled、fork 继承账号槽、种子预算统一、cwd 绑定；账号池并发登录单飞；conformance canonical 期望；目录探针按 catalogKey 分键；未登录槽不可选。
+> - **关键文件**：`src/main/engine/antigravity/`、`src/main/engine/SessionManager.ts`、`src/main/engine/historySeed.ts`、`src/shared/antigravity.ts`、`src/shared/sessionTitle.ts`、`src/renderer/src/store/chatStore.ts`、`mobile/src/store/remoteStore.ts`、`src/renderer/src/components/AntigravityAccountsCard.tsx`、`mobile/src/components/settings/AntigravityAccounts.tsx`。
+> - **验证** —— 定向 **608 例全绿**；TypeScript 四套 0 错误；`npx electron-vite build` 与 `npm run build:mobile` 成功；真实 agy 1.5.3 验证用量语义、24k/48k/96k 预算、账号 2 独立 HOME 与额度；按契约 417 未跑全量。共享工作树 `arch-budget` / `lint` 仍被并行会话改动阻断（KimiKapAdapter / SessionManager 回合状态逻辑 / SessionToolbar），与本功能无关。**待用户实测**：桌面/手机新建 Antigravity 会话、权限与提问卡、账号 3/4 登录、自动切号开关、大历史切引擎。
+> - **行为口诀**：**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，切号先坐实再串行；用量按回合整份记账，模型按基名分档；交接先量预算，标题只认新版本」**。
+>
+> 最后更新：2026-11-09（**Antigravity 完整 ACP 引擎接入 + 四账号额度池** —— 逐回合用量 · 57.6k 交接预算 · 模型 canonical 合并 · 跨端标题版本 · 工具卡历史收敛 · 六场景审核修复 · 定向 608 例全绿，待用户实测）
+
+> 🆕 **2026-11-09 追加（opencode v2 自起接续回合包络接回 —— 后台任务结束后引擎续跑不再误报完成 · 正文与思考不再静默丢弃 · 完成语义改为静默窗复核 · 契约 523，功能设计遗漏补齐 + 门禁硬化，详见 [index.md](index.md) 与 [04-features/04-14-opencode.md](04-features/04-14-opencode.md) 同日条目）****：用户报障 opencode 会话「后台任务结束后引擎自动续跑，但界面全程空闲，且任务还在跑就弹了完成通知」——回合 19 在 10:27 收尾时带 `backgroundPending=true`，子代理陆续结束后引擎续跑 17 分钟、落 97 张工具卡，而 `10:35:31` 就发出了 `taskComplete`；这 17 分钟的正文与思考**一个字都没进消息库**（`text`/`thinking` 各 0 行）。根因：**v1→v2 协议重写删掉了「引擎自起工作」的回合包络触发点、把整套包络代码留成死代码** —— `openSpontaneousTurn()` 全仓零调用点，`spontaneous` 恒为 `false`，依赖它的 6 处分支永不成立；上游 TUI 自己在用的 `session.execution.started` 也被放进忽略表。落地：
+> - **① 触发点接回（`src/main/engine/opencode/OpencodeAdapter.ts`）** —— 该事件从 `KNOWN_IGNORED_SSE` 摘出并新增 handler：无 prompt 回合在途时开络（`turn.started` + `session.status running`），五处收尾分支随之复活。
+> - **② 「回合在途」判据收口（`turnActive = turnDone || spontaneous`）** —— 自发回合 `turnDone` 恒空，`!turnDone → 丢弃` 的守卫把接续回合的正文/思考/用量/重试公告/看门狗全部吞掉（**「正文 0 行」的直接成因**）；新增单一 getter 并接管六处判据。
+> - **③ `envelopeKind` 补齐** —— 该字段此前零赋值点，压缩类自发回合的 `backgroundKind:'compact'` 一直是坏的；现由 `compaction.started` 登记、开络认领、收尾即清。
+> - **④ 完成语义不再抢跑（`SessionManager` 路径 B）** —— 账本归零与接续回合的 `turn.started` 同批到达、顺序无保证；原判据只看「此刻无活跃回合」就盖章报喜。改为**静默窗复核**（1.5s 后复查「账本仍归零 + 无活跃回合 + 窗口内无新引擎事件」），复用 `adapterLastUsedAt` 这条此前只用于「能不能杀」的活性信号回答「在不在跑」。
+> - **⑤ 回合开启即置忙（`SessionManager` turn.started 分支）** —— 该分支原先不写 status，只认 `session.status` 的会话在引擎开跑后仍显示空闲；现补 `status='running'` 并同步计时/`updatedAt`/落盘。
+> - **关键文件**：`src/main/engine/opencode/OpencodeAdapter.ts`、`src/main/engine/SessionManager.ts`、`src/main/engine/opencode/OpencodeAdapter.test.ts`、`test/conformance/capability.conformance.test.ts`、`scripts/arch-budget-baseline.json`。
+> - **⑥ 门禁硬化 + 回归锚点** —— conformance 的「native 必须本面覆盖」断言原为手写常量自证（实测 `compact` 面列了 kimi/codex/opencode 却零用例仍绿），改为回读源码按 `<engine>：` 标题在**所属 describe 块**内取证，并对既有缺口加只减不增的 `knownGaps` 棘轮（当场抓出 askUserForm 三家、thinkingTier 的 qoder）；同时恢复 v1 被删的两条锚点的 **v2 版**：自起接续全链路（正文/思考落库）与压缩自发回合（`backgroundKind=compact`）。
+> - **⑦ 未做（如实登记）** —— 「回合包络」尚无能力面（`CapabilityFaceId` 无此项，编译期/运行期都无声）；opencode 仍不订阅 `pendingChannel`。两项需独立任务。
+> - **验证** —— `OpencodeAdapter.test.ts` **149 例全绿**（含两条新锚点，均已验可失败性：把正文守卫退回 `!turnDone` → 落库断言红；摘掉开络 handler → 开关断言红）；`capability.conformance.test.ts` **59 例全绿**；四配置 typecheck 0 错误；按契约 417 **未跑全量**。**待用户实测**：opencode 会话派后台子代理，续跑期间应见停止钮 + Working… + 计时、正文思考正常；`taskComplete` 只在引擎真正静默后出现。
+> - **行为口诀**：**「引擎自起也要开络：正文别丢，忙态别掉；账本归零不算停手，静默窗后才报完成」**。
+>
+> 最后更新：2026-11-09（**opencode v2 自起接续包络接回** —— 续跑期间忙态/正文归位 · 完成通知改为引擎静默后才发 · conformance 覆盖断言可执行化 · 定向 149 + 59 例全绿，待用户实测）
+
 > 🆕 **2026-11-09 追加（桌面端与移动端输入框收起落定闪烁消除 —— 锁死 settle 目标高度防提前清空 · 同步提交 useLayoutEffect 原子释放 height · 卡片外框恒定 flex-col 消除 Blink 布局树重建，纯代码 bug（实现与契约 507「原地上浮与收起高度过渡」既定设计不符），不新增功能条目）**：用户实机反馈桌面端收起放大的输入框时「动画结束后，输入框区域会闪烁一下」。真实 Chromium 逐帧排查定位根因：`settle()` 在原生 `transitionend` 回调内提前执行了 `slotEl.style.height = ''`，而 React 18 将 `setVisualPhase('collapsed')` 延迟至下一微/宏任务提交，导致在两帧之间卡片仍挂载 `data-composer-floating="1"`（样式为 `flex: 1 1 0%; min-height: 0; max-height: none`），高度变为 auto 导致长文本输入框瞬间撑开至全高（+68px 暴涨）或单行输入框瞬间塌缩（-16px 跌落），下一帧 React 移除 floating 时才恢复约束造成剧烈闪烁；同时 `ComposerExpandShell` 在收起落定时切换了 `display: flex` / `block`，触发 Chromium 销毁并重建布局树。落地：
 > - **① 锁死 settle 目标像素高度（`src/renderer/src/hooks/useComposerExpand.ts` / `mobile/src/hooks/useComposerExpand.ts`）** —— 收起过渡落定瞬间（`transitionend` / `timer`）保持 `slotEl.style.height = `${settledTargetH}px``，绝不在 `data-composer-floating="1"` 卸载前清空高度；待 React 同步提交 `phase === 'collapsed'` 的 `useLayoutEffect` 中，在移除 floating 的同帧原子清空 `style.height = ''`，实现 0 帧过渡缝隙。
 > - **② 卡片外框恒定保持 `flex flex-col`（`src/renderer/src/components/ComposerExpandShell.tsx`）** —— 卡片在浮动与收缩态均保持 `flex flex-col`，根除状态交接时的 Blink `ReattachLayoutTree` 布局树重构抖动。

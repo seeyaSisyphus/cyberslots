@@ -1315,6 +1315,82 @@ describe('OpencodeAdapter 压缩卡（v2 事件族）', () => {
     expect(text).not.toContain('释放 0'); // 绝不谎报「释放 0」
   });
 
+
+  it('★ 自起接续回合全链路：execution.started 开络 → 正文/思考落库 → 收尾 background/task 无挂起', async () => {
+    // 2026-11-09 真机事故回归（v2 版，替代 2026-10-01 v1 删除的那条）：后台子代理结束
+    // 后引擎自起接续回合。修复前 openSpontaneousTurn 无调用点 → 不开络、不发 running，
+    // 且 text/reasoning 守卫按 `!turnDone` 判定把正文与思考整段静默丢弃（实测 97 张
+    // 工具卡、0 行正文）。这条用例同时钉住「开络」「正文落库」「背景收尾」三件事。
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+    // 回合 1：派发后台子代理（工具卡带 background 徽标）后收尾，挂起未结。
+    // 先 announce 子会话（parentID 是权威父子锚点，后台卡靠它认领 synthetic 收账）。
+    const childId = 'ses_child_1';
+    a.as.onSse(sse('session.created', { sessionID: childId, parentID: S, agent: 'explore' }));
+    a.as.onSse(
+      sse(
+        'session.tool.called',
+        withSid({
+          assistantMessageID: 'm1',
+          id: 'call_bg1',
+          name: 'subagent',
+          input: { description: '调研方案', prompt: '…', background: true, agent: 'explore' },
+        }),
+      ),
+    );
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    const firstEnd = a.events.filter((e) => e.type === 'turn.ended').at(-1)!;
+    expect(firstEnd).toMatchObject({ backgroundPending: true });
+
+    // 接续回合：**只有** execution.started 这一帧（没有 prompt 在途）。
+    a.as.onSse(sse('session.execution.started', withSid()));
+    const started = a.events.filter((e) => e.type === 'turn.started').at(-1)!;
+    const resumeTurnId = started.turnId;
+    expect(a.events.some((e) => e.type === 'session.status' && e.status === 'running')).toBe(true);
+
+    // 正文与思考必须落在接续回合号下 —— 修复前这里 0 行。
+    a.as.onSse(sse('session.text.delta', withSid({ delta: '结果已收到' })));
+    a.as.onSse(sse('session.reasoning.delta', withSid({ delta: '先核对一下' })));
+    expect(
+      a.events.some((e) => e.type === 'text.delta' && e.turnId === resumeTurnId && e.text === '结果已收到'),
+    ).toBe(true);
+    expect(a.events.some((e) => e.type === 'thinking.delta' && e.turnId === resumeTurnId)).toBe(true);
+
+    // 子代理终态经 synthetic 注入回父会话 → 账本收账（terminated）。
+    a.as.onSse(
+      sse(
+        'session.synthetic',
+        withSid({ text: `<subagent sessionID="${childId}" state="completed">调研完成</subagent>` }),
+      ),
+    );
+
+    // 收尾：背景回合、无挂起、backgroundKind 非压缩。
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    const ends = a.events.filter((e) => e.type === 'turn.ended');
+    expect(ends.at(-1)).toMatchObject({ stopReason: 'background', backgroundPending: false, backgroundKind: 'task' });
+    await a.adapter.dispose();
+  });
+
+  it('★ 压缩自发回合：compaction.started + execution.started 开络 → 收尾 backgroundKind=compact', async () => {
+    // 覆盖 `envelopeKind` 这条此前零赋值点的通路：压缩类自发回合的收尾必须打
+    // backgroundKind='compact'（否则「压缩」与「任务接续」在收尾语义上不可区分）。
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    // 压缩帧先到（开络帧还没来）→ 必须靠 envelopeKindPending 认领。
+    a.as.onSse(sse('session.compaction.started', withSid({ reason: 'auto' })));
+    a.as.onSse(sse('session.execution.started', withSid()));
+    expect(a.events.some((e) => e.type === 'turn.started')).toBe(true);
+    expect(upserts(a.events).filter((e) => e.toolKind === 'compact').at(-1)!.status).toBe('in_progress');
+
+    a.as.onSse(sse('session.compaction.ended', withSid({ reason: 'auto' })));
+    const end = a.events.filter((e) => e.type === 'turn.ended').at(-1)!;
+    expect(end).toMatchObject({ stopReason: 'background', backgroundKind: 'compact', backgroundPending: false });
+    await a.adapter.dispose();
+  });
+
   it('compact() 走 v2 端点 …/compact（无参，v1 是 /summarize 且必填模型）', async () => {
     const a = makeAdapter();
     (a.adapter as unknown as { sessionID: string }).sessionID = S;

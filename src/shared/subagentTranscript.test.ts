@@ -351,7 +351,8 @@ describe('stripToolCallArgEcho 非工具 JSON 的保留与线性扫描', () => {
 /**
  * 子代理 notice / streaming（2026-10-19 OMP 子代理体验修复）：
  *   · streaming=true 的 partial output 不得被提前判 completed（否则工具还在跑就显示完成）；
- *   · closed=true 时忽略 streaming，按 output 在场判终态（终帧丢失也不会永久转圈）；
+ *   · closed=true 时忽略 streaming：有 output → completed；无 output 的 dangling 工具
+ *     → canceled（终帧丢失也不会永久转圈）；
  *   · notice 独立成条，绝不并入相邻模型正文。
  */
 describe('buildTranscriptMessages 子代理 notice / streaming', () => {
@@ -363,6 +364,41 @@ describe('buildTranscriptMessages 子代理 notice / streaming', () => {
     expect(live[0]).toMatchObject({ kind: 'tool_call', status: 'in_progress', content: { text: 'partial output' } });
     const closed = buildTranscriptMessages(entries, { closed: true });
     expect(closed[0]).toMatchObject({ kind: 'tool_call', status: 'completed' });
+  });
+
+  it('closed=true 无 output 的 dangling 工具 → canceled；live 仍 in_progress；ok:false 仍 failed', () => {
+    const dangling = [
+      { seq: 1, kind: 'tool_call' as const, toolCallId: 't1', toolName: 'bash', ts: 1 },
+    ];
+    // live：终态未到，保持转圈。
+    expect(buildTranscriptMessages(dangling)[0]).toMatchObject({ kind: 'tool_call', status: 'in_progress' });
+    // closed：不会再有任何后续帧 → 按取消收口，绝不永久 in_progress。
+    expect(buildTranscriptMessages(dangling, { closed: true })[0]).toMatchObject({ kind: 'tool_call', status: 'canceled' });
+
+    const failed = [
+      { seq: 1, kind: 'tool_call' as const, toolCallId: 't2', toolName: 'bash', ok: false, output: 'boom', ts: 1 },
+    ];
+    expect(buildTranscriptMessages(failed, { closed: true })[0]).toMatchObject({ kind: 'tool_call', status: 'failed' });
+  });
+
+  it('ok=true 即使无 output 也 completed；生产端保留的空 tool_result 经 builder 收口', () => {
+    // 自足工具条目带成功终帧但没有输出：不得落进 canceled / in_progress。
+    const done = [
+      { seq: 1, kind: 'tool_call' as const, toolCallId: 't1', toolName: 'bash', ok: true, ts: 1 },
+    ];
+    expect(buildTranscriptMessages(done, { closed: true })[0]).toMatchObject({ kind: 'tool_call', status: 'completed' });
+
+    // 生产端（dshTranscript）已保留的空 output 结果：成功 → completed，失败 → failed。
+    const matched = [
+      { seq: 1, kind: 'tool_call' as const, toolCallId: 't2', toolName: 'bash', ts: 1 },
+      { seq: 2, kind: 'tool_result' as const, toolCallId: 't2', output: '', ok: true, ts: 2 },
+    ];
+    expect(buildTranscriptMessages(matched, { closed: true })[0]).toMatchObject({ kind: 'tool_call', status: 'completed' });
+    const failed = [
+      { seq: 1, kind: 'tool_call' as const, toolCallId: 't3', toolName: 'bash', ts: 1 },
+      { seq: 2, kind: 'tool_result' as const, toolCallId: 't3', output: '', ok: false, ts: 2 },
+    ];
+    expect(buildTranscriptMessages(failed, { closed: true })[0]).toMatchObject({ kind: 'tool_call', status: 'failed' });
   });
 
   it('notice 独立成条，不并入相邻正文（前后 text 各自成气泡）', () => {

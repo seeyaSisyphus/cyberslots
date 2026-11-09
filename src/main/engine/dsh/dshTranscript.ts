@@ -74,14 +74,15 @@ export function buildDshTranscript(events: readonly DshNormalizedEvent[]): DshTr
         });
         break;
       case 'toolResult':
-        // 空结果不产条目（无内容可显示，只有一张空卡）。
-        if (!evt.text) break;
         // **孤儿结果剔除**：窗口里没有对应 toolCall 的结果，只可能来自两处 ——
         // ① 压缩器写的 surface 替换副本（`surfaceOp:{op:'replace'}`，原事件在窗口外）；
         // ② 窗口切在调用与结果之间。两者都没有工具名可显示，落到渲染层就是一张
         // 标题为 `tool` 的幽灵卡（实测某成员一次轮询里出现 27 张）。窗口已按 maxMessages
         // 抬高，② 基本不再发生；宁可少一张无名的卡，也不给用户看错标的工具行。
         if (!seenCalls.has(evt.callId)) break;
+        // 已配对的结果即使正文为空也保留：它是「成功 / 失败但没有输出」的唯一终态
+        // 信号（空 output 会经 buildTranscriptMessages 收口成 completed / failed），
+        // 丢掉它会让工具卡永远停在 in_progress。
         // ok 取 isError 的反：转录 IR 用「成功」语义，免得每个消费端各翻一次。
         entries.push({
           seq: base,
