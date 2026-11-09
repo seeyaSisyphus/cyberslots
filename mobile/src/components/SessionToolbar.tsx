@@ -152,7 +152,7 @@ export function ContextRing({
   );
 }
 
-function EffortSlider({ index, count, onSelect, value }: { index: number; count: number; onSelect: (i: number) => void; value?: string }): JSX.Element {
+function EffortSlider({ index, count, onSelect }: { index: number; count: number; onSelect: (i: number) => void }): JSX.Element {
   const trackRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);
 
@@ -338,7 +338,7 @@ export function EffortPicker({
             <div className="mb-3 flex items-center">
               <span className="text-[12px] font-medium text-ink">{label}</span>
             </div>
-            <EffortSlider index={index} count={available.length} onSelect={select} value={current ?? ''} />
+            <EffortSlider index={index} count={available.length} onSelect={select} />
             {available.length > 1 && (
               <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
                 {allLabels ? (
