@@ -391,13 +391,13 @@ describe('activity tail hold', () => {
     expect(container.textContent).not.toContain('row-0');
     expect(container.textContent).not.toContain('row-3');
 
-    // 思考结束：只换预览文案（流式最新段落首行 → 终态全文首行），高度纹丝不动。
+    // 思考结束：行外预览收拢不再外露，高度纹丝不动。
     const finished = thinking('th-live', 1, false, '**第一段标题**\n内文\n\n**第二段标题**\nLIVE REASONING', 2000);
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[user('u1', 1), ...rows, finished]} />);
     });
     expect(windowBox()?.style.height).toBe('60px');
-    expect(container.querySelector('[data-thinking-preview]')?.textContent).toBe('第一段标题');
+    expect(container.querySelector('[data-thinking-preview]')).toBeNull();
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
   });
 
@@ -433,10 +433,10 @@ describe('activity tail hold', () => {
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
   });
 
-  it('独立已结束思考：折叠态同行保留首行微摘要，点击展开全文', async () => {
+  it('独立已结束思考：折叠态同行不再展示外部预览，点击展开全文', async () => {
     const done = thinking('th-done', 1, false, '第一行\n\n内文', 2000);
     const { container } = await mount(<MessageList sessionId="s1" messages={[user('u1', 1), done]} />);
-    expect(container.querySelector('[data-thinking-preview]')?.textContent).toBe('第一行');
+    expect(container.querySelector('[data-thinking-preview]')).toBeNull();
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
     clickButtonWithText(container, 'Thought for 1s');
     expect(container.textContent).toContain('内文');

@@ -1,5 +1,13 @@
 # 4.3 对话流
 
+- **思考落幕行外预览收拢（2026-11-09 体验收口，功能设计遗漏与交互体验收口，契约 520 / 契约 15，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：用户实测附手机端截图反馈「thought for 51.5s右边那段，思考结束后就无需再把思考过程展示到外面了」：此前设计在思考落幕后保留「首行微摘要」，导致思考结束后行外仍挂着 raw 思考片段（如 `User asks "..."` 或思考起点句），既增加视觉噪声，又因占位导致折叠箭头右推产生视觉漂移。落地：
+  - **① 思考落幕行外预览收拢（`src/shared/thinkingPreview.ts`）** —— `thinkingPreview(text, streaming)` 在 `!streaming`（思考已结束/落幕）时直接返回空字符串 `''`。仅在流式进行中（`streaming: true`）保留段落首行步进与在写短句兜底预览；思考结束后行外自动收起预览槽位，外露仅保留干净的 `Thought for Xs`。
+  - **② 折叠箭头紧随状态文案（契约 15 对齐）** —— 行外预览槽位收拢后，双端折叠指示箭头（`chevR`/`chevD`）自然紧挨在 `Thought for Xs` 文本之后（`gap-2`），杜绝原先预览槽位 `flex-1` 将箭头推至视口最右边缘产生视觉断层。
+  - **③ 完整思考正文按需展开保持不变** —— 用户点击单行即可展开 `ThinkingRevealWindow` 查看完整推导正文；展开后不随流式生命周期自动收起，阅读体验平滑连贯。
+  - **④ 关键文件** —— `src/shared/thinkingPreview.ts`、`src/shared/thinkingPreview.test.ts`、`src/renderer/src/components/MessageList.thinkingFold.test.tsx`、`mobile/src/components/TurnParts.thinkingFold.test.tsx`、`docs/agents/ui.md`（契约 520 修订）。
+  - **⑤ 验证** —— 定向运行 3 个测试文件 / **57 例全绿**（含结算后空预览断言、桌面与移动端思考结束后外层不渲染 `data-thinking-preview`、点击展开全文断言）；`check-reuse.mjs` 通过；`typecheck:mobile` / `typecheck:tests` 通过；`scope:check` 通过。按契约 417 **未跑全量**。**待用户实测**：流式思考时同行正常显示实时步进预览，思考结束后状态变为 `Thought for Xs >`，右侧不再残留思考首行预览；点击整行或箭头可正常展开/折叠完整思考正文。
+  - **行为口诀**：**「思考中看步进，落幕后收外露；点击看全貌，箭头紧随行」**。
+
 - **思考行单行锁高与同行实时预览（2026-11-08 / 2026-11-09 优化演进，功能设计遗漏与视觉规范收口，契约 520 / 契约 511，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：用户此前反馈思考结束后自动折叠引发画面跳变，收口为单行锁高 + 同行预览；随后用户附图反馈流式思考「末尾渐隐遮罩（`TEXT_RIGHT_FADE_MASK`）不好看」：48px 渐隐遮罩导致短句（如 `So my "还有 X 处" list`）未达边界即被擦除半截发虚，浅灰字叠加 alpha 衰减对比度塌陷，与 `truncate` 叠加导致半透明省略号糊成灰雾；同时长首段思考撑破内容区宽度、手机端展开思考回挂至 8 行、桌面子代理转录交互未同构。落地：
   - **① 视觉收口（方案 A：彻底移除渐隐遮罩）** —— 移除 `TEXT_RIGHT_FADE_MASK` 在双端 4 处思考预览的遮罩挂载（`ThinkingBlock.tsx`、`ActivityWindow.tsx`、移动端 `ThinkingBlock` / `ThinkRow`），流式与终态统一使用干净实色单行 `min-w-0 flex-1 truncate text-ink-faint`；短句完整清晰不擦字，超宽长句在右缘干脆以 `…` 截断，流式结束时预览区零样式跳变；`TEXT_RIGHT_FADE_MASK` 常量标记 `@deprecated` 留作历史兼容。
   - **② 行宽与按钮防撑破约束** —— 双端 `ThinkingBlock` 的 `<button>` 补充 `w-full min-w-0`（根容器补 `min-w-0`），根除 Chromium 下 button 按 fit-content 定宽导致长预览撑破内容区引发横向滚动的缺陷。

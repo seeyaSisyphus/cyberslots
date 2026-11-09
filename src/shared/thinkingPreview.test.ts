@@ -3,7 +3,7 @@
  *  · 段落首行步进逻辑删了 → 流式段落用例红；
  *  · 在写短句兜底删了 → 首行未换行 / 一段到底用例红（退回 deepseek-harness 原版的空白短板）；
  *  · cleanLine 的 `**` / 行首结构符清洗删了 → 清洗用例红；
- *  · 结算分支误用流式逻辑 → 首行微摘要用例红。
+ *  · 思考结束后误外露正文预览 → 结算空预览用例红。
  */
 import { describe, expect, it } from 'vitest';
 
@@ -91,23 +91,16 @@ describe('thinkingPreview · 清洗', () => {
   });
 });
 
-describe('thinkingPreview · 结算后：首行微摘要（settledReasoningPreview）', () => {
-  it('多段思考 → 第一行（不是最新段落首行）', () => {
-    expect(thinkingPreview('第一段标题\n内文\n\n第二段标题\n内文 B', false)).toBe('第一段标题');
+describe('thinkingPreview · 结算后：思考结束后无需在行外展示预览（返回空串）', () => {
+  it('思考结束后一律返回空串（用户点击按需展开全文，外层不露思考正文）', () => {
+    expect(thinkingPreview('第一段标题\n内文\n\n第二段标题\n内文 B', false)).toBe('');
+    expect(thinkingPreview('只有一行的完整思考', false)).toBe('');
+    expect(thinkingPreview('\n\n**真正的首行**\n内文', false)).toBe('');
   });
 
-  it('单行文本 → 整行（长度交给 CSS truncate）', () => {
-    expect(thinkingPreview('只有一行的完整思考', false)).toBe('只有一行的完整思考');
-  });
-
-  it('首行是空行 / 纯结构符 → 取第一个有内容的行', () => {
-    expect(thinkingPreview('\n\n**真正的首行**\n内文', false)).toBe('真正的首行');
-  });
-
-  it('结算分支不得误用流式「最新段落首行」逻辑', () => {
-    // 流式应得「第二段标题」，结算应得「第一段标题」——两个分支各自钉死。
+  it('流式中保持段落首行步进，流式结束后立即收回预览', () => {
     const text = '第一段标题\n内文\n\n第二段标题\n内文 B';
     expect(thinkingPreview(text, true)).toBe('第二段标题');
-    expect(thinkingPreview(text, false)).toBe('第一段标题');
+    expect(thinkingPreview(text, false)).toBe('');
   });
 });

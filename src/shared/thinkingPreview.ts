@@ -6,11 +6,12 @@
  * （结算后保留首行微摘要），并补原版的一个短板：首行尚未换行、或模型一段到底
  * 不换行时原版预览为空，这里回退到「当前在写短句」，保证首个词吐出就有反馈。
  *
- * 交互契约：思考行默认单行锁高（流式不自动展开、结束不自动折叠，ΔH = 0），
- * 预览只在同一行回答「模型现在在想什么 / 刚才那段想了什么」；完整正文永远由
- * 用户点击展开 ThinkingRevealWindow 阅读，且用户展开后不随流式结束自动合拢。
+ * 交互契约：思考行默认单行锁高（流式不自动展开、结束不自动折叠，ΔH = 0）。
+ * 流式进行中在同行展示实时步进预览，回答「模型现在在想什么」；
+ * 思考结束后不再在行外展示思考过程预览（返回空串），完整正文永远由用户点击展开
+ * ThinkingRevealWindow 阅读，且用户展开后不随流式结束自动合拢。
  *
- * 显示截断（单行 nowrap + 右缘 48px 渐隐 / 终态 truncate）由调用点负责；
+ * 显示截断（单行 nowrap + truncate）由调用点负责；
  * 这里不做按字符数切片（也就没有代理对刀口问题）。
  */
 import { stripThinkTagResidue } from './thinkTagResidue';
@@ -79,17 +80,13 @@ function currentSentence(body: string): string {
  *
  * @param text 思考正文原文（先过 `stripThinkTagResidue`，与 ThinkingRevealWindow 同源）
  * @param streaming 是否流式写入中：true = 段落首行步进 / 在写短句兜底；
- *                  false = 首行微摘要（第一个有内容的行，单行文本即整行）
- * @returns 单行预览文本；无可显示内容时返回空串（调用点不渲染预览槽位）
+ *                  false = 思考结束后不再在行外展示预览，返回空串（用户按需点开查看全文）
+ * @returns 单行预览文本；无可显示内容或思考已结束时返回空串（调用点不渲染预览槽位）
  */
 export function thinkingPreview(text: string, streaming: boolean): string {
+  if (!streaming) return '';
   if (!text.trim()) return '';
   const body = stripThinkTagResidue(text);
   if (!body.trim()) return '';
-  if (streaming) return latestCompletedParagraphFirstLine(body) || currentSentence(body);
-  for (const line of body.split(/\r?\n/)) {
-    const cleaned = cleanLine(line);
-    if (cleaned) return cleaned;
-  }
-  return '';
+  return latestCompletedParagraphFirstLine(body) || currentSentence(body);
 }
