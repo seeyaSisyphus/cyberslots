@@ -75,8 +75,6 @@ import { usageSeedFromMessages } from '@shared/usageSeed';
 import { fullHandoverBlocked } from '@shared/engineSwitch';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
 import { buildRecordingSelectionText } from '@shared/selectionChips';
-import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/dismissedRails';
-import { isContextOverflow } from '@shared/contextWindowNotice';
 import type { WebAnnotation, WebAnnotationEvent, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalAnnotationPayload, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import { liveProjectKeys, pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { ABS_PATH_RE, isPathInsideAnyRoot } from '@shared/localLinks';
