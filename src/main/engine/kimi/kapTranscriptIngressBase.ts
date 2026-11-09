@@ -540,6 +540,8 @@ export interface AgentProjection {
   frameEmitted: Map<string, string>;
   frameLastText: Map<string, string>;
   toolOpened: Set<string>;
+  /** 已收到正式 started 的结构化入参（input/display）并补全卡片的调用。 */
+  toolEnriched: Set<string>;
   toolClosed: Set<string>;
   toolProgress: Map<string, string>;
   promptTerminal: Set<string>;
@@ -585,6 +587,7 @@ function newProjection(): AgentProjection {
     frameEmitted: new Map(),
     frameLastText: new Map(),
     toolOpened: new Set(),
+    toolEnriched: new Set(),
     toolClosed: new Set(),
     toolProgress: new Map(),
     promptTerminal: new Set(),
@@ -992,6 +995,7 @@ export abstract class KapTranscriptIngressBase {
     proj.stepStates.clear();
     proj.stepUsage.clear();
     proj.toolOpened.clear();
+    proj.toolEnriched.clear();
     proj.toolClosed.clear();
     proj.toolProgress.clear();
     proj.retries.clear();
@@ -1335,8 +1339,11 @@ export abstract class KapTranscriptIngressBase {
     if (name === 'TodoList' || displayKind === 'todo_list') return;
     const proj = this.projection(agentId);
     const terminal = frame.state === 'done' || frame.state === 'error';
-    if (!terminal && !proj.toolOpened.has(toolCallId)) {
+    const hasStructuredStart = frame.input != null || display !== undefined;
+    // delta 可提前开占位卡；正式 started 抵达时允许按同一 id 补全一次 input/display。
+    if (!terminal && (!proj.toolOpened.has(toolCallId) || (hasStructuredStart && !proj.toolEnriched.has(toolCallId)))) {
       proj.toolOpened.add(toolCallId);
+      if (hasStructuredStart) proj.toolEnriched.add(toolCallId);
       const args = this.toolArgs(frame);
       this.route(agentId, 'tool.call.started', {
         agentId,
