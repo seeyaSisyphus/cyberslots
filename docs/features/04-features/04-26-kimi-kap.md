@@ -189,6 +189,15 @@
 - **验证**：`npx vitest run src/main/engine/kimi` → 15 文件 / 379 例全绿；`npx vitest run test/conformance/capability.anchors.test.ts` → 127 例全绿；`npm run typecheck` 全链通过；`node scripts/lint-guard.mjs` 148/148；`arch-budget` adapter 639 branches / 1434 statements / 163509 bytes，低于基线；按契约 417 未跑全量。**待用户实测**：本机 kimi 2.5.0 新建/恢复会话，transcript 正文/工具/usage/子代理正常；把 CLI 换回 2.4 时应看到明确升级错误而不是静默 legacy。
 - **行为口诀**：**「2.5 是底线，旧版直接拒；订阅只发 v2，交互只走 interaction；ack 认请求 id，换代明细同清」**。
 
+## 2026-11-09 补口（成功回合结清重试链，等待队列不再滞留，功能设计遗漏补齐）
+
+> 用户实测 Kimi 会话在自动重试恢复后，回合已完成但等待队列不自动派发。根因属「重试生命周期 × 等待队列」交汇点未规划：KAP transcript 只在 `step.completed` 调用 `recoverRetry`，回合级 `completed` 若先到（或对应 step 终态帧缺失），重试链永久停在 `waiting`，渲染层 `queueDispatchBlockReason` 持续判 `turn-retry`。
+
+- **改法（`kapTranscriptIngressBase.ts` / `kapTranscriptIngressTasks.ts`）**：`endTurn` 在主 agent `header.state === 'completed'` 时先调 `recoverRetries(agentId, wireTurnId)`，把同一 wire 回合下所有 `scheduled` / `started` 链经 `markRetryRecovered` 结清（发 `turn.retry.recovered`，仅当 `retryByStep` 仍指向该链时删除映射），随后照常发 `turn.ended`；`recoverRetry` 与 `exhaustRetries` 的既有边界不变。
+- **渲染侧**：`chatStore` 的 `turn.retry.recovered` 分支清 `turnRetry` 后立即尝试 `dispatchNextQueued`；是否派发仍由 `queueDispatchBlockReason` 单点裁决，用户停止闩锁 / 归档 / 在途态保护均不变。
+- **验证**：定向 2 个新增锚点文件 → **38 例全绿**；扩展相关 6 个测试文件 → **246/246 全绿**；`npm run typecheck` 全链通过；按契约 417 升级 `npm run test:full` → 15618 例通过 / 34 例失败，失败均为任务外模块，本次重试与队列路径用例全过。**待用户实测**：Kimi 会话在等待队列有消息时触发自动重试，恢复完成后队列首条自动发出且仅一次。
+- **行为口诀**：**「回合完成先结账，重试不许挂空挡；recovered 一到就派队，忙时闸口照旧拦」**。
+
 ## 2026-11-01 对接收口（2.5 transcript/interaction 基础；2.4 兼容已于 2026-11-06 删除）
 
 > 历史说明：本节保留 2.5 仍有效的 transcript/interaction 设计；其中 2.4.1 legacy 降级、2.4.0 probe、旧 approvals/questions 与 `lastSeq/epoch` 游标已随 2026-11-08 基准化删除，当前行为见上节。

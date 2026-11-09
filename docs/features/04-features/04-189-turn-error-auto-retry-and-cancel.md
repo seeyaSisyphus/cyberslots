@@ -181,6 +181,15 @@ $$\text{delay} = \min\left(\text{maxDelayMs}, \text{initialDelayMs} \times \text
 4. **用户意图最高优先级**：
    - 重试退避期间，用户若手动键入新消息发送，或点击停止按钮、归档会话、关闭会话，自动重试定时器即刻取消，绝不与用户操作发生冲突。
 
+### 6.1 恢复后队列续发（2026-11-09 补齐）
+
+原实现只在 `turn.retry.recovered` 清除重试状态，队列派发依赖后续 `turn.ended` / `session.status` 等事件；Kimi KAP 若回合成功收尾但对应 step 终态帧缺失，重试链会永久停在 `waiting`，`queueDispatchBlockReason` 持续返回 `turn-retry`，等待队列被无声扣留。现约定：
+
+- **引擎侧统一结清**：`KapTranscriptIngressTasks.recoverRetries(agentId, wireTurnId)` 在主 agent 回合 `completed` 时扫描同一 `wireTurnId` 下所有未终结的重试链，逐条发 `turn.retry.recovered` 后再发 `turn.ended`；单步 `recoverRetry` 复用同一 `markRetryRecovered`，`retryByStep` 仅在仍指向该链时删除。
+- **渲染侧恢复即续发**：`chatStore` 收到 `turn.retry.recovered` 清除 `turnRetry` 后，若该会话等待队列非空立即调用 `dispatchNextQueued`；派发仍由 `queueDispatchBlockReason` 统一闸口校验（running / sending / dispatching / background 与用户停止闩锁均照旧拦截并 500ms 重试）。
+- **回归锚点**：`src/main/engine/kimi/kapTranscriptIngress.test.ts` 的「成功回合收尾必须结清仍在 waiting 的 retry」；`src/renderer/src/store/chatStore.retryQueue.test.ts` 的「recovered 后空闲会话自动派发队首且仅一次」「recovered 时仍在运行则不抢发，回合收尾后再发」。
+- **验证**：相关 6 个测试文件 **246/246 全绿**（含上述两文件 38 例）；`npm run typecheck` 全链通过；按契约 417 升级 `npm run test:full`，15618 例通过 / 34 例失败均为任务外模块，不涉及本次重试与队列路径。
+
 ---
 
 ## 7. 设置配置与跨端支持

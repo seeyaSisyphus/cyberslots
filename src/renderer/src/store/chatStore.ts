@@ -5580,6 +5580,7 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
     }
     case 'turn.retry.recovered': {
       set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
+      if (get().queues[sessionId]?.length) dispatchNextQueued(get, set, sessionId);
       return;
     }
     case 'turn.retry.exhausted': {

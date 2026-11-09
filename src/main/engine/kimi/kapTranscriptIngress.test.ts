@@ -831,6 +831,47 @@ describe('KapTranscriptIngress goal / retry / compaction / notice', () => {
     });
   });
 
+  it('成功回合收尾必须结清仍在 waiting 的 retry（无需再等 step.completed）', () => {
+    const h = makeHarness();
+    h.ingress.onReset(resetFrame('main', { meta: { activity: 'idle' } }));
+    h.ingress.onOps(opsFrame('main', [turnOp(liveTurn('t1'))], 2));
+    h.ingress.onOps(
+      opsFrame(
+        'main',
+        [
+          {
+            op: 'meta.merge',
+            meta: {
+              agent: {
+                phase: {
+                  kind: 'retrying',
+                  turnId: 1,
+                  stepId: 't1.1',
+                  failedAttempt: 0,
+                  nextAttempt: 1,
+                  maxAttempts: 3,
+                  delayMs: 500,
+                  errorName: 'rate_limit',
+                  since: 10_000,
+                },
+              },
+            },
+          },
+        ],
+        3,
+      ),
+    );
+    h.ingress.onOps(
+      opsFrame('main', [turnOp(liveTurn('t1', { state: 'completed', endedAt: 2_500, triggerPromptId: 'p1' }))], 4),
+    );
+
+    const retries = h.events.filter((e) => e.type === 'turn.retry').map((e) => e.payload);
+    expect(retries.map((r) => r.phase)).toEqual(['scheduled', 'recovered']);
+    const recoveredAt = h.events.findIndex((e) => e.type === 'turn.retry' && e.payload.phase === 'recovered');
+    const endedAt = h.events.findIndex((e) => e.type === 'turn.ended');
+    expect(recoveredAt).toBeLessThan(endedAt);
+  });
+
   it('step.retry 路径也可见；turn failed 映射 exhausted', () => {
     const h = makeHarness();
     h.ingress.onReset(resetFrame('main', { meta: { activity: 'idle' } }));
