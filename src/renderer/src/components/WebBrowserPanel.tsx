@@ -31,7 +31,7 @@ import WebRecordingReview from './WebRecordingReview';
 import PopoverSurface from './PopoverSurface';
 import { useChatStore } from '../store/chatStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
-import { useAirspaceHidden, useAirspaceLayer } from '../store/airspaceStore';
+import { useAirspaceHidden, useAirspaceLayer, useAirspaceStore } from '../store/airspaceStore';
 import { useWebAcceptStore } from '../store/webAcceptStore';
 import { useWebExternalAnnotateStore } from '../store/webExternalAnnotateStore';
 import { useT } from '../i18n';
@@ -249,6 +249,12 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   // 一条 overlay reason；它们不是全局浮层，不渲染「网页已隐藏」提示。
   useAirspaceLayer(reviewVisible || errorReviewOpen, 'overlay', 'web.review');
   const airspaceHidden = useAirspaceHidden();
+  const airspaceHintVisible = useAirspaceStore((s) => {
+    for (const reason of s.reasons.values()) {
+      if (reason.kind !== 'view' && reason.source !== 'web.review') return true;
+    }
+    return false;
+  });
 
   const hidden = airspaceHidden || blocking;
 
@@ -1107,6 +1113,15 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
         // data-web-dock-placeholder：浮层相交判据（PopoverSurface / DEV 审计）的
         // 单一几何真源 —— 与下面上报给原生 view 的 4px 左缘内缩口径一致。
         <div ref={boxRef} data-web-dock-placeholder className="relative min-h-0 flex-1">
+          {airspaceHintVisible && (
+            <div
+              data-airspace-hidden-hint
+              role="status"
+              className="pointer-events-none absolute inset-0 flex select-none items-center justify-center px-6 text-center text-[12.5px] leading-5 text-ink-faint"
+            >
+              {t('airspaceHiddenHint')}
+            </div>
+          )}
           {/* 密码保存气泡锚定在页面视口内（airspace 下弹层期间 view 会被隐藏） */}
           <WebPasswordSaveDialog />
         </div>

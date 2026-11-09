@@ -153,6 +153,44 @@ describe('WebBrowserPanel airspace 隐藏链', () => {
     expect(lastBoundsArg()).toMatchObject({ width: expect.any(Number) });
   });
 
+  it('浮层隐藏网页时在占位区中央说明，关闭后移除', async () => {
+    await mount();
+    const selector = '[data-airspace-hidden-hint]';
+    expect(document.querySelector(selector)).toBeNull();
+
+    for (const kind of ['overlay', 'popover'] as const) {
+      let release: () => void = () => undefined;
+      await act(async () => {
+        release = useAirspaceStore.getState().register({ kind, source: `test.${kind}` });
+      });
+
+      const hint = document.querySelector<HTMLElement>(selector);
+      expect(hint, `${kind} 应显示隐藏原因`).not.toBeNull();
+      expect(hint?.textContent).toContain(translate('airspaceHiddenHint'));
+      for (const token of ['absolute', 'inset-0', 'flex', 'items-center', 'justify-center', 'pointer-events-none']) {
+        expect(hint?.className, `${kind} 提示应居中且不拦截操作`).toContain(token);
+      }
+
+      await act(async () => release());
+      expect(document.querySelector(selector)).toBeNull();
+    }
+  });
+
+  it('整页视图与面板自身复核层不重复显示隐藏提示', async () => {
+    await mount();
+    for (const reason of [
+      { kind: 'view', source: 'view.settings' },
+      { kind: 'overlay', source: 'web.review' },
+    ] as const) {
+      let release: () => void = () => undefined;
+      await act(async () => {
+        release = useAirspaceStore.getState().register(reason);
+      });
+      expect(document.querySelector('[data-airspace-hidden-hint]')).toBeNull();
+      await act(async () => release());
+    }
+  });
+
   it('blocking（崩溃）仍然归零', async () => {
     await mount({ status: 'crashed' });
     expect(lastBoundsArg()).toBeNull();

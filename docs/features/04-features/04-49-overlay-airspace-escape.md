@@ -261,4 +261,16 @@ return (
 - 按契约 417 **未跑全量**。
 - **待用户实测**：网页 dock 在屏时打开权限确认 / 通知中心 / 设备负载 / rail 菜单 / 全屏弹窗均不再被盖；window 弹窗右下角出现隐藏提示；侧栏收展时菜单跟手；弹出窗权限确认时页面隐藏、作答后恢复。
 
+## 后续补充：浮层隐藏网页时占位区中央状态说明（2026-11-10）
+
+**背景与判据（功能设计遗漏补齐）**：用户实测反馈「当内置浏览器因为出现浮层而隐藏浏览器内容时，背景中间居中位置应该有文字说明情况，现在什么都没有」。2026-10-21 统一 airspace 契约已把「让原生 `WebContentsView` 归零」收口为 `useAirspaceHidden() || blocking`，窗口态浮层也提供右下角全局提示；但浏览器面板内部的网页占位区在隐藏期间始终是空的，地址栏下拉等真实相交的 popover 触发隐藏时更没有就地说明，用户只能看到一片无解释的背景。
+
+**落地实现**：
+
+- **占位区居中状态层（`src/renderer/src/components/WebBrowserPanel.tsx`）**：网页占位 div 内新增 `data-airspace-hidden-hint` 状态层，以 `absolute inset-0 flex items-center justify-center` 居中显示 `airspaceHiddenHint`（「网页已暂时隐藏 · 关闭后恢复」），并挂 `role="status"` 与 `pointer-events-none`，只解释状态、不拦截底层操作。提示随浮层 reason 注销同步卸载，网页仍由既有 bounds 同步通道恢复。
+- **提示范围收口**：仅 `overlay` 与真实相交的 `popover` 显示；`view` 整页视图与面板自身复核 / 报错复核层（`web.review`）不重复显示，避免已有完整内容的覆盖层再叠一层说明。窗口态浮层原有的右下角全局提示保持不变，本次新增的是网页占位区的就地说明。
+- **回归锚点（`src/renderer/src/components/WebBrowserPanel.airspace.test.tsx`）**：覆盖 overlay / popover 登记时状态层出现且含居中、不拦截操作类名，注销后移除；同时钉住 `view` 与 `web.review` 不显示提示。新用例已先在旧实现上验证转红，再于实现后转绿。
+
+**验证**：定向 `npx vitest run src/renderer/src/components/WebBrowserPanel.airspace.test.tsx src/renderer/src/components/AirspaceMigration.test.tsx src/renderer/src/components/OverlaySurface.test.tsx src/renderer/src/components/PopoverSurface.test.tsx` → **4 文件 / 40 例全绿**；`typecheck:node` / `typecheck:web` / `typecheck:tests` 通过；完整 `npm run typecheck` 被共享工作树中任务外的 `src/shared/engineCapabilities.ts` `turnEnvelope` 缺项阻断；按契约 417 **未跑全量**。**待用户实测**：打开内置网页 → 触发覆盖网页的浮层或相交下拉 → 背景中央出现说明；关闭浮层后说明消失、网页恢复。
+
 > [← 返回总览](../index.md)
