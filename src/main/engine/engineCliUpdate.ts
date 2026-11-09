@@ -1221,7 +1221,6 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
   }
 
   const globalPrefix = npmGlobalPrefix();
-  const isNpmGlobal = !!globalPrefix && isSamePath(globalPrefix, anchor.prefix);
 
   // 状态判定：**先判可执行性，再判版本** —— 不可升级的位置即便落后也不该显示
   // 「可更新 + 升级按钮」（点了必然失败）。
@@ -1231,7 +1230,30 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
   const state: EngineCliVersionInfo['state'] =
     !currentVersion && anchor ? 'unknown' : versionState(latest, currentVersion);
 
-  if (!isNpmGlobal) {
+  // 读不到 npm 全局根 ≠ 装在非全局根：前者是**探测失败**（npm 不可用 / 超时），
+  // 后者是**确定结论**（pnpm global / nvm 等）。两者都不代升级，但原因必须分开
+  // 说 —— 否则用户会去折腾安装位置，而真正该修的是 npm 本身（同一事实两套说法）。
+  if (!globalPrefix) {
+    return {
+      info: {
+        ...base,
+        latest,
+        state: 'unmanaged',
+        // 连 npm 全局根都读不到，渠道也无从确认：不能再标成「非 npm 全局」。
+        channel: 'unknown',
+        package: packageName,
+        anchorRoot: anchor.prefix,
+        anchorEntry: anchor.entry,
+        reason: L(
+          '无法读取 npm 全局根（npm prefix -g 失败），无法确认升级目标；修复 npm/PATH 后点「检查更新」重试',
+          'Could not read the npm global root (npm prefix -g failed), so the upgrade target cannot be confirmed. Fix npm/PATH and retry with "Check for updates".',
+        ),
+      },
+    };
+  }
+
+  // 确认在 npm 全局根之外（pnpm / nvm 等）：位置是确定事实，如实说明不代为升级。
+  if (!isSamePath(globalPrefix, anchor.prefix)) {
     return {
       info: {
         ...base,
@@ -2433,6 +2455,10 @@ export async function computeAllEngineCliPlans(
   force: boolean,
 ): Promise<EngineCliVersionInfo[]> {
   const engines = Object.keys(ENGINE_CLI_SPECS) as EngineId[];
+  // 显式「检查更新」必须真的重探 npm 全局根：`npm prefix -g` 失败会被进程级缓存成
+  // null，用户修好 npm 后不重探就会一直停在「无法读取 npm 全局根」；nvm/volta 切换
+  // 后旧 prefix 也会把升级锚到别的根。整批只重探一次（首个引擎 spawn，其余复用缓存）。
+  if (force) resetNpmGlobalPrefixCache();
   const plans = await Promise.all(
     engines.map(async (engine) => {
       // 升级中的引擎：包文件正被替换，实时探针读到的是瞬时态，不能拿它覆盖用户

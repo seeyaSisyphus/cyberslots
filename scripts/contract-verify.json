@@ -334,8 +334,10 @@
       "owner": [
         "src/shared/thinkingPreview.ts",
         "src/renderer/src/components/stream/leaves/ThinkingBlock.tsx",
+        "src/renderer/src/components/stream/ActivityWindow.tsx",
         "src/renderer/src/components/MessageList.tsx",
-        "mobile/src/components/activityLeaves.tsx"
+        "mobile/src/components/activityLeaves.tsx",
+        "mobile/src/components/ActivityGroup.tsx"
       ]
     }
   }

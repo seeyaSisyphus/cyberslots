@@ -812,7 +812,30 @@ describe('computeEngineCliPlan — 状态判定', () => {
     resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
     const { info, plan } = await computeEngineCliPlan({ engine: 'kimi', settings, currentVersion: '1.0.0', force: true });
     expect(info.state).toBe('unmanaged');
+    // 探测失败不得伪装成「装在非 npm 全局根」：渠道未知，原因要指向 npm 本身，
+    // 否则用户会去折腾安装位置，而真正该修的是 npm（同一事实两套说法）。
+    expect(info.channel).toBe('unknown');
+    expect(info.reason).toContain('无法读取 npm 全局根');
+    expect(info.reason).not.toContain('安装位置不在 npm 全局根');
     expect(plan).toBeUndefined();
+  });
+
+  it('显式「检查更新」重探 npm 全局根：修好 npm 后不再永久判不可升级', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    // 首屏（非 force）：npm prefix 探测失败，失败结果被进程级缓存。
+    spawnSyncStub.fn.mockReturnValue({ stdout: '', status: 1 });
+    const cold = await computeAllEngineCliPlans(settings, { kimi: { version: '1.0.0' } }, false);
+    expect(cold.find((v) => v.engine === 'kimi')).toMatchObject({ state: 'unmanaged' });
+
+    // 用户修好 npm 后点「检查更新」（force）：必须真的重探，而不是继续用失败缓存。
+    primeNpm(PREFIX);
+    const warm = await computeAllEngineCliPlans(settings, { kimi: { version: '1.0.0' } }, true);
+    expect(warm.find((v) => v.engine === 'kimi')).toMatchObject({
+      state: 'outdated',
+      current: '1.0.0',
+      latest: '2.0.0',
+    });
   });
 });
 

@@ -262,7 +262,7 @@ const KNOWN_IGNORED_SSE = new Set([
   // v2 回合内生命周期（**正常流量**，本端不投影：收尾只认 execution.succeeded/failed/
   // interrupted，逐步用量只认 step.ended）。缺了这几条会把高频正常事件刷进兼容审计，
   // 把审计面板淹掉、并让真正的协议漂移看不见（真机 e2e 实测，2026-09-30）。
-  'session.execution.started', 'session.step.started', 'session.step.streamed',
+  'session.step.started', 'session.step.streamed',
   'session.step.failed', 'session.retry.scheduled',
   // 本端不应答的回执（自己发的 resolved 已就地发过）。
   // ⚠ `form.cancelled` **不在**此表：它是引擎侧的权威结算（`core/form.ts` 的
@@ -2746,6 +2746,14 @@ export class OpencodeAdapter implements EngineAdapter {
         // 契约 425：回合外/重放的迟到帧不得公告。
         if (this.turnDone) this.engineRetry.scheduled(d);
         return;
+      case 'session.execution.started': {
+        // v2 引擎自起接续（后台子代理结束后的自动续跑）：**唯一触发点**。
+        // 没有它，UI 会在子代理还在跑时宣告完成（busy=false、bgRunning=false、
+        // 输入框回落到空闲态 placeholder），且正文/思考静默丢弃（0 行落库）。
+        // **必须开络**：否则 finishTurn() 会因 turnDone=null 直接 early return。
+        if (!this.turnDone) this.openSpontaneousTurn();
+        return;
+      }
       case 'session.step.started': {
         this.engineRetry.stepStarted(d);
         return;

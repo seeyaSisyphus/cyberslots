@@ -161,6 +161,10 @@ export function TranscriptPane({
   const headItem = items[0];
   const promptHead = headItem?.type === 'msg' && headItem.msg.id === SUBAGENT_PROMPT_ID ? headItem : null;
   const rest = promptHead ? items.slice(1) : items;
+  // 运行中的尾组 = 活动窗（与主对话/移动端同构）；一旦出现正文或转录关闭，
+  // 该组退回摘要行。只有最后一项是 tools 时才算「尾组」。
+  const tail = rest[rest.length - 1];
+  const liveToolsKey = !closed && tail?.type === 'tools' ? entryKey(tail) : null;
   // 贴底跟随下沉到共享件（桌面唯一真源，含「输入层立即打断 + 位置归属校验 +
   // 粘性打断复挂门禁」三道闸）：过程流是流式最密的区域（思考/工具行逐条推入），
   // 此前那份私有实现只按 `items` 变化无条件钉底、且跟随态只由 scroll 读数维护 ——
@@ -206,7 +210,7 @@ export function TranscriptPane({
             it.type === 'worked' ? (
               <WorkedRow item={it} render={(c) => <TranscriptItem it={c} sessionId={sessionId} leaves={leaves} />} leaves={leaves} />
             ) : (
-              <TranscriptItem it={it} sessionId={sessionId} leaves={leaves} />
+              <TranscriptItem it={it} sessionId={sessionId} leaves={leaves} live={liveToolsKey !== null && entryKey(it) === liveToolsKey} />
             )
           }
         />

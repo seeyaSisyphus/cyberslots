@@ -95,6 +95,18 @@ async function renderSection(): Promise<string> {
   return document.body.textContent ?? '';
 }
 
+/** 让下一次 engineCliVersionsGet 挂起，返回放行函数 —— 用于断言「检查更新」的中间态。
+ *  挂起期间组件保持 checkingAll=true，正是用户点完按钮、主进程还在探测的那几秒。 */
+function holdNextGet(): { release: (snap: EngineCliVersionsSnapshot) => void } {
+  let release: (snap: EngineCliVersionsSnapshot) => void = () => undefined;
+  const pending = new Promise<EngineCliVersionsSnapshot>((res) => {
+    release = res;
+  });
+  (window as unknown as { cyberslots: { engineCliVersionsGet: unknown } }).cyberslots.engineCliVersionsGet =
+    vi.fn(() => pending);
+  return { release };
+}
+
 /** 点某个文本的按钮（原生 click 派发，兼容 act 环境）。 */
 async function clickText(text: string): Promise<void> {
   const btn = [...document.body.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes(text));
@@ -638,7 +650,7 @@ describe('EngineCliVersionSection：状态呈现', () => {
     expect(cancelMock).toHaveBeenCalledWith('kimi');
   });
 
-  it('点击检查更新时，仅按钮内展示单个 loading，按钮外不得重复出现 spinner（单一 loading 契约）', async () => {
+  it('点击检查更新时，标题区只在按钮内展示一个 loading（行级「检查中」另算）', async () => {
     let resolveGet: (snap: EngineCliVersionsSnapshot) => void = () => {};
     const pendingGet = new Promise<EngineCliVersionsSnapshot>((res) => {
       resolveGet = res;
@@ -859,5 +871,159 @@ describe('EngineCliVersionSection：多列水平严格对齐网格结构', () =>
     // claude 第 5 列：可委托更新，且包含检查并更新按钮
     expect(gridRows[2]?.children[4]?.textContent).toContain('可委托更新');
     expect(gridRows[2]?.children[4]?.querySelector('button')?.textContent).toContain('检查并更新');
+  });
+});
+
+describe('EngineCliVersionSection：检查更新进行中', () => {
+  it('首屏只拉一次快照 —— load 不得依赖 snap 自激重入', async () => {
+    installApi({
+      versions: [base({ engine: 'kimi', state: 'current', current: '1.0.0', latest: '1.0.0' })],
+      updating: [],
+      queued: [],
+    });
+    const getMock = (window as unknown as { cyberslots: { engineCliVersionsGet: ReturnType<typeof vi.fn> } })
+      .cyberslots.engineCliVersionsGet;
+    await renderSection();
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    // 旧实现把 snap 放进 load 的依赖：setSnap 换引用 → effect 重跑 → 再请求，
+    // 设置页会持续探测 CLI 并反复重渲染（真机 IPC 每次返回新对象）。
+    expect(getMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('检查在途：所有行显示「检查中」，收起上一轮的 unmanaged 结论 / 目标版本 / 可更新计数', async () => {
+    installApi({
+      versions: [
+        base({
+          engine: 'kimi',
+          state: 'unmanaged',
+          channel: 'native',
+          current: '0.9.0',
+          reason: '原生安装分发，本程序不代为升级',
+        }),
+        base({ engine: 'omp', state: 'outdated', channel: 'native', current: '18.2.8', latest: '18.12.6' }),
+      ],
+      updating: [],
+      queued: [],
+    });
+    await renderSection();
+    expect(document.body.textContent ?? '').toContain('无法自动升级');
+
+    const { release } = holdNextGet();
+    await clickText('检查更新');
+    let text = document.body.textContent ?? '';
+    expect(text).toContain('检查中');
+    // 上一轮结论在检查期间必须全部收起（用户报障的原场景）。
+    expect(text).not.toContain('无法自动升级');
+    expect(text).not.toContain('原生安装分发');
+    // 目标版本是「本轮待查」的结论，检查中不得提前展示。
+    expect(text).not.toContain('18.12.6');
+    expect(text).not.toContain('个可更新');
+    // 检查中不得给出基于旧读数的写入口。
+    expect(hasUpdateButton()).toBe(false);
+
+    // 结算：not-installed / unknown 这些「没有版本号」的合法终态必须一次性恢复，
+    // 不能被永久吞成「检查中」（旧实现的逐引擎 stable 判据就卡在这里）。
+    await act(async () => {
+      release({
+        versions: [
+          base({ engine: 'kimi', state: 'not-installed', channel: 'unknown' }),
+          base({ engine: 'omp', state: 'unknown', channel: 'native', current: '18.2.8' }),
+        ],
+        updating: [],
+        queued: [],
+      });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    text = document.body.textContent ?? '';
+    expect(text).not.toContain('检查中');
+    expect((text.match(/未检测到/g) ?? []).length).toBe(2);
+  });
+
+  it('检查失败（IPC reject）：清掉检查中，保留上一轮快照', async () => {
+    installApi({
+      versions: [
+        base({ engine: 'kimi', state: 'unmanaged', channel: 'native', reason: '原生安装分发，本程序不代为升级' }),
+      ],
+      updating: [],
+      queued: [],
+    });
+    await renderSection();
+    (window as unknown as { cyberslots: { engineCliVersionsGet: unknown } }).cyberslots.engineCliVersionsGet = vi.fn(
+      async () => {
+        throw new Error('boom');
+      },
+    );
+    await clickText('检查更新');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const text = document.body.textContent ?? '';
+    expect(text).not.toContain('检查中');
+    expect(text).toContain('无法自动升级');
+  });
+
+  it('检查在途：排队中的行优先显示「排队中」，其余行显示「检查中」', async () => {
+    installApi({
+      versions: [
+        base({ engine: 'kimi', state: 'outdated', current: '1.0.0', latest: '2.0.0' }),
+        base({ engine: 'omp', state: 'outdated', channel: 'native', current: '18.2.8', latest: '18.12.6' }),
+      ],
+      updating: [],
+      queued: ['omp'],
+    });
+    await renderSection();
+    expect(document.body.textContent ?? '').toContain('排队中');
+    holdNextGet();
+    await clickText('检查更新');
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('排队中');
+    expect(text).toContain('检查中');
+  });
+
+  it('并发重拉：旧请求的迟到响应不得覆盖新一轮快照', async () => {
+    const first: EngineCliVersionsSnapshot = {
+      versions: [base({ engine: 'kimi', state: 'outdated', current: '1.0.0', latest: '2.0.0' })],
+      updating: [],
+      queued: [],
+    };
+    installApi(first);
+    await renderSection();
+
+    let resolveA: (v: EngineCliVersionsSnapshot) => void = () => undefined;
+    let resolveB: (v: EngineCliVersionsSnapshot) => void = () => undefined;
+    const pendingA = new Promise<EngineCliVersionsSnapshot>((res) => {
+      resolveA = res;
+    });
+    const pendingB = new Promise<EngineCliVersionsSnapshot>((res) => {
+      resolveB = res;
+    });
+    (window as unknown as { cyberslots: { engineCliVersionsGet: unknown } }).cyberslots.engineCliVersionsGet = vi
+      .fn()
+      .mockReturnValueOnce(pendingA)
+      .mockReturnValueOnce(pendingB);
+
+    // A：用户点「检查更新」；B：升级终态后的强制重拉（由 emitDone 触发）。
+    await clickText('检查更新');
+    await emitDone({ ok: true, engine: 'kimi', from: '1.0.0', to: '2.0.0' });
+
+    const fresh: EngineCliVersionsSnapshot = {
+      versions: [base({ engine: 'kimi', state: 'current', current: '2.0.0', latest: '2.0.0' })],
+      updating: [],
+      queued: [],
+    };
+    await act(async () => {
+      resolveB(fresh);
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    // A 比 B 晚返回，且带的是旧读数（1.0.0 可更新）：必须被请求代次检查丢弃。
+    await act(async () => {
+      resolveA(first);
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const text = document.body.textContent ?? '';
+    expect(text).not.toContain('1.0.0');
+    expect(text).toContain('2.0.0');
   });
 });

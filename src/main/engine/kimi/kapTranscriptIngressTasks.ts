@@ -971,6 +971,19 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     const retryId = proj.retryByStep.get(stepId);
     const chain = retryId ? proj.retries.get(retryId) : undefined;
     if (!chain || chain.phase === 'recovered' || chain.phase === 'exhausted') return;
+    this.markRetryRecovered(agentId, proj, chain);
+  }
+
+  protected override recoverRetries(agentId: string, wireTurnId: string): void {
+    const proj = this.projection(agentId);
+    for (const chain of proj.retries.values()) {
+      if (chain.wireTurnId !== wireTurnId) continue;
+      if (chain.phase === 'recovered' || chain.phase === 'exhausted') continue;
+      this.markRetryRecovered(agentId, proj, chain);
+    }
+  }
+
+  private markRetryRecovered(agentId: string, proj: AgentProjection, chain: RetryChain): void {
     chain.phase = 'recovered';
     chain.emitted.add('recovered');
     this.emit('turn.retry', {
@@ -980,7 +993,7 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
       attempt: chain.attempt,
       source: 'provider',
     });
-    proj.retryByStep.delete(stepId);
+    if (proj.retryByStep.get(chain.stepId) === chain.retryId) proj.retryByStep.delete(chain.stepId);
   }
 
   protected override exhaustRetries(agentId: string, wireTurnId: string): void {

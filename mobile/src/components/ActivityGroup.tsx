@@ -288,15 +288,20 @@ function ActivityPreview({
   // 避免窗口开合卸载本组件时丢失。
   const isThinkOpen = (id: string): boolean => thinkOverrides[id] === true;
   const toggleThink = (id: string): void => onThinkOverride(id, !isThinkOpen(id));
-  const tail = rows.slice(-8);
-  const tailIds = new Set(tail.flatMap((row) => row.entries).map((e) => e.id));
-  const openInTail = tail.some((row) => row.entries.some((e) => e.kind === 'thinking' && isThinkOpen(e.id)));
-  const windowRows = Math.min(tail.length, 3);
-  const visibleTail = openInTail ? tail : tail.slice(-windowRows);
+  // 与桌面 ActivityPreview 同构：视窗**固定**取最后 3 行，不因展开思考回挂更早的行。
+  // 手机端旧实现展开时回挂到 8 行，长工具链一展开就从 3 条变 6 条可见。
+  const windowRows = Math.min(rows.length, 3);
+  const visibleTail = rows.slice(-windowRows);
+  const visibleIds = new Set(visibleTail.flatMap((row) => row.entries).map((e) => e.id));
+  const expandedInWindow = visibleTail.some((row) => {
+    const head = row.entries[0]!;
+    return head.kind === 'thinking' && isThinkOpen(head.id);
+  });
+  // 被展开的思考行已滚出当前视窗时，正文仍渲染到视窗下方（行本身不再复挂）。
   const revealed = rows
     .flatMap((row) => row.entries)
     .filter(
-      (e): e is Extract<GroupEntry, { kind: 'thinking' }> => e.kind === 'thinking' && isThinkOpen(e.id) && !tailIds.has(e.id),
+      (e): e is Extract<GroupEntry, { kind: 'thinking' }> => e.kind === 'thinking' && isThinkOpen(e.id) && !visibleIds.has(e.id),
     );
 
   return (
@@ -305,12 +310,12 @@ function ActivityPreview({
       <div
         className="overflow-hidden transition-[height] duration-150 ease-out"
         style={{
-          height: openInTail ? undefined : visibleTail.length * 20,
-          WebkitMaskImage: !openInTail && tail.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
-          maskImage: !openInTail && tail.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
+          height: expandedInWindow ? undefined : visibleTail.length * 20,
+          WebkitMaskImage: !expandedInWindow && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
+          maskImage: !expandedInWindow && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
         }}
       >
-        <div className={`flex flex-col ${openInTail ? '' : 'min-h-full justify-end'}`}>
+        <div className={`flex flex-col ${expandedInWindow ? '' : 'min-h-full justify-end'}`}>
           {visibleTail.map((row) => {
             const first = row.entries[0]!;
             return first.kind === 'thinking' ? (

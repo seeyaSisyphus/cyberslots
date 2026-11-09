@@ -699,6 +699,7 @@ export abstract class KapTranscriptIngressBase {
   ): void;
   protected abstract startRetry(agentId: string, proj: AgentProjection, stepId: string): void;
   protected abstract recoverRetry(agentId: string, proj: AgentProjection, stepId: string): void;
+  protected abstract recoverRetries(agentId: string, wireTurnId: string): void;
   protected abstract phaseRetryOwnsStep(proj: AgentProjection, stepId: string): boolean;
   protected abstract emitPromptTerminal(
     agentId: string,
@@ -1047,6 +1048,7 @@ export abstract class KapTranscriptIngressBase {
     const skeleton = proj.skeleton?.wireTurnId === wireTurnId ? proj.skeleton : undefined;
     const promptId = strOf(header.triggerPromptId) ?? started?.promptId ?? skeleton?.promptId;
     if (agentId === MAIN_AGENT_ID) {
+      if (header.state === 'completed') this.recoverRetries(agentId, wireTurnId);
       if (started) {
         const endedAtMs = isoMs(header.endedAt);
         const startedAtMs = isoMs(header.startedAt);

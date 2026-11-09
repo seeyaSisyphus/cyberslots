@@ -81,9 +81,9 @@
       "bytes": 246511
     },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
-      "branches": 693,
-      "statements": 1619,
-      "bytes": 184127
+      "branches": 695,
+      "statements": 1623,
+      "bytes": 184622
     },
     "src/main/engine/pi/PiAdapter.ts": {
       "branches": 401,
@@ -5384,6 +5384,22 @@
         "bytes": 165125
       },
       "reason": "fix(askuser): 末题收卡回带 optionId/note（KapAnswerEcho 透传），修复单题提问记录卡误显示已跳过"
+    },
+    {
+      "date": "2026-11-09",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 693,
+        "statements": 1619,
+        "bytes": 184127
+      },
+      "to": {
+        "branches": 695,
+        "statements": 1623,
+        "bytes": 184622
+      },
+      "reason": "修复 opencode v2 引擎自起接续回合包络缺失（bug fix: session.execution.started handler）"
     }
   ],
   "policyHistory": []

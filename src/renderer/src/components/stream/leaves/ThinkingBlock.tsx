@@ -13,7 +13,6 @@ import { useEffect, useMemo, useState } from 'react';
 import { Brain, ChevronDown, ChevronRight } from 'lucide-react';
 
 import { fmtElapsed as fmtDuration } from '@shared/format';
-import { TEXT_RIGHT_FADE_MASK } from '@shared/fadeMasks';
 import { thinkingPreview } from '@shared/thinkingPreview';
 
 import { RowIconSlot } from '../../RowIconSlot';
@@ -54,15 +53,15 @@ export function ThinkingBlock({
   const elapsed = streaming ? nowTick - createdAt : durationMs;
 
   return (
-    <div>
-      <button onClick={() => (controlled ? onExpandedChange?.(!open) : setUserOpen(!open))} className="group flex items-baseline gap-2 text-ui">
+    <div className="min-w-0">
+      <button onClick={() => (controlled ? onExpandedChange?.(!open) : setUserOpen(!open))} className="group flex w-full min-w-0 items-baseline gap-2 text-ui">
         <RowIconSlot>
           <Brain size={13} className={`shrink-0 ${streaming ? 'text-accent' : 'text-ink-soft group-hover:text-ink'}`} />
         </RowIconSlot>
         {streaming ? (
-          <span className="activity-text font-medium" data-text="Thinking">Thinking</span>
+          <span className="activity-text shrink-0 whitespace-nowrap font-medium" data-text="Thinking">Thinking</span>
         ) : (
-          <span className="text-ink-soft transition group-hover:text-ink">
+          <span className="shrink-0 whitespace-nowrap text-ink-soft transition group-hover:text-ink">
             Thought{elapsed != null && elapsed > 0 ? ` for ${fmtDuration(elapsed)}` : ''}
           </span>
         )}
@@ -70,7 +69,6 @@ export function ThinkingBlock({
           <span
             data-thinking-preview
             className="min-w-0 flex-1 truncate text-ink-faint"
-            style={streaming ? { WebkitMaskImage: TEXT_RIGHT_FADE_MASK, maskImage: TEXT_RIGHT_FADE_MASK } : undefined}
           >
             {preview}
           </span>

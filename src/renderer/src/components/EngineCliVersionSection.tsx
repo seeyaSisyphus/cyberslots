@@ -17,6 +17,11 @@
  *     按钮藏起来让人以为功能不存在。
  *  ④ **进度/取消/续传**：升级期间展示阶段、字节、速度、ETA；可取消（校验/安装阶段
  *     除外）；失败且分片已保留时给「继续下载」，而不是只能从 0 重试。
+ *  ⑤ **检查在途不下结论**（2026-11-09 追加）：`engineCliVersionsGet` 是一次全量
+ *     快照请求，返回前渲染层只有上一轮读数。此时所有行统一呈现「检查中」，
+ *     旧 `unmanaged`（「无法自动升级」）的徽标、原因小字、目标版本、可更新计数
+ *     一律收起，升级/重试入口同时锁住 —— 否则用户会在点「检查更新」的瞬间看到
+ *     一批「无法自动升级」，误以为引擎坏了。
  *
  * 进度显示（2026-10-23 追加）：
  *  升级是分钟级动作，之前只有一句「升级中…」，用户既不知道在下什么、也不知道
@@ -166,6 +171,11 @@ export function EngineCliVersionSection({
   const [progress, setProgress] = useState<Partial<Record<EngineId, EngineCliUpdateProgress>>>({});
   // 升级终态后正在重拉快照的引擎：期间禁用升级/重试入口（防用旧读数再跑一次安装）。
   const [settling, setSettling] = useState<Set<EngineId>>(() => new Set());
+  // 「检查更新」在途（**请求级**）：期间所有行统一显示「检查中」，不展示上一轮结论。
+  // 为什么是布尔而不是逐引擎集合：engineCliVersionsGet 一次 invoke 返回全量快照，
+  // 渲染层根本不知道哪个引擎先查完；按「有 current 才算稳定」逐引擎清标记还会把
+  // not-installed / unknown / 无版本号的 delegated 永久吞成「检查中」。
+  const [checkingAll, setCheckingAll] = useState(false);
   const mounted = useRef(true);
 
   // 拖拽排序状态机与 FLIP 位移记录
@@ -272,6 +282,9 @@ export function EngineCliVersionSection({
       if (!mounted.current) return;
       const gen = ++loadGen.current;
       setBusy(true);
+      // 「检查更新」在途：所有行统一呈现「检查中」。只有显式 force（按钮 / 升级
+      // 终态后的重拉）才进入该态；首屏静默加载不遮已有读数。
+      if (force) setCheckingAll(true);
       try {
         const next = await window.cyberslots.engineCliVersionsGet(force);
         if (!mounted.current || gen !== loadGen.current) return;
@@ -279,7 +292,12 @@ export function EngineCliVersionSection({
       } catch {
         /* 失败保留旧快照（离线/主进程忙时不该把已有信息清空） */
       } finally {
-        if (mounted.current && gen === loadGen.current) setBusy(false);
+        // 成功 / 失败 / 被更新请求顶掉都走同一收尾：检查态只在「本轮请求在途」成立。
+        // 被顶掉的一代不清理，交给新请求收尾（它完成时同样会清），不会永久卡住。
+        if (mounted.current && gen === loadGen.current) {
+          setBusy(false);
+          setCheckingAll(false);
+        }
       }
     },
     [],
@@ -535,7 +553,11 @@ export function EngineCliVersionSection({
       </div>
       {hint && <p className="mb-2.5 text-[11.5px] leading-relaxed text-ink-faint">{hint}</p>}
 
-      <div className="overflow-hidden rounded-xl border border-line bg-bg-panel" onDragOver={(e) => e.preventDefault()}>
+      <div
+        aria-busy={checkingAll}
+        className="overflow-hidden rounded-xl border border-line bg-bg-panel"
+        onDragOver={(e) => e.preventDefault()}
+      >
         {displayList.length === 0 ? (
           <div className="flex items-center justify-center gap-2 px-4 py-6 text-ui text-ink-faint">
             {busy ? <BrandSpinner size={13} color="var(--accent)" /> : null}
@@ -556,11 +578,14 @@ export function EngineCliVersionSection({
               live && live.receivedBytes != null && live.totalBytes
                 ? Math.min(100, Math.max(0, Math.floor((live.receivedBytes / live.totalBytes) * 100)))
                 : undefined;
+            // 检查在途时锁住写入口：此刻的 state 还是上一轮读数，据此发起升级
+            // 会用旧结论做破坏性动作（停引擎 + 替换 CLI）。
             const canUpdate =
               (info.state === 'outdated' || info.state === 'delegated') &&
               !isUpdating &&
               !isQueued &&
-              !isSettling;
+              !isSettling &&
+              !checkingAll;
             const dragging = dragId === info.engine;
             const off = info.state === 'not-installed';
             const hasCompatIssue = (compatByEngine?.[info.engine]?.length ?? 0) > 0;
@@ -633,13 +658,15 @@ export function EngineCliVersionSection({
                   {/* 列 3：版本号（定宽 124px，左对齐） */}
                   <div className="flex w-[124px] shrink-0 min-w-0 items-center gap-1 font-mono text-[11px] tabular-nums">
                     <span className="truncate text-ink-faint">{info.current ?? '—'}</span>
-                    {info.latest && info.state === 'outdated' && (
+                    {/* 目标版本是「本轮查到的结论」：检查在途时不得把上一轮的 latest
+                        当成这一轮的结果展示（否则「检查中」旁边仍写着旧目标）。 */}
+                    {!checkingAll && info.latest && info.state === 'outdated' && (
                       <>
                         <span className="shrink-0 text-ink-faint">→</span>
                         <span className="shrink-0 font-semibold text-accent">{info.latest}</span>
                       </>
                     )}
-                    {info.latest && info.state !== 'outdated' && info.current !== info.latest && (
+                    {!checkingAll && info.latest && info.state !== 'outdated' && info.current !== info.latest && (
                       <span className="shrink-0 text-ink-faint/70">/ {info.latest}</span>
                     )}
                   </div>
@@ -650,7 +677,9 @@ export function EngineCliVersionSection({
                       <Tip content={info.anchorEntry ?? t(CHANNEL_KEY[info.channel] ?? 'cliChannelUnknown')} disabled={!info.anchorEntry}>
                         <span
                           title={info.anchorEntry}
-                          className="inline-flex shrink-0 items-center rounded bg-bg-hover px-1.5 py-0.5 text-[9.5px] text-ink-faint cursor-help"
+                          className={`inline-flex shrink-0 items-center rounded bg-bg-hover px-1.5 py-0.5 text-[9.5px] text-ink-faint cursor-help transition ${
+                            checkingAll ? 'opacity-50' : ''
+                          }`}
                         >
                           {t(CHANNEL_KEY[info.channel] ?? 'cliChannelUnknown')}
                         </span>
@@ -676,6 +705,13 @@ export function EngineCliVersionSection({
                       <span className="inline-flex items-center gap-1.5 text-[11px] text-ink-soft">
                         <BrandSpinner size={12} color="var(--accent)" />
                         {t('cliPhaseVerifying')}
+                      </span>
+                    ) : checkingAll ? (
+                      // 检查在途：上一轮的 unmanaged / outdated 都还是旧结论，一律不呈现。
+                      // 升级中 / 排队中 / 校验中优先级更高（它们是在途动作，不是待查结论）。
+                      <span className="inline-flex items-center gap-1.5 text-[11px] text-ink-soft">
+                        <BrandSpinner size={12} color="var(--accent)" />
+                        {t('cliChecking')}
                       </span>
                     ) : canUpdate ? (
                       <>
@@ -779,8 +815,9 @@ export function EngineCliVersionSection({
                   </div>
                 )}
 
-                {/* 不可升级原因（原生安装 / 非 npm 全局根）——如实说明而非藏按钮。 */}
-                {info.reason && !isUpdating && (
+                {/* 不可升级原因（原生安装 / 非 npm 全局根）——如实说明而非藏按钮。
+                    检查在途时藏起来：上一轮的原因与「检查中」自相矛盾（用户报障场景）。 */}
+                {info.reason && !isUpdating && !checkingAll && (
                   <div className="px-4 pb-2 pl-[48px] text-[10.5px] leading-4 text-ink-faint">{info.reason}</div>
                 )}
 
@@ -812,7 +849,7 @@ export function EngineCliVersionSection({
                             setFailures((f) => ({ ...f, [info.engine]: undefined }));
                             void afterUpdate();
                           }}
-                          disabled={isSettling}
+                          disabled={isSettling || checkingAll}
                           className="rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-soft transition hover:bg-bg-hover disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent"
                         >
                           {t('cliRecheck')}
@@ -820,7 +857,7 @@ export function EngineCliVersionSection({
                       ) : (
                         <button
                           onClick={() => setPending({ info, from: info.current, resume: failure.resumable })}
-                          disabled={isSettling}
+                          disabled={isSettling || checkingAll}
                           className="rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-soft transition hover:bg-bg-hover disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent"
                         >
                           {failure.resumable ? t('cliResumeAction') : t('cliRetry')}
@@ -860,7 +897,10 @@ export function EngineCliVersionSection({
 
       <p className="mt-2 text-[11px] leading-5 text-ink-faint">
         {t('cliSectionHint')}
-        {updatable.length > 0 && <span className="text-warn"> {t('cliUpdatableCount', { n: updatable.length })}</span>}
+        {/* 可更新计数也是上一轮结论：检查在途先收起，等新快照落定再一次性给出。 */}
+        {!checkingAll && updatable.length > 0 && (
+          <span className="text-warn"> {t('cliUpdatableCount', { n: updatable.length })}</span>
+        )}
       </p>
 
       <EngineCliUpdateDialog
