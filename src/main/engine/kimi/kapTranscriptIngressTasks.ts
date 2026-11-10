@@ -149,7 +149,10 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     this.projectMeta(agentId, state);
     this.seedTodos(agentId, state, snapshot.todos ?? []);
     this.seedInteractions(agentId, snapshot.interactions ?? []);
-    this.seedTasks(agentId, state);
+    // 2.5 的 reset 快照**没有 tasks 键**（wire 实测 5 键）。缺键 = 「无任务权威」，
+    // 不是「权威空集」；把空 Map 当权威会把在跑任务 2s 后判 lost，且 tombstone +
+    // 终态粘滞让它永久失联（BP-ENG-008「字段缺失保留原值不伪造」同型）。
+    this.seedTasks(agentId, state, Array.isArray(snapshot.tasks));
     this.seedPrompts(agentId, state, meta);
     this.armColdSkeleton(agentId, state, meta);
     const activity = state.activity ?? meta.activity;
@@ -334,15 +337,149 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     this.deps.resolveInteraction(interactionId);
   }
 
+  /**
+   * 扁平 `task` 帧（KAP 2.5 的 task 实体线，**没有** transcript op 包装）→ 同一套
+   * task 投影。帧上 `parent_tool_call_id` 替代 transcript 线的 `agentRefs` 成为
+   * 父卡绑定证据（transcript wire 没有该字段，见 kapSubagentPolicy 注释）。
+   *
+   * 这里只补齐「父 ref + 任务实体」，spawn / 终态 / 去重 / live 缓冲回放全部复用
+   * `processTask` —— 绝不在适配器侧另写一套子代理状态机。`ownerAgentId` 是发起
+   * 任务的 agent（主 agent 或嵌套子代理）；嵌套任务在父时间线之外，由策略判独立卡。
+   */
+  public applyTaskFrame(
+    task: TranscriptTask,
+    options?: {
+      ownerAgentId?: string;
+      parent?: {
+        parentToolCallId?: string;
+        role?: 'child' | 'member';
+        order?: number;
+        displayName?: string;
+      };
+    },
+  ): void {
+    if (this.disposed) return;
+    const taskId = idOf(task.taskId);
+    if (!taskId) return;
+    const owner = idOf(options?.ownerAgentId) ?? MAIN_AGENT_ID;
+    const agentId = idOf(task.agentId);
+    if (task.kind === 'subagent' && !agentId) {
+      this.audit('subagent-agentid-missing', { id: taskId });
+      return;
+    }
+    const parentToolCallId = idOf(options?.parent?.parentToolCallId);
+    if (task.kind === 'subagent' && agentId) {
+      let ref: ParentRef | undefined;
+      if (parentToolCallId) {
+        const proj = this.projection(owner);
+        ref = proj.parentRefs.get(agentId);
+        if (!ref) {
+          ref = {
+            parentToolCallId,
+            role: options?.parent?.role === 'member' ? 'member' : 'child',
+            parentAgentId: owner,
+            order: options?.parent?.order ?? 0,
+            ...(options?.parent?.displayName === undefined
+              ? {}
+              : { displayName: options.parent.displayName }),
+          };
+          proj.parentRefs.set(agentId, ref);
+        }
+      }
+      // 先记模型再开卡（与 transcript 路径的 processTask 次序一致）：spawned 帧已带
+      // model，若视图此刻没记下，随后的 noteSubagentModel 会误判「模型是新到的」并
+      // 补发一条多余的 subagent.model.updated。
+      this.noteSubagentModel(agentId, task.model);
+      // 扁平帧不经过 store 的 `tasks` 投影，`processTask` 的无 ref 宽限分支
+      // （`flushPendingSpawns` 读 store）对它不可达；且首帧可能就是终态。
+      // 故未开卡时在此直接走同一 spawn 路径，随后仍交给 `processTask` 做
+      // 终态 / 后台账 / 去重（spawnSubagent 自身幂等）。
+      if (!this.subagentView(agentId).spawned) this.spawnSubagent(owner, task, ref);
+    }
+    this.processTask(owner, this.deps.store.stateOf(owner), task);
+  }
+
+  /**
+   * `task.list` 全量快照 → 同一套 per-agent 任务投影（只动 owner 自己的切片）。
+   *
+   * 2.5 的 reset 快照没有 tasks 键，`task.list` 是冷启动 / 重连 / 热重启**唯一**的
+   * 任务种子（`subscribe` 内同步入队、ack 前到齐）。语义「replaces the client list」：
+   * 有则补种，**已登记**（进过账本）且缺席者 2s 宽限后收 lost。
+   * 结算只能是 `lost` 不是 `completed` —— 断线期间结束 / 引擎进程被 kill / ghost
+   * 无法区分，`lost` 是唯一诚实标签（`kapBackgroundTaskTerminalStatus('lost')→'lost'`）。
+   *
+   * `keep`：**列表里有、但实体解析失败**的 task_id（调用方已落 protocol-mismatch）。
+   * 存在性由权威全量列表给出，只是状态不可读 —— 它们必须算 present，绝不能进清扫
+   *（否则条目级形态漂移 = 误杀在跑任务，且 tombstone 不可复活）。缺省空数组向后兼容。
+   */
+  public applyTaskList(
+    ownerAgentId: string,
+    tasks: readonly TranscriptTask[],
+    keep: readonly string[] = [],
+  ): void {
+    if (this.disposed) return;
+    const owner = idOf(ownerAgentId) ?? MAIN_AGENT_ID;
+    const proj = this.projection(owner);
+    // 解析失败的条目同样证明「任务还在」：直接算 present（存在性），不据此伪造
+    // running/注册状态 —— 状态不可读就不推导，只保证不参与缺席清扫。
+    // 同时必须撤掉**此前已排程**的 lost：权威全量列表里它还在，宽限到点再收就会
+    // 把活任务判死（tombstone + 终态粘滞不可复活）。只留 present 不够 —— 排程是
+    // 上一次对账留下的，present 只挡本次清扫。
+    for (const id of keep) proj.lostTasks.delete(id);
+    const present = new Set<string>(keep);
+    for (const task of tasks) {
+      const taskId = idOf(task.taskId);
+      if (!taskId) continue;
+      present.add(taskId);
+      // 迟到/乱序的宽限可被任何新观测取消（R2-03）。
+      proj.lostTasks.delete(taskId);
+      // 父卡绑定必须从实体转成 options.parent：`applyTaskFrame` 的 ref 建在
+      // options.parent 上（它同时服务适配器已知 displayName 的路径）。list 条目
+      // 只带帧字段，故在入口处补齐 role/order（swarmIndex 已在实体里）。
+      const parentToolCallId = idOf(task.parentToolCallId);
+      this.applyTaskFrame(task, {
+        ownerAgentId: owner,
+        ...(parentToolCallId === undefined
+          ? {}
+          : {
+              parent: {
+                parentToolCallId,
+                ...(task.swarmIndex === undefined
+                  ? { role: 'child' as const }
+                  : { role: 'member' as const, order: task.swarmIndex }),
+              },
+            }),
+      });
+    }
+    // 「replaces the client list」：**已登记**且缺席者收口。未登记的（前台 shell /
+    // 前台归并子代理）不在这里收：它们没有账本项要清，卡面由随后的 transcript
+    // 重放自愈；对它们发 lost 会把重放出来的 completed 卡翻成 failed
+    //（真实次序：task.list → reset 重放 → 2s lost）。
+    for (const [taskId, prev] of [...proj.tasks]) {
+      if (present.has(taskId) || TERMINAL_TASK_STATES.has(prev.state)) continue;
+      if (prev.registered !== true) continue;
+      proj.lostTasks.set(taskId, {
+        agentId: prev.agentId,
+        title: prev.title,
+        detached: prev.detached,
+        kind: prev.kind,
+        dueAt: this.now() + IDLE_SETTLE_GRACE_MS,
+      });
+    }
+  }
+
   protected override processTask(
     agentId: string,
-    state: Readonly<KapAgentState>,
+    state: Readonly<KapAgentState> | undefined,
     task: TranscriptTask,
   ): void {
     const taskId = idOf(task.taskId);
     if (!taskId) return;
     const proj = this.projection(agentId);
     const prev = proj.tasks.get(taskId);
+    // 任何到达的任务帧都比任何已排程的 lost 新（单 socket 保序；陈旧缓冲帧已在
+    // task.list 处理时按 agent 作废）：撤掉待结算，防 2s 宽限到点把活任务收掉。
+    proj.lostTasks.delete(taskId);
     const terminal = TERMINAL_TASK_STATES.has(task.state);
     if (prev && TERMINAL_TASK_STATES.has(prev.state) && !terminal) return;
     const taskAgentId = idOf(task.agentId) ?? taskId;
@@ -351,10 +488,19 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     }
     const detached =
       task.detached === undefined ? task.kind !== 'shell' : task.detached === true;
+    // 前台（detached:false）的 shell / other 不产生任何事件，也不进 proj.tasks ——
+    // 否则长会话里每个前台 Bash 都留一条永不删除的条目（终态分支只置 registered=false，
+    // 不删条目）→ 无界增长。闸门放这里而不是适配器：detached 可在生命周期内
+    // false→true（Ctrl+B / 超时转后台会补发新帧），适配器侧掐掉会关死这条出口。
+    // ⚠ 已登记的（真进过账本的后台任务）**必须以终态结算**，否则账本永久卡死
+    // （alive 永远 >0、输入框常亮「后台任务运行中」、canSuspendAdapter 恒假）：
+    // 2.5 真帧里 ended 缺 detached / 报 false 都可能发生，故 detached 只作首次登记的
+    // 准入闸，不再作终态结算的准入闸。
+    if (!detached && task.kind !== 'subagent' && prev?.registered !== true) return;
     const ref = proj.parentRefs.get(taskAgentId);
     const title = strOf(task.description) ?? taskId;
     if (task.kind === 'subagent') this.noteSubagentModel(taskAgentId, task.model);
-    this.projectTaskOutputTail(agentId, state, task);
+    if (state) this.projectTaskOutputTail(agentId, state, task);
     if (!terminal) {
       if (task.stateReason && prev?.stateReason !== task.stateReason && prev?.spawned) {
         this.route(taskAgentId, 'subagent.suspended', {
@@ -401,7 +547,9 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
       });
     }
     const registered = proj.tasks.get(taskId)?.registered === true;
-    if (detached && registered) {
+    // 终态按**登记事实**结算，而不是按终态帧的 detached：已登记即已进账本，
+    // 缺/错 detached 的终态帧不得把 alive 永久留在 1（见上方早退注释）。
+    if (registered) {
       this.emitBackgroundTerminated(agentId, task, taskAgentId, detached, ref, title);
     }
     proj.pendingSpawns.delete(taskId);
@@ -510,6 +658,9 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     detached: boolean,
     ref: ParentRef | undefined,
   ): Json {
+    // shell / other 没有 parentRef（那只对 subagent 建），父工具调用只能来自帧上的
+    // parent_tool_call_id —— 不带它 rail 就丢了 link.toolCallId（契约 04-326 §13）。
+    const parentToolCallId = ref?.parentToolCallId ?? task.parentToolCallId;
     return {
       taskId: task.taskId,
       kind: task.kind === 'subagent' ? 'agent' : task.kind,
@@ -517,7 +668,7 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
       description: strOf(task.description) ?? task.taskId,
       detached,
       ...(ref?.displayName === undefined ? {} : { subagentType: ref.displayName }),
-      ...(ref?.parentToolCallId === undefined ? {} : { parentToolCallId: ref.parentToolCallId }),
+      ...(parentToolCallId === undefined ? {} : { parentToolCallId }),
       ...(task.state === 'running' ? { status: 'running' } : { status: task.state }),
       ...(task.endedAt === undefined ? {} : { endedAt: task.endedAt }),
     };
@@ -551,6 +702,10 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
   ): void {
     const view = this.subagentView(taskAgentId);
     if (view.terminal) return;
+    // 终态先于历史补种就绪（短子代理 / REST 慢或失败）：缓冲里是**已经发生的**
+    // 过程和流，必须先按序回放再收卡。旧实现直接清空缓冲 → 卡有终态但过程流
+    // 整段丢失（实测 short subagent 的 thinking/正文全在缓冲里）。
+    if (view.buffer.length > 0) this.flushBuffer(taskAgentId);
     view.terminal = true;
     const type = this.deps.policy?.mapTaskTerminal(state) ?? DEFAULT_TERMINAL_EVENT[state];
     if (type) {
@@ -574,7 +729,14 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     this.projection(agentId).pendingSpawns.delete(taskId);
   }
 
-  protected seedTasks(agentId: string, state: Readonly<KapAgentState>): void {
+  /** `authoritative` 由**原始快照**是否带 `tasks` 数组决定（不是 store 里的空 Map）。
+   *  缺键只跳过反向清扫，前向补种本来就是空转；保留 `tasks: []`（旧形态/夹具）时的
+   *  清扫能力 —— 删掉的是「假权威」，不是清扫机制。 */
+  protected seedTasks(
+    agentId: string,
+    state: Readonly<KapAgentState>,
+    authoritative: boolean,
+  ): void {
     const proj = this.projection(agentId);
     const snapshot = new Map<string, TranscriptTask>();
     for (const task of state.tasks.values()) {
@@ -629,7 +791,9 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
         });
       }
       const detached = task.detached === undefined ? task.kind !== 'shell' : task.detached === true;
-      if (detached && prev?.registered) {
+      // 与 processTask 同口径：已登记任务必须以终态结算，detached 缺失/报 false 的
+      // 快照帧不得把账本留在 alive>0（detached 只作首次登记的准入闸）。
+      if (prev?.registered) {
         this.emitBackgroundTerminated(
           agentId,
           task,
@@ -651,8 +815,15 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
         agentId: taskAgentId,
       });
     }
+    // 2.5 恒走此早退：reset 快照缺 tasks 键时不清扫（见 seed 调用点注释）。
+    // 一次形态漂移就会把在跑任务全判 lost —— 这条早退是 G2 的前置拆雷。
+    if (!authoritative) return;
     for (const [taskId, prev] of proj.tasks) {
       if (snapshot.has(taskId) || TERMINAL_TASK_STATES.has(prev.state)) continue;
+      // 与 applyTaskList 同口径：未登记（前台/未进账本的子代理卡）不在这里收 ——
+      // 它们没有账本项要清，卡面由随后的 transcript 重放自愈；对它们排 lost 会把
+      // 重放出来的 completed 卡翻成 failed。只清扫**已登记**的缺席任务。
+      if (prev.registered !== true) continue;
       // 快照里已消失的 running task：无论有没有子代理视图，都必须在 2s 后收尾。
       proj.lostTasks.set(taskId, {
         agentId: prev.agentId,

@@ -1161,6 +1161,7 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
     expect(seq.map((e) => [e.change, e.alive, e.pending])).toEqual([
       ['started', 1, 0],
       ['started', 2, 0],
+      // 引擎事实：所有 detached 任务（含后台 Bash）终态后都会自起接续回合 → pending+1。
       ['terminated', 1, 1],
     ]);
     expect(seq[2]?.title).toBe('跑测试');
@@ -1369,8 +1370,12 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
 
   it('terminated 下溢补偿：alive 已为 0 不减（不变负），pending 照加', async () => {
     const { adapter, as, events } = makeBgAdapter();
-    // 无对应 started 的 terminated（引擎重启遗留幽灵任务）。
-    as.onEvent('background.task.terminated', { info: { ...taskInfo, status: 'completed', endedAt: 2 } });
+    // 无对应 started 的 terminated（引擎重启遗留幽灵任务）；所有 detached 任务的终态
+    // 都会让引擎自起接续回合（taskService.fireTerminalEffects → loop.notify turnScoped:false），
+    // 故 pending 必须 +1。
+    as.onEvent('background.task.terminated', {
+      info: { ...taskInfo, kind: 'agent', status: 'completed', endedAt: 2 },
+    });
     const seq = bgStatuses(events);
     expect(seq.map((e) => [e.change, e.alive, e.pending])).toEqual([['terminated', 0, 1]]);
     await adapter.dispose();
@@ -1396,6 +1401,7 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
 
     as.onEvent('background.task.terminated', { info: { ...taskInfo, status: 'killed', endedAt: 2 } });
     expect(detailSettles(events).map((e) => [e.taskId, e.status])).toEqual([['kimi:t-1', 'canceled']]);
+    // 引擎事实：所有 detached 任务终态后都会自起接续回合 → pending+1（含后台 Bash）。
     expect(bgStatuses(events).map((e) => [e.change, e.alive, e.pending])).toEqual([
       ['started', 1, 0],
       ['terminated', 0, 1],
@@ -1476,8 +1482,9 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
 
   it('引擎自发回合开始消费 pendingCont（护 0），接续后 turn.ended 不再挂起', async () => {
     const { adapter, as, events } = makeBgAdapter();
-    as.onEvent('background.task.started', { info: taskInfo });
-    as.onEvent('background.task.terminated', { info: { ...taskInfo, status: 'completed', endedAt: 2 } });
+    const agentInfo = { ...taskInfo, kind: 'agent' };
+    as.onEvent('background.task.started', { info: agentInfo });
+    as.onEvent('background.task.terminated', { info: { ...agentInfo, status: 'completed', endedAt: 2 } });
     // alive=0 / pending=1 → 自发回合（结果接续）开始即认领。
     as.onEvent('turn.started', { turnId: 21 });
     as.onEvent('turn.ended', { turnId: 21, reason: 'completed' });
@@ -1485,14 +1492,19 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
     // 再自起一回合：pending 已为 0，护 0 不变负 —— 之后新 terminated 计 1 即为证。
     as.onEvent('turn.started', { turnId: 22 });
     as.onEvent('turn.ended', { turnId: 22, reason: 'completed' });
-    as.onEvent('background.task.terminated', { info: { ...taskInfo, taskId: 't-9', status: 'completed', endedAt: 3 } });
+    as.onEvent('background.task.terminated', {
+      info: { ...agentInfo, taskId: 't-9', status: 'completed', endedAt: 3 },
+    });
     expect(bgStatuses(events).at(-1)?.pending).toBe(1);
     await adapter.dispose();
   });
 
   it('compact 合成回合同属自发族：开始即消费 pendingCont，收尾不再挂起', async () => {
     const { adapter, as, events } = makeBgAdapter();
-    as.onEvent('background.task.terminated', { info: { ...taskInfo, status: 'completed', endedAt: 2 } });
+    // 任何 detached 任务终态都会开 pending；compaction 认领的是这唯一的接续账。
+    as.onEvent('background.task.terminated', {
+      info: { ...taskInfo, kind: 'agent', status: 'completed', endedAt: 2 },
+    });
     as.onEvent('compaction.started', {});
     as.onEvent('compaction.completed', { result: { tokensBefore: 1000, tokensAfter: 500 } });
     const ends = turnEnds(events);
@@ -1506,7 +1518,10 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
     vi.useFakeTimers();
     try {
       const { adapter, as, events } = makeBgAdapter();
-      as.onEvent('background.task.terminated', { info: { ...taskInfo, status: 'completed', endedAt: 2 } });
+      // pending 通道对所有 detached 任务开放（终态后引擎都会自起接续回合）。
+      as.onEvent('background.task.terminated', {
+        info: { ...taskInfo, kind: 'agent', status: 'completed', endedAt: 2 },
+      });
       expect(bgStatuses(events).at(-1)?.pending).toBe(1);
       await vi.advanceTimersByTimeAsync(30_000);
       const seq = bgStatuses(events);
@@ -1524,7 +1539,10 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
     vi.useFakeTimers();
     try {
       const { adapter, as, events } = makeBgAdapter();
-      as.onEvent('background.task.terminated', { info: { ...taskInfo, status: 'completed', endedAt: 2 } });
+      // pending 通道对所有 detached 任务开放（终态后引擎都会自起接续回合）。
+      as.onEvent('background.task.terminated', {
+        info: { ...taskInfo, kind: 'agent', status: 'completed', endedAt: 2 },
+      });
       as.onEvent('turn.started', { turnId: 31 }); // 自发回合认领，pending 1→0，定时器拆除
       as.onEvent('turn.ended', { turnId: 31, reason: 'completed' });
       await vi.advanceTimersByTimeAsync(60_000);
@@ -4200,48 +4218,87 @@ describe('KimiKapAdapter 对账/状态/收卡/reset 差分（B4/B5/B6/B7/B8）',
     }
   });
 
-  it('B7：reset 快照缺失 running detached task → 2s 后 background.task.terminated', async () => {
+  // 2.5 的 reset 快照是 5 键（items/interactions/attachments/prompts/hasMoreOlder），
+  // **没有 tasks**。缺键 ≠ 权威空集：把它当空集会一次重连就把在跑任务判 lost，
+  // 且 tombstone + 终态粘滞让它永久失联（BP-ENG-008 同型）。旧形状（带 tasks 数组）
+  // 仍必须保留清扫能力 —— 两形状成对断言，删掉权威位或删掉清扫都会红。
+  // 种子走 2.5 真实的扁平 `task` 帧（transcript 线已无 `task.upsert`），
+  // 与 kimiTaskFrames.test.ts 的 T2-e/T2-f 同源。
+  const seedDetachedShell = (as: AdapterInternals & V2Internals): void =>
+    as.onWsMessage({
+      type: 'task',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      task_id: 'task-bg',
+      kind: 'shell',
+      status: 'running',
+      detached: true,
+      description: '后台 shell',
+    });
+  const resetWithSnapshot = (as: AdapterInternals & V2Internals, snapshot: Json): void =>
+    as.onWsMessage({
+      type: 'transcript.reset',
+      session_id: 'sess-1',
+      seq: 1,
+      payload: { type: 'transcript.reset', agent_id: 'main', seq: 1, snapshot },
+    });
+
+  it('T2-e：2.5 真形状 reset（5 键、无 tasks）不清扫在跑任务', async () => {
     vi.useFakeTimers();
     try {
       const { adapter, as, events } = makeV2Adapter();
-      as.onWsMessage({
-        type: 'transcript.ops',
-        session_id: 'sess-1',
-        seq: 1,
-        payload: {
-          type: 'transcript.ops',
-          agent_id: 'main',
-          seq: 1,
-          ops: [
-            {
-              op: 'task.upsert',
-              task: { taskId: 'task-bg', kind: 'shell', state: 'running', detached: true, description: '后台 shell', outputTail: '' },
-            },
-          ],
-        },
-      });
+      seedDetachedShell(as);
       expect(events.some((e) => e.type === 'background.status' && e.change === 'started')).toBe(true);
       events.length = 0;
-      as.onWsMessage({
-        type: 'transcript.reset',
-        session_id: 'sess-1',
-        seq: 2,
-        payload: {
-          type: 'transcript.reset',
-          agent_id: 'main',
-          seq: 2,
-          snapshot: { items: [], tasks: [], interactions: [], attachments: [], todos: [], prompts: [], meta: { activity: 'idle' } },
-        },
+      // 真形状 5 键（无 tasks、无 meta）：多补一个 meta 就不再是 wire 实测形态。
+      resetWithSnapshot(as, {
+        items: [],
+        interactions: [],
+        attachments: [],
+        prompts: [],
+        hasMoreOlder: false,
       });
-      await vi.advanceTimersByTimeAsync(2_100);
-      expect(events.some((e) => e.type === 'background.status' && e.change === 'terminated')).toBe(true);
+      await vi.advanceTimersByTimeAsync(3_000);
+      // 改坏点：删掉 seedTasks 的 `if (!authoritative) return;` → 2s 后判 lost，红。
+      expect(events.some((e) => e.type === 'background.status' && e.change === 'terminated')).toBe(false);
+      expect((adapter as unknown as { bg: { alive: number } }).bg.alive).toBe(1);
       await adapter.dispose();
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('B1：冷 reset 无 parentRef task → 750ms 出卡；再次 reset 缺失 → 2s 收卡', async () => {
+  it('T2-f：旧形状 reset（tasks: []）仍清扫缺席的 running detached 任务', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeV2Adapter();
+      seedDetachedShell(as);
+      events.length = 0;
+      resetWithSnapshot(as, {
+        items: [],
+        tasks: [],
+        interactions: [],
+        attachments: [],
+        todos: [],
+        prompts: [],
+        meta: { activity: 'idle' },
+      });
+      await vi.advanceTimersByTimeAsync(2_100);
+      // 改坏点：删掉反向清扫（而不是只加权威位门控）→ 旧形状也收不掉，红。
+      expect(events.some((e) => e.type === 'background.status' && e.change === 'terminated')).toBe(true);
+      expect(
+        events.some(
+          (e) =>
+            e.type === 'background.task.settled' && e.taskId === 'kimi:task-bg' && e.status === 'lost',
+        ),
+      ).toBe(true);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('B1：冷 reset 无 parentRef task → 750ms 出卡；未登记卡不参与权威缺席清扫（F5）', async () => {
     vi.useFakeTimers();
     try {
       const { adapter, as, events } = makeV2Adapter();
@@ -4268,7 +4325,11 @@ describe('KimiKapAdapter 对账/状态/收卡/reset 差分（B4/B5/B6/B7/B8）',
       events.length = 0;
       resetWith([]);
       await vi.advanceTimersByTimeAsync(2_100);
-      expect(cards().some((e) => e.toolCallId === 'subagent:child-cold' && e.status === 'failed')).toBe(true);
+      // F5：缺席清扫只排**已登记**任务。未登记（从未进账本）的前台子代理卡不排 lost ——
+      // 重放可自愈，宁可等它回来也不假报 failed。已知残留风险：确实消失时卡停在
+      // in_progress（spec「明确不做」域外项）。
+      // 改坏点：删掉 seedTasks 反向清扫的 registered 过滤 → 2s 后 failed，红。
+      expect(cards().some((e) => e.toolCallId === 'subagent:child-cold' && e.status === 'failed')).toBe(false);
       await adapter.dispose();
     } finally {
       vi.useRealTimers();

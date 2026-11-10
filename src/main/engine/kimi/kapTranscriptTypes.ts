@@ -201,6 +201,10 @@ export interface TranscriptTask {
   detached: boolean;
   description?: string;
   agentId?: string;
+  /** 扁平 task 帧的父工具调用（shell 的 rail link / subagent 的父卡绑定）。 */
+  parentToolCallId?: string;
+  /** 扁平 task 帧的 swarm 序号（仅展示与放置判定用，不参与身份/账本）。 */
+  swarmIndex?: number;
   outputTail: string;
   startedAt?: string;
   endedAt?: string;

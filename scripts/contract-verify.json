@@ -430,6 +430,17 @@
         "src/renderer/src/components/sidebar/SidebarGroups.tsx",
         "src/renderer/src/styles/index.css"
       ]
+    },
+    "525": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/kimi/kimiTaskFrames.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/kimi/KimiKapAdapter.ts",
+        "src/main/engine/kimi/kapCommon.ts",
+        "src/main/engine/kimi/kapTranscriptIngressTasks.ts"
+      ]
     }
   }
 }

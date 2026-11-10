@@ -22,7 +22,7 @@
 | BP-ENG-005 | 版本缓存作废后在途探测迟到写回，升级后仍显示「未安装」 | 2 | engine | 作废代数 + 在途结果不写回（`cliVersionProbe` / `engineConfigs`） | ✅ 单测锚点 | 2026-10-23 |
 | BP-ENG-006 | 撤回后同 id 再引导被 409 当成已投递，steer 静默丢失 | 1 | engine | 记录 `cancelledInboxIds`；409 命中已撤回 id 返回 false 交降级 | ✅ 单测锚点 | 2026-10-23 |
 | BP-ENG-007 | 引擎重试「恢复」被任意同域帧清除，迟到旧帧假报 recovered | 1 | engine | 恢复只认当前链身份帧（`step.started` 的 assistantMessageID / `execution.succeeded`） | ✅ 单测锚点 | 2026-10-26 |
-| BP-ENG-008 | 自动压缩把摘要调用 usage 当上下文水位，占用环显示虚高 | 2 | engine | 水位取 `result.estimatedTokensAfter`，字段缺失保留原值不伪造 | ✅ 单测锚点 | 2026-10-29 |
+| BP-ENG-008 | 自动压缩把摘要调用 usage 当上下文水位，占用环显示虚高；快照缺 `tasks` 键被当权威空集，重连判死在跑任务 | 3 | engine | 水位取 `result.estimatedTokensAfter`；快照缺键＝无权威，数组级与条目级均不得伪造或当空集清扫 | ✅ 单测锚点 | 2026-11-10 |
 | BP-ENG-009 | 适配器构造被 `as any` 工厂半迁移，host/emit 错位致引擎起步即抛 | 1 | engine | 装配回唯一真源、参数逐位对齐；`as any` 构造由装配守卫拦截 | ✅ 静态守卫 | 2026-10-30 |
 | BP-ENG-010 | 后台派发未入共享账本，跨端徽标缺失且空闲回收误杀在跑子代理 | 1 | engine | 派发即 keyed register、终态 keyed settle；子会话终态只作宽限兜底 | ✅ 单测锚点 | 2026-11-03 |
 | BP-ENG-011 | 子代理卡进度行双写者逐帧互覆盖，高频闪跳 | 1 | engine | 行源单一化：自给行源必须 `line:false`，缺席按 per-view 粘滞兜底；卡帧签名去重不短路 rail | ✅ 单测锚点 | 2026-11-05 |

@@ -69,7 +69,12 @@ import {
   mapModeToKap,
   mergeGlobalPayload,
   mapStopReason,
-  buildKapSubagentTask,
+  buildKapTask,
+  buildKapTaskListEntries,
+  dropKapPendingTaskFrames,
+  kapTaskStateFromFrame,
+  parkKapPendingTaskFrame,
+  type KapPendingTaskFrame,
   resolveKapContextUpdate,
   type KapAuditSummary,
   type KapContextUpdateInput,
@@ -467,8 +472,10 @@ export class KimiKapAdapter implements EngineAdapter {
    *  transcript 线的同名信息来自 agentRefs 的父工具帧，扁平帧只有 parent_tool_call_id）。 */
   private readonly agentCallNames = new Map<string, string>();
   /** 扁平 `task` 帧待绑定：parent 工具卡尚未出现时按 taskId 记最新一帧（帧是全量状态），
-   *  卡出现（tool.call.started）时补挂。未知 parent id 绝不先开一张孤儿卡。 */
-  private readonly pendingTaskFrames = new Map<string, { parentToolCallId: string; frame: Json }>();
+   *  卡出现（tool.call.started）时补挂。未知 parent id 绝不先开一张孤儿卡。
+   *  `agentId` 是发起任务的 agent：`task.list` 是 per-agent 全量快照，到达时按它作废
+   *  该 agent 的陈旧缓冲帧，防其在 2s 宽限后被 flush 复活成幽灵。 */
+  private readonly pendingTaskFrames = new Map<string, KapPendingTaskFrame>();
   /** 后台派发的 Agent 工具调用 id（spawned 携 runInBackground:true 时登记）——
    *  其 tool.result 文本是「派发回执」（task_id/status: running/next_step…）
    *  而非执行结果，tool.result 分支改发 receipt 短文案卡。tool.result 到达即注销。 */
@@ -1993,6 +2000,13 @@ export class KimiKapAdapter implements EngineAdapter {
       this.onTaskFrame(msg);
       return;
     }
+    // `task.list`：某 agent 当前**未终态任务全量**（语义 replaces the client list）。
+    // 2.5 的 reset 快照没有 tasks 键、task 帧不重放 —— 这是冷启动 / 重连 / 热重启
+    // **唯一**的任务种子；漏接会让后台任务在 rail/账本里整段消失。
+    if (type === 'task.list') {
+      this.onTaskListFrame(msg);
+      return;
+    }
     // __global__ 是独立 journal：只做目录/配置/插件/归档刷新，不喂看门狗。
     if (msg.session_id === KAP_GLOBAL_SESSION_ID) {
       this.onGlobalEvent(type, payload);
@@ -2143,6 +2157,12 @@ export class KimiKapAdapter implements EngineAdapter {
     // 否则 prompt 收尾会带 backgroundPending:true 让 SessionManager 永久延迟完成，
     // 且塔/群开关会以「仍开启」的假状态留在 UI。
     this.towerBackground.reset();
+    // 引擎侧归档/删除：此后没有任何事件能结算账本。不在这里归零 → alive 永久 >0，
+    // 输入框常亮「后台任务运行中」且 canSuspendAdapter 永远为假（SessionManager）。
+    // rollback 发 background.status{reset}（该动词不具备发 terminated 的能力，不会
+    // 假报喜）；resetBackgroundTaskDetails 发 background.task.reset（契约 506 同源同灭）。
+    this.bg.rollback();
+    this.resetBackgroundTaskDetails();
     if (this.curSwarm) {
       this.curSwarm = false;
       this.emit({ type: 'swarm.update', active: false });
@@ -2520,6 +2540,10 @@ export class KimiKapAdapter implements EngineAdapter {
         // 漏掉 toolName 会让 SessionManager 只读到 spawn 前的 planned 快照。
         if (towerToolName !== undefined) this.towerToolNames.delete(toolCallId);
         if (isReceipt) {
+          // toolClosed 重放（不重发 tool.call.started）与 pendingTaskFrames（父卡晚于
+          // task 帧）都靠这一行收口：先把已到但被 park 的 task 帧补挂，merged 才看
+          // 得见它。缺了这一行，回执会把仍在后台跑的父卡判成 completed 灰色。
+          this.flushPendingTaskFrames(toolCallId);
           const taskId = text == null ? undefined : /task_id:\s*(\S+)/.exec(text)?.[1];
           const brief = taskId
             ? L(
@@ -2759,28 +2783,38 @@ export class KimiKapAdapter implements EngineAdapter {
 
   // -------------------------------------------------- 扁平 task 帧（2.5 task 实体线）
 
-  /** `type:'task'`（kind='subagent'）→ 子代理卡绑定 / 模型 / 终态 / 过程流关联。
+  /** `type:'task'` 扁平帧（shell / subagent / other 同一实体线）→ 统一任务投影。
    *
-   *  协议事实（kimi-code 2.5 kap-server `toTaskState`）：task 帧是全量状态
-   *  （status running|ended，ended 带 outcome completed|failed|timed_out|killed|lost），
-   *  子代理任务携 child_agent_id（= 子会话 agentId）与 parent_tool_call_id；
-   *  transcript 线**没有** task.upsert，故这是 2.5 上模型/终态的唯一来源。
-   *
-   *  时序：parent 工具卡尚未出现时先按 taskId 记待绑定（task 帧是全量，记最新一帧即可），
-   *  `tool.call.started` 出现时补挂；绝不凭未知 parent id 先造一张孤儿卡。已经收掉的
-   *  卡不会因为迟到的 running 帧复活 —— 终态去重由 ingress 的 task 投影负责。 */
+   *  协议事实：task 帧是全量状态（running|ended + outcome），所有任务都发，
+   *  `detached` 才是后台判据；transcript 线没有 task.upsert，故这是 2.5 上
+   *  模型/终态/后台账本的唯一来源。未知 parent 的帧先按 taskId park，卡出现时补挂。 */
   private onTaskFrame(msg: Json): void {
     if (this.disposed || this.terminatedByEngine) return;
-    if (String(msg.session_id ?? '') !== this.sessionId) return;
-    // shell / other 任务由既有工具卡 + 后台账本通道呈现，这里只接子代理实体。
-    if (String(msg.kind ?? '') !== 'subagent') return;
+    if (String(msg.session_id ?? '') !== this.sessionId) {
+      return this.audit('protocol-mismatch', { kind: 'task', id: 'session' });
+    }
+    // ★ 任何本会话扁平任务帧都算「引擎还活着」的证据：feed 必须在所有 kind 门之前。
+    //   旧实现把 feed 放在 kind 门之后 → 前台 Bash 期间看门狗无输入（pre-existing）。
+    this.turnWatchdog.feed();
     const taskId = String(msg.task_id ?? '');
+    const kind = String(msg.kind ?? '');
+    if (!taskId) {
+      this.audit('protocol-mismatch', { kind: 'task', id: '' });
+      return;
+    }
+    // ★ 非 subagent（shell / other）不进 pending 门：它们不 spawn、不建卡，
+    //   parent_tool_call_id 只用于 rail link。Bash 父卡永不进 agentToolCalls
+    //   （只在 display.kind==='agent_call' 登记），进 pending 门 = 永久滞留
+    //   （唯一 flush 点在父 tool.call.started，而真实线序是 tool 帧在前、task 帧在后）。
+    if (kind !== 'subagent') {
+      this.applyTaskFrame(msg);
+      return;
+    }
     const childAgentId = String(msg.child_agent_id ?? '');
-    if (!taskId || !childAgentId) {
+    if (!childAgentId) {
       this.audit('protocol-mismatch', { kind: 'task', id: taskId });
       return;
     }
-    this.turnWatchdog.feed();
     const ownerAgentId = String(msg.agent_id ?? '') || KAP_MAIN_AGENT_ID;
     const parentToolCallId = String(msg.parent_tool_call_id ?? '');
     if (ownerAgentId === KAP_MAIN_AGENT_ID && parentToolCallId !== '') {
@@ -2788,13 +2822,14 @@ export class KimiKapAdapter implements EngineAdapter {
         this.agentToolCalls.has(parentToolCallId) ||
         [...this.subagents.values()].some((view) => view.toolCallId === parentToolCallId);
       if (!known) {
-        // 重插实现 LRU：同名 task 的更新帧覆盖旧帧，超出上限丢最旧，防泄漏。
-        this.pendingTaskFrames.delete(taskId);
-        this.pendingTaskFrames.set(taskId, { parentToolCallId, frame: msg });
-        while (this.pendingTaskFrames.size > 32) {
-          const oldest = this.pendingTaskFrames.keys().next();
-          if (oldest.done) break;
-          this.pendingTaskFrames.delete(oldest.value);
+        for (const evicted of parkKapPendingTaskFrame(this.pendingTaskFrames, taskId, {
+          agentId: ownerAgentId,
+          parentToolCallId,
+          frame: msg,
+        })) {
+          // 淘汰留痕：私有 kind 不在 CompatAuditKind（诊断徽标为空），复用既有
+          // protocol-mismatch；kind 标明帧容量淘汰，id 是被淘汰的 taskId。
+          this.audit('protocol-mismatch', { kind: 'task-parked-evicted', id: evicted });
         }
         return;
       }
@@ -2812,19 +2847,60 @@ export class KimiKapAdapter implements EngineAdapter {
     }
   }
 
+  /** `task.list`：某 agent 当前**未终态任务全量**，语义「replaces the client list」。
+   *  2.5 的 reset 快照没有 tasks 键，这是冷启动 / 重连 / 热重启**唯一**的任务种子。 */
+  private onTaskListFrame(msg: Json): void {
+    if (this.disposed || this.terminatedByEngine) return;
+    if (String(msg.session_id ?? '') !== this.sessionId) {
+      this.audit('protocol-mismatch', { kind: 'task.list', id: 'session' });
+      return;
+    }
+    this.turnWatchdog.feed();
+    // ★ 缺键 ≠ 空集：协议要求 tasks 必填；缺/非数组只审计，绝不当权威空集去清账
+    //   （一次形态漂移就会把在跑任务全判 lost —— BP-ENG-008 同型）。
+    if (!Array.isArray(msg.tasks)) {
+      this.audit('protocol-mismatch', { kind: 'task.list', id: 'tasks' });
+      return;
+    }
+    const ownerAgentId = String(msg.agent_id ?? '') || KAP_MAIN_AGENT_ID;
+    // 解析失败的条目：列表里有 ≠ 列表里没有，审计后按 present 交给 ingress。
+    const { entries, rejected } = buildKapTaskListEntries(
+      msg.tasks,
+      this.opts.cwd,
+      (rec, taskId) => this.taskStateFromFrame(rec, taskId),
+      (id) => this.audit('protocol-mismatch', { kind: 'task.list', id }),
+    );
+    // 该 agent 的已存帧被这份全量快照取代（含断线前缓冲的陈旧 running 帧）：
+    // 先作废，防它们在 2s 宽限后被 flush 复活成幽灵（R2-04）。
+    dropKapPendingTaskFrames(this.pendingTaskFrames, ownerAgentId);
+    // 正常 list 每次订阅一条，走 debug 不进 compat-audit（防刷屏）；只有形态异常
+    //（session 不匹配 / 缺 tasks 数组 / 单条解析失败）才落 protocol-mismatch。
+    log.debug('engine.kimi', 'kap task.list', {
+      sessionId: this.sessionId,
+      agentId: ownerAgentId,
+      count: entries.length,
+      rejected: rejected.length,
+    });
+    this.transcriptIngress.applyTaskList(ownerAgentId, entries, rejected);
+  }
+
   /** 扁平 task 帧 → 统一 TranscriptTask，喂同一套 ingress 投影（spawn/终态/live 缓冲复用）。 */
   private applyTaskFrame(msg: Json): void {
     const taskId = String(msg.task_id ?? '');
-    const childAgentId = String(msg.child_agent_id ?? '');
-    if (!taskId || !childAgentId) return;
+    if (!taskId) return;
     const state = this.taskStateFromFrame(msg, taskId);
     if (!state) return;
+    const task = buildKapTask(msg, taskId, state, this.opts.cwd);
+    if (!task) {
+      // 子代理缺 child_agent_id：无法寻址子会话，交审计（kind 门已在 onTaskFrame 判过）。
+      this.audit('protocol-mismatch', { kind: 'task', id: taskId });
+      return;
+    }
     const parentToolCallId = String(msg.parent_tool_call_id ?? '');
     const swarmIndex =
       typeof msg.swarm_index === 'number' && Number.isFinite(msg.swarm_index)
         ? msg.swarm_index
         : undefined;
-    const task = buildKapSubagentTask(msg, taskId, childAgentId, state);
     const displayName =
       parentToolCallId === '' ? undefined : this.agentCallNames.get(parentToolCallId);
     this.transcriptIngress.applyTaskFrame(task, {
@@ -2843,32 +2919,12 @@ export class KimiKapAdapter implements EngineAdapter {
     });
   }
 
-  /** status/outcome → TranscriptTask 状态。
-   *
-   *  `status:'ended'` 本身就是引擎声明的终态；outcome 是它的分类。分类不可读时按
-   *  completed 收口（与 kapBackgroundTaskTerminalStatus 同口径：有终态帧即结束，
-   *  引擎没报失败就不虚报失败）。脱敏夹具里的 `<text:length=N>` 占位正落在此分支，
-   *  回放因此不会把成功收尾误判成 failed/lost；只有 token 形状的**新枚举**才落
-   *  协议审计（真实漂移信号）。 */
+  /** 帧状态解析的唯一出口：纯映射在 kapCommon（`kapTaskStateFromFrame`），此处只
+   *  负责把形态异常落协议审计 —— 审计需要 taskId，纯函数拿不到调用点身份。 */
   private taskStateFromFrame(msg: Json, taskId: string): TranscriptTask['state'] | undefined {
-    const status = String(msg.status ?? '');
-    if (status === 'running') return 'running';
-    if (status !== 'ended') {
-      this.audit('protocol-mismatch', { kind: 'task', id: taskId });
-      return undefined;
-    }
-    const outcome = String(msg.outcome ?? '');
-    if (
-      outcome === 'completed' ||
-      outcome === 'failed' ||
-      outcome === 'timed_out' ||
-      outcome === 'killed' ||
-      outcome === 'lost'
-    ) {
-      return outcome;
-    }
-    if (/^[a-z0-9_]{1,40}$/.test(outcome)) this.audit('protocol-mismatch', { kind: 'task', id: taskId });
-    return 'completed';
+    const probe = kapTaskStateFromFrame(msg);
+    if (probe.mismatch) this.audit('protocol-mismatch', { kind: 'task', id: taskId });
+    return probe.state;
   }
 
   // -------------------------------------------------- subagent 可视化
@@ -3148,6 +3204,10 @@ export class KimiKapAdapter implements EngineAdapter {
       return;
     }
     if (!towerHandled) {
+      // 引擎事实（taskService.fireTerminalEffects → notifyAgentTask →
+      // loop.notify({ turnScoped:false })）：**所有 detached 任务**（含后台 Bash / other）
+      // 终态后都会自起接续回合，故 pending 必须 +1；只有 lost 对账（引擎已不可知）
+      // 属保守多计 —— 宁可等 TTL 收敛，也不假报喜。
       if (taskId) this.settleKapTask(taskId, title);
       else this.bg.settle({ title, onUnderflow: 'compensate' });
       this.settleBackgroundTaskDetail(info);

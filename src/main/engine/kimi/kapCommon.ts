@@ -4,6 +4,8 @@ import { randomUUID } from 'node:crypto';
 import { extname } from 'node:path';
 
 import type { GoalInfo, PermissionMode } from '@shared/types';
+import { shellCommandLabel } from '@shared/shellCommand';
+import { truncateOneLine } from '@shared/text';
 
 import { L } from '../../i18n';
 import {
@@ -657,9 +659,12 @@ export class KapTranscriptCatchup {
         'GET',
         `/sessions/${this.host.sessionId()}/transcript?${query}&page_size=100`,
       );
-      const snapshot: TranscriptSnapshot = {
+      const snapshot = {
         items: Array.isArray(data.items) ? data.items : [],
-        tasks: Array.isArray(data.tasks) ? (data.tasks as TranscriptTask[]) : [],
+        // 服务端没给 tasks 就不带该键：让下游「缺键 = 无权威」的判据成立
+        //（REST 兜底与 WS 同口径）。伪造 `tasks: []` 会把「服务端没给」变成
+        //「权威空集」，在一次重连里把在跑任务判 lost（tombstone 后不可复活）。
+        ...(Array.isArray(data.tasks) ? { tasks: data.tasks as TranscriptTask[] } : {}),
         interactions: Array.isArray(data.interactions)
           ? (data.interactions as TranscriptInteraction[])
           : [],
@@ -669,7 +674,8 @@ export class KapTranscriptCatchup {
         todos: Array.isArray(data.todos) ? (data.todos as TranscriptTodo[]) : [],
         prompts: Array.isArray(data.prompts) ? (data.prompts as TranscriptPrompt[]) : [],
         meta: (asRecord(data.meta) ?? {}) as TranscriptMeta,
-      };
+        // TranscriptSnapshot.tasks 在类型上必填，故整体断言；运行期缺键正是本判据的信号。
+      } as TranscriptSnapshot;
       this.host.applySnapshot(agentId, snapshot);
       this.host.audit('transcript-rebuilt', { agentId, kind: reason });
     } catch (err) {
@@ -795,18 +801,51 @@ export function resolveKapContextUpdate(
   }
 }
 
-/** 2.5 扁平 `type:'task'` 帧 → `TranscriptTask` 实体（保持与旧 `applyTaskFrame` 逐字段同构）。 */
-export function buildKapSubagentTask(
+/** dist `toTaskState` 的 kind 枚举逐值对齐：shell→shell、subagent→subagent、其余→other。
+ *  漏映射会让后台 Bash 落成 other（rail 显示 job），或让子代理落成 other（不开卡）。 */
+function kapTaskKind(raw: unknown): TranscriptTask['kind'] {
+  if (raw === 'shell') return 'shell';
+  if (raw === 'subagent') return 'subagent';
+  return 'other';
+}
+
+/**
+ * 扁平 `type:'task'` 帧 → `TranscriptTask`（shell / subagent / other 同一映射，
+ * 2.5 唯一入口）。三处旧硬编码（kind='subagent'、child_agent_id 必填、detached
+ * 缺省 false）正是后台 Bash 不进账本 / 前台任务被误判后台的根因：
+ *  - `detached` 是**唯一**权威后台标志（kapTranscriptStore.normalizeTask 同规则：
+ *    shell 缺省 false，其余 true），不是「是不是子代理」；
+ *  - `parent_tool_call_id` 对 shell 也要带上 —— rail 的 link 与父卡绑定同源；
+ *  - 标题：人写 description 优先；shell 缺 description 时回退 `shellCommandLabel`
+ *    （**单行**语义，剥壳/剥 cd），绝不让命令原文整段进标题（契约 199 / 04-326 §15）。
+ */
+export function buildKapTask(
   msg: Record<string, unknown>,
   taskId: string,
-  childAgentId: string,
   state: TranscriptTask['state'],
-): TranscriptTask {
+  cwd?: string,
+): TranscriptTask | undefined {
   const text = (key: string): string | undefined => {
     const value = msg[key];
     return typeof value === 'string' && value.length > 0 ? value : undefined;
   };
-  const description = text('description');
+  const kind = kapTaskKind(msg.kind);
+  const childAgentId = text('child_agent_id');
+  // 子代理没有 child_agent_id 就无法寻址子会话（过程流/⤢/成员历史），交调用方审计。
+  if (kind === 'subagent' && childAgentId === undefined) return undefined;
+  const command = text('command');
+  const parentToolCallId = text('parent_tool_call_id');
+  // `shellCommandLabel` 的「单行」保证只覆盖**被壳包装**的命令；未包装的多行命令
+  // 原样返回（内含换行）。标题口径要求不得含换行（契约 199），故这里再钳一次首行；
+  // 随后按契约 199 的 60 字上限压成单行（共享件 truncateOneLine，代理对安全）。
+  // 只钳 commandLabel 分支：description 是人写文案（模型给的标题），不受命令标题上限约束。
+  const commandText =
+    kind === 'shell' && command !== undefined
+      ? shellCommandLabel(command, { cwd }).split(/\r?\n/, 1)[0]?.trim()
+      : undefined;
+  const commandLabel =
+    commandText === undefined ? undefined : truncateOneLine(commandText, 60) || undefined;
+  const description = text('description') ?? commandLabel;
   const startedAt = text('started_at');
   const endedAt = text('ended_at');
   const resultSummary = text('result_summary');
@@ -816,10 +855,16 @@ export function buildKapSubagentTask(
   const thinkingEffort = text('thinking');
   return {
     taskId,
-    kind: 'subagent',
+    kind,
     state,
-    detached: msg.detached === true,
-    agentId: childAgentId,
+    // 与 kapTranscriptStore.normalizeTask 同一规则；2.5 的 detached 在 schema 里是
+    // 必填（toTaskState 恒发），此处仅防御。
+    detached: typeof msg.detached === 'boolean' ? msg.detached : kind !== 'shell',
+    ...(kind === 'subagent' && childAgentId !== undefined ? { agentId: childAgentId } : {}),
+    ...(parentToolCallId === undefined ? {} : { parentToolCallId }),
+    ...(typeof msg.swarm_index === 'number' && Number.isFinite(msg.swarm_index)
+      ? { swarmIndex: msg.swarm_index }
+      : {}),
     outputTail: '',
     ...(description === undefined ? {} : { description }),
     ...(startedAt === undefined ? {} : { startedAt }),
@@ -830,4 +875,111 @@ export function buildKapSubagentTask(
     ...(model === undefined ? {} : { model }),
     ...(thinkingEffort === undefined ? {} : { thinkingEffort }),
   };
+}
+
+/** `task` / `task.list` 帧的 status/outcome → 投影状态（纯函数，便于体量预算与复用）。
+ *  `status:'ended'` 本身就是引擎声明的终态，outcome 只是分类；分类不可读时按
+ *  completed 收口（与 kapBackgroundTaskTerminalStatus 同口径：有终态帧即结束，
+ *  引擎没报失败就不虚报失败）。脱敏夹具里的 `<text:length=N>` 占位正落此分支，
+ *  回放因此不会把成功收尾误判成 failed/lost；只有 token 形状的**新枚举**才回报审计。 */
+export interface KapTaskStateProbe {
+  state?: TranscriptTask['state'];
+  mismatch: boolean;
+}
+
+export function kapTaskStateFromFrame(msg: Record<string, unknown>): KapTaskStateProbe {
+  const status = String(msg['status'] ?? '');
+  if (status === 'running') return { state: 'running', mismatch: false };
+  if (status !== 'ended') return { mismatch: true };
+  const outcome = String(msg['outcome'] ?? '');
+  if (
+    outcome === 'completed' ||
+    outcome === 'failed' ||
+    outcome === 'timed_out' ||
+    outcome === 'killed' ||
+    outcome === 'lost'
+  ) {
+    return { state: outcome, mismatch: false };
+  }
+  return { state: 'completed', mismatch: /^[a-z0-9_]{1,40}$/.test(outcome) };
+}
+
+/** `task.list` 的 `tasks` 数组 → 实体列表 + 拒收 id。
+ *
+ *  `rejected` 是「**带 task_id 但解析失败**」的条目（status 非法 / 子代理缺
+ *  child_agent_id）。它们必须回传给调用方：列表里有但没解析出来 ≠ 列表里没有，
+ *  若当成缺席交给对账清扫，一次条目级形态漂移就会把在跑任务判 lost
+ *  （tombstone + 终态粘滞，不可复活 —— BP-ENG-008 条目级同型）。
+ *  连 task_id 都没有的条目无法寻址、也无从对账，只能跳过。
+ *  `stateOf` 由调用方注入，因为形态异常要落协议审计。 */
+export interface KapTaskListEntries {
+  entries: TranscriptTask[];
+  rejected: string[];
+}
+
+export function buildKapTaskListEntries(
+  tasks: readonly unknown[],
+  cwd: string | undefined,
+  stateOf: (rec: Record<string, unknown>, taskId: string) => TranscriptTask['state'] | undefined,
+  onRejected?: (taskId: string) => void,
+): KapTaskListEntries {
+  const entries: TranscriptTask[] = [];
+  const rejected: string[] = [];
+  for (const raw of tasks) {
+    const rec = asRecord(raw);
+    if (!rec) continue;
+    const taskId = String(rec['task_id'] ?? '');
+    if (!taskId) continue;
+    const state = stateOf(rec, taskId);
+    if (!state) {
+      rejected.push(taskId);
+      onRejected?.(taskId);
+      continue;
+    }
+    const task = buildKapTask(rec, taskId, state, cwd);
+    if (!task) {
+      rejected.push(taskId);
+      onRejected?.(taskId);
+      continue;
+    }
+    entries.push(task);
+  }
+  return { entries, rejected };
+}
+
+/** 扁平 `task` 帧待绑定的最小条目：parent 工具卡出现前先按 taskId 记最新一帧。 */
+export interface KapPendingTaskFrame {
+  agentId: string;
+  parentToolCallId: string;
+  frame: Record<string, unknown>;
+}
+
+/** 待绑定帧写入（按 taskId 重插 = LRU）：超限丢最旧并回报被淘汰的 id（调用方落审计，
+ *  否则被丢的帧永不 flush、卡面静默缺失）。 */
+export function parkKapPendingTaskFrame(
+  pending: Map<string, KapPendingTaskFrame>,
+  taskId: string,
+  entry: KapPendingTaskFrame,
+  max = 32,
+): string[] {
+  pending.delete(taskId);
+  pending.set(taskId, entry);
+  const evicted: string[] = [];
+  while (pending.size > max) {
+    const oldest = pending.keys().next();
+    if (oldest.done) break;
+    pending.delete(oldest.value);
+    evicted.push(String(oldest.value));
+  }
+  return evicted;
+}
+
+/** `task.list` 是 per-agent 全量：只作废该 agent 的待绑定帧（绝不跨 agent 清理）。 */
+export function dropKapPendingTaskFrames(
+  pending: Map<string, KapPendingTaskFrame>,
+  agentId: string,
+): void {
+  for (const [taskId, entry] of [...pending]) {
+    if (entry.agentId === agentId) pending.delete(taskId);
+  }
 }
