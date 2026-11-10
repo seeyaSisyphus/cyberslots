@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import { inOffpeakAt, inWindow } from '@shared/offpeakWindow';
+import { LITELLM_MIRRORS } from './litellmPricing';
 import {
   BUILTIN_TABLE_FOR_TEST,
   effectivePricingTable,
@@ -748,7 +749,7 @@ describe('refreshModelPricing 缓存代数与刷新出口', () => {
     try {
       await refreshModelPricing(file);
       const written = JSON.parse(await readFile(file, 'utf8')) as { version?: number; models: Array<{ model: string }> };
-      expect(written.version).toBe(3);
+      expect(written.version).toBe(4);
       expect(written.models.map((e) => e.model)).toEqual(['kimi-k3.1-pro']);
       // 内置 CNY 官方价仍然优先于在线行（moonshotai 按官网人民币口径回标）
       expect(findPricing('k3.1-pro', pricingTable())?.input).toBe(13);
@@ -770,7 +771,7 @@ describe('refreshModelPricing 缓存代数与刷新出口', () => {
       await refreshModelPricing(file);
       expect(findPricing('gpt-6-sol', pricingTable())?.model).toBe('gpt-6-sol');
       // 第二轮：合法当代缓存但内容为空 → 在线表必须清空（宁可无价也不留旧行）
-      await writeFile(file, JSON.stringify({ version: 3, fetchedAt: Date.now(), models: [] }), 'utf8');
+      await writeFile(file, JSON.stringify({ version: 4, fetchedAt: Date.now(), models: [] }), 'utf8');
       vi.stubGlobal('fetch', () => Promise.reject(new Error('offline')));
       await refreshModelPricing(file);
       expect(pricingTable().some((e) => e.model === 'gpt-6-sol' && e.currency === 'usd')).toBe(false);
@@ -793,6 +794,77 @@ describe('refreshModelPricing 缓存代数与刷新出口', () => {
     try {
       await expect(refreshModelPricing(file)).resolves.toBeUndefined();
       expect(findPricing('gpt-6-sol', pricingTable())?.model).toBe('gpt-6-sol');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('美国模型以 LiteLLM 为准，models.dev 只补国内空位（同 key 不覆盖）', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cs-pricing-'));
+    const file = join(dir, 'model-pricing.json');
+    const isLitellm = (u: string): boolean => LITELLM_MIRRORS.includes(u);
+    vi.stubGlobal('fetch', (u: unknown) =>
+      Promise.resolve({
+        ok: true,
+        json: async () =>
+          isLitellm(String(u))
+            ? {
+                'gpt-6-sol': {
+                  litellm_provider: 'openai',
+                  mode: 'chat',
+                  input_cost_per_token: 2e-6,
+                  output_cost_per_token: 1e-5,
+                  cache_read_input_token_cost: 2e-7,
+                },
+              }
+            : {
+                // 同 key 的 models.dev 行（价不同）不得顶掉 LiteLLM
+                openai: { models: { 'gpt-6-sol': { cost: { input: 99, output: 99, cache_read: 99 } } } },
+                moonshotai: { models: { 'kimi-k3.1-pro': { cost: { input: 2, output: 10, cache_read: 0.2 } } } },
+              },
+      }),
+    );
+    try {
+      await refreshModelPricing(file);
+      const gpt = pricingTable().find((e) => e.model === 'gpt-6-sol')!;
+      expect([gpt.input, gpt.output]).toEqual([2, 10]);
+      // 国内行由 models.dev 补齐（价仍以官网 CNY 内置行为准）
+      expect(findPricing('k3.1-pro', pricingTable())?.input).toBe(13);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('LiteLLM 首个镜像失败时按序回退到下一个镜像', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cs-pricing-'));
+    const file = join(dir, 'model-pricing.json');
+    const seen: string[] = [];
+    vi.stubGlobal('fetch', (u: unknown) => {
+      const url = String(u);
+      seen.push(url);
+      if (url === LITELLM_MIRRORS[0]) return Promise.reject(new Error('cdn down'));
+      if (LITELLM_MIRRORS.includes(url)) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            'claude-sonnet-5-5': {
+              litellm_provider: 'anthropic',
+              mode: 'chat',
+              input_cost_per_token: 2e-6,
+              output_cost_per_token: 1e-5,
+              cache_read_input_token_cost: 1e-7,
+            },
+          }),
+        });
+      }
+      return Promise.reject(new Error('models.dev down'));
+    });
+    try {
+      await refreshModelPricing(file);
+      expect(seen).toContain(LITELLM_MIRRORS[0]);
+      expect(seen).toContain(LITELLM_MIRRORS[1]);
+      const row = findPricing('claude-sonnet-5-5', pricingTable());
+      expect([row?.input, row?.output, row?.cacheRead]).toEqual([2, 10, 0.1]);
     } finally {
       vi.unstubAllGlobals();
     }

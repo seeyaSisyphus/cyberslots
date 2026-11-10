@@ -107,6 +107,11 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/ui-guard.mjs', '--selftest'],
   },
+  'pricing-check:selftest': {
+    label: '国内官网费率巡检自检（离线，不联网不写报告）',
+    cmd: process.execPath,
+    args: ['scripts/pricing-check.mjs', '--selftest'],
+  },
   'agents-md:selftest': {
     label: '契约索引门禁自检（编号重复 / 悬空引用 / 索引漂移 / 基线保真）',
     cmd: process.execPath,
@@ -285,6 +290,7 @@ const AGGREGATES = {
     'hooks:selftest',
     'reuse:selftest',
     'ui:selftest',
+    'pricing-check:selftest',
     'deps:selftest',
     'engine-literals:selftest',
     'contract-verify:selftest',
@@ -330,6 +336,7 @@ const AGGREGATES = {
   // 单跑一条（spec §3.5 W5.2 的验收命令）：`node scripts/run-gates.mjs engine-parity:guard`。
   // 与 deps:selftest / rpc-parity 同形（单门禁聚合），门禁声明仍只有 GATES 一份（契约 344）。
   'engine-parity:guard': ['engine-parity:guard'],
+  'pricing-check:selftest': ['pricing-check:selftest'],
 };
 // ci-all = CI 全部 lane 的并集（含跨平台定向）。本地 `npm run check:ci` 因此也会跑
 // 当前 OS 的 platform 套件；跨 OS 的证明仍由 CI 的两个 runner 各跑一次兑现。

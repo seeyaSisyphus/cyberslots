@@ -5,13 +5,14 @@
  * - 费率按模型官方计价原币存储：国际模型 USD，国内官网人民币模型 CNY；
  * - 内置静态表：按各官方定价页核对的快照（cyberslots 常用模型 + 家族兜底），
  *   国内模型直接录人民币原价，含 DeepSeek 2026-08-16 起的高峰/错峰分段计价；
- * - 在线刷新：启动后台尝试拉 https://models.dev/api.json（开放数据源，
- *   15s 超时、7 天节流、失败静默），**但只采信厂商自己的条目**
- *   （`OFFICIAL_PRICING_PROVIDERS` 白名单：聚合/转售渠道与订阅套餐一律不用，
- *   百炼只取 qwen、火山只取豆包 —— 费率估算只走厂商官方价）；
- *   models.dev 只提供 USD 归一价，因此
- *   在线 USD 条目不覆盖同名内置 CNY 原价条目；对已知国内厂商的在线条目按
- *   快照汇率回标 CNY（精确原价仍以官网/用户覆盖为准）；
+ * - 在线刷新（启动后台，15s 超时、7 天节流、失败静默），**两个源并行、各管一批模型**：
+ *   ① **美国四家**（openai / anthropic / gemini / xai）走 LiteLLM 目录
+ *      （`litellmPricing.ts`，多镜像直连）：美国厂商本就 USD 计价，无归一损失，
+ *      且官方页在大陆全部不可直连；促销价不特殊处理，跟着上游更新走；
+ *   ② **国内厂商**走 models.dev（USD 归一价按快照汇率回标 CNY），**但只采信厂商
+ *      自己的条目**（`OFFICIAL_PRICING_PROVIDERS` 白名单：聚合/转售渠道与订阅套餐
+ *      一律不用，百炼只取 qwen、火山只取豆包 —— 费率估算只走厂商官方价）；
+ *   在线 USD 条目不覆盖同名内置 CNY 原价条目（精确原价仍以官网/用户覆盖为准）；
  * - 费用估算统一折算为 USD 汇总（CNY 条目按 settings.cnyRate 折算），
  *   渲染层再按设置里的「汇总币种」显示。
  *
@@ -29,6 +30,7 @@ import { inOffpeakAt } from '@shared/offpeakWindow';
 import { isModelVariantSuffix, stripGatewayPrefixOnce, stripModelVariantSuffix } from '@shared/modelName';
 import { log } from '../log/logger';
 import { writeJsonAtomic } from '../util/atomicFile';
+import { LITELLM_MIRRORS, litellmPricingEntries } from './litellmPricing';
 
 // ------------------------------------------------------------- 费率结构
 
@@ -491,10 +493,21 @@ export function refreshModelPricing(file: string): Promise<void> {
     const fetchedAt = cache?.fetchedAt;
     const stale = !usable || !Number.isFinite(fetchedAt) || Date.now() - fetchedAt! >= REFRESH_EVERY_MS;
     if (stale) {
-      const fresh = await fetchModelsDev().catch((err) => {
-        log.warn('usage', 'model pricing refresh failed, keeping cached/builtin table', { file }, err);
-        return undefined;
-      });
+      // **双源并行，各管一批模型**：美国四家走 LiteLLM（大陆可直连、USD 原生），
+      // 国内厂商走 models.dev 白名单。任一源失败只丢该源（另一源照常更新并落盘）；
+      // 两源都失败 → 保留旧缓存 / 内置表。合并顺序 = LiteLLM 优先（同 key 美国
+      // 模型以它为准），models.dev 只补空位（国内模型 + LiteLLM 缺的型号）。
+      const [litellm, modelsDev] = await Promise.all([
+        fetchLitellm().catch((err) => {
+          log.warn('usage', 'litellm pricing fetch failed', undefined, err);
+          return undefined;
+        }),
+        fetchModelsDev().catch((err) => {
+          log.warn('usage', 'models.dev pricing fetch failed', undefined, err);
+          return undefined;
+        }),
+      ]);
+      const fresh = mergeOnlineSources(litellm, modelsDev);
       if (fresh) {
         cache = { version: PRICING_CACHE_VERSION, fetchedAt: Date.now(), models: fresh };
         try {
@@ -504,7 +517,11 @@ export function refreshModelPricing(file: string): Promise<void> {
         } catch (err) {
           log.warn('usage', 'model pricing cache write failed', { file }, err);
         }
-        log.info('usage', 'model pricing refreshed from models.dev', { count: fresh.length });
+        log.info('usage', 'model pricing refreshed', {
+          litellm: litellm?.length ?? 0,
+          modelsDev: modelsDev?.length ?? 0,
+          total: fresh.length,
+        });
       }
     }
     // 空数组是**可信的当代缓存**（表达「在线表为空」），也要清表：留着上一轮的
@@ -540,7 +557,10 @@ export function refreshModelPricing(file: string): Promise<void> {
  *    `google-vertex-anthropic` 与各 `*-coding-plan` / `*-token-plan` 同理。
  *    cost 全 0 的行另有 `num()` 兜底跳过（0 视作无值）。
  *
- *  数组顺序即优先级（同 key 先到先得）：国内官方站先于国际官方站。 */
+ *  数组顺序即优先级（同 key 先到先得）：国内官方站先于国际官方站。
+ *  **美国四家的主力源是 LiteLLM**（`litellmPricing.ts`，可直连、USD 原生）；
+ *  这里的 openai / anthropic / google / xai 只作 LiteLLM 失败时的兜底
+ *  （合并时 LiteLLM 先入表，同 key 的 models.dev 行不会覆盖）。 */
 const OFFICIAL_PRICING_PROVIDERS: ReadonlyArray<{ id: string; models: RegExp }> = [
   { id: 'moonshotai-cn', models: /^kimi-/ },
   { id: 'moonshotai', models: /^kimi-/ },
@@ -570,10 +590,11 @@ const OFFICIAL_PRICING_PROVIDERS: ReadonlyArray<{ id: string; models: RegExp }> 
 
 /** 缓存格式代数：升级后旧缓存里的聚合渠道行必须作废（见 `refreshModelPricing`
  *  的降级分支），否则「只取官方费率」要等 7 天节流后再生效。
- *  **改白名单/家族正则时必须 +1**：代数是缓存失效的唯一开关，缓存里不存
- *  provider 出处，无法在加载时按新白名单二次过滤 —— 漏 bump 会让跑过旧版本
- *  的机器继续带着旧行最长 7 天。 */
-const PRICING_CACHE_VERSION = 3;
+ *  **改白名单/家族正则/在线源时必须 +1**：代数是缓存失效的唯一开关，缓存里不存
+ *  出处，无法在加载时按新规则二次过滤 —— 漏 bump 会让跑过旧版本的机器继续带着
+ *  旧行最长 7 天。
+ *  4 = 美国四家改由 LiteLLM 供价（旧代缓存里是美国 models.dev 行）。 */
+const PRICING_CACHE_VERSION = 4;
 
 /** models.dev 原始数据 → 采信条目（纯函数，导出供单测：白名单、家族过滤、
  *  去重顺序、国内原价折算全在这里，`fetchModelsDev` 只负责网络）。
@@ -632,6 +653,39 @@ export function modelsDevPricingEntries(
   }
   for (const [alias, { entry }] of aliasKeys) if (!out.has(alias)) out.set(alias, { ...entry, model: alias });
   return [...out.values()];
+}
+
+/** 合并两个在线源：`primary`（美国四家 / LiteLLM）优先，`secondary`（国内 /
+ *  models.dev）只补空位。两源都空 → undefined（调用侧保留旧缓存与内置表）。 */
+function mergeOnlineSources(
+  primary: PricingEntry[] | undefined,
+  secondary: PricingEntry[] | undefined,
+): PricingEntry[] | undefined {
+  const merged = new Map<string, PricingEntry>();
+  for (const e of primary ?? []) merged.set(e.model, e);
+  for (const e of secondary ?? []) if (!merged.has(e.model)) merged.set(e.model, e);
+  return merged.size ? [...merged.values()] : undefined;
+}
+
+/** 依次尝试 LiteLLM 镜像，返回第一个成功的条目集；全部失败返回 undefined。 */
+async function fetchLitellm(): Promise<PricingEntry[] | undefined> {
+  for (const url of LITELLM_MIRRORS) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
+    try {
+      const res = await fetch(url, { signal: ctrl.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as Record<string, Parameters<typeof litellmPricingEntries>[0][string]>;
+      const entries = litellmPricingEntries(data);
+      if (entries.length) return entries;
+      throw new Error('empty litellm table');
+    } catch (err) {
+      log.warn('usage', 'litellm mirror failed', { url: url.split('/')[2] }, err);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return undefined;
 }
 
 /** 拉取并归一 models.dev 文本模型费率（按 `OFFICIAL_PRICING_PROVIDERS` 白名单）；

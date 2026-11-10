@@ -1,5 +1,17 @@
 # 更新记录
 
+> 🆕 **2026-11-10 追加（费率真源分层收口 —— 美国四家改走 LiteLLM 直连目录 · 国内官网巡检报告模式 · 抓取永不写费率表，功能设计遗漏补齐 + 4 路红队收敛，详见 [index.md](index.md) 与 [04-features/04-16-usage-stats.md](04-features/04-16-usage-stats.md) 同日条目）**：用户先问「美国四家国内网络能直通吗（本机开 TUN 代理）」，再问「国内官网抓取，官网更新了我这就挂怎么办」。两问指向同一条边界：**费率真源必须按「谁定价谁提供」分层，且抓取永远不能成为计价路径上的故障点**。落地：
+> - **① 美国四家改走 LiteLLM（`src/main/usage/litellmPricing.ts` 新增）** —— 四家官方定价页国内直连全部不可达（Anthropic 302 到 `platform.claude.com` 后超时、OpenAI 403、Google 与 xAI 25s 超时）；LiteLLM 目录经 jsDelivr 可直连（3.5MB / 7.7s / 453KB/s，sha256 与经代理副本一致），美国厂商本就 USD 计价、无归一损失。按 `litellm_provider ∈ {openai, anthropic, gemini, xai}` + key 前缀校验，4,891 行收敛为 **219 条**；`*_above_<N>k_tokens` 映射 `contextTiers`；5 镜像按序回退。
+> - **② 双源并行 + 缓存代数 4** —— LiteLLM（美国）与 models.dev 白名单（国内）并行，LiteLLM 优先、models.dev 只补空位；单源失败只丢该源；两源都失败保留旧缓存/内置表；旧代缓存整份不认。
+> - **③ 促销价不特判（用户裁决）** —— 直接采用 LiteLLM 的「当前生效价」，不写进内置表（避免把促销价冻结成永久价），到期由上游跟进。
+> - **④ 国内官网巡检（报告模式）** —— `scripts/pricing-check.mjs` + 5 家解析器 + 三分审计 + 版本化报告。抓取只产报告、唯一写盘是报告文件；解析整源 all-or-nothing，失败 `stale` 沿用旧快照（全失败首跑也写报告）；火山豆包无内置基线 → 一等 `coverage-gap`；`findPricing` 前缀误配降级 catalog；`--selftest` 接进 `typecheck:web` + `ci-static`。
+> - **⑤ 红队收敛** —— 4 路红队 15 blocking，修 11 条（selftest 死断言、写盘白名单、假「不联网」、fixtures 模式、vendors 校验、`lastFreshAt`、契约 456 `cutText`、`--out` 目录、stale 沿用、bundle 残留、契约 202 编译期守卫）。
+> - **关键文件**：`src/main/usage/litellmPricing.ts`、`src/main/usage/pricing.ts`、`src/main/usage/pricingPages.ts`、`src/main/usage/pricingAudit.ts`、`src/shared/pricingCheck.ts`、`scripts/pricing-check.mjs`、`test/fixtures/pricing/`。
+> - **验证** —— 定向 **60 例全绿**；selftest OK 且改价副本必红（exit 1）；`run-gates pricing-check:selftest` 通过；`typecheck:node` 0 错误；真实抓取 5/5 fresh、drift 0；按契约 417 **未跑全量**。**待用户实测**：`npm run pricing:check` 报告 5/5 fresh、`pricing:check:selftest` OK。
+> - **行为口诀**：**「美国跟 LiteLLM，国内跟官网；抓取只出报告，失败沿用旧值，绝不写回费率表」**。
+>
+> 最后更新：2026-11-10（**费率真源分层收口** —— 美国走 LiteLLM · 双源并行 · 官网巡检报告模式 · 抓取不写费率表 · 红队 11 项收敛 · 定向 60 例全绿，待用户实测）
+
 > 🆕 **2026-11-10 追加（内置浏览器录制复核页输入框一体化卡片重构 —— 去除底栏冗余小字与顶部分隔线 · `rounded-modal` 大圆角卡片 · 底边距 `pb-5` 与主对话水平基准线像素级对齐 · 操作按钮内嵌底栏右下角 · 快捷键收敛至 Tooltip · 契约 234 留白设计收口，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-219-page-action-recording.md](04-features/04-219-page-action-recording.md) 同日条目）**：用户附截图反馈「内置浏览器录制页输入框也太丑了，底下那个小字去掉，圆角和输入框位置高度做成和主对话对齐的，输入框上方分隔线去掉，合理吗」—— 截图暴露多处设计割裂与排版缺陷：① 顶部拉了一条全宽实体横线（`border-t border-line/60`），破坏了弹层自然留白节奏；② 输入框为传统表单结构（小圆角 `rounded-lg`），操作按钮外挂在输入框下方；③ 底栏左侧挤压了一条又长又细碎的小字 `webRecordReviewHint`（“检查步骤、补充说明后可发送给 Agent…”），信息密度失衡且制造多余视觉噪音；④ 外层底边距仅 `py-2`（8px），而左侧主对话输入框离底 `pb-5`（20px），左右分栏时底边严重高低错位。核对确认属**功能设计遗漏与桌面端 UI 规范（契约 234 弹窗与悬浮卡片避免实体线、双端统一 Composer 悬浮卡片规范）收口**：
 > - **① 去除实体分割线与冗余提示小字（`src/renderer/src/components/WebRecordingReview.tsx`）** —— 移除输入卡片顶部的 `border-t border-line/60` 实体横线，步骤列表与输入区依靠留白平滑过渡；移除底栏占用空间的 `webRecordReviewHint` 冗长说明小字，`Ctrl+Enter` 发送快捷键提示收敛至「发送给 Agent」按钮的 `Tip` 悬浮气泡；归档状态文字仅在已归档会话下弱化显现。
 > - **② 一体化卡片容器与双端输入框规范对齐（`src/renderer/src/components/WebRecordingReview.tsx`）** —— 废除原裸 textarea 外挂按钮结构，重构为主对话与 `SideChatPanel` 同款的一体化卡片（`rounded-modal border border-line/70 bg-bg-input shadow-sm focus-within:border-accent/60 transition-colors`）。
