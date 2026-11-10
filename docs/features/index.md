@@ -1,5 +1,25 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-11-10 追加（手机端 Antigravity 设置样式一体化与账号池卡片排版重构 —— 引擎配置收归契约 53 Inset Grouped Card · 账号激活态香槟金微底 · 状态圆点指示 · 右对齐实体圆角卡片按钮 · 退出登录二次确认升维危险卡片，功能设计遗漏补齐，详见 [04-features/04-342-antigravity-acp-boundary.md](04-features/04-342-antigravity-acp-boundary.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附手机端截图反馈「手机端agy设置样式改好点啊」—— 截图暴露多处排版缺陷：①「额度耗尽自动切号」作为引擎配置孤立单挂一个卡片，与上方的默认模型/思考深度卡片断层割裂；② 账号池操作区在小屏下采用硬编码 `52px` 占位网格，导致「用于新会话」与「新会话当前使用」拉伸居中且无底色无边框，slot 1 缺失退出按钮时右侧留白空洞；③ 活跃账号无视觉卡片区分；④ 点击退出登录展开的二次确认面板为生硬灰底小盒，文字密集挤压，按钮灰暗粗糙。核对确认属**功能设计遗漏与移动端 UI 规范（契约 53 一体化分组卡片、契约 61 高危操作专区卡片）收口**：
+> - **① 引擎配置卡片一体化（`mobile/src/pages/SettingsPage.tsx`）** —— 将「额度耗尽自动切号（风险自担）」行并入引擎默认配置（默认模型、思考深度）同一 `SettingGroup` 内，内部由半透明微细线自然分割，彻底消除多余独立卡片。
+> - **② 账号列表层次重塑与实体圆角卡片按钮（`mobile/src/components/settings/AntigravityAccounts.tsx`）** —— 当前活跃账号赋予极淡香槟金微衬底（`bg-accent/[0.035]`）与呼吸原点；账号配置行前置健康状态圆点指示（就绪=绿、需登录=黄、受限/错误=红）；移除生硬的 `52px` 占位网格与空白 `<span />`，操作区重构为自适应右对齐布局；升级为实体圆角卡片按钮（当前使用=浅金微光底带勾、用于新会话=面板底胶囊按钮、退出登录=浅红警示衬底、登录=金色高光按钮）。
+> - **③ 退出登录二次确认面板升维（`mobile/src/components/settings/AntigravityAccounts.tsx`）** —— 废除暗灰挤压小方盒，升级为标准 `rounded-2xl border border-err/20 bg-err/[0.04]` 高级安全警示卡片；增设警示三角图标与标题，正文排版行距舒展（`text-ink-soft leading-relaxed`）；右下角对齐主次操作组（面板底「取消」按钮 + 醒目红色实心「确认退出」按钮，执行中展示白色 `BrandSpinner`）。
+> - **④ 登录表单卡片同步美化** —— 授权 URL 与授权码输入框全圆角高质感适配，复制按钮增设 Copy/Check 动态状态切换与反馈。
+> - **关键文件**：`mobile/src/pages/SettingsPage.tsx`、`mobile/src/components/settings/AntigravityAccounts.tsx`、`mobile/src/components/settings/AntigravityAccounts.test.tsx`。
+> - **验证** —— 定向运行 `npx vitest run mobile/src/components/settings/AntigravityAccounts.test.tsx mobile/src/pages/SettingsPage.engineDefaults.test.tsx` → **2 文件 / 38 例全绿**；`npm run typecheck:mobile` 0 错误；`npm run typecheck:node` 0 错误；`node scripts/scope-guard.mjs` 检查通过；按契约 417 **未跑全量**。**待用户实测**：手机端打开「设置」→「引擎」→「Antigravity」，检查默认模型/思考深度/自动切号是否在同一卡片，核对账号列表状态圆点、当前活跃账号金色微底与右对齐实体按钮，点击「退出登录」验证展开的危险警示卡片与操作对。
+> - **行为口诀**：**「引擎配置合一卡，活跃槽位带金光；右对齐实体按钮，危险退出显红章」**。
+>
+> 最后更新：2026-11-10（**手机端 Antigravity 设置样式一体化与账号池卡片排版重构** —— 契约 53 一体化卡片 · 活跃账号金色微底 · 右对齐实体按钮 · 退出确认升维安全卡片 · 定向 38 例全绿，待用户实测）
+
+> 🆕 **2026-11-10 追加（桌面端 TopRails 废除 18px 独立内缩 · 回归与正文全列 16px 视觉切点绝对同轴对齐 —— 根除正文边缘/卡片/过程分隔线向外悬空突出 1~2px 缺陷 · 共享几何收敛 · 契约 514 修订，功能设计收口，详见 [04-features/04-04-composer.md](04-features/04-04-composer.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户实机报障附图「正文右侧边缘好像比 rail 右侧边缘突出 1-2px？我怎么感觉左侧突出 1px 右侧突出 2px 呢，那条线是正文最左最右的端点吗？处理好」。排查确认属**功能设计收口**：2026-11-05 曾为贴合输入框圆角，单方面将 TopRails 额外内缩 2px（`mx-[18px]`），打破了全列统一的 16px 视觉切点单一真源；正文内容列（`CHAT_CONTENT_COLUMN = 'mx-auto w-full max-w-3xl px-4'`）、工具卡/文件卡、过程折叠分隔线（`WorkedRow` 下方的 `border-t`）宽度均为 736px，而下方 TopRails 仅 732px，在上下两端各外突 2px（高 DPI 160% 缩放下实测突出 3 物理像素），且右侧平直端点与 rail 圆角收弧叠加产生明显悬空感。落地两项收口：
+> - **① 共享几何收敛（`src/renderer/src/components/chatColumnLayout.ts`）** —— 废除 TopRails 独立额外内缩：`COMPOSER_TOP_RAILS_EXTRA_INSET_PX = 0`，`COMPOSER_TOP_RAILS_MX` 恢复为 `'mx-4'`（16px）；正文内容列、过程折叠行分隔线、卡片外框、审批提问列与 TopRails（待办/变更条）全链路彻底实现 0px 偏差绝对垂直同轴平齐（736px 净宽）。
+> - **② 契约与对齐回归（`docs/agents/ui.md` 契约 514 & `ChatColumnAlign.test.tsx`）** —— 契约 514 修订为「桌面端 TopRails 与正文全列 16px 视觉切点绝对同轴对齐契约」，单测 4 场景全部断言 `topRails` 左右边界与内容区外基准 `outerStraight` 绝对 0 偏差对齐。
+> - **关键文件**：`src/renderer/src/components/chatColumnLayout.ts`、`src/renderer/src/components/ChatColumnAlign.test.tsx`、`docs/agents/ui.md`（契约 514）。
+> - **验证** —— 定向运行 `npx vitest run src/renderer/src/components/ChatColumnAlign.test.tsx` → **4 例全绿**（长/短/过渡/窄列四象限 0px 残差）；`node scripts/agents-md.mjs sync && node scripts/agents-md.mjs check && node scripts/contract-verify.mjs` 全绿；按契约 417 **未跑全量**。**待用户实测**：打开包含变更条或待办条的会话，观察正文卡片与 Worked for 分隔线两端，与下方 TopRails 左右竖线垂直平齐，不再有任何 1~2px 突出或悬空感。
+> - **行为口诀**：**「全列统一十六切点，行条不搞独立内收；正文分隔同轴落，左右平齐无悬空」**。
+>
+> 最后更新：2026-11-10（**桌面端 TopRails 回归与正文 16px 视觉切点绝对同轴对齐** —— 废除 18px 独立内缩 · 根除正文边缘/分隔线外突 · 契约 514 修订 · 定向 4 例全绿，待用户实测）
+
 > 🆕 **2026-11-10 追加（Kimi 2.5 上下文占用实时刷新 —— 扁平 `type:'usage'` 帧接入 · 步级测量即时推进 `turn.ended.contextUsed` · 压缩后水位回灌 · 子代理帧隔离，功能设计遗漏补齐，详见 [04-features/04-26-kimi-kap.md](04-features/04-26-kimi-kap.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附手机端截图反馈「Kimi 引擎还是不更新上下文占用，这个对话的上下文明显比这个多了」—— 占用卡停在 `8%（79.3k / 1.05M）`，而该会话真实上下文约 `439.9k`。核对确认属**功能设计遗漏**：KAP 2.5 把上下文水位改为无 `payload` 包装的顶层扁平 `type:'usage'` WS 帧，同时删除了 `GET /sessions/{id}/status` 与 transcript `meta.merge`；适配器 `onWsMessage` 只透传 `msg.payload` 且无 `type === 'usage'` 分支，新帧被静默丢弃，旧的两条水位通道在 2.5 下全部失效，`79.3k` 只是 fork 交接种子 `branchSeedTokens` 一直未被真实读数替换。落地：
 > - **① 统一归一（`src/main/engine/kimi/kapCommon.ts`）** —— 新增 `resolveKapContextUpdate`，收敛 `usage-frame` / `step` / `compaction` / `agent-status` / `status` 五种来源；扁平 usage 帧只认主 agent（子代理 `agent-0` 等帧丢弃，防污染主会话环）；`subscribe_v2` 首帧 `context_tokens:0` 只记窗口不发射 `used:0`（防冲掉交接种子）；窗口按 `lastCtx.size` → 模型目录 `maxContextSize` 回退；同值帧去重。
 > - **② 适配器接线（`src/main/engine/kimi/KimiKapAdapter.ts`）** —— `onWsMessage` 把原始帧传入 `onV2SessionEvent` 并处理 `type === 'usage'`；`turn.step.completed` 按四桶之和即时推进水位（wire 上先于 `turn.ended`，`contextUsed` / `contextMax` 不再滞后）；`compaction.completed` 用 `tokensAfter` 回灌；`onAgentStatus` / `refreshStatus` 同源归一。
