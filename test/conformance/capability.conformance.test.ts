@@ -131,7 +131,7 @@ interface Probe {
   dispose(): Promise<void>;
 }
 
-function makeClaude(): Probe {
+function makeClaude(): Probe & { adapter: ClaudeAdapter } {
   const events: EngineEvent[] = [];
   const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
   const as = adapter as unknown as {
@@ -141,6 +141,7 @@ function makeClaude(): Probe {
   };
   return {
     events,
+    adapter,
     // manual 压缩路径要求 `compactPromptActive`（compact() 置位；auto-compact
     // 在普通回合内发生时不置位）。本包要断言的是 **manual** 口径，故这里置位。
     feed: (frame) => {
@@ -271,15 +272,16 @@ function makeOmp(reply?: (cmd: Json) => Json): {
   return { events, as, adapter, transport };
 }
 
-function makeOpencode(): Probe {
+function makeOpencode(spontaneous = false): Probe {
   const events: EngineEvent[] = [];
   const adapter = new OpencodeAdapter({ cwd: '.', modelId: 'zen/gpt-5' }, {} as never, {} as never, (e) => events.push(e));
   const as = adapter as unknown as { sessionID: string; turnDone?: () => void; turnStartedAt: number };
   as.sessionID = 's1';
-  // 本包的 opencode 探针钉的都是**回合内**语义（逐步用量入账、后台派发计数）——
-  // v2 起这些路径都要求「有在途回合」（无回合时逐步 / 子代理用量按契约丢弃）。
-  as.turnDone = () => undefined;
-  as.turnStartedAt = Date.now();
+  // 既有探针钉的是回合内语义；turnEnvelope 则必须保持无宿主 prompt 的空闲前提。
+  if (!spontaneous) {
+    as.turnDone = () => undefined;
+    as.turnStartedAt = Date.now();
+  }
   return {
     events,
     // v2 信封：`{type, data}`，会话键在 `data.sessionID`。
@@ -1317,5 +1319,135 @@ describe('conformance · 计划文档（plan.document 归一）', () => {
   it('★ 变异自检：计划文本被当普通正文投递（无 plan.document）必须判红', () => {
     const events: EngineEvent[] = [{ type: 'text.delta', turnId: 1, text: '# 计划' }];
     expect(of(events, 'plan.document')).toEqual([]);
+  });
+});
+
+
+// ================================================================ 面 7：回合包络
+
+/**
+ * fixture 出处：opencode → `OpencodeAdapter.test.ts`「自起接续回合全链路」；
+ * omp → `omp/pitfallAnchors.test.ts`「没有 prompt_result 的自发回合」；
+ * claude → `ClaudeAdapter.test.ts`「注入回合：空闲 init 起独立回合」；
+ * codex/kimi/dsh/pi → 各自适配器已证实的 turn.started / turnStart / agent_start 帧形。
+ */
+describe('conformance · 回合包络（引擎自起回合的 running 与背景收尾）', () => {
+  function expectEnvelope(events: EngineEvent[], backgroundKind: 'task' | 'compact' | 'goal-idle'): void {
+    const started = of(events, 'turn.started');
+    const running = of(events, 'session.status').filter((event) => event.status === 'running');
+    const ended = of(events, 'turn.ended');
+    expect(started).toHaveLength(1);
+    expect(running).toHaveLength(1);
+    expect(events.indexOf(running[0]!)).toBeGreaterThan(events.indexOf(started[0]!));
+    expect(ended).toHaveLength(1);
+    expect(ended[0]).toMatchObject({ turnId: started[0]!.turnId, stopReason: 'background', backgroundKind });
+    expect(ended[0]!.backgroundPending ?? false).toBe(false);
+  }
+
+  function expectNoEnvelope(events: EngineEvent[]): void {
+    expect(of(events, 'turn.started')).toHaveLength(0);
+    expect(of(events, 'session.status').filter((event) => event.status === 'running')).toHaveLength(0);
+    expect(of(events, 'turn.ended')).toHaveLength(0);
+  }
+
+  it('kimi：空闲 turn.started 自起 bgTurn，收尾 background/goal-idle 且不挂起', async () => {
+    const p = makeKimi();
+    p.feed({ __type: 'turn.started', __payload: { turnId: 41 } });
+    p.feed({ __type: 'turn.ended', __payload: { turnId: 41, reason: 'completed' } });
+    expectEnvelope(p.events, 'goal-idle');
+    await p.dispose();
+  });
+
+  it('codex：父线程 turn/started 自起 background 回合，turn/completed 完整收尾', async () => {
+    const p = makeCodex();
+    p.feed({ __method: 'turn/started', __params: { threadId: 'thread-1', turn: { id: 'engine-bg-1' } } });
+    p.feed({ __method: 'turn/completed', __params: { threadId: 'thread-1', turn: { id: 'engine-bg-1', status: 'completed' } } });
+    expectEnvelope(p.events, 'goal-idle');
+    await p.dispose();
+  });
+
+  it('opencode：session.execution.started 自起回合，execution.succeeded 以 background/task 收尾', async () => {
+    const p = makeOpencode(true);
+    p.feed({ type: 'session.execution.started', data: {} });
+    p.feed({ type: 'session.execution.succeeded', data: {} });
+    expectEnvelope(p.events, 'task');
+    await p.dispose();
+  });
+
+  it('omp：空闲 agent_start 自起 host=false 回合，session_settled 以 background/task 收尾', async () => {
+    const p = makeOmp();
+    p.as.handleFrame({ type: 'agent_start' });
+    p.as.handleFrame({ type: 'agent_end', isTerminal: true, awaitingAsyncWork: false });
+    p.as.handleFrame({ type: 'session_settled' });
+    expectEnvelope(p.events, 'task');
+    await p.adapter.dispose();
+  });
+
+  it('claude：空闲 system/init 认领注入回合，result 以 background/task 收尾', async () => {
+    const p = makeClaude();
+    (p.adapter as unknown as { turnId: number }).turnId = 1;
+    p.feed({ type: 'system', subtype: 'init', session_id: 'sess-1', tools: [] });
+    p.feed({ type: 'result', subtype: 'success', is_error: false, usage: {} });
+    expectEnvelope(p.events, 'task');
+    await p.dispose();
+  });
+
+  it('dsh：无宿主 prompt 的 turnStart 自起回合，turnEnd 以 background/task 收尾', async () => {
+    const p = makeDsh();
+    p.feed({ kind: 'turnStart', sessionId: 'ses1', turn: 1 });
+    p.feed({ kind: 'turnEnd', sessionId: 'ses1', turn: 1, reason: 'completed' });
+    expectEnvelope(p.events, 'task');
+    await p.dispose();
+  });
+
+  it('pi：空闲 agent_start 自起回合，agent_settled 以 background/task 收尾', async () => {
+    const p = makePi();
+    await p.ready;
+    p.events.length = 0;
+    p.feed({ type: 'agent_start' });
+    p.feed({ type: 'agent_settled', aborted: false });
+    expectEnvelope(p.events, 'task');
+    await p.dispose();
+  });
+
+  it('qoder：负锚点——空闲 session/update 不合成 turn.started/running/background 收尾', async () => {
+    const p = makeQoder();
+    await p.ready;
+    p.events.length = 0;
+    p.feed({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'orphan' } });
+    expectNoEnvelope(p.events);
+    await p.dispose();
+  });
+
+  it('antigravity：负锚点——空闲 session/update 不合成 turn.started/running/background 收尾', async () => {
+    const h = createAntigravityHarness({ promptHandler: `result(message.id, { stopReason: 'end_turn' });` });
+    try {
+      const as = h.adapter as unknown as { onSessionUpdate: (params: unknown) => void };
+      as.onSessionUpdate({
+        sessionId: '',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'orphan' } },
+      });
+      expectNoEnvelope(h.events);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('★ 声明 native 的引擎必须都在本面覆盖', () => {
+    const covered: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi', 'antigravity'];
+    assertFaceCoverage('turnEnvelope', covered);
+    const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].turnEnvelope.state === 'unsupported');
+    expect([...new Set([...covered, ...unsupported])].sort()).toEqual([...ENGINES].sort());
+  });
+
+  it('★ 声明 unsupported 的引擎必须过负锚点（无自起回合包络）', () => {
+    const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].turnEnvelope.state === 'unsupported');
+    expect(unsupported.sort()).toEqual(['qoder']);
+  });
+
+  it('★ 变异自检：只有内容帧而没有包络不得算 native 覆盖', () => {
+    const events: EngineEvent[] = [{ type: 'text.delta', turnId: 0, text: 'orphan' }];
+    expectNoEnvelope(events);
+    expect(of(events, 'turn.started')).not.toHaveLength(1);
   });
 });

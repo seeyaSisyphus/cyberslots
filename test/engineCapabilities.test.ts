@@ -428,6 +428,11 @@ describe('engineCapabilities · native 集钉板（表改动即红，强制复�
     expect(nativesOf('goalLiveEdit')).toEqual(['codex']);
   });
 
+  it('★ turnEnvelope native = 八家（antigravity 由适配器接管自起内容帧合成回合）；ACP 无独立回合边界的 qoder 不硬标', () => {
+    expect(nativesOf('turnEnvelope')).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'omp', 'opencode', 'pi']);
+    expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].turnEnvelope.state === 'unsupported').sort()).toEqual(['qoder']);
+  });
+
   it('★ nativeSlashCommand native = {dsh, opencode, pi}', () => {
     // Pi：prompt 在发送前展开 prompt 模板与 `/skill:` 技能命令（1.4.0
     // docs/rpc-commands.md#prompt 的 Input expansion）→ 原生命令回合成立。

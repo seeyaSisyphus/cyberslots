@@ -13,7 +13,7 @@
 | 4.9 定时任务（Cron） | [04-09-cron.md](04-09-cron.md) |
 | 4.10 设置（全页，按类别分栏） | [04-10-settings.md](04-10-settings.md) |
 | 4.11 主题与窗口 | [04-11-theme-window.md](04-11-theme-window.md) |
-| 4.12 引擎层 | [04-12-engine-layer.md](04-12-engine-layer.md) |
+| 4.12 引擎层（含 2026-11-10 `turnEnvelope` 自起回合能力面） | [04-12-engine-layer.md](04-12-engine-layer.md) |
 | 4.13 打包与分发（NSIS 安装包 + 免安装 zip，PE 品牌版本资源注入 · 产物完整性双闸口：破坏性步骤前置占用探测 + asarUnpack 判据 · 契约 340 · 桌面-only 构建剖面 `--profile=desktop-only`（跳过移动端构建与中继依赖安装）） | [04-13-packaging.md](04-13-packaging.md) |
 | 4.14 opencode 引擎（第三引擎，HTTP + SSE） | [04-14-opencode.md](04-14-opencode.md) |
 | 4.15 回合导航刻度条（TurnRail） | [04-15-turn-rail.md](04-15-turn-rail.md) |

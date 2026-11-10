@@ -221,6 +221,21 @@ describe('锚点 · kimi', () => {
     await adapter.dispose();
   });
 
+  it('kimi.turnEnvelope：空闲 turn.started 自起 bgTurn，turn.ended 以 background/goal-idle 收尾', async () => {
+    const { adapter, as, events } = kimi();
+    as.onEvent('turn.started', { turnId: 11 });
+    expect(of(events, 'turn.started')).toHaveLength(1);
+    expect(of(events, 'session.status').map((e) => e.status)).toEqual(['running']);
+    as.onEvent('turn.ended', { turnId: 11, reason: 'completed' });
+    expect(of(events, 'turn.ended')[0]).toMatchObject({
+      stopReason: 'background',
+      backgroundKind: 'goal-idle',
+      backgroundPending: false,
+    });
+    expect(of(events, 'session.status').at(-1)?.status).toBe('idle');
+    await adapter.dispose();
+  });
+
   it('kimi.askUserForm：审批请求出 permission.request 卡', async () => {
     const { adapter, as, events } = kimi();
     as.surfaceApproval({ approval_id: 'ap-2', tool_name: 'Bash', action: 'command' });
@@ -368,6 +383,23 @@ describe('锚点 · codex', () => {
       tokenUsage: { total: { inputTokens: 12_000, cachedInputTokens: 1000, outputTokens: 1200 }, last: { inputTokens: 3000, cachedInputTokens: 0, outputTokens: 300, totalTokens: 3300 }, modelContextWindow: 200000 },
     });
     expect(adapter.snapshotInFlightUsage()).not.toBeNull();
+    await adapter.dispose();
+  });
+
+  it('codex.turnEnvelope：父线程 turn/started 自起 background 回合并完整收尾', async () => {
+    const { adapter, as, events } = codex();
+    as.threadId = 'thread-parent';
+    as.onNotification('turn/started', { threadId: 'thread-parent', turn: { id: 'bg-1' } });
+    expect(of(events, 'turn.started').map((e) => e.turnId)).toEqual([2]);
+    expect(of(events, 'session.status').map((e) => e.status)).toEqual(['running']);
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'bg-1', status: 'completed' } });
+    expect(of(events, 'turn.ended')[0]).toMatchObject({
+      turnId: 2,
+      stopReason: 'background',
+      backgroundKind: 'goal-idle',
+      backgroundPending: false,
+    });
+    expect(of(events, 'session.status').at(-1)?.status).toBe('idle');
     await adapter.dispose();
   });
 
@@ -559,6 +591,23 @@ describe('锚点 · opencode', () => {
     as.onSse(ocSse('session.step.ended', { tokens: { input: 100, output: 10, reasoning: 5, cache: { read: 20, write: 0 } } }));
     expect(adapter.snapshotInFlightUsage()).not.toBeNull();
     internals.turnDone = undefined;
+    await adapter.dispose();
+  });
+
+  it('opencode.turnEnvelope：session.execution.started 自起回合并以 background/task 收尾', async () => {
+    const { adapter, as, events } = opencode();
+    as.onSse(ocSse('session.execution.started'));
+    expect(of(events, 'turn.started').map((e) => e.turnId)).toEqual([1]);
+    expect(of(events, 'session.status').map((e) => e.status)).toEqual(['running']);
+    as.onSse(ocSse('session.text.delta', { assistantMessageID: 'm1', ordinal: 0, delta: '子代理结果' }));
+    expect(of(events, 'text.delta')).toMatchObject([{ turnId: 1, text: '子代理结果' }]);
+    as.onSse(ocSse('session.execution.succeeded'));
+    expect(of(events, 'turn.ended')[0]).toMatchObject({
+      turnId: 1,
+      stopReason: 'background',
+      backgroundKind: 'task',
+      backgroundPending: false,
+    });
     await adapter.dispose();
   });
 
@@ -795,6 +844,32 @@ describe('锚点 · claude', () => {
     await adapter.dispose();
   });
 
+  it('claude.turnEnvelope：空闲 system/init 认领注入回合并以 background/task 收尾', async () => {
+    const { adapter, as, events } = claude();
+    // 已收尾的历史回合提供 turnId>0 前提；注入回合开始时不得再有 promptActive。
+    const prior = adapter as unknown as { promptActive: boolean; turnDone?: () => void; turnId: number };
+    prior.promptActive = true;
+    prior.turnId = 1;
+    prior.turnDone = () => {
+      prior.turnDone = undefined;
+      prior.promptActive = false;
+    };
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+    events.length = 0;
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's-1', model: 'm' }));
+    expect(of(events, 'turn.started').map((e) => e.turnId)).toEqual([2]);
+    expect(of(events, 'session.status').map((e) => e.status)).toEqual(['running']);
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+    expect(of(events, 'turn.ended')[0]).toMatchObject({
+      turnId: 2,
+      stopReason: 'background',
+      backgroundKind: 'task',
+      backgroundPending: false,
+    });
+    expect(of(events, 'session.status').at(-1)?.status).toBe('idle');
+    await adapter.dispose();
+  });
+
   it('claude.askUserForm：AskUserQuestion 出 permission.request 提问卡', async () => {
     const { adapter, as, events } = claude();
     as.handleLine(
@@ -945,6 +1020,22 @@ describe('锚点 · dsh', () => {
   it('dsh.contextWindowPush：setContextWindow 可下发（方法存在）', async () => {
     const { adapter } = dsh();
     expect(() => adapter.setContextWindow?.(1000)).not.toThrow();
+    await adapter.dispose();
+  });
+
+  it('dsh.turnEnvelope：无宿主 prompt 的 turnStart 自起回合并完整收尾', async () => {
+    const { adapter, as, events } = dsh();
+    as.onEvent({ kind: 'turnStart', sessionId: 'ses1', turn: 1 });
+    expect(of(events, 'turn.started').map((e) => e.turnId)).toEqual([1]);
+    expect(of(events, 'session.status').map((e) => e.status)).toEqual(['running']);
+    as.onEvent({ kind: 'turnEnd', sessionId: 'ses1', turn: 1, reason: 'completed' });
+    expect(of(events, 'turn.ended')[0]).toMatchObject({
+      turnId: 1,
+      stopReason: 'background',
+      backgroundKind: 'task',
+      backgroundPending: false,
+    });
+    expect(of(events, 'session.status').at(-1)?.status).toBe('idle');
     await adapter.dispose();
   });
 
@@ -1507,6 +1598,25 @@ describe('锚点 · omp（RPC 壳 --mode rpc-ui，oh-my-pi 唯一接入形态）
     await adapter.dispose();
   });
 
+  it('omp.turnEnvelope：空闲 agent_start 自起 host=false 回合并由 session_settled 收尾', async () => {
+    const { adapter, as, events, requests } = omp();
+    as.handleFrame({ type: 'agent_start' });
+    expect(of(events, 'turn.started').map((e) => e.turnId)).toEqual([1]);
+    expect(of(events, 'session.status').map((e) => e.status)).toEqual(['running']);
+    expect(requests.some((r) => r.type === 'prompt')).toBe(false);
+    as.handleFrame({ type: 'agent_end', isTerminal: true, awaitingAsyncWork: false });
+    as.handleFrame({ type: 'session_settled' });
+    expect(of(events, 'turn.ended')[0]).toMatchObject({
+      turnId: 1,
+      stopReason: 'background',
+      backgroundKind: 'task',
+    });
+    // RPC 账本干净时缺省 backgroundPending；缺省与 false 都归一为「无挂起」。
+    expect(of(events, 'turn.ended')[0]?.backgroundPending ?? false).toBe(false);
+    expect(of(events, 'session.status').at(-1)?.status).toBe('idle');
+    await adapter.dispose();
+  });
+
   it('omp.backgroundLedger：异步作业与 agent_end{awaitingAsyncWork} 广播 background.status started', async () => {
     const { adapter, as, events } = omp();
     as.handleFrame({ type: 'agent_end', isTerminal: false, awaitingAsyncWork: true });
@@ -1769,6 +1879,23 @@ describe('capability anchors · pi（1.4.0 原生面）', () => {
     await adapter.dispose();
   });
 
+  it('pi.turnEnvelope：空闲 agent_start 自起回合并由 agent_settled 以 background/task 收尾', async () => {
+    const { adapter, channel, events, start } = pi();
+    await start();
+    events.length = 0;
+    channel.emit({ type: 'agent_start' });
+    expect(of(events, 'turn.started').map((e) => e.turnId)).toEqual([1]);
+    expect(of(events, 'session.status').map((e) => e.status)).toEqual(['running']);
+    channel.emit({ type: 'agent_settled', aborted: false });
+    expect(of(events, 'turn.ended')[0]).toMatchObject({
+      turnId: 1,
+      stopReason: 'background',
+      backgroundKind: 'task',
+    });
+    expect(of(events, 'session.status').at(-1)?.status).toBe('idle');
+    await adapter.dispose();
+  });
+
   it('pi.askUserForm：extension_ui_request 的 select/confirm/input/editor 归一为 permission.request', async () => {
     const { adapter, channel, events, start } = pi();
     await start();
@@ -1907,6 +2034,26 @@ describe('锚点 · antigravity（ACP）', () => {
     await h.adapter.start();
     h.adapter.setContextWindow(200_000);
     expect(of(h.events, 'usage.update').at(-1)).toMatchObject({ size: 200_000 });
+  });
+
+  it('antigravity.turnEnvelope：prompt 结束后 agy 被后台任务唤醒的自起内容帧接管为合成回合，静默收尾 background/task', async () => {
+    const h = agy({
+      adapter: { selfResumedQuietMs: 40 },
+      promptHandler: `
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'RESUMED' } }), 10);
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('run in background');
+    h.events.length = 0;
+    // 无 session/prompt 在途：内容帧自起回合（running 先于正文），静默窗口后以 background/task 收尾。
+    await waitFor(() => of(h.events, 'turn.ended').length === 1);
+    const started = of(h.events, 'turn.started');
+    expect(started).toHaveLength(1);
+    expect(of(h.events, 'text.delta')).toMatchObject([{ turnId: started[0]!.turnId, text: 'RESUMED' }]);
+    expect(of(h.events, 'session.status').filter((e) => e.status === 'running')).toHaveLength(1);
+    expect(of(h.events, 'turn.ended')[0]).toMatchObject({ turnId: started[0]!.turnId, stopReason: 'background', backgroundKind: 'task', backgroundPending: false });
   });
 
   it('antigravity.askUserForm：ACP elicitation 逐问出 permission.request 卡', async () => {
@@ -2186,6 +2333,25 @@ describe('锚点 · qoder（ACP）', () => {
     await adapter.dispose();
   });
 
+  it('qoder.turnEnvelope 负锚点：空闲 session/update 不产 turn.started/running/background 收尾', async () => {
+    const { adapter, events, channel } = qoder();
+    await adapter.start();
+    events.length = 0;
+    channel().push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'qoder-1',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ORPHAN' } },
+      },
+    });
+    expect(of(events, 'text.delta')).toMatchObject([{ turnId: 0, text: 'ORPHAN' }]);
+    expect(of(events, 'turn.started')).toHaveLength(0);
+    expect(of(events, 'session.status').some((e) => e.status === 'running')).toBe(false);
+    expect(of(events, 'turn.ended').some((e) => e.stopReason === 'background')).toBe(false);
+    await adapter.dispose();
+  });
+
   it('qoder.usageMetering：PromptResponse.usage 归一为 turn.ended 用量', async () => {
     const { adapter, events } = qoder();
     await adapter.start();
@@ -2260,6 +2426,4 @@ describe('锚点 · qoder（ACP）', () => {
     expect(card?.content?.taskPrompt).toBe('找出登录入口');
     await adapter.dispose();
   });
-
-
 });

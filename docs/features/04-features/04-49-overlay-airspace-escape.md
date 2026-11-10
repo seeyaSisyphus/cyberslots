@@ -271,6 +271,6 @@ return (
 - **提示范围收口**：仅 `overlay` 与真实相交的 `popover` 显示；`view` 整页视图与面板自身复核 / 报错复核层（`web.review`）不重复显示，避免已有完整内容的覆盖层再叠一层说明。窗口态浮层原有的右下角全局提示保持不变，本次新增的是网页占位区的就地说明。
 - **回归锚点（`src/renderer/src/components/WebBrowserPanel.airspace.test.tsx`）**：覆盖 overlay / popover 登记时状态层出现且含居中、不拦截操作类名，注销后移除；同时钉住 `view` 与 `web.review` 不显示提示。新用例已先在旧实现上验证转红，再于实现后转绿。
 
-**验证**：定向 `npx vitest run src/renderer/src/components/WebBrowserPanel.airspace.test.tsx src/renderer/src/components/AirspaceMigration.test.tsx src/renderer/src/components/OverlaySurface.test.tsx src/renderer/src/components/PopoverSurface.test.tsx` → **4 文件 / 40 例全绿**；`typecheck:node` / `typecheck:web` / `typecheck:tests` 通过；完整 `npm run typecheck` 被共享工作树中任务外的 `src/shared/engineCapabilities.ts` `turnEnvelope` 缺项阻断；按契约 417 **未跑全量**。**待用户实测**：打开内置网页 → 触发覆盖网页的浮层或相交下拉 → 背景中央出现说明；关闭浮层后说明消失、网页恢复。
+**验证**：定向 `npx vitest run src/renderer/src/components/WebBrowserPanel.airspace.test.tsx src/renderer/src/components/AirspaceMigration.test.tsx src/renderer/src/components/OverlaySurface.test.tsx src/renderer/src/components/PopoverSurface.test.tsx` → **4 文件 / 40 例全绿**；`typecheck:node` / `typecheck:web` / `typecheck:tests` 通过；当时完整 `npm run typecheck` 被共享工作树中任务外的 `src/shared/engineCapabilities.ts` `turnEnvelope` 缺项阻断，该缺项已于 2026-11-10 补齐；按契约 417 **未跑全量**。**待用户实测**：打开内置网页 → 触发覆盖网页的浮层或相交下拉 → 背景中央出现说明；关闭浮层后说明消失、网页恢复。
 
 > [← 返回总览](../index.md)
