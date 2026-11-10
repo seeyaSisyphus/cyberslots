@@ -14,16 +14,14 @@
  */
 
 import { useState } from 'react';
-import { ChevronRight, ShieldAlert } from 'lucide-react';
+import { ShieldAlert } from 'lucide-react';
 
 import type { ShadowRefusal } from '@shared/types';
 import { shadowRefusalRender, shadowRefusalSignature } from '@shared/shadowGitNotice';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { CollapsibleGroup } from './CollapsibleGroup';
-import { RailDismissButton } from './RailDismissButton';
-import { RAIL_HEADER_BTN, RAIL_HEADER_ROW, RAIL_HINT_AFTER_LEAD_ICON } from './railLayout';
-import { Tip } from './Tip';
+import { RailChevron, RailHeaderButton, RailHeaderRow, RailHint, RailLeadIcon, RailTrail } from './railRow';
 
 export default function ShadowGitRail({ sessionId, refusal }: { sessionId: string; refusal: ShadowRefusal }): JSX.Element | null {
   const t = useT();
@@ -35,26 +33,21 @@ export default function ShadowGitRail({ sessionId, refusal }: { sessionId: strin
   const { key, hintKey, params } = shadowRefusalRender(refusal);
 
   return (
-    <div className="group border-b border-line bg-bg-panel/60">
-      <div className={RAIL_HEADER_ROW}>
-        <button onClick={() => setOpen(!open)} className={RAIL_HEADER_BTN}>
-          <ChevronRight size={12} className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`} />
-          <span className="shrink-0 self-center text-warn">
-            <ShieldAlert size={12} />
-          </span>
+    <div className="border-b border-line bg-bg-panel/60">
+      <RailHeaderRow dismiss={{ label: t('shadowRefusalDismissHint'), onClick: () => dismiss(sessionId, signature) }}>
+        <RailHeaderButton onClick={() => setOpen(!open)} expanded={open}>
+          <RailLeadIcon tone="text-warn">
+            <ShieldAlert size={13} strokeWidth={2} />
+          </RailLeadIcon>
           <span data-rail-title className="min-w-0 truncate font-medium text-ink">{t(key, params)}</span>
           <span className="flex-1" />
-        </button>
-        <Tip content={t('shadowRefusalDismissHint')}>
-          <RailDismissButton
-            label={t('shadowRefusalDismissHint')}
-            onClick={() => dismiss(sessionId, signature)}
-            className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-          />
-        </Tip>
-      </div>
+          <RailTrail>
+            <RailChevron expanded={open} />
+          </RailTrail>
+        </RailHeaderButton>
+      </RailHeaderRow>
       <CollapsibleGroup expanded={open}>
-        <div data-rail-hint className={`pb-2 ${RAIL_HINT_AFTER_LEAD_ICON} pr-3 text-[11.5px] leading-5 text-ink-faint`}>{t(hintKey)}</div>
+        <RailHint className="pb-2 text-[11.5px] leading-5 text-ink-faint">{t(hintKey)}</RailHint>
       </CollapsibleGroup>
     </div>
   );

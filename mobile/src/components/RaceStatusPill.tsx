@@ -11,7 +11,7 @@ import { ArrowLeft, ArrowUpRight, Eye, MessageSquarePlus } from 'lucide-react';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { EngineIcon } from './EngineIcon';
-import { RailShell } from './RailRow';
+import { RailChevron, RailIconSlot, RailRow, RailRowButton, RailShell } from './RailRow';
 import { BrandSpinner } from './BrandSpinner';
 import { PlanetOrbit } from './PlanetOrbit';
 import RaceArtifactSheet from './RaceArtifactSheet';
@@ -556,18 +556,16 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
 
   return (
     <RailShell separator={separator}>
-      <div className="flex items-center gap-1.5 px-3 py-1.5 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-        <button
-          type="button"
-          onClick={handleRowClick}
-          aria-expanded={open}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left"
-        >
-          <RaceHorseOrbitIcon
-            running={tone === 'running' && !race.interrupted}
-            tone={tone}
-            interrupted={!!race.interrupted}
-          />
+      <RailRow style={{ color: 'var(--ink-faint)' }}>
+        <RailRowButton variant="bare" onClick={handleRowClick} expanded={open}>
+          {/* 行首唯一 20px 图标槽（与其它行条同轴）：赛场马 + 外侧公转/状态点仍在槽内。 */}
+          <RailIconSlot className="relative overflow-visible">
+            <RaceHorseOrbitIcon
+              running={tone === 'running' && !race.interrupted}
+              tone={tone}
+              interrupted={!!race.interrupted}
+            />
+          </RailIconSlot>
 
           {/* 任务标题优先展示：独占横向主要视口 */}
           <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink">
@@ -596,7 +594,9 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
               {elapsed}
             </span>
           )}
-        </button>
+          {/* 尾标箭头与其它行条同槽（20px、右缘 px-3）：展开态转 90°。 */}
+          <RailChevron expanded={open} />
+        </RailRowButton>
         {/* 角色会话支持一键返回发起该赛马的宿主对话 */}
         {currentRole && race.parentSessionId && (
           <button
@@ -633,7 +633,7 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
         >
           <ArrowUpRight size={13} />
         </button>
-      </div>
+      </RailRow>
 
       {/* 原地展开：使用 collapsible 机制 */}
       <div className={`collapsible ${open ? 'open' : ''}`}>

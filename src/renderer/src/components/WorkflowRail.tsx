@@ -23,8 +23,6 @@ import { useChatStore } from '../store/chatStore';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { BrandSpinner } from './brand';
 import OverlaySurface from './OverlaySurface';
-import { RailDismissButton } from './RailDismissButton';
-import { Tip } from './Tip';
 import { useT } from '../i18n';
 import { fmtElapsed } from '@shared/format';
 import type { WorkflowRailState } from '@shared/workflowRailState';
@@ -36,6 +34,7 @@ import {
   type WorkflowStatusTone,
 } from '@shared/workflowStatus';
 import { WorkflowCard } from './MessageItem';
+import { RailChevron, RailHeaderButton, RailHeaderRow, RailLeadIcon, RailMetrics, RailTrail } from './railRow';
 
 /** zustand selector 稳定引用（避免 `?? []` 每次新建导致多余重渲染）。 */
 const NO_MESSAGES: UnifiedMessage[] = [];
@@ -137,28 +136,36 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
   );
 
   return (
-    <div className="group border-b border-line bg-bg-panel/60">
-      {/* pr-8 为右侧 EyeOff 隐藏按钮预留恒定操作槽（契约 441；与 PlanWidget /
-          BackgroundRail 等行条右缘贯通）。 */}
-      <div className="relative flex items-center py-1.5 pl-3 pr-8">
-        <button
+    <div className="border-b border-line bg-bg-panel/60">
+      {/* 隐藏槽恒定占位（契约 441）：进行中的工作流不可关（`dismissible === false`），
+          但 32px 槽位仍必须留着，否则整条行条的右缘比同类行条向外凸出 20px。 */}
+      <RailHeaderRow
+        dismiss={
+          dismissible && !modalOpen
+            ? {
+                label: t('workflowDismissHint'),
+                onClick: () => dismissWorkflowRail(sessionId, state.signature),
+              }
+            : undefined
+        }
+      >
+        <RailHeaderButton
           onClick={() => {
             setShowListOverview(false);
             setModalOpen(true);
           }}
-          className="flex min-w-0 flex-1 items-center gap-2 text-[12px] text-left transition hover:opacity-90"
-          aria-label="workflow-status"
+          ariaLabel="workflow-status"
         >
           {/* 左侧 16px 居中图标槽：专属 Infinity 莫比乌斯环**恒在**；进行态只在外侧叠星芒环绕（契约 49）。 */}
-          <span data-workflow-rail-icon="1" className="relative flex h-4 w-4 shrink-0 items-center justify-center">
+          <RailLeadIcon className="relative" attrs={{ 'data-workflow-rail-icon': '1' }}>
             <Infinity size={13} strokeWidth={2.2} className={TONE_ICON_CLASS[railTone]} />
             {railTone === 'running' && (
               <AgentOrbitRing size={24} radius={10} starSizes={[1.9, 1.5, 1.2]} strokeWidth={0.55} dashArray="1 2" />
             )}
-          </span>
+          </RailLeadIcon>
 
           {/* 名字区：充足空间，超长自动截断 */}
-          <span className="min-w-0 truncate font-medium text-ink">
+          <span data-rail-title className="min-w-0 truncate font-medium text-ink">
             {currentWorkflow.name}
           </span>
 
@@ -172,30 +179,20 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
           {/* 弹性留白 */}
           <span className="min-w-0 flex-1" />
 
-          {/* 右侧核心态势数据 */}
-          <div data-workflow-rail-count="1" className="flex items-center gap-1.5 shrink-0 font-mono text-[11.5px] tabular-nums">
-            {railTone === 'done' && <span className="text-success font-sans">✓</span>}
-            <span className={TONE_TEXT_CLASS[railTone]}>
-              {currentWorkflow.agentsDone}/{currentWorkflow.agentsTotal}
+          {/* 右侧核心态势数据（指标列右缘恒 R-56，与主行/展开行的耗时同一条垂线） */}
+          <RailMetrics className="text-[11.5px]">
+            <span data-workflow-rail-count="1" className="flex items-center gap-1.5">
+              {railTone === 'done' && <span className="text-success font-sans">✓</span>}
+              <span className={TONE_TEXT_CLASS[railTone]}>
+                {currentWorkflow.agentsDone}/{currentWorkflow.agentsTotal}
+              </span>
             </span>
-          </div>
-        </button>
-        {/* 手动隐藏：仅在无 in_progress 工作流且大窗关闭时提供（实时态势不可关；
-            大窗打开时按钮在遮罩之下仍可被 Tab 聚焦回车，会把大窗连带卸掉）。记住当前
-            态势签名，任一工作流有真进展即自动重现（与其它行条同语义）。 */}
-        {dismissible && !modalOpen && (
-          <Tip content={t('workflowDismissHint')}>
-            <RailDismissButton
-              label={t('workflowDismissHint')}
-              onClick={(e) => {
-                e.stopPropagation();
-                dismissWorkflowRail(sessionId, state.signature);
-              }}
-              className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-            />
-          </Tip>
-        )}
-      </div>
+          </RailMetrics>
+          <RailTrail>
+            <RailChevron />
+          </RailTrail>
+        </RailHeaderButton>
+      </RailHeaderRow>
 
       {/* 沉浸式工作流全景大窗（契约 293 大弹窗 HUD 范式） */}
       {modalOpen && (

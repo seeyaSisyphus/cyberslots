@@ -25,7 +25,7 @@
  */
 
 import { Fragment, useEffect, useState } from 'react';
-import { ChevronRight, RefreshCw, X } from 'lucide-react';
+import { RefreshCw, X } from 'lucide-react';
 
 import {
   buildTowerRailView,
@@ -52,8 +52,7 @@ import { BrandSpinner } from './brand';
 import TowerGlyph from './TowerGlyph';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import DialogFrame, { COLUMN_DIALOG_WIDTH } from './DialogFrame';
-import { RailDismissButton } from './RailDismissButton';
-import { RAIL_HEADER_ROW } from './railLayout';
+import { RailChevron, RailHeaderButton, RailHeaderRow, RailLeadIcon, RailMetrics, RailTrail } from './railRow';
 import { Tip } from './Tip';
 
 const SUMMARY_TONE_CLASS: Record<TowerRailSummaryTone, string> = {
@@ -165,22 +164,12 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
   };
 
   return (
-    <div className="group border-b border-line bg-bg-panel/60">
-      {/* pr-8 (32px) 为右侧 X 关闭按钮预留绝对定位槽位（与 PlanWidget / ChangesBar 等
-          各类行条右侧对齐贯通，勿改）。 */}
-      <div className={`${RAIL_HEADER_ROW} gap-2 text-[12px]`}>
-        <button
-          onClick={() => setOpen(!open)}
-          aria-expanded={open}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left"
-        >
-          <ChevronRight
-            size={12}
-            className={`shrink-0 self-center text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`}
-          />
-          <span className="shrink-0 self-center text-accent">
+    <div className="border-b border-line bg-bg-panel/60">
+      <RailHeaderRow dismiss={{ label: t('towerRailDismissHint'), onClick: () => dismiss(sessionId, signature) }}>
+        <RailHeaderButton onClick={() => setOpen(!open)} expanded={open}>
+          <RailLeadIcon tone="text-accent">
             <TowerGlyph size={12} />
-          </span>
+          </RailLeadIcon>
           <span className="shrink-0 font-medium leading-[19px] text-ink">{t('towerRailTitle')}</span>
           {snapshot?.base && (
             <span className="min-w-0 truncate self-center rounded-md border border-line bg-bg-input px-1.5 font-mono text-[10.5px] leading-[16px] text-ink-soft">
@@ -190,25 +179,23 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
           <span className="min-w-0 flex-1" />
           {/* 收起态右侧态势（方案 A）：去 7 态彩球密码串，只出「阻塞预警 · 实时在跑 · 有效合并进度」，
               与同组 PlanWidget / WorkflowRail / ChangesBar 对齐贯通。 */}
-          <span data-tower-rail-summary="1" className="shrink-0 leading-[19px] tabular-nums">
-            {view.summary.map((item, idx) => (
-              <Fragment key={item.kind}>
-                {idx > 0 && <span className="text-ink-faint"> · </span>}
-                <span className={SUMMARY_TONE_CLASS[item.tone]}>
-                  {formatTowerSummaryItem(item, t)}
-                </span>
-              </Fragment>
-            ))}
-          </span>
-        </button>
-        <Tip content={t('towerRailDismissHint')}>
-          <RailDismissButton
-            label={t('towerRailDismissHint')}
-            onClick={() => dismiss(sessionId, signature)}
-            className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-          />
-        </Tip>
-      </div>
+          <RailMetrics className="font-sans text-[12px] text-ink-faint">
+            <span data-tower-rail-summary="1" className="leading-[19px]">
+              {view.summary.map((item, idx) => (
+                <Fragment key={item.kind}>
+                  {idx > 0 && <span className="text-ink-faint"> · </span>}
+                  <span className={SUMMARY_TONE_CLASS[item.tone]}>
+                    {formatTowerSummaryItem(item, t)}
+                  </span>
+                </Fragment>
+              ))}
+            </span>
+          </RailMetrics>
+          <RailTrail>
+            <RailChevron expanded={open} />
+          </RailTrail>
+        </RailHeaderButton>
+      </RailHeaderRow>
 
       <CollapsibleGroup expanded={open}>
         <div className="border-t border-line/60 px-3 pb-2.5 pt-2">

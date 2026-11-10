@@ -9,7 +9,7 @@
  */
 
 import { useState } from 'react';
-import { ChevronRight, Info } from 'lucide-react';
+import { FileDiff, Info } from 'lucide-react';
 
 import type { SessionChangeEntry } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
@@ -18,8 +18,7 @@ import { changesSignature } from '@shared/changesVisibility';
 import { changeStatCh, DiffStat } from './changeStats';
 import { FileLabel } from './changedFilePath';
 import { CollapsibleGroup } from './CollapsibleGroup';
-import { RailDismissButton } from './RailDismissButton';
-import { RAIL_HEADER_BTN, RAIL_HEADER_ROW, RAIL_LIST, RAIL_LIST_RIGHT_SLOT, RAIL_LIST_ROW } from './railLayout';
+import { RailChevron, RailHeaderButton, RailHeaderRow, RailLeadIcon, RailLeadSpacer, RailMetrics, RailRow, RailTrail } from './railRow';
 import { Tip } from './Tip';
 
 /** 中性标注 chip 的统一视觉：10px 小字号、弱描边/弱底、不抢路径与统计的主层级。
@@ -86,64 +85,73 @@ export default function ChangesBar({ sessionId, entries }: { sessionId: string; 
   const statCh = changeStatCh([...tracked, { adds, dels }]);
 
   return (
-    <div className="group border-b border-line bg-bg-panel/60">
-      {/* 【各类别 rail 右侧对齐守卫】：RAIL_HEADER_ROW 的 pr-8 (32px) 为右侧 X 关闭按钮预留
-          绝对定位槽位，与 PlanWidget 等 TopRails 各类行条右侧文字边缘与 absolute right-1
-          关闭按钮绝对对齐贯通！严禁随意改动 RAIL_HEADER_ROW / RAIL_HEADER_BTN！ */}
-      <div className={RAIL_HEADER_ROW}>
-        <button
-          onClick={() => setOpen(!open)}
-          className={RAIL_HEADER_BTN}
-        >
-          <ChevronRight size={12} className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`} />
+    <div className="border-b border-line bg-bg-panel/60">
+      {/* 行条网格唯一真源：<RailHeaderRow> 恒定 32px 隐藏槽，尾标槽（箭头）恒在右缘
+          R-32、指标列右缘恒 R-56 —— 与全部同类行条逐像素贯通（契约 256 / 441 / 542）。 */}
+      <RailHeaderRow
+        dismiss={{
+          label: t('changesDismissHint'),
+          onClick: () => useChatStore.getState().dismissChanges(sessionId, changesSignature(entries)),
+        }}
+      >
+        <RailHeaderButton onClick={() => setOpen(!open)} expanded={open}>
+          <RailLeadIcon tone="text-ink-soft">
+            <FileDiff size={13} strokeWidth={2} />
+          </RailLeadIcon>
           <span data-rail-title className="shrink-0 font-medium text-ink">{t('wsChangesCount', { n: entries.length })}</span>
           <span className="flex-1" />
-          <DiffStat adds={adds} dels={dels} ch={statCh} />
-        </button>
-        <Tip content={t('changesDismissHint')}>
-          <RailDismissButton
-            label={t('changesDismissHint')}
-            onClick={() => useChatStore.getState().dismissChanges(sessionId, changesSignature(entries))}
-            className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-          />
-        </Tip>
-      </div>
+          <RailMetrics>
+            <DiffStat adds={adds} dels={dels} ch={statCh} />
+          </RailMetrics>
+          <RailTrail>
+            <RailChevron expanded={open} />
+          </RailTrail>
+        </RailHeaderButton>
+      </RailHeaderRow>
       <CollapsibleGroup expanded={open}>
-        {/* 【左缘同列守卫（契约 256）】：标题首字 = pl-3 (12px) + ChevronRight 12px + gap-2 (8px) = 32px。
-            清单行必须在容器 pl-3 之外再补 20px 行首占位（pl-5），让文件名/统计与标题首字严格同列；
-            严禁只继承容器 pl-3 让行正文向左探出 20px（用户报障：文件变更清单左缘越过标题边界）。 */}
-        <ul className={`${RAIL_LIST} ${RAIL_LIST_RIGHT_SLOT} no-scrollbar max-h-44 space-y-1 overflow-y-auto pb-2 pt-0.5`}>
+        {/* 清单行与主行同一网格（<RailRow as="li">）：无图标行用 <RailLeadSpacer> 占位，
+            文件名仍起于 36px；统计列落 RailMetrics，与主行合计同一条 R-56 垂线。 */}
+        <ul className="no-scrollbar max-h-44 space-y-1 overflow-y-auto pb-2 pt-0.5">
           {entries.map((e) => {
             const untracked = e.tracked === false;
             return (
-              <li key={e.path} className={`flex flex-wrap items-baseline gap-x-2 gap-y-0.5 ${RAIL_LIST_ROW} text-ui transition hover:bg-bg-hover`}>
+              <RailRow as="li" key={e.path} className="text-ui">
+                <RailLeadSpacer />
                 {untracked ? (
                   // 影子 git 不可见（嵌套仓库/目录外）：无行数、不提供 diff 跳转。
                   <>
-                    <FileLabel path={e.path} name={e.name} root={cwd} faint />
-                    <ChangeEntryChips entry={e} />
-                    <Tip content={t('wsUntrackedFileTitle')}>
-                      <span className="shrink-0 self-center text-ink-faint">
-                        <Info size={12} />
-                      </span>
-                    </Tip>
+                    <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                      <FileLabel path={e.path} name={e.name} root={cwd} faint />
+                      <ChangeEntryChips entry={e} />
+                      <Tip content={t('wsUntrackedFileTitle')}>
+                        <span className="shrink-0 self-center text-ink-faint">
+                          <Info size={12} />
+                        </span>
+                      </Tip>
+                    </span>
+                    <RailTrail />
                   </>
                 ) : (
-                  <Tip content={[e.path, ...changeEntryTips(e, t)].join(' · ')}>
-                    <button
-                      onClick={() => useChatStore.getState().requestChangePreview(sessionId, e.path)}
-                      className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-left"
-                    >
-                      <FileLabel path={e.path} name={e.name} root={cwd} tip={false} />
-                      <ChangeEntryChips entry={e} />
-                      {e.status === 'accepted' && (
-                        <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
-                      )}
+                  <>
+                    <Tip content={[e.path, ...changeEntryTips(e, t)].join(' · ')}>
+                      <button
+                        onClick={() => useChatStore.getState().requestChangePreview(sessionId, e.path)}
+                        className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-left"
+                      >
+                        <FileLabel path={e.path} name={e.name} root={cwd} tip={false} />
+                        <ChangeEntryChips entry={e} />
+                        {e.status === 'accepted' && (
+                          <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
+                        )}
+                      </button>
+                    </Tip>
+                    <RailMetrics>
                       <DiffStat adds={e.adds} dels={e.dels} ch={statCh} />
-                    </button>
-                  </Tip>
+                    </RailMetrics>
+                    <RailTrail />
+                  </>
                 )}
-              </li>
+              </RailRow>
             );
           })}
         </ul>

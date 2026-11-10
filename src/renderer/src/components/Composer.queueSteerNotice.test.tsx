@@ -143,7 +143,7 @@ describe('QueuePanel 引导结果提示条：左缘对齐队列行正文列', ()
     expect(host.textContent).toContain('引导中');
   });
 
-  it('降级「已在队首」提示条带 pl-[19px]，与行正文列同列（不再顶到图标列）', async () => {
+  it('降级「已在队首」提示条与行正文列同列（pl-9 = 36px，契约 542）', async () => {
     const host = await mount();
     expect(host.textContent).toContain('等待发送 1');
 
@@ -158,12 +158,12 @@ describe('QueuePanel 引导结果提示条：左缘对齐队列行正文列', ()
       (d.textContent ?? '').includes('当前引擎不支持即时引导') && d.children.length === 0,
     );
     expect(notice).toBeTruthy();
-    // 19px = 行首槽（GripVertical 13px）+ gap-1.5（6px）——与行正文列严格同列。
-    expect(notice!.className).toContain('pl-[19px]');
+    // 36px = 行条 12px 内边距 + 16px 行首图标槽 + 8px 间距 —— 与队列行正文列严格同列。
+    expect(notice!.className).toContain('pl-9');
     expect(notice!.className).not.toContain('px-3');
   });
 
-  it('提示条缩进量严格等于行首槽宽度 + 行 gap（任一侧漂移都会失败）', async () => {
+  it('提示条缩进量严格等于行壳左内边距 + 行首图标槽 + 行 gap（任一侧漂移都会失败）', async () => {
     const host = await mount();
     await act(async () => {
       steerButton(host).click();
@@ -179,14 +179,16 @@ describe('QueuePanel 引导结果提示条：左缘对齐队列行正文列', ()
     expect(notice).toBeTruthy();
     expect(row).toBeTruthy();
 
-    // 行首槽 = 拖拽手柄图标宽（13px）+ 行 gap（gap-1.5 → 6px）。
-    const gripWidth = Number(row!.querySelector('svg')!.getAttribute('width'));
-    const gapPx = Number((row!.className.match(/gap-1\.5/) ? 1.5 : NaN) * 4);
-    expect(gripWidth).toBe(13);
-    expect(gapPx).toBe(6);
+    // 缩进 = 行壳 pl(12) + 行首图标槽宽(16) + 行 gap(8) = 36（`pl-9`）。
+    const padPx = Number((row!.className.match(/(?:^| )pl-(\d+)/) ?? [])[1]) * 4;
+    const slotPx = Number((row!.firstElementChild!.className.match(/w-(\d+)/) ?? [])[1]) * 4;
+    const gapPx = Number((row!.className.match(/(?:^| )gap-(\d+)/) ?? [])[1]) * 4;
+    expect(padPx).toBe(12);
+    expect(slotPx).toBe(16);
+    expect(gapPx).toBe(8);
 
     // 提示条缩进必须逐像素等于该槽宽 —— 行 gap 改了而提示条没跟，这里就会失败。
-    const indent = Number((notice!.className.match(/pl-\[(\d+)px\]/) ?? [])[1]);
-    expect(indent).toBe(gripWidth + gapPx);
+    const indent = Number((notice!.className.match(/(?:^| )pl-(\d+)/) ?? [])[1]) * 4;
+    expect(indent).toBe(padPx + slotPx + gapPx);
   });
 });

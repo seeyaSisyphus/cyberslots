@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
-import { DESKTOP_RAIL_ALIGNMENT, type RailAlignmentSpec } from '../../src/renderer/src/test-utils/railAlignment';
+import { DESKTOP_RAIL_ALIGNMENT } from '../../src/renderer/src/test-utils/railAlignment';
 
 const ROOT = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
 
@@ -263,9 +263,9 @@ describe('rails.conformance · 两端行条栈注册表（契约 80 / 492）', (
 });
 
 
-// ---------------------------------------------------------------- 桌面行条内部左轴
+// ---------------------------------------------------------------- 桌面行条五槽同轴（契约 256 / 441 / 542）
 
-/** 桌面行条源码（对齐注册表的作用面）。 */
+/** 桌面行条源码（登记表的作用面 + 全部行条文件）。 */
 const DESKTOP_RAIL_FILES = [
   'src/renderer/src/components/ChangesBar.tsx',
   'src/renderer/src/components/PlanWidget.tsx',
@@ -275,55 +275,86 @@ const DESKTOP_RAIL_FILES = [
   'src/renderer/src/components/race/RaceStatusPill.tsx',
   'src/renderer/src/components/TowerRail.tsx',
   'src/renderer/src/components/ContextOverflowRail.tsx',
+  'src/renderer/src/components/CronRail.tsx',
+  'src/renderer/src/components/WorktreeMergeBar.tsx',
+  'src/renderer/src/components/WorkflowRail.tsx',
 ] as const;
 
-/** 行条源码里必须出现的常量（按 spec.constants 或 header/list/hint 推导）。 */
-function requiredConstants(spec: RailAlignmentSpec): Array<'header' | 'btn' | 'list' | 'hint'> {
-  if (spec.constants) return spec.constants;
-  const req: Array<'header' | 'btn' | 'list' | 'hint'> = ['header', 'btn'];
-  if (spec.list !== undefined) req.push('list');
-  if (spec.hint !== undefined) req.push('hint');
-  return req;
+const ROW_PRIMITIVES = 'src/renderer/src/components/railRow.tsx';
+const ROW_LAYOUT = 'src/renderer/src/components/railLayout.ts';
+const ROW_PRIMITIVE_IMPORT = /from\s+'(?:\.\.\/|\.\/)railRow'/;
+
+/** 行壳里才允许出现的几何字面量：行条文件再写一次就是「第二套几何」。 */
+const SHELL_LITERALS = [
+  'pl-3 pr-8',
+  'items-center gap-2 py-1.5',
+  'absolute right-1 top-1/2',
+  'h-4 w-4 shrink-0 items-center justify-center',
+] as const;
+
+/**
+ * 判据 A：每个桌面行条都必须经行壳原语（`./railRow`）。
+ *
+ * 只 `import` 不算接线 —— 必须真的渲染了 `<RailHeaderRow`。否则「行条自己手写壳」
+ * 依旧合法，本次收口就白做了。
+ */
+export function railShellViolations(files: Record<string, string>): string[] {
+  const bad: string[] = [];
+  for (const [file, src] of Object.entries(files)) {
+    const code = stripComments(src).replace(/^import\b[\s\S]*?;$/gm, ' ');
+    if (!ROW_PRIMITIVE_IMPORT.test(stripComments(src))) bad.push(`${file}: 未接行条壳原语（from './railRow'）`);
+    if (!code.includes('<RailHeaderRow')) bad.push(`${file}: 主行未由 <RailHeaderRow> 渲染`);
+  }
+  return bad;
 }
 
 /**
- * 判据：登记行条必须真的消费 railLayout 常量（**剥注释 + 去 import** 后再匹配）。
- * 只认 import 行会在「import 保留、使用删掉」时假绿；豁免项按 constants 显式列出
- * 自己实际消费的常量，空数组表示尚未接入。
+ * 判据 B：几何字面量只许出现在行壳 / 常量真源里。
+ *
+ * 这是「AI 以后忘了也不会歪」的核心：行条作者即使不知道契约，也**写不出**第二套
+ * `pl-3 pr-8` / 隐藏槽锚点 / 16px 图标槽 —— 他手里没有那个字面量可抄。
  */
-export function railAlignmentViolations(files: Record<string, string>): string[] {
+export function railGeometryLiteralViolations(files: Record<string, string>): string[] {
   const bad: string[] = [];
-  for (const spec of DESKTOP_RAIL_ALIGNMENT) {
-    const rel = `src/renderer/src/components/${spec.file}`;
-    const src = files[rel];
-    if (src === undefined) {
-      bad.push(`${rel}: 文件不存在`);
-      continue;
-    }
-    // 剥注释、去 import：import 行本身不得充当「已接线」的证据。
-    // 逐条删 import（含副作用 import），避免 `import './x';` 无 from 时把后续代码一起吞掉。
-    const code = stripComments(src).replace(/^import\b[\s\S]*?;$/gm, ' ');
-    const uses = (name: string): boolean => new RegExp(`\\b${name}\\b`).test(code);
-    const req = requiredConstants(spec);
-    if (req.includes('header') && !uses('RAIL_HEADER_ROW')) bad.push(`${rel}: 主行未接 RAIL_HEADER_ROW`);
-    if (req.includes('btn') && !uses('RAIL_HEADER_BTN')) bad.push(`${rel}: 主行可点区未接 RAIL_HEADER_BTN`);
-    if (req.includes('list')) {
-      if (!uses('RAIL_LIST')) bad.push(`${rel}: 清单容器未接 RAIL_LIST`);
-      if (!uses('RAIL_LIST_ROW') && !uses('RAIL_LEAD_ICON_SLOT')) {
-        bad.push(`${rel}: 清单行未接行首槽常量（RAIL_LIST_ROW / RAIL_LEAD_ICON_SLOT）`);
-      }
-    }
-    if (req.includes('hint') && spec.hintConstant && !uses(spec.hintConstant)) {
-      bad.push(`${rel}: 提示未接 ${spec.hintConstant}`);
+  for (const [file, src] of Object.entries(files)) {
+    if (file === ROW_PRIMITIVES || file === ROW_LAYOUT) continue;
+    const code = stripComments(src);
+    for (const literal of SHELL_LITERALS) {
+      if (code.includes(literal)) bad.push(`${file}: 手写行条几何字面量 \`${literal}\`（应走 railRow 原语）`);
     }
   }
   return bad;
 }
 
 /**
- * 扫描 components 下所有 `from './railLayout'` / `from '../railLayout'` 的组件：
- * 必须已在注册表登记，否则新增行条漏登记不会红。
+ * 判据 C：行条类别 chip 不得再用「中性灰底 + 极淡字」。
+ *
+ * 2026-11-08 用户报障：后台任务展开行的 `[子代理]` 是 `rounded-full bg-bg-active
+ * + text-ink-faint`，在 UI 语义里就是「已完成 / 禁用」，于是进行中的任务看起来像
+ * 早就结束了。类别 chip 只表达**类别**，必须用细描边 chip（`border-line` +
+ * `text-ink-soft`），不得复用 disabled 灰底。
  */
+export function railKindChipViolations(files: Record<string, string>): string[] {
+  const bad: string[] = [];
+  for (const [file, src] of Object.entries(files)) {
+    const code = stripComments(src);
+    if (/rounded-full bg-bg-active(?:\/\d+)? px-1\.5/.test(code)) {
+      bad.push(`${file}: 类别 chip 用了 \`rounded-full bg-bg-active\`（读起来像已完成/禁用）`);
+    }
+  }
+  return bad;
+}
+
+/** 判据 D：登记表必须与行条文件集合一致（新增行条漏登记 → 红）。 */
+export function registryCoverageViolations(registered: string[], files: string[]): string[] {
+  const bad: string[] = [];
+  const reg = new Set(registered);
+  for (const f of files) if (!reg.has(f)) bad.push(`${f}: 未在 DESKTOP_RAIL_ALIGNMENT 登记`);
+  for (const f of reg) if (!files.includes(f)) bad.push(`${f}: 登记了但不在行条文件集合里`);
+  return bad;
+}
+
+/** 扫描 components 下所有 import 行壳原语的组件：必须已在注册表登记。 */
 export function unregisteredRailImporters(root = ROOT): string[] {
   const dir = 'src/renderer/src/components';
   const walk = (rel: string, out: string[] = []): string[] => {
@@ -336,42 +367,66 @@ export function unregisteredRailImporters(root = ROOT): string[] {
   };
   const registered = new Set(DESKTOP_RAIL_ALIGNMENT.map((s) => `src/renderer/src/components/${s.file}`));
   return walk(dir).filter((f) => {
-    if (f === 'src/renderer/src/components/railLayout.ts') return false;
+    if (f === ROW_PRIMITIVES) return false;
     if (registered.has(f)) return false;
-    const src = readFileSync(path.join(root, f), 'utf8');
-    return /from\s+['"](?:\.\.\/)?(?:\.\/)?railLayout['"]/.test(src);
+    return ROW_PRIMITIVE_IMPORT.test(readFileSync(path.join(root, f), 'utf8'));
   });
 }
 
-describe('rails.conformance · 桌面行条内部左轴（契约 256）', () => {
-  it('登记行条全部消费 railLayout 常量（剥注释、去 import 后判真实接线）', () => {
+describe('rails.conformance · 桌面行条五槽同轴（契约 256 / 441 / 542）', () => {
+  it('每个桌面行条都经行壳原语渲染主行（import 不算，必须真有 <RailHeaderRow>）', () => {
     const files = Object.fromEntries(DESKTOP_RAIL_FILES.map((f) => [f, read(f)]));
-    expect(railAlignmentViolations(files)).toEqual([]);
+    expect(railShellViolations(files)).toEqual([]);
   });
 
-  it('反例自检：只留 import / 只留注释 / 去掉常量引用都必须红', () => {
+  it('行条文件不再手写行条几何字面量（pl-3 pr-8 / 隐藏槽锚点 / 16px 图标槽）', () => {
+    const files = Object.fromEntries([...DESKTOP_RAIL_FILES, ROW_PRIMITIVES, ROW_LAYOUT].map((f) => [f, read(f)]));
+    expect(railGeometryLiteralViolations(files)).toEqual([]);
+    // 真源侧必须仍然持有这些字面量，否则上面的「不在行条里」是假绿。
+    const shell = read(ROW_PRIMITIVES);
+    expect(shell).toContain('export function RailHeaderRow');
+    expect(shell).toContain('export function RailRow');
+    expect(read(ROW_LAYOUT)).toContain("'relative flex items-center gap-2 py-1.5 pl-3 pr-8'");
+  });
+
+  it('类别 chip 不得复用 disabled 灰底（rounded-full bg-bg-active）', () => {
     const files = Object.fromEntries(DESKTOP_RAIL_FILES.map((f) => [f, read(f)]));
+    expect(railKindChipViolations(files)).toEqual([]);
+  });
+
+  it('反例自检：只留 import / 手写几何 / 灰底 chip 都必须红', () => {
     const base = read('src/renderer/src/components/ChangesBar.tsx');
-    const noUsage = base.replaceAll('RAIL_HEADER_ROW', 'HEADER_ROW_LITERAL').replaceAll('RAIL_LIST_ROW', 'LIST_ROW_LITERAL');
-    expect(railAlignmentViolations({ ...files, 'src/renderer/src/components/ChangesBar.tsx': noUsage }).length).toBeGreaterThan(0);
-    const importOnly = "import { RAIL_HEADER_ROW, RAIL_HEADER_BTN, RAIL_LIST, RAIL_LIST_ROW } from './railLayout';\nexport const x = 1;\n";
-    expect(railAlignmentViolations({ ...files, 'src/renderer/src/components/ChangesBar.tsx': importOnly }).length).toBeGreaterThan(0);
-    const commentOnly = "// RAIL_HEADER_ROW RAIL_HEADER_BTN RAIL_LIST RAIL_LIST_ROW\nexport const x = 1;\n";
-    expect(railAlignmentViolations({ ...files, 'src/renderer/src/components/ChangesBar.tsx': commentOnly }).length).toBeGreaterThan(0);
+    expect(
+      railShellViolations({ 'src/renderer/src/components/X.tsx': 'export const a = 1;' }).length,
+    ).toBeGreaterThan(0);
+    const importOnly = "import { RailHeaderRow } from './railRow';\nexport const x = 1;\n";
+    expect(railShellViolations({ 'src/renderer/src/components/X.tsx': importOnly }).length).toBeGreaterThan(0);
+    expect(
+      railShellViolations({ 'src/renderer/src/components/X.tsx': base.replaceAll('<RailHeaderRow', '<div') }).length,
+    ).toBeGreaterThan(0);
+    expect(
+      railGeometryLiteralViolations({
+        'src/renderer/src/components/X.tsx': '<div className="relative flex items-center gap-2 py-1.5 pl-3 pr-8" />',
+      }).length,
+    ).toBeGreaterThan(0);
+    expect(
+      railKindChipViolations({
+        'src/renderer/src/components/X.tsx': '<span className="rounded-full bg-bg-active px-1.5 text-[10px] text-ink-faint" />',
+      }).length,
+    ).toBeGreaterThan(0);
+    expect(registryCoverageViolations(['a.tsx'], ['a.tsx', 'b.tsx']).length).toBeGreaterThan(0);
   });
 
-  it('豁免集合封闭：新增/删除豁免必须显式改测试', () => {
-    const exempt = DESKTOP_RAIL_ALIGNMENT.filter((s) => s.exempt).map((s) => s.file).sort();
-    expect(exempt).toEqual([
-      'BackgroundRail.tsx',
-      'Composer.tsx',
-      'ContextOverflowRail.tsx',
-      'TowerRail.tsx',
-      'race/RaceStatusPill.tsx',
-    ].sort());
-  });
-
-  it('所有消费 railLayout 的组件必须登记（新增行条漏登记会红）', () => {
+  it('所有 import 行壳原语的组件必须登记（新增行条漏登记会红）', () => {
     expect(unregisteredRailImporters()).toEqual([]);
+  });
+
+  it('登记表与行条文件集合一致', () => {
+    expect(
+      registryCoverageViolations(
+        DESKTOP_RAIL_ALIGNMENT.map((s) => s.file),
+        DESKTOP_RAIL_FILES.map((f) => f.replace('src/renderer/src/components/', '')),
+      ),
+    ).toEqual([]);
   });
 });

@@ -100,31 +100,28 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     host.remove();
   });
 
-  it('外层带有 group，且主行和展开行右侧均具有 pr-8 对齐守卫', async () => {
+  it('主行与展开行都经行壳原语：隐藏槽 pr-8 + 尾标槽 16px 贯通', async () => {
     await act(async () => {
       root.render(<BackgroundRail sessionId={SID} data={railData} />);
     });
 
-    const outer = host.firstElementChild as HTMLElement;
-    expect(outer.className).toContain('group');
-
-    // 主行
-    const mainRow = outer.querySelector('.relative') as HTMLElement;
+    const mainRow = host.querySelector('[data-rail-header]') as HTMLElement;
     expect(mainRow).not.toBeNull();
     expect(mainRow.className).toContain('pr-8');
 
-    // 点击展开
     const expandBtn = mainRow.querySelector('button[aria-label="展开后台任务"]') as HTMLButtonElement;
     expect(expandBtn).not.toBeNull();
     await act(async () => {
       expandBtn.click();
     });
 
-    // 展开行也有 pr-8
-    const taskButtons = outer.querySelectorAll('button.text-left');
-    expect(taskButtons.length).toBeGreaterThan(1);
-    const subRowBtn = taskButtons[1] as HTMLElement;
+    // 展开行也走同一行壳（RailRow）：pr-8 隐藏槽 + 16px 尾标占位
+    const subRowBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => b !== expandBtn && b.querySelector('[data-rail-lead]'),
+    ) as HTMLElement;
+    expect(subRowBtn).toBeTruthy();
     expect(subRowBtn.className).toContain('pr-8');
+    expect(subRowBtn.querySelector('[data-rail-trail]')).not.toBeNull();
   });
 
   it('主行图标与展开行的子代理图标槽均具备 h-4 w-4 居中对齐结构', async () => {
@@ -137,17 +134,10 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
       expandBtn.click();
     });
 
-    // 主行图标槽
-    const mainIconSpan = host.querySelector('.relative button span.shrink-0') as HTMLElement;
-    expect(mainIconSpan.className).toContain('h-4');
-    expect(mainIconSpan.className).toContain('w-4');
-    expect(mainIconSpan.className).toContain('items-center');
-    expect(mainIconSpan.className).toContain('justify-center');
-
-    // 展开行任务图标槽（各子任务第一项图标）
-    const subtaskIconSpans = host.querySelectorAll('button.text-left span.h-4.w-4');
-    expect(subtaskIconSpans.length).toBe(3); // 1 个主行 + 2 个展开行
-    for (const span of subtaskIconSpans) {
+    // 主行与全部展开行都用同一个 16px 行首图标槽原语（RailLeadIcon）
+    const leadSlots = host.querySelectorAll('[data-rail-lead]');
+    expect(leadSlots.length).toBe(3); // 1 个主行 + 2 个展开行
+    for (const span of leadSlots) {
       expect(span.className).toContain('h-4');
       expect(span.className).toContain('w-4');
       expect(span.className).toContain('items-center');
@@ -180,36 +170,57 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     expect(state.ui[SID]?.backgroundRailDismissed).toBe('sig-test-1');
   });
 
-  it('主行和展开行的数据排布顺序均为：事件数在耗时之前，最后是 Chevron', async () => {
+  it('结构统一（契约 542）：行首是类别图标，折叠箭头恒在尾标槽；同类数据落指标列', async () => {
     await act(async () => {
       root.render(<BackgroundRail sessionId={SID} data={railData} />);
     });
 
+    const header = host.querySelector('[data-rail-header]') as HTMLElement;
     const expandBtn = host.querySelector('button[aria-label="展开后台任务"]') as HTMLButtonElement;
+
+    // 行首第一项是 16px 类别图标槽（不再是折叠箭头 —— 箭头已统一到行尾尾标槽）
+    const firstChild = expandBtn.firstElementChild as HTMLElement;
+    expect(firstChild.hasAttribute('data-rail-lead')).toBe(true);
+    expect(firstChild.querySelector('.lucide-activity')).not.toBeNull();
+
+    // 折叠箭头的唯一出口是尾标槽（右缘 R-32，与待办/变更/塔逐像素贯通）
+    const trail = header.querySelector('[data-rail-trail]') as HTMLElement;
+    expect(trail).not.toBeNull();
+    const chevron = trail.querySelector('.lucide-chevron-right') as SVGElement;
+    expect(chevron).not.toBeNull();
+    expect(chevron.classList.contains('rotate-90')).toBe(false);
+
     await act(async () => {
       expandBtn.click();
     });
+    expect(chevron.classList.contains('rotate-90')).toBe(true);
 
-    // 主行按钮各子项顺序：标题 -> 8 事件 -> 耗时 -> Chevron
-    const mainChildren = Array.from(expandBtn.children);
-    const mainEventIdx = mainChildren.findIndex((el) => el.textContent?.includes('8 事件'));
-    const mainElapsedIdx = mainChildren.findIndex((el) => /\d+(\.\d+)?s/.test(el.textContent ?? ''));
-    expect(mainEventIdx).toBeGreaterThan(-1);
-    expect(mainElapsedIdx).toBeGreaterThan(-1);
-    expect(mainEventIdx).toBeLessThan(mainElapsedIdx);
+    // 主行指标列：事件数在耗时之前，整体落 RailMetrics（右缘 R-56）
+    const mainMetrics = expandBtn.querySelector('[data-rail-metrics]') as HTMLElement;
+    expect(mainMetrics).not.toBeNull();
+    const mainTexts = Array.from(mainMetrics.children).map((el) => el.textContent ?? '');
+    expect(mainTexts[0]).toContain('8 事件');
+    expect(/\d+(\.\d+)?s/.test(mainTexts[mainTexts.length - 1] ?? '')).toBe(true);
 
-    // 展开行的子任务 1 顺序：类别徽标 -> 标题 -> 4 事件 -> 耗时 -> ChevronRight
-    const subBtn = host.querySelectorAll('button.text-left')[1] as HTMLButtonElement;
-    const subChildren = Array.from(subBtn.children);
-    const subEventIdx = subChildren.findIndex((el) => el.textContent?.includes('4 事件'));
-    const subElapsedIdx = subChildren.findIndex((el) => /\d+(\.\d+)?s/.test(el.textContent ?? ''));
-    expect(subEventIdx).toBeGreaterThan(-1);
-    expect(subElapsedIdx).toBeGreaterThan(-1);
-    expect(subEventIdx).toBeLessThan(subElapsedIdx);
+    // 展开行：类别图标 → 类别 Chip → 标题 → 指标列（4 事件 / 耗时）；尾标为空占位但仍占 16px
+    const subBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => b !== expandBtn && b.querySelector('[data-rail-lead]'),
+    ) as HTMLButtonElement;
+    const tagEl = Array.from(subBtn.children)[1] as HTMLElement;
+    expect(tagEl.textContent?.trim()).toBe('子代理');
+    // 类别 Chip：精细中性线框 Chip（border-line + text-ink-soft），不得复用 disabled 死灰底
+    expect(tagEl.className).toContain('border-line');
+    expect(tagEl.className).toContain('text-ink-soft');
+    expect(tagEl.className).not.toContain('bg-bg-active');
+    expect(tagEl.className).not.toContain('text-ink-faint');
 
-    // 展开行的 ChevronRight 图标存在且尺寸为 12
-    const chevronRights = host.querySelectorAll('svg.lucide-chevron-right');
-    expect(chevronRights.length).toBe(2);
+    const subMetrics = subBtn.querySelector('[data-rail-metrics]') as HTMLElement;
+    const subTexts = Array.from(subMetrics.children).map((el) => el.textContent ?? '');
+    expect(subTexts[0]).toContain('4 事件');
+    expect(/\d+(\.\d+)?s/.test(subTexts[subTexts.length - 1] ?? '')).toBe(true);
+    const subTrail = subBtn.querySelector('[data-rail-trail]') as HTMLElement;
+    expect(subTrail.children.length).toBe(0);
+    expect(subTrail.className).toContain('w-4');
   });
 
   it('原生台账排除有专属 rail 的 workflow / Tower，普通后台任务仍保留', async () => {
@@ -305,30 +316,31 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     expect(host.querySelector('svg.lucide-activity')).not.toBeNull();
   });
 
-  it('展开详情提示与标题首字同列（36px，契约 256）', async () => {
+  it('展开详情提示与标题首字同列（36px，契约 542 统一口径）', async () => {
     await act(async () => {
       root.render(<BackgroundRail sessionId={SID} data={railData} />);
     });
-    const mainRow = host.querySelector('.relative') as HTMLElement;
+    const mainRow = host.querySelector('[data-rail-header]') as HTMLElement;
     const expandBtn = mainRow.querySelector('button[aria-label="展开后台任务"]') as HTMLButtonElement;
     await act(async () => {
       expandBtn.click();
     });
 
-    // 标题首字 = 主行 pl + 按钮 pl + 16px 类别图标 + 按钮 gap。
+    // 标题首字 = 行壳 pl (12) + 16px 类别图标槽 + 8px 间距 = 36（全行条唯一口径）
     const title = host.querySelector('[data-rail-first-text]') as HTMLElement;
     expect(title).not.toBeNull();
-    const icon = expandBtn.querySelector('span.h-4') as HTMLElement;
+    const icon = expandBtn.querySelector('[data-rail-lead]') as HTMLElement;
     const titleInset = spacePx(mainRow.className, 'pl')
       + spacePx(expandBtn.className, 'pl')
       + widthPx(icon.className)
       + spacePx(expandBtn.className, 'gap');
     expect(titleInset).toBe(36);
 
-    // 打开 task-2 的详情（有 progressText），提示必须与标题首字同列。
+    // 打开 task-2 的详情（有 progressText），提示必须与标题首字同列（36px）。
+    // 只认展开行（主行摘要也含该标题，按 expandBtn 排除）
     const taskBtn = Array.from(host.querySelectorAll('button')).find(
-      (b) => b.className.includes('pl-3 pr-8') && b.textContent?.includes('npm run build'),
-    ) as HTMLButtonElement | undefined;
+      (b) => b !== expandBtn && b.textContent?.includes('npm run build'),
+    );
     expect(taskBtn).toBeTruthy();
     await act(async () => {
       taskBtn!.click();
@@ -336,5 +348,6 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     const hint = host.querySelector('[data-rail-hint]') as HTMLElement | null;
     expect(hint).not.toBeNull();
     expect(spacePx(hint!.className, 'pl')).toBe(36);
+    expect(spacePx(hint!.className, 'pr')).toBe(32);
   });
 });

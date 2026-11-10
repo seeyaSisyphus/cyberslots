@@ -54,9 +54,11 @@ const base = (over: Partial<GoalInfo> = {}): GoalInfo => ({
   ...over,
 });
 
-/** 悬停目标图标触发 Tip（Tip 走 hover + 400ms 延迟才渲染到 portal）。 */
+/** 悬停目标图标触发 Tip（Tip 走 hover + 400ms 延迟才渲染到 portal）。
+ *  锚点 = 行条行首类别图标槽（`[data-rail-lead]`，契约 542 五槽网格的 ① 槽）。 */
 async function hoverIcon(container: HTMLElement): Promise<string> {
-  const trigger = container.querySelector('.inline-flex.shrink-0.self-center');
+  // 事件从图标本体冒泡到 Tip 触发元素（Tip 挂在行首槽内部的图标上）。
+  const trigger = container.querySelector('[data-rail-lead] svg');
   expect(trigger).toBeTruthy();
   act(() => {
     trigger?.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));

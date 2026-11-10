@@ -33,6 +33,7 @@ import { BrandSpinner } from '../brand';
 import { CollapsibleGroup } from '../CollapsibleGroup';
 import { EngineIcon } from '../EngineIcon';
 import { RaceHorse } from '../RaceHorse';
+import { RailChevron, RailHeaderButton, RailHeaderRow, RailLeadIcon, RailMetrics, RailRow, RailTrail, RailTrailActions } from '../railRow';
 import { Tip } from '../Tip';
 import { fmtElapsed } from '@shared/format';
 import ArtifactZoom from './ArtifactZoom';
@@ -515,20 +516,18 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
-      <div className="flex items-center gap-2 px-3 py-1.5 text-[12px]">
-        <button
-          type="button"
-          onClick={() => setOpen(!open)}
-          aria-expanded={open}
-          className="flex min-w-0 flex-1 items-center gap-2 text-left transition hover:opacity-90"
-        >
-          <span className="grid h-4 w-4 shrink-0 place-items-center text-accent">
-            <RaceHorse size={11} />
-          </span>
+      {/* 五槽网格统一（契约 542）：左起始 **唯一** 16px 类别图标槽（赛场马 + 状态字形相邻），
+          尾标槽在最右缘放动作 + 折叠箭头 —— 与待办/变更/后台任务/塔逐像素贯通。 */}
+      <RailHeaderRow>
+        <RailHeaderButton onClick={() => setOpen(!open)} expanded={open}>
+          <RailLeadIcon tone="text-accent">
+            <RaceHorse size={13} />
+          </RailLeadIcon>
+          <span data-rail-title className="shrink-0 font-medium text-ink">{title}</span>
+          {/* 整场状态字形紧贴标题（进行中转轮 / 完赛冲线旗 / 异常圆点）：类别图标不被 loading 覆盖。 */}
           <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
             <PillToneIcon tone={tone} />
           </span>
-          <span className="shrink-0 font-medium text-ink">{title}</span>
           <Tip content={race.prompt} side="bottom">
             <span className="min-w-0 max-w-[200px] truncate text-ink-soft">
               {race.prompt}
@@ -555,49 +554,50 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
             </span>
           )}
           <span className="min-w-0 flex-1" />
-          {elapsed != null && (
-            <span className="shrink-0 font-mono text-[11px] leading-[19px] tabular-nums text-ink-faint">
-              {elapsed}
-            </span>
-          )}
-        </button>
+          <RailMetrics className="text-[11px] text-ink-faint">
+            <span>{elapsed}</span>
+          </RailMetrics>
+        </RailHeaderButton>
 
-        {/* 右侧动作按钮：继续就地执行；其余（去决策/去定稿/放行/去处理）仍开赛马页 */}
-        {shortActionKey ? (
-          <button
-            type="button"
-            onClick={handleShortAction}
-            disabled={resuming}
-            className="flex h-5 shrink-0 items-center gap-1 rounded bg-accent px-2 text-[10.5px] font-semibold text-white transition hover:opacity-90 active:scale-95 disabled:opacity-60"
-          >
-            {resuming && <BrandSpinner size={10} color="#fff" />}
-            {t(shortActionKey)}
-          </button>
-        ) : (
-          <Tip content={t(actionKey)} side="bottom">
+        {/* 尾标槽（右缘恒 R-32）：右侧动作（继续就地执行 / 去决策·去定稿·放行·去处理 开赛马页）
+            与折叠箭头同槽，使本行右缘与所有行条贯通。 */}
+        <RailTrailActions>
+          {shortActionKey ? (
             <button
               type="button"
-              onClick={goRace}
-              aria-label={t(actionKey)}
-              className="grid h-5 w-5 shrink-0 place-items-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-accent"
+              onClick={handleShortAction}
+              disabled={resuming}
+              className="flex h-5 shrink-0 items-center gap-1 rounded bg-accent px-2 text-[10.5px] font-semibold text-white transition hover:opacity-90 active:scale-95 disabled:opacity-60"
             >
-              <ArrowUpRight size={13} />
+              {resuming && <BrandSpinner size={10} color="#fff" />}
+              {t(shortActionKey)}
             </button>
-          </Tip>
-        )}
-      </div>
+          ) : (
+            <Tip content={t(actionKey)} side="bottom">
+              <button
+                type="button"
+                onClick={goRace}
+                aria-label={t(actionKey)}
+                className="grid h-5 w-5 shrink-0 place-items-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-accent"
+              >
+                <ArrowUpRight size={13} />
+              </button>
+            </Tip>
+          )}
+          <RailChevron expanded={open} />
+        </RailTrailActions>
+      </RailHeaderRow>
 
       {/* 原地展开区：完赛显示产物清单与引用入口，进行中显示成员态势 */}
       <CollapsibleGroup expanded={open}>
-        <div className="border-t border-line/40 px-3 pb-2 pt-1.5">
+        <div className="border-t border-line/40 pb-2 pt-1.5">
           {isDone ? (
             <div className="space-y-1">
               {artifacts.map((a) => (
-                <div
-                  key={a.kind}
-                  className="flex items-center gap-2 rounded-md px-2 py-1 text-ui transition hover:bg-bg-hover"
-                >
-                  <span className="text-[13px] leading-none shrink-0">{a.icon}</span>
+                <RailRow key={a.kind} className="rounded-md text-ui">
+                  <RailLeadIcon>
+                    <span className="text-[13px] leading-none">{a.icon}</span>
+                  </RailLeadIcon>
                   <span className="shrink-0 text-[12px] font-medium text-ink">{a.title}</span>
                   {a.roleLabel && (
                     <span className="shrink-0 rounded border border-line bg-bg-input px-1.5 py-0.5 text-[9.5px] text-ink-faint">
@@ -623,7 +623,8 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                     <MessageSquarePlus size={11} />
                     <span>{t('raceQuoteToChat')}</span>
                   </button>
-                </div>
+                  <RailTrail />
+                </RailRow>
               ))}
             </div>
           ) : (
@@ -631,14 +632,10 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
               {memberRows.map((m) => {
                 const cfg = raceRoleConfigOf(race.roles, m.role);
                 return (
-                  <div
-                    key={m.role}
-                    onClick={goRace}
-                    className="flex items-center gap-2 rounded-md px-2 py-1 text-ui transition hover:bg-bg-hover cursor-pointer"
-                  >
-                    <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                  <RailRow key={m.role} as="button" onClick={goRace} className="rounded-md text-ui">
+                    <RailLeadIcon>
                       <PillStatusIcon status={m.status} mode="row" />
-                    </span>
+                    </RailLeadIcon>
                     {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
                     <span className="shrink-0 text-[12px] font-semibold text-ink">
                       {t(raceRoleKey(m.role))}
@@ -666,7 +663,8 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                         {m.activity}
                       </span>
                     )}
-                  </div>
+                    <RailTrail />
+                  </RailRow>
                 );
               })}
             </div>

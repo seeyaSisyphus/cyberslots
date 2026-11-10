@@ -325,8 +325,10 @@ describe('MobileRaceStatusPill · 完赛态原地展开产物列表与查看/引
     // 点击横条展开
     const toggleBtn = container.querySelector('button');
     expect(toggleBtn).toBeTruthy();
-    // 行头不再挂左侧展开 chevron（2026-10-27 用户裁决：整行点击即展开/收起）。
-    expect(container.querySelector('.lucide-chevron-right')).toBeNull();
+    // 折叠箭头统一挂在**行尾尾标槽**（2026-11-08 桌面/移动端对齐收口）：行首只留
+    // 唯一 20px 类别图标槽，整行点击语义不变。
+    expect(toggleBtn?.firstElementChild?.className ?? '').toContain('h-5 w-5');
+    expect(container.querySelector('.lucide-chevron-right')).not.toBeNull();
     expect(toggleBtn?.getAttribute('aria-expanded')).toBe('false');
     await act(async () => {
       toggleBtn!.click();

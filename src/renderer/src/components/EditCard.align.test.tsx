@@ -317,25 +317,26 @@ describe('EditCard 与变更卡水平对齐契约', () => {
       );
     });
 
-    const headerButton = host.querySelector('.relative button') as HTMLButtonElement | null;
+    const headerButton = host.querySelector('[data-rail-header] button') as HTMLButtonElement | null;
     expect(headerButton).not.toBeNull();
-    const chevron = headerButton!.querySelector('svg');
-    expect(chevron).not.toBeNull();
-    // 标题首字左缘 = 主行 pl（RAIL_HEADER_ROW 统一承担）+ 折叠箭头宽度 + 图标/文字间距。
+    const lead = headerButton!.querySelector('[data-rail-lead]') as HTMLElement | null;
+    expect(lead, '行首 16px 类别图标槽在（契约 542 的 ① 槽）').not.toBeNull();
+    // 标题首字左缘 = 行壳 pl（12）+ 行首图标槽（16）+ 行间距（8）= 36。
     const headerRow = headerButton!.parentElement!;
     const titleInset = spacePx(headerRow.className, 'pl')
-      + Number(chevron!.getAttribute('width'))
+      + spacePx(headerButton!.className, 'pl')
+      + Number((lead!.className.match(/(?:^| )w-(\d+)/) ?? [])[1]) * 4
       + spacePx(headerButton!.className, 'gap');
 
-    const list = host.querySelector('ul') as HTMLUListElement | null;
     const row = host.querySelector('li') as HTMLLIElement | null;
-    expect(list).not.toBeNull();
     expect(row).not.toBeNull();
-    // 清单行正文左缘 = 列表容器 pl + 行首占位（行不得裸继承容器内边距，否则会向左探出 20px）。
-    const rowInset = spacePx(list!.className, 'pl') + spacePx(row!.className, 'pl');
+    // 清单行正文左缘 = 行壳 pl（12）+ 行首占位槽（16）+ 行间距（8）—— 由 <RailRow> 统一承担
+    const rowInset = spacePx(row!.className, 'pl')
+      + Number((row!.firstElementChild!.className.match(/(?:^| )w-(\d+)/) ?? [])[1]) * 4
+      + spacePx(row!.className, 'gap');
 
     expect(rowInset).toBe(titleInset);
-    expect(rowInset).toBe(32);
+    expect(rowInset).toBe(36);
 
     await act(async () => root.unmount());
     host.remove();

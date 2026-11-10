@@ -12,7 +12,7 @@
  */
 
 import { useMemo, useState } from 'react';
-import { CalendarClock, ChevronDown } from 'lucide-react';
+import { CalendarClock } from 'lucide-react';
 
 import type { CronRailDecision, CronTask } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
@@ -22,6 +22,7 @@ import { BrandSpinner } from './brand';
 import { ENGINE_LABELS } from './EngineIcon';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { cronTaskHasNoSchedule, describeCrons, describeOnce } from '@shared/cronFmt';
+import { RailChevron, RailHeaderButton, RailHeaderRow, RailLeadIcon, RailMetrics, RailRow, RailTrail, RailTrailActions } from './railRow';
 
 export interface CronRailView {
   /** 源会话（fork / 切引擎前的父会话）。 */
@@ -87,24 +88,30 @@ export default function CronRail({ sessionId }: { sessionId: string }): JSX.Elem
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
-      <div className="flex items-center gap-2 px-3 py-1.5">
-        <CalendarClock size={12} className="shrink-0 self-center text-accent" />
-        <button onClick={() => setOpen((v) => !v)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
-          <span className="shrink-0 text-[12px] font-medium leading-[19px] text-ink">
+      <RailHeaderRow>
+        <RailHeaderButton onClick={() => setOpen((v) => !v)} expanded={open}>
+          <RailLeadIcon tone="text-accent">
+            <CalendarClock size={13} strokeWidth={2} />
+          </RailLeadIcon>
+          <span data-rail-title className="shrink-0 text-[12px] font-medium leading-[19px] text-ink">
             {t('cronRailTitle', { n: view.tasks.length })}
           </span>
           <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink-faint">
             {view.tasks.map((x) => x.name).join(' · ')}
           </span>
-        </button>
-        <button
-          onClick={() => setOpen((v) => !v)}
-          className="flex shrink-0 items-center gap-1 self-center rounded-md px-1.5 text-[12px] font-medium leading-[19px] text-accent transition hover:bg-bg-active"
-        >
-          {open ? t('cronRailCollapse') : t('cronRailAct')}
-          <ChevronDown size={12} className={`self-center transition-transform ${open ? 'rotate-180' : ''}`} />
-        </button>
-      </div>
+        </RailHeaderButton>
+        <RailTrailActions>
+          <button
+            onClick={() => setOpen((v) => !v)}
+            className="rounded-md px-1.5 text-[12px] font-medium leading-[19px] text-accent transition hover:bg-bg-active"
+          >
+            {open ? t('cronRailCollapse') : t('cronRailAct')}
+          </button>
+        </RailTrailActions>
+        <RailTrail>
+          <RailChevron expanded={open} />
+        </RailTrail>
+      </RailHeaderRow>
 
       <CollapsibleGroup expanded={open}>
         <div className="pb-2">
@@ -114,35 +121,38 @@ export default function CronRail({ sessionId }: { sessionId: string }): JSX.Elem
               // 而非「已停用」——后者会让用户以为「关了就不会再跑」，与列表页口径一致。
               const noSchedule = cronTaskHasNoSchedule(task);
               return (
-                // 行首槽宽与上行图标同宽（w-3）+ 同 gap，任务名与标题第一个字对齐
-                <div key={task.id} className="flex items-center gap-2 px-3 py-0.5">
-                  <span className="flex w-3 shrink-0 justify-center">
+                // 与主行同一网格：行首 16px 槽（圆点居中）→ 正文恒 36px，排期落指标列 R-56
+                <RailRow key={task.id}>
+                  <RailLeadIcon>
                     <span className="h-1 w-1 rounded-full bg-ink-faint/50" />
-                  </span>
+                  </RailLeadIcon>
                   <span className="min-w-0 flex-1 truncate text-[12px] leading-[18px] text-ink">{task.name}</span>
                   {task.onceAt != null && (
-                    <span className="shrink-0 rounded-full bg-bg-active px-1.5 text-[10.5px] leading-[16px] text-ink-soft">
+                    <span className="shrink-0 rounded border border-line bg-bg-panel px-1.5 py-0.5 text-[10px] font-medium leading-none text-ink-soft">
                       {t('cronKindOnce')}
                     </span>
                   )}
                   {!task.enabled && !noSchedule && (
-                    <span className="shrink-0 rounded-full bg-bg-active px-1.5 text-[10.5px] leading-[16px] text-ink-faint">
+                    <span className="shrink-0 rounded border border-line bg-bg-panel px-1.5 py-0.5 text-[10px] font-medium leading-none text-ink-faint">
                       {task.onceAt != null && task.lastRunAt ? t('cronRailDone') : t('cronRailDisabled')}
                     </span>
                   )}
-                  <span className="shrink-0 text-[11px] leading-[18px] text-ink-faint">
-                    {task.onceAt != null
-                      ? describeOnce(task.onceAt, lang)
-                      : noSchedule
-                        ? t('cronKindManual')
-                        : describeCrons(task.crons?.length ? task.crons : [task.cron], lang)}
-                  </span>
-                </div>
+                  <RailMetrics className="text-[11px] text-ink-faint">
+                    <span>
+                      {task.onceAt != null
+                        ? describeOnce(task.onceAt, lang)
+                        : noSchedule
+                          ? t('cronKindManual')
+                          : describeCrons(task.crons?.length ? task.crons : [task.cron], lang)}
+                    </span>
+                  </RailMetrics>
+                  <RailTrail />
+                </RailRow>
               );
             })}
           </div>
 
-          <div className="mt-1.5 flex flex-wrap items-center justify-end gap-1.5 px-3">
+          <div className="mt-1.5 flex flex-wrap items-center justify-end gap-1.5 pl-9 pr-8">
             {notice && <span className="mr-auto text-[11px] leading-[19px] text-warn">{notice}</span>}
             <button
               onClick={() => void act('keep')}
@@ -170,7 +180,7 @@ export default function CronRail({ sessionId }: { sessionId: string }): JSX.Elem
           </div>
 
           {(copyBlocked || engineHint) && (
-            <div className="mt-1 space-y-0.5 px-3 text-right text-[11px] leading-[16px] text-ink-faint">
+            <div className="mt-1 space-y-0.5 pl-9 pr-8 text-right text-[11px] leading-[16px] text-ink-faint">
               {copyBlocked && <div>{t('cronRailCopyBlocked')}</div>}
               {engineHint && <div>{engineHint}</div>}
             </div>

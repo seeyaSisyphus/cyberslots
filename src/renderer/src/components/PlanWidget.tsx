@@ -5,7 +5,7 @@
  */
 
 import { useState } from 'react';
-import { ChevronRight, Circle, CircleCheck } from 'lucide-react';
+import { Circle, CircleCheck, ListTodo } from 'lucide-react';
 
 import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
@@ -13,9 +13,7 @@ import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
 import { HeightMorph } from './HeightMorph';
 import { latestTurnId, planDismissKey, resolveVisiblePlan } from '@shared/planVisibility';
-import { RailDismissButton } from './RailDismissButton';
-import { RAIL_HEADER_BTN, RAIL_HEADER_ROW, RAIL_LEAD_GAP, RAIL_LEAD_ICON_SLOT, RAIL_LIST, RAIL_LIST_RIGHT_COMPACT } from './railLayout';
-import { Tip } from './Tip';
+import { RailChevron, RailHeaderButton, RailHeaderRow, RailLeadIcon, RailMetrics, RailRow, RailTrail } from './railRow';
 
 const EMPTY_MESSAGES: UnifiedMessage[] = [];
 
@@ -38,33 +36,35 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
   const done = plan.entries.filter((e) => e.status === 'completed').length;
 
   return (
-    <div className="group border-b border-line bg-bg-panel/60">
-      <div className={RAIL_HEADER_ROW}>
-        <button
-          onClick={() => setOpen(!open)}
-          className={RAIL_HEADER_BTN}
-        >
-          <ChevronRight size={12} className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`} />
+    <div className="border-b border-line bg-bg-panel/60">
+      <RailHeaderRow
+        dismiss={{
+          label: t('todoDismissHint'),
+          onClick: () => useChatStore.getState().dismissPlan(sessionId, planDismissKey(plan, currentTurnId)),
+        }}
+      >
+        <RailHeaderButton onClick={() => setOpen(!open)} expanded={open}>
+          <RailLeadIcon tone="text-ink-soft">
+            <ListTodo size={13} strokeWidth={2} />
+          </RailLeadIcon>
           <span data-rail-title className="shrink-0 font-medium text-ink">{t('todoLabel')}</span>
           {/* 收起态不展示当前任务文本 — 只留进度，详情点开看。 */}
           <span className="flex-1" />
-          <span className="shrink-0 tabular-nums text-ink-faint">
-            {done}/{plan.entries.length}
-          </span>
-        </button>
-        <Tip content={t('todoDismissHint')}>
-          <RailDismissButton
-            label={t('todoDismissHint')}
-            onClick={() => useChatStore.getState().dismissPlan(sessionId, planDismissKey(plan, currentTurnId))}
-            className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-          />
-        </Tip>
-      </div>
+          <RailMetrics>
+            <span className="text-ink-faint">
+              {done}/{plan.entries.length}
+            </span>
+          </RailMetrics>
+          <RailTrail>
+            <RailChevron expanded={open} />
+          </RailTrail>
+        </RailHeaderButton>
+      </RailHeaderRow>
       <HeightMorph open={open}>
-        <ul className={`${RAIL_LIST} ${RAIL_LIST_RIGHT_COMPACT} max-h-44 space-y-1 overflow-y-auto pb-2 pt-0.5`}>
+        <ul className="max-h-44 space-y-1 overflow-y-auto pb-2 pt-0.5">
           {plan.entries.map((e, i) => (
-            <li key={i} className={`flex items-start ${RAIL_LEAD_GAP} text-ui transition hover:bg-bg-hover`}>
-              <span className={`mt-0.5 ${RAIL_LEAD_ICON_SLOT}`}>
+            <RailRow as="li" key={i} className="text-ui">
+              <RailLeadIcon>
                 {e.status === 'completed' ? (
                   <CircleCheck size={13} className="shrink-0 text-ink-faint" />
                 ) : e.status === 'in_progress' ? (
@@ -77,11 +77,12 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
                 ) : (
                   <Circle size={13} className="shrink-0 text-ink-faint" />
                 )}
-              </span>
-              <span className={e.status === 'completed' ? 'text-ink-soft' : e.status === 'in_progress' ? (running ? 'font-medium text-ink' : 'text-ink') : 'text-ink'}>
+              </RailLeadIcon>
+              <span className={`min-w-0 flex-1 ${e.status === 'completed' ? 'text-ink-soft' : e.status === 'in_progress' ? (running ? 'font-medium text-ink' : 'text-ink') : 'text-ink'}`}>
                 {e.content}
               </span>
-            </li>
+              <RailTrail />
+            </RailRow>
           ))}
         </ul>
         </HeightMorph>

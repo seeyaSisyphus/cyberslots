@@ -31,7 +31,7 @@ import {
 import type { RemoteBackgroundTask, ToolCallStatus } from '../rpc/protocol';
 import { useT, type MobileMsgKey } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
-import { RailChevron, RailIconSlot, RailOrbitIcon, RailRow, RailRowButton } from './RailRow';
+import { RAIL_KIND_CHIP, RailChevron, RailIconSlot, RailOrbitIcon, RailRow, RailRowButton, RailTrailSpacer } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { haptics } from '../services/haptics';
 
@@ -361,7 +361,8 @@ export default function BackgroundRailPill({
           {fmtDurationShort(current.elapsedMs)}
         </span>
       )}
-      {!countsOnly && <RailChevron expanded={open} />}
+      {/* 尾标槽恒定 20px：可展开行放箭头，counts-only 放占位 —— 主行与展开行的指标同一条右缘线。 */}
+      {countsOnly ? <RailTrailSpacer /> : <RailChevron expanded={open} />}
     </>
   );
 
@@ -416,9 +417,7 @@ export default function BackgroundRailPill({
                   </RailIconSlot>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 leading-5">
-                      <span className="shrink-0 rounded-full bg-bg-active px-1.5 py-0.5 text-[9.5px] leading-none text-ink-faint">
-                        {kindLabel(item.kind, t)}
-                      </span>
+                      <span className={RAIL_KIND_CHIP}>{kindLabel(item.kind, t)}</span>
                       <span className="truncate font-medium text-ink">
                         {item.title}
                       </span>
@@ -440,10 +439,12 @@ export default function BackgroundRailPill({
                         {fmtDurationShort(item.elapsedMs)}
                       </span>
                     )}
-                    {item.messageId && (
+                    {item.messageId ? (
                       <RailIconSlot className="text-ink-faint">
                         <ChevronRight size={12} className="shrink-0" />
                       </RailIconSlot>
+                    ) : (
+                      <RailTrailSpacer />
                     )}
                   </div>
                 </button>

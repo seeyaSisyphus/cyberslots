@@ -162,8 +162,11 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
 
     // 点击展开按钮
     const button = container.querySelector('button');
-    // 行头不再挂左侧展开 chevron（与手机端同构：整行点击即展开/收起）。
-    expect(container.querySelector('.lucide-chevron-right')).toBeNull();
+    // 契约 542：折叠箭头统一在**行尾尾标槽**（不再挂行首），与待办/变更/后台任务同一条 R-32 线。
+    const trail = container.querySelector('[data-rail-trail-actions]') as HTMLElement;
+    expect(trail).not.toBeNull();
+    expect(trail.querySelector('.lucide-chevron-right')).not.toBeNull();
+    expect(button?.firstElementChild?.hasAttribute('data-rail-lead')).toBe(true);
     expect(button?.getAttribute('aria-expanded')).toBe('false');
     await act(async () => {
       button?.click();

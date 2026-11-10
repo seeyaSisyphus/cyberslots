@@ -1,9 +1,13 @@
 // @vitest-environment jsdom
 /**
- * 桌面 QueuePanel 最右侧操作按钮与折叠按钮中线对齐规格测试：
- *  - 头部折叠按钮带有 h-5 w-5 居中插槽；
- *  - 队列项最右侧删除垃圾桶按钮带有 h-5 w-5 居中插槽；
- *  - 两者均在 px-3（12px）容器内最右侧，中线严格对齐锁定在 x = width - 22.0px。
+ * 桌面 QueuePanel 右侧对齐规格（契约 542 五槽网格）。
+ *
+ * 旧口径守的是「头部折叠箭头 20px 插槽中心 === 队列项垃圾桶 20px 插槽中心」——
+ * 那是「箭头在行尾、行内动作也在行尾」的旧结构下的一种局部凑法，代价是队列行用
+ * `px-3`（12px）而其它行条用 `pr-8`，右缘跨行条凸出 20px。
+ *
+ * 新口径：**右缘对齐优先**。折叠箭头进 16px 尾标槽（右缘 `R-32`），队列行同样
+ * `pr-8`，行内动作（引导/编辑/删除）作为最后一簇贴同一条 `R-32` 竖线。
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -12,6 +16,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionMeta } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { TopRails } from './Composer';
+import { RAIL_RIGHT_SLOT_PX, RAIL_TRAIL_SLOT_PX } from './railLayout';
+import { spacePx, widthPx } from '../test-utils/spacing';
 
 const SID = 's-desktop-queue-align';
 
@@ -98,32 +104,35 @@ afterEach(async () => {
   for (const c of containers.splice(0)) c.remove();
 });
 
-describe('桌面 QueuePanel 最右侧折叠箭头与垃圾桶严格中线对齐', () => {
-  it('头部折叠箭头位于最右侧且挂载 h-5 w-5，队列项尾部垃圾桶同样挂载 h-5 w-5', async () => {
+describe('桌面 QueuePanel 右侧与其它行条同一条 R-32 竖线', () => {
+  it('折叠箭头进 16px 尾标槽（右缘 32），队列行同样 pr-8', async () => {
     const host = await mount();
 
-    // 1. 头部折叠按钮位于最右侧且有 h-5 w-5
-    const headerBtn = host.querySelector('.queue-bump');
-    expect(headerBtn, '队列头部按钮存在').toBeTruthy();
-    const collapseChevron = headerBtn?.querySelector('span.h-5.w-5');
-    expect(collapseChevron, '头部包含 h-5 w-5 折叠箭头插槽').toBeTruthy();
-    expect(collapseChevron?.querySelector('svg.lucide-chevron-right')).toBeTruthy();
+    const header = host.querySelector('[data-rail-header]') as HTMLElement;
+    expect(header, '队列主行经行壳渲染').toBeTruthy();
+    // 右缘 = 隐藏槽 32px（本行条不可隐藏，但槽位仍保留）
+    expect(spacePx(header.className, 'pr')).toBe(RAIL_RIGHT_SLOT_PX);
 
-    // 2. 队列项行内的垃圾桶按钮挂载 h-5 w-5
-    const queueRow = host.querySelector('.queue-row-in');
+    const trail = header.querySelector('[data-rail-trail]') as HTMLElement;
+    expect(trail, '主行尾标槽存在').toBeTruthy();
+    expect(widthPx(trail.className)).toBe(RAIL_TRAIL_SLOT_PX);
+    expect(trail.querySelector('svg.lucide-chevron-right')).toBeTruthy();
+
+    // 队列项行：同一行壳（pl-3 / pr-8），行首 16px 图标槽
+    const queueRow = host.querySelector('.queue-row-in') as HTMLElement;
     expect(queueRow, '队列项行存在').toBeTruthy();
-    const trashBtn = queueRow?.querySelector('button[aria-label="删除"]');
-    expect(trashBtn, '删除垃圾桶按钮存在').toBeTruthy();
-    expect(trashBtn?.className).toContain('h-5');
-    expect(trashBtn?.className).toContain('w-5');
+    expect(spacePx(queueRow.className, 'pl')).toBe(12);
+    expect(spacePx(queueRow.className, 'pr')).toBe(RAIL_RIGHT_SLOT_PX);
+    expect(queueRow.firstElementChild?.getAttribute('data-rail-lead')).not.toBeNull();
 
-    // 3. 编辑与 steer 按钮同样为 h-5 w-5
-    const editBtn = queueRow?.querySelector('button[aria-label="编辑（回填输入框）"]');
-    expect(editBtn?.className).toContain('h-5');
-    expect(editBtn?.className).toContain('w-5');
-
-    const steerBtn = queueRow?.querySelector('button[aria-label^="引导"]');
-    expect(steerBtn?.className).toContain('h-5');
-    expect(steerBtn?.className).toContain('w-5');
+    // 行内动作（引导/编辑/删除）仍是 20px 图标槽，贴同一条右缘
+    const trashBtn = queueRow.querySelector('button[aria-label="删除"]') as HTMLElement;
+    expect(trashBtn).toBeTruthy();
+    expect(trashBtn.className).toContain('h-5');
+    expect(trashBtn.className).toContain('w-5');
+    const editBtn = queueRow.querySelector('button[aria-label="编辑（回填输入框）"]') as HTMLElement;
+    expect(editBtn.className).toContain('h-5');
+    const steerBtn = queueRow.querySelector('button[aria-label^="引导"]') as HTMLElement;
+    expect(steerBtn.className).toContain('h-5');
   });
 });

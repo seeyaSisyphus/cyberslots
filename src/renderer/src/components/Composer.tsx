@@ -111,6 +111,7 @@ import TowerRail, { useTowerRailState } from './TowerRail';
 import { WorkflowRail, useWorkflowRailState } from './WorkflowRail';
 import { BackgroundRail, useBackgroundRailData } from './BackgroundRail';
 import { anyRailSlotActive, RailStack, type RailSlot } from './RailStack';
+import { RailChevron, RailHeaderButton, RailHeaderRow, RailLeadIcon, RailMetrics, RailTrail, RailTrailActions, railRowClass } from './railRow';
 import { resolveVisibleChanges } from '@shared/changesVisibility';
 import { useChangedFiles } from './workspace/WorkspacePanel';
 
@@ -1638,26 +1639,29 @@ function QueuePanel({
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
-      <button
-        key={bump}
-        onClick={() => setOpen(!open)}
-        className="queue-bump flex w-full items-center gap-2 px-3 py-1.5 text-[12px] text-left transition"
-      >
-        <Clock size={12} className="shrink-0 text-ink-soft" />
-        <span className="shrink-0 font-medium text-ink">
-          {t('queueWaiting')} {queue.length}
-        </span>
-        {!open && queue[0] && (
-          <span className="min-w-0 max-w-[50%] shrink-0 truncate text-ink-faint">{queue[0].text}</span>
-        )}
-        <span className="min-w-0 flex-1" />
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
-          <ChevronRight size={12} className={`shrink-0 transition-transform ${open ? 'rotate-90' : ''}`} />
-        </span>
-      </button>
+      {/* 行条网格五槽（契约 542）：行首 16px 类别图标 → 标题 36px，尾标箭头恒在 R-32，
+          与待办/变更/后台任务同一条垂线（此前 arrow 在行尾、外壳用 px-3，右缘比同类凸出 20px）。 */}
+      <RailHeaderRow>
+        <RailHeaderButton onClick={() => setOpen(!open)} expanded={open}>
+          <RailLeadIcon tone="text-ink-soft">
+            <Clock size={13} strokeWidth={2} />
+          </RailLeadIcon>
+          <span data-rail-title key={bump} className="queue-bump shrink-0 font-medium text-ink">
+            {t('queueWaiting')} {queue.length}
+          </span>
+          {!open && queue[0] && (
+            <span className="min-w-0 max-w-[50%] shrink-0 truncate text-ink-faint">{queue[0].text}</span>
+          )}
+          <span className="min-w-0 flex-1" />
+          <RailMetrics />
+          <RailTrail>
+            <RailChevron expanded={open} />
+          </RailTrail>
+        </RailHeaderButton>
+      </RailHeaderRow>
       {open && (
-        // px-3 由容器统一承担：行内容左缘对齐标题行 chevron 左缘（与 PlanWidget 同手法），行自身不再垫 px-2。
-        <div className="no-scrollbar px-3 pb-1">
+        // 行壳统一承担 pl-3 / pr-8：清单行左缘与标题首字同列（36px），右缘与主行指标列同线。
+        <div className="no-scrollbar pb-1">
           {queue.map((item, i) => (
             <div
               key={item.id}
@@ -1668,9 +1672,11 @@ function QueuePanel({
                 if (dragFrom.current !== null && dragFrom.current !== i) moveQueued(sessionId, dragFrom.current, i);
                 dragFrom.current = null;
               }}
-              className="queue-row-in group flex items-baseline gap-1.5 py-1 transition hover:bg-bg-hover"
+              className={railRowClass('queue-row-in group py-1')}
             >
-              <GripVertical size={13} className="shrink-0 cursor-grab self-center text-ink-faint/60 group-hover:text-ink-faint" />
+              <RailLeadIcon>
+                <GripVertical size={13} className="cursor-grab text-ink-faint/60 group-hover:text-ink-faint" />
+              </RailLeadIcon>
               <Tip content={item.text} side="bottom">
                 <span className="min-w-0 flex-1 truncate text-[12px] leading-[20px] text-ink">
                   {item.text}
@@ -1818,7 +1824,7 @@ function QueuePanel({
           {steerNotice && (
             // pl-[19px] = 行首槽（GripVertical 13px）+ gap-1.5（6px）：提示条左缘与队列行
             // 正文/标题正文同列（12px 容器内边距 + 19px），不再顶到图标列而显得向左探出。
-            <div className="pl-[19px] pb-1 text-[11px] text-warn">
+            <div className="pb-1 pl-9 pr-8 text-[11px] text-warn">
               {t(
                 (
                   {
@@ -3824,23 +3830,22 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
-      <div className="flex items-baseline gap-2 px-3 py-1.5 text-[12px]">
-        {/* 计数 tip 按引擎口径：dsh 只给轮次（不给 token 计量），其余引擎给 tokens/预算。
-            两者互斥——dsh 的 tokensUsed 恒 0，挂 token tip 会显示「已用 0 tokens」。 */}
-        {goalRounds ? (
-          <Tip content={goalRounds.max === undefined ? goalTokenTip : t('goalRoundTip', { n: goalRounds.started, m: goalRounds.max })} side="bottom">
-            <span className="inline-flex shrink-0 self-center">
-              <Target size={12} className={goal.status === 'active' ? 'text-accent' : 'text-ink-faint'} />
+      {/* 行条网格五槽（契约 542）：Goal 无手动隐藏，但隐藏槽 32px **仍然保留**，
+          使本行右缘与其它行条贯通（旧实现用 px-3，右缘比同类向外凸出 20px）。 */}
+      <RailHeaderRow>
+        <RailLeadIcon tone={goal.status === 'active' ? 'text-accent' : 'text-ink-faint'}>
+          {/* 计数 tip 按引擎口径：dsh 只给轮次（不给 token 计量），其余引擎给 tokens/预算。
+              两者互斥——dsh 的 tokensUsed 恒 0，挂 token tip 会显示「已用 0 tokens」。 */}
+          <Tip
+            content={goalRounds && goalRounds.max !== undefined ? t('goalRoundTip', { n: goalRounds.started, m: goalRounds.max }) : goalTokenTip}
+            side="bottom"
+          >
+            <span className="inline-flex">
+              <Target size={13} strokeWidth={2} />
             </span>
           </Tip>
-        ) : (
-          <Tip content={goalTokenTip} side="bottom">
-            <span className="inline-flex shrink-0 self-center">
-              <Target size={12} className={goal.status === 'active' ? 'text-accent' : 'text-ink-faint'} />
-            </span>
-          </Tip>
-        )}
-        <span className="shrink-0 font-medium leading-[19px] text-ink">{statusLabel}</span>
+        </RailLeadIcon>
+        <span data-rail-title className="shrink-0 font-medium leading-[19px] text-ink">{statusLabel}</span>
         {/* 轮次进度（dsh）：续跑轮次是它的唯一进度语义，直接进主行。 */}
         {goalRounds && (
           <span className="shrink-0 font-sans text-[11px] leading-[19px] tabular-nums text-ink-soft">
@@ -3852,29 +3857,31 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
             {cleanGoalObjective(goal.objective)}
           </span>
         </Tip>
-        <span
-          className="shrink-0 min-w-[4.2rem] text-right font-mono text-[11px] leading-[19px] tabular-nums text-ink-faint"
-        >
-          {fmtElapsedClock(displaySeconds * 1000)}
-        </span>
-        {!terminalGoal && (paused ? (
-          <IconBtn title={t('goalResume')} disabled={pendingAction !== null} onClick={() => runControl('resume')}>
-            {pendingAction === 'resume' ? <BrandSpinner size={11} /> : <Play size={11} />}
-          </IconBtn>
-        ) : (
-          <IconBtn title={t('goalPause')} disabled={pendingAction !== null} onClick={() => runControl('pause')}>
-            {pendingAction === 'pause' ? <BrandSpinner size={11} /> : <Pause size={11} />}
-          </IconBtn>
-        ))}
-        {(!busy || goalLiveEdit) && (
-          <IconBtn title={t('goalEdit')} onClick={() => onEdit(cleanGoalObjective(goal.objective))}>
-            <Pencil size={11} />
-          </IconBtn>
-        )}
-        <IconBtn title={t('goalDelete')} onClick={() => setDeleteOpen(true)}>
-          <Trash2 size={11} />
-        </IconBtn>
-      </div>
+        <RailMetrics className="text-[11px] text-ink-faint">
+          <span className="min-w-[4.2rem] text-right">{fmtElapsedClock(displaySeconds * 1000)}</span>
+        </RailMetrics>
+        <RailTrailActions>
+          <>
+            {!terminalGoal && (paused ? (
+              <IconBtn title={t('goalResume')} disabled={pendingAction !== null} onClick={() => runControl('resume')}>
+                {pendingAction === 'resume' ? <BrandSpinner size={11} /> : <Play size={11} />}
+              </IconBtn>
+            ) : (
+              <IconBtn title={t('goalPause')} disabled={pendingAction !== null} onClick={() => runControl('pause')}>
+                {pendingAction === 'pause' ? <BrandSpinner size={11} /> : <Pause size={11} />}
+              </IconBtn>
+            ))}
+            {(!busy || goalLiveEdit) && (
+              <IconBtn title={t('goalEdit')} onClick={() => onEdit(cleanGoalObjective(goal.objective))}>
+                <Pencil size={11} />
+              </IconBtn>
+            )}
+            <IconBtn title={t('goalDelete')} onClick={() => setDeleteOpen(true)}>
+              <Trash2 size={11} />
+            </IconBtn>
+          </>
+        </RailTrailActions>
+      </RailHeaderRow>
       {/* 引擎自报的「上次评估未通过」原因（claude active_goal.last_reason）：
           只在 active 时存在，属于「还在推进」的状态说明，不是 blocked 终态。
           单行截断 + Tip 看全文，避免长原因把输入区顶高。 */}

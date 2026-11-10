@@ -148,6 +148,19 @@ export function RailIconSlot({
   );
 }
 
+/** 右缘尾标占位槽（20px，与 `RailChevron` / 行内动作图标槽同宽）：
+ *  展开行的指标（事件数 / 耗时 / 排期）必须与主行同类元素落在同一条右缘线上 ——
+ *  没有这个占位，指标就会向右顶进箭头槽 20px，主行与展开行逐行错位。 */
+export function RailTrailSpacer(): JSX.Element {
+  return <span className="flex h-5 w-5 shrink-0 items-center justify-center" aria-hidden />;
+}
+
+/** 行条「类别 chip」的唯一视觉（细描边 + 次级文字）。
+ *  **严禁**再用 `rounded-full bg-bg-active` + `text-ink-faint`：那是「已完成 / 禁用」
+ *  的中性死灰底，放在进行中的行上会被读成任务已经结束（2026-11-08 用户报障）。 */
+export const RAIL_KIND_CHIP =
+  'shrink-0 rounded border border-line bg-bg-panel px-1.5 py-0.5 text-[9.5px] font-medium leading-none text-ink-soft';
+
 /** 右缘微箭头：收起恒向右 `›`，展开顺时针 90° 指下（契约 49 手风琴公理）。 */
 export function RailChevron({ expanded = false, className = '' }: { expanded?: boolean; className?: string }): JSX.Element {
   return (

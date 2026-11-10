@@ -11,7 +11,7 @@
  * 按任务结构签名比对 —— 任务集合/状态真变化即自动重现。
  */
 import { useEffect, useMemo, useState } from 'react';
-import { Activity, Bot, ChevronDown, ChevronRight, Radar, TerminalSquare } from 'lucide-react';
+import { Activity, Bot, Radar, TerminalSquare } from 'lucide-react';
 
 import { fmtDurationShort } from '@shared/format';
 import {
@@ -27,9 +27,7 @@ import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { CollapsibleGroup } from './CollapsibleGroup';
-import { RailDismissButton } from './RailDismissButton';
-import { RAIL_HEADER_BTN, RAIL_HEADER_ROW, RAIL_HINT_AFTER_ICON } from './railLayout';
-import { Tip } from './Tip';
+import { RailChevron, RailHeaderButton, RailHeaderRow, RailHint, RailLeadIcon, RailMetrics, RailRow, RailTrail } from './railRow';
 
 const NO_MESSAGES: UnifiedMessage[] = [];
 const EMPTY_TASKS: BackgroundTaskView[] = [];
@@ -195,13 +193,13 @@ export function BackgroundRail({
   const rowBody = (
     <>
       {/* 类别图标恒在；进行态只在外侧叠星芒环绕（契约 49：loading 不得覆盖类别图标）。 */}
-      <span className="relative flex h-4 w-4 shrink-0 items-center justify-center text-accent">
+      <RailLeadIcon tone="text-accent" className="relative">
         <Activity size={13} strokeWidth={2} />
         {runningCount > 0 && (
           <AgentOrbitRing size={24} radius={10} starSizes={[1.9, 1.5, 1.2]} strokeWidth={0.55} dashArray="1 2" />
         )}
-      </span>
-      <span data-rail-first-text className="shrink-0 text-[12px] font-medium leading-[19px] text-ink">{t('bgRailTitle')}</span>
+      </RailLeadIcon>
+      <span data-rail-title data-rail-first-text className="shrink-0 text-[12px] font-medium leading-[19px] text-ink">{t('bgRailTitle')}</span>
       {runningCount > 1 && (
         <span className="shrink-0 text-[11px] leading-[19px] tabular-nums text-ink-faint">
           ({runningCount})
@@ -210,52 +208,27 @@ export function BackgroundRail({
       <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink-faint">
         {countsOnly ? t('bgRailRunning') : current?.title}
       </span>
-      {!countsOnly && current?.eventCount != null && (
-        <span className="shrink-0 font-mono text-[10.5px] leading-[19px] tabular-nums text-ink-faint/80">
-          {t('bgRailEvents', { n: current.eventCount })}
-        </span>
+      {!countsOnly && (current?.eventCount != null || currentElapsed != null) && (
+        <RailMetrics>
+          {current?.eventCount != null && <span>{t('bgRailEvents', { n: current.eventCount })}</span>}
+          {currentElapsed != null && <span>{fmtDurationShort(currentElapsed)}</span>}
+        </RailMetrics>
       )}
-      {!countsOnly && currentElapsed != null && (
-        <span className="shrink-0 font-mono text-[10.5px] leading-[19px] tabular-nums text-ink-faint/80">
-          {fmtDurationShort(currentElapsed)}
-        </span>
-      )}
-      {!countsOnly && (
-        <ChevronDown
-          size={12}
-          className={`shrink-0 self-center text-ink-faint transition-transform ${open ? 'rotate-180' : ''}`}
-        />
-      )}
+      <RailTrail>{!countsOnly && <RailChevron expanded={open} />}</RailTrail>
     </>
   );
 
   return (
-    <div className="group border-b border-line bg-bg-panel/60">
-      {/* pr-8 (32px) 为右侧 EyeOff 关闭按钮预留绝对定位槽位（与 PlanWidget / ChangesBar 等
-          各类行条右侧对齐贯通，勿改）。 */}
-      <div className={`${RAIL_HEADER_ROW} text-[12px]`}>
-        {countsOnly ? (
-          <div className={RAIL_HEADER_BTN}>{rowBody}</div>
-        ) : (
-          <button
-            onClick={() => setOpen((v) => !v)}
-            className={RAIL_HEADER_BTN}
-            aria-label={open ? t('bgRailCollapse') : t('bgRailExpand')}
-          >
-            {rowBody}
-          </button>
-        )}
-        <Tip content={t('bgRailDismissHint')}>
-          <RailDismissButton
-            label={t('bgRailDismissHint')}
-            onClick={(e) => {
-              e.stopPropagation();
-              dismissBackgroundRail(sessionId, data.signature);
-            }}
-            className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-          />
-        </Tip>
-      </div>
+    <div className="border-b border-line bg-bg-panel/60">
+      <RailHeaderRow dismiss={{ label: t('bgRailDismissHint'), onClick: () => dismissBackgroundRail(sessionId, data.signature) }}>
+        <RailHeaderButton
+          onClick={countsOnly ? undefined : () => setOpen((v) => !v)}
+          expanded={countsOnly ? undefined : open}
+          ariaLabel={countsOnly ? undefined : open ? t('bgRailCollapse') : t('bgRailExpand')}
+        >
+          {rowBody}
+        </RailHeaderButton>
+      </RailHeaderRow>
 
       <CollapsibleGroup expanded={open}>
         <div className="pb-1.5">
@@ -266,7 +239,8 @@ export function BackgroundRail({
               task.progressText != null || task.lastEvent != null || task.exitCode != null;
             return (
               <div key={task.id}>
-                <button
+                <RailRow
+                  as="button"
                   onClick={() => {
                     if (messageId) {
                       locate(messageId);
@@ -274,40 +248,26 @@ export function BackgroundRail({
                     }
                     setDetailId((prev) => (prev === task.id ? null : task.id));
                   }}
-                  className="flex w-full items-center gap-2 py-0.5 pl-3 pr-8 text-left transition hover:bg-bg-hover/50"
                 >
-                  <span className="flex h-4 w-4 shrink-0 items-center justify-center text-accent/80">
-                    {kindIcon(task.kind)}
-                  </span>
-                  <span className="shrink-0 rounded-full bg-bg-active px-1.5 text-[10px] leading-[15px] text-ink-faint">
+                  <RailLeadIcon tone="text-accent/80">{kindIcon(task.kind)}</RailLeadIcon>
+                  <span className="shrink-0 rounded border border-line bg-bg-panel px-1.5 py-0.5 text-[10px] font-medium leading-none text-ink-soft">
                     {kindLabel(task.kind, t)}
                   </span>
                   <span className="min-w-0 flex-1 truncate text-[12px] leading-[18px] text-ink">{task.title}</span>
-                  {task.eventCount != null && (
-                    <span className="shrink-0 font-mono text-[10.5px] leading-[18px] tabular-nums text-ink-faint/80">
-                      {t('bgRailEvents', { n: task.eventCount })}
-                    </span>
-                  )}
-                  {elapsedOf(task, at) != null && (
-                    <span className="shrink-0 font-mono text-[10.5px] leading-[18px] tabular-nums text-ink-faint/80">
-                      {fmtDurationShort(elapsedOf(task, at)!)}
-                    </span>
-                  )}
-                  <ChevronRight
-                    size={12}
-                    className={`shrink-0 text-ink-faint transition-transform ${
-                      !messageId && hasDetail && detailOpen ? 'rotate-90' : ''
-                    }`}
-                  />
-                </button>
+                  <RailMetrics>
+                    {task.eventCount != null && <span>{t('bgRailEvents', { n: task.eventCount })}</span>}
+                    {elapsedOf(task, at) != null && <span>{fmtDurationShort(elapsedOf(task, at)!)}</span>}
+                  </RailMetrics>
+                  <RailTrail />
+                </RailRow>
                 {!messageId && detailOpen && hasDetail && (
-                  <div data-rail-hint className={`space-y-0.5 pb-1 ${RAIL_HINT_AFTER_ICON} pr-8 text-[11px] leading-[16px] text-ink-faint`}>
+                  <RailHint className="space-y-0.5 pb-1 text-[11px] leading-[16px] text-ink-faint">
                     {task.progressText != null && <div className="break-words">{task.progressText}</div>}
                     {task.lastEvent != null && (
                       <div className="break-words font-mono text-[10.5px]">{task.lastEvent}</div>
                     )}
                     {task.exitCode != null && <div>{t('bgMonitorExitCode', { code: task.exitCode })}</div>}
-                  </div>
+                  </RailHint>
                 )}
               </div>
             );

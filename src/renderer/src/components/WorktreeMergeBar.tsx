@@ -19,6 +19,7 @@ import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
 import { BrandSpinner } from './brand';
+import { RailChevron, RailHeaderButton, RailHeaderRow, RailLeadIcon, RailTrail, RailTrailActions } from './railRow';
 
 export const BUSY_STATUSES = new Set(['running', 'awaiting', 'starting']);
 
@@ -103,24 +104,30 @@ export default function WorktreeMergeBar({
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
-      <div className="flex items-baseline gap-2 px-3 py-1.5 text-[12px]">
-        <button onClick={open} className="flex min-w-0 flex-1 cursor-pointer items-baseline gap-2 text-left">
-          {busy ? (
-            <BrandSpinner size={12} color="var(--accent)" className="shrink-0 self-center" />
-          ) : (
-            <GitMerge size={12} className={`shrink-0 self-center ${mergeInProgress ? 'text-warn' : 'text-ink-faint'}`} />
-          )}
-          <span className={`min-w-0 flex-1 truncate font-medium leading-[19px] ${mergeInProgress ? 'text-warn' : 'text-ink'}`}>
+      <RailHeaderRow>
+        <RailHeaderButton onClick={open}>
+          <RailLeadIcon tone={mergeInProgress ? 'text-warn' : 'text-ink-faint'}>
+            {busy ? <BrandSpinner size={13} color="var(--accent)" /> : <GitMerge size={13} />}
+          </RailLeadIcon>
+          <span
+            data-rail-title
+            className={`min-w-0 flex-1 truncate font-medium leading-[19px] ${mergeInProgress ? 'text-warn' : 'text-ink'}`}
+          >
             {label}
           </span>
-        </button>
-        <button
-          onClick={open}
-          className="shrink-0 cursor-pointer self-center rounded-md px-1.5 text-[12px] font-medium leading-[19px] text-accent transition hover:bg-bg-active"
-        >
-          {t('worktreeMergeTitle')}
-        </button>
-      </div>
+        </RailHeaderButton>
+        <RailTrailActions>
+          <button
+            onClick={open}
+            className="rounded-md px-1.5 text-[12px] font-medium leading-[19px] text-accent transition hover:bg-bg-active"
+          >
+            {t('worktreeMergeTitle')}
+          </button>
+        </RailTrailActions>
+        <RailTrail>
+          <RailChevron />
+        </RailTrail>
+      </RailHeaderRow>
     </div>
   );
 }

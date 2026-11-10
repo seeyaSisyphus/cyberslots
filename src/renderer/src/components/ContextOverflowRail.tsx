@@ -21,8 +21,7 @@ import { contextOverflowSignature, isContextOverflow } from '@shared/contextWind
 import { fmtTokens } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
-import { RailDismissButton } from './RailDismissButton';
-import { RAIL_HEADER_ROW } from './railLayout';
+import { RailHeaderRow, RailLeadIcon, RailTrailActions } from './railRow';
 import { Tip } from './Tip';
 
 /** 行条可见性（由 TopRails 调用，参与容器空壳守卫）。
@@ -69,52 +68,45 @@ export default function ContextOverflowRail({
   if (dismissed === signature) return null;
 
   return (
-    <div className="group border-b border-line bg-bg-panel/60">
-      {/* pr-8 (32px) 为右侧 X 关闭按钮预留绝对定位槽位（与 PlanWidget / ChangesBar 等
-          各类行条右侧对齐贯通，勿改）。 */}
-      <div className={`${RAIL_HEADER_ROW} gap-2 text-[12px]`}>
-        <span className="shrink-0 self-center text-warn">
-          <TriangleAlert size={12} />
-        </span>
-        <span className="min-w-0 flex-1 truncate font-medium text-ink">
+    <div className="border-b border-line bg-bg-panel/60">
+      <RailHeaderRow dismiss={{ label: t('ctxOverflowDismissHint'), onClick: () => dismiss(sessionId, signature) }}>
+        <RailLeadIcon tone="text-warn">
+          <TriangleAlert size={13} strokeWidth={2} />
+        </RailLeadIcon>
+        <span data-rail-title className="min-w-0 flex-1 truncate font-medium text-ink">
           {t('ctxOverflowRail', { used: fmtTokens(used), size: fmtTokens(size) })}
         </span>
+        <RailTrailActions>
         {/* 两条出路都在行条上就地可达：换更大窗口的模型 / 压缩当前会话。
             已归档会话是只读态（输入/发送/回退冻结）：行条**不挂** TopRails 的
             pointer-events-none 包裹（那只盖住底栏），ModelPicker 自身也无归档门
             且主进程 setModel 不拦归档 —— 故两个动作都必须在此显式门控，
             否则点一下就会把只读会话的模型改掉（2026-09-30 自查发现）。 */}
-        {!archived && (
-          <button
-            onClick={() => requestModelPicker(sessionId)}
-            className="shrink-0 self-center rounded-md border border-line px-2 py-0.5 text-[11px] font-medium text-ink-soft transition hover:border-accent/60 hover:text-accent"
-          >
-            {t('ctxOverflowSwitch')}
-          </button>
-        )}
-        {!archived && compactCapable && (
-          <Tip content={busy || compacting ? t('compactBusy') : t('ctxOverflowCompactHint')}>
+          {!archived && (
             <button
-              onClick={() => {
-                if (busy || compacting) return;
-                setCompacting(true);
-                void compactSession().finally(() => setCompacting(false));
-              }}
-              disabled={busy || compacting}
-              className="shrink-0 self-center rounded-md border border-line px-2 py-0.5 text-[11px] font-medium text-ink-soft transition hover:border-accent/60 hover:text-accent disabled:opacity-50 disabled:hover:border-line disabled:hover:text-ink-soft"
+              onClick={() => requestModelPicker(sessionId)}
+              className="rounded-md border border-line px-2 py-0.5 text-[11px] font-medium text-ink-soft transition hover:border-accent/60 hover:text-accent"
             >
-              {compacting ? t('ctxOverflowCompacting') : t('ctxOverflowCompact')}
+              {t('ctxOverflowSwitch')}
             </button>
-          </Tip>
-        )}
-        <Tip content={t('ctxOverflowDismissHint')}>
-          <RailDismissButton
-            label={t('ctxOverflowDismissHint')}
-            onClick={() => dismiss(sessionId, signature)}
-            className="absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-          />
-        </Tip>
-      </div>
+          )}
+          {!archived && compactCapable && (
+            <Tip content={busy || compacting ? t('compactBusy') : t('ctxOverflowCompactHint')}>
+              <button
+                onClick={() => {
+                  if (busy || compacting) return;
+                  setCompacting(true);
+                  void compactSession().finally(() => setCompacting(false));
+                }}
+                disabled={busy || compacting}
+                className="rounded-md border border-line px-2 py-0.5 text-[11px] font-medium text-ink-soft transition hover:border-accent/60 hover:text-accent disabled:opacity-50 disabled:hover:border-line disabled:hover:text-ink-soft"
+              >
+                {compacting ? t('ctxOverflowCompacting') : t('ctxOverflowCompact')}
+              </button>
+            </Tip>
+          )}
+        </RailTrailActions>
+      </RailHeaderRow>
     </div>
   );
 }

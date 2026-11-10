@@ -417,8 +417,11 @@ describe('TowerRail · 收起态右侧态势（方案 A：去彩球密码串 + �
     for (const emoji of ['✅', '🔵', '🟡', '🟢', '🚫', '🔴']) {
       expect(summary!.textContent).not.toContain(emoji);
     }
-    // 右对齐：主行按钮内 summary 前必须有 flex-1 弹性留白撑开器
-    expect(summary!.previousElementSibling?.className).toContain('flex-1');
+    // 右对齐（契约 542）：summary 落在指标列（RailMetrics）里，指标列前必须有 flex-1
+    // 弹性留白撑开器 —— 这样它才恒贴 R-56 那条竖线，而不是跟着文本长度浮动。
+    const metrics = summary!.closest('[data-rail-metrics]') as HTMLElement | null;
+    expect(metrics).not.toBeNull();
+    expect(metrics!.previousElementSibling?.className).toContain('flex-1');
   });
 
   it('★ 阻塞 + 实时在跑并存：按「阻塞 1 · 2 在跑 · 已合并 0/2」着色输出，全部合并出绿色 ✓', () => {

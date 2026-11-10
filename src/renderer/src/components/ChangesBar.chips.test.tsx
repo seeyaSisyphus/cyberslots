@@ -170,14 +170,17 @@ describe('变更面板中性标注 chip', () => {
     const { host, root } = await renderInto(<ChangesBar sessionId={sessionId} entries={entries} />);
     try {
       // 展开文件清单（内容本就挂载，点击用于覆盖真实交互路径）。
-      const toggle = host.querySelector('.relative button') as HTMLButtonElement;
+      const toggle = host.querySelector('[data-rail-header] button') as HTMLButtonElement;
       expect(toggle).not.toBeNull();
       await act(async () => toggle.click());
 
       const rows = host.querySelectorAll('li');
       expect(rows.length).toBe(2);
       const first = rows[0]!;
-      expect(first.className).toContain('flex-wrap');
+      // 行壳由 <RailRow> 统一承担（不在行容器上换行；可换行的只有正文区）。
+      expect(first.className).toContain('pl-3');
+      expect(first.className).toContain('pr-8');
+      expect((first.children[1] as HTMLElement).className).toContain('flex-wrap');
       expect(first.textContent).toContain('外部已改');
       const text = first.textContent ?? '';
       const nameIdx = text.indexOf('a.ts');
