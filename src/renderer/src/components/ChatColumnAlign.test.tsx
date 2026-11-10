@@ -3,7 +3,7 @@
  * 主对话列横向几何同轴对齐契约测试（契约 111 / 契约 80 / 契约 514）：
  *
  * 内容列与输入框文本基准 = 输入框外框上部水平直线的左右视觉切点 `[cardLeft + 16, cardRight - 16]`。
- * TopRails 在此基础上每侧单独多内收 2px（契约 514 的回归锚点）；正文、审批／提问列和输入框排版不随 rail 联动。
+ * TopRails 严格遵循该基准（契约 514 回归锚点：废除 18px 独立内收，与正文内容列 16px 切点 736px 绝对 0 偏差对齐）。
  *
  * 无论宽列（≥816px）、过渡列（768~816px）还是展开右侧面板后的窄列（<768px），
  * 也无论短对话（未溢出）还是长对话（出现 4px 纵向滚动条）：
@@ -143,7 +143,7 @@ function resolveElementBoxes(
 
 const roots: Root[] = [];
 
-describe('ChatView × Composer × QuestionPin 16px 内容基准与 rail 独立 18px 内缩契约（契约 111 / 契约 80）', () => {
+describe('ChatView × Composer × QuestionPin 16px 内容基准与 TopRails 绝对同轴对齐契约（契约 111 / 契约 80 / 契约 514）', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     document.body.innerHTML = '';
@@ -300,15 +300,12 @@ describe('ChatView × Composer × QuestionPin 16px 内容基准与 rail 独立 1
     const pinGeom = resolveElementBoxes(columnHost, pinInner, colWidth, hasOverflow);
     expect(pinGeom.contentBox.right).toBe(outerStraight.right);
 
-    // ⑥ 只有 TopRails 每侧额外内缩 2px；其余内容列保持原基准（契约 514）
+    // ⑥ TopRails 严格遵循 16px 切点，与正文内容列绝对 0px 偏差同轴对齐（契约 514）
     const topRails = composerCard.previousElementSibling as HTMLElement;
     expect(topRails).not.toBeNull();
     const railsGeom = resolveElementBoxes(columnHost, topRails, colWidth, hasOverflow);
-    expect(COMPOSER_TOP_RAILS_EXTRA_INSET_PX).toBe(2);
-    expect(railsGeom.borderBox).toEqual({
-      left: outerStraight.left + COMPOSER_TOP_RAILS_EXTRA_INSET_PX,
-      right: outerStraight.right - COMPOSER_TOP_RAILS_EXTRA_INSET_PX,
-    });
+    expect(COMPOSER_TOP_RAILS_EXTRA_INSET_PX).toBe(0);
+    expect(railsGeom.borderBox).toEqual(outerStraight);
 
     // ⑦ PermissionSheet 内层内容列左右边界 === 上部直线左右端点（契约 80 / 契约 111）
     const permOuter = scrollWrap.nextElementSibling as HTMLElement;

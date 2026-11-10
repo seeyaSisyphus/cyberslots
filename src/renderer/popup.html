@@ -14,13 +14,15 @@
        总高 74px，与主进程 POPUP_CHROME_TOTAL_H 对齐。
     */
     html[data-theme="dark"] {
-      --tabstrip-bg: #0f0e0e;
-      --bar-bg: #1c1b19;
+      --tabstrip-bg: #0d0c0b;
+      --bar-bg: #1c1b18;
       --bar-fg: #cecdc3;
       --bar-border: #2a2926;
       --btn-hover: #262522;
       --btn-active: #35494f;
-      --tab-hover: #21201d;
+      --tab-hover: rgba(255, 255, 255, 0.06);
+      --tab-active-top: #cea54b;
+      --tab-divider: rgba(255, 255, 255, 0.12);
       --input-bg: #121110;
       --input-fg: #e8e6df;
       --input-placeholder: #8c887f;
@@ -29,29 +31,33 @@
     }
 
     html[data-theme="light"] {
-      --tabstrip-bg: #f0ecdf;
-      --bar-bg: #f7f4ec;
-      --bar-fg: #37352f;
-      --bar-border: #d8d3c3;
-      --btn-hover: #e3ddcc;
+      --tabstrip-bg: #ece6d8;
+      --bar-bg: #fffdfa;
+      --bar-fg: #2c2a24;
+      --bar-border: #dcd6c5;
+      --btn-hover: #e8e2d2;
       --btn-active: #bcd3da;
-      --tab-hover: #e8e3d3;
-      --input-bg: #ffffff;
-      --input-fg: #37352f;
+      --tab-hover: rgba(0, 0, 0, 0.05);
+      --tab-active-top: #96721f;
+      --tab-divider: rgba(0, 0, 0, 0.15);
+      --input-bg: #f8f5ec;
+      --input-fg: #2c2a24;
       --input-placeholder: #8a877f;
       --accent: #96721f;
       --err: #c5493f;
     }
 
     html[data-theme="white"] {
-      --tabstrip-bg: #f8f9fa;
+      --tabstrip-bg: #edf0f4;
       --bar-bg: #ffffff;
       --bar-fg: #1f2328;
-      --bar-border: #e5e7eb;
-      --btn-hover: #eef0f3;
+      --bar-border: #e1e4e8;
+      --btn-hover: #eef1f5;
       --btn-active: #e0e3e7;
-      --tab-hover: #eef0f3;
-      --input-bg: #ffffff;
+      --tab-hover: rgba(0, 0, 0, 0.04);
+      --tab-active-top: #96721f;
+      --tab-divider: rgba(0, 0, 0, 0.1);
+      --input-bg: #f6f8fa;
       --input-fg: #1f2328;
       --input-placeholder: #8c959f;
       --accent: #96721f;
@@ -77,7 +83,7 @@
       height: 36px;
       display: flex;
       align-items: flex-end;
-      gap: 2px;
+      gap: 0;
       padding: 0 6px 0 max(8px, calc(env(titlebar-area-x, 0px) + 8px));
       padding-right: calc(100% - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100%) + 8px);
       background: var(--tabstrip-bg);
@@ -194,7 +200,7 @@
       height: 14px;
       background: var(--bar-border);
       opacity: 0.7;
-      margin: 0 6px 8px 3px;
+      margin: 0 8px 10px 4px;
       flex: none;
     }
 
@@ -204,34 +210,93 @@
       display: flex;
       align-items: center;
       gap: 6px;
-      height: 30px;
-      max-width: 190px;
+      height: 32px;
+      max-width: 195px;
       min-width: 60px;
-      padding: 0 6px 0 10px;
+      padding: 0 8px 0 12px;
       border: none;
-      border-radius: 8px 8px 0 0;
+      border-top: 2px solid transparent;
+      border-top-left-radius: 8px;
+      border-top-right-radius: 8px;
       background: transparent;
       color: var(--bar-fg);
-      opacity: 0.78;
+      opacity: 0.68;
       font-size: 12px;
       font-family: inherit;
       cursor: pointer;
       flex: 0 1 auto;
-      transition: background .12s ease, opacity .12s ease, color .12s ease;
+      transition: opacity .15s ease, color .15s ease;
       position: relative;
     }
 
-    #tabs .tab:hover {
-      background: var(--tab-hover);
+    /* 未激活态 hover 背景胶囊 */
+    #tabs .tab:not(.active):hover {
       opacity: 1;
+      color: var(--bar-fg);
     }
 
-    /* 活动页签：与下方 #bar 完全同底色，形成从工具栏向上隆起的一体感 */
+    #tabs .tab:not(.active)::before {
+      content: "";
+      position: absolute;
+      inset: 3px 2px;
+      border-radius: 6px;
+      background: transparent;
+      transition: background .12s ease;
+      z-index: 0;
+      pointer-events: none;
+    }
+
+    #tabs .tab:not(.active):hover::before {
+      background: var(--tab-hover);
+    }
+
+    /* 未激活 Tab 之间的细垂直分割线（右侧） */
+    #tabs .tab:not(.active):not(:hover):not(:has(+ .tab.active)):not(:has(+ .tab:hover)):not(:has(+ .newtab))::after {
+      content: "";
+      position: absolute;
+      right: 0;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 1px;
+      height: 14px;
+      background: var(--tab-divider);
+      z-index: 1;
+      pointer-events: none;
+    }
+
+    /* 活动页签：Chrome 经典反圆角 + 顶边黑金微光高光 + 与下方工具栏无缝融合 */
     #tabs .tab.active {
       background: var(--bar-bg);
       color: var(--bar-fg);
       opacity: 1;
-      font-weight: 500;
+      font-weight: 550;
+      z-index: 2;
+      border-top: 2px solid var(--tab-active-top);
+      border-top-left-radius: 8px;
+      border-top-right-radius: 8px;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.05);
+    }
+
+    /* 左右外反圆角 */
+    #tabs .tab.active::before,
+    #tabs .tab.active::after {
+      content: "";
+      position: absolute;
+      bottom: 0;
+      width: 8px;
+      height: 8px;
+      pointer-events: none;
+      z-index: 2;
+    }
+
+    #tabs .tab.active::before {
+      left: -8px;
+      background: radial-gradient(circle at 0 0, transparent 8px, var(--bar-bg) 8.5px);
+    }
+
+    #tabs .tab.active::after {
+      right: -8px;
+      background: radial-gradient(circle at 100% 0, transparent 8px, var(--bar-bg) 8.5px);
     }
 
     #tabs .tab.frozen {
@@ -244,12 +309,14 @@
       white-space: nowrap;
       flex: 1 1 auto;
       line-height: 1.2;
+      z-index: 1;
     }
 
     #tabs .tab .icon {
       flex: none;
       width: 12px;
       height: 12px;
+      z-index: 1;
     }
 
     #tabs .tab .icon.owner {
@@ -273,16 +340,23 @@
       padding: 0;
       background: transparent;
       color: inherit;
-      opacity: 0.55;
+      opacity: 0.35;
       cursor: pointer;
       margin-left: 2px;
-      transition: background .12s ease, opacity .12s ease, color .12s ease;
+      transition: background .12s ease, opacity .12s ease, color .12s ease, transform .12s ease;
+      z-index: 1;
+    }
+
+    #tabs .tab.active .close,
+    #tabs .tab:hover .close {
+      opacity: 0.7;
     }
 
     #tabs .tab .close:hover {
-      background: var(--btn-hover);
-      opacity: 1;
+      background: rgba(209, 77, 65, 0.14);
       color: var(--err);
+      opacity: 1;
+      transform: scale(1.08);
     }
 
     #tabs .tab .close svg {
@@ -300,14 +374,14 @@
       align-items: center;
       justify-content: center;
       border: none;
-      border-radius: 50%;
+      border-radius: 6px;
       background: transparent;
       color: var(--bar-fg);
       cursor: pointer;
       padding: 0;
-      margin-left: 2px;
-      margin-bottom: 2px;
-      opacity: 0.8;
+      margin-left: 6px;
+      margin-bottom: 3px;
+      opacity: 0.75;
       transition: background .12s ease, opacity .12s ease;
     }
 
