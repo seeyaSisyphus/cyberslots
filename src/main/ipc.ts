@@ -723,6 +723,7 @@ export function registerIpc(
     { slot: (summarizeIpcArgs([args[0]]) as unknown[])[0], input: { len: typeof args[1] === 'string' ? (args[1] as string).length : 0 } },
   ]);
   handle(IPC.antigravityAccountLoginCancel, (_e, slot: unknown) => accountPool().cancelLogin(accountSlot(slot)));
+  handle(IPC.antigravityAccountLogout, (_e, slot: unknown) => accountPool().logout(accountSlot(slot)));
   // Qoder ACP 模型目录 — 无活会话时起一次性只读 ACP 探针（initialize → session/new
   // → 逐模型 reasoning_effort → 清理）。force = 显式刷新（绕过成功缓存与失败冷却）。
   handle(IPC.qoderCatalogGet, async (_e, force?: boolean) => {

@@ -22,6 +22,9 @@ export const zh = {
   antigravityLoginSubmit: "提交登录",
   antigravityLoginCancel: "取消",
   antigravityLoginWaiting: "正在等待 agy 完成登录，请勿重复提交。",
+  antigravityLogout: "退出登录",
+  antigravityLogoutConfirm: "确认退出",
+  antigravityLogoutConfirmBody: "退出后将删除该槽位的登录凭据并清除额度缓存；使用该账号的现有会话将无法继续，需重新登录。确定退出吗？",
   antigravityCopied: "登录 URL 已复制，请到浏览器打开",
   antigravityCopyFailed: "复制失败，请手动选择 URL 复制",
 } as const;
@@ -50,6 +53,9 @@ export const en = {
   antigravityLoginSubmit: "Submit sign-in",
   antigravityLoginCancel: "Cancel",
   antigravityLoginWaiting: "Waiting for agy to finish signing in. Do not submit again.",
+  antigravityLogout: "Sign out",
+  antigravityLogoutConfirm: "Confirm sign out",
+  antigravityLogoutConfirmBody: "This removes the slot's credentials and cached quota. Existing chats using this account cannot continue until you sign in again. Continue?",
   antigravityCopied: "Sign-in URL copied; open it in a browser",
   antigravityCopyFailed: "Copy failed; select and copy the URL manually",
 } as const;

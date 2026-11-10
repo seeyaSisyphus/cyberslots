@@ -40,6 +40,7 @@ import {
   indexRacesByHost,
   isSidebarMember,
 } from './sidebar/sidebarModel';
+import { revealSidebarSession } from './sidebar/revealScroll';
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 
@@ -134,8 +135,8 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   // （只动包含目标的那一组），然后等展开动画/重渲染完成后滚动到该行。
   const reveal = useChatStore((s) => s.sidebarReveal);
   const revealHandled = useRef(0);
-  const revealScrollTimer = useRef<ReturnType<typeof setTimeout>>();
-  useEffect(() => () => clearTimeout(revealScrollTimer.current), []);
+  const revealCancel = useRef<(() => void) | null>(null);
+  useEffect(() => () => revealCancel.current?.(), []);
   useEffect(() => {
     if (!reveal || reveal.nonce === revealHandled.current) return;
     revealHandled.current = reveal.nonce;
@@ -146,20 +147,15 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
     if (groups.workspaces.some((g) => g.sessions.some((m) => m.id === id))) setWsCollapsed(false);
     if (groups.projects.some((g) => g.sessions.some((m) => m.id === id))) setProjCollapsed(false);
     if (groups.chats.some((m) => m.id === id)) setChatCollapsed(false);
-    // 滚动时机：CollapsibleGroup 展开动画 200ms + 分页放大/归档还原的重渲染。
-    // 找不到（被筛选器滤掉 / 不入侧栏的会话）重试几轮后静默放弃。
-    // 计时器挂 ref 而非 effect cleanup：groups 变化引发的重跑不应取消在途重试。
-    clearTimeout(revealScrollTimer.current);
-    let tries = 0;
-    const attempt = (): void => {
-      const el = listFade.ref.current?.querySelector(`[data-session-id="${CSS.escape(id)}"]`);
-      if (el) {
-        el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
-        return;
-      }
-      if (++tries < 8) revealScrollTimer.current = setTimeout(attempt, 75);
-    };
-    revealScrollTimer.current = setTimeout(attempt, 240);
+    // 只滚侧栏列表自身：`scrollIntoView` 的 `nearest` 语义会把目标贴在视口边
+    // （上/下都没有上下文），且会连带滚动折叠组的隐藏滚动容器 —— 2026-11-10
+    // 用户实测「定位到底边 / 上面的对话都不在视窗」的根因。展开动画、分页放大
+    // 与排序重排都要等布局稳定；滚动后还要短窗校正布局漂移（见 revealScroll.ts）。
+    revealCancel.current?.();
+    revealCancel.current = revealSidebarSession({
+      getScroller: () => listFade.ref.current,
+      sessionId: id,
+    });
   }, [reveal, groups, listFade.ref]);
   const quickNewChat = (engine: EngineId, opts?: EnginePickOpts): void =>
     // dsh 模式（会话级、创建时定）：菜单里选的是哪个模式就带哪个，缺省由主进程

@@ -431,3 +431,36 @@ SGVsbG8gd29ybGQ…
 - **窄态兜底**：沿用 `NARROW_ROW_PX=460`；窄抽屉时两个复选项回落到第二行，避免把筛选框挤成只剩图标；默认 800px 宽抽屉保持一行。
 
 **验证**：`npx vitest run src/renderer/src/components/WebDebugDrawer.test.tsx` 定向 **32 例通过**（同文件另 1 例既有 `modal-backdrop` 遮罩断言受其他会话在途改动影响，与本改动无关）；`npx tsc --noEmit -p tsconfig.web.json` exit 0；`npx oxlint` 0 warning / 0 error；800px / 400px 静态版式核对通过；按契约 417 未跑全量。**待用户实测**：默认宽度下第一行顺序与复选框位置；拖窄至 <460px 时复选项回到第二行。
+
+## 内置浏览器 DevTools 从自身窗口关闭后的状态回写（2026-11-10）
+
+**背景与判据（功能设计遗漏补齐）**：用户附截图反馈「点击内置浏览器的弹出 DevTools，在 DevTools 弹窗里关闭后，浏览器面板没响应关闭事件，DevTools 按钮还高亮着」。根因：`tab.devtoolsOpen` 是工具条按钮高亮与 `webOpenDevtools` 开/关分流的唯一真源，但此前只在应用内三条入口置位（`toggleDevtools` / `setDevtoolsMode` / 右键「检查」）；用户从 DevTools 自己的窗口关闭（停靠面板 ✕ / 独立窗口点标题栏 ✕）不经过这些入口，主进程也没有监听 Electron 的 `devtools-closed` —— 状态永远停在「开着」，按钮持续高亮，再点一下还会先走 `closeDevTools()`（看起来关不掉）。属「同一交互只规划了应用内开关一条入口、漏了 DevTools 自身关闭入口」的功能设计遗漏。
+
+**落地实现**：
+
+- **关闭回写（`src/main/webbrowser/WebBrowserService.ts`）**：`wireWebContents` 单点挂 `devtools-closed`，先以 `wc.isDestroyed() || wc.isDevToolsOpened()` 判活，再把 `tab.devtoolsOpen` 落回 `false` 并 `pushState`（主窗面板与弹出浏览器窗共用同一状态出口）；重复事件幂等。换停靠模式是 `closeDevTools()` → `openDevTools()` 连发，事件若滞后到重开之后不会被误标关闭。打开方向不旁听：三条既有入口都会同步置 true，Electron 没有 F12 之类的隐式开门路径。
+- **真机口径（Electron 44.5.1 / Linux）**：detached DevTools 窗口收到真实 `WM_DELETE_WINDOW`（等同点 ✕）后 `devtools-closed` 必发、`isDevToolsOpened()` 立即为 false，关闭后直接 `openDevTools()` 可重新拉起；`xdotool windowclose` 走 XDestroyWindow、会绕过 Chromium 关闭路径（不触发事件），不能用它模拟 ✕。
+
+**验证**：新增 `src/main/webbrowser/devtoolsLifecycle.test.ts` 5 例（真实调用 `wireWebContents` 注册到 webContents 上的监听器：关闭回写 / 幂等 / close→open 连发判活守卫 / 已销毁守卫），不是源码字符串断言；`npx vitest run src/main/webbrowser` → **23 文件 / 479 例全绿**；`oxlint` 改动两文件 0 问题；`typecheck:node` 通过；`typecheck:tests` 被并行会话的 `mobile/src/i18n` 缺 `towerDegrade_unowned-legacy` 键阻断（与本改动无关）；按契约 417 **未跑全量**。**待用户实测**：重启应用 → 打开内置浏览器 → 点 DevTools 打开独立窗口 → 用 DevTools 窗口自己的 ✕ 关闭 → 面板 DevTools 按钮立即取消高亮，再点一次可直接重新打开；`userData/logs/main-YYYY-MM-DD.jsonl` 可见 `web.view devtools closed`。
+
+## 内置浏览器页签视觉重塑与激活态优雅反圆角（2026-11-10）
+
+**背景与判据（功能设计遗漏补齐 / UI 视觉体验收口）**：用户附对比截图反馈「内置浏览器页签，当前激活的页签太不明显了，可以参考图二chrome的设计，但要做的比chrome更美观优雅」。排查确认属功能设计遗漏与桌面端 UI 规范收口：此前页签在浅色/白模式下，底槽 `--tabstrip-bg` 与激活页签/工具栏 `--bar-bg` 亮度差不足 3%，激活页签缺乏物理实体感与凸起层次；激活页签底部为生硬 90° 直角拼接，缺乏现代顶级浏览器的一体化生长感；未激活页签紧挨排列、缺失垂直分割线，关闭按钮全部常驻显现导致多标签时视觉杂乱。
+
+**落地实现**：
+
+- **Chrome 经典外反圆角与实体卡片形态（`src/renderer/popup.html`）**：
+  - 激活页签底部左右两侧采用 8px 平滑外反圆角（Inverted fillet / Concave curves，基于 `radial-gradient` 纯数学羽化切角与下方的工具栏无缝相融）；
+  - 顶部施加 2px 品牌金圆角高光微边框（`border-top: 2px solid var(--tab-active-top)`），在 Light/White 纯净象牙白或 Dark 沉稳黑金卡片背景上凸显，字重升维 550，激活态一眼即辨；
+  - 调优三大主题明度阶梯：Light 模式底槽压深为 `#ece6d8`，激活页签与工具栏提升为象牙白 `#fffdfa`（明度对比由 1.05:1 飞跃至 1.35:1）；Dark 模式增强深灰金实体质感与微阴影；White 模式搭配纯白卡片与冷灰底槽。
+- **未激活细分割线与悬停圆角胶囊（`src/renderer/popup.html`）**：
+  - 未激活页签之间增设 14px 细微竖直分割线（`var(--tab-divider)`）；
+  - 纯 CSS `:has()` 响应选择器驱动：当前页签激活、紧邻页签激活、或鼠标悬停时，相邻分割线平滑自动隐退；悬停未激活页签时浮现实体圆角胶囊底色（`var(--tab-hover)`）。
+- **关闭按钮与交互精修（`src/renderer/popup.html`）**：
+  - 未激活页签关闭按钮默认低调弱化（`opacity: 0.35`），悬停页签时渐显；激活页签关闭按钮常驻清晰（`opacity: 0.7`）；
+  - 悬停关闭按钮触发浅红背景与微缩放（`scale(1.08)`）；新建按钮紧随其后且保持合适边距。
+- **内嵌面板与弹出窗口双端一致对齐（`src/renderer/src/components/WebBrowserPanel.tsx`）**：
+  - 桌面主窗口右侧 Dock 内嵌浏览器页签同步增加顶部金色微高光（`border-t-2 border-accent`）、高光卡片背景与柔和微阴影，关闭按钮激活态常驻清晰（`opacity-50 hover:opacity-100`），双端体验完全统一。
+
+**验证**：Headless Chrome 实测多主题渲染截图生成 `tabs-preview2.png`，核对 Light / Dark / White 三大主题及首个激活、中间激活、单标签多场景反圆角平滑无缝且高光清晰；`npx tsc --noEmit -p tsconfig.web.json --composite false --incremental --tsBuildInfoFile node_modules/.tsout/tc-web.tsbuildinfo` 0 错误；`npx vitest run src/renderer/src/components/WebBrowserPanel.popupFocus.test.tsx src/renderer/src/components/WebBrowserPanel.airspace.test.tsx` 定向 13 例全绿；`node scripts/scope-guard.mjs` 检查通过；按契约 417 **未跑全量**。**待用户实测**：打开内置浏览器（弹出独立窗口或内嵌面板），打开多个标签，核对当前激活页签是否呈现纯白/暗金实体凸起卡片、两端平滑反圆角与顶边金色微光；未激活标签之间是否呈现细分割线与悬停圆角胶囊。
+

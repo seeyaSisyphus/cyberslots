@@ -109,6 +109,9 @@ export default defineConfig({
       '.dev/p0-borrow-before/**',
       '.dev/p0-borrow-before2/**',
       '.dev/ux-batch-before/**',
+      // 独立 git worktree 是**同一批正式测试的另一份拷贝**，不是额外覆盖面；扫进来会
+      // 让每个用例跑两遍，并且一边停在旧实现时会出现「同一用例一红一绿」的假冲突。
+      '.dev/worktrees/**',
     ],
     // setup.ts：React act 标志（全局，node 环境无害）；
     // setup-dom.ts：jsdom 缺失 API 补丁（仅在 DOM 环境生效，node 环境自动跳过）。

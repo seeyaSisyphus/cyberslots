@@ -255,6 +255,53 @@
 
 **行为口诀**：**「子代模型随帧补，超时放行保实时；开卡前后皆有账，过程不堵字不空」**。
 
+## 2026-11-10 收口（2.5 扁平 usage 帧接入 —— 上下文占用实时刷新）
+
+**用户反馈**：手机端会话截图显示 Kimi 会话上下文占用卡一直停在 `8%（已用 79.3k / 窗口 1.05M）`，而对话内容与执行记录明显远超这个量。
+
+**根因（功能设计遗漏：KAP 适配按旧协议代际规划，漏接 2.5 新增的扁平 usage 帧）**：该会话由 antigravity fork 到 kimi，`79.3k` 是交接种子 `branchSeedTokens`；Kimi 2.5 已跑完 21 次 API 调用、真实上下文约 `439.9k`，但适配器从未发出 `usage.update`。2.5 把上下文水位改为无 `payload` 包装的顶层扁平 `type:'usage'` WS 帧（`{session_id, agent_id, context_tokens, max_context_tokens}`），同时删除了 `GET /api/v1/sessions/{id}/status`（404）与 transcript `meta.merge`（`agent.status.updated` 不再派生）；`KimiKapAdapter.onWsMessage` 只把 `(msg.payload ?? {})` 交给 `onV2SessionEvent`，且没有 `type === 'usage'` 分支，整条帧被静默丢弃 —— 旧的两条水位通道在 2.5 下全部失效。
+
+**改法**：
+
+- **① 统一归一函数（`src/main/engine/kimi/kapCommon.ts`）**：新增 `resolveKapContextUpdate`，把 `usage-frame` / `step` / `compaction` / `agent-status` / `status` 五种来源收敛为唯一 `{nextCtx, emit}` 输出。`usage-frame` 只认主 agent（`agent_id` 缺失按 `main`，子代理 `agent-0` 等帧一律丢弃，防子代理占用污染主会话环）；`subscribe_v2` 首帧 `context_tokens:0` 只记窗口上限、不发射 `used:0`（防首轮前冲掉交接种子 `branchSeedTokens`）；窗口缺失时按 `lastCtx.size` → 模型目录 `maxContextSize` 回退；同值帧去重。
+- **② 步级测量推进（`KimiKapAdapter.ts`）**：`turn.step.completed`（`calls > 0`）按 `inputOther + inputCacheRead + inputCacheCreation + output` 立即推进 `lastCtx` 并发 `usage.update`；wire 上 step 完成先于 `prompt.completed` / `turn.ended`，因此 `turn.ended.usage` 的 `contextUsed` / `contextMax` 不再滞后一轮，尾随到达的同值 `usage` 帧自动去重。
+- **③ 压缩与状态水合（`KimiKapAdapter.ts`）**：`compaction.completed` 在 2.5 无 `/status` 时直接用 `tokensAfter` 与已知窗口回灌；`onAgentStatus` 与 `refreshStatus` 的 `context_tokens` / `max_context_tokens` 统一走同一函数；`onWsMessage` 把原始帧一并传入 `onV2SessionEvent`，`type === 'usage'` 不再被 payload 兜底吞掉。
+- **④ 快照期望刷新**：`test/snapshots/kimi/*/expected.json` 六场景回放期望补 `usage.update` 事件与 `turn.ended.usage.contextUsed` / `contextMax`。
+
+**回归锚点**：`src/main/engine/kimi/KimiKapAdapter.test.ts` 新增「2.5 扁平 usage 帧 + step 步级测量」与「compaction.completed：2.5 无 /status 时凭 tokensAfter 与已知窗口直接回灌 usage.update」两例，覆盖首帧零值不冲种子、子代理帧隔离、步级完成即时推送、`turn.ended.contextUsed`、尾随同值去重、压缩后水位回灌。
+
+**验证**：`npx vitest run src/main/engine/kimi/KimiKapAdapter.test.ts test/snapshot/kimi.replay.test.ts` → **2 文件 / 210 例全绿**；`npx vitest run test/conformance/publicPipeline.kimi.test.ts` → **16 例全绿**；`npm run typecheck:node` 通过；`typecheck:tests` 被并行会话的 `mobile/src/i18n` 缺 `towerDegrade_unowned-legacy` 键阻断（与本对话文件无关）；`node scripts/engine-compatibility-guard.mjs` 通过（added=0 / removed=0 / zeroBypass=0）；`arch-budget` 中 `KimiKapAdapter.ts` 三项均低于基线，整体红项均为并行会话文件；按契约 417 **未跑全量**。**待用户实测**：重启应用后打开 Kimi 2.5 会话继续发一条消息，占用卡应从 `79.3k（8%）` 跳到引擎真实水位（该会话约 `439.9k`），并在每个工具调用/回答步完成后实时递增；压缩完成后占用值应下降。
+
+**行为口诀**：**「扁平 usage 只认主代理，首帧零值只记窗口；步级完成即推水位，回合结束带上 contextUsed」**。
+
+## 2026-11-10 收口（2.5 扁平 `task` / `task.list` 帧全量接入 —— 后台 Bash 可见、重连不丢不幽灵、派发回执不抢跑）
+
+**用户反馈**：手机端截图四问 ——「日志说还剩三路审核没返回，但 subagent 卡已经灰色结束」「后台任务是否正确识别了？怎么没有后台任务 rail」「输入框也不是后台任务执行中的 placeholder」「对话状态也不是执行中」。
+
+**根因（功能设计遗漏：KAP 适配按子代理实体代际规划，漏接 2.5 的任务实体线与任务权威位；另有一处既有假权威缺陷）**：
+
+1. **协议代际**：2.5 把任务态整体挪到 WS 顶层扁平帧 —— `type:'task'`（单任务全量状态，末帧即终态，`kind ∈ shell | subagent | other`，`detached` 才是后台判据）、`type:'task.list'`（某 agent 当前**未终态**任务全量，协议自述「replaces the client list」）；transcript 线**一条 task 数据都没有**（`task.upsert` 已删）。`onWsMessage` 只接了 `type:'task'` 且 `onTaskFrame` 里 `kind !== 'subagent'` 直接 return → 后台 Bash 与 other 任务整段丢弃；`task.list` 无分支 → 冷启动 / 重连 / 热重启的任务快照整份被丢。于是后台账本（`alive/pending`）、rail 明细、输入框「后台任务运行中」占位、会话后台运行态**全部恒空**。
+2. **既有假权威**：2.5 的 `transcript.reset` 快照**没有 `tasks` 键**（实测 6 个录制场景全是 `items/interactions/attachments/prompts/hasMoreOlder` 五键），而 `seedTasks` 把 `emptyState().tasks`（空 Map）当**权威空集**做「缺席 → 2s → lost」清扫；catchup REST 兜底还会伪造 `tasks: []`。⇒ 一次普通重连就把在飞任务判 `lost`（tombstone + 终态粘滞不可复活）、把在跑子代理卡翻成 failed。接 G1 之前必须先拆这颗雷，否则「每个后台 Bash 都被重连打死」。
+3. **回执抢跑**：派发回执（后台 `Agent` 的 `tool.result` 只是 `task_id/status: running` 回执）按「`subagents` 里是否已有视图」决定卡状态；扁平帧若被 park 或尚未到达，`merged` 为假 → 卡立刻写成 `completed` 且不带 `background`，子代理过程流随后无处可挂 —— 正是截图里「卡已灰色结束却还在等三路」的观感来源。
+
+**改法**：
+
+- **① 任务权威位与 catchup 去伪造（`kapTranscriptIngressTasks.ts` / `kapCommon.ts`）**：`seedTasks(agentId, state, authoritative)` 只在 `Array.isArray(snapshot.tasks)` 时才做反向清扫（缺键＝无权威，保留原值不伪造）；catchup 快照改为「服务端没给就不带 `tasks` 键」；反向清扫与 `applyTaskList` 统一只对**已登记**（`registered === true`）的缺席者排 `lost`（未登记的前台 / 归并子代理没有账本项要清，收 lost 会把重放出来的 completed 卡翻成 failed）；任何任务帧到达即 `lostTasks.delete(taskId)`（撤销待结算，防 2s 宽限到点把活任务收掉）。
+- **② `task.list` 全量对账（`KimiKapAdapter.ts` / `kapTranscriptIngressTasks.ts`）**：`onWsMessage` 新增 `type === 'task.list'` 分支 → `onTaskListFrame`（session 不匹配 / `tasks` 非数组只落 `protocol-mismatch` 审计并 return，**绝不当权威空集**；正常快照走 `log.debug`，不刷 compat-audit）→ `buildKapTaskListEntries` 把每条帧转 `TranscriptTask`，解析失败的条目按 task_id 收集为 `rejected` 并落审计 → `dropKapPendingTaskFrames(ownerAgentId)` 作废该 agent 陈旧 park 帧 → `applyTaskList(ownerAgentId, entries, rejected)`。`applyTaskList` 按 **agent 切片**工作（投影键就是 `ownerAgentId`，主 agent 的全量永远碰不到子代理自起的任务），`rejected` 算 present 且撤销其已排程 lost，缺席且已登记者 2s 宽限后收 `lost`。
+- **③ 后台判据开闸（`kapCommon.ts` / `KimiKapAdapter.ts`）**：`buildKapSubagentTask` 泛化为 `buildKapTask`（`kind` 三值映射对齐 dist `toTaskState`；`detached` 缺省按 `kind` 对齐 `kapTranscriptStore.normalizeTask` 口径；`child_agent_id` 仅 subagent 必填；`parent_tool_call_id` / `swarm_index` 进实体；标题 `description` 优先，shell 缺省回退 `shellCommandLabel` 单行清洗 + `truncateOneLine(…, 60)`，绝不让命令原文整段进标题）；`onTaskFrame` 拆掉 kind 门（shell / other 直达同一投影，且**不进**父卡 park 门 —— 它们不 spawn 不建卡，`parent_tool_call_id` 只喂 rail link）、看门狗 `feed()` 前置到所有 kind 门之前；`processTask` 对**前台** shell / other 在 `detached` 判定后早退（0 事件 0 投影条目，防长会话无界增长；闸门放 ingress 而非适配器，因为 `detached` 可在生命周期内 false→true 转后台），已登记任务的终态帧即使缺 `detached` 也照常结算（防 alive 永久大于 0 把占位与 `canSuspendAdapter` 卡死）；`backgroundInfo` 的父工具调用取 `ref?.parentToolCallId ?? task.parentToolCallId`（rail 项带 `link.toolCallId`）；`onSessionTerminatedByEngine` 补 `bg.rollback()` + `resetBackgroundTaskDetails()`（引擎归档 / 删除后没有任何事件能结算账本，不归零就常亮「后台任务运行中」）。
+- **④ 派发回执兜底（`KimiKapAdapter.ts`）**：`isReceipt` 分支第一行 `flushPendingTaskFrames(toolCallId)` —— 被 park 的父子代理帧先补挂，`merged` 判定才看得见它；`status: merged ? 'in_progress' : 'completed'` 与 `content.background` 的既有语义保持（未归并的 swarm / 嵌套 / 旧引擎父卡没有别的收尾路径，「回执即终态」必须保留）。**不引入延迟收卡状态机**：实测 task 起始帧恒早于回执（同 socket 同步发送），真实窗口只有「帧缺失」，G2 的 `task.list` 才是它的回收源。
+- **⑤ 模型与终态解析收敛（`kapCommon.ts` / `KimiKapAdapter.ts`）**：`kapTaskStateFromFrame`（`status`/`outcome` → 投影状态，分类不可读时按 completed 收口、只用 token 形状的新枚举落审计）、`buildKapTaskListEntries`、`parkKapPendingTaskFrame`（LRU 32，淘汰留 `protocol-mismatch` 痕迹）、`dropKapPendingTaskFrames` 收敛为纯函数（含体量预算考虑）。
+- **⑥ 关于 `expectContinuation` 的实测结论（不要按「只有子代理有接续」改回去）**：引擎 `agent-core-v2/src/agent/task/taskService.ts` 的 `fireTerminalEffects()` 只以 `isDetached` 为闸，随后对**任何 kind** 调 `notifyAgentTask()` → `loop.notify({ turnScoped: false })`，会话 idle 时会自起接续回合。因此后台 Bash / other 终态后**同样会**自起接续回合，`background.task.terminated` 一律 `pending + 1`；曾尝试按 `info.kind === 'agent'` 收窄，会导致「本端算作无接续」与引擎真实行为相反，已撤回。
+
+**回归锚点**：
+
+- `src/main/engine/kimi/kimiTaskFrames.test.ts`（**新增，27 例**，全部走公开 `onWsMessage`）：T1-a 后台 shell 入账本 + rail（含 `link.toolCallId`）/ T1-b 标题取 `shellCommandLabel` 首行且 ≤60 / T1-c `kind:'other'` 无 link / T1-d 终态 `pending=1` 且 `alive` 归零 / T1-e 前台 shell 0 事件后转后台只计一次 / T1-f 归档出口归零 / T1-g 超长命令单行截断 / T2-a 冷启动 `task.list` 补种 / T2-b 缺席 2s 收 `lost` / T2-c 未登记不误杀 / T2-d subagent 条目按 `parent_tool_call_id` 归并父卡 / T2-e 2.5 真形状 reset 不清扫 / T2-f 旧形状 `tasks: []` 仍能清扫 / T2-g 缺 `tasks` 键只落审计 / T2-h per-agent 隔离 / T2-i 条目级漂移不算缺席 / T3-a 回执前补挂 / T3-b 回执先到帧后到仍复活同卡 / T3-c 前台 shell 命令卡保持既有非目标语义 / T4-a..d 重复终态去重、换代清墓碑、lost 宽限可取消、adapter 墓碑单独生效。
+- `src/main/engine/kimi/KimiKapAdapter.test.ts`：改写旧 B7（`task.upsert` + `tasks: []`，2.5 已无此 op）为 T2-e / T2-f 两例；`background.task.*` 账本 20 例、派发回执与子代理卡既有用例保持绿。
+
+**验证**：`npx vitest run src/main/engine/kimi test/conformance/capability.conformance.test.ts test/snapshot/kimi.replay.test.ts src/main/engine/backgroundLedger.test.ts` → **20 文件 / 548 例全绿**（含 6 个真实 wire 录制场景回放：`task.list` 恒为空集，场景未多播任何 `background.*` 事件即为「不许多发」守卫）；`npx vitest run test/conformance` → 全绿；`npm run typecheck:node` 通过；`npx oxlint` 改动文件 0 warning 0 error；`arch-budget-guard` 本批文件零违规（`新增越界 0`；余下红项为并行会话的 `OpencodeAdapter.ts` / `SessionManager.ts`）；`verify:artifacts` 基线外无新增散落物；「能红」变异自检 21 变 16 红（恢复 `kind !== 'subagent'` 门 → 10 例红、删权威位 → T2-e 红、删回执前 flush → T3-a 红、删 `registered` 过滤 → T2-c 红）。按契约 417 **未跑全量**。**待用户实测**：见 `docs/features/index.md` 同日条目的最小复现步骤（后台 Bash → rail/占位/侧栏徽标；断网重连不丢不幽灵；冷启动重新出现；后台子代理父卡保持进行中且只有一张卡）。
+
+**行为口诀**：**「缺键不算空集，per-agent 才算账；detached 才是后台，回执先补挂」**。
+
 ## ⏳ kimi 升级时必查清单（挂账项）
 
 > 以下各项**当前实现已按现有引擎能力定稿**，属上游行为/字段所限的降级或语义差异；**每次 kimi-code 升级时必须逐条复核**，上游变化即可摘除并改走新行为。

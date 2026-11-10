@@ -48,11 +48,26 @@ const baseSession = (overrides: Partial<SessionMeta>): SessionMeta => ({
   ...overrides,
 });
 
-/** 悬浮：React 的 onMouseEnter 由 mouseout→mouseover 成对合成（实测只发 mouseover
- *  不会进 enter 路径），relatedTarget 落在元素外即算「从外面进来」。 */
+/** 悬浮：按真实浏览器顺序派发 pointer 事件 + 兼容 mouse 事件（同一物理移动
+ *  会成对派发两族）。触发行与浮层两侧都必须用 **pointer 事件** —— 混用 mouse 会让
+ *  「一步跨进浮层」落定成「已离开」（见 SidebarMenus 文件头）。React 的
+ *  onPointerEnter / onMouseEnter 均由 out→over 成对合成，relatedTarget 落在元素外
+ *  即算「从外面进来」。 */
 function hover(el: Element): void {
+  el.dispatchEvent(new MouseEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
+  el.dispatchEvent(new MouseEvent('pointerover', { bubbles: true, relatedTarget: document.body }));
   el.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
   el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body }));
+}
+
+/** 指针「一步跨进浮层」时浏览器真实的派发顺序（实测 Chrome）：
+ *  触发行 pointerout/pointerleave → 浮层 pointerover/pointerenter →
+ *  **之后**才派发兼容 mouse 事件（触发行 mouseout/mouseleave）。
+ *  两侧事件族混用时，最后到的 mouseleave 会把 hover 清掉 → 宽限期后闪关。 */
+function crossInto(row: Element, target: Element): void {
+  row.dispatchEvent(new MouseEvent('pointerout', { bubbles: true, relatedTarget: target }));
+  target.dispatchEvent(new MouseEvent('pointerover', { bubbles: true, relatedTarget: row }));
+  row.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: target }));
 }
 
 function engineRow(scope: ParentNode, label: string): HTMLButtonElement {
@@ -238,6 +253,33 @@ describe('侧栏分组快捷新建 dsh 会话的模式选择', () => {
       engineRow(el, 'DeepSeek Harness').click();
     });
     expect(createSession).toHaveBeenCalledWith({ engine: 'dsh', cwd: PROJECT_CWD });
+  });
+
+  it('指针一步跨入模式子菜单后必须保持展开（事件族混用会「刚移入就没了」）', async () => {
+    const el = await openProjectMenu();
+    const fly = await hoverDsh(el);
+    const row = engineRow(el, 'DeepSeek Harness');
+    // 浮层里挂 pointerenter 的命中层（-m-1.5 p-1.5 把热区扩到面板外沿）。
+    const hit = fly.firstElementChild as HTMLElement;
+    expect(hit).toBeTruthy();
+
+    await act(async () => {
+      crossInto(row, hit);
+    });
+    // 超过收起宽限（200ms）仍必须留在屏上：指针此刻就在浮层里。
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, HOVER_WAIT_MS + 80));
+    });
+    expect(document.body.querySelector('div.z-30')).not.toBeNull();
+
+    // 反向保障：指针离开浮层且没回到 dsh 行 → 宽限期后仍要收起（别修成永不关闭）。
+    await act(async () => {
+      hit.dispatchEvent(new MouseEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, HOVER_WAIT_MS + 80));
+    });
+    expect(document.body.querySelector('div.z-30')).toBeNull();
   });
 
   it('Projects 组头两步式（先悬浮选模式、再浏览目录）创建时模式必须一并带上', async () => {

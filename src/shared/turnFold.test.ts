@@ -3374,6 +3374,15 @@ describe('代理间消息类工具人话化（SendMessage / ListAgents）', () =
     expect(agentMessageDetail(mobile)).toContain('Resuming agent a32c245');
   });
 
+  it('agy manage_task 是后台任务管理，不是子代理派发（不读 Delegated）', () => {
+    expect(toolLabel({ title: 'Run manage_task', toolKind: 'other', toolName: 'Run manage_task' } as never)).toEqual({
+      verb: 'Managed',
+      object: 'Run manage_task',
+    });
+    // 真正的 task 派发卡不受影响。
+    expect(toolLabel({ title: 'Task', toolKind: 'task', toolName: 'Task', content: { progress: {} } } as never).verb).toBe('Delegated');
+  });
+
   it('★ 与 Task/Agent 的子代理派发卡刻意区分：派发仍读 Delegated，递消息读 Messaged/Resumed', () => {
     // 这条是需求原文的落点：SendMessage **不是**派发新代理，行标签不许读成 Delegated。
     expect(toolLabel({ title: 'Task', toolKind: 'task', toolName: 'Task', content: { progress: {} } } as never).verb).toBe('Delegated');

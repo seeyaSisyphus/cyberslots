@@ -114,7 +114,7 @@ function fakeCli(options?: Parameters<typeof createFakeLoginCli>[0]): FakeLoginC
 }
 
 describe('accountPool · 快照与持久化', () => {
-  it('初始快照四槽：slot1 默认登录，slot2-4 隔离，状态均 unknown', () => {
+  it('初始快照四槽：slot1 默认配置，slot2-4 隔离且未登录', () => {
     const root = makeRoot();
     const pool = makePool(root, async () => quota(GEMINI_READY), () => 1000);
     const snapshot = pool.snapshot();
@@ -122,9 +122,9 @@ describe('accountPool · 快照与持久化', () => {
     expect(snapshot.queriedAt).toBe(0);
     expect(snapshot.accounts.map((account) => [account.slot, account.isolated, account.status])).toEqual([
       [1, false, 'unknown'],
-      [2, true, 'unknown'],
-      [3, true, 'unknown'],
-      [4, true, 'unknown'],
+      [2, true, 'auth-required'],
+      [3, true, 'auth-required'],
+      [4, true, 'auth-required'],
     ]);
     expect(existsSync(join(root, 'accounts', 'slot-2'))).toBe(false);
     expect(existsSync(join(root, 'accounts', 'slot-3'))).toBe(false);
@@ -253,6 +253,69 @@ describe('accountPool · queryAll', () => {
     release();
     await waitFor(() => pool.snapshot().refreshing !== true);
     expect(pool.snapshot().accounts[0]?.quota?.windows).toHaveLength(2);
+  });
+
+  it('退出登录删除凭据、清缓存并回到账号 1，未登录槽不再查询也不能选中', async () => {
+    const root = makeRoot();
+    const queried: number[] = [];
+    const pool = makePool(root, async (account) => {
+      queried.push(account.slot);
+      return quota(GEMINI_READY, 2000);
+    }, () => 1000);
+    seedCredentials(root, 2);
+    seedAuthLog(root, 2, 'OAuth: authenticated successfully as removed@example.com\n');
+    await pool.queryAccount(2, true);
+    expect(pool.snapshot().accounts[1]?.quota).toBeDefined();
+    pool.setActiveSlot(2);
+    await pool.logout(2);
+    expect(existsSync(join(root, 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token'))).toBe(false);
+    const snapshot = pool.snapshot();
+    expect(snapshot.activeSlot).toBe(1);
+    expect(snapshot.accounts[1]).toMatchObject({ configured: false, status: 'auth-required' });
+    expect(snapshot.accounts[1]?.email).toBeUndefined();
+    expect(snapshot.accounts[1]?.quota).toBeUndefined();
+    expect(() => pool.setActiveSlot(2)).toThrow(/尚未登录/);
+    queried.length = 0;
+    await pool.queryAll(true);
+    expect(queried).not.toContain(2);
+    const restored = makePool(root, async (account) => {
+      queried.push(account.slot);
+      return quota(GEMINI_READY, 2000);
+    }, () => 1000);
+    expect(restored.snapshot().accounts[1]).toMatchObject({ configured: false, status: 'auth-required' });
+    expect(restored.snapshot().accounts[1]?.quota).toBeUndefined();
+  });
+
+  it('凭据删除失败时不假装退出，活动槽与登录状态保持原样', async () => {
+    const root = makeRoot();
+    const pool = makePool(root, async () => quota(GEMINI_READY), () => 1000);
+    seedCredentials(root, 2);
+    const token = join(root, 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    rmSync(token);
+    mkdirSync(token); // 凭据路径被异常替换为目录：删除失败时不得改变登录状态。
+    pool.setActiveSlot(2);
+    await expect(pool.logout(2)).rejects.toThrow();
+    expect(pool.activeSlot).toBe(2);
+    expect(readState(root).activeSlot).toBe(2);
+    expect(pool.snapshot().accounts[1]?.configured).toBe(true);
+  });
+
+  it('持久化活动槽已没有凭据时，重启兜底回账号 1', () => {
+    const root = makeRoot();
+    seedState(root, { version: 1, activeSlot: 2, accounts: {} });
+    const pool = makePool(root, async () => quota(GEMINI_READY), () => 1000);
+    expect(pool.activeSlot).toBe(1);
+  });
+
+  it('切换数据目录时同样清理无凭据槽的旧额度与 queriedAt', async () => {
+    const firstRoot = makeRoot();
+    const nextRoot = makeRoot();
+    const pool = makePool(firstRoot, async () => quota(GEMINI_READY), () => 1000);
+    writeFileSync(join(nextRoot, 'quota-cache.json'), JSON.stringify({ version: 1, accounts: { 2: quota(GEMINI_READY, 2000) } }));
+    pool.configure({ rootDir: nextRoot });
+    expect(pool.snapshot().accounts[1]).toMatchObject({ configured: false, status: 'auth-required' });
+    expect(pool.snapshot().accounts[1]?.quota).toBeUndefined();
+    expect(pool.snapshot().queriedAt).toBe(0);
   });
 
   it('成功查询的额度落盘，冷启动快照先恢复旧值', async () => {
@@ -384,6 +447,18 @@ describe('accountPool · findFailover 选号', () => {
     expect(pool.activeSlot).toBe(1);
     expect(readState(root).accounts?.['1']?.cooldownUntil).toBe(6000);
     expect(pool.snapshot().accounts[0]?.cooldownUntil).toBe(6000);
+  });
+
+  it('Claude 通道周额度耗尽时切到仍有 thirdParty 余额的账号 2', async () => {
+    const root = makeRoot();
+    const thirdParty = (weekly: number, fiveHour: number): WindowInput[] => [
+      ...GEMINI_READY,
+      ['thirdParty', 'weekly', weekly],
+      ['thirdParty', '5h', fiveHour],
+      ['argon', 'weekly', 1],
+    ];
+    const pool = makePool(root, async (account) => account.slot === 1 ? quota(thirdParty(0, 0.33)) : quota(thirdParty(0.53, 1)), () => 1000);
+    await expect(pool.findFailover(1, 'claude-opus-5-5')).resolves.toEqual({ kind: 'switch', slot: 2 });
   });
 
   it('候选槽额度未知时顺序后移，不误判为可用', async () => {

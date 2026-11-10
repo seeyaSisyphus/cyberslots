@@ -114,6 +114,19 @@ describe('turnRetry 结构化错误码语义（契约 496）', () => {
     }).retryable).toBe(false);
   });
 
+  it('Antigravity 地区限制在中英文界面都不自动重试', () => {
+    for (const message of [
+      'Antigravity 被 Google 拒绝：当前网络位置（CN）不受支持。请切换到官方支持地区的网络出口；切换账号不会解决。',
+      'Google rejected Antigravity: the current network location（CN） is not supported. Use a supported-region network exit; switching accounts will not help.',
+      'Antigravity upstream execution terminated',
+    ]) {
+      expect(classifyTurnError('provider', message, { code: 'antigravity-location-unsupported' }), message).toMatchObject({
+        retryable: false,
+        reason: 'not-retryable',
+      });
+    }
+  });
+
   it('policyCapacityUnavailable 按容量瞬时受限重试，不被码名里的 policy 判成终态', () => {
     // codex-rs app-server-protocol v2 shared.rs：CodexErrorInfo::PolicyCapacityUnavailable
     // 注释原文「Capacity is unavailable on a route restricted by server policy」。

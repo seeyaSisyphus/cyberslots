@@ -6,9 +6,13 @@ vi.mock('electron', () => ({
   powerMonitor: { on: () => undefined },
   safeStorage: { isEncryptionAvailable: () => false },
 }));
+vi.mock('../usage/providerQuota', () => ({ getProviderQuotas: vi.fn() }));
+vi.mock('../usage/ompQuota', () => ({ queryOmpQuota: vi.fn() }));
 
 import type { AppSettings } from '@shared/types';
 import type { ApplicationServices } from '../composition/application';
+import { queryOmpQuota } from '../usage/ompQuota';
+import { getProviderQuotas } from '../usage/providerQuota';
 import { RpcHandler } from './rpcHandler';
 
 describe('RpcHandler application composition', () => {
@@ -26,6 +30,20 @@ describe('RpcHandler application composition', () => {
     const first = read();
     expect(first.settings).toBeDefined();
     expect(read()).toBe(first);
+  });
+
+  it('usage.providerQuota 与 usage.ompQuota 各走各的查询通道（不得 fallthrough 串响应）', async () => {
+    const providerResult = [{ provider: 'kimi', accounts: [] }];
+    const ompResult = { ok: true, accounts: [], queriedAt: 1 };
+    vi.mocked(getProviderQuotas).mockResolvedValue(providerResult as never);
+    vi.mocked(queryOmpQuota).mockResolvedValue(ompResult as never);
+    const rpc = new RpcHandler({} as never);
+    const ctx = {} as never;
+
+    await expect(rpc.handle('usage.providerQuota', { force: true }, ctx)).resolves.toBe(providerResult);
+    expect(getProviderQuotas).toHaveBeenLastCalledWith(true);
+    await expect(rpc.handle('usage.ompQuota', { force: false }, ctx)).resolves.toBe(ompResult);
+    expect(queryOmpQuota).toHaveBeenLastCalledWith(false);
   });
 
   it('settings.update 用服务返回的权威 before 驱动派生副作用（不是本地快照）', async () => {

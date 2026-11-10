@@ -30,6 +30,13 @@ describe('acpToolKind · live 分类', () => {
     expect(acpToolKind(undefined, { toolName: 'start_subagent' })).toBe('task');
   });
 
+  it('真实 agy invoke_subagent 的 Go 导出字段（Prompt/Role/TypeName）也识别为 task', () => {
+    // 2026-11-10 真机 brain transcript：args = { Prompt, Role, TypeName }，
+    // 没有 name/toolName；旧实现只看 title 是否恰好等于工具名，会漏掉子代理卡。
+    expect(acpToolKind('other', { Prompt: 'Return exactly CHILD_OK.', Role: 'Quick Responder', TypeName: 'self' })).toBe('task');
+    expect(acpToolKind('other', { prompt: 'inspect', role: 'explore', typeName: 'self' })).toBe('task');
+  });
+
   it('CommandLine 是命令硬证据：kind=other 也直接 execute', () => {
     expect(acpToolKind('other', { CommandLine: COMMAND })).toBe('execute');
     expect(acpToolKind(undefined, { CommandLine: 'echo ok' }, 'Delegating subagent work')).toBe('execute');
@@ -59,6 +66,14 @@ describe('acpToolContent · taskPrompt 只在子代理卡上捕获', () => {
     const content = acpToolContent({}, { name: 'invoke_subagent', prompt: '找出登录入口' });
     expect(content.taskPrompt).toBe('找出登录入口');
     expect(content.taskPromptTruncated).toBe(false);
+  });
+
+  it('真实 agy 大写 Prompt 也捕获任务书（不因字段大小写丢任务书）', () => {
+    const content = acpToolContent(
+      { kind: 'other' },
+      { Prompt: 'Return exactly CHILD_OK.', Role: 'Quick Responder', TypeName: 'self' },
+    );
+    expect(content.taskPrompt).toBe('Return exactly CHILD_OK.');
   });
 
   it('普通命令带 description 不再被当成子代理证据', () => {

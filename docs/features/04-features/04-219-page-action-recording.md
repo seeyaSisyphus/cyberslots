@@ -134,7 +134,7 @@ if (on === active && mode === 'annotate') return true;
 **不再使用面板底部常驻步骤条**：底条会永久占用 WebContentsView 的可视高度，而录制期间用户注意力在页面里（页内控制条已给步数 / 计时 / 暂停 / 完成）。复核改由 `WebRecordingReview.tsx` 弹层承载（`absolute inset-0` 覆盖面板，打开时按 airspace 规则隐藏原生 view），只在停录后出现。
 
 - **清单**：序号、缩略图、动作 + 目标、组件路径 / 选择器、AI 步骤标识、脱敏标识；支持删除与上 / 下移（同调主进程权威清单）。
-- **意图与贴图**：textarea 支持 Ctrl+V 图片（走 `attachmentSaveTemp` 落 `userData/pasted`）、缩略图托盘可移除、Ctrl+Enter 发送。
+- **一体化悬浮输入卡片（2026-11-10 重构）**：废除旧版上方硬性 `border-t` 分割线与底栏冗长提示小字；输入框重构为与主对话 [`ComposerExpandShell`](file:///home/user/ai-agent/cyberslots/src/renderer/src/components/ComposerExpandShell.tsx) 和 [`SideChatPanel`](file:///home/user/ai-agent/cyberslots/src/renderer/src/components/SideChatPanel.tsx) 规格同构的大圆角微阴影卡片（`rounded-modal border border-line/70 bg-bg-input shadow-sm`）；外层容器底边距设为 `pb-5`（20px），与左侧主对话底边物理水平基准线像素级对齐；操作按钮【放入输入框】与【发送给 Agent】收纳至卡片内底栏右下角；`Ctrl+Enter` 快捷键提示收敛至按钮 Tooltip；textarea 采用 `text-body min-h-[3.25rem]` 标准字号与高度规格，支持 Ctrl+V 贴图（走 `attachmentSaveTemp` 落 `userData/pasted`）、缩略图托盘可移除。
 - **交付决策**：**发送给 Agent** / **放入输入框**（非破坏性追加，不动已有草稿）/ **丢弃** / **稍后处理**（× / Esc 仅收起，不丢数据）；归档会话禁用发送。
 - **重开**：面板录制钮在待复核态显示步骤计数徽标，点按可重开；弹出窗按钮经 `webRecordReview` 回主窗面板打开。
 
@@ -352,11 +352,29 @@ IPC：`webRecord`（`pause` 三态）/ `webRecordSnapshot` / `webRecordClear` / 
 
 ---
 
-## 12. 对标 playwright-mcp 的信息模型与数据流转（2026-11-10）
+## 12. 录制复核页输入框一体化卡片重构（2026-11-10）
+
+用户实操反馈内置浏览器录制复核弹层输入框视觉体验欠佳：顶部全宽实线生硬、底栏小字冗余碎裂、外挂按钮与圆角尺寸及位置高度与左侧主对话严重脱节。核对确认属**功能设计遗漏与视觉规范收口**（契约 234 留白设计规范、双端统一 Composer 悬浮卡片规范）。
+
+### 12.1 改动要点
+
+- **① 去除底部分隔线与冗余提示小字**：移除输入区顶部的 `border-t border-line/60` 实体横线，靠内边距与列表自然过渡；移除底栏占用空间的 `webRecordReviewHint` 冗长小字，`Ctrl+Enter` 快捷键收纳进「发送给 Agent」按钮的 `Tip` 悬浮气泡；归档态提示在归档会话下弱化展示。
+- **② 一体化卡片容器**：重构为与主对话和 `SideChatPanel` 同规格的卡片结构（`rounded-modal border border-line/70 bg-bg-input shadow-sm focus-within:border-accent/60 transition-colors`），废除原裸 textarea 外挂按钮设计。
+- **③ 水平基准线与高度对齐**：外层容器留出 `pb-5`（20px）底边距，使右侧面板输入框底边与左侧主对话输入框像素级绝对对齐；内部采用 `text-body min-h-[3.25rem]` 规范，卡片整体初始高度（约 86px）与主输入框呼应。
+- **④ 操作按钮内嵌**：【放入输入框】与【发送给 Agent】按钮收纳至输入卡片内部底栏右下角，右侧操作流转一体化。
+
+### 12.2 验证与验收
+
+- 定向单测 `src/renderer/src/components/WebRecordingReview.test.tsx` 3 例全绿（断言无 `border-t` 分割线、具备 `rounded-modal` 与 `pb-5`、无冗余帮助小字、正常提交与归档禁用）。
+- 关联单测 `src/renderer/src/store/chatStore.webRecordingDelivery.test.ts` 2 例全绿。
+- `tsc --noEmit -p tsconfig.web.json` 通过，无类型报错。
+- **待用户实测**：在内置浏览器录制一段操作后停录，弹出复核弹层，核对底部输入框是否呈现为无顶线的大圆角微阴影卡片，底边是否与主对话输入框水平对齐，底栏无多余小字，按钮位于卡片内右下角。
+
+## 13. 对标 playwright-mcp 的信息模型与数据流转（2026-11-10）
 
 > 归因：**功能设计遗漏**。此前只规划了「把用户的操作记成步骤」，漏了「让模型读懂」的三层信息——目标身份、页面变化、背后的数据流转；同时「自动 ID 优先」与「交付时按旧 box 重裁」让产物反而给出误导性证据。
 
-### 12.1 语义采集（页面侧，`annotationLayer.ts`）
+### 13.1 语义采集（页面侧，`annotationLayer.ts`）
 
 - **click 归一到可点击祖先**（`button`/`a[href]`/`input`/`select`/`textarea`/`[role=button|option|menuitem|tab|…]`，上溯 ≤6 层）：真实事件常落在 `button > span` 上，只记 span 会让产物丢掉「这是个按钮/选项」的身份。
 - **role** = 显式 `role` 属性 || 隐式白名单（button/link/textbox/combobox/option/checkbox/radio/switch/tab/menuitem/heading/cell/row…）。只采显式属性会让 `<button>`/`<a>` 整类丢角色。
@@ -365,48 +383,48 @@ IPC：`webRecord`（`pause` 三态）/ `webRecordSnapshot` / `webRecordClear` / 
 - **上下文** `context`：最近的 dialog 标题 / 表单项 label / 表格行（`row "A | B | C"`）；与步骤名重复的 `field "X"` 去重，`dialog`/`row` 前缀保留（带位置信息）。
 - **可编辑控件红线**：`isEditorial()`（input 非按钮类 / textarea / `contenteditable`，含 jsdom 无 `isContentEditable` 的属性形态）——其正文就是用户输入，**不进名字、不进大纲、不进表面文本**；值只走 `step.value`，敏感字段连值都不记。
 
-### 12.2 定位器打分与采集期验证（`src/shared/webRecordingDigest.ts`）
+### 13.2 定位器打分与采集期验证（`src/shared/webRecordingDigest.ts`）
 
 - `locatorForStep`：`data-testid` → `role + name` → `text` → CSS 兜底。**自动/序号型 ID 不降级到 locator 行**（`el-id-<n>-<n>`、`:r<n>:`、`mui-*`、`radix-*`、`headlessui-*`、`react-select-*`、长 hex、纯数字、「主体+4 位以上数字」），只收进文末 `CSS hints (fallback only — not portable, no replay pipeline)`。
 - **采集时刻验证**：按 role 取候选选择器（≤400 条），逐候选比 `roleOf` + 可访问名，唯一命中记 `locatorResolved=true`；多命中记 `false` 并在消息行标 `# ambiguous`。`Evidence` 只报 `locators N/M verified`（未验证的不冒充已验证）。
 - **归并保真**：`click combobox` + `select` 合成一步时，被吸收步的 `flow`/`ui`/`effect` **转移**到保留步（保留步已有则不覆盖）——否则「点开下拉触发的懒加载请求」会随被丢弃的 click 一起消失。
 
-### 12.3 现象 delta 与停录骨架（`surfaces()` / `pageOutline()`）
+### 13.3 现象 delta 与停录骨架（`surfaces()` / `pageOutline()`）
 
 - **表面选择器**：`[role=dialog|alertdialog|alert|status]`、`[aria-live]`、`.el-message`/`.ant-message`/`.ant-notification`/`.el-notification`、`.el-form-item__error`/`.ant-form-item-explain-error`/`[aria-invalid=true]`；无布局环境（jsdom）按 computed style 判隐藏、忽略 rect。
 - **diff 时机**：click 采样 `before` → 240ms 上报时采 `after` → 差集 ≤3 条写 `ui`。收口点收敛在 `flushPendingClick`（停录/暂停/右键/交付前都经它）；`pagehide` 标「未采样」而不是伪装成「无变化」；同元素第二击改判双击时作废前态。
 - **`ui` 三态**：有新增 → 列新增项；采样成功无新增 → `(none)`；未采样 → 字段缺省 + `Evidence` 带 `ui N/M sampled`。
 - **停录骨架**：`pageOutline()` 扫 landmark + 可交互控件，名称走 noValue 口径（可编辑控件不取名、字段当前值绝不进大纲），≤28 项 / ≤900 字符 / 单名 ≤40；主进程再截 1200 字符、消息取前 20 行。
 
-### 12.4 数据流转：请求/响应**形状**（`netShape.ts` / `recordEvidence.ts`）
+### 13.4 数据流转：请求/响应**形状**（`netShape.ts` / `recordEvidence.ts`）
 
 - `shapeOf()` 只出**键名与类型**（`{dependency: string, force: boolean}`、`object{version: string}`、`array(3)`、`(unparsed)`、`files(N)`），**永不输出值**——值既可能是业务数据也可能是凭据本身，而参数名才是写 CLI 需要的；值已由步骤行（`→ 「main branch」`）承载。
 - 键名是页面可控内容：净化掉非可见 ASCII 与 `{}[]"'`:,<>#|=&`，限长 24；单对象 ≤8 键、整行 ≤200 字符。
 - 每步 `flow.req/res` 由 `applyRecordEffects` 在**已选中的那条请求**上顺带填（不另算归因，避免双真源）；`res` 仅当请求 `type` 归一化后 ∈ {xhr, fetch} 且 `bodyTruncated !== true` 时产出；`postData` 达到 `POST_DATA_MAX`（8192，无截断标记）视为可能截断，不出形状。
 - `Data sources` = 录制窗口前 3s 内的 xhr/fetch（首屏数据从哪来）；`After last step` = 最后一步 1.2s 之后的 xhr/fetch（页面又刷新了什么）；各 ≤3 条。
 
-### 12.5 L1 错误面与 L2 按需网络明细（`netHar.ts` / `recordArtifacts.ts`）
+### 13.5 L1 错误面与 L2 按需网络明细（`netHar.ts` / `recordArtifacts.ts`）
 
 - **L1（默认开）**：`errorLine()` 对非 2xx / 网络失败产出 `METHOD /path → status · {脱敏响应体}`（≤200 字符），写 `step.error` 与 `evidence.errors`（失败请求 ≤3 + console error ≤2）；与步骤 `err:` 行去重（已内联的不在 `Errors:` 块重复）。
 - **L2（勾选才落盘）**：停录时 `freezeRecordNet()` **只把 HAR 序列化到内存**（`recordNetPayload`）；用户勾选「附带网络明细」→ `materializeRecordNet()` 才写 **0600 文件 / 0700 目录**（`mkdtemp` 子目录），返回 `{path,name,bytes,entries}` 挂到 `evidence.net`。
 - HAR-lite 内容：**headers 一律不导出**（`cookie`/`authorization` 是最容易漏的面，对定位业务问题几乎无用）、条目 ≤60、单条正文 ≤8KB、**被截断的正文不导出**（残片会被误读成「接口就返回这些」）、URL 走 `redactUrlForTool`（含 `ws/wss`）。
 - **生命周期**：`resetRecordState(tab, keepNet)` 统一复位清单/骨架/明细/计时基线；丢弃即 `unlink`，交付确认（`keepCrops=true`）保留；落盘与组销毁时按 mtime 扫 24h TTL。**明细指针不随选区投影到手机端**（tochat 只保留 L1 文本）。
 
-### 12.6 证据定格与安全收口（`WebBrowserService.ts` / `selectionChips.ts`）
+### 13.6 证据定格与安全收口（`WebBrowserService.ts` / `selectionChips.ts`）
 
 - **停录即冻结**：`applyRecordState` 转 false 时依次采骨架、冻结明细载荷、`collectRecordEvidence()` 定格证据（`to` = 停录时刻）。不这么做，「停录 → 关复核层继续浏览 → 再交付」会被一次主帧导航清空 net/console 缓冲，`then:/err:/计数` 全丢。
 - **崩溃也冻结**：`freezeEvidenceOnCrash()` 在 `render-process-gone` 时冻结证据与明细载荷、关掉录制态、**保留清单**可复核（骨架采不到则缺省）。
 - **不可信块净化**：`safeText()` 统一压平空白并剥 `<`（只需剥 `<`：闭合块靠 `</browser-recording>`，而 `>` 是组件路径正常分隔符），覆盖 name/role/value/in/options/aria/then/req/res/err/ui/errors/outline/signals/title/Component/Source/dataSources/followUp。
 - **预算**：逐项降级（ui → Data sources → After last step → res → req → err → in → options → aria → errors），仍超 3600 才整档回退；最后对正文硬截断并**强制保住闭合标签**（块未闭合比信息少更危险）。
 
-### 12.7 边界与未做
+### 13.7 边界与未做
 
 - 相邻文本兜底图标按钮：探针实测容器文本跨控件污染、表格行会带手机号列，且塞进可访问名会让定位器恒 `# ambiguous` —— 不做。
 - CDP `initiator` 归因：只说「脚本发起」不说「哪次点击」，收益低于改动成本；改用 `type` 过滤降噪。
 - 跨页固化形状、跨 tab 客窗流程拼装、真回放：均未做。网络明细只覆盖交付时仍在本轮缓冲内的条目（跨页受 `did-start-navigation` 清空限制，与既有 evidence 同等局限）。
 - 旧格式录制信封：`stripSelectionEnvelope` 增加**只认块边界**的兼容剥离（登记里确有录制选区 + 以录制导语开头 + 存在闭合标签），避免改版前落盘的消息把整段机器文本当用户原话显示。
 
-### 12.8 验证与验收
+### 13.8 验证与验收
 
 - 定向 `npx vitest run src/main/webbrowser src/main/util src/shared src/renderer/src/store/chatStore.webRecordingDelivery.test.ts` → **176 文件 / 2887 例全绿**（新增 `netShape`/`netHar`/`recordArtifacts`/`recordStep`/`recordEvidence`/`recordCrop`/`recordFrame`/`webRecordingDigest` 八套纯函数与叶子测试，`annotationLayer` 扩到 22 例）。
 - 能红自检：去掉 before 比较 → 已存在的 alert 也会被报；去掉 `toLowerCase` → 大写 `XHR` 不命中；去掉 `isEditorial` → OTP 明文进大纲；去掉键名净化 → 可伪造 `## 9` 行；去掉 `(none)` → 未观测与无变化同形；去掉 headers 不导出 → `Bearer` 出现。
@@ -415,7 +433,7 @@ IPC：`webRecord`（`pause` 三态）/ `webRecordSnapshot` / `webRecordClear` / 
 
 ---
 
-## 13. 相关模块
+## 14. 相关模块
 
 - [04-40 内置浏览器面板](04-40-builtin-browser-panel.md) —— 宿主面板与批注闭环（录制与其共享注入层）
 - [04-33 快捷键体系](04-33-keyboard-shortcuts.md) —— `Ctrl+Shift+E` 白名单键位

@@ -1228,6 +1228,7 @@ export class RpcHandler {
       case 'antigravity.accountLogin':
       case 'antigravity.accountAuthSubmit':
       case 'antigravity.accountLoginCancel':
+      case 'antigravity.accountLogout':
         return antigravityAccountRpc(method, params, this.deps.settings.get().antigravityCliPath);
       case 'session.usageCost':
         return this.sessionUsageCost(params);

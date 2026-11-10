@@ -18,10 +18,16 @@
  *  ④ **进度/取消/续传**：升级期间展示阶段、字节、速度、ETA；可取消（校验/安装阶段
  *     除外）；失败且分片已保留时给「继续下载」，而不是只能从 0 重试。
  *  ⑤ **检查在途不下结论**（2026-11-09 追加）：`engineCliVersionsGet` 是一次全量
- *     快照请求，返回前渲染层只有上一轮读数。此时所有行统一呈现「检查中」，
+ *     快照请求，返回前渲染层只有上一轮读数。此时被检查的行统一呈现「检查中」，
  *     旧 `unmanaged`（「无法自动升级」）的徽标、原因小字、目标版本、可更新计数
  *     一律收起，升级/重试入口同时锁住 —— 否则用户会在点「检查更新」的瞬间看到
  *     一批「无法自动升级」，误以为引擎坏了。
+ *  ⑥ **检查态按作用域收敛**（2026-11-10 追加）：检查态只覆盖「这一轮真的要重查的行」。
+ *     用户点标题栏「检查更新」= 全表重查（所有行「检查中」）；升级终态 / 取消排队 /
+ *     失败卡「重新检查」后的重拉只服务于那一行，**只让那一行**进入检查态，其余行
+ *     保留读数 —— 否则升一个引擎会让整张表同时变成「检查中」，用户会以为别的引擎
+ *     也被动了（真实报障）。快照仍是全量请求，但旧一代请求的作用域随即被新请求顶掉
+ *     （显示只跟最新一代），不存在残留。
  *
  * 进度显示（2026-10-23 追加）：
  *  升级是分钟级动作，之前只有一句「升级中…」，用户既不知道在下什么、也不知道
@@ -116,6 +122,9 @@ if (DRAG_BLANK_IMG) {
   DRAG_BLANK_IMG.src = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 }
 
+/** 空集合常量：`rechecking` 清空时复用同一引用，避免每次 load 起始都换引用触发重渲染。 */
+const NO_ENGINES: ReadonlySet<EngineId> = new Set();
+
 /** 引擎版本行网格列定义：手柄(20px) / 图标+名称+特色(1fr) / 版本号(124px) / 渠道徽标(64px) / 状态与操作(156px)。
  *  右侧各列严格固定定宽，弹性自适应完全收敛在列 2，确保全引擎在任意屏幕宽度下像素级绝对对齐。 */
 const ROW_GRID_CLS =
@@ -172,11 +181,14 @@ export function EngineCliVersionSection({
   const [progress, setProgress] = useState<Partial<Record<EngineId, EngineCliUpdateProgress>>>({});
   // 升级终态后正在重拉快照的引擎：期间禁用升级/重试入口（防用旧读数再跑一次安装）。
   const [settling, setSettling] = useState<Set<EngineId>>(() => new Set());
-  // 「检查更新」在途（**请求级**）：期间所有行统一显示「检查中」，不展示上一轮结论。
+  // 「检查更新」在途（**全表作用域**）：只由标题栏按钮置位，期间所有行统一显示「检查中」。
   // 为什么是布尔而不是逐引擎集合：engineCliVersionsGet 一次 invoke 返回全量快照，
   // 渲染层根本不知道哪个引擎先查完；按「有 current 才算稳定」逐引擎清标记还会把
   // not-installed / unknown / 无版本号的 delegated 永久吞成「检查中」。
   const [checkingAll, setCheckingAll] = useState(false);
+  // 单行重拉作用域：升级终态 / 取消排队 / 失败卡「重新检查」后的重拉只重查那一行，
+  // 别的行保留读数（否则升一个引擎会让整张表都变成「检查中」）。
+  const [rechecking, setRechecking] = useState<ReadonlySet<EngineId>>(NO_ENGINES);
   const mounted = useRef(true);
 
   // 拖拽排序状态机与 FLIP 位移记录
@@ -278,14 +290,22 @@ export function EngineCliVersionSection({
   // 请求代次：并发 load（例如取消排队后立刻重拉）时，旧响应不得覆盖新快照。
   const loadGen = useRef(0);
   const load = useCallback(
-    async (force: boolean): Promise<void> => {
+    /**
+     * @param force 绕过主进程缓存重新探测（显式检查）。
+     * @param only  检查态只作用到这一行（升级/排队收尾后的重拉）；缺省 = 全表作用域
+     *              （标题栏「检查更新」）。快照本身始终是全量请求，作用域只决定
+     *              **哪些行在返回前收起上一轮结论**。
+     */
+    async (force: boolean, only?: EngineId): Promise<void> => {
       // 卸载后不再发强制探测：omp 的 check 会和正在替换的 exe 抢句柄。
       if (!mounted.current) return;
       const gen = ++loadGen.current;
       setBusy(true);
-      // 「检查更新」在途：所有行统一呈现「检查中」。只有显式 force（按钮 / 升级
-      // 终态后的重拉）才进入该态；首屏静默加载不遮已有读数。
-      if (force) setCheckingAll(true);
+      // 检查态跟**最新一代**请求走：被顶掉的旧请求响应会被丢弃，它的作用域也不该继续
+      // 占着界面。只有显式 force（按钮 / 升级终态后的重拉）进入该态；首屏静默加载不遮
+      // 已有读数。
+      setCheckingAll(force && !only);
+      setRechecking(force && only ? new Set([only]) : NO_ENGINES);
       try {
         const next = await window.cyberslots.engineCliVersionsGet(force);
         if (!mounted.current || gen !== loadGen.current) return;
@@ -298,6 +318,7 @@ export function EngineCliVersionSection({
         if (mounted.current && gen === loadGen.current) {
           setBusy(false);
           setCheckingAll(false);
+          setRechecking(NO_ENGINES);
         }
       }
     },
@@ -363,14 +384,18 @@ export function EngineCliVersionSection({
   const queued = useMemo(() => new Set(snap?.queued ?? []), [snap?.queued]);
   const updatable = useMemo(() => displayList.filter((v) => v.state === 'outdated'), [displayList]);
 
-  /** 升级完成后的统一收尾：重拉本区块 + 让引擎快照（可用性/配置卡片）跟手。 */
-  const afterUpdate = useCallback(async (): Promise<void> => {
-    if (!mounted.current) return;
-    await Promise.allSettled([
-      load(true),
-      useChatStore.getState().refreshEngineConfigs(true),
-    ]);
-  }, [load]);
+  /** 升级完成后的统一收尾：重拉本区块 + 让引擎快照（可用性/配置卡片）跟手。
+   *  `engine` 给出时检查态只作用到该行：升一个引擎不该让别的行也变成「检查中」。 */
+  const afterUpdate = useCallback(
+    async (engine?: EngineId): Promise<void> => {
+      if (!mounted.current) return;
+      await Promise.allSettled([
+        load(true, engine),
+        useChatStore.getState().refreshEngineConfigs(true),
+      ]);
+    },
+    [load],
+  );
 
   const rememberFailure = useCallback((res: EngineCliUpdateResult): void => {
     // queued = 引擎忙，已入队等回合收尾；not-outdated = 重算后发现已最新。
@@ -454,7 +479,7 @@ export function EngineCliVersionSection({
           clearSettling(engine);
           resolve();
         }, 20_000);
-        void afterUpdate().finally(() => {
+        void afterUpdate(engine).finally(() => {
           clearTimeout(timer);
           clearSettling(engine);
           resolve();
@@ -487,7 +512,7 @@ export function EngineCliVersionSection({
         runningHere.current.delete(engine);
         setSnap((cur) => (cur ? { ...cur, updating: cur.updating.filter((e) => e !== engine) } : cur));
         clearProgress(engine);
-        void afterUpdate();
+        void afterUpdate(engine);
       }
     },
     [applyTerminal, afterUpdate, clearProgress, clearSettling, settleAfterReload],
@@ -498,7 +523,7 @@ export function EngineCliVersionSection({
     async (engine: EngineId): Promise<void> => {
       try {
         const cancelled = await window.cyberslots.engineCliUpdateCancel(engine);
-        if (cancelled) await afterUpdate();
+        if (cancelled) await afterUpdate(engine);
       } catch (err) {
         setFailures((f) => ({
           ...f,
@@ -555,7 +580,7 @@ export function EngineCliVersionSection({
       {hint && <p className="mb-2.5 text-[11.5px] leading-relaxed text-ink-faint">{hint}</p>}
 
       <div
-        aria-busy={checkingAll}
+        aria-busy={checkingAll || rechecking.size > 0}
         className="overflow-hidden rounded-xl border border-line bg-bg-panel"
         onDragOver={(e) => e.preventDefault()}
       >
@@ -574,6 +599,9 @@ export function EngineCliVersionSection({
             const isQueued = queued.has(info.engine) && !isUpdating;
             // 终态事件已到、快照重拉在途：入口先锁住，别让旧读数再触发一次安装。
             const isSettling = settling.has(info.engine);
+            // 本轮检查是否覆盖这一行：标题栏「检查更新」= 全表；升级/排队收尾后的重拉
+            // 只覆盖被操作的那一行（别的行保留读数，不被整表「检查中」淹没）。
+            const isChecking = checkingAll || rechecking.has(info.engine);
             const failure = failures[info.engine];
             const pct =
               live && live.receivedBytes != null && live.totalBytes
@@ -586,7 +614,7 @@ export function EngineCliVersionSection({
               !isUpdating &&
               !isQueued &&
               !isSettling &&
-              !checkingAll;
+              !isChecking;
             const dragging = dragId === info.engine;
             const off = info.state === 'not-installed';
             const hasCompatIssue = (compatByEngine?.[info.engine]?.length ?? 0) > 0;
@@ -661,13 +689,13 @@ export function EngineCliVersionSection({
                     <span className="truncate text-ink-faint">{info.current ?? '—'}</span>
                     {/* 目标版本是「本轮查到的结论」：检查在途时不得把上一轮的 latest
                         当成这一轮的结果展示（否则「检查中」旁边仍写着旧目标）。 */}
-                    {!checkingAll && info.latest && info.state === 'outdated' && (
+                    {!isChecking && info.latest && info.state === 'outdated' && (
                       <>
                         <span className="shrink-0 text-ink-faint">→</span>
                         <span className="shrink-0 font-semibold text-accent">{info.latest}</span>
                       </>
                     )}
-                    {!checkingAll && info.latest && info.state !== 'outdated' && info.current !== info.latest && (
+                    {!isChecking && info.latest && info.state !== 'outdated' && info.current !== info.latest && (
                       <span className="shrink-0 text-ink-faint/70">/ {info.latest}</span>
                     )}
                   </div>
@@ -679,7 +707,7 @@ export function EngineCliVersionSection({
                         <span
                           title={info.anchorEntry}
                           className={`inline-flex shrink-0 items-center rounded bg-bg-hover px-1.5 py-0.5 text-[9.5px] text-ink-faint cursor-help transition ${
-                            checkingAll ? 'opacity-50' : ''
+                            isChecking ? 'opacity-50' : ''
                           }`}
                         >
                           {t(CHANNEL_KEY[info.channel] ?? 'cliChannelUnknown')}
@@ -707,7 +735,7 @@ export function EngineCliVersionSection({
                         <BrandSpinner size={12} color="var(--accent)" />
                         {t('cliPhaseVerifying')}
                       </span>
-                    ) : checkingAll ? (
+                    ) : isChecking ? (
                       // 检查在途：上一轮的 unmanaged / outdated 都还是旧结论，一律不呈现。
                       // 升级中 / 排队中 / 校验中优先级更高（它们是在途动作，不是待查结论）。
                       <span className="inline-flex items-center gap-1.5 text-[11px] text-ink-soft">
@@ -818,7 +846,7 @@ export function EngineCliVersionSection({
 
                 {/* 不可升级原因（原生安装 / 非 npm 全局根）——如实说明而非藏按钮。
                     检查在途时藏起来：上一轮的原因与「检查中」自相矛盾（用户报障场景）。 */}
-                {info.reason && !isUpdating && !checkingAll && (
+                {info.reason && !isUpdating && !isChecking && (
                   <div className="px-4 pb-2 pl-[48px] text-[10.5px] leading-4 text-ink-faint">{info.reason}</div>
                 )}
 
@@ -848,9 +876,9 @@ export function EngineCliVersionSection({
                         <button
                           onClick={() => {
                             setFailures((f) => ({ ...f, [info.engine]: undefined }));
-                            void afterUpdate();
+                            void afterUpdate(info.engine);
                           }}
-                          disabled={isSettling || checkingAll}
+                          disabled={isSettling || isChecking}
                           className="rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-soft transition hover:bg-bg-hover disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent"
                         >
                           {t('cliRecheck')}
@@ -858,7 +886,7 @@ export function EngineCliVersionSection({
                       ) : (
                         <button
                           onClick={() => setPending({ info, from: info.current, resume: failure.resumable })}
-                          disabled={isSettling || checkingAll}
+                          disabled={isSettling || isChecking}
                           className="rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-soft transition hover:bg-bg-hover disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent"
                         >
                           {failure.resumable ? t('cliResumeAction') : t('cliRetry')}

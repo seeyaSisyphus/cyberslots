@@ -1276,19 +1276,17 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                         />
                       </SettingRow>
                     )}
+                    {antigravityAccountPoolSupported(selectedEngine) && (
+                      <SettingRow label={t('antigravityAutoSwitch')} hint={t('antigravityAutoSwitchHint')}>
+                        <Toggle checked={settings.antigravityAutoSwitch === true} onChange={(checked) => commit({ antigravityAutoSwitch: checked })} />
+                      </SettingRow>
+                    )}
                   </SettingGroup>
                 </>
               )}
             </Section>
             {antigravityAccountPoolSupported(selectedEngine) && (
-              <>
-                <SettingGroup>
-                  <SettingRow label={t('antigravityAutoSwitch')} hint={t('antigravityAutoSwitchHint')}>
-                    <Toggle checked={settings.antigravityAutoSwitch === true} onChange={(checked) => commit({ antigravityAutoSwitch: checked })} />
-                  </SettingRow>
-                </SettingGroup>
-                <AntigravityAccounts />
-              </>
+              <AntigravityAccounts />
             )}
 
             {/* 模型展示管理（opencode / omp）：**独立 Section**，不塞进上面 engineDefaults 的

@@ -53,6 +53,8 @@ const ADAPTER_SRC: Record<ParityEngine, string> = {
 const EMIT_EVIDENCE: Record<string, RegExp> = {
   planStream: /type: 'plan\.(document|update)'/,
   backgroundLedger: /type: 'background\.status'/,
+  // 只认引擎自起回合的触发点，不认所有 prompt 回合都会发的 turn.started。
+  turnEnvelope: /if \(!this\.turnDone\) this\.openSpontaneousTurn\(\)|this\.beginInjectedTurn\(\)|this\.adoptSelfResumedTurn\(|this\.ensureSpontaneousTurn\(\)|this\.backgroundTurnActive\s*=\s*true|this\.bgTurn\s*=\s*\{|case 'agent_start':\s*this\.ensureTurn\(false\)/,
   usageMetering: /type: 'usage\.update'/,
   goalState: /type: 'goal\.update'/,
   swarmState: /type: 'swarm\.update'/,
@@ -83,7 +85,19 @@ const EMIT_EVIDENCE: Record<string, RegExp> = {
   askUserForm: /isQuestion:\s*true/,
 };
 
-const readSrc = (engine: ParityEngine): string => readFileSync(join(ROOT, ADAPTER_SRC[engine]), 'utf8');
+/**
+ * 部分引擎把能力实现拆在适配器旁路模块里（antigravity 的工具内容归一在
+ * `antigravityAcp.ts`，任务书捕获就在那里）。发射证据必须读**真实实现模块**；
+ * 只读适配器外壳会把已接线的能力误报成缺席（且不是靠放宽正则掩盖）。
+ */
+const EVIDENCE_EXTRA_FILES: Partial<Record<ParityEngine, readonly string[]>> = {
+  antigravity: ['src/main/engine/antigravity/antigravityAcp.ts'],
+};
+
+const readSrc = (engine: ParityEngine): string =>
+  [ADAPTER_SRC[engine], ...(EVIDENCE_EXTRA_FILES[engine] ?? [])]
+    .map((file) => readFileSync(join(ROOT, file), 'utf8'))
+    .join('\n');
 
 describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
   const eventFaces = (Object.keys(CAPABILITY_FACE_META) as CapabilityFaceId[]).filter(
@@ -185,6 +199,20 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     // message_start 之前就移出队列 → 文本匹配必然晚一拍（契约 446 禁止伪造确认）。
     expect(stripComments(readSrc('pi'))).not.toMatch(/type: 'steer\.confirmed'/);
     expect(stripComments(readSrc('pi'))).not.toMatch(/steerConfirmable/);
+  });
+
+  it('★ turnEnvelope 只认自起触发点；删掉 opencode 开络调用即失去证据', () => {
+    for (const e of ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'pi', 'antigravity'] as const) {
+      expect(ENGINE_CAPABILITIES[e].turnEnvelope.state, `${e}.turnEnvelope`).toBe('native');
+      expect(EMIT_EVIDENCE.turnEnvelope!.test(stripComments(readSrc(e))), `${e} 应有自起触发点`).toBe(true);
+    }
+    for (const e of ['qoder'] as const) {
+      expect(ENGINE_CAPABILITIES[e].turnEnvelope.state, `${e}.turnEnvelope`).toBe('unsupported');
+      expect(EMIT_EVIDENCE.turnEnvelope!.test(stripComments(readSrc(e))), `${e} 不应有自起触发点`).toBe(false);
+    }
+    expect(EMIT_EVIDENCE.turnEnvelope!.test("this.emit({ type: 'turn.started', turnId });")).toBe(false);
+    const withoutTrigger = stripComments(readSrc('opencode')).replace('if (!this.turnDone) this.openSpontaneousTurn();', '');
+    expect(EMIT_EVIDENCE.turnEnvelope!.test(withoutTrigger)).toBe(false);
   });
 });
 

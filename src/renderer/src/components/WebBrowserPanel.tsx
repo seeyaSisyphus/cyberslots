@@ -526,10 +526,10 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
               return (
                 <div
                   key={tab.id}
-                  className={`group/tab flex max-w-40 min-w-0 shrink-0 items-center gap-1 rounded-lg py-1 pl-2.5 pr-1 text-[11.5px] transition-all duration-150 ${
+                  className={`group/tab relative flex max-w-44 min-w-0 shrink-0 items-center gap-1 rounded-t-lg py-1.5 pl-2.5 pr-1 text-[11.5px] transition-all duration-150 ${
                     active
-                      ? 'bg-bg text-ink shadow-[0_1px_3px_rgba(0,0,0,0.06)] dark:shadow-[0_1px_3px_rgba(0,0,0,0.35)] font-medium'
-                      : 'text-ink-soft hover:bg-bg/40 hover:text-ink'
+                      ? 'bg-bg text-ink font-semibold shadow-[0_1px_3px_rgba(0,0,0,0.08),0_0_0_1px_rgba(0,0,0,0.04)] dark:shadow-[0_1px_4px_rgba(0,0,0,0.4),0_0_0_1px_rgba(255,255,255,0.06)] border-t-2 border-accent'
+                      : 'border-t-2 border-transparent text-ink-soft hover:bg-bg/40 hover:text-ink'
                   } ${tab.frozen ? 'opacity-55' : ''}`}
                 >
                   <Tip
@@ -562,7 +562,9 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
                   )}
                   <Tip content={t('webTabClose')} side="bottom">
                     <button
-                      className="shrink-0 rounded-md p-0.5 text-ink-faint opacity-0 transition-all hover:bg-bg/60 hover:text-err hover:opacity-100 group-hover/tab:opacity-60"
+                      className={`shrink-0 rounded-md p-0.5 text-ink-faint transition-all hover:bg-bg/60 hover:text-err hover:opacity-100 group-hover/tab:opacity-60 ${
+                        active ? 'opacity-50 hover:opacity-100' : 'opacity-0'
+                      }`}
                       onClick={() => void window.cyberslots.webTabClose(sessionId, tab.id)}
                     >
                       <X size={10} />

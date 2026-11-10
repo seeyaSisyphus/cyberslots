@@ -41,7 +41,12 @@ const TRANSIENT_ERROR_CODES = new Set([
   // 路由策略受限的容量瞬时不足（带 retry_after）—— 不是内容安全策略拒绝。
   'policycapacityunavailable',
 ]);
-const TERMINAL_ERROR_CODES = new Set(['antigravity-account-restricted', 'antigravity-account-unverified']);
+const TERMINAL_ERROR_CODES = new Set([
+  'antigravity-account-restricted',
+  'antigravity-account-unverified',
+  // 地区限制是用户网络出口配置问题，重试同一出口只会重复失败（语言无关）。
+  'antigravity-location-unsupported',
+]);
 
 export interface TurnErrorHints {
   /** 语言无关的英文原文或引擎错误码（`error` 事件的 `code`）。 */

@@ -1,0 +1,78 @@
+{
+  "fetchedAt": "2026-11-10T17:43:00+08:00",
+  "fetchedWith": {
+    "curl": "curl -sSL --max-time 30 -A <desktop-chrome-ua> -o <fixture> <url>",
+    "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "redirectsFollowed": "curl -L（逐跳 host 校验由脚本负责，fixture 是最终页）"
+  },
+  "files": {
+    "kimi.html": {
+      "url": "https://platform.kimi.com/docs/pricing/chat",
+      "finalUrl": "https://platform.kimi.com/docs/pricing/chat",
+      "httpStatus": 200,
+      "contentType": "text/html; charset=utf-8",
+      "bytes": 154397,
+      "sha256": "65560d5e61e291f018ea3d1acb9ac47a62a24c1037b6129cd146ee76be11f84e"
+    },
+    "deepseek.md": {
+      "url": "https://api-docs.deepseek.com/zh-cn/quick_start/pricing.md",
+      "finalUrl": "https://api-docs.deepseek.com/zh-cn/quick_start/pricing.md",
+      "httpStatus": 200,
+      "contentType": "text/markdown; charset=utf-8",
+      "bytes": 10917,
+      "sha256": "d2b347bd6b0b432ac3453399cb545acf10e731016f91941f25efe3209509be1f"
+    },
+    "minimax.md": {
+      "url": "https://platform.minimaxi.com/docs/pricing/overview.md",
+      "finalUrl": "https://platform.minimax.cn/docs/pricing/overview.md",
+      "httpStatus": 200,
+      "redirects": [
+        "302 https://platform.minimaxi.com/docs/pricing/overview.md -> https://platform.minimax.cn/docs/pricing/overview.md"
+      ],
+      "contentType": "text/markdown; charset=utf-8",
+      "bytes": 21637,
+      "sha256": "9f4599551b6ba270dacf59c8d92177468a8b49de961e12440cbfabe3d00ff27c"
+    },
+    "zhipu.md": {
+      "url": "https://docs.bigmodel.cn/cn/guide/start/pricing.md",
+      "finalUrl": "https://docs.bigmodel.cn/cn/guide/start/pricing.md",
+      "httpStatus": 200,
+      "contentType": "text/markdown; charset=utf-8",
+      "bytes": 11068,
+      "sha256": "c8b4d888027337ff73a24f58ebd25a6eea966155351214e164fcc640b34fca4f"
+    },
+    "volc.md": {
+      "url": "https://docs.volcengine.com/docs/zh/ark/model-pricing.md",
+      "finalUrl": "https://docs.volcengine.com/docs/zh/ark/model-pricing.md",
+      "httpStatus": 200,
+      "contentType": "text/markdown; charset=utf-8",
+      "bytes": 29175,
+      "sha256": "c2583b4134a0320ad0771efe827b68c1597955b7069660033158a99336f73f21"
+    }
+  },
+  "mutations": {
+    "zhipu-unit.md": {
+      "base": "zhipu.md",
+      "bytes": 11062,
+      "sha256": "6e15b40ca85ec367b8ad50b5dc859d581770db88e8997aec886ddc21758adb1d",
+      "reason": "元/百万 Tokens -> 元/千 Tokens（仅折叠表，保留身份串）"
+    },
+    "volc-drop-offpeak.md": {
+      "base": "volc.md",
+      "bytes": 29125,
+      "sha256": "a64711a63cb839e64d2e0146df14ae95069ea4ed3ee0b1d7f942ef4073e5b674",
+      "reason": "删除 deepseek-v4-1-flash 高峰行"
+    },
+    "kimi-drop-rows.md": {
+      "base": "kimi.html",
+      "bytes": 154236,
+      "sha256": "33c85e81cdd439bb04de1c796f833680f2587d9ac8da26a4d690c4f250ca1994",
+      "reason": "删除 K3 表 kimi-k3 一行（剩 5 行 > minRows=3）"
+    }
+  },
+  "redactionReview": {
+    "reviewedAt": "2026-11-10T17:46:00+08:00",
+    "verdict": "页面均为公开定价文档；无 Cookie、Authorization、账号 ID、内网地址或用户数据。已核对 5 份原页与 3 份突变片段。",
+    "secretsPresent": false
+  }
+}

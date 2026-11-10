@@ -22,6 +22,30 @@ export function acpText(content: unknown): string | undefined {
   return undefined;
 }
 
+/** agy 的 rawInput 有两种形状：普通工具用小写键（`command` / `prompt`），
+ *  `invoke_subagent` 这类 Go 结构体工具按导出字段原样透传（`Prompt` / `Role` /
+ *  `TypeName`）。ACP 不归一化大小写，故这里统一按不区分大小写读取；只认字符串。 */
+export function antigravityArg(
+  input: Record<string, unknown> | undefined,
+  ...keys: string[]
+): string | undefined {
+  if (!input) return undefined;
+  for (const key of keys) {
+    const direct = str(input[key]);
+    if (direct) return direct;
+  }
+  const entries = Object.entries(input);
+  for (const key of keys) {
+    const lowered = key.toLowerCase();
+    for (const [actual, value] of entries) {
+      if (actual.toLowerCase() !== lowered) continue;
+      const text = str(value);
+      if (text) return text;
+    }
+  }
+  return undefined;
+}
+
 const SUBAGENT_TOOL = /invoke_subagent|start_subagent|define_subagent|subagent/;
 const EXECUTE_TOOL = /run_command|send_command_input|command_status|notebook_execution/;
 const EDIT_TOOL = /write_to_file|replace_file_content|multi_replace_file_content|notebook_edit|sed_file/;
@@ -37,11 +61,14 @@ const EXACT_READ_TOOL = new RegExp(`^(?:${READ_TOOL.source})$`);
  *  等于**已知工具名时兜底 —— 命令原文里出现 `subagent` / `write_to_file` 是内容，
  *  不是工具身份（2026-11-09 误判回归）。 */
 export function acpToolKind(kind: unknown, rawInput?: Record<string, unknown>, title?: string): string {
-  const name = str(rawInput?.name);
-  const toolName = str(rawInput?.toolName);
+  const name = antigravityArg(rawInput, 'name');
+  const toolName = antigravityArg(rawInput, 'toolName');
   if (name && SUBAGENT_TOOL.test(name.toLowerCase())) return 'task';
   if (toolName && SUBAGENT_TOOL.test(toolName.toLowerCase())) return 'task';
-  if (kind === 'execute' || str(rawInput?.CommandLine)) return 'execute';
+  // 真实 agy 的 invoke_subagent 不带 name/toolName，只有 `Prompt` + `TypeName`
+  // （Go 导出字段）；这是子代理派发的结构化硬证据，不能只靠 title 是否恰好等于工具名。
+  if (antigravityArg(rawInput, 'TypeName') && antigravityArg(rawInput, 'Prompt')) return 'task';
+  if (kind === 'execute' || antigravityArg(rawInput, 'CommandLine')) return 'execute';
   switch (kind) {
     case 'read':
     case 'search':
@@ -131,7 +158,7 @@ export function acpToolContent(
   if (texts.length) out.text = texts.join('\n');
 
   const input = rawInput ?? {};
-  const command = str(input.CommandLine) ?? str(input.command) ?? str(input.Command);
+  const command = antigravityArg(input, 'CommandLine', 'command');
   if (command) out.command = command;
   const exitCode = num(input.exitCode) ?? num(isRecord(update.rawOutput) ? update.rawOutput.exitCode : undefined);
   if (exitCode !== undefined) out.exitCode = exitCode;
@@ -141,7 +168,7 @@ export function acpToolContent(
   // 任务书只在**确认是子代理卡**时捕获：普通命令的 `description` 是命令说明，
   // 不是派发任务书（把它当子代理证据会让命令卡永久逃过历史收敛）。
   if (toolKind === 'task') {
-    const task = captureTaskPrompt(input.prompt ?? input.task ?? input.objective ?? input.description);
+    const task = captureTaskPrompt(antigravityArg(input, 'prompt', 'task', 'objective', 'description'));
     if (task) {
       out.taskPrompt = task.taskPrompt;
       out.taskPromptTruncated = task.taskPromptTruncated;

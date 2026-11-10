@@ -22,7 +22,12 @@ class FakeResizeObserver {
 }
 globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
 
+/** 悬浮：按真实浏览器顺序派发 pointer + 兼容 mouse 两族事件（同一物理移动成对派发）。
+ *  子菜单两侧统一用 pointer 事件（混用 mouse 会让「一步跨进浮层」被后到的
+ *  mouseleave 判成已离开 —— 见 SidebarMenus 文件头）。 */
 function hover(el: Element): void {
+  el.dispatchEvent(new MouseEvent('pointerout', { bubbles: true, relatedTarget: document.body }));
+  el.dispatchEvent(new MouseEvent('pointerover', { bubbles: true, relatedTarget: document.body }));
   el.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
   el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body }));
 }

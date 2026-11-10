@@ -16,6 +16,8 @@ export interface FakeLoginCliOptions {
   spawnGrandchild?: boolean;
   /** 收到第一行 stdin 后 exit(0)（模拟登录成功）；false 则继续存活。 */
   exitAfterCode?: boolean;
+  /** 收到授权码后写入 stderr 并 exit(1)，模拟 CLI 拒绝授权。 */
+  failAfterCode?: string;
   /** 已登录形态：不输出 URL，立即以 0 退出。 */
   silentSuccess?: boolean;
 }
@@ -62,7 +64,7 @@ process.stdin.on('data', (chunk) => {
   if (index < 0) return;
   handled = true;
   fs.appendFileSync(${JSON.stringify(codeFile)}, buffer.slice(0, index));
-  ${exitAfterCode ? 'process.exit(0);' : ''}
+  ${options.failAfterCode ? `process.stderr.write(${JSON.stringify(options.failAfterCode)} + '\\n'); process.exit(1);` : exitAfterCode ? 'process.exit(0);' : ''}
 });
 process.stdin.resume();
 setInterval(() => {}, 1000);

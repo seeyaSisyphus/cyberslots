@@ -77,6 +77,18 @@ export function parseAntigravityUsage(result: AntigravityHeadlessResult, queried
   return { windows, queriedAt };
 }
 
+/** agy 1.5.3 会把硬额度耗尽作为普通 assistant 文本 + end_turn 返回。
+ *  只认末尾独立的官方通知段；正文里提到 quota 或逐行分析通知时不误判。 */
+const QUOTA_NOTICE_PATTERN = /(?:^|\n)\s*⚠?\s*Individual\s+quota\s+reached\.\s+Please\s+upgrade\s+your\s+subscription\s+to\s+increase\s+your\s+limits\.\s+Resets\s+in\s+(?:\d+d)?(?:\d+h)?(?:\d+m)?\d+(?:\.\d+)?s\.\s*$/;
+
+export function antigravityQuotaNotice(text: string): string | undefined {
+  return QUOTA_NOTICE_PATTERN.exec(text)?.[0].trim();
+}
+
+export function isAntigravityQuotaNoticeText(text: string): boolean {
+  return antigravityQuotaNotice(text) !== undefined;
+}
+
 export function antigravityQuotaStatus(
   quota: AntigravityAccountQuotaView | undefined,
   channel: AntigravityQuotaChannel,

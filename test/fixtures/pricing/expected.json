@@ -1,0 +1,1231 @@
+{
+  "note": "由 pricingPages.ts 对 test/fixtures/pricing/*.md|html 的实测输出生成；刷新 fixture 后先看 diff 再决定改解析器还是刷新期望（README §刷新协议）。",
+  "vendors": {
+    "kimi": {
+      "status": "fresh",
+      "rowCount": 6,
+      "accounting": {
+        "tables": 2,
+        "consumedRows": 6,
+        "skippedRows": 0,
+        "ignoredTables": 0
+      },
+      "warnings": [],
+      "rows": [
+        {
+          "model": "kimi-k3.1-pro",
+          "pageName": "kimi-k3.1-pro",
+          "currency": "cny",
+          "input": 13,
+          "output": 68,
+          "cacheRead": 1.3,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheWrite5min": "¥13.00 / MTok",
+            "cacheWrite1h": "¥26.00 / MTok"
+          }
+        },
+        {
+          "model": "kimi-k3.1-pro-highspeed",
+          "pageName": "kimi-k3.1-pro-highspeed",
+          "currency": "cny",
+          "input": 26,
+          "output": 136,
+          "cacheRead": 1.3,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheWrite5min": "¥26.00 / MTok",
+            "cacheWrite1h": "¥52.00 / MTok"
+          }
+        },
+        {
+          "model": "kimi-k3",
+          "pageName": "kimi-k3",
+          "currency": "cny",
+          "input": 20,
+          "output": 100,
+          "cacheRead": 2,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheWrite5min": "¥20.00 / MTok",
+            "cacheWrite1h": "¥40.00 / MTok"
+          }
+        },
+        {
+          "model": "kimi-k2.7-code",
+          "pageName": "kimi-k2.7-code",
+          "currency": "cny",
+          "input": 6.5,
+          "output": 27,
+          "cacheRead": 1.3,
+          "unit": "cny-per-mtok"
+        },
+        {
+          "model": "kimi-k2.7-code-highspeed",
+          "pageName": "kimi-k2.7-code-highspeed",
+          "currency": "cny",
+          "input": 13,
+          "output": 54,
+          "cacheRead": 2.6,
+          "unit": "cny-per-mtok"
+        },
+        {
+          "model": "kimi-k2.6",
+          "pageName": "kimi-k2.6",
+          "currency": "cny",
+          "input": 6.5,
+          "output": 27,
+          "cacheRead": 1.1,
+          "unit": "cny-per-mtok"
+        }
+      ]
+    },
+    "deepseek": {
+      "status": "fresh",
+      "rowCount": 4,
+      "accounting": {
+        "tables": 1,
+        "consumedRows": 6,
+        "skippedRows": 14,
+        "ignoredTables": 1
+      },
+      "warnings": [
+        "offpeak-window-not-audited"
+      ],
+      "rows": [
+        {
+          "model": "deepseek-flash",
+          "pageName": "deepseek-flash(1)",
+          "currency": "cny",
+          "input": 2,
+          "output": 8,
+          "cacheRead": 0.04,
+          "period": "base",
+          "unit": "cny-per-mtok"
+        },
+        {
+          "model": "deepseek-flash",
+          "pageName": "deepseek-flash(1)",
+          "currency": "cny",
+          "input": 1,
+          "output": 4,
+          "cacheRead": 0.02,
+          "period": "offpeak",
+          "unit": "cny-per-mtok"
+        },
+        {
+          "model": "deepseek-v4-pro",
+          "pageName": "deepseek-v4-pro",
+          "currency": "cny",
+          "input": 9,
+          "output": 27,
+          "cacheRead": 0.3,
+          "period": "base",
+          "unit": "cny-per-mtok"
+        },
+        {
+          "model": "deepseek-v4-pro",
+          "pageName": "deepseek-v4-pro",
+          "currency": "cny",
+          "input": 4.5,
+          "output": 13.5,
+          "cacheRead": 0.15,
+          "period": "offpeak",
+          "unit": "cny-per-mtok"
+        }
+      ]
+    },
+    "minimax": {
+      "status": "fresh",
+      "rowCount": 3,
+      "accounting": {
+        "tables": 3,
+        "consumedRows": 3,
+        "skippedRows": 2,
+        "ignoredTables": 16
+      },
+      "warnings": [],
+      "rows": [
+        {
+          "model": "minimax-m3.1-flash",
+          "pageName": "MiniMax-M3.1-Flash",
+          "currency": "cny",
+          "input": 1,
+          "output": 4,
+          "cacheRead": 0.1,
+          "unit": "cny-per-mtok"
+        },
+        {
+          "model": "minimax-m3",
+          "pageName": "MiniMax-M3",
+          "currency": "cny",
+          "input": 2.1,
+          "output": 8.4,
+          "cacheRead": 0.42,
+          "inputMax": 512000,
+          "unit": "cny-per-mtok"
+        },
+        {
+          "model": "minimax-m3",
+          "pageName": "MiniMax-M3",
+          "currency": "cny",
+          "input": 4.2,
+          "output": 16.8,
+          "cacheRead": 0.84,
+          "inputMax": null,
+          "unit": "cny-per-mtok"
+        }
+      ]
+    },
+    "zhipu": {
+      "status": "fresh",
+      "rowCount": 44,
+      "accounting": {
+        "tables": 5,
+        "consumedRows": 44,
+        "skippedRows": 0,
+        "ignoredTables": 9
+      },
+      "warnings": [],
+      "rows": [
+        {
+          "model": "glm-5.3",
+          "pageName": "GLM-5.3",
+          "currency": "cny",
+          "input": 8,
+          "output": 28,
+          "cacheRead": 2,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-5.3-flash",
+          "pageName": "GLM-5.3-Flash",
+          "currency": "cny",
+          "input": 0.8,
+          "output": 2.8,
+          "cacheRead": 0.23,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-5.3-flashx",
+          "pageName": "GLM-5.3-FlashX",
+          "currency": "cny",
+          "input": 2,
+          "output": 7,
+          "cacheRead": 0.57,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-5.3-flashx-legal",
+          "pageName": "GLM-5.3-FlashX-Legal",
+          "currency": "cny",
+          "input": 2,
+          "output": 7,
+          "cacheRead": 0.57,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-5.2",
+          "pageName": "GLM-5.2",
+          "currency": "cny",
+          "input": 8,
+          "output": 28,
+          "cacheRead": 2,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-5.1",
+          "pageName": "GLM-5.1",
+          "currency": "cny",
+          "input": 6,
+          "output": 24,
+          "cacheRead": 1.3,
+          "inputMax": 32000,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-5.1",
+          "pageName": "GLM-5.1",
+          "currency": "cny",
+          "input": 8,
+          "output": 28,
+          "cacheRead": 2,
+          "inputMax": null,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-5-turbo",
+          "pageName": "GLM-5-Turbo",
+          "currency": "cny",
+          "input": 5,
+          "output": 22,
+          "cacheRead": 1.2,
+          "inputMax": 32000,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-5-turbo",
+          "pageName": "GLM-5-Turbo",
+          "currency": "cny",
+          "input": 7,
+          "output": 26,
+          "cacheRead": 1.8,
+          "inputMax": null,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-5",
+          "pageName": "GLM-5",
+          "currency": "cny",
+          "input": 4,
+          "output": 18,
+          "cacheRead": 1,
+          "inputMax": 32000,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-5",
+          "pageName": "GLM-5",
+          "currency": "cny",
+          "input": 6,
+          "output": 22,
+          "cacheRead": 1.5,
+          "inputMax": null,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.7",
+          "pageName": "GLM-4.7",
+          "currency": "cny",
+          "input": 2,
+          "output": 8,
+          "cacheRead": 0.4,
+          "inputMax": 32000,
+          "outputMax": 200,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.7",
+          "pageName": "GLM-4.7",
+          "currency": "cny",
+          "input": 3,
+          "output": 14,
+          "cacheRead": 0.6,
+          "inputMax": 32000,
+          "outputMax": null,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.7",
+          "pageName": "GLM-4.7",
+          "currency": "cny",
+          "input": 4,
+          "output": 16,
+          "cacheRead": 0.8,
+          "inputMax": 200000,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.5-air",
+          "pageName": "GLM-4.5-Air",
+          "currency": "cny",
+          "input": 0.8,
+          "output": 2,
+          "cacheRead": 0.16,
+          "inputMax": 32000,
+          "outputMax": 200,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.5-air",
+          "pageName": "GLM-4.5-Air",
+          "currency": "cny",
+          "input": 0.8,
+          "output": 6,
+          "cacheRead": 0.16,
+          "inputMax": 32000,
+          "outputMax": null,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.5-air",
+          "pageName": "GLM-4.5-Air",
+          "currency": "cny",
+          "input": 1.2,
+          "output": 8,
+          "cacheRead": 0.24,
+          "inputMax": 128000,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.7-flashx",
+          "pageName": "GLM-4.7-FlashX",
+          "currency": "cny",
+          "input": 0.5,
+          "output": 3,
+          "cacheRead": 0.1,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.7-flash",
+          "pageName": "GLM-4.7-Flash",
+          "currency": "cny",
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4-plus",
+          "pageName": "GLM-4-Plus",
+          "currency": "cny",
+          "input": 5,
+          "output": 5,
+          "cacheRead": 2.5,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4-air-250414",
+          "pageName": "GLM-4-Air-250414",
+          "currency": "cny",
+          "input": 0.5,
+          "output": 0.5,
+          "cacheRead": 0.25,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4-airx",
+          "pageName": "GLM-4-AirX",
+          "currency": "cny",
+          "input": 10,
+          "output": 10,
+          "cacheRead": 0,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4-long",
+          "pageName": "GLM-4-Long",
+          "currency": "cny",
+          "input": 1,
+          "output": 1,
+          "cacheRead": 0.5,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4-assistant",
+          "pageName": "GLM-4-Assistant",
+          "currency": "cny",
+          "input": 5,
+          "output": 5,
+          "cacheRead": 0,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-z1-air",
+          "pageName": "GLM-Z1-Air",
+          "currency": "cny",
+          "input": 0.5,
+          "output": 0.5,
+          "cacheRead": 0,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-z1-airx",
+          "pageName": "GLM-Z1-AirX",
+          "currency": "cny",
+          "input": 5,
+          "output": 5,
+          "cacheRead": 0,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-z1-flashx",
+          "pageName": "GLM-Z1-FlashX",
+          "currency": "cny",
+          "input": 0.1,
+          "output": 0.1,
+          "cacheRead": 0,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4-flashx-250414",
+          "pageName": "GLM-4-FlashX-250414",
+          "currency": "cny",
+          "input": 0.1,
+          "output": 0.1,
+          "cacheRead": 0.05,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4-flash-250414",
+          "pageName": "GLM-4-Flash-250414",
+          "currency": "cny",
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-z1-flash",
+          "pageName": "GLM-Z1-Flash",
+          "currency": "cny",
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-ocr",
+          "pageName": "GLM-OCR",
+          "currency": "cny",
+          "input": 0.2,
+          "output": 0.2,
+          "cacheRead": 0,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-5v-turbo",
+          "pageName": "GLM-5V-Turbo",
+          "currency": "cny",
+          "input": 5,
+          "output": 22,
+          "cacheRead": 1.2,
+          "inputMax": 32000,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-5v-turbo",
+          "pageName": "GLM-5V-Turbo",
+          "currency": "cny",
+          "input": 7,
+          "output": 26,
+          "cacheRead": 1.8,
+          "inputMax": null,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.6v",
+          "pageName": "GLM-4.6V",
+          "currency": "cny",
+          "input": 1,
+          "output": 3,
+          "cacheRead": 0.2,
+          "inputMax": 32000,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.6v",
+          "pageName": "GLM-4.6V",
+          "currency": "cny",
+          "input": 2,
+          "output": 6,
+          "cacheRead": 0.4,
+          "inputMax": 128000,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.6v-flashx",
+          "pageName": "GLM-4.6V-FlashX",
+          "currency": "cny",
+          "input": 0.15,
+          "output": 1.5,
+          "cacheRead": 0.03,
+          "inputMax": 32000,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.6v-flashx",
+          "pageName": "GLM-4.6V-FlashX",
+          "currency": "cny",
+          "input": 0.3,
+          "output": 3,
+          "cacheRead": 0.03,
+          "inputMax": 128000,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.6v-flash",
+          "pageName": "GLM-4.6V-Flash",
+          "currency": "cny",
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.5v",
+          "pageName": "GLM-4.5V",
+          "currency": "cny",
+          "input": 2,
+          "output": 6,
+          "cacheRead": 0.4,
+          "inputMax": 32000,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.5v",
+          "pageName": "GLM-4.5V",
+          "currency": "cny",
+          "input": 4,
+          "output": 12,
+          "cacheRead": 0.8,
+          "inputMax": 64000,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4v-plus-0111",
+          "pageName": "GLM-4V-Plus-0111",
+          "currency": "cny",
+          "input": 4,
+          "output": 4,
+          "cacheRead": 2,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4v-flash",
+          "pageName": "GLM-4V-Flash",
+          "currency": "cny",
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.1v-thinking-flashx",
+          "pageName": "GLM-4.1V-Thinking-FlashX",
+          "currency": "cny",
+          "input": 2,
+          "output": 2,
+          "cacheRead": 0,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        },
+        {
+          "model": "glm-4.1v-thinking-flash",
+          "pageName": "GLM-4.1V-Thinking-Flash",
+          "currency": "cny",
+          "input": 0,
+          "output": 0,
+          "cacheRead": 0,
+          "unit": "cny-per-mtok",
+          "extras": {
+            "cacheStorage": "限时免费"
+          }
+        }
+      ]
+    },
+    "volc": {
+      "status": "fresh",
+      "rowCount": 29,
+      "accounting": {
+        "tables": 1,
+        "consumedRows": 29,
+        "skippedRows": 2,
+        "ignoredTables": 0
+      },
+      "warnings": [
+        "offpeak-window-not-audited"
+      ],
+      "rows": [
+        {
+          "model": "doubao-seed-evolving",
+          "pageName": "doubao-seed-evolving",
+          "currency": "cny",
+          "input": 6,
+          "output": 30,
+          "cacheRead": 1.2,
+          "inputMax": 1024000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "doubao-seed-2.1-pro",
+          "pageName": "doubao-seed-2.1-pro",
+          "currency": "cny",
+          "input": 6,
+          "output": 30,
+          "cacheRead": 1.2,
+          "inputMax": 1024000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "doubao-seed-2.1-lite",
+          "pageName": "doubao-seed-2.1-lite",
+          "currency": "cny",
+          "input": 0.8,
+          "output": 2.7,
+          "cacheRead": 0.16,
+          "inputMax": 1024000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "12.00",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "2.40"
+          }
+        },
+        {
+          "model": "doubao-seed-2.1-turbo",
+          "pageName": "doubao-seed-2.1-turbo",
+          "currency": "cny",
+          "input": 3,
+          "output": 15,
+          "cacheRead": 0.6,
+          "inputMax": 256000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "doubao-seed-2.0-pro",
+          "pageName": "doubao-seed-2.0-pro",
+          "currency": "cny",
+          "input": 3.2,
+          "output": 16,
+          "cacheRead": 0.64,
+          "inputMax": 32000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "doubao-seed-2.0-pro",
+          "pageName": "doubao-seed-2.0-pro",
+          "currency": "cny",
+          "input": 4.8,
+          "output": 24,
+          "cacheRead": 0.96,
+          "inputMax": 128000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "doubao-seed-2.0-pro",
+          "pageName": "doubao-seed-2.0-pro",
+          "currency": "cny",
+          "input": 9.6,
+          "output": 48,
+          "cacheRead": 1.92,
+          "inputMax": 256000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "doubao-seed-2.0-lite",
+          "pageName": "doubao-seed-2.0-lite",
+          "currency": "cny",
+          "input": 0.6,
+          "output": 3.6,
+          "cacheRead": 0.12,
+          "inputMax": 32000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "9.0",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "1.8"
+          }
+        },
+        {
+          "model": "doubao-seed-2.0-lite",
+          "pageName": "doubao-seed-2.0-lite",
+          "currency": "cny",
+          "input": 0.9,
+          "output": 5.4,
+          "cacheRead": 0.18,
+          "inputMax": 128000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "13.5",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "2.7"
+          }
+        },
+        {
+          "model": "doubao-seed-2.0-lite",
+          "pageName": "doubao-seed-2.0-lite",
+          "currency": "cny",
+          "input": 1.8,
+          "output": 10.8,
+          "cacheRead": 0.36,
+          "inputMax": 256000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "27.0",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "5.4"
+          }
+        },
+        {
+          "model": "doubao-seed-2.0-mini",
+          "pageName": "doubao-seed-2.0-mini",
+          "currency": "cny",
+          "input": 0.2,
+          "output": 2,
+          "cacheRead": 0.04,
+          "inputMax": 32000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "3.0",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "0.6"
+          }
+        },
+        {
+          "model": "doubao-seed-2.0-mini",
+          "pageName": "doubao-seed-2.0-mini",
+          "currency": "cny",
+          "input": 0.4,
+          "output": 4,
+          "cacheRead": 0.08,
+          "inputMax": 128000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "6.0",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "1.2"
+          }
+        },
+        {
+          "model": "doubao-seed-2.0-mini",
+          "pageName": "doubao-seed-2.0-mini",
+          "currency": "cny",
+          "input": 0.8,
+          "output": 8,
+          "cacheRead": 0.16,
+          "inputMax": 256000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "12.0",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "2.4"
+          }
+        },
+        {
+          "model": "doubao-seed-2.0-code",
+          "pageName": "doubao-seed-2.0-code",
+          "currency": "cny",
+          "input": 3.2,
+          "output": 16,
+          "cacheRead": 0.64,
+          "inputMax": 32000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "doubao-seed-2.0-code",
+          "pageName": "doubao-seed-2.0-code",
+          "currency": "cny",
+          "input": 4.8,
+          "output": 24,
+          "cacheRead": 0.96,
+          "inputMax": 128000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "doubao-seed-2.0-code",
+          "pageName": "doubao-seed-2.0-code",
+          "currency": "cny",
+          "input": 9.6,
+          "output": 48,
+          "cacheRead": 1.92,
+          "inputMax": 256000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "doubao-seed-character",
+          "pageName": "doubao-seed-character",
+          "currency": "cny",
+          "input": 0.8,
+          "output": 2,
+          "cacheRead": 0.16,
+          "inputMax": 32000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "doubao-seed-character",
+          "pageName": "doubao-seed-character",
+          "currency": "cny",
+          "input": 1.2,
+          "output": 6,
+          "cacheRead": 0.16,
+          "inputMax": 128000,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "doubao-seed-translation",
+          "pageName": "doubao-seed-translation",
+          "currency": "cny",
+          "input": 1.2,
+          "output": 3.6,
+          "cacheRead": 0,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "-",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "glm-5.3-flash",
+          "pageName": "glm-5.3-flash",
+          "currency": "cny",
+          "input": 0.8,
+          "output": 2.8,
+          "cacheRead": 0.23,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "glm-5.2",
+          "pageName": "glm-5.2",
+          "currency": "cny",
+          "input": 8,
+          "output": 28,
+          "cacheRead": 2,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "kimi-k3.1-pro",
+          "pageName": "kimi-k3.1-pro",
+          "currency": "cny",
+          "input": 13,
+          "output": 68,
+          "cacheRead": 1.3,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "deepseek-v4-1-flash",
+          "pageName": "deepseek-v4-1-flash",
+          "currency": "cny",
+          "input": 1,
+          "output": 4,
+          "cacheRead": 0.02,
+          "period": "offpeak",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "deepseek-v4-1-flash",
+          "pageName": "deepseek-v4-1-flash",
+          "currency": "cny",
+          "input": 2,
+          "output": 8,
+          "cacheRead": 0.04,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "deepseek-v4-1-flash经济版",
+          "pageName": "deepseek-v4-1-flash经济版",
+          "currency": "cny",
+          "input": 0.8,
+          "output": 3.2,
+          "cacheRead": 0.016,
+          "period": "offpeak",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "deepseek-v4-1-flash经济版",
+          "pageName": "deepseek-v4-1-flash经济版",
+          "currency": "cny",
+          "input": 1.6,
+          "output": 6.4,
+          "cacheRead": 0.032,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "deepseek-v4-pro正式版",
+          "pageName": "deepseek-v4-pro正式版",
+          "currency": "cny",
+          "input": 9,
+          "output": 27,
+          "cacheRead": 0.3,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "deepseek-v4-flash正式版",
+          "pageName": "deepseek-v4-flash正式版",
+          "currency": "cny",
+          "input": 3,
+          "output": 9,
+          "cacheRead": 0.1,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        },
+        {
+          "model": "deepseek-v4-pro预览版",
+          "pageName": "deepseek-v4-pro预览版",
+          "currency": "cny",
+          "input": 9,
+          "output": 27,
+          "cacheRead": 0.3,
+          "period": "base",
+          "unit": "cny-per-mtok",
+          "extras": {
+            "audioInput": "-",
+            "cacheStorage": "0.017",
+            "audioCacheHit": "-"
+          }
+        }
+      ]
+    }
+  },
+  "mutations": {
+    "zhipu-unit.md": {
+      "status": "stale",
+      "reason": "structure",
+      "why": "5 张价格表中折叠表表头改成元/千 Tokens；身份串仍在其它表，单位断言必须拒绝。"
+    },
+    "volc-drop-offpeak.md": {
+      "status": "stale",
+      "reason": "structure",
+      "why": "删掉 deepseek-v4-1-flash 的高峰行，峰谷对不闭合。"
+    },
+    "kimi-drop-rows.md": {
+      "status": "stale",
+      "reason": "structure",
+      "why": "删掉 K3 表一行后仍有 5 行（> minRows=3），必须由结构下限而不是 minRows 判 stale。"
+    }
+  }
+}

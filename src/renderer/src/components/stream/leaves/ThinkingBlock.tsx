@@ -54,7 +54,7 @@ export function ThinkingBlock({
 
   return (
     <div className="min-w-0">
-      <button onClick={() => (controlled ? onExpandedChange?.(!open) : setUserOpen(!open))} className="group flex w-full min-w-0 items-baseline gap-2 text-ui">
+      <button onClick={() => (controlled ? onExpandedChange?.(!open) : setUserOpen(!open))} className="group flex w-full min-w-0 items-baseline gap-2 text-left text-ui">
         <RowIconSlot>
           <Brain size={13} className={`shrink-0 ${streaming ? 'text-accent' : 'text-ink-soft group-hover:text-ink'}`} />
         </RowIconSlot>

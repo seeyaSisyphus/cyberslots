@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, RefreshCw } from 'lucide-react';
+import { AlertTriangle, Check, Copy, RefreshCw } from 'lucide-react';
 
 import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId, AntigravityAccountView } from '@shared/antigravity';
 
@@ -19,7 +19,9 @@ export function AntigravityAccounts(): JSX.Element {
   const [busy, setBusy] = useState<string>();
   const [error, setError] = useState<string>();
   const [loginSlot, setLoginSlot] = useState<AntigravityAccountSlotId>();
+  const [logoutSlot, setLogoutSlot] = useState<AntigravityAccountSlotId>();
   const [authDrafts, setAuthDrafts] = useState<AuthDrafts>({});
+  const [copiedUrl, setCopiedUrl] = useState(false);
 
   const call = useCallback(async (key: string, request: () => Promise<AntigravityAccountPoolSnapshot>): Promise<void> => {
     setBusy(key);
@@ -69,6 +71,7 @@ export function AntigravityAccounts(): JSX.Element {
   const startLogin = (slot: AntigravityAccountSlotId): void => {
     haptic.impact('light');
     setLoginSlot(slot);
+    setLogoutSlot(undefined);
     setDraft(slot, '');
     void call(`login-${slot}`, () => client.call('antigravity.accountLogin', { slot }, 60_000));
   };
@@ -85,85 +88,223 @@ export function AntigravityAccounts(): JSX.Element {
   };
 
   return (
-    <div className="mt-4">
-      <div className="mb-2 flex items-center justify-between gap-3 px-1">
+    <div className="mt-5">
+      <div className="mb-2.5 flex items-center justify-between gap-3 px-1">
         <div>
-          <div className="text-[12px] font-semibold text-ink-soft">{t('antigravityAccountsTitle')}</div>
-          <div className="mt-1 text-[11px] leading-4 text-ink-faint">{t('antigravityAccountsHint')}</div>
+          <div className="text-[13px] font-semibold text-ink">{t('antigravityAccountsTitle')}</div>
+          <div className="mt-0.5 text-[11.5px] leading-normal text-ink-faint">{t('antigravityAccountsHint')}</div>
         </div>
-        <button type="button" aria-label={t('antigravityRefreshQuotas')} disabled={busy !== undefined} onClick={() => void call('refresh', () => client.call('antigravity.accounts', { refresh: true }, 60_000))} className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-ink-faint transition active:scale-[0.98] active:bg-bg-hover disabled:opacity-40">
-          {busy === 'refresh' ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={15} />}
+        <button
+          type="button"
+          aria-label={t('antigravityRefreshQuotas')}
+          disabled={busy !== undefined}
+          onClick={() => {
+            haptic.impact('light');
+            void call('refresh', () => client.call('antigravity.accounts', { refresh: true }, 60_000));
+          }}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-line/50 bg-bg-panel/75 text-ink-faint transition active:scale-[0.95] active:bg-bg-hover active:text-ink disabled:opacity-40"
+        >
+          {busy === 'refresh' ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={14} />}
         </button>
       </div>
-      {error && <div role="alert" className="mb-2 px-1 text-[11px] text-err">{error}</div>}
+      {error && <div role="alert" className="mb-2.5 rounded-xl border border-err/20 bg-err/10 px-3 py-2 text-[11px] text-err">{error}</div>}
       <SettingGroup>
         {(pool?.accounts ?? []).map((account) => {
           const active = pool?.activeSlot === account.slot;
           const login = account.login;
+          const configured = account.configured ?? account.status === 'ready';
+          const needsLogin = account.slot === 1 ? account.status !== 'ready' : !configured || account.status === 'auth-required';
           const loginReady = login?.status === 'ready';
           const showLogin = !loginReady && (loginSlot === account.slot || login !== undefined);
           const authorizationUrl = login?.authorizationUrl;
           const authInput = authDrafts[account.slot] ?? '';
           return (
-            <div key={account.slot} className="px-4 py-3">
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
-                <div className="min-w-0">
-                  <div className="truncate text-[13px] font-medium leading-snug text-ink">{account.email ?? t('antigravityAccountN', { n: account.slot })}</div>
-                  <div className={`mt-0.5 text-[11.5px] leading-normal ${account.status === 'restricted' || account.status === 'error' ? 'text-err' : 'text-ink-faint'}`}>
-                    {account.email ? `${t('antigravityAccountN', { n: account.slot })} · ` : ''}
-                    {t(account.isolated ? 'antigravityIsolatedProfile' : 'antigravityDefaultProfile')} · {statusLabel(account)}
+            <div
+              key={account.slot}
+              className={`relative px-4 py-3.5 transition-colors ${
+                active ? 'bg-accent/[0.035]' : ''
+              }`}
+            >
+              <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate text-[13.5px] font-semibold leading-snug text-ink">
+                      {account.email ?? t('antigravityAccountN', { n: account.slot })}
+                    </span>
+                    {active && (
+                      <span className="inline-flex h-1.5 w-1.5 shrink-0 rounded-full bg-accent ring-2 ring-accent/25" />
+                    )}
+                  </div>
+                  <div
+                    className={`mt-1 flex items-center gap-1.5 text-[11.5px] leading-normal ${
+                      account.status === 'restricted' || account.status === 'error' ? 'text-err' : 'text-ink-faint'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+                        account.status === 'ready'
+                          ? 'bg-ok'
+                          : account.status === 'restricted' || account.status === 'error'
+                            ? 'bg-err'
+                            : 'bg-warn'
+                      }`}
+                    />
+                    <span className="truncate">
+                      {account.email ? `${t('antigravityAccountN', { n: account.slot })} · ` : ''}
+                      {t(account.isolated ? 'antigravityIsolatedProfile' : 'antigravityDefaultProfile')} · {statusLabel(account)}
+                    </span>
                   </div>
                 </div>
-                <div className="grid w-full shrink-0 grid-cols-[minmax(0,1fr)_52px] items-center gap-1 sm:w-[176px]">
-                  <button
-                    type="button"
-                    disabled={busy !== undefined || account.status === 'unverified' || active}
-                    onClick={() => {
-                      haptic.impact('light');
-                      void call(`select-${account.slot}`, () => client.call('antigravity.accountSelect', { slot: account.slot }, 60_000));
-                    }}
-                    className={`flex h-8 min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 text-[11px] transition active:scale-[0.98] ${active ? 'text-accent disabled:opacity-100' : 'text-ink-soft active:bg-bg-hover disabled:opacity-40'}`}
-                  >
-                    {active && <Check size={12} strokeWidth={2.5} className="shrink-0" />}
-                    <span className="truncate">{t(active ? 'antigravityAccountCurrent' : 'antigravityUseAccount')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={busy !== undefined || account.status === 'unverified'}
-                    onClick={() => startLogin(account.slot)}
-                    className="flex h-8 items-center justify-center whitespace-nowrap rounded-lg px-1 text-[11px] text-accent transition active:scale-[0.98] active:bg-accent/10 disabled:opacity-40"
-                  >
-                    {busy === `login-${account.slot}` ? <BrandSpinner size={12} color="var(--accent)" /> : t('antigravityLogin')}
-                  </button>
+                <div className="flex w-full shrink-0 items-center justify-end gap-2 sm:w-[176px]">
+                  {configured && !needsLogin && (
+                    <button
+                      type="button"
+                      disabled={busy !== undefined || account.status === 'unverified' || active}
+                      onClick={() => {
+                        haptic.impact('light');
+                        void call(`select-${account.slot}`, () => client.call('antigravity.accountSelect', { slot: account.slot }, 60_000));
+                      }}
+                      className={`flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-3 text-[11px] font-medium transition active:scale-[0.98] ${
+                        active
+                          ? 'border border-accent/30 bg-accent/12 text-accent disabled:opacity-100 shadow-xs'
+                          : 'border border-line/70 bg-bg-panel text-ink-soft hover:bg-bg-hover hover:text-ink active:bg-bg-hover disabled:opacity-40'
+                      }`}
+                    >
+                      {active && <Check size={12} strokeWidth={2.5} className="shrink-0 text-accent" />}
+                      <span className="truncate">{t(active ? 'antigravityAccountCurrent' : 'antigravityUseAccount')}</span>
+                    </button>
+                  )}
+                  {(account.slot !== 1 || needsLogin) && (configured && !needsLogin ? (
+                    <button
+                      type="button"
+                      disabled={busy !== undefined || account.status === 'unverified'}
+                      onClick={() => {
+                        haptic.impact('light');
+                        setLogoutSlot(account.slot);
+                      }}
+                      className="flex h-8 items-center justify-center whitespace-nowrap rounded-xl border border-err/20 bg-err/10 px-3 text-[11px] font-medium text-err transition active:scale-[0.98] active:bg-err/20 disabled:opacity-40"
+                    >
+                      {t('antigravityLogout')}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={busy !== undefined || account.status === 'unverified'}
+                      onClick={() => startLogin(account.slot)}
+                      className="flex h-8 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-accent/30 bg-accent/15 px-3.5 text-[11px] font-semibold text-accent transition active:scale-[0.98] active:bg-accent/25 disabled:opacity-40"
+                    >
+                      {busy === `login-${account.slot}` ? <BrandSpinner size={12} color="var(--accent)" /> : t('antigravityLogin')}
+                    </button>
+                  ))}
                 </div>
               </div>
+              {logoutSlot === account.slot && (
+                <div className="mt-3 rounded-2xl border border-err/20 bg-err/[0.04] p-3.5">
+                  <div className="flex items-center gap-1.5 text-[12px] font-semibold text-err">
+                    <AlertTriangle size={13} className="shrink-0" />
+                    <span>{t('antigravityLogoutConfirm')}</span>
+                  </div>
+                  <div className="mt-1.5 text-[11.5px] leading-relaxed text-ink-soft">
+                    {t('antigravityLogoutConfirmBody')}
+                  </div>
+                  <div className="mt-3 flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setLogoutSlot(undefined)}
+                      className="flex h-8 items-center justify-center rounded-xl border border-line bg-bg-panel px-3 text-[11px] font-medium text-ink transition active:scale-[0.98] active:bg-bg-hover"
+                    >
+                      {t('antigravityLoginCancel')}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy !== undefined}
+                      onClick={() => {
+                        haptic.impact('light');
+                        void call(`logout-${account.slot}`, async () => {
+                          const next = await client.call<AntigravityAccountPoolSnapshot>('antigravity.accountLogout', { slot: account.slot }, 60_000);
+                          setLogoutSlot(undefined);
+                          return next;
+                        });
+                      }}
+                      className="flex h-8 items-center justify-center gap-1.5 rounded-xl bg-err px-3.5 text-[11px] font-medium text-white shadow-xs transition active:scale-[0.98] active:bg-err/90 disabled:opacity-40"
+                    >
+                      {busy === `logout-${account.slot}` ? <BrandSpinner size={11} color="#ffffff" /> : t('antigravityLogoutConfirm')}
+                    </button>
+                  </div>
+                </div>
+              )}
               {showLogin && (
-                <div className="mt-2 rounded-xl bg-bg-input/60 p-2.5">
+                <div className="mt-3 space-y-3 rounded-2xl border border-accent/25 bg-accent/[0.035] p-3.5">
                   {authorizationUrl && (
                     <div>
-                      <div className="text-[11px] leading-4 text-ink-faint">{t('antigravityLoginUrlHint')}</div>
-                      <textarea readOnly rows={3} value={authorizationUrl} onFocus={(event) => event.currentTarget.select()} className="mt-1.5 w-full resize-none rounded-lg border border-line bg-bg-input p-2 font-mono text-[10px] outline-none" />
-                      <button type="button" onClick={() => void copyText(authorizationUrl).then((ok) => haptics.notification(ok ? 'success' : 'error'))} className="mt-1 flex h-8 items-center rounded-lg bg-bg-panel px-2 text-[11px] text-ink transition active:scale-[0.98] active:bg-bg-hover">
-                        {t('antigravityLoginCopy')}
+                      <div className="text-[11.5px] leading-relaxed text-ink-soft">{t('antigravityLoginUrlHint')}</div>
+                      <textarea
+                        readOnly
+                        rows={3}
+                        value={authorizationUrl}
+                        onFocus={(event) => event.currentTarget.select()}
+                        className="mt-2 w-full resize-none rounded-xl border border-line bg-bg-panel p-2.5 font-mono text-[11px] text-ink outline-none focus:border-accent/40"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void copyText(authorizationUrl).then((ok) => {
+                          haptics.notification(ok ? 'success' : 'error');
+                          setCopiedUrl(true);
+                          setTimeout(() => setCopiedUrl(false), 2000);
+                        })}
+                        className="mt-2 flex h-8 items-center gap-1.5 rounded-xl border border-line bg-bg-panel px-3 text-[11px] font-medium text-ink transition active:scale-[0.98] active:bg-bg-hover"
+                      >
+                        {copiedUrl ? <Check size={12} className="text-ok" /> : <Copy size={12} className="text-ink-faint" />}
+                        <span>{t('antigravityLoginCopy')}</span>
                       </button>
                     </div>
                   )}
-                  <div className="mt-1 text-[11px] leading-4 text-ink-faint">{t(login?.status === 'finishing' ? 'antigravityLoginWaiting' : 'antigravityLoginCodeHint')}</div>
-                  {login?.error && <div className="mt-1 text-[11px] text-err">{login.error}</div>}
-                  {(!login || login.status === 'starting' || login.status === 'waiting-for-code') && (
-                    <div className="mt-2 space-y-2">
-                      <input value={authInput} onChange={(event) => setDraft(account.slot, event.target.value)} placeholder={t('antigravityLoginCodePlaceholder')} className="w-full rounded-lg border border-line bg-bg-input px-2.5 py-2 font-mono text-[10px] outline-none" />
-                      <button type="button" disabled={busy !== undefined || !authInput.trim()} onClick={() => void call(`submit-${account.slot}`, () => client.call('antigravity.accountAuthSubmit', { slot: account.slot, input: authInput }, 60_000))} className="h-8 w-full rounded-lg bg-accent/12 px-2 text-[11px] text-accent transition active:scale-[0.98] disabled:opacity-40">{t('antigravityLoginSubmit')}</button>
+                  <div className="text-[11.5px] leading-relaxed text-ink-soft">
+                    {t(login?.status === 'finishing' ? 'antigravityLoginWaiting' : 'antigravityLoginCodeHint')}
+                  </div>
+                  {login?.error && (
+                    <div className="rounded-xl border border-err/20 bg-err/10 px-3 py-2 text-[11px] leading-relaxed text-err">
+                      {login.error}
                     </div>
                   )}
-                  <button type="button" onClick={() => { setLoginSlot(undefined); void call(`cancel-${account.slot}`, () => client.call('antigravity.accountLoginCancel', { slot: account.slot }, 60_000)); }} className="mt-2 flex h-8 items-center rounded-lg bg-bg-panel px-3 text-[11px] text-ink transition active:scale-[0.98] active:bg-bg-hover">{t('antigravityLoginCancel')}</button>
+                  {(!login || login.status === 'starting' || login.status === 'waiting-for-code') && (
+                    <div className="space-y-2">
+                      <input
+                        value={authInput}
+                        onChange={(event) => setDraft(account.slot, event.target.value)}
+                        placeholder={t('antigravityLoginCodePlaceholder')}
+                        className="w-full rounded-xl border border-line bg-bg-panel px-3 py-2 font-mono text-[11px] text-ink outline-none focus:border-accent/50 placeholder:text-ink-faint"
+                      />
+                      <button
+                        type="button"
+                        disabled={busy !== undefined || !authInput.trim()}
+                        onClick={() => void call(`submit-${account.slot}`, () => client.call('antigravity.accountAuthSubmit', { slot: account.slot, input: authInput }, 60_000))}
+                        className="flex h-8 w-full items-center justify-center gap-1.5 rounded-xl bg-accent px-3 text-[11px] font-semibold text-white shadow-xs transition active:scale-[0.98] active:bg-accent/90 disabled:opacity-40"
+                      >
+                        {busy === `submit-${account.slot}` ? <BrandSpinner size={12} color="#ffffff" /> : t('antigravityLoginSubmit')}
+                      </button>
+                    </div>
+                  )}
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLoginSlot(undefined);
+                        void call(`cancel-${account.slot}`, () => client.call('antigravity.accountLoginCancel', { slot: account.slot }, 60_000));
+                      }}
+                      className="flex h-8 items-center justify-center rounded-xl border border-line bg-bg-panel px-3 text-[11px] font-medium text-ink transition active:scale-[0.98] active:bg-bg-hover"
+                    >
+                      {t('antigravityLoginCancel')}
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
           );
         })}
       </SettingGroup>
-      {!pool && !error && <div className="flex justify-center py-3"><BrandSpinner size={14} color="var(--accent)" /></div>}
+      {!pool && !error && <div className="flex justify-center py-4"><BrandSpinner size={14} color="var(--accent)" /></div>}
     </div>
   );
 }

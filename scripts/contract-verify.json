@@ -417,6 +417,53 @@
         "src/main/engine/kimi/kapTranscriptIngressBase.ts",
         "src/main/engine/kimi/kapTranscriptIngressTasks.ts"
       ]
+    },
+    "524": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/Sidebar.reveal.test.tsx",
+        "src/renderer/src/components/sidebar/revealScroll.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/components/Sidebar.tsx",
+        "src/renderer/src/components/sidebar/revealScroll.ts",
+        "src/renderer/src/components/sidebar/SidebarGroups.tsx",
+        "src/renderer/src/styles/index.css"
+      ]
+    },
+    "525": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/kimi/kimiTaskFrames.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/kimi/KimiKapAdapter.ts",
+        "src/main/engine/kimi/kapCommon.ts",
+        "src/main/engine/kimi/kapTranscriptIngressTasks.ts"
+      ]
+    },
+    "526": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/Sidebar.enginePickDshPreset.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/sidebar/SidebarMenus.tsx"
+      ]
+    },
+    "527": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/tower/towerMigration.test.ts"
+      ],
+      "owner": [
+        "src/main/tower/towerPath.ts",
+        "src/main/tower/towerMigration.ts",
+        "src/main/tower/towerSnapshot.ts",
+        "src/main/tower/towerInbox.ts",
+        "src/main/engine/SessionManager.ts",
+        "src/main/engine/kimi/KimiKapAdapter.ts"
+      ]
     }
   }
 }

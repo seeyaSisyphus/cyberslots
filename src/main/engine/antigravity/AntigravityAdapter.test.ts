@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { afterEach, describe, expect, it } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
@@ -175,6 +179,77 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(response?.result).toMatchObject({ action: 'accept', content: { mode: 'fast', note: '  keep spacing  ' } });
   });
 
+  it('自起接续：prompt 已 end_turn 后 agy 被后台任务唤醒继续推送，适配器接管为合成回合并可审批', async () => {
+    const h = harness({
+      selfResumedQuietMs: 60,
+      promptHandler: `
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '请稍候' } });
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => {
+          update({ sessionUpdate: 'tool_call', toolCallId: 'resumed-read', kind: 'read', title: 'File a.ts', status: 'in_progress', rawInput: {} });
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'resumed-read', status: 'completed', rawOutput: {} });
+          send({ jsonrpc: '2.0', id: 88, method: 'session/request_permission', params: { sessionId: state.sessionId, toolCall: { toolCallId: 'resumed-edit', kind: 'edit', title: 'edit a.ts', status: 'pending' }, options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }] } });
+        }, 20);
+      `,
+      responseHandler: `
+        if (message.id === 88 && message.result) {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '接续完成' } });
+          continue;
+        }
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('run typecheck in background');
+    expect(of(h.events, 'turn.ended')).toHaveLength(1);
+    await waitFor(() => of(h.events, 'permission.request').length === 1);
+    // 合成回合：新 turnId 的 turn.started + running，审批没有被「回合外」取消。
+    expect(of(h.events, 'turn.started').map((event) => event.turnId)).toEqual([1, 2]);
+    expect(of(h.events, 'permission.request')[0]).toMatchObject({ requestId: 'resumed-edit', turnId: 2 });
+    expect(of(h.events, 'tool.upsert').filter((event) => event.toolCallId === 'resumed-read').at(-1)).toMatchObject({ turnId: 2, status: 'completed' });
+    h.adapter.answerPermission('resumed-edit', 'allow');
+    await waitFor(() => of(h.events, 'text.delta').some((event) => event.text === '接续完成'));
+    expect(h.requests().find((message) => message.id === 88 && message.result)?.result).toMatchObject({ outcome: { outcome: 'selected', optionId: 'allow' } });
+    // 静默 + 无在途工具/审批 → 收口并回到 idle。
+    await waitFor(() => of(h.events, 'turn.ended').length === 2);
+    expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({ turnId: 2, stopReason: 'background', backgroundKind: 'task', backgroundPending: false });
+    expect(of(h.events, 'session.status').at(-1)?.status).toBe('idle');
+  });
+
+  it('自起接续：有在途工具时不因静默收口；用户新 prompt 先收口合成回合再起新回合', async () => {
+    const h = harness({
+      selfResumedQuietMs: 40,
+      promptHandler: `
+        if (promptCount === 1) {
+          result(message.id, { stopReason: 'end_turn' });
+          setTimeout(() => update({ sessionUpdate: 'tool_call', toolCallId: 'long-cmd', kind: 'execute', title: 'sleep 100', status: 'in_progress', rawInput: { CommandLine: 'sleep 100' } }), 10);
+          continue;
+        }
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('first');
+    await waitFor(() => of(h.events, 'turn.started').length === 2);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(of(h.events, 'turn.ended')).toHaveLength(1);
+    await h.adapter.prompt('second');
+    expect(of(h.events, 'turn.ended').map((event) => event.turnId)).toEqual([1, 2, 3]);
+    expect(of(h.events, 'turn.started').map((event) => event.turnId)).toEqual([1, 2, 3]);
+  });
+
+  it('自起接续：配置/用量类元信息帧不触发合成回合', async () => {
+    const h = harness({
+      promptHandler: `
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => update({ sessionUpdate: 'usage_update', used: 10, size: 100 }), 10);
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('hi');
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    expect(of(h.events, 'turn.started')).toHaveLength(1);
+  });
+
   it('setModel：切模型后 session/load 重新携带 systemPrompt，恢复帧不重复上屏', async () => {
     const h = harness({
       systemPrompt: 'Always answer SYSTEM_APPEND_OK',
@@ -263,6 +338,88 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(of(h.events, 'error').at(-1)).toMatchObject({ code: 'antigravity-transient', transient: true });
     expect(of(h.events, 'turn.ended')).toHaveLength(1);
     expect(h.requests().some((message) => message.method === 'session/cancel')).toBe(true);
+  });
+
+  it('官方额度通知即使分块且以 end_turn 返回，也转为 quota error 触发恢复链', async () => {
+    const h = harness({
+      promptHandler: `
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'I fixed the 403 handler in auth.ts.\\n' } });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'call-before-quota', kind: 'execute', title: 'git status', status: 'completed', rawInput: { CommandLine: 'git status' } });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ Individual quota reached. Please upgrade your subscription ' } });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'to increase your limits. Resets in 12h9m10s.\\n' } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('continue');
+    expect(of(h.events, 'error').at(-1)).toMatchObject({ code: 'antigravity-quota-exhausted', quotaExhausted: true });
+    expect(of(h.events, 'error').at(-1)?.message).not.toContain('403 handler');
+    expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error', quotaExhausted: true });
+  });
+
+  it('通用终止句从本会话 agy 日志提取真实地区限制并显示原始错误', async () => {
+    const geminiHome = mkdtempSync(join(tmpdir(), 'agy-gemini-failure-'));
+    cleanups.push(async () => rmSync(geminiHome, { recursive: true, force: true }));
+    const h = harness({
+      promptHandler: `
+        const path = require('node:path');
+        const dir = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log');
+        fs.appendFileSync(path.join(dir, 'acp-server-test-' + process.pid + '.log'), 'E1110 16:24:53.739492 684 errorreport.go:273] agent executor error: generating and executing: FAILED_PRECONDITION (code 400): User location is not supported for the API use.\\n');
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ Agent execution terminated due to error.\\n' } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+      responseHandler: `
+        if (message.method === 'initialize') {
+          const path = require('node:path');
+          const dir = path.join(process.env.GEMINI_HOME, 'antigravity-cli', 'log');
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, 'acp-server-test-' + process.pid + '.log'), '');
+        }
+      `,
+      adapter: { env: { ...process.env, GEMINI_HOME: geminiHome } },
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('continue');
+    const error = of(h.events, 'error').at(-1);
+    expect(error).toMatchObject({ code: 'antigravity-location-unsupported' });
+    expect(error?.message).toContain('当前网络位置不受支持');
+    expect(error?.message).toContain('原始错误：User location is not supported for the API use.');
+    expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error' });
+  });
+
+  it('agy 通用终止句按失败收口，不再伪装成正常完成', async () => {
+    const h = harness({
+      promptHandler: `
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ Agent execution terminated due to error.\\n' } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('continue');
+    expect(of(h.events, 'error').at(-1)).toMatchObject({ code: 'antigravity-upstream-terminated' });
+    expect(of(h.events, 'error').at(-1)?.message).toContain('未能从 agy 日志取得具体原因');
+    expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error' });
+  });
+
+  it('steer 前已有正文时，最新请求返回额度通知仍进入恢复链', async () => {
+    const h = harness({
+      promptHandler: `
+        if (promptCount === 1) {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OLD_DRAFT\\n' } });
+          continue;
+        }
+        result(message.id - 1, { stopReason: 'end_turn' });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 54.3s.' } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    const turn = h.adapter.prompt('draft');
+    await waitFor(() => h.requests().some((message) => message.method === 'session/prompt'));
+    await expect(h.adapter.steer('continue')).resolves.toBe(true);
+    await turn;
+    expect(of(h.events, 'error').at(-1)).toMatchObject({ code: 'antigravity-quota-exhausted', quotaExhausted: true });
+    expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error', quotaExhausted: true });
   });
 
   it('429 与 quota 同时出现时是硬额度耗尽，不按普通限流处理', async () => {

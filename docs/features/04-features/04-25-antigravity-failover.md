@@ -1,6 +1,6 @@
 # 4.25 Antigravity 额度不足自动切号 —— 2026-11-09 随引擎重新接入恢复
 
-> **当前状态：已恢复（2026-11-09）**。当前实现默认关闭、需用户显式开启；只有硬额度错误与同槽 `/usage` 坐实后才按账号顺序串行切换，403/ToS 熔断整条链，候选成功交接后才提交 `activeSlot`。详见 [04-342-antigravity-acp-boundary.md](04-342-antigravity-acp-boundary.md)。
+> **当前状态：已恢复（2026-11-09）**。当前实现默认关闭、需用户显式开启；只有硬额度错误与同槽 `/usage` 坐实后才按账号顺序串行切换，403/ToS 熔断整条链，候选成功交接后才提交 `activeSlot`。2026-11-10 补充：agy 把 `⚠ Individual quota reached…` 当普通正文 + `end_turn` 返回时，适配器也会识别为硬额度错误并进入同一恢复链。详见 [04-342-antigravity-acp-boundary.md](04-342-antigravity-acp-boundary.md)。
 >
 > 下文为 2026-11-03 退役时的历史记录，仅作沿革参考。
 

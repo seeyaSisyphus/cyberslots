@@ -28,6 +28,7 @@ export function antigravityAccountRpc(method: string, params: Record<string, unk
         if (typeof params.input !== 'string') throw new RemoteError(-32602, 'invalid_params');
         return pool.submitLogin(slot!, params.input);
       case 'antigravity.accountLoginCancel': return pool.cancelLogin(slot!);
+      case 'antigravity.accountLogout': return pool.logout(slot!);
       default: throw new RemoteError(-32601, 'method not found');
     }
   }).catch((error: unknown) => {

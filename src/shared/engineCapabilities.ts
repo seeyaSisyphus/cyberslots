@@ -174,6 +174,7 @@ export type CapabilityFaceId =
   // —— 事件型 ——
   | 'planStream'
   | 'backgroundLedger'
+  | 'turnEnvelope'
   | 'usageMetering'
   | 'goalState'
   | 'swarmState'
@@ -439,6 +440,17 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
     consumers: ['桌面 后台徽章', '移动端 后台徽章', '编排层 SessionManager（延迟完成语义/队列补发判定）'],
     degradation: '不发射该族：后台计数恒 0（UI 不显示后台态），完成语义不延迟（回合边界即结束）',
   },
+  turnEnvelope: {
+    seam: 'event-family',
+    normalized:
+      "引擎自起回合归一为 turn.started{turnId} + session.status{status:'running'}；收尾为 turn.ended{stopReason:'background', backgroundKind?:'task'|'compact'|'goal-idle', backgroundPending?:boolean}（backgroundPending 缺省等价 false；goal 活跃续跑可缺省 backgroundKind）",
+    consumers: [
+      '渲染层 busy / 输入框 placeholder / ActivityIndicator / Heartbeat / 本轮计时',
+      '桌面看板泳道与移动端会话状态、输入区投影',
+      '主进程 SessionManager.turnOpen（活跃回合与变更基线）及 deferredCompletion（backgroundPending 延迟完成 / taskComplete）',
+    ],
+    degradation: '不发射该族：引擎无自起回合，UI 不出现续跑忙态，完成语义不延迟（回合边界即结束）',
+  },
   usageMetering: {
     seam: 'event-family',
     normalized: 'usage.update（used/size/costUsd/origin）',
@@ -595,6 +607,7 @@ export const ENGINE_CAPABILITIES = {
     askUserFreeText: N('test/conformance/capability.anchors.test.ts', 'kimi.askUserFreeText：note 原文以 kind:other 回喂引擎'),
     planStream: N('test/conformance/capability.anchors.test.ts', 'kimi.planStream：无人值守 plan_review 投 plan.document（计划全文）'),
     backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'kimi.backgroundLedger：background.task.started 广播计数快照'),
+    turnEnvelope: N('test/conformance/capability.anchors.test.ts', 'kimi.turnEnvelope：空闲 turn.started 自起 bgTurn，turn.ended 以 background/goal-idle 收尾'),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'kimi.usageMetering：agent.status.updated 的 contextTokens 归一为 usage.update'),
     goalState: N('test/conformance/capability.anchors.test.ts', 'kimi.goalState：引擎 goal 快照归一为 goal.update'),
     swarmState: N('test/conformance/capability.anchors.test.ts', 'kimi.swarmState：引擎自发退出 swarm 经回声同步为 swarm.update'),
@@ -687,6 +700,7 @@ export const ENGINE_CAPABILITIES = {
     askUserFreeText: N('test/conformance/capability.anchors.test.ts', 'codex.askUserFreeText：note 原文注入 answers 数组'),
     planStream: N('test/conformance/capability.anchors.test.ts', 'codex.planStream：item/completed 的 plan item 投 plan.document'),
     backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'codex.backgroundLedger：spawn_agent 按接收线程广播 started'),
+    turnEnvelope: N('test/conformance/capability.anchors.test.ts', 'codex.turnEnvelope：父线程 turn/started 自起 background 回合并完整收尾'),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'codex.usageMetering：tokenUsage 重放帧归一为 usage.update'),
     goalState: N('test/conformance/capability.anchors.test.ts', 'codex.goalState：thread/goal/updated 归一为 goal.update'),
     swarmState: U(
@@ -808,6 +822,7 @@ export const ENGINE_CAPABILITIES = {
         '只产 plan.update（待办行条），不产 plan.document —— 计划模式正文仍经 planStreamsAsText 兜底提升',
     ),
     backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'opencode.backgroundLedger：subagent input.background=true 广播 started'),
+    turnEnvelope: N('test/conformance/capability.anchors.test.ts', 'opencode.turnEnvelope：session.execution.started 自起回合并以 background/task 收尾'),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'opencode.usageMetering：resume 水位补推发 usage.update'),
     goalState: U(
       'opencode 无 goal 概念，不存在 goal.update 事件源',
@@ -949,6 +964,7 @@ export const ENGINE_CAPABILITIES = {
       'omp.backgroundLedger：异步作业与 agent_end{awaitingAsyncWork} 广播 background.status started',
       'RPC 有**真终态事件**（`agent_end{isTerminal}` + `session_settled` 权威完结，raw/23/events）→ 用共享 `backgroundLedger` 登记/减记（**不是** ACP 那套回执文本嗅探）；减记源：`details.async.state!=="running"` / `agent_end{isTerminal}` / `session_settled` 一次清空，只向少计容错。',
     ),
+    turnEnvelope: N('test/conformance/capability.anchors.test.ts', 'omp.turnEnvelope：空闲 agent_start 自起 host=false 回合并由 session_settled 收尾'),
     usageMetering: N(
       'test/conformance/capability.anchors.test.ts',
       'omp.usageMetering：contextUsage 拉取归一为 usage.update（活动窗口口径）',
@@ -1044,6 +1060,7 @@ export const ENGINE_CAPABILITIES = {
     askUserFreeText: N('test/conformance/capability.anchors.test.ts', 'claude.askUserFreeText：note 原文进 answers 映射'),
     planStream: N('test/conformance/capability.anchors.test.ts', 'claude.planStream：ExitPlanMode 计划文本投 plan.document'),
     backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'claude.backgroundLedger：run_in_background 的 Bash 与 local_workflow 的 task_started 广播 started'),
+    turnEnvelope: N('test/conformance/capability.anchors.test.ts', 'claude.turnEnvelope：空闲 system/init 认领注入回合并以 background/task 收尾'),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'claude.usageMetering：stream_event 的 usage 归一为 usage.update'),
     goalState: N('test/conformance/capability.anchors.test.ts', 'claude.goalState：goal 生命周期事件归一为 goal.update'),
     swarmState: U(
@@ -1154,6 +1171,7 @@ export const ENGINE_CAPABILITIES = {
       'dsh.backgroundLedger：tool-workflow/run-start 广播 started（账本随 run 生命周期）',
       'dsh 的后台任务形态 = workflow run（run-start→run-end 全程入账）；普通子代理前台完结不入账',
     ),
+    turnEnvelope: N('test/conformance/capability.anchors.test.ts', 'dsh.turnEnvelope：无宿主 prompt 的 turnStart 自起回合并完整收尾'),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'dsh.usageMetering：usage 事件归一为 usage.update'),
     goalState: N('test/conformance/capability.anchors.test.ts', 'dsh.goalState：goal 快照回放重建相位并归一为 goal.update'),
     swarmState: U(
@@ -1279,6 +1297,7 @@ export const ENGINE_CAPABILITIES = {
       'Pi 核心无后台任务：run 结束后没有跨回合存活的工作，也不存在 background.status 事件源',
       '后台计数恒 0（UI 不显示后台态），回合边界即结束',
     ),
+    turnEnvelope: N('test/conformance/capability.anchors.test.ts', 'pi.turnEnvelope：空闲 agent_start 自起回合并由 agent_settled 以 background/task 收尾'),
     usageMetering: N(
       'test/conformance/capability.anchors.test.ts',
       'pi.usageMetering：每条 assistant usage 三桶增量入账并推 usage.update',
@@ -1401,6 +1420,7 @@ export const ENGINE_CAPABILITIES = {
       'agy ACP 没有 task_started/task_notification/background_tasks 生命周期事件族，无法维护可靠后台台账',
       '后台计数恒 0（UI 不显示后台态），回合边界即结束',
     ),
+    turnEnvelope: N('test/conformance/capability.anchors.test.ts', 'antigravity.turnEnvelope：prompt 结束后 agy 被后台任务唤醒的自起内容帧接管为合成回合，静默收尾 background/task'),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'antigravity.usageMetering：PromptResponse.usage 归一为 turn.ended 用量'),
     goalState: U(
       'agy ACP 没有 Goal 状态事件源；适配器不再经 headless 合成 goal.update（docs/features/04-features/04-340-antigravity-acp-boundary.md）',
@@ -1525,6 +1545,10 @@ export const ENGINE_CAPABILITIES = {
     backgroundLedger: U(
       'ACP 没有 task_started/task_notification/background_tasks 事件族，无法维护后台任务台账（只向少计方向容错也不可行：没有事件源）',
       '后台计数恒 0（UI 不显示后台态），回合边界即结束',
+    ),
+    turnEnvelope: U(
+      'Qoder ACP 的 SessionUpdate 无独立 turn.started/agent_start 与回合结束边界，PromptResponse 只收尾本端 session/prompt；适配器仅 prompt() 开络，空闲内容帧不合成自起包络',
+      '不出现续跑忙态；完成语义不延迟，负锚点守空闲 session/update 不产 turn.started/running/background 收尾',
     ),
     usageMetering: N(
       'test/conformance/capability.anchors.test.ts',
