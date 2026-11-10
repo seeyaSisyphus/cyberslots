@@ -134,6 +134,17 @@ describe('startAntigravityLogin（真实 Node fake CLI 子进程）', () => {
     expect(readFileSync(cli.codeFile, 'utf8')).toBe('FAKE_RAW_CODE_456');
   });
 
+  it('授权失败显示可操作的重试指引，不裸露 CLI 英文原文', async () => {
+    const cli = fakeCli({ failAfterCode: 'Error: authentication failed or timed out' });
+    const login = start(cli);
+    await login.ready;
+    await login.submit('STALE_CODE');
+    await waitFor(() => login.state.status === 'error');
+    expect(login.state.error).toContain('授权码无效、已使用或已过期');
+    expect(login.state.error).toContain('重新点击“登录”');
+    expect(login.state.error).not.toContain('authentication failed');
+  });
+
   it('非 localhost 地址在写 stdin 前拒绝，CLI 收不到任何 code', async () => {
     const cli = fakeCli({ exitAfterCode: false });
     const login = start(cli);

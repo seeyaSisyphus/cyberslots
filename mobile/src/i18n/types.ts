@@ -1647,6 +1647,9 @@ export interface MobileTranslations {
   antigravityLoginSubmit: string;
   antigravityLoginCancel: string;
   antigravityLoginWaiting: string;
+  antigravityLogout: string;
+  antigravityLogoutConfirm: string;
+  antigravityLogoutConfirmBody: string;
   antigravityCopied: string;
   antigravityCopyFailed: string;
   antigravityAutoSwitch: string;

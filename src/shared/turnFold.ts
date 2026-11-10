@@ -805,6 +805,9 @@ const TOOL_VERBS: Array<[RegExp, string]> = [
   [/search/, 'Searched'],
   [/fetch/, 'Fetched'],
   [/todo|plan/, 'Planned'],
+  // agy 的 manage_task 是后台任务管理（status/kill/list），不是子代理派发；
+  // 必须先于下面的 `/task|agent/` 命中，否则会被读成「Delegated」。
+  [/manage_?task/, 'Managed'],
   [/task|agent/, 'Delegated'],
   // omp 扩展工具面（lsp/debug/browser/eval/hub/ast）。
   [/^lsp$/, 'Inspected'],

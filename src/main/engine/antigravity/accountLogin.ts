@@ -7,6 +7,7 @@ import { awaitEngineTreeExit, killEngineTree } from '../killTree';
 import type { AntigravityAccountEnvironment } from './accountEnvironment';
 import { antigravityDiagnostic } from './antigravityProtocol';
 import { resolveAntigravityCli } from './resolveAntigravity';
+import { L } from '../../i18n';
 import { log } from '../../log/logger';
 
 export function authorizationCodeFromInput(input: unknown): string {
@@ -108,7 +109,13 @@ export function startAntigravityLogin(options: {
       }).finally(() => ready.resolve());
       return;
     }
-    update({ status: 'error', error: antigravityDiagnostic(error) });
+    const detail = antigravityDiagnostic(error);
+    update({
+      status: 'error',
+      error: /authentication failed|authorization.*(?:invalid|expired)|invalid_grant|timed out/i.test(detail)
+        ? L('登录未完成：授权码无效、已使用或已过期。请重新点击“登录”，获取新的授权链接后粘贴最新授权码。', 'Sign-in incomplete: the authorization code is invalid, used, or expired. Click Sign in again for a new URL, then paste the newest code.')
+        : detail,
+    });
   };
   child.once('error', (error) => finish(error));
   child.once('close', (code) => {

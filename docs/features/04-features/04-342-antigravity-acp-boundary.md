@@ -33,7 +33,15 @@
 - **首屏性能**：`antigravity.accounts` 立即返回当前快照（含槽位与上次额度），后台按槽位串行刷新；前端按 `refreshing` 轮询补齐。账号卡先出现，其他用量内容不被阻塞。冷启动先展示 `quota-cache.json` 的上次成功额度（只有比例/重置时刻，无凭据），随后由后台刷新覆盖。
 - **自动切号**：默认关闭、需用户显式开启；只有「硬额度错误 + 同槽 `/usage` 坐实」才允许串行切换；403 / ToS 熔断整条链；候选成功交接后才提交 `activeSlot`；同一时刻只允许一个切换事务。
 - **邮箱显示**：独立槽优先读 token 的 `id_token_email`，缺失时回退该槽自己的 agy 认证日志；默认槽读默认日志。日志只读尾部并带 mtime/大小缓存。
+- **账号卡状态机与退出登录（2026-11-10）**：快照新增 `configured` 实际凭据事实。已登录槽只显示「退出登录」，点击原地展开危险确认卡；未登录或凭据失效槽不再显示「用于新会话」，只保留「登录」；默认槽仅在 `auth-required` 时显示登录入口，已登录时不再出现登录按钮。退出先删除该槽 token，再改内存/台账并回落 `activeSlot`；删除失败保持已登录态并报错。新增 `antigravity.accountLogout` IPC / RPC 全链路，确认文案明确「使用该账号的现有会话将无法继续」。授权失败文案改为可执行的「重新点击登录获取新链接」。
+- **额度通知伪装成正文（2026-11-10）**：agy 1.5.3 会把 `⚠ Individual quota reached…` 作为普通 assistant 文本 + `end_turn` 返回；适配器识别末尾独立官方通知段后转成 `antigravity-quota-exhausted`，支持 `12h9m10s` / `59m12s` / `54.3s` / `0s` 等重置时长。只把匹配到的通知子串交给分类，前置正文里的 `403`/`suspended` 不参与，避免误判受限而熔断切号；相近但未识别的文本记 near-miss 兼容审计。后续仍由 `/usage` 坐实并串行切号。
 - **安全边界**：不做二进制 patch、设备指纹、独立代理轮换、内部 quota API 轮询；登录与额度查询串行，避免同槽并发进程。
+
+### 3.1 故障诊断与真实错误回显（2026-11-10）
+
+- agy 会把上游失败包装成 `⚠ Agent execution terminated due to error.` 普通文本。`antigravityFailure.ts` 识别该终止句，并从**本回合新增**的 agy `acp-server` 日志中只读 `errorreport` / `agent executor error` 白名单行，解析地区限制 / 额度 / 登录失效 / 上游终止四类原因。
+- 地区限制明确给出 `LOCATION_NOT_ELIGIBLE` 原始摘要与「切换账号不会解决」指引；错误条只携带脱敏后的服务端摘要，不写用户提示词或正文。读取带 30ms 短重读与 stderr 尾行兜底；后台 `FetchConfig` 的 403 不冒充本回合原因。
+- `antigravity-location-unsupported` 进入终止错误码集合：中英文界面都不再自动重试，也不触发切号；未知原因只显示「未能从 agy 日志取得具体原因」，不伪造结论。
 
 ## 4. 用量口径
 
@@ -69,6 +77,8 @@
 - `taskPrompt` 只在 task 卡捕获；普通命令带 `description`/`task` 不再被当成子代理任务书。
 - 历史收敛只降级「title 兜底造成」的误判卡：`toolKind === 'task' && content.command && toolName === content.command`，且无 `subagent / taskPrompt / taskPromptMissing / taskPromptTruncated / progress / bgWait / background / receipt / bgTracking` 九项证据；跨引擎历史不改写。
 - 终端输出去重只作用于上述误判卡，且只处理两份完全对称的重复；正常 execute/read/search 卡的合法 `A\nA` 不碰。收敛幂等，冷加载后二次加载不再改写，诊断日志只记会话 id 与计数。
+- **子代理真实线格式（2026-11-10）**：agy 的 `invoke_subagent` 入参是 Go 导出字段 `Prompt` / `Role` / `TypeName`，且可能不带 `name`/`toolName`。`antigravityArg` 统一大小写不敏感读取；`TypeName + Prompt` 作为子代理派发的结构化硬证据；任务书、角色、结果分别落 `taskPrompt` / `subagent.agentType` / `content.text`。conformance 固定真实大写形状，同时保留「标题不等于工具名也开卡」的负例。
+- **后台任务管理不冒充子代理**：`manage_task` 的参数是 `Action status/kill/list` + `TaskId`，不是子代理派发；行标签由 `Delegated` 改为 `Managed`，真正的 task/agent 卡仍读 `Delegated`。工具分类与展示标题彻底分离。
 
 ## 9. SessionManager 与其他加固
 
@@ -85,6 +95,7 @@
 - `npm run typecheck` 的 TypeScript 四套（node / web / mobile / tests）无类型错误；`npx electron-vite build` 与 `npm run build:mobile` 成功。
 - 真实 agy 探针：用量逐回合语义、24k/48k/96k 单条预算、账号 2 独立 HOME 的真实回合与额度查询。
 - 共享工作树的 `arch-budget` / `lint` 仍被并行会话改动阻断（`KimiKapAdapter.ts`、`SessionManager.ts` 的回合状态逻辑、`SessionToolbar.tsx` 未使用变量），与本功能文件无关；本功能涉及的 `chatStore`、`remoteStore`、`SessionPage` 已低于各自基线。按契约 417 未跑全量。
+- **2026-11-10 追加验证**：账号池 / 登录 / 双端账号卡 / RPC 定向 **63 例全绿**；Antigravity 全目录 **168/168**；子代理 conformance 与工具卡 **249/249**；`typecheck:node` / `typecheck:tests` / web tsc / `typecheck:mobile` 通过；`npx electron-vite build` 与 `npm run build:mobile` 成功。`arch-budget` / `lint` 的红项均为并行会话文件（`SessionManager.ts`、`rpcHandler.ts` 的并行改动、`pricing-check.mjs`），本对话改动文件不在违规项。
 
 ## 11. 待官方能力与升级复核清单
 
@@ -97,4 +108,4 @@
 
 ## 行为口诀
 
-**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，切号先坐实再串行；用量按回合整份记账，模型按基名分档；交接先量预算，标题只认新版本」**
+**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理」**

@@ -14,7 +14,7 @@ const pool: AntigravityAccountPoolSnapshot = {
   activeSlot: 1,
   queriedAt: 1,
   accounts: [
-    { slot: 1, isolated: false, status: 'ready', email: 'account1@example.com', quota: { queriedAt: 1, windows: [{ channel: 'argon', window: 'weekly', remainingFraction: 0.5 }] } },
+    { slot: 1, isolated: false, configured: true, status: 'ready', email: 'account1@example.com', quota: { queriedAt: 1, windows: [{ channel: 'argon', window: 'weekly', remainingFraction: 0.5 }] } },
     { slot: 2, isolated: true, status: 'auth-required', login: { status: 'waiting-for-code', authorizationUrl: url } },
     { slot: 3, isolated: true, status: 'unverified' },
     { slot: 4, isolated: true, status: 'restricted' },
@@ -34,6 +34,7 @@ type ApiMocks = {
   antigravityAccountLogin: ReturnType<typeof vi.fn>;
   antigravityAccountAuthSubmit: ReturnType<typeof vi.fn>;
   antigravityAccountLoginCancel: ReturnType<typeof vi.fn>;
+  antigravityAccountLogout: ReturnType<typeof vi.fn>;
 };
 
 function mockApi(overrides: Partial<ApiMocks> = {}): ApiMocks {
@@ -43,6 +44,7 @@ function mockApi(overrides: Partial<ApiMocks> = {}): ApiMocks {
     antigravityAccountLogin: overrides.antigravityAccountLogin ?? vi.fn(async () => pool),
     antigravityAccountAuthSubmit: overrides.antigravityAccountAuthSubmit ?? vi.fn(async () => pool),
     antigravityAccountLoginCancel: overrides.antigravityAccountLoginCancel ?? vi.fn(async () => pool),
+    antigravityAccountLogout: overrides.antigravityAccountLogout ?? vi.fn(async () => pool),
   };
   Object.defineProperty(window, 'cyberslots', { value: api, configurable: true });
   return api;
@@ -89,8 +91,7 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     await click(container, '复制登录 URL');
     expect(copy).toHaveBeenCalledWith(url);
     // 当前账号按钮改为 Check +「新会话当前使用」，不再出现在「用于新会话」列表中
-    await click(container, '用于新会话', 0);
-    expect(api.antigravityAccountSelect).toHaveBeenCalledWith(2);
+    expect(api.antigravityAccountSelect).not.toHaveBeenCalled();
     await pasteCallback(container, 'http://127.0.0.1:8123/callback?code=FAKE_CODE');
     await click(container, '提交登录');
     expect(api.antigravityAccountAuthSubmit).toHaveBeenCalledTimes(1);
@@ -100,9 +101,8 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     const selectButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '用于新会话');
     const loginButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '登录');
     // 列表只剩 3 个可选槽（槽 1 已是当前账号），索引 1 = 未验证的槽 3
-    expect(selectButtons).toHaveLength(3);
-    expect(selectButtons[1]?.disabled).toBe(true);
-    expect(loginButtons[2]?.disabled).toBe(true);
+    expect(selectButtons).toHaveLength(0);
+    expect(loginButtons[1]?.disabled).toBe(true);
     const currentButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '新会话当前使用');
     expect(currentButtons).toHaveLength(1);
     expect(currentButtons[0]?.disabled).toBe(true);
@@ -172,5 +172,51 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     expect(inputs[0]?.value).toBe('http://127.0.0.1:8123/callback?code=SLOT_TWO');
     expect(inputs[1]?.value).toBe('');
     expect(api.antigravityAccountAuthSubmit).not.toHaveBeenCalled();
+  });
+
+  it('已登录槽显示退出登录并原地二次确认；未登录槽不显示用于新对话；默认槽已登录时不显示登录按钮', async () => {
+    const loggedInPool: AntigravityAccountPoolSnapshot = {
+      ...pool,
+      accounts: pool.accounts.map((account) => account.slot === 2
+        ? { ...account, configured: true, status: 'ready' }
+        : account.slot === 3
+          ? { ...account, configured: false, status: 'auth-required' }
+          : account),
+    };
+    const loggedOutPool: AntigravityAccountPoolSnapshot = {
+      ...loggedInPool,
+      accounts: loggedInPool.accounts.map((account) => account.slot === 2
+        ? { slot: 2, isolated: true, configured: false, status: 'auth-required' }
+        : account),
+    };
+    const api = mockApi({ antigravityAccountsGet: vi.fn(async () => loggedInPool), antigravityAccountLogout: vi.fn(async () => loggedOutPool) });
+    const container = await mount();
+    await flush();
+    const loginButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '登录');
+    // 只有未登录的槽 3、4 显示登录；默认槽 1 与已登录的槽 2 不再显示登录。
+    expect(loginButtons).toHaveLength(2);
+    const selectButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '用于新会话');
+    // 已登录且非当前的槽 2 才可用于新会话；未登录槽不显示该入口。
+    expect(selectButtons).toHaveLength(1);
+    expect(selectButtons[0]?.disabled).toBe(false);
+    await click(container, '退出登录');
+    expect(container.textContent).toContain('使用该账号的现有会话将无法继续');
+    await click(container, '确认退出');
+    expect(api.antigravityAccountLogout).toHaveBeenCalledWith(2);
+    expect(container.textContent).not.toContain('确认退出');
+    expect(container.textContent).not.toContain('退出登录');
+  });
+
+  it('默认账号未登录或失效时仍保留登录入口', async () => {
+    const api = mockApi({
+      antigravityAccountsGet: vi.fn(async () => ({
+        ...pool,
+        accounts: pool.accounts.map((account) => account.slot === 1 || account.slot === 2 ? { ...account, configured: true, status: 'auth-required' as const } : account),
+      })),
+    });
+    const container = await mount();
+    expect([...container.querySelectorAll('button')].filter((button) => button.textContent === '用于新会话')).toHaveLength(0);
+    await click(container, '登录', 0);
+    expect(api.antigravityAccountLogin).toHaveBeenCalledWith(1);
   });
 });

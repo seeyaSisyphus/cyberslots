@@ -8,6 +8,7 @@ import {
   antigravityQuotaStatus,
   antigravityRequiredQuotaWindows,
   classifyAntigravityAccountError,
+  isAntigravityQuotaNoticeText,
   parseAntigravityUsage,
 } from './antigravityQuota';
 
@@ -148,6 +149,16 @@ describe('antigravityQuota', () => {
       1,
     );
     expect(antigravityQuotaResetAt(noResets, 'gemini')).toBeUndefined();
+  });
+
+  it('普通文本形式的官方额度通知可识别，但正常讨论 quota 不误判', () => {
+    expect(isAntigravityQuotaNoticeText('\n⚠ Individual quota reached. Please upgrade your subscription\nto increase your limits. Resets in 12h9m10s.\n')).toBe(true);
+    expect(isAntigravityQuotaNoticeText('我先检查文件。\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 59m12s.')).toBe(true);
+    expect(isAntigravityQuotaNoticeText('Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 54.3s.')).toBe(true);
+    expect(isAntigravityQuotaNoticeText('Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 0s.')).toBe(true);
+    expect(isAntigravityQuotaNoticeText('请分析 Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 12h9m10s.')).toBe(false);
+    expect(isAntigravityQuotaNoticeText('Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 12h9m10s.\n接下来我继续执行')).toBe(false);
+    expect(isAntigravityQuotaNoticeText('quota exceeded')).toBe(false);
   });
 
   it('非 SUCCESS 按 auth / restricted / unavailable 分类，且保留原始诊断', () => {

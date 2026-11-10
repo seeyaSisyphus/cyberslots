@@ -1,4 +1,4 @@
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -110,6 +110,8 @@ export class AntigravityAccountPool {
   private readonly logins = new Map<AntigravityAccountSlotId, AntigravityLoginProcess>();
   /** 每次 spawn 的登录会话令牌：取消/新一轮登录会让旧进程的迟到回调失效。 */
   private readonly loginTokens = new Map<AntigravityAccountSlotId, object>();
+  /** 用户显式退出的槽位：不查额度、不显示旧额度，重新登录后才恢复。 */
+  private readonly loggedOut = new Set<AntigravityAccountSlotId>();
   private queriedAt = 0;
   private disposed = false;
   private generation = 0;
@@ -124,6 +126,17 @@ export class AntigravityAccountPool {
     this.options = options;
     this.load();
     this.loadQuotaCache();
+    this.pruneUnconfiguredAccounts();
+  }
+
+  private pruneUnconfiguredAccounts(): void {
+    for (const slot of ANTIGRAVITY_ACCOUNT_SLOTS) {
+      if (this.hasStoredCredentials(slot)) continue;
+      this.quotaCache.delete(slot);
+      this.views.delete(slot);
+      this.emailLogCache.delete(slot);
+    }
+    this.queriedAt = Math.max(0, ...[...this.quotaCache.values()].map((quota) => quota.queriedAt));
   }
 
   configure(options: { rootDir: string; cliPath?: string; isolatedCredentialsSupported?: boolean }): void {
@@ -139,6 +152,7 @@ export class AntigravityAccountPool {
     this.logins.clear();
     this.loginInFlight.clear();
     this.loginTokens.clear();
+    this.loggedOut.clear();
     this.usageChildren.clear();
     this.inFlight.clear();
     this.options = { ...options, isolatedCredentialsSupported: options.isolatedCredentialsSupported ?? this.options.isolatedCredentialsSupported, now: this.options.now, queryUsage: this.options.queryUsage };
@@ -150,6 +164,7 @@ export class AntigravityAccountPool {
     this.disposed = false;
     this.load();
     this.loadQuotaCache();
+    this.pruneUnconfiguredAccounts();
   }
 
   private now(): number {
@@ -210,7 +225,7 @@ export class AntigravityAccountPool {
       const raw: unknown = JSON.parse(readFileSync(file, 'utf8'));
       if (!isRecord(raw) || raw.version !== 1 || !isAntigravityAccountSlot(raw.activeSlot) || !isRecord(raw.accounts)) throw new Error('unsupported account pool state');
       this.state.activeSlot = raw.activeSlot;
-      if (!this.credentialIsolated(raw.activeSlot)) this.state.activeSlot = 1;
+      if (!this.credentialIsolated(raw.activeSlot) || !this.hasStoredCredentials(raw.activeSlot)) this.state.activeSlot = 1;
       for (const [key, value] of Object.entries(raw.accounts)) {
         const slot = Number(key);
         if (!isAntigravityAccountSlot(slot) || !isRecord(value)) continue;
@@ -274,7 +289,7 @@ export class AntigravityAccountPool {
   }
 
   private shouldQuery(slot: AntigravityAccountSlotId): boolean {
-    return this.hasStoredCredentials(slot) || this.slotInitialized(slot);
+    return !this.loggedOut.has(slot) && (this.hasStoredCredentials(slot) || this.slotInitialized(slot));
   }
 
   /** 槽位自己的 GEMINI_HOME：槽 2-4 的隔离 HOME 由登录/查询时注入，
@@ -349,14 +364,15 @@ export class AntigravityAccountPool {
       activeSlot: this.state.activeSlot,
       accounts: ANTIGRAVITY_ACCOUNT_SLOTS.map((slot) => {
         const persisted = this.state.accounts[slot];
+        const configured = this.hasStoredCredentials(slot);
         const view = this.views.get(slot);
-        const email = this.accountEmail(slot);
+        const email = configured ? this.accountEmail(slot) : undefined;
         return {
           slot,
           isolated: slot !== 1,
-          configured: this.hasStoredCredentials(slot),
+          configured,
           ...(email ? { email } : {}),
-          status: !this.credentialIsolated(slot) ? 'unverified' : this.restricted(slot) ? 'restricted' : view?.status === 'restricted' ? 'unknown' : view?.status ?? 'unknown',
+          status: !this.credentialIsolated(slot) ? 'unverified' : this.loggedOut.has(slot) ? 'auth-required' : this.restricted(slot) ? 'restricted' : view?.status === 'restricted' ? 'unknown' : view?.status ?? (configured ? 'unknown' : 'auth-required'),
           ...(view?.quota ? { quota: { ...view.quota, windows: view.quota.windows.map((window) => ({ ...window })) } } : {}),
           ...(view?.error ? { error: view.error } : {}),
           ...(persisted?.cooldownUntil ? { cooldownUntil: persisted.cooldownUntil } : {}),
@@ -385,6 +401,7 @@ export class AntigravityAccountPool {
 
   async queryAccount(slot: AntigravityAccountSlotId, force = false): Promise<AntigravityAccountView> {
     if (this.disposed) return { slot, isolated: slot !== 1, status: 'error', error: '账号池已关闭' };
+    if (this.loggedOut.has(slot)) return { slot, isolated: true, status: 'auth-required' };
     if (!this.credentialIsolated(slot)) {
       const view: AntigravityAccountView = { slot, isolated: true, status: 'unverified', error: '当前 agy 使用系统共享凭据，此槽不是已验证的独立账号' };
       this.views.set(slot, view);
@@ -517,6 +534,7 @@ export class AntigravityAccountPool {
   }
 
   async findFailover(current: AntigravityAccountSlotId, modelId: string): Promise<AntigravityFailoverResult> {
+    if (this.loggedOut.has(current)) return { kind: 'unconfirmed' };
     if (this.failoverInFlight) return { kind: 'unconfirmed' };
     const task = this.evaluateFailover(current, modelId);
     this.failoverInFlight = task;
@@ -540,7 +558,7 @@ export class AntigravityAccountPool {
     const reset = source.quota && channel !== 'unknown' ? antigravityQuotaResetAt(source.quota, channel) : undefined;
     this.setCooldown(current, channel, reset);
     for (const slot of ANTIGRAVITY_ACCOUNT_SLOTS) {
-      if (slot === current) continue;
+      if (slot === current || this.loggedOut.has(slot)) continue;
       if (this.disposed) return { kind: 'unconfirmed' };
       if (this.restricted(slot)) return { kind: 'restricted' };
       const cooldown = this.state.accounts[slot]?.cooldowns?.[channel] ?? (this.state.accounts[slot]?.cooldowns ? 0 : this.state.accounts[slot]?.cooldownUntil ?? 0);
@@ -602,6 +620,7 @@ export class AntigravityAccountPool {
       onSuccess: async () => {
         if (generation !== this.generation || !isCurrent()) return;
         this.logins.delete(slot);
+        this.loggedOut.delete(slot);
         this.views.set(slot, { slot, isolated: slot !== 1, status: 'unknown' });
         delete this.state.accounts[slot]?.restrictedAt;
         delete this.state.accounts[slot]?.cooldownUntil;
@@ -632,6 +651,26 @@ export class AntigravityAccountPool {
     return this.snapshot();
   }
 
+  async logout(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot> {
+    if (slot === 1) throw new Error('默认配置由 agy 自行管理，不提供应用内退出');
+    if (!this.credentialIsolated(slot)) throw new Error('当前平台未验证独立凭据，不能执行退出');
+    await this.cancelLogin(slot);
+    await this.cancelSlotUsage(slot);
+    // 先删凭据再改内存/台账：删除失败必须保留已登录状态，不能 UI 假装退出。
+    rmSync(join(this.options.rootDir, 'accounts', `slot-${slot}`, 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), { force: true });
+    this.queryVersions.set(slot, (this.queryVersions.get(slot) ?? 0) + 1);
+    this.loggedOut.add(slot);
+    this.inFlight.delete(slot);
+    this.emailLogCache.delete(slot);
+    if (this.quotaCache.delete(slot)) this.flushQuotaCache();
+    delete this.state.accounts[slot];
+    if (this.state.activeSlot === slot) this.state.activeSlot = 1;
+    this.views.set(slot, { slot, isolated: true, status: 'auth-required' });
+    this.persist();
+    log.info('engine.antigravity', 'account logged out', { slot });
+    return this.snapshot();
+  }
+
   private async cancelSlotUsage(slot: AntigravityAccountSlotId): Promise<void> {
     await this.usageChildren.get(slot)?.cancel();
   }
@@ -647,6 +686,7 @@ export class AntigravityAccountPool {
     this.logins.clear();
     this.loginInFlight.clear();
     this.loginTokens.clear();
+    this.loggedOut.clear();
     this.inFlight.clear();
     this.lastAttemptAt.clear();
     await Promise.allSettled(logins.map((login) => login.cancel()));

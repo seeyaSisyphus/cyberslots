@@ -20,7 +20,7 @@ const pool: AntigravityAccountPoolSnapshot = {
   queriedAt: 1,
   accounts: [
     {
-      slot: 1, isolated: false, status: 'ready', email: 'account1@example.com',
+      slot: 1, isolated: false, configured: true, status: 'ready', email: 'account1@example.com',
       quota: {
         queriedAt: 1,
         windows: [
@@ -90,7 +90,7 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
     expect(actionCluster?.parentElement?.className).toContain('flex-col');
     expect(actionCluster?.parentElement?.className).toContain('sm:flex-row');
     const accountButtons = [...actionCluster!.querySelectorAll('button')];
-    expect(accountButtons).toHaveLength(2);
+    expect(accountButtons).toHaveLength(1);
     expect(accountButtons.every((button) => button.className.includes('h-8') && button.className.includes('active:scale-[0.98]'))).toBe(true);
 
     // 登录辅助按钮同样 32px 等高。
@@ -107,10 +107,9 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
 
     expect(container.querySelector('textarea')?.value).toBe(url);
 
-    await click(container, '用于新会话');
-    expect(client.call).toHaveBeenCalledWith('antigravity.accountSelect', { slot: 2 }, 60_000);
+    expect(client.call).not.toHaveBeenCalledWith('antigravity.accountSelect', { slot: 2 }, 60_000);
+    await click(container, '登录', 0);
     expect(hapticSpy).toHaveBeenCalledWith('light');
-    await click(container, '登录', 1);
     expect(client.call).toHaveBeenCalledWith('antigravity.accountLogin', { slot: 2 }, 60_000);
 
     const input = container.querySelector<HTMLInputElement>('input[placeholder*="localhost"]')!;
@@ -122,7 +121,61 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
     expect(client.call).toHaveBeenCalledWith('antigravity.accountLoginCancel', { slot: 2 }, 60_000);
     const selectButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '用于新会话');
     const loginButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '登录');
-    expect(selectButtons[1]?.disabled).toBe(true);
-    expect(loginButtons[2]?.disabled).toBe(true);
+    expect(selectButtons).toHaveLength(0);
+    expect(loginButtons[1]?.disabled).toBe(true);
+  });
+
+  it('已登录槽显示退出登录并二次确认；未登录槽不显示用于新对话', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    const loggedInPool: AntigravityAccountPoolSnapshot = {
+      ...pool,
+      accounts: pool.accounts.map((account) => account.slot === 2
+        ? { ...account, configured: true, status: 'ready' }
+        : account.slot === 3
+          ? { ...account, configured: false, status: 'auth-required' }
+          : account),
+    };
+    const loggedOutPool: AntigravityAccountPoolSnapshot = {
+      ...loggedInPool,
+      accounts: loggedInPool.accounts.map((account) => account.slot === 2
+        ? { slot: 2, isolated: true, configured: false, status: 'auth-required' }
+        : account),
+    };
+    callMock.mockImplementation(async (method) => method === 'antigravity.accountLogout' ? loggedOutPool : loggedInPool);
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<AntigravityAccounts />);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+    const selectButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '用于新会话');
+    expect(selectButtons).toHaveLength(1);
+    const loginButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '登录');
+    expect(loginButtons).toHaveLength(2);
+    await click(container, '退出登录');
+    expect(container.textContent).toContain('使用该账号的现有会话将无法继续');
+    await click(container, '确认退出');
+    expect(client.call).toHaveBeenCalledWith('antigravity.accountLogout', { slot: 2 }, 60_000);
+    expect(container.textContent).not.toContain('退出登录');
+  });
+
+  it('默认账号未登录或失效时仍保留登录入口', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    callMock.mockImplementation(async () => ({
+      ...pool,
+      accounts: pool.accounts.map((account) => account.slot === 1 || account.slot === 2 ? { ...account, configured: true, status: 'auth-required' as const } : account),
+    }));
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<AntigravityAccounts />);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+    await click(container, '登录', 0);
+    expect(client.call).toHaveBeenCalledWith('antigravity.accountLogin', { slot: 1 }, 60_000);
   });
 });

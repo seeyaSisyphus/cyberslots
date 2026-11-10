@@ -156,6 +156,8 @@ export function writeHeadlessScript(dir: string, source: string, name = 'headles
 export interface AntigravityHarnessOptions extends FakeAgentBehavior {
   /** 覆盖适配器构造参数（`cwd` / `probeVersion` / `resolveSpawn` 由夹具固定）。 */
   adapter?: Partial<AntigravityAdapterOptions>;
+  /** 可选事件出口（默认收集在本夹具的 events 里）；公开管线测试可接共享 sink。 */
+  eventSink?: (event: EngineEvent) => void;
 }
 
 export interface AntigravityHarness {
@@ -180,6 +182,7 @@ export function createAntigravityHarness(options: AntigravityHarnessOptions): An
   writeFileSync(script, fakeAgentSource(logPath, options));
 
   const events: EngineEvent[] = [];
+  const sink = options.eventSink ?? ((event: EngineEvent) => events.push(event));
   const adapter = new AntigravityAdapter(
     {
       cwd: dir,
@@ -188,7 +191,7 @@ export function createAntigravityHarness(options: AntigravityHarnessOptions): An
       resolveSpawn: () => ({ command: process.execPath, args: [script], label: 'fake agy', installType: 'native' }),
       ...options.adapter,
     },
-    (event) => events.push(event),
+    sink,
   );
 
   let cleaned = false;

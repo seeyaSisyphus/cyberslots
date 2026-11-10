@@ -239,6 +239,7 @@ export const IPC = {
   antigravityAccountLogin: 'antigravity:account-login',
   antigravityAccountAuthSubmit: 'antigravity:account-auth-submit',
   antigravityAccountLoginCancel: 'antigravity:account-login-cancel',
+  antigravityAccountLogout: 'antigravity:account-logout',
   qoderCatalogGet: 'qoder:catalog-get',
   ompQuota: 'omp:quota',
   themeSync: 'window:theme-sync',
@@ -1947,6 +1948,7 @@ export interface CyberSlotsApi {
   antigravityAccountLogin(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountAuthSubmit(slot: AntigravityAccountSlotId, input: string): Promise<AntigravityAccountPoolSnapshot>;
   antigravityAccountLoginCancel(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
+  antigravityAccountLogout(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot>;
   /** Qoder ACP 模型目录：主进程缓存命中直接返回；无活会话时起一次性只读 ACP 探针。 */
   qoderCatalogGet(force?: boolean): Promise<QoderCatalogSnapshot>;
   /** 订阅 dsh 目录更新（provider 注册落位 / 用户改 dsh 配置 → 主进程重拉后推全量）。 */

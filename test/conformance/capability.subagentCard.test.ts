@@ -1102,7 +1102,7 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
   it('antigravity.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）', async () => {
     const h = createAntigravityHarness({
       promptHandler: `
-        update({ sessionUpdate: 'tool_call', toolCallId: 'task-1', title: 'invoke_subagent', status: 'in_progress', rawInput: { name: 'invoke_subagent', subagent_type: 'Explore', prompt: '找出登录入口' } });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'task-1', title: 'invoke_subagent', status: 'in_progress', rawInput: { Prompt: '找出登录入口', Role: 'Explore', TypeName: 'self' } });
         update({ sessionUpdate: 'tool_call_update', toolCallId: 'task-1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: '入口在 login.ts' } }] });
         result(message.id, { stopReason: 'end_turn' });
       `,
