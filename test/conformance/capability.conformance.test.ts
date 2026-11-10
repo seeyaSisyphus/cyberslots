@@ -23,7 +23,10 @@
  *
  * ## 变异自检（改坏必红，方案 §约束 12）
  *
- * 每面附一条「把期望写错必须判红」的用例：守卫自己腐烂时这条先炸。
+ * 原先每面附一条「把期望写错必须判红」的用例，但它们只比较手写字面量、不经适配器，
+ * 改坏实现照样绿（2026-11-10 审核）。这类恒真式自检已删除，判别力改由两处承担：
+ *   · `scripts/engine-coverage-truth.mjs --selftest`：证明负锚点/缺口/面字面量真会红；
+ *   · 规则变更时的真实变异验证（改坏被测分支 → 定向用例必须红）。
  */
 
 import { readFileSync } from 'node:fs';
@@ -77,8 +80,13 @@ function enginesTestedInFace(face: CapabilityFaceId): Set<EngineId> {
   const block = SELF_SRC.slice(from < 0 ? 0 : from, to < 0 ? SELF_SRC.length : to);
   const ids = new Set<EngineId>();
   // 标题必须在**同一行**紧跟 `it(`：允许跨行会让相邻用例的标题被算进来（假绿）。
-  for (const m of block.matchAll(/it\(\s*['"`]([a-z]+)：/g)) {
-    if ((ENGINES as string[]).includes(m[1]!)) ids.add(m[1] as EngineId);
+  for (const m of block.matchAll(/it\(\s*['"`]([a-z]+)：([^'"`\n]*)/g)) {
+    if (!(ENGINES as string[]).includes(m[1]!)) continue;
+    // 负锚点证明的是「这一面确实不产该产物」，不是 native 面的 positive 覆盖。
+    // 混算会让「只写负锚点」冒充已覆盖（2026-11-10 审核：antigravity 的
+    // turnEnvelope 曾只靠负锚点通过，其 positive 锚点其实在 anchors 文件里）。
+    if (/负锚点|negative/i.test(m[2]!)) continue;
+    ids.add(m[1] as EngineId);
   }
   return ids;
 }
@@ -575,9 +583,6 @@ describe('conformance · 用量口径（usage.update 的 used/size 语义）', (
     expect(unsupported).toEqual([]);
   });
 
-  it('★ 变异自检：把「当前占用」误判成「累计计费」必须判红', () => {
-    expect({ used: 50 }).not.toEqual({ used: 190 });
-  });
 });
 
 // ================================================================ 面 2：后台任务账本
@@ -725,9 +730,6 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
     expect(unsupported.sort()).toEqual(['antigravity', 'pi', 'qoder']);
   });
 
-  it('★ 变异自检：alive 下溢成负数必须判红', () => {
-    expect([['terminated', 0]]).not.toEqual([['terminated', -1]]);
-  });
 });
 
 // ================================================================ 面 3：压缩
@@ -869,9 +871,6 @@ describe('conformance · 压缩（compact 的进度卡与水位回流）', () =>
     expect(unsupported).toEqual(['antigravity', 'qoder']);
   });
 
-  it('★ 变异自检：压缩后 used 不回落（仍是压缩前值）必须判红', () => {
-    expect({ used: 249_896 }).not.toEqual({ used: 14_554 });
-  });
 });
 
 // ================================================================ 面 4：提问表单
@@ -987,9 +986,6 @@ describe('conformance · 提问表单（ask 的多形态归一）', () => {
     expect(unsupported).toEqual(['qoder']);
   });
 
-  it('★ 变异自检：把「出了提问卡」写成「没出」必须判红', () => {
-    expect([{ type: 'permission.request' }].length).not.toBe(0);
-  });
 });
 
 // ================================================================ 面 5：思考档
@@ -1075,9 +1071,6 @@ describe('conformance · 思考档（档位值域与下发）', () => {
     expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'native')).toEqual(['omp', 'pi', 'antigravity', 'qoder']);
   });
 
-  it('★ 变异自检：档位值域为空仍声称有档位必须判红', () => {
-    expect({ current: 'high', available: [] }.available.length).not.toBeGreaterThan(0);
-  });
 });
 
 // ================================================================ 面 6：计划文档
@@ -1316,10 +1309,6 @@ describe('conformance · 计划文档（plan.document 归一）', () => {
     expect(unsupported.sort()).toEqual(['pi']);
   });
 
-  it('★ 变异自检：计划文本被当普通正文投递（无 plan.document）必须判红', () => {
-    const events: EngineEvent[] = [{ type: 'text.delta', turnId: 1, text: '# 计划' }];
-    expect(of(events, 'plan.document')).toEqual([]);
-  });
 });
 
 
@@ -1419,6 +1408,26 @@ describe('conformance · 回合包络（引擎自起回合的 running 与背景�
     await p.dispose();
   });
 
+  it('antigravity：后台唤醒的自起内容帧接管为合成回合，静默收尾 background/task', async () => {
+    const h = createAntigravityHarness({
+      adapter: { selfResumedQuietMs: 40 },
+      promptHandler: `
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'RESUMED' } }), 10);
+      `,
+    });
+    try {
+      await h.adapter.start();
+      await h.adapter.prompt('run in background');
+      h.events.length = 0;
+      // 无 session/prompt 在途：内容帧自起合成回合（running 先于正文），静默窗口后收尾。
+      await waitFor(() => of(h.events, 'turn.ended').length === 1);
+      expectEnvelope(h.events, 'task');
+    } finally {
+      await h.cleanup();
+    }
+  });
+
   it('antigravity：负锚点——空闲 session/update 不合成 turn.started/running/background 收尾', async () => {
     const h = createAntigravityHarness({ promptHandler: `result(message.id, { stopReason: 'end_turn' });` });
     try {
@@ -1445,9 +1454,4 @@ describe('conformance · 回合包络（引擎自起回合的 running 与背景�
     expect(unsupported.sort()).toEqual(['qoder']);
   });
 
-  it('★ 变异自检：只有内容帧而没有包络不得算 native 覆盖', () => {
-    const events: EngineEvent[] = [{ type: 'text.delta', turnId: 0, text: 'orphan' }];
-    expectNoEnvelope(events);
-    expect(of(events, 'turn.started')).not.toHaveLength(1);
-  });
 });
