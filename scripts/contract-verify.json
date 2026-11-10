@@ -441,6 +441,15 @@
         "src/main/engine/kimi/kapCommon.ts",
         "src/main/engine/kimi/kapTranscriptIngressTasks.ts"
       ]
+    },
+    "526": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/Sidebar.enginePickDshPreset.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/sidebar/SidebarMenus.tsx"
+      ]
     }
   }
 }

@@ -23,7 +23,6 @@
 | BP-ENG-006 | 撤回后同 id 再引导被 409 当成已投递，steer 静默丢失 | 1 | engine | 记录 `cancelledInboxIds`；409 命中已撤回 id 返回 false 交降级 | ✅ 单测锚点 | 2026-10-23 |
 | BP-ENG-007 | 引擎重试「恢复」被任意同域帧清除，迟到旧帧假报 recovered | 1 | engine | 恢复只认当前链身份帧（`step.started` 的 assistantMessageID / `execution.succeeded`） | ✅ 单测锚点 | 2026-10-26 |
 | BP-ENG-008 | 自动压缩把摘要调用 usage 当上下文水位，占用环显示虚高；快照缺 `tasks` 键被当权威空集，重连判死在跑任务 | 3 | engine | 水位取 `result.estimatedTokensAfter`；快照缺键＝无权威，数组级与条目级均不得伪造或当空集清扫 | ✅ 单测锚点 | 2026-11-10 |
-| BP-ENG-009 | 适配器构造被 `as any` 工厂半迁移，host/emit 错位致引擎起步即抛 | 1 | engine | 装配回唯一真源、参数逐位对齐；`as any` 构造由装配守卫拦截 | ✅ 静态守卫 | 2026-10-30 |
 | BP-ENG-010 | 后台派发未入共享账本，跨端徽标缺失且空闲回收误杀在跑子代理 | 1 | engine | 派发即 keyed register、终态 keyed settle；子会话终态只作宽限兜底 | ✅ 单测锚点 | 2026-11-03 |
 | BP-ENG-011 | 子代理卡进度行双写者逐帧互覆盖，高频闪跳 | 1 | engine | 行源单一化：自给行源必须 `line:false`，缺席按 per-view 粘滞兜底；卡帧签名去重不短路 rail | ✅ 单测锚点 | 2026-11-05 |
 | BP-SHARED-001 | 按码元截断劈开 UTF-16 代理对，孤立代理项毒死 codex 整行 | 1 | shared | 走 `@shared/text` 的 `cutEnd`/`cutText`/`cutTail`；侧车成对写出 | ✅ 契约 456 | 2026-10-30 |
@@ -46,6 +45,7 @@
 | BP-UI-009 | 未就绪表单用 absolute 遮罩覆盖，内部控件 z-index 未 isolate 穿透显形 | 1 | ui | 等待态改条件分支渲染（`loading ? <BrandHero /> : <Form />`）+ 控件容器加 `isolate` | ✅ 单测锚点 | 2026-10-30 |
 | BP-UI-010 | 离场/防抖定时器在卸载或宿主能力缺失后仍执行，迟到回调污染状态 | 2 | ui | 定时器句柄 `useRef` + 卸载 cleanup；调宿主 API 前 `typeof fn === 'function'` | ✅ 单测锚点 | 2026-11-02 |
 | BP-UI-011 | Tailwind 非预设 z-index 类漏写方括号致规则缺失，遮罩反骑内容全屏模糊 | 1 | ui | 必须使用预设阶梯（z-10/z-20/z-30）或显式任意值 z-[N]，单测断言层叠关系 | ✅ 单测锚点 | 2026-11-05 |
+| BP-UI-012 | 悬浮浮层触发行用 mouse、浮层用 pointer，跨入后落定成「已离开」致闪关 | 2 | ui | 悬浮两侧统一 pointer 事件族；回归用例按真实派发顺序（pointer 先、mouse 后）断言 | ✅ 单测锚点 | 2026-11-10 |
 | BP-WORKTREE-001 | scoped add 把空 status 当待重试，单个失效路径拖垮整次 diff | 1 | worktree | status 空且非忽略即跳过 pathspec；真实 add 失败仍 ok=false | ✅ 单测锚点 | 2026-11-06 |
 
 ## 归档
@@ -57,3 +57,4 @@
 | BP-ENG-001 | 合成 toolCallId 用局部计数器/墙钟，跨适配器代并进历史旧卡 | 1 | 2026-11-05 | R6 静态守卫（`toolCard.syntheticCardId(randomUUID)`）长期覆盖，2026-10-02 起未复发，不再占用活跃行 |
 | BP-UI-001 | early return/条件块内调用 Hook，React #310 整树黑屏 | 1 | 2026-11-03 | `hooks-guard` 静态门禁长期覆盖（2026-08-27 至今未复发），已由门禁永久拦截 |
 | BP-ENG-003 | stdio 行缓冲无上限/溢出策略漂移，畸形流撑爆堆或丢帧 | 1 | 2026-11-06 | 已由 `stdioLines` 统一行帧器 + 溢出审计长期覆盖；为保持活跃表 ≤30 提前归档 |
+| BP-ENG-009 | 适配器构造被 `as any` 工厂半迁移，host/emit 错位致引擎起步即抛 | 1 | 2026-11-10 | 适配器装配守卫（`as any` 构造拦截）长期覆盖；为保持活跃表 ≤30 提前归档 |

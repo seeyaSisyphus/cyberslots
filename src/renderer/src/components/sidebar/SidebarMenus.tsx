@@ -4,6 +4,13 @@
  * 从 `Sidebar.tsx` 拆出的叶子模块（契约 448 / 452），全部收敛到 `PopoverSurface`
  * 统一底座（契约 445）：裸 fixed 遮罩 + body portal 在侧栏归零，弹层外观统一
  * 契约 259 同心圆角（外框 `rounded-[18px] p-1.5` + 内项 `rounded-xl`）。
+ *
+ * **悬浮开合的两侧必须同一事件族（pointer / mouse 不可混用，实测踩坑）**：
+ * 触发行的进入/离开与浮层的进入/离开若一边 mouse 一边 pointer，指针「一步跨进浮层」
+ * 时浏览器先派发 pointer 事件（浮层 pointerenter → 置 hover）、**后**派发兼容 mouse
+ * 事件（触发行 mouseleave → 清 hover），落定结果反而是「不在悬浮」→ 宽限计时器
+ * 到期把浮层收掉，表现为「鼠标刚移入就没了」。本文件的悬浮子菜单（dsh 模式 /
+ * 齿轮二级）两侧一律用 pointer 事件。
  */
 
 import { useEffect, useRef, useState } from 'react';
@@ -193,8 +200,10 @@ export function EnginePick({
               <button
                 ref={id === 'dsh' ? dshRowRef : undefined}
                 disabled={unavailable}
-                onMouseEnter={hasDshSubmenu ? () => setDshHover(true) : undefined}
-                onMouseLeave={hasDshSubmenu ? () => setDshHover(false) : undefined}
+                // 与浮层同一事件族（pointer）：混用会让「跨行进入浮层」的落定状态
+                // 变成「已离开」（pointerenter 先到、mouseleave 后到），见文件头说明。
+                onPointerEnter={hasDshSubmenu ? () => setDshHover(true) : undefined}
+                onPointerLeave={hasDshSubmenu ? () => setDshHover(false) : undefined}
                 onClick={(ev) => {
                   ev.stopPropagation();
                   setDshHover(false);
@@ -496,7 +505,9 @@ function SubMenu({ icon, label, align = 'top', children }: {
   };
 
   return (
-    <div className="relative" onMouseEnter={show} onMouseLeave={hide}>
+    // 与浮层同一事件族（pointer）：混用会让「跨行进入浮层」的落定状态变成
+    // 「已离开」（pointerenter 先到、mouseleave 后到），见文件头说明。
+    <div className="relative" onPointerEnter={show} onPointerLeave={hide}>
       <button
         ref={btnRef}
         onClick={() => setOpen(!open)}
