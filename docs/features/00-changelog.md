@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-10 追加（引擎升级检查态按入口收敛作用域 —— 升一个引擎只让该行进入检查态 · 标题栏「检查更新」仍是全表 · 其余行保留读数，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 同日条目）**：用户反馈「点击一个引擎升级，所有都出现『检查中』」。核对确认属 2026-11-09「检查在途不下结论」的**作用域设计遗漏**：`engineCliVersionsGet` 是一次返回全量快照的 invoke，原实现把「升级终态后的强制重拉」也置位成请求级检查态 `checkingAll`，于是升一个引擎 → 主进程整批重探（npm 全局根 / registry / 自带更新器 check，可达十几秒）→ 整张表同时「检查中」并收起所有行的原因与目标版本，用户会以为别的引擎也被动了。落地：
+> - **① 检查态分作用域（`src/renderer/src/components/EngineCliVersionSection.tsx`）** —— `load(force, only?)` 新增单行作用域：`checkingAll` 只由标题栏「检查更新」置位（全表）；升级终态 / 取消排队 / 失败卡「重新检查」的重拉只把**被操作那一行**登记进 `rechecking`，行内 `isChecking = checkingAll || rechecking.has(engine)` 才收起旧徽标 / 原因小字 / 目标版本并锁住写入口，其余行原样保留读数。检查态跟随**最新一代请求**（被顶掉的旧响应本就被请求代次守卫丢弃，其作用域同时收起），成功 / 失败同一 `finally` 收尾，不残留。
+> - **② 观感（现状）** —— 被升级的行依次显示「升级中」→「校验中」；其余行状态徽标、不可升级原因、版本号纹丝不动；标题栏「检查更新」仍按 2026-11-09 口径整表「检查中」。
+> - **关键文件**：`src/renderer/src/components/EngineCliVersionSection.tsx`、`src/renderer/src/components/EngineCliVersionSection.test.tsx`。
+> - **验证** —— `npx vitest run src/renderer/src/components/EngineCliVersionSection.test.tsx` → **39 例全绿**；新增用例「升级终态后的重拉只让该行进入检查态，其余行保留读数」在把 `load(true, engine)` 临时改回 `load(true)` 时精确转红（`not.toContain('检查中')` 失败），还原后复绿；`oxlint` 两文件 0 warning 0 error；web `tsc` 仅剩并行会话 `FilePreview.tsx` 的 `CmText` 报错（与本对话改动无关）；`ui-guard` / `check-reuse` / `contract-verify` 通过；按契约 417 **未跑全量**。**待用户实测**：设置 → 引擎 → 引擎版本，点某引擎「升级」并确认，期望只有该行转「升级中 / 校验中」，其余行不再出现「检查中」；升级完成该行显示新版本；点标题栏「检查更新」时仍整表「检查中」。
+> - **行为口诀**：**「显式检查才全表，自动重拉只一行；升一个引擎不动别人」**。
+>
+> 最后更新：2026-11-10（**引擎升级检查态按入口收敛作用域** —— 升一个引擎只让该行检查 · 全表检查态只留显式「检查更新」 · 其余行保留读数 · 定向 39 例全绿，待用户实测）
+
+
 > 🆕 **2026-11-10 追加（总控台打开对话侧栏定位居中与折叠组滚动隔离 —— 只滚列表自身 · 目标居中留上下文 · 等布局稳定 + 短窗校正 · 折叠容器 `overflow: clip` · 分页 +4 行上下文，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-18-mission-control.md](04-features/04-18-mission-control.md) 同日条目）**：用户附两张截图反馈「从总控台点击对话，左侧列表跳转定位逻辑有问题：图一对话定位到了底部边缘，图二上面的对话都没出现在视窗里（程序非全屏）」。核对确认属**侧栏定位落点的功能设计遗漏**：原实现只规划了「让目标行可见」，用 `el.scrollIntoView({ block: 'nearest' })` 做最小滚动——目标在视口下方只把底边对齐列表底边（图一），在上方则顶边贴顶（图二上面的对话被滚出视窗）；更关键的是折叠组内层 `.group-collapse-inner` 用 `overflow: hidden`，它同时是**可编程滚动容器**，`scrollIntoView` 会去滚这个 0 高度内层（scrollTop 不可见），侧栏列表本身纹丝不动，分组展开后目标仍在视口外；「展开更多」又只放大到 `idx + 1`，目标成为切片最后一行，居中会被 `maxScroll` 夹到底部。落地：
 > - **① 只滚侧栏列表自身（`src/renderer/src/components/sidebar/revealScroll.ts` 新增）** —— 废弃 `scrollIntoView`，直接测目标行在列表内容坐标系中的位置并写 `nav.scrollTop`：目标居中、夹紧可滚动范围；连续两次采样「行内容坐标 + `scrollHeight`」都稳定才滚（折叠展开 / 分页 / 排序期间不抢跑）；滚后 900ms 校正窗口，布局漂移补滚最多 2 次；用户滚轮 / 点按 / 键盘介入立即放弃校正，绝不和用户抢滚动位置。
 > - **② 折叠容器 `overflow: clip`（`src/renderer/src/styles/index.css`）** —— `.group-collapse > .group-collapse-inner` 由 `overflow: hidden` 改为 `clip`：`hidden` 会建立隐藏滚动容器，`scrollIntoView` / 焦点追踪会滚它而外层列表不动；`clip` 只裁剪不建滚动容器。真实 Chromium 探针：`hidden` 时内层 scrollTop=495、外层 nav=0；`clip` 后外层正常滚、内层=0。
@@ -321,7 +331,7 @@
 > 最后更新：2026-11-09（**Kimi KAP 提问卡作答回显闭环** —— 单题/末题收卡回带 optionId/note · 折叠层已作答卡不降级 · 定向 238 + 518 例全绿，待用户实测）
 
 > 🆕 **2026-11-09 追加（引擎「检查更新」在途统一显示「检查中」 —— 不再过早展示「无法自动升级」· 旧目标版本/原因小字/可更新计数同步收起 · 升级与重试入口锁住 · npm 全局根探测失败与确定结论分流，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 同日条目）**：用户附设置页引擎截图反馈「检查更新执行中，各个引擎不要显示『无法自动升级』，不合理，因为还在检查中」。核对确认属**功能设计遗漏**：版本表只按「检查完成后的结论」规划，漏了「检查在途」这一状态 —— `engineCliVersionsGet` 是一次返回**全量快照**的 invoke（逐引擎 `npm prefix -g` / registry / 自带更新器 check，最长约 15s），返回前渲染层只有上一轮读数，点下按钮的瞬间整列仍是旧 `unmanaged`（「无法自动升级」）徽标与旧 `reason` 小字。同类语义错位一处：`npm prefix -g` **读不到**（npm 不可用/超时）与「确认装在 pnpm/nvm 非全局根」共用同一分支，探测失败被写成「安装位置不在 npm 全局根（…）」，把用户引向错误方向。
-> - **① 请求级检查态（`src/renderer/src/components/EngineCliVersionSection.tsx`）** —— 新增 `checkingAll`，**只对显式 force（按钮 / 升级终态后的重拉）置位**，首屏静默 `load(false)` 不遮已有读数；成功、IPC reject、被新请求顶掉三种收尾统一在 `finally` 且带请求代次守卫（`gen === loadGen.current`），不会残留。
+> - **① 请求级检查态（`src/renderer/src/components/EngineCliVersionSection.tsx`）** —— 新增 `checkingAll`，**只对显式 force（按钮 / 升级终态后的重拉）置位**，首屏静默 `load(false)` 不遮已有读数；成功、IPC reject、被新请求顶掉三种收尾统一在 `finally` 且带请求代次守卫（`gen === loadGen.current`），不会残留。（2026-11-10 修订：全表检查态只留显式「检查更新」；升级终态 / 取消排队 / 失败卡「重新检查」的重拉收窄为只让被操作那一行进入检查态，其余行保留读数，见 ⑱）
 > - **② 在途不呈现上一轮结论** —— 状态列优先显示「检查中」+ `BrandSpinner`（`升级中 / 排队中 / 校验中` 优先级更高，它们是在途动作而非待查结论）；同时收起旧状态徽标、`reason` 小字、目标版本（`→ latest` / `/ latest`）与底部「N 个可更新」计数，版本号列只留已安装的 `current`、渠道徽标降透明度表示是上一轮读数，列表容器加 `aria-busy`。
 > - **③ 写入口同时锁住** —— `canUpdate` 增加 `!checkingAll`，失败卡的「重试 / 继续下载 / 重新检查」同步 `disabled`：此刻的 `state` 还是旧读数，据它发起升级会拿旧结论做破坏性动作（停引擎 + 替换 CLI）。
 > - **④ 删掉逐引擎「稳定读数」判据（本对话首版的错误设计，审核后改掉）** —— 按「有 `current` 且非 `unknown`/`not-installed`」逐引擎清除会把 `not-installed` / `unknown` / 无版本号的 `delegated` **永久吞成「检查中」**；且全量快照下渲染层根本不知道哪个引擎先查完，逐引擎集合是伪精度。`load` 的 `useCallback` 依赖同时恢复为空数组 —— 首版把 `snap` 放进依赖，`setSnap` 换引用后 effect 重入形成**自激重拉**（真机 IPC 每次返回新对象），设置页会持续探测 CLI 并反复重渲染。

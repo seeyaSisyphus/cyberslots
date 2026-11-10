@@ -7,6 +7,8 @@
  *  ③ 升级失败**就地**展示详情且不自动消失（配重试）；
  *  ④ 进度/取消/续传：字节可观测时画进度条与速度/ETA；取消排队要立刻重拉快照；
  *     失败卡不能被慢速版本重拉挡住；分片保留时给「继续下载」。
+ *  ⑤ 检查态按作用域收敛：标题栏「检查更新」= 全表「检查中」；升级/排队收尾后的重拉
+ *     **只让被操作的那一行**进入检查态，其余行保留读数（用户报障：升一个引擎全表「检查中」）。
  *
  * 渲染方式沿用本仓惯例（raw createRoot + container.textContent 断言，
  * 见 SettingsSubagents.scope.test.tsx）；**卸载必须调 root.unmount()** ——
@@ -980,6 +982,58 @@ describe('EngineCliVersionSection：检查更新进行中', () => {
     const text = document.body.textContent ?? '';
     expect(text).toContain('排队中');
     expect(text).toContain('检查中');
+  });
+
+  it('升级终态后的重拉只让该行进入检查态，其余行保留读数（升一个引擎不得全表「检查中」）', async () => {
+    updateMock.mockResolvedValueOnce({ ok: true, engine: 'kimi', from: '1.0.0', to: '2.0.0' });
+    installApi({
+      versions: [
+        base({ engine: 'kimi', state: 'outdated', current: '1.0.0', latest: '2.0.0', package: 'p', anchorRoot: 'C:/g' }),
+        base({
+          engine: 'omp',
+          state: 'unmanaged',
+          channel: 'native',
+          current: '18.2.8',
+          reason: '原生安装分发，本程序不代为升级',
+        }),
+      ],
+      updating: [],
+      queued: [],
+    });
+    await renderSection();
+    const { release } = holdNextGet();
+    await clickText('升级');
+    await clickText('确认升级');
+
+    // 重拉在途：被升级的那一行是「校验中」，其余行必须保持原样 ——
+    // 既不得变成「检查中」，也不得收起上一轮结论（真实报障）。
+    let text = container.textContent ?? '';
+    expect(text).not.toContain('检查中');
+    expect(text).toContain('校验中');
+    expect(text).toContain('无法自动升级');
+    expect(text).toContain('原生安装分发');
+
+    await act(async () => {
+      release({
+        versions: [
+          base({ engine: 'kimi', state: 'current', current: '2.0.0', latest: '2.0.0' }),
+          base({
+            engine: 'omp',
+            state: 'unmanaged',
+            channel: 'native',
+            current: '18.2.8',
+            reason: '原生安装分发，本程序不代为升级',
+          }),
+        ],
+        updating: [],
+        queued: [],
+      });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    text = container.textContent ?? '';
+    expect(text).not.toContain('校验中');
+    expect(text).not.toContain('检查中');
+    expect(text).toContain('已是最新');
   });
 
   it('并发重拉：旧请求的迟到响应不得覆盖新一轮快照', async () => {
