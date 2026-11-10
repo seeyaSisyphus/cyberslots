@@ -133,7 +133,7 @@ export function toolPresentationOf(msg: ToolPresentationView): ToolPresentation 
   // 消息已把 `toolKind` 落成 `other`（2026-11-04 真机：Edit 卡退化成活动组普通行，
   // diff 明明在 content 里却不渲染）。只认 toolKind 会让存量会话永久不修，故 diff
   // 在场一律按编辑卡呈现；`toolKind === 'edit'` 仍是最直接的真源。
-  if (msg.toolKind === 'edit' || msg.diff || msg.content?.diff) return 'edit';
+  if (msg.toolKind === 'edit' || name === 'edit' || msg.diff || msg.content?.diff) return 'edit';
   if (msg.toolKind === 'execute') return 'shell';
   return 'line';
 }

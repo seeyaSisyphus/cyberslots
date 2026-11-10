@@ -144,6 +144,58 @@ describe('TurnParts edit 工具渲染与长路径处理', () => {
     await act(async () => root.unmount());
     host.remove();
   });
+
+  it('Kimi delta 占位帧首屏即 Generating 编辑卡，started 与 result 原地补全', async () => {
+    const deltaMsg: ToolCallMsg = {
+      kind: 'tool_call',
+      id: 'tc-kimi-edit',
+      turnId: 1,
+      title: 'Edit',
+      toolKind: 'other',
+      toolName: 'Edit',
+      status: 'in_progress',
+      createdAt: 1000,
+    };
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<ToolStandalone msg={deltaMsg} />);
+    });
+    expect(host.textContent).toContain('Edit');
+    expect(host.textContent).toContain('Generating…');
+    expect(host.textContent).not.toContain('Edited');
+    expect(host.firstElementChild?.className).toContain('border-accent/25');
+
+    const startedMsg: ToolCallMsg = {
+      ...deltaMsg,
+      title: 'edit /tmp/capability.anchors.test.ts',
+      toolKind: 'edit',
+      locations: ['/tmp/capability.anchors.test.ts'],
+      diff: { path: '/tmp/capability.anchors.test.ts', oldText: 'a', newText: 'b' },
+      additions: 1,
+      deletions: 1,
+    };
+    await act(async () => {
+      root.render(<ToolStandalone msg={startedMsg} />);
+    });
+    expect(host.textContent).toContain('capability.anchors.test.ts');
+    expect(host.textContent).toContain('Generating…');
+    expect(host.textContent).not.toContain('Edited');
+
+    await act(async () => {
+      root.render(<ToolStandalone msg={{ ...startedMsg, status: 'completed' }} />);
+    });
+    expect(host.textContent).toContain('capability.anchors.test.ts');
+    expect(host.textContent).toContain('+1');
+    expect(host.textContent).toContain('−1');
+    expect(host.textContent).not.toContain('Generating…');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
   it('EditCard 无独立展开折叠按钮：卡头不渲染折叠箭头，点击卡面即展开卡内 diff（整卡即开关）', async () => {
     const toggleMsg: ToolCallMsg = {
       kind: 'tool_call',

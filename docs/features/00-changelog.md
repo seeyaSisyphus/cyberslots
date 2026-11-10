@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-10 追加（Kimi Edit 占位帧首屏即显示编辑卡进行态 —— 参数流式期间不再先出现 `Edited Edit` 普通活动行 · 同一卡原地补全文件名与 diff · 双端共享分派收口，纯代码 bug（实现与既定 `EditCard` 进行态设计不符），不新增功能条目）**：用户附手机端截图反馈 Kimi 编辑卡最初显示为 `Edited Edit`，之后才跳成文件编辑卡，而其他引擎从一开始就显示 `edit · Generating…`。核对确认属**纯代码 bug**：KAP `tool.call.delta` 占位帧只携工具名 `Edit`，`toolKind` 仍为 `other`，正式 `tool.call.started` 才补 `toolKind` / `diff`；共享分派 `toolPresentationOf` 原先只认 `toolKind === 'edit'` 或结构化 diff，占位帧因此先落入普通活动组。
+> - **① 精确工具名兜底（`src/shared/toolPresentation.ts`）** —— `toolPresentationOf` 对大小写归一后的精确工具名 `edit` 直接分派 `EditCard`，不再等待正式 started 的结构化字段；`Editor` 等近似名保持 `line`，不做子串误判。桌面与手机共用同一实现，事件数据与文件变更归因均不变。
+> - **② 同卡原地补全** —— 占位帧首屏即渲染进行态编辑卡（`Generating…` + 品牌 spinner），正式 started 到达后同一 `toolCallId` 补全文件名、diff 与增删数，完成后收起进行态并展示 `+N / −N`，不再经历普通行到卡片的结构跳变。
+> - **关键文件**：`src/shared/toolPresentation.ts`、`src/shared/toolPresentation.test.ts`、`mobile/src/components/TurnParts.edit.test.tsx`。
+> - **③ 验证** —— 新增共享分派与移动端占位→started→completed 回归，旧实现下分别得到 `line` 与 `EditedEdit` 且无 `Generating…`（2 条先红），修复后定向 **2 文件 / 69 例全绿**；相关回归 `npx vitest related src/shared/toolPresentation.ts` 运行 **2112 例，2108 通过 / 2 跳过 / 2 失败**，2 条失败在临时撤回本次修复后原样复现，属既有跨端 parity 问题；`typecheck:mobile` / `typecheck:tests` 通过，完整 `npm run typecheck` 被并行会话的 `src/main/remote/rpcHandler.ts` arch-budget 棘轮阻断；`scope:check` 仅被并行会话新改的 `test/conformance/capability.anchors.test.ts` 阻断，本对话文件均在声明范围；按契约 417 **未跑全量**。**待用户实测**：用新构建手机端让 Kimi 执行一次 Edit，参数流式期间应立即显示 `Edit · Generating…` 编辑卡，随后同卡更新文件名并最终显示增删统计，不再出现 `Edited Edit`。
+> - **行为口诀**：**「占位只认工具名，编辑卡即首屏；started 原地补路径，不先落普通行」**。
+>
+> 最后更新：2026-11-10（**Kimi Edit 占位帧首屏即显示编辑卡进行态** —— 精确工具名分派 · 同卡补全文件名与 diff · 定向 69 例全绿，待用户实测）
+
 > 🆕 **2026-11-10 追加（内置浏览器因浮层隐藏时背景中央补状态说明 —— 网页占位区居中显示「网页已暂时隐藏 · 关闭后恢复」· 浮层关闭即移除 · 整页视图与面板复核层不重复提示，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-49-overlay-airspace-escape.md](04-features/04-49-overlay-airspace-escape.md) 同日条目）**：用户实测反馈「当内置浏览器因为出现浮层而隐藏浏览器内容时，背景中间居中位置应该有文字说明情况，现在什么都没有」。核对确认属**功能设计遗漏**：airspace 隐藏链只负责把原生 `WebContentsView` 归零，网页占位区本身始终为空；窗口态浮层虽在右下角有全局提示，但地址栏下拉等相交 popover 触发隐藏时同样没有就地说明。落地：
 > - **① 占位区居中状态层（`src/renderer/src/components/WebBrowserPanel.tsx`）** —— 网页占位 div 内新增 `data-airspace-hidden-hint` 状态层，以 `absolute inset-0 flex items-center justify-center` 居中显示 `airspaceHiddenHint`（「网页已暂时隐藏 · 关闭后恢复」），`pointer-events-none` 不拦截底层操作；浮层 reason 注销时同步卸载，网页沿用既有 bounds 同步通道恢复。
 > - **② 提示范围收口** —— 仅 overlay 与真实相交的 popover 显示；`view` 整页视图与面板内部复核 / 报错复核层（`web.review`）不重复显示，避免已有完整内容的覆盖层叠加噪声。

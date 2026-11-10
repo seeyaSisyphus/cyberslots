@@ -115,6 +115,12 @@ describe('toolPresentationOf：固定分派顺序（顺序即优先级）', () =
     expect(toolPresentationOf(tool({ toolKind: 'read', toolName: 'read' }))).toBe('line');
   });
 
+  it('Kimi delta 占位帧只有工具名 Edit 时也首屏分派编辑卡', () => {
+    expect(toolPresentationOf(tool({ toolKind: 'other', toolName: 'Edit', title: 'Edit', status: 'in_progress' }))).toBe('edit');
+    expect(joinsActivityGroup(tool({ toolKind: 'other', toolName: 'Edit', title: 'Edit', status: 'in_progress' }))).toBe(false);
+    expect(toolPresentationOf(tool({ toolKind: 'other', toolName: 'Editor', title: 'Editor' }))).toBe('line');
+  });
+
   it('★ ListAgents / SendMessage 必须是 line（不得 early-return 成卡片）', () => {
     // 给 listagents 加任何卡片分支（旧 TeamRosterCard 的 early-return）→ 断言红。
     expect(toolPresentationOf(tool({ toolKind: 'other', toolName: 'ListAgents' }))).toBe('line');
