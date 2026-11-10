@@ -2,17 +2,21 @@
 /**
  * engine-wire-diff — 两份引擎 wire 录制的**结构**差异报告（升级前先看变了什么）。
  *
- * 只比形状，不比值：录制器把正文/命令/路径都脱敏成 `<text:length=N>` 之类的占位符，
- * 值差异没有意义；真正会导致适配器静默丢字段的是「字段新增/删除/改名/类型变化」。
+ * 结构差（会让适配器静默丢字段）与值差（脱敏占位符/计数/id 变化）分开统计：
+ * 结构差逐路径列出；值差只计数，不铺满报告。typed-dispatch 帧
+ * （`extension_ui_request` 等）把 `method` 并入 label，`ask`→`select` 这类派发
+ * 语义变化收成 1 条 label 差，而不是十几条路径差。
  *
  * 输入：`wire.jsonl` 或其所在目录（旧/新各一份）。
- * 输出：Markdown 报告（默认）或 `--json`；`--fail-on-change` 时存在差异退出码 1。
+ * 输出：Markdown 报告（默认）或 `--json`；`--fail-on-verdict` 只在判定
+ * `BLOCKING`（结构破坏）时退出码 1，`REVIEW` / `CLEAN` 退出 0。
  *
  * 用法：
  *   node scripts/engine-wire-diff.mjs --old test/snapshots/kimi/basic-turn --new /tmp/new
  *   node scripts/engine-wire-diff.mjs --old old/wire.jsonl --new new/wire.jsonl --json
  */
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
 const SCRIPT = basename(new URL(import.meta.url).pathname);
@@ -49,6 +53,9 @@ export function readWireFrames(file) {
   return { frames, skipped };
 }
 
+/** typed-dispatch 帧：`type` 只是信封，真正的语义在 `method`（omp `extension_ui_request` 等）。 */
+const TYPED_DISPATCH_TYPES = new Set(['extension_ui_request', 'extension_ui_response']);
+
 function frameLabel(record, value) {
   if (record.channel === 'http') {
     const method = String(record.method ?? value?.method ?? '?');
@@ -60,7 +67,9 @@ function frameLabel(record, value) {
     (typeof value?.method === 'string' && value.method) ||
     (typeof value?.event === 'string' && value.event) ||
     '?';
-  return `${record.direction ?? '?'}:${record.channel ?? '?'}:${type}`;
+  const method =
+    TYPED_DISPATCH_TYPES.has(type) && typeof value?.method === 'string' ? `#${value.method}` : '';
+  return `${record.direction ?? '?'}:${record.channel ?? '?'}:${type}${method}`;
 }
 
 function shapeOf(value, seen = new Set()) {
@@ -133,9 +142,59 @@ export function buildStructure(frames) {
   return byLabel;
 }
 
+/** `in:rpc:extension_ui_request#ask` → `in:rpc:extension_ui_request`；无 `#` 返回 undefined。 */
+function labelBase(label) {
+  const index = label.indexOf('#');
+  return index < 0 ? undefined : label.slice(0, index);
+}
+
+/**
+ * typed-dispatch 的 method 变化收成 1 条 label 差：同一信封下 `#ask` → `#select`
+ * 若走逐路径增删，会把一次「派发语义变了」放大成十几条路径差，把最高危破坏埋进噪音。
+ * 只配对「两侧各恰好一个同信封 label」的情况，多义时不猜（保持原有逐路径报告）。
+ */
+function pairLabelChanges(oldStructure, newStructure) {
+  const collect = (structure, other) => {
+    const byBase = new Map();
+    for (const label of structure.keys()) {
+      if (other.has(label)) continue;
+      const base = labelBase(label);
+      if (base === undefined) continue;
+      const list = byBase.get(base) ?? [];
+      list.push(label);
+      byBase.set(base, list);
+    }
+    return byBase;
+  };
+  const oldOnly = collect(oldStructure, newStructure);
+  const newOnly = collect(newStructure, oldStructure);
+  const pairs = [];
+  const pairedOld = new Set();
+  const pairedNew = new Set();
+  for (const [base, olds] of oldOnly) {
+    const news = newOnly.get(base);
+    if (olds.length !== 1 || news?.length !== 1) continue;
+    pairs.push({ from: olds[0], to: news[0] });
+    pairedOld.add(olds[0]);
+    pairedNew.add(news[0]);
+  }
+  return { pairs, pairedOld, pairedNew };
+}
+
 export function diffStructures(oldStructure, newStructure) {
-  const labels = new Set([...oldStructure.keys(), ...newStructure.keys()]);
+  const { pairs, pairedOld, pairedNew } = pairLabelChanges(oldStructure, newStructure);
   const frames = [];
+  for (const { from, to } of pairs) {
+    frames.push({
+      label: to,
+      labelFrom: from,
+      changes: [{ change: 'label-changed', path: '$', before: from, after: to }],
+    });
+  }
+  const labels = new Set([
+    ...[...oldStructure.keys()].filter((label) => !pairedOld.has(label)),
+    ...[...newStructure.keys()].filter((label) => !pairedNew.has(label)),
+  ]);
   for (const label of [...labels].sort()) {
     const before = oldStructure.get(label) ?? new Map();
     const after = newStructure.get(label) ?? new Map();
@@ -161,32 +220,338 @@ export function diffStructures(oldStructure, newStructure) {
       added.push(path);
       changes.push({ change: 'added', path, before: '', after: [...kinds].sort().join('|') });
     }
-    // 同一叶子名在一侧消失、另一侧出现 → 疑似搬家；只提示，不判定。
+    // 同一叶子名在一侧消失、另一侧出现 → 疑似搬家；**只提示，不判定**，
+    // 且一对一消费（同一个 removed 只能给一个 added 打标）：多对一会把
+    // 「同名字段删掉、在 N 处新增」误报成 0 结构变化。
+    const unconsumed = new Set(removed);
     for (const path of added) {
       const leaf = path.split('.').pop();
-      const candidate = removed.find((oldPath) => oldPath.split('.').pop() === leaf);
-      if (candidate !== undefined) {
-        const change = changes.find((item) => item.path === path && item.change === 'added');
-        if (change !== undefined) change.movedFrom = candidate;
-      }
+      const candidate = [...unconsumed].find((oldPath) => oldPath.split('.').pop() === leaf);
+      if (candidate === undefined) continue;
+      const change = changes.find((item) => item.path === path && item.change === 'added');
+      if (change !== undefined) change.movedFrom = candidate;
+      unconsumed.delete(candidate);
     }
     if (changes.length > 0) frames.push({ label, changes });
   }
+  frames.sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
   return frames;
 }
 
-export function summarize(diff) {
-  const summary = { added: 0, removed: 0, 'type-changed': 0, moved: 0, frames: diff.length };
+/**
+ * 结构变化计数：增删字段、类型变化、typed-dispatch method 变化。
+ *
+ * `movedFrom` 只是**提示**（同一叶子名换层），绝不从 structural 里抵扣：
+ * 搬家同样是适配器要改的破坏性变化，且「同名字段」无法证明两侧路径/类型等价
+ * （实测反例：`$.payload.id` 删除 + `$.meta.id` 新增会被抵扣成 structural=0）。
+ */
+function countStructural(frame) {
+  let structural = 0;
+  for (const change of frame.changes) {
+    if (
+      change.change === 'type-changed' ||
+      change.change === 'label-changed' ||
+      change.change === 'added' ||
+      change.change === 'removed'
+    ) {
+      structural += 1;
+    }
+  }
+  return structural;
+}
+
+export function summarize(diff, valueOnly = 0) {
+  const summary = {
+    added: 0,
+    removed: 0,
+    'type-changed': 0,
+    moved: 0,
+    frames: diff.length,
+    structural: 0,
+    'value-only': valueOnly,
+    'label-changed': 0,
+  };
   for (const frame of diff) {
     for (const change of frame.changes) {
+      if (change.change === 'label-changed') {
+        summary['label-changed'] += 1;
+        continue;
+      }
       summary[change.change] += 1;
       if (change.movedFrom !== undefined) summary.moved += 1;
     }
+    summary.structural += countStructural(frame);
   }
   return summary;
 }
 
+const SCALAR_KINDS = new Set(['string', 'number', 'boolean', 'null']);
+
+function isScalarPath(kinds) {
+  return [...kinds].every((kind) => SCALAR_KINDS.has(kind));
+}
+
+function sameKinds(left, right) {
+  return [...left].sort().join('|') === [...right].sort().join('|');
+}
+
+function collectScalarValues(value, path, out, seen) {
+  if (value === null) return;
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return;
+    const nextSeen = new Set(seen).add(value);
+    for (const item of value) collectScalarValues(item, `${path}[]`, out, nextSeen);
+    return;
+  }
+  if (typeof value === 'object') {
+    if (seen.has(value)) return;
+    const nextSeen = new Set(seen).add(value);
+    for (const [key, child] of Object.entries(value)) {
+      collectScalarValues(child, `${path}.${key}`, out, nextSeen);
+    }
+    return;
+  }
+  const bucket = out.get(path) ?? [];
+  bucket.push(JSON.stringify(value));
+  out.set(path, bucket);
+}
+
+/**
+ * 每个 label 的标量叶子**有序值序列**（逐帧、逐数组元素保序）：只用于「仅值变化」
+ * 计数，不进结构报告。必须是序列而不是集合：选项顺序、重复元素、删一项都是
+ * 用户可见差异；Set 会把 `['A','B']→['B','A']` / `['A','B']→['A','A','B']`
+ * 判成 0 变化（实测 CLEAN 假绿）。
+ */
+export function buildValueIndex(frames) {
+  const byLabel = new Map();
+  for (const frame of frames) {
+    const paths = byLabel.get(frame.label) ?? new Map();
+    const flat = new Map();
+    collectScalarValues(frame.value, '$', flat, new Set());
+    for (const [path, values] of flat) {
+      const existing = paths.get(path) ?? [];
+      existing.push(...values);
+      paths.set(path, existing);
+    }
+    byLabel.set(frame.label, paths);
+  }
+  return byLabel;
+}
+
+/** 仅值变化：路径在两侧结构一致（同 kind 的标量叶子）但有序值序列不同。 */
+export function countValueChanges(oldStructure, newStructure, oldValues, newValues) {
+  let count = 0;
+  for (const [label, paths] of oldStructure) {
+    const nextPaths = newStructure.get(label);
+    if (nextPaths === undefined) continue;
+    const beforeValues = oldValues.get(label) ?? new Map();
+    const afterValues = newValues.get(label) ?? new Map();
+    for (const [path, kinds] of paths) {
+      if (!isScalarPath(kinds)) continue;
+      const nextKinds = nextPaths.get(path);
+      if (nextKinds === undefined || !sameKinds(kinds, nextKinds)) continue;
+      const before = beforeValues.get(path) ?? [];
+      const after = afterValues.get(path) ?? [];
+      if (before.length !== after.length || before.some((value, index) => value !== after[index])) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+/**
+ * census(wire)：从 wire 直接派生的确定性结构快照（无适配器、无模型）。
+ * 只保留结构（帧计数、method 集、工具参数键、模型兼容位、内容类型、prompt 形态），
+ * 丢掉文本/长度/usage 数字/id/时间戳等内容值。
+ */
+function walk(value, visit, path = '$') {
+  visit(value, path);
+  if (Array.isArray(value)) {
+    for (let index = 0; index < value.length; index += 1) walk(value[index], visit, `${path}[]`);
+    return;
+  }
+  if (value && typeof value === 'object') {
+    for (const [key, child] of Object.entries(value)) walk(child, visit, `${path}.${key}`);
+  }
+}
+
+export function census(frames) {
+  const frameCounts = new Map();
+  const methods = new Set();
+  const tools = new Map();
+  const contentTypes = new Set();
+  const compatKeys = new Set();
+  const promptVia = new Set();
+  let modelCount = 0;
+  let promptCount = 0;
+  for (const frame of frames) {
+    frameCounts.set(frame.label, (frameCounts.get(frame.label) ?? 0) + 1);
+    walk(frame.value, (node) => {
+      if (node === null || typeof node !== 'object' || Array.isArray(node)) return;
+      if (TYPED_DISPATCH_TYPES.has(node.type) && typeof node.method === 'string') {
+        methods.add(node.method);
+      }
+      if (Array.isArray(node.dumpTools)) {
+        for (const tool of node.dumpTools) {
+          if (tool === null || typeof tool !== 'object' || typeof tool.name !== 'string') continue;
+          const parameters =
+            tool.parameters !== null && typeof tool.parameters === 'object' ? tool.parameters : {};
+          const properties =
+            parameters.properties !== null && typeof parameters.properties === 'object'
+              ? Object.keys(parameters.properties).sort()
+              : [];
+          tools.set(tool.name, { hasPath: properties.includes('path'), paramKeys: properties });
+        }
+      }
+      if (Array.isArray(node.models)) {
+        for (const model of node.models) {
+          if (model === null || typeof model !== 'object') continue;
+          modelCount += 1;
+          for (const [key, value] of Object.entries(model)) {
+            if (typeof value === 'boolean') compatKeys.add(key);
+          }
+        }
+      }
+      if (Array.isArray(node.messages)) {
+        for (const message of node.messages) {
+          if (message === null || typeof message !== 'object') continue;
+          if (!Array.isArray(message.content)) continue;
+          for (const part of message.content) {
+            if (part !== null && typeof part === 'object' && typeof part.type === 'string') {
+              contentTypes.add(part.type);
+            }
+          }
+        }
+      }
+      if (Array.isArray(node.prompts)) {
+        promptCount += node.prompts.length;
+        promptVia.add(node.type === 'snapshot' ? 'snapshot.prompts' : 'prompts');
+      }
+    });
+  }
+  return {
+    frames: Object.fromEntries([...frameCounts.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
+    methods: [...methods].sort(),
+    tools: Object.fromEntries([...tools.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))),
+    models: { count: modelCount, compatKeys: [...compatKeys].sort(), valuesDropped: true },
+    contentTypes: [...contentTypes].sort(),
+    prompts: { count: promptCount, via: [...promptVia].sort() },
+    // 双端投影的 kind 序列来自 summary 而非 wire；wire 侧 census 不臆造。
+    remote: [],
+    frames_total: frames.length,
+  };
+}
+
+function listDiff(before, after) {
+  const beforeSet = new Set(before);
+  const afterSet = new Set(after);
+  return {
+    added: after.filter((item) => !beforeSet.has(item)),
+    removed: before.filter((item) => !afterSet.has(item)),
+  };
+}
+
+/** census 结构 diff：只报结构变化，丢内容值。 */
+export function diffCensus(before, after) {
+  const frameKeys = new Set([...Object.keys(before.frames), ...Object.keys(after.frames)]);
+  const frames = { added: [], removed: [], changed: [] };
+  for (const key of [...frameKeys].sort()) {
+    const left = before.frames[key] ?? 0;
+    const right = after.frames[key] ?? 0;
+    if (left === right) continue;
+    if (left === 0) frames.added.push(key);
+    else if (right === 0) frames.removed.push(key);
+    else frames.changed.push({ label: key, before: left, after: right });
+  }
+  const toolKeys = new Set([...Object.keys(before.tools), ...Object.keys(after.tools)]);
+  const tools = { added: [], removed: [], changed: [] };
+  for (const key of [...toolKeys].sort()) {
+    const left = before.tools[key];
+    const right = after.tools[key];
+    if (left === undefined) tools.added.push(key);
+    else if (right === undefined) tools.removed.push(key);
+    else if (
+      left.hasPath !== right.hasPath ||
+      left.paramKeys.length !== right.paramKeys.length ||
+      left.paramKeys.some((param, index) => param !== right.paramKeys[index])
+    ) {
+      tools.changed.push({ name: key, before: left.paramKeys, after: right.paramKeys });
+    }
+  }
+  const result = {
+    frames,
+    methods: listDiff(before.methods, after.methods),
+    tools,
+    models: {
+      countChanged: before.models.count !== after.models.count,
+      before: before.models.count,
+      after: after.models.count,
+      compatKeys: listDiff(before.models.compatKeys, after.models.compatKeys),
+    },
+    contentTypes: listDiff(before.contentTypes, after.contentTypes),
+    prompts: {
+      countChanged: before.prompts.count !== after.prompts.count,
+      before: before.prompts.count,
+      after: after.prompts.count,
+      via: listDiff(before.prompts.via, after.prompts.via),
+    },
+    remote: listDiff(before.remote, after.remote),
+    framesTotalChanged: before.frames_total !== after.frames_total,
+  };
+  const changed =
+    frames.added.length > 0 ||
+    frames.removed.length > 0 ||
+    frames.changed.length > 0 ||
+    result.methods.added.length > 0 ||
+    result.methods.removed.length > 0 ||
+    tools.added.length > 0 ||
+    tools.removed.length > 0 ||
+    tools.changed.length > 0 ||
+    result.models.countChanged ||
+    result.models.compatKeys.added.length > 0 ||
+    result.models.compatKeys.removed.length > 0 ||
+    result.contentTypes.added.length > 0 ||
+    result.contentTypes.removed.length > 0 ||
+    result.prompts.countChanged ||
+    result.prompts.via.added.length > 0 ||
+    result.prompts.via.removed.length > 0 ||
+    result.remote.added.length > 0 ||
+    result.remote.removed.length > 0 ||
+    result.framesTotalChanged;
+  return { ...result, changed };
+}
+
+/** 语义源分栏：派生面只“参见”，不计入结构判定。 */
+function bySource(frames) {
+  const counters = { tools: 0, interaction: 0, messages: 0, prompts: 0, remote: 0, catalog: 0, frames: 0 };
+  for (const frame of frames) {
+    for (const change of frame.changes) {
+      if (change.change === 'label-changed') {
+        counters.interaction += 1;
+        continue;
+      }
+      const path = change.path ?? '';
+      if (path.includes('dumpTools') || path.includes('.tools') || path.includes('tool')) {
+        counters.tools += 1;
+      } else if (path.includes('estension_ui') || path.includes('extension_ui') || path.includes('options')) {
+        counters.interaction += 1;
+      } else if (path.includes('messages') || path.includes('message')) {
+        counters.messages += 1;
+      } else if (path.includes('prompts')) {
+        counters.prompts += 1;
+      } else if (path.includes('models')) {
+        counters.catalog += 1;
+      } else {
+        counters.frames += 1;
+      }
+    }
+  }
+  return counters;
+}
+
 export function formatMarkdown(report) {
+  const verdict = report.verdict ?? classify(report);
   const lines = [
     '# 引擎 wire 结构差异',
     '',
@@ -194,14 +559,22 @@ export function formatMarkdown(report) {
     `- new: \`${report.newPath}\``,
     `- 旧帧 ${report.oldFrames} / 新帧 ${report.newFrames}（跳过坏行 ${report.skipped}）`,
     `- 汇总：新增 ${report.summary.added} / 删除 ${report.summary.removed} / 类型变化 ${report.summary['type-changed']} / 疑似搬家 ${report.summary.moved}`,
+    `- 分类：结构 ${report.summary.structural} / 仅值 ${report.summary['value-only']} / 判定 ${verdict}`,
+    ...(verdict === 'INCONCLUSIVE'
+      ? ['- 判定不可用：存在坏行或没有可比帧（证据不完整），不得据此下结论。']
+      : []),
     '',
   ];
   if (report.frames.length === 0) {
     lines.push('结构一致：未发现字段新增、删除或类型变化。');
+    if (report.summary['value-only'] > 0) {
+      lines.push(`另有 ${report.summary['value-only']} 处仅值差异（脱敏占位符/计数变化，不构成结构破坏）。`);
+    }
     return lines.join('\n');
   }
   for (const frame of report.frames) {
-    lines.push(`## ${frame.label}`, '', '| 变化 | 路径 | 旧 | 新 |', '| --- | --- | --- | --- |');
+    const from = frame.labelFrom === undefined ? '' : `（原 ${frame.labelFrom}）`;
+    lines.push(`## ${frame.label}${from}`, '', '| 变化 | 路径 | 旧 | 新 |', '| --- | --- | --- | --- |');
     for (const change of frame.changes) {
       const moved = change.movedFrom === undefined ? '' : `（疑似从 ${change.movedFrom} 搬来）`;
       lines.push(
@@ -213,29 +586,69 @@ export function formatMarkdown(report) {
   return lines.join('\n');
 }
 
+/**
+ * 可复用判定：doctor 等消费方直接拿 report 判级，不要在别处再写一份。
+ * BLOCKING = 结构破坏（增删字段/类型变化/typed-dispatch method 变化）；
+ * REVIEW = 只有值变化或疑似搬家；CLEAN = 无任何差异。
+ */
+export function classify(report) {
+  // 证据不完整（坏行/无可比帧）优先于任何结论：INCONCLUSIVE 会阻断，不得降级。
+  if (Number(report?.skipped ?? 0) > 0) return 'INCONCLUSIVE';
+  if (Number(report?.oldFrames ?? 0) + Number(report?.newFrames ?? 0) === 0) return 'INCONCLUSIVE';
+  const summary = report?.summary ?? {};
+  const moved = Number(summary.moved ?? 0);
+  const structural =
+    summary.structural !== undefined
+      ? Number(summary.structural)
+      : Number(summary.added ?? 0) +
+        Number(summary.removed ?? 0) +
+        Number(summary['type-changed'] ?? 0) +
+        Number(summary['label-changed'] ?? 0);
+  if (structural > 0) return 'BLOCKING';
+  // CLEAN 只允许「逐字节一致」：解析后值相同但字节不同（格式/顺序差异）仍归 REVIEW。
+  if (report?.byteIdentical === true) return 'CLEAN';
+  if (Number(summary['value-only'] ?? 0) > 0 || moved > 0) return 'REVIEW';
+  return report?.byteIdentical === false ? 'REVIEW' : 'CLEAN';
+}
+
 export function buildReport(oldInput, newInput) {
   const oldPath = resolveWire(oldInput);
   const newPath = resolveWire(newInput);
+  const oldBytes = readFileSync(oldPath);
+  const newBytes = readFileSync(newPath);
   const oldWire = readWireFrames(oldPath);
   const newWire = readWireFrames(newPath);
-  const frames = diffStructures(buildStructure(oldWire.frames), buildStructure(newWire.frames));
-  return {
+  const oldStructure = buildStructure(oldWire.frames);
+  const newStructure = buildStructure(newWire.frames);
+  const frames = diffStructures(oldStructure, newStructure);
+  const valueOnly = countValueChanges(
+    oldStructure,
+    newStructure,
+    buildValueIndex(oldWire.frames),
+    buildValueIndex(newWire.frames),
+  );
+  const report = {
     oldPath,
     newPath,
     oldFrames: oldWire.frames.length,
     newFrames: newWire.frames.length,
     skipped: oldWire.skipped + newWire.skipped,
-    summary: summarize(frames),
+    byteIdentical: oldBytes.equals(newBytes),
+    summary: summarize(frames, valueOnly),
     frames,
   };
+  // verdict 必须在字面量里出现，消费方/类型检查才看得到（动态挂属性会丢类型）。
+  return { ...report, verdict: classify(report) };
 }
 
 export function parseArgs(argv) {
-  const args = { json: false, failOnChange: false, old: undefined, new: undefined };
+  const args = { json: false, failOnVerdict: false, selftest: false, classify: false, old: undefined, new: undefined };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     if (flag === '--json') args.json = true;
-    else if (flag === '--fail-on-change') args.failOnChange = true;
+    else if (flag === '--fail-on-verdict') args.failOnVerdict = true;
+    else if (flag === '--selftest') args.selftest = true;
+    else if (flag === '--classify') args.classify = true;
     else if (flag === '--old' || flag === '--new') {
       const value = argv[++i];
       if (value === undefined) throw new Error(`${flag} 缺少路径`);
@@ -246,6 +659,146 @@ export function parseArgs(argv) {
   return args;
 }
 
+/** 供 --classify 与 doctor 复用的分栏报告。 */
+export function buildClassification(oldInput, newInput) {
+  const report = buildReport(oldInput, newInput);
+  const oldWire = readWireFrames(resolveWire(oldInput));
+  const newWire = readWireFrames(resolveWire(newInput));
+  const censusDiff = diffCensus(census(oldWire.frames), census(newWire.frames));
+  const global = {
+    structural: report.summary.structural,
+    'value-only': report.summary['value-only'],
+    verdict: report.verdict,
+    frames: report.frames.length,
+    byteIdentical: report.byteIdentical,
+  };
+  return {
+    global,
+    scenario: {
+      oldFrames: report.oldFrames,
+      newFrames: report.newFrames,
+      skipped: report.skipped,
+      changedFrames: report.frames.length,
+    },
+    bySource: bySource(report.frames),
+    censusDiff,
+    variance: {
+      // 值差只在「同结构路径」上计数；单跑不得据此下归因结论。
+      valueOnly: report.summary['value-only'],
+      moved: report.summary.moved,
+      note: '单次录制只能说明这次与基线不同，不能归因版本；需 n>=2 才能下 diff 结论。',
+    },
+    verdict: report.verdict,
+  };
+}
+
+function tempWire(content) {
+  const dir = mkdtempSync(join(tmpdir(), 'wire-diff-selftest-'));
+  const file = join(dir, 'wire.jsonl');
+  writeFileSync(file, content);
+  return { dir, file };
+}
+
+function assertSelftest(condition, message) {
+  if (!condition) throw new Error(`selftest 失败：${message}`);
+}
+
+/**
+ * 反例自检（不依赖真实夹具/引擎）：证明「结构/仅值」判据真的会红。
+ * 每个用例都对应一次实测假阴性（数组顺序、重复、method 去标签、疑似搬家抵扣）。
+ */
+export function runSelftest() {
+  const dirs = [];
+  try {
+    const make = (payloads) => {
+      const { dir, file } = tempWire(payloads.map((p) => `${JSON.stringify(p)}\n`).join(''));
+      dirs.push(dir);
+      return file;
+    };
+    const select = (options, method = 'select') => ({
+      channel: 'rpc',
+      direction: 'in',
+      payload: { type: 'extension_ui_request', method, title: 'pick', options },
+    });
+
+    const order = buildReport(
+      make([select(['A', 'B'])]),
+      make([select(['B', 'A'])]),
+    );
+    assertSelftest(order.summary['value-only'] >= 1, '数组顺序变化必须计入仅值');
+    assertSelftest(order.verdict === 'REVIEW', `数组顺序变化应 REVIEW，实际 ${order.verdict}`);
+
+    const duplicate = buildReport(
+      make([select(['A', 'B'])]),
+      make([select(['A', 'A', 'B'])]),
+    );
+    assertSelftest(duplicate.summary['value-only'] >= 1, '数组重复元素必须计入仅值');
+
+    const dropped = buildReport(
+      make([select(['A', 'B'])]),
+      make([select(['A'])]),
+    );
+    assertSelftest(dropped.summary['value-only'] >= 1, '数组删元素必须计入仅值');
+
+    const method = buildReport(
+      make([select(['A'], 'ask')]),
+      make([select(['A'], 'select')]),
+    );
+    assertSelftest(method.summary['label-changed'] === 1, 'ask→select 必须恰好 1 条 label 差');
+    assertSelftest(method.verdict === 'BLOCKING', `method 变化应 BLOCKING，实际 ${method.verdict}`);
+
+    const movedDeletion = buildReport(
+      make([{ channel: 'rpc', direction: 'in', payload: { type: 'x', payload: { id: 'a', keep: 1 } } }]),
+      make([{ channel: 'rpc', direction: 'in', payload: { type: 'x', payload: { keep: 1 }, meta: { id: 'b' } } }]),
+    );
+    assertSelftest(movedDeletion.summary.structural > 0, '同名字段换层不得抵扣结构删除');
+    assertSelftest(movedDeletion.verdict === 'BLOCKING', `真实结构删除应 BLOCKING，实际 ${movedDeletion.verdict}`);
+
+    const multi = buildReport(
+      make([{ channel: 'rpc', direction: 'in', payload: { type: 't', x: { model: 'k3' } } }]),
+      make([
+        {
+          channel: 'rpc',
+          direction: 'in',
+          payload: { type: 't', a: { model: 'k3' }, b: { model: 'k3' } },
+        },
+      ]),
+    );
+    assertSelftest(multi.summary.structural > 0, '同一叶子搬到多处不得把新增分支抵扣成 0');
+    assertSelftest(multi.verdict === 'BLOCKING', `新增分支应 BLOCKING，实际 ${multi.verdict}`);
+
+    const identical = buildReport(make([select(['A'])]), make([select(['A'])]));
+    assertSelftest(identical.verdict === 'CLEAN', `逐字节一致应 CLEAN，实际 ${identical.verdict}`);
+
+    const dirty = buildReport(
+      make([select(['A'])]),
+      (() => {
+        const { dir, file } = tempWire(`${JSON.stringify(select(['A']))}\nnot-json\n`);
+        dirs.push(dir);
+        return file;
+      })(),
+    );
+    assertSelftest(dirty.verdict === 'INCONCLUSIVE', `坏行应 INCONCLUSIVE，实际 ${dirty.verdict}`);
+
+    const causality = classifyCausality({ structural: false, censusChanged: true });
+    assertSelftest(causality === 'runtime-only', `schema 平 + 运行期变应 runtime-only，实际 ${causality}`);
+    return true;
+  } finally {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * 因果归因（供 S1 protocol-diff 复用）：结构变化 = 版本可解释；结构平但运行期
+ * census 变了 = 只能归因运行期（防「schema 假绿」）。
+ */
+export function classifyCausality({ structural, censusChanged }) {
+  if (structural && censusChanged) return 'version-and-runtime';
+  if (structural) return 'version-caused';
+  if (censusChanged) return 'runtime-only';
+  return 'none';
+}
+
 function main() {
   let args;
   try {
@@ -254,20 +807,38 @@ function main() {
     console.error(`${SCRIPT}: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(2);
   }
+  if (args.selftest) {
+    try {
+      runSelftest();
+      console.log(`${SCRIPT}: selftest 通过`);
+      process.exit(0);
+    } catch (err) {
+      console.error(`${SCRIPT}: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  }
   if (args.help || args.old === undefined || args.new === undefined) {
-    console.log(`用法：node ${SCRIPT} --old <wire.jsonl|dir> --new <wire.jsonl|dir> [--json] [--fail-on-change]`);
+    console.log(
+      `用法：node ${SCRIPT} --old <wire.jsonl|dir> --new <wire.jsonl|dir> [--json] [--classify] [--fail-on-verdict]\n` +
+        '  --fail-on-verdict  判定 BLOCKING / INCONCLUSIVE 时退出 1；REVIEW / CLEAN 退出 0\n' +
+        '  --classify         输出 global/scenario/bySource/censusDiff/variance 分栏\n' +
+        '  --selftest         反例自检（不需要真实夹具）',
+    );
     process.exit(args.help ? 0 : 2);
   }
   let report;
   try {
-    report = buildReport(args.old, args.new);
+    report = args.classify ? buildClassification(args.old, args.new) : buildReport(args.old, args.new);
   } catch (err) {
     console.error(`${SCRIPT}: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(2);
   }
-  console.log(args.json ? JSON.stringify(report, null, 2) : formatMarkdown(report));
-  const changed = report.frames.length > 0;
-  process.exit(args.failOnChange && changed ? 1 : 0);
+  // --classify 的分栏报告没有 summary/oldPath 等 markdown 需要的字段：
+  // 强制 JSON 输出（否则 formatMarkdown 会在读 report.summary 时崩）。
+  console.log(args.classify || args.json ? JSON.stringify(report, null, 2) : formatMarkdown(report));
+  const verdict = report.verdict ?? classify(report);
+  const fail = args.failOnVerdict && (verdict === 'BLOCKING' || verdict === 'INCONCLUSIVE');
+  process.exit(fail ? 1 : 0);
 }
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname)) {

@@ -1,0 +1,266 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import {
+  appendLedger,
+  evidenceSha256,
+  generateLedgerFromFixtures,
+  listArchivedEvidence,
+  listEvidenceScenarios,
+  promote,
+  readLedger,
+  runSelftest,
+  writeLedger,
+} from './engine-evidence.mjs';
+
+let temp: string;
+
+function fixture(
+  root: string,
+  engine: string,
+  scenario: string,
+  options: {
+    version?: string;
+    provenance?: string;
+    source?: string;
+    expected?: string;
+    wire?: string;
+  } = {},
+): string {
+  const dir = join(root, engine, scenario);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'wire.jsonl'), options.wire ?? `{"frame":"${scenario}"}\n`);
+  writeFileSync(join(dir, 'expected.json'), options.expected ?? '{"ok":true}\n');
+  writeFileSync(
+    join(dir, 'snapshot.json'),
+    `${JSON.stringify(
+      {
+        description: 'evidence test fixture',
+        engineVersion: options.version ?? '1.0.0',
+        ...(options.provenance === undefined ? {} : { engineVersionSource: options.provenance }),
+        protocolGen: 'demo.v1',
+        source: options.source ?? 'recorded',
+        normalizer: 'demo',
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  return dir;
+}
+
+function ledgerFile(): string {
+  const path = join(temp, 'ledger.json');
+  writeLedger({ version: 1, entries: [] }, path);
+  return path;
+}
+
+beforeEach(() => {
+  temp = mkdtempSync(join(tmpdir(), 'engine-evidence-test-'));
+});
+
+afterEach(() => {
+  rmSync(temp, { recursive: true, force: true });
+});
+
+describe('evidenceSha256 三件套身份', () => {
+  it('覆盖 wire / expected / snapshot：改任一字节都变', () => {
+    const root = join(temp, 'root');
+    fixture(root, 'demo', 'turn');
+    const base = evidenceSha256('demo', ['turn'], root);
+
+    writeFileSync(join(root, 'demo', 'turn', 'wire.jsonl'), '{"frame":"changed"}\n');
+    expect(evidenceSha256('demo', ['turn'], root)).not.toBe(base);
+
+    fixture(root, 'demo', 'turn', { expected: '{"ok":false}\n' });
+    const afterExpected = evidenceSha256('demo', ['turn'], root);
+    expect(afterExpected).not.toBe(base);
+
+    fixture(root, 'demo', 'turn', { expected: '{"ok":false}\n' });
+    const metaPath = join(root, 'demo', 'turn', 'snapshot.json');
+    const meta = JSON.parse(readFileSync(metaPath, 'utf8'));
+    writeFileSync(metaPath, `${JSON.stringify({ ...meta, description: 'tampered' }, null, 2)}\n`);
+    expect(evidenceSha256('demo', ['turn'], root)).not.toBe(afterExpected);
+  });
+
+  it('场景名升序：顺序不同但集合相同 → sha 相同（与场景枚举顺序解耦）', () => {
+    const root = join(temp, 'root');
+    fixture(root, 'demo', 'a');
+    fixture(root, 'demo', 'b');
+    expect(evidenceSha256('demo', ['b', 'a'], root)).toBe(evidenceSha256('demo', ['a', 'b'], root));
+  });
+});
+
+describe('promote 唯一合法路径', () => {
+  it('校验 verdict/sha/probe → 归档旧 live → 写新 live → 台账 live 条目', () => {
+    const candidateRoot = join(temp, 'candidate');
+    const liveRoot = join(temp, 'live');
+    const archiveRoot = join(temp, 'archive');
+    const ledgerPath = ledgerFile();
+    fixture(liveRoot, 'demo', 'turn', { version: '1.0.0', provenance: 'probe' });
+    fixture(candidateRoot, 'demo', 'turn', { version: '2.0.0', provenance: 'probe' });
+    const sha = evidenceSha256('demo', ['turn'], candidateRoot);
+
+    const result = promote({
+      candidateRoot,
+      liveRoot,
+      archiveRoot,
+      engine: 'demo',
+      verdict: { blocking: [], evidenceSha256: sha, anomalies: [] },
+      ledgerPath,
+    });
+    expect(result.archived).toEqual([
+      expect.objectContaining({ scenario: 'turn', version: '1.0.0' }),
+    ]);
+    expect(readFileSync(join(liveRoot, 'demo', 'turn', 'wire.jsonl'), 'utf8')).toContain('turn');
+    expect(readLedger(ledgerPath).entries).toHaveLength(1);
+    expect(readLedger(ledgerPath).entries[0]).toMatchObject({
+      engine: 'demo',
+      version: '2.0.0',
+      evidenceSha256: sha,
+      engineVersionSource: 'probe',
+      evidenceStatus: 'live',
+    });
+    expect(result.manifestLine).toContain("demo: ['2.0.0']");
+
+    // 归档层级独立：live 场景枚举看不到归档（归档不在 <engine>/ 下）。
+    expect(listEvidenceScenarios(liveRoot, 'demo')).toEqual(['turn']);
+    const archived = listArchivedEvidence(archiveRoot);
+    expect(archived).toHaveLength(1);
+    expect(archived[0]).toMatchObject({ engine: 'demo', version: '1.0.0', scenario: 'turn' });
+  });
+
+  it('拒绝：无 verdict / blocking 非空 / sha 不一致 / flag 来源 / 非 recorded', () => {
+    const candidateRoot = join(temp, 'candidate');
+    const liveRoot = join(temp, 'live');
+    fixture(candidateRoot, 'demo', 'turn', { provenance: 'probe' });
+    const ledgerPath = ledgerFile();
+    const base = { candidateRoot, liveRoot, engine: 'demo', ledgerPath };
+
+    expect(() => promote({ ...base, verdict: undefined as never })).toThrow(/需要 verdict/);
+    expect(() => promote({ ...base, verdict: { blocking: ['x'] } })).toThrow(/blocking 非空/);
+    expect(() =>
+      promote({ ...base, verdict: { blocking: [], evidenceSha256: '0'.repeat(64) } }),
+    ).toThrow(/evidenceSha256/);
+
+    const flagRoot = join(temp, 'flag');
+    fixture(flagRoot, 'demo', 'turn', { provenance: 'flag' });
+    expect(() =>
+      promote({ ...base, candidateRoot: flagRoot, verdict: { blocking: [] } }),
+    ).toThrow(/只有 probe/);
+
+    const legacyRoot = join(temp, 'legacy');
+    fixture(legacyRoot, 'demo', 'turn', { provenance: undefined });
+    expect(() =>
+      promote({ ...base, candidateRoot: legacyRoot, verdict: { blocking: [] } }),
+    ).toThrow(/只有 probe/);
+
+    const syntheticRoot = join(temp, 'synthetic');
+    fixture(syntheticRoot, 'demo', 'turn', { provenance: 'probe', source: 'synthetic' });
+    expect(() =>
+      promote({ ...base, candidateRoot: syntheticRoot, verdict: { blocking: [] } }),
+    ).toThrow(/只有 recorded/);
+  });
+
+  it('拒绝：候选根不存在 / 无场景', () => {
+    const ledgerPath = ledgerFile();
+    expect(() =>
+      promote({
+        candidateRoot: join(temp, 'nope'),
+        liveRoot: join(temp, 'live'),
+        engine: 'demo',
+        verdict: { blocking: [] },
+        ledgerPath,
+      }),
+    ).toThrow(/候选根不存在/);
+    const empty = join(temp, 'empty');
+    mkdirSync(join(empty, 'demo'), { recursive: true });
+    expect(() =>
+      promote({
+        candidateRoot: empty,
+        liveRoot: join(temp, 'live'),
+        engine: 'demo',
+        verdict: { blocking: [] },
+        ledgerPath,
+      }),
+    ).toThrow(/没有 demo 的录制场景/);
+  });
+
+  it('台账按 (engine, version) 幂等；重复 append 不新增，变更则旧条目转 superseded', () => {
+    const ledgerPath = ledgerFile();
+    const entry = {
+      engine: 'demo',
+      version: '1.0.0',
+      scenarios: ['turn'],
+      evidenceSha256: 'a'.repeat(64),
+      engineVersionSource: 'probe',
+      evidenceStatus: 'live',
+    };
+    appendLedger(entry, ledgerPath);
+    appendLedger(entry, ledgerPath);
+    expect(readLedger(ledgerPath).entries).toHaveLength(1);
+
+    appendLedger({ ...entry, evidenceSha256: 'b'.repeat(64) }, ledgerPath);
+    const entries = readLedger(ledgerPath).entries;
+    expect(entries).toHaveLength(2);
+    expect(entries.filter((item: { evidenceStatus?: string }) => item.evidenceStatus === 'live')).toHaveLength(1);
+    expect(entries.find((item: { evidenceStatus?: string }) => item.evidenceStatus === 'superseded')?.evidenceSha256).toBe(
+      'a'.repeat(64),
+    );
+  });
+});
+
+describe('台账与派生', () => {
+  it('readLedger：缺文件 / 非法 version / 缺 sha / 空 scenarios 都抛错', () => {
+    expect(() => readLedger(join(temp, 'missing.json'))).toThrow(/缺少认证台账/);
+    const path = join(temp, 'bad.json');
+    writeFileSync(path, JSON.stringify({ version: 2, entries: [] }));
+    expect(() => readLedger(path)).toThrow(/version 必须是 1/);
+    writeFileSync(
+      path,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          { engine: 'demo', version: '1', scenarios: ['turn'], engineVersionSource: 'probe' },
+        ],
+      }),
+    );
+    expect(() => readLedger(path)).toThrow(/缺 evidenceSha256/);
+    writeFileSync(
+      path,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          { engine: 'demo', version: '1', scenarios: [], evidenceSha256: 'a'.repeat(64) },
+        ],
+      }),
+    );
+    expect(() => readLedger(path)).toThrow(/scenarios/);
+  });
+
+  it('由夹具派生台账：legacy 旧夹具如实标 legacy-unknown，omp 18.14.0 显式 anomaly', () => {
+    const root = join(temp, 'fixtures');
+    fixture(root, 'demo', 'a', { version: '1.0.0' });
+    fixture(root, 'demo', 'b', { version: '1.0.0' });
+    fixture(root, 'omp', 'basic-turn', { version: '18.14.0', provenance: undefined });
+    const generated = generateLedgerFromFixtures(root);
+    const demo = generated.entries.find((entry) => entry.engine === 'demo');
+    expect(demo).toMatchObject({
+      version: '1.0.0',
+      scenarios: ['a', 'b'],
+      engineVersionSource: 'legacy-unknown',
+      evidenceStatus: 'live',
+    });
+    expect(demo!.evidenceSha256).toBe(evidenceSha256('demo', ['a', 'b'], root));
+    expect(
+      generated.entries.find((entry) => entry.engine === 'omp')?.anomalies,
+    ).toEqual(['approval-options-tokenized']);
+  });
+
+  it('--selftest 通过（mkdtemp 内，不触碰 test/snapshots）', () => {
+    expect(runSelftest()).toBe(true);
+  });
+});

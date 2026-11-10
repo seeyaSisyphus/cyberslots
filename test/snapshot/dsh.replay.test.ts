@@ -157,8 +157,11 @@ describe(`dsh 适配器会话回放（${scenarios.length} 个场景）`, () => {
         writeExpected(ref, result.actual);
         return;
       }
-      expect(result.diff, `${scenario} 归一化结果与期望不符：\n${result.diff}`).toBe('');
-      expect(result.ok).toBe(true);
+      // eval：候选证据通常没有 expected.json —— 跳过逐字节比对，其余不变量照跑。
+      if (mode !== 'eval') {
+        expect(result.diff, `${scenario} 归一化结果与期望不符：\n${result.diff}`).toBe('');
+        expect(result.ok).toBe(true);
+      }
 
       const events = normalizedEventsOf(result.actual);
       if (scenario === 'approval') {

@@ -1,0 +1,216 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import {
+  ASK_UI_REQUEST_COUNTEREXAMPLE,
+  ENGINE_PROTOCOL_ROOTS,
+  UNSUPPORTED_PROTOCOL_ENGINES,
+  buildProtocolReport,
+  classifyCausality,
+  diffJsonSchema,
+  diffTextBlob,
+  parseArgs,
+  stripSchemaText,
+} from './engine-protocol-diff.mjs';
+
+const dirs: string[] = [];
+
+function dir(): string {
+  const path = mkdtempSync(join(tmpdir(), 'protocol-diff-'));
+  dirs.push(path);
+  return path;
+}
+
+afterEach(() => {
+  for (const path of dirs.splice(0)) rmSync(path, { recursive: true, force: true });
+});
+
+const schema = (overrides: Record<string, unknown> = {}): any => ({
+  type: 'object',
+  $defs: {
+    AskUiRequest: {
+      type: 'object',
+      required: ['a', 'b'],
+      properties: {
+        a: { type: 'string' },
+        b: { type: 'number' },
+      },
+    },
+  },
+  ...overrides,
+});
+
+describe('engine-protocol-diff 结构判据（S1）', () => {
+  it('只改 description/title/examples → structural=false（文本不得当结构）', () => {
+    const before = schema();
+    const after = schema({
+      $defs: {
+        AskUiRequest: {
+          type: 'object',
+          required: ['a', 'b'],
+          description: 'rewritten words',
+          properties: {
+            a: { type: 'string', description: 'new words', examples: ['x'] },
+            b: { type: 'number', title: 'renamed title' },
+          },
+        },
+      },
+    });
+    const diff = diffJsonSchema(before, after);
+    expect(diff.structural).toBe(false);
+    expect(diff.schemaDelta.requiredRemoved).toEqual([]);
+    expect(diff.schemaDelta.propertiesAdded).toEqual([]);
+  });
+
+  it('删除 required 项 → structural=true 且命中 requiredRemoved', () => {
+    const after = schema();
+    after.$defs.AskUiRequest.required = ['a'];
+    const diff = diffJsonSchema(schema(), after);
+    expect(diff.structural).toBe(true);
+    expect(diff.schemaDelta.requiredRemoved).toEqual(['$defs.AskUiRequest.required:b']);
+  });
+
+  it('新增 required / 属性 / 类型变化都命中对应 delta', () => {
+    const added = schema();
+    added.$defs.AskUiRequest.required = ['a', 'b', 'c'];
+    expect(diffJsonSchema(schema(), added).schemaDelta.requiredAdded).toEqual([
+      '$defs.AskUiRequest.required:c',
+    ]);
+
+    const propertyAdded = schema();
+    propertyAdded.$defs.AskUiRequest.properties.c = { type: 'boolean' };
+    const propertyDiff = diffJsonSchema(schema(), propertyAdded);
+    expect(propertyDiff.structural).toBe(true);
+    expect(propertyDiff.schemaDelta.propertiesAdded).toContain(
+      '$defs.AskUiRequest.properties.c',
+    );
+
+    const typed = schema();
+    typed.$defs.AskUiRequest.properties.a.type = 'number';
+    const typeDiff = diffJsonSchema(schema(), typed);
+    expect(typeDiff.structural).toBe(true);
+    expect(typeDiff.schemaDelta.typeChanged).toHaveLength(1);
+  });
+
+  it('$defs 增删计数', () => {
+    const added = schema();
+    added.$defs.Extra = { type: 'object' };
+    expect(diffJsonSchema({ type: 'object', $defs: {} }, added).schemaDelta.defsAdded).toBe(2);
+
+    const removed = schema();
+    removed.$defs = {};
+    expect(diffJsonSchema(schema(), removed).schemaDelta.defsRemoved).toBe(1);
+    expect(diffJsonSchema(schema(), removed).structural).toBe(true);
+  });
+
+  it('stripSchemaText 递归剥文本字段（含 examples 数组）', () => {
+    expect(
+      stripSchemaText({
+        description: 'x',
+        title: 'y',
+        examples: [1],
+        properties: { a: { description: 'z', type: 'string' } },
+      }),
+    ).toEqual({ properties: { a: { type: 'string' } } });
+  });
+
+  it('TS blob：只报逐字节相同与变更行数', () => {
+    expect(diffTextBlob('a\nb\n', 'a\nb\n')).toEqual({ identical: true, changedLines: 0 });
+    expect(diffTextBlob('a\nb\n', 'a\nc\n')).toEqual({ identical: false, changedLines: 1 });
+    expect(diffTextBlob('a\n', 'a\nb\n').changedLines).toBe(1);
+  });
+
+  it('报告自带 notSufficient:true 与 AskUiRequest 反例指针', () => {
+    const report = buildProtocolReport({
+      engine: 'omp',
+      from: 'v18.14.0',
+      to: 'v18.18.6',
+      files: [
+        {
+          path: 'rpc-wire.schema.json',
+          kind: 'json',
+          status: 'changed',
+          oldContent: JSON.stringify(schema()),
+          newContent: JSON.stringify(schema()),
+        },
+      ],
+    });
+    expect(report.notSufficient).toBe(true);
+    expect(report.counterexample).toBe(ASK_UI_REQUEST_COUNTEREXAMPLE);
+    expect(report.counterexample).toContain('AskUiRequest');
+    // 结构相同时也不能推出“无影响”：supported 仍为 true，但结论只到「不是版本导致」。
+    expect(report.structural).toBe(false);
+  });
+
+  it('classifyCausality：schema 平 + 运行期变必须是 runtime-only（不得 none）', () => {
+    expect(classifyCausality({ structural: false, censusChanged: true })).toBe('runtime-only');
+    expect(classifyCausality({ structural: true, censusChanged: true })).toBe('version-and-runtime');
+    expect(classifyCausality({ structural: true, censusChanged: false })).toBe('version-caused');
+    expect(classifyCausality({ structural: false, censusChanged: false })).toBe('none');
+  });
+
+  it('只声明根：kimi/omp/codex；其余引擎显式 unsupported', () => {
+    expect(Object.keys(ENGINE_PROTOCOL_ROOTS).sort()).toEqual(['codex', 'kimi', 'omp']);
+    for (const [engine, declaration] of Object.entries(ENGINE_PROTOCOL_ROOTS)) {
+      expect(declaration.roots.length, `${engine} 未声明协议产物根`).toBeGreaterThan(0);
+      expect(declaration.repo).toBeTruthy();
+    }
+    for (const engine of ['opencode', 'pi', 'dsh']) {
+      expect((UNSUPPORTED_PROTOCOL_ENGINES as Record<string, string>)[engine]).toBeTruthy();
+    }
+  });
+
+  it('参数解析与错误分支', () => {
+    expect(
+      parseArgs(['--engine', 'kimi', '--from', 'a', '--to', 'b', '--engines-root', '/tmp/e']),
+    ).toMatchObject({ engine: 'kimi', from: 'a', to: 'b', enginesRoot: '/tmp/e' });
+    expect(() => parseArgs(['--engine'])).toThrow(/缺少值/);
+    expect(() => parseArgs(['--wat'])).toThrow(/未知参数/);
+  });
+});
+
+describe('engine-protocol-diff CLI', () => {
+  const script = join(process.cwd(), 'scripts', 'engine-protocol-diff.mjs');
+
+  it('--selftest 通过', () => {
+    const out = execFileSync(process.execPath, [script, '--selftest'], { encoding: 'utf8' });
+    expect(out).toContain('selftest 通过');
+  });
+
+  it('协议产物根不存在 → 非 0 且明示 unsupported（不得静默“无变化”）', () => {
+    let status = 0;
+    let stderr = '';
+    try {
+      execFileSync(
+        process.execPath,
+        [script, '--engine', 'kimi', '--from', 'a', '--to', 'b', '--engines-root', dir()],
+        { encoding: 'utf8', stdio: 'pipe' },
+      );
+    } catch (err) {
+      status = (err as { status?: number }).status ?? 0;
+      stderr = String((err as { stderr?: string }).stderr ?? '');
+    }
+    expect(status).not.toBe(0);
+    expect(stderr).toContain('unsupported');
+  });
+
+  it('未声明协议产物根的引擎 → 非 0 + unsupported', () => {
+    let status = 0;
+    let stderr = '';
+    try {
+      execFileSync(process.execPath, [script, '--engine', 'dsh', '--from', 'a', '--to', 'b'], {
+        encoding: 'utf8',
+        stdio: 'pipe',
+      });
+    } catch (err) {
+      status = (err as { status?: number }).status ?? 0;
+      stderr = String((err as { stderr?: string }).stderr ?? '');
+    }
+    expect(status).not.toBe(0);
+    expect(stderr).toContain('unsupported');
+  });
+});

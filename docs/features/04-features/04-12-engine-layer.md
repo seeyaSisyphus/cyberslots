@@ -535,6 +535,7 @@
 - **升级兼容门禁与认证闸口** → [04-343-engine-upgrade-conformance-and-certification-gate.md](04-343-engine-upgrade-conformance-and-certification-gate.md)：公开测试驱动、真实 wire 录制/回放（18 份 cassette）、`engine-wire-diff` 结构差异、`engine-doctor` 候选认证、认证清单与「一键只升已验证」、升级失败自动回滚、五道门禁接进 `ci-static`。
 - **运行时生命周期不变量与世代闸门** → [04-344-runtime-invariant-ledger-and-adapter-epoch.md](04-344-runtime-invariant-ledger-and-adapter-epoch.md)：单一 `turnInvariantLedger`（19 条规则、有界、fail-open）、`adapterEpoch` 事件世代闸门、销毁信号（本地 closed + `onSessionClosed`）、close 冲账、dispose 事件契约。
 - **P1 场景覆盖与出站接缝** → [04-345-engine-scenario-coverage-and-outbound-seams.md](04-345-engine-scenario-coverage-and-outbound-seams.md)：后台任务/看门狗/steer/模型热切/附件/压缩六场景公开管线；codex/claude 构造期 `createProcess` 接缝与出站断言。
+- **升级闭环 v2：可信判据 + 可核证据 + 钉版本执行（2026-11-11）** → [04-346-engine-upgrade-loop-evidence-and-certification.md](04-346-engine-upgrade-loop-evidence-and-certification.md)：三层真值（上游协议产物归因 / 运行时回放断言 / `expected` 审阅）、方差地板实测、`promote` 唯一写口与 probe 台账（认证只认 `probe` + 三件套 sha）、候选评估根注入与只读守卫、目标钉版本（≤ latest 的已认证）与装后闸、`engine-upgrade` skill（契约 543/544）。
 
 行为口诀：**「升级先录真报文，未认证不许升；换代先换闸，销毁结清账；场景认公开管线，不认私有字段」**。
 

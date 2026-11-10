@@ -8,7 +8,6 @@
     "tool.upsert",
     "permission.request",
     "permission.resolved",
-    "thinking.delta",
     "text.delta",
     "turn.ended"
   ],
@@ -66,14 +65,9 @@
     },
     {
       "status": "completed",
-      "text": "<text:length=122>",
+      "text": "<text:length=49>",
       "turnId": 1,
       "type": "tool.upsert"
-    },
-    {
-      "text": "<text:length=247>",
-      "turnId": 1,
-      "type": "thinking.delta"
     },
     {
       "text": "<text:length=16>",
@@ -87,12 +81,12 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 22400,
+        "cachedInputTokens": 22272,
         "contextMax": 1048576,
-        "contextUsed": 21205,
-        "inputTokens": 42156,
-        "outputTokens": 211,
-        "totalTokens": 42367
+        "contextUsed": 21109,
+        "inputTokens": 42061,
+        "outputTokens": 127,
+        "totalTokens": 42188
       }
     },
     {
@@ -104,7 +98,7 @@
     {
       "kind": "tool_call",
       "status": "completed",
-      "text": "<text:length=122>",
+      "text": "<text:length=49>",
       "toolKind": "other",
       "toolName": "<text:length=15>",
       "turnId": 1
@@ -136,7 +130,7 @@
   ],
   "remoteMessages": [
     {
-      "detail": "<text:length=122>",
+      "detail": "<text:length=49>",
       "kind": "tool_call",
       "status": "completed",
       "toolKind": "other",
@@ -153,12 +147,6 @@
         "opt_0_2",
         "skip"
       ],
-      "turnId": 1
-    },
-    {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=247>",
       "turnId": 1
     },
     {
@@ -200,8 +188,8 @@
     },
     "recorded": {
       "ops": {
-        "append": 60,
-        "frame.upsert": 130,
+        "append": 7,
+        "frame.upsert": 99,
         "interaction.upsert": 2,
         "marker.upsert": 2,
         "prompt.upsert": 3,
@@ -216,14 +204,14 @@
         "session.meta.updated": 1,
         "task.list": 1,
         "todo": 1,
-        "transcript.ops": 196,
+        "transcript.ops": 112,
         "transcript.reset": 1,
         "usage": 4
       }
     },
     "replayed": {
       "ops": {
-        "frame.upsert": 126,
+        "frame.upsert": 94,
         "interaction.upsert": 2,
         "marker.upsert": 2,
         "prompt.upsert": 3,
@@ -238,7 +226,7 @@
         "session.meta.updated": 1,
         "task.list": 1,
         "todo": 1,
-        "transcript.ops": 196,
+        "transcript.ops": 112,
         "transcript.reset": 1,
         "usage": 4
       }

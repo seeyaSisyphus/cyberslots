@@ -15,10 +15,19 @@
  * （wire 帧进来先经过它），也是唯一能在无密钥下完整回放的一层。整条链路需要真引擎
  * 子进程，那属于 e2e，不该进 PR 门禁。
  *
- * 三态控制（`CS_SNAPSHOT`）：
+ * 四态控制（`CS_SNAPSHOT`）：
  *   replay（默认）—— 回放并断言；CI 与本地都用这个
  *   record         —— 需要显式密钥/环境才写盘（见 assertRecordAllowed）
  *   refresh        —— 用当前实现重算 expected.json（**只在确认新行为正确后**使用）
+ *   eval           —— 候选 wire 评估：只跑驱动/不变量断言，**不写盘、不读期望做逐字节比对**
+ *
+ * 根解析（候选评估通道，Q1 / S4）：
+ *   显式 root 参数 > 环境变量 `CS_SNAPSHOT_ROOT`（**只在 eval 被解释**）> 基线根
+ *   `test/snapshots`。非 eval 模式下见到该变量（或旧的复数拼写
+ *   `CS_SNAPSHOTS_ROOT`）一律抛错：env 残留不得让一次普通 replay 悄悄改读候选夹具。
+ *   候选根是**只读**的：`record` / `refresh` 一律拒绝；写盘只经 `writeExpected`，
+ *   且 refresh 只允许写基线根（真晋级走 `scripts/engine-evidence.mjs` 的 promote）。
+ *   路径比较走 realpath，防止用指向基线根的 symlink 绕过只读判据。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -27,17 +36,111 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 /** `test/` 根（本文件位于 test/snapshot/）。 */
 export const TEST_ROOT = path.resolve(HERE, '..');
-/** `test/snapshots/` —— 录制夹具的宿主目录。 */
-export const SNAPSHOTS_ROOT = path.join(TEST_ROOT, 'snapshots');
+/** `test/snapshots/` —— **基线**录制夹具的宿主目录（冻结，不随环境变量变化）。 */
+export const BASELINE_SNAPSHOTS_ROOT = path.join(TEST_ROOT, 'snapshots');
+/** 兼容旧导入：基线根的同义常量（新代码请用 `BASELINE_SNAPSHOTS_ROOT` / `snapshotRoot()`）。 */
+export const SNAPSHOTS_ROOT = BASELINE_SNAPSHOTS_ROOT;
+
+/** 候选夹具根（只读）；只在 `CS_SNAPSHOT=eval` 被解释，其他模式见到即抛。 */
+export const SNAPSHOT_ROOT_ENV = 'CS_SNAPSHOT_ROOT';
+/** 规格里出现过的复数拼写：同样只在 eval 被解释，非 eval 见到也抛（避免两套语义并存）。 */
+export const SNAPSHOT_ROOT_ENV_ALIAS = 'CS_SNAPSHOTS_ROOT';
 
 /** 当前回放模式。 */
-export type SnapshotMode = 'replay' | 'record' | 'refresh';
+export type SnapshotMode = 'replay' | 'record' | 'refresh' | 'eval';
 
 /** 读取 `CS_SNAPSHOT`；非法值直接报错而不是静默退回 replay（静默会让 CI 悄悄不校验）。 */
 export function snapshotMode(): SnapshotMode {
   const raw = (process.env.CS_SNAPSHOT ?? 'replay').trim().toLowerCase();
-  if (raw === 'replay' || raw === 'record' || raw === 'refresh') return raw;
-  throw new Error(`CS_SNAPSHOT 只能是 replay / record / refresh，收到：${process.env.CS_SNAPSHOT}`);
+  if (raw === 'replay' || raw === 'record' || raw === 'refresh' || raw === 'eval') return raw;
+  throw new Error(
+    `CS_SNAPSHOT 只能是 replay / record / refresh / eval，收到：${process.env.CS_SNAPSHOT}`,
+  );
+}
+
+/**
+ * 解析当前夹具根：显式参数 > `CS_SNAPSHOT_ROOT` > 基线根。
+ *
+ * 环境变量必须是**绝对路径**且 resolve 后**不等于基线根**：
+ *   · 相对路径会被 CWD 悄悄改变指向（同一环境变量在不同启动目录读不同夹具）；
+ *   · 指向基线根则「候选根」与「基线根」重合，写盘守卫会以为在写候选而实际覆盖基线 ——
+ *     这种歧义必须响亮拒绝，而不是静默回落到基线。
+ */
+/**
+ * 路径归一：存在的路径走 realpath（解析 symlink），不存在的路径退回 resolve。
+ * 大小写不敏感文件系统（win32 / darwin 默认）额外做小写折叠，避免
+ * `TEST/SNAPSHOTS` 之类的变体绕过基线只读判据。
+ */
+function normalizeRoot(value: string): string {
+  const resolved = path.resolve(value);
+  let real = resolved;
+  try {
+    real = fs.realpathSync.native(resolved);
+  } catch {
+    try {
+      real = fs.realpathSync(resolved);
+    } catch {
+      real = resolved;
+    }
+  }
+  return process.platform === 'win32' || process.platform === 'darwin' ? real.toLowerCase() : real;
+}
+
+/** 两个根是否指向同一目录（realpath + 平台大小写归一）。 */
+function sameRoot(left: string, right: string): boolean {
+  return normalizeRoot(left) === normalizeRoot(right);
+}
+
+/** 环境变量里声明的候选根（两个拼写都认）；未声明返回 undefined。 */
+function envSnapshotRoot(): string | undefined {
+  const values = [SNAPSHOT_ROOT_ENV, SNAPSHOT_ROOT_ENV_ALIAS]
+    .map((name) => ({ name, value: process.env[name]?.trim() }))
+    .filter((entry): entry is { name: string; value: string } => !!entry.value);
+  if (values.length === 0) return undefined;
+  if (values.length > 1 && path.resolve(values[0]!.value) !== path.resolve(values[1]!.value)) {
+    throw new Error(
+      `${SNAPSHOT_ROOT_ENV} 与 ${SNAPSHOT_ROOT_ENV_ALIAS} 同时设置且不一致：` +
+        `请只保留一个（推荐 ${SNAPSHOT_ROOT_ENV}）。`,
+    );
+  }
+  const { name, value } = values[0]!;
+  if (!path.isAbsolute(value)) {
+    throw new Error(`${name} 必须是绝对路径，收到：${value}`);
+  }
+  const resolved = path.resolve(value);
+  if (sameRoot(resolved, BASELINE_SNAPSHOTS_ROOT)) {
+    throw new Error(
+      `${name} 不得指向基线根（${BASELINE_SNAPSHOTS_ROOT}）：` +
+        '候选根与基线根必须可区分，否则写盘守卫会形同虚设。',
+    );
+  }
+  return resolved;
+}
+
+export function snapshotRoot(explicitRoot?: string): string {
+  if (explicitRoot !== undefined) {
+    if (typeof explicitRoot !== 'string' || explicitRoot.trim() === '') {
+      throw new Error('显式夹具根必须是非空路径');
+    }
+    return path.resolve(explicitRoot);
+  }
+  const env = envSnapshotRoot();
+  if (env !== undefined) {
+    const mode = snapshotMode();
+    if (mode !== 'eval') {
+      throw new Error(
+        `${SNAPSHOT_ROOT_ENV} / ${SNAPSHOT_ROOT_ENV_ALIAS} 只在 CS_SNAPSHOT=eval 时被解释；` +
+          `当前 CS_SNAPSHOT=${mode}。普通 replay 必须读入库基线，env 残留会让它悄悄改读候选夹具。`,
+      );
+    }
+    return env;
+  }
+  return BASELINE_SNAPSHOTS_ROOT;
+}
+
+/** 当前根是否是候选根（非基线根）。 */
+export function isCandidateRoot(root: string = snapshotRoot()): boolean {
+  return !sameRoot(root, BASELINE_SNAPSHOTS_ROOT);
 }
 
 /**
@@ -45,14 +148,26 @@ export function snapshotMode(): SnapshotMode {
  *
  * 理由：写盘会**覆盖**已提交的期望输出 —— 一旦被误触发，快照就从「回归防护」变成
  * 「把当前行为记成正确」。故要求显式开关，且报错信息直接给出正确做法。
+ *
+ * `replay` / `eval` 永不写盘，直接放行（否则 eval 通道是死路）。
+ * 候选根（非基线根）下 `record` / `refresh` 一律拒绝：候选证据必须只读；
+ * 真晋级由 `scripts/engine-evidence.mjs` 的 promote 负责（它不走本函数的写口）。
+ * 不再提供“候选写沙箱”逃逸口：refresh 只在基线根（且显式授权）时可用。
  */
-export function assertRecordAllowed(mode: SnapshotMode): void {
-  if (mode === 'replay') return;
-  if (process.env.CS_SNAPSHOT_ALLOW_WRITE === '1') return;
+export function assertRecordAllowed(mode: SnapshotMode, root?: string): void {
+  if (mode === 'replay' || mode === 'eval') return;
+  if (process.env.CS_SNAPSHOT_ALLOW_WRITE !== '1') {
+    throw new Error(
+      `CS_SNAPSHOT=${mode} 会写盘覆盖期望输出，需显式授权：` +
+        '设置 CS_SNAPSHOT_ALLOW_WRITE=1。' +
+        '（录制需要真实引擎与密钥；CI 只跑 replay。）',
+    );
+  }
+  const resolved = path.resolve(root ?? snapshotRoot());
+  if (sameRoot(resolved, BASELINE_SNAPSHOTS_ROOT)) return;
   throw new Error(
-    `CS_SNAPSHOT=${mode} 会写盘覆盖期望输出，需显式授权：` +
-      '设置 CS_SNAPSHOT_ALLOW_WRITE=1。' +
-      '（录制需要真实引擎与密钥；CI 只跑 replay。）',
+    `候选夹具根只读（${resolved}）：CS_SNAPSHOT=${mode} 会写盘，已拒绝。` +
+      '候选证据只能经 promote 晋级，refresh 只在基线根可用。',
   );
 }
 
@@ -62,8 +177,13 @@ export interface ScenarioRef {
   scenario: string;
 }
 
-export function scenarioDir(ref: ScenarioRef): string {
-  return path.join(SNAPSHOTS_ROOT, ref.engine, ref.scenario);
+export function scenarioDir(ref: ScenarioRef, root?: string): string {
+  return path.join(snapshotRoot(root), ref.engine, ref.scenario);
+}
+
+/** 夹具文件在报错里的可读标签：基线显示相对 `test/`，候选根显示相对该根。 */
+function fixtureLabel(file: string, root: string): string {
+  return path.relative(sameRoot(root, BASELINE_SNAPSHOTS_ROOT) ? TEST_ROOT : root, file);
 }
 
 /**
@@ -118,10 +238,11 @@ export function isCertifiableSource(source: ScenarioSource): boolean {
  * 用 JSON 而不是 YAML：本仓 devDeps 里没有 yaml 解析器，为元数据引一个依赖不划算，
  * 而 JSON 足以表达这几个字段。
  */
-export function readMeta(ref: ScenarioRef): ScenarioMeta {
-  const p = path.join(scenarioDir(ref), 'snapshot.json');
-  if (!fs.existsSync(p)) throw new Error(`缺少场景元数据：${path.relative(TEST_ROOT, p)}`);
-  const label = path.relative(TEST_ROOT, p);
+export function readMeta(ref: ScenarioRef, root?: string): ScenarioMeta {
+  const resolved = snapshotRoot(root);
+  const p = path.join(scenarioDir(ref, resolved), 'snapshot.json');
+  if (!fs.existsSync(p)) throw new Error(`缺少场景元数据：${fixtureLabel(p, resolved)}`);
+  const label = fixtureLabel(p, resolved);
   return validateScenarioMeta(JSON.parse(fs.readFileSync(p, 'utf8')), label);
 }
 
@@ -156,9 +277,10 @@ export function validateScenarioMeta(raw: unknown, label: string): ScenarioMeta 
  *
  * 跳过空行与 `//` 注释行，便于在夹具里就地标注「这帧为什么重要」。
  */
-export function readWireFrames(ref: ScenarioRef): unknown[] {
-  const p = path.join(scenarioDir(ref), 'wire.jsonl');
-  if (!fs.existsSync(p)) throw new Error(`缺少 wire 录制：${path.relative(TEST_ROOT, p)}`);
+export function readWireFrames(ref: ScenarioRef, root?: string): unknown[] {
+  const resolved = snapshotRoot(root);
+  const p = path.join(scenarioDir(ref, resolved), 'wire.jsonl');
+  if (!fs.existsSync(p)) throw new Error(`缺少 wire 录制：${fixtureLabel(p, resolved)}`);
   const frames: unknown[] = [];
   for (const line of fs.readFileSync(p, 'utf8').split(/\r?\n/)) {
     const t = line.trim();
@@ -166,24 +288,37 @@ export function readWireFrames(ref: ScenarioRef): unknown[] {
     try {
       frames.push(JSON.parse(t));
     } catch {
-      throw new Error(`${path.relative(TEST_ROOT, p)} 有非法 JSON 行：${t.slice(0, 120)}`);
+      throw new Error(`${fixtureLabel(p, resolved)} 有非法 JSON 行：${t.slice(0, 120)}`);
     }
   }
   return frames;
 }
 
 /** 读期望输出。 */
-export function readExpected(ref: ScenarioRef): unknown {
-  const p = path.join(scenarioDir(ref), 'expected.json');
-  if (!fs.existsSync(p)) throw new Error(`缺少期望输出：${path.relative(TEST_ROOT, p)}`);
+export function readExpected(ref: ScenarioRef, root?: string): unknown {
+  const resolved = snapshotRoot(root);
+  const p = path.join(scenarioDir(ref, resolved), 'expected.json');
+  if (!fs.existsSync(p)) throw new Error(`缺少期望输出：${fixtureLabel(p, resolved)}`);
   return JSON.parse(fs.readFileSync(p, 'utf8'));
 }
 
+/**
+ * 唯一写口（refresh）。任何绕过它直接 `writeFileSync(expected.json)` 的调用点都必须改成这里，
+ * 否则候选根守卫会被绕开（旧 kimi/omp 测试就是这么写的，已在本切片收口）。
+ */
 export function writeExpected(ref: ScenarioRef, value: unknown): void {
   const mode = snapshotMode();
   if (mode !== 'refresh') throw new Error('writeExpected 只允许 CS_SNAPSHOT=refresh');
-  assertRecordAllowed(mode);
-  fs.writeFileSync(path.join(scenarioDir(ref), 'expected.json'), `${stableStringify(value)}\n`, 'utf8');
+  const resolved = snapshotRoot();
+  assertRecordAllowed(mode, resolved);
+  // 对象走稳定序列化；字符串视为**已序列化**的 JSON 文本（omp 的 summary 已是
+  // stableStringify 产物）。两者都只在这里落盘，调用方不再自己拼路径。
+  const text = typeof value === 'string' ? value : stableStringify(value);
+  fs.writeFileSync(
+    path.join(scenarioDir(ref, resolved), 'expected.json'),
+    text.endsWith('\n') ? text : `${text}\n`,
+    'utf8',
+  );
 }
 
 /**
@@ -270,7 +405,10 @@ export function replayScenario(
 ): { ok: boolean; actual: unknown; expected: unknown; diff: string } {
   const frames = readWireFrames(ref);
   const actual = normalizeTokens(normalize(frames));
-  if (snapshotMode() === 'refresh') return { ok: true, actual, expected: actual, diff: '' };
+  const mode = snapshotMode();
+  if (mode === 'refresh') return { ok: true, actual, expected: actual, diff: '' };
+  // eval：候选证据通常没有 expected.json —— 只跑驱动/不变量，不读期望做逐字节比对。
+  if (mode === 'eval') return { ok: true, actual, expected: undefined, diff: '' };
   const expected = readExpected(ref);
   const a = stableStringify(actual);
   const e = stableStringify(expected);
@@ -304,8 +442,9 @@ function firstDifference(expected: string, actual: string): string {
  * 用目录扫描而不是清单常量：新增场景只要建目录就自动纳入，不会因为忘记登记而漏跑
  * （漏跑是无声的，正是最危险的失败模式）。
  */
-export function listScenarios(engine: string): string[] {
-  const dir = path.join(SNAPSHOTS_ROOT, engine);
+export function listScenarios(engine: string, root?: string): string[] {
+  // root 显式优先；缺省走 snapshotRoot()（eval 读候选根、其他模式强制基线）。
+  const dir = path.join(snapshotRoot(root), engine);
   if (!fs.existsSync(dir)) return [];
   return fs
     .readdirSync(dir, { withFileTypes: true })

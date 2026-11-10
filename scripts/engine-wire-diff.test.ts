@@ -6,10 +6,15 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  buildClassification,
   buildReport,
   buildStructure,
+  census,
+  classify,
+  diffCensus,
   parseArgs,
   readWireFrames,
+  runSelftest,
   summarize,
 } from './engine-wire-diff.mjs';
 
@@ -90,41 +95,80 @@ describe('engine-wire-diff 结构差异', () => {
     expect(parsed.skipped).toBe(1);
   });
 
-  it('CLI：无差异退出 0，有差异 --fail-on-change 退出 1', () => {
-    const oldDir = dir();
-    const newDir = dir();
-    const oldFile = wire(oldDir, [frame({ type: 'a', value: 1 })]);
-    const sameFile = wire(newDir, [frame({ type: 'a', value: 2 })]);
-    const changedFile = wire(dir(), [frame({ type: 'a', value: 1, extra: true })]);
+  it('CLI：一致退出 0；BLOCKING/INCONCLUSIVE 在 --fail-on-verdict 下退出 1；REVIEW 退出 0', () => {
+    const oldFile = wire(dir(), [frame({ type: 'a', value: 1, text: 'x' })]);
+    const sameFile = wire(dir(), [frame({ type: 'a', value: 1, text: 'x' })]);
+    const reviewFile = wire(dir(), [frame({ type: 'a', value: 2, text: 'y' })]);
+    const blockingFile = wire(dir(), [frame({ type: 'a', value: 1, text: 'x', extra: true })]);
+    const badFile = join(dir(), 'wire.jsonl');
+    writeFileSync(badFile, `${JSON.stringify(frame({ type: 'a' }))}\nnot-json\n`);
     const script = join(process.cwd(), 'scripts', 'engine-wire-diff.mjs');
 
-    const same = execFileSync(process.execPath, [script, '--old', oldFile, '--new', sameFile, '--json'], {
-      encoding: 'utf8',
-    });
-    expect(JSON.parse(same).frames).toEqual([]);
+    const run = (args: string[]) => {
+      try {
+        execFileSync(process.execPath, [script, ...args], { encoding: 'utf8', stdio: 'pipe' });
+        return 0;
+      } catch (err) {
+        return (err as { status?: number }).status ?? 0;
+      }
+    };
 
-    let exitCode = 0;
-    try {
-      execFileSync(
-        process.execPath,
-        [script, '--old', oldFile, '--new', changedFile, '--fail-on-change', '--json'],
-        { encoding: 'utf8', stdio: 'pipe' },
-      );
-    } catch (err) {
-      exitCode = (err as { status?: number }).status ?? 0;
-    }
-    expect(exitCode).toBe(1);
+    expect(run(['--old', oldFile, '--new', sameFile, '--fail-on-verdict', '--json'])).toBe(0);
+    expect(run(['--old', oldFile, '--new', reviewFile, '--fail-on-verdict', '--json'])).toBe(0);
+    expect(run(['--old', oldFile, '--new', blockingFile, '--fail-on-verdict', '--json'])).toBe(1);
+    expect(run(['--old', oldFile, '--new', badFile, '--fail-on-verdict', '--json'])).toBe(1);
+    // 旧粗粒度开关已删除：未知参数必须显式失败，而不是继续被当别名接受。
+    expect(run(['--old', oldFile, '--new', blockingFile, '--fail-on-diff'])).toBe(2);
   });
 
-  it('参数解析：--old/--new/--json/--fail-on-change，缺值与未知参数报错', () => {
-    expect(parseArgs(['--old', 'a', '--new', 'b', '--json', '--fail-on-change'])).toMatchObject({
+  it('CLI：--classify 不需要 --json 也能输出（分栏报告没有 summary，不能走 markdown 格式）', () => {
+    const oldFile = wire(dir(), [frame({ type: 'a', value: 1, text: 'x' })]);
+    const blockingFile = wire(dir(), [frame({ type: 'a', value: 1, text: 'x', extra: true })]);
+    const script = join(process.cwd(), 'scripts', 'engine-wire-diff.mjs');
+    const run = (args: string[]) => {
+      try {
+        return {
+          status: 0,
+          stdout: execFileSync(process.execPath, [script, ...args], {
+            encoding: 'utf8',
+            stdio: 'pipe',
+          }),
+        };
+      } catch (err) {
+        const spawnErr = err as { status?: number; stdout?: string };
+        return { status: spawnErr.status ?? 0, stdout: spawnErr.stdout ?? '' };
+      }
+    };
+
+    // 无 --json 时也必须输出分栏 JSON（否则 formatMarkdown 读 report.summary 直接崩）。
+    const plain = run(['--old', oldFile, '--new', blockingFile, '--classify']);
+    expect(plain.status).toBe(0);
+    expect(plain.stdout).toContain('"global"');
+    // 分栏报告同样带 verdict，--fail-on-verdict 必须对 BLOCKING 退出 1。
+    expect(run(['--old', oldFile, '--new', blockingFile, '--classify', '--fail-on-verdict']).status).toBe(1);
+  });
+
+  it('参数解析：--old/--new/--json/--classify/--selftest/--fail-on-verdict', () => {
+    expect(
+      parseArgs(['--old', 'a', '--new', 'b', '--json', '--classify', '--selftest', '--fail-on-verdict']),
+    ).toMatchObject({
       old: 'a',
       new: 'b',
       json: true,
-      failOnChange: true,
+      classify: true,
+      selftest: true,
+      failOnVerdict: true,
     });
     expect(() => parseArgs(['--old'])).toThrow(/缺少路径/);
     expect(() => parseArgs(['--wat'])).toThrow(/未知参数/);
+  });
+
+  it('--selftest 通过（反例会红，不是恒真）', () => {
+    expect(runSelftest()).toBe(true);
+    const script = join(process.cwd(), 'scripts', 'engine-wire-diff.mjs');
+    expect(
+      execFileSync(process.execPath, [script, '--selftest'], { encoding: 'utf8', stdio: 'pipe' }),
+    ).toContain('selftest 通过');
   });
 
   it('summarize 统计各变化类型', () => {
@@ -139,5 +183,134 @@ describe('engine-wire-diff 结构差异', () => {
       },
     ]);
     expect(summary).toMatchObject({ added: 1, removed: 1, 'type-changed': 1, frames: 1 });
+  });
+});
+
+describe('engine-wire-diff 判定层负例（spec S2）', () => {
+  const selectFrame = (options: string[], method = 'select') =>
+    frame({ type: 'extension_ui_request', method, title: 'pick', options });
+
+  it('ask→select 恰 1 条 label 差；method 不进 label 时这条差会消失', () => {
+    const report = buildReport(
+      wire(dir(), [selectFrame(['A'], 'ask')]),
+      wire(dir(), [selectFrame(['A'], 'select')]),
+    );
+    expect(report.summary['label-changed']).toBe(1);
+    expect(report.frames).toHaveLength(1);
+    expect(report.frames[0]!.label).toBe('in:ws:extension_ui_request#select');
+    expect(report.frames[0]!.labelFrom).toBe('in:ws:extension_ui_request#ask');
+    expect(report.summary.structural).toBe(1);
+    expect(report.verdict).toBe('BLOCKING');
+  });
+
+  it('只改文本/usage 数字 → structural=0，verdict 不是 BLOCKING', () => {
+    const report = buildReport(
+      wire(dir(), [frame({ type: 'usage', text: 'a', total: 10 })]),
+      wire(dir(), [frame({ type: 'usage', text: 'b', total: 11 })]),
+    );
+    expect(report.summary.structural).toBe(0);
+    expect(report.summary['value-only']).toBeGreaterThanOrEqual(2);
+    expect(report.verdict).toBe('REVIEW');
+  });
+
+  it('数组顺序/重复/删除都计入仅值（Set 比较会漏）', () => {
+    const cases: Array<[string[], string[]]> = [
+      [['A', 'B'], ['B', 'A']],
+      [['A', 'B'], ['A', 'A', 'B']],
+      [['A', 'B'], ['A']],
+    ];
+    for (const [before, after] of cases) {
+      const report = buildReport(wire(dir(), [selectFrame(before)]), wire(dir(), [selectFrame(after)]));
+      expect(report.summary['value-only'], `${before} → ${after}`).toBeGreaterThan(0);
+      expect(report.summary.structural, `${before} → ${after}`).toBe(0);
+      expect(report.verdict).not.toBe('CLEAN');
+    }
+  });
+
+  it('疑似搬家不得抵扣真实结构删除（payload.id 删除 + meta.id 新增）', () => {
+    const report = buildReport(
+      wire(dir(), [frame({ type: 'x', payload: { id: 'a', keep: 1 } })]),
+      wire(dir(), [frame({ type: 'x', payload: { keep: 1 }, meta: { id: 'b' } })]),
+    );
+    expect(report.summary.moved).toBeGreaterThan(0);
+    expect(report.summary.structural).toBeGreaterThan(0);
+    expect(report.verdict).toBe('BLOCKING');
+  });
+
+  it('同一叶子搬到多个位置：未抵扣分支仍计入结构（多对一抵扣会假绿）', () => {
+    const report = buildReport(
+      wire(dir(), [frame({ type: 't', x: { model: 'k3' } })]),
+      wire(dir(), [frame({ type: 't', a: { model: 'k3' }, b: { model: 'k3' } })]),
+    );
+    expect(report.summary.structural).toBeGreaterThan(0);
+    expect(report.verdict).toBe('BLOCKING');
+  });
+
+  it('CLEAN 只允许逐字节一致；解析后值相同但字节不同仍 REVIEW', () => {
+    const canonical = wire(dir(), [selectFrame(['A'])]);
+    const same = wire(dir(), [selectFrame(['A'])]);
+    expect(buildReport(canonical, same).verdict).toBe('CLEAN');
+
+    const path = dir();
+    const reordered = join(path, 'wire.jsonl');
+    // 同一行内只换键顺序：解析后值完全相同，但字节不同 → 不得判 CLEAN。
+    writeFileSync(
+      reordered,
+      `${JSON.stringify({
+        channel: 'ws',
+        direction: 'in',
+        payload: { options: ['A'], title: 'pick', method: 'select', type: 'extension_ui_request' },
+      })}\n`,
+    );
+    expect(buildReport(canonical, reordered).verdict).toBe('REVIEW');
+  });
+
+  it('坏行 → classify INCONCLUSIVE（不是 CLEAN/REVIEW）', () => {
+    const before = wire(dir(), [selectFrame(['A'])]);
+    const after = join(dir(), 'wire.jsonl');
+    writeFileSync(after, `${JSON.stringify(selectFrame(['A']))}\nnot-json\n`);
+    expect(buildReport(before, after).verdict).toBe('INCONCLUSIVE');
+    expect(classify({ skipped: 1, oldFrames: 1, newFrames: 1, summary: {} })).toBe('INCONCLUSIVE');
+  });
+
+  it('census/diffCensus：同工具的 dumpTools 变化只计 1 次（全局面去重）', () => {
+    const tool = (paramKeys: string[]) => ({
+      type: 'dumpTools',
+      dumpTools: [
+        {
+          name: 'write',
+          description: 'blah',
+          parameters: {
+            type: 'object',
+            properties: Object.fromEntries(paramKeys.map((key) => [key, { type: 'string' }])),
+          },
+        },
+      ],
+    });
+    const before = census(readWireFrames(wire(dir(), [tool(['path', 'content']), tool(['path', 'content'])])).frames);
+    const after = census(readWireFrames(wire(dir(), [tool(['path']), tool(['path'])])).frames);
+    expect(before.tools.write.paramKeys).toEqual(['content', 'path']);
+    const diff = diffCensus(before, after);
+    expect(diff.tools.changed).toHaveLength(1);
+    expect(diff.tools.changed[0]).toMatchObject({ name: 'write' });
+    expect(diff.changed).toBe(true);
+  });
+
+  it('--classify 分栏：global/scenario/bySource/censusDiff/variance 齐全', () => {
+    const before = wire(dir(), [selectFrame(['A'])]);
+    const after = wire(dir(), [selectFrame(['B'])]);
+    const classified = buildClassification(before, after);
+    expect(Object.keys(classified).sort()).toEqual(
+      ['bySource', 'censusDiff', 'global', 'scenario', 'variance', 'verdict'].sort(),
+    );
+    expect(classified.global['value-only']).toBeGreaterThan(0);
+    expect(classified.censusDiff.framesTotalChanged).toBe(false);
+    expect(classified.variance.note).toContain('单次录制');
+  });
+
+  it('census 丢内容值：文本长度变化不改变 census', () => {
+    const framesOf = (text: string) =>
+      readWireFrames(wire(dir(), [frame({ type: 'usage', text, total: 1 })])).frames;
+    expect(census(framesOf('short'))).toEqual(census(framesOf('a much longer text')));
   });
 });

@@ -21,7 +21,7 @@
  * expected.json 只保留人工检查过的结构化事件/消息摘要与 wire 形状；时间、随机 id、
  * 模型自然语言一律剔除。夹具文本本身是脱敏 `<text:length=N>` 占位，按占位断言。
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -44,8 +44,8 @@ import {
   readExpected,
   readMeta,
   readWireFrames,
-  scenarioDir,
   snapshotMode,
+  writeExpected,
   stableStringify,
   type ScenarioRef,
 } from './replay';
@@ -974,8 +974,8 @@ for (const scenario of SCENARIOS) {
       const summary = normalizeTokens(summarizeRun(run));
       const serialized = stableStringify(summary);
       if (mode === 'refresh') {
-        writeFileSync(join(scenarioDir(REF_OF(scenario)), 'expected.json'), `${serialized}\n`, 'utf8');
-      } else {
+        writeExpected(REF_OF(scenario), summary);
+      } else if (mode !== 'eval') {
         const expected = readExpected(REF_OF(scenario));
         expect(serialized).toBe(stableStringify(expected));
       }

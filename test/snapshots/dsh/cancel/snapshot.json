@@ -3,6 +3,7 @@
   "engineVersion": "0.2.2-rc.1",
   "protocolGen": "dsh.follow.v1",
   "source": "recorded",
+  "engineVersionSource": "probe",
   "normalizer": "dsh.normalizeFollowItem",
   "configProfile": "probe-default",
   "assembly": "public-adapter-direct",

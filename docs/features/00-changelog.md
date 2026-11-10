@@ -1,5 +1,28 @@
 # 更新记录
 
+> 🆕 **2026-11-11 追加（桌面 TopRails 五槽同轴网格与行壳插槽原语 —— 左类别图标 / 右折叠箭头 / 指标列单一垂线 / 隐藏槽恒留 · 双端类别 chip 去死灰底，功能设计遗漏与排版几何规范收口，详见 [index.md](index.md) 与 [04-features/04-347-desktop-rails-five-slot-grid-and-row-primitives.md](04-features/04-347-desktop-rails-five-slot-grid-and-row-primitives.md) 同日条目）**：三次实拍追问（后台任务箭头内缩 5~7px / 箭头左右横跳 / 子代理 tag 灰得像已结束）指向同一根因：行条壳在 12 个桌面行条里各抄一遍，左轴分裂成 5 套口径、右缘 2 套边距、箭头 3 种位置。
+> - **① 唯一网格（契约 542）** —— 行首唯一 16px 类别图标槽 → 标题恒 36px → 箭头恒在行尾尾标槽（右缘 `R-32`）→ 指标列右缘恒 `R-56`（主行与展开行的耗时/数量同一条垂线）→ 隐藏槽恒 32px（不可隐藏的行条也留位）；赛马双前导 58px 合并为单槽。
+> - **② 行壳插槽原语** —— 新增 `railRow.tsx`（`RailHeaderRow` / `RailRow` / `RailLeadIcon` / `RailMetrics` / `RailTrail` / `RailTrailActions` / `RailChevron` / `RailHint`），`railLayout.ts` 只留一组常量 + 类名字面量，行条再无第二套几何可抄。
+> - **③ 三层防呆** —— 4 条源码判据（必须真有 `<RailHeaderRow>`、禁写行壳几何字面量、禁类别 chip 用 disabled 灰底、登记表与文件集合一致）+ 反例自检；`RailAlignment.test.tsx` 改为「原语断言一次几何 + 真实行条断言贯通」。
+> - **④ 双端 chip 与移动端** —— 桌面类别 chip 改细描边；移动端新增 `RAIL_KIND_CHIP` 与 `RailTrailSpacer`（20px 尾标占位），`RaceStatusPill` 改走 `RailRow` 行壳。
+> - **验证** —— 桌面 **213 文件 / 1708 例全绿**、移动端 **2092 例**、定向 **258 例全绿**；`typecheck` 三配置零错误；`ui-guard`/`check-reuse`/`hooks-guard`/`airspace-guard`/`contract-verify` 全 OK；按契约 417 **未跑全量**。**待用户实测**：三行条箭头是否同一竖线、主行与展开行耗时是否对齐、Goal/赛马右缘是否与变更条齐平。
+> - **行为口诀**：**「左起一个图标槽，标题恒在三十六；箭头只住尾标槽，指标恒落五十六；隐藏槽不隐藏也要留」**。
+>
+> 最后更新：2026-11-11（**TopRails 五槽同轴网格与行壳插槽原语** —— 左类别图标/右折叠箭头 · 指标列单一垂线 · 隐藏槽恒留 · 双端 chip 去死灰底 · 四道源码判据防呆 · 定向 1708 + 2092 例绿，待用户实测）
+
+
+> 🆕 **2026-11-11 追加（引擎升级闭环 v2：可信判据 · 可核证据 · 钉版本执行 —— 上游协议产物归因 · 方差地板实测 · `promote` 唯一写口与 probe 台账 · 候选评估根注入与只读守卫 · 目标钉版本与装后闸 · `engine-upgrade` skill，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-346-engine-upgrade-loop-evidence-and-certification.md](04-features/04-346-engine-upgrade-loop-evidence-and-certification.md) 同日条目）**：上一轮已有录制/回放与认证闸，真机对接时暴露四类**功能设计遗漏**：判据把运行方差当协议漂移（同版本重录 `question` 差 2/2、`cancel` 差 6/9，`basic-turn` 两遍一致）；认证与证据脱节且已认证版本不可达（只升 registry `latest`）；脱敏按内容嗅探把审批选项令牌化，回放据此把审批卡判成提问卡、`expected.json` 把伪影固化成「正确」；执行链有 `latest` TOCTOU、argv 写 `@latest`、装后只判「版本没变」、外层异常不回滚四个洞。
+> - **① 三层真值** —— 版本因果走上游自生成协议产物（新 `scripts/engine-protocol-diff.mjs`，结构差 + `structural` + `notSufficient` + `--selftest`）；运行时能力走真实适配器 replay 断言；用户可见走 `expected.json` 人审。因果层必要不充分（omp `AskUiRequest` 仍在 schema，运行期 `ask→select`）。
+> - **② 差异与证据分离** —— `engine-wire-diff` 把 `method` 并入 label、区分 `structural`/`value-only`、`classify()` + `--fail-on-verdict`；新 `scripts/engine-evidence.mjs` 用 `wire+expected+snapshot` 三件套 sha 定义证据身份，`promote()` 唯一写口（verdict/sha/probe 校验 → 归档旧 live → 写新 live → 台账），录制器写 `engineVersionSource`，认证只认 `probe`。
+> - **③ 候选评估与钉版本执行** —— `test/snapshot/replay.ts` 显式根 + `eval` 模式 + 候选根只读守卫（`refresh` 仅基线根显式授权）；`engineCliUpdatePolicy.ts` 目标解析（`latest` 已认证取 `latest`，否则取 ≤ latest 的最高已认证；`latest` 未知不猜、委托更新器不钉版本）、argv 与显示命令同源、装后闸 `uncertified-after-install`/`version-unreadable`、`allowUncertified` 只放行不撤销、外层 catch 回滚。
+> - **④ 真实重录与纠偏** —— 本机 kimi 2.5.0→**2.5.2**；dsh 0.2.2-rc.1 / kimi 2.5.2 / omp 18.18.6 各六场景重录（probe）后重算并审阅期望：omp `edit` 卡片由 `ask_user` 恢复 `permission`（修证据伪影），omp `question` 的新 `select` 与旧 `ask` 按入站 method 分流断言；认证清单变为 `dsh: ['0.2.2-rc.1'] / kimi: ['2.5.2'] / omp: ['18.18.6']`，旧 dsh 0.1.7 保留回放但不支撑认证。
+> - **⑤ `engine-upgrade` skill**（`.agents/skills/engine-upgrade/SKILL.md`，仅斜线触发）：三层真值工序、认证原子步、闸门顺序、12 条硬红线、与 `engine-onboard` 分工，并如实登记当前缺口。
+> - **关键文件**：`scripts/{engine-protocol-diff,engine-evidence,engine-wire-diff,engine-doctor,engine-wire-recorder}.mjs`、`engine-certification-ledger.json`、`src/main/engine/{engineCliUpdatePolicy,engineCliUpdate}.ts`、`src/shared/engineCertification.ts`、`test/snapshot/{replay.ts,replayRoot.test.ts}`、`test/engineCertification.snapshots.test.ts`、`test/snapshots/{dsh,kimi,omp}/**`。
+> - **验证** —— 全量 `npm run test:full` **1348 文件 / 16118 通过 / 4 失败 / 25 skip（643s）**，4 红全部是 `dataDir.pathIdentity.test.ts` 在 `$HOME` 下 `mkdtemp` 被本机文件沙箱拒绝（`EACCES`），放开权限复跑 4/4 通过；定向 39 文件 / 842 例绿；`typecheck:node/tests/mobile` 0 error；`arch-budget`、`engine-compatibility-guard`、`verify:artifacts`、`notes:guard` 与各脚本 `--selftest` 全通过。**待用户实测**：一键升级显示认证版本、升级后版本表读数、四件套真机可见。
+> - **行为口诀**：**「版本因果看上游产物，运行时看回放断言；证据只认 probe，期望必须人审；目标钉已认证，allow 只放行不撤销」**。
+>
+> 最后更新：2026-11-11（**引擎升级闭环 v2** —— 三层真值 · 方差地板 · promote/台账/tri-sha · 候选根只读 · 目标钉版本与装后闸 · 三引擎六场景重录 · 全量 16118 通过（4 红为沙箱 EACCES），待用户实测）
+
 > 🆕 **2026-11-10 追加（引擎 P1 场景覆盖 + codex/claude 出站接缝 —— 后台任务全生命周期 · 看门狗 hold/pause · steer 确认与撤回 · 模型/模式逐引擎分档热切 · 附件真实块形状 · 压缩水位与双压缩卡，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-345-engine-scenario-coverage-and-outbound-seams.md](04-features/04-345-engine-scenario-coverage-and-outbound-seams.md) 同日条目）**：P0 只覆盖六条主链，历史事故集中在后台任务 rail、看门狗强杀、steer 撤回、模型热切、图片附件与压缩；这些场景原先只有适配器单测，codex/claude 还只有入站事件入口，无法断言 `prompt` 出站。
 > - **① 六个场景进公开管线** —— 后台按 keyed register/settle 与跨回合存活（`backgroundPending` 不误判）；看门狗假时钟验 `holdTool`/`pause`/`resume`/`dispose` 撤防与 fire→宽限→kill 只一次；steer 按能力位分档，含 dsh native `cancelSteer`（spliced→updateQueue remove→`cancelled(user)`；not-found→`consumed`）与 opencode 撤回后 409 重投；模型/模式以 `MODEL_SWITCH_EFFECT` 为唯一真源逐引擎分档；附件断言 image/localImage/resource_link 真实块与白名单外退化；压缩卡有序、同回合两次压缩不同 `toolCallId`、水位只取 `estimatedTokensAfter`。
 > - **② codex/claude 构造期 `createProcess` 接缝** —— 入参 `{command,args,cwd,env,shell}`；缺省仍真实 spawn、协议零改动。真实子进程 fake agent 覆盖 `localImage`/`image`、`setModel`、两轴模式、`turn/steer` 与 `steer.confirmed`。

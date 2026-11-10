@@ -72,7 +72,7 @@ import type {
   EngineCliVersionInfo,
   EngineId,
 } from '@shared/types';
-import { certifiedVersions, isVersionCertified } from '@shared/engineCertification';
+import { certifiedVersionList } from '@shared/engineCertification';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { npmShimSuffixes, resolveNpmCliJs, resolveNpmCommand } from '../platform/npmExecutable';
@@ -82,6 +82,11 @@ import { invalidateEngineConfigVersionCache } from '../config/engineConfigs';
 import { clearPiCatalog } from './pi/piCatalog';
 import { classifyEntry, normalizeInstallType, type CliInstallType } from './cliInstallType';
 import { compareVersions, newestNpmPackage, npmNodeModulesRoots } from './npmGlobal';
+import {
+  decideAfterInstall,
+  needsCertification,
+  resolveUpdateTarget,
+} from './engineCliUpdatePolicy';
 import { spawnProbe, spawnProbeWithProgress, type SpawnProbeProgressResult, type SpawnProbeResult } from './spawnProbe';
 import {
   adoptVendorTemp,
@@ -961,6 +966,9 @@ export interface PlanInput {
    *  版本门）必须保留 `unknown` + 根因，否则会把可修复的故障误报成没装。 */
   installed?: boolean;
   force: boolean;
+  /** 用户显式「仍要升级」：目标解析取 registry latest（而不是回落到已认证旧版），
+   *  装后认证闸放行且**不撤销**用户选择。未传 = 严格只升已认证版本。 */
+  allowUncertified?: boolean;
 }
 
 /** 自带更新器的执行规格（内部形态，不下发渲染层）。 */
@@ -1016,11 +1024,11 @@ function npmAllowScripts(packageName: string, spec: EngineCliSpec | undefined): 
   return [packageName, ...(spec?.allowScripts ?? [])].join(',');
 }
 
-/** npm 安装目标：非 `latest` 频道（dsh 的 `next`）钉到本次查到的版本，绝不按
- *  registry `latest` 降级；普通引擎保持 `@latest`（既有行为）。 */
-function npmInstallTarget(spec: EngineCliSpec | undefined, latest: string | undefined): string {
-  const tag = spec?.distTag;
-  return tag !== undefined && tag !== 'latest' ? (latest ?? tag) : 'latest';
+/** npm 安装目标：**钉到计划解析出的版本**（`plan.to`），绝不把 `@latest` 交给
+ *  npm 再解析一次 —— check→install 之间 latest 漂移会装上未认证版本（TOCTOU）。
+ *  only when target is unavailable 才退回 `latest`，让 npm 的报错如实暴露问题。 */
+function npmInstallTarget(_spec: EngineCliSpec | undefined, target: string | undefined): string {
+  return target ?? 'latest';
 }
 
 /** 版本状态判定（与 npm 链路共用同一口径）。 */
@@ -1063,6 +1071,15 @@ async function computeSelfPlan(
         : checkCurrent
       : (checkCurrent ?? currentVersion);
   const latest = check?.latest;
+  const certifiedList = certifiedVersionList(engine);
+  const target = resolveUpdateTarget({
+    latest,
+    current,
+    certified: certifiedList,
+    allowUncertified: input.allowUncertified === true,
+    // 委托更新器（selfUpdater）不能指定版本：目标只能是更新器自己报的 latest。
+    pinnable: false,
+  });
   const channel: EngineCliVersionInfo['channel'] = installType === 'native' ? 'native' : 'path';
   const updateCommand = displayCommand(resolved.command, [...resolved.args, ...updater.updateArgs]);
 
@@ -1102,7 +1119,7 @@ async function computeSelfPlan(
     latest,
     state,
     channel,
-    certified: isVersionCertified(engine, latest),
+    certified: target.certified,
     // 原生/PATH 形态没有 npm 锚点：不展示 npm 包名（避免把 npm 分发版本误当目标）。
     // 原生 exe 的绝对路径让用户看清「动的是哪一份」；PATH 形态只有命令名。
     // node 驱动的入口（理论上已被 isNodeDriven 拦住）展示 JS 入口而不是 node 二进制。
@@ -1126,9 +1143,9 @@ async function computeSelfPlan(
       engine,
       method: 'self',
       from: current,
-      to: latest,
+      to: target.to,
       command: updateCommand,
-      certified: isVersionCertified(engine, latest),
+      certified: target.certified,
     },
     exec: {
       method: 'self',
@@ -1251,6 +1268,15 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
   }
 
   const latest = await latestFor(packageName, force, spec.distTag);
+  // 目标解析必须在计划阶段完成并钉死：latest 已认证才升 latest，否则取最高
+  // 已认证且 > current；都没有则保留 latest（未认证）交给认证闸拦截。
+  const certifiedList = certifiedVersionList(engine);
+  const target = resolveUpdateTarget({
+    latest,
+    current: currentVersion,
+    certified: certifiedList,
+    allowUncertified: input.allowUncertified === true,
+  });
 
   // 锚定失败（npm 包布局但不在已知全局根）：用声明包名兜底看看这台机器上装没装，
   // 但**不据此执行** —— 没有锚点就说不清 npm 会动哪一份。
@@ -1277,7 +1303,7 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
   // 瞬时失败），**绝不能**再写「未安装」——否则升级把运行时依赖顶升级后会
   // 出现「包在、CLI 在，界面却说未安装」的自相矛盾态。
   const state: EngineCliVersionInfo['state'] =
-    !currentVersion && anchor ? 'unknown' : versionState(latest, currentVersion);
+    !currentVersion && anchor ? 'unknown' : versionState(target.to ?? latest, currentVersion);
 
   // 读不到 npm 全局根 ≠ 装在非全局根：前者是**探测失败**（npm 不可用 / 超时），
   // 后者是**确定结论**（pnpm global / nvm 等）。两者都不代升级，但原因必须分开
@@ -1321,7 +1347,7 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
   }
 
   // 与执行形态对齐：npm 11.19+/12 默认拦 install 脚本，必须带 --allow-scripts。
-  const updateCommand = `npm install -g --prefix "${anchor.prefix}" --allow-scripts=${npmAllowScripts(packageName, spec)} ${packageName}@${npmInstallTarget(spec, latest)}`;
+  const updateCommand = `npm install -g --prefix "${anchor.prefix}" --allow-scripts=${npmAllowScripts(packageName, spec)} ${packageName}@${npmInstallTarget(spec, target.to)}`;
   const info: EngineCliVersionInfo = {
     ...base,
     latest,
@@ -1332,10 +1358,10 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
     anchorEntry: anchor.entry,
     updateMethod: 'npm',
     updateCommand,
-    certified: isVersionCertified(engine, latest),
+    certified: target.certified,
   };
 
-  if (state !== 'outdated') return { info };
+  if (state !== 'outdated' || target.to === undefined) return { info };
 
   return {
     info,
@@ -1344,12 +1370,12 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
       method: 'npm',
       package: packageName,
       from: currentVersion,
-      to: latest!,
+      to: target.to,
       prefix: anchor.prefix,
       packageRoot: anchor.packageRoot,
       // 仅展示：真正执行时主进程会重新解析一遍，不信任渲染层回传（防命令注入面扩大）。
       command: updateCommand,
-      certified: isVersionCertified(engine, latest),
+      certified: target.certified,
     },
   };
 }
@@ -1389,6 +1415,8 @@ export interface EngineCliUpdateOutcome {
   rolledBack?: boolean;
   /** 自动回滚未能完成的原因（原失败 `code`/`message` 仍保留）。 */
   rollbackError?: string;
+  /** 稳定原因（`code` 的细分；等 `src/shared/types.ts` 扩 code 后可直接替代）。 */
+  reason?: string;
 }
 
 /** 与 IPC 返回的 `EngineCliUpdateResult.code` 单一真源（避免两处联合漂移）。 */
@@ -2341,18 +2369,27 @@ async function runEngineCliUpdateCore(
   let method: 'npm' | 'self' = 'npm';
   /** npm 进程是否确实启动过（失败自动回滚的闸门；npm-cli 缺失时为 false）。 */
   let npmExecuted = false;
+  /** 是否已进入破坏性阶段（停引擎/安装/更新器）。外层 catch 只据此决定回滚。 */
+  let destructiveStarted = false;
+  /** self 形态更新器的可执行命令（catch 回滚需要）。 */
+  let updaterCommand: string | undefined;
+  /** 计划在执行期一直可见：catch 回滚需要 from/to/prefix。 */
+  let plan: EngineCliUpdatePlan | undefined;
   /** 是否真的走到了「升级成功」出口：失败/取消路径要在 finally 里作废版本缓存。 */
   let succeeded = false;
   /** 这次尝试是否动过包文件 / 读到了不可信的探测失败：决定 finally 是否作废版本缓存。 */
   let shouldInvalidate = false;
   try {
     // 绝不信任渲染层回传的命令/包名（命令注入面）。
-    const { info, plan, exec } = await computeEngineCliPlan({
+    const computed = await computeEngineCliPlan({
       engine,
       settings,
       currentVersion: await deps.readCurrent(engine),
       force: true,
+      allowUncertified: options.allowUncertified,
     });
+    const { info, exec } = computed;
+    plan = computed.plan;
     // 升级开始前的权威读数：升级期间设置页重算版本表时回放它（见 stableInfo 注释）。
     // 探测失败（current 缺失）不写入 —— 否则重试时会回放「未安装」这个坏读数。
     if (isAuthoritativeInfo(info)) stableInfo.set(engine, info);
@@ -2390,19 +2427,20 @@ async function runEngineCliUpdateCore(
     }
 
     method = plan.method;
-    // 版本认证闸：有认证清单的引擎，目标版本**不是明确 true** 时默认拒绝。升级流程是
-    // 「doctor 录制 → 审阅差异 → 把版本写进 @shared/engineCertification」，
+    // 版本认证闸：有认证清单的引擎，目标版本未认证时默认拒绝。升级流程是
+    // 「doctor 录制 → 审阅差异 → promote 台账 → 把版本写进 @shared/engineCertification」，
     // 而不是先升上去再靠用户踩雷。显式 allowUncertified 才放行（UI 的「仍要升级」）。
     //
-    // 用 `!== true` 而不是 `=== false`：原生/PATH 形态的 `to` 可能为 undefined
-    // （kimi delegated、omp check 失败），`isVersionCertified` 对「有清单但版本未知」
-    // 返回 false 而非 undefined —— 这里必须把「无法证明已认证」一并拦住，否则
-    // 「查不到目标版本」就是一条绕过认证闸的暗门。无清单的引擎仍不设闸（undefined）。
+    // 目标未知（kimi delegated、omp check 失败）必须拦住：`needsCertification`
+    // 对「有清单但版本未知」返回 true，而不是把「无法证明已认证」当成放行。
+    // 无清单引擎（undefined）永不设闸；有体系但零认证版本（[]）必须全部拒绝。
     if (
       options.enforceCertification === true &&
-      certifiedVersions(engine).length > 0 &&
-      plan.certified !== true &&
-      options.allowUncertified !== true
+      needsCertification({
+        certifiedList: certifiedVersionList(engine),
+        version: plan.to,
+        allowUncertified: options.allowUncertified,
+      })
     ) {
       return {
         ok: false,
@@ -2499,6 +2537,8 @@ async function runEngineCliUpdateCore(
     let res: SpawnProbeResult & { stalled?: boolean };
     if (method === 'self') {
       if (direct) {
+        destructiveStarted = true;
+        updaterCommand = exec!.command;
         const outcome = await runDirectDownload(engine, direct);
         if (!outcome.ok) {
           return { engine, from: plan.from, to: plan.to, ...outcome };
@@ -2506,6 +2546,8 @@ async function runEngineCliUpdateCore(
         res = { status: 0, stdout: '', stderr: '', timedOut: false };
       } else {
         const vendorStartedAt = Date.now();
+        destructiveStarted = true;
+        updaterCommand = exec!.command;
         cleanStaleArtifacts(exec!.command);
         const vendor = await spawnSelfUpdate(engine, exec!, {
           totalBytes: directMeta.asset?.size,
@@ -2591,6 +2633,7 @@ async function runEngineCliUpdateCore(
       }
     } else {
       emitProgress(engine, { phase: 'installing' }, true);
+      destructiveStarted = true;
       const npmRun = await spawnNpmInstall(plan as NpmUpdatePlan);
       npmExecuted = npmRun.executed;
       res = npmRun.res;
@@ -2736,6 +2779,7 @@ async function runEngineCliUpdateCore(
         from: plan.from,
         to: plan.to,
         code: 'version-unchanged',
+        reason: 'version-unreadable',
         message: L(
           `升级命令已成功执行，但升级后无法读取版本 —— CLI 可能无法启动。${detail ? `\n${detail}` : ''}`,
           `The upgrade command succeeded but the version is unreadable afterwards — the CLI may fail to start.${detail ? `\n${detail}` : ''}`,
@@ -2794,6 +2838,7 @@ async function runEngineCliUpdateCore(
         ok: false,
         engine,
         code: 'version-unchanged',
+        reason: 'version-unchanged',
         message: L(
           `升级命令已成功执行，但版本仍为 ${after}（目标 ${plan.to}）—— 可能被另一处安装遮蔽。`,
           `The upgrade command succeeded but the version is still ${after} (target ${plan.to}) — another install may be shadowing it.`,
@@ -2808,6 +2853,56 @@ async function runEngineCliUpdateCore(
           execCommand: method === 'self' ? exec?.command : undefined,
           npmExecuted,
           reason: 'version-unchanged',
+        })),
+      };
+    }
+
+    // 装后认证闸：单一谓词（allowUncertified / 无清单 / self 无 target 都在
+    // decideAfterInstall 内处理）。落在未认证版本 = 必须回滚，而不是报 ok:true。
+    const afterDecision = decideAfterInstall({
+      before: plan.from,
+      after,
+      target: plan.to,
+      // 装后认证检查只在用户入口（enforceCertification）生效：内部/测试直调
+      // 保持低层执行器可达性（与装前闸同一口径），但用户显式 allowUncertified
+      // 仍由 decideAfterInstall 保证“不再撤销”。
+      certifiedList:
+        options.enforceCertification === true ? certifiedVersionList(engine) : undefined,
+      allowUncertified: options.allowUncertified,
+      method,
+    });
+    if (afterDecision.code === 'uncertified-after-install') {
+      log.warn('engine.update', 'engine CLI uncertified after upgrade', {
+        engine,
+        method,
+        before: plan.from,
+        after,
+        target: plan.to,
+        allowUncertified: options.allowUncertified === true,
+      });
+      const failure: EngineCliUpdateOutcome = {
+        ok: false,
+        engine,
+        from: plan.from,
+        to: plan.to,
+        code: 'uncertified',
+        reason: 'uncertified-after-install',
+        message: L(
+          `升级后版本 ${after} 未通过兼容性认证（目标 ${plan.to ?? ''}），已自动回滚。` +
+            '请先运行 npm run engine:doctor 认证该版本；用户显式「仍要升级」时才能跳过此闸。',
+          `Installed version ${after} is not compatibility-certified (target ${plan.to ?? ''}); rolled back. ` +
+            'Certify it with npm run engine:doctor first; only an explicit "upgrade anyway" may skip this gate.',
+        ),
+      };
+      return {
+        ...failure,
+        ...(await rollbackDestructiveFailure({
+          engine,
+          method,
+          plan,
+          execCommand: method === 'self' ? exec?.command : undefined,
+          npmExecuted,
+          reason: 'uncertified-after-install',
         })),
       };
     }
@@ -2830,11 +2925,26 @@ async function runEngineCliUpdateCore(
     return { ok: true, engine, from: plan.from, to };
   } catch (err) {
     log.warn('engine.update', 'engine CLI upgrade threw', { engine, method }, err);
+    // 破坏性阶段之后的异常（典型：安装成功后 deps.readCurrent 抛错）必须回滚，
+    // 否则 CLI 已被替换、用户却只看到失败。保留原失败 code/message，附带回滚结果。
+    const patch: RollbackPatch =
+      destructiveStarted && plan !== undefined
+        ? await rollbackDestructiveFailure({
+            engine,
+            method,
+            plan,
+            execCommand: updaterCommand,
+            npmExecuted,
+            reason: 'upgrade-threw',
+          })
+        : {};
     return {
       ok: false,
       engine,
       code: method === 'self' ? 'updater-failed' : 'npm-failed',
+      reason: 'upgrade-threw',
       message: err instanceof Error ? err.message : String(err),
+      ...patch,
     };
   } finally {
     running.delete(engine);

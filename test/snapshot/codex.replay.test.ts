@@ -21,6 +21,7 @@ import {
   readWireFrames,
   snapshotMode,
   stableStringify,
+  writeExpected,
   type ScenarioRef,
 } from './replay';
 
@@ -90,6 +91,12 @@ describe(`codex 适配器会话回放（${scenarios.length} 个场景）`, () =>
 
       const frames = readWireFrames(ref);
       const actual = normalizeTokens(normalizeFrames(frames));
+      if (mode === 'refresh') {
+        writeExpected(ref, actual);
+        return;
+      }
+      // eval：候选证据通常没有 expected.json —— 跳过逐字节比对。
+      if (mode === 'eval') return;
       const expected = readExpected(ref);
 
       expect(stableStringify(actual), `${scenario} 产出与期望不符`).toBe(stableStringify(expected));

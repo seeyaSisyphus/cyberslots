@@ -13,7 +13,8 @@
  *   node scripts/engine-doctor.mjs --engine kimi --scenarios basic-turn,approval --json
  *   node scripts/engine-doctor.mjs --selftest
  *
- * 退出码：0 = 全部场景录制成功；1 = 有场景失败或（--fail-on-diff）存在结构差异；
+ * 退出码：0 = 全部场景录制成功；1 = 有场景失败或（--fail-on-verdict）存在
+ * BLOCKING / INCONCLUSIVE 差异；
  * 2 = 参数/环境错误。
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -48,7 +49,7 @@ export function parseArgs(argv) {
     engineVersion: undefined,
     timeoutSec: 600,
     json: false,
-    failOnDiff: false,
+    failOnVerdict: false,
     selftest: false,
     help: false,
   };
@@ -70,7 +71,7 @@ export function parseArgs(argv) {
       if (!Number.isFinite(value) || value <= 0) throw new Error('--timeout 必须是正数（秒）');
       args.timeoutSec = value;
     } else if (flag === '--json') args.json = true;
-    else if (flag === '--fail-on-diff') args.failOnDiff = true;
+    else if (flag === '--fail-on-verdict') args.failOnVerdict = true;
     else if (flag === '--selftest') args.selftest = true;
     else if (flag === '--help' || flag === '-h') args.help = true;
     else throw new Error(`未知参数：${flag}`);
@@ -170,6 +171,10 @@ export function runDoctor(args, io = {}) {
     outDir,
     ok: scenarios.every((item) => item.status === 'recorded'),
     diffChanged: scenarios.some((item) => (item.diff?.frames?.length ?? 0) > 0),
+    // 只有 BLOCKING / INCONCLUSIVE 才阻断；REVIEW（仅值/疑似搬家）留人工审阅。
+    diffBlocking: scenarios.some(
+      (item) => item.diff?.verdict === 'BLOCKING' || item.diff?.verdict === 'INCONCLUSIVE',
+    ),
     scenarios,
   };
   writeFileSync(join(outDir, 'report.json'), `${JSON.stringify(report, null, 2)}\n`);
@@ -353,7 +358,7 @@ function main() {
     console.log(
       `用法：node scripts/engine-doctor.mjs --engine dsh|kimi|omp [--candidate <bin目录>] ` +
         `[--scenarios ${DOCTOR_SCENARIOS.join(',')}] [--out <dir>] [--engine-version <v>] ` +
-        `[--timeout 600] [--json] [--fail-on-diff]\n` +
+        `[--timeout 600] [--json] [--fail-on-verdict]\n` +
         `      node scripts/engine-doctor.mjs --selftest`,
     );
     process.exit(args.help ? 0 : 2);
@@ -367,8 +372,8 @@ function main() {
   }
   console.log(args.json ? JSON.stringify(report, null, 2) : formatDoctorMarkdown(report));
   const failed = !report.ok;
-  const changed = args.failOnDiff && report.diffChanged;
-  process.exit(failed || changed ? 1 : 0);
+  const blocked = args.failOnVerdict && report.diffBlocking;
+  process.exit(failed || blocked ? 1 : 0);
 }
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname)) {

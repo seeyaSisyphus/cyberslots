@@ -44,9 +44,9 @@ import {
   readExpected,
   readMeta,
   readWireFrames,
-  scenarioDir,
   snapshotMode,
   stableStringify,
+  writeExpected,
   type ScenarioRef,
 } from './replay';
 
@@ -511,10 +511,6 @@ async function buildRichSummary(harness: OmpTestHarness, env: ReplayEnv) {
   });
 }
 
-function writeExpected(ref: ScenarioRef, actual: string): void {
-  writeFileSync(join(scenarioDir(ref), 'expected.json'), `${actual}\n`, 'utf8');
-}
-
 afterEach(async () => {
   for (const harness of harnesses.splice(0)) {
     await harness.driver.settleChanges().catch(() => undefined);
@@ -600,7 +596,7 @@ describe('omp 真实录制回放', () => {
     });
     const actual = stableStringify(summary);
     if (mode === 'refresh') writeExpected(BASIC_REF, actual);
-    else expect(actual, '录制回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(BASIC_REF)));
+    else if (mode !== 'eval') expect(actual, '录制回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(BASIC_REF)));
   });
 
   it('edit：公开回答真实审批后回放 write 工具卡与结构化 diff', async () => {
@@ -670,7 +666,7 @@ describe('omp 真实录制回放', () => {
 
     const actual = stableStringify(await buildRichSummary(harness, env));
     if (mode === 'refresh') writeExpected(EDIT_REF, actual);
-    else expect(actual, 'edit 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(EDIT_REF)));
+    else if (mode !== 'eval') expect(actual, 'edit 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(EDIT_REF)));
   });
 
   it('edit 终态 locations 与 ChangeTracker 落到真实临时 cwd', async () => {
@@ -722,17 +718,28 @@ describe('omp 真实录制回放', () => {
     await promptPromise;
 
     const questionUiId = question.requestId.split('#')[0];
-    const outboundResponse = fake.outbound.find(
-      (frame) => frame.type === 'extension_ui_response' && Array.isArray(frame.answers),
-    );
-    expect(outboundResponse?.id).toBe(questionUiId);
-    expect(outboundResponse).toMatchObject({
-      answers: [{ selectedOptions: [firstOption] }],
-    });
+    // 18.18.6 把提问从 `ask`（answers 数组）改成 `select`（单个 value）：
+    // 断言必须按**入站 method** 分流，否则升级当天会把「协议换了形状」误报成适配器坏了。
     const askFrame = fake.inbound.find(
       (frame) => frame.type === 'extension_ui_request' && frame.method === 'ask',
     );
-    expect(askFrame).toBeTruthy();
+    const selectFrame = fake.inbound.find(
+      (frame) => frame.type === 'extension_ui_request' && frame.method === 'select',
+    );
+    expect(askFrame !== undefined || selectFrame !== undefined).toBe(true);
+    const outboundResponse = fake.outbound.find(
+      (frame) => frame.type === 'extension_ui_response' && frame.id === questionUiId,
+    );
+    expect(outboundResponse).toBeTruthy();
+    if (askFrame !== undefined) {
+      expect(outboundResponse).toMatchObject({
+        answers: [{ selectedOptions: [firstOption] }],
+      });
+    } else {
+      // select 形态：回传单个 value（脱敏后是占位串），且不得同时带 answers。
+      expect(typeof outboundResponse!.value).toBe('string');
+      expect((outboundResponse as { answers?: unknown }).answers).toBeUndefined();
+    }
     assertPromptCorrespondence(harness, plan);
 
     await settleAndDispose(harness);
@@ -748,7 +755,7 @@ describe('omp 真实录制回放', () => {
 
     const actual = stableStringify(await buildRichSummary(harness, env));
     if (mode === 'refresh') writeExpected(QUESTION_REF, actual);
-    else expect(actual, 'question 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(QUESTION_REF)));
+    else if (mode !== 'eval') expect(actual, 'question 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(QUESTION_REF)));
   });
 
   it('approval：真实 18.14 三项审批回放出非提问卡，并按 session 选项原样回传', async () => {
@@ -817,7 +824,7 @@ describe('omp 真实录制回放', () => {
 
     const actual = stableStringify(await buildRichSummary(harness, env));
     if (mode === 'refresh') writeExpected(APPROVAL_REF, actual);
-    else expect(actual, 'approval 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(APPROVAL_REF)));
+    else if (mode !== 'eval') expect(actual, 'approval 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(APPROVAL_REF)));
   });
 
   it('subagent：公开回答真实审批后回放 task 子代理卡、过程流与终态', async () => {
@@ -898,7 +905,7 @@ describe('omp 真实录制回放', () => {
 
     const actual = stableStringify(await buildRichSummary(harness, env));
     if (mode === 'refresh') writeExpected(SUBAGENT_REF, actual);
-    else expect(actual, 'subagent 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(SUBAGENT_REF)));
+    else if (mode !== 'eval') expect(actual, 'subagent 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(SUBAGENT_REF)));
   });
 
   it('cancel：等真实活动帧后公开 cancel，验证 cancelled 终态且无悬挂', async () => {
@@ -930,6 +937,6 @@ describe('omp 真实录制回放', () => {
 
     const actual = stableStringify(await buildRichSummary(harness, env));
     if (mode === 'refresh') writeExpected(CANCEL_REF, actual);
-    else expect(actual, 'cancel 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(CANCEL_REF)));
+    else if (mode !== 'eval') expect(actual, 'cancel 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(CANCEL_REF)));
   });
 });

@@ -66,7 +66,7 @@
             }
           },
           "running": false,
-          "sessionId": "wire-mwadun4k",
+          "sessionId": "wire-mwayi0it",
           "updatedAt": "<ts>"
         }
       ],
@@ -130,7 +130,7 @@
             }
           },
           "running": false,
-          "sessionId": "wire-mwadun4k",
+          "sessionId": "wire-mwayi0it",
           "updatedAt": "<ts>"
         }
       ],
@@ -142,7 +142,7 @@
   {
     "agentPresetProjection": "<text:length=8>",
     "contextPressure": null,
-    "cursor": 2,
+    "cursor": 4,
     "events": [
       {
         "kind": "assistantBaseline",
@@ -164,7 +164,7 @@
     "inserted": [
       {
         "id": "<uuid>",
-        "rpcId": "<text:length=36>"
+        "rpcId": "<uuid>"
       }
     ],
     "kind": "inboxSpliced",
@@ -208,7 +208,7 @@
     "raw": {
       "args": [
         "<text:length=13>",
-        1794296576678
+        1794331261303
       ],
       "event": "api-session/activity",
       "type": "emit"
@@ -218,7 +218,7 @@
   {
     "kind": "userMessage",
     "messageId": "<uuid>",
-    "rpcId": "<text:length=36>",
+    "rpcId": "<uuid>",
     "seq": 10,
     "sessionId": "<sessionId>",
     "sourceKind": "user",
@@ -271,7 +271,7 @@
     "time": "<ts>"
   },
   {
-    "attemptId": "<text:length=15>",
+    "attemptId": "wire-mwayi0it:1",
     "kind": "thinkingDelta",
     "sessionId": "<sessionId>",
     "text": "<text:length=3>"

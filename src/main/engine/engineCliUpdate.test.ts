@@ -45,6 +45,7 @@ import {
   phaseFromUpdaterLine,
   type EngineCliUpdateDeps,
 } from './engineCliUpdate';
+import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { ENGINE_LABELS, type EngineCliUpdateProgress, type EngineId } from '@shared/types';
 
 // npmGlobal / 引擎解析器都要打真实文件系统；这里按需 mock 到受控布局。
@@ -1008,33 +1009,57 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     expect(engineCliUpdateQueued()).toContain('kimi');
   });
 
-  it('用户入口认证闸：未认证目标版本拒绝升级，且不停引擎/不跑 npm', async () => {
+  it('用户入口认证闸：latest 未认证时钉到最高已认证版本（不再一律拒绝）', async () => {
+    // 新语义：latest 未认证 ≠ 拒绝升级。能钉版本（npm）时应升到「不高于 latest 的最高已认证版本」，
+    // 否则「只升已认证版本」会变成永久红灯 —— 这正是 registry latest 跑在认证前面的常态。
     primeLatest('9.9.9');
     resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
     const stopEngine = vi.fn(async () => undefined);
-    const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent: async () => '2.5.0' });
+    const readCurrent = vi.fn().mockResolvedValueOnce('2.5.0').mockResolvedValue('2.5.2');
+    const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent });
+    const res = await runEngineCliUpdate('kimi', settings, d, { enforceCertification: true });
+    expect(res.code).not.toBe('uncertified');
+    expect(res.to).toBe('2.5.2');
+    expect(spawnProbeStub.fn).toHaveBeenCalledWith(
+      expect.objectContaining({ args: expect.arrayContaining(['@moonshot-ai/kimi-code@2.5.2']) }),
+      expect.any(Number),
+    );
+
+    // 用户显式「仍要升级」→ 目标是 registry latest（不静默改成认证旧版）。
+    // 由 resolveUpdateTarget 单测覆盖（allowUncertified → to=latest）；这里只钉
+    // 「严格模式不再把 latest 未认证当拒绝」这一条行为变化。
+  });
+
+  it('用户入口认证闸：没有可钉的已认证版本 → 未认证目标拒绝升级，且不停引擎/不跑 npm', async () => {
+    // latest 低于所有已认证版本（异常 registry）或清单为空时，退回 latest 交给认证闸拦截。
+    primeLatest('2.4.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const stopEngine = vi.fn(async () => undefined);
+    const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent: async () => '2.3.0' });
     const res = await runEngineCliUpdate('kimi', settings, d, { enforceCertification: true });
     expect(res.code).toBe('uncertified');
     expect(res.ok).toBe(false);
-    expect(res.to).toBe('9.9.9');
+    expect(res.to).toBe('2.4.0');
     expect(stopEngine).not.toHaveBeenCalled();
     expect(spawnProbeStub.fn).not.toHaveBeenCalled();
-
-    const allowed = await runEngineCliUpdate('kimi', settings, d, {
-      enforceCertification: true,
-      allowUncertified: true,
-    });
-    expect(allowed.code).not.toBe('uncertified');
   });
 
-  it('认证清单版本放行：2.5.0 目标不触发 uncertified', async () => {
-    primeLatest('2.5.0');
-    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
-    const stopEngine = vi.fn(async () => undefined);
-    const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent: async () => '2.4.0' });
-    const res = await runEngineCliUpdate('kimi', settings, d, { enforceCertification: true });
-    expect(res.code).not.toBe('uncertified');
-    expect(stopEngine).toHaveBeenCalled();
+  it('认证清单内版本放行：2.5.0 目标不触发 uncertified（真实谓词，非测试专用分支）', async () => {
+    // 这里临时改写清单内容，
+    // 验证的是生产谓词 needsCertification 的放行分支；finally 恢复，避免污染其他用例。
+    const original = ENGINE_CERTIFIED_VERSIONS.kimi;
+    (ENGINE_CERTIFIED_VERSIONS as { kimi?: readonly string[] }).kimi = ['2.5.0'];
+    try {
+      primeLatest('2.5.0');
+      resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+      const stopEngine = vi.fn(async () => undefined);
+      const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent: async () => '2.4.0' });
+      const res = await runEngineCliUpdate('kimi', settings, d, { enforceCertification: true });
+      expect(res.code).not.toBe('uncertified');
+      expect(stopEngine).toHaveBeenCalled();
+    } finally {
+      (ENGINE_CERTIFIED_VERSIONS as { kimi?: readonly string[] }).kimi = original;
+    }
   });
 
   it('kimi 原生 delegated（目标版本未知）→ enforceCertification 必须 uncertified', async () => {
@@ -1085,6 +1110,105 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     const res = await runEngineCliUpdate('claude', settings, d, { enforceCertification: true });
     expect(res.code).not.toBe('uncertified');
     expect(stopEngine).toHaveBeenCalled();
+  });
+
+  it('latest 未认证但存在已认证更高版本 → 目标/显示命令/argv 三者都钉到已认证版本', async () => {
+    const original = ENGINE_CERTIFIED_VERSIONS.kimi;
+    (ENGINE_CERTIFIED_VERSIONS as { kimi?: readonly string[] }).kimi = ['2.5.2'];
+    try {
+      primeLatest('2.5.3');
+      resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+      const { info, plan } = await computeEngineCliPlan({
+        engine: 'kimi',
+        settings,
+        currentVersion: '2.5.0',
+        force: true,
+      });
+      // 关键负例：回退成「普通引擎恒返回 latest」→ 这里会变成 2.5.3，用例红。
+      expect(plan?.to).toBe('2.5.2');
+      expect(info.updateCommand).toContain('@moonshot-ai/kimi-code@2.5.2');
+
+      const calls: Array<{ args: string[] }> = [];
+      spawnProbeStub.fn.mockImplementation(async (spec: { args: string[] }) => {
+        calls.push(spec);
+        return { status: 0, stdout: '', stderr: '', timedOut: false };
+      });
+      const readCurrent = vi.fn().mockResolvedValueOnce('2.5.0').mockResolvedValue('2.5.2');
+      const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent }));
+      expect(res.ok).toBe(true);
+      expect(res.to).toBe('2.5.2');
+      expect(calls).toHaveLength(1);
+      // 显示命令与实际 argv 同源：两边都必须是钉住的 2.5.2。
+      expect(calls[0]!.args.at(-1)).toBe('@moonshot-ai/kimi-code@2.5.2');
+      expect(info.updateCommand).toContain(calls[0]!.args.at(-1)!);
+    } finally {
+      (ENGINE_CERTIFIED_VERSIONS as { kimi?: readonly string[] }).kimi = original;
+    }
+  });
+
+  it('allowUncertified：装后不再撤销用户选择（未认证也不回滚）', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const calls: Array<{ args: string[] }> = [];
+    spawnProbeStub.fn.mockImplementation(async (spec: { args: string[] }) => {
+      calls.push(spec);
+      return { status: 0, stdout: '', stderr: '', timedOut: false };
+    });
+    const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
+    const res = await runEngineCliUpdate(
+      'kimi',
+      settings,
+      deps({ readCurrent }),
+      { enforceCertification: true, allowUncertified: true },
+    );
+    expect(res.ok).toBe(true);
+    // 只有一次安装，没有回滚（回滚会再 spawn 一次 npm）。
+    expect(calls).toHaveLength(1);
+    expect(res.rolledBack).toBeUndefined();
+  });
+
+  it('装后落到未认证版本 → uncertified-after-install 回滚（保留稳定 reason）', async () => {
+    const original = ENGINE_CERTIFIED_VERSIONS.kimi;
+    (ENGINE_CERTIFIED_VERSIONS as { kimi?: readonly string[] }).kimi = ['2.0.0'];
+    try {
+      primeLatest('2.0.0');
+      resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+      const calls: Array<{ args: string[] }> = [];
+      spawnProbeStub.fn.mockImplementation(async (spec: { args: string[] }) => {
+        calls.push(spec);
+        return { status: 0, stdout: '', stderr: '', timedOut: false };
+      });
+      // 计划目标 2.0.0（已认证），装后回读却是别处遮蔽的 9.9.9（未认证）。
+      const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('9.9.9');
+      const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent }), {
+        enforceCertification: true,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.code).toBe('uncertified');
+      expect(res.reason).toBe('uncertified-after-install');
+      expect(res.rolledBack).toBe(true);
+      expect(calls).toHaveLength(2);
+      expect(calls[1]!.args.at(-1)).toBe('@moonshot-ai/kimi-code@1.0.0');
+    } finally {
+      (ENGINE_CERTIFIED_VERSIONS as { kimi?: readonly string[] }).kimi = original;
+    }
+  });
+
+  it('安装后 readCurrent 抛错 → 外层 catch 仍回滚，保留原失败类', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    spawnProbeStub.fn.mockResolvedValue({ status: 0, stdout: '', stderr: '', timedOut: false });
+    const readCurrent = vi
+      .fn()
+      .mockResolvedValueOnce('1.0.0')
+      .mockRejectedValueOnce(new Error('probe boom'));
+    const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent }));
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('npm-failed');
+    expect(res.reason).toBe('upgrade-threw');
+    expect(res.message).toContain('probe boom');
+    expect(res.rolledBack).toBe(true);
+    expect(spawnProbeStub.fn).toHaveBeenCalledTimes(2);
   });
 
   it('已是最新 → not-outdated，且不停引擎', async () => {
@@ -1376,7 +1500,7 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     expect(calls).toHaveLength(2);
     const forward = calls[0]!;
     const rollback = calls[1]!;
-    expect(forward.args.at(-1)).toBe('@moonshot-ai/kimi-code@latest');
+    expect(forward.args.at(-1)).toBe('@moonshot-ai/kimi-code@2.0.0');
     // 回滚钉到升级前读到的确切版本，绝不复用 latest / dist-tag。
     expect(rollback.args.at(-1)).toBe('@moonshot-ai/kimi-code@1.0.0');
     // 复用同一 npm 可执行文件、prefix 与 --allow-scripts 口径。
@@ -1556,7 +1680,7 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     expect(spec.args[spec.args.indexOf('--prefix') + 1]).toBe(PREFIX);
     // 必须是单个 `=` 形式参数：拆成两个会被当成 flag 的值吞掉包名。
     expect(spec.args).toContain('--allow-scripts=@moonshot-ai/kimi-code');
-    expect(spec.args.at(-1)).toBe('@moonshot-ai/kimi-code@latest');
+    expect(spec.args.at(-1)).toBe('@moonshot-ai/kimi-code@2.0.0');
   });
 
   it('npm 执行走 `node <npm-cli.js>` 形态（含空格 prefix 不被 shell 拆分）', async () => {
@@ -1588,7 +1712,7 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
       expect(spec.args[0]).toBe(npmCliJs);
       expect(spec.args[1]).toBe('install');
       expect(spec.args[spec.args.indexOf('--prefix') + 1]).toBe(tmp);
-      expect(spec.args.at(-1)).toBe('@moonshot-ai/kimi-code@latest');
+      expect(spec.args.at(-1)).toBe('@moonshot-ai/kimi-code@2.0.0');
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

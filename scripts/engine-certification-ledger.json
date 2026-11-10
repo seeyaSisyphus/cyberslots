@@ -1,0 +1,74 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "engine": "dsh",
+      "version": "0.1.7-rc.2",
+      "scenarios": [
+        "assistant-stream-text",
+        "snapshot-projections",
+        "tool-result-v4"
+      ],
+      "evidenceSha256": "c4b2afc6ab940ee3c21f418f27498853602734c046550ecfa04dd3b15d493bc2",
+      "recordedAt": null,
+      "engineVersionSource": "legacy-unknown",
+      "sanitizerPolicy": "legacy-unknown-v0",
+      "anomalies": [],
+      "evidenceStatus": "live"
+    },
+    {
+      "engine": "dsh",
+      "version": "0.2.2-rc.1",
+      "scenarios": [
+        "approval",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "question",
+        "subagent"
+      ],
+      "evidenceSha256": "2b5defaf098654fbbcac7e527944e6ee94703f74dfcf35079e17cf15afa1ddcb",
+      "recordedAt": null,
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "legacy-unknown-v0",
+      "anomalies": [],
+      "evidenceStatus": "live"
+    },
+    {
+      "engine": "kimi",
+      "version": "2.5.2",
+      "scenarios": [
+        "approval",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "question",
+        "subagent"
+      ],
+      "evidenceSha256": "2ddad5c1acef5bdae68e707c47bcd5c8ba580a71410adab591dad41875c0d8d9",
+      "recordedAt": null,
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "legacy-unknown-v0",
+      "anomalies": [],
+      "evidenceStatus": "live"
+    },
+    {
+      "engine": "omp",
+      "version": "18.18.6",
+      "scenarios": [
+        "approval",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "question",
+        "subagent"
+      ],
+      "evidenceSha256": "eb6381db3c7b77ee8bb00de1ac28894b8ffa3c35ce610d725a716f01b4647d9e",
+      "recordedAt": null,
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "legacy-unknown-v0",
+      "anomalies": [],
+      "evidenceStatus": "live"
+    }
+  ]
+}

@@ -21,6 +21,7 @@ import {
   readWireFrames,
   replayScenario,
   snapshotMode,
+  writeExpected,
   type ScenarioRef,
 } from './replay';
 
@@ -107,8 +108,15 @@ describe(`opencode 适配器会话回放（${scenarios.length} 个场景）`, ()
       expect(success!.data.name, 'success 帧若带 name，这条回放就不覆盖 toolNames 缓存路径').toBeUndefined();
 
       const result = replayScenario(ref, normalizeFrames);
-      expect(result.diff, `${scenario} 产出与期望不符：\n${result.diff}`).toBe('');
-      expect(result.ok).toBe(true);
+      if (mode === 'refresh') {
+        writeExpected(ref, result.actual);
+        return;
+      }
+      // eval：replayScenario 已跳过 expected 比对，只保留驱动产物与按 method 断言。
+      if (mode !== 'eval') {
+        expect(result.diff, `${scenario} 产出与期望不符：\n${result.diff}`).toBe('');
+        expect(result.ok).toBe(true);
+      }
 
       // 明确断言「只有 plan.update」：不得落工具卡，也不得混入其它事件。
       const events = result.actual as EngineEvent[];

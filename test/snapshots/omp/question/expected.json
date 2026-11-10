@@ -6,7 +6,7 @@
       "permission.request": 1,
       "permission.resolved": 1,
       "text.delta": 5,
-      "thinking.delta": 60,
+      "thinking.delta": 53,
       "tool.upsert": 2,
       "turn.ended": 1,
       "turn.started": 1
@@ -17,12 +17,12 @@
         "turnId": 1,
         "usage": {
           "apiCalls": 2,
-          "cachedInputTokens": 27392,
+          "cachedInputTokens": 28416,
           "contextMax": 1048576,
-          "contextUsed": 13771,
-          "inputTokens": 27801,
-          "outputTokens": 267,
-          "totalTokens": 28068
+          "contextUsed": 14280,
+          "inputTokens": 28811,
+          "outputTokens": 249,
+          "totalTokens": 29060
         }
       }
     ]
@@ -39,14 +39,27 @@
           3,
           3,
           4,
-          4,
-          2,
-          3,
-          1,
-          5,
-          3,
-          4,
           8,
+          4,
+          9,
+          7,
+          9,
+          6,
+          4,
+          4,
+          5,
+          1,
+          4,
+          4,
+          5,
+          9,
+          3,
+          5,
+          5,
+          1,
+          4,
+          3,
+          4,
           4,
           9,
           7,
@@ -56,32 +69,15 @@
           6,
           4,
           8,
-          1,
-          5,
-          5,
-          4,
-          6,
-          7,
-          1,
-          5,
-          6,
-          5,
-          2,
-          3,
-          1,
-          8,
-          3,
-          4,
-          7,
           1
         ],
-        "placeholders": 41,
+        "placeholders": 37,
         "residualChars": 0
       },
       "turnId": 1
     },
     {
-      "answeredOptionId": "<text:length=9>",
+      "answeredOptionId": "<text:length=62>",
       "answeredOptionIds": null,
       "isQuestion": true,
       "kind": "ask_user",
@@ -100,7 +96,7 @@
       "status": "completed",
       "text": {
         "lengths": [
-          24
+          41
         ],
         "placeholders": 1,
         "residualChars": 0
@@ -124,10 +120,7 @@
           3,
           5,
           9,
-          2,
-          4,
-          5,
-          2,
+          1,
           4,
           2,
           6,
@@ -141,7 +134,7 @@
           7,
           1
         ],
-        "placeholders": 19,
+        "placeholders": 16,
         "residualChars": 0
       },
       "turnId": 1
@@ -169,12 +162,12 @@
       "turnId": 1,
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 27392,
+        "cachedInputTokens": 28416,
         "contextMax": 1048576,
-        "contextUsed": 13771,
-        "inputTokens": 27801,
-        "outputTokens": 267,
-        "totalTokens": 28068
+        "contextUsed": 14280,
+        "inputTokens": 28811,
+        "outputTokens": 249,
+        "totalTokens": 29060
       }
     }
   ],
@@ -190,14 +183,27 @@
           3,
           3,
           4,
-          4,
-          2,
-          3,
-          1,
-          5,
-          3,
-          4,
           8,
+          4,
+          9,
+          7,
+          9,
+          6,
+          4,
+          4,
+          5,
+          1,
+          4,
+          4,
+          5,
+          9,
+          3,
+          5,
+          5,
+          1,
+          4,
+          3,
+          4,
           4,
           9,
           7,
@@ -207,26 +213,9 @@
           6,
           4,
           8,
-          1,
-          5,
-          5,
-          4,
-          6,
-          7,
-          1,
-          5,
-          6,
-          5,
-          2,
-          3,
-          1,
-          8,
-          3,
-          4,
-          7,
           1
         ],
-        "placeholders": 41,
+        "placeholders": 37,
         "residualChars": 0
       },
       "turnId": 1
@@ -238,7 +227,7 @@
     {
       "detail": {
         "lengths": [
-          24
+          41
         ],
         "placeholders": 1,
         "residualChars": 0
@@ -265,10 +254,7 @@
           3,
           5,
           9,
-          2,
-          4,
-          5,
-          2,
+          1,
           4,
           2,
           6,
@@ -282,7 +268,7 @@
           7,
           1
         ],
-        "placeholders": 19,
+        "placeholders": 16,
         "residualChars": 0
       },
       "turnId": 1

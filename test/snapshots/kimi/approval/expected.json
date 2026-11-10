@@ -74,12 +74,7 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=26>",
-      "turnId": 1,
-      "type": "text.delta"
-    },
-    {
-      "text": "<text:length=85>",
+      "text": "<text:length=59>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -92,10 +87,10 @@
         "apiCalls": 2,
         "cachedInputTokens": 22272,
         "contextMax": 1048576,
-        "contextUsed": 21058,
-        "inputTokens": 41990,
-        "outputTokens": 74,
-        "totalTokens": 42064
+        "contextUsed": 21063,
+        "inputTokens": 41999,
+        "outputTokens": 81,
+        "totalTokens": 42080
       }
     },
     {
@@ -126,7 +121,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=26><text:length=85>",
+      "text": "<text:length=59>",
       "turnId": 1
     },
     {
@@ -148,7 +143,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=26><text:length=85>",
+      "text": "<text:length=59>",
       "turnId": 1
     },
     {
@@ -178,8 +173,8 @@
     },
     "recorded": {
       "ops": {
-        "append": 31,
-        "frame.upsert": 29,
+        "append": 18,
+        "frame.upsert": 35,
         "interaction.upsert": 2,
         "marker.upsert": 2,
         "prompt.upsert": 3,
@@ -195,14 +190,14 @@
         "task": 2,
         "task.list": 1,
         "todo": 1,
-        "transcript.ops": 63,
+        "transcript.ops": 59,
         "transcript.reset": 1,
         "usage": 4
       }
     },
     "replayed": {
       "ops": {
-        "frame.upsert": 23,
+        "frame.upsert": 30,
         "interaction.upsert": 2,
         "marker.upsert": 2,
         "prompt.upsert": 3,
@@ -218,7 +213,7 @@
         "task": 2,
         "task.list": 1,
         "todo": 1,
-        "transcript.ops": 63,
+        "transcript.ops": 59,
         "transcript.reset": 1,
         "usage": 4
       }

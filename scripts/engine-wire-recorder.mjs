@@ -1105,6 +1105,9 @@ export function writeRecording(outputDir, recorder, meta, options = {}) {
     engineVersion: meta.engineVersion ?? 'unknown',
     protocolGen: meta.protocolGen ?? 'unknown',
     source: 'recorded',
+    // 版本来源必须可核：probe = 录制时现场探测；flag = 调用方用 --engine-version 指定。
+    // 认证只接受 probe（engine-evidence 与认证台账校验都按此字段判）。
+    engineVersionSource: meta.engineVersionSource ?? 'unknown',
     normalizer: meta.normalizer,
     configProfile: meta.configProfile ?? 'probe-default',
     assembly: meta.assembly ?? 'public-adapter-direct',
@@ -1793,6 +1796,8 @@ export async function recordScenario(args) {
           args.description ??
           `${args.engine} ${args.scenario}: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）`,
         engineVersion: engineVersion ?? 'unknown',
+        engineVersionSource:
+          args.engineVersion !== undefined ? 'flag' : engineVersion !== undefined ? 'probe' : 'unknown',
         protocolGen: args.protocolGen ?? defaults.protocolGen,
         normalizer: defaults.normalizer,
         configProfile: 'probe-default',

@@ -6,6 +6,7 @@
     "turn.started",
     "usage.update",
     "tool.upsert",
+    "thinking.delta",
     "text.delta",
     "turn.ended"
   ],
@@ -52,12 +53,37 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=41>",
+      "status": "in_progress",
+      "toolName": "<text:length=5>",
       "turnId": 1,
-      "type": "text.delta"
+      "type": "tool.upsert"
     },
     {
-      "text": "<text:length=90>",
+      "locations": [
+        "<cwd>/WIRE_EDIT.txt"
+      ],
+      "status": "in_progress",
+      "toolKind": "edit",
+      "toolName": "<text:length=5>",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "locations": [
+        "<cwd>/WIRE_EDIT.txt"
+      ],
+      "status": "completed",
+      "text": "<text:length=108>",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "text": "<text:length=623>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=119>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -67,13 +93,13 @@
       "turnId": 1,
       "type": "turn.ended",
       "usage": {
-        "apiCalls": 2,
-        "cachedInputTokens": 22272,
+        "apiCalls": 3,
+        "cachedInputTokens": 43520,
         "contextMax": 1048576,
-        "contextUsed": 21149,
-        "inputTokens": 42077,
-        "outputTokens": 123,
-        "totalTokens": 42200
+        "contextUsed": 21457,
+        "inputTokens": 63492,
+        "outputTokens": 360,
+        "totalTokens": 63852
       }
     },
     {
@@ -94,9 +120,20 @@
       "turnId": 1
     },
     {
+      "kind": "tool_call",
+      "locations": [
+        "<cwd>/WIRE_EDIT.txt"
+      ],
+      "status": "completed",
+      "text": "<text:length=108>",
+      "toolKind": "edit",
+      "toolName": "<text:length=5>",
+      "turnId": 1
+    },
+    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=41><text:length=90>",
+      "text": "<text:length=119>",
       "turnId": 1
     },
     {
@@ -119,9 +156,26 @@
       "turnId": 1
     },
     {
+      "detail": "<text:length=108>",
+      "kind": "tool_call",
+      "locations": [
+        "<cwd>/WIRE_EDIT.txt"
+      ],
+      "status": "completed",
+      "toolKind": "edit",
+      "toolName": "<text:length=5>",
+      "turnId": 1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=623>",
+      "turnId": 1
+    },
+    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=41><text:length=90>",
+      "text": "<text:length=119>",
       "turnId": 1
     },
     {
@@ -140,10 +194,10 @@
     },
     "recorded": {
       "ops": {
-        "append": 38,
-        "frame.upsert": 60,
+        "append": 187,
+        "frame.upsert": 110,
         "prompt.upsert": 1,
-        "step.upsert": 3,
+        "step.upsert": 5,
         "turn.upsert": 2
       },
       "wsIn": {
@@ -153,16 +207,16 @@
         "session.meta.updated": 1,
         "task.list": 1,
         "todo": 1,
-        "transcript.ops": 94,
+        "transcript.ops": 296,
         "transcript.reset": 1,
-        "usage": 4
+        "usage": 5
       }
     },
     "replayed": {
       "ops": {
-        "frame.upsert": 54,
+        "frame.upsert": 104,
         "prompt.upsert": 1,
-        "step.upsert": 3,
+        "step.upsert": 5,
         "turn.upsert": 2
       },
       "wsIn": {
@@ -172,9 +226,9 @@
         "session.meta.updated": 1,
         "task.list": 1,
         "todo": 1,
-        "transcript.ops": 94,
+        "transcript.ops": 296,
         "transcript.reset": 1,
-        "usage": 4
+        "usage": 5
       }
     }
   }

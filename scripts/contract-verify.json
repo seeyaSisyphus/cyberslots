@@ -487,6 +487,50 @@
         "src/main/engine/SessionManager.ts",
         "src/main/engine/EngineAdapter.ts"
       ]
+    },
+    "542": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/RailAlignment.test.tsx",
+        "test/conformance/rails.conformance.test.ts",
+        "src/renderer/src/components/Composer.queueAlign.test.tsx",
+        "src/renderer/src/components/BackgroundRail.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/railLayout.ts",
+        "src/renderer/src/components/railRow.tsx",
+        "src/renderer/src/components/PlanWidget.tsx",
+        "src/renderer/src/components/ChangesBar.tsx",
+        "src/renderer/src/components/BackgroundRail.tsx",
+        "src/renderer/src/components/ShadowGitRail.tsx",
+        "src/renderer/src/components/TowerRail.tsx",
+        "src/renderer/src/components/WorkflowRail.tsx",
+        "src/renderer/src/components/ContextOverflowRail.tsx",
+        "src/renderer/src/components/CronRail.tsx",
+        "src/renderer/src/components/WorktreeMergeBar.tsx",
+        "src/renderer/src/components/Composer.tsx",
+        "src/renderer/src/components/race/RaceStatusPill.tsx"
+      ]
+    },
+    "543": {
+      "kind": "invariant",
+      "verify": [
+        "test/engineCertification.snapshots.test.ts"
+      ],
+      "owner": [
+        "src/shared/engineCertification.ts",
+        "scripts/engine-evidence.mjs"
+      ]
+    },
+    "544": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/engineCliUpdatePolicy.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/engineCliUpdate.ts",
+        "src/main/engine/engineCliUpdatePolicy.ts"
+      ]
     }
   }
 }

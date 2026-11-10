@@ -248,3 +248,7 @@
 528. **引擎升级认证与失败回滚契约（强制）**：用户侧「一键升级」只允许升到认证清单内的版本；目标版本未知（`latest === undefined`）按**未认证**处理并拒绝，显式 `allowUncertified` 才放行。认证证据必须来自真实 `recorded` cassette（`source` / `protocolGen` 必填，`synthetic` / `derived` 不参与认证），清单与夹具双向校验。安装失败 / 装完版本未变 / 升级后读不到版本时，npm 形态必须重装**精确旧版本**（不得走 dist-tag）；self 形态只在能确认备份时恢复，否则如实返回 `unsupported`；用户取消、忙闸入队、计划阶段失败、未认证拦截一律不回滚。
 
 529. **适配器事件世代与 dispose 事件契约（强制）**：适配器事件 sink 必须在构造期捕获 `adapterEpoch`，close / delete / suspend / CLI 升级停引擎 / quit / rehome / engine-exited 都要推进；事件入口必须在 `withSessionTurnId` / fold / forward / 不变量 / 后台台账**之前**丢弃旧代帧。会话销毁不广播业务终态（契约 210），但适配器 dispose 仍须内部结清在途回合（dsh / omp / antigravity / pi 补 `turn.ended`，pi 另发 `error`，qoder 只发 `session.status closed`，kimi / claude / codex / opencode 静默）；会话仍存活的 rehome 必须先 `retire → dispose → bump`，保证旧回合终态恰好广播一次。
+
+543. **引擎升级证据来源与认证原子性契约（强制）**：认证只认 `source:'recorded'` + `engineVersionSource:'probe'` + live 台账条目，且条目 `evidenceSha256` 必须与 `wire.jsonl`/`expected.json`/`snapshot.json` 三件套现场重算一致（改任一字节即红）；`flag`/`legacy-unknown`/`synthetic` 可回放但不得支撑认证。证据、期望、台账、认证清单必须同一提交单元落地：台账为空或某版本无 live 条目时不得把版本留在 `ENGINE_CERTIFIED_VERSIONS`，晋级唯一写口是 `scripts/engine-evidence.mjs` 的 promote（先归档旧 live，再写新 live，重算 sha 后追加台账）。
+
+544. **引擎升级目标钉版本与装后闸契约（强制）**：目标版本必须在计划阶段钉死 —— `latest` 已认证取 `latest`，否则取「不高于 `latest` 且高于当前」的最高已认证版本；`latest` 未知不猜目标，委托更新器（self/native）不可钉版本。安装 argv 与界面显示命令同源（末项 `<pkg>@<目标版本>`），装后按单一谓词判定：无清单 / 已认证 / `allowUncertified` 一律保留（`allowUncertified` 只放行不撤销），未认证回滚 `uncertified-after-install`、读不到版本回滚 `version-unreadable`；取消、忙闸、计划失败、未认证拦截不回滚，已进入破坏性阶段后的异常必须回滚。

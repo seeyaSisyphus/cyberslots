@@ -12,9 +12,6 @@
  * （**先确认新行为正确**，否则快照就从回归防护退化成「把当前行为记成正确」）。
  */
 
-import { writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-
 import { describe, expect, it } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
@@ -27,9 +24,8 @@ import {
   readExpected,
   readMeta,
   readWireFrames,
-  scenarioDir,
   snapshotMode,
-  stableStringify,
+  writeExpected,
   type ScenarioRef,
 } from './snapshot/replay';
 
@@ -96,10 +92,12 @@ describe(`pi 适配器会话回放（${scenarios.length} 个场景）`, () => {
       const actual = await replayEvents(readWireFrames(ref));
       if (mode === 'refresh') {
         // 只有显式 `CS_SNAPSHOT=refresh CS_SNAPSHOT_ALLOW_WRITE=1` 才会走到这里
-        // （`assertRecordAllowed` 已在上面把关）。
-        writeFileSync(join(scenarioDir(ref), 'expected.json'), `${stableStringify(actual)}\n`, 'utf8');
+        // （`assertRecordAllowed` 已在上面把关）；写盘只经唯一写口。
+        writeExpected(ref, actual);
         return;
       }
+      // eval：候选证据通常没有 expected.json —— 跳过逐字节比对，驱动结果仍被收集。
+      if (mode === 'eval') return;
       const expected = readExpected(ref);
       expect(actual, `${scenario} 的事件序列漂移（确认新行为正确后再 refresh）`).toEqual(expected);
     });
