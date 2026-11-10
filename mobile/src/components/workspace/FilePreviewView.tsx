@@ -53,6 +53,7 @@ import { useBackIntercept } from '../../hooks/useBackIntercept';
 import { fileRefSnippet, selectionSnippet } from './draftQuote';
 import { previewLineDiff } from './sourcePreview';
 import { fmtBytes } from '@shared/format';
+import { resolveRelativeSiblingPath } from '@shared/localLinks';
 
 const GIT_COLORS: Record<string, string> = {
   M: 'var(--warn)',
@@ -80,6 +81,7 @@ export function FilePreviewView({
   path,
   root,
   refreshKey,
+  readOnly = false,
   onAddToDraft,
   onAddFileRef,
   registerLeaveGuard,
@@ -92,6 +94,8 @@ export function FilePreviewView({
    *  root 也探不到即视为网络盘瞬断，保守不动（桌面 FilePreview 同源判据）。 */
   root: string;
   refreshKey: number | string;
+  /** 工作区外只读文档（如引擎产物目录下的计划/报告）：隐藏编辑入口、禁写盘与 git 基准查询。 */
+  readOnly?: boolean;
   /** 片段引用出口（选区引用 / 文件引用缺省回退），未传则引用按钮与选区气泡关闭。 */
   onAddToDraft?: (snippet: string) => void;
   /** 文件引用魔法贴出口（输入框胶囊行）；提供后「添加到对话」优先走胶囊通道。 */
@@ -114,9 +118,9 @@ export function FilePreviewView({
   // -------------------------------------------------------------- 编辑态
   const fileKey0 = `${sessionId}|${path}`;
   // 挂载时若该文件留有未保存快照，直接恢复编辑态（桌面 restoreDirty 同款语义）。
-  const [editing, setEditing] = useState<boolean>(() => draftSnapshots.has(fileKey0));
-  const [draft, setDraft] = useState<string | null>(() => draftSnapshots.get(fileKey0)?.draft ?? null);
-  const [baseline, setBaseline] = useState<string>(() => draftSnapshots.get(fileKey0)?.baseline ?? '');
+  const [editing, setEditing] = useState<boolean>(() => !readOnly && draftSnapshots.has(fileKey0));
+  const [draft, setDraft] = useState<string | null>(() => (readOnly ? null : draftSnapshots.get(fileKey0)?.draft ?? null));
+  const [baseline, setBaseline] = useState<string>(() => (readOnly ? '' : draftSnapshots.get(fileKey0)?.baseline ?? ''));
   const [enteringEdit, setEnteringEdit] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
@@ -236,7 +240,9 @@ export function FilePreviewView({
     setError('');
     void Promise.all([
       client.call<RemoteFileContent>('fs.read', { sessionId, path }, 30_000),
-      client.call<RemoteGitBaseContent>('fs.gitBase', { sessionId, path }, 30_000).catch(() => ({ base: null, status: '' })),
+      readOnly
+        ? Promise.resolve<RemoteGitBaseContent>({ base: null, status: '' })
+        : client.call<RemoteGitBaseContent>('fs.gitBase', { sessionId, path }, 30_000).catch(() => ({ base: null, status: '' })),
     ])
       .then(([content, base]) => {
         if (!alive) return;
@@ -279,7 +285,7 @@ export function FilePreviewView({
     return () => {
       alive = false;
     };
-  }, [sessionId, path, refreshKey, reloadTick]);
+  }, [sessionId, path, refreshKey, reloadTick, readOnly]);
 
   // 预览态对已加载文本；编辑态对未保存草稿实时重算（桌面 FilePreview 同口径：
   // 改一行立刻看到 gutter 色条变化，不必等保存）。
@@ -309,7 +315,7 @@ export function FilePreviewView({
 
   /** 进入编辑：截断文件先全量读（防截断草稿覆盖全文件）；未截断直接用已加载文本。 */
   const enterEdit = async (): Promise<void> => {
-    if (!data || enteringEdit) return;
+    if (readOnly || !data || enteringEdit) return;
     setSaveError('');
     setConflictText(null);
     if (data.truncated) {
@@ -338,7 +344,7 @@ export function FilePreviewView({
 
   /** 保存并退回预览；失败时关确认框、露出错误条，草稿保留。proceed = 「保存并退出」的后续动作。 */
   const doSave = async (proceed?: () => void): Promise<void> => {
-    if (draft === null || saving) return;
+    if (readOnly || draft === null || saving) return;
     setSaving(true);
     setSaveError('');
     try {
@@ -435,7 +441,7 @@ export function FilePreviewView({
   const { mounted: askMounted, leaving: askLeaving } = useEnterLeave(unsavedAsk, 160);
   useBackIntercept(unsavedAsk, () => { if (!saving) setUnsavedAsk(false); }, { modal: 'file-unsaved' });
 
-  const canEdit = !!data && !data.binary && !data.imageUrl;
+  const canEdit = !readOnly && !!data && !data.binary && !data.imageUrl;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -599,7 +605,13 @@ export function FilePreviewView({
                   urlTransform={markdownUrlTransform}
                   rehypePlugins={defaultRehypePlugins}
                   components={{
-                    a: (props) => <MobileMdLink {...props} onOpenFile={onOpenFile} />,
+                    a: (props) => (
+                      <MobileMdLink
+                        {...props}
+                        href={readOnly && props.href ? resolveRelativeSiblingPath(path, props.href) : props.href}
+                        onOpenFile={onOpenFile}
+                      />
+                    ),
                   }}
                 >
                   {data.text}

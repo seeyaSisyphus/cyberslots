@@ -148,7 +148,7 @@ import {
 import { assertInside, gitBaseContent, gitStatusWithIgnored, listTree, pathExists, readFilePreview, resolveWorkspaceFile, resolveWorkspaceFileInRoots, writeFileChecked } from '../fs/fsService';
 import { inlineImageDataUrl, inlineImageMime } from '../engine/attachments';
 import { listDirs, listRoots, listStart } from '../fs/browse';
-import { DIFF_REMOTE_MAX_CHARS, FS_EDIT_MAX_BYTES, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, remoteFsKey, resolveSessionFs, sessionRootsOf } from './remoteFs';
+import { DIFF_REMOTE_MAX_CHARS, FS_EDIT_MAX_BYTES, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, resolveRemoteSessionPath, resolveSessionFs, resolveSessionReadFs, sessionRootsOf } from './remoteFs';
 import { toPublicSettings, toRemoteCronTask, toRemoteMessageBody, toRemoteMessages, toRemoteRaceDefaults, toRemoteWorkspaceEntry, toSafeMeta, toSessionDigest, toSessionSummary } from './settingsProjection';
 import { toRemoteRaceGroup, buildRaceContextSeed } from './raceProjection';
 import { assertRaceMessageVisible, readRaceMessages } from './raceMessageReads';
@@ -2673,7 +2673,7 @@ export class RpcHandler {
     return raw.map((p) => {
       const s = str(p, 'fileAttachments[]', 1024);
       try {
-        return resolveSessionFs(meta, s).target;
+        return resolveSessionReadFs(meta, s).target;
       } catch {
         throw new RemoteError(-32602, 'invalid_params: file_attachment', { path: s });
       }
@@ -3363,46 +3363,8 @@ export class RpcHandler {
    * 只给**只读**入口用：写路径（fs.write）不做模糊解析 —— 启发式匹配出的目标不可
    * 作为写入对象（可能覆盖同名文件），保持「写必须由调用方给出确定绝对路径」。
    */
-  private async resolveSessionPath(meta: SessionMeta, raw: string): Promise<{ root: string; target: string }> {
-    if (isAbsolute(raw)) {
-      try {
-        return resolveSessionFs(meta, raw);
-      } catch (err) {
-        if (!(err instanceof RemoteError) || err.message !== 'path_outside_workspace') throw err;
-
-        // CommonMark consumes a backslash before punctuation in a link destination. For a
-        // workspace-root dotfile such as `\.report.md`, that can join the filename to the
-        // absolute workspace path (`workspace.report.md`). Recover only an existing exact
-        // root child, then run it through the same session boundary gate again.
-        const target = resolve(raw);
-        const targetKey = remoteFsKey(target);
-        for (const root of sessionRootsOf(meta)) {
-          const rootPath = resolve(root);
-          const rootKey = remoteFsKey(rootPath);
-          if (!targetKey.startsWith(`${rootKey}.`)) continue;
-
-          const relativePath = target.slice(rootPath.length);
-          const expected = resolve(rootPath, relativePath);
-          const found = await resolveWorkspaceFile(root, relativePath);
-          if (!found || remoteFsKey(found) !== remoteFsKey(expected)) continue;
-          return resolveSessionFs(meta, found);
-        }
-        throw err;
-      }
-    }
-    // 相对串也要过 NUL 闸（resolveSessionFs 的那道只在绝对分支生效）。
-    if (raw.includes('\0')) throw new RemoteError(-32602, 'invalid_params: path');
-    const roots = sessionRootsOf(meta);
-    if (roots.length === 0) throw new RemoteError(-32602, 'no_workspace');
-    // 与桌面 fs:resolve 共用同一多根解析（含根基名亲和与同名歧义收敛），
-    // 严禁在此再写一套逐根循环 + 自己的兜底口径。
-    const hit = await resolveWorkspaceFileInRoots(roots, raw);
-    // 命中即再走一次边界闸口（解析器已限根内，这里是纵深防御）。
-    if (hit) return resolveSessionFs(meta, hit.path);
-    // 失败必须带上**原始引用**：手机端此前只看到一句「在工作区内找不到该文件」，
-    // 无从判断是「引用写错了 / 文件被删了」还是「解析功能又坏了」（实测困惑点）。
-    // data 只放路径摘要（引用本身就是要展示给用户的那串，非正文/非 payload）。
-    throw new RemoteError(-32602, 'file_not_found', { path: raw });
+  private resolveSessionPath(meta: SessionMeta, raw: string, requireWorkspace = false): Promise<{ root: string; target: string; inWorkspace: boolean }> {
+    return resolveRemoteSessionPath(meta, raw, { resolveWorkspaceFile, resolveWorkspaceFileInRoots }, { requireWorkspace });
   }
 
   /** fs.resolve：把 AI 正文里的相对文件引用解析成工作区内绝对路径。
@@ -3421,7 +3383,7 @@ export class RpcHandler {
     private async fsTree(params: Record<string, unknown>): Promise<RemoteFsTreeResult> {
       const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
       const raw = str(params.path, 'path', 1024);
-      const { root, target } = await this.resolveSessionPath(meta, raw);
+      const { root, target } = await this.resolveSessionPath(meta, raw, true);
       try {
         const sub = target === resolve(root) ? '' : relative(root, target);
         const all = await listTree(root, sub);
@@ -3441,7 +3403,7 @@ export class RpcHandler {
       const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
       const raw = str(params.path, 'path', 1024);
       const full = params.full === true;
-      const { root, target } = await this.resolveSessionPath(meta, raw);
+      const { root, target } = await this.resolveSessionPath(meta, raw, full);
       try {
         assertInside(root, target);
         const st = await stat(target);
@@ -3536,7 +3498,8 @@ export class RpcHandler {
     private async fsGitBase(params: Record<string, unknown>): Promise<RemoteGitBaseContent> {
       const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
       const raw = str(params.path, 'path', 1024);
-      const { root, target } = await this.resolveSessionPath(meta, raw);
+      const { root, target, inWorkspace } = await this.resolveSessionPath(meta, raw);
+      if (!inWorkspace) return { base: null, status: '' };
       try {
         const g = await gitBaseContent(root, target);
         return { base: g.base != null && g.base.length > DIFF_REMOTE_MAX_CHARS ? g.base.slice(0, DIFF_REMOTE_MAX_CHARS) : g.base, status: g.status };
@@ -3883,7 +3846,7 @@ export class RpcHandler {
   }
 
   /**
-   * session.towerInbox — 塔收件箱（`.tower/comms/inbox/*.md` 的只读投影，最新在前）。
+   * session.towerInbox — 当前对话实例的塔收件箱（只读投影，最新在前）。
    *
    * **只读红线**：不写盘、**不推进引擎的已读水位线** —— 那只有 `TowerInbox` 工具能做；
    * 代读顺手标已读会绕过 worker 的「未读未清不得 completed」闸门（协议正确性）。
@@ -3896,7 +3859,7 @@ export class RpcHandler {
   }
 
   /**
-   * session.towerSnapshot — 手机端手动刷新塔看板（重读 `.tower/comms/state.json`）。
+   * session.towerSnapshot — 手机端手动刷新当前对话的塔看板（重读本实例 state.json）。
    *
    * **只读**：与 `session.towerInbox` 同一条边界 —— 不写盘、不动引擎状态。
    * 与桌面 `session:tower-snapshot` IPC 复用同一个 `refreshTowerSnapshot`。

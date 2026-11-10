@@ -12,7 +12,7 @@ import { languages } from '@codemirror/language-data';
 import { codeFolding, foldable, foldEffect, foldService, foldedRanges, HighlightStyle, LanguageDescription, syntaxHighlighting, unfoldEffect, type LanguageSupport } from '@codemirror/language';
 import { closeSearchPanel, openSearchPanel, searchPanelOpen } from '@codemirror/search';
 import { Compartment, RangeSet, RangeSetBuilder, StateEffect, StateField, type EditorState, type Text as CmText } from '@codemirror/state';
-import { VS_FIND_ICON_PATHS, vsFindSearch } from './cmFindPanel';
+import { computeStickyChain, VS_FIND_ICON_PATHS, vsFindSearch } from './cmFindPanel';
 import { Decoration, EditorView, GutterMarker, ViewPlugin, highlightTrailingWhitespace, keymap, lineNumberMarkers, lineNumbers, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
 import { ChevronDown, ChevronRight, Code2, Eye, ExternalLink, MessageSquarePlus, Pencil, Save, WrapText, X } from 'lucide-react';
@@ -34,6 +34,7 @@ import {
   fileUrlFromPath,
   isBrowserDocumentPath,
   isBuiltinBrowserDocumentPath,
+  resolveRelativeSiblingPath,
 } from '@shared/localLinks';
 import MdLink from '../MdLink';
 import { MdRender } from '../MdRender';
@@ -132,32 +133,6 @@ const EMPTY_PREVIEW_FIND: PreviewFindData = {
   capped: false,
 };
 
-/** Sticky scroll 父链（VS Code indentation 模型同款语义）：从首个可见行向上找
- *  「缩进严格更小」的非空行递归成链。基线取首个可见行自身缩进，
- *  因此已经 dedent 结束的块不会被误收进链。链超 max 时保留【最外层】max 级
- *  （VS Code 候选按外→内收集、收满即停 = 保外层），不是最内层。上扫预算兜底超深嵌套文件。
- *  doc 支持两种载体：编辑态传 CM Text，预览态传按行切好的 string[]（NumberedSource）。 */
-function computeStickyChain(doc: CmText | readonly string[], firstVisible: number, max = 3): Array<{ ln: number; text: string }> {
-  const lineText = (ln: number): string => (Array.isArray(doc) ? (doc[ln - 1] ?? '') : (doc as CmText).line(ln).text);
-  const indentOf = (ln: number): number | null => {
-    const s = lineText(ln);
-    if (!s.trim()) return null; // 空行不做锚点
-    return (/^[ \t]*/.exec(s)?.[0] ?? '').replace(/\t/g, '  ').length;
-  };
-  const chain: Array<{ ln: number; text: string }> = [];
-  let cur = indentOf(firstVisible) ?? Number.POSITIVE_INFINITY;
-  let budget = 2000;
-  for (let ln = firstVisible - 1; ln >= 1 && budget-- > 0; ln--) {
-    const ind = indentOf(ln);
-    if (ind === null || ind >= cur) continue;
-    chain.unshift({ ln, text: lineText(ln) });
-    cur = ind;
-    if (ind === 0) break;
-  }
-  // chain[0] = 最外层（unshift 累积），截断方向与 VS Code 一致：保外不保内。
-  return chain.slice(0, max);
-}
-
 interface Props {
   path: string;
   root: string;
@@ -174,6 +149,8 @@ interface Props {
   initialLineNonce?: number;
   /** 所在 WorkspacePanel 被其他 tab 隐藏时保持挂载；隐藏时关闭浮层/搜索并停用快捷键。 */
   hidden?: boolean;
+  /** 工作区外只读文档（如引擎产物目录下的计划/报告）：隐藏编辑入口、禁写盘与 git 基准查询。 */
+  readOnly?: boolean;
   onClose: () => void;
 }
 
@@ -1054,7 +1031,7 @@ function buildLineMarkers(
   return { deco: deco.finish(), markers: markers.finish() };
 }
 
-export default function FilePreview({ path, root, showRootName, sessionId, reloadKey, initialLine, initialLineNonce, hidden = false, onClose }: Props): JSX.Element {
+export default function FilePreview({ path, root, showRootName, sessionId, reloadKey, initialLine, initialLineNonce, hidden = false, readOnly = false, onClose }: Props): JSX.Element {
   const t = useT();
   const [text, setText] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
@@ -1164,6 +1141,12 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   // `provider.onDidChangeResources → triggerDiff`），而不是只算一次。
   const gitBasePathRef = useRef<string | null>(null);
   useEffect(() => {
+    if (readOnly || !root) {
+      gitBasePathRef.current = path;
+      setGitBase(null);
+      lineDiffRef.current = EMPTY_LINE_DIFF;
+      return;
+    }
     let alive = true;
     // 只在**换文件**时清零：外部改盘的刷新必须保留旧标记直到新基准到达，
     // 否则每次保存都会看到 gutter 色条闪一下再回来。
@@ -1181,7 +1164,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     return () => {
       alive = false;
     };
-  }, [root, path, externalNonce]);
+  }, [root, path, externalNonce, readOnly]);
 
   // 编辑语言按扩展名匹配（language-data 内含 js/ts/py/rs/yaml/html/md 等），
   // 首次进入编辑时短暂异步加载，之后复用。
@@ -1201,6 +1184,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     const persisted: FilePreviewViewState | undefined =
       useChatStore.getState().filePreviewViews[sessionId]?.[path];
     const restoreDirty =
+      !readOnly &&
       persisted?.draft !== undefined &&
       persisted.baseline !== undefined &&
       persisted.draft !== persisted.baseline;
@@ -1219,10 +1203,12 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     setFindWord(false);
     setFindRegex(false);
     setFindIndex(0);
-    fullLoadedRef.current = persisted?.full === true;
+    fullLoadedRef.current = !readOnly && persisted?.full === true;
     nonTextRef.current = false;
     const e = path.split(/[.]/).pop()?.toLowerCase() ?? '';
     const fallbackMode = e === 'md' || e === 'markdown' || e === 'html' || e === 'htm' ? 'preview' : 'source';
+    const nextMode: Mode =
+      readOnly && persisted?.mode === 'edit' ? fallbackMode : (persisted?.mode ?? fallbackMode);
     // 图片：走 data URL 直接渲染；读不出来（非真图片/损坏）落回二进制提示。
     if (IMG_EXTS.has(e)) {
       nonTextRef.current = true;
@@ -1259,7 +1245,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
       setDraft('');
       setTruncated(false);
       setExt(e);
-      setMode(persisted?.mode ?? fallbackMode);
+      setMode(nextMode);
     }
     window.cyberslots
       .fsRead(path, fullLoadedRef.current)
@@ -1287,7 +1273,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
         setDraft(f.text);
         setTruncated(f.truncated);
         setExt(f.ext);
-        setMode(persisted?.mode ?? fallbackMode);
+        setMode(nextMode);
       })
       .catch((e) => {
         if (!alive) return;
@@ -1303,7 +1289,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     return () => {
       alive = false;
     };
-  }, [path, sessionId]);
+  }, [path, sessionId, readOnly]);
 
   // 把当前已加载文件的干净视图快照写入 chatStore。loadedPathRef 兜住 path 切换帧：
   // 那一帧 path 已变但 text/draft 还属于上一个文件，不能张冠李戴。
@@ -1327,7 +1313,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
 
   /** 保存；无改动时短路不写盘。返回是否成功（供「保存并关闭」决定是否真的关）。 */
   const save = useCallback(async (): Promise<boolean> => {
-    if (draft === text) return true;
+    if (readOnly || draft === text) return true;
     // 保存后切回查看态，先记录编辑态纵向滚动位置供还原。
     const sd = editorViewRef.current?.scrollDOM;
     previewScrollSaveRef.current = sd?.scrollTop ?? 0;
@@ -1353,7 +1339,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     } finally {
       setSaving(false);
     }
-  }, [draft, canPreview, path, root, sessionId, text]);
+  }, [readOnly, draft, canPreview, path, root, sessionId, text]);
 
   // keymap 引用最新 save，但不随每次输入重建扩展（避免编辑器频繁重配置）。
   const saveRef = useRef(save);
@@ -1639,6 +1625,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
 
   /** 进入编辑：截断预览的大文件先读全量——截断草稿一旦保存会半个文件覆盖整个文件。 */
   const enterEdit = useCallback(async (): Promise<void> => {
+    if (readOnly) return;
     setFindOpen(false);
     // 切换前保存预览态纵向滚动位置，进入编辑后在 handleCreate 里按像素还原。
     editScrollSaveRef.current = contentScrollRef.current?.scrollTop ?? 0;
@@ -1659,7 +1646,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     } finally {
       setLoadingFull(false);
     }
-  }, [truncated, path]);
+  }, [readOnly, truncated, path]);
 
   /** 退出编辑回查看态；有未保存改动先弹确认（保存并退出 / 放弃修改 / 取消）。 */
   const exitEdit = useCallback((): void => {
@@ -1974,7 +1961,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
             {mode === 'preview' ? <Code2 size={13} /> : <Eye size={13} />}
           </IconBtn>
         )}
-        {!imageUrl && !binary &&
+        {!readOnly && !imageUrl && !binary &&
           (mode !== 'edit' ? (
             <IconBtn data-action="edit" title={t('fpEdit')} onClick={() => void enterEdit()}>
               {loadingFull ? <BrandSpinner size={13} color="var(--accent)" /> : <Pencil size={13} />}
@@ -2198,6 +2185,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
               fileName={fileName}
               ext={ext}
               sessionId={sessionId}
+              readOnly={readOnly}
               addSelection={addSelection}
               t={t}
             />
@@ -2415,6 +2403,7 @@ function MdSelectionArea({
   fileName,
   ext,
   sessionId,
+  readOnly = false,
   addSelection,
   t,
 }: {
@@ -2423,6 +2412,7 @@ function MdSelectionArea({
   fileName: string;
   ext: string;
   sessionId: string;
+  readOnly?: boolean;
   addSelection: (sessionId: string, sel: CodeSelection) => void;
   t: (key: MsgKey, params?: TParams) => string;
 }): JSX.Element {
@@ -2478,7 +2468,13 @@ function MdSelectionArea({
         text={text}
         className="md-body px-4 py-3"
         sessionId={sessionId}
-        a={(props) => <MdLink {...props} sessionId={sessionId} />}
+        a={(props) => (
+          <MdLink
+            {...props}
+            href={readOnly && props.href ? resolveRelativeSiblingPath(path, props.href) : props.href}
+            sessionId={sessionId}
+          />
+        )}
       />
       {selBtn && (
         <button

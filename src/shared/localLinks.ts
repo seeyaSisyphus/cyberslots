@@ -168,9 +168,193 @@ export function isPathInside(path: string, root: string): boolean {
   return p === r || (r === '/' ? p.startsWith('/') : p.startsWith(`${r}/`));
 }
 
-/** path 是否落在**任一会话工作区根**内（多根工作区不能只看 active cwd）。 */
-export function isPathInsideAnyRoot(path: string, roots: readonly string[]): boolean {
-  return roots.some((root) => isPathInside(path, root));
+/** path 是否落在**任一会话工作区根**内（多根工作区不能只看 active cwd）；
+ *  allowEngineArtifacts=true 时一并放行引擎/系统受管产物目录的只读预览路径。 */
+export function isPathInsideAnyRoot(
+  path: string,
+  roots: readonly string[],
+  allowEngineArtifacts?: boolean,
+): boolean {
+  return roots.some((root) => isPathInside(path, root)) || (allowEngineArtifacts === true && isEngineArtifactPath(path));
+}
+
+const FORBIDDEN_PATH_SEGMENTS = new Set(['.ssh', '.gnupg', '.aws', '.kube', '.docker', '.npm', '.pypirc', '.netrc']);
+
+const ENGINE_DOT_DIRS = new Set([
+  '.gemini',
+  '.claude',
+  '.codex',
+  '.kimi-code',
+  '.kimi',
+  '.omp',
+  '.opencode',
+  '.pi',
+  '.qoder',
+  '.dsh',
+]);
+
+const BLOCKED_ENGINE_FILENAMES = new Set([
+  'antigravity-oauth-token',
+  'oauth_creds.json',
+  'google_accounts.json',
+  'application_default_credentials.json',
+  '.credentials.json',
+  '.credentials.yaml',
+  '.credentials.yml',
+  'credentials.json',
+  'credentials.yaml',
+  'credentials.yml',
+  'auth.json',
+  'auth.yaml',
+  'auth.yml',
+  'tokens.json',
+  'token.json',
+  'config.toml',
+  'config.json',
+  'settings.json',
+  'settings.local.json',
+  'mcp.json',
+  'models.json',
+  '.claude.json',
+  'accounts.json',
+  'state.json',
+  '.env',
+  'id_rsa',
+  'id_ed25519',
+  'known_hosts',
+  'cookies',
+  'cookies.sqlite',
+]);
+
+const SAFE_EXTERNAL_DOC_EXT_RE =
+  /\.(?:md|markdown|mdx|txt|html?|xhtml|svg|xml|pdf|png|jpe?g|gif|webp|bmp|avif|ico|csv|tsv|log|diff|patch)$/i;
+
+const SENSITIVE_SEGMENT_RE =
+  /(?:^|[._-])(?:oauth|tokens?|credentials?|secrets?|passwords?|passwd|api[_-]?keys?|private[_-]?keys?|auth|session[_-]?storage|local[_-]?storage|cookies?)(?:$|[._-])/i;
+
+/**
+ * 识别「引擎/系统受管产物目录」下的安全可预览文档路径，返回其所属的受管根目录；
+ * 非引擎产物目录或命中凭据/配置黑名单时返回 null。
+ *
+ * 规则：
+ *  1. 先按路径形态（POSIX / Windows）折叠 `.` 与 `..`，杜绝 `/home/u/.claude/../../etc/passwd` 伪装；
+ *  2. 定位引擎目录（`.gemini` / `.claude` / `.codex` / `.kimi-code` / `.omp` / `.opencode` / `.pi` /
+ *     `.qoder` / `.dsh` 等）或本应用受管产物目录（`antigravity/accounts/slot-*` / `scratch/*` /
+ *     `browser-payloads/*` / `remote-uploads` / `remote-attachments` / `pasted`）；
+ *  3. 严格拦截引擎目录内的 OAuth token、凭据、密钥与配置文件（如 `antigravity-oauth-token`、
+ *     `.credentials.json`、`auth.json`、`config.toml`、`settings.json`、`mcp.json`、`.env*`、`*.key`）。
+ */
+export function extractEngineArtifactRoot(rawPath: string): string | null {
+  if (!rawPath || rawPath.includes('\0')) return null;
+  const trimmed = rawPath.trim();
+  if (!ABS_PATH_RE.test(trimmed)) return null;
+
+  const winDrive = /^[A-Za-z]:[\\/]/.test(trimmed);
+  const winUnc = /^(?:\\\\|\/\/[^/])/.test(trimmed);
+  const isWin = winDrive || winUnc;
+  // POSIX 下反斜杠不是目录分隔符：含反斜杠的 POSIX 路径一律不作为引擎产物放行。
+  if (!isWin && trimmed.includes('\\')) return null;
+
+  let prefix = '';
+  let sep = '/';
+  let rawParts: string[] = [];
+  if (winDrive) {
+    prefix = trimmed.slice(0, 2);
+    sep = trimmed.includes('\\') ? '\\' : '/';
+    rawParts = trimmed.slice(2).split(/[\\/]+/);
+  } else if (winUnc) {
+    sep = trimmed.startsWith('\\\\') ? '\\' : '/';
+    const uncParts = trimmed.replace(/^[\\/]+/, '').split(/[\\/]+/).filter(Boolean);
+    if (uncParts.length < 3) return null;
+    prefix = `${sep}${sep}${uncParts[0]}${sep}${uncParts[1]}`;
+    rawParts = uncParts.slice(2);
+  } else {
+    prefix = '';
+    sep = '/';
+    rawParts = trimmed.split('/');
+  }
+
+  const parts: string[] = [];
+  for (const part of rawParts) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (parts.length > 0) parts.pop();
+      continue;
+    }
+    parts.push(part);
+  }
+  if (parts.length < 2) return null;
+
+  for (const part of parts) {
+    if (FORBIDDEN_PATH_SEGMENTS.has(part.toLowerCase())) return null;
+  }
+
+  let rootEnd = -1;
+  for (let i = 1; i < parts.length - 1; i++) {
+    const low = parts[i]!.toLowerCase();
+    const prev = parts[i - 1]!.toLowerCase();
+    const prev2 = i >= 2 ? parts[i - 2]!.toLowerCase() : '';
+    if (ENGINE_DOT_DIRS.has(low)) {
+      rootEnd = i;
+      break;
+    }
+    if (prev === '.config' && low === 'opencode') {
+      rootEnd = i;
+      break;
+    }
+    if (prev2 === '.local' && prev === 'share' && low === 'opencode') {
+      rootEnd = i;
+      break;
+    }
+    if (prev2 === 'antigravity' && prev === 'accounts' && /^slot-\d+$/.test(low)) {
+      rootEnd = i;
+      break;
+    }
+    if ((prev === 'browser-payloads' || prev === 'scratch') && i >= 2) {
+      rootEnd = i;
+      break;
+    }
+    if ((low === 'remote-uploads' || low === 'remote-attachments' || low === 'pasted') && i >= 1) {
+      rootEnd = i;
+      break;
+    }
+  }
+  if (rootEnd < 0) return null;
+
+  const tail = parts.slice(rootEnd + 1);
+  const fileName = parts[parts.length - 1]!.toLowerCase();
+  if (!fileName || BLOCKED_ENGINE_FILENAMES.has(fileName)) return null;
+  if (fileName.startsWith('.env.') || fileName.startsWith('.credentials')) return null;
+  if (/\.(?:pem|key|p12|pfx|kdbx|sqlite3?|db|bak)$/i.test(fileName)) return null;
+
+  const isSafeDoc = SAFE_EXTERNAL_DOC_EXT_RE.test(fileName);
+  if (!isSafeDoc) {
+    if (tail.length === 1) return null;
+    if (tail.some((seg) => SENSITIVE_SEGMENT_RE.test(seg))) return null;
+  }
+
+  return `${prefix}${sep}${parts.slice(0, rootEnd + 1).join(sep)}`;
+}
+
+/** 该路径是否为允许应用内只读预览的引擎/系统受管产物路径。 */
+export function isEngineArtifactPath(rawPath: string): boolean {
+  return extractEngineArtifactRoot(rawPath) !== null;
+}
+
+/**
+ * 外部文档（如引擎 `brain/<id>/plan.md`）内部包含相对链接（`./walkthrough.md`）时，
+ * 按当前文档所在目录拼装为同风格绝对路径；已是绝对路径时原样返回。
+ */
+export function resolveRelativeSiblingPath(baseFilePath: string, targetPath: string): string {
+  const cleanTarget = targetPath.trim();
+  const cleanBase = baseFilePath.trim();
+  if (!cleanTarget || ABS_PATH_RE.test(cleanTarget) || !ABS_PATH_RE.test(cleanBase)) return targetPath;
+  const parsed = parseLocalFileHref(cleanTarget);
+  if (!parsed || ABS_PATH_RE.test(parsed.path)) return targetPath;
+  const sep = cleanBase.includes('\\') && !cleanBase.startsWith('/') ? '\\' : '/';
+  const dir = cleanBase.replace(/[\\/][^\\/]*$/, '');
+  const rel = parsed.path.replace(/^\.[\\/]+/, '');
+  return `${dir}${sep}${rel}${parsed.suffix ?? ''}${formatLocation(parsed)}`;
 }
 
 /**

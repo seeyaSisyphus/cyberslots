@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { SessionMeta } from '@shared/types';
-import { resolveSessionFs, sessionRootsOf } from './remoteFs';
+import { resolveSessionFs, resolveSessionReadFs, sessionRootsOf } from './remoteFs';
 
 const win = process.platform === 'win32';
 
@@ -71,6 +71,34 @@ describe('remoteFs 会话边界', () => {
   it('fallback：workspaceRoots 为空时回退 cwd', () => {
     const m = meta({ cwd: win ? 'C:\\work' : '/work', workspaceRoots: undefined });
     expect(sessionRootsOf(m)).toEqual([win ? 'C:\\work' : '/work']);
+  });
+
+  it('★ resolveSessionReadFs：放行工作区外引擎产物只读预览（inWorkspace=false），写闸口 resolveSessionFs 仍拦截', () => {
+    const m = meta({ cwd: '/home/user/ai-agent/cyberslots' });
+    const agyPlan =
+      '/home/user/.config/CyberSlots/antigravity/accounts/slot-2/home/.gemini/antigravity-cli/brain/e7f167a9-4d07-4aa3-9328-02c7083eecbd/engine-compat-final-plan.md';
+    const readRes = resolveSessionReadFs(m, agyPlan);
+    expect(readRes.inWorkspace).toBe(false);
+    expect(readRes.target).toBe(agyPlan);
+    // 写/目录树闸口绝不放行外部产物
+    expect(() => resolveSessionFs(m, agyPlan)).toThrow('path_outside_workspace');
+
+    // Claude plans 与 scratch 产物（即使无工作区的 chat 会话也可只读预览）
+    const chatMeta = meta({ cwd: '', workspaceRoots: [], chatMode: 'chat' });
+    expect(resolveSessionReadFs(chatMeta, '/home/user/.claude/plans/refactor-plan.md').inWorkspace).toBe(false);
+    expect(resolveSessionReadFs(chatMeta, 'C:\\Users\\u\\.claude\\plans\\plan.md').inWorkspace).toBe(false);
+
+    // 引擎目录内的凭据、密钥、配置文件与越界路径一律拦截
+    expect(() =>
+      resolveSessionReadFs(
+        m,
+        '/home/user/.config/CyberSlots/antigravity/accounts/slot-2/home/.gemini/antigravity-cli/antigravity-oauth-token',
+      ),
+    ).toThrow('path_outside_workspace');
+    expect(() => resolveSessionReadFs(m, '/home/user/.claude/.credentials.json')).toThrow('path_outside_workspace');
+    expect(() => resolveSessionReadFs(m, '/home/user/.codex/config.toml')).toThrow('path_outside_workspace');
+    expect(() => resolveSessionReadFs(m, '/home/user/.claude/../../etc/passwd')).toThrow('path_outside_workspace');
+    expect(() => resolveSessionReadFs(m, '/other/a.ts')).toThrow('path_outside_workspace');
   });
 });
 

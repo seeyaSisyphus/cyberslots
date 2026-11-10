@@ -3,6 +3,7 @@
  * 纯函数/常量，不 import electron，可直接 vitest。
  */
 
+import { extractEngineArtifactRoot } from '@shared/localLinks';
 import { sessionRootsOf } from '@shared/sessionRoots';
 import type { SessionMeta } from '@shared/types';
 
@@ -51,6 +52,94 @@ export function resolveSessionFs(meta: SessionMeta, raw: string): { root: string
   }
   if (bestLen < 0) throw new RemoteError(-32602, 'path_outside_workspace');
   return { root: bestRoot, target };
+}
+
+/**
+ * 手机端只读预览入口（fs.resolve / fs.read / fs.exists / fs.gitBase / 附件引用）的边界解析：
+ *  1. 优先匹配会话工作区根（`inWorkspace: true`）；
+ *  2. 工作区外路径若属于受信任的引擎/系统受管产物目录且通过凭据黑名单校验，放行只读预览（`inWorkspace: false`）；
+ *  3. 写入口（`fs.write`）与目录树枚举（`fs.tree`）严禁调用本函数，必须继续走 `resolveSessionFs` 锁死工作区根。
+ */
+export function resolveSessionReadFs(
+  meta: SessionMeta,
+  raw: string,
+): { root: string; target: string; inWorkspace: boolean } {
+  if (raw.includes('\0')) throw new RemoteError(-32602, 'invalid_params: path');
+  if (!isAbsolutePath(raw)) throw new RemoteError(-32602, 'path_not_absolute');
+  const roots = sessionRootsOf(meta);
+  const target = pathOps(raw).resolve(raw);
+  let bestRoot = roots[0] ?? '';
+  let bestLen = -1;
+  for (const root of roots) {
+    if (!isPathWithin(target, root)) continue;
+    const rk = pathKeyOf(root);
+    if (rk.length > bestLen) {
+      bestLen = rk.length;
+      bestRoot = root;
+    }
+  }
+  if (bestLen >= 0) return { root: bestRoot, target, inWorkspace: true };
+
+  const artifactRoot = extractEngineArtifactRoot(raw);
+  if (artifactRoot) {
+    const resolvedRoot = pathOps(artifactRoot).resolve(artifactRoot);
+    if (isPathWithin(target, resolvedRoot)) {
+      return { root: resolvedRoot, target, inWorkspace: false };
+    }
+  }
+
+  if (roots.length === 0) throw new RemoteError(-32602, 'no_workspace');
+  throw new RemoteError(-32602, 'path_outside_workspace');
+}
+
+/**
+ * 会话作用域的相对/绝对路径解析（只读入口专用）：
+ *  - 绝对路径走 `resolveSessionReadFs`（优先工作区根；`requireWorkspace !== true` 时放行引擎受管产物只读预览），
+ *    并保留 CommonMark 吞掉工作区根点文件反斜杠分隔符（`\.report.md`）的精确恢复；
+ *  - 相对路径复用主进程唯一真源 `resolveWorkspaceFileInRoots`，命中后再经 `resolveSessionFs` 做词法边界判定。
+ */
+export async function resolveRemoteSessionPath(
+  meta: SessionMeta,
+  raw: string,
+  deps: {
+    resolveWorkspaceFile: (root: string, rawPath: string) => Promise<string | null>;
+    resolveWorkspaceFileInRoots: (roots: readonly string[], rawPath: string) => Promise<{ path: string } | null>;
+  },
+  opts?: { requireWorkspace?: boolean },
+): Promise<{ root: string; target: string; inWorkspace: boolean }> {
+  if (isAbsolutePath(raw)) {
+    try {
+      return opts?.requireWorkspace ? { ...resolveSessionFs(meta, raw), inWorkspace: true } : resolveSessionReadFs(meta, raw);
+    } catch (err) {
+      if (!(err instanceof RemoteError) || err.message !== 'path_outside_workspace') throw err;
+
+      // CommonMark consumes a backslash before punctuation in a link destination. For a
+      // workspace-root dotfile such as `\.report.md`, that can join the filename to the
+      // absolute workspace path (`workspace.report.md`). Recover only an existing exact
+      // root child, then run it through the same session boundary gate again.
+      const ops = pathOps(raw);
+      const target = ops.resolve(raw);
+      const targetKey = pathKeyOf(target);
+      for (const root of sessionRootsOf(meta)) {
+        const rootPath = ops.resolve(root);
+        const rootKey = pathKeyOf(rootPath);
+        if (!targetKey.startsWith(`${rootKey}.`)) continue;
+
+        const relativePath = target.slice(rootPath.length);
+        const expected = ops.resolve(rootPath, relativePath);
+        const found = await deps.resolveWorkspaceFile(root, relativePath);
+        if (!found || pathKeyOf(found) !== pathKeyOf(expected)) continue;
+        return { ...resolveSessionFs(meta, found), inWorkspace: true };
+      }
+      throw err;
+    }
+  }
+  if (raw.includes('\0')) throw new RemoteError(-32602, 'invalid_params: path');
+  const roots = sessionRootsOf(meta);
+  if (roots.length === 0) throw new RemoteError(-32602, 'no_workspace');
+  const hit = await deps.resolveWorkspaceFileInRoots(roots, raw);
+  if (hit) return { ...resolveSessionFs(meta, hit.path), inWorkspace: true };
+  throw new RemoteError(-32602, 'file_not_found', { path: raw });
 }
 
 export function remoteFsError(err: unknown, fallback: string): RemoteError {

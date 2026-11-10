@@ -188,4 +188,30 @@ describe('手机端相对文件引用打开（fs.resolve 收口）', () => {
     expect(callsOf('fs.read')).toHaveLength(0);
     await m.unmount();
   });
+
+  it('★ 工作区外引擎产物文档以只读模式打开（不展示编辑按钮、不查 fs.gitBase），工作区内文件仍可编辑', async () => {
+    const agyPlan =
+      '/home/user/.config/CyberSlots/antigravity/accounts/slot-2/home/.gemini/antigravity-cli/brain/e7f167a9-4d07-4aa3-9328-02c7083eecbd/engine-compat-final-plan.md';
+    stubClient({
+      'fs.read': (params?: { path?: string }) => ({
+        path: String(params?.path ?? agyPlan),
+        text: '# Engine Plan',
+        truncated: false,
+        size: 13,
+        ext: 'md',
+      }),
+    });
+    const mOut = await mount({ path: agyPlan, nonce: 1 });
+    expect(callsOf('fs.read')[0]?.path).toBe(agyPlan);
+    expect(callsOf('fs.gitBase')).toHaveLength(0);
+    expect(mOut.host.querySelector('button[aria-label="编辑"]')).toBeNull();
+    await mOut.unmount();
+
+    // 对照：工作区内的文件（ABS）正常展示「编辑」按钮并拉取 fs.gitBase
+    stubClient();
+    const mIn = await mount({ path: ABS, nonce: 2 });
+    expect(callsOf('fs.gitBase')).toHaveLength(1);
+    expect(mIn.host.querySelector('button[aria-label="编辑"]')).not.toBeNull();
+    await mIn.unmount();
+  });
 });

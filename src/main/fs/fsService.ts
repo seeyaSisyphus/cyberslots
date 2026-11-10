@@ -15,7 +15,7 @@ import { app, BrowserWindow, dialog, shell } from 'electron';
 
 import type { FileContent, FsCreateKind, FsNode, FsSearchFileHits, FsSearchHit, FsSearchRequest, FsSearchResult, GitBaseContent, OpenerAvailability, OpenerId, OpenTarget } from '@shared/ipc';
 import type { FsGuardRule, SessionMeta } from '@shared/types';
-import { isBrowserDocumentPath } from '@shared/localLinks';
+import { extractEngineArtifactRoot, isBrowserDocumentPath } from '@shared/localLinks';
 import { rootAffinityOf, sessionRootsOf } from '@shared/sessionRoots';
 import { L } from '../i18n';
 import { log } from '../log/logger';
@@ -237,7 +237,19 @@ export async function resolveSessionWorkspaceFile(
   const raw = rawPath.trim();
   // 绝对路径先归一化 `..` 再判界：`root\..\secret` 的词法前缀看起来仍在根内。
   const target = isAbsolute(raw) ? resolve(raw) : raw;
-  if (isAbsolute(raw) && !roots.some((root) => isPathWithin(target, root))) return null;
+  if (isAbsolute(raw) && !roots.some((root) => isPathWithin(target, root))) {
+    const artifactRoot = extractEngineArtifactRoot(raw);
+    if (!artifactRoot) return null;
+    const resolvedArtifactRoot = resolve(artifactRoot);
+    if (!isPathWithin(target, resolvedArtifactRoot)) return null;
+    try {
+      assertInside(resolvedArtifactRoot, target);
+      const st = await stat(target);
+      return st.isFile() ? target : null;
+    } catch {
+      return null;
+    }
+  }
   const hit = await resolveWorkspaceFileInRoots(roots, target);
   // 纵深防御：相对直拼可能带 `..` 逃逸，命中结果必须仍落在会话根集合内。
   if (!hit || !roots.some((root) => isPathWithin(hit.path, root))) return null;

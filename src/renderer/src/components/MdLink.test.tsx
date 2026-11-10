@@ -241,6 +241,20 @@ describe('MdLink component', () => {
     expect(b.fsResolve).not.toHaveBeenCalled();
     await act(async () => root.unmount());
   });
+
+  it('opens external engine artifact documents in-app instead of falling back to explorer', async () => {
+    const agyPlan =
+      '/home/user/.config/CyberSlots/antigravity/accounts/slot-2/home/.gemini/antigravity-cli/brain/e7f167a9-4d07-4aa3-9328-02c7083eecbd/engine-compat-final-plan.md';
+    const b = installBridge({ fsResolve: vi.fn().mockResolvedValue(agyPlan) });
+    const { root, a } = await mountLink(agyPlan, 's-test');
+    const ev = new MouseEvent('click', { bubbles: true, cancelable: true });
+    await act(async () => a.dispatchEvent(ev));
+    expect(ev.defaultPrevented).toBe(true);
+    expect(b.fsResolve).toHaveBeenCalledWith('s-test', agyPlan);
+    expect(b.openIn).not.toHaveBeenCalled();
+    expect(useChatStore.getState().pendingFilePreview['s-test']?.path).toBe(agyPlan);
+    await act(async () => root.unmount());
+  });
 });
 
 describe('MdLink unsupported', () => {

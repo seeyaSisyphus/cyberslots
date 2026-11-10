@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-11 追加（双端外部受管产物文档应用内只读预览与写隔离 —— 引擎受管产物白名单 · 敏感凭据/密钥严格拦截 · Markdown 兄弟相对链接重写 · 跨端 fs.resolve 与写盘隔离，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-348-external-engine-artifact-in-app-readonly-preview.md](04-features/04-348-external-engine-artifact-in-app-readonly-preview.md) 同日条目）**：用户反映 AI 引擎生成的文档（如 `.claude/plans`、`antigravity/.../brain`、`.codex`、`scratch` 等）位于项目工作区外部导致应用内无法预览，同时明确确认安全红线：外部文档严禁开放在线编辑，仅工作区文件树内文件允许编辑。
+> - **① 受管目录白名单与凭据黑名单（契约 545）** —— `extractEngineArtifactRoot` 强制折叠 `.`/`..` 杜绝路径穿越伪装（POSIX 混反斜杠一律拒）；放行引擎 dot 目录（`.gemini`、`.claude`、`.codex`、`.kimi-code`、`.omp`、`.opencode`、`.pi`、`.qoder`、`.dsh` 等）及系统受管目录（`scratch`、`browser-payloads`、`slot-*` 账号槽、`remote-uploads` 等）；严格黑名单拦截敏感凭据与配置文件（OAuth Token、`auth.json`、`credentials`、`config.toml`、`settings.json`、`*.key`、`*.pem`、`.env.*` 等）。
+> - **② 跨端读写闸门彻底解耦** —— 桌面主进程 `resolveSessionWorkspaceFile` 对受管产物真实存在文件放行，其余返回 null；移动端中继 RPC 新增 `resolveSessionReadFs` 与 `resolveRemoteSessionPath`，只读入口（`fs.resolve`、`fs.read`、`fs.exists`、`fs.gitBase`、`fileAttachments`）放行（区外产物 `fs.gitBase` 短路为空状态）；写盘（`fs.write`）、编辑态全量读（`fs.read({ full: true })`）与目录树遍历（`fs.tree`）坚决锁死工作区根，区外一律抛 `path_outside_workspace`。
+> - **③ 双端只读预览 UI 与相对链接重写** —— 桌面端 `WorkspacePanel` 与移动端 `WorkspaceFilesSheet` 对区外文档透传 `readOnly` 属性；`FilePreview` 与 `FilePreviewView` 在 `readOnly` 模式下隐藏编辑 Pencil 按钮、禁用草稿与保存写盘、跳过 gitBase 加载；Markdown 相对链接通过 `resolveRelativeSiblingPath` 自动按当前外部文档所在目录重写为同源绝对路径，支持兄弟文档流畅内联跳转。
+> - **验证** —— 定向回归 6 文件 **103 例全绿**；`tsc` 三配置零错误；`contract-verify` / `agents-md check` / `arch-budget` 全通过；按契约 417 **未跑全量**。**待用户实测**：桌面与手机端点击引擎目录生成的计划/报告链接，验证应用内成功打开预览且无编辑按钮，文档内相对链接跳转正常，工作区文件正常可编辑。
+> - **行为口诀**：**「受管目录放行读，凭据密钥一律堵；区外只读禁编辑，相对链接兄弟补」**。
+>
+> 最后更新：2026-11-11（**双端外部受管产物文档应用内只读预览与写隔离** —— 受管目录白名单 · 凭据黑名单 · 相对链接重写 · 跨端读放行写锁死 · 定向 103 例绿，待用户实测）
+>
 > 🆕 **2026-11-11 追加（桌面 TopRails 五槽同轴网格与行壳插槽原语 —— 左类别图标 / 右折叠箭头 / 指标列单一垂线 / 隐藏槽恒留 · 双端类别 chip 去死灰底，功能设计遗漏与排版几何规范收口，详见 [index.md](index.md) 与 [04-features/04-347-desktop-rails-five-slot-grid-and-row-primitives.md](04-features/04-347-desktop-rails-five-slot-grid-and-row-primitives.md) 同日条目）**：三次实拍追问（后台任务箭头内缩 5~7px / 箭头左右横跳 / 子代理 tag 灰得像已结束）指向同一根因：行条壳在 12 个桌面行条里各抄一遍，左轴分裂成 5 套口径、右缘 2 套边距、箭头 3 种位置。
 > - **① 唯一网格（契约 542）** —— 行首唯一 16px 类别图标槽 → 标题恒 36px → 箭头恒在行尾尾标槽（右缘 `R-32`）→ 指标列右缘恒 `R-56`（主行与展开行的耗时/数量同一条垂线）→ 隐藏槽恒 32px（不可隐藏的行条也留位）；赛马双前导 58px 合并为单槽。
 > - **② 行壳插槽原语** —— 新增 `railRow.tsx`（`RailHeaderRow` / `RailRow` / `RailLeadIcon` / `RailMetrics` / `RailTrail` / `RailTrailActions` / `RailChevron` / `RailHint`），`railLayout.ts` 只留一组常量 + 类名字面量，行条再无第二套几何可抄。

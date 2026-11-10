@@ -19,6 +19,7 @@ import { Check, Info, RotateCcw, X } from 'lucide-react';
 
 import type { DiffComment, UnifiedMessage } from '@shared/types';
 import type { SessionChangeEntry } from '@shared/ipc';
+import { isPathInsideAnyRoot } from '@shared/localLinks';
 import { useChatStore } from '../../store/chatStore';
 import { planFsEvent } from './fsEventPlan';
 import { useRaceStore } from '../../store/raceStore';
@@ -236,7 +237,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
           className={`${tab === 'files' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 sheet-in flex-col border-r border-line bg-bg`}
           style={tab === 'files' ? { width: effectivePreviewWidth } : undefined}
         >
-          <FilePreview path={openFile.path} root={ownerRoot(openFile.path, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}|${fsProbeNonce}`} initialLine={openFile.line} initialLineNonce={openFile.lineNonce} hidden={hidden || tab !== 'files'} onClose={() => setWorkspaceView(sessionId, { file: null })} />
+          <FilePreview path={openFile.path} root={ownerRoot(openFile.path, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}|${fsProbeNonce}`} initialLine={openFile.line} initialLineNonce={openFile.lineNonce} hidden={hidden || tab !== 'files'} readOnly={!isPathInsideAnyRoot(openFile.path, roots)} onClose={() => setWorkspaceView(sessionId, { file: null })} />
         </aside>
       )}
       {openDiff && (

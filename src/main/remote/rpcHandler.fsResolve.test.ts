@@ -57,6 +57,32 @@ writeFileSync(join(ROOT2, 'config', 'config.json'), '{}');
 // 工作区外的「同名诱饵」：模糊定位若越界就会命中它 —— 用来证明解析被限根。
 const OUTSIDE = mkdtempSync(join(tmpdir(), 'cs-fsresolve-out-'));
 writeFileSync(join(OUTSIDE, 'report.html'), '<html>outside</html>');
+// 工作区外的引擎受管产物目录（如 Antigravity brain/*.md）：允许只读预览，但禁止写盘与全量编辑读取。
+const ENGINE_BRAIN_DIR = join(
+  OUTSIDE,
+  'antigravity',
+  'accounts',
+  'slot-2',
+  'home',
+  '.gemini',
+  'antigravity-cli',
+  'brain',
+  'e7f167a9-4d07-4aa3-9328-02c7083eecbd',
+);
+mkdirSync(ENGINE_BRAIN_DIR, { recursive: true });
+const ENGINE_PLAN_FILE = join(ENGINE_BRAIN_DIR, 'engine-compat-final-plan.md');
+writeFileSync(ENGINE_PLAN_FILE, '# Engine Compat Plan\n');
+const ENGINE_TOKEN_FILE = join(
+  OUTSIDE,
+  'antigravity',
+  'accounts',
+  'slot-2',
+  'home',
+  '.gemini',
+  'antigravity-cli',
+  'antigravity-oauth-token',
+);
+writeFileSync(ENGINE_TOKEN_FILE, 'secret-token');
 
 afterAll(() => {
   rmSync(ROOT, { recursive: true, force: true });
@@ -282,5 +308,50 @@ describe('fs.* 只读入口共用同一条解析（接线守卫）', () => {
     );
     expect(err.code).toBe(-32602);
     expect(err.message).toBe('path_not_absolute');
+  });
+
+  it('★ 工作区外引擎产物文档（如 Antigravity brain/*.md）支持只读预览，但禁止编辑全量读、写盘与列目录树', async () => {
+    const rpc = makeRpc(meta());
+    expect((await callResolve(rpc, ENGINE_PLAN_FILE)).path).toBe(ENGINE_PLAN_FILE);
+    const content = await callRead(rpc, ENGINE_PLAN_FILE);
+    expect(content.text).toContain('# Engine Compat Plan');
+
+    // gitBase 对区外产物直接短路为空状态
+    const base = await (rpc as unknown as { fsGitBase(p: Record<string, unknown>): Promise<{ base: string | null; status: string }> }).fsGitBase({
+      sessionId: 's1',
+      path: ENGINE_PLAN_FILE,
+    });
+    expect(base).toEqual({ base: null, status: '' });
+
+    // 编辑态全量读取（full: true）与 fs.write / fs.tree 一律拦截
+    const fullErr = await rejection(() =>
+      (rpc as unknown as { fsRead(p: Record<string, unknown>): Promise<unknown> }).fsRead({
+        sessionId: 's1',
+        path: ENGINE_PLAN_FILE,
+        full: true,
+      }),
+    );
+    expect(fullErr.message).toBe('path_outside_workspace');
+
+    const writeErr = await rejection(() =>
+      (rpc as unknown as { fsWrite(p: Record<string, unknown>): Promise<unknown> }).fsWrite({
+        sessionId: 's1',
+        path: ENGINE_PLAN_FILE,
+        text: 'hacked',
+      }),
+    );
+    expect(writeErr.message).toBe('path_outside_workspace');
+
+    const treeErr = await rejection(() =>
+      (rpc as unknown as { fsTree(p: Record<string, unknown>): Promise<unknown> }).fsTree({
+        sessionId: 's1',
+        path: ENGINE_BRAIN_DIR,
+      }),
+    );
+    expect(treeErr.message).toBe('path_outside_workspace');
+
+    // 引擎目录内的敏感凭据文件即使走只读预览也必须拦截
+    const tokenErr = await rejection(() => callRead(rpc, ENGINE_TOKEN_FILE));
+    expect(tokenErr.message).toBe('path_outside_workspace');
   });
 });

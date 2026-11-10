@@ -531,6 +531,21 @@
         "src/main/engine/engineCliUpdate.ts",
         "src/main/engine/engineCliUpdatePolicy.ts"
       ]
+    },
+    "545": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/remote/remoteFs.test.ts",
+        "src/main/remote/rpcHandler.fsResolve.test.ts",
+        "src/main/fs/fsService.resolve.test.ts",
+        "src/shared/localLinks.test.ts"
+      ],
+      "owner": [
+        "src/shared/localLinks.ts",
+        "src/main/fs/fsService.ts",
+        "src/main/remote/remoteFs.ts",
+        "src/main/remote/rpcHandler.ts"
+      ]
     }
   }
 }

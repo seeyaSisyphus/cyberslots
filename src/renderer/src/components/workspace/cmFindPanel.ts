@@ -21,7 +21,7 @@ import {
   setSearchQuery,
   selectMatches,
 } from '@codemirror/search';
-import type { EditorState, Extension } from '@codemirror/state';
+import type { EditorState, Extension, Text as CmText } from '@codemirror/state';
 
 /* ── 小工具 ─────────────────────────────── */
 
@@ -368,4 +368,30 @@ export function createVsFindPanel(view: EditorView): Panel {
 /** 搜索扩展——替换默认面板为 VS Code 风格浮动面板。 */
 export function vsFindSearch(): Extension {
   return search({ top: true, createPanel: createVsFindPanel });
+}
+
+/** Sticky scroll 父链（VS Code indentation 模型同款语义）：从首个可见行向上找
+ *  「缩进严格更小」的非空行递归成链。基线取首个可见行自身缩进，
+ *  因此已经 dedent 结束的块不会被误收进链。链超 max 时保留【最外层】max 级
+ *  （VS Code 候选按外→内收集、收满即停 = 保外层），不是最内层。上扫预算兜底超深嵌套文件。
+ *  doc 支持两种载体：编辑态传 CM Text，预览态传按行切好的 string[]（NumberedSource）。 */
+export function computeStickyChain(doc: CmText | readonly string[], firstVisible: number, max = 3): Array<{ ln: number; text: string }> {
+  const lineText = (ln: number): string => (Array.isArray(doc) ? (doc[ln - 1] ?? '') : (doc as CmText).line(ln).text);
+  const indentOf = (ln: number): number | null => {
+    const s = lineText(ln);
+    if (!s.trim()) return null; // 空行不做锚点
+    return (/^[ \t]*/.exec(s)?.[0] ?? '').replace(/\t/g, '  ').length;
+  };
+  const chain: Array<{ ln: number; text: string }> = [];
+  let cur = indentOf(firstVisible) ?? Number.POSITIVE_INFINITY;
+  let budget = 2000;
+  for (let ln = firstVisible - 1; ln >= 1 && budget-- > 0; ln--) {
+    const ind = indentOf(ln);
+    if (ind === null || ind >= cur) continue;
+    chain.unshift({ ln, text: lineText(ln) });
+    cur = ind;
+    if (ind === 0) break;
+  }
+  // chain[0] = 最外层（unshift 累积），截断方向与 VS Code 一致：保外不保内。
+  return chain.slice(0, max);
 }

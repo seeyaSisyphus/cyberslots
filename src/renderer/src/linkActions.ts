@@ -18,6 +18,7 @@ import {
   fileUrlFromPath,
   isBrowserDocumentPath,
   isBuiltinBrowserDocumentPath,
+  isEngineArtifactPath,
   isPathInsideAnyRoot,
   type LocalLinkTarget,
 } from '@shared/localLinks';
@@ -121,7 +122,7 @@ export function activateLocalFileLink(sessionId: string | undefined, input: Loca
   // （否则点成员目录的绝对路径会误走 openExplorer 兜底）。
   const roots = meta && meta.chatMode === 'work' ? sessionRootsOf(meta) : [];
   const absolute = ABS_PATH_RE.test(target.path);
-  const inside = absolute && isPathInsideAnyRoot(target.path, roots);
+  const inside = absolute && (isPathInsideAnyRoot(target.path, roots) || isEngineArtifactPath(target.path));
   const openResolved = async (mode: 'internal' | 'external'): Promise<void> => {
     if (mode === 'external' && absolute && (roots.length === 0 || !inside)) {
       openExternal(targetSessionId, target.path);

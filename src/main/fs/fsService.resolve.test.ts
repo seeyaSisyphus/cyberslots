@@ -150,6 +150,30 @@ describe('resolveWorkspaceFileInRoots —— 多根工作区', () => {
     expect(await resolveSessionWorkspaceFile(meta, `${active}/../secret.txt`)).toBeNull();
   });
 
+  it('★ 桌面 fs:resolve 放行工作区外引擎受管产物文档（只认真实存在文件，拦截敏感凭据与普通区外文件）', async () => {
+    const meta = { chatMode: 'work' as const, cwd: active, workspaceRoots: roots() };
+    const brainDir = join(
+      base,
+      'antigravity',
+      'accounts',
+      'slot-2',
+      'home',
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      'e7f167a9-4d07-4aa3-9328-02c7083eecbd',
+    );
+    mkdirSync(brainDir, { recursive: true });
+    const planFile = join(brainDir, 'engine-compat-final-plan.md');
+    writeFileSync(planFile, '# plan');
+    const tokenFile = join(base, 'antigravity', 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    writeFileSync(tokenFile, 'secret');
+
+    expect(await resolveSessionWorkspaceFile(meta, planFile)).toBe(planFile);
+    expect(await resolveSessionWorkspaceFile(meta, join(brainDir, 'missing.md'))).toBeNull();
+    expect(await resolveSessionWorkspaceFile(meta, tokenFile)).toBeNull();
+  });
+
   it('无工作区根 → null', async () => {
     expect(await resolveWorkspaceFileInRoots([], 'config.uat.json')).toBeNull();
   });

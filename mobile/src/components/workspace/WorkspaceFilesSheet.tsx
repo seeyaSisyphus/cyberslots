@@ -21,7 +21,7 @@ import FileIcon from './fileIcons';
 import { ChangeDiffView } from './ChangeDiffView';
 import { FilePreviewView } from './FilePreviewView';
 import { baseName } from '@shared/format';
-import { ABS_PATH_RE } from '@shared/localLinks';
+import { ABS_PATH_RE, isPathInsideAnyRoot } from '@shared/localLinks';
 import { translate } from '../../i18n';
 import { changeStatCh, DiffStat } from '../changeStats';
 
@@ -530,6 +530,7 @@ export function WorkspaceFilesSheet({
                 // 归属根：失效探针的「root 也没了 = 网络盘掉线」判据用（桌面 FilePreview 同源）。
                 root={ownerRoot(detail.path, roots)}
                 refreshKey={refreshKey}
+                readOnly={!isPathInsideAnyRoot(detail.path, roots)}
                 onAddToDraft={onAddToDraft}
                 onAddFileRef={onAddFileRef}
                 registerLeaveGuard={registerLeaveGuard}

@@ -129,8 +129,7 @@ export interface SessionUiState {
   commands: SlashCommandInfo[];
   /** 引擎原生 swarm 模式状态（kimi KAP；swarm.update 推送，含自发退出）。 */
   swarm?: boolean;
-  /** 引擎原生塔模式状态（kimi KAP；tower.update 推送，含引擎自发退出 /
-   *  被别的会话接管让位）。 */
+  /** 引擎原生塔模式状态（kimi KAP；tower.update 推送，含引擎自发退出或 fork 复位）。 */
   tower?: boolean;
   /** 塔只读快照（tower.snapshot 推送 + 补拉）。会话级状态类数据，不落盘。 */
   towerSnapshot?: TowerSnapshot;
@@ -353,8 +352,7 @@ export interface ChatState {
   dismissedContextOverflow: Record<string, string | undefined>;
   /** 会话 → 被手动关闭的塔（Tower）行条签名（塔状态快照，见 @shared/towerRail）；
    *  塔真推进（mission 状态跃迁 / 新评审轮次 / 在跑数变化）即自动恢复显示。
-   *  按 **sessionId** 键控 —— 塔虽是工作区级单例，但行条是「持有塔的那个会话」
-   *  的视图，与归属语义一致（不同于影子 git 判拒那种工作区级状态按会话键控的错配）。 */
+   *  按 **sessionId** 键控 —— 每个对话都有独立塔，行条和关闭记忆也按对话隔离。 */
   dismissedTower: Record<string, string | undefined>;
   /** 会话 → 被手动关闭的 Workflow 行条签名（工作流态势快照，见
    *  @shared/workflowRailState 的 `workflowRailSignature`）；任一工作流有真进展
@@ -758,7 +756,7 @@ export interface ChatState {
   /** 原生 swarm 开关（仅 capabilities.swarm 会话，kimi KAP）。 */
   setSwarm(sessionId: string, active: boolean): Promise<void>;
   /** 原生塔开关（仅 capabilities.tower 会话，kimi KAP）。失败**不回滚静默**：
-   *  塔是工作区级单例，四种失败原因要如实告知（见 TowerToggle 的错误分流）。 */
+   *  塔按对话隔离，实验开关、装配、状态归属等失败原因要如实告知。 */
   setTower(sessionId: string, active: boolean, base?: string): Promise<void>;
   /** 塔快照补拉（会话水合 / 切会话 / 展开看板）。返回最新快照并落 store。 */
   refreshTower(sessionId: string): Promise<void>;
@@ -1116,6 +1114,20 @@ const queueDispatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
  *  派发触发都会再摘一条，绕开串行语义。出队置位、该定时器内发送前解除（同一同步块
  *  紧接着置 `sending`，无 await 空窗）。 */
 const queueDispatchArmed = new Set<string>();
+
+/** 仅供单测：清空排队派发的模块级闩锁 / 在途武装 / 重试定时器。
+ *
+ *  队列本身在 store 里（用例可 `setState` 重置），但这三样是模块级状态：同一测试
+ *  文件的相邻用例会互相串味 —— 上个用例 `cancelSession` 留下的 user-stop 闩锁、
+ *  或刚出队 500ms 内仍 armed 的在途窗口，会让「本该派发」的下一个用例被判
+ *  user-stopped / in-flight，队列原地不动（2026-11-10 全量实测：userStopQueue 与
+ *  cancelSteer 各红一条，隔离单跑全绿）。与 `resetXxxLoaderForTest` 同口径。 */
+export function resetQueueDispatchForTest(): void {
+  userStopLatch.clear();
+  queueDispatchArmed.clear();
+  for (const timer of queueDispatchTimers.values()) clearTimeout(timer);
+  queueDispatchTimers.clear();
+}
 /** 每会话最近一次 turn.started 的回合号：用于识别迟到的旧回合 turn.ended
  *  （background 自发回合的 local turnId 可能小于当前回合），避免旧收尾
  *  把新回合的活动行锁进终态。
@@ -4551,13 +4563,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
     mutateUi(set, sessionId, (ui) => ({ ...ui, tower: active }));
     try {
       await window.cyberslots.sessionSetTower(sessionId, active, base);
-      // 开启成功后立即拉一次快照：塔可能**已存在**（同工作区之前开过），
+      // 开启成功后立即拉一次快照：本对话可能已有自己的塔，
       // mission 数据不该等下一个 Tower* 工具调用才出现。
       if (active) await get().refreshTower(sessionId);
     } catch (err) {
       mutateUi(set, sessionId, (ui) => ({ ...ui, tower: !active }));
-      // 塔的失败原因必须如实到用户：工作区级单例的四种拒绝都不是「操作失败」这种
-      // 含糊状态，而是「你需要先做另一件事」（重启引擎 / 去另一个会话关塔）。
+      // 塔的失败原因必须如实到用户：实验开关 / 装配 / 状态归属异常都需要
+      // 用户先做另一件事，不能概括成一句「操作失败」。
       throw err;
     }
   },
@@ -5919,7 +5931,7 @@ export async function resolveSessionFile(sessionId: string, rawPath: string): Pr
   if (meta.chatMode !== 'work') return { ok: false, reason: 'not-work', sessionId, rawPath };
   const clean = rawPath.trim();
   const roots = sessionRootsOf(meta);
-  if (ABS_PATH_RE.test(clean) && !isPathInsideAnyRoot(clean, roots)) {
+  if (ABS_PATH_RE.test(clean) && !isPathInsideAnyRoot(clean, roots, true)) {
     return { ok: false, reason: 'outside-workspace', sessionId, rawPath: clean };
   }
   try {
@@ -5932,7 +5944,6 @@ export async function resolveSessionFile(sessionId: string, rawPath: string): Pr
     if (!path) return { ok: false, reason: 'not-found', sessionId, rawPath: clean };
     return { ok: true, path, meta };
   } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    return { ok: false, reason: 'resolve-failed', sessionId, rawPath: clean, detail };
+    return { ok: false, reason: 'resolve-failed', sessionId, rawPath: clean, detail: err instanceof Error ? err.message : String(err) };
   }
 }
