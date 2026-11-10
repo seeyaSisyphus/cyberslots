@@ -186,62 +186,70 @@ export default function WebRecordingReview({ sessionId, steps, archived = false,
         ))}
       </div>
 
-      <div className="shrink-0 border-t border-line/60 px-3 py-2">
-        {shots.length > 0 && (
-          <div className="mb-1.5 flex flex-wrap gap-1.5">
-            {shots.map((s) => (
-              <div key={s.id} className="group/shot relative">
-                <img src={s.preview} alt="" className="h-12 w-12 rounded-md border border-line object-cover" />
-                <button
-                  className="absolute -right-1 -top-1 hidden rounded-full bg-err p-0.5 text-white group-hover/shot:block"
-                  onClick={() => removeShot(s.id)}
-                >
-                  <X size={10} />
-                </button>
-              </div>
-            ))}
-          </div>
-        )}
-        <textarea
-          autoFocus
-          rows={3}
-          value={note}
-          placeholder={t('webRecordNotePlaceholder')}
-          className="w-full resize-none rounded-lg border border-line bg-bg-input px-2.5 py-2 text-[12px] leading-5 text-ink outline-none focus:border-accent"
-          onChange={(e) => setNote(e.target.value)}
-          onPaste={(e) => {
-            const hasImage = Array.from(e.clipboardData.items).some((it) => it.type.startsWith('image/'));
-            if (!hasImage) return;
-            e.preventDefault();
-            addPasted(e.clipboardData.items);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+      {/* mini composer：与主输入框同规格（圆角/字号/内距/按钮尺寸），pb-5 与底缘对齐，无顶部分隔线 */}
+      <div className="shrink-0 px-3 pb-5 pt-2">
+        <div className="relative rounded-modal border border-line/70 bg-bg-input shadow-sm transition-colors focus-within:border-accent/60">
+          {shots.length > 0 && (
+            <div className="flex flex-wrap gap-2 px-3 pb-1 pt-3">
+              {shots.map((s) => (
+                <div key={s.id} className="group/shot relative">
+                  <img src={s.preview} alt="" className="h-12 w-12 rounded-md border border-line object-cover" />
+                  <button
+                    className="absolute -right-1 -top-1 hidden rounded-full bg-err p-0.5 text-white group-hover/shot:block"
+                    onClick={() => removeShot(s.id)}
+                  >
+                    <X size={10} />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          <textarea
+            autoFocus
+            rows={Math.min(4, Math.max(1, note.split('\n').length))}
+            value={note}
+            placeholder={t('webRecordNotePlaceholder')}
+            className="no-scrollbar block max-h-32 min-h-[3.25rem] w-full resize-none overflow-y-auto bg-transparent px-3.5 pb-1 pt-2.5 text-body outline-none placeholder:text-ink-faint"
+            onChange={(e) => setNote(e.target.value)}
+            onPaste={(e) => {
+              const hasImage = Array.from(e.clipboardData.items).some((it) => it.type.startsWith('image/'));
+              if (!hasImage) return;
               e.preventDefault();
-              void submit('send');
-            }
-          }}
-        />
-        <div className="mt-1.5 flex items-center gap-1.5">
-          <span className="min-w-0 flex-1 truncate text-[10.5px] text-ink-faint">
-            {archived ? t('webRecordArchived') : t('webRecordReviewHint')}
-          </span>
-          <button
-            className="flex shrink-0 items-center gap-1 rounded-md border border-line px-2.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-            disabled={busy !== null || archived}
-            onClick={() => void submit('tochat')}
-          >
-            {busy === 'tochat' && <BrandSpinner size={11} />}
-            {t('webRecordToChat')}
-          </button>
-          <button
-            className="flex shrink-0 items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-[12px] font-medium text-white transition hover:opacity-90 disabled:opacity-40"
-            disabled={busy !== null || archived}
-            onClick={() => void submit('send')}
-          >
-            {busy === 'send' ? <BrandSpinner size={11} /> : <Send size={11} />}
-            {t('webRecordSend')}
-          </button>
+              addPasted(e.clipboardData.items);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+                e.preventDefault();
+                void submit('send');
+              }
+            }}
+          />
+          <div className="flex items-center gap-1.5 px-2 pb-2">
+            {archived ? (
+              <span className="min-w-0 truncate pl-1 text-[10.5px] text-ink-faint">
+                {t('webRecordArchived')}
+              </span>
+            ) : null}
+            <div className="flex-1" />
+            <button
+              className="flex shrink-0 items-center gap-1 rounded-lg border border-line/70 px-2.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
+              disabled={busy !== null || archived}
+              onClick={() => void submit('tochat')}
+            >
+              {busy === 'tochat' && <BrandSpinner size={11} />}
+              {t('webRecordToChat')}
+            </button>
+            <Tip content={`${t('webRecordSend')} (Ctrl+Enter)`} side="top">
+              <button
+                className="flex shrink-0 items-center gap-1 rounded-lg bg-accent px-3 py-1 text-[12px] font-medium text-white transition hover:opacity-90 disabled:opacity-40"
+                disabled={busy !== null || archived}
+                onClick={() => void submit('send')}
+              >
+                {busy === 'send' ? <BrandSpinner size={11} /> : <Send size={11} />}
+                {t('webRecordSend')}
+              </button>
+            </Tip>
+          </div>
         </div>
       </div>
     </div>

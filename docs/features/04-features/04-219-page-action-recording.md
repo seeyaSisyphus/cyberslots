@@ -134,7 +134,7 @@ if (on === active && mode === 'annotate') return true;
 **不再使用面板底部常驻步骤条**：底条会永久占用 WebContentsView 的可视高度，而录制期间用户注意力在页面里（页内控制条已给步数 / 计时 / 暂停 / 完成）。复核改由 `WebRecordingReview.tsx` 弹层承载（`absolute inset-0` 覆盖面板，打开时按 airspace 规则隐藏原生 view），只在停录后出现。
 
 - **清单**：序号、缩略图、动作 + 目标、组件路径 / 选择器、AI 步骤标识、脱敏标识；支持删除与上 / 下移（同调主进程权威清单）。
-- **意图与贴图**：textarea 支持 Ctrl+V 图片（走 `attachmentSaveTemp` 落 `userData/pasted`）、缩略图托盘可移除、Ctrl+Enter 发送。
+- **一体化悬浮输入卡片（2026-11-10 重构）**：废除旧版上方硬性 `border-t` 分割线与底栏冗长提示小字；输入框重构为与主对话 [`ComposerExpandShell`](file:///home/user/ai-agent/cyberslots/src/renderer/src/components/ComposerExpandShell.tsx) 和 [`SideChatPanel`](file:///home/user/ai-agent/cyberslots/src/renderer/src/components/SideChatPanel.tsx) 规格同构的大圆角微阴影卡片（`rounded-modal border border-line/70 bg-bg-input shadow-sm`）；外层容器底边距设为 `pb-5`（20px），与左侧主对话底边物理水平基准线像素级对齐；操作按钮【放入输入框】与【发送给 Agent】收纳至卡片内底栏右下角；`Ctrl+Enter` 快捷键提示收敛至按钮 Tooltip；textarea 采用 `text-body min-h-[3.25rem]` 标准字号与高度规格，支持 Ctrl+V 贴图（走 `attachmentSaveTemp` 落 `userData/pasted`）、缩略图托盘可移除。
 - **交付决策**：**发送给 Agent** / **放入输入框**（非破坏性追加，不动已有草稿）/ **丢弃** / **稍后处理**（× / Esc 仅收起，不丢数据）；归档会话禁用发送。
 - **重开**：面板录制钮在待复核态显示步骤计数徽标，点按可重开；弹出窗按钮经 `webRecordReview` 回主窗面板打开。
 
@@ -352,7 +352,27 @@ IPC：`webRecord`（`pause` 三态）/ `webRecordSnapshot` / `webRecordClear` / 
 
 ---
 
-## 12. 相关模块
+## 12. 录制复核页输入框一体化卡片重构（2026-11-10）
+
+用户实操反馈内置浏览器录制复核弹层输入框视觉体验欠佳：顶部全宽实线生硬、底栏小字冗余碎裂、外挂按钮与圆角尺寸及位置高度与左侧主对话严重脱节。核对确认属**功能设计遗漏与视觉规范收口**（契约 234 留白设计规范、双端统一 Composer 悬浮卡片规范）。
+
+### 12.1 改动要点
+
+- **① 去除底部分隔线与冗余提示小字**：移除输入区顶部的 `border-t border-line/60` 实体横线，靠内边距与列表自然过渡；移除底栏占用空间的 `webRecordReviewHint` 冗长小字，`Ctrl+Enter` 快捷键收纳进「发送给 Agent」按钮的 `Tip` 悬浮气泡；归档态提示在归档会话下弱化展示。
+- **② 一体化卡片容器**：重构为与主对话和 `SideChatPanel` 同规格的卡片结构（`rounded-modal border border-line/70 bg-bg-input shadow-sm focus-within:border-accent/60 transition-colors`），废除原裸 textarea 外挂按钮设计。
+- **③ 水平基准线与高度对齐**：外层容器留出 `pb-5`（20px）底边距，使右侧面板输入框底边与左侧主对话输入框像素级绝对对齐；内部采用 `text-body min-h-[3.25rem]` 规范，卡片整体初始高度（约 86px）与主输入框呼应。
+- **④ 操作按钮内嵌**：【放入输入框】与【发送给 Agent】按钮收纳至输入卡片内部底栏右下角，右侧操作流转一体化。
+
+### 12.2 验证与验收
+
+- 定向单测 `src/renderer/src/components/WebRecordingReview.test.tsx` 3 例全绿（断言无 `border-t` 分割线、具备 `rounded-modal` 与 `pb-5`、无冗余帮助小字、正常提交与归档禁用）。
+- 关联单测 `src/renderer/src/store/chatStore.webRecordingDelivery.test.ts` 2 例全绿。
+- `tsc --noEmit -p tsconfig.web.json` 通过，无类型报错。
+- **待用户实测**：在内置浏览器录制一段操作后停录，弹出复核弹层，核对底部输入框是否呈现为无顶线的大圆角微阴影卡片，底边是否与主对话输入框水平对齐，底栏无多余小字，按钮位于卡片内右下角。
+
+---
+
+## 13. 相关模块
 
 - [04-40 内置浏览器面板](04-40-builtin-browser-panel.md) —— 宿主面板与批注闭环（录制与其共享注入层）
 - [04-33 快捷键体系](04-33-keyboard-shortcuts.md) —— `Ctrl+Shift+E` 白名单键位
