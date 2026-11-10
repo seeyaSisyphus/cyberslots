@@ -1,5 +1,15 @@
 # CyberSlots（赛博老虎机）— 多引擎桌面 AI Agent 客户端 · 总指引
 
+> 🆕 **2026-11-10 追加（内置浏览器 DevTools 从自身窗口关闭后的按钮状态回写 —— 旁听 `devtools-closed` · 判活幂等 · 高亮即灭并一键重开，功能设计遗漏补齐，详见 [04-features/04-40-builtin-browser-panel.md](04-features/04-40-builtin-browser-panel.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附截图反馈「点击内置浏览器的弹出 DevTools，在 DevTools 弹窗里关闭后，浏览器面板没响应关闭事件，DevTools 按钮还高亮着」。
+> - **根因（功能设计遗漏）** —— `tab.devtoolsOpen` 是工具条按钮高亮与 `webOpenDevtools` 开/关分流的唯一真源，但此前只在应用内三条入口置位（`toggleDevtools` / `setDevtoolsMode` / 右键「检查」）。用户从 DevTools 自己的窗口关闭（停靠面板 ✕ / 独立窗口点标题栏 ✕）不经过这些入口，主进程也没有监听 Electron 的 `devtools-closed` —— 状态永远停在「开着」：按钮持续高亮，再点一下还会先走 `closeDevTools()`（看起来关不掉）。属「同一交互只规划了应用内开关一条入口、漏了 DevTools 自身关闭入口」。
+> - **关闭回写（`src/main/webbrowser/WebBrowserService.ts`）** —— `wireWebContents` 单点挂 `devtools-closed`：先以 `wc.isDestroyed()` / `wc.isDevToolsOpened()` 判活（换停靠模式是 `closeDevTools()` → `openDevTools()` 连发，事件若滞后到重开之后不得把刚重开的 DevTools 误标关闭），再把 `tab.devtoolsOpen` 落回 `false` 并 `pushState`（主窗面板与弹出浏览器窗共用同一状态出口），重复事件幂等。打开方向不旁听：三条既有入口都会同步置 true，Electron 没有 F12 之类的隐式开门路径。
+> - **真机口径（Electron 44.5.1 / Linux）** —— detached DevTools 窗口收到真实 `WM_DELETE_WINDOW`（等同点 ✕）后 `devtools-closed` 必发、`isDevToolsOpened()` 立即为 false，关闭后直接 `openDevTools()` 可重新拉起；`xdotool windowclose` 走 XDestroyWindow、会绕过 Chromium 关闭路径（不触发事件），不能用它模拟 ✕。
+> - **关键文件**：`src/main/webbrowser/WebBrowserService.ts`、`src/main/webbrowser/devtoolsLifecycle.test.ts`。
+> - **验证** —— 新增 `src/main/webbrowser/devtoolsLifecycle.test.ts` 5 例（真实调用 `wireWebContents` 注册到 webContents 上的监听器，不是源码字符串断言）；`npx vitest run src/main/webbrowser` → **23 文件 / 479 例全绿**；`oxlint` 改动两文件 0 问题；`typecheck:node` 通过；`typecheck:tests` 被并行会话的 `mobile/src/i18n` 缺 `towerDegrade_unowned-legacy` 键阻断（与本改动无关）；按契约 417 **未跑全量**。**待用户实测**：重启应用 → 打开内置浏览器 → 点 DevTools 打开独立窗口 → 用 DevTools 窗口自己的 ✕ 关闭 → 面板 DevTools 按钮立即取消高亮，再点一次可直接重新打开；`userData/logs/main-YYYY-MM-DD.jsonl` 可见 `web.view devtools closed`。
+> - **行为口诀**：**「自窗关闭也要回写，判活幂等不误标；高亮随手灭，一点即重开」**。
+>
+> 最后更新：2026-11-10（**内置浏览器 DevTools 自窗关闭状态回写** —— 旁听 `devtools-closed` · 高亮即时熄灭 · 一键重开 · 定向 479 例全绿，待用户实测）
+
 > 🆕 **2026-11-10 追加（手机端 Antigravity 设置样式一体化与账号池卡片排版重构 —— 引擎配置收归契约 53 Inset Grouped Card · 账号激活态香槟金微底 · 状态圆点指示 · 右对齐实体圆角卡片按钮 · 退出登录二次确认升维危险卡片，功能设计遗漏补齐，详见 [04-features/04-342-antigravity-acp-boundary.md](04-features/04-342-antigravity-acp-boundary.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附手机端截图反馈「手机端agy设置样式改好点啊」—— 截图暴露多处排版缺陷：①「额度耗尽自动切号」作为引擎配置孤立单挂一个卡片，与上方的默认模型/思考深度卡片断层割裂；② 账号池操作区在小屏下采用硬编码 `52px` 占位网格，导致「用于新会话」与「新会话当前使用」拉伸居中且无底色无边框，slot 1 缺失退出按钮时右侧留白空洞；③ 活跃账号无视觉卡片区分；④ 点击退出登录展开的二次确认面板为生硬灰底小盒，文字密集挤压，按钮灰暗粗糙。核对确认属**功能设计遗漏与移动端 UI 规范（契约 53 一体化分组卡片、契约 61 高危操作专区卡片）收口**：
 > - **① 引擎配置卡片一体化（`mobile/src/pages/SettingsPage.tsx`）** —— 将「额度耗尽自动切号（风险自担）」行并入引擎默认配置（默认模型、思考深度）同一 `SettingGroup` 内，内部由半透明微细线自然分割，彻底消除多余独立卡片。
 > - **② 账号列表层次重塑与实体圆角卡片按钮（`mobile/src/components/settings/AntigravityAccounts.tsx`）** —— 当前活跃账号赋予极淡香槟金微衬底（`bg-accent/[0.035]`）与呼吸原点；账号配置行前置健康状态圆点指示（就绪=绿、需登录=黄、受限/错误=红）；移除生硬的 `52px` 占位网格与空白 `<span />`，操作区重构为自适应右对齐布局；升级为实体圆角卡片按钮（当前使用=浅金微光底带勾、用于新会话=面板底胶囊按钮、退出登录=浅红警示衬底、登录=金色高光按钮）。

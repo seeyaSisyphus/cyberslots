@@ -1311,6 +1311,22 @@ export class WebBrowserService {
     wc.on('context-menu', (_e, params) => {
       this.showWebContextMenu(g, tab, wc, params);
     });
+
+    // DevTools 关闭回写：工具条按钮高亮与 webOpenDevtools 的开/关分流都以
+    // `tab.devtoolsOpen` 为真源，而 DevTools 也能从**它自己的窗口**被关掉
+    // （停靠面板的 ✕ / 独立窗口关窗）—— 那条路径不经过 toggleDevtools，不在这里
+    // 回写就会永远停在「开着」：按钮持续高亮，再点一下还会走 open 分支（关不掉）。
+    // 打开方向不需要旁听：toggleDevtools / setDevtoolsMode / 右键「检查」三条入口
+    // 都会同步置 true，Electron 没有按 F12 之类的隐式开门路径。
+    wc.on('devtools-closed', () => {
+      // 换停靠模式 = close→open 连发：事件若滞后到重开之后，必须按真实状态判定，
+      // 否则刚重开的 DevTools 会被标成关闭（高亮灭了但窗口还在）。
+      if (wc.isDestroyed() || wc.isDevToolsOpened()) return;
+      if (!tab.devtoolsOpen) return;
+      tab.devtoolsOpen = false;
+      this.pushState(g);
+      log.info('web.view', 'devtools closed', { sessionId: id, tabId: tab.id });
+    });
   }
 
   /**

@@ -431,3 +431,15 @@ SGVsbG8gd29ybGQ…
 - **窄态兜底**：沿用 `NARROW_ROW_PX=460`；窄抽屉时两个复选项回落到第二行，避免把筛选框挤成只剩图标；默认 800px 宽抽屉保持一行。
 
 **验证**：`npx vitest run src/renderer/src/components/WebDebugDrawer.test.tsx` 定向 **32 例通过**（同文件另 1 例既有 `modal-backdrop` 遮罩断言受其他会话在途改动影响，与本改动无关）；`npx tsc --noEmit -p tsconfig.web.json` exit 0；`npx oxlint` 0 warning / 0 error；800px / 400px 静态版式核对通过；按契约 417 未跑全量。**待用户实测**：默认宽度下第一行顺序与复选框位置；拖窄至 <460px 时复选项回到第二行。
+
+## 内置浏览器 DevTools 从自身窗口关闭后的状态回写（2026-11-10）
+
+**背景与判据（功能设计遗漏补齐）**：用户附截图反馈「点击内置浏览器的弹出 DevTools，在 DevTools 弹窗里关闭后，浏览器面板没响应关闭事件，DevTools 按钮还高亮着」。根因：`tab.devtoolsOpen` 是工具条按钮高亮与 `webOpenDevtools` 开/关分流的唯一真源，但此前只在应用内三条入口置位（`toggleDevtools` / `setDevtoolsMode` / 右键「检查」）；用户从 DevTools 自己的窗口关闭（停靠面板 ✕ / 独立窗口点标题栏 ✕）不经过这些入口，主进程也没有监听 Electron 的 `devtools-closed` —— 状态永远停在「开着」，按钮持续高亮，再点一下还会先走 `closeDevTools()`（看起来关不掉）。属「同一交互只规划了应用内开关一条入口、漏了 DevTools 自身关闭入口」的功能设计遗漏。
+
+**落地实现**：
+
+- **关闭回写（`src/main/webbrowser/WebBrowserService.ts`）**：`wireWebContents` 单点挂 `devtools-closed`，先以 `wc.isDestroyed() || wc.isDevToolsOpened()` 判活，再把 `tab.devtoolsOpen` 落回 `false` 并 `pushState`（主窗面板与弹出浏览器窗共用同一状态出口）；重复事件幂等。换停靠模式是 `closeDevTools()` → `openDevTools()` 连发，事件若滞后到重开之后不会被误标关闭。打开方向不旁听：三条既有入口都会同步置 true，Electron 没有 F12 之类的隐式开门路径。
+- **真机口径（Electron 44.5.1 / Linux）**：detached DevTools 窗口收到真实 `WM_DELETE_WINDOW`（等同点 ✕）后 `devtools-closed` 必发、`isDevToolsOpened()` 立即为 false，关闭后直接 `openDevTools()` 可重新拉起；`xdotool windowclose` 走 XDestroyWindow、会绕过 Chromium 关闭路径（不触发事件），不能用它模拟 ✕。
+
+**验证**：新增 `src/main/webbrowser/devtoolsLifecycle.test.ts` 5 例（真实调用 `wireWebContents` 注册到 webContents 上的监听器：关闭回写 / 幂等 / close→open 连发判活守卫 / 已销毁守卫），不是源码字符串断言；`npx vitest run src/main/webbrowser` → **23 文件 / 479 例全绿**；`oxlint` 改动两文件 0 问题；`typecheck:node` 通过；`typecheck:tests` 被并行会话的 `mobile/src/i18n` 缺 `towerDegrade_unowned-legacy` 键阻断（与本改动无关）；按契约 417 **未跑全量**。**待用户实测**：重启应用 → 打开内置浏览器 → 点 DevTools 打开独立窗口 → 用 DevTools 窗口自己的 ✕ 关闭 → 面板 DevTools 按钮立即取消高亮，再点一次可直接重新打开；`userData/logs/main-YYYY-MM-DD.jsonl` 可见 `web.view devtools closed`。
+
