@@ -84,6 +84,7 @@ import {
   ComposerExpandShell,
   resolveDesktopComposerClasses,
 } from './ComposerExpandShell';
+import { resolveAddMenuCollapsedState, useComposerBarLayout } from './composerBarLayout';
 import ChipInput, { type ChipInputHandle } from './ChipInput';
 import SlashMenu from './SlashMenu';
 import AtFileMenu from './AtFileMenu';
@@ -281,27 +282,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // （原地上浮直接复用同一个 ChipInput 实例，无需跨编辑器搬运纯文本光标快照）
   // 「+ 选择文件」的隐藏系统文件选择器。
   const fileInputRef = useRef<HTMLInputElement>(null);
-  // 控件条响应式收缩：右侧面板挤压变窄时，核心认知资产（模型名/发送按钮）死守到底。
-  // 左侧低频开关按独立优先级一个一个精确识别收起进 + 菜单（收起/展开带 200ms 平滑动效）：
-  //   1. Goal: cardWidth < 530px
-  //   2. Race: cardWidth < 490px
-  //   3. Swarm: cardWidth < 450px
-  //   4. Permission: cardWidth < 410px
-  //   5. Plan: cardWidth < 370px
-  // 极度狭窄时，右侧次级资产依次退避：
-  //   6. ContextRing: cardWidth < 330px
-  //   7. Effort: cardWidth < 280px
+  // 控件条响应式收缩：右侧面板挤压变窄时，核心认知资产（模型名/发送按钮）死守到底；
+  // 左侧模式开关按「内容感知预算 + 活跃态优先留存」渐进收入 + 菜单（详见 composerBarLayout.ts）。
   const cardRef = useRef<HTMLDivElement>(null);
-  const [cardWidth, setCardWidth] = useState(800);
-  const hideGoal = cardWidth < 530;
-  const hideRace = cardWidth < 490;
-  const hideSwarm = cardWidth < 450;
-  // 塔开关排在 Swarm 之后、赛马之前（同为「多 Agent 编排」类），窄屏先让塔退场。
-  const hideTower = cardWidth < 470;
-  const hidePermission = cardWidth < 410;
-  const hidePlan = cardWidth < 370;
-  const hideContextRing = cardWidth < 330;
-  const hideEffort = cardWidth < 280;
   const ui = useChatStore((s) => s.ui[sessionId]);
   // 权限面可见性：引擎声明了值域且只有一档（Pi 只有 default）→ 整条入口不渲染。
   // 未收到 modes.update 前保留既有全量兜底。
@@ -399,16 +382,6 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const isPlan = planSupported && ui?.modes.planMode === true;
   const usage = ui?.usage;
   const ctxFull = !!usage && usage.size > 0 && usage.used / usage.size >= 1;
-
-  useEffect(() => {
-    const el = cardRef.current;
-    if (!el) return;
-    const updateWidth = (): void => setCardWidth(el.clientWidth);
-    updateWidth();
-    const ro = new ResizeObserver(updateWidth);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
 
   // 回退后把被移除的提问回填输入框（nonce 驱动，消费即清）。
   // 回填用 msg.text 里的 `name(path)` 标记原位解析（与气泡渲染同一套
@@ -544,6 +517,15 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const showGoal = goalCapable || goalActive;
   // ⚡ Swarm 仅 kimi KAP 原生面可切（会话能力快照）：+ 菜单据此决定是否收录该项。
   const swarmCapable = !!meta?.capabilities?.swarm;
+  const barLayout = useComposerBarLayout(sessionId, cardRef, {
+    isPlan,
+    planEngineSupported,
+    permissionVisible,
+    showGoal,
+    goalMode,
+    goalActive,
+    showCornerToggle: showCornerToggle && !archived,
+  });
   // 压缩能力（与移动端 SessionToolbar 同解：`!== false`）—— undefined（会话未启动过）
   // 按支持处理，启动后快照纠正。用于 CtxFullDialog 的前置入口收敛。
   const compactCapable = meta?.capabilities?.compact !== false;
@@ -1305,12 +1287,12 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             <AddMenu
               sessionId={sessionId}
               disabled={archived}
-              hideGoal={hideGoal}
-              hideRace={hideRace}
-              hideSwarm={hideSwarm}
+              hideGoal={barLayout.hideGoal}
+              hideRace={barLayout.hideRace}
+              hideSwarm={barLayout.hideSwarm}
               swarmCapable={swarmCapable}
-              hidePermission={hidePermission}
-              hidePlan={hidePlan}
+              hidePermission={barLayout.hidePermission}
+              hidePlan={barLayout.hidePlan}
               isPlan={isPlan}
               onTogglePlan={cycleMode}
               planSupported={planSupported}
@@ -1338,12 +1320,12 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             />
 
             {/* PermissionPicker: 独立平滑动画展开/收起（引擎只有一档 → 整条隐藏） */}
-            <AnimatedBarItem visible={!hidePermission && permissionVisible}>
+            <AnimatedBarItem visible={barLayout.barPermission}>
               <PermissionPicker sessionId={sessionId} />
             </AnimatedBarItem>
 
             {/* PlanToggle: 独立平滑动画展开/收起（引擎级无 Plan 轴 → 整条隐藏） */}
-            <AnimatedBarItem visible={!hidePlan && planEngineSupported}>
+            <AnimatedBarItem visible={barLayout.barPlan}>
               <PlanToggle
                 isPlan={isPlan}
                 onToggle={cycleMode}
@@ -1351,23 +1333,23 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               />
             </AnimatedBarItem>
 
-            {/* SwarmToggle: 独立平滑动画展开/收起 */}
-            <AnimatedBarItem visible={!hideSwarm}>
+            {/* SwarmToggle: 独立平滑动画展开/收起（合取 swarmCapable，消除不支持引擎下的 6px 空壳间距） */}
+            <AnimatedBarItem visible={barLayout.barSwarm}>
               <SwarmToggle sessionId={sessionId} />
             </AnimatedBarItem>
 
-            {/* TowerToggle: 独立平滑动画展开/收起（塔 = 多 Agent 编排，与 Swarm 同类相邻） */}
-            <AnimatedBarItem visible={!hideTower}>
+            {/* TowerToggle: 独立平滑动画展开/收起（合取 towerCapable，消除不支持引擎下的 6px 空壳间距） */}
+            <AnimatedBarItem visible={barLayout.barTower}>
               <TowerToggle sessionId={sessionId} />
             </AnimatedBarItem>
 
             {/* RaceToggle: 独立平滑动画展开/收起 */}
-            <AnimatedBarItem visible={!hideRace}>
+            <AnimatedBarItem visible={barLayout.barRace}>
               <RaceToggle sessionId={sessionId} />
             </AnimatedBarItem>
 
             {/* Goal: 独立平滑动画展开/收起 */}
-            <AnimatedBarItem visible={!hideGoal && showGoal}>
+            <AnimatedBarItem visible={barLayout.barGoal}>
               <Tip content={t('goalToggle')}>
                 <button
                   onClick={toggleGoalMode}
@@ -1387,10 +1369,10 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
 
             <div className="flex-1" />
 
-            {/* 模型选择：永远保住！自适应弹性伸缩，拒绝硬编码100px截断；仅在极窄(<280px)时隐藏思考深度 */}
-            <ModelPicker sessionId={sessionId} hideEffort={hideEffort} />
-            {/* 上下文环：极窄(<330px)时平滑淡出退避 */}
-            <AnimatedBarItem visible={!hideContextRing}>
+            {/* 模型选择：永远保住！自适应弹性伸缩，拒绝硬编码100px截断；窄宽时优先隐去思考深度以保全模型名 */}
+            <ModelPicker sessionId={sessionId} hideEffort={barLayout.hideEffort} />
+            {/* 上下文环：合取有效 usage 与宽度阈值平滑淡出退避 */}
+            <AnimatedBarItem visible={barLayout.barContextRing}>
               <ContextRing sessionId={sessionId} />
             </AnimatedBarItem>
             {inFlight ? (
@@ -2776,7 +2758,7 @@ export function ModelPicker({
     });
 
   return (
-    <div className="relative min-w-0">
+    <div className="relative flex min-w-0 max-w-[min(280px,44vw)]">
       {/* 复合触发胶囊 (Compound Trigger Pill) */}
       <button
         ref={btnRef}
@@ -2784,11 +2766,13 @@ export function ModelPicker({
           if (!open) void maybeRefreshEngineConfigs();
           setOpen(!open);
         }}
-        className="group flex h-8 min-w-0 max-w-[min(280px,44vw)] cursor-pointer select-none items-center gap-2 rounded-full px-3 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+        className="group flex h-8 w-full min-w-0 max-w-full cursor-pointer select-none items-center gap-2 overflow-hidden rounded-full px-3 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
       >
-        <span className="min-w-0 truncate font-medium text-ink">
-          {labelFor(activeId, true)}
-        </span>
+        <Tip content={labelFor(activeId, true)} onlyOverflow>
+          <span className="min-w-0 truncate font-medium text-ink">
+            {labelFor(activeId, true)}
+          </span>
+        </Tip>
         {!hideEffort && resolved && (
           <>
             <span className="h-3 w-px shrink-0 self-center bg-line/90" />
@@ -4110,20 +4094,23 @@ export function AddMenu({
   // 4. Goal
   const goalOn = goalMode || goalActive;
 
-  // 活跃状态判定：如果收进加号菜单的模式中有处于生效中的，加号按钮挂金色微点提示
-  const raceActive = unfinishedRaces.length > 0;
-  const hasActiveCollapsed =
-    (hidePlan && isPlan) ||
-    (hideSwarm && swarmOn) ||
-    (hideRace && raceActive) ||
-    (hideGoal && goalOn);
-  // Plan 行可见性：引擎级无 Plan 轴（`planModeEngineSupported(meta.engine)` === false，如
-  // omp）→ 不进菜单，也不占 hasAnyCollapsed（否则会留一条空分割线）。dsh 恒可见
-  // （置灰与否由 planSupported prop 决定，行为不变）。
-  const planEngineSupported = meta ? planModeEngineSupported(meta.engine) : false;
-  const planVisible = hidePlan && planEngineSupported;
-  const hasAnyCollapsed =
-    hideGoal || hideRace || hideSwarm || (hidePermission && perm.visible) || planVisible;
+  // 活跃状态与各收纳项显隐：严格按「hideX && xCapable」合取，杜绝不支持某能力的引擎在 + 菜单留下孤立空分割线
+  const collapsed = resolveAddMenuCollapsedState({
+    hidePlan,
+    planEngineSupported: meta ? planModeEngineSupported(meta.engine) : false,
+    isPlan,
+    hidePermission,
+    permVisible: perm.visible,
+    permActive: perm.current === 'yolo',
+    hideSwarm,
+    swarmCapable,
+    swarmOn,
+    hideRace,
+    raceActive: unfinishedRaces.length > 0,
+    hideGoal,
+    goalCapable,
+    goalOn,
+  });
   return (
     <div className={`relative ${className ?? ''}`}>
       <Tip content={t('addMenu')}>
@@ -4133,7 +4120,7 @@ export function AddMenu({
           className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition ${disabled ? 'cursor-not-allowed text-ink-faint opacity-50' : open ? 'bg-bg-hover text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
         >
           <Plus size={14} />
-          {hasActiveCollapsed && (
+          {collapsed.hasActiveCollapsed && (
             <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-accent pointer-events-none" />
           )}
         </button>
@@ -4172,12 +4159,12 @@ export function AddMenu({
           </Tip>
 
           {/* 当有任意模式开关从底栏收起时，在此呈现分割线并逐项渲染收起的项 */}
-          {hasAnyCollapsed && (
+          {collapsed.hasAnyCollapsed && (
             <>
               <div className="my-1 border-t border-line" />
 
               {/* Plan 进菜单 */}
-              {planVisible && (
+              {collapsed.planVisible && (
                 <Tip content={!planSupported ? t('planUnsupportedDsh') : undefined} disabled={planSupported}>
                   <button
                     onClick={() => {
@@ -4201,7 +4188,7 @@ export function AddMenu({
               )}
 
               {/* Permission 进菜单（引擎只有一档 → 整条不渲染） */}
-              {hidePermission && perm.visible && (
+              {collapsed.permCollapsedVisible && (
                 <button
                   onClick={perm.cycle}
                   className={`${item} justify-between`}
@@ -4217,7 +4204,7 @@ export function AddMenu({
               )}
 
               {/* Swarm 进菜单（仅 kimi KAP 原生面） */}
-              {hideSwarm && swarmCapable && (
+              {collapsed.swarmCollapsedVisible && (
                 <button
                   onClick={() => {
                     setOpen(false);
@@ -4238,7 +4225,7 @@ export function AddMenu({
               )}
 
               {/* Race 进菜单 */}
-              {hideRace && (
+              {collapsed.raceCollapsedVisible && (
                 <button
                   onClick={() => {
                     setOpen(false);
@@ -4263,7 +4250,7 @@ export function AddMenu({
               )}
 
               {/* Goal 进菜单（引擎不支持原生 Goal 时整体隐藏，与底栏同闸口） */}
-              {hideGoal && goalCapable && (
+              {collapsed.goalCollapsedVisible && (
                 <button
                   onClick={() => {
                     setOpen(false);
