@@ -75,7 +75,7 @@ import { usageSeedFromMessages } from '@shared/usageSeed';
 import { fullHandoverBlocked } from '@shared/engineSwitch';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
 import { buildRecordingSelectionText } from '@shared/selectionChips';
-import type { WebAnnotation, WebAnnotationEvent, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalAnnotationPayload, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
+import type { WebAnnotation, WebAnnotationEvent, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalAnnotationPayload, WebRecordingEvidence, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import { liveProjectKeys, pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { ABS_PATH_RE, isPathInsideAnyRoot } from '@shared/localLinks';
 import { rootAffinityOf, sessionRootsOf } from '@shared/sessionRoots';
@@ -491,7 +491,7 @@ export interface ChatState {
   deliverWebRecording(
     sessionId: string,
     mode: 'send' | 'tochat',
-    opts?: { note?: string; attachments?: string[] },
+    opts?: { note?: string; attachments?: string[]; includeNetwork?: boolean },
   ): Promise<void>;
   /** 丢弃整个录制（清空主进程 + 渲染层）。 */
   discardWebRecording(sessionId: string): Promise<void>;
@@ -3032,15 +3032,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
         new Promise<void>((r) => setTimeout(r, 1200)),
       ]);
     };
-    // 全分辨率裁图**仅在交付时刻**生成（列表演示用缩略图，避免 N 步 N 份全图落盘）
+    // 全分辨率裁图**仅在交付时刻**生成（列表演示用缩略图，避免 N 步 N 份全图落盘）；
+    // 同一趟还取回**交付证据**（console/网络计数 + 每步 `effect`）—— 证据只在主进程
+    // 手上有（netLog/consoleLog），渲染层拼不出，所以必须随 attach 一起拿。
     let withShots = steps;
+    let evidence: WebRecordingEvidence | undefined;
     try {
       const ids = steps.filter((s) => s.box).map((s) => s.id);
-      if (ids.length) withShots = await window.cyberslots.webRecordAttach(sessionId, ids);
+      const res = await window.cyberslots.webRecordAttach(sessionId, ids, opts?.includeNetwork === true);
+      withShots = res.steps;
+      evidence = res.evidence;
     } catch {
-      withShots = steps; // 补图失败不阻塞交付（文本步骤本身可用）
+      withShots = steps; // 补图/取证失败不阻塞交付（文本步骤本身可用）
     }
-    const text = buildRecordingSelectionText(withShots, zh);
+    const text = buildRecordingSelectionText(withShots, zh, evidence);
     // 交付前脱敏确认闸（工程环境/外部站点）：**send 与 tochat 两条交付路径同闸**——
     // 只给 send 挂闸会让「放入输入框」把站点结构信息绕过确认直接送进引擎。
     const envItem = withShots.find((s) => s.ownership !== 'local');
@@ -3089,6 +3094,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 缩略图（base64 data URL）剥掉再入胶囊：选区随消息落盘，N 步缩略图会把会话
       // JSON 撑到数百 KB～MB 级；展示层一律按附件路径重新读图，不依赖这份内联副本。
       recording: withShots.map((s) => (s.thumbDataUrl ? { ...s, thumbDataUrl: undefined } : s)),
+      // 证据只在主进程手上有，tochat 要等用户真正发送才序列化 —— 不随选区存就永远缺。
+      // 但**明细指针不带**：选区会随会话落盘并投影到手机端，本机绝对路径在那边无意义
+      // 且暴露目录结构；L2 只走「直接发送」这一条路径。
+      evidence: evidence ? { ...evidence, net: undefined } : undefined,
     };
     get().addSelection(sessionId, ann);
     // 与 send 同源：主进程清空并停止录制（页内条随之收起），镜像同帧归零。

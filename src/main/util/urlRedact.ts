@@ -11,11 +11,34 @@
 const SENSITIVE_QUERY_RE =
   /token|auth|secret|session|key|password|passwd|pwd|credential|cookie|jwt|api[_-]?key/i;
 
+/**
+ * OAuth / SSO 一次性凭据类参数名：**整词**匹配（`(^|[_-])` 前缀 + 词尾锚定）。
+ *
+ * 为什么单列：`code` 是授权码、`ticket` 是 CAS 票据 —— 都是「拿到即可换会话」的凭据，
+ * 但它不是 `token|auth|...` 这类通用词的子串，会被上面的规则漏掉（实测内网 URL
+ * `?session_state=…&code=…` 里前者被 `session` 命中、后者原样进了消息体与引擎上下文）。
+ *
+ * 为什么不用子串：`code` 作为子串会误伤 `barcode` / `zipcode` / `countryCode` 这类
+ * 业务字段，把「打码」变成「所有 URL 都看不清」。
+ */
+const CREDENTIAL_QUERY_RE = /(^|[_-])(code|ticket|sig|signature)$/i;
+
+/** 该 query 键是否属于敏感参数（子串规则 + 整词凭据规则）。 */
+function isSensitiveQueryKey(key: string): boolean {
+  return SENSITIVE_QUERY_RE.test(key) || CREDENTIAL_QUERY_RE.test(key);
+}
+
+/** 需要脱敏的协议：WebSocket 的 query 同样会带令牌（`wss://h/ws?token=…`），
+ *  只放 http(s) 会让 ws/wss 原样透出。 */
+function isRedactableProtocol(protocol: string): boolean {
+  return protocol === 'http:' || protocol === 'https:' || protocol === 'ws:' || protocol === 'wss:';
+}
+
 /** 错误级 URL 脱敏：剥 query/hash。 */
 export function stripUrlSensitive(raw: string): string {
   try {
     const u = new URL(raw);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return raw;
+    if (!isRedactableProtocol(u.protocol)) return raw;
     u.username = '';
     u.password = '';
     u.search = '';
@@ -30,11 +53,11 @@ export function stripUrlSensitive(raw: string): string {
 export function redactUrlForTool(raw: string): string {
   try {
     const u = new URL(raw);
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return raw;
+    if (!isRedactableProtocol(u.protocol)) return raw;
     u.username = '';
     u.password = '';
     for (const key of [...u.searchParams.keys()]) {
-      if (SENSITIVE_QUERY_RE.test(key)) u.searchParams.set(key, '***');
+      if (isSensitiveQueryKey(key)) u.searchParams.set(key, '***');
     }
     u.hash = '';
     return u.toString();

@@ -282,7 +282,16 @@ export interface WebAnnotationEvent {
  * 录制步骤的语义动作。**原始事件流绝不外传**：`mousemove`/逐字符 `input`/`scroll`
  * 在页面侧即被丢弃，只有「用户可复述的一步」才上报。
  */
-export type WebRecordAction = 'click' | 'dblclick' | 'fill' | 'select' | 'press' | 'navigate';
+export type WebRecordAction =
+  | 'click'
+  | 'dblclick'
+  | 'fill'
+  | 'select'
+  | 'press'
+  | 'check'
+  | 'uncheck'
+  | 'setInputFiles'
+  | 'navigate';
 
 /** 单条录制步骤（页面侧聚合 + 主进程补全；敏感字段值在采集时刻即已脱敏）。 */
 export interface WebRecordingStep {
@@ -300,14 +309,51 @@ export interface WebRecordingStep {
   componentSource?: string;
   /** 元素可见文本 / 选中项 label（截断）。 */
   elementText?: string;
-  /** 元素**显式** role 属性（仅 `getAttribute('role')`，不做隐式角色推断）。 */
+  /** 元素 role = **显式** `getAttribute('role')` || **隐式角色白名单**（button/link/
+   *  textbox/combobox/option/menuitem…，见 annotationLayer 的 implicitRole）。
+   *  只采显式 role 时 `<button>`/`<a>` 会整类丢角色（实测 `## 5 click 「发布」` 无 button）。 */
   role?: string;
-  /** 可访问名（aria-label → aria-labelledby 引用文本 → title → alt → placeholder，截 120）。
+  /** 数据测试锚点（data-testid / data-cy / data-test 首个非空）：模型口径第一优先级
+   *  —— 比 role+name 更稳（文案改了也不漂），但页面未必提供。 */
+  testId?: string;
+  /** 目标元素的 aria 快照行（`combobox "分支" [expanded=false]`）。只在与步骤行
+   *  （role+name）单调重复时**不进消息**，避免纯冗余。 */
+  ariaSnapshot?: string;
+  /** 语义上下文：最近的 dialog 标题 / 表单字段 label / 表格行（`dialog "确认发布"`）。 */
+  context?: string;
+  /** 自定义下拉：点击选项时展开态里可见的选项 label（按可见性过滤、去重、截断）。 */
+  optionsSeen?: string[];
+  /** 可见选项总数（> optionsSeen.length 时说明被截断）。 */
+  optionsTotal?: number;
+  /** 交付时按录制窗口关联到的网络摘要（`POST /api/x → 200 (412ms)`）——
+   *  「这一步真正干了什么」比截图有信息量；路径已剥 query/hash。 */
+  effect?: string;
+  /** 该步触发的那条请求的**结构形状**（键名 + 类型，**永不含值**）。
+   *  为什么零值：请求体可能是业务数据或凭据本身，键名才是写 CLI 需要的参数名。 */
+  flow?: { req?: string; res?: string };
+  /** 该步触发的那条请求**失败**时的摘要（`POST /api/x → 500 · {脱敏响应体}`）。
+   *  只在非 2xx / 网络失败时出现——「定位问题」最需要的就是这一段。 */
+  error?: string;
+  /** 动作之后**新出现**的页面表面（`dialog "确认发布"` / `toast "发布成功"` / 校验错误）。
+   *  `['(none)']` = 已观测且无新增；字段缺省 = 未采样（跨文档跳转等），二者不可混同。 */
+  ui?: string[];
+  /** 可访问名（aria-label → aria-labelledby 引用文本 → 原生 `<label>`/`el.labels` →
+   *  表单项 label（.el-form-item__label 等）→ title → alt → placeholder → 自身文本
+   *  （仅 name-from-content 角色，如 button/link/option），截 120）。
    *  序列化优先于 elementText —— 「用户点了什么」比「DOM 在哪」更贴模型口径。
-   *  敏感字段只取显式 aria-label / title 属性，文本派生一律剥离（同 elementText 红线）。 */
+   *  敏感字段只取显式 aria-label / title 属性，引用解析与文本派生一律剥离（同 elementText 红线）。 */
   accessibleName?: string;
-  /** fill 的最终值 / select 的选项 label / press 的键名。命中敏感字段时不携带（见 redacted）。 */
+  /** fill 的最终值 / select 的选项 label / press 的键名 / setInputFiles 的文件名（`,` 连接）。
+   *  命中敏感字段时不携带（见 redacted）。 */
   value?: string;
+  /** 点击时按下的修饰键（`Ctrl`/`Shift`/`Alt`/`Meta`，按浏览器语义取首个；无则不出现）。
+   *  多选、开新标签、范围选择都靠它区分语义 —— 丢了这个信息，流程在换人复现时会走成单选。 */
+  modifiers?: string[];
+  /** 鼠标键：缺省 = 左键；右键走 `contextmenu` 通道（录制不拦截页面菜单，仅旁路记录）。 */
+  button?: 'middle' | 'right';
+  /** **采集时刻**在页面里验证过：该语义定位器唯一命中这一步的目标元素。
+   *  `false` = 能构造出定位器但它命中了多个/零个元素（消息里明示 ambiguous，不冒充可用）。 */
+  locatorResolved?: boolean;
   /** 值被就地脱敏（password / cc-* / one-time-code / inputmode=numeric / 字段名含密码语义）。
    *  **产物从生成起就不含明文**——脱敏发生在采集时刻，不依赖发送闸。 */
   redacted?: boolean;
@@ -358,6 +404,64 @@ export interface WebRecordingState {
   active: boolean;
   paused: boolean;
   stepCount: number;
+}
+
+/**
+ * 录制交付证据（交付时算一次；信息维度与 playwright-mcp 的 stop 产物对齐）。
+ *
+ * 为什么在交付时算：`tab.consoleLog` / `tab.netLog` 是**面板调试缓冲**，录制期照常在采，
+ * 但 `did-start-navigation` 会清空它 —— 所以这里只能取「录制窗口内仍在缓冲里」的条目，
+ * 跨页流程会只剩最后一页。**这是 best-effort 关联，不是因果证明**（条目落在窗口内不
+ * 等于由录制步骤触发：debounce / 轮询 / 上一步的异步回调都会落在同一窗口）。
+ */
+export interface WebRecordingEvidence {
+  /** 录制窗口（毫秒时间戳：起录 → 交付）。 */
+  from: number;
+  to: number;
+  /** 窗口内 error / warn 级 console 条数（正文绝不进消息：可能是页面回显的令牌）。 */
+  consoleErrors: number;
+  consoleWarns: number;
+  /** 窗口内网络条目总数 / 写操作（POST/PUT/PATCH/DELETE）数。 */
+  requests: number;
+  posts: number;
+  /** 首屏数据来源（录制窗口前 3 秒内的 xhr/fetch，`METHOD /path → status`）。 */
+  dataSources?: string[];
+  /** 最后一步之后的连带请求（列表刷新 / 轮询），`METHOD /path → status`。 */
+  followUp?: string[];
+  /** 错误面（L1）：窗口内非 2xx / 网络失败的请求摘要 + console error 正文，各已脱敏截断。 */
+  errors?: string[];
+  /** 按需附带的网络明细文件（L2）：仅用户勾选时出现，本机临时文件、24h 清理。 */
+  net?: WebRecordingNetDetails;
+  /** 录制窗口内的页面级信号（playwright-mcp 的 dialog / popup / download）。
+   *  这些**不是步骤**（没有可点的目标元素），但丢了它们流程就会「凭空跳转」。 */
+  signals?: WebRecordingSignal[];
+  /** 停止录制那一刻的页面骨架（landmark + 可交互控件的 `role "name"` 列表，已截断）。 */
+  outline?: string;
+}
+
+/** 按需附带的网络明细文件（HAR-lite）。**只给本机可读路径**，远端引擎读不到。 */
+export interface WebRecordingNetDetails {
+  /** 本机绝对路径（引擎的 read 工具可直接读）。 */
+  path: string;
+  /** 展示用文件名。 */
+  name: string;
+  bytes: number;
+  entries: number;
+}
+
+/** 页面级信号：JS 弹窗（confirm/alert/prompt）、新窗口/客窗、下载。 */
+export interface WebRecordingSignal {
+  /** 发生时刻（毫秒时间戳；序列化时映射到最近的一步）。 */
+  at: number;
+  kind: 'dialog' | 'popup' | 'download';
+  /** 人类可读摘要：`confirm "确定删除？"` / `popup` / `report.pdf`。 */
+  detail?: string;
+}
+
+/** `webRecordAttach` 回包：**全量权威清单** + 证据。证据不参与步骤编辑，只随消息输出。 */
+export interface WebRecordingAttachResult {
+  steps: WebRecordingStep[];
+  evidence?: WebRecordingEvidence;
 }
 
 /**

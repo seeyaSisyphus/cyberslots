@@ -28,6 +28,9 @@ const REC_ACTION_KEY: Record<WebRecordingStep['action'], MsgKey> = {
   fill: 'webRecFill',
   select: 'webRecSelect',
   press: 'webRecPress',
+  check: 'webRecCheck',
+  uncheck: 'webRecUncheck',
+  setInputFiles: 'webRecSetInputFiles',
   navigate: 'webRecNavigate',
 };
 
@@ -50,6 +53,8 @@ export default function WebRecordingReview({ sessionId, steps, archived = false,
   const discard = useChatStore((s) => s.discardWebRecording);
   const [note, setNote] = useState('');
   const [shots, setShots] = useState<PasteShot[]>([]);
+  // 网络明细默认**不附**：它把整轮请求/响应体（脱敏后）落到本机临时文件，属于显式选择
+  const [includeNet, setIncludeNet] = useState(false);
   const [busy, setBusy] = useState<'send' | 'tochat' | null>(null);
   // objectURL 预览随弹层卸载统一回收（裁图临时文件的生命周期由交付/丢弃流程管理）。
   const shotsRef = useRef<PasteShot[]>([]);
@@ -108,7 +113,7 @@ export default function WebRecordingReview({ sessionId, steps, archived = false,
     if (busy || archived || steps.length === 0) return;
     setBusy(mode);
     try {
-      await deliver(sessionId, mode, { note, attachments: shots.map((s) => s.path) });
+      await deliver(sessionId, mode, { note, attachments: shots.map((s) => s.path), includeNetwork: includeNet });
     } finally {
       setBusy(null);
     }
@@ -202,6 +207,16 @@ export default function WebRecordingReview({ sessionId, steps, archived = false,
             ))}
           </div>
         )}
+        <label className="mb-1.5 flex cursor-pointer items-center gap-1.5 text-[11px] text-ink-soft">
+          <input
+            type="checkbox"
+            checked={includeNet}
+            disabled={busy !== null}
+            onChange={(e) => setIncludeNet(e.target.checked)}
+            className="h-3 w-3 accent-accent"
+          />
+          {t('webRecordNetDetails')}
+        </label>
         <textarea
           autoFocus
           rows={3}

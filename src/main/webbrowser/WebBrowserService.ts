@@ -27,7 +27,7 @@ import type {
   WebDownloadItem, WebDownloadState, WebPermission,
   WebDomPickResult, WebErrorReport, WebNetworkEntry, WebPasswordCapture, WebPasswordSaveDecision, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebSessionInfo,
   WebShortcutEvent, WebTabOwner, WebTrustedCert, WebUrlOwnership, WebViewState, WebViewportPreset,
-  WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep,
+  WebRecordingAttachResult, WebRecordingEvent, WebRecordingEvidence, WebRecordingNetDetails, WebRecordingSignal, WebRecordingSnapshot, WebRecordingStep,
 } from '../../shared/webBrowser';
 import { WEB_NARROW_VIEWPORT_PX, WEB_VIEW_OFF, WEB_VIEWPORT_PRESETS } from '../../shared/webBrowser';
 import type { ResolvedMode } from '../../shared/types';
@@ -50,6 +50,11 @@ import { cssPxToDip } from '../windowPlacement';
 // 数据出口唯一真源 —— 敏感 query 参数打码（token/auth/secret…）、hash 剥除。
 // 本地日志允许保留非敏感 query 以免导航可观测性退化，故不用 stripUrlSensitive。
 import { redactUrlForTool } from '../util/urlRedact';
+import { attachEvidence, collectRecordEvidence, freezeEvidenceOnCrash, noteRecordSignal } from './recordEvidence';
+import { RECORD_ACTIONS, buildRecordingStep, normalizeSourcePath } from './recordStep';
+import { shrinkToDataUrl } from './recordFrame';
+import { ensureStepCrops, storeRecordCrop } from './recordCrop';
+import { PAGE_OUTLINE_EXPR, applyRecordOutline, freezeRecordNet, resetRecordState, sweepNetFiles } from './recordArtifacts';
 import { listUrls as poolListUrls, noteUrl as poolNoteUrl, removeUrl as poolRemoveUrl } from './urlPool';
 import { ANNOTATION_LAYER_SRC } from './annotationLayer';
 import { WEB_NOTIFY_LAYER_SRC } from './webNotifyLayer';
@@ -117,6 +122,16 @@ interface WebTab {
   recordPausedMs: number;
   /** 暂停/停录收口窗截止时刻：窗口内收口步不套 paused/recording 闸。 */
   recordDrainUntil: number;
+  /** 录制期页面级信号（弹窗/新窗/下载）：不是步骤，丢了流程会凭空跳转。 */
+  recordSignals: WebRecordingSignal[];
+  /** 停止录制那一刻的页面骨架大纲（停录时采一次；交付时随证据输出）。 */
+  recordOutline?: string;
+  /** 大纲采集时刻：交付时据此判断属不属于本轮录制。 */
+  recordOutlineAt?: number;
+  /** 停录时冻结的三件产物：明细指针 / 明细载荷（内存）/ 证据快照。 */
+  recordNet?: WebRecordingNetDetails;
+  recordNetPayload?: { json: string; count: number; bytes: number };
+  recordEvidence?: WebRecordingEvidence;
   /** 本 tab **未交付**的录制裁图目录（交付确认即脱离登记；丢弃/切走销毁回收）。
    *  登记**按 tab 分账**：组级登记会让一个 tab 的丢弃/交付误伤另一个 tab 的裁图。 */
   recordCropDirs: Set<string>;
@@ -843,7 +858,7 @@ export class WebBrowserService {
         id: `tab-${++g.tabSeq}`, owner: 'user', sessionId: g.sessionId, view: null, frozen: false, keepAlive: true, zeroMounted: false,
       status: 'ready', url: '', title: '', ownership: 'external',
       annotating: false, recording: false, recordPaused: false,
-      recordSteps: [], recordStartedAt: 0, recordPausedAt: 0, recordPausedMs: 0, recordDrainUntil: 0,
+      recordSteps: [], recordStartedAt: 0, recordPausedAt: 0, recordPausedMs: 0, recordDrainUntil: 0, recordSignals: [],
       recordCropDirs: new Set(),
       agentInputUntil: 0,
       consoleErrors: [], netErrors: [],
@@ -1206,6 +1221,7 @@ export class WebBrowserService {
       tab.annotating = false;
       tab.status = 'crashed';
       tab.errorText = `render-process-gone: ${details.reason}`;
+      freezeEvidenceOnCrash(tab);
       this.pushState(g);
     });
     wc.on('unresponsive', () => { tab.status = 'unresponsive'; this.pushState(g); });
@@ -1444,6 +1460,8 @@ export class WebBrowserService {
 
   /** 真实 popup 客窗接管：入组计数、嵌套弹窗递归同一决策、关闭摘除、崩溃留痕。 */
   private trackGuestPopup(g: WebGroup, win: BrowserWindow): void {
+    // 开新窗：记信号不记步骤（客窗里没有可点的目标，对应 playwright-mcp 的 openPage）。
+    noteRecordSignal(this.activeTab(g), 'popup', 'window.open');
     if (win.isDestroyed()) return;
     g.popupGuests.add(win);
     const gwc = win.webContents;
@@ -1557,6 +1575,7 @@ export class WebBrowserService {
     // 录制中途销毁（归档/删除会话/切走 LRU）：未交付的裁图中转区必须回收
     // （已交付确认的目录早已脱离登记，不影响消息里已引用的附件）。
     for (const tab of g.tabs) this.sweepRecordCrops(tab);
+    sweepNetFiles();
     // 弹出态：destroy 销毁 popup（连带其 child view），不触发 close 回嵌
     try { if (g.popup && !g.popup.isDestroyed()) g.popup.destroy(); g.popup = null; } catch { /* noop */ }
     // window.open 客窗随组销毁（outlivesOpener 解了 opener 连坐，此处统一兜底防孤儿）
@@ -2312,6 +2331,12 @@ export class WebBrowserService {
       const subs = this.agentCdpSubs.get(wcId);
       if (subs) for (const cb of subs) cb(method, params);
     }
+    // JS 弹窗：不是 DOM，点不到 —— 只能记「发生过」（丢了它流程会凭空跳转）。
+    if (method === 'Page.javascriptDialogOpening') {
+      const d = params as { type?: string; message?: string };
+      noteRecordSignal(tab, 'dialog', String(d.type || 'dialog') + (d.message ? ' "' + String(d.message).slice(0, 60) + '"' : ''));
+      return;
+    }
     if (method === 'Runtime.executionContextCreated') {
       const ctx = params.context as { id: number; name?: string; auxData?: { frameId?: string } };
       if (ctx.name === 'cyber-annotate' && ctx.auxData?.frameId) {
@@ -2594,7 +2619,7 @@ export class WebBrowserService {
       id: `tab-${++g.tabSeq}`, owner: 'agent', sessionId: g.sessionId, view: null, frozen: false, keepAlive: false, zeroMounted: false,
       status: 'ready', url: '', title: '', ownership: 'external',
       annotating: false, recording: false, recordPaused: false,
-      recordSteps: [], recordStartedAt: 0, recordPausedAt: 0, recordPausedMs: 0, recordDrainUntil: 0,
+      recordSteps: [], recordStartedAt: 0, recordPausedAt: 0, recordPausedMs: 0, recordDrainUntil: 0, recordSignals: [],
       recordCropDirs: new Set(),
       agentInputUntil: 0,
       consoleErrors: [], netErrors: [],
@@ -2834,6 +2859,8 @@ export class WebBrowserService {
 
   /** will-download 接线：登记记录 → 钉死落盘路径 → 节流推进度 → 终态收口。 */
   private trackDownload(item: Electron.DownloadItem, wc: Electron.WebContents | undefined): void {
+    const dlHit = wc ? this.findTabByWc(wc.id) : null;
+    if (dlHit) noteRecordSignal(dlHit.tab, 'download', String(item.getFilename() || 'download').slice(0, 60));
     const g = this.ownerGroupOfWc(wc);
     const sessionId = g?.sessionId ?? '';
     const url = item.getURL();
@@ -3299,11 +3326,8 @@ export class WebBrowserService {
       }
       // 起录 = 旧清单作废：它的未交付裁图登记一并回收（防永久孤儿）
       this.sweepRecordCrops(tab);
-      tab.recordSteps = [];
-      tab.recordPaused = false;
+      resetRecordState(tab);
       tab.recordStartedAt = Date.now();
-      tab.recordPausedAt = 0;
-      tab.recordPausedMs = 0;
     }
     await this.applyRecordState(g, tab, { recording: active });
   }
@@ -3322,6 +3346,8 @@ export class WebBrowserService {
   ): Promise<void> {
     const targetRecording = typeof next.recording === 'boolean' ? next.recording : tab.recording;
     const targetPaused = typeof next.paused === 'boolean' ? next.paused : tab.recordPaused;
+    // 停录前先冻结停录产物（页面还在）
+    if (next.recording === false && tab.recording) await this.captureRecordOutline(g, tab);
     if (targetPaused || !targetRecording) tab.recordDrainUntil = Date.now() + REC_FLUSH_DRAIN_MS;
     try {
       await this.ensureLayerWorld(g, tab);
@@ -3408,11 +3434,8 @@ export class WebBrowserService {
     if (!g) return;
     const tab = this.activeTab(g);
     if (tab.recording) await this.applyRecordState(g, tab, { recording: false });
-    tab.recordSteps = [];
+    resetRecordState(tab, keepCrops);
     tab.recordStartedAt = 0;
-    tab.recordPaused = false;
-    tab.recordPausedAt = 0;
-    tab.recordPausedMs = 0;
     if (keepCrops) tab.recordCropDirs.clear();
     else this.sweepRecordCrops(tab);
     this.pushState(g);
@@ -3484,32 +3507,17 @@ export class WebBrowserService {
     const draining = Date.now() <= tab.recordDrainUntil;
     if (!draining && (!tab.recording || tab.recordPaused)) return;
     const action = raw.action as WebRecordingStep['action'];
-    if (action !== 'click' && action !== 'dblclick' && action !== 'fill' && action !== 'select' && action !== 'press' && action !== 'navigate') return;
-    let box = raw.box as WebRecordingStep['box'];
-    const step: WebRecordingStep = {
+    if (!RECORD_ACTIONS.has(action)) return;
+    const step = buildRecordingStep(raw, {
       id: `rec-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-      action,
-      selector: typeof raw.selector === 'string' && raw.selector ? raw.selector : undefined,
-      shadowPath: Array.isArray(raw.shadowPath)
-        ? (raw.shadowPath as unknown[]).filter((x): x is string => typeof x === 'string')
-        : undefined,
-      componentPath: typeof raw.componentPath === 'string' && raw.componentPath ? raw.componentPath : undefined,
-      componentSource: typeof raw.componentSource === 'string' && raw.componentSource
-        ? this.normalizeSourcePath(raw.componentSource, g.root) : undefined,
-      elementText: typeof raw.elementText === 'string' && raw.elementText ? raw.elementText : undefined,
-      role: typeof raw.role === 'string' && raw.role ? raw.role : undefined,
-      accessibleName: typeof raw.accessibleName === 'string' && raw.accessibleName ? raw.accessibleName : undefined,
-      value: typeof raw.value === 'string' ? raw.value : undefined,
-      redacted: raw.redacted === true ? true : undefined,
-      box: box && box.width > 0 && box.height > 0 ? box : undefined,
-      // 每步都带站点 URL：navigate 步是目标 URL（页面侧上报），其余步取当前顶层站点
-      // （外站录制里「哪个站」是唯一能定位对象的信息；序列化的 Site 行由它折叠）。
-      url: typeof raw.url === 'string' && raw.url ? raw.url : (tab.url || undefined),
       title: tab.title,
-      byAgent: Date.now() < tab.agentInputUntil ? true : undefined,
+      fallbackUrl: tab.url,
+      root: g.root,
       ownership: tab.ownership,
+      byAgent: Date.now() < tab.agentInputUntil ? true : undefined,
       createdAt: Date.now(),
-    };
+    });
+    let box = step.box;
     // **先入账再补细节**：iframe 穿透要多次 CDP 往返（layerFrameLocation），若等它
     // 回来才 push，期间到达的 pause / stop / clear 会把入账顺序打乱（丢弃后还冒幽灵
     // 步）；对象按引用在后续原地补 framePath/box，推渲染层的事件仍在补完之后才发。
@@ -3541,18 +3549,20 @@ export class WebBrowserService {
     this.pushState(g);
   }
 
-  /** 交付用：给选中步骤补齐全分辨率裁图附件（仅在用户真要发送时调用）。
-   *
-   *  **返回全量权威清单**（`stepIds` 只决定给哪些步骤补图）：调用方用返回值生成交付
-   *  文本，若只回子集，无 box 的步骤（navigate / document 级 press）会在交付时整类
-   *  消失（面板看得见、消息里没有）。
-   *
-   *  裁图**保持登记**直到交付确认（`recordClear(keepCrops=true)`）——生成即脱离登记
-   *  会让「脱敏确认闸取消 / 面板收起 / 只带走首图」的路径留下永久孤儿文件；
-   *  未确认的裁图仍可被下次交付复用，或随丢弃 / 组销毁回收。 */
-  async recordAttach(sessionId: string, stepIds: string[]): Promise<WebRecordingStep[]> {
+  /** 停录时冻结骨架与明细（见 recordArtifacts）。 */
+  private async captureRecordOutline(g: WebGroup, tab: WebTab): Promise<void> {
+    applyRecordOutline(tab, await this.evalInLayer(g, tab, PAGE_OUTLINE_EXPR).catch(() => ''));
+    freezeRecordNet(tab);
+    // 证据也在此刻定格：交付前用户可能关复核层继续浏览，主帧导航会清空 net/console 缓冲
+    tab.recordEvidence = collectRecordEvidence(tab, tab.recordSteps);
+  }
+
+  /** 交付用：补齐全分辨率裁图（仅真要发送时）+ 取停录时冻结的证据。
+   *  `stepIds` 只决定补图范围；返回**全量**权威清单（否则无 box 步骤在交付时整类消失）。
+   *  裁图保持登记直到交付确认（`recordClear(keepCrops=true)`）。 */
+  async recordAttach(sessionId: string, stepIds: string[], includeNetwork = false): Promise<WebRecordingAttachResult> {
     const g = this.groups.get(sessionId);
-    if (!g) return [];
+    if (!g) return { steps: [] };
     const tab = this.activeTab(g);
     // 交付前先让页面侧收口在途聚合（fill 600ms / click 240ms 窗）：否则「刚输入完
     // 就点交付」的最后一步不在清单里。收口步经 binding 在 evaluate 内同步入账，
@@ -3561,31 +3571,16 @@ export class WebBrowserService {
       g, tab,
       'window.__cyberAnnotate && window.__cyberAnnotate.flushPending ? window.__cyberAnnotate.flushPending() : false',
     ).catch(() => undefined);
-    const want = new Set(stepIds);
-    for (const step of tab.recordSteps) {
-      // 已生成且文件仍在 → 复用；被回收/清空过 → 重裁（否则交付文本带着死路径）。
-      if (!want.has(step.id) || !step.box) continue;
-      if (step.attachmentPath && existsSync(step.attachmentPath)) continue;
-      try {
-        const p = await this.cropRecordingStep(tab, step.box);
-        if (p) step.attachmentPath = p;
-      } catch { /* 截图失败不阻塞交付 */ }
-    }
+    await ensureStepCrops(tab.recordSteps, new Set(stepIds), (s) => this.cropRecordingStep(tab, s.box!, s));
     // **返回全量权威清单**（不是被请求的子集）：调用方用返回值直接生成交付文本，
     // 只回子集会让无 box 的步骤（navigate / document 级 press）在交付时整类消失。
-    return [...tab.recordSteps];
+    return { steps: [...tab.recordSteps], evidence: attachEvidence(tab, tab.recordSteps, includeNetwork) };
   }
 
   /** 步骤缩略图：最长边 ≤200px 的 data URL，不落盘（清单展示用）。 */
   private async recordThumb(tab: WebTab, box: WebAnnotation['box']): Promise<string | undefined> {
     const img = await this.captureElementCrop(tab, box, 16);
-    if (!img) return undefined;
-    const size = img.getSize();
-    const scale = 200 / Math.max(size.width, size.height, 1);
-    const small = scale < 1
-      ? img.resize({ width: Math.max(1, Math.round(size.width * scale)), height: Math.max(1, Math.round(size.height * scale)), quality: 'good' })
-      : img;
-    return small.toDataURL();
+    return img ? shrinkToDataUrl(img, 200) : undefined;
   }
 
   /** 注入层激活 opts（语言/主题/主按钮 + regionOnly 收紧标志），annotate/rearm/模式重发共用。 */
@@ -3628,17 +3623,6 @@ export class WebBrowserService {
    * （webpack-internal:///、webpack://<ns>、file:// 等），绝对路径位于工程根之
    * 下（大小写不敏感）则转工程相对；尾部 :行(:列) 原样保留。
    */
-  private normalizeSourcePath(raw: string, root: string): string {
-    let p = String(raw ?? '').trim().replace(/\\/g, '/');
-    if (!p) return '';
-    p = p.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]*/, ''); // 协议前缀（webpack-internal:///、webpack://<ns> 等）
-    p = p.replace(/^\/+(?=[a-zA-Z]:\/)/, ''); // file:///D:/ 形式的多余前导斜杠
-    const r = String(root ?? '').replace(/\\/g, '/').replace(/\/+$/, '');
-    if (r && p.toLowerCase().startsWith(r.toLowerCase() + '/')) p = p.slice(r.length + 1);
-    p = p.replace(/^\/+(?=\.\/)/, '').replace(/^(\.\/)+/, ''); // webpack 残留的 /./ 或 ./ 前缀
-    return p;
-  }
-
   /** Page.getFrameTree → 平铺 frame 列表。 */
   private async listLayerFrames(tab: WebTab): Promise<LayerFrameNode[]> {
     const tree = await tab.dbg?.sendCommand('Page.getFrameTree') as
@@ -3777,7 +3761,7 @@ export class WebBrowserService {
         selector: String(info.selector ?? ''),
         componentPath: typeof info.componentPath === 'string' && info.componentPath ? info.componentPath : undefined,
         componentSource: typeof info.componentSource === 'string' && info.componentSource
-          ? this.normalizeSourcePath(info.componentSource, g.root) : undefined,
+          ? normalizeSourcePath(info.componentSource, g.root) : undefined,
         elementText: typeof info.elementText === 'string' && info.elementText ? info.elementText : undefined,
         box: box && box.width > 0 && box.height > 0 ? box : undefined,
         styleSummary: typeof info.styleSummary === 'string' && info.styleSummary ? info.styleSummary : undefined,
@@ -3811,7 +3795,8 @@ export class WebBrowserService {
       return;
     }
     if (data.type === 'record-stop') {
-      // 页内条「完成/丢弃」：完成 = 保留清单（交付由渲染层发起）；丢弃 = 主进程清空
+      // 完成 = 保留清单（交付由渲染层发起）；丢弃 = 主进程清空。骨架采集已收敛进
+      // applyRecordState（所有停录路径共用一处）。
       if (data.discard === true) void this.recordClear(g.sessionId);
       else void this.applyRecordState(g, tab, { recording: false });
       return;
@@ -3853,7 +3838,7 @@ export class WebBrowserService {
         : undefined,
       // 框架源码定位单独成字段（不再 join 进 componentPath），路径在此统一归一化
       componentSource: withDom && typeof info.componentSource === 'string' && info.componentSource
-        ? this.normalizeSourcePath(info.componentSource, g.root) : undefined,
+        ? normalizeSourcePath(info.componentSource, g.root) : undefined,
       elementText: withDom && typeof info.elementText === 'string' ? info.elementText : undefined,
       box,
       styleSummary: withDom && typeof info.styleSummary === 'string' ? info.styleSummary : undefined,
@@ -3945,15 +3930,16 @@ export class WebBrowserService {
    *  - 丢弃/替换、组销毁（`recordClear` / `sweepRecordCrops`）→ 该批裁图无人引用，立即回收。
    * 这样 N 步录制不会在系统临时目录留下 N 份无人认领的全分辨率 PNG。
    */
-  private async cropRecordingStep(tab: WebTab, box: WebAnnotation['box']): Promise<string | undefined> {
+  private async cropRecordingStep(
+    tab: WebTab, box: WebAnnotation['box'], step?: WebRecordingStep,
+  ): Promise<string | undefined> {
     const out = await this.captureElementCrop(tab, box, 16);
-    if (!out) return undefined;
-    mkdirSync(REC_CROPS_ROOT, { recursive: true });
-    const dir = mkdtempSync(join(REC_CROPS_ROOT, 'step-'));
-    const p = join(dir, `step-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
-    writeFileSync(p, out.toPNG());
-    tab.recordCropDirs.add(dir);
-    return p;
+    // 空白帧退化（判定与写盘都在 recordCrop）：交付重裁在「点完就收起」的元素上只剩白底，
+    // 交付它等于给模型一条误导性证据 —— 退回采集时刻缩略图，没有就不附图。
+    const saved = storeRecordCrop({ root: REC_CROPS_ROOT, image: out, thumbDataUrl: step?.thumbDataUrl });
+    if (!saved) return undefined;
+    tab.recordCropDirs.add(saved.dir);
+    return saved.path;
   }
 
   /** 回收本 tab 未交付的录制临时裁图（丢弃/清空/组销毁时调用）。交付确认过的目录
@@ -4152,8 +4138,8 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
     service.recordRemoveStep(a.sessionId, a.stepId));
   handle(IPC.webRecordMoveStep, (_e, a: { sessionId: string; stepId: string; delta: number }) =>
     service.recordMoveStep(a.sessionId, a.stepId, a.delta));
-  handle(IPC.webRecordAttach, (_e, a: { sessionId: string; stepIds: string[] }) =>
-    service.recordAttach(a.sessionId, a.stepIds));
+  handle(IPC.webRecordAttach, (_e, a: { sessionId: string; stepIds: string[]; includeNetwork?: boolean }) =>
+    service.recordAttach(a.sessionId, a.stepIds, a.includeNetwork === true));
   handle(IPC.webAnnotateProbe, (_e, a: { sessionId: string; selector: string; framePath?: string[]; shadowPath?: string[] }) =>
     service.annotateProbe(a.sessionId, a.selector, a.framePath, a.shadowPath));
   handle(IPC.webRecapture, (_e, a: WebRecaptureRequest) => service.recapture(a.sessionId, a));

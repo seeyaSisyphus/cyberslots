@@ -874,6 +874,10 @@ export const ANNOTATION_LAYER_SRC = `
   let clickTimer = null;    // 单击延迟上报（窗口内同元素第二击改判 dblclick）
   let clickBase = null;
   let clickEl = null;       // 双击必须与首击同目标；跨元素快速单击仍是两步
+  let clickSelect = null;   // 在途「选项点击 → select」载荷（与 clickBase 同时兑现）
+  let clickAction = 'click'; // 在途单击的语义动作：check / uncheck / click
+  let clickExtra = null;    // 在途单击的附加参数（修饰键）
+  let clickSurfaces = null; // 点击前的页面表面快照（用于算「这一步之后新出现了什么」）
   let fillEl = null;        // fill 聚合目标（同一输入框连续输入合并为一步）
   let fillValue = '';
   let fillSensitive = false;
@@ -884,6 +888,23 @@ export const ANNOTATION_LAYER_SRC = `
   const SENSITIVE_AC = /^(cc-|one-time-code)/i;
   /** 字段语义线索（name/id/aria-label/placeholder）命中即视为敏感。 */
   const SENSITIVE_HINT = /pass|pwd|secret|token|otp|verif|credit|card|cvv|cvc|ssn|身份证|密码|验证码|银行卡/i;
+
+  /** 可编辑承载（输入框 / 文本域 / 富文本）：它的「文本」就是用户输入。
+   *  名字、大纲、表面文本一律不得取自这里 —— 值只走 step.value（且敏感时连值都不记）。 */
+  function isEditorial(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.isContentEditable === true) return true;
+    // jsdom 不实现 isContentEditable：属性形态也必须认（真机同样可能只设属性）
+    const ce = (el.getAttribute && el.getAttribute('contenteditable')) || '';
+    if (ce === '') {
+      if (el.hasAttribute && el.hasAttribute('contenteditable')) return true;
+    } else if (/^(true|plaintext-only)$/i.test(ce)) return true;
+    const tag = (el.localName || '').toLowerCase();
+    if (tag === 'textarea') return true;
+    if (tag !== 'input') return false;
+    const type = ((el.getAttribute && el.getAttribute('type')) || 'text').toLowerCase();
+    return ['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'range', 'color', 'image', 'hidden'].indexOf(type) < 0;
+  }
 
   /** 敏感输入框判定：命中则**只记动作、不记值**。
    *  探针实证 AX 树对这些字段返回明文，故录制通道必须独立剥离一遍。 */
@@ -952,6 +973,398 @@ export const ANNOTATION_LAYER_SRC = `
     } catch { return ''; }
   }
 
+  // ------------------------------------------------------------ 录制语义（模型口径）
+  // 目标：产物要回答「用户对**什么控件**做了什么、引起了什么」，而不是「DOM 在哪」。
+  // 来源优先级与 playwright-mcp 的 selectorGenerator 同构：
+  //   数据锚点 → 显式 role / 隐式角色 → 可访问名（含 <label> 与表单项 label）→ CSS 兜底。
+  // 低层 API 一律包 try：录制必须零干扰，取不到属性绝不能中断采集。
+
+  const textOf = (el) => {
+    if (!el) return '';
+    try { return String(el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim(); } catch { return ''; }
+  };
+
+  /** 隐式角色白名单（只覆盖录制里真正有判别价值的，不做完整 ARIA 映射）。 */
+  function implicitRole(el) {
+    const tag = (el.localName || '').toLowerCase();
+    if (tag === 'a') return el.getAttribute('href') != null ? 'link' : '';
+    if (tag === 'button' || tag === 'summary') return 'button';
+    if (tag === 'textarea') return 'textbox';
+    if (tag === 'select') return (el.multiple || Number(el.getAttribute('size') || 0) > 1) ? 'listbox' : 'combobox';
+    if (tag === 'img') return 'img';
+    if (tag === 'dialog') return 'dialog';
+    if (tag === 'form') return 'form';
+    if (tag === 'nav') return 'navigation';
+    if (tag === 'main') return 'main';
+    if (tag === 'aside') return 'complementary';
+    if (/^h[1-6]$/.test(tag)) return 'heading';
+    if (tag === 'ul' || tag === 'ol') return 'list';
+    if (tag === 'li') return 'listitem';
+    if (tag === 'table') return 'table';
+    if (tag === 'tr') return 'row';
+    if (tag === 'th') return 'columnheader';
+    if (tag === 'td') return 'cell';
+    if (tag === 'progress') return 'progressbar';
+    if (tag === 'output') return 'status';
+    if (tag === 'input') {
+      const type = ((el.getAttribute('type') || 'text')).toLowerCase();
+      if (type === 'hidden' || type === 'file') return '';
+      if (type === 'button' || type === 'submit' || type === 'reset' || type === 'image') return 'button';
+      if (type === 'checkbox') return 'checkbox';
+      if (type === 'radio') return 'radio';
+      if (type === 'range') return 'slider';
+      if (type === 'number') return 'spinbutton';
+      if (type === 'search') return 'searchbox';
+      return 'textbox';
+    }
+    return '';
+  }
+
+  /** 显式 role 优先（取首个 token），否则隐式角色。 */
+  function roleOf(el) {
+    const explicit = ((el.getAttribute && el.getAttribute('role')) || '').trim().toLowerCase().split(/\\s+/)[0];
+    return explicit || implicitRole(el);
+  }
+
+  /** click 目标归一到**可点击祖先**：真实事件常落在 button/li 内的 span 上，记 span 会让
+   *  产物丢掉「这是按钮/选项」的身份（实测 step 5 只记得「发布」，没有 button）。 */
+  const CLICK_ROLES = { button: 1, link: 1, menuitem: 1, menuitemcheckbox: 1, menuitemradio: 1, tab: 1, option: 1, checkbox: 1, radio: 1, switch: 1, combobox: 1, searchbox: 1, textbox: 1, slider: 1, spinbutton: 1 };
+  const CLICK_TAGS = { button: 1, summary: 1, label: 1, input: 1, select: 1, textarea: 1, a: 1 };
+  function clickableAncestor(el) {
+    let cur = el;
+    for (let d = 0; cur && cur.nodeType === 1 && d < 6; d++) {
+      const role = ((cur.getAttribute && cur.getAttribute('role')) || '').trim().toLowerCase().split(/\\s+/)[0];
+      if (role && CLICK_ROLES[role]) return cur;
+      const tag = (cur.localName || '').toLowerCase();
+      if (CLICK_TAGS[tag] && !(tag === 'a' && cur.getAttribute('href') == null)) return cur;
+      cur = cur.parentElement;
+    }
+    return el;
+  }
+
+  /** 表单项 label（Element Plus / antd / 通用 .form-group）：组件库 combobox 的字段名
+   *  几乎只在这里。原生 \`<label for>\` 由 el.labels 覆盖。 */
+  function formItemLabelText(el) {
+    try {
+      const labels = el.labels;
+      if (labels && labels.length) {
+        const t = textOf(labels[0]);
+        if (t) return t;
+      }
+      const item = el.closest && el.closest('.el-form-item, .ant-form-item, [class*="form-item"], .form-group, fieldset');
+      if (!item) return '';
+      return textOf(item.querySelector('label, .el-form-item__label, .ant-form-item-label'));
+    } catch { return ''; }
+  }
+
+  /** 名称从内容来的角色（button/link/option…）：元素文本即名字。 */
+  const NAME_FROM_CONTENT = { button: 1, link: 1, option: 1, menuitem: 1, menuitemcheckbox: 1, menuitemradio: 1, tab: 1, checkbox: 1, radio: 1, switch: 1, heading: 1, cell: 1, columnheader: 1, rowheader: 1, listitem: 1, treeitem: 1 };
+
+  /** 可访问名（模型口径主体：用户点了「什么」）。
+   *  **敏感字段红线**：只保留显式 aria-label / title，引用解析与一切文本派生一律剥离。 */
+  function accessibleNameOf(el, sensitive, noValue) {
+    const aria = (el.getAttribute && el.getAttribute('aria-label')) || '';
+    if (aria.trim()) return aria.trim().slice(0, 120);
+    if (sensitive) return ((el.getAttribute && el.getAttribute('title')) || '').trim().slice(0, 120);
+    const labelled = labelledByText(el);
+    if (labelled) return labelled.trim().slice(0, 120);
+    const formLabel = formItemLabelText(el);
+    if (formLabel) return formLabel.slice(0, 120);
+    const attr = (a) => ((el.getAttribute && el.getAttribute(a)) || '').trim();
+    const title = attr('title'); if (title) return title.slice(0, 120);
+    const alt = attr('alt'); if (alt) return alt.slice(0, 120);
+    const ph = attr('placeholder'); if (ph) return ph.slice(0, 120);
+    // 可编辑控件的文本/值就是用户输入：既不进名字（步骤行与 getByRole 的 name 都会用它，
+    // 而 Playwright 的 name 不是值 —— 拿值当名字既泄漏又必然定位不中）。
+    if (isEditorial(el)) return '';
+    const role = roleOf(el);
+    if (role && NAME_FROM_CONTENT[role]) {
+      const txt = textOf(el);
+      if (txt) return txt.slice(0, 120);
+    }
+    // noValue（页面骨架大纲）：只允许「名字即内容」的角色取文本。
+    // 否则只读展示控件（如 role=textbox 的普通 div）里的当前值会进大纲。
+    if (noValue) return '';
+    const txt = textOf(el);
+    return (role && txt) ? txt.slice(0, 120) : '';
+  }
+
+  /** ARIA 状态位（展开/勾选/选中/禁用/必填/只读/非法/标题层级）。 */
+  function ariaStateOf(el) {
+    const out = [];
+    const g = (a) => (el.getAttribute && el.getAttribute(a)) || '';
+    const exp = g('aria-expanded');
+    if (exp === 'true' || exp === 'false') out.push('expanded=' + exp);
+    const role = roleOf(el);
+    if (role === 'checkbox' || role === 'radio' || role === 'switch' || role === 'menuitemcheckbox' || role === 'menuitemradio') {
+      if (typeof el.checked === 'boolean') out.push('checked=' + String(el.checked));
+      else if (g('aria-checked')) out.push('checked=' + g('aria-checked'));
+    }
+    if (g('aria-selected') === 'true' || g('aria-selected') === 'false') out.push('selected=' + g('aria-selected'));
+    if (g('aria-disabled') === 'true' || el.disabled === true) out.push('disabled=true');
+    if (g('aria-required') === 'true' || el.required === true) out.push('required=true');
+    if (g('aria-readonly') === 'true' || el.readOnly === true) out.push('readonly=true');
+    if (g('aria-invalid') === 'true') out.push('invalid=true');
+    if (role === 'heading') {
+      const lv = Number(g('aria-level') || ((el.localName || '').replace('h', '')));
+      if (lv) out.push('level=' + lv);
+    }
+    return out;
+  }
+
+  /** 一行 aria 快照：\`combobox "发布依赖" [expanded=false]\`。 */
+  function ariaSnapshotOf(el, sensitive) {
+    const role = roleOf(el);
+    const name = accessibleNameOf(el, sensitive);
+    const st = ariaStateOf(el);
+    let s = role || 'generic';
+    if (name) s += ' "' + name + '"';
+    if (st.length) s += ' [' + st.join(', ') + ']';
+    return s;
+  }
+
+  /** 语义上下文：最近的 dialog / 表单项 / 表格行 —— 「这一步在哪个弹窗、哪个字段里」
+   *  是纯 CSS 给不了的信息（菜单项、确认按钮尤其需要）。 */
+  function contextOf(el) {
+    try {
+      for (let cur = el && el.parentElement, d = 0; cur && cur.nodeType === 1 && d < 14; cur = cur.parentElement, d++) {
+        const tag = (cur.localName || '').toLowerCase();
+        const role = ((cur.getAttribute && cur.getAttribute('role')) || '').toLowerCase();
+        const cls = (cur.getAttribute && cur.getAttribute('class')) || '';
+        if (role === 'dialog' || role === 'alertdialog' || tag === 'dialog'
+          || /(^|\\s)(el-dialog|el-drawer|ant-modal|modal|drawer)(\\s|$)/i.test(cls)) {
+          const t = textOf(cur.querySelector('.el-dialog__title, .ant-modal-title, [class*="title"], h1, h2, h3'))
+            || ((cur.getAttribute && cur.getAttribute('aria-label')) || '');
+          return t ? 'dialog "' + t.slice(0, 48) + '"' : 'dialog';
+        }
+        if (tag === 'fieldset' || /(^|\\s)(el-form-item|ant-form-item|form-item|form-group)(\\s|$)/i.test(cls)) {
+          const t = textOf(cur.querySelector('label, .el-form-item__label, .ant-form-item-label'));
+          if (t) return 'field "' + t.slice(0, 48) + '"';
+        }
+        if (tag === 'tr') {
+          const cells = [];
+          for (let ci = 0; ci < cur.children.length && cells.length < 3; ci++) {
+            const ct = textOf(cur.children[ci]);
+            if (ct) cells.push(ct);
+          }
+          if (cells.length) return 'row "' + cells.join(' | ').slice(0, 60) + '"';
+        }
+      }
+      return '';
+    } catch { return ''; }
+  }
+
+  /** 展开态里**可见**的选项 label。下拉常被 teleport 到 body，只能全文档找
+   *  \`[role=option]\`，再按 getBoundingClientRect 过滤掉隐藏（未展开）的那批。 */
+  function optionsSeenNow() {
+    const list = [];
+    const seen = {};
+    let total = 0;
+    try {
+      const nodes = document.querySelectorAll('[role="option"]');
+      // 可见性过滤：判「是否有任何布局信息」。真实浏览器里刚点过的选项必然有 rect
+      // （列表是开着的），故 visible === 0 只会出现在无布局环境（jsdom/测试）——
+      // 此时退回不过滤，否则这条能力在测试里恒空、等于没测。
+      let visible = 0;
+      for (let i = 0; i < nodes.length; i++) {
+        const r0 = nodes[i].getBoundingClientRect();
+        if (r0.width && r0.height) visible++;
+      }
+      const noLayout = visible === 0 && nodes.length > 0;
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (!noLayout) {
+          const r = n.getBoundingClientRect();
+          if (!r.width || !r.height) continue;
+        }
+        total++;
+        const t = textOf(n).slice(0, 40);
+        if (!t || seen[t] || list.length >= 6) continue;
+        seen[t] = 1;
+        list.push(t);
+      }
+    } catch { /* 查询失败按空列表 */ }
+    return { list: list, total: total };
+  }
+
+  /** 选项所属 combobox（Element Plus / antd 都靠 aria-controls 关联；找不到就退回页面上
+   *  唯一的 combobox —— 宁可给个字段名，也不让「选了什么」变成孤儿选项）。 */
+  function ownerCombobox(el) {
+    try {
+      const lb = el.closest && el.closest('[role="listbox"]');
+      const id = lb && lb.id;
+      if (id) {
+        const esc = String(id).replace(/"/g, '');
+        const owner = document.querySelector('[aria-controls~="' + esc + '"], [aria-owns~="' + esc + '"]');
+        if (owner) return owner;
+      }
+      const boxes = document.querySelectorAll('[role="combobox"]');
+      if (boxes.length === 1) return boxes[0];
+    } catch { /* 关联查询失败按无归属 */ }
+    return null;
+  }
+
+  function testIdOf(el) {
+    const attrs = ['data-testid', 'data-cy', 'data-test'];
+    for (let i = 0; i < attrs.length; i++) {
+      const v = el.getAttribute && el.getAttribute(attrs[i]);
+      if (v) return String(v).slice(0, 64);
+    }
+    return '';
+  }
+
+  /** 角色 → 候选选择器（只覆盖录制会产出的角色；未知角色不验，返回 null）。 */
+  const ROLE_SELECTORS = {
+    button: 'button, input[type=button], input[type=submit], input[type=reset], input[type=image], [role=button]',
+    link: 'a[href], [role=link]',
+    combobox: 'select, [role=combobox]',
+    listbox: 'select[multiple], [role=listbox]',
+    option: '[role=option]',
+    textbox: 'textarea, input:not([type=hidden]), [role=textbox], [contenteditable]',
+    searchbox: 'input[type=search], [role=searchbox]',
+    checkbox: 'input[type=checkbox], [role=checkbox]',
+    radio: 'input[type=radio], [role=radio]',
+    switch: '[role=switch]',
+    tab: '[role=tab]',
+    menuitem: '[role=menuitem]',
+    heading: 'h1, h2, h3, h4, h5, h6, [role=heading]',
+    img: 'img, [role=img]',
+  };
+  /** 单角色候选上限：防止超大页面把「验一次定位器」变成 O(全页) 的名称计算。 */
+  const VERIFY_MAX_CANDIDATES = 400;
+
+  /** 在**采集时刻**验证语义定位器：role+name（或 data-testid）是否唯一命中这一步的目标。
+   *
+   * 为什么必须验：role+name 只是**构造**出来的，不保证唯一。Playwright 的定位器之所以
+   * 可信，是因为它真的会被执行一次；我们要给模型同样的可信度，就得在产物里明示
+   * \`resolved\` / \`ambiguous\`，不能把「看着像能用」当成能用。
+   *
+   * 返回 null = 无法验证（没有可用的验证口径），不要当成成功。 */
+  function verifyLocator(el, role, name, testId) {
+    try {
+      if (testId) {
+        const attrs = ['data-testid', 'data-cy', 'data-test'];
+        for (let i = 0; i < attrs.length; i++) {
+          if ((el.getAttribute && el.getAttribute(attrs[i])) !== testId) continue;
+          return document.querySelectorAll('[' + attrs[i] + '="' + String(testId).replace(/"/g, '') + '"]').length === 1;
+        }
+        return null;
+      }
+      const sel = role && ROLE_SELECTORS[role];
+      if (!sel || !name) return null;
+      const nodes = document.querySelectorAll(sel);
+      let matches = 0;
+      for (let i = 0; i < nodes.length && i < VERIFY_MAX_CANDIDATES; i++) {
+        const n = nodes[i];
+        if (roleOf(n) !== role) continue;
+        if (accessibleNameOf(n, false) !== name) continue;
+        matches++;
+        if (matches > 1) return false;
+      }
+      return matches === 1;
+    } catch { return null; }
+  }
+
+  /** 会「一闪而过」的页面表面：弹窗 / 轻提示 / 校验错误。选择器覆盖原生 role 与
+   *  Element Plus / antd 的常见类名（真实 toast 生命周期只有几秒，事后无法补采）。 */
+  const SURFACE_SELECTOR = '[role="dialog"],[role="alertdialog"],[role="alert"],[role="status"],[aria-live],'
+    + '.el-message,.ant-message,.ant-notification,.el-notification,'
+    + '.el-form-item__error,.ant-form-item-explain-error,[aria-invalid="true"]';
+
+  /** 页面表面快照：\`role "文本"\` 行（≤8，文本 ≤60）。只读文本，不读任何字段值。 */
+  function surfaces() {
+    const out = [];
+    try {
+      const nodes = document.querySelectorAll(SURFACE_SELECTOR);
+      // 无布局环境（jsdom/测试）rect 恒 0：此时只按 computed style 判隐藏，
+      // 否则这套 diff 能力在单测里恒空、等于没测。
+      let laidOut = 0;
+      for (let i = 0; i < nodes.length; i++) {
+        const r0 = nodes[i].getBoundingClientRect();
+        if (r0.width && r0.height) laidOut++;
+      }
+      const noLayout = laidOut === 0;
+      for (let i = 0; i < nodes.length && out.length < 8; i++) {
+        const n = nodes[i];
+        try {
+          const cs = getComputedStyle(n);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
+        } catch { /* 样式读取失败按可见处理 */ }
+        if (!noLayout) {
+          const r = n.getBoundingClientRect();
+          if (!r.width || !r.height) continue;
+        }
+        // 敏感/可编辑节点的正文就是用户输入（自制 OTP 格最常见），只出 role 不出文本
+        const txt = isSensitiveField(n) || isEditorial(n) ? '' : textOf(n).slice(0, 60);
+        const line = (roleOf(n) || 'notice') + (txt ? ' "' + txt + '"' : '');
+        if (out.indexOf(line) < 0) out.push(line);
+      }
+    } catch { /* 采样失败按空 */ }
+    return out;
+  }
+
+  /** 点击后的新增表面（after 减 before）。采样成功但无新增返回 ['(none)']——
+   *  「已观测且无变化」与「未采样」必须能区分，不能都用字段缺省表达。 */
+  function surfaceDelta(before, after) {
+    const added = [];
+    for (let i = 0; i < after.length && added.length < 3; i++) {
+      if (before.indexOf(after[i]) < 0) added.push(after[i]);
+    }
+    return added.length ? added : ['(none)'];
+  }
+
+  /** 停止录制那一刻的页面骨架：landmark + 可交互控件的 \`role "name"\` 列表。
+   *
+   * 与 playwright-mcp 的 stop 时 ariaSnapshot 同用途（「页面最后长什么样」），但刻意做成
+   * **扁平去重列表**而不是完整 AX 树：Vue 后台的整树动辄数千节点、几百 KB，进消息是纯噪声。
+   * 名称一律走 noValue 口径 —— 绝不让输入框里的当前值混进大纲。 */
+  function pageOutline() {
+    const LANDMARKS = { dialog: 1, alertdialog: 1, form: 1, navigation: 1, main: 1, region: 1, table: 1, listbox: 1, menu: 1 };
+    const INTERACTIVE = { button: 1, link: 1, combobox: 1, textbox: 1, searchbox: 1, checkbox: 1, radio: 1, switch: 1, tab: 1, menuitem: 1, option: 1, heading: 1, slider: 1, spinbutton: 1 };
+    const out = [];
+    let chars = 0;
+    try {
+      const nodes = document.querySelectorAll('h1, h2, h3, h4, h5, h6, button, a[href], input, select, textarea, [role]');
+      for (let i = 0; i < nodes.length && out.length < 28 && chars < 900; i++) {
+        const n = nodes[i];
+        const role = roleOf(n);
+        if (!role || !(INTERACTIVE[role] || LANDMARKS[role])) continue;
+        const name = accessibleNameOf(n, false, true).slice(0, 40);
+        if (!name && !LANDMARKS[role]) continue;
+        const line = role + (name ? ' "' + name + '"' : '');
+        if (out.indexOf(line) >= 0) continue;
+        out.push(line);
+        chars += line.length + 3;
+      }
+    } catch { /* 采集失败按空大纲 */ }
+    return out.length ? out.map((x) => '- ' + x).join('\\n') : '';
+  }
+
+  /** 选项点击 → select 语义（所属 combobox + 选中值 + 展开时可见选项）。
+   *  找不到所属 combobox 时保留 option 身份，**不编造**字段名。 */
+  function selectStepOf(el) {
+    const optionBase = recordBase(el, null);
+    const label = optionBase.accessibleName || optionBase.elementText || '';
+    const seen = optionsSeenNow();
+    const extra = { optionsSeen: seen.list, optionsTotal: seen.total };
+    const owner = ownerCombobox(el);
+    if (!owner) {
+      const base = {};
+      for (const k in optionBase) if (k !== 'elementText') base[k] = optionBase[k];
+      return { base: base, extra: extra };
+    }
+    const ownerBase = recordBase(owner, null);
+    const merged = {};
+    for (const k2 in ownerBase) merged[k2] = ownerBase[k2];
+    // 回放口径：真正被点的是 option，selector 保留更精确的那个
+    merged.selector = optionBase.selector;
+    merged.box = optionBase.box;
+    // 选项文本作为 value；元素文本清空，避免行里出现两次同样的字符串
+    merged.elementText = undefined;
+    extra.value = String(label).trim().slice(0, 80);
+    return { base: merged, extra: extra };
+  }
+
   /** 录制步骤的元素描述（比 elementInfo 轻：不算样式摘要，逐步采集用不上）。 */
   function recordBase(el, e) {
     const step = {};
@@ -962,32 +1375,33 @@ export const ANNOTATION_LAYER_SRC = `
       if (fw && fw.path) step.componentPath = fw.path;
       if (fw && fw.source) step.componentSource = fw.source;
       const sensitive = isSensitiveField(el);
-      // role / 可访问名（模型口径主体：「用户点了什么」比「DOM 在哪」有用）。只采**显式**
-      // role，不做隐式角色推断。可访问名按 aria-label → aria-labelledby → title → alt →
-      // placeholder 取首个非空；**敏感字段只取显式 aria-label / title 属性**，引用解析与
-      // 文本派生一律剥离 —— 与 elementText 同一条采集期脱敏红线（不是事后过滤）。
-      const roleAttr = el.getAttribute && el.getAttribute('role');
-      if (roleAttr) step.role = roleAttr;
-      const aria = (el.getAttribute && el.getAttribute('aria-label')) || '';
-      const name = sensitive
-        ? (aria || (el.getAttribute && el.getAttribute('title')) || '')
-        : (aria || labelledByText(el) || (el.getAttribute && el.getAttribute('title'))
-          || (el.getAttribute && el.getAttribute('alt'))
-          || (el.getAttribute && el.getAttribute('placeholder')) || '');
-      if (name && name.trim()) step.accessibleName = name.trim().slice(0, 120);
+      // role：显式属性 || 隐式白名单（只采显式会让 \`<button>\`/\`<a>\` 整类丢角色）
+      const role = roleOf(el);
+      if (role) step.role = role;
+      const testId = testIdOf(el);
+      if (testId) step.testId = testId;
+      // 可访问名：字段名/按钮名的主体。敏感字段只取显式 aria-label / title，
+      // 引用解析与文本派生一律剥离 —— 与 elementText 同一条采集期脱敏红线。
+      const name = accessibleNameOf(el, sensitive);
+      if (name) step.accessibleName = name;
+      // 采集时刻就地验证语义定位器唯一命中（null = 无验证口径，不要当成成功）
+      const resolved = verifyLocator(el, role, name, testId);
+      if (resolved !== null) step.locatorResolved = resolved;
       // 敏感字段不采元素文本：input/textarea 的 innerText 恒空本无泄漏，但
       // contenteditable（自制 OTP/密码格子）会把已输入明文带进产物 —— 与值同等剥离。
-      const text = sensitive
-        ? ''
-        : ((el.innerText || el.textContent || '').trim() || '').slice(0, 80);
+      // 可编辑控件的正文 = 用户输入（contenteditable 尤其如此），与值同一条红线
+      const text = sensitive || isEditorial(el) ? '' : textOf(el).slice(0, 80);
       if (text) step.elementText = text;
+      const ctx = contextOf(el);
+      if (ctx) step.context = ctx;
+      step.ariaSnapshot = ariaSnapshotOf(el, sensitive);
       step.box = { x: r.x, y: r.y, width: r.width, height: r.height };
       if (e) {
         const sp = shadowPathOf(e);
         if (sp.length) step.shadowPath = sp;
       }
-      const type = (((el.getAttribute && el.getAttribute('type')) || '')).toLowerCase();
-      if (type === 'checkbox' || type === 'radio') step.value = el.checked ? 'on' : 'off';
+      // checkbox/radio 不再写 value=on/off：状态已由 check/uncheck 动作与 aria
+      // checked= 表达，重复的箭头式取值只会让模型误以为是用户填的值。
     }
     return step;
   }
@@ -1015,22 +1429,61 @@ export const ANNOTATION_LAYER_SRC = `
     return reportStep(recordBase(el, null), 'fill', sens ? { redacted: true, value: REDACTED } : { value: val });
   }
 
-  /** 收口在途单击（240ms 双击窗口内被停录/暂停/页面卸载打断时降级为单击上报）。 */
-  function flushPendingClick() {
+  /** 收口在途单击（240ms 双击窗口内被停录/暂停/页面卸载打断时降级为上报）。
+   *  选项点击的在途 payload 一并兑现（否则停录前最后一次「选分支」会变成普通 click）。
+   *  unobserved = 页面即将卸载，采不到「动作后」的表面（如实缺省，不伪装成无变化）。 */
+  function flushPendingClick(unobserved) {
     if (!clickTimer) return false;
     clearTimeout(clickTimer);
     clickTimer = null;
     const base = clickBase;
+    const sel = clickSelect;
+    const act = clickAction;
+    const extra = clickExtra;
+    const before = clickSurfaces;
     clickBase = null;
     clickEl = null;
-    return reportStep(base || {}, 'click');
+    clickSelect = null;
+    clickAction = 'click';
+    clickExtra = null;
+    clickSurfaces = null;
+    const ui = unobserved || !before ? null : surfaceDelta(before, surfaces());
+    const payload = ui ? Object.assign({}, extra || {}, { ui: ui }) : extra;
+    return sel ? reportStep(sel.base, 'select', Object.assign({}, sel.extra, payload || {})) : reportStep(base || {}, act, payload);
+  }
+
+  /** 修饰键快照（Ctrl/Shift/Alt/Meta）：多选、开新标签、范围选择全靠它区分语义。 */
+  function modifiersOf(e) {
+    const out = [];
+    if (e.ctrlKey) out.push('Ctrl');
+    if (e.shiftKey) out.push('Shift');
+    if (e.altKey) out.push('Alt');
+    if (e.metaKey) out.push('Meta');
+    return out;
+  }
+
+  /** checkbox / radio / switch 的点击 → check / uncheck（Playwright 的动作面同口径）。
+   *  状态在 click 事件到达时已经是**切换后**的值（浏览器在派发前完成激活行为）。 */
+  function toggleActionOf(el, role) {
+    if (role !== 'checkbox' && role !== 'radio' && role !== 'switch') return 'click';
+    // 原生控件读 checked；自定义开关（el-switch 等）只有 aria-checked —— 不读它会把
+    // 「取消勾选」记成「勾选」，回放方向就反了。
+    const g = (a) => (el.getAttribute && el.getAttribute(a)) || '';
+    const state = typeof el.checked === 'boolean'
+      ? el.checked
+      : g('aria-checked') === 'true' ? true : g('aria-checked') === 'false' ? false : undefined;
+    if (state === undefined) return 'check';
+    return state ? 'check' : 'uncheck';
   }
 
   function onRecClick(e) {
     if (!recording || recPaused || picking || inOwnUi(e)) return;
     const path = e.composedPath ? e.composedPath() : [];
-    const el = path[0] && path[0].nodeType === 1 ? path[0] : (e.target && e.target.nodeType === 1 ? e.target : null);
-    if (!el) return;
+    const first = path[0] && path[0].nodeType === 1 ? path[0] : (e.target && e.target.nodeType === 1 ? e.target : null);
+    if (!first) return;
+    // click 常落在 button/li 内的 span 上：归一到可点击祖先，产物才有「按钮/选项」身份
+    const el = clickableAncestor(first);
+    const mods = modifiersOf(e);
     // 点击发生在输入之后：不能让 240ms 的 click 抢在 600ms 的 fill 前入账。
     flushFill();
     // 不同目标或 detail=1 的快速点击都是独立单击，先兑现前一步再处理当前击。
@@ -1042,23 +1495,57 @@ export const ANNOTATION_LAYER_SRC = `
       const base = clickBase;
       clickBase = null;
       clickEl = null;
-      reportStep(base || {}, 'dblclick');
+      clickSelect = null;
+      clickAction = 'click';
+      clickExtra = null;
+      clickSurfaces = null;
+      reportStep(base || {}, 'dblclick', mods.length ? { modifiers: mods } : null);
       return;
     }
     // 首击已因较慢双击超时而入账时，仍按浏览器 detail 保留这次双击语义。
     if (e.detail >= 2) {
-      reportStep(recordBase(el, e), 'dblclick');
+      reportStep(recordBase(el, e), 'dblclick', mods.length ? { modifiers: mods } : null);
       return;
     }
     clickEl = el;
     clickBase = recordBase(el, e);
+    clickSurfaces = surfaces(); // 点击**前**的表面快照（此刻页面 handler 还没跑）
+    // 选项点击归一到「所属字段 + 选中值」（select 语义）—— 自定义下拉不是原生 select，
+    // 走不到 change 通道；这一步是「选了什么」唯一的来源。
+    clickSelect = roleOf(el) === 'option' ? selectStepOf(el) : null;
+    clickAction = clickSelect ? 'click' : toggleActionOf(el, roleOf(el));
+    clickExtra = mods.length ? { modifiers: mods } : null;
     clickTimer = setTimeout(() => {
       clickTimer = null;
+      const sel = clickSelect;
       const base = clickBase;
+      const act = clickAction;
+      const extra = clickExtra;
+      const before = clickSurfaces;
       clickBase = null;
       clickEl = null;
-      reportStep(base || {}, 'click');
+      clickSelect = null;
+      clickAction = 'click';
+      clickExtra = null;
+      clickSurfaces = null;
+      // 240ms 后取「动作后」表面：弹窗/轻提示/校验错误通常已进 DOM
+      const ui = before ? surfaceDelta(before, surfaces()) : null;
+      const payload = ui ? Object.assign({}, extra || {}, { ui: ui }) : extra;
+      if (sel) reportStep(sel.base, 'select', Object.assign({}, sel.extra, payload || {}));
+      else reportStep(base || {}, act, payload);
     }, 240);
+  }
+
+  /** 右键：走 contextmenu 旁路记录（**不 preventDefault** —— 录制必须零干扰，页面自己的
+   *  右键菜单照常弹出）。真机里 \`click\` 事件不会为右键派发，所以必须单开一条。 */
+  function onRecContextMenu(e) {
+    if (!recording || recPaused || picking || inOwnUi(e)) return;
+    const path = e.composedPath ? e.composedPath() : [];
+    const first = path[0] && path[0].nodeType === 1 ? path[0] : (e.target && e.target.nodeType === 1 ? e.target : null);
+    if (!first) return;
+    flushFill();
+    flushPendingClick();
+    reportStep(recordBase(clickableAncestor(first), null), 'click', { button: 'right' });
   }
 
   function onRecInput(e) {
@@ -1079,15 +1566,41 @@ export const ANNOTATION_LAYER_SRC = `
     if (!recording || recPaused || inOwnUi(e)) return;
     const el = e.target;
     if (!el || el.nodeType !== 1) return;
+    // 文件选择：只记**文件名**（内容可能含凭据，绝不读）
+    const tagName = (el.localName || '').toLowerCase();
+    if (tagName === 'input' && String((el.getAttribute && el.getAttribute('type')) || '').toLowerCase() === 'file') {
+      const names = [];
+      try {
+        for (let fi = 0; fi < el.files.length && names.length < 5; fi++) names.push(String(el.files[fi].name).slice(0, 60));
+      } catch { /* 文件列表不可读按空值上报 */ }
+      flushFill();
+      reportStep(recordBase(el, e), 'setInputFiles', { value: names.join(', ') });
+      return;
+    }
     // checkbox/radio 由 click 通道上报（checked 已在激活行为前置位）；这里只管 select
-    if ((el.localName || '').toLowerCase() !== 'select') return;
+    if (tagName !== 'select') return;
     let label = '';
     try {
       const opt = el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
       if (opt) label = opt.label || opt.textContent || '';
     } catch { /* 选项读取失败按空值上报 */ }
+    // 原生 select 也带上「可选集」：模型据此知道这个字段的取值域（≤6 项）
+    const seen = [];
+    let total = 0;
+    try {
+      total = el.options ? el.options.length : 0;
+      for (let i = 0; i < el.options.length && seen.length < 6; i++) {
+        const o = el.options[i];
+        const t = String((o && (o.label || o.textContent)) || '').trim().slice(0, 40);
+        if (t) seen.push(t);
+      }
+    } catch { /* 选项读取失败按空集上报 */ }
     flushFill();
-    reportStep(recordBase(el, e), 'select', { value: String(label).trim().slice(0, 80) });
+    reportStep(recordBase(el, e), 'select', {
+      value: String(label).trim().slice(0, 80),
+      optionsSeen: seen,
+      optionsTotal: total,
+    });
   }
 
   function onRecFocusOut(e) {
@@ -1100,7 +1613,8 @@ export const ANNOTATION_LAYER_SRC = `
   function onRecPageHide() {
     if (!recording || recPaused) return;
     flushFill();
-    flushPendingClick();
+    // 跨文档跳转：新页面还没渲染，采不到「动作后」——如实缺省，不伪装成「无变化」
+    flushPendingClick(true);
   }
 
   function onRecKeyDown(e) {
@@ -1203,6 +1717,7 @@ export const ANNOTATION_LAYER_SRC = `
     if (!ensureHost()) return false;
     recording = true;
     window.addEventListener('click', onRecClick, true);
+    window.addEventListener('contextmenu', onRecContextMenu, true);
     window.addEventListener('input', onRecInput, true);
     window.addEventListener('change', onRecChange, true);
     window.addEventListener('focusout', onRecFocusOut, true);
@@ -1224,12 +1739,15 @@ export const ANNOTATION_LAYER_SRC = `
     if (clickTimer) { clearTimeout(clickTimer); clickTimer = null; }
     clickBase = null;
     clickEl = null;
+    clickSelect = null;
+    clickSurfaces = null;
     if (fillTimer) { clearTimeout(fillTimer); fillTimer = null; }
     fillEl = null; fillValue = ''; fillSensitive = false;
     clearInterval(recTimer);
     recTimer = null;
     if (recBar) recBar.style.display = 'none';
     window.removeEventListener('click', onRecClick, true);
+    window.removeEventListener('contextmenu', onRecContextMenu, true);
     window.removeEventListener('input', onRecInput, true);
     window.removeEventListener('change', onRecChange, true);
     window.removeEventListener('focusout', onRecFocusOut, true);
@@ -1341,7 +1859,7 @@ export const ANNOTATION_LAYER_SRC = `
     return a || b;
   }
 
-  window.__cyberAnnotate = { setActive, setRecord, flashBadge, startDomPick, flushPending };
+  window.__cyberAnnotate = { setActive, setRecord, flashBadge, startDomPick, flushPending, pageOutline };
   return true;
 })();
 `;

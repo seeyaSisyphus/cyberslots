@@ -69,4 +69,17 @@ describe('maskSensitiveInlineText', () => {
     const body = '{"error":{"message":"Invalid parameter: temperature must be <= 2","type":"invalid_request_error"}}';
     expect(maskSensitiveInlineText(body)).toBe(body);
   });
+
+  it('Basic/Digest 的 base64 凭据也要遮（只遮 Bearer 会漏）', () => {
+    const out = maskSensitiveInlineText('Authorization: Basic dXNlcjpwYXNzd29yZA==');
+    expect(out).not.toContain('dXNlcjpwYXNzd29yZA==');
+  });
+
+  it('中文键名与 session_id 命中', () => {
+    expect(maskSensitiveInlineText('{"密码":"Passw0rd!"}')).not.toContain('Passw0rd!');
+    expect(maskSensitiveInlineText('session_id=SESS-abc123')).not.toContain('SESS-abc123');
+    expect(maskSensitiveInlineText('jsessionid=ABC123XYZ')).not.toContain('ABC123XYZ');
+    // 负对照：业务词不能被误伤
+    expect(maskSensitiveInlineText('countryCode=CN')).toContain('CN');
+  });
 });

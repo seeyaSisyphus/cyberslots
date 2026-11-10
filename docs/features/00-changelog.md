@@ -1,5 +1,18 @@
 # 更新记录
 
+> 🆕 **2026-11-10 追加（内置浏览器录制产物对标 playwright-mcp —— 语义定位与采集期验证 · 动作前后现象 delta · 数据流转形状 · L1 错误面与 L2 按需网络明细，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-219-page-action-recording.md](04-features/04-219-page-action-recording.md) 同日条目）**：用户实测一轮 6 步操作后反馈「产物基本不可用」：6 行全是不带角色的 click、组件计数器 ID（`el-id-*`）直接进了产物、6 张交付裁图 3 张纯白 2 张只剩一个下拉箭头，模型拿不到「点了什么、页面变成什么、背后调了什么」。核对确认属**功能设计遗漏**：录制只规划了「把点击记下来」，漏了「让模型能读懂」所需的三层信息（目标身份 / 页面变化 / 数据流转），且自动 ID 与交付时重裁让产物反而误导。落地：
+> - **① 语义采集与定位验证（`annotationLayer.ts` / `webRecordingDigest.ts` 新叶子）** —— click 归一到可点击祖先、补隐式 role、可访问名支持 `<label>`/`el.labels`/表单项 label；每步附 aria 快照、上下文（dialog/表单项/表格行）、展开时可见选项、`data-testid`。语义 locator 按 testid → role+name → text 打分，**自动 ID 不进 `locator:` 行**、只收进 `CSS hints (fallback only)`；采集时刻就地验证唯一命中，歧义标 `# ambiguous`，`Evidence` 只算 verified 数。
+> - **② 动作面补齐与保守归并** —— `check`/`uncheck`（`checked` 与 `aria-checked` 双读）、`setInputFiles`（只记文件名、敏感打码）、右键（`contextmenu` 旁路，**不 preventDefault**）、修饰键；`click combobox` + `select` 保守归并一步，被吸收步的 `flow/ui/effect` 转移到保留步。
+> - **③ 现象 delta 与停录骨架** —— 点击前/后各采一次页面表面（dialog/alert/toast/校验错误）做差集 → `ui: dialog "确认发布"`；`ui: (none)` = 已观测无新增、字段缺省 = 未采样，二者不可混同；停录采页面骨架（noValue 口径，字段当前值不进大纲）。
+> - **④ 数据流转（`netShape.ts` / `recordEvidence.ts`）** —— `then:` + `req:`/`res:` **只出键名与类型（零值）** + `Data sources:` 首屏来源 + `After last step:` 连带刷新；`postData` 达 8KB 上限视为可能截断不出形状。
+> - **⑤ L1/L2 网络证据（`netHar.ts` / `recordArtifacts.ts`）** —— **L1 默认开**（失败请求与 console error 正文，脱敏截断 ≤200 字符 / 每类 ≤3 条，与步骤 `err:` 去重）；**L2 勾选才落盘**（停录只进内存 → 勾选后写 0600 文件/0700 目录的 HAR-lite，**headers 不导出**、≤60 条、单条 ≤8KB、截断体不导出，24h TTL、丢弃即删，**指针不投影到手机端**）。
+> - **⑥ 证据与安全收口** —— URL 入账即脱敏（OAuth `code`/`ticket`/`sig` 整词、`ws/wss` 覆盖）；证据网络面只允许计数 / `METHOD /path → status` / 形状三形态；不可信块内页面文本统一 `safeText()` 剥 `<`；证据与明细**停录即冻结**（交付前导航会清空缓冲），崩溃时同样冻结；交付裁图空白帧退化到采集时刻缩略图、无缩略图不附图。
+> - **关键文件**：`src/main/webbrowser/{annotationLayer,WebBrowserService,netShape,netHar,recordStep,recordEvidence,recordArtifacts,recordCrop,recordFrame}.ts`、`src/shared/{webBrowser,selectionChips,webRecordingDigest,types}.ts`、`src/main/util/urlRedact.ts`、`src/shared/sensitiveText.ts`、`src/renderer/src/components/WebRecordingReview.tsx`、`docs/agents/browser-computer.md`（契约 151）。
+> - **验证** —— 定向 `npx vitest run src/main/webbrowser src/main/util src/shared src/renderer/src/store/chatStore.webRecordingDelivery.test.ts` → **176 文件 / 2887 例全绿**；`tsc` 四配置 0 错误；`lint` 148/148 无新增；`scope:check` 全在允许面；`arch-budget` 本对话文件三项均低于基线（引擎三文件的 9 条存量为并发会话在途，未替其上调棘轮）。两轮多路子代理对抗审核关闭 **5 个阻断项**与 3 个隐私泄漏；按契约 417 **未跑全量**。**待用户实测**：录一段 Element Plus 流程，检查 `select combobox「…」→「…」`、`ui:`、`then:` + `req:/res:`（仅键名与类型）、`Data sources:`、`Page outline (at stop):`、`Evidence`；勾选「附带网络明细」才出现 `Net details:`；上传身份证命名的文件或在 contenteditable 输入 6 位验证码，产物不得出现该文件名或验证码。
+> - **行为口诀**：**「点的是谁靠角色名，定位先验再出口；页面变化只看新增，接口只报形状不报值；证据停录即定格，白图不发、缺口不装」**。
+>
+> 最后更新：2026-11-10（**录制产物对标 playwright-mcp** —— 语义定位与采集期验证 · 现象 delta · 数据流转形状 · L1/L2 网络证据 · 证据停录定格 · 定向 176 文件 2887 例全绿，待用户实测）
+
 > 🆕 **2026-11-10 追加（Kimi Edit 占位帧首屏即显示编辑卡进行态 —— 参数流式期间不再先出现 `Edited Edit` 普通活动行 · 同一卡原地补全文件名与 diff · 双端共享分派收口，纯代码 bug（实现与既定 `EditCard` 进行态设计不符），不新增功能条目）**：用户附手机端截图反馈 Kimi 编辑卡最初显示为 `Edited Edit`，之后才跳成文件编辑卡，而其他引擎从一开始就显示 `edit · Generating…`。核对确认属**纯代码 bug**：KAP `tool.call.delta` 占位帧只携工具名 `Edit`，`toolKind` 仍为 `other`，正式 `tool.call.started` 才补 `toolKind` / `diff`；共享分派 `toolPresentationOf` 原先只认 `toolKind === 'edit'` 或结构化 diff，占位帧因此先落入普通活动组。
 > - **① 精确工具名兜底（`src/shared/toolPresentation.ts`）** —— `toolPresentationOf` 对大小写归一后的精确工具名 `edit` 直接分派 `EditCard`，不再等待正式 started 的结构化字段；`Editor` 等近似名保持 `line`，不做子串误判。桌面与手机共用同一实现，事件数据与文件变更归因均不变。
 > - **② 同卡原地补全** —— 占位帧首屏即渲染进行态编辑卡（`Generating…` + 品牌 spinner），正式 started 到达后同一 `toolCallId` 补全文件名、diff 与增删数，完成后收起进行态并展示 `+N / −N`，不再经历普通行到卡片的结构跳变。

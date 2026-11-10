@@ -70,7 +70,7 @@ import type { BackgroundTaskSnapshot } from './backgroundTask';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView, SettingsWritePatch } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
-import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset, WebNotifyEvent } from './webBrowser';
+import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingAttachResult, WebRecordingSnapshot, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset, WebNotifyEvent } from './webBrowser';
 export const IPC = {
   // renderer → main (invoke/handle)
   sessionCreate: 'session:create',
@@ -2136,8 +2136,9 @@ export interface CyberSlotsApi {
   /** 上/下移单步（delta = ±1；交付顺序以主进程清单为准）。 */
   webRecordMoveStep(sessionId: string, stepId: string, delta: number): Promise<void>;
   /** 交付前给选中步骤补齐全分辨率裁图（仅在真要发送时调用）；返回**全量**权威清单
-   *  （stepIds 只决定补图范围，未请求的步骤原样带回，避免无 box 步骤在交付时消失）。 */
-  webRecordAttach(sessionId: string, stepIds: string[]): Promise<WebRecordingStep[]>;
+   *  （stepIds 只决定补图范围，未请求的步骤原样带回，避免无 box 步骤在交付时消失）
+   *  以及本轮**交付证据**（console/网络计数 + 每步 `effect`，随消息输出）。 */
+  webRecordAttach(sessionId: string, stepIds: string[], includeNetwork?: boolean): Promise<WebRecordingAttachResult>;
   /** 弹出窗工具条「复核录制」：复核层住在主窗面板（页面不回嵌），经 webShortcut 转发。 */
   webRecordReview(sessionId: string): Promise<void>;
   /** 合并发送前逐条探活：selector 在 live DOM 是否仍命中。 */

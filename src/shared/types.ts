@@ -10,7 +10,7 @@
 
 import type { RaceAdoptStrategy, RacePreJudgeMode } from './race';
 import type { STTSettings } from './stt';
-import type { WebBrowserSettings, WebRecordingStep } from './webBrowser';
+import type { WebBrowserSettings, WebRecordingEvidence, WebRecordingStep } from './webBrowser';
 import type { ErrorDetail, ErrorRawDetail } from './errorDetail';
 import type { SubagentActivity } from './subagentLiveness';
 import type { BackgroundTaskSnapshot, BackgroundTaskStatus, BackgroundTaskView } from './backgroundTask';
@@ -1139,6 +1139,9 @@ export interface AnnotationSelection {
    * 类型来自 webBrowser（该模块零依赖，不会形成循环）。
    */
   recording?: WebRecordingStep[];
+  /** 录制交付证据（计数/数据来源/后续副作用/信号/骨架）。**必须随选区存**：证据只在主进程
+   *  手上有，而 tochat 要等用户真正发送才序列化 —— 不存就永远缺，与 send 路径信息量不一致。 */
+  evidence?: WebRecordingEvidence;
 }
 
 /** 赛马环节产物引用：方案/反驳/审计/初审等快照进入输入框，发送后渲染为魔法贴。
