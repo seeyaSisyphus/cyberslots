@@ -409,10 +409,12 @@ describe('activity tail hold', () => {
     const previewEl = container.querySelector('[data-thinking-preview]') as HTMLElement;
     expect(previewEl.style.maskImage || previewEl.style.webkitMaskImage).toBe('');
     expect(previewEl.className).toContain('truncate');
-    // 行宽约束回归：button 必须 w-full + min-w-0（button 默认 fit-content，长预览会撑破内容区）。
+    // 行宽与左对齐约束回归：button 必须 w-full + min-w-0 + text-left（button 默认 fit-content 且
+    // UA 样式 text-align: center，缺 text-left 时 flex-1 的短预览会被继承居中）。
     const row = container.querySelector('[data-thinking-preview]')!.closest('button')!;
     expect(row.className).toContain('w-full');
     expect(row.className).toContain('min-w-0');
+    expect(row.className).toContain('text-left');
     expect(row.parentElement?.className).toContain('min-w-0');
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
 
