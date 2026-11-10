@@ -242,3 +242,5 @@
 523. **子代理历史补种超时与模型跨代自愈契约（强制）**：子代理开卡的历史流补种（REST 单页或分段拉取）必须加设硬超时（如 KAP 15s），超时按读取失败降级并立即放行 live 实时事件缓冲，严禁无超时无限阻塞 live 过程流导致弹窗永久空白；子代理模型标识必须兼顾 task 自报与子代理自身元数据（meta.agent.model）推送，开卡前到达随 spawned 帧透出，开卡后到达补发 `subagent.model.updated` 动态刷新卡片，且刷新时必须保留既有 `agentType` 等元数据。
 
 525. **KAP 扁平任务帧与任务权威位契约（强制）**：2.5 的任务态只走 WS 顶层 `task` / `task.list` 帧 —— `detached` 才是后台判据（严禁用 `kind === 'subagent'` 代替），`task.list` 必须按 **agent 切片**做全量对账且缺席结算一律用 `lost`；任务快照缺 `tasks` 键表示「无任务权威」，`seed` / `catchup` / 条目级解析失败均不得伪造或当作权威空集清扫（数组级与条目级同禁），否则一次重连即把在跑任务判死（tombstone 不可复活）。
+
+527. **Tower 塔实例按引擎会话隔离与保活契约（强制）**：塔实例身份 = repoRoot + engineSessionId，目录为 `.tower/instances/<sha256(id)>/{comms,worktrees}`；新会话、普通 fork 与切引擎不得复制、链接或继承塔状态/开启状态，同对话 resume 复用原实例。undo 换引擎会话仅允许经 `retain.json` 由引擎在 state 锁内校验原 owner 后接管并退休旧 roster，应用不得直接改写 `state.json`；保活连续失败必须显式中止启动并保留 hint 供重试。旧共享塔仅原 owner 可读、ownerless 不自动认领；state 丢失时保留现场与恢复工具入口，不得重建成空塔。

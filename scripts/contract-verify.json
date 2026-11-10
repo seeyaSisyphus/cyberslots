@@ -450,6 +450,20 @@
       "owner": [
         "src/renderer/src/components/sidebar/SidebarMenus.tsx"
       ]
+    },
+    "527": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/tower/towerMigration.test.ts"
+      ],
+      "owner": [
+        "src/main/tower/towerPath.ts",
+        "src/main/tower/towerMigration.ts",
+        "src/main/tower/towerSnapshot.ts",
+        "src/main/tower/towerInbox.ts",
+        "src/main/engine/SessionManager.ts",
+        "src/main/engine/kimi/KimiKapAdapter.ts"
+      ]
     }
   }
 }

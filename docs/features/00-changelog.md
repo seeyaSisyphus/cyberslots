@@ -1,5 +1,16 @@
 # 更新记录
 
+> 🆕 **2026-11-10 追加（Kimi Tower 按对话隔离与 undo 保活 —— 新会话 / fork / 切引擎不继承历史塔 · 同对话 resume 继续 · undo 由引擎锁内接管 · 旧共享塔仅原主可读，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-325-tower-dual-end-parity-switch-teardown-and-inbox-viewer.md](04-features/04-325-tower-dual-end-parity-switch-teardown-and-inbox-viewer.md) 同日条目）**：用户新开 Kimi 对话后发现塔看板仍显示历史塔的任务与成员，并追问「塔应该按对话隔离的吧？新开塔应该就是新的？切换引擎 fork 的情况呢？」。核对确认属**功能设计遗漏**：原有 `.tower/comms` 与 `.tower/worktrees` 是整个 git 仓库唯一的共享塔，身份只校验最近 owner，新对话、fork 与切引擎天然读到同一份历史。
+> - **① 对话级实例** —— 每个引擎会话使用 `.tower/instances/<sha256(engineSessionId)>/{comms,worktrees}`；旧共享塔仅 `state.json` 记录的原 owner 可读。mission 分支带实例哈希前缀，跨对话不撞同名分支；跨实例 Git 整合共用 integration lock。
+> - **② 派生与恢复** —— 新会话、普通 fork、切引擎塔模式默认关闭且原塔保留；同对话 resume 继续自己的实例；undo 换引擎会话由应用写 `retain.json`，引擎在 state 锁内校验原 owner 后接管并退休旧 roster。
+> - **③ 读取、兼容与恢复** —— 桌面/手机快照和收件箱按引擎会话 id 路由；ownerless 旧塔只提示不认领；state 丢失但 comms/worktrees 存在时受 Bash 守卫保护，带 base 开塔不覆盖现场并保留恢复工具入口。
+> - **④ 失败边界** —— Kimi resume 仅放行 KAP `40401 SESSION_NOT_FOUND`；占用、未知错误和已销毁适配器抛出。保活连续失败中止启动并保留 hint 供重试；成功启动 / 主动切引擎 / 账号交接清除 hint。
+> - **关键文件**：`src/main/tower/towerPath.ts`、`towerMigration.ts`、`towerSnapshot.ts`、`towerInbox.ts`、`src/main/engine/SessionManager.ts`、`src/main/engine/kimi/KimiKapAdapter.ts`；引擎 `packages/agent-core-v2/src/features/tower/protocol/instance.ts`、`protocol/store.ts`、`towerService.ts`。
+> - **验证** —— 原始工作树 app 塔/会话定向 **298/298**；引擎塔与生命周期定向 **972/973**（唯一失败为既有中文 Git `/already exists/` 基线）；跨仓库真实探针通过；引擎四包与应用 node/web/mobile 类型检查、`electron-vite build` 通过。标准 build / lint 仍被其他会话文件及既有架构基线阻断，未改基线；按契约 417 **未跑全量**。**待用户实测**：同仓库两对话塔互不可见；fork/切引擎首开为空且原塔保留；undo 后 missions 可见且 roster 无重复；ownerless 旧塔不自动认领；其他对话中 `git clean -fdx` / `rm -rf .tower` 仍被拦截。
+> - **行为口诀**：**「一对话一实例，fork 不搬家；undo 靠凭证，引擎锁内接管」**。
+>
+> 最后更新：2026-11-10（**Kimi Tower 按对话隔离与 undo 保活** —— 新会话/fork/切引擎不继承历史塔 · 同对话 resume 继续 · undo 由引擎锁内接管 · 旧共享塔仅原主可读 · 跨仓库探针通过，待用户实测）
+>
 > 🆕 **2026-11-10 追加（Kimi KAP 2.5 扁平 `task` / `task.list` 帧全量接入 —— 后台 Bash 进 rail 与占位 · 重连不丢不幽灵 · 派发回执不再抢跑收灰卡，功能设计遗漏补齐，详见 [04-features/04-26-kimi-kap.md](04-features/04-26-kimi-kap.md) 与 [index.md](index.md) 同日条目）**：用户附手机端截图四问「说还剩三路没返回，但 subagent 卡已经灰色结束 / 没有后台任务 rail / 输入框不是后台任务运行中 / 对话状态也不是执行中」。核对属**引擎协议代际适配的设计遗漏 + 一处既有假权威缺陷**：kimi-code 2.5 已把任务态整体挪到 WS 顶层扁平帧（`type:'task'` 单任务全量、末帧即终态；`type:'task.list'` 某 agent 当前未终态全量，语义 replaces the client list），transcript 线**不再有** `task.upsert`；而适配器只按「子代理实体」规划，`kind !== 'subagent'` 的帧被直接丢弃 → 后台 Bash（`kind:'shell'`）整段不进账本 / rail、输入框不显示「后台任务运行中」、会话不显示后台运行态；`task.list` 无分支 → 冷启动与重连的任务快照整份被丢；更关键的是**既有缺陷**：2.5 的 `transcript.reset` 快照根本没有 `tasks` 键，而 `seedTasks` 把空 Map 当**权威空集**清扫，一次普通重连就会把在飞任务判 `lost`（tombstone + 终态粘滞后不可复活）并把在跑子代理卡翻成 failed；派发回执又按「subagents 里是否已有视图」决定卡状态，帧缺失时误判未归并 → 卡在派发瞬间转灰且丢掉 `background` 标记，子代理过程流随后无处可挂。落地：
 > - **① 权威位（`kapTranscriptIngressTasks.ts` / `kapCommon.ts`）** —— `seedTasks` 收 `Array.isArray(snapshot.tasks)` 作权威位：2.5 缺键＝「无任务权威」，**不清扫**；catchup REST 不再伪造 `tasks: []`（服务端没给就不带该键）；任何任务帧到达即撤销待结算 `lost`。
 > - **② `task.list` 对账（`KimiKapAdapter.ts` / `kapTranscriptIngressTasks.ts`）** —— 新分支 + `onTaskListFrame` + `applyTaskList`：按 **agent 切片**补种（主 agent 的全量快照永远碰不到子代理自起的任务），**已登记**且缺席者 2s 宽限后收 `lost`（断线期间结束 / 进程被 kill / ghost 无法区分，`lost` 是唯一诚实标签）；缺 `tasks` 键或非数组只落协议审计、绝不当空集清账；解析失败的条目（status 非法等）算 present 且落审计，不参与清扫；快照到达即作废该 agent 的陈旧 park 帧，防 2s 后复活成幽灵。

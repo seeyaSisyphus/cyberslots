@@ -1,6 +1,6 @@
-# 4.325 塔（Tower）双端能力补齐：行条同构 · 开关/收尾二次确认 · 死亡解释点按 · 只读收件箱查看器
+# 4.325 塔（Tower）双端能力补齐：行条同构 · 开关/收尾二次确认 · 死亡解释点按 · 只读收件箱查看器 · 按对话隔离与保活
 
-本模块记录 2026-10-07 ~ 10-10 一轮围绕 kimi 塔（Tower）模式**双端体验与能力对等**的收口工作。
+本模块记录 2026-10-07 ~ 10-10 一轮围绕 kimi 塔（Tower）模式**双端体验与能力对等**的收口工作；2026-11-10 追加对话级隔离与 undo 保活，见第十六节。
 
 用户诉求分五批提出：①「tower 点击汇报就报错了」；②「桌面端红圈圈起来的，在手机端都没有；而且手机端『汇报』在左侧，还是黄色，都和桌面不一致」；③「桌面端同一行元素要水平对齐。M1、0/6 现在看没和其他的水平对齐」；④「开关收尾手机也要，有二次确认防误触即可。死亡解释手机端点击标签后弹出？任务列表别设限制，自己给自己设限制干嘛」；⑤「那个收件箱是啥，桌面端显示收到了多少条消息，但手机端没显示。收到消息我能查看吗？怎么查看？」。
 
@@ -313,12 +313,13 @@ max-h-[min(46dvh,400px)] overflow-y-auto overscroll-contain scroll-quiet scrollb
 3. **失败反馈接线（`mobile/src/pages/SessionPage.tsx`）** —— `setTowerMode` 的 `catch` 改为 `showToast(describeTowerFailure(err), { duration: 6000 })`；失败不补拉 runtime，开关仍以引擎 `tower.update` 回声为权威，不做本地乐观改态。
 4. **词条（`mobile/src/i18n/{types,zh,en}.ts`）** —— 补齐 `towerErrExperimentOff` / `towerErrNotAssembled` / `towerErrOwned` / `towerErrNotMain` / `towerErrGeneric`；桌面已有同名键，`{detail}` 占位符双端一致。
 
-### 13.3 Tower 数量语义（本次澄清，行为未变）
+### 13.3 Tower 数量语义（2026-11-10 修订：对话级隔离）
 
-- **每个 git 仓库同时一个活动塔**，不是整个应用只能一个。
-- 不同仓库可以各自开塔，互不影响。
-- 同一仓库的另一会话在塔主忙碌或待交互时不能开塔；塔主空闲后可以接管现有塔。
-- 本次只补失败原因透传，不改 `SessionManager` / Kimi 适配器的单例判定与接管行为。
+- **每个引擎会话拥有独立塔**，目录为 `.tower/instances/<sha256(engineSessionId)>/{comms,worktrees}`；同一仓库可并行存在多个互不可见的塔。
+- 新对话、普通 fork 与切引擎都创建/使用自己的实例，塔模式默认关闭；原对话的塔完整保留。
+- 同对话 resume 继续自己的实例；undo 造成的引擎会话替换属于同一应用对话，通过 `retain.json` 由引擎在 state 锁内保活接管。
+- 升级前的旧共享 `.tower/comms` 仅 `state.json` 记录的原 owner 可读；ownerless 旧塔只提示、不自动认领。
+- 本节原「每个 git 仓库同时一个活动塔 / 会话接管」语义已被第十六节取代；旧塔占用错误文案仅保留为 legacy 兼容路径。
 
 ### 13.4 验证
 
@@ -421,3 +422,85 @@ max-h-[min(46dvh,400px)] overflow-y-auto overscroll-contain scroll-quiet scrollb
 2. 有在跑成员或阻塞任务时，右侧前置出现金色 `N 在跑`、红色 `阻塞 N`；
 3. 全部有效任务合并完成时，右侧显示绿色 `✓ 已合并 N`。
 展开面板后任务行状态与操作功能保持正常。
+
+---
+
+## 十六、按对话隔离 Tower 实例与 undo 保活（2026-11-10，功能设计遗漏补齐）
+
+### 16.1 用户诉求与判据
+
+用户新开 Kimi 对话后发现塔看板仍显示历史塔的数据，追问：
+
+- 「我这个 kimi 对话，新开的塔怎么还把历史塔数据显示进来了」；
+- 「塔应该按对话隔离的吧？新开塔应该就是新的？切换引擎 fork 的情况呢？」；
+- 最终裁决：「按对话分隔塔，fork 和切换引擎不迁移塔」。
+
+**判据结论：功能设计遗漏**。塔最初按整个 git 仓库设计为单一 `.tower/comms` 与 `.tower/worktrees`，只校验一个最近 owner；这能表达“谁接管共享塔”，但无法表达“同一仓库多个对话各自拥有塔”。因此新对话、普通 fork、切引擎天然读到同一份历史，不是单点状态映射 bug。修补方向不是继续加 owner 抢占，而是把实例身份下沉到引擎会话。
+
+### 16.2 目标语义
+
+| 场景 | 行为 |
+| --- | --- |
+| 同一对话 resume | 继续使用同一引擎会话实例，missions / roster / inbox / worktrees 原样保留 |
+| 新建对话 | 新引擎会话对应新实例，首次开塔为空，塔模式默认关闭 |
+| 普通 fork | 不迁移、不复制、不继承开启状态；原对话塔保留 |
+| 切引擎 | 新对话身份独立，首开为空；原对话塔保留 |
+| undo 更换引擎会话 | 属于同一应用对话，允许保活：旧实例链接到新实例，由引擎在 state 锁内接管 owner 与 roster |
+| 升级前共享塔 | 仅 `state.json` 记录的原 owner 可读；ownerless 只提示、不自动认领 |
+
+实例身份 = 仓库根 + 引擎 `engineSessionId`。应用会话 id 不作为塔的第二身份。
+
+### 16.3 实例目录与 Git 命名
+
+```text
+.tower/instances/<sha256(engineSessionId)>/comms/*
+.tower/instances/<sha256(engineSessionId)>/worktrees/*
+```
+
+- 完整 sha256 作为目录名，避免路径碰撞与路径注入；旧共享塔仍为 `.tower/comms` / `.tower/worktrees`。
+- 新实例 mission 分支为 `feat/tower-<full-sha256>/<slug>`，两个对话规划同名任务也不会撞分支；legacy 保持 `feat/<slug>`。
+- 实例只隔离任务与 worktree 台账；仓库级 Git 基准仍然共享，跨实例 `merge` / `rebase` 统一串行在 `.tower/integration.lock`，锁序固定为 integration → state。
+- `TowerStore.abs()` 把逻辑 `.tower/...` 映射到实例物理目录，返回给工具和看板的 mission.worktree 仍保持 `wt-N`，协议形状不变。
+
+### 16.4 引擎侧接管与兼容
+
+1. **布局单一真源（`packages/agent-core-v2/src/features/tower/protocol/instance.ts`）** —— `resolveTowerLayout(repoRoot, sessionId)` 统一决定 instance / legacy 模式、物理路径、state 路径、mission 分支前缀与 integration lock；store、支持层与状态读取器不再各拼一份路径。
+2. **保活消费（`protocol/store.ts`）** —— `adoptRetained(sessionId)` 只接受目标为当前会话的 `retain.json: {from,to}`；进入 state lock 后重读 marker 与 state，要求 `state.sessionId === from`，随后 `adoptForeignRoster` 修改 owner、退休旧 session 的 roster 并删除 marker。无 marker、目标不符、owner 不符均为 no-op。
+3. **旧 roster 退休** —— owner 已是当前会话但 roster 仍残留其他字符串 session id 时也清理；`sessionId === undefined` 的恢复 placeholder 保留，避免 state-loss 恢复后的 worker 暂时失去参与者身份。
+4. **派生不迁移** —— fork 得到新引擎 id，不复制 `towerRetainFromEngineSessionId`；native fork 的 resume id 与 openSession 返回一致，不触发保留；lazy / seed fork 没有 resume id，同样不建链。
+5. **恢复入口** —— restore 与主动 `enter()` 都先做 best-effort 保活消费，再检查 owner。state 丢失但 comms/worktrees 尚存时，`enter(base)` 不执行 `init` / rebase，保留现场供 `TowerStatus` / `TowerSend` / `TowerComplete` 恢复。
+
+### 16.5 应用侧保活与读取
+
+1. **路径与迁移（`src/main/tower/towerPath.ts`、`towerMigration.ts`）** —— 应用与引擎使用同一 sha256 布局算法；undo 时应用只原子写 `retain.json`，不直接改 `state.json`。旧实例存在时通过目录链接让新实例看到同一 comms / worktrees；legacy 用临时目录 + rename 建链，链接完成后才写 marker。
+2. **ownerless 与 state-lost** —— owner 为空的实例或 state 文件缺失但协议目录仍有内容时，只建立目录保活、不伪造 owner marker；无主 legacy 始终不认领。
+3. **连续替换** —— 若上一跳 marker 尚未被引擎消费，只有 `existing.to = previousId` 且 `state.owner = existing.from` 时才沿链合并为 `{earliestFrom,newId}`；不能借脏 marker 串到第三方实例。
+4. **失败显式化** —— 保活最多尝试两次，第二次失败记录 warning 并抛错，启动不成功、hint 保留供下次重试，避免“启动成功但旧塔静默失联”。
+5. **读取与投影（`towerSnapshot.ts`、`towerInbox.ts`）** —— 快照与收件箱按当前引擎会话 id 选择实例；旧 owner 只有在 `marker.to = 当前` 且 `marker.from = state.owner` 时才视为本对话别名。第三方 owner 一律不展示数据。
+6. **一次性 hint（`src/main/engine/SessionManager.ts`）** —— undo 前记录旧引擎 id；成功 `adapter.start()`、空会话原地切引擎、账号交接后清除。失败启动保留，避免 kimi → 其他引擎 → kimi 时错误迁回祖先塔。
+7. **resume 错误白名单（`KimiKapAdapter.ts`）** —— 只对 KAP `40401 SESSION_NOT_FOUND` 允许回落并保塔；`40931` 占用、未知错误和已销毁适配器直接抛出，防止接管 live 会话。
+8. **旧塔守卫** —— Bash 守卫同时保护 legacy 与全部实例的 comms / worktrees，包括 ownerless 和 state-lost 内容；`git clean -fdx` / `rm -rf .tower` 等破坏性命令继续被拦截。
+
+### 16.6 关键文件
+
+- 应用：`src/main/tower/towerPath.ts`、`towerMigration.ts`、`towerSnapshot.ts`、`towerInbox.ts`、`src/main/engine/SessionManager.ts`、`src/main/engine/kimi/KimiKapAdapter.ts`。
+- 引擎：`packages/agent-core-v2/src/features/tower/protocol/instance.ts`、`protocol/store.ts`、`towerService.ts`。
+- 回归锚点：`towerMigration.test.ts`、`towerSnapshot.test.ts`、`towerInbox.test.ts`、`SessionManager.towerSnapshot.test.ts`、`SessionManager.undo.test.ts`；`packages/agent-core-v2/test/features/tower/store.test.ts`、`towerService.test.ts`。
+
+### 16.7 验证
+
+- 原始 app 工作树塔/会话定向 **10 文件 / 298 例全绿**；独立 worktree 的 `towerMigration` 15 例、`SessionManager.undo` 13 例、Kimi 适配器 193 例通过。
+- 引擎塔与生命周期定向 **972/973**；唯一失败是既有 `addWorktree` 针对英文 `/already exists/` 的断言在本机中文 Git 输出下不匹配，与本次改动无关。
+- 跨仓库真实探针 1/1：应用建链 → 引擎 `adoptRetained` 退休旧 roster / 更新 owner / 删除 marker → 未迁移的新会话仍为 `not-initialized`。
+- 应用 node/web/mobile 类型检查、引擎四包类型检查、`electron-vite build` 通过；协议 state / wire manifest up to date。
+- 标准 `npm run build` 仍被既有架构基线与并行会话的 `FilePreview.tsx` 错误阻断；原始树全量 lint 另有并行会话测试文件的未使用变量错误，本改动文件不在新增违规项，未修改基线。
+- 独立 worktree `scope:check` 通过；原始工作树仍有其他会话的越界路径，未回退或代改。
+- 按契约 417 **未跑全量**。
+
+### 16.8 待用户实测
+
+1. 对话 A 开塔并规划 M1；对话 B 在同仓库首次开塔，看板应为空，A/B 的 mission、评审与收件箱互不影响。
+2. A 普通 fork 或切换引擎，新对话首次开塔为空且默认关塔；A 原塔仍保留。
+3. A undo 一条历史后重开塔，原 missions 可见，owner / roster 已接管且无重复成员。
+4. ownerless 旧共享塔不自动认领，Tower Init / Tower Status 给出提示。
+5. 在另一对话中执行 `git clean -fdx` / `rm -rf .tower` 仍被阻止。
