@@ -14,12 +14,24 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 
 import { OpencodeAdapter } from './OpencodeAdapter';
-import { OpencodeEventHub, sessionIdOf, type OpencodeSseEvent } from './OpencodeEventHub';
+import {
+  MAX_DEDUP_DURABLE_KEYS,
+  MAX_DEDUP_EVENT_IDS,
+  OpencodeEventHub,
+  sessionIdOf,
+  type OpencodeSseEvent,
+} from './OpencodeEventHub';
 import type { OpencodeServerHost } from './OpencodeServerHost';
 
 type Json = Record<string, unknown>;
-/** v2 帧：会话键在 `data.sessionID`。 */
-type SseFrame = { type: string; data: Json };
+/** v2 帧：会话键在 `data.sessionID`；`id`/`durable` 是去重坐标。 */
+type SseFrame = {
+  id?: string;
+  created?: number;
+  type: string;
+  data: Json;
+  durable?: { aggregateID: string; seq: number; version: number };
+};
 
 /** hub 私面（测试直读台账，证明真实退订而非桩计数）。 */
 type HubInternals = { channels: Map<string, { listeners: Map<string, Set<unknown>>; abort?: AbortController }> };
@@ -66,6 +78,18 @@ function stubFetch(frames: SseFrame[]): void {
       return sseResponse(calls === 1 ? frames : [], init?.signal ?? null);
     }),
   );
+}
+
+/** 帧灌入后立刻关流：制造一次「断线」，让 hub 走真实重连循环。 */
+function closingSseResponse(frames: SseFrame[]): Response {
+  const body = frames.map((f) => `data: ${JSON.stringify(f)}\n\n`).join('');
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      if (body) controller.enqueue(new TextEncoder().encode(body));
+      controller.close();
+    },
+  });
+  return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
 }
 
 const waitFor = async (pred: () => boolean, ms = 3000): Promise<void> => {
@@ -194,6 +218,388 @@ describe('OpencodeEventHub v2 信封与分发契约', () => {
     await waitFor(() => seen.length >= 1);
     expect(seen).toEqual(['server.connected']);
     unsub();
+  });
+});
+
+describe('OpencodeEventHub dispatch 入口去重（P0-3）', () => {
+  const SID = 'ses_dedup';
+
+  const deltaFrame = (
+    id: string | undefined,
+    sid: string,
+    text: string,
+    durable?: SseFrame['durable'],
+  ): SseFrame => ({
+    ...(id ? { id } : {}),
+    type: 'session.text.delta',
+    data: { sessionID: sid, assistantMessageID: 'm-1', ordinal: 0, delta: text },
+    ...(durable ? { durable } : {}),
+  });
+
+  const durableFrame = (
+    aggregateID: string,
+    seq: number,
+    version: number,
+    text: string,
+  ): SseFrame => ({
+    // 每帧 id 都不同：判重必须来自 durable 坐标，而不是 id。
+    id: `evt_${aggregateID}_${version}_${seq}_${text}`,
+    type: 'session.text.delta',
+    data: { sessionID: SID, assistantMessageID: 'm-1', ordinal: 0, delta: text },
+    durable: { aggregateID, seq, version },
+  });
+
+  it('★ 同一 id 重放：正文/工具成功/终态各只消费一次，dir 与 session 各收一次首投', async () => {
+    const global: SseFrame = { id: 'evt_dup_global', type: 'server.connected', data: {} };
+    const tool: SseFrame = {
+      id: 'evt_dup_tool',
+      type: 'session.tool.success',
+      data: { sessionID: SID, assistantMessageID: 'm-1', id: 'call-1' },
+    };
+    const end: SseFrame = {
+      id: 'evt_dup_end',
+      type: 'session.execution.succeeded',
+      data: { sessionID: SID },
+    };
+    stubFetch([
+      global,
+      global,
+      deltaFrame('evt_dup_text', SID, '只一次'),
+      deltaFrame('evt_dup_text', SID, '只一次'),
+      tool,
+      tool,
+      end,
+      end,
+    ]);
+    const hub = new OpencodeEventHub(hostStub());
+    const dirSeen: string[] = [];
+    const sessionSeen: string[] = [];
+    const unsubDir = hub.subscribeDirectory(DIR, (e) => dirSeen.push(e.type));
+    const unsubSess = hub.subscribe(DIR, SID, (e) => sessionSeen.push(e.type));
+
+    await waitFor(() => sessionSeen.length >= 3);
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(sessionSeen).toEqual([
+      'session.text.delta',
+      'session.tool.success',
+      'session.execution.succeeded',
+    ]);
+    // 全局事件只投 dir，但同样只投一次。
+    expect(dirSeen).toEqual([
+      'server.connected',
+      'session.text.delta',
+      'session.tool.success',
+      'session.execution.succeeded',
+    ]);
+    unsubDir();
+    unsubSess();
+  });
+
+  it('不同 id 的同内容帧：两条都保留', async () => {
+    stubFetch([deltaFrame('evt_same_1', SID, 'same'), deltaFrame('evt_same_2', SID, 'same')]);
+    const hub = new OpencodeEventHub(hostStub());
+    const dirDeltas: string[] = [];
+    const sessionDeltas: string[] = [];
+    const unsubDir = hub.subscribeDirectory(DIR, (e) => dirDeltas.push(String((e.data as Json).delta)));
+    const unsubSess = hub.subscribe(DIR, SID, (e) => sessionDeltas.push(String((e.data as Json).delta)));
+
+    await waitFor(() => sessionDeltas.length >= 2);
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(sessionDeltas).toEqual(['same', 'same']);
+    expect(dirDeltas).toEqual(['same', 'same']);
+    unsubDir();
+    unsubSess();
+  });
+
+  it('无 id / id 为空串的重复帧：不参与去重，保持现状全部投递', async () => {
+    const noId: SseFrame = {
+      type: 'session.text.delta',
+      data: { sessionID: SID, assistantMessageID: 'm-1', ordinal: 0, delta: 'no-id' },
+    };
+    const emptyId: SseFrame = {
+      id: '',
+      type: 'session.text.delta',
+      data: { sessionID: SID, assistantMessageID: 'm-1', ordinal: 0, delta: 'empty-id' },
+    };
+    stubFetch([noId, noId, emptyId, emptyId]);
+    const hub = new OpencodeEventHub(hostStub());
+    const sessionDeltas: string[] = [];
+    const unsubSess = hub.subscribe(DIR, SID, (e) => sessionDeltas.push(String((e.data as Json).delta)));
+
+    await waitFor(() => sessionDeltas.length >= 4);
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(sessionDeltas).toEqual(['no-id', 'no-id', 'empty-id', 'empty-id']);
+    unsubSess();
+  });
+
+  it('durable 精确元组：同坐标重放丢弃；未见过的 seq/version/aggregate 放行', async () => {
+    stubFetch([
+      durableFrame('agg-1', 1, 1, 'a'),
+      durableFrame('agg-1', 1, 1, 'a-replay'),
+      durableFrame('agg-1', 3, 1, 'c'),
+      durableFrame('agg-1', 2, 1, 'b-unseen'), // 精确元组：没见过的 seq 不倒序丢弃
+      durableFrame('agg-2', 1, 1, 'other-agg'),
+      durableFrame('agg-1', 1, 2, 'v2'),
+      durableFrame('agg-1', 1, 2, 'v2-replay'),
+    ]);
+    const hub = new OpencodeEventHub(hostStub());
+    const sessionDeltas: string[] = [];
+    const unsubSess = hub.subscribe(DIR, SID, (e) => sessionDeltas.push(String((e.data as Json).delta)));
+
+    await waitFor(() => sessionDeltas.length >= 5);
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(sessionDeltas).toEqual(['a', 'c', 'b-unseen', 'other-agg', 'v2']);
+    unsubSess();
+  });
+
+  it('★ V2→V1→V2 重放：V2 原帧仍判重，旧 version 不反写新代际', async () => {
+    stubFetch([
+      durableFrame('agg-gen', 10, 2, 'v2-seq10'),
+      durableFrame('agg-gen', 1, 1, 'v1-seq1'), // 旧代际重放：该元组未见过 → 放行
+      durableFrame('agg-gen', 10, 2, 'v2-seq10-replay'), // 高水位实现会在这里放行
+    ]);
+    const hub = new OpencodeEventHub(hostStub());
+    const sessionDeltas: string[] = [];
+    const unsubSess = hub.subscribe(DIR, SID, (e) => sessionDeltas.push(String((e.data as Json).delta)));
+
+    await waitFor(() => sessionDeltas.length >= 2);
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(sessionDeltas).toEqual(['v2-seq10', 'v1-seq1']);
+    unsubSess();
+  });
+
+  it('同 seq 不同 version：两个坐标各自放行，重放各自判重', async () => {
+    stubFetch([
+      durableFrame('agg-v', 7, 1, 'v1'),
+      durableFrame('agg-v', 7, 2, 'v2'),
+      durableFrame('agg-v', 7, 1, 'v1-replay'),
+      durableFrame('agg-v', 7, 2, 'v2-replay'),
+    ]);
+    const hub = new OpencodeEventHub(hostStub());
+    const sessionDeltas: string[] = [];
+    const unsubSess = hub.subscribe(DIR, SID, (e) => sessionDeltas.push(String((e.data as Json).delta)));
+
+    await waitFor(() => sessionDeltas.length >= 2);
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(sessionDeltas).toEqual(['v1', 'v2']);
+    unsubSess();
+  });
+
+  it('同 version 不同 aggregate：坐标互不干扰，重放各自判重', async () => {
+    stubFetch([
+      durableFrame('agg-a', 7, 1, 'a7'),
+      durableFrame('agg-b', 7, 1, 'b7'),
+      durableFrame('agg-a', 7, 1, 'a7-replay'),
+      durableFrame('agg-b', 7, 1, 'b7-replay'),
+    ]);
+    const hub = new OpencodeEventHub(hostStub());
+    const sessionDeltas: string[] = [];
+    const unsubSess = hub.subscribe(DIR, SID, (e) => sessionDeltas.push(String((e.data as Json).delta)));
+
+    await waitFor(() => sessionDeltas.length >= 2);
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(sessionDeltas).toEqual(['a7', 'b7']);
+    unsubSess();
+  });
+
+  it('durable 坐标非法或缺字段：回落 id 判重；无锚点帧原样放行', async () => {
+    const bad = (id: string, text: string, durable: unknown): SseFrame => ({
+      id,
+      type: 'session.text.delta',
+      data: { sessionID: SID, assistantMessageID: 'm-1', ordinal: 0, delta: text },
+      durable: durable as SseFrame['durable'],
+    });
+    const noAnchor = (text: string): SseFrame => ({
+      type: 'session.text.delta',
+      data: { sessionID: SID, assistantMessageID: 'm-1', ordinal: 0, delta: text },
+      durable: { aggregateID: '', seq: 1, version: 1 },
+    });
+    stubFetch([
+      // aggregateID 空串 → 回落 id；同 id 重放丢弃
+      bad('evt_bad_agg', 'bad-agg', { aggregateID: '', seq: 1, version: 1 }),
+      bad('evt_bad_agg', 'bad-agg-replay', { aggregateID: '', seq: 1, version: 1 }),
+      // seq/version 非有限数（JSON 把 NaN/Infinity 序列化成 null）→ 回落 id
+      bad('evt_bad_seq', 'bad-seq', { aggregateID: 'agg', seq: Number.NaN, version: 1 }),
+      bad('evt_bad_seq', 'bad-seq-replay', { aggregateID: 'agg', seq: Number.NaN, version: 1 }),
+      bad('evt_bad_ver', 'bad-ver', { aggregateID: 'agg', seq: 1, version: Number.POSITIVE_INFINITY }),
+      bad('evt_bad_ver', 'bad-ver-replay', { aggregateID: 'agg', seq: 1, version: Number.POSITIVE_INFINITY }),
+      // 非整数 / 负数坐标 → 非法，回落 id
+      bad('evt_frac', 'frac', { aggregateID: 'agg', seq: 1.5, version: 1 }),
+      bad('evt_frac', 'frac-replay', { aggregateID: 'agg', seq: 1.5, version: 1 }),
+      bad('evt_neg', 'neg', { aggregateID: 'agg', seq: 1, version: -1 }),
+      bad('evt_neg', 'neg-replay', { aggregateID: 'agg', seq: 1, version: -1 }),
+      // 缺 version → 回落 id
+      bad('evt_missing_ver', 'missing-ver', { aggregateID: 'agg', seq: 1 }),
+      bad('evt_missing_ver', 'missing-ver-replay', { aggregateID: 'agg', seq: 1 }),
+      // 只有非法 durable、没有 id 锚点 → 不参与去重，两条都投递
+      noAnchor('no-anchor'),
+      noAnchor('no-anchor'),
+    ]);
+    const hub = new OpencodeEventHub(hostStub());
+    const sessionDeltas: string[] = [];
+    const unsubSess = hub.subscribe(DIR, SID, (e) => sessionDeltas.push(String((e.data as Json).delta)));
+
+    await waitFor(() => sessionDeltas.length >= 8);
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(sessionDeltas).toEqual([
+      'bad-agg',
+      'bad-seq',
+      'bad-ver',
+      'frac',
+      'neg',
+      'missing-ver',
+      'no-anchor',
+      'no-anchor',
+    ]);
+    unsubSess();
+  });
+
+  it('durable 与 id 并存：判重以 durable 为准，首投后 durable 与 id 都记账', async () => {
+    const first: SseFrame = { ...durableFrame('agg-combo', 1, 1, 'first'), id: 'evt_combo_shared' };
+    stubFetch([
+      first,
+      // 同 durable、不同 id → 持久坐标命中，丢弃
+      { ...durableFrame('agg-combo', 1, 1, 'same-durable-other-id'), id: 'evt_combo_other' },
+      // 同 id、不同 durable → durable 未命中即放行（不因 id 已记账而误杀）
+      { ...durableFrame('agg-combo', 2, 1, 'same-id-other-durable'), id: 'evt_combo_shared' },
+      // 首投后 id 也记了账：同 id 且无 durable 的重放仍被兜住
+      {
+        id: 'evt_combo_shared',
+        type: 'session.text.delta',
+        data: { sessionID: SID, assistantMessageID: 'm-1', ordinal: 0, delta: 'same-id-no-durable' },
+      },
+    ]);
+    const hub = new OpencodeEventHub(hostStub());
+    const sessionDeltas: string[] = [];
+    const unsubSess = hub.subscribe(DIR, SID, (e) => sessionDeltas.push(String((e.data as Json).delta)));
+
+    await waitFor(() => sessionDeltas.length >= 2);
+    await new Promise((r) => setTimeout(r, 40));
+
+    expect(sessionDeltas).toEqual(['first', 'same-id-other-durable']);
+    unsubSess();
+  });
+
+  it('事件 id LRU 有界：最老 id 被淘汰后重放放行，最近 id 重放仍丢弃', async () => {
+    const total = MAX_DEDUP_EVENT_IDS + 1;
+    const frames: SseFrame[] = [];
+    for (let i = 0; i < total; i += 1) frames.push(deltaFrame(`evt_lru_${i}`, SID, String(i)));
+    frames.push(deltaFrame('evt_lru_0', SID, 'replay-oldest'));
+    frames.push(deltaFrame(`evt_lru_${total - 1}`, SID, 'replay-newest'));
+    stubFetch(frames);
+    const hub = new OpencodeEventHub(hostStub());
+    const deltas: string[] = [];
+    const unsub = hub.subscribe(DIR, SID, (e) => deltas.push(String((e.data as Json).delta)));
+
+    await waitFor(() => deltas.length >= total + 1);
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(deltas).toHaveLength(total + 1);
+    expect(deltas.at(-1)).toBe('replay-oldest');
+    unsub();
+  });
+
+  it('id LRU 命中刷新：重放热点 id 不会被后续新 id 过早淘汰', async () => {
+    const capacity = MAX_DEDUP_EVENT_IDS;
+    const frames: SseFrame[] = [];
+    for (let i = 0; i < capacity; i += 1) frames.push(deltaFrame(`evt_hit_${i}`, SID, `base-${i}`));
+    frames.push(deltaFrame('evt_hit_0', SID, 'hit-0-first')); // 命中 → 刷新到队尾
+    frames.push(deltaFrame('evt_hit_new', SID, 'new-id')); // 挤掉当前最老的 evt_hit_1
+    frames.push(deltaFrame('evt_hit_0', SID, 'hit-0-again')); // 仍命中 → 丢弃
+    frames.push(deltaFrame('evt_hit_1', SID, 'evicted-1')); // 已被淘汰 → 放行
+    stubFetch(frames);
+    const hub = new OpencodeEventHub(hostStub());
+    const deltas: string[] = [];
+    const unsub = hub.subscribe(DIR, SID, (e) => deltas.push(String((e.data as Json).delta)));
+
+    await waitFor(() => deltas.length >= capacity + 2);
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(deltas).toHaveLength(capacity + 2);
+    expect(deltas).not.toContain('hit-0-first');
+    expect(deltas).not.toContain('hit-0-again');
+    expect(deltas.at(-1)).toBe('evicted-1');
+    unsub();
+  });
+
+  it('durable 元组 LRU 有界：超过上限后最老坐标被淘汰，最近坐标仍判重', async () => {
+    const total = MAX_DEDUP_DURABLE_KEYS + 1;
+    const frames: SseFrame[] = [];
+    for (let i = 0; i < total; i += 1) {
+      frames.push({
+        id: `evt_agg_${i}`,
+        type: 'session.text.delta',
+        data: { sessionID: SID, assistantMessageID: 'm-1', ordinal: 0, delta: String(i) },
+        durable: { aggregateID: `agg-${i}`, seq: 1, version: 1 },
+      });
+    }
+    frames.push({
+      id: 'evt_agg_replay_oldest',
+      type: 'session.text.delta',
+      data: { sessionID: SID, assistantMessageID: 'm-1', ordinal: 0, delta: 'replay-oldest' },
+      durable: { aggregateID: 'agg-0', seq: 1, version: 1 },
+    });
+    frames.push({
+      id: 'evt_agg_replay_newest',
+      type: 'session.text.delta',
+      data: { sessionID: SID, assistantMessageID: 'm-1', ordinal: 0, delta: 'replay-newest' },
+      durable: { aggregateID: `agg-${total - 1}`, seq: 1, version: 1 },
+    });
+    stubFetch(frames);
+    const hub = new OpencodeEventHub(hostStub());
+    const deltas: string[] = [];
+    const unsub = hub.subscribe(DIR, SID, (e) => deltas.push(String((e.data as Json).delta)));
+
+    await waitFor(() => deltas.length >= total + 1);
+    await new Promise((r) => setTimeout(r, 80));
+
+    expect(deltas).toHaveLength(total + 1);
+    expect(deltas.at(-1)).toBe('replay-oldest');
+    unsub();
+  });
+
+  it('★ 断线重连：跨连接按 id 去重，重连后的新 id 事件不被误丢', async () => {
+    const first: SseFrame = {
+      id: 'evt_reconnect_1',
+      type: 'session.text.delta',
+      data: { sessionID: SID, assistantMessageID: 'm-1', ordinal: 0, delta: 'one' },
+    };
+    const second: SseFrame = {
+      id: 'evt_reconnect_2',
+      type: 'session.text.delta',
+      data: { sessionID: SID, assistantMessageID: 'm-1', ordinal: 1, delta: 'two' },
+    };
+    let calls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        calls += 1;
+        if (calls === 1) return closingSseResponse([first]);
+        if (calls === 2) return closingSseResponse([first, second]);
+        return sseResponse([], init?.signal ?? null);
+      }),
+    );
+    const hub = new OpencodeEventHub(hostStub());
+    const dirDeltas: string[] = [];
+    const sessionDeltas: string[] = [];
+    const unsubDir = hub.subscribeDirectory(DIR, (e) => dirDeltas.push(String((e.data as Json).delta)));
+    const unsubSess = hub.subscribe(DIR, SID, (e) => sessionDeltas.push(String((e.data as Json).delta)));
+
+    await waitFor(() => sessionDeltas.length >= 2 && calls >= 3);
+    await new Promise((r) => setTimeout(r, 60));
+
+    expect(sessionDeltas).toEqual(['one', 'two']);
+    expect(dirDeltas).toEqual(['one', 'two']);
+    unsubDir();
+    unsubSess();
   });
 });
 

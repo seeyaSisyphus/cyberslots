@@ -5,6 +5,7 @@ import type { BackgroundLedger } from '../backgroundLedger';
 import { TOWER_WORKER_PROFILE } from '@shared/towerRail';
 
 export { TOWER_WORKER_PROFILE };
+export { assertKimiResumeAllowed, retainTowerInstanceForEngineSession } from '../../tower/towerMigration';
 
 type Json = Record<string, unknown>;
 

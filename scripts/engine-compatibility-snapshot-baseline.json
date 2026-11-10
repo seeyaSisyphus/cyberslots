@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "identities": [
+    {
+      "file": "test/piSnapshot.replay.test.ts",
+      "hash": "e7f0019c1a518bf17dbade848872a0b903f95c180ab8d2cc1497dbdb5dda81a3"
+    },
+    {
+      "file": "test/snapshot/codex.replay.test.ts",
+      "hash": "5b09b3135bfa1520a8654d3518b79d7f2c61613905d2c0f2c959d1f34ff2241a"
+    },
+    {
+      "file": "test/snapshot/opencode.replay.test.ts",
+      "hash": "0732c54e17058e4f92c4e1dc0e17644d59f88150caa4f9f557a03b44b67fc666"
+    },
+    {
+      "file": "test/snapshot/opencode.replay.test.ts",
+      "hash": "4500a4a5a10769fd8606c54add484e6a9a46e6f4747308642e1f49764693769e"
+    },
+    {
+      "file": "test/snapshot/opencode.replay.test.ts",
+      "hash": "fa564079fe815e00fd73baaabd353d20cb76c112a9bb4d7dfa855dfe0fde8dfc"
+    }
+  ]
+}

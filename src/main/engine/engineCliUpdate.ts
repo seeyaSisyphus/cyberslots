@@ -72,6 +72,7 @@ import type {
   EngineCliVersionInfo,
   EngineId,
 } from '@shared/types';
+import { certifiedVersions, isVersionCertified } from '@shared/engineCertification';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { npmShimSuffixes, resolveNpmCliJs, resolveNpmCommand } from '../platform/npmExecutable';
@@ -138,10 +139,10 @@ export interface SelfCheckResult {
  * 非交互参数各不相同（omp `update`、claude `update`、opencode `upgrade`、
  * codex `update`、kimi `upgrade --yes`），新增引擎只填这里。
  *
- * `checkArgs` 是**可选**的：目前只有 omp 提供 `update --check`（不安装、只报
- * 当前/目标版本）。没有 check 的引擎不能拿 npm registry 的 latest 当原生频道
- * 的目标（原生分发与 npm 分发不一定同源），因此显示「可委托更新」，由用户显式
- * 点击后让更新器自己判断。
+ * `checkArgs` 是**可选**的：目前 omp（`update --check`）与 qoder（`update --check`）
+ * 提供「只查不装」。没有 check 的引擎不能拿 npm registry 的 latest 当原生频道
+ * 的目标（原生分发与 npm 分发不一定同源），因此只能显示「由更新器判断」，由用户
+ * 显式点击后让更新器自己决定。
  */
 interface SelfUpdater {
   /** 执行更新的子命令参数（追加到解析出的 CLI 之后）。 */
@@ -229,6 +230,34 @@ export function parseOmpUpdateCheck(out: string): SelfCheckResult | undefined {
     return { current, latest: current, hasUpdate: false };
   }
   return current ? { current } : undefined;
+}
+
+/**
+ * 解析 `qodercli update --check` 的输出（纯函数，导出供单测直接钉）。
+ *
+ * 真机实测（2026-11-10，qodercli/1.1.86，已是最新时）：
+ *   Qoder CLI update (check only)
+ *
+ *   Checking for updates...
+ *   Already at the latest version (1.1.86).
+ * 有新版时的文案取自 1.1.86 二进制里的字符串 `Update available: `（是否同时打印
+ * 当前版本未知），故只认目标版本，`current` 交给快照补齐。
+ *
+ * 认不出就返回 undefined：编排层按 `delegated` 处理，**不编造目标版本** ——
+ * 一个假的「有新版」会换来一次假的升级与一次假回滚。
+ */
+export function parseQoderUpdateCheck(out: string): SelfCheckResult | undefined {
+  const clean = out.replace(/\x1b\[[0-9;]*m/g, '');
+  const VERSION = String.raw`v?\d+\.\d+(?:\.\d+)?(?:-[\w.]+)?`;
+  const upToDate = new RegExp(`already at the latest version\\s*\\(\\s*(${VERSION})\\s*\\)`, 'i').exec(clean);
+  const upToDateVersion = upToDate?.[1];
+  if (upToDateVersion) {
+    const version = upToDateVersion.replace(/^v/i, '');
+    return { current: version, latest: version, hasUpdate: false };
+  }
+  const availableVersion = new RegExp(`update available:\\s*(${VERSION})`, 'i').exec(clean)?.[1];
+  if (availableVersion) return { latest: availableVersion.replace(/^v/i, ''), hasUpdate: true };
+  return undefined;
 }
 
 const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
@@ -323,9 +352,15 @@ const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
     resolve: (settings) => resolveQoderCli([], settings.qoderCliPath),
     // 官方安装脚本装原生二进制，自带 `qodercli update`（Auto-Upgrade 默认开启）。
     // npm 兼容形态由本模块锚定 npm 全局根后执行 npm 安装。
+    //
+    // **原生形态唯一能给出结论的引擎**：`update --check` 只查不装（实测 1.1.86：
+    // `Already at the latest version (1.1.86).`，退出码 0）。不接这条，Qoder 行就
+    // 永远停在「可委托更新」—— 用户点了「检查并更新」只得到一次什么都没变的成功。
     selfUpdater: {
       updateArgs: ['update'],
-      upToDatePattern: /(?:already|is)\s+up to date/i,
+      checkArgs: ['update', '--check'],
+      parseCheck: parseQoderUpdateCheck,
+      upToDatePattern: /already at the latest version|(?:already|is)\s+up to date/i,
       manualPattern: /update manually|please upgrade manually|auto-?upgrade is disabled/i,
     },
   },
@@ -333,7 +368,10 @@ const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
     resolve: (settings) => resolveAntigravityCli([], settings.antigravityCliPath),
     selfUpdater: {
       updateArgs: ['update'],
-      upToDatePattern: /(?:already|is)\s+up to date|no updates available/i,
+      // 已最新时的真机文案是 `You are already on the latest version.`（取自 1.5.4
+      // 二进制）；旧 pattern 只认 "up to date"，认不出 → 收尾只能沉默。
+      // 注意：这里**只**识别输出，不做版本查询（agy 的版本源另议）。
+      upToDatePattern: /already on the latest version|(?:already|is)\s+up to date|no updates available/i,
       manualPattern: /update manually|please upgrade manually|download interrupted/i,
     },
   },
@@ -341,7 +379,7 @@ const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
     npmPackage: '@anthropic-ai/claude-code',
     resolve: (settings) => resolveClaudeCli([], settings.claudeCliPath),
     // `claude update` 自己按安装形态路由（native / npm-global / package-manager），
-    // 没有 check-only 子命令 → 原生/PATH 形态显示「可委托更新」。
+    // 没有 check-only 子命令 → 原生/PATH 形态显示「由更新器判断」。
     selfUpdater: {
       updateArgs: ['update'],
       upToDatePattern: /(?:already|is)\s+up to date/i,
@@ -1064,6 +1102,7 @@ async function computeSelfPlan(
     latest,
     state,
     channel,
+    certified: isVersionCertified(engine, latest),
     // 原生/PATH 形态没有 npm 锚点：不展示 npm 包名（避免把 npm 分发版本误当目标）。
     // 原生 exe 的绝对路径让用户看清「动的是哪一份」；PATH 形态只有命令名。
     // node 驱动的入口（理论上已被 isNodeDriven 拦住）展示 JS 入口而不是 node 二进制。
@@ -1089,6 +1128,7 @@ async function computeSelfPlan(
       from: current,
       to: latest,
       command: updateCommand,
+      certified: isVersionCertified(engine, latest),
     },
     exec: {
       method: 'self',
@@ -1292,6 +1332,7 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
     anchorEntry: anchor.entry,
     updateMethod: 'npm',
     updateCommand,
+    certified: isVersionCertified(engine, latest),
   };
 
   if (state !== 'outdated') return { info };
@@ -1308,6 +1349,7 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
       packageRoot: anchor.packageRoot,
       // 仅展示：真正执行时主进程会重新解析一遍，不信任渲染层回传（防命令注入面扩大）。
       command: updateCommand,
+      certified: isVersionCertified(engine, latest),
     },
   };
 }
@@ -1343,6 +1385,10 @@ export interface EngineCliUpdateOutcome {
   partialBytes?: number;
   /** 资产总字节数（失败时）。 */
   totalBytes?: number;
+  /** 破坏性失败后已自动回滚到升级前的版本。 */
+  rolledBack?: boolean;
+  /** 自动回滚未能完成的原因（原失败 `code`/`message` 仍保留）。 */
+  rollbackError?: string;
 }
 
 /** 与 IPC 返回的 `EngineCliUpdateResult.code` 单一真源（避免两处联合漂移）。 */
@@ -1421,7 +1467,10 @@ export function resetEngineCliUpdateRunning(): void {
  * 这个是**用户显式点按的一次性动作**，故必须可取消（`cancelQueuedEngineCliUpdate`）
  * 且完成后要主动告知（`onEngineCliUpdateOutcome`）—— 排队期用户可能早已离开设置页。
  */
-const queued = new Map<EngineId, { requestedAt: number; blockers: number }>();
+const queued = new Map<
+  EngineId,
+  { requestedAt: number; blockers: number; allowUncertified?: boolean; enforceCertification?: boolean }
+>();
 
 export function engineCliUpdateQueued(): EngineId[] {
   return [...queued.keys()];
@@ -1456,8 +1505,13 @@ export function emitEngineCliUpdateOutcome(outcome: EngineCliUpdateOutcome): voi
 }
 
 /** 入队（已排队则幂等更新 blockers）。 */
-function enqueue(engine: EngineId, blockers: number): EngineCliUpdateQueued {
-  queued.set(engine, { requestedAt: Date.now(), blockers });
+function enqueue(engine: EngineId, blockers: number, options: EngineCliUpdateOptions = {}): EngineCliUpdateQueued {
+  queued.set(engine, {
+    requestedAt: Date.now(),
+    blockers,
+    ...(options.allowUncertified === true ? { allowUncertified: true } : {}),
+    ...(options.enforceCertification === true ? { enforceCertification: true } : {}),
+  });
   log.info('engine.update', 'engine CLI upgrade queued (engine busy)', { engine, blockers });
   return { ok: false, queued: true, engine, blockers };
 }
@@ -1904,6 +1958,54 @@ async function runDirectDownload(engine: EngineId, dp: DirectPlan): Promise<Dire
   }
 }
 
+/** npm 安装的执行结果 + 「npm 进程是否真的跑起来」。
+ *
+ * 后者是自动回滚的闸门：npm-cli.js 缺失 / spawn 直接失败时包文件一个字节都没动，
+ * 再跑一次 npm 只会在同一个故障上再失败一次；只有进程确实启动过（含被超时杀掉）
+ * 才可能已经动过包目录。 */
+interface NpmInstallRun {
+  res: SpawnProbeResult;
+  executed: boolean;
+}
+
+/**
+ * npm 失败的可读诊断（纯函数，导出供单测直接钉）。
+ *
+ * 典型现场（2026-11-10，opencode 2.2.6→2.2.7，registry = registry.npmmirror.com）：
+ * 主包 `@opencode/cli@2.2.7` 已同步，但它 postinstall 里**二次 `npm i`** 的平台包
+ * `@opencode/cli-linux-x64@2.2.7` 还没同步 → `ETARGET notarget`。镜像按包异步同步，
+ * 主包与平台包天然有时间差；而 npm 的报错是二层 tail（`npm error npm error …`），
+ * 用户从中读不出「等一会儿再点」或「换源」这个动作。
+ *
+ * 只认两件事：① registry 不是官方源；② 缺失的包**不是**本次安装目标本身
+ * （目标本身不存在是另一码事，原样透出 npm 报错更准确）。
+ */
+export function explainNpmFailure(args: {
+  stderr: string;
+  registry: string;
+  packageName?: string;
+  target?: string;
+  prefix?: string;
+  allowScripts?: string;
+}): string | undefined {
+  const { stderr, registry, packageName, target, prefix, allowScripts } = args;
+  if (!packageName) return undefined;
+  if (registry.replace(/\/+$/, '') === 'https://registry.npmjs.org') return undefined;
+  const missing = /notarget No matching version found for\s+((?:@[^\s@]+\/)?[^\s@]+)@([^\s]+)/.exec(stderr);
+  if (!missing) return undefined;
+  const missingName = missing[1] ?? '';
+  const missingVersion = (missing[2] ?? '').replace(/[.,;:]+$/, '');
+  if (!missingName || !missingVersion) return undefined;
+  if (missingName === packageName) return undefined;
+  const command =
+    `npm_config_registry=https://registry.npmjs.org npm i -g --prefix "${prefix ?? '<npm 全局根>'}"` +
+    `${allowScripts ? ` --allow-scripts=${allowScripts}` : ''} ${packageName}@${target ?? 'latest'}`;
+  return L(
+    `你的 npm 源（${registry}）还没同步 ${missingName}@${missingVersion}：上游已发版、镜像滞后，不是版本不存在。等镜像同步后重试；或本次临时改走官方源（postinstall 里的嵌套 npm 会继承这个环境变量）：\n${command}`,
+    `Your npm registry (${registry}) has not synced ${missingName}@${missingVersion} yet — upstream is ahead of the mirror; the version does exist. Retry once the mirror catches up, or install from the official registry for this run (the nested npm in postinstall inherits the env var):\n${command}`,
+  );
+}
+
 /**
  * 以 `node <npm-cli.js> install -g …` 形态执行 npm（**不经 shell**）。
  *
@@ -1925,8 +2027,14 @@ async function runDirectDownload(engine: EngineId, dp: DirectPlan): Promise<Dire
  * 失败诊断：自定义 registry（国内镜像等）可能缺包或未同步，安装失败时把 registry
  * 与 npm 错误尾部一并落日志 —— 否则只剩一句 ETARGET，无法区分「版本不存在」与
  * 「镜像没同步」。
+ *
+ * 正向安装的 target 按频道取（dsh 的 next 钉本次查到的版本）；自动回滚显式传
+ * 升级前读到的确切版本，**绝不复用 dist-tag**。
  */
-function spawnNpmInstall(plan: NpmUpdatePlan): Promise<SpawnProbeResult> {
+function spawnNpmInstall(
+  plan: NpmUpdatePlan,
+  target = npmInstallTarget(ENGINE_CLI_SPECS[plan.engine], plan.to),
+): Promise<NpmInstallRun> {
   // `--allow-scripts=<pkg>` 必须是**单个** `=` 形式参数：写成 `--allow-scripts <pkg>`
   // 会把包名当成该 flag 的值吞掉，安装目标随之丢失。`--prefix` 锚定到解析出的
   // 那一份；`--allow-scripts` 兜住 npm 11.19+/12 默认拦截依赖 install 脚本的行为
@@ -1945,7 +2053,7 @@ function spawnNpmInstall(plan: NpmUpdatePlan): Promise<SpawnProbeResult> {
     '--prefix',
     plan.prefix,
     `--allow-scripts=${npmAllowScripts(plan.package, spec)}`,
-    `${plan.package}@${npmInstallTarget(spec, plan.to)}`,
+    `${plan.package}@${target}`,
   ];
   const launch = npmLaunch(args, plan.prefix);
 
@@ -1959,14 +2067,17 @@ function spawnNpmInstall(plan: NpmUpdatePlan): Promise<SpawnProbeResult> {
       prefix: plan.prefix,
     });
     return Promise.resolve({
-      status: null,
-      stdout: '',
-      stderr: L(
-        '找不到可安全执行的 npm-cli.js，未执行安装；请修复 npm 安装或 PATH 后重试',
-        'Could not find a safely executable npm-cli.js; installation was not run. Repair the npm installation or PATH and retry.',
-      ),
-      timedOut: false,
-      error: 'npm-cli-not-found',
+      res: {
+        status: null,
+        stdout: '',
+        stderr: L(
+          '找不到可安全执行的 npm-cli.js，未执行安装；请修复 npm 安装或 PATH 后重试',
+          'Could not find a safely executable npm-cli.js; installation was not run. Repair the npm installation or PATH and retry.',
+        ),
+        timedOut: false,
+        error: 'npm-cli-not-found',
+      },
+      executed: false,
     });
   }
 
@@ -1988,15 +2099,190 @@ function spawnNpmInstall(plan: NpmUpdatePlan): Promise<SpawnProbeResult> {
         detail: detail?.slice(0, 500),
       });
     }
-    return res;
+    return { res, executed: res.error === undefined };
   });
+}
+
+/** 自动回滚结果（合并进原失败 outcome；成功/失败二者至多一个出现）。 */
+interface RollbackPatch {
+  rolledBack?: true;
+  rollbackError?: string;
+}
+
+const SELF_ROLLBACK_UNSUPPORTED = 'unsupported';
+
+/**
+ * npm 回滚：把包重新安装到升级前读到的**确切版本**（`plan.from`）。
+ *
+ * 与正向升级共用 `spawnNpmInstall`，因此 npm 可执行文件、`--prefix` 与
+ * `--allow-scripts` 口径完全一致。绝不能用 `npmInstallTarget` / dist-tag：
+ * dsh 的 `next` 会装到更新的 rc，拿它「回滚」等于再升一次。
+ */
+async function rollbackNpmInstall(plan: NpmUpdatePlan, reason: string): Promise<RollbackPatch> {
+  const from = plan.from;
+  if (!from) {
+    log.warn('engine.update', 'npm rollback skipped: source version unknown', {
+      engine: plan.engine,
+      package: plan.package,
+      reason,
+    });
+    return { rollbackError: 'missing-from-version' };
+  }
+  log.info('engine.update', 'engine CLI rollback started', {
+    engine: plan.engine,
+    package: plan.package,
+    from,
+    prefix: plan.prefix,
+    reason,
+  });
+  let run: NpmInstallRun;
+  try {
+    run = await spawnNpmInstall(plan, from);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    log.warn(
+      'engine.update',
+      'engine CLI rollback threw',
+      { engine: plan.engine, package: plan.package, from, reason },
+      err,
+    );
+    return { rollbackError: detail };
+  }
+  if (run.res.status === 0) {
+    log.info('engine.update', 'engine CLI rollback succeeded', {
+      engine: plan.engine,
+      package: plan.package,
+      from,
+      reason,
+    });
+    return { rolledBack: true };
+  }
+  const detail =
+    tail(run.res.stderr || run.res.stdout, FAILURE_TAIL_LINES) ||
+    run.res.error ||
+    `npm exited with code ${run.res.status}`;
+  log.warn('engine.update', 'engine CLI rollback failed', {
+    engine: plan.engine,
+    package: plan.package,
+    from,
+    reason,
+    status: run.res.status,
+    timedOut: run.res.timedOut,
+    detail: detail.slice(0, 500),
+  });
+  return { rollbackError: detail };
+}
+
+/**
+ * 厂商自带更新器的回滚：只在 `engineResumableDownload` 的备份语义能确认
+ * 「上一版本备份」存在时恢复它。
+ *
+ * 原生形态没有统一的官方回滚协议；确认不到备份就**不盲动**（绝不猜版本、
+ * 绝不从 registry 拉包替换），只把 `unsupported` 如实回传给调用方。
+ */
+async function rollbackSelfUpdate(
+  engine: EngineId,
+  targetPath: string,
+  fromVersion: string | undefined,
+  reason: string,
+): Promise<RollbackPatch> {
+  // 与直连安装共用同一命名：`<target>.<from>.bak`（from 缺失时 `.previous.bak`）。
+  const backupPath = backupPathFor(targetPath, fromVersion);
+  let hasBackup = false;
+  try {
+    hasBackup = existsSync(backupPath) && lstatSync(backupPath).isFile();
+  } catch {
+    hasBackup = false;
+  }
+  if (!hasBackup) {
+    log.info('engine.update', 'self-updater rollback unsupported: no previous-version backup', {
+      engine,
+      targetPath,
+      fromVersion,
+      backupPath,
+      reason,
+    });
+    return { rollbackError: SELF_ROLLBACK_UNSUPPORTED };
+  }
+  log.info('engine.update', 'engine CLI rollback started (restore previous binary)', {
+    engine,
+    targetPath,
+    backupPath,
+    fromVersion,
+    reason,
+  });
+  try {
+    await moveFileWithRetry(backupPath, targetPath);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    log.warn(
+      'engine.update',
+      'engine CLI rollback failed (restore previous binary)',
+      { engine, targetPath, backupPath, fromVersion, reason },
+      err,
+    );
+    return { rollbackError: detail };
+  }
+  log.info('engine.update', 'engine CLI rollback succeeded (previous binary restored)', {
+    engine,
+    targetPath,
+    backupPath,
+    fromVersion,
+    reason,
+  });
+  return { rolledBack: true };
+}
+
+/**
+ * 破坏性失败后的自动回滚分流。
+ *
+ * 回滚只针对「可能已经动过安装文件」的失败：
+ *   · npm 形态：npm 进程确实启动过（`npmExecuted`），含超时被杀；
+ *   · self 形态：更新器确实启动过（调用方用 `res.error` 排除 spawn 失败）。
+ * 取消 / 入队 / 计划期失败 / 从未 spawn 的路径由调用方提前返回，这里不会触发。
+ */
+async function rollbackDestructiveFailure(args: {
+  engine: EngineId;
+  method: 'npm' | 'self';
+  plan: EngineCliUpdatePlan;
+  execCommand?: string;
+  npmExecuted: boolean;
+  reason: string;
+}): Promise<RollbackPatch> {
+  if (cancelledEngines.has(args.engine)) {
+    log.info('engine.update', 'engine CLI rollback skipped: upgrade cancelled', {
+      engine: args.engine,
+      method: args.method,
+      reason: args.reason,
+    });
+    return {};
+  }
+  if (args.method === 'npm') {
+    if (!args.npmExecuted) {
+      log.info('engine.update', 'npm rollback skipped: install process never ran', {
+        engine: args.engine,
+        reason: args.reason,
+      });
+      return {};
+    }
+    return rollbackNpmInstall(args.plan as NpmUpdatePlan, args.reason);
+  }
+  if (!args.execCommand) {
+    log.warn('engine.update', 'self-updater rollback skipped: updater command unknown', {
+      engine: args.engine,
+      reason: args.reason,
+    });
+    return { rollbackError: SELF_ROLLBACK_UNSUPPORTED };
+  }
+  return rollbackSelfUpdate(args.engine, args.execCommand, args.plan.from, args.reason);
 }
 
 /**
  * 执行一次引擎 CLI 升级（**唯一入口**）。
  *
  * 顺序是契约（Windows 上引擎持有 exe 句柄时 npm 写不进去）：
- *   忙闸 → 重新解析计划（不信渲染层）→ 停引擎并等死透 → npm → 校验版本 → 作废缓存
+ *   忙闸 → 重新解析计划（不信渲染层）→ 停引擎并等死透 → npm → 校验版本
+ *   → 破坏性失败自动回滚（npm 钉确切 from；self 仅恢复已确认的备份）→ 作废缓存
  *
  * 状态广播收在这里：直接升级、排队收口与「计划期间变忙而入队」共用同一出口。
  * 设置页可能在升级期间被切走/重挂载，新实例只拿到「updating 含该引擎」的快照；
@@ -2007,16 +2293,26 @@ export async function runEngineCliUpdate(
   engine: EngineId,
   settings: AppSettings,
   deps: EngineCliUpdateDeps,
+  options: EngineCliUpdateOptions = {},
 ): Promise<EngineCliUpdateOutcome | EngineCliUpdateQueued> {
-  const outcome = await runEngineCliUpdateCore(engine, settings, deps);
+  const outcome = await runEngineCliUpdateCore(engine, settings, deps, options);
   emitEngineCliUpdateOutcome(outcome);
   return outcome;
+}
+
+export interface EngineCliUpdateOptions {
+  /** 用户入口（IPC/一键升级）置 true：有认证清单的引擎只升已验证版本。
+   *  内部/测试直调默认 false，保持低层执行器的可达性。 */
+  enforceCertification?: boolean;
+  /** 显式允许升级到未认证版本（用户点「仍要升级」时的逃生口）。 */
+  allowUncertified?: boolean;
 }
 
 async function runEngineCliUpdateCore(
   engine: EngineId,
   settings: AppSettings,
   deps: EngineCliUpdateDeps,
+  options: EngineCliUpdateOptions = {},
 ): Promise<EngineCliUpdateOutcome | EngineCliUpdateQueued> {
   if (running.has(engine)) {
     return {
@@ -2030,7 +2326,7 @@ async function runEngineCliUpdateCore(
   // ① 忙闸：有在跑的会话就**入队等空闲**（不停进程、不打断回合）。
   // omp 家族共享同一二进制（当前只有 omp 一个成员）：任一会话在跑都不能动 exe。
   const blocking = busyForEngine(engine, deps.gate);
-  if (blocking > 0) return enqueue(engine, blocking);
+  if (blocking > 0) return enqueue(engine, blocking, options);
 
   // ② 先占住 running，再算计划 —— 计划里有 15s 的 omp check / 12s registry 查询，
   // 不先占锁会让并发点击/队列 sweep 各自再跑一遍 stopEngine + 更新器。
@@ -2043,6 +2339,8 @@ async function runEngineCliUpdateCore(
   aborters.set(engine, () => undefined);
   emitProgress(engine, { phase: 'preparing' }, true);
   let method: 'npm' | 'self' = 'npm';
+  /** npm 进程是否确实启动过（失败自动回滚的闸门；npm-cli 缺失时为 false）。 */
+  let npmExecuted = false;
   /** 是否真的走到了「升级成功」出口：失败/取消路径要在 finally 里作废版本缓存。 */
   let succeeded = false;
   /** 这次尝试是否动过包文件 / 读到了不可信的探测失败：决定 finally 是否作废版本缓存。 */
@@ -2092,6 +2390,32 @@ async function runEngineCliUpdateCore(
     }
 
     method = plan.method;
+    // 版本认证闸：有认证清单的引擎，目标版本**不是明确 true** 时默认拒绝。升级流程是
+    // 「doctor 录制 → 审阅差异 → 把版本写进 @shared/engineCertification」，
+    // 而不是先升上去再靠用户踩雷。显式 allowUncertified 才放行（UI 的「仍要升级」）。
+    //
+    // 用 `!== true` 而不是 `=== false`：原生/PATH 形态的 `to` 可能为 undefined
+    // （kimi delegated、omp check 失败），`isVersionCertified` 对「有清单但版本未知」
+    // 返回 false 而非 undefined —— 这里必须把「无法证明已认证」一并拦住，否则
+    // 「查不到目标版本」就是一条绕过认证闸的暗门。无清单的引擎仍不设闸（undefined）。
+    if (
+      options.enforceCertification === true &&
+      certifiedVersions(engine).length > 0 &&
+      plan.certified !== true &&
+      options.allowUncertified !== true
+    ) {
+      return {
+        ok: false,
+        engine,
+        from: plan.from,
+        to: plan.to,
+        code: 'uncertified',
+        message: L(
+          `目标版本 ${plan.to ?? ''} 尚未通过兼容性认证。请先运行 npm run engine:doctor -- --engine ${engine} 录制并审阅差异，再升级。`,
+          `Target version ${plan.to ?? ''} is not compatibility-certified yet. Run npm run engine:doctor -- --engine ${engine} first, review the diff, then upgrade.`,
+        ),
+      };
+    }
     // 计划阶段可能耗时（omp check 15s / registry 12s）；期间用户可能新开回合。
     // 停进程前必须复查忙闸，否则会打断「用户点完升级后才开始」的对话。
     const blockingAfterPlan = busyForEngine(engine, deps.gate);
@@ -2107,7 +2431,7 @@ async function runEngineCliUpdateCore(
           message: L('已取消升级', 'Upgrade cancelled'),
         };
       }
-      return enqueue(engine, blockingAfterPlan);
+      return enqueue(engine, blockingAfterPlan, options);
     }
 
     // 自带更新器执行规格必须在任何破坏性动作（stopEngine）之前校验。
@@ -2151,7 +2475,7 @@ async function runEngineCliUpdateCore(
     // 网络探测（元数据 12s + 测速 10s）期间用户可能新起会话：停进程前必须再查一次，
     // 否则会把「点完升级后才开始的对话」直接 dispose 掉。
     const blockingAfterProbe = busyForEngine(engine, deps.gate);
-    if (blockingAfterProbe > 0) return enqueue(engine, blockingAfterProbe);
+    if (blockingAfterProbe > 0) return enqueue(engine, blockingAfterProbe, options);
 
     emitProgress(engine, { phase: 'stopping' }, true);
     // 从这里开始进入「会动包文件」的阶段：失败/取消时版本缓存必须作废
@@ -2267,7 +2591,9 @@ async function runEngineCliUpdateCore(
       }
     } else {
       emitProgress(engine, { phase: 'installing' }, true);
-      res = await spawnNpmInstall(plan as NpmUpdatePlan);
+      const npmRun = await spawnNpmInstall(plan as NpmUpdatePlan);
+      npmExecuted = npmRun.executed;
+      res = npmRun.res;
     }
 
     const timeoutMinutes = Math.max(
@@ -2285,7 +2611,7 @@ async function runEngineCliUpdateCore(
         package: plan.package,
         stalled: res.stalled === true,
       });
-      return {
+      const failure: EngineCliUpdateOutcome = {
         ok: false,
         engine,
         from: plan.from,
@@ -2301,6 +2627,17 @@ async function runEngineCliUpdateCore(
               : L(`更新器超时（${timeoutMinutes} 分钟）`, `Updater timed out (${timeoutMinutes} minutes)`)
             : L(`npm 安装超时（${timeoutMinutes} 分钟）`, `npm install timed out (${timeoutMinutes} minutes)`),
       };
+      return {
+        ...failure,
+        ...(await rollbackDestructiveFailure({
+          engine,
+          method,
+          plan,
+          execCommand: method === 'self' ? exec?.command : undefined,
+          npmExecuted,
+          reason: 'upgrade-timeout',
+        })),
+      };
     }
     if (res.status !== 0) {
       // 自带更新器常把进度写 stdout、错误写 stderr；失败时两路都要回传尾部。
@@ -2308,6 +2645,21 @@ async function runEngineCliUpdateCore(
       const detail = tail(method === 'self' ? combined : res.stderr || res.stdout, FAILURE_TAIL_LINES);
       // 更新器**自身**的硬上限：必须点名，否则用户会以为是本程序超时。
       const vendorCap = /Timed out downloading release binary after (\d+) minutes/i.exec(combined);
+      // 镜像未同步（主包到了、平台子包没到）是 npm 链路最高频的真因：先把结论翻成
+      // 人话，再把原始 tail 附在后面 —— 只给二层 npm 报错等于什么都没说。
+      const registryHint =
+        method === 'npm'
+          ? explainNpmFailure({
+              stderr: combined,
+              registry: npmRegistry(),
+              packageName: plan.package,
+              target: plan.to,
+              prefix: plan.prefix,
+              allowScripts: plan.package
+                ? npmAllowScripts(plan.package, ENGINE_CLI_SPECS[engine])
+                : undefined,
+            })
+          : undefined;
       log.warn('engine.update', 'engine CLI upgrade failed', {
         engine,
         method,
@@ -2315,24 +2667,41 @@ async function runEngineCliUpdateCore(
         status: res.status,
         error: res.error,
         vendorCap: vendorCap?.[1],
+        registryHint: registryHint !== undefined,
       });
-      return {
+      const rawMessage =
+        (vendorCap
+          ? L(
+              `更新器自身的 ${vendorCap[1]} 分钟下载上限触发（不是本程序超时）。${detail}`,
+              `The updater's own ${vendorCap[1]}-minute download cap fired (not this app). ${detail}`,
+            )
+          : detail) ||
+        res.error ||
+        (method === 'self'
+          ? L(`更新器退出码 ${res.status}`, `Updater exited with code ${res.status}`)
+          : L(`npm 退出码 ${res.status}`, `npm exited with code ${res.status}`));
+      const failure: EngineCliUpdateOutcome = {
         ok: false,
         engine,
         from: plan.from,
         to: plan.to,
         code: method === 'self' ? 'updater-failed' : 'npm-failed',
-        message:
-          (vendorCap
-            ? L(
-                `更新器自身的 ${vendorCap[1]} 分钟下载上限触发（不是本程序超时）。${detail}`,
-                `The updater's own ${vendorCap[1]}-minute download cap fired (not this app). ${detail}`,
-              )
-            : detail) ||
-          res.error ||
-          (method === 'self'
-            ? L(`更新器退出码 ${res.status}`, `Updater exited with code ${res.status}`)
-            : L(`npm 退出码 ${res.status}`, `npm exited with code ${res.status}`)),
+        message: registryHint ? `${registryHint}\n\n${rawMessage}` : rawMessage,
+      };
+      // spawn 直接失败（ENOENT 等）时更新器一个字节都没写，别对同一个故障再回滚一次。
+      const updaterRan = method !== 'self' || res.error === undefined;
+      return {
+        ...failure,
+        ...(updaterRan
+          ? await rollbackDestructiveFailure({
+              engine,
+              method,
+              plan,
+              execCommand: method === 'self' ? exec?.command : undefined,
+              npmExecuted,
+              reason: 'upgrade-failed',
+            })
+          : {}),
       };
     }
 
@@ -2361,7 +2730,7 @@ async function runEngineCliUpdateCore(
         target: plan.to,
         detail,
       });
-      return {
+      const failure: EngineCliUpdateOutcome = {
         ok: false,
         engine,
         from: plan.from,
@@ -2371,6 +2740,17 @@ async function runEngineCliUpdateCore(
           `升级命令已成功执行，但升级后无法读取版本 —— CLI 可能无法启动。${detail ? `\n${detail}` : ''}`,
           `The upgrade command succeeded but the version is unreadable afterwards — the CLI may fail to start.${detail ? `\n${detail}` : ''}`,
         ),
+      };
+      return {
+        ...failure,
+        ...(await rollbackDestructiveFailure({
+          engine,
+          method,
+          plan,
+          execCommand: method === 'self' ? exec?.command : undefined,
+          npmExecuted,
+          reason: 'version-unreadable',
+        })),
       };
     }
     const updater = ENGINE_CLI_SPECS[engine]?.selfUpdater;
@@ -2410,7 +2790,7 @@ async function runEngineCliUpdateCore(
         after,
         target: plan.to,
       });
-      return {
+      const failure: EngineCliUpdateOutcome = {
         ok: false,
         engine,
         code: 'version-unchanged',
@@ -2419,11 +2799,33 @@ async function runEngineCliUpdateCore(
           `The upgrade command succeeded but the version is still ${after} (target ${plan.to}) — another install may be shadowing it.`,
         ),
       };
+      return {
+        ...failure,
+        ...(await rollbackDestructiveFailure({
+          engine,
+          method,
+          plan,
+          execCommand: method === 'self' ? exec?.command : undefined,
+          npmExecuted,
+          reason: 'version-unchanged',
+        })),
+      };
     }
 
     const to = after ?? plan.to;
+    // 无目标版本的引擎（没有 check 能力）：更新器**自己说**已最新时只记日志，
+    // 不据此宣称「已是最新」—— 静默退出 0 不等于已最新，结论留给渲染层按
+    // 「ok + 版本没变」如实回执（「更新器已执行，版本仍是 x」）。
+    const upToDate =
+      method === 'self' && !plan.to && updater?.upToDatePattern?.test(updaterOutput) === true;
     emitProgress(engine, { phase: 'done' }, true);
-    log.info('engine.update', 'engine CLI upgrade finished', { engine, method, from: plan.from, to });
+    log.info('engine.update', 'engine CLI upgrade finished', {
+      engine,
+      method,
+      from: plan.from,
+      to,
+      upToDate,
+    });
     succeeded = true;
     return { ok: true, engine, from: plan.from, to };
   } catch (err) {
@@ -2523,15 +2925,20 @@ export async function flushQueuedEngineCliUpdate(
   // 复查忙闸：入队时的 blockers 可能已变（别的会话又起来了）。
   const blocking = busyForEngine(target, deps.gate);
   if (blocking > 0) {
-    queued.set(target, { requestedAt: queued.get(target)!.requestedAt, blockers: blocking });
+    const previous = queued.get(target)!;
+    queued.set(target, { ...previous, blockers: blocking });
     return;
   }
+  const queuedEntry = queued.get(target)!;
   flushing.add(target);
   queued.delete(target);
   try {
     // 状态广播已收口在 runEngineCliUpdate（直接升级、排队收口与「计划期变忙入队」
     // 同一出口）；queued 也会广播，让重挂载的设置页能从「升级中」切到「排队中」。
-    await runEngineCliUpdate(target, settings, deps);
+    await runEngineCliUpdate(target, settings, deps, {
+      allowUncertified: queuedEntry.allowUncertified === true,
+      enforceCertification: queuedEntry.enforceCertification === true,
+    });
   } catch (err) {
     log.warn('engine.update', 'queued engine CLI upgrade flush failed', { engine: target }, err);
   } finally {

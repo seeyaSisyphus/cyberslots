@@ -293,6 +293,7 @@ export function formatTowerSummaryItem(
  */
 export type TowerDegradeReason =
   | 'not-initialized'
+  | 'unowned-legacy'
   | 'owned-by-other-session'
   | 'version-mismatch'
   | 'malformed'

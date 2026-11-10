@@ -72,14 +72,17 @@ import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import { recoverHistoricalChangeEvidence, trackToolUpsertAttribution } from './fileMutationRisk';
 import { TurnOutputDurationTracker } from './outputDuration';
 import { compatAudit } from './compatAudit';
+import { TurnInvariantMonitor } from './turnInvariantMonitor';
 import { auditAdapterCapabilities } from './engineCapabilityAudit';
 import { capabilityOf, projectSessionCapabilities } from '@shared/engineCapabilities';
 import { readTowerSnapshot } from '../tower/towerSnapshot';
 import { readTowerInbox } from '../tower/towerInbox';
 import { readTowerBranches } from '../tower/towerBranches';
+import { metaNeedsBroadcastStrip, retainTowerSessionHint, stripMetaForBroadcast } from '../tower/towerMigration';
 import { MessageStore, type MessageStartupFacts } from './messageStore';
 import { hasUnsettledToolCards, recoverInterruptedMessages } from './historyRecovery';
 import type { FoldCtx } from '@shared/messageFold';
+import { buildFoldCtx } from '@shared/foldContext';
 import type { MessageOp } from '@shared/messageOps';
 import { log } from '../log/logger';
 import { writeJsonAtomic } from '../util/atomicFile';
@@ -244,6 +247,24 @@ interface LiveSession {
    *  见 undefined 为 no-op，随后引用又被赋回去 → 复位会话被复活 + 引擎进程
    *  孤儿化 + 状态可卡 starting（2026-10-09 对抗审核实证）。 */
   runtimeGen?: number;
+  /** **适配器事件世代号**（缺省 0）：sink 在适配器构造时捕获本值，`onEngineEvent`
+   *  在入口比对 —— 不等即旧代迟到帧，直接丢弃（不折叠/不转发/不进 monitor/
+   *  不通知）。推进点 = 适配器「消亡或换代」的每一个出口：close/delete（dispose
+   *  前）、rehomeRuntime（旧 dispose 后、新 adapter 前）、suspendAdapter、
+   *  stopEngineForCliUpdate、engine-exited 重建。`runtimeGen` 管 spawn 复位竞态，
+   *  本字段管**事件**代际（dispose 终态/旧进程残留帧不得污染新代）。 */
+  adapterEpoch: number;
+  /** **用户主动销毁标记**（close/delete 置位，下一次真正 spawn 清除）。
+   *  retry 状态机的「销毁后不得重挂」判据只能用它，不能看 `meta.status==='closed'`：
+   *  qoder/pi 等适配器会自报 `session.status closed`（server-stopped/进程退出），
+   *  那是引擎侧状态、不是用户销毁 —— 按 status 判会把可恢复的引擎退出误当成终局，
+   *  重试与懒唤醒从此永久失效。 */
+  closedByUser?: boolean;
+  /** **已退役（预期消亡）的事件世代**：detach/retire/close/suspend 等路径在摘引
+   *  用或推进 epoch 时登记。该代在换代后仍可能漏出 dispose 终态/进程残留帧 ——
+   *  那是预期噪音，`onEngineEvent` 只 debug/计数，不刷 WARN（正常关闭零告警）。
+   *  未登记的旧代帧才是异常迟到，照常 warn。 */
+  retiredEpochs?: Set<number>;
   /** 后台启动中的 promise — prompt 等路径据此汇合，避免重复 spawn。 */
   starting?: Promise<void>;
   /** 用户 setModel 在途的期望模型 — 引擎启动完成时回推的「启动时模型」
@@ -331,27 +352,7 @@ export interface EngineHandoverReceipt {
  * 内部概念。远程侧另走 toSessionSummary 白名单，天然不含它（见其注释）。
  */
 export function projectMetasForBroadcast(metas: SessionMeta[]): SessionMeta[] {
-  return metas.map((m) => {
-    // 绝大多数会话这些字段皆无：原引用直出（避免每次广播整表深拷贝）。
-    if (
-      m.contextSeed === undefined &&
-      m.nativeHandoverPending === undefined &&
-      m.nativeRehomePending === undefined &&
-      m.forkPendingFromId === undefined &&
-      m.forkPendingLastTurnId === undefined
-    ) {
-      return m;
-    }
-    const copy: SessionMeta = { ...m };
-    delete copy.contextSeed;
-    delete copy.nativeHandoverPending;
-    delete copy.nativeRehomePending;
-    // 惰性分叉的两个待就标记同理：**落盘不可剥**（重启后仍要分叉），但纯属主进程与
-    // 适配器之间的状态 —— 两端渲染层不消费，下发只会暴露引擎内部概念。
-    delete copy.forkPendingFromId;
-    delete copy.forkPendingLastTurnId;
-    return copy;
-  });
+  return metas.map((m) => (metaNeedsBroadcastStrip(m) ? stripMetaForBroadcast(m) : m));
 }
 
 
@@ -489,6 +490,24 @@ export class SessionManager {
   private target: WebContents | undefined;
   /** 逐会话文件编辑台账 + 回退能力（变更面板接受/拒绝）。 */
   private readonly changes = new ChangeTracker();
+  /** 运行时回合不变量观测（生产侧；测试期监视器的同源规则，只留痕不拦截）。 */
+  private readonly turnInvariants = new TurnInvariantMonitor();
+  /** 被世代闸门丢弃的旧代帧计数（诊断读数；逐条 log.debug + 逐会话每分钟 warn）。 */
+  private adapterEpochDrops = 0;
+  /** 逐会话旧代帧丢弃的 warn 水位（上次 warn 时刻 / 该窗口内累计条数）。 */
+  private readonly adapterEpochWarnAt = new Map<string, number>();
+  private readonly adapterEpochDropsSinceWarn = new Map<string, number>();
+  /** 进程退出在途（disposeAll）：此后的适配器事件一律入口丢弃 —— 退出时已无
+   *  「当前代」可比，dispose 终态不得触发通知/重试/落账。 */
+  private shuttingDown = false;
+  /** close() 在途的会话（懒唤醒闸门）：close 的 dispose 窗口内若 prompt/warmUp
+   *  触发 ensureRuntime，spawn 取到的是 close 已推进过的新世代号，`runtimeGen`
+   *  判据认不出来 → 已复位会话会被重新拉起。关闭期间一律拒绝，close 结束
+   *  （status=closed）后正常放行（关闭后唤醒本身是合法语义）。 */
+  private readonly closingSessions = new Set<string>();
+  /** 进行中的 close promise：并发 close 复用同一个 promise，闸门不会因先返回的
+   *  调用方 finally 提前解锁（第一个 finally 只会在整次 close 完成时执行）。 */
+  private readonly closingInFlight = new Map<string, Promise<void>>();
   private readonly recoveredChangeSessions = new Set<string>();
   /** 内部事件订阅（赛马编排器观察 turn.ended 等，与 renderer 转发并行）。 */
   private readonly localListeners = new Map<string, Set<(event: EngineEvent) => void>>();
@@ -684,6 +703,11 @@ export class SessionManager {
   setEngineEventTap(cb: ((batch: EngineEventEnvelope[]) => void) | undefined): void {
     this.engineEventTap = cb;
   }
+
+  /** 会话销毁清理回调（index.ts 接线：通知中心置已读 + RemoteService 清待审批/
+   *  runtime 投影）。close 是 undo/换引擎/删除共用的复位口，统一在这里通知，
+   *  避免每条调用路径各接线一次而漏清远端幽灵审批。 */
+  onSessionClosed: ((sessionId: string) => void) | undefined;
 
   /** 会话是否有主进程来源的投递在途（cron/赛马/远端发送等 dispatching 计数 >0）。
    *  远程 session.send 的 busy 预检用，避免投递窗口内重复插入消息。 */
@@ -1339,7 +1363,7 @@ export class SessionManager {
       pinned: false,
       locked: false,
     };
-    this.sessions.set(id, { meta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
+    this.sessions.set(id, { meta, adapter: undefined, adapterEpoch: 0, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
     this.persistMetas();
     log.info('session', 'session created', {
       sessionId: id,
@@ -1586,6 +1610,13 @@ export class SessionManager {
   }
 
   private startTurnRetry(sessionId: string, failedTurnId: number, error: TurnErrorEntry): void {
+    // 退出/已关闭会话不得起新链（pi 等适配器 dispose 的 error 终态即使漏过事件
+    // 世代闸门，也不能在销毁后重新挂自动重试）。
+    if (this.shuttingDown) return;
+    const live = this.sessions.get(sessionId);
+    // 只认用户主动销毁标记：引擎自报 closed（server-stopped / 进程退出）是可恢复
+    // 状态，下一次重试/懒唤醒应重新 spawn，不得被 status 字符串挡死。
+    if (!live || live.closedByUser) return;
     const cfg = this.retrySettings();
     const retryId = randomUUID();
     const retry: PendingTurnRetry = {
@@ -1713,10 +1744,11 @@ export class SessionManager {
   }
 
   private async fireTurnRetry(sessionId: string): Promise<void> {
+    if (this.shuttingDown) return;
     const retry = this.turnRetries.get(sessionId);
     if (!retry || retry.phase !== 'waiting') return;
     const s = this.sessions.get(sessionId);
-    if (!s) {
+    if (!s || s.closedByUser) {
       this.cancelTurnRetry(sessionId, 'closed', false);
       return;
     }
@@ -1773,8 +1805,10 @@ export class SessionManager {
 
   /** turn.ended 到达时推进重试状态机；只补发 retry 事件，不拦截原事件。 */
   private handleTurnEndedRetry(sessionId: string, event: Extract<EngineEvent, { type: 'turn.ended' }>): void {
+    // 退出/已关闭会话：销毁期到达的终态不得推进重试状态机（也不得起新链）。
+    if (this.shuttingDown) return;
     const s = this.sessions.get(sessionId);
-    if (!s) return;
+    if (!s || s.closedByUser) return;
     // 用户中止的回合不进自动重试：cancel() 已清链，这里拦的是中止后引擎仍以
     // error 收尾（interrupt 与收尾竞态误判）而触发的新链起跑。
     if (event.userStopped === true) {
@@ -2340,7 +2374,56 @@ export class SessionManager {
   /** Lazily revive the engine process for sessions closed by app restart. */
   private async ensureRuntime(s: LiveSession): Promise<void> {
     this.noteAdapterUse(s); // 本次请求把该会话推到空闲 LRU 最近端
-    if (s.starting) await s.starting; // 后台启动进行中 — 汇合而非重复 spawn
+    // 退出期闸门（进程退出/close 在途）：任何新 spawn 都必须在这里被拒，且要在
+    // **两个** await 之后复检 —— 一次检查只能覆盖调用入口，覆盖不到「等
+    // s.starting 的这段时间里 close/disposeAll 才开始」的窗口。
+    if (this.shuttingDown) {
+      throw new Error(L('应用正在退出，引擎已停止', 'The app is shutting down — the engine has stopped'));
+    }
+    // close() 在途闸门：close 开头已推进 runtimeGen，但**close 之后才发起**的 spawn
+    // 取到的正是新世代号 → 现有判据认不出来，dispose 窗口内的迟到唤醒会把已复位
+    // 会话重新拉起来。关闭期间的唤醒一律拒绝；close 结束（status=closed）后放行。
+    if (this.closingSessions.has(s.meta.id)) {
+      throw new Error(L('会话正在关闭，请稍后重试', 'Session is closing — try again shortly'));
+    }
+    // 汇合在途启动前的世代号：等 `s.starting` 的窗口里 close 会推进 runtimeGen
+    //（且可能已释放 closing 闸门），那时的恢复不能再 spawn —— 否则已复位会话被
+    // 重新拉起、状态从 closed 翻回 starting/idle，引擎进程孤儿化。
+    const genAtAwait = s.runtimeGen ?? 0;
+    let awaitedStarting = false;
+    if (s.starting) {
+      awaitedStarting = true;
+      try {
+        await s.starting; // 后台启动进行中 — 汇合而非重复 spawn
+      } catch (err) {
+        // 在途启动自己失败：只有仍是同一代时才把错误交给调用方；已复位/退出/关闭
+        // 中的迟到失败按既有「静默收尾」口径吞掉，不污染已关闭会话。
+        if (
+          (s.runtimeGen ?? 0) !== genAtAwait ||
+          s.closedByUser ||
+          this.shuttingDown ||
+          this.closingSessions.has(s.meta.id)
+        ) {
+          return;
+        }
+        throw err;
+      }
+    }
+    // 恢复窗口复检（只针对**确实等过在途启动**的路径）：runtimeGen 变 =
+    // close/delete 已复位；closedByUser = 用户主动销毁；shuttingDown /
+    // closingSessions = 退出或 close 仍在途。命中任一直接返回（不 spawn、不写
+    // 状态）。没有在途启动时不适用：close 完成后的首次 prompt 本就是合法唤醒。
+    if (
+      awaitedStarting &&
+      (
+        (s.runtimeGen ?? 0) !== genAtAwait ||
+        s.closedByUser ||
+        this.shuttingDown ||
+        this.closingSessions.has(s.meta.id)
+      )
+    ) {
+      return;
+    }
     if (s.adapter) return;
     // 登记 in-flight — 并发调用（如快速连点的 warmUp 与 prompt）汇合到
     // 同一次启动，否则会并行 spawn 两个引擎，adapter 互覆 → 孤儿进程
@@ -2371,6 +2454,13 @@ export class SessionManager {
   private lastSpawnAt = 0;
 
   private async startRuntime(s: LiveSession): Promise<void> {
+    // 直接调用方（rehomeRuntime / 后台 create）不经过 ensureRuntime 的闸门；退出与
+    // close 在途时这里也必须拒绝，否则 preflight/worktree 的 await 窗口足以让一次
+    // 已取消的启动继续到底。
+    if (this.shuttingDown) throw new Error(L('应用正在退出，引擎已停止', 'The app is shutting down — the engine has stopped'));
+    if (this.closingSessions.has(s.meta.id)) {
+      throw new Error(L('会话正在关闭，请稍后重试', 'Session is closing — try again shortly'));
+    }
     const startTs = Date.now();
     this.noteAdapterUse(s);
     // 隔离 worktree 恢复保障（WT-11）：路径丢失按分支同路径重建（cwd 不变，
@@ -2391,7 +2481,9 @@ export class SessionManager {
       await this.ensureWorkspaceDirReady(s.meta);
     } catch (err) {
       this.flushBackgroundUsage(s.meta.id, s.adapter);
-      s.adapter = undefined;
+      // 摘引用前同步 bump：目录预检失败同样是一次启动消亡，旧适配器（若有）
+      // dispose 的终态不得回写。
+      this.detachAdapter(s);
       // close()/undo/delete 可与异步探测交错（inner catch 的同款竞态契约）：
       // 回退事务中静默收尾（error 红卡会污染已回退干净的会话）；已删除的
       // 会话无宿主直接放行。其余情况给出准确错误（侧栏 error 态 + 错误卡）。
@@ -2429,12 +2521,24 @@ export class SessionManager {
    *  时自愈会静默失效（2026-10-17 对抗审核）。参数随递归递减 → 同一条链上最多
    *  重试一次，且每次全新启动（prompt/undo 触发）都自带一次新预算。 */
   private async startRuntimeInner(s: LiveSession, healBudget = 1): Promise<void> {
+    if (this.shuttingDown) throw new Error(L('应用正在退出，引擎已停止', 'The app is shutting down — the engine has stopped'));
+    if (this.closingSessions.has(s.meta.id)) {
+      throw new Error(L('会话正在关闭，请稍后重试', 'Session is closing — try again shortly'));
+    }
+    // 任何真正的 spawn（prompt 懒唤醒 / rehome / 后台 create）都在这里清用户销毁
+    // 标记：能走到 startRuntimeInner 就说明调用方明确要重开引擎，retry 守卫此后
+    // 不再把会话当「用户已关」。
+    s.closedByUser = false;
     const wasResume = !!s.meta.engineSessionId;
     const priorEngineSessionId = s.meta.engineSessionId;
     const wasCwdRehome = cwdBoundResumeBlocked(s.meta, priorEngineSessionId);
     const startTs = Date.now();
-    // 本 spawn 的世代号（见 LiveSession.runtimeGen）：收尾回写前逐处比对。
+    // 本 spawn 的世代号（见 LiveSession.runtimeGen / adapterEpoch）：收尾回写前逐处比对。
+    // **必须在入口捕获**：startupFacts 读取、buildAdapter 都是 await，期间 close/
+    // suspend/rehome 可能推进 epoch；构建后若拿实时字段比对，新适配器会带着旧代
+    // 身份挂上去（sink 捕获的号与 live 字段相等，闸门反而永远放行）。
     const genAtStart = s.runtimeGen ?? 0;
+    const epochAtStart = s.adapterEpoch ?? 0;
 
     // **Backoff 前置检查（2026-11-05 修复）**：
     // 熔断条件：s.modelFailureCount.get(modelId) ≥ 2 → 直接抛错不 spawn。
@@ -2489,13 +2593,17 @@ export class SessionManager {
         s.meta.id,
         (candidate) => usageSeedFromMessages([candidate], s.meta.contextWindow) !== null,
       );
-      adapter = await this.buildAdapter(s.meta, s.meta.engineSessionId, startupFacts);
+      // 事件世代在**构建时**捕获（入口取号，不在 await 之后现读）：此后会话若被
+      // close/rehome/suspend 推进 epoch，本适配器（即使尚未赋值或已脱离引用）的
+      // 帧都会在入口被丢弃。
+      adapter = await this.buildAdapter(s.meta, s.meta.engineSessionId, startupFacts, epochAtStart);
       // ★ 复位竞态闸口（2026-10-09 对抗审核实证）：close 落在**本行之上**（buildAdapter
       // 在途）时，close 见到的 s.adapter 还是 undefined（摘引用对它 no-op），而此后
       // 会把引用赋回去 + 写 starting / engineSessionId —— 已复位会话被复活、引擎进程
       // 孤儿化（下方 `s.adapter !== adapter` 判据只在 close 晚于赋值时才成立）。
-      // 世代号变了就地自毁：不赋值、不 spawn、不回写（状态保留 close 写的 closed）。
-      if ((s.runtimeGen ?? 0) !== genAtStart) {
+      // 世代号/epoch/会话归属任一变化就地自毁：不赋值、不 spawn、不回写
+      //（状态保留 close 写的 closed）。
+      if (!this.runtimeStartStillCurrent(s, genAtStart, epochAtStart)) {
         log.info('session', 'engine runtime start raced reset, disposing', {
           sessionId: s.meta.id,
           engine: s.meta.engine,
@@ -2550,13 +2658,17 @@ export class SessionManager {
       // close() detached us mid-start: the session was closed/reset while
       // the engine handshake was in flight. Writing back engineSessionId /
       // status would resurrect it (undo silently failing) and leak the
-      // engine process -- self-destruct instead.
-      if (s.adapter !== adapter) {
+      // engine process -- self-destruct instead. 除 runtimeGen 外还要复核事件
+      // 世代与会话归属：suspend/rehome（只 bump epoch）与 delete（摘出 sessions）
+      // 同样不得让在途握手把已消亡的会话写回。
+      if (s.adapter !== adapter || !this.runtimeStartStillCurrent(s, genAtStart, epochAtStart)) {
         log.info('session', 'engine runtime start raced close, disposing', { sessionId: s.meta.id, engine: s.meta.engine });
+        if (s.adapter === adapter) this.detachAdapter(s);
         await adapter.dispose().catch(() => undefined);
         return;
       }
       s.meta.engineSessionId = engineSessionId;
+      s.meta.towerRetainFromEngineSessionId = undefined;
       // 惰性分叉已实例化 → 清待就标记（否则下次唤醒会**再分叉一次**：分支自己的
       // 历史被复制到第三个线程，内容翻倍且越走越偏）。codex 的惰性档在本进程
       // `thread/fork` 成功后由 start() 回填新线程 id，正好在这里收口；claude 的
@@ -2631,13 +2743,17 @@ export class SessionManager {
         }
       }
       // 收尾段还有两次 await（原生交接注入 / 降级补种）—— 复位可能落在其中：状态
-      // 回写前再比对一次世代号，已复位会话不得被标成 idle（close 已置 closed、适配器
-      // 也已由 close dispose，此处只负责不回写）。
-      if ((s.runtimeGen ?? 0) !== genAtStart) {
+      // 回写前再比对一次世代号/epoch/会话归属，已复位会话不得被标成 idle（close 已置
+      // closed、适配器也已由 close dispose，此处只负责不回写）。
+      if (!this.runtimeStartStillCurrent(s, genAtStart, epochAtStart)) {
         log.info('session', 'engine runtime start raced reset, skipping status writeback', {
           sessionId: s.meta.id,
           engine: s.meta.engine,
         });
+        if (s.adapter === adapter) {
+          this.detachAdapter(s);
+          await adapter.dispose().catch(() => undefined);
+        }
         return;
       }
       s.meta.status = 'idle';
@@ -2668,14 +2784,31 @@ export class SessionManager {
       // adapter → 迟到的启动失败。此刻 undo 已完成（消息截断、engineSessionId
       // 清空），回写 error 状态 + 红错会污染已回退干净的会话 — 静默收尾，
       // 下次 prompt 走全新启动。
-      // **唯一判据是 runtimeGen**：adapter 引用在 buildAdapter 抛错时尚未赋值，
-      // 无法反映 close（见 2026-10-09 事故）。只查世代号，不漏不掉。
-      if ((s.runtimeGen ?? 0) !== genAtStart) {
+      // **判据是世代号 + epoch + 会话归属**：adapter 引用在 buildAdapter 抛错时
+      // 尚未赋值，无法反映 close（见 2026-10-09 事故）；suspend/rehome 只动 epoch，
+      // delete 只摘 sessions —— 三者都不能让迟到失败回写到已消亡的会话。
+      // 模型自愈候选：引擎原文明确「模型不存在」（判据与 healUnavailableModel 同源，
+      // 这里先算出来只为选判据；预算/desiredModel/熔断等 heal 内部守卫仍照常生效）。
+      // **不带 healBudget 条件**：预算耗尽后的第二次失败也必须走非 epoch 判据，
+      // 否则同样的 engine-exited 会把它静默吞掉、连 error 都不上报。
+      const modelErrorCandidate =
+        s.meta.engine === 'omp' &&
+        isModelNotFoundError(err instanceof Error ? err.message : String(err));
+      // **判据分流**：模型错误只看 runtimeGen + 会话归属 + 销毁/退出标记，**不看
+      // epoch**。omp 在模型不存在时会先发 `closed/engine-exited`（同一调用栈），
+      // onEngineEvent 用微任务推进 epoch —— 拿开工时捕获的 epochAtStart 比较会把
+      // 唯一一次自愈机会恒判成「已复位」，重试永远不执行（W5 P0-1）。
+      // 非自愈失败仍用严格判据：suspend/rehome 只动 epoch，迟到失败不得回写。
+      const stillCurrent = modelErrorCandidate
+        ? this.runtimeStartAliveForHeal(s, genAtStart)
+        : this.runtimeStartStillCurrent(s, genAtStart, epochAtStart);
+      if (!stillCurrent) {
         log.info('session', 'engine runtime start raced close, late failure dropped', {
           sessionId: s.meta.id,
           engine: s.meta.engine,
           ms: Date.now() - startTs,
         });
+        if (s.adapter === adapter) this.detachAdapter(s);
         if (adapter) await adapter.dispose().catch(() => undefined);
         return;
       }
@@ -2688,21 +2821,34 @@ export class SessionManager {
         // heal 内部拉目录是 await（冷缓存上限 15s）：close/undo 可能落在其中。递归会
         // **重新取世代号**（入口闸口届时恒等失效）→ 继续收尾（含失败上报）前必须复检，
         // 已复位会话不得被标 error / 被复活（2026-10-17 对抗审核实证）。
-        if ((s.runtimeGen ?? 0) !== genAtStart || this.sessions.get(s.meta.id) !== s) {
+        // 同入口：自愈段只认 runtimeGen/归属/销毁标记，不比较已被引擎退出推进的 epoch。
+        if (!this.runtimeStartAliveForHeal(s, genAtStart)) {
           log.info('session', 'model heal raced close, late failure dropped', {
             sessionId: s.meta.id,
             engine: s.meta.engine,
           });
+          if (s.adapter === adapter) this.detachAdapter(s);
           if (adapter) await adapter.dispose().catch(() => undefined);
           return;
         }
         if (healed) {
           this.flushBackgroundUsage(s.meta.id, adapter ?? s.adapter);
-          s.adapter = undefined;
+          // 摘引用前同步 bump：旧适配器的 dispose 终态/残留帧从此刻起在入口丢弃。
+          this.detachAdapter(s);
+          // detach 自己会 bump（引擎已 exit 时引用已空，bump 由 exit 微任务做）：
+          // **重新读取当前 epoch 再判**，绝不拿开工时的旧 epoch 比较（否则恒假）。
+          const epochAfterDetach = s.adapterEpoch ?? 0;
+          if (!this.runtimeStartStillCurrent(s, genAtStart, epochAfterDetach)) {
+            log.info('session', 'model heal retry raced reset after detach, dropped', {
+              sessionId: s.meta.id,
+              engine: s.meta.engine,
+            });
+            return;
+          }
           if (adapter) await adapter.dispose().catch(() => undefined);
-          // dispose 同样是 await：同一个竞态窗口。递归前最后一次复检（中间无 await，
-          // close 插不进来）。
-          if ((s.runtimeGen ?? 0) !== genAtStart || this.sessions.get(s.meta.id) !== s) {
+          // dispose 同样是 await：同一个竞态窗口。递归前最后一次复检（自愈段不比较
+          // epoch —— 退出事件可能恰在 dispose 期间补推进一次）。
+          if (!this.runtimeStartAliveForHeal(s, genAtStart)) {
             log.info('session', 'model heal retry raced close, dropped', {
               sessionId: s.meta.id,
               engine: s.meta.engine,
@@ -2713,11 +2859,74 @@ export class SessionManager {
         }
       }
       this.flushBackgroundUsage(s.meta.id, adapter ?? s.adapter);
-      s.adapter = undefined;
+      // 摘引用前同步 bump（同 heal 分支）：失败收尾本身可能由旧进程的迟到错误触发，
+      // 该代的任何后续帧不得再进折叠/通知/重试。
+      this.detachAdapter(s);
       this.reportRuntimeStartFailure(s.meta, Date.now() - startTs, err, adapter ? 'start' : 'build');
       if (adapter) await adapter.dispose().catch(() => undefined);
       throw err;
     }
+  }
+
+  /** 本次 spawn 开工时的会话代际是否仍是当前态（成功/失败收尾共用的唯一判据）。 */
+  private runtimeStartStillCurrent(s: LiveSession, genAtStart: number, epochAtStart: number): boolean {
+    return (
+      this.sessions.get(s.meta.id) === s &&
+      (s.runtimeGen ?? 0) === genAtStart &&
+      (s.adapterEpoch ?? 0) === epochAtStart
+    );
+  }
+
+  /** 自愈段专用的代际判据：**不比较 epoch**。
+   *  模型不存在的启动失败会伴随引擎自报 `closed/engine-exited`，其微任务会在
+   *  catch 之前推进 epoch；这正是唯一需要自愈的形态，按 epoch 比较必然误判为
+   *  「已复位」。用户销毁（close/delete）由 runtimeGen/归属覆盖，退出由
+   *  shuttingDown 覆盖，suspend/rehome 在 starting 窗口不可达（ensure 会等
+   *  `s.starting`；canSuspendAdapter 要求 !starting）。 */
+  private runtimeStartAliveForHeal(s: LiveSession, genAtStart: number): boolean {
+    return (
+      this.sessions.get(s.meta.id) === s &&
+      (s.runtimeGen ?? 0) === genAtStart &&
+      !s.closedByUser &&
+      !this.shuttingDown
+    );
+  }
+
+  /** 登记「该事件世代已预期消亡」：换代后的残留帧只 debug/计数，不刷 WARN。
+   *  幂等；会话对象随 delete 一并回收，无需额外清理。 */
+  private markRetiredEpoch(s: LiveSession, epoch: number = s.adapterEpoch ?? 0): void {
+    if (!s.retiredEpochs) s.retiredEpochs = new Set();
+    s.retiredEpochs.add(epoch);
+  }
+
+  /** **摘引用但不推进 epoch**：rehome 等「会话仍存活、旧回合终态仍须广播」的
+   *  路径专用（契约 210）。dispose 期间的 `turn.ended(cancelled)`/审批收口按当前
+   *  代照常 fold/forward 一次；dispose 完成后再由调用方 `bumpAdapterEpoch`，
+   *  此后旧适配器的迟到帧才会在入口被丢弃。 */
+  private retireAdapter(s: LiveSession): EngineAdapter | undefined {
+    const adapter = s.adapter;
+    if (!adapter) return undefined;
+    this.markRetiredEpoch(s);
+    s.adapter = undefined;
+    return adapter;
+  }
+
+  /** 推进事件世代（与 `retireAdapter` 配对；摘引用与 bump 分开是为了让 rehome
+   *  的 dispose 窗口内旧终态仍可见）。 */
+  private bumpAdapterEpoch(s: LiveSession): number {
+    s.adapterEpoch = (s.adapterEpoch ?? 0) + 1;
+    return s.adapterEpoch;
+  }
+
+  /** 摘除当前适配器引用并**同步推进事件世代**：这是「旧代消亡」的唯一正确姿势。
+   *  先登记退役并摘引用、再 bump，中间无 await —— 旧适配器此后即使继续 emit，
+   *  sink 捕获的 epoch 也已在 onEngineEvent 入口被判为旧代。返回被摘下的实例供
+   *  调用方 dispose。 */
+  private detachAdapter(s: LiveSession): EngineAdapter | undefined {
+    const adapter = this.retireAdapter(s);
+    if (!adapter) return undefined;
+    this.bumpAdapterEpoch(s);
+    return adapter;
   }
 
   /** 运行时启动失败的统一收尾（inner catch 与 spawn 前置闸口共用）：
@@ -2918,11 +3127,21 @@ export class SessionManager {
   private suspendAdapter(s: LiveSession, reason: string): void {
     const adapter = s.adapter;
     if (!adapter) return;
+    // 挂起 = 旧代终止：登记预期退役并推进事件世代，dispose 的终态/残留帧在入口
+    // 丢弃（会话仍存活，下次唤醒按新代重建；monitor 的状态由新代 turn.started
+    // 自然重开）。退役登记让这些预期残留只 debug/计数，不刷 WARN。
+    this.markRetiredEpoch(s);
+    this.bumpAdapterEpoch(s);
     // 挂起 = 该 adapter 即将 dispose，池随对象消失。**池非空恰出现在「看起来空闲」
     // 的状态**（回合已收尾、账本或已归零、status=idle：前台子代理从不 bg.register，
     // 后台卡也可能先 settle 而子代理仍在产帧）—— 故不能只靠 canSuspendAdapter 的
     // bgAlive/bgPending 守卫来间接保护它，必须在这里显式冲账。
     this.flushBackgroundUsage(s.meta.id, adapter);
+    // 台账随进程挂起失去产出者：先广播空快照（桌面 rail / 手机 runtime 缓存清幽灵
+    // 任务），再 dispose 定时器并丢引用；下次唤醒由新帧懒建。
+    s.bgTasks?.reset();
+    s.bgTasks?.dispose();
+    s.bgTasks = undefined;
     s.adapter = undefined;
     log.info('session', 'suspending engine adapter', {
       sessionId: s.meta.id,
@@ -3451,7 +3670,7 @@ export class SessionManager {
       pinned: false,
       locked: false,
     };
-    this.sessions.set(id, { meta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
+    this.sessions.set(id, { meta, adapter: undefined, adapterEpoch: 0, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
     // sidechat 分支初始化（plan 隔离 + 引擎默认思考档）在分支落表后立即统一落定：
     // 桌面 openSidechat 与手机 sidechat.open 只消费返回的 meta，不再各自补写。
     // 普通 fork 不走这里，行为不变。
@@ -4160,6 +4379,7 @@ export class SessionManager {
       src.meta.engine = engine;
       src.meta.engineSessionId = undefined;
       src.meta.engineSessionCwd = undefined;
+      src.meta.towerRetainFromEngineSessionId = undefined;
       if (engineChanged || opts?.modelId || opts?.effort !== undefined) {
         src.meta.modelId = targetModel;
         // 旧引擎的思考深度档不再适用（各引擎档位值域/默认链不同）→ 换用目标
@@ -4392,7 +4612,7 @@ export class SessionManager {
       pinned: false,
       locked: false,
     };
-    this.sessions.set(id, { meta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
+    this.sessions.set(id, { meta, adapter: undefined, adapterEpoch: 0, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
     // 交接瞬时回执：把**真实**种子统计（含轮内截断）留给 cron 台账 —— 见
     // EngineHandoverReceipt（不进 SessionMeta、不改 IPC/RPC 返回形状）。键是新
     // 会话 id；首条 prompt **投递成功即清**（见 promptInner，与种子同一时刻，
@@ -4872,6 +5092,7 @@ export class SessionManager {
 
       // 3. 重置引擎绑定 — 引擎侧历史无法截断（codex/kimi 无 rollback API），
       //    统一换新会话 + contextSeed 重播，三引擎行为一致。
+      retainTowerSessionHint(s.meta);
       await this.close(sessionId);
       s.meta.engineSessionId = undefined;
       s.meta.engineSessionCwd = undefined;
@@ -5186,12 +5407,12 @@ export class SessionManager {
   /** 原生塔模式开关（kimi KAP）。无原生面的引擎 UI 不渲染该控件与行条
    *  （capabilities.tower 门控）。
    *
-   *  **错误必须原样上抛**（不包不改）：塔是**工作区级单例**，enter() 的四种失败
-   *  （实验开关未开 / 特性未装配 / 非主 agent / 别的忙会话持有）都要如实到 UI，
+   *  **错误必须原样上抛**（不包不改）：塔按引擎对话隔离，enter() 的失败
+   *  （实验开关未开 / 特性未装配 / 非主 agent / 状态根被其他会话占用）都要如实到 UI，
    *  由 store 回滚开关并按类型化特征展示原因 —— 吞错就是「界面说开了、引擎没开」。
    *
-   *  成功后立刻重读一次快照：塔可能**已存在**（同一工作区之前开过），此时
-   *  `state.json` 里已有 mission/roster，行条不该等下一个 Tower* 工具调用才出数据。 */
+   *  成功后立刻重读一次快照：本对话可能已有自己的塔，此时 `state.json`
+   *  里已有 mission/roster，行条不该等下一个 Tower* 工具调用才出数据。 */
   async setTower(sessionId: string, active: boolean, base?: string): Promise<void> {
     const s = this.require(sessionId);
     await this.ensureRuntime(s);
@@ -5234,7 +5455,7 @@ export class SessionManager {
    *  推送就被去重逻辑吃掉，远端年龄不动（「点了没反应」）。 */
   private readonly towerSnapshotForce = new Set<string>();
 
-  /** 会话所属仓库的塔快照（null = 从未读过 / 会话不存在）。渲染层行条与手机端
+  /** 当前引擎对话实例的塔快照（null = 从未读过 / 会话不存在）。渲染层行条与手机端
    *  runtime 投影的同一真源。 */
   towerSnapshotFor(sessionId: string): TowerSnapshot | null {
     return this.towerSnapshots.get(sessionId) ?? null;
@@ -5264,7 +5485,7 @@ export class SessionManager {
     return readTowerBranches(s.meta.cwd);
   }
 
-  /** 读该会话所属仓库的塔收件箱（只读；见 `towerInbox` 模块头注释）。
+  /** 读该当前引擎对话实例的塔收件箱（只读；见 `towerInbox` 模块头注释）。
    *
    *  **无需 ensureRuntime**（与 `towerBranchesFor` 同因）：纯读盘，不碰适配器、
    *  不碰引擎会话 —— 用户点开收件箱时引擎可能还没起，拉起来只为读几个 md 是浪费。
@@ -5274,7 +5495,7 @@ export class SessionManager {
   async towerInboxFor(sessionId: string): Promise<TowerInboxView> {
     const s = this.sessions.get(sessionId);
     if (!s) return { ok: false, reason: 'unreadable', messages: [], omitted: 0 };
-    return readTowerInbox(s.meta.cwd);
+    return readTowerInbox(s.meta.cwd, s.meta.engineSessionId || undefined);
   }
 
   /** 主动把在跑成员数推给渲染层（IPC 补拉通道调用；见 towerRunningFor 的注释）。 */
@@ -5308,15 +5529,8 @@ export class SessionManager {
     if (opts?.force) this.towerSnapshotForce.add(sessionId);
     const existing = this.towerSnapshotInFlight.get(sessionId);
     if (existing) return existing;
-    // ⚠ 归属校验必须拿**引擎会话 id**（`session_<uuid>`），不是应用会话 id。
-    // 引擎 `store.adopt(this.sessionCtx.sessionId)` 写进 `state.json.sessionId` 的是
-    // **KAP 会话 id**（`sessionLifecycleService.createSessionId() = 'session_' + randomUUID()`），
-    // 而 `s.meta.id` 是本程序的 `randomUUID()`（无前缀）—— 两者永不可能相等，
-    // 传错会让每次读取恒返 `owned-by-other-session`，看板 100% 不可用**且显示假文案**
-    //（「塔属于另一个会话」）。本机 sessions.json 实证：
-    //   id=6af8211c-…  ⇄  engineSessionId=session_361b3804-…
-    // 引擎尚未建会话时 engineSessionId 为空 → 传 undefined（归属校验按「无主」放行，
-    // 不会误判成别人的塔）。
+    // 实例身份必须拿引擎会话 id（session_<uuid>），不能用应用裸 uuid（F1 回归锚点）。
+    // 引擎尚未建会话时传 undefined，读取器返回 not-initialized，绝不读其他对话或旧共享塔。
     const ownerId = s.meta.engineSessionId || undefined;
     const run = readTowerSnapshot(s.meta.cwd, ownerId)
       .catch((err): TowerSnapshot => {
@@ -5497,9 +5711,19 @@ export class SessionManager {
     const pending: Array<Promise<void>> = [];
     for (const s of this.sessions.values()) {
       if (s.meta.engine !== engine) continue;
+      // 进程即将被停：未入账的后台用量先冲账，后台任务台账广播空快照后丢弃
+      //（否则升级完成后 side rail 仍挂着已随旧进程消失的任务）。
+      this.flushBackgroundUsage(s.meta.id, s.adapter);
+      s.bgTasks?.reset();
+      s.bgTasks?.dispose();
+      s.bgTasks = undefined;
       // 共享 server 引擎（opencode/kimi/dsh）：进程归 host 管，不是会话级 adapter。
       if (s.adapter) {
         const adapter = s.adapter;
+        // 进程即将被杀：登记预期退役并推进事件世代，dispose 终态与残留帧在入口
+        // 丢弃（会话仍存活，升级完成后下次唤醒按新代重建）。
+        this.markRetiredEpoch(s);
+        this.bumpAdapterEpoch(s);
         s.adapter = undefined; // 摘引用先于 dispose（迟到事件不得回写状态）
         pending.push(
           adapter.dispose().catch((err) => {
@@ -6196,8 +6420,13 @@ export class SessionManager {
     // label 走共享真源（与实体落库、手机端预览同一答案）——严禁在此内联再抄 basename 版。
     // 公告下沉 workspaceFacts：冻结引擎保留旧根清单逐字，其余引擎只写增量。
     const needsRestart = activeChanged || added.length > 0 || removed.length > 0;
-    const adapter = needsRestart ? s.adapter : undefined;
-    s.adapter = undefined;
+    // **只有需要重启时才退役适配器**：仅目录顺序变化（orderChanged）不改变引擎 cwd，
+    // 旧实现无条件 `s.adapter = undefined`，随后因 adapter 变量为 undefined 而不
+    // rehome —— 引用凭空消失、进程变孤儿，下一次发送又 spawn 一个。
+    // 用 retire（**不 bump**）：旧回合的 turn.ended(cancelled)/审批/工具卡终态在
+    // dispose 期间仍属于存活会话，必须照常广播一次（契约 210）。bump 留给 rehome
+    // 的 dispose 完成之后（失败路径在 finally 里补）。
+    const adapter = needsRestart ? this.retireAdapter(s) : undefined;
     if (needsRestart) this.cancelTurnRetry(s.meta.id, 'closed', false);
     const prepared = this.prepareCwdRehome(
       s,
@@ -6215,11 +6444,32 @@ export class SessionManager {
       ),
     );
     const restarting = this.trackStarting(s, (async () => {
-      await prepared;
-      if (adapter) await this.rehomeRuntime(s, adapter);
+      let handedOff = false;
+      try {
+        await prepared;
+        if (adapter) {
+          handedOff = true;
+          await this.rehomeRuntime(s, adapter);
+        }
+      } finally {
+        // prepare 失败/在 rehome 之前抛错：旧适配器仍必须 dispose，并在 dispose
+        // 完成后推进 epoch（避免同代双 sink：旧 adapter 与新代共用同一事件世代）。
+        // handedOff 标记避免 rehome 已接管（其内部已 dispose+bump）后二次处置。
+        if (adapter && !handedOff) {
+          await adapter.dispose().catch(() => undefined);
+          this.bumpAdapterEpoch(s);
+        }
+      }
     })());
     void restarting.catch(() => undefined);
-    await prepared;
+    try {
+      await prepared;
+    } catch (err) {
+      // 失败也要等 finally 的旧适配器 dispose 落地再向上抛（否则调用方可在
+      // 「epoch 已推进、进程尚未 dispose」的窗口里继续操作）。
+      await restarting.catch(() => undefined);
+      throw err;
+    }
 
     log.info('session', 'session workspace updated', {
       sessionId: s.meta.id,
@@ -6235,20 +6485,50 @@ export class SessionManager {
     return { meta: { ...s.meta }, settings: nextSettings };
   }
 
+  /** 在飞回合的最后一次可用快照入账（close / rehome 共用；同 turnId 覆盖式
+   *  merge，不叠加）。调用方必须在 dispose **之前**传入适配器。 */
+  private checkpointInFlightUsage(sessionId: string, adapter: EngineAdapter | undefined): void {
+    const inflight = this.inFlightTurn.get(sessionId);
+    const snap = adapter?.snapshotInFlightUsage?.();
+    if (!inflight || !snap) return;
+    if (snap.inputTokens + snap.outputTokens + snap.cachedInputTokens <= 0) return;
+    const row = this.checkpointRow(
+      inflight.turnId,
+      inflight.model,
+      snap.apiCalls || 1,
+      snap.inputTokens,
+      snap.outputTokens,
+      snap.cachedInputTokens,
+      snap.contextUsed,
+      Date.now(),
+      inflight.engine,
+      snap.byModel,
+      snap.durationMs,
+      snap.toolCalls,
+    );
+    void this.usageCheckpointLedger.append(sessionId, inflight.engine, [row], { merge: true });
+  }
+
   /** 会话工作区变化后的引擎热重启：dispose 旧进程 → 以 engineSessionId 续接。 */
   private async rehomeRuntime(s: LiveSession, adapter: EngineAdapter | undefined): Promise<void> {
     // 同 startRuntimeInner：换目录热重启也是一次 spawn —— 复位（close）落在
-    // dispose 窗口内时，随后 startRuntime 会把已复位会话重新拉起来（调用方已先清
-    // s.adapter，close 的摘引用判据对它同样是 no-op）。取号 + 重启前复检。
+    // dispose 窗口内时，随后 startRuntime 会把已复位会话重新拉起来（调用方已先
+    // retire 适配器，close 的摘引用判据对它同样是 no-op）。取号 + 重启前复检。
     const genAtStart = s.runtimeGen ?? 0;
     s.meta.status = 'starting';
     this.persistMetas();
     this.forward(s.meta.id, { type: 'session.status', status: 'starting' });
-    // 热重启 = 旧适配器即将消失：先冲掉它携带的未入账用量（后台子代理的账），
-    // 否则换目录/工作区变更会把这批量一起丢掉。
-    // **必须把 adapter 显式传进去**：三个调用点都在调用前已 `s.adapter = undefined`，
-    // 只读 `s.adapter` 的版本会恒空转（等于没接），随后 dispose 带走整笔。
+    // 热重启 = 旧适配器即将消失：先冲掉它携带的未入账用量（后台子代理的账）
+    // 与在飞回合快照，否则换目录/工作区变更会把这批量一起丢掉。
+    // **必须把 adapter 显式传进去**：调用点已 retire（s.adapter 为空），只读
+    // `s.adapter` 的版本会恒空转（等于没接），随后 dispose 带走整笔。
     this.flushBackgroundUsage(s.meta.id, adapter);
+    this.checkpointInFlightUsage(s.meta.id, adapter);
+    // 台账随进程换代失去产出者：先广播空快照（桌面 rail / 手机 runtime 缓存清
+    // 幽灵任务），再 dispose 定时器并丢引用；旧进程的迟到帧不得复活 rail。
+    s.bgTasks?.reset();
+    s.bgTasks?.dispose();
+    s.bgTasks = undefined;
     await adapter?.dispose().catch(() => undefined);
     if ((s.runtimeGen ?? 0) !== genAtStart) {
       log.info('session', 'engine rehome raced reset, skipping restart', {
@@ -6257,16 +6537,64 @@ export class SessionManager {
       });
       return;
     }
+    // 旧代监视状态清零（**不 seal、不留 tombstone**）：旧回合的 turn.ended(cancelled)
+    // 已在上面正常广播（会话存活，那是合法业务终态），但它的 open turns/tools/retries
+    // 不得挂到新代；随后推进 epoch，旧代迟到帧（dispose 之后仍在漏的
+    // text.delta/turn.ended）在入口被丢弃，不结算新回合、不污染消息库。
+    this.turnInvariants.reset(s.meta.id);
+    // 旧回合的缓冲/计时/错误/停止标记一并清空（同 close 口径）。turnText/
+    // turnPlanDoc 是**已收尾回合的产物**，由 turn.started 的懒重置接管，不在此清。
+    this.inFlightTurn.delete(s.meta.id);
+    this.turnOpen.delete(s.meta.id);
+    this.turnFresh.delete(s.meta.id);
+    this.liveSnippets.delete(s.meta.id);
+    this.turnClock.forgetSession(s.meta.id);
+    this.turnError.delete(s.meta.id);
+    this.userStopPending.delete(s.meta.id);
+    this.bumpAdapterEpoch(s);
     await this.startRuntime(s);
   }
 
   async close(sessionId: string): Promise<void> {
+    // 并发 close 复用同一个 promise：两个调用方各自 finally 删闸门时，先返回的那个
+    // 会在另一次 close 的 dispose 仍未完成时就解锁，懒唤醒趁机钻进来。共享 promise
+    // 让闸门只在**整次** close 结束时解除。
+    const inFlight = this.closingInFlight.get(sessionId);
+    if (inFlight) return inFlight;
     const s = this.sessions.get(sessionId);
     if (!s) return;
+    this.closingSessions.add(sessionId);
+    const run = (async () => {
+      try {
+        await this.closeSession(sessionId, s);
+      } finally {
+        this.closingSessions.delete(sessionId);
+        this.closingInFlight.delete(sessionId);
+      }
+    })();
+    this.closingInFlight.set(sessionId, run);
+    return run;
+  }
+
+  /** close 的实现体（调用方负责 closingSessions 闸门与 finally 清账）。 */
+  private async closeSession(sessionId: string, s: LiveSession): Promise<void> {
+    // **在飞回合的最后一次可用快照**必须在 bump epoch / dispose 之前取：dispose
+    // 之后适配器对象连同它的累计槽一起消失，周期 sweep 也未必刚好扫过（强杀窗口
+    // 最多丢 30s）。口径与 disposeAll 完全一致（同 turnId 覆盖式 merge）。
+    this.checkpointInFlightUsage(sessionId, s.adapter);
+    // 用户主动销毁标记：retry 状态机只认它（引擎自报 closed 不是销毁，见 LiveSession）。
+    s.closedByUser = true;
     // 会话世代号推进（见 LiveSession.runtimeGen）：在途 spawn 据此在赋值/回写前
     // 自毁。必须放在最前 —— 晚于任何 await 都会留下「close 已发生、spawn 仍按
     // 旧号收尾」的缝（本函数的摘引用判据覆盖不到 dispose await 之前的那段窗口）。
     s.runtimeGen = (s.runtimeGen ?? 0) + 1;
+    // 事件世代闸门推进（必须早于 dispose，且中间无 await）：dsh/omp/antigravity/pi
+    // 的 dispose 会发 turn.ended（pi 还发 error），旧 sink 捕获的 epoch 从此不再
+    // 匹配 → 不折叠、不转发、不进 monitor、不触发通知/重试。用户主动销毁是预期
+    // 中的半截状态，不能让它经 fold 拼回已截断消息（undo）或被赛马/定时任务当
+    // 普通取消/成功结算。先登记「预期退役」：dispose 残留帧只 debug/计数，不刷 WARN。
+    this.markRetiredEpoch(s);
+    this.bumpAdapterEpoch(s);
     this.clearPendingSteerEcho(sessionId);
     this.rehomeTrimCache.delete(sessionId);
     this.cancelTurnRetry(sessionId, 'closed', false);
@@ -6286,6 +6614,22 @@ export class SessionManager {
     this.flushBackgroundUsage(sessionId);
     s.adapter = undefined;
     await adapter?.dispose().catch(() => undefined);
+    // 用户主动销毁（close/delete/undo/换引擎）**不报** `session.closed-with-open-state`：
+    // 旧代残留的 open turns/tools/retries 是预期中的半截状态，直接清 state。
+    // 用 reset（清状态、**不留 tombstone**）而不是 forget：close→wake 的新代
+    // `session.status starting` / `models.update` 早于新回合 `turn.started` 到达，
+    // tombstone 会把它们误记成 `event.after-close`；delete 路径随后再 forget 留证。
+    this.turnInvariants.reset(sessionId);
+    // dispose 完成 = 本轮在飞状态不再有任何产出者：把回合缓冲/计时/错误/停止标记
+    // 一并清空。留着的后果是 close→wake 的新回合被旧 turnOpen/旧 liveSnippet/
+    // 旧 turnClock 污染（赛马读 transcript 拿到上一代的半截正文）。
+    this.inFlightTurn.delete(sessionId);
+    this.turnOpen.delete(sessionId);
+    this.liveSnippets.delete(sessionId);
+    this.turnText.delete(sessionId);
+    this.turnClock.forgetSession(sessionId);
+    this.turnError.delete(sessionId);
+    this.userStopPending.delete(sessionId);
     // 工具服务层按会话回收：browser 关该会话标签页并清授权记忆，computer 释放
     // write 独占；fire-and-forget（实现幂等且不 reject），delete() 经 close 覆盖。
     void this.browserTools?.releaseSession?.(sessionId)?.catch(() => undefined);
@@ -6323,6 +6667,17 @@ export class SessionManager {
     // await 是必须的：写链先落地，否则会与随后的 delete() 抢同一个 rename 目标
     // （已删文件被复活成孤儿，成因同 MessageStore.delete 的注释）。
     await this.messageStore.evict(sessionId).catch(() => undefined);
+    // 销毁信号给**本地**消费端（赛马编排器 / cron）：只走 emitLocal —— 不 fold、
+    // 不 forward、不 tap remote。dispose 的业务终态已被世代闸门丢弃，消费端不能
+    // 靠 turn.ended 收尾（否则会被当成普通取消/成功结算）；一条明确的 closed
+    // 让赛马角色等待与 cron 串行等待立即结束，而不是等 60 分钟超时。
+    // **位置必须在 evict 之后**：监听者（cron）收到信号会立即 prompt，早于淘汰
+    // 发信号会让新回合落库的内容与 evict 的写链抢同一个会话文件；此刻消息库已
+    // 落地，剩下的 closing 闸门会在 prompt 的首次让出（await）后释放。
+    // `detail:'destroyed'` 与引擎自报的 closed（server-stopped/engine-exited）区分：
+    // 只有用户销毁才允许 cron/race 按「会话已关闭」立即收尾。
+    this.emitLocal(sessionId, { type: 'session.status', status: 'closed', detail: 'destroyed' });
+    this.onSessionClosed?.(sessionId);
     this.pruneSubagentApplyPending(sessionId);
     log.info('session', 'session closed', { sessionId, engine: s.meta.engine, engineWasRunning: hadAdapter });
     this.persistMetas();
@@ -6349,6 +6704,7 @@ export class SessionManager {
     await this.close(sessionId);
     this.sessions.delete(sessionId);
     this.turnClock.forgetSession(sessionId);
+    this.turnInvariants.forget(sessionId);
     this.goalStatus.delete(sessionId);
     this.goalClocks.delete(sessionId);
     this.goalDispatchInFlight.delete(sessionId);
@@ -6374,6 +6730,9 @@ export class SessionManager {
     this.usageSeedCache.delete(sessionId); // 种子记忆化：随会话一并清（防残留旧种子）
     this.liveSnippets.delete(sessionId);
     this.turnOpen.delete(sessionId);
+    // close 已清过；这里再兜一次（delete 也可能在 close 因会话不存在/重复删除
+    // 提前返回的路径上被调用），确保在飞回合账不随会话 id 残留。
+    this.inFlightTurn.delete(sessionId);
     this.turnOutputDuration.delete(sessionId);
     this.turnIdBase.delete(sessionId);
     this.maxSessionTurnId.delete(sessionId);
@@ -6387,6 +6746,8 @@ export class SessionManager {
     this.retiredPromptMarks.delete(sessionId);
     this.pendingDispatchAborts.delete(sessionId);
     this.userStopPending.delete(sessionId);
+    this.adapterEpochWarnAt.delete(sessionId);
+    this.adapterEpochDropsSinceWarn.delete(sessionId);
     // 种子存活标记与在途补种：随会话删除一并清（否则每删一个会话泄漏两条目，
     // 进程级、量小但不该留）。审核次要项④。
     this.seedPreserve.delete(sessionId);
@@ -6773,15 +7134,33 @@ export class SessionManager {
       type: 'session.meta',
       patch: { cwd: s.meta.cwd, workspaceRoots: s.meta.workspaceRoots, worktree: undefined },
     });
-    const adapter = s.adapter;
-    s.adapter = undefined;
+    // retire 不 bump：合流回源时旧回合（若在途）的 turn.ended(cancelled) 仍须
+    // 照常广播一次（契约 210）；bump 推迟到 dispose 完成之后。
+    const adapter = this.retireAdapter(s);
     const prepared = this.prepareCwdRehome(s, rebindNote(s.meta.cwd), mergeNote);
     const restarting = this.trackStarting(s, (async () => {
-      await prepared;
-      if (adapter) await this.rehomeRuntime(s, adapter);
+      let handedOff = false;
+      try {
+        await prepared;
+        if (adapter) {
+          handedOff = true;
+          await this.rehomeRuntime(s, adapter);
+        }
+      } finally {
+        // prepare 失败/在 rehome 之前抛错：dispose 完成后补 bump，避免同代双 sink。
+        if (adapter && !handedOff) {
+          await adapter.dispose().catch(() => undefined);
+          this.bumpAdapterEpoch(s);
+        }
+      }
     })());
     void restarting.catch(() => undefined);
-    await prepared;
+    try {
+      await prepared;
+    } catch (err) {
+      await restarting.catch(() => undefined);
+      throw err;
+    }
   }
 
   /**
@@ -6824,18 +7203,35 @@ export class SessionManager {
         patch: { cwd: s.meta.cwd, workspaceRoots: s.meta.workspaceRoots, worktree: created.worktree },
       });
       // 公告下沉 workspaceFacts（契约 202；冻结保留根清单，其余只说增量）。
-      const adapter = s.adapter;
-      s.adapter = undefined;
+      // retire 不 bump：旧回合终态在 dispose 期间照常广播（契约 210）。
+      const adapter = this.retireAdapter(s);
       const prepared = this.prepareCwdRehome(
         s,
         worktreeMigrateNote(created.worktree.branch, s.meta.cwd),
       );
       const restarting = this.trackStarting(s, (async () => {
-        await prepared;
-        if (adapter) await this.rehomeRuntime(s, adapter);
+        let handedOff = false;
+        try {
+          await prepared;
+          if (adapter) {
+            handedOff = true;
+            await this.rehomeRuntime(s, adapter);
+          }
+        } finally {
+          // prepare 失败/在 rehome 之前抛错：dispose 完成后补 bump，避免同代双 sink。
+          if (adapter && !handedOff) {
+            await adapter.dispose().catch(() => undefined);
+            this.bumpAdapterEpoch(s);
+          }
+        }
       })());
       void restarting.catch(() => undefined);
-      await prepared;
+      try {
+        await prepared;
+      } catch (err) {
+        await restarting.catch(() => undefined);
+        throw err;
+      }
       if (warnings.length > 0) {
         const note: UnifiedMessage = {
           kind: 'system',
@@ -8905,6 +9301,9 @@ export class SessionManager {
 
   /** Kill every child process — called on app quit (anti-orphan). */
   async disposeAll(): Promise<void> {
+    // 退出闸门置位先于任何 dispose：各适配器 dispose 的终态/残留帧在 onEngineEvent
+    // 入口直接丢弃（进程退出后已无「当前代」可比，绝不能触发通知/重试/落账）。
+    this.shuttingDown = true;
     await this.agyRecovery.dispose();
     if (this.idleAdapterSweep) {
       clearInterval(this.idleAdapterSweep);
@@ -8955,6 +9354,13 @@ export class SessionManager {
     const results = await Promise.allSettled([...this.sessions.values()].map((s) => s.adapter?.dispose()));
     const failed = results.filter((r) => r.status === 'rejected');
     if (failed.length) log.warn('session', 'disposeAll: some engines failed to dispose', { failed: failed.length });
+    // 适配器引用与 monitor 会话态一并拆除（幂等：重复调用只是空转）。退出后这些
+    // 对象不会再被任何代码使用，留着只会让迟到帧再进一次折叠/广播。
+    for (const [sessionId, s] of this.sessions) {
+      s.adapterEpoch = (s.adapterEpoch ?? 0) + 1;
+      s.adapter = undefined;
+      this.turnInvariants.forget(sessionId);
+    }
     // 等消息库（journal 冲刷 + 写链）、两份用量台账与 sessions.json 全部写盘完成，
     // 避免退出丢尾部数据。
     await this.messageStore.flushAll();
@@ -8975,13 +9381,25 @@ export class SessionManager {
     s.meta.antigravityAccountSlot = slot;
     s.meta.engineSessionId = undefined;
     s.meta.engineSessionCwd = undefined;
+    s.meta.towerRetainFromEngineSessionId = undefined;
     await this.persistMetasNow();
     await this.close(sessionId);
     antigravityAccountPool({ rootDir: join(this.userDataDir, 'antigravity'), cliPath: this.settings.get().antigravityCliPath }).setActiveSlot(slot);
     this.forward(sessionId, { type: 'session.meta', patch: { antigravityAccountSlot: slot, engineSessionId: '', engineSessionCwd: '' } });
   }
 
-  private async buildAdapter(meta: SessionMeta, resumeSessionId?: string, startupFacts?: MessageStartupFacts): Promise<EngineAdapter> {
+  /** 适配器事件 sink 的唯一构造点：捕获 `(sessionId, epoch)`，事件到达时按会话
+   *  当前代比对。不能用「读 s.adapterEpoch」的活引用 —— 那样 dispose 期间旧
+   *  适配器发出的终态会看到**新**世代号而被误收（正是世代闸门要拦的污染）。 */
+  private adapterEventSink(sessionId: string, adapterEpoch: number): (event: EngineEvent) => void {
+    return (event: EngineEvent): void => this.onEngineEvent(sessionId, event, adapterEpoch);
+  }
+
+  /** @param adapterEpoch 构造期捕获的事件世代（见 LiveSession.adapterEpoch）：
+   *  本适配器的 sink 绑定这个号，之后会话只要推进 epoch（close/rehome/suspend/
+   *  CLI 升级/engine-exited），它的任何帧都会在 onEngineEvent 入口被丢弃。 */
+  private async buildAdapter(meta: SessionMeta, resumeSessionId?: string, startupFacts?: MessageStartupFacts, adapterEpoch = 0): Promise<EngineAdapter> {
+    const sink = this.adapterEventSink(meta.id, adapterEpoch);
     const settings = this.settings.get();
     // 引擎级系统提示词（设置-引擎-新会话默认）：claude/omp 走 --append-system-prompt、
     // codex 合并进 developer_instructions；kimi/opencode 无真注入面 → 已随 create()
@@ -9024,13 +9442,13 @@ export class SessionManager {
         permissionMode: meta.permissionMode,
         planMode: meta.planMode,
         resumeSessionId,
+        towerRetainFromSessionId: meta.towerRetainFromEngineSessionId,
         quietResumeFallback,
         // 赛马角色会话无人值守：自动批准权限请求，防死锁（对齐 claude unattended）。
         unattended: this.policyOf(meta).unattended,
         // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
         turnTimeoutMin: settings.engineTurnTimeoutMin,
       };
-      const sink = (event: EngineEvent): void => this.onEngineEvent(meta.id, event);
       // kimi 只有一个通道：KAP（kimi web REST+WS，goal/steer/fork/真实 usage 全原生）。
       // 原 ACP 兜底通道已废弃删除 —— 两条通道背后是两代引擎、会话存储不互通，
       // 跨通道 resume 必丢上下文，且 ACP 的能力面是 KAP 的真子集。
@@ -9107,7 +9525,7 @@ export class SessionManager {
           // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
           turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
-        (event: EngineEvent) => this.onEngineEvent(meta.id, event),
+        sink,
       );
     }
     if (meta.engine === 'opencode') {
@@ -9140,7 +9558,7 @@ export class SessionManager {
         },
         this.opencodeHost,
         this.opencodeHub,
-        (event: EngineEvent) => this.onEngineEvent(meta.id, event),
+        sink,
       );
     }
     if (meta.engine === 'pi') {
@@ -9199,7 +9617,7 @@ export class SessionManager {
           unattended: this.policyOf(meta).unattended,
           turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
-        (event: EngineEvent) => this.onEngineEvent(meta.id, event),
+        sink,
       );
     }
     if (meta.engine === 'omp') {
@@ -9252,7 +9670,7 @@ export class SessionManager {
           // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
           turnTimeoutMin: settings.engineTurnTimeoutMin,
         },
-        (event: EngineEvent) => this.onEngineEvent(meta.id, event),
+        sink,
       );
     }
 
@@ -9271,7 +9689,7 @@ export class SessionManager {
         quietResumeFallback,
         unattended: this.policyOf(meta).unattended,
         turnTimeoutMin: settings.engineTurnTimeoutMin,
-      }, this.dshHost, (event: EngineEvent) => this.onEngineEvent(meta.id, event), this.dshCatalog);
+      }, this.dshHost, sink, this.dshCatalog);
     }
     if (meta.engine === 'antigravity') {
       const cliPath = settings.antigravityCliPath || undefined;
@@ -9301,7 +9719,7 @@ export class SessionManager {
         accountSlot: account.slot,
         credentialIsolated: account.credentialIsolated,
         ...(account.env ? { env: account.env } : {}),
-      }, (event: EngineEvent) => this.onEngineEvent(meta.id, event));
+      }, sink);
     }
     if (meta.engine === 'qoder') {
       const qoderMcpServers = [...acpMcpServers, ...registryAcpServers(mcpEntries, 'qoder')];
@@ -9320,7 +9738,7 @@ export class SessionManager {
         unattended: this.policyOf(meta).unattended,
         turnTimeoutMin: settings.engineTurnTimeoutMin,
         cliPath: settings.qoderCliPath || undefined,
-      }, (event: EngineEvent) => this.onEngineEvent(meta.id, event));
+      }, sink);
     }
     if (meta.engine === 'claude') {
       const toolHint = mcpInjectedToolHint({ browser: !!browserTools, computer: !!computerTools });
@@ -9345,7 +9763,7 @@ export class SessionManager {
         systemPrompt: mergeSystemPrompt(engineSysPrompt, toolHint),
         cliEntry: settings.claudeCliPath || undefined,
         turnTimeoutMin: settings.engineTurnTimeoutMin,
-      }, (event: EngineEvent) => this.onEngineEvent(meta.id, event));
+      }, sink);
     }
     throw new Error(L(`未知引擎: ${meta.engine}`, `Unknown engine: ${meta.engine}`));
   }
@@ -9697,7 +10115,56 @@ export class SessionManager {
     }
   }
 
-  private onEngineEvent(sessionId: string, event: EngineEvent): void {
+  private onEngineEvent(sessionId: string, event: EngineEvent, adapterEpoch?: number): void {
+    // ★ 事件世代闸门（P0-1）。必须在**一切处理之前**（含 background.task 台账、
+    // withSessionTurnId、monitor、fold、forward、notify）：旧代帧的产生者已经
+    // 消亡/被替换，它的终态与增量都不属于当前会话代。
+    //
+    // 为什么必须在入口而不是 monitor / 折叠层：dispose 的 `turn.ended` 会被
+    // messageStore.fold 当正常收尾拼回消息（undo 截断后复活），localListeners
+    // 会让赛马误结算，handleTurnEndedRetry 会给 pi 的 dispose error 重新挂自动
+    // 重试。epoch 不匹配（或 disposeAll 在途）→ 直接丢弃，只留 debug 与计数。
+    if (this.shuttingDown || adapterEpoch !== undefined) {
+      const current = this.sessions.get(sessionId);
+      const stale = adapterEpoch !== undefined && (!current || adapterEpoch !== (current.adapterEpoch ?? 0));
+      if (this.shuttingDown || stale) {
+        this.adapterEpochDrops += 1;
+        const dropCount = (this.adapterEpochDropsSinceWarn.get(sessionId) ?? 0) + 1;
+        this.adapterEpochDropsSinceWarn.set(sessionId, dropCount);
+        // **预期消亡的世代**（detach/retire/close/suspend/engine-exited 已登记）：
+        // dispose 终态与进程残留帧属于正常噪音，只 debug/计数 —— 正常关闭不该刷
+        // WARN。未登记的旧代帧才是真正异常（有活着的旧 sink 在漏），照常 warn。
+        const expectedStale =
+          this.shuttingDown ||
+          (adapterEpoch !== undefined && current?.retiredEpochs?.has(adapterEpoch) === true);
+        const now = Date.now();
+        const lastWarn = this.adapterEpochWarnAt.get(sessionId) ?? 0;
+        // 逐条 debug 只服务现场；分钟级 warn 才是可见信号（旧代泄漏通常是持续
+        // 刷屏，纯 debug 在默认日志级别下等于不可观测）。按会话限流，带窗口计数
+        // 与全局累计，避免一个坏适配器淹没日志。
+        if (!expectedStale && now - lastWarn >= 60_000) {
+          this.adapterEpochWarnAt.set(sessionId, now);
+          this.adapterEpochDropsSinceWarn.set(sessionId, 0);
+          log.warn('session', 'stale engine events dropped', {
+            sessionId,
+            count: dropCount,
+            total: this.adapterEpochDrops,
+            type: event.type,
+            epoch: adapterEpoch,
+            current: current?.adapterEpoch,
+            reason: 'stale-epoch',
+          });
+        }
+        log.debug('session', 'stale engine event dropped', {
+          sessionId,
+          type: event.type,
+          epoch: adapterEpoch,
+          current: current?.adapterEpoch,
+          reason: this.shuttingDown ? 'shutting-down' : expectedStale ? 'retired-epoch' : 'stale-epoch',
+        });
+        return;
+      }
+    }
     // 跨引擎后台任务台账帧（`background.task.*`）：只喂会话级注册表，由其合并/
     // 节流后经 `background.tasks` 全量快照广播。**必须在折叠之前 return** ——
     // 台账帧不产消息、不落盘、不参与回合计时/通知，进 messageStore fold 只会
@@ -9730,6 +10197,7 @@ export class SessionManager {
       return;
     }
     event = this.withSessionTurnId(sessionId, event);
+    this.turnInvariants.observe(sessionId, this.sessions.get(sessionId)?.meta.engine, event);
     this.agyRecovery.observe(sessionId, event);
     // t/s 分母：先按事件流计算 LLM 实际输出耗时，再让 turn.ended 带下去。
     event = this.trackTurnOutputDuration(sessionId, event);
@@ -9768,6 +10236,21 @@ export class SessionManager {
           // 会连带把这笔真实消耗一起抹掉。
           this.flushBackgroundUsage(s.meta.id, s.adapter);
           s.adapter = undefined;
+          // 死适配器换代放在**本事件同步处理链之后**（微任务）：pi/antigravity/
+          // qoder 都是先发 `closed/engine-exited`、再在**同一调用栈**里补发
+          // error + turn.ended —— 那些是崩溃终态（要照常折叠/出错误卡），不是
+          // 旧代残留。微任务恰好是同步 emit 链的边界：此后到达的帧（进程树未
+          // 死透的残留）才按旧代丢弃，不会污染下一次热重启的新代。
+          const epochAtExit = s.adapterEpoch ?? 0;
+          queueMicrotask(() => {
+            // `(?? 0)` 兜底：老会话对象可能没有 adapterEpoch 字段；直接 `undefined + 1`
+            // 会写进 NaN，之后所有 `adapterEpoch !== current` 比较恒真（新代帧被全丢）。
+            if (this.sessions.get(s.meta.id) === s && (s.adapterEpoch ?? 0) === epochAtExit) {
+              // 进程已退出：该代后续残留帧是预期噪音（只 debug/计数）。
+              this.markRetiredEpoch(s, epochAtExit);
+              this.bumpAdapterEpoch(s);
+            }
+          });
           // 适配器正常退出路径会自己发 lost/reset（见 OmpAdapter.handleExit）；
           // 这里再对台账做一次兜底：进程被外部杀掉 / 适配器没来得及收口时，rail
           // 上的活跃任务不可能再等到终态，必须如实标 lost，否则双端永久「后台运行中」。
@@ -10340,24 +10823,18 @@ export class SessionManager {
    *  stopRequested 渲染层账本对应主进程 cancel() 的 userStopped 盖章）。 */
   private foldCtxFor(sessionId: string, event: EngineEvent): FoldCtx {
     const meta = this.sessions.get(sessionId)?.meta;
-    let planMode = meta?.planMode;
-    if (event.type === 'modes.update') {
-      // 折叠需要「事件生效前」的 planMode 判定 plan→build 跳变：meta 分支已先
-      // 更新，用 onEngineEvent 里 stash 的旧值（消费即清）。
-      planMode = this.foldPrevPlanMode.get(sessionId) ?? planMode;
-      this.foldPrevPlanMode.delete(sessionId);
-    }
-    return {
+    const planModeBefore =
+      event.type === 'modes.update' ? this.foldPrevPlanMode.get(sessionId) : undefined;
+    if (event.type === 'modes.update') this.foldPrevPlanMode.delete(sessionId);
+    return buildFoldCtx({
+      event,
       engine: meta?.engine,
-      modelId: meta?.modelId || undefined,
+      modelId: meta?.modelId,
       agentPreset: meta?.agentPreset,
-      planMode,
+      planMode: meta?.planMode,
+      planModeBefore,
       lang: this.settings.get().language === 'en' ? 'en' : 'zh',
-      aborted:
-        event.type === 'turn.ended'
-          ? event.userStopped === true || (event.stopReason !== 'end_turn' && event.stopReason !== 'background')
-          : undefined,
-    };
+    });
   }
 
   /** 显式撤回在途时的 `steer.cancelled` 跟踪键。 */
@@ -10374,7 +10851,7 @@ export class SessionManager {
       if (marker) marker.forwarded = true;
     }
     // 塔的失效信号：**任意 Tower* 工具调用到达即重读快照**（塔每次动作都会重写
-    // `.tower/comms/`，而那个调用我们已经看得见 —— 免费的失效信号，无需文件监听）。
+    // 本对话实例的 comms，而那个调用我们已经看得见 —— 免费的失效信号，无需文件监听）。
     // 刻意在折叠**之前**触发且不阻塞：读盘是异步的，事件流照常走。
     if (isTowerToolEvent(event)) {
       void this.refreshTowerSnapshot(sessionId).catch(() => undefined);
@@ -10947,6 +11424,7 @@ export class SessionManager {
                 : meta.interrupted,
           },
           adapter: undefined,
+          adapterEpoch: 0,
           adapterLastUsedAt: 0,
           bgAlive: 0,
           bgPending: 0,

@@ -91,6 +91,12 @@ describe(`opencode 适配器会话回放（${scenarios.length} 个场景）`, ()
       // 归一化器标识必须与本测试实际调用的一致 —— 防止「场景声明用 A、测试却跑 B」。
       expect(meta.normalizer, `${scenario}/snapshot.json 的 normalizer 与测试不符`).toBe('opencode.onSse');
       expect(meta.description.length, `${scenario} 缺少 description`).toBeGreaterThan(0);
+      // 帧来自仓外 mock provider 真跑（已脱敏），未走 recorder 的通道完整性录制：
+      // 可回放、不得认证。若将来补真机录制，一并改这里与 fixture。
+      expect(meta.source, `${scenario}/snapshot.json 必须标注 source:'legacy-unverified'`).toBe(
+        'legacy-unverified',
+      );
+      expect(meta.protocolGen, `${scenario}/snapshot.json 缺少 protocolGen`).toBe('opencode.sse.v2');
 
       // 夹具事实校验：真帧的 name 只在 started；success 没有 name。
       const frames = readWireFrames(ref).map((f) => f as WireFrame);

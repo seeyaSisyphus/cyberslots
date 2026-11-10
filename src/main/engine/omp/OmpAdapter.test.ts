@@ -15,7 +15,8 @@
  *   · 子代理卡 8 字段抽样 + `<task-result>` 匹配键 = id；task 工具卡工具名取自帧 `toolName`
  *     （**不是** `rawInput.name` 实例名 —— omp ACP 已知坑）；
  *   · 宿主工具桥回合制往返与未注册时的显式 isError；
- *   · 审批 select → `permission.request`（2 档 Approve/Deny）与应答回填；
+ *   · 审批 select → `permission.request`（引擎选项族逐项映射，含 18.14 session 变体）
+ *     与应答原样回填；
  *   · `message_end` 里 `narration:true` 的思考块 → `thinking.promote`（倒序、带 messageId）；
  *   · `prompt_result.error` 的 `retryable`/`code`/`httpStatus` 原样进错误事件。
  */
@@ -699,8 +700,8 @@ describe('OmpAdapter 宿主工具桥（回合制往返）', () => {
 
 // --------------------------------------------------------------------- 审批
 
-describe('OmpAdapter 审批 select → permission.request（2 档）', () => {
-  it('bash/edit/write 三类 title 各自出卡；选项恒 Approve/Deny（正文保真）', () => {
+describe('OmpAdapter 审批 select → permission.request（选项族）', () => {
+  it('bash/edit/write 三类 title 各自出卡；旧两项帧仍 Approve/Deny（正文保真）', () => {
     const { adapter, as, events } = makeAdapter();
     as.handleFrame(bashApprovalSelect('a1', 'echo hi'));
     as.handleFrame(editApprovalSelect('a2', ['a.ts', 'b.ts']));
@@ -729,6 +730,78 @@ describe('OmpAdapter 审批 select → permission.request（2 档）', () => {
       { type: 'extension_ui_response', id: 'a1', value: 'Approve' },
       { type: 'extension_ui_response', id: 'a2', cancelled: true },
     ]);
+    void adapter.dispose();
+  });
+
+  it('18.14 真实三项审批：isQuestion=false、session 变体原样出卡并原样回传', () => {
+    const { adapter, as, events, transport } = makeAdapter();
+    // 真机 18.14.0 形态：审批选项族带 session 变体，绝不是提问卡。
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'a-18-14',
+      method: 'select',
+      title: 'Allow tool: bash\nCommand: echo WIRE_APPROVAL_OK',
+      options: ['Approve', 'Approve Shell for this session', 'Deny'],
+    });
+
+    const cards = permRequests(events);
+    expect(cards).toHaveLength(1);
+    const card = cards[0]!;
+    expect(card.isQuestion).toBe(false);
+    expect(card.options.map((o) => ({ optionId: o.optionId, kind: o.kind }))).toEqual([
+      { optionId: 'Approve', kind: 'allow_once' },
+      { optionId: 'Approve Shell for this session', kind: 'allow_session' },
+      { optionId: 'Deny', kind: 'reject_once' },
+    ]);
+    // session 变体不翻译、不改写：卡片展示的就是引擎原文。
+    expect(card.options[1]!.name).toBe('Approve Shell for this session');
+    expect(card.body).toContain('echo WIRE_APPROVAL_OK');
+
+    adapter.answerPermission('a-18-14', 'Approve Shell for this session');
+    expect(uiResponses(transport)).toEqual([
+      {
+        type: 'extension_ui_response',
+        id: 'a-18-14',
+        value: 'Approve Shell for this session',
+      },
+    ]);
+    expect(events.find((event) => event.type === 'permission.resolved')).toMatchObject({
+      requestId: 'a-18-14',
+      optionId: 'Approve Shell for this session',
+    });
+    void adapter.dispose();
+  });
+
+  it('YOLO / 无人值守自动批准仍回确切 Approve（不选 session 变体、也不出卡）', () => {
+    for (const opts of [{ permissionMode: 'yolo' }, { unattended: true }]) {
+      const { adapter, as, events, transport } = makeAdapter(opts);
+      as.handleFrame({
+        type: 'extension_ui_request',
+        id: 'auto-1',
+        method: 'select',
+        title: 'Allow tool: bash\nCommand: echo hi',
+        options: ['Approve', 'Approve Shell for this session', 'Deny'],
+      });
+      expect(permRequests(events)).toHaveLength(0);
+      expect(uiResponses(transport)).toEqual([
+        { type: 'extension_ui_response', id: 'auto-1', value: 'Approve' },
+      ]);
+      void adapter.dispose();
+    }
+  });
+
+  it('提问选项混入时 fail-closed：仍走提问卡（isQuestion=true），不当审批吞掉', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleFrame({
+      type: 'extension_ui_request',
+      id: 'q-1',
+      method: 'select',
+      title: 'Which shell should I use?',
+      options: ['Approve', 'Deny', 'Other (type your own)'],
+    });
+    const cards = permRequests(events);
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.isQuestion).toBe(true);
     void adapter.dispose();
   });
 });
@@ -1384,5 +1457,98 @@ describe('★ prompt_result 结构化失败字段（retryable / code / httpStatu
     expect(err?.message).toBe('boom');
     expect(err?.code).toBe('omp-prompt-error');
     expect(err !== undefined && 'transient' in err).toBe(false);
+  });
+});
+
+// ------------------------------------------------------- 引擎重试 / dispose 结清顺序
+
+describe('★ 引擎自动重试与 dispose 的结清顺序', () => {
+  const retryEventTypes = (events: EngineEvent[]): string[] =>
+    events
+      .map((event) => event.type)
+      .filter((type) => type === 'turn.retry.recovered' || type === 'turn.retry.exhausted' || type === 'turn.retry.cancelled');
+
+  it('正常回合：recovered 在 turn.ended 之前，且 attempts 取 auto_retry_start', async () => {
+    const { adapter, as, events, transport } = makeAdapter();
+    const pending = adapter.prompt('retry-normal');
+    await flush();
+    const promptId = String(transport.requests.find((request) => request.type === 'prompt')!.id);
+    as.handleFrame({ type: 'auto_retry_start', attempt: 2, maxAttempts: 4, delayMs: 5, errorMessage: 'rate limited' });
+    as.handleFrame(promptResultOk(promptId));
+    await pending;
+
+    const recoveredIndex = events.findIndex((event) => event.type === 'turn.retry.recovered');
+    const endedIndex = events.findIndex((event) => event.type === 'turn.ended');
+    expect(recoveredIndex).toBeGreaterThanOrEqual(0);
+    expect(recoveredIndex).toBeLessThan(endedIndex);
+    expect(events[recoveredIndex]).toMatchObject({ attempts: 2, source: 'engine' });
+    expect(turnEnds(events)[0]!.stopReason).toBe('end_turn');
+    void adapter.dispose();
+  });
+
+  it('error 回合：exhausted 在 turn.ended 之前，attempts ≥ 1', async () => {
+    const { adapter, as, events, transport } = makeAdapter();
+    const pending = adapter.prompt('retry-error');
+    await flush();
+    const promptId = String(transport.requests.find((request) => request.type === 'prompt')!.id);
+    as.handleFrame({ type: 'auto_retry_start', attempt: 3, maxAttempts: 3, delayMs: 5, errorMessage: 'upstream 529' });
+    as.handleFrame(promptResultError(promptId));
+    await pending;
+
+    const exhaustedIndex = events.findIndex((event) => event.type === 'turn.retry.exhausted');
+    const endedIndex = events.findIndex((event) => event.type === 'turn.ended');
+    expect(exhaustedIndex).toBeGreaterThanOrEqual(0);
+    expect(exhaustedIndex).toBeLessThan(endedIndex);
+    expect(events[exhaustedIndex]).toMatchObject({ attempts: 3, source: 'engine' });
+    expect(turnEnds(events)[0]!.stopReason).toBe('error');
+    void adapter.dispose();
+  });
+
+  it('cancelEngineRetry：先发 cancelled 再 abort_retry；清 id 后不重复结算', async () => {
+    const { adapter, as, events, transport } = makeAdapter();
+    const pending = adapter.prompt('retry-cancel');
+    await flush();
+    const promptId = String(transport.requests.find((request) => request.type === 'prompt')!.id);
+    as.handleFrame({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 5, errorMessage: 'rate limited' });
+    // 在 abort_retry 发出那一刻检查：cancelled 必须已经 emit（不能先清 id 再发事件）。
+    const originalRequest = transport.request.bind(transport);
+    let eventsAtAbort: EngineEvent[] | undefined;
+    transport.request = async (command) => {
+      if (command.type === 'abort_retry') eventsAtAbort = events.slice();
+      return originalRequest(command);
+    };
+    await adapter.cancelEngineRetry();
+
+    expect(eventsAtAbort?.some((event) => event.type === 'turn.retry.cancelled')).toBe(true);
+    expect(retryEventTypes(events)).toEqual(['turn.retry.cancelled']);
+    expect(transport.requests.some((request) => request.type === 'abort_retry')).toBe(true);
+    await adapter.cancelEngineRetry(); // 已清 id：no-op，不再发事件
+    expect(retryEventTypes(events)).toEqual(['turn.retry.cancelled']);
+
+    as.handleFrame(promptResultOk(promptId));
+    await pending;
+    expect(retryEventTypes(events)).toEqual(['turn.retry.cancelled']);
+    void adapter.dispose();
+  });
+
+  it('dispose：在途 turn 以 cancelled 结清，重试 cancelled 在 turn.ended 前，prompt resolve', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const pending = adapter.prompt('dispose-retry');
+    const outcome = pending.then(
+      () => 'resolved' as const,
+      () => 'rejected' as const,
+    );
+    await flush();
+    as.handleFrame({ type: 'auto_retry_start', attempt: 2, maxAttempts: 3, delayMs: 5, errorMessage: 'rate limited' });
+    await adapter.dispose();
+
+    await expect(outcome).resolves.toBe('resolved');
+    expect(retryEventTypes(events)).toEqual(['turn.retry.cancelled']);
+    const cancelledRetryIndex = events.findIndex((event) => event.type === 'turn.retry.cancelled');
+    const endedIndex = events.findIndex((event) => event.type === 'turn.ended');
+    expect(cancelledRetryIndex).toBeGreaterThanOrEqual(0);
+    expect(cancelledRetryIndex).toBeLessThan(endedIndex);
+    expect(turnEnds(events)).toHaveLength(1);
+    expect(turnEnds(events)[0]!.stopReason).toBe('cancelled');
   });
 });

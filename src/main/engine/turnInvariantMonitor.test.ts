@@ -1,0 +1,770 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { EngineEvent } from '@shared/types';
+
+const logState = vi.hoisted(() => ({
+  warn: vi.fn(),
+  info: vi.fn(),
+  debug: vi.fn(),
+  error: vi.fn(),
+}));
+const auditState = vi.hoisted(() => ({ record: vi.fn() }));
+
+vi.mock('../log/logger', () => ({ log: logState }));
+vi.mock('./compatAudit', () => ({ compatAudit: auditState }));
+
+import {
+  ALL_INVARIANT_CODES,
+  CI_ONLY_CODES,
+  createInvariantLedger,
+  INVARIANT_CODE_DISPOSITION,
+  INVARIANT_MAX_ACTIVE_RETRIES,
+  INVARIANT_MAX_ACTIVE_TOOLS,
+  INVARIANT_MAX_BACKGROUND_TASKS,
+  INVARIANT_MAX_EVICTED_SESSIONS,
+  INVARIANT_MAX_EVICTED_TOOL_IDS,
+  INVARIANT_MAX_OFFERED_OPTIONS,
+  INVARIANT_MAX_OPEN_TURNS,
+  INVARIANT_MAX_PERMISSION_ANSWERS,
+  INVARIANT_MAX_RETAINED_VIOLATIONS,
+  INVARIANT_MAX_RETIRED_SESSIONS,
+  INVARIANT_MAX_SESSIONS,
+  INVARIANT_MAX_TERMINAL_TOOLS,
+  INVARIANT_RETIRED_TTL_MS,
+  INVARIANT_TURN_WINDOW,
+  RUNTIME_CODES,
+  type TurnInvariantCode,
+} from './turnInvariantLedger';
+import { TurnInvariantMonitor } from './turnInvariantMonitor';
+
+const SESSION = 'invariant-session';
+const ENGINE = 'kimi' as const;
+
+function monitor(): TurnInvariantMonitor {
+  return new TurnInvariantMonitor();
+}
+
+function codes(): string[] {
+  return auditState.record.mock.calls.map((call) => String(call[2]));
+}
+
+function details(): unknown[] {
+  return auditState.record.mock.calls.map((call) => call[3]);
+}
+
+function ended(turnId: number) {
+  return { type: 'turn.ended', turnId, stopReason: 'end_turn' } as const;
+}
+
+/** fail-open 专用：模拟 wire 解码后的畸形帧（编译期 EngineEvent 联合类型表达不了缺字段）。 */
+function malformedEvent(payload: Record<string, unknown>): EngineEvent {
+  return JSON.parse(JSON.stringify(payload));
+}
+
+beforeEach(() => {
+  logState.warn.mockClear();
+  auditState.record.mockClear();
+});
+
+describe('TurnInvariantMonitor（生产侧运行时观测）', () => {
+  it('turn 生命周期：重复 started / before-start / 重复 ended 都留痕', () => {
+    const m = monitor();
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    m.observe(SESSION, ENGINE, { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' });
+    m.observe(SESSION, ENGINE, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    m.observe(SESSION, ENGINE, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+
+    expect(codes()).toEqual([
+      'turn.started.duplicate',
+      'turn.ended.before-start',
+      'turn.ended.duplicate',
+    ]);
+  });
+
+  it('重试链：回合结束未结清、结束后才结清都留痕', () => {
+    const m = monitor();
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    m.observe(SESSION, ENGINE, {
+      type: 'turn.retry.scheduled',
+      turnId: 1,
+      retryId: 'r1',
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 10,
+      nextAt: 0,
+      message: 'rate limited',
+    });
+    m.observe(SESSION, ENGINE, { type: 'turn.ended', turnId: 1, stopReason: 'error' });
+    m.observe(SESSION, ENGINE, { type: 'turn.retry.recovered', turnId: 1, retryId: 'r1' });
+
+    expect(codes()).toEqual([
+      'turn.retry.unsettled-at-turn-end',
+      'turn.retry.settled-after-turn-end',
+    ]);
+  });
+
+  it('工具卡：回合计终仍有前台 in_progress 留痕；background 卡豁免', () => {
+    const m = monitor();
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    m.observe(SESSION, ENGINE, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'fg',
+      toolName: 'bash',
+      toolKind: 'execute',
+      status: 'in_progress',
+    });
+    m.observe(SESSION, ENGINE, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'bg',
+      toolName: 'task',
+      toolKind: 'task',
+      status: 'in_progress',
+      content: { background: true },
+    });
+    m.observe(SESSION, ENGINE, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+
+    expect(codes()).toEqual(['tool.in-progress-at-turn-end']);
+  });
+
+  it('工具终态丢掉开卡的 diff/locations 留痕（同一 code 只记一条审计）', () => {
+    const m = monitor();
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    m.observe(SESSION, ENGINE, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'edit-1',
+      toolName: 'edit',
+      toolKind: 'edit',
+      status: 'in_progress',
+      locations: ['/tmp/a.ts'],
+      content: { diff: { path: '/tmp/a.ts', oldText: 'a', newText: 'b' } },
+    });
+    m.observe(SESSION, ENGINE, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'edit-1',
+      toolName: 'edit',
+      toolKind: 'edit',
+      status: 'completed',
+      content: { text: 'done' },
+    });
+
+    expect(codes()).toEqual(['tool.structure-lost']);
+    expect(details()).toEqual([{ sessionId: SESSION, toolCallId: 'edit-1', field: 'locations' }]);
+    expect(logState.warn).toHaveBeenCalledTimes(1);
+  });
+
+  it('permission.resolved 的选项必须是请求提供过的', () => {
+    const m = monitor();
+    m.observe(SESSION, ENGINE, {
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'req-1',
+      isQuestion: false,
+      title: 'allow?',
+      options: [
+        { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+      ],
+    });
+    m.observe(SESSION, ENGINE, { type: 'permission.resolved', requestId: 'req-1', optionId: 'approve' });
+    m.observe(SESSION, ENGINE, { type: 'permission.resolved', requestId: 'req-1', optionId: 'once' });
+
+    expect(codes()).toEqual(['permission.option-not-offered']);
+  });
+
+  it('reset/forget 的 after-close 属 ci-only：不进 compatAudit；reset 后新代正常观测', () => {
+    const m = monitor();
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    m.reset(SESSION);
+    // close→wake 的新代 pre-turn 帧（早于 turn.started）：必须正常建 state。
+    m.observe(SESSION, ENGINE, { type: 'session.status', status: 'starting' });
+    m.observe(SESSION, ENGINE, { type: 'models.update', current: 'm1', available: ['m1'] });
+    m.observe(SESSION, ENGINE, {
+      type: 'permission.request',
+      turnId: 0,
+      requestId: 'pre-turn',
+      isQuestion: false,
+      title: 'pre-turn',
+      options: [],
+    });
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 2 });
+    m.observe(SESSION, ENGINE, { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' });
+
+    m.forget(SESSION);
+    m.observe(SESSION, ENGINE, { type: 'text.delta', turnId: 2, text: 'late after delete' });
+
+    expect(codes()).toEqual([]);
+    expect(logState.warn).not.toHaveBeenCalled();
+  });
+
+  it('reset 后同 sessionId 按全新状态处理（重复 started 不误报）', () => {
+    const m = monitor();
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    m.reset(SESSION);
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    expect(codes()).toEqual([]);
+  });
+
+  it('forget 后同 sessionId 按全新状态处理', () => {
+    const m = monitor();
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    m.forget(SESSION);
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    expect(codes()).toEqual([]);
+  });
+});
+
+describe('TurnInvariantMonitor（runtime / ci-only 分流）', () => {
+  it('ci-only 规则（重复 background settle）不进 compatAudit', () => {
+    const m = monitor();
+    m.observe(SESSION, ENGINE, {
+      type: 'background.task.settled',
+      taskId: 't1',
+      status: 'completed',
+    });
+    m.observe(SESSION, ENGINE, {
+      type: 'background.task.settled',
+      taskId: 't1',
+      status: 'completed',
+    });
+
+    expect(codes()).toEqual([]);
+    expect(logState.warn).not.toHaveBeenCalled();
+  });
+
+  it('规则码完整分区：RUNTIME ∪ CI_ONLY === ALL 且交集为空', () => {
+    const all = new Set(ALL_INVARIANT_CODES);
+    const union = new Set<TurnInvariantCode>([...RUNTIME_CODES, ...CI_ONLY_CODES]);
+    expect(union).toEqual(all);
+    expect([...RUNTIME_CODES].filter((code) => CI_ONLY_CODES.has(code))).toEqual([]);
+    expect(all.size).toBe(RUNTIME_CODES.size + CI_ONLY_CODES.size);
+    // 显式全量清单：新规则漏登记或误删都会在这里红，而不是被派生集合自洽掩盖。
+    expect([...ALL_INVARIANT_CODES].sort()).toEqual(
+      [
+        'background.status.active-at-finalize',
+        'background.status.negative',
+        'background.task.open-at-finalize',
+        'background.task.settled-duplicate',
+        'event.after-close',
+        'event.after-seal',
+        'permission.answer.unresolved-at-finalize',
+        'permission.option-not-offered',
+        'permission.resolved.answer-mismatch',
+        'tool.in-progress-at-turn-end',
+        'tool.structure-lost',
+        'turn.ended.before-start',
+        'turn.ended.duplicate',
+        'turn.ended.stale',
+        'turn.open-at-finalize',
+        'turn.retry.active-at-finalize',
+        'turn.retry.settled-after-turn-end',
+        'turn.retry.unsettled-at-turn-end',
+        'turn.started.duplicate',
+      ].sort(),
+    );
+    for (const code of ALL_INVARIANT_CODES) {
+      expect(INVARIANT_CODE_DISPOSITION[code]).toBe(
+        RUNTIME_CODES.has(code) ? 'runtime' : 'ci-only',
+      );
+    }
+  });
+
+  it('CI_ONLY 的 finalize / background-close 规则不进 compatAudit', () => {
+    for (const code of CI_ONLY_CODES) {
+      expect(RUNTIME_CODES.has(code)).toBe(false);
+    }
+    const m = monitor();
+    // 可达的 ci-only 规则：重复后台结算 + forget 后的迟到帧。
+    m.observe(SESSION, ENGINE, {
+      type: 'background.task.settled',
+      taskId: 't1',
+      status: 'completed',
+    });
+    m.observe(SESSION, ENGINE, {
+      type: 'background.task.settled',
+      taskId: 't1',
+      status: 'completed',
+    });
+    m.forget(SESSION);
+    m.observe(SESSION, ENGINE, { type: 'text.delta', turnId: 1, text: 'late' });
+    expect(codes()).toEqual([]);
+    expect(logState.warn).not.toHaveBeenCalled();
+  });
+
+  it('runtime 规则按 code 聚合：首条 warn + 同 code 计数汇总', () => {
+    const m = monitor();
+    for (let i = 0; i < 3; i += 1) {
+      m.observe(SESSION, ENGINE, {
+        type: 'background.status',
+        change: 'started',
+        alive: -1,
+        pending: 0,
+      });
+    }
+
+    expect(codes()).toEqual(['background.status.negative']);
+    expect(logState.warn).toHaveBeenCalledTimes(1);
+
+    const violations: string[] = [];
+    const ledger = createInvariantLedger({
+      dedupeByCode: true,
+      retainViolations: false,
+      onViolation: (violation) => violations.push(violation.code),
+    });
+    for (let i = 0; i < 3; i += 1) {
+      ledger.observe(SESSION, {
+        type: 'background.status',
+        change: 'started',
+        alive: -1,
+        pending: 0,
+      });
+    }
+    const stats = ledger.stats(SESSION);
+    expect(violations).toEqual(['background.status.negative']);
+    expect(stats.reported).toBe(1);
+    expect(stats.reportedOccurrences).toBe(3);
+  });
+
+  it('正向控制：真实 protocol-mismatch 能命中审计过滤器（负断言非恒真）', () => {
+    const m = monitor();
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+
+    expect(auditState.record).toHaveBeenCalledTimes(1);
+    expect(auditState.record).toHaveBeenCalledWith(
+      ENGINE,
+      'protocol-mismatch',
+      'turn.started.duplicate',
+      { sessionId: SESSION, turnId: 1 },
+    );
+    expect(codes()).toEqual(['turn.started.duplicate']);
+    // 审计 helper 的过滤器还要求 code ∈ INVARIANT_CODES：这条正向控制同时钉住该集合。
+    expect(ALL_INVARIANT_CODES.has('turn.started.duplicate')).toBe(true);
+  });
+
+  it('reset 清状态与违例且不留 tombstone；forget 才让迟到帧记 after-close', () => {
+    const ledger = createInvariantLedger();
+    ledger.observe(SESSION, { type: 'turn.started', turnId: 1 });
+    ledger.observe(SESSION, { type: 'turn.started', turnId: 1 });
+    expect(ledger.violations(SESSION).map((violation) => violation.code)).toEqual([
+      'turn.started.duplicate',
+    ]);
+
+    ledger.reset(SESSION);
+    expect(ledger.violations(SESSION)).toEqual([]);
+    expect(ledger.stats().retainedViolations).toBe(0);
+    ledger.observe(SESSION, { type: 'session.status', status: 'starting' });
+    ledger.observe(SESSION, { type: 'models.update', current: 'm1', available: ['m1'] });
+    ledger.observe(SESSION, {
+      type: 'permission.request',
+      turnId: 0,
+      requestId: 'pre-turn',
+      isQuestion: false,
+      title: 'pre-turn',
+      options: [],
+    });
+    ledger.observe(SESSION, { type: 'text.delta', turnId: 2, text: 'after reset' });
+    expect(ledger.violations(SESSION)).toEqual([]);
+    expect(ledger.stats(SESSION).sessions).toBe(1);
+    expect(ledger.stats(SESSION).offeredOptions).toBe(1);
+    expect(ledger.stats().retired).toBe(0);
+
+    ledger.forget(SESSION);
+    expect(ledger.stats().retired).toBe(1);
+    ledger.observe(SESSION, { type: 'text.delta', turnId: 2, text: 'after delete' });
+    expect(ledger.violations(SESSION).map((violation) => violation.code)).toEqual([
+      'event.after-close',
+    ]);
+  });
+});
+
+describe('TurnInvariantLedger（有界与语义细节）', () => {
+  it('200 turns → openTurns 128，recentStarted/recentEnded 64', () => {
+    const ledger = createInvariantLedger();
+    for (let turnId = 1; turnId <= 200; turnId += 1) {
+      ledger.observe(SESSION, { type: 'turn.started', turnId });
+    }
+    let stats = ledger.stats(SESSION);
+    expect(stats.openTurns).toBe(INVARIANT_MAX_OPEN_TURNS);
+    expect(stats.recentStarted).toBe(INVARIANT_TURN_WINDOW);
+
+    for (let turnId = 1; turnId <= 200; turnId += 1) {
+      ledger.observe(SESSION, ended(turnId));
+    }
+    stats = ledger.stats(SESSION);
+    expect(stats.openTurns).toBe(0);
+    expect(stats.recentEnded).toBe(INVARIANT_TURN_WINDOW);
+  });
+
+  it('400 工具 → terminalTools 256；活跃工具 512 且回合结束清掉前台 in_progress', () => {
+    const ledger = createInvariantLedger();
+    for (let i = 0; i < 400; i += 1) {
+      ledger.observe(SESSION, {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: `t${i}`,
+        status: 'in_progress',
+      });
+      ledger.observe(SESSION, {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: `t${i}`,
+        status: 'completed',
+      });
+    }
+    expect(ledger.stats(SESSION).activeTools).toBe(0);
+    expect(ledger.stats(SESSION).terminalTools).toBe(INVARIANT_MAX_TERMINAL_TOOLS);
+
+    const active = createInvariantLedger({ retainViolations: false });
+    active.observe(SESSION, { type: 'turn.started', turnId: 1 });
+    for (let i = 0; i < 600; i += 1) {
+      active.observe(SESSION, {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: `a${i}`,
+        status: 'in_progress',
+      });
+    }
+    expect(active.stats(SESSION).activeTools).toBe(INVARIANT_MAX_ACTIVE_TOOLS);
+    active.observe(SESSION, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'bg',
+      status: 'in_progress',
+      content: { background: true },
+    });
+    active.observe(SESSION, ended(1));
+    expect(active.stats(SESSION).activeTools).toBe(1);
+  });
+
+  it('200 请求/应答 → offeredOptions / permissionAnswers 64', () => {
+    const ledger = createInvariantLedger();
+    for (let i = 0; i < 200; i += 1) {
+      ledger.observe(SESSION, {
+        type: 'permission.request',
+        turnId: 1,
+        requestId: `req-${i}`,
+        isQuestion: false,
+        title: 'q',
+        options: [{ optionId: 'a', name: 'A', kind: 'allow_once' }],
+      });
+    }
+    expect(ledger.stats(SESSION).offeredOptions).toBe(INVARIANT_MAX_OFFERED_OPTIONS);
+
+    for (let i = 0; i < 200; i += 1) {
+      ledger.notePermissionAnswer(SESSION, `answer-${i}`, 'a');
+    }
+    expect(ledger.stats(SESSION).permissionAnswers).toBe(INVARIANT_MAX_PERMISSION_ANSWERS);
+  });
+
+  it('100 会话 → state 64；400 会话 → 驱逐 tombstone 256', () => {
+    const hundred = createInvariantLedger();
+    for (let i = 0; i < 100; i += 1) {
+      hundred.observe(`session-${i}`, { type: 'turn.started', turnId: 1 });
+    }
+    expect(hundred.stats().sessions).toBe(INVARIANT_MAX_SESSIONS);
+    expect(hundred.stats().evictedSessions).toBe(100 - INVARIANT_MAX_SESSIONS);
+
+    const fourHundred = createInvariantLedger();
+    for (let i = 0; i < 400; i += 1) {
+      fourHundred.observe(`bulk-${i}`, { type: 'turn.started', turnId: 1 });
+    }
+    expect(fourHundred.stats().sessions).toBe(INVARIANT_MAX_SESSIONS);
+    expect(fourHundred.stats().evictedSessions).toBe(INVARIANT_MAX_EVICTED_SESSIONS);
+  });
+
+  it('活跃重试 / 已结算后台任务 / 保留违例均有精确上限', () => {
+    const retries = createInvariantLedger();
+    for (let i = 0; i < 200; i += 1) {
+      retries.observe(SESSION, {
+        type: 'turn.retry.scheduled',
+        turnId: 1,
+        retryId: `r${i}`,
+        attempt: 1,
+        maxAttempts: 3,
+        delayMs: 1,
+        nextAt: 2,
+        message: 'rate limited',
+      });
+    }
+    expect(retries.stats(SESSION).activeRetries).toBe(INVARIANT_MAX_ACTIVE_RETRIES);
+
+    const settled = createInvariantLedger();
+    for (let i = 0; i < 1_000; i += 1) {
+      settled.observe(SESSION, {
+        type: 'background.task.settled',
+        taskId: `task-${i}`,
+        status: 'completed',
+      });
+    }
+    expect(settled.stats(SESSION).settledTaskIds).toBe(INVARIANT_MAX_BACKGROUND_TASKS);
+
+    const retained = createInvariantLedger();
+    for (let turnId = 1; turnId <= 2_500; turnId += 1) {
+      retained.observe(SESSION, ended(turnId));
+    }
+    const stats = retained.stats();
+    expect(stats.retainedViolations).toBe(INVARIANT_MAX_RETAINED_VIOLATIONS);
+    expect(stats.droppedViolations).toBe(500);
+    expect(retained.violations(SESSION)).toHaveLength(INVARIANT_MAX_RETAINED_VIOLATIONS);
+  });
+
+  it('retired / 驱逐 tombstone 工具 id 均有精确上限', () => {
+    expect(INVARIANT_MAX_RETIRED_SESSIONS).toBe(64);
+    expect(INVARIANT_MAX_EVICTED_TOOL_IDS).toBe(64);
+    expect(INVARIANT_MAX_EVICTED_TOOL_IDS).toBeLessThan(INVARIANT_MAX_ACTIVE_TOOLS);
+
+    const retired = createInvariantLedger();
+    const forgotten = INVARIANT_MAX_RETIRED_SESSIONS + 36;
+    for (let i = 0; i < forgotten; i += 1) retired.forget(`retired-${i}`);
+    expect(retired.stats().retired).toBe(INVARIANT_MAX_RETIRED_SESSIONS);
+    // 最老的 tombstone 已被挤出：迟到帧不再记 after-close（按未知会话重新建 state）。
+    retired.observe('retired-0', { type: 'text.delta', turnId: 1, text: 'late' });
+    expect(retired.violations('retired-0')).toEqual([]);
+    // 最新的 tombstone 仍在：迟到帧必须留证。
+    retired.observe(`retired-${forgotten - 1}`, {
+      type: 'text.delta',
+      turnId: 1,
+      text: 'late',
+    });
+    expect(
+      retired.violations(`retired-${forgotten - 1}`).map((violation) => violation.code),
+    ).toEqual(['event.after-close']);
+
+    const evicted = createInvariantLedger();
+    evicted.observe(SESSION, { type: 'turn.started', turnId: 1 });
+    const toolCount = INVARIANT_MAX_EVICTED_TOOL_IDS + 36;
+    for (let i = 0; i < toolCount; i += 1) {
+      evicted.observe(SESSION, {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: `t${i}`,
+        status: 'in_progress',
+      });
+    }
+    // 灌满会话表会让最老的 SESSION 被驱逐；tombstone 只保留最后 N 个工具 id。
+    for (let i = 0; i < INVARIANT_MAX_SESSIONS; i += 1) {
+      evicted.observe(`other-${i}`, { type: 'turn.started', turnId: 1 });
+    }
+    expect(evicted.stats(SESSION).sessions).toBe(0);
+
+    // tombstone 不对外暴露（只影响内存占用）；这里读内部 Map 钉住上限，
+    // 避免为了测试给生产 ledger 增加公开面。
+    const tombstones = Reflect.get(evicted, 'evicted');
+    expect(tombstones).toBeInstanceOf(Map);
+    if (!(tombstones instanceof Map)) throw new Error('ledger.evicted 不是 Map');
+    const compact = tombstones.get(SESSION);
+    expect(compact).toBeDefined();
+    const activeToolIds = Reflect.get(compact, 'activeToolIds');
+    expect(activeToolIds).toBeInstanceOf(Set);
+    if (!(activeToolIds instanceof Set)) throw new Error('tombstone.activeToolIds 不是 Set');
+    expect(activeToolIds.size).toBe(INVARIANT_MAX_EVICTED_TOOL_IDS);
+    expect(activeToolIds.has('t0')).toBe(false);
+    expect(activeToolIds.has(`t${toolCount - 1}`)).toBe(true);
+  });
+
+  it('retired tombstone 按注入时钟精确过期', () => {
+    let now = 10_000;
+    const ledger = createInvariantLedger({ now: () => now });
+    ledger.observe(SESSION, { type: 'turn.started', turnId: 1 });
+    ledger.forget(SESSION);
+
+    ledger.observe(SESSION, { type: 'text.delta', turnId: 1, text: 'within ttl' });
+    now += INVARIANT_RETIRED_TTL_MS;
+    ledger.observe(SESSION, { type: 'text.delta', turnId: 1, text: 'at ttl' });
+    now += 1;
+    ledger.observe(SESSION, { type: 'text.delta', turnId: 1, text: 'after ttl' });
+
+    expect(ledger.violations(SESSION).map((violation) => violation.code)).toEqual([
+      'event.after-close',
+      'event.after-close',
+    ]);
+    expect(ledger.stats(SESSION).sessions).toBe(1);
+  });
+
+  it('驱逐 200 个活跃会话后，迟到终态归 stale/duplicate 而非 before-start', () => {
+    const ledger = createInvariantLedger();
+    for (let i = 0; i < 200; i += 1) {
+      ledger.observe(`active-${i}`, { type: 'turn.started', turnId: 1 });
+    }
+    expect(ledger.stats().sessions).toBe(INVARIANT_MAX_SESSIONS);
+    expect(ledger.stats('active-0').sessions).toBe(0);
+
+    ledger.observe('active-0', ended(1));
+    ledger.observe('active-0', ended(1));
+    const codes = ledger.violations('active-0').map((violation) => violation.code);
+    expect(codes).toEqual(['turn.ended.stale', 'turn.ended.duplicate']);
+    expect(codes).not.toContain('turn.ended.before-start');
+  });
+
+  it('驱逐活跃会话后迟到工具终态不外报结构丢失，也不重建 state', () => {
+    const ledger = createInvariantLedger();
+    ledger.observe(SESSION, { type: 'turn.started', turnId: 1 });
+    ledger.observe(SESSION, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'edit-1',
+      status: 'in_progress',
+      locations: ['/tmp/a.ts'],
+      content: { diff: { path: '/tmp/a.ts', oldText: 'a', newText: 'b' } },
+    });
+    for (let i = 0; i < INVARIANT_MAX_SESSIONS + 8; i += 1) {
+      ledger.observe(`other-${i}`, { type: 'turn.started', turnId: 1 });
+    }
+    expect(ledger.stats(SESSION).sessions).toBe(0);
+
+    ledger.observe(SESSION, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'edit-1',
+      status: 'completed',
+      content: { text: 'done' },
+    });
+    expect(ledger.violations(SESSION)).toEqual([]);
+    expect(ledger.stats(SESSION).sessions).toBe(0);
+  });
+
+  it('会话 LRU 优先驱逐已闭合/静默会话（即使它是最新插入的）', () => {
+    const ledger = createInvariantLedger();
+    for (let i = 0; i < INVARIANT_MAX_SESSIONS; i += 1) {
+      ledger.observe(`quiet-${i}`, { type: 'turn.started', turnId: 1 });
+    }
+    // 只闭合**最新**插入的 quiet-63：若驱逐退化为「最老优先」，被赶走的是 quiet-0，
+    // 本用例会红。这样才真正证明「优先驱逐闭合/静默」，而不是碰巧和 LRU 同向。
+    ledger.observe(`quiet-${INVARIANT_MAX_SESSIONS - 1}`, ended(1));
+    ledger.observe('new-session', { type: 'turn.started', turnId: 1 });
+
+    expect(ledger.stats().sessions).toBe(INVARIANT_MAX_SESSIONS);
+    expect(ledger.stats().evictedSessions).toBe(1);
+    expect(ledger.stats(`quiet-${INVARIANT_MAX_SESSIONS - 1}`).sessions).toBe(0);
+    expect(ledger.stats('quiet-0').sessions).toBe(1);
+    expect(ledger.stats(`quiet-${INVARIANT_MAX_SESSIONS - 2}`).sessions).toBe(1);
+    expect(ledger.stats('new-session').sessions).toBe(1);
+  });
+
+  it('畸形帧 fail-open：permission.options / background.snapshot 不抛且计 monitor.error', () => {
+    const ledger = createInvariantLedger();
+    const malformedPermission = malformedEvent({
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'bad-permission',
+      isQuestion: false,
+      title: 'bad',
+    });
+    const malformedSnapshot = malformedEvent({
+      type: 'background.tasks',
+      snapshot: {},
+    });
+
+    expect(() => ledger.observe(SESSION, malformedPermission)).not.toThrow();
+    expect(() => ledger.observe(SESSION, malformedSnapshot)).not.toThrow();
+    expect(ledger.stats().monitorErrors).toBe(2);
+
+    ledger.observe(SESSION, { type: 'turn.started', turnId: 1 });
+    expect(ledger.stats(SESSION).openTurns).toBe(1);
+
+    const m = monitor();
+    expect(() => m.observe(SESSION, ENGINE, malformedPermission)).not.toThrow();
+    expect(() => m.observe(SESSION, ENGINE, malformedSnapshot)).not.toThrow();
+    expect(codes()).toEqual([]);
+  });
+
+  it('background 粘性：后续帧省略 background 仍按后台卡豁免', () => {
+    const m = monitor();
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    m.observe(SESSION, ENGINE, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'bg',
+      toolName: 'task',
+      toolKind: 'task',
+      status: 'in_progress',
+      content: { background: true },
+    });
+    m.observe(SESSION, ENGINE, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'bg',
+      toolName: 'task',
+      toolKind: 'task',
+      status: 'in_progress',
+    });
+    m.observe(SESSION, ENGINE, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+
+    expect(codes()).toEqual([]);
+  });
+
+  it('复合重试键：同名 retryId 分属不同回合，结清一回合不抹掉另一回合', () => {
+    const m = monitor();
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    m.observe(SESSION, ENGINE, {
+      type: 'turn.retry.scheduled',
+      turnId: 1,
+      retryId: 'r1',
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 10,
+      nextAt: 0,
+      message: 'rate limited',
+    });
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 2 });
+    m.observe(SESSION, ENGINE, {
+      type: 'turn.retry.scheduled',
+      turnId: 2,
+      retryId: 'r1',
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 10,
+      nextAt: 0,
+      message: 'rate limited',
+    });
+    m.observe(SESSION, ENGINE, { type: 'turn.retry.recovered', turnId: 2, retryId: 'r1' });
+    m.observe(SESSION, ENGINE, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+
+    expect(codes()).toEqual(['turn.retry.unsettled-at-turn-end']);
+  });
+
+  it('窗口外的迟到终态记 turn.ended.stale，不误判 before-start', () => {
+    const m = monitor();
+    for (let turnId = 1; turnId <= 100; turnId += 1) {
+      m.observe(SESSION, ENGINE, { type: 'turn.started', turnId });
+    }
+    for (let turnId = 1; turnId <= 100; turnId += 1) {
+      m.observe(SESSION, ENGINE, ended(turnId));
+    }
+    m.observe(SESSION, ENGINE, ended(1));
+    m.observe(SESSION, ENGINE, ended(101));
+
+    expect(codes()).toEqual(['turn.ended.stale', 'turn.ended.before-start']);
+  });
+
+  it('permission 多选逐项校验 optionId 是否提供过', () => {
+    const ledger = createInvariantLedger();
+    ledger.observe(SESSION, {
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'q1',
+      isQuestion: false,
+      title: 'choose',
+      options: [
+        { optionId: 'a', name: 'A', kind: 'allow_once' },
+        { optionId: 'b', name: 'B', kind: 'allow_once' },
+      ],
+    });
+    ledger.observe(SESSION, {
+      type: 'permission.resolved',
+      requestId: 'q1',
+      optionId: ['a', 'z'],
+    });
+
+    const violations = ledger.violations(SESSION);
+    expect(violations.map((violation) => violation.code)).toEqual([
+      'permission.option-not-offered',
+    ]);
+    expect(violations[0]?.detail).toMatchObject({ requestId: 'q1', optionId: 'z' });
+  });
+});

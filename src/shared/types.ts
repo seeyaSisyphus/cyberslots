@@ -434,6 +434,8 @@ export interface SessionMeta {
   engine: EngineId;
   /** Engine-native id: ACP sessionId / codex threadId. */
   engineSessionId?: string;
+  /** undo 前最后一个引擎会话 id，仅用于同一应用对话的塔保活；fork 不使用。 */
+  towerRetainFromEngineSessionId?: string;
   /** engineSessionId 建立时的 cwd（仅 cwd 绑死会话存储的引擎维护：dsh/omp/opencode）。
    *  与 meta.cwd 失配 = 会话已被合流回源/迁移换目录，resume 必败应跳过重开。 */
   engineSessionCwd?: string;
@@ -931,7 +933,7 @@ export interface WorkflowAgentTranscript {
  */
 export interface TowerSnapshot {
   /** 读取状态。ok = 有数据；其余为降级原因（UI 据此给不同文案）。 */
-  status: 'ok' | 'not-initialized' | 'owned-by-other-session' | 'version-mismatch' | 'malformed' | 'unreadable';
+  status: 'ok' | 'not-initialized' | 'unowned-legacy' | 'owned-by-other-session' | 'version-mismatch' | 'malformed' | 'unreadable';
   /** 基准分支（所有 mission 从这里 fork 并 merge 回去）。status !== 'ok' 时缺席。 */
   base?: string;
   /** `'branch'` | `'pr'` | 未知字符串 —— 按未知枚举处理（源码里 'pr' 无写入方）。 */
@@ -1018,7 +1020,7 @@ export interface TowerInboxView {
   /** 读取是否成功。false 时 `messages` 恒空，按 `reason` 给文案。 */
   ok: boolean;
   /** 失败原因（`ok: true` 时缺席）。
-   *  · `not-initialized` —— 该仓库还没开过塔（没有 inbox 目录）。
+   *  · `not-initialized` —— 当前对话没有塔（含尚无引擎会话身份、其他对话的塔不可见）。
    *  · `unreadable`      —— 目录存在但读不动（权限/磁盘）。**绝不与「没有消息」
    *    混为一谈**：谎报空收件箱会让用户以为塔什么都没收到。 */
   reason?: 'not-initialized' | 'unreadable';
@@ -2454,8 +2456,7 @@ export type EngineEvent =
   /** 引擎原生 swarm 模式状态（kimi KAP；开关回声与引擎自发退出同源）。 */
   | { type: 'swarm.update'; active: boolean }
   /** 引擎原生塔模式状态（kimi KAP；开关回声与引擎自发退出同源）。
-   *  塔是**工作区级单例**（一个 repo 一个塔，归属记在 .tower/comms/state.json 的
-   *  sessionId），故「另一会话已持有」是高频失败态 —— 见 setTower 的错误分流。 */
+   *  塔按引擎对话隔离，fork 与切引擎不迁移塔；实例状态错主时按异常归属分流。 */
   | { type: 'tower.update'; active: boolean }
   /** 塔的实时成员台账（kimi 适配器按 `subagent.spawned/…` 生命周期维护）。
    *  **这是「N 在跑」的唯一真源** —— 不用卡标题字面量判（标题经主进程 `L()`
@@ -3255,6 +3256,9 @@ export interface EngineCliVersionInfo {
   /** 该形态支持「可续传直连下载」（原生单 exe + 目标版本已知 + 官方 release
    *  提供 size/digest）。仅用于 UI 提示；真正走哪条通道由主进程按实测速度决定。 */
   resumable?: boolean;
+  /** 目标版本是否在认证清单内（`@shared/engineCertification`）。
+   *  undefined = 该引擎尚未建立认证体系，不展示认证标记。 */
+  certified?: boolean;
 }
 
 /** 升级计划（确认弹窗展示用）。真正执行时主进程会重新解析一遍 ——
@@ -3273,6 +3277,8 @@ export interface EngineCliUpdatePlan {
   packageRoot?: string;
   /** 将执行的命令（仅展示）。 */
   command: string;
+  /** 目标版本是否已认证（false 时一键升级默认拒绝，需 `allowUncertified`）。 */
+  certified?: boolean;
 }
 
 /** 引擎 CLI 升级的阶段（主 → 渲染的进度推送用）。 */
@@ -3332,7 +3338,8 @@ export interface EngineCliUpdateResult {
     | 'version-unchanged'
     | 'updater-timeout'
     | 'download-failed'
-    | 'cancelled';
+    | 'cancelled'
+    | 'uncertified';
   /** 失败详情（npm/更新器输出末尾若干行，或主进程已本地化的原因）。 */
   message?: string;
   /** 已入队等空闲（引擎忙）。UI 显示「N 个对话结束后自动升级」并给取消入口。 */
@@ -3345,6 +3352,10 @@ export interface EngineCliUpdateResult {
   partialBytes?: number;
   /** 资产总字节数（失败时）。 */
   totalBytes?: number;
+  /** 破坏性失败后已自动回滚到升级前的版本。 */
+  rolledBack?: boolean;
+  /** 自动回滚未能完成的原因（原失败 `code`/`message` 仍保留）。 */
+  rollbackError?: string;
 }
 
 /** 「引擎版本」Section 的整表快照。 */

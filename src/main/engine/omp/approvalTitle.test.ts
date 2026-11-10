@@ -17,6 +17,7 @@ import {
   TOOL_APPROVAL_OPTIONS,
   TOOL_APPROVAL_APPROVE,
   hasExactApprovalOptions,
+  isToolApprovalOptions,
   isToolApprovalTitle,
   parseToolApprovalTitle,
 } from './approvalTitle';
@@ -111,6 +112,37 @@ describe('omp 审批 title 解析', () => {
     expect(hasExactApprovalOptions(['Red', 'Green', 'Other (type your own)'])).toBe(false);
     expect(hasExactApprovalOptions(undefined)).toBe(false);
     expect(TOOL_APPROVAL_OPTIONS).toEqual([TOOL_APPROVAL_APPROVE, TOOL_APPROVAL_DENY]);
+  });
+
+  it('isToolApprovalOptions：18.14 真实三项帧（含 session 变体）是审批', () => {
+    // 用户核实样本：Approve / Approve Shell for this session / Deny。
+    expect(isToolApprovalOptions(['Approve', 'Approve Shell for this session', 'Deny'])).toBe(true);
+    // 本机真机复录实际形态（工具名进入变体）：Approve bash for this session。
+    expect(isToolApprovalOptions(['Approve', 'Approve bash for this session', 'Deny'])).toBe(true);
+    // 旧基线两项仍成立；顺序不参与判定（含确切 Approve 与 Deny 即可）。
+    expect(isToolApprovalOptions(['Approve', 'Deny'])).toBe(true);
+    expect(isToolApprovalOptions(['Deny', 'Approve'])).toBe(true);
+  });
+
+  it('isToolApprovalOptions：提问选项混入 → 不是审批（`Other (type your own)` 必须 fail-closed）', () => {
+    expect(isToolApprovalOptions(['Approve', 'Deny', 'Other (type your own)'])).toBe(false);
+    expect(isToolApprovalOptions(['Approve', 'Always', 'Deny'])).toBe(false);
+    expect(isToolApprovalOptions(['Approve', 'Deny', 'approve shell for this session'])).toBe(false);
+    expect(isToolApprovalOptions(['Approve', 'Deny', 'Approve '])).toBe(false);
+  });
+
+  it('isToolApprovalOptions：非数组/非字符串/空项/缺 Approve 或 Deny 一律不通过', () => {
+    expect(isToolApprovalOptions(undefined)).toBe(false);
+    expect(isToolApprovalOptions(null)).toBe(false);
+    expect(isToolApprovalOptions('Approve')).toBe(false);
+    expect(isToolApprovalOptions([])).toBe(false);
+    expect(isToolApprovalOptions(['Approve'])).toBe(false);
+    expect(isToolApprovalOptions(['Deny'])).toBe(false);
+    expect(isToolApprovalOptions(['Approve', 'Deny', 42])).toBe(false);
+    expect(isToolApprovalOptions(['Approve', 'Deny', null])).toBe(false);
+    expect(isToolApprovalOptions(['Approve', 'Deny', ''])).toBe(false);
+    expect(isToolApprovalOptions(['Approve', 'Deny', '   '])).toBe(false);
+    expect(isToolApprovalOptions([{ text: 'Approve' }, 'Deny'])).toBe(false);
   });
 
   it('isToolApprovalTitle 只看首行前缀', () => {

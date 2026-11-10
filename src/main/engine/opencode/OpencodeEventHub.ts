@@ -65,6 +65,100 @@ export function sessionIdOf(evt: OpencodeSseEvent): string | undefined {
   return typeof v === 'string' && v ? v : undefined;
 }
 
+/**
+ * 去重台账上限（每个 directory 一份）：
+ *   · durable 按 `aggregateID + version + seq` 三元组精确记账；
+ *   · 无有效 durable 的事件按 `id` 记账。
+ * 两张表都是有界 LRU，超过上限淘汰最久未使用的键。
+ */
+export const MAX_DEDUP_DURABLE_KEYS = 8192;
+export const MAX_DEDUP_EVENT_IDS = 4096;
+
+const DEDUP_KEY_SEP = '\u0000';
+
+/**
+ * durable 判重键：`aggregateID\0version\0seq`。
+ *
+ * **不能按 aggregate 记高水位**：真实 opencode v2.2.6 的 `durable.version` 是
+ * schema 代际常量、`seq` 是 aggregate 序列，两者拼成的坐标才是事件身份。
+ * 高水位会把 `(agg,V2,10) → (agg,V1,1) 重放` 之后的记账改写成 V1，于是
+ * `(agg,V2,10)` 再来一次会被当成新坐标放行。精确元组只认「这个坐标投递过」，
+ * 旧代际重放不会反写新代际的记账。
+ *
+ * 字段缺失/非法（空 aggregateID、非整数或负的 seq/version）→ 返回 undefined，
+ * 由调用方回落到 `id` 判重。
+ */
+function durableKey(evt: OpencodeSseEvent): string | undefined {
+  const d = evt.durable;
+  if (!d) return undefined;
+  if (typeof d.aggregateID !== 'string' || !d.aggregateID) return undefined;
+  if (typeof d.seq !== 'number' || !Number.isInteger(d.seq) || d.seq < 0) return undefined;
+  if (typeof d.version !== 'number' || !Number.isInteger(d.version) || d.version < 0) return undefined;
+  return `${d.aggregateID}${DEDUP_KEY_SEP}${d.version}${DEDUP_KEY_SEP}${d.seq}`;
+}
+
+/** 可参与 `id` 判重的非空事件 id（空串不记账）。 */
+function eventIdOf(evt: OpencodeSseEvent): string | undefined {
+  return typeof evt.id === 'string' && evt.id.length > 0 ? evt.id : undefined;
+}
+
+/**
+ * dispatch 入口去重台账（**每个 directory 一份**，跨断线重连保留）。
+ *
+ * 判重口径：
+ *   · 有合法 `durable` → 按精确三元组查存在性（不同 version/seq 是不同坐标）；
+ *   · durable 缺失/非法 → 回落 `id` 精确判重；
+ *   · id 为空串或两者都不可用 → **不参与去重**（无锚点帧保持原样重复投递）；
+ *   · durable 与 id 并存 → 判重**只看 durable**。首投投递完成后两者都记账：
+ *     同 id 但丢了 durable 的重放仍能兜住，而换了 durable 坐标的同 id 帧不会被
+ *     id 误杀。
+ *
+ * 两张表都是有界 LRU：命中与记账都 `delete + set` 刷新次序 —— 命中不刷新会让
+ * 热点键被后续无关事件过早淘汰，重放再次放行。
+ *
+ * 判重与记账分离：`isDuplicate` 只在入口判，`remember` 必须等 dir/session 两组
+ * listener 都投递完再调用 —— 先记账会把后投递的那组挡掉，首投就成了「半投递」。
+ */
+class EventDeduper {
+  private readonly durableKeys = new Map<string, true>();
+  private readonly seenIds = new Map<string, true>();
+
+  isDuplicate(evt: OpencodeSseEvent): boolean {
+    const dk = durableKey(evt);
+    if (dk !== undefined) return this.hit(this.durableKeys, dk, MAX_DEDUP_DURABLE_KEYS);
+    const id = eventIdOf(evt);
+    return id !== undefined && this.hit(this.seenIds, id, MAX_DEDUP_EVENT_IDS);
+  }
+
+  remember(evt: OpencodeSseEvent): void {
+    const dk = durableKey(evt);
+    if (dk !== undefined) this.touch(this.durableKeys, dk, MAX_DEDUP_DURABLE_KEYS);
+    const id = eventIdOf(evt);
+    if (id !== undefined) this.touch(this.seenIds, id, MAX_DEDUP_EVENT_IDS);
+  }
+
+  /** 命中即刷新 LRU 次序（重放帧也保持热点，避免被无关事件挤出后再次放行）。 */
+  private hit(map: Map<string, true>, key: string, max: number): boolean {
+    if (!map.has(key)) return false;
+    this.touch(map, key, max);
+    return true;
+  }
+
+  private touch(map: Map<string, true>, key: string, max: number): void {
+    map.delete(key);
+    map.set(key, true);
+    this.trim(map, max);
+  }
+
+  private trim(map: Map<string, true>, max: number): void {
+    while (map.size > max) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) return;
+      map.delete(oldest);
+    }
+  }
+}
+
 interface DirChannel {
   /** sessionID → listeners（同一会话可能有多个订阅方）。 */
   listeners: Map<string, Set<Listener>>;
@@ -72,6 +166,8 @@ interface DirChannel {
   dirListeners: Set<DirListener>;
   abort: AbortController | undefined;
   running: boolean;
+  /** dispatch 入口去重台账（同一 directory 的上游流，跨重连保留）。 */
+  dedup: EventDeduper;
 }
 
 export class OpencodeEventHub {
@@ -121,7 +217,13 @@ export class OpencodeEventHub {
   private channel(directory: string): DirChannel {
     let ch = this.channels.get(directory);
     if (!ch) {
-      ch = { listeners: new Map(), dirListeners: new Set(), abort: undefined, running: false };
+      ch = {
+        listeners: new Map(),
+        dirListeners: new Set(),
+        abort: undefined,
+        running: false,
+        dedup: new EventDeduper(),
+      };
       this.channels.set(directory, ch);
     }
     return ch;
@@ -214,6 +316,16 @@ export class OpencodeEventHub {
     }
     if (!evt || typeof evt.type !== 'string') return;
 
+    // 重放去重（SSE 重连/服务端补档可能重复投递同一帧）。
+    if (ch.dedup.isDuplicate(evt)) {
+      log.debug('host.opencode', 'duplicate sse event dropped', {
+        type: evt.type,
+        id: evt.id,
+        durable: evt.durable,
+      });
+      return;
+    }
+
     // 目录级监听者先收（含全局事件）—— 目录刷新不能依赖会话键。
     for (const fn of [...ch.dirListeners]) {
       try {
@@ -223,16 +335,22 @@ export class OpencodeEventHub {
       }
     }
 
+    // 全局事件（无会话键）到此为止，但同样要记账：重放时目录级也只收一次。
     const sessionID = sessionIdOf(evt);
-    if (!sessionID) return; // 全局事件：已交给目录级监听者，不属任何会话
-    const set = ch.listeners.get(sessionID);
-    if (!set) return;
-    for (const fn of [...set]) {
-      try {
-        fn(evt);
-      } catch (err) {
-        log.error('host.opencode', 'event hub listener error', undefined, err);
+    if (sessionID) {
+      const set = ch.listeners.get(sessionID);
+      if (set) {
+        for (const fn of [...set]) {
+          try {
+            fn(evt);
+          } catch (err) {
+            log.error('host.opencode', 'event hub listener error', undefined, err);
+          }
+        }
       }
     }
+
+    // 两组 listener 都投递完才记账：保证 dir 与 session 各收一次首投。
+    ch.dedup.remember(evt);
   }
 }

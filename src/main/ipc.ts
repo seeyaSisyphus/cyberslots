@@ -395,7 +395,7 @@ export function registerIpc(
   handle(IPC.sessionTowerBranches, (_e, sessionId: string) =>
     sessions.towerBranchesFor(sessionId),
   );
-  // 塔收件箱（`.tower/comms/inbox/*.md` 只读投影）。同样刻意**不** ensureRuntime：
+  // 当前对话实例的塔收件箱（只读投影）。同样刻意**不** ensureRuntime：
   // 纯读盘，用户点开收件箱时引擎可能还没起。**绝不标已读**（见 shared/types 的红线）。
   handle(IPC.sessionTowerInbox, (_e, sessionId: string) => sessions.towerInboxFor(sessionId));
   handle(IPC.sessionMarkRead, (_e, sessionId: string) => {
@@ -667,7 +667,10 @@ export function registerIpc(
     onEngineCliUpdateOutcome?.(outcome);
   });
   handle(IPC.engineCliUpdate, async (_e, engine: EngineId) => {
-    const result = await runEngineCliUpdate(engine, settings.get(), cliUpdateDeps);
+    // 用户一键升级：只升到认证清单内的版本（未认证时返回 uncertified，提示先跑 doctor）。
+    const result = await runEngineCliUpdate(engine, settings.get(), cliUpdateDeps, {
+      enforceCertification: true,
+    });
     // 升级尝试**无论成败**都可能动过包文件：engineConfigs 的 10s 快照必须失效，
     // 否则升级结束后的首屏仍可能读到替换窗口里的「未安装 / 无法自动升级」。
     invalidateEngineConfigsSnapshot();

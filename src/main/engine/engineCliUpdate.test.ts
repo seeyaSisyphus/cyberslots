@@ -17,7 +17,7 @@
  */
 
 import { afterEach, describe, expect, it, vi, beforeEach } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -28,6 +28,7 @@ import {
   computeEngineCliPlan,
   engineCliUpdateQueued,
   engineCliUpdateRunning,
+  explainNpmFailure,
   flushQueuedEngineCliUpdate,
   resetEngineCliUpdateQueue,
   resetEngineCliUpdateRunning,
@@ -40,6 +41,7 @@ import {
   setEngineCliUpdateProgressListener,
   packageFromShimText,
   parseOmpUpdateCheck,
+  parseQoderUpdateCheck,
   phaseFromUpdaterLine,
   type EngineCliUpdateDeps,
 } from './engineCliUpdate';
@@ -69,6 +71,8 @@ const resolveStub = vi.hoisted(() => ({
   opencode: { command: 'opencode', args: [], shell: true } as Record<string, unknown>,
   'omp': { command: 'omp', args: [], shell: true } as Record<string, unknown>,
   claude: { command: 'claude', args: [], shell: true } as Record<string, unknown>,
+  qoder: { command: 'qodercli', args: [], shell: true, installType: 'native' } as Record<string, unknown>,
+  antigravity: { command: 'antigravity', args: [], shell: true, installType: 'path' } as Record<string, unknown>,
   dsh: { command: 'dsh', args: [], shell: true, installType: 'path' } as Record<string, unknown>,
 }));
 vi.mock('./kimi/resolveKimi', () => ({ resolveKimiCli: () => resolveStub.kimi }));
@@ -80,6 +84,14 @@ vi.mock('./ompShared/resolveOmp', () => ({
   lastOmpVersionError: () => ompVersionErrorStub.fn(),
 }));
 vi.mock('./claude/resolveClaude', () => ({ resolveClaudeCli: () => resolveStub.claude }));
+// qoder：原生安装 + 自带 `update --check`（本文件钉 check 结果的解读）。
+vi.mock('./qoder/resolveQoder', () => ({
+  QODER_NPM_PACKAGE: '@qoder-ai/qodercli',
+  resolveQoderCli: () => resolveStub.qoder,
+}));
+vi.mock('./antigravity/resolveAntigravity', () => ({
+  resolveAntigravityCli: () => resolveStub.antigravity,
+}));
 // dsh：只对 npm 全局形态提供升级（next 通道）；源码树形态由 resolver 返回
 // node+bin.ts，编排层判 unmanaged。这里与其它解析器一样受控返回。
 vi.mock('./dsh/resolveDsh', () => ({ resolveDshCliForUpdate: () => resolveStub.dsh }));
@@ -281,6 +293,92 @@ describe('parseOmpUpdateCheck — 原生频道的检查真源', () => {
       latest: '18.12.2',
       hasUpdate: false,
     });
+  });
+});
+
+describe('parseQoderUpdateCheck — 原生安装唯一的 check-only 通道', () => {
+  it('已最新：真机输出 Already at the latest version (1.1.86).', () => {
+    expect(
+      parseQoderUpdateCheck(
+        'Qoder CLI update (check only)\n\nChecking for updates...\nAlready at the latest version (1.1.86).\n',
+      ),
+    ).toEqual({ current: '1.1.86', latest: '1.1.86', hasUpdate: false });
+  });
+
+  it('有新版：Update available: <ver>（文案取自 1.1.86 二进制）', () => {
+    expect(parseQoderUpdateCheck('Checking for updates...\nUpdate available: 1.1.87\n')).toEqual({
+      latest: '1.1.87',
+      hasUpdate: true,
+    });
+  });
+
+  it('剥掉 ANSI 颜色后再匹配', () => {
+    expect(
+      parseQoderUpdateCheck('\u001b[2mAlready at the latest version (1.1.86).\u001b[0m\n'),
+    ).toEqual({ current: '1.1.86', latest: '1.1.86', hasUpdate: false });
+  });
+
+  it('认不出返回 undefined（不编造目标版本）', () => {
+    expect(parseQoderUpdateCheck('Checking for updates...\nnetwork error')).toBeUndefined();
+    // 「不是最新」的否定句不能被读成已最新。
+    expect(parseQoderUpdateCheck('Not at the latest version')).toBeUndefined();
+  });
+});
+
+describe('explainNpmFailure — 镜像未同步的读法', () => {
+  const mirror = 'https://registry.npmmirror.com';
+  /** 2026-11-10 真机现场：主包 2.2.7 到了，postinstall 里二次 npm 装的平台包没到。 */
+  const postinstallStderr = [
+    'npm error code 1',
+    'npm error path /home/x/.npm-global/lib/node_modules/@opencode/cli',
+    'npm error command sh -c node ./postinstall.mjs',
+    'npm error npm error code ETARGET',
+    'npm error npm error notarget No matching version found for @opencode/cli-linux-x64@2.2.7.',
+    'npm error npm error notarget In most cases you or one of your dependencies are requesting',
+  ].join('\n');
+
+  it('缺的是平台子包 + 非官方源 → 结论 + 可直接执行的官方源命令', () => {
+    const hint = explainNpmFailure({
+      stderr: postinstallStderr,
+      registry: mirror,
+      packageName: '@opencode/cli',
+      target: '2.2.7',
+      prefix: '/home/x/.npm-global',
+      allowScripts: '@opencode/cli',
+    });
+    expect(hint).toBeDefined();
+    // 必须点名缺的那个包与版本 —— 只说「安装失败」，用户无法判断该等还是该换源。
+    expect(hint).toContain('@opencode/cli-linux-x64@2.2.7');
+    expect(hint).toContain(mirror);
+    // 命令要能直接粘：官方源 + 同一 prefix + allow-scripts（npm 11.19 拦 postinstall）。
+    expect(hint).toContain('npm_config_registry=https://registry.npmjs.org');
+    expect(hint).toContain('--prefix "/home/x/.npm-global"');
+    expect(hint).toContain('--allow-scripts=@opencode/cli');
+    expect(hint).toContain('@opencode/cli@2.2.7');
+  });
+
+  it('官方源 / 缺的就是安装目标本身 / 不是 notarget → 不下结论', () => {
+    expect(
+      explainNpmFailure({
+        stderr: postinstallStderr,
+        registry: 'https://registry.npmjs.org',
+        packageName: '@opencode/cli',
+      }),
+    ).toBeUndefined();
+    expect(
+      explainNpmFailure({
+        stderr: 'notarget No matching version found for @opencode/cli@9.9.9.',
+        registry: mirror,
+        packageName: '@opencode/cli',
+      }),
+    ).toBeUndefined();
+    expect(
+      explainNpmFailure({
+        stderr: 'npm error EACCES: permission denied',
+        registry: mirror,
+        packageName: '@opencode/cli',
+      }),
+    ).toBeUndefined();
   });
 });
 
@@ -688,6 +786,54 @@ describe('computeEngineCliPlan — 状态判定', () => {
     );
   });
 
+  it('qoder 原生安装：update --check 报已最新 → current（不再是无结论的 delegated）', async () => {
+    resolveStub.qoder = { command: '/home/x/.local/bin/qodercli', args: [], installType: 'native' };
+    spawnProbeStub.fn.mockResolvedValueOnce({
+      status: 0,
+      stdout: 'Qoder CLI update (check only)\n\nChecking for updates...\nAlready at the latest version (1.1.86).\n',
+      stderr: '',
+      timedOut: false,
+    });
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'qoder',
+      settings,
+      currentVersion: '1.1.86',
+      force: true,
+    });
+    expect(info.state).toBe('current');
+    expect(info.latest).toBe('1.1.86');
+    expect(info.channel).toBe('native');
+    // 已最新不给计划：否则用户点「升级」只会得到一次空跑。
+    expect(plan).toBeUndefined();
+    // 必须真的跑了 check（否则「跳过 check」也会得到 current，测试会假绿）。
+    expect(spawnProbeStub.fn).toHaveBeenCalledWith(
+      expect.objectContaining({ args: ['update', '--check'] }),
+      expect.any(Number),
+    );
+    // 原生频道不查 npm registry（两条分发不同源）。
+    expect(fetchStub.fn).not.toHaveBeenCalled();
+  });
+
+  it('qoder 原生安装：check 报有新版 → outdated，目标以更新器为准', async () => {
+    resolveStub.qoder = { command: '/home/x/.local/bin/qodercli', args: [], installType: 'native' };
+    spawnProbeStub.fn.mockResolvedValueOnce({
+      status: 0,
+      stdout: 'Checking for updates...\nUpdate available: 1.1.87\n',
+      stderr: '',
+      timedOut: false,
+    });
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'qoder',
+      settings,
+      currentVersion: '1.1.86',
+      force: true,
+    });
+    expect(info.state).toBe('outdated');
+    expect(info.latest).toBe('1.1.87');
+    expect(plan).toMatchObject({ method: 'self', from: '1.1.86', to: '1.1.87' });
+    expect(fetchStub.fn).not.toHaveBeenCalled();
+  });
+
   it('claude 原生安装 → delegated/native 且执行 claude update（不再误报「经 PATH 解析」）', async () => {
     resolveStub.claude = {
       command: 'C:/Users/x/.local/bin/claude.exe',
@@ -862,6 +1008,85 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     expect(engineCliUpdateQueued()).toContain('kimi');
   });
 
+  it('用户入口认证闸：未认证目标版本拒绝升级，且不停引擎/不跑 npm', async () => {
+    primeLatest('9.9.9');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const stopEngine = vi.fn(async () => undefined);
+    const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent: async () => '2.5.0' });
+    const res = await runEngineCliUpdate('kimi', settings, d, { enforceCertification: true });
+    expect(res.code).toBe('uncertified');
+    expect(res.ok).toBe(false);
+    expect(res.to).toBe('9.9.9');
+    expect(stopEngine).not.toHaveBeenCalled();
+    expect(spawnProbeStub.fn).not.toHaveBeenCalled();
+
+    const allowed = await runEngineCliUpdate('kimi', settings, d, {
+      enforceCertification: true,
+      allowUncertified: true,
+    });
+    expect(allowed.code).not.toBe('uncertified');
+  });
+
+  it('认证清单版本放行：2.5.0 目标不触发 uncertified', async () => {
+    primeLatest('2.5.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const stopEngine = vi.fn(async () => undefined);
+    const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent: async () => '2.4.0' });
+    const res = await runEngineCliUpdate('kimi', settings, d, { enforceCertification: true });
+    expect(res.code).not.toBe('uncertified');
+    expect(stopEngine).toHaveBeenCalled();
+  });
+
+  it('kimi 原生 delegated（目标版本未知）→ enforceCertification 必须 uncertified', async () => {
+    // 原生形态没有 check-only 通道：plan.to 为 undefined。旧逻辑 `certified === false`
+    // 会漏掉这种「查不到目标」的形态，等于给认证闸留了一条暗门。
+    resolveStub.kimi = { command: '/opt/kimi/bin/kimi', args: [], installType: 'native' };
+    const stopEngine = vi.fn(async () => undefined);
+    const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent: async () => '2.5.0' });
+    const res = await runEngineCliUpdate('kimi', settings, d, { enforceCertification: true });
+    expect(res.code).toBe('uncertified');
+    expect(res.to).toBeUndefined();
+    expect(stopEngine).not.toHaveBeenCalled();
+    // 认证闸在破坏性动作之前收口：连更新器都不该跑。
+    expect(spawnProbeStub.fn).not.toHaveBeenCalled();
+  });
+
+  it('omp check 失败（目标版本未知）→ enforceCertification 必须 uncertified', async () => {
+    resolveStub['omp'] = {
+      command: 'C:/Users/x/AppData/Local/omp/omp.exe',
+      args: [],
+      installType: 'native',
+    };
+    spawnProbeStub.fn.mockResolvedValueOnce({
+      status: 1,
+      stdout: '',
+      stderr: 'rate limited',
+      timedOut: false,
+    });
+    const stopEngine = vi.fn(async () => undefined);
+    const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent: async () => '18.2.8' });
+    const res = await runEngineCliUpdate('omp', settings, d, { enforceCertification: true });
+    expect(res.code).toBe('uncertified');
+    expect(res.to).toBeUndefined();
+    expect(stopEngine).not.toHaveBeenCalled();
+    // 必须真的跑过 check（否则「跳过 check」也会得到 to=undefined，测试会假绿）。
+    expect(spawnProbeStub.fn).toHaveBeenCalledWith(
+      expect.objectContaining({ args: ['update', '--check'] }),
+      expect.any(Number),
+    );
+  });
+
+  it('未建立认证清单的引擎（claude）不因目标版本未知被误拦', async () => {
+    // `certified === undefined` 表示「该引擎还没有认证体系」，与「有清单但版本未知」
+    // 是两件事：前者保持原行为，否则 claude/pi 等会被认证闸整体锁死。
+    resolveStub.claude = { command: '/opt/claude/bin/claude', args: [], installType: 'native' };
+    const stopEngine = vi.fn(async () => undefined);
+    const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent: async () => '2.1.0' });
+    const res = await runEngineCliUpdate('claude', settings, d, { enforceCertification: true });
+    expect(res.code).not.toBe('uncertified');
+    expect(stopEngine).toHaveBeenCalled();
+  });
+
   it('已是最新 → not-outdated，且不停引擎', async () => {
     primeLatest('1.0.0');
     resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
@@ -912,6 +1137,10 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     expect(res).toMatchObject({ ok: true, engine: 'kimi', from: '1.0.0', to: '2.0.0' });
     // 停引擎必须发生在 npm 之前（Windows 文件锁：引擎持 exe 句柄时 npm 写不进去）。
     expect(order).toEqual(['stop', 'npm']);
+    // 升级成功绝不触发回滚（spawn 只有正向安装这一次）。
+    expect(spawnProbeStub.fn).toHaveBeenCalledTimes(1);
+    expect(res.rolledBack).toBeUndefined();
+    expect(res.rollbackError).toBeUndefined();
   });
 
   it('★ 升级后读不到版本 → 失败（不能把起不来的 CLI 报成成功）', async () => {
@@ -989,6 +1218,22 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     const updateSpec = spawnProbeStub.fn.mock.calls.at(-1)![0] as { command: string; args: string[] };
     expect(updateSpec.command).toBe('C:/Users/x/.local/bin/claude.exe');
     expect(updateSpec.args).toEqual(['update']);
+  });
+
+  it('无目标版本 + agy 真机文案「You are already on the latest version.」→ 成功且版本不变', async () => {
+    resolveStub.antigravity = { command: '/home/x/.local/bin/agy', args: [], installType: 'native' };
+    spawnProbeStub.fn.mockResolvedValueOnce({
+      status: 0,
+      stdout: 'You are already on the latest version.\n',
+      stderr: '',
+      timedOut: false,
+    });
+    const readCurrent = vi.fn(async () => '1.5.4');
+    const res = await runEngineCliUpdate('antigravity', settings, deps({ readCurrent }));
+    // `ok + from === to` 是渲染层给「更新器已执行，版本仍为 x」回执的唯一判据；
+    // 主进程**不**据此宣称「已是最新」（静默退出 0 不等于已最新）。
+    expect(res).toMatchObject({ ok: true, engine: 'antigravity', from: '1.5.4', to: '1.5.4' });
+    expect(res).not.toHaveProperty('upToDate');
   });
 
   it('没有 check 目标但更新器明确要求手动升级 → updater-manual（不谎报成功）', async () => {
@@ -1089,13 +1334,18 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     expect(res.message).toContain('EPERM');
   });
 
-  it('npm 超时 → npm-failed（不悬挂）', async () => {
+  it('npm 超时 → npm-failed（不悬挂），且已 spawn 的安装超时同样触发回滚', async () => {
     primeLatest('2.0.0');
     resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    // 第一次安装超时；回滚用默认成功应答（beforeEach）。
     spawnProbeStub.fn.mockResolvedValueOnce({ status: null, stdout: '', stderr: '', timedOut: true });
     const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent: async () => '1.0.0' }));
     expect(res.ok).toBe(false);
     expect(res.code).toBe('npm-failed');
+    expect(res.rolledBack).toBe(true);
+    expect(spawnProbeStub.fn).toHaveBeenCalledTimes(2);
+    const rollback = spawnProbeStub.fn.mock.calls[1]![0] as { args: string[] };
+    expect(rollback.args.at(-1)).toBe('@moonshot-ai/kimi-code@1.0.0');
   });
 
   it('命令成功但版本未变 → version-unchanged（被别处遮蔽，如实上报）', async () => {
@@ -1107,6 +1357,193 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     expect(res.ok).toBe(false);
     expect(res.code).toBe('version-unchanged');
     expect(res.message).toContain('1.0.0');
+  });
+
+  it('npm 安装成功但版本未变 → 自动回滚到升级前的确切版本，code 仍为 version-unchanged', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const calls: Array<{ command: string; args: string[] }> = [];
+    spawnProbeStub.fn.mockImplementation(async (spec: { command: string; args: string[] }) => {
+      calls.push(spec);
+      return { status: 0, stdout: '', stderr: '', timedOut: false };
+    });
+    // 升级前后都读到 1.0.0：命令成功但版本没变（被别处安装遮蔽）。
+    const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent: async () => '1.0.0' }));
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('version-unchanged');
+    expect(res.rolledBack).toBe(true);
+    expect(res.rollbackError).toBeUndefined();
+    expect(calls).toHaveLength(2);
+    const forward = calls[0]!;
+    const rollback = calls[1]!;
+    expect(forward.args.at(-1)).toBe('@moonshot-ai/kimi-code@latest');
+    // 回滚钉到升级前读到的确切版本，绝不复用 latest / dist-tag。
+    expect(rollback.args.at(-1)).toBe('@moonshot-ai/kimi-code@1.0.0');
+    // 复用同一 npm 可执行文件、prefix 与 --allow-scripts 口径。
+    expect(rollback.command).toBe(forward.command);
+    expect(rollback.args[rollback.args.indexOf('--prefix') + 1]).toBe(PREFIX);
+    expect(rollback.args).toContain('--allow-scripts=@moonshot-ai/kimi-code');
+  });
+
+  it('dsh 自动回滚钉到确切 from 版本（next dist-tag 只用于正向升级）', async () => {
+    resolveStub.dsh = { command: `${NODE_MODULES}/@deepseek-ai/dsh/lib/bin.js`, args: [], installType: 'npm' };
+    primeNpm(PREFIX);
+    primeDistTags({ latest: '0.2.1-rc.5', next: '0.2.2-rc.1' });
+    const calls: Array<{ args: string[] }> = [];
+    spawnProbeStub.fn.mockImplementation(async (spec: { args: string[] }) => {
+      calls.push(spec);
+      return { status: 0, stdout: '', stderr: '', timedOut: false };
+    });
+    const res = await runEngineCliUpdate('dsh', settings, deps({ readCurrent: async () => '0.2.2-alpha.2' }));
+    expect(res.code).toBe('version-unchanged');
+    expect(res.rolledBack).toBe(true);
+    expect(calls).toHaveLength(2);
+    // 正向仍按 next 通道钉到本次查到的版本；回滚只能回到 from 的确切版本。
+    expect(calls[0]!.args.at(-1)).toBe('@deepseek-ai/dsh@0.2.2-rc.1');
+    expect(calls[1]!.args.at(-1)).toBe('@deepseek-ai/dsh@0.2.2-alpha.2');
+  });
+
+  it('npm 安装失败且已执行过 spawn → 触发回滚；回滚也失败 → rollbackError 且原 code/message 保留', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const calls: Array<{ args: string[] }> = [];
+    spawnProbeStub.fn.mockImplementation(async (spec: { args: string[] }) => {
+      calls.push(spec);
+      if (calls.length === 1) {
+        return { status: 1, stdout: '', stderr: 'npm ERR! EPERM install failed', timedOut: false };
+      }
+      return { status: 1, stdout: '', stderr: 'npm ERR! E404 rollback package missing', timedOut: false };
+    });
+    const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent: async () => '1.0.0' }));
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('npm-failed');
+    expect(res.message).toContain('EPERM');
+    expect(res.rolledBack).toBeUndefined();
+    expect(res.rollbackError).toContain('E404');
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.args.at(-1)).toBe('@moonshot-ai/kimi-code@1.0.0');
+  });
+
+  it('忙闸入队 → 不 spawn 安装，也不触发回滚', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const res = await runEngineCliUpdate(
+      'kimi',
+      settings,
+      deps({
+        gate: { busySessions: () => 2, stopEngine: vi.fn(async () => undefined) },
+        readCurrent: async () => '1.0.0',
+      }),
+    );
+    expect(res.queued).toBe(true);
+    expect(spawnProbeStub.fn).not.toHaveBeenCalled();
+    expect(res.rolledBack).toBeUndefined();
+    expect(res.rollbackError).toBeUndefined();
+  });
+
+  it('计划阶段变忙 → 入队，npm 未执行，不回滚', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    let releaseFetch!: () => void;
+    fetchStub.fn.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFetch = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({ 'dist-tags': { latest: '2.0.0' } }),
+            });
+        }),
+    );
+    let busy = 0;
+    const stopEngine = vi.fn(async () => undefined);
+    const first = runEngineCliUpdate(
+      'kimi',
+      settings,
+      deps({ gate: { busySessions: () => busy, stopEngine }, readCurrent: async () => '1.0.0' }),
+    );
+    await vi.waitFor(() => expect(fetchStub.fn).toHaveBeenCalled());
+    busy = 1;
+    releaseFetch();
+    const res = await first;
+    expect(res.queued).toBe(true);
+    expect(stopEngine).not.toHaveBeenCalled();
+    expect(spawnProbeStub.fn).not.toHaveBeenCalled();
+    expect(res.rolledBack).toBeUndefined();
+  });
+
+  it('用户取消（计划期）→ cancelled，npm 未执行，不回滚', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    let releaseFetch!: () => void;
+    fetchStub.fn.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseFetch = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({ 'dist-tags': { latest: '2.0.0' } }),
+            });
+        }),
+    );
+    const first = runEngineCliUpdate('kimi', settings, deps({ readCurrent: async () => '1.0.0' }));
+    await vi.waitFor(() => expect(fetchStub.fn).toHaveBeenCalled());
+    expect(cancelEngineCliUpdate('kimi')).toBe(true);
+    releaseFetch();
+    const res = await first;
+    expect(res).toMatchObject({ ok: false, code: 'cancelled' });
+    expect(spawnProbeStub.fn).not.toHaveBeenCalled();
+    expect(res.rolledBack).toBeUndefined();
+    expect(res.rollbackError).toBeUndefined();
+  });
+
+  it('自带更新器失败且无上一版本备份 → 不盲动、不跑 npm 回滚，rollbackError=unsupported', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'cli-update-self-nobak-'));
+    try {
+      const target = join(tmp, 'claude.exe');
+      writeFileSync(target, 'broken-new');
+      resolveStub.claude = { command: target, args: [], installType: 'native' };
+      const calls: Array<{ args: string[] }> = [];
+      spawnProbeStub.fn.mockImplementation(async (spec: { args: string[] }) => {
+        calls.push(spec);
+        return { status: 1, stdout: '', stderr: 'download failed', timedOut: false };
+      });
+      const res = await runEngineCliUpdate('claude', settings, deps({ readCurrent: async () => '2.1.296' }));
+      expect(res.code).toBe('updater-failed');
+      expect(res.rolledBack).toBeUndefined();
+      expect(res.rollbackError).toBe('unsupported');
+      // 只跑了更新器本身；没有 npm install / npm 回滚。
+      expect(calls).toHaveLength(1);
+      expect(calls.some((c) => c.args.includes('install'))).toBe(false);
+      expect(existsSync(`${target}.2.1.296.bak`)).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('自带更新器失败且存在上一版本备份 → 恢复备份并标记 rolledBack（不跑 npm）', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'cli-update-self-bak-'));
+    try {
+      const target = join(tmp, 'claude.exe');
+      writeFileSync(target, 'broken-new');
+      writeFileSync(`${target}.2.1.296.bak`, 'old-good');
+      resolveStub.claude = { command: target, args: [], installType: 'native' };
+      const calls: Array<{ args: string[] }> = [];
+      spawnProbeStub.fn.mockImplementation(async (spec: { args: string[] }) => {
+        calls.push(spec);
+        return { status: 1, stdout: '', stderr: 'download failed', timedOut: false };
+      });
+      const res = await runEngineCliUpdate('claude', settings, deps({ readCurrent: async () => '2.1.296' }));
+      expect(res.code).toBe('updater-failed');
+      expect(res.rolledBack).toBe(true);
+      expect(res.rollbackError).toBeUndefined();
+      expect(readFileSync(target, 'utf8')).toBe('old-good');
+      expect(calls.some((c) => c.args.includes('install'))).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('安装参数锚定 prefix 且 --allow-scripts 为 = 形式（npm 11.19+ 默认拦脚本）', async () => {
@@ -1256,6 +1693,9 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
       expect(res.message).toMatch(/npm-cli\.js/);
       expect(res.message).toMatch(/PATH/);
       expect(res.message).toMatch(/未执行安装|was not run/);
+      // 从未 spawn 安装进程：包文件没被动过，自动回滚也必须保持关闭。
+      expect(res.rolledBack).toBeUndefined();
+      expect(res.rollbackError).toBeUndefined();
     } finally {
       if (savedPath === undefined) delete process.env.PATH;
       else process.env.PATH = savedPath;

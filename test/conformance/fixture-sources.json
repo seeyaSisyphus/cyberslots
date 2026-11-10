@@ -1,0 +1,117 @@
+[
+  {
+    "fixture": "dsh.usage",
+    "file": "src/main/engine/dsh/DshAdapter.snapshot.test.ts",
+    "title": "多条 usage chunk 累计：三桶折叠进 inputTokens，contextUsed 取最后一次调用全量",
+    "conformanceTitle": "dsh：归一化 usage 事件 → usage.update（used 取当前占用，不是累计计费）"
+  },
+  {
+    "fixture": "dsh.contextPressure",
+    "file": "src/main/engine/dsh/DshAdapter.snapshot.test.ts",
+    "title": "带 contextPressure 的快照：立即 emit usage.update（used/size 原样透传）",
+    "conformanceTitle": "dsh：followSnapshot 的 contextPressure → usage.update 原样透传 used/size"
+  },
+  {
+    "fixture": "claude.compactBoundary",
+    "file": "src/main/engine/claude/ClaudeAdapter.test.ts",
+    "title": "manual /compact：compact_boundary 后立即发 usage.update(used=postTokens)",
+    "conformanceTitle": "claude：compact_boundary 回灌水位（used = post_tokens，不是 pre_tokens）"
+  },
+  {
+    "fixture": "claude.planStream",
+    "file": "src/main/engine/claude/ClaudeAdapter.test.ts",
+    "title": "ExitPlanMode 计划文本投 plan.document，不产 plan.update"
+  },
+  {
+    "fixture": "codex.tokenUsage",
+    "file": "src/main/engine/codex/CodexAdapter.test.ts",
+    "title": "重放帧即 emit usage.update（点亮上下文环），且无回合副作用、不计 API 调用",
+    "conformanceTitle": "codex：thread/tokenUsage/updated 重放帧 → usage.update（used = last 全量，size = 窗口）"
+  },
+  {
+    "fixture": "codex.planStream",
+    "file": "src/main/engine/codex/CodexAdapter.test.ts",
+    "title": "item/completed 的 plan item 投 plan.document（权威全文），item/started 空文本不投"
+  },
+  {
+    "fixture": "codex.askUserForm",
+    "file": "src/main/engine/codex/CodexAdapter.test.ts",
+    "title": "逐问出卡：第一问带 (1/2) 前缀，选项 = label + 跳过，header/说明进 body"
+  },
+  {
+    "fixture": "kimi.backgroundLedger",
+    "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
+    "title": "started/terminated：计数快照随每次变化发射，terminated 带任务 title"
+  },
+  {
+    "fixture": "kimi.planStream",
+    "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
+    "title": "无人值守：投 plan.document（全文、无 questionRequestId）且自动批准照发"
+  },
+  {
+    "fixture": "opencode.backgroundLedger",
+    "file": "src/main/engine/opencode/OpencodeAdapter.test.ts",
+    "title": "★ 后台派发（input.background=true）→ 账本 started + 回执卡（receipt+background, in_progress）"
+  },
+  {
+    "fixture": "opencode.askUserForm",
+    "file": "src/main/engine/opencode/OpencodeAdapter.test.ts",
+    "title": "★ form.created → 题干取 description、title 是 header 进正文、选项 optionId 用 value"
+  },
+  {
+    "fixture": "omp.usageUpdate",
+    "file": "src/main/engine/omp/pitfallAnchors.test.ts",
+    "title": "【元坑3】活动窗口（get_session_stats）只喂水位、不喂台账 —— 压缩重置不虚增/回退回合用量",
+    "conformanceTitle": "omp：get_session_stats.contextUsage 拉取 → usage.update（活动窗口口径）"
+  },
+  {
+    "fixture": "omp.backgroundLedger",
+    "file": "src/main/engine/omp/OmpAdapter.subagent.test.ts",
+    "title": "agent_end{awaitingAsyncWork} 登记、session_settled 清账（只向少计容错）"
+  },
+  {
+    "fixture": "omp.compact",
+    "file": "src/main/engine/omp/OmpAdapter.test.ts",
+    "title": "compact 命令回执 → 压缩卡（in_progress → completed，绝不冒认成功）"
+  },
+  {
+    "fixture": "omp.askUserForm",
+    "file": "src/main/engine/omp/OmpAdapter.ui.test.ts",
+    "title": "ask 富帧两问：逐问出卡（(n/N) + canBack），收齐后**一次整单** answers[]"
+  },
+  {
+    "fixture": "omp.thinkingTier",
+    "file": "src/main/engine/omp/OmpAdapter.test.ts",
+    "title": "thinking_level_changed → thinking.update（带档位值域；生效只认事件）"
+  },
+  {
+    "fixture": "omp.planStream",
+    "file": "src/main/engine/omp/OmpAdapter.test.ts",
+    "title": "todo_reminder → plan.update（回合已开时按回合级投递，不全被吞成 DEFERRED）"
+  },
+  {
+    "fixture": "kimi.subagentCardFields",
+    "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
+    "title": "前台 Agent：spawned 升级父卡标题，终态摘要与 tool.result 全文落同一张卡"
+  },
+  {
+    "fixture": "codex.subagentCardFields",
+    "file": "src/main/engine/codex/CodexAdapter.subagentMeta.test.ts",
+    "title": "子线程 thread/started 的 agentRole 补类别徽标，且随帧带上已有模型元数据"
+  },
+  {
+    "fixture": "opencode.subagentCardFields",
+    "file": "src/main/engine/opencode/OpencodeAdapter.test.ts",
+    "title": "★ 运行中即有模型：子会话 session.created 的 model 在 tool.success 之前落卡"
+  },
+  {
+    "fixture": "claude.subagentCardFields",
+    "file": "src/main/engine/claude/ClaudeAdapter.subagents.test.ts",
+    "title": "顶层 tool_use_result 结构化报告写入卡片 model/stats"
+  },
+  {
+    "fixture": "dsh.subagentCardFields",
+    "file": "src/main/engine/dsh/DshAdapter.subagent.test.ts",
+    "title": "★ 结算后补「实际模型（engine 权威）」「逐回合过程」「自耗用量」，且只发一次 RPC"
+  }
+]

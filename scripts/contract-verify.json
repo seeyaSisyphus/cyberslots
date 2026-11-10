@@ -464,6 +464,29 @@
         "src/main/engine/SessionManager.ts",
         "src/main/engine/kimi/KimiKapAdapter.ts"
       ]
+    },
+    "528": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/engineCliUpdate.test.ts",
+        "src/shared/engineCertification.test.ts",
+        "test/engineCertification.snapshots.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/engineCliUpdate.ts",
+        "src/shared/engineCertification.ts",
+        "src/main/ipc.ts"
+      ]
+    },
+    "529": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/SessionManager.adapterEpoch.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/SessionManager.ts",
+        "src/main/engine/EngineAdapter.ts"
+      ]
     }
   }
 }

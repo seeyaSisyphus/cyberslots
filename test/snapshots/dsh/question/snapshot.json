@@ -1,0 +1,14 @@
+{
+  "description": "dsh question: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "0.2.2-rc.1",
+  "protocolGen": "dsh.follow.v1",
+  "source": "recorded",
+  "normalizer": "dsh.normalizeFollowItem",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  }
+}

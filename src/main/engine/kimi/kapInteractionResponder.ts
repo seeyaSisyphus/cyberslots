@@ -42,7 +42,12 @@ export class KapInteractionResponder {
     const { sessionId } = this.host.session();
     void this.host
       .post(`/sessions/${sessionId}/interactions/${requestId}`, body)
-      .then(() => this.host.resolve(requestId))
+      .then(() =>
+        this.host.resolve(requestId, {
+          ...(input.optionId === undefined ? {} : { optionId: input.optionId }),
+          ...(input.note ? { note: input.note } : {}),
+        }),
+      )
       .catch((err) => this.interactionError(requestId, err));
   }
 
@@ -121,7 +126,12 @@ export class KapInteractionLifecycle {
     let hit = false;
     if (this.host.pendingApprovals.delete(interactionId)) {
       this.host.planOptionLabels.delete(interactionId);
-      this.host.emit({ type: 'permission.resolved', requestId: interactionId });
+      this.host.emit({
+        type: 'permission.resolved',
+        requestId: interactionId,
+        ...(answer?.optionId === undefined ? {} : { optionId: answer.optionId }),
+        ...(answer?.note ? { note: answer.note } : {}),
+      });
       hit = true;
     }
     const steps = [...this.host.questionSteps.keys()].filter((id) => id.startsWith(`${interactionId}#`));

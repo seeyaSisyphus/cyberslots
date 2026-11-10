@@ -207,10 +207,9 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
   /**
    * Engine-native tower mode (kimi KAP `agent_config.tower_mode` / `tower_base`)。
    *
-   * 塔是**工作区级单例**：一个 repo 只能有一个塔，归属记在 `.tower/comms/state.json`
-   * 的 `sessionId`。故本方法**必须让引擎错误原样上抛**（不得吞错）—— 「此工作区的塔
-   * 正被另一个忙着的会话持有」（`owned-by-live-session`）与「实验开关未开」
-   *（`experiment-off`）都需要如实到达 UI，由 store 回滚开关并展示原因。
+   * 塔按**引擎对话隔离**：每个会话使用独立的 missions、comms 与 worktree；
+   * 普通 fork 和切引擎不迁移塔。故本方法**必须让引擎错误原样上抛**（不得吞错）——
+   *「实验开关未开」（`experiment-off`）等失败需要如实到达 UI，由 store 回滚开关并展示原因。
    *
    * @param active 开关
    * @param base   基准分支（merges 落点）。**只在开启时有意义**；缺席 = 用引擎记录
@@ -285,7 +284,17 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
   ): Promise<WorkflowAgentTranscript>;
   /** 运行中子代理快照（可选；用于卡上没有 transcriptIds 时解析当前成员）。 */
   listSubagents?(): Promise<Array<{ id: string; parentToolCallId?: string; sessionFile?: string }>>;
-  /** Kill the engine process and release resources. */
+  /** Kill the engine process and release resources.
+   *
+   *  **dispose 仍会做内部结算**（结清挂起 UI、给未完成回合补终态），逐引擎实际
+   *  产出（2026-11 生命周期矩阵核对，改动实现时同步更新本清单）：
+   *   · `dsh` / `omp` / `antigravity` / `pi` —— 未完成回合补发 `turn.ended`；
+   *     `pi` 另先发 `error`（adapter disposed），qoder 只发 `session.status closed`
+   *     （不补回合终态）；
+   *   · `kimi` / `claude` / `codex` / `opencode` —— 只做内部清理，不广播业务终态。
+   *  这些帧只服务适配器自身状态机，**不是业务终态**：消费方（SessionManager）在
+   *  适配器换代时推进事件世代，旧代 sink 发出的帧在入口丢弃，不得折叠、广播、
+   *  进不变量观测或触发自动重试。 */
   dispose(): Promise<void>;
 
   /**

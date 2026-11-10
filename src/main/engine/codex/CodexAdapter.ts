@@ -79,7 +79,7 @@ import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { withTimeout } from '../../util/async';
 import { errorMessage, forkThreadWithRecovery, NdjsonRpc, readNextCursor, RpcError, timeoutMsg } from './rpc';
-import { resolveCodexCli } from './resolveCodex';
+import { codexSpawnEnv, resolveCodexCli } from './resolveCodex';
 import { formatCompactionTitle } from '../compactionFormat';
 
 const INIT_TIMEOUT_MS = 30_000;
@@ -266,6 +266,16 @@ interface SubagentCard {
   stream: SubagentStream;
 }
 
+/** 一帧已解析的引擎入站消息（app-server JSON-RPC）。通知只有 method/params；
+ *  带 `id` 的帧是 server request（审批/提问），`ingestEngineFrame` 会返回需要按
+ *  JSON-RPC 回写给引擎的响应。 */
+export interface CodexInboundFrame {
+  method: string;
+  params?: Record<string, unknown>;
+  /** JSON-RPC id：缺省 = 通知。 */
+  id?: number | string;
+}
+
 export interface CodexAdapterOptions {
   cwd: string;
   modelId?: string;
@@ -305,6 +315,16 @@ export interface CodexAdapterOptions {
    *  用途：spawn item 没自报模型、而子线程报了角色（thread/started.agentRole）时，
    *  按角色配置收敛推断值 ——「继承主模型」只是兜底，「角色绑定模型」才是更准的推断。 */
   subagentRoleModels?: Record<string, string>;
+  /** 构造期进程注入（测试/外部宿主接缝，与 createTransport/createChannel 同构）。
+   *  缺省 = 真实 spawn。注入方必须返回与真实子进程同形的 ChildProcessWithoutNullStreams；
+   *  适配器仍自行构造 NdjsonRpc 并跑 initialize/thread 握手（不跳过协议）。 */
+  createProcess?: (options: {
+    command: string;
+    args: string[];
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    shell: boolean;
+  }) => ChildProcessWithoutNullStreams;
 }
 
 /** request_user_input 提问流：一次 server request 可携 1-3 个子问题，
@@ -597,7 +617,15 @@ export class CodexAdapter implements EngineAdapter {
       ],
       this.opts.cliEntry,
     );
-    const child = (this.child = spawnCodexProcess(spec, this.opts.cwd));
+    const child = (this.child = this.opts.createProcess
+      ? this.opts.createProcess({
+          command: spec.command,
+          args: spec.args,
+          cwd: this.opts.cwd,
+          env: codexSpawnEnv(spec.managedRoot),
+          shell: spec.shell ?? false,
+        })
+      : spawnCodexProcess(spec, this.opts.cwd));
     log.info('engine.codex', 'engine spawned', {
       command: spec.command,
       args: spec.args.join(' '),
@@ -882,6 +910,33 @@ export class CodexAdapter implements EngineAdapter {
     }
     this.child = undefined;
     this.rpc = undefined;
+  }
+
+  // ------------------------------------------------ external frame ingress
+
+  /** 绑定一个已存在的引擎线程（会话恢复 / 外部接管连接 / 回放已解析帧）。
+   *  `start()` 自行建立的线程无需调用；绑定后该 threadId 的通知按父回合处理，
+   *  其它线程仍走子代理分流 —— 与连接内线程 id 的既有判定是同一条路径。 */
+  bindThread(threadId: string): void {
+    const id = threadId.trim();
+    if (!id) throw new Error('CodexAdapter.bindThread: threadId must not be empty');
+    this.threadId = id;
+  }
+
+  /** 喂入一帧**已解析**的引擎入站消息（JSON-RPC）。
+   *
+   *  通知走与 `NdjsonRpc` 回调完全相同的 `onNotification` 路由；带 `id` 的
+   *  server request 走 `onServerRequest`，返回需由调用方按 JSON-RPC 回写给引擎的
+   *  响应 Promise。本方法只覆盖「帧已经解析」这一种接入形态（不解析 NDJSON、不写
+   *  socket），因此不会绕过审批 / 提问 / 回合生命周期状态机。
+   *
+   *  已销毁的适配器静默丢弃入站帧（与传输层关闭后的行为一致）：外部接缝不得在
+   *  `dispose()` 之后重新唤起事件流。 */
+  ingestEngineFrame(frame: CodexInboundFrame): Promise<unknown> | void {
+    if (this.disposed) return;
+    const params: Json = frame.params ?? {};
+    if (frame.id !== undefined) return this.onServerRequest(frame.method, params, frame.id);
+    this.onNotification(frame.method, params);
   }
 
   // ------------------------------------------------------------- actions
@@ -2336,6 +2391,15 @@ export class CodexAdapter implements EngineAdapter {
     const isCompact = this.backgroundIsCompact;
     this.backgroundIsCompact = false;
     const usage = this.settleUsage(this.bgUsageBaseline, this.bgApiCalls);
+    // 压缩回合收尾时压缩后的真实水位还没到（它由紧随其后的下一次
+    // `thread/tokenUsage/updated` 回填卡面）。本回合内的 tokenUsage 帧是**摘要调用
+    // 自身**的用量（小值），绝不能写成持久化的 `turn_end.contextUsed` —— 那会让
+    // 重启/跨端种子把「摘要任务 601 token」当会话占用（BP-ENG-008）。此时保留压缩前
+    // 水位；下一条消息的 tokenUsage 才是压缩后真值（`!backgroundIsCompact` 分支回填）。
+    const settledUsage: UsageInfo | undefined =
+      isCompact && this.compactBeforeUsed != null
+        ? { ...(usage ?? {}), contextUsed: this.compactBeforeUsed }
+        : usage;
 
     // 压缩卡兜底收尾（见 settleCompactCardFallback）。看门狗火警判断同 prompt 路径
     // （background 回合期间看门狗 disarmed，此判断为防御性一致性）。
@@ -2353,7 +2417,7 @@ export class CodexAdapter implements EngineAdapter {
       // 渲染层据此补发排队消息（否则消息滞留到用户下次操作，顺序还会倒置）。
       backgroundKind: isCompact ? 'compact' : this.lastGoal?.status === 'active' ? undefined : 'goal-idle',
       showStats: isCompact ? undefined : true,
-      usage: this.mergeSubagentUsage(usage),
+      usage: this.mergeSubagentUsage(settledUsage),
       durationMs: this.turnDurationMs(turn),
       // 降级快照：只有启动嗅探，pendingCont 恒 0（见 bgAlive 注释）。
       backgroundPending: this.bg.hasPending(),

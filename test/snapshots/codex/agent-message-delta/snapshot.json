@@ -1,5 +1,7 @@
 {
-  "description": "codex app-server 父线程通知：正文/思考增量、usage 口径（last 为窗口占用）、plan 清单状态映射与回合收尾 —— 防通知字段改名或 threadId 语义变化导致正文静默或父子串台。",
+  "description": "codex app-server 父线程通知：正文/思考增量、usage 口径（last 为窗口占用）、plan 清单状态映射与回合收尾 —— 防通知字段改名或 threadId 语义变化导致正文静默或父子串台。provenance：早期手工整理的通知帧，未走 engine-wire-recorder 的通道完整性录制，仓内无法复核来源，故标 legacy-unverified，不得作为认证证据。",
   "engineVersion": "app-server v2",
+  "protocolGen": "codex.app-server.v2",
+  "source": "legacy-unverified",
   "normalizer": "codex.onNotification"
 }

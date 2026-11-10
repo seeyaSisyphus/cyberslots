@@ -161,7 +161,8 @@ describe('OMP 文件变更归因', () => {
     const cards = upserts(h.events, callId);
     expect(cards[0]?.content?.diff).toEqual({ path, oldText, newText });
     expect(cards[1]?.locations).toEqual([path]);
-    expect(cards[1]?.content?.diff).toBeUndefined();
+    // 终态帧自己也携带开卡回执（pendingToolCards 合并），绝不从零重建。
+    expect(cards[1]?.content?.diff).toEqual({ path, oldText, newText });
     const merged = cards.reduce<UnifiedMessage[]>((messages, card) => foldMessages(messages, card), []);
     expect(merged).toHaveLength(1);
     expect(merged[0]).toMatchObject({

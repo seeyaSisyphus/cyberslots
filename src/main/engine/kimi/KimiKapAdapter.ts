@@ -116,7 +116,7 @@ import {
   pushSubagentUsage,
 } from './kapSubagentHistory';
 import { decideTranscriptTurnBinding } from './kapTurnBinding';
-import { TOWER_WORKER_PROFILE, TowerBackground, retainTowerInstanceForEngineSession } from './towerBackground';
+import { TOWER_WORKER_PROFILE, TowerBackground, assertKimiResumeAllowed, retainTowerInstanceForEngineSession } from './towerBackground';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 
 type Json = Record<string, unknown>;
@@ -280,6 +280,7 @@ export interface KimiKapAdapterOptions {
   /** 计划模式独立开关（与 permissionMode 正交；SessionManager 由 SessionMeta.planMode 注入）。 */
   planMode?: boolean;
   resumeSessionId?: string;
+  towerRetainFromSessionId?: string;
   quietResumeFallback?: boolean;
   /** 无人值守（赛马角色会话）：自动批准权限/计划请求，防无人应答死锁
    * （对齐 ClaudeAdapter unattended；只读约束由 READONLY_GUARD 提示词承载）。 */
@@ -641,7 +642,7 @@ export class KimiKapAdapter implements EngineAdapter {
 
     this.sessionId = await retainTowerInstanceForEngineSession(
       this.opts.cwd,
-      this.opts.resumeSessionId,
+      this.opts.resumeSessionId ?? this.opts.towerRetainFromSessionId,
       await this.openSession(),
     );
     await this.connectWs();
@@ -734,6 +735,12 @@ export class KimiKapAdapter implements EngineAdapter {
 
   /** Resume the persisted engine session when possible, else start fresh. */
   private async openSession(): Promise<string> {
+    const body: Json = { metadata: { cwd: this.opts.cwd } };
+    const agentConfig: Json = {};
+    if (this.opts.modelId) agentConfig.model = this.opts.modelId;
+    if (this.mode !== 'default') agentConfig.permission_mode = mapModeToKap(this.mode);
+    if (this.plan) agentConfig.plan_mode = true;
+    if (Object.keys(agentConfig).length) body.agent_config = agentConfig;
     if (this.opts.resumeSessionId) {
       try {
         const sess = await this.api<Json>('GET', `/sessions/${this.opts.resumeSessionId}`);
@@ -748,7 +755,7 @@ export class KimiKapAdapter implements EngineAdapter {
       } catch (err) {
         // start() 在途被上层 close/undo dispose（starting 窗口点回退）：失败
         // 属已废弃一代 — 不 emit 红错，直接抛错快速失败（omp/kimi ACP 同族）。
-        if (this.disposed) throw err;
+        assertKimiResumeAllowed(this.disposed, err);
         // 空会话不弹红色报错 — 无上下文可丢，降级对用户无感。
         // （跨通道切换 ACP→KAP 的旧 id 也走这里：两侧引擎代际不同。）
         if (!this.opts.quietResumeFallback) {
@@ -760,12 +767,6 @@ export class KimiKapAdapter implements EngineAdapter {
         }
       }
     }
-    const body: Json = { metadata: { cwd: this.opts.cwd } };
-    const agentConfig: Json = {};
-    if (this.opts.modelId) agentConfig.model = this.opts.modelId;
-    if (this.mode !== 'default') agentConfig.permission_mode = mapModeToKap(this.mode);
-    if (this.plan) agentConfig.plan_mode = true;
-    if (Object.keys(agentConfig).length) body.agent_config = agentConfig;
     try {
       const sess = await this.api<Json>('POST', '/sessions', body);
       return String(sess.id ?? '');

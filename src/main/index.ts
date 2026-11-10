@@ -881,6 +881,13 @@ function startApp(): void {
       remote?.ingestEngineEvents(batch);
     };
     sessions.setEngineEventTap(markNotifTap);
+    // 会话销毁（close/delete/undo/换引擎）的统一清理：通知中心置已读 + 远程侧
+    // 清待审批/runtime 投影。会话本体已由 SessionManager 在 dispose 后发本地
+    // closed（不 forward/不 tap remote），这里只补主进程内的关联资源。
+    sessions.onSessionClosed = (sessionId) => {
+      notificationCenter().markReadForSession(sessionId);
+      remote?.dropSession(sessionId);
+    };
     const toolTap = (envelope: EngineEventEnvelope): void => {
       if (envelope.event.type === 'permission.resolved') {
         notificationCenter().markReadForRequest(envelope.sessionId, envelope.event.requestId);

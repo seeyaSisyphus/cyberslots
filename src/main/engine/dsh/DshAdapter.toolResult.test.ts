@@ -153,6 +153,32 @@ describe('dsh 工具卡对账（session-format v4）', () => {
     expect(failed.map((c) => c.toolCallId)).toEqual(['call-x', 'call-y']);
   });
 
+  it('★ 终态纯文本结果合并开卡 diff/locations（PendingToolCards）', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(
+      wire('tool/call', 2, {
+        turn: 1,
+        step: 1,
+        callId: 'call-edit-merge',
+        name: 'edit',
+        arguments: JSON.stringify({
+          file_path: 'src/a.ts',
+          old_string: 'old',
+          new_string: 'new',
+        }),
+      }),
+    );
+    // 结果帧只有纯文本：开卡的结构化 diff/locations 必须由台账合并进终态卡。
+    h.feed(resultFrame(3, 'call-edit-merge', 'updated'));
+
+    const cards = upserts(h.events).filter((c) => c.toolCallId === 'call-edit-merge');
+    expect(cards.map((c) => c.status)).toEqual(['in_progress', 'completed']);
+    expect(cards[1]?.content?.text).toBe('updated');
+    expect(cards[1]?.content?.diff).toEqual({ path: 'src/a.ts', oldText: 'old', newText: 'new' });
+    expect(cards[1]?.locations).toEqual(['src/a.ts']);
+  });
+
   it('★ apply_patch 的 presentationMeta.diffs → content.diff（首份）+ locations（全部路径）', () => {
     const h = makeAdapter();
     h.feed(wire('turn/start', 1, { turn: 1 }));

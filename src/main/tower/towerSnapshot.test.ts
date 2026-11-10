@@ -23,25 +23,40 @@ import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { parseFrontmatter, readTowerSnapshot, resolveTowerRepoRoot } from './towerSnapshot';
+import { towerInstancePath } from './towerPath';
 
 const roots: string[] = [];
+
+function testComms(root: string, ...parts: string[]): string {
+  return join(towerInstancePath(root, 'me', '.tower/comms'), ...parts);
+}
 
 function makeRepo(): string {
   const root = mkdtempSync(join(tmpdir(), 'tower-snap-'));
   roots.push(root);
-  mkdirSync(join(root, '.tower', 'comms', 'inbox'), { recursive: true });
-  mkdirSync(join(root, '.tower', 'comms', 'reviews'), { recursive: true });
-  mkdirSync(join(root, '.tower', 'comms', 'findings'), { recursive: true });
+  mkdirSync(testComms(root, 'inbox'), { recursive: true });
+  mkdirSync(testComms(root, 'reviews'), { recursive: true });
+  mkdirSync(testComms(root, 'findings'), { recursive: true });
   return root;
 }
 
-function writeState(root: string, state: unknown): void {
-  writeFileSync(join(root, '.tower', 'comms', 'state.json'), JSON.stringify(state, null, 2), 'utf8');
+function writeState(root: string, state: unknown, owner = 'me'): void {
+  const comms = towerInstancePath(root, owner, '.tower/comms');
+  mkdirSync(comms, { recursive: true });
+  writeFileSync(join(comms, 'state.json'), JSON.stringify(state, null, 2), 'utf8');
 }
 
-function writeReview(root: string, file: string, fm: Record<string, string>): void {
+function writeLegacyState(root: string, state: unknown): void {
+  const comms = join(root, '.tower', 'comms');
+  mkdirSync(comms, { recursive: true });
+  writeFileSync(join(comms, 'state.json'), JSON.stringify(state, null, 2), 'utf8');
+}
+
+function writeReview(root: string, file: string, fm: Record<string, string>, owner = 'me'): void {
   const lines = Object.entries(fm).map(([k, v]) => `${k}: ${v}`);
-  writeFileSync(join(root, '.tower', 'comms', 'reviews', file), `---\n${lines.join('\n')}\n---\n\nbody\n`, 'utf8');
+  const reviews = towerInstancePath(root, owner, '.tower/comms/reviews');
+  mkdirSync(reviews, { recursive: true });
+  writeFileSync(join(reviews, file), `---\n${lines.join('\n')}\n---\n\nbody\n`, 'utf8');
 }
 
 afterEach(() => {
@@ -49,19 +64,20 @@ afterEach(() => {
 });
 
 describe('towerSnapshot · 只读红线', () => {
-  it('模块源码不 import 任何写 API（红线 R1：协议零来源校验，写 = 可绕过 merge 闸门）', () => {
-    const src = readFileSync(join(__dirname, 'towerSnapshot.ts'), 'utf8');
-    // 只看 import 语句，避免注释里提到 writeFile 造成假红。
-    const imports = src
-      .split(/\r?\n/)
-      .filter((l) => /^\s*import\b/.test(l))
-      .join('\n');
-    for (const forbidden of ['writeFile', 'unlink', 'rm(', 'rmdir', 'rename', 'mkdir', 'appendFile', 'createWriteStream']) {
-      expect(imports).not.toContain(forbidden);
+  it('快照与路径模块都不 import 任何写 API（红线 R1：写 = 可绕过 merge 闸门）', () => {
+    for (const file of ['towerSnapshot.ts', 'towerPath.ts']) {
+      const src = readFileSync(join(__dirname, file), 'utf8');
+      const imports = src
+        .split(/\r?\n/)
+        .filter((l) => /^\s*import\b/.test(l))
+        .join('\n');
+      for (const forbidden of ['writeFile', 'unlink', 'rm(', 'rmdir', 'rename', 'mkdir', 'appendFile', 'createWriteStream']) {
+        expect(imports, `${file} 不得写塔协议`).not.toContain(forbidden);
+      }
+      expect(imports).toContain('readFile');
     }
-    // 正向：确实 import 了读 API（防「把 import 全删了」也算过）。
-    expect(imports).toContain('readFile');
-    expect(imports).toContain('readdir');
+    const snapshot = readFileSync(join(__dirname, 'towerSnapshot.ts'), 'utf8');
+    expect(snapshot).toContain('readdir');
   });
 
   it('★调用方接线锚点：SessionManager 必须传 **engineSessionId**（F1 就死在这一行）', () => {
@@ -97,8 +113,8 @@ describe('towerSnapshot · 降级不崩', () => {
 
   it('② 畸形 JSON → malformed（绝不显示半张表）', async () => {
     const root = makeRepo();
-    writeFileSync(join(root, '.tower', 'comms', 'state.json'), '{ not json', 'utf8');
-    const snap = await readTowerSnapshot(root, 's1');
+    writeFileSync(testComms(root, 'state.json'), '{ not json', 'utf8');
+    const snap = await readTowerSnapshot(root, 'me');
     expect(snap.status).toBe('malformed');
     expect(snap.missions).toEqual([]);
   });
@@ -106,11 +122,11 @@ describe('towerSnapshot · 降级不崩', () => {
   it('③ version 不是 1 → version-mismatch（拒绝盲读）', async () => {
     const root = makeRepo();
     writeState(root, { version: 2, base: 'main', mode: 'branch', createdAt: 'x', roster: { agents: [] }, missions: [] });
-    const snap = await readTowerSnapshot(root, 's1');
+    const snap = await readTowerSnapshot(root, 'me');
     expect(snap.status).toBe('version-mismatch');
   });
 
-  it('④ 塔属于别的会话 → owned-by-other-session 且不展示它的数据', async () => {
+  it('④ 实例状态被错写成别人 → owned-by-other-session 且不展示数据', async () => {
     const root = makeRepo();
     writeState(root, {
       version: 1,
@@ -120,18 +136,15 @@ describe('towerSnapshot · 降级不崩', () => {
       sessionId: 'session_other',
       roster: { agents: [{ name: 'w1', agentId: 'a1', kind: 'worker', spawnedAt: 'x' }] },
       missions: [{ id: 'M1', title: 'T', slug: 't', kind: 'build', scope: [], branch: 'feat/t', worktree: 'wt-1', deps: [], status: 'active', tasks: [], notes: [], blockers: [] }],
-    });
+    }, 'session_me');
     const snap = await readTowerSnapshot(root, 'session_me');
     expect(snap.status).toBe('owned-by-other-session');
-    // 关键：别的会话的数据**一个都不外泄**（防串会话）。
     expect(snap.missions).toEqual([]);
     expect(snap.roster).toEqual([]);
   });
 
-  it('④b ★回归锚点（F1）：真实 id 形态 —— 引擎 session_<uuid> 认得，应用裸 uuid 判为别人', async () => {
+  it('④b 不同引擎会话各自读实例，应用会话 id 不会落到父塔', async () => {
     const root = makeRepo();
-    // 引擎真实写法：`sessionLifecycleService.createSessionId() = 'session_' + randomUUID()`
-    //（已 git show 对账 `sessionLifecycleService.ts:903-905`），由 `store.adopt()` 写入。
     const engineId = 'session_361b3804-dd9a-4075-949d-a9a6884d1ef1';
     writeState(root, {
       version: 1,
@@ -141,19 +154,17 @@ describe('towerSnapshot · 降级不崩', () => {
       sessionId: engineId,
       roster: { agents: [] },
       missions: [{ id: 'M1', title: 'T', kind: 'build', status: 'active', tasks: [] }],
-    });
-    // 传引擎 id → 认得是自己的塔，看板可见。
+    }, engineId);
     await expect(readTowerSnapshot(root, engineId)).resolves.toMatchObject({ status: 'ok' });
-    // 传**应用会话 id**（裸 uuid，本程序 randomUUID() 的形态）→ 必须判为别的会话。
-    // 这条是 F1 的护栏：一旦有人把 `meta.id` 传进来（而不是 `meta.engineSessionId`），
-    // 这里立刻红 —— 否则线上表现为「塔恒显示『属于另一个会话』」且看着很合理。
     const appId = '6af8211c-88d7-4e37-83c3-46925859ef7e';
-    expect((await readTowerSnapshot(root, appId)).status).toBe('owned-by-other-session');
+    const other = await readTowerSnapshot(root, appId);
+    expect(other.status).toBe('not-initialized');
+    expect(other.missions).toEqual([]);
   });
 
-  it('④c ownerSessionId 为 undefined（引擎尚未建会话）→ 放行，不误报「属于别人」', async () => {
+  it('④c ownerSessionId 为 undefined → 不回落共享塔', async () => {
     const root = makeRepo();
-    writeState(root, {
+    writeLegacyState(root, {
       version: 1,
       base: 'main',
       mode: 'branch',
@@ -163,8 +174,41 @@ describe('towerSnapshot · 降级不崩', () => {
       missions: [{ id: 'M1', title: 'T', kind: 'build', status: 'active', tasks: [] }],
     });
     const snap = await readTowerSnapshot(root, undefined);
-    expect(snap.status).toBe('ok');
-    expect(snap.missions).toHaveLength(1);
+    expect(snap.status).toBe('not-initialized');
+    expect(snap.missions).toEqual([]);
+  });
+
+  it('④d 旧共享塔仅原持有者可读，其他对话与无主旧塔均不自动认领', async () => {
+    const root = makeRepo();
+    const state = {
+      version: 1,
+      base: 'main',
+      mode: 'branch',
+      createdAt: 'x',
+      sessionId: 'session_old',
+      roster: { agents: [] },
+      missions: [{ id: 'M1', title: 'T', kind: 'build', status: 'merged', tasks: [] }],
+    };
+    writeLegacyState(root, state);
+    await expect(readTowerSnapshot(root, 'session_old')).resolves.toMatchObject({ status: 'ok' });
+    expect((await readTowerSnapshot(root, 'session_new')).status).toBe('not-initialized');
+    writeLegacyState(root, { ...state, sessionId: undefined });
+    const unowned = await readTowerSnapshot(root, 'session_old');
+    expect(unowned.status).toBe('unowned-legacy');
+    expect(unowned.missions).toEqual([]);
+    writeState(root, { version: 1, base: 'main', roster: { agents: [] }, missions: [] }, 'session_old');
+    expect((await readTowerSnapshot(root, 'session_old')).status).toBe('ok');
+  });
+
+  it('④e 两个对话各自读写实例，missions 与计数互不影响', async () => {
+    const root = makeRepo();
+    writeState(root, { version: 1, base: 'main', roster: { agents: [] }, missions: [{ id: 'M1', title: 'A', status: 'active', tasks: [] }] }, 'session_a');
+    expect((await readTowerSnapshot(root, 'session_b')).status).toBe('not-initialized');
+    writeState(root, { version: 1, base: 'main', roster: { agents: [] }, missions: [{ id: 'M1', title: 'B1', status: 'planned', tasks: [] }, { id: 'M2', title: 'B2', status: 'planned', tasks: [] }] }, 'session_b');
+    const a = await readTowerSnapshot(root, 'session_a');
+    const b = await readTowerSnapshot(root, 'session_b');
+    expect(a.missions.map((m) => m.title)).toEqual(['A']);
+    expect(b.missions.map((m) => m.title)).toEqual(['B1', 'B2']);
   });
 
   it('⑤ sessionId 键缺失（JSON.stringify 丢 undefined）→ 视为自己的塔，正常读', async () => {
@@ -239,7 +283,7 @@ describe('towerSnapshot · 不造假', () => {
     const root = makeRepo();
     writeState(root, { version: 1, base: 'main', mode: 'branch', createdAt: 'x', roster: { agents: [] }, missions: [] });
     for (const n of ['a', 'b', 'c']) {
-      writeFileSync(join(root, '.tower', 'comms', 'inbox', `${n}.md`), `---\ntype: inbox\nsent_at: 2026-10-0${n === 'a' ? 1 : n === 'b' ? 2 : 3}T00:00:00.000Z\n---\n\nhi\n`, 'utf8');
+      writeFileSync(testComms(root, 'inbox', `${n}.md`), `---\ntype: inbox\nsent_at: 2026-10-0${n === 'a' ? 1 : n === 'b' ? 2 : 3}T00:00:00.000Z\n---\n\nhi\n`, 'utf8');
     }
     const snap = await readTowerSnapshot(root, 'me');
     expect(snap.inboxCount).toBe(3);
@@ -301,7 +345,7 @@ describe('towerSnapshot · 评审闸门', () => {
   it('⑫ 0 字节文件与 round 非整数一律跳过（复刻引擎的写窗口容错）', async () => {
     const root = makeRepo();
     writeState(root, { version: 1, base: 'main', mode: 'branch', createdAt: 'x', roster: { agents: [] }, missions: [] });
-    writeFileSync(join(root, '.tower', 'comms', 'reviews', 'review-empty-r1.md'), '', 'utf8');
+    writeFileSync(testComms(root, 'reviews', 'review-empty-r1.md'), '', 'utf8');
     writeReview(root, 'review-badround-r1.md', { target: 'feat/bad', round: 'not-a-number', status: 'clean', merge: 'merge' });
     writeReview(root, 'review-good-r1.md', { target: 'feat/good', round: '1', status: 'clean', merge: 'merge' });
     const snap = await readTowerSnapshot(root, 'me');
@@ -349,9 +393,9 @@ describe('towerSnapshot · 路径与协议细节', () => {
     const root = makeRepo();
     writeState(root, { version: 1, base: 'main', mode: 'branch', createdAt: 'x', roster: { agents: [] }, missions: [] });
     // 2.1.1 固定名 + main 带 pid/uuid 名 + 锁文件，全都存在时读取仍正常。
-    writeFileSync(join(root, '.tower', 'comms', 'state.json.tmp'), '{"version":99}', 'utf8');
-    writeFileSync(join(root, '.tower', 'comms', 'state.json.tmp-1234-abcd'), '{"version":99}', 'utf8');
-    writeFileSync(join(root, '.tower', 'comms', 'state.json.lock'), 'pid=1 since=x token=y', 'utf8');
+    writeFileSync(testComms(root, 'state.json.tmp'), '{"version":99}', 'utf8');
+    writeFileSync(testComms(root, 'state.json.tmp-1234-abcd'), '{"version":99}', 'utf8');
+    writeFileSync(testComms(root, 'state.json.lock'), 'pid=1 since=x token=y', 'utf8');
     const snap = await readTowerSnapshot(root, 'me');
     expect(snap.status).toBe('ok');
     expect(snap.base).toBe('main');

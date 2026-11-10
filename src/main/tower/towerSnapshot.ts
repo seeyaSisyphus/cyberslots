@@ -6,13 +6,13 @@
  * 塔的 mission / roster / 评审数据**不经 KAP 协议外发**：KAP 只有 `tower_mode`
  * 一个布尔（`agent.status.updated.towerMode` + `/sessions/{id}/status`），
  * `tower_base` 只存在于 profile 入参，`tower.inbox.sent` 也不在 WS 转发白名单里。
- * 要展示看板只能读 `.tower/comms/state.json`。
+ * 要展示看板只能读当前引擎对话实例的 `state.json`；旧共享塔仅原持有者可读。
  *
  * ## 只读是安全边界，不是风格
  *
  * 塔协议**没有任何来源校验**：merge 闸门只读 review 文件的 frontmatter，判
  * `status === 'clean'` 且 `reviewed_commit === 分支 tip` 即放行 —— **任何能写
- * `.tower/comms/reviews/` 的进程都能绕过整个评审闸门**。同理伪造 inbox 可注入指令。
+ * 当前实例 comms/reviews 的进程都能绕过整个评审闸门**。同理伪造 inbox 可注入指令。
  * 故本模块：
  *   · **只 import 读 API**（`readFile` / `readdir`）—— 无 write/unlink/rename/mkdir，
  *     由单测静态断言守住；
@@ -50,6 +50,14 @@ import type {
 } from '@shared/types';
 
 import { log } from '../log/logger';
+import {
+  hasUnownedLegacyTower,
+  resolveTowerCommsDir,
+  resolveTowerRepoRoot,
+  towerOwnerVisibleToSession,
+} from './towerPath';
+
+export { resolveTowerRepoRoot } from './towerPath';
 
 const SCOPE = 'tower';
 
@@ -60,24 +68,6 @@ const SUPPORTED_STATE_VERSION = 1;
  *  **不是** `deathStatus === 'killed'` —— 会话关闭同样是 killed，但 reason 不同，
  *  两者在 UI 上是相反的建议（「别复活」vs「先诊断」）。 */
 const USER_CANCELLED_REASON = 'Aborted by the user';
-
-/**
- * 解析塔的仓库根（含 `.tower/` 的那个目录）。
- *
- * 对齐引擎 `resolveTowerRepoRoot`：把 cwd 里的 `\` 换成 `/` **仅用于查找**，
- * 切片仍作用于原始 cwd。这样隔离检出内的会话（cwd 在 `.tower/worktrees/wt-N/...`）
- * 也能正确回落到源仓库根。
- *
- * ⚠ 已知边界（引擎侧同样未定义）：若仓库自身路径含 `/.tower/worktrees/`，解析会出错。
- * 这是纯字符串匹配的固有代价，此处如实保留（与引擎行为一致，不自行发明规则）。
- */
-export function resolveTowerRepoRoot(cwd: string): string {
-  const normalized = cwd.replaceAll('\\', '/');
-  const marker = '/.tower/worktrees/';
-  const index = normalized.indexOf(marker);
-  if (index === -1) return cwd;
-  return cwd.slice(0, index);
-}
 
 /** `state.json` 的最小结构断言（只校验我们**真的会读**的字段形状）。 */
 interface RawTowerState {
@@ -251,10 +241,8 @@ async function countMarkdown(dir: string): Promise<number> {
  *
  * @param cwd  会话工作目录（内部会解析出 repoRoot）
  * @param ownerSessionId **引擎侧**的会话 id（KAP 的 `session_<uuid>`），不是本程序的
- *   应用会话 id。塔把持有者记在 `state.json.sessionId`，而引擎 `store.adopt()` 拿的是
- *   `sessionCtx.sessionId`（`sessionLifecycleService.createSessionId() = 'session_' + randomUUID()`）。
- *   传本程序的应用 id（裸 `randomUUID()`）会**永不相等于**该值，导致恒返
- *   `owned-by-other-session`。`undefined` = 引擎尚未建会话 → 归属校验放行（无主塔）。
+ *   应用会话 id。实例目录取决于该 id，fork 的新引擎会话不会读到父塔。
+ *   `undefined` = 引擎尚未建会话，无法定位本对话实例，返回 `not-initialized`。
  */
 export async function readTowerSnapshot(
   cwd: string,
@@ -270,9 +258,10 @@ export async function readTowerSnapshot(
     readAt: Date.now(),
   });
 
-  if (!cwd) return empty('not-initialized');
+  if (!cwd || !ownerSessionId) return empty('not-initialized');
   const repoRoot = resolveTowerRepoRoot(cwd);
-  const commsDir = join(repoRoot, '.tower', 'comms');
+  const commsDir = await resolveTowerCommsDir(repoRoot, ownerSessionId);
+  if (commsDir === undefined) return empty('not-initialized');
   const stateFile = join(commsDir, 'state.json');
 
   let raw: string;
@@ -284,7 +273,10 @@ export async function readTowerSnapshot(
     // EACCES 谎报成「塔还没建」，用户按提示去等塔初始化，而真正的问题是读不了盘
     //（对抗评审 F5：`unreadable` 曾是不可达分支，对应词条成死代码）。
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return empty('not-initialized');
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      if (await hasUnownedLegacyTower(repoRoot)) return empty('unowned-legacy');
+      return empty('not-initialized');
+    }
     log.warn(SCOPE, 'tower state.json unreadable', {
       ownerSessionId,
       repoRoot,
@@ -311,15 +303,10 @@ export async function readTowerSnapshot(
     return empty('version-mismatch');
   }
 
-  // 归属校验：塔是工作区级单例，`sessionId` 记的是持有者。
-  // 属于别的会话时不展示其数据（上游 transcriptService 对 modes.tower 做过同款归属
-  // 修正，说明「A 会话的塔串到 B 会话」是真实存在的坑）。
-  // 注意：`sessionId` 是**可选键**（JSON.stringify 丢弃 undefined），故用 undefined 判定，
-  // 不用 === null。
+  // 实例目录已经按当前引擎会话隔离；这里再防一次磁盘伪造或错拷。
+  // 关塔后 state.sessionId 可以缺省，仍属于当前实例，不影响本对话恢复。
   const owner = str(state.sessionId);
-  // 只有**两侧都有值**且不等才判「别人的塔」。owner 为 undefined（引擎还没写好键）
-  // 或调用方不知道自己的引擎 id（undefined）时都放行 —— 宁可展示，不误报「属于别人」。
-  if (owner !== undefined && ownerSessionId !== undefined && owner !== ownerSessionId) {
+  if (!(await towerOwnerVisibleToSession(commsDir, ownerSessionId, owner))) {
     return empty('owned-by-other-session');
   }
 

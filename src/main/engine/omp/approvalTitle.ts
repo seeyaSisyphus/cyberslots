@@ -1,10 +1,13 @@
 /**
  * approvalTitle — omp RPC 审批帧（`extension_ui_request{method:"select"}`）的 `title` 解析。
  *
- * 协议事实（32 报告 §A3 / 12 号探针真机实测，全部给定）：
- *   · 审批 select **恒 5 键** `{type,id,method,title,options}`，`options` 恒为
- *     `["Approve","Deny"]`；**无** `body`/`message`/`toolCallId` —— 正文全部内嵌在
- *     `title` 多行字符串里，所以「解析 title」是审批卡保真的唯一通道。
+ * 协议事实（32 报告 §A3 / 12 号探针真机实测；18.14 真机复录补充选项族）：
+ *   · 审批 select **恒 5 键** `{type,id,method,title,options}`；**无**
+ *     `body`/`message`/`toolCallId` —— 正文全部内嵌在 `title` 多行字符串里，
+ *     所以「解析 title」是审批卡保真的唯一通道。
+ *   · `options` 历史上恒为 `["Approve","Deny"]`；omp 18.14 起可为**审批选项族**
+ *     （如 `["Approve","Approve bash for this session","Deny"]`，工具名会进入变体）
+ *     —— 判定见 `isToolApprovalOptions`，session 变体必须原样呈现/回传，不得吞成两项。
  *   · title 首行恒为 `Allow tool: <toolName>`（omp `formatApprovalPrompt`，
  *     `tools/approval.ts:366`）；其后按工具追加：
  *       - `Origin: MCP server tool`（**仅** `mcp__` 前缀的宿主/MCP 工具，approval.ts:369）；
@@ -27,7 +30,11 @@
 /** 审批 select 的合法 approve/deny 取值（引擎侧的 option 文本本身）。 */
 export const TOOL_APPROVAL_APPROVE = 'Approve';
 export const TOOL_APPROVAL_DENY = 'Deny';
+/** 18.14 前的基线形态（恰好两项）；保留常量供旧语义/快照引用。 */
 export const TOOL_APPROVAL_OPTIONS: readonly string[] = [TOOL_APPROVAL_APPROVE, TOOL_APPROVAL_DENY];
+
+/** session 级变体的固定前缀（omp 18.14：`Approve Shell for this session`）。 */
+const TOOL_APPROVAL_VARIANT_PREFIX = `${TOOL_APPROVAL_APPROVE} `;
 
 /** title 首行前缀（approval.ts:367 的 `Allow tool: ${tool.name}`，区分大小写）。 */
 const TOOL_TITLE_PREFIX = 'Allow tool: ';
@@ -48,13 +55,44 @@ export interface ToolApprovalDescriptor {
   truncated: boolean;
 }
 
-/** `options` 是否恰为 `["Approve","Deny"]`（审批 select 的**唯一**合法形态）。 */
+/** `options` 是否恰为 `["Approve","Deny"]`（18.14 前的基线形态；保留旧语义导出）。 */
 export function hasExactApprovalOptions(options: unknown): options is string[] {
   return (
     Array.isArray(options) &&
     options.length === TOOL_APPROVAL_OPTIONS.length &&
     options.every((option, index) => option === TOOL_APPROVAL_OPTIONS[index])
   );
+}
+
+/**
+ * 审批选项族判定（omp 18.14 起审批 select 可带 session 变体）：
+ *   · 数组且每项都是**非空字符串**；
+ *   · 同时含确切 `Approve` 与 `Deny`；
+ *   · 其余项只能是 `Approve ` 开头的非空变体（如 `Approve Shell for this session`）。
+ *
+ * 提问 select 的 `Other (type your own)` 不以 `Approve ` 开头 → 不算审批；
+ * 缺项/空项/非字符串一律 fail-closed（走提问路由或显式取消，绝不臆测成审批）。
+ */
+export function isToolApprovalOptions(options: unknown): options is string[] {
+  if (!Array.isArray(options)) return false;
+  let hasApprove = false;
+  let hasDeny = false;
+  for (const option of options) {
+    if (typeof option !== 'string' || option.trim().length === 0) return false;
+    if (option === TOOL_APPROVAL_APPROVE) {
+      hasApprove = true;
+      continue;
+    }
+    if (option === TOOL_APPROVAL_DENY) {
+      hasDeny = true;
+      continue;
+    }
+    const variant = option.startsWith(TOOL_APPROVAL_VARIANT_PREFIX)
+      ? option.slice(TOOL_APPROVAL_VARIANT_PREFIX.length)
+      : undefined;
+    if (variant === undefined || variant.trim().length === 0) return false;
+  }
+  return hasApprove && hasDeny;
 }
 
 /** 首行是否 `Allow tool: <name>`（不含选项判定；调用方按需组合）。 */

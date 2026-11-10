@@ -1,5 +1,7 @@
 {
   "description": "dsh follow 流的实时正文/思考增量、usage 计量与 step settlement —— 防 chunk 嵌套层级与 attemptId 位置漂移导致逐字流整段丢失。",
   "engineVersion": "0.1.7-rc.2",
+  "protocolGen": "dsh.follow.v1",
+  "source": "recorded",
   "normalizer": "dsh.normalizeFollowItem"
 }

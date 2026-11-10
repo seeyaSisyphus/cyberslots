@@ -128,7 +128,17 @@ export function detectKap(explicitHome?: string): KapDetection {
   return { installed, version: installed ? managed?.version : undefined, running: !!scanLiveInstance(home) };
 }
 
+/** KapServerHost 构造选项（仅生命周期策略，不改变协议语义）。 */
+export interface KapServerHostOptions {
+  /** 是否允许复用用户已在跑的 `kimi web` 实例。
+   *  默认 true = 生产行为（发现优先，外部实例只断开引用、不杀）；
+   *  false = 跳过 tryAdopt，始终自行 spawn 并负责 stop（录制器等隔离场景）。 */
+  adoptExternal?: boolean;
+}
+
 export class KapServerHost {
+  /** 外部实例复用开关（构造时定格；诊断/测试可读）。 */
+  private readonly adoptExternal: boolean;
   private child: ChildProcess | undefined;
   private info: KapServerInfo | undefined;
   /** 本次 info 对应的 home（切换后需换 server）。 */
@@ -181,6 +191,15 @@ export class KapServerHost {
 
   /** 启动检测缓存（app ready 后跑一次；设置页/日志展示）。 */
   private detection: KapDetection | undefined;
+
+  constructor(options: KapServerHostOptions = {}) {
+    this.adoptExternal = options.adoptExternal !== false;
+  }
+
+  /** 诊断/测试：本 host 是否允许复用外部实例（默认 true，生产行为不变）。 */
+  get allowsExternalAdoption(): boolean {
+    return this.adoptExternal;
+  }
 
   get running(): boolean {
     return !!this.info;
@@ -540,8 +559,10 @@ export class KapServerHost {
     return this.info;
   }
 
-  /** 发现并验证一个已在跑的实例；成功则采纳（external，不归我们杀）。 */
+  /** 发现并验证一个已在跑的实例；成功则采纳（external，不归我们杀）。
+   *  `adoptExternal:false` 时直接跳过 —— 录制器/隔离场景必须有自己的进程所有权。 */
   private async tryAdopt(home: string): Promise<KapServerInfo | undefined> {
+    if (!this.adoptExternal) return undefined;
     const inst = scanLiveInstance(home);
     if (!inst) return undefined;
     const token = readServerToken(home);

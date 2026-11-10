@@ -1243,7 +1243,17 @@ export class CronService {
       };
       check();
       if (done) return;
-      unsubscribe = this.sessions.subscribe(sessionId, check);
+      unsubscribe = this.sessions.subscribe(sessionId, (event) => {
+        // 会话销毁（close/delete）：明确收尾，不依赖 isSessionBusy 的旁路判据
+        //（工作区写操作占用等也会算忙，不能保证 check 立即放行）。
+        // **只认 detail:'destroyed'**：引擎自报 closed（server-stopped /
+        // engine-exited）是引擎侧状态、可经懒唤醒恢复，不是用户销毁。
+        if (event.type === 'session.status' && event.status === 'closed' && event.detail === 'destroyed') {
+          finish('idle');
+          return;
+        }
+        check();
+      });
       poll = setInterval(check, 1000);
       poll.unref?.();
       deadline = setTimeout(() => finish('timeout'), timeoutMs);
@@ -1273,6 +1283,12 @@ export class CronService {
       unsubscribe = this.sessions.subscribe(sessionId, (event) => {
         if (event.type === 'turn.started') {
           sawStarted = true;
+        } else if (event.type === 'session.status' && event.status === 'closed' && event.detail === 'destroyed') {
+          // 会话销毁（用户关闭/删除/undo/换引擎）：本地 destroyed 信号只发给主进程
+          // 消费端，不再有 turn.ended —— 不在这里收口就会一直等到 60 分钟上限。
+          // 引擎自报 closed（server-stopped/engine-exited）不算销毁：继续等回合
+          // 终态或懒唤醒后的接续，绝不立即报「会话已关闭」。
+          finish({ ok: false, error: L('会话已关闭', 'Session closed') });
         } else if (event.type === 'turn.ended' && sawStarted) {
           if (event.stopReason === 'error') finish({ ok: false, error: L('回合出错', 'Turn failed') });
           else if (event.stopReason === 'interrupted') finish({ ok: false, error: L('回合被打断', 'Turn interrupted') });

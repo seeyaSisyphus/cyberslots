@@ -56,6 +56,7 @@ import type {
   WorkflowRunView,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
+import { PendingToolCards } from '../pendingToolCards';
 import { buildToolCard, buildToolContent, syntheticCardId } from '../toolCard';
 import { compactionCardTitleText } from '../compactionFormat';
 import {
@@ -99,6 +100,7 @@ import {
   PLUGIN_BUNDLES_LIST_ENDPOINT,
   SESSION_PROJECTIONS_ENDPOINT,
   approvalOutcome,
+  assistantChunkKeyOf,
   commandsExecuteArgs,
   commandsListArgs,
   dshRpc,
@@ -352,6 +354,8 @@ export class DshAdapter implements EngineAdapter, Continuable {
    *  变了才再报一条 —— 同一次故障反复投递不刷屏，改成另一组失败照常报（如实）。 */
   private reportedBundleFailures: string | undefined;
   private turnDone: (() => void) | undefined;
+  /** 开卡结构（diff/locations/command）暂存，终态纯文本结果帧据此合并，避免从零重建。 */
+  private readonly pendingToolCards = new PendingToolCards();
   private readonly turnWatchdog: TurnWatchdog;
   private turnHadError = false;
   /** 用户主动点停止 → cancel() 置 true，turnEnd aborted 据此报 cancelled。 */
@@ -361,6 +365,12 @@ export class DshAdapter implements EngineAdapter, Continuable {
   private spontaneous = false;
   /** follow 流已见的最大日志 seq（-1 = 首次快照前；断线重连按 seq 去重补档）。 */
   private lastSeq = -1;
+  /** 已处理的 assistant-stream chunk 去重键（四元组见 protocol 的 assistantChunkKey）。
+   *  实时帧没有 seq，同一 follow item 被传输层重放时只能靠该键识别。 */
+  private readonly seenStreamChunks = new Set<string>();
+  /** 本回合已收到终态的工具 callId：tool/result 先于 tool/call 的乱序不得把卡翻回
+   *  in_progress（回合结束时监控会判悬挂）。 */
+  private readonly terminalToolCalls = new Set<string>();
   /** 实时 attempt 台账（0.1.3 起正文/思考走进程内 assistant-stream 帧）：
    *  attemptId 换人即开新账；断线重开的基线或 step 级 settlement 按前缀比对
    *  只补缺口，重连不重复渲染。 */
@@ -684,6 +694,14 @@ export class DshAdapter implements EngineAdapter, Continuable {
   }
 
   async dispose(): Promise<void> {
+    // 在途回合必须在置 disposed 前按正常收尾路径结清：finishTurn 会 emit 唯一的
+    // turn.ended(cancelled) 并结算 prompt（旧实现在末尾直接 turnDone() 只解挂
+    // Promise、不产终态，monitor 会永久看到 open turn）。cancelRequested 同时置位，
+    // 让 finishTurn 的 cancelPendingSteers 结清 steer 台账。
+    if (this.turnDone) {
+      this.cancelRequested = true;
+      this.finishTurn('cancelled');
+    }
     this.disposed = true;
     // 携带池残留（workflow 成员用量未被任何冲账口取走）—— 如实记审计，绝不静默消失：
     // SessionManager 的 close/rehome/退出路径都会在 dispose 前 `takeBackgroundUsage()`，
@@ -740,8 +758,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
     // 双双失效）。
     this.goalSnapshot = null;
     this.turnWatchdog.disarm();
-    this.turnDone?.();
-    this.turnDone = undefined;
+    this.pendingToolCards.clear();
     // 共享 server 不杀 —— host 生命周期由主进程退出流程管理。
   }
 
@@ -1127,6 +1144,17 @@ export class DshAdapter implements EngineAdapter, Continuable {
       if (seq <= this.lastSeq) return;
       this.lastSeq = seq;
     }
+    // 实时 assistant-stream 帧无 seq：同一 follow item 重放时按
+    // attemptId/revision/index/time 四元组去重（重复正文、重复 usage 都不得入账）。
+    const chunkKey = assistantChunkKeyOf(evt);
+    if (chunkKey !== undefined) {
+      if (this.seenStreamChunks.has(chunkKey)) return;
+      this.seenStreamChunks.add(chunkKey);
+      if (this.seenStreamChunks.size > DSH_STREAM_CHUNK_KEY_CAP) {
+        const oldest = this.seenStreamChunks.values().next().value;
+        if (oldest !== undefined) this.seenStreamChunks.delete(oldest);
+      }
+    }
     switch (evt.kind) {
       case 'followSnapshot': {
         // agentPreset 投影恢复：**会话启动权威**。首订（lastSeq < 0）即挂载；重连时
@@ -1336,6 +1364,9 @@ export class DshAdapter implements EngineAdapter, Continuable {
         return;
       }
       case 'toolCall': {
+        // 终态已到（tool/result 先行）的 callId：迟到的 tool/call 不得重新开卡，
+        // 也不得再次 hold 看门狗（hold 后可能再也等不到第二个 result）。
+        if (evt.callId && this.terminalToolCalls.has(evt.callId)) return;
         // 正交在途判据（契约 247）：工具派发即入账 —— 前台工具长执行（tool_use 已发、
         // tool_result 未回）与真僵死在事件流上同形，单靠墙钟静默会把合法长任务杀掉。
         // dsh 实证：workflow 工具父回合阻塞等 run.result，扇出子代理 30 分钟零父流事件
@@ -1386,13 +1417,22 @@ export class DshAdapter implements EngineAdapter, Continuable {
           },
           { cwd: this.opts.cwd },
         );
-        if (opened) this.emit(opened);
+        if (opened) {
+          this.pendingToolCards.open(opened.toolCallId, opened);
+          this.emit(opened);
+        }
         return;
       }
       case 'toolResult': {
         // 出账必须无条件且先于一切早退分支（契约 247）：漏一次 → id 永久泄漏 →
         // 守卫永久让位 → 回合收尾悬挂（只能等绝对上界兜底）。
         if (evt.callId) this.turnWatchdog.releaseTool(evt.callId);
+        // 同一 callId 的终态只落一次：重复 result 不再发卡；后续迟到的 tool/call
+        // 也被上面的终态闸门挡住。
+        if (evt.callId) {
+          if (this.terminalToolCalls.has(evt.callId)) return;
+          this.terminalToolCalls.add(evt.callId);
+        }
         // 图片台账同样**无条件前置**（同一纪律）：本帧下面有三处早退 —— 回合已终结/已取消
         // （`!turnDone || cancelRequested`）、workflow 工具已认领（终态归 run-end 权威）、
         // 子代理派发回执结算 —— 它们都不落卡。若把「protocol 层丢掉的畸形图片引用」的记账
@@ -1441,21 +1481,30 @@ export class DshAdapter implements EngineAdapter, Continuable {
         // `apply_patch` 的官方 `presentationMeta` → 卡面 diff + locations（变更归因）。
         // 形状解析收在叶子件 `dshPatchCard`，适配器只做无分支挂载。
         const patch = dshPatchCardParts(meta);
-        const settled = buildToolCard({
-          turnId: this.turnId,
-          toolCallId: evt.callId || syntheticCardId('result'),
-          status: evt.isError ? 'failed' : 'completed',
-          // `buildToolCard` 的 locations 可选：undefined 不建键，无需条件展开。
-          locations: patch.locations,
-          content: buildToolContent({
+        const toolCallId = evt.callId || syntheticCardId('result');
+        const exitCode = meta ? numOr(meta.exitCode) : undefined;
+        const matches = meta ? numOr(meta.total) : undefined;
+        // 终态纯文本结果帧必须与开卡结构合并：否则编辑/命令的 diff/locations 只在
+        // in_progress 卡上存在，终态卡从零重建会让变更归因失明（本次修复的核心）。
+        const settled = this.pendingToolCards.settle(
+          toolCallId,
+          {
             text: evt.text ? evt.text.slice(0, 20_000) : undefined,
-            diff: patch.diff,
-            exitCode: meta ? (numOr(meta.exitCode) ?? undefined) : undefined,
-            matches: meta ? (numOr(meta.total) ?? undefined) : undefined,
+            ...(patch.diff ? { diff: patch.diff } : {}),
+            ...(exitCode !== undefined ? { exitCode } : {}),
+            ...(matches !== undefined ? { matches } : {}),
             ...(images.length ? { images } : {}),
-          }),
+          },
+          patch.locations,
+        );
+        const card = buildToolCard({
+          turnId: this.turnId,
+          toolCallId,
+          status: evt.isError ? 'failed' : 'completed',
+          locations: settled.locations,
+          content: settled.content,
         });
-        if (settled) this.emit(settled);
+        if (card) this.emit(card);
         return;
       }
       case 'workflowRunStart':
@@ -2793,6 +2842,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
     this.retryAnnounced.clear();
     this.turnHadError = false;
     this.cancelRequested = false;
+    this.terminalToolCalls.clear();
     this.turnUsage.reset();
     this.lastCallTotal = 0;
     this.turnStartedAt = Date.now();
@@ -2930,6 +2980,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
     if (this.turnDone || this.disposed) return;
     this.turnHadError = false;
     this.cancelRequested = false;
+    this.terminalToolCalls.clear();
     this.turnUsage.reset();
     this.lastCallTotal = 0;
     this.turnStartedAt = Date.now();
@@ -3766,6 +3817,8 @@ export class DshAdapter implements EngineAdapter, Continuable {
 // 启动外层 deadline：必须 > host READY_TIMEOUT_MS（75s，覆盖源码树形态 tsx
 // 冷编译首跑），否则外层先杀导致「刚编译完就被重启」。
 const DSH_START_DEADLINE_MS = 90_000;
+/** assistant-stream 去重键台账上限（只保留最近窗口；超限丢最旧键）。 */
+const DSH_STREAM_CHUNK_KEY_CAP = 4096;
 const DSH_CONTROL_TIMEOUT_MS = 15_000;
 /** 撤回时等待 `agent/inbox/spliced` 回填 engineItemId 的上限：prompt 回执与插入帧
  *  在实测里相邻到达（同一 agent 循环），1.5s 足够覆盖事件流抖动；超时按 unknown

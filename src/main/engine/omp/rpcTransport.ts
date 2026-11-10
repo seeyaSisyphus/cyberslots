@@ -127,6 +127,12 @@ function waitForExit(child: ChildProcessWithoutNullStreams, timeoutMs: number): 
   });
 }
 
+export type OmpTransportFactory = (options: OmpTransportOptions) => OmpTransport;
+
+export function createOmpTransport(options: OmpTransportOptions, factory?: OmpTransportFactory): OmpTransport {
+  return factory ? factory(options) : new OmpTransport(options);
+}
+
 /**
  * 一个 `omp --mode rpc-ui` 传输会话。一实例 = 一子进程（CS 1:1 会话模型；
  * 审批档等进程级 flag 变化只能换进程，由适配器负责重建，见 `OmpAdapter.setMode`）。

@@ -13,9 +13,10 @@
  *   · **`prompt_result` 是 prompt 专属终局收据**：自发回合没有它；被拒 prompt 会
  *     发**双 response（先 error 后 success）**，故回合收口只认 `prompt_result`
  *     （有）或 `session_settled`（无）。
- *   · **审批是 `extension_ui_request{method:"select"}`**（2 档 Approve/Deny、无
- *     `toolCallId`、无 always 记忆）——能力面如实表态「审批面净回退」，UI 走 2 选项
- *     映射 + `title` 解析 + **帧 id 路由**。
+ *   · **审批是 `extension_ui_request{method:"select"}`**（历史上 2 档 Approve/Deny；
+ *     18.14 起可带 `Approve … for this session` 变体，无 `toolCallId`、无 always 记忆）
+ *     —— 能力面如实表态「审批面净回退」，UI 按引擎选项**逐项映射** + `title` 解析
+ *     + **帧 id 路由**（选项文本原样回传）。
  *   · **RPC 无 `locations` 字段** → start 不凭 args 自拼；终态 `result.details.path`
  *     可补为 `locations`，统一由 `buildToolCard` 的 `filterLocations` 拦截虚拟路径。
  *   · **上下文水位无事件通道**：`contextUsage` 只在 `get_state` / `get_session_stats`
@@ -61,6 +62,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { BackgroundLedger } from '../backgroundLedger';
+import { PendingToolCards } from '../pendingToolCards';
 import { SubagentStream, SUBAGENT_LINE_MAX, type SubagentProgressFrame } from '../subagentStream';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { TurnUsageAccumulator } from '../turnUsage';
@@ -75,7 +77,7 @@ import { resultText, toolResultLocationsFor } from './toolResult';
 import {
   TOOL_APPROVAL_APPROVE,
   TOOL_APPROVAL_DENY,
-  hasExactApprovalOptions,
+  isToolApprovalOptions,
   parseToolApprovalTitle,
   type ToolApprovalDescriptor,
 } from './approvalTitle';
@@ -95,7 +97,7 @@ import { OmpHostToolsBridge, type HostMcpServerSpec, type HostToolCallOutcome } 
 import { OMP_ENGINE_ID, fetchOmpCatalogCached, ompAudit, ompSpawnEnv, resolveOmpCli } from './identity';
 import { OmpSubagentUsage } from './subagentUsage';
 import { parseOmpSubagentEntries } from './subagentTranscript';
-import { OMP_NO_TIMEOUT, OmpTransport, type OmpExit, type OmpFrame } from './rpcTransport';
+import { OMP_NO_TIMEOUT, OmpTransport, createOmpTransport, type OmpExit, type OmpFrame, type OmpTransportFactory } from './rpcTransport';
 
 /** 权限轴档位全集（与旧 omp 同构）：plan 已拆为独立开关、不进此列。 */
 const AVAILABLE_MODES: PermissionMode[] = ['default', 'auto', 'yolo'];
@@ -211,9 +213,10 @@ interface ActiveTurn {
   backgroundPending: boolean;
 }
 
-/** 挂起审批（`extension_ui_request{method:"select",options:["Approve","Deny"]}`）。 */
+/** 挂起审批（`extension_ui_request{method:"select",options:<审批选项族>}`）。 */
 interface PendingApproval {
   kind: 'approval';
+  /** 引擎给出的**全部** option 文本（应答即选中项原样回传）。 */
   options: string[];
   /** title 解析出的工具信息（未知工具也有 —— 正文原样透传）。 */
   descriptor: ToolApprovalDescriptor;
@@ -278,6 +281,7 @@ export interface OmpAdapterOptions {
    *  （`acpMcpServers()` + `registryAcpServers()` 的并列 concat），但注册走
    *  `hostToolsBridge`（`set_host_tools`），不经 CLI 的 mcpServers 字段（RPC 面没有它）。 */
   hostMcpServers?: HostMcpServerSpec[];
+  createTransport?: OmpTransportFactory;
 }
 
 /** `provider/modelId` → `{provider, modelId}`（首个 `/` 切分）。 */
@@ -403,6 +407,16 @@ function asyncJobOf(envelope: unknown): Record<string, unknown> | undefined {
   if (!isRecord(envelope)) return undefined;
   const details = isRecord(envelope.details) ? envelope.details : undefined;
   return details && isRecord(details.async) ? details.async : undefined;
+}
+
+/** 文件工具终态的 `details.resolvedPath`（oh-my-pi 实测字段）→ locations。
+ *  `toolResultLocationsFor` 只认 path/file_path；resolvedPath 是同一事实的
+ *  不同字段名，漏读会让真实写盘的卡没有 locations、ChangeTracker 失明。 */
+function resolvedToolLocationsFor(toolName: string, value: unknown): string[] | undefined {
+  if (toolName !== 'edit' && toolName !== 'write') return undefined;
+  if (!isRecord(value) || !isRecord(value.details)) return undefined;
+  const path = str(value.details.resolvedPath);
+  return path ? [path] : undefined;
 }
 
 /** 后台任务 rail 的 taskId 命名空间（与工具卡 id 隔离；注册表按 id 合并）。
@@ -736,6 +750,23 @@ function approvalBody(descriptor: ToolApprovalDescriptor | undefined): string | 
   return parts.length > 0 ? parts.join('\n\n') : undefined;
 }
 
+/**
+ * 引擎审批选项 → 卡片选项：**逐项、原序、原文**映射（不丢选项、不伪造）。
+ *   · `Approve` → allow_once；`Deny` → reject_once；
+ *   · `Approve …` session 变体 → allow_session，name 用引擎原文（真实语义不翻译、不合并）。
+ */
+function approvalOptionViews(options: readonly string[]): PermissionOptionView[] {
+  return options.map((option) => {
+    if (option === TOOL_APPROVAL_APPROVE) {
+      return { optionId: option, name: L('批准', 'Approve'), kind: 'allow_once' };
+    }
+    if (option === TOOL_APPROVAL_DENY) {
+      return { optionId: option, name: L('拒绝', 'Deny'), kind: 'reject_once' };
+    }
+    return { optionId: option, name: option, kind: 'allow_session' };
+  });
+}
+
 /** 单值帧的兜底标题（引擎未给 title 时）。 */
 function defaultSingleTitle(method: GenericQuestion['method']): string {
   switch (method) {
@@ -923,6 +954,9 @@ export class OmpAdapter implements EngineAdapter {
   /** `session_settled` 后、下一次用户 prompt 前的迟到子代理帧：无 parent/index 时丢弃
    *  （避免 settle 后 idIndex 已清理时新建 `subagent:<id>` 幻影卡）。 */
   private sessionSettled = false;
+  /** 宿主 prompt 已收到 `prompt_result`（即使后台异步工作未完）：此后没有在途回合时，
+   *  上一回合的迟到消息/工具帧一律丢弃，不得新开「幽灵回合」。 */
+  private promptSettled = false;
   /** 主动结束进程（换审批档重启 / 看门狗强杀）期间：旧进程的 exit 回调不得 emit 红错
    *  （this.transport 已指向新实例或已明示结束）。 */
   private suppressExitEmit = false;
@@ -952,6 +986,8 @@ export class OmpAdapter implements EngineAdapter {
   private readonly turnWatchdog: TurnWatchdog;
   private readonly turnUsage = new TurnUsageAccumulator();
   private readonly settledTools = new SettledTools();
+  /** 开卡结构化内容（diff/command/taskPrompt）与终态文本的配对台账。 */
+  private readonly pendingToolCards = new PendingToolCards();
 
   /** 子代理视图（viewKey → 卡状态 + 过程流）。键语义见 `SubagentView.viewKey`：
    *  普通路径 `${cardId}::${id}`（同卡多成员各自一条），拆卡路径 = `cardId`。 */
@@ -1192,14 +1228,7 @@ export class OmpAdapter implements EngineAdapter {
     this.spawnGen += 1;
     const options = this.spawnOptions();
     const spec = resolveOmpCli(buildOmpArgs(options), this.opts.cliPath);
-    const transport = new OmpTransport({
-      command: spec.command,
-      args: spec.args,
-      cwd: this.opts.cwd,
-      env: ompSpawnEnv(),
-      onFrame: (frame) => this.handleFrame(frame),
-      onExit: (exit) => this.handleExit(exit),
-    });
+    const transport = createOmpTransport({ command: spec.command, args: spec.args, cwd: this.opts.cwd, env: ompSpawnEnv(), onFrame: (frame) => this.handleFrame(frame), onExit: (exit) => this.handleExit(exit) }, this.opts.createTransport);
     this.transport = transport;
     await transport.start();
     void this.refreshContextUsage(undefined);
@@ -1251,6 +1280,9 @@ export class OmpAdapter implements EngineAdapter {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    // 在途回合必须由适配器自己以 cancelled 结清：否则 SessionManager 的 prompt
+    // promise 会一直悬挂（旧实现只在下面 reject，既不产生 turn.ended 也不闭回合）。
+    if (this.activeTurn) this.settleTurn('cancelled', { backgroundPending: false });
     // 销毁前收口 rail：仍活跃的任务标 lost（含子代理卡），账本归零并广播 reset。
     // close/undo 路径的注册表随后也会被 SessionManager reset；但直接 dispose 的
     // 路径没有别的生产者，不发则双端幽灵任务常驻。
@@ -1268,6 +1300,7 @@ export class OmpAdapter implements EngineAdapter {
     this.batchTaskMembers.clear();
     this.recentRuns.clear();
     this.resultScanLens.clear();
+    this.pendingToolCards.clear();
     this.cardMemberSeq.clear();
     this.bgTaskSigs.clear();
     this.bgAsyncTaskIds.clear();
@@ -1278,9 +1311,11 @@ export class OmpAdapter implements EngineAdapter {
     // 在途宿主工具调用先取消（AbortController 传给 MCP client），再关桥。
     this.settleHostCalls();
     await this.closeHostTools();
+    // 正常路径已由上面的 settleTurn 兑现；这里只兜底没有 activeTurn 的孤儿 prompt，
+    // 同样 resolve（dispose 不是「prompt 失败」，调用方按已结算处理）。
     const prompt = this.pendingPrompt;
     this.pendingPrompt = undefined;
-    prompt?.reject(new Error('omp: adapter disposed'));
+    prompt?.resolve();
     const transport = this.transport;
     this.transport = undefined;
     await transport?.dispose();
@@ -1329,6 +1364,7 @@ export class OmpAdapter implements EngineAdapter {
   private async promptInner(text: string, attachments?: string[], effort?: string): Promise<void> {
     const transport = this.requireTransport();
     this.sessionSettled = false;
+    this.promptSettled = false;
 
     // 思考档：RPC 有 `set_thinking_level`（会话级热切，无需重启）—— 见 `applyThinkingLevel`。
     if (effort) await this.applyThinkingLevel(effort);
@@ -1599,7 +1635,8 @@ export class OmpAdapter implements EngineAdapter {
   }
 
   /**
-   * 审批应答。RPC 的 select 应答 = **选中 option 文本本身**（2 档 `Approve`/`Deny`）。
+   * 审批应答。RPC 的 select 应答 = **选中 option 文本本身**（逐项，含
+   * `Approve Shell for this session` 这类 session 变体 —— 不归一化成 `Approve`）。
    *
    * `Deny` 与 `cancelled` 在引擎侧**同效**（工具都不执行），但**不可互换**：
    *   · 用户在卡上点「Deny」→ 回 `{value:"Deny"}`（引擎看到的是一次显式拒绝，可继续追问）；
@@ -1843,20 +1880,31 @@ export class OmpAdapter implements EngineAdapter {
         return;
       case 'message_start':
       case 'message_update':
+        if (this.dropLateAfterSettle(type)) return;
         this.onMessageFrame(frame);
         return;
       case 'message_end':
+        if (this.dropLateAfterSettle(type)) return;
         this.onMessageEnd(frame);
         return;
       case 'tool_execution_start':
+        if (this.dropLateAfterSettle(type)) return;
         this.onToolStart(frame);
         return;
       case 'tool_execution_update':
+        if (this.dropLateAfterSettle(type)) return;
         this.onToolUpdate(frame);
         return;
-      case 'tool_execution_end':
+      case 'tool_execution_end': {
+        if (this.dropLateAfterSettle(type)) {
+          const lateToolCallId = str(frame.toolCallId);
+          // 在途工具账必须无条件结清；迟到帧也不能把 hold 永久留在看门狗里。
+          if (lateToolCallId !== undefined) this.turnWatchdog.releaseTool(lateToolCallId);
+          return;
+        }
         this.onToolEnd(frame);
         return;
+      }
       case 'turn_end':
         this.onTurnEnd(frame);
         return;
@@ -1962,6 +2010,19 @@ export class OmpAdapter implements EngineAdapter {
   }
 
   // ---- 文本 / 思考
+
+  /**
+   * 宿主 prompt 已结算且没有在途回合时，迟到的消息/工具帧一律丢弃。
+   *
+   * 没有这道闸门，`ensureTurn(false)` 会为迟到帧新开一个「幽灵回合」并照常 emit
+   * turn.started/text.delta —— 取消/收尾后的上一回合残留帧会污染下一次会话视图。
+   * 新回合的合法入口只有 `agent_start`（它自己开回合）；本闸门不拦它。
+   */
+  private dropLateAfterSettle(type: string): boolean {
+    if (!this.promptSettled || this.activeTurn !== undefined) return false;
+    ompAudit('protocol-mismatch', 'frame-after-settle', { frameType: type });
+    return true;
+  }
 
   private onMessageFrame(frame: OmpFrame): void {
     const event = isRecord(frame.assistantMessageEvent) ? frame.assistantMessageEvent : undefined;
@@ -2202,6 +2263,8 @@ export class OmpAdapter implements EngineAdapter {
     const toolName = str(frame.toolName) ?? '';
     const args = isRecord(frame.args) ? frame.args : undefined;
     const intent = str(frame.intent);
+    const content = buildToolContent(toolCardContentFor(toolName, args, intent) ?? {});
+    this.pendingToolCards.open(toolCallId, content !== undefined ? { content } : {});
     // N>1 批量 task：拆成每成员一张卡（父派发卡抑制）。start 即发 receipt 卡，
     // 保证「派发时刻卡面可识别」（契约 199）；ack/lifecycle 到达后升级为运行态。
     if (toolName === 'task') {
@@ -2215,6 +2278,8 @@ export class OmpAdapter implements EngineAdapter {
           this.emitSubagentCard(view, { status: 'in_progress', background: false, receipt: true });
         });
         this.batchTaskMembers.set(toolCallId, cardIds);
+        // 父派发不建卡：开卡缓存也不能留下（否则直到 dispose 才释放）。
+        this.pendingToolCards.settle(toolCallId, {});
         return;
       }
     }
@@ -2224,7 +2289,6 @@ export class OmpAdapter implements EngineAdapter {
     const readPath = toolName === 'read' ? str(args?.path) : undefined;
     const title = readPath ?? this.takeToolTitle(toolCallId, intent);
     if (readPath) this.toolTitles.set(toolCallId, readPath);
-    const content = buildToolContent(toolCardContentFor(toolName, args, intent) ?? {});
     this.emitToolCard(turn, toolCallId, toolName, args, {
       ...(title !== undefined ? { title } : {}),
       status: 'in_progress',
@@ -2264,7 +2328,7 @@ export class OmpAdapter implements EngineAdapter {
     this.turnWatchdog.releaseTool(toolCallId);
     const toolName = str(frame.toolName) ?? '';
     const text = resultText(frame.result);
-    const locations = toolResultLocationsFor(toolName, frame.result);
+    const locations = toolResultLocationsFor(toolName, frame.result) ?? resolvedToolLocationsFor(toolName, frame.result);
     if (text !== undefined) this.scanToolResultText(toolCallId, toolName, text, 'end');
     // wait/jobs/read agent:// 的 details.jobs[] / results[]：按 id 回填结果/模型
     //（只回填，不结算 rail —— 419/363）。
@@ -2279,6 +2343,8 @@ export class OmpAdapter implements EngineAdapter {
     // N>1 批量 task 的父卡抑制：ack 的 details.progress[] 确认成员并升级 receipt 卡；
     // 父派发本身不建卡（用户裁定：正文只显示子代理卡）。
     if (this.batchTaskParents.has(toolCallId)) {
+      // 父派发卡不建卡，但开卡缓存必须在此出账（不能等 dispose）。
+      this.pendingToolCards.settle(toolCallId, {});
       this.syncBatchMembersFromAck(toolCallId, frame);
       this.toolTitles.delete(toolCallId);
       this.resultScanLens.delete(`${toolCallId}:update`);
@@ -2293,16 +2359,21 @@ export class OmpAdapter implements EngineAdapter {
     const detached = str(asyncJobOf(frame.result)?.state) === 'running';
     const isLoading = detached && toolName === 'task';
     const status: ToolCallStatus = frame.isError === true ? 'failed' : isLoading ? 'in_progress' : 'completed';
-    const content = isLoading
-      ? { ...(text !== undefined ? { text } : {}), background: true, receipt: true }
-      : text !== undefined
-        ? buildToolContent({ text })
-        : undefined;
+    // 终态必须合并开卡内容（diff/command/taskPrompt 等），不能从零重建。
+    const settled = this.pendingToolCards.settle(
+      toolCallId,
+      isLoading
+        ? { ...(text !== undefined ? { text } : {}), background: true, receipt: true }
+        : text !== undefined
+          ? { text }
+          : {},
+      locations,
+    );
     this.emitToolCard(turn, toolCallId, toolName, undefined, {
       ...(title !== undefined ? { title } : {}),
       status,
-      ...(content !== undefined ? { content } : {}),
-      ...(locations !== undefined ? { locations } : {}),
+      ...(settled.content !== undefined ? { content: settled.content } : {}),
+      ...(settled.locations !== undefined ? { locations: settled.locations } : {}),
     });
     // 卡已收口：标题账本按 toolCallId 释放（长会话不随工具调用数增长）。
     this.toolTitles.delete(toolCallId);
@@ -4020,6 +4091,7 @@ export class OmpAdapter implements EngineAdapter {
     const sessionSettled = frame.sessionSettled !== false;
     const stopReason = status === 'aborted' ? 'cancelled' : status === 'error' ? 'error' : 'end_turn';
     this.settleTurn(stopReason, { backgroundPending: !sessionSettled || turn.backgroundPending });
+    this.promptSettled = true;
   }
 
   private onSessionSettled(): void {
@@ -4064,6 +4136,8 @@ export class OmpAdapter implements EngineAdapter {
 
   /** 在途引擎重试的 retryId（`abort_retry` 无参数——引擎级单飞，存它只为去重）。 */
   private engineRetryId: string | undefined;
+  /** 最近一次 auto_retry_start 的 attempt（回合收尾结算 exhausted 时需要 ≥1）。 */
+  private engineRetryAttempts = 0;
 
   private onAutoRetryStart(frame: OmpFrame): void {
     const turnId = this.ensureTurn(false);
@@ -4074,6 +4148,7 @@ export class OmpAdapter implements EngineAdapter {
     const errorId = num(frame.errorId);
     const retryId = errorId !== undefined ? `omp-retry-${errorId}` : 'omp-retry';
     this.engineRetryId = retryId;
+    this.engineRetryAttempts = attempt;
     this.emit({
       type: 'turn.retry.scheduled',
       turnId,
@@ -4087,8 +4162,11 @@ export class OmpAdapter implements EngineAdapter {
   }
 
   private onAutoRetryEnd(frame: OmpFrame): void {
-    const retryId = this.engineRetryId ?? 'omp-retry';
+    // 无在途重试 = 已被 cancelEngineRetry / 回合收尾结清：迟到 end 不再二次出账。
+    if (!this.engineRetryId) return;
+    const retryId = this.engineRetryId;
     this.engineRetryId = undefined;
+    this.engineRetryAttempts = 0;
     const attempts = num(frame.attempt) ?? 1;
     if (frame.success === true) {
       this.emit({ type: 'turn.retry.recovered', turnId: this.ensureTurn(false), retryId, attempts, source: 'engine' });
@@ -4104,11 +4182,40 @@ export class OmpAdapter implements EngineAdapter {
     });
   }
 
+  /**
+   * 在途引擎重试的**唯一结清口**：先 emit `turn.retry.*`，再清 id/attempts。
+   * 顺序要求（契约：turn.ended 之前结清，cancel 也在清 id 前发事件）——
+   * 先清 id 再 emit 会让监视器看到「重试已消失但从未结算」。
+   */
+  private settleEngineRetry(stopReason: string): void {
+    const retryId = this.engineRetryId;
+    if (!retryId) return;
+    const turnId = this.activeTurn?.id ?? this.turnId;
+    const attempts = Math.max(1, this.engineRetryAttempts);
+    if (stopReason === 'cancelled') {
+      this.emit({ type: 'turn.retry.cancelled', turnId, retryId });
+    } else if (stopReason === 'error') {
+      this.emit({
+        type: 'turn.retry.exhausted',
+        turnId,
+        retryId,
+        attempts,
+        message: L('引擎自动重试未能完成', 'Engine auto-retry did not complete'),
+        source: 'engine',
+      });
+    } else {
+      this.emit({ type: 'turn.retry.recovered', turnId, retryId, attempts, source: 'engine' });
+    }
+    this.engineRetryId = undefined;
+    this.engineRetryAttempts = 0;
+  }
+
   /** 取消引擎侧在途自动重试（渲染层取消按钮 → SessionManager.cancelAutoRetry 对
    *  引擎重试无效，由适配器自行提供 RPC 通道）。无在途重试时为 no-op。 */
   async cancelEngineRetry(): Promise<void> {
     if (!this.engineRetryId) return;
-    this.engineRetryId = undefined;
+    // 先结清投影（清 id 前发 cancelled），再发协议 abort。
+    this.settleEngineRetry('cancelled');
     await this.requireTransport()
       .request({ type: 'abort_retry' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS })
       .catch((err: unknown) => {
@@ -4123,19 +4230,24 @@ export class OmpAdapter implements EngineAdapter {
     const method = str(frame.method);
     if (!id || !method) return;
     if (method === 'select') {
-      const options = Array.isArray(frame.options)
-        ? frame.options.filter((o): o is string => typeof o === 'string')
-        : [];
-      if (options.length === 0) {
+      const rawOptions = frame.options;
+      if (!Array.isArray(rawOptions) || rawOptions.length === 0) {
         // 无选项的 select 无法呈现 —— 记账并显式取消（不静默悬挂）。
         ompAudit('protocol-mismatch', 'select-without-options', frame);
         this.respondUi(id, { cancelled: true });
         return;
       }
-      // 审批与提问共用 select 传输：**恰 `["Approve","Deny"]` 才是审批**（12 号探针；
-      // 回退路径的提问 select 末尾带 `Other (type your own)`，绝不可当审批吞掉）。
-      if (hasExactApprovalOptions(options)) {
-        this.onApprovalRequest(id, options, frame);
+      // 审批与提问共用 select 传输：判定看**原始** options（先过滤再判会把畸形数组
+      // 洗成合法审批 —— 必须 fail-closed）。`Other (type your own)` 等提问选项
+      // 不以 `Approve ` 开头，绝不可当审批吞掉。
+      if (isToolApprovalOptions(rawOptions)) {
+        this.onApprovalRequest(id, rawOptions, frame);
+        return;
+      }
+      const options = rawOptions.filter((o): o is string => typeof o === 'string');
+      if (options.length === 0) {
+        ompAudit('protocol-mismatch', 'select-without-options', frame);
+        this.respondUi(id, { cancelled: true });
         return;
       }
       this.onSingleValueRequest(id, frame);
@@ -4197,11 +4309,12 @@ export class OmpAdapter implements EngineAdapter {
   // ---- 审批
 
   /**
-   * 审批卡（2 档）。`title` 是**唯一**正文通道（无 `body`/`toolCallId`），按
+   * 审批卡。`title` 是**唯一**正文通道（无 `body`/`toolCallId`），按
    * `approvalTitle.ts` 解析 bash/edit/write 的结构化信息做标题与正文分级；
    * 未知工具（含 `mcp__…` 宿主工具）原样透传正文，绝不吞掉卡片。
+   * 选项按引擎给的审批选项族**逐项**出卡（18.14 的 session 变体不丢、不改写）。
    *
-   * 无人值守与 YOLO 直接回 `Approve`；YOLO 等待空闲重启期间也经此通道即时生效。
+   * 无人值守与 YOLO 直接回确切 `Approve`；YOLO 等待空闲重启期间也经此通道即时生效。
    */
   private onApprovalRequest(id: string, options: string[], frame: OmpFrame): void {
     const rawTitle = str(frame.title);
@@ -4228,10 +4341,7 @@ export class OmpAdapter implements EngineAdapter {
       isQuestion: false,
       title: approvalTitle(descriptor),
       ...(body ? { body } : {}),
-      options: [
-        { optionId: TOOL_APPROVAL_APPROVE, name: L('批准', 'Approve'), kind: 'allow_once' },
-        { optionId: TOOL_APPROVAL_DENY, name: L('拒绝', 'Deny'), kind: 'reject_once' },
-      ],
+      options: approvalOptionViews(options),
     });
     this.emit({ type: 'session.status', status: 'awaiting' });
   }
@@ -4369,7 +4479,10 @@ export class OmpAdapter implements EngineAdapter {
       flow.answers.set(question.id, Array.isArray(raw) ? { options: raw } : { options: [selected!] });
     }
     this.askSteps.delete(requestId);
-    const answeredOptionId = noteText ? undefined : selected === SKIP_OPTION_ID ? undefined : raw;
+    // `skip` 是本地显式选项（引擎回 `selectedOptions: []`）：resolved 仍须回带它 ——
+    // 漏掉会让调用方把「已作答的跳过」记成未应答，折叠层也会把卡片落成 `__cancelled__`
+    //（与 kimi/dsh 的 skip 语义对齐）。
+    const answeredOptionId = noteText ? undefined : raw;
     this.emit({
       type: 'permission.resolved',
       requestId,
@@ -4878,8 +4991,8 @@ export class OmpAdapter implements EngineAdapter {
     }
     this.activeTurn = undefined;
     this.turnWatchdog.disarm();
-    // 回合终结 ⇒ 引擎重试链随之结束（无论成败），清投影态防 stale 取消/显示。
-    this.engineRetryId = undefined;
+    // 回合终结 ⇒ 引擎重试链必须先结清（emit 在 turn.ended 之前），再清投影态。
+    this.settleEngineRetry(finalStop);
     this.currentMessageId = undefined;
     const usage = this.finishUsage();
     const durationMs = Date.now() - turn.startedAt;

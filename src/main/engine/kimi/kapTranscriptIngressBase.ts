@@ -662,9 +662,10 @@ export abstract class KapTranscriptIngressBase {
   protected abstract seed(agentId: string, snapshot: TranscriptSnapshot): void;
   protected abstract processMarker(agentId: string, marker: TranscriptMarker): void;
   protected abstract processPrompt(agentId: string, prompt: TranscriptPrompt): void;
+  /** `state` 缺席 = 扁平 task 帧（wire 上无 transcript op 包装，store 里没有该实体）。 */
   protected abstract processTask(
     agentId: string,
-    state: Readonly<KapAgentState>,
+    state: Readonly<KapAgentState> | undefined,
     task: TranscriptTask,
   ): void;
   protected abstract processTodo(
@@ -747,8 +748,11 @@ export abstract class KapTranscriptIngressBase {
     const seq = finiteOrUndefined(payload.seq);
     if (seq === undefined) this.audit('transcript-seq-missing', { agentId, kind: 'reset' });
     // reset 清「wire → local」与逐帧下发水位；实体级去重表保留（task/prompt/interaction 对账需要）。
+    // 同代重连的 reset 常发生在**本端回合仍在跑**时：快照 meta 仍声明同一 running turn
+    // 就不能把它的投影水位清零，否则随后重放的 full frame 会二次发正文、二次开工具卡。
+    const preservedTurn = this.liveTurnDeclaredBySnapshot(agentId, payload.snapshot);
     this.noteResetLive(agentId);
-    this.resetWireProjection(agentId);
+    this.resetWireProjection(agentId, preservedTurn);
     this.deps.store.applyReset(agentId, payload.snapshot ?? ({} as TranscriptSnapshot), seq ?? 0);
     this.seenAgents.add(agentId);
     this.seed(agentId, payload.snapshot ?? ({} as TranscriptSnapshot));
@@ -790,7 +794,7 @@ export abstract class KapTranscriptIngressBase {
       this.resyncAttempts.delete(agentId);
     }
     if (result.resetInOps) {
-      this.resetWireProjection(agentId);
+      this.resetWireProjection(agentId, this.liveTurnDeclaredBySnapshot(agentId, result.resetInOps));
       this.seed(agentId, result.resetInOps);
     }
     this.project(agentId, result, result.resetInOps ? new Set<string>() : beforeTurns);
@@ -896,8 +900,11 @@ export abstract class KapTranscriptIngressBase {
   }
 
   dispose(): void {
-    this.disposed = true;
+    if (this.disposed) return;
+    // 先结清重试链：cancelRetries 走 emit，必须在 disposed=true 之前发，
+    // 否则取消事件会被 emit 的销毁守卫吞掉，prompt 收尾少一条结算。
     this.resetAll();
+    this.disposed = true;
   }
 
   hasSeen(agentId: string): boolean {
@@ -993,22 +1000,64 @@ export abstract class KapTranscriptIngressBase {
     if (proj.compactionActive) proj.resetCompactionDue = undefined;
   }
 
-  protected resetWireProjection(agentId: string): void {
+  /**
+   * reset 快照声明的**同一条仍在跑**的 turn（没有则 undefined）。
+   *
+   * 只用于同代重连：本端 projection 已 started、快照 meta 的 activity/phase 仍指同一
+   * wire turn 时保留该回合的投影水位（已发正文/已开工具/已结算 usage）。冷启动时
+   * `startedTurns` 为空，天然返回 undefined，行为与既有「reset 只播种」一致。
+   */
+  protected liveTurnDeclaredBySnapshot(agentId: string, snapshot: unknown): string | undefined {
+    if (agentId !== MAIN_AGENT_ID) return undefined;
+    const meta = asRecord(asRecord(snapshot)?.meta);
+    const phase = asRecord(asRecord(meta?.agent)?.phase);
+    const kind = strOf(phase?.kind);
+    const activity = strOf(meta?.activity);
+    const running =
+      activity === 'turn' ||
+      kind === 'running' ||
+      kind === 'tool_call' ||
+      kind === 'retrying' ||
+      kind === 'awaiting_approval';
+    if (!running) return undefined;
+    const turnId = idOf(phase?.turnId);
+    if (!turnId) return undefined;
+    const wireTurnId = turnId.startsWith('t') ? turnId : `t${turnId}`;
+    return this.projection(agentId).startedTurns.has(wireTurnId) ? wireTurnId : undefined;
+  }
+
+  /**
+   * 重建 wire → local 投影。
+   *
+   * `preservedTurn` = 同代重连仍在跑的回合：保留它的 `startedTurns` 与逐帧/工具水位，
+   * 使 reset 后重放的 full frame 只补未发后缀、同一工具不二次开卡。其它回合与重试链
+   * 一律照旧清空。
+   */
+  protected resetWireProjection(agentId: string, preservedTurn?: string): void {
     const proj = this.projection(agentId);
     // 重建前撤销并上报：静默清空会让条目停在 waiting 扣死队列，且断线窗口内若重试
     // 已结束，此后没有回合能结清它。
     this.cancelRetries(agentId);
-    proj.startedTurns.clear();
+    if (preservedTurn === undefined) {
+      proj.startedTurns.clear();
+    } else {
+      for (const wireTurnId of [...proj.startedTurns.keys()]) {
+        if (wireTurnId !== preservedTurn) proj.startedTurns.delete(wireTurnId);
+      }
+      proj.resetSettles.delete(preservedTurn);
+    }
     proj.endedTurns.clear();
     proj.skeleton = undefined;
-    proj.frameEmitted.clear();
-    proj.frameLastText.clear();
-    proj.stepStates.clear();
-    proj.stepUsage.clear();
-    proj.toolOpened.clear();
-    proj.toolEnriched.clear();
-    proj.toolClosed.clear();
-    proj.toolProgress.clear();
+    if (preservedTurn === undefined) {
+      proj.frameEmitted.clear();
+      proj.frameLastText.clear();
+      proj.stepStates.clear();
+      proj.stepUsage.clear();
+      proj.toolOpened.clear();
+      proj.toolEnriched.clear();
+      proj.toolClosed.clear();
+      proj.toolProgress.clear();
+    }
     proj.retries.clear();
     proj.retryByStep.clear();
     proj.compactionTurns.clear();
@@ -1335,17 +1384,20 @@ export abstract class KapTranscriptIngressBase {
     if (frame.kind !== 'tool') return;
     const toolCallId = idOf(frame.toolCallId);
     if (!toolCallId) return;
+    // 终态已落账的 toolCallId 拒绝迟到中期帧：tool/result 先于 tool/call 的乱序
+    // 不得把已完成的卡翻回 in_progress（否则回合结束时它仍挂在「进行中」）。
+    const proj = this.projection(agentId);
+    if (proj.toolClosed.has(toolCallId)) return;
     const stepId = this.resolveStepId(state, frame.frameId);
     const wireTurnId = stepId ? this.resolveTurnId(state, stepId) : undefined;
     if (wireTurnId && this.isReplayTurn(agentId, state, wireTurnId)) return;
-    if (wireTurnId && !this.projection(agentId).compactionTurns.has(wireTurnId)) {
+    if (wireTurnId && !proj.compactionTurns.has(wireTurnId)) {
       this.ensureStarted(agentId, wireTurnId);
     }
     const engineTurnId = wireTurnId ? this.ordinal(agentId, wireTurnId) : 0;
     const display = asRecord(frame.display);
     const parentRefs = Array.isArray(frame.agentRefs) ? frame.agentRefs : [];
     if (parentRefs.length > 0) {
-      const proj = this.projection(agentId);
       for (let i = 0; i < parentRefs.length; i += 1) {
         const ref = parentRefs[i];
         const refAgentId = ref ? idOf(ref.agentId) : undefined;
@@ -1366,7 +1418,6 @@ export abstract class KapTranscriptIngressBase {
     const name = strOf(frame.name) ?? '';
     const displayKind = strOf(display?.kind);
     if (name === 'TodoList' || displayKind === 'todo_list') return;
-    const proj = this.projection(agentId);
     const terminal = frame.state === 'done' || frame.state === 'error';
     const hasStructuredStart = frame.input != null || display !== undefined;
     // delta 可提前开占位卡；正式 started 抵达时允许按同一 id 补全一次 input/display。

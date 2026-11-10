@@ -1,0 +1,1145 @@
+/**
+ * kimi 真实录制回放（basic-turn / edit / question / cancel）——
+ * 用真实 `KimiKapAdapter` 公开 start/prompt/dispose 回放录制 wire，而不是只跑纯归一化。
+ *
+ * 回放方式：
+ *   · Fake KAP 从录制 HTTP 响应恢复 `sessionId` / `promptId`，并按 method+path
+ *     原样返回录制 status/body；公开 driver 仍是真实 fetch/ws + `EngineTestDriver`。
+ *   · 真实 WS 客户端完成自己的 client_hello / server_hello / subscribe_v2 ack，
+ *     录制里的握手帧被跳过，避免重复握手。
+ *   · 其余 `channel:ws,direction:in` 帧按录制顺序广播。脱敏把文本替换成
+ *     `<text:length=N>` 占位后，append 分片的 original substring/offset 已不可
+ *     还原（占位串无法通过 overlap 校验），故只丢弃 append 分片与
+ *     `<text:length=0>` 空帧，保留同一 frame 的完整 `frame.upsert`。不恢复、
+ *     不猜测原文；recorded vs replayed 的 wire 形状都写入 expected 供审计。
+ *   · edit 把录制里的 `<cwd>` 占位映射到临时 cwd（路径结构断言用）。
+ *   · question 在 pending interaction 处暂停广播，公开 `answerPermission` 自动
+ *     作答（选项从录制 ended response 的答案 label 反推），再继续广播。
+ *   · cancel 在录制 `:abort` 请求位置暂停广播，公开 `cancel()` 触发真实 abort，
+ *     再回放 cancelled 终态。
+ *
+ * expected.json 只保留人工检查过的结构化事件/消息摘要与 wire 形状；时间、随机 id、
+ * 模型自然语言一律剔除。夹具文本本身是脱敏 `<text:length=N>` 占位，按占位断言。
+ */
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { EngineEvent, ToolCallContent, UnifiedMessage } from '@shared/types';
+
+import {
+  FakeKapServer,
+  startKimiPublicPipeline,
+  waitUntil,
+  withDeadline,
+  type FakeKapRecordedHttp,
+  type KimiPublicPipeline,
+} from '../helpers/engineCompatibility/kimiDriver';
+import {
+  assertRecordAllowed,
+  listScenarios,
+  normalizeTokens,
+  readExpected,
+  readMeta,
+  readWireFrames,
+  scenarioDir,
+  snapshotMode,
+  stableStringify,
+  type ScenarioRef,
+} from './replay';
+
+const ENGINE = 'kimi';
+const SCENARIOS = ['basic-turn', 'edit', 'question', 'cancel', 'approval', 'subagent'] as const;
+type ScenarioName = (typeof SCENARIOS)[number];
+
+const REF_OF = (scenario: ScenarioName): ScenarioRef => ({ engine: ENGINE, scenario });
+
+type Json = Record<string, unknown>;
+
+const state = vi.hoisted(() => ({ dir: '' }));
+const logState = vi.hoisted(() => ({
+  debug: vi.fn(),
+  info: vi.fn(),
+  warn: vi.fn(),
+  error: vi.fn(),
+}));
+vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
+vi.mock('../../../src/main/log/logger', () => ({
+  log: logState,
+  logDir: () => state.dir,
+  writeRendererLogs: vi.fn(),
+  writeMobileLogs: vi.fn(),
+  setLogRetentionDays: vi.fn(),
+  sweepOldShards: vi.fn(),
+  initLogger: vi.fn(),
+}));
+
+const dirs: string[] = [];
+const rigs: KimiPublicPipeline[] = [];
+
+beforeEach(() => {
+  state.dir = mkdtempSync(join(tmpdir(), 'cs-kimi-replay-'));
+  // compatAudit 的 logDirReady 是模块级单例；每个用例换 userData 后目录需存在。
+  mkdirSync(join(state.dir, 'logs'), { recursive: true });
+  dirs.push(state.dir);
+});
+
+afterEach(async () => {
+  for (const rig of rigs.splice(0)) await rig.teardown();
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function asRecord(value: unknown): Json | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Json)
+    : undefined;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function replaceCwdValue(value: unknown, cwd: string): unknown {
+  if (typeof value === 'string') return value.split('<cwd>').join(cwd);
+  if (Array.isArray(value)) return value.map((item) => replaceCwdValue(item, cwd));
+  if (value && typeof value === 'object') {
+    const out: Json = {};
+    for (const [key, item] of Object.entries(value)) out[key] = replaceCwdValue(item, cwd);
+    return out;
+  }
+  return value;
+}
+
+/** 录制是 out/in 成对出现的 HTTP 请求；按 URL 配对（并发请求时 out 可能连续出现）。 */
+function pairHttpResponses(frames: readonly unknown[]): FakeKapRecordedHttp[] {
+  const out: FakeKapRecordedHttp[] = [];
+  const pending: { method: string; path: string; url: string }[] = [];
+  for (const raw of frames) {
+    const envelope = asRecord(raw);
+    const payload = asRecord(envelope?.payload);
+    if (!envelope || !payload) continue;
+    if (envelope.channel === 'http' && envelope.direction === 'out') {
+      const url = asString(payload.url);
+      if (!url) continue;
+      pending.push({
+        method: String(payload.method ?? 'GET'),
+        path: new URL(url).pathname,
+        url,
+      });
+      continue;
+    }
+    if (envelope.channel !== 'http' || envelope.direction !== 'in') continue;
+    const url = asString(payload.url);
+    if (!url) continue;
+    const index = pending.findIndex((entry) => entry.url === url);
+    const matched = index >= 0 ? pending.splice(index, 1)[0] : undefined;
+    if (!matched) continue;
+    out.push({
+      method: matched.method,
+      path: matched.path,
+      status: Number(payload.status ?? 0),
+      body: payload.body,
+    });
+  }
+  return out;
+}
+
+function isReplayWsIn(envelope: Json): boolean {
+  const payload = asRecord(envelope.payload);
+  if (envelope.channel !== 'ws' || envelope.direction !== 'in' || !payload) return false;
+  const type = String(payload.type ?? '');
+  return type !== 'server_hello' && type !== 'ack';
+}
+
+function wsInFrames(frames: readonly unknown[]): Json[] {
+  return frames
+    .map(asRecord)
+    .filter((envelope): envelope is Json => envelope !== undefined && isReplayWsIn(envelope))
+    .map((envelope) => asRecord(envelope.payload))
+    .filter((payload): payload is Json => payload !== undefined);
+}
+
+function transcriptOpsOf(frame: Json): Json[] {
+  const payload = asRecord(frame.payload);
+  if (!Array.isArray(payload?.ops)) return [];
+  return payload.ops
+    .map((op) => asRecord(op))
+    .filter((op): op is Json => op !== undefined);
+}
+
+function opKinds(frame: Json): string[] {
+  return transcriptOpsOf(frame).map((op) => String(op.op ?? ''));
+}
+
+/**
+ * 脱敏适配（不是协议归一化）：
+ *   · `<text:length=N>` 是脱敏器替换后的占位，append 的 offset 仍指向**原文**子串；
+ *     占位串无法通过 ingress 的 overlap 校验（会触发 append-gap 补拉），而原文
+ *     已不可恢复 —— 故丢弃 append 分片；
+ *   · `<text:length=0>` 代表空串（长度信息完整，不是猜原文），丢弃对应的空 text/
+ *     thinking 帧，避免把占位字面量当成正文。
+ * 同一 frame 的完整 `frame.upsert` 保留，正文按完整占位（如 `<text:length=7>`）断言。
+ * 丢弃 append 后仍保留空 ops 帧，以推进录制里的逐 agent seq，避免假 seq-gap。
+ */
+function sanitizeReplayFrame(frame: Json): Json {
+  if (frame.type !== 'transcript.ops') return frame;
+  const payload = asRecord(frame.payload);
+  if (!payload) return frame;
+  const ops = transcriptOpsOf(frame).filter((op) => {
+    if (op.op === 'append') return false;
+    if (op.op !== 'frame.upsert') return true;
+    const inner = asRecord(op.frame);
+    if (!inner || (inner.kind !== 'text' && inner.kind !== 'thinking')) return true;
+    return inner.text !== '<text:length=0>';
+  });
+  return { ...frame, payload: { ...payload, ops } };
+}
+
+function prepareReplayFrames(frames: readonly unknown[], cwd: string): Json[] {
+  return wsInFrames(frames)
+    .map((frame) => asRecord(replaceCwdValue(frame, cwd)) ?? frame)
+    .map(sanitizeReplayFrame);
+}
+
+interface QuestionAnswer {
+  interactionId: string;
+  requestId: string;
+  questionId: string;
+  optionId: string;
+  optionIds: string[];
+  recordedOptionId?: string;
+}
+
+function recoverQuestion(frames: readonly unknown[]): QuestionAnswer | undefined {
+  let pending: Json | undefined;
+  let ended: Json | undefined;
+  for (const raw of frames) {
+    const envelope = asRecord(raw);
+    const payload = asRecord(envelope?.payload);
+    if (envelope?.channel !== 'ws' || envelope.direction !== 'in' || !payload) continue;
+    if (payload.type !== 'interaction' || payload.kind !== 'question') continue;
+    if (payload.status === 'pending' && !pending) pending = payload;
+    if (payload.status === 'ended') ended = payload;
+  }
+  if (!pending) return undefined;
+  const interactionId = asString(pending.interaction_id);
+  const request = asRecord(pending.request);
+  const questions = Array.isArray(request?.questions) ? request.questions : [];
+  const question = asRecord(questions[0]);
+  const questionId = asString(question?.id);
+  if (!interactionId || !questionId) return undefined;
+  const rawOptions = Array.isArray(question?.options) ? question.options : [];
+  const options = rawOptions.map(asRecord).filter((option): option is Json => option !== undefined);
+  const optionIds = options.map((option) => String(option.id ?? '')).filter(Boolean);
+  if (optionIds.length === 0) return undefined;
+
+  // 录制 ended response 的 answers 值是被选中的 label 占位；按 label 反推 option id。
+  const response = asRecord(ended?.response);
+  const answers = asRecord(response?.answers);
+  const selectedLabel = answers ? Object.values(answers)[0] : undefined;
+  const selected = options.find((option) => option.label === selectedLabel);
+
+  // 录制 answer POST 的 option_id 也被脱敏；用它的声明长度做一致性校验。
+  let recordedOptionId: string | undefined;
+  for (const raw of frames) {
+    const envelope = asRecord(raw);
+    const payload = asRecord(envelope?.payload);
+    if (envelope?.channel !== 'http' || envelope.direction !== 'out' || !payload) continue;
+    const url = asString(payload.url);
+    if (!url || !url.endsWith(`/interactions/${interactionId}`)) continue;
+    const body = asRecord(payload.body);
+    const answerMap = asRecord(body?.answers);
+    const answer = asRecord(answerMap?.[questionId]);
+    recordedOptionId = asString(answer?.option_id);
+  }
+
+  const optionId = asString(selected?.id) ?? optionIds[0]!;
+  return {
+    interactionId,
+    requestId: `${interactionId}#0`,
+    questionId,
+    optionId,
+    optionIds,
+    ...(recordedOptionId === undefined ? {} : { recordedOptionId }),
+  };
+}
+
+interface ApprovalAnswer {
+  interactionId: string;
+  requestId: string;
+  toolName?: string;
+  toolCallId?: string;
+  optionId: string;
+  recordedDecision?: string;
+}
+
+/** 从 pending/ended interaction 恢复审批身份；选项本身由适配器定义（不在 wire 里）。 */
+function recoverApproval(frames: readonly unknown[]): ApprovalAnswer | undefined {
+  let pending: Json | undefined;
+  let ended: Json | undefined;
+  for (const raw of frames) {
+    const envelope = asRecord(raw);
+    const payload = asRecord(envelope?.payload);
+    if (envelope?.channel !== 'ws' || envelope.direction !== 'in' || !payload) continue;
+    if (payload.type !== 'interaction' || payload.kind !== 'approval') continue;
+    if (payload.status === 'pending' && !pending) pending = payload;
+    if (payload.status === 'ended') ended = payload;
+  }
+  const interactionId = asString(pending?.interaction_id);
+  if (!interactionId) return undefined;
+  const request = asRecord(pending?.request);
+  const response = asRecord(ended?.response);
+  return {
+    interactionId,
+    // KAP 审批的 requestId 就是 interaction_id（提问才带 `#idx` 后缀）。
+    requestId: interactionId,
+    ...(asString(request?.tool_name) === undefined ? {} : { toolName: asString(request?.tool_name) }),
+    ...(asString(pending?.tool_call_id) === undefined
+      ? {}
+      : { toolCallId: asString(pending?.tool_call_id) }),
+    optionId: 'approve',
+    ...(asString(response?.decision) === undefined
+      ? {}
+      : { recordedDecision: asString(response?.decision) }),
+  };
+}
+
+interface SubagentRecording {
+  agentId: string;
+  model?: string;
+  toolCallId?: string;
+  /** `agent_call` display.prompt 的脱敏占位原文（含长度信息）。 */
+  taskPrompt?: string;
+  /** `agent_call` display.agent_name 的脱敏占位原文。 */
+  agentType?: string;
+  /** 子代理自身 transcript 的 frame kind 序列（过程流证据）。 */
+  transcriptKinds: string[];
+}
+
+function placeholderLength(value: string | undefined): number | undefined {
+  const match = /^<text:length=(\d+)>$/.exec(value ?? '');
+  return match ? Number(match[1]) : undefined;
+}
+
+/** 从 wire 恢复子代理身份与过程流证据（只读结构，不猜正文）。 */
+function recoverSubagent(frames: readonly unknown[]): SubagentRecording | undefined {
+  let agentId: string | undefined;
+  let model: string | undefined;
+  for (const raw of frames) {
+    const envelope = asRecord(raw);
+    const payload = asRecord(envelope?.payload);
+    if (envelope?.channel !== 'ws' || envelope.direction !== 'in' || !payload) continue;
+    if (payload.type === 'agent' && payload.agent_id !== 'main') {
+      agentId ??= asString(payload.agent_id);
+      model ??= asString(payload.model);
+    }
+    // 2.5 的子代理模型 / 关联 id 在扁平 task 帧上（transcript 线没有 task.upsert）。
+    if (payload.type === 'task' && payload.kind === 'subagent') {
+      agentId ??= asString(payload.child_agent_id);
+      model ??= asString(payload.model);
+    }
+  }
+  const transcriptKinds: string[] = [];
+  let toolCallId: string | undefined;
+  let taskPrompt: string | undefined;
+  let agentType: string | undefined;
+  for (const raw of frames) {
+    const envelope = asRecord(raw);
+    const payload = asRecord(envelope?.payload);
+    if (envelope?.channel !== 'ws' || envelope.direction !== 'in' || !payload) continue;
+    if (payload.type !== 'transcript.ops') continue;
+    const inner = asRecord(payload.payload);
+    if (!inner) continue;
+    const ops = Array.isArray(inner.ops) ? inner.ops : [];
+    if (inner.agent_id !== 'main' && agentId !== undefined && inner.agent_id === agentId) {
+      for (const op of ops) {
+        const record = asRecord(op);
+        const frame = asRecord(record?.frame);
+        if (record?.op === 'frame.upsert' && typeof frame?.kind === 'string') {
+          transcriptKinds.push(frame.kind);
+        }
+      }
+      continue;
+    }
+    for (const op of ops) {
+      const record = asRecord(op);
+      const frame = asRecord(record?.frame);
+      if (record?.op !== 'frame.upsert' || frame?.kind !== 'tool') continue;
+      const display = asRecord(frame.display);
+      if (display?.kind !== 'agent_call') continue;
+      const refs = Array.isArray(frame.agentRefs) ? frame.agentRefs : [];
+      const ref = refs.map(asRecord).find((entry) => entry?.role === 'child');
+      toolCallId ??= asString(frame.toolCallId);
+      agentId ??= asString(ref?.agentId);
+      taskPrompt ??= asString(display.prompt);
+      agentType ??= asString(display.agent_name);
+    }
+  }
+  if (!agentId) return undefined;
+  return {
+    agentId,
+    ...(model === undefined ? {} : { model }),
+    ...(toolCallId === undefined ? {} : { toolCallId }),
+    ...(taskPrompt === undefined ? {} : { taskPrompt }),
+    ...(agentType === undefined ? {} : { agentType }),
+    transcriptKinds,
+  };
+}
+
+interface ScenarioData {
+  scenario: ScenarioName;
+  cwd: string;
+  httpResponses: FakeKapRecordedHttp[];
+  sessionId: string;
+  promptId: string;
+  promptText: string;
+  modelId?: string;
+  recordedFrames: Json[];
+  beforeFrames: Json[];
+  afterFrames: Json[];
+  question?: QuestionAnswer;
+  approval?: ApprovalAnswer;
+  subagent?: SubagentRecording;
+}
+
+function loadScenario(scenario: ScenarioName, cwd: string): ScenarioData {
+  const ref = REF_OF(scenario);
+  const frames = readWireFrames(ref);
+  const httpResponses = pairHttpResponses(frames);
+  const createSession = httpResponses.find(
+    (entry) => entry.method === 'POST' && entry.path === '/api/v1/sessions',
+  );
+  const createSessionData = asRecord(asRecord(createSession?.body)?.data);
+  const sessionId = asString(createSessionData?.id);
+  if (!sessionId) throw new Error(`${scenario}: 录制缺少 POST /sessions 的 session id`);
+
+  const promptResponse = httpResponses.find(
+    (entry) => entry.method === 'POST' && entry.path.endsWith('/prompts') && entry.status === 200,
+  );
+  const promptResponseData = asRecord(asRecord(promptResponse?.body)?.data);
+  const promptId = asString(promptResponseData?.prompt_id);
+  if (!promptId) throw new Error(`${scenario}: 录制缺少 POST /prompts 的 prompt_id`);
+
+  let promptText: string | undefined;
+  let modelId: string | undefined;
+  for (const raw of frames) {
+    const envelope = asRecord(raw);
+    const payload = asRecord(envelope?.payload);
+    if (envelope?.channel !== 'http' || envelope.direction !== 'out' || !payload) continue;
+    const url = asString(payload.url);
+    if (!url) continue;
+    if (payload.method === 'POST' && url.endsWith('/api/v1/sessions')) {
+      const body = asRecord(payload.body);
+      modelId = asString(asRecord(body?.agent_config)?.model);
+    }
+    if (payload.method === 'POST' && url.endsWith('/prompts')) {
+      const bodyContent = asRecord(payload.body)?.content;
+      const content = Array.isArray(bodyContent) ? bodyContent : [];
+      promptText = asString(asRecord(content[0])?.text);
+    }
+  }
+  if (!promptText) throw new Error(`${scenario}: 录制缺少 prompt 出站正文占位`);
+
+  const recordedFrames = wsInFrames(frames);
+  const question = scenario === 'question' ? recoverQuestion(frames) : undefined;
+  if (scenario === 'question' && !question) throw new Error('question: 录制缺少可恢复的 pending question');
+  const approval = scenario === 'approval' ? recoverApproval(frames) : undefined;
+  if (scenario === 'approval' && !approval) throw new Error('approval: 录制缺少可恢复的 pending approval');
+  const subagent = scenario === 'subagent' ? recoverSubagent(frames) : undefined;
+  if (scenario === 'subagent' && !subagent) throw new Error('subagent: 录制缺少子代理派发证据');
+  if (scenario === 'subagent' && subagent && subagent.transcriptKinds.length === 0) {
+    throw new Error('subagent: 录制缺少子代理自身过程流');
+  }
+
+  // question / approval 在 pending interaction 后暂停；cancel 在 abort 出站请求前暂停。
+  let splitIndex = -1;
+  if (scenario === 'question' || scenario === 'approval') {
+    const kind = scenario;
+    const interactionId = scenario === 'question' ? question?.interactionId : approval?.interactionId;
+    splitIndex = frames.findIndex((raw) => {
+      const envelope = asRecord(raw);
+      const payload = asRecord(envelope?.payload);
+      return (
+        envelope?.channel === 'ws' &&
+        envelope.direction === 'in' &&
+        payload?.type === 'interaction' &&
+        payload.status === 'pending' &&
+        payload.kind === kind &&
+        payload.interaction_id === interactionId
+      );
+    });
+    if (splitIndex < 0) throw new Error(`${scenario}: 找不到 pending interaction 帧`);
+  } else if (scenario === 'cancel') {
+    splitIndex = frames.findIndex((raw) => {
+      const envelope = asRecord(raw);
+      const payload = asRecord(envelope?.payload);
+      const url = asString(payload?.url);
+      return (
+        envelope?.channel === 'http' &&
+        envelope.direction === 'out' &&
+        payload?.method === 'POST' &&
+        url !== undefined &&
+        url.endsWith(':abort')
+      );
+    });
+    if (splitIndex < 0) throw new Error('cancel: 找不到 :abort 出站请求');
+  }
+
+  const beforeFrames =
+    splitIndex < 0 ? prepareReplayFrames(frames, cwd) : prepareReplayFrames(frames.slice(0, splitIndex + 1), cwd);
+  const afterFrames =
+    splitIndex < 0 ? [] : prepareReplayFrames(frames.slice(splitIndex + 1), cwd);
+
+  return {
+    scenario,
+    cwd,
+    httpResponses,
+    sessionId,
+    promptId,
+    promptText,
+    ...(modelId === undefined ? {} : { modelId }),
+    recordedFrames,
+    beforeFrames,
+    afterFrames,
+    ...(question === undefined ? {} : { question }),
+    ...(approval === undefined ? {} : { approval }),
+    ...(subagent === undefined ? {} : { subagent }),
+  };
+}
+
+interface ScenarioRun {
+  rig: KimiPublicPipeline;
+  server: FakeKapServer;
+  data: ScenarioData;
+  asked?: Extract<EngineEvent, { type: 'permission.request' }>;
+  answerPost?: { path: string; body: unknown };
+  resolved?: Extract<EngineEvent, { type: 'permission.resolved' }>;
+  abortRequest?: { path: string; body: unknown };
+  report: ReturnType<KimiPublicPipeline['driver']['finalize']>;
+}
+
+function isEventOf<T extends EngineEvent['type']>(
+  event: EngineEvent,
+  type: T,
+): event is Extract<EngineEvent, { type: T }> {
+  return event.type === type;
+}
+
+async function waitForEvent<T extends EngineEvent['type']>(
+  rig: KimiPublicPipeline,
+  type: T,
+  predicate: (event: Extract<EngineEvent, { type: T }>) => boolean = () => true,
+): Promise<Extract<EngineEvent, { type: T }>> {
+  await waitUntil(
+    () => rig.driver.events.some((event) => isEventOf(event, type) && predicate(event)),
+    `event ${type}`,
+  );
+  const found = rig.driver.events.find(
+    (event): event is Extract<EngineEvent, { type: T }> => isEventOf(event, type) && predicate(event),
+  );
+  if (!found) throw new Error(`event ${type} disappeared after wait`);
+  return found;
+}
+
+async function sendFrames(server: FakeKapServer, frames: readonly Json[]): Promise<void> {
+  for (const frame of frames) {
+    expect(server.sendRecordedFrame(frame)).toBeGreaterThan(0);
+  }
+}
+
+async function waitForSecondStatus(server: FakeKapServer): Promise<void> {
+  await waitUntil(
+    () =>
+      server.requests.filter(
+        (request) => request.method === 'GET' && request.path.endsWith('/status'),
+      ).length >= 2,
+    'recording\'s second status refresh',
+  );
+}
+
+async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
+  const cwd = mkdtempSync(join(state.dir, 'cwd-'));
+  const data = loadScenario(scenario, cwd);
+  const server = await FakeKapServer.start({
+    sessionId: data.sessionId,
+    promptId: data.promptId,
+    recordedHttp: data.httpResponses,
+  });
+  const rig = await startKimiPublicPipeline({ cwd, modelId: data.modelId, server });
+  rigs.push(rig);
+
+  const started = await rig.driver.start();
+  expect(started.engineSessionId).toBe(data.sessionId);
+  await server.waitForSubscription();
+  expect(server.connections).toHaveLength(1);
+  expect(server.clientHelloCount).toBe(1);
+  expect(server.subscribeRequests.length).toBeGreaterThanOrEqual(1);
+  expect(
+    data.recordedFrames.some((frame) => frame.type === 'server_hello' || frame.type === 'ack'),
+  ).toBe(false);
+
+  const promptPromise = rig.driver.prompt(data.promptText);
+  const submitted = await server.waitForPrompt();
+  expect(submitted.body).toMatchObject({ content: [{ type: 'text', text: data.promptText }] });
+  // 等 prompt POST 响应被适配器消费（active.promptId 落地），再放 WS 完成帧。
+  await new Promise<void>((resolve) => setTimeout(resolve, 20));
+
+  let asked: ScenarioRun['asked'];
+  let answerPost: ScenarioRun['answerPost'];
+  let resolved: ScenarioRun['resolved'];
+  let abortRequest: ScenarioRun['abortRequest'];
+
+  if (scenario === 'question' && data.question) {
+    await sendFrames(server, data.beforeFrames);
+    asked = await waitForEvent(
+      rig,
+      'permission.request',
+      (event) => event.requestId === data.question?.requestId && event.isQuestion === true,
+    );
+    rig.driver.answerPermission(asked.requestId, data.question.optionId);
+    answerPost = await server.waitForRequest(
+      (request) =>
+        request.method === 'POST' &&
+        request.path ===
+          `/api/v1/sessions/${data.sessionId}/interactions/${data.question?.interactionId}`,
+      'POST /sessions/:id/interactions/:interactionId',
+    );
+    resolved = await waitForEvent(
+      rig,
+      'permission.resolved',
+      (event) => event.requestId === data.question?.requestId && event.optionId === data.question?.optionId,
+    );
+    await sendFrames(server, data.afterFrames);
+  } else if (scenario === 'approval' && data.approval) {
+    await sendFrames(server, data.beforeFrames);
+    asked = await waitForEvent(
+      rig,
+      'permission.request',
+      (event) =>
+        event.requestId === data.approval?.requestId && event.isQuestion === false,
+    );
+    rig.driver.answerPermission(asked.requestId, data.approval.optionId);
+    answerPost = await server.waitForRequest(
+      (request) =>
+        request.method === 'POST' &&
+        request.path ===
+          `/api/v1/sessions/${data.sessionId}/interactions/${data.approval?.interactionId}`,
+      'POST /sessions/:id/interactions/:interactionId',
+    );
+    resolved = await waitForEvent(
+      rig,
+      'permission.resolved',
+      (event) =>
+        event.requestId === data.approval?.requestId && event.optionId === data.approval?.optionId,
+    );
+    await sendFrames(server, data.afterFrames);
+  } else if (scenario === 'cancel') {
+    await sendFrames(server, data.beforeFrames);
+    const cancellation = rig.driver.cancel();
+    abortRequest = await server.waitForRequest(
+      (request) => request.method === 'POST' && request.path.endsWith(':abort'),
+      'POST /sessions/:id/prompts/:promptId:abort',
+    );
+    await cancellation;
+    await sendFrames(server, data.afterFrames);
+  } else {
+    await sendFrames(server, data.beforeFrames);
+  }
+
+  await withDeadline(promptPromise, `${scenario} replayed prompt`);
+  await rig.driver.settleChanges();
+  await waitForSecondStatus(server);
+  await rig.driver.dispose();
+  const report = rig.driver.finalize();
+
+  return {
+    rig,
+    server,
+    data,
+    ...(asked === undefined ? {} : { asked }),
+    ...(answerPost === undefined ? {} : { answerPost }),
+    ...(resolved === undefined ? {} : { resolved }),
+    ...(abortRequest === undefined ? {} : { abortRequest }),
+    report,
+  };
+}
+
+function normalizeCwdPath(path: string, cwd: string): string {
+  return path.split(cwd).join('<cwd>');
+}
+
+function normalizeHttpPath(path: string, sessionId: string): string {
+  return path
+    .split(sessionId)
+    .join('<sessionId>')
+    .replace(/question_[A-Za-z0-9-]+/g, '<interactionId>')
+    .replace(/approval_[A-Za-z0-9-]+/g, '<interactionId>')
+    .replace(/msg_[A-Za-z0-9]+/g, '<promptId>');
+}
+
+function summarizeDiff(
+  diff: { path?: string; oldText?: string; newText?: string } | undefined,
+  cwd: string,
+): Json | undefined {
+  if (!diff) return undefined;
+  return {
+    ...(diff.path === undefined ? {} : { path: normalizeCwdPath(diff.path, cwd) }),
+    ...(diff.oldText === undefined ? {} : { oldText: diff.oldText }),
+    ...(diff.newText === undefined ? {} : { newText: diff.newText }),
+  };
+}
+
+function summarizeEvents(events: readonly EngineEvent[], cwd: string): unknown[] {
+  const out: unknown[] = [];
+  for (const event of events) {
+    switch (event.type) {
+      case 'turn.started':
+        out.push({ type: event.type, turnId: event.turnId });
+        break;
+      case 'text.delta':
+        out.push({ type: event.type, turnId: event.turnId, text: event.text });
+        break;
+      case 'thinking.delta':
+        out.push({ type: event.type, turnId: event.turnId, text: event.text });
+        break;
+      case 'tool.upsert': {
+        const diff = summarizeDiff(event.content?.diff, cwd);
+        out.push({
+          type: event.type,
+          turnId: event.turnId,
+          status: event.status,
+          toolKind: event.toolKind,
+          toolName: event.toolName,
+          locations: event.locations?.map((path) => normalizeCwdPath(path, cwd)),
+          ...(diff === undefined ? {} : { diff }),
+          ...(event.content?.text === undefined ? {} : { text: event.content.text }),
+        });
+        break;
+      }
+      case 'permission.request':
+        out.push({
+          type: event.type,
+          isQuestion: event.isQuestion === true,
+          multiSelect: event.multiSelect === true,
+          optionIds: event.options.map((option) => option.optionId),
+        });
+        break;
+      case 'permission.resolved':
+        out.push({ type: event.type, optionId: event.optionId });
+        break;
+      case 'turn.ended':
+        out.push({
+          type: event.type,
+          turnId: event.turnId,
+          stopReason: event.stopReason,
+          backgroundPending: event.backgroundPending,
+          usage: event.usage,
+        });
+        break;
+      case 'session.status':
+        out.push({ type: event.type, status: event.status });
+        break;
+      case 'system.notice':
+        out.push({ type: event.type });
+        break;
+      case 'error':
+        out.push({ type: event.type, source: event.source, code: event.code });
+        break;
+      default:
+        break;
+    }
+  }
+  return out;
+}
+
+/** 子代理元数据摘要：只留结构字段，正文一律是脱敏占位。 */
+function summarizeSubagent(subagent: NonNullable<ToolCallContent['subagent']>): Json {
+  return {
+    ...(subagent.model === undefined ? {} : { model: subagent.model }),
+    ...(subagent.name === undefined ? {} : { name: subagent.name }),
+    ...(subagent.modelSource === undefined ? {} : { modelSource: subagent.modelSource }),
+    ...(subagent.agentType === undefined ? {} : { agentType: subagent.agentType }),
+    ...(subagent.ids === undefined ? {} : { ids: subagent.ids }),
+    ...(subagent.transcriptIds === undefined ? {} : { transcriptIds: subagent.transcriptIds }),
+    ...(subagent.stats === undefined ? {} : { stats: subagent.stats }),
+    ...(subagent.resultSource === undefined ? {} : { resultSource: subagent.resultSource }),
+  };
+}
+
+/** 子代理过程流摘要：seq/kind/工具结构保留，正文与输入输出按脱敏占位比对。 */
+function summarizeTranscript(
+  entries: NonNullable<NonNullable<ToolCallContent['progress']>['transcript']>,
+): Json[] {
+  return entries.map((entry) => ({
+    seq: entry.seq,
+    kind: entry.kind,
+    ...(entry.text === undefined ? {} : { text: entry.text }),
+    ...(entry.input === undefined ? {} : { input: entry.input }),
+    ...(entry.output === undefined ? {} : { output: entry.output }),
+    ...(entry.toolCallId === undefined ? {} : { toolCallId: entry.toolCallId }),
+    ...(entry.toolKind === undefined ? {} : { toolKind: entry.toolKind }),
+    ...(entry.toolName === undefined ? {} : { toolName: entry.toolName }),
+    ...(entry.streaming === undefined ? {} : { streaming: entry.streaming }),
+    ...(entry.ok === undefined ? {} : { ok: entry.ok }),
+  }));
+}
+
+function summarizeMessages(messages: readonly UnifiedMessage[], cwd: string): unknown[] {
+  const out: unknown[] = [];
+  for (const message of messages) {
+    if (message.kind === 'text') {
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        text: message.text,
+        streaming: message.streaming,
+      });
+    } else if (message.kind === 'tool_call') {
+      const diff = summarizeDiff(message.content?.diff, cwd);
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        toolKind: message.toolKind,
+        toolName: message.toolName,
+        status: message.status,
+        locations: message.locations?.map((path) => normalizeCwdPath(path, cwd)),
+        ...(diff === undefined ? {} : { diff }),
+        ...(message.content?.text === undefined ? {} : { text: message.content.text }),
+        ...(message.content?.taskPrompt === undefined
+          ? {}
+          : { taskPrompt: message.content.taskPrompt }),
+        ...(message.content?.subagent === undefined
+          ? {}
+          : { subagent: summarizeSubagent(message.content.subagent) }),
+        ...(message.content?.progress?.transcript === undefined
+          ? {}
+          : { transcript: summarizeTranscript(message.content.progress.transcript) }),
+        ...(message.content?.receipt === undefined ? {} : { receipt: message.content.receipt }),
+        ...(message.content?.background === undefined
+          ? {}
+          : { background: message.content.background }),
+        ...(message.content?.bgTracking === undefined
+          ? {}
+          : { bgTracking: message.content.bgTracking }),
+      });
+    } else if (message.kind === 'permission') {
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        isQuestion: false,
+        optionIds: message.options.map((option) => option.optionId),
+        ...(message.answeredOptionId === undefined
+          ? {}
+          : { answeredOptionId: message.answeredOptionId }),
+      });
+    } else if (message.kind === 'ask_user') {
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        multiSelect: message.multiSelect === true,
+        answeredOptionId: message.answeredOptionId,
+        optionIds: message.options?.map((option) => option.optionId),
+      });
+    } else if (message.kind === 'turn_end') {
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        stopReason: message.stopReason,
+        engine: message.engine,
+      });
+    }
+  }
+  return out;
+}
+
+function summarizeRemote(rig: KimiPublicPipeline, cwd: string): unknown[] {
+  const out: unknown[] = [];
+  for (const message of rig.driver.remoteMessages) {
+    if (message.kind === 'text' || message.kind === 'thinking') {
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        text: message.text,
+        streaming: message.streaming,
+      });
+    } else if (message.kind === 'tool_call') {
+      const diff = summarizeDiff(message.diff, cwd);
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        toolKind: message.toolKind,
+        toolName: message.toolName,
+        status: message.status,
+        locations: message.locations?.map((path) => normalizeCwdPath(path, cwd)),
+        ...(diff === undefined ? {} : { diff }),
+        ...(message.detail === undefined ? {} : { detail: message.detail }),
+      });
+    } else if (message.kind === 'ask_user') {
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        multiSelect: message.multiSelect === true,
+        answeredOptionId: message.answeredOptionId,
+        optionIds: message.options?.map((option) => option.optionId),
+      });
+    } else if (message.kind === 'turn_end') {
+      out.push({ kind: message.kind, turnId: message.turnId, stopReason: message.stopReason });
+    }
+  }
+  return out;
+}
+
+function countBy(values: readonly string[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const value of values) out[value] = (out[value] ?? 0) + 1;
+  return out;
+}
+
+function summarizeWire(server: FakeKapServer, data: ScenarioData): Json {
+  const replayed = server.outboundFrames;
+  const recordedOps = data.recordedFrames
+    .filter((frame) => frame.type === 'transcript.ops')
+    .flatMap(opKinds);
+  const replayedOps = replayed
+    .filter((frame) => frame.type === 'transcript.ops')
+    .flatMap(opKinds);
+  return {
+    http: countBy(
+      server.requests.map(
+        (request) => `${request.method} ${normalizeHttpPath(request.path, data.sessionId)}`,
+      ),
+    ),
+    recorded: {
+      wsIn: countBy(data.recordedFrames.map((frame) => String(frame.type ?? ''))),
+      ops: countBy(recordedOps),
+    },
+    replayed: {
+      wsIn: countBy(replayed.map((frame) => String(frame.type ?? ''))),
+      ops: countBy(replayedOps),
+    },
+  };
+}
+
+function summarizeRest(server: FakeKapServer, data: ScenarioData): unknown[] | undefined {
+  const rest = server.requests.filter(
+    (request) =>
+      request.method === 'POST' &&
+      (request.path.includes('/interactions/') || request.path.endsWith(':abort')),
+  );
+  if (rest.length === 0) return undefined;
+  return rest.map((request) => ({
+    method: request.method,
+    path: normalizeHttpPath(request.path, data.sessionId),
+    body: request.body,
+  }));
+}
+
+function summarizeRun(run: ScenarioRun): Json {
+  const { rig, server, data } = run;
+  const rest = summarizeRest(server, data);
+  return {
+    events: summarizeEvents(rig.driver.events, data.cwd),
+    eventTypes: [...new Set(rig.driver.events.map((event) => event.type))],
+    messages: summarizeMessages(rig.driver.messages, data.cwd),
+    remoteMessages: summarizeRemote(rig, data.cwd),
+    wire: summarizeWire(server, data),
+    ...(rest === undefined ? {} : { rest }),
+  };
+}
+
+for (const scenario of SCENARIOS) {
+  describe(`kimi 录制回放：${scenario}`, () => {
+    it('缺失夹具/期望时直接红，而不是空断言通过', () => {
+      expect(() => readWireFrames({ engine: ENGINE, scenario: '__missing__' })).toThrow(/缺少 wire/);
+      expect(() => readMeta({ engine: ENGINE, scenario: '__missing__' })).toThrow(/缺少场景元数据/);
+      expect(() => readExpected({ engine: ENGINE, scenario: '__missing__' })).toThrow(/缺少期望输出/);
+    });
+
+    it('夹具存在且元数据可审计', () => {
+      expect(listScenarios(ENGINE)).toContain(scenario);
+      const meta = readMeta(REF_OF(scenario));
+      expect(meta.normalizer).toBe('kimi.kap.wire');
+      expect(meta.source).toBe('recorded');
+      expect(meta.protocolGen).toBe('kimi.kap.wire.v2');
+      expect(meta.engineVersion).toBeTruthy();
+      expect(readWireFrames(REF_OF(scenario)).length).toBeGreaterThan(0);
+    });
+
+    it('真实 adapter 回放：录制 HTTP/WS + 真实下游折叠', async () => {
+      const mode = snapshotMode();
+      assertRecordAllowed(mode);
+      const run = await runScenario(scenario);
+      const summary = normalizeTokens(summarizeRun(run));
+      const serialized = stableStringify(summary);
+      if (mode === 'refresh') {
+        writeFileSync(join(scenarioDir(REF_OF(scenario)), 'expected.json'), `${serialized}\n`, 'utf8');
+      } else {
+        const expected = readExpected(REF_OF(scenario));
+        expect(serialized).toBe(stableStringify(expected));
+      }
+
+      expect(run.report.ok).toBe(true);
+      expect(run.report.violations).toEqual([]);
+      expect(run.report.openTurns).toEqual([]);
+      expect(run.rig.driver.errors).toEqual([]);
+
+      if (scenario === 'question' && run.data.question) {
+        expect(run.asked).toBeDefined();
+        expect(run.asked?.options.map((option) => option.optionId)).toEqual(
+          expect.arrayContaining([run.data.question.optionId]),
+        );
+        expect(run.answerPost?.body).toEqual({
+          kind: 'question',
+          method: 'click',
+          answers: {
+            [run.data.question.questionId]: {
+              kind: 'single',
+              option_id: run.data.question.optionId,
+            },
+          },
+        });
+        expect(run.resolved?.optionId).toBe(run.data.question.optionId);
+        const placeholder = /^<text:length=(\d+)>$/.exec(run.data.question.recordedOptionId ?? '');
+        if (placeholder) {
+          expect(Number(placeholder[1])).toBe(run.data.question.optionId.length);
+        }
+        const card = run.rig.driver.messages.find(
+          (message) => message.kind === 'ask_user',
+        );
+        expect(card?.kind).toBe('ask_user');
+        if (card?.kind === 'ask_user') {
+          expect(card.answeredOptionId).toBe(run.data.question.optionId);
+          expect(card.answeredOptionId).not.toBe('__cancelled__');
+        }
+        const remoteCard = run.rig.driver.remoteMessages.find(
+          (message) => message.kind === 'ask_user',
+        );
+        expect(remoteCard?.kind).toBe('ask_user');
+        if (remoteCard?.kind === 'ask_user') {
+          expect(remoteCard.answeredOptionId).toBe(run.data.question.optionId);
+        }
+      }
+
+      if (scenario === 'approval' && run.data.approval) {
+        expect(run.asked).toBeDefined();
+        expect(run.asked?.isQuestion).toBe(false);
+        expect(run.asked?.requestId).toBe(run.data.approval.requestId);
+        // 适配器声明的审批选项（引擎 wire 只给 tool_name/action，不含选项）。
+        expect(run.asked?.options.map((option) => option.optionId)).toEqual([
+          'approve',
+          'approve_session',
+          'reject',
+        ]);
+        expect(run.answerPost?.body).toEqual({ kind: 'approval', decision: 'approved' });
+        expect(run.resolved?.optionId).toBe('approve');
+        // 录制里引擎回执的 decision 占位长度必须与 'approved' 一致（未被改动）。
+        expect(placeholderLength(run.data.approval.recordedDecision)).toBe('approved'.length);
+        const permissionCard = run.rig.driver.messages.find(
+          (message) => message.kind === 'permission',
+        );
+        expect(permissionCard?.kind).toBe('permission');
+        if (permissionCard?.kind === 'permission') {
+          expect(permissionCard.answeredOptionId).toBe('approve');
+          expect(permissionCard.options.map((option) => option.optionId)).toEqual([
+            'approve',
+            'approve_session',
+            'reject',
+          ]);
+        }
+        const toolCard = run.rig.driver.messages.find(
+          (message) => message.kind === 'tool_call' && message.toolKind === 'execute',
+        );
+        expect(toolCard?.kind).toBe('tool_call');
+        if (toolCard?.kind === 'tool_call') expect(toolCard.status).toBe('completed');
+      }
+
+      if (scenario === 'subagent' && run.data.subagent) {
+        const recorded = run.data.subagent;
+        const card = run.rig.driver.messages.find(
+          (message): message is Extract<UnifiedMessage, { kind: 'tool_call' }> =>
+            message.kind === 'tool_call' && message.content?.taskPrompt !== undefined,
+        );
+        expect(card, '未找到带任务书的子代理卡').toBeTruthy();
+        expect(card!.content?.taskPrompt).toBe(recorded.taskPrompt);
+        // 开卡时 text 与任务书同源（渲染层靠相等去重）；终态 text 被结果正文覆盖。
+        const opening = run.rig.driver.events.find(
+          (event): event is Extract<EngineEvent, { type: 'tool.upsert' }> =>
+            event.type === 'tool.upsert' &&
+            event.toolCallId === recorded.toolCallId &&
+            event.content?.taskPrompt !== undefined,
+        );
+        expect(opening?.content?.text).toBe(recorded.taskPrompt);
+        if (card!.content?.text !== undefined) {
+          expect(card!.content.text).toMatch(/^<text:length=\d+>$/);
+        }
+        expect(card!.content?.subagent?.agentType).toBe(recorded.agentType);
+        expect(card!.status).toBe('completed');
+        // 硬断言：扁平 task 帧的 model 必须落到卡上（漏接时卡只有 agentType）。
+        expect(recorded.model).toBeTruthy();
+        expect(card!.content?.subagent?.model).toBe(recorded.model);
+        // child_agent_id = 子会话 id：卡的 transcriptIds 必须指向它（⤢/手机按此寻址）。
+        expect(card!.content?.subagent?.transcriptIds).toEqual([recorded.agentId]);
+        // 过程流必须非空（agent-0 的 thinking/正文；夹具里只有正文帧保留占位）。
+        const transcript = card!.content?.progress?.transcript ?? [];
+        expect(recorded.transcriptKinds.length).toBeGreaterThan(0);
+        expect(transcript.length).toBeGreaterThan(0);
+        expect(
+          transcript.some(
+            (entry) =>
+              (entry.kind === 'text' || entry.kind === 'think') &&
+              typeof entry.text === 'string' &&
+              /^<text:length=\d+>$/.test(entry.text),
+          ),
+        ).toBe(true);
+        // 远程投影同样要有模型 / transcriptIds / 过程流（手机端渲染依赖）。
+        const remoteTask = run.rig.driver.remoteMessages.find(
+          (message) => message.kind === 'tool_call' && message.task !== undefined,
+        );
+        expect(remoteTask?.kind).toBe('tool_call');
+        if (remoteTask?.kind === 'tool_call') {
+          expect(remoteTask.task?.subagent?.model).toBe(recorded.model);
+          expect(remoteTask.task?.subagent?.transcriptIds).toEqual([recorded.agentId]);
+          const remoteTranscript = remoteTask.task?.progress?.transcript ?? [];
+          expect(remoteTranscript.length).toBeGreaterThan(0);
+        }
+        const taskFrame = run.data.recordedFrames.find(
+          (frame) =>
+            frame.type === 'task' &&
+            frame.kind === 'subagent' &&
+            frame.child_agent_id === recorded.agentId,
+        );
+        expect(taskFrame).toMatchObject({ model: recorded.model });
+      }
+
+      if (scenario === 'cancel') {
+        expect(run.abortRequest?.path.endsWith(':abort')).toBe(true);
+        expect(run.abortRequest?.body).toEqual({});
+        const ended = run.rig.driver.events.filter((event) => event.type === 'turn.ended');
+        expect(ended).toHaveLength(1);
+        expect(ended[0]).toMatchObject({ stopReason: 'cancelled' });
+      }
+
+      if (scenario === 'edit') {
+        const toolCard = run.rig.driver.messages.find(
+          (message) => message.kind === 'tool_call',
+        );
+        expect(toolCard?.kind).toBe('tool_call');
+        if (toolCard?.kind === 'tool_call') {
+          expect(toolCard.locations ?? []).toEqual(
+            expect.arrayContaining([`${run.data.cwd}/WIRE_EDIT.txt`]),
+          );
+          expect(toolCard.status).toBe('completed');
+        }
+        const terminal = run.rig.driver.events
+          .filter(
+            (event): event is Extract<EngineEvent, { type: 'tool.upsert' }> =>
+              event.type === 'tool.upsert',
+          )
+          .find((event) => event.status === 'completed');
+        expect(terminal?.locations ?? []).toEqual([`${run.data.cwd}/WIRE_EDIT.txt`]);
+      }
+    });
+  });
+}

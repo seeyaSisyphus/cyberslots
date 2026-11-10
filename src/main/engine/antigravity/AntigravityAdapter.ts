@@ -24,7 +24,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { compatAudit } from '../compatAudit';
-import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
 import { readInlineImageCapped } from '../imageCap';
 import { buildToolCard, buildToolContent, SettledTools } from '../toolCard';
 import { estimateApiCalls, feedUsage, TurnUsageAccumulator, usageFromBreakdown } from '../turnUsage';
@@ -712,12 +712,6 @@ export class AntigravityAdapter implements EngineAdapter {
       this.contextSize = size;
       this.emitUsageUpdate();
     }
-  }
-
-  /** 在途用量快照（close/delete 前冲账与周期检查点共用）。与 finishTurn 同源
-   *  累计器，不消费任何槽；零累计返回 null。 */
-  snapshotInFlightUsage(): InFlightUsageSnapshot | null {
-    return this.turnUsage.snapshot();
   }
 
   async dispose(): Promise<void> {

@@ -316,6 +316,16 @@ export interface ClaudeAdapterOptions {
   mcpServerNames?: string[];
   /** 回合活性看门狗（分钟）：连续无协议事件判僵死并中止；0 = 关，缺省 = 默认 30。 */
   turnTimeoutMin?: number;
+  /** 构造期进程注入（测试/外部宿主接缝，与 createTransport/createProcess 同构）。
+   *  缺省 = 真实 spawn。注入方必须返回与真实子进程同形的 ChildProcessWithoutNullStreams；
+   *  适配器仍按原顺序跑 init/control_request 握手（不跳过协议）。 */
+  createProcess?: (options: {
+    command: string;
+    args: string[];
+    cwd: string;
+    env: NodeJS.ProcessEnv;
+    shell: boolean;
+  }) => ChildProcessWithoutNullStreams;
 }
 
 interface PendingPermission {
@@ -975,15 +985,26 @@ export class ClaudeAdapter implements EngineAdapter {
   private spawnProcess(): void {
     const args = this.buildSpawnArgs();
     const spec = resolveClaudeCli(args, this.opts.cliEntry);
-    const child = spawn(spec.command, spec.args, {
-      cwd: this.opts.cwd,
-      shell: spec.shell ?? false,
-      // 内置代理开关最后合入（见 claudeSpawnEnvWithBuiltinSwitches）：只覆盖台账登记的
-      // 受控变量（用户自己配的同名变量在 settings.json 里仍由 CLI 后读、优先级更高）。
-      env: claudeSpawnEnvWithBuiltinSwitches(spec, this.builtinSwitches, this.skillProposals),
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true, // 防止 Windows 下闪出 cmd 控制台窗口
-    }) as ChildProcessWithoutNullStreams;
+    // 内置代理开关最后合入（见 claudeSpawnEnvWithBuiltinSwitches）：只覆盖台账登记的
+    // 受控变量（用户自己配的同名变量在 settings.json 里仍由 CLI 后读、优先级更高）。
+    const spawnEnv = claudeSpawnEnvWithBuiltinSwitches(spec, this.builtinSwitches, this.skillProposals);
+    // 构造期进程接缝：注入方拿到的启动面与真实 spawn 完全同源（同一 spec/env），
+    // 仍由本适配器按原顺序驱动 init/control_request 握手；缺省 = 真实 spawn。
+    const child = this.opts.createProcess
+      ? this.opts.createProcess({
+          command: spec.command,
+          args: spec.args,
+          cwd: this.opts.cwd,
+          env: spawnEnv,
+          shell: spec.shell ?? false,
+        })
+      : (spawn(spec.command, spec.args, {
+          cwd: this.opts.cwd,
+          shell: spec.shell ?? false,
+          env: spawnEnv,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true, // 防止 Windows 下闪出 cmd 控制台窗口
+        }) as ChildProcessWithoutNullStreams);
     this.child = child;
     // spawn 旗标已携带 --effort（buildSpawnArgs，this.effort 非空时）：新进程的
     // 生效档 = 旗标钳位后的档（xhigh→high），记账同步 —— 防（重）spawn 后记账滞留旧值，导致
@@ -2699,6 +2720,11 @@ export class ClaudeAdapter implements EngineAdapter {
     this.stdoutReader.push(chunk);
   }
 
+  /** 公开 stdout 行入口：真实 spawn 与回放/测试共用同一解析器（不另造第二套语义）。 */
+  ingestStreamLine(line: string): void {
+    this.handleLine(line);
+  }
+
   private handleLine(line: string): void {
     let ev: Record<string, unknown>;
     try {
@@ -2837,6 +2863,9 @@ export class ClaudeAdapter implements EngineAdapter {
       case 'started': {
         // 确认锚点：此刻起模型的下一次请求必然带上这条输入。
         // **台账保留**（只翻 confirmed 位）—— 等终态帧来清（见方法头 D1 注释）。
+        // 幂等：同一 uuid 的重复 started（重连重放/上游重发）不得二次确认 ——
+        // 渲染层据此把队列项移出并回显，重复帧会造重复回显。
+        if (entry.confirmed) return;
         entry.confirmed = true;
         // 撤回请求在途时引擎说已 started ⇒ 已进入当前回合，撤回失败。立即兑现
         // 等待器（'consumed'），不让用户干等 control_response / 命运帧超时；

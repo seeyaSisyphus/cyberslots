@@ -1,12 +1,12 @@
 /**
- * towerInbox — 塔收件箱的**只读**读取器（`.tower/comms/inbox/*.md`）。
+ * towerInbox — 当前引擎对话实例收件箱的**只读**读取器。
  *
  * ## 为什么要有它
  *
  * 在此之前 UI 只能显示「收件箱 N 条消息」（`towerSnapshot` 里的 `countMarkdown`），
  * **没有任何读取入口** —— 用户看得到条数、看不到内容，那个数字就是死路
  *（2026-10-10 用户实问「收到消息我能查看吗？怎么查看？」）。
- * 引擎把 `.tower/comms/` 永久保留作 **audit trail**，本模块就是那条轨迹的读取面。
+ * 每个对话的 comms 独立保留作 **audit trail**；旧共享塔仅原持有者可读。
  *
  * ## 只读是安全边界（与 `towerSnapshot` / `towerBranches` 同规矩）
  *
@@ -26,6 +26,7 @@ import { join } from 'node:path';
 
 import type { TowerInboxMessage, TowerInboxView } from '../../shared/types';
 import { parseFrontmatter, resolveTowerRepoRoot } from './towerSnapshot';
+import { readTowerStateOwner, resolveTowerCommsDir, towerOwnerVisibleToSession } from './towerPath';
 
 /** 单次返回上限。超出的条数经 `omitted` **如实标注**（契约 345：分页快照必须
  *  抬窗并如实标注截断），绝不静默截断。50 条覆盖绝大多数塔一轮的通信量。 */
@@ -59,18 +60,30 @@ async function readMessage(dir: string, file: string): Promise<TowerInboxMessage
 }
 
 /**
- * 读某会话工作目录所属仓库的塔收件箱（最新在前）。
+ * 读当前引擎对话实例的塔收件箱（最新在前）。
  *
  * `cwd` 传**会话工作目录**即可 —— 若该会话正跑在塔的 worktree 里，`resolveTowerRepoRoot`
  * 会归一到仓库根（与快照读取同一入口，两处不各算一份）。
  */
-export async function readTowerInbox(cwd: string, limit = TOWER_INBOX_LIMIT): Promise<TowerInboxView> {
-  const dir = join(resolveTowerRepoRoot(cwd), '.tower', 'comms', 'inbox');
+export async function readTowerInbox(
+  cwd: string,
+  ownerSessionId: string | undefined,
+  limit = TOWER_INBOX_LIMIT,
+): Promise<TowerInboxView> {
+  const commsDir = await resolveTowerCommsDir(resolveTowerRepoRoot(cwd), ownerSessionId);
+  if (commsDir === undefined) return { ok: false, reason: 'not-initialized', messages: [], omitted: 0 };
+  const state = await readTowerStateOwner(join(commsDir, 'state.json'));
+  if (state.missing) return { ok: false, reason: 'not-initialized', messages: [], omitted: 0 };
+  if (!state.readable) return { ok: false, reason: 'unreadable', messages: [], omitted: 0 };
+  if (!(await towerOwnerVisibleToSession(commsDir, ownerSessionId ?? '', state.owner))) {
+    return { ok: false, reason: 'not-initialized', messages: [], omitted: 0 };
+  }
+  const dir = join(commsDir, 'inbox');
   let files: string[];
   try {
     files = (await readdir(dir)).filter((f) => INBOX_FILE_RE.test(f));
   } catch (err) {
-    // 目录不存在 = 这个仓库还没开过塔；其余（权限 / 磁盘）= 读不动。
+    // 目录不存在 = 当前对话没有可见塔；其余（权限 / 磁盘）= 读不动。
     // **两者必须区分**：谎报「没有消息」会让用户以为塔什么都没收到。
     const code = (err as NodeJS.ErrnoException | undefined)?.code;
     return {

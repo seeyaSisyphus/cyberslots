@@ -225,9 +225,10 @@ describe('towerRail · 计数与分段', () => {
 });
 
 describe('towerRail · 降级文案', () => {
-  it('⑨ key 与 5 个非 ok status 一一对应（漏配即类型错误，运行期不得空串）', () => {
+  it('⑨ key 与 6 个非 ok status 一一对应（漏配即类型错误，运行期不得空串）', () => {
     const reasons: TowerDegradeReason[] = [
       'not-initialized',
+      'unowned-legacy',
       'owned-by-other-session',
       'version-mismatch',
       'malformed',

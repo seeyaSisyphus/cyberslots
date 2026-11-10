@@ -72,17 +72,48 @@ export function scenarioDir(ref: ScenarioRef): string {
  * 每个场景自己声明用哪个归一化器 + 哪些帧，夹具本身不含逻辑（只存数据），
  * 于是「格式漂移」表现为数据不变而输出变化 —— 正是我们要的告警。
  */
+/**
+ * 夹具来源：
+ *   recorded         = 经 `engine-wire-recorder` 真机录制（有通道完整性校验），**唯一**可作认证证据；
+ *   derived          = 由录制改写（脱敏/裁帧/换 id），可回放但不是原始录制；
+ *   synthetic        = 按文档/协议形状手工合成；
+ *   legacy-unverified = 早期手写或仓外来源、无法复核的旧夹具（可回放，但禁止认证）。
+ */
+export type ScenarioSource = 'recorded' | 'derived' | 'synthetic' | 'legacy-unverified';
+
 export interface ScenarioMeta {
   /** 人类可读的说明：这个场景在防什么漂移。 */
   description: string;
   /** 引擎 CLI 版本（录制时的）；升级后据此判断是否需要重录。 */
   engineVersion?: string;
+  /** wire 协议代际标识（如 `dsh.follow.v1` / `omp.rpc.v2`）。必填：缺了就无法判断漂移来自哪一代协议。 */
+  protocolGen: string;
+  /** 夹具来源；录制器只写 recorded，手写/改写夹具按事实标注。必填：缺省会让「来源不明」冒充录制。 */
+  source: ScenarioSource;
   /** 归一化器标识（由各 engine 的 replay 测试解析）。 */
   normalizer: string;
 }
 
+const SCENARIO_SOURCES: ReadonlySet<string> = new Set([
+  'recorded',
+  'derived',
+  'synthetic',
+  'legacy-unverified',
+]);
+
+/** 可作为「引擎版本认证」证据的来源：只有原始真机录制。 */
+export const CERTIFIABLE_SOURCES: ReadonlySet<ScenarioSource> = new Set(['recorded']);
+
+/** 该来源是否可用于认证（recorded 之外一律不得计入）。 */
+export function isCertifiableSource(source: ScenarioSource): boolean {
+  return CERTIFIABLE_SOURCES.has(source);
+}
+
 /**
  * 读场景的 `snapshot.json` 元数据。
+ *
+ * `source` / `protocolGen` **必填**：缺省时旧夹具会静默通过 replay，却让
+ * 「来源不明」与「真机录制」看起来一样 —— 认证清单就失去了证据基础。
  *
  * 用 JSON 而不是 YAML：本仓 devDeps 里没有 yaml 解析器，为元数据引一个依赖不划算，
  * 而 JSON 足以表达这几个字段。
@@ -90,9 +121,34 @@ export interface ScenarioMeta {
 export function readMeta(ref: ScenarioRef): ScenarioMeta {
   const p = path.join(scenarioDir(ref), 'snapshot.json');
   if (!fs.existsSync(p)) throw new Error(`缺少场景元数据：${path.relative(TEST_ROOT, p)}`);
-  const meta = JSON.parse(fs.readFileSync(p, 'utf8')) as ScenarioMeta;
-  if (!meta.normalizer) throw new Error(`${path.relative(TEST_ROOT, p)} 缺少 normalizer 字段`);
-  return meta;
+  const label = path.relative(TEST_ROOT, p);
+  return validateScenarioMeta(JSON.parse(fs.readFileSync(p, 'utf8')), label);
+}
+
+/**
+ * 纯函数：校验 `snapshot.json` 的元数据形状（导出供表驱动单测直接钉）。
+ *
+ * 抽出来而不是只留在 `readMeta` 里：文件系统路径只能覆盖「现有夹具恰好是什么」，
+ * 覆盖不到「缺 source / 空 protocolGen / 非法 source 必须报错」这些负例。
+ */
+export function validateScenarioMeta(raw: unknown, label: string): ScenarioMeta {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`${label} 必须是 JSON 对象`);
+  }
+  const meta = raw as Partial<ScenarioMeta>;
+  if (!meta.normalizer) throw new Error(`${label} 缺少 normalizer 字段`);
+  if (meta.source === undefined) {
+    throw new Error(`${label} 缺少 source 字段（recorded / derived / synthetic / legacy-unverified）`);
+  }
+  if (!SCENARIO_SOURCES.has(meta.source)) {
+    throw new Error(
+      `${label} 的 source 非法：${String(meta.source)}（只允许 recorded / derived / synthetic / legacy-unverified）`,
+    );
+  }
+  if (typeof meta.protocolGen !== 'string' || meta.protocolGen.trim() === '') {
+    throw new Error(`${label} 缺少 protocolGen 字段（wire 协议代际标识）`);
+  }
+  return meta as ScenarioMeta;
 }
 
 /**
@@ -121,6 +177,13 @@ export function readExpected(ref: ScenarioRef): unknown {
   const p = path.join(scenarioDir(ref), 'expected.json');
   if (!fs.existsSync(p)) throw new Error(`缺少期望输出：${path.relative(TEST_ROOT, p)}`);
   return JSON.parse(fs.readFileSync(p, 'utf8'));
+}
+
+export function writeExpected(ref: ScenarioRef, value: unknown): void {
+  const mode = snapshotMode();
+  if (mode !== 'refresh') throw new Error('writeExpected 只允许 CS_SNAPSHOT=refresh');
+  assertRecordAllowed(mode);
+  fs.writeFileSync(path.join(scenarioDir(ref), 'expected.json'), `${stableStringify(value)}\n`, 'utf8');
 }
 
 /**
@@ -207,6 +270,7 @@ export function replayScenario(
 ): { ok: boolean; actual: unknown; expected: unknown; diff: string } {
   const frames = readWireFrames(ref);
   const actual = normalizeTokens(normalize(frames));
+  if (snapshotMode() === 'refresh') return { ok: true, actual, expected: actual, diff: '' };
   const expected = readExpected(ref);
   const a = stableStringify(actual);
   const e = stableStringify(expected);

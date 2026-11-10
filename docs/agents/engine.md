@@ -244,3 +244,7 @@
 525. **KAP 扁平任务帧与任务权威位契约（强制）**：2.5 的任务态只走 WS 顶层 `task` / `task.list` 帧 —— `detached` 才是后台判据（严禁用 `kind === 'subagent'` 代替），`task.list` 必须按 **agent 切片**做全量对账且缺席结算一律用 `lost`；任务快照缺 `tasks` 键表示「无任务权威」，`seed` / `catchup` / 条目级解析失败均不得伪造或当作权威空集清扫（数组级与条目级同禁），否则一次重连即把在跑任务判死（tombstone 不可复活）。
 
 527. **Tower 塔实例按引擎会话隔离与保活契约（强制）**：塔实例身份 = repoRoot + engineSessionId，目录为 `.tower/instances/<sha256(id)>/{comms,worktrees}`；新会话、普通 fork 与切引擎不得复制、链接或继承塔状态/开启状态，同对话 resume 复用原实例。undo 换引擎会话仅允许经 `retain.json` 由引擎在 state 锁内校验原 owner 后接管并退休旧 roster，应用不得直接改写 `state.json`；保活连续失败必须显式中止启动并保留 hint 供重试。旧共享塔仅原 owner 可读、ownerless 不自动认领；state 丢失时保留现场与恢复工具入口，不得重建成空塔。
+
+528. **引擎升级认证与失败回滚契约（强制）**：用户侧「一键升级」只允许升到认证清单内的版本；目标版本未知（`latest === undefined`）按**未认证**处理并拒绝，显式 `allowUncertified` 才放行。认证证据必须来自真实 `recorded` cassette（`source` / `protocolGen` 必填，`synthetic` / `derived` 不参与认证），清单与夹具双向校验。安装失败 / 装完版本未变 / 升级后读不到版本时，npm 形态必须重装**精确旧版本**（不得走 dist-tag）；self 形态只在能确认备份时恢复，否则如实返回 `unsupported`；用户取消、忙闸入队、计划阶段失败、未认证拦截一律不回滚。
+
+529. **适配器事件世代与 dispose 事件契约（强制）**：适配器事件 sink 必须在构造期捕获 `adapterEpoch`，close / delete / suspend / CLI 升级停引擎 / quit / rehome / engine-exited 都要推进；事件入口必须在 `withSessionTurnId` / fold / forward / 不变量 / 后台台账**之前**丢弃旧代帧。会话销毁不广播业务终态（契约 210），但适配器 dispose 仍须内部结清在途回合（dsh / omp / antigravity / pi 补 `turn.ended`，pi 另发 `error`，qoder 只发 `session.status closed`，kimi / claude / codex / opencode 静默）；会话仍存活的 rehome 必须先 `retire → dispose → bump`，保证旧回合终态恰好广播一次。

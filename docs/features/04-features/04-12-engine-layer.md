@@ -528,4 +528,14 @@
   - **④ 验证**：定向 `npx vitest run src/main/engine/engineCliUpdate.test.ts src/main/engine/engineCliReadings.test.ts src/renderer/src/components/EngineCliVersionSection.test.tsx` → **3 文件 / 147 例全绿**（8 引擎参数化 `installed:false` → `not-installed`、快照映射逐引擎口径、渲染层 unmanaged→not-installed 覆盖与文案合并）；`npx vitest run src/main/ipc.application.test.ts` 4 例全绿；`npm run typecheck` 四配置 0 错误；`npm run scope:check` 通过；按契约 417 **未跑全量**。**待用户实测**：不安装 pi / qodercli，打开 设置 → 模型 → 引擎版本，两行都应显示「未检测到」、无行下原因小字、无升级按钮，并与引擎卡 / 新建会话可用性一致。
   - **行为口诀**：**「同一事实同一态，输入先归一再判；没装不等探测败，装了起不来留根因」**。
 
+## 引擎升级兼容门禁、认证闸口与生命周期不变量（2026-11-10，功能设计遗漏补齐，契约 528/529）
+
+引擎升级适配从「靠用户踩雷」收口成「合并前可判红的门禁 + 发布闸口」，并补上运行时生命周期护栏。三个子模块：
+
+- **升级兼容门禁与认证闸口** → [04-343-engine-upgrade-conformance-and-certification-gate.md](04-343-engine-upgrade-conformance-and-certification-gate.md)：公开测试驱动、真实 wire 录制/回放（18 份 cassette）、`engine-wire-diff` 结构差异、`engine-doctor` 候选认证、认证清单与「一键只升已验证」、升级失败自动回滚、五道门禁接进 `ci-static`。
+- **运行时生命周期不变量与世代闸门** → [04-344-runtime-invariant-ledger-and-adapter-epoch.md](04-344-runtime-invariant-ledger-and-adapter-epoch.md)：单一 `turnInvariantLedger`（19 条规则、有界、fail-open）、`adapterEpoch` 事件世代闸门、销毁信号（本地 closed + `onSessionClosed`）、close 冲账、dispose 事件契约。
+- **P1 场景覆盖与出站接缝** → [04-345-engine-scenario-coverage-and-outbound-seams.md](04-345-engine-scenario-coverage-and-outbound-seams.md)：后台任务/看门狗/steer/模型热切/附件/压缩六场景公开管线；codex/claude 构造期 `createProcess` 接缝与出站断言。
+
+行为口诀：**「升级先录真报文，未认证不许升；换代先换闸，销毁结清账；场景认公开管线，不认私有字段」**。
+
 > [← 返回总览](../index.md)

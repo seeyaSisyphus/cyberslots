@@ -1346,6 +1346,50 @@ export class RemoteService {
     this.runtimePushedJson.delete(sessionId);
   }
 
+  /** 会话销毁（close/delete）的远程侧清账：清待审批卡并补发 resolved、清 runtime
+   *  投影与流/计时缓存，再走既有 `session.updated` 单播通道让手机端立刻刷新会话头。
+   *  SessionManager.close 是 undo/换引擎/删除共用的复位口，index.ts 统一经
+   *  `onSessionClosed` 接到这里 —— 不依赖各条销毁路径各自接线（漏一条就是手机端
+   *  永久挂着一张已不存在、点答必失败的审批卡）。 */
+  dropSession(sessionId: string): void {
+    // 手机端 runtime 投影里的 retry 不会随 `session.updated`（只带摘要）清除：
+    // 会话销毁后必须补推一帧 `session.runtime`，否则 retryPending 会永久残留。
+    // 无条件推（即使本进程缓存里已无 retry）——手机可能在 remoteService 重启前
+    // 收到了 retry 投影，只有新帧才能把它覆盖掉。
+    for (const removed of this.tracker.clearSession(sessionId)) {
+      this.deps.notifications.markReadForRequest(removed.sessionId, removed.requestId);
+      this.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId });
+    }
+    this.invalidateRuntime(sessionId);
+    // **只推 retry 清除帧**，不在这里重建完整 runtime：`buildRuntimeView` 的
+    // usage 回落会经 `usageSnapshotFor` 重读消息库 —— 刚 `evict` 完就重新驻留，
+    // 白白抵消销毁路径的内存回收。手机端收到后整帧替换，retryPending 立即消失；
+    // 会话若懒唤醒，后续 models/usage 事件会把完整投影重新填回。
+    const meta = this.metaOf(sessionId);
+    if (meta && isRemoteVisible(meta)) {
+      this.push('session.runtime', { sessionId, runtime: { retry: undefined } });
+    }
+    this.queueMirror.delete(sessionId);
+    const stream = this.streamBuffers.get(sessionId);
+    if (stream) {
+      clearTimeout(stream.timer);
+      this.streamBuffers.delete(sessionId);
+    }
+    const activity = this.activityTimers.get(sessionId);
+    if (activity) {
+      clearTimeout(activity);
+      this.activityTimers.delete(sessionId);
+    }
+    this.activityLastPushAt.delete(sessionId);
+    const turnEnded = this.turnEndedTimers.get(sessionId);
+    if (turnEnded) {
+      clearTimeout(turnEnded);
+      this.turnEndedTimers.delete(sessionId);
+    }
+    this.updatedPending.delete(sessionId);
+    this.markUpdated(sessionId);
+  }
+
   /** 完整视图：优先级 = 事件喂的缓存 > SessionManager 快照 > meta 兜底。
    *  models.available 过滤设置页隐藏黑名单（opencode/omp/antigravity，同桌面
    *  渲染层选择器口径；当前模型始终保留）。thinking 另有目录兜底。 */

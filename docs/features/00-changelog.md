@@ -1,5 +1,35 @@
 # 更新记录
 
+> 🆕 **2026-11-10 追加（引擎 P1 场景覆盖 + codex/claude 出站接缝 —— 后台任务全生命周期 · 看门狗 hold/pause · steer 确认与撤回 · 模型/模式逐引擎分档热切 · 附件真实块形状 · 压缩水位与双压缩卡，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-345-engine-scenario-coverage-and-outbound-seams.md](04-features/04-345-engine-scenario-coverage-and-outbound-seams.md) 同日条目）**：P0 只覆盖六条主链，历史事故集中在后台任务 rail、看门狗强杀、steer 撤回、模型热切、图片附件与压缩；这些场景原先只有适配器单测，codex/claude 还只有入站事件入口，无法断言 `prompt` 出站。
+> - **① 六个场景进公开管线** —— 后台按 keyed register/settle 与跨回合存活（`backgroundPending` 不误判）；看门狗假时钟验 `holdTool`/`pause`/`resume`/`dispose` 撤防与 fire→宽限→kill 只一次；steer 按能力位分档，含 dsh native `cancelSteer`（spliced→updateQueue remove→`cancelled(user)`；not-found→`consumed`）与 opencode 撤回后 409 重投；模型/模式以 `MODEL_SWITCH_EFFECT` 为唯一真源逐引擎分档；附件断言 image/localImage/resource_link 真实块与白名单外退化；压缩卡有序、同回合两次压缩不同 `toolCallId`、水位只取 `estimatedTokensAfter`。
+> - **② codex/claude 构造期 `createProcess` 接缝** —— 入参 `{command,args,cwd,env,shell}`；缺省仍真实 spawn、协议零改动。真实子进程 fake agent 覆盖 `localImage`/`image`、`setModel`、两轴模式、`turn/steer` 与 `steer.confirmed`。
+> - **③ 推进中修复的真实缺陷** —— omp 三选项审批被误判成提问卡；omp 取消后迟到帧新开幽灵回合；kimi 平铺 `task` 帧未消费；kimi 审批收卡不回带答案；kimi dispose 后仍发事件。
+> - **关键文件**：`test/conformance/engineCompatibility*`、`test/helpers/engineCompatibility/{codexFakeAgent,claudeFakeAgent,watchdogProbe}.ts`、`src/main/engine/{claude,codex,omp,kimi}`。
+> - **验证** —— 批一 **259/1 skip**；引擎 + SessionManager **3080/8 skip**；变异自检精确转红并逐字节恢复；`typecheck` 三配置通过、`lint` 147/148、`arch-budget` 全绿；按契约 417 **未跑全量**。**待用户实测**：子代理模型徽标与过程流、审批 session 选项、编辑卡、图片/文档附件、看门狗与压缩。
+> - **行为口诀**：**「后台认 register/settle，看门狗认 hold/pause；steer 分能力位，模型分 hot/next-turn；附件认真实块，压缩只认 estimatedTokensAfter」**。
+>
+> 最后更新：2026-11-10（**引擎 P1 场景覆盖 + codex/claude 出站接缝** —— 六场景进公开管线 · createProcess 接缝 · 5 处真实缺陷已修 · 定向 259 + 3080 例绿，待用户实测）
+
+> 🆕 **2026-11-10 追加（运行时生命周期不变量、事件世代闸门与销毁信号 —— 旧适配器迟到帧不进新会话 · close 冲账 · 销毁信号接 cron/race/远程 · 单一 ledger 同源，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-344-runtime-invariant-ledger-and-adapter-epoch.md](04-features/04-344-runtime-invariant-ledger-and-adapter-epoch.md) 同日条目）**：换引擎/工作区热重启后旧适配器迟到帧仍被折叠广播、`close()` 先封存观测器导致在途用量与回合状态丢失、不变量只在测试期且生产测试两套状态机。
+> - **① 单一 ledger** —— `turnInvariantLedger.ts` 19 条规则带 `runtime`/`ci-only` 处置表，台账有界、`observe` fail-open；生产薄门面只写 `log.warn` + `compatAudit`（按 code 去重），测试复用同一实现。
+> - **② 世代闸门** —— sink 构造期捕获 `adapterEpoch`，入口在 fold/forward/不变量/后台台账之前丢旧代帧；close/delete/suspend/CLI/quit/engine-exited 推进；rehome 走 `retire → dispose → bump`（存活会话旧终态恰一次）。
+> - **③ 销毁信号与冲账** —— close 只发本地 `session.status closed`（`detail:'destroyed'`）并调 `onSessionClosed`，远程 `dropSession`、cron/race 立即收尾；dispose 前 `snapshotInFlightUsage` 入账并清回合级状态；`closedByUser` 与引擎自报 closed 区分。
+> - **④ dispose 契约** —— `EngineAdapter.dispose` 逐引擎写清实际产出（dsh/omp/agy/pi 补终态、pi 另发 error、qoder 只发 closed、kimi/claude/codex/opencode 只内部清理）。
+> - **验证** —— 引擎 + SessionManager **3080/8 skip**；adapterEpoch 覆盖 10 个出口；`EngineTestDriver.dispose({ waitForSettle: true })` 修掉 after-seal 偶发假红（kimi 8/8）；按契约 417 **未跑全量**。**待用户实测**：回合中关闭会话、工作区切换 mid-turn、关闭带待答审批、删除运行中会话。
+> - **行为口诀**：**「换代先换闸，旧帧不进库；销毁不广播，但账要结清；rehome 仍存活，终态只一次」**。
+>
+> 最后更新：2026-11-10（**运行时生命周期不变量与世代闸门** —— 单一 ledger + adapterEpoch · 销毁信号 · close 冲账 · dispose 契约 · 定向 3080 例绿，待用户实测）
+
+> 🆕 **2026-11-10 追加（引擎升级兼容门禁与认证闸口 —— 真实 wire 录制/回放 · 结构差异 · 候选 doctor · 一键只升已验证 · 失败自动回滚，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-343-engine-upgrade-conformance-and-certification-gate.md](04-features/04-343-engine-upgrade-conformance-and-certification-gate.md) 同日条目）**：升级适配缺少可比对的真实 wire 与发布闸口，失败无回滚。
+> - **① 录制 → 回放** —— 6 场景 × dsh/kimi/omp = **18 份脱敏 cassette + 18 份 expected**；Kimi 独立 KAP 不接管在用服务；回放 `source`/`protocolGen` 必填，synthetic/derived 不认证。
+> - **② 结构差异与候选认证** —— `engine-wire-diff` 只比字段结构；`engine-doctor --candidate` 前置候选 PATH、录 6 场景比对基线并出 report。
+> - **③ 认证闸与回滚** —— `certified` 随版本下发，用户入口 `enforceCertification:true`，未认证（含目标版本未知）拒绝；npm 形态失败/版本未变/不可读时重装精确旧版本，self 形态仅在确认备份时恢复，取消/忙闸/计划失败/未认证不回滚。
+> - **④ 门禁接进 ci-static** —— guard 三面基线、provenance 来源保鲜、coverage-truth 负锚点、onboarding 注册面棘轮、doctor/wire-diff/recorder selftest。
+> - **验证** —— 18 份 cassette 全录、脱敏扫描 0 命中；三面基线零新增、provenance 22/22、coverage-truth 7 面、`run-gates --selftest` 全绿；全额 `test:full` 曾 **16323/46** 并逐类归因；按契约 417 日常只跑定向。**待用户实测**：doctor 结构差异、未认证拒绝、失败升级自动回滚。
+> - **行为口诀**：**「先录一份真报文，再比字段不比值；候选隔离跑 doctor，未认证不许升；装坏就滚回旧版，门禁只认真扫描」**。
+>
+> 最后更新：2026-11-10（**引擎升级兼容门禁与认证闸口** —— 18 份真实 cassette · 回放 · wire diff · doctor · 一键只升已验证 · 失败回滚 · 门禁入 CI，待用户实测）
+
 > 🆕 **2026-11-10 追加（Kimi Tower 按对话隔离与 undo 保活 —— 新会话 / fork / 切引擎不继承历史塔 · 同对话 resume 继续 · undo 由引擎锁内接管 · 旧共享塔仅原主可读，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-325-tower-dual-end-parity-switch-teardown-and-inbox-viewer.md](04-features/04-325-tower-dual-end-parity-switch-teardown-and-inbox-viewer.md) 同日条目）**：用户新开 Kimi 对话后发现塔看板仍显示历史塔的任务与成员，并追问「塔应该按对话隔离的吧？新开塔应该就是新的？切换引擎 fork 的情况呢？」。核对确认属**功能设计遗漏**：原有 `.tower/comms` 与 `.tower/worktrees` 是整个 git 仓库唯一的共享塔，身份只校验最近 owner，新对话、fork 与切引擎天然读到同一份历史。
 > - **① 对话级实例** —— 每个引擎会话使用 `.tower/instances/<sha256(engineSessionId)>/{comms,worktrees}`；旧共享塔仅 `state.json` 记录的原 owner 可读。mission 分支带实例哈希前缀，跨对话不撞同名分支；跨实例 Git 整合共用 integration lock。
 > - **② 派生与恢复** —— 新会话、普通 fork、切引擎塔模式默认关闭且原塔保留；同对话 resume 继续自己的实例；undo 换引擎会话由应用写 `retain.json`，引擎在 state 锁内校验原 owner 后接管并退休旧 roster。

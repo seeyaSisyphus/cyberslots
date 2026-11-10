@@ -531,6 +531,19 @@ export class RaceManager implements RaceSessionHost {
         }
         return;
       }
+      if (event.type === 'session.status' && event.status === 'closed' && event.detail === 'destroyed') {
+        // 会话销毁（close/delete/undo）：dispose 的业务终态已被 SessionManager 的
+        // 世代闸门丢弃，不会再有 turn.ended。没有这条本地 destroyed 信号，runTurn 的
+        // await 只认 turn.ended → 角色回合永久悬挂（settleRacers 永不合拢）。
+        // **只认 detail:'destroyed'**：引擎自报 closed（server-stopped/engine-exited）
+        // 是可恢复的引擎侧状态，误判会把角色当「手动停止」结算。
+        // 按 cancelled 语义交卷：异常收束、不推进正常阶段，由编排器既有取消路径收尾。
+        if (settle) clearTimeout(settle);
+        settle = undefined;
+        this.unmarkBgDrain(sessionId);
+        cb('cancelled', acc, undefined, settleCost());
+        return;
+      }
       if (event.type !== 'turn.ended') return;
       fold(event.usage);
       if (event.resolvedModel?.trim()) lastResolvedModel = event.resolvedModel;

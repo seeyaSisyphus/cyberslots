@@ -79,6 +79,14 @@ describe(`codex 适配器会话回放（${scenarios.length} 个场景）`, () =>
       expect(meta.normalizer, `${scenario}/snapshot.json 的 normalizer 与测试不符`).toBe(
         'codex.onNotification',
       );
+      // codex 尚无 recorder 通道：仓内这些帧来源不可复核，必须诚实标注为
+      // legacy-unverified（可回放、不得认证）。若将来补真机录制，一并改这里与 fixture。
+      expect(meta.source, `${scenario}/snapshot.json 必须标注 source:'legacy-unverified'`).toBe(
+        'legacy-unverified',
+      );
+      expect(meta.protocolGen, `${scenario}/snapshot.json 缺少 protocolGen`).toBe(
+        'codex.app-server.v2',
+      );
 
       const frames = readWireFrames(ref);
       const actual = normalizeTokens(normalizeFrames(frames));
