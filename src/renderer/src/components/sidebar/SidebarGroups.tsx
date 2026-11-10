@@ -34,6 +34,7 @@ import { BrandSpinner } from '../brand';
 import { Tip } from '../Tip';
 import { EnginePick, type EnginePickOpts } from './SidebarMenus';
 import { ArrangedRows, SidebarLeadSlot, useSidebarRaceIndex } from './SessionRow';
+import { REVEAL_PAGE_CONTEXT_ROWS } from './revealScroll';
 import {
   GROUP_VISIBLE_LIMIT,
   arrange,
@@ -437,7 +438,9 @@ export function WorkspaceGroup({
     revealHandled.current = reveal.nonce;
     if (collapsed) toggleWorkspaceCollapse(workspace.id);
     const cur = useSidebarLayoutStore.getState().groupVisibleLimits[limitKey] ?? GROUP_VISIBLE_LIMIT;
-    setGroupVisibleLimit(limitKey, Math.max(cur, idx + 1));
+    // 目标已在切片内就不动用户的分页；在切片外则放大到「目标 + 下方几行上下文」——
+    // 只放大到 idx+1 会让目标成为最后一行，居中落点永远被夹到列表底部。
+    if (idx >= cur) setGroupVisibleLimit(limitKey, Math.max(cur, idx + 1 + REVEAL_PAGE_CONTEXT_ROWS));
   }, [reveal, sessions, allSessions, collapsed, toggleWorkspaceCollapse, workspace.id, limitKey, setGroupVisibleLimit]);
 
   // 工作区主名称投影（首目录基名，去除尾部 +xx 项目挤占；契约 318 只读投影）。
@@ -598,7 +601,8 @@ export function ProjectGroup({
     revealHandled.current = reveal.nonce;
     if (collapsed) toggleProjectCollapse(projectKey);
     const cur = useSidebarLayoutStore.getState().groupVisibleLimits[limitKey] ?? GROUP_VISIBLE_LIMIT;
-    setGroupVisibleLimit(limitKey, Math.max(cur, idx + 1));
+    // 同 WorkspaceGroup：分页切片外放大到「目标 + 下方几行上下文」，避免目标成为最后一行。
+    if (idx >= cur) setGroupVisibleLimit(limitKey, Math.max(cur, idx + 1 + REVEAL_PAGE_CONTEXT_ROWS));
   }, [reveal, sessions, allSessions, collapsed, toggleProjectCollapse, projectKey, limitKey, setGroupVisibleLimit]);
 
   /** 从侧栏移除空项目：删除该 cwd 下全部已归档会话（项目按 cwd 派生，

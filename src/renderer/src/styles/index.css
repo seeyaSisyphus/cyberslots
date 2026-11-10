@@ -1567,10 +1567,13 @@ input[type='number']::-webkit-inner-spin-button {
 
 /* ============ 侧栏分组 折叠/展开（Workspaces / Projects / Chats）============
    grid-template-rows 0fr→1fr 实现高度平滑动画（无需固定 max-height）。
-   内层 min-h-0 + overflow-hidden 配合 grid 行收缩。
+   内层 min-h-0 + overflow: clip 配合 grid 行收缩。
    注意：不要加 opacity 过渡——侧栏频繁重渲染（会话状态变更等 store 更新）时，
    opacity 0→1 过渡会被样式重算意外重播，导致分组内容闪烁。
-   grid-template-rows 0fr 配合 overflow:hidden 已足够隐藏折叠内容，无需 opacity。 */
+   grid-template-rows 0fr 配合 overflow: clip 已足够隐藏折叠内容，无需 opacity。
+   **必须用 clip 而不是 hidden**：`overflow: hidden` 会建立可编程滚动容器，
+   `scrollIntoView` / 焦点追踪会去滚这个 0 高度的内层（scrollTop 不可见），
+   外层侧栏列表反而不滚 —— 2026-11-10 总控台点击对话「定位不到会话行」的根因。 */
 .group-collapse {
   display: grid;
   grid-template-rows: 0fr;
@@ -1583,7 +1586,7 @@ input[type='number']::-webkit-inner-spin-button {
 
 .group-collapse > .group-collapse-inner {
   min-height: 0;
-  overflow: hidden;
+  overflow: clip;
   /* grid-template-rows 过渡触发 layout（非 compositor 属性），contain 隔离
      重排范围——内层子树的 layout 变化不向外层冒泡，减少每帧重排开销。 */
   contain: layout style;

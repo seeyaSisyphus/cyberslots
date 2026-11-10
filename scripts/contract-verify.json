@@ -417,6 +417,19 @@
         "src/main/engine/kimi/kapTranscriptIngressBase.ts",
         "src/main/engine/kimi/kapTranscriptIngressTasks.ts"
       ]
+    },
+    "524": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/Sidebar.reveal.test.tsx",
+        "src/renderer/src/components/sidebar/revealScroll.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/components/Sidebar.tsx",
+        "src/renderer/src/components/sidebar/revealScroll.ts",
+        "src/renderer/src/components/sidebar/SidebarGroups.tsx",
+        "src/renderer/src/styles/index.css"
+      ]
     }
   }
 }
