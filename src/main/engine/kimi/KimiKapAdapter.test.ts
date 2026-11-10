@@ -12,7 +12,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocketServer } from 'ws';
 import type { AddressInfo } from 'node:net';
 
-import { ASK_BACK_OPTION_ID, type EngineEvent, type PermissionMode } from '@shared/types';
+import {
+  ASK_BACK_OPTION_ID,
+  type EngineEvent,
+  type PermissionMode,
+  type ToolCallContent,
+} from '@shared/types';
 import { compatAudit } from '../compatAudit';
 import { KapApiError, KimiKapAdapter, mapKapPerm, mapModeToKap } from './KimiKapAdapter';
 import type { KapServerHost } from './KapServerHost';
@@ -292,6 +297,7 @@ describe('KimiKapAdapter buildContent 配额制（50001 修复）', () => {
  */
 type EventInternals = AdapterInternals & {
   onEvent(type: string, p: Json): void;
+  onWsMessage(msg: Json): void;
   /** 主 agent id 锚（用量口径锚点里显式设定以验证 fromMain 门控）。 */
   mainAgentId?: string;
 };
@@ -303,6 +309,75 @@ function makeEventAdapter(): { adapter: KimiKapAdapter; as: EventInternals; even
 
 const upserts = (events: EngineEvent[]) =>
   events.filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert');
+
+describe('KimiKapAdapter 工具卡缓存实例隔离 / disposed 迟到响应', () => {
+  it('A.dispose 只清自己的 pendingToolCards，不影响 B 的终态 diff/locations 合并', async () => {
+    const a = makeEventAdapter();
+    const b = makeEventAdapter();
+    const start = {
+      toolCallId: 'tc-cache-isolation',
+      name: 'Edit',
+      display: {
+        kind: 'file_io',
+        operation: 'edit',
+        path: '/tmp/cache-isolation.ts',
+        before: 'old',
+        after: 'new',
+      },
+    };
+    a.as.onEvent('tool.call.started', start);
+    b.as.onEvent('tool.call.started', start);
+
+    await a.adapter.dispose();
+    b.as.onEvent('tool.result', { toolCallId: 'tc-cache-isolation', output: 'done' });
+
+    const terminal = upserts(b.events).find(
+      (event) => event.toolCallId === 'tc-cache-isolation' && event.status === 'completed',
+    );
+    expect(terminal?.content?.diff).toEqual({
+      path: '/tmp/cache-isolation.ts',
+      oldText: 'old',
+      newText: 'new',
+    });
+    expect(terminal?.locations).toContain('/tmp/cache-isolation.ts');
+    await b.adapter.dispose();
+  });
+
+  it('dispose 后迟到的 status 响应不再 emit models/modes/swarm/tower/usage/goal', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    let releaseStatus!: (value: Json) => void;
+    const status = new Promise<Json>((resolve) => {
+      releaseStatus = resolve;
+    });
+    as.api = async (method, path) => {
+      if (path.endsWith('/status')) return status;
+      if (path.endsWith('/goal')) {
+        return { objective: 'late goal', status: 'active', tokensUsed: 1, timeUsedSeconds: 1 };
+      }
+      return {};
+    };
+
+    as.onWsMessage({ type: 'session.meta.updated', session_id: 'sess-1', payload: {} });
+    await adapter.dispose();
+    releaseStatus({
+      model: 'late-model',
+      permission: 'yolo',
+      plan_mode: true,
+      swarm_mode: true,
+      tower_mode: true,
+      context_tokens: 10,
+      max_context_tokens: 100,
+    });
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    const business = events.filter((event) =>
+      ['models.update', 'modes.update', 'swarm.update', 'tower.update', 'usage.update', 'goal.updated'].includes(
+        event.type,
+      ),
+    );
+    expect(business).toEqual([]);
+  });
+});
 
 describe('KimiKapAdapter 压缩卡 id 唯一性（常量 id 撞号回归）', () => {
   const compactIds = (events: EngineEvent[]): string[] =>
@@ -740,6 +815,297 @@ describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
     expect(ups.some((e) => e.toolCallId === 'subagent:sa-nested')).toBe(true);
     expect(ups.some((e) => e.toolCallId === 'tc-inside-parent')).toBe(false);
     await adapter.dispose();
+  });
+});
+
+// ---------------------------------------------------------------- 扁平 task 帧（2.5 子代理实体）
+
+/**
+ * KAP 2.5 的子代理模型 / 终态 / 过程流**只在扁平 task 帧**上（实测 wire：
+ * `type:'task', kind:'subagent', child_agent_id, parent_tool_call_id, model`），
+ * transcript 线没有 task.upsert。漏接的可见后果：子代理卡只有 agentType/taskPrompt，
+ * 没有模型徽标、没有 transcriptIds（⤢/手机找不到成员），agent-0 的思考/正文流被
+ * ingress 缓冲后永远不释放。
+ *
+ * 这一组用真实扁平帧形状驱动公开 onWsMessage，断言复用既有 ingress 投影后的卡面。
+ */
+const taskSession = 'sess-1';
+const taskFrame = (over: Json = {}): Json => ({
+  type: 'task',
+  session_id: taskSession,
+  agent_id: 'main',
+  event_created_at: '2026-11-10T09:41:04.548Z',
+  task_id: 'agent-ztbxxdht',
+  kind: 'subagent',
+  status: 'running',
+  phase: 'working',
+  detached: false,
+  description: '研究协议',
+  child_agent_id: 'agent-0',
+  parent_tool_call_id: 'call-agent-parent',
+  started_at: '2026-11-10T09:41:04.548Z',
+  model: 'deepseek/deepseek-flash',
+  thinking: 'high',
+  ...over,
+});
+const taskReset = (agentId: string, snapshot: Json = {}): Json => ({
+  type: 'transcript.reset',
+  session_id: taskSession,
+  payload: { type: 'transcript.reset', agent_id: agentId, snapshot, seq: 0 },
+});
+const taskOps = (agentId: string, ops: unknown[], seq: number): Json => ({
+  type: 'transcript.ops',
+  session_id: taskSession,
+  payload: { type: 'transcript.ops', agent_id: agentId, ops, seq },
+});
+/** spawn 前的 live 帧进 ingress 有界缓冲；历史补种（测试里 api 返回空页）就绪后回放。 */
+const flushHistorySeed = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+type TranscriptEntries = NonNullable<NonNullable<ToolCallContent['progress']>['transcript']>;
+/** 过程流帧是「按 seq 整体替换」：聚合只取每个 seq 的最后一份，再按 seq 排序。 */
+function transcriptOf(events: readonly EngineEvent[], toolCallId: string): TranscriptEntries {
+  const bySeq = new Map<number, TranscriptEntries[number]>();
+  for (const event of events) {
+    if (event.type !== 'tool.upsert' || event.toolCallId !== toolCallId) continue;
+    for (const entry of event.content?.progress?.transcript ?? []) bySeq.set(entry.seq, entry);
+  }
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+}
+
+describe('KimiKapAdapter 扁平 task 帧（2.5 子代理模型 / 过程流 / 终态）', () => {
+  it('running 帧补 model + transcriptIds，agent-0 过程流入卡；重复终态只收一次', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', {
+      toolCallId: 'call-agent-parent',
+      name: 'Agent',
+      display: { kind: 'agent_call', agent_name: 'coder', prompt: '研究协议' },
+    });
+    // 子代理自己的思考/正文（真实 wire 里在 task 帧前后抵达；spawn 前必须缓冲）。
+    as.onWsMessage(taskReset('agent-0'));
+    as.onWsMessage(
+      taskOps(
+        'agent-0',
+        [
+          {
+            op: 'turn.upsert',
+            turn: {
+              kind: 'turn',
+              turnId: 't0',
+              ordinal: 0,
+              state: 'running',
+              origin: { kind: 'other' },
+              startedAt: '2026-11-10T09:41:04.545Z',
+            },
+          },
+          { op: 'step.upsert', step: { kind: 'step', stepId: 't0.1', turnId: 't0', ordinal: 1, state: 'running' } },
+          { op: 'frame.upsert', turnId: 't0', stepId: 't0.1', frame: { kind: 'thinking', frameId: 't0.1.f1', text: '先想一下' } },
+          {
+            op: 'frame.upsert',
+            turnId: 't0',
+            stepId: 't0.1',
+            frame: { kind: 'text', frameId: 't0.1.f2', role: 'assistant', text: '过程正文' },
+          },
+        ],
+        1,
+      ),
+    );
+    expect(transcriptOf(events, 'call-agent-parent')).toHaveLength(0); // 未开卡不泄漏 live 流
+
+    as.onWsMessage(taskFrame());
+    await flushHistorySeed();
+
+    const spawned = upserts(events).find(
+      (e) => e.toolCallId === 'call-agent-parent' && e.content?.subagent?.model !== undefined,
+    );
+    expect(spawned?.status).toBe('in_progress');
+    expect(spawned?.content?.subagent?.model).toBe('deepseek/deepseek-flash');
+    // child_agent_id 是过程流的唯一寻址键（⤢ / 手机成员历史都按它取）。
+    expect(spawned?.content?.subagent?.transcriptIds).toEqual(['agent-0']);
+    // 补模型帧不得自带 taskPrompt/text（浅合并下会顶掉开卡写入的任务书/正文）。
+    expect(spawned?.content?.taskPrompt).toBeUndefined();
+    expect(spawned?.content?.text).toBeUndefined();
+
+    // 终态帧两次（重放/重连）只允许收一次卡。
+    const ended = taskFrame({
+      status: 'ended',
+      outcome: 'completed',
+      ended_at: '2026-11-10T09:41:06.000Z',
+      result_summary: '研究完成',
+    });
+    as.onWsMessage(ended);
+    as.onWsMessage(ended);
+    const completed = upserts(events).filter(
+      (e) => e.toolCallId === 'call-agent-parent' && e.status === 'completed',
+    );
+    expect(completed).toHaveLength(1);
+    expect(completed[0]?.content?.text).toBe('研究完成');
+    expect(upserts(events).at(-1)?.status).toBe('completed');
+
+    // 过程流非空：思考与正文都在（close 强制冲刷尾条，不依赖 300ms 节流）。
+    const transcript = transcriptOf(events, 'call-agent-parent');
+    expect(transcript.length).toBeGreaterThan(0);
+    expect(transcript.some((entry) => entry.kind === 'think' && entry.text === '先想一下')).toBe(true);
+    expect(transcript.some((entry) => entry.kind === 'text' && entry.text === '过程正文')).toBe(true);
+
+    // 迟到的 running 帧不得复活已收卡（ingress 终态投影会直接拒绝）。
+    const beforeLate = events.length;
+    as.onWsMessage(taskFrame({ status: 'running' }));
+    expect(upserts(events.slice(beforeLate))).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('未知 parent_tool_call_id：先待绑定不凭空造卡；父卡出现时补挂且只开一张', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onWsMessage(
+      taskFrame({
+        task_id: 'agent-orphan',
+        child_agent_id: 'agent-9',
+        parent_tool_call_id: 'call-late',
+        model: 'late-model',
+      }),
+    );
+    await flushHistorySeed();
+    // 不泄漏状态：没有卡、没有过程流、没有先造一张孤儿卡。
+    expect(upserts(events)).toHaveLength(0);
+    expect(transcriptOf(events, 'call-late')).toHaveLength(0);
+
+    as.onEvent('tool.call.started', {
+      toolCallId: 'call-late',
+      name: 'Agent',
+      display: { kind: 'agent_call', agent_name: 'coder', prompt: '迟到绑定' },
+    });
+    await flushHistorySeed();
+
+    const cards = upserts(events).filter((e) => e.toolCallId === 'call-late');
+    expect(cards.some((e) => e.content?.subagent?.model === 'late-model')).toBe(true);
+    expect(cards.some((e) => e.content?.subagent?.transcriptIds?.includes('agent-9'))).toBe(true);
+    // 同一张父卡（不重复开 subagent:<id> 卡）。
+    expect(cards.every((e) => e.toolCallId === 'call-late')).toBe(true);
+    expect(upserts(events).some((e) => e.toolCallId.startsWith('subagent:'))).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('终态帧先于父卡：补挂后一次收口，最终状态是 completed（不停在 in_progress）', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onWsMessage(
+      taskFrame({
+        task_id: 'agent-done',
+        child_agent_id: 'agent-7',
+        parent_tool_call_id: 'call-done',
+        status: 'ended',
+        outcome: 'completed',
+        result_summary: '先完成再出现',
+      }),
+    );
+    expect(upserts(events)).toHaveLength(0);
+
+    as.onEvent('tool.call.started', {
+      toolCallId: 'call-done',
+      name: 'Agent',
+      display: { kind: 'agent_call', agent_name: 'coder', prompt: '先完成再出现' },
+    });
+    await flushHistorySeed();
+
+    const cards = upserts(events).filter((e) => e.toolCallId === 'call-done');
+    expect(cards.at(-1)?.status).toBe('completed');
+    expect(cards.at(-1)?.content?.text).toBe('先完成再出现');
+    expect(cards.filter((e) => e.status === 'completed')).toHaveLength(1);
+    await adapter.dispose();
+  });
+
+  it('ended 的 outcome 被脱敏/缺失：按已声明终态收口 completed，不虚报失败也不落审计', async () => {
+    const spy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    try {
+      const { adapter, as, events } = makeEventAdapter();
+      as.onEvent('tool.call.started', {
+        toolCallId: 'call-agent-parent',
+        name: 'Agent',
+        display: { kind: 'agent_call', agent_name: 'coder', prompt: '研究协议' },
+      });
+      as.onWsMessage(taskFrame());
+      // 录制脱敏后 outcome 是 `<text:length=9>`（回放夹具的真实形状）。
+      as.onWsMessage(taskFrame({ status: 'ended', outcome: '<text:length=9>' }));
+      const terminal = upserts(events)
+        .filter((e) => e.toolCallId === 'call-agent-parent')
+        .at(-1);
+      expect(terminal?.status).toBe('completed');
+      expect(spy.mock.calls.some((c) => c[1] === 'protocol-mismatch')).toBe(false);
+      await adapter.dispose();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each([
+    ['failed', 'failed'],
+    ['timed_out', 'failed'],
+    ['killed', 'canceled'],
+    ['lost', 'failed'],
+  ] as const)(
+    'ended outcome=%s → 卡状态 %s（真实分类不被「不可读按 completed」兜底吞掉）',
+    async (outcome, expectedStatus) => {
+      const { adapter, as, events } = makeEventAdapter();
+      const toolCallId = `call-${outcome}`;
+      as.onEvent('tool.call.started', {
+        toolCallId,
+        name: 'Agent',
+        display: { kind: 'agent_call', agent_name: 'coder', prompt: '终态分类' },
+      });
+      as.onWsMessage(
+        taskFrame({
+          task_id: `agent-${outcome}`,
+          child_agent_id: `agent-${outcome}`,
+          parent_tool_call_id: toolCallId,
+          status: 'ended',
+          outcome,
+        }),
+      );
+      const terminal = upserts(events).filter((e) => e.toolCallId === toolCallId).at(-1);
+      expect(terminal?.status).toBe(expectedStatus);
+      await adapter.dispose();
+    },
+  );
+
+  it('ended 的新枚举 outcome：仍收终态（不虚报失败），但落协议审计作为漂移信号', async () => {
+    const spy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    try {
+      const { adapter, as, events } = makeEventAdapter();
+      as.onEvent('tool.call.started', {
+        toolCallId: 'call-new-outcome',
+        name: 'Agent',
+        display: { kind: 'agent_call', agent_name: 'coder', prompt: '新枚举' },
+      });
+      as.onWsMessage(
+        taskFrame({
+          task_id: 'agent-new',
+          child_agent_id: 'agent-new',
+          parent_tool_call_id: 'call-new-outcome',
+          status: 'ended',
+          outcome: 'new_engine_state',
+        }),
+      );
+      const terminal = upserts(events)
+        .filter((e) => e.toolCallId === 'call-new-outcome')
+        .at(-1);
+      expect(terminal?.status).toBe('completed');
+      expect(spy.mock.calls.some((c) => c[1] === 'protocol-mismatch')).toBe(true);
+      await adapter.dispose();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('task 帧不再进 unknown-event 审计（transcript 线无 task.upsert，它已是已知实体帧）', async () => {
+    const spy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    try {
+      const { adapter, as } = makeEventAdapter();
+      as.onWsMessage(taskFrame());
+      as.onWsMessage(taskFrame({ kind: 'shell', task_id: 'bash-1', child_agent_id: undefined }));
+      expect(spy.mock.calls.filter((c) => c[1] === 'unknown-event')).toHaveLength(0);
+      await adapter.dispose();
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
@@ -1523,6 +1889,94 @@ describe('KimiKapAdapter 回合用量口径', () => {
     expect(adapter.snapshotInFlightUsage()).toBeNull();
     void adapter.dispose();
   });
+
+  it('2.5 扁平 usage 帧 + step 步级测量：subscribe 首帧 used=0 只记窗口不冲种子，步级完成即时推 usage.update 并写入 turn.ended.contextUsed，尾随同值 usage 帧去重', () => {
+    const { adapter, as, events } = makeEventAdapter();
+    const usageUpdates = () =>
+      events.filter((e): e is Extract<EngineEvent, { type: 'usage.update' }> => e.type === 'usage.update');
+
+    // ① subscribe_v2 首包：context_tokens=0 只记窗口上限，不向外发 used=0（防冲掉交接种子 branchSeedTokens）
+    as.onWsMessage({
+      type: 'usage',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      context_tokens: 0,
+      max_context_tokens: 1_048_576,
+    });
+    expect(usageUpdates()).toEqual([]);
+
+    // ② 回合启动后引擎推首帧入站占用（used > 0）→ 立即发 usage.update
+    as.onEvent('turn.started', { turnId: 9 });
+    as.onWsMessage({
+      type: 'usage',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      context_tokens: 15,
+      max_context_tokens: 1_048_576,
+    });
+    expect(usageUpdates().map((u) => [u.used, u.size])).toEqual([[15, 1_048_576]]);
+
+    // ③ 子代理的扁平 usage 帧（agent_id !== 'main'）绝不污染主会话占用环
+    as.onWsMessage({
+      type: 'usage',
+      session_id: 'sess-1',
+      agent_id: 'agent-0',
+      context_tokens: 15_708,
+      max_context_tokens: 1_048_576,
+    });
+    expect(usageUpdates().map((u) => [u.used, u.size])).toEqual([[15, 1_048_576]]);
+
+    // ④ 主代理 step 完成（wire 上先于 prompt.completed / turn.ended 到达）：立即推进上下文水位
+    as.onEvent('turn.step.completed', {
+      usage: { inputOther: 19_519, inputCacheRead: 1_408, inputCacheCreation: 0, output: 4 },
+    });
+    expect(usageUpdates().map((u) => [u.used, u.size])).toEqual([
+      [15, 1_048_576],
+      [20_931, 1_048_576],
+    ]);
+
+    // ⑤ 回合结束时 turn.ended.usage 携带最新 contextUsed / contextMax
+    as.onEvent('turn.ended', { turnId: 9 });
+    expect(endedUsage(events)).toMatchObject({
+      inputTokens: 20_927,
+      outputTokens: 4,
+      cachedInputTokens: 1_408,
+      contextUsed: 20_931,
+      contextMax: 1_048_576,
+    });
+
+    // ⑥ 尾随到达的同值扁平 usage 帧去重，不重复发射
+    as.onWsMessage({
+      type: 'usage',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      context_tokens: 20_931,
+      max_context_tokens: 1_048_576,
+    });
+    expect(usageUpdates()).toHaveLength(2);
+    void adapter.dispose();
+  });
+
+  it('compaction.completed：2.5 无 /status 时凭 tokensAfter 与已知窗口直接回灌 usage.update', () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onWsMessage({
+      type: 'usage',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      context_tokens: 320_000,
+      max_context_tokens: 1_048_576,
+    });
+    as.onEvent('compaction.started', {});
+    as.onEvent('compaction.completed', { result: { tokensBefore: 320_000, tokensAfter: 42_000 } });
+    const updates = events.filter(
+      (e): e is Extract<EngineEvent, { type: 'usage.update' }> => e.type === 'usage.update',
+    );
+    expect(updates.map((u) => [u.used, u.size])).toEqual([
+      [320_000, 1_048_576],
+      [42_000, 1_048_576],
+    ]);
+    void adapter.dispose();
+  });
 });
 
 /**
@@ -2199,10 +2653,10 @@ describe('子代理第三终态：subagent.cancelled', () => {
 });
 
 describe('NotifyUser 结果帧：message 正文不被回执样板覆盖', () => {
-  it('tool.result 只收状态不写 content —— 开卡帧的 message 经浅合并原样保留', async () => {
+  it('tool.result 收状态并回带开卡 message，结果样板文本不落 content', async () => {
     // 引擎结果输出恒为固定样板（notifyUserTool.ts 的 NOTIFY_USER_DELIVERED_OUTPUT
-    // = 'Update shown to the user.'），不是内容；浅合并下写进 text 会把
-    // agent 真正播报的 message 顶掉并落盘（S2，双路审核独立命中）。
+    // = 'Update shown to the user.'），不是内容；终态由 PendingToolCards 合并开卡
+    // content，保证 agent 真正播报的 message 仍在，而样板串不进 content。
     const { adapter, as, events } = makeEventAdapter();
     as.onEvent('tool.call.started', {
       toolCallId: 'tc-notify-2',
@@ -2217,13 +2671,12 @@ describe('NotifyUser 结果帧：message 正文不被回执样板覆盖', () => 
 
     const cards = upserts(events).filter((e) => e.toolCallId === 'tc-notify-2');
     expect(cards.at(-1)?.status).toBe('completed');
-    // 终态帧不得带 content（带 text 即覆盖）；开卡帧的正文保持在场。
-    expect(cards.at(-1)?.content).toBeUndefined();
-    expect(cards[0]?.content?.text).toBe('已改 5 个文件，正在跑构建');
+    expect(cards.at(-1)?.content?.text).toBe('已改 5 个文件，正在跑构建');
+    expect(cards.at(-1)?.content?.text).not.toContain('Update shown');
     await adapter.dispose();
   });
 
-  it('结果帧 isError → 收 failed，同样不写 content', async () => {
+  it('结果帧 isError → 收 failed，同样回带开卡 message', async () => {
     const { adapter, as, events } = makeEventAdapter();
     as.onEvent('tool.call.started', {
       toolCallId: 'tc-notify-3',
@@ -2238,7 +2691,7 @@ describe('NotifyUser 结果帧：message 正文不被回执样板覆盖', () => 
 
     const cards = upserts(events).filter((e) => e.toolCallId === 'tc-notify-3');
     expect(cards.at(-1)?.status).toBe('failed');
-    expect(cards.at(-1)?.content).toBeUndefined();
+    expect(cards.at(-1)?.content?.text).toBe('被引擎拒绝投递');
     await adapter.dispose();
   });
 });

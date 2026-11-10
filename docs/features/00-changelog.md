@@ -1,5 +1,15 @@
 # 更新记录
 
+> 🆕 **2026-11-10 追加（Kimi 2.5 上下文占用实时刷新 —— 扁平 `type:'usage'` 帧接入 · 步级测量即时推进 `turn.ended.contextUsed` · 压缩后水位回灌 · 子代理帧隔离，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-26-kimi-kap.md](04-features/04-26-kimi-kap.md) 同日条目）**：用户附手机端截图反馈「Kimi 引擎还是不更新上下文占用，这个对话的上下文明显比这个多了」—— 占用卡停在 `8%（79.3k / 1.05M）`，而该会话真实上下文约 `439.9k`。核对确认属**功能设计遗漏**：KAP 2.5 把上下文水位改为无 `payload` 包装的顶层扁平 `type:'usage'` WS 帧，同时删除了 `GET /sessions/{id}/status` 与 transcript `meta.merge`；适配器 `onWsMessage` 只透传 `msg.payload` 且无 `type === 'usage'` 分支，新帧被静默丢弃，旧的两条水位通道在 2.5 下全部失效，`79.3k` 只是 fork 交接种子 `branchSeedTokens` 一直未被真实读数替换。落地：
+> - **① 统一归一（`src/main/engine/kimi/kapCommon.ts`）** —— 新增 `resolveKapContextUpdate`，收敛 `usage-frame` / `step` / `compaction` / `agent-status` / `status` 五种来源；扁平 usage 帧只认主 agent（子代理 `agent-0` 等帧丢弃，防污染主会话环）；`subscribe_v2` 首帧 `context_tokens:0` 只记窗口不发射 `used:0`（防冲掉交接种子）；窗口按 `lastCtx.size` → 模型目录 `maxContextSize` 回退；同值帧去重。
+> - **② 适配器接线（`src/main/engine/kimi/KimiKapAdapter.ts`）** —— `onWsMessage` 把原始帧传入 `onV2SessionEvent` 并处理 `type === 'usage'`；`turn.step.completed` 按四桶之和即时推进水位（wire 上先于 `turn.ended`，`contextUsed` / `contextMax` 不再滞后）；`compaction.completed` 用 `tokensAfter` 回灌；`onAgentStatus` / `refreshStatus` 同源归一。
+> - **③ 回归与快照** —— `KimiKapAdapter.test.ts` 新增扁平 usage 帧 + 步级测量、压缩后回灌两例；`test/snapshots/kimi/*/expected.json` 六场景期望补 `usage.update` 与 `contextUsed` / `contextMax`。
+> - **关键文件**：`src/main/engine/kimi/kapCommon.ts`、`src/main/engine/kimi/KimiKapAdapter.ts`、`src/main/engine/kimi/KimiKapAdapter.test.ts`、`test/snapshots/kimi/*/expected.json`。
+> - **验证** —— `npx vitest run src/main/engine/kimi/KimiKapAdapter.test.ts test/snapshot/kimi.replay.test.ts` → **2 文件 / 210 例全绿**；`npx vitest run test/conformance/publicPipeline.kimi.test.ts` → **16 例全绿**；`typecheck:node` 通过；`typecheck:tests` 被并行会话的 `mobile/src/i18n` 缺 `towerDegrade_unowned-legacy` 键阻断（与本对话文件无关）；`engine-compatibility-guard` 通过（added=0 / removed=0 / zeroBypass=0）；`arch-budget` 中 `KimiKapAdapter.ts` 三项均低于基线，整体红项均为并行会话文件；按契约 417 **未跑全量**。**待用户实测**：重启应用后打开 Kimi 2.5 会话继续发消息，占用卡应从 `79.3k（8%）` 跳到真实水位（该会话约 `439.9k`），并在每个工具/回答步完成后实时递增。
+> - **行为口诀**：**「扁平 usage 只认主代理，首帧零值只记窗口；步级完成即推水位，回合结束带上 contextUsed」**。
+>
+> 最后更新：2026-11-10（**Kimi 2.5 上下文占用实时刷新** —— 扁平 usage 帧接入 · 步级测量即时推进 · 压缩后水位回灌 · 子代理帧隔离 · 定向 210 例全绿，待用户实测）
+
 > 🆕 **2026-11-10 追加（Kimi Edit 占位帧首屏即显示编辑卡进行态 —— 参数流式期间不再先出现 `Edited Edit` 普通活动行 · 同一卡原地补全文件名与 diff · 双端共享分派收口，纯代码 bug（实现与既定 `EditCard` 进行态设计不符），不新增功能条目）**：用户附手机端截图反馈 Kimi 编辑卡最初显示为 `Edited Edit`，之后才跳成文件编辑卡，而其他引擎从一开始就显示 `edit · Generating…`。核对确认属**纯代码 bug**：KAP `tool.call.delta` 占位帧只携工具名 `Edit`，`toolKind` 仍为 `other`，正式 `tool.call.started` 才补 `toolKind` / `diff`；共享分派 `toolPresentationOf` 原先只认 `toolKind === 'edit'` 或结构化 diff，占位帧因此先落入普通活动组。
 > - **① 精确工具名兜底（`src/shared/toolPresentation.ts`）** —— `toolPresentationOf` 对大小写归一后的精确工具名 `edit` 直接分派 `EditCard`，不再等待正式 started 的结构化字段；`Editor` 等近似名保持 `line`，不做子串误判。桌面与手机共用同一实现，事件数据与文件变更归因均不变。
 > - **② 同卡原地补全** —— 占位帧首屏即渲染进行态编辑卡（`Generating…` + 品牌 spinner），正式 started 到达后同一 `toolCallId` 补全文件名、diff 与增删数，完成后收起进行态并展示 `+N / −N`，不再经历普通行到卡片的结构跳变。

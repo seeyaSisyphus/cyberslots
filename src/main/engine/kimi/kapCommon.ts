@@ -683,3 +683,151 @@ export class KapTranscriptCatchup {
     }
   }
 }
+
+// --------------------------------------------------- 上下文水位归一（2.5 usage 帧 + step 测量）
+
+export interface KapContextState {
+  used: number;
+  size: number;
+}
+
+export type KapContextUpdateInput =
+  | { source: 'usage-frame'; frame?: Record<string, unknown> }
+  | { source: 'step'; stepUsage?: Record<string, unknown>; calls?: unknown }
+  | { source: 'compaction'; rawUsed?: unknown; rawSize?: unknown }
+  | { source: 'agent-status'; rawUsed?: unknown; rawSize?: unknown }
+  | { source: 'status'; rawUsed?: unknown; rawSize?: unknown };
+
+function finiteNonNeg(raw: unknown): number | undefined {
+  if (raw == null || raw === '') return undefined;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
+}
+
+function resolveKapContextSize(
+  rawSize: unknown,
+  lastCtx: KapContextState | undefined,
+  catalogEntries: ReadonlyArray<{ model: string; maxContextSize?: number }> | undefined,
+  modelId: string | undefined,
+): number {
+  const reported = finiteNonNeg(rawSize);
+  if (reported !== undefined && reported > 0) return reported;
+  if (lastCtx && lastCtx.size > 0) return lastCtx.size;
+  if (modelId && catalogEntries?.length) {
+    const entry = catalogEntries.find((e) => e.model === modelId);
+    if (entry?.maxContextSize && entry.maxContextSize > 0) return entry.maxContextSize;
+  }
+  return 0;
+}
+
+/**
+ * 归一 Kimi 上下文占用更新（覆盖 2.5 扁平 `type:'usage'` 帧、`turn.step.completed` 步级测量、
+ * `compaction.completed` 压缩后水位、`agent.status.updated` 与 `/status` 水合）。
+ */
+export function resolveKapContextUpdate(
+  input?: KapContextUpdateInput,
+  mainAgentId?: string,
+  lastCtx?: KapContextState,
+  catalogEntries?: ReadonlyArray<{ model: string; maxContextSize?: number }>,
+  modelId?: string,
+): { nextCtx?: KapContextState; emit?: KapContextState } {
+  if (!input) return {};
+  switch (input.source) {
+    case 'usage-frame': {
+      const f = input.frame;
+      if (!f) return {};
+      const rawAgent = f.agent_id ?? f.agentId;
+      const agentId = rawAgent == null || String(rawAgent) === '' ? 'main' : String(rawAgent);
+      const fromMain = !mainAgentId ? agentId === 'main' : agentId === mainAgentId || agentId === 'main';
+      if (!fromMain) return {};
+      const used = finiteNonNeg(f.context_tokens ?? f.contextTokens);
+      if (used === undefined) return {};
+      const size = resolveKapContextSize(f.max_context_tokens ?? f.maxContextTokens, lastCtx, catalogEntries, modelId);
+      if (size <= 0) return {};
+      if (lastCtx?.used === used && lastCtx?.size === size) return {};
+      const next = { used, size };
+      // 新建/刚从其它引擎分叉的会话在 subscribe_v2 时会收到 context_tokens:0：
+      // 记下窗口上限，但不向外发 used=0（防首轮前冲掉交接种子 branchSeedTokens）。
+      const shouldEmit = used > 0 || (lastCtx !== undefined && lastCtx.used > 0);
+      return { nextCtx: next, ...(shouldEmit ? { emit: next } : {}) };
+    }
+    case 'step': {
+      const u = input.stepUsage;
+      const calls = Number(input.calls ?? 1);
+      if (!u || !(calls > 0)) return {};
+      const used =
+        (finiteNonNeg(u.inputOther) ?? 0) +
+        (finiteNonNeg(u.inputCacheRead) ?? 0) +
+        (finiteNonNeg(u.inputCacheCreation) ?? 0) +
+        (finiteNonNeg(u.output) ?? 0);
+      if (used <= 0) return {};
+      const size = resolveKapContextSize(undefined, lastCtx, catalogEntries, modelId);
+      if (size <= 0) return {};
+      if (lastCtx?.used === used && lastCtx?.size === size) return {};
+      const next = { used, size };
+      return { nextCtx: next, emit: next };
+    }
+    case 'compaction': {
+      const used = finiteNonNeg(input.rawUsed);
+      if (used === undefined || used <= 0) return {};
+      const size = resolveKapContextSize(input.rawSize, lastCtx, catalogEntries, modelId);
+      if (size <= 0) return {};
+      if (lastCtx?.used === used && lastCtx?.size === size) return {};
+      const next = { used, size };
+      return { nextCtx: next, emit: next };
+    }
+    case 'agent-status': {
+      const used = finiteNonNeg(input.rawUsed);
+      if (used === undefined) return {};
+      const size = resolveKapContextSize(input.rawSize, lastCtx, catalogEntries, modelId);
+      if (size <= 0) return {};
+      if (lastCtx?.used === used && lastCtx?.size === size) return {};
+      const next = { used, size };
+      return { nextCtx: next, emit: next };
+    }
+    case 'status': {
+      const used = finiteNonNeg(input.rawUsed ?? 0) ?? 0;
+      const size = finiteNonNeg(input.rawSize ?? 0) ?? 0;
+      if (size <= 0) return {};
+      const next = { used, size };
+      return { nextCtx: next, emit: next };
+    }
+  }
+}
+
+/** 2.5 扁平 `type:'task'` 帧 → `TranscriptTask` 实体（保持与旧 `applyTaskFrame` 逐字段同构）。 */
+export function buildKapSubagentTask(
+  msg: Record<string, unknown>,
+  taskId: string,
+  childAgentId: string,
+  state: TranscriptTask['state'],
+): TranscriptTask {
+  const text = (key: string): string | undefined => {
+    const value = msg[key];
+    return typeof value === 'string' && value.length > 0 ? value : undefined;
+  };
+  const description = text('description');
+  const startedAt = text('started_at');
+  const endedAt = text('ended_at');
+  const resultSummary = text('result_summary');
+  const error = text('error');
+  const stateReason = text('state_reason');
+  const model = text('model');
+  const thinkingEffort = text('thinking');
+  return {
+    taskId,
+    kind: 'subagent',
+    state,
+    detached: msg.detached === true,
+    agentId: childAgentId,
+    outputTail: '',
+    ...(description === undefined ? {} : { description }),
+    ...(startedAt === undefined ? {} : { startedAt }),
+    ...(endedAt === undefined ? {} : { endedAt }),
+    ...(resultSummary === undefined ? {} : { resultSummary }),
+    ...(error === undefined ? {} : { error }),
+    ...(stateReason === undefined ? {} : { stateReason }),
+    ...(model === undefined ? {} : { model }),
+    ...(thinkingEffort === undefined ? {} : { thinkingEffort }),
+  };
+}

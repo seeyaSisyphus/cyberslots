@@ -36,6 +36,7 @@ import { buildToolCard, buildToolContent, syntheticCardId } from '../toolCard';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { BackgroundLedger } from '../backgroundLedger';
 import { TurnUsageAccumulator } from '../turnUsage';
+import { PendingToolCards } from '../pendingToolCards';
 import { L } from '../../i18n';
 import { formatCompactionTitle } from '../compactionFormat';
 import { compatAudit } from '../compatAudit';
@@ -68,7 +69,10 @@ import {
   mapModeToKap,
   mergeGlobalPayload,
   mapStopReason,
+  buildKapSubagentTask,
+  resolveKapContextUpdate,
   type KapAuditSummary,
+  type KapContextUpdateInput,
   type KapLeafLogger,
 } from './kapCommon';
 import { KapInteractionIngress } from './kapInteractionIngress';
@@ -85,6 +89,7 @@ import {
   KapTranscriptIngress,
   type TranscriptOpsFrame,
   type TranscriptResetFrame,
+  type TranscriptTask,
 } from './kapTranscriptIngress';
 import { KapTranscriptStore } from './kapTranscriptStore';
 import type { KapHello, KapServerMeta, KapWireProfile } from './kapWireProtocol';
@@ -106,7 +111,7 @@ import {
   pushSubagentUsage,
 } from './kapSubagentHistory';
 import { decideTranscriptTurnBinding } from './kapTurnBinding';
-import { TOWER_WORKER_PROFILE, TowerBackground } from './towerBackground';
+import { TOWER_WORKER_PROFILE, TowerBackground, retainTowerInstanceForEngineSession } from './towerBackground';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 
 type Json = Record<string, unknown>;
@@ -254,11 +259,6 @@ interface SubagentView {
    *  `../subagentStream`（同一套组装在 claude / codex / opencode 各写了一遍）。 */
   stream: SubagentStream;
 }
-
-/** 在途工具调用 id → 开卡时的结构化 content（用于 tool.result 时保留结构化 diff）。
- *  KAP 协议在 tool.result 只返回纯文本输出，但 structured diff 在 tool.start
- *  的 display.before/after 中已经到达；这里缓存以便终态时合并（契约 202）。 */
-const pendingToolContent = new Map<string, ToolCallContent | undefined>();
 
 /** 一次 question 下发的全量子问题 + 已收集答案（按子问题 id 记账）。 */
 interface QuestionFlow {
@@ -417,8 +417,7 @@ export class KimiKapAdapter implements EngineAdapter {
   private readonly towerToolNames = new Map<string, string>();
   private curSwarm = false;
   /** 塔模式回声（agent.status.updated.towerMode / status 水合）。
-   *  塔是**工作区级单例**（`.tower/comms/state.json` 的 sessionId 持有归属），
-   *  引擎会在别的会话开塔时把本会话的塔顶掉（foreign-reconcile）—— 故回声必须
+   *  塔按引擎对话隔离，fork 不继承开启状态；引擎自发退出或复位也必须
    *  无条件跟随，UI 才不会卡在假开启态。 */
   private curTower = false;
   /** 活子代理（agentId → 卡视图）— swarm/task 并行进度可视化。 */
@@ -464,6 +463,12 @@ export class KimiKapAdapter implements EngineAdapter {
    *  tool.call.started → spawned → completed → tool.result），其进度/终态
    *  直接挂进那张工具卡，不再另开 subagent:<id> 重复卡。tool.result 到达即注销。 */
   private readonly agentToolCalls = new Set<string>();
+  /** Agent 工具调用 id → display.agent_name（扁平 task 帧补 subagentName 用；
+   *  transcript 线的同名信息来自 agentRefs 的父工具帧，扁平帧只有 parent_tool_call_id）。 */
+  private readonly agentCallNames = new Map<string, string>();
+  /** 扁平 `task` 帧待绑定：parent 工具卡尚未出现时按 taskId 记最新一帧（帧是全量状态），
+   *  卡出现（tool.call.started）时补挂。未知 parent id 绝不先开一张孤儿卡。 */
+  private readonly pendingTaskFrames = new Map<string, { parentToolCallId: string; frame: Json }>();
   /** 后台派发的 Agent 工具调用 id（spawned 携 runInBackground:true 时登记）——
    *  其 tool.result 文本是「派发回执」（task_id/status: running/next_step…）
    *  而非执行结果，tool.result 分支改发 receipt 短文案卡。tool.result 到达即注销。 */
@@ -481,6 +486,8 @@ export class KimiKapAdapter implements EngineAdapter {
   private readonly bgTaskDetailIds = new Set<string>();
   /** 在途工具调用 id → 开卡标题（tool.result 收获 task_id 配对名用，到达即注销）。 */
   private readonly pendingToolTitles = new Map<string, string>();
+  /** 本适配器实例的开卡/终态配对台账（不跨实例；dispose 只清自己）。 */
+  private readonly pendingToolCards = new PendingToolCards();
   /** 全局事件按类型尾部去抖（多适配器会同时收到同一帧）。 */
   private readonly globalRefresh = new KapRefreshDebouncer({
     debounceMs: GLOBAL_REFRESH_DEBOUNCE_MS,
@@ -625,7 +632,11 @@ export class KimiKapAdapter implements EngineAdapter {
     this.server = await this.opts.host.ensure();
     await this.refreshWireProfile(this.server, 'start');
 
-    this.sessionId = await this.openSession();
+    this.sessionId = await retainTowerInstanceForEngineSession(
+      this.opts.cwd,
+      this.opts.resumeSessionId,
+      await this.openSession(),
+    );
     await this.connectWs();
 
     // 模型目录 + 会话状态 + skill 目录（best effort，不阻断启动）。
@@ -773,11 +784,13 @@ export class KimiKapAdapter implements EngineAdapter {
     for (const view of this.subagents.values()) view.stream.cancel();
     this.subagents.clear();
     this.agentToolCalls.clear();
+    this.agentCallNames.clear();
+    this.pendingTaskFrames.clear();
     this.bgReceiptToolCalls.clear();
     this.bgTaskNames.clear();
     this.pendingToolTitles.clear();
-    // 契约 202「禁止半迁移」：清空工具调用缓存（KAP 协议 diff/command 结构数据）。
-    pendingToolContent.clear();
+    // 契约 202「禁止半迁移」：清空本实例的工具调用缓存（KAP 协议 diff/command 结构数据）。
+    this.pendingToolCards.clear();
     if (this.active) {
       // 尽力中止在途回合；共享 server 不归本 adapter 停。
       // ⚠ skill 槽的记账键是 'skill:<name>' 合成键，拼进 URL 只会吃 40402
@@ -819,8 +832,11 @@ export class KimiKapAdapter implements EngineAdapter {
 
   /** 上下文水位同步进回合账。`lastCtx` 在事件流里独立更新，故每个出口前同步一次
    *  （`contextUsed` 只存不参与算术，漏同步只影响这一栏的时效，不影响 token 账）。 */
-  private syncUsageContext(): void {
-    this.turnUsage.setContext({ used: this.lastCtx?.used, max: this.lastCtx?.size });
+  private syncUsageContext(input?: KapContextUpdateInput): void {
+    const d = resolveKapContextUpdate(input, this.mainAgentId, this.lastCtx, this.catalogEntries, this.curModel || this.opts.modelId);
+    if (d.nextCtx) this.lastCtx = d.nextCtx;
+    if (d.emit) this.emit({ type: 'usage.update', used: d.emit.used, size: d.emit.size });
+    this.turnUsage.setContext({ used: this.lastCtx?.used ? this.lastCtx.used : undefined, max: this.lastCtx?.size });
   }
 
   /** `turn.step.completed` 的 usage 进账 —— 主 agent 与子代理**同一套**三桶映射
@@ -1099,16 +1115,8 @@ export class KimiKapAdapter implements EngineAdapter {
     this.emit({ type: 'swarm.update', active });
   }
 
-  /** Native tower：profile agent_config.tower_mode（v2 IAgentTowerService
-   *  enter(base)/exit）。塔是**工作区级单例** —— 一个 repo 一个塔，归属记在
-   *  `.tower/comms/state.json` 的 sessionId。
-   *
-   *  ⚠ **错误必须原样上抛**（不 catch）：enter() 有四种静默失败，KAP 会翻成
-   *  `SESSION_TOWER_MODE_INVALID` 并把 `towerEnterFailureMessage` 拼进消息 ——
-   *  「实验开关未开」「特性未装配需重启」「另一忙着的会话持有此塔」都要如实到 UI，
-   *  由 store 回滚开关并展示原因（吞错 = 界面显示已开、引擎其实没开）。
-   *
-   *  base 只在开启时下发：关塔携带基准分支没有语义（引擎会忽略，但别发无意义的字段）。 */
+  /** Native tower：塔按对话隔离，fork / 切引擎不迁移。
+   *  错误必须原样上抛（吞错会让 UI 假开启）；base 仅在开启时下发。 */
   async setTower(active: boolean, base?: string): Promise<void> {
     const agentConfig: Json = { tower_mode: active };
     if (active && base && base.trim()) agentConfig.tower_base = base.trim();
@@ -1636,18 +1644,16 @@ export class KimiKapAdapter implements EngineAdapter {
     this.transcriptIngress.onOps(msg);
   }
 
-  /** v2 无 seq 会话控制帧：work_changed/session.meta.updated 喂看门狗，归档/删除终止。 */
-  private onV2SessionEvent(type: string, p: Json): void {
+  /** v2 无 seq 会话控制帧：work_changed/session.meta.updated/usage 喂看门狗，归档/删除终止。 */
+  private onV2SessionEvent(type: string, p: Json, frame?: Json): void {
     if (type === 'event.session.archived' || type === 'event.session.deleted') {
       this.onSessionTerminatedByEngine(type === 'event.session.archived');
       return;
     }
     this.turnWatchdog.feed();
-    if (type === 'event.session.work_changed') {
-      this.onEvent(type, p);
-      return;
-    }
-    if (type === 'session.meta.updated') void this.refreshStatus().catch(() => undefined);
+    if (type === 'usage') this.syncUsageContext({ source: 'usage-frame', frame: frame ?? p });
+    else if (type === 'event.session.work_changed') this.onEvent(type, p);
+    else if (type === 'session.meta.updated') void this.refreshStatus().catch(() => undefined);
   }
 
   private respondApproval(
@@ -1838,6 +1844,9 @@ export class KimiKapAdapter implements EngineAdapter {
             this.interactionIngress.resetAll();
             this.drainLedgerForGeneration();
             this.cancelOpenSubagentCards();
+            // 旧代的 task/工具 id 不再有事件能认领：待绑定帧与 display 名一并作废。
+            this.pendingTaskFrames.clear();
+            this.agentCallNames.clear();
           }
           await this.connectWs();
         })
@@ -1977,6 +1986,13 @@ export class KimiKapAdapter implements EngineAdapter {
       this.onTranscriptFrame(msg);
       return;
     }
+    // 2.5 的扁平 task 实体帧（无 seq/payload 包装）：子代理模型 / 终态 / 过程流关联。
+    // transcript 线没有 task.upsert（实测 wire 全是 task 帧），漏接会让子代理卡
+    // 只有 agentType/taskPrompt，模型与 agent-0 过程流全部悬空。
+    if (type === 'task') {
+      this.onTaskFrame(msg);
+      return;
+    }
     // __global__ 是独立 journal：只做目录/配置/插件/归档刷新，不喂看门狗。
     if (msg.session_id === KAP_GLOBAL_SESSION_ID) {
       this.onGlobalEvent(type, payload);
@@ -1992,7 +2008,7 @@ export class KimiKapAdapter implements EngineAdapter {
       return;
     }
     // v2 会话控制帧（无顶层 seq）；reset 不喂看门狗。
-    if (msg.session_id === this.sessionId) this.onV2SessionEvent(type, payload);
+    if (msg.session_id === this.sessionId) this.onV2SessionEvent(type, payload, msg);
   }
 
   /** 全局事件（session_id === '__global__'）：目录/配置/插件/归档删除。
@@ -2108,14 +2124,16 @@ export class KimiKapAdapter implements EngineAdapter {
     this.stopGoalPoll();
     this.interactionIngress.resetAll();
     this.transcriptIngress.resetAll();
-    // 契约 202「禁止半迁移」：清空工具调用缓存（KAP 协议 diff/command 结构数据）。
-    pendingToolContent.clear();
+    // 契约 202「禁止半迁移」：清空本实例的工具调用缓存（KAP 协议 diff/command 结构数据）。
+    this.pendingToolCards.clear();
     // 终态后不再有事件能收卡/消解交互：主动收掉子代理卡、审批/提问卡与 GoalBar，
     // 否则 UI 会留下永远转圈的子代理卡和可点击但必然失败的审批卡。
     this.cancelAllInteractions();
     this.cancelOpenSubagentCards();
     this.subagents.clear();
     this.agentToolCalls.clear();
+    this.agentCallNames.clear();
+    this.pendingTaskFrames.clear();
     this.bgReceiptToolCalls.clear();
     this.bgTaskNames.clear();
     this.pendingToolTitles.clear();
@@ -2350,7 +2368,11 @@ export class KimiKapAdapter implements EngineAdapter {
         const toolCallId = String(p.toolCallId ?? '');
         // Agent/AgentSwarm 调用登记在途表 —— spawned 携 parentToolCallId 到达时
         // 据此把子代理活动归并进这张卡（详见 onSubagentLifecycle）。
-        if (display?.kind === 'agent_call' && toolCallId) this.agentToolCalls.add(toolCallId);
+        if (display?.kind === 'agent_call' && toolCallId) {
+          this.agentToolCalls.add(toolCallId);
+          const agentName = String(display.agent_name ?? '').trim();
+          if (agentName) this.agentCallNames.set(toolCallId, agentName);
+        }
         const rawTitle = view.title ?? (p.description == null ? String(p.name ?? '') : String(p.description));
         if (toolCallId) this.pendingToolTitles.set(toolCallId, rawTitle);
         // 后台任务等待卡：这张卡是「等」而非子代理执行（带 progress 行会被两端
@@ -2403,9 +2425,10 @@ export class KimiKapAdapter implements EngineAdapter {
             { cwd: this.opts.cwd, cleanTitle: 'never' },
           );
           if (notifyCard) {
-            // 登记 tool.result 收卡守卫：结果帧只收状态、不写 content（见
-            // notifyToolCalls 注释），否则样板回执会顶掉 message 正文。
+            // 结果帧由 pendingToolCards 合并开卡 message，不写引擎固定回执样板
+            //（见 notifyToolCalls 注释）。
             this.notifyToolCalls.add(toolCallId);
+            this.pendingToolCards.open(toolCallId, notifyCard);
             this.emit(notifyCard);
           }
           return;
@@ -2425,13 +2448,13 @@ export class KimiKapAdapter implements EngineAdapter {
           { cwd: this.opts.cwd },
         );
         if (card) {
-          // 缓存开卡时的结构化 content（diff/command 等），供 tool.result 时保留（KAP 协议
-          // result 帧只返回纯文本输出，会浅合并擦掉 structured data）；契约 202「禁止半迁移」。
-          if (content && Object.keys(content).length > 0) {
-            pendingToolContent.set(toolCallId, buildToolContent(content));
-          }
+          // 开卡时的结构化 content/locations（diff/command/taskPrompt 等）进本实例
+          // 台账，供 tool.result 纯文本终态合并；契约 202「禁止半迁移」。
+          this.pendingToolCards.open(toolCallId, card);
           this.emit(card);
         }
+        // 扁平 task 帧可能先于本卡到达（reconnect/乱序）：卡一出现就补挂。
+        this.flushPendingTaskFrames(toolCallId);
         return;
       }
       case 'tool.progress': {
@@ -2454,13 +2477,16 @@ export class KimiKapAdapter implements EngineAdapter {
         if (this.planToolCalls.delete(toolCallId)) return;
         // NotifyUser 的结果帧：引擎输出恒为固定回执样板（'Update shown to the
         // user.' 等，notifyUserTool.ts 的 NOTIFY_USER_DELIVERED_OUTPUT），不是
-        // 内容 —— 只收状态、不写 content，message 正文（开卡帧写入）经浅合并
-        // 原样保留。顺带注销登记，回合兜底不再特殊化它。
+        // 内容 —— 终态由 pendingToolCards 合并开卡 message，绝不把样板文本写进
+        // content。顺带注销登记，回合兜底不再特殊化它。
         if (this.notifyToolCalls.delete(toolCallId)) {
+          const settled = this.pendingToolCards.settle(toolCallId, {});
           const notifyCard = buildToolCard({
             turnId,
             toolCallId,
             status: p.isError === true ? 'failed' : 'completed',
+            content: settled.content,
+            locations: settled.locations,
           });
           if (notifyCard) this.emit(notifyCard);
           return;
@@ -2508,12 +2534,18 @@ export class KimiKapAdapter implements EngineAdapter {
           // 未归并（swarm / 嵌套 / 无父 ref）→ 这张父卡没有别的收尾路径，保持原语义：
           // 回执即终态。
           const merged = [...this.subagents.values()].some((v) => v.toolCallId === toolCallId);
+          const settled = this.pendingToolCards.settle(toolCallId, {
+            receipt: true,
+            text: brief,
+            ...(merged ? { background: true } : {}),
+          });
           const card = buildToolCard({
             turnId,
             toolCallId,
             status: merged ? 'in_progress' : 'completed',
             toolName: towerToolName,
-            content: buildToolContent({ receipt: true, text: brief, ...(merged ? { background: true } : {}) }),
+            content: settled.content,
+            locations: settled.locations,
           });
           if (card) this.emit(card);
           // ⚠ **刻意不在这里 `agentToolCalls.delete`**：回执先于 spawned 到达的时序真实存在
@@ -2523,22 +2555,18 @@ export class KimiKapAdapter implements EngineAdapter {
           return;
         }
         this.agentToolCalls.delete(toolCallId);
-        // 开卡时如果有结构化 content（diff/command 等），需要保留：KAP 的 tool.result
-        // 只返回纯文本输出，用 { text } 浅合并会擦掉 structured data（契约 202）。
-        const cachedContent = pendingToolContent.get(toolCallId);
-        pendingToolContent.delete(toolCallId);
-        // 合并 cachedContent 和 text：cachedContent 可能包含 diff/command 等结构化数据，
-        // text 是引擎输出的正文；buildToolContent 会对有值的字段构建对象（契约 202）。
+        this.agentCallNames.delete(toolCallId);
+        // 终态只回纯文本时由台账合并开卡结构化 content/locations（契约 202）：
+        // 不能从零重建，否则 diff/command/taskPrompt 与变更归属会丢。
+        const settled = this.pendingToolCards.settle(toolCallId, { text });
         const card = buildToolCard({
           turnId,
           toolCallId,
           status: p.isError === true ? 'failed' : 'completed',
           // 塔工具名只在**结果**帧复挂（其它工具保持原状，避免无谓的卡面变化）。
           toolName: towerToolName,
-          content: buildToolContent({ 
-            ...cachedContent,
-            text,
-          }),
+          content: settled.content,
+          locations: settled.locations,
         });
         if (card) this.emit(card);
         return;
@@ -2546,6 +2574,7 @@ export class KimiKapAdapter implements EngineAdapter {
       case 'turn.step.completed': {
         if (!fromMain) return;
         this.addStepUsage(p.usage as Json | undefined, { calls: Number(p.calls ?? 1) });
+        this.syncUsageContext({ source: 'step', stepUsage: p.usage as Json | undefined, calls: p.calls });
         return;
       }
       case 'agent.status.updated':
@@ -2604,6 +2633,7 @@ export class KimiKapAdapter implements EngineAdapter {
         const before = Number(r.tokensBefore ?? 0);
         const after = Number(r.tokensAfter ?? 0);
         const size = this.lastCtx?.size;
+        this.syncUsageContext({ source: 'compaction', rawUsed: after, rawSize: size });
         const resetCompletion = this.resetCompactCompletion;
         this.resetCompactCompletion = undefined;
         if (this.compactTurn !== undefined) {
@@ -2697,12 +2727,7 @@ export class KimiKapAdapter implements EngineAdapter {
    *  awaiting_approval 只作为补拉 subscribe_v2 的信号（interaction 帧仍是唯一推送面）。 */
   private onAgentStatus(p: Json, fromMain: boolean): void {
     if (!fromMain) return;
-    const used = p.contextTokens == null ? undefined : Number(p.contextTokens);
-    const size = p.maxContextTokens == null ? undefined : Number(p.maxContextTokens);
-    if (used !== undefined && size !== undefined && (this.lastCtx?.used !== used || this.lastCtx?.size !== size)) {
-      this.lastCtx = { used, size };
-      this.emit({ type: 'usage.update', used, size });
-    }
+    this.syncUsageContext({ source: 'agent-status', rawUsed: p.contextTokens, rawSize: p.maxContextTokens });
     const model = p.model == null ? '' : String(p.model);
     if (model && model !== this.curModel) {
       this.curModel = model;
@@ -2720,7 +2745,7 @@ export class KimiKapAdapter implements EngineAdapter {
       this.curSwarm = p.swarmMode === true;
       this.emit({ type: 'swarm.update', active: this.curSwarm });
     }
-    // 塔回声：含引擎自发退出（foreign-reconcile 让位给别的会话 / takeover 接管）。
+    // 塔回声：含引擎自发退出与 fork 状态复位。
     if (p.towerMode != null && (p.towerMode === true) !== this.curTower) {
       this.curTower = p.towerMode === true;
       this.emit({ type: 'tower.update', active: this.curTower });
@@ -2730,6 +2755,120 @@ export class KimiKapAdapter implements EngineAdapter {
       // interaction 帧是唯一推送通道；phase 只作为「有审批在等」的补拉信号。
       this.requestPendingInteractions();
     }
+  }
+
+  // -------------------------------------------------- 扁平 task 帧（2.5 task 实体线）
+
+  /** `type:'task'`（kind='subagent'）→ 子代理卡绑定 / 模型 / 终态 / 过程流关联。
+   *
+   *  协议事实（kimi-code 2.5 kap-server `toTaskState`）：task 帧是全量状态
+   *  （status running|ended，ended 带 outcome completed|failed|timed_out|killed|lost），
+   *  子代理任务携 child_agent_id（= 子会话 agentId）与 parent_tool_call_id；
+   *  transcript 线**没有** task.upsert，故这是 2.5 上模型/终态的唯一来源。
+   *
+   *  时序：parent 工具卡尚未出现时先按 taskId 记待绑定（task 帧是全量，记最新一帧即可），
+   *  `tool.call.started` 出现时补挂；绝不凭未知 parent id 先造一张孤儿卡。已经收掉的
+   *  卡不会因为迟到的 running 帧复活 —— 终态去重由 ingress 的 task 投影负责。 */
+  private onTaskFrame(msg: Json): void {
+    if (this.disposed || this.terminatedByEngine) return;
+    if (String(msg.session_id ?? '') !== this.sessionId) return;
+    // shell / other 任务由既有工具卡 + 后台账本通道呈现，这里只接子代理实体。
+    if (String(msg.kind ?? '') !== 'subagent') return;
+    const taskId = String(msg.task_id ?? '');
+    const childAgentId = String(msg.child_agent_id ?? '');
+    if (!taskId || !childAgentId) {
+      this.audit('protocol-mismatch', { kind: 'task', id: taskId });
+      return;
+    }
+    this.turnWatchdog.feed();
+    const ownerAgentId = String(msg.agent_id ?? '') || KAP_MAIN_AGENT_ID;
+    const parentToolCallId = String(msg.parent_tool_call_id ?? '');
+    if (ownerAgentId === KAP_MAIN_AGENT_ID && parentToolCallId !== '') {
+      const known =
+        this.agentToolCalls.has(parentToolCallId) ||
+        [...this.subagents.values()].some((view) => view.toolCallId === parentToolCallId);
+      if (!known) {
+        // 重插实现 LRU：同名 task 的更新帧覆盖旧帧，超出上限丢最旧，防泄漏。
+        this.pendingTaskFrames.delete(taskId);
+        this.pendingTaskFrames.set(taskId, { parentToolCallId, frame: msg });
+        while (this.pendingTaskFrames.size > 32) {
+          const oldest = this.pendingTaskFrames.keys().next();
+          if (oldest.done) break;
+          this.pendingTaskFrames.delete(oldest.value);
+        }
+        return;
+      }
+    }
+    this.applyTaskFrame(msg);
+  }
+
+  /** 父工具卡出现后补挂此前积压的 task 帧（每张卡只补挂一次，随后注销）。 */
+  private flushPendingTaskFrames(toolCallId: string): void {
+    if (!toolCallId || this.pendingTaskFrames.size === 0) return;
+    for (const [taskId, pending] of [...this.pendingTaskFrames]) {
+      if (pending.parentToolCallId !== toolCallId) continue;
+      this.pendingTaskFrames.delete(taskId);
+      this.applyTaskFrame(pending.frame);
+    }
+  }
+
+  /** 扁平 task 帧 → 统一 TranscriptTask，喂同一套 ingress 投影（spawn/终态/live 缓冲复用）。 */
+  private applyTaskFrame(msg: Json): void {
+    const taskId = String(msg.task_id ?? '');
+    const childAgentId = String(msg.child_agent_id ?? '');
+    if (!taskId || !childAgentId) return;
+    const state = this.taskStateFromFrame(msg, taskId);
+    if (!state) return;
+    const parentToolCallId = String(msg.parent_tool_call_id ?? '');
+    const swarmIndex =
+      typeof msg.swarm_index === 'number' && Number.isFinite(msg.swarm_index)
+        ? msg.swarm_index
+        : undefined;
+    const task = buildKapSubagentTask(msg, taskId, childAgentId, state);
+    const displayName =
+      parentToolCallId === '' ? undefined : this.agentCallNames.get(parentToolCallId);
+    this.transcriptIngress.applyTaskFrame(task, {
+      ownerAgentId: String(msg.agent_id ?? '') || KAP_MAIN_AGENT_ID,
+      ...(parentToolCallId === ''
+        ? {}
+        : {
+            parent: {
+              parentToolCallId,
+              ...(swarmIndex === undefined
+                ? { role: 'child' as const }
+                : { role: 'member' as const, order: swarmIndex }),
+              ...(displayName === undefined ? {} : { displayName }),
+            },
+          }),
+    });
+  }
+
+  /** status/outcome → TranscriptTask 状态。
+   *
+   *  `status:'ended'` 本身就是引擎声明的终态；outcome 是它的分类。分类不可读时按
+   *  completed 收口（与 kapBackgroundTaskTerminalStatus 同口径：有终态帧即结束，
+   *  引擎没报失败就不虚报失败）。脱敏夹具里的 `<text:length=N>` 占位正落在此分支，
+   *  回放因此不会把成功收尾误判成 failed/lost；只有 token 形状的**新枚举**才落
+   *  协议审计（真实漂移信号）。 */
+  private taskStateFromFrame(msg: Json, taskId: string): TranscriptTask['state'] | undefined {
+    const status = String(msg.status ?? '');
+    if (status === 'running') return 'running';
+    if (status !== 'ended') {
+      this.audit('protocol-mismatch', { kind: 'task', id: taskId });
+      return undefined;
+    }
+    const outcome = String(msg.outcome ?? '');
+    if (
+      outcome === 'completed' ||
+      outcome === 'failed' ||
+      outcome === 'timed_out' ||
+      outcome === 'killed' ||
+      outcome === 'lost'
+    ) {
+      return outcome;
+    }
+    if (/^[a-z0-9_]{1,40}$/.test(outcome)) this.audit('protocol-mismatch', { kind: 'task', id: taskId });
+    return 'completed';
   }
 
   // -------------------------------------------------- subagent 可视化
@@ -2811,13 +2950,13 @@ export class KimiKapAdapter implements EngineAdapter {
           // turn.ended 兜底据此不收它，等子代理自己的终态帧）；其余独立卡（swarm /
           // 嵌套 / 无父 ref）也 true；前台归并卡与父调用同生命周期，不建键。
           content: buildToolContent({
-            subagent:
-              p.model == null && rawName !== TOWER_WORKER_PROFILE
-                ? undefined
-                : {
-                    ...(p.model == null ? {} : { model: String(p.model) }),
-                    ...(rawName === TOWER_WORKER_PROFILE ? { agentType: rawName } : {}),
-                  },
+            // transcriptIds 是「这张卡的过程流 / 完整历史属于哪个子会话」的寻址键
+            //（渲染层 ⤢ 与手机投影都按它取成员历史）；子代理 id = 子会话 agentId。
+            subagent: {
+              ...(p.model == null ? {} : { model: String(p.model) }),
+              ...(rawName === TOWER_WORKER_PROFILE ? { agentType: rawName } : {}),
+              transcriptIds: [id],
+            },
             background: spawnAccepted ? (p.runInBackground === true || !adopt ? true : undefined) : false,
           }),
         },
@@ -3100,6 +3239,7 @@ export class KimiKapAdapter implements EngineAdapter {
    *  + 本地拦截表（/name 命中则走 :activate 而非当普通正文）。 */
   private async refreshSkills(): Promise<void> {
     const data = await this.api<Json>('GET', `/sessions/${this.sessionId}/skills`);
+    if (this.disposed) return;
     const skills = (Array.isArray(data.skills) ? data.skills : []) as Json[];
     // 拦截表统一小写（引擎 normalizeSkillName 小写不敏感；prompt 拦截处同小写比对）。
     this.skillNames = new Set(skills.map((s) => String(s.name ?? '').toLowerCase()).filter(Boolean));
@@ -3146,6 +3286,8 @@ export class KimiKapAdapter implements EngineAdapter {
 
   private async refreshStatus(): Promise<void> {
     const s = await this.api<Json>('GET', `/sessions/${this.sessionId}/status`);
+    // 销毁后迟到响应：不得再 emit models/modes/swarm/tower/usage。
+    if (this.disposed) return;
     this.curModel = s.model == null ? this.curModel : String(s.model);
     this.emitModels(this.curModel);
     const reported = {
@@ -3168,14 +3310,11 @@ export class KimiKapAdapter implements EngineAdapter {
     // 强制广播（跳过去重）：水合语义是「把权威值重新告诉 UI」，
     // 渲染层可能刚重启、内存里并没有这个值。
     this.towerBackground.refreshMembers();
-    const used = Number(s.context_tokens ?? 0);
-    const size = Number(s.max_context_tokens ?? 0);
-    if (size > 0) {
-      this.lastCtx = { used, size };
-      this.emit({ type: 'usage.update', used, size });
-    }
+    this.syncUsageContext({ source: 'status', rawUsed: s.context_tokens, rawSize: s.max_context_tokens });
     // 活跃 goal（重连/懒唤醒后 GoalBar 复位）。
     const goal = await this.api<Json | null>('GET', `/sessions/${this.sessionId}/goal`).catch(() => null);
+    // 销毁后迟到 goal 响应：不得再 emit goal.updated。
+    if (this.disposed) return;
     if (goal) this.emitGoal(goal);
   }
 

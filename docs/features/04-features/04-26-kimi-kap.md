@@ -255,6 +255,25 @@
 
 **行为口诀**：**「子代模型随帧补，超时放行保实时；开卡前后皆有账，过程不堵字不空」**。
 
+## 2026-11-10 收口（2.5 扁平 usage 帧接入 —— 上下文占用实时刷新）
+
+**用户反馈**：手机端会话截图显示 Kimi 会话上下文占用卡一直停在 `8%（已用 79.3k / 窗口 1.05M）`，而对话内容与执行记录明显远超这个量。
+
+**根因（功能设计遗漏：KAP 适配按旧协议代际规划，漏接 2.5 新增的扁平 usage 帧）**：该会话由 antigravity fork 到 kimi，`79.3k` 是交接种子 `branchSeedTokens`；Kimi 2.5 已跑完 21 次 API 调用、真实上下文约 `439.9k`，但适配器从未发出 `usage.update`。2.5 把上下文水位改为无 `payload` 包装的顶层扁平 `type:'usage'` WS 帧（`{session_id, agent_id, context_tokens, max_context_tokens}`），同时删除了 `GET /api/v1/sessions/{id}/status`（404）与 transcript `meta.merge`（`agent.status.updated` 不再派生）；`KimiKapAdapter.onWsMessage` 只把 `(msg.payload ?? {})` 交给 `onV2SessionEvent`，且没有 `type === 'usage'` 分支，整条帧被静默丢弃 —— 旧的两条水位通道在 2.5 下全部失效。
+
+**改法**：
+
+- **① 统一归一函数（`src/main/engine/kimi/kapCommon.ts`）**：新增 `resolveKapContextUpdate`，把 `usage-frame` / `step` / `compaction` / `agent-status` / `status` 五种来源收敛为唯一 `{nextCtx, emit}` 输出。`usage-frame` 只认主 agent（`agent_id` 缺失按 `main`，子代理 `agent-0` 等帧一律丢弃，防子代理占用污染主会话环）；`subscribe_v2` 首帧 `context_tokens:0` 只记窗口上限、不发射 `used:0`（防首轮前冲掉交接种子 `branchSeedTokens`）；窗口缺失时按 `lastCtx.size` → 模型目录 `maxContextSize` 回退；同值帧去重。
+- **② 步级测量推进（`KimiKapAdapter.ts`）**：`turn.step.completed`（`calls > 0`）按 `inputOther + inputCacheRead + inputCacheCreation + output` 立即推进 `lastCtx` 并发 `usage.update`；wire 上 step 完成先于 `prompt.completed` / `turn.ended`，因此 `turn.ended.usage` 的 `contextUsed` / `contextMax` 不再滞后一轮，尾随到达的同值 `usage` 帧自动去重。
+- **③ 压缩与状态水合（`KimiKapAdapter.ts`）**：`compaction.completed` 在 2.5 无 `/status` 时直接用 `tokensAfter` 与已知窗口回灌；`onAgentStatus` 与 `refreshStatus` 的 `context_tokens` / `max_context_tokens` 统一走同一函数；`onWsMessage` 把原始帧一并传入 `onV2SessionEvent`，`type === 'usage'` 不再被 payload 兜底吞掉。
+- **④ 快照期望刷新**：`test/snapshots/kimi/*/expected.json` 六场景回放期望补 `usage.update` 事件与 `turn.ended.usage.contextUsed` / `contextMax`。
+
+**回归锚点**：`src/main/engine/kimi/KimiKapAdapter.test.ts` 新增「2.5 扁平 usage 帧 + step 步级测量」与「compaction.completed：2.5 无 /status 时凭 tokensAfter 与已知窗口直接回灌 usage.update」两例，覆盖首帧零值不冲种子、子代理帧隔离、步级完成即时推送、`turn.ended.contextUsed`、尾随同值去重、压缩后水位回灌。
+
+**验证**：`npx vitest run src/main/engine/kimi/KimiKapAdapter.test.ts test/snapshot/kimi.replay.test.ts` → **2 文件 / 210 例全绿**；`npx vitest run test/conformance/publicPipeline.kimi.test.ts` → **16 例全绿**；`npm run typecheck:node` 通过；`typecheck:tests` 被并行会话的 `mobile/src/i18n` 缺 `towerDegrade_unowned-legacy` 键阻断（与本对话文件无关）；`node scripts/engine-compatibility-guard.mjs` 通过（added=0 / removed=0 / zeroBypass=0）；`arch-budget` 中 `KimiKapAdapter.ts` 三项均低于基线，整体红项均为并行会话文件；按契约 417 **未跑全量**。**待用户实测**：重启应用后打开 Kimi 2.5 会话继续发一条消息，占用卡应从 `79.3k（8%）` 跳到引擎真实水位（该会话约 `439.9k`），并在每个工具调用/回答步完成后实时递增；压缩完成后占用值应下降。
+
+**行为口诀**：**「扁平 usage 只认主代理，首帧零值只记窗口；步级完成即推水位，回合结束带上 contextUsed」**。
+
 ## ⏳ kimi 升级时必查清单（挂账项）
 
 > 以下各项**当前实现已按现有引擎能力定稿**，属上游行为/字段所限的降级或语义差异；**每次 kimi-code 升级时必须逐条复核**，上游变化即可摘除并改走新行为。
