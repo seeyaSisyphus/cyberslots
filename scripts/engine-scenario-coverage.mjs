@@ -176,14 +176,18 @@ export function buildCoverage() {
     list.set(row.engineVersion, scenarios);
     versionsByEngine.set(row.engine, list);
   }
+  const driftNotes = new Set((gaps.versionDrift ?? []).map((note) => note.engine));
   const versionDrift = [...versionsByEngine.entries()]
     .filter(([, versions]) => versions.size > 1)
     .map(([engine, versions]) => ({
       engine,
+      // 已登记解释的漂移是**受控**漂移（如 dsh 的旧协议参照夹具）；未登记的才是事故。
+      registered: driftNotes.has(engine),
       versions: [...versions.entries()]
         .map(([engineVersion, scenarios]) => ({ engineVersion, scenarios: scenarios.sort() }))
         .sort((a, b) => a.engineVersion.localeCompare(b.engineVersion)),
     }));
+  const unregisteredDrift = versionDrift.filter((entry) => !entry.registered).length;
 
   const plannedList = (gaps.planned ?? []).map((item) => ({
     scenario: item.scenario,
@@ -204,6 +208,7 @@ export function buildCoverage() {
       plannedScenarios: plannedList.length,
       notRecordableScenarios: notRecordableList.length,
       driftEngines: versionDrift.length,
+      unregisteredDrift,
     },
     // 同一引擎的多版本夹具（陈旧信号）：空数组表示该引擎所有夹具同版本。
     versionDrift,
@@ -320,8 +325,9 @@ if (invokedDirectly && argv.includes('--selftest')) {
   );
   // 严格档（CI 可选）：把「有解释的债」也当失败 —— drift/legacy 非零即退出 1。
   const strictFailures = [];
-  if (argv.includes('--fail-on-drift') && (current.summary.driftEngines ?? 0) > 0) {
-    strictFailures.push(`driftEngines=${current.summary.driftEngines}`);
+  // 只拦**未登记**的漂移：受控漂移（gaps.versionDrift 里有解释）不算事故。
+  if (argv.includes('--fail-on-drift') && (current.summary.unregisteredDrift ?? 0) > 0) {
+    strictFailures.push(`unregisteredDrift=${current.summary.unregisteredDrift}`);
   }
   if (argv.includes('--fail-on-legacy') && (current.summary.legacy ?? 0) > 0) {
     strictFailures.push(`legacy=${current.summary.legacy}`);

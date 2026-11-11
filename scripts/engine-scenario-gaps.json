@@ -143,7 +143,12 @@
       "reason": "pi 的 compact 对短会话直接回「会话内容太少，无需压缩」（noop）；单轮写到 900 句仍 noop（阈值看上下文占用而非回答长度），要触发需真实累积 ~10 万 token 的历史，录制成本不可接受。"
     }
   ],
-  "versionDrift": [],
+  "versionDrift": [
+    {
+      "engine": "dsh",
+      "reason": "dsh 的 3 条协议形态夹具（assistant-stream-text / snapshot-projections / tool-result-v4）停留在 0.1.7-rc.2：它们是旧协议的**回放参照**，被 conformance 的 dsh 公开管线/故障注入用例直接消费；用 0.2.2-rc.1 重录会改变帧语义（正文帧形态与工具结果数量都不同）导致那些用例失去参照，故保留旧版本并如实登记漂移。其余 14 条已是 0.2.2-rc.1。"
+    }
+  ],
   "notRecordable": [
     {
       "scenario": "auto-retry",

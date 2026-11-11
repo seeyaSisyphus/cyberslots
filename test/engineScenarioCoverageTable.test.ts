@@ -27,7 +27,11 @@ describe('引擎×场景 覆盖总表', () => {
   it('版本漂移必须被登记解释（drift 引擎要有 note，非 drift 引擎不许留陈旧 note）', () => {
     const table = JSON.parse(readFileSync(TABLE, 'utf8')) as {
       summary?: { driftEngines?: number };
-      versionDrift?: Array<{ engine: string; versions: Array<{ engineVersion: string; scenarios: string[] }> }>;
+      versionDrift?: Array<{
+        engine: string;
+        registered?: boolean;
+        versions: Array<{ engineVersion: string; scenarios: string[] }>;
+      }>;
     };
     const gaps = JSON.parse(readFileSync(GAPS, 'utf8')) as {
       versionDrift?: Array<{ engine: string; reason: string }>;
@@ -35,6 +39,7 @@ describe('引擎×场景 覆盖总表', () => {
     const drift = table.versionDrift ?? [];
     expect(table.summary?.driftEngines).toBe(drift.length);
     for (const entry of drift) {
+      expect(entry.registered, `${entry.engine} 漂移必须有登记解释`).toBe(true);
       expect(entry.versions.length, `${entry.engine} 漂移条目必须有 ≥2 个版本`).toBeGreaterThan(1);
       for (const version of entry.versions) {
         expect(version.engineVersion.length, `${entry.engine} 版本号不得为空`).toBeGreaterThan(0);
@@ -92,12 +97,17 @@ describe('引擎×场景 覆盖总表', () => {
     expect(byEngine.pi?.legacy ?? 0).toBe(0);
   });
 
-  it('严格档：--fail-on-legacy 在有 legacy 夹具时退出 1（--fail-on-drift 当前为 0 应通过）', () => {
+  it('严格档：有 legacy / drift 时对应开关必须退出 1，无该类问题时必须 0', () => {
     const drift = spawnSync(process.execPath, [SCRIPT, '--check', '--fail-on-drift'], { encoding: 'utf8' });
-    expect(drift.status, `--fail-on-drift 不应失败：${drift.stderr}`).toBe(0);
+    // dsh 的 3 条旧协议参照夹具是**已登记**的受控漂移：drift 档只拦「未登记漂移」，
+    // 所以这里必须绿（未登记漂移的反例由 engineScenarioUnrecordable/表等式覆盖）。
+    expect(drift.status, `--fail-on-drift 只应拦未登记漂移：${drift.stderr}`).toBe(0);
     const legacy = spawnSync(process.execPath, [SCRIPT, '--check', '--fail-on-legacy'], { encoding: 'utf8' });
     expect(legacy.status, '--fail-on-legacy 在存在 legacy 夹具时必须非零').toBe(1);
     expect(legacy.stderr).toContain('严格档未通过');
+    // 反向：普通 check 不受影响。
+    const plain = spawnSync(process.execPath, [SCRIPT, '--check'], { encoding: 'utf8' });
+    expect(plain.status, `普通 --check 不应失败：${plain.stderr}`).toBe(0);
   });
 
   it('表结构：planned 是全局列表（不逐引擎铺行），行内带版本归属', () => {

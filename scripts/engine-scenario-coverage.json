@@ -75,9 +75,44 @@
     },
     "plannedScenarios": 0,
     "notRecordableScenarios": 1,
-    "driftEngines": 0
+    "driftEngines": 1,
+    "unregisteredDrift": 0
   },
-  "versionDrift": [],
+  "versionDrift": [
+    {
+      "engine": "dsh",
+      "registered": true,
+      "versions": [
+        {
+          "engineVersion": "0.1.7-rc.2",
+          "scenarios": [
+            "assistant-stream-text",
+            "snapshot-projections",
+            "tool-result-v4"
+          ]
+        },
+        {
+          "engineVersion": "0.2.2-rc.1",
+          "scenarios": [
+            "approval",
+            "background",
+            "basic-turn",
+            "cancel",
+            "compact",
+            "edit",
+            "plan",
+            "question",
+            "question-multi",
+            "resume",
+            "shell",
+            "shell-error",
+            "steer",
+            "subagent"
+          ]
+        }
+      ]
+    }
+  ],
   "planned": [],
   "notRecordable": [
     {
@@ -500,7 +535,7 @@
       "scenario": "assistant-stream-text",
       "status": "extra",
       "source": "recorded",
-      "engineVersion": "0.2.2-rc.1"
+      "engineVersion": "0.1.7-rc.2"
     },
     {
       "engine": "dsh",
@@ -584,7 +619,7 @@
       "scenario": "snapshot-projections",
       "status": "extra",
       "source": "recorded",
-      "engineVersion": "0.2.2-rc.1"
+      "engineVersion": "0.1.7-rc.2"
     },
     {
       "engine": "dsh",
@@ -605,7 +640,7 @@
       "scenario": "tool-result-v4",
       "status": "extra",
       "source": "recorded",
-      "engineVersion": "0.2.2-rc.1"
+      "engineVersion": "0.1.7-rc.2"
     },
     {
       "engine": "antigravity",

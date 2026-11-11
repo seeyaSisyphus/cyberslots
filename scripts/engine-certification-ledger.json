@@ -78,10 +78,24 @@
     },
     {
       "engine": "dsh",
+      "version": "0.1.7-rc.2",
+      "scenarios": [
+        "assistant-stream-text",
+        "snapshot-projections",
+        "tool-result-v4"
+      ],
+      "evidenceSha256": "c4b2afc6ab940ee3c21f418f27498853602734c046550ecfa04dd3b15d493bc2",
+      "recordedAt": null,
+      "engineVersionSource": "legacy-unknown",
+      "sanitizerPolicy": "legacy-unknown-v0",
+      "anomalies": [],
+      "evidenceStatus": "live"
+    },
+    {
+      "engine": "dsh",
       "version": "0.2.2-rc.1",
       "scenarios": [
         "approval",
-        "assistant-stream-text",
         "background",
         "basic-turn",
         "cancel",
@@ -93,12 +107,10 @@
         "resume",
         "shell",
         "shell-error",
-        "snapshot-projections",
         "steer",
-        "subagent",
-        "tool-result-v4"
+        "subagent"
       ],
-      "evidenceSha256": "5107a92de953f725e89bb7383e9818039647272037dbfccc6613d04c111e977b",
+      "evidenceSha256": "354dc5c2b9eb6d24c6347c15305d3d0ddd3f11f9e27947fba566222ccfdfae26",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
