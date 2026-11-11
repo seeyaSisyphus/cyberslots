@@ -58,6 +58,22 @@ describe('引擎×场景 覆盖总表', () => {
     }
   });
 
+  it('n/a 与 blocked 行必须自带解释（读表即可知道为什么录不了）', () => {
+    const table = JSON.parse(readFileSync(TABLE, 'utf8')) as {
+      rows?: Array<{ engine: string; scenario: string; status: string; reason?: string }>;
+    };
+    const explained = (table.rows ?? []).filter(
+      (row) => row.status === 'n/a' || row.status === 'blocked',
+    );
+    expect(explained.length, '当前应存在 n/a / blocked 行').toBeGreaterThan(0);
+    for (const row of explained) {
+      expect(
+        (row.reason ?? '').length,
+        `${row.engine}/${row.scenario} 的 ${row.status} 行缺少解释`,
+      ).toBeGreaterThanOrEqual(30);
+    }
+  });
+
   it('planned / notRecordable 都是全局场景列表（不逐引擎铺行）', () => {
     const table = JSON.parse(readFileSync(TABLE, 'utf8')) as {
       summary?: { plannedScenarios?: number; notRecordableScenarios?: number };

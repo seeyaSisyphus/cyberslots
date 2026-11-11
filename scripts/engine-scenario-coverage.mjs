@@ -103,8 +103,13 @@ export function buildCoverage() {
     (gaps.unrecordable ?? []).map((item) => `${item.engine}/${item.scenario}`),
   );
   /** 环境阻塞（缺凭据/缺 CLI 等本机事实）：状态记 blocked —— 不是「欠账」，是「现在录不了」。 */
-  const environmentBlocked = new Set(
-    (gaps.environmentBlocked ?? []).map((item) => `${item.engine}/${item.scenario}`),
+  const blockedReasons = new Map(
+    (gaps.environmentBlocked ?? []).map((item) => [`${item.engine}/${item.scenario}`, item.reason]),
+  );
+  const environmentBlocked = new Set(blockedReasons.keys());
+  /** n/a 格子的解释（unrecordable 逐格理由）也带进表，读表的人不用再翻 gaps JSON。 */
+  const unrecordableReasons = new Map(
+    (gaps.unrecordable ?? []).map((item) => [`${item.engine}/${item.scenario}`, item.reason]),
   );
   const fixtures = fixtureSources();
 
@@ -141,12 +146,16 @@ export function buildCoverage() {
       // planned 是**全局场景级**登记（auto-retry 这种架构上不可录的），
       // 逐引擎铺 9 行只是噪音 —— 单独放进 planned 列表。
       if (status === 'absent') continue;
+      const cellKey = `${engine}/${scenario}`;
+      const cellReason =
+        status === 'blocked' ? blockedReasons.get(cellKey) : status === 'n/a' ? unrecordableReasons.get(cellKey) : undefined;
       rows.push({
         engine,
         scenario,
         status,
         ...(source === undefined ? {} : { source }),
         ...(fixture?.engineVersion === undefined ? {} : { engineVersion: fixture.engineVersion }),
+        ...(cellReason === undefined ? {} : { reason: cellReason }),
       });
     }
   }

@@ -460,7 +460,8 @@
     {
       "engine": "omp",
       "scenario": "compact",
-      "status": "n/a"
+      "status": "n/a",
+      "reason": "omp 压缩要求真实累积的历史：短回合直接回「会话内容太少，无需压缩」（noop），单轮加长到 800 句仍 noop；录制器拿不到可用的压缩证据。"
     },
     {
       "engine": "omp",
@@ -472,7 +473,8 @@
     {
       "engine": "omp",
       "scenario": "plan",
-      "status": "n/a"
+      "status": "n/a",
+      "reason": "omp 没有 plan 轴：适配器的 setPlanMode 是 no-op，引擎协议面不存在「计划模式」状态，录不出 plan 语义。"
     },
     {
       "engine": "omp",
@@ -652,7 +654,8 @@
     {
       "engine": "antigravity",
       "scenario": "background",
-      "status": "n/a"
+      "status": "n/a",
+      "reason": "Antigravity 适配器不发后台任务事件（无 background.status / background.task.*），引擎侧也没有后台派发入口。"
     },
     {
       "engine": "antigravity",
@@ -671,7 +674,8 @@
     {
       "engine": "antigravity",
       "scenario": "compact",
-      "status": "n/a"
+      "status": "n/a",
+      "reason": "Antigravity 适配器没有 compact 通道（能力面就没有），调用不存在，无法录制压缩场景。"
     },
     {
       "engine": "antigravity",
@@ -739,7 +743,8 @@
     {
       "engine": "opencode",
       "scenario": "basic-turn",
-      "status": "blocked"
+      "status": "blocked",
+      "reason": "本机没有 opencode 的模型凭据：serve 起来后首个回合即 session.step.failed{provider.auth, 401}，录出来必然是 error 回合（录制器拒绝落盘）。录制通道已就绪（onSseTap + 注册表），换有凭据的机器即可录。"
     },
     {
       "engine": "opencode",
@@ -751,7 +756,8 @@
     {
       "engine": "pi",
       "scenario": "approval",
-      "status": "n/a"
+      "status": "n/a",
+      "reason": "pi 在录制模式（permissionMode=default 的非交互会话）不发出 permission 请求：实测 shell/编辑回合都没有可审批的 permission.request，走不到审批路径。"
     },
     {
       "engine": "pi",
@@ -770,7 +776,8 @@
     {
       "engine": "pi",
       "scenario": "compact",
-      "status": "n/a"
+      "status": "n/a",
+      "reason": "pi 的 compact 对短会话直接回「会话内容太少，无需压缩」（noop）；单轮写到 900 句仍 noop（阈值看上下文占用而非回答长度），要触发需真实累积 ~10 万 token 的历史，录制成本不可接受。"
     },
     {
       "engine": "pi",
@@ -782,12 +789,14 @@
     {
       "engine": "pi",
       "scenario": "plan",
-      "status": "n/a"
+      "status": "n/a",
+      "reason": "Pi 核心没有计划模式：PiAdapter 直接抛「Pi 核心没有计划模式（无 plan 通道）」，引擎协议面不存在 plan 状态，无法录制。"
     },
     {
       "engine": "pi",
       "scenario": "question",
-      "status": "n/a"
+      "status": "n/a",
+      "reason": "pi 的提问工具是 `ask`（走 extension_ui_request 的 select/confirm/input/editor），但非交互录制下模型即使被硬性要求也不调用（wire 里连 tool_execution_start 都没有），无法稳定触发。"
     },
     {
       "engine": "pi",
@@ -813,7 +822,8 @@
     {
       "engine": "qoder",
       "scenario": "basic-turn",
-      "status": "blocked"
+      "status": "blocked",
+      "reason": "本机 qodercli 未登录：ACP 握手后 start 挂起约 10 分钟，最终回合以 cancelled 收尾（endTurn=0），录制器拒绝落盘。适配器侧 createChannel 接缝存在，登录后可接录制通道（不要在未登录状态硬录）。"
     }
   ]
 }
