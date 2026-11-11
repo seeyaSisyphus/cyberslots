@@ -1,0 +1,36 @@
+{
+  "note": "按引擎追加的**必需**场景（矩阵与 doctor 共用这一份清单）。基础 10 场景对 6 个 T1 引擎一视同仁；有些场景只在部分引擎上有意义（plan 在 omp 无轴、dsh 上游受限），既不进基础清单、也不写假豁免，而是按引擎要求。新增/删除条目会同时改变矩阵门禁与 doctor 体检面。",
+  "extras": {
+    "claude": [
+      "plan",
+      "resume",
+      "compact",
+      "background"
+    ],
+    "codex": [
+      "plan",
+      "resume",
+      "compact"
+    ],
+    "kimi": [
+      "plan",
+      "resume",
+      "compact",
+      "background"
+    ],
+    "antigravity": [
+      "plan",
+      "resume"
+    ],
+    "omp": [
+      "resume",
+      "background"
+    ],
+    "dsh": [
+      "plan",
+      "resume",
+      "compact",
+      "background"
+    ]
+  }
+}

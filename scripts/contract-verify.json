@@ -820,6 +820,17 @@
       "owner": [
         "src/renderer/src/components/mission/SessionCard.tsx"
       ]
+    },
+    "550": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/pages/SessionPage.onDemandScroll.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/pages/SessionPage.tsx",
+        "mobile/src/pages/messageWindow.ts",
+        "mobile/src/pages/prependAnchor.ts"
+      ]
     }
   }
 }

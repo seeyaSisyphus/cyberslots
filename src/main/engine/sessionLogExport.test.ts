@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { AppSettings, SessionMeta, UnifiedMessage } from '@shared/types';
 
 import { buildSessionLogBundle, filterSessionLogLines, redactSettingsSnapshot } from './sessionLogExport';
+import { RuntimeWireRecorder } from './runtimeWire/recorder';
 
 const meta = {
   id: 'app-s1',
@@ -28,6 +29,34 @@ const appInfo = {
   userData: '/u',
   logFileLevel: 'info',
 } as const;
+
+describe('buildSessionLogBundle · 运行期 wire 采集', () => {
+  function bundleWith(engineWire?: { wire: string; snapshot: Record<string, unknown> }) {
+    return buildSessionLogBundle({
+      appInfo: appInfo as never,
+      meta,
+      messages: [] as UnifiedMessage[],
+      settings: {} as AppSettings,
+      logFiles: {},
+      compatAudit: [],
+      ...(engineWire === undefined ? {} : { engineWire }),
+    });
+  }
+
+  it('未开启采集时不带 engineWire 字段（默认关对导出包零影响）', () => {
+    expect('engineWire' in bundleWith()).toBe(false);
+  });
+
+  it('开启时把候选夹具原样带进诊断包，且不含正文', () => {
+    const rec = new RuntimeWireRecorder({ engine: 'codex', maxFrames: 10, now: () => 0 });
+    rec.record('proc', 'out', { type: 'user', message: 'SECRET_PROMPT' });
+    const exported = rec.exportFixture({ scenario: 'session-log-export' });
+    const bundle = bundleWith(exported);
+    expect(bundle.engineWire?.snapshot.source).toBe('runtime-capture');
+    expect(bundle.engineWire?.wire.startsWith('//')).toBe(true);
+    expect(JSON.stringify(bundle)).not.toContain('SECRET_PROMPT');
+  });
+});
 
 describe('filterSessionLogLines', () => {
   const lines = [

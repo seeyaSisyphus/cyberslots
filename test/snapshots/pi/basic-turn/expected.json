@@ -8,62 +8,30 @@
     "type": "session.status"
   },
   {
-    "text": "Hello",
+    "text": "<text:length=1>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": " world",
+    "text": "<text:length=3>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "content": {
-      "command": "ls -la"
-    },
-    "status": "in_progress",
-    "title": "ls -la",
-    "toolCallId": "call_abc123",
-    "toolKind": "execute",
-    "toolName": "bash",
+    "text": "<text:length=3>",
     "turnId": 1,
-    "type": "tool.upsert"
+    "type": "text.delta"
   },
   {
-    "content": {
-      "text": "total 0"
-    },
-    "status": "completed",
-    "toolCallId": "call_abc123",
-    "toolKind": "execute",
-    "toolName": "bash",
+    "text": "Pi 返回的正文与已显示内容不一致，已保留已显示内容（不拼接错字）",
     "turnId": 1,
-    "type": "tool.upsert"
+    "type": "system.notice"
   },
   {
     "costUsd": 0.02,
     "size": 200000,
     "type": "usage.update",
-    "used": 143
-  },
-  {
-    "available": [
-      "off",
-      "minimal",
-      "low",
-      "medium",
-      "high",
-      "xhigh",
-      "max"
-    ],
-    "current": "high",
-    "model": "anthropic/claude-sonnet-4",
-    "type": "thinking.update"
-  },
-  {
-    "text": "Command blocked by user",
-    "turnId": 1,
-    "type": "system.notice"
+    "used": 5825
   },
   {
     "stopReason": "end_turn",
@@ -73,19 +41,17 @@
       "apiCalls": 1,
       "byModel": [
         {
-          "cachedInputTokens": 40,
           "calls": 1,
-          "inputTokens": 140,
-          "model": "anthropic/claude-sonnet-4",
-          "outputTokens": 3
+          "inputTokens": 5821,
+          "model": "wb/g:deepseek-flash",
+          "outputTokens": 4
         }
       ],
-      "cachedInputTokens": 40,
       "contextMax": 200000,
-      "contextUsed": 143,
-      "inputTokens": 140,
-      "outputTokens": 3,
-      "totalTokens": 143
+      "contextUsed": 5825,
+      "inputTokens": 5821,
+      "outputTokens": 4,
+      "totalTokens": 5825
     }
   },
   {

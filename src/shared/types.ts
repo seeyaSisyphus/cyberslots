@@ -3567,6 +3567,9 @@ export interface AppSettings {
    *  先 interrupt/abort 唤回、唤不回杀进程（下次提问自动重开/续接，上下文不丢）。
    *  活跃长回合不触发（任何协议事件都重置计时）；0 = 关闭。默认 30。 */
   engineTurnTimeoutMin: number;
+  /** 运行期 wire 采集（默认关）：开启后把最近 N 帧脱敏协议帧留在内存，随「导出会话日志」
+   *  一并带走，用于现场诊断引擎升级问题。`CS_WIRE_RUNTIME=1` 也会强制开启（排障用）。 */
+  engineWireRuntime?: boolean;
   /** Browser use 设置组（默认关）：受管 Chrome（独立 user-data-dir）+
    *  浏览器工具以 MCP server 形式喂给各引擎；UI 入口按 enabled 显隐。
    *  agentTabs / devtoolsReadPolicy 为 builtin 模式能力级开关。 */

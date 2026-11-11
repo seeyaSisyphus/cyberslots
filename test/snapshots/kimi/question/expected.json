@@ -66,6 +66,7 @@
     {
       "status": "completed",
       "text": "<text:length=49>",
+      "toolName": "<text:length=15>",
       "turnId": 1,
       "type": "tool.upsert"
     },

@@ -1,0 +1,166 @@
+{
+  "eventTypes": [
+    "session.status",
+    "background.status",
+    "models.update",
+    "modes.update",
+    "goal.update",
+    "turn.started",
+    "session.meta",
+    "tool.upsert",
+    "commands.update",
+    "usage.update",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "type": "background.status"
+    },
+    {
+      "current": "default",
+      "type": "models.update"
+    },
+    {
+      "current": "default",
+      "planMode": false,
+      "type": "modes.update"
+    },
+    {
+      "goal": null,
+      "type": "goal.update"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "patch": {
+        "engineSessionId": "<uuid>"
+      },
+      "type": "session.meta"
+    },
+    {
+      "status": "in_progress",
+      "toolKind": "compact",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "count": 57,
+      "type": "commands.update"
+    },
+    {
+      "status": "completed",
+      "toolKind": "compact",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "size": 0,
+      "type": "usage.update",
+      "used": 5739
+    },
+    {
+      "costUsd": 0.151254,
+      "size": 1000000,
+      "type": "usage.update",
+      "used": 5739
+    },
+    {
+      "backgroundPending": false,
+      "resolvedModel": "<text:length=12>",
+      "stopReason": "background",
+      "turnId": 1,
+      "type": "turn.ended",
+      "usage": {
+        "byModel": [
+          {
+            "cachedInputTokens": 18688,
+            "inputTokens": 20213,
+            "outputTokens": 4095
+          }
+        ],
+        "cachedInputTokens": 18688,
+        "inputTokens": 20213,
+        "outputTokens": 4095,
+        "totalTokens": 24308
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "compact",
+      "turnId": 1
+    }
+  ],
+  "remoteMessages": [
+    {
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "compact",
+      "turnId": 1
+    }
+  ],
+  "scenario": "compact",
+  "wire": {
+    "outbound": [
+      {
+        "message": {
+          "content": [
+            {
+              "text": "<text:length=8>",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "type": "user"
+      }
+    ],
+    "recorded": {
+      "channels": {
+        "proc:in": 11,
+        "proc:out": 1
+      },
+      "in": {
+        "result:success": 1,
+        "system:compact_boundary": 1,
+        "system:init": 1,
+        "system:status": 6,
+        "user": 2
+      },
+      "out": {
+        "user": 1
+      },
+      "total": 12
+    },
+    "replayed": {
+      "frames": 11,
+      "in": {
+        "result:success": 1,
+        "system:compact_boundary": 1,
+        "system:init": 1,
+        "system:status": 6,
+        "user": 2
+      }
+    }
+  }
+}

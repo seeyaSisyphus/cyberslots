@@ -97,6 +97,38 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/hooks-guard.mjs', '--selftest'],
   },
+  'engine-fixture:guard': {
+    label: 'G3 引擎夹具门禁（改适配器必须同批带夹具/测试；基线之后的提交才强制）',
+    cmd: process.execPath,
+    args: ['scripts/engine-fixture-guard.mjs'],
+  },
+  'engine-fixture:selftest': {
+    label: 'G3 引擎夹具门禁自检（裸改红 / 夹具绿 / 测试绿 / 豁免绿 / 共享件不报 / 基线棘轮）',
+    cmd: process.execPath,
+    args: ['scripts/engine-fixture-guard.mjs', '--selftest'],
+  },
+  'engine-lifecycle:guard': {
+    label: 'G6 生命周期内核旁路棘轮（适配器不得裸发 tool.upsert / 直发终态；基线只减不增）',
+    cmd: process.execPath,
+    args: ['scripts/engine-lifecycle-bypass-guard.mjs'],
+  },
+  'engine-contract-binding:guard': {
+    label:
+      'G7 引擎契约必须挂 G1 不变量 / G2 场景（散文契约没有真值绑定即红；存量按基线冻结、只减不增）',
+    cmd: process.execPath,
+    args: ['scripts/engine-contract-binding-guard.mjs'],
+  },
+  'engine-contract-binding:selftest': {
+    label:
+      'G7 契约绑定守卫自检（解析 / 三种绑定证据 / 纯散文红 / 基线冻结 / 收紧提示 / 场景名词边界）',
+    cmd: process.execPath,
+    args: ['scripts/engine-contract-binding-guard.mjs', '--selftest'],
+  },
+  'engine-lifecycle:selftest': {
+    label: 'G6 生命周期旁路守卫自检（裸事件 / 直接终态 / 三元 / as const / && / 属性访问 / registry 绿 / 基线棘轮与等量替换 / 空扫描拒绝）',
+    cmd: process.execPath,
+    args: ['scripts/engine-lifecycle-bypass-guard.mjs', '--selftest'],
+  },
   'reuse:selftest': {
     label: '跨端复用门禁自检（R1-R7）',
     cmd: process.execPath,
@@ -106,11 +138,6 @@ const GATES = {
     label: '界面约定静态守卫自检（U1 原生 title / U2 原生控件 / U3 原生弹窗 / U4 下伸部裁剪）',
     cmd: process.execPath,
     args: ['scripts/ui-guard.mjs', '--selftest'],
-  },
-  'pricing-check:selftest': {
-    label: '国内官网费率巡检自检（离线，不联网不写报告）',
-    cmd: process.execPath,
-    args: ['scripts/pricing-check.mjs', '--selftest'],
   },
   'agents-md:selftest': {
     label: '契约索引门禁自检（编号重复 / 悬空引用 / 索引漂移 / 基线保真）',
@@ -141,6 +168,86 @@ const GATES = {
     label: '引擎字面量比较棘轮自检（判据正反例 + EngineId 解析 fail-closed）',
     cmd: process.execPath,
     args: ['scripts/check-engine-literals.mjs', '--selftest'],
+  },
+  'engine-compatibility-guard': {
+    label: '引擎兼容性私有旁路守卫（真实扫描 conformance + 全量 engine 单测 + 全仓 replay 三面基线）',
+    cmd: process.execPath,
+    args: ['scripts/engine-compatibility-guard.mjs'],
+  },
+  'engine-compatibility:selftest': {
+    label: '引擎兼容性私有旁路守卫自检（AST 规则 / 三面基线 / 零旁路 / 增量与负例运行时反例）',
+    cmd: process.execPath,
+    args: ['scripts/engine-compatibility-guard.mjs', '--selftest'],
+  },
+  // conformance fixture 的帧形状来自各适配器单测；源用例删/改名后 fixture 会「腐烂
+  // 假绿」。本门禁只读核对来源仍活，不跑测试、不联网。
+  'conformance-provenance': {
+    label: 'conformance fixture 来源保鲜（记录读回：来源用例/条目/fixture label 消失即红）',
+    cmd: process.execPath,
+    args: ['scripts/conformance-provenance.mjs'],
+  },
+  'conformance-provenance:selftest': {
+    label: 'conformance fixture 来源保鲜自检（来源不存在/标题漂移/条目减少/fixture label 缺失必须红）',
+    cmd: process.execPath,
+    args: ['scripts/conformance-provenance.mjs', '--selftest'],
+  },
+  // 面覆盖真实性（P0-4 假绿）：负锚点 / skip 标题不得冒充 positive 覆盖。
+  // 独立解析器只读 conformance + anchors，跨文件计数且固定 7 面地板。
+  'engine-coverage-truth': {
+    label: 'conformance 面覆盖真实性（跨文件 positive；负锚点/skip 不计入；7 面地板）',
+    cmd: process.execPath,
+    args: ['scripts/engine-coverage-truth.mjs'],
+  },
+  // 引擎×场景覆盖总表：表必须与磁盘一致，且**漂移必须为 0**（drift 是「同引擎多版本
+  // 夹具」的陈旧信号；有漂移就要么重录、要么登记解释，不允许悄悄涨回来）。
+  'engine-scenario-coverage:check': {
+    label: '引擎×场景覆盖总表新鲜度 + 零漂移（--check --fail-on-drift）',
+    cmd: process.execPath,
+    args: ['scripts/engine-scenario-coverage.mjs', '--check', '--fail-on-drift'],
+  },
+  'engine-scenario-coverage:selftest': {
+    label: '覆盖总表自检（状态判定 / 过期检测 / n/a 优先次序）',
+    cmd: process.execPath,
+    args: ['scripts/engine-scenario-coverage.mjs', '--selftest'],
+  },
+  'engine-coverage-truth:selftest': {
+    label: '面覆盖真实性自检（负锚点/skip/knownGaps/存量缺口/跨文件/面地板/变量名 红绿反例）',
+    cmd: process.execPath,
+    args: ['scripts/engine-coverage-truth.mjs', '--selftest'],
+  },
+  // engine-doctor 的录制需要真实 CLI/密钥，CI 不能真跑；但它的参数解析、报告渲染与
+  // 场景清单可以合成自检 —— 不接进来时「doctor 写坏了」没有任何门禁在守。
+  'engine-doctor:selftest': {
+    label: '引擎候选版本体检自检（参数 / 报告渲染 / 场景清单）',
+    cmd: process.execPath,
+    args: ['scripts/engine-doctor.mjs', '--selftest'],
+  },
+  'pricing-check:selftest': {
+    label: '国内官网费率巡检自检（离线，不联网不写报告）',
+    cmd: process.execPath,
+    args: ['scripts/pricing-check.mjs', '--selftest'],
+  },
+  'engine-wire-recorder:selftest': {
+    label: '引擎 wire 录制器自检（仅合成帧，不触发真实 CLI）',
+    cmd: process.execPath,
+    args: ['scripts/engine-wire-recorder.mjs', '--selftest'],
+  },
+  // 差异判据是升级门禁的承重层：method 去标签 / 数组顺序 / 疑似搬家抵扣任何一个
+  // 回归都会让 BLOCKING 变 CLEAN。合成反例自检不需要真实夹具。
+  'engine-wire-diff:selftest': {
+    label: '引擎 wire 差异判据自检（数组顺序/重复/删除、method 标签、疑似搬家、INCONCLUSIVE）',
+    cmd: process.execPath,
+    args: ['scripts/engine-wire-diff.mjs', '--selftest'],
+  },
+  'engine-onboarding:guard': {
+    label: '接新引擎注册面棘轮（Record<EngineId> 文件只减不增）',
+    cmd: process.execPath,
+    args: ['scripts/engine-onboard-inventory.mjs'],
+  },
+  'engine-onboarding:selftest': {
+    label: '接新引擎注册面盘点自检（Pattern / 基线三态）',
+    cmd: process.execPath,
+    args: ['scripts/engine-onboard-inventory.mjs', '--selftest'],
   },
   'contract-verify:selftest': {
     label: '契约绑定门禁自检（生产点名不算 / manifest 腐烂 / 棘轮）',
@@ -284,6 +391,12 @@ const AGGREGATES = {
     'typecheck:tests',
     'lint',
     'lint:selftest',
+    'engine-fixture:guard',
+    'engine-fixture:selftest',
+    'engine-lifecycle:guard',
+    'engine-lifecycle:selftest',
+    'engine-contract-binding:guard',
+    'engine-contract-binding:selftest',
     'artifacts',
     'artifacts:selftest',
     'notes:selftest',
@@ -293,6 +406,21 @@ const AGGREGATES = {
     'pricing-check:selftest',
     'deps:selftest',
     'engine-literals:selftest',
+    // 真实扫描与 selftest 必须成对：只有 selftest 时，判据写坏了或存量破窗都无人发现。
+    'engine-compatibility-guard',
+    'engine-compatibility:selftest',
+    'conformance-provenance',
+    'conformance-provenance:selftest',
+    'engine-coverage-truth',
+    'engine-coverage-truth:selftest',
+    // 引擎×场景覆盖总表：表与磁盘一致 + 零漂移（有漂移必须重录或登记解释）。
+    'engine-scenario-coverage:check',
+    'engine-scenario-coverage:selftest',
+    'engine-doctor:selftest',
+    'engine-wire-recorder:selftest',
+    'engine-wire-diff:selftest',
+    'engine-onboarding:guard',
+    'engine-onboarding:selftest',
     'contract-verify:selftest',
     'staged-typecheck:selftest',
     'arch-budget:selftest',
@@ -336,6 +464,17 @@ const AGGREGATES = {
   // 单跑一条（spec §3.5 W5.2 的验收命令）：`node scripts/run-gates.mjs engine-parity:guard`。
   // 与 deps:selftest / rpc-parity 同形（单门禁聚合），门禁声明仍只有 GATES 一份（契约 344）。
   'engine-parity:guard': ['engine-parity:guard'],
+  'engine-compatibility-guard': ['engine-compatibility-guard'],
+  'engine-compatibility:selftest': ['engine-compatibility:selftest'],
+  'conformance-provenance': ['conformance-provenance'],
+  'conformance-provenance:selftest': ['conformance-provenance:selftest'],
+  'engine-coverage-truth': ['engine-coverage-truth'],
+  'engine-coverage-truth:selftest': ['engine-coverage-truth:selftest'],
+  'engine-doctor:selftest': ['engine-doctor:selftest'],
+  'engine-wire-recorder:selftest': ['engine-wire-recorder:selftest'],
+  'engine-wire-diff:selftest': ['engine-wire-diff:selftest'],
+  'engine-onboarding:guard': ['engine-onboarding:guard'],
+  'engine-onboarding:selftest': ['engine-onboarding:selftest'],
   'pricing-check:selftest': ['pricing-check:selftest'],
 };
 // ci-all = CI 全部 lane 的并集（含跨平台定向）。本地 `npm run check:ci` 因此也会跑
@@ -986,7 +1125,109 @@ async function cmdSelftest() {
     if (ciAll.ok !== false) problems.push('[selftest] ci-all 有硬失败时必须返回 false');
   }
 
-  if (runtimeFixtures !== 7) problems.push(`[selftest] 运行时夹具未执行（期望 7 组，实际 ${runtimeFixtures}）`);
+  // 13) 引擎兼容性/录制器 selftest 必须接进 ci-static —— 它们不在 typecheck:web 链上，
+  //     第 10 条派生式可达性覆盖不到，不单独守就会变成孤儿自检。
+  {
+    const required = ['engine-compatibility:selftest', 'engine-wire-recorder:selftest'];
+    const ciStatic = AGGREGATES['ci-static'] ?? [];
+    const missingWiring = (list) => required.filter((name) => !list.includes(name));
+    const missing = missingWiring(ciStatic);
+    if (missing.length) {
+      problems.push(`[selftest] 以下自检门禁未接进 ci-static：${missing.join(', ')}`);
+    }
+    for (const name of required) {
+      const gate = GATES[name];
+      if (!gate) {
+        problems.push(`[selftest] 门禁 ${name} 未声明`);
+        continue;
+      }
+      const script = (gate.args ?? []).find((arg) => String(arg).endsWith('.mjs'));
+      if (!script || !existsSync(join(ROOT, script))) {
+        problems.push(`[selftest] 门禁 ${name} 的脚本不存在：${script}`);
+      } else if (!readFileSync(join(ROOT, script), 'utf8').includes('--selftest')) {
+        problems.push(`[selftest] 门禁 ${name} 的脚本未声明 --selftest：${script}`);
+      }
+    }
+    // 反例自检（可失败性）：摘掉一条后同一判据必须报出。
+    const pruned = ciStatic.filter((name) => name !== 'engine-compatibility:selftest');
+    if (pruned.length === ciStatic.length) {
+      problems.push('[selftest] 反例构造失败：engine-compatibility:selftest 不在 ci-static 里');
+    } else if (missingWiring(pruned).length === 0) {
+      problems.push('[selftest] 反例未被检出：摘掉 engine-compatibility:selftest 后仍报已接线');
+    }
+  }
+
+  // 14) ★ 真实引擎兼容性门禁（非 selftest）必须接进 ci-static，且「摘掉真实 guard」
+  //     必须在运行时语义里被检出。只接 selftest 的 lane 是假绿：判据自检通过，
+  //     但**仓库从未被真实扫描**（2026-11 P0-4 的原始缺口）。
+  {
+    const required = [
+      'engine-compatibility-guard',
+      'conformance-provenance',
+      'conformance-provenance:selftest',
+      'engine-coverage-truth',
+      'engine-coverage-truth:selftest',
+      'engine-doctor:selftest',
+    ];
+    const ciStatic = AGGREGATES['ci-static'] ?? [];
+    const missingWiring = (list) => required.filter((name) => !list.includes(name));
+    const missing = missingWiring(ciStatic);
+    if (missing.length) {
+      problems.push(`[selftest] 真实引擎兼容性门禁未接进 ci-static：${missing.join(', ')}`);
+    }
+    for (const name of required) {
+      const gate = GATES[name];
+      if (!gate) {
+        problems.push(`[selftest] 门禁 ${name} 未声明`);
+        continue;
+      }
+      const script = (gate.args ?? []).find((arg) => String(arg).endsWith('.mjs'));
+      if (!script || !existsSync(join(ROOT, script))) {
+        problems.push(`[selftest] 门禁 ${name} 的脚本不存在：${script}`);
+        continue;
+      }
+      // 真实门禁不得掺 --selftest：那会把「扫仓库」悄悄退化成「只跑合成反例」。
+      if (!name.endsWith(':selftest') && (gate.args ?? []).includes('--selftest')) {
+        problems.push(`[selftest] 真实门禁 ${name} 带了 --selftest（扫描面被 selftest 替代）`);
+      }
+    }
+    // 接线判据的反例：摘掉真实 guard 后必须报出（不是恒真假绿）。
+    const pruned = ciStatic.filter((name) => name !== 'engine-compatibility-guard');
+    if (pruned.length === ciStatic.length) {
+      problems.push('[selftest] 反例构造失败：engine-compatibility-guard 不在 ci-static 里');
+    } else if (!missingWiring(pruned).includes('engine-compatibility-guard')) {
+      problems.push('[selftest] 反例未被检出：摘掉真实 guard 后仍报已接线');
+    }
+
+    // 运行时语义（真跑 runAggregates，fake runner 不 spawn）：
+    //   · 保留真实 guard 且它失败 → 聚合必须红（它确实承载结果）；
+    //   · 摘掉它 → 全绿（证明「摘掉」只能被上面的接线判据拦住）。
+    const runRealDeclaration = async (list) => {
+      runtimeFixtures++;
+      return runAggregates(['ci-static'], {
+        failFast: false,
+        concurrency: 8,
+        gateTable: GATES,
+        aggregates: { 'ci-static': list },
+        runner: async (name) => ({
+          ok: name !== 'engine-compatibility-guard',
+          code: name === 'engine-compatibility-guard' ? 1 : 0,
+          ms: 1,
+        }),
+        log: () => {},
+      });
+    };
+    if (await runRealDeclaration(ciStatic)) {
+      problems.push('[selftest] 真实 guard 失败时 ci-static 聚合未变红');
+    }
+    if (ciStatic.includes('engine-compatibility-guard')) {
+      if (!(await runRealDeclaration(pruned))) {
+        problems.push('[selftest] 摘掉真实 guard 后 fake runner 仍红（运行时反例构造失效）');
+      }
+    }
+  }
+
+  if (runtimeFixtures !== 9) problems.push(`[selftest] 运行时夹具未执行（期望 9 组，实际 ${runtimeFixtures}）`);
   if (problems.length) {
     console.error('[gates] selftest 失败：');
     for (const p of problems) console.error('  ✗ ' + p);

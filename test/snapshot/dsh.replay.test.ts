@@ -164,6 +164,94 @@ describe(`dsh 适配器会话回放（${scenarios.length} 个场景）`, () => {
       }
 
       const events = normalizedEventsOf(result.actual);
+      if (scenario === 'background') {
+        // 后台派发的权威证据是 `subagent/catalog`（后台账本在 catalog 认领点登记）。
+        // dsh 回放只看归一化帧，没有事件面，所以断言落在录制帧上。
+        const frames = readWireFrames(ref);
+        const text = frames.map((frame) => JSON.stringify(frame)).join('\n');
+        expect(text, 'background 场景没有 subagent/catalog 帧（后台子代理未登记）').toContain(
+          'subagent/catalog',
+        );
+        expect(text, 'background 场景没有 tool/call 帧（连派发都没有）').toContain('tool/call');
+      }
+
+      if (scenario === 'plan') {
+        // plan 轴必须真的落到引擎（`plan/mode{active:true}` 事件），否则「计划模式」
+        // 只是本地旗标 —— 断言直接看录制帧（归一化后该事件不保留 data.active）。
+        const frames = readWireFrames(ref);
+        const planModes = frames.filter((frame) => {
+          const text = JSON.stringify(frame);
+          return text.includes('"plan/mode"') && text.includes('"active":true');
+        });
+        expect(planModes.length, 'plan 场景没有 plan/mode{active:true} 帧').toBeGreaterThan(0);
+      }
+
+      if (scenario === 'compact') {
+        // 压缩必须真的发生过：第二段要有 `compaction/start` 与 `compaction/end`
+        //（dsh 的 noop 会以 canceled 卡收尾、不产生这两个事件）。
+        const phases = meta.phases;
+        if (phases === undefined || phases.length !== 2) {
+          throw new Error('compact: 录制缺少 phases 两段边界');
+        }
+        const frames = readWireFrames(ref);
+        const phase2Text = frames
+          .slice(phases[0]!.frames)
+          .map((frame) => JSON.stringify(frame))
+          .join('\n');
+        expect(phase2Text, 'compact 第二段没有 compaction/start').toContain('compaction/start');
+        expect(phase2Text, 'compact 第二段没有 compaction/end').toContain('compaction/end');
+      }
+
+      if (scenario === 'resume') {
+        // 两段式：第二段是「对既有会话直接 follow」，必须先探针再复用 —— 绝不能
+        // 出现 `session/create`（那等于新建会话，上下文静默丢失）。
+        const phases = meta.phases;
+        if (phases === undefined || phases.length !== 2) {
+          throw new Error('resume: 录制缺少 phases 两段边界');
+        }
+        const frames = readWireFrames(ref);
+        const phase2 = frames.slice(phases[0]!.frames);
+        const outUrls = phase2
+          .filter((frame) => {
+            const envelope = frame as { channel?: string; direction?: string };
+            return envelope.channel === 'http' && envelope.direction === 'out';
+          })
+          .map((frame) => String((frame as { payload?: { url?: unknown } }).payload?.url ?? ''));
+        expect(
+          outUrls.some((url) => url.endsWith('/api/session/projections')),
+          'resume 第二段没有做会话存在性探针（session/projections）',
+        ).toBe(true);
+        expect(
+          outUrls.some((url) => url.endsWith('/api/session/create')),
+          'resume 第二段出现了 session/create（等于新建会话）',
+        ).toBe(false);
+      }
+
+      if (scenario === 'tool-result-v4') {
+        // 保护「v3 ToolResultBlock 包装 / v4 一等工具消息」两代形态：结果帧必须能按
+        // callId 对回调用卡，否则 UI 上调用卡会永远停在 in_progress（历史漂移事故）。
+        const calls = events.filter((event) => event.kind === 'toolCall');
+        const results = events.filter((event) => event.kind === 'toolResult');
+        expect(calls.length, 'tool-result-v4 缺少 toolCall').toBeGreaterThanOrEqual(1);
+        expect(results.length, 'tool-result-v4 应收敛多个结果形态').toBeGreaterThanOrEqual(2);
+        const callIds = new Set(calls.map((call) => call.callId));
+        expect(
+          results.some((result) => callIds.has(result.callId)),
+          'tool-result-v4 的结果帧没有一个能对上调用卡 callId',
+        ).toBe(true);
+      }
+      if (scenario === 'snapshot-projections') {
+        // 首帧快照必须把五条权威投影解出来（模型路由 / 上下文占用至少各验一项）。
+        const snapshot = events.find((event) => event.kind === 'followSnapshot');
+        if (snapshot?.kind !== 'followSnapshot') {
+          throw new Error('snapshot-projections 缺少 followSnapshot');
+        }
+        // normalizedEventsOf 返回宽松记录：字段仍是 unknown，逐项收窄再断言。
+        const window = snapshot.events;
+        expect(Array.isArray(window), 'followSnapshot.events 必须是数组').toBe(true);
+        expect(Array.isArray(window) ? window.length : 0, 'followSnapshot 必须带历史窗口').toBeGreaterThan(0);
+        expect(snapshot.contextPressure, 'followSnapshot 缺少 contextPressure 投影').toBeDefined();
+      }
       if (scenario === 'approval') {
         const approval = events.find((event) => event.kind === 'approvalRequested');
         expect(approval, 'approval 场景缺少 approvalRequested').toBeDefined();

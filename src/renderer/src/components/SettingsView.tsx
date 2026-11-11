@@ -943,6 +943,12 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
       </SettingGroup>
 
       <SettingGroup>
+        <SettingRow label={t('engineWireRuntime')} hint={t('engineWireRuntimeHint')}>
+          <Toggle
+            checked={settings.engineWireRuntime === true}
+            onChange={(v) => commit({ engineWireRuntime: v })}
+          />
+        </SettingRow>
         <SettingRow label={t('engineTurnTimeout')} hint={t('engineTurnTimeoutHint')}>
           <input
             value={timeoutDraft}

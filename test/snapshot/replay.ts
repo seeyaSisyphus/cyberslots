@@ -212,6 +212,12 @@ export interface ScenarioMeta {
   source: ScenarioSource;
   /** 归一化器标识（由各 engine 的 replay 测试解析）。 */
   normalizer: string;
+  /**
+   * 两段式场景（resume）的帧边界：`[{phase:1, frames:N}, {phase:2, frames:M}]`。
+   * 回放按帧数切片 —— 不靠猜边界，也不允许把两段合成一段跑（合起来会丢失
+   * 「新进程 + resumeSessionId」这个真正的被测语义）。
+   */
+  phases?: Array<{ phase: number; frames: number }>;
 }
 
 const SCENARIO_SOURCES: ReadonlySet<string> = new Set([
@@ -268,6 +274,22 @@ export function validateScenarioMeta(raw: unknown, label: string): ScenarioMeta 
   }
   if (typeof meta.protocolGen !== 'string' || meta.protocolGen.trim() === '') {
     throw new Error(`${label} 缺少 protocolGen 字段（wire 协议代际标识）`);
+  }
+  if (meta.phases !== undefined) {
+    if (!Array.isArray(meta.phases) || meta.phases.length !== 2) {
+      throw new Error(`${label} 的 phases 必须是两段数组（phase 1 / phase 2）`);
+    }
+    for (const [index, phase] of meta.phases.entries()) {
+      if (
+        phase === null ||
+        typeof phase !== 'object' ||
+        !Number.isInteger(phase.phase) ||
+        !Number.isInteger(phase.frames) ||
+        phase.frames <= 0
+      ) {
+        throw new Error(`${label} 的 phases[${index}] 必须是 {phase:整数, frames:正整数}`);
+      }
+    }
   }
   return meta as ScenarioMeta;
 }

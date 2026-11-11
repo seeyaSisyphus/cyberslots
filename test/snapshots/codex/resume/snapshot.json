@@ -1,0 +1,25 @@
+{
+  "description": "codex resume: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "0.167.0",
+  "protocolGen": "codex.appserver.v1",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "normalizer": "codex.appServer",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  },
+  "phases": [
+    {
+      "phase": 1,
+      "frames": 59
+    },
+    {
+      "phase": 2,
+      "frames": 91
+    }
+  ]
+}

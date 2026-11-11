@@ -1,0 +1,187 @@
+{
+  "note": "G2 场景缺口登记。磁盘上每个 `source:'recorded'` 的场景要么进认证基线（test/engineScenarioMatrix.test.ts 的 SCENARIOS），要么必须在这里登记 kind+reason；两边都不在位即红（test/engineScenarioCoverage.test.ts）。kind：deferred-baseline = 有意暂不进基线（附证据路径）；extra-evidence = 不进基线但被某个测试引用；orphan = 没有任何测试引用（死夹具，待收敛或补用例）。",
+  "scenarios": [
+    {
+      "scenario": "plan",
+      "kind": "deferred-baseline",
+      "reason": "plan 已五家录制并各有场景级断言（claude set_permission_mode／codex thread/settings/update／kimi profile{plan_mode}／agy set_config_option／dsh plan/mode{active:true}），omp 无 plan 轴（setPlanMode 是 no-op）所以不要求。dsh 之前被上游 RATE_LIMIT/SERVER 挡住，本轮恢复后已补齐。",
+      "evidence": [
+        "test/snapshot/antigravity.replay.test.ts",
+        "test/snapshot/claude.replay.test.ts",
+        "test/snapshot/codex.appServer.replay.test.ts",
+        "test/snapshot/dsh.replay.test.ts",
+        "test/snapshot/kimi.replay.test.ts"
+      ],
+      "requiredBy": [
+        "antigravity",
+        "claude",
+        "codex",
+        "dsh",
+        "kimi"
+      ]
+    },
+    {
+      "scenario": "assistant-stream-text",
+      "kind": "extra-evidence",
+      "reason": "dsh 专有的逐字流/用量结算录制（chunk 嵌套层级与 attemptId 位置漂移回归），不进通用 10 场景基线，由 dsh 公开管线用例引用。（本轮已用当前 dsh 0.2.2-rc.1 重录，dsh 夹具版本已统一。）",
+      "evidence": [
+        "test/conformance/publicPipeline.dsh.test.ts"
+      ]
+    },
+    {
+      "scenario": "snapshot-projections",
+      "kind": "extra-evidence",
+      "reason": "dsh follow 首帧快照投影录制（模型/上下文压力/goal/todos/plan 五投影）。由 dsh.replay 动态发现并回放，且带场景级断言：必须解出 followSnapshot、带历史窗口与 contextPressure 投影。（本轮已用当前 dsh 0.2.2-rc.1 重录，dsh 夹具版本已统一。）",
+      "evidence": [
+        "test/snapshot/dsh.replay.test.ts"
+      ]
+    },
+    {
+      "scenario": "tool-result-v4",
+      "kind": "extra-evidence",
+      "reason": "dsh tool/call → tool/result 两代形态与中断补偿录制（v4 一等工具消息 / v3 ToolResultBlock 包装）。由 dsh.replay 的 listScenarios 动态发现并回放，且带场景级断言：结果帧必须能按 callId 对回调用卡（防调用卡永远停在 in_progress）。（本轮已用当前 dsh 0.2.2-rc.1 重录，dsh 夹具版本已统一。）",
+      "evidence": [
+        "test/snapshot/dsh.replay.test.ts"
+      ]
+    },
+    {
+      "scenario": "resume",
+      "kind": "deferred-baseline",
+      "reason": "resume 已六家录制：claude（--resume <sessionId>）、codex（thread/resume <threadId>）、kimi（复用 KAP 服务端会话，第二段无 POST /sessions）、omp（--session <会话文件路径>）、dsh（session/projections 探针后直接 follow，第二段无 session/create）、antigravity（ACP session/load，不是 session/new）。录制两段式，边界写 snapshot.phases；回放只跑第二段，并各自断言「续接入口被调用 + 没有降级新建 + 会话 id 一致」。",
+      "evidence": [
+        "test/snapshot/antigravity.replay.test.ts",
+        "test/snapshot/claude.replay.test.ts",
+        "test/snapshot/codex.appServer.replay.test.ts",
+        "test/snapshot/dsh.replay.test.ts",
+        "test/snapshot/kimi.replay.test.ts",
+        "test/snapshot/omp.replay.test.ts"
+      ],
+      "requiredBy": [
+        "antigravity",
+        "claude",
+        "codex",
+        "dsh",
+        "kimi",
+        "omp"
+      ]
+    },
+    {
+      "scenario": "compact",
+      "kind": "deferred-baseline",
+      "reason": "compact 四家录制：claude（/compact 回合）、codex（thread/compact/start + 后台压缩回合 + contextCompaction item）、kimi（KAP 压缩接口）、dsh（/compact 命令 + compaction/start|summary|end 事件）。omp 明确不录：引擎对内容不足的会话直接回 noop（「会话内容太少，无需压缩」），长回合也压不出可用证据；antigravity 适配器没有 compact 通道。录制必须等压缩收尾，回放要连第一段一起跑（握手在 phase 1）。",
+      "evidence": [
+        "test/snapshot/claude.replay.test.ts",
+        "test/snapshot/codex.appServer.replay.test.ts",
+        "test/snapshot/dsh.replay.test.ts",
+        "test/snapshot/kimi.replay.test.ts"
+      ],
+      "requiredBy": [
+        "claude",
+        "codex",
+        "dsh",
+        "kimi"
+      ]
+    },
+    {
+      "scenario": "background",
+      "kind": "deferred-baseline",
+      "reason": "background 已四家录制：claude（Bash run_in_background）／omp（task 异步子代理，回放先答 task 审批）／dsh（`subagent` + run_in_background，权威证据 `subagent/catalog`）／kimi（**`task` 工具 + run_in_background**，KAP 的 task 帧经适配器转 background.task.upsert）。四家都验证过：模糊提示词（「subagent/task 工具」）不会触发，必须点名具体工具。antigravity 无后台通道。",
+      "evidence": [
+        "test/snapshot/claude.replay.test.ts",
+        "test/snapshot/dsh.replay.test.ts",
+        "test/snapshot/kimi.replay.test.ts",
+        "test/snapshot/omp.replay.test.ts"
+      ],
+      "requiredBy": [
+        "claude",
+        "dsh",
+        "kimi",
+        "omp"
+      ]
+    }
+  ],
+  "planned": [],
+  "unrecordable": [
+    {
+      "engine": "omp",
+      "scenario": "plan",
+      "reason": "omp 没有 plan 轴：适配器的 setPlanMode 是 no-op，引擎协议面不存在「计划模式」状态，录不出 plan 语义。"
+    },
+    {
+      "engine": "omp",
+      "scenario": "compact",
+      "reason": "omp 压缩要求真实累积的历史：短回合直接回「会话内容太少，无需压缩」（noop），单轮加长到 800 句仍 noop；录制器拿不到可用的压缩证据。"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "compact",
+      "reason": "Antigravity 适配器没有 compact 通道（能力面就没有），调用不存在，无法录制压缩场景。"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "background",
+      "reason": "Antigravity 适配器不发后台任务事件（无 background.status / background.task.*），引擎侧也没有后台派发入口。"
+    },
+    {
+      "engine": "pi",
+      "scenario": "plan",
+      "reason": "Pi 核心没有计划模式：PiAdapter 直接抛「Pi 核心没有计划模式（无 plan 通道）」，引擎协议面不存在 plan 状态，无法录制。"
+    },
+    {
+      "engine": "pi",
+      "scenario": "approval",
+      "reason": "pi 在录制模式（permissionMode=default 的非交互会话）不发出 permission 请求：实测 shell/编辑回合都没有可审批的 permission.request，走不到审批路径。"
+    },
+    {
+      "engine": "pi",
+      "scenario": "question",
+      "reason": "pi 的提问工具是 `ask`（走 extension_ui_request 的 select/confirm/input/editor），但非交互录制下模型即使被硬性要求也不调用（wire 里连 tool_execution_start 都没有），无法稳定触发。"
+    },
+    {
+      "engine": "pi",
+      "scenario": "compact",
+      "reason": "pi 的 compact 对短会话直接回「会话内容太少，无需压缩」（noop）；单轮写到 900 句仍 noop（阈值看上下文占用而非回答长度），要触发需真实累积 ~10 万 token 的历史，录制成本不可接受。"
+    }
+  ],
+  "versionDrift": [],
+  "notRecordable": [
+    {
+      "scenario": "auto-retry",
+      "reason": "auto-retry 是 **SessionManager 层**的行为（retryChain），录制器直连适配器走不到重试链 —— 所以它本质上不是「录制场景」，而是「错误码 → 重试判定」的真值表问题。该真值表已用 scripts/engine-retry-codes.json + turnRetry.engineCodes.test.ts 冻结（59 组 code×hints，新增码/判定翻转都会红）；重试链状态机另有 turnRetry.test.ts 与 SessionManager.turnRetry.test.ts 覆盖。"
+    }
+  ],
+  "legacyAccepted": [
+    {
+      "engine": "codex",
+      "scenario": "agent-message-delta",
+      "reason": "旧 onNotification 通道（codex ≤0.14x）仍受支持，这条夹具保护该通道的帧形态；当前录制器只走 app-server 通道，产不出 onNotification 帧，故保留 legacy-unverified。"
+    },
+    {
+      "engine": "codex",
+      "scenario": "command-execution",
+      "reason": "同上：旧 onNotification 通道的命令执行帧形态，由 legacy 回放测试（非 app-server 通道）消费，无法用当前录制器重录。"
+    },
+    {
+      "engine": "codex",
+      "scenario": "parent-child-thread-split",
+      "reason": "同上：旧通道的子线程分裂帧，属于历史协议兼容面，保留 legacy 夹具以守护老版本对接。"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "todowrite",
+      "reason": "opencode 没有录制通道（录制器只支持 6 个引擎的传输接缝），这条夹具来自早期链路，无法用当前工具重录；保留 legacy 以防该引擎回归时无参照。"
+    }
+  ],
+  "environmentBlocked": [
+    {
+      "engine": "opencode",
+      "scenario": "basic-turn",
+      "reason": "本机没有 opencode 的模型凭据：serve 起来后首个回合即 session.step.failed{provider.auth, 401}，录出来必然是 error 回合（录制器拒绝落盘）。录制通道已就绪（onSseTap + 注册表），换有凭据的机器即可录。"
+    },
+    {
+      "engine": "qoder",
+      "scenario": "basic-turn",
+      "reason": "本机 qodercli 未登录：ACP 握手后 start 挂起约 10 分钟，最终回合以 cancelled 收尾（endTurn=0），录制器拒绝落盘。适配器侧 createChannel 接缝存在，登录后可接录制通道（不要在未登录状态硬录）。"
+    }
+  ]
+}

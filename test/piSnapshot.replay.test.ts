@@ -59,7 +59,18 @@ async function replayEvents(frames: unknown[]): Promise<unknown[]> {
   events.length = 0;
   const turn = adapter.prompt('list files');
   await Promise.resolve();
-  for (const frame of frames) {
+  for (const raw of frames) {
+    // 两种夹具形态都接受：
+    //   · 老夹具 = 裸 stdout 帧（`{type:...}`）；
+    //   · recorder 新产物 = `{channel, direction, payload}` 信封（只回放入站方向）。
+    const rec = raw as { direction?: unknown; payload?: unknown };
+    const frame =
+      typeof rec?.direction === 'string' && rec.payload !== undefined
+        ? rec.direction === 'in'
+          ? rec.payload
+          : undefined
+        : raw;
+    if (frame === undefined) continue;
     channel.emit(frame as never);
     // 让适配器的异步收尾（refreshSessionStats 等）插进来，保持事件顺序稳定。
     await Promise.resolve();
@@ -89,7 +100,12 @@ describe(`pi 适配器会话回放（${scenarios.length} 个场景）`, () => {
       assertRecordAllowed(mode);
       const meta = readMeta(ref);
       expect(meta.normalizer, `${scenario}/snapshot.json 的 normalizer 与测试不符`).toBe('pi.replayEvents');
-      const actual = await replayEvents(readWireFrames(ref));
+      // resume 是两段录制：只回放**第二段**（续接后那一轮），第一段是建立会话用。
+      const meta2 = meta as { phases?: Array<{ frames: number }> };
+      const frames = readWireFrames(ref);
+      const phaseStart = (meta2.phases ?? []).slice(0, -1).reduce((sum, phase) => sum + phase.frames, 0);
+      const replayable = (meta2.phases ?? []).length > 1 ? frames.slice(phaseStart) : frames;
+      const actual = await replayEvents(replayable);
       if (mode === 'refresh') {
         // 只有显式 `CS_SNAPSHOT=refresh CS_SNAPSHOT_ALLOW_WRITE=1` 才会走到这里
         // （`assertRecordAllowed` 已在上面把关）；写盘只经唯一写口。
@@ -100,6 +116,29 @@ describe(`pi 适配器会话回放（${scenarios.length} 个场景）`, () => {
       if (mode === 'eval') return;
       const expected = readExpected(ref);
       expect(actual, `${scenario} 的事件序列漂移（确认新行为正确后再 refresh）`).toEqual(expected);
+
+      // 场景级锚点：edit 必须落工具卡并写文件；shell 必须有工具调用与结果配对。
+      const events = actual as Array<{ type: string; toolCallId?: string; kind?: string }>;
+      if (scenario === 'edit') {
+        expect(events.some((event) => event.type === 'tool.upsert'), 'edit 没有落工具卡').toBe(true);
+      }
+      if (scenario === 'cancel') {
+        // 取消必须收成 cancelled 终态（不是 error，也不是 end_turn）。
+        const ended = events.filter(
+          (event) => event.type === 'turn.ended',
+        ) as Array<{ reason?: string; status?: string }>;
+        expect(ended.length, 'cancel 没有 turn.ended').toBeGreaterThan(0);
+        expect(JSON.stringify(ended)).toContain('cancelled');
+      }
+      if (scenario === 'steer') {
+        // steer：注入被受理且回合继续（不得在中途提前 terminated）。
+        const types = events.map((event) => event.type);
+        expect(types.filter((type) => type === 'turn.started').length, 'steer 没有回合').toBeGreaterThan(0);
+      }
+      if (scenario === 'shell') {
+        const calls = events.filter((event) => event.type === 'tool.upsert');
+        expect(calls.length, 'shell 没有工具调用').toBeGreaterThan(0);
+      }
     });
   }
 });

@@ -1,0 +1,784 @@
+{
+  "note": "引擎 × 场景覆盖总表（由 scripts/engine-scenario-coverage.mjs 生成；真值来自矩阵基线 + extras + 缺口清单 + 磁盘夹具，勿手改）",
+  "baseline": [
+    "approval",
+    "basic-turn",
+    "cancel",
+    "edit",
+    "question",
+    "question-multi",
+    "shell",
+    "shell-error",
+    "steer",
+    "subagent"
+  ],
+  "engines": [
+    "claude",
+    "codex",
+    "kimi",
+    "omp",
+    "dsh",
+    "antigravity",
+    "opencode",
+    "pi",
+    "qoder"
+  ],
+  "summary": {
+    "covered": 79,
+    "legacy": 4,
+    "n/a": 8,
+    "extra": 9,
+    "blocked": 2,
+    "byEngine": {
+      "claude": {
+        "covered": 14,
+        "total": 14
+      },
+      "codex": {
+        "legacy": 3,
+        "covered": 13,
+        "total": 16
+      },
+      "kimi": {
+        "covered": 14,
+        "total": 14
+      },
+      "omp": {
+        "covered": 12,
+        "n/a": 2,
+        "total": 14
+      },
+      "dsh": {
+        "covered": 14,
+        "extra": 3,
+        "total": 17
+      },
+      "antigravity": {
+        "covered": 12,
+        "n/a": 2,
+        "total": 14
+      },
+      "opencode": {
+        "blocked": 1,
+        "legacy": 1,
+        "total": 2
+      },
+      "pi": {
+        "n/a": 4,
+        "extra": 6,
+        "total": 10
+      },
+      "qoder": {
+        "blocked": 1,
+        "total": 1
+      }
+    },
+    "plannedScenarios": 0,
+    "notRecordableScenarios": 1,
+    "driftEngines": 0
+  },
+  "versionDrift": [],
+  "planned": [],
+  "notRecordable": [
+    {
+      "scenario": "auto-retry",
+      "reason": "auto-retry 是 **SessionManager 层**的行为（retryChain），录制器直连适配器走不到重试链 —— 所以它本质上不是「录制场景」，而是「错误码 → 重试判定」的真值表问题。该真值表已用 scripts/engine-retry-codes.json + turnRetry.engineCodes.test.ts 冻结（59 组 code×hints，新增码/判定翻转都会红）；重试链状态机另有 turnRetry.test.ts 与 SessionManager.turnRetry.test.ts 覆盖。"
+    }
+  ],
+  "rows": [
+    {
+      "engine": "claude",
+      "scenario": "approval",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.1.322"
+    },
+    {
+      "engine": "claude",
+      "scenario": "background",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.1.322"
+    },
+    {
+      "engine": "claude",
+      "scenario": "basic-turn",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.1.322"
+    },
+    {
+      "engine": "claude",
+      "scenario": "cancel",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.1.322"
+    },
+    {
+      "engine": "claude",
+      "scenario": "compact",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.1.322"
+    },
+    {
+      "engine": "claude",
+      "scenario": "edit",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.1.322"
+    },
+    {
+      "engine": "claude",
+      "scenario": "plan",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.1.322"
+    },
+    {
+      "engine": "claude",
+      "scenario": "question",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.1.322"
+    },
+    {
+      "engine": "claude",
+      "scenario": "question-multi",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.1.322"
+    },
+    {
+      "engine": "claude",
+      "scenario": "resume",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.1.322"
+    },
+    {
+      "engine": "claude",
+      "scenario": "shell",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.1.322"
+    },
+    {
+      "engine": "claude",
+      "scenario": "shell-error",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.1.322"
+    },
+    {
+      "engine": "claude",
+      "scenario": "steer",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.1.322"
+    },
+    {
+      "engine": "claude",
+      "scenario": "subagent",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.1.322"
+    },
+    {
+      "engine": "codex",
+      "scenario": "agent-message-delta",
+      "status": "legacy",
+      "source": "legacy-unverified",
+      "engineVersion": "app-server v2"
+    },
+    {
+      "engine": "codex",
+      "scenario": "approval",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.167.0"
+    },
+    {
+      "engine": "codex",
+      "scenario": "basic-turn",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.167.0"
+    },
+    {
+      "engine": "codex",
+      "scenario": "cancel",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.167.0"
+    },
+    {
+      "engine": "codex",
+      "scenario": "command-execution",
+      "status": "legacy",
+      "source": "legacy-unverified",
+      "engineVersion": "app-server v2"
+    },
+    {
+      "engine": "codex",
+      "scenario": "compact",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.167.0"
+    },
+    {
+      "engine": "codex",
+      "scenario": "edit",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.167.0"
+    },
+    {
+      "engine": "codex",
+      "scenario": "parent-child-thread-split",
+      "status": "legacy",
+      "source": "legacy-unverified",
+      "engineVersion": "app-server v2"
+    },
+    {
+      "engine": "codex",
+      "scenario": "plan",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.167.0"
+    },
+    {
+      "engine": "codex",
+      "scenario": "question",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.167.0"
+    },
+    {
+      "engine": "codex",
+      "scenario": "question-multi",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.167.0"
+    },
+    {
+      "engine": "codex",
+      "scenario": "resume",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.167.0"
+    },
+    {
+      "engine": "codex",
+      "scenario": "shell",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.167.0"
+    },
+    {
+      "engine": "codex",
+      "scenario": "shell-error",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.167.0"
+    },
+    {
+      "engine": "codex",
+      "scenario": "steer",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.167.0"
+    },
+    {
+      "engine": "codex",
+      "scenario": "subagent",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.167.0"
+    },
+    {
+      "engine": "kimi",
+      "scenario": "approval",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.5.2"
+    },
+    {
+      "engine": "kimi",
+      "scenario": "background",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.5.2"
+    },
+    {
+      "engine": "kimi",
+      "scenario": "basic-turn",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.5.2"
+    },
+    {
+      "engine": "kimi",
+      "scenario": "cancel",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.5.2"
+    },
+    {
+      "engine": "kimi",
+      "scenario": "compact",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.5.2"
+    },
+    {
+      "engine": "kimi",
+      "scenario": "edit",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.5.2"
+    },
+    {
+      "engine": "kimi",
+      "scenario": "plan",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.5.2"
+    },
+    {
+      "engine": "kimi",
+      "scenario": "question",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.5.2"
+    },
+    {
+      "engine": "kimi",
+      "scenario": "question-multi",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.5.2"
+    },
+    {
+      "engine": "kimi",
+      "scenario": "resume",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.5.2"
+    },
+    {
+      "engine": "kimi",
+      "scenario": "shell",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.5.2"
+    },
+    {
+      "engine": "kimi",
+      "scenario": "shell-error",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.5.2"
+    },
+    {
+      "engine": "kimi",
+      "scenario": "steer",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.5.2"
+    },
+    {
+      "engine": "kimi",
+      "scenario": "subagent",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "2.5.2"
+    },
+    {
+      "engine": "omp",
+      "scenario": "approval",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "18.18.6"
+    },
+    {
+      "engine": "omp",
+      "scenario": "background",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "18.18.6"
+    },
+    {
+      "engine": "omp",
+      "scenario": "basic-turn",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "18.18.6"
+    },
+    {
+      "engine": "omp",
+      "scenario": "cancel",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "18.18.6"
+    },
+    {
+      "engine": "omp",
+      "scenario": "compact",
+      "status": "n/a"
+    },
+    {
+      "engine": "omp",
+      "scenario": "edit",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "18.18.6"
+    },
+    {
+      "engine": "omp",
+      "scenario": "plan",
+      "status": "n/a"
+    },
+    {
+      "engine": "omp",
+      "scenario": "question",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "18.18.6"
+    },
+    {
+      "engine": "omp",
+      "scenario": "question-multi",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "18.18.6"
+    },
+    {
+      "engine": "omp",
+      "scenario": "resume",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "18.18.6"
+    },
+    {
+      "engine": "omp",
+      "scenario": "shell",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "18.18.6"
+    },
+    {
+      "engine": "omp",
+      "scenario": "shell-error",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "18.18.6"
+    },
+    {
+      "engine": "omp",
+      "scenario": "steer",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "18.18.6"
+    },
+    {
+      "engine": "omp",
+      "scenario": "subagent",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "18.18.6"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "approval",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "assistant-stream-text",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "background",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "basic-turn",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "cancel",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "compact",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "edit",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "plan",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "question",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "question-multi",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "resume",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "shell",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "shell-error",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "snapshot-projections",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "steer",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "subagent",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "dsh",
+      "scenario": "tool-result-v4",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "0.2.2-rc.1"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "approval",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "1.5.5"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "background",
+      "status": "n/a"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "basic-turn",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "1.5.5"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "cancel",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "1.5.5"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "compact",
+      "status": "n/a"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "edit",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "1.5.5"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "plan",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "1.5.5"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "question",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "1.5.5"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "question-multi",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "1.5.5"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "resume",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "1.5.5"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "shell",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "1.5.5"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "shell-error",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "1.5.5"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "steer",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "1.5.5"
+    },
+    {
+      "engine": "antigravity",
+      "scenario": "subagent",
+      "status": "covered",
+      "source": "recorded",
+      "engineVersion": "1.5.5"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "basic-turn",
+      "status": "blocked"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "todowrite",
+      "status": "legacy",
+      "source": "legacy-unverified",
+      "engineVersion": "2.2.2"
+    },
+    {
+      "engine": "pi",
+      "scenario": "approval",
+      "status": "n/a"
+    },
+    {
+      "engine": "pi",
+      "scenario": "basic-turn",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "1.5.2"
+    },
+    {
+      "engine": "pi",
+      "scenario": "cancel",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "1.5.2"
+    },
+    {
+      "engine": "pi",
+      "scenario": "compact",
+      "status": "n/a"
+    },
+    {
+      "engine": "pi",
+      "scenario": "edit",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "1.5.2"
+    },
+    {
+      "engine": "pi",
+      "scenario": "plan",
+      "status": "n/a"
+    },
+    {
+      "engine": "pi",
+      "scenario": "question",
+      "status": "n/a"
+    },
+    {
+      "engine": "pi",
+      "scenario": "resume",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "1.5.2"
+    },
+    {
+      "engine": "pi",
+      "scenario": "shell",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "1.5.2"
+    },
+    {
+      "engine": "pi",
+      "scenario": "steer",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "1.5.2"
+    },
+    {
+      "engine": "qoder",
+      "scenario": "basic-turn",
+      "status": "blocked"
+    }
+  ]
+}

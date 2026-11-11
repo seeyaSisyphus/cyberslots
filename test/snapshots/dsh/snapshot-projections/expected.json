@@ -1,74 +1,646 @@
 [
   {
-    "contextPressure": {
-      "size": 128000,
-      "used": 45000
+    "frameType": "follow:ready",
+    "kind": "unknown",
+    "raw": {
+      "clientId": "<uuid>",
+      "host": {
+        "home": "<home>"
+      },
+      "type": "ready"
     },
-    "cursor": 12,
+    "sessionId": "<sessionId>"
+  },
+  {
+    "frameType": "follow:emit",
+    "kind": "unknown",
+    "raw": {
+      "args": [
+        {
+          "agentAvailable": false,
+          "blank": true,
+          "cwd": "<cwd>",
+          "formatStatus": "<text:length=7>",
+          "projections": {
+            "asOfSeq": -1,
+            "kind": "sequenced",
+            "values": {
+              "agentPreset": "<text:length=8>",
+              "goal": null,
+              "inbox": {
+                "next-step": [],
+                "next-turn": []
+              },
+              "modelSelection": {
+                "lastUsed": null,
+                "next": null
+              },
+              "permissions": {
+                "currentValue": "<text:length=15>"
+              },
+              "plan": {
+                "active": false,
+                "pending": false
+              },
+              "sessionListMetadata": {
+                "blank": true,
+                "lastPromptAt": null
+              },
+              "subagent": null,
+              "subagentCatalog": [],
+              "subagentTiming": {
+                "settledMs": 0
+              },
+              "title": null,
+              "tokenUsage": {
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+                "outputTokens": 0,
+                "uncachedInputTokens": 0
+              },
+              "userQuestions": {
+                "active": [],
+                "settled": []
+              },
+              "workingDirectory": "<cwd>"
+            }
+          },
+          "running": false,
+          "sessionId": "wire-mwcd3sbx",
+          "updatedAt": "<ts>"
+        }
+      ],
+      "event": "api-session/added",
+      "type": "emit"
+    },
+    "sessionId": "<sessionId>"
+  },
+  {
+    "frameType": "follow:emit",
+    "kind": "unknown",
+    "raw": {
+      "args": [
+        {
+          "agentAvailable": true,
+          "blank": true,
+          "cwd": "<cwd>",
+          "formatStatus": "<text:length=7>",
+          "projections": {
+            "asOfSeq": 2,
+            "kind": "sequenced",
+            "values": {
+              "agentPreset": "<text:length=8>",
+              "goal": null,
+              "inbox": {
+                "next-step": [],
+                "next-turn": []
+              },
+              "modelSelection": {
+                "lastUsed": null,
+                "next": null
+              },
+              "permissions": {
+                "currentValue": "<text:length=15>"
+              },
+              "plan": {
+                "active": false,
+                "pending": false
+              },
+              "sessionListMetadata": {
+                "blank": true,
+                "lastPromptAt": null
+              },
+              "subagent": null,
+              "subagentCatalog": [],
+              "subagentTiming": {
+                "settledMs": 0
+              },
+              "title": null,
+              "tokenUsage": {
+                "cacheReadTokens": 0,
+                "cacheWriteTokens": 0,
+                "outputTokens": 0,
+                "uncachedInputTokens": 0
+              },
+              "userQuestions": {
+                "active": [],
+                "settled": []
+              },
+              "workingDirectory": "<cwd>"
+            }
+          },
+          "running": false,
+          "sessionId": "wire-mwcd3sbx",
+          "updatedAt": "<ts>"
+        }
+      ],
+      "event": "api-session/added",
+      "type": "emit"
+    },
+    "sessionId": "<sessionId>"
+  },
+  {
+    "agentPresetProjection": "<text:length=8>",
+    "contextPressure": null,
+    "cursor": 4,
     "events": [
       {
-        "kind": "turnStart",
-        "seq": 730,
-        "sessionId": "<sessionId>",
-        "time": 1,
-        "turn": 2
-      },
-      {
-        "kind": "assistantSettled",
-        "seq": 731,
-        "sessionId": "<sessionId>",
-        "step": 9,
-        "text": "上一回合的结论",
-        "thinking": "",
-        "time": 2,
-        "turn": 2
-      },
-      {
-        "kind": "turnEnd",
-        "reason": "completed",
-        "seq": 732,
-        "sessionId": "<sessionId>",
-        "time": 3,
-        "turn": 2
-      },
-      {
-        "attemptId": "a-live",
         "kind": "assistantBaseline",
         "sessionId": "<sessionId>",
-        "text": "正在输出",
-        "thinking": "想一下"
+        "text": "",
+        "thinking": ""
       }
     ],
-    "goalProjection": {
-      "objective": "把门禁接进 CI",
-      "roundsStarted": 2,
-      "status": "active",
-      "timeUsedSeconds": 0,
-      "tokensUsed": 0
-    },
+    "goalProjection": null,
     "kind": "followSnapshot",
-    "modelSelection": {
-      "model": "deepseek-chat",
-      "provider": "deepseek",
-      "reasoningEffort": "high"
-    },
+    "modelSelection": null,
     "planProjection": {
-      "active": true
+      "active": false
     },
     "sessionId": "<sessionId>",
-    "todosProjection": [
+    "todosProjection": null
+  },
+  {
+    "inserted": [
       {
-        "content": "P0 CI 骨架",
-        "status": "completed"
-      },
-      {
-        "content": "P1 覆盖率棘轮",
-        "status": "in_progress"
-      },
-      {
-        "content": "P2 回放快照",
-        "status": "pending"
+        "id": "<uuid>",
+        "rpcId": "<uuid>"
       }
-    ]
+    ],
+    "kind": "inboxSpliced",
+    "seq": 5,
+    "sessionId": "<sessionId>",
+    "target": "<text:length=9>",
+    "time": "<ts>"
+  },
+  {
+    "frameType": "follow:emit",
+    "kind": "unknown",
+    "raw": {
+      "args": [
+        "<text:length=13>",
+        true
+      ],
+      "event": "api-session/status",
+      "type": "emit"
+    },
+    "sessionId": "<sessionId>"
+  },
+  {
+    "kind": "turnStart",
+    "seq": 6,
+    "sessionId": "<sessionId>",
+    "time": "<ts>",
+    "turn": 1
+  },
+  {
+    "inserted": [],
+    "kind": "inboxSpliced",
+    "removedCount": 1,
+    "seq": 7,
+    "sessionId": "<sessionId>",
+    "target": "<text:length=9>",
+    "time": "<ts>"
+  },
+  {
+    "frameType": "follow:emit",
+    "kind": "unknown",
+    "raw": {
+      "args": [
+        "<text:length=13>",
+        1794416255672
+      ],
+      "event": "api-session/activity",
+      "type": "emit"
+    },
+    "sessionId": "<sessionId>"
+  },
+  {
+    "kind": "userMessage",
+    "messageId": "<uuid>",
+    "rpcId": "<uuid>",
+    "seq": 10,
+    "sessionId": "<sessionId>",
+    "sourceKind": "user",
+    "text": "<text:length=62>",
+    "time": "<ts>"
+  },
+  {
+    "kind": "userMessage",
+    "messageId": "<uuid>",
+    "seq": 11,
+    "sessionId": "<sessionId>",
+    "sourceKind": "agent-instructions",
+    "text": "<text:length=8499>",
+    "time": "<ts>"
+  },
+  {
+    "kind": "userMessage",
+    "messageId": "<uuid>",
+    "seq": 12,
+    "sessionId": "<sessionId>",
+    "sourceKind": "runtime-context",
+    "text": "<text:length=827>",
+    "time": "<ts>"
+  },
+  {
+    "kind": "userMessage",
+    "messageId": "<uuid>",
+    "seq": 13,
+    "sessionId": "<sessionId>",
+    "sourceKind": "skill-catalog",
+    "text": "<text:length=3149>",
+    "time": "<ts>"
+  },
+  {
+    "kind": "userMessage",
+    "messageId": "<uuid>",
+    "seq": 14,
+    "sessionId": "<sessionId>",
+    "sourceKind": "time-context",
+    "text": "<text:length=261>",
+    "time": "<ts>"
+  },
+  {
+    "contextWindow": 1000000,
+    "kind": "requestContext",
+    "model": "deepseek-v4.1-flash",
+    "provider": "trae",
+    "seq": 16,
+    "sessionId": "<sessionId>",
+    "time": "<ts>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=13>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=12>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=10>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=10>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=13>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=7>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=15>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=17>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=25>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=12>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=21>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=24>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=19>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=34>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=9>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=22>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=14>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=11>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=20>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=9>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=17>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=11>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=8>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=18>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=24>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=17>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=20>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=7>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=16>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=14>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=12>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=33>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=21>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=9>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=8>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=10>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=12>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwcd3sbx:1",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=16>"
+  },
+  {
+    "frameType": "follow:emit",
+    "kind": "unknown",
+    "raw": {
+      "args": [
+        "<text:length=13>",
+        false
+      ],
+      "event": "api-session/status",
+      "type": "emit"
+    },
+    "sessionId": "<sessionId>"
+  },
+  {
+    "kind": "usage",
+    "sessionId": "<sessionId>",
+    "usage": {
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "input": 18911,
+      "output": 150,
+      "reasoning": 0
+    }
+  },
+  {
+    "kind": "assistantSettled",
+    "seq": 20,
+    "sessionId": "<sessionId>",
+    "step": 1,
+    "text": "<text:length=16>",
+    "thinking": "<text:length=618>",
+    "time": "<ts>",
+    "turn": 1,
+    "usage": {
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "input": 18911,
+      "output": 150,
+      "reasoning": 0
+    }
+  },
+  {
+    "kind": "turnEnd",
+    "reason": "completed",
+    "seq": 22,
+    "sessionId": "<sessionId>",
+    "time": "<ts>",
+    "turn": 1
   }
 ]

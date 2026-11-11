@@ -21,7 +21,7 @@ import { GitFork, CircleAlert, Image as ImageIcon, Mic, Paperclip, Square, Trash
 
 import type { RemoteMessage, SidechatOpenResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
-import { OLDER_PAGE_MAX_WITH_ANCHOR, client, fetchOlderPage, loadRuntime, loadTailWindow, useRemoteStore, type DraftDocument, type LocalImage } from '../store/remoteStore';
+import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, learnPageBytes, loadRuntime, loadTailWindow, useRemoteStore, type DraftDocument, type LocalImage } from '../store/remoteStore';
 import { DocumentDraftRow, HiddenAttachmentInput, ImageDraftRow } from './AttachmentDraftRow';
 import { Lightbox } from './Lightbox';
 import { ApprovalCard } from './ApprovalCard';
@@ -59,7 +59,8 @@ import {
   mergeAttachmentPayload,
 } from '../services/attachments';
 import { imageDraftIssue, imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
-import { emptyWindow, mergeGapWindow, mergeOlderWindow, mergeTailWindow, olderPageAnchorId, type MessageWindow } from '../pages/messageWindow';
+import { emptyWindow, mergeGapWindow, mergeOlderWindow, mergeTailWindow, olderPageAnchorId, sameWindowShape, type MessageWindow } from '../pages/messageWindow';
+import { applyPrependCompensation, capturePrependSnapshot, isPrependScrollBusy, olderPrefetchThresholdPx, waitForPrependIdle, type PrependAnchorSnapshot } from '../pages/prependAnchor';
 
 /** turnEnded/invalidate 后的三段式 refetch 节奏（同 SessionPage）。 */
 const REFETCH_DELAYS = [300, 1200, 4000];
@@ -230,8 +231,12 @@ export default function SideChatOverlay({
   const contentRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
   const [hasScrolledTop, setHasScrolledTop] = useState(false);
-  /** 前插滚动补偿：插入前的 scrollHeight/scrollTop（简易版锚点）。 */
-  const prependCompRef = useRef<{ height: number; top: number } | null>(null);
+  const prependSnapRef = useRef<PrependAnchorSnapshot | null>(null);
+  const windowCommitPinRef = useRef(false);
+  const touchActiveRef = useRef(false);
+  const lastScrollTopRef = useRef<number | null>(null);
+  const lastScrollAtRef = useRef(0);
+  const programmaticScrollTopRef = useRef<number | null>(null);
 
   const busy = sending || running || dispatching;
   // 语音输入进行中优先把系统返回键用于停止录音，而不是关闭 Sidechat。
@@ -392,7 +397,7 @@ export default function SideChatOverlay({
     const gap = snap.gap != null && snap.gap.end > seed ? snap.gap : undefined;
     // 页长上限按「有锚点」压：锚点那条要与页数据同请求取回，占一个位置（见
     // OLDER_PAGE_MAX_WITH_ANCHOR）。
-    const chunk = Math.min(OLDER_CHUNK, OLDER_PAGE_MAX_WITH_ANCHOR);
+    const chunk = Math.min(adaptivePageLimit(sessionId, OLDER_CHUNK), OLDER_PAGE_MAX_WITH_ANCHOR);
     const fetchStart = gap ? Math.max(gap.start, gap.end - chunk) : Math.max(seed, snap.start - chunk);
     const limit = gap ? gap.end - fetchStart : snap.start - fetchStart;
     if (limit <= 0) return;
@@ -406,19 +411,28 @@ export default function SideChatOverlay({
       const page = await fetchOlderPage(sessionId, fetchStart, limit, anchorId, snap.total);
       // 锚点对不上 / 短页 / 无锚点时的 total 不符，或窗口形状被尾部刷新改过：
       // 丢弃本批，等 invalidate 收口。
-      const cur = windowRef.current;
-      if (
-        !page ||
-        cur.sessionId !== sessionId ||
-        cur.start !== snap.start ||
-        cur.total !== snap.total ||
-        (cur.gap?.start ?? -1) !== (snap.gap?.start ?? -1) ||
-        (cur.gap?.end ?? -1) !== (snap.gap?.end ?? -1)
-      ) {
-        return;
+      if (!page) return;
+      learnPageBytes(sessionId, page.items.length, page.items);
+      const deferOpts = {
+        getScroller: () => listRef.current,
+        isTouchActive: () => touchActiveRef.current,
+        getLastUserScrollAt: () => lastScrollAtRef.current,
+        shouldAbort: () => windowRef.current.sessionId !== sessionId || !sameWindowShape(windowRef.current, snap),
+      };
+      if (isPrependScrollBusy(deferOpts)) {
+        const ok = await waitForPrependIdle(deferOpts);
+        if (!ok) return;
       }
+      const cur = windowRef.current;
+      if (cur.sessionId !== sessionId || !sameWindowShape(cur, snap)) return;
       const el = listRef.current;
-      if (el && !stickToBottomRef.current) prependCompRef.current = { height: el.scrollHeight, top: el.scrollTop };
+      prependSnapRef.current = capturePrependSnapshot(el, contentRef.current, { viewport: !!gap });
+      windowCommitPinRef.current =
+        !!el &&
+        stickToBottomRef.current &&
+        !userInterruptRef.current &&
+        !upwardGestureRef.current &&
+        el.scrollHeight - el.scrollTop - el.clientHeight < 80;
       setMsgWindow((w) => (gap ? mergeGapWindow(w, fetchStart, page.items, page.total) : mergeOlderWindow(w, fetchStart, page.items, page.total)));
     } catch {
       /* 静默：滚到顶/点击可再触发 */
@@ -430,12 +444,28 @@ export default function SideChatOverlay({
 
   // 前插后保持视口位置（scrollHeight 差补偿）；贴底态则始终钉底。
   useLayoutEffect(() => {
-    const comp = prependCompRef.current;
-    prependCompRef.current = null;
+    const snap = prependSnapRef.current;
+    const pin = windowCommitPinRef.current;
+    prependSnapRef.current = null;
+    windowCommitPinRef.current = false;
     const el = listRef.current;
-    if (!el) return;
-    if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
-    else if (comp) el.scrollTop = el.scrollHeight - comp.height + comp.top;
+    const content = contentRef.current;
+    if (!el || !content) return;
+    if (pin && !touchActiveRef.current && !userInterruptRef.current && !upwardGestureRef.current) {
+      const prev = el.scrollTop;
+      el.scrollTop = el.scrollHeight;
+      if (Math.abs(el.scrollTop - prev) >= 0.5) programmaticScrollTopRef.current = el.scrollTop;
+      lastScrollTopRef.current = el.scrollTop;
+      return;
+    }
+    if (snap) {
+      const { appliedDelta } = applyPrependCompensation(el, content, snap);
+      if (Math.abs(appliedDelta) >= 0.5) programmaticScrollTopRef.current = el.scrollTop;
+      lastScrollTopRef.current = el.scrollTop;
+    } else if (stickToBottomRef.current && !touchActiveRef.current && !userInterruptRef.current && !upwardGestureRef.current) {
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+    }
   }, [messages]);
 
   // ResizeObserver 追高（同 SessionPage）：贴底期间内容/视口变化逐帧贴底。
@@ -444,7 +474,9 @@ export default function SideChatOverlay({
     const content = contentRef.current;
     if (!el || !content) return;
     const ro = new ResizeObserver(() => {
-      if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+      if (stickToBottomRef.current && !touchActiveRef.current && !userInterruptRef.current && !upwardGestureRef.current) {
+        el.scrollTop = el.scrollHeight;
+      }
     });
     ro.observe(content);
     ro.observe(el);
@@ -454,22 +486,33 @@ export default function SideChatOverlay({
   const onListScroll = (): void => {
     const el = listRef.current;
     if (!el) return;
+    const prevTop = lastScrollTopRef.current;
+    const step = prevTop == null ? 0 : el.scrollTop - prevTop;
+    lastScrollTopRef.current = el.scrollTop;
+    const isProgrammatic =
+      programmaticScrollTopRef.current != null && Math.abs(el.scrollTop - programmaticScrollTopRef.current) < 1;
+    if (isProgrammatic) {
+      programmaticScrollTopRef.current = null;
+    } else {
+      lastScrollAtRef.current = performance.now();
+    }
     const scrolled = el.scrollTop > 2;
     setHasScrolledTop((prev) => (prev !== scrolled ? scrolled : prev));
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    const triggerPx = isProgrammatic ? 80 : olderPrefetchThresholdPx(el, step);
     // near=true 两种不可信情形（同 SessionPage）：向上手势进行中（钉底落位伪装回滚）；
     // 打断后未明确向下回滚（惯性残帧/前插补偿推近底部）。禁止复挂贴底。
     if (near && (upwardGestureRef.current || (userInterruptRef.current && !downwardIntentRef.current))) {
       stickToBottomRef.current = false;
-      if (el.scrollTop < 80) void loadOlder();
+      if (el.scrollTop < triggerPx) void loadOlder();
       return;
     }
     stickToBottomRef.current = near;
-    if (near) {
+    if (near && !isProgrammatic) {
       userInterruptRef.current = false;
       downwardIntentRef.current = false;
     }
-    if (el.scrollTop < 80) void loadOlder();
+    if (el.scrollTop < triggerPx) void loadOlder();
   };
 
   // 上滑打断跟随（同 SessionPage）：流式期 drip + ResizeObserver 每拍钉底会中断
@@ -485,8 +528,13 @@ export default function SideChatOverlay({
     const onTouchStart = (e: TouchEvent): void => {
       const el = listRef.current;
       const t = e.touches[0];
-      if (!t || !el || !el.contains(e.target as Node)) { start = null; return; }
+      if (!t || !el || !el.contains(e.target as Node)) {
+        start = null;
+        touchActiveRef.current = false;
+        return;
+      }
       start = { x: t.clientX, y: t.clientY };
+      touchActiveRef.current = true;
       upwardGestureRef.current = false;
       downwardIntentRef.current = false;
     };
@@ -509,6 +557,7 @@ export default function SideChatOverlay({
     };
     const onTouchEnd = (): void => {
       start = null;
+      touchActiveRef.current = false;
       upwardGestureRef.current = false;
     };
     window.addEventListener('touchstart', onTouchStart, { capture: true, passive: true });

@@ -42,6 +42,30 @@ export function hasOlderMessages(w: MessageWindow): boolean {
   return w.start > 0 || w.gap != null;
 }
 
+/** 后台自动暖加载窗口上限（条）：首屏 80 条落定后，后台仅预热最近一段历史（约 2~3 屏）
+ *  以兜住随手小幅上翻与提问胶囊回跳；数千条的超长对话在此封顶停手，更早历史严格按用户
+ *  上滑近顶 / 点击「加载更早消息」/ 回合目录跳转按需拉取，杜绝后台连发数十次 RPC 与整表重排。 */
+export const AUTO_WARM_WINDOW_MAX = 240;
+
+/** 低延迟首屏「整段一次拉齐」的总消息数上限：仅短中会话走整段首屏，超长对话一律先秒开首屏尾窗。 */
+export const FULL_LOAD_MAX_TOTAL = 300;
+
+/** 后台自动暖加载是否仍需推进：存在内部未回填缺口（gap）必补，否则仅在未达暖窗口上限时继续。 */
+export function shouldAutoWarmOlder(w: MessageWindow, warmMax = AUTO_WARM_WINDOW_MAX): boolean {
+  if (w.gap != null) return true;
+  return w.start > 0 && w.items.length < warmMax;
+}
+
+/** 比较两次窗口快照的边界形状是否一致（用于在途分页回包前校验窗口未被尾部刷新改写）。 */
+export function sameWindowShape(a: MessageWindow, b: MessageWindow): boolean {
+  return (
+    a.start === b.start &&
+    a.total === b.total &&
+    (a.gap?.start ?? -1) === (b.gap?.start ?? -1) &&
+    (a.gap?.end ?? -1) === (b.gap?.end ?? -1)
+  );
+}
+
 /** 赛马摘录需要的宿主历史窗口（消息 / 覆盖完整性 / 缺口下标）。 */
 export function raceSeedHistory(w?: MessageWindow): { messages: RemoteMessage[]; incomplete: boolean; gapIndex?: number } {
   return {
