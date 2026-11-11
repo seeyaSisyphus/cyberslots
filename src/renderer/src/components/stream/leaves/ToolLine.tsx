@@ -62,7 +62,7 @@ export function ToolLine({ msg, repeat }: { msg: Extract<UnifiedMessage, { kind:
           <span className="min-w-0 truncate font-mono text-[11.5px] leading-[20px] text-ink-faint">{object}</span>
         )}
         {matches != null && !active && (
-          <span className="shrink-0 text-[10.5px] leading-[20px] tabular-nums text-ink-faint/80">{matches}</span>
+          <span className="shrink-0 text-[10.5px] leading-[20px] tabular-nums text-ink-faint/80">· {matches}</span>
         )}
         {/* 进行中已耗时（同 ShellCard 口径：只在进行中、≥2s）。 */}
         {active && msg.content?.elapsedMs != null && msg.content.elapsedMs >= 2000 && (

@@ -5,6 +5,7 @@ import { isObj } from './protocol';
 
 export interface DshToolCardParts {
   toolKind: string;
+  title: string;
   locations?: readonly string[];
   content?: ToolCallContent;
 }
@@ -22,10 +23,28 @@ export function dshExecuteCommand(args: string): string {
   return stringOf(parseJsonObject(args)?.command) ?? args;
 }
 
+/** 工具名是否只是 shell 解释器名（无命令信息，如 `pwsh` / `powershell.exe`）。 */
+function isBareInterpreter(name: string): boolean {
+  return /^(?:pwsh|powershell|cmd|bash|sh|zsh)(?:\.exe)?$/i.test(name.trim());
+}
+
+/** 从引擎执行包装里取出真正的命令：`try { Invoke-Expression \"<cmd>\" } …`
+ *  收口锚定引擎已知尾缀 `; $__ok = $?`（退一档 `; $__ok`）；再取不到返回 undefined。 */
+function invokeExpressionPayload(args: string): string | undefined {
+  const m =
+    /Invoke-Expression\s+\\?"([\s\S]*?)\\?"\s*;\s*\$__ok\s*=\s*\$\?/.exec(args) ??
+    /Invoke-Expression\s+\\?"([\s\S]*?)\\?"\s*;\s*\$__ok/.exec(args);
+  const payload = m?.[1]?.trim();
+  return payload || undefined;
+}
+
 export function dshToolCardParts(name: string, args: string, mappedKind: string): DshToolCardParts {
-  const fileEdit = mappedKind === 'edit' ? dshFileEdit(name, parseJsonObject(args)) : undefined;
+  const parsed = parseJsonObject(args);
+  const fileEdit = mappedKind === 'edit' ? dshFileEdit(name, parsed) : undefined;
   const toolKind = fileEdit?.toolKind ?? mappedKind;
   const command = toolKind === 'execute' ? dshExecuteCommand(args) : args;
+  const inner = isBareInterpreter(name) ? invokeExpressionPayload(args) : undefined;
+  const title = inner ?? dshToolTitle(toolKind, parsed, fileEdit) ?? name;
   const content = buildToolContent({
     ...(args
       ? toolKind === 'execute'
@@ -34,7 +53,28 @@ export function dshToolCardParts(name: string, args: string, mappedKind: string)
       : {}),
     ...(fileEdit?.diff ? { diff: fileEdit.diff } : {}),
   });
-  return { toolKind, locations: fileEdit?.locations, content };
+  return {
+    toolKind,
+    title,
+    locations: fileEdit?.locations,
+    content,
+  };
+}
+
+function dshToolTitle(toolKind: string, args: Args, fileEdit: DshFileEdit | undefined): string | undefined {
+  if (fileEdit?.locations?.[0]) return fileEdit.locations[0];
+  switch (toolKind) {
+    case 'execute':
+      return pathOf(args?.command) ?? pathOf(args?.cmd);
+    case 'read':
+      return pathOf(args?.file_path) ?? pathOf(args?.path);
+    case 'search':
+      return pathOf(args?.pattern) ?? pathOf(args?.query) ?? pathOf(args?.path) ?? pathOf(args?.file_path);
+    case 'fetch':
+      return pathOf(args?.query) ?? pathOf(args?.url);
+    default:
+      return undefined;
+  }
 }
 
 function dshFileEdit(name: string, args: Args): DshFileEdit | undefined {

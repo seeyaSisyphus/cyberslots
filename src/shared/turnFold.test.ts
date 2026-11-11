@@ -4096,3 +4096,54 @@ describe('终态任务链外层折叠（多阶段 Worked for）', () => {
     expect(folded.some((it) => it.type === 'worked' && it.key === 'task-e2')).toBe(true);
   });
 });
+
+describe('toolLabel 裸工具名去重与 JSON 参数目标抢救', () => {
+  const tc = (extra: Record<string, unknown>) =>
+    ({ kind: 'tool_call' as const, id: 'tc1', turnId: 1, title: '', status: 'completed' as const, ...extra }) as Parameters<typeof toolLabel>[0];
+
+  it('title 退化为裸工具名或与动词同义且无参数时，省略冗余 object（避免 Globbed glob / Read read / Ran bash）', () => {
+    expect(toolLabel(tc({ title: 'glob', toolKind: 'search', toolName: 'glob' }))).toEqual({ verb: 'Globbed' });
+    expect(toolLabel(tc({ title: 'grep', toolKind: 'search', toolName: 'grep' }))).toEqual({ verb: 'Grepped' });
+    expect(toolLabel(tc({ title: 'read', toolKind: 'read', toolName: 'read' }))).toEqual({ verb: 'Read' });
+    expect(toolLabel(tc({ title: 'Read', toolKind: 'read', toolName: 'Read' }))).toEqual({ verb: 'Read' });
+    expect(toolLabel(tc({ title: 'edit', toolKind: 'edit', toolName: 'edit' }))).toEqual({ verb: 'Edited' });
+    expect(toolLabel(tc({ title: 'write', toolKind: 'edit', toolName: 'write' }))).toEqual({ verb: 'Wrote' });
+    expect(toolLabel(tc({ title: 'ls', toolKind: 'read', toolName: 'ls' }))).toEqual({ verb: 'Listed' });
+    expect(toolLabel(tc({ title: 'bash', toolKind: 'execute', toolName: 'bash' }))).toEqual({ verb: 'Ran' });
+  });
+
+  it('title 为裸工具名但 content.text / detail / command 带有 JSON 参数或真实命令时，自动抢救出 object', () => {
+    expect(
+      toolLabel(
+        tc({
+          title: 'glob',
+          toolKind: 'search',
+          toolName: 'glob',
+          content: { text: JSON.stringify({ pattern: 'src/**/*.ts' }) },
+        }),
+      ),
+    ).toEqual({ verb: 'Globbed', object: 'src/**/*.ts' });
+
+    expect(
+      toolLabel(
+        tc({
+          title: 'read',
+          toolKind: 'read',
+          toolName: 'read',
+          detail: JSON.stringify({ file_path: '/repo/src/shared/turnFold.ts' }),
+        }),
+      ),
+    ).toEqual({ verb: 'Read', object: 'turnFold.ts' });
+
+    expect(
+      toolLabel(
+        tc({
+          title: 'bash',
+          toolKind: 'execute',
+          toolName: 'bash',
+          command: 'npm run typecheck',
+        }),
+      ),
+    ).toEqual({ verb: 'Ran', object: 'npm run typecheck' });
+  });
+});

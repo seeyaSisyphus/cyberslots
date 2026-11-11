@@ -102,7 +102,7 @@ function CompactRow({
   const isShell = toolPresentationOf(tool) === 'shell';
   const label = toolLabel(tool);
   const verb = isShell ? (running ? 'Running' : 'Ran') : label.verb;
-  const object = isShell ? tool.title : label.object;
+  const object = label.object;
   const hasObject = !!object && object !== verb;
   const matches = tool.content?.matches;
   return (
@@ -115,17 +115,17 @@ function CompactRow({
         <span className="min-w-0 truncate font-mono text-[11.5px] leading-[20px] text-ink-faint">{object}</span>
       )}
       {matches != null && !running && (
-        <span className="ml-auto shrink-0 text-[10.5px] leading-[20px] tabular-nums text-ink-faint/80">{matches}</span>
+        <span className="shrink-0 text-[10.5px] leading-[20px] tabular-nums text-ink-faint/80">· {matches}</span>
       )}
       {/* 进行中已耗时（引擎自报；活动窗是最需要它的地方 —— 长工具在这里只有一个动词）。 */}
       {running && tool.content?.elapsedMs != null && tool.content.elapsedMs >= 2000 && (
-        <span className="ml-auto shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums text-ink-faint/80">
+        <span className="shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums text-ink-faint/80">
           {/* 工具耗时统一用 fmtDurationShort（整秒）：与 ShellCard/ToolLine/手机端同一口径，
               不混入 fmtElapsed 的一位小数（引擎上报本就是整秒）。 */}
           {fmtDurationShort(tool.content.elapsedMs)}
         </span>
       )}
-      {failed && <span className="ml-auto shrink-0 text-[10.5px] leading-[20px] text-err">failed</span>}
+      {failed && <span className="shrink-0 text-[10.5px] leading-[20px] text-err">failed</span>}
       {/* 同签名快照折叠后的次数（先折叠后开窗，窗口行也带计数）。 */}
       {repeat != null && repeat > 1 && (
         <span className="shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums text-ink-faint" data-tool-repeat>

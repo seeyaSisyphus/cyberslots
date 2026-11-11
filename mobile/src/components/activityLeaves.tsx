@@ -303,29 +303,29 @@ export function ToolRow({ msg, inWindow, repeat }: { msg: ToolCallMsg; inWindow?
         </span>
       )}
       {msg.matches != null && !active && (
-        <span className="ml-auto shrink-0 text-[10.5px] leading-[20px] tabular-nums" style={{ color: 'color-mix(in srgb, var(--ink-faint) 80%, transparent)' }}>
-          {msg.matches}
+        <span className="shrink-0 text-[10.5px] leading-[20px] tabular-nums" style={{ color: 'color-mix(in srgb, var(--ink-faint) 80%, transparent)' }}>
+          · {msg.matches}
         </span>
       )}
       {/* 进行中已耗时（引擎自报；活动窗是最需要它的地方 —— 长工具在这里只有一个动词）。 */}
       {active && msg.elapsedMs != null && msg.elapsedMs >= 2000 && (
-        <span className="ml-auto shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums" style={{ color: 'color-mix(in srgb, var(--ink-faint) 80%, transparent)' }}>
+        <span className="shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums" style={{ color: 'color-mix(in srgb, var(--ink-faint) 80%, transparent)' }}>
           {fmtDurationShort(msg.elapsedMs)}
         </span>
       )}
       {failed && (
-        <span className="ml-auto shrink-0 text-[10.5px] leading-[20px]" style={{ color: 'var(--err)' }}>
+        <span className="shrink-0 text-[10.5px] leading-[20px]" style={{ color: 'var(--err)' }}>
           failed
         </span>
       )}
       {msg.status === 'canceled' && (
-        <span className="ml-auto shrink-0 text-[10.5px] leading-[20px]" style={{ color: 'var(--ink-faint)' }}>
+        <span className="shrink-0 text-[10.5px] leading-[20px]" style={{ color: 'var(--ink-faint)' }}>
           canceled
         </span>
       )}
       {/* 同签名快照折叠计数（活动窗紧凑行；完整展开在原位 ToolSummary）。 */}
       {repeat != null && repeat > 1 && (
-        <span className="ml-auto shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+        <span className="shrink-0 font-mono text-[10.5px] leading-[20px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
           ×{repeat}
         </span>
       )}
@@ -414,7 +414,7 @@ export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?:
         )}
         {matches != null && !active && (
           <span className="shrink-0 text-[10.5px] leading-[20px] tabular-nums" style={{ color: 'color-mix(in srgb, var(--ink-faint) 80%, transparent)' }}>
-            {matches}
+            · {matches}
           </span>
         )}
         {/* 进行中已耗时（引擎自报；与桌面同口径：只在进行中、≥2s）。 */}

@@ -337,6 +337,17 @@ describe('buildTranscriptMessages 旧 omp 工具条目还原', () => {
     ]);
     expect(msgs[0]).toMatchObject({ title: 'ls -la', toolName: 'ls -la', toolKind: 'execute' });
   });
+
+  it('dsh 子代理转录（toolKind 已设置但 text 为裸工具名 + input 为 JSON）也能还原展示目标 title', () => {
+    const msgs = buildTranscriptMessages([
+      { seq: 1, kind: 'tool_call', toolCallId: 'g1', text: 'glob', input: '{"pattern":"src/**/*.ts"}', toolKind: 'search', ts: 1 },
+      { seq: 2, kind: 'tool_call', toolCallId: 'r1', text: 'read', input: '{"file_path":"/repo/README.md"}', toolKind: 'read', ts: 2 },
+      { seq: 3, kind: 'tool_call', toolCallId: 'p1', text: 'pwsh', input: '{"command":"Get-ChildItem"}', toolKind: 'execute', ts: 3 },
+    ]);
+    expect(msgs[0]).toMatchObject({ title: 'src/**/*.ts', toolName: 'glob', toolKind: 'search' });
+    expect(msgs[1]).toMatchObject({ title: '/repo/README.md', toolName: 'read', toolKind: 'read' });
+    expect(msgs[2]).toMatchObject({ title: 'Get-ChildItem', toolName: 'pwsh', toolKind: 'execute' });
+  });
 });
 
 describe('stripToolCallArgEcho 非工具 JSON 的保留与线性扫描', () => {

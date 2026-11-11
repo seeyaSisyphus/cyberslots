@@ -15,8 +15,10 @@ import { shellCommandTitle } from './shellCommand';
 
 /** 工具名 → CS 归一化 `toolKind`（ACP 枚举口径：read|edit|search|execute|fetch|other）。 */
 export function ompToolKind(toolName: string): string | undefined {
-  switch (toolName) {
+  switch (toolName.toLowerCase()) {
     case 'bash':
+    case 'pwsh':
+    case 'shell':
     case 'eval':
       return 'execute';
     case 'write':
@@ -29,6 +31,8 @@ export function ompToolKind(toolName: string): string | undefined {
     case 'find':
       return 'search';
     case 'web_search':
+    case 'web_fetch':
+    case 'fetch':
       return 'fetch';
     case 'task':
       return 'task';
@@ -51,9 +55,11 @@ export function ompToolTarget(
 ): string | undefined {
   if (!args) return undefined;
   const text = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v : undefined);
-  switch (toolName) {
-    case 'bash': {
-      const command = text(args.command);
+  switch (toolName.toLowerCase()) {
+    case 'bash':
+    case 'pwsh':
+    case 'shell': {
+      const command = text(args.command) ?? text(args.cmd);
       return command ? shellCommandTitle(command, cwd ? { cwd } : {}) || command : undefined;
     }
     case 'eval':
@@ -64,14 +70,142 @@ export function ompToolTarget(
       return text(args.path) ?? text(args.file_path);
     case 'grep':
     case 'glob':
-      return text(args.pattern);
+      return text(args.pattern) ?? text(args.query) ?? text(args.path);
     case 'find':
       return text(args.path) ?? text(args.pattern);
     case 'web_search':
-      return text(args.query);
+      return text(args.query) ?? text(args.url);
+    case 'web_fetch':
     case 'fetch':
-      return text(args.url);
+      return text(args.url) ?? text(args.query);
     default:
       return undefined;
   }
+}
+
+export interface ToolTargetSource {
+  title: string;
+  toolKind?: string;
+  toolName?: string;
+  locations?: readonly string[];
+  diff?: { path: string };
+  content?: { text?: string; command?: string; diff?: { path: string } };
+  detail?: string;
+  command?: string;
+}
+
+/**
+ * 判断候选对象是否退化为「工具原名 / 动词自身」的复读噪声
+ *（如 `Globbed glob`、`Grepped grep`、`Read read`、`Edited edit`、`Ran bash`）。
+ */
+export function isRedundantToolObject(object: string | undefined, verb: string, toolName: string): boolean {
+  if (!object) return true;
+  const obj = object.trim().toLowerCase();
+  if (!obj) return true;
+  if (obj === verb.trim().toLowerCase()) return true;
+  const name = toolName.trim().toLowerCase();
+  switch (verb) {
+    case 'Globbed':
+      return obj === 'glob' || (!!name && obj === name);
+    case 'Grepped':
+      return obj === 'grep' || (!!name && obj === name);
+    case 'Searched':
+      return obj === 'search' || obj === 'find' || (!!name && obj === name);
+    case 'Searched web':
+      return obj === 'web_search' || obj === 'websearch' || (!!name && obj === name);
+    case 'Fetched':
+      return obj === 'fetch' || obj === 'web_fetch' || obj === 'webfetch' || (!!name && obj === name);
+    case 'Read':
+      return obj === 'read' || (!!name && obj === name);
+    case 'Listed':
+      return obj === 'ls' || obj === 'list' || obj === 'list_dir' || (!!name && obj === name);
+    case 'Edited':
+      return (
+        obj === 'edit' ||
+        obj === 'patch' ||
+        obj === 'modify' ||
+        obj === 'str_replace_editor' ||
+        obj === 'apply_patch' ||
+        (!!name && obj === name)
+      );
+    case 'Wrote':
+      return obj === 'write' || (!!name && obj === name);
+    case 'Matched':
+      return obj === 'ast_grep' || (!!name && obj === name);
+    case 'Ran':
+      return /^(?:bash|sh|zsh|pwsh|powershell|cmd|shell)(?:\.exe)?$/.test(obj);
+    default:
+      return false;
+  }
+}
+
+/**
+ * 存量/进行中工具行若 title 退化为裸工具名，尝试从 content/detail 的入参 JSON
+ * 或 command 还原真正的展示目标（pattern / file_path / path / command / query / url）。
+ */
+export function extractJsonToolTarget(
+  msg: ToolTargetSource,
+  kind: 'execute' | 'search' | 'read' | 'fetch' | 'edit',
+): string | undefined {
+  if (kind === 'execute') {
+    const cmd = (msg.command ?? msg.content?.command)?.trim();
+    if (cmd && !cmd.startsWith('{') && !cmd.includes('Invoke-Expression')) {
+      return cmd.split(/\r?\n/, 1)[0]!.trim() || undefined;
+    }
+  }
+  const raw = (msg.content?.text ?? msg.detail ?? msg.command ?? msg.content?.command)?.trim();
+  if (!raw || !raw.startsWith('{') || !raw.endsWith('}')) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const obj = parsed as Record<string, unknown>;
+  const pick = (...keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return undefined;
+  };
+  switch (kind) {
+    case 'execute':
+      return pick('command', 'cmd');
+    case 'search':
+      return pick('pattern', 'query', 'path', 'file_path');
+    case 'read':
+    case 'edit':
+      return pick('file_path', 'path');
+    case 'fetch':
+      return pick('query', 'url');
+  }
+}
+
+export function finalizeToolLabel(verb: string, object: string | undefined, toolName: string): { verb: string; object?: string } {
+  if (isRedundantToolObject(object, verb, toolName)) return { verb };
+  return { verb, object };
+}
+
+export function resolveDirectToolLabel(
+  msg: ToolTargetSource,
+  verb: string,
+  kind: 'execute' | 'search' | 'fetch',
+  toolName: string,
+): { verb: string; object?: string } {
+  const obj = isRedundantToolObject(msg.title, verb, toolName)
+    ? (extractJsonToolTarget(msg, kind) ?? (kind === 'search' ? msg.locations?.[0] : undefined) ?? msg.title)
+    : msg.title;
+  return finalizeToolLabel(verb, obj, toolName);
+}
+
+export function resolveToolFileTarget(msg: ToolTargetSource, strippedTitle: string, isRead: boolean, toolName: string): string {
+  const explicit = msg.locations?.[0] ?? msg.diff?.path ?? msg.content?.diff?.path;
+  if (explicit) return explicit;
+  const isEdit = msg.toolKind === 'edit' || msg.toolKind === 'write' || /edit|patch|write/.test(toolName);
+  if ((isRead || isEdit) && isRedundantToolObject(strippedTitle, isRead ? 'Read' : 'Edited', toolName)) {
+    return extractJsonToolTarget(msg, isRead ? 'read' : 'edit') ?? strippedTitle;
+  }
+  return strippedTitle;
 }
