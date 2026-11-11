@@ -11,9 +11,9 @@ import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
-import { HeightMorph } from './HeightMorph';
+import { CollapsibleGroup } from './CollapsibleGroup';
 import { latestTurnId, planDismissKey, resolveVisiblePlan } from '@shared/planVisibility';
-import { RailChevron, RailHeaderButton, RailHeaderRow, RailLeadIcon, RailMetrics, RailRow, RailTrail } from './railRow';
+import { RailHeaderRow, RailLeadIcon, RailRow, RailTrail } from './railRow';
 
 const EMPTY_MESSAGES: UnifiedMessage[] = [];
 
@@ -38,29 +38,23 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
   return (
     <div className="border-b border-line bg-bg-panel/60">
       <RailHeaderRow
+        icon={<ListTodo size={13} strokeWidth={2} />}
+        iconTone="text-ink-soft"
+        title={t('todoLabel')}
+        onClick={() => setOpen(!open)}
+        expanded={open}
+        metrics={
+          /* 收起态不展示当前任务文本 — 只留进度，详情点开看。 */
+          <span className="text-ink-faint">
+            {done}/{plan.entries.length}
+          </span>
+        }
         dismiss={{
           label: t('todoDismissHint'),
           onClick: () => useChatStore.getState().dismissPlan(sessionId, planDismissKey(plan, currentTurnId)),
         }}
-      >
-        <RailHeaderButton onClick={() => setOpen(!open)} expanded={open}>
-          <RailLeadIcon tone="text-ink-soft">
-            <ListTodo size={13} strokeWidth={2} />
-          </RailLeadIcon>
-          <span data-rail-title className="shrink-0 font-medium text-ink">{t('todoLabel')}</span>
-          {/* 收起态不展示当前任务文本 — 只留进度，详情点开看。 */}
-          <span className="flex-1" />
-          <RailMetrics>
-            <span className="text-ink-faint">
-              {done}/{plan.entries.length}
-            </span>
-          </RailMetrics>
-          <RailTrail>
-            <RailChevron expanded={open} />
-          </RailTrail>
-        </RailHeaderButton>
-      </RailHeaderRow>
-      <HeightMorph open={open}>
+      />
+      <CollapsibleGroup expanded={open}>
         <ul className="max-h-44 space-y-1 overflow-y-auto pb-2 pt-0.5">
           {plan.entries.map((e, i) => (
             <RailRow as="li" key={i} className="text-ui">
@@ -85,7 +79,7 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
             </RailRow>
           ))}
         </ul>
-        </HeightMorph>
+        </CollapsibleGroup>
     </div>
   );
 }

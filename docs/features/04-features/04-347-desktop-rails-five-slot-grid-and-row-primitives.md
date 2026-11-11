@@ -59,17 +59,29 @@
 | 层 | 手段 |
 | :--- | :--- |
 | 数值 | `railLayout.ts` 只剩一组常量（`RAIL_TITLE_INSET_PX=36` / `RAIL_TRAIL_SLOT_PX=16` / `RAIL_RIGHT_SLOT_PX=32` / `RAIL_METRICS_RIGHT_PX=56`）+ 完整 Tailwind 类名字面量 |
-| 结构 | `railRow.tsx` 插槽原语唯一实现；`railRowClass()` 供自定义容器（可拖拽队列行）复用同一 class |
-| 门禁 | `test/conformance/rails.conformance.test.ts` 新增 4 条源码判据 + 反例自检；`RailAlignment.test.tsx` 改为「先对原语断言一次几何，再对真实行条断言贯通」 |
+| 结构 | `railRow.tsx` 的 `RailHeaderRow` **只收具名插槽**（必填 `icon` / `title`，选填 `badge` / `summary` / `actions` / `metrics` / `onClick` / `expanded` / `trail` / `dismiss`），内部固定 `icon → title → badge → summary → spacer → actions → metrics │ trail │ dismiss` 唯一顺序；`railRowClass()` 供自定义容器（可拖拽队列行）复用同一 class |
+| 门禁 | `test/conformance/rails.conformance.test.ts` 6 条源码判据 + 反例自检；`RailAlignment.test.tsx` 改为「先对原语断言一次几何与点击绑定，再对真实行条断言贯通」 |
 
-源码判据（均带反例自检，判据必须能红）：①每个桌面行条必须真有 `<RailHeaderRow>`（只 `import` 不算接线）；②行条文件**禁止**出现 `pl-3 pr-8` / `items-center gap-2 py-1.5` / `absolute right-1 top-1/2` / `h-4 w-4 shrink-0 items-center justify-center` 这些行壳几何字面量；③类别 chip **禁止** `rounded-full bg-bg-active px-1.5`（disabled 灰底）；④`DESKTOP_RAIL_ALIGNMENT` 登记表与行条文件集合必须完全一致（新增行条漏登记即红）。
+源码判据（均带反例自检，判据必须能红）：①每个桌面行条必须真有 `<RailHeaderRow>`（只 `import` 不算接线）；②行条文件**禁止**出现 `pl-3 pr-8` / `pl-9 pr-8` / `items-center gap-2 py-1.5` / `absolute right-1 top-1/2` / `h-4 w-4 shrink-0 items-center justify-center` 这些行壳几何字面量，且**禁止**自行 import `ChevronRight` / `ChevronDown` / `RailChevron` 造折叠箭头（豁免仅 `WorkflowRail` 大窗分页与 `Composer` 的非行条下拉）；③类别 chip **禁止** `rounded-full bg-bg-active px-1.5`（disabled 灰底）；④登记表**逐字段**消费（`headerRows` 精确次数 / `interactive` 有 `onClick` / `subRows` 有 `<RailRow` / `dismissible` 有 `dismiss` / `trail` 三种语义），删掉任一行条的壳都会红；⑤从 `Composer.tsx` 的 `railSlots` **正向反查实际挂载的行条文件**并比对登记集合（新增一个纯手写 `<div className="px-3">` 的行条无法再蒙混过关）；⑥桌面行条的进行态必须走 `AgentOrbitRing` 外叠，不得把类别图标换成 `BrandSpinner`（契约 49，`WorktreeMergeBar` 已按此收口）。
+
+### 5.1 审核收口（2026-11-11，P1 交互与防呆补面）
+
+第一版把壳做成「几何收口但 children 自由拼装」，逐文件复核发现两类 P1：**结构仍可写歪**与**右轴会被动作簇挤走**，本轮全部堵死：
+
+- **①尾标箭头一度是「死图标」**（`CronRail` / `WorktreeMergeBar` / `RaceStatusPill` 为规避 `<button>` 嵌套把箭头移出主行按钮）→ 现在尾标箭头由 `RailHeaderRow` 内部渲染为**与主行 `onClick` 同源的可点 `<button>`**（`data-rail-trail-toggle`），调用方无法再把它放错或做成不可点。
+- **②行内动作把指标列挤离 `R-56`**（GoalBar 计时器实测偏 28~52px、赛马 elapsed 偏 20~44px 且随按钮文案浮动）→ 固定槽序「`actions` → `metrics` → `trail`」，动作簇恒在指标列左侧；GoalBar 尾标改为空占位、赛马 CTA 进 `actions`，计时器/耗时重新与 `BackgroundRail` 的耗时同列。
+- **③赛马折叠箭头未进 16px 尾标槽**（贴死 `R-32`，与上下行条错开 2px；移动端更把箭头放在动作左侧）→ 桌面改由尾标槽渲染；移动端箭头移到最右侧 20px 尾标槽。
+- **④`GoalBar` 的 `lastReason` 次级说明仍手写 `px-3`**（左探 24px、右凸 20px）→ 改走 `<RailHint>`（36 / 32）；`QueuePanel` 引导提示条与 `CronRail` 动作行/提示行同样改走 `<RailHint>`。
+- **⑤`WorktreeMergeBar` 进行态用 `BrandSpinner` 顶掉类别图标**（违反契约 49）→ 改为 `GitMerge` 恒在 + 外叠 `AgentOrbitRing`。
+- **⑥折叠容器统一**：`QueuePanel` 的裸条件渲染与 `PlanWidget` 的 `HeightMorph` 全部收敛到 `CollapsibleGroup`（与其余 8 个行条同源）。
+- **⑦`QueuePanel` 独立成文件**（`src/renderer/src/components/QueuePanel.tsx`）：`Composer.tsx` 已顶到 arch-budget 棘轮上限，抽出后该文件回落到基线以内（statements 1554 → 1509），
+  行条自身也不再依赖巨型宿主文件；登记表随之从「同文件两个行条（`headerRows: 2`）」拆成 `QueuePanel.tsx`（可折叠）+ `Composer.tsx`（Goal 行条，无折叠语义）两条独立记录。
 
 ---
 
 ### 三、验证结果
 
-- **桌面组件全量**：`npx vitest run src/renderer/src/components/` → **213 文件 / 1708 例全绿**（含改写后的 `RailAlignment.test.tsx` 9 例、`rails.conformance.test.ts` 15 例）。
-- **移动端全量**：`npx vitest run mobile/src` → **2092 例**（改后定向复跑 `BackgroundRailPill` 23 例、`RailRow`、`RaceStatusPill.render` 8 例全绿）。
-- **定向回归**（行条 + 门禁 + 受影响用例）：**258 例全绿**。
-- **类型与门禁**：`tsc` web / mobile / test 三配置零错误；`agents-md check`（契约 514 条）、`ui-guard`（含 U9 EyeOff 唯一）、`check-reuse`、`hooks-guard`、`airspace-guard`、`contract-verify`（契约 542 已强绑定）全 OK。按契约 417 **未跑全量**。
+- **桌面组件全量**：`npx vitest run src/renderer/src/components/ test/conformance/rails.conformance.test.ts` → **1740 例全绿**（含 `RailAlignment.test.tsx` 11 例、`rails.conformance.test.ts` 19 例；后者本轮从 15 例加到 19 例，新增挂载集合反查、字段消费、字面量扩面与桌面星轨四组）。
+- **移动端全量**：`npx vitest run mobile/src` → **2094 例全绿**。
+- **类型与门禁**：`tsc` web / mobile / test 三配置零错误；`agents-md check`（契约 518 条）、`ui-guard`（含 U9 EyeOff 唯一）、`check-reuse`、`hooks-guard`、`airspace-guard`、`notes-guard`、`contract-verify`（契约 441 / 542 均已强绑定）全 OK。按契约 417 **未跑全量**。
 - **待用户实测**：同时展开「待办 / 后台任务 / 文件变更」三条行条，看三处折叠箭头是否同一条竖线、后台任务主行与子代理行的「事件数 / 耗时」是否上下对齐、Goal 行条与赛马行条右缘是否与变更条齐平。

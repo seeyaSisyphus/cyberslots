@@ -21,7 +21,7 @@ import { shadowRefusalRender, shadowRefusalSignature } from '@shared/shadowGitNo
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { CollapsibleGroup } from './CollapsibleGroup';
-import { RailChevron, RailHeaderButton, RailHeaderRow, RailHint, RailLeadIcon, RailTrail } from './railRow';
+import { RailHeaderRow, RailHint } from './railRow';
 
 export default function ShadowGitRail({ sessionId, refusal }: { sessionId: string; refusal: ShadowRefusal }): JSX.Element | null {
   const t = useT();
@@ -34,18 +34,15 @@ export default function ShadowGitRail({ sessionId, refusal }: { sessionId: strin
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
-      <RailHeaderRow dismiss={{ label: t('shadowRefusalDismissHint'), onClick: () => dismiss(sessionId, signature) }}>
-        <RailHeaderButton onClick={() => setOpen(!open)} expanded={open}>
-          <RailLeadIcon tone="text-warn">
-            <ShieldAlert size={13} strokeWidth={2} />
-          </RailLeadIcon>
-          <span data-rail-title className="min-w-0 truncate font-medium text-ink">{t(key, params)}</span>
-          <span className="flex-1" />
-          <RailTrail>
-            <RailChevron expanded={open} />
-          </RailTrail>
-        </RailHeaderButton>
-      </RailHeaderRow>
+      <RailHeaderRow
+        icon={<ShieldAlert size={13} strokeWidth={2} />}
+        iconTone="text-warn"
+        title={t(key, params)}
+        titleFlex
+        onClick={() => setOpen(!open)}
+        expanded={open}
+        dismiss={{ label: t('shadowRefusalDismissHint'), onClick: () => dismiss(sessionId, signature) }}
+      />
       <CollapsibleGroup expanded={open}>
         <RailHint className="pb-2 text-[11.5px] leading-5 text-ink-faint">{t(hintKey)}</RailHint>
       </CollapsibleGroup>

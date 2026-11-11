@@ -27,7 +27,7 @@ import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { AgentOrbitRing } from './AgentOrbitRing';
 import { CollapsibleGroup } from './CollapsibleGroup';
-import { RailChevron, RailHeaderButton, RailHeaderRow, RailHint, RailLeadIcon, RailMetrics, RailRow, RailTrail } from './railRow';
+import { RailHeaderRow, RailHint, RailLeadIcon, RailMetrics, RailRow, RailTrail } from './railRow';
 
 const NO_MESSAGES: UnifiedMessage[] = [];
 const EMPTY_TASKS: BackgroundTaskView[] = [];
@@ -190,45 +190,44 @@ export function BackgroundRail({
     if (el instanceof HTMLElement) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
 
-  const rowBody = (
-    <>
-      {/* 类别图标恒在；进行态只在外侧叠星芒环绕（契约 49：loading 不得覆盖类别图标）。 */}
-      <RailLeadIcon tone="text-accent" className="relative">
-        <Activity size={13} strokeWidth={2} />
-        {runningCount > 0 && (
-          <AgentOrbitRing size={24} radius={10} starSizes={[1.9, 1.5, 1.2]} strokeWidth={0.55} dashArray="1 2" />
-        )}
-      </RailLeadIcon>
-      <span data-rail-title data-rail-first-text className="shrink-0 text-[12px] font-medium leading-[19px] text-ink">{t('bgRailTitle')}</span>
-      {runningCount > 1 && (
-        <span className="shrink-0 text-[11px] leading-[19px] tabular-nums text-ink-faint">
-          ({runningCount})
-        </span>
-      )}
-      <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink-faint">
-        {countsOnly ? t('bgRailRunning') : current?.title}
-      </span>
-      {!countsOnly && (current?.eventCount != null || currentElapsed != null) && (
-        <RailMetrics>
-          {current?.eventCount != null && <span>{t('bgRailEvents', { n: current.eventCount })}</span>}
-          {currentElapsed != null && <span>{fmtDurationShort(currentElapsed)}</span>}
-        </RailMetrics>
-      )}
-      <RailTrail>{!countsOnly && <RailChevron expanded={open} />}</RailTrail>
-    </>
-  );
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
-      <RailHeaderRow dismiss={{ label: t('bgRailDismissHint'), onClick: () => dismissBackgroundRail(sessionId, data.signature) }}>
-        <RailHeaderButton
-          onClick={countsOnly ? undefined : () => setOpen((v) => !v)}
-          expanded={countsOnly ? undefined : open}
-          ariaLabel={countsOnly ? undefined : open ? t('bgRailCollapse') : t('bgRailExpand')}
-        >
-          {rowBody}
-        </RailHeaderButton>
-      </RailHeaderRow>
+      <RailHeaderRow
+        icon={
+          <>
+            {/* 类别图标恒在；进行态只在外侧叠星芒环绕（契约 49：loading 不得覆盖类别图标）。 */}
+            <Activity size={13} strokeWidth={2} />
+            {runningCount > 0 && (
+              <AgentOrbitRing size={24} radius={10} starSizes={[1.9, 1.5, 1.2]} strokeWidth={0.55} dashArray="1 2" />
+            )}
+          </>
+        }
+        iconTone="text-accent"
+        iconClassName="relative"
+        title={t('bgRailTitle')}
+        badge={
+          runningCount > 1 ? (
+            <span className="shrink-0 text-[11px] leading-[19px] tabular-nums text-ink-faint">
+              ({runningCount})
+            </span>
+          ) : undefined
+        }
+        summary={countsOnly ? t('bgRailRunning') : current?.title}
+        onClick={countsOnly ? undefined : () => setOpen((v) => !v)}
+        expanded={countsOnly ? undefined : open}
+        ariaLabel={countsOnly ? undefined : open ? t('bgRailCollapse') : t('bgRailExpand')}
+        trail={countsOnly ? 'none' : 'chevron'}
+        metrics={
+          !countsOnly && (current?.eventCount != null || currentElapsed != null) ? (
+            <>
+              {current?.eventCount != null && <span>{t('bgRailEvents', { n: current.eventCount })}</span>}
+              {currentElapsed != null && <span>{fmtDurationShort(currentElapsed)}</span>}
+            </>
+          ) : undefined
+        }
+        dismiss={{ label: t('bgRailDismissHint'), onClick: () => dismissBackgroundRail(sessionId, data.signature) }}
+      />
 
       <CollapsibleGroup expanded={open}>
         <div className="pb-1.5">

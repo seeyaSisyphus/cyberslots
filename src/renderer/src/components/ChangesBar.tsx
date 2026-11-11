@@ -18,7 +18,7 @@ import { changesSignature } from '@shared/changesVisibility';
 import { changeStatCh, DiffStat } from './changeStats';
 import { FileLabel } from './changedFilePath';
 import { CollapsibleGroup } from './CollapsibleGroup';
-import { RailChevron, RailHeaderButton, RailHeaderRow, RailLeadIcon, RailLeadSpacer, RailMetrics, RailRow, RailTrail } from './railRow';
+import { RailHeaderRow, RailLeadSpacer, RailMetrics, RailRow, RailTrail } from './railRow';
 import { Tip } from './Tip';
 
 /** 中性标注 chip 的统一视觉：10px 小字号、弱描边/弱底、不抢路径与统计的主层级。
@@ -89,25 +89,17 @@ export default function ChangesBar({ sessionId, entries }: { sessionId: string; 
       {/* 行条网格唯一真源：<RailHeaderRow> 恒定 32px 隐藏槽，尾标槽（箭头）恒在右缘
           R-32、指标列右缘恒 R-56 —— 与全部同类行条逐像素贯通（契约 256 / 441 / 542）。 */}
       <RailHeaderRow
+        icon={<FileDiff size={13} strokeWidth={2} />}
+        iconTone="text-ink-soft"
+        title={t('wsChangesCount', { n: entries.length })}
+        onClick={() => setOpen(!open)}
+        expanded={open}
+        metrics={<DiffStat adds={adds} dels={dels} ch={statCh} />}
         dismiss={{
           label: t('changesDismissHint'),
           onClick: () => useChatStore.getState().dismissChanges(sessionId, changesSignature(entries)),
         }}
-      >
-        <RailHeaderButton onClick={() => setOpen(!open)} expanded={open}>
-          <RailLeadIcon tone="text-ink-soft">
-            <FileDiff size={13} strokeWidth={2} />
-          </RailLeadIcon>
-          <span data-rail-title className="shrink-0 font-medium text-ink">{t('wsChangesCount', { n: entries.length })}</span>
-          <span className="flex-1" />
-          <RailMetrics>
-            <DiffStat adds={adds} dels={dels} ch={statCh} />
-          </RailMetrics>
-          <RailTrail>
-            <RailChevron expanded={open} />
-          </RailTrail>
-        </RailHeaderButton>
-      </RailHeaderRow>
+      />
       <CollapsibleGroup expanded={open}>
         {/* 清单行与主行同一网格（<RailRow as="li">）：无图标行用 <RailLeadSpacer> 占位，
             文件名仍起于 36px；统计列落 RailMetrics，与主行合计同一条 R-56 垂线。 */}

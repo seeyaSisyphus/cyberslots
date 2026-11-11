@@ -21,7 +21,7 @@ import { contextOverflowSignature, isContextOverflow } from '@shared/contextWind
 import { fmtTokens } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
-import { RailHeaderRow, RailLeadIcon, RailTrailActions } from './railRow';
+import { RailHeaderRow } from './railRow';
 import { Tip } from './Tip';
 
 /** 行条可见性（由 TopRails 调用，参与容器空壳守卫）。
@@ -69,14 +69,14 @@ export default function ContextOverflowRail({
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
-      <RailHeaderRow dismiss={{ label: t('ctxOverflowDismissHint'), onClick: () => dismiss(sessionId, signature) }}>
-        <RailLeadIcon tone="text-warn">
-          <TriangleAlert size={13} strokeWidth={2} />
-        </RailLeadIcon>
-        <span data-rail-title className="min-w-0 flex-1 truncate font-medium text-ink">
-          {t('ctxOverflowRail', { used: fmtTokens(used), size: fmtTokens(size) })}
-        </span>
-        <RailTrailActions>
+      <RailHeaderRow
+        icon={<TriangleAlert size={13} strokeWidth={2} />}
+        iconTone="text-warn"
+        title={t('ctxOverflowRail', { used: fmtTokens(used), size: fmtTokens(size) })}
+        titleFlex
+        trail="none"
+        actions={
+          <>
         {/* 两条出路都在行条上就地可达：换更大窗口的模型 / 压缩当前会话。
             已归档会话是只读态（输入/发送/回退冻结）：行条**不挂** TopRails 的
             pointer-events-none 包裹（那只盖住底栏），ModelPicker 自身也无归档门
@@ -105,8 +105,10 @@ export default function ContextOverflowRail({
               </button>
             </Tip>
           )}
-        </RailTrailActions>
-      </RailHeaderRow>
+          </>
+        }
+        dismiss={{ label: t('ctxOverflowDismissHint'), onClick: () => dismiss(sessionId, signature) }}
+      />
     </div>
   );
 }

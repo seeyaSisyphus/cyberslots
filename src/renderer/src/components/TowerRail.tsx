@@ -52,7 +52,7 @@ import { BrandSpinner } from './brand';
 import TowerGlyph from './TowerGlyph';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import DialogFrame, { COLUMN_DIALOG_WIDTH } from './DialogFrame';
-import { RailChevron, RailHeaderButton, RailHeaderRow, RailLeadIcon, RailMetrics, RailTrail } from './railRow';
+import { RailHeaderRow } from './railRow';
 import { Tip } from './Tip';
 
 const SUMMARY_TONE_CLASS: Record<TowerRailSummaryTone, string> = {
@@ -165,37 +165,31 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
-      <RailHeaderRow dismiss={{ label: t('towerRailDismissHint'), onClick: () => dismiss(sessionId, signature) }}>
-        <RailHeaderButton onClick={() => setOpen(!open)} expanded={open}>
-          <RailLeadIcon tone="text-accent">
-            <TowerGlyph size={12} />
-          </RailLeadIcon>
-          <span className="shrink-0 font-medium leading-[19px] text-ink">{t('towerRailTitle')}</span>
-          {snapshot?.base && (
+      <RailHeaderRow
+        icon={<TowerGlyph size={12} />}
+        iconTone="text-accent"
+        title={t('towerRailTitle')}
+        badge={
+          snapshot?.base ? (
             <span className="min-w-0 truncate self-center rounded-md border border-line bg-bg-input px-1.5 font-mono text-[10.5px] leading-[16px] text-ink-soft">
               {snapshot.base}
             </span>
-          )}
-          <span className="min-w-0 flex-1" />
-          {/* 收起态右侧态势（方案 A）：去 7 态彩球密码串，只出「阻塞预警 · 实时在跑 · 有效合并进度」，
-              与同组 PlanWidget / WorkflowRail / ChangesBar 对齐贯通。 */}
-          <RailMetrics className="font-sans text-[12px] text-ink-faint">
-            <span data-tower-rail-summary="1" className="leading-[19px]">
-              {view.summary.map((item, idx) => (
-                <Fragment key={item.kind}>
-                  {idx > 0 && <span className="text-ink-faint"> · </span>}
-                  <span className={SUMMARY_TONE_CLASS[item.tone]}>
-                    {formatTowerSummaryItem(item, t)}
-                  </span>
-                </Fragment>
-              ))}
-            </span>
-          </RailMetrics>
-          <RailTrail>
-            <RailChevron expanded={open} />
-          </RailTrail>
-        </RailHeaderButton>
-      </RailHeaderRow>
+          ) : undefined
+        }
+        onClick={() => setOpen(!open)}
+        expanded={open}
+        metrics={
+          <span data-tower-rail-summary="1" className="font-sans text-[12px] leading-[19px]">
+            {view.summary.map((item, idx) => (
+              <Fragment key={item.kind}>
+                {idx > 0 && <span className="text-ink-faint"> · </span>}
+                <span className={SUMMARY_TONE_CLASS[item.tone]}>{formatTowerSummaryItem(item, t)}</span>
+              </Fragment>
+            ))}
+          </span>
+        }
+        dismiss={{ label: t('towerRailDismissHint'), onClick: () => dismiss(sessionId, signature) }}
+      />
 
       <CollapsibleGroup expanded={open}>
         <div className="border-t border-line/60 px-3 pb-2.5 pt-2">

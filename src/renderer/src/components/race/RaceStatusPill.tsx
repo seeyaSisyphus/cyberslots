@@ -33,7 +33,7 @@ import { BrandSpinner } from '../brand';
 import { CollapsibleGroup } from '../CollapsibleGroup';
 import { EngineIcon } from '../EngineIcon';
 import { RaceHorse } from '../RaceHorse';
-import { RailChevron, RailHeaderButton, RailHeaderRow, RailLeadIcon, RailMetrics, RailRow, RailTrail, RailTrailActions } from '../railRow';
+import { RailHeaderRow, RailLeadIcon, RailRow, RailTrail } from '../railRow';
 import { Tip } from '../Tip';
 import { fmtElapsed } from '@shared/format';
 import ArtifactZoom from './ArtifactZoom';
@@ -518,51 +518,47 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
     <div className="border-b border-line bg-bg-panel/60">
       {/* 五槽网格统一（契约 542）：左起始 **唯一** 16px 类别图标槽（赛场马 + 状态字形相邻），
           尾标槽在最右缘放动作 + 折叠箭头 —— 与待办/变更/后台任务/塔逐像素贯通。 */}
-      <RailHeaderRow>
-        <RailHeaderButton onClick={() => setOpen(!open)} expanded={open}>
-          <RailLeadIcon tone="text-accent">
-            <RaceHorse size={13} />
-          </RailLeadIcon>
-          <span data-rail-title className="shrink-0 font-medium text-ink">{title}</span>
-          {/* 整场状态字形紧贴标题（进行中转轮 / 完赛冲线旗 / 异常圆点）：类别图标不被 loading 覆盖。 */}
+      <RailHeaderRow
+        icon={<RaceHorse size={13} />}
+        iconTone="text-accent"
+        title={title}
+        badge={
+          /* 整场状态字形紧贴标题（进行中转轮 / 完赛冲线旗 / 异常圆点）：类别图标不被 loading 覆盖。 */
           <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
             <PillToneIcon tone={tone} />
           </span>
+        }
+        summary={
           <Tip content={race.prompt} side="bottom">
-            <span className="min-w-0 max-w-[200px] truncate text-ink-soft">
-              {race.prompt}
-            </span>
+            <span className="min-w-0 max-w-[200px] truncate text-ink-soft">{race.prompt}</span>
           </Tip>
-          {/* 成员微缩 chip 列表：仅进行中阶段展示各角色微缩 chip */}
-          {!isDone && (
-            <span className="hidden sm:flex min-w-0 shrink items-center gap-1">
-              {memberRows.map((m) => (
-                <span
-                  key={m.role}
-                  className={`flex h-4 shrink-0 items-center gap-1 rounded border border-line bg-bg-input px-1 text-[9.5px] leading-none ${
-                    m.status === 'finished' || m.status === 'done'
-                      ? 'text-accent'
-                      : m.status === 'stopped'
-                        ? 'text-warn'
-                        : 'text-ink-soft'
-                  }`}
-                >
-                  <PillStatusIcon status={m.status} mode="mini" />
-                  {t(raceRoleShortKey(m.role))}
-                </span>
-              ))}
-            </span>
-          )}
-          <span className="min-w-0 flex-1" />
-          <RailMetrics className="text-[11px] text-ink-faint">
-            <span>{elapsed}</span>
-          </RailMetrics>
-        </RailHeaderButton>
-
-        {/* 尾标槽（右缘恒 R-32）：右侧动作（继续就地执行 / 去决策·去定稿·放行·去处理 开赛马页）
-            与折叠箭头同槽，使本行右缘与所有行条贯通。 */}
-        <RailTrailActions>
-          {shortActionKey ? (
+        }
+        onClick={() => setOpen(!open)}
+        expanded={open}
+        actions={
+          /* 行内动作簇（恒在指标列左侧）：成员微缩 chip 列表 + 主 CTA。 */
+          <>
+            {/* 成员微缩 chip 列表：仅进行中阶段展示各角色微缩 chip */}
+            {!isDone && memberRows.length > 0 && (
+              <span className="hidden min-w-0 shrink items-center gap-1 sm:flex">
+                {memberRows.map((m) => (
+                  <span
+                    key={m.role}
+                    className={`flex h-4 shrink-0 items-center gap-1 rounded border border-line bg-bg-input px-1 text-[9.5px] leading-none ${
+                      m.status === 'finished' || m.status === 'done'
+                        ? 'text-accent'
+                        : m.status === 'stopped'
+                          ? 'text-warn'
+                          : 'text-ink-soft'
+                    }`}
+                  >
+                    <PillStatusIcon status={m.status} mode="mini" />
+                    {t(raceRoleShortKey(m.role))}
+                  </span>
+                ))}
+              </span>
+            )}
+            {shortActionKey ? (
             <button
               type="button"
               onClick={handleShortAction}
@@ -583,10 +579,11 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                 <ArrowUpRight size={13} />
               </button>
             </Tip>
-          )}
-          <RailChevron expanded={open} />
-        </RailTrailActions>
-      </RailHeaderRow>
+            )}
+          </>
+        }
+        metrics={<span className="text-[11px] text-ink-faint">{elapsed}</span>}
+      />
 
       {/* 原地展开区：完赛显示产物清单与引用入口，进行中显示成员态势 */}
       <CollapsibleGroup expanded={open}>

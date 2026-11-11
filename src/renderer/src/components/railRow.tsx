@@ -8,11 +8,23 @@
  * 「指标列贴哪条线」三个决策被复制了 12 份，改一处漏十一处（2026-11-08 用户截图：
  * 同类数据逐行锯齿、箭头左右横跳、不可隐藏的行条右缘凸出 20px）。
  *
- * 把壳收成插槽原语后，**业务行条无法再写错几何**：
- *   · 行首只有 `RailLeadIcon` / `RailLeadSpacer`（恒 16px）——不存在「无图标行」异类；
- *   · 尾标只有 `RailTrail`（恒 16px）——箭头恒在右缘 `R-32`，展开行恒留空占位；
- *   · 指标只有 `RailMetrics`——右缘恒 `R-56`，主行与展开行的耗时/数量自然同一条垂线；
- *   · 隐藏槽由 `RailHeaderRow` 的 `dismiss` 承载——不传也**恒定占位 32px**。
+ * ## 与「自由 children 拼装」的分界（2026-11-11 审核收口）
+ *
+ * 第一版把壳做成了 `<RailHeaderRow>{自由 children}</RailHeaderRow>`：几何虽然收口，
+ * **结构仍可写歪** —— 实测已发生「尾标箭头被挪到按钮外，渲染成点不动的死图标」
+ * （CronRail / WorktreeMergeBar / RaceStatusPill）与「漏写 `data-rail-title`」
+ * （TowerRail）。原因很朴素：TypeScript 拦不住 ReactNode 里的东西。
+ *
+ * 故 `RailHeaderRow` 现在是**具名插槽**：`icon` / `title` 必填，`badge` / `summary` /
+ * `actions` / `metrics` / `trail` / `dismiss` 选填，DOM 顺序与点击绑定由本文件唯一固定：
+ *
+ * ```
+ * [① icon 16px] [② title] [badge] [summary flex-1] [actions] [③ metrics] | [④ trail 16px] [⑤ 隐藏槽]
+ * ```
+ *
+ * · ④ 尾标槽里的折叠箭头**恒为可点按钮**（`onClick` 与主行同源），不存在「死箭头」；
+ * · ③ 指标列右缘恒 `R-56`（④ 定宽 16 + gap 8 + ⑤ 32），调用方无法把它挤走；
+ * · `actions` 恒在 ③ 左侧，故行内动作也不会把耗时列推离垂线。
  *
  * 这与移动端 `mobile/src/components/RailRow.tsx` 是同一条架构（行壳唯一实现 +
  * 按压/隐藏口径收口），两端各自按自己的行高与槽宽实现，但都禁止在调用点手写几何。
@@ -34,7 +46,7 @@ import {
 } from './railLayout';
 import { Tip } from './Tip';
 
-/** ① 行首图标槽（16px）：主行放类别图标，展开行放状态/类别图标。 */
+/** ① 行首类别图标槽（16px）：主行放类别图标，展开行放状态/类别图标。 */
 export function RailLeadIcon({
   children,
   className = '',
@@ -60,21 +72,11 @@ export function RailLeadSpacer(): JSX.Element {
   return <span data-rail-lead="" className={RAIL_LEAD_SLOT} aria-hidden />;
 }
 
-/** ④ 尾标槽（16px 定宽）：主行放 `RailChevron`，展开行放空占位（`<RailTrail />`）。
+/** ④ 尾标槽（16px 定宽）：主行放折叠箭头，展开行放空占位（`<RailTrail />`）。
  *  定宽 + 恒在 `pr-8` 之前，是「指标列恒落 `R-56`」的充要条件 —— 主行与展开行同一条垂线。 */
 export function RailTrail({ children }: { children?: ReactNode }): JSX.Element {
   return (
     <span data-rail-trail="" className={RAIL_TRAIL_SLOT}>
-      {children}
-    </span>
-  );
-}
-
-/** ④ 行内动作簇（Goal 的暂停/编辑/删除、赛马 CTA、超窗的换模型/压缩）：
- *  右缘恒 `R-32`，与所有行条的折叠箭头同一条竖线。 */
-export function RailTrailActions({ children }: { children?: ReactNode }): JSX.Element {
-  return (
-    <span data-rail-trail-actions="" className={RAIL_TRAIL_ACTIONS}>
       {children}
     </span>
   );
@@ -100,20 +102,116 @@ export function RailMetrics({ children, className = '' }: { children?: ReactNode
   );
 }
 
-/** 行条主行外框：恒定 32px 隐藏槽 + 悬停浮现的隐藏按钮（不传 `dismiss` 也留位）。 */
-export function RailHeaderRow({
-  dismiss,
-  className = '',
-  children,
-}: {
-  /** 不传 = 该行条不允许手动隐藏，但**仍然保留 32px 槽位**（右缘与同类行条贯通）。 */
+export interface RailHeaderRowProps {
+  /** ① 类别图标（必填）：唯一 16px 行首槽，进行态只在外侧叠星轨（契约 49）。 */
+  icon: ReactNode;
+  /** ① 图标色。 */
+  iconTone?: string;
+  /** ① 图标槽追加类（如 `relative`，供绝对定位的星轨环绕）。 */
+  iconClassName?: string;
+  /** ① 图标槽附加 `data-*` 锚点。 */
+  iconAttrs?: Record<`data-${string}`, string>;
+  /** ② 标题（必填）：恒落在 `X=36px` 轴线，自动挂 `data-rail-title`。 */
+  title: ReactNode;
+  /** ② 标题是否为弹性区（长标题场景）：为真则自行 `flex-1 truncate`，不再渲染弹性留白。 */
+  titleFlex?: boolean;
+  /** ② 标题右侧紧邻的轻量角标（计数、分支名、状态字形等）。 */
+  badge?: ReactNode;
+  /** 弹性摘要（自动 `flex-1 truncate`），如后台任务的当前任务名。 */
+  summary?: ReactNode;
+  /** 行内小动作簇：恒在指标列**左侧**，故不会把指标列挤离 `R-56`。 */
+  actions?: ReactNode;
+  /** ③ 指标列（耗时 / 事件数 / 增删 / 进度）：右缘恒 `R-56`。 */
+  metrics?: ReactNode;
+  /** 主行点击（展开/收起，或开大窗）。传了才可点。 */
+  onClick?: () => void;
+  /** 传 boolean = 原地展开型行条（尾标箭头随之旋转）。 */
+  expanded?: boolean;
+  ariaLabel?: string;
+  disabled?: boolean;
+  /** ④ 尾标：`chevron`（默认，箭头本身也是可点按钮）/ `none`（无展开语义，仍留 16px 空槽）。 */
+  trail?: 'chevron' | 'none';
+  /** ⑤ 隐藏动作；**不传也恒定保留 32px 槽位**（右缘与同类行条贯通）。 */
   dismiss?: { label: string; onClick: () => void };
-  className?: string;
-  children: ReactNode;
-}): JSX.Element {
+}
+
+/** 行条主行：具名插槽 + 唯一固定 DOM 顺序 + 恒定 32px 隐藏槽（契约 542）。 */
+export function RailHeaderRow({
+  icon,
+  iconTone,
+  iconClassName,
+  iconAttrs,
+  title,
+  titleFlex = false,
+  badge,
+  summary,
+  actions,
+  metrics,
+  onClick,
+  expanded,
+  ariaLabel,
+  disabled,
+  trail = 'chevron',
+  dismiss,
+}: RailHeaderRowProps): JSX.Element {
+  const body = (
+    <>
+      <RailLeadIcon tone={iconTone} className={iconClassName} attrs={iconAttrs}>
+        {icon}
+      </RailLeadIcon>
+      <span
+        data-rail-title=""
+        data-rail-first-text=""
+        className={`${titleFlex ? 'min-w-0 flex-1 truncate' : 'shrink-0'} font-medium text-ink`}
+      >
+        {title}
+      </span>
+      {badge}
+      {summary != null && <span className="min-w-0 flex-1 truncate text-ink-faint">{summary}</span>}
+      {!titleFlex && summary == null && <span className="min-w-0 flex-1" />}
+      {actions != null && (
+        <span data-rail-trail-actions="" className={RAIL_TRAIL_ACTIONS}>
+          {actions}
+        </span>
+      )}
+      {metrics != null && <RailMetrics>{metrics}</RailMetrics>}
+    </>
+  );
+
   return (
-    <div data-rail-header="" className={`group ${RAIL_HEADER_ROW} ${className}`.trim()}>
-      {children}
+    <div data-rail-header="" className={`group ${RAIL_HEADER_ROW}`}>
+      {onClick ? (
+        <button
+          type="button"
+          onClick={onClick}
+          disabled={disabled}
+          aria-expanded={expanded}
+          aria-label={ariaLabel}
+          className={RAIL_HEADER_BTN}
+        >
+          {body}
+        </button>
+      ) : (
+        <div className={RAIL_HEADER_BTN}>{body}</div>
+      )}
+      <RailTrail>
+        {trail === 'chevron' &&
+          (onClick ? (
+            <button
+              type="button"
+              onClick={onClick}
+              disabled={disabled}
+              aria-expanded={expanded}
+              aria-label={ariaLabel}
+              data-rail-trail-toggle=""
+              className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-ink-faint transition hover:text-ink"
+            >
+              <RailChevron expanded={expanded} />
+            </button>
+          ) : (
+            <RailChevron expanded={expanded} />
+          ))}
+      </RailTrail>
       {dismiss && (
         <Tip content={dismiss.label}>
           <RailDismissButton
@@ -127,38 +225,6 @@ export function RailHeaderRow({
         </Tip>
       )}
     </div>
-  );
-}
-
-/** 主行可点区（整行展开/收起，或整行开大窗）：尾标与指标一律放在它内部。 */
-export function RailHeaderButton({
-  onClick,
-  expanded,
-  ariaLabel,
-  disabled,
-  children,
-}: {
-  onClick?: () => void;
-  /** 传它 = 原地展开型行条（同时驱动 `RailChevron` 的旋转）。 */
-  expanded?: boolean;
-  ariaLabel?: string;
-  disabled?: boolean;
-  children: ReactNode;
-}): JSX.Element {
-  if (!onClick) {
-    return <div className={RAIL_HEADER_BTN}>{children}</div>;
-  }
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      aria-expanded={expanded}
-      aria-label={ariaLabel}
-      className={RAIL_HEADER_BTN}
-    >
-      {children}
-    </button>
   );
 }
 

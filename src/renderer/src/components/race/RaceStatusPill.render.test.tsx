@@ -162,10 +162,13 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
 
     // 点击展开按钮
     const button = container.querySelector('button');
-    // 契约 542：折叠箭头统一在**行尾尾标槽**（不再挂行首），与待办/变更/后台任务同一条 R-32 线。
-    const trail = container.querySelector('[data-rail-trail-actions]') as HTMLElement;
-    expect(trail).not.toBeNull();
-    expect(trail.querySelector('.lucide-chevron-right')).not.toBeNull();
+    // 契约 542：折叠箭头统一在**行尾尾标槽**且本身是可点按钮（不再挂行首、也不是死图标）。
+    const trailToggle = container.querySelector('[data-rail-trail-toggle]') as HTMLButtonElement;
+    expect(trailToggle).not.toBeNull();
+    expect(trailToggle.tagName).toBe('BUTTON');
+    expect(trailToggle.querySelector('.lucide-chevron-right')).not.toBeNull();
+    // 行内 CTA / 导航按钮在指标列左侧的动作簇里
+    expect(container.querySelector('[data-rail-trail-actions]')).not.toBeNull();
     expect(button?.firstElementChild?.hasAttribute('data-rail-lead')).toBe(true);
     expect(button?.getAttribute('aria-expanded')).toBe('false');
     await act(async () => {

@@ -594,8 +594,6 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
               {elapsed}
             </span>
           )}
-          {/* 尾标箭头与其它行条同槽（20px、右缘 px-3）：展开态转 90°。 */}
-          <RailChevron expanded={open} />
         </RailRowButton>
         {/* 角色会话支持一键返回发起该赛马的宿主对话 */}
         {currentRole && race.parentSessionId && (
@@ -633,6 +631,9 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
         >
           <ArrowUpRight size={13} />
         </button>
+        {/* 折叠箭头恒为**最右侧尾标槽**（20px、右缘 px-3）：与待办/变更/后台任务同一条竖线。
+            行内动作（返回宿主 / 继续 / ↗）一律排在它左侧。 */}
+        <RailChevron expanded={open} />
       </RailRow>
 
       {/* 原地展开：使用 collapsible 机制 */}

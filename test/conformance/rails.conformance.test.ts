@@ -271,6 +271,7 @@ const DESKTOP_RAIL_FILES = [
   'src/renderer/src/components/PlanWidget.tsx',
   'src/renderer/src/components/ShadowGitRail.tsx',
   'src/renderer/src/components/BackgroundRail.tsx',
+  'src/renderer/src/components/QueuePanel.tsx',
   'src/renderer/src/components/Composer.tsx',
   'src/renderer/src/components/race/RaceStatusPill.tsx',
   'src/renderer/src/components/TowerRail.tsx',
@@ -283,20 +284,37 @@ const DESKTOP_RAIL_FILES = [
 const ROW_PRIMITIVES = 'src/renderer/src/components/railRow.tsx';
 const ROW_LAYOUT = 'src/renderer/src/components/railLayout.ts';
 const ROW_PRIMITIVE_IMPORT = /from\s+'(?:\.\.\/|\.\/)railRow'/;
+const COMPONENT_DIR = 'src/renderer/src/components/';
 
-/** 行壳里才允许出现的几何字面量：行条文件再写一次就是「第二套几何」。 */
+/**
+ * 行壳里才允许出现的几何字面量：行条文件再写一次就是「第二套几何」。
+ * 2026-11-11 审核补面：`pl-9 pr-8`（提示列必须走 `<RailHint>`）。
+ */
 const SHELL_LITERALS = [
   'pl-3 pr-8',
+  'pl-9 pr-8',
   'items-center gap-2 py-1.5',
   'absolute right-1 top-1/2',
   'h-4 w-4 shrink-0 items-center justify-center',
 ] as const;
 
 /**
- * 判据 A：每个桌面行条都必须经行壳原语（`./railRow`）。
+ * 行条文件禁止直接引的图标符号：折叠箭头只能由行壳渲染
+ * （`RailChevron` 出壳即「死箭头」风险），`ChevronRight/Down` 一律禁止。
  *
- * 只 `import` 不算接线 —— 必须真的渲染了 `<RailHeaderRow`。否则「行条自己手写壳」
- * 依旧合法，本次收口就白做了。
+ * 豁免两处，都是「非行条主行」的真实需要（显式决策，不是静默放行）：
+ *   · `WorkflowRail.tsx` —— 大窗顶栏的「‹ 1/7 ▾ ›」分页导航；
+ *   · `Composer.tsx` —— 巨型文件，含模型选择器 / 底栏菜单等下拉箭头（不在行条区）。
+ * 新增豁免必须改本表。
+ */
+const CHEVRON_ICON_ALLOW = new Set(['WorkflowRail.tsx', 'Composer.tsx']) as ReadonlySet<string>;
+
+/**
+ * 判据 A：每个桌面行条都必须经行壳原语渲染主行。
+ *
+ * 只 `import` 不算接线 —— 必须真的渲染了 `<RailHeaderRow`。行壳现在是**具名插槽**
+ * （`icon` / `title` 必填），故「漏写 data-rail-title」「把箭头挪到按钮外」在类型层
+ * 已不可表达；本判据只保证「用了壳」。
  */
 export function railShellViolations(files: Record<string, string>): string[] {
   const bad: string[] = [];
@@ -309,10 +327,10 @@ export function railShellViolations(files: Record<string, string>): string[] {
 }
 
 /**
- * 判据 B：几何字面量只许出现在行壳 / 常量真源里。
+ * 判据 B：几何字面量与折叠箭头只许出现在行壳 / 常量真源里。
  *
  * 这是「AI 以后忘了也不会歪」的核心：行条作者即使不知道契约，也**写不出**第二套
- * `pl-3 pr-8` / 隐藏槽锚点 / 16px 图标槽 —— 他手里没有那个字面量可抄。
+ * `pl-3 pr-8` / 隐藏槽锚点 / 16px 图标槽 / 自己的折叠箭头。
  */
 export function railGeometryLiteralViolations(files: Record<string, string>): string[] {
   const bad: string[] = [];
@@ -321,6 +339,12 @@ export function railGeometryLiteralViolations(files: Record<string, string>): st
     const code = stripComments(src);
     for (const literal of SHELL_LITERALS) {
       if (code.includes(literal)) bad.push(`${file}: 手写行条几何字面量 \`${literal}\`（应走 railRow 原语）`);
+    }
+    const name = file.split('/').pop() ?? file;
+    if (!CHEVRON_ICON_ALLOW.has(name)) {
+      if (/\bChevronRight\b/.test(code) || /\bChevronDown\b/.test(code) || /\bRailChevron\b/.test(code)) {
+        bad.push(`${file}: 行条内直接使用折叠箭头符号（必须由 <RailHeaderRow> 的尾标槽渲染）`);
+      }
     }
   }
   return bad;
@@ -345,13 +369,89 @@ export function railKindChipViolations(files: Record<string, string>): string[] 
   return bad;
 }
 
-/** 判据 D：登记表必须与行条文件集合一致（新增行条漏登记 → 红）。 */
+/**
+ * 判据 D：登记表字段必须被真实消费（2026-11-11 审核：四个字段此前零断言）。
+ *
+ * 逐字段钉住结构事实：
+ *   · `headerRows` —— 文件里 `<RailHeaderRow` 的**精确次数**（同文件两个行条 → 2，
+ *     删掉其中一个立刻红）；
+ *   · `interactive` —— 至少一个主行传了 `onClick`；
+ *   · `subRows` —— 至少渲染一个 `<RailRow`；
+ *   · `dismissible` —— 至少一个主行传了 `dismiss={{`；
+ *   · `trail` —— `chevron` 全行有箭头 / `none` 全无 / `mixed` 两种并存。
+ */
+export function registryFieldViolations(
+  specs: RailAlignmentSpec[],
+  files: Record<string, string>,
+): string[] {
+  const bad: string[] = [];
+  for (const spec of specs) {
+    const rel = `${COMPONENT_DIR}${spec.file}`;
+    const src = files[rel];
+    if (src === undefined) {
+      bad.push(`${rel}: 文件不存在`);
+      continue;
+    }
+    const code = stripComments(src).replace(/^import\b[\s\S]*?;$/gm, ' ');
+    const rows = code.split('<RailHeaderRow').length - 1;
+    if (rows !== spec.headerRows) {
+      bad.push(`${rel}: <RailHeaderRow> 应出现 ${spec.headerRows} 次，实际 ${rows}`);
+    }
+    if (spec.interactive && !/\bonClick=\{/.test(code)) {
+      bad.push(`${rel}: 登记为可交互，但没有主行传 onClick`);
+    }
+    if (spec.subRows && !code.includes('<RailRow')) bad.push(`${rel}: 登记有展开行，但未渲染 <RailRow`);
+    if (spec.dismissible && !/\bdismiss=\{/.test(code)) {
+      bad.push(`${rel}: 登记可隐藏，但没有主行传 dismiss`);
+    }
+    const noTrail = (code.match(/trail="none"/g) ?? []).length;
+    if (spec.trail === 'chevron' && noTrail > 0) bad.push(`${rel}: 登记每行有折叠箭头，但存在 trail="none"`);
+    if (spec.trail === 'none' && noTrail !== rows) bad.push(`${rel}: 登记无折叠箭头，但存在默认尾标`);
+    if (spec.trail === 'mixed' && (noTrail === 0 || noTrail >= rows)) {
+      bad.push(`${rel}: 登记为混合尾标，但实测全有或全无`);
+    }
+  }
+  return bad;
+}
+
+/** 判据 E：登记表 ↔ 行条文件集合一致（新增行条漏登记 → 红）。 */
 export function registryCoverageViolations(registered: string[], files: string[]): string[] {
   const bad: string[] = [];
   const reg = new Set(registered);
   for (const f of files) if (!reg.has(f)) bad.push(`${f}: 未在 DESKTOP_RAIL_ALIGNMENT 登记`);
   for (const f of reg) if (!files.includes(f)) bad.push(`${f}: 登记了但不在行条文件集合里`);
   return bad;
+}
+
+/**
+ * 判据 F：从 `Composer.tsx` 的 `railSlots` 注册表反查**真正被挂载的行条组件**。
+ *
+ * 上一版只反查「已经 import './railRow' 的文件」，于是新增一个纯手写
+ * `<div className="px-3">` 的行条并挂进 railSlots 时，门禁全绿放行（审核指出的双向盲区）。
+ * 现在改成从行条栈注册表正向推导：`slot('id', cond && <Foo />)` → `Foo` → 其 import
+ * 路径（或同文件内定义的组件）→ 文件必须是登记文件。
+ */
+export function mountedRailFiles(src: string): string[] {
+  const start = src.indexOf('const railSlots: RailSlot[] = [');
+  if (start < 0) return [];
+  const end = src.indexOf('\n  ];', start);
+  const body = src.slice(start, end < 0 ? undefined : end);
+  const names = new Set([...body.matchAll(/<([A-Z][A-Za-z0-9_]*)/g)].map((m) => m[1]!));
+  const imports = [...src.matchAll(/import\s+([^;']+?)\s+from\s+'([^']+)';/g)].map((m) => ({
+    clause: m[1]!,
+    path: m[2]!,
+  }));
+  const out: string[] = [];
+  for (const name of names) {
+    if (new RegExp(`(?:^|\\n)(?:export )?(?:default )?function ${name}\\b`).test(src)) {
+      out.push('Composer.tsx');
+      continue;
+    }
+    const imp = imports.find((i) => new RegExp(`\\b${name}\\b`).test(i.clause) && i.path.startsWith('./'));
+    if (!imp) continue;
+    out.push(`${imp.path.replace(/^\.\//, '')}.tsx`);
+  }
+  return [...new Set(out)].sort();
 }
 
 /** 扫描 components 下所有 import 行壳原语的组件：必须已在注册表登记。 */
@@ -365,7 +465,7 @@ export function unregisteredRailImporters(root = ROOT): string[] {
     }
     return out;
   };
-  const registered = new Set(DESKTOP_RAIL_ALIGNMENT.map((s) => `src/renderer/src/components/${s.file}`));
+  const registered = new Set(DESKTOP_RAIL_ALIGNMENT.map((s) => `${COMPONENT_DIR}${s.file}`));
   return walk(dir).filter((f) => {
     if (f === ROW_PRIMITIVES) return false;
     if (registered.has(f)) return false;
@@ -379,7 +479,7 @@ describe('rails.conformance · 桌面行条五槽同轴（契约 256 / 441 / 542
     expect(railShellViolations(files)).toEqual([]);
   });
 
-  it('行条文件不再手写行条几何字面量（pl-3 pr-8 / 隐藏槽锚点 / 16px 图标槽）', () => {
+  it('行条文件不再手写几何字面量，也不自己造折叠箭头', () => {
     const files = Object.fromEntries([...DESKTOP_RAIL_FILES, ROW_PRIMITIVES, ROW_LAYOUT].map((f) => [f, read(f)]));
     expect(railGeometryLiteralViolations(files)).toEqual([]);
     // 真源侧必须仍然持有这些字面量，否则上面的「不在行条里」是假绿。
@@ -387,6 +487,7 @@ describe('rails.conformance · 桌面行条五槽同轴（契约 256 / 441 / 542
     expect(shell).toContain('export function RailHeaderRow');
     expect(shell).toContain('export function RailRow');
     expect(read(ROW_LAYOUT)).toContain("'relative flex items-center gap-2 py-1.5 pl-3 pr-8'");
+    expect(read(ROW_LAYOUT)).toContain("'pl-9 pr-8'");
   });
 
   it('类别 chip 不得复用 disabled 灰底（rounded-full bg-bg-active）', () => {
@@ -394,11 +495,21 @@ describe('rails.conformance · 桌面行条五槽同轴（契约 256 / 441 / 542
     expect(railKindChipViolations(files)).toEqual([]);
   });
 
-  it('反例自检：只留 import / 手写几何 / 灰底 chip 都必须红', () => {
+  it('登记表每个字段都被真实消费（headerRows / interactive / subRows / dismissible / trail）', () => {
+    const files = Object.fromEntries(DESKTOP_RAIL_FILES.map((f) => [f, read(f)]));
+    expect(registryFieldViolations(DESKTOP_RAIL_ALIGNMENT, files)).toEqual([]);
+  });
+
+  it('railSlots 实际挂载的行条文件 === 登记集合（新增行条漏登记会红）', () => {
+    const mounted = mountedRailFiles(read('src/renderer/src/components/Composer.tsx'));
+    expect(mounted.length).toBeGreaterThanOrEqual(DESKTOP_RAIL_ALIGNMENT.length);
+    const registered = DESKTOP_RAIL_ALIGNMENT.map((s) => s.file).sort();
+    for (const f of mounted) expect(registered, `挂载了未登记的行条：${f}`).toContain(f);
+  });
+
+  it('反例自检：只留 import / 手写几何 / 自造箭头 / 灰底 chip / 字段撒谎都必须红', () => {
     const base = read('src/renderer/src/components/ChangesBar.tsx');
-    expect(
-      railShellViolations({ 'src/renderer/src/components/X.tsx': 'export const a = 1;' }).length,
-    ).toBeGreaterThan(0);
+    expect(railShellViolations({ 'src/renderer/src/components/X.tsx': 'export const a = 1;' }).length).toBeGreaterThan(0);
     const importOnly = "import { RailHeaderRow } from './railRow';\nexport const x = 1;\n";
     expect(railShellViolations({ 'src/renderer/src/components/X.tsx': importOnly }).length).toBeGreaterThan(0);
     expect(
@@ -410,14 +521,58 @@ describe('rails.conformance · 桌面行条五槽同轴（契约 256 / 441 / 542
       }).length,
     ).toBeGreaterThan(0);
     expect(
+      railGeometryLiteralViolations({
+        'src/renderer/src/components/X.tsx': "<div className='pl-9 pr-8' />",
+      }).length,
+    ).toBeGreaterThan(0);
+    expect(
+      railGeometryLiteralViolations({
+        'src/renderer/src/components/X.tsx': "import { ChevronRight } from 'lucide-react';",
+      }).length,
+    ).toBeGreaterThan(0);
+    expect(
       railKindChipViolations({
         'src/renderer/src/components/X.tsx': '<span className="rounded-full bg-bg-active px-1.5 text-[10px] text-ink-faint" />',
       }).length,
     ).toBeGreaterThan(0);
     expect(registryCoverageViolations(['a.tsx'], ['a.tsx', 'b.tsx']).length).toBeGreaterThan(0);
+
+    // 字段撒谎：把 headerRows 改成 2 必须红
+    const files = Object.fromEntries(DESKTOP_RAIL_FILES.map((f) => [f, read(f)]));
+    expect(
+      registryFieldViolations(
+        DESKTOP_RAIL_ALIGNMENT.map((s) =>
+          s.file === 'ChangesBar.tsx' ? { ...s, headerRows: 2 } : s,
+        ),
+        files,
+      ).length,
+    ).toBeGreaterThan(0);
+    // 字段撒谎：把 dismissible 改成 true 必须红
+    expect(
+      registryFieldViolations(
+        DESKTOP_RAIL_ALIGNMENT.map((s) =>
+          s.file === 'CronRail.tsx' ? { ...s, dismissible: true } : s,
+        ),
+        files,
+      ).length,
+    ).toBeGreaterThan(0);
   });
 
-  it('所有 import 行壳原语的组件必须登记（新增行条漏登记会红）', () => {
+  it('mountedRailFiles 能从注册表正向推导（盲区回归锚点）', () => {
+    const fake = [
+      'const railSlots: RailSlot[] = [',
+      "  slot('a', cond && <ChangesBar x={1} />),",
+      "  slot('b', cond && <PlanWidget />),",
+      '];',
+      "import ChangesBar from './ChangesBar';",
+      "import PlanWidget from './PlanWidget';",
+      'function LocalRail(): JSX.Element { return <div />; }',
+    ].join('\n');
+    expect(mountedRailFiles(fake)).toEqual(['ChangesBar.tsx', 'PlanWidget.tsx']);
+    expect(mountedRailFiles('const x = 1;')).toEqual([]);
+  });
+
+  it('所有 import 行壳原语的组件必须登记', () => {
     expect(unregisteredRailImporters()).toEqual([]);
   });
 
@@ -425,7 +580,16 @@ describe('rails.conformance · 桌面行条五槽同轴（契约 256 / 441 / 542
     expect(
       registryCoverageViolations(
         DESKTOP_RAIL_ALIGNMENT.map((s) => s.file),
-        DESKTOP_RAIL_FILES.map((f) => f.replace('src/renderer/src/components/', '')),
+        DESKTOP_RAIL_FILES.map((f) => f.replace(COMPONENT_DIR, '')),
+      ),
+    ).toEqual([]);
+  });
+
+  it('桌面类别图标同样不被 loading 覆盖（WorktreeMergeBar 星轨，契约 49）', () => {
+    expect(
+      orbitIconViolations(
+        { 'src/renderer/src/components/WorktreeMergeBar.tsx': read('src/renderer/src/components/WorktreeMergeBar.tsx') },
+        'AgentOrbitRing',
       ),
     ).toEqual([]);
   });

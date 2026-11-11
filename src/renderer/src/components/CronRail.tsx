@@ -22,7 +22,7 @@ import { BrandSpinner } from './brand';
 import { ENGINE_LABELS } from './EngineIcon';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { cronTaskHasNoSchedule, describeCrons, describeOnce } from '@shared/cronFmt';
-import { RailChevron, RailHeaderButton, RailHeaderRow, RailLeadIcon, RailMetrics, RailRow, RailTrail, RailTrailActions } from './railRow';
+import { RailHeaderRow, RailHint, RailLeadIcon, RailMetrics, RailRow, RailTrail } from './railRow';
 
 export interface CronRailView {
   /** 源会话（fork / 切引擎前的父会话）。 */
@@ -88,30 +88,22 @@ export default function CronRail({ sessionId }: { sessionId: string }): JSX.Elem
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
-      <RailHeaderRow>
-        <RailHeaderButton onClick={() => setOpen((v) => !v)} expanded={open}>
-          <RailLeadIcon tone="text-accent">
-            <CalendarClock size={13} strokeWidth={2} />
-          </RailLeadIcon>
-          <span data-rail-title className="shrink-0 text-[12px] font-medium leading-[19px] text-ink">
-            {t('cronRailTitle', { n: view.tasks.length })}
-          </span>
-          <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink-faint">
-            {view.tasks.map((x) => x.name).join(' · ')}
-          </span>
-        </RailHeaderButton>
-        <RailTrailActions>
+      <RailHeaderRow
+        icon={<CalendarClock size={13} strokeWidth={2} />}
+        iconTone="text-accent"
+        title={t('cronRailTitle', { n: view.tasks.length })}
+        summary={view.tasks.map((x) => x.name).join(' · ')}
+        onClick={() => setOpen((v) => !v)}
+        expanded={open}
+        actions={
           <button
             onClick={() => setOpen((v) => !v)}
             className="rounded-md px-1.5 text-[12px] font-medium leading-[19px] text-accent transition hover:bg-bg-active"
           >
             {open ? t('cronRailCollapse') : t('cronRailAct')}
           </button>
-        </RailTrailActions>
-        <RailTrail>
-          <RailChevron expanded={open} />
-        </RailTrail>
-      </RailHeaderRow>
+        }
+      />
 
       <CollapsibleGroup expanded={open}>
         <div className="pb-2">
@@ -152,7 +144,7 @@ export default function CronRail({ sessionId }: { sessionId: string }): JSX.Elem
             })}
           </div>
 
-          <div className="mt-1.5 flex flex-wrap items-center justify-end gap-1.5 pl-9 pr-8">
+          <RailHint className="mt-1.5 flex flex-wrap items-center justify-end gap-1.5">
             {notice && <span className="mr-auto text-[11px] leading-[19px] text-warn">{notice}</span>}
             <button
               onClick={() => void act('keep')}
@@ -177,13 +169,13 @@ export default function CronRail({ sessionId }: { sessionId: string }): JSX.Elem
               {busy === 'move' && <BrandSpinner size={12} color="#fff" className="self-center" />}
               {t('cronRailMove')}
             </button>
-          </div>
+          </RailHint>
 
           {(copyBlocked || engineHint) && (
-            <div className="mt-1 space-y-0.5 pl-9 pr-8 text-right text-[11px] leading-[16px] text-ink-faint">
+            <RailHint className="mt-1 space-y-0.5 text-right text-[11px] leading-[16px] text-ink-faint">
               {copyBlocked && <div>{t('cronRailCopyBlocked')}</div>}
               {engineHint && <div>{engineHint}</div>}
-            </div>
+            </RailHint>
           )}
         </div>
       </CollapsibleGroup>

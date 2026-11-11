@@ -34,7 +34,7 @@ import {
   type WorkflowStatusTone,
 } from '@shared/workflowStatus';
 import { WorkflowCard } from './MessageItem';
-import { RailChevron, RailHeaderButton, RailHeaderRow, RailLeadIcon, RailMetrics, RailTrail } from './railRow';
+import { RailHeaderRow } from './railRow';
 
 /** zustand selector 稳定引用（避免 `?? []` 每次新建导致多余重渲染）。 */
 const NO_MESSAGES: UnifiedMessage[] = [];
@@ -140,6 +140,38 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
       {/* 隐藏槽恒定占位（契约 441）：进行中的工作流不可关（`dismissible === false`），
           但 32px 槽位仍必须留着，否则整条行条的右缘比同类行条向外凸出 20px。 */}
       <RailHeaderRow
+        icon={
+          <>
+            <Infinity size={13} strokeWidth={2.2} className={TONE_ICON_CLASS[railTone]} />
+            {railTone === 'running' && (
+              <AgentOrbitRing size={24} radius={10} starSizes={[1.9, 1.5, 1.2]} strokeWidth={0.55} dashArray="1 2" />
+            )}
+          </>
+        }
+        iconClassName="relative"
+        iconAttrs={{ 'data-workflow-rail-icon': '1' }}
+        title={currentWorkflow.name}
+        titleFlex
+        badge={
+          state.allWorkflows.length > 1 ? (
+            <span className="shrink-0 text-[11px] text-ink-faint tabular-nums font-normal">
+              ({state.allWorkflows.length})
+            </span>
+          ) : undefined
+        }
+        onClick={() => {
+          setShowListOverview(false);
+          setModalOpen(true);
+        }}
+        ariaLabel="workflow-status"
+        metrics={
+          <span data-workflow-rail-count="1" className="flex items-center gap-1.5 text-[11.5px]">
+            {railTone === 'done' && <span className="text-success font-sans">✓</span>}
+            <span className={TONE_TEXT_CLASS[railTone]}>
+              {currentWorkflow.agentsDone}/{currentWorkflow.agentsTotal}
+            </span>
+          </span>
+        }
         dismiss={
           dismissible && !modalOpen
             ? {
@@ -148,51 +180,7 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
               }
             : undefined
         }
-      >
-        <RailHeaderButton
-          onClick={() => {
-            setShowListOverview(false);
-            setModalOpen(true);
-          }}
-          ariaLabel="workflow-status"
-        >
-          {/* 左侧 16px 居中图标槽：专属 Infinity 莫比乌斯环**恒在**；进行态只在外侧叠星芒环绕（契约 49）。 */}
-          <RailLeadIcon className="relative" attrs={{ 'data-workflow-rail-icon': '1' }}>
-            <Infinity size={13} strokeWidth={2.2} className={TONE_ICON_CLASS[railTone]} />
-            {railTone === 'running' && (
-              <AgentOrbitRing size={24} radius={10} starSizes={[1.9, 1.5, 1.2]} strokeWidth={0.55} dashArray="1 2" />
-            )}
-          </RailLeadIcon>
-
-          {/* 名字区：充足空间，超长自动截断 */}
-          <span data-rail-title className="min-w-0 truncate font-medium text-ink">
-            {currentWorkflow.name}
-          </span>
-
-          {/* 多工作流轻量角标 */}
-          {state.allWorkflows.length > 1 && (
-            <span className="shrink-0 text-[11px] text-ink-faint tabular-nums font-normal">
-              ({state.allWorkflows.length})
-            </span>
-          )}
-
-          {/* 弹性留白 */}
-          <span className="min-w-0 flex-1" />
-
-          {/* 右侧核心态势数据（指标列右缘恒 R-56，与主行/展开行的耗时同一条垂线） */}
-          <RailMetrics className="text-[11.5px]">
-            <span data-workflow-rail-count="1" className="flex items-center gap-1.5">
-              {railTone === 'done' && <span className="text-success font-sans">✓</span>}
-              <span className={TONE_TEXT_CLASS[railTone]}>
-                {currentWorkflow.agentsDone}/{currentWorkflow.agentsTotal}
-              </span>
-            </span>
-          </RailMetrics>
-          <RailTrail>
-            <RailChevron />
-          </RailTrail>
-        </RailHeaderButton>
-      </RailHeaderRow>
+      />
 
       {/* 沉浸式工作流全景大窗（契约 293 大弹窗 HUD 范式） */}
       {modalOpen && (

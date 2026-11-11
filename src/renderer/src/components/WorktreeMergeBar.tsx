@@ -18,8 +18,8 @@ import type { WorktreeMergePrecheck } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
-import { BrandSpinner } from './brand';
-import { RailChevron, RailHeaderButton, RailHeaderRow, RailLeadIcon, RailTrail, RailTrailActions } from './railRow';
+import { AgentOrbitRing } from './AgentOrbitRing';
+import { RailHeaderRow } from './railRow';
 
 export const BUSY_STATUSES = new Set(['running', 'awaiting', 'starting']);
 
@@ -104,30 +104,27 @@ export default function WorktreeMergeBar({
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
-      <RailHeaderRow>
-        <RailHeaderButton onClick={open}>
-          <RailLeadIcon tone={mergeInProgress ? 'text-warn' : 'text-ink-faint'}>
-            {busy ? <BrandSpinner size={13} color="var(--accent)" /> : <GitMerge size={13} />}
-          </RailLeadIcon>
-          <span
-            data-rail-title
-            className={`min-w-0 flex-1 truncate font-medium leading-[19px] ${mergeInProgress ? 'text-warn' : 'text-ink'}`}
-          >
-            {label}
-          </span>
-        </RailHeaderButton>
-        <RailTrailActions>
+      <RailHeaderRow
+        icon={
+          <>
+            <GitMerge size={13} className={mergeInProgress ? 'text-warn' : undefined} />
+            {busy && <AgentOrbitRing size={24} radius={10} starSizes={[1.9, 1.5, 1.2]} strokeWidth={0.55} dashArray="1 2" />}
+          </>
+        }
+        iconClassName="relative"
+        iconTone={mergeInProgress ? 'text-warn' : 'text-ink-faint'}
+        title={label}
+        titleFlex
+        onClick={open}
+        actions={
           <button
             onClick={open}
             className="rounded-md px-1.5 text-[12px] font-medium leading-[19px] text-accent transition hover:bg-bg-active"
           >
             {t('worktreeMergeTitle')}
           </button>
-        </RailTrailActions>
-        <RailTrail>
-          <RailChevron />
-        </RailTrail>
-      </RailHeaderRow>
+        }
+      />
     </div>
   );
 }
