@@ -555,6 +555,18 @@
       "owner": [
         "src/renderer/src/components/TerminalPanel.tsx"
       ]
+    },
+    "548": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/Sidebar.narrow.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/styles/index.css",
+        "src/renderer/src/components/Sidebar.tsx",
+        "src/renderer/src/components/sidebar/SidebarGroups.tsx",
+        "src/renderer/src/components/sidebar/SessionRow.tsx"
+      ]
     }
   }
 }

@@ -442,7 +442,7 @@ export function SessionRow({
   return (
     <div
       data-session-id={meta.id}
-      className="relative flex w-full"
+      className="relative flex w-full min-w-0"
     >
       {/* 树形分支导轨引线（祖先贯穿轴线 + 拐弯接入引线，始终在暗底独立绘制，绝不被卡片高亮覆盖） */}
       {railLines && railLines.length > 0 && <SessionBranchRail lines={railLines} />}
@@ -701,6 +701,9 @@ export function RowIndicator({ meta, raceHint, dispatching }: {
   const t = useT();
   // 引擎后台任务计数快照（回合收尾后仍存活/待接续的后台任务）。
   const bgPending = useChatStore((s) => s.ui[meta.id]?.bgPending);
+  /** 后台任务仍在跑（回合已收尾、引擎侧工作没结束）。与总控台 `bgRunning`、手机端
+   *  `useBackgroundRunningIds` 同一判据（`alive + pending > 0`）。 */
+  const bgRunning = bgPending !== undefined && bgPending.alive + bgPending.pending > 0;
   // 定宽 17px 居中插槽：与右侧悬浮归档按钮（13px 图标 + p-0.5 = 17px）中线绝对重合（x=8.5px），
   // 确保未读金点/被打断琥珀点与上下行的 loading 三星/报错叹号/归档按钮中线绝对贯通对齐。
   const slot = (node: JSX.Element): JSX.Element => (
@@ -714,6 +717,16 @@ export function RowIndicator({ meta, raceHint, dispatching }: {
     case 'running':
       return slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />);
     case 'starting':
+      // 引擎预热本身不算对话在途（见上），但**后台任务仍在跑**时它属于「有活在跑」：
+      // 与总控台 / 手机端同口径显示进行中。缺这一支时，后台任务把引擎从 idle 拉回
+      // starting 的那段时间，侧栏行会退回相对时间、看起来像已收尾（2026-11-11 实测：
+      // 总控台「执行中」而侧栏无 loading）。
+      if (bgRunning)
+        return (
+          <Tip content={t('statusBgRunning')}>
+            {slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />)}
+          </Tip>
+        );
       return <span className="text-right text-[10px] tabular-nums text-ink-faint whitespace-nowrap">{timeAgo(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}</span>;
     case 'awaiting':
       // 黄色醒目 — 需要用户行动（授权/回答），不能淹没在灰色里。
@@ -735,7 +748,7 @@ export function RowIndicator({ meta, raceHint, dispatching }: {
         );
       // 后台任务运行中（回合已收尾）：进行中语义用品牌三星，
       // 与总控台 SessionCard 同表达。
-      if (bgPending && bgPending.alive + bgPending.pending > 0)
+      if (bgRunning)
         return (
           <Tip content={t('statusBgRunning')}>
             {slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />)}

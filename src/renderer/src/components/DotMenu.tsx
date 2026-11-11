@@ -105,7 +105,7 @@ export default function DotMenu({
     };
   };
   return (
-    <div className="relative">
+    <div className="relative shrink-0">
       <button
         ref={btnRef}
         onClick={(e) => {

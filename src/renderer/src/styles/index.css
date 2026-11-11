@@ -1578,6 +1578,10 @@ input[type='number']::-webkit-inner-spin-button {
   display: grid;
   grid-template-rows: 0fr;
   transition: grid-template-rows 240ms cubic-bezier(0.32, 0.72, 0, 1);
+  /* Grid 容器与 item 默认 min-width: auto；必须设 min-width: 0，
+     否则内部单行 nowrap 文字（如会话标题 truncate）会按 min-content
+     把折叠容器直接撑破侧栏宽度，导致窄侧栏下行尾 loading 与 project 操作被挤出视口。 */
+  min-width: 0;
 }
 
 .group-collapse.expanded {
@@ -1586,6 +1590,7 @@ input[type='number']::-webkit-inner-spin-button {
 
 .group-collapse > .group-collapse-inner {
   min-height: 0;
+  min-width: 0;
   overflow: clip;
   /* grid-template-rows 过渡触发 layout（非 compositor 属性），contain 隔离
      重排范围——内层子树的 layout 变化不向外层冒泡，减少每帧重排开销。 */

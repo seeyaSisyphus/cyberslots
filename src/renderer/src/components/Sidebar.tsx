@@ -248,7 +248,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
         <div className="relative min-h-0 flex-1">
           <nav
             ref={listFade.ref}
-            className="absolute inset-0 scroll-quiet overflow-y-auto px-2 pb-2"
+            className="absolute inset-0 scroll-quiet overflow-y-auto overflow-x-hidden px-2 pb-2"
           >
             {displayGroups.pinned.length > 0 && (
               <>

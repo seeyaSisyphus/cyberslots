@@ -162,7 +162,7 @@ export function EnginePick({
   };
   const widthCls = worktreeTarget ? 'w-52' : multiRootBadge ? 'w-44' : 'w-36';
   return (
-    <div className="relative">
+    <div className="relative shrink-0">
       <Tip content={title}>
         <button
           ref={btnRef}
@@ -423,7 +423,7 @@ export function GearMenu(): JSX.Element {
   const { menuOpen, leaving } = useMenuAnimation(open);
 
   return (
-    <div className="relative">
+    <div className="relative shrink-0">
       <Tip content={hasCompatIssues ? `${t('settings')}${t('compatNewEntries')}` : t('settings')} side="bottom">
         <button
           ref={btnRef}
