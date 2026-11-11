@@ -546,6 +546,15 @@
         "src/main/remote/remoteFs.ts",
         "src/main/remote/rpcHandler.ts"
       ]
+    },
+    "547": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/TerminalPanel.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/components/TerminalPanel.tsx"
+      ]
     }
   }
 }

@@ -3,13 +3,12 @@
  *
  * 按终端 tab id 建 / 复用后端 PTY（cwd = 选定的工作区根目录）；支持多实例，
  * 非活动 tab 用 hidden 隐藏（xterm 实例保活，切回时滚动缓冲不丢）。
- * fit addon 随面板宽高自适应并把尺寸同步给 PTY。标题与关闭按钮由
- * RightDock 的统一 tab 栏接管，本组件只渲染终端本体。
+ * 尺寸自适应精准扣除父容器 padding 与滚动条安全间隙（防最右侧文字与垂直滚动条重叠），
+ * 并把尺寸同步给 PTY。标题与关闭按钮由 RightDock 的统一 tab 栏接管，本组件只渲染终端本体。
  */
 
 import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
-import { FitAddon } from '@xterm/addon-fit';
 import { MessageSquarePlus } from 'lucide-react';
 import '@xterm/xterm/css/xterm.css';
 
@@ -25,8 +24,18 @@ interface SelBtnState {
   lines: number;
 }
 
+/**
+ * 滚动条与文字右缘安全间隙（px）：
+ * xterm 的 .xterm-viewport 滚动条浮在容器右边缘（样式定义宽 4px，交互热区约 8px）。
+ * 官方 FitAddon 未扣除宿主容器 padding 且未预留滚动条槽位，导致最右列文字（尤其全角中文字符）
+ * 与垂直滚动条像素重合。
+ * 预留 14px 安全余量（约等于 1 个全角字符或 1.5~2 个半角字符宽 + 滚动条宽度），
+ * 确保终端内容在右侧滚动条出现时依然留有舒适呼吸间距，绝不压字。
+ */
+export const TERMINAL_SCROLLBAR_GUTTER = 14;
+
 /** 从 xterm 内部渲染尺寸读单元格 CSS 像素（canvas 兜底，避免内部字段漂移时崩）。 */
-function readCellSize(term: Terminal): { w: number; h: number } | null {
+export function readCellSize(term: Terminal): { w: number; h: number } | null {
   const el = term.element;
   if (!el) return null;
   const core = (term as unknown as { _core?: { _renderService?: { dimensions?: { css?: { cell?: { width?: number; height?: number } } } } } })._core;
@@ -38,6 +47,58 @@ function readCellSize(term: Terminal): { w: number; h: number } | null {
     if (r.width > 0 && r.height > 0) return { w: r.width / term.cols, h: r.height / term.rows };
   }
   return null;
+}
+
+/** 计算适配容器尺寸的终端行列数（精准扣除父容器 padding 与滚动条安全间隙）。 */
+export function calculateTerminalDimensions(
+  term: Terminal,
+  host: HTMLElement,
+  scrollbarGutter = TERMINAL_SCROLLBAR_GUTTER,
+): { cols: number; rows: number } | null {
+  const el = term.element;
+  if (!el || !host) return null;
+  const cell = readCellSize(term);
+  if (!cell || cell.w <= 0 || cell.h <= 0) return null;
+
+  const style = window.getComputedStyle(host);
+  const padLeft = parseFloat(style.paddingLeft) || 0;
+  const padRight = parseFloat(style.paddingRight) || 0;
+  const padTop = parseFloat(style.paddingTop) || 0;
+  const padBottom = parseFloat(style.paddingBottom) || 0;
+
+  const rect = host.getBoundingClientRect();
+  const rawW = rect.width > 0 ? rect.width : host.clientWidth;
+  const rawH = rect.height > 0 ? rect.height : host.clientHeight;
+
+  // 宿主提供给终端内容区的物理可用宽高
+  const availW = Math.max(0, rawW - padLeft - padRight);
+  const availH = Math.max(0, rawH - padTop - padBottom);
+  if (availW <= 0 || availH <= 0) return null;
+
+  // 扣除滚动条安全间距，杜绝文字右缘与滚动条发生像素级重叠
+  const contentW = Math.max(0, availW - scrollbarGutter);
+
+  const cols = Math.max(2, Math.floor(contentW / cell.w));
+  const rows = Math.max(1, Math.floor(availH / cell.h));
+
+  return { cols, rows };
+}
+
+/** 调整终端尺寸（尺寸有变时清屏重排并同步至终端）。 */
+export function fitTerminal(
+  term: Terminal,
+  host: HTMLElement,
+  scrollbarGutter = TERMINAL_SCROLLBAR_GUTTER,
+): { cols: number; rows: number } | null {
+  const dims = calculateTerminalDimensions(term, host, scrollbarGutter);
+  if (!dims) return null;
+
+  if (term.cols !== dims.cols || term.rows !== dims.rows) {
+    const core = (term as unknown as { _core?: { _renderService?: { clear?: () => void } } })._core;
+    core?._renderService?.clear?.();
+    term.resize(dims.cols, dims.rows);
+  }
+  return dims;
 }
 
 /** 与应用配色对齐的终端主题（读 CSS 变量，明暗自动跟随）。
@@ -131,8 +192,6 @@ export default function TerminalPanel({
       // dock 终端较窄（~50-120 列），5 万行约 20-48MB/实例，可接受。
       scrollback: 50000,
     });
-    const fit = new FitAddon();
-    term.loadAddon(fit);
     // URL 可点击：hover 下划线高亮。
     // - 普通点击 / Ctrl+点击：window.open → 主进程拦截 → 系统浏览器；
     // - Alt+点击：内置浏览器面板打开；
@@ -156,7 +215,7 @@ export default function TerminalPanel({
     term.open(host);
     termRef.current = term;
     try {
-      fit.fit();
+      fitTerminal(term, host);
     } catch {
       /* host 可能尚未布局（初始 hidden） */
     }
@@ -281,10 +340,10 @@ export default function TerminalPanel({
     });
     const inputDisp = term.onData((data) => void window.cyberslots.terminalInput(termId, data));
 
-    // 尺寸同步：初次 + 面板 resize / hidden→显示 → fit → 通知 PTY resize。
+    // 尺寸同步：初次 + 面板 resize / hidden→显示 → fitTerminal → 通知 PTY resize。
     const syncSize = (): void => {
       try {
-        fit.fit();
+        fitTerminal(term, host);
       } catch {
         /* host 尚未布局 */
       }
@@ -295,6 +354,10 @@ export default function TerminalPanel({
     syncSize();
     const ro = new ResizeObserver(syncSize);
     ro.observe(host);
+    // 字体异步加载就绪后二次校验，避免初始尺寸基于兜底字体导致列数过宽
+    void document.fonts?.ready?.then(() => {
+      if (alive) syncSize();
+    });
     term.focus();
 
     // 运行时切明暗模式 → 重读主题（含 ANSI 调色板），否则旧终端留着
@@ -342,8 +405,8 @@ export default function TerminalPanel({
     // hidden↔visible 切换时 panel-in 重播：每次唤起终端 tab 都有滑入动画
     // （display:none→flex 会重新触发 animation）。
     <div ref={rootRef} className={`${hidden ? 'hidden' : 'panel-in flex'} relative min-h-0 shrink-0 flex-col bg-bg-input`} style={{ width }}>
-      {/* xterm 挂载点：内边距留一点，背景由主题变量驱动 */}
-      <div ref={hostRef} className="min-h-0 flex-1 overflow-hidden px-2 py-1.5" />
+      {/* xterm 挂载点：左留 10px 给终端字符呼吸感，右留 2px 靠边对齐滚动条，背景由主题变量驱动 */}
+      <div ref={hostRef} className="min-h-0 flex-1 overflow-hidden pl-2.5 pr-0.5 py-1.5" />
       {selBtn && (
         <button
           style={{ top: selBtn.top, left: selBtn.left }}
