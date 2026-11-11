@@ -12,12 +12,12 @@
 > 🆕 **2026-11-11 追加（桌面 TopRails 五槽同轴网格与行壳插槽原语 —— 左类别图标 / 右折叠箭头 / 指标列单一垂线 / 隐藏槽恒留 · 双端类别 chip 去死灰底，功能设计遗漏与排版几何规范收口，详见 [index.md](index.md) 与 [04-features/04-347-desktop-rails-five-slot-grid-and-row-primitives.md](04-features/04-347-desktop-rails-five-slot-grid-and-row-primitives.md) 同日条目）**：三次实拍追问（后台任务箭头内缩 5~7px / 箭头左右横跳 / 子代理 tag 灰得像已结束）指向同一根因：行条壳在 12 个桌面行条里各抄一遍，左轴分裂成 5 套口径、右缘 2 套边距、箭头 3 种位置。
 > - **① 唯一网格（契约 542）** —— 行首唯一 16px 类别图标槽 → 标题恒 36px → 箭头恒在行尾尾标槽（右缘 `R-32`）→ 指标列右缘恒 `R-56`（主行与展开行的耗时/数量同一条垂线）→ 隐藏槽恒 32px（不可隐藏的行条也留位）；赛马双前导 58px 合并为单槽。
 > - **② 行壳插槽原语** —— 新增 `railRow.tsx`（`RailHeaderRow` / `RailRow` / `RailLeadIcon` / `RailMetrics` / `RailTrail` / `RailTrailActions` / `RailChevron` / `RailHint`），`railLayout.ts` 只留一组常量 + 类名字面量，行条再无第二套几何可抄。
-> - **③ 三层防呆** —— 4 条源码判据（必须真有 `<RailHeaderRow>`、禁写行壳几何字面量、禁类别 chip 用 disabled 灰底、登记表与文件集合一致）+ 反例自检；`RailAlignment.test.tsx` 改为「原语断言一次几何 + 真实行条断言贯通」。
+> - **③ 三层防呆** —— 6 条源码判据（必须真有 `<RailHeaderRow>`、禁写行壳几何字面量、禁类别 chip 用 disabled 灰底、登记表与文件集合一致）+ 反例自检；`RailAlignment.test.tsx` 改为「原语断言一次几何 + 真实行条断言贯通」。
 > - **④ 双端 chip 与移动端** —— 桌面类别 chip 改细描边；移动端新增 `RAIL_KIND_CHIP` 与 `RailTrailSpacer`（20px 尾标占位），`RaceStatusPill` 改走 `RailRow` 行壳。
-> - **验证** —— 桌面 **213 文件 / 1708 例全绿**、移动端 **2092 例**、定向 **258 例全绿**；`typecheck` 三配置零错误；`ui-guard`/`check-reuse`/`hooks-guard`/`airspace-guard`/`contract-verify` 全 OK；按契约 417 **未跑全量**。**待用户实测**：三行条箭头是否同一竖线、主行与展开行耗时是否对齐、Goal/赛马右缘是否与变更条齐平。
+> - **验证** —— 桌面 **1742 例全绿**、移动端 **2094 例全绿**；`typecheck` 三配置零错误；`ui-guard`/`check-reuse`/`hooks-guard`/`airspace-guard`/`contract-verify` 全 OK；按契约 417 **未跑全量**。**待用户实测**：三行条箭头是否同一竖线、主行与展开行耗时是否对齐、Goal/赛马右缘是否与变更条齐平。另修 **P0 嵌套按钮回归**（`actions` / `metrics` 改为主行按钮的平级兄弟，CronRail「处理」恢复可展开）。
 > - **行为口诀**：**「左起一个图标槽，标题恒在三十六；箭头只住尾标槽，指标恒落五十六；隐藏槽不隐藏也要留」**。
 >
-> 最后更新：2026-11-11（**TopRails 五槽同轴网格与行壳插槽原语** —— 左类别图标/右折叠箭头 · 指标列单一垂线 · 隐藏槽恒留 · 双端 chip 去死灰底 · 四道源码判据防呆 · 定向 1708 + 2092 例绿，待用户实测）
+> 最后更新：2026-11-11（**TopRails 五槽同轴网格与行壳插槽原语** —— 左类别图标/右折叠箭头 · 指标列单一垂线 · 隐藏槽恒留 · 双端 chip 去死灰底 · 六道源码判据防呆 · 定向 1742 + 2094 例绿，待用户实测）
 
 
 > 🆕 **2026-11-11 追加（引擎升级闭环 v2：可信判据 · 可核证据 · 钉版本执行 —— 上游协议产物归因 · 方差地板实测 · `promote` 唯一写口与 probe 台账 · 候选评估根注入与只读守卫 · 目标钉版本与装后闸 · `engine-upgrade` skill，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-346-engine-upgrade-loop-evidence-and-certification.md](04-features/04-346-engine-upgrade-loop-evidence-and-certification.md) 同日条目）**：上一轮已有录制/回放与认证闸，真机对接时暴露四类**功能设计遗漏**：判据把运行方差当协议漂移（同版本重录 `question` 差 2/2、`cancel` 差 6/9，`basic-turn` 两遍一致）；认证与证据脱节且已认证版本不可达（只升 registry `latest`）；脱敏按内容嗅探把审批选项令牌化，回放据此把审批卡判成提问卡、`expected.json` 把伪影固化成「正确」；执行链有 `latest` TOCTOU、argv 写 `@latest`、装后只判「版本没变」、外层异常不回滚四个洞。
