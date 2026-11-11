@@ -320,7 +320,16 @@ function materializeFrame(frame: OmpFrame, env: ReplayEnv): OmpFrame {
  *   · afterInteraction / afterAbort：同步点之后的事件帧（按 wire 原序）。
  */
 function buildReplayPlan(ref: ScenarioRef, env: ReplayEnv): ReplayPlanInfo {
-  const envelopes = readWireFrames(ref).filter(isEnvelope).filter((item) => item.channel === 'rpc');
+  const meta = readMeta(ref);
+  const allFrames = readWireFrames(ref);
+  // resume 是两段式：第二段复用第一段的会话文件（传 resumeSessionId=会话文件路径），
+  // 回放只跑第二段，第一段只用来取会话文件路径与边界。
+  const phases = ref.scenario === 'resume' ? meta.phases : undefined;
+  if (ref.scenario === 'resume' && (phases === undefined || phases.length !== 2)) {
+    throw new Error('resume: 录制缺少 phases 两段边界');
+  }
+  const frames = phases === undefined ? allFrames : allFrames.slice(phases[0]!.frames);
+  const envelopes = frames.filter(isEnvelope).filter((item) => item.channel === 'rpc');
   expect(envelopes.length).toBeGreaterThan(0);
   const responses = new Map<string, OmpFrame>();
   for (const item of envelopes) {
@@ -341,32 +350,42 @@ function buildReplayPlan(ref: ScenarioRef, env: ReplayEnv): ReplayPlanInfo {
   const recordedPromptId = typeof promptFrame.id === 'string' ? promptFrame.id : '';
   expect(recordedPromptId).not.toBe('');
 
-  const syncOutIndex = envelopes.findIndex(
-    (item, index) =>
-      index > promptIndex &&
-      item.direction === 'out' &&
-      (item.payload.type === 'extension_ui_response' ||
-        item.payload.type === 'abort_and_restore_queue' ||
-        item.payload.type === 'abort'),
-  );
-  const syncFrame = syncOutIndex >= 0 ? envelopes[syncOutIndex]!.payload : undefined;
-  const startupEvents = envelopes
-    .slice(0, promptIndex)
-    .filter((item) => item.direction === 'in')
-    .map((item) => materializeFrame(item.payload, env))
-    .filter((frame) => frame.type !== 'ready' && frame.type !== 'response');
-  const beforeSync = envelopes.slice(promptIndex + 1, syncOutIndex >= 0 ? syncOutIndex : undefined);
-  const afterSync = syncOutIndex >= 0 ? envelopes.slice(syncOutIndex + 1) : [];
-  const turnEvents = beforeSync
-    .filter((item) => item.direction === 'in')
-    .map((item) => materializeFrame(item.payload, env))
-    .filter((frame) => frame.type !== 'ready' && frame.type !== 'response');
-  const afterEvents = afterSync
-    .filter((item) => item.direction === 'in')
-    .map((item) => materializeFrame(item.payload, env))
-    .filter((frame) => frame.type !== 'ready' && frame.type !== 'response');
+  /** 出站帧 → 入站事件帧（滤掉 ready/response；它们是请求回执，不是事件）。 */
+  const eventsBetween = (from: number, to: number | undefined): OmpFrame[] =>
+    envelopes
+      .slice(from, to)
+      .filter((item) => item.direction === 'in')
+      .map((item) => materializeFrame(item.payload, env))
+      .filter((frame) => frame.type !== 'ready' && frame.type !== 'response');
 
-  const allEvents = [...turnEvents, ...afterEvents];
+  // 交互闸门：prompt 之后的每个 `extension_ui_response`（按录制顺序）都是一个同步点。
+  // 单交互场景 = 1 个闸门；shell（两次审批）/ 多问（逐题作答）会有多个 —— 必须逐闸推进，
+  // 否则第二张卡会被「回合终态」抢先结清（实测：第二问 settle 在 turn-end）。
+  const interactionIndices: number[] = [];
+  let abortIndex = -1;
+  for (let index = promptIndex + 1; index < envelopes.length; index += 1) {
+    const item = envelopes[index]!;
+    if (item.direction !== 'out') continue;
+    if (item.payload.type === 'extension_ui_response') interactionIndices.push(index);
+    else if (item.payload.type === 'abort_and_restore_queue' || item.payload.type === 'abort') {
+      abortIndex = index;
+      break;
+    }
+  }
+
+  const firstGateIndex = interactionIndices[0] ?? abortIndex;
+  const startupEvents = eventsBetween(0, promptIndex);
+  const turnEvents = eventsBetween(
+    promptIndex + 1,
+    firstGateIndex >= 0 ? firstGateIndex : undefined,
+  );
+  const interactions = interactionIndices.map((index, order) => ({
+    id: String(envelopes[index]!.payload.id ?? ''),
+    events: eventsBetween(index + 1, interactionIndices[order + 1] ?? (abortIndex >= 0 ? abortIndex : undefined)),
+  }));
+  const afterEvents = abortIndex >= 0 ? eventsBetween(abortIndex + 1, undefined) : [];
+
+  const allEvents = [...turnEvents, ...interactions.flatMap((gate) => [...gate.events]), ...afterEvents];
   const promptResult = allEvents.find((frame) => frame.type === 'prompt_result');
   expect(promptResult, '录制里缺少 prompt_result').toBeTruthy();
   const recordedPromptResultId = typeof promptResult?.id === 'string' ? promptResult.id : '';
@@ -379,11 +398,8 @@ function buildReplayPlan(ref: ScenarioRef, env: ReplayEnv): ReplayPlanInfo {
     recordedPromptId,
     recordedPromptResultId,
   };
-  if (syncFrame?.type === 'extension_ui_response' && typeof syncFrame.id === 'string') {
-    plan.afterInteraction = { id: syncFrame.id, events: afterEvents };
-  } else if (syncFrame) {
-    plan.afterAbort = afterEvents;
-  }
+  if (interactions.length > 0) plan.interactions = interactions;
+  if (abortIndex >= 0) plan.afterAbort = afterEvents;
   return plan;
 }
 
@@ -404,12 +420,13 @@ function makeEnv(): ReplayEnv {
   return { root, userData, cwd, sessionDir };
 }
 
-function makeHarness(env: ReplayEnv, plan: OmpReplayPlan): OmpTestHarness {
+function makeHarness(env: ReplayEnv, plan: OmpReplayPlan, resumeSessionId?: string): OmpTestHarness {
   const harness = createOmpTestHarness({
     cwd: env.cwd,
     sessionDir: env.sessionDir,
     replay: plan,
     modelId: 'deepseek/deepseek-v4-pro',
+    ...(resumeSessionId === undefined ? {} : { resumeSessionId }),
   });
   harnesses.push(harness);
   return harness;
@@ -435,6 +452,20 @@ async function waitForPermission(
     expect(found, '未等到 permission.request').toBeTruthy();
   });
   return found!;
+}
+
+/** 第 n 个 permission.request（同一回合可能连问多次，shell 就是两次 bash 审批）。 */
+async function waitForPermissionAt(
+  harness: OmpTestHarness,
+  index: number,
+): Promise<Extract<EngineEvent, { type: 'permission.request' }>> {
+  await vi.waitFor(() => {
+    expect(
+      eventsOf(harness.driver.events, 'permission.request').length,
+      `未等到第 ${index + 1} 个 permission.request`,
+    ).toBeGreaterThan(index);
+  });
+  return eventsOf(harness.driver.events, 'permission.request')[index]!;
 }
 
 async function waitForActivity(harness: OmpTestHarness): Promise<void> {
@@ -526,10 +557,25 @@ const QUESTION_REF: ScenarioRef = { engine: 'omp', scenario: 'question' };
 const CANCEL_REF: ScenarioRef = { engine: 'omp', scenario: 'cancel' };
 const SUBAGENT_REF: ScenarioRef = { engine: 'omp', scenario: 'subagent' };
 const APPROVAL_REF: ScenarioRef = { engine: 'omp', scenario: 'approval' };
+const SHELL_REF: ScenarioRef = { engine: 'omp', scenario: 'shell' };
+const MULTI_REF: ScenarioRef = { engine: 'omp', scenario: 'question-multi' };
+const SHELL_ERROR_REF: ScenarioRef = { engine: 'omp', scenario: 'shell-error' };
+const STEER_REF: ScenarioRef = { engine: 'omp', scenario: 'steer' };
+const RESUME_REF: ScenarioRef = { engine: 'omp', scenario: 'resume' };
+const BACKGROUND_REF: ScenarioRef = { engine: 'omp', scenario: 'background' };
 
 describe('omp 真实录制回放', () => {
   it('缺失夹具会让回放直接红，而不是空断言通过', () => {
-    for (const ref of [BASIC_REF, EDIT_REF, QUESTION_REF, CANCEL_REF]) {
+    for (const ref of [
+      BASIC_REF,
+      EDIT_REF,
+      QUESTION_REF,
+      MULTI_REF,
+      CANCEL_REF,
+      SHELL_REF,
+      SHELL_ERROR_REF,
+      STEER_REF,
+    ]) {
       expect(() => readWireFrames({ ...ref, scenario: '__missing__' })).toThrow(/缺少 wire/);
       expect(() => readMeta({ ...ref, scenario: '__missing__' })).toThrow(/缺少场景元数据/);
     }
@@ -825,6 +871,323 @@ describe('omp 真实录制回放', () => {
     const actual = stableStringify(await buildRichSummary(harness, env));
     if (mode === 'refresh') writeExpected(APPROVAL_REF, actual);
     else if (mode !== 'eval') expect(actual, 'approval 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(APPROVAL_REF)));
+  });
+
+  it('question-multi：两问逐张作答，每张卡各自回带（不串答）', async () => {
+    const mode = snapshotMode();
+    assertRecordAllowed(mode);
+    const env = makeEnv();
+    const plan = buildReplayPlan(MULTI_REF, env);
+    const harness = makeHarness(env, plan);
+    await harness.start();
+    const fake = harness.fake;
+
+    const promptPromise = harness.driver.prompt('replay question-multi prompt');
+    void promptPromise.catch(() => undefined);
+    const asked: string[] = [];
+    const optionsUsed: string[] = [];
+    for (let index = 0; index < 2; index += 1) {
+      const question = await waitForPermissionAt(harness, index);
+      expect(question.isQuestion).toBe(true);
+      const optionId = question.options[0]?.optionId;
+      expect(optionId, `第 ${index + 1} 问缺少可选项`).toBeTruthy();
+      harness.driver.answerPermission(question.requestId, optionId);
+      asked.push(question.requestId);
+      optionsUsed.push(optionId!);
+    }
+    await promptPromise;
+    // 两张卡必须是两次独立提问（同一个 requestId 只该答一次，否则就是串答/重复出卡）。
+    expect(new Set(asked).size).toBe(2);
+
+    for (const [index, requestId] of asked.entries()) {
+      const response = fake.outbound.find(
+        (frame) => frame.type === 'extension_ui_response' && frame.id === requestId.split('#')[0],
+      );
+      expect(response, `第 ${index + 1} 问缺少出站回执`).toBeTruthy();
+    }
+    assertPromptCorrespondence(harness, plan);
+
+    await settleAndDispose(harness);
+    const ends = eventsOf(harness.driver.events, 'turn.ended');
+    expect(ends).toHaveLength(1);
+    expect(ends[0]!.stopReason).toBe('end_turn');
+    expect(eventsOf(harness.driver.events, 'error')).toHaveLength(0);
+
+    const cards = harness.driver.messages.filter(
+      (message): message is Extract<UnifiedMessage, { kind: 'ask_user' }> =>
+        message.kind === 'ask_user',
+    );
+    expect(cards).toHaveLength(2);
+    for (const [index, card] of cards.entries()) {
+      // 核心不变量：每张卡带回自己的答案，不能张冠李戴。
+      expect(card.answeredOptionId).toBe(optionsUsed[index]);
+    }
+
+    const actual = stableStringify(await buildRichSummary(harness, env));
+    if (mode === 'refresh') writeExpected(MULTI_REF, actual);
+    else if (mode !== 'eval') expect(actual, 'question-multi 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(MULTI_REF)));
+  });
+
+  it('steer：在途注入发出真实 steer 帧（正文与录制逐字一致）', async () => {
+    const mode = snapshotMode();
+    assertRecordAllowed(mode);
+    const env = makeEnv();
+    const plan = buildReplayPlan(STEER_REF, env);
+    const harness = makeHarness(env, plan);
+    await harness.start();
+    const fake = harness.fake;
+
+    // steer 是**出站**帧（适配器→引擎），不在 fake.inbound 里：从录制 wire 里取。
+    const recordedSteer = readWireFrames(STEER_REF)
+      .filter(isEnvelope)
+      .filter((item) => item.channel === 'rpc' && item.direction === 'out')
+      .map((item) => item.payload)
+      .find((payload) => payload.type === 'steer');
+    const recordedMessage =
+      typeof recordedSteer?.message === 'string' ? recordedSteer.message : undefined;
+    expect(recordedMessage, '录制里缺少 steer 帧').toBeTruthy();
+
+    const promptPromise = harness.driver.prompt('replay steer prompt');
+    void promptPromise.catch(() => undefined);
+    // 公开 steer：必须在回合进行中调用（这里紧跟 prompt，回合尚未收尾）。
+    await expect(harness.driver.steer(recordedMessage!)).resolves.toBe(true);
+    await promptPromise;
+
+    // omp 的 steer 走 `transport.request`（不是 fire-and-forget 的 send），所以证据在 requests 里。
+    const sentSteer = fake.requests.find((frame) => frame.type === 'steer');
+    expect(sentSteer, '适配器没有发出 steer 请求').toBeTruthy();
+    expect(sentSteer?.message).toBe(recordedMessage);
+
+    await settleAndDispose(harness);
+    const ends = eventsOf(harness.driver.events, 'turn.ended');
+    expect(ends.length).toBeGreaterThanOrEqual(1);
+    expect(eventsOf(harness.driver.events, 'error')).toHaveLength(0);
+
+    const actual = stableStringify(await buildRichSummary(harness, env));
+    if (mode === 'refresh') writeExpected(STEER_REF, actual);
+    else if (mode !== 'eval') expect(actual, 'steer 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(STEER_REF)));
+  });
+
+  it('background：异步子代理派发点亮后台台账（background.task.upsert）', async () => {
+    const mode = snapshotMode();
+    assertRecordAllowed(mode);
+    const env = makeEnv();
+    const plan = buildReplayPlan(BACKGROUND_REF, env);
+    const harness = makeHarness(env, plan);
+    await harness.start();
+
+    // 录制里 `task` 工具被派发前有一次真实审批（异步子代理），必须按公开路径作答，
+    // 否则回放会卡在扩展 UI 闸门上（第一版就因此 60s 超时）。
+    const promptPromise = harness.driver.prompt('replay background prompt');
+    void promptPromise.catch(() => undefined);
+    const approval = await waitForPermissionAt(harness, 0);
+    expect(approval.isQuestion).toBe(false);
+    harness.driver.answerPermission(approval.requestId, approval.options[0]!.optionId);
+    await promptPromise;
+    assertPromptCorrespondence(harness, plan);
+    await settleAndDispose(harness);
+
+    const events = harness.driver.events;
+    expect(eventsOf(events, 'error')).toHaveLength(0);
+    const upserts = events.filter((event) => event.type === 'background.task.upsert');
+    const statuses = events.filter(
+      (event) => event.type === 'background.status' && event.alive > 0,
+    );
+    expect(
+      upserts.length > 0 || statuses.length > 0,
+      'background 场景没有点亮后台台账（无 task.upsert 也无 status{alive>0}）',
+    ).toBe(true);
+
+    const ends = eventsOf(events, 'turn.ended');
+    expect(ends.length).toBeGreaterThanOrEqual(1);
+
+    // 与其它场景同口径的摘要（真值锚进 expected.json）。
+    const counts = new Map<string, number>();
+    for (const event of events) counts.set(event.type, (counts.get(event.type) ?? 0) + 1);
+    const summary = normalizeTokens({
+      events: {
+        counts: Object.fromEntries(
+          ['turn.started', 'turn.ended', 'text.delta', 'thinking.delta', 'error', 'background.task.upsert'].map(
+            (type) => [type, counts.get(type) ?? 0],
+          ),
+        ),
+        endings: ends.map((event) => ({
+          turnId: event.turnId,
+          stopReason: event.stopReason,
+          usage: digestUsage(event.usage),
+        })),
+      },
+      messages: summarizeMessages(harness.driver.messages),
+      remote: summarizeRemote(harness.driver.remoteMessages),
+    });
+    const actual = stableStringify(summary);
+    if (mode === 'refresh') writeExpected(BACKGROUND_REF, actual);
+    else if (mode !== 'eval') {
+      expect(actual, 'background 回放摘要与 expected.json 不一致').toBe(
+        stableStringify(readExpected(BACKGROUND_REF)),
+      );
+    }
+  });
+
+  it('resume：第二段用会话文件续接（engineSessionId 仍是第一段的会话文件）', async () => {
+    const mode = snapshotMode();
+    assertRecordAllowed(mode);
+    const meta = readMeta(RESUME_REF);
+    expect(meta.phases).toHaveLength(2);
+
+    // 第一段的会话文件路径（omp 的 engineSessionId 主锚）：从 phase 1 的
+    // get_session_stats 响应里取，<sessionDir> 令牌按本次环境物化。
+    const phase1Frames = readWireFrames(RESUME_REF).slice(0, meta.phases![0]!.frames);
+    const sessionFileToken = (() => {
+      for (const frame of phase1Frames) {
+        if (!isEnvelope(frame) || frame.channel !== 'rpc' || frame.direction !== 'in') continue;
+        const data = isRecord(frame.payload.data) ? frame.payload.data : undefined;
+        const file = typeof data?.sessionFile === 'string' ? data.sessionFile : undefined;
+        if (file) return file;
+      }
+      return undefined;
+    })();
+    expect(sessionFileToken, 'resume 录制缺少第一段的 sessionFile').toBeTruthy();
+
+    const env = makeEnv();
+    const resumePath = sessionFileToken!.replace('<sessionDir>', env.sessionDir);
+    mkdirSync(env.sessionDir, { recursive: true });
+    writeFileSync(resumePath, '{}\n', 'utf8');
+
+    const plan = buildReplayPlan(RESUME_REF, env);
+    const harness = makeHarness(env, plan, resumePath);
+    const started = await harness.start();
+    // 续接的会话文件必须就是第一段那个（不是新建会话目录）。
+    expect(started.engineSessionId).toBe(resumePath);
+
+    await harness.driver.prompt('replay resume prompt');
+    assertPromptCorrespondence(harness, plan);
+    await settleAndDispose(harness);
+    const ends = eventsOf(harness.driver.events, 'turn.ended');
+    expect(ends).toHaveLength(1);
+    expect(eventsOf(harness.driver.events, 'error')).toHaveLength(0);
+
+    // 与其它场景同口径的摘要比对：resume 的 expected 也是真值锚（台账要求三件套齐全）。
+    const counts = new Map<string, number>();
+    for (const event of harness.driver.events) counts.set(event.type, (counts.get(event.type) ?? 0) + 1);
+    const summary = normalizeTokens({
+      events: {
+        counts: Object.fromEntries(
+          ['turn.started', 'turn.ended', 'text.delta', 'thinking.delta', 'error'].map((type) => [
+            type,
+            counts.get(type) ?? 0,
+          ]),
+        ),
+        endings: ends.map((event) => ({
+          turnId: event.turnId,
+          stopReason: event.stopReason,
+          usage: digestUsage(event.usage),
+        })),
+      },
+      messages: summarizeMessages(harness.driver.messages),
+      remote: summarizeRemote(harness.driver.remoteMessages),
+    });
+    const actual = stableStringify(summary);
+    if (mode === 'refresh') writeExpected(RESUME_REF, actual);
+    else if (mode !== 'eval') {
+      expect(actual, 'resume 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(RESUME_REF)));
+    }
+  });
+
+  it('shell-error：失败命令回放出非 completed 的命令卡（错误分支不丢）', async () => {
+    const mode = snapshotMode();
+    assertRecordAllowed(mode);
+    const env = makeEnv();
+    const plan = buildReplayPlan(SHELL_ERROR_REF, env);
+    const harness = makeHarness(env, plan);
+    await harness.start();
+
+    const promptPromise = harness.driver.prompt('replay shell-error prompt');
+    void promptPromise.catch(() => undefined);
+    const approval = await waitForPermissionAt(harness, 0);
+    expect(approval.isQuestion).toBe(false);
+    harness.driver.answerPermission(approval.requestId, approval.options[0]!.optionId);
+    await promptPromise;
+    expect(eventsOf(harness.driver.events, 'permission.request')).toHaveLength(1);
+    assertPromptCorrespondence(harness, plan);
+
+    await settleAndDispose(harness);
+    const ends = eventsOf(harness.driver.events, 'turn.ended');
+    expect(ends).toHaveLength(1);
+    expect(ends[0]!.stopReason).toBe('end_turn');
+    expect(eventsOf(harness.driver.events, 'error')).toHaveLength(0);
+
+    const bashCard = harness.driver.messages.find(
+      (message): message is Extract<UnifiedMessage, { kind: 'tool_call' }> =>
+        message.kind === 'tool_call' && message.toolName === 'bash',
+    );
+    expect(bashCard, '未找到失败命令的 bash 卡').toBeTruthy();
+    // 核心不变量：失败命令的卡不能显示成 completed（否则 UI 会把失败当成功）。
+    expect(bashCard!.status).not.toBe('completed');
+    expect(bashCard!.toolKind).toBe('execute');
+
+    const actual = stableStringify(await buildRichSummary(harness, env));
+    if (mode === 'refresh') writeExpected(SHELL_ERROR_REF, actual);
+    else if (mode !== 'eval') expect(actual, 'shell-error 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(SHELL_ERROR_REF)));
+  });
+
+  it('shell：两次真实 bash 审批回放出 execute 卡，逐项审批回执原样回传', async () => {
+    const mode = snapshotMode();
+    assertRecordAllowed(mode);
+    const env = makeEnv();
+    const plan = buildReplayPlan(SHELL_REF, env);
+    const harness = makeHarness(env, plan);
+    await harness.start();
+    const fake = harness.fake;
+
+    const promptPromise = harness.driver.prompt('replay shell prompt');
+    void promptPromise.catch(() => undefined);
+
+    // 录制里是两次独立 bash 执行、各一次 select 审批（18.18.6 的 shell 会先探测再执行）。
+    const answered: string[] = [];
+    for (let index = 0; index < 2; index += 1) {
+      const approval = await waitForPermissionAt(harness, index);
+      expect(approval.isQuestion).toBe(false);
+      expect(approval.options.map((option) => option.optionId)).toEqual([
+        'Approve',
+        'Approve bash for this session',
+        'Deny',
+      ]);
+      harness.driver.answerPermission(approval.requestId, approval.options[0]!.optionId);
+      answered.push(approval.requestId);
+    }
+    await promptPromise;
+
+    expect(eventsOf(harness.driver.events, 'permission.request')).toHaveLength(2);
+    for (const requestId of answered) {
+      expect(
+        fake.outbound.find(
+          (frame) => frame.type === 'extension_ui_response' && frame.id === requestId,
+        ),
+      ).toMatchObject({ value: 'Approve' });
+    }
+    assertPromptCorrespondence(harness, plan);
+
+    await settleAndDispose(harness);
+    const ends = eventsOf(harness.driver.events, 'turn.ended');
+    expect(ends).toHaveLength(1);
+    expect(ends[0]!.stopReason).toBe('end_turn');
+    expect(eventsOf(harness.driver.events, 'error')).toHaveLength(0);
+
+    const bashCards = harness.driver.messages.filter(
+      (message): message is Extract<UnifiedMessage, { kind: 'tool_call' }> =>
+        message.kind === 'tool_call' && message.toolName === 'bash',
+    );
+    expect(bashCards.length).toBeGreaterThan(0);
+    for (const card of bashCards) {
+      expect(card.status).toBe('completed');
+      // 终态整卡不得把开卡声明的 kind 弄丢（P2 内核回归锚点）。
+      expect(card.toolKind).toBe('execute');
+    }
+
+    const actual = stableStringify(await buildRichSummary(harness, env));
+    if (mode === 'refresh') writeExpected(SHELL_REF, actual);
+    else if (mode !== 'eval') expect(actual, 'shell 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(SHELL_REF)));
   });
 
   it('subagent：公开回答真实审批后回放 task 子代理卡、过程流与终态', async () => {

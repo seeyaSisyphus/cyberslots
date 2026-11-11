@@ -32,6 +32,21 @@
     "packTarget.test.ts",
     "lockGuard.test.ts",
     "engineCertification.snapshots.test.ts",
+    // 认证覆盖守恒：每个引擎要么有 recorded 证据、要么在缺口清单里写明理由（防静默遗漏）。
+    "engineCertificationCoverage.test.ts",
+    // 场景覆盖守恒：基线之外的 recorded 场景必须在缺口清单里登记 kind+reason（防死夹具腐烂）。
+    "engineScenarioCoverage.test.ts",
+    // 覆盖总表新鲜度：真的跑 CLI --check（不复刻生成逻辑）。
+    "engineScenarioCoverageTable.test.ts",
+    // 不可录制格子的登记纪律（n/a 不许有夹具、不许与要求重叠）。
+    "engineScenarioUnrecordable.test.ts",
+    // legacy 夹具的登记纪律（每个灰格必须有解释，重录取代后要删登记）。
+    "engineScenarioLegacy.test.ts",
+    // G2 场景矩阵 + 判定内核：矩阵断言 + 豁免纪律（纯函数 + 自身反例）。
+    "engineScenarioMatrix.test.ts",
+    "engineScenarioMatrix.guard.ts",
+    "engineScenarioMatrix.guard.test.ts",
+    "engine-wire-recorder.process.test.ts",
     "conformance/invariantMonitor.test.ts",
     "conformance/engineCompatibilityBypass.test.ts",
     "conformance/engineCompatibilityFaults.test.ts",
@@ -43,6 +58,9 @@
     "snapshot/replay.ts",
     "snapshot/replayRoot.test.ts",
     "snapshot/dsh.replay.test.ts",
+    "snapshot/claude.replay.test.ts",
+    "snapshot/codex.appServer.replay.test.ts",
+    "snapshot/antigravity.replay.test.ts",
     "snapshot/kimi.replay.test.ts",
     "snapshot/omp.replay.test.ts",
     "../scripts/engine-wire-diff.test.ts",

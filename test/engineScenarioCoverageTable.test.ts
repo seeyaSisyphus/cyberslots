@@ -1,0 +1,120 @@
+/**
+ * 覆盖总表的**新鲜度**门禁：`scripts/engine-scenario-coverage.json` 必须与磁盘一致。
+ *
+ * 为什么不让测试自己重算再比：真正要守住的是「人/CI 跑 `npm run engine:coverage --check`
+ * 得到的结论」与仓库里那份表一致。所以这里**真的去跑那个 CLI**（`--check`），
+ * 而不是在测试里复刻一遍生成逻辑 —— 复刻会让两边各自演化。
+ */
+import { execFileSync, spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { describe, expect, it } from 'vitest';
+
+const SCRIPT = join(process.cwd(), 'scripts', 'engine-scenario-coverage.mjs');
+const TABLE = join(process.cwd(), 'scripts', 'engine-scenario-coverage.json');
+const GAPS = join(process.cwd(), 'scripts', 'engine-scenario-gaps.json');
+
+describe('引擎×场景 覆盖总表', () => {
+  it('`--check` 通过：表与磁盘一致（变了就跑 npm run engine:coverage --write 并评审 diff）', () => {
+    const output = execFileSync(process.execPath, [SCRIPT, '--check'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    expect(output).toContain('OK');
+  });
+
+  it('版本漂移必须被登记解释（drift 引擎要有 note，非 drift 引擎不许留陈旧 note）', () => {
+    const table = JSON.parse(readFileSync(TABLE, 'utf8')) as {
+      summary?: { driftEngines?: number };
+      versionDrift?: Array<{ engine: string; versions: Array<{ engineVersion: string; scenarios: string[] }> }>;
+    };
+    const gaps = JSON.parse(readFileSync(GAPS, 'utf8')) as {
+      versionDrift?: Array<{ engine: string; reason: string }>;
+    };
+    const drift = table.versionDrift ?? [];
+    expect(table.summary?.driftEngines).toBe(drift.length);
+    for (const entry of drift) {
+      expect(entry.versions.length, `${entry.engine} 漂移条目必须有 ≥2 个版本`).toBeGreaterThan(1);
+      for (const version of entry.versions) {
+        expect(version.engineVersion.length, `${entry.engine} 版本号不得为空`).toBeGreaterThan(0);
+        expect(version.scenarios.length, `${entry.engine}@${version.engineVersion} 必须有归属场景`).toBeGreaterThan(0);
+      }
+    }
+    const notes = new Map((gaps.versionDrift ?? []).map((note) => [note.engine, note.reason]));
+    for (const entry of drift) {
+      const reason = notes.get(entry.engine);
+      expect(reason, `${entry.engine} 有版本漂移但没有登记解释`).toBeDefined();
+      expect((reason ?? '').length, `${entry.engine} 漂移理由太短`).toBeGreaterThanOrEqual(30);
+    }
+    const driftedEngines = new Set(drift.map((entry) => entry.engine));
+    for (const engine of notes.keys()) {
+      expect(driftedEngines.has(engine), `${engine} 没有版本漂移，却留着陈旧 note`).toBe(true);
+    }
+  });
+
+  it('planned / notRecordable 都是全局场景列表（不逐引擎铺行）', () => {
+    const table = JSON.parse(readFileSync(TABLE, 'utf8')) as {
+      summary?: { plannedScenarios?: number; notRecordableScenarios?: number };
+      planned?: unknown[];
+      notRecordable?: Array<{ scenario: string; reason: string }>;
+    };
+    expect(table.summary?.plannedScenarios).toBe(table.planned?.length ?? 0);
+    const notRecordable = table.notRecordable ?? [];
+    expect(table.summary?.notRecordableScenarios).toBe(notRecordable.length);
+    for (const item of notRecordable) {
+      expect(item.scenario.length).toBeGreaterThan(0);
+      expect(item.reason.length, `${item.scenario} 不可录制理由太短`).toBeGreaterThanOrEqual(30);
+    }
+  });
+
+  it('每引擎小计自洽：byEngine 覆盖全部引擎，total 等于各状态之和', () => {
+    const table = JSON.parse(readFileSync(TABLE, 'utf8')) as {
+      engines?: string[];
+      summary?: { byEngine?: Record<string, Record<string, number>> };
+    };
+    const byEngine = table.summary?.byEngine ?? {};
+    expect(Object.keys(byEngine).sort()).toEqual([...(table.engines ?? [])].sort());
+    for (const [engine, bucket] of Object.entries(byEngine)) {
+      const statuses = Object.entries(bucket).filter(([key]) => key !== 'total');
+      const sum = statuses.reduce((acc, [, value]) => acc + value, 0);
+      expect(bucket.total, `${engine} 的 total 与分状态之和不一致`).toBe(sum);
+    }
+    // 已知事实的可执行锚点：opencode/qoder 仍未接上录制（covered=0）；pi 已用
+    // createChannel 通道真机重录（basic-turn @1.5.2），但 T2 引擎不进 G2 基线要求，
+    // 所以它记在 extra 而不是 covered —— 有人偷偷改表或伪造覆盖率会立刻红。
+    expect(byEngine.opencode?.covered ?? 0).toBe(0);
+    expect(byEngine.qoder?.covered ?? 0).toBe(0);
+    expect(byEngine.pi?.covered ?? 0).toBe(0);
+    // pi 已重录六个场景（basic-turn / edit / shell / cancel / steer / resume），全部记
+    // extra（T2 不进基线要求）。
+    expect(byEngine.pi?.extra ?? 0).toBe(6);
+    expect(byEngine.pi?.legacy ?? 0).toBe(0);
+  });
+
+  it('严格档：--fail-on-legacy 在有 legacy 夹具时退出 1（--fail-on-drift 当前为 0 应通过）', () => {
+    const drift = spawnSync(process.execPath, [SCRIPT, '--check', '--fail-on-drift'], { encoding: 'utf8' });
+    expect(drift.status, `--fail-on-drift 不应失败：${drift.stderr}`).toBe(0);
+    const legacy = spawnSync(process.execPath, [SCRIPT, '--check', '--fail-on-legacy'], { encoding: 'utf8' });
+    expect(legacy.status, '--fail-on-legacy 在存在 legacy 夹具时必须非零').toBe(1);
+    expect(legacy.stderr).toContain('严格档未通过');
+  });
+
+  it('表结构：planned 是全局列表（不逐引擎铺行），行内带版本归属', () => {
+    const table = JSON.parse(readFileSync(TABLE, 'utf8')) as {
+      summary?: { plannedScenarios?: number };
+      planned?: unknown[];
+      rows?: Array<{ status?: string; engineVersion?: string }>;
+    };
+    expect(Array.isArray(table.planned)).toBe(true);
+    expect(table.summary?.plannedScenarios).toBe(table.planned?.length);
+    // planned 不许混进逐引擎行（否则一个全局场景会被铺成 9 行噪音）。
+    expect((table.rows ?? []).filter((row) => row.status === 'planned')).toEqual([]);
+    // covered 行必须带 engineVersion（判断夹具归属/陈旧度用）。
+    const covered = (table.rows ?? []).filter((row) => row.status === 'covered');
+    expect(covered.length).toBeGreaterThan(0);
+    expect(covered.every((row) => typeof row.engineVersion === 'string' && row.engineVersion.length > 0)).toBe(
+      true,
+    );
+  });
+});

@@ -49,6 +49,8 @@
       ],
       "status": "completed",
       "text": "<text:length=108>",
+      "toolKind": "edit",
+      "toolName": "<text:length=5>",
       "turnId": 1,
       "type": "tool.upsert"
     },
@@ -74,6 +76,8 @@
       ],
       "status": "completed",
       "text": "<text:length=108>",
+      "toolKind": "edit",
+      "toolName": "<text:length=5>",
       "turnId": 1,
       "type": "tool.upsert"
     },

@@ -74,12 +74,17 @@
     },
     {
       "status": "completed",
+      "text": "<text:length=242>",
+      "toolKind": "task",
+      "toolName": "subagent",
       "turnId": 1,
       "type": "tool.upsert"
     },
     {
       "status": "completed",
       "text": "<text:length=317>",
+      "toolKind": "task",
+      "toolName": "subagent",
       "turnId": 1,
       "type": "tool.upsert"
     },

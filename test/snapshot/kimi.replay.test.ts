@@ -51,7 +51,22 @@ import {
 } from './replay';
 
 const ENGINE = 'kimi';
-const SCENARIOS = ['basic-turn', 'edit', 'question', 'cancel', 'approval', 'subagent'] as const;
+const SCENARIOS = [
+  'basic-turn',
+  'edit',
+  'question',
+  'question-multi',
+  'cancel',
+  'approval',
+  'shell',
+  'shell-error',
+  'plan',
+  'steer',
+  'resume',
+  'compact',
+  'background',
+  'subagent',
+] as const;
 type ScenarioName = (typeof SCENARIOS)[number];
 
 const REF_OF = (scenario: ScenarioName): ScenarioRef => ({ engine: ENGINE, scenario });
@@ -266,6 +281,52 @@ function recoverQuestion(frames: readonly unknown[]): QuestionAnswer | undefined
   };
 }
 
+interface MultiQuestionStep {
+  requestId: string;
+  optionId: string;
+}
+
+interface MultiQuestionAnswer {
+  interactionId: string;
+  steps: MultiQuestionStep[];
+}
+
+/** 多问流：同一个 interaction 里 ≥2 个子问题，逐问出卡、逐问作答，末题才 POST。 */
+function recoverQuestions(frames: readonly unknown[]): MultiQuestionAnswer | undefined {
+  let pending: Json | undefined;
+  let ended: Json | undefined;
+  for (const raw of frames) {
+    const envelope = asRecord(raw);
+    const payload = asRecord(envelope?.payload);
+    if (envelope?.channel !== 'ws' || envelope.direction !== 'in' || !payload) continue;
+    if (payload.type !== 'interaction' || payload.kind !== 'question') continue;
+    if (payload.status === 'pending' && !pending) pending = payload;
+    if (payload.status === 'ended') ended = payload;
+  }
+  if (!pending) return undefined;
+  const interactionId = asString(pending.interaction_id);
+  const items = Array.isArray(asRecord(pending.request)?.questions)
+    ? (asRecord(pending.request)?.questions as unknown[])
+    : [];
+  if (!interactionId || items.length < 2) return undefined;
+  const answers = asRecord(asRecord(ended?.response)?.answers);
+  const steps: MultiQuestionStep[] = [];
+  for (const [idx, raw] of items.entries()) {
+    const item = asRecord(raw);
+    const id = asString(item?.id);
+    const options = Array.isArray(item?.options)
+      ? item!.options.map(asRecord).filter((option): option is Json => option !== undefined)
+      : [];
+    const optionIds = options.map((option) => asString(option.id)).filter((id): id is string => !!id);
+    const recordedLabel = id === undefined ? undefined : answers?.[id];
+    const matched = options.find((option) => option.label === recordedLabel);
+    const optionId = asString(matched?.id) ?? optionIds[0];
+    if (optionId === undefined) return undefined;
+    steps.push({ requestId: `${interactionId}#${idx}`, optionId });
+  }
+  return { interactionId, steps };
+}
+
 interface ApprovalAnswer {
   interactionId: string;
   requestId: string;
@@ -399,18 +460,29 @@ interface ScenarioData {
   recordedFrames: Json[];
   beforeFrames: Json[];
   afterFrames: Json[];
+  steerText?: string;
   question?: QuestionAnswer;
+  multi?: MultiQuestionAnswer;
   approval?: ApprovalAnswer;
   subagent?: SubagentRecording;
 }
 
 function loadScenario(scenario: ScenarioName, cwd: string): ScenarioData {
   const ref = REF_OF(scenario);
-  const frames = readWireFrames(ref);
+  const meta = readMeta(ref);
+  const allFrames = readWireFrames(ref);
+  // resume 是两段式：第二段复用第一段的会话（**没有** POST /sessions），所以切片后
+  // 会话 id 必须从第一段取，回放也按第二段跑（只验证续接后的行为）。
+  const phases = scenario === 'resume' ? meta.phases : undefined;
+  if (scenario === 'resume' && (phases === undefined || phases.length !== 2)) {
+    throw new Error('resume: 录制缺少 phases 两段边界');
+  }
+  const phase1Frames = phases?.[0]?.frames ?? allFrames.length;
+  const frames = scenario === 'resume' ? allFrames.slice(phase1Frames) : allFrames;
   const httpResponses = pairHttpResponses(frames);
-  const createSession = httpResponses.find(
-    (entry) => entry.method === 'POST' && entry.path === '/api/v1/sessions',
-  );
+  const createSession = pairHttpResponses(
+    scenario === 'resume' ? allFrames.slice(0, phase1Frames) : frames,
+  ).find((entry) => entry.method === 'POST' && entry.path === '/api/v1/sessions');
   const createSessionData = asRecord(asRecord(createSession?.body)?.data);
   const sessionId = asString(createSessionData?.id);
   if (!sessionId) throw new Error(`${scenario}: 录制缺少 POST /sessions 的 session id`);
@@ -442,10 +514,27 @@ function loadScenario(scenario: ScenarioName, cwd: string): ScenarioData {
   }
   if (!promptText) throw new Error(`${scenario}: 录制缺少 prompt 出站正文占位`);
 
+  // steer：同一回合的第二次 POST /prompts（第一次是 prompt 本身）。
+  const promptPosts = frames
+    .map(asRecord)
+    .filter((envelope) => envelope?.channel === 'http' && envelope.direction === 'out')
+    .map((envelope) => asRecord(envelope?.payload))
+    .filter((payload) => payload?.method === 'POST' && String(payload.url ?? '').endsWith('/prompts'));
+  const steerBody = asRecord(asRecord(promptPosts[1])?.body);
+  const steerContent = Array.isArray(steerBody?.content) ? asRecord(steerBody!.content[0]) : undefined;
+  const steerText = asString(steerContent?.text);
+
   const recordedFrames = wsInFrames(frames);
   const question = scenario === 'question' ? recoverQuestion(frames) : undefined;
   if (scenario === 'question' && !question) throw new Error('question: 录制缺少可恢复的 pending question');
-  const approval = scenario === 'approval' ? recoverApproval(frames) : undefined;
+  const multi = scenario === 'question-multi' ? recoverQuestions(frames) : undefined;
+  if (scenario === 'question-multi' && !multi) {
+    throw new Error('question-multi: 录制缺少可恢复的多问（≥2 个子问题）');
+  }
+  // shell 也走审批（Bash 命令在 KAP 侧是 approval interaction）：是否真有 pending
+  // 审批由录制决定，不强制 —— 引擎若把 echo 判为免审批，就落回默认直放路径。
+  const wantsApproval = scenario === 'approval' || scenario === 'shell' || scenario === 'shell-error';
+  const approval = wantsApproval ? recoverApproval(frames) : undefined;
   if (scenario === 'approval' && !approval) throw new Error('approval: 录制缺少可恢复的 pending approval');
   const subagent = scenario === 'subagent' ? recoverSubagent(frames) : undefined;
   if (scenario === 'subagent' && !subagent) throw new Error('subagent: 录制缺少子代理派发证据');
@@ -453,11 +542,25 @@ function loadScenario(scenario: ScenarioName, cwd: string): ScenarioData {
     throw new Error('subagent: 录制缺少子代理自身过程流');
   }
 
-  // question / approval 在 pending interaction 后暂停；cancel 在 abort 出站请求前暂停。
+  // question / approval（含 shell 的审批暂停）在 pending interaction 后暂停；
+  // cancel 在 abort 出站请求前暂停。
   let splitIndex = -1;
-  if (scenario === 'question' || scenario === 'approval') {
-    const kind = scenario;
-    const interactionId = scenario === 'question' ? question?.interactionId : approval?.interactionId;
+  if (
+    scenario === 'question' ||
+    scenario === 'question-multi' ||
+    scenario === 'approval' ||
+    ((scenario === 'shell' || scenario === 'shell-error') && approval)
+  ) {
+    const kind =
+      scenario === 'approval' || scenario === 'shell' || scenario === 'shell-error'
+        ? 'approval'
+        : 'question';
+    const interactionId =
+      scenario === 'question'
+        ? question?.interactionId
+        : scenario === 'question-multi'
+          ? multi?.interactionId
+          : approval?.interactionId;
     splitIndex = frames.findIndex((raw) => {
       const envelope = asRecord(raw);
       const payload = asRecord(envelope?.payload);
@@ -503,7 +606,9 @@ function loadScenario(scenario: ScenarioName, cwd: string): ScenarioData {
     recordedFrames,
     beforeFrames,
     afterFrames,
+    ...(steerText === undefined ? {} : { steerText }),
     ...(question === undefined ? {} : { question }),
+    ...(multi === undefined ? {} : { multi }),
     ...(approval === undefined ? {} : { approval }),
     ...(subagent === undefined ? {} : { subagent }),
   };
@@ -567,11 +672,32 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
     promptId: data.promptId,
     recordedHttp: data.httpResponses,
   });
-  const rig = await startKimiPublicPipeline({ cwd, modelId: data.modelId, server });
+  const rig = await startKimiPublicPipeline({
+    cwd,
+    modelId: data.modelId,
+    server,
+    ...(scenario === 'resume' ? { resumeSessionId: data.sessionId } : {}),
+  });
   rigs.push(rig);
 
   const started = await rig.driver.start();
+  // resume 的核心语义：续接后仍是同一个 KAP 会话（不是新建）。
   expect(started.engineSessionId).toBe(data.sessionId);
+  // plan 场景：录制里 prompt 之前有一次 POST /sessions/:id/profile（plan_mode=true）——
+  // 回放必须同源，否则出站帧序列与摘要都对不上。
+  if (scenario === 'plan') {
+    await rig.driver.setPlanMode(true);
+    // 场景级断言：plan 开关必须真的发到 KAP 的 profile 面（agent_config.plan_mode=true），
+    // 而不是只在本地翻一个布尔。start() 也会 POST /profile（模型配置），故按 body 精确匹配。
+    const planProfile = await server.waitForRequest(
+      (request) =>
+        request.method === 'POST' &&
+        request.path.endsWith('/profile') &&
+        asRecord(asRecord(request.body)?.agent_config)?.plan_mode === true,
+      'POST /sessions/:id/profile { agent_config.plan_mode: true }',
+    );
+    expect(asRecord(asRecord(planProfile.body)?.agent_config)?.plan_mode).toBe(true);
+  }
   await server.waitForSubscription();
   expect(server.connections).toHaveLength(1);
   expect(server.clientHelloCount).toBe(1);
@@ -585,6 +711,13 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
   expect(submitted.body).toMatchObject({ content: [{ type: 'text', text: data.promptText }] });
   // 等 prompt POST 响应被适配器消费（active.promptId 落地），再放 WS 完成帧。
   await new Promise<void>((resolve) => setTimeout(resolve, 20));
+
+  // steer 场景：回合已 active，按录制的第二次 POST /prompts 注入补充指令。
+  if (scenario === 'steer') {
+    if (data.steerText === undefined) throw new Error('steer: 录制缺少第二次 POST /prompts');
+    const accepted = await rig.driver.steer(data.steerText);
+    expect(accepted).toBe(true);
+  }
 
   let asked: ScenarioRun['asked'];
   let answerPost: ScenarioRun['answerPost'];
@@ -612,7 +745,36 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
       (event) => event.requestId === data.question?.requestId && event.optionId === data.question?.optionId,
     );
     await sendFrames(server, data.afterFrames);
-  } else if (scenario === 'approval' && data.approval) {
+  } else if (scenario === 'question-multi' && data.multi) {
+    await sendFrames(server, data.beforeFrames);
+    // 逐问作答：适配器在非末题作答后立刻出下一张卡（resolved 也逐卡发），
+    // 末题作答才 POST。所以这里按顺序等每一张卡、答每一张卡。
+    for (const step of data.multi.steps) {
+      const askedEvent = await waitForEvent(
+        rig,
+        'permission.request',
+        (event) => event.requestId === step.requestId && event.isQuestion === true,
+      );
+      rig.driver.answerPermission(askedEvent.requestId, step.optionId);
+      asked = askedEvent;
+    }
+    answerPost = await server.waitForRequest(
+      (request) =>
+        request.method === 'POST' &&
+        request.path === `/api/v1/sessions/${data.sessionId}/interactions/${data.multi?.interactionId}`,
+      'POST /sessions/:id/interactions/:interactionId',
+    );
+    const lastStep = data.multi.steps[data.multi.steps.length - 1]!;
+    resolved = await waitForEvent(
+      rig,
+      'permission.resolved',
+      (event) => event.requestId === lastStep.requestId && event.optionId === lastStep.optionId,
+    );
+    await sendFrames(server, data.afterFrames);
+  } else if (
+    (scenario === 'approval' || scenario === 'shell' || scenario === 'shell-error') &&
+    data.approval
+  ) {
     await sendFrames(server, data.beforeFrames);
     asked = await waitForEvent(
       rig,
@@ -649,6 +811,8 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
   }
 
   await withDeadline(promptPromise, `${scenario} replayed prompt`);
+  // compact：第一段普通回合跑完后，调公开 compact()（KAP 的压缩接口）。
+  if (scenario === 'compact') await withDeadline(rig.driver.compact(), 'compact');
   await rig.driver.settleChanges();
   await waitForSecondStatus(server);
   await rig.driver.dispose();
@@ -985,6 +1149,19 @@ for (const scenario of SCENARIOS) {
       expect(run.report.openTurns).toEqual([]);
       expect(run.rig.driver.errors).toEqual([]);
 
+      if (scenario === 'background') {
+        // 后台派发必须点亮账本：KAP 的 task 帧经适配器转成 background.task.upsert
+        // 或 background.status{alive>0}（只有工具卡带 background 标记不算）。
+        const upserts = run.rig.driver.events.filter((event) => event.type === 'background.task.upsert');
+        const alive = run.rig.driver.events.filter(
+          (event) => event.type === 'background.status' && event.alive > 0,
+        );
+        expect(
+          upserts.length > 0 || alive.length > 0,
+          'background 场景没有点亮后台账本（无 task.upsert 也无 status{alive>0}）',
+        ).toBe(true);
+      }
+
       if (scenario === 'question' && run.data.question) {
         expect(run.asked).toBeDefined();
         expect(run.asked?.options.map((option) => option.optionId)).toEqual(
@@ -1053,6 +1230,25 @@ for (const scenario of SCENARIOS) {
         );
         expect(toolCard?.kind).toBe('tool_call');
         if (toolCard?.kind === 'tool_call') expect(toolCard.status).toBe('completed');
+      }
+
+      if (scenario === 'question-multi' && run.data.multi) {
+        // 多问的核心不变量：每张卡都带回**自己的**答案（不能串答），且整单 POST 覆盖全部子问题。
+        const cards = run.rig.driver.messages.filter(
+          (message): message is Extract<UnifiedMessage, { kind: 'ask_user' }> =>
+            message.kind === 'ask_user',
+        );
+        expect(cards.length).toBe(run.data.multi.steps.length);
+        for (const [index, step] of run.data.multi.steps.entries()) {
+          expect(cards[index]?.answeredOptionId, `第 ${index + 1} 张提问卡未带回答案`).toBe(
+            step.optionId,
+          );
+        }
+        const postedAnswers = asRecord(asRecord(run.answerPost?.body)?.answers);
+        expect(Object.keys(postedAnswers ?? {})).toHaveLength(run.data.multi.steps.length);
+        expect(run.resolved?.optionId).toBe(
+          run.data.multi.steps[run.data.multi.steps.length - 1]!.optionId,
+        );
       }
 
       if (scenario === 'subagent' && run.data.subagent) {

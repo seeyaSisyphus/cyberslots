@@ -70,6 +70,8 @@
     {
       "status": "completed",
       "text": "<text:length=17>",
+      "toolKind": "execute",
+      "toolName": "<text:length=4>",
       "turnId": 1,
       "type": "tool.upsert"
     },

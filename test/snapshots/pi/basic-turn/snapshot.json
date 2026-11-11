@@ -1,7 +1,15 @@
 {
-  "description": "Pi 1.4.0 单回合：prompt ack → text delta → 工具调用 → 权威 message_end（usage 三桶）→ agent_end（非终点）→ agent_settled（唯一静止边界）。防「上游把 agent_end 当回合终点 / 改 message_update 字段名 / usage 三桶改名」的静默漂移。provenance：帧形状取自 Pi 官方 docs/json.md 与 docs/rpc-commands.md，未走 engine-wire-recorder 的通道完整性录制，仓内无法复核来源，故标 legacy-unverified，不得作为认证证据。",
-  "engineVersion": "1.4.0",
-  "protocolGen": "pi.rpc.stdout.v1",
-  "source": "legacy-unverified",
-  "normalizer": "pi.replayEvents"
+  "description": "pi basic-turn: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "1.5.2",
+  "protocolGen": "pi.rpc.v1",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "normalizer": "pi.replayEvents",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  }
 }

@@ -1,0 +1,344 @@
+{
+  "eventTypes": [
+    "session.status",
+    "background.status",
+    "models.update",
+    "modes.update",
+    "turn.started",
+    "system.notice",
+    "thinking.delta",
+    "usage.update",
+    "tool.upsert",
+    "permission.request",
+    "permission.resolved",
+    "text.delta",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "type": "background.status"
+    },
+    {
+      "current": "",
+      "type": "models.update"
+    },
+    {
+      "current": "default",
+      "planMode": false,
+      "type": "modes.update"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "type": "system.notice"
+    },
+    {
+      "text": "<text:length=2><text:length=5><text:length=5><text:length=8><text:length=6><text:length=8><text:length=7><text:length=5><text:length=6><text:length=5><text:length=1><text:length=3><text:length=5><text:length=5><text:length=8><text:length=11><text:length=1><text:length=5><text:length=5><text:length=4><text:length=5><text:length=1><text:length=5><text:length=3><text:length=14><text:length=1><text:length=5><text:length=9><text:length=1><text:length=8><text:length=8><text:length=3><text:length=5><text:length=3><text:length=1><text:length=5><text:length=4><text:length=6><text:length=1><text:length=4><text:length=2><text:length=8><text:length=1>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "size": 950000,
+      "type": "usage.update",
+      "used": 13429
+    },
+    {
+      "text": "<text:length=7><text:length=7><text:length=5><text:length=3><text:length=7><text:length=6><text:length=11><text:length=1><text:length=5><text:length=11><text:length=5><text:length=5><text:length=9><text:length=7><text:length=1><text:length=7><text:length=7><text:length=1><text:length=3><text:length=5><text:length=4><text:length=2><text:length=8><text:length=1><text:length=2><text:length=3><text:length=4><text:length=1><text:length=3><text:length=10><text:length=11><text:length=1><text:length=5><text:length=5><text:length=5><text:length=5><text:length=14><text:length=1><text:length=6><text:length=8><text:length=1><text:length=7><text:length=5><text:length=1><text:length=3><text:length=5><text:length=3><text:length=4><text:length=2><text:length=6><text:length=9><text:length=6><text:length=1><text:length=5><text:length=5><text:length=4><text:length=9><text:length=7><text:length=1><text:length=6><text:length=8><text:length=3><text:length=7><text:length=6><text:length=1><text:length=4><text:length=8><text:length=1><text:length=2><text:length=3><text:length=4><text:length=5><text:length=14><text:length=1>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "command": "<text:length=37>",
+      "status": "in_progress",
+      "toolKind": "execute",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "canBack": false,
+      "isQuestion": false,
+      "multiSelect": false,
+      "options": [
+        {
+          "kind": "allow_once",
+          "optionId": "accept"
+        },
+        {
+          "kind": "allow_always",
+          "optionId": "acceptForSession"
+        },
+        {
+          "kind": "reject_once",
+          "optionId": "decline"
+        }
+      ],
+      "type": "permission.request"
+    },
+    {
+      "optionId": "accept",
+      "type": "permission.resolved"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "status": "awaiting",
+      "type": "session.status"
+    },
+    {
+      "command": "<text:length=37>",
+      "status": "completed",
+      "text": "<text:length=17>",
+      "toolKind": "execute",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "size": 950000,
+      "type": "usage.update",
+      "used": 13820
+    },
+    {
+      "text": "<text:length=4><text:length=7><text:length=7><text:length=1><text:length=5><text:length=3><text:length=1><text:length=8><text:length=8><text:length=5><text:length=3><text:length=8><text:length=1><text:length=5><text:length=6><text:length=5><text:length=7><text:length=7><text:length=1><text:length=3><text:length=4><text:length=4><text:length=7><text:length=6><text:length=1><text:length=6><text:length=3><text:length=5><text:length=8><text:length=8><text:length=8><text:length=1><text:length=4><text:length=13><text:length=6><text:length=1><text:length=7><text:length=1><text:length=2><text:length=3><text:length=1><text:length=3><text:length=2><text:length=3><text:length=3><text:length=1><text:length=6><text:length=8><text:length=10><text:length=4><text:length=2><text:length=10><text:length=1><text:length=6><text:length=1>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=3><text:length=4><text:length=1><text:length=1><text:length=3><text:length=1><text:length=3><text:length=2><text:length=3><text:length=3><text:length=1><text:length=3>",
+      "turnId": 1,
+      "type": "text.delta"
+    },
+    {
+      "size": 950000,
+      "type": "usage.update",
+      "used": 13944
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "type": "turn.ended",
+      "usage": {
+        "apiCalls": 3,
+        "cachedInputTokens": 30080,
+        "contextMax": 950000,
+        "contextUsed": 13944,
+        "inputTokens": 40519,
+        "outputTokens": 674,
+        "totalTokens": 41193
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "kind": "system",
+      "turnId": -1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=2><text:length=5><text:length=5><text:length=8><text:length=6><text:length=8><text:length=7><text:length=5><text:length=6><text:length=5><text:length=1><text:length=3><text:length=5><text:length=5><text:length=8><text:length=11><text:length=1><text:length=5><text:length=5><text:length=4><text:length=5><text:length=1><text:length=5><text:length=3><text:length=14><text:length=1><text:length=5><text:length=9><text:length=1><text:length=8><text:length=8><text:length=3><text:length=5><text:length=3><text:length=1><text:length=5><text:length=4><text:length=6><text:length=1><text:length=4><text:length=2><text:length=8><text:length=1><text:length=7><text:length=7><text:length=5><text:length=3><text:length=7><text:length=6><text:length=11><text:length=1><text:length=5><text:length=11><text:length=5><text:length=5><text:length=9><text:length=7><text:length=1><text:length=7><text:length=7><text:length=1><text:length=3><text:length=5><text:length=4><text:length=2><text:length=8><text:length=1><text:length=2><text:length=3><text:length=4><text:length=1><text:length=3><text:length=10><text:length=11><text:length=1><text:length=5><text:length=5><text:length=5><text:length=5><text:length=14><text:length=1><text:length=6><text:length=8><text:length=1><text:length=7><text:length=5><text:length=1><text:length=3><text:length=5><text:length=3><text:length=4><text:length=2><text:length=6><text:length=9><text:length=6><text:length=1><text:length=5><text:length=5><text:length=4><text:length=9><text:length=7><text:length=1><text:length=6><text:length=8><text:length=3><text:length=7><text:length=6><text:length=1><text:length=4><text:length=8><text:length=1><text:length=2><text:length=3><text:length=4><text:length=5><text:length=14><text:length=1>",
+      "turnId": 1
+    },
+    {
+      "command": "<text:length=37>",
+      "kind": "tool_call",
+      "status": "completed",
+      "text": "<text:length=17>",
+      "toolKind": "execute",
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "accept",
+      "kind": "permission",
+      "optionIds": [
+        "accept",
+        "acceptForSession",
+        "decline"
+      ],
+      "turnId": 1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=4><text:length=7><text:length=7><text:length=1><text:length=5><text:length=3><text:length=1><text:length=8><text:length=8><text:length=5><text:length=3><text:length=8><text:length=1><text:length=5><text:length=6><text:length=5><text:length=7><text:length=7><text:length=1><text:length=3><text:length=4><text:length=4><text:length=7><text:length=6><text:length=1><text:length=6><text:length=3><text:length=5><text:length=8><text:length=8><text:length=8><text:length=1><text:length=4><text:length=13><text:length=6><text:length=1><text:length=7><text:length=1><text:length=2><text:length=3><text:length=1><text:length=3><text:length=2><text:length=3><text:length=3><text:length=1><text:length=6><text:length=8><text:length=10><text:length=4><text:length=2><text:length=10><text:length=1><text:length=6><text:length=1>",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=3><text:length=4><text:length=1><text:length=1><text:length=3><text:length=1><text:length=3><text:length=2><text:length=3><text:length=3><text:length=1><text:length=3>",
+      "turnId": 1
+    },
+    {
+      "backgroundPending": false,
+      "engine": "codex",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "usage": {
+        "apiCalls": 3,
+        "cachedInputTokens": 30080,
+        "contextMax": 950000,
+        "contextUsed": 13944,
+        "inputTokens": 40519,
+        "outputTokens": 674,
+        "totalTokens": 41193
+      }
+    }
+  ],
+  "remoteMessages": [
+    {
+      "kind": "system",
+      "turnId": -1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=2><text:length=5><text:length=5><text:length=8><text:length=6><text:length=8><text:length=7><text:length=5><text:length=6><text:length=5><text:length=1><text:length=3><text:length=5><text:length=5><text:length=8><text:length=11><text:length=1><text:length=5><text:length=5><text:length=4><text:length=5><text:length=1><text:length=5><text:length=3><text:length=14><text:length=1><text:length=5><text:length=9><text:length=1><text:length=8><text:length=8><text:length=3><text:length=5><text:length=3><text:length=1><text:length=5><text:length=4><text:length=6><text:length=1><text:length=4><text:length=2><text:length=8><text:length=1><text:length=7><text:length=7><text:length=5><text:length=3><text:length=7><text:length=6><text:length=11><text:length=1><text:length=5><text:length=11><text:length=5><text:length=5><text:length=9><text:length=7><text:length=1><text:length=7><text:length=7><text:length=1><text:length=3><text:length=5><text:length=4><text:length=2><text:length=8><text:length=1><text:length=2><text:length=3><text:length=4><text:length=1><text:length=3><text:length=10><text:length=11><text:length=1><text:length=5><text:length=5><text:length=5><text:length=5><text:length=14><text:length=1><text:length=6><text:length=8><text:length=1><text:length=7><text:length=5><text:length=1><text:length=3><text:length=5><text:length=3><text:length=4><text:length=2><text:length=6><text:length=9><text:length=6><text:length=1><text:length=5><text:length=5><text:length=4><text:length=9><text:length=7><text:length=1><text:length=6><text:length=8><text:length=3><text:length=7><text:length=6><text:length=1><text:length=4><text:length=8><text:length=1><text:length=2><text:length=3><text:length=4><text:length=5><text:length=14><text:length=1>",
+      "turnId": 1
+    },
+    {
+      "command": "<text:length=37>",
+      "detail": "<text:length=17>",
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "execute",
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "accept",
+      "kind": "permission",
+      "optionIds": [
+        "accept",
+        "acceptForSession",
+        "decline"
+      ],
+      "turnId": 1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=4><text:length=7><text:length=7><text:length=1><text:length=5><text:length=3><text:length=1><text:length=8><text:length=8><text:length=5><text:length=3><text:length=8><text:length=1><text:length=5><text:length=6><text:length=5><text:length=7><text:length=7><text:length=1><text:length=3><text:length=4><text:length=4><text:length=7><text:length=6><text:length=1><text:length=6><text:length=3><text:length=5><text:length=8><text:length=8><text:length=8><text:length=1><text:length=4><text:length=13><text:length=6><text:length=1><text:length=7><text:length=1><text:length=2><text:length=3><text:length=1><text:length=3><text:length=2><text:length=3><text:length=3><text:length=1><text:length=6><text:length=8><text:length=10><text:length=4><text:length=2><text:length=10><text:length=1><text:length=6><text:length=1>",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=3><text:length=4><text:length=1><text:length=1><text:length=3><text:length=1><text:length=3><text:length=2><text:length=3><text:length=3><text:length=1><text:length=3>",
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "scenario": "approval",
+  "wire": {
+    "outbound": [
+      {
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "capabilities": {
+            "experimentalApi": true
+          },
+          "clientInfo": {
+            "name": "cyberslots",
+            "title": "CyberSlots",
+            "version": "0.1.0"
+          }
+        }
+      },
+      {
+        "method": "initialized"
+      },
+      {
+        "id": 2,
+        "method": "thread/start",
+        "params": {
+          "approvalPolicy": "on-request",
+          "cwd": "<cwd>",
+          "sandbox": "workspace-write"
+        }
+      },
+      {
+        "id": 3,
+        "method": "turn/start",
+        "params": {
+          "approvalPolicy": "on-request",
+          "input": [
+            {
+              "text": "<text:length=171>",
+              "type": "text"
+            }
+          ],
+          "threadId": "<uuid>"
+        }
+      },
+      {
+        "id": 0,
+        "result": {
+          "decision": "accept"
+        }
+      }
+    ],
+    "recorded": {
+      "channels": {
+        "proc:in": 220,
+        "proc:out": 5
+      },
+      "in": {
+        "account/rateLimits/updated": 3,
+        "item/agentMessage/delta": 12,
+        "item/commandExecution/requestApproval": 1,
+        "item/completed": 6,
+        "item/reasoning/summaryPartAdded": 3,
+        "item/reasoning/summaryTextDelta": 172,
+        "item/started": 6,
+        "remoteControl/status/changed": 1,
+        "result": 3,
+        "serverRequest/resolved": 1,
+        "thread/readState/changed": 1,
+        "thread/started": 1,
+        "thread/status/changed": 4,
+        "thread/tokenUsage/updated": 3,
+        "turn/completed": 1,
+        "turn/started": 1,
+        "warning": 1
+      },
+      "out": {
+        "initialize": 1,
+        "initialized": 1,
+        "result": 1,
+        "thread/start": 1,
+        "turn/start": 1
+      },
+      "total": 225
+    },
+    "replayed": {
+      "frames": 220,
+      "unmatched": []
+    }
+  }
+}

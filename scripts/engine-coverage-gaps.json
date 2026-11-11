@@ -1,0 +1,13 @@
+{
+  "note": "认证覆盖缺口（G2 场景矩阵的诚实欠账）。每个引擎要么在 scripts/engine-certification-ledger.json 里有 recorded 夹具，要么必须在这里登记缺口与理由；新引擎接入时两者缺一即被 test/engineCertificationCoverage.test.ts 判红 —— 防「加了引擎但没人发现它从没被录制」的静默遗漏。",
+  "gaps": [
+    {
+      "engine": "opencode",
+      "reason": "适配器没有按会话可注入的传输接缝（无 createProcess / createTransport / tap），录制器无法驱动真实 wire；现有 opencode 夹具是 legacy-unverified（可回放、不计认证证据）。补齐需先给 OpencodeAdapter/SSE 客户端加只读接缝。"
+    },
+    {
+      "engine": "qoder",
+      "reason": "Qoder 适配器在内部直接建 ACP 连接，没有 createProcess/tap 注入点；且 test/snapshots 下没有 qoder 夹具。补齐需先加接缝，再按 G2 场景矩阵录制。"
+    }
+  ]
+}
