@@ -43,6 +43,7 @@
     "src/shared/engineGlyphs.test.ts",
     "src/shared/engineGlyphs.ts",
     "src/shared/engineModelCatalog.ts",
+    "src/shared/engineTiers.ts",
     "src/shared/messageFold.ts",
     "src/shared/modelCatalog.ts",
     "src/shared/modelSwitchEffect.test.ts",

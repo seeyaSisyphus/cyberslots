@@ -11,6 +11,8 @@ import { join } from 'node:path';
 
 import type { EngineEvent } from '@shared/types';
 
+import { ClaudeAdapter } from '../../../src/main/engine/claude/ClaudeAdapter';
+import { CodexAdapter } from '../../../src/main/engine/codex/CodexAdapter';
 import { DshAdapter } from '../../../src/main/engine/dsh/DshAdapter';
 import { KimiKapAdapter } from '../../../src/main/engine/kimi/KimiKapAdapter';
 import { OmpAdapter } from '../../../src/main/engine/omp/OmpAdapter';
@@ -23,7 +25,13 @@ import { FakeQoderChannel } from '../../../src/main/engine/qoder/fixtures/fakeCh
 import type { JsonRpcMessage } from '../../../src/main/engine/qoder/qoderProtocol';
 import type { PiFrame } from '../../../src/main/engine/pi/piProtocol';
 import type { OmpFrame } from '../../../src/main/engine/omp/rpcTransport';
+import {
+  createAntigravityHarness,
+  type AntigravityHarness,
+} from '../../../src/main/engine/antigravity/fixtures/fakeAgent';
 
+import { createClaudeFakeAgent, type ClaudeFakeAgent, type ClaudeFakeAgentOptions, type ClaudeFakeRequest } from './claudeFakeAgent';
+import { writeCodexFakeAgent, type CodexFakeAgent, type CodexFakeRequestFrame } from './codexFakeAgent';
 import { FakeDshHost } from './dshDriver';
 import { createEngineEventSource, EngineTestDriver } from './driver';
 import { FakeKapServer, FakeKimiKapHost } from './kimiDriver';
@@ -486,4 +494,173 @@ export function eventsOf<T extends EngineEvent['type']>(
   type: T,
 ): Extract<EngineEvent, { type: T }>[] {
   return events.filter((event): event is Extract<EngineEvent, { type: T }> => event.type === type);
+}
+
+// --------------------------------------------------------------- codex / claude / antigravity
+
+export interface CodexWatchdogPipeline extends WatchdogPipeline {
+  readonly fake: CodexFakeAgent;
+  prompt(text: string): Promise<void>;
+  /** 让假 app-server 主动补发一条协议通知（item/started、item/completed 等）。 */
+  emit(method: string, params: Record<string, unknown>): void;
+  /** 适配器真实写进 stdin 的帧（看门狗 kill 断言 turn/interrupt 出站）。 */
+  frames(method: string): CodexFakeRequestFrame[];
+}
+
+/**
+ * codex 有自己的 app-server 接缝（`CodexAdapterOptions.createProcess` / `cliEntry`）：
+ * 用**真实 Node 子进程**跑假 app-server，回合起跑后挂起，由用例控制 item 生命周期与
+ * interrupt 行为。不碰适配器私有字段。
+ */
+export async function createCodexWatchdogPipeline(options: {
+  cwd: string;
+  fakeDir: string;
+  /** `turn/interrupt` 不回 turn/completed（强杀场景：interrupt 唤不回）。 */
+  ignoreInterrupt?: boolean;
+  /** 忽略 SIGTERM（观察「kill 派单已发、exit 未到」的窗口）。 */
+  ignoreSigterm?: boolean;
+}): Promise<CodexWatchdogPipeline> {
+  const fake = writeCodexFakeAgent(options.fakeDir, {
+    autoCompleteTurns: false,
+    ignoreInterrupt: options.ignoreInterrupt,
+    ignoreSigterm: options.ignoreSigterm,
+    // turn/started 会 feed 并重排看门狗；其到达时点相对假时钟不确定，可能把已排定的
+    // 强杀计时清掉（本文件断言的是「静默窗口 + kill grace」本身，不依赖这一帧）。
+    emitTurnStarted: false,
+  });
+  const source = createEngineEventSource();
+  const adapter = new CodexAdapter(
+    {
+      cwd: options.cwd,
+      cliEntry: fake.cliEntry,
+      createProcess: fake.createProcess,
+      turnTimeoutMin: PROBE_TURN_TIMEOUT_MIN,
+    },
+    source.emit,
+  );
+  const driver = new EngineTestDriver({
+    adapter,
+    engine: 'codex',
+    sessionId: 'codex-watchdog',
+    cwd: options.cwd,
+    eventSource: source,
+  });
+  await driver.start();
+  // 排空启动期通知：`thread/started` 与 `thread/start` 的回执共用同一条 stdout
+  // 字节流，但假时钟推进不等待真实 I/O。负载下该通知可能晚于火灾到达，`feed()`
+  // 会按「火灾后活性恢复」取消刚排定的强杀计时（2026-11-11 并行回归实锤：kill
+  // 计时器被清掉 → watchdog-kill-escalated 缺失）。再发一次真实的 settings 往返
+  // 并等回执：回执在字节流里位于这些通知之后，到达即证明它们已经 dispatch。
+  await driver.setPlanMode(false);
+  return {
+    driver,
+    fake,
+    prompt: (text) => driver.prompt(text),
+    emit: (method, params) => fake.emit(method, params),
+    frames: (method) => fake.requests().filter((frame) => frame.method === method),
+    async dispose() {
+      try {
+        await driver.dispose();
+      } finally {
+        await driver.settleChanges().catch(() => undefined);
+        fake.kill();
+      }
+    },
+  };
+}
+
+export interface ClaudeWatchdogPipeline extends WatchdogPipeline {
+  readonly fake: ClaudeFakeAgent;
+  prompt(text: string): Promise<void>;
+  requests(): ClaudeFakeRequest[];
+  /** 出站 interrupt 帧数（看门狗火灾必须恰好一次）。 */
+  interrupts(): number;
+}
+
+/** claude 的 `cliEntry` / `createProcess` 接缝 + 真实 stream-json 子进程。 */
+export async function createClaudeWatchdogPipeline(options: {
+  cwd: string;
+  fakeOptions?: ClaudeFakeAgentOptions;
+}): Promise<ClaudeWatchdogPipeline> {
+  const fake = createClaudeFakeAgent(options.fakeOptions);
+  const source = createEngineEventSource();
+  const adapter = new ClaudeAdapter(
+    {
+      cwd: options.cwd,
+      cliEntry: fake.cliEntry,
+      createProcess: fake.createProcess,
+      turnTimeoutMin: PROBE_TURN_TIMEOUT_MIN,
+    },
+    source.emit,
+  );
+  const driver = new EngineTestDriver({
+    adapter,
+    engine: 'claude',
+    sessionId: 'claude-watchdog',
+    cwd: options.cwd,
+    eventSource: source,
+  });
+  await driver.start();
+  return {
+    driver,
+    fake,
+    prompt: (text) => driver.prompt(text),
+    requests: () => fake.requests(),
+    interrupts: () =>
+      fake
+        .requests()
+        .filter((request) => request.type === 'control_request' && request.request?.subtype === 'interrupt').length,
+    async dispose() {
+      try {
+        await driver.dispose();
+      } finally {
+        await driver.settleChanges().catch(() => undefined);
+        fake.cleanup();
+      }
+    },
+  };
+}
+
+export interface AntigravityWatchdogPipeline extends WatchdogPipeline {
+  readonly harness: AntigravityHarness;
+  prompt(text: string): Promise<void>;
+  /** 假 ACP agent 收到的入站请求（fire 断言 session/cancel 用）。 */
+  requests(): Array<Record<string, unknown>>;
+}
+
+/** antigravity = 真实 ACP stdio fake agent（`createAntigravityHarness`）+ 真实适配器。 */
+export async function createAntigravityWatchdogPipeline(options: {
+  cwd: string;
+  promptHandler: string;
+  responseHandler?: string;
+}): Promise<AntigravityWatchdogPipeline> {
+  const source = createEngineEventSource();
+  const harness = createAntigravityHarness({
+    eventSink: source.emit,
+    promptHandler: options.promptHandler,
+    ...(options.responseHandler === undefined ? {} : { responseHandler: options.responseHandler }),
+    adapter: { cwd: options.cwd, turnTimeoutMin: PROBE_TURN_TIMEOUT_MIN },
+  });
+  const driver = new EngineTestDriver({
+    adapter: harness.adapter,
+    engine: 'antigravity',
+    sessionId: 'antigravity-watchdog',
+    cwd: options.cwd,
+    eventSource: source,
+  });
+  await driver.start();
+  return {
+    driver,
+    harness,
+    prompt: (text) => driver.prompt(text),
+    requests: () => harness.requests(),
+    async dispose() {
+      try {
+        await driver.dispose();
+      } finally {
+        await driver.settleChanges().catch(() => undefined);
+        await harness.cleanup();
+      }
+    },
+  };
 }

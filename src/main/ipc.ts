@@ -7,6 +7,7 @@ import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from 'electro
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DialogDirKey, rememberDirFrom, withRememberedDir } from './dialogDir';
+import { clearUpgradeMarker, readUpgradeMarker, reconcileUpgradeMarker } from './engine/upgradeMarker';
 import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } from './preview/PreviewProtocol';
 
 import type { AnswerPermissionRequest, FsCreateKind, FsReplaceRequest, FsSearchRequest, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SkillProposalSaveFailureCode, SkillProposalSaveRequest, SkillProposalSaveResult, SkillProposalStatusRequest, SkillProposalStatusResult, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
@@ -321,6 +322,8 @@ export function registerIpc(
       meta,
       sessions.getMessages(sessionId),
       settings.get(),
+      // 运行期 wire 采集（默认关）：开启过才有；一并带走，省一次「请再导出引擎帧」往返。
+      sessions.exportRuntimeWireCapture(sessionId, 'session-log-export'),
     );
   });
   // 远程队列操作回执：渲染层应用 remote.enqueue/steer/remove/move 后落定 RPC 应答。
@@ -620,9 +623,15 @@ export function registerIpc(
   // 版本探测缓存的作废在 core 的回读校验前完成（契约 336）；这里只负责让
   // engineConfigs 的 10s 快照失效（含在途读取），否则升级结束后的首屏会读到旧值。
   const cliUpdateDeps = {
+    // 升级中断标记落在 userData：只有应用被硬杀/崩溃时才会留下，下次启动据此对账。
+    markerDir: app.getPath('userData'),
     gate: {
       busySessions: (e: EngineId) => sessions.engineCliUpdateBlockers(e),
+      // 明细只用于日志/诊断：与计数同源（同一 SessionManager 方法产出），不会分叉。
+      blockersDetail: (e: EngineId) => sessions.engineCliUpdateBlockersDetail(e),
       stopEngine: (e: EngineId) => sessions.stopEngineForCliUpdate(e),
+      // 外部实例（用户自己起的 kimi web）停不掉也不该被替换：有就拒绝升级。
+      externalRunning: (e: EngineId) => sessions.externalEngineRunning(e),
     },
     readCurrent: async (e: EngineId) => {
       const s = settings.get();
@@ -666,10 +675,58 @@ export function registerIpc(
     invalidateEngineConfigsSnapshot();
     onEngineCliUpdateOutcome?.(outcome);
   });
-  handle(IPC.engineCliUpdate, async (_e, engine: EngineId) => {
+  /**
+   * 上次升级是否被硬杀/崩溃打断（POSIX 上 npm 子进程 detached，退出后仍会跑完）。
+   *
+   * 只做「如实对账 + 留痕」：装到目标 / 仍是起点都清标记；既不是起点也不是目标、
+   * 或读不到版本时保留标记并 warn —— 这时 CLI 可能处于半替换状态，界面版本表会
+   * 显示「未安装/读不到」，比假装无事发生更容易被用户发现。
+   */
+  const reconcileInterruptedUpgrade = async (): Promise<void> => {
+    const dir = cliUpdateDeps.markerDir;
+    const marker = readUpgradeMarker(dir);
+    if (!marker) return;
+    const engine = marker.engine as EngineId;
+    let installed: string | undefined;
+    try {
+      installed = await cliUpdateDeps.readCurrent(engine);
+    } catch {
+      installed = undefined;
+    }
+    const verdict = reconcileUpgradeMarker({ marker, installed });
+    if (verdict.kind === 'completed' || verdict.kind === 'not-applied') {
+      clearUpgradeMarker(dir);
+      log.info('engine.update', 'interrupted upgrade reconciled', {
+        engine,
+        from: marker.from,
+        to: marker.to,
+        installed,
+        verdict: verdict.kind,
+      });
+      invalidateEngineConfigsSnapshot();
+      return;
+    }
+    log.warn('engine.update', 'interrupted upgrade left an unverified CLI', {
+      engine,
+      from: marker.from,
+      to: marker.to,
+      installed,
+      verdict: verdict.kind,
+      phase: marker.phase,
+      at: marker.at,
+    });
+    invalidateEngineConfigsSnapshot();
+  };
+  setTimeout(() => {
+    void reconcileInterruptedUpgrade().catch(() => undefined);
+  }, 3_000).unref?.();
+
+  handle(IPC.engineCliUpdate, async (_e, engine: EngineId, options?: { allowUncertified?: boolean }) => {
     // 用户一键升级：只升到认证清单内的版本（未认证时返回 uncertified，提示先跑 doctor）。
+    // `allowUncertified` = 用户在「未认证」提示里显式选择「仍要升级」（一次一确认，不记忆）。
     const result = await runEngineCliUpdate(engine, settings.get(), cliUpdateDeps, {
       enforceCertification: true,
+      allowUncertified: options?.allowUncertified === true,
     });
     // 升级尝试**无论成败**都可能动过包文件：engineConfigs 的 10s 快照必须失效，
     // 否则升级结束后的首屏仍可能读到替换窗口里的「未安装 / 无法自动升级」。

@@ -1075,6 +1075,30 @@ describe('PiAdapter · R2 UI timeout 与看门狗原因归属', () => {
     }
   });
 
+  it('★ 同一 id 重发（扩展 upsert）：旧 timeout 不得把新卡结算掉', async () => {
+    vi.useFakeTimers();
+    try {
+      const h = makeAdapter({ turnTimeoutMin: 30 });
+      await h.adapter.start();
+      h.events.length = 0;
+      const done = h.adapter.prompt('hi');
+      await Promise.resolve();
+      h.channel.emit({ type: 'agent_start' });
+      h.channel.emit({ type: 'extension_ui_request', id: 'ui-dup', method: 'input', title: 'Name?', timeout: 50 });
+      // 扩展重发同一 id（新卡自带更长的 timeout）：旧计时器必须被撤销。
+      h.channel.emit({ type: 'extension_ui_request', id: 'ui-dup', method: 'input', title: 'Name?', timeout: 10_000 });
+      vi.advanceTimersByTime(60);
+      expect(of(h.events, 'permission.resolved')).toHaveLength(0);
+      h.adapter.answerPermission('ui-dup', undefined, 'kept');
+      expect(h.channel.uiResponses.at(-1)).toEqual({ type: 'extension_ui_response', id: 'ui-dup', value: 'kept' });
+      expect(of(h.events, 'permission.resolved')).toHaveLength(1);
+      h.channel.emit({ type: 'agent_settled', aborted: false });
+      await done;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('★ 三原因重叠：UI + retry + compaction 任一存在都不提前 resume，最后结束才恢复', async () => {
     vi.useFakeTimers();
     try {

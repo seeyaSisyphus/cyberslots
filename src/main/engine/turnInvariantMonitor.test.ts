@@ -216,6 +216,24 @@ describe('TurnInvariantMonitor（生产侧运行时观测）', () => {
     m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
     expect(codes()).toEqual([]);
   });
+
+  it('dev 高亮：consoleHighlight 开启时违规同时写 console.warn（不改变审计/日志）', () => {
+    const spy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const m = new TurnInvariantMonitor({ consoleHighlight: true });
+      m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+      m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+      expect(spy).toHaveBeenCalledWith(
+        '[engine-invariant]',
+        'turn.started.duplicate',
+        expect.objectContaining({ sessionId: SESSION, engine: ENGINE, code: 'turn.started.duplicate' }),
+      );
+      expect(codes()).toEqual(['turn.started.duplicate']);
+      expect(logState.warn).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
 
 describe('TurnInvariantMonitor（runtime / ci-only 分流）', () => {

@@ -14,7 +14,7 @@ description: 仅斜线命令触发（纯文档动作，不含 commit，可手动
 
 - **严禁修改任何代码文件**：禁止以任何理由修改业务代码、配置文件、构建脚本、测试代码（如 `src/**`、`mobile/src/**`、`scripts/**` 等）。所有源码与配置文件在此阶段一律**只读**。
 - **严禁借口加注释改代码**：严禁借由“加代码注释防缺陷复发”、“重构优化”、“补类型”等任何借口动代码！代码必须在触发本 skill 之前就已经定型，此阶段碰代码直接违规。
-- **允许修改的文件白名单**：**仅限** `docs/features/**`（`index.md`、`00-changelog.md`、`04-features/**` 等文档）、`docs/bug-patterns/**`（纯代码 bug 避坑模式库）以及确需沉淀规范时的 `docs/agents/*.md`（含 `agents-md sync` 生成的 `docs/agents/INDEX.md`）。根目录 `AGENTS.md` 只剩核心规则 + 脚本生成的领域路由，**本 skill 禁止修改**。除此以外的任何文件一律禁止修改！
+- **允许修改的文件白名单**：**仅限** `docs/features/**`（`index.md`、`00-changelog.md`、`04-features/**` 等文档）、`docs/bug-patterns/**`（纯代码 bug 避坑模式库）以及确需沉淀规范时的 `docs/agents/*.md`（含 `agents-md sync` 生成的 `docs/agents/INDEX.md`）。根目录 `AGENTS.md` 只剩核心规则 + 脚本生成的领域路由，**本 skill 禁止修改**。唯一例外 `scripts/contract-verify.json`：只许为本次新增的契约编号登记绑定条目（见下文「新契约必须带可执行绑定」），不得改动其他条目。除此以外的任何文件一律禁止修改！
 - **严禁包含任何敏感凭据与 IP 地址（绝对安全红线）**：文档、示例代码、配置说明、命令、测试记录及沉淀规范中**绝对严禁出现任何真实的或形式上的 API Key、password、token、Secret、真实 IP 地址（公网/内网/局域网真实 IP）、密钥、密码等敏感信息**！凡需展示接口调用、环境变量、网络配置或测试示例，一律使用标准占位符（如 `<API_KEY>`、`<PASSWORD>`、`<SERVER_IP>`、`your-token`，或保留示例 IP/本地回环如 `127.0.0.1`、`localhost`）严格脱敏，绝不泄漏真实网络资产。
 
 ## 工作区与目标文档（先读这些）
@@ -52,6 +52,7 @@ description: 仅斜线命令触发（纯文档动作，不含 commit，可手动
   本 skill 处于文档同步阶段，**严格禁止修改代码，亦禁止在代码中追加注释**。所有代码改动必须在进入本 skill 前已就绪，此阶段代码绝对只读！
 - **研发与设计规范沉淀（写进 `docs/agents/<域>.md`）**：
   根 `AGENTS.md` 已瘦身为「核心 + 领域路由」（每次请求全量注入，`agents-md check` 守 ≤ 32000 字节），契约正文按领域拆分在 `docs/agents/*.md`（mobile / race / engine / session / remote / worktree / browser-computer / ui / process），全量契约标题索引在 `docs/agents/INDEX.md`（sync 生成物）。若所修 bug 或设计收口涉及**研发规范、设计规范、全局共性或多模块通用约束**（如样式去硬线、对齐公理、状态映射规则、高频避坑约定），用**精简准确的 2-3 句话**作为一条编号契约追加到**对应领域文件**的 `## 契约` 节末尾（编号取当前最大 +1，全局唯一）；随后运行 `node scripts/agents-md.mjs sync` 重生成 `docs/agents/INDEX.md`，再跑 `node scripts/agents-md.mjs check` 确认通过。**严禁把契约正文或标题写进 `AGENTS.md`**，`INDEX.md` 与 `AGENTS.md` 标记区均为生成物、勿手改。**必须保持简洁精练**，严禁废话、严控篇幅、杜绝冗长。
+  **新契约必须带可执行绑定**：沉淀契约后必须跑 `node scripts/contract-verify.mjs` 并通过 —— 它挂在 `npm run typecheck` 链上，新编号未绑定会让此后每个会话的 typecheck 与发布打包全部变红。未绑定时在 `scripts/contract-verify.json` 的 `contracts` 下为该编号登记 `kind`（invariant / visual / process）、`verify`（**已存在且真正断言该行为**的测试文件或门禁脚本，优先取本对话改动/跑过的定向用例）、`owner`（受该契约约束的源码路径）；找不到真正守它的测试 → 不写成编号契约，在回复里注明「需代码会话补测试后再沉淀」。严禁为过门禁登记不相关的测试。
 
 ### 纯代码 bug 的避坑记录（Bug Pattern Registry，强制）
 
@@ -99,7 +100,7 @@ description: 仅斜线命令触发（纯文档动作，不含 commit，可手动
 
 本 skill **不涉及任何 git 写操作**（不 `git add`、不 `git commit`、不 `git stash`、不 `git checkout`），且**严禁修改任何代码文件**。落笔时仍需注意：
 
-- **纯文档编辑**：只 `Edit`/`Write` 本对话涉及的文档（`docs/features/**`、`docs/bug-patterns/**` 及 `docs/agents/**`），绝对不修改任何源代码、配置文件或根 `AGENTS.md`。
+- **纯文档编辑**：只 `Edit`/`Write` 本对话涉及的文档（`docs/features/**`、`docs/bug-patterns/**` 及 `docs/agents/**`）与新契约的绑定条目（`scripts/contract-verify.json`），绝对不修改任何源代码、其他配置文件或根 `AGENTS.md`。
 - 编辑文档文件用精确文件路径，只动本对话涉及的文档；不批量重写其他无关文件。
 - 若已知其他 agent/对话正在改同一份文档 → 先沟通串行或暂缓，避免覆盖对方内容。
 - 不要因本 skill 触发而执行任何 commit/push——那是 `doc-and-commit` 或用户的事。
@@ -112,8 +113,8 @@ description: 仅斜线命令触发（纯文档动作，不含 commit，可手动
 - [ ] `docs/bug-patterns/index.md` 活跃行 ≤30、无重复根因、无敏感信息
 - [ ] 文档范围未越界：只写了本对话的内容与本对话做出的修改（未替其他对话补写/重写、未顺手校正范围外文档）
 - [ ] 已核对最新代码：本对话所改功能未被后续对话更新就按本对话现状写；已被更新则以**最新代码**描述；已被回退/删除（干掉）则不写该功能并按最新代码清掉失效描述（勿按过时改动写）
-- [ ] 【核心禁令】全程未修改任何代码文件（含源码、脚本、配置，未在代码中添加注释），严格只编辑了 `docs/` 下的文档，根 `AGENTS.md` 未改动
-- [ ] 若涉及研发/设计规范或全局共性约定，已用精练准确语言沉淀进 `docs/agents/<域>.md` 并跑 `agents-md.mjs sync` + `agents-md.mjs check`（INDEX.md 无漂移、契约未回流 AGENTS.md；保持简洁精练、严禁冗长废话）
+- [ ] 【核心禁令】全程未修改任何代码文件（含源码、脚本、配置，未在代码中添加注释），只编辑了 `docs/` 下的文档（及新契约在 `scripts/contract-verify.json` 的绑定条目），根 `AGENTS.md` 未改动
+- [ ] 若涉及研发/设计规范或全局共性约定，已用精练准确语言沉淀进 `docs/agents/<域>.md` 并跑 `agents-md.mjs sync` + `agents-md.mjs check` + `contract-verify.mjs`（INDEX.md 无漂移、契约未回流 AGENTS.md、新契约已绑定真实测试；保持简洁精练、严禁冗长废话）
 - [ ] `> 最后更新：` 行日期与摘要已更新
 - [ ] 未执行任何 `git add` / `git commit` / `git stash` / `git checkout`——本 skill 只动文档文件，commit 由 `doc-and-commit` 或用户后续处理
 - [ ] 【安全红线】已核对新写文档与 AGENTS.md，确认**绝对没有任何 key、password、token、真实 IP 地址、密钥、密码等敏感信息**（示例已全量占位符脱敏）

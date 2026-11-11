@@ -188,7 +188,8 @@ const api: CyberSlotsApi = {
   engineConfigsGet: (force) => ipcRenderer.invoke(IPC.engineConfigsGet, force),
   claudeSkillProposalsProbe: (force) => ipcRenderer.invoke(IPC.claudeSkillProposalsProbe, force),
   engineCliVersionsGet: (force) => ipcRenderer.invoke(IPC.engineCliVersionsGet, force),
-  engineCliUpdate: (engine) => ipcRenderer.invoke(IPC.engineCliUpdate, engine),
+  engineCliUpdate: (engine, options) =>
+    ipcRenderer.invoke(IPC.engineCliUpdate, engine, options && { allowUncertified: options.allowUncertified === true }),
   engineCliUpdateCancel: (engine) => ipcRenderer.invoke(IPC.engineCliUpdateCancel, engine),
   onEngineCliUpdateDone: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, result: EngineCliUpdateResult): void => listener(result);
@@ -210,6 +211,7 @@ const api: CyberSlotsApi = {
   antigravityAccountLogin: (slot) => ipcRenderer.invoke(IPC.antigravityAccountLogin, slot),
   antigravityAccountAuthSubmit: (slot, input) => ipcRenderer.invoke(IPC.antigravityAccountAuthSubmit, slot, input),
   antigravityAccountLoginCancel: (slot) => ipcRenderer.invoke(IPC.antigravityAccountLoginCancel, slot),
+  antigravityAccountLogout: (slot) => ipcRenderer.invoke(IPC.antigravityAccountLogout, slot),
   qoderCatalogGet: (force) => ipcRenderer.invoke(IPC.qoderCatalogGet, force),
   onDshCatalogUpdated: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, catalog: DshCatalog): void => listener(catalog);

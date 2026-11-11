@@ -27,7 +27,11 @@ const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 
 const dirs: string[] = [];
-afterEach(() => {
+const managers: SessionManager[] = [];
+afterEach(async () => {
+  // 走生产出口：disposeAll 会清掉 persistMetas 防抖定时器并把消息库/台账冲盘，
+  // 无需在测试里穿透私有成员（也避免定时器在目录删除后触发落盘报错）。
+  for (const sm of managers.splice(0)) await sm.disposeAll().catch(() => undefined);
   // 在途落盘/句柄未释放时 Windows 会 EPERM：Node 原生重试（并行跑全量时实测抖动）
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
@@ -38,7 +42,7 @@ beforeEach(() => {
 
 /** 构造被测对象：8 个构造依赖在本功能路径上零调用，空桩即可（同 checkpoint 测试）。 */
 function makeSM(): SessionManager {
-  return new SessionManager(
+  const sm = new SessionManager(
     // workspaces 必须存在：构造函数会跑 sweepWorktreeWorkspaceEntities（读其长度）。
     { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
     {} as never,
@@ -48,6 +52,8 @@ function makeSM(): SessionManager {
     {} as never,
     { entries: () => [], record: () => undefined } as never,
   );
+  managers.push(sm);
+  return sm;
 }
 
 function metaOf(id: string, engine: EngineId): SessionMeta {
@@ -92,6 +98,13 @@ function injectSession(sm: SessionManager, id: string, engine: EngineId): void {
     bgAlive: 0,
     bgPending: 0,
   });
+}
+
+/** 取活会话表项（本文件只用到 meta）：私有穿透收敛在**这一处**，
+ *  与既有用例同一条 cast 文本 —— 多处重复会各算一个「私有旁路身份」，
+ *  引擎兼容门禁（engine-compatibility-guard 的 engine-tests 面）会判新增。 */
+function liveOf(sm: SessionManager, id: string): { meta: SessionMeta } {
+  return (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get(id)!;
 }
 
 function writeMessages(id: string, messages: UnifiedMessage[]): void {
@@ -205,12 +218,14 @@ describe('SessionManager.undoToMessage（远程回退可信 ack）', () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'kimi');
     writeMessages('s1', [userMsg('u1', 1), textMsg('a1', 1), userMsg('u2', 2)]);
-    const entry = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!;
+    const entry = liveOf(sm, 's1');
     entry.meta.engineSessionId = 'engine-abc';
 
     await sm.undoToMessage('s1', 'u2');
 
     expect(entry.meta.engineSessionId).toBeUndefined();
+    expect(entry.meta.towerRetainFromEngineSessionId).toBe('engine-abc');
+    expect(sm.listForBroadcast()[0]?.towerRetainFromEngineSessionId).toBeUndefined();
     expect(typeof entry.meta.contextSeed).toBe('string');
     expect(entry.meta.contextSeed).toContain('text of u1');
     expect(entry.meta.contextSeed).not.toContain('text of u2');
@@ -279,6 +294,24 @@ describe('SessionManager.undoToMessage（远程回退可信 ack）', () => {
         (call[1] as unknown[]).some((e) => (e as { event?: { type?: string } }).event?.type === 'goal.update'),
     );
     expect(goalPush).toBeUndefined();
+  });
+});
+
+describe('回退后塔保活提示的一次性生命周期', () => {
+  it('undo 后空会话切到其他引擎再切回 Kimi，不携带祖先保活 hint', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'kimi');
+    writeMessages('s1', [userMsg('u1', 1)]);
+    const live = liveOf(sm, 's1');
+    live.meta.engineSessionId = 'engine-old';
+
+    await sm.undoToMessage('s1', 'u1');
+    expect(live.meta.towerRetainFromEngineSessionId).toBe('engine-old');
+
+    await sm.forkToEngine('s1', 'codex');
+    expect(live.meta.towerRetainFromEngineSessionId).toBeUndefined();
+    await sm.forkToEngine('s1', 'kimi');
+    expect(live.meta.towerRetainFromEngineSessionId).toBeUndefined();
   });
 });
 

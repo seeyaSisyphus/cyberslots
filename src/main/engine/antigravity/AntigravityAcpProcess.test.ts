@@ -136,6 +136,28 @@ describe('AntigravityAcpProcess + probeAntigravityAcp', () => {
     expect(phases).toEqual(['session/close']);
   });
 
+  it('tap 只读透传原始 NDJSON 分片（录制器接缝），不改变握手结果', async () => {
+    const fake = fixture(respondInitialize);
+    const written: string[] = [];
+    const read: string[] = [];
+    const result = await probeAntigravityAcp({
+      cwd: fake.dir,
+      resolveSpawn: fake.resolveSpawn,
+      createSession: false,
+      createProcess: (options) =>
+        createAntigravityAcpProcess({
+          ...options,
+          tap: {
+            onWrite: (chunk) => written.push(Buffer.from(chunk).toString('utf8')),
+            onRead: (chunk) => read.push(Buffer.from(chunk).toString('utf8')),
+          },
+        }),
+    });
+    expect(result.status).toBe('initialized');
+    expect(written.join('')).toContain('initialize');
+    expect(read.join('')).toContain('agentInfo');
+  });
+
   it('握手超时与协议畸形都显式报错，并完成进程清理', async () => {
     const silent = fixture('void message;');
     const phases: string[] = [];

@@ -35,13 +35,20 @@ function pair(seq: number, title: string, toolKind: string, toolCallId: string):
   ];
 }
 
+/** 追加一条正文尾巴：让工具组成为「历史组」而不是运行中的尾组 —— 本文件钉的是
+ *  摘要行文案；运行中的尾组现在是活动窗（见 SubagentTranscript.liveWindow 用例）。 */
+function withTailText(entries: SubagentTranscriptEntry[]): SubagentTranscriptEntry[] {
+  const seq = (entries.at(-1)?.seq ?? 0) + 1;
+  return [...entries, { seq, kind: 'text', text: 'DONE', ts: seq }];
+}
+
 async function render(entries: SubagentTranscriptEntry[]): Promise<HTMLElement> {
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
   roots.push(root);
   await act(async () => {
-    root.render(<SubagentTranscriptBody entries={entries} closed={false} />);
+    root.render(<SubagentTranscriptBody entries={withTailText(entries)} closed={false} />);
   });
   return host;
 }

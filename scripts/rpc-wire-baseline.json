@@ -1,10 +1,15 @@
 {
-  "desktopMethods": 153,
-  "desktopEvents": 23,
-  "mobileMethods": 148,
-  "mobileEventsAsserted": 22,
-  "unresolvedCalls": 0,
+  "desktopMethods": 161,
+  "desktopEvents": 24,
+  "mobileMethods": 156,
+  "mobileEventsAsserted": 23,
+  "unresolvedCalls": 2,
   "staleTimeoutKeys": 0,
+  "unresolvedCallKeys": [
+    "mobile/src/store/remoteStore.ts:client.call(method)",
+    "mobile/src/store/remoteStore.ts:client.call(method, params)"
+  ],
+  "staleTimeoutKeyNames": [],
   "missingMethods": [],
   "missingEvents": [],
   "history": [
@@ -15,6 +20,14 @@
       "desktopEvents": 23,
       "mobileMethods": 148,
       "mobileEventsAsserted": 22
+    },
+    {
+      "date": "2026-11-10",
+      "reason": "remoteStore 的 refreshArchivedSessions / renameSession 抽出 action 工厂后，call 以 (method)=>client.call(method) 透传，方法名字面量在 action 模块内（运行时固定），静态 AST 不可解析；仅接受这两处 unresolved，其余口径不变",
+      "desktopMethods": 161,
+      "desktopEvents": 24,
+      "mobileMethods": 156,
+      "mobileEventsAsserted": 23
     }
   ]
 }

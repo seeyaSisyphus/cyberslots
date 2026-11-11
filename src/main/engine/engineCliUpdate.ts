@@ -75,6 +75,7 @@ import type {
 import { certifiedVersionList } from '@shared/engineCertification';
 import { L } from '../i18n';
 import { log } from '../log/logger';
+import { blockersForLog, blockersOf, planBlockedRecheck } from './cliUpdateBusyGate';
 import { npmShimSuffixes, resolveNpmCliJs, resolveNpmCommand } from '../platform/npmExecutable';
 import { isAbsolutePath, isPathWithin, isSamePath, relativePath } from '../util/pathFlavor';
 import { invalidateAllCliVersionProbes } from './cliVersionProbe';
@@ -82,11 +83,18 @@ import { invalidateEngineConfigVersionCache } from '../config/engineConfigs';
 import { clearPiCatalog } from './pi/piCatalog';
 import { classifyEntry, normalizeInstallType, type CliInstallType } from './cliInstallType';
 import { compareVersions, newestNpmPackage, npmNodeModulesRoots } from './npmGlobal';
+import { clearUpgradeMarker, writeUpgradeMarker } from './upgradeMarker';
 import {
   decideAfterInstall,
   needsCertification,
   resolveUpdateTarget,
 } from './engineCliUpdatePolicy';
+import {
+  explainNpmFailure,
+  parseOmpUpdateCheck,
+  parseQoderUpdateCheck,
+  type SelfCheckResult,
+} from './engineCliUpdateParsers';
 import { spawnProbe, spawnProbeWithProgress, type SpawnProbeProgressResult, type SpawnProbeResult } from './spawnProbe';
 import {
   adoptVendorTemp,
@@ -125,16 +133,6 @@ interface ResolvedSpec {
   installType?: CliInstallType;
   /** PATH 形态的 shell 解析开关（原生 exe 不需要）。 */
   shell?: boolean;
-}
-
-/** 自带更新器的检查结果（只用于原生/PATH 形态）。 */
-export interface SelfCheckResult {
-  /** 更新器报告的当前版本（可选，用于补齐快照缺失）。 */
-  current?: string;
-  /** 更新器报告的目标版本（可选；没有 check 能力时为空）。 */
-  latest?: string;
-  /** true = 明确有新版；false = 明确已最新；undefined = 输出不可解析。 */
-  hasUpdate?: boolean;
 }
 
 /**
@@ -210,59 +208,6 @@ interface EngineCliSpec {
    *  用途：包确实装着、但 CLI 起不来（如 omp 18.14.0 要求 Bun >= 1.4.4），
    *  版本表不能把它写成「未安装」；同时把根因透给用户。 */
   versionError?: () => string | undefined;
-}
-
-/**
- * 解析 `omp update --check` 的输出（纯函数，导出供单测直接钉）。
- *
- * 真机实测（2026-10-19，omp/18.8.7）：
- *   Current version: 18.8.7
- *   New version available: 18.12.2
- * 已最新时输出 `Already up to date.`（无目标版本行）。输出可能带 ANSI 颜色，
- * 先剥掉再匹配；认不出返回 undefined（编排层按「可委托更新」处理，不编造目标）。
- */
-export function parseOmpUpdateCheck(out: string): SelfCheckResult | undefined {
-  const clean = out.replace(/\x1b\[[0-9;]*m/g, '');
-  const stripV = (v: string | undefined): string | undefined => v?.replace(/^v/i, '');
-  // 只取 semver 形状，避免把 `18.12.2.` 这类尾标点带进 compareVersions。
-  const VERSION = String.raw`v?\d+\.\d+(?:\.\d+)?(?:-[\w.]+)?`;
-  const current = stripV(new RegExp(`Current version:\\s*(${VERSION})`, 'i').exec(clean)?.[1]);
-  const latest = stripV(new RegExp(`New version available:\\s*(${VERSION})`, 'i').exec(clean)?.[1]);
-  if (latest) return { current, latest, hasUpdate: true };
-  // 只认完整的「已最新」行；`Not up to date` 这类否定句不能误判成已最新。
-  // 允许行首状态符号（真机输出是 `✔ Already up to date`）。
-  if (/^\s*[^\p{L}\p{N}]*\s*(?:already\s+up to date|(?:omp\s+)?is\s+up to date|up to date)\.?\s*$/imu.test(clean)) {
-    return { current, latest: current, hasUpdate: false };
-  }
-  return current ? { current } : undefined;
-}
-
-/**
- * 解析 `qodercli update --check` 的输出（纯函数，导出供单测直接钉）。
- *
- * 真机实测（2026-11-10，qodercli/1.1.86，已是最新时）：
- *   Qoder CLI update (check only)
- *
- *   Checking for updates...
- *   Already at the latest version (1.1.86).
- * 有新版时的文案取自 1.1.86 二进制里的字符串 `Update available: `（是否同时打印
- * 当前版本未知），故只认目标版本，`current` 交给快照补齐。
- *
- * 认不出就返回 undefined：编排层按 `delegated` 处理，**不编造目标版本** ——
- * 一个假的「有新版」会换来一次假的升级与一次假回滚。
- */
-export function parseQoderUpdateCheck(out: string): SelfCheckResult | undefined {
-  const clean = out.replace(/\x1b\[[0-9;]*m/g, '');
-  const VERSION = String.raw`v?\d+\.\d+(?:\.\d+)?(?:-[\w.]+)?`;
-  const upToDate = new RegExp(`already at the latest version\\s*\\(\\s*(${VERSION})\\s*\\)`, 'i').exec(clean);
-  const upToDateVersion = upToDate?.[1];
-  if (upToDateVersion) {
-    const version = upToDateVersion.replace(/^v/i, '');
-    return { current: version, latest: version, hasUpdate: false };
-  }
-  const availableVersion = new RegExp(`update available:\\s*(${VERSION})`, 'i').exec(clean)?.[1];
-  if (availableVersion) return { latest: availableVersion.replace(/^v/i, ''), hasUpdate: true };
-  return undefined;
 }
 
 const ENGINE_CLI_SPECS: Partial<Record<EngineId, EngineCliSpec>> = {
@@ -1382,12 +1327,49 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
 
 // ------------------------------------------------------------------ 执行
 
-/** 忙闸 + 停引擎：由 SessionManager 注入（避免 engine 层反向依赖）。 */
+/** 升级忙闸的挡路原因 —— **只列会丢产出/丢回合的在途工作**。
+ *  由 `SessionManager.cliUpdateBlockReasons` 产出（单一实现，判据与明细同源）。
+ *  刻意**不含**「能否挂起适配器」那一组可终身成立的条件（陈旧未终态工具卡、
+ *  sidechat/赛马角色策略、paused goal）—— 它们与在途无关，却曾把升级队列永久钉死
+ *  且零留痕（2026-11-10 事故）。 */
+export type EngineCliUpdateBlockReason =
+  | 'starting'
+  | 'running'
+  | 'awaiting'
+  | 'turn-open'
+  | 'dispatching'
+  | 'dispatch-abort'
+  | 'steer'
+  | 'undo'
+  | 'goal'
+  | 'background';
+
+/** 忙闸明细条目：日志/诊断用摘要，**不含会话标题**（标题属用户内容，不入日志）。
+ *  同一份明细以后可用于设置页「被哪个会话占住」的呈现（本次未接 UI）。 */
+export interface EngineCliUpdateBlocker {
+  sessionId: string;
+  /** 会话状态枚举（idle/running/awaiting/starting…）。 */
+  status: string;
+  archived?: boolean;
+  reasons: EngineCliUpdateBlockReason[];
+}
+
 export interface EngineCliUpdateGate {
   /** 该引擎此刻挡着换代的会话数（0 = 可安全停进程）。 */
   busySessions: (engine: EngineId) => number;
+  /** 忙闸明细（可选；未接线时日志只报数字）。**只用于留痕/诊断**：判据仍是
+   *  `busySessions`，两者由同一实现产出才不会分叉。实现失败必须自行降级为空，
+   *  不得把「能升级」变成异常。 */
+  blockersDetail?: (engine: EngineId) => EngineCliUpdateBlocker[];
   /** 停掉该引擎全部进程并等死透（调用方已确认 busySessions === 0）。 */
   stopEngine: (engine: EngineId) => Promise<void>;
+  /** 该引擎是否有「本程序未托管、但用户正在跑」的实例（如被 adopt 的外部 kimi web）。
+   *
+   *  `busySessions` 只数**本程序的会话**：外部实例没有会话，忙闸会给出 0，于是
+   *  npm 会在用户正在用的那份 CLI 上替换包文件 —— 升完版本表显示新版本，用户手里
+   *  的 server 仍跑旧代码（"升了却没生效"）。有外部实例时一律拒绝并提示先关闭。
+   *  实现失败必须降级为 false，不得把「能升级」变成异常。 */
+  externalRunning?: (engine: EngineId) => boolean;
 }
 
 /** 升级结果。用**单一形状**（而非 ok 判别联合）是因为消费端几乎总要读
@@ -1428,6 +1410,8 @@ export type EngineCliUpdateQueued = EngineCliUpdateOutcome & { queued: true; blo
 
 export interface EngineCliUpdateDeps {
   gate: EngineCliUpdateGate;
+  /** userData 目录（升级中断标记落盘位置）。缺省则不落标记（单测/无盘环境）。 */
+  markerDir?: string;
   /** 重新读取当前版本（升级后校验用；注入以便单测）。 */
   readCurrent: (engine: EngineId) => Promise<string | undefined>;
 }
@@ -1497,7 +1481,18 @@ export function resetEngineCliUpdateRunning(): void {
  */
 const queued = new Map<
   EngineId,
-  { requestedAt: number; blockers: number; allowUncertified?: boolean; enforceCertification?: boolean }
+  {
+    requestedAt: number;
+    blockers: number;
+    allowUncertified?: boolean;
+    enforceCertification?: boolean;
+    /** 兜底复查次数（诊断：入队后到底被复查过几次、每次是否仍忙）。 */
+    rechecks?: number;
+    /** 最近一次复查时刻。 */
+    lastRecheckAt?: number;
+    /** 上一次「复查仍忙」留痕的时刻（限频，避免 30s 一条刷屏）。 */
+    lastBlockedLogAt?: number;
+  }
 >();
 
 export function engineCliUpdateQueued(): EngineId[] {
@@ -1532,15 +1527,24 @@ export function emitEngineCliUpdateOutcome(outcome: EngineCliUpdateOutcome): voi
   }
 }
 
-/** 入队（已排队则幂等更新 blockers）。 */
-function enqueue(engine: EngineId, blockers: number, options: EngineCliUpdateOptions = {}): EngineCliUpdateQueued {
+/** 入队（已排队则幂等更新 blockers）。`detail` 只用于留痕，不参与判据。 */
+function enqueue(
+  engine: EngineId,
+  blockers: number,
+  options: EngineCliUpdateOptions = {},
+  detail?: readonly EngineCliUpdateBlocker[],
+): EngineCliUpdateQueued {
   queued.set(engine, {
     requestedAt: Date.now(),
     blockers,
     ...(options.allowUncertified === true ? { allowUncertified: true } : {}),
     ...(options.enforceCertification === true ? { enforceCertification: true } : {}),
   });
-  log.info('engine.update', 'engine CLI upgrade queued (engine busy)', { engine, blockers });
+  log.info('engine.update', 'engine CLI upgrade queued (engine busy)', {
+    engine,
+    blockers,
+    blockedBy: blockersForLog(detail),
+  });
   return { ok: false, queued: true, engine, blockers };
 }
 
@@ -2008,32 +2012,6 @@ interface NpmInstallRun {
  * 只认两件事：① registry 不是官方源；② 缺失的包**不是**本次安装目标本身
  * （目标本身不存在是另一码事，原样透出 npm 报错更准确）。
  */
-export function explainNpmFailure(args: {
-  stderr: string;
-  registry: string;
-  packageName?: string;
-  target?: string;
-  prefix?: string;
-  allowScripts?: string;
-}): string | undefined {
-  const { stderr, registry, packageName, target, prefix, allowScripts } = args;
-  if (!packageName) return undefined;
-  if (registry.replace(/\/+$/, '') === 'https://registry.npmjs.org') return undefined;
-  const missing = /notarget No matching version found for\s+((?:@[^\s@]+\/)?[^\s@]+)@([^\s]+)/.exec(stderr);
-  if (!missing) return undefined;
-  const missingName = missing[1] ?? '';
-  const missingVersion = (missing[2] ?? '').replace(/[.,;:]+$/, '');
-  if (!missingName || !missingVersion) return undefined;
-  if (missingName === packageName) return undefined;
-  const command =
-    `npm_config_registry=https://registry.npmjs.org npm i -g --prefix "${prefix ?? '<npm 全局根>'}"` +
-    `${allowScripts ? ` --allow-scripts=${allowScripts}` : ''} ${packageName}@${target ?? 'latest'}`;
-  return L(
-    `你的 npm 源（${registry}）还没同步 ${missingName}@${missingVersion}：上游已发版、镜像滞后，不是版本不存在。等镜像同步后重试；或本次临时改走官方源（postinstall 里的嵌套 npm 会继承这个环境变量）：\n${command}`,
-    `Your npm registry (${registry}) has not synced ${missingName}@${missingVersion} yet — upstream is ahead of the mirror; the version does exist. Retry once the mirror catches up, or install from the official registry for this run (the nested npm in postinstall inherits the env var):\n${command}`,
-  );
-}
-
 /**
  * 以 `node <npm-cli.js> install -g …` 形态执行 npm（**不经 shell**）。
  *
@@ -2354,7 +2332,7 @@ async function runEngineCliUpdateCore(
   // ① 忙闸：有在跑的会话就**入队等空闲**（不停进程、不打断回合）。
   // omp 家族共享同一二进制（当前只有 omp 一个成员）：任一会话在跑都不能动 exe。
   const blocking = busyForEngine(engine, deps.gate);
-  if (blocking > 0) return enqueue(engine, blocking, options);
+  if (blocking > 0) return enqueue(engine, blocking, options, blockersOf(deps.gate, engine));
 
   // ② 先占住 running，再算计划 —— 计划里有 15s 的 omp check / 12s registry 查询，
   // 不先占锁会让并发点击/队列 sweep 各自再跑一遍 stopEngine + 更新器。
@@ -2375,6 +2353,23 @@ async function runEngineCliUpdateCore(
   let updaterCommand: string | undefined;
   /** 计划在执行期一直可见：catch 回滚需要 from/to/prefix。 */
   let plan: EngineCliUpdatePlan | undefined;
+  /** 破坏性阶段一旦开始就落盘标记：应用被硬杀/崩溃时，下次启动靠它对账。 */
+  const markInFlight = (phase: 'npm' | 'self-updater' | 'direct-download'): void => {
+    const dir = deps.markerDir;
+    if (!dir || plan === undefined) return;
+    try {
+      writeUpgradeMarker(dir, {
+        engine,
+        from: plan.from,
+        to: plan.to,
+        at: new Date().toISOString(),
+        phase,
+      });
+    } catch (err) {
+      // 标记失败不得影响升级本身：它只是「下次启动对账」的辅助凭据。
+      log.warn('engine.update', 'upgrade marker write failed', { engine, error: String(err) });
+    }
+  };
   /** 是否真的走到了「升级成功」出口：失败/取消路径要在 finally 里作废版本缓存。 */
   let succeeded = false;
   /** 这次尝试是否动过包文件 / 读到了不可信的探测失败：决定 finally 是否作废版本缓存。 */
@@ -2427,6 +2422,22 @@ async function runEngineCliUpdateCore(
     }
 
     method = plan.method;
+    // 外部实例闸：用户自己起的（被 adopt 的）engine server 不在本程序进程树里，
+    // 停引擎停不掉它；此时替换包文件 = 在用户正在用的那份 CLI 上动手。拒绝并说明。
+    if (deps.gate.externalRunning?.(engine) === true) {
+      return {
+        ok: false,
+        engine,
+        from: plan.from,
+        to: plan.to,
+        code: 'busy',
+        reason: 'external-instance',
+        message: L(
+          '该引擎有一个你手动启动的外部实例正在运行，升级会替换它正在用的程序文件。请先关闭该实例再升级。',
+          'An external instance of this engine is running (started outside this app). Upgrading would replace the files it is using — close it first.',
+        ),
+      };
+    }
     // 版本认证闸：有认证清单的引擎，目标版本未认证时默认拒绝。升级流程是
     // 「doctor 录制 → 审阅差异 → promote 台账 → 把版本写进 @shared/engineCertification」，
     // 而不是先升上去再靠用户踩雷。显式 allowUncertified 才放行（UI 的「仍要升级」）。
@@ -2469,7 +2480,7 @@ async function runEngineCliUpdateCore(
           message: L('已取消升级', 'Upgrade cancelled'),
         };
       }
-      return enqueue(engine, blockingAfterPlan, options);
+      return enqueue(engine, blockingAfterPlan, options, blockersOf(deps.gate, engine));
     }
 
     // 自带更新器执行规格必须在任何破坏性动作（stopEngine）之前校验。
@@ -2513,7 +2524,7 @@ async function runEngineCliUpdateCore(
     // 网络探测（元数据 12s + 测速 10s）期间用户可能新起会话：停进程前必须再查一次，
     // 否则会把「点完升级后才开始的对话」直接 dispose 掉。
     const blockingAfterProbe = busyForEngine(engine, deps.gate);
-    if (blockingAfterProbe > 0) return enqueue(engine, blockingAfterProbe, options);
+    if (blockingAfterProbe > 0) return enqueue(engine, blockingAfterProbe, options, blockersOf(deps.gate, engine));
 
     emitProgress(engine, { phase: 'stopping' }, true);
     // 从这里开始进入「会动包文件」的阶段：失败/取消时版本缓存必须作废
@@ -2538,6 +2549,7 @@ async function runEngineCliUpdateCore(
     if (method === 'self') {
       if (direct) {
         destructiveStarted = true;
+        markInFlight('direct-download');
         updaterCommand = exec!.command;
         const outcome = await runDirectDownload(engine, direct);
         if (!outcome.ok) {
@@ -2547,6 +2559,7 @@ async function runEngineCliUpdateCore(
       } else {
         const vendorStartedAt = Date.now();
         destructiveStarted = true;
+        markInFlight('self-updater');
         updaterCommand = exec!.command;
         cleanStaleArtifacts(exec!.command);
         const vendor = await spawnSelfUpdate(engine, exec!, {
@@ -2634,6 +2647,7 @@ async function runEngineCliUpdateCore(
     } else {
       emitProgress(engine, { phase: 'installing' }, true);
       destructiveStarted = true;
+      markInFlight('npm');
       const npmRun = await spawnNpmInstall(plan as NpmUpdatePlan);
       npmExecuted = npmRun.executed;
       res = npmRun.res;
@@ -2951,6 +2965,15 @@ async function runEngineCliUpdateCore(
     aborters.delete(engine);
     cancelledEngines.delete(engine);
     endProgress(engine);
+    // 走到这里说明进程还活着（成功/失败/取消/回滚都算终态）：标记只在硬杀/崩溃时
+    // 才有意义，正常收尾必须清掉，否则下次启动会把一次正常升级当「中断」对账。
+    if (deps.markerDir !== undefined && destructiveStarted) {
+      try {
+        clearUpgradeMarker(deps.markerDir);
+      } catch (err) {
+        log.warn('engine.update', 'upgrade marker clear failed', { engine, error: String(err) });
+      }
+    }
     // 升级窗口结束：稳定读数只服务于「进行中」，收尾后必须清掉 —— 否则下一拍
     // 重算若赶上探测失败，会把旧读数当成权威值继续回放。
     stableInfo.delete(engine);
@@ -3036,7 +3059,11 @@ export async function flushQueuedEngineCliUpdate(
   const blocking = busyForEngine(target, deps.gate);
   if (blocking > 0) {
     const previous = queued.get(target)!;
-    queued.set(target, { ...previous, blockers: blocking });
+    // 限频留痕 + 账本推进收在 `cliUpdateBusyGate`（首次立即一条、此后 10 分钟一条；
+    // 原实现只回写内部计数、零日志，「为什么一直排队」在日志里完全不可见）。
+    const plan = planBlockedRecheck(previous, blocking, Date.now(), deps.gate, target);
+    queued.set(target, { ...previous, ...plan.patch });
+    if (plan.log) log.info('engine.update', 'queued engine CLI upgrade still blocked', plan.log);
     return;
   }
   const queuedEntry = queued.get(target)!;

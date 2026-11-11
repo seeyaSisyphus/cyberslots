@@ -63,11 +63,21 @@ function normalizeFrames(frames: unknown[]): unknown {
   return events;
 }
 
-const scenarios = listScenarios(ENGINE);
+/**
+ * 本用例只覆盖 **legacy 协议**夹具（裸通知帧 + `normalizer: 'codex.onNotification'`）。
+ * 目录里后来新增的 proc 信封夹具（`codex.appServer`，6 个场景）由
+ * `test/snapshot/codex.appServer.replay.test.ts` 覆盖；若这里继续用
+ * `listScenarios()` 全量遍历，一次新录制就会把 legacy 断言打红（2026-11-11 实测
+ * 6 failed）。故场景集合钉死为三个 legacy 目录，并断言它们没有被误删。
+ */
+const LEGACY_SCENARIOS = ['agent-message-delta', 'command-execution', 'parent-child-thread-split'] as const;
+const scenarios = listScenarios(ENGINE).filter((name) =>
+  (LEGACY_SCENARIOS as readonly string[]).includes(name),
+);
 
 describe(`codex 适配器会话回放（${scenarios.length} 个场景）`, () => {
-  it('场景目录非空（防夹具被误删后测试静默通过）', () => {
-    expect(scenarios.length).toBeGreaterThan(0);
+  it('三个 legacy 场景目录都在（防夹具被误删后测试静默通过）', () => {
+    expect(scenarios.sort()).toEqual([...LEGACY_SCENARIOS].sort());
   });
 
   for (const scenario of scenarios) {

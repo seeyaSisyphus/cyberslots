@@ -8,7 +8,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { cleanGoalObjective, sanitizeGoalSystemMessage } from './goal';
+import { cleanGoalObjective, formatGoalDuration, sanitizeGoalSystemMessage } from './goal';
 
 describe('cleanGoalObjective', () => {
   it('纯文本目标保持原样', () => {
@@ -141,4 +141,18 @@ for (const [name, input, expected] of SANITIZE_CASES) {
 it('sanitizeGoalSystemMessage 特征化：null / undefined 原样返回', () => {
   expect(sanitizeGoalSystemMessage(null as unknown as string)).toBe(null);
   expect(sanitizeGoalSystemMessage(undefined as unknown as string)).toBe(undefined);
+});
+
+describe('formatGoalDuration / sanitizeGoalSystemMessage 边界', () => {
+  it('用时格式化中英双口径：<1 分钟 / 整分 / 分+秒 / 负值归零', () => {
+    expect(formatGoalDuration(5, 'zh')).toBe('5 秒');
+    expect(formatGoalDuration(60, 'zh')).toBe('1 分钟');
+    expect(formatGoalDuration(65, 'en')).toBe('1m 5s');
+    expect(formatGoalDuration(120, 'en')).toBe('2m');
+    expect(formatGoalDuration(-3, 'zh')).toBe('0 秒');
+  });
+
+  it('不含完成公告特征的系统文案原样返回', () => {
+    expect(sanitizeGoalSystemMessage('普通系统公告：已切换引擎')).toBe('普通系统公告：已切换引擎');
+  });
 });

@@ -234,32 +234,36 @@ describe('跨端子代理转录语义 parity', () => {
     expect(mobile.textContent, '移动：展开后过程行缺失').toContain('f1.ts');
   });
 
-  it('活动组摘要同为英文口径（Read N files）', async () => {
+  it('进行中的活动组双端同一口径：动词 + 真实调用步数（英文标注、不随界面语言变）', async () => {
     const entries = readEntries(3);
 
     const desktop = await mount(<DesktopTranscriptBody entries={entries} closed={false} sessionId="parity" />);
     const mobile = await mount(<MobileTranscriptBody entries={toMobile(entries)} closed={false} taskId="parity" />);
 
-    // 摘要来自 @shared/toolPresentation（双端同一实现），英文是引擎行为标注、不随界面语言变。
-    expect(desktop.textContent).toContain('Read 3 files');
-    expect(mobile.textContent).toContain('Read 3 files');
+    // 运行中的尾组走「活动窗」口径（与主对话同款）：动词 + 步数，**不再**渲染折叠摘要行
+    // —— 折叠摘要（Read N files / Used N tools）属于终态组，由
+    // @shared/toolPresentation 的单测与子代理转录摘要测试（SubagentTranscript.toolSummary）
+    // 覆盖；两端在这里只锁「进行态语义同构」，不重复锁终态摘要。
+    for (const [end, host] of [['desktop', desktop], ['mobile', mobile]] as const) {
+      expect(host.textContent, `${end}: 进行态动词缺失`).toContain('Exploring');
+      expect(host.textContent, `${end}: 步数不是真实调用数`).toContain('3 steps');
+    }
   });
 
-  it('多类别活动组：折叠 Used 2 tools，展开 breakdown 均为 1 command · 1 file read（双端同构）', async () => {
+  it('进行中的多类别活动组双端同构：命令类动词 Running + 2 步 + 两条预览行', async () => {
     const entries = mixedEntries();
 
     const desktop = await mount(<DesktopTranscriptBody entries={entries} closed={false} sessionId="parity" />);
     const mobile = await mount(<MobileTranscriptBody entries={toMobile(entries)} closed={false} taskId="parity" />);
 
     for (const [end, host] of [['desktop', desktop], ['mobile', mobile]] as const) {
-      expect(host.textContent, `${end}: 折叠摘要不是真实调用数`).toContain('Used 2 tools');
+      // 有命令走 shell 动词（activityLeadKind 单一真源）；步数按工具条目计，不按折叠行。
+      expect(host.textContent, `${end}: 命令类活动组动词不是 Running`).toContain('Running');
+      expect(host.textContent, `${end}: 步数不是真实调用数`).toContain('2 steps');
+      // 两条工具行都在预览窗里（读取 + 命令），且折叠态不泄露分类明细。
+      expect(host.textContent, `${end}: 读取行缺失`).toContain('f1.ts');
+      expect(host.textContent, `${end}: 命令行缺失`).toContain('npm test');
       expect(host.querySelector('[data-activity-breakdown]'), `${end}: 折叠态不应泄露分类`).toBeNull();
-      const summary = buttonWithText(host, 'Used 2 tools');
-      expect(summary, `${end}: 摘要按钮缺失`).toBeTruthy();
-      await click(summary!);
-      const breakdowns = host.querySelectorAll('[data-activity-breakdown]');
-      expect(breakdowns, `${end}: 展开后 breakdown 行数不为 1`).toHaveLength(1);
-      expect(breakdowns[0]!.textContent, `${end}: breakdown 文案不对`).toBe('1 command · 1 file read');
     }
   });
 

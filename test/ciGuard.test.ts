@@ -64,4 +64,41 @@ describe('ci-guard：假 CI 识别与剥离', () => {
     const out = execFileSync(process.execPath, ['--input-type=module', '-e', PROBE], { encoding: 'utf8' });
     expect(out).toBe('false');
   });
+
+  it('引擎兼容性/录制器入口与 ci-static 自检门禁已接线', () => {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as {
+      scripts?: Record<string, string>;
+    };
+    expect(pkg.scripts?.['engine:record']).toBe('node scripts/engine-wire-recorder.mjs');
+    expect(pkg.scripts?.['engine:compat:guard']).toBe('node scripts/engine-compatibility-guard.mjs');
+
+    const gates = readFileSync(new URL('../scripts/run-gates.mjs', import.meta.url), 'utf8');
+    const ciStatic = /'ci-static': \[([\s\S]*?)\n  \],/u.exec(gates)?.[1] ?? '';
+    expect(ciStatic).toContain("'engine-compatibility:selftest'");
+    expect(ciStatic).toContain("'engine-wire-recorder:selftest'");
+  });
+
+  it('全量 engine 单测旁路有独立基线（一次性扩面债务，只减不增）', () => {
+    const baseline = JSON.parse(
+      readFileSync(
+        new URL('../scripts/engine-compatibility-engine-tests-baseline.json', import.meta.url),
+        'utf8',
+      ),
+    ) as { version?: number; identities?: unknown[] };
+    expect(baseline.version).toBe(1);
+    expect(Array.isArray(baseline.identities)).toBe(true);
+    expect(baseline.identities?.length).toBeGreaterThan(0);
+  });
+
+  it('真实引擎兼容性门禁（非 selftest）与来源保鲜已接进 ci-static', () => {
+    // 只接 selftest 的 lane 是假绿：判据自检通过，但仓库从未被真实扫描。
+    const gates = readFileSync(new URL('../scripts/run-gates.mjs', import.meta.url), 'utf8');
+    const ciStatic = /'ci-static': \[([\s\S]*?)\n  \],/u.exec(gates)?.[1] ?? '';
+    expect(ciStatic).toContain("'engine-compatibility-guard'");
+    expect(ciStatic).toContain("'conformance-provenance'");
+    expect(ciStatic).toContain("'conformance-provenance:selftest'");
+    expect(ciStatic).toContain("'engine-coverage-truth'");
+    expect(ciStatic).toContain("'engine-coverage-truth:selftest'");
+    expect(ciStatic).toContain("'engine-doctor:selftest'");
+  });
 });

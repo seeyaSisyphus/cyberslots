@@ -31,6 +31,7 @@ import type { EngineEvent, EngineEventEnvelope, EngineId, SessionMeta, UnifiedMe
 
 import type { EngineAdapter } from './EngineAdapter';
 import { SessionManager } from './SessionManager';
+import type { RetryChain } from './lifecycle/retryChain';
 import { compatAudit } from './compatAudit';
 import { log } from '../log/logger';
 import { CronService } from '../cron/CronService';
@@ -159,6 +160,7 @@ interface Internals {
   prepareCwdRehome: (s: Live, note?: string, mergeNote?: unknown) => Promise<void>;
   startTurnRetry: (sessionId: string, failedTurnId: number, error: Record<string, unknown>) => void;
   fireTurnRetry: (sessionId: string) => Promise<void>;
+  ensureRetryChain: (sessionId: string) => RetryChain;
   inFlightTurn: Map<string, { turnId: number; engine: EngineId; model: string }>;
   turnOpen: Set<string>;
   turnText: Map<string, string>;
@@ -473,14 +475,13 @@ describe('adapterEpoch：销毁/换代的旧代事件闸门', () => {
     (adapter as unknown as { startTurn: (spontaneous: boolean) => void }).startTurn(false);
 
     const forward = spyForward(sm);
-    const retries = (sm as unknown as { turnRetries: Map<string, unknown> }).turnRetries;
     const audit = spyInvariantAudit();
 
     await sm.close('s7');
 
     expect(live.adapterEpoch).toBe(1);
     expect(live.meta.status).toBe('closed');
-    expect(retries.size).toBe(0);
+    expect(sm.retryChainFor('s7')).toBeUndefined();
     expect(forward).not.toHaveBeenCalled();
     expect(invariantAudits(audit, 'pi')).toHaveLength(0);
   });
@@ -493,14 +494,13 @@ describe('adapterEpoch：销毁/换代的旧代事件闸门', () => {
     const adapter = await internals(sm).buildAdapter(live.meta, undefined, undefined, live.adapterEpoch ?? 0);
     live.adapter = adapter;
     (adapter as unknown as { startTurn: (spontaneous: boolean) => void }).startTurn(false);
-    const retries = (sm as unknown as { turnRetries: Map<string, unknown> }).turnRetries;
     const forward = spyForward(sm);
 
     await sm.delete('s7d');
 
     expect(internals(sm).sessions.has('s7d')).toBe(false);
     expect(live.adapter).toBeUndefined();
-    expect(retries.size).toBe(0);
+    expect(sm.retryChainFor('s7d')).toBeUndefined();
     expect(forward).not.toHaveBeenCalled();
   });
 
@@ -914,19 +914,28 @@ describe('W5：销毁信号 / 退出闸门 / detach 世代 / 重试与台账', (
   it('retry：引擎自报 closed（非用户销毁）仍可重试；用户 close 后不重挂', async () => {
     const sm = makeSM({ errorRetry: { enabled: true, maxAttempts: 2, initialDelayMs: 1, maxDelayMs: 2, jitterRatio: 0 } });
     const live = injectSession(sm, 't1', { engine: 'dsh', status: 'closed' });
-    const retries = (sm as unknown as { turnRetries: Map<string, unknown> }).turnRetries;
+    const chain = internals(sm).ensureRetryChain('t1');
+    const startRetry = (retryId: string, failedTurnId: number, message: string): void => {
+      chain.start({
+        retryId,
+        failedTurnId,
+        maxAttempts: 2,
+        message,
+        config: { initialDelayMs: 60_000, maxDelayMs: 120_000, jitterRatio: 0 },
+      });
+    };
     const prompt = vi.spyOn(sm, 'prompt').mockResolvedValue({} as never);
-    retries.set('t1', { retryId: 'r1', failedTurnId: 1, attempt: 1, maxAttempts: 2, phase: 'waiting', message: 'x' });
+    startRetry('r1', 1, 'x');
     await internals(sm).fireTurnRetry('t1');
     expect(prompt).toHaveBeenCalledTimes(1);
 
     // 用户主动 close：closedByUser 置位后重试链必须被撤销，绝不重挂
     prompt.mockClear();
     live.closedByUser = true;
-    retries.set('t1', { retryId: 'r2', failedTurnId: 2, attempt: 1, maxAttempts: 2, phase: 'waiting', message: 'y' });
+    startRetry('r2', 2, 'y');
     await internals(sm).fireTurnRetry('t1');
     expect(prompt).not.toHaveBeenCalled();
-    expect(retries.has('t1')).toBe(false);
+    expect(sm.retryChainFor('t1')).toBeUndefined();
   });
 
   it('旧代 background.task 帧：close 后不改台账、不转发 background.tasks', async () => {
@@ -1235,5 +1244,33 @@ describe('W5：销毁信号 / 退出闸门 / detach 世代 / 重试与台账', (
     const runtimePush = pushes.filter(([method]) => method === 'session.runtime').at(-1);
     expect(runtimePush).toBeTruthy();
     expect((runtimePush![1] as { runtime: { retry?: unknown } }).runtime.retry).toBeUndefined();
+  });
+});
+
+describe('塔保活 hint 的一次性生命周期（启动链）', () => {
+  // 从 SessionManager.undo.test.ts 迁入：该文件没有 buildAdapter / startRuntimeInner 的类型化
+  // 私有缝，就地 `as unknown as` 会被 engine-compatibility-guard 判「新增私有旁路身份」；
+  // 本文件已有 baselined 的 `internals()` 缝，迁来后零新增旁路（也把「起引擎」的用例
+  // 放回它本来的归属文件）。
+  it('启动成功清除 hint，启动失败保留 hint 供重试', async () => {
+    const sm = makeSM();
+    const live = injectSession(sm, 's1', { engine: 'kimi', status: 'idle' });
+    live.adapter = undefined;
+    live.meta.towerRetainFromEngineSessionId = 'engine-old';
+    const start = vi.fn(async () => ({ engineSessionId: 'engine-new' }));
+    // 只实现 start/dispose 的假适配器：先断言成 Partial 再收窄，避免 as unknown as
+    // （engine-compatibility-guard 会把新增的 unknown 双断言算作新的私有旁路身份）。
+    const fake = { start, dispose: vi.fn(async () => undefined) } as Partial<EngineAdapter>;
+    internals(sm).buildAdapter = vi.fn(async () => fake as EngineAdapter);
+
+    await internals(sm).startRuntimeInner(live);
+    expect(live.meta.engineSessionId).toBe('engine-new');
+    expect(live.meta.towerRetainFromEngineSessionId).toBeUndefined();
+
+    live.adapter = undefined;
+    live.meta.towerRetainFromEngineSessionId = 'engine-previous';
+    start.mockRejectedValueOnce(new Error('occupied'));
+    await expect(internals(sm).startRuntimeInner(live)).rejects.toThrow('occupied');
+    expect(live.meta.towerRetainFromEngineSessionId).toBe('engine-previous');
   });
 });

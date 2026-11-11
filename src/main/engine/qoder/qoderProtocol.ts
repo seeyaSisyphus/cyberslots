@@ -1,8 +1,10 @@
 /**
  * qoderProtocol — Qoder CLI 的 ACP（Agent Client Protocol）线网归一。
  *
- * 本文件只做**纯函数**：帧形状归一、工具词表映射、用量/计划/命令投影。
+ * 本文件只做**纯函数**：帧形状归一、工具词表映射、回合用量投影。
  * 不认识进程、不持有状态（状态机在 `QoderAdapter`，传输在 `QoderTransport`）。
+ * 两家已实证同形的映射（usage_update / 权限选项 / 命令目录 / plan / tool
+ * status+locations）统一在 `../acp/acpWire`，这里不再保留副本。
  *
  * 协议事实来源（2026-11-04 实测）：
  *   · `qodercli --acp` 的 `initialize` 响应：
@@ -22,16 +24,11 @@
 
 import { pathToFileURL } from 'node:url';
 
-import type {
-  PermissionOptionView,
-  PlanEntry,
-  SlashCommandInfo,
-  ToolCallStatus,
-  UsageInfo,
-} from '@shared/types';
+import type { UsageInfo } from '@shared/types';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 
-import { bucketsToBreakdown, usageFromBreakdown } from '../turnUsage';
+import { acpCumulativeBreakdown, acpText } from '../acp/acpWire';
+import { usageFromBreakdown } from '../turnUsage';
 
 // ---------------------------------------------------------------- JSON-RPC
 
@@ -92,17 +89,6 @@ export type AcpContentBlock =
   | { type: 'resource_link'; uri: string; name?: string; mimeType?: string; size?: number }
   | { type: 'resource'; resource: { uri: string; mimeType?: string; text?: string; blob?: string } }
   | { type: string; [k: string]: unknown };
-
-/** 从 ACP 内容块取可显示文本；非文本块返回 undefined（不伪造正文）。 */
-export function contentText(content: unknown): string | undefined {
-  if (typeof content === 'string') return content;
-  if (!isRecord(content)) return undefined;
-  if (content.type === 'text') return str(content.text);
-  if (content.type === 'resource' && isRecord(content.resource)) {
-    return str(content.resource.text);
-  }
-  return undefined;
-}
 
 /** 把用户文本 + 附件路径转成 ACP prompt 内容块。图片走 image（base64），
  *  其余附件走 resource_link（ACP 基线能力；模型能否读由引擎决定）。 */
@@ -196,31 +182,6 @@ function toolKindFromName(name: string | undefined): string {
   }
 }
 
-/** ACP ToolCallStatus → 本端 ToolCallStatus（缺省 undefined = 本帧不改状态）。 */
-export function toolStatus(status: unknown): ToolCallStatus | undefined {
-  switch (status) {
-    case 'pending':
-      return 'pending';
-    case 'in_progress':
-      return 'in_progress';
-    case 'completed':
-      return 'completed';
-    case 'failed':
-      return 'failed';
-    default:
-      return undefined;
-  }
-}
-
-export function toolLocations(update: Record<string, unknown>): string[] | undefined {
-  const locs = update.locations;
-  if (!Array.isArray(locs)) return undefined;
-  const out = locs
-    .map((l) => (isRecord(l) ? str(l.path) : undefined))
-    .filter((p): p is string => !!p);
-  return out.length ? out : undefined;
-}
-
 /** 工具入参里的「标题主体」——只做显示层的短标签，不参与状态判定。 */
 export function toolSubject(title: string | undefined, rawInput: Record<string, unknown> | undefined): string | undefined {
   const input = rawInput ?? {};
@@ -257,7 +218,7 @@ export function toolContent(
   for (const item of content) {
     if (!isRecord(item)) continue;
     if (item.type === 'content') {
-      const t = contentText(item.content);
+      const t = acpText(item.content);
       if (t) texts.push(t);
     } else if (item.type === 'diff') {
       const path = str(item.path);
@@ -296,76 +257,6 @@ export function toolContent(
   return out;
 }
 
-/** ACP `plan` update → PlanEntry[]（只认引擎原生原子任务清单）。 */
-export function planEntries(entries: unknown): PlanEntry[] {
-  if (!Array.isArray(entries)) return [];
-  const out: PlanEntry[] = [];
-  for (const e of entries) {
-    if (!isRecord(e)) continue;
-    const content = str(e.content);
-    if (!content) continue;
-    const status = e.status;
-    out.push({
-      content,
-      status: status === 'completed' ? 'completed' : status === 'in_progress' ? 'in_progress' : 'pending',
-    });
-  }
-  return out;
-}
-
-/** ACP `available_commands_update` → 命令目录。 */
-export function commandCatalog(update: Record<string, unknown>): SlashCommandInfo[] {
-  const list = update.availableCommands;
-  if (!Array.isArray(list)) return [];
-  const out: SlashCommandInfo[] = [];
-  for (const c of list) {
-    if (!isRecord(c)) continue;
-    const name = str(c.name);
-    if (!name) continue;
-    const hint = isRecord(c.input) ? str(c.input.hint) : undefined;
-    out.push({
-      name,
-      ...(str(c.description) !== undefined ? { description: str(c.description) } : {}),
-      ...(hint !== undefined ? { hint } : {}),
-    });
-  }
-  return out;
-}
-
-/** ACP `session/request_permission` 的选项 → 本端审批卡选项。 */
-export function permissionOptions(options: unknown): PermissionOptionView[] {
-  if (!Array.isArray(options)) return [];
-  const out: PermissionOptionView[] = [];
-  for (const o of options) {
-    if (!isRecord(o)) continue;
-    const optionId = str(o.optionId);
-    const name = str(o.name);
-    if (!optionId || !name) continue;
-    out.push({
-      optionId,
-      name,
-      kind: str(o.kind) ?? 'allow_once',
-      ...(str(o.description) !== undefined ? { description: str(o.description) } : {}),
-    });
-  }
-  return out;
-}
-
-/** ACP `usage_update` → 上下文水位 / 会话累计费用（**不是**回合 token 账）。 */
-export function usageUpdate(update: Record<string, unknown>): { used: number; size: number; costUsd?: number } | undefined {
-  const used = num(update.used);
-  const size = num(update.size);
-  if (used === undefined && size === undefined) return undefined;
-  const cost = isRecord(update.cost) ? num(update.cost.amount) : undefined;
-  const currency = isRecord(update.cost) ? str(update.cost.currency) : undefined;
-  return {
-    used: Math.max(0, Math.round(used ?? 0)),
-    size: Math.max(0, Math.round(size ?? 0)),
-    // 只把 USD 当 costUsd；credits/其他币种不冒充美元（宁可缺省，不谎报）。
-    ...(cost !== undefined && (!currency || currency === 'USD') ? { costUsd: cost } : {}),
-  };
-}
-
 /**
  * ACP `PromptResponse.usage` → 本端 UsageInfo。
  *
@@ -375,19 +266,8 @@ export function usageUpdate(update: Record<string, unknown>): { used: number; si
  * 无 `totalTokens` 时按 Anthropic 口径（input 不含缓存）处理。
  */
 export function turnUsage(res: Record<string, unknown>): UsageInfo | undefined {
-  const u = isRecord(res.usage) ? res.usage : undefined;
-  if (!u) return undefined;
-  const input = Math.max(0, Math.round(num(u.inputTokens) ?? 0));
-  const output = Math.max(0, Math.round(num(u.outputTokens) ?? 0));
-  const cacheRead = Math.max(0, Math.round(num(u.cachedReadTokens) ?? 0));
-  const cacheWrite = Math.max(0, Math.round(num(u.cachedWriteTokens) ?? 0));
-  const total = num(u.totalTokens);
-  const cached = cacheRead + cacheWrite;
-  // 只认「total 恰好等于三桶之和」为 input 不含缓存；容差放到 2% 会把小样本
-  // （input 12 / cached 2 / total 17）误判成不含缓存 → 双计。
-  const excludesCache = total === undefined || Math.abs(total - (input + output + cached)) <= 1;
-  const rawInput = excludesCache ? input : Math.max(0, input - cached);
-  const breakdown = bucketsToBreakdown({ input: rawInput, cacheRead, cacheWrite, output });
+  const breakdown = acpCumulativeBreakdown(res);
+  if (!breakdown) return undefined;
   return usageFromBreakdown(breakdown, { apiCalls: 1 });
 }
 

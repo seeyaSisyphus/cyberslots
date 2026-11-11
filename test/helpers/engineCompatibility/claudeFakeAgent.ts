@@ -62,6 +62,12 @@ export interface ClaudeFakeAgentOptions {
   holdTurnUntilSteer?: boolean;
   /** init.session_id（默认 'sess-fake'）。 */
   sessionId?: string;
+  /** `control_request(interrupt)` 只回执、不产生 result（看门狗强杀场景：interrupt 唤不回）。 */
+  ignoreInterrupt?: boolean;
+  /** 收到 prompt 后补发一条 `can_use_tool` 权限请求并继续挂起（看门狗 pause 场景）。 */
+  permissionTool?: string;
+  /** 忽略 SIGTERM（模拟杀树派单已发、进程尚未死亡的窗口；SIGKILL 仍生效）。 */
+  ignoreSigterm?: boolean;
 }
 
 export interface ClaudeFakeAgent {
@@ -80,7 +86,14 @@ export interface ClaudeFakeAgent {
   cleanup: () => void;
 }
 
-function script(paths: { requests: string; sessionId: string; holdTurnUntilSteer: boolean }): string {
+function script(paths: {
+  requests: string;
+  sessionId: string;
+  holdTurnUntilSteer: boolean;
+  ignoreInterrupt: boolean;
+  permissionTool: string;
+  ignoreSigterm: boolean;
+}): string {
   return String.raw`#!/usr/bin/env node
 'use strict';
 const fs = require('node:fs');
@@ -89,11 +102,17 @@ const readline = require('node:readline');
 const REQUESTS = ${JSON.stringify(paths.requests)};
 const SESSION_ID = ${JSON.stringify(paths.sessionId)};
 const HOLD = ${paths.holdTurnUntilSteer ? 'true' : 'false'};
+const IGNORE_INTERRUPT = ${paths.ignoreInterrupt ? 'true' : 'false'};
+const PERMISSION_TOOL = ${JSON.stringify(paths.permissionTool)};
+const IGNORE_SIGTERM = ${paths.ignoreSigterm ? 'true' : 'false'};
 const CAPABILITIES = ['msg_lifecycle_v1'];
+
+if (IGNORE_SIGTERM) process.on('SIGTERM', () => {});
 
 const out = (frame) => process.stdout.write(JSON.stringify(frame) + '\n');
 const record = (frame) => fs.appendFileSync(REQUESTS, JSON.stringify(frame) + '\n');
 let turnHeld = false;
+let permissionRequested = false;
 
 function emitInit() {
   out({ type: 'system', subtype: 'init', session_id: SESSION_ID, tools: [], capabilities: CAPABILITIES });
@@ -109,6 +128,21 @@ function emitResult() {
   });
 }
 
+function requestPermission() {
+  if (!PERMISSION_TOOL || permissionRequested) return;
+  permissionRequested = true;
+  out({
+    type: 'control_request',
+    request_id: 'perm-fake-1',
+    request: {
+      subtype: 'can_use_tool',
+      tool_name: PERMISSION_TOOL,
+      input: { command: 'sleep 600' },
+      permission_suggestions: [],
+    },
+  });
+}
+
 function handleUser(message) {
   const uuid = typeof message.uuid === 'string' ? message.uuid : '';
   if (uuid) {
@@ -121,7 +155,14 @@ function handleUser(message) {
     return;
   }
   emitInit();
+  // 流式正文帧：适配器只把 stream_event 的 text_delta 当正文（完整 assistant
+  // text 块按设计不重复 emit），看门狗用例据此确认「假 CLI 已消费 prompt」。
+  out({
+    type: 'stream_event',
+    event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'ok' } },
+  });
   out({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'ok' }] } });
+  requestPermission();
   if (HOLD) {
     turnHeld = true;
     return;
@@ -136,7 +177,7 @@ function handleControl(message) {
     response: { subtype: 'success', request_id: message.request_id, response: {} },
   });
   // 用户停止：把挂起的回合收掉，行为与真实 CLI「interrupt → result」同形。
-  if (request.subtype === 'interrupt' && turnHeld) {
+  if (request.subtype === 'interrupt' && turnHeld && !IGNORE_INTERRUPT) {
     turnHeld = false;
     emitResult();
   }
@@ -180,7 +221,14 @@ export function createClaudeFakeAgent(options: ClaudeFakeAgentOptions = {}): Cla
   const requestsPath = join(dir, 'requests.jsonl');
   writeFileSync(
     scriptPath,
-    script({ requests: requestsPath, sessionId, holdTurnUntilSteer: options.holdTurnUntilSteer === true }),
+    script({
+      requests: requestsPath,
+      sessionId,
+      holdTurnUntilSteer: options.holdTurnUntilSteer === true,
+      ignoreInterrupt: options.ignoreInterrupt === true,
+      permissionTool: options.permissionTool ?? '',
+      ignoreSigterm: options.ignoreSigterm === true,
+    }),
     { encoding: 'utf8', mode: 0o644 },
   );
 

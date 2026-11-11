@@ -213,10 +213,17 @@ describe('dsh 模型热切（公开管线）', () => {
     expect(driver.finalize().violations).toEqual([]);
   });
 
-  it('next-turn 真实语义：selectModel 先落会话，下一条 session/prompt 在其后（dsh 不把 model 放进 prompt 载荷）', async () => {
+  it('next-turn（顺序断言）：session/selectModel 先落会话，下一条 session/prompt 不带模型字段', async () => {
     const driver = makeDshDriver();
     await driver.start();
     await driver.setModel('provider-b/model-b');
+    const selectCall = rpcCalls.findLast((entry) => entry.endpoint === 'session/selectModel');
+    expect(requestOf(selectCall!.args)).toMatchObject({
+      sessionId: SESSION_ID,
+      provider: 'provider-b',
+      model: 'model-b',
+    });
+    expect(eventsOf(driver.events, 'models.update').at(-1)?.current).toBe('provider-b/model-b');
     const selectIndex = rpcCalls.findLastIndex((entry) => entry.endpoint === 'session/selectModel');
 
     const prompt = driver.prompt('用新模型回答');
@@ -225,6 +232,13 @@ describe('dsh 模型热切（公开管线）', () => {
     }, { timeout: 15_000 });
     const promptIndex = rpcCalls.findLastIndex((entry) => entry.endpoint === 'session/prompt');
     expect(promptIndex).toBeGreaterThan(selectIndex);
+
+    // dsh 的模型是**会话级**状态（session/selectModel），prompt 载荷没有 model 字段
+    // —— 这是本用例能证明的天花板：顺序 + 会话级下发 + 出站载荷形状。引擎是否在
+    // 下一次模型调用采用新路由只能由真机/上游验证，这里明确降级为顺序断言。
+    const promptRequest = requestOf(rpcCalls[promptIndex]!.args);
+    expect(Object.keys(promptRequest).sort()).toEqual(['content', 'mode', 'requestId', 'sessionId']);
+    expect(promptRequest.mode).toBe('queue');
 
     driver.pushTurnEnd('completed');
     await prompt;
@@ -636,7 +650,9 @@ describe('kimi 模型/模式热切（公开管线，会话级 profile）', () =>
           request.path === `/api/v1/sessions/${rig.sessionId}/interactions/kimi-approval-1`,
         'kimi auto approval answer',
       );
-      expect(answer.body).toBeDefined();
+      // 完整应答体：一次审批放行（不是 session 级 always，也不是拒绝）。
+      expect(answer.path).toBe(`/api/v1/sessions/${rig.sessionId}/interactions/kimi-approval-1`);
+      expect(answer.body).toEqual({ kind: 'approval', decision: 'approved' });
       expect(eventsOf(rig.driver.events, 'permission.resolved').at(-1)).toMatchObject({
         requestId: 'kimi-approval-1',
       });

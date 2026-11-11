@@ -60,13 +60,16 @@ export class FakeDshHost extends DshServerHost {
   /** 退订后仍保留的 listener：模拟 dispose 后才到的 host 回调（适配器自身的
    *  disposed 闸门应把它们挡掉）。 */
   private readonly retainedListeners = new Map<string, Set<DshMuxListener>>();
+  private readonly fakeExitListeners = new Set<() => void>();
+  private stopped = false;
+  private exitDelivered = false;
 
   constructor(private readonly sessionId: string) {
     super();
   }
 
   override get running(): boolean {
-    return true;
+    return !this.stopped;
   }
 
   override get gen(): number {
@@ -85,8 +88,9 @@ export class FakeDshHost extends DshServerHost {
     return { origin: this.origin, gen: this.gen };
   }
 
-  override onExit(_fn: () => void): () => void {
-    return () => undefined;
+  override onExit(fn: () => void): () => void {
+    this.fakeExitListeners.add(fn);
+    return () => this.fakeExitListeners.delete(fn);
   }
 
   override onCatalogSignal(_fn: (event: string) => void): () => void {
@@ -134,7 +138,18 @@ export class FakeDshHost extends DshServerHost {
   }
 
   override stop(): void {
-    // no process to stop
+    if (this.stopped) return;
+    this.stopped = true;
+    // 真实 host.stop 只是「杀进程派单」，exit 是稍后的事件；看门狗 kill 用例要
+    // 观察「派单已发、exit 未到」的窗口（契约 303），故 exit 广播落在下一个宏任务。
+    setImmediate(() => this.emitExit());
+  }
+
+  /** 宿主进程真正退出：广播 onExit（适配器据此收尾在途回合）。 */
+  emitExit(): void {
+    if (this.exitDelivered) return;
+    this.exitDelivered = true;
+    for (const fn of [...this.fakeExitListeners]) fn();
   }
 
   /** 原始 follow 帧 → 真实 normalizer → 当前会话 listener。 */
@@ -231,9 +246,21 @@ export class DshTestDriver extends EngineTestDriver {
     return this.host.pushLateWire(frame);
   }
 
+  /** 分配一个单调递增的 wire seq（步长 2，留出反证探针的间隙）。
+   *
+   *  测试注入帧必须与 `turn/end` 共用同一水位：适配器的 `seq <= lastSeq` 闸门会
+   *  把固定 seq 的迟到帧静默丢弃，令「不产生确认」这类负例空过（红队实证）。
+   *  步长 2 还让「上一帧是否真的进了适配器」可以用 `seq - 1` 的探针帧反证：
+   *  上一帧被接受时水位=seq，探针必被丢弃；被丢弃时水位 < seq - 1，探针必被接受。 */
+  allocSeq(): number {
+    const seq = this.nextSeq;
+    this.nextSeq += 2;
+    return seq;
+  }
+
   /** 用真实 wire 形状收尾当前 prompt（cancel 场景用）。 */
   pushTurnEnd(reason: DshTurnEndReason = 'aborted'): DshNormalizedEvent | null {
-    const seq = this.nextSeq++;
+    const seq = this.allocSeq();
     return this.pushWire({
       type: 'event',
       event: {

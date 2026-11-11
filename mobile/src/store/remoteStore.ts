@@ -1773,7 +1773,14 @@ export const useRemoteStore = create<RemoteStore>()(
           case 'session.runtime': {
             const sid = String(p.sessionId);
             const view = p.runtime as SessionRuntimeView;
-            set({ runtimeBySession: { ...get().runtimeBySession, [sid]: view } });
+            // `partial`（会话销毁时的 retry 清除帧）只是**半帧**：整帧替换会把该会话
+            // 缓存的 models / usage 抹空，直到下次懒唤醒才有完整投影。半帧一律合并，
+            // 完整投影仍整帧替换（保持既有的「缺键即清空」语义）。
+            const merged =
+              p.partial === true
+                ? { ...(get().runtimeBySession[sid] ?? ({} as SessionRuntimeView)), ...view }
+                : view;
+            set({ runtimeBySession: { ...get().runtimeBySession, [sid]: merged } });
             clearCtxOverflowDismissIfResolved(set, get, sid, view.usage);
             break;
           }

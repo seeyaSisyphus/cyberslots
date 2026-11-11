@@ -33,7 +33,7 @@ const appInfo = {
 describe('buildSessionLogBundle · 运行期 wire 采集', () => {
   function bundleWith(engineWire?: { wire: string; snapshot: Record<string, unknown> }) {
     return buildSessionLogBundle({
-      appInfo: appInfo as never,
+      appInfo,
       meta,
       messages: [] as UnifiedMessage[],
       settings: {} as AppSettings,

@@ -1300,6 +1300,8 @@ export class RemoteService {
         if (meta) {
           this.runtimeFor(meta).usage = { used: ev.used, size: ev.size };
           this.pushRuntime(meta);
+          // 手机端 case 'usage.update' 的独立出口（rpc-wire 门禁曾判「桌面从不 push」）。
+          if (isRemoteEventVisible(meta)) this.push('usage.update', { sessionId: meta.id, used: ev.used, size: ev.size });
         }
         break;
       case 'session.noteAppended':
@@ -1367,7 +1369,10 @@ export class RemoteService {
     // 会话若懒唤醒，后续 models/usage 事件会把完整投影重新填回。
     const meta = this.metaOf(sessionId);
     if (meta && isRemoteVisible(meta)) {
-      this.push('session.runtime', { sessionId, runtime: { retry: undefined } });
+      // `partial: true` = **这不是完整投影**，手机端必须只并这一层字段。
+      // 少了这个标记，客户端整帧替换会把缓存的 models / usage 抹成空，直到该会话
+      // 下次懒唤醒才有新投影补回（undo / 换引擎后尤其明显）。
+      this.push('session.runtime', { sessionId, runtime: { retry: undefined }, partial: true });
     }
     this.queueMirror.delete(sessionId);
     const stream = this.streamBuffers.get(sessionId);

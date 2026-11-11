@@ -1324,6 +1324,35 @@ function parseUsage(value: unknown): DshTokenUsage {
 }
 
 /**
+ * assistant-stream 帧的**去重键**（同一 follow item 的事务性重放）。
+ *
+ * 实时帧没有 seq（seq 只在 follow 日志事件上）：同一 chunk 被传输层重放时，
+ * `attemptId + revision + index + time` 四元组逐字相同。缺任一字段（旧版 wire
+ * 或非 chunk 帧）就不去重，宁可重复也不吞合法新内容。
+ *
+ * 键放在**旁路 WeakMap** 而不是事件字段上：归一化事件的对外形状是录制回放快照
+ * 的契约（expected.json 逐字段比对），新增可枚举字段会让所有历史录像全部变红；
+ * 旁路表按对象身份寻址，JSON 序列化天然无感，也不改事件类型。
+ */
+const assistantChunkKeys = new WeakMap<DshNormalizedEvent, string>();
+
+/** 取 assistant-stream 事件的去重键（非 assistant-stream 事件返回 undefined）。 */
+export function assistantChunkKeyOf(event: DshNormalizedEvent): string | undefined {
+  return assistantChunkKeys.get(event);
+}
+
+function assistantChunkKey(frame: Record<string, unknown>): string | undefined {
+  const attemptId = strOr(frame.attemptId);
+  const revision = numOr(frame.revision);
+  const index = numOr(frame.index);
+  const time = numOr(frame.time);
+  if (!attemptId || revision === undefined || index === undefined || time === undefined) {
+    return undefined;
+  }
+  return `${attemptId}\u0000${revision}\u0000${index}\u0000${time}`;
+}
+
+/**
  * assistant-stream 帧 → 归一化事件：chunk 复用增量面（text/reasoning 携
  * attemptId，usage 与 block 边界照旧）；start/end 是台账边界，由首帧增量与
  * settlement 自愈，本层静默。
@@ -1331,14 +1360,19 @@ function parseUsage(value: unknown): DshTokenUsage {
 function normalizeAssistantFrame(sessionId: string, frame: unknown): DshNormalizedEvent | null {
   if (!isObj(frame)) return null;
   const attemptId = strOr(frame.attemptId) ?? '';
+  const chunkKey = assistantChunkKey(frame);
   switch (strOr(frame.type) ?? '') {
     case 'start':
     case 'end':
       return null;
     case 'chunk': {
-      const evt = normalizeChunk(sessionId, frame.chunk);
-      if (!evt || !attemptId) return evt;
-      return evt.kind === 'textDelta' || evt.kind === 'thinkingDelta' ? { ...evt, attemptId } : evt;
+      let evt = normalizeChunk(sessionId, frame.chunk);
+      if (!evt) return null;
+      if (attemptId && (evt.kind === 'textDelta' || evt.kind === 'thinkingDelta')) {
+        evt = { ...evt, attemptId };
+      }
+      if (chunkKey !== undefined) assistantChunkKeys.set(evt, chunkKey);
+      return evt;
     }
     default:
       return { kind: 'unknown', sessionId, frameType: `assistant-stream:${String(frame.type)}`, raw: frame };

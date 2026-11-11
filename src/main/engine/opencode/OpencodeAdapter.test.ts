@@ -972,6 +972,52 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
     await a.adapter.dispose();
   });
 
+  it('★ 已收卡旧题的迟到作答幂等丢弃：不覆盖已定格答案、不重开下一问', async () => {
+    // 网页端/手机端在卡收起后仍可能提交上一张卡的答案（回切、双击、慢网）。
+    // 迁移前：`formSteps` 已删 → 走「台账缺失」兜底读回表单 → 旧答案被覆盖、
+    // 下一问被重出一张卡，最终提交的是用户没在界面上确认过的值。
+    const a = makeAdapter({
+      respond: (path) =>
+        path.includes('/form/frm_late') && !path.includes('/reply')
+          ? {
+              ok: true,
+              body: JSON.stringify({
+                data: {
+                  id: 'frm_late',
+                  sessionID: S,
+                  title: 'Questions',
+                  fields: [
+                    qField(0, '第一问', [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }]),
+                    qField(1, '第二问', [{ value: 'x', label: 'X' }]),
+                  ],
+                  state: { status: 'pending' },
+                },
+              }),
+            }
+          : {},
+    });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(
+      created('frm_late', [
+        qField(0, '第一问', [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }]),
+        qField(1, '第二问', [{ value: 'x', label: 'X' }]),
+      ]),
+    );
+    a.adapter.answerPermission('frm_late#0', 'a'); // q0 已收卡 → q1 出卡
+    await settle();
+    const cards = perms(a.events).length;
+    a.adapter.answerPermission('frm_late#0', 'b'); // 已收卡旧题的迟到点击
+    await settle();
+    expect(perms(a.events)).toHaveLength(cards); // 不重出 q1、不多发 resolved
+    expect(of(a.events, 'permission.resolved').map((e) => e.requestId)).toEqual(['frm_late#0']);
+    a.adapter.answerPermission('frm_late#1', 'x');
+    await settle();
+    expect(a.calls.find((c) => c.path.includes('/form/frm_late/reply'))?.body).toEqual({
+      answer: { q0: 'a', q1: 'x' },
+    });
+    await a.adapter.dispose();
+  });
+
   it('★ 提交在途时再点（不同选项）必须被忽略：不得并发第二条 reply', async () => {
     const a = makeAdapter();
     (a.adapter as unknown as { sessionID: string }).sessionID = S;
@@ -2567,6 +2613,34 @@ describe('OpencodeAdapter 工具卡（v2 事件族）', () => {
     await a.adapter.dispose();
   });
 
+  it('★ 内核契约：终态帧必须 merge 开卡 content（matches），不得整卡替换', async () => {
+    // 内核件 `lifecycle/toolCardRegistry` 的结构性保证：终态只做逐键 merge，开卡时
+    // 写入、终态帧未声明的 content 键必须原样保留。v2 的 success/failed 帧只带结果
+    // 正文，若适配器按「整卡替换」重建，开卡结构（这里是引擎自报的 matches）会静默
+    // 消失 —— 事件层与渲染层都看不出来。真红锚点：把 registry 的 mergeContent 退化
+    // 成 `return patch`，本用例必红；还原后必绿。
+    const a = makeAdapter();
+    a.as.sessionID = S;
+    a.as.turnDone = () => undefined;
+    a.as.onSse(sse('session.tool.input.started', withSid({ assistantMessageID: 'm1', id: 'call_m1', name: 'grep' })));
+    // 开卡带 input.matches（toolInputContent → content.matches）；终态只带结果正文 text。
+    a.as.onSse(
+      sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: 'call_m1', input: { pattern: 'x', matches: 3 } })),
+    );
+    a.as.onSse(
+      sse('session.tool.success', withSid({
+        assistantMessageID: 'm1',
+        id: 'call_m1',
+        content: [{ type: 'text', text: 'ok' }],
+        metadata: {},
+      })),
+    );
+    const last = upserts(a.events).filter((e) => e.toolCallId === 'call_m1').at(-1)!;
+    // 终态帧是 struct 整卡重建：text 被结果覆盖，但开卡的 matches 必须仍在。
+    expect(last.content).toMatchObject({ text: 'ok', matches: 3 });
+    await a.adapter.dispose();
+  });
+
   it('★ 回合收尾清空主体缓存（防跨回合 callId 复用串标题）', async () => {
     const a = makeAdapter();
     a.as.sessionID = S;
@@ -3454,7 +3528,7 @@ describe('待办 · todowrite → plan.update', () => {
 
   it('★ T7b 无活跃回合的 todowrite success → 0 plan + 审计', async () => {
     const a = makeAdapter();
-    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.sessionID = S;
     (a.adapter as unknown as { turnId: number }).turnId = 3;
     // 刻意不设 turnDone / spontaneous。
     const auditSpy = await spyAudit();

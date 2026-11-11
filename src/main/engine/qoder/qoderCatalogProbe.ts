@@ -30,7 +30,10 @@ export const QODER_CATALOG_PROBE_TIMEOUT_MS = 15_000;
 export const QODER_CATALOG_PROBE_FAIL_TTL_MS = 60_000;
 /** 逐模型 set_model 后等待 config_option_update 的静默窗口。 */
 const MODEL_EFFORT_SETTLE_MS = 180;
-const MAX_MODELS = 32;
+/** 目录上限。官方 15 + 自定义 provider 各 6–12 个，实测 2026-11-09 已到 33；
+ *  32 会把最后一个 provider 的尾部模型静默截掉（`wb/g:glm-5.3` 就是这样丢的）。
+ *  只影响探针一次性读取，取 64 留足余量，超出会 warn。 */
+const MAX_MODELS = 64;
 
 export interface QoderCatalogProbeResult {
   ok: boolean;
@@ -142,6 +145,15 @@ export function warmQoderCatalog(opts: QoderCatalogProbeOptions = {}): Promise<Q
       const available = Array.isArray(modelsRec?.availableModels) ? modelsRec!.availableModels : [];
       const currentModelId = str(modelsRec?.currentModelId);
       const defaultEfforts = configEfforts(rec.configOptions);
+      if (available.length > MAX_MODELS) {
+        // 静默截断是最难查的一类「模型消失」：宁可在日志里点名，也不要让用户
+        // 以为自己的 provider 没生效。
+        log.warn('engine.qoder', 'catalog truncated by MAX_MODELS', {
+          advertised: available.length,
+          kept: MAX_MODELS,
+          dropped: available.slice(MAX_MODELS).map((m) => (isRecord(m) ? str(m.modelId) : undefined)).filter(Boolean),
+        });
+      }
       const models: QoderCatalogModel[] = [];
       for (const m of available.slice(0, MAX_MODELS)) {
         if (!isRecord(m)) continue;

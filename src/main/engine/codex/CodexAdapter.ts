@@ -9,6 +9,7 @@
 
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { accessSync, constants as fsConstants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { StringDecoder } from 'node:string_decoder';
 
@@ -30,6 +31,7 @@ import type {
   PermissionOptionView,
   PlanEntry,
   ResolvedSubagentDef,
+  ToolCallContent,
   ToolCallStatus,
   UsageInfo,
   UsageModelSegment,
@@ -40,7 +42,23 @@ import { subagentDefsKey } from '@shared/subagentCapabilities';
 import { captureTaskPrompt, type CapturedTaskPrompt } from '@shared/subagentTranscript';
 import { shellCommandLabel } from '@shared/shellCommand';
 import { ensureZstdReady, zstdBackend, zstdDecompressFrame } from '../codec/zstdFrames';
-import { buildToolCard, buildToolContent } from '../toolCard';
+import {
+  buildToolCard,
+  buildToolContent,
+  type ToolCardFrame,
+  type ToolCardOpts,
+  type ToolUpsertEvent,
+} from '../toolCard';
+import {
+  ToolCardRegistry,
+  isTerminal,
+  type ToolCardState,
+} from '../lifecycle/toolCardRegistry';
+import {
+  QuestionRegistry,
+  type QuestionSettleReason,
+  type QuestionState,
+} from '../lifecycle/questionRegistry';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { BackgroundLedger } from '../backgroundLedger';
 /**
@@ -344,10 +362,87 @@ interface PendingQuestionFlow {
   questions: PendingQuestion[];
   answers: Record<string, { answers: string[] }>;
   uiId: string;
+  /** 该 flow 开启时的本地回合 id —— registry 的「跨回合不串」判据。 */
+  turnId: number;
 }
 
 interface PendingApproval {
   resolve: (decision: string) => void;
+}
+
+/**
+ * 子问题卡索引（requestId `${uiId}#${idx}` → 所属 flow + 序号）。
+ *
+ * **待答/作答/跳过/结清状态归 `QuestionRegistry`**：这里只回答「这张卡属于哪个
+ * flow 的第几问」。`size` / `keys` 都从 registry 的 pending 账派生，`delete` /
+ * `clearFlow` 统一落 registry 的 settle —— 不再有第二份可漂移的未答状态
+ * （与 claude `ClaudeQuestionSteps` / kimi `KimiQuestionSteps` 同构）。
+ */
+class CodexQuestionSteps {
+  private readonly index = new Map<string, { flow: PendingQuestionFlow; idx: number }>();
+
+  constructor(private readonly registry: QuestionRegistry) {}
+
+  /** 仍在待答的卡数（状态真源在 registry）。 */
+  get size(): number {
+    return this.registry.pendingCount();
+  }
+
+  get(requestId: string): { flow: PendingQuestionFlow; idx: number } | undefined {
+    return this.index.get(requestId);
+  }
+
+  /** 待答卡 id（取消 / 终态清扫按它逐张结清）。 */
+  keys(): IterableIterator<string> {
+    return this.registry.pendingIds().values();
+  }
+
+  entries(): IterableIterator<[string, { flow: PendingQuestionFlow; idx: number }]> {
+    return this.index.entries();
+  }
+
+  /** 出卡：绑定 flow 序号 + 在 registry 开卡（同一 pending 卡重复绑定幂等）。 */
+  bind(
+    requestId: string,
+    flow: PendingQuestionFlow,
+    idx: number,
+    options: readonly PermissionOptionView[],
+  ): void {
+    const q = flow.questions[idx]!;
+    this.registry.open(requestId, {
+      options,
+      ...(q.header === undefined ? {} : { header: q.header }),
+      flowId: flow.uiId,
+      turnId: flow.turnId,
+    });
+    this.index.set(requestId, { flow, idx });
+  }
+
+  /** 收卡：注销索引 + 结清（已答卡按答案结算 —— 答案不因收卡丢失）。 */
+  delete(requestId: string): boolean {
+    this.index.delete(requestId);
+    return this.registry.settle(requestId, 'cancelled') !== undefined;
+  }
+
+  /** 只注销索引（作答已显式 settle 过；重复 settle 幂等，避免误传口径）。 */
+  drop(requestId: string): void {
+    this.index.delete(requestId);
+  }
+
+  /** 某 flow 的其余在册卡整批注销并结清（跳过/取消 = 整单放弃）。 */
+  clearFlow(flow: PendingQuestionFlow): void {
+    for (const [requestId, step] of [...this.index]) {
+      if (step.flow !== flow) continue;
+      this.index.delete(requestId);
+      this.registry.settle(requestId, 'cancelled');
+    }
+  }
+
+  /** 引擎换代 / 适配器重启：索引与状态整代作废（旧代答案不会串到新卡）。 */
+  reset(): void {
+    this.index.clear();
+    this.registry.clear();
+  }
 }
 
 /** permissionMode（审批轴）× planMode（读写轴）→ codex approvalPolicy + sandbox。
@@ -454,8 +549,12 @@ export class CodexAdapter implements EngineAdapter {
   private readonly guardianThreads = new Set<string>();
   /** request_user_input 提问流（uiId → flow）。 */
   private readonly questionFlows = new Map<string, PendingQuestionFlow>();
-  /** 逐问出卡的步骤索引（`${uiId}#${idx}` → flow+idx）。 */
-  private readonly questionSteps = new Map<string, { flow: PendingQuestionFlow; idx: number }>();
+  /** 提问卡状态机（内核件 `lifecycle/questionRegistry`）：待答 / 作答 / 跳过 / 结清的
+   *  **唯一真源**。清账点与 claude/kimi 对齐：作答 · 显式跳过 · 取消 · dispose ·
+   *  回合终态 · 换代（spawn）· 进程代际终结。 */
+  private readonly questions = new QuestionRegistry();
+  /** 逐问出卡的步骤索引（`${uiId}#${idx}` → flow+idx）—— 只做 flow 归属，不存未答状态。 */
+  private readonly questionSteps = new CodexQuestionSteps(this.questions);
   private readonly stderrTail: string[] = [];
   /** 最近一次补全的 token 明细（thread/tokenUsage `last`）— 仅用于
    *  contextUsed/contextMax；回合统计按 `total` 差值累计（见下）。 */
@@ -511,6 +610,12 @@ export class CodexAdapter implements EngineAdapter {
   private watchdogFiredTurnId: number | undefined;
   /** 活子代理线程（agentThreadId → 卡片视图）— 多代理事件分流目标。 */
   private readonly subagentCards = new Map<string, SubagentCard>();
+  /** 主工具卡状态机（内核件 `lifecycle/toolCardRegistry`）：开卡 upsert、终态只能 settle
+   *  （content 逐键 merge，开卡结构在终态帧里结构性不会丢）。只接 commandExecution /
+   *  fileChange / mcpToolCall / webSearch 四类主工具卡；子代理卡、collab 卡、压缩卡、
+   *  plan 各有自己的整卡构造语义，本轮不动。
+   *  清账点与 claude/kimi 对齐：spawn（start）· dispose · prompt 回合起点（runTurn）。 */
+  private readonly toolCards = new ToolCardRegistry();
   /** 角色 → 应用配置模型（构造期注入；codex 的角色模型随 spawn 参数固化，运行期不改）。 */
   private readonly roleModels: Record<string, string> = {};
   /** 已收卡子代理的 token 与 API 调用累计 —— 下一个回合结算（prompt 或
@@ -604,6 +709,13 @@ export class CodexAdapter implements EngineAdapter {
     // （重）启动即归零并广播 — 降级账本观测不到 terminated，重启是唯一的
     // 自愈点，渲染层据此清掉可能残留的后台派生态。
     this.resetBackgroundLedger();
+    // 新一代 app-server 的 item.id 空间与旧代无关：主工具卡状态机随 spawn 作废
+    // （对齐 claude/kimi 的 start() 清账点；跨代迟到终态走 openAndSettle 单帧兜底）。
+    this.toolCards.clear();
+    // 换代：旧代提问卡已不可能再作答 —— 未答结清为 cancelled（旧进程已死/将被
+    // 替换，回包无处可写），随后 registry 整代作废（旧答案绝不串到新进程的卡上）。
+    this.settleOpenQuestions('cancel', { resolveFlows: false });
+    this.questionSteps.reset();
     // 路由覆盖是 root 级 `-c` 参数，必须排在 app-server 子命令之前。
     const spec = resolveCodexCli(
       // features.default_mode_request_user_input：放开 Default 模式下的
@@ -647,6 +759,10 @@ export class CodexAdapter implements EngineAdapter {
     child.on('exit', (code, signal) => {
       this.rpc?.close('engine exited');
       if (this.disposed) return;
+      // 进程代际终结：提问卡已不可能再作答 —— registry 显式结清（未答 → cancelled），
+      // 绝不留 pending。不 resolve flow：连接已死、回包无处可写（`rpc.close` 已
+      // 清空挂起请求，Promise 随连接丢弃不会悬挂宿主状态）。
+      this.settleOpenQuestions('cancel', { resolveFlows: false });
       // 看门狗强杀的预期退出：火灾时已报错，静默收尾回合；adapter 由
       // SessionManager 按 engine-exited 重建（thread/resume 续接，上下文不丢）。
       if (this.watchdogKilling) {
@@ -876,6 +992,9 @@ export class CodexAdapter implements EngineAdapter {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    // 会话销毁：主工具卡状态机同组作废（dispose 不广播收卡，与 subagent 卡同口径；
+    // 对齐 claude/kimi 的 dispose 清账点）。
+    this.toolCards.clear();
     this.turnWatchdog.disarm();
     this.pendingSteerIds.clear();
     for (const card of this.subagentCards.values()) {
@@ -893,7 +1012,10 @@ export class CodexAdapter implements EngineAdapter {
     // 提问流同样清账：空 answers = 未作答（引擎侧不卡死）。
     for (const flow of this.questionFlows.values()) flow.resolve({ answers: {} });
     this.questionFlows.clear();
-    this.questionSteps.clear();
+    // dispose 出口：未答问题显式结清（cancelled），不留 pending；随后整代作废
+    // （dispose 不广播收卡，与工具卡 / 子代理卡同口径）。
+    this.questions.settleOpen('dispose');
+    this.questionSteps.reset();
     // 子代理取证账本清空：`disposed` 标记已挡住后续回填（在途 Promise 回来即早退），
     // 这里只释放引用（跨代复用同一 adapter 实例的场景不存在，但保持状态自洽）。
     this.subagentMetaDone.clear();
@@ -949,8 +1071,13 @@ export class CodexAdapter implements EngineAdapter {
     for (const path of attachments ?? []) {
       // 图片白名单对齐 provider 可消化格式（bmp 不在列 —— API 会拒且坏图
       //  污染会话历史；bmp 退化路径文本，交给引擎 view_image 类工具）。
-      if (/\.(png|jpe?g|gif|webp)$/i.test(path)) input.push({ type: 'localImage', path });
-      else input.push({ type: 'text', text: `[附件] ${path}` });
+      // 契约 465：读不出内联数据的图片（缺失/无权限）也必须降级为路径注记，
+      // 不能只按扩展名下 localImage —— 上游会因路径不存在拒绝整份输入。
+      if (/\.(png|jpe?g|gif|webp)$/i.test(path) && isReadableFile(path)) {
+        input.push({ type: 'localImage', path });
+      } else {
+        input.push({ type: 'text', text: `[附件] ${path}` });
+      }
     }
     await this.runTurn(input, effort);
   }
@@ -970,6 +1097,10 @@ export class CodexAdapter implements EngineAdapter {
   private async runTurn(input: Json[], effort?: string): Promise<void> {
     const rpc = this.requireRpc();
     const turnId = ++this.turnId;
+    // 新回合起点清主工具卡状态机（同 claude/kimi）：上一回合仍在途的卡若在本回合
+    // 迟到终态，`settleToolCard` 走 openAndSettle 单帧兜底（不丢卡）；这里清空只防
+    // 跨回合 item.id 空间与状态无界增长。
+    this.toolCards.clear();
     this.lastTurnUsage = undefined;
     this.turnUsageBaseline = this.latestTotalUsage;
     this.turnApiCalls = 0;
@@ -1170,8 +1301,11 @@ export class CodexAdapter implements EngineAdapter {
     // surfaceQuestionStep → 再次 pause，净效果仍暂停；terminal 分支则恢复）。
     this.turnWatchdog.resume();
     // request_user_input 子问题卡 → 提问流记账（选项 label 或 note 原文）。
+    // 待答/作答/结清状态在 QuestionRegistry（questionSteps 只是 flow 索引）；
+    // 已结清 / 未知 id 的迟到作答幂等丢弃 —— 不重复回包、答案不回退（契约 521）。
+    const questionState = this.questions.get(requestId);
     const step = this.questionSteps.get(requestId);
-    if (step) {
+    if (questionState !== undefined && questionState.status === 'pending' && step !== undefined) {
       this.answerQuestionStep(step, optionId, note);
       return;
     }
@@ -1250,8 +1384,11 @@ export class CodexAdapter implements EngineAdapter {
       const input: Json[] = [];
       if (text.trim()) input.push({ type: 'text', text });
       for (const path of attachments ?? []) {
-        if (/\.(png|jpe?g|gif|webp)$/i.test(path)) input.push({ type: 'localImage', path });
-        else input.push({ type: 'text', text: `[附件] ${path}` });
+        if (/\.(png|jpe?g|gif|webp)$/i.test(path) && isReadableFile(path)) {
+          input.push({ type: 'localImage', path });
+        } else {
+          input.push({ type: 'text', text: `[附件] ${path}` });
+        }
       }
       // 先登记再发请求：item/started 通知可能早于 turn/steer 响应到达，
       // 晚登记会让确认锚点错过该通知（退化为 60s 超时兜底回显）。
@@ -1436,8 +1573,10 @@ export class CodexAdapter implements EngineAdapter {
       case 'item/started':
       case 'item/completed': {
         const item = params.item as Json | undefined;
-        this.trackBusy(item, method === 'item/started');
-        this.onItem(item, turnId, method === 'item/started' ? 'started' : 'completed');
+        const started = method === 'item/started';
+        this.trackBusy(item, started);
+        this.trackToolHold(item, started);
+        this.onItem(item, turnId, started ? 'started' : 'completed');
         return;
       }
       case 'turn/plan/updated': {
@@ -1466,8 +1605,11 @@ export class CodexAdapter implements EngineAdapter {
         const total = usage?.total as Json | undefined;
         const used = Number(last?.totalTokens ?? total?.totalTokens ?? 0);
         const size = Number(usage?.modelContextWindow ?? 0);
+        // 帧归属：只有 turnId 等于本回合的帧才算本回合的调用/基线来源。
+        const frameTurnId = typeof params.turnId === 'string' ? params.turnId : undefined;
+        const currentTurnFrame = frameTurnId === undefined || frameTurnId === this.activeCodexTurnId;
         if (last) {
-          if (this.turnDone) this.turnApiCalls += 1;
+          if (this.turnDone && currentTurnFrame) this.turnApiCalls += 1;
           else if (this.backgroundTurnActive) this.bgApiCalls += 1;
           this.lastTurnUsage = {
             inputTokens: Number(last.inputTokens ?? 0),
@@ -1480,9 +1622,9 @@ export class CodexAdapter implements EngineAdapter {
         }
         const totalNow = toBreakdown(total);
         if (totalNow) {
-          // 恢复线程后的首个回合没有基线：`total` 含历史累计，
-          // 用 total − last 反推本回合开始前的累计值作基线。
-          if (this.turnDone && this.turnUsageBaseline === undefined) {
+          // 只认本回合那一帧（resume 后 codex 会先补发上一回合的历史累计帧，
+          // 认错帧会把历史累计整份重复记账 → inputTokens 2× / apiCalls 2）。
+          if (this.turnDone && this.turnUsageBaseline === undefined && currentTurnFrame) {
             const lastBd = toBreakdown(last);
             this.turnUsageBaseline = lastBd ? diffBreakdown(totalNow, lastBd) : totalNow;
           }
@@ -1548,6 +1690,9 @@ export class CodexAdapter implements EngineAdapter {
         // 收尾状态机 — 此前直接吞事件导致 UI 永远停在「执行中/等待授权」。
         if (!this.turnDone) {
           if (this.backgroundTurnActive) this.endBackgroundTurn(turn);
+          // 无受跟踪回合的终态帧：任何残留提问卡都已不可能再作答 —— 全量结清，
+          // 绝不留 pending（正常路径由 runTurn / endBackgroundTurn 结清）。
+          else this.settleOpenQuestions('turn-end');
           return;
         }
         // prompt 回合等待期间冒出的自发回合结束（理论竞态）：按 id 区分，
@@ -1585,12 +1730,21 @@ export class CodexAdapter implements EngineAdapter {
         // 协议的 Turn 不携带 usage（0.145.0）——一轮问答通常有多次 API
         // 调用（工具循环），按 thread 级 `total` 在回合前后的差值累计；
         // `last` 只是最后一次调用，仅保留其 contextUsed/contextMax。
-        const usage = this.settleUsage(this.turnUsageBaseline, this.turnApiCalls);
+        // prompt 回合内联自动压缩（上游 run_pre_sampling_compact）与 background
+        // 压缩回合同病：本回合内的 tokenUsage 是摘要任务自身用量，不能写进
+        // 持久化 contextUsed；压缩后真值未到就保留压缩前水位（BP-ENG-008）。
+        const usage = this.applyCompactContextGuard(
+          this.settleUsage(this.turnUsageBaseline, this.turnApiCalls),
+        );
         // 纯 API/模型耗时 = 本地墙钟 − 非 API 区间并集（须同钟相减，
         // 故不用引擎的 turn.durationMs）。
         this.busyFlush();
         const wallMs = this.turnStartedAt ? Date.now() - this.turnStartedAt : 0;
         const apiDurationMs = wallMs > 0 ? Math.max(0, wallMs - this.turnBusyMs) : undefined;
+        // 回合终态结清：仍在待答的提问卡显式收口（未答 → skipped），flow 回空
+        // answers 解除引擎挂起；已答卡的答案保留在账上（折叠层不会把已答卡
+        // 落成「已跳过」）。只结清本回合的卡，不留 pending 跨回合。
+        this.settleOpenQuestions('turn-end', { turnId });
         this.emit({
           type: 'turn.ended',
           turnId,
@@ -2280,6 +2434,16 @@ export class CodexAdapter implements EngineAdapter {
     return usageFromBreakdown(breakdownOf(last.inputTokens ?? 0, last.cachedInputTokens ?? 0, last.outputTokens ?? 0), extras);
   }
 
+  /** 压缩中的回合账守卫：本回合内（background 压缩回合或 prompt 回合内联自动
+   *  压缩）到达的 tokenUsage 是**摘要任务自身**的用量，`lastTurnUsage.contextUsed`
+   *  会被它覆盖成小值。压缩后真实水位要等下一个 tokenUsage 帧回填（见 usage.update
+   *  分支的 backfill，回填后 `compactBeforeUsed` 会被清空）。在那之前收尾的回合账
+   *  只能保留压缩前水位，绝不能把摘要 token 持久化成会话占用（BP-ENG-008）。 */
+  private applyCompactContextGuard(usage: UsageInfo | undefined): UsageInfo | undefined {
+    if (this.compactBeforeUsed == null) return usage;
+    return { ...(usage ?? {}), contextUsed: this.compactBeforeUsed };
+  }
+
   /** 子代理 token 并入：回合结算（prompt / background 先到先结）时把已收卡子代理的
    *  用量加进统计行，并一次清一次不重复计（对齐 kimi KAP 子代理 stats 并入口径）。 */
   private mergeSubagentUsage(usage: UsageInfo | undefined): UsageInfo | undefined {
@@ -2372,6 +2536,9 @@ export class CodexAdapter implements EngineAdapter {
     // 本地回合号用自己的（竞态时 this.turnId 已属排队 prompt 回合）。
     const localTurn = this.backgroundLocalTurnId || this.turnId;
     this.backgroundLocalTurnId = 0;
+    // 自发回合（goal 续跑 / compact / review）终态同样结清提问卡：回合已结束，
+    // 未答问题不可能再作答 —— 显式收口（只收本回合，绝不留 pending）。
+    this.settleOpenQuestions('turn-end', { turnId: localTurn });
     const status = String(turn?.status ?? 'completed');
     const err = turn?.error as Json | undefined;
     if (status === 'failed' && err) {
@@ -2396,10 +2563,9 @@ export class CodexAdapter implements EngineAdapter {
     // 自身**的用量（小值），绝不能写成持久化的 `turn_end.contextUsed` —— 那会让
     // 重启/跨端种子把「摘要任务 601 token」当会话占用（BP-ENG-008）。此时保留压缩前
     // 水位；下一条消息的 tokenUsage 才是压缩后真值（`!backgroundIsCompact` 分支回填）。
-    const settledUsage: UsageInfo | undefined =
-      isCompact && this.compactBeforeUsed != null
-        ? { ...(usage ?? {}), contextUsed: this.compactBeforeUsed }
-        : usage;
+    const settledUsage: UsageInfo | undefined = isCompact
+      ? this.applyCompactContextGuard(usage)
+      : usage;
 
     // 压缩卡兜底收尾（见 settleCompactCardFallback）。看门狗火警判断同 prompt 路径
     // （background 回合期间看门狗 disarmed，此判断为防御性一致性）。
@@ -2540,6 +2706,102 @@ export class CodexAdapter implements EngineAdapter {
     log.info('engine.codex', 'multi-agent version inferred from collab tool', { tool: t, version: next });
   }
 
+  // -------------------------------------- 主工具卡生命周期（内核件 registry）
+  // codex 的主工具卡是**补丁语义**：`item/started` 开卡帧带 command / locations 等结构，
+  // `item/completed` 只带本帧新增的字段（如 aggregatedOutput）。C1 回归锚点：
+  // 「command 缺失的完成帧不得带该键」—— 渲染层 `{...prev,...next}` 合并靠缺席键保活，
+  // 显式 undefined 会擦掉。故终态帧**保持补丁形状**，但 content 的取值来自 registry
+  // 合并后的状态：开卡已有、终态未变的字段（command 等）由 registry 回填；merge 一旦
+  // 退化成整卡重建，这些字段就会从终态帧消失（回放快照/单元回归立刻红）。
+
+  /** 开卡/进度帧：registry 建卡/合并，事件帧按 registry 归一化状态重建（开卡帧自包含）。 */
+  private openToolCard(frame: ToolCardFrame, opts: ToolCardOpts): ToolUpsertEvent | undefined {
+    if (!frame.toolCallId) return undefined;
+    const existing = this.toolCards.get(frame.toolCallId);
+    // 二次开卡可能落在后续回合（背景回合迟到帧）：registry 归属开卡回合，
+    // 事件 turnId 仍按本帧（对齐 claude/kimi 的既有行为）。
+    const state = this.toolCards.upsert(frame.toolCallId, existing?.turnId ?? frame.turnId, {
+      toolName: frame.toolName,
+      toolKind: frame.toolKind,
+      title: frame.title,
+      status: frame.status,
+      content: frame.content,
+      locations: frame.locations,
+    });
+    return this.toolCardFrame(state, frame.turnId, opts);
+  }
+
+  /** 终态帧：只把**本帧变化**的 content 键交给 registry（补丁语义），再把 registry
+   *  合并后的值回填进本帧仍**声明**的字段。
+   *
+   *  - 未开卡（跨回合/跨代迟到终态）：显式 `openAndSettle` 单帧兜底 —— 保持迁移前
+   *    「终态帧可自成一卡」的行为，不因内核接入丢卡；
+   *  - 已开卡：registry 归属开卡回合（后台任务可能在后续回合收尾，事件 turnId 仍发本帧回合）；
+   *  - 引擎未声明（item 里没有）的字段不重发 —— 渲染层合并负责保活（C1 语义）。 */
+  private settleToolCard(
+    frame: ToolCardFrame & { status: ToolCallStatus },
+    opts: ToolCardOpts,
+  ): ToolUpsertEvent | undefined {
+    if (!frame.toolCallId) return undefined;
+    // 防御：调用方按 `isTerminal(status)` 分流，非终态帧绝不该走 settle（registry 会抛）。
+    if (!isTerminal(frame.status)) return this.openToolCard(frame, opts);
+    const fields = {
+      ...(frame.toolName === undefined ? {} : { toolName: frame.toolName }),
+      ...(frame.toolKind === undefined ? {} : { toolKind: frame.toolKind }),
+      ...(frame.title === undefined ? {} : { title: frame.title }),
+      ...(frame.locations === undefined ? {} : { locations: frame.locations }),
+    };
+    const existing = this.toolCards.get(frame.toolCallId);
+    if (existing === undefined) {
+      const state = this.toolCards.openAndSettle(frame.toolCallId, frame.turnId, {
+        ...fields,
+        status: frame.status,
+        ...(frame.content === undefined ? {} : { content: frame.content }),
+      });
+      return this.toolCardFrame(state, frame.turnId, opts);
+    }
+    const changed = changedToolContent(existing.content, frame.content);
+    const state = this.toolCards.settle(frame.toolCallId, existing.turnId, {
+      ...fields,
+      status: frame.status,
+      ...(changed === undefined ? {} : { content: changed }),
+    });
+    // 本帧声明的键取 registry 合并值（开卡结构由 merge 保活）；未声明键留在 state 里，
+    // 由渲染层合并保活 —— 这正是 C1 回归锚点要求的帧形状。
+    const content = declaredToolContent(state.content, frame.content);
+    return buildToolCard(
+      {
+        turnId: frame.turnId,
+        toolCallId: frame.toolCallId,
+        ...fields,
+        status: state.status,
+        ...(content === undefined ? {} : { content }),
+      },
+      opts,
+    );
+  }
+
+  /** registry 状态 → 完整结构帧（开卡 / openAndSettle 兜底用）。 */
+  private toolCardFrame(
+    state: ToolCardState,
+    turnId: number,
+    opts: ToolCardOpts,
+  ): ToolUpsertEvent | undefined {
+    return buildToolCard(
+      {
+        turnId,
+        toolCallId: state.toolCallId,
+        ...(state.toolName === undefined ? {} : { toolName: state.toolName }),
+        ...(state.toolKind === undefined ? {} : { toolKind: state.toolKind }),
+        ...(state.title === undefined ? {} : { title: state.title }),
+        status: state.status,
+        ...(state.content === undefined ? {} : { content: state.content }),
+        ...(state.locations === undefined ? {} : { locations: state.locations }),
+      },
+      opts,
+    );
+  }
+
   private onItem(item: Json | undefined, turnId: number, phase: 'started' | 'completed'): void {
     if (!item) return;
     const id = String(item.id ?? '');
@@ -2560,68 +2822,77 @@ export class CodexAdapter implements EngineAdapter {
         // 否则显式 `undefined` 会在渲染层 `{...prev, ...next}` 合并里把已存的原文擦掉
         //（同 taskPrompt / subagent 的既有先例）。
         const command = item.command != null ? String(item.command) : '';
-        const cmdCard = buildToolCard(
-          {
-            turnId,
-            toolCallId: id,
-            // 空命令行保留原占位标题（`shellCommandTitle` 对空白输入返回空串，故按 trim 判定）：
-            // 清洗本身由 execute-only 策略承担，这里传的是**未清洗**的原始命令行。
-            title: command.trim() || 'command',
-            toolKind: 'execute',
-            status,
-            content: buildToolContent({
-              command: item.command != null ? command : undefined,
-              text: item.aggregatedOutput ? String(item.aggregatedOutput) : undefined,
-            }),
-          },
-          { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
-        );
+        const frame: ToolCardFrame & { status: ToolCallStatus } = {
+          turnId,
+          toolCallId: id,
+          // 空命令行保留原占位标题（`shellCommandTitle` 对空白输入返回空串，故按 trim 判定）：
+          // 清洗本身由 execute-only 策略承担，这里传的是**未清洗**的原始命令行。
+          title: command.trim() || 'command',
+          toolKind: 'execute',
+          status,
+          content: buildToolContent({
+            command: item.command != null ? command : undefined,
+            text: item.aggregatedOutput ? String(item.aggregatedOutput) : undefined,
+          }),
+        };
+        // 判据是 `item.status`（camelCase 词表），不是通知方法名：completed 帧按终态
+        // merge（开卡 command 由 registry 回填），其余按进度帧 upsert。
+        const opts: ToolCardOpts = { cwd: this.opts.cwd, cleanTitle: 'execute-only' };
+        const cmdCard = isTerminal(status)
+          ? this.settleToolCard(frame, opts)
+          : this.openToolCard(frame, opts);
         if (cmdCard) this.emit(cmdCard);
         return;
       }
       case 'fileChange': {
         const changes = Array.isArray(item.changes) ? (item.changes as Json[]) : [];
         const paths = changes.map((c) => String(c.path ?? '')).filter(Boolean);
-        const editCard = buildToolCard(
-          {
-            turnId,
-            toolCallId: id,
-            title: paths.length ? `${L('修改', 'Edit')} ${paths.map((p) => p.split(/[\\/]/).pop()).join(', ')}` : L('修改文件', 'Edit files'),
-            toolKind: 'edit',
-            status: mapItemStatus(String(item.status ?? 'inProgress')),
-            // 虚拟协议路径由 builder 统一过滤；无可保留项则不建键。
-            locations: paths,
-          },
-          { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
-        );
+        const status = mapItemStatus(String(item.status ?? 'inProgress'));
+        const frame: ToolCardFrame & { status: ToolCallStatus } = {
+          turnId,
+          toolCallId: id,
+          title: paths.length ? `${L('修改', 'Edit')} ${paths.map((p) => p.split(/[\\/]/).pop()).join(', ')}` : L('修改文件', 'Edit files'),
+          toolKind: 'edit',
+          status,
+          // 虚拟协议路径由 builder 统一过滤；无可保留项则不建键。
+          locations: paths,
+        };
+        const opts: ToolCardOpts = { cwd: this.opts.cwd, cleanTitle: 'execute-only' };
+        const editCard = isTerminal(status)
+          ? this.settleToolCard(frame, opts)
+          : this.openToolCard(frame, opts);
         if (editCard) this.emit(editCard);
         return;
       }
       case 'mcpToolCall': {
-        const mcpCard = buildToolCard(
-          {
-            turnId,
-            toolCallId: id,
-            title: `${String(item.server ?? 'mcp')}.${String(item.tool ?? '')}`,
-            toolKind: 'other',
-            status: mapItemStatus(String(item.status ?? 'inProgress')),
-          },
-          { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
-        );
+        const status = mapItemStatus(String(item.status ?? 'inProgress'));
+        const frame: ToolCardFrame & { status: ToolCallStatus } = {
+          turnId,
+          toolCallId: id,
+          title: `${String(item.server ?? 'mcp')}.${String(item.tool ?? '')}`,
+          toolKind: 'other',
+          status,
+        };
+        const opts: ToolCardOpts = { cwd: this.opts.cwd, cleanTitle: 'execute-only' };
+        const mcpCard = isTerminal(status)
+          ? this.settleToolCard(frame, opts)
+          : this.openToolCard(frame, opts);
         if (mcpCard) this.emit(mcpCard);
         return;
       }
       case 'webSearch': {
-        const searchCard = buildToolCard(
-          {
-            turnId,
-            toolCallId: id,
-            title: `${L('搜索', 'Search')}: ${String(item.query ?? '')}`,
-            toolKind: 'fetch',
-            status: 'completed',
-          },
-          { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
-        );
+        // 单帧终态型 item（协议只给 completed 语义）：首帧即终态，走 openAndSettle 兜底入口。
+        const frame: ToolCardFrame & { status: ToolCallStatus } = {
+          turnId,
+          toolCallId: id,
+          title: `${L('搜索', 'Search')}: ${String(item.query ?? '')}`,
+          toolKind: 'fetch',
+          status: 'completed',
+        };
+        const searchCard = this.settleToolCard(frame, {
+          cwd: this.opts.cwd,
+          cleanTitle: 'execute-only',
+        });
         if (searchCard) this.emit(searchCard);
         return;
       }
@@ -2972,6 +3243,7 @@ export class CodexAdapter implements EngineAdapter {
         questions,
         answers: {},
         uiId,
+        turnId: this.turnId,
       };
       this.questionFlows.set(uiId, flow);
       // 整单登记一个 RPC id：引擎结算时收掉全部子问卡（见 settleResolvedServerRequest）。
@@ -2984,9 +3256,10 @@ export class CodexAdapter implements EngineAdapter {
   private surfaceQuestionStep(flow: PendingQuestionFlow, idx: number): void {
     const q = flow.questions[idx]!;
     const requestId = `${flow.uiId}#${idx}`;
-    this.questionSteps.set(requestId, { flow, idx });
     const options: PermissionOptionView[] = q.options.map((o) => ({ optionId: o.label, name: o.label, kind: 'allow_once' }));
     options.push({ optionId: 'skip', name: L('跳过', 'Skip'), kind: 'reject_once' });
+    // 开卡即落 registry（待答状态的唯一真源）；questionSteps 只绑定 flow/序号。
+    this.questionSteps.bind(requestId, flow, idx, options);
     const prefix = flow.questions.length > 1 ? `(${idx + 1}/${flow.questions.length}) ` : '';
     // header + 选项说明进富正文区（对照 claude/kimi 提问卡展示）。
     const detail = [q.header ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
@@ -3007,14 +3280,16 @@ export class CodexAdapter implements EngineAdapter {
     this.turnWatchdog.pause();
   }
 
-  /** 单问作答：选项 label 或 note 原文记账；跳过/取消 = 整单空 answers（协议
-   *  无 deny 语义，空 = 未作答，对齐 TUI 取消路径）；收齐后注入放行。 */
+  /** 单问作答：选项 label 或 note 原文**先落 QuestionRegistry**（唯一作答写入口）；
+   *  跳过/取消 = 整单空 answers（codex 协议无部分作答语义，空 = 未作答，对齐 TUI
+   *  取消路径）；收齐后注入放行。收卡载荷一律由 registry 推导回带（显式跳过回
+   *  `optionId:'skip'`，不是「没答」）。 */
   private answerQuestionStep(step: { flow: PendingQuestionFlow; idx: number }, optionId?: string | string[], note?: string): void {
     const { flow, idx } = step;
     const requestId = `${flow.uiId}#${idx}`;
     const noteText = note?.trim();
-    // 回上一题：收掉当前卡（不带 optionId → 前端按取消收卡），同一 requestId
-    // 重出前一题的卡；引擎侧不感知，flow 挂起等改答。首题收到回切按取消兜底。
+    // 回上一题：收掉当前卡（未答 → 取消口径，裸 resolved），同一 requestId 重出
+    // 前一题的卡；引擎侧不感知，flow 挂起等改答。首题收到回切按取消兜底。
     if (!noteText && optionId === ASK_BACK_OPTION_ID) {
       if (idx > 0) {
         this.questionSteps.delete(requestId);
@@ -3024,15 +3299,32 @@ export class CodexAdapter implements EngineAdapter {
       }
       optionId = undefined;
     }
-    this.questionSteps.delete(requestId);
+    // 跳过 / 取消 = 整单（含未出卡步骤）作废，回空 answers。
     if (!noteText && (!optionId || optionId === 'skip')) {
-      // 多问流程在第 N 问取消：清掉整单（含未出卡步骤）。
-      this.cancelQuestionFlow(flow, requestId, optionId);
+      // 「跳过」= 空 selected 的**显式答案**（账上仍有答案 → 收卡回带
+      // `optionId:'skip'`，折叠层不会把它误判成「未答=取消」）；取消 = 无答案。
+      if (optionId === 'skip') {
+        this.questions.answer(requestId, { selected: [] });
+        this.questions.settle(requestId, 'skipped');
+      } else {
+        this.questions.settle(requestId, 'cancelled');
+      }
+      const echo = this.questionEcho(requestId);
+      this.questionSteps.drop(requestId);
+      this.cancelQuestionFlow(flow, requestId, echo);
       return;
     }
+    // 作答先落 registry：收卡结论与回带载荷都从账上推导（答案不会因后续出口丢失）。
+    const selected = typeof optionId === 'string' ? [optionId] : Array.isArray(optionId) ? [...optionId] : [];
+    this.questions.answer(requestId, {
+      selected,
+      ...(noteText === undefined ? {} : { custom: noteText }),
+    });
+    this.questions.settle(requestId, 'answered');
+    this.questionSteps.drop(requestId);
     // codex 协议选项互斥（无多选），数组仅作防御性透传。
     flow.answers[flow.questions[idx]!.questionId] = { answers: noteText ? [noteText] : Array.isArray(optionId) ? optionId : [String(optionId)] };
-    this.emit({ type: 'permission.resolved', requestId, optionId, note: noteText });
+    this.emit({ type: 'permission.resolved', requestId, ...(this.questionEcho(requestId) ?? {}) });
     if (idx + 1 < flow.questions.length) {
       this.surfaceQuestionStep(flow, idx + 1);
       return;
@@ -3043,17 +3335,88 @@ export class CodexAdapter implements EngineAdapter {
     this.emitQuestionSettled();
   }
 
-  /** 整单收掉提问流（用户在任一问取消 / 引擎侧已把该 server request 结算）。
-   *  空 answers = 未作答，引擎侧不卡死（与 cancel() 同口径）。 */
-  private cancelQuestionFlow(flow: PendingQuestionFlow, requestId: string, optionId?: string | string[]): void {
-    for (const [id, s] of [...this.questionSteps]) {
-      if (s.flow === flow) this.questionSteps.delete(id);
+  /**
+   * 从 registry 的作答账生成 `permission.resolved` 回带载荷（唯一回带点）。
+   * - 有选项：单选回字符串 / 多选回数组（codex 无多选，数组仅防御性透传）；
+   * - 只有自定义文本：回 `note`（与 codex「note 原文作答案」既有语义一致）；
+   * - 显式跳过（空 selected、无 custom）：回 `optionId:'skip'` —— 这是「已跳过」的
+   *   显式结论，不是「没答」；裸事件会被折叠层按未答=取消处理（契约 521）；
+   * - 无答案（取消 / 终态收口）：不伪造载荷。
+   */
+  private questionEcho(requestId: string): { optionId?: string | string[]; note?: string } | undefined {
+    const state = this.questions.get(requestId);
+    const answer = state?.answer;
+    if (state === undefined || answer === undefined) return undefined;
+    if (answer.selected.length > 0) {
+      const optionId =
+        state.multi || answer.selected.length > 1 ? [...answer.selected] : answer.selected[0]!;
+      return {
+        optionId,
+        ...(answer.custom === undefined ? {} : { note: answer.custom }),
+      };
     }
+    if (answer.custom !== undefined) return { note: answer.custom };
+    return { optionId: 'skip' };
+  }
+
+  /** 整单收掉提问流（用户在任一问跳过/取消 / 引擎侧已把该 server request 结算）。
+   *  空 answers = 未作答，引擎侧不卡死（与 cancel() 同口径）；在册卡全部由
+   *  registry 结清（已答卡按答案结算，答案不因整单收卡而丢失）。 */
+  private cancelQuestionFlow(
+    flow: PendingQuestionFlow,
+    requestId: string,
+    echo?: { optionId?: string | string[]; note?: string },
+  ): void {
+    this.questionSteps.clearFlow(flow);
     this.questionFlows.delete(flow.uiId);
     this.forgetRpcRequest(`flow:${flow.uiId}`);
-    this.emit({ type: 'permission.resolved', requestId, optionId });
+    this.emit({ type: 'permission.resolved', requestId, ...(echo ?? {}) });
     flow.resolve({ answers: {} });
     this.emitQuestionSettled();
+  }
+
+  /**
+   * 回合终态 / 取消 / dispose / 换代 / 进程退出：把仍 pending 的问题显式结清，
+   * 绝不留悬空（`settleOpen` 已答卡按答案结算，未答落 skipped/cancelled）。
+   *
+   * codex 的 server request 还挂着一个 Promise：不再有在册卡的 flow 一并作废，
+   * 按空 answers 回包（未作答，引擎侧不卡死）。`resolveFlows: false` 用于
+   * 进程已死的出口 —— 连接已关，回包无处可写。
+   */
+  private settleOpenQuestions(
+    reason: QuestionSettleReason,
+    opts: { resolveFlows?: boolean; turnId?: number } = {},
+  ): readonly string[] {
+    const requested = reason === 'turn-end' || reason === 'error' ? 'skipped' : 'cancelled';
+    const pending = this.questions.pendingIds();
+    // 可选回合过滤：回合终态只结清**本回合**的提问卡（并发竞态下另一回合
+    // 仍在等待的卡不能被顺手收掉）；取消 / dispose / 换代 / 进程退出不传。
+    const targets =
+      opts.turnId === undefined
+        ? pending
+        : pending.filter((requestId) => this.questions.get(requestId)?.turnId === opts.turnId);
+    const settled: QuestionState[] = [];
+    for (const requestId of targets) {
+      const state = this.questions.settle(requestId, requested);
+      if (state !== undefined) settled.push(state);
+    }
+    for (const state of settled) this.questionSteps.drop(state.requestId);
+    // flow 聚合只是协议数据（不承载未答状态）：没有在册卡的 flow 一律移除。
+    for (const [uiId, flow] of [...this.questionFlows]) {
+      const stillOpen = [...this.questionSteps.entries()].some(([, step]) => step.flow === flow);
+      if (stillOpen) continue;
+      this.questionFlows.delete(uiId);
+      this.forgetRpcRequest(`flow:${uiId}`);
+      if (opts.resolveFlows !== false) flow.resolve({ answers: {} });
+    }
+    if (settled.length > 0) {
+      log.debug('engine.codex', 'settled open questions', {
+        reason,
+        count: settled.length,
+        answered: settled.filter((state) => state.outcome === 'answered').length,
+      });
+    }
+    return settled.map((state) => state.requestId);
   }
 
   /** 提问流收尾后的状态回收（与审批同口径：回合在跑 → running，否则 idle）。 */
@@ -3066,6 +3429,20 @@ export class CodexAdapter implements EngineAdapter {
   }
 
   // -------------------------------------------------------------- helpers
+
+  /** 前台长工具在途账（契约 247）：`commandExecution` / `fileChange` 从
+   *  `item/started` 到 `item/completed` 之间是**零协议帧窗口** —— 只看墙钟静默
+   *  会把合法长命令/大补丁误判僵死。item 生命周期是协议真源：started 入账、
+   *  completed 出账（两个方向都无条件，见 turnWatchdog 的泄漏纪律）。
+   *  其余 item 类型不进账：mcp/collab 的完成帧语义未在 conformance 覆盖，先不扩大让位面。 */
+  private trackToolHold(item: Json | undefined, started: boolean): void {
+    if (!item) return;
+    if (item.type !== 'commandExecution' && item.type !== 'fileChange') return;
+    const id = String(item.id ?? '');
+    if (!id) return;
+    if (started) this.turnWatchdog.holdTool(id);
+    else this.turnWatchdog.releaseTool(id);
+  }
 
   /** 工具执行区间计入"非 API"时间。重叠（并行工具 / 审批先于执行）
    *  由 busyAdd/busyRemove 的计数并集天然去重。 */
@@ -3165,6 +3542,48 @@ function mapItemStatus(s: string): ToolCallStatus {
       return 'failed';
     default:
       return 'pending';
+  }
+}
+
+/** 工具卡 content 的**变化键**（registry 补丁语义）：值不变就不必重发。
+ *  终态帧只带变化键，开卡结构由 registry 的逐键 merge 保活。 */
+function changedToolContent(
+  previous: ToolCallContent | undefined,
+  next: ToolCallContent | undefined,
+): ToolCallContent | undefined {
+  if (next === undefined) return undefined;
+  const before = previous as Record<string, unknown> | undefined;
+  const patch: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(next)) {
+    if (value === undefined) continue;
+    if (before !== undefined && sameToolContentValue(before[key], value)) continue;
+    patch[key] = value;
+  }
+  return Object.keys(patch).length > 0 ? (patch as ToolCallContent) : undefined;
+}
+
+/** 从 registry 合并值里取出「本帧仍声明」的键：引擎没声明的键不重发，
+ *  由渲染层 `{...prev,...next}` 合并保活（C1 回归锚点）。 */
+function declaredToolContent(
+  merged: ToolCallContent | undefined,
+  declared: ToolCallContent | undefined,
+): ToolCallContent | undefined {
+  if (merged === undefined || declared === undefined) return undefined;
+  const source = merged as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(declared)) {
+    if (source[key] !== undefined) out[key] = source[key];
+  }
+  return Object.keys(out).length > 0 ? (out as ToolCallContent) : undefined;
+}
+
+/** 值相等判定（保持补丁最小化；不可序列化时宁可变「已变」—— 多发一帧不会丢数据）。 */
+function sameToolContentValue(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
   }
 }
 
@@ -3358,6 +3777,17 @@ function isAgentMessageRecord(rec: unknown): boolean {
     const t = (b as { text?: unknown } | undefined)?.text;
     return typeof t === 'string' && /^\s*Message Type:\s*NEW_TASK\b/.test(t);
   });
+}
+
+/** 图片附件只有在路径可读时才走 localImage（契约 465：读不出内联数据的
+ *  图片降级为 `[附件] <path>` 注记，避免上游因坏路径拒绝整份输入）。 */
+function isReadableFile(path: string): boolean {
+  try {
+    accessSync(path, fsConstants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function classifyError(err: unknown): 'client' | 'engine' | 'provider' {

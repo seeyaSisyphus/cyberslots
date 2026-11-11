@@ -411,19 +411,21 @@ describe('KimiKapAdapter 压缩卡 id 唯一性（常量 id 撞号回归）', ()
 
   it('取消/阻塞分支复用本回合起跑 id（成对收尾，不另起一张卡）', () => {
     const { as, events } = makeEventAdapter();
-    const upsertsAll = (): Array<{ id: string; toolKind?: string; title?: string }> =>
+    const upsertsAll = (): Array<{ id: string; toolKind?: string; title?: string; status?: string }> =>
       events
         .filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert')
-        .map((e) => ({ id: e.toolCallId, toolKind: e.toolKind, title: e.title }));
+        .map((e) => ({ id: e.toolCallId, toolKind: e.toolKind, title: e.title, status: e.status }));
     as.onEvent('compaction.started', {});
     const started = upsertsAll();
     expect(started).toHaveLength(1);
     as.onEvent('compaction.cancelled', {});
     const all = upsertsAll();
     expect(all).toHaveLength(2);
-    // 取消帧就地刷新同一张卡（toolKind 走 'other' 是既有语义：不落在压缩完成态上）。
+    // 取消帧就地刷新同一张卡：仍属 compact 类别，终态是 canceled 而非 completed
+    //（与 DSH/Codex 的取消语义一致，折叠层不会把压缩卡分错组）。
     expect(all[1]!.id).toBe(started[0]!.id);
-    expect(all[1]!.toolKind).toBe('other');
+    expect(all[1]!.toolKind).toBe('compact');
+    expect(all[1]!.status).toBe('canceled');
     expect(all[1]!.title).toBe('上下文压缩未执行（引擎端取消）');
   });
 });
@@ -4412,8 +4414,12 @@ describe('KimiKapAdapter 对账/状态/收卡/reset 差分（B4/B5/B6/B7/B8）',
       sendOps(3, [
         { op: 'marker.upsert', item: { kind: 'marker', markerId: 'cmp-2', marker: 'compaction', payload: { phase: 'completed', result: { tokensBefore: 827_000, tokensAfter: 49_600 } } } },
       ]);
+      // 「结果未知」现为 compact/canceled（与 DSH/Codex 同语义），迟到 completed
+      // 仍须配对原卡；只按 completed 终态筛出这一帧。
+      expect(unknown).toMatchObject({ toolKind: 'compact', status: 'canceled' });
       const completed = events.filter(
-        (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert' && e.toolKind === 'compact',
+        (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> =>
+          e.type === 'tool.upsert' && e.toolKind === 'compact' && e.status === 'completed',
       );
       expect(completed).toHaveLength(1);
       expect(completed[0]).toMatchObject({ toolCallId: unknown!.toolCallId, status: 'completed' });

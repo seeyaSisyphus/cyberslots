@@ -31,7 +31,7 @@ const BUFFER_LIMIT = 100;
 // dev = electron-vite 热更服务（http://localhost）；生产加载 file:// 产物。
 const isDev = window.location.protocol !== 'file:';
 let buffer: PendingEntry[] = [];
-let flushTimer: number | undefined;
+let flushTimer: ReturnType<typeof setTimeout> | undefined;
 
 function serializeErr(err: unknown): { name?: string; message: string; stack?: string } {
   if (err instanceof Error) return { name: err.name, message: err.message, stack: err.stack };
@@ -51,7 +51,11 @@ function mirror(level: RLogLevel, scope: string, msg: string, data?: RLogData, e
 
 function flush(): void {
   if (flushTimer !== undefined) {
-    window.clearTimeout(flushTimer);
+    // 用全局计时器 API，不读 `window`：jsdom 用例结束后环境已拆除，节流定时器仍可能
+    // 在 node 环境里回调 —— `window.clearTimeout` 会抛 ReferenceError 并被 vitest 记成
+    // unhandled error（用例全绿但退出码 1，2026-11-10 覆盖率 lane 实测）。落盘通道
+    // 访问 window.cyberslots 仍在 try/catch 内，拆环境后只是静默丢弃这一批。
+    clearTimeout(flushTimer);
     flushTimer = undefined;
   }
   if (buffer.length === 0) return;
@@ -66,7 +70,7 @@ function flush(): void {
 
 function scheduleFlush(): void {
   if (flushTimer !== undefined) return;
-  flushTimer = window.setTimeout(flush, FLUSH_MS);
+  flushTimer = setTimeout(flush, FLUSH_MS);
 }
 
 function push(level: RLogLevel, scope: string, msg: string, data?: RLogData, err?: unknown): void {

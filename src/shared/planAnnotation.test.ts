@@ -7,7 +7,9 @@ import { describe, expect, it, vi } from 'vitest';
 import { engineSupportsAskUserFreeText } from './engineCapabilities';
 import {
   BUSY_RETRY_DELAYS_MS,
+  buildAnnotationList,
   clampedQuote,
+  findTextRange,
   isPlanReviewSurface,
   planReviewCarriesNote,
   retryWhileBusy,
@@ -155,5 +157,81 @@ describe('clampedQuote 批注引文截断', () => {
 
   it('未超限原样返回', () => {
     expect(clampedQuote('短引文', 80)).toBe('短引文');
+  });
+});
+
+/** 最小假 DOM：只实现 findTextRange 用到的 createTreeWalker / createRange 面。 */
+interface FakeText {
+  ownerDocument: null;
+  textContent: string;
+}
+interface FakeRange {
+  start?: { node: FakeText; offset: number };
+  end?: { node: FakeText; offset: number };
+}
+function makeContainer(texts: string[]) {
+  const nodes: FakeText[] = texts.map((textContent) => ({ ownerDocument: null, textContent }));
+  let cursor = -1;
+  const doc = {
+    createTreeWalker: () => ({ nextNode: () => (++cursor < nodes.length ? nodes[cursor]! : null) }),
+    createRange: () => {
+      const range = {
+        start: undefined as FakeRange['start'],
+        end: undefined as FakeRange['end'],
+        setStart(node: FakeText, offset: number) {
+          range.start = { node, offset };
+        },
+        setEnd(node: FakeText, offset: number) {
+          range.end = { node, offset };
+        },
+        getClientRects: () => [],
+        getBoundingClientRect: () => ({ top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+        commonAncestorContainer: nodes[0]!,
+      };
+      return range;
+    },
+  };
+  return { container: { ownerDocument: doc }, nodes };
+}
+
+describe('findTextRange — 选区定位（单节点 / 跨节点 / 空白归一降级）', () => {
+  it('单节点精确命中：偏移落在该文本节点内', () => {
+    const { container, nodes } = makeContainer(['hello world']);
+    const range = findTextRange(container, 'world') as unknown as FakeRange | null;
+    expect(range?.start).toEqual({ node: nodes[0], offset: 6 });
+    expect(range?.end).toEqual({ node: nodes[0], offset: 11 });
+  });
+
+  it('★ 跨节点拼接命中：选区跨两个文本节点时按字符表映射回 node+offset', () => {
+    const { container, nodes } = makeContainer(['hello ', 'world']);
+    const range = findTextRange(container, 'hello world') as unknown as FakeRange | null;
+    expect(range?.start).toEqual({ node: nodes[0], offset: 0 });
+    expect(range?.end).toEqual({ node: nodes[1], offset: 5 });
+  });
+
+  it('★ 空白归一降级：选区带换行、DOM 里只有空格时仍能定位', () => {
+    const { container, nodes } = makeContainer(['hello ', 'world']);
+    const range = findTextRange(container, 'hello\nworld') as unknown as FakeRange | null;
+    expect(range?.start).toEqual({ node: nodes[0], offset: 0 });
+    expect(range?.end).toEqual({ node: nodes[1], offset: 5 });
+  });
+
+  it('找不到 / 无 ownerDocument / 空白选区一律 null（不伪造 Range）', () => {
+    const { container } = makeContainer(['abc']);
+    expect(findTextRange(container, 'zzz')).toBeNull();
+    expect(findTextRange({ ownerDocument: null }, 'abc')).toBeNull();
+    expect(findTextRange(container, '   ')).toBeNull();
+  });
+});
+
+describe('buildAnnotationList — 批注清单 prompt 组装', () => {
+  it('锚定批注带「」引文，自由附言直接成行，序号连续', () => {
+    expect(
+      buildAnnotationList([
+        { id: 'a', selectedText: '原文片段', comment: '这里要改' },
+        { id: 'b', selectedText: '', comment: '整体再简一点' },
+      ]),
+    ).toBe('1. 「原文片段」— 这里要改\n2. 整体再简一点');
+    expect(buildAnnotationList([])).toBe('');
   });
 });

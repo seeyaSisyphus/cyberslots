@@ -1,9 +1,12 @@
 /**
- * engine 兼容性 · compact 公开管线 conformance（pi / omp / kimi）。
+ * engine 兼容性 · compact 公开管线 conformance（pi / omp / kimi / dsh /
+ * opencode / claude / codex）。
  *
- * 断言对象是**真实下游管线**，不是「适配器发了什么事件」：
- *   fake 传输（不 spawn）→ 真实适配器公开 `start/compact/dispose`
- *   → 真实 `foldMessages` → 真实 `ChangeTracker` → 真实 `toRemoteMessages`。
+ * 覆盖边界要说实话：驱动由 `EngineTestDriver` 组装，内部**确实**接了真实
+ * `foldMessages` / `ChangeTracker` / `toRemoteMessages`，但本文件的断言面是
+ * **适配器公开事件 + 真实 fold 折叠后的消息（`driver.messages`）**；变更清单
+ * 与远程投影的终态断言在 background / attachments 的同型门禁里，本文件不重复
+ * 冒充覆盖（此前文件头把三者写成断言对象，属夸大，2026-11-10 修正）。
  *
  * 覆盖面（契约 349 / BP-ENG-008 / BP-ENG-001）：
  *   · 压缩进度卡的 in_progress → 终态，压缩回合以 `background/compact` 收尾且终态唯一；
@@ -22,6 +25,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
+import { capabilityOf } from '@shared/engineCapabilities';
 
 const state = vi.hoisted(() => ({ userData: '' }));
 const logState = vi.hoisted(() => ({
@@ -79,10 +83,13 @@ import {
   FakeKapServer,
   startKimiPublicPipeline,
   waitUntil,
+  type FakeKapRecordedHttp,
   type KimiPublicPipeline,
 } from '../helpers/engineCompatibility/kimiDriver';
 import { OpencodeTestDriver } from '../helpers/engineCompatibility/opencodeDriver';
 import { PiTestDriver } from '../helpers/engineCompatibility/piDriver';
+import { QoderTestDriver } from '../helpers/engineCompatibility/qoderDriver';
+import { createAntigravityHarness } from '../../src/main/engine/antigravity/fixtures/fakeAgent';
 import type {
   TranscriptOp,
   TranscriptStep,
@@ -90,7 +97,12 @@ import type {
 } from '../../src/main/engine/kimi/kapTranscriptTypes';
 
 const roots: string[] = [];
-const disposables: { dispose(): Promise<void> }[] = [];
+interface TestCleanup {
+  dispose(): Promise<void>;
+  /** dispose 之后排空该驱动的变更串行链（真实 ChangeTracker/ShadowGit）。 */
+  settle?(): Promise<void>;
+}
+const disposables: TestCleanup[] = [];
 
 let cwd = '';
 
@@ -103,13 +115,50 @@ beforeEach(() => {
   mkdirSync(cwd, { recursive: true });
 });
 
+/**
+ * 临时根删除的兜底重试。
+ *
+ * 根因不是 rmSync 本身：适配器 dispose 之后，共享 `EngineTestDriver` 仍可能在
+ * 跑真实 `ChangeTracker.scanTurnEnd`（ShadowGit 起 git 子进程、写
+ * `userData/changes/*`）。并行负载会把这个窗口拉长，rmSync 递归删除期间仍有
+ * 文件落盘 → ENOTEMPTY。afterEach 已先 await `settle()` 消除根因；这里只对
+ * 残余的 OS 级 ENOTEMPTY/EBUSY 做有限退避，避免把偶发竞态重新引回来。
+ */
+async function removeRoot(root: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      rmSync(root, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if ((code !== 'ENOTEMPTY' && code !== 'EBUSY' && code !== 'EPERM') || attempt >= 4) throw err;
+      await new Promise<void>((resolve) => setTimeout(resolve, 20 * (attempt + 1)));
+    }
+  }
+}
+
+/** 统一登记驱动：dispose 后必须排空变更链，再允许 afterEach 删临时根。 */
+function trackDriver(driver: {
+  dispose(): Promise<void>;
+  settleChanges(): Promise<void>;
+}): void {
+  disposables.push({
+    dispose: () => driver.dispose(),
+    settle: () => driver.settleChanges(),
+  });
+}
+
 afterEach(async () => {
   for (const disposable of disposables.splice(0)) {
     await disposable.dispose().catch(() => undefined);
+    await disposable.settle?.().catch(() => undefined);
   }
+  // dispose 里仍有少量 fire-and-forget（如 pi finishTurn 末尾的
+  // refreshSessionStats）；让一轮宏任务落地后再删根，避免微任务尾写盘。
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
   vi.unstubAllGlobals();
   vi.mocked(dshRpc).mockReset();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) await removeRoot(root);
 });
 
 function eventsOf<T extends EngineEvent['type']>(
@@ -121,25 +170,35 @@ function eventsOf<T extends EngineEvent['type']>(
 
 function makePi(): PiTestDriver {
   const driver = new PiTestDriver({ cwd, sessionDir: join(cwd, '.pi-sessions') });
-  disposables.push(driver);
+  trackDriver(driver);
   return driver;
 }
 
-function makeOmp(): OmpTestHarness {
+function makeOmp(options: { holdCompact?: boolean } = {}): OmpTestHarness {
   const sessionDir = join(cwd, '.omp-sessions');
   mkdirSync(sessionDir, { recursive: true });
-  const harness = createOmpTestHarness({ cwd, sessionDir });
-  disposables.push({
-    dispose: async () => {
-      await harness.driver.settleChanges().catch(() => undefined);
-      await harness.driver.dispose().catch(() => undefined);
-    },
-  });
+  const harness = createOmpTestHarness({ cwd, sessionDir, ...options });
+  trackDriver(harness.driver);
   return harness;
 }
 
+/** kimi 状态端点录像：压缩完成后适配器会 refreshStatus，水位必须与压缩结果同源。 */
+function kimiStatusHttp(contextTokens: number, maxContextTokens = 200_000): FakeKapRecordedHttp {
+  return {
+    method: 'GET',
+    path: `/api/v1/sessions/${FAKE_KAP_SESSION_ID}/status`,
+    status: 200,
+    body: {
+      code: 0,
+      msg: 'ok',
+      data: { context_tokens: contextTokens, max_context_tokens: maxContextTokens },
+      request_id: 'fake-status',
+    },
+  };
+}
+
 /** kimi：本机 Fake KAP；`:compact` 路由不在内置表里，按信封形状录制。 */
-async function makeKimi(): Promise<KimiPublicPipeline> {
+async function makeKimi(recordedHttp: readonly FakeKapRecordedHttp[] = []): Promise<KimiPublicPipeline> {
   const server = await FakeKapServer.start({
     recordedHttp: [
       {
@@ -148,6 +207,7 @@ async function makeKimi(): Promise<KimiPublicPipeline> {
         status: 200,
         body: { code: 0, msg: 'ok', data: {}, request_id: 'fake-compact' },
       },
+      ...recordedHttp,
     ],
   });
   const rig = await startKimiPublicPipeline({ cwd, server });
@@ -318,6 +378,9 @@ describe('compact 公开管线 · pi', () => {
     ).toEqual([]);
 
     await driver.dispose();
+    // 失败回合同样会 enqueue 真实 ChangeTracker.scanTurnEnd（ShadowGit 子进程 +
+    // userData/changes 写盘）。这里显式排空，避免 afterEach 删临时根时链尾仍在写。
+    await driver.settleChanges();
     expect(driver.finalize().violations).toEqual([]);
     expect(driver.finalize().openTurns).toEqual([]);
   });
@@ -334,8 +397,9 @@ describe('compact 公开管线 · omp', () => {
       (event) => event.toolKind === 'compact',
     );
     expect(cards.map((card) => card.status)).toEqual(['in_progress', 'completed']);
-    // 起跑/完成必须是同一张卡（不同 id = 正文里落两张）。
+    // 起跑/完成必须是同一张卡（不同 id = 正文里落两张），且是 syntheticCardId 的 UUID 形态。
     expect(new Set(cards.map((card) => card.toolCallId)).size).toBe(1);
+    expect(cards[0]?.toolCallId).toMatch(/^compact-[0-9a-f-]{36}$/);
 
     const starts = eventsOf(harness.driver.events, 'turn.started');
     const ends = eventsOf(harness.driver.events, 'turn.ended');
@@ -346,6 +410,23 @@ describe('compact 公开管线 · omp', () => {
 
     // 压缩后水位由紧随回执的 contextUsage 补读（回执只带 tokensBefore）。
     expect(eventsOf(harness.driver.events, 'usage.update').at(-1)?.used).toBe(2_048);
+    // 回合账的 contextUsed 必须是补读到的压缩后权威值（2048）或「未知且缺席」，
+    // 不能是回执里的摘要调用 usage（912）或压缩前值（180000）（BP-ENG-008）。
+    // 已知缺口（真实缺陷，超出本次改动面）：压缩回合没有 token 进账，
+    // `TurnUsageAccumulator.finish()` 以「零账」返回 undefined，即使
+    // refreshContextUsage 已读到 2048 也不会进 `turn.ended.usage`；这里钉住
+    // 「不落摘要 token」的底线，修复需改 OmpAdapter / 累计器的空账判据。
+    const compactContextUsed = ends[0]?.usage?.contextUsed;
+    expect([undefined, 2_048]).toContain(compactContextUsed);
+    expect(compactContextUsed).not.toBe(912);
+    expect(compactContextUsed).not.toBe(180_000);
+
+    // 折叠后的卡与事件同源：仍是同一张 completed 卡（不另造第二张）。
+    const folded = harness.driver.messages.find(
+      (message) => message.kind === 'tool_call' && message.toolKind === 'compact',
+    );
+    expect(folded?.kind === 'tool_call' ? folded.status : undefined).toBe('completed');
+    expect(folded?.kind === 'tool_call' ? folded.toolCallId : undefined).toBe(cards[0]?.toolCallId);
 
     // 压缩后队列可继续：下一条 prompt 正常起落。
     await harness.driver.prompt('压缩后继续');
@@ -381,11 +462,51 @@ describe('compact 公开管线 · omp', () => {
     expect(harness.driver.finalize().violations).toEqual([]);
     expect(harness.driver.finalize().openTurns).toEqual([]);
   });
+
+  it('compact 请求已发出但引擎不回执：当前无内置超时（已知缺口），仅 dispose/退出收口', async () => {
+    const harness = makeOmp({ holdCompact: true });
+    await harness.start();
+
+    const pending = harness.driver.compact();
+    // 先钉住「请求确实已发出」：可观察请求计数 = 1，且没有重发/轮询。
+    await vi.waitFor(
+      () => expect(harness.fake.requests.filter((frame) => frame.type === 'compact')).toHaveLength(1),
+      { timeout: 15_000 },
+    );
+    const cards = (): Array<Extract<EngineEvent, { type: 'tool.upsert' }>> =>
+      eventsOf(harness.driver.events, 'tool.upsert').filter((event) => event.toolKind === 'compact');
+    expect(cards().map((card) => card.status)).toEqual(['in_progress']);
+    expect(eventsOf(harness.driver.events, 'turn.ended')).toHaveLength(0);
+
+    // compact RPC 走 OMP_NO_TIMEOUT：引擎存活但静默时适配器不会自行收口。
+    // 这里等一个可观测窗口，证明卡片与请求都仍挂在 in_progress（如实记录缺口，
+    // 不把它伪装成「超时后 failed」）。
+    await new Promise<void>((resolve) => setTimeout(resolve, 80));
+    expect(cards().map((card) => card.status)).toEqual(['in_progress']);
+    expect(eventsOf(harness.driver.events, 'turn.ended')).toHaveLength(0);
+    expect(harness.fake.requests.filter((frame) => frame.type === 'compact')).toHaveLength(1);
+
+    // 传输销毁才会 reject 在途请求：卡收 failed，回合以 background/compact 结清。
+    await harness.driver.dispose();
+    await expect(pending).rejects.toThrow(/disposed/);
+    await vi.waitFor(
+      () => expect(cards().at(-1)?.status).toBe('failed'),
+      { timeout: 15_000 },
+    );
+    expect(eventsOf(harness.driver.events, 'turn.ended')).toHaveLength(1);
+    // 已知缺口（真实缺陷）：dispose 先以通用 cancelled 结清在途回合，随后传输
+    // rejection 才把卡收 failed —— 压缩回合的 backgroundKind:'compact' 在这一
+    // 路径上丢失。修复需要给 compact RPC 一个有界超时并按 background/compact 收口，
+    // 超出本次改动面；这里如实记录现状，不把它写成理想语义。
+    expect(eventsOf(harness.driver.events, 'turn.ended')[0]).toMatchObject({
+      stopReason: 'cancelled',
+    });
+  });
 });
 
 describe('compact 公开管线 · kimi（真实 KAP wire 的 compaction 帧）', () => {
   it('compaction.started/completed → 同一张卡 in_progress → completed，水位取 tokensAfter', async () => {
-    const rig = await makeKimi();
+    const rig = await makeKimi([kimiStatusHttp(12_345)]);
     await rig.driver.compact();
     await rig.server.waitForRequest(
       (request) => request.method === 'POST' && request.path.endsWith(':compact'),
@@ -414,6 +535,8 @@ describe('compact 公开管线 · kimi（真实 KAP wire 的 compaction 帧）',
     );
     expect(cards.map((card) => card.status)).toEqual(['in_progress', 'completed']);
     expect(new Set(cards.map((card) => card.toolCallId)).size).toBe(1);
+    // 合成卡 id 必须走 syntheticCardId（随机 UUID），跨回合/跨适配器代不复用。
+    expect(cards[0]?.toolCallId).toMatch(/^kap-compact-[0-9a-f-]{36}$/);
 
     const ends = eventsOf(rig.driver.events, 'turn.ended');
     expect(ends).toHaveLength(1);
@@ -422,12 +545,14 @@ describe('compact 公开管线 · kimi（真实 KAP wire 的 compaction 帧）',
     expect(starts).toHaveLength(1);
     expect(ends[0]!.turnId).toBe(starts[0]!.turnId);
 
-    // 压缩后水位只认 result.tokensAfter（不是 tokensBefore）。收卡后适配器还会
-    // refreshStatus 再读一次引擎真值，故断言「压缩完成帧同步出去的水位」而不是
-    // 事件流最后一条。
+    // 收卡后适配器会 refreshStatus 再读一次引擎真值；最终 usage.update 必须仍落在
+    // 压缩后权威水位上（不能只证明「曾经出现过」——旧断言用 some，末帧漂移也能过）。
     const usage = eventsOf(rig.driver.events, 'usage.update');
-    expect(usage.some((event) => event.used === 12_345)).toBe(true);
+    expect(usage.at(-1)?.used).toBe(12_345);
     expect(usage.every((event) => event.used !== 180_000)).toBe(true);
+    // Kimi 的合成压缩回合当前不携带 usage（未知）；若未来补上，只允许压缩后权威值，
+    // 绝不允许摘要调用 token 冒充实占（BP-ENG-008）。
+    expect([undefined, 12_345]).toContain(ends[0]?.usage?.contextUsed);
 
     await rig.driver.settleChanges();
     expect(rig.driver.errors).toEqual([]);
@@ -450,15 +575,25 @@ describe('compact 公开管线 · kimi（真实 KAP wire 的 compaction 帧）',
     await waitUntil(() => eventsOf(rig.driver.events, 'turn.ended').length === 1, 'kimi cancelled turn.ended');
     await rig.driver.settleChanges();
 
-    // 同一张卡被终态收口：不得停在 in_progress；文案明确「未执行」，不冒认压缩成功。
+    // 同一张卡被终态收口：不得停在 in_progress；文案明确「未执行」，且必须保持
+    // compact 类别 + canceled 终态（与 DSH/Codex 一致，不能记成 completed/other）。
     const card = rig.driver.messages.find(
       (message) => message.kind === 'tool_call' && message.toolCallId.startsWith('kap-compact-'),
     );
-    expect(card?.kind === 'tool_call' ? card.status : undefined).toBe('completed');
+    expect(card?.kind === 'tool_call' ? card.status : undefined).toBe('canceled');
+    expect(card?.kind === 'tool_call' ? card.toolKind : undefined).toBe('compact');
+    expect(card?.kind === 'tool_call' ? card.toolCallId : undefined).toMatch(
+      /^kap-compact-[0-9a-f-]{36}$/,
+    );
     expect(card?.kind === 'tool_call' ? card.toolCallId : undefined).toBe(
       eventsOf(rig.driver.events, 'tool.upsert').find((event) => event.toolKind === 'compact')?.toolCallId,
     );
     expect(card?.kind === 'tool_call' ? card.title : undefined).toContain('未执行');
+    expect(
+      eventsOf(rig.driver.events, 'tool.upsert')
+        .filter((event) => event.toolKind === 'compact')
+        .at(-1)?.status,
+    ).toBe('canceled');
     expect(eventsOf(rig.driver.events, 'turn.ended')[0]).toMatchObject({
       stopReason: 'background',
       backgroundKind: 'compact',
@@ -497,8 +632,10 @@ describe('compact 公开管线 · kimi（真实 KAP wire 的 compaction 帧）',
       'in_progress',
       'completed',
     ]);
-    // 两次压缩各一张卡：id 必须不同（跨回合复用会并进历史卡，BP-ENG-001）。
+    // 两次压缩各一张卡：id 必须不同（跨回合复用会并进历史卡，BP-ENG-001），
+    // 且必须是 syntheticCardId 的 UUID 形态。
     expect(new Set(cards.map((card) => card.toolCallId)).size).toBe(2);
+    for (const card of cards) expect(card.toolCallId).toMatch(/^kap-compact-[0-9a-f-]{36}$/);
     const ends = eventsOf(rig.driver.events, 'turn.ended');
     expect(ends.map((end) => end.backgroundKind)).toEqual(['compact', 'compact']);
 
@@ -506,12 +643,35 @@ describe('compact 公开管线 · kimi（真实 KAP wire 的 compaction 帧）',
     await rig.driver.dispose();
     expect(rig.driver.finalize().violations).toEqual([]);
     expect(rig.driver.finalize().openTurns).toEqual([]);
+
+    // 适配器重建（新 rig / 新进程代）：卡号不得复用旧代 id。
+    const rebuilt = await makeKimi();
+    rebuilt.server.sendReset();
+    await rebuilt.driver.compact();
+    rebuilt.server.sendOps([compactionMarker('kr-1', { phase: 'started' })]);
+    await waitUntil(
+      () => eventsOf(rebuilt.driver.events, 'tool.upsert').some((event) => event.toolKind === 'compact'),
+      'rebuilt kimi compact card',
+    );
+    rebuilt.server.sendOps([
+      compactionMarker('kr-2', { phase: 'completed', result: { tokensBefore: 20, tokensAfter: 10 } }),
+    ]);
+    await waitUntil(() => eventsOf(rebuilt.driver.events, 'turn.ended').length === 1, 'rebuilt compact end');
+    const rebuiltId = eventsOf(rebuilt.driver.events, 'tool.upsert').find(
+      (event) => event.toolKind === 'compact',
+    )?.toolCallId;
+    expect(rebuiltId).toMatch(/^kap-compact-[0-9a-f-]{36}$/);
+    expect(cards.map((card) => card.toolCallId)).not.toContain(rebuiltId);
+    await rebuilt.driver.settleChanges();
+    await rebuilt.driver.dispose();
+    expect(rebuilt.driver.finalize().violations).toEqual([]);
+    expect(rebuilt.driver.finalize().openTurns).toEqual([]);
   });
 });
 
 describe('compact 公开管线 · kimi（回合内压缩）', () => {
   it('同一回合两次压缩：各得不同 toolCallId，不另起回合、不打断主回合', async () => {
-    const rig = await makeKimi();
+    const rig = await makeKimi([kimiStatusHttp(120)]);
     rig.server.sendReset();
     const prompt = rig.driver.prompt('在同一回合里压缩两次');
     await rig.server.waitForPrompt();
@@ -521,6 +681,19 @@ describe('compact 公开管线 · kimi（回合内压缩）', () => {
       { op: 'step.upsert', turnId: 'it1', step: kimiStep('running') },
     ]);
     await waitUntil(() => eventsOf(rig.driver.events, 'turn.started').length === 1, 'kimi main turn');
+    // 真实主回合必有 step usage（KAP turn.step.completed）；先喂一笔，回合账才
+    // 有 token 进账（否则 finish() 会按「零账」省略整个 usage 键）。
+    rig.server.sendOps([
+      {
+        op: 'step.upsert',
+        turnId: 'it1',
+        step: {
+          ...kimiStep('completed'),
+          stepId: 'it1.usage',
+          usage: { inputOther: 50, inputCacheRead: 0, inputCacheCreation: 0, output: 10 },
+        },
+      },
+    ]);
 
     // 第一次压缩（引擎在活跃回合内自动压缩）：无合成压缩回合，只出完成卡。
     rig.server.sendOps([compactionMarker('ic-1', { phase: 'started' })]);
@@ -551,6 +724,7 @@ describe('compact 公开管线 · kimi（回合内压缩）', () => {
     expect(cards.map((card) => card.status)).toEqual(['completed', 'completed']);
     // 两次压缩 = 两张卡（合成 id 唯一，BP-ENG-001）。
     expect(new Set(cards.map((card) => card.toolCallId)).size).toBe(2);
+    for (const card of cards) expect(card.toolCallId).toMatch(/^kap-compact-[0-9a-f-]{36}$/);
     // 压缩没有另起回合：主回合仍是唯一那个，且尚未收尾。
     expect(eventsOf(rig.driver.events, 'turn.started')).toHaveLength(1);
     expect(eventsOf(rig.driver.events, 'turn.ended')).toHaveLength(0);
@@ -564,6 +738,11 @@ describe('compact 公开管线 · kimi（回合内压缩）', () => {
     const ends = eventsOf(rig.driver.events, 'turn.ended');
     expect(ends).toHaveLength(1);
     expect(ends[0]?.stopReason).toBe('end_turn');
+    // 回合内自动压缩：回合账的 contextUsed 必须是压缩后权威值（状态端点同源回读
+    // 120），不能是压缩前 900/400，更不能是摘要调用 token（BP-ENG-008）。
+    expect(ends[0]?.usage?.contextUsed).toBe(120);
+    expect(ends[0]?.usage?.contextUsed).not.toBe(900);
+    expect(ends[0]?.usage?.contextUsed).not.toBe(400);
     await rig.driver.settleChanges();
     await rig.driver.dispose();
     expect(rig.driver.finalize().violations).toEqual([]);
@@ -617,7 +796,7 @@ function installDshRpc(
 
 function makeDsh(): DshTestDriver {
   const driver = new DshTestDriver({ sessionId: 'dsh-compact-session', cwd });
-  disposables.push(driver);
+  trackDriver(driver);
   return driver;
 }
 
@@ -774,7 +953,7 @@ describe('compact 公开管线 · dsh（命令回执 + 投影水位）', () => {
 
 function makeOpencode(): OpencodeTestDriver {
   const driver = new OpencodeTestDriver({ cwd });
-  disposables.push(driver);
+  trackDriver(driver);
   return driver;
 }
 
@@ -943,7 +1122,7 @@ function makeClaudeCompact(options: ClaudeCompactFakeOptions = {}): {
     cwd,
     eventSource: source,
   });
-  disposables.push(driver);
+  trackDriver(driver);
   return { fake, driver };
 }
 
@@ -980,6 +1159,12 @@ describe('compact 公开管线 · claude（生产 spawn 的真实假 CLI）', ()
     expect(ends[0]).toMatchObject({ stopReason: 'background', backgroundKind: 'compact' });
     expect(eventsOf(driver.events, 'usage.update').at(-1)?.used).toBe(14_554);
     expect(eventsOf(driver.events, 'usage.update').some((event) => event.used === 249_896)).toBe(false);
+    // 回合账的 contextUsed 只允许「压缩后权威值」或「未知（缺省）」；/compact 回合
+    // result.usage（10/2）是摘要调用自身用量，绝不能冒充上下文占用（BP-ENG-008）。
+    const compactContextUsed = ends[0]?.usage?.contextUsed;
+    expect([undefined, 14_554]).toContain(compactContextUsed);
+    expect(compactContextUsed).not.toBe(10);
+    expect(compactContextUsed).not.toBe(2);
 
     // 卡折叠后仍是同一张终态卡（不是停在 in_progress 的历史卡）。
     const folded = driver.messages.find(
@@ -1062,12 +1247,15 @@ describe('compact 公开管线 · claude（生产 spawn 的真实假 CLI）', ()
 
 // ---------------------------------------------------------------- codex
 
-function makeCodexCompact(): {
+function makeCodexCompact(options: { preSamplingCompact?: boolean } = {}): {
   fake: ReturnType<typeof writeCodexFakeAppServer>;
   driver: EngineTestDriver;
 } {
   const fake = writeCodexFakeAppServer(cwd, {
     usage: { before: 900_000, task: 601, after: 10_500, window: 1_000_000 },
+    ...(options.preSamplingCompact === undefined
+      ? {}
+      : { preSamplingCompact: options.preSamplingCompact }),
   });
   const source = createEngineEventSource();
   const adapter = new CodexAdapter(
@@ -1088,7 +1276,7 @@ function makeCodexCompact(): {
     eventSource: source,
     modelId: 'gpt-fake-a',
   });
-  disposables.push(driver);
+  trackDriver(driver);
   return { fake, driver };
 }
 
@@ -1253,5 +1441,96 @@ describe('compact 公开管线 · codex（契约 413：ContextCompaction item �
 
     await driver.dispose();
     expect(driver.finalize().violations).toEqual([]);
+  });
+
+  it('prompt 回合内联自动压缩（pre-sampling）：turn.ended.contextUsed 保留压缩前水位，不落摘要 token', async () => {
+    const { fake, driver } = makeCodexCompact({ preSamplingCompact: true });
+    await driver.start();
+    const prompt = driver.prompt('普通回合里触发内联自动压缩');
+    await waitForCodexCompactCard(driver);
+    await vi.waitFor(
+      () => expect(codexCompactCards(driver).at(-1)?.status).toBe('completed'),
+      { timeout: 15_000 },
+    );
+
+    writeFileSync(fake.finishPath, '1', 'utf8');
+    await prompt;
+    await driver.settleChanges();
+
+    const ends = eventsOf(driver.events, 'turn.ended');
+    expect(ends).toHaveLength(1);
+    expect(ends[0]?.stopReason).toBe('end_turn');
+    // 本回合的 tokenUsage 是摘要任务自身用量（601）；压缩后真值尚未回填 →
+    // 回合账必须保留压缩前水位 900k，绝不把 601 写进持久化 contextUsed。
+    expect(ends[0]?.usage?.contextUsed).toBe(900_000);
+    expect(ends[0]?.usage?.contextUsed).not.toBe(601);
+
+    // 回合收尾后的 tokenUsage 才是压缩后权威值：卡面回填 900k → 10.5k。
+    await vi.waitFor(
+      () => expect(eventsOf(driver.events, 'usage.update').at(-1)?.used).toBe(10_500),
+      { timeout: 15_000 },
+    );
+    const card = codexCompactCards(driver).at(-1);
+    expect(card?.title).toContain('900k');
+    expect(card?.title).toContain('10.5k');
+    expect(card?.title).not.toContain('601');
+
+    await driver.dispose();
+    expect(driver.finalize().violations).toEqual([]);
+    expect(driver.finalize().openTurns).toEqual([]);
+  });
+});
+
+// ------------------------------------------------- 无 compact 能力引擎（负锚点）
+
+describe('compact 负锚点 · 能力表显式 unsupported', () => {
+  it('qoder / antigravity：compact 声明 unsupported 且带机制级理由', () => {
+    for (const engine of ['qoder', 'antigravity'] as const) {
+      const declaration = capabilityOf(engine, 'compact');
+      expect(declaration?.state).toBe('unsupported');
+      if (declaration?.state !== 'unsupported') throw new Error(`${engine} compact 声明形态不符`);
+      expect(declaration.reason.length).toBeGreaterThan(15);
+    }
+  });
+
+  it('qoder：适配器无 compact 方法 → 不产压缩卡/不接 compact 请求/不造回合', async () => {
+    const driver = new QoderTestDriver({ cwd });
+    trackDriver(driver);
+    await driver.start();
+    await expect(driver.compact()).rejects.toThrow(/does not implement compact/);
+
+    expect(eventsOf(driver.events, 'tool.upsert').filter((event) => event.toolKind === 'compact')).toEqual([]);
+    expect(eventsOf(driver.events, 'turn.started')).toEqual([]);
+    expect(eventsOf(driver.events, 'turn.ended')).toEqual([]);
+    await driver.dispose();
+    expect(driver.finalize().violations).toEqual([]);
+  });
+
+  it('antigravity：适配器无 compact 方法 → 不产压缩卡/不接 compact 请求/不造回合', async () => {
+    const source = createEngineEventSource();
+    const harness = createAntigravityHarness({
+      eventSink: source.emit,
+      promptHandler: `result(message.id, { stopReason: 'end_turn' });`,
+    });
+    const driver = new EngineTestDriver({
+      adapter: harness.adapter,
+      engine: 'antigravity',
+      sessionId: 'agy-compact-negative',
+      cwd: harness.dir,
+      eventSource: source,
+      modelId: 'gemini-4-argon-medium',
+    });
+    try {
+      await driver.start();
+      await expect(driver.compact()).rejects.toThrow(/does not implement compact/);
+      expect(eventsOf(driver.events, 'tool.upsert').filter((event) => event.toolKind === 'compact')).toEqual([]);
+      expect(eventsOf(driver.events, 'turn.started')).toEqual([]);
+      expect(eventsOf(driver.events, 'turn.ended')).toEqual([]);
+      await driver.dispose();
+      await driver.settleChanges().catch(() => undefined);
+      expect(driver.finalize().violations).toEqual([]);
+    } finally {
+      await harness.cleanup();
+    }
   });
 });

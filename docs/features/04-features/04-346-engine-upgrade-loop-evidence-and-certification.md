@@ -63,7 +63,7 @@ dsh 0.2.2-rc.1 / kimi 2.5.2 / omp 18.18.6 各六场景重录（本机 kimi 由 2
 
 ### ⑦ `engine-upgrade` skill
 
-`.agents/skills/engine-upgrade/SKILL.md`（仅斜线触发）：三层真值工序、认证原子步、受控升级闸门顺序、12 条硬红线、与 `engine-onboard` 的分工，以及**如实登记的当前缺口**（候选评估 CLI 未落地、doctor 无 `--repeat/--evaluate/--promote`、UI 不展示「当前版本无证据」、退出期 detached 安装、外部 adopt 实例、omp 富表单退化）。
+`.agents/skills/engine-upgrade/SKILL.md`（仅斜线触发）：三层真值工序、认证原子步、受控升级闸门顺序、12 条硬红线、与 `engine-onboard` 的分工，以及**如实登记的当前缺口**（`promote` 只覆盖有 recorder 通道的引擎、退出期 detached 安装无自动回滚入口、外部 adopt 仅 kimi 有闸、记录器脱敏策略仍待收敛；候选评估 CLI、doctor 的 `--repeat/--evaluate/--promote`、UI 认证四态与 G3 夹具门禁均已落地 —— 缺口清单以 skill §5 为唯一真源）。omp 富表单经核实**不是**缺口 —— 适配器已 `set_ask_dialog` 走富帧，多字段/多选/自由文本齐备。
 
 ## 四、关键文件
 
@@ -74,4 +74,4 @@ dsh 0.2.2-rc.1 / kimi 2.5.2 / omp 18.18.6 各六场景重录（本机 kimi 由 2
 - 全量 `npm run test:full`：**1348 文件 / 16118 通过 / 4 失败 / 25 skip（643s）**；4 个失败全部是 `src/main/config/dataDir.pathIdentity.test.ts` 在 `$HOME` 下 `mkdtemp` 被本机文件沙箱拒绝（`EACCES`），放开权限复跑 **4/4 通过**，与本次改动无关。
 - 定向套件 **39 文件 / 842 例全绿**（含 `test/snapshot/`、`test/conformance/`、认证三向校验、engine-cli 更新与 policy）；`typecheck:node/tests/mobile` 0 error；`arch-budget` / `engine-compatibility-guard` / `verify:artifacts` / `notes:guard` / skill 注册检查全绿；doctor、evidence、protocol-diff、wire-diff、recorder 的 `--selftest` 全部通过。
 - **待用户实测**：设置页「检查更新 → 升级」应显示目标为认证版本（链路不落在 `uncertified` 死路）；升级后版本表读数正确；对话/审批/子代理/提问四件套真机可见。
-- 未做：候选评估 CLI、doctor 的 `--repeat/--evaluate/--promote`、UI 认证态展示、退出期安装收口（已写入 skill 的「当前缺口」）。
+- 后续（本轮已补）：候选评估 CLI（`npm run engine:candidate:eval`）与 doctor 的 `--repeat/--evaluate/--promote` 已落地，UI 认证四态（`certifiedState()`）与 G3 夹具门禁（契约 546）也已补齐。仍剩：`promote` 只覆盖有 recorder 通道的引擎、退出期 detached 安装无自动回滚入口、外部 adopt 仅 kimi 有闸、记录器脱敏策略待收敛 —— 细节以 skill §5 为准。

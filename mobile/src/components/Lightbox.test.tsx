@@ -54,6 +54,9 @@ describe('Lightbox 移动端图片灯箱与系统返回键拦截', () => {
   beforeEach(() => {
     // 箭头 aria-label 走 i18n，测试固定 zh 便于按标签定位
     useI18nStore.getState().setLocale('zh');
+    // 上一个用例的真实 pushState 会把 { modal: 'lightbox' } 留在 history.state 上，
+    // 不清掉时下一个用例会被返场接管逻辑当成「已有虚拟帧」，多回退一次（实测）。
+    history.replaceState(null, '');
   });
 
   afterEach(async () => {
@@ -77,7 +80,9 @@ describe('Lightbox 移动端图片灯箱与系统返回键拦截', () => {
 
     // 2. 打开图片 -> 触发 pushState
     await render(0);
-    expect(pushSpy).toHaveBeenCalledWith({ modal: 'lightbox' }, '');
+    // useBackIntercept 现在把当前 URL 作为第三参数传给 pushState（同址，无可见跳变），
+    // 这里只钉虚拟历史的状态标识，不钉参数个数。
+    expect(pushSpy.mock.calls[0]?.[0]).toEqual({ modal: 'lightbox' });
     expect(document.querySelector('img')).toBeTruthy();
 
     // 3. 用户按系统返回键（触发 popstate）

@@ -12,7 +12,7 @@ import {
   type AntigravityAcpProcessOptions,
 } from './AntigravityAcpProcess';
 import type { AntigravityAccountEnvironment } from './accountEnvironment';
-import { configOption, configValues } from './antigravityAcp';
+import { configOption, configValues } from '../acp/acpWire';
 import {
   antigravityCatalogViews,
   getAntigravityCatalog,

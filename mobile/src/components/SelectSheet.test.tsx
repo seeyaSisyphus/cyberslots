@@ -53,7 +53,9 @@ describe('SelectSheet 移动端选择器抽屉与系统返回键拦截', () => {
         />,
       );
     });
-    expect(pushSpy).toHaveBeenCalledWith({ modal: 'select-sheet' }, '');
+    // useBackIntercept 现在把当前 URL 作为第三参数传给 pushState（同址，无可见跳变），
+    // 这里只钉虚拟历史的状态标识，不钉参数个数。
+    expect(pushSpy.mock.calls[0]?.[0]).toEqual({ modal: 'select-sheet' });
 
     // 3. 用户按系统返回键（触发 popstate）
     await act(async () => {
@@ -116,7 +118,9 @@ describe('SelectSheet 移动端选择器抽屉与系统返回键拦截', () => {
       triggerBtn?.click();
     });
 
-    expect(pushSpy).toHaveBeenCalledWith({ modal: 'select-sheet' }, '');
+    // useBackIntercept 现在把当前 URL 作为第三参数传给 pushState（同址，无可见跳变），
+    // 这里只钉虚拟历史的状态标识，不钉参数个数。
+    expect(pushSpy.mock.calls[0]?.[0]).toEqual({ modal: 'select-sheet' });
 
     // 用户按系统返回键 -> 触发 popstate
     await act(async () => {

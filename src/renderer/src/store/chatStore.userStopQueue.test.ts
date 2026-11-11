@@ -13,7 +13,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { rlog } from '../log/logger';
-import { applyEnvelope, useChatStore } from './chatStore';
+import { applyEnvelope, resetQueueDispatchForTest, useChatStore } from './chatStore';
 
 const SID = 's-stop';
 
@@ -47,6 +47,9 @@ const queueLen = (): number => (useChatStore.getState().queues[SID] ?? []).lengt
 
 describe('用户中止后排队消息的派发闸门', () => {
   beforeEach(() => {
+    // 模块级派发闩锁/在途窗口不随 store.setState 复位：不清理时上一个用例
+    // 刚出队的 500ms armed 窗口会让本用例的派发被判 in-flight（队列原地不动）。
+    resetQueueDispatchForTest();
     vi.spyOn(rlog, 'info').mockImplementation(() => undefined);
     stubBridge();
     seedQueue();

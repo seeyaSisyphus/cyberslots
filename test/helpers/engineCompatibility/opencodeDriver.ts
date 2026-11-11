@@ -49,10 +49,17 @@ const CATALOG: OpencodeCatalog = {
 /** 绝不 spawn 的 server host：只提供 hub/adapter 消费的公开读数。 */
 export class FakeOpencodeHost extends OpencodeServerHost {
   private readonly fakeBaseUrl = 'http://fake-opencode.invalid';
+  private readonly fakeExitListeners = new Set<() => void>();
   private stopped = false;
+  private exitDelivered = false;
 
   override get running(): boolean {
     return !this.stopped;
+  }
+
+  override onExit(fn: () => void): () => void {
+    this.fakeExitListeners.add(fn);
+    return () => this.fakeExitListeners.delete(fn);
   }
 
   override get gen(): number {
@@ -78,7 +85,19 @@ export class FakeOpencodeHost extends OpencodeServerHost {
   }
 
   override stop(): void {
+    if (this.stopped) return;
     this.stopped = true;
+    // 真实 stop 只是杀进程派单，exit 是随后的独立事件（hub 在 exit 时才 abort
+    // SSE 连接）。看门狗 kill 用例要观察「派单已发、exit 未到」的旧代帧窗口
+    // （契约 303），故 exit 广播落在下一个宏任务。
+    setImmediate(() => this.emitExit());
+  }
+
+  /** server 进程真正退出：广播 onExit（hub 断流 + 适配器收尾）。 */
+  emitExit(): void {
+    if (this.exitDelivered) return;
+    this.exitDelivered = true;
+    for (const fn of [...this.fakeExitListeners]) fn();
   }
 }
 
@@ -142,7 +161,11 @@ export class FakeOpencodeHttp {
     }
     if (path === '/api/command') return jsonResponse({ data: [] });
     if (/^\/api\/session\/[^/]+\/prompt$/.test(path)) {
-      return jsonResponse({ data: { id: 'msg_fake_prompt' } });
+      // v2 回执精确回显请求里的 inbox id（适配器把 `body.id` 当确认锚点；
+      // 假服务固定返回同一个 id 会让多条 steer 互相覆盖登记）。无 id 时用占位。
+      const echoedId =
+        isJsonRecord(body) && typeof body['id'] === 'string' ? body['id'] : 'msg_fake_prompt';
+      return jsonResponse({ data: { id: echoedId } });
     }
     if (/^\/api\/session\/[^/]+\/(model|agent)$/.test(path)) return jsonResponse({});
     if (/^\/api\/session\/[^/]+\/permission\/[^/]+\/reply$/.test(path)) return jsonResponse({});
@@ -190,6 +213,10 @@ function jsonResponse(data: unknown, status = 200): Response {
     status,
     headers: { 'Content-Type': 'application/json' },
   });
+}
+
+function isJsonRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export interface OpencodeTestDriverOptions {

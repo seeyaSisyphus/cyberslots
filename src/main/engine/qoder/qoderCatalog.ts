@@ -9,6 +9,10 @@
  * 共存，旧 CLI 的迟到写入不得挤掉新 CLI 的目录。
  */
 
+import { statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
 import type { QoderCatalogModelView } from '@shared/types';
 
 export interface QoderCatalogModel extends QoderCatalogModelView {
@@ -22,6 +26,35 @@ export interface QoderCatalog {
   cliIdentity: string;
   /** 写入代次（进程内单调递增；配置快照据此对账新旧）。 */
   revision: number;
+  /** 写入时的 `~/.qoder/settings.json` 指纹；读取时不一致即视为缓存失效。 */
+  settingsFingerprint: string;
+}
+
+/** `~/.qoder/settings.json` 指纹（纳秒 mtime + size）。
+ *
+ *  为什么需要：自定义/BYOK provider（`qoder-hub` / `wb` / …）的模型目录**只由这个
+ *  文件决定**。ACP 模型目录缓存在进程里没有 TTL，用户新增一个 provider 后，桌面
+ *  （设置页 / 选择器兜底 / 赛马）会一直拿着旧目录，直到重启应用；而手机端的模型
+ *  列表来自**活会话**的 runtime 快照（引擎重新 `session/new` 就会带上新 provider），
+ *  于是出现「手机有、桌面没有」。指纹一改即失效，两边同源。
+ *
+ *  只 stat 不读内容：`getQoderCatalog` 会被设置页/手机每个会话调用，读 14KB 文件
+ *  没必要；纳秒 mtime + 字节数足以识别一次保存。 */
+function readSettingsFingerprint(): string {
+  try {
+    const st = statSync(join(homedir(), '.qoder', 'settings.json'), { bigint: true });
+    return `${st.mtimeNs}:${st.size}`;
+  } catch {
+    return '';
+  }
+}
+
+/** 测试注入点（默认实现读真实 `~/.qoder/settings.json`）。 */
+let fingerprintReader: () => string = readSettingsFingerprint;
+
+/** 测试用：替换指纹来源；传 undefined 恢复默认实现。 */
+export function __setQoderSettingsFingerprintForTest(fn?: () => string): void {
+  fingerprintReader = fn ?? readSettingsFingerprint;
 }
 
 const cached = new Map<string, QoderCatalog>();
@@ -44,6 +77,7 @@ export function rememberQoderCatalog(models: QoderCatalogModel[], cliIdentity: s
     models: models.map((m) => ({ ...m, efforts: [...m.efforts] })),
     cliIdentity: key,
     revision: ++nextRevision,
+    settingsFingerprint: fingerprintReader(),
   };
   if (key) cached.set(key, entry);
   if (authority === undefined && key) authority = key;
@@ -58,10 +92,17 @@ export function rememberQoderCatalog(models: QoderCatalogModel[], cliIdentity: s
   return entry;
 }
 
-/** 只读缓存；不传 identity = 读权威路径。无缓存返回 undefined（调用方不得编造）。 */
+/** 只读缓存；不传 identity = 读权威路径。无缓存返回 undefined（调用方不得编造）。
+ *
+ *  `~/.qoder/settings.json` 指纹变了（新增/删除自定义 provider）→ 视为无缓存，
+ *  调用方（探针）会重跑一次 ACP `session/new`，桌面列表随即可见新 provider。 */
 export function getQoderCatalog(cliIdentity?: string): QoderCatalog | undefined {
   const key = cliIdentity ?? authority;
-  return key === undefined ? undefined : cached.get(key);
+  if (key === undefined) return undefined;
+  const entry = cached.get(key);
+  if (!entry) return undefined;
+  if (entry.settingsFingerprint !== fingerprintReader()) return undefined;
+  return entry;
 }
 
 /** 投影给设置页/手机端（无 identity 时为空，绝不回落旧 authority）。 */
@@ -89,4 +130,5 @@ export function resetQoderCatalogForTest(): void {
   cached.clear();
   authority = undefined;
   nextRevision = 0;
+  fingerprintReader = readSettingsFingerprint;
 }

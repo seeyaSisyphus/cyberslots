@@ -223,6 +223,27 @@ describe('qoder 附件公开管线', () => {
 
     expect(driver.finalize().violations).toEqual([]);
   });
+
+  it('空正文 + 纯文档：resource_link 照发；无正文且无附件：拒发且不开回合', async () => {
+    const driver = makeQoderDriver();
+    await driver.start();
+    const note = join(cwd, 'notes.md');
+    writeFileSync(note, '# 纪要\n', 'utf8');
+
+    const docOnly = driver.prompt('', [note]);
+    await vi.waitFor(() => expect(driver.promptPending).toBe(true), { timeout: 15_000 });
+    expect(qoderPromptBlocks(driver)).toEqual([
+      { type: 'resource_link', uri: pathToFileURL(note).href, name: basename(note) },
+    ]);
+    driver.completeTurn('end_turn');
+    await docOnly;
+    await driver.settleChanges();
+
+    const turnsBefore = driver.events.filter((event) => event.type === 'turn.started').length;
+    await expect(driver.prompt('', [])).rejects.toThrow(/空内容|empty content/i);
+    expect(driver.events.filter((event) => event.type === 'turn.started')).toHaveLength(turnsBefore);
+    expect(driver.finalize().violations).toEqual([]);
+  });
 });
 
 function makePiDriver(): PiTestDriver {
@@ -427,6 +448,16 @@ describe('omp 附件公开管线', () => {
       { type: 'image', data: PNG_1X1_BASE64, mimeType: 'image/png' },
     ]);
 
+    // 空正文 + 纯文档：注记即正文，照常下发；无正文且无附件：前置拒发。
+    const note = join(cwd, 'notes.md');
+    writeFileSync(note, '# 纪要\n', 'utf8');
+    await harness.driver.prompt('', [note]);
+    expect(ompPromptFrame(harness).message).toBe(`[附件] ${note}`);
+    expect(ompImages(ompPromptFrame(harness))).toEqual([]);
+    const turnsBefore = harness.driver.events.filter((event) => event.type === 'turn.started').length;
+    await expect(harness.driver.prompt('', [])).rejects.toThrow(/空消息|Empty message/i);
+    expect(harness.driver.events.filter((event) => event.type === 'turn.started')).toHaveLength(turnsBefore);
+
     expect(harness.driver.finalize().violations).toEqual([]);
   });
 });
@@ -612,14 +643,23 @@ describe('claude 附件公开管线（生产 spawn 的真实假 CLI）', () => {
     expect(messageContent(claudeUserFrames(fake)[2])).toEqual([
       {
         type: 'text',
-        text: `看附件\n\n附件路径：\n${note}\n${bmp}\n${missing}`,
+        text: `看附件\n[附件] ${note}\n[附件] ${bmp}\n[附件] ${missing}`,
       },
     ]);
     await third;
     await driver.settleChanges();
 
+    // 空正文 + 纯文档：退化后的注记就是正文，不得被空消息红线误杀。
+    const fourth = driver.prompt('', [note]);
+    await vi.waitFor(() => expect(claudeUserFrames(fake)).toHaveLength(4), { timeout: 15_000 });
+    expect(messageContent(claudeUserFrames(fake)[3])).toEqual([
+      { type: 'text', text: `[附件] ${note}` },
+    ]);
+    await fourth;
+    await driver.settleChanges();
+
     const ends = driver.events.filter((event) => event.type === 'turn.ended');
-    expect(ends).toHaveLength(3);
+    expect(ends).toHaveLength(4);
     expect(ends.every((event) => event.stopReason === 'end_turn')).toBe(true);
     expect(driver.finalize().violations).toEqual([]);
   });
@@ -665,7 +705,7 @@ function codexTurnInputs(fake: ReturnType<typeof writeCodexFakeAppServer>): unkn
 }
 
 describe('codex 附件公开管线（生产 spawn 的真实假 app-server）', () => {
-  it('空正文+图片只发 localImage；非图片与白名单外退化为 [附件] 文本；缺失 png 仍按扩展名下 localImage', async () => {
+  it('空正文+图片只发 localImage；非图片与白名单外退化为 [附件] 文本；缺失 png 同样降级为文本', async () => {
     const { fake, driver } = makeCodexAppServerDriver();
     await driver.start();
 
@@ -689,10 +729,17 @@ describe('codex 附件公开管线（生产 spawn 的真实假 app-server）', (
       { type: 'localImage', path: png },
       { type: 'text', text: `[附件] ${note}` },
       { type: 'text', text: `[附件] ${bmp}` },
-      // 真实实现只按扩展名判定，从不 stat：不存在的 png 仍下发 localImage。
-      { type: 'localImage', path: missing },
+      // 契约 465：路径不可读的图片不再发 localImage，降级为路径注记。
+      { type: 'text', text: `[附件] ${missing}` },
     ]);
     await second;
+    await driver.settleChanges();
+
+    // 空正文 + 纯文档：注记即正文，仍正常下发（不被空消息判死）。
+    const third = driver.prompt('', [note]);
+    await vi.waitFor(() => expect(codexTurnInputs(fake)).toHaveLength(3), { timeout: 15_000 });
+    expect(codexTurnInputs(fake)[2]).toEqual([{ type: 'text', text: `[附件] ${note}` }]);
+    await third;
     await driver.settleChanges();
 
     expect(driver.finalize().violations).toEqual([]);
@@ -762,7 +809,7 @@ describe('opencode 附件公开管线（真实 hub + 假 HTTP/SSE）', () => {
     expect(driver.finalize().violations).toEqual([]);
   });
 
-  it('读取失败的 png 仍按文件 URI 下发（MIME 由服务端嗅探，客户端不 stat）', async () => {
+  it('读取失败的 png：当前仍按文件 URI 下发（现状记录，契约 465 待产品裁决）', async () => {
     const driver = makeOpencodeDriver();
     vi.stubGlobal('fetch', driver.http.fetch);
     await driver.start();
@@ -773,6 +820,10 @@ describe('opencode 附件公开管线（真实 hub + 假 HTTP/SSE）', () => {
       () => expect(driver.http.calls.some((entry) => entry.path.endsWith('/prompt'))).toBe(true),
       { timeout: 15_000 },
     );
+    // 现状：buildAttachments 只按扩展名分流，不 stat 路径 → 缺失图片仍发 file URI。
+    // 这与契约 465（读不出内联数据的图片降级为 `[附件] <path>`）不一致；
+    // OpenCodeAdapter 不在本次改动面内，故这里只钉住**现状**，不把它写成正确行为。
+    // 待产品裁决：v2 由服务端按 URI 嗅探，是否要求客户端先做存在性检查。
     expect(opencodePromptBody(driver)).toEqual({
       text: '看这张图',
       files: [{ uri: pathToFileURL(missing).href, name: basename(missing) }],

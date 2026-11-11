@@ -24,9 +24,13 @@ import type { EngineId } from './types';
  *   · `evidenceStatus === 'live'`（`superseded` / `evicted` 不再支撑认证）。
  *
  * 当前内容来自 recorder 写入 `engineVersionSource` 之后的**真实重录**：dsh 0.2.2-rc.1 /
- * kimi 2.5.2 / omp 18.18.6 各有六场景 `probe` 证据与台账条目。dsh 的 0.1.7-rc.2 三份
- * 早期夹具仍留在 `test/snapshots/dsh`（legacy-unknown），可回放但**不**支撑认证 ——
- * 这正是「证据来源」与「认证清单」分开的原因。
+ * kimi 2.5.2 / omp 18.18.6 / claude 2.1.322 各有六场景 `probe` 证据与台账条目。dsh 的
+ * 0.1.7-rc.2 三份早期夹具仍留在 `test/snapshots/dsh`（legacy-unknown），可回放但**不**
+ * 支撑认证 —— 这正是「证据来源」与「认证清单」分开的原因。
+ *
+ * codex 0.167.0 同样有六场景真机录制与 probe 台账（含 subagent：codex 用
+ * `subAgentActivity` 开卡、任务书来自 `thread/list`，录制器按 `toolName:'subagent'`
+ * 认卡）。
  *
  * 本清单只回答「哪些版本允许一键升级」，它自身不是证据；证据校验见
  * `test/engineCertification.snapshots.test.ts`。
@@ -35,6 +39,12 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
   dsh: ['0.2.2-rc.1'],
   kimi: ['2.5.2'],
   omp: ['18.18.6'],
+  claude: ['2.1.322'],
+  codex: ['0.167.0'],
+  antigravity: ['1.5.5'],
+  // pi：首个 T2 引擎认证 —— 1.5.2 有 `pi/basic-turn` 真机录制（probe 版本），
+  // 回放走 `test/piSnapshot.replay.test.ts`（旧 1.4.0 legacy 夹具已被重录取代）。
+  pi: ['1.5.2'],
 };
 
 /**
@@ -71,4 +81,113 @@ export function isVersionCertified(engine: EngineId, version: string | undefined
   if (list === undefined) return undefined;
   if (version === undefined) return false;
   return list.includes(version.trim());
+}
+
+/** 「当前安装版本」的认证四态（只服务展示，不作升级闸）。 */
+export type EngineCertifiedState = 'certified' | 'uncertified' | 'no-system' | 'unknown';
+
+interface ParsedVersion {
+  /** 规范化后的 x.y.z 主版本。 */
+  core: string;
+  /** 预发布尾巴（`-rc.1` 的 `rc.1`）；稳定版为 undefined。 */
+  prerelease: string | undefined;
+}
+
+/** 解析 semver 主版本与预发布尾巴；无法解析（如 `18.2`）返回 undefined。
+ *  必须整串锚定：否则 `2.5.2.1` 会被截成 `2.5.2`，与清单条目假匹配。 */
+function parseVersion(raw: string): ParsedVersion | undefined {
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(
+    raw.trim().replace(/^v/i, ''),
+  );
+  if (!m) return undefined;
+  return { core: `${m[1]}.${m[2]}.${m[3]}`, prerelease: m[4] };
+}
+
+/**
+ * 「当前安装版本」是否在认证清单内 —— 设置页常驻徽标的唯一判据（四态纯函数）。
+ *
+ * 与 `isVersionCertified` 的分工（两者**刻意不同**，不要合并）：
+ *   · `isVersionCertified` 是升级闸：回答「允许升到哪个目标版本」，目标版本未知
+ *     按「无法证明」拒绝（见其头注释，有意硬阻断）；
+ *   · `certifiedState` 是展示：回答「本机现在装着的版本是否在认证清单内」，
+ *     读不到版本时是 `unknown`（**不**等于未认证）—— 把探测失败污名化成版本问题
+ *     会让用户去「修复」一个并不存在的版本缺陷。
+ *
+ * 四态：
+ *   certified   = 命中清单（按下面的同源规范化比较）
+ *   uncertified = 有认证体系、但当前版本不在清单内
+ *   no-system   = 该引擎尚未建立认证体系（清单 undefined）→ 不展示；否则 6 家
+ *                 无清单引擎会永久挂一个不可能消失的徽标
+ *   unknown     = 当前版本未探到 / 空串 → 不展示
+ *
+ * **版本串同源规范化**（为什么不能只做 `list.includes`）：
+ *   `info.current` 有三个来源，其中 `engineConfigs` 的 `--version` 兜底正则只取
+ *   `(\d+\.\d+\.\d+)`，会把预发布尾巴截掉（`0.2.2-rc.1` → `0.2.2`）；而认证清单
+ *   由 recorder 的 per-engine 解析写入，保留完整 semver（dsh 的 `0.2.2-rc.1`，
+ *   见清单头注释）。只做精确比较会让一份**已认证**的 dsh rc 版永久判成
+ *   uncertified。因此比较规则是：
+ *     ① trim 后精确相等 → certified（最可信）；
+ *     ② x.y.z 主版本相同、且**已安装串没有预发布尾巴** → certified（截断歧义：
+ *        无法证明它不同于清单里的同核条目，就不诬告；这条正是 dsh rc 的兜底，
+ *        也兼容 `checkCurrent` 剥掉 `v` 前缀的形态）；
+ *     ③ 已安装串带预发布尾巴且不精确相等（如 `0.2.2-rc.2` vs `0.2.2-rc.1`）
+ *        → uncertified（不同预发布是不同构建，不能被主版本号吞掉）；
+ *     ④ 主版本不同、或版本串无法解析成 x.y.z → uncertified。
+ *   规则②只对「清单里存在同核条目」生效；清单为空数组（有体系、零证据）时任何
+ *   版本都是 uncertified —— 与升级闸「空清单仍生效」的语义一致。
+ */
+export function certifiedState(
+  engine: EngineId,
+  current: string | null | undefined,
+): EngineCertifiedState {
+  const list = ENGINE_CERTIFIED_VERSIONS[engine];
+  if (list === undefined) return 'no-system';
+  const installed = current?.trim();
+  if (!installed) return 'unknown';
+  if (list.includes(installed)) return 'certified';
+  const parsed = parseVersion(installed);
+  if (parsed === undefined) return 'uncertified';
+  const sameCore = list
+    .map(parseVersion)
+    .filter((p): p is ParsedVersion => p !== undefined && p.core === parsed.core);
+  if (sameCore.length === 0) return 'uncertified';
+  return parsed.prerelease === undefined ? 'certified' : 'uncertified';
+}
+
+/**
+ * 已测版本区间（G5 `testedRange`）—— 由**证据集合派生**，不是手写范围。
+ *
+ * 为什么不用 `>=x <=y` 的区间写法：架构文档 G5 要求「区间内每个版本都必须有语料」，
+ * 而一个区间只要中间有没录过的版本，那句承诺就是假的（用户装到中间版本时，我们既
+ * 不能声称测过、也不该把它当作「区间内已测」）。当前每个引擎只有少数版本有真机
+ * 语料，因此本函数返回**有证据的版本集合** + 端点，并保证：
+ *   · `versions` 与认证清单逐项一致（排序后）；
+ *   · `min` / `max` 就是集合的两个端点；
+ *   · 无认证体系的引擎返回 `undefined`（与 `certifiedVersionList` 同口径）。
+ *
+ * 消费方（设置页 / 升级计划）据此回答「本机版本是否已测」，而不是靠字符串区间猜。
+ */
+export interface EngineTestedRange {
+  readonly min: string;
+  readonly max: string;
+  readonly versions: readonly string[];
+}
+
+/** 数字段比较（只用于排序端点；不处理预发布优先级，集合里同核多版本极罕见）。 */
+function compareCore(a: string, b: string): number {
+  const pa = parseVersion(a)?.core.split('.').map(Number) ?? [0, 0, 0];
+  const pb = parseVersion(b)?.core.split('.').map(Number) ?? [0, 0, 0];
+  for (let i = 0; i < 3; i += 1) {
+    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (d !== 0) return d;
+  }
+  return a.localeCompare(b);
+}
+
+export function testedRange(engine: EngineId): EngineTestedRange | undefined {
+  const list = ENGINE_CERTIFIED_VERSIONS[engine];
+  if (list === undefined) return undefined;
+  if (list.length === 0) return undefined;
+  const versions = [...list].sort(compareCore);
+  return { min: versions[0]!, max: versions[versions.length - 1]!, versions };
 }
