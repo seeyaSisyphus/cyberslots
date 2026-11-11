@@ -647,6 +647,22 @@ describe('claudeSkillProposals 消毒', () => {
   });
 });
 
+describe('engineWireRuntime 消毒（运行期 wire 采集，默认关）', () => {
+  it('默认 false；true/false 保留；非布尔回退 false', () => {
+    expect(storeWith(undefined).get().engineWireRuntime).toBe(false);
+    expect(storeWith({ engineWireRuntime: true }).get().engineWireRuntime).toBe(true);
+    expect(storeWith({ engineWireRuntime: false }).get().engineWireRuntime).toBe(false);
+    expect(storeWith({ engineWireRuntime: 'yes' }).get().engineWireRuntime).toBe(false);
+    expect(storeWith({ engineWireRuntime: 1 }).get().engineWireRuntime).toBe(false);
+  });
+
+  it('set() 通道：布尔保留；非布尔回退 false', () => {
+    const store = storeWith(undefined);
+    expect(store.set({ engineWireRuntime: true }).engineWireRuntime).toBe(true);
+    expect(store.set({ engineWireRuntime: 'yes' as never }).engineWireRuntime).toBe(false);
+  });
+});
+
 describe('持久化版本标记', () => {
   it('set() 落盘保留 schemaVersion（不被内存投影抹掉）', () => {
     const dir = rawDir({ theme: 'dark' });

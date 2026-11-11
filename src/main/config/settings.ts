@@ -571,6 +571,7 @@ const DEFAULTS: AppSettings = {
   ompHiddenModels: [],
   engineOrder: [...ENGINE_IDS],
   engineTurnTimeoutMin: 30,
+  engineWireRuntime: false,
   /** 默认不预置角色：保持零配置零行为变化；模板经设置页「恢复出厂模板」写入。 */
   subagentRoles: {},
 
@@ -991,6 +992,8 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     ...sanitizeCliSettings(s as Record<string, unknown>, DEFAULTS),
     // 活性看门狗分钟数（全引擎）：0–720 取整；0 = 关闭（超长无人值守任务显式放手）。
     engineTurnTimeoutMin: timeoutMin(s.engineTurnTimeoutMin) ?? timeoutMin(s.claudeTurnTimeoutMin) ?? DEFAULTS.engineTurnTimeoutMin,
+    engineWireRuntime:
+      typeof s.engineWireRuntime === 'boolean' ? s.engineWireRuntime : DEFAULTS.engineWireRuntime,
     workspaceAutoTrust: typeof s.workspaceAutoTrust === 'boolean' ? s.workspaceAutoTrust : DEFAULTS.workspaceAutoTrust,
     browserUse: sanitizeBrowserUseSettings(s.browserUse, s as { browserUse?: unknown; browserUseMode?: unknown; browserUseWarmStart?: unknown; browserNavWhitelist?: unknown }),
     computerUse: typeof s.computerUse === 'boolean' ? s.computerUse : DEFAULTS.computerUse,
@@ -1294,6 +1297,11 @@ export class SettingsStore {
     if (patch.claudeSkillProposals !== undefined) {
       // IPC 载荷是信任边界：非布尔一律回退 false（与 migrate 同口径）。
       clean.claudeSkillProposals = typeof patch.claudeSkillProposals === 'boolean' ? patch.claudeSkillProposals : false;
+    }
+    if (patch.engineWireRuntime !== undefined) {
+      // IPC 载荷是信任边界：非布尔一律回退 false（与 migrate 同口径）。
+      clean.engineWireRuntime =
+        typeof patch.engineWireRuntime === 'boolean' ? patch.engineWireRuntime : false;
     }
     if (patch.skills !== undefined) clean.skills = sanitizeSkills(patch.skills);
       if (patch.subagentRoles !== undefined) {

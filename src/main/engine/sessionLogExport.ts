@@ -53,6 +53,8 @@ export interface SessionLogAppInfo {
 }
 
 export interface SessionLogBundle {
+  /** 运行期 wire 采集（默认关；开启时才有）—— 候选夹具，source=runtime-capture。 */
+  engineWire?: { wire: string; snapshot: Record<string, unknown> };
   schema: typeof SCHEMA;
   exportedAt: string;
   app: SessionLogAppInfo;
@@ -149,6 +151,7 @@ export function buildSessionLogBundle(input: {
   settings: AppSettings;
   logFiles: Record<string, string[]>;
   compatAudit: string[];
+  engineWire?: { wire: string; snapshot: Record<string, unknown> };
 }): SessionLogBundle {
   const matchIds = [input.meta.id, input.meta.engineSessionId, input.meta.parentId].filter(
     (x): x is string => typeof x === 'string' && x.length > 0,
@@ -162,6 +165,7 @@ export function buildSessionLogBundle(input: {
     settings: redactSettingsSnapshot(input.settings),
     logs: { matchIds, files: filterSessionLogLines(input.logFiles, matchIds) },
     compatAudit: input.compatAudit.slice(-COMPAT_AUDIT_TAIL),
+    ...(input.engineWire === undefined ? {} : { engineWire: input.engineWire }),
   };
 }
 
@@ -198,6 +202,7 @@ export async function exportSessionLogBundle(
   meta: SessionMeta,
   messages: UnifiedMessage[],
   settings: AppSettings,
+  engineWire?: { wire: string; snapshot: Record<string, unknown> },
 ): Promise<SessionExportResult> {
   try {
     const bundle = buildSessionLogBundle({
@@ -207,6 +212,7 @@ export async function exportSessionLogBundle(
       settings,
       logFiles: readLogShards(),
       compatAudit: readCompatAuditTail(),
+      ...(engineWire === undefined ? {} : { engineWire }),
     });
     const json = JSON.stringify(bundle, null, 2);
     const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
