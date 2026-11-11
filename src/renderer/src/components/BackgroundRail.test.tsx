@@ -195,8 +195,9 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     });
     expect(chevron.classList.contains('rotate-90')).toBe(true);
 
-    // 主行指标列：事件数在耗时之前，整体落 RailMetrics（右缘 R-56）
-    const mainMetrics = expandBtn.querySelector('[data-rail-metrics]') as HTMLElement;
+    // 主行指标列：事件数在耗时之前，整体落 RailMetrics（右缘 R-56）。
+    // 注意：指标列是主行按钮的**平级兄弟**（不能塞进 button，否则 actions 里的按钮会形成非法嵌套）。
+    const mainMetrics = header.querySelector('[data-rail-metrics]') as HTMLElement;
     expect(mainMetrics).not.toBeNull();
     const mainTexts = Array.from(mainMetrics.children).map((el) => el.textContent ?? '');
     expect(mainTexts[0]).toContain('8 事件');

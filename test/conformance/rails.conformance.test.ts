@@ -430,28 +430,51 @@ export function registryCoverageViolations(registered: string[], files: string[]
  * `<div className="px-3">` 的行条并挂进 railSlots 时，门禁全绿放行（审核指出的双向盲区）。
  * 现在改成从行条栈注册表正向推导：`slot('id', cond && <Foo />)` → `Foo` → 其 import
  * 路径（或同文件内定义的组件）→ 文件必须是登记文件。
+ *
+ * 二审补面：**未解析出组件文件不再静默跳过**（内联箭头函数行条 / 非 `./` 相对导入都会
+ * 被记为 `unresolved`），并额外要求「`slot(` 调用数 === 登记表 headerRows 之和」，
+ * 把挂载槽位与 `<RailHeaderRow` 实例数锁成 1:1 双射。
  */
-export function mountedRailFiles(src: string): string[] {
+export interface RailSlotsInfo {
+  /** 注册表里的槽位 id（顺序即渲染顺序）。 */
+  ids: string[];
+  /** 解析出的行条文件名（相对 components/，去扩展名冲突后去重排序）。 */
+  files: string[];
+  /** 挂进注册表但**无法解析到行条文件**的组件名（内联组件 / 非相对导入）。 */
+  unresolved: string[];
+}
+
+export function railSlotsInfo(src: string): RailSlotsInfo {
   const start = src.indexOf('const railSlots: RailSlot[] = [');
-  if (start < 0) return [];
+  if (start < 0) return { ids: [], files: [], unresolved: [] };
   const end = src.indexOf('\n  ];', start);
   const body = src.slice(start, end < 0 ? undefined : end);
+  const ids = [...body.matchAll(/\bslot\('([a-z]+)'/g)].map((m) => m[1]!);
   const names = new Set([...body.matchAll(/<([A-Z][A-Za-z0-9_]*)/g)].map((m) => m[1]!));
   const imports = [...src.matchAll(/import\s+([^;']+?)\s+from\s+'([^']+)';/g)].map((m) => ({
     clause: m[1]!,
     path: m[2]!,
   }));
-  const out: string[] = [];
+  const files: string[] = [];
+  const unresolved: string[] = [];
   for (const name of names) {
     if (new RegExp(`(?:^|\\n)(?:export )?(?:default )?function ${name}\\b`).test(src)) {
-      out.push('Composer.tsx');
+      files.push('Composer.tsx');
       continue;
     }
     const imp = imports.find((i) => new RegExp(`\\b${name}\\b`).test(i.clause) && i.path.startsWith('./'));
-    if (!imp) continue;
-    out.push(`${imp.path.replace(/^\.\//, '')}.tsx`);
+    if (!imp) {
+      unresolved.push(name);
+      continue;
+    }
+    files.push(`${imp.path.replace(/^\.\//, '')}.tsx`);
   }
-  return [...new Set(out)].sort();
+  return { ids, files: [...new Set(files)].sort(), unresolved };
+}
+
+/** 便捷包装：只取解析出的行条文件（供集合比对）。 */
+export function mountedRailFiles(src: string): string[] {
+  return railSlotsInfo(src).files;
 }
 
 /** 扫描 components 下所有 import 行壳原语的组件：必须已在注册表登记。 */
@@ -500,11 +523,20 @@ describe('rails.conformance · 桌面行条五槽同轴（契约 256 / 441 / 542
     expect(registryFieldViolations(DESKTOP_RAIL_ALIGNMENT, files)).toEqual([]);
   });
 
-  it('railSlots 实际挂载的行条文件 === 登记集合（新增行条漏登记会红）', () => {
-    const mounted = mountedRailFiles(read('src/renderer/src/components/Composer.tsx'));
-    expect(mounted.length).toBeGreaterThanOrEqual(DESKTOP_RAIL_ALIGNMENT.length);
+  it('railSlots 实际挂载的行条文件 === 登记集合，且槽位与 headerRows 严格 1:1', () => {
+    const info = railSlotsInfo(read('src/renderer/src/components/Composer.tsx'));
+    // 没有任何「解析不到文件」的挂载槽（内联箭头函数行条 / 非相对导入一律违规）
+    expect(info.unresolved, '存在无法反查到行条文件的挂载组件').toEqual([]);
+    // 槽位总数 === 登记表 <RailHeaderRow 实例总数（12 === 12）
+    const headerTotal = DESKTOP_RAIL_ALIGNMENT.reduce((n, s) => n + s.headerRows, 0);
+    expect(info.ids.length, `注册表槽位数 ${info.ids.length} 应与登记表 headerRows 之和 ${headerTotal} 相等`).toBe(
+      headerTotal,
+    );
     const registered = DESKTOP_RAIL_ALIGNMENT.map((s) => s.file).sort();
-    for (const f of mounted) expect(registered, `挂载了未登记的行条：${f}`).toContain(f);
+    // 挂载文件集合与登记集合必须完全一致（双向）
+    expect(info.files).toEqual(registered.filter((f) => info.files.includes(f)));
+    for (const f of info.files) expect(registered, `挂载了未登记的行条：${f}`).toContain(f);
+    for (const f of registered) expect(info.files, `登记了但没被挂载：${f}`).toContain(f);
   });
 
   it('反例自检：只留 import / 手写几何 / 自造箭头 / 灰底 chip / 字段撒谎都必须红', () => {
@@ -558,18 +590,27 @@ describe('rails.conformance · 桌面行条五槽同轴（契约 256 / 441 / 542
     ).toBeGreaterThan(0);
   });
 
-  it('mountedRailFiles 能从注册表正向推导（盲区回归锚点）', () => {
+  it('railSlotsInfo 能从注册表正向推导，且不放过内联/非相对导入（盲区回归锚点）', () => {
     const fake = [
       'const railSlots: RailSlot[] = [',
       "  slot('a', cond && <ChangesBar x={1} />),",
       "  slot('b', cond && <PlanWidget />),",
+      "  slot('c', cond && <SharedRail />),",
       '];',
       "import ChangesBar from './ChangesBar';",
       "import PlanWidget from './PlanWidget';",
+      "import SharedRail from '@shared-ui/components/SharedRail';",
       'function LocalRail(): JSX.Element { return <div />; }',
     ].join('\n');
-    expect(mountedRailFiles(fake)).toEqual(['ChangesBar.tsx', 'PlanWidget.tsx']);
-    expect(mountedRailFiles('const x = 1;')).toEqual([]);
+    const info = railSlotsInfo(fake);
+    expect(info.ids).toEqual(['a', 'b', 'c']);
+    expect(info.files).toEqual(['ChangesBar.tsx', 'PlanWidget.tsx']);
+    // 非相对导入必须被记为未解析，绝不静默跳过
+    expect(info.unresolved).toEqual(['SharedRail']);
+    expect(railSlotsInfo('const x = 1;').ids).toEqual([]);
+    // 内联组件（无同名 import）同样算未解析
+    const inline = "const railSlots: RailSlot[] = [\n  slot('a', cond && <InlineRail />),\n];";
+    expect(railSlotsInfo(inline).unresolved).toEqual(['InlineRail']);
   });
 
   it('所有 import 行壳原语的组件必须登记', () => {

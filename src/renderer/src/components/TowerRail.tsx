@@ -179,6 +179,7 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
         onClick={() => setOpen(!open)}
         expanded={open}
         metrics={
+          view.summary.length === 0 ? undefined : (
           <span data-tower-rail-summary="1" className="font-sans text-[12px] leading-[19px]">
             {view.summary.map((item, idx) => (
               <Fragment key={item.kind}>
@@ -187,6 +188,7 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
               </Fragment>
             ))}
           </span>
+          )
         }
         dismiss={{ label: t('towerRailDismissHint'), onClick: () => dismiss(sessionId, signature) }}
       />

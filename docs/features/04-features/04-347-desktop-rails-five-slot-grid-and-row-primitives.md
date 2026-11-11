@@ -77,11 +77,22 @@
 - **⑦`QueuePanel` 独立成文件**（`src/renderer/src/components/QueuePanel.tsx`）：`Composer.tsx` 已顶到 arch-budget 棘轮上限，抽出后该文件回落到基线以内（statements 1554 → 1509），
   行条自身也不再依赖巨型宿主文件；登记表随之从「同文件两个行条（`headerRows: 2`）」拆成 `QueuePanel.tsx`（可折叠）+ `Composer.tsx`（Goal 行条，无折叠语义）两条独立记录。
 
+### 5.2 二审收口（2026-11-11，P0 嵌套按钮回归 + P2 边界）
+
+具名插槽改造把 `actions` 一起塞进了主行可点区，于是凡「同一个行条既有 `onClick` 又有带 `<button>` 的 `actions`」都会生成 `<button>…<button>…</button></button>`：
+
+- **P0 · 嵌套按钮与冒泡互踩** —— React 渲染期报 `validateDOMNesting`；更致命的是内层点击冒泡触发外层同一个 `setOpen(v => !v)`，同批两次函数式翻转**正负抵消**，`CronRail` 的「处理」按钮**永远展不开**；`RaceStatusPill` 点「继续 / ↗」会顺带折叠行条；`WorktreeMergeBar` 点一次「合流」触发两次 `openWorktreeMerge`。
+  改法：`actions` / `metrics` / 尾标槽全部改为**主行 `<button>` 的平级兄弟**，主行按钮只装 `[icon][title][badge][summary|spacer]`；横向几何与 `metrics → R-56` 垂线 0 变化。
+  回归锚点：`RailAlignment.test.tsx` 新增「`onClick` + `actions(<button>)` 同在场 → `querySelector('button button') === null`，且点动作只触发动作、不触发主行」；`CronRail.test.tsx` 改为点击后断言 `aria-expanded` 真从 `false` 变 `true`（旧断言因 `CollapsibleGroup` 收起态仍留 DOM 而假绿）。
+- **P2 · 纯动作行条多留 24px 空槽** —— `trail==='none' && metrics == null` 时不再渲染空 16px 尾标槽，动作簇右缘直接贴 `R-32`（`ContextOverflowRail` 的「切换模型 / 立即压缩」）；有 `metrics` 的 `GoalBar` 仍保留空尾标以钉死计时器在 `R-56`。
+- **P2 · 空指标列多占 8px** —— `RaceStatusPill` 的 `elapsed`、`TowerRail` 的 `summary` 为空时 `metrics` 传 `undefined`，不再渲染空 `RailMetrics`。
+- **P2 · 挂载反查最后一丝静默跳过** —— `railSlotsInfo()` 不再对「无法解析到行条文件」的挂载项 `continue`（内联箭头函数行条、非 `./` 相对导入都记为 `unresolved` 并判红），并新增「`slot(` 槽位数 === 登记表 `headerRows` 之和」的双射断言（12 === 12）。
+
 ---
 
 ### 三、验证结果
 
-- **桌面组件全量**：`npx vitest run src/renderer/src/components/ test/conformance/rails.conformance.test.ts` → **1740 例全绿**（含 `RailAlignment.test.tsx` 11 例、`rails.conformance.test.ts` 19 例；后者本轮从 15 例加到 19 例，新增挂载集合反查、字段消费、字面量扩面与桌面星轨四组）。
+- **桌面组件全量**：`npx vitest run src/renderer/src/components/ test/conformance/rails.conformance.test.ts` → **1742 例全绿**（含 `RailAlignment.test.tsx` 13 例、`rails.conformance.test.ts` 19 例；后者从 15 例加到 19 例，新增挂载集合反查、字段消费、字面量扩面与桌面星轨四组）。
 - **移动端全量**：`npx vitest run mobile/src` → **2094 例全绿**。
 - **类型与门禁**：`tsc` web / mobile / test 三配置零错误；`agents-md check`（契约 518 条）、`ui-guard`（含 U9 EyeOff 唯一）、`check-reuse`、`hooks-guard`、`airspace-guard`、`notes-guard`、`contract-verify`（契约 441 / 542 均已强绑定）全 OK。按契约 417 **未跑全量**。
 - **待用户实测**：同时展开「待办 / 后台任务 / 文件变更」三条行条，看三处折叠箭头是否同一条竖线、后台任务主行与子代理行的「事件数 / 耗时」是否上下对齐、Goal 行条与赛马行条右缘是否与变更条齐平。

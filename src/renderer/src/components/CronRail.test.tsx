@@ -108,8 +108,16 @@ describe('CronRail', () => {
     expect(container.textContent).toContain('原对话有 2 个自动任务');
     expect(container.textContent).toContain('处理');
 
+    // P0 回归锚点（2026-11-11 二审）：「处理」曾是**主行按钮内部**的按钮 → React 报
+    // validateDOMNesting，且点击冒泡触发同一个 `setOpen(v => !v)` 两次、正负抵消，
+    // 表现为「点了永远展不开」。现在 actions 是主行按钮的平级兄弟。
+    expect(container.querySelector('button button'), '<button> 不得嵌套').toBeNull();
     const toggle = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('处理'))!;
+    const headerToggle = container.querySelector('[data-rail-header] button[aria-expanded]') as HTMLButtonElement;
+    expect(headerToggle.getAttribute('aria-expanded')).toBe('false');
     await act(async () => toggle.click());
+    // 关键：点「处理」必须真的把行条展开（而不是被冒泡抵消）
+    expect(headerToggle.getAttribute('aria-expanded')).toBe('true');
     expect(container.textContent).toContain('每日巡检');
     expect(container.textContent).toContain('移动到本对话');
     expect(container.textContent).toContain('复制一份');

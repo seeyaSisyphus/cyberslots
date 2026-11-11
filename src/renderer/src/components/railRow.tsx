@@ -154,6 +154,10 @@ export function RailHeaderRow({
   trail = 'chevron',
   dismiss,
 }: RailHeaderRowProps): JSX.Element {
+  // 主行可点区**只装纯展示内容**（图标 / 标题 / 角标 / 摘要）：`actions` 里常有真正的
+  // `<button>`，一旦塞进主行 `<button>` 就是非法嵌套 —— React 会报 validateDOMNesting，
+  // 且内层点击冒泡到外层触发同一个 `setOpen(v => !v)`，同批两次函数式翻转正负抵消，
+  // 表现为「按钮点了没反应」（2026-11-11 二审实测 CronRail「处理」永远展不开）。
   const body = (
     <>
       <RailLeadIcon tone={iconTone} className={iconClassName} attrs={iconAttrs}>
@@ -169,14 +173,12 @@ export function RailHeaderRow({
       {badge}
       {summary != null && <span className="min-w-0 flex-1 truncate text-ink-faint">{summary}</span>}
       {!titleFlex && summary == null && <span className="min-w-0 flex-1" />}
-      {actions != null && (
-        <span data-rail-trail-actions="" className={RAIL_TRAIL_ACTIONS}>
-          {actions}
-        </span>
-      )}
-      {metrics != null && <RailMetrics>{metrics}</RailMetrics>}
     </>
   );
+
+  // 尾标槽是否渲染：有指标列（钉死 R-56）或确有折叠箭头时必须留 16px；
+  // 纯动作行条（无 metrics、trail='none'）不留，动作簇右缘直接贴 R-32。
+  const showTrail = trail === 'chevron' || metrics != null;
 
   return (
     <div data-rail-header="" className={`group ${RAIL_HEADER_ROW}`}>
@@ -194,24 +196,32 @@ export function RailHeaderRow({
       ) : (
         <div className={RAIL_HEADER_BTN}>{body}</div>
       )}
-      <RailTrail>
-        {trail === 'chevron' &&
-          (onClick ? (
-            <button
-              type="button"
-              onClick={onClick}
-              disabled={disabled}
-              aria-expanded={expanded}
-              aria-label={ariaLabel}
-              data-rail-trail-toggle=""
-              className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-ink-faint transition hover:text-ink"
-            >
+      {actions != null && (
+        <span data-rail-trail-actions="" className={RAIL_TRAIL_ACTIONS}>
+          {actions}
+        </span>
+      )}
+      {metrics != null && <RailMetrics>{metrics}</RailMetrics>}
+      {showTrail && (
+        <RailTrail>
+          {trail === 'chevron' &&
+            (onClick ? (
+              <button
+                type="button"
+                onClick={onClick}
+                disabled={disabled}
+                aria-expanded={expanded}
+                aria-label={ariaLabel}
+                data-rail-trail-toggle=""
+                className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-ink-faint transition hover:text-ink"
+              >
+                <RailChevron expanded={expanded} />
+              </button>
+            ) : (
               <RailChevron expanded={expanded} />
-            </button>
-          ) : (
-            <RailChevron expanded={expanded} />
-          ))}
-      </RailTrail>
+            ))}
+        </RailTrail>
+      )}
       {dismiss && (
         <Tip content={dismiss.label}>
           <RailDismissButton

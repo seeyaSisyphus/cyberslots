@@ -204,6 +204,53 @@ describe('行壳原语几何与结构（单点真源，契约 542）', () => {
     expect(metrics.compareDocumentPosition(actions) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
   });
 
+  it('actions 与主行可点区是平级兄弟：不产生 <button> 嵌套，点击动作不触发主行 onClick', async () => {
+    const hits: string[] = [];
+    const host = await renderInto(
+      <RailHeaderRow
+        icon={<span>i</span>}
+        title="t"
+        onClick={() => hits.push('row')}
+        expanded={false}
+        actions={
+          <button type="button" onClick={() => hits.push('action')}>
+            处理
+          </button>
+        }
+        metrics={<span>1</span>}
+      />,
+    );
+    const row = host.firstElementChild as HTMLElement;
+    // ① 非法嵌套必须为零（P0 回归锚点：内层 button 会被外层 button 吞掉并双触发）
+    expect(row.querySelector('button button'), '<button> 不得嵌套 <button>').toBeNull();
+    // ② 点击动作按钮只触发动作，不冒泡到主行
+    const actionBtn = Array.from(row.querySelectorAll('button')).find((b) => b.textContent === '处理') as
+      | HTMLButtonElement
+      | undefined;
+    expect(actionBtn).toBeTruthy();
+    await act(async () => actionBtn!.click());
+    expect(hits).toEqual(['action']);
+    // ③ 主行与尾标仍各自可点
+    const main = row.querySelector('button[aria-expanded]') as HTMLButtonElement;
+    await act(async () => main.click());
+    expect(hits).toEqual(['action', 'row']);
+  });
+
+  it('纯动作行条（无 metrics + trail=none）不留空尾标，动作簇右缘直接贴 R-32', async () => {
+    const host = await renderInto(
+      <RailHeaderRow
+        icon={<span>i</span>}
+        title="t"
+        trail="none"
+        actions={<button type="button">换模型</button>}
+      />,
+    );
+    const row = host.firstElementChild as HTMLElement;
+    expect(row.querySelector('[data-rail-trail]'), '无指标的无折叠行条不该再留 16px 空尾标').toBeNull();
+    const actions = row.querySelector('[data-rail-trail-actions]') as HTMLElement;
+    expect(rightInset(row, actions)).toBe(RAIL_RIGHT_SLOT_PX);
+  });
+
   it('传 dismiss → 隐藏按钮渲染且锚在 right-1（槽内唯一出口）', async () => {
     const host = await renderInto(
       <RailHeaderRow icon={<span>i</span>} title="t" dismiss={{ label: 'hide', onClick: () => undefined }} />,

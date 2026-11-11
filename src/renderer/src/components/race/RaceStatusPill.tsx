@@ -582,7 +582,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
             )}
           </>
         }
-        metrics={<span className="text-[11px] text-ink-faint">{elapsed}</span>}
+        metrics={elapsed ? <span className="text-[11px] text-ink-faint">{elapsed}</span> : undefined}
       />
 
       {/* 原地展开区：完赛显示产物清单与引用入口，进行中显示成员态势 */}
