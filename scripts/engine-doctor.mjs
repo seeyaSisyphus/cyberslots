@@ -37,6 +37,12 @@ const RECORDER = join(ROOT, 'scripts', 'engine-wire-recorder.mjs');
 const SNAPSHOTS = join(ROOT, 'test', 'snapshots');
 
 export const DOCTOR_ENGINES = Object.freeze(['dsh', 'kimi', 'omp', 'claude', 'codex', 'antigravity']);
+/**
+ * 可做**候选体检**的 T2 引擎（不进入 T1 常备名单、不承担 10 场景默认要求）：
+ * 它们有录制通道与回放通道，升级验证只需对显式指定的场景负责。
+ */
+export const DOCTOR_T2_ENGINES = Object.freeze(['pi', 'opencode', 'qoder']);
+
 export const DOCTOR_SCENARIOS = Object.freeze([
   'basic-turn',
   'edit',
@@ -78,6 +84,23 @@ function readScenarioExtras() {
 const SCENARIO_EXTRAS = readScenarioExtras();
 
 /** 该引擎的必需场景 = 基础清单 + 它的 extras。 */
+/** 覆盖盘面汇总（总表只给计数，明细在 engine-scenario-coverage.json）。 */
+export function coverageSummary() {
+  const coverage = buildCoverage();
+  return {
+    covered: coverage.summary.covered ?? 0,
+    extra: coverage.summary.extra ?? 0,
+    legacy: coverage.summary.legacy ?? 0,
+    plannedScenarios: coverage.summary.plannedScenarios ?? 0,
+    nA: coverage.summary['n/a'] ?? 0,
+    blocked: coverage.summary.blocked ?? 0,
+    notRecordableScenarios: coverage.summary.notRecordableScenarios ?? 0,
+    driftEngines: coverage.summary.driftEngines ?? 0,
+    missing: coverage.summary.missing ?? 0,
+    rows: coverage.rows.length,
+  };
+}
+
 export function scenariosFor(engine) {
   return [...DOCTOR_SCENARIOS, ...(SCENARIO_EXTRAS[engine] ?? [])];
 }
@@ -145,8 +168,15 @@ export function parseArgs(argv) {
     else if (flag === '--help' || flag === '-h') args.help = true;
     else throw new Error(`未知参数：${flag}`);
   }
-  if (args.engine !== undefined && !DOCTOR_ENGINES.includes(args.engine)) {
-    throw new Error(`--engine 只能是 ${DOCTOR_ENGINES.join('|')}`);
+  // T1 常备名单之外，**显式给了场景**时也允许 T2 引擎跑候选体检（如 pi 的升级验证）：
+  // doctor 的默认 10 场景要求属于 T1 门禁，T2 只对它现场有的场景负责，所以必须显式
+  // 传 `--scenarios`；不传仍按老口径拒绝，避免误把 T2 塞进 T1 常备名单。
+  if (
+    args.engine !== undefined &&
+    !DOCTOR_ENGINES.includes(args.engine) &&
+    !(args.scenariosExplicit && DOCTOR_T2_ENGINES.includes(args.engine))
+  ) {
+    throw new Error(`--engine 只能是 ${DOCTOR_ENGINES.join('|')}（T2：${DOCTOR_T2_ENGINES.join('|')} 需显式 --scenarios）`);
   }
   const knownScenarios = new Set([
     ...DOCTOR_SCENARIOS,
@@ -616,6 +646,8 @@ export function runDoctor(args, io = {}) {
     }
     report.promotion = buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, io });
   }
+  // 覆盖盘面必须进**落盘报告**（不只是 stdout）：读 report.json 的消费方同样需要它。
+  report.coverage = coverageSummary();
   writeFileSync(join(outDir, 'report.json'), `${JSON.stringify(report, null, 2)}\n`);
   writeFileSync(join(outDir, 'report.md'), `${formatDoctorMarkdown(report)}\n`);
   return report;
@@ -779,6 +811,23 @@ function selftest() {
     bad = true;
   }
   assert(bad, '非法 scenario 必须拒绝');
+
+  // T2 引擎：不给显式场景必须拒绝（避免把 T2 塞进 T1 常备名单）；显式给了才允许。
+  bad = false;
+  try {
+    parseArgs(['--engine', 'pi']);
+  } catch {
+    bad = true;
+  }
+  assert(bad, 'T2 引擎不带 --scenarios 必须拒绝');
+  assert(
+    parseArgs(['--engine', 'pi', '--scenarios', 'basic-turn']).engine === 'pi',
+    'T2 引擎显式场景应允许',
+  );
+  assert(
+    DOCTOR_T2_ENGINES.every((engine) => !DOCTOR_ENGINES.includes(engine)),
+    'T2 名单不得混进 T1 常备名单',
+  );
 
   // --repeat 边界：0 / 6 / 非整数都必须拒绝；2 合法。
   assert(parseArgs(['--engine', 'kimi', '--repeat', '2']).repeat === 2, '--repeat 2 解析失败');
@@ -1248,19 +1297,7 @@ function main() {
     report = runDoctor(args);
     // 覆盖快照（引擎 × 场景总表）：体检报告直接给出「这次候选所在的覆盖盘面」，
     // 不用再单独跑一次 engine:coverage。只带汇总，不带 94 行明细。
-    const coverage = buildCoverage();
-    report.coverage = {
-      covered: coverage.summary.covered ?? 0,
-      extra: coverage.summary.extra ?? 0,
-      legacy: coverage.summary.legacy ?? 0,
-      plannedScenarios: coverage.summary.plannedScenarios ?? 0,
-      nA: coverage.summary['n/a'] ?? 0,
-      blocked: coverage.summary.blocked ?? 0,
-      notRecordableScenarios: coverage.summary.notRecordableScenarios ?? 0,
-      driftEngines: coverage.summary.driftEngines ?? 0,
-      missing: coverage.summary.missing ?? 0,
-      rows: coverage.rows.length,
-    };
+    report.coverage = coverageSummary();
   } catch (err) {
     console.error(`engine-doctor: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(2);

@@ -317,6 +317,11 @@ node scripts/engine-wire-diff.mjs --old <baselineDir> --new <candidateDir> --cla
   两个顺带修掉的坑：① 打包必须把 `undici` external（opencodeHttp 依赖它，否则
   bundle 里 CJS `require('node:assert')` 炸）；② fetch tap 必须忽略 `AbortError`
   （引擎 dispose 时 abort 在途请求是正常语义，不能算「录制期读取失败」）。
+- **doctor 现在也能体检 T2 引擎**：`DOCTOR_T2_ENGINES = [pi, opencode, qoder]`，
+  但**必须显式给 `--scenarios`**（T2 不承担 T1 的 10 场景默认要求；不带场景仍拒绝，
+  防止把 T2 混进 T1 常备名单）。Pi 1.5.2 实测：`--engine pi --scenarios basic-turn
+  --candidate <pi bin 目录>` 能录、能出结构差异报告。此外覆盖盘面现在**同时写进
+  report.json / report.md**（以前只在 stdout）。
 - **pi 已接入并真机重录（首个 T2 引擎）**
 - **跑 `src/main/engine` 全目录时的已知红**：qoder 的错误分类 5 条用例失败，来自
   他会话在途的 `QoderAdapter.ts` / `QoderTransport.ts` 改动（本会话未编辑这些文件）。：`PiAdapterOptions.createChannel` + `onFrame`
