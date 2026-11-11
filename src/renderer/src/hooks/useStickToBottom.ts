@@ -119,6 +119,8 @@ export function useStickToBottom<T>(
   const lastWritten = useRef<number | null>(null);
   const prevScrollTop = useRef<number | null>(null);
   const prevScrollHeight = useRef<number | null>(null);
+  /** 上次观察到的视口高度：区分 rail/Composer 缩放与真实内容滚动。 */
+  const prevClientHeight = useRef<number | null>(null);
   /** 手指是否正按在滚动区上：按下期间禁止自动写 scrollTop。 */
   const touchActive = useRef(false);
   const nearSettleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -144,6 +146,7 @@ export function useStickToBottom<T>(
     el.scrollTop = el.scrollHeight;
     lastWritten.current = el.scrollTop;
     prevScrollTop.current = el.scrollTop;
+    prevClientHeight.current = el.clientHeight;
   };
 
   /** 是否可以自动跟随（三道闸的总判定）。 */
@@ -332,7 +335,16 @@ export function useStickToBottom<T>(
     const content = contentRef.current;
     if (!el || !content) return;
     const ro = new ResizeObserver(() => {
-      if (canFollow()) {
+      const viewportResized = prevClientHeight.current != null && prevClientHeight.current > 0 && prevClientHeight.current !== el.clientHeight;
+      if (viewportResized && canFollow()) {
+        // scroll 可能先于本观察器到达：解除它造成的离底假象，再补到 rail 上方的底部。
+        interrupted.current = false;
+        stickToBottom.current = true;
+        setAtBottom(true);
+      }
+      if (viewportResized) {
+        writeBottom(el, canFollow());
+      } else if (canFollow()) {
         writeBottom(el);
       } else if (el.scrollHeight - el.clientHeight <= 0) {
         // 内容不满一屏（清空 / 切换范围后历史短于视口 / 折叠收起后收缩）：离底态
@@ -358,6 +370,8 @@ export function useStickToBottom<T>(
     const prevHeight = prevScrollHeight.current;
     const heightNow = el.scrollHeight;
     prevScrollHeight.current = heightNow;
+    const viewportResized = prevClientHeight.current != null && prevClientHeight.current > 0 && prevClientHeight.current !== el.clientHeight;
+    if (prevClientHeight.current != null) prevClientHeight.current = el.clientHeight;
     // 高度收缩会把 scrollTop 钳下来（折叠动画 / 图片回包收口）—— 那不是用户上滑。
     const contentShrunk = prevHeight != null && heightNow < prevHeight - 1;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -368,9 +382,16 @@ export function useStickToBottom<T>(
     //（跳转到内容尾部附近的目标时必现：落点被钳到底缘，随后被重新武装拽回底部）。
     const clampedByShrink = contentShrunk && step < -1 && near;
 
+    // rail 展开等纯视口缩放会产生 scroll 事件，但没有用户滚动意图。
+    // 浏览器锚定已改写位置，按新的可见区域直接补底。
+    if (viewportResized && canFollow()) {
+      writeBottom(el, true);
+      return;
+    }
+
     // 真实向历史方向位移（且非高度收缩钳制）→ 视为打断：兜住「事件监听没赶上」的
     // 通道（拖滚动条 / 键盘翻页 / 代码滚动），与闸 1 互补。
-    if (!switchGuard.current && step < -2 && !contentShrunk && !near) {
+    if (!switchGuard.current && step < -2 && !contentShrunk && !near && !viewportResized) {
       interrupted.current = true;
       upwardGesture.current = false;
       downwardIntent.current = false;

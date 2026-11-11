@@ -222,6 +222,27 @@ describe('useStickToBottom', () => {
     expect(scrollTop).toBe(2200); // 2400 - 200
   });
 
+  it('rail 展开缩小视口：浏览器锚定位移不得被当成用户上翻，须贴到新的可见底部', async () => {
+    await render();
+    const el = scroller();
+    geo(el, 1000, 200, 800);
+    await fireResize();
+    await fireScroll(el);
+
+    // TopRails 展开后消息区变矮，scroll anchoring 会先调整 scrollTop 再投递 scroll；
+    // 该步进没有 wheel/触摸信号，且发生在视口尺寸变化期间。
+    geo(el, 1000, 80, 734);
+    await fireScroll(el);
+    expect(api!.atBottom).toBe(true);
+    await fireResize();
+    expect(scrollTop).toBe(920); // 1000 - 80：正文末尾位于 rail 上方
+
+    // 队列出列、新回合内容进入后仍须跟随。
+    geo(el, 1140, 80, scrollTop);
+    await fireResize();
+    expect(scrollTop).toBe(1060);
+  });
+
   it('闸 2：视口被挪走（无输入信号通道）时位置归属校验拒绝写回，不抹掉用户位置', async () => {
     await render();
     const el = scroller();

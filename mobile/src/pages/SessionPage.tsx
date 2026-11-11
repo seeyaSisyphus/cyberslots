@@ -1230,6 +1230,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const switchGuardRef = useRef(false);
   const lastScrollTopRef = useRef<number | null>(null);
   const lastScrollHeightRef = useRef<number | null>(null);
+  /** rail / 输入区改变的是可见区域高度，不是用户翻阅历史。 */
+  const lastViewportHeightRef = useRef<number | null>(null);
   const nearSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const nearSettleTopRef = useRef<number | null>(null);
   // 近底落定窗口调度时的内容高度：开火前若内容收缩过，说明这次「停在底缘」是
@@ -3152,6 +3154,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const step = prevTop == null ? 0 : el.scrollTop - prevTop;
     const prevHeight = lastScrollHeightRef.current;
     const heightNow = el.scrollHeight;
+    const viewportResized = lastViewportHeightRef.current != null && lastViewportHeightRef.current !== el.clientHeight;
     const contentShrunk = prevHeight != null && heightNow < prevHeight - 1;
     const near = isNearBottom(el);
     // 「收缩钳位」签名：内容变矮 → scrollTop 顶过新的 maxScroll → 浏览器把 scrollTop
@@ -3172,7 +3175,23 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     setHasScrolledTop((prev) => (prev !== scrolled ? scrolled : prev));
       lastScrollTopRef.current = el.scrollTop;
       lastScrollHeightRef.current = heightNow;
-      if (!switchGuardRef.current && step < -2 && !contentShrunk && !near) {
+      lastViewportHeightRef.current = el.clientHeight;
+      // rail 展开/收起会改变可见底部。浏览器锚定位移不产生输入信号，
+      // 跟随态必须补到 rail 上方；用户已上翻时则保留阅读位置。
+      if (
+        viewportResized &&
+        stickToBottomRef.current &&
+        !userInterruptRef.current &&
+        !upwardGestureRef.current &&
+        !touchActiveRef.current
+      ) {
+        el.scrollTop = el.scrollHeight;
+        lastScrollTopRef.current = el.scrollTop;
+        setAtBottom(true);
+        saveScrollPos(sessionId, el, true);
+        return;
+      }
+      if (!switchGuardRef.current && step < -2 && !contentShrunk && !near && !viewportResized) {
         // scrollTop 真实向历史方向移动，且不是折叠动画等高度收缩造成的钳制：
         // 即使 touchstart 在应用挂载前/被吞掉，也按实际滚动方向解除贴底。
         userInterruptRef.current = true;
@@ -3333,6 +3352,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           assertJumpPosition();
           return;
         }
+        const viewportResized = lastViewportHeightRef.current != null && lastViewportHeightRef.current !== el.clientHeight;
+        lastViewportHeightRef.current = el.clientHeight;
         if (
           stickToBottomRef.current &&
           !userInterruptRef.current &&
@@ -3351,8 +3372,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           // 手势仍由 onListScroll / markAtBottom 恢复跟随。
           stickToBottomRef.current = true;
           setAtBottom(true);
-        } else if (!stickToBottomRef.current && !touchActiveRef.current && !upwardGestureRef.current) {
+        } else if (!viewportResized && !stickToBottomRef.current && !touchActiveRef.current && !upwardGestureRef.current) {
           // 离底兜底：内容高度迟滞变化（提交之后才定稿的收口/回包/动画）不得甩动视口。
+          // 纯视口变化已由浏览器完成排版，不能把内容当锚点再补偿一次。
           holdViewAnchor(el);
         }
       });
