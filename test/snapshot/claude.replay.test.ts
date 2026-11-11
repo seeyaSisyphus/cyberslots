@@ -1243,7 +1243,7 @@ for (const scenario of SCENARIOS) {
         expect(resume, 'resume 场景缺少切片信息').toBeDefined();
         expect(resume?.phase1Frames, '第一段必须有帧').toBeGreaterThan(0);
         expect(resume?.phase2Frames, '第二段必须有帧').toBeGreaterThan(0);
-        const argv = readJsonLines(data.cli.argvPath) as unknown as string[][];
+        const argv = readJsonLines(data.cli.argvPath) as string[][];
         const args = argv.flat();
         const resumeFlagIndex = args.indexOf('--resume');
         expect(resumeFlagIndex, '假 CLI 的参数里没有 --resume（说明没有走续接路径）').toBeGreaterThanOrEqual(0);

@@ -8,7 +8,7 @@
  *
  * electron 指向临时 userData（ChangeTracker 构造时读 app.getPath）。
  */
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -38,12 +38,23 @@ interface Harness {
 const roots: string[] = [];
 const harnesses: Harness[] = [];
 
+/** 真实附件路径：契约 465 起 codex 只在**可读**时才下发 localImage（缺失/无权限
+ *  降级为 `[附件] path` 注记），故用例不能再用 `/tmp/x.png` 这类假路径。 */
+const assets = { png: '', jpg: '', txt: '', missing: '' };
+
 beforeEach(() => {
   const root = mkdtempSync(join(tmpdir(), 'cs-codex-outbound-userdata-'));
   roots.push(root);
   state.userData = join(root, 'userData');
   // logger 的 dirReady 是模块级单例；跨测试换 userData 后它不会再 mkdir。
   mkdirSync(join(state.userData, 'logs'), { recursive: true });
+  assets.png = join(root, 'x.png');
+  assets.jpg = join(root, 'y.jpg');
+  assets.txt = join(root, 'notes.txt');
+  assets.missing = join(root, 'missing.png');
+  writeFileSync(assets.png, 'png');
+  writeFileSync(assets.jpg, 'jpg');
+  writeFileSync(assets.txt, 'txt');
 });
 
 afterEach(async () => {
@@ -141,21 +152,22 @@ describe('codex 公开管线出站载荷', () => {
     const started = await driver.start();
     expect(started.engineSessionId).toBe('thread-1');
 
-    // 空正文 + 图片：只发 localImage，绝不产生空 text content（上游 API 会 400）。
-    await driver.prompt('', ['/tmp/x.png']);
+    // 空正文 + 可读图片：只发 localImage，绝不产生空 text content（上游 API 会 400）。
+    await driver.prompt('', [assets.png]);
     const first = lastParams(fake, 'turn/start');
     expect(first.threadId).toBe('thread-1');
-    expect(first.input).toEqual([{ type: 'localImage', path: '/tmp/x.png' }]);
+    expect(first.input).toEqual([{ type: 'localImage', path: assets.png }]);
 
-    // 正文 + 混合附件：图片后缀走 localImage，其余后缀退化为 `[附件] path` 文本块。
-    await driver.prompt('hi', ['/tmp/y.jpg', '/tmp/notes.txt', '/tmp/missing.png']);
+    // 正文 + 混合附件：可读图片走 localImage，其余后缀与**不可读图片**退化为 `[附件] path`。
+    await driver.prompt('hi', [assets.jpg, assets.txt, assets.missing]);
     const second = lastParams(fake, 'turn/start');
     expect(second.input).toEqual([
       { type: 'text', text: 'hi' },
-      { type: 'localImage', path: '/tmp/y.jpg' },
-      { type: 'text', text: '[附件] /tmp/notes.txt' },
-      // 真实实现只按扩展名白名单判定，从不 stat 文件：不存在的 png 也照样下发 localImage。
-      { type: 'localImage', path: '/tmp/missing.png' },
+      { type: 'localImage', path: assets.jpg },
+      { type: 'text', text: `[附件] ${assets.txt}` },
+      // 契约 465：读不出内联数据的图片（缺失/无权限）必须降级为路径注记 —— 上游会因
+      // 路径不存在拒绝整份输入，故不再只按扩展名白名单判。
+      { type: 'text', text: `[附件] ${assets.missing}` },
     ]);
     expect(frames(fake, 'turn/start')).toHaveLength(2);
 
@@ -250,7 +262,7 @@ describe('codex 公开管线出站载荷', () => {
     let accepted = false;
     await vi.waitFor(
       async () => {
-        accepted = await driver.steer('x', ['/tmp/steer.png'], 'client-msg-1');
+        accepted = await driver.steer('x', [assets.png], 'client-msg-1');
         expect(accepted).toBe(true);
       },
       { timeout: 10_000, interval: 20 },
@@ -265,7 +277,7 @@ describe('codex 公开管线出站载荷', () => {
       clientUserMessageId: 'client-msg-1',
       input: [
         { type: 'text', text: 'x' },
-        { type: 'localImage', path: '/tmp/steer.png' },
+        { type: 'localImage', path: assets.png },
       ],
     });
 

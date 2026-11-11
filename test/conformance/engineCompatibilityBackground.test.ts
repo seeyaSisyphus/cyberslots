@@ -62,6 +62,7 @@ import { writeFakeClaudeCli } from '../helpers/engineCompatibility/claudeFakeCli
 import { PiTestDriver } from '../helpers/engineCompatibility/piDriver';
 import { QoderTestDriver } from '../helpers/engineCompatibility/qoderDriver';
 import { createEngineEventSource, EngineTestDriver } from '../helpers/engineCompatibility/driver';
+import { createAntigravityHarness } from '../../src/main/engine/antigravity/fixtures/fakeAgent';
 import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
 import { asyncResultEnvelope, promptResultOk } from '../../src/main/engine/omp/fixtures/rpcSamples';
 import { OpencodeTestDriver } from '../helpers/engineCompatibility/opencodeDriver';
@@ -269,7 +270,9 @@ describe('omp 后台任务生命周期（真实 RPC 帧 → fold → ChangeTrack
     harness.fake.emitLate(promptResultOk(firstPromptId!));
     await withDeadline(firstPrompt, 'omp first prompt settle');
     await harness.driver.settleChanges();
-    expect(eventsOf(harness.driver.events, 'turn.ended').at(-1)).toMatchObject({
+    const firstEnds = eventsOf(harness.driver.events, 'turn.ended');
+    expect(firstEnds).toHaveLength(1);
+    expect(firstEnds[0]).toMatchObject({
       stopReason: 'end_turn',
       backgroundPending: true,
     });
@@ -282,8 +285,24 @@ describe('omp 后台任务生命周期（真实 RPC 帧 → fold → ChangeTrack
     expect(taskCard(harness.driver.messages, 'call_bg')?.status).toBe('in_progress');
     expect(backgroundStatus(harness.driver.events).filter((event) => event.change !== 'reset')).toHaveLength(1);
 
-    // async-result 投递信封 = 子代理卡的权威终态 + 结果落点；随后 agent_end
-    // isTerminal 清掉合成异步工作账（rail 上已结算的作业不再保留）。
+    // 先在后台上仍存活时结算第二用户回合：完成语义必须继续挂起。
+    const secondPromptId = harness.fake.promptRequestId;
+    expect(secondPromptId).toBeDefined();
+    harness.fake.emitLate(promptResultOk(secondPromptId!));
+    await withDeadline(secondPrompt, 'omp second prompt settle');
+    await harness.driver.settleChanges();
+    const secondEnds = eventsOf(harness.driver.events, 'turn.ended');
+    // 第二用户回合：后台仍存活 → 本回合恰好一条终态，且完成语义继续挂起。
+    expect(secondEnds).toHaveLength(2);
+    expect(secondEnds.at(-1)).toMatchObject({ stopReason: 'end_turn', backgroundPending: true });
+    expect(taskCard(harness.driver.messages, 'call_bg')?.status).toBe('in_progress');
+
+    // 第三用户回合：后台仍在跑时回合照常开合；async-result 在本回合内投递
+    //（回合外的 message_end 会被适配器的 frame-after-settle 守卫丢弃，真实
+    // 引擎也是在接续回合里消费异步结果）。
+    const thirdPrompt = harness.driver.prompt('third user turn');
+    await waitForEvent(harness.driver, 'turn.started', 3);
+    await waitForEvent(harness.driver, 'text.delta', 3);
     harness.fake.emitLate(asyncResultEnvelope('BgSub', 'background result body'));
     const doneCard = taskCard(harness.driver.messages, 'call_bg');
     expect(doneCard).toMatchObject({
@@ -297,15 +316,16 @@ describe('omp 后台任务生命周期（真实 RPC 帧 → fold → ChangeTrack
       pending: 0,
     });
 
-    const secondPromptId = harness.fake.promptRequestId;
-    expect(secondPromptId).toBeDefined();
-    harness.fake.emitLate(promptResultOk(secondPromptId!));
-    await withDeadline(secondPrompt, 'omp second prompt settle');
+    const thirdPromptId = harness.fake.promptRequestId;
+    expect(thirdPromptId).toBeDefined();
+    harness.fake.emitLate(promptResultOk(thirdPromptId!));
+    await withDeadline(thirdPrompt, 'omp third prompt settle');
     await harness.driver.settleChanges();
-    expect(eventsOf(harness.driver.events, 'turn.ended')).toHaveLength(2);
-    const secondEnd = eventsOf(harness.driver.events, 'turn.ended').at(-1);
-    expect(secondEnd).toMatchObject({ stopReason: 'end_turn' });
-    expect(secondEnd?.backgroundPending).not.toBe(true);
+    const thirdEnds = eventsOf(harness.driver.events, 'turn.ended');
+    // 第三回合内已收到后台终态：本回合恰好一条终态，pending 已归零。
+    expect(thirdEnds).toHaveLength(3);
+    expect(thirdEnds.at(-1)).toMatchObject({ stopReason: 'end_turn' });
+    expect(thirdEnds.at(-1)?.backgroundPending).not.toBe(true);
 
     // 重复终态不双计。
     // 注：同 id 的 `started` 在 omp 是**合法再派发**（模型自选 name 可重复，
@@ -368,7 +388,10 @@ describe('pi / qoder / antigravity：结构上无后台台账（不硬造）', (
     await driver.settleChanges();
 
     expect(driver.events.filter((event) => event.type.startsWith('background.'))).toEqual([]);
-    expect(eventsOf(driver.events, 'turn.ended').at(-1)?.backgroundPending).not.toBe(true);
+    const ends = eventsOf(driver.events, 'turn.ended');
+    // 先钉住「确实有终态」：否则 at(-1) 为空时 backgroundPending 断言会假通过。
+    expect(ends).toHaveLength(1);
+    expect(ends[0]?.backgroundPending).not.toBe(true);
     expect(driver.finalize().violations).toEqual([]);
   });
 
@@ -386,8 +409,43 @@ describe('pi / qoder / antigravity：结构上无后台台账（不硬造）', (
     await driver.settleChanges();
 
     expect(driver.events.filter((event) => event.type.startsWith('background.'))).toEqual([]);
-    expect(eventsOf(driver.events, 'turn.ended').at(-1)?.backgroundPending).not.toBe(true);
+    const ends = eventsOf(driver.events, 'turn.ended');
+    expect(ends).toHaveLength(1);
+    expect(ends[0]?.backgroundPending).not.toBe(true);
     expect(driver.finalize().violations).toEqual([]);
+  });
+
+  it('antigravity：普通 ACP 回合不产 background.*，回合终态不挂 backgroundPending', async () => {
+    const source = createEngineEventSource();
+    const harness = createAntigravityHarness({
+      eventSink: source.emit,
+      promptHandler: `result(message.id, { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } });`,
+    });
+    const driver = new EngineTestDriver({
+      adapter: harness.adapter,
+      engine: 'antigravity',
+      sessionId: 'agy-background-negative',
+      cwd: harness.dir,
+      eventSource: source,
+      modelId: 'gemini-4-argon-medium',
+    });
+    try {
+      await driver.start();
+      await driver.prompt('run a foreground ACP turn');
+      await driver.settleChanges();
+
+      expect(driver.events.filter((event) => event.type.startsWith('background.'))).toEqual([]);
+      const ends = eventsOf(driver.events, 'turn.ended');
+      expect(ends).toHaveLength(1);
+      expect(ends[0]).toMatchObject({ stopReason: 'end_turn' });
+      expect(ends[0]?.backgroundPending).not.toBe(true);
+      expect(driver.finalize().violations).toEqual([]);
+      expect(driver.finalize().openTurns).toEqual([]);
+    } finally {
+      await driver.dispose();
+      await driver.settleChanges().catch(() => undefined);
+      await harness.cleanup();
+    }
   });
 });
 
@@ -722,8 +780,9 @@ describe('kimi 后台任务生命周期（真实 KAP transcript → fold → Cha
     await withDeadline(firstPrompt, 'first prompt settle');
     await rig.driver.settleChanges();
 
-    const firstEnd = eventsOf(rig.driver.events, 'turn.ended').at(-1);
-    expect(firstEnd).toMatchObject({ stopReason: 'end_turn', backgroundPending: true });
+    const firstEnds = eventsOf(rig.driver.events, 'turn.ended');
+    expect(firstEnds).toHaveLength(1);
+    expect(firstEnds[0]).toMatchObject({ stopReason: 'end_turn', backgroundPending: true });
     expect(taskCard(rig.driver.messages, 'call-agent-bg')?.status).toBe('in_progress');
     expect(backgroundStatus(rig.driver.events)).toHaveLength(1);
 
@@ -739,7 +798,10 @@ describe('kimi 后台任务生命周期（真实 KAP transcript → fold → Cha
     rig.server.sendOps(kimiCompletedOps(KIMI_WIRE_2, secondPromptId));
     await withDeadline(secondPrompt, 'second prompt settle');
     await rig.driver.settleChanges();
-    expect(eventsOf(rig.driver.events, 'turn.ended')).toHaveLength(2);
+    const secondEnds = eventsOf(rig.driver.events, 'turn.ended');
+    // 第二用户回合：后台仍存活 → 本回合恰好一条终态，完成语义继续挂起。
+    expect(secondEnds).toHaveLength(2);
+    expect(secondEnds.at(-1)).toMatchObject({ stopReason: 'end_turn', backgroundPending: true });
     expect(taskCard(rig.driver.messages, 'call-agent-bg')?.status).toBe('in_progress');
     expect(backgroundStatus(rig.driver.events)).toHaveLength(1);
 
@@ -777,6 +839,8 @@ describe('kimi 后台任务生命周期（真实 KAP transcript → fold → Cha
     rig.server.sendOps(kimiCompletedOps(KIMI_WIRE_3));
     await vi.waitFor(() => {
       const ends = eventsOf(rig.driver.events, 'turn.ended');
+      // 接续回合（第三回合）已有终态，且 pending 已由引擎自己的续跑认领。
+      expect(ends).toHaveLength(3);
       expect(ends.at(-1)).toMatchObject({
         stopReason: 'background',
         backgroundPending: false,
@@ -899,8 +963,9 @@ describe('dsh 后台任务生命周期（真实 wire → fold → ChangeTracker 
     await firstPrompt;
     await driver.settleChanges();
 
-    const firstEnd = eventsOf(driver.events, 'turn.ended').at(-1);
-    expect(firstEnd).toMatchObject({ stopReason: 'end_turn', backgroundPending: true });
+    const firstEnds = eventsOf(driver.events, 'turn.ended');
+    expect(firstEnds).toHaveLength(1);
+    expect(firstEnds[0]).toMatchObject({ stopReason: 'end_turn', backgroundPending: true });
     // 后台卡跨回合存活：回合结算不把它收成 Done/canceled。
     expect(taskCard(driver.messages, callId)?.status).toBe('in_progress');
 
@@ -910,7 +975,10 @@ describe('dsh 后台任务生命周期（真实 wire → fold → ChangeTracker 
     driver.pushWire(dshTurnEnd(14, 2));
     await secondPrompt;
     await driver.settleChanges();
-    expect(eventsOf(driver.events, 'turn.ended')).toHaveLength(2);
+    const secondEnds = eventsOf(driver.events, 'turn.ended');
+    // 第二用户回合：后台仍存活 → 本回合恰好一条终态，且完成语义继续挂起。
+    expect(secondEnds).toHaveLength(2);
+    expect(secondEnds.at(-1)).toMatchObject({ stopReason: 'end_turn', backgroundPending: true });
     expect(taskCard(driver.messages, callId)?.status).toBe('in_progress');
     expect(backgroundStatus(driver.events).filter((event) => event.change !== 'reset')).toHaveLength(1);
 

@@ -1,26 +1,12 @@
-import type {
-  ContentBlock,
-  PromptResponse,
-  SessionConfigOption,
-  SessionNotification,
-  ToolCallContent as AcpToolCallContent,
-} from '@agentclientprotocol/sdk';
+import type { ContentBlock, ToolCallContent as AcpToolCallContent } from '@agentclientprotocol/sdk';
 
-import type { PermissionOptionView, PlanEntry, SlashCommandInfo, ToolCallStatus, UnifiedMessage } from '@shared/types';
+import type { UnifiedMessage } from '@shared/types';
 import { antigravityCanonicalModelId } from '@shared/antigravity';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 
 import { log } from '../../log/logger';
-import { bucketsToBreakdown } from '../turnUsage';
+import { acpText } from '../acp/acpWire';
 import { isRecord, num, str } from './antigravityProtocol';
-
-export function acpText(content: unknown): string | undefined {
-  if (typeof content === 'string') return content;
-  if (!isRecord(content)) return undefined;
-  if (content.type === 'text') return str(content.text);
-  if (content.type === 'resource' && isRecord(content.resource)) return str(content.resource.text);
-  return undefined;
-}
 
 /** agy 的 rawInput 有两种形状：普通工具用小写键（`command` / `prompt`），
  *  `invoke_subagent` 这类 Go 结构体工具按导出字段原样透传（`Prompt` / `Role` /
@@ -98,29 +84,6 @@ export function acpToolKind(kind: unknown, rawInput?: Record<string, unknown>, t
     if (EXACT_READ_TOOL.test(titleName)) return 'read';
   }
   return 'other';
-}
-
-export function acpToolStatus(status: unknown): ToolCallStatus | undefined {
-  switch (status) {
-    case 'pending':
-      return 'pending';
-    case 'in_progress':
-      return 'in_progress';
-    case 'completed':
-      return 'completed';
-    case 'failed':
-      return 'failed';
-    default:
-      return undefined;
-  }
-}
-
-export function acpToolLocations(update: Record<string, unknown>): string[] | undefined {
-  if (!Array.isArray(update.locations)) return undefined;
-  const locations = update.locations
-    .map((location) => (isRecord(location) ? str(location.path) : undefined))
-    .filter((path): path is string => Boolean(path));
-  return locations.length ? locations : undefined;
 }
 
 function rawOutputText(rawOutput: unknown): string | undefined {
@@ -240,93 +203,6 @@ export function reconcileAntigravityToolHistory(messages: UnifiedMessage[], sess
   return changed ? out : messages;
 }
 
-export function acpPlanEntries(entries: unknown): PlanEntry[] {
-  if (!Array.isArray(entries)) return [];
-  const out: PlanEntry[] = [];
-  for (const entry of entries) {
-    if (!isRecord(entry)) continue;
-    const content = str(entry.content);
-    if (!content) continue;
-    out.push({
-      content,
-      status: entry.status === 'completed' ? 'completed' : entry.status === 'in_progress' ? 'in_progress' : 'pending',
-      ...(str(entry.priority) ? { priority: str(entry.priority) } : {}),
-    });
-  }
-  return out;
-}
-
-export function acpCommandCatalog(update: Record<string, unknown>): SlashCommandInfo[] {
-  if (!Array.isArray(update.availableCommands)) return [];
-  const out: SlashCommandInfo[] = [];
-  for (const command of update.availableCommands) {
-    if (!isRecord(command)) continue;
-    const name = str(command.name);
-    if (!name) continue;
-    const hint = isRecord(command.input) ? str(command.input.hint) : undefined;
-    out.push({
-      name,
-      ...(str(command.description) ? { description: str(command.description) } : {}),
-      ...(hint ? { hint } : {}),
-    });
-  }
-  return out;
-}
-
-export function acpPermissionOptions(options: unknown): PermissionOptionView[] {
-  if (!Array.isArray(options)) return [];
-  const out: PermissionOptionView[] = [];
-  for (const option of options) {
-    if (!isRecord(option)) continue;
-    const optionId = str(option.optionId);
-    const name = str(option.name);
-    if (!optionId || !name) continue;
-    out.push({
-      optionId,
-      name,
-      kind: str(option.kind) ?? 'allow_once',
-      ...(str(option.description) ? { description: str(option.description) } : {}),
-    });
-  }
-  return out;
-}
-
-export function acpCumulativeBreakdown(response: PromptResponse | Record<string, unknown>): ReturnType<typeof bucketsToBreakdown> | undefined {
-  const usage = isRecord(response.usage) ? response.usage : undefined;
-  if (!usage) return undefined;
-  const input = Math.max(0, Math.round(num(usage.inputTokens) ?? 0));
-  const output = Math.max(0, Math.round(num(usage.outputTokens) ?? 0));
-  const cacheRead = Math.max(0, Math.round(num(usage.cachedReadTokens) ?? 0));
-  const cacheWrite = Math.max(0, Math.round(num(usage.cachedWriteTokens) ?? 0));
-  const total = num(usage.totalTokens);
-  const cached = cacheRead + cacheWrite;
-  const excludesCache = total === undefined || Math.abs(total - (input + output + cached)) <= 1;
-  const rawInput = excludesCache ? input : Math.max(0, input - cached);
-  return bucketsToBreakdown({ input: rawInput, cacheRead, cacheWrite, output });
-}
-
-export function acpUsageUpdate(update: Record<string, unknown>): { used: number; size: number; costUsd?: number } | undefined {
-  const used = num(update.used);
-  const size = num(update.size);
-  if (used === undefined && size === undefined) return undefined;
-  const cost = isRecord(update.cost) ? num(update.cost.amount) : undefined;
-  const currency = isRecord(update.cost) ? str(update.cost.currency) : undefined;
-  return {
-    used: Math.max(0, Math.round(used ?? 0)),
-    size: Math.max(0, Math.round(size ?? 0)),
-    ...(cost !== undefined && (!currency || currency === 'USD') ? { costUsd: cost } : {}),
-  };
-}
-
-export function configOption(options: SessionConfigOption[], id: 'model' | 'thought_level' | 'mode'): SessionConfigOption | undefined {
-  return options.find((option) => option.id === id || option.category === id);
-}
-
-export function configValues(option: SessionConfigOption | undefined): string[] {
-  if (!option || !('options' in option) || !Array.isArray(option.options)) return [];
-  return option.options.map((item) => (isRecord(item) && 'value' in item ? str(item.value) : undefined)).filter((value): value is string => Boolean(value));
-}
-
 /** 目录现在以 canonical 基名为模型身份（思考深度独立选择）。旧会话的
  *  `gemini-4-argon-high` 这类 variant 归一成基名；`thought` 仅用于兼容
  *  旧目录（available 仍是 variant 列表时）的回落。 */
@@ -345,10 +221,6 @@ export function resolveAntigravityModelId(
     if (canonical) return canonical;
   }
   return base ?? previous ?? '';
-}
-
-export function sessionUpdateOf(notification: SessionNotification): Record<string, unknown> | undefined {
-  return isRecord(notification.update) ? notification.update : undefined;
 }
 
 export type AntigravityPromptBlock = ContentBlock;

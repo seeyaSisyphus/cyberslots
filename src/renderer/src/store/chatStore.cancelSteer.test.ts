@@ -18,7 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vite
 
 import type { SessionMeta } from '@shared/types';
 
-import { applyEnvelope, useChatStore } from './chatStore';
+import { applyEnvelope, resetQueueDispatchForTest, useChatStore } from './chatStore';
 import { useTrustStore } from './trustStore';
 
 const SID = 's-cancel-steer';
@@ -46,6 +46,8 @@ let queueSync: Mock;
 let promptMock: Mock;
 
 beforeEach(() => {
+  // 模块级派发闩锁/在途窗口不随 store.setState 复位：不清会让相邻用例互相串味。
+  resetQueueDispatchForTest();
   cancelMock = vi.fn().mockResolvedValue('cancelled');
   outboxSave = vi.fn().mockResolvedValue(undefined);
   queueSync = vi.fn();

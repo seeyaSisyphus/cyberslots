@@ -30,10 +30,17 @@ import {
 export type { TurnInvariantCode } from './turnInvariantLedger';
 export type TurnInvariantViolation = LedgerViolation;
 
+export interface TurnInvariantMonitorOptions {
+  /** dev 构建的控制台高亮；缺省按 NODE_ENV==='development'（测试/生产默认关）。 */
+  consoleHighlight?: boolean;
+}
+
 export class TurnInvariantMonitor {
   private readonly ledger: TurnInvariantLedger;
+  private readonly consoleHighlight: boolean;
 
-  constructor() {
+  constructor(options: TurnInvariantMonitorOptions = {}) {
+    this.consoleHighlight = options.consoleHighlight ?? process.env.NODE_ENV === 'development';
     this.ledger = createInvariantLedger({
       retainViolations: false,
       dedupeByCode: true,
@@ -64,12 +71,12 @@ export class TurnInvariantMonitor {
     violation: LedgerViolation,
   ): void {
     if (!isRuntimeInvariantCode(violation.code)) return;
-    log.warn('engine.invariant', 'turn invariant violated', {
-      sessionId,
-      engine,
-      code: violation.code,
-      ...violation.detail,
-    });
+    const data = { sessionId, engine, code: violation.code, ...violation.detail };
+    log.warn('engine.invariant', 'turn invariant violated', data);
+    if (this.consoleHighlight) {
+      // dev 构建的显式高亮（生产只落 compat-audit 指纹；这里不落正文）。
+      console.warn('[engine-invariant]', violation.code, data);
+    }
     if (engine === undefined) return;
     compatAudit.record(engine, 'protocol-mismatch', violation.code, {
       sessionId,

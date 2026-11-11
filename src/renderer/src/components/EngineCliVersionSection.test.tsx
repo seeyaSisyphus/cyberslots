@@ -265,7 +265,7 @@ describe('EngineCliVersionSection：状态呈现', () => {
       queued: [],
     });
     const text = await renderSection();
-    expect(text).toContain('可委托更新');
+    expect(text).toContain('由更新器判断');
     // 不是 npm 链路的「升级」按钮，而是显式的委托入口。
     expect(hasUpdateButton()).toBe(false);
     await clickText('检查并更新');
@@ -289,6 +289,39 @@ describe('EngineCliVersionSection：状态呈现', () => {
     expect(updateMock).not.toHaveBeenCalled();
     await clickText('确认升级');
     expect(updateMock).toHaveBeenCalledWith('omp');
+  });
+
+  it('更新器明说已最新 → 行内给回执（否则点完界面毫无变化）', async () => {
+    installApi({
+      versions: [
+        base({
+          engine: 'omp',
+          state: 'delegated',
+          channel: 'native',
+          current: '18.2.8',
+          updateMethod: 'self',
+          updateCommand: '"C:/Users/x/AppData/Local/omp/omp.exe" update',
+        }),
+      ],
+      updating: [],
+      queued: [],
+    });
+    updateMock.mockResolvedValueOnce({
+      ok: true,
+      engine: 'omp',
+      from: '18.2.8',
+      to: '18.2.8',
+    });
+    await renderSection();
+    await clickText('检查并更新');
+    await clickText('确认升级');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('更新器已执行，版本仍为 18.2.8（未报告新版本）');
+    // 回执是中性提示，不能借「失败」的样式表达。
+    expect(text).not.toContain('升级失败');
   });
 
   it('delegated PATH 无锚点时，目标位置显示 PATH 解析说明（不是「—」）', async () => {
@@ -870,8 +903,8 @@ describe('EngineCliVersionSection：多列水平严格对齐网格结构', () =>
     expect(gridRows[1]?.children[3]?.textContent).toBe('');
     // pi 第 5 列：未检测到
     expect(gridRows[1]?.children[4]?.textContent).toContain('未检测到');
-    // claude 第 5 列：可委托更新，且包含检查并更新按钮
-    expect(gridRows[2]?.children[4]?.textContent).toContain('可委托更新');
+    // claude 第 5 列：由更新器判断，且包含检查并更新按钮
+    expect(gridRows[2]?.children[4]?.textContent).toContain('由更新器判断');
     expect(gridRows[2]?.children[4]?.querySelector('button')?.textContent).toContain('检查并更新');
   });
 });
@@ -1079,5 +1112,127 @@ describe('EngineCliVersionSection：检查更新进行中', () => {
     const text = document.body.textContent ?? '';
     expect(text).not.toContain('1.0.0');
     expect(text).toContain('2.0.0');
+  });
+  it('未认证拦截给出两条路：「仍要升级」带 allowUncertified 重发一次，「暂不升级」只收起提示', async () => {
+    updateMock.mockResolvedValue({
+      ok: false,
+      engine: 'kimi',
+      from: '2.5.0',
+      to: '2.5.2',
+      code: 'uncertified',
+      message: 'target not certified',
+    } satisfies EngineCliUpdateResult);
+    installApi({
+      versions: [
+        base({
+          engine: 'kimi',
+          state: 'outdated',
+          current: '2.5.0',
+          latest: '2.5.2',
+          package: '@moonshot-ai/kimi-code',
+          anchorRoot: 'C:/npm-global',
+        }),
+      ],
+      updating: [],
+      queued: [],
+    });
+    await renderSection();
+    await clickText('升级');
+    await clickText('确认升级');
+
+    // 认证拦截不进「升级失败」卡，而是给出显式分叉：仍要升级 / 暂不升级。
+    const afterBlock = document.body.textContent ?? '';
+    expect(afterBlock).toContain('该版本未通过兼容认证');
+    expect(afterBlock).toContain('仍要升级');
+    expect(afterBlock).toContain('暂不升级');
+    expect(updateMock).toHaveBeenCalledTimes(1);
+
+    // 「暂不升级」= 选不做：只收提示，不写任何持久状态、不重发请求。
+    await clickText('暂不升级');
+    expect(document.body.textContent ?? '').not.toContain('该版本未通过兼容认证');
+    expect(updateMock).toHaveBeenCalledTimes(1);
+
+    // 再次点升级仍走同一道闸；确认后才能用显式放行位重发一次。
+    updateMock.mockResolvedValue({ ok: false, engine: 'kimi', from: '2.5.0', to: '2.5.2', code: 'uncertified', message: 'x' } satisfies EngineCliUpdateResult);
+    await clickText('升级');
+    await clickText('确认升级');
+    await clickText('仍要升级');
+    expect(updateMock).toHaveBeenLastCalledWith('kimi', { allowUncertified: true });
+  });
+});
+
+describe('EngineCliVersionSection：当前安装版本未认证徽标', () => {
+  const BADGE = '当前版本未认证';
+  /** 「目标版本被认证闸拦下」的拦截卡文案：新徽标绝不能复用（语义不同）。 */
+  const BLOCKED_NOTICE = '该版本未通过兼容认证';
+
+  it('当前版本已认证 → 不显示徽标', async () => {
+    installApi({
+      versions: [base({ engine: 'kimi', state: 'current', current: '2.5.2', latest: '2.5.2' })],
+      updating: [],
+      queued: [],
+    });
+    const text = await renderSection();
+    expect(text).not.toContain(BADGE);
+  });
+
+  it('当前版本不在清单 → 显示中性的「当前版本未认证」徽标，且不与拦截卡文案混用', async () => {
+    installApi({
+      versions: [base({ engine: 'kimi', state: 'current', current: '2.5.0', latest: '2.5.0' })],
+      updating: [],
+      queued: [],
+    });
+    const text = await renderSection();
+    expect(text).toContain(BADGE);
+    // 拦截卡说的是「目标版本被拦」，徽标说的是「已安装版本未认证」：词面必须分开。
+    expect(text).not.toContain(BLOCKED_NOTICE);
+    expect(BADGE).not.toContain(BLOCKED_NOTICE);
+  });
+
+  it('无认证体系的引擎（opencode）→ 不显示徽标', async () => {
+    installApi({
+      versions: [base({ engine: 'opencode', state: 'current', current: '1.0.0', latest: '1.0.0' })],
+      updating: [],
+      queued: [],
+    });
+    const text = await renderSection();
+    expect(text).not.toContain(BADGE);
+  });
+
+  it('未安装 / current 缺失 → 不显示徽标（读不到 ≠ 未认证）', async () => {
+    installApi({
+      versions: [base({ engine: 'kimi', state: 'not-installed', channel: 'unknown', current: undefined })],
+      updating: [],
+      queued: [],
+    });
+    const text = await renderSection();
+    expect(text).not.toContain(BADGE);
+  });
+
+  it('dsh current 被截成 0.2.2（认证清单是 0.2.2-rc.1）→ 不误报未认证', async () => {
+    installApi({
+      versions: [base({ engine: 'dsh', state: 'current', current: '0.2.2', latest: '0.2.2' })],
+      updating: [],
+      queued: [],
+    });
+    const text = await renderSection();
+    expect(text).not.toContain(BADGE);
+  });
+
+  it('检查在途徽标常驻：它描述已安装版本，不是本轮待查结论', async () => {
+    installApi({
+      versions: [base({ engine: 'kimi', state: 'current', current: '2.5.0', latest: '2.5.0' })],
+      updating: [],
+      queued: [],
+    });
+    await renderSection();
+    expect(document.body.textContent ?? '').toContain(BADGE);
+
+    holdNextGet();
+    await clickText('检查更新');
+    const text = document.body.textContent ?? '';
+    // 检查期间状态徽标变「检查中」，但已安装版本的事实没变，徽标不得跟着收起。
+    expect(text).toContain('检查中');
+    expect(text).toContain(BADGE);
   });
 });

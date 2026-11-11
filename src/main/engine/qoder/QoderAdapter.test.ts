@@ -975,5 +975,93 @@ describe('QoderAdapter hub 排队文案识别', () => {
     expect(text).toBe('好的，我继续。');
     await adapter.dispose();
   });
+
+  it('permission：unattended 自动选 allow*，不弹卡', async () => {
+    let resolvePrompt: ((v: unknown) => void) | undefined;
+    const pending = new Promise((resolve) => {
+      resolvePrompt = resolve;
+    });
+    const { adapter, events, channel } = harness({
+      unattended: true,
+      respond: (method) => {
+        if (method === 'initialize') return { protocolVersion: 1 };
+        if (method === 'session/new') return { sessionId: 'sess-1' };
+        if (method === 'session/prompt') return pending;
+        return {};
+      },
+    });
+    await adapter.start();
+    const turn = adapter.prompt('hi');
+    channel.push({
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'session/request_permission',
+      params: {
+        sessionId: 'sess-1',
+        toolCall: { toolCallId: 't9', title: '运行 ls' },
+        options: [
+          { optionId: 'deny', name: '拒绝', kind: 'reject_once' },
+          { optionId: 'allow', name: '允许', kind: 'allow_once' },
+        ],
+      },
+    });
+    expect(channel.responses.at(-1)).toEqual({
+      id: 9,
+      result: { outcome: { outcome: 'selected', optionId: 'allow' } },
+    });
+    expect(of(events, 'permission.request')).toHaveLength(0);
+    resolvePrompt?.({ stopReason: 'end_turn' });
+    await turn;
+    await adapter.dispose();
+  });
+
+  it('session/update：config_option_update 同步 model/thinking；plan_removed 不产生 plan.update', async () => {
+    const { adapter, events, channel } = harness();
+    await adapter.start();
+    channel.push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-1',
+        update: {
+          sessionUpdate: 'config_option_update',
+          configOptions: [
+            {
+              id: 'model',
+              name: 'Model',
+              type: 'select',
+              currentValue: 'qwen3-max',
+              options: [{ value: 'qwen3-coder' }, { value: 'qwen3-max' }],
+            },
+            {
+              id: 'reasoning_effort',
+              name: 'Reasoning',
+              type: 'select',
+              currentValue: 'high',
+              options: [{ value: 'low' }, { value: 'high' }],
+            },
+          ],
+        },
+      },
+    });
+    expect(of(events, 'models.update').at(-1)?.current).toBe('qwen3-max');
+    expect(of(events, 'thinking.update').at(-1)).toMatchObject({
+      current: 'high',
+      available: ['low', 'high'],
+    });
+    channel.push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: 'sess-1', update: { sessionUpdate: 'plan_removed' } },
+    });
+    // qoder 原本没有 plan_update 分支：仍落 unknown-event 审计，不得发 plan.update。
+    channel.push({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: { sessionId: 'sess-1', update: { sessionUpdate: 'plan_update', entries: [{ content: 'x', status: 'pending' }] } },
+    });
+    expect(of(events, 'plan.update')).toHaveLength(0);
+    await adapter.dispose();
+  });
 });
 

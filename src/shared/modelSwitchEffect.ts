@@ -23,7 +23,9 @@
  *   · `kimi`   —— `POST /sessions/{id}/profile` 写 `agent_config.model`（服务端会话级热切）。
  *   · `codex`  —— 适配器自陈「Applied on the next turn/start; codex has no hot-switch RPC」。
  *   · `opencode` —— 适配器自陈「下一次 prompt 生效（会话级切换在 syncSessionSelection 统一做）」。
- *   · `dsh`    —— 见上：有热切换端点但生效条件受限，保守登记 `next-turn`。
+ *   · `dsh`    —— 见上：有热切换端点，但 `setModel` 只在已建会话且 slug 为
+ *     `provider/model` 时真下发；失败会**上抛**（渲染层回滚 + Toast，不再只记
+ *     compatAudit）。生效仍受引擎会话状态约束，故文案上继续保守登记 `next-turn`。
  *
  * ## 未知引擎
  *

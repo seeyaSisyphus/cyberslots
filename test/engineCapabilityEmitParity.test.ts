@@ -236,6 +236,9 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
  *     只赋值不消费是 stub，任一端 trim 都改写用户输入、不算保真。两段各自用
  *     线性正则分别匹配再合取（不写成 `[\s\S]*` 前瞻 —— 在数百 KB 的适配器源码上
  *     是二次复杂度，实测把本用例拖过 60s 超时），逐条反例见「假绿通道封堵」。
+ *   · antigravity 接入 `QuestionRegistry` 后的**两段式**：`custom: note`（note 原值
+ *     落账，唯一写入口）+ `elicitationValue(…, answer.custom)`（整单回包从账推导）。
+ *     只落账不回喂 = note 永远到不了引擎，故同样要求两段同时在场。
  *
  * ⚠ 必须先**剥注释**再匹配：`// noteText = note?.trim()` 这类注释会把判据骗成「消费了
  * note」（实测 `re.test('// noteText = note?.trim()')` 为真）—— 与 `engineCapability.rules.ts`
@@ -252,9 +255,17 @@ const FREE_TEXT_EVIDENCE = /noteText\s*=\s*note\?\.trim\(\)|value:\s*noteText\s*
 const PI_RAW_NOTE_ASSIGN = /rawNote\s*=\s*note\s*\?\?\s*(?:''|"")/;
 const PI_RAW_NOTE_CONSUME = /noteHasText\s*\?\s*rawNote\s*(?::|[,);\]}]|$)/m;
 
+/** antigravity 接入 registry 后的两段证据（顺序无关，各扫一遍）：
+ *  `custom: note`（note **原值**落账） + `elicitationValue(…, answer.custom)`
+ *  （整单回包从账推导）。`\b` 防止 `custom: noteText` 冒充（那是别的引擎形态）。 */
+const AG_CUSTOM_NOTE_ASSIGN = /custom:\s*note\b/;
+const AG_CUSTOM_NOTE_CONSUME = /elicitationValue\([^)\n]*answer\.custom/;
+
 /** 「真的读了 note」的合并判据（引擎级逐格对账与反例自检共用）。 */
 const consumesFreeText = (src: string): boolean =>
-  FREE_TEXT_EVIDENCE.test(src) || (PI_RAW_NOTE_ASSIGN.test(src) && PI_RAW_NOTE_CONSUME.test(src));
+  FREE_TEXT_EVIDENCE.test(src) ||
+  (PI_RAW_NOTE_ASSIGN.test(src) && PI_RAW_NOTE_CONSUME.test(src)) ||
+  (AG_CUSTOM_NOTE_ASSIGN.test(src) && AG_CUSTOM_NOTE_CONSUME.test(src));
 
 /** 去注释后的源码（`//` 行注释 + `/* … *​/` 块注释）；字符串字面量内的 `//` 不误剥。
  *
@@ -377,6 +388,32 @@ describe('参数型面 · 声明 ↔ 源码消费点对账（askUserFreeText）'
     expect(consumesFreeText(trimmed)).toBe(false);
     // 注释里抄一遍同样不算（剥注释后两段都不在场）。
     expect(consumesFreeText(stripComments("// const rawNote = note ?? '';\n// const value = noteHasText ? rawNote : option;"))).toBe(false);
+  });
+
+  it('★ antigravity registry 形态：落账 + 由账回喂同时在场才算证据（改坏仍红）', () => {
+    // 真实现（AntigravityAdapter.answerPermission / elicitationAnswers）。
+    const real = stripComments(
+      [
+        'this.questions.answer(requestId, { selected: [], ...(note !== undefined ? { custom: note } : {}) });',
+        'const value = elicitationValue(field, answer.selected.length > 0 ? [...answer.selected] : undefined, answer.custom);',
+      ].join('\n'),
+    );
+    expect(consumesFreeText(real)).toBe(true);
+    // 只落账、不回喂（note 永远到不了引擎）= stub 形态，不得算证据。
+    expect(
+      consumesFreeText(stripComments('this.questions.answer(requestId, { selected: [], custom: note });')),
+    ).toBe(false);
+    // `custom: noteText` 是别的引擎形态（已 trim），不能给 antigravity 的判据兜底。
+    expect(
+      consumesFreeText(
+        stripComments(
+          [
+            'this.questions.answer(requestId, { custom: noteText });',
+            'const value = elicitationValue(field, undefined, answer.custom);',
+          ].join('\n'),
+        ),
+      ),
+    ).toBe(false);
   });
 
   it('★ 关键格复核：dsh 是 native（本次事故的正主）', () => {

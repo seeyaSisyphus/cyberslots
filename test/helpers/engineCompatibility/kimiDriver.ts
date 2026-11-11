@@ -632,6 +632,8 @@ export async function startKimiPublicPipeline(options: {
   modelId?: string;
   /** 复用调用方已配置的 Fake KAP（录制回放）；缺省新建默认 fake。 */
   server?: FakeKapServer;
+  /** resume 场景：续接的引擎会话 id（生产就是 opts.resumeSessionId）。 */
+  resumeSessionId?: string;
 }): Promise<KimiPublicPipeline> {
   const server = options.server ?? (await FakeKapServer.start());
   const host = new FakeKimiKapHost(server);
@@ -641,6 +643,7 @@ export async function startKimiPublicPipeline(options: {
       host,
       cwd: options.cwd,
       modelId: options.modelId ?? 'kimi-fake-1',
+      ...(options.resumeSessionId === undefined ? {} : { resumeSessionId: options.resumeSessionId }),
     },
     eventSource.emit,
   );

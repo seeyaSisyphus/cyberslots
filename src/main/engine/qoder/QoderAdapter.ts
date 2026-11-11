@@ -36,27 +36,35 @@ import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { QODER_DEFAULT_CONTEXT_WINDOW, qoderContextWindowFromModelId } from '@shared/qoderModel';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
+import { acpInitialize, acpOpenSession } from '../acp/acpHandshake';
 import { compatAudit } from '../compatAudit';
 import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
 import { readInlineImageCapped } from '../imageCap';
 import { buildToolCard, buildToolContent, SettledTools } from '../toolCard';
+import {
+  ToolCardRegistry,
+  type ToolCardPatch,
+  type ToolCardState,
+} from '../lifecycle/toolCardRegistry';
 import { feedUsage, TurnUsageAccumulator } from '../turnUsage';
 import { TurnWatchdog } from '../turnWatchdog';
 import {
+  acpPermissionOptions,
+  acpPlanEntries as planEntries,
+  acpToolLocations as toolLocations,
+  acpToolStatus as toolStatus,
+} from '../acp/acpWire';
+import { planAcpPermission } from '../acp/acpPermission';
+import { dispatchAcpSessionUpdate } from '../acp/acpSession';
+import {
   isAuthRequiredError,
   isRecord,
-  permissionOptions,
-  planEntries,
   promptBlocks,
   str,
   toolContent,
   toolKind,
-  toolLocations,
-  toolStatus,
   toolSubject,
   turnUsage,
-  usageUpdate,
-  commandCatalog,
   type JsonRpcMessage,
   type JsonRpcRequest,
 } from './qoderProtocol';
@@ -87,8 +95,21 @@ const QODER_QUEUE_MAX_RETRIES = 120;
 const QODER_QUEUE_MAX_WAIT_MS = 2 * 60 * 60_000;
 /** BYOK 上游瞬时故障（504/502/503/Internal server error）的同回合重试次数。 */
 const QODER_TRANSIENT_MAX_RETRIES = 3;
-/** 排队重试间隔：hub 已经 hold 满 300s 才回 429，这里只留一个极短让出窗口。 */
-const QODER_QUEUE_RETRY_DELAY_MS = 1_000;
+/** 排队重试间隔。
+ *
+ * 2026-11-11 实测修正：原值 1s 假设「hub 会 hold 满 300s 才回 429」，但
+ *   ① hub 的 hold 时长可配（本机 900s），
+ *   ② 重试**会新建一轮 turn**（只发一句「继续」），
+ * 于是 1s 间隔 = 每秒丢一次队列位置：服务端看到的是「不断出现的新请求」，
+ * 永远排不到队首。留 60s 让一次 hold 真正跑起来。 */
+const QODER_QUEUE_RETRY_DELAY_MS = 60_000;
+/** 适配器是否在**同一回合内**自己重试「队列类」错误。
+ *
+ * 2026-11-11 结论：**关闭**。ACP 没有「恢复上一 turn」的原语，重试只能新建一轮
+ * 并只发一句「继续」（见下方 requestBlocks 替换），服务端看到的是不断出现的
+ * 新请求 —— 队列位置每次归零。正确做法是让单次 `session/prompt`
+ * （timeoutMs:0）吃满网关的 hold（本机 900s），到期由网关回 429 再收尾。 */
+const QODER_QUEUE_RETRY_IN_ADAPTER = false;
 /** 自定义/BYOK provider 的 `~/.qoder/settings.json` 类型值。 */
 const BYOK_PROVIDER_TYPES = new Set(['openai-compatible', 'anthropic-compatible']);
 /** 已知官方内置 provider 命名空间（settings 不可读时的兜底排除表）。
@@ -306,6 +327,10 @@ export class QoderAdapter implements EngineAdapter {
   /** 当前回合内已进行的排队重试次数（用于 30s 公告文案与恢复提示）。 */
   private queueAttempt = 0;
   private readonly toolArgs = new Map<string, Record<string, unknown>>();
+  /** 主工具卡状态机（内核件 `lifecycle/toolCardRegistry`）：开卡 upsert、终态只能 settle。
+   *  qoder 的 `upsertTool` 每帧用「本帧 update + 累积 rawInput」重算整卡 —— 终态帧若只带
+   *  本帧字段就会丢开卡结构；registry 保证终态合并后结构不丢。 */
+  private readonly toolCards = new ToolCardRegistry();
   private readonly settledTools = new SettledTools();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   private readonly planTextByTool = new Map<string, string>();
@@ -393,20 +418,21 @@ export class QoderAdapter implements EngineAdapter {
     });
 
     try {
-      const init = await this.request('initialize', {
-        protocolVersion: 1,
+      await acpInitialize(this.requireChannel(), {
         clientCapabilities: {
           // 本端不提供 fs/terminal 反向能力：不谎报，agent 就不会把文件 I/O 推给客户端。
           fs: { readTextFile: false, writeTextFile: false },
           terminal: false,
         },
+        timeoutError: () => new QoderTransportError('request timeout: initialize'),
+        // qoder 的回落语义：应答 protocolVersion 非数字按 1（不是协议错误）。
+        protocolVersionFallback: 1,
+        expectedProtocolVersion: 1,
+        onProtocolMismatch: (actual) => {
+          compatAudit.record('qoder', 'protocol-mismatch', 'unsupported-protocol-version', actual);
+          return new Error(L(`Qoder ACP 协议版本不支持：${String(actual)}`, `Unsupported Qoder ACP protocol version: ${String(actual)}`));
+        },
       });
-      const initRec = isRecord(init) ? init : {};
-      const protocol = typeof initRec.protocolVersion === 'number' ? initRec.protocolVersion : 1;
-      if (protocol !== 1) {
-        compatAudit.record('qoder', 'protocol-mismatch', 'unsupported-protocol-version', protocol);
-        throw new Error(L(`Qoder ACP 协议版本不支持：${protocol}`, `Unsupported Qoder ACP protocol version: ${protocol}`));
-      }
 
       const sessionParams = this.sessionParams();
       if (this.opts.forkFromSessionId) {
@@ -489,35 +515,40 @@ export class QoderAdapter implements EngineAdapter {
   }
 
   private async startFresh(params: Record<string, unknown>): Promise<void> {
-    const res = await this.request('session/new', params);
-    this.applySessionState(res, undefined);
+    this.applySessionState(await acpOpenSession(this.requireChannel(), { params }), undefined);
   }
 
   private async startResumed(sessionId: string, params: Record<string, unknown>): Promise<void> {
-    try {
-      const res = await this.request('session/load', { ...params, sessionId });
-      this.applySessionState(res, sessionId);
-      return;
-    } catch (err) {
-      const e = err instanceof Error ? err : new Error(String(err));
-      if (isAuthRequiredError(e as { code?: number; message?: string })) throw e;
-      log.warn('engine.qoder', 'resume target missing — starting a fresh session', { sessionId, message: e.message });
-    }
-    // 恢复失败：**新建会话并如实告知**（不静默续接一个同 id 的新会话）。
-    const res = await this.request('session/new', params);
-    this.applySessionState(res, undefined);
-    this.emit({ type: 'session.meta', patch: { resumeDowngraded: true } });
-    if (!this.opts.quietResumeFallback) {
-      this.emit({
-        type: 'error',
-        source: 'engine',
-        message: L(
+    let resumeError: unknown;
+    const res = await acpOpenSession(this.requireChannel(), {
+      params,
+      resumeSessionId: sessionId,
+      shouldFallback: (err) => !isAuthRequiredError(err as { code?: number; message?: string }),
+      onFallback: (err, createFresh) => {
+        resumeError = err;
+        log.warn('engine.qoder', 'resume target missing — starting a fresh session', {
+          sessionId,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        return createFresh();
+      },
+    });
+    this.applySessionState(res, resumeError ? undefined : sessionId);
+    if (resumeError) {
+      // 恢复失败：**新建会话并如实告知**（不静默续接一个同 id 的新会话）。
+      this.emitFreshFallback('qoder-resume-missing', () =>
+        L(
           'Qoder 会话恢复失败，已新建会话继续（历史上下文不在引擎侧）',
           'Qoder session resume failed — started a fresh session (history context is not engine-side)',
         ),
-        code: 'qoder-resume-missing',
-      });
+      );
     }
+  }
+
+  /** 降级新建后的统一告知：resumeDowngraded + 可见错误（顺序与旧实现一致）。 */
+  private emitFreshFallback(code: string, message: () => string): void {
+    this.emit({ type: 'session.meta', patch: { resumeDowngraded: true } });
+    if (!this.opts.quietResumeFallback) this.emit({ type: 'error', source: 'engine', message: message(), code });
   }
 
   private async startForked(parentId: string, params: Record<string, unknown>): Promise<void> {
@@ -541,20 +572,13 @@ export class QoderAdapter implements EngineAdapter {
       compatAudit.record('qoder', 'rejected-method', 'session/fork failed; falling back to fresh session', e.message);
       log.warn('engine.qoder', 'fork source unavailable — starting a fresh branch', { parentId, message: e.message });
     }
-    const res = await this.request('session/new', params);
-    this.applySessionState(res, undefined);
-    this.emit({ type: 'session.meta', patch: { resumeDowngraded: true } });
-    if (!this.opts.quietResumeFallback) {
-      this.emit({
-        type: 'error',
-        source: 'engine',
-        message: L(
-          'Qoder 原生分叉失败，已新建分支会话（历史上下文不在引擎侧）',
-          'Qoder native fork failed — started a fresh branch session (history context is not engine-side)',
-        ),
-        code: 'qoder-fork-missing',
-      });
-    }
+    this.applySessionState(await this.request('session/new', params), undefined);
+    this.emitFreshFallback('qoder-fork-missing', () =>
+      L(
+        'Qoder 原生分叉失败，已新建分支会话（历史上下文不在引擎侧）',
+        'Qoder native fork failed — started a fresh branch session (history context is not engine-side)',
+      ),
+    );
   }
 
   /** `session/new` / `session/load` / `session/fork` 的结果归一。 */
@@ -713,15 +737,17 @@ export class QoderAdapter implements EngineAdapter {
         const byok = this.isByokModel(this.model || this.opts.modelId || '');
         if (queueLike || transientLike) queueEpisodeStart ??= Date.now();
         const withinQueueBudget = Date.now() - (queueEpisodeStart ?? Date.now()) < maxQueueWaitMs;
-        const canRetryQueue = (queueLike || quotaLike) && byok && queueAttempt < maxQueueRetries && withinQueueBudget;
+        const canRetryQueue = QODER_QUEUE_RETRY_IN_ADAPTER
+          && (queueLike || quotaLike) && byok
+          && queueAttempt < maxQueueRetries && withinQueueBudget;
         const canRetryTransient = !queueLike && !quotaLike && transientLike && byok && transientAttempt < maxTransientRetries;
         if (canRetryQueue || canRetryTransient) {
           if (canRetryQueue) queueAttempt += 1;
           else transientAttempt += 1;
           this.queueAttempt = queueAttempt;
-          // 排队/瞬时故障期间暂停回合看门狗：hub 的 SSE 心跳不会产生 ACP
-          // session/update，30 分钟看门狗会把正常排队误判成僵死。
-          this.pauseWatchdog();
+          // 2026-11-11：不再 pauseWatchdog()。原实现只 pause 从不 resume
+          // （resume 仅在权限应答里调用），第一次重试就让它对本回合永久失效。
+          // 队列类错误已不在适配器内重试，剩下的瞬时重试 < 30 分钟看门狗窗。
           this.emit({
             type: 'system.notice',
             turnId: this.turnId,
@@ -754,10 +780,15 @@ export class QoderAdapter implements EngineAdapter {
                   `上游排队超过 ${budgetMin} 分钟仍无容量；可稍后重试或换模型`,
                   `Upstream stayed queued for more than ${budgetMin} minutes; retry later or switch models.`,
                 )
-              : L(
-                  `上游排队重试 ${queueAttempt} 次仍未成功；可稍后手动重试`,
-                  `Upstream queue did not clear after ${queueAttempt} automatic retries; retry manually later.`,
-                ),
+              : queueAttempt > 0
+                ? L(
+                    `上游排队重试 ${queueAttempt} 次仍未成功；可稍后手动重试`,
+                    `Upstream queue did not clear after ${queueAttempt} automatic retries; retry manually later.`,
+                  )
+                : L(
+                    '上游排队未放行（网关已等到本次上限）；可稍后手动重试或换模型',
+                    'Upstream queue never released within this attempt; retry later or switch models.',
+                  ),
             code: 'qoder-upstream-queue',
             transient: false,
             raw: normalizeErrorRaw(raw),
@@ -944,10 +975,15 @@ export class QoderAdapter implements EngineAdapter {
 
   async dispose(): Promise<void> {
     if (this.disposed) return;
+    // 先按取消结清在途回合（与 antigravity/dsh/omp/kimi 的 dispose 同口径）：
+    // rehome 在 retire 窗口内仍会正常广播这条终态（契约 210），换目录/合流不会
+    // 让旧回合无终态悬挂；close 路径由 SessionManager 的事件世代闸门丢弃。
+    if (this.turnActive) this.finishTurn('cancelled');
     this.disposed = true;
     this.clearQueueNotice();
     this.turnWatchdog.disarm();
     this.cancelPendingPermissions();
+    this.toolCards.clear();
     await this.channel?.dispose();
     this.channel = undefined;
     this.emit({ type: 'session.status', status: 'closed', detail: 'engine-exited' });
@@ -995,44 +1031,23 @@ export class QoderAdapter implements EngineAdapter {
   }
 
   private handleUpdate(update: Record<string, unknown>): void {
-    const kind = str(update.sessionUpdate);
-    switch (kind) {
-      case 'agent_message_chunk': {
-        this.clearQueueNotice();
-        const text = textOf(update.content);
-        if (text) this.pushAgentText(text);
-        return;
-      }
-      case 'agent_thought_chunk': {
-        this.clearQueueNotice();
-        const text = textOf(update.content);
-        if (text) this.emit({ type: 'thinking.delta', turnId: this.turnId, text });
-        return;
-      }
-      case 'user_message_chunk':
-        return; // 本端已在发送侧落库，不回显引擎回声
-      case 'tool_call':
-        this.clearQueueNotice();
-        this.upsertTool(update, false);
-        return;
-      case 'tool_call_update':
-        this.clearQueueNotice();
-        this.upsertTool(update, true);
-        return;
-      case 'plan': {
-        this.clearQueueNotice();
-        const entries = planEntries(update.entries);
+    dispatchAcpSessionUpdate(update, {
+      // qoder 既有口径：只认 {type:'text'}，不把 resource 正文灌进消息流。
+      textOnlyBlocks: true,
+      // 内容类帧一到达就停掉 BYOK 排队公告计时器（空 chunk / 无 used+size 的 usage 也算）。
+      onActivity: () => this.clearQueueNotice(),
+      onAgentText: (text) => this.pushAgentText(text),
+      onAgentThought: (text) => this.emit({ type: 'thinking.delta', turnId: this.turnId, text }),
+      onToolCall: (frame, isUpdate) => this.upsertTool(frame, isUpdate),
+      onPlan: (entries) => {
         if (entries.length) this.emit({ type: 'plan.update', turnId: this.turnId, entries });
-        return;
-      }
-      case 'available_commands_update': {
-        const commands = commandCatalog(update);
+      },
+      onCommands: (commands) => {
         this.emit({ type: 'commands.update', commands });
         this.markCommandsReady?.();
-        return;
-      }
-      case 'current_mode_update': {
-        const id = str(update.currentModeId);
+      },
+      onCurrentMode: (frame) => {
+        const id = str(frame.currentModeId);
         if (id) {
           this.currentModeId = id;
           if (id === this.planModeId()) {
@@ -1044,33 +1059,27 @@ export class QoderAdapter implements EngineAdapter {
           }
         }
         this.announceModes();
-        return;
-      }
-      case 'config_option_update': {
-        this.configOptions = parseConfigOptions(update.configOptions);
+      },
+      onConfigOptions: (raw) => {
+        this.configOptions = parseConfigOptions(raw);
         const modelOpt = this.modelOption();
         if (modelOpt && typeof modelOpt.currentValue === 'string' && modelOpt.currentValue) {
           this.model = modelOpt.currentValue;
         }
         this.announceModels();
         this.announceThinking();
-        return;
-      }
-      case 'usage_update': {
-        this.clearQueueNotice();
-        const u = usageUpdate(update);
-        if (!u) return;
-        this.contextUsed = u.used;
-        if (u.size > 0) this.contextSize = u.size;
-        if (u.costUsd !== undefined) this.costUsd = u.costUsd;
+      },
+      onUsage: (usage) => {
+        this.contextUsed = usage.used;
+        if (usage.size > 0) this.contextSize = usage.size;
+        if (usage.costUsd !== undefined) this.costUsd = usage.costUsd;
         this.emitUsageUpdate();
-        return;
-      }
-      case 'session_info_update':
-        return;
-      default:
-        compatAudit.record('qoder', 'unknown-event', `session-update:${kind ?? 'missing'}`, update);
-    }
+      },
+      // ACP 的 session_info_update 对 qoder 不投标题（既有行为：静默忽略）。
+      onSessionInfo: () => undefined,
+      onUnknown: (kind, frame) =>
+        compatAudit.record('qoder', 'unknown-event', `session-update:${kind ?? 'missing'}`, frame),
+    });
   }
 
   private emitUsageUpdate(): void {
@@ -1124,16 +1133,35 @@ export class QoderAdapter implements EngineAdapter {
       if (entries.length) this.emit({ type: 'plan.update', turnId: this.turnId, entries });
     }
 
+    // 终态 = 只能 merge：开卡结构（command/diff/taskPrompt）由 registry 逐键保留，
+    // 终态帧只声明本帧新增字段也不会丢（`upsertTool` 的整卡重算只负责渲染，不负责保活）。
+    const toolName = str(update.name) ?? str(update.title);
+    const locations = toolLocations(update);
+    const patch: ToolCardPatch = {
+      ...(toolName === undefined ? {} : { toolName }),
+      title,
+      ...(kind === undefined ? {} : { toolKind: subagent ? 'task' : kind }),
+      ...(status === undefined ? {} : { status }),
+      ...(content === undefined ? {} : { content }),
+      ...(locations === undefined ? {} : { locations }),
+    };
+    const existing = this.toolCards.get(id);
+    const terminal = status === 'completed' || status === 'failed' || status === 'canceled';
+    const state: ToolCardState = terminal
+      ? existing === undefined
+        ? this.toolCards.openAndSettle(id, this.turnId, { ...patch, status })
+        : this.toolCards.settle(id, existing.turnId, { ...patch, status })
+      : this.toolCards.upsert(id, existing?.turnId ?? this.turnId, patch);
     const card = buildToolCard(
       {
         turnId: this.turnId,
         toolCallId: id,
-        toolName: str(update.name) ?? str(update.title),
-        title,
-        toolKind: subagent ? 'task' : kind,
-        status,
-        ...(content ? { content } : {}),
-        ...(toolLocations(update) ? { locations: toolLocations(update) } : {}),
+        ...(state.toolName === undefined ? {} : { toolName: state.toolName }),
+        ...(state.title === undefined ? {} : { title: state.title }),
+        ...(state.toolKind === undefined ? {} : { toolKind: state.toolKind }),
+        status: state.status,
+        ...(state.content === undefined ? {} : { content: state.content }),
+        ...(state.locations === undefined ? {} : { locations: state.locations }),
       },
       { cwd: this.opts.cwd, settled: this.settledTools, cleanTitle: 'execute-only' },
     );
@@ -1182,7 +1210,7 @@ export class QoderAdapter implements EngineAdapter {
     this.clearQueueNotice();
     const params = isRecord(msg.params) ? msg.params : {};
     const toolCall = isRecord(params.toolCall) ? params.toolCall : {};
-    const options = permissionOptions(params.options);
+    const options = acpPermissionOptions(params.options);
     const requestId = String(msg.id);
     const toolCallId = str(toolCall.toolCallId);
     const title = str(toolCall.title) ?? str(toolCall.name) ?? L('需要授权', 'Permission required');
@@ -1192,27 +1220,28 @@ export class QoderAdapter implements EngineAdapter {
       planText ??
       (rawInput ? str(rawInput.command) ?? str(rawInput.description) : undefined) ??
       str(toolCall.contentText);
-
-    // 回合已收尾（引擎迟到的审批请求）：没有承载它的回合，直接 cancelled，
-    // 不建一张无人能结算的卡。
-    if (!this.turnActive) {
-      this.channel?.respond(msg.id, { outcome: { outcome: 'cancelled' } });
-      compatAudit.record('qoder', 'protocol-mismatch', 'permission request outside turn', title);
-      return;
-    }
-
-    // 无人值守（赛马）：自动选第一个 allow_*，不弹卡、不等用户（防死锁）。
-    if (this.opts.unattended) {
-      const allow = options.find((o) => o.kind.startsWith('allow')) ?? options[0];
-      this.channel?.respond(msg.id, {
-        outcome: allow ? { outcome: 'selected', optionId: allow.optionId } : { outcome: 'cancelled' },
-      });
-      log.info('engine.qoder', 'permission auto-approved (unattended)', { title, option: allow?.optionId });
-      return;
-    }
-
-    if (options.length === 0) {
-      // 没有可选项就无法授权：回 cancelled（不伪造 allow），并留痕。
+    const decision = planAcpPermission({
+      requestId,
+      options,
+      title,
+      ...(body !== undefined ? { body } : {}),
+      ...(planText !== undefined ? { planText } : {}),
+      ...(toolCallId ? { toolCallId } : {}),
+      turnActive: this.turnActive,
+      autoApprove: this.opts.unattended === true,
+    });
+    if (decision.action === 'cancel') {
+      // 回合已收尾 / 无选项：没有承载它的回合，直接 cancelled，不建无人能结算的卡。
+      if (decision.reason === 'outside-turn') {
+        this.channel?.respond(msg.id, { outcome: { outcome: 'cancelled' } });
+        compatAudit.record('qoder', 'protocol-mismatch', 'permission request outside turn', title);
+        return;
+      }
+      if (decision.reason === 'auto-no-allow') {
+        this.channel?.respond(msg.id, { outcome: { outcome: 'cancelled' } });
+        log.info('engine.qoder', 'permission auto-approved (unattended)', { title, option: undefined });
+        return;
+      }
       this.channel?.respond(msg.id, { outcome: { outcome: 'cancelled' } });
       compatAudit.record('qoder', 'protocol-mismatch', 'permission request without options', title);
       this.emit({
@@ -1222,24 +1251,28 @@ export class QoderAdapter implements EngineAdapter {
       });
       return;
     }
-
-    this.pendingPermissions.set(requestId, {
+    if (decision.action === 'auto') {
+      this.channel?.respond(msg.id, { outcome: { outcome: 'selected', optionId: decision.optionId } });
+      log.info('engine.qoder', 'permission auto-approved (unattended)', { title, option: decision.optionId });
+      return;
+    }
+    this.pendingPermissions.set(decision.requestId, {
       jsonRpcId: msg.id,
-      requestId,
-      options,
+      requestId: decision.requestId,
+      options: decision.options,
       isQuestion: false,
     });
     this.pauseWatchdog();
     this.emit({
       type: 'permission.request',
       turnId: this.turnId,
-      requestId,
+      requestId: decision.requestId,
       isQuestion: false,
-      title,
-      ...(body ? { body } : {}),
-      ...(toolCallId ? { toolCallId } : {}),
-      ...(planText ? { planReview: true } : {}),
-      options,
+      title: decision.title,
+      ...(decision.planText ?? decision.body ? { body: decision.planText ?? decision.body } : {}),
+      ...(decision.toolCallId ? { toolCallId: decision.toolCallId } : {}),
+      ...(decision.planText ? { planReview: true } : {}),
+      options: decision.options,
     });
   }
 
@@ -1292,6 +1325,8 @@ export class QoderAdapter implements EngineAdapter {
     this.turnUsage.reset();
     this.settledTools.clear();
     this.toolArgs.clear();
+    // 新回合起点：主工具卡状态机只服务本回合（跨回合迟到终态走 openAndSettle 兜底）。
+    this.toolCards.clear();
     this.planTextByTool.clear();
     this.emit({ type: 'turn.started', turnId: this.turnId });
     this.emit({ type: 'session.status', status: 'running' });
@@ -1573,12 +1608,6 @@ function cliPermissionMode(planActive: boolean, mode: PermissionMode): string {
   if (mode === 'yolo') return 'bypass_permissions';
   if (mode === 'auto') return 'auto';
   return 'default';
-}
-
-function textOf(content: unknown): string | undefined {
-  if (!isRecord(content)) return undefined;
-  if (content.type === 'text') return str(content.text);
-  return undefined;
 }
 
 function permissionForModeId(id: string): PermissionMode | undefined {

@@ -20,8 +20,10 @@
  * 打包会直接掏空正在运行的应用目录。
  *
  * 打包前检查闸口（默认开启，两档）：
- *   1. 通用档：npm run typecheck（类型 + 五道静态守卫）+ test/packGate.smoke.test.ts
- *      （测试基建自检，秒级）。**每个 dist 入口都跑。**
+ *   1. 通用档：类型 + 静态守卫 + test/packGate.smoke.test.ts（测试基建自检，秒级）。**每个 dist 入口都跑**，
+ *      但严重度分级：发布态入口整条 `npm run typecheck` 阻断；pack:dir 只让「产物正确性」项阻断
+ *      （产品代码 tsc + hooks-guard），治理/棘轮守卫与 tests 类型检查降为告警（见 packDirTypecheck）；
+ *      tsc 报错**全部落在测试文件**时也降为告警（测试不进产物，判据见 packdir-typecheck-tier.mjs）。
  *   2. 全量档：npm test（~640 文件 / 12 分钟）。默认**只**在发布态入口
  *      （dist / dist:win / dist:installer / dist:portable）跑；pack:dir 是开发自测
  *      产物，默认免全量，要跑加 --full-test。
@@ -54,6 +56,7 @@ import { fileURLToPath } from 'node:url';
 import { applyCiPolicyForProcess } from './ci-guard.mjs';
 import { appOutDirFrom, assertOutputDirFree } from './lock-guard.mjs';
 import { collectMobileStaleness } from './mobile-guard.mjs';
+import { classifyTypecheckFailure } from './packdir-typecheck-tier.mjs';
 import { DEFAULT_PACK_TARGET, resolvePackTarget, resolveProfile } from './pack-target.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -190,17 +193,184 @@ function needsFullTest() {
   return FULL_TEST || RELEASE_ENTRY;
 }
 
-function runNpmScript(label, script) {
+/** 产物 TS 由产品代码 tsc 守住；tests 不进产物，pack:dir 里只告警。 */
+const PACK_DIR_ADVISORY_SCRIPTS = new Set(['typecheck:tests']);
+/**
+ * `typecheck:web` 链上在 pack:dir 仍阻断的段：tsc 本体 + hooks-guard（条件调用 Hook → React #310
+ * 整树黑屏，产物直接不可用）。其余守卫（契约绑定 / 基线棘轮 / 复用 / UI 约定 / 依赖方向……）
+ * 管的是「仓库治理」而非「产物能否运行」—— 2026-11-06 实测：并行会话与文档会话（doc skill
+ * 只许写 docs/，追加契约后补不了绑定）各自收尾后，contract-verify 等治理门禁在整合态频繁变红，
+ * 让 pack:dir 几乎每次都被与产物无关的信号挡住。新增守卫默认落入告警档。
+ *
+ * 同理，tsc 本体仍阻断，但**报错全部落在测试文件**时降为告警（2026-11-10 实测：并行会话新加的
+ * mobile 测试漏写参数类型 → TS7006 把 pack:dir 整条挡住，而测试不进产物、vitest 照常运行）。
+ * 判据与自检见 `scripts/packdir-typecheck-tier.mjs`；发布态入口仍跑整条 typecheck，一条都不降。
+ */
+const PACK_DIR_BLOCKING_WEB_SEGMENTS = [/^tsc\s/u, /^node scripts\/hooks-guard\.mjs$/u];
+
+/** 把 `a && b && c` 拆成段；只接受 `&&` 串联（其余 shell 语法无法逐段执行，直接报错）。 */
+function splitChain(name, command) {
+  if (typeof command !== 'string') throw new Error(`package.json 缺少 scripts["${name}"]`);
+  const segments = command.split('&&').map((s) => s.trim()).filter(Boolean);
+  for (const segment of segments) {
+    if (/[|;&<>`$]/u.test(segment)) throw new Error(`scripts["${name}"] 段含无法逐段执行的 shell 语法：${segment}`);
+  }
+  return segments;
+}
+
+/** 执行 typecheck:web 的一段（只认 `tsc …` 与 `node <script> …`，不依赖 shell / PATH）。 */
+function runChainSegment(segment) {
+  const [head, ...args] = segment.split(/\s+/u);
+  if (head === 'tsc') return run('typecheck:web › tsc', 'node_modules/typescript/bin/tsc', args);
+  if (head === 'node' && args.length) return run(`typecheck:web › ${args[0]}`, args[0], args.slice(1));
+  throw new Error(`typecheck:web 段无法识别（只支持 tsc / node）：${segment}`);
+}
+
+/** 命令行摘要（日志用）：npm CLI 显示成 `npm run …`，其余 node 入口显示成 `node …`。 */
+function describeCommand(command, args) {
+  if (command !== process.execPath) return `${command} ${args.join(' ')}`;
+  const [first, ...rest] = args;
+  if (typeof first === 'string' && /npm-cli\.js$/iu.test(first)) return `npm ${rest.join(' ')}`;
+  return `node ${args.join(' ')}`;
+}
+
+/** npm 子进程的统一命令行（runNpmScript 与捕获式变体共用，避免两套环境策略）。 */
+function npmCommandFor(script) {
   const npmCli =
     typeof process.env.npm_execpath === 'string' && /npm-cli\.js$/iu.test(process.env.npm_execpath)
       ? process.env.npm_execpath
       : null;
+  return npmCli
+    ? { command: process.execPath, args: [npmCli, 'run', script], shell: false }
+    : { command: 'npm', args: ['run', script], shell: process.platform === 'win32' };
+}
+
+/**
+ * 捕获式执行：类型检查台阶失败时要按「报错落在哪个文件」分级，必须拿到完整输出再判定，
+ * 故这里不直连 stdio。成功时 tsc 本来就没有输出；失败时由调用方原样回显（日志不比流式少）。
+ */
+function runCaptured(label, command, args, { shell = false } = {}) {
+  console.log(`\n[dist] ${label}: ${describeCommand(command, args)}`);
+  return new Promise((resolveRun) => {
+    const child = spawn(command, args, {
+      cwd: ROOT,
+      env: buildEnv(),
+      shell,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let output = '';
+    const collect = (chunk) => {
+      output += String(chunk);
+    };
+    child.stdout?.on('data', collect);
+    child.stderr?.on('data', collect);
+    child.on('error', (error) => resolveRun({ code: null, signal: null, output: `${output}${error.message}\n` }));
+    child.on('exit', (code, signal) => resolveRun({ code, signal, output }));
+  });
+}
+
+/** 回显捕获输出（保持失败日志完整）。 */
+function echoCaptured(output) {
+  if (output) process.stdout.write(output.endsWith('\n') ? output : `${output}\n`);
+}
+
+/**
+ * 跑一次类型检查台阶并分级：非零退出时，只有**全部** `error TS####` 都落在测试文件里才降级
+ * （测试不进产物；判据与自检见 `packdir-typecheck-tier.mjs`）。返回 true = 已降级为告警。
+ * 产品代码 / 配置文件 / 无定位的全局报错照旧抛出阻断 —— 那才说明产物可能坏。
+ */
+async function runTypecheckTiered(label, start) {
+  const result = await start();
+  if (result.code === 0) return false;
+  echoCaptured(result.output);
+  const verdict = classifyTypecheckFailure(result.output);
+  if (verdict.testOnly) {
+    console.warn(
+      `[dist] ${label} 报错仅落在测试文件（${verdict.testErrors.length} 条）——测试不进产物，` +
+        'pack:dir 降为告警；发布入口 npm run dist 仍整条阻断',
+    );
+    return true;
+  }
+  throw new Error(`${label} failed (code=${result.code ?? 'null'}, signal=${result.signal ?? 'none'})`);
+}
+
+/** typecheck:web 的一段 + 分级：tsc 走分级；其余守卫（hooks-guard）原样阻断。 */
+async function runChainSegmentTiered(segment) {
+  const [head, ...args] = segment.split(/\s+/u);
+  if (head !== 'tsc') {
+    await runChainSegment(segment);
+    return false;
+  }
+  return runTypecheckTiered('typecheck:web › tsc', () =>
+    runCaptured('typecheck:web › tsc', process.execPath, [
+      resolve(ROOT, 'node_modules/typescript/bin/tsc'),
+      ...args,
+    ]),
+  );
+}
+
+/** `npm run <script>` + 分级（typecheck:node / typecheck:mobile 的产品 tsc 走同一条命令）。 */
+function runNpmScriptTiered(script) {
+  const { command, args, shell } = npmCommandFor(script);
+  return runTypecheckTiered(`打包前类型检查: npm run ${script}`, () =>
+    runCaptured('打包前类型检查', command, args, { shell }),
+  );
+}
+
+/**
+ * pack:dir 的分级类型检查：按 package.json 的 `typecheck` / `typecheck:web` 逐段派生（不另抄守卫名单），
+ * 阻断项失败即抛；告警项失败只收集，返回失败段列表供收尾醒目打印。
+ */
+async function packDirTypecheck() {
+  const scripts = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).scripts ?? {};
+  const advisoryFailures = [];
+  for (const step of splitChain('typecheck', scripts.typecheck)) {
+    const script = /^npm run (\S+)$/u.exec(step)?.[1];
+    if (!script) throw new Error(`scripts["typecheck"] 段无法识别（只支持 npm run <script>）：${step}`);
+    if (script === 'typecheck:web') {
+      for (const segment of splitChain(script, scripts[script])) {
+        if (PACK_DIR_BLOCKING_WEB_SEGMENTS.some((re) => re.test(segment))) {
+          if (await runChainSegmentTiered(segment)) {
+            advisoryFailures.push(`${script} › ${segment.split(/\s+/u)[0]}（仅测试文件类型错误）`);
+          }
+          continue;
+        }
+        try {
+          await runChainSegment(segment);
+        } catch {
+          advisoryFailures.push(segment);
+        }
+      }
+    } else if (PACK_DIR_ADVISORY_SCRIPTS.has(script)) {
+      try {
+        await runNpmScript('打包前类型检查（告警档）', script);
+      } catch {
+        advisoryFailures.push(`npm run ${script}`);
+      }
+    } else if (await runNpmScriptTiered(script)) {
+      advisoryFailures.push(`npm run ${script}（仅测试文件类型错误）`);
+    }
+  }
+  return advisoryFailures;
+}
+
+function reportAdvisoryFailures(failures) {
+  if (!failures.length) return;
+  console.warn(
+    '\n[dist] !! pack:dir 告警档未通过（不影响产物运行，已照常继续；发布入口 npm run dist 会阻断）：\n' +
+      failures.map((f) => `  - ${f}`).join('\n') +
+      '\n  复跑整条链：npm run typecheck',
+  );
+}
+
+function runNpmScript(label, script) {
+  const { command, args, shell } = npmCommandFor(script);
   console.log(`\n[dist] ${label}: npm run ${script}`);
   return new Promise((resolveRun, rejectRun) => {
-    const child = spawn(npmCli ? process.execPath : 'npm', npmCli ? [npmCli, 'run', script] : ['run', script], {
+    const child = spawn(command, args, {
       cwd: ROOT,
       // 非 npm_execpath 分支在 Windows 上需要 shell 才能解析 npm.cmd。
-      shell: npmCli ? false : process.platform === 'win32',
+      shell,
       env: buildEnv(),
       stdio: 'inherit',
     });
@@ -426,6 +596,8 @@ function verifyArtifact() {
   throw new Error(`产物不完整（${outDir}：${detail}）——多半是上一次打包被中断留下的半拷贝目录。请重跑 ${rerun}`);
 }
 
+/** pack:dir 告警档失败段：前置检查后打印一次，产物完成后再打印一次（防被构建日志冲掉）。 */
+let advisoryFailures = [];
 try {
   console.log(`\n[dist] 目标平台：${TARGET.label}（配置 ${TARGET.configFile}，产物目录 ${TARGET.appOutDirName}）`);
   // 占用闸口第一道：排在**所有耗时前置检查之前** —— 本仓常态就是「应用正从产物目录运行」，
@@ -442,7 +614,12 @@ try {
   if (SKIP_CHECKS) {
     console.warn('\n[dist] !! 已跳过打包前检查（--skip-checks / DIST_SKIP_CHECKS=1）：产物未经类型与测试验证');
   } else {
-    await runNpmScript('打包前类型检查（含五道静态守卫）', 'typecheck');
+    if (RELEASE_ENTRY) {
+      await runNpmScript('打包前类型检查（含静态守卫，全部阻断）', 'typecheck');
+    } else {
+      advisoryFailures = await packDirTypecheck();
+      reportAdvisoryFailures(advisoryFailures);
+    }
     // 通用档：测试基建自检（秒级）。历史事故：Composer.goalRounds 用例全绿但
     // unhandled error 把退出码打成 1，让 pack:dir 每次必挂且极难定位。
     await run('打包前测试基建自检', VITEST_BIN, ['run', 'test/packGate.smoke.test.ts']);
@@ -486,6 +663,7 @@ try {
   // 冒充成功产物流出去）。
   verifyArtifact();
   console.log('\n[dist] done');
+  reportAdvisoryFailures(advisoryFailures);
 } catch (error) {
   console.error(`\n[dist] ${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 1;

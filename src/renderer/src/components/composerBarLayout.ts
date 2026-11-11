@@ -342,8 +342,8 @@ export function useComposerBarLayout(
 
   const { current, available } = modelPickerFallback({
     engine: meta?.engine,
-    current: ui?.models.current || meta?.modelId || '',
-    runtimeAvailable: ui?.models.available ?? [],
+    current: ui?.models?.current || meta?.modelId || '',
+    runtimeAvailable: ui?.models?.available ?? [],
     codexSlugs: catalog.map((c) => c.slug),
     ompCatalog,
     opencodeCatalog: ocCatalog,
@@ -360,7 +360,7 @@ export function useComposerBarLayout(
         opencodeCatalog: ocCatalog,
         dshCatalog,
         piModels,
-        kimiCatalog: ui?.models.catalog,
+        kimiCatalog: ui?.models?.catalog,
         kimiModels,
         claudeLabels,
         lang,
@@ -373,7 +373,7 @@ export function useComposerBarLayout(
     override: overrideEffort,
     activeModel: activeModelId,
     kimiModels,
-    kimiCatalog: ui?.models.catalog,
+    kimiCatalog: ui?.models?.catalog,
     codexCatalog: catalog,
     codexDefaultEffort: cfgDefaultEffort,
     opencodeCatalog: ocCatalog,

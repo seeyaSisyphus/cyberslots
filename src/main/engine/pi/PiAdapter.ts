@@ -34,6 +34,11 @@ import { compatAudit } from '../compatAudit';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { readCommandBody, skillReadInstruction, substituteArgs } from '../../slash/slashService';
 import { buildToolCard, SettledTools } from '../toolCard';
+import { ToolCardRegistry, type ToolCardPatch } from '../lifecycle/toolCardRegistry';
+import {
+  QuestionRegistry,
+  type QuestionSettleReason,
+} from '../lifecycle/questionRegistry';
 import { TurnUsageAccumulator, bucketsToBreakdown, diffBreakdown } from '../turnUsage';
 import { TurnWatchdog } from '../turnWatchdog';
 import { readInlineImageCapped } from '../imageCap';
@@ -157,11 +162,20 @@ export class PiAdapter implements EngineAdapter {
   private spontaneous = false;
   private readonly toolArgs = new Map<string, Record<string, unknown>>();
   private readonly settledTools = new SettledTools();
+  /** 主工具卡状态机（内核件 `lifecycle/toolCardRegistry`）：开卡 upsert、终态只能 settle。
+   *  pi 的终态帧是**补丁语义**（只带 status + 结果正文），开卡结构由渲染层折叠保活；
+   *  registry 在这里保证「终态之后迟到的开卡/进度帧」不会把状态打回进行中，并为后续
+   *  迁移保留结构合并能力（事件帧形状不变，expected 不变）。 */
+  private readonly toolCards = new ToolCardRegistry();
   private readonly toolProgressAt = new Map<string, number>();
   private streamText = '';
   private streamThinking = '';
   private streamUsage: ReturnType<typeof bucketsToBreakdown> | undefined;
   private readonly pendingUi = new Map<string, PiPendingUi>();
+  /** 提问卡状态机（内核件 `lifecycle/questionRegistry`）：开卡 / 作答 / 收卡唯一真源。
+   *  pi 的扩展 UI 是**单对话框**，应答同步回写引擎、没有「按账重建整卡」的出口，
+   *  故事件帧形状不变；registry 保证终态出口不擦答案、迟到作答幂等丢弃。 */
+  private readonly questions = new QuestionRegistry();
   private readonly turnWatchdog: TurnWatchdog;
   /** 本回合是否已提示过「正文对不上」（一次/回合，防刷屏）。 */
   private streamRepairNoticed = false;
@@ -198,6 +212,7 @@ export class PiAdapter implements EngineAdapter {
 
   async start(): Promise<{ engineSessionId: string }> {
     if (this.started) return { engineSessionId: this.engineSessionId };
+    this.toolCards.clear();
     this.emit({ type: 'session.status', status: 'starting' });
 
     const probe = this.opts.probeVersion ?? probePiVersion;
@@ -482,6 +497,17 @@ export class PiAdapter implements EngineAdapter {
     // 只用于「有没有正文」与 confirm 的肯定词识别；回喂值一律用原文。
     const noteHasText = rawNote.trim().length > 0;
     const option = Array.isArray(optionId) ? optionId[0] : optionId;
+    // 作答回带单一真源：先落账、再由账收卡（settle 永不擦答案）。空作答 = 取消
+    //（Pi 对 select/input/editor 的取消语义），不落空答案，避免被结算成「显式跳过」。
+    const selected = Array.isArray(optionId) ? optionId : option ? [option] : [];
+    const hasAnswer = selected.length > 0 || noteHasText;
+    if (hasAnswer) {
+      this.questions.answer(requestId, {
+        selected,
+        ...(noteHasText ? { custom: rawNote } : {}),
+      });
+    }
+    this.questions.settle(requestId, hasAnswer ? 'answered' : 'cancelled');
     let response: PiExtensionUIResponse;
     if (pending.method === 'confirm') {
       const value = noteHasText
@@ -759,9 +785,10 @@ export class PiAdapter implements EngineAdapter {
     this.turnWatchdog.disarm();
     const channel = this.channel;
     this.channel = undefined;
-    this.settlePendingUi();
+    this.settlePendingUi('dispose');
     this.pauseReasons.clear();
     this.clearRetryTimer();
+    this.toolCards.clear();
     // 未完成回合的账必须收尾（红线 2：终态减记）。
     this.failTurn(new Error('pi adapter disposed'));
     if (channel) await channel.dispose();
@@ -948,8 +975,10 @@ export class PiAdapter implements EngineAdapter {
     this.streamRepairNoticed = false;
     this.summarizationRetrySeen.clear();
     this.settledTools.clear();
-    // 新回合起点自愈：上一代/上一回合若留下挂起 UI 或暂停原因，先结算清空。
-    this.settlePendingUi();
+    this.toolCards.clear();
+    // 新回合起点自愈：上一代/上一回合若留下挂起 UI 或暂停原因，先结算清空
+    //（上一代属于被放弃的回合 → cancel，不是本轮 turn-end）。
+    this.settlePendingUi('cancel');
     this.clearPauseReasons();
     this.toolArgs.clear();
     this.toolProgressAt.clear();
@@ -1072,7 +1101,7 @@ export class PiAdapter implements EngineAdapter {
     this.disposed = true;
     this.turnWatchdog.disarm();
     this.clearRetryTimer();
-    this.settlePendingUi();
+    this.settlePendingUi('cancel');
     this.pauseReasons.clear();
     const channel = this.channel;
     this.channel = undefined;
@@ -1114,7 +1143,10 @@ export class PiAdapter implements EngineAdapter {
    * 永远等不到 `pendingUi.size===0`，看门狗从此永久暂停。故这里逐条清 timer +
    * `permission.resolved`，再释放 UI 原因。
    */
-  private settlePendingUi(): void {
+  private settlePendingUi(reason: QuestionSettleReason = 'turn-end'): void {
+    // 提问账先按出口原因收口：turn-end/error → 未答落 skipped，cancel/dispose →
+    // cancelled；已答卡按答案结算为 answered（答案不因终态出口丢失）。
+    this.questions.settleOpen(reason);
     if (this.pendingUi.size === 0) return;
     for (const [requestId, pending] of this.pendingUi) {
       if (pending.timer) clearTimeout(pending.timer);
@@ -1149,6 +1181,10 @@ export class PiAdapter implements EngineAdapter {
       case 'confirm':
       case 'input':
       case 'editor': {
+        // 同一 id 重发（扩展 upsert）时先撤旧计时器：否则旧 timeout 会把**新卡**
+        // 当自己的到期结算掉（卡消失却仍有 resolved），并让新计时器成为幽灵。
+        const prior = this.pendingUi.get(requestId);
+        if (prior?.timer) clearTimeout(prior.timer);
         const pending: PiPendingUi = { method: req.method, requestId, options: req.options };
         this.pendingUi.set(requestId, pending);
         // 官方语义（rpc-extension-ui.md）：带 timeout 的 dialog 到期由**引擎**以默认值
@@ -1159,6 +1195,7 @@ export class PiAdapter implements EngineAdapter {
             if (!this.pendingUi.has(requestId)) return;
             this.pendingUi.delete(requestId);
             // 本地结算：卡片落「已跳过」（引擎侧已按默认值继续）。
+            this.questions.settle(requestId, 'skipped');
             this.emit({ type: 'permission.resolved', requestId });
             if (this.pendingUi.size === 0) this.resumeWatchdog('ui');
             if (this.turnActive) {
@@ -1179,6 +1216,12 @@ export class PiAdapter implements EngineAdapter {
               : // input/editor 没有预设选项：合成「提交」按钮会在空输入时把字面量
                 // "submit" 回喂引擎。作答只走自由文本（note/prefill）。
                 [];
+        // 开卡单一真源：同一 pending 卡重发是幂等 upsert（不重置已落账作答）。
+        this.questions.open(requestId, {
+          options,
+          turnId: this.turnId,
+          ...(req.title ? { header: req.title } : {}),
+        });
         this.emit({
           type: 'permission.request',
           turnId: this.turnId,
@@ -1633,6 +1676,17 @@ export class PiAdapter implements EngineAdapter {
   private emitToolStart(id: string, name: string, args: Record<string, unknown>, parentToolCallId?: string): void {
     this.toolArgs.set(id, args);
     const kind = piToolKind(name);
+    const existing = this.toolCards.get(id);
+    this.toolCards.upsert(id, existing?.turnId ?? this.turnId, {
+      toolName: name,
+      title: piToolTitle(name, args),
+      toolKind: kind,
+      status: 'in_progress',
+      locations: piToolLocations(args),
+      ...(this.toolStartContent(kind, args) === undefined
+        ? {}
+        : { content: this.toolStartContent(kind, args) }),
+    });
     const card = buildToolCard(
       {
         turnId: this.turnId,
@@ -1676,6 +1730,8 @@ export class PiAdapter implements EngineAdapter {
     const text = piToolResultText(frame.partialResult);
     if (!text) return;
     const name = typeof frame.toolName === 'string' ? frame.toolName : '';
+    const existing = this.toolCards.get(id);
+    this.toolCards.upsert(id, existing?.turnId ?? this.turnId, { content: { text } });
     const card = buildToolCard(
       {
         turnId: this.turnId,
@@ -1701,6 +1757,7 @@ export class PiAdapter implements EngineAdapter {
     const name = typeof frame.toolName === 'string' ? frame.toolName : '';
     const isError = frame.isError === true;
     const text = piToolResultText(frame.result);
+    this.settleToolCard(id, piToolStatus(isError), text);
     const card = buildToolCard(
       {
         turnId: this.turnId,
@@ -1716,6 +1773,14 @@ export class PiAdapter implements EngineAdapter {
     this.turnWatchdog.feed();
   }
 
+  /** 终态登记：只记状态与结果正文（事件帧仍是补丁语义，形状不变）。 */
+  private settleToolCard(id: string, status: NonNullable<ToolCardPatch['status']>, text: string | undefined): void {
+    const patch: ToolCardPatch = { status, ...(text ? { content: { text } } : {}) };
+    const existing = this.toolCards.get(id);
+    if (existing === undefined) this.toolCards.openAndSettle(id, this.turnId, patch);
+    else this.toolCards.settle(id, existing.turnId, patch);
+  }
+
   private settleToolFromResult(result: unknown): void {
     if (!isRecord(result)) return;
     const id = typeof result.toolCallId === 'string' ? result.toolCallId : '';
@@ -1723,6 +1788,7 @@ export class PiAdapter implements EngineAdapter {
     this.turnWatchdog.releaseTool(id);
     const name = typeof result.toolName === 'string' ? result.toolName : '';
     const text = piToolResultText(result);
+    this.settleToolCard(id, piToolStatus(result.isError === true), text);
     const card = buildToolCard(
       {
         turnId: this.turnId,

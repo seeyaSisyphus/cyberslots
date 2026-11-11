@@ -13,7 +13,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { commandsExecuteArgs, followOpenPayload, followStreamId, normalizeEventsItem, normalizeFollowItem, normalizeSubagentMode, parseSessionProjections, parseSubagentDetail, sessionProjectionsArgs, subagentFollowOpenPayload, subagentFollowStreamId } from './protocol';
+import { assistantChunkKeyOf, commandsExecuteArgs, followOpenPayload, followStreamId, normalizeEventsItem, normalizeFollowItem, normalizeSubagentMode, parseSessionProjections, parseSubagentDetail, sessionProjectionsArgs, subagentFollowOpenPayload, subagentFollowStreamId } from './protocol';
 
 /** 构造一帧 assistant-stream（默认 chunk 形）。 */
 function chunkFrame(chunk: unknown): Record<string, unknown> {
@@ -91,13 +91,26 @@ describe('dsh protocol（0.1.3+ wire 面）', () => {
     });
   });
 
-  it('assistant-stream chunk：text/reasoning 携 attemptId，usage 走计量面', () => {
-    expect(normalizeFollowItem('ses1', chunkFrame({ type: 'text-delta', index: 0, text: 'hi' })))
-      .toEqual({ kind: 'textDelta', sessionId: 'ses1', text: 'hi', attemptId: 'a1' });
-    expect(normalizeFollowItem('ses1', chunkFrame({ type: 'reasoning-delta', index: 0, text: 'why' })))
-      .toEqual({ kind: 'thinkingDelta', sessionId: 'ses1', text: 'why', attemptId: 'a1' });
-    expect(normalizeFollowItem('ses1', chunkFrame({ type: 'usage', usage: { inputTokens: 10, outputTokens: 2, cacheReadTokens: 3 } })))
-      .toEqual({ kind: 'usage', sessionId: 'ses1', usage: { input: 10, output: 2, cacheRead: 3, cacheWrite: 0, reasoning: 0 } });
+  it('assistant-stream chunk：text/reasoning 携 attemptId + 旁路去重键，usage 走计量面', () => {
+    const text = normalizeFollowItem('ses1', chunkFrame({ type: 'text-delta', index: 0, text: 'hi' }));
+    expect(text).toEqual({ kind: 'textDelta', sessionId: 'ses1', text: 'hi', attemptId: 'a1' });
+    expect(assistantChunkKeyOf(text!)).toBe('a1\u00002\u00000\u00001');
+
+    const thinking = normalizeFollowItem('ses1', chunkFrame({ type: 'reasoning-delta', index: 0, text: 'why' }));
+    expect(thinking).toEqual({ kind: 'thinkingDelta', sessionId: 'ses1', text: 'why', attemptId: 'a1' });
+    expect(assistantChunkKeyOf(thinking!)).toBe('a1\u00002\u00000\u00001');
+
+    const usage = normalizeFollowItem('ses1', chunkFrame({ type: 'usage', usage: { inputTokens: 10, outputTokens: 2, cacheReadTokens: 3 } }));
+    expect(usage).toEqual({ kind: 'usage', sessionId: 'ses1', usage: { input: 10, output: 2, cacheRead: 3, cacheWrite: 0, reasoning: 0 } });
+    expect(assistantChunkKeyOf(usage!)).toBe('a1\u00002\u00000\u00001');
+
+    // 旧版/畸形帧缺 revision/index/time：不去重（宁可重复也不吞合法新内容）。
+    const unkeyed = normalizeFollowItem('ses1', {
+      type: 'assistant-stream',
+      frame: { type: 'chunk', attemptId: 'a1', chunk: { type: 'text-delta', text: 'hi' } },
+    });
+    expect(unkeyed).toEqual({ kind: 'textDelta', sessionId: 'ses1', text: 'hi', attemptId: 'a1' });
+    expect(assistantChunkKeyOf(unkeyed!)).toBeUndefined();
     expect(normalizeFollowItem('ses1', chunkFrame({ type: 'block-start', index: 0, blockType: 'text' }))).toBeNull();
   });
 

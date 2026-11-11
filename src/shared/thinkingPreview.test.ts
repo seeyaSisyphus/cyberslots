@@ -104,3 +104,10 @@ describe('thinkingPreview · 结算后：思考结束后无需在行外展示预
     expect(thinkingPreview(text, false)).toBe('');
   });
 });
+
+describe('空白正文边界', () => {
+  it('全空白（含空行）→ 空预览', () => {
+    expect(thinkingPreview('\n\n   \n', true)).toBe('');
+    expect(thinkingPreview('', false)).toBe('');
+  });
+});

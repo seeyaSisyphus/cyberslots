@@ -1093,7 +1093,7 @@ export type PermissionOptionViewLite = PermissionOptionViewFull;
  *  **不含任何绝对路径**；`worktree` 只给相对名）。字段与桌面逐项对齐，
  *  `check-reuse.mjs` 的 R3 parity 会校验两侧声明一致。 */
 export interface RemoteTowerSnapshot {
-  status: 'ok' | 'not-initialized' | 'owned-by-other-session' | 'version-mismatch' | 'malformed' | 'unreadable';
+  status: 'ok' | 'not-initialized' | 'unowned-legacy' | 'owned-by-other-session' | 'version-mismatch' | 'malformed' | 'unreadable';
   base?: string;
   mode?: string;
   createdAt?: string;

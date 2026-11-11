@@ -12,8 +12,10 @@
  *   node scripts/agents-md.mjs preview   # 只读：打印契约分域结果（迁移前核对）
  *   node scripts/agents-md.mjs migrate   # 一次性：AGENTS.md → docs/agents/*.md + 索引
  *   node scripts/agents-md.mjs sync      # 由 docs/agents/*.md 重生成 INDEX.md 与 AGENTS.md 路由区
- *   node scripts/agents-md.mjs check     # 门禁（接进 typecheck）：编号唯一 / INDEX 与路由无漂移 / 引用可解析 / AGENTS.md 体积
+ *   node scripts/agents-md.mjs check     # 门禁（接进 typecheck）：编号唯一 / INDEX 与路由无漂移 / 引用可解析 / AGENTS.md 体积 / 领域文档体积预算
  *   node scripts/agents-md.mjs check --selftest   # 合成反例自检（证明 check 真会红）
+ *   node scripts/agents-md.mjs budget    # 只读：领域文档体积预算 vs 现值
+ *   node scripts/agents-md.mjs budget --update --reason <理由>   # 刷新预算（任何上涨必须有理由，写进 history）
  *   node scripts/agents-md.mjs verify-migration   # 一次性：对照 .dev 基线断言契约正文逐字节未变
  *
  * 纪律：本脚本只碰 AGENTS.md、docs/agents/、.dev/agents-split-baseline.md；不改业务代码。
@@ -27,6 +29,8 @@ const AGENTS = path.join(ROOT, 'AGENTS.md');
 const DIR = path.join(ROOT, 'docs', 'agents');
 const INDEX_FILE = path.join(DIR, 'INDEX.md');
 const BASELINE = path.join(ROOT, '.dev', 'agents-split-baseline.md');
+/** 领域文档体积预算（只减不增）：AI 改某个子系统前要读整篇领域契约，体积就是上下文税。 */
+const DOC_BUDGET = path.join(ROOT, 'scripts', 'agents-md-doc-budget.json');
 /** AGENTS.md 体积上限（字节）：取引擎建议的 32KB 的保守口径，超限即判红。 */
 const AGENTS_BUDGET_BYTES = 32000;
 const START = '<!-- agents-index:start -->';
@@ -369,6 +373,40 @@ function checkCore({ agentsText, indexText, flat, codeRefs, duplicates = [] }) {
   return errors;
 }
 
+/** 领域文档体积预算：AI 改某个子系统前要读整篇领域契约，体积就是上下文税。 */
+function readDocBudget() {
+  if (!fs.existsSync(DOC_BUDGET)) return { files: {}, history: [] };
+  return JSON.parse(read(DOC_BUDGET));
+}
+
+/** 领域文档现值（字节）。只算 DOMAINS 里登记的文件，architecture.md 不设预算。 */
+function docBytes() {
+  const m = new Map();
+  for (const d of DOMAINS) {
+    const p = path.join(DIR, d.file);
+    if (fs.existsSync(p)) m.set(d.file, Buffer.byteLength(read(p), 'utf8'));
+  }
+  return m;
+}
+
+/** 只减不增：预算里登记的每个文件都不得超出现值上限；未登记的文件本期不设预算。 */
+function checkDocBudgets(actual, budget) {
+  const errors = [];
+  for (const [file, entry] of Object.entries(budget.files ?? {})) {
+    const bytes = actual.get(file);
+    if (bytes === undefined) {
+      errors.push(`docs/agents/${file} 在体积预算里但文件不存在（基线陈旧，跑 budget --update --reason <理由>）`);
+      continue;
+    }
+    if (bytes > entry.max) {
+      errors.push(
+        `docs/agents/${file} 体积 ${bytes} > 预算 ${entry.max}（领域文档只减不增：新规则优先写成门禁/回放断言；确需增长跑 budget --update --reason <理由>）`,
+      );
+    }
+  }
+  return errors;
+}
+
 /** 一次性迁移保真：契约正文须与拆分前基线逐字节相等（不进永久门禁，见 verify-migration）。 */
 function checkFidelity(flat, baselineText) {
   const errors = [];
@@ -426,6 +464,7 @@ function cmdCheck(selftest) {
   const codeRefs = collectCodeRefs();
 
   let errors = checkCore({ agentsText, indexText, flat, codeRefs, duplicates });
+  errors = errors.concat(checkDocBudgets(docBytes(), readDocBudget()));
 
   if (selftest) errors = errors.concat(runSelftest({ agentsText, indexText, flat }));
 
@@ -471,7 +510,55 @@ function runSelftest(good) {
   redFor('体积超限', { agentsText: good.agentsText + 'x'.repeat(AGENTS_BUDGET_BYTES) }, '体积超限');
   const baseErr = checkFidelity(good.flat, '# AGENTS.md\n## 移动端无硬线\n1. **X**：y\n').filter((e) => e.includes('内容保真'));
   if (!baseErr.length) errs.push('[selftest] 基线保真未被检出');
+  const budgetErr = checkDocBudgets(new Map([['engine.md', 999]]), { files: { 'engine.md': { max: 10 } } });
+  if (!budgetErr.some((e) => e.includes('只减不增'))) errs.push('[selftest] 领域文档超预算未被检出');
+  const staleErr = checkDocBudgets(new Map(), { files: { 'engine.md': { max: 10 } } });
+  if (!staleErr.some((e) => e.includes('基线陈旧'))) errs.push('[selftest] 预算指向缺失文件未被检出');
   return errs;
+}
+
+/** 领域文档体积预算：只读清单 / --update 显式刷新（任何上涨必须带理由，留档进 history）。 */
+function cmdBudget() {
+  const actual = docBytes();
+  const budget = readDocBudget();
+  const argv = process.argv;
+  const update = argv.includes('--update');
+  const reasonIdx = argv.indexOf('--reason');
+  const reason = reasonIdx >= 0 ? argv[reasonIdx + 1] : undefined;
+  const addIdx = argv.indexOf('--add');
+  const add = addIdx >= 0 ? argv[addIdx + 1] : undefined;
+  const known = Object.keys(budget.files ?? {});
+  if (!update) {
+    const files = known.length ? known : [];
+    if (!files.length) { console.log('[agents-md] 未登记任何领域文档体积预算。'); return; }
+    for (const file of files) {
+      const bytes = actual.get(file);
+      const max = budget.files[file].max;
+      const state = bytes === undefined ? '文件缺失' : bytes > max ? `超预算 +${bytes - max}` : `余量 ${max - bytes}`;
+      console.log(`  ${file.padEnd(22)} ${String(bytes ?? '-').padStart(7)} / ${String(max).padStart(7)}  ${state}`);
+    }
+    return;
+  }
+  if (!reason) throw new Error('budget --update 必须带 --reason <理由>（预算上涨要留档，别静默放宽）');
+  if (add && !actual.has(add)) throw new Error(`--add ${add}：docs/agents/ 下没有这个文件`);
+  const at = new Date().toISOString().slice(0, 10);
+  const files = {};
+  const history = [...(budget.history ?? [])];
+  const targets = [...new Set([...known, ...(add ? [add] : [])])];
+  for (const file of targets) {
+    const bytes = actual.get(file);
+    if (bytes === undefined) continue;
+    const prev = budget.files?.[file]?.max;
+    files[file] = { max: bytes, updatedAt: at, reason };
+    if (bytes !== prev) history.push({ at, file, from: prev ?? null, to: bytes, reason });
+  }
+  const next = {
+    $comment: 'docs/agents/*.md 体积预算（只减不增）：check 超预算即红；上涨必须 budget --update --reason <理由> 并留档。',
+    files,
+    history,
+  };
+  fs.writeFileSync(DOC_BUDGET, JSON.stringify(next, null, 2) + '\n', 'utf8');
+  console.log(`[agents-md] 体积预算已刷新（${Object.keys(files).length} 个文件，新增 ${history.length - (budget.history ?? []).length} 条记录）。`);
 }
 
 // ----------------------------------------------------------------- preview
@@ -501,6 +588,7 @@ try {
   else if (cmd === 'migrate') cmdMigrate();
   else if (cmd === 'sync') cmdSync();
   else if (cmd === 'check') cmdCheck(selftest);
+  else if (cmd === 'budget') cmdBudget();
   else if (cmd === 'verify-migration') cmdVerifyMigration();
   else { console.error(`未知命令：${cmd}`); process.exit(2); }
 } catch (err) {

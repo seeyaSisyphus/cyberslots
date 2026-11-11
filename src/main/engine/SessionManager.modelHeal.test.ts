@@ -120,13 +120,14 @@ function metaOf(id: string, engine: EngineId, partial: Partial<SessionMeta> = {}
 interface Live {
   meta: SessionMeta;
   adapter: unknown;
+  adapterEpoch: number;
   adapterLastUsedAt: number;
   bgAlive: number;
   bgPending: number;
 }
 
 function injectSession(sm: SessionManager, meta: SessionMeta): Live {
-  const live: Live = { meta, adapter: undefined, adapterLastUsedAt: 0, bgAlive: 0, bgPending: 0 };
+  const live: Live = { meta, adapter: undefined, adapterEpoch: 0, adapterLastUsedAt: 0, bgAlive: 0, bgPending: 0 };
   (sm as unknown as { sessions: Map<string, Live> }).sessions.set(meta.id, live);
   return live;
 }
@@ -146,11 +147,19 @@ const NOT_FOUND = (slug: string): Error =>
 const start = (sm: SessionManager, live: Live): Promise<void> =>
   (sm as unknown as { startRuntime(s: Live): Promise<void> }).startRuntime(live);
 
-const setBuildAdapter = (sm: SessionManager, impl: () => Promise<unknown>): { calls: number } => {
+const setBuildAdapter = (
+  sm: SessionManager,
+  impl: (epoch?: number) => Promise<unknown>,
+): { calls: number } => {
   const counter = { calls: 0 };
-  (sm as unknown as { buildAdapter: () => Promise<unknown> }).buildAdapter = async () => {
+  (sm as unknown as { buildAdapter: () => Promise<unknown> }).buildAdapter = async (
+    _meta?: unknown,
+    _resume?: unknown,
+    _facts?: unknown,
+    epoch?: number,
+  ) => {
     counter.calls += 1;
-    return impl();
+    return impl(epoch);
   };
   return counter;
 };
@@ -189,6 +198,76 @@ describe('启动链的模型失效自愈', () => {
     // 模型选择器随事件同步（走统一事件入口 → 双端可见），且没有红错。
     expect(events.some((e) => e.type === 'models.update' && e.current === 'wb/g:deepseek-flash')).toBe(true);
     expect(events.some((e) => e.type === 'error')).toBe(false);
+  });
+
+  it('★ adapter.start() 抛 Model not found 且同栈 engine-exited → 自愈重试仍执行', async () => {
+    // W5 P0-1 回归：omp 的 `Model "…" not found` 是 start() 拒绝 + 同一调用栈里
+    // 先发 closed/engine-exited。onEngineEvent 的微任务会推进 adapterEpoch；旧实现
+    // 用开工时捕获的 epochAtStart 比较 → 恒判「已复位」，自愈重试永不执行。
+    state.fetchImpl = async () => ({ models: [{ slug: 'wb/g:deepseek-flash' }, { slug: 'wb/glm-5.3' }] });
+    const sm = makeSM({ 'omp': { modelId: 'wb/g:deepseek-flash' } });
+    const live = injectSession(sm, metaOf('s1', 'omp', { modelId: 'wb/old' }));
+    const events = eventsOf(sm);
+    let firstEpoch: number | undefined;
+    let retryEpoch: number | undefined;
+    const built = setBuildAdapter(sm, async (epoch) => {
+      if (built.calls === 1) {
+        firstEpoch = epoch;
+        return {
+          start: async () => {
+            // 真实 omp：进程/握手层在 start() 里同步发 closed/engine-exited。
+            (sm as unknown as {
+              onEngineEvent: (id: string, event: EngineEvent, epoch?: number) => void;
+            }).onEngineEvent(
+              's1',
+              { type: 'session.status', status: 'closed', detail: 'engine-exited' },
+              epoch,
+            );
+            throw NOT_FOUND('wb/old');
+          },
+          dispose: async () => undefined,
+        };
+      }
+      retryEpoch = epoch;
+      return fakeAdapter('engine-1');
+    });
+
+    await start(sm, live);
+
+    expect(built.calls).toBe(2); // 回退模型的重试**真正执行**
+    expect(live.meta.modelId).toBe('wb/g:deepseek-flash');
+    expect(live.meta.status).toBe('idle');
+    expect(events.some((e) => e.type === 'models.update' && e.current === 'wb/g:deepseek-flash')).toBe(true);
+    expect(events.some((e) => e.type === 'error')).toBe(false);
+    // 首代 epoch 已被 engine-exited 推进；重试代用新世代建 sink。
+    expect(retryEpoch).toBeGreaterThan(firstEpoch ?? 0);
+    expect(live.adapterEpoch).toBe(retryEpoch);
+  });
+
+  it('★ 重试代仍 engine-exited → 只重试一次，第二次失败正常上报 error 而非静默吞掉', async () => {
+    state.fetchImpl = async () => ({ models: [{ slug: 'wb/g:deepseek-flash' }, { slug: 'wb/glm-5.3' }] });
+    const sm = makeSM({ 'omp': { modelId: 'wb/g:deepseek-flash' } });
+    const live = injectSession(sm, metaOf('s1', 'omp', { modelId: 'wb/old' }));
+    const events = eventsOf(sm);
+    const built = setBuildAdapter(sm, async (epoch) => ({
+      start: async () => {
+        (sm as unknown as {
+          onEngineEvent: (id: string, event: EngineEvent, epoch?: number) => void;
+        }).onEngineEvent(
+          's1',
+          { type: 'session.status', status: 'closed', detail: 'engine-exited' },
+          epoch,
+        );
+        throw NOT_FOUND('wb/whatever');
+      },
+      dispose: async () => undefined,
+    }));
+
+    await expect(start(sm, live)).rejects.toThrow('not found');
+
+    expect(built.calls).toBe(2); // 首次 + 唯一一次重试，不循环
+    expect(live.meta.status).toBe('error');
+    expect(events.some((e) => e.type === 'error')).toBe(true);
   });
 
   it('非模型错误 → 不自愈，照常失败上报（不猜）', async () => {

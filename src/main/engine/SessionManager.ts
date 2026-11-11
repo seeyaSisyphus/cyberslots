@@ -5,7 +5,7 @@
  */
 
 import { app } from 'electron';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -81,6 +81,8 @@ import { readTowerBranches } from '../tower/towerBranches';
 import { metaNeedsBroadcastStrip, retainTowerSessionHint, stripMetaForBroadcast } from '../tower/towerMigration';
 import { MessageStore, type MessageStartupFacts } from './messageStore';
 import { hasUnsettledToolCards, recoverInterruptedMessages } from './historyRecovery';
+import type { EngineCliUpdateBlocker } from './engineCliUpdate';
+import { cliUpdateBlockersOf, type CliUpdateBusyFacts } from './cliUpdateBusyGate';
 import type { FoldCtx } from '@shared/messageFold';
 import { buildFoldCtx } from '@shared/foldContext';
 import type { MessageOp } from '@shared/messageOps';
@@ -98,6 +100,17 @@ import { isModelNotFoundError, pickReplacementModel } from './modelHeal';
 import { attributeStartupError } from './engineError';
 import { redactErrorRaw } from '@shared/errorDetail';
 import { OmpAdapter, OMP_GOAL_OVERLAY_YAML } from './omp/OmpAdapter';
+import { OmpTransport } from './omp/rpcTransport';
+import {
+  RuntimeWireRecorder,
+  isRuntimeWireRecorderEnabled,
+} from './runtimeWire/recorder';
+import { createRuntimeRecordingOmpTransport } from './runtimeWire/ompTap';
+import { createRuntimeRecordingProcess } from './runtimeWire/processTap';
+import { createAntigravityRuntimeTap } from './runtimeWire/antigravityTap';
+import { createKimiRuntimeTap } from './runtimeWire/kimiTap';
+import { routeWireFrameBySession } from './runtimeWire/sessionRoute';
+import { createAntigravityAcpProcess } from './antigravity/AntigravityAcpProcess';
 import { resolveOmpResumeTarget, sameOmpSessionRef } from './omp/resumeTarget';
 import type { HostMcpServerSpec } from './omp/hostToolsBridge';
 import { PiAdapter } from './pi/PiAdapter';
@@ -150,7 +163,8 @@ import { documentExtension, enrichTextWithDocuments } from './documents';
 import { prepareHandoverDocuments } from './handoverDocuments';
 import { resolveNativeDocumentExtensions } from './documentPolicy';
 import { documentFailureCache } from './documentFailureCache';
-import { classifyTurnError, retryDelayMs, TURN_RETRY_TEXT } from './turnRetry';
+import { classifyTurnError, TURN_RETRY_TEXT } from './turnRetry';
+import { RetryChain, type RetryCancelReason, type RetryRecord } from './lifecycle/retryChain';
 import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from './contextOverflowError';
 import { catalogEntryBySlug, resolveModelContextWindow } from './modelContextWindow';
 import { isLegacyContextOverflowNote } from '@shared/contextWindowNotice';
@@ -358,26 +372,6 @@ export function projectMetasForBroadcast(metas: SessionMeta[]): SessionMeta[] {
 
 export type { BrowserToolProvider, ComputerToolProvider } from './toolProviders';
 
-interface PendingTurnRetry {
-  retryId: string;
-  /** 触发重试链的失败回合（会话全局号）。 */
-  failedTurnId: number;
-  /** 当前要执行的是第几次重试（1-based；attempt-1 = 已重试次数）。 */
-  attempt: number;
-  maxAttempts: number;
-  phase: 'waiting' | 'running';
-  /** 重试 prompt 已派发后，实际新回合的会话全局号。 */
-  activeTurnId?: number;
-  message: string;
-  /** 产出点指定的纠正提示（缺省 = 固定「继续」；见 EngineEvent.error.retryText）。 */
-  retryText?: string;
-  /** 纠正提示在用户气泡中的短标签。 */
-  retryDisplayText?: string;
-  /** 首次重试的基准延迟（产出点可覆盖全局 initialDelayMs；后续尝试沿用同一基准）。 */
-  baseDelayMs?: number;
-  timer?: ReturnType<typeof setTimeout>;
-}
-
 /** 每会话最近一次 error 事件（turn.ended(error) 时作为重试判定输入）。 */
 interface TurnErrorEntry {
   turnId: number;
@@ -470,6 +464,9 @@ export class SessionManager {
    *  生命周期与 meta.contextSeed 一致：forkToEngineInner 写入 → 首条 prompt 投递
    *  成功随种子一起清 / 会话删除清 / disposeAll 清。 */
   private readonly handoverReceipts = new Map<string, EngineHandoverReceipt>();
+  /** 运行期 wire 采集器（默认关：只有显式开启才创建；见 runtimeWire/recorder.ts）。
+   *  键 = sessionId；导出走 `exportRuntimeWireCapture`（IPC 由设置/诊断入口调用）。 */
+  private readonly runtimeWireRecorders = new Map<string, RuntimeWireRecorder>();
   /** 各会话活跃 goal 状态（goal.update 事件维护）— 见 onEngineEvent。
    *  存状态而非布尔：cancel 联动暂停只对未终结的活跃态生效（blocked/complete
    *  已终结，再 pause 会把终态改回 paused）；挂起闸门沿用「非 complete 即占用」。 */
@@ -782,7 +779,7 @@ export class SessionManager {
       this.turnOpen.has(sessionId) ||
       this.worktreeOpsBusy.has(sessionId) ||
       this.seedInflight.has(sessionId) ||
-      this.turnRetries.has(sessionId) ||
+      this.turnRetryOf(sessionId) !== undefined ||
       goalHasPendingWork(this.goalStatus.get(sessionId), ignoreIdleAdapter) ||
       (s.bgAlive ?? 0) > 0 ||
       (s.bgPending ?? 0) > 0
@@ -852,8 +849,8 @@ export class SessionManager {
   >();
   /** 每会话最近一次 error 事件（turn.ended(error) 时作为重试判定输入）。 */
   private readonly turnError = new Map<string, TurnErrorEntry>();
-  /** 每会话进行中的回合级自动重试。 */
-  private readonly turnRetries = new Map<string, PendingTurnRetry>();
+  /** 每会话进行中的回合级自动重试链（懒创建；状态机在 RetryChain，本类只留判断与事件）。 */
+  private readonly retryChains = new Map<string, RetryChain>();
   /** 重试协调器自己发出的 prompt 标记（避免 prompt() 入口把重试当成新消息取消）。 */
   private readonly retryPromptMarkers = new Map<string, string>();
   /** sessions.json 异步写串行链。 */
@@ -923,6 +920,15 @@ export class SessionManager {
     private readonly directUsage: DirectUsageRecorder,
   ) {
     this.userDataDir = app.getPath('userData');
+    // dsh 宿主是**单连接多逻辑流**：采集必须按帧里的 sessionId 路由到会话采集器，
+    // 路由不到就丢（见 runtimeWire/sessionRoute.ts）。tap 常驻但只在有采集器时落帧。
+    // 单测会以空桩构造本类（dshHost 为 {}），故按能力探测而非直接调用。
+    if (typeof this.dshHost?.setWireTap === 'function') {
+      this.dshHost.setWireTap({
+        onOutbound: (frame) => this.routeRuntimeWireFrame('out', frame),
+        onInbound: (frame) => this.routeRuntimeWireFrame('in', frame),
+      });
+    }
     // 本轮计时的活跃态判定必须晚绑定：sessions 表与 dispatching 状态都在构造后填充。
     this.turnClock = new TurnClock({
       isActiveTurn: (sessionId) => {
@@ -1562,20 +1568,17 @@ export class SessionManager {
   }
 
   /** 清掉定时器与登记态；emit=true 时同步一条 turn.retry.cancelled 给渲染层。 */
-  private cancelTurnRetry(sessionId: string, reason: 'user-cancel' | 'superseded' | 'closed' | 'engine-resumed', emit = true): void {
-    const retry = this.turnRetries.get(sessionId);
-    if (!retry) return;
-    if (retry.timer) clearTimeout(retry.timer);
-    this.turnRetries.delete(sessionId);
-    log.info('session', 'turn retry cancelled', { sessionId, retryId: retry.retryId, reason, attempt: retry.attempt });
-    if (emit) {
-      this.emitRetryEvent(sessionId, { type: 'turn.retry.cancelled', turnId: retry.failedTurnId, retryId: retry.retryId });
-    }
+  private cancelTurnRetry(sessionId: string, reason: RetryCancelReason, emit = true): void {
+    const chain = this.retryChainFor(sessionId);
+    if (!chain?.get()) return;
+    chain.cancel(reason, { notify: emit });
+    // 事件发出期间若有监听器同步起了新链，别把它一起摘掉（只摘本链）。
+    if (this.retryChainFor(sessionId) === chain) this.retryChains.delete(sessionId);
   }
 
   /** 渲染层「取消自动重试」按钮：waiting 只清定时器；running 顺带中断当前重试回合。 */
   cancelAutoRetry(sessionId: string): void {
-    const retry = this.turnRetries.get(sessionId);
+    const retry = this.turnRetryOf(sessionId);
     if (!retry) {
       // 无客户端重试链：可能是引擎在自己 agent loop 内跑自动重试（omp），
       // 取消须走引擎通道（`abort_retry`）；无该能力或无在途重试时天然 no-op。
@@ -1609,6 +1612,92 @@ export class SessionManager {
     return err;
   }
 
+  /** 只读查询：该会话现存的链实例（未起过链/已结清并删表 → undefined），**不创建**。
+   *  生产只读点与回归用例都走这里 —— 不暴露可变记录，状态操作只能走 RetryChain。 */
+  /** 该会话的重试链实例（无链 → undefined）。**只读诊断接缝**：返回的是内核对象本身，
+   *  仅供测试/诊断查询 `get()`，生产写操作一律走下面的具名方法（cancel/fail/fire）。
+   *  公开而非 private：既有单测需要强制 running 相位时用 `chain.begin(retryId)`（真实
+   *  API），私有字段直读正是 G6 要消灭的旁路。 */
+  retryChainFor(sessionId: string): RetryChain | undefined {
+    return this.retryChains.get(sessionId);
+  }
+
+  /** 当前会话的重试链记录（无链/已结清 → undefined）；只读。 */
+  private turnRetryOf(sessionId: string): RetryRecord | undefined {
+    return this.retryChainFor(sessionId)?.get();
+  }
+
+  /**
+   * 取该会话的重试链，首次起链时按 sessionId 绑定钩子懒创建。
+   * 事件发送（emitRetryEvent）与日志仍留在本类：内核只决定「何时该发什么」。
+   */
+  private ensureRetryChain(sessionId: string): RetryChain {
+    const existing = this.retryChainFor(sessionId);
+    if (existing) return existing;
+    const chain = new RetryChain({
+      now: () => Date.now(),
+      setTimeout: (fn, ms) => setTimeout(fn, ms),
+      clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+      onScheduled: (record, delayMs, cause) => {
+        if (cause === 'start') {
+          log.info('session', 'turn retry scheduled', {
+            sessionId,
+            retryId: record.retryId,
+            failedTurnId: record.failedTurnId,
+            attempt: record.attempt,
+            maxAttempts: record.maxAttempts,
+            delayMs,
+            message: record.message,
+          });
+        } else {
+          log.info('session', 'turn retry scheduled after failed attempt', {
+            sessionId,
+            retryId: record.retryId,
+            attempt: record.attempt,
+            maxAttempts: record.maxAttempts,
+            delayMs,
+            message: record.message,
+          });
+        }
+        this.emitRetryEvent(sessionId, {
+          type: 'turn.retry.scheduled',
+          turnId: record.failedTurnId,
+          retryId: record.retryId,
+          attempt: record.attempt,
+          maxAttempts: record.maxAttempts,
+          delayMs,
+          nextAt: record.nextAt ?? Date.now() + delayMs,
+          message: record.message,
+        });
+      },
+      onFire: () => {
+        void this.fireTurnRetry(sessionId);
+      },
+      onExhausted: (record, message) => {
+        log.warn('session', 'turn retry exhausted', { sessionId, retryId: record.retryId, attempts: record.attempt, message });
+        this.emitRetryEvent(sessionId, {
+          type: 'turn.retry.exhausted',
+          turnId: record.failedTurnId,
+          retryId: record.retryId,
+          attempts: record.attempt,
+          message,
+        });
+      },
+      onCancelled: (record, reason, notify) => {
+        log.info('session', 'turn retry cancelled', { sessionId, retryId: record.retryId, reason, attempt: record.attempt });
+        if (notify) {
+          this.emitRetryEvent(sessionId, { type: 'turn.retry.cancelled', turnId: record.failedTurnId, retryId: record.retryId });
+        }
+      },
+      onRecovered: (record) => {
+        log.info('session', 'turn retry recovered', { sessionId, retryId: record.retryId, attempts: record.attempt });
+        this.emitRetryEvent(sessionId, { type: 'turn.retry.recovered', turnId: record.failedTurnId, retryId: record.retryId, attempts: record.attempt });
+      },
+    });
+    this.retryChains.set(sessionId, chain);
+    return chain;
+  }
+
   private startTurnRetry(sessionId: string, failedTurnId: number, error: TurnErrorEntry): void {
     // 退出/已关闭会话不得起新链（pi 等适配器 dispose 的 error 终态即使漏过事件
     // 世代闸门，也不能在销毁后重新挂自动重试）。
@@ -1618,49 +1707,16 @@ export class SessionManager {
     // 状态，下一次重试/懒唤醒应重新 spawn，不得被 status 字符串挡死。
     if (!live || live.closedByUser) return;
     const cfg = this.retrySettings();
-    const retryId = randomUUID();
-    const retry: PendingTurnRetry = {
-      retryId,
+    this.ensureRetryChain(sessionId).start({
+      retryId: randomUUID(),
       failedTurnId,
-      attempt: 1,
       // 产出点可收紧上限（如伪工具转录已污染上下文，只值得再试一次）；全局仍是天花板。
       maxAttempts: Math.max(1, Math.min(cfg.maxAttempts, error.retryMaxAttempts ?? cfg.maxAttempts)),
-      phase: 'waiting',
       message: error.message,
       ...(error.retryText ? { retryText: error.retryText } : {}),
       ...(error.retryDisplayText ? { retryDisplayText: error.retryDisplayText } : {}),
       ...(error.retryDelayMs !== undefined ? { baseDelayMs: error.retryDelayMs } : {}),
-    };
-    this.turnRetries.set(sessionId, retry);
-    const baseDelayMs = retry.baseDelayMs ?? cfg.initialDelayMs;
-    const delayMs = retryDelayMs(
-      retry.attempt,
-      baseDelayMs,
-      Math.max(cfg.maxDelayMs, baseDelayMs),
-      cfg.jitterRatio,
-    );
-    const nextAt = Date.now() + delayMs;
-    retry.timer = setTimeout(() => {
-      if (this.turnRetries.get(sessionId)?.retryId === retryId) void this.fireTurnRetry(sessionId);
-    }, delayMs);
-    log.info('session', 'turn retry scheduled', {
-      sessionId,
-      retryId,
-      failedTurnId,
-      attempt: retry.attempt,
-      maxAttempts: retry.maxAttempts,
-      delayMs,
-      message: error.message,
-    });
-    this.emitRetryEvent(sessionId, {
-      type: 'turn.retry.scheduled',
-      turnId: failedTurnId,
-      retryId,
-      attempt: retry.attempt,
-      maxAttempts: retry.maxAttempts,
-      delayMs,
-      nextAt,
-      message: error.message,
+      config: cfg,
     });
   }
 
@@ -1678,75 +1734,30 @@ export class SessionManager {
     },
     retryable: boolean,
   ): void {
-    const retry = this.turnRetries.get(sessionId);
-    if (!retry) return;
-    const exhausted = !retryable || retry.attempt >= retry.maxAttempts;
-    if (exhausted) {
-      const attempts = retry.attempt;
-      const retryId = retry.retryId;
-      const failedTurnId = retry.failedTurnId;
-      if (retry.timer) clearTimeout(retry.timer);
-      this.turnRetries.delete(sessionId);
-      log.warn('session', 'turn retry exhausted', { sessionId, retryId, attempts, message: error.message });
-      this.emitRetryEvent(sessionId, {
-        type: 'turn.retry.exhausted',
-        turnId: failedTurnId,
-        retryId,
-        attempts,
-        message: error.message,
-      });
-      return;
-    }
-    const cfg = this.retrySettings();
-    retry.attempt += 1;
-    retry.phase = 'waiting';
-    retry.activeTurnId = undefined;
-    retry.message = error.message;
-    // 后续失败若没带纠正提示，保留触发本链时的提示（不会把纠正文案洗成空）。
-    if (error.retryText !== undefined) retry.retryText = error.retryText;
-    if (error.retryDisplayText !== undefined) retry.retryDisplayText = error.retryDisplayText;
-    if (error.retryMaxAttempts !== undefined) {
-      retry.maxAttempts = Math.max(1, Math.min(retry.maxAttempts, error.retryMaxAttempts));
-    }
-    // 新失败若自带基准延迟（如排队窗口变化）→ 更新；否则沿用触发本链时的基准，
-    // 不把「65s 起步」的链在第二次失败时悄悄退回全局 5s。
-    if (error.retryDelayMs !== undefined) retry.baseDelayMs = error.retryDelayMs;
-    const baseDelayMs = retry.baseDelayMs ?? cfg.initialDelayMs;
-    const delayMs = retryDelayMs(
-      retry.attempt,
-      baseDelayMs,
-      Math.max(cfg.maxDelayMs, baseDelayMs),
-      cfg.jitterRatio,
-    );
-    const nextAt = Date.now() + delayMs;
-    if (retry.timer) clearTimeout(retry.timer);
-    retry.timer = setTimeout(() => {
-      if (this.turnRetries.get(sessionId)?.retryId === retry.retryId) void this.fireTurnRetry(sessionId);
-    }, delayMs);
-    log.info('session', 'turn retry scheduled after failed attempt', {
-      sessionId,
-      retryId: retry.retryId,
-      attempt: retry.attempt,
-      maxAttempts: retry.maxAttempts,
-      delayMs,
+    const chain = this.retryChainFor(sessionId);
+    if (!chain?.get()) return;
+    const outcome = chain.fail({
       message: error.message,
+      retryable,
+      // 后续失败若没带纠正提示，保留触发本链时的提示（不会把纠正文案洗成空）。
+      ...(error.retryText !== undefined ? { retryText: error.retryText } : {}),
+      ...(error.retryDisplayText !== undefined ? { retryDisplayText: error.retryDisplayText } : {}),
+      ...(error.retryMaxAttempts !== undefined ? { retryMaxAttempts: error.retryMaxAttempts } : {}),
+      // 新失败若自带基准延迟（如排队窗口变化）→ 更新；否则沿用触发本链时的基准，
+      // 不把「65s 起步」的链在第二次失败时悄悄退回全局 5s。
+      ...(error.retryDelayMs !== undefined ? { retryDelayMs: error.retryDelayMs } : {}),
+      config: this.retrySettings(),
     });
-    this.emitRetryEvent(sessionId, {
-      type: 'turn.retry.scheduled',
-      turnId: retry.failedTurnId,
-      retryId: retry.retryId,
-      attempt: retry.attempt,
-      maxAttempts: retry.maxAttempts,
-      delayMs,
-      nextAt,
-      message: error.message,
-    });
+    // 耗尽事件已由 onExhausted 钩子发完：链已清，登记表同步摘除（若期间同步起了
+    // 新链则保留新链，只摘本次这条）。
+    if (outcome === 'exhausted' && this.retryChainFor(sessionId) === chain) this.retryChains.delete(sessionId);
   }
 
   private async fireTurnRetry(sessionId: string): Promise<void> {
     if (this.shuttingDown) return;
-    const retry = this.turnRetries.get(sessionId);
-    if (!retry || retry.phase !== 'waiting') return;
+    const chain = this.retryChainFor(sessionId);
+    const retry = chain?.get();
+    if (!chain || !retry || retry.phase !== 'waiting') return;
     const s = this.sessions.get(sessionId);
     if (!s || s.closedByUser) {
       this.cancelTurnRetry(sessionId, 'closed', false);
@@ -1761,8 +1772,9 @@ export class SessionManager {
       this.cancelTurnRetry(sessionId, 'engine-resumed');
       return;
     }
-    retry.phase = 'running';
-    retry.activeTurnId = undefined;
+    // 到点且链仍新鲜：由内核把 waiting 置 running（代际校验+幂等），成功了才发
+    // started 并真正 prompt；失败（链已被撤销/替换）就什么都不做。
+    if (!chain.begin(retry.retryId)) return;
     this.emitRetryEvent(sessionId, {
       type: 'turn.retry.started',
       turnId: retry.failedTurnId,
@@ -1787,7 +1799,7 @@ export class SessionManager {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       // 回合事件路径（turn.ended）已把重试链推进到下一步/耗尽/恢复，这里只是补漏。
-      if (this.turnRetries.get(sessionId)?.retryId !== marker) return;
+      if (this.turnRetryOf(sessionId)?.retryId !== marker) return;
       if (msg.includes(AUTOMATED_PROMPT_BLOCKED) || msg.includes('superseded') || /cancel|interrupt/i.test(msg)) {
         this.cancelTurnRetry(sessionId, 'superseded');
         return;
@@ -1820,7 +1832,7 @@ export class SessionManager {
       if (event.stopReason !== 'error') this.turnError.delete(sessionId);
       return;
     }
-    const pending = this.turnRetries.get(sessionId);
+    const pending = this.turnRetryOf(sessionId);
     if (event.stopReason !== 'error') this.turnError.delete(sessionId);
     if (event.stopReason === 'error') {
       const err = this.takeTurnError(sessionId) ?? {
@@ -1856,13 +1868,10 @@ export class SessionManager {
     // 重试回合尚未真正 turn.started（dispatch 即失败的异常路径）时也接受收尾。
     if (pending.activeTurnId !== undefined && pending.activeTurnId !== event.turnId) return;
     if (event.stopReason === 'end_turn' || event.stopReason === 'background') {
-      const retryId = pending.retryId;
-      const failedTurnId = pending.failedTurnId;
-      const attempts = pending.attempt;
-      if (pending.timer) clearTimeout(pending.timer);
-      this.turnRetries.delete(sessionId);
-      log.info('session', 'turn retry recovered', { sessionId, retryId, attempts });
-      this.emitRetryEvent(sessionId, { type: 'turn.retry.recovered', turnId: failedTurnId, retryId, attempts });
+      // 引擎自行恢复：内核结清链并回调 recovered（**不发 cancelled**）。
+      const chain = this.retryChainFor(sessionId);
+      chain?.recover();
+      if (this.retryChainFor(sessionId) === chain) this.retryChains.delete(sessionId);
     } else if (event.stopReason === 'cancelled' || event.stopReason === 'interrupted') {
       this.cancelTurnRetry(sessionId, 'user-cancel');
     }
@@ -2843,6 +2852,9 @@ export class SessionManager {
               sessionId: s.meta.id,
               engine: s.meta.engine,
             });
+            // 已 detach 的适配器**必须**回收：本分支此前直接 return，把子进程/监听器/
+            // 定时器留成了孤儿（同函数另外两处早退都有 dispose，只有这里漏了）。
+            if (adapter) await adapter.dispose().catch(() => undefined);
             return;
           }
           if (adapter) await adapter.dispose().catch(() => undefined);
@@ -5696,17 +5708,60 @@ export class SessionManager {
     this.markSubagentApplyPending(engine);
   }
 
-  /** 引擎 CLI 升级的忙闸：该引擎此刻挡着「停进程」的会话数。
-   *  与 `engineBusySessions` 同源 —— 那个是共享 server 换代的内部判据，这里是
-   *  给 engineCliUpdate 用的公开读数（0 = 可安全停全部进程装新版本）。 */
+  /** 引擎 CLI 升级的忙闸：该引擎此刻**确有在途工作**的会话数（0 = 可安全停全部进程）。
+   *  判据在 `cliUpdateBusyGate`（**与 `canSuspendAdapter` 刻意分开**：挂起判据里那些
+   *  「与在途无关、可终身成立」的条件会把升级队列永久钉死 —— 2026-11-10 事故，
+   *  kimi 升级排队 14h。详见该模块注释与契约 336）。 */
   engineCliUpdateBlockers(engine: EngineId): number {
-    return this.engineBusySessions(engine);
+    return this.engineCliUpdateBlockersDetail(engine).length;
+  }
+
+  /** 忙闸明细：与计数同一实现（不会分叉），只用于留痕/诊断，不含会话标题等用户内容。 */
+  engineCliUpdateBlockersDetail(engine: EngineId): EngineCliUpdateBlocker[] {
+    const facts: CliUpdateBusyFacts[] = [];
+    for (const s of this.sessions.values()) {
+      // closed：进程已退出，不在跑也不挡停进程（stop 对已停 host 是幂等空操作）。
+      if (s.meta.engine !== engine || s.meta.status === 'closed') continue;
+      const id = s.meta.id;
+      facts.push({
+        sessionId: id,
+        status: s.meta.status,
+        archived: s.meta.archived === true,
+        starting: s.starting !== undefined,
+        turnOpen: this.turnOpen.has(id),
+        dispatching: this.dispatchingCount.get(id) ?? 0,
+        dispatchAbort: this.pendingDispatchAborts.has(id),
+        steerPending: this.steerEcho.hasPending(id),
+        undoing: this.undoingSessions.has(id),
+        goal: this.goalStatus.get(id),
+        bgAlive: s.bgAlive,
+        bgPending: s.bgPending,
+        bgActiveTasks: s.bgTasks?.snapshot().activeCount ?? 0,
+      });
+    }
+    return cliUpdateBlockersOf(facts);
   }
 
   /** 引擎 CLI 升级：停掉该引擎全部进程并**等死透**。
    *  Windows 上引擎进程持有 exe 句柄时 npm 写不进去（EBUSY/EPERM），故必须先停；
    *  `awaitEngineTreeExit` 是既有契约（dispose 只是异步派单，不等就会撞上残留状态锁）。
    *  调用方必须先确认 `engineCliUpdateBlockers(engine) === 0`。 */
+  /**
+   * 该引擎当前是否有**外部实例**在跑（本程序未托管、由用户自己启动并被 adopt 的那一份）。
+   *
+   * 为什么升级要用它挡在破坏性阶段之前：`engineCliUpdateBlockers` 只数本程序的会话，
+   * 外部实例没有会话 → 忙闸给出 0，npm 就会在用户正在用的那份 CLI 上替换包文件；
+   * 停引擎也停不掉它（`kapHost.stop()` 只收自己 spawn 的子进程）。结果是版本表显示
+   * 新版本、用户手里的 server 仍跑旧代码。实现失败一律降级 false（不得让升级异常）。
+   */
+  externalEngineRunning(engine: EngineId): boolean {
+    try {
+      return engine === 'kimi' && this.kapHost.adoptedExternal;
+    } catch {
+      return false;
+    }
+  }
+
   async stopEngineForCliUpdate(engine: EngineId): Promise<void> {
     const pending: Array<Promise<void>> = [];
     for (const s of this.sessions.values()) {
@@ -5832,6 +5887,51 @@ export class SessionManager {
     if ('type' in server && server.type === 'sse') return { name: server.name, type: 'sse', url: server.url, headers: server.headers };
     if ('command' in server) return { name: server.name, command: server.command, args: server.args, env: server.env };
     return undefined;
+  }
+
+  /**
+   * 本会话的**运行期 wire 采集器**（默认关；见 runtimeWire/recorder.ts）。
+   *
+   * 只做两件事：按开关决定是否创建、按会话复用同一实例。路径令牌优先用 home 与
+   * 会话 cwd —— 这两处是诊断帧里最常见的泄漏源。
+   */
+  private runtimeWireRecorderFor(meta: SessionMeta): RuntimeWireRecorder | undefined {
+    // 两条开启通道：设置页开关（持久、默认关）+ 环境变量（排障/CI 用，不落盘）。
+    if (!isRuntimeWireRecorderEnabled() && this.settings.get().engineWireRuntime !== true) {
+      return undefined;
+    }
+    const existing = this.runtimeWireRecorders.get(meta.id);
+    if (existing) return existing;
+    // 上界：只保留最近 16 个会话的采集器（默认关，开了也不许随会话数无限长）。
+    if (this.runtimeWireRecorders.size >= 16) {
+      const oldest = this.runtimeWireRecorders.keys().next().value;
+      if (oldest !== undefined) this.runtimeWireRecorders.delete(oldest);
+    }
+    const recorder = new RuntimeWireRecorder(
+      { engine: meta.engine, maxFrames: 2000 },
+      [
+        { from: app.getPath('home'), to: '<home>' },
+        { from: meta.cwd, to: '<cwd>' },
+      ],
+    );
+    this.runtimeWireRecorders.set(meta.id, recorder);
+    return recorder;
+  }
+
+  /** dsh 宿主帧 → 会话采集器（按帧内 sessionId 路由；路由不到丢弃，防跨会话串帧）。 */
+  private routeRuntimeWireFrame(direction: 'in' | 'out', frame: unknown): void {
+    if (this.runtimeWireRecorders.size === 0) return;
+    routeWireFrameBySession(this.runtimeWireRecorders, direction, frame);
+  }
+
+  /** 导出本会话的运行期采集（候选夹具：wire + snapshot，source=runtime-capture）。 */
+  exportRuntimeWireCapture(
+    sessionId: string,
+    scenario: string,
+  ): { wire: string; snapshot: Record<string, unknown> } | undefined {
+    const recorder = this.runtimeWireRecorders.get(sessionId);
+    if (!recorder) return undefined;
+    return recorder.exportFixture({ scenario });
   }
 
   /** omp 的 spawn 级 `--config` overlay 清单（RPC 面的配置只有这一条通道）：
@@ -9317,7 +9417,9 @@ export class SessionManager {
       clearTimeout(this.warmupUsageRowCacheTimer);
       this.warmupUsageRowCacheTimer = null;
     }
-    this.turnRetries.clear();
+    // 退出路径不发任何重试事件：逐链静默清定时器后清表（语义同旧 Map.clear）。
+    for (const chain of this.retryChains.values()) chain.dispose();
+    this.retryChains.clear();
     this.retryPromptMarkers.clear();
     this.turnError.clear();
     this.handoverReceipts.clear(); // 交接瞬时回执：进程级出口一并清（不落盘）
@@ -9459,7 +9561,16 @@ export class SessionManager {
       browserTools?.logDegraded('kimi');
       computerTools?.logDegraded('kimi');
       this.logRegistryDegraded('kimi', mcpEntries);
-      return new KimiKapAdapter({ ...kimiOpts, host: this.kapHost }, sink);
+      const kimiRuntimeWire = this.runtimeWireRecorderFor(meta);
+      return new KimiKapAdapter(
+        {
+          ...kimiOpts,
+          host: this.kapHost,
+          // 运行期 wire 采集（默认关）：REST 走 fetch 接缝、WS 走构造接缝，语义透传。
+          ...(kimiRuntimeWire ? createKimiRuntimeTap(kimiRuntimeWire) : {}),
+        },
+        sink,
+      );
     }
     if (meta.engine === 'codex') {
       // 不加任何模型侧 `-c` 覆盖，codex 完全按用户 ~/.codex 配置/登录直连。
@@ -9491,8 +9602,12 @@ export class SessionManager {
         ...registryCodexArgsSafe(mcpEntries),
       ];
       browserTools?.prewarm?.();
+      const codexRuntimeWire = this.runtimeWireRecorderFor(meta);
       return new CodexAdapter(
         {
+          ...(codexRuntimeWire
+            ? { createProcess: createRuntimeRecordingProcess(spawn, codexRuntimeWire) }
+            : {}),
           cwd: meta.cwd,
           modelId: configuredModelId,
           permissionMode: meta.permissionMode,
@@ -9647,8 +9762,15 @@ export class SessionManager {
         computer: !!computerTools,
       });
       browserTools?.prewarm?.();
+      // 运行期 wire 采集（默认关）：开启时包一层同形传输，协议/时序/错误语义不变。
+      const runtimeWire = this.runtimeWireRecorderFor(meta);
       return new OmpAdapter(
         {
+          ...(runtimeWire
+            ? {
+                createTransport: createRuntimeRecordingOmpTransport(OmpTransport, runtimeWire),
+              }
+            : {}),
           cwd: meta.cwd,
           modelId: meta.modelId,
           permissionMode: meta.permissionMode,
@@ -9719,6 +9841,16 @@ export class SessionManager {
         accountSlot: account.slot,
         credentialIsolated: account.credentialIsolated,
         ...(account.env ? { env: account.env } : {}),
+        // 运行期 wire 采集（默认关）：ACP 进程层的只读 tap（ondWrite/onRead 原始 NDJSON）。
+        ...(this.runtimeWireRecorderFor(meta)
+          ? {
+              createProcess: (processOptions: Parameters<typeof createAntigravityAcpProcess>[0]) =>
+                createAntigravityAcpProcess({
+                  ...processOptions,
+                  tap: createAntigravityRuntimeTap(this.runtimeWireRecorderFor(meta)!),
+                }),
+            }
+          : {}),
       }, sink);
     }
     if (meta.engine === 'qoder') {
@@ -9744,7 +9876,12 @@ export class SessionManager {
       const toolHint = mcpInjectedToolHint({ browser: !!browserTools, computer: !!computerTools });
       const claudeMcp = this.claudeMergedMcpConfigPath(meta.id, browserTools, computerTools, mcpEntries);
       browserTools?.prewarm?.();
+      const claudeRuntimeWire = this.runtimeWireRecorderFor(meta);
       return new ClaudeAdapter({
+        // 运行期 wire 采集（默认关）：只加一个只读 tee，spawn 参数与生产同源。
+        ...(claudeRuntimeWire
+          ? { createProcess: createRuntimeRecordingProcess(spawn, claudeRuntimeWire) }
+          : {}),
         cwd: meta.cwd,
         modelId: meta.modelId,
         permissionMode: meta.permissionMode,
@@ -10482,8 +10619,8 @@ export class SessionManager {
           this.seedPreserve.delete(sessionId);
         }
         // 错误回合仍在自动重试链中（waiting/running）不点亮未读；
-        // 重试耗尽（turnRetries 已清）或不可重试错误才正常标未读。
-        if (event.stopReason === 'error' && this.turnRetries.has(sessionId)) s.meta.unread = false;
+        // 重试耗尽（链已结清）或不可重试错误才正常标未读。
+        if (event.stopReason === 'error' && this.turnRetryOf(sessionId) !== undefined) s.meta.unread = false;
         else s.meta.unread = true;
         if (event.backgroundPending === true) {
           // 回合收尾时后台工作未完结（存活或待接续）→ 会话未「消停」：完成
@@ -10556,7 +10693,7 @@ export class SessionManager {
         // 中止盖章账本的陈旧清理：新回合开跑说明被中止的回合已经收尾（或中止
         // 落在空窗根本没产生回合），残留记账不能误盖这个新回合的收尾。
         this.userStopPending.delete(sessionId);
-        const retry = this.turnRetries.get(sessionId);
+        const retry = this.turnRetryOf(sessionId);
         if (retry?.phase === 'running' && retry.activeTurnId === undefined) retry.activeTurnId = event.turnId;
         // AI 尚未动手：首个回合拍基线影子快照（含用户未提交手改）。
         void this.changes.onTurnStart(s.meta.id, s.meta.cwd);
@@ -10800,7 +10937,7 @@ export class SessionManager {
       });
     } else if (event.type === 'error' && prefs.error) {
       // 自动重试链中的中间错误不再逐次弹窗；耗尽时由 turn.retry.exhausted 统一通知。
-      if (!this.turnRetries.has(meta.id)) {
+      if (this.turnRetryOf(meta.id) === undefined) {
         notifyWithSession({
           title: L(`出错了：${meta.title}`, `Error: ${meta.title}`),
           body: event.message.slice(0, 120),

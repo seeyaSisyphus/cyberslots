@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, EngineId, SessionMeta } from '@shared/types';
 import { SessionManager } from './SessionManager';
+import type { RetryChain } from './lifecycle/retryChain';
 
 // vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -69,20 +70,6 @@ function injectSession(sm: SessionManager, id: string, engine: EngineId): void {
   });
 }
 
-type RetryEntry = {
-  retryId: string;
-  failedTurnId: number;
-  attempt: number;
-  maxAttempts: number;
-  phase: 'waiting' | 'running';
-  activeTurnId?: number;
-  message: string;
-  retryText?: string;
-  retryDisplayText?: string;
-  baseDelayMs?: number;
-  timer?: ReturnType<typeof setTimeout>;
-};
-
 type TurnErrorEntry = {
   turnId: number;
   source: 'client' | 'engine' | 'provider';
@@ -99,8 +86,17 @@ type TurnErrorEntry = {
 const turnErrorOf = (sm: SessionManager): Map<string, TurnErrorEntry> =>
   (sm as unknown as { turnError: Map<string, TurnErrorEntry> }).turnError;
 
-const retriesOf = (sm: SessionManager): Map<string, RetryEntry> =>
-  (sm as unknown as { turnRetries: Map<string, RetryEntry> }).turnRetries;
+/** 只读取链实例（生产接缝 `retryChainFor`，不暴露可变记录）；状态操作走 RetryChain API。 */
+const chainOf = (sm: SessionManager, sessionId: string): RetryChain | undefined =>
+  sm.retryChainFor(sessionId);
+
+/** 把链推进到 running（真实 API：waiting → running），再回填引擎认领的回合号。 */
+const beginWithTurn = (sm: SessionManager, sessionId: string, turnId: number): void => {
+  const chain = chainOf(sm, sessionId);
+  if (!chain) throw new Error(`no retry chain for ${sessionId}`);
+  expect(chain.begin(chain.get()!.retryId)).toBe(true);
+  chain.get()!.activeTurnId = turnId;
+};
 
 const endTurn = (sm: SessionManager, sessionId: string, turnId: number, stopReason: string): void =>
   (sm as unknown as { handleTurnEndedRetry: (s: string, e: EngineEvent) => void }).handleTurnEndedRetry(sessionId, {
@@ -120,7 +116,7 @@ describe('SessionManager 回合自动重试状态机', () => {
     seedError(sm, 's1', 1, '503 Service Unavailable');
     endTurn(sm, 's1', 1, 'error');
 
-    const retry = retriesOf(sm).get('s1');
+    const retry = chainOf(sm, 's1')?.get();
     expect(retry).toMatchObject({ failedTurnId: 1, attempt: 1, maxAttempts: 5, phase: 'waiting', message: '503 Service Unavailable' });
   });
 
@@ -139,7 +135,7 @@ describe('SessionManager 回合自动重试状态机', () => {
     });
     endTurn(sm, 's1', 1, 'error');
 
-    const retry = retriesOf(sm).get('s1');
+    const retry = chainOf(sm, 's1')?.get();
     expect(retry).toMatchObject({
       maxAttempts: 1,
       retryText: '请改用真实工具调用',
@@ -187,7 +183,7 @@ describe('SessionManager 回合自动重试状态机', () => {
     seedError(sm, 's1', 99, 'ECONNRESET');
     endTurn(sm, 's1', 99, 'error');
 
-    const retry = retriesOf(sm).get('s1');
+    const retry = chainOf(sm, 's1')?.get();
     expect(retry).toMatchObject({ failedTurnId: 1, attempt: 1, phase: 'waiting', message: '503 Service Unavailable' });
   });
 
@@ -199,7 +195,7 @@ describe('SessionManager 回合自动重试状态机', () => {
 
     endTurn(sm, 's1', 99, 'end_turn');
 
-    const retry = retriesOf(sm).get('s1');
+    const retry = chainOf(sm, 's1')?.get();
     expect(retry).toMatchObject({ failedTurnId: 1, attempt: 1, phase: 'waiting' });
   });
 
@@ -209,14 +205,12 @@ describe('SessionManager 回合自动重试状态机', () => {
     seedError(sm, 's1', 1, '503 Service Unavailable');
     endTurn(sm, 's1', 1, 'error');
 
-    const retry = retriesOf(sm).get('s1')!;
-    retry.phase = 'running';
-    retry.activeTurnId = 2;
+    beginWithTurn(sm, 's1', 2);
 
     seedError(sm, 's1', 2, '502 Bad Gateway');
     endTurn(sm, 's1', 2, 'error');
 
-    expect(retriesOf(sm).get('s1')).toMatchObject({ failedTurnId: 1, attempt: 2, phase: 'waiting', message: '502 Bad Gateway' });
+    expect(chainOf(sm, 's1')?.get()).toMatchObject({ failedTurnId: 1, attempt: 2, phase: 'waiting', message: '502 Bad Gateway' });
   });
 
   it('running 期无关回合错误不推进链', () => {
@@ -225,14 +219,12 @@ describe('SessionManager 回合自动重试状态机', () => {
     seedError(sm, 's1', 1, '503 Service Unavailable');
     endTurn(sm, 's1', 1, 'error');
 
-    const retry = retriesOf(sm).get('s1')!;
-    retry.phase = 'running';
-    retry.activeTurnId = 2;
+    beginWithTurn(sm, 's1', 2);
 
     seedError(sm, 's1', 3, 'ECONNRESET');
     endTurn(sm, 's1', 3, 'error');
 
-    expect(retriesOf(sm).get('s1')).toMatchObject({ attempt: 1, phase: 'running', activeTurnId: 2, message: '503 Service Unavailable' });
+    expect(chainOf(sm, 's1')?.get()).toMatchObject({ attempt: 1, phase: 'running', activeTurnId: 2, message: '503 Service Unavailable' });
   });
 
   it('不可重试错误（auth）不起链', () => {
@@ -241,7 +233,7 @@ describe('SessionManager 回合自动重试状态机', () => {
     seedError(sm, 's1', 1, '401 Unauthorized');
     endTurn(sm, 's1', 1, 'error');
 
-    expect(retriesOf(sm).has('s1')).toBe(false);
+    expect(chainOf(sm, 's1')?.get()).toBeUndefined();
   });
 });
 
@@ -297,7 +289,7 @@ describe('SessionManager 上游超窗拒收的真值回灌', () => {
     });
     // ③ 该错误回合收尾不起重试链
     endTurn(sm, 's1', 17, 'error');
-    expect(retriesOf(sm).has('s1')).toBe(false);
+    expect(chainOf(sm, 's1')?.get()).toBeUndefined();
   });
 
   it('非超窗错误不动占用读数（429/503 照旧可重试）', () => {
@@ -316,7 +308,7 @@ describe('SessionManager 上游超窗拒收的真值回灌', () => {
     expect(frames.some((e) => e.type === 'usage.update')).toBe(false);
     expect(turnErrorOf(sm).get('s1')?.code).toBeUndefined();
     endTurn(sm, 's1', 3, 'error');
-    expect(retriesOf(sm).get('s1')).toMatchObject({ failedTurnId: 3, phase: 'waiting' });
+    expect(chainOf(sm, 's1')?.get()).toMatchObject({ failedTurnId: 3, phase: 'waiting' });
   });
 });
 
@@ -357,7 +349,7 @@ describe('SessionManager 回合重试的产出点退避基准', () => {
     expect(delayMs).toBeGreaterThanOrEqual(65_000 * (1 - ERROR_RETRY.jitterRatio));
     expect(delayMs).toBeLessThanOrEqual(65_000 * (1 + ERROR_RETRY.jitterRatio));
     // 基准落在链上：第二次失败仍以 65s 为起点，不悄悄退回全局 5s。
-    expect(retriesOf(sm).get('s1')?.baseDelayMs).toBe(65_000);
+    expect(chainOf(sm, 's1')?.get()?.baseDelayMs).toBe(65_000);
   });
 
   it('★ retryMaxAttempts=1 → 只调度一次；第二次失败直接 exhausted', async () => {
@@ -379,14 +371,14 @@ describe('SessionManager 回合重试的产出点退避基准', () => {
 
     await vi.advanceTimersByTimeAsync(65_000 * (1 + ERROR_RETRY.jitterRatio) + 1);
     expect(promptSpy).toHaveBeenCalledTimes(1);
-    expect(retriesOf(sm).get('s1')?.phase).toBe('running');
+    expect(chainOf(sm, 's1')?.get()?.phase).toBe('running');
 
     // 重试回合再次失败（activeTurnId 尚未回填也接受）→ 上限 1，直接耗尽。
     seedError(sm, 's1', 2, '上游模型排队/限流');
     endTurn(sm, 's1', 2, 'error');
     expect(frames.some((e) => e.type === 'turn.retry.exhausted')).toBe(true);
     expect(frames.filter((e) => e.type === 'turn.retry.scheduled')).toHaveLength(1);
-    expect(retriesOf(sm).has('s1')).toBe(false);
+    expect(chainOf(sm, 's1')?.get()).toBeUndefined();
   });
 
   it('★ 官方额度耗尽（quotaExhausted）不调度重试', () => {
@@ -404,7 +396,7 @@ describe('SessionManager 回合重试的产出点退避基准', () => {
     endTurn(sm, 's1', 1, 'error');
 
     expect(frames.some((e) => e.type === 'turn.retry.scheduled')).toBe(false);
-    expect(retriesOf(sm).has('s1')).toBe(false);
+    expect(chainOf(sm, 's1')?.get()).toBeUndefined();
   });
 
   it('★ 第二次失败未带 retryDelayMs → 沿用链上 65s 基准（attempt=2 退避 ≈130s）', async () => {
@@ -437,6 +429,6 @@ describe('SessionManager 回合重试的产出点退避基准', () => {
     const delayMs = scheduled && 'delayMs' in scheduled ? scheduled.delayMs : 0;
     expect(delayMs).toBeGreaterThanOrEqual(130_000 * (1 - ERROR_RETRY.jitterRatio));
     expect(delayMs).toBeLessThanOrEqual(130_000 * (1 + ERROR_RETRY.jitterRatio));
-    expect(retriesOf(sm).get('s1')?.baseDelayMs).toBe(65_000);
+    expect(chainOf(sm, 's1')?.get()?.baseDelayMs).toBe(65_000);
   });
 });

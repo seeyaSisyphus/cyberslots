@@ -464,9 +464,11 @@ describe('引擎版本认证清单与录制证据', () => {
   });
 
   it('legacy-unverified / synthetic / derived 不计入认证证据', () => {
-    // codex / opencode / pi 的夹具都带 engineVersion，但来源不可复核：不得因
-    // 「版本号看起来对」而被算成认证证据。
-    for (const engine of ['codex', 'opencode', 'pi']) {
+    // opencode 的夹具带 engineVersion，但来源不可复核：不得因「版本号看起来对」
+    // 而被算成认证证据。codex 已于 2026-11-11 用 proc 通道真机重录、pi 已于
+    // 2026-11-12 用 createChannel 通道重录（pi/basic-turn @1.5.2），两者现在都有
+    // recorded 夹具，不再是本断言的正例。
+    for (const engine of ['opencode']) {
       const fixtures = fixturesOf(engine);
       expect(fixtures.length, `${engine} 缺少夹具`).toBeGreaterThan(0);
       expect(fixtures.every((fixture) => fixture.source !== 'recorded')).toBe(true);

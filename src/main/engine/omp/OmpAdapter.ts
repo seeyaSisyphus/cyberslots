@@ -62,7 +62,18 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { BackgroundLedger } from '../backgroundLedger';
-import { PendingToolCards } from '../pendingToolCards';
+import {
+  ToolCardRegistry,
+  isTerminal,
+  type ToolCardPatch,
+  type ToolCardState,
+} from '../lifecycle/toolCardRegistry';
+import {
+  QuestionRegistry,
+  type QuestionAnswerInput,
+  type QuestionSettleReason,
+  type QuestionState,
+} from '../lifecycle/questionRegistry';
 import { SubagentStream, SUBAGENT_LINE_MAX, type SubagentProgressFrame } from '../subagentStream';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { TurnUsageAccumulator } from '../turnUsage';
@@ -71,6 +82,7 @@ import {
   buildToolCard,
   buildToolContent,
   type ToolCardContentInput,
+  type ToolCardFrame,
 } from '../toolCard';
 import { prepareOmpPromptFrame, prepareOmpSteerFrame } from './outboundPayload';
 import { resultText, toolResultLocationsFor } from './toolResult';
@@ -222,12 +234,17 @@ interface PendingApproval {
   descriptor: ToolApprovalDescriptor;
 }
 
-/** 富 `ask` 帧的整单流程（逐问出卡，收齐后一次性 `answers[]`）。 */
+/**
+ * 富 `ask` 帧的整单流程（逐问出卡，收齐后一次性 `answers[]`）。
+ *
+ * **只是协议聚合**：待答 / 作答 / 跳过 / 结清状态的单一真源在 `QuestionRegistry`；
+ * 这里保留整单的协议原文（收齐后要按顺序一次性回包）与已出到第几问。作答也不再
+ * 在这里存第二份 —— 整单回包的每问答案一律从 registry 的账推导。
+ */
 interface AskFlow {
   /** 引擎侧整单 request id（应答用它，不是逐问卡的 requestId）。 */
   uiId: string;
   questions: AskQuestion[];
-  answers: Map<string, { options?: string[]; note?: string }>;
   /** 已出到第几问。 */
   step: number;
 }
@@ -703,6 +720,21 @@ function askStepRequestId(uiId: string, idx: number): string {
   return `${uiId}#${idx}`;
 }
 
+/** registry 状态 → 完整结构帧（终态专用：开卡结构由 registry 保证不会缺）。
+ *  `turnId` 用**本帧回合**：后台卡可在开卡回合之后收尾，registry 内部归属开卡回合。 */
+function toolCardFrameFromState(state: ToolCardState, turnId: number): ToolCardFrame {
+  return {
+    turnId,
+    toolCallId: state.toolCallId,
+    ...(state.toolName === undefined ? {} : { toolName: state.toolName }),
+    ...(state.toolKind === undefined ? {} : { toolKind: state.toolKind }),
+    ...(state.title === undefined ? {} : { title: state.title }),
+    status: state.status,
+    ...(state.content === undefined ? {} : { content: state.content }),
+    ...(state.locations === undefined ? {} : { locations: state.locations }),
+  };
+}
+
 /** 未解析出工具信息时的兜底描述符（`rawTitle` 原样作正文，保证信息不丢）。 */
 function unknownApproval(rawTitle: string | undefined): ToolApprovalDescriptor {
   return {
@@ -986,8 +1018,12 @@ export class OmpAdapter implements EngineAdapter {
   private readonly turnWatchdog: TurnWatchdog;
   private readonly turnUsage = new TurnUsageAccumulator();
   private readonly settledTools = new SettledTools();
-  /** 开卡结构化内容（diff/command/taskPrompt）与终态文本的配对台账。 */
-  private readonly pendingToolCards = new PendingToolCards();
+  /** 工具卡状态机（内核件 `lifecycle/toolCardRegistry`）：开卡 upsert、终态只能 settle
+   *  合并。omp 的终态帧本来就是**整卡重建**（toolName/toolKind/status/content/locations
+   *  全带），迁移前靠 `PendingToolCards` 台账把开卡 diff/command/taskPrompt 补回来；
+   *  现在开卡结构落在 registry，终态帧发 registry 合并后的结构化整卡（kimi 范式），
+   *  结构上不可能再把开卡结构冲掉。 */
+  private readonly toolCards = new ToolCardRegistry();
 
   /** 子代理视图（viewKey → 卡状态 + 过程流）。键语义见 `SubagentView.viewKey`：
    *  普通路径 `${cardId}::${id}`（同卡多成员各自一条），拆卡路径 = `cardId`。 */
@@ -1058,6 +1094,12 @@ export class OmpAdapter implements EngineAdapter {
   /** 挂起审批，键 = 引擎帧 id（并发两审批**按帧 id 路由**，与到达顺序无关 ——
    *  12 号探针实测两帧同毫秒到达、先答第二个也正确路由）。 */
   private readonly pendingApprovals = new Map<string, PendingApproval>();
+  /** 提问卡状态机（内核件 `lifecycle/questionRegistry`）：待答 / 作答 / 跳过 / 结清
+   *  的**单一真源**。富 `ask` 与 select 回退两条路径都落这里；下面的 `askFlows` /
+   *  `askSteps` / `pendingSingles` 只是协议聚合与「这张卡属于哪一问」的索引，**不承载
+   *  未答状态** —— 任何 pending 判定都必须问 registry（已结清 / 未知 id 的迟到作答
+   *  幂等丢弃），任何收卡载荷都必须从 registry 的作答账回带。 */
+  private readonly questions = new QuestionRegistry();
   /** 富 `ask` 整单流程，键 = 引擎的整单 request id。 */
   private readonly askFlows = new Map<string, AskFlow>();
   /** 逐问卡的 requestId（`${uiId}#${idx}`）→ 归属。 */
@@ -1226,6 +1268,14 @@ export class OmpAdapter implements EngineAdapter {
   private async spawnEngine(): Promise<PermissionMode> {
     // 新进程的作业 id 从 1 重来：推进代际，让 rail taskId / 账本 key 与上一代隔离。
     this.spawnGen += 1;
+    // 新一代进程的 toolCallId 空间与旧代无关：工具卡状态机随 spawn 作废（同 claude）。
+    this.toolCards.clear();
+    // 换代：旧代提问卡已不可能再作答 —— 索引整代作废、registry 清账（旧代答案绝不
+    // 串到新进程同 id 的卡上）。respawn 路径已先 `withdrawPendingInputs('cancel')` 收口。
+    this.questions.clear();
+    this.askFlows.clear();
+    this.askSteps.clear();
+    this.pendingSingles.clear();
     const options = this.spawnOptions();
     const spec = resolveOmpCli(buildOmpArgs(options), this.opts.cliPath);
     const transport = createOmpTransport({ command: spec.command, args: spec.args, cwd: this.opts.cwd, env: ompSpawnEnv(), onFrame: (frame) => this.handleFrame(frame), onExit: (exit) => this.handleExit(exit) }, this.opts.createTransport);
@@ -1300,14 +1350,15 @@ export class OmpAdapter implements EngineAdapter {
     this.batchTaskMembers.clear();
     this.recentRuns.clear();
     this.resultScanLens.clear();
-    this.pendingToolCards.clear();
+    // 会话销毁：工具卡状态机同组作废（dispose 不广播收卡，与 subagent 同口径）。
+    this.toolCards.clear();
     this.cardMemberSeq.clear();
     this.bgTaskSigs.clear();
     this.bgAsyncTaskIds.clear();
     this.toolTitles.clear();
     this.subagentUsage.clear();
     this.settleCommandsReady();
-    this.withdrawPendingInputs();
+    this.withdrawPendingInputs('dispose');
     // 在途宿主工具调用先取消（AbortController 传给 MCP client），再关桥。
     this.settleHostCalls();
     await this.closeHostTools();
@@ -1321,22 +1372,38 @@ export class OmpAdapter implements EngineAdapter {
     await transport?.dispose();
   }
 
-  /** 撤销全部挂起审批 / 提问卡并各发一条 `permission.resolved`（卡面据此收口）。 */
-  private withdrawPendingInputs(): void {
+  /**
+   * 撤销全部挂起审批 / 提问卡并各发一条 `permission.resolved`（卡面据此收口）。
+   *
+   * 提问卡先由 registry 按原因结清（已答卡按答案结算、未答落 skipped/cancelled），
+   * 再逐张回带 registry 的作答账 —— 取消 / dispose / 换代出口也不能把已答卡落成
+   * 「已跳过」（kimi `f3183b76` 的同族出口，契约 521）。
+   */
+  private withdrawPendingInputs(reason: QuestionSettleReason = 'cancel'): void {
     for (const [requestId] of this.pendingApprovals) {
       this.respondUi(requestId, { cancelled: true });
       this.emit({ type: 'permission.resolved', requestId });
     }
+    this.questions.settleOpen(reason);
     for (const [uiId, flow] of this.askFlows) {
       // 整单只发一帧 cancelled（逐问卡各自收口）。
       this.respondUi(uiId, { cancelled: true });
       for (let idx = 0; idx < flow.questions.length; idx += 1) {
-        this.emit({ type: 'permission.resolved', requestId: askStepRequestId(uiId, idx) });
+        const requestId = askStepRequestId(uiId, idx);
+        this.emit({
+          type: 'permission.resolved',
+          requestId,
+          ...(this.questionEcho(requestId) ?? {}),
+        });
       }
     }
     for (const [requestId, pending] of this.pendingSingles) {
       this.respondUi(pending.uiId, { cancelled: true });
-      this.emit({ type: 'permission.resolved', requestId });
+      this.emit({
+        type: 'permission.resolved',
+        requestId,
+        ...(this.questionEcho(requestId) ?? {}),
+      });
     }
     this.pendingApprovals.clear();
     this.askFlows.clear();
@@ -1365,6 +1432,10 @@ export class OmpAdapter implements EngineAdapter {
     const transport = this.requireTransport();
     this.sessionSettled = false;
     this.promptSettled = false;
+    // 新回合起点清工具卡状态机（同 claude/kimi）：上一回合的后台卡若在后续回合迟到
+    // 收尾，`emitToolCard` 走 openAndSettle 单帧兜底（不丢卡）；这里清空只防跨回合
+    // toolCallId 空间与状态无界增长。
+    this.toolCards.clear();
 
     // 思考档：RPC 有 `set_thinking_level`（会话级热切，无需重启）—— 见 `applyThinkingLevel`。
     if (effort) await this.applyThinkingLevel(effort);
@@ -1442,7 +1513,7 @@ export class OmpAdapter implements EngineAdapter {
     const transport = this.transport;
     if (!transport || this.disposed) return;
     // **先撤挂起审批/提问卡**（引擎停在等授权/等作答上时中断救不回来），再发协议中断。
-    this.withdrawPendingInputs();
+    this.withdrawPendingInputs('cancel');
     // 在途宿主工具调用随回合取消（否则 MCP 侧仍在跑，结果回来时回合已收）。
     this.settleHostCalls();
     this.turnWatchdog.resume();
@@ -1611,6 +1682,9 @@ export class OmpAdapter implements EngineAdapter {
    * 应答路由（requestId 三路）：挂起审批 / 富 ask 的某一问 / 单值帧（select·confirm·
    * input·editor）。工具服务层（browser/computer）的审批在 SessionManager 侧按
    * requestId 前缀拦掉，不会到这里。
+   *
+   * 提问两路的 pending 判定**一律问 `QuestionRegistry`**（索引只回答「属于哪一问」）：
+   * 已结清 / 未知 id 的迟到作答幂等丢弃 —— 不重复回包、答案不回退（契约 521）。
    */
   answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
     // 第一行 resume 看门狗（出卡时 pause 过，漏 resume 会永久停表）。
@@ -1620,13 +1694,15 @@ export class OmpAdapter implements EngineAdapter {
       this.answerApproval(requestId, approval, optionId, note);
       return;
     }
+    const state = this.questions.get(requestId);
+    const pending = state?.status === 'pending';
     const step = this.askSteps.get(requestId);
-    if (step) {
+    if (pending && step) {
       this.answerAskStep(step, requestId, optionId, note);
       return;
     }
     const single = this.pendingSingles.get(requestId);
-    if (single) {
+    if (pending && single) {
       this.answerSingleQuestion(requestId, single, optionId, note);
       return;
     }
@@ -2264,7 +2340,6 @@ export class OmpAdapter implements EngineAdapter {
     const args = isRecord(frame.args) ? frame.args : undefined;
     const intent = str(frame.intent);
     const content = buildToolContent(toolCardContentFor(toolName, args, intent) ?? {});
-    this.pendingToolCards.open(toolCallId, content !== undefined ? { content } : {});
     // N>1 批量 task：拆成每成员一张卡（父派发卡抑制）。start 即发 receipt 卡，
     // 保证「派发时刻卡面可识别」（契约 199）；ack/lifecycle 到达后升级为运行态。
     if (toolName === 'task') {
@@ -2278,8 +2353,8 @@ export class OmpAdapter implements EngineAdapter {
           this.emitSubagentCard(view, { status: 'in_progress', background: false, receipt: true });
         });
         this.batchTaskMembers.set(toolCallId, cardIds);
-        // 父派发不建卡：开卡缓存也不能留下（否则直到 dispose 才释放）。
-        this.pendingToolCards.settle(toolCallId, {});
+        // 父派发不建卡：`emitToolCard` 对批量父 id 直接返回，registry 里也不留卡
+        //（否则要等 dispose 才释放）。
         return;
       }
     }
@@ -2343,8 +2418,7 @@ export class OmpAdapter implements EngineAdapter {
     // N>1 批量 task 的父卡抑制：ack 的 details.progress[] 确认成员并升级 receipt 卡；
     // 父派发本身不建卡（用户裁定：正文只显示子代理卡）。
     if (this.batchTaskParents.has(toolCallId)) {
-      // 父派发卡不建卡，但开卡缓存必须在此出账（不能等 dispose）。
-      this.pendingToolCards.settle(toolCallId, {});
+      // 父派发卡不建卡（`emitToolCard` 抑制），registry 里也不留卡，无需出账。
       this.syncBatchMembersFromAck(toolCallId, frame);
       this.toolTitles.delete(toolCallId);
       this.resultScanLens.delete(`${toolCallId}:update`);
@@ -2359,21 +2433,21 @@ export class OmpAdapter implements EngineAdapter {
     const detached = str(asyncJobOf(frame.result)?.state) === 'running';
     const isLoading = detached && toolName === 'task';
     const status: ToolCallStatus = frame.isError === true ? 'failed' : isLoading ? 'in_progress' : 'completed';
-    // 终态必须合并开卡内容（diff/command/taskPrompt 等），不能从零重建。
-    const settled = this.pendingToolCards.settle(
-      toolCallId,
+    // 终态只给本帧补丁（文本 / background / receipt / locations）；开卡结构（diff /
+    // command / taskPrompt）由 `emitToolCard` 里的 registry settle 逐键合并保留，绝不
+    // 从零重建。
+    const content = buildToolContent(
       isLoading
         ? { ...(text !== undefined ? { text } : {}), background: true, receipt: true }
         : text !== undefined
           ? { text }
           : {},
-      locations,
     );
     this.emitToolCard(turn, toolCallId, toolName, undefined, {
       ...(title !== undefined ? { title } : {}),
       status,
-      ...(settled.content !== undefined ? { content: settled.content } : {}),
-      ...(settled.locations !== undefined ? { locations: settled.locations } : {}),
+      ...(content !== undefined ? { content } : {}),
+      ...(locations !== undefined ? { locations } : {}),
     });
     // 卡已收口：标题账本按 toolCallId 释放（长会话不随工具调用数增长）。
     this.toolTitles.delete(toolCallId);
@@ -2703,6 +2777,15 @@ export class OmpAdapter implements EngineAdapter {
     this.asyncWorkCeilingTimer = undefined;
   }
 
+  /**
+   * 工具卡的唯一发射口（tool_use 开卡 / 进度 / tool_result 终态）。
+   *
+   * 开卡/进度帧**保持本帧补丁形状**（`takeToolTitle` 已冻结标题，只在新定时下发；
+   * 回吐整卡会把同一标题重复成后续帧的覆盖，也会让过程流正文翻倍）。
+   * 终态帧按 omp 既有形态发**结构化整卡**：迁移前它由 `PendingToolCards` 把开卡
+   * content/locations 补回来，现在由 registry `settle` 逐键合并 —— 开卡 diff /
+   * command / taskPrompt / locations 一个不少，结构上不可能再被终态帧冲掉。
+   */
   private emitToolCard(
     turnId: number,
     toolCallId: string,
@@ -2729,19 +2812,46 @@ export class OmpAdapter implements EngineAdapter {
         if (captured) content = { ...(content ?? {}), ...captured };
       }
     }
-    const card = buildToolCard(
-      {
-        turnId,
-        toolCallId,
-        ...(cleaned !== undefined ? { title: cleaned } : {}),
-        toolKind: ompToolKind(toolName),
-        ...(toolName ? { toolName } : {}),
-        ...(extra.status !== undefined ? { status: extra.status } : {}),
-        ...(content !== undefined ? { content } : {}),
-        ...(extra.locations !== undefined ? { locations: extra.locations } : {}),
-      },
-      { cwd: this.opts.cwd, settled: this.settledTools },
-    );
+    const toolKind = ompToolKind(toolName);
+    // registry 归属开卡回合：后台/迟到帧可能落在后续回合，事件 turnId 仍用本帧回合。
+    const existing = this.toolCards.get(toolCallId);
+    const patch: ToolCardPatch = {
+      ...(toolName ? { toolName } : {}),
+      ...(toolKind !== undefined ? { toolKind } : {}),
+      ...(cleaned !== undefined ? { title: cleaned } : {}),
+      ...(extra.status !== undefined ? { status: extra.status } : {}),
+      ...(content !== undefined ? { content } : {}),
+      ...(extra.locations !== undefined ? { locations: extra.locations } : {}),
+    };
+    // 非终态（开卡 / 进度 / detached task 回执）：只合并状态，帧保持补丁形状。
+    if (!isTerminal(extra.status)) {
+      this.toolCards.upsert(toolCallId, existing?.turnId ?? turnId, patch);
+      const card = buildToolCard(
+        {
+          turnId,
+          toolCallId,
+          ...(cleaned !== undefined ? { title: cleaned } : {}),
+          toolKind,
+          ...(toolName ? { toolName } : {}),
+          ...(extra.status !== undefined ? { status: extra.status } : {}),
+          ...(content !== undefined ? { content } : {}),
+          ...(extra.locations !== undefined ? { locations: extra.locations } : {}),
+        },
+        { cwd: this.opts.cwd, settled: this.settledTools },
+      );
+      if (card) this.emit(card);
+      return;
+    }
+    // 终态：未开卡（跨代/迟到/无 start 的结果帧）显式走 openAndSettle 单帧兜底，
+    // 保持迁移前「终态帧可自成一卡」的行为，不因内核接入丢卡。
+    const state: ToolCardState =
+      existing === undefined
+        ? this.toolCards.openAndSettle(toolCallId, turnId, patch)
+        : this.toolCards.settle(toolCallId, existing.turnId, patch);
+    const card = buildToolCard(toolCardFrameFromState(state, turnId), {
+      cwd: this.opts.cwd,
+      settled: this.settledTools,
+    });
     if (card) this.emit(card);
   }
 
@@ -4294,14 +4404,30 @@ export class OmpAdapter implements EngineAdapter {
       this.askSteps.delete(requestId);
       const flow = this.askFlows.get(step.uiId);
       if (flow) this.askFlows.delete(step.uiId);
-      this.emit({ type: 'permission.resolved', requestId });
+      // 引擎侧取消 = 该卡已不可能再作答：registry 显式结清（未答 → cancelled）。
+      this.questions.settle(requestId, 'cancelled');
+      this.emit({ type: 'permission.resolved', requestId, ...(this.questionEcho(requestId) ?? {}) });
+      this.turnWatchdog.resume();
+      return;
+    }
+    // 富 ask 的引擎侧取消可能按**整单 uiId** 到达（逐问卡的 requestId 是 `${uiId}#${idx}`）：
+    // 整单撤掉，并逐张结清在册卡（未答 → cancelled）。
+    if (this.askFlows.has(requestId)) {
+      this.askFlows.delete(requestId);
+      for (const [stepId, stepInfo] of [...this.askSteps]) {
+        if (stepInfo.uiId !== requestId) continue;
+        this.askSteps.delete(stepId);
+        this.questions.settle(stepId, 'cancelled');
+        this.emit({ type: 'permission.resolved', requestId: stepId, ...(this.questionEcho(stepId) ?? {}) });
+      }
       this.turnWatchdog.resume();
       return;
     }
     const single = this.pendingSingles.get(requestId);
     if (single) {
       this.pendingSingles.delete(requestId);
-      this.emit({ type: 'permission.resolved', requestId });
+      this.questions.settle(requestId, 'cancelled');
+      this.emit({ type: 'permission.resolved', requestId, ...(this.questionEcho(requestId) ?? {}) });
       this.turnWatchdog.resume();
     }
   }
@@ -4375,7 +4501,7 @@ export class OmpAdapter implements EngineAdapter {
       this.respondUi(id, { answers: questions.map((question) => autoAnswerFor(question)) });
       return;
     }
-    const flow: AskFlow = { uiId: id, questions, answers: new Map(), step: 0 };
+    const flow: AskFlow = { uiId: id, questions, step: 0 };
     this.askFlows.set(id, flow);
     this.surfaceAskStep(flow, 0);
   }
@@ -4386,7 +4512,6 @@ export class OmpAdapter implements EngineAdapter {
     if (!question) return;
     flow.step = idx;
     const requestId = askStepRequestId(flow.uiId, idx);
-    this.askSteps.set(requestId, { kind: 'ask-step', uiId: flow.uiId, idx });
     const options: PermissionOptionView[] = question.options.map((option) => ({
       optionId: option.label,
       name: option.label,
@@ -4395,6 +4520,17 @@ export class OmpAdapter implements EngineAdapter {
     // 「跳过」必须是一个**显式选项**：`{cancelled:true}` 在 RPC 面 = abort 整回合
     // （10 号探针 §6），不能用来表达「这题不答」；跳过走空 `selectedOptions`。
     options.push({ optionId: SKIP_OPTION_ID, name: L('跳过', 'Skip'), kind: 'reject_once' });
+    const turnId = this.activeTurn ? this.activeTurn.id : this.turnId;
+    // 出卡即落 registry：待答状态单一真源；索引只回答「属于整单的第几问」。
+    // 同一 pending 卡重复 open 幂等（不重置作答），结清后同 id 再开为新代。
+    this.questions.open(requestId, {
+      options,
+      multi: question.multi,
+      ...(question.header === undefined ? {} : { header: question.header }),
+      flowId: flow.uiId,
+      turnId,
+    });
+    this.askSteps.set(requestId, { kind: 'ask-step', uiId: flow.uiId, idx });
     const recommended = recommendedLabel(question);
     const bodyLines = [
       question.header ?? '',
@@ -4407,7 +4543,7 @@ export class OmpAdapter implements EngineAdapter {
     this.turnWatchdog.pause();
     this.emit({
       type: 'permission.request',
-      turnId: this.activeTurn ? this.activeTurn.id : this.turnId,
+      turnId,
       requestId,
       isQuestion: true,
       ...(question.multi ? { multiSelect: true } : {}),
@@ -4420,11 +4556,12 @@ export class OmpAdapter implements EngineAdapter {
   }
 
   /**
-   * 单问作答。
-   *   · `__back__`（`ASK_BACK_OPTION_ID`）→ 回上一题（同 requestId 重出前卡；首题按跳过）；
-   *   · `undefined`（UI 取消）→ 整单 `{cancelled:true}`（引擎 abort 该回合，与 Esc 同义）；
-   *   · `skip` → 该问留空（`selectedOptions: []`），回合继续；
-   *   · note（自由文本）→ `customInput`（单选下与多选互斥，见 `askForm.askAnswerFor`）。
+   * 单问作答。作答与收卡结论都先落 `QuestionRegistry`（唯一写入口），再由账回带：
+   *   · `__back__`（`ASK_BACK_OPTION_ID`）→ 回上一题（当前卡未答按取消收卡，同一
+   *     requestId 重出前卡；首题没有上一题 → 按显式跳过兜底）；
+   *   · 无选项无 note（UI 取消）→ 整单 `{cancelled:true}`（引擎 abort 该回合，与 Esc 同义）；
+   *   · `skip` → 该问空 `selectedOptions`（账上记「空答案」的显式跳过，回合继续）；
+   *   · note（自由文本）→ `customInput`（单选下 note 独占答案，见 `askForm.askAnswerFor`）。
    */
   private answerAskStep(
     pending: PendingQuestion,
@@ -4433,61 +4570,58 @@ export class OmpAdapter implements EngineAdapter {
     note: string | undefined,
   ): void {
     const flow = this.askFlows.get(pending.uiId);
-    if (!flow) {
+    const state = this.questions.get(requestId);
+    // 已结清 / flow 已撤：迟到或重复作答幂等丢弃（不重复回包、答案不回退 —— 契约 521）。
+    if (!flow || state === undefined || state.status !== 'pending') {
       this.askSteps.delete(requestId);
+      this.questions.settle(requestId, 'cancelled');
       return;
     }
     const noteText = note?.trim();
     const raw = Array.isArray(optionId) ? optionId.filter((o) => typeof o === 'string') : optionId;
-    const selected: string | undefined = Array.isArray(raw) ? raw[0] : raw;
+    const selectedRaw: string[] = raw === undefined ? [] : Array.isArray(raw) ? raw : [raw];
+    const question = flow.questions[pending.idx];
 
-    if (!noteText && selected === ASK_BACK_OPTION_ID) {
-      this.askSteps.delete(requestId);
-      this.emit({ type: 'permission.resolved', requestId });
+    if (!noteText && selectedRaw.length === 1 && selectedRaw[0] === ASK_BACK_OPTION_ID) {
       if (pending.idx > 0) {
+        // 回上一题：当前卡未答 → 取消口径收卡（裸 resolved），同一 requestId 重出前卡；
+        // registry 重开为新代，旧答案不会串到新卡。
+        this.questions.settle(requestId, 'cancelled');
+        this.askSteps.delete(requestId);
+        this.emit({ type: 'permission.resolved', requestId });
         this.surfaceAskStep(flow, pending.idx - 1);
-      } else {
-        // 首题没有上一题 —— 按「跳过」兜底（`ASK_BACK_OPTION_ID` 不是引擎选项，不能下发）。
-        const first = flow.questions[pending.idx];
-        if (first) flow.answers.set(first.id, {});
-        if (flow.questions.length > pending.idx + 1) this.surfaceAskStep(flow, pending.idx + 1);
-        else this.finishAskFlow(flow);
+        return;
       }
+      // 首题没有上一题 —— 按「显式跳过」兜底（`__back__` 不是引擎选项，不能下发）。
+      this.settleAskAnswer(requestId, { selected: [] });
+      if (flow.questions.length > pending.idx + 1) this.surfaceAskStep(flow, pending.idx + 1);
+      else this.finishAskFlow(flow);
       return;
     }
 
-    if (!noteText && selected === undefined) {
-      // 取消 = abort 整回合：整单只发一帧 cancelled，并收口全部逐问卡。
+    if (!noteText && selectedRaw.length === 0) {
+      // 取消 = abort 整回合：整单只发一帧 cancelled，并收口全部逐问卡（不留 pending）。
+      this.questions.settle(requestId, 'cancelled');
       this.askSteps.delete(requestId);
       this.askFlows.delete(pending.uiId);
       this.respondUi(pending.uiId, { cancelled: true });
       this.emit({ type: 'permission.resolved', requestId });
+      this.settleOpenQuestions('cancel');
       if (this.activeTurn) this.emit({ type: 'session.status', status: 'running' });
       return;
     }
 
-    const question = flow.questions[pending.idx];
     if (!question) {
+      this.questions.settle(requestId, 'cancelled');
       this.askSteps.delete(requestId);
       return;
     }
-    if (noteText) {
-      flow.answers.set(question.id, { options: Array.isArray(raw) ? raw : [], note: noteText });
-    } else if (selected === SKIP_OPTION_ID) {
-      flow.answers.set(question.id, {});
-    } else {
-      flow.answers.set(question.id, Array.isArray(raw) ? { options: raw } : { options: [selected!] });
-    }
-    this.askSteps.delete(requestId);
-    // `skip` 是本地显式选项（引擎回 `selectedOptions: []`）：resolved 仍须回带它 ——
-    // 漏掉会让调用方把「已作答的跳过」记成未应答，折叠层也会把卡片落成 `__cancelled__`
-    //（与 kimi/dsh 的 skip 语义对齐）。
-    const answeredOptionId = noteText ? undefined : raw;
-    this.emit({
-      type: 'permission.resolved',
-      requestId,
-      ...(answeredOptionId !== undefined ? { optionId: answeredOptionId } : {}),
-      ...(noteText ? { note: noteText } : {}),
+    // `skip` 是适配器本地显式选项 —— 绝不能当引擎选项 label 下发；note 在单选下独占
+    // 答案（`askAnswerFor` 同口径），多选允许选项叠加自由文本。
+    const selected = selectedRaw.filter((id) => id !== SKIP_OPTION_ID);
+    this.settleAskAnswer(requestId, {
+      selected: noteText !== undefined && !question.multi ? [] : selected,
+      ...(noteText === undefined ? {} : { custom: noteText }),
     });
 
     if (pending.idx + 1 < flow.questions.length) {
@@ -4497,12 +4631,92 @@ export class OmpAdapter implements EngineAdapter {
     this.finishAskFlow(flow);
   }
 
-  /** 收齐作答：一次整单回包（`answers[]` 顺序与 questions 逐一对应，否则引擎抛错）。 */
+  /**
+   * 单问作答落账 + 收卡：答案先写 registry（唯一写入口），收卡载荷由账回带。
+   * 结论也由 registry 推导（空 selected 无 custom = `skipped`；否则 `answered`）——
+   * 因此显式跳过会回带 `optionId:'skip'`，不会退化成「没答」。
+   */
+  private settleAskAnswer(requestId: string, answer: QuestionAnswerInput): void {
+    this.questions.answer(requestId, answer);
+    this.questions.settle(requestId, 'answered');
+    this.askSteps.delete(requestId);
+    this.emit({
+      type: 'permission.resolved',
+      requestId,
+      ...(this.questionEcho(requestId) ?? {}),
+    });
+  }
+
+  /**
+   * 收齐作答：一次整单回包（`answers[]` 顺序与 questions 逐一对应，否则引擎抛错）。
+   * 每问答案从 registry 的账推导（不另存一份作答表）：已答卡按最后写入的答案，
+   * 显式跳过 = 空 `selectedOptions`，多选保留选项叠加的自由文本。
+   */
   private finishAskFlow(flow: AskFlow): void {
-    const answers = flow.questions.map((question) => askAnswerFor(question, flow.answers.get(question.id) ?? {}));
+    const answers = flow.questions.map((question, idx) => {
+      const answer = this.questions.get(askStepRequestId(flow.uiId, idx))?.answer;
+      return askAnswerFor(question, {
+        options: answer === undefined ? [] : [...answer.selected],
+        ...(answer?.custom === undefined ? {} : { note: answer.custom }),
+      });
+    });
     this.askFlows.delete(flow.uiId);
     this.respondUi(flow.uiId, { answers });
     if (this.activeTurn) this.emit({ type: 'session.status', status: 'running' });
+  }
+
+  /**
+   * 从 registry 的作答账生成 `permission.resolved` 回带载荷（**唯一回带点**）。
+   * - 有选项：单选回字符串 / 多选或多值回数组，原样给折叠层；
+   * - 只有自定义文本：回 `note`（与既有 note 语义一致）；
+   * - 显式跳过（空 selected、无 custom）：回 `optionId:'skip'` —— 这是「已跳过」的
+   *   显式结论，不是「没答」；裸事件会被折叠层按未答=取消处理（契约 521）；
+   * - 无答案（取消 / 终态收口）：不伪造载荷。
+   */
+  private questionEcho(requestId: string): { optionId?: string | string[]; note?: string } | undefined {
+    const state = this.questions.get(requestId);
+    const answer = state?.answer;
+    if (state === undefined || answer === undefined) return undefined;
+    if (answer.selected.length > 0) {
+      const optionId =
+        state.multi || answer.selected.length > 1 ? [...answer.selected] : answer.selected[0]!;
+      return { optionId, ...(answer.custom === undefined ? {} : { note: answer.custom }) };
+    }
+    if (answer.custom !== undefined) return { note: answer.custom };
+    return { optionId: SKIP_OPTION_ID };
+  }
+
+  /**
+   * 回合终态 / 取消 / dispose / 换代 / 进程退出：仍 pending 的提问卡显式结清，绝不留
+   * 悬空（已答卡按答案结算，未答按原因落 `skipped`/`cancelled`）。
+   *
+   * `askSteps` / `pendingSingles` / `askFlows` 不承载未答状态，随结清一并移除（迟到帧
+   * 不会再路由到已撤的卡）。本方法**不发** `permission.resolved`：回合终态的未答卡由
+   * 折叠层在 `turn.ended` 收口；需要卡面事件收口的出口（取消 / dispose / 换代 / 引擎
+   * 退出）走 `withdrawPendingInputs`（先调本方法，再逐张回带答案）。
+   */
+  private settleOpenQuestions(reason: QuestionSettleReason): readonly QuestionState[] {
+    const settled = this.questions.settleOpen(reason);
+    // 索引清理按 registry 的**当前状态**而不是只按本次结清集：已答卡的索引也要掉，
+    // 否则会留下一条能路由迟到作答的假 pending。
+    for (const requestId of [...this.askSteps.keys()]) {
+      if (this.questions.get(requestId)?.status !== 'pending') this.askSteps.delete(requestId);
+    }
+    for (const requestId of [...this.pendingSingles.keys()]) {
+      if (this.questions.get(requestId)?.status !== 'pending') this.pendingSingles.delete(requestId);
+    }
+    for (const [uiId] of [...this.askFlows]) {
+      const stillOpen = [...this.askSteps.values()].some((step) => step.uiId === uiId);
+      if (!stillOpen) this.askFlows.delete(uiId);
+    }
+    if (settled.length > 0) {
+      log.debug('engine.omp', 'settled open questions', {
+        reason,
+        count: settled.length,
+        answered: settled.filter((state) => state.outcome === 'answered').length,
+      });
+    }
+    return settled;
   }
 
   // ---- 单值帧（select 回退 / confirm / input / editor）
@@ -4525,7 +4739,6 @@ export class OmpAdapter implements EngineAdapter {
       this.respondUi(id, autoResponseFor(question));
       return;
     }
-    this.pendingSingles.set(id, { question, uiId: id });
     this.turnWatchdog.pause();
     const options: PermissionOptionView[] =
       question.method === 'confirm'
@@ -4539,9 +4752,14 @@ export class OmpAdapter implements EngineAdapter {
       question.placeholder ? L(`占位提示：${question.placeholder}`, `Placeholder: ${question.placeholder}`) : '',
       question.prefill ? L(`预填：${question.prefill}`, `Prefilled: ${question.prefill}`) : '',
     ].filter((part) => part.length > 0);
+    const turnId = this.activeTurn ? this.activeTurn.id : this.turnId;
+    // 出卡即落 registry：select 回退 / confirm / input / editor 与富 ask 同为提问面，
+    // 待答状态单一真源（索引 `pendingSingles` 只存回包所需的协议原文）。
+    this.questions.open(id, { options, turnId });
+    this.pendingSingles.set(id, { question, uiId: id });
     this.emit({
       type: 'permission.request',
-      turnId: this.activeTurn ? this.activeTurn.id : this.turnId,
+      turnId,
       requestId: id,
       isQuestion: true,
       title: question.title || defaultSingleTitle(question.method),
@@ -4557,11 +4775,19 @@ export class OmpAdapter implements EngineAdapter {
     optionId: string | string[] | undefined,
     note: string | undefined,
   ): void {
+    const state = this.questions.get(requestId);
+    // 已结清 / 未知：迟到或重复作答幂等丢弃（不重复回包、答案不回退 —— 契约 521）。
+    if (state === undefined || state.status !== 'pending') {
+      this.pendingSingles.delete(requestId);
+      return;
+    }
     this.pendingSingles.delete(requestId);
     const noteText = note?.trim();
     const selected = Array.isArray(optionId) ? optionId[0] : optionId;
     const response = singleValueResponse(pending.question, selected, noteText);
     if (response === undefined) {
+      // 选项无法映射 → 引擎侧取消；未形成答案，registry 按取消口径收卡。
+      this.questions.settle(requestId, 'cancelled');
       this.respondUi(pending.uiId, { cancelled: true });
       if (selected !== undefined) {
         ompAudit('protocol-mismatch', 'ui-option-unmapped', {
@@ -4571,14 +4797,23 @@ export class OmpAdapter implements EngineAdapter {
         });
       }
     } else {
+      // 作答先落 registry（唯一写入口）：收卡载荷由账回带，答案不因收卡/终态丢失。
+      this.questions.answer(requestId, {
+        selected: selected === undefined ? [] : [selected],
+        ...(noteText === undefined ? {} : { custom: noteText }),
+      });
+      this.questions.settle(requestId, 'answered');
       this.respondUi(pending.uiId, response);
     }
-    this.emit({
-      type: 'permission.resolved',
-      requestId,
-      ...(selected !== undefined ? { optionId: selected } : {}),
-      ...(noteText ? { note: noteText } : {}),
-    });
+    // 已作答卡一律从 registry 回带；映射失败时保留既有的「尝试值原样回显」诊断行为。
+    const echo: { optionId?: string | string[]; note?: string } | undefined =
+      response === undefined
+        ? {
+            ...(selected === undefined ? {} : { optionId: selected }),
+            ...(noteText === undefined ? {} : { note: noteText }),
+          }
+        : this.questionEcho(requestId);
+    this.emit({ type: 'permission.resolved', requestId, ...(echo ?? {}) });
     if (this.activeTurn) this.emit({ type: 'session.status', status: 'running' });
   }
 
@@ -4991,6 +5226,12 @@ export class OmpAdapter implements EngineAdapter {
     }
     this.activeTurn = undefined;
     this.turnWatchdog.disarm();
+    // 回合终态出口：仍 pending 的提问卡已不可能再作答 —— 显式结清（未答按停因落
+    // skipped/cancelled，已答按答案结算），绝不把 pending 留给下一回合（QuestionRegistry
+    // 硬语义）。卡面由折叠层在 `turn.ended` 收口，这里不额外发 resolved 事件。
+    this.settleOpenQuestions(
+      finalStop === 'cancelled' ? 'cancel' : finalStop === 'error' ? 'error' : 'turn-end',
+    );
     // 回合终结 ⇒ 引擎重试链必须先结清（emit 在 turn.ended 之前），再清投影态。
     this.settleEngineRetry(finalStop);
     this.currentMessageId = undefined;
@@ -5078,7 +5319,7 @@ export class OmpAdapter implements EngineAdapter {
     const transport = this.transport;
     this.transport = undefined;
     this.suppressExitEmit = true;
-    this.withdrawPendingInputs();
+    this.withdrawPendingInputs('error');
     this.settleHostCalls();
     void this.closeHostTools();
     // 收口回合：settleTurn 内部会 disarm 看门狗 + 广播 `turn.ended` / `session.status idle`。
@@ -5093,7 +5334,7 @@ export class OmpAdapter implements EngineAdapter {
     log.warn('engine.omp', 'engine exited unexpectedly', { code: exit.code, signal: exit.signal ?? 'none' });
     // 引擎没了：挂起的审批/提问卡全部收口（否则卡面永远停在「等待作答」），
     // 在途宿主工具调用取消、桥关闭（11 号探针 V20：stdin 关闭即会话终止）。
-    this.withdrawPendingInputs();
+    this.withdrawPendingInputs('cancel');
     this.settleHostCalls();
     void this.closeHostTools();
     // 后台任务 rail 与后台计数一起收口：引擎已死，rail 上的任务再也等不到终态；
@@ -5124,7 +5365,7 @@ export class OmpAdapter implements EngineAdapter {
 
   /** 换审批档重启：只在空闲期执行，按会话文件路径精确恢复。 */
   private async respawnForApproval(): Promise<PermissionMode> {
-    this.withdrawPendingInputs();
+    this.withdrawPendingInputs('cancel');
     this.settleHostCalls();
     this.settleLostBackgroundTasks(
       L('引擎已重启，任务结果未知', 'Engine restarted before the task reported a result'),

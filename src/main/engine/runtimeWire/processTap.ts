@@ -73,12 +73,19 @@ function parseWireLine(line: string): Record<string, unknown> {
   }
 }
 
+/** 采集接缝只碰 stdin.write 与 stdout 的 data/end/close —— 按真实用法收最小面，
+ *  替身（测试假子进程）不必实现整个 ChildProcess。 */
+export interface TappableChild {
+  stdin: Pick<ChildProcessWithoutNullStreams['stdin'], 'write'>;
+  stdout: Pick<ChildProcessWithoutNullStreams['stdout'], 'on' | 'once' | 'off'>;
+}
+
 /**
  * 给已 spawn 的子进程挂采集（就地修改 `stdin.write`，不改其它字段）。
  * 返回解绑函数（测试/收尾用；生产中随进程退出自然失效）。
  */
 export function tapChildProcessForRecording(
-  child: ChildProcessWithoutNullStreams,
+  child: TappableChild,
   recorder: RuntimeWireRecorder,
 ): () => void {
   const inbound = createLineTap((line) => {

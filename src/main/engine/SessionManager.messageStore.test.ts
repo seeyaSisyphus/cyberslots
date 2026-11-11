@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EngineEvent, EngineEventEnvelope, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 
 import { SessionManager } from './SessionManager';
+import { hasUnsettledToolCards } from './historyRecovery';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -59,8 +60,13 @@ function metaOf(id: string, engine: EngineId): SessionMeta {
   } as SessionMeta;
 }
 
+/** 私有会话表（本文件唯一窄化口）：只在种会话/取活会话时用；其余一律走公开 API。 */
+function sessionsOf(sm: SessionManager): Map<string, unknown> {
+  return (sm as unknown as { sessions: Map<string, unknown> }).sessions;
+}
+
 function injectSession(sm: SessionManager, id: string, engine: EngineId): void {
-  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
+  sessionsOf(sm).set(id, {
     meta: metaOf(id, engine),
     adapter: null,
     adapterLastUsedAt: Date.now(),
@@ -286,7 +292,7 @@ describe('SessionManager × messageStore 接线', () => {
     expect(existsSync(join(state.dir, 'messages', 's1.undo-bak.json'))).toBe(false);
   });
 
-  it('会话关闭（引擎销毁）：消息库淘汰后重载跑加载期收敛，残留进行态收 canceled', async () => {
+  it('会话关闭（引擎销毁）：消息库淘汰后重载跑加载期收敛，残留进行态打 bgFallbackSettled（不冒充取消/成功）', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'omp');
     attachTarget(sm);
@@ -314,12 +320,61 @@ describe('SessionManager × messageStore 接线', () => {
     const disk = () => JSON.parse(readFileSync(snapFile('s1'), 'utf8')) as UnifiedMessage[];
     expect(card(disk())?.status).toBe('in_progress');
 
-    // 下次读取按磁盘重载 + 加载期收敛（终态收敛的唯一真源）：进行态收 canceled
-    expect(card(sm.getMessages('s1'))?.status).toBe('canceled');
+    // 下次读取按磁盘重载 + 加载期收敛（终态收敛的唯一真源）：该回合**正常 end_turn** 收尾，
+    // 未终态卡属于「后台任务跨回合存活 / 引擎漏发终态帧」形态 —— restart 语义保留原运行态
+    // 并打 bgFallbackSettled（@shared 与 historyRecovery 的设计口径，2026-11-09 起），
+    // 既不冒充成功也不冒充取消；真正的中止词汇 / 无 turn_end 才收 canceled。
+    const reloaded = card(sm.getMessages('s1')) as
+      | { status?: string; content?: { bgFallbackSettled?: boolean } }
+      | undefined;
+    expect(reloaded?.status).toBe('in_progress');
+    expect(reloaded?.content?.bgFallbackSettled, '加载期收敛没有跑（消息库未淘汰？）').toBe(true);
 
     // 下次落盘把收敛结果一并带上（读路径不回写磁盘；快照写的是内存里已收敛的列表）
     await (sm as unknown as { messageStore: { snapshot: (s: string) => Promise<void> } }).messageStore.snapshot('s1');
-    expect(card(disk())?.status).toBe('canceled');
+    expect((card(disk()) as { content?: { bgFallbackSettled?: boolean } } | undefined)?.content?.bgFallbackSettled).toBe(true);
+  });
+
+  it('回合正常收尾后的残留普通工具卡不再钉住引擎忙闸（2026-11-10 kimi 升级永久排队事故）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'kimi');
+    attachTarget(sm);
+    // 有活 adapter 才会走到「能否挂起」这条判据（injectSession 默认 null）
+    const live = sessionsOf(sm).get('s1') as { meta: SessionMeta; adapter?: unknown };
+    live.adapter = { dispose: async () => undefined };
+
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    // 事故形态：引擎只发 started、从无 result 帧的普通工具卡（TowerPlan）
+    fire(sm, 's1', {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'call_00_iPg7',
+      toolName: 'TowerPlan',
+      toolKind: 'other',
+      status: 'in_progress',
+    });
+    expect(cardOf(sm, 's1', 'call_00_iPg7')?.status).toBe('in_progress');
+    // 回合在跑时它确实算「在途」—— 忙闸该有的保护，不得顺手削弱
+    expect(hasUnsettledToolCards(sm.getMessages('s1'))).toBe(true);
+    expect(sm.engineCliUpdateBlockers('kimi')).toBe(1);
+
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    // 引擎随后报回 idle（真实路径由 session.status 事件推进 meta；崩在当前这一步的
+    // 会话会永久卡 running，那是另一条攻击面）
+    live.meta.status = 'idle';
+    // 回合收尾后：卡保留原运行态（不冒充成功），但实时折叠必须与加载期收敛同口径留痕
+    const settled = cardOf(sm, 's1', 'call_00_iPg7');
+    expect(settled?.status).toBe('in_progress');
+    expect(settled?.content?.bgFallbackSettled).toBe(true);
+    expect(hasUnsettledToolCards(sm.getMessages('s1'))).toBe(false);
+    // 用户可见症状的回归锚点：忙闸归零 —— 修复前这里是 1，升级队列永远收不了口
+    expect(sm.engineCliUpdateBlockers('kimi')).toBe(0);
+
+    // 迟到的真终态帧：兜底标作废、状态收卡，忙闸保持 0
+    fire(sm, 's1', { type: 'tool.upsert', turnId: 1, toolCallId: 'call_00_iPg7', status: 'completed' });
+    expect(cardOf(sm, 's1', 'call_00_iPg7')?.status).toBe('completed');
+    expect(cardOf(sm, 's1', 'call_00_iPg7')?.content?.bgFallbackSettled).toBeUndefined();
+    expect(sm.engineCliUpdateBlockers('kimi')).toBe(0);
   });
 
   it('会话关闭：后台任务计数归零并广播 reset（不踢派发队列）', async () => {

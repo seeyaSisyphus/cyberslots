@@ -150,12 +150,12 @@ describe('RuntimeWireRecorder · 导出候选夹具', () => {
 describe('RuntimeWireRecorder · 采集失败不拖主链路', () => {
   it('record 遇到不可序列化值不抛错（getter 抛异常时静默丢弃）', () => {
     const rec = recorder();
-    const hostile = {
+    const hostile: Record<string, unknown> = {
       type: 'x',
       get boom(): string {
         throw new Error('getter exploded');
       },
-    } as unknown as Record<string, unknown>;
+    };
     expect(() => rec.record('rpc', 'in', hostile)).not.toThrow();
     // 抛错发生在脱敏遍历里时，整帧丢弃而不是留下半帧。
     expect(rec.size).toBe(0);

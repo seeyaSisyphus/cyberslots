@@ -112,6 +112,11 @@ export default defineConfig({
       // 独立 git worktree 是**同一批正式测试的另一份拷贝**，不是额外覆盖面；扫进来会
       // 让每个用例跑两遍，并且一边停在旧实现时会出现「同一用例一红一绿」的假冲突。
       '.dev/worktrees/**',
+      // 仓库根目录克隆的第三方参考仓库（开源借鉴期整仓 clone，自带 package.json /
+      // node_modules 与全量测试）。它的用例 import 自己的相对路径、依赖版本也与本仓
+      // 无关，未登记时一次全量多出 22 个文件 / 48 个必然失败的假红（2026-11-10 实测：
+      // 30 个失败文件里 22 个来自这里，把真失败淹没在校验输出里）。
+      'opencode-antigravity-auth/**',
     ],
     // setup.ts：React act 标志（全局，node 环境无害）；
     // setup-dom.ts：jsdom 缺失 API 补丁（仅在 DOM 环境生效，node 环境自动跳过）。

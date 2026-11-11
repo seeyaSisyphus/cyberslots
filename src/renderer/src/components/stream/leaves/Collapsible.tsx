@@ -21,7 +21,15 @@ export function Collapsible({ open, children }: { open: boolean; children: React
       return;
     }
     const ms = resolveMotionMs(MOTION_PANE, 200);
-    const id = setTimeout(() => setMounted(false), ms + 40);
+    const id = setTimeout(() => {
+      // 环境已拆除（vitest 每个测试文件的 jsdom window 会先于进程消失）时不再 setState：
+      // React 的 dispatchSetState → getCurrentEventPriority 会读 `window` 抛
+      // ReferenceError，被 vitest 记成 unhandled error —— 用例全绿、退出码却是 1，
+      // 会让覆盖率 lane / pack:dir 的测试基建自检整条红（2026-11-11 实测）。
+      // 生产环境 window 恒在，此判据是 no-op。
+      if (typeof window === 'undefined') return;
+      setMounted(false);
+    }, ms + 40);
     return () => clearTimeout(id);
   }, [open]);
   if (!open && !mounted) return null;

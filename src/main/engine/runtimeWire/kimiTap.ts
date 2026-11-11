@@ -11,6 +11,8 @@
  */
 import WebSocket from 'ws';
 
+import type { KimiWireSocket, KimiWireSocketCtor, KimiWireSocketFactory } from '../kimi/wireSocket';
+
 import type { RuntimeWireRecorder } from './recorder';
 
 const MAX_BODY_CHARS = 1_000_000;
@@ -32,7 +34,7 @@ function parseBody(text: string): Record<string, unknown> {
 
 export interface KimiRuntimeTap {
   fetchImpl: typeof fetch;
-  createWebSocket: (url: string, protocols: string[]) => WebSocket;
+  createWebSocket: KimiWireSocketFactory;
 }
 
 /**
@@ -45,7 +47,7 @@ export interface KimiTapDeps {
   /** 真实 fetch（默认全局）；测试注入替身。 */
   fetchImpl?: typeof fetch;
   /** 真实 ws 构造器（默认 `ws` 包）；测试注入替身。 */
-  WebSocketCtor?: typeof WebSocket;
+  WebSocketCtor?: KimiWireSocketCtor;
 }
 
 export function createKimiRuntimeTap(
@@ -81,7 +83,7 @@ export function createKimiRuntimeTap(
     return response;
   }) as typeof fetch;
 
-  const createWebSocket = (url: string, protocols: string[]): WebSocket => {
+  const createWebSocket = (url: string, protocols: string[]): KimiWireSocket => {
     const ws = new RealWebSocket(url, protocols);
     try {
       const originalSend = ws.send.bind(ws);

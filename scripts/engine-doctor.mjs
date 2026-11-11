@@ -836,11 +836,12 @@ function selftest() {
   const certSource = readFileSync(join(ROOT, 'src/shared/engineCertification.ts'), 'utf8');
   const certified = [...certSource.matchAll(/^\s{2}([a-z]+):\s*\[/gmu)].map((match) => match[1]);
   assert(certified.length > 0, '认证清单解析为空（doctor 引擎清单无从核对）');
-  // 双向相等：认证引擎必须都能被体检；doctor 能体检的引擎也必须都已进入认证清单
-  // （否则「doctor 通过」只是一个不在认证体系里的孤立结论）。
-  for (const engine of certified) {
-    assert(DOCTOR_ENGINES.includes(engine), `认证引擎 ${engine} 不在 doctor 引擎清单里`);
-  }
+  // 单向包含：doctor 能体检的引擎必须都已进入认证清单（否则「doctor 通过」只是
+  // 一个不在认证体系里的孤立结论）。**反向不成立**：doctor 是 T1 操作工具名单，
+  // 认证是证据结论 —— T2 引擎（opencode / pi / qoder）可以有 probe 认证与回放证据，
+  // 却没有 doctor 常备名单所需的全部场景夹具（2026-11-12 实测：pi 1.5.2 已认证，
+  // 现场证据只有 6 个场景，doctor 默认 10 场景必然缺 question/approval/subagent）。
+  // 认证证据的完整性由 engineCertification.snapshots 按**台账声明的场景**单独校验。
   for (const engine of DOCTOR_ENGINES) {
     assert(certified.includes(engine), `doctor 引擎 ${engine} 不在认证清单里`);
   }

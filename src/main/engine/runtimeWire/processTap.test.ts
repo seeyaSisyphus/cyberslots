@@ -1,12 +1,11 @@
 import { EventEmitter } from 'node:events';
-import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { PassThrough } from 'node:stream';
 
 import { describe, expect, it } from 'vitest';
 
 import { RuntimeWireRecorder } from './recorder';
 import { createRuntimeRecordingProcess, tapChildProcessForRecording } from './processTap';
-import type { RuntimeSpawn } from './processTap';
+import type { RuntimeSpawn, TappableChild } from './processTap';
 
 function recorder(): RuntimeWireRecorder {
   return new RuntimeWireRecorder({ engine: 'claude', maxFrames: 50, now: () => 0 });
@@ -14,7 +13,7 @@ function recorder(): RuntimeWireRecorder {
 
 /** 最小假子进程：stdin/stdout 用真实流，其余字段够适配器用即可。 */
 function fakeChild(): {
-  child: ChildProcessWithoutNullStreams;
+  child: TappableChild;
   stdinReceived: string[];
   stdin: PassThrough;
   stdout: PassThrough;
@@ -32,7 +31,7 @@ function fakeChild(): {
     exitCode: null,
     killed: false,
     kill: () => true,
-  }) as unknown as ChildProcessWithoutNullStreams;
+  });
   return { child, stdinReceived, stdin, stdout };
 }
 
@@ -126,7 +125,7 @@ describe('createRuntimeRecordingProcess', () => {
     ) => {
       calls.push({ command, args, options });
       return fakeChild().child;
-    }) as unknown as RuntimeSpawn;
+    }) as Partial<RuntimeSpawn> as RuntimeSpawn;
     const factory = createRuntimeRecordingProcess(spawnLike, rec);
     const child = factory({
       command: 'claude',

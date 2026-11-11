@@ -11,6 +11,7 @@ function recorder(): RuntimeWireRecorder {
 
 /** 最小 ws 替身：只实现适配器实际用到的 on/send/close。 */
 class FakeSocket extends EventEmitter {
+  readyState = 1;
   readonly sent: string[] = [];
   send(data: unknown): void {
     this.sent.push(String(data));
@@ -101,7 +102,7 @@ describe('createKimiRuntimeTap · WebSocket', () => {
           super();
           created = this;
         }
-      } as never,
+      },
     });
 
     const ws = tap.createWebSocket('ws://127.0.0.1:9/api/v1/ws', ['kimi-code.bearer.t']);

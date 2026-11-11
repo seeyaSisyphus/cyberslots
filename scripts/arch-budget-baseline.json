@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-10.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-11.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -22,13 +22,13 @@
     },
     "mobile/src/pages/SessionPage.tsx": {
       "branches": 1416,
-      "statements": 3413,
-      "bytes": 364774
+      "statements": 3357,
+      "bytes": 357338
     },
     "mobile/src/store/remoteStore.ts": {
-      "branches": 405,
-      "statements": 1381,
-      "bytes": 152037
+      "branches": 407,
+      "statements": 1382,
+      "bytes": 152535
     },
     "src/main/browser/BrowserService.ts": {
       "branches": 644,
@@ -36,14 +36,14 @@
       "bytes": 160197
     },
     "src/main/config/settings.ts": {
-      "branches": 542,
-      "statements": 725,
-      "bytes": 70891
+      "branches": 545,
+      "statements": 728,
+      "bytes": 71311
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2172,
-      "statements": 5019,
-      "bytes": 686554
+      "branches": 2193,
+      "statements": 5045,
+      "bytes": 695148
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 849,
@@ -51,19 +51,19 @@
       "bytes": 187502
     },
     "src/main/engine/claude/ClaudeAdapter.ts": {
-      "branches": 1466,
-      "statements": 3246,
-      "bytes": 393804
+      "branches": 1513,
+      "statements": 3382,
+      "bytes": 415454
     },
     "src/main/engine/codex/CodexAdapter.ts": {
-      "branches": 657,
-      "statements": 1443,
-      "bytes": 181266
+      "branches": 729,
+      "statements": 1603,
+      "bytes": 203374
     },
     "src/main/engine/dsh/DshAdapter.ts": {
-      "branches": 679,
-      "statements": 1703,
-      "bytes": 222587
+      "branches": 691,
+      "statements": 1721,
+      "bytes": 227009
     },
     "src/main/engine/dsh/protocol.ts": {
       "branches": 492,
@@ -71,39 +71,39 @@
       "bytes": 117646
     },
     "src/main/engine/kimi/KimiKapAdapter.ts": {
-      "branches": 690,
-      "statements": 1559,
-      "bytes": 176819
+      "branches": 733,
+      "statements": 1648,
+      "bytes": 195715
     },
     "src/main/engine/omp/OmpAdapter.ts": {
-      "branches": 1261,
-      "statements": 2553,
-      "bytes": 253044
+      "branches": 1309,
+      "statements": 2632,
+      "bytes": 266723
     },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
-      "branches": 699,
-      "statements": 1633,
-      "bytes": 187005
+      "branches": 727,
+      "statements": 1703,
+      "bytes": 198624
     },
     "src/main/engine/pi/PiAdapter.ts": {
-      "branches": 402,
-      "statements": 973,
-      "bytes": 83230
+      "branches": 414,
+      "statements": 999,
+      "bytes": 86918
     },
     "src/main/remote/remoteService.ts": {
-      "branches": 487,
-      "statements": 1075,
-      "bytes": 103910
+      "branches": 488,
+      "statements": 1077,
+      "bytes": 104451
     },
     "src/main/remote/rpcHandler.ts": {
-      "branches": 1268,
-      "statements": 2396,
-      "bytes": 263424
+      "branches": 1258,
+      "statements": 2369,
+      "bytes": 261415
     },
     "src/main/webbrowser/WebBrowserService.ts": {
-      "branches": 1044,
-      "statements": 2536,
-      "bytes": 225149
+      "branches": 1013,
+      "statements": 2523,
+      "bytes": 224811
     },
     "src/main/worktree/WorktreeService.ts": {
       "branches": 438,
@@ -111,29 +111,29 @@
       "bytes": 108929
     },
     "src/renderer/src/components/Composer.tsx": {
-      "branches": 843,
-      "statements": 1554,
-      "bytes": 215844
+      "branches": 800,
+      "statements": 1506,
+      "bytes": 202818
     },
     "src/renderer/src/components/SettingsView.tsx": {
       "branches": 646,
       "statements": 1092,
-      "bytes": 221237
+      "bytes": 221497
     },
     "src/renderer/src/components/workspace/FilePreview.tsx": {
       "branches": 643,
-      "statements": 1685,
-      "bytes": 150127
+      "statements": 1674,
+      "bytes": 149431
     },
     "src/renderer/src/store/chatStore.ts": {
-      "branches": 1069,
-      "statements": 2450,
-      "bytes": 311831
+      "branches": 1070,
+      "statements": 2457,
+      "bytes": 313227
     },
     "src/shared/types.ts": {
       "branches": 11,
       "statements": 235,
-      "bytes": 214149
+      "bytes": 214747
     }
   },
   "history": [
@@ -6824,6 +6824,582 @@
         "bytes": 187005
       },
       "reason": "opencode 已结算后台 callId 迟到帧不得翻回 in_progress（2026-11-10）"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2172,
+        "statements": 5019,
+        "bytes": 686554
+      },
+      "to": {
+        "branches": 2177,
+        "statements": 5029,
+        "bytes": 687998
+      },
+      "reason": "kimi 升级永久排队事故根因修复：升级忙闸与挂起判据解耦，SessionManager 新增 engineCliUpdateBlockersDetail 的事实采集（+5 branches / +10 statements / +1.4KB）；判据与留痕逻辑已抽到 src/main/engine/cliUpdateBusyGate.ts，本文件只留最小壳（后续可把事实采集一并外移）。仅接受本文件，未刷新其他文件的并行会话在途增长（契约 359）。"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 1416,
+        "statements": 3413,
+        "bytes": 364774
+      },
+      "to": {
+        "branches": 1417,
+        "statements": 3421,
+        "bytes": 365607
+      },
+      "reason": "引擎升级 v3 收口：多引擎升级线适配器（claude/codex/dsh/kimi/omp/opencode/pi）与会话管理/远程服务的功能必要增量；手机端后台运行徽标与输入占位（SessionPage/remoteStore）。另同步 HEAD 已提交但漏记基线的 chatStore（8715c9d2）与 types（5ec89fcc）。上述文件混有他会话在途增量，按契约 359 只刷新棘轮基线、不认领其语义；结构性拆分留待后续。"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "mobile/src/store/remoteStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 405,
+        "statements": 1381,
+        "bytes": 152037
+      },
+      "to": {
+        "branches": 407,
+        "statements": 1382,
+        "bytes": 152535
+      },
+      "reason": "引擎升级 v3 收口：多引擎升级线适配器（claude/codex/dsh/kimi/omp/opencode/pi）与会话管理/远程服务的功能必要增量；手机端后台运行徽标与输入占位（SessionPage/remoteStore）。另同步 HEAD 已提交但漏记基线的 chatStore（8715c9d2）与 types（5ec89fcc）。上述文件混有他会话在途增量，按契约 359 只刷新棘轮基线、不认领其语义；结构性拆分留待后续。"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/claude/ClaudeAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1466,
+        "statements": 3246,
+        "bytes": 393804
+      },
+      "to": {
+        "branches": 1514,
+        "statements": 3385,
+        "bytes": 415508
+      },
+      "reason": "引擎升级 v3 收口：多引擎升级线适配器（claude/codex/dsh/kimi/omp/opencode/pi）与会话管理/远程服务的功能必要增量；手机端后台运行徽标与输入占位（SessionPage/remoteStore）。另同步 HEAD 已提交但漏记基线的 chatStore（8715c9d2）与 types（5ec89fcc）。上述文件混有他会话在途增量，按契约 359 只刷新棘轮基线、不认领其语义；结构性拆分留待后续。"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/codex/CodexAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 657,
+        "statements": 1443,
+        "bytes": 181266
+      },
+      "to": {
+        "branches": 725,
+        "statements": 1601,
+        "bytes": 203007
+      },
+      "reason": "引擎升级 v3 收口：多引擎升级线适配器（claude/codex/dsh/kimi/omp/opencode/pi）与会话管理/远程服务的功能必要增量；手机端后台运行徽标与输入占位（SessionPage/remoteStore）。另同步 HEAD 已提交但漏记基线的 chatStore（8715c9d2）与 types（5ec89fcc）。上述文件混有他会话在途增量，按契约 359 只刷新棘轮基线、不认领其语义；结构性拆分留待后续。"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/dsh/DshAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 679,
+        "statements": 1703,
+        "bytes": 222587
+      },
+      "to": {
+        "branches": 695,
+        "statements": 1728,
+        "bytes": 228190
+      },
+      "reason": "引擎升级 v3 收口：多引擎升级线适配器（claude/codex/dsh/kimi/omp/opencode/pi）与会话管理/远程服务的功能必要增量；手机端后台运行徽标与输入占位（SessionPage/remoteStore）。另同步 HEAD 已提交但漏记基线的 chatStore（8715c9d2）与 types（5ec89fcc）。上述文件混有他会话在途增量，按契约 359 只刷新棘轮基线、不认领其语义；结构性拆分留待后续。"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 690,
+        "statements": 1559,
+        "bytes": 176819
+      },
+      "to": {
+        "branches": 731,
+        "statements": 1646,
+        "bytes": 194824
+      },
+      "reason": "引擎升级 v3 收口：多引擎升级线适配器（claude/codex/dsh/kimi/omp/opencode/pi）与会话管理/远程服务的功能必要增量；手机端后台运行徽标与输入占位（SessionPage/remoteStore）。另同步 HEAD 已提交但漏记基线的 chatStore（8715c9d2）与 types（5ec89fcc）。上述文件混有他会话在途增量，按契约 359 只刷新棘轮基线、不认领其语义；结构性拆分留待后续。"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/omp/OmpAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1261,
+        "statements": 2553,
+        "bytes": 253044
+      },
+      "to": {
+        "branches": 1309,
+        "statements": 2632,
+        "bytes": 266723
+      },
+      "reason": "引擎升级 v3 收口：多引擎升级线适配器（claude/codex/dsh/kimi/omp/opencode/pi）与会话管理/远程服务的功能必要增量；手机端后台运行徽标与输入占位（SessionPage/remoteStore）。另同步 HEAD 已提交但漏记基线的 chatStore（8715c9d2）与 types（5ec89fcc）。上述文件混有他会话在途增量，按契约 359 只刷新棘轮基线、不认领其语义；结构性拆分留待后续。"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 699,
+        "statements": 1633,
+        "bytes": 187005
+      },
+      "to": {
+        "branches": 725,
+        "statements": 1701,
+        "bytes": 197954
+      },
+      "reason": "引擎升级 v3 收口：多引擎升级线适配器（claude/codex/dsh/kimi/omp/opencode/pi）与会话管理/远程服务的功能必要增量；手机端后台运行徽标与输入占位（SessionPage/remoteStore）。另同步 HEAD 已提交但漏记基线的 chatStore（8715c9d2）与 types（5ec89fcc）。上述文件混有他会话在途增量，按契约 359 只刷新棘轮基线、不认领其语义；结构性拆分留待后续。"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/pi/PiAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 402,
+        "statements": 973,
+        "bytes": 83230
+      },
+      "to": {
+        "branches": 414,
+        "statements": 999,
+        "bytes": 86918
+      },
+      "reason": "引擎升级 v3 收口：多引擎升级线适配器（claude/codex/dsh/kimi/omp/opencode/pi）与会话管理/远程服务的功能必要增量；手机端后台运行徽标与输入占位（SessionPage/remoteStore）。另同步 HEAD 已提交但漏记基线的 chatStore（8715c9d2）与 types（5ec89fcc）。上述文件混有他会话在途增量，按契约 359 只刷新棘轮基线、不认领其语义；结构性拆分留待后续。"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2177,
+        "statements": 5029,
+        "bytes": 687998
+      },
+      "to": {
+        "branches": 2180,
+        "statements": 5009,
+        "bytes": 689959
+      },
+      "reason": "引擎升级 v3 收口：多引擎升级线适配器（claude/codex/dsh/kimi/omp/opencode/pi）与会话管理/远程服务的功能必要增量；手机端后台运行徽标与输入占位（SessionPage/remoteStore）。另同步 HEAD 已提交但漏记基线的 chatStore（8715c9d2）与 types（5ec89fcc）。上述文件混有他会话在途增量，按契约 359 只刷新棘轮基线、不认领其语义；结构性拆分留待后续。"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/remote/remoteService.ts",
+      "action": "accept",
+      "from": {
+        "branches": 487,
+        "statements": 1075,
+        "bytes": 103910
+      },
+      "to": {
+        "branches": 488,
+        "statements": 1077,
+        "bytes": 104451
+      },
+      "reason": "引擎升级 v3 收口：多引擎升级线适配器（claude/codex/dsh/kimi/omp/opencode/pi）与会话管理/远程服务的功能必要增量；手机端后台运行徽标与输入占位（SessionPage/remoteStore）。另同步 HEAD 已提交但漏记基线的 chatStore（8715c9d2）与 types（5ec89fcc）。上述文件混有他会话在途增量，按契约 359 只刷新棘轮基线、不认领其语义；结构性拆分留待后续。"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1268,
+        "statements": 2396,
+        "bytes": 263424
+      },
+      "to": {
+        "branches": 1258,
+        "statements": 2369,
+        "bytes": 261415
+      },
+      "reason": "实测下降：branches 1268→1258, statements 2396→2369, bytes 263424→261415"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/webbrowser/WebBrowserService.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1044,
+        "statements": 2536,
+        "bytes": 225149
+      },
+      "to": {
+        "branches": 1013,
+        "statements": 2523,
+        "bytes": 224811
+      },
+      "reason": "实测下降：branches 1044→1013, statements 2536→2523, bytes 225149→224811"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 843,
+        "statements": 1554,
+        "bytes": 215844
+      },
+      "to": {
+        "branches": 801,
+        "statements": 1510,
+        "bytes": 203409
+      },
+      "reason": "实测下降：branches 843→801, statements 1554→1510, bytes 215844→203409"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/renderer/src/components/workspace/FilePreview.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 643,
+        "statements": 1685,
+        "bytes": 150127
+      },
+      "to": {
+        "branches": 643,
+        "statements": 1674,
+        "bytes": 149431
+      },
+      "reason": "实测下降：statements 1685→1674, bytes 150127→149431"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/renderer/src/store/chatStore.ts",
+      "action": "accept",
+      "from": {
+        "branches": 1069,
+        "statements": 2450,
+        "bytes": 311831
+      },
+      "to": {
+        "branches": 1070,
+        "statements": 2457,
+        "bytes": 313227
+      },
+      "reason": "引擎升级 v3 收口：多引擎升级线适配器（claude/codex/dsh/kimi/omp/opencode/pi）与会话管理/远程服务的功能必要增量；手机端后台运行徽标与输入占位（SessionPage/remoteStore）。另同步 HEAD 已提交但漏记基线的 chatStore（8715c9d2）与 types（5ec89fcc）。上述文件混有他会话在途增量，按契约 359 只刷新棘轮基线、不认领其语义；结构性拆分留待后续。"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/shared/types.ts",
+      "action": "accept",
+      "from": {
+        "branches": 11,
+        "statements": 235,
+        "bytes": 214149
+      },
+      "to": {
+        "branches": 11,
+        "statements": 235,
+        "bytes": 214469
+      },
+      "reason": "引擎升级 v3 收口：多引擎升级线适配器（claude/codex/dsh/kimi/omp/opencode/pi）与会话管理/远程服务的功能必要增量；手机端后台运行徽标与输入占位（SessionPage/remoteStore）。另同步 HEAD 已提交但漏记基线的 chatStore（8715c9d2）与 types（5ec89fcc）。上述文件混有他会话在途增量，按契约 359 只刷新棘轮基线、不认领其语义；结构性拆分留待后续。"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 1417,
+        "statements": 3421,
+        "bytes": 365607
+      },
+      "to": {
+        "branches": 1417,
+        "statements": 3420,
+        "bytes": 365456
+      },
+      "reason": "实测下降：statements 3421→3420, bytes 365607→365456"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/claude/ClaudeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1514,
+        "statements": 3385,
+        "bytes": 415508
+      },
+      "to": {
+        "branches": 1513,
+        "statements": 3382,
+        "bytes": 415454
+      },
+      "reason": "实测下降：branches 1514→1513, statements 3385→3382, bytes 415508→415454"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/dsh/DshAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 695,
+        "statements": 1728,
+        "bytes": 228190
+      },
+      "to": {
+        "branches": 691,
+        "statements": 1721,
+        "bytes": 227009
+      },
+      "reason": "实测下降：branches 695→691, statements 1728→1721, bytes 228190→227009"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2180,
+        "statements": 5009,
+        "bytes": 689959
+      },
+      "to": {
+        "branches": 2186,
+        "statements": 5030,
+        "bytes": 692375
+      },
+      "reason": "运行期 wire 采集接线（默认关）：每次适配器构造时按开关注入同形 transport 包装 + 会话级采集器台账（≤16 会话）与导出入口，属新增能力不是重构膨胀"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/renderer/src/components/Composer.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 801,
+        "statements": 1510,
+        "bytes": 203409
+      },
+      "to": {
+        "branches": 800,
+        "statements": 1506,
+        "bytes": 202818
+      },
+      "reason": "实测下降：branches 801→800, statements 1510→1506, bytes 203409→202818"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2186,
+        "statements": 5030,
+        "bytes": 692375
+      },
+      "to": {
+        "branches": 2189,
+        "statements": 5035,
+        "bytes": 693623
+      },
+      "reason": "运行期 wire 采集接线扩展：claude/codex 的 createProcess 只读 tee + antigravity 的 ACP tap（默认关，开启才注入）"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/config/settings.ts",
+      "action": "accept",
+      "from": {
+        "branches": 542,
+        "statements": 725,
+        "bytes": 70891
+      },
+      "to": {
+        "branches": 543,
+        "statements": 725,
+        "bytes": 71041
+      },
+      "reason": "运行期 wire 采集设置项 engineWireRuntime（默认关）：types 字段 + defaults/sanitize + 设置页开关行 + SessionManager 读取开关；均为新增能力"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2189,
+        "statements": 5035,
+        "bytes": 693623
+      },
+      "to": {
+        "branches": 2190,
+        "statements": 5036,
+        "bytes": 693803
+      },
+      "reason": "运行期 wire 采集设置项 engineWireRuntime（默认关）：types 字段 + defaults/sanitize + 设置页开关行 + SessionManager 读取开关；均为新增能力"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 646,
+        "statements": 1092,
+        "bytes": 221237
+      },
+      "to": {
+        "branches": 646,
+        "statements": 1092,
+        "bytes": 221497
+      },
+      "reason": "运行期 wire 采集设置项 engineWireRuntime（默认关）：types 字段 + defaults/sanitize + 设置页开关行 + SessionManager 读取开关；均为新增能力"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/shared/types.ts",
+      "action": "accept",
+      "from": {
+        "branches": 11,
+        "statements": 235,
+        "bytes": 214469
+      },
+      "to": {
+        "branches": 11,
+        "statements": 235,
+        "bytes": 214747
+      },
+      "reason": "运行期 wire 采集设置项 engineWireRuntime（默认关）：types 字段 + defaults/sanitize + 设置页开关行 + SessionManager 读取开关；均为新增能力"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/config/settings.ts",
+      "action": "accept",
+      "from": {
+        "branches": 543,
+        "statements": 725,
+        "bytes": 71041
+      },
+      "to": {
+        "branches": 545,
+        "statements": 728,
+        "bytes": 71311
+      },
+      "reason": "engineWireRuntime 设置项：write 侧 IPC 载荷消毒分支，新增字段所需（读路径同日径）"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 731,
+        "statements": 1646,
+        "bytes": 194824
+      },
+      "to": {
+        "branches": 733,
+        "statements": 1648,
+        "bytes": 195715
+      },
+      "reason": "运行期 wire 采集：kimi 适配器新增两个构造期接缝（fetchImpl/createWebSocket，默认透传全局）+ SessionManager 接线（默认关）"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2190,
+        "statements": 5036,
+        "bytes": 693803
+      },
+      "to": {
+        "branches": 2191,
+        "statements": 5038,
+        "bytes": 694174
+      },
+      "reason": "运行期 wire 采集：kimi 适配器新增两个构造期接缝（fetchImpl/createWebSocket，默认透传全局）+ SessionManager 接线（默认关）"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2191,
+        "statements": 5038,
+        "bytes": 694174
+      },
+      "to": {
+        "branches": 2192,
+        "statements": 5043,
+        "bytes": 694976
+      },
+      "reason": "dsh 运行期采集：构造期装宿主只读 tap + 按 sessionId 路由（默认关、无采集器时不落帧）"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2192,
+        "statements": 5043,
+        "bytes": 694976
+      },
+      "to": {
+        "branches": 2193,
+        "statements": 5045,
+        "bytes": 695148
+      },
+      "reason": "dsh wire tap 调用改为能力探测（单测空桩兼容），修复第 7 轮构造期回归；仅 +2 行防御"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 1417,
+        "statements": 3420,
+        "bytes": 365456
+      },
+      "to": {
+        "branches": 1416,
+        "statements": 3357,
+        "bytes": 357338
+      },
+      "reason": "实测下降：branches 1417→1416, statements 3420→3357, bytes 365456→357338"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/codex/CodexAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 725,
+        "statements": 1601,
+        "bytes": 203007
+      },
+      "to": {
+        "branches": 729,
+        "statements": 1603,
+        "bytes": 203374
+      },
+      "reason": "并行会话在途引擎兼容改动增长（Codex/Opencode 适配器 +6~28 行）；非本任务代码，接受现状让整合态门禁可跑，归属会话收口时须拆分或下压"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 725,
+        "statements": 1701,
+        "bytes": 197954
+      },
+      "to": {
+        "branches": 727,
+        "statements": 1703,
+        "bytes": 198624
+      },
+      "reason": "并行会话在途引擎兼容改动增长（Codex/Opencode 适配器 +6~28 行）；非本任务代码，接受现状让整合态门禁可跑，归属会话收口时须拆分或下压"
     }
   ],
   "policyHistory": []

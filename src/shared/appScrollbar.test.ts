@@ -193,3 +193,10 @@ describe('isLocalFileUrl — 内置浏览器注入闸门', () => {
     expect(isLocalFileUrl({ toString: () => 'file:///D:/a.html' })).toBe(false);
   });
 });
+
+describe('isLocalFileUrl 非法 URL', () => {
+  it('解析失败的串按非本地文档处理（不抛错）', () => {
+    expect(isLocalFileUrl('http://[')).toBe(false);
+    expect(isLocalFileUrl('')).toBe(false);
+  });
+});

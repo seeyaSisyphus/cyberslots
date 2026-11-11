@@ -110,6 +110,12 @@ function stmtContainsReturn(stmt) {
 
 /** 语句子树（不含嵌套函数）里是否有 hook 语句藏在条件/循环/try 块中。 */
 function findNestedHooks(stmt, sf, relPath, fnName, violations) {
+  // 语句**本身**就是函数声明时直接收手：里面那些 hook 属于那个函数（可能是测试里就地声明的
+  // Harness 组件），由 scanSource 的遍历单独 checkFunction；继续下探会把它们错报成外层函数的
+  // 「条件 hook」（2026-11-10 实测：`composerBarAdaptive` 用例在 it() 内声明 Harness 组件，
+  // useRef / useComposerBarLayout 被判「位于条件块内」——那是误报，组件每次渲染都无条件执行）。
+  // 条件块里的 hook 调用（`if (c) { useFoo(); }`）仍由下面的遍历照旧拦下。
+  if (isFunctionLike(stmt)) return;
   const visit = (node) => {
     if (isFunctionLike(node)) return;
     const hook = stmtHookName(node);
@@ -255,6 +261,9 @@ const SELFTEST_CASES = [
   { n: '★ return 之后的 hook（规则1）', src: 'function C(){ if (!x) return null; const a = useFoo(); return a; }', want: 1 },
   { n: '★ 条件块里的 hook（规则2）', src: 'function C(){ if (c) { useFoo(); } return null; }', want: 1 },
   { n: '无条件顶层 hook 不报', src: 'function C(){ const a = useFoo(); const b = useBar(); return a + b; }', want: 0 },
+  // 嵌套函数声明里的 hook 属于那个函数（各自 checkFunction 扫），不是外层函数的条件 hook。
+  { n: '★ 测试里就地声明的组件（嵌套函数声明）里的 hook 不报', src: 'function T(){ function Harness(){ const r = useRef(null); return r; } return Harness; }', want: 0 },
+  { n: '条件块内联函数里的 hook 不报（该函数的 hook 序自己保证）', src: 'function T(){ if (c) { function I(){ const a = useFoo(); return a; } use(I); } return null; }', want: 0 },
 ];
 
 function cmdSelftest() {

@@ -55,8 +55,10 @@ export interface OmpReplayPlan {
   startupEvents?: readonly OmpFrame[];
   /** prompt 出站之后、交互应答/取消之前的入站事件帧（已滤 ready/response）。 */
   turnEvents: readonly OmpFrame[];
-  /** edit/question：公开 answerPermission 触发的 extension_ui_response id → 之后的事件帧。 */
-  afterInteraction?: { id: string; events: readonly OmpFrame[] };
+  /** 交互闸门：按**录制顺序**登记每个 `extension_ui_response` 的 id → 该应答之后的事件帧。
+   *  多次交互（shell 的两次审批、多问的逐题作答）必须逐闸推进，否则后续帧会抢在作答前
+   *  到达，把第二张卡按「回合终态」结清（实测过：第二问被 turn-end 结清）。 */
+  interactions?: readonly { id: string; events: readonly OmpFrame[] }[];
   /** cancel：公开 cancel 发出 abort 之后的事件帧（含 cancelled prompt_result）。 */
   afterAbort?: readonly OmpFrame[];
   /** 测试需要先落盘/等基线时置 true，由公开 `releaseTurnEvents()` 启动回放。 */
@@ -74,6 +76,8 @@ export interface FakeOmpTransportOptions {
   omitPromptResult?: boolean;
   /** 录制回放模式：覆盖上面的合成脚本，request 按 id map 应答、事件按 wire 顺序回放。 */
   replay?: OmpReplayPlan;
+  /** true：`compact` 请求只记账不回执（模拟引擎静默），dispose 时才以 reject 收口。 */
+  holdCompact?: boolean;
 }
 
 /**
@@ -96,9 +100,11 @@ export class FakeOmpTransport extends OmpTransport {
   private promptId: string | undefined;
   private promptOpen = false;
   private closed = false;
-  private afterInteractionReplayed = false;
+  private interactedCount = 0;
   private afterAbortReplayed = false;
   private pendingTurnEvents = false;
+  /** holdCompact 模式下挂起的 compact reject（dispose 时兑现，模拟传输销毁）。 */
+  private heldCompactReject: ((error: Error) => void) | undefined;
 
   constructor(options: OmpTransportOptions, fakeOptions: FakeOmpTransportOptions) {
     super(options);
@@ -127,7 +133,7 @@ export class FakeOmpTransport extends OmpTransport {
     if (!replay) return;
     const allEvents = [
       ...replay.turnEvents,
-      ...(replay.afterInteraction?.events ?? []),
+      ...(replay.interactions ?? []).flatMap((gate) => [...gate.events]),
       ...(replay.afterAbort ?? []),
     ];
     if (!allEvents.some((frame) => frame.type === 'prompt_result')) {
@@ -158,6 +164,14 @@ export class FakeOmpTransport extends OmpTransport {
     const id = typeof command.id === 'string' ? command.id : this.newId();
     // 记录**实际出站**帧（含传输分配的 id）；adapter 传入的 id 原样保留。
     this.requests.push({ ...command, id });
+
+    if (type === 'compact' && this.fakeOptions.holdCompact === true) {
+      // 引擎静默：不产生 response。真实传输在进程存活时也没有超时（compact 走
+      // OMP_NO_TIMEOUT），这里如实复刻，只在 dispose 时像传输销毁一样 reject。
+      return new Promise<OmpFrame>((_resolve, reject) => {
+        this.heldCompactReject = reject;
+      });
+    }
 
     if (this.fakeOptions.replay) {
       const replay = this.fakeOptions.replay;
@@ -199,20 +213,19 @@ export class FakeOmpTransport extends OmpTransport {
     if (this.closed) throw new Error('fake omp transport disposed');
     this.outbound.push(frame);
     const replay = this.fakeOptions.replay;
-    if (
-      replay?.afterInteraction &&
-      !this.afterInteractionReplayed &&
-      frame.type === 'extension_ui_response' &&
-      frame.id === replay.afterInteraction.id
-    ) {
-      this.afterInteractionReplayed = true;
-      this.later(() => this.replayFrames(replay.afterInteraction?.events ?? []));
+    const gate = replay?.interactions?.[this.interactedCount];
+    if (gate && frame.type === 'extension_ui_response' && frame.id === gate.id) {
+      this.interactedCount += 1;
+      this.later(() => this.replayFrames(gate.events));
     }
   }
 
   override async dispose(_reason?: Error): Promise<void> {
     this.closed = true;
     this.promptOpen = false;
+    const rejectCompact = this.heldCompactReject;
+    this.heldCompactReject = undefined;
+    rejectCompact?.(new Error('fake omp transport disposed'));
   }
 
   /** 测试专用：holdTurnEvents 模式下由测试在基线/落盘后启动 prompt 事件回放。 */
@@ -261,6 +274,13 @@ export class FakeOmpTransport extends OmpTransport {
         return ok({ commands: [] });
       case 'prompt':
         return promptAck(id);
+      case 'compact':
+        // 真机回执只有 tokensBefore；usage 是摘要调用自身用量（BP-ENG-008：
+        // 绝不能当压缩后水位）。after 由适配器紧随回执的 get_session_stats 补读。
+        return ok({
+          tokensBefore: 180_000,
+          usage: { input: 900, output: 12, totalTokens: 912 },
+        });
       case 'abort_and_restore_queue':
         // 真实回执字段 = {steering, followUp}（raw/24/s3-restore.jsonl）。
         return ok({ steering: [], followUp: [] });
@@ -357,10 +377,14 @@ export interface OmpTestHarnessOptions {
   autoCompletePrompts?: boolean;
   /** true：合成成功回合省略 prompt_result，宿主回合保持开启（故障注入用）。 */
   omitPromptResult?: boolean;
+  /** true：`compact` 请求只记账不回执（模拟引擎静默），dispose 时才 reject。 */
+  holdCompact?: boolean;
   /** 录制回放计划；提供时 FakeOmpTransport 不再走合成脚本。 */
   replay?: OmpReplayPlan;
   /** FoldCtx.modelId / turn_end 盖章（回放测试用录制里的真实模型 id）。 */
   modelId?: string;
+  /** resume 场景：续接的会话文件绝对路径（omp 的 engineSessionId 主锚）。 */
+  resumeSessionId?: string;
 }
 
 export interface OmpTestHarness {
@@ -383,6 +407,7 @@ export function createOmpTestHarness(options: OmpTestHarnessOptions): OmpTestHar
     {
       cwd: options.cwd,
       sessionDir: options.sessionDir,
+      ...(options.resumeSessionId === undefined ? {} : { resumeSessionId: options.resumeSessionId }),
       // 看门狗在测试里没有意义，关闭避免长定时器。
       turnTimeoutMin: 0,
       createTransport: (transportOptions) => {
@@ -394,6 +419,7 @@ export function createOmpTestHarness(options: OmpTestHarnessOptions): OmpTestHar
           ...(options.omitPromptResult === undefined
             ? {}
             : { omitPromptResult: options.omitPromptResult }),
+          ...(options.holdCompact === undefined ? {} : { holdCompact: options.holdCompact }),
           ...(options.replay === undefined ? {} : { replay: options.replay }),
         });
         return fake;

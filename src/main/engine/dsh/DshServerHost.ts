@@ -105,6 +105,47 @@ export function formatDshStderrTail(lines: readonly string[]): string {
   return head && !tail.includes(head) ? [head, ...tail].join('\n') : tail.join('\n');
 }
 
+/** 只读 wire tap：宿主 ws 的每一帧（已 JSON.parse）原样透传，采集方据此落夹具。
+ *  生产不设置 → 零行为变化；实现方**不得**改帧、不得抛错（宿主侧还有 try 兜底）。 */
+export interface DshWireTap {
+  onOutbound?: (frame: unknown) => void;
+  onInbound?: (frame: unknown) => void;
+}
+
+/**
+ * 给已建的 ws 挂只读 tap：包一层 `send` 记出站，另加一个 `message` 监听记入站。
+ * 与适配器/宿主原有监听并存（EventEmitter 多监听器语义），不改收发行为。
+ * 返回解绑函数（重连换代时由调用方清理）。
+ */
+export function attachDshWireTap(
+  socket: { send(data: unknown, ...rest: unknown[]): unknown; on(event: string, fn: (...args: unknown[]) => void): unknown },
+  tap: DshWireTap,
+): () => void {
+  const originalSend = socket.send.bind(socket);
+  const patchedSend = (data: unknown, ...rest: unknown[]): unknown => {
+    try {
+      if (typeof data === 'string') tap.onOutbound?.(JSON.parse(data));
+    } catch {
+      /* 采集旁路：坏帧/抛错都不许影响发送 */
+    }
+    return originalSend(data, ...rest);
+  };
+  socket.send = patchedSend;
+  const onMessage = (data: unknown): void => {
+    try {
+      const text =
+        typeof data === 'string' ? data : Buffer.isBuffer(data) ? data.toString('utf8') : undefined;
+      if (text !== undefined) tap.onInbound?.(JSON.parse(text));
+    } catch {
+      /* 同上 */
+    }
+  };
+  socket.on('message', onMessage);
+  return () => {
+    socket.send = originalSend;
+  };
+}
+
 export class DshServerHost {
   private child: ChildProcess | undefined;
   private info: DshServerInfo | undefined;
@@ -123,6 +164,8 @@ export class DshServerHost {
 
   // WS 枢纽状态（单连接多逻辑流）
   private ws: WebSocket | undefined;
+  /** 只读 wire tap（运行期采集；默认无 → 零行为变化）。 */
+  private wireTap: DshWireTap | undefined;
   private wsGen = -1;
   private wsBackoff = WS_RECONNECT_MIN_MS;
   private wsRetry: NodeJS.Timeout | undefined;
@@ -163,6 +206,11 @@ export class DshServerHost {
 
   get origin(): string {
     return this.info?.origin ?? '';
+  }
+
+  /** 设置只读 wire tap（采集用）。可在启动后任意时刻调用；下一次建连生效。 */
+  setWireTap(tap: DshWireTap | undefined): void {
+    this.wireTap = tap;
   }
 
   /** 当前连接事实（origin + 认证 Cookie）；未就绪返回 undefined。 */
@@ -570,6 +618,7 @@ export class DshServerHost {
     const ws = new WebSocket(url, { headers: { Cookie: this.cookie } });
     this.ws = ws;
     this.wsGen = gen;
+    if (this.wireTap) attachDshWireTap(ws as unknown as Parameters<typeof attachDshWireTap>[0], this.wireTap);
     ws.on('open', () => {
       this.wsBackoff = WS_RECONNECT_MIN_MS;
       this.eventsClientId = '';

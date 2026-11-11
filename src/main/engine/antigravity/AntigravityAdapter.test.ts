@@ -179,6 +179,33 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(response?.result).toMatchObject({ action: 'accept', content: { mode: 'fast', note: '  keep spacing  ' } });
   });
 
+  it('elicitation：已收卡旧题的迟到作答幂等丢弃，不落到当前题', async () => {
+    const h = harness({
+      promptHandler: `
+        send({ jsonrpc: '2.0', id: 90, method: 'elicitation/create', params: { sessionId: state.sessionId, mode: 'form', message: 'Configure', requestedSchema: { type: 'object', title: 'T', properties: { mode: { type: 'string', title: 'Mode', enum: ['fast', 'safe'] }, note: { type: 'string', title: 'Note' } }, required: ['mode', 'note'] } } });
+      `,
+      responseHandler: `
+        if (message.id === 90 && message.result) {
+          result(lastPromptId, { stopReason: 'end_turn' });
+          continue;
+        }
+      `,
+    });
+    await h.adapter.start();
+    const turn = h.adapter.prompt('ask me');
+    await waitFor(() => of(h.events, 'permission.request').length === 1);
+    h.adapter.answerPermission('elicitation-1:0', 'safe');
+    await waitFor(() => of(h.events, 'permission.request').length === 2);
+    // 旧卡 :0 已收卡；重复提交只能被幂等丢弃 —— 不得改写当前题（:1）或多发 resolved。
+    h.adapter.answerPermission('elicitation-1:0', 'fast');
+    expect(of(h.events, 'permission.resolved')).toHaveLength(1);
+    expect(of(h.events, 'permission.request')).toHaveLength(2);
+    h.adapter.answerPermission('elicitation-1:1', undefined, 'note');
+    await turn;
+    const response = h.requests().find((message) => message.id === 90 && message.result);
+    expect(response?.result).toMatchObject({ action: 'accept', content: { mode: 'safe', note: 'note' } });
+  });
+
   it('自起接续：prompt 已 end_turn 后 agy 被后台任务唤醒继续推送，适配器接管为合成回合并可审批', async () => {
     const h = harness({
       selfResumedQuietMs: 60,
@@ -524,5 +551,20 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(prompts).toHaveLength(2);
     expect(prompts.map((message) => (message.params as { prompt: Array<{ text: string }> }).prompt[0]?.text)).toEqual(['/compact', '/goal finish the test goal']);
     expect(of(h.events, 'goal.update')).toEqual([]);
+  });
+
+  it('session/update：plan 带 priority、session_info_update 更新标题', async () => {
+    const h = harness({
+      promptHandler: `
+        update({ sessionUpdate: 'plan', entries: [{ content: 'step-a', status: 'in_progress', priority: 'high' }] });
+        update({ sessionUpdate: 'session_info_update', title: '新标题' });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('plan');
+    const plans = of(h.events, 'plan.update');
+    expect(plans[0]?.entries).toEqual([{ content: 'step-a', status: 'in_progress', priority: 'high' }]);
+    expect(of(h.events, 'session.meta').at(-1)?.patch).toMatchObject({ title: '新标题' });
   });
 });

@@ -1808,8 +1808,8 @@ export interface CyberSlotsApi {
   /** 原生 swarm 模式开关（kimi KAP agent_config.swarm_mode）。 */
   sessionSetSwarm(sessionId: string, active: boolean): Promise<void>;
   /** 原生塔模式开关（kimi KAP agent_config.tower_mode / tower_base）。
-   *  **错误原样透出**：塔是工作区级单例，四种失败（实验开关未开 / 特性未装配 /
-   *  非主 agent / 别的忙会话持有）由渲染层按类型化特征归因展示。 */
+   *  **错误原样透出**：塔按对话隔离，失败（实验开关未开 / 特性未装配 /
+   *  非主 agent / 实例状态错主）由渲染层按类型化特征归因展示。 */
   sessionSetTower(sessionId: string, active: boolean, base?: string): Promise<void>;
   /** 塔快照补拉（会话水合 / 切会话 / 展开看板时）：状态类数据的补拉通道，
    *  缺它即「切会话/冷启动/重连后行条与看板丢失」。 */
@@ -1925,7 +1925,10 @@ export interface CyberSlotsApi {
   engineCliVersionsGet(force?: boolean): Promise<EngineCliVersionsSnapshot>;
   /** 一键升级某个引擎的 CLI。主进程重新解析升级目标（不信任渲染层回传）；
    *  引擎忙时**入队等空闲**（返回 queued: true），不打断在跑的回合。 */
-  engineCliUpdate(engine: EngineId): Promise<EngineCliUpdateResult>;
+  engineCliUpdate(
+    engine: EngineId,
+    options?: { allowUncertified?: boolean },
+  ): Promise<EngineCliUpdateResult>;
   /** 取消排队中的升级，或中止正在进行的升级。返回是否确有动作被取消。 */
   engineCliUpdateCancel(engine: EngineId): Promise<boolean>;
   /** 订阅排队升级的终态（主进程在回合收尾后自动执行完推送）。 */

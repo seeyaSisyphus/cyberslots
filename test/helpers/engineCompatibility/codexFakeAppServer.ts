@@ -29,11 +29,18 @@ export interface CodexFakeAppServerOptions {
    *   · after  —— 压缩 turn/completed 之后发（压缩后真实水位）。
    */
   usage?: { before: number; task: number; after: number; window: number };
+  /**
+   * prompt 回合内联自动压缩剧本（上游 `run_pre_sampling_compact`）：
+   * `turn/start` 后发 `item/started{contextCompaction}` + 摘要调用 tokenUsage，
+   * 回合完成后再发压缩后水位。需同时提供 `usage`。
+   */
+  preSamplingCompact?: boolean;
 }
 
 function script(
   paths: {
     inbound: string;
+    outbound: string;
     confirm: string;
     finish: string;
     failSettings: string;
@@ -47,15 +54,22 @@ const fs = require('node:fs');
 const readline = require('node:readline');
 
 const INBOUND = ${JSON.stringify(paths.inbound)};
+const OUTBOUND = ${JSON.stringify(paths.outbound)};
 const CONFIRM = ${JSON.stringify(paths.confirm)};
 const FINISH = ${JSON.stringify(paths.finish)};
 const FAIL_SETTINGS = ${JSON.stringify(paths.failSettings)};
 const COMPACTION_END = ${JSON.stringify(paths.compactionEnd)};
 const USAGE = ${JSON.stringify(options.usage ?? null)};
+const PRE_SAMPLING_COMPACT = ${JSON.stringify(options.preSamplingCompact === true)};
 const THREAD_ID = 'thread-fake-codex';
 const out = (message) => process.stdout.write(JSON.stringify(message) + '\n');
+/** 全部出站帧留痕：负例先证明「假引擎确实发出了这条通知」，再断言不确认/不复活。 */
+const send = (message) => {
+  fs.appendFileSync(OUTBOUND, JSON.stringify(message) + '\n');
+  out(message);
+};
 const log = (message) => fs.appendFileSync(INBOUND, JSON.stringify(message) + '\n');
-const result = (id, value) => out({ jsonrpc: '2.0', id, result: value });
+const result = (id, value) => send({ jsonrpc: '2.0', id, result: value });
 
 let turnSeq = 0;
 let compactSeq = 0;
@@ -65,7 +79,7 @@ let activeCompaction = null;
 let pendingSteers = [];
 
 function emitTokenUsage(total) {
-  out({
+  send({
     jsonrpc: '2.0',
     method: 'thread/tokenUsage/updated',
     params: {
@@ -103,8 +117,35 @@ rl.on('line', (line) => {
       return;
     case 'turn/start': {
       turnSeq += 1;
+      const startedTurn = turnSeq;
       activeTurn = 'turn-fake-' + turnSeq;
       result(message.id, { turn: { id: activeTurn } });
+      if (PRE_SAMPLING_COMPACT && USAGE) {
+        // 内联自动压缩发生在 prompt 回合内：压缩 item 与摘要用量同属本回合。
+        const inlineTurnId = activeTurn;
+        setTimeout(() => {
+          const itemId = 'inline-compact-' + startedTurn;
+          send({
+            jsonrpc: '2.0',
+            method: 'item/started',
+            params: {
+              threadId: THREAD_ID,
+              turnId: inlineTurnId,
+              item: { type: 'contextCompaction', id: itemId },
+            },
+          });
+          emitTokenUsage(USAGE.task);
+          send({
+            jsonrpc: '2.0',
+            method: 'item/completed',
+            params: {
+              threadId: THREAD_ID,
+              turnId: inlineTurnId,
+              item: { type: 'contextCompaction', id: itemId },
+            },
+          });
+        }, 10);
+      }
       return;
     }
     case 'turn/steer': {
@@ -120,8 +161,8 @@ rl.on('line', (line) => {
       result(message.id, {});
       // 引擎侧压缩回合是异步通知：让 compact() 的 RPC 回执先落地，再起回合。
       setTimeout(() => {
-        out({ jsonrpc: '2.0', method: 'turn/started', params: { threadId: THREAD_ID, turn: { id: turnId } } });
-        out({
+        send({ jsonrpc: '2.0', method: 'turn/started', params: { threadId: THREAD_ID, turn: { id: turnId } } });
+        send({
           jsonrpc: '2.0',
           method: 'item/started',
           params: {
@@ -138,7 +179,7 @@ rl.on('line', (line) => {
     }
     case 'thread/settings/update': {
       if (fs.existsSync(FAIL_SETTINGS)) {
-        out({
+        send({
           jsonrpc: '2.0',
           id: message.id,
           error: { code: -32601, message: 'thread/settings/update is not supported' },
@@ -162,7 +203,7 @@ const timer = setInterval(() => {
     const batch = pendingSteers;
     pendingSteers = [];
     for (const clientId of batch) {
-      out({
+      send({
         jsonrpc: '2.0',
         method: 'item/started',
         params: {
@@ -190,7 +231,7 @@ const timer = setInterval(() => {
     const { turnId, itemId } = activeCompaction;
     activeCompaction = null;
     if (mode === 'failed') {
-      out({
+      send({
         jsonrpc: '2.0',
         method: 'turn/completed',
         params: {
@@ -201,13 +242,13 @@ const timer = setInterval(() => {
       return;
     }
     if (mode === 'completed') {
-      out({
+      send({
         jsonrpc: '2.0',
         method: 'item/completed',
         params: { threadId: THREAD_ID, turnId, item: { type: 'contextCompaction', id: itemId } },
       });
     }
-    out({
+    send({
       jsonrpc: '2.0',
       method: 'turn/completed',
       params: { threadId: THREAD_ID, turn: { id: turnId, status: 'completed' } },
@@ -218,11 +259,15 @@ const timer = setInterval(() => {
   if (fs.existsSync(FINISH) && activeTurn !== null) {
     const turnId = activeTurn;
     activeTurn = null;
-    out({
+    send({
       jsonrpc: '2.0',
       method: 'turn/completed',
       params: { threadId: THREAD_ID, turn: { id: turnId, status: 'completed' } },
     });
+    if (PRE_SAMPLING_COMPACT && USAGE) {
+      // 压缩后真实水位在回合收尾之后才到达（与 thread/compact/start 剧本同形）。
+      setTimeout(() => emitTokenUsage(USAGE.after), 5);
+    }
   }
 }, 20);
 timer.unref?.();
@@ -246,6 +291,8 @@ export interface CodexFakeAppServer {
   readonly compactionEndPath: string;
   /** 适配器写进 stdin 的每一帧（JSONL）。 */
   readonly inboundPath: string;
+  /** 假 app-server 写到 stdout 的每一帧（JSONL）：证明「通知确实发出」。 */
+  readonly outboundPath: string;
 }
 
 export function writeCodexFakeAppServer(
@@ -254,6 +301,7 @@ export function writeCodexFakeAppServer(
 ): CodexFakeAppServer {
   const cliEntry = join(dir, 'fake-codex-app-server.cjs');
   const inboundPath = join(dir, 'fake-codex-inbound.jsonl');
+  const outboundPath = join(dir, 'fake-codex-outbound.jsonl');
   const confirmPath = join(dir, '.fake-codex-confirm-steer');
   const finishPath = join(dir, '.fake-codex-finish-turn');
   const failSettingsPath = join(dir, '.fake-codex-fail-settings');
@@ -261,12 +309,12 @@ export function writeCodexFakeAppServer(
   writeFileSync(
     cliEntry,
     script(
-      { inbound: inboundPath, confirm: confirmPath, finish: finishPath, failSettings: failSettingsPath, compactionEnd: compactionEndPath },
+      { inbound: inboundPath, outbound: outboundPath, confirm: confirmPath, finish: finishPath, failSettings: failSettingsPath, compactionEnd: compactionEndPath },
       options,
     ),
     { encoding: 'utf8', mode: 0o644 },
   );
-  return { cliEntry, confirmPath, finishPath, failSettingsPath, compactionEndPath, inboundPath };
+  return { cliEntry, confirmPath, finishPath, failSettingsPath, compactionEndPath, inboundPath, outboundPath };
 }
 
 export interface CodexInboundFrame {
@@ -277,6 +325,15 @@ export interface CodexInboundFrame {
 
 /** 读回适配器写进 stdin 的帧（文件可能尚未创建 = 尚未写任何帧）。 */
 export function readCodexInbound(path: string): CodexInboundFrame[] {
+  return readFrames(path);
+}
+
+/** 读回假 app-server 写到 stdout 的帧（负例用它先证明「通知确实发出」）。 */
+export function readCodexOutbound(path: string): CodexInboundFrame[] {
+  return readFrames(path);
+}
+
+function readFrames(path: string): CodexInboundFrame[] {
   let raw = '';
   try {
     raw = readFileSync(path, 'utf8');

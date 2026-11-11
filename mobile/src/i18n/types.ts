@@ -1560,6 +1560,7 @@ export interface MobileTranslations {
   towerRosterStoppedHint: string;
   towerDismissToast: string;
   "towerDegrade_not-initialized": string;
+  "towerDegrade_unowned-legacy": string;
   "towerDegrade_owned-by-other-session": string;
   "towerDegrade_version-mismatch": string;
   "towerDegrade_malformed": string;

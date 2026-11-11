@@ -121,3 +121,5 @@ scripts/probe-*.cjs
 !scripts/probe-*.test.*
 # 开发者草稿（见 docs/tracked-artifacts-cleanup.md「未纳入清单的同类散落物」）
 /standalone.go
+# 开源借鉴期整仓 clone 的第三方参考仓库（自带 .git / node_modules / 外来测试，不入库）
+/opencode-antigravity-auth/

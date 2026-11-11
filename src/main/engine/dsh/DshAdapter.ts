@@ -56,8 +56,9 @@ import type {
   WorkflowRunView,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
-import { PendingToolCards } from '../pendingToolCards';
 import { buildToolCard, buildToolContent, syntheticCardId } from '../toolCard';
+import { ToolCardRegistry, type ToolCardPatch, type ToolCardState } from '../lifecycle/toolCardRegistry';
+import { QuestionRegistry } from '../lifecycle/questionRegistry';
 import { compactionCardTitleText } from '../compactionFormat';
 import {
   isWorkflowToolName,
@@ -354,8 +355,14 @@ export class DshAdapter implements EngineAdapter, Continuable {
    *  变了才再报一条 —— 同一次故障反复投递不刷屏，改成另一组失败照常报（如实）。 */
   private reportedBundleFailures: string | undefined;
   private turnDone: (() => void) | undefined;
-  /** 开卡结构（diff/locations/command）暂存，终态纯文本结果帧据此合并，避免从零重建。 */
-  private readonly pendingToolCards = new PendingToolCards();
+  /** 主工具卡状态机（内核件 `lifecycle/toolCardRegistry`）：开卡 upsert、终态只能 settle。
+   *
+   *  dsh 的终态形态是**整卡重建 content**（迁移前的 `PendingToolCards` 台账把开卡
+   *  diff/locations/command 补回终态帧）—— 现在由 registry 逐键 merge 保证「开卡有、
+   *  终态不再声明」的结构键一个不少，结构上不可能被终态帧冲掉。
+   *  后台任务 / 子代理 / workflow / 压缩等**合成卡**不走本状态机（各有自己的卡片
+   *  生命周期，与主工具卡的开卡/终态配对无关）。 */
+  private readonly toolCards = new ToolCardRegistry();
   private readonly turnWatchdog: TurnWatchdog;
   private turnHadError = false;
   /** 用户主动点停止 → cancel() 置 true，turnEnd aborted 据此报 cancelled。 */
@@ -424,6 +431,10 @@ export class DshAdapter implements EngineAdapter, Continuable {
   private readonly pendingApprovals = new Set<string>();
   /** ask_user 提问流（uiId → flow；minimal preset 无 ask_user，防御性处理）。 */
   private readonly questionFlows = new Map<string, DshQuestionFlow>();
+  /** 提问状态机（内核件 `lifecycle/questionRegistry`）：待答/已答/跳过/结清单一真源。
+   *  `questionFlows` 降级为协议聚合（eventId/questions/uiId），答案不再另存 ——
+   *  收卡结论与整批回包都从 registry 账推导（契约 521：作答不丢）。 */
+  private readonly questions = new QuestionRegistry();
   private readonly questionSteps = new Map<string, { flow: DshQuestionFlow; idx: number }>();
   /** 待确认的 steer 注入台账（requestId → 预登记 messageId / 引擎收件箱项 id）。
    *  用 Map 而非单槽：连续两条 steer 可以同时在途，单槽会让先发那条的
@@ -559,6 +570,9 @@ export class DshAdapter implements EngineAdapter, Continuable {
   }
 
   private async startInner(): Promise<{ engineSessionId: string }> {
+    // 新一代引擎的 toolCallId 空间与旧代无关：主工具卡状态机随 spawn 作废
+    // （对齐 claude/kimi/codex 的 start() 清账点；跨代迟到终态走 openAndSettle 单帧兜底）。
+    this.toolCards.clear();
     await this.host.ensure();
     this.hostExitUnsub = this.host.onExit(() => {
       if (this.disposed) return;
@@ -746,6 +760,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
     this.pluginEpoch++;
     this.pendingApprovals.clear();
     this.questionFlows.clear();
+    this.questions.clear();
     this.questionSteps.clear();
     this.workflowViews.clear();
     this.pendingWorkflows.length = 0;
@@ -758,7 +773,9 @@ export class DshAdapter implements EngineAdapter, Continuable {
     // 双双失效）。
     this.goalSnapshot = null;
     this.turnWatchdog.disarm();
-    this.pendingToolCards.clear();
+    // 会话销毁：主工具卡状态机同组作废（dispose 不广播收卡，与子代理/工作流卡同口径；
+    // 对齐 claude/kimi/codex 的 dispose 清账点）。
+    this.toolCards.clear();
     // 共享 server 不杀 —— host 生命周期由主进程退出流程管理。
   }
 
@@ -1417,7 +1434,21 @@ export class DshAdapter implements EngineAdapter, Continuable {
           { cwd: this.opts.cwd },
         );
         if (opened) {
-          this.pendingToolCards.open(opened.toolCallId, opened);
+          // 开卡帧**保持本帧形状**（dsh 的 tool/call 帧是自包含整卡：标题/种类/窗口
+          // 结构/正文一次给全，渲染层据此立卡）。registry 只做状态记账：把**已发射
+          // 的那一帧**原样入账（含 buildToolCard 已清洗的标题与已过滤的 locations），
+          // 终态帧据此合并，开卡结构不会因「终态只带结果正文」而丢失。
+          // 归属开卡回合：二次开卡可能落在后续回合（迟到 tool/call），registry 不允许
+          // 跨回合写，事件 turnId 仍按本帧（对齐 kimi/omp/codex 的既有行为）。
+          const existing = this.toolCards.get(opened.toolCallId);
+          this.toolCards.upsert(opened.toolCallId, existing?.turnId ?? opened.turnId, {
+            ...(opened.toolName === undefined ? {} : { toolName: opened.toolName }),
+            ...(opened.toolKind === undefined ? {} : { toolKind: opened.toolKind }),
+            ...(opened.title === undefined ? {} : { title: opened.title }),
+            ...(opened.status === undefined ? {} : { status: opened.status }),
+            ...(opened.content === undefined ? {} : { content: opened.content }),
+            ...(opened.locations === undefined ? {} : { locations: opened.locations }),
+          });
           this.emit(opened);
         }
         return;
@@ -1483,25 +1514,37 @@ export class DshAdapter implements EngineAdapter, Continuable {
         const toolCallId = evt.callId || syntheticCardId('result');
         const exitCode = meta ? numOr(meta.exitCode) : undefined;
         const matches = meta ? numOr(meta.total) : undefined;
-        // 终态纯文本结果帧必须与开卡结构合并：否则编辑/命令的 diff/locations 只在
-        // in_progress 卡上存在，终态卡从零重建会让变更归因失明（本次修复的核心）。
-        const settled = this.pendingToolCards.settle(
-          toolCallId,
-          {
-            text: evt.text ? evt.text.slice(0, 20_000) : undefined,
-            ...(patch.diff ? { diff: patch.diff } : {}),
-            ...(exitCode !== undefined ? { exitCode } : {}),
-            ...(matches !== undefined ? { matches } : {}),
-            ...(images.length ? { images } : {}),
-          },
-          patch.locations,
-        );
+        // 终态 content 补丁先过 `buildToolContent`（有值才建键 + 编辑行数补算）——
+        // 与迁移前 `PendingToolCards.settle` 内部的同一构造口径一致。开卡结构
+        // （diff/command/参数正文/locations）**不在本帧声明**，由 registry 逐键 merge
+        // 保活：终态因此不会从零重建，编辑卡 diff 与变更归因不依赖「台账恰好有值」。
+        const resultContent = buildToolContent({
+          text: evt.text ? evt.text.slice(0, 20_000) : undefined,
+          ...(patch.diff ? { diff: patch.diff } : {}),
+          ...(exitCode !== undefined ? { exitCode } : {}),
+          ...(matches !== undefined ? { matches } : {}),
+          ...(images.length ? { images } : {}),
+        });
+        const resultPatch: ToolCardPatch = {
+          status: evt.isError ? 'failed' : 'completed',
+          ...(resultContent === undefined ? {} : { content: resultContent }),
+          // 空数组不算「本帧声明」：迁移前 `locations?.length ? locations : pending.locations`
+          // 同样把空值视为「保持开卡值」（虚拟路径过滤后可能为空）。
+          ...(patch.locations?.length ? { locations: patch.locations } : {}),
+        };
+        const existing = this.toolCards.get(toolCallId);
+        // 未开卡（跨代/迟到/兜底 result 帧）显式单帧兜底：保持迁移前「终态帧可自成一卡」
+        // 的行为，不因内核接入丢卡；跨回合迟到终态同理（registry 归属开卡回合，事件帧
+        // 仍发本帧回合）。
+        const state: ToolCardState = existing === undefined
+          ? this.toolCards.openAndSettle(toolCallId, this.turnId, resultPatch)
+          : this.toolCards.settle(toolCallId, existing.turnId, resultPatch);
         const card = buildToolCard({
           turnId: this.turnId,
           toolCallId,
-          status: evt.isError ? 'failed' : 'completed',
-          locations: settled.locations,
-          content: settled.content,
+          status: state.status,
+          ...(state.locations === undefined ? {} : { locations: state.locations }),
+          ...(state.content === undefined ? {} : { content: state.content }),
         });
         if (card) this.emit(card);
         return;
@@ -1596,6 +1639,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
           for (const [id, s] of [...this.questionSteps]) {
             if (s.flow === flow) {
               this.questionSteps.delete(id);
+              this.questions.settle(id, 'cancelled');
               this.emit({ type: 'permission.resolved', requestId: id });
             }
           }
@@ -1616,6 +1660,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
           for (const [id, s] of [...this.questionSteps]) {
             if (s.flow === flow) {
               this.questionSteps.delete(id);
+              this.questions.settle(id, 'cancelled');
               this.emit({ type: 'permission.resolved', requestId: id });
             }
           }
@@ -2756,6 +2801,13 @@ export class DshAdapter implements EngineAdapter, Continuable {
       : [q.header ?? '', q.detail ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
           .filter(Boolean)
           .join('\n');
+    this.questions.open(requestId, {
+      ...(q.header === undefined ? {} : { header: q.header }),
+      ...(q.multiSelect === true ? { multi: true } : {}),
+      options,
+      flowId: flow.uiId,
+      turnId: this.turnId,
+    });
     this.emit({
       type: 'permission.request',
       turnId: this.turnId,
@@ -2789,6 +2841,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
     if (!noteText && optionId === ASK_BACK_OPTION_ID) {
       if (idx > 0) {
         this.questionSteps.delete(requestId);
+        this.questions.settle(requestId, 'cancelled');
         this.emit({ type: 'permission.resolved', requestId });
         this.surfaceQuestionStep(flow, idx - 1);
         return;
@@ -2799,7 +2852,9 @@ export class DshAdapter implements EngineAdapter, Continuable {
     if (!noteText && (!optionId || optionId === 'skip')) {
       // 取消整批（含未出卡步骤）：rejected 支应答。
       for (const [id, s] of [...this.questionSteps]) {
-        if (s.flow === flow) this.questionSteps.delete(id);
+        if (s.flow !== flow) continue;
+        this.questionSteps.delete(id);
+        this.questions.settle(id, 'cancelled');
       }
       this.questionFlows.delete(flow.uiId);
       void this.host.respondEvent(flow.eventId, questionCancelOutcome()).catch(() => undefined);
@@ -2807,18 +2862,32 @@ export class DshAdapter implements EngineAdapter, Continuable {
       if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
       return;
     }
-    flow.answers[idx] = {
-      id: flow.questions[idx]!.id,
-      selected: noteText ? [] : Array.isArray(optionId) ? optionId : [String(optionId)],
+    const selected = noteText ? [] : Array.isArray(optionId) ? optionId : [String(optionId)];
+    this.questions.answer(requestId, {
+      selected,
       ...(noteText ? { custom: noteText } : {}),
-    };
+    });
+    this.questions.settle(requestId, 'answered');
     this.emit({ type: 'permission.resolved', requestId, optionId, note: noteText });
     if (idx + 1 < flow.questions.length) {
       this.surfaceQuestionStep(flow, idx + 1);
       return;
     }
     this.questionFlows.delete(flow.uiId);
-    void this.host.respondEvent(flow.eventId, questionOutcome(flow.answers.filter(Boolean)))
+    // 整批回包从 registry 账推导（唯一答案源；跳过/取消已在上面的分支结清）。
+    const answers = flow.questions
+      .map((q, i) => {
+        const state = this.questions.get(`${flow.uiId}#${i}`);
+        const answer = state?.answer;
+        if (answer === undefined) return undefined;
+        return {
+          id: q.id,
+          selected: [...answer.selected],
+          ...(answer.custom === undefined ? {} : { custom: answer.custom }),
+        };
+      })
+      .filter((a): a is { id: string; selected: string[]; custom?: string } => a !== undefined);
+    void this.host.respondEvent(flow.eventId, questionOutcome(answers))
       .then((r) => {
         if (!r.ok) compatAudit.record('dsh', 'rejected-method', 'respond(question)', r.reason ?? 'unknown');
       })
@@ -2842,6 +2911,10 @@ export class DshAdapter implements EngineAdapter, Continuable {
     this.turnHadError = false;
     this.cancelRequested = false;
     this.terminalToolCalls.clear();
+    // 新回合起点清主工具卡状态机（同 claude/kimi/codex）：上一回合的后台卡若在本回合
+    // 迟到终态，`settle` 前的未开卡判据会走 `openAndSettle` 单帧兜底（不丢卡）；
+    // 这里清空只防跨回合 toolCallId 空间与状态无界增长。
+    this.toolCards.clear();
     this.turnUsage.reset();
     this.lastCallTotal = 0;
     this.turnStartedAt = Date.now();
@@ -3038,6 +3111,11 @@ export class DshAdapter implements EngineAdapter, Continuable {
   private finishTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void {
     const done = this.turnDone;
     if (!done) return;
+    // 回合收尾：未答提问显式结清（未答 → skipped，已答按答案结算），清索引 ——
+    // 不允许 pending 悬空（契约 521）。卡面由 turn.ended 折叠统一收口，不额外发事件。
+    this.questions.settleOpen('turn-end');
+    this.questionSteps.clear();
+    this.questionFlows.clear();
     this.turnDone = undefined;
     this.spontaneous = false;
     this.engineTurn = undefined;

@@ -1263,6 +1263,18 @@ describe('RacePage · 选手卡片剔除按钮布局', () => {
     const statusSpan = rightContainer?.querySelector('span.whitespace-nowrap');
     expect(statusSpan?.textContent).toBe('进行中');
     expect(rightContainer?.querySelector('.font-mono')).toBeNull();
+
+    // 契约 517：型号名在左侧身份簇内、独占剩余弹性宽度；剔除按钮只属右侧簇，
+    // 严禁插在选手标识与型号名之间挤压型号名可用宽度。
+    const headerRow = rightContainer!.parentElement!;
+    const headerChildren = Array.from(headerRow.children) as HTMLElement[];
+    const modelIdx = headerChildren.findIndex(
+      (el) => el.className.includes('font-mono') && el.className.includes('truncate'),
+    );
+    expect(modelIdx).toBeGreaterThanOrEqual(0);
+    expect(headerChildren.indexOf(rightContainer!)).toBeGreaterThan(modelIdx);
+    expect(headerChildren[modelIdx]!.className).toContain('min-w-0');
+    expect(headerChildren[modelIdx]!.className).not.toContain('shrink-0');
   });
 });
 
@@ -1350,5 +1362,57 @@ describe('RacePage · 顶栏中止二段确认', () => {
       resumeBtn!.click();
     });
     expect(resumeRace).toHaveBeenCalledWith('race-test-1');
+  });
+
+  it('武装态在换场（raceId 变化）与赛马转打断态时自动复位（契约 516）', async () => {
+    const stopRace = vi.fn().mockResolvedValue(true);
+    const resumeRace = vi.fn().mockResolvedValue(true);
+    useRemoteStore.setState({ stopRace, resumeRace });
+    const raceA = makeRace({ id: 'race-test-1', stage: 'planning', interrupted: false });
+    const raceB = makeRace({ id: 'race-test-2', stage: 'planning', interrupted: false });
+    useRemoteStore.setState({ races: [raceA] });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+    const topBar = container.querySelector('div.flex.shrink-0.items-center.gap-2.px-3.py-2');
+    const stopBtn = Array.from(topBar!.querySelectorAll('button')).find(
+      (b) => b.getAttribute('aria-label') === '中止',
+    );
+    await act(async () => {
+      stopBtn!.click();
+    });
+    expect(stopBtn?.getAttribute('aria-label')).toBe('确认中止？');
+
+    // 换场：旧场的武装态不得带到新一场（新场首次点击必须仍是武装，而不是直接中止）。
+    useRemoteStore.setState({ races: [raceA, raceB] });
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-2" />);
+    });
+    const nextTopBar = container.querySelector('div.flex.shrink-0.items-center.gap-2.px-3.py-2');
+    const nextBtn = Array.from(nextTopBar!.querySelectorAll('button')).find((b) =>
+      (b.getAttribute('aria-label') ?? '').includes('中止'),
+    );
+    expect(nextBtn?.getAttribute('aria-label')).toBe('中止');
+    await act(async () => {
+      nextBtn!.click();
+    });
+    expect(stopRace).not.toHaveBeenCalled();
+    expect(nextBtn?.getAttribute('aria-label')).toBe('确认中止？');
+
+    // 转打断态：武装态复位，按钮直接变成「继续」（恢复不是破坏性动作，单次直通）。
+    useRemoteStore.setState({ races: [raceA, { ...raceB, interrupted: true }] });
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-2" />);
+    });
+    const resumeBtn = Array.from(
+      container.querySelector('div.flex.shrink-0.items-center.gap-2.px-3.py-2')!.querySelectorAll('button'),
+    ).find((b) => b.getAttribute('aria-label') === '继续');
+    expect(resumeBtn).toBeTruthy();
+    await act(async () => {
+      resumeBtn!.click();
+    });
+    expect(resumeRace).toHaveBeenCalledWith('race-test-2');
+    expect(stopRace).not.toHaveBeenCalled();
   });
 });

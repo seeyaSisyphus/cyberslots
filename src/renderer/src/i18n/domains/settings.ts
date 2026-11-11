@@ -511,13 +511,27 @@ export const zh = {
   cliRecheck: "重新检查",
   cliDismiss: "关闭",
   cliUpdateFailed: "升级失败",
+  cliUncertifiedNotice: "该版本未通过兼容认证，已阻止升级",
+  cliStillUpgrade: "仍要升级",
+  cliSkipUpgrade: "暂不升级",
+  // 与 cliUncertifiedNotice（**目标版本**被认证闸拦下）刻意分开：本对键说的是
+  // **当前已安装版本**不在清单内，不阻止升级，升到认证版本后徽标消失。
+  cliCurrentUncertified: "当前版本未认证",
+  cliCurrentUncertifiedHint:
+    "本机已安装的这个版本不在兼容认证清单内。它不阻止升级；升到已认证版本后徽标会自动消失。",
   cliUpdateCancelled: "已取消",
   cliUpdatableCount: "（{n} 个可更新）",
   cliSectionHint: "升级只作用于本程序实际调用的那一份 CLI；该引擎有对话在跑时会排队，等回合结束自动执行。",
   cliStateOutdated: "可更新",
   cliStateCurrent: "已是最新",
   cliStateAhead: "领先 latest",
-  cliStateDelegated: "可委托更新",
+  // 「可委托更新」读起来像「有新版」，实际是「有没有新版本程序不知道，交给更新器
+  // 判断」（原生安装且无 check-only 能力）。措辞必须如实，否则用户点完更新发现
+  // 没有新版，只会认为按钮坏了。
+  cliStateDelegated: "由更新器判断",
+  // 无目标版本的引擎跑完更新器后的回执：否则界面毫无变化，用户只会反复点。
+  // 措辞只说「执行了、版本没变」，**不谎称「已是最新」**。
+  cliUpdaterNoNewVersion: "更新器已执行，版本仍为 {version}（未报告新版本）",
   // `not-installed`（快照确认没有 CLI）与 `unknown`（探测失败）对用户是同一结论，
   // 共用「未检测到」；分成「未安装 / 未检测到」两套说法会让同一事实因引擎而异。
   cliStateUnknown: "未检测到",
@@ -1248,13 +1262,26 @@ export const en: Record<keyof typeof zh, string> = {
   cliRecheck: "Re-check",
   cliDismiss: "Dismiss",
   cliUpdateFailed: "Update failed",
+  cliUncertifiedNotice: "This version has no compatibility certification; the update was blocked",
+  cliStillUpgrade: "Update anyway",
+  cliSkipUpgrade: "Not now",
+  // Deliberately distinct from cliUncertifiedNotice (the **target** version was
+  // blocked by the certification gate): these say the **installed** version is
+  // not on the list, it does not block upgrades, and it disappears after update.
+  cliCurrentUncertified: "Installed version uncertified",
+  cliCurrentUncertifiedHint:
+    "The version installed on this machine is not on the compatibility certification list. It does not block upgrades; the badge disappears once you upgrade to a certified version.",
   cliUpdateCancelled: "Cancelled",
   cliUpdatableCount: "({n} updatable)",
   cliSectionHint: "An upgrade only touches the CLI this app actually invokes; if chats are running on that engine it queues and runs once the turn finishes.",
   cliStateOutdated: "Update available",
   cliStateCurrent: "Up to date",
   cliStateAhead: "Ahead of latest",
-  cliStateDelegated: "Updater available",
+  // "Updater available" read like "an update is available"; it actually means
+  // "this app cannot tell — the vendor updater decides" (native install, no
+  // check-only capability). Honest wording, or the click looks broken.
+  cliStateDelegated: "Updater decides",
+  cliUpdaterNoNewVersion: "Updater ran; version is still {version} (no newer version reported)",
   // Same conclusion for `not-installed` (snapshot says the CLI is absent) and
   // `unknown` (probe failed); two wordings would make one fact engine-dependent.
   cliStateUnknown: "Not detected",

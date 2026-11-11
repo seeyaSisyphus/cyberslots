@@ -68,9 +68,23 @@ export interface BackgroundLedgerHost {
 }
 
 export interface BackgroundLedgerOpts {
-  /** 该引擎是否存在「已完成、但结果接续回合尚未开始」这个中间态。
-   *  claude / KAP 有（终态后引擎会自起接续回合）；codex / opencode 无（完成与
-   *  接续是同一信号，拆不出第二本账）。false 时 `pending` 恒 0。 */
+  /** 该引擎是否需要「已完成、但结果接续回合尚未开始」的第二本账。
+   *  claude / KAP 需要（终态后引擎会自起接续回合，且存在可被用户感知的等待窗）。
+   *  codex / dsh 的完成与接续是同一信号；opencode v2 虽在协议上把结算
+   *  （`session.synthetic`）与接续（`session.execution.started`）拆成两个信号，
+   *  但真机样本里这个窗口没有产品价值：2026-10-24~29 可量化的 41 次
+   *  background subagent 结算中，从 synthetic 到下一步 assistant 消息仅
+   *  18–59ms（p50 33ms，41/41 都有接续；其中 10 次父回合已 idle，24–59ms）。
+   *  `execution.started` 早于该 assistant 消息，真实窗口只会更短。
+   *  还有 1 批 2 次结算合并进同一次接续；单次 `settleOnContinuation()` 只能
+   *  认领一个 pending，开启后该批会留下 pending 直到 TTL，反而把 bgRunning
+   *  拉长成假阳性。更关键的反例是 ae5ff41e：最后结算→接续仅 25ms，旧逻辑
+   *  在结算后 250ms 就报完成，但该接续回合实际又跑了 58m33s（204 个 assistant
+   *  step / 226 个 tool part）。可见长尾问题是「接续回合在途未被追踪」，不是
+   *  pending 窗口；pending 在 25ms 后就会清零，帮不上忙。该长尾已由 SessionManager
+   *  的 1.5s 静默窗复核覆盖，opencode v2 又有
+   *  `turnActive = turnDone || spontaneous` 统一「回合在途」判据，因此不补
+   *  第二本账。false 时 `pending` 恒 0。 */
   pendingChannel?: boolean;
   /** 待接续结果的**保鲜期**（ms）：到期仍无人认领 → 清零并广播 `timeout`。
    *  缺省 / 0 = 不武装。claude 与 KAP 都是 30s（`BG_PENDING_TIMEOUT_MS`）。 */

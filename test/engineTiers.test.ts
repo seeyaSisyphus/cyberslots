@@ -88,9 +88,21 @@ describe('引擎档位一致性门禁', () => {
       Object.entries(ENGINE_TIER).map(([engine, tier]): [string, EngineTier] => [engine, tier === 1 ? 2 : 1]),
     );
 
-    // 反转后 opencode/pi/qoder 成为 T1；它们没有 doctor/recorder 证据能力 → 必须被抓。
-    expect(tierCapabilityGaps(reversed)).toEqual(['opencode', 'pi', 'qoder']);
-    expect(() => assertTierTable(reversed)).toThrow(/opencode/);
+    // 反转后原 T2 成为 T1；其中**没有 doctor/recorder 证据能力**的必须被抓。
+    // 期望值由证据集合派生，不写死引擎名 —— 录制器会把新引擎纳入登记（2026-11-12：
+    // pi / opencode 已进 RECORDER_ENGINES），写死名单会让这条反例变成假红。
+    const expectedGaps = [...enginesByTier(2)].filter((engine) => !RECORDED_OR_DOCTORED.has(engine)).sort();
+    expect(
+      expectedGaps.length,
+      '录制/体检证据已覆盖全部 T2 引擎：这条反例失去区分度，请改用合成引擎名构造缺口',
+    ).toBeGreaterThan(0);
+    expect(tierCapabilityGaps(reversed)).toEqual(expectedGaps);
+    expect(() => assertTierTable(reversed)).toThrow(new RegExp(expectedGaps[0]!));
+
+    // 合成一个没有任何证据能力的引擎名：证明缺口判据认的是「表里的 T1」而不是真引擎。
+    const synthetic = { ...ENGINE_TIER, ghost: 1 } as TierTable;
+    expect(tierCapabilityGaps(synthetic)).toEqual(['ghost']);
+    expect(() => assertTierTable(synthetic)).toThrow(/ghost/);
 
     // 同一谓词对真实表必须放行（否则就会变成恒红，同样失去区分度）。
     expect(tierCapabilityGaps(ENGINE_TIER)).toEqual([]);

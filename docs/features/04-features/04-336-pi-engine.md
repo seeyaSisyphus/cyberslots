@@ -16,6 +16,8 @@
 
 - **压缩与用量**：每条 assistant `usage` 按三桶增量入账（`input` 不含缓存，缓存读写单列），`byModel` 分账；`message_update.usage` 只作在途差分，`message_end` 清槽，`snapshotInFlightUsage` 与结算同源。手动与自动压缩的调用用量都入本回合账；上下文水位取 compact 响应的 **`estimatedTokensAfter`**，不取摘要调用自身的 usage。压缩后 `get_session_stats.contextUsage.tokens` 为 null，不能靠刷新自愈；缺 `estimatedTokensAfter` 的旧响应保留上一次可靠读数，不伪造。小会话默认阈值返回精确错误 `Nothing to compact (session too small)` 时走中性 no-op，不冒认成功、不落红错卡；其他失败仍显性报错。
 
+- **提问卡单一真源（2026-11-11）**：扩展 UI 的 `select / confirm / input / editor` 接入 `lifecycle/questionRegistry` —— 出卡 `open`（同一 id 重发幂等 upsert）、作答 `answer` + `settle('answered'|'cancelled')`、引擎 timeout 到期 `settle('skipped')`、`turn-end / cancel / dispose` 分别经 `settleOpen` 收口；空作答仍是取消（不落空答案冒充显式跳过），已答卡在终态出口按答案结算、迟到作答幂等丢弃。pi 的应答同步回写引擎、没有「按账重建整卡」的出口，故事件帧形状与 replay expected 不变。同一 id 重发时先撤旧 timeout（旧计时器不得把新卡结算掉，锚点测试可变异转红）。
+
 - **双端与远端**：桌面注册引擎图标、提示、设置页 Pi 卡（CLI 路径 / 版本 / 目录刷新 / 空态说明）、模型与思考档、赛马与定时任务目录；移动端复用 `ENGINE_LABELS` / `ENGINE_SHORT_LABELS` / `ENGINE_GLYPH_PATHS` 与主进程 `SessionRuntimeView` 投影，权限只出现 `default`，模型显示名与 provider 分组同源。远端 `fallbackThinking` 采用 Pi 目录值域并按 `meta.modelId` 归属，旧模型迟到的 `thinking.update` 不覆盖新模型；扩展 UI 的 `placeholder` / `prefill` 经 `approval.new` / `approval.list` 全链到达移动提问卡。
 
 - **品牌图标（2026-10-27 收口）**：`@shared/engineGlyphs` 内联 pi.dev 官方 `logo-auto.svg` 的 800×800 三色像素 π（`PI_MARK_PATHS`：珊瑚 `#F09082` 顶横、蓝 `#4D9ABF` 左腿、黄 `#F1BE58` 右足），双端 `EngineIcon` 走 `id === 'pi'` 专用多 path 分支、固定品牌色不随主题；单 path 的 `ENGINE_GLYPH_PATHS` 不再收录 pi（`EngineGlyphId` 同步收窄），parity 矩阵 `registry.engineGlyphs` 以机制理由登记 waived。官方 SVG 与本端渲染在 800×800 下逐像素一致（ImageMagick AE=0 / RMSE=0），定向 5 文件 52 例全绿。

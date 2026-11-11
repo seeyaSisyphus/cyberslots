@@ -231,6 +231,45 @@ describe('CodexAdapter 子代理事件分流', () => {
   });
 });
 
+describe('CodexAdapter resume 首回合用量（历史补发帧不算本回合）', () => {
+  it('补发的 tokenUsage 帧（turnId≠本回合）不参与基线/调用计数，避免用量与 apiCalls 翻倍', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.turnId = 1;
+    as.activeCodexTurnId = 'cur-turn';
+    as.turnDone = () => {};
+    // 1) resume 之后 codex 补发的**历史累计**帧（turnId = 上一回合）：既不能当基线，
+    //    也不能计一次 API 调用（实测并行跑会抖成 apiCalls=2 / inputTokens 2×）。
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      turnId: 'prev-turn',
+      tokenUsage: {
+        total: { inputTokens: 2000, cachedInputTokens: 0, outputTokens: 200 },
+        last: { inputTokens: 1000, cachedInputTokens: 0, outputTokens: 100, totalTokens: 1100 },
+        modelContextWindow: 100000,
+      },
+    });
+    // 2) 本回合第一帧：基线 = total − last = 2000
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      turnId: 'cur-turn',
+      tokenUsage: {
+        total: { inputTokens: 3000, cachedInputTokens: 0, outputTokens: 300 },
+        last: { inputTokens: 1000, cachedInputTokens: 0, outputTokens: 100, totalTokens: 1100 },
+        modelContextWindow: 100000,
+      },
+    });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'cur-turn', status: 'completed' } });
+
+    const ended = events.find((e) => e.type === 'turn.ended') as
+      | { usage?: { inputTokens?: number; outputTokens?: number; apiCalls?: number } }
+      | undefined;
+    expect(ended?.usage?.inputTokens, '历史累计帧被算进本回合（会翻倍）').toBe(1000);
+    expect(ended?.usage?.outputTokens).toBe(100);
+    expect(ended?.usage?.apiCalls, '历史补发帧被计成一次 API 调用').toBe(1);
+    void adapter.dispose();
+  });
+});
+
 describe('CodexAdapter 子代理用量并入与级联中断', () => {
   it('子代理 token 收卡后并入父回合统计行', () => {
     const { adapter, as, events } = makeAdapter();

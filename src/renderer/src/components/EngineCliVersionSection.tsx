@@ -47,6 +47,7 @@ import type {
   EngineId,
 } from '@shared/types';
 import { fmtBytes } from '@shared/format';
+import { certifiedState } from '@shared/engineCertification';
 import { engineHintKey, useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { DEFAULT_ENGINE_ORDER, ENGINE_LABELS, EngineIcon, useEngineOrder } from './EngineIcon';
@@ -177,6 +178,11 @@ export function EngineCliVersionSection({
   const [pending, setPending] = useState<PendingUpdate | null>(null);
   // 就地失败详情：挂在对应行下（不自动消失，用户看够了自行重试）。
   const [failures, setFailures] = useState<Partial<Record<EngineId, FailureInfo>>>({});
+  // 「更新器报告已是最新」回执：只给无目标版本的 self 形态用。没有它，点完
+  // 「检查并更新」界面一个像素都不变，用户会以为按钮没生效（真实报障）。
+  const [notes, setNotes] = useState<Partial<Record<EngineId, string>>>({});
+  /** 未认证拦截：{ version } = 被拦下的目标版本（可能未知）。用户可显式「仍要升级」。 */
+  const [uncertified, setUncertified] = useState<Partial<Record<EngineId, { version?: string }>>>({});
   // 实时进度：主进程节流推送；无字节可观测时字段缺省（走不确定态）。
   const [progress, setProgress] = useState<Partial<Record<EngineId, EngineCliUpdateProgress>>>({});
   // 升级终态后正在重拉快照的引擎：期间禁用升级/重试入口（防用旧读数再跑一次安装）。
@@ -464,10 +470,28 @@ export function EngineCliVersionSection({
       });
       // 重拉在途期间禁止再点升级/重试：否则会用旧读数再跑一次安装。
       setSettling((cur) => new Set(cur).add(res.engine));
-      rememberFailure(res);
+      // 没有目标版本的引擎（原生安装、无 check 能力）：更新器退出 0 但版本没变时，
+      // 界面若毫无反应，用户只会反复点同一个按钮。这里如实回执「执行了、版本没变」，
+      // **不谎称「已是最新」**（静默退出 0 不等于已最新）。
+      //
+      // 判据只用终态：`ok && from === to` 只可能出现在 self + 无目标版本 —— npm 链路
+      // 的「装完版本没动」一律走 `version-unchanged` 失败，不会以 ok 收尾。
+      const unchanged = res.ok && !!res.from && !!res.to && res.from === res.to;
+      setNotes((n) => ({
+        ...n,
+        [res.engine]: unchanged ? t('cliUpdaterNoNewVersion', { version: res.to ?? '' }) : undefined,
+      }));
+      if (res.code === 'uncertified') {
+        // 认证拦截是**策略结论**而不是失败：重试只会再被拦一次。
+        // 这里给出显式分叉 —— 「仍要升级」（带 allowUncertified 重发一次）或「暂不升级」。
+        setUncertified((u) => ({ ...u, [res.engine]: { version: res.to } }));
+        setFailures((f) => ({ ...f, [res.engine]: undefined }));
+      } else {
+        rememberFailure(res);
+      }
       clearProgress(res.engine);
     },
-    [clearProgress, rememberFailure],
+    [clearProgress, rememberFailure, t],
   );
 
   /** 重拉在途的入口锁：afterUpdate 最长要跑 omp check / registry（十几秒），
@@ -489,15 +513,21 @@ export function EngineCliVersionSection({
   );
 
   const runUpdate = useCallback(
-    async (engine: EngineId): Promise<void> => {
+    async (engine: EngineId, options?: { allowUncertified?: boolean }): Promise<void> => {
       setPending(null);
+      // 一旦重新发起（含「仍要升级」），旧的未认证提示必须先收起。
+      setUncertified((u) => ({ ...u, [engine]: undefined }));
       runningHere.current.add(engine);
       // 就地标记进行中（主进程也会回 updating，但先给即时反馈）。
       setSnap((cur) => (cur ? { ...cur, updating: [...cur.updating, engine] } : cur));
       setFailures((f) => ({ ...f, [engine]: undefined }));
+      setNotes((n) => ({ ...n, [engine]: undefined }));
       let res: EngineCliUpdateResult | undefined;
       try {
-        res = await window.cyberslots.engineCliUpdate(engine);
+        // 常规升级保持单参调用（IPC 契约与既有断言都不变），只有「仍要升级」才带显式放行位。
+        res = options
+          ? await window.cyberslots.engineCliUpdate(engine, options)
+          : await window.cyberslots.engineCliUpdate(engine);
       } catch (err) {
         setFailures((f) => ({ ...f, [engine]: { message: err instanceof Error ? err.message : String(err) } }));
       }
@@ -603,6 +633,8 @@ export function EngineCliVersionSection({
             // 只覆盖被操作的那一行（别的行保留读数，不被整表「检查中」淹没）。
             const isChecking = checkingAll || rechecking.has(info.engine);
             const failure = failures[info.engine];
+            // 更新器回执（「已是最新」）：与 failure 互斥，只在成功收尾时出现。
+            const note = notes[info.engine];
             const pct =
               live && live.receivedBytes != null && live.totalBytes
                 ? Math.min(100, Math.max(0, Math.floor((live.receivedBytes / live.totalBytes) * 100)))
@@ -618,6 +650,10 @@ export function EngineCliVersionSection({
             const dragging = dragId === info.engine;
             const off = info.state === 'not-installed';
             const hasCompatIssue = (compatByEngine?.[info.engine]?.length ?? 0) > 0;
+            // 「当前安装版本未认证」徽标：只看已安装版本，不是本轮待查结论（检查在途也
+            // 常驻）；无认证体系 / 版本未探到都不展示。中性色，与名称列的 warn 圆点
+            //（compatAudit 兼容问题）区分开。
+            const currentCert = certifiedState(info.engine, info.current);
 
             return (
               <div
@@ -677,6 +713,13 @@ export function EngineCliVersionSection({
                       <div className="flex items-center gap-1.5 leading-tight">
                         <span className="truncate text-ui font-semibold text-ink">{ENGINE_LABELS[info.engine]}</span>
                         {hasCompatIssue && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />}
+                        {currentCert === 'uncertified' && (
+                          <Tip content={t('cliCurrentUncertifiedHint')} side="top">
+                            <span className="inline-flex shrink-0 items-center rounded bg-bg-hover px-1 py-px text-[9.5px] font-normal text-ink-faint cursor-help">
+                              {t('cliCurrentUncertified')}
+                            </span>
+                          </Tip>
+                        )}
                       </div>
                       <div className="truncate text-[11px] leading-5 text-ink-faint" title={t(engineHintKey(info.engine))}>
                         {t(engineHintKey(info.engine))}
@@ -916,6 +959,55 @@ export function EngineCliVersionSection({
                     <pre className="max-h-32 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] leading-4 text-ink-soft">
                       {failure.message}
                     </pre>
+                  </div>
+                )}
+
+                {/* 未认证拦截：给用户显式两条路 —— 仍要升级（本次一次性放行）或暂不升级。
+                    「暂不升级」只收起提示，不写任何持久状态：下次点升级仍走同一道闸。 */}
+                {uncertified[info.engine] && !isUpdating && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="mx-4 mb-2.5 flex items-start gap-2 rounded-lg border border-warn/40 bg-warn/5 px-2.5 py-2"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[11px] font-medium text-warn">{t('cliUncertifiedNotice')}</div>
+                      {uncertified[info.engine]?.version && (
+                        <div className="mt-0.5 font-mono text-[10px] text-ink-faint">
+                          {uncertified[info.engine]?.version}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      onClick={() => setUncertified((u) => ({ ...u, [info.engine]: undefined }))}
+                      className="whitespace-nowrap rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-soft transition hover:bg-bg-hover"
+                    >
+                      {t('cliSkipUpgrade')}
+                    </button>
+                    <button
+                      onClick={() => void runUpdate(info.engine, { allowUncertified: true })}
+                      className="whitespace-nowrap rounded-md border border-warn/50 bg-warn/10 px-1.5 py-0.5 text-[10px] font-medium text-warn transition hover:bg-warn/20"
+                    >
+                      {t('cliStillUpgrade')}
+                    </button>
+                  </div>
+                )}
+
+                {/* 更新器回执：只给「没有目标版本、更新器自己说已最新」的形态。
+                    中性样式不标红 —— 它不是失败，但没有它界面会毫无变化。 */}
+                {note && !isUpdating && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    className="mx-4 mb-2.5 flex items-start gap-2 rounded-lg border border-line bg-bg-hover/40 px-2.5 py-2"
+                  >
+                    <span className="min-w-0 flex-1 text-[10.5px] leading-4 text-ink-soft">{note}</span>
+                    <IconButton
+                      bare
+                      label={t('cliDismiss')}
+                      onClick={() => setNotes((n) => ({ ...n, [info.engine]: undefined }))}
+                      className="rounded-md p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      <span className="text-[13px] leading-none">×</span>
+                    </IconButton>
                   </div>
                 )}
               </div>

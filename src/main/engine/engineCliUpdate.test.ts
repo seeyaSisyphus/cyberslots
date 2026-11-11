@@ -28,7 +28,6 @@ import {
   computeEngineCliPlan,
   engineCliUpdateQueued,
   engineCliUpdateRunning,
-  explainNpmFailure,
   flushQueuedEngineCliUpdate,
   resetEngineCliUpdateQueue,
   resetEngineCliUpdateRunning,
@@ -40,12 +39,12 @@ import {
   setEngineCliUpdateOutcomeListener,
   setEngineCliUpdateProgressListener,
   packageFromShimText,
-  parseOmpUpdateCheck,
-  parseQoderUpdateCheck,
   phaseFromUpdaterLine,
   type EngineCliUpdateDeps,
 } from './engineCliUpdate';
+import { explainNpmFailure, parseOmpUpdateCheck, parseQoderUpdateCheck } from './engineCliUpdateParsers';
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
+import { log } from '../log/logger';
 import { ENGINE_LABELS, type EngineCliUpdateProgress, type EngineId } from '@shared/types';
 
 // npmGlobal / 引擎解析器都要打真实文件系统；这里按需 mock 到受控布局。
@@ -119,6 +118,8 @@ const resumableStub = vi.hoisted(() => ({
   removeUpdateArtifacts: vi.fn(),
 }));
 vi.mock('./engineResumableDownload', () => resumableStub);
+// 留痕断言：logger 是程序行为的旁路通道，单测里换成可断言的桩（真实落盘由集成测试覆盖）。
+vi.mock('../log/logger', () => ({ log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 
 // engineConfigs 的版本缓存作废口：观察调用顺序（真实模块会读文件系统，太重）。
 const engineConfigsStub = vi.hoisted(() => ({ invalidate: vi.fn() }));
@@ -1030,6 +1031,26 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     // 「严格模式不再把 latest 未认证当拒绝」这一条行为变化。
   });
 
+  it('外部实例在跑 → 拒绝升级（busy / external-instance），不停引擎、不跑 npm', async () => {
+    // 外部 adopt 的 kimi web 不在本程序进程树里：停引擎停不掉它，替换包文件会动到
+    // 用户正在用的那份 CLI（表现：版本表显示新版、用户手里的 server 还是旧代码）。
+    primeLatest('2.5.3');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const stopEngine = vi.fn(async () => undefined);
+    const d = deps({
+      gate: { busySessions: () => 0, stopEngine, externalRunning: () => true },
+      readCurrent: async () => '2.5.0',
+    });
+    const res = await runEngineCliUpdate('kimi', settings, d, {
+      enforceCertification: true,
+      allowUncertified: true,
+    });
+    expect(res.code).toBe('busy');
+    expect(res.reason).toBe('external-instance');
+    expect(stopEngine).not.toHaveBeenCalled();
+    expect(spawnProbeStub.fn).not.toHaveBeenCalled();
+  });
+
   it('用户入口认证闸：没有可钉的已认证版本 → 未认证目标拒绝升级，且不停引擎/不跑 npm', async () => {
     // latest 低于所有已认证版本（异常 registry）或清单为空时，退回 latest 交给认证闸拦截。
     primeLatest('2.4.0');
@@ -1101,15 +1122,24 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     );
   });
 
-  it('未建立认证清单的引擎（claude）不因目标版本未知被误拦', async () => {
+  it('未建立认证清单的引擎不因目标版本未知被误拦', async () => {
     // `certified === undefined` 表示「该引擎还没有认证体系」，与「有清单但版本未知」
-    // 是两件事：前者保持原行为，否则 claude/pi 等会被认证闸整体锁死。
-    resolveStub.claude = { command: '/opt/claude/bin/claude', args: [], installType: 'native' };
-    const stopEngine = vi.fn(async () => undefined);
-    const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent: async () => '2.1.0' });
-    const res = await runEngineCliUpdate('claude', settings, d, { enforceCertification: true });
-    expect(res.code).not.toBe('uncertified');
-    expect(stopEngine).toHaveBeenCalled();
+    // 是两件事：前者保持原行为，否则无清单引擎会被认证闸整体锁死。
+    // claude 已有认证清单（2.1.322），所以本用例临时摘掉该键来复现「无体系」形态；
+    // 用完必须逐字还原，避免污染同文件后续用例。
+    const certTable = ENGINE_CERTIFIED_VERSIONS as { claude?: readonly string[] };
+    const original = certTable.claude;
+    delete certTable.claude;
+    try {
+      resolveStub.claude = { command: '/opt/claude/bin/claude', args: [], installType: 'native' };
+      const stopEngine = vi.fn(async () => undefined);
+      const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent: async () => '2.1.0' });
+      const res = await runEngineCliUpdate('claude', settings, d, { enforceCertification: true });
+      expect(res.code).not.toBe('uncertified');
+      expect(stopEngine).toHaveBeenCalled();
+    } finally {
+      certTable.claude = original;
+    }
   });
 
   it('latest 未认证但存在已认证更高版本 → 目标/显示命令/argv 三者都钉到已认证版本', async () => {
@@ -2718,5 +2748,94 @@ describe('可续传直连：慢网接管 / 断点续传 / 进度', () => {
     expect(cancelEngineCliUpdate('omp')).toBe(true);
     const res = await running;
     expect(res).toMatchObject({ ok: false, code: 'cancelled', resumable: true });
+  });
+});
+
+describe('排队留痕（C2）：忙闸明细与复查限频', () => {
+  // 本 describe 自带 deps 工厂（外层那个 `deps` 只在上一个 describe 作用域内）。
+  const depsOf = (over: Partial<EngineCliUpdateDeps> = {}): EngineCliUpdateDeps => ({
+    gate: { busySessions: () => 0, stopEngine: vi.fn(async () => undefined) },
+    readCurrent: vi.fn(async () => '2.0.0'),
+    ...over,
+  });
+  const queuedLogs = () =>
+    vi.mocked(log.info).mock.calls.filter((c) => c[1] === 'engine CLI upgrade queued (engine busy)');
+  const stillBlockedLogs = () =>
+    vi.mocked(log.info).mock.calls.filter((c) => c[1] === 'queued engine CLI upgrade still blocked');
+
+  beforeEach(() => {
+    vi.mocked(log.info).mockClear();
+  });
+
+  it('入队日志带挡路明细（id/状态/原因），且不含会话标题等用户内容', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const blockersDetail = vi.fn(() => [
+      { sessionId: 's-run', status: 'running', reasons: ['running' as const, 'turn-open' as const] },
+      { sessionId: 's-bg', status: 'idle', archived: true, reasons: ['background' as const] },
+    ]);
+    const d = depsOf({
+      gate: { busySessions: () => 2, blockersDetail, stopEngine: vi.fn(async () => undefined) },
+      readCurrent: async () => '1.0.0',
+    });
+    const res = await runEngineCliUpdate('kimi', settings, d);
+    expect(res).toMatchObject({ ok: false, queued: true, blockers: 2 });
+    // 明细与计数同源：一次入队必须问过明细口
+    expect(blockersDetail).toHaveBeenCalledWith('kimi');
+    const [entry] = queuedLogs();
+    expect(entry?.[2]).toMatchObject({
+      engine: 'kimi',
+      blockers: 2,
+      blockedBy: [
+        { sessionId: 's-run', status: 'running', reasons: ['running', 'turn-open'] },
+        { sessionId: 's-bg', status: 'idle', archived: true, reasons: ['background'] },
+      ],
+    });
+    // 会话标题属用户内容，日志只允许 id/状态/原因
+    expect(JSON.stringify(entry?.[2])).not.toContain('title');
+  });
+
+  it('复查仍忙：首次立即留痕，10 分钟内限频，超窗再留痕（waitedMs/rechecks 递增且不碰引擎）', async () => {
+    vi.useFakeTimers();
+    try {
+      primeLatest('2.0.0');
+      resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+      const gate = {
+        busySessions: () => 1,
+        blockersDetail: () => [{ sessionId: 's1', status: 'running', reasons: ['running' as const] }],
+        stopEngine: vi.fn(async () => undefined),
+      };
+      const d = depsOf({ gate, readCurrent: async () => '1.0.0' });
+      await runEngineCliUpdate('kimi', settings, d);
+      expect(engineCliUpdateQueued()).toEqual(['kimi']);
+      vi.mocked(log.info).mockClear();
+
+      // 复查 #1：仍忙 → 必须留痕（原实现零日志，事故只能靠断点问出挡路会话）
+      await flushQueuedEngineCliUpdate('kimi', settings, d);
+      expect(stillBlockedLogs()).toHaveLength(1);
+      expect(stillBlockedLogs()[0]?.[2]).toMatchObject({
+        engine: 'kimi',
+        blockers: 1,
+        rechecks: 1,
+        waitedMs: 0,
+        blockedBy: [{ sessionId: 's1', status: 'running', reasons: ['running'] }],
+      });
+
+      // 复查 #2：10 分钟窗口内限频，不再重复刷屏
+      await flushQueuedEngineCliUpdate('kimi', settings, d);
+      expect(stillBlockedLogs()).toHaveLength(1);
+
+      // 复查 #3：超窗 → 再留痕，等待时长与复查次数如实上涨
+      vi.advanceTimersByTime(10 * 60_000 + 1);
+      await flushQueuedEngineCliUpdate('kimi', settings, d);
+      expect(stillBlockedLogs()).toHaveLength(2);
+      expect(stillBlockedLogs()[1]?.[2]).toMatchObject({ rechecks: 3, waitedMs: 10 * 60_000 + 1 });
+
+      // 排队项仍在、引擎一次都没被碰过
+      expect(engineCliUpdateQueued()).toEqual(['kimi']);
+      expect(gate.stopEngine).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

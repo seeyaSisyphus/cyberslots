@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import type { OmpFrame, OmpTransportOptions } from '../omp/rpcTransport';
+import { OmpTransport, type OmpFrame, type OmpTransportOptions } from '../omp/rpcTransport';
 
 import { RuntimeWireRecorder } from './recorder';
 import { createRuntimeRecordingOmpTransport, tapOmpTransportForRecording } from './ompTap';
@@ -63,32 +63,34 @@ describe('createRuntimeRecordingOmpTransport', () => {
   it('入站帧经 onFrame 记成 in 后仍原样交给适配器', () => {
     const rec = recorder();
     const delivered: OmpFrame[] = [];
-    class Base {
+    class Base extends OmpTransport {
       constructor(options: OmpTransportOptions) {
+        super(options);
         // 模拟真实传输：构造期即开始推入站帧（启动期帧也不能丢）
         options.onFrame({ type: 'ready', protocolVersion: 2, message: 'secret-body' });
       }
-      send(): void {}
-      async request(): Promise<OmpFrame> {
+      override send(): void {}
+      override async request(): Promise<OmpFrame> {
         return { type: 'response' };
       }
-      async start(): Promise<void> {}
-      async dispose(): Promise<void> {}
-      get maxOutboundBytes(): number {
+      override async start(): Promise<void> {}
+      override async dispose(): Promise<void> {}
+      override get maxOutboundBytes(): number {
         return 1024;
       }
-      newId(): string {
+      override newId(): string {
         return 'p1';
       }
     }
-    const factory = createRuntimeRecordingOmpTransport(Base as never, rec);
+    const factory = createRuntimeRecordingOmpTransport(Base, rec);
     const transport = factory({
       command: 'omp',
       args: [],
       cwd: '/tmp',
       env: {},
       onFrame: (frame: OmpFrame) => delivered.push(frame),
-    } as unknown as OmpTransportOptions);
+      onExit: () => undefined,
+    });
 
     expect(delivered).toHaveLength(1);
     expect(delivered[0]!.type).toBe('ready');

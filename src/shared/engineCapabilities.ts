@@ -1169,7 +1169,7 @@ export const ENGINE_CAPABILITIES = {
     backgroundLedger: N(
       'test/conformance/capability.anchors.test.ts',
       'dsh.backgroundLedger：tool-workflow/run-start 广播 started（账本随 run 生命周期）',
-      'dsh 的后台任务形态 = workflow run（run-start→run-end 全程入账）；普通子代理前台完结不入账',
+      'dsh 的后台任务形态 = workflow run（run-start→run-end 全程入账）+ 可续跑/一次性后台子代理（subagent/catalog 或派发回执登记 started，subagent-settled / 作业完成公告结算）；前台子代理调用不入账',
     ),
     turnEnvelope: N('test/conformance/capability.anchors.test.ts', 'dsh.turnEnvelope：无宿主 prompt 的 turnStart 自起回合并完整收尾'),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'dsh.usageMetering：usage 事件归一为 usage.update'),

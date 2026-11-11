@@ -206,7 +206,7 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     id: 'fallback.contextWindowForModel',
     kind: 'fallback',
     consequence: '★ 切模型后按 codex 目录查上下文窗口 → ContextRing 占比全错且无任何报错',
-    probe: { kind: 'binding-object', file: 'src/renderer/src/store/chatStore.ts', binding: 'readers' },
+    probe: { kind: 'binding-object', file: 'src/renderer/src/store/modelContextWindow.ts', binding: 'readers' },
     stage: 'P3',
   },
   {
@@ -464,7 +464,9 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     claude: W('claude --resume 跨 project 目录全局查找（有零 API 探针实证）'),
     dsh: R,
     pi: R,
-    antigravity: W('agy 的 conversationId 由 CLI 在统一 GEMINI_HOME 下管理，session/load 按 id 恢复，不与 cwd 绑定'),
+    // antigravity 已接：ACP session/load 的 sessionParams 携带 cwd，换目录后 resume 会把工具钉在
+    // 旧 conversation 的 cwd —— 2026-11-10 起登记进 CWD_BOUND_SESSION_ENGINES（见 sessionCwdBinding.ts 文件头）。
+    antigravity: R,
     qoder: R,
   },
   'registry.contextSeedSysPrompt': {

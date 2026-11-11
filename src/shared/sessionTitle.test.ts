@@ -97,3 +97,18 @@ describe('旧桌面 pending 改名账', () => {
     expect(items[0]?.title).toBe('新标题');
   });
 });
+
+describe('无 pending 的合并边界', () => {
+  it('pending 缺席：沿用基础合并且不结算', () => {
+    expect(mergeSessionTitleWithPending(undefined, { title: 'a' }, undefined)).toEqual({
+      value: { title: 'a' },
+      settled: false,
+    });
+  });
+
+  it('upsert 传入无 id 的条目：原列表副本返回', () => {
+    const current = [{ id: 'a', title: 't' }];
+    expect(upsertSessionSummary(current, undefined)).toEqual(current);
+    expect(upsertSessionSummary(current, undefined)).not.toBe(current);
+  });
+});

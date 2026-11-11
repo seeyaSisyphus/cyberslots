@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionMeta } from '@shared/types';
 import { SessionManager } from './SessionManager';
+import type { RetryChain } from './lifecycle/retryChain';
 import { markInterruptedOnQuit } from './sessionInterruptedOnQuit';
 
 const state = vi.hoisted(() => ({ dir: '' }));
@@ -34,7 +35,8 @@ interface LiveSessionFixture {
 interface SessionManagerInternals {
   sessions: Map<string, LiveSessionFixture>;
   goalStatus: Map<string, string>;
-  turnRetries: Map<string, { phase: 'waiting' | 'running' }>;
+  retryChains: Map<string, RetryChain>;
+  ensureRetryChain: (sessionId: string) => RetryChain;
   dispatchingBegin: (sessionId: string) => void;
   dispatchingEnd: (sessionId: string) => void;
 }
@@ -127,9 +129,18 @@ describe('SessionManager.hasPendingWork', () => {
   it.each(['waiting', 'running'] as const)('detects an automatic retry in %s phase', (phase) => {
     const { manager, internals } = makeManager();
     inject(internals, 'retry');
-    internals.turnRetries.set('retry', { phase });
+    const chain = internals.ensureRetryChain('retry');
+    chain.start({
+      retryId: 'r1',
+      failedTurnId: 1,
+      maxAttempts: 2,
+      message: 'x',
+      config: { initialDelayMs: 60_000, maxDelayMs: 120_000, jitterRatio: 0 },
+    });
+    if (phase === 'running') expect(chain.begin('r1')).toBe(true);
     expect(manager.hasPendingWork('retry', true)).toBe(true);
-    internals.turnRetries.delete('retry');
+    chain.dispose();
+    internals.retryChains.delete('retry');
     expect(manager.hasPendingWork('retry', true)).toBe(false);
   });
 

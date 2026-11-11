@@ -3,6 +3,7 @@ import { lstat, mkdir, readdir, readFile, rename, rm, symlink } from 'node:fs/pr
 import { dirname, join } from 'node:path';
 
 import type { SessionMeta } from '@shared/types';
+import { capabilityOf } from '@shared/engineCapabilities';
 
 import { log } from '../log/logger';
 import { isKapApiError } from '../engine/kimi/kapCommon';
@@ -191,7 +192,9 @@ export async function retainTowerInstanceForEngineSession(
 
 
 export function retainTowerSessionHint(meta: SessionMeta): void {
-  if (meta.engine === 'kimi' && meta.engineSessionId) {
+  // 按能力面判「该引擎是否存在会话级塔位」，不写引擎字面量（契约 311/450）：
+  // 声明非 unsupported 的引擎才可能有塔回声，才值得记 undo 前的引擎会话 id。
+  if (capabilityOf(meta.engine, 'tower')?.state !== 'unsupported' && meta.engineSessionId) {
     meta.towerRetainFromEngineSessionId = meta.engineSessionId;
   }
 }
