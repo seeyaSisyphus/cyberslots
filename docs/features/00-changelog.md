@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-11 追加（用量渠道归因：裸 `wb/…` 归国内站 `wb/cn:`，不再冒充国际 `wb/g:` —— 网关无 realm 前缀默认 cn · 渠道兜底反转 · 国内/国际各占一行，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-16-usage-stats.md](04-features/04-16-usage-stats.md) 同日条目）**：用户附手机端用量页截图问「opencode 里 wb 的 kimi 3.1 pro，为何费率这里显示有个 `g:`，走的是国际版模型吗」。核对确认属**功能设计遗漏**：渠道规则只规划了「显式 `g:`/`global:` → 国际、显式 `cn:` → 国内」，把没有 realm 分段的裸 `wb/…` 兜底成国际；而 my-gateway 的模型名协议是「无 realm 前缀 → 默认 cn」，`wb/kimi-k3.1-pro` 的请求实际全部由 `realm=cn`（codebuddy.cn）账号承接 —— 面板却标成 `wb/g:k3.1 pro`，渠道归因正好相反。落地：
+> - **① 兜底反转（`src/main/usage/usageGrouping.ts`）** —— 显式 `wb/g:` / `wb/global:` / `workbuddy/global:` 仍归 `workbuddy-intl`（前缀 `wb/g:`）；显式 `wb/cn:` 与裸名（`wb/…`、`wb:…`、`workbuddy/…`）统一归 `workbuddy-cn`（前缀 `wb/cn:`）。渠道匹配仍按显示名任意位置的 `wb/` 段，嵌套 `deepseek-official/wb/deepseek-flash` 与顶层 `wb/deepseek-flash` 同桶。
+> - **② 分桶后果** —— 同一模型的裸名（国内站）与 `g:`（国际站）不再合并：`wb/cn:deepseek-flash` 与 `wb/g:deepseek-flash` 各占一行（2026-10-30「嵌套裸 wb 与 wb/g: 同组」的旧合并语义随之作废），两行仍各自查得到费率、不出现「—」。
+> - **③ 回归锚点** —— `usageGrouping.test.ts` 新增「裸 wb 归国内站」用例并改写嵌套网关用例；`SessionManager.usageGrouping.test.ts` 改为断言国内/国际两行各有一价。
+> - **验证** —— 定向 `npx vitest run src/main/usage src/main/engine/SessionManager.checkpoint.test.ts` **12 文件 / 260 例全绿**；`npx oxlint` 三文件 0 warning / 0 error；`tsc -p tsconfig.node.json` 本改动文件 0 错（唯一报错为并发会话未跟踪的 `src/shared/fileToolActivity.test.ts`，与本次无关）；按契约 417 **未跑全量**。**待用户实测**：重启（或重新打包）后用量页该行显示 `wb/cn:k3.1 pro`，`wb/g:deepseek-flash` 真国际行不变。
+> - **行为口诀**：**「写 g 才是国际，裸名一律国内；嵌套顶层同桶，国内国际分行」**。
+>
+> 最后更新：2026-11-11（**用量渠道归因：裸 wb 归国内站** —— 无 realm 前缀默认 cn · 兜底反转 · 国内/国际分行 · 定向 260 例绿，待用户实测）
+
 > 🆕 **2026-11-11 追加（引擎 CLI 升级排队永不收口：回合收尾收敛补齐 + 忙闸判据解耦 + 排队留痕 —— 陈旧工具卡不再钉死升级 · 忙闸只认真在途 · 入队/复查带挡路明细，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 同日条目）**：用户截图反馈引擎设置页 kimi 一直「排队中（2.5.0 → 2.5.2）」、提示「该引擎有对话正在执行」，但当时没有任何 kimi 对话在跑。主进程实测定位到挡路者是一条**已归档、idle** 的 kimi 会话：唯一为真的守卫是「消息库里有未终态工具卡」——17:22:55 的 `TowerPlan` 卡永远 `in_progress`（引擎只发 started、从未发 result 帧），所属回合 17:31 正常 `end_turn`，其后又跑完 69 个回合。
 > - **① 同一不变量双实现（加载期有、实时期无）** —— 加载期 `recoverInterruptedMessages` 给「回合已收尾、卡无终态」打 `bgFallbackSettled`；实时折叠 `messageFold` 的 `turn.ended` 兜底只处理中止 / `content.background` / task-like，普通卡 `return m` 原样保留 ⇒ `hasUnsettledToolCards` 恒真 ⇒ `canSuspendAdapter` 永久 false ⇒ adapter 永不挂起，且与「adapter 活着 → 消息库常驻」互锁，只有重启能自愈。
 > - **② 升级忙闸错用「能否挂起」判据** —— `engineCliUpdateBlockers` 复用 `engineBusySessions`，与契约 336「与在途回合互斥」不符；陈旧卡 / sidechat·赛马角色策略 / paused goal 可终身成立 ⇒ 队列永久钉死，30s 复查零留痕、`requestedAt` 无人读、UI 文案失真。
