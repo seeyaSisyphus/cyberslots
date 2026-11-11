@@ -21,6 +21,7 @@ import FileIcon from './fileIcons';
 import { ChangeDiffView } from './ChangeDiffView';
 import { FilePreviewView } from './FilePreviewView';
 import { baseName } from '@shared/format';
+import { CHANGES_SETTLE_DELAYS_MS } from '@shared/changesVisibility';
 import { ABS_PATH_RE, isPathInsideAnyRoot } from '@shared/localLinks';
 import { translate } from '../../i18n';
 import { changeStatCh, DiffStat } from '../changeStats';
@@ -460,12 +461,11 @@ export function WorkspaceFilesSheet({
     };
     if (!changesCache.has(sessionId)) setChangesLoading(true);
     void fetchNow();
-    // 桌面侧 shell 改动在回合结束后异步扫尾，补一拍延迟兜底（同 useChangedFiles 思路）。
-    const t = setTimeout(() => void fetchNow(), 900);
-    const t2 = setTimeout(() => void fetchNow(), 1800);
+    // 工具活动的 invalidate 可能先于台账落账：立即读取后按共享节奏补拉两拍
+    // （CHANGES_SETTLE_DELAYS_MS，与桌面 useChangedFiles / SessionPage 同源）。
+    const timers = CHANGES_SETTLE_DELAYS_MS.map((delay) => setTimeout(() => void fetchNow(), delay));
     return () => {
-      clearTimeout(t);
-      clearTimeout(t2);
+      timers.forEach(clearTimeout);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, tab, sessionId, refreshKey, changesTick]);

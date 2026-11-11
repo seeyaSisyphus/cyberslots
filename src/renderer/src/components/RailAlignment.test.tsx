@@ -101,6 +101,10 @@ function rightInset(row: HTMLElement, el: HTMLElement): number {
 
 beforeEach(() => {
   document.body.innerHTML = '';
+  // jsdom 无 preload 桥：ChangesBar 经 useChangesRailState 发 changesList IPC。
+  (window as unknown as { cyberslots: unknown }).cyberslots = {
+    sessionChangesList: vi.fn(async () => []),
+  };
   useChatStore.setState({
     settings: { language: 'zh' } as never,
     sessions: [{ id: SID, status: 'running', title: 't', cwd: '/tmp/demo', engine: 'kimi' } as never],
@@ -300,6 +304,7 @@ describe('真实行条贯通（标题 36 / 指标 56 / 尾标 32）', () => {
       <ChangesBar
         sessionId={SID}
         entries={[{ path: 'src/a.ts', name: 'a.ts', adds: 4, dels: 1, status: 'modified', sessions: 1 }]}
+        dismissKey={'src/a.ts:4:1:1'}
       />,
     );
     const header = host.querySelector('[data-rail-header]') as HTMLElement;

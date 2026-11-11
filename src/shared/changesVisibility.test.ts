@@ -6,8 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { changesSignature, resolveVisibleChanges, type ChangeEntryLike } from './changesVisibility';
-
+import { changesDismissKey, changesEditActivity, changesSignature, resolveVisibleChanges, type ChangeEntryLike, type ChangeToolMessageLike } from './changesVisibility';
 interface Entry extends ChangeEntryLike {
   name: string;
   status: 'modified' | 'added' | 'deleted' | 'accepted';
@@ -54,6 +53,81 @@ describe('resolveVisibleChanges（双端合并）', () => {
   });
 });
 
+
+describe('changesDismissKey（文件编辑活动 snooze）', () => {
+  const runningEdit = { kind: 'tool_call', id: 'edit-1', turnId: 17, toolCallId: 'call-1', toolKind: 'edit', toolName: 'edit', title: 'Edit a.ts', status: 'in_progress' };
+  const doneEdit = { ...runningEdit, status: 'completed' };
+
+  it('同一运行回合里净增删行数不变，新的编辑活动也会解除隐藏', () => {
+    const sig = changesSignature([a]);
+    const dismissed = changesDismissKey([a], [doneEdit]);
+    expect(dismissed).toBe(`${sig}@17:call-1:completed`);
+    // 关闭时的活动证据在窗口内重发（同卡同终态）→ 不是新进展，保持隐藏。
+    expect(resolveVisibleChanges([a], dismissed, [doneEdit])).toBeNull();
+    // 同文件再次编辑：台账尚未 settle，行数签名仍相同，但新工具身份是新进展。
+    expect(resolveVisibleChanges([a], dismissed, [{ ...doneEdit, id: 'edit-2', toolCallId: 'call-2' }])).toEqual([a]);
+    // 同一工具从进行中到终态同样有新进展（可能此刻才真实写盘）。
+    expect(resolveVisibleChanges([a], changesDismissKey([a], [runningEdit]), [doneEdit])).toEqual([a]);
+  });
+
+  it('普通 bash/测试不冒充文件编辑；同一工具重发与换序保持隐藏', () => {
+    const bashCard = { ...doneEdit, id: 'bash', toolCallId: 'bash-1', toolKind: 'execute', toolName: 'bash', title: 'npm test' };
+    const dismissed = changesDismissKey([a, b], [doneEdit]);
+    expect(changesEditActivity([doneEdit])).toBe('17:call-1:completed');
+    expect(resolveVisibleChanges([b, a], dismissed, [doneEdit])).toBeNull();
+    // bash 与编辑卡并存（消息只增不减的真实形态）→ 不产生新活动，保持隐藏。
+    expect(resolveVisibleChanges([a, b], dismissed, [doneEdit, bashCard])).toBeNull();
+    // 证据窗口整段丢失（只剩 bash）→ 签名段兜底命中，保持隐藏（P2 修复：
+    // 证据缺失按失败关闭处理，不再闪烁复活）。
+    expect(resolveVisibleChanges([a, b], dismissed, [bashCard])).toBeNull();
+  });
+
+  it('只认最新真实回合；非编辑卡不会遮蔽更新回合的文件工具', () => {
+    const bash = { ...doneEdit, id: 'bash', turnId: 18, toolCallId: 'bash-1', toolKind: 'execute', toolName: 'bash', title: 'npm test' };
+    expect(changesEditActivity([doneEdit, bash])).toBe('17:call-1:completed');
+    const dismissed = changesDismissKey([a], [doneEdit]);
+    expect(resolveVisibleChanges([a], dismissed, [doneEdit, bash])).toBeNull();
+    expect(resolveVisibleChanges([a], dismissed, [doneEdit, bash, { ...doneEdit, turnId: 18, id: 'edit-new', toolCallId: 'edit-new' }])).toEqual([a]);
+    expect(changesEditActivity([{ ...doneEdit, turnId: -1 }])).toBe('');
+    expect(changesDismissKey([a], [{ ...doneEdit, turnId: -1 }])).toBe(changesSignature([a]));
+  });
+
+  it('预派生活动串直接透传；旧裸签名继续按原规则匹配（命中保持隐藏）', () => {
+    const activity = changesEditActivity([doneEdit]);
+    expect(changesDismissKey([a], activity)).toBe(`${changesSignature([a])}@${activity}`);
+    expect(resolveVisibleChanges([a], changesSignature([a]))).toBeNull();
+    expect(resolveVisibleChanges([a], changesSignature([a]), activity)).toEqual([a]);
+  });
+
+  it('活动证据暂不可得（水合首帧/尾窗无编辑卡）：签名段兜底，不闪烁复活', () => {
+    const dismissed = changesDismissKey([a], [doneEdit]);
+    // 消息未水合（messages 缺省）或尾窗已无编辑卡（空数组 / 只剩 bash）：
+    // sig@历史活动 与旧格式裸 sig 都按签名段命中 → 已隐藏行条保持隐藏。
+    expect(resolveVisibleChanges([a], dismissed)).toBeNull();
+    expect(resolveVisibleChanges([a], dismissed, [])).toBeNull();
+    expect(resolveVisibleChanges([a], dismissed, [{ ...doneEdit, toolKind: 'execute', toolName: 'bash', title: 'npm test' }])).toBeNull();
+    expect(resolveVisibleChanges([a], changesSignature([a]), [])).toBeNull();
+    // 清单真变化（签名段不同）→ 自然重现；同清单新编辑（活动前进）→ 重现。
+    expect(resolveVisibleChanges([{ ...a, adds: 99 }], dismissed, [])).toEqual([{ ...a, adds: 99 }]);
+    expect(resolveVisibleChanges([a], dismissed, [{ ...doneEdit, id: 'edit-2', toolCallId: 'call-2' }])).toEqual([a]);
+  });
+
+  it('文件工具名/标题与结构化 diff 都能识别；读文件不误唤醒；失败编辑不算进展', () => {
+    const write = { ...doneEdit, id: 'write', toolCallId: 'write', toolKind: 'other', toolName: 'apply_patch', title: 'Patch' };
+    const read = { ...doneEdit, id: 'read', toolCallId: 'read', toolKind: 'read', toolName: 'read', title: 'Read a.ts' };
+    const diff = { ...doneEdit, id: 'diff', toolCallId: 'diff', toolKind: 'other', toolName: 'custom', title: 'Custom', content: { diff: { path: 'a.ts', newText: 'next' } } };
+    expect(changesEditActivity([write])).toBe('17:write:completed');
+    expect(changesEditActivity([diff])).toBe('17:diff:completed');
+    expect(resolveVisibleChanges([a], changesDismissKey([a], [read]), [read])).toBeNull();
+    expect(changesDismissKey([a], [])).toBe(changesSignature([a]));
+    // failed/canceled 不算新进展：失败的编辑不唤醒已隐藏行条（回退到更早编辑卡）。
+    const failed = { ...doneEdit, status: 'failed' };
+    expect(changesEditActivity([failed])).toBe('');
+    const dismissed = changesDismissKey([a], [doneEdit]);
+    expect(resolveVisibleChanges([a], dismissed, [failed])).toBeNull();
+    expect(resolveVisibleChanges([a], dismissed, [failed, doneEdit])).toBeNull();
+  });
+});
 
 describe('changesSignature 边界（迁移补充）', () => {
   it('空清单 → 空签名', () => {
@@ -124,5 +198,19 @@ describe('resolveVisibleChanges 边界（迁移补充）', () => {
     const list = Array.from({ length: 5000 }, (_, i) => entry(`f${i}.ts`, i, 1));
     expect(resolveVisibleChanges(list, undefined)).toBe(list);
     expect(resolveVisibleChanges(list, changesSignature(list))).toBeNull();
+  });
+
+  it('编辑活动只回看最近 400 条：上限内命中、超限走签名段兜底', () => {
+    const editCard: ChangeToolMessageLike = { kind: 'tool_call', turnId: 17, toolCallId: 'call-1', toolKind: 'edit', toolName: 'edit', title: 'Edit a.ts', status: 'completed' };
+    const filler = (n: number): ChangeToolMessageLike[] =>
+      Array.from({ length: n }, (_, i) => ({ kind: 'text', turnId: 1, text: `t${i}` }));
+    // 编辑卡在最近 400 条内（第 400 位）→ 命中。
+    const within = [...filler(399), editCard];
+    expect(changesEditActivity(within)).toBe('17:call-1:completed');
+    // 编辑卡被其后的 400 条纯文本挤出回看窗 → 活动为 ''（签名段兜底）。
+    const beyond = [...filler(1), editCard, ...filler(400)];
+    expect(changesEditActivity(beyond)).toBe('');
+    const dismissed = changesDismissKey([a], [editCard]);
+    expect(resolveVisibleChanges([a], dismissed, beyond)).toBeNull();
   });
 });

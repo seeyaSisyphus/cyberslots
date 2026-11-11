@@ -6,7 +6,7 @@
 
 // @vitest-environment jsdom
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 
@@ -262,6 +262,9 @@ describe('EditCard 与变更卡水平对齐契约', () => {
 
   it('ChangesBar 保持 pr-8 槽位守卫，保证与 PlanWidget 等 TopRails 各类行条右侧文字边缘与关闭按钮绝对对齐贯通', async () => {
     const sessionId = 'test-session-changesbar-align';
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      sessionChangesList: vi.fn(async () => []),
+    };
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -270,7 +273,7 @@ describe('EditCard 与变更卡水平对齐契约', () => {
       { path: 'src/a.ts', name: 'a.ts', adds: 4, dels: 1, status: 'modified', sessions: 1 },
     ];
     await act(async () => {
-      root.render(<ChangesBar sessionId={sessionId} entries={entries} />);
+      root.render(<ChangesBar sessionId={sessionId} entries={entries} dismissKey={'src/a.ts:4:1:1'} />);
     });
 
     // 表头容器保持 pr-8，为绝对定位 X 预留槽位，与 PlanWidget 等各 rail 右侧文字边缘绝对贯通
@@ -290,6 +293,9 @@ describe('EditCard 与变更卡水平对齐契约', () => {
 
   it('ChangesBar 展开清单左缘与标题首字同列（契约 256：禁止裸继承 pl-3 向左探出）', async () => {
     const sessionId = 'test-session-changesbar-left-axis';
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      sessionChangesList: vi.fn(async () => []),
+    };
     useChatStore.setState({
       sessions: [
         {
@@ -313,6 +319,7 @@ describe('EditCard 与变更卡水平对齐契约', () => {
         <ChangesBar
           sessionId={sessionId}
           entries={[{ path: 'src/a.ts', name: 'a.ts', adds: 4, dels: 1, status: 'modified', sessions: 1 }]}
+          dismissKey={'src/a.ts:4:1:1'}
         />,
       );
     });

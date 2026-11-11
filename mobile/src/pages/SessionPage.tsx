@@ -96,7 +96,7 @@ import PlanWidget from '../components/PlanWidget';
 import CronRail, { useCronRailView } from '../components/CronRail';
 import { resolveVisiblePlan } from '@shared/planVisibility';
 import { computeWorkflowRailState, resolveVisibleWorkflowRail } from '@shared/workflowRailState';
-import { resolveVisibleChanges } from '@shared/changesVisibility';
+import { CHANGES_SETTLE_DELAYS_MS, resolveVisibleChanges } from '@shared/changesVisibility';
 import { shadowRefusalSignature } from '@shared/shadowGitNotice';
 import { useContextOverflowView, ContextOverflowPill } from '../components/ContextOverflowPill';
 import { TowerPill, useTowerPillView } from '../components/TowerPill';
@@ -152,7 +152,6 @@ const FIRST_PAINT_BACKFILL_MAX = 3;
 const REFRESH_TAIL = 140;
 
 /** 锁屏/后台回前台后的对账同步：最多尝试 8 次（约 6s 连接等待 + 拉取重试）。 */
-
 const FOREGROUND_SYNC_MAX_ATTEMPTS = 8;
 
 const FOREGROUND_SYNC_RETRY_MS = 700;
@@ -1410,29 +1409,40 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const workspaceRefreshKey = `${messagesInvalidated}|${session?.status ?? ''}`;
   // ── 会话文件变更（Changes）──
   const [changes, setChanges] = useState<RemoteSessionChangeEntry[]>([]);
+  const changesDismissed = useRemoteStore((s) => s.changesDismissed[sessionId]);
+  // 清单真更新或同回合新编辑（净行数可不变）→ 行条重现（活动派生在 Pill 内）。
+  const changesVisible = useMemo(
+    () => resolveVisibleChanges(changes, changesDismissed, messages) !== null,
+    [changes, changesDismissed, messages],
+  );
+  const showChangesPill = changesVisible && !effectiveArchivedView;
+  // invalidate 可能先于台账落账：立即读取后补拉两拍，只收最新响应。
   useEffect(() => {
     if (effectiveArchivedView) {
       setChanges([]);
       return;
     }
+    const timers: ReturnType<typeof setTimeout>[] = [];
     let alive = true;
-    client
-      .call<RemoteSessionChangeEntry[]>('session.changesList', { sessionId }, 20_000)
-      .then((entries) => {
-        if (alive && Array.isArray(entries)) {
-          setChanges(entries);
-        }
-      })
-      .catch(() => {
-        // 静默兜底
-      });
+    let latestRequest = 0;
+    const fetchChanges = (): void => {
+      const request = ++latestRequest;
+      void client
+        .call<RemoteSessionChangeEntry[]>('session.changesList', { sessionId }, 30_000)
+        .then((entries) => {
+          if (alive && request === latestRequest && Array.isArray(entries)) setChanges(entries);
+        })
+        .catch(() => {
+          /* 静默：保留旧清单，下一拍补拍或消息失效继续对账 */
+        });
+    };
+    fetchChanges();
+    CHANGES_SETTLE_DELAYS_MS.forEach((delay) => timers.push(setTimeout(fetchChanges, delay)));
     return () => {
       alive = false;
+      timers.forEach(clearTimeout);
     };
   }, [sessionId, workspaceRefreshKey, effectiveArchivedView]);
-  const changesDismissed = useRemoteStore((s) => s.changesDismissed[sessionId]);
-  // 关闭后清单真更新（增删文件/行数变化）时签名变化 → 行条自动重新出现。
-  const showChangesPill = resolveVisibleChanges(changes, changesDismissed) !== null && !effectiveArchivedView;
   // ── 影子 git 判拒（工作区级能力状态：本工作区改动无法回退）──
   // 与桌面 ShadowGitRail 同源同语义（runtime.shadowRefusal ← 桌面事件 + 冷启动
   // 回落主进程记忆）；判拒不落消息流，故这里只看 runtime 快照。
@@ -5511,6 +5521,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         <ChangesStatusPill
           sessionId={sessionId}
           entries={changes}
+          messages={messages}
           separator={separator}
           onOpen={() => void openChangesSheet()}
         />
