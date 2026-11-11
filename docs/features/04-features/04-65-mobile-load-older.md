@@ -41,9 +41,9 @@ while (probe && boundary && older[0] && boundary.turnId === older[0].turnId && g
 2. **回合边界探测**：多取 1 条做探针（`probe === offset > 0`），若探针与批次首条同 `turnId`（说明该回合被拦腰截断）→ 自动向前再取 200 条，循环直到探针换 turnId
 3. **上限 4 次扩页**（最坏一次拉 ~1000 条），防极端长回合失控
 
-## 视口锚定
+## 视口锚定（2026-11-12 升级）
 
-`prependAnchorRef.current = listRef.current?.scrollHeight ?? null`；前插后 `el.scrollTop += el.scrollHeight - anchor`，阅读位置不跳（`useLayoutEffect` 等 DOM 更新后立即校准）。
+分页回包先过手势闸：手指在屏或离手惯性未停时，`waitForPrependIdle` 延后提交，避免主线程写 `scrollTop` 掐断原生滚动。停稳后由 `mobile/src/pages/prependAnchor.ts` 采集最多 6 个候选锚点（普通前插用内容坐标、gap 回填用视口坐标），`applyPrependCompensation` 取首个存活项同帧归位；边界回合折叠组改座导致首选锚点消失时自动顺延，不再退回单锚点或 `scrollHeight` 差猜测。程序化补偿同步滚动/触摸基线，防止紧随的 scroll 回声被误判为用户上滑。详见 §4.69「长对话按需加载边界与前插手势避让」。
 
 ## 配套性能改动
 

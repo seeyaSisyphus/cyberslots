@@ -118,7 +118,8 @@ import { useLinger } from '../hooks/useLinger';
 import { translate, useT, useI18nStore, type MobileMsgKey } from '../i18n';
 import { dshPresetLabel } from '@shared/dshPresets';
 import { copyText } from '../services/clipboard';
-import { emptyWindow, hasOlderMessages, mergeGapWindow, mergeOlderWindow, mergeTailWindow, olderPageAnchorId, renderItemHeadId, renderItemKey, renderItemMessageIds, type MessageWindow } from './messageWindow';
+import { FULL_LOAD_MAX_TOTAL, emptyWindow, hasOlderMessages, mergeGapWindow, mergeOlderWindow, mergeTailWindow, olderPageAnchorId, renderItemHeadId, renderItemKey, renderItemMessageIds, sameWindowShape, shouldAutoWarmOlder, type MessageWindow } from './messageWindow';
+import { applyHoldViewAnchor, applyPrependCompensation, capturePrependSnapshot, isPrependScrollBusy, itemTopInContent as measureItemTopInContent, olderPrefetchThresholdPx, sampleViewAnchorsNow, shiftViewAnchorsByScroll, waitForPrependIdle, type PrependAnchorSnapshot, type ViewAnchorEntry } from './prependAnchor';
 import type { EngineInfo } from '../rpc/protocol';
 const REFETCH_DELAYS = [300, 1200, 4000];
 /** 停止确认超时（与桌面 chatStore.cancelSession 的 15s 兜底同值）：超过则判定
@@ -146,7 +147,7 @@ const FIRST_PAINT_TAIL = 80;
  *  代价是补页次数变多、首屏更慢。 */
 const FIRST_PAINT_BACKFILL_CHUNK = 120;
 /** 进行中回合的首屏向前补页上限：流式落盘会让 total 不断变化，不能无限等；
- *  已结束/静止回合不设上限，必须补到本回合 user 才允许结束 loading。 */
+ *  已结束/静止回合不设上限，必须补到本回合 user 才允许结束 loading（契约 4）。 */
 const FIRST_PAINT_BACKFILL_MAX = 3;
 /** 尾部刷新窗口：turnEnded / invalidate / 发送对账都只刷这个窗口，不冲掉已前插历史。 */
 const REFRESH_TAIL = 140;
@@ -172,12 +173,6 @@ const OLDER_CHUNK = 500;
 const BOTTOM_EDGE_PX = 12;
 /** 首屏渲染后再开始后台续载，留出滚动位置恢复/键盘避让的稳定时间。 */
 const AUTO_LOAD_START_DELAY_MS = 900;
-/** 离底视口锚定：备选锚点数量（折叠/合并会把首选锚点项并进 `worked-*` 组）。 */
-const VIEW_ANCHOR_MAX = 4;
-/** 距上次 scroll 事件多久内算「视口在运动中」（惯性/手势/滚轮未停）。 */
-const VIEW_ANCHOR_QUIET_MS = 160;
-/** 运动中只修这个像素以上的位移（小位移里可能混着 compositor 尚未上报的用户位移）。 */
-const VIEW_ANCHOR_MOVING_MIN_PX = 24;
 
 // ── 定位事务（jump lock）常量：点击吸顶提问胶囊 / searchHighlight 自动定位共用 ──
 /** 顶部留白（与 QuestionPin 旧口径的 12px 一致）。 */
@@ -1160,6 +1155,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   /** 窗口提交串行链：old/latest 合并按提交顺序落地，避免并发 setState 互相覆盖。 */
   const windowMergeChainRef = useRef<Promise<void>>(Promise.resolve());
   const loadingOlderRef = useRef(false);
+  /** 首屏拉取单飞代次锁：防慢链路/多页补齐超 2.5s 时韧性定时器并发重入多层拉取。 */
+  const initialLoadGenRef = useRef<number | null>(null);
   const autoLoadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** 定位事务飞行期间被闸掉的**后台自动续载**意图：事务释放时按 pending 恢复分页链
    *  （一次 queueAutoLoad(0)，事件驱动、无轮询）。用户手动加载与事务自救页不写这个标志
@@ -1168,13 +1165,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const foregroundSyncRunRef = useRef(0);
   const foregroundSyncBusyRef = useRef(false);
   const foregroundAutoRetryAtRef = useRef(0);
-  /** 前插滚动锚点：取「旧窗口第一条渲染项」的 key 与内容坐标，前插后把它
-   *  拉回原位 —— 与视口/键盘高度变化无关，只补偿内容增长。 */
-  const prependAnchorKeyRef = useRef<string | null>(null);
-  const prependAnchorTopRef = useRef<number | null>(null);
-  const prependFallbackHeightRef = useRef<number | null>(null);
-  /** true = 锚点存的是视口坐标（gap 回填）；false = 内容坐标（普通前插）。 */
-  const prependAnchorViewportRef = useRef(false);
+  /** 前插多候选滚动锚点快照（覆盖边界回合折叠组改座与外层 Worked for 整段归并）。 */
+  const prependSnapRef = useRef<PrependAnchorSnapshot | null>(null);
   const gapAnchorKeyRef = useRef<string | null>(null);
   /** 本次窗口提交是否应钉底：在 mutate 真正提交前按「跟随意图 + 真实贴底」采样，
    *  layoutEffect 消费一次后清空。touch/scroll 事件在真机上可能被 touchcancel
@@ -1186,6 +1178,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const touchStartTopRef = useRef<number | null>(null);
   const touchEpochRef = useRef(0);
   const touchStartNearBottomRef = useRef(false);
+  /** 本次触摸手势（含松手后 80ms 惯性宽限）内程序化补偿造成的 scrollTop 累计平移量。 */
+  const touchPrependShiftRef = useRef(0);
   // Plan 模式提示浮层定位：锚定 Plan 图标上方、左缘与图标对齐（向右展开）。
   // 锚点缺失（未挂载/未布局）返回空对象 → useAnchoredPopup 保持上一次位置（契约 101 防跑顶）。
   const planPopupStyle = (): CSSProperties =>
@@ -1229,6 +1223,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const switchGuardRef = useRef(false);
   const lastScrollTopRef = useRef<number | null>(null);
   const lastScrollHeightRef = useRef<number | null>(null);
+  /** 最近一次程序化补偿/恢复写入的目标 scrollTop：供 onListScroll 识别回声、不计为用户位移。 */
+  const programmaticScrollTopRef = useRef<number | null>(null);
+  const restoreWrittenTopRef = useRef<number | null>(null);
   const nearSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const nearSettleTopRef = useRef<number | null>(null);
   // 近底落定窗口调度时的内容高度：开火前若内容收缩过，说明这次「停在底缘」是
@@ -1507,8 +1504,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   /** 内容坐标（相对滚动内容顶部，不受视口/键盘高度变化影响）。 */
   const itemTopInContent = (item: HTMLElement): number | null => {
     const el = listRef.current;
-    if (!el) return null;
-    return item.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop;
+    return el ? measureItemTopInContent(el, item) : null;
   };
 
   /** 是否真实贴近底部（自动跟随只应在真实贴底时写 scrollTop）。 */
@@ -1518,179 +1514,92 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     /** 是否真正贴到底部边缘：用于决定「回到底部」按钮显隐，比 80px 的跟随阈值严格。 */
     const isAtBottomEdge = (el: HTMLElement): boolean => isNearBottom(el, BOTTOM_EDGE_PX);
 
+  /** 只有跟随意图与提交前真实贴底同时成立才允许钉底；定位事务与上滑手势一律让位。 */
+  const shouldPinWindowCommit = (): boolean => {
+    const el = listRef.current;
+    return !!el && !jumpLockRef.current.active && stickToBottomRef.current &&
+      !userInterruptRef.current && !upwardGestureRef.current && isNearBottom(el);
+  };
+
   /** 记录前插锚点：
    *  - 普通前插：取**视口内最上方可见渲染项**的内容坐标（用户正在看的那条；
    *    窗口首条的 worked/tools 组在前插补全其边界回合时会改座/换 key —— 它的位移
    *    小于视口内容的真实位移，锚它实测欠补数千 px、视口被甩向历史方向）；
    *  - gap 回填：取「缺口右侧第一条可见渲染项」的视口坐标（插入点在它上方）。 */
   const capturePrependAnchor = (preferredKey?: string | null, viewport = false): void => {
-    prependAnchorKeyRef.current = null;
-    prependAnchorTopRef.current = null;
-    prependFallbackHeightRef.current = null;
-    prependAnchorViewportRef.current = viewport;
-    const el = listRef.current;
-    const content = contentRef.current;
-    if (!el || !content) return;
-    prependFallbackHeightRef.current = el.scrollHeight;
-    let node: HTMLElement | null = null;
-    if (preferredKey) {
-      const nodes = content.querySelectorAll<HTMLElement>('[data-item-key]');
-      for (const n of Array.from(nodes)) {
-        if (n.dataset.itemKey === preferredKey) {
-          node = n;
-          break;
-        }
-      }
-    } else {
-      const nodes = Array.from(content.querySelectorAll<HTMLElement>('[data-item-key]'));
-      // 视口内首个可见项（底缘越过视口顶边；与 sampleViewAnchor 同一条判据线）。
-      const line = el.getBoundingClientRect().top + 1;
-      for (const n of nodes) {
-        if (n.getBoundingClientRect().bottom > line) {
-          node = n;
-          break;
-        }
-      }
-      // 窗口首条的折叠组/工具组会在边界回合被补全时改座（worked-* 同 key 上移）
-      // 或换 key（tools-* 吸收新条目）——唯独它不能代表视口内容的位移，顺延一项。
-      if (node && node === nodes[0] && /^(worked-|tools-)/.test(node.dataset.itemKey ?? '')) {
-        node = nodes[1] ?? null;
-      }
-    }
-    if (!node?.dataset.itemKey) return;
-    const top = viewport ? node.getBoundingClientRect().top : itemTopInContent(node);
-    if (top == null) return;
-    prependAnchorKeyRef.current = node.dataset.itemKey;
-    prependAnchorTopRef.current = top;
+    prependSnapRef.current = capturePrependSnapshot(listRef.current, contentRef.current, {
+      preferredKey,
+      viewport,
+    });
   };
 
   const [loadingOlder, setLoadingOlder] = useState(false);
 
-  /** 「视口锚点」= 视口顶部附近若干渲染项 + 各自的视口坐标（最多 VIEW_ANCHOR_MAX 个）。
-   *  滚动时 rAF 采样；内容高度的「迟滞变化」（具体见 holdViewAnchor）发生在提交之后，
-   *  显式前插锚点补偿盖不到，这里用视口坐标把视口钉回原位兜底。 */
-  const viewAnchorRef = useRef<{ key: string; top: number }[]>([]);
+  /** 「视口锚点」= 视口顶部附近若干渲染项 + 各自的视口坐标（契约 201）。 */
+  const viewAnchorRef = useRef<ViewAnchorEntry[]>([]);
   const viewAnchorRafRef = useRef(0);
-  /** 最近一次 scroll 事件时刻：视口「在运动中」时只修大位移，见 holdViewAnchor。 */
+  /** 最近一次用户/惯性 scroll 事件时刻：视口「在运动中」时只修大位移，见 holdViewAnchor。 */
   const lastScrollAtRef = useRef(0);
 
-  /** 采样视口锚点（rAF 节流；滚动/重排后随时可调）。
-   *  渲染项在正常流里顺序堆叠、`bottom` 单调，二分即可定位「最上方仍露出视口顶边」的
-   *  那一项（O(log n) 次 rect 读取，长对话全量加载后也不吃帧），顺带取其后若干项做
-   *  备选锚点。 */
   const sampleViewAnchor = (): void => {
     if (viewAnchorRafRef.current) return;
     viewAnchorRafRef.current = requestAnimationFrame(() => {
       viewAnchorRafRef.current = 0;
-      const el = listRef.current;
-      const content = contentRef.current;
-      if (!el || !content) return;
-      const line = el.getBoundingClientRect().top + 1;
-      const nodes = Array.from(content.querySelectorAll<HTMLElement>('[data-item-key]'));
-      if (nodes.length === 0) {
-        viewAnchorRef.current = [];
-        return;
-      }
-      let lo = 0;
-      let hi = nodes.length - 1;
-      let hit = -1;
-      while (lo <= hi) {
-        const mid = (lo + hi) >> 1;
-        if (nodes[mid].getBoundingClientRect().bottom > line) {
-          hit = mid;
-          hi = mid - 1;
-        } else {
-          lo = mid + 1;
-        }
-      }
-      // 单调性兜底：二分结果不成立（未来有绝对定位项等打破单调）就退回线性扫描，
-      // 绝不能锚到一个根本不与视口相交的项 —— 那会把视口拽到它身上。
-      if (hit < 0 || nodes[hit].getBoundingClientRect().bottom <= line) {
-        hit = -1;
-        for (let i = 0; i < nodes.length; i++) {
-          if (nodes[i].getBoundingClientRect().bottom > line) {
-            hit = i;
-            break;
-          }
-        }
-      }
-      if (hit < 0) {
-        viewAnchorRef.current = [];
-        return;
-      }
-      const out: { key: string; top: number }[] = [];
-      for (let i = hit; i < nodes.length && out.length < VIEW_ANCHOR_MAX; i++) {
-        const node = nodes[i];
-        const key = node.dataset.itemKey;
-        if (key) out.push({ key, top: node.getBoundingClientRect().top });
-      }
-      viewAnchorRef.current = out;
+      viewAnchorRef.current = sampleViewAnchorsNow(listRef.current, contentRef.current);
     });
   };
 
-  /** 内容高度变化后把视口钉回锚点项（离底兜底）。
-   *
-   *  为什么需要它：以下高度变化都发生在「提交之后」，显式前插补偿（capturePrependAnchor
-   *  + messages layoutEffect）看不到 ——
-   *    - 用户长提问气泡的限高收口（首帧按全文排版、下一帧回缩上千 px）；
-   *    - 展开钮浮现、图片回包、折叠行/过程块的动画与异步渲染；
-   *    - 尾部刷新把窗口向上撑大（refetch 只钉底、不记锚点）。
-   *  离底时这些变化会把 scrollTop 顶过新的 maxScroll，被浏览器**钳到内容末尾** ——
-   *  用户实拍「点吸顶提问胶囊回跳后数秒，视口自己滑到本轮回答末尾」即此。
-   *
-   *  三条口径：
-   *   1. **视口坐标即幂等**：显式补偿已归位时 delta≈0，不叠加；绝不用 scrollHeight 差
-   *      兜底 —— 那是位移量口径，会与显式补偿叠成双补偿。
-   *   2. **锚点项消失退备选**：折叠/合并把首选项并进 `worked-*` 组时，用备选锚点仍是
-   *      视口坐标测量；全部消失才放弃（此时视口本来就没被甩动的证据）。
-   *   3. **运动中只修大位移**：compositor 滚动可能先于 scroll 事件到达主线程，此时小
-   *      delta 里混着用户尚未上报的位移，写回去会抵消用户滚动并打断惯性（触摸/手势期
-   *      由 RO 分支的守卫直接拦住不写）。 */
-  const holdViewAnchor = (el: HTMLElement): void => {
-    const anchors = viewAnchorRef.current;
-    const content = contentRef.current;
-    if (anchors.length === 0 || !content) return;
-    const items = Array.from(content.querySelectorAll<HTMLElement>('[data-item-key]'));
-    let delta: number | null = null;
-    for (const a of anchors) {
-      const node = items.find((n) => n.dataset.itemKey === a.key);
-      if (!node) continue;
-      delta = node.getBoundingClientRect().top - a.top;
-      break;
+  /** 记录一次程序化 scrollTop 补偿写入：同步推进滚动/触摸基线并刷新视口锚点，
+   *  防止紧随其后的异步 scroll 事件与同帧 ResizeObserver 误判为用户下滚或陈旧锚点回拽。 */
+  const noteProgrammaticScroll = (el: HTMLElement, appliedDelta: number, refreshViewAnchors = true): void => {
+    if (Math.abs(appliedDelta) >= 0.5) {
+      programmaticScrollTopRef.current = el.scrollTop;
+      touchPrependShiftRef.current += appliedDelta;
     }
-    if (delta == null || Math.abs(delta) < 1) return;
-    const moving = performance.now() - lastScrollAtRef.current < VIEW_ANCHOR_QUIET_MS;
-    if (moving && Math.abs(delta) < VIEW_ANCHOR_MOVING_MIN_PX) return;
-    el.scrollTop += delta;
-    // 与文件的其它程序化写入同口径：立刻回写基线，使紧随的 scroll 事件算得 step=0，
-    // 不会被 onListScroll 当成「用户向历史方向滚动」而误置粘性打断。
     lastScrollTopRef.current = el.scrollTop;
+    lastScrollHeightRef.current = el.scrollHeight;
+    if (refreshViewAnchors && contentRef.current) {
+      if (viewAnchorRafRef.current) {
+        cancelAnimationFrame(viewAnchorRafRef.current);
+        viewAnchorRafRef.current = 0;
+      }
+      viewAnchorRef.current = sampleViewAnchorsNow(el, contentRef.current);
+    }
   };
 
-  /** 历史加载（滚到顶手动触发 / 后台自动续载共用）：优先回填窗口内部缺口，
-   *  否则只补窗口紧上方的一页；窗口在 RPC 往返期间被尾部刷新改过则丢弃本批，
-   *  由自动调度重取，避免错位。 */
-  const sameWindowShape = (a: MessageWindow, b: MessageWindow): boolean =>
-    a.start === b.start &&
-    a.total === b.total &&
-    (a.gap?.start ?? -1) === (b.gap?.start ?? -1) &&
-    (a.gap?.end ?? -1) === (b.gap?.end ?? -1);
+  const holdViewAnchor = (el: HTMLElement): void => {
+    const applied = applyHoldViewAnchor(el, contentRef.current, viewAnchorRef.current, lastScrollAtRef.current);
+    if (applied !== 0) noteProgrammaticScroll(el, applied, true);
+  };
+
+  /** 触摸拖拽 / 中段惯性中先不提交前插；停稳后重新采样锚点，避免掐断原生滚动。 */
+  const waitForScrollIdleBeforePrepend = async (opGen: number, snap: MessageWindow): Promise<boolean> => {
+    if (jumpLockRef.current.active) return true;
+    const opts = {
+      getScroller: () => listRef.current,
+      isTouchActive: () => touchActiveRef.current,
+      getLastUserScrollAt: () => lastScrollAtRef.current,
+      shouldAbort: () =>
+        opGen !== sessionGenRef.current || jumpLockRef.current.active ||
+        windowRef.current.sessionId !== sessionId || !sameWindowShape(windowRef.current, snap),
+      bottomEdgePx: BOTTOM_EDGE_PX,
+    };
+    return !isPrependScrollBusy(opts) || waitForPrependIdle(opts);
+  };
 
   const loadOlder = useCallback(async (opts: { auto?: boolean } = {}): Promise<void> => {
     const auto = opts.auto === true;
     const opGen = sessionGenRef.current;
     const snap = windowRef.current;
     if (loadingOlderRef.current || snap.sessionId !== sessionId || !hasOlderMessages(snap)) return;
+    if (auto && !shouldAutoWarmOlder(snap)) return;
     if (autoLoadTimerRef.current) {
       clearTimeout(autoLoadTimerRef.current);
       autoLoadTimerRef.current = null;
     }
     loadingOlderRef.current = true;
     setLoadingOlder(true);
-    prependAnchorKeyRef.current = null;
-    prependAnchorTopRef.current = null;
-    prependFallbackHeightRef.current = null;
-    prependAnchorViewportRef.current = false;
+    prependSnapRef.current = null;
     let failed = false;
     try {
       // 有内部缺口（一轮新增超过尾部刷新窗）先回填缺口；否则向窗口上方翻页。
@@ -1719,23 +1628,20 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       }
       // 按实际返回条数记账（缺口被服务端收窄时，请求数不等于本页真实密度）。
       learnPageBytes(sessionId, page.items.length, page.items);
+      // 加载完成前用户若正在触屏拖拽或中段惯性滑动：暂缓前插提交，等停手后再取锚点同帧落地，
+      // 杜绝主线程写 scrollTop 当场掐断原生惯性并覆盖合成器未同步位移造成画面跳变。
+      if (!await waitForScrollIdleBeforePrepend(opGen, snap)) return;
       const before = windowRef.current;
       if (before.sessionId !== sessionId || !sameWindowShape(before, snap)) {
-        // 尾部刷新（turnEnded / invalidate）在取数期间先落地：丢弃本批旧数据，
-        // finally 会按最新窗口重新调度。
         return;
       }
       const applied = await enqueueWindowUpdate((cur) => {
         if (cur.sessionId !== sessionId || !sameWindowShape(cur, snap)) return null;
-        // 定位事务已激活：后台暖加载本批**弃置**（返回 null → applied=false → finally 走
-        // 既有 queueAutoLoad 重排，那时闸门会把意图记进 pendingOlderLoad）。飞行期前插会把
-        // 内容整体下推、目标坐标漂移，与在途平滑动画方向相反 —— 正是拉扯/闪动的来源。
-        // 只弃置 auto：事务自救页与用户手动加载（不传 auto）在此照常落地。
-        // 分页游标由当前窗口最老消息推导（olderPageAnchorId），释放后重拉不丢历史。
         if (auto && jumpLockRef.current.active) {
           pendingOlderLoadRef.current = true;
           return null;
         }
+        if (auto && !shouldAutoWarmOlder(cur)) return null;
         // 提交前最后一刻再取 DOM 锚点：被尾部刷新抢跑而丢弃的本批不会留下
         // 陈旧锚点，避免下一次无关 messages 变化时误补偿滚动位置。
         // 无论 stick 标志如何都记录锚点 —— 真机 touchmove 可能被原生滚动/
@@ -1745,14 +1651,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         // 是否钉底必须同时满足：跟随意图 + 提交前真实贴底。只信
         // stickToBottomRef 一个标志，就是「用户已滑上去仍被拉回底部」的根因。
         // 定位事务期间强制不钉底：目标常在历史深处，钉底会把落点直接抹掉。
-        const el = listRef.current;
-        windowCommitPinRef.current =
-          !jumpLockRef.current.active &&
-          !!el &&
-          stickToBottomRef.current &&
-          !userInterruptRef.current &&
-          !upwardGestureRef.current &&
-          isNearBottom(el);
+        windowCommitPinRef.current = shouldPinWindowCommit();
         return gap
           ? mergeGapWindow(cur, fetchStart, page.items, page.total)
           : mergeOlderWindow(cur, fetchStart, page.items, page.total);
@@ -1765,8 +1664,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         loadingOlderRef.current = false;
         setLoadingOlder(false);
         const w = windowRef.current;
-        if (w.sessionId === sessionId && hasOlderMessages(w) && document.visibilityState !== 'hidden') {
-          queueAutoLoad(failed ? AUTO_LOAD_ERROR_DELAY_MS : AUTO_LOAD_NEXT_DELAY_MS);
+        if (w.sessionId === sessionId && document.visibilityState !== 'hidden') {
+          if (shouldAutoWarmOlder(w)) {
+            queueAutoLoad(failed ? AUTO_LOAD_ERROR_DELAY_MS : AUTO_LOAD_NEXT_DELAY_MS);
+          } else if (!auto && failed && hasOlderMessages(w) && (listRef.current?.scrollTop ?? 0) < 80 && !autoLoadTimerRef.current) {
+            autoLoadTimerRef.current = setTimeout(() => {
+              autoLoadTimerRef.current = null;
+              if (!jumpLockRef.current.active) void loadOlder();
+            }, AUTO_LOAD_ERROR_DELAY_MS);
+          }
         }
       }
     }
@@ -1779,9 +1685,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const opGen = sessionGenRef.current;
     const snap = windowRef.current;
     if (loadingOlderRef.current || snap.sessionId !== sessionId || !hasOlderMessages(snap)) return;
-    if (snap.gap || snap.start > FULL_LOAD_PAGE * 6) {
-      // 有内部缺口或历史超过 3000 条：退化为普通分页，避免一次攒太多。
-      // （走 queueAutoLoad 的同一道闸门：锁内自然被记成 pending。）
+    if (auto && !shouldAutoWarmOlder(snap)) return;
+    if (snap.gap || (auto ? snap.total > FULL_LOAD_MAX_TOTAL : snap.start > FULL_LOAD_PAGE * 6)) {
+      // 有缺口或超长对话：后台暖加载转有界分页（暖至 AUTO_WARM_WINDOW_MAX 即停），不再后台整拉数千条。
       queueAutoLoad(0);
       return;
     }
@@ -1791,10 +1697,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }
     loadingOlderRef.current = true;
     setLoadingOlder(true);
-    prependAnchorKeyRef.current = null;
-    prependAnchorTopRef.current = null;
-    prependFallbackHeightRef.current = null;
-    prependAnchorViewportRef.current = false;
+    prependSnapRef.current = null;
     let failed = false;
     try {
       // 页大小自适应（超大体量会话每页更小）：往返更多，但整段仍「全部到齐才上屏」。
@@ -1803,13 +1706,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         snap.start,
         snap.total,
         FULL_LOAD_PAGE,
-        () => opGen !== sessionGenRef.current,
+        () => opGen !== sessionGenRef.current || (auto && !shouldAutoWarmOlder(windowRef.current)),
         snap.items[0]?.id, // 锚点：前缀末条必须紧邻窗口首条（校验没被前插顶偏）
       );
       if (!range) {
         failed = true;
         return;
       }
+      if (!await waitForScrollIdleBeforePrepend(opGen, snap)) return;
       const before = windowRef.current;
       if (before.sessionId !== sessionId || !sameWindowShape(before, snap)) return;
       const applied = await enqueueWindowUpdate((cur) => {
@@ -1819,15 +1723,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           pendingOlderLoadRef.current = true;
           return null;
         }
+        if (auto && !shouldAutoWarmOlder(cur)) return null;
         capturePrependAnchor(null, false);
-        const el = listRef.current;
-        windowCommitPinRef.current =
-          !jumpLockRef.current.active &&
-          !!el &&
-          stickToBottomRef.current &&
-          !userInterruptRef.current &&
-          !upwardGestureRef.current &&
-          isNearBottom(el);
+        windowCommitPinRef.current = shouldPinWindowCommit();
         return mergeOlderWindow(cur, 0, range.items, snap.total);
       });
       if (applied) setPrependFreshIds(new Set()); // 后台整段补全不做整列入场动画
@@ -1838,7 +1736,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         loadingOlderRef.current = false;
         setLoadingOlder(false);
         const w = windowRef.current;
-        if (w.sessionId === sessionId && hasOlderMessages(w) && document.visibilityState !== 'hidden') {
+        if (w.sessionId === sessionId && shouldAutoWarmOlder(w) && document.visibilityState !== 'hidden') {
           queueAutoLoad(failed ? AUTO_LOAD_ERROR_DELAY_MS : AUTO_LOAD_NEXT_DELAY_MS);
         }
       }
@@ -1971,7 +1869,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       } else if (pendingOlderLoadRef.current) {
         pendingOlderLoadRef.current = false;
         const w = windowRef.current;
-        if (w.sessionId === sessionId && hasOlderMessages(w) && document.visibilityState !== 'hidden') {
+        if (w.sessionId === sessionId && shouldAutoWarmOlder(w) && document.visibilityState !== 'hidden') {
           queueAutoLoad(0);
         }
       }
@@ -2312,47 +2210,39 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const fullLoadRttThreshold = settings?.fullLoadRttMs ?? FULL_LOAD_RTT_THRESHOLD_MS;
   const startInitialLoad = useCallback(async (): Promise<void> => {
     const gen = sessionGenRef.current;
+    if (tailLoadedRef.current || initialLoadGenRef.current === gen) return;
+    initialLoadGenRef.current = gen;
     try {
-        // 低延迟策略：优先整段一次加载。进入会话前若还没有延迟样本，短超时补测一次。
-        if (client.latencyMs == null && typeof client.probeAlive === 'function') {
-          await client.probeAlive(1500);
-        }
-        const lowLatency = client.latencyMs != null && client.latencyMs <= fullLoadRttThreshold;
+      // 冷启动缺延迟样本时并行采样，绝不串行阻塞首屏尾窗请求（省去冷启动额外 1 RTT / 最坏 1.5s 空等）。
+      if (client.latencyMs == null && typeof client.probeAlive === 'function') {
+        void client.probeAlive(1500);
+      }
+      const lowLatency = client.latencyMs != null && client.latencyMs <= fullLoadRttThreshold;
 
-      let r = await loadTailWindow(sessionId, lowLatency ? FULL_LOAD_PAGE : FIRST_PAINT_TAIL, { adaptive: lowLatency });
-      if (gen !== sessionGenRef.current) return;
+      const r = await loadTailWindow(sessionId, FIRST_PAINT_TAIL);
+      if (gen !== sessionGenRef.current || tailLoadedRef.current) return;
       let items = Array.isArray(r?.items) ? r.items : [];
-      let totalNow = typeof r?.total === 'number' ? r.total : items.length;
+      const totalNow = typeof r?.total === 'number' ? r.total : items.length;
 
-      if (lowLatency && items.length < totalNow) {
-        // 总条数超过一页：继续向前取（页大小自适应 —— 超大体量会话每页更小、往返
-        // 更多），所有分页到齐后才提交首屏，避免「先渲染尾部、再前插历史」造成的
-        // 视口偏移。
+      if (lowLatency && items.length < totalNow && totalNow <= FULL_LOAD_MAX_TOTAL) {
+        // 低延迟整段首屏仅对短中会话（≤ FULL_LOAD_MAX_TOTAL）启用：数千条超长对话若在首屏前
+        // 串行拉齐数十页，会把首屏卡在空白转圈数十秒；超长对话一律先秒开尾窗，后续按需加载。
         const range = await fetchOlderRange(
           sessionId,
           Math.max(0, totalNow - items.length),
           totalNow,
           FULL_LOAD_PAGE,
-          () => gen !== sessionGenRef.current,
+          () => gen !== sessionGenRef.current || tailLoadedRef.current,
+          items[0]?.id,
         );
-        if (gen !== sessionGenRef.current) return;
+        if (gen !== sessionGenRef.current || tailLoadedRef.current) return;
         if (range) {
           items = [...range.items, ...items];
-        } else {
-          // 加载期间又有新消息落盘 / 空页：放弃整段快照，回退到渐进式尾部加载。
-          r = await loadTailWindow(sessionId, FIRST_PAINT_TAIL);
-          if (gen !== sessionGenRef.current) return;
-          items = r.items;
-          totalNow = r.total;
         }
       }
 
-      // 高延迟渐进式首屏：尾窗里没有 user 消息（最后一轮被截断）时，
-      // 持续向前补页，直到把本回合提问补出来或已经补到最早一条（已完成/
-      // 正在输出都适用 —— 输出中的 stream 必须接在已落盘 user 之后才不会
-      // 错位）。已结束/静止回合不设固定页数上限：半截回合一旦先上屏，稍后
-      // 工具调用前插就会把正文屏“替换”掉；loading 多停一会好过首屏突变。
-      // 进行中回合仍保留上限，避免流式落盘导致 total 不断变化时空转饿死。
+      // 渐进式首屏：尾窗里没有 user 消息（最后一轮被截断）时向前补页至包含本回合提问（契约 4）；
+      // 进行中回合限 FIRST_PAINT_BACKFILL_MAX 页，静止回合必须补齐本回合 user 提问，不能先上半截正文。
       const firstPaintSettled =
         items.some((m) => m.kind === 'turn_end') || !hasVisibleActivity(items);
       let backfills = 0;
@@ -2363,31 +2253,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         (firstPaintSettled || backfills < FIRST_PAINT_BACKFILL_MAX)
       ) {
         const end = totalNow - items.length;
-        // 补页同样**按体量自适应**（对抗复核点名：固定 120 条在极密会话上最坏 ≈11.7MiB
-        // ≈3× 目标，是这条路径上的真洞）。与 `loadOlder` 同口径：页长可变、内容一条不少。
         const count = Math.min(adaptivePageLimit(sessionId, FIRST_PAINT_BACKFILL_CHUNK), end, OLDER_PAGE_MAX_WITH_ANCHOR);
-        // 锚点 = 现有 items 的首条（它的全局面下标正是 end）：本页必须紧贴它上方。
         const page = await fetchOlderPage(sessionId, end - count, count, items[0]!.id, totalNow);
-        if (gen !== sessionGenRef.current) return;
-        if (!page) return; // 短页 / 锚点对不上（被前插顶偏）：放弃本批，韧性补拉会重来
+        if (gen !== sessionGenRef.current || tailLoadedRef.current) return;
+        if (!page) return;
         learnPageBytes(sessionId, page.items.length, page.items);
         items = [...page.items, ...items];
-        // 刻意**不**把 totalNow 更新成 older.total：本循环的 end = totalNow - items.length
-        // 假定 items 恰为 [totalNow - len, totalNow)，即「items 是 totalNow 的尾部」。
-        // 总数变大时 items 仍结束在旧 totalNow，若跟着改 totalNow，end 会随增量上移，
-        // 下一页就取到与 items 不相邻的窗口 → 静默的下标错位。保持快照口径，
-        // 尾部新增的几条由紧随其后的尾部刷新收口。
         backfills += 1;
       }
-      if (gen !== sessionGenRef.current) return;
+      if (gen !== sessionGenRef.current || tailLoadedRef.current) return;
       await enqueueWindowUpdate((cur) => {
         if (cur.sessionId !== sessionId) return null;
-        // 尾部刷新已经先上屏了：不拿较早的首屏快照覆盖更新数据。
         if (tailLoadedRef.current || (cur.items.length > 0 && cur.total >= totalNow)) return null;
-        // 首屏是唯一允许「从非贴底状态主动钉底」的窗口更新；用户在 loading
-        // 窗口内已上滑时（userInterrupt/upwardGesture）不得钉底。若上次离开
-        // 时缓存的是非贴底位置，同样不先钉底，交给紧随其后的恢复 layoutEffect
-        // 在 paint 前直接落到缓存位置，避免低延迟整段加载也闪一帧「底部正文」。
         const cachedScroll = scrollCache.get(sessionId);
         const hasSavedScroll = !!cachedScroll && !cachedScroll.wasAtBottom;
         windowCommitPinRef.current =
@@ -2398,9 +2275,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       if (gen !== sessionGenRef.current) return;
       setTailLoaded(true);
       tailLoadedRef.current = true;
-      if (hasOlderMessages(windowRef.current)) {
-        // 900ms 后台整段补全（auto）：timer 回调派发前再查一次锁 —— timer 是在
-        // 上屏那一刻排的，用户完全可能在 900ms 内就点了胶囊（本缺陷现场）。
+      if (shouldAutoWarmOlder(windowRef.current)) {
         autoLoadTimerRef.current = setTimeout(() => {
           autoLoadTimerRef.current = null;
           if (jumpLockRef.current.active) {
@@ -2410,9 +2285,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           void loadAllOlder({ auto: true });
         }, AUTO_LOAD_START_DELAY_MS);
       }
-      } catch {
-        /* 初始失败由下方 2.5s 韧性补拉接管 */
-      }
+    } catch {
+      /* 初始失败由下方 2.5s 韧性补拉接管 */
+    } finally {
+      if (initialLoadGenRef.current === gen) initialLoadGenRef.current = null;
+    }
     }, [enqueueWindowUpdate, sessionId, fullLoadRttThreshold]);
   /** 尾部刷新（turnEnded/invalidate/发送对账/回前台）：只刷最新窗口并合并，
    *  保留用户已经向上翻出来的旧前缀。expectId 命中时撤下对应乐观气泡。 */
@@ -2426,20 +2303,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           if (cur.sessionId !== sessionId) return null;
           // 尾部刷新只在「提交前真实贴底」时跟随钉底；用户已离底但 stick
           // 因事件丢失被误留在 true 时，不得把视口拉回底部。
-          const el = listRef.current;
-          windowCommitPinRef.current =
-            !jumpLockRef.current.active &&
-            !!el &&
-            stickToBottomRef.current &&
-            !userInterruptRef.current &&
-            !upwardGestureRef.current &&
-            isNearBottom(el);
+          windowCommitPinRef.current = shouldPinWindowCommit();
           return mergeTailWindow(cur, r.total ?? 0, Array.isArray(r.items) ? r.items : []);
         });
         if (gen !== sessionGenRef.current) return false;
       setTailLoaded(true);
       tailLoadedRef.current = true;
-      if (hasOlderMessages(windowRef.current) && document.visibilityState !== 'hidden') {
+      if (shouldAutoWarmOlder(windowRef.current) && document.visibilityState !== 'hidden') {
         queueAutoLoad(AUTO_LOAD_NEXT_DELAY_MS);
       }
       if (expectId && r.items.some((m) => m.id === expectId)) {
@@ -2549,87 +2419,37 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
    *
    *  **零位移时不写**：`el.scrollTop += 0` 在 Chromium 下同样是一次 scrollTop 赋值，
    *  会取消在途 smooth scroll（补偿没动视口，却把定位动画打死了）。亚像素差同理。 */
-  const compensatePrepend = (
-    el: HTMLElement,
-    content: HTMLElement,
-    anchorKey: string | null,
-    anchorTop: number | null,
-    viewportAnchor: boolean,
-    fallbackHeight: number | null,
-  ): boolean => {
-    const apply = (delta: number): void => {
-      if (Math.abs(delta) < 0.5) return;
-      el.scrollTop += delta;
-    };
-    if (anchorKey && anchorTop != null) {
-      const nodes = content.querySelectorAll<HTMLElement>('[data-item-key]');
-      for (const node of Array.from(nodes)) {
-        if (node.dataset.itemKey !== anchorKey) continue;
-        if (viewportAnchor) {
-          // gap 回填：锚点存的是视口坐标；键盘/输入框高度变化期间也保持同一条可见消息不动。
-          apply(node.getBoundingClientRect().top - anchorTop);
-        } else {
-          const nextTop = itemTopInContent(node);
-          if (nextTop != null) apply(nextTop - anchorTop);
-        }
-        return true;
-      }
-      // 普通前插的锚点因折叠/合并消失了：退回 scrollHeight 差补偿，绝不能
-      // 让浏览器保持 scrollTop 数值不变（那会把视口往旧历史方向弹）。
-      if (fallbackHeight != null) {
-        // 普通前插或 gap 回填的锚点因折叠/合并消失：退回 scrollHeight 差，
-        // 绝不让浏览器保持 scrollTop 数值不变而把视口甩走。
-        apply(el.scrollHeight - fallbackHeight);
-        return true;
-      }
-      return false;
-    }
-    if (fallbackHeight != null && !viewportAnchor) {
-      apply(el.scrollHeight - fallbackHeight);
-      return true;
-    }
-    return false;
-  };
-
-  // 前插后保持视口停在原消息上：优先按锚点元素的内容坐标补偿；锚点因折叠/合并
-  // 消失时退回 scrollHeight 差补偿。内容坐标与视口高度无关，键盘弹出/收起期间
-  // 前插不会把用户视线弹走。
+  // 前插后保持视口停在原消息上：多候选锚点补偿 + 同步刷新滚动/触摸/视口锚点基线。
   useLayoutEffect(() => {
-    const anchorKey = prependAnchorKeyRef.current;
-    const anchorTop = prependAnchorTopRef.current;
-    const fallbackHeight = prependFallbackHeightRef.current;
-    const viewportAnchor = prependAnchorViewportRef.current;
+    const snap = prependSnapRef.current;
     const pinToBottom = windowCommitPinRef.current;
-    prependAnchorKeyRef.current = null;
-    prependAnchorTopRef.current = null;
-    prependFallbackHeightRef.current = null;
-    prependAnchorViewportRef.current = false;
+    prependSnapRef.current = null;
     windowCommitPinRef.current = false;
     const el = listRef.current;
     const content = contentRef.current;
     if (jumpLockRef.current.active) {
-      // 定位事务独占滚动写入权。但**前插本身**必须先做零位移补偿（同帧、同口径）：
-      // 不补偿就等于让内容把落点整体下推，事务只能靠重定向追，预算是有限的（见
-      // assertJumpPosition 的漂移门控），追不上就退化为瞬时吸附 —— 与在途平滑动画
-      // 方向相反的那股力。补偿后仍由事务对齐落点；锁内**不**恢复 pinToBottom 贴底写底
-      //（贴底会把落点直接抹掉）。
-      if (el && content) compensatePrepend(el, content, anchorKey, anchorTop, viewportAnchor, fallbackHeight);
+      if (el && content) {
+        const { appliedDelta } = applyPrependCompensation(el, content, snap);
+        if (appliedDelta !== 0) noteProgrammaticScroll(el, appliedDelta, false);
+      }
       assertJumpPosition();
       return;
     }
     if (!el || !content) return;
-    // 只有「提交前采样确认要钉底」的更新才钉底；触摸进行中不写 scrollTop
-    //（避免打断真机惯性滚动）。采样失败/被触摸打断时继续走锚点补偿。
     if (pinToBottom && !touchActiveRef.current && !userInterruptRef.current && !upwardGestureRef.current) {
+      const prev = el.scrollTop;
       el.scrollTop = el.scrollHeight;
+      noteProgrammaticScroll(el, el.scrollTop - prev, false);
       return;
     }
-    compensatePrepend(el, content, anchorKey, anchorTop, viewportAnchor, fallbackHeight);
+    const { handled, appliedDelta } = applyPrependCompensation(el, content, snap);
+    if (handled) noteProgrammaticScroll(el, appliedDelta, true);
   }, [messages]);
 
   useEffect(() => {
     // 切会话：先作废旧代次/在途 timer 并复位窗口，再启动渐进式首屏。
     sessionGenRef.current += 1;
+    initialLoadGenRef.current = null;
     if (autoLoadTimerRef.current) {
       clearTimeout(autoLoadTimerRef.current);
       autoLoadTimerRef.current = null;
@@ -2642,10 +2462,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     tailLoadedRef.current = false;
     setTailLoaded(false);
     setPrependFreshIds(new Set());
-    prependAnchorKeyRef.current = null;
-    prependAnchorTopRef.current = null;
-    prependFallbackHeightRef.current = null;
-    prependAnchorViewportRef.current = false;
+    prependSnapRef.current = null;
     gapAnchorKeyRef.current = null;
     windowCommitPinRef.current = false;
     // 定位事务属于旧会话：位置缓存不跨会话，只归零不落盘（'session-switch'）。
@@ -2660,9 +2477,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     touchActiveRef.current = false;
       touchEpochRef.current += 1;
     touchStartTopRef.current = null;
-      touchStartNearBottomRef.current = false;
-      lastScrollTopRef.current = null;
-      lastScrollHeightRef.current = null;
+    touchPrependShiftRef.current = 0;
+    touchStartNearBottomRef.current = false;
+    lastScrollTopRef.current = null;
+    lastScrollHeightRef.current = null;
+    programmaticScrollTopRef.current = null;
+    restoreWrittenTopRef.current = null;
       if (nearSettleTimerRef.current) clearTimeout(nearSettleTimerRef.current);
       nearSettleTimerRef.current = null;
       nearSettleTopRef.current = null;
@@ -2825,14 +2645,30 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       stickToBottomRef.current = false;
       setAtBottom(false);
       switchGuardRef.current = true;
+      const prev = el.scrollTop;
       el.scrollTop = cached.ratio * (el.scrollHeight - el.clientHeight);
+      restoreWrittenTopRef.current = el.scrollTop;
+      if (Math.abs(el.scrollTop - prev) >= 0.5) programmaticScrollTopRef.current = el.scrollTop;
       const ratio = cached.ratio;
       const timer = setTimeout(() => {
+        const wasGuarded = switchGuardRef.current;
         switchGuardRef.current = false;
+        const written = restoreWrittenTopRef.current;
+        restoreWrittenTopRef.current = null;
         const el2 = listRef.current;
-        // 二次校准不得盖过进入窗口内的上滑打断（用户正在手势中/已表达向上意图）。
-        if (el2 && !stickToBottomRef.current && !userInterruptRef.current) {
+        // 500ms 内用户若有过任何触控/滚轮/主动上下滑，立即放弃二次校准，杜绝把滚动中的画面拽回旧比例。
+        if (
+          wasGuarded &&
+          el2 &&
+          !stickToBottomRef.current &&
+          !touchActiveRef.current &&
+          !userInterruptRef.current &&
+          !downwardIntentRef.current &&
+          (written == null || Math.abs(el2.scrollTop - written) <= 2)
+        ) {
+          const prev2 = el2.scrollTop;
           el2.scrollTop = ratio * (el2.scrollHeight - el2.clientHeight);
+          if (Math.abs(el2.scrollTop - prev2) >= 0.5) programmaticScrollTopRef.current = el2.scrollTop;
         }
       }, 500);
       return () => clearTimeout(timer);
@@ -2858,13 +2694,19 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     setAtBottom(true);
     switchGuardRef.current = true;
     if (!touchActiveRef.current && !userInterruptRef.current) {
+      const prev = el.scrollTop;
       el.scrollTop = el.scrollHeight;
+      if (Math.abs(el.scrollTop - prev) >= 0.5) programmaticScrollTopRef.current = el.scrollTop;
       if (el.scrollTop > 2) setHasScrolledTop(true);
     }
     const timer = setTimeout(() => {
+      const wasGuarded = switchGuardRef.current;
       switchGuardRef.current = false;
-      if (listRef.current && stickToBottomRef.current && !touchActiveRef.current && !userInterruptRef.current) {
-        listRef.current.scrollTop = listRef.current.scrollHeight;
+      const el2 = listRef.current;
+      if (wasGuarded && el2 && stickToBottomRef.current && !touchActiveRef.current && !userInterruptRef.current) {
+        const prev2 = el2.scrollTop;
+        el2.scrollTop = el2.scrollHeight;
+        if (Math.abs(el2.scrollTop - prev2) >= 0.5) programmaticScrollTopRef.current = el2.scrollTop;
       }
     }, 500);
     return () => clearTimeout(timer);
@@ -2951,7 +2793,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     /** 用户已真实滚回底部：清除粘性打断并恢复贴底态（手势层也可直接调用，
      *  避免慢速拖动时 scroll 事件步进太小、onScroll 的方向判断迟迟不成立）。 */
     const markAtBottom = (el: HTMLElement): void => {
-      if (!isAtBottomEdge(el)) return;
+      if (!tailLoadedRef.current || el.scrollHeight <= el.clientHeight + 1 || !isAtBottomEdge(el)) return;
       userInterruptRef.current = false;
       downwardIntentRef.current = false;
       upwardGestureRef.current = false;
@@ -2999,7 +2841,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         }
       }
       if (el && startedAt != null) {
-        const scrollDelta = el.scrollTop - startedAt;
+        const scrollDelta = el.scrollTop - touchPrependShiftRef.current - startedAt;
         if (scrollDelta < -4) {
           applyUpwardInterrupt();
         } else if (scrollDelta > 4) {
@@ -3016,7 +2858,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       // 内容顶出视口、定时器到点再一把拉回，就是「先下坠再上浮」的闪动（契约 467）。
       // 故点按同步释放触摸态并补齐按压期的流式漂移，随后 click 引起的任何高度变化都由
       // RO 在同一帧钉底：滚动容器是唯一写入方，卡片不写滚动位置。
-      if (tapped && el && startedAt != null && Math.abs(el.scrollTop - startedAt) <= 1) {
+      if (tapped && el && startedAt != null && Math.abs(el.scrollTop - touchPrependShiftRef.current - startedAt) <= 1) {
         touchActiveRef.current = false;
         if (stickToBottomRef.current && !userInterruptRef.current && startedNearBottom) {
           el.scrollTop = el.scrollHeight;
@@ -3032,7 +2874,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         touchActiveRef.current = false;
         if (!el2) return;
         if (startedAt != null) {
-          const lateDelta = el2.scrollTop - startedAt;
+          const lateDelta = el2.scrollTop - touchPrependShiftRef.current - startedAt;
           // 迟到的 scrollTop 下降不可判为「用户上滑」：点击 Thinking 折叠、
           // 内容高度动画收缩都会让 scrollTop 在 touchend 之后变小，若在这里
           // applyUpwardInterrupt 会把列表错误锁成离底态。真正的向上滚动由
@@ -3065,6 +2907,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         touchEpochRef.current += 1;
         touchActiveRef.current = false;
         touchStartTopRef.current = null;
+        touchPrependShiftRef.current = 0;
         touchStartNearBottomRef.current = false;
         return;
       }
@@ -3077,6 +2920,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         touchEpochRef.current += 1;
         touchActiveRef.current = false;
         touchStartTopRef.current = null;
+        touchPrependShiftRef.current = 0;
         touchStartNearBottomRef.current = false;
         return;
       }
@@ -3088,6 +2932,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       touchEpochRef.current += 1;
       touchActiveRef.current = true;
       touchStartTopRef.current = el.scrollTop;
+      touchPrependShiftRef.current = 0;
       touchStartNearBottomRef.current = isNearBottom(el);
       upwardGestureRef.current = false;
       downwardIntentRef.current = false; // 新手势重新判定方向
@@ -3155,48 +3000,54 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const onListScroll = (): void => {
     const el = listRef.current;
     if (!el) return;
-    lastScrollAtRef.current = performance.now();
-    // 先算只读读数再采样：下面「收缩钳位」事件必须跳过视口锚点采样，否则
-    // rAF 重采样会把锚点污染成底部锚点，holdViewAnchor 就再也拉不回跳转落点。
     const prevTop = lastScrollTopRef.current;
     const step = prevTop == null ? 0 : el.scrollTop - prevTop;
     const prevHeight = lastScrollHeightRef.current;
     const heightNow = el.scrollHeight;
     const contentShrunk = prevHeight != null && heightNow < prevHeight - 1;
     const near = isNearBottom(el);
+    const isProgrammatic =
+      programmaticScrollTopRef.current != null && Math.abs(el.scrollTop - programmaticScrollTopRef.current) < 1;
+    if (isProgrammatic) {
+      programmaticScrollTopRef.current = null;
+    } else {
+      lastScrollAtRef.current = performance.now();
+    }
     // 「收缩钳位」签名：内容变矮 → scrollTop 顶过新的 maxScroll → 浏览器把 scrollTop
     // 钳到内容末尾并派发本次 scroll。这不是用户滚动，**任何复挂贴底的判据都不得采信**：
     // 落点在内容尾部附近时（点胶囊跳最后一轮提问即此形态）必现。
     const clampedByShrink = contentShrunk && step < -1 && near;
-    if (!clampedByShrink) sampleViewAnchor(); // 离底兜底锚点跟着视口走（rAF 节流）
+    if (!clampedByShrink) {
+      // 纯滚动步进时同步平移视口锚点，消除 rAF 采样 1 帧滞后在快速惯性滚动下的误回拽。
+      if (!isProgrammatic && prevTop != null && prevHeight != null && Math.abs(heightNow - prevHeight) <= 1 && step !== 0) {
+        shiftViewAnchorsByScroll(viewAnchorRef.current, step);
+      }
+      sampleViewAnchor(); // 离底兜底锚点跟着视口走（rAF 节流刷新候选）
+    }
     if (jumpLockRef.current.active) {
-      // 定位事务独占滚动写入权：只保鲜基线（交还后方向判定不吃陈旧基准）并继续采样
-      // 视口锚点（回交契约 201 时锚点新鲜无空窗），绝不碰
-      // stickToBottom / userInterrupt / atBottom / nearSettle / saveScrollPos ——
-      // 这里每碰一个都会把定位重新武装成贴底态，随后被 RO 拽回底部。
       lastScrollTopRef.current = el.scrollTop;
       lastScrollHeightRef.current = el.scrollHeight;
       return;
     }
     const scrolled = el.scrollTop > 2;
     setHasScrolledTop((prev) => (prev !== scrolled ? scrolled : prev));
-      lastScrollTopRef.current = el.scrollTop;
-      lastScrollHeightRef.current = heightNow;
-      if (!switchGuardRef.current && step < -2 && !contentShrunk && !near) {
-        // scrollTop 真实向历史方向移动，且不是折叠动画等高度收缩造成的钳制：
-        // 即使 touchstart 在应用挂载前/被吞掉，也按实际滚动方向解除贴底。
-        userInterruptRef.current = true;
-        upwardGestureRef.current = false;
-        downwardIntentRef.current = false;
-        if (stickToBottomRef.current) {
-          stickToBottomRef.current = false;
-          setAtBottom(false);
-        }
+    lastScrollTopRef.current = el.scrollTop;
+    lastScrollHeightRef.current = heightNow;
+    if (!isProgrammatic && !switchGuardRef.current && step < -2 && !contentShrunk && !near) {
+      userInterruptRef.current = true;
+      upwardGestureRef.current = false;
+      downwardIntentRef.current = false;
+      if (stickToBottomRef.current) {
+        stickToBottomRef.current = false;
+        setAtBottom(false);
       }
+    }
+    if (!isProgrammatic) {
       if (step < -1) downwardAccumRef.current = 0;
       else if (step > 0) downwardAccumRef.current += step;
-      // 慢速拖动时单次 scroll 事件步进可能只有 0~1px，按累计向底位移判定。
-      const movedTowardBottom = downwardAccumRef.current >= 4;
+    }
+    const movedTowardBottom = !isProgrammatic && downwardAccumRef.current >= 4;
+    const triggerPx = isProgrammatic ? 80 : olderPrefetchThresholdPx(el, step);
       const atEdge = isAtBottomEdge(el);
     if (!near) {
       if (nearSettleTimerRef.current) clearTimeout(nearSettleTimerRef.current);
@@ -3219,7 +3070,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         stickToBottomRef.current = false;
         setAtBottom(false);
         saveScrollPos(sessionId, el, false);
-        if (el.scrollTop < 80) void loadOlder();
+        if (el.scrollTop < triggerPx) void loadOlder();
         // 慢拖贴底可能既不产生 touchmove 方向信号，scroll 步进也太小。
         // 给一个 120ms 静止确认窗口：如果确实停在底部边缘且没有重新上滑，就补判回底。
         // **闸门**：该窗口只服务「用户手指把视口送到近底」这一情形（慢拖贴底可能既不产生
@@ -3269,7 +3120,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       stickToBottomRef.current = false;
       setAtBottom(false);
       saveScrollPos(sessionId, el, false);
-      if (el.scrollTop < 80) void loadOlder();
+      if (el.scrollTop < triggerPx) void loadOlder();
       return;
     }
     stickToBottomRef.current = near;
@@ -3279,7 +3130,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }
     setAtBottom(atEdge);
     saveScrollPos(sessionId, el, atEdge);
-    if (el.scrollTop < 80) void loadOlder();
+    if (el.scrollTop < triggerPx) void loadOlder();
   };
 
   /** 「回到底部」：先恢复贴底跟随再平滑滚动（途中新内容由 ResizeObserver 接管）。 */
@@ -3309,13 +3160,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const handleJumpToTurn = async (msgId: string): Promise<void> => {
     if (!jumpBeginRef.current(msgId, { align: 'start' })) return;
     if (findJumpNode(msgId)) return;
-    if (!windowRef.current.gap && windowRef.current.start <= FULL_LOAD_PAGE * 6) {
+    if (!windowRef.current.gap && windowRef.current.start <= FULL_LOAD_PAGE) {
       await loadAllOlder();
       if (findJumpNode(msgId)) return;
     }
     for (
       let i = 0;
-      i < 24 &&
+      i < 200 &&
       jumpLockRef.current.active &&
       jumpLockRef.current.messageId === msgId &&
       !findJumpNode(msgId) &&
