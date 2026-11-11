@@ -492,6 +492,27 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(content(stamped[0]!)?.bgFallbackSettled).toBeUndefined();
   });
 
+  it('turn.ended 兜底收敛留痕：普通工具卡（非 task-like）保留运行态但打兜底标（2026-11-10 事故根因）', () => {
+    const content = (m: UnifiedMessage) => (m as Extract<UnifiedMessage, { kind: 'tool_call' }>).content;
+    // 真实事故形态：kimi `TowerPlan` 卡 —— 引擎只发 started、从无 result 帧，
+    // 回合照常 end_turn。修复前走 `return m` 原样保留：卡永远 in_progress 且无任何
+    // 留痕 → `hasUnsettledToolCards` 恒真 → `canSuspendAdapter` 永久 false →
+    // adapter 永不挂起 → 引擎忙闸恒 ≥1 → CLI 升级排队永不收口（14h+，重启才自愈）。
+    const card = tool('d', 1, 'c-plain', 'in_progress', { toolName: 'TowerPlan' });
+    const out = fold([card], { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, { ...ctx, aborted: false });
+    // 不冒充成功：引擎没给终态，本应用不得替它判定完成
+    expect(out[0]).toMatchObject({ status: 'in_progress' });
+    // 但必须留痕：与加载期收敛（historyRecovery 的 restart 语义）同一口径
+    expect(content(out[0]!)?.bgFallbackSettled).toBe(true);
+    // 迟到的真终态帧到达 → 兜底标作废，正常收卡
+    const done = fold(out, { type: 'tool.upsert', turnId: 1, toolCallId: 'c-plain', status: 'completed' }, ctx);
+    expect((done[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).status).toBe('completed');
+    expect(content(done[0]!)?.bgFallbackSettled).toBeUndefined();
+    // 中止回合仍走 canceled（不因本次改动退化成「可能仍在跑」）
+    const aborted = fold([card], { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' }, { ...ctx, aborted: true });
+    expect(aborted[0]).toMatchObject({ status: 'canceled' });
+  });
+
   it('turn.ended：未答授权/提问卡标取消；error/background 无 showStats 不产统计行', () => {
     let msgs = fold([], { type: 'permission.request', turnId: 1, requestId: 'p1', isQuestion: false, title: 't', options: [] }, ctx);
     msgs = fold(msgs, { type: 'turn.ended', turnId: 1, stopReason: 'error' }, ctx);

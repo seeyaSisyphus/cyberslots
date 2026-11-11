@@ -37,6 +37,7 @@
  */
 
 import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
+import { finalizeToolLabel, resolveDirectToolLabel, resolveToolFileTarget } from './ompTool';
 import { isAgentToolName, isResidentPresentation, joinsActivityGroup, splitReadSelector, toolPresentationOf, unwrapReadTitle } from './toolPresentation';
 
 /** 折叠流构建所需的最小消息结构（UnifiedMessage / RemoteMessage 共有字段子集）。 */
@@ -121,8 +122,10 @@ export interface ToolCallView extends StreamMsg {
   toolKind: string;
   /** 手机端结果正文载体（与 `content.text` 同口径；桌面保留 `content.text`）。 */
   detail?: string;
+  /** 手机端命令原文载体（与 `content.command` 同口径）。 */
+  command?: string;
   locations?: string[];
-  content?: { text?: string; diff?: { path: string; oldText?: string; newText?: string } };
+  content?: { text?: string; command?: string; diff?: { path: string; oldText?: string; newText?: string } };
   diff?: { path: string; oldText?: string; newText?: string };
 }
 
@@ -834,36 +837,35 @@ export function toolLabel(msg: ToolCallView): { verb: string; object?: string } 
   // 搜索根与 pattern 里的 `/` 会被 `cleanFile` 截成末段（`src/**/*.ts` → `*.ts`、
   // `grep {pattern, path}` → 目录名），行内读不出「搜了什么 / 跑了什么」
   //（2026-10-18 真机 `Grepped grep` 同族报障）。
-  if (msg.toolKind === 'execute') return { verb: 'Ran', object: msg.title };
+  if (msg.toolKind === 'execute') return resolveDirectToolLabel(msg, 'Ran', 'execute', name);
   if (msg.toolKind === 'search') {
     const hit = TOOL_VERBS.find(([re]) => name && re.test(name));
-    return { verb: hit?.[1] ?? 'Searched', object: msg.title };
+    return resolveDirectToolLabel(msg, hit?.[1] ?? 'Searched', 'search', name);
   }
-  const rawTarget = msg.locations?.[0] ?? msg.diff?.path ?? msg.content?.diff?.path ?? msg.title.replace(/^(?:edit|write|patch|modify|read)(?:\s*:\s*|\s+)/i, '').trim();
+  const strippedTitle = (msg.title ?? '').replace(/^(?:edit|write|patch|modify|read)(?:\s*:\s*|\s+)/i, '').trim();
   const isRead = msg.toolKind === 'read' || /read/.test(name);
+  const rawTarget = resolveToolFileTarget(msg, strippedTitle, isRead, name);
   // read：剥 `[path#hash]` 信封 + 拆尾部内联选择器（`:raw` / `:N+K` / 多区间…），
   // 行内对象 = 文件名 + 选择器（同一文件全文 + 区间不再显示成两行同名）。
-  const titleTarget = isRead
-    ? unwrapReadTitle((msg.title ?? '').replace(/^(?:edit|write|patch|modify|read)(?:\s*:\s*|\s+)/i, '').trim())
-    : '';
+  const titleTarget = isRead ? unwrapReadTitle(strippedTitle) : '';
   const target = isRead ? unwrapReadTitle(rawTarget) : rawTarget;
   const targetSplit = isRead ? splitReadSelector(target) : { path: target };
   const titleSplit = isRead ? splitReadSelector(titleTarget) : { path: titleTarget };
   const cleanFile = targetSplit.path.split(/[\\/]/).pop() || targetSplit.path;
   const selector = targetSplit.selector ?? titleSplit.selector;
   const object = isRead && selector ? `${cleanFile}:${selector}` : cleanFile;
-  for (const [re, verb] of TOOL_VERBS) if (name && re.test(name)) return { verb, object };
+  for (const [re, verb] of TOOL_VERBS) if (name && re.test(name)) return finalizeToolLabel(verb, object, name);
   switch (msg.toolKind) {
     case 'read':
-      return { verb: 'Read', object };
+      return finalizeToolLabel('Read', object, name);
     case 'edit':
-      return { verb: 'Edited', object: cleanFile };
+      return finalizeToolLabel('Edited', cleanFile, name);
     case 'write':
-      return { verb: 'Wrote', object: cleanFile };
+      return finalizeToolLabel('Wrote', cleanFile, name);
     case 'search':
-      return { verb: 'Searched', object: msg.title };
+      return finalizeToolLabel('Searched', msg.title, name);
     case 'fetch':
-      return { verb: 'Fetched', object: msg.title };
+      return resolveDirectToolLabel(msg, 'Fetched', 'fetch', name);
     default: {
       const verbMatch = msg.title.match(/^(\w+)\s+(.+)$/);
       if (verbMatch && verbMatch[2] && (verbMatch[2].includes('/') || verbMatch[2].includes('\\'))) {

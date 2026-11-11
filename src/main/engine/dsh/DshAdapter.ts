@@ -1398,7 +1398,6 @@ export class DshAdapter implements EngineAdapter, Continuable {
         //  ② 工具名只是解释器名（实测某会话 475/475 张 execute 卡标题都是 `pwsh`）→
         //     真正的命令在引擎自己的执行包装里（`try { Invoke-Expression "<cmd>" } …`），
         //     取出来当标签，否则整屏卡面都是同一个词、完全无法分辨。
-        const inner = isBareInterpreter(evt.name) ? invokeExpressionPayload(args) : undefined;
         const parts = dshToolCardParts(evt.name, args, mapToolKind(evt.name));
         // 命令类卡：参数 JSON 的 command 字段还原为 shell 原文进 content.command —— 卡面 title
         // 只做展示清洗，展开区随时能查「到底怎么执行的」（Command 段）；不再写 text
@@ -1408,7 +1407,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
           {
             turnId: this.turnId,
             toolCallId: evt.callId || syntheticCardId(`call-${evt.name}`),
-            title: inner ?? evt.name,
+            title: parts.title,
             toolKind: parts.toolKind,
             toolName: evt.name,
             status: 'in_progress',
@@ -3870,25 +3869,6 @@ function isSubagentToolName(name: string): boolean {
 /** 非空字符串取值（空串与缺省同义 —— 空标题/空任务书都不该建键）。 */
 function strOf(v: unknown): string | undefined {
   return typeof v === 'string' && v ? v : undefined;
-}
-
-/** 工具名是否只是 shell 解释器名（无命令信息，如 `pwsh` / `powershell.exe`）。 */
-function isBareInterpreter(name: string): boolean {
-  return /^(?:pwsh|powershell|cmd|bash|sh|zsh)(?:\.exe)?$/i.test(name.trim());
-}
-
-/** 从引擎执行包装里取出真正的命令：`try { Invoke-Expression \"<cmd>\" } …`
- *（实测参数文本里引号带反斜杠转义，故引号前允许一个可选 `\`）。
- *
- *  收口锚定引擎已知尾缀 `; $__ok = $?`：命令体里同样可能出现「转义引号 + 分号」，
- *  惰性匹配到那里就会把标签截成半条命令（实测 store 1828 条包装文本里 141 条会被
- *  惰性收口截断）。退一档只认 `; $__ok`；再取不到就返回 undefined（保留原名，不臆测）。 */
-function invokeExpressionPayload(args: string): string | undefined {
-  const m =
-    /Invoke-Expression\s+\\?"([\s\S]*?)\\?"\s*;\s*\$__ok\s*=\s*\$\?/.exec(args) ??
-    /Invoke-Expression\s+\\?"([\s\S]*?)\\?"\s*;\s*\$__ok/.exec(args);
-  const payload = m?.[1]?.trim();
-  return payload || undefined;
 }
 
 /** tool/result 卡内容：正文 + 工具自报 meta（presentationMeta，可选面）里的

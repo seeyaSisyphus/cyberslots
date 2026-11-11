@@ -113,5 +113,11 @@
   - **③ 专有语义键与双端四处齐备（`mcCronEnterBoundSession`）** —— 新增语义键 `mcCronEnterBoundSession`（zh: `"进入绑定对话"`，en: `"Open bound chat"`），严格遵循契约 206 落实四处（桌面端 `src/renderer/src/i18n/domains/mission.ts` zh/en + 移动端 `mobile/src/i18n/types.ts`、`zh.ts`、`en.ts`），杜绝端间占位符漂移。
   - **④ 动作按钮与会话胶囊 Tip 统一对称** —— 右侧悬停导航按钮 Tip 正式更正为 `进入绑定对话`；左侧所属会话胶囊 Tip 亦对齐升级为 `进入绑定对话: {title}`，与无绑定任务的 `查看上次会话: {title}` 达成完美结构化对称。
   - **⑤ 自动化测试与工程验证** —— `MissionControl.cron.test.tsx` 新增单测，严格断言操作区渲染 `MessageSquare` 图标、不存在任何 `Search` 图标、Tip 内容为“进入绑定对话”及点击能正确触发导航；`test/i18nParity.test.ts` 双端一致性 6/6 PASS；`typecheck:web` 增量通过。
+- **总控台卡片 Goal 预算条图标与上下文图标同轴中线对齐与契约 511 规整（2026-11-11 追加，功能设计遗漏与视觉收口，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
+  - **① 痛点与根因（功能设计遗漏收口）** —— 用户附实拍截图反馈「总控台卡片里，goal的图标要和上下文图标等中线对齐吧」。诊断确认属**功能设计遗漏与视觉规范收口**：历史实现将 Goal 预算条包裹在 `<div className="mt-2 rounded-lg bg-bg-hover/60 px-2 py-1.5">` 容器内，`px-2` 导致容器内元素向右多缩进了 8px，且 Goal 图标采用字符串写死 emoji `🎯` 直接拼接在正文前；实测上方指标行上下文占用环图标（`ContextRing`，14px SVG）圆心坐标位于 $x = 38\text{px}$，而 `🎯` 靶心坐标偏移到了 $x = 46\text{px}$，破坏了卡片左侧图标轴纵向同轴对齐公理。
+  - **② 废除多余内嵌背景与统一矢量图标** —— 移除 Goal 外层突兀且导致内缩的 `.bg-bg-hover/60 px-2` 背景框，使 Goal 预算条与上方的指标行（`ContextRing` + `PlanBar`）保持一致的轻盈层级；将 emoji `🎯` 替换为 Lucide `<Target size={13} />` 矢量图标，活跃态高亮 `text-accent`，暂停态沉降 `text-ink-faint`。
+  - **③ 契约 511 同轴中线对齐** —— 头行引擎图标 `EngineIcon` 与 Goal 目标图标 `Target` 统一包裹在 $14\text{px}$ 定宽居中插槽 `<RowIconSlot>` 内，与指标行 $14\text{px}$ `ContextRing` 的 SVG 圆心绝对锁定在同一条 $x = 7\text{px}$ 纵垂线上；行容器恒为 `gap-2`，目标正文起始左缘与次级 Token 预算水位条（`pl-[22px]`）严格锚定在 $x = 22\text{px}$ 轴线上。
+  - **④ 研发规范沉淀** —— 沉淀契约 549「总控台卡片各行图标同轴中线对齐与 22px 纵轴契约（强制）」，并于 `scripts/contract-verify.json` 登记绑定。
+  - **⑤ 自动化测试全量验证** —— 新增 `src/renderer/src/components/mission/SessionCard.goal.test.tsx` 3 项单测，断言 14px 插槽居中、无旧版背景框缩进、暂停态与 Token 预算条 `pl-[22px]` 缩进；`SessionCard.*.test.tsx` 7 套件 41 项单测及 `MissionControl.layout.test.tsx` 11 项单测全绿；`npm run typecheck` 零错误。
 
 > [← 返回总览](../index.md)

@@ -453,8 +453,8 @@ export function WorkspaceGroup({
       : 'hover:bg-bg-hover';
 
   return (
-    <div>
-      <div className={`group flex items-center gap-1 rounded-md px-2 py-1 transition-colors ${headerBg}`}>
+    <div className="min-w-0">
+      <div className={`group flex min-w-0 items-center gap-1 rounded-md px-2 py-1 transition-colors ${headerBg}`}>
         <Tip
           content={<WorkspaceFoldersTip workspace={workspace} />}
           side="right"
@@ -632,8 +632,8 @@ export function ProjectGroup({
       : 'hover:bg-bg-hover';
 
   return (
-    <div>
-      <div className={`group flex items-center gap-1 rounded-md px-2 py-1 transition-colors ${headerBg}`}>
+    <div className="min-w-0">
+      <div className={`group flex min-w-0 items-center gap-1 rounded-md px-2 py-1 transition-colors ${headerBg}`}>
         <Tip content={cwd} side="right" align="start" delay={500}>
           <button onClick={() => toggleProjectCollapse(projectKey)} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">
             <SidebarLeadSlot orbit={orbitActive}>

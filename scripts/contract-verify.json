@@ -546,6 +546,280 @@
         "src/main/remote/remoteFs.ts",
         "src/main/remote/rpcHandler.ts"
       ]
+    },
+    "547": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/TerminalPanel.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/components/TerminalPanel.tsx"
+      ]
+    },
+    "548": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/Sidebar.narrow.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/styles/index.css",
+        "src/renderer/src/components/Sidebar.tsx",
+        "src/renderer/src/components/sidebar/SidebarGroups.tsx",
+        "src/renderer/src/components/sidebar/SessionRow.tsx"
+      ]
+    },
+    "521": {
+      "kind": "invariant",
+      "verify": [
+        "test/conformance/publicPipeline.kimi.test.ts",
+        "src/main/engine/lifecycle/questionRegistry.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/lifecycle/questionRegistry.ts",
+        "src/main/engine/kimi/KimiKapAdapter.ts",
+        "src/main/engine/claude/ClaudeAdapter.ts",
+        "src/main/engine/codex/CodexAdapter.ts"
+      ]
+    },
+    "502": {
+      "kind": "invariant",
+      "verify": [
+        "test/conformance/engineCompatibilityBackground.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/backgroundLedger.ts",
+        "src/shared/remote.ts",
+        "src/shared/boardSessions.ts"
+      ]
+    },
+    "504": {
+      "kind": "invariant",
+      "verify": [
+        "test/conformance/engineCompatibilitySteer.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/kimi/KimiKapAdapter.ts",
+        "src/main/engine/omp/OmpAdapter.ts",
+        "src/main/engine/dsh/DshAdapter.ts"
+      ]
+    },
+    "199": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/kimi/kapBackgroundTaskDetail.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/kimi/kapBackgroundTaskDetail.ts",
+        "src/main/engine/kimi/KimiKapAdapter.ts"
+      ]
+    },
+    "247": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/turnWatchdog.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/turnWatchdog.ts"
+      ]
+    },
+    "282": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/engineCapabilityAudit.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/engineCapabilityAudit.ts"
+      ]
+    },
+    "334": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/kimi/KapServerHost.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/kimi/KapServerHost.ts"
+      ]
+    },
+    "336": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/engineCliReadings.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/engineCliReadings.ts"
+      ]
+    },
+    "408": {
+      "kind": "process",
+      "verify": [
+        "src/main/engine/engineCliUpdate.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/engineCliUpdate.ts",
+        "src/main/engine/spawnProbe.ts"
+      ]
+    },
+    "412": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/outputDuration.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/outputDuration.ts"
+      ]
+    },
+    "413": {
+      "kind": "invariant",
+      "verify": [
+        "test/conformance/engineCompatibilityCompact.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/codex/CodexAdapter.ts"
+      ]
+    },
+    "425": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/pi/PiAdapter.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/pi/PiAdapter.ts"
+      ]
+    },
+    "446": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/pi/PiAdapter.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/pi/PiAdapter.ts"
+      ]
+    },
+    "198": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/opencode/opencodeProtocol.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/opencode/opencodeProtocol.ts"
+      ]
+    },
+    "213": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/dsh/DshAdapter.subagent.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/dsh/DshAdapter.ts"
+      ]
+    },
+    "303": {
+      "kind": "invariant",
+      "verify": [
+        "test/conformance/engineCompatibilityWatchdog.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/turnWatchdog.ts"
+      ]
+    },
+    "310": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/OpencodeNativeInject.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/opencode/OpencodeAdapter.ts"
+      ]
+    },
+    "311": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/slash/slashService.route.test.ts"
+      ],
+      "owner": [
+        "src/shared/engineCapabilities.ts"
+      ]
+    },
+    "450": {
+      "kind": "invariant",
+      "verify": [
+        "test/engineCapabilities.test.ts"
+      ],
+      "owner": [
+        "src/shared/engineCapabilities.ts"
+      ]
+    },
+    "141": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/remote/remoteService.piThinking.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/pi/piProtocol.ts"
+      ]
+    },
+    "461": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/dsh/dshRepair.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/dsh/dshRepair.ts"
+      ]
+    },
+    "469": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/engineSwitch.test.ts"
+      ],
+      "owner": [
+        "src/shared/engineSwitch.ts"
+      ]
+    },
+    "473": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/thinkTagResidue.test.ts"
+      ],
+      "owner": [
+        "src/shared/thinkTagResidue.ts"
+      ]
+    },
+    "478": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/engineGlyphs.test.ts"
+      ],
+      "owner": [
+        "src/shared/engineGlyphs.ts"
+      ]
+    },
+    "496": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/turnRetry.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/turnRetry.ts"
+      ]
+    },
+    "503": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/compactionHistory.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/compactionHistory.ts"
+      ]
+    },
+    "549": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/mission/SessionCard.goal.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/mission/SessionCard.tsx"
+      ]
     }
   }
 }

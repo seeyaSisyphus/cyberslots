@@ -14,7 +14,6 @@ import { FileDiff, Info } from 'lucide-react';
 import type { SessionChangeEntry } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
-import { changesSignature } from '@shared/changesVisibility';
 import { changeStatCh, DiffStat } from './changeStats';
 import { FileLabel } from './changedFilePath';
 import { CollapsibleGroup } from './CollapsibleGroup';
@@ -72,7 +71,17 @@ export function changeEntryTips(entry: SessionChangeEntry, t: ReturnType<typeof 
   return tips;
 }
 
-export default function ChangesBar({ sessionId, entries }: { sessionId: string; entries: SessionChangeEntry[] }): JSX.Element {
+export default function ChangesBar({
+  sessionId,
+  entries,
+  dismissKey,
+}: {
+  sessionId: string;
+  entries: SessionChangeEntry[];
+  /** 关闭键由父级（Composer，经 useChangesRailState）传入：所见清单与所落键
+   *  同源同快照，杜绝叶子组件自起取数实例造成的键-清单分叉。 */
+  dismissKey: string;
+}): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
   // 行内目录前缀以会话 cwd 为基准（影子 git 跟踪根 = cwd）。
@@ -97,7 +106,7 @@ export default function ChangesBar({ sessionId, entries }: { sessionId: string; 
         metrics={<DiffStat adds={adds} dels={dels} ch={statCh} />}
         dismiss={{
           label: t('changesDismissHint'),
-          onClick: () => useChatStore.getState().dismissChanges(sessionId, changesSignature(entries)),
+          onClick: () => useChatStore.getState().dismissChanges(sessionId, dismissKey),
         }}
       />
       <CollapsibleGroup expanded={open}>

@@ -1,5 +1,28 @@
 # 4.12 引擎层
 
+## 引擎 CLI 升级排队永不收口：回合收尾收敛补齐 + 忙闸判据解耦 + 排队留痕（2026-11-11，功能设计遗漏收口，契约 336）
+
+**背景与根因**：用户截图反馈引擎设置页 kimi 一直「排队中（2.5.0 → 2.5.2）」并提示「该引擎有对话正在执行 — 已排队，回合结束后自动升级」，但当时没有任何 kimi 对话在跑；取消后重排仍是 `blockers: 1`。主进程实测（对忙闸下断点读 `LiveSession` 与消息库）定位到挡路者是一条**已归档、`status=idle`** 的 kimi 会话：`adapter` 活着，`starting` / `turnOpen` / `dispatching` / `steer` / `undo` / `goal` / `bgAlive` / `bgPending` 全绿，唯一为真的是「消息库里存在未终态工具卡」——该卡是 17:22:55 的 `TowerPlan`（`toolCallId` 全库只出现 1 次：引擎只发 `tool.call.started`、从未发 result 帧），所属回合 17:31:22 正常 `end_turn`，其后又跑完 69 个回合。
+
+两处**功能设计遗漏**：
+
+1. **同一不变量双实现，只做了加载侧**。加载期 `recoverInterruptedMessages`（restart 语义）对「回合已收尾、卡无终态」的卡保留 running 并打 `bgFallbackSettled`；实时折叠 `messageFold` 的 `turn.ended` 兜底只处理中止（canceled）、`content.background` 豁免与 task-like 卡，普通工具卡直接 `return m` 原样保留 ⇒ `hasUnsettledToolCards` 恒真 ⇒ `canSuspendAdapter` 永久 false ⇒ adapter 永不挂起；而挂起判据只在消息库**常驻**时才查卡，adapter 活着又让消息库永不淘汰（`hasPendingWork` 第一条就是 adapter 真）——两者互锁，只有重启（重载消息库）才会自愈。
+2. **升级忙闸错用「能否挂起」判据**。`engineCliUpdateBlockers` 直接复用共享 server 换代的 `engineBusySessions`（注释即写「同源」），但契约 336 的口径是「升级与引擎**在途回合**互斥」。挂起判据里的陈旧未终态卡、`policy.suspendable=false` 的 sidechat/赛马角色、paused goal 都可以终身成立，于是队列被永久钉死：30s 兜底 sweep 每次复查都返回忙且**零日志**，账本里的 `requestedAt` 写了没人读，UI 文案「有对话正在执行」是假话。
+
+**收口落地**：
+
+- **① 实时折叠与加载期同口径（`src/shared/messageFold.ts`）**：`turn.ended` 兜底对「非中止、非 `content.background`、非 task-like」的未终态工具卡保留 `in_progress` 并打 `bgFallbackSettled` —— 不冒充成功/取消（引擎没报错，本应用无权替它下结论），但明确「本应用不再拥有其在途产出」；迟到的真终态/产物帧由 `mergeToolContent` 显式擦标。消费方是挂起/停机判据（`hasUnsettledToolCards`），卡面说明行目前只在子代理卡（`TaskCard`）渲染。
+- **② 忙闸与挂起判据解耦（新 `src/main/engine/cliUpdateBusyGate.ts`）**：判据做成纯函数（`CliUpdateBusyFacts` → `cliUpdateBlockReasons` → `cliUpdateBlockersOf`），只认真在途：启动握手窗口、`running`/`awaiting`、回合在跑、投递 / dispatch-abort / steer / undo 在途、`active` goal、后台任务（`bgAlive` / `bgPending` / 跨引擎 `bgTasks` 三源）。`SessionManager.engineCliUpdateBlockers` 与新增的 `engineCliUpdateBlockersDetail`（计数 = 明细长度，同一实现不可能分叉）走该判据；`engineBusySessions` 原样保留给共享 server 换代，**挂起保护不被削弱**。空闲会话的进程被停掉是无损的：引擎侧会话已持久化，下次发送懒唤醒续接。
+- **③ 排队与复查留痕（`src/main/engine/engineCliUpdate.ts` + `src/main/ipc.ts`）**：gate 增可选 `blockersDetail`（ipc 接线 `sessions.engineCliUpdateBlockersDetail`）；入队日志带 `blockedBy`（会话 id / 状态 / 命中原因，最多 8 条，**不含会话标题**）；复查仍忙首次立即一条、此后每 10 分钟一条 `queued engine CLI upgrade still blocked`（带 `waitedMs` / `rechecks`），账本补 `rechecks` / `lastRecheckAt` / `lastBlockedLogAt`。留痕判定收在 `planBlockedRecheck`，顺带把 `engineCliUpdate.ts` 分支数压回硬上限以内（399/400）。
+
+**关键文件**：`src/shared/messageFold.ts`、`src/main/engine/cliUpdateBusyGate.ts`、`src/main/engine/engineCliUpdate.ts`、`src/main/engine/SessionManager.ts`、`src/main/ipc.ts`；测试 `src/shared/messageFold.test.ts`、`src/main/engine/SessionManager.cliUpdateBlockers.test.ts`、`src/main/engine/engineCliUpdate.test.ts`、`src/main/engine/SessionManager.messageStore.test.ts`。
+
+**验证**：定向 6 套件 **277 例全绿**（新增 10 例：折叠 1 / 忙闸 6 / 留痕 2 / 集成 1）；可失败性实测 —— 把 `engineCliUpdateBlockers` 改回 `engineBusySessions` 别名即 2 例转红（事故形态 + sidechat/paused goal），把折叠改回 `return m` 即 2 例转红；`typecheck:node` / `typecheck:mobile` / `typecheck:tests` 0 错误（`typecheck:web` 的 tsc 本体 0 错误，门禁停在 `arch-budget` 的并行会话在途文件，按契约 359 点名归属、未认领）；`scope:check` 通过；按契约 417 **未跑全量**。**待用户实测**：重启装新包后在引擎设置页点 kimi 升级，应直接进入「升级中」；若仍被挡，日志须给出 `blockedBy` 明细而非只有 `blockers: 1`。
+
+**未做（延后）**：设置页「被哪个会话占住」的明细呈现与「强制升级」逃生口 —— 需改 `src/shared/types.ts` 快照、`src/shared/ipc.ts`、preload、`EngineCliVersionSection` 与 i18n，而该组文件当时正被并行会话修改；忙闸解耦后 `blockers > 0` 已是真在途，原文案基本不再失真。
+
+**行为口诀**：**「死卡不再挡升级，忙闸只认在途活；排队留痕说清谁，复查限频不刷屏」**。
+
 ## 回合包络能力面 `turnEnvelope`（2026-11-10，功能设计遗漏补齐，契约 311/450）
 
 **背景与根因**：能力矩阵此前只描述「事件族是否存在」，没有一项描述「引擎会在无宿主 prompt 时自行起回合」。opencode v1→v2 协议重写删掉自起回合触发点后，整套包络代码留成死代码，`openSpontaneousTurn()` 零调用、`spontaneous` 恒 false，依赖它的分支永不成立；真机上表现为后台子代理结束后续跑 17 分钟、UI 全程空闲、正文与思考 0 行落库、任务仍在跑就发完成通知。该缺陷潜伏一个月无人发现，直接原因就是缺面：编译期与运行期都没有门禁会问「这个引擎会不会自起回合」。

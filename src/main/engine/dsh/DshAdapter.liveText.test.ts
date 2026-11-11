@@ -189,13 +189,24 @@ describe('DshAdapter 命令卡标题（引擎执行包装解包）', () => {
     expect(card?.content?.command).toContain('Invoke-Expression'); // 原始参数全文可查
   });
 
-  it('非命令名带参数 → 走 content.text（command 契约只属 execute 卡）', () => {
+  it('非命令名带参数 → 走 content.text（command 契约只属 execute 卡），且从 JSON 参数提取展示目标 title', () => {
     const h = makeAdapter();
     openTurn(h);
     h.feed({ kind: 'toolCall', sessionId: 'ses1', callId: 'c-read', name: 'Read', argumentsText: '{"path":"a.ts"}' });
-    const card = h.events.find((e) => e.type === 'tool.upsert') as { content?: { text?: string; command?: string } } | undefined;
+    const card = h.events.find((e) => e.type === 'tool.upsert') as { title?: string; content?: { text?: string; command?: string } } | undefined;
+    expect(card?.title).toBe('a.ts');
     expect(card?.content?.text).toBe('{"path":"a.ts"}');
     expect(card?.content?.command).toBeUndefined(); // 非 execute 不产 command
+  });
+
+  it('glob / grep / bash 的 JSON 参数提取 pattern 或 command 作为卡标题，不再退化为裸工具名', () => {
+    const h = makeAdapter();
+    openTurn(h);
+    h.feed({ kind: 'toolCall', sessionId: 'ses1', callId: 'c-glob', name: 'glob', argumentsText: '{"pattern":"src/**/*.ts"}' });
+    h.feed({ kind: 'toolCall', sessionId: 'ses1', callId: 'c-bash', name: 'bash', argumentsText: '{"command":"git status -s"}' });
+    const cards = h.events.filter((e) => e.type === 'tool.upsert') as Array<{ toolCallId?: string; title?: string }>;
+    expect(cards.find((c) => c.toolCallId === 'c-glob')?.title).toBe('src/**/*.ts');
+    expect(cards.find((c) => c.toolCallId === 'c-bash')?.title).toBe('git status -s');
   });
 
   it('超长参数按 20KB 剪断（command 与 text 同口径）', () => {

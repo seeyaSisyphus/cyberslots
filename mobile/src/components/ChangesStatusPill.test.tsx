@@ -17,7 +17,7 @@ import React from 'react';
 import { ChangesStatusPill } from './ChangesStatusPill';
 import { useI18nStore } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
-import type { RemoteSessionChangeEntry } from '../rpc/protocol';
+import type { RemoteMessage, RemoteSessionChangeEntry } from '../rpc/protocol';
 
 declare global {
   // eslint-disable-next-line no-var
@@ -30,9 +30,20 @@ function entry(path: string, adds = 1, dels = 0, tracked?: boolean): RemoteSessi
   return { path, name: path.split('/').pop()!, adds, dels, status: 'modified', sessions: 1, ...(tracked === undefined ? {} : { tracked }) };
 }
 
-function renderPill(props: React.ComponentProps<typeof ChangesStatusPill>): void {
+/** messages/onOpen 缺省（无编辑活动 / 无需断言点击）；显式传入时覆盖。 */
+function renderPill(
+  props: Partial<React.ComponentProps<typeof ChangesStatusPill>> &
+    Pick<React.ComponentProps<typeof ChangesStatusPill>, 'sessionId' | 'entries'>,
+): void {
   act(() => {
-    root.render(React.createElement(ChangesStatusPill, props));
+    root.render(
+      React.createElement(ChangesStatusPill, {
+        separator: false,
+        onOpen: () => undefined,
+        ...props,
+        messages: props.messages ?? [],
+      }),
+    );
   });
 }
 
@@ -187,6 +198,55 @@ describe('ChangesStatusPill 移动端输入框上方变更行条', () => {
     });
     expect(host.textContent).toContain('1 个文件改动');
     expect(host.textContent).toContain('+9');
+  });
+
+  it('同一回合净行数不变的新编辑也会重现；普通 bash 不冒充新编辑', () => {
+    const entries = [entry('D:/demo/a.ts', 3, 1)];
+    const editMsg = (id: string): RemoteMessage => ({ kind: 'tool_call', id, turnId: 17, title: 'Edit a.ts', toolKind: 'edit', toolName: 'edit', status: 'completed', createdAt: 100 });
+    const bashMsg: RemoteMessage = { kind: 'tool_call', id: 'bash-1', turnId: 17, title: 'npm test', toolKind: 'execute', toolName: 'bash', status: 'completed', createdAt: 101 };
+    renderPill({ sessionId: 's1', entries, messages: [editMsg('edit-1')], onOpen: () => undefined });
+    const closeBtn = host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement;
+    void act(() => closeBtn.click());
+    void act(() => vi.advanceTimersByTime(250));
+    expect(host.innerHTML).toBe('');
+    const dismissed = useRemoteStore.getState().changesDismissed.s1;
+    expect(dismissed).toBe('D:/demo/a.ts:3:1:1@17:edit-1:completed');
+
+    // 同一回合新编辑调用：台账尚未 settle，行数签名仍相同 → 行条重现。
+    renderPill({ sessionId: 's1', entries, messages: [editMsg('edit-2')], onOpen: () => undefined });
+    expect(host.textContent).toContain('1 个文件改动');
+    expect(useRemoteStore.getState().changesDismissed.s1).toBe(dismissed);
+
+    void act(() => (host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement).click());
+    void act(() => vi.advanceTimersByTime(250));
+    // bash 与编辑卡并存（真实形态：消息只增不减）→ 不产生新编辑活动，保持隐藏。
+    renderPill({
+      sessionId: 's1',
+      entries,
+      messages: [editMsg('edit-2'), bashMsg],
+      onOpen: () => undefined,
+    });
+    expect(host.innerHTML).toBe('');
+    // 编辑证据整窗丢失（只剩 bash）→ 签名段兜底命中，保持隐藏（P2 修复：
+    // 证据缺失按失败关闭处理，首帧/尾窗滚动不闪烁复活）。
+    renderPill({
+      sessionId: 's1',
+      entries,
+      messages: [bashMsg],
+      onOpen: () => undefined,
+    });
+    expect(host.innerHTML).toBe('');
+  });
+
+  it('关闭动画期间出现新编辑：不落旧关闭键，行条保留', () => {
+    const entries = [entry('D:/demo/a.ts', 3, 1)];
+    const editMsg = (id: string): RemoteMessage => ({ kind: 'tool_call', id, turnId: 17, title: 'Edit a.ts', toolKind: 'edit', toolName: 'edit', status: 'completed', createdAt: 100 });
+    renderPill({ sessionId: 's1', entries, messages: [editMsg('edit-1')], onOpen: () => undefined });
+    void act(() => (host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement).click());
+    renderPill({ sessionId: 's1', entries, messages: [editMsg('edit-2')], onOpen: () => undefined });
+    void act(() => vi.advanceTimersByTime(250));
+    expect(host.textContent).toContain('1 个文件改动');
+    expect(useRemoteStore.getState().changesDismissed.s1).toBeUndefined();
   });
 
   it('已关闭签名一致时初始即隐藏，清单不变不误伤', () => {

@@ -102,6 +102,7 @@ import { TREE_NODE_MIME } from './workspace/FileTree';
 import PlanWidget from './PlanWidget';
 import { resolveVisiblePlan } from '@shared/planVisibility';
 import ChangesBar from './ChangesBar';
+import { useChangesRailState } from './useChangesRailState';
 import ShadowGitRail from './ShadowGitRail';
 import ContextOverflowRail, { useContextOverflowRailState } from './ContextOverflowRail';
 import WorktreeMergeBar, { useWorktreeMergeBarState } from './WorktreeMergeBar';
@@ -112,8 +113,6 @@ import { BackgroundRail, useBackgroundRailData } from './BackgroundRail';
 import { anyRailSlotActive, RailStack, type RailSlot } from './RailStack';
 import { RailHeaderRow, RailHint } from './railRow';
 import { QueuePanel } from './QueuePanel';
-import { resolveVisibleChanges } from '@shared/changesVisibility';
-import { useChangedFiles } from './workspace/WorkspacePanel';
 
 /** zustand selector 稳定引用（避免 `?? []` 每次新建导致多余重渲染）。 */
 const NO_SELECTIONS: ChatSelection[] = [];
@@ -1529,11 +1528,10 @@ export function TopRails({
     const running = meta?.status === 'running' || meta?.status === 'awaiting';
     return resolveVisiblePlan(s.ui[sessionId]?.messages ?? [], running, s.planDismissed[sessionId]) !== null;
   });
-  // 与 ChangesBar 共用同一可见性判定（数据同右侧面板的 useChangedFiles，
+  // 与 ChangesBar 共用同一状态 hook（数据同右侧面板的 useChangedFiles，
   // 编辑/回合结束自动重取；接受/回退的手动刷新走 chatStore nonce，全实例同步）。
-  const { entries: changeEntries } = useChangedFiles(sessionId);
-  const changesDismissed = useChatStore((s) => s.dismissedChanges[sessionId]);
-  const visibleChanges = resolveVisibleChanges(changeEntries, changesDismissed);
+  const changesRail = useChangesRailState(sessionId);
+  const visibleChanges = changesRail.visible;
   const hasRace = useRaceStore((s) => !!activeComposerRace(Object.values(s.races), sessionId));
   // 合流条可见性同处一栏（precheck 懒拉在 hook 内，切会话/回合收尾自动重取）。
   const mergeBar = useWorktreeMergeBarState(sessionId);
@@ -1569,7 +1567,7 @@ export function TopRails({
     slot('tower', tower && <TowerRail sessionId={sessionId} />),
     slot('shadow', shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />),
     slot('ctx', ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />),
-    slot('changes', visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} />),
+    slot('changes', visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} dismissKey={changesRail.dismissKey} />),
     slot('goal', hasGoal && <GoalBar sessionId={sessionId} onEdit={onEditGoal} />),
   ];
   // 空壳守卫（契约 492 ②）：可见槽位为空时整卡不渲染，杜绝零子节点的带边框空壳。

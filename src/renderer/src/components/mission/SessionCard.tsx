@@ -18,6 +18,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Target,
   Unplug,
 } from 'lucide-react';
 
@@ -29,6 +30,7 @@ import { useT } from '../../i18n';
 import { pathBaseName, sessionProjectKey, worktreeDisplayRoot } from '../../workspaceContext';
 import { BrandSpinner } from '../brand';
 import { EngineIcon } from '../EngineIcon';
+import { RowIconSlot } from '../RowIconSlot';
 import { fmtShort, splitPrefixEmoji, timeAgo } from '@shared/format';
 import { Tip } from '../Tip';
 import { WorkspaceFoldersTip } from '../Sidebar';
@@ -171,22 +173,22 @@ function ContextRing({ used, size }: { used: number; size: number }): JSX.Elemen
   const color = pct >= 0.9 ? 'var(--err)' : pct >= 0.7 ? 'var(--warn)' : 'var(--ink-faint)';
   return (
     <Tip content={`Context ${Math.round(pct * 100)}%`}>
-    <span className="shrink-0">
-      <svg width={14} height={14} viewBox="0 0 14 14" className="-rotate-90">
-        <circle cx="7" cy="7" r={r} fill="none" stroke="var(--line)" strokeWidth="2" />
-        <circle
-          cx="7"
-          cy="7"
-          r={r}
-          fill="none"
-          stroke={color}
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeDasharray={`${c * pct} ${c}`}
-          className="transition-[stroke-dasharray] duration-500"
-        />
-      </svg>
-    </span>
+      <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+        <svg width={14} height={14} viewBox="0 0 14 14" className="-rotate-90">
+          <circle cx="7" cy="7" r={r} fill="none" stroke="var(--line)" strokeWidth="2" />
+          <circle
+            cx="7"
+            cy="7"
+            r={r}
+            fill="none"
+            stroke={color}
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeDasharray={`${c * pct} ${c}`}
+            className="transition-[stroke-dasharray] duration-500"
+          />
+        </svg>
+      </span>
     </Tip>
   );
 }
@@ -370,7 +372,9 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
     >
       {/* 头行：引擎 + 标题 + 状态 + 时间 */}
       <div className="flex items-center gap-2">
-        <EngineIcon engine={meta.engine} size={13} className="shrink-0 text-ink-soft" />
+        <RowIconSlot>
+          <EngineIcon engine={meta.engine} size={13} className="shrink-0 text-ink-soft" />
+        </RowIconSlot>
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{meta.title}</span>
         {/* 常规态右侧：未读点 + 状态指示 + 相对时间（hover/打开追加时淡出让位给操作胶囊） */}
         <div
@@ -523,11 +527,14 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
         </div>
       )}
 
-      {/* Goal 预算条：目标 + 暂停/续跑 + token 预算水位 */}
+      {/* Goal 预算条：目标 + 暂停/续跑 + token 预算水位（契约 511 同轴中线对齐） */}
       {goal && (
-        <div className="mt-2 rounded-lg bg-bg-hover/60 px-2 py-1.5">
-          <div className="flex items-center gap-1.5">
-            <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-soft">🎯 {cleanGoalObjective(goal.objective)}</span>
+        <div className="mt-2 flex flex-col gap-1">
+          <div className="flex items-center gap-2">
+            <RowIconSlot>
+              <Target size={13} className={`shrink-0 ${goal.status === 'paused' ? 'text-ink-faint' : 'text-accent'}`} />
+            </RowIconSlot>
+            <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-soft">{cleanGoalObjective(goal.objective)}</span>
             <Tip content={goal.status === 'paused' ? t('mcGoalResume') : t('mcGoalPause')}>
               <button
                 onClick={(e) => {
@@ -541,7 +548,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
             </Tip>
           </div>
           {goal.tokenBudget != null && goal.tokenBudget > 0 && (
-            <div className="mt-1 flex items-center gap-1.5">
+            <div className="flex items-center gap-2 pl-[22px]">
               <span className="h-1 min-w-0 flex-1 overflow-hidden rounded-full bg-line">
                 <span
                   className="block h-full rounded-full bg-accent transition-[width] duration-500"

@@ -117,17 +117,36 @@ describe('resolveUsageGroup — 渠道 + 家族', () => {
     expect(sonus[2]!.label).toBe('qoder/Sonus');
   });
 
-  it('嵌套网关：deepseek-official/wb/deepseek-flash 与 wb/g: 同组且同 label', () => {
-    // 2026-10-30 实测：同一 WorkBuddy 模型两种 relay 形态；旧实现 family fallback
-    // 得到 `wb/deepseek-flash`（另一个 key），导致同 label 两行、其中一行无费率。
-    const a = group('deepseek-official/wb/deepseek-flash', 'wb/deepseek-flash');
-    const b = group('deepseek-official/wb/g:deepseek-flash', 'deepseek-flash');
-    expect(a.key).toBe(b.key);
-    expect(a.label).toBe('wb/g:deepseek-flash');
-    expect(b.label).toBe('wb/g:deepseek-flash');
-    // 计费键也要能回退到裸名费率条目（否则合并行仍会带「—」/下限）。
+  it('嵌套网关：裸 wb 归国内站、wb/g: 归国际站（分行但都查得到费率）', () => {
+    // 2026-10-30 实测的同一物理模型两种 relay 形态。2026-11-11 起口径改为
+    // 「裸 wb = 国内站」（my-gateway 的模型名协议：无 realm 前缀默认 cn），故两者是
+    // 不同渠道、各占一行；仍须保证两行都查得到费率（旧实现裸名计费键
+    // `wb/deepseek-flash` 查不到价 → 该行显示「—」）。
+    const cn = group('deepseek-official/wb/deepseek-flash', 'wb/deepseek-flash');
+    const intl = group('deepseek-official/wb/g:deepseek-flash', 'deepseek-flash');
+    expect(cn.label).toBe('wb/cn:deepseek-flash');
+    expect(intl.label).toBe('wb/g:deepseek-flash');
+    expect(cn.key).not.toBe(intl.key);
+    // 渠道规则匹配显示名里**任意位置**的 `wb/` 段：嵌套裸名与顶层裸名同桶（同一国内站），
+    // 嵌套 `g:` 与顶层 `g:` 同桶（同一国际站），不会因嵌套多出一行。
+    expect(cn.key).toBe(group('wb/deepseek-flash', 'deepseek-flash').key);
+    expect(intl.key).toBe(group('wb/g:deepseek-flash', 'deepseek-flash').key);
     expect(findPricingWithGatewayFallback('wb/deepseek-flash', pricingTable())?.model).toBe('deepseek-flash');
     expect(findPricingWithGatewayFallback('deepseek-official/wb/deepseek-flash', pricingTable())?.model).toBe('deepseek-flash');
+  });
+
+  it('★ 裸 wb/… 归国内站（2026-11-11 报障：opencode 的 wb/kimi-k3.1-pro 被显示成 wb/g:）', () => {
+    // my-gateway 模型名协议：`g:`/`global:` → 国际；`cn:` → 国内；**无前缀默认国内**。
+    // opencode 配的 `wb/kimi-k3.1-pro` 是裸名 → 实际走 codebuddy.cn，展示名不得写成 wb/g:。
+    const bare = group('wb/kimi-k3.1-pro', 'kimi-k3.1-pro');
+    expect(bare.label).toBe('wb/cn:k3.1 pro');
+    const intl = group('wb/g:kimi-k3.1-pro', 'kimi-k3.1-pro');
+    expect(intl.label).toBe('wb/g:k3.1 pro');
+    expect(bare.key).not.toBe(intl.key);
+    // 冒号裸形 / workbuddy 裸形 / 显式 cn: 三者同口径（都是无 realm 或显式国内）。
+    expect(group('wb:kimi-k3.1-pro', 'kimi-k3.1-pro').key).toBe(bare.key);
+    expect(group('workbuddy/kimi-k3.1-pro', 'kimi-k3.1-pro').key).toBe(bare.key);
+    expect(group('wb/cn:kimi-k3.1-pro', 'kimi-k3.1-pro').key).toBe(bare.key);
   });
 
   it('label 全局唯一：同 label 必同 key（含空前缀渠道与 fallback）', () => {

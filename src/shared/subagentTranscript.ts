@@ -600,12 +600,12 @@ export function stripToolCallArgEcho(text: string): string {
 function legacyOmpToolCall(
   entry: SubagentTranscriptEntry,
 ): { toolName: string; text: string; toolKind?: string } | undefined {
-  if (entry.kind !== 'tool_call' || entry.toolName !== undefined || entry.toolKind !== undefined || !entry.input) {
+  if (entry.kind !== 'tool_call' || entry.toolName !== undefined || !entry.input) {
     return undefined;
   }
   const name = (entry.text ?? '').trim();
-  if (!/^[a-z][a-z0-9_]*$/.test(name)) return undefined;
-  const kind = ompToolKind(name);
+  if (!/^[a-zA-Z][a-zA-Z0-9_]*$/.test(name)) return undefined;
+  const kind = entry.toolKind ?? ompToolKind(name);
   if (kind === undefined || kind === 'task') return undefined;
   let args: unknown;
   try {
@@ -615,7 +615,7 @@ function legacyOmpToolCall(
   }
   if (!args || typeof args !== 'object' || Array.isArray(args)) return undefined;
   // 展示目标必须取得出来（命令/路径/pattern）：既保证还原有意义，也避免把
-  // 恰好同名的其它引擎条目误认成 omp（`i` 在**执行期 args 里会被引擎剥掉**，
+  // 恰好同名的其它引擎条目误认成 omp/dsh（`i` 在**执行期 args 里会被引擎剥掉**，
   // 落库实测 bash 只剩 command/cwd/pty/timeout，不能拿它当判据）。
   const target = ompToolTarget(name, args as Record<string, unknown>);
   if (target === undefined) return undefined;

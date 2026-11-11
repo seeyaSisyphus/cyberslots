@@ -26,6 +26,20 @@ describe('dshFileEdit · execute 命令原文', () => {
     const parts = dshToolCardParts('bash', 'git status --short', 'execute');
     expect(parts.content?.command).toBe('git status --short');
   });
+
+  it('JSON 入参提取真实展示目标 title（execute / read / search / fetch），避免卡标题退化为裸工具名', () => {
+    expect(dshToolCardParts('bash', JSON.stringify({ command: 'npm run typecheck' }), 'execute').title).toBe('npm run typecheck');
+    const readParts = dshToolCardParts('read', JSON.stringify({ file_path: '/repo/src/index.ts' }), 'read');
+    expect(readParts.title).toBe('/repo/src/index.ts');
+    expect(readParts.locations).toBeUndefined();
+    const globParts = dshToolCardParts('glob', JSON.stringify({ pattern: 'src/**/*.ts', path: '/repo' }), 'search');
+    expect(globParts.title).toBe('src/**/*.ts');
+    expect(globParts.locations).toBeUndefined();
+    const grepParts = dshToolCardParts('grep', JSON.stringify({ pattern: 'explainNpmFailure', path: 'src/main' }), 'search');
+    expect(grepParts.title).toBe('explainNpmFailure');
+    const fetchParts = dshToolCardParts('web_fetch', JSON.stringify({ url: 'https://example.com/docs' }), 'fetch');
+    expect(fetchParts.title).toBe('https://example.com/docs');
+  });
 });
 
 describe('dshFileEdit · apply_patch 路径提取', () => {

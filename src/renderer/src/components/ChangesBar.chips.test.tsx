@@ -10,7 +10,7 @@
 
 // @vitest-environment jsdom
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 
@@ -38,6 +38,15 @@ async function renderInto(node: JSX.Element): Promise<{ host: HTMLDivElement; ro
   const root = createRoot(host);
   await act(async () => root.render(node));
   return { host, root };
+}
+
+/** jsdom 无 preload 桥：窄桩只挂本组件真实会调的 sessionChangesList
+ *  （回 undefined 会让下游读 .length 崩掉）；新桥依赖缺失应显式红，
+ *  不用宽 Proxy 吞掉。 */
+function stubCyberslotsBridge(): void {
+  (window as unknown as { cyberslots: unknown }).cyberslots = {
+    sessionChangesList: vi.fn(async () => []),
+  };
 }
 
 async function cleanup(host: HTMLDivElement, root: ReturnType<typeof createRoot>): Promise<void> {
@@ -115,6 +124,7 @@ describe('变更面板中性标注 chip', () => {
   });
 
   it('文件变更行条的隐藏按钮是 EyeOff 而非 X（用户报障截图回归）', async () => {
+    stubCyberslotsBridge();
     const sessionId = 'test-session-changesbar-dismiss-icon';
     useChatStore.setState({
       sessions: [
@@ -132,7 +142,7 @@ describe('变更面板中性标注 chip', () => {
     });
 
     const { host, root } = await renderInto(
-      <ChangesBar sessionId={sessionId} entries={[entry({ path: 'src/a.ts', name: 'a.ts' })]} />,
+      <ChangesBar sessionId={sessionId} entries={[entry({ path: 'src/a.ts', name: 'a.ts' })]} dismissKey={'src/a.ts:4:1:1'} />,
     );
     try {
       const dismiss = host.querySelector('[data-rail-dismiss]');
@@ -146,7 +156,43 @@ describe('变更面板中性标注 chip', () => {
     }
   });
 
+  it('隐藏按钮以传入的 dismissKey 落库（所见清单与所落键同源，Composer 单实例口径）', async () => {
+    stubCyberslotsBridge();
+    const sessionId = 'test-session-changesbar-dismiss-key';
+    useChatStore.setState({
+      sessions: [
+        {
+          id: sessionId,
+          title: 'test',
+          cwd: '/tmp/test',
+          chatMode: 'work',
+          engine: 'opencode',
+          status: 'idle',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        } as unknown as SessionMeta,
+      ],
+    });
+
+    const entries = [entry({ path: 'src/a.ts', name: 'a.ts' })];
+    const dismissKey = 'src/a.ts:4:1:1@17:call-1:completed';
+    const { host, root } = await renderInto(
+      <ChangesBar sessionId={sessionId} entries={entries} dismissKey={dismissKey} />,
+    );
+    try {
+      const dismiss = host.querySelector('[data-rail-dismiss]') as HTMLButtonElement;
+      expect(dismiss).not.toBeNull();
+      dismiss.click();
+      // 落库键 = 父级传入的完整键（含编辑活动段），与渲染所用清单同快照。
+      await act(async () => {});
+      expect(useChatStore.getState().dismissedChanges[sessionId]).toBe(dismissKey);
+    } finally {
+      await cleanup(host, root);
+    }
+  });
+
   it('ChangesBar 行内顺序为 文件名 → chip → 统计，行容器可换行，accepted 行无 chip', async () => {
+    stubCyberslotsBridge();
     const sessionId = 'test-session-changesbar-chips';
     useChatStore.setState({
       sessions: [
@@ -167,7 +213,7 @@ describe('变更面板中性标注 chip', () => {
       entry({ path: 'src/a.ts', name: 'a.ts', externalModified: true, formatting: { adds: 3, dels: 2, only: false } }),
       entry({ path: 'src/b.ts', name: 'b.ts', status: 'accepted' }),
     ];
-    const { host, root } = await renderInto(<ChangesBar sessionId={sessionId} entries={entries} />);
+    const { host, root } = await renderInto(<ChangesBar sessionId={sessionId} entries={entries} dismissKey={'src/a.ts:4:1:1'} />);
     try {
       // 展开文件清单（内容本就挂载，点击用于覆盖真实交互路径）。
       const toggle = host.querySelector('[data-rail-header] button') as HTMLButtonElement;

@@ -41,6 +41,10 @@ interface FamilyRule {
  * 渠道规则（有序，首条命中）。**顺序是语义**：
  * - `wb/…` / `workbuddy/…` 必须排在 `deepseek-official/` 之前 ——
  *   `deepseek-official/wb/g:deepseek-flash` 实际是 WorkBuddy 国际（用户裁决）；
+ * - **裸 `wb/…`（无 `g:` / `global:` / `cn:` 分段）归国内站**：my-gateway 的模型名协议是
+ *   「无 realm 前缀 → 默认 cn」（`gateway/resolve_model`），实测日志里裸名请求
+ *   全部由 `realm=cn` 账号承接；旧实现把裸名兜底成国际，导致 opencode 的
+ *   `wb/kimi-k3.1-pro`（裸名 = 国内站）被显示成 `wb/g:` 冒充国际（2026-11-11 用户报障）；
  * - `qoder/` / `trae/` 等显式前缀排在 `cantus` 家族规则之前 —— `trae/cantus`
  *   归 trae，只有裸 `cantus`（无前缀）才落到 qoder；
  * - 裸 `deepseek-*` 与 `deepseek(-official)/deepseek-*` 同归 DS 官方；
@@ -51,8 +55,8 @@ const CHANNEL_RULES: readonly ChannelRule[] = [
   { field: 'display', re: /(?:^|\/)(?:workbuddy|wb):(?:g|global):/i, channel: 'workbuddy-intl' },
   { field: 'display', re: /(?:^|\/)(?:workbuddy|wb)\/cn:/i, channel: 'workbuddy-cn' },
   { field: 'display', re: /(?:^|\/)(?:workbuddy|wb):cn:/i, channel: 'workbuddy-cn' },
-  { field: 'display', re: /^wb:/i, channel: 'workbuddy-intl' },
-  { field: 'display', re: /(?:^|\/)wb\//i, channel: 'workbuddy-intl' },
+  { field: 'display', re: /^(?:workbuddy|wb):/i, channel: 'workbuddy-cn' },
+  { field: 'display', re: /(?:^|\/)(?:workbuddy|wb)\//i, channel: 'workbuddy-cn' },
   { field: 'display', re: /^qoder\//i, channel: 'qoder' },
   { field: 'display', re: /^trae\//i, channel: 'trae' },
   { field: 'display', re: /^google-antigravity[/:]/i, channel: 'antigravity' },
@@ -73,7 +77,10 @@ const FAMILY_RULES: readonly FamilyRule[] = [
 ];
 
 /** 渠道显示前缀（用户裁决：合并后显示 `qoder/cantus`、`kimi/k3.1 pro`；
- *  DS 官方本来就没有 provider 前缀 → 空串）。 */
+ *  DS 官方本来就没有 provider 前缀 → 空串）。
+ *
+ *  wb 两个域都带 realm 段：显式 `g:`/`global:` → `wb/g:`；`cn:` **以及裸名**
+ *  （无 realm 段，网关默认 cn）→ `wb/cn:`。 */
 const CHANNEL_PREFIX: Readonly<Record<string, string>> = {
   'workbuddy-intl': 'wb/g:',
   'workbuddy-cn': 'wb/cn:',

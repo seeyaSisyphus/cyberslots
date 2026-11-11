@@ -6514,9 +6514,7 @@ function toolSubject(name: string, input: Record<string, unknown>): string | und
     return view.items.length > 1 ? `${view.items.length} skill proposals` : view.items[0]!.name;
   }
   if (kind === 'execute') return str(input.command) ?? str(input.cmd);
-  const known = str(input.file_path) ?? str(input.path) ?? str(input.notebook_path) ?? str(input.pattern) ?? str(input.query) ?? str(input.url);
-  if (known) return known;
-  return undefined;
+  return str(input.pattern) ?? str(input.query) ?? str(input.file_path) ?? str(input.path) ?? str(input.notebook_path) ?? str(input.url);
 }
 
 /** 剥终端色码（命令原文可能带 ANSI 转义）。 */

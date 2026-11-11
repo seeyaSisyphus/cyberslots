@@ -77,7 +77,7 @@ import { effortLabel, fmtCostNative, fmtDurationShort, fmtElapsed as fmtDuration
 import { FileTypeIcon } from './FileTypeIcon';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
 import { changeStatCh, DiffStat } from './changeStats';
-import { changesCache } from './workspace/WorkspacePanel';
+import { changesCache } from './workspace/useChangedFiles';
 
 /** 图标映射已整体外移到叶子模块（契约 448/452，`UserDocumentChips` 共用同一真源）；
  *  这里保留 re-export 维持既有公开面（`race/RaceSetup` 仍从本模块取）。 */

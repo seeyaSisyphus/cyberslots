@@ -822,7 +822,20 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
               content: { ...(m.content ?? {}), bgFallbackSettled: true },
             };
           }
-          return m;
+          // 普通工具卡（非 task-like、非 background）同样必须留痕：回合已正常收尾却
+          // 仍停在 in_progress，唯一可能的成因就是引擎漏发终态帧（丢帧 / 适配器早退），
+          // 本应用**从此不再拥有**它的在途产出。这与加载期收敛（`historyRecovery`
+          // restart 语义：保留 running + 打 bgFallbackSettled）是同一条不变量，必须
+          // 同一口径 —— 两条路径只实现加载侧，就会出现「重启才自愈」的永久转圈：
+          //   · `hasUnsettledToolCards` 恒真 → `canSuspendAdapter` 永久 false
+          //   · 且它只在消息库**常驻**时才查、而 adapter 活着又让消息库永不淘汰
+          //     → 互锁：adapter 永不挂起 → 引擎忙闸恒 ≥1 → CLI 升级排队永不收口
+          //     （2026-11-10 事故：一张 `TowerPlan` 卡把 kimi 升级钉在队列 14h+）。
+          // 保留 running 而不是像中止那样标 canceled：引擎没报错，本应用无权替它下
+          // 「失败/取消」结论；迟到的真终态/产物到达时由 mergeToolContent 显式擦掉该标。
+          // 消费方是挂起/停机判据（`hasUnsettledToolCards`）；卡面说明行目前只在子代理
+          // 卡（TaskCard）渲染，普通卡保持原样。
+          return { ...m, content: { ...(m.content ?? {}), bgFallbackSettled: true } };
         }
         // 回合结束时仍未应答的授权/提问已无意义 — 标记取消，避免停止后弹层残留。
         if ((m.kind === 'permission' || m.kind === 'ask_user') && m.answeredOptionId === undefined) {

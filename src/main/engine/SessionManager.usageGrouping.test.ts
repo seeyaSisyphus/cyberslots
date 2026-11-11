@@ -169,25 +169,31 @@ describe('SessionManager 用量自动合并', () => {
     expect(stats.byModel[0]).toMatchObject({ model: 'no-such-model-xyz', unpriced: true, costPartial: false });
   });
 
-  it('嵌套网关同模型合并且有价（deepseek-official/wb/… vs wb/g:…）', () => {
-    // 2026-10-30 实测缺陷：`deepseek-official/wb/deepseek-flash` 的计费键剩
-    // `wb/deepseek-flash`，与 `deepseek-flash` 分成两个桶；前者查不到费率显示「—」，
-    // 且两桶 label 同为 `wb/g:deepseek-flash`（看起来像没合并）。
+  it('裸 wb 与 wb/g: 分属国内/国际两行（各有一价，不再混桶）', () => {
+    // 2026-10-30 实测的两种 relay 形态。2026-11-11 起口径改为「裸 wb = 国内站」
+    // （my-gateway 模型名协议：无 realm 前缀默认 cn），故两行不再合并；仍须各自查到费率
+    // （旧实现裸名计费键 `wb/deepseek-flash` 查不到价 → 该行显示「—」）。
     const { sm, setEnabled } = harness([
       row({ turnId: 1, model: 'wb/deepseek-flash', display: 'deepseek-official/wb/deepseek-flash', input: 100 }),
       row({ turnId: 2, model: 'deepseek-flash', display: 'deepseek-official/wb/g:deepseek-flash', input: 50 }),
     ]);
     setEnabled(true);
     const stats = statsOf(sm);
-    expect(stats.byModel).toHaveLength(1);
-    expect(stats.byModel[0]).toMatchObject({
-      model: 'wb/g:deepseek-flash',
-      requests: 2,
-      inputTokens: 150,
+    expect(stats.byModel).toHaveLength(2);
+    const byModel = Object.fromEntries(stats.byModel.map((m) => [m.model, m]));
+    expect(byModel['wb/cn:deepseek-flash']).toMatchObject({
+      requests: 1,
+      inputTokens: 100,
       unpriced: false,
       costPartial: false,
     });
-    expect(stats.byModel[0]!.costUsd).toBeGreaterThan(0);
+    expect(byModel['wb/g:deepseek-flash']).toMatchObject({
+      requests: 1,
+      inputTokens: 50,
+      unpriced: false,
+      costPartial: false,
+    });
+    expect(stats.byModel.every((m) => m.costUsd > 0)).toBe(true);
   });
 
   it('所有台账来源都保留原始渠道名，WB 与 DeepSeek 官方不混桶', async () => {

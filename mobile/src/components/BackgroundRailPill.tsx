@@ -31,7 +31,7 @@ import {
 import type { RemoteBackgroundTask, ToolCallStatus } from '../rpc/protocol';
 import { useT, type MobileMsgKey } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
-import { RAIL_KIND_CHIP, RailChevron, RailIconSlot, RailOrbitIcon, RailRow, RailRowButton, RailTrailSpacer } from './RailRow';
+import { RAIL_KIND_CHIP, RailChevron, RailIconSlot, RailRow, RailRowButton, RailTrailSpacer } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { haptics } from '../services/haptics';
 
@@ -337,9 +337,9 @@ export default function BackgroundRailPill({
 
   const rowBody = (
     <>
-      <RailOrbitIcon running={(countsOnly ? countsTotal : activeCount) > 0} className="text-accent">
+      <RailIconSlot className="text-accent">
         <Activity size={12} strokeWidth={2} />
-      </RailOrbitIcon>
+      </RailIconSlot>
       <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
         {t('bgRailTitle')}
       </span>

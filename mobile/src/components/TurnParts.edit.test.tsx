@@ -415,4 +415,57 @@ describe('TurnParts edit 工具渲染与长路径处理', () => {
     await act(async () => root.unmount());
     host.remove();
   });
+
+  it('ActivityGroup 与 ToolLine 渲染 matches 时紧贴目标显示 · N（无 ml-auto 右侧悬空）且裸工具名不重复', async () => {
+    const globMsg: ToolCallMsg = {
+      kind: 'tool_call',
+      id: 'tc-glob-1',
+      turnId: 1,
+      title: 'glob',
+      toolKind: 'search',
+      toolName: 'glob',
+      status: 'completed',
+      matches: 0,
+      createdAt: 1000,
+    };
+    const activeBashMsg: ToolCallMsg = {
+      kind: 'tool_call',
+      id: 'tc-bash-1',
+      turnId: 1,
+      title: 'bash',
+      toolKind: 'execute',
+      toolName: 'bash',
+      status: 'in_progress',
+      createdAt: 1001,
+    };
+    const groupItem: ToolGroupItem = {
+      type: 'tools',
+      id: 'grp-glob-1',
+      entries: [globMsg, activeBashMsg],
+    };
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <>
+          <ActivityGroup group={groupItem} />
+          <ToolLine msg={globMsg} />
+        </>,
+      );
+    });
+
+    expect(host.textContent).toContain('Globbed');
+    expect(host.textContent).not.toContain('Globbedglob');
+    expect(host.textContent).toContain('· 0');
+    const matchSpans = Array.from(host.querySelectorAll('span')).filter((s) => s.textContent === '· 0');
+    expect(matchSpans.length).toBe(2);
+    for (const span of matchSpans) {
+      expect(span.className).not.toContain('ml-auto');
+    }
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
 });

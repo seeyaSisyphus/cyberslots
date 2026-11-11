@@ -16,7 +16,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronLeft, ChevronRight, Infinity, X } from 'lucide-react';
 
 import { useT } from '../i18n';
-import { RailIconSlot, RailOrbitIcon, RailRowButton } from './RailRow';
+import { RailIconSlot, RailRowButton } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { useRemoteStore } from '../store/remoteStore';
 import type { WorkflowRailState } from '@shared/workflowRailState';
@@ -125,7 +125,6 @@ export default function WorkflowRailPill({
   // 状态语义只取共享访问器：本地再判 `paused/completed` 就会把 failed 归进「非运行非取消」
   // 桶，抽屉里显示成绿色「已完成」（与桌面 Rail 的 failed→转圈是同一类分叉）。
   const tone = workflowStatusTone(current.status);
-  const running = tone === 'running';
   // 进行中的工作流必须常驻（唯一实时态势信号）；终态/排队中才允许左滑隐藏。
   const dismissible = canDismissWorkflowRail(state);
   const signature = state.signature;
@@ -223,10 +222,10 @@ export default function WorkflowRailPill({
           ariaLabel="查看工作流全景"
           style={{ color: 'var(--ink-faint)' }}
         >
-          {/* 左侧 20px 居中图标槽：专属 Infinity 莫比乌斯环**恒在**；进行态只在外侧叠星芒环绕（契约 49）。 */}
-          <RailOrbitIcon running={running} attrs={{ 'data-workflow-rail-icon': '1' }}>
+          {/* 左侧 20px 居中图标槽：专属 Infinity 莫比乌斯环恒在（契约 49 纯净化：不叠公转星芒）。 */}
+          <RailIconSlot attrs={{ 'data-workflow-rail-icon': '1' }}>
             <Infinity size={13} strokeWidth={2.2} className={TONE_ICON_CLASS[tone]} />
-          </RailOrbitIcon>
+          </RailIconSlot>
 
           {/* 名字区：充足横向视口，超长自然截断 */}
           <span className="min-w-0 truncate font-medium" style={{ color: 'var(--ink)' }}>

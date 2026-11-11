@@ -181,6 +181,13 @@ const REPEAT_DENYLIST = [
   'isFenceOnlyText',
   // 可见性谓词 / 围栏检测（shared 单源化后禁止再抄）
   'changesSignature',
+  // 变更 Snooze 的编辑活动与关闭键（双端共用，禁止端内重写）
+  'changesEditActivity',
+  'changesDismissKey',
+  // 文件编辑工具谓词（关闭活动与桌面取数重取共用，禁止端内再抄正则）
+  'isEditTool',
+  // settle 补拉节奏常量（双端三处消费唯一真源，禁止端内再写第二份）
+  'CHANGES_SETTLE_DELAYS_MS',
   // 可见性谓词 / 围栏检测（shared 单源化后禁止再抄）
   'resolveVisibleChanges',
   // 可见性谓词 / 围栏检测（shared 单源化后禁止再抄）
