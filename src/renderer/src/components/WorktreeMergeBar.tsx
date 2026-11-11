@@ -18,7 +18,6 @@ import type { WorktreeMergePrecheck } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
-import { AgentOrbitRing } from './AgentOrbitRing';
 import { RailHeaderRow } from './railRow';
 
 export const BUSY_STATUSES = new Set(['running', 'awaiting', 'starting']);
@@ -98,19 +97,14 @@ export default function WorktreeMergeBar({
   state: WorktreeMergeBarState;
 }): JSX.Element {
   const t = useT();
-  const { busy, mergeInProgress, totalAhead } = state;
+  const { mergeInProgress, totalAhead } = state;
   const open = (): void => useChatStore.getState().openWorktreeMerge(sessionId);
   const label = mergeInProgress ? t('worktreeBarConflict') : t('worktreeBarPending', { n: totalAhead });
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
       <RailHeaderRow
-        icon={
-          <>
-            <GitMerge size={13} className={mergeInProgress ? 'text-warn' : undefined} />
-            {busy && <AgentOrbitRing size={24} radius={10} starSizes={[1.9, 1.5, 1.2]} strokeWidth={0.55} dashArray="1 2" />}
-          </>
-        }
+        icon={<GitMerge size={13} className={mergeInProgress ? 'text-warn' : undefined} />}
         iconClassName="relative"
         iconTone={mergeInProgress ? 'text-warn' : 'text-ink-faint'}
         title={label}

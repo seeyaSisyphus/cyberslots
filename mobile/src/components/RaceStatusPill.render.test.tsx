@@ -106,11 +106,11 @@ describe('MobileRaceStatusPill · Rail 行条行星 Loading 与排版重构测�
     expect(text).toContain('双规划');
     expect(text).not.toContain('赛马 · ');
 
-    // 3. 赛马图标带有引力星轨圆环（r="14"）与 .engine-orbit-ring 公转群
+    // 3. 契约 49 纯净化：赛马图标纯净常驻，不带引力星轨圆环与 .engine-orbit-ring 公转群
     const orbit = container.querySelector('circle[r="14"]');
-    expect(orbit).not.toBeNull();
+    expect(orbit).toBeNull();
     const orbitGroup = container.querySelector('.engine-orbit-ring');
-    expect(orbitGroup).not.toBeNull();
+    expect(orbitGroup).toBeNull();
 
     // 4. 主行内无独立 7x7 状态小圆点
     const dots = Array.from(container.querySelectorAll('span')).filter(

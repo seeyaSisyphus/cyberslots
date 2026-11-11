@@ -164,12 +164,12 @@ describe('WorkflowRailPill', () => {
       }));
     });
 
-    // 左侧图标位：类别图标 ∞ 必须保留，星芒环绕叠在它外侧（契约 49：进行态不得覆盖类别图标）
+    // 左侧图标位：类别图标 ∞ 必须保留，纯净化不叠星芒（契约 49 纯净化：进行态不得覆盖类别图标，且无公转星轨）
     const iconSlot = host.querySelector('[data-workflow-rail-icon]');
     expect(iconSlot, '左侧图标槽必须存在').not.toBeNull();
-    expect(iconSlot?.querySelector('svg path:not(.brand-sparkle)'), '进行态必须仍能看到 ∞ 工作流字形').not.toBeNull();
-    expect(iconSlot?.querySelector('.engine-orbit-ring'), '进行态必须有外侧星轨').not.toBeNull();
-    expect(iconSlot?.querySelectorAll('.brand-sparkle').length, '三颗公转星芒').toBe(3);
+    expect(iconSlot?.querySelector('svg'), '进行态必须仍能看到 ∞ 工作流字形').not.toBeNull();
+    expect(iconSlot?.querySelector('.engine-orbit-ring'), '契约 49 纯净化：进行态绝无外侧星轨').toBeNull();
+    expect(iconSlot?.querySelectorAll('.brand-sparkle').length, '契约 49 纯净化：绝无公转星芒').toBe(0);
 
     // 右侧计数区：仅展示 3/7 进度文本，严禁重复渲染第二个 BrandSpinner（契约 273）
     const countArea = host.querySelector('[data-workflow-rail-count]');

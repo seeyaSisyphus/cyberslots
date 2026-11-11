@@ -108,17 +108,28 @@ export function registryViolations(files: Record<string, string>): string[] {
 }
 
 /**
- * ⑥ 类别图标不被 loading 覆盖（契约 49 修订）：有类别图标的行条，进行态必须用
- * 「图标 + 外侧星芒环绕」（手机 `RailOrbitIcon` / 桌面 `AgentOrbitRing`），
- * 严禁再把类别图标整颗换成 spinner。
+ * ⑥ 类别图标不被 loading 覆盖且纯净化（契约 49 方案 A）：
+ * 1. 类别图标安静常驻，严禁在进行态用三元把类别图标整颗换成 spinner；
+ * 2. 行条 Header 处绝不外叠公转星轨（AgentOrbitRing / PlanetOrbit / RailOrbitIcon），彻底消除动态光污染。
  */
-export function orbitIconViolations(files: Record<string, string>, symbol: string): string[] {
+export function orbitIconViolations(files: Record<string, string>, _symbol?: string): string[] {
   const bad: string[] = [];
   for (const [file, src] of Object.entries(files)) {
     const code = stripComments(src);
-    if (!code.includes(`<${symbol}`)) bad.push(`${file}: 未接 ${symbol}（进行态会覆盖类别图标）`);
     if (code.includes('<RailIconSlot') && /\?\s*<BrandSpinner/.test(code)) {
       bad.push(`${file}: 仍在用三元把类别图标换成 BrandSpinner`);
+    }
+    if (
+      code.includes('<RailHeaderRow') &&
+      /icon=\{\s*<>\s*[^}]*<AgentOrbitRing/s.test(code)
+    ) {
+      bad.push(`${file}: RailHeaderRow 图标槽违规外叠 AgentOrbitRing`);
+    }
+    if (code.includes('<RailOrbitIcon')) {
+      bad.push(`${file}: 违规使用已废弃的 RailOrbitIcon`);
+    }
+    if (file.includes('RaceStatusPill') && code.includes('<PlanetOrbit')) {
+      bad.push(`${file}: 赛马行条图标违规叠加 PlanetOrbit`);
     }
   }
   return bad;
@@ -172,10 +183,19 @@ describe('rails.conformance · 移动端行条壳与顶线单一真源（契约 
       }).length,
     ).toBeGreaterThan(0);
     expect(
-      orbitIconViolations(
-        { 'mobile/src/components/BadPill.tsx': 'const a = running ? <BrandSpinner size={12} /> : <Infinity />;' },
-        'RailOrbitIcon',
-      ).length,
+      orbitIconViolations({
+        'mobile/src/components/BadPill.tsx': '<RailIconSlot>{running ? <BrandSpinner size={12} /> : <Infinity />}</RailIconSlot>',
+      }).length,
+    ).toBeGreaterThan(0);
+    expect(
+      orbitIconViolations({
+        'mobile/src/components/BadPill2.tsx': '<RailOrbitIcon running><Activity /></RailOrbitIcon>',
+      }).length,
+    ).toBeGreaterThan(0);
+    expect(
+      orbitIconViolations({
+        'src/renderer/src/components/BadRail.tsx': '<RailHeaderRow icon={<><Activity /><AgentOrbitRing /></>} />',
+      }).length,
     ).toBeGreaterThan(0);
   });
 });
@@ -224,24 +244,16 @@ describe('rails.conformance · 两端行条栈注册表（契约 80 / 492）', (
     ]);
   });
 
-  it('类别图标永不被 loading 覆盖：手机走 RailOrbitIcon、桌面走 AgentOrbitRing（契约 49）', () => {
+  it('类别图标永不被 loading 覆盖且纯净化不叠星轨（契约 49 方案 A）', () => {
     expect(
-      orbitIconViolations(
-        {
-          'mobile/src/components/WorkflowRailPill.tsx': read('mobile/src/components/WorkflowRailPill.tsx'),
-          'mobile/src/components/BackgroundRailPill.tsx': read('mobile/src/components/BackgroundRailPill.tsx'),
-        },
-        'RailOrbitIcon',
-      ),
-    ).toEqual([]);
-    expect(
-      orbitIconViolations(
-        {
-          'src/renderer/src/components/WorkflowRail.tsx': read('src/renderer/src/components/WorkflowRail.tsx'),
-          'src/renderer/src/components/BackgroundRail.tsx': read('src/renderer/src/components/BackgroundRail.tsx'),
-        },
-        'AgentOrbitRing',
-      ),
+      orbitIconViolations({
+        'mobile/src/components/WorkflowRailPill.tsx': read('mobile/src/components/WorkflowRailPill.tsx'),
+        'mobile/src/components/BackgroundRailPill.tsx': read('mobile/src/components/BackgroundRailPill.tsx'),
+        'src/renderer/src/components/WorkflowRail.tsx': read('src/renderer/src/components/WorkflowRail.tsx'),
+        'src/renderer/src/components/BackgroundRail.tsx': read('src/renderer/src/components/BackgroundRail.tsx'),
+        'src/renderer/src/components/WorktreeMergeBar.tsx': read('src/renderer/src/components/WorktreeMergeBar.tsx'),
+        'mobile/src/components/RaceStatusPill.tsx': read('mobile/src/components/RaceStatusPill.tsx'),
+      }),
     ).toEqual([]);
   });
 
@@ -626,12 +638,11 @@ describe('rails.conformance · 桌面行条五槽同轴（契约 256 / 441 / 542
     ).toEqual([]);
   });
 
-  it('桌面类别图标同样不被 loading 覆盖（WorktreeMergeBar 星轨，契约 49）', () => {
+  it('桌面类别图标同样纯净化不叠星轨（WorktreeMergeBar，契约 49 方案 A）', () => {
     expect(
-      orbitIconViolations(
-        { 'src/renderer/src/components/WorktreeMergeBar.tsx': read('src/renderer/src/components/WorktreeMergeBar.tsx') },
-        'AgentOrbitRing',
-      ),
+      orbitIconViolations({
+        'src/renderer/src/components/WorktreeMergeBar.tsx': read('src/renderer/src/components/WorktreeMergeBar.tsx'),
+      }),
     ).toEqual([]);
   });
 });

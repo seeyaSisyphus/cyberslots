@@ -88,7 +88,7 @@ describe('mobile RailRow 行条壳', () => {
     expect(withLine!.tagName).toBe('DIV');
   });
 
-  it('进行态：类别图标本体保留，星芒环绕只叠在外侧（不得用 spinner 顶掉图标）', async () => {
+  it('进行态：类别图标本体保留，且纯净不叠公转星芒（契约 49 纯净化）', async () => {
     const idle = await mount(
       <RailOrbitIcon>
         <svg data-testid="category-glyph">
@@ -106,15 +106,10 @@ describe('mobile RailRow 行条壳', () => {
         </svg>
       </RailOrbitIcon>,
     );
-    // 类别图标仍在（不被 loading 覆盖），且图标路径不带星芒类名
+    // 类别图标仍在（不被 loading 覆盖），且无公转星芒
     expect(running.querySelector('[data-testid="category-glyph"]')).not.toBeNull();
-    expect(running.querySelector('svg path:not(.brand-sparkle)')).not.toBeNull();
-    // 外侧星轨与三颗公转星芒在场
-    expect(running.querySelector('.engine-orbit-ring')).not.toBeNull();
-    expect(running.querySelectorAll('.brand-sparkle').length).toBe(3);
-    // 星轨盒 28px（20px 插槽 + 两侧 -inset-1），与插槽同心
-    const ring = running.querySelector('.engine-orbit-ring')?.closest('svg') as SVGElement;
-    expect(ring.getAttribute('width')).toBe('28');
+    expect(running.querySelector('.engine-orbit-ring')).toBeNull();
+    expect(running.querySelectorAll('.brand-sparkle').length).toBe(0);
   });
 
   it('图标槽 20px 定宽，微箭头收起向右 / 展开 rotate-90（契约 49）', async () => {

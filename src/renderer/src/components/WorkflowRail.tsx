@@ -140,14 +140,7 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
       {/* 隐藏槽恒定占位（契约 441）：进行中的工作流不可关（`dismissible === false`），
           但 32px 槽位仍必须留着，否则整条行条的右缘比同类行条向外凸出 20px。 */}
       <RailHeaderRow
-        icon={
-          <>
-            <Infinity size={13} strokeWidth={2.2} className={TONE_ICON_CLASS[railTone]} />
-            {railTone === 'running' && (
-              <AgentOrbitRing size={24} radius={10} starSizes={[1.9, 1.5, 1.2]} strokeWidth={0.55} dashArray="1 2" />
-            )}
-          </>
-        }
+        icon={<Infinity size={13} strokeWidth={2.2} className={TONE_ICON_CLASS[railTone]} />}
         iconClassName="relative"
         iconAttrs={{ 'data-workflow-rail-icon': '1' }}
         title={currentWorkflow.name}

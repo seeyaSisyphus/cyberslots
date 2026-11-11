@@ -26,8 +26,6 @@
 import type { CSSProperties, ReactNode } from 'react';
 import { ChevronRight } from 'lucide-react';
 
-import { AgentOrbitRing } from './AgentOrbitRing';
-
 /** 行条单向顶线（40% 淡线）：全仓唯一来源，禁止在调用点内联同一串 color-mix。 */
 export const RAIL_TOP_LINE = '1px solid color-mix(in srgb, var(--line) 40%, transparent)';
 
@@ -172,23 +170,19 @@ export function RailChevron({ expanded = false, className = '' }: { expanded?: b
 
 /** 行条类别图标的「进行态」叠层几何：比 20px 插槽略大一圈、但不侵入相邻文字列
  *  （半径 12 + 星芒 2.2 = 14.2 < 16 —— 插槽半宽 10 + gap 6）。 */
-const RAIL_ORBIT = { size: 28, radius: 12, starSizes: [2.2, 1.8, 1.4] as [number, number, number], strokeWidth: 0.6 };
-
 /**
- * 行条左缘类别图标 + 进行态的外侧星芒环绕。
+ * 行条左缘类别图标插槽。
  *
- * **类别图标永不被 loading 覆盖**：旧实现用 `BrandSpinner` 顶掉类别图标（工作流 ∞ /
- * 后台任务雷达 / 待办清单），一眼看上去只剩一个转圈，反而认不出「这是哪类行条」。
- * 统一为：图标本体恒在，进行态在其**外侧**叠加 `AgentOrbitRing` 星轨与三颗公转星芒
- * —— 与赛马行条（马 + 行星公转）、子代理卡头（字形 + 星轨）同一视觉语言（契约 49）。
+ * @deprecated 契约 49 纯净化：TopRails 行条全员回归纯净类别图标，执行态不再叠加公转星芒。
+ * 请直接使用 `<RailIconSlot>`。本组件保留作为向后兼容包装。
  */
 export function RailOrbitIcon({
-  running = false,
+  running: _running = false,
   attrs,
   className = '',
   children,
 }: {
-  /** 进行态：只叠星芒环绕，不替换 children。 */
+  /** 进行态：纯净化后不再叠加星芒环绕。 */
   running?: boolean;
   attrs?: Record<`data-${string}`, string>;
   className?: string;
@@ -196,17 +190,8 @@ export function RailOrbitIcon({
   children: ReactNode;
 }): JSX.Element {
   return (
-    /* 20px 插槽自身即定位枢轴：`absolute -inset-1` → 28px 星轨盒，与 SVG 边长同心。 */
-    <RailIconSlot attrs={attrs} className={`relative ${className}`}>
+    <RailIconSlot attrs={attrs} className={className}>
       {children}
-      {running && (
-        <AgentOrbitRing
-          size={RAIL_ORBIT.size}
-          radius={RAIL_ORBIT.radius}
-          starSizes={RAIL_ORBIT.starSizes}
-          strokeWidth={RAIL_ORBIT.strokeWidth}
-        />
-      )}
     </RailIconSlot>
   );
 }

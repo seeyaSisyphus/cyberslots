@@ -25,7 +25,6 @@ import { deriveBackgroundTasks, isGenericBackgroundTask } from '@shared/backgrou
 import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
-import { AgentOrbitRing } from './AgentOrbitRing';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { RailHeaderRow, RailHint, RailLeadIcon, RailMetrics, RailRow, RailTrail } from './railRow';
 
@@ -194,15 +193,7 @@ export function BackgroundRail({
   return (
     <div className="border-b border-line bg-bg-panel/60">
       <RailHeaderRow
-        icon={
-          <>
-            {/* 类别图标恒在；进行态只在外侧叠星芒环绕（契约 49：loading 不得覆盖类别图标）。 */}
-            <Activity size={13} strokeWidth={2} />
-            {runningCount > 0 && (
-              <AgentOrbitRing size={24} radius={10} starSizes={[1.9, 1.5, 1.2]} strokeWidth={0.55} dashArray="1 2" />
-            )}
-          </>
-        }
+        icon={<Activity size={13} strokeWidth={2} />}
         iconTone="text-accent"
         iconClassName="relative"
         title={t('bgRailTitle')}

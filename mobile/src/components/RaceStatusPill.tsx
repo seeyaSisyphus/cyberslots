@@ -13,7 +13,6 @@ import { useRemoteStore } from '../store/remoteStore';
 import { EngineIcon } from './EngineIcon';
 import { RailChevron, RailIconSlot, RailRow, RailRowButton, RailShell } from './RailRow';
 import { BrandSpinner } from './BrandSpinner';
-import { PlanetOrbit } from './PlanetOrbit';
 import RaceArtifactSheet from './RaceArtifactSheet';
 import type { OpenLocalFile } from './MobileMdLink';
 import { haptics } from '../services/haptics';
@@ -367,9 +366,9 @@ export const MOBILE_ROLE_SHORT_KEYS: Record<RemoteRaceRole, MobileMsgKey> = {
 
 const EMPTY_RACES: RemoteRaceGroup[] = [];
 
-/** 赛马图标圆片（运行态挂载行星引力星轨公转绕转动效，无独立状态圆点） */
+/** 赛马图标圆片（契约 49 纯净化：类别图标安静常驻，不叠公转星轨） */
 function RaceHorseOrbitIcon({
-  running,
+  running: _running,
   tone,
   interrupted,
 }: {
@@ -380,9 +379,7 @@ function RaceHorseOrbitIcon({
   return (
     <span className="relative flex h-6 w-6 shrink-0 items-center justify-center" aria-hidden>
       <span className="text-[12px] leading-none select-none">🏇</span>
-      {running ? (
-        <PlanetOrbit targetSize={24} orbitRadius={14} />
-      ) : tone === 'error' ? (
+      {tone === 'error' ? (
         <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-err ring-1 ring-bg-panel" />
       ) : interrupted ? (
         <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-warn ring-1 ring-bg-panel" />

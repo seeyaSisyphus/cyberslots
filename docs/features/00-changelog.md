@@ -1,5 +1,25 @@
 # 更新记录
 
+> 🆕 **2026-11-11 追加（引擎 CLI 升级排队永不收口：回合收尾收敛补齐 + 忙闸判据解耦 + 排队留痕 —— 陈旧工具卡不再钉死升级 · 忙闸只认真在途 · 入队/复查带挡路明细，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 同日条目）**：用户截图反馈引擎设置页 kimi 一直「排队中（2.5.0 → 2.5.2）」、提示「该引擎有对话正在执行」，但当时没有任何 kimi 对话在跑。主进程实测定位到挡路者是一条**已归档、idle** 的 kimi 会话：唯一为真的守卫是「消息库里有未终态工具卡」——17:22:55 的 `TowerPlan` 卡永远 `in_progress`（引擎只发 started、从未发 result 帧），所属回合 17:31 正常 `end_turn`，其后又跑完 69 个回合。
+> - **① 同一不变量双实现（加载期有、实时期无）** —— 加载期 `recoverInterruptedMessages` 给「回合已收尾、卡无终态」打 `bgFallbackSettled`；实时折叠 `messageFold` 的 `turn.ended` 兜底只处理中止 / `content.background` / task-like，普通卡 `return m` 原样保留 ⇒ `hasUnsettledToolCards` 恒真 ⇒ `canSuspendAdapter` 永久 false ⇒ adapter 永不挂起，且与「adapter 活着 → 消息库常驻」互锁，只有重启能自愈。
+> - **② 升级忙闸错用「能否挂起」判据** —— `engineCliUpdateBlockers` 复用 `engineBusySessions`，与契约 336「与在途回合互斥」不符；陈旧卡 / sidechat·赛马角色策略 / paused goal 可终身成立 ⇒ 队列永久钉死，30s 复查零留痕、`requestedAt` 无人读、UI 文案失真。
+> - **③ 收口** —— 折叠补齐（普通未终态卡保留 running + 打 `bgFallbackSettled`，迟到真终态由 `mergeToolContent` 擦标）；新 `cliUpdateBusyGate.ts` 纯函数忙闸只认真在途（starting / running / awaiting / turn-open / 投递 / steer / undo / active goal / 后台任务三源），`engineBusySessions` 保留给共享 server 换代；入队日志带 `blockedBy`（id/状态/原因，≤8 条，不含标题），复查仍忙首次 + 每 10 分钟留痕（`waitedMs`/`rechecks`）。
+> - **关键文件**：`src/shared/messageFold.ts`、`src/main/engine/cliUpdateBusyGate.ts`、`src/main/engine/{engineCliUpdate,SessionManager}.ts`、`src/main/ipc.ts`、`src/shared/messageFold.test.ts`、`src/main/engine/{SessionManager.cliUpdateBlockers,engineCliUpdate}.test.ts`。
+> - **验证** —— 定向 6 套件 **277 例全绿**（新增 10 例）；两条语义锚点均实测可失败（改回旧实现即各 2 例转红）；`tsc` node/mobile/tests 0 错误（web 门禁停在 `arch-budget` 的并行会话在途文件，按契约 359 点名归属）；`scope:check` 通过；按契约 417 **未跑全量**。**待用户实测**：重启装新包后点 kimi 升级应直接进入「升级中」，不再「排队中」。
+> - **行为口诀**：**「死卡不再挡升级，忙闸只认在途活；排队留痕说清谁，复查限频不刷屏」**。
+>
+> 最后更新：2026-11-11（**引擎 CLI 升级排队永不收口** —— 回合收尾收敛补齐 · 忙闸与挂起判据解耦 · 排队/复查留痕 · 定向 277 例绿，待用户实测）
+
+> 🆕 **2026-11-11 追加（输入框上方 TopRails 全员去行星公转星芒 · 契约 49 纯净化收口 —— 剥离后台任务/工作流/合流/赛马进行态动态星轨 · 消除长任务动态光污染与晃动 · 类别图标纯净常驻与走针定态心跳，功能设计与视觉体验收口，详见 [index.md](index.md) 与 [04-features/04-04-composer.md](04-features/04-04-composer.md) 同日条目）**：用户截图反馈输入框上方行条堆叠时存在多重动态 loading（后台任务转圈、底部输入中提示、发送区自转），质疑「有必要放 loading 效果吗」。核对确认属**功能设计与视觉体验收口**：此前为防止 loading 覆盖类别图标，在长驻在途行条（后台任务、工作流、合流条、赛马）左侧类别图标外侧叠加了行星引力公转星芒（`AgentOrbitRing` / `PlanetOrbit`）；但在真实长任务（持续数十分钟至数小时）执行期，持续旋转的星轨造成严重视觉疲劳、注意力拉扯与动态光污染，且行条本身已有实时跳动的秒数走针（如 `1m 2s`）及文字状态（如“目标进行中”），额外叠加公转星轨属于信息冗余。
+> - **① 移动端行条纯净化** —— `BackgroundRailPill`（后台任务）与 `WorkflowRailPill`（工作流）彻底移除 `RailOrbitIcon`，左侧类别图标直接接入纯净的 `<RailIconSlot>`；`RaceStatusPill`（赛马）剥离 `RaceHorseOrbitIcon` 内部的 `<PlanetOrbit>`，赛马图标纯净常驻；`RailRow.tsx` 将 `RailOrbitIcon` 标记废弃并重定向回透传纯净插槽，消除移动端持续合成重绘开销。
+> - **② 桌面端行条纯净化** —— `BackgroundRail.tsx`（后台任务）、`WorkflowRail.tsx`（工作流）、`WorktreeMergeBar.tsx`（合流条）主行 `RailHeaderRow` 统一移除 `icon` 槽内叠加的 `<AgentOrbitRing>`，全员回归静态中性类别图标，与待办（`ListTodo`）、目标（`Target`）、文件变更（`FileDiff`）保持统一的视觉安静语言。
+> - **③ 契约与双向门禁升级（契约 49 方案 A）** —— 修订 `docs/agents/mobile.md` 契约 49，明确全体行条统一保持纯净类别图标，进行态绝不在外侧叠加公转星轨；`test/conformance/rails.conformance.test.ts` 升级为双向门禁：既阻断「用 BrandSpinner 顶掉类别图标」的旧缺陷，又硬性拦截「在行条 Header 违规外叠公转星轨」，并同步更新各端行条定向断言。
+> - **关键文件**：`mobile/src/components/{BackgroundRailPill,WorkflowRailPill,RaceStatusPill,RailRow}.tsx`、`src/renderer/src/components/{BackgroundRail,WorkflowRail,WorktreeMergeBar}.tsx`、`test/conformance/rails.conformance.test.ts`、`docs/agents/mobile.md`、`docs/agents/INDEX.md`。
+> - **验证** —— 定向回归 8 套件 **93 例全绿**；`tsc` node / web / mobile / tests 四配置零错误；`agents-md check` 通过（518 条契约）；`scope:check` 检查通过。按契约 417 **未跑全量**。**待用户实测**：手机端与桌面端在长任务（后台任务/工作流/赛马）执行中查看输入框上方 TopRails，确认各行条左侧类别图标安静常驻、无任何小星旋转公转，右侧走针跳动正常，视觉沉静清爽。
+> - **行为口诀**：**「图标居中不公转，走针跳动即心跳；沉静中性去光污，行条纯净视线好」**。
+>
+> 最后更新：2026-11-11（**TopRails 全员去行星公转星芒 · 契约 49 纯净化** —— 剥离后台任务/工作流/合流/赛马进行态星轨 · 纯净类别图标常驻 · 消除长任务动态光污染 · 定向 93 例全绿，待用户实测）
+>
 > 🆕 **2026-11-11 追加（双端外部受管产物文档应用内只读预览与写隔离 —— 引擎受管产物白名单 · 敏感凭据/密钥严格拦截 · Markdown 兄弟相对链接重写 · 跨端 fs.resolve 与写盘隔离，功能设计遗漏收口，详见 [index.md](index.md) 与 [04-features/04-348-external-engine-artifact-in-app-readonly-preview.md](04-features/04-348-external-engine-artifact-in-app-readonly-preview.md) 同日条目）**：用户反映 AI 引擎生成的文档（如 `.claude/plans`、`antigravity/.../brain`、`.codex`、`scratch` 等）位于项目工作区外部导致应用内无法预览，同时明确确认安全红线：外部文档严禁开放在线编辑，仅工作区文件树内文件允许编辑。
 > - **① 受管目录白名单与凭据黑名单（契约 545）** —— `extractEngineArtifactRoot` 强制折叠 `.`/`..` 杜绝路径穿越伪装（POSIX 混反斜杠一律拒）；放行引擎 dot 目录（`.gemini`、`.claude`、`.codex`、`.kimi-code`、`.omp`、`.opencode`、`.pi`、`.qoder`、`.dsh` 等）及系统受管目录（`scratch`、`browser-payloads`、`slot-*` 账号槽、`remote-uploads` 等）；严格黑名单拦截敏感凭据与配置文件（OAuth Token、`auth.json`、`credentials`、`config.toml`、`settings.json`、`*.key`、`*.pem`、`.env.*` 等）。
 > - **② 跨端读写闸门彻底解耦** —— 桌面主进程 `resolveSessionWorkspaceFile` 对受管产物真实存在文件放行，其余返回 null；移动端中继 RPC 新增 `resolveSessionReadFs` 与 `resolveRemoteSessionPath`，只读入口（`fs.resolve`、`fs.read`、`fs.exists`、`fs.gitBase`、`fileAttachments`）放行（区外产物 `fs.gitBase` 短路为空状态）；写盘（`fs.write`）、编辑态全量读（`fs.read({ full: true })`）与目录树遍历（`fs.tree`）坚决锁死工作区根，区外一律抛 `path_outside_workspace`。
