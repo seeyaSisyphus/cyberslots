@@ -366,7 +366,8 @@ node scripts/engine-wire-diff.mjs --old <baselineDir> --new <candidateDir> --cla
 - **覆盖总表已进 CI 静态 lane**：`engine-scenario-coverage:check`（`--check --fail-on-drift`：
   表必须与磁盘一致 + 漂移为 0）与 `engine-scenario-coverage:selftest`（临时夹具树证明
   状态判定、n/a 优先次序、过期检测都成立）成对注册在 `scripts/run-gates.mjs` 的 ci-static。
-  `--fail-on-legacy` 没进 CI（当前 legacy=5），需要零容忍时可手工跑。
+  `--fail-on-legacy` 没进 CI（当前 legacy=4），需要零容忍时可手工跑；发布前另用
+  `--check --fail-on-blocked`（环境阻塞未清零即红，输出带 unblock 检查单）。
   **n/a 与 blocked 行自带 `reason`**（读表即可知道为什么录不了，不必翻 gaps JSON）；
   blocked 行还带 `unblock` **解锁检查单**（可照抄的命令，测试要求必须含 `node scripts/`；
   n/a 是机制不可录，不许有 unblock）。`coverageSummary()` 已抽到

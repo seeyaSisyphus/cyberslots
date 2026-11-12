@@ -379,6 +379,13 @@ if (invokedDirectly && argv.includes('--selftest')) {
   if (argv.includes('--fail-on-legacy') && (current.summary.legacy ?? 0) > 0) {
     strictFailures.push(`legacy=${current.summary.legacy}`);
   }
+  // 发布前档：环境阻塞未清零时不许发版（每条 blocked 都带着 unblock 检查单）。
+  if (argv.includes('--fail-on-blocked') && (current.summary.blocked ?? 0) > 0) {
+    const cells = (current.rows ?? [])
+      .filter((row) => row.status === 'blocked')
+      .map((row) => `${row.engine}/${row.scenario}`);
+    strictFailures.push(`blocked=${current.summary.blocked}（${cells.join(', ')}）`);
+  }
   if (strictFailures.length > 0) {
     console.error(`[engine-scenario-coverage] 严格档未通过：${strictFailures.join(' / ')}`);
     process.exit(1);
@@ -387,7 +394,7 @@ if (invokedDirectly && argv.includes('--selftest')) {
   process.stdout.write(stable(buildCoverage()));
 } else {
   console.log(
-    'usage: node scripts/engine-scenario-coverage.mjs [--write | --check [--fail-on-drift] [--fail-on-legacy] | --json | --selftest]\n' +
+    'usage: node scripts/engine-scenario-coverage.mjs [--write | --check [--fail-on-drift] [--fail-on-legacy] [--fail-on-blocked] | --json | --selftest]\n' +
       '  覆盖状态：covered=要求且有 recorded / extra=基线外真机语料 / missing=要求但缺夹具 / ' +
       'planned=已登记待录（架构上不可录的也在此）/ legacy=只读旧夹具',
   );

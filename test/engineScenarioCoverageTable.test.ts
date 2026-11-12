@@ -131,6 +131,14 @@ describe('引擎×场景 覆盖总表', () => {
     const legacy = spawnSync(process.execPath, [SCRIPT, '--check', '--fail-on-legacy'], { encoding: 'utf8' });
     expect(legacy.status, '--fail-on-legacy 在存在 legacy 夹具时必须非零').toBe(1);
     expect(legacy.stderr).toContain('严格档未通过');
+    // 发布前档：当前 qoder/basic-turn 是环境阻塞，`--fail-on-blocked` 必须红并点名格子。
+    const blocked = spawnSync(process.execPath, [SCRIPT, '--check', '--fail-on-blocked'], {
+      encoding: 'utf8',
+    });
+    expect(blocked.status, '--fail-on-blocked 在存在环境阻塞时必须非零').toBe(1);
+    expect(blocked.stderr).toContain('blocked=');
+    expect(blocked.stderr).toContain('qoder/basic-turn');
+
     // 反向：普通 check 不受影响。
     const plain = spawnSync(process.execPath, [SCRIPT, '--check'], { encoding: 'utf8' });
     expect(plain.status, `普通 --check 不应失败：${plain.stderr}`).toBe(0);
