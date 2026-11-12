@@ -74,7 +74,10 @@ export function sweepNetFiles(now = Date.now()): void {
   try {
     for (const name of readdirSync(REC_NET_ROOT)) {
       const path = join(REC_NET_ROOT, name);
-      if (now - statSync(path).mtimeMs > REC_NET_TTL_MS) rmSync(path, { force: true });
+      // 明细既可能是单文件（net-*.har.json），也可能是 mkdtemp 建的目录；只用
+      // {force} 删目录会抛 EISDIR 并被外层 catch 吞掉 —— 整轮清理就此中止，
+      // 排在其后的过期文件永不回收（2026-11-12 实测：/tmp 残留旧目录后用例必红）。
+      if (now - statSync(path).mtimeMs > REC_NET_TTL_MS) rmSync(path, { recursive: true, force: true });
     }
   } catch { /* 目录不存在 / 占用：下次再清 */ }
 }
