@@ -1655,6 +1655,10 @@ export interface MobileTranslations {
   antigravityCopyFailed: string;
   antigravityAutoSwitch: string;
   antigravityAutoSwitchHint: string;
+  antigravitySingleAccountTitle: string;
+  antigravitySingleAccountHint: string;
+  antigravityDefaultAccount: string;
+  antigravityAccountRestrictedSingle: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;

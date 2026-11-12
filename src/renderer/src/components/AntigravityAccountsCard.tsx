@@ -1,7 +1,14 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, RefreshCw } from 'lucide-react';
 
-import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId, AntigravityAccountView } from '@shared/antigravity';
+import {
+  antigravityAccountRowActions,
+  antigravityMultiAccountSupported,
+  antigravityVisibleAccounts,
+  type AntigravityAccountPoolSnapshot,
+  type AntigravityAccountSlotId,
+  type AntigravityAccountView,
+} from '@shared/antigravity';
 
 import { useT } from '../i18n';
 import { copyText } from '../lib/clipboard';
@@ -11,7 +18,11 @@ import { SettingGroup } from './SettingRow';
 
 type AuthDrafts = Partial<Record<AntigravityAccountSlotId, string>>;
 
-export function AntigravityAccountsCard(): JSX.Element {
+export function AntigravityAccountsCard({
+  onPoolChange,
+}: {
+  onPoolChange?: (pool: AntigravityAccountPoolSnapshot | undefined) => void;
+} = {}): JSX.Element {
   const t = useT();
   const [pool, setPool] = useState<AntigravityAccountPoolSnapshot>();
   const [busy, setBusy] = useState<string>();
@@ -20,6 +31,16 @@ export function AntigravityAccountsCard(): JSX.Element {
   const [logoutSlot, setLogoutSlot] = useState<AntigravityAccountSlotId>();
   const [authDrafts, setAuthDrafts] = useState<AuthDrafts>({});
   const api = window.cyberslots;
+  const onPoolChangeRef = useRef(onPoolChange);
+  onPoolChangeRef.current = onPoolChange;
+
+  useEffect(() => {
+    onPoolChangeRef.current?.(pool);
+  }, [pool]);
+
+  useEffect(() => () => {
+    onPoolChangeRef.current?.(undefined);
+  }, []);
 
   const refresh = useCallback(async (force: boolean): Promise<void> => {
     setBusy('refresh');
@@ -104,11 +125,14 @@ export function AntigravityAccountsCard(): JSX.Element {
     void perform(`login-${slot}`, () => api.antigravityAccountLogin(slot));
   };
 
+  const multiAccount = antigravityMultiAccountSupported(pool);
+  const visibleAccounts = antigravityVisibleAccounts(pool);
+
   const statusLabel = (account: AntigravityAccountView): string => {
     switch (account.status) {
       case 'ready': return t('antigravityAccountReady');
       case 'auth-required': return t('antigravityAccountAuthRequired');
-      case 'restricted': return t('antigravityAccountRestricted');
+      case 'restricted': return t(multiAccount ? 'antigravityAccountRestricted' : 'antigravityAccountRestrictedSingle');
       case 'unverified': return t('antigravityAccountUnverified');
       case 'error': return account.error ?? t('antigravityAccountError');
       default: return account.email ? t('antigravityAccountVerifying') : pool?.refreshing ? t('quotaLoading') : t('antigravityAccountUnknown');
@@ -119,8 +143,8 @@ export function AntigravityAccountsCard(): JSX.Element {
     <div className="mt-3">
       <div className="mb-2 flex items-center justify-between gap-3">
         <div>
-          <div className="text-[11px] font-medium text-ink-faint">{t('antigravityAccountsTitle')}</div>
-          <div className="mt-0.5 text-[10px] leading-4 text-ink-faint">{t('antigravityAccountsHint')}</div>
+          <div className="text-[11px] font-medium text-ink-faint">{t(multiAccount ? 'antigravityAccountsTitle' : 'antigravitySingleAccountTitle')}</div>
+          <div className="mt-0.5 text-[10px] leading-4 text-ink-faint">{t(multiAccount ? 'antigravityAccountsHint' : 'antigravitySingleAccountHint')}</div>
         </div>
         <button
           type="button"
@@ -133,61 +157,62 @@ export function AntigravityAccountsCard(): JSX.Element {
         </button>
       </div>
       {error && <div role="alert" className="mb-2 text-[11px] text-err">{error}</div>}
-      <SettingGroup>
-        {(pool?.accounts ?? []).map((account) => {
-          const active = pool?.activeSlot === account.slot;
-          const login = account.login;
-          const configured = account.configured ?? account.status === 'ready';
-          const needsLogin = account.slot === 1 ? account.status !== 'ready' : !configured || account.status === 'auth-required';
-          const loginReady = login?.status === 'ready';
-          const showLogin = !loginReady && (loginSlot === account.slot || login !== undefined);
-          const authorizationUrl = login?.authorizationUrl;
-          const authInput = authDrafts[account.slot] ?? '';
-          return (
-            <div key={account.slot} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 px-4 py-2.5">
-              <div className="min-w-0">
-                <div className="truncate text-[12px] font-medium">
-                  {account.email ?? t('antigravityAccountN', { n: account.slot })}
-                  <span className="ml-1.5 font-normal text-ink-faint">· {t(account.isolated ? 'antigravityIsolatedProfile' : 'antigravityDefaultProfile')}</span>
+      {visibleAccounts.length > 0 && (
+        <SettingGroup>
+          {visibleAccounts.map((account) => {
+            const { active, configured, needsLogin, showSelect, showAuthAction } = antigravityAccountRowActions(account, pool?.activeSlot, multiAccount);
+            const login = account.login;
+            const loginReady = login?.status === 'ready';
+            const showLogin = !loginReady && (loginSlot === account.slot || login !== undefined);
+            const authorizationUrl = login?.authorizationUrl;
+            const authInput = authDrafts[account.slot] ?? '';
+            return (
+              <div key={account.slot} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1.5 px-4 py-2.5">
+                <div className="min-w-0">
+                  <div className="truncate text-[12px] font-medium">
+                    {account.email ?? t(multiAccount ? 'antigravityAccountN' : 'antigravityDefaultAccount', { n: account.slot })}
+                    <span className="ml-1.5 font-normal text-ink-faint">· {t(account.isolated ? 'antigravityIsolatedProfile' : 'antigravityDefaultProfile')}</span>
+                  </div>
+                  <div className={`mt-0.5 text-[10px] leading-4 ${account.status === 'restricted' || account.status === 'error' ? 'text-err' : 'text-ink-faint'}`}>
+                    {multiAccount && account.email ? `${t('antigravityAccountN', { n: account.slot })} · ` : ''}
+                    {statusLabel(account)}
+                  </div>
                 </div>
-                <div className={`mt-0.5 text-[10px] leading-4 ${account.status === 'restricted' || account.status === 'error' ? 'text-err' : 'text-ink-faint'}`}>
-                  {account.email ? `${t('antigravityAccountN', { n: account.slot })} · ` : ''}
-                  {statusLabel(account)}
-                </div>
-              </div>
-              <div className="grid w-[196px] shrink-0 grid-cols-[minmax(0,1fr)_56px] items-center gap-1">
-                {configured && !needsLogin ? (
-                  <button
-                    type="button"
-                    disabled={busy !== undefined || account.status === 'unverified' || active}
-                    onClick={() => void perform(`select-${account.slot}`, () => api.antigravityAccountSelect(account.slot))}
-                    className={`flex h-7 min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 text-[11px] transition active:scale-[0.98] enabled:hover:bg-bg-hover ${active ? 'text-accent disabled:opacity-100' : 'text-ink-soft disabled:opacity-40'}`}
-                  >
-                    {active && <Check size={11} strokeWidth={2.5} className="shrink-0 text-accent" />}
-                    {t(active ? 'antigravityAccountCurrent' : 'antigravityUseAccount')}
-                  </button>
-                ) : <span />}
-                {(account.slot !== 1 || needsLogin) && (configured && !needsLogin ? (
-                  <button
-                    type="button"
-                    disabled={busy !== undefined || account.status === 'unverified'}
-                    onClick={() => setLogoutSlot(account.slot)}
-                    className="flex h-7 items-center justify-center whitespace-nowrap rounded-md px-1.5 text-[11px] text-err transition active:scale-[0.98] enabled:hover:bg-err/10 disabled:opacity-40"
-                  >
-                    {t('antigravityLogout')}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={busy !== undefined || account.status === 'unverified'}
-                    onClick={() => startLogin(account.slot)}
-                    className="flex h-7 items-center justify-center whitespace-nowrap rounded-md px-1.5 text-[11px] text-accent transition active:scale-[0.98] enabled:hover:bg-accent/10 disabled:opacity-40"
-                  >
-                    {busy === `login-${account.slot}` ? <BrandSpinner size={11} color="var(--accent)" /> : t('antigravityLogin')}
-                  </button>
-                ))}
-              </div>
-              {logoutSlot === account.slot && (
+                {(showSelect || showAuthAction) && (
+                  <div className={multiAccount ? 'grid w-[196px] shrink-0 grid-cols-[minmax(0,1fr)_56px] items-center gap-1' : 'flex shrink-0 items-center justify-end'}>
+                    {showSelect ? (
+                      <button
+                        type="button"
+                        disabled={busy !== undefined || account.status === 'unverified' || active}
+                        onClick={() => void perform(`select-${account.slot}`, () => api.antigravityAccountSelect(account.slot))}
+                        className={`flex h-7 min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-md px-2 text-[11px] transition active:scale-[0.98] enabled:hover:bg-bg-hover ${active ? 'text-accent disabled:opacity-100' : 'text-ink-soft disabled:opacity-40'}`}
+                      >
+                        {active && <Check size={11} strokeWidth={2.5} className="shrink-0 text-accent" />}
+                        {t(active ? 'antigravityAccountCurrent' : 'antigravityUseAccount')}
+                      </button>
+                    ) : multiAccount ? <span /> : null}
+                    {showAuthAction && (multiAccount && configured && !needsLogin ? (
+                      <button
+                        type="button"
+                        disabled={busy !== undefined || account.status === 'unverified'}
+                        onClick={() => setLogoutSlot(account.slot)}
+                        className="flex h-7 items-center justify-center whitespace-nowrap rounded-md px-1.5 text-[11px] text-err transition active:scale-[0.98] enabled:hover:bg-err/10 disabled:opacity-40"
+                      >
+                        {t('antigravityLogout')}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busy !== undefined || account.status === 'unverified'}
+                        onClick={() => startLogin(account.slot)}
+                        className="flex h-7 items-center justify-center whitespace-nowrap rounded-md px-1.5 text-[11px] text-accent transition active:scale-[0.98] enabled:hover:bg-accent/10 disabled:opacity-40"
+                      >
+                        {busy === `login-${account.slot}` ? <BrandSpinner size={11} color="var(--accent)" /> : t('antigravityLogin')}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {multiAccount && logoutSlot === account.slot && (
                 <div className="col-span-2 mt-1.5 rounded-lg border border-line/70 bg-bg-input/50 p-2">
                   <div className="text-[10px] leading-4 text-ink-faint">{t('antigravityLogoutConfirmBody')}</div>
                   <div className="mt-1.5 flex items-center gap-1.5">
@@ -239,7 +264,8 @@ export function AntigravityAccountsCard(): JSX.Element {
             </div>
           );
         })}
-      </SettingGroup>
+        </SettingGroup>
+      )}
       {!pool && !error && <div className="py-3 text-[11px] text-ink-faint"><BrandSpinner size={12} color="var(--accent)" /></div>}
     </div>
   );

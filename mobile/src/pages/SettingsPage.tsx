@@ -31,7 +31,11 @@ import {
 
 import { BrandSpinner } from '../components/BrandSpinner';
 import { AntigravityAccounts } from '../components/settings/AntigravityAccounts';
-import { antigravityAccountPoolSupported } from '@shared/antigravity';
+import {
+  antigravityAccountPoolSupported,
+  antigravityMultiAccountSupported,
+  type AntigravityAccountPoolSnapshot,
+} from '@shared/antigravity';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EngineIcon } from '../components/EngineIcon';
 import { PushDeviceManager } from '../components/PushDeviceManager';
@@ -721,6 +725,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   const [catalogRetry, setCatalogRetry] = useState(0);
   /** 模型展示管理抽屉（opencode / omp 专属）。 */
   const [visibilityOpen, setVisibilityOpen] = useState(false);
+  const [antigravityPool, setAntigravityPool] = useState<AntigravityAccountPoolSnapshot>();
   const commit = (patch: PublicSettingsPatch): void => {
     if (settings) useRemoteStore.setState({ settings: applyPublicSettingsPatch(settings, patch) });
     void updateSettings(patch);
@@ -1276,17 +1281,21 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                         />
                       </SettingRow>
                     )}
-                    {antigravityAccountPoolSupported(selectedEngine) && (
-                      <SettingRow label={t('antigravityAutoSwitch')} hint={t('antigravityAutoSwitchHint')}>
-                        <Toggle checked={settings.antigravityAutoSwitch === true} onChange={(checked) => commit({ antigravityAutoSwitch: checked })} />
-                      </SettingRow>
-                    )}
                   </SettingGroup>
                 </>
               )}
             </Section>
+            {antigravityAccountPoolSupported(selectedEngine) && antigravityMultiAccountSupported(antigravityPool) && (
+              <div className="mt-4">
+                <SettingGroup>
+                  <SettingRow label={t('antigravityAutoSwitch')} hint={t('antigravityAutoSwitchHint')}>
+                    <Toggle checked={settings.antigravityAutoSwitch === true} onChange={(checked) => commit({ antigravityAutoSwitch: checked })} />
+                  </SettingRow>
+                </SettingGroup>
+              </div>
+            )}
             {antigravityAccountPoolSupported(selectedEngine) && (
-              <AntigravityAccounts />
+              <AntigravityAccounts onPoolChange={setAntigravityPool} />
             )}
 
             {/* 模型展示管理（opencode / omp）：**独立 Section**，不塞进上面 engineDefaults 的

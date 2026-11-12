@@ -27,6 +27,10 @@ export const zh = {
   antigravityLogoutConfirmBody: "退出后将删除该槽位的登录凭据并清除额度缓存；使用该账号的现有会话将无法继续，需重新登录。确定退出吗？",
   antigravityCopied: "登录 URL 已复制，请到浏览器打开",
   antigravityCopyFailed: "复制失败，请手动选择 URL 复制",
+  antigravitySingleAccountTitle: "当前账号",
+  antigravitySingleAccountHint: "当前系统下 agy 共用系统凭据，仅支持默认账号，暂不支持多账号与自动切号；多账号隔离目前仅在 Linux 启用。详细额度请在「用量」页查看。",
+  antigravityDefaultAccount: "默认账号",
+  antigravityAccountRestrictedSingle: "账号受限，请检查账号状态或重新登录",
 } as const;
 
 export const en = {
@@ -58,4 +62,8 @@ export const en = {
   antigravityLogoutConfirmBody: "This removes the slot's credentials and cached quota. Existing chats using this account cannot continue until you sign in again. Continue?",
   antigravityCopied: "Sign-in URL copied; open it in a browser",
   antigravityCopyFailed: "Copy failed; select and copy the URL manually",
+  antigravitySingleAccountTitle: "Account",
+  antigravitySingleAccountHint: "On this OS, agy shares system credentials, so only the default account is supported and multi-account failover is unavailable (currently Linux-only). See Usage for quota details.",
+  antigravityDefaultAccount: "Default account",
+  antigravityAccountRestrictedSingle: "Account restricted; check account or sign in again",
 } as const;

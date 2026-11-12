@@ -1613,4 +1613,8 @@ export const zh: MobileTranslations = {
   antigravityCopyFailed: '复制失败，请手动复制',
   antigravityAutoSwitch: '额度耗尽自动切号（风险自担）',
   antigravityAutoSwitchHint: '仅在硬错误与 /usage 同时坐实后按备用顺序切换；不用于并发加速。自动轮换账号可能违反 Google 条款，请确认理解封号风险。',
+  antigravitySingleAccountTitle: '当前账号',
+  antigravitySingleAccountHint: '当前系统下 agy 共用系统凭据，仅支持默认账号，暂不支持多账号与自动切号；详细额度见「用量」页。',
+  antigravityDefaultAccount: '默认账号',
+  antigravityAccountRestrictedSingle: '账号受限，请检查账号状态或重新登录',
 };

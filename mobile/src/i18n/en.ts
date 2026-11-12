@@ -1615,4 +1615,8 @@ export const en: MobileTranslations = {
   antigravityCopyFailed: 'Copy failed; copy the URL manually',
   antigravityAutoSwitch: 'Auto-switch accounts on quota exhaustion (at your own risk)',
   antigravityAutoSwitchHint: 'Switches only after both a hard error and /usage confirm exhaustion, in standby order; never for concurrency. Automated account rotation may violate Google terms — enable only if you accept the suspension risk.',
+  antigravitySingleAccountTitle: 'Account',
+  antigravitySingleAccountHint: 'This host OS shares credentials for agy and supports only the default account; multi-account switching is unavailable. Quota details live on the Usage tab.',
+  antigravityDefaultAccount: 'Default account',
+  antigravityAccountRestrictedSingle: 'Account restricted; check account or sign in again',
 };

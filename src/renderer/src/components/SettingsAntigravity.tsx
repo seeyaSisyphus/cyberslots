@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 
+import { antigravityMultiAccountSupported, type AntigravityAccountPoolSnapshot } from '@shared/antigravity';
 import type { EngineConfigsSnapshot } from '@shared/types';
 
 import { useT } from '../i18n';
@@ -27,6 +28,8 @@ export function AntigravityConfigCard({
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [pool, setPool] = useState<AntigravityAccountPoolSnapshot>();
+  const multiAccount = antigravityMultiAccountSupported(pool);
   useEffect(() => setCliDraft(cliPath), [cliPath]);
   useEffect(() => {
     setCatalogLoading(true);
@@ -92,14 +95,16 @@ export function AntigravityConfigCard({
             {catalogLoading ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={12} />}
           </button>
         </SettingRow>
-        <SettingRow
-          label={t('antigravityAutoSwitch')}
-          hint={t('antigravityAutoSwitchHint')}
-        >
-          <Toggle checked={autoSwitch} onChange={(checked) => void saveSettings({ antigravityAutoSwitch: checked })} />
-        </SettingRow>
+        {multiAccount && (
+          <SettingRow
+            label={t('antigravityAutoSwitch')}
+            hint={t('antigravityAutoSwitchHint')}
+          >
+            <Toggle checked={autoSwitch} onChange={(checked) => void saveSettings({ antigravityAutoSwitch: checked })} />
+          </SettingRow>
+        )}
       </SettingGroup>
-      <AntigravityAccountsCard />
+      <AntigravityAccountsCard onPoolChange={setPool} />
     </div>
   );
 }
