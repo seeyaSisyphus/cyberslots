@@ -17,7 +17,7 @@ import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
-import { antigravityAccountPoolToOmpQuota, type AntigravityAccountPoolSnapshot } from '@shared/antigravity';
+import { antigravityAccountPoolToOmpQuota, antigravityVisibleAccounts, type AntigravityAccountPoolSnapshot } from '@shared/antigravity';
 import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { formatTrendTickLabel, sameDay } from '@shared/dates';
 import { engineDisplayLabel, filterKnownEngineIds } from '@shared/types';
@@ -371,17 +371,21 @@ export default function UsageStatsTab(): JSX.Element {
       return dir * ((av as number) - (bv as number));
     });
   }, [data?.byModel, sort, lang]);
+  const antigravitySlotLabel = (slot: number): string =>
+    antigravityPool?.multiAccountSupported === false ? t('antigravityDefaultAccount') : t('antigravityAccountN', { n: slot });
   const antigravityQuota = useMemo(
     () =>
       antigravityPool
         ? antigravityAccountPoolToOmpQuota(antigravityPool, {
-            slotLabel: (slot) => t('antigravityAccountN', { n: slot }),
+            slotLabel: (slot) => (antigravityPool.multiAccountSupported === false ? t('antigravityDefaultAccount') : t('antigravityAccountN', { n: slot })),
           })
         : undefined,
     [antigravityPool, t],
   );
   // 有真实 quota 的账号才出卡；初次失败且没有快照时仍给一张带错误信息的卡，而不是静默消失。
-  const antigravityAccountErrors = antigravityPool?.accounts.filter((account) => account.error && (account.status === 'error' || account.quota !== undefined)) ?? [];
+  const antigravityAccountErrors = antigravityVisibleAccounts(antigravityPool).filter(
+    (account) => account.error && (account.status === 'error' || account.quota !== undefined),
+  );
   const showAntigravity = (antigravityQuota?.accounts.length ?? 0) > 0 || antigravityError !== undefined || antigravityAccountErrors.length > 0;
   const chipCls = (on: boolean): React.CSSProperties => ({
     border: `1px solid ${on ? 'var(--accent)' : 'var(--line)'}`,
@@ -631,7 +635,7 @@ export default function UsageStatsTab(): JSX.Element {
               )}
               {antigravityAccountErrors.length > 0 && (
                 <div role="alert" className="mb-2 text-[11px]" style={{ color: 'var(--err)' }}>
-                  {antigravityAccountErrors.map((account) => `${t('antigravityAccountN', { n: account.slot })} · ${account.error}`).join('；')}
+                  {antigravityAccountErrors.map((account) => `${antigravitySlotLabel(account.slot)} · ${account.error}`).join('；')}
                 </div>
               )}
               {antigravityQuota && antigravityQuota.accounts.length > 0 && (

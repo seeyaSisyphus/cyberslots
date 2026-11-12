@@ -33,7 +33,7 @@ import {
   Zap,
 } from 'lucide-react';
 
-import { antigravityAccountPoolToOmpQuota } from '@shared/antigravity';
+import { antigravityAccountPoolToOmpQuota, antigravityVisibleAccounts } from '@shared/antigravity';
 import { formatTrendTickLabel, hourLabel, sameDay, two } from '@shared/dates';
 import type { EngineId, ModelUsageRow, OffpeakTimezone, PricingTier, UsageBucket, UsageStatsResult } from '@shared/types';
 import { windowToDisplay } from '@shared/offpeakWindow';
@@ -184,12 +184,16 @@ export default function UsageView(): JSX.Element | null {
   const freshInput = Math.max(0, (totals?.inputTokens ?? 0) - (totals?.cachedTokens ?? 0));
   const hitRate = totals && totals.inputTokens > 0 ? totals.cachedTokens / totals.inputTokens : 0;
   const hitPercent = Math.max(0, Math.min(100, hitRate * 100));
+  const antigravitySlotLabel = (slot: number): string =>
+    antigravityPool?.multiAccountSupported === false ? t('antigravityDefaultAccount') : t('antigravityAccountN', { n: slot });
   const antigravityQuota = antigravityPool
     ? antigravityAccountPoolToOmpQuota(antigravityPool, {
-        slotLabel: (slot) => t('antigravityAccountN', { n: slot }),
+        slotLabel: antigravitySlotLabel,
       })
     : undefined;
-  const antigravityAccountErrors = antigravityPool?.accounts.filter((account) => account.error && (account.status === 'error' || account.quota !== undefined)) ?? [];
+  const antigravityAccountErrors = antigravityVisibleAccounts(antigravityPool).filter(
+    (account) => account.error && (account.status === 'error' || account.quota !== undefined),
+  );
   const showAntigravity = (antigravityQuota?.accounts.length ?? 0) > 0 || antigravityError !== undefined || antigravityAccountErrors.length > 0;
 
   const rangeLabel =
@@ -391,7 +395,7 @@ export default function UsageView(): JSX.Element | null {
               )}
               {antigravityAccountErrors.length > 0 && (
                 <div role="alert" className="mb-2 text-[11px] text-err">
-                  {antigravityAccountErrors.map((account) => `${t('antigravityAccountN', { n: account.slot })} · ${account.error}`).join('；')}
+                  {antigravityAccountErrors.map((account) => `${antigravitySlotLabel(account.slot)} · ${account.error}`).join('；')}
                 </div>
               )}
               {antigravityQuota && antigravityQuota.accounts.length > 0 && (
