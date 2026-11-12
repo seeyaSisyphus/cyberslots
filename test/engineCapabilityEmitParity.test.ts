@@ -91,7 +91,14 @@ const EMIT_EVIDENCE: Record<string, RegExp> = {
  * 只读适配器外壳会把已接线的能力误报成缺席（且不是靠放宽正则掩盖）。
  */
 const EVIDENCE_EXTRA_FILES: Partial<Record<ParityEngine, readonly string[]>> = {
-  antigravity: ['src/main/engine/antigravity/antigravityAcp.ts'],
+  // 发射点/消费点随重构抽到叶子模块时，证据面必须跟随真实实现，否则「已接线」
+  // 会被误报成缺席：
+  //   · antigravityAcp.ts —— 任务书捕获；
+  //   · antigravityToolViews.ts —— 整单回包 elicitationAnswersOf（自由文本回收点）。
+  antigravity: [
+    'src/main/engine/antigravity/antigravityAcp.ts',
+    'src/main/engine/antigravity/antigravityToolViews.ts',
+  ],
 };
 
 const readSrc = (engine: ParityEngine): string =>
@@ -259,7 +266,8 @@ const PI_RAW_NOTE_CONSUME = /noteHasText\s*\?\s*rawNote\s*(?::|[,);\]}]|$)/m;
  *  `custom: note`（note **原值**落账） + `elicitationValue(…, answer.custom)`
  *  （整单回包从账推导）。`\b` 防止 `custom: noteText` 冒充（那是别的引擎形态）。 */
 const AG_CUSTOM_NOTE_ASSIGN = /custom:\s*note\b/;
-const AG_CUSTOM_NOTE_CONSUME = /elicitationValue\([^)\n]*answer\.custom/;
+const AG_CUSTOM_NOTE_CONSUME =
+  /elicitationValue\([\s\S]{0,200}?answer\.selected[\s\S]{0,120}?answer\.custom\s*,?\s*\)/;
 
 /** 「真的读了 note」的合并判据（引擎级逐格对账与反例自检共用）。 */
 const consumesFreeText = (src: string): boolean =>

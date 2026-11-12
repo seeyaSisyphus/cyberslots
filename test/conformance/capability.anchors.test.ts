@@ -377,9 +377,10 @@ describe('锚点 · codex', () => {
     internals.lastTurnUsage = undefined;
     internals.turnApiCalls = 0;
     internals.turnDone = () => undefined;
+    // 帧归属：实现只把「本回合帧」计入基线（turnId 与 activeCodexTurnId 相等，
+    // 或帧不带 turnId）。锚点不伪造私有回合 id，故用无 turnId 的形态。
     as.onNotification('thread/tokenUsage/updated', {
       threadId: 'thread-1',
-      turnId: 't1',
       tokenUsage: { total: { inputTokens: 12_000, cachedInputTokens: 1000, outputTokens: 1200 }, last: { inputTokens: 3000, cachedInputTokens: 0, outputTokens: 300, totalTokens: 3300 }, modelContextWindow: 200000 },
     });
     expect(adapter.snapshotInFlightUsage()).not.toBeNull();
