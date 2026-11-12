@@ -24,6 +24,7 @@ import type { KapServerHost } from './KapServerHost';
 import { KapTranscriptStore } from './kapTranscriptStore';
 import { KapSubagentHistory } from './kapSubagentHistory';
 import { KapTranscriptCatchup } from './kapCommon';
+import type { QuestionFlowController } from '../lifecycle/questionFlowController';
 
 type Json = Record<string, unknown>;
 
@@ -3429,12 +3430,12 @@ describe('KimiKapAdapter KapApiError / 40931 退避', () => {
     const { adapter, as, events } = makeRetryAdapter();
     const internals = as as RetryInternals & {
       pendingApprovals: Set<string>;
-      questionSteps: Map<string, unknown>;
-      questionFlows: Map<string, unknown>;
+      questions: QuestionFlowController<unknown>;
     };
+    const flow = { qid: 'q-1', items: [{}], answers: {} };
     internals.pendingApprovals.add('ap-1');
-    internals.questionSteps.set('q-1#0', {});
-    internals.questionFlows.set('q-1', {});
+    internals.questions.beginFlow('q-1', flow);
+    internals.questions.openStep('q-1#0', 'q-1', flow, 0, { options: [] });
 
     as.onWsMessage({
       type: 'event.session.deleted',
@@ -3449,8 +3450,8 @@ describe('KimiKapAdapter KapApiError / 40931 退避', () => {
     expect(resolved).toEqual(expect.arrayContaining(['ap-1', 'q-1#0']));
     expect(events.some((e) => e.type === 'goal.update' && e.goal === null)).toBe(true);
     expect(internals.pendingApprovals.size).toBe(0);
-    expect(internals.questionSteps.size).toBe(0);
-    expect(internals.questionFlows.size).toBe(0);
+    expect(internals.questions.pendingCount()).toBe(0);
+    expect(internals.questions.flowCount).toBe(0);
     await adapter.dispose();
   });
 });

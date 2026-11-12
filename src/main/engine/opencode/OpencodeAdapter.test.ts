@@ -42,6 +42,8 @@ type AdapterInternals = {
   toolTitles: Map<string, string>;
   /** 回合收尾（清账断言；需先设置 turnDone）。 */
   finishTurn: (stopReason: string) => void;
+  /** Form/question lifecycle controller (disposal cleanup assertions). */
+  questions: { flowCount: number; pendingCount: () => number };
 };
 
 const hostStub = {
@@ -829,8 +831,8 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
     (a.adapter as unknown as { sessionID: string }).sessionID = S;
     a.as.onSse(created('frm_d', [qField(0, '第一问', [{ value: 'a', label: 'A' }])]));
     await a.adapter.dispose();
-    expect((a.adapter as unknown as { formFlows: Map<string, unknown> }).formFlows.size).toBe(0);
-    expect((a.adapter as unknown as { formSteps: Map<string, unknown> }).formSteps.size).toBe(0);
+    expect(a.as.questions.flowCount).toBe(0);
+    expect(a.as.questions.pendingCount()).toBe(0);
   });
 
   it('★ 提交被拒（400 Unknown form field）→ 显性报错 + **不发 resolved**（卡片留待重试）', async () => {

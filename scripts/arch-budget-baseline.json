@@ -56,9 +56,9 @@
       "bytes": 415454
     },
     "src/main/engine/codex/CodexAdapter.ts": {
-      "branches": 729,
-      "statements": 1603,
-      "bytes": 203374
+      "branches": 666,
+      "statements": 1477,
+      "bytes": 190313
     },
     "src/main/engine/dsh/DshAdapter.ts": {
       "branches": 664,
@@ -71,9 +71,9 @@
       "bytes": 117646
     },
     "src/main/engine/kimi/KimiKapAdapter.ts": {
-      "branches": 733,
-      "statements": 1649,
-      "bytes": 195767
+      "branches": 695,
+      "statements": 1571,
+      "bytes": 184901
     },
     "src/main/engine/omp/OmpAdapter.ts": {
       "branches": 1309,
@@ -81,9 +81,9 @@
       "bytes": 266723
     },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
-      "branches": 727,
-      "statements": 1703,
-      "bytes": 198624
+      "branches": 705,
+      "statements": 1670,
+      "bytes": 195193
     },
     "src/main/remote/remoteService.ts": {
       "branches": 488,
@@ -7475,6 +7475,54 @@
         "bytes": 0
       },
       "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/codex/CodexAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 729,
+        "statements": 1603,
+        "bytes": 203374
+      },
+      "to": {
+        "branches": 666,
+        "statements": 1477,
+        "bytes": 190313
+      },
+      "reason": "实测下降：branches 729→666, statements 1603→1477, bytes 203374→190313"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 733,
+        "statements": 1649,
+        "bytes": 195767
+      },
+      "to": {
+        "branches": 695,
+        "statements": 1571,
+        "bytes": 184901
+      },
+      "reason": "实测下降：branches 733→695, statements 1649→1571, bytes 195767→184901"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 727,
+        "statements": 1703,
+        "bytes": 198624
+      },
+      "to": {
+        "branches": 705,
+        "statements": 1670,
+        "bytes": 195193
+      },
+      "reason": "实测下降：branches 727→705, statements 1703→1670, bytes 198624→195193"
     }
   ],
   "policyHistory": []

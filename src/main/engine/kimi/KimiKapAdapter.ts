@@ -31,7 +31,6 @@ import type {
   ToolCallContent,
   KimiCatalogModel,
 } from '@shared/types';
-import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import {
@@ -39,22 +38,12 @@ import {
   buildToolContent,
   syntheticCardId,
   type ToolCardFrame,
-  type ToolCardOpts,
-  type ToolUpsertEvent,
 } from '../toolCard';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { BackgroundLedger } from '../backgroundLedger';
 import { TurnUsageAccumulator } from '../turnUsage';
-import {
-  ToolCardRegistry,
-  type ToolCardPatch,
-  type ToolCardState,
-} from '../lifecycle/toolCardRegistry';
-import {
-  QuestionRegistry,
-  type QuestionOpenInput,
-  type QuestionSettleReason,
-} from '../lifecycle/questionRegistry';
+import { ToolCardController } from '../lifecycle/toolCardController';
+import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import { L } from '../../i18n';
 import { formatCompactionTitle } from '../compactionFormat';
 import { compatAudit } from '../compatAudit';
@@ -130,6 +119,7 @@ import {
   KapInteractionResponder,
   type KapAnswerEcho,
   type KapQuestionStepsLike,
+  type KapStringMapLike,
 } from './kapInteractionResponder';
 import {
   KapSubagentHistory,
@@ -295,80 +285,33 @@ interface QuestionFlow {
   answers: Json;
 }
 
-/**
- * 子问题卡索引（requestId `${qid}#${idx}` → 所属 flow + 序号）。
- *
- * **待答/作答/结清状态归 `QuestionRegistry`**：这里只做协议聚合需要的「这张卡属于
- * 哪个 flow 的第几问」。对外实现 `KapQuestionStepsLike`（`KapInteractionLifecycle`
- * 只认 delete/clear/size/keys），使收卡/清卡路径统一落到 registry 的
- * settle/settleOpen —— 不再有第二份自管的 pending 映射可以漂移。
- */
-class KimiQuestionSteps implements KapQuestionStepsLike {
-  private readonly index = new Map<string, { flow: QuestionFlow; idx: number }>();
-
-  constructor(private readonly registry: QuestionRegistry) {}
-
-  get size(): number {
-    return this.registry.pendingCount();
-  }
-
-  keys(): IterableIterator<string> {
-    return this.registry.pendingIds().values();
-  }
-
-  /** 生命周期叶子收卡：先登记索引注销，再由 registry 结清（已答卡按答案结算）。 */
-  delete(requestId: string): boolean {
-    this.index.delete(requestId);
-    return this.registry.settle(requestId, 'cancelled') !== undefined;
-  }
-
-  /** 会话终态全收：未答 → cancelled（已答按答案结算），索引整批作废。 */
-  clear(): void {
-    this.index.clear();
-    this.registry.settleOpen('cancel');
-  }
-
-  get(requestId: string): { flow: QuestionFlow; idx: number } | undefined {
-    return this.index.get(requestId);
-  }
-
-  has(requestId: string): boolean {
-    return this.registry.get(requestId)?.status === 'pending';
-  }
-
-  /** 出卡：绑定 flow 序号 + 在 registry 开卡（同一 pending 卡重复绑定幂等）。 */
-  bind(
-    requestId: string,
-    flow: QuestionFlow,
-    idx: number,
-    open: Omit<QuestionOpenInput, 'flowId' | 'turnId'>,
-    turnId: number,
-  ): void {
-    this.index.set(requestId, { flow, idx });
-    this.registry.open(requestId, { ...open, flowId: flow.qid, turnId });
-  }
-
-  /** 引擎换代 / 适配器重启：索引与状态整代作废。 */
-  reset(): void {
-    this.index.clear();
-    this.registry.clear();
-  }
-
-  /**
-   * Map 结构兼容壳：旧内部单测直接 `questionSteps.set(id, …)` 种一张待答卡。
-   * 真实路径一律走 `bind`；这里只保证「种进来的卡」也由 registry 记账，
-   * 使终态清扫（keys/clear/size）与生产路径同源。
-   */
-  set(requestId: string, value: unknown): this {
-    const rec = value as { flow?: QuestionFlow; idx?: number } | undefined;
-    if (rec?.flow !== undefined && typeof rec.idx === 'number') {
-      this.index.set(requestId, { flow: rec.flow, idx: rec.idx });
-    }
-    if (this.registry.get(requestId)?.status !== 'pending') {
-      this.registry.open(requestId, { options: [] });
-    }
-    return this;
-  }
+/** `QuestionFlowController` ↔ `KapInteractionLifecycle` 的薄适配壳。 */
+function kapQuestionHost(questions: QuestionFlowController<QuestionFlow>): {
+  questionFlows: KapStringMapLike;
+  questionSteps: KapQuestionStepsLike;
+} {
+  return {
+    questionFlows: {
+      delete: (id) => questions.deleteFlow(id),
+      clear: () => {
+        for (const qid of [...questions.flowKeys()]) questions.deleteFlow(qid);
+      },
+      get size(): number {
+        return questions.flowCount;
+      },
+      keys: () => questions.flowKeys(),
+    },
+    questionSteps: {
+      delete: (id) => questions.settle(id, 'cancelled') !== undefined,
+      clear: () => {
+        questions.settleOpen('cancel', { clearFlows: false });
+      },
+      get size(): number {
+        return questions.pendingCount();
+      },
+      keys: () => questions.pendingIds().values(),
+    },
+  };
 }
 
 export interface KimiKapAdapterOptions {
@@ -561,15 +504,11 @@ export class KimiKapAdapter implements EngineAdapter {
   private readonly pendingApprovals = new Set<string>();
   /** plan_review 的本地 optionId → 引擎原始 label（selected_label 回传用）。 */
   private readonly planOptionLabels = new Map<string, Map<string, string>>();
-  /** 待答问题流：一个 question_id 可携 1-4 个子问题，逐问出卡收集，
-   *  答案最后一次性合并 POST（KAP 协议要求整体提交）。 */
-  private readonly questionFlows = new Map<string, QuestionFlow>();
-  /** 提问卡状态机（内核件 `lifecycle/questionRegistry`）：作答在收卡时**结构化回带**、
-   *  未答问题由终态出口显式结清 —— 从结构上消灭「提问卡答了却显示已跳过」
-   *  （kimi `f3183b76`）。子问题卡索引只保留 flow/序号，待答状态单一真源在 registry。 */
-  private readonly questions = new QuestionRegistry();
-  /** 子问题卡 requestId（`${qid}#${idx}`）→ 所属流 + 序号；待答状态见 `questions`。 */
-  private readonly questionSteps = new KimiQuestionSteps(this.questions);
+  /** 待答问题流与子问题卡状态控制器（`QuestionFlowController` + `QuestionRegistry`）：
+   *  一个 question_id 可携 1-4 个子问题，逐问出卡收集，答案最后一次性合并 POST。 */
+  private readonly questions = new QuestionFlowController<QuestionFlow>({
+    emit: (event) => this.emit(event),
+  });
   /** 已投射为计划面板的 TodoList 工具调用 id — 其 tool.result 不再出卡。 */
   private readonly planToolCalls = new Set<string>();
   /** 主 agent 在途的 Agent/AgentSwarm 工具调用 id —— 子代理卡归并判定用。
@@ -603,10 +542,15 @@ export class KimiKapAdapter implements EngineAdapter {
   private readonly bgTaskDetailIds = new Set<string>();
   /** 在途工具调用 id → 开卡标题（tool.result 收获 task_id 配对名用，到达即注销）。 */
   private readonly pendingToolTitles = new Map<string, string>();
-  /** 工具卡状态机（内核件 `lifecycle/toolCardRegistry`）：开卡 upsert、终态只能 settle
-   *  合并 —— 终态帧由此发 **registry 合并后的结构化整卡**，从结构上消灭「终态从零重建
-   *  把开卡 diff/taskPrompt/locations 冲掉」的事故形态（kimi `7b50f10b`）。 */
-  private readonly toolCards = new ToolCardRegistry();
+  /** 工具卡状态控制器（`ToolCardController` + `ToolCardRegistry`）：开卡 upsert（patch）、
+   *  终态 settle 合并（full）—— 终态帧发结构化整卡，从结构上消灭「终态冲掉开卡 diff」事故。 */
+  private readonly toolCards = new ToolCardController({
+    emit: (event) => this.emit(event),
+    getCwd: () => this.opts.cwd,
+    cleanTitle: 'always',
+    terminalMode: 'full',
+    openMode: 'patch',
+  });
   /** 全局事件按类型尾部去抖（多适配器会同时收到同一帧）。 */
   private readonly globalRefresh = new KapRefreshDebouncer({
     debounceMs: GLOBAL_REFRESH_DEBOUNCE_MS,
@@ -623,8 +567,7 @@ export class KimiKapAdapter implements EngineAdapter {
   private readonly interactionLifecycle = new KapInteractionLifecycle({
     pendingApprovals: this.pendingApprovals,
     planOptionLabels: this.planOptionLabels,
-    questionFlows: this.questionFlows,
-    questionSteps: this.questionSteps,
+    ...kapQuestionHost(this.questions),
     emit: (event) => this.emit(event),
     markResolved: (id) => this.interactionIngress.markResolved(id),
     audit: (kind, summary) => this.audit(kind, summary),
@@ -754,8 +697,7 @@ export class KimiKapAdapter implements EngineAdapter {
     this.toolCards.clear();
     // 提问卡 / flow 同样按代作废：旧代 requestId 不会再有事件能收卡，残留的
     // pending 会让新一轮的 id 复用串到旧答案（QuestionRegistry 的跨代不串）。
-    this.questionSteps.reset();
-    this.questionFlows.clear();
+    this.questions.clear();
     this.startTranscriptTick();
     this.emit({ type: 'session.status', status: 'starting' });
     this.server = await this.opts.host.ensure();
@@ -903,7 +845,7 @@ export class KimiKapAdapter implements EngineAdapter {
     this.disposed = true;
     // 销毁后不再有任何出口能收卡：未答问题必须在最外层显式结清（不悬空），
     // 已答卡按答案结算（答案不因 dispose 丢失）。
-    this.settleOpenQuestions('dispose');
+    this.questions.settleOpen('dispose');
     this.stopTranscriptTick();
     this.subscriptions.dispose();
     this.interactionIngress.dispose();
@@ -1069,7 +1011,7 @@ export class KimiKapAdapter implements EngineAdapter {
       this.active = undefined;
       // 回合终态出口：仍 pending 的提问卡已不可能再作答 —— 显式结清为 skipped
       // （已答的按答案结算），绝不把 pending 留给下一回合。
-      this.settleOpenQuestions('turn-end');
+      this.questions.settleOpen('turn-end');
       // 回合收尾：清在途转录节流定时器（尾条不丢，见 cancelSubagentCoalescers）。
       this.cancelSubagentCoalescers();
       if (!this.disposed && !this.bgTurn && !this.terminatedByEngine) {
@@ -1124,12 +1066,10 @@ export class KimiKapAdapter implements EngineAdapter {
     for (const requestId of [...this.pendingApprovals]) {
       this.respondApproval(requestId, {});
     }
-    for (const flow of [...this.questionFlows.values()]) {
+    for (const flow of [...this.questions.flowValues()]) {
       this.respondQuestion(flow, buildQuestionBody({ dismissed: true }));
     }
     this.cancelAllInteractions();
-    // 取消出口：未答问题显式结清为 cancelled（已答按答案回带），不留 pending。
-    this.settleOpenQuestions('cancel');
     if (this.active) {
       // skill 激活回合无 prompt id — 用会话级 abort；40903 = 已结束（幂等）静默。
       if (this.active.promptId && !this.active.promptId.startsWith('skill:')) {
@@ -1411,7 +1351,7 @@ export class KimiKapAdapter implements EngineAdapter {
       clearInterval(watchdog);
       this.active = undefined;
       // 同 prompt()：skill 回合的终态出口也必须显式结清提问卡。
-      this.settleOpenQuestions('turn-end');
+      this.questions.settleOpen('turn-end');
       // 回合收尾：清在途转录节流定时器（尾条不丢，见 cancelSubagentCoalescers）。
       this.cancelSubagentCoalescers();
       if (!this.disposed && !this.bgTurn && !this.terminatedByEngine) {
@@ -1528,19 +1468,17 @@ export class KimiKapAdapter implements EngineAdapter {
       this.respondApproval(requestId, { optionId, note, selectedLabel });
       return;
     }
-    // 提问卡：待答状态与作答都在 QuestionRegistry（questionSteps 只是 flow 索引）。
-    const state = this.questions.get(requestId);
-    const step = this.questionSteps.get(requestId);
+    // 提问卡：待答状态、步序与作答统一由 QuestionFlowController（底层 QuestionRegistry）维护。
+    const step = this.questions.pendingStep(requestId);
     // 已结清/未知的迟到作答幂等丢弃：POST 不重复发、答案不回退（契约 521）。
-    if (state === undefined || state.status !== 'pending' || step === undefined) return;
+    if (step === undefined) return;
     const { flow, idx } = step;
     // 回上一题：收掉当前卡（不带 optionId → 前端按取消收卡），同一 requestId
     // 重出前一题的卡；引擎侧不感知，flow 挂起等改答。首题收到回切兜底按跳过。
-    if (!note?.trim() && optionId === ASK_BACK_OPTION_ID) {
-      if (idx > 0) {
-        this.questionSteps.delete(requestId);
-        this.emit({ type: 'permission.resolved', requestId });
-        this.surfaceQuestionStep(flow, idx - 1);
+    if (this.questions.isBack(optionId, note)) {
+      const back = this.questions.handleBack(requestId);
+      if (back) {
+        this.surfaceQuestionStep(back.flow, back.prevIdx);
         return;
       }
       optionId = 'skip';
@@ -1557,15 +1495,14 @@ export class KimiKapAdapter implements EngineAdapter {
     // selected 的显式语义，账上仍是一条答案（不会退化成「没答」）。
     const selected = (typeof optionId === 'string' ? [optionId] : Array.isArray(optionId) ? optionId : [])
       .filter((id) => id !== 'skip');
-    this.questions.answer(requestId, {
+    const answerInput = {
       selected,
       ...(noteText === undefined ? {} : { custom: noteText }),
-    });
+    };
     flow.answers[subId] = buildQuestionAnswer(item, { optionId, note });
     if (idx + 1 < flow.items.length) {
-      const echo = this.questionEcho(requestId);
-      // 切换题目：先取回带载荷再收卡（facade.delete 按答案结算为 answered）。
-      this.questionSteps.delete(requestId);
+      // 切换题目：先记账/结清并取回带载荷再收卡，然后出下一题。
+      const { echo } = this.questions.recordAnswer(requestId, answerInput);
       this.emit({ type: 'permission.resolved', requestId, ...(echo ?? {}) });
       this.surfaceQuestionStep(flow, idx + 1);
       return;
@@ -1573,75 +1510,16 @@ export class KimiKapAdapter implements EngineAdapter {
     // 最后一题：POST 成功前不得 resolved（失败保留最后一张卡）；成功后由
     // `resolveInteraction` 从 registry 回带作答，否则单题/末题卡会被折叠层按
     // 裸事件判成「已跳过」（kimi `f3183b76`）。
+    this.questions.answerPending(requestId, answerInput);
     this.respondQuestion(flow, buildQuestionBody({ answers: flow.answers as Record<string, never>, method: 'click' }));
   }
 
   /**
-   * 从 registry 的作答账生成 `permission.resolved` 回带载荷（唯一回带点）。
-   * - 有选项：单选回字符串 / 多选回数组，原样给折叠层；
-   * - 只有自定义文本：回 `note`（与 kimi「Other: 原文」既有语义一致）；
-   * - 显式跳过（空 selected、无 custom）：不伪造载荷（裸事件对未答卡 = 取消）。
-   */
-  private questionEcho(requestId: string): KapAnswerEcho | undefined {
-    const state = this.questions.get(requestId);
-    const answer = state?.answer;
-    if (state === undefined || answer === undefined) return undefined;
-    if (answer.selected.length > 0) {
-      const optionId =
-        state.multi || answer.selected.length > 1 ? [...answer.selected] : answer.selected[0]!;
-      return {
-        optionId,
-        ...(answer.custom === undefined ? {} : { note: answer.custom }),
-      };
-    }
-    if (answer.custom !== undefined) return { note: answer.custom };
-    // 显式跳过（空 selected、无 custom）也要回带 `optionId:'skip'`：这是引擎侧
-    // 「answered/skipped」的显式结论，不是「没答」——裸事件会被折叠层按未答=取消处理
-    // （契约 521 / `publicPipeline.kimi` 的 question skip 用例钉住该语义）。
-    return { optionId: 'skip' };
-  }
-
-  /**
-   * 终态出口的兜底回带：已答卡即使被裸事件（跨宿主 ended / 对账 / 取消）收卡，
-   * registry 里仍有答案 —— 补一份载荷给生命周期叶子，别让折叠层落成「已跳过」。
-   * 只在「该 flow 恰好一张待答卡」时生效（多卡共用一份答案会张冠李戴）。
-   */
-  private carryBackAnswer(interactionId: string): KapAnswerEcho | undefined {
-    const pending = this.questions
-      .pendingIds()
-      .filter((requestId) => requestId.startsWith(`${interactionId}#`));
-    return pending.length === 1 ? this.questionEcho(pending[0]!) : undefined;
-  }
-
-  /** 回合终态 / 取消 / dispose：把仍未答的问题显式结清，绝不留 pending 悬空。 */
-  private settleOpenQuestions(reason: QuestionSettleReason): void {
-    const settled = this.questions.settleOpen(reason);
-    if (settled.length === 0) return;
-    log.debug('engine.kimi', 'settled open questions', {
-      sessionId: this.sessionId,
-      reason,
-      count: settled.length,
-      answered: settled.filter((state) => state.outcome === 'answered').length,
-    });
-  }
-
-
-  /**
    * 会话终态 / 换代 / 取消时收掉所有交互卡（实现见 kapInteractionResponder.cancelAll）。
-   *
-   * 生命周期叶子的 `cancelAll` 只能对提问卡发**裸** `permission.resolved`（多卡无法把
-   * 一份答案归属给多张卡）。这里先把提问卡逐张结清并回带答案，再交给它收审批：
-   * 取消/换代出口也不能把已答卡落成「已跳过」（kimi `f3183b76` 的同族出口）。
+   * 先把仍 pending 的提问卡结清并回带答案，保留 flows 供下方 cancelAll() 补记 markResolved 并清空。
    */
   private cancelAllInteractions(): void {
-    const openQuestions = this.questions.pendingIds();
-    if (openQuestions.length > 0) {
-      this.questions.settleOpen('cancel');
-      for (const requestId of openQuestions) {
-        const echo = this.questionEcho(requestId);
-        this.emit({ type: 'permission.resolved', requestId, ...(echo ?? {}) });
-      }
-    }
+    this.questions.settleOpen('cancel', { emitResolved: true, clearFlows: false });
     this.interactionLifecycle.cancelAll();
   }
 
@@ -1722,11 +1600,11 @@ export class KimiKapAdapter implements EngineAdapter {
   private adoptQuestion(item: Json): void {
     if (this.terminatedByEngine) return;
     const qid = String(item.question_id ?? '');
-    if (!qid || this.questionFlows.has(qid)) return;
+    if (!qid.trim() || this.questions.hasFlow(qid)) return;
     const items = Array.isArray(item.questions) ? (item.questions as Json[]) : [];
     if (items.length === 0) return;
     const flow: QuestionFlow = { qid, items, answers: {} };
-    this.questionFlows.set(qid, flow);
+    this.questions.beginFlow(qid, flow);
     this.surfaceQuestionStep(flow, 0);
   }
 
@@ -1749,17 +1627,12 @@ export class KimiKapAdapter implements EngineAdapter {
       .join('\n\n');
     // 开卡即入 registry：待答状态单一真源，作答/收卡/终态结清都落在它上面。
     // 「回上一题」重开同一 requestId 时 open 走新代（清旧答案），不会串答。
-    this.questionSteps.bind(
-      requestId,
-      flow,
-      idx,
-      {
-        multi: item.multi_select === true,
-        options,
-        ...(detail ? { header: detail } : {}),
-      },
-      this.currentTurn(),
-    );
+    this.questions.openStep(requestId, flow.qid, flow, idx, {
+      multi: item.multi_select === true,
+      options,
+      ...(detail ? { header: detail } : {}),
+      turnId: this.currentTurn(),
+    });
     this.emit({
       type: 'permission.request',
       turnId: this.currentTurn(),
@@ -1916,7 +1789,10 @@ export class KimiKapAdapter implements EngineAdapter {
    * 折叠层也就不会把已答卡落成「已跳过」（kimi `f3183b76`）。
    */
   private resolveInteraction(interactionId: string, answer?: KapAnswerEcho): void {
-    this.interactionLifecycle.resolve(interactionId, answer ?? this.carryBackAnswer(interactionId));
+    this.interactionLifecycle.resolve(
+      interactionId,
+      answer ?? this.questions.carryBackAnswer(interactionId, `${interactionId}#`),
+    );
   }
 
   private requestPendingInteractions(): void {
@@ -2087,8 +1963,7 @@ export class KimiKapAdapter implements EngineAdapter {
             this.interactionIngress.resetAll();
             // 旧代提问卡 id 与状态随换代作废（resetAll 已先经 cancelAll 收卡，
             // 这里丢掉 settled 账，防新代同 id 复用到旧答案）。
-            this.questionSteps.reset();
-            this.questionFlows.clear();
+            this.questions.clear();
             this.drainLedgerForGeneration();
             this.cancelOpenSubagentCards();
             // 旧代的 task/工具 id 不再有事件能认领：待绑定帧与 display 名一并作废。
@@ -2134,18 +2009,15 @@ export class KimiKapAdapter implements EngineAdapter {
       view.cancelled = true;
       view.stream.close();
       // 终态经 registry 合并后发结构化整卡：开卡时的子代理 content/locations 不会丢。
-      const card = this.settleToolCard(
-        { turnId: this.turnId, toolCallId: view.toolCallId },
-        {
-          status: 'canceled',
-          content: buildToolContent({
-            background: false,
-            text: L('结果未送达（事件流已断开，不再跟踪）', 'Result not delivered (event stream lost; tracking stopped)'),
-          }),
-        },
-        { cwd: this.opts.cwd },
-      );
-      if (card) this.emit(card);
+      this.toolCards.emitSettle({
+        turnId: this.turnId,
+        toolCallId: view.toolCallId,
+        status: 'canceled',
+        content: buildToolContent({
+          background: false,
+          text: L('结果未送达（事件流已断开，不再跟踪）', 'Result not delivered (event stream lost; tracking stopped)'),
+        }),
+      });
     }
   }
 
@@ -2386,8 +2258,6 @@ export class KimiKapAdapter implements EngineAdapter {
     // 终态后不再有事件能收卡/消解交互：主动收掉子代理卡、审批/提问卡与 GoalBar，
     // 否则 UI 会留下永远转圈的子代理卡和可点击但必然失败的审批卡。
     this.cancelAllInteractions();
-    // 引擎侧归档/删除 = 会话级终态：提问卡状态机也必须结清（不留 pending）。
-    this.settleOpenQuestions('cancel');
     this.cancelOpenSubagentCards();
     this.subagents.clear();
     this.agentToolCalls.clear();
@@ -2684,7 +2554,7 @@ export class KimiKapAdapter implements EngineAdapter {
               : undefined;
           const notifyTitle = typeof notifyArgs?.title === 'string' ? notifyArgs.title.trim() : '';
           const notifyMessage = typeof notifyArgs?.message === 'string' ? notifyArgs.message.trim() : '';
-          const notifyCard = this.openToolCard(
+          const notifyCard = this.toolCards.open(
             {
               turnId,
               toolCallId,
@@ -2693,7 +2563,7 @@ export class KimiKapAdapter implements EngineAdapter {
               status: 'in_progress',
               content: notifyMessage ? { text: notifyMessage } : undefined,
             },
-            { cwd: this.opts.cwd, cleanTitle: 'never' },
+            { cleanTitle: 'never' },
           );
           if (notifyCard) {
             // 结果帧由 registry 合并开卡 message，不写引擎固定回执样板
@@ -2703,25 +2573,19 @@ export class KimiKapAdapter implements EngineAdapter {
           }
           return;
         }
-        const card = this.openToolCard(
-          {
-            turnId,
-            toolCallId,
-            title: bgWait ? this.rewriteBgWaitTitle(rawTitle) : rawTitle,
-            toolName,
-            toolKind: view.toolKind,
-            status: 'in_progress',
-            // 等待卡不产 command（它的 title 是等待文案，不是命令行）。
-            content: content ? buildToolContent(content) : undefined,
-            locations: view.locations,
-          },
-          { cwd: this.opts.cwd },
-        );
-        if (card) {
-          // 开卡结构（diff/command/taskPrompt/locations 等）落 registry，供 tool.result
-          // 纯文本终态合并；契约 202「禁止半迁移」。
-          this.emit(card);
-        }
+        // 开卡结构（diff/command/taskPrompt/locations 等）落 registry，供 tool.result
+        // 纯文本终态合并；契约 202「禁止半迁移」。
+        this.toolCards.emitOpen({
+          turnId,
+          toolCallId,
+          title: bgWait ? this.rewriteBgWaitTitle(rawTitle) : rawTitle,
+          toolName,
+          toolKind: view.toolKind,
+          status: 'in_progress',
+          // 等待卡不产 command（它的 title 是等待文案，不是命令行）。
+          content: content ? buildToolContent(content) : undefined,
+          locations: view.locations,
+        });
         // 扁平 task 帧可能先于本卡到达（reconnect/乱序）：卡一出现就补挂。
         this.flushPendingTaskFrames(toolCallId);
         return;
@@ -2752,12 +2616,14 @@ export class KimiKapAdapter implements EngineAdapter {
         // 内容 —— 终态由 registry 合并开卡 message，绝不把样板文本写进 content。
         // 顺带注销登记，回合兜底不再特殊化它。
         if (this.notifyToolCalls.delete(toolCallId)) {
-          const notifyCard = this.settleToolCard(
-            { turnId, toolCallId },
-            { status: p.isError === true ? 'failed' : 'completed' },
-            { cwd: this.opts.cwd, cleanTitle: 'never' },
+          this.toolCards.emitSettle(
+            {
+              turnId,
+              toolCallId,
+              status: p.isError === true ? 'failed' : 'completed',
+            },
+            { cleanTitle: 'never' },
           );
-          if (notifyCard) this.emit(notifyCard);
           return;
         }
         const towerToolName = this.towerToolNames.get(toolCallId);
@@ -2812,28 +2678,28 @@ export class KimiKapAdapter implements EngineAdapter {
             text: brief,
             ...(merged ? { background: true } : {}),
           });
-          const settledState = this.patchToolCard(toolCallId, turnId, receiptContent);
+          const settledState = this.toolCards.patch(toolCallId, turnId, receiptContent);
           // merged = 非终态（子代理仍在跑）：保持迁移前的补丁帧形状（合并后的
           // content/locations 照发，不回吐整卡）；真终态帧由子代理自己的终态事件发。
-          const card = merged
-            ? buildToolCard({
-                turnId,
-                toolCallId,
-                status: settledState?.status ?? 'in_progress',
-                toolName: towerToolName,
-                content: settledState?.content,
-                locations: settledState?.locations,
-              })
-            : this.settleToolCard(
-                { turnId, toolCallId },
-                {
-                  status: 'completed',
-                  ...(towerToolName === undefined ? {} : { toolName: towerToolName }),
-                  content: receiptContent,
-                },
-                { cwd: this.opts.cwd },
-              );
-          if (card) this.emit(card);
+          if (merged) {
+            const card = buildToolCard({
+              turnId,
+              toolCallId,
+              status: settledState?.status ?? 'in_progress',
+              toolName: towerToolName,
+              content: settledState?.content,
+              locations: settledState?.locations,
+            });
+            if (card) this.emit(card);
+          } else {
+            this.toolCards.emitSettle({
+              turnId,
+              toolCallId,
+              status: 'completed',
+              ...(towerToolName === undefined ? {} : { toolName: towerToolName }),
+              content: receiptContent,
+            });
+          }
           // ⚠ **刻意不在这里 `agentToolCalls.delete`**：回执先于 spawned 到达的时序真实存在
           //（下方注释自证「防 spawned/result 时序颠倒」），删掉 id 会让迟到的 spawned
           // 判不出 adopt → 另开 `subagent:<id>` 卡 → 用户报障的「两张卡」原样复发
@@ -2844,17 +2710,14 @@ export class KimiKapAdapter implements EngineAdapter {
         this.agentCallNames.delete(toolCallId);
         // 终态经 registry.settle 合并：终态帧发**结构化整卡**（开卡 diff/command/
         // taskPrompt/locations 一个不少），不再从零重建（7b50f10b 事故形态）。
-        const card = this.settleToolCard(
-          { turnId, toolCallId },
-          {
-            status: p.isError === true ? 'failed' : 'completed',
-            // 塔工具名只在**结果**帧复挂（其它工具保持原状，避免无谓的卡面变化）。
-            ...(towerToolName === undefined ? {} : { toolName: towerToolName }),
-            content: buildToolContent({ text }),
-          },
-          { cwd: this.opts.cwd },
-        );
-        if (card) this.emit(card);
+        this.toolCards.emitSettle({
+          turnId,
+          toolCallId,
+          status: p.isError === true ? 'failed' : 'completed',
+          // 塔工具名只在**结果**帧复挂（其它工具保持原状，避免无谓的卡面变化）。
+          ...(towerToolName === undefined ? {} : { toolName: towerToolName }),
+          content: buildToolContent({ text }),
+        });
         return;
       }
       case 'turn.step.completed': {
@@ -3282,20 +3145,7 @@ export class KimiKapAdapter implements EngineAdapter {
       };
       // spawnAccepted=false 是「开卡即终态」（canceled）：走 settle 语义，复用同 id 的
       // 父卡（adopt）时也必须由 registry 合并，绝不从零重建。
-      const card = spawnAccepted
-        ? this.openToolCard(spawnFrame, { cwd: this.opts.cwd })
-        : this.settleToolCard(
-            { turnId, toolCallId: view.toolCallId },
-            {
-              title: spawnFrame.title,
-              toolName: spawnFrame.toolName,
-              toolKind: spawnFrame.toolKind,
-              status: 'canceled',
-              content: spawnFrame.content,
-            },
-            { cwd: this.opts.cwd },
-          );
-      if (card) this.emit(card);
+      this.toolCards.emitUpsert(spawnFrame);
       return;
     }
     const view = this.subagents.get(id);
@@ -3310,13 +3160,11 @@ export class KimiKapAdapter implements EngineAdapter {
       });
       // 模型徽标是**语义元数据**（不是过程流）：记进 registry，终态整卡才不会把
       // 更新后的模型覆盖回开卡时的旧值；事件仍保持既有补丁形状。
-      this.patchToolCard(view.toolCallId, turnId, modelContent);
-      const card = buildToolCard({
+      this.toolCards.emitOpen({
         turnId,
         toolCallId: view.toolCallId,
         content: modelContent,
       });
-      if (card) this.emit(card);
       return;
     }
     if (type === 'subagent.suspended') {
@@ -3348,24 +3196,21 @@ export class KimiKapAdapter implements EngineAdapter {
           : '';
     // transcript 摘要全文（契约 225）。
     const summaryText = summary;
-    const card = this.settleToolCard(
-      { turnId, toolCallId: view.toolCallId },
-      {
-        status: terminal,
-        // 空摘要不建 content 键（buildToolContent 对「无任何有值入参」返回 undefined）。
-        content: buildToolContent({
-          text: summaryText ? summaryText : undefined,
-          // **显式翻回**：归并卡在派发期挂过 `receipt:true`（渲染层据此显示「派发回执」），
-          // 终态到了必须写 false 才能把标签正名为「结果摘要」—— 三态语义见 toolCard 注释
-          //（漏了会让卡永远挂着回执徽标）。
-          receipt: false,
-          // 后台派发收尾即「不再后台运行」：显式翻回，避免「后台运行中」徽标滞留。
-          background: false,
-        }),
-      },
-      { cwd: this.opts.cwd },
-    );
-    if (card) this.emit(card);
+    this.toolCards.emitSettle({
+      turnId,
+      toolCallId: view.toolCallId,
+      status: terminal,
+      // 空摘要不建 content 键（buildToolContent 对「无任何有值入参」返回 undefined）。
+      content: buildToolContent({
+        text: summaryText ? summaryText : undefined,
+        // **显式翻回**：归并卡在派发期挂过 `receipt:true`（渲染层据此显示「派发回执」），
+        // 终态到了必须写 false 才能把标签正名为「结果摘要」—— 三态语义见 toolCard 注释
+        //（漏了会让卡永远挂着回执徽标）。
+        receipt: false,
+        // 后台派发收尾即「不再后台运行」：显式翻回，避免「后台运行中」徽标滞留。
+        background: false,
+      }),
+    });
   }
 
   /** 子代理自身的事件流（按 agentId 路由到这）→ 卡内进度行 + 完整过程流。
@@ -3574,81 +3419,6 @@ export class KimiKapAdapter implements EngineAdapter {
   // 层折叠增量保活，终态帧不回吐过程流；语义元数据（子代理模型徽标 / 派发回执）要记，
   // 否则终态整卡会把「开卡后更新过的值」覆盖回旧值（模型徽标是最典型的）。
 
-  /** tool_use 开卡：registry 建卡/合并，**事件帧保持本帧形状**。
-   *
-   *  为什么不回吐 registry 全量：同一 toolCallId 会二次开卡 —— delta 占位帧之后补
-   *  display 的 `tool.call.started`、以及子代理 spawned 对**父工具卡**的 adopt 归并
-   *  （父卡任务书已由第一次开卡写入）。开卡帧回吐全量会把父卡任务书正文重复成额外
-   *  一帧 text；终态帧才是「只能合并」的受益者（见 `settleToolCard`）。 */
-  private openToolCard(frame: ToolCardFrame, opts: ToolCardOpts): ToolUpsertEvent | undefined {
-    if (frame.toolCallId) {
-      // 二次开卡可能落在后续回合（迟到 task/spawned 帧给上一回合的父卡补挂）：
-      // registry 归属开卡回合，事件 turnId 仍按本帧（既有行为）。
-      const existing = this.toolCards.get(frame.toolCallId);
-      this.toolCards.upsert(frame.toolCallId, existing?.turnId ?? frame.turnId, {
-        toolName: frame.toolName,
-        toolKind: frame.toolKind,
-        title: frame.title,
-        status: frame.status,
-        content: frame.content,
-        locations: frame.locations,
-      });
-    }
-    return buildToolCard(frame, opts);
-  }
-
-  /** 非终态**语义元数据**补丁（子代理模型徽标 / 派发回执）：更新 registry 状态
-   *  （终态帧据此带全量结构、且不会把更新值覆盖回旧值），事件仍由调用点按既有补丁
-   *  形状构造 —— 内容补丁不回吐整卡，避免把过程流撑成重复正文。
-   *
-   *  返回合并后的卡状态（回执路径要用它复刻迁移前「开卡 content + 本帧补丁」的帧）。 */
-  private patchToolCard(
-    toolCallId: string,
-    turnId: number,
-    content: ToolCallContent | undefined,
-  ): ToolCardState | undefined {
-    if (!toolCallId) return undefined;
-    const existing = this.toolCards.get(toolCallId);
-    // 后台子代理可能跨回合补进度：registry 归属开卡回合，事件 turnId 仍用本帧回合。
-    return this.toolCards.upsert(toolCallId, existing?.turnId ?? turnId, content === undefined ? {} : { content });
-  }
-
-  /** tool_result 终态：registry.settle 合并后发**结构化整卡**。
-   *
-   *  未开卡（跨代/迟到/转写帧缺失）显式走 `openAndSettle` 单帧兜底，保持「终态可自成一卡」
-   *  的既有行为，不因内核接入丢卡；跨回合迟到终态同理（settle 用开卡回合，事件发本帧回合）。 */
-  private settleToolCard(
-    frame: Pick<ToolCardFrame, 'turnId' | 'toolCallId'>,
-    patch: ToolCardPatch,
-    opts: ToolCardOpts = {},
-  ): ToolUpsertEvent | undefined {
-    if (!frame.toolCallId) return buildToolCard(frame, opts);
-    const existing = this.toolCards.get(frame.toolCallId);
-    if (existing === undefined) {
-      const state = this.toolCards.openAndSettle(frame.toolCallId, frame.turnId, patch);
-      return this.toolCardFrame(state, frame.turnId, opts);
-    }
-    const state = this.toolCards.settle(frame.toolCallId, existing.turnId, patch);
-    return this.toolCardFrame(state, frame.turnId, opts);
-  }
-
-  /** registry 状态 → 完整结构帧（终态专用：开卡结构由 registry 保证不会缺）。 */
-  private toolCardFrame(state: ToolCardState, turnId: number, opts: ToolCardOpts): ToolUpsertEvent | undefined {
-    return buildToolCard(
-      {
-        turnId,
-        toolCallId: state.toolCallId,
-        ...(state.toolName === undefined ? {} : { toolName: state.toolName }),
-        ...(state.toolKind === undefined ? {} : { toolKind: state.toolKind }),
-        ...(state.title === undefined ? {} : { title: state.title }),
-        status: state.status,
-        ...(state.content === undefined ? {} : { content: state.content }),
-        ...(state.locations === undefined ? {} : { locations: state.locations }),
-      },
-      opts,
-    );
-  }
-
   private async refreshCatalog(force = false): Promise<void> {
     // 目录走宿主共享缓存（server 级、与会话无关；解析与档位合成也在宿主侧收口）：
     // 远端目录水合读的是同一份，免每会话各拉一次。force = 全局目录变更/重连时
@@ -3699,8 +3469,7 @@ export class KimiKapAdapter implements EngineAdapter {
     toolKind: 'compact' | 'other';
     status: 'in_progress' | 'completed' | 'canceled';
   }): void {
-    const card = buildToolCard(input, { cwd: this.opts.cwd });
-    if (card) this.emit(card);
+    this.toolCards.emitUpsert(input);
   }
 
   private finishCompactTurn(turnId: number): void {

@@ -1943,10 +1943,6 @@
     },
     {
       "file": "src/main/engine/opencode/OpencodeAdapter.test.ts",
-      "hash": "4eb6d5779476f2070f92a1f7e2c524c4ed2fe6a2fcbe651c14f35c6e85875bd6"
-    },
-    {
-      "file": "src/main/engine/opencode/OpencodeAdapter.test.ts",
       "hash": "51d2c2ac34a7ce9aab4f11a00b6b8f8c54bdcef3d12013f838687d472b83bdcd"
     },
     {
@@ -2584,10 +2580,6 @@
     {
       "file": "src/main/engine/opencode/OpencodeAdapter.test.ts",
       "hash": "cd59d198d2afd054c493ee5a3767dfd6be61a0197b83acec4d8cba8ea969e95e"
-    },
-    {
-      "file": "src/main/engine/opencode/OpencodeAdapter.test.ts",
-      "hash": "d457792695bca7140ade1aa0e0c56a8cc69ff109e08ddd67e03070135e52ed2e"
     },
     {
       "file": "src/main/engine/opencode/OpencodeAdapter.test.ts",

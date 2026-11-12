@@ -1,22 +1,12 @@
 {
   "version": 1,
   "updatedAt": "2026-11-12",
-  "reason": "Wave 2a: tighten DshAdapter G6 baseline to 0",
+  "reason": "Wave 2b: Kimi, Codex, Opencode adopt ToolCardController",
   "files": {
     "src/main/engine/claude/ClaudeAdapter.ts": {
       "raw": 0,
       "terminal": 14,
       "fingerprint": "c905173da4db410d"
-    },
-    "src/main/engine/codex/CodexAdapter.ts": {
-      "raw": 0,
-      "terminal": 3,
-      "fingerprint": "6c541e7bb469856e"
-    },
-    "src/main/engine/opencode/OpencodeAdapter.ts": {
-      "raw": 0,
-      "terminal": 4,
-      "fingerprint": "334de65ea31e1ce2"
     }
   }
 }
