@@ -160,7 +160,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isTurnEndFrame(value: unknown): boolean {
-  return isRecord(value) && isRecord(value.event) && value.event.type === 'turn/end';
+  if (!isRecord(value)) return false;
+  // wire 行是传输信封 { channel, direction, payload }；payload 里还可能是 dsh 的
+  // item 包装（{ type:'item', value:{ type:'event', event } }）。逐层剥到事件本身，
+  // 否则录制器一换包装（2026-11-11 起）就会把「有 turn/end」误判成「没有」。
+  const payload = isRecord(value.payload) ? value.payload : value;
+  const inner = isRecord(payload.value) ? payload.value : payload;
+  const event = isRecord(inner.event) ? inner.event : inner;
+  return event.type === 'turn/end';
 }
 
 function makeDshDriver(): DshTestDriver {
@@ -253,16 +260,20 @@ describe('engine compatibility deterministic faults', () => {
       'dsh turn.started',
     );
 
-    const frames = readWireFrames(DSH_SNAPSHOT);
+    // 录制器自 2026-11-11 起按**传输信封**落 wire（{ channel, direction, payload }）；
+    // 回放要喂给 host 的是 payload 本身（dsh 的 item 帧），不是信封。
+    const frames = readWireFrames(DSH_SNAPSHOT).map((frame) =>
+      isRecord(frame) && isRecord(frame.payload) ? frame.payload : frame,
+    );
     const withoutTurnEnd = frames.filter((frame) => !isTurnEndFrame(frame));
     expect(frames.length - withoutTurnEnd.length).toBe(1);
     expect(withoutTurnEnd.length).toBeGreaterThan(0);
     driver.replaySnapshot(withoutTurnEnd);
 
     expect(
-      driver.remoteMessages.some(
-        (message) => message.kind === 'text' && message.text.includes('我来检查一下'),
-      ),
+      // 录制夹具经脱敏器处理（正文替换成 `<text:length=N>` 占位），不能断言真实措辞；
+      // 这里只证明「重放确实产出了助手正文」，正文保真由 dsh 回放/快照用例守。
+      driver.remoteMessages.some((message) => message.kind === 'text' && message.text.length > 0),
     ).toBe(true);
 
     const before = driver.finalize();
