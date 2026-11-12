@@ -401,20 +401,19 @@ function quotaHarness(modelId: string, isByok: boolean, queue?: { max?: number; 
 }
 
 describe('QoderAdapter 错误分类（BYOK 排队 vs 官方额度）', () => {
-  it('BYOK 模型 → 排队：同一 turn 内连续重试，turn 不提前结束', async () => {
+  it('BYOK 模型 → 排队：不在适配器内重试（同回合只发一次 prompt），按 qoder-upstream-queue 收尾', async () => {
     const { adapter, events, channel } = quotaHarness('qoder-hub/Ultimate-200K', true, { max: 2, delayMs: 1 });
     await adapter.start();
     await expect(adapter.prompt('hi')).rejects.toThrow(USAGE_LIMIT);
 
+    // 2026-11-11 结论：ACP 没有「恢复上一 turn」的原语，重试只能新建一轮并只发
+    // 一句「继续」——服务端看到的是不断出现的新请求，队列位置每次归零。故适配器内
+    // 重试关闭：单次 session/prompt 吃满网关 hold，到期按排队错误收尾。
     const prompts = channel.calls.filter((c) => c.method === 'session/prompt');
-    expect(prompts).toHaveLength(3);
-    expect(prompts[1]?.params).toMatchObject({ prompt: [{ type: 'text', text: '继续' }] });
-    expect(prompts[2]?.params).toMatchObject({ prompt: [{ type: 'text', text: '继续' }] });
+    expect(prompts).toHaveLength(1);
+    expect(of(events, 'system.notice').map((n) => n.text).some((t) => t.includes('自动重试'))).toBe(false);
 
-    const notices = of(events, 'system.notice').map((n) => n.text);
-    expect(notices.some((t) => t.includes('第 1 次自动重试'))).toBe(true);
-    expect(notices.some((t) => t.includes('第 2 次自动重试'))).toBe(true);
-    // 整个过程只开一个 turn：排队重试不结束回合，UI 持续 working。
+    // 整个过程只开一个 turn：排队不再「同回合内反复重发」，也不提前结束。
     expect(of(events, 'turn.started')).toHaveLength(1);
     expect(of(events, 'turn.ended')).toHaveLength(1);
     expect(of(events, 'turn.ended')[0]?.stopReason).toBe('error');
@@ -425,21 +424,20 @@ describe('QoderAdapter 错误分类（BYOK 排队 vs 官方额度）', () => {
       code: 'qoder-upstream-queue',
       transient: false,
     });
-    expect(err?.message).toContain('仍未成功');
     expect(err?.retryDelayMs).toBeUndefined();
     expect(err?.retryMaxAttempts).toBeUndefined();
     expect(err?.quotaExhausted).toBeUndefined();
     await adapter.dispose();
   });
 
-  it('排队后重试成功：同一 turn 内恢复，不产生 error 卡', async () => {
-    let attempt = 0;
-    const { adapter, events, channel } = harness({
+  it('排队错误不改写请求：单次 prompt 保留用户原文，「继续」重试通道关闭', async () => {
+    const prompts: unknown[] = [];
+    const { adapter, events } = harness({
       modelId: 'qoder-hub/Ultimate-200K',
       isByokModel: () => true,
       queueMaxRetries: 1,
       queueRetryDelayMs: 1,
-      respond: (method) => {
+      respond: (method, params) => {
         if (method === 'initialize') return { protocolVersion: 1 };
         if (method === 'session/new') {
           return {
@@ -448,24 +446,19 @@ describe('QoderAdapter 错误分类（BYOK 排队 vs 官方额度）', () => {
           };
         }
         if (method === 'session/prompt') {
-          attempt += 1;
-          if (attempt === 1) throw new QoderTransportError(USAGE_LIMIT, 500);
-          return { stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } };
+          prompts.push(params);
+          throw new QoderTransportError(USAGE_LIMIT, 500);
         }
         return {};
       },
     });
     await adapter.start();
-    await adapter.prompt('hi');
+    await expect(adapter.prompt('hi')).rejects.toThrow(USAGE_LIMIT);
 
-    expect(of(events, 'error')).toHaveLength(0);
-    expect(of(events, 'turn.started')).toHaveLength(1);
-    expect(of(events, 'turn.ended')).toHaveLength(1);
-    expect(of(events, 'turn.ended')[0]?.stopReason).toBe('end_turn');
-    const notices = of(events, 'system.notice').map((n) => n.text);
-    expect(notices.some((t) => t.includes('第 1 次自动重试'))).toBe(true);
-    expect(notices.some((t) => t.includes('上游已恢复'))).toBe(true);
-    expect(channel.calls.filter((c) => c.method === 'session/prompt')).toHaveLength(2);
+    // 旧实现会把第二次请求改写成「继续」并把队列位置清零；现在只发用户原文一次。
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toMatchObject({ prompt: [{ type: 'text', text: 'hi' }] });
+    expect(of(events, 'system.notice').map((n) => n.text).some((t) => t.includes('上游已恢复'))).toBe(false);
     await adapter.dispose();
   });
 
@@ -754,7 +747,7 @@ describe('QoderAdapter BYOK 排队公告', () => {
   });
 });
 
-  it('长回合之后的排队仍会重试（预算按排队片段计，不按回合时长）', async () => {
+  it('长回合之后遇到排队：同样不在适配器内重试（单次 prompt 直接以排队错误收尾）', async () => {
     let attempt = 0;
     const { adapter, events, channel } = harness({
       modelId: 'qoder-hub/Kimi-K3.1-Pro-1M',
@@ -766,22 +759,20 @@ describe('QoderAdapter BYOK 排队公告', () => {
         if (method === 'session/new') return { sessionId: 'sess-1' };
         if (method === 'session/prompt') {
           attempt += 1;
-          if (attempt === 1) {
-            // 回合已经跑了远超预算的时长，此时才遇到排队。
-            await new Promise((resolve) => setTimeout(resolve, 80));
-            throw new QoderTransportError('Chat Completions 流内错误：upstream queue busy for this model; retry in 300s', 500);
-          }
-          return { stopReason: 'end_turn' };
+          // 回合已经跑了远超排队预算的时长，此时才遇到排队。
+          await new Promise((resolve) => setTimeout(resolve, 80));
+          throw new QoderTransportError('Chat Completions 流内错误：upstream queue busy for this model; retry in 300s', 500);
         }
         return {};
       },
     });
     await adapter.start();
-    await adapter.prompt('hi');
+    await expect(adapter.prompt('hi')).rejects.toThrow(/upstream queue busy/);
 
-    expect(of(events, 'error')).toHaveLength(0);
-    expect(of(events, 'turn.ended')[0]?.stopReason).toBe('end_turn');
-    expect(channel.calls.filter((c) => c.method === 'session/prompt')).toHaveLength(2);
+    expect(attempt).toBe(1);
+    expect(channel.calls.filter((c) => c.method === 'session/prompt')).toHaveLength(1);
+    expect(of(events, 'error').at(-1)?.code).toBe('qoder-upstream-queue');
+    expect(of(events, 'turn.ended')[0]?.stopReason).toBe('error');
     await adapter.dispose();
   });
 
@@ -847,7 +838,7 @@ describe('QoderAdapter 瞬时断连重试', () => {
 const HUB_QUEUE_BUSY = 'Chat Completions 流内错误：upstream queue busy for this model; retry in 300s';
 
 describe('QoderAdapter hub 排队文案识别', () => {
-  it('upstream queue busy → 同一 turn 内重试，不判成引擎故障', async () => {
+  it('upstream queue busy → 不在适配器内重试，按排队错误收尾（不判成引擎故障）', async () => {
     let attempt = 0;
     const { adapter, events, channel } = harness({
       modelId: 'qoder-hub/Ultimate-200K',
@@ -864,23 +855,23 @@ describe('QoderAdapter hub 排队文案识别', () => {
         }
         if (method === 'session/prompt') {
           attempt += 1;
-          if (attempt === 1) throw new QoderTransportError(HUB_QUEUE_BUSY, 500);
-          return { stopReason: 'end_turn' };
+          throw new QoderTransportError(HUB_QUEUE_BUSY, 500);
         }
         return {};
       },
     });
     await adapter.start();
-    await adapter.prompt('hi');
+    await expect(adapter.prompt('hi')).rejects.toThrow(HUB_QUEUE_BUSY);
 
-    expect(of(events, 'error')).toHaveLength(0);
-    expect(of(events, 'turn.started')).toHaveLength(1);
-    expect(of(events, 'turn.ended')[0]?.stopReason).toBe('end_turn');
-    expect(channel.calls.filter((c) => c.method === 'session/prompt')).toHaveLength(2);
+    expect(attempt).toBe(1);
+    expect(channel.calls.filter((c) => c.method === 'session/prompt')).toHaveLength(1);
+    expect(of(events, 'error')).toHaveLength(1);
+    expect(of(events, 'error')[0]?.code).toBe('qoder-upstream-queue');
+    expect(of(events, 'turn.ended')[0]?.stopReason).toBe('error');
     await adapter.dispose();
   });
 
-  it('重试耗尽 → qoder-upstream-queue，且不套「Qoder 引擎错误」前缀', async () => {
+  it('排队未放行 → qoder-upstream-queue，且不套「Qoder 引擎错误」前缀', async () => {
     const { adapter, events } = harness({
       modelId: 'qoder-hub/Ultimate-200K',
       isByokModel: () => true,
@@ -898,7 +889,8 @@ describe('QoderAdapter hub 排队文案识别', () => {
 
     const err = of(events, 'error').at(-1);
     expect(err?.code).toBe('qoder-upstream-queue');
-    expect(err?.message).toContain('仍未成功');
+    // 无适配器内重试 → 走「网关已等到本次上限」档文案（不是「重试 N 次仍未成功」）。
+    expect(err?.message).toContain('上游排队未放行');
     expect(err?.message).not.toContain('Qoder 引擎错误');
     expect(err?.message).not.toContain('upstream queue busy');
     await adapter.dispose();
