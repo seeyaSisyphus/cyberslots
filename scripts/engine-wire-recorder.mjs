@@ -2713,22 +2713,30 @@ async function runEngine(mod, engine, args, recorder, plan) {
     const observer = createScenarioObserver(args.scenario);
     const host = new mod.OpencodeServerHost();
     const hub = new mod.OpencodeEventHub(host);
-    const adapter = new mod.OpencodeAdapter(
-      {
-        cwd,
-        permissionMode: 'default',
-        turnTimeoutMin: 10,
-        // 默认模型（zen 免费档）走 opencode 自己的 auth；本机凭据写在 provider 配置里，
-        // 必须用 `--model provider/model` 指定已配置的模型，否则首回合 401。
-        ...(args.modelId ? { modelId: args.modelId } : {}),
-        // 录制接缝：只读透传**解码后**的 v2 事件（比在 HTTP 流上 tee 稳，且与 replay
-        // 夹具同形：{type, data}）。生产不传该选项 → 零行为变化。
-        onSseTap: (evt) => recorder.record('ws', 'in', evt),
-      },
-      host,
-      hub,
-      observer.emit,
-    );
+    const makeAdapter = (extra = {}) =>
+      new mod.OpencodeAdapter(
+        {
+          cwd,
+          permissionMode: 'default',
+          turnTimeoutMin: 10,
+          // 默认模型（zen 免费档）走 opencode 自己的 auth；本机凭据写在 provider 配置里，
+          // 必须用 `--model provider/model` 指定已配置的模型，否则首回合 401。
+          ...(args.modelId ? { modelId: args.modelId } : {}),
+          // 录制接缝：只读透传**解码后**的 v2 事件（比在 HTTP 流上 tee 稳，且与 replay
+          // 夹具同形：{type, data}）。生产不传该选项 → 零行为变化。
+          onSseTap: (evt) => recorder.record('ws', 'in', evt),
+          ...extra,
+        },
+        host,
+        hub,
+        observer.emit,
+      );
+    if (args.scenario === 'resume') {
+      // opencode 的 resume 目标是**服务端持久化的会话 id**（start() 的 engineSessionId）。
+      await runResumePhases({ engine, args, observer, recorder, makeAdapter });
+      return observer.report;
+    }
+    const adapter = makeAdapter();
     bindScenarioAnswerer(observer, adapter);
     try {
       await adapter.start();
