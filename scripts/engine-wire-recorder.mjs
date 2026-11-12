@@ -2717,6 +2717,9 @@ async function runEngine(mod, engine, args, recorder, plan) {
         cwd,
         permissionMode: 'default',
         turnTimeoutMin: 10,
+        // 默认模型（zen 免费档）走 opencode 自己的 auth；本机凭据写在 provider 配置里，
+        // 必须用 `--model provider/model` 指定已配置的模型，否则首回合 401。
+        ...(args.modelId ? { modelId: args.modelId } : {}),
         // 录制接缝：只读透传**解码后**的 v2 事件（比在 HTTP 流上 tee 稳，且与 replay
         // 夹具同形：{type, data}）。生产不传该选项 → 零行为变化。
         onSseTap: (evt) => recorder.record('ws', 'in', evt),

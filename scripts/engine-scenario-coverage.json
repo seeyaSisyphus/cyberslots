@@ -27,8 +27,8 @@
     "covered": 79,
     "legacy": 4,
     "n/a": 8,
-    "extra": 9,
-    "blocked": 2,
+    "extra": 10,
+    "blocked": 1,
     "byEngine": {
       "claude": {
         "covered": 14,
@@ -59,7 +59,7 @@
         "total": 14
       },
       "opencode": {
-        "blocked": 1,
+        "extra": 1,
         "legacy": 1,
         "total": 2
       },
@@ -743,9 +743,9 @@
     {
       "engine": "opencode",
       "scenario": "basic-turn",
-      "status": "blocked",
-      "reason": "本机没有 opencode 的模型凭据：serve 起来后首个回合即 session.step.failed{provider.auth, 401}，录出来必然是 error 回合（录制器拒绝落盘）。录制通道已就绪（onSseTap + 注册表），换有凭据的机器即可录。",
-      "unblock": "opencode auth login  # 先让 opencode serve 拿到模型凭据\nnode scripts/engine-wire-recorder.mjs --engine opencode --scenario basic-turn\n# 录成后删掉 environmentBlocked 条目、重跑 coverage --write，并给 test/snapshot/opencode.replay.test.ts 加 case"
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "2.2.7"
     },
     {
       "engine": "opencode",

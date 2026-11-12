@@ -53,7 +53,7 @@ const hubStub = { subscribe: () => () => undefined, subscribeDirectory: () => ()
  * 活跃回合与回合号必须显式设置 —— 无回合的 todo 帧按契约（I6）会被丢弃并审计，
  * 那是另一条负锚点，不该混进本场景。
  */
-function normalizeFrames(frames: unknown[]): unknown {
+function normalizeFrames(frames: unknown[], sessionId?: string): unknown {
   const events: EngineEvent[] = [];
   const adapter = new OpencodeAdapter({ cwd: '/tmp/proj' }, hostStub, hubStub, (e) => events.push(e));
   const internals = adapter as unknown as {
@@ -62,16 +62,38 @@ function normalizeFrames(frames: unknown[]): unknown {
     turnDone?: () => void;
     onSse(evt: { type: string; data: Json }): void;
   };
-  internals.sessionID = SESSION_ID;
+  internals.sessionID = sessionId ?? SESSION_ID;
   internals.turnId = 1;
   internals.turnDone = () => undefined;
 
-  for (const raw of frames) {
-    const frame = raw as WireFrame;
-    if (!frame?.type) throw new Error(`录制帧缺少 type：${JSON.stringify(raw).slice(0, 120)}`);
+  for (const frame of wireEvents(frames)) {
     internals.onSse({ type: frame.type, data: frame.data ?? {} });
   }
   return events;
+}
+
+/** 夹具里的 SSE 事件：老夹具是裸帧，recorder 产物是 `{channel:'ws',direction:'in',payload}` 信封。 */
+function wireEvents(frames: unknown[]): WireFrame[] {
+  const out: WireFrame[] = [];
+  for (const raw of frames) {
+    const rec = raw as { channel?: unknown; direction?: unknown; payload?: unknown };
+    if (typeof rec?.channel === 'string') {
+      if (rec.channel === 'ws' && rec.direction === 'in' && rec.payload !== undefined) {
+        out.push(rec.payload as WireFrame);
+      }
+      continue;
+    }
+    out.push(raw as WireFrame);
+  }
+  return out;
+}
+
+function sessionIdOf(frames: WireFrame[]): string | undefined {
+  for (const frame of frames) {
+    const data = frame.data as { sessionID?: unknown } | undefined;
+    if (typeof data?.sessionID === 'string') return data.sessionID;
+  }
+  return undefined;
 }
 
 const scenarios = listScenarios(ENGINE);
@@ -92,22 +114,32 @@ describe(`opencode 适配器会话回放（${scenarios.length} 个场景）`, ()
       // 归一化器标识必须与本测试实际调用的一致 —— 防止「场景声明用 A、测试却跑 B」。
       expect(meta.normalizer, `${scenario}/snapshot.json 的 normalizer 与测试不符`).toBe('opencode.onSse');
       expect(meta.description.length, `${scenario} 缺少 description`).toBeGreaterThan(0);
-      // 帧来自仓外 mock provider 真跑（已脱敏），未走 recorder 的通道完整性录制：
-      // 可回放、不得认证。若将来补真机录制，一并改这里与 fixture。
-      expect(meta.source, `${scenario}/snapshot.json 必须标注 source:'legacy-unverified'`).toBe(
-        'legacy-unverified',
-      );
+      // todowrite 是仓外 mock provider 产出的历史夹具（可回放、不得认证）；
+      // basic-turn 起是 recorder 真机录制（probe 证据，可认证）。
+      const isRecorded = meta.source === 'recorded';
+      if (scenario === 'todowrite') {
+        expect(meta.source, 'todowrite 必须标注 source:legacy-unverified').toBe('legacy-unverified');
+      } else {
+        expect(meta.source, `${scenario} 为真机录制，必须标注 source:'recorded'`).toBe('recorded');
+        expect(meta.engineVersionSource, `${scenario} 的版本必须是 probe 证据`).toBe('probe');
+      }
       expect(meta.protocolGen, `${scenario}/snapshot.json 缺少 protocolGen`).toBe('opencode.sse.v2');
 
-      // 夹具事实校验：真帧的 name 只在 started；success 没有 name。
-      const frames = readWireFrames(ref).map((f) => f as WireFrame);
-      const started = frames.find((f) => f.type === 'session.tool.input.started');
-      const success = frames.find((f) => f.type === 'session.tool.success');
-      expect(started?.data.name).toBe('todowrite');
-      expect(success).toBeDefined();
-      expect(success!.data.name, 'success 帧若带 name，这条回放就不覆盖 toolNames 缓存路径').toBeUndefined();
+      const frames = wireEvents(readWireFrames(ref));
+      if (scenario === 'todowrite') {
+        // 夹具事实校验：真帧的 name 只在 started；success 没有 name。
+        const started = frames.find((f) => f.type === 'session.tool.input.started');
+        const success = frames.find((f) => f.type === 'session.tool.success');
+        expect(started?.data.name).toBe('todowrite');
+        expect(success).toBeDefined();
+        expect(success!.data.name, 'success 帧若带 name，这条回放就不覆盖 toolNames 缓存路径').toBeUndefined();
+      } else {
+        expect(frames.length, `${scenario} 真机帧为空`).toBeGreaterThan(0);
+        expect(frames.some((f) => f.type.startsWith('session.')), `${scenario} 没有会话事件帧`).toBe(true);
+      }
 
-      const result = replayScenario(ref, normalizeFrames);
+      const sessionId = sessionIdOf(frames);
+      const result = replayScenario(ref, (raw) => normalizeFrames(raw, sessionId));
       if (mode === 'refresh') {
         writeExpected(ref, result.actual);
         return;
@@ -118,10 +150,20 @@ describe(`opencode 适配器会话回放（${scenarios.length} 个场景）`, ()
         expect(result.ok).toBe(true);
       }
 
-      // 明确断言「只有 plan.update」：不得落工具卡，也不得混入其它事件。
       const events = result.actual as EngineEvent[];
-      expect(events.map((e) => e.type)).toEqual(['plan.update']);
-      expect(events.filter((e) => e.type === 'tool.upsert')).toHaveLength(0);
+      if (scenario === 'todowrite') {
+        // 明确断言「只有 plan.update」：不得落工具卡，也不得混入其它事件。
+        expect(events.map((e) => e.type)).toEqual(['plan.update']);
+        expect(events.filter((e) => e.type === 'tool.upsert')).toHaveLength(0);
+        return;
+      }
+      // 真机 basic-turn：必须有回合收尾与正文增量（不能是空回放）。
+      expect(events.some((event) => event.type === 'turn.ended'), `${scenario} 没有回合收尾`).toBe(true);
+      expect(
+        events.some((event) => event.type === 'text.delta'),
+        `${scenario} 没有正文增量`,
+      ).toBe(true);
+      expect(isRecorded).toBe(meta.source === 'recorded');
     });
   }
 });

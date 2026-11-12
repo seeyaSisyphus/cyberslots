@@ -1,11 +1,20 @@
 [
   {
-    "type": "plan.update",
-    "turnId": 1,
     "entries": [
-      { "content": "探针任务一", "status": "pending" },
-      { "content": "探针任务二", "status": "in_progress" },
-      { "content": "探针任务三", "status": "completed" }
-    ]
+      {
+        "content": "探针任务一",
+        "status": "pending"
+      },
+      {
+        "content": "探针任务二",
+        "status": "in_progress"
+      },
+      {
+        "content": "探针任务三",
+        "status": "completed"
+      }
+    ],
+    "turnId": 1,
+    "type": "plan.update"
   }
 ]

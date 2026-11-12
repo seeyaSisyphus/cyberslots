@@ -179,12 +179,6 @@
   ],
   "environmentBlocked": [
     {
-      "engine": "opencode",
-      "scenario": "basic-turn",
-      "reason": "本机没有 opencode 的模型凭据：serve 起来后首个回合即 session.step.failed{provider.auth, 401}，录出来必然是 error 回合（录制器拒绝落盘）。录制通道已就绪（onSseTap + 注册表），换有凭据的机器即可录。",
-      "unblock": "opencode auth login  # 先让 opencode serve 拿到模型凭据\nnode scripts/engine-wire-recorder.mjs --engine opencode --scenario basic-turn\n# 录成后删掉 environmentBlocked 条目、重跑 coverage --write，并给 test/snapshot/opencode.replay.test.ts 加 case"
-    },
-    {
       "engine": "qoder",
       "scenario": "basic-turn",
       "reason": "本机 qodercli 未登录：ACP 握手后 start 挂起约 10 分钟，最终回合以 cancelled 收尾（endTurn=0），录制器拒绝落盘。适配器侧 createChannel 接缝存在，登录后可接录制通道（不要在未登录状态硬录）。",

@@ -306,6 +306,12 @@ node scripts/engine-wire-diff.mjs --old <baselineDir> --new <candidateDir> --cla
   改成明确点名的 **`subagent` 工具 + `run_in_background: true`** 才成功（wire 里的权威
   证据是 `subagent/catalog` 事件）。dsh 回放是归一化-only（没有事件面），所以断言落在
   录制帧上。
+- **opencode 已解锁并真机重录（2026-11-12）**：blocked 的真实原因不是「没凭据」，而是
+  **默认模型（zen 免费档）走 opencode 自己的 auth**——本机的凭据写在
+  `~/.config/opencode/opencode.json` 的 provider 配置里，必须 `--model-id
+  <provider>/<model>` 指定已配置模型（`opencode auth list` 显示空不代表不能用）。
+  录出 `opencode/basic-turn @2.2.7`（59 帧）并认证；旧 `todowrite` 仍是 legacy 参照。
+  回放器要能吃两种夹具形态（裸 SSE 帧 / `{channel:'ws',direction:'in',payload}` 信封）。
 - **opencode 的录制接缝已就位（`OpencodeAdapterOptions.onSseTap`）**：opencode 走
   `OpencodeServerHost` + HTTP/SSE，直接在 HTTP 流上 tee 要处理分块/重连；改成在
   **解码后的 v2 事件**上只读透传一份（与 replay 夹具同形：`{type, data}`）。生产不传
