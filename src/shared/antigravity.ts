@@ -97,8 +97,62 @@ export interface AntigravityAccountPoolSnapshot {
   activeSlot: AntigravityAccountSlotId;
   accounts: AntigravityAccountView[];
   queriedAt: number;
+  /** true = 宿主支持多账号隔离与自动切号；false = 共享 OS 凭据，仅默认账号可用。 */
+  multiAccountSupported?: boolean;
   /** true = 后台正在刷新额度；前端可据此轮询拿更新，不必阻塞首屏。 */
   refreshing?: boolean;
+}
+
+/**
+ * 判定当前账号池是否具备多账号能力（双端设置页与额度投影共用真源）。
+ * - 快照未加载时返回 false，避免非隔离平台首屏闪出无效开关或未验证槽位；
+ * - 优先读取主进程下发的 `multiAccountSupported`；
+ * - 若远端旧版主机或测试夹具未带该字段，按「存在任一非 unverified 备用槽」向后兼容。
+ */
+export function antigravityMultiAccountSupported(
+  pool: AntigravityAccountPoolSnapshot | undefined,
+): boolean {
+  if (!pool) return false;
+  if (typeof pool.multiAccountSupported === 'boolean') return pool.multiAccountSupported;
+  return pool.accounts.some((account) => account.slot !== 1 && account.status !== 'unverified');
+}
+
+/**
+ * 返回设置页应展示的账号列表：多账号平台展示全部槽位（1–4），
+ * 非隔离平台（如 Windows/macOS）收敛为默认账号（槽 1）。
+ */
+export function antigravityVisibleAccounts(
+  pool: AntigravityAccountPoolSnapshot | undefined,
+): AntigravityAccountView[] {
+  if (!pool) return [];
+  if (antigravityMultiAccountSupported(pool)) return pool.accounts;
+  const primary = pool.accounts.find((account) => account.slot === 1);
+  return primary ? [primary] : pool.accounts.slice(0, 1);
+}
+
+export interface AntigravityAccountRowActionState {
+  active: boolean;
+  configured: boolean;
+  needsLogin: boolean;
+  showSelect: boolean;
+  showAuthAction: boolean;
+}
+
+/** 统一计算账号行在不同平台能力下的「激活/切换/登录/退出」按钮显隐口径（双端共用）。 */
+export function antigravityAccountRowActions(
+  account: AntigravityAccountView,
+  activeSlot: AntigravityAccountSlotId | undefined,
+  multiAccount: boolean,
+): AntigravityAccountRowActionState {
+  const configured = account.configured ?? account.status === 'ready';
+  // 槽 1 在冷启动/刷新阶段（unknown）正在校验额度，不闪出「登录」按钮或隐藏当前高亮。
+  const needsLogin = account.slot === 1
+    ? account.status === 'auth-required' || account.status === 'restricted' || account.status === 'error'
+    : !configured || account.status === 'auth-required';
+  const active = multiAccount && activeSlot === account.slot;
+  const showSelect = multiAccount && configured && !needsLogin;
+  const showAuthAction = (multiAccount && account.slot !== 1) || needsLogin;
+  return { active, configured, needsLogin, showSelect, showAuthAction };
 }
 
 export interface AntigravityCatalogModelView {
@@ -154,7 +208,7 @@ export function antigravityAccountPoolToOmpQuota(
   options: AntigravityOmpQuotaOptions = {},
 ): OmpQuota {
   const accounts: OmpAccountQuota[] = [];
-  for (const account of snapshot.accounts) {
+  for (const account of antigravityVisibleAccounts(snapshot)) {
     // 明确未配置的槽不投影（防止删号后残留的额度缓存继续出现在用量页）。
     if (account.configured === false) continue;
     const windows = account.quota?.windows;

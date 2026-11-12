@@ -15,7 +15,7 @@ const tool: Extract<EngineEvent, { type: 'tool.upsert' }> = {
   type: 'tool.upsert', turnId: 1, toolCallId: 'tool-1', title: 'write', toolKind: 'edit', status: 'completed', content: {},
 };
 
-function harness(decision: AntigravityFailoverResult = { kind: 'switch', slot: 2 }) {
+function harness(decision: AntigravityFailoverResult = { kind: 'switch', slot: 2 }, overrides: Partial<AntigravityRecoveryHost> = {}) {
   const host: AntigravityRecoveryHost = {
     session: vi.fn(() => ({ slot: 1 as const, modelId: 'gemini-3.8-flash-low' })),
     autoSwitchEnabled: vi.fn(() => true),
@@ -26,6 +26,7 @@ function harness(decision: AntigravityFailoverResult = { kind: 'switch', slot: 2
     announce: vi.fn(async () => undefined),
     resume: vi.fn(async () => undefined),
     resumeGoal: vi.fn(async () => undefined),
+    ...overrides,
   };
   return { host, recovery: new AntigravityRecovery(host) };
 }
@@ -83,6 +84,20 @@ describe('AntigravityRecovery · 受控切号与同会话续跑', () => {
     expect(host.findFailover).not.toHaveBeenCalled();
     expect(host.handover).not.toHaveBeenCalled();
     expect(host.resume).not.toHaveBeenCalled();
+  });
+
+  it('单账号平台遇到硬 403 / ToS 播报单账号提示，不提及槽位号或自动切号链', async () => {
+    const { host, recovery } = harness(undefined, { multiAccountSupported: () => false });
+    recovery.notePrompt('s', { text: 'task' });
+    recovery.observe('s', { ...quotaError, code: 'antigravity-account-restricted', quotaExhausted: false });
+    recovery.observe('s', quotaEnded);
+    await recovery.pending('s');
+    expect(host.markRestricted).toHaveBeenCalledWith(1);
+    expect(host.announce).toHaveBeenCalledOnce();
+    const message = String(vi.mocked(host.announce).mock.calls[0]?.[1] ?? '');
+    expect(message).toContain('默认账号返回账号限制');
+    expect(message).not.toContain('账号 1');
+    expect(message).not.toContain('自动切号链已熔断');
   });
 
   it('候选账号受限或全池耗尽时如实公告，不伪造恢复成功', async () => {

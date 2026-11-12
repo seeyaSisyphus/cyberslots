@@ -22,8 +22,9 @@ export function createAntigravitySessionRecovery(deps: {
     },
     autoSwitchEnabled: (sessionId) => {
       const meta = deps.meta(sessionId);
-      return !!meta && deps.enabled(meta);
+      return !!meta && deps.enabled(meta) && pool().snapshot().multiAccountSupported === true;
     },
+    multiAccountSupported: () => pool().snapshot().multiAccountSupported === true,
     findFailover: (slot, modelId) => pool().findFailover(slot, modelId),
     cancelProbe: (slot) => pool().cancelUsage(slot),
     markRestricted: (slot) => pool().markRestricted(slot),

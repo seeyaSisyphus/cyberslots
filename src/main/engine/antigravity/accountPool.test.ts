@@ -831,7 +831,8 @@ describe('accountPool · 邮箱回退与日志缓存', () => {
 describe('accountPool · 真实 CLI 共享凭据安全闸', () => {
   it('未声明隔离能力时不探测备用槽、不允许登录选槽，也不自动切号', async () => {
     const root = makeRoot();
-    seedState(root, { version: 1, activeSlot: 2, accounts: {} });
+    // 即使备用槽 2 留有旧的 restrictedAt，非隔离模式下也不得误报为 { kind: 'restricted' }。
+    seedState(root, { version: 1, activeSlot: 2, accounts: { 2: { restrictedAt: 100 } } });
     const queried: number[] = [];
     const pool = new AntigravityAccountPool({
       rootDir: root,
@@ -841,6 +842,7 @@ describe('accountPool · 真实 CLI 共享凭据安全闸', () => {
     });
     pools.push(pool);
     expect(pool.activeSlot).toBe(1);
+    expect(pool.snapshot().multiAccountSupported).toBe(false);
     expect(pool.snapshot().accounts.slice(1).every((account) => account.status === 'unverified')).toBe(true);
     expect((await pool.queryAccount(2)).status).toBe('unverified');
     expect(queried).toEqual([]);
@@ -849,6 +851,12 @@ describe('accountPool · 真实 CLI 共享凭据安全闸', () => {
     await expect(pool.findFailover(1, 'gemini-3.8-flash-low')).resolves.toEqual({ kind: 'exhausted' });
     expect(queried).toEqual([1]);
     expect(pool.activeSlot).toBe(1);
+  });
+
+  it('开启隔离凭据支持时快照标记 multiAccountSupported 为 true', () => {
+    const root = makeRoot();
+    const pool = makePool(root, async () => quota(GEMINI_READY), () => 1000);
+    expect(pool.snapshot().multiAccountSupported).toBe(true);
   });
 });
 

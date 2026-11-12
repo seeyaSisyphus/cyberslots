@@ -362,6 +362,7 @@ export class AntigravityAccountPool {
   snapshot(): AntigravityAccountPoolSnapshot {
     return {
       activeSlot: this.state.activeSlot,
+      multiAccountSupported: this.credentialIsolated(2),
       accounts: ANTIGRAVITY_ACCOUNT_SLOTS.map((slot) => {
         const persisted = this.state.accounts[slot];
         const configured = this.hasStoredCredentials(slot);
@@ -559,6 +560,8 @@ export class AntigravityAccountPool {
     this.setCooldown(current, channel, reset);
     for (const slot of ANTIGRAVITY_ACCOUNT_SLOTS) {
       if (slot === current || this.loggedOut.has(slot)) continue;
+      // 非隔离平台禁止把残留的备用槽 restrictedAt 当作熔断信号。
+      if (!this.credentialIsolated(slot)) continue;
       if (this.disposed) return { kind: 'unconfirmed' };
       if (this.restricted(slot)) return { kind: 'restricted' };
       const cooldown = this.state.accounts[slot]?.cooldowns?.[channel] ?? (this.state.accounts[slot]?.cooldowns ? 0 : this.state.accounts[slot]?.cooldownUntil ?? 0);
