@@ -56,9 +56,9 @@ import type {
   WorkflowRunView,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
-import { buildToolCard, buildToolContent, syntheticCardId } from '../toolCard';
-import { ToolCardRegistry, type ToolCardPatch, type ToolCardState } from '../lifecycle/toolCardRegistry';
-import { QuestionRegistry } from '../lifecycle/questionRegistry';
+import { buildToolContent, syntheticCardId } from '../toolCard';
+import { ToolCardController } from '../lifecycle/toolCardController';
+import { QuestionFlowController, type QuestionFlowStep } from '../lifecycle/questionFlowController';
 import { compactionCardTitleText } from '../compactionFormat';
 import {
   isWorkflowToolName,
@@ -355,14 +355,13 @@ export class DshAdapter implements EngineAdapter, Continuable {
    *  变了才再报一条 —— 同一次故障反复投递不刷屏，改成另一组失败照常报（如实）。 */
   private reportedBundleFailures: string | undefined;
   private turnDone: (() => void) | undefined;
-  /** 主工具卡状态机（内核件 `lifecycle/toolCardRegistry`）：开卡 upsert、终态只能 settle。
-   *
-   *  dsh 的终态形态是**整卡重建 content**（迁移前的 `PendingToolCards` 台账把开卡
-   *  diff/locations/command 补回终态帧）—— 现在由 registry 逐键 merge 保证「开卡有、
-   *  终态不再声明」的结构键一个不少，结构上不可能被终态帧冲掉。
-   *  后台任务 / 子代理 / workflow / 压缩等**合成卡**不走本状态机（各有自己的卡片
-   *  生命周期，与主工具卡的开卡/终态配对无关）。 */
-  private readonly toolCards = new ToolCardRegistry();
+  /** 主工具卡控制器（内核件 `lifecycle/toolCardController`）：开卡 upsert、终态只能 settle，
+   *  保证开卡时写入的 diff / locations / command 等结构键不会被终态帧冲掉。 */
+  private readonly toolCards = new ToolCardController({
+    emit: (ev) => this.emit(ev),
+    getCwd: () => this.opts.cwd,
+    terminalMode: 'full',
+  });
   private readonly turnWatchdog: TurnWatchdog;
   private turnHadError = false;
   /** 用户主动点停止 → cancel() 置 true，turnEnd aborted 据此报 cancelled。 */
@@ -429,13 +428,11 @@ export class DshAdapter implements EngineAdapter, Continuable {
 
   /** 未决审批的瀑布 eventId 集合（应答 = host.respondEvent(eventId, …)）。 */
   private readonly pendingApprovals = new Set<string>();
-  /** ask_user 提问流（uiId → flow；minimal preset 无 ask_user，防御性处理）。 */
-  private readonly questionFlows = new Map<string, DshQuestionFlow>();
-  /** 提问状态机（内核件 `lifecycle/questionRegistry`）：待答/已答/跳过/结清单一真源。
-   *  `questionFlows` 降级为协议聚合（eventId/questions/uiId），答案不再另存 ——
-   *  收卡结论与整批回包都从 registry 账推导（契约 521：作答不丢）。 */
-  private readonly questions = new QuestionRegistry();
-  private readonly questionSteps = new Map<string, { flow: DshQuestionFlow; idx: number }>();
+  /** ask_user 提问流控制器（内核件 `lifecycle/questionFlowController`）：flow / step /
+   *  待答 / 已答 / 跳过 / 结清单一真源（契约 521：作答不丢）。 */
+  private readonly questions = new QuestionFlowController<DshQuestionFlow>({
+    emit: (ev) => this.emit(ev),
+  });
   /** 待确认的 steer 注入台账（requestId → 预登记 messageId / 引擎收件箱项 id）。
    *  用 Map 而非单槽：连续两条 steer 可以同时在途，单槽会让先发那条的
    *  requestId 丢失（既确认不了也撤回不了）。 */
@@ -759,9 +756,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
     // 在途的插件加载状态复读同样作废（会话关闭后不得再 emit 公告）。
     this.pluginEpoch++;
     this.pendingApprovals.clear();
-    this.questionFlows.clear();
     this.questions.clear();
-    this.questionSteps.clear();
     this.workflowViews.clear();
     this.pendingWorkflows.length = 0;
     this.workflowRunToCallId.clear();
@@ -987,7 +982,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
     this.cancelRequested = true;
     // 挂起审批/提问先拒掉：取消后引擎不再等待应答（opencode 先例）。
     for (const eventId of [...this.pendingApprovals]) this.answerPermission(eventId);
-    for (const requestId of [...this.questionSteps.keys()]) this.answerPermission(requestId);
+    for (const requestId of this.questions.pendingIds()) this.answerPermission(requestId);
     const conn = this.host.conn();
     if (!conn) return;
     await dshRpc(conn, 'session/cancel', sessionCancelArgs(this.sessionID), DSH_CONTROL_TIMEOUT_MS)
@@ -1076,7 +1071,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
     this.turnWatchdog.resume();
 
     // ask_user 提问流。
-    const step = this.questionSteps.get(requestId);
+    const step = this.questions.pendingStep(requestId);
     if (step) {
       this.answerQuestionStep(step, optionId, note);
       return;
@@ -1416,41 +1411,16 @@ export class DshAdapter implements EngineAdapter, Continuable {
         //     真正的命令在引擎自己的执行包装里（`try { Invoke-Expression "<cmd>" } …`），
         //     取出来当标签，否则整屏卡面都是同一个词、完全无法分辨。
         const parts = dshToolCardParts(evt.name, args, mapToolKind(evt.name));
-        // 命令类卡：参数 JSON 的 command 字段还原为 shell 原文进 content.command —— 卡面 title
-        // 只做展示清洗，展开区随时能查「到底怎么执行的」（Command 段）；不再写 text
-        //（结果帧才写 text=输出，避免参数在结果到达前被当输出显示、或与 Command 段重复）。
-        // 非命令类卡仍走 text 承载参数（ToolLine 只读 text）。编辑路径与内容回执按原生参数提取。
-        const opened = buildToolCard(
-          {
-            turnId: this.turnId,
-            toolCallId: evt.callId || syntheticCardId(`call-${evt.name}`),
-            title: parts.title,
-            toolKind: parts.toolKind,
-            toolName: evt.name,
-            status: 'in_progress',
-            locations: parts.locations,
-            content: parts.content,
-          },
-          { cwd: this.opts.cwd },
-        );
-        if (opened) {
-          // 开卡帧**保持本帧形状**（dsh 的 tool/call 帧是自包含整卡：标题/种类/窗口
-          // 结构/正文一次给全，渲染层据此立卡）。registry 只做状态记账：把**已发射
-          // 的那一帧**原样入账（含 buildToolCard 已清洗的标题与已过滤的 locations），
-          // 终态帧据此合并，开卡结构不会因「终态只带结果正文」而丢失。
-          // 归属开卡回合：二次开卡可能落在后续回合（迟到 tool/call），registry 不允许
-          // 跨回合写，事件 turnId 仍按本帧（对齐 kimi/omp/codex 的既有行为）。
-          const existing = this.toolCards.get(opened.toolCallId);
-          this.toolCards.upsert(opened.toolCallId, existing?.turnId ?? opened.turnId, {
-            ...(opened.toolName === undefined ? {} : { toolName: opened.toolName }),
-            ...(opened.toolKind === undefined ? {} : { toolKind: opened.toolKind }),
-            ...(opened.title === undefined ? {} : { title: opened.title }),
-            ...(opened.status === undefined ? {} : { status: opened.status }),
-            ...(opened.content === undefined ? {} : { content: opened.content }),
-            ...(opened.locations === undefined ? {} : { locations: opened.locations }),
-          });
-          this.emit(opened);
-        }
+        this.toolCards.emitOpen({
+          turnId: this.turnId,
+          toolCallId: evt.callId || syntheticCardId(`call-${evt.name}`),
+          title: parts.title,
+          toolKind: parts.toolKind,
+          toolName: evt.name,
+          status: 'in_progress',
+          locations: parts.locations,
+          content: parts.content,
+        });
         return;
       }
       case 'toolResult': {
@@ -1525,28 +1495,13 @@ export class DshAdapter implements EngineAdapter, Continuable {
           ...(matches !== undefined ? { matches } : {}),
           ...(images.length ? { images } : {}),
         });
-        const resultPatch: ToolCardPatch = {
-          status: evt.isError ? 'failed' : 'completed',
-          ...(resultContent === undefined ? {} : { content: resultContent }),
-          // 空数组不算「本帧声明」：迁移前 `locations?.length ? locations : pending.locations`
-          // 同样把空值视为「保持开卡值」（虚拟路径过滤后可能为空）。
-          ...(patch.locations?.length ? { locations: patch.locations } : {}),
-        };
-        const existing = this.toolCards.get(toolCallId);
-        // 未开卡（跨代/迟到/兜底 result 帧）显式单帧兜底：保持迁移前「终态帧可自成一卡」
-        // 的行为，不因内核接入丢卡；跨回合迟到终态同理（registry 归属开卡回合，事件帧
-        // 仍发本帧回合）。
-        const state: ToolCardState = existing === undefined
-          ? this.toolCards.openAndSettle(toolCallId, this.turnId, resultPatch)
-          : this.toolCards.settle(toolCallId, existing.turnId, resultPatch);
-        const card = buildToolCard({
+        this.toolCards.emitSettle({
           turnId: this.turnId,
           toolCallId,
-          status: state.status,
-          ...(state.locations === undefined ? {} : { locations: state.locations }),
-          ...(state.content === undefined ? {} : { content: state.content }),
+          status: evt.isError ? 'failed' : 'completed',
+          ...(resultContent === undefined ? {} : { content: resultContent }),
+          ...(patch.locations?.length ? { locations: patch.locations } : {}),
         });
-        if (card) this.emit(card);
         return;
       }
       case 'workflowRunStart':
@@ -1634,16 +1589,13 @@ export class DshAdapter implements EngineAdapter, Continuable {
           if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
           return;
         }
-        for (const flow of [...this.questionFlows.values()]) {
+        for (const flow of [...this.questions.flowValues()]) {
           if (flow.eventId !== evt.eventId) continue;
-          for (const [id, s] of [...this.questionSteps]) {
-            if (s.flow === flow) {
-              this.questionSteps.delete(id);
-              this.questions.settle(id, 'cancelled');
-              this.emit({ type: 'permission.resolved', requestId: id });
-            }
-          }
-          this.questionFlows.delete(flow.uiId);
+          this.questions.finishFlow(flow.uiId, {
+            settleOutcome: 'cancelled',
+            emitResolved: true,
+            skipOptionId: null,
+          });
         }
         return;
       }
@@ -1656,15 +1608,12 @@ export class DshAdapter implements EngineAdapter, Continuable {
           this.pendingApprovals.delete(eventId);
           this.emit({ type: 'permission.resolved', requestId: eventId });
         }
-        for (const flow of [...this.questionFlows.values()]) {
-          for (const [id, s] of [...this.questionSteps]) {
-            if (s.flow === flow) {
-              this.questionSteps.delete(id);
-              this.questions.settle(id, 'cancelled');
-              this.emit({ type: 'permission.resolved', requestId: id });
-            }
-          }
-          this.questionFlows.delete(flow.uiId);
+        for (const flow of [...this.questions.flowValues()]) {
+          this.questions.finishFlow(flow.uiId, {
+            settleOutcome: 'cancelled',
+            emitResolved: true,
+            skipOptionId: null,
+          });
         }
         // $events 流断线期间的 `commands/change` 广播已丢 —— 重连即重拉命令目录
         //（官方客户端 `connection/reset` → `directory.resetConnected()` 同义）。
@@ -1822,23 +1771,19 @@ export class DshAdapter implements EngineAdapter, Continuable {
     const parsed = parseJsonObject(argsText);
     const description = strOf(parsed?.description) ?? name;
     const captured = captureTaskPrompt(parsed?.prompt);
-    const opened = buildToolCard(
-      {
-        turnId: this.turnId,
-        toolCallId: callId,
-        title: description,
-        toolKind: 'task',
-        toolName: name,
-        status: 'in_progress',
-        content: buildToolContent({
-          background: true,
-          subagent: {},
-          ...(captured ?? {}),
-        }),
-      },
-      { cwd: this.opts.cwd },
-    );
-    if (opened) this.emit(opened);
+    this.toolCards.emitOpen({
+      turnId: this.turnId,
+      toolCallId: callId,
+      title: description,
+      toolKind: 'task',
+      toolName: name,
+      status: 'in_progress',
+      content: buildToolContent({
+        background: true,
+        subagent: {},
+        ...(captured ?? {}),
+      }),
+    });
     this.pendingSubagents.push({ callId, label: description, turnId: this.turnId });
   }
 
@@ -2057,7 +2002,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
 
   /** 同上，但视图由调用方给定（终态补读时原视图已随台账释放，手里只有快照）。 */
   private emitWorkflowView(callId: string, view: WorkflowRunView): void {
-    const card = buildToolCard(
+    this.toolCards.emitUpsert(
       {
         turnId: this.turnId,
         toolCallId: callId,
@@ -2067,9 +2012,8 @@ export class DshAdapter implements EngineAdapter, Continuable {
         status: view.status,
         content: buildToolContent({ workflow: workflowViewClone(view) }),
       },
-      { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
+      { cleanTitle: 'execute-only' },
     );
-    if (card) this.emit(card);
   }
 
   /**
@@ -2236,30 +2180,23 @@ export class DshAdapter implements EngineAdapter, Continuable {
       // 才能看见它；终态由 tool-jobs 通知按 jobId 结算。
       this.bg.register(backgroundJob[1]!, { title: view?.label ?? 'background subagent' });
       this.railTasks.subagentStart(backgroundJob[1]!, view?.label ?? 'background subagent');
-      const frame = buildToolCard({
+      this.toolCards.emitOpen({
         turnId: view?.turnId ?? this.turnId,
         toolCallId: callId,
         content: buildToolContent({ receipt: true, text }),
       });
-      if (frame) this.emit(frame);
       return true;
     }
     const continuable = SUBAGENT_CREATED_RE.exec(body);
     if (continuable || SUBAGENT_FOREGROUND_RE.test(body)) {
-      // 回执 token 在 0.2.2-alpha.3 起是**子代理名**（`agent-1` / `reviewer/checker`），
-      // 不再是 childId —— 正常路径的后台账本登记已移到 `attachSubagentCatalog` 的
-      // catalog 认领点（用权威 childId）。这里只保留**旧版回执的兼容兜底**：catalog
-      // 缺失（异常/历史帧）且 token 是 UUID 形态时，仍按旧语义登记，否则不登记
-      //（名字形态绝不能被当成 childId，否则结算永远对不上）。
       if (continuable && view === undefined && SUBAGENT_LEGACY_ID_RE.test(continuable[1] ?? '')) {
         this.subagentBackground.register(continuable[1], 'background subagent');
       }
-      const frame = buildToolCard({
+      this.toolCards.emitOpen({
         turnId: view?.turnId ?? this.turnId,
         toolCallId: callId,
         content: buildToolContent({ receipt: true, text }),
       });
-      if (frame) this.emit(frame);
       return true;
     }
     // 前台派发：工具调用已返回，产物就是这张卡的结果。
@@ -2408,7 +2345,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
       text: i === 0 ? t.response : `\n\n${t.response}`,
       ts: 0,
     }));
-    const frame = buildToolCard({
+    this.toolCards.emitOpen({
       turnId: this.subagents.get(childId)?.turnId ?? this.turnId,
       toolCallId: callId,
       content: buildToolContent({
@@ -2437,7 +2374,6 @@ export class DshAdapter implements EngineAdapter, Continuable {
           : {}),
       }),
     });
-    if (frame) this.emit(frame);
   }
 
   // ---------------------------------------------------- subagent live stream
@@ -2496,12 +2432,11 @@ export class DshAdapter implements EngineAdapter, Continuable {
   private emitChildFrame(childId: string, state: DshChildStreamState, frame: SubagentProgressFrame): void {
     if (state.closed || this.disposed) return;
     if (frame.transcript?.length) state.sawEntries = true;
-    const card = buildToolCard({
+    this.toolCards.emitOpen({
       turnId: this.subagents.get(childId)?.turnId ?? this.turnId,
       toolCallId: state.callId,
       content: buildToolContent({ progress: frame }),
     });
-    if (card) this.emit(card);
   }
 
   /**
@@ -2641,12 +2576,11 @@ export class DshAdapter implements EngineAdapter, Continuable {
   /** 路由模型早出（子流快照投影 → 卡面模型徽标；engine 权威口径与结算一致）。 */
   private emitChildModel(childId: string, state: DshChildStreamState, sel: DshModelSelection): void {
     if (!sel.provider || !sel.model) return;
-    const card = buildToolCard({
+    this.toolCards.emitOpen({
       turnId: this.subagents.get(childId)?.turnId ?? this.turnId,
       toolCallId: state.callId,
       content: buildToolContent({ subagent: { model: `${sel.provider}/${sel.model}`, modelSource: 'engine' } }),
     });
-    if (card) this.emit(card);
   }
 
   /**
@@ -2693,7 +2627,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
       if (at < 0) return;
       this.pendingSubagents.splice(at, 1);
     }
-    const frame = buildToolCard({
+    this.toolCards.emitSettle({
       turnId: view?.turnId ?? this.turnId,
       toolCallId: callId,
       status,
@@ -2703,7 +2637,6 @@ export class DshAdapter implements EngineAdapter, Continuable {
         ...(text ? { text } : {}),
       }),
     });
-    if (frame) this.emit(frame);
     // 收卡即收尾 + 补明细（模型/过程/用量）：**唯一漏斗在此** —— 三个收卡调用点
     // （结算通知 / 前台就地 / 作业通知）都经本方法。三个结构性保证：
     //   · 幂等闸之上：`view?.settled` 早退在其前 → 重复结算**不会**重复收尾/发 RPC；
@@ -2754,7 +2687,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
     // 客户端自造 id 的引擎（claude/codex/omp）一律用 randomUUID，此处对齐；
     // kimi/opencode 的提问 id 取自服务端（question_id / form.id），不在本对照面内。
     const flow: DshQuestionFlow = { eventId, questions: questions.slice(0, 4), answers: [], uiId: `dq-${randomUUID()}` };
-    this.questionFlows.set(flow.uiId, flow);
+    this.questions.beginFlow(flow.uiId, flow);
     this.surfaceQuestionStep(flow, 0);
   }
 
@@ -2762,7 +2695,6 @@ export class DshAdapter implements EngineAdapter, Continuable {
   private surfaceQuestionStep(flow: DshQuestionFlow, idx: number): void {
     const q = flow.questions[idx]!;
     const requestId = `${flow.uiId}#${idx}`;
-    this.questionSteps.set(requestId, { flow, idx });
     const prefix = flow.questions.length > 1 ? `(${idx + 1}/${flow.questions.length}) ` : '';
     // 计划评审（`exit_plan_mode` 的 `intent: {kind:'plan-review', approve}`）：
     // 引擎问的是「批准这份计划吗」，但默认的通用提问卡把它渲染成一张普通选项列表
@@ -2801,11 +2733,10 @@ export class DshAdapter implements EngineAdapter, Continuable {
       : [q.header ?? '', q.detail ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
           .filter(Boolean)
           .join('\n');
-    this.questions.open(requestId, {
+    this.questions.openStep(requestId, flow.uiId, flow, idx, {
       ...(q.header === undefined ? {} : { header: q.header }),
       ...(q.multiSelect === true ? { multi: true } : {}),
       options,
-      flowId: flow.uiId,
       turnId: this.turnId,
     });
     this.emit({
@@ -2826,7 +2757,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
   }
 
   /** 单问作答记账；跳过/取消 = 整批 cancel（不造假答案）；收齐整批应答。 */
-  private answerQuestionStep(step: { flow: DshQuestionFlow; idx: number }, optionId?: string | string[], note?: string): void {
+  private answerQuestionStep(step: QuestionFlowStep<DshQuestionFlow>, optionId?: string | string[], note?: string): void {
     const { flow, idx } = step;
     const requestId = `${flow.uiId}#${idx}`;
     const noteText = note?.trim();
@@ -2839,45 +2770,41 @@ export class DshAdapter implements EngineAdapter, Continuable {
     // 当成字面答案记进 `selected: ['__back__']` 提交给引擎。四家引擎（claude/
     // codex/omp/kimi）同款兜底，此处对齐。
     if (!noteText && optionId === ASK_BACK_OPTION_ID) {
-      if (idx > 0) {
-        this.questionSteps.delete(requestId);
-        this.questions.settle(requestId, 'cancelled');
-        this.emit({ type: 'permission.resolved', requestId });
-        this.surfaceQuestionStep(flow, idx - 1);
+      const back = this.questions.handleBack(requestId, { emitResolved: true });
+      if (back) {
+        this.surfaceQuestionStep(back.flow, back.prevIdx);
         return;
       }
       optionId = undefined; // 首题回切 → 落下方取消支
     }
-    this.questionSteps.delete(requestId);
     if (!noteText && (!optionId || optionId === 'skip')) {
       // 取消整批（含未出卡步骤）：rejected 支应答。
-      for (const [id, s] of [...this.questionSteps]) {
-        if (s.flow !== flow) continue;
-        this.questionSteps.delete(id);
-        this.questions.settle(id, 'cancelled');
-      }
-      this.questionFlows.delete(flow.uiId);
+      this.questions.finishFlow(flow.uiId, { settleOutcome: 'cancelled', emitResolved: false });
       void this.host.respondEvent(flow.eventId, questionCancelOutcome()).catch(() => undefined);
       this.emit({ type: 'permission.resolved', requestId, optionId });
       if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
       return;
     }
     const selected = noteText ? [] : Array.isArray(optionId) ? optionId : [String(optionId)];
-    this.questions.answer(requestId, {
-      selected,
-      ...(noteText ? { custom: noteText } : {}),
-    });
-    this.questions.settle(requestId, 'answered');
+    this.questions.recordAnswer(
+      requestId,
+      {
+        selected,
+        ...(noteText ? { custom: noteText } : {}),
+      },
+      'answered',
+      null,
+    );
     this.emit({ type: 'permission.resolved', requestId, optionId, note: noteText });
     if (idx + 1 < flow.questions.length) {
       this.surfaceQuestionStep(flow, idx + 1);
       return;
     }
-    this.questionFlows.delete(flow.uiId);
+    this.questions.deleteFlow(flow.uiId);
     // 整批回包从 registry 账推导（唯一答案源；跳过/取消已在上面的分支结清）。
     const answers = flow.questions
       .map((q, i) => {
-        const state = this.questions.get(`${flow.uiId}#${i}`);
+        const state = this.questions.getQuestion(`${flow.uiId}#${i}`);
         const answer = state?.answer;
         if (answer === undefined) return undefined;
         return {
@@ -3114,8 +3041,6 @@ export class DshAdapter implements EngineAdapter, Continuable {
     // 回合收尾：未答提问显式结清（未答 → skipped，已答按答案结算），清索引 ——
     // 不允许 pending 悬空（契约 521）。卡面由 turn.ended 折叠统一收口，不额外发事件。
     this.questions.settleOpen('turn-end');
-    this.questionSteps.clear();
-    this.questionFlows.clear();
     this.turnDone = undefined;
     this.spontaneous = false;
     this.engineTurn = undefined;
@@ -3435,11 +3360,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
 
   /** 压缩卡的一帧（手动 / 自动共用；`tool.upsert` 按 id 原位更新）。 */
   private emitCompactCard(card: { id: string; turnId: number }, status: ToolCallStatus, title: string): void {
-    const frame = buildToolCard(
-      { turnId: card.turnId, toolCallId: card.id, title, toolKind: 'compact', status },
-      { cwd: this.opts.cwd },
-    );
-    if (frame) this.emit(frame);
+    this.toolCards.emitUpsert({ turnId: card.turnId, toolCallId: card.id, title, toolKind: 'compact', status });
   }
 
   /**

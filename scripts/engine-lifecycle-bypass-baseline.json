@@ -1,32 +1,22 @@
 {
   "version": 1,
-  "updatedAt": "2026-11-11",
-  "reason": "G6 基线按 HEAD 提交树生成（含 as const/&&/属性访问判别），只减不增",
+  "updatedAt": "2026-11-12",
+  "reason": "Wave 2a: tighten DshAdapter G6 baseline to 0",
   "files": {
     "src/main/engine/claude/ClaudeAdapter.ts": {
       "raw": 0,
-      "terminal": 15,
-      "fingerprint": "33952af511da20a2"
+      "terminal": 14,
+      "fingerprint": "c905173da4db410d"
     },
     "src/main/engine/codex/CodexAdapter.ts": {
       "raw": 0,
-      "terminal": 4,
-      "fingerprint": "3635b40a127adda5"
-    },
-    "src/main/engine/dsh/DshAdapter.ts": {
-      "raw": 0,
-      "terminal": 1,
-      "fingerprint": "ffa26dbfc1fdf50a"
-    },
-    "src/main/engine/kimi/KimiKapAdapter.ts": {
-      "raw": 0,
-      "terminal": 5,
-      "fingerprint": "81018824aeae8bb8"
+      "terminal": 3,
+      "fingerprint": "6c541e7bb469856e"
     },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
       "raw": 0,
-      "terminal": 5,
-      "fingerprint": "3bf57912cbff2d75"
+      "terminal": 4,
+      "fingerprint": "334de65ea31e1ce2"
     }
   }
 }

@@ -33,15 +33,14 @@ import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { readCommandBody, skillReadInstruction, substituteArgs } from '../../slash/slashService';
-import { buildToolCard, SettledTools } from '../toolCard';
-import { ToolCardRegistry, type ToolCardPatch } from '../lifecycle/toolCardRegistry';
+import { ToolCardController } from '../lifecycle/toolCardController';
 import {
-  QuestionRegistry,
+  QuestionFlowController,
   type QuestionSettleReason,
-} from '../lifecycle/questionRegistry';
+} from '../lifecycle/questionFlowController';
 import { TurnUsageAccumulator, bucketsToBreakdown, diffBreakdown } from '../turnUsage';
 import { TurnWatchdog } from '../turnWatchdog';
-import { readInlineImageCapped } from '../imageCap';
+import { collectPiImages, formatPiAttachmentNotes, piToolStartContent } from './piAttachments';
 import { rememberPiCatalog, setPiCatalogAuthority } from './piCatalog';
 import {
   clampPiThinkingLevel,
@@ -52,13 +51,11 @@ import {
   piModelSlug,
   piThinkingLevels,
   piToolCalls,
-  piToolDiff,
   piToolKind,
   piToolLocations,
   piToolResultText,
   piToolStatus,
   piToolTitle,
-  piToolWriteContent,
   piUsageBuckets,
   piUsageCost,
   piUsageTotals,
@@ -161,21 +158,22 @@ export class PiAdapter implements EngineAdapter {
   private turnError: { message: string; code?: string; transient?: boolean } | undefined;
   private spontaneous = false;
   private readonly toolArgs = new Map<string, Record<string, unknown>>();
-  private readonly settledTools = new SettledTools();
-  /** 主工具卡状态机（内核件 `lifecycle/toolCardRegistry`）：开卡 upsert、终态只能 settle。
-   *  pi 的终态帧是**补丁语义**（只带 status + 结果正文），开卡结构由渲染层折叠保活；
-   *  registry 在这里保证「终态之后迟到的开卡/进度帧」不会把状态打回进行中，并为后续
-   *  迁移保留结构合并能力（事件帧形状不变，expected 不变）。 */
-  private readonly toolCards = new ToolCardRegistry();
+  /** 主工具卡控制器（内核件 `lifecycle/toolCardController`）：开卡 upsert、终态只能 settle，
+   *  内持 `SettledTools` 防止终态后迟到非终态帧打回进行中；终态按 patch 形态发出。 */
+  private readonly toolCards = new ToolCardController({
+    emit: (ev) => this.emit(ev),
+    getCwd: () => this.opts.cwd,
+    terminalMode: 'patch',
+    settledGuard: true,
+  });
   private readonly toolProgressAt = new Map<string, number>();
   private streamText = '';
   private streamThinking = '';
   private streamUsage: ReturnType<typeof bucketsToBreakdown> | undefined;
   private readonly pendingUi = new Map<string, PiPendingUi>();
-  /** 提问卡状态机（内核件 `lifecycle/questionRegistry`）：开卡 / 作答 / 收卡唯一真源。
-   *  pi 的扩展 UI 是**单对话框**，应答同步回写引擎、没有「按账重建整卡」的出口，
-   *  故事件帧形状不变；registry 保证终态出口不擦答案、迟到作答幂等丢弃。 */
-  private readonly questions = new QuestionRegistry();
+  /** 提问卡控制器（内核件 `lifecycle/questionFlowController`）：开卡 / 作答 / 收卡唯一真源。
+   *  pi 的扩展 UI 是单对话框，应答同步回写引擎，控制器保证终态出口不擦答案。 */
+  private readonly questions = new QuestionFlowController<never>();
   private readonly turnWatchdog: TurnWatchdog;
   /** 本回合是否已提示过「正文对不上」（一次/回合，防刷屏）。 */
   private streamRepairNoticed = false;
@@ -212,7 +210,7 @@ export class PiAdapter implements EngineAdapter {
 
   async start(): Promise<{ engineSessionId: string }> {
     if (this.started) return { engineSessionId: this.engineSessionId };
-    this.toolCards.clear();
+    this.toolCards.clear({ keepSettled: true });
     this.emit({ type: 'session.status', status: 'starting' });
 
     const probe = this.opts.probeVersion ?? probePiVersion;
@@ -366,8 +364,8 @@ export class PiAdapter implements EngineAdapter {
       // 每条 prompt 携带当前界面档（所见即所得）：档位变化经会话级 RPC 生效。
       await this.setThinkingLevel(clampPiThinkingLevel(this.model, effort)).catch(() => undefined);
     }
-    const images = this.collectImages(attachments);
-    const noteText = this.attachmentNotes(attachments, images.inlined);
+    const images = collectPiImages(attachments);
+    const noteText = formatPiAttachmentNotes(attachments, images.inlined);
     const message = noteText ? `${text}\n\n${noteText}` : text;
     this.startTurn(false);
     let response;
@@ -502,7 +500,7 @@ export class PiAdapter implements EngineAdapter {
     const selected = Array.isArray(optionId) ? optionId : option ? [option] : [];
     const hasAnswer = selected.length > 0 || noteHasText;
     if (hasAnswer) {
-      this.questions.answer(requestId, {
+      this.questions.answerPending(requestId, {
         selected,
         ...(noteHasText ? { custom: rawNote } : {}),
       });
@@ -764,8 +762,8 @@ export class PiAdapter implements EngineAdapter {
   async steer(text: string, attachments?: string[], _messageId?: string): Promise<boolean> {
     const channel = this.channel;
     if (!channel || !this.turnActive) return false;
-    const images = this.collectImages(attachments);
-    const noteText = this.attachmentNotes(attachments, images.inlined);
+    const images = collectPiImages(attachments);
+    const noteText = formatPiAttachmentNotes(attachments, images.inlined);
     const message = noteText ? `${text}\n\n${noteText}` : text;
     const res = await channel.request(
       { type: 'steer', message, ...(images.blocks.length ? { images: images.blocks } : {}) },
@@ -788,7 +786,7 @@ export class PiAdapter implements EngineAdapter {
     this.settlePendingUi('dispose');
     this.pauseReasons.clear();
     this.clearRetryTimer();
-    this.toolCards.clear();
+    this.toolCards.clear({ keepSettled: true });
     // 未完成回合的账必须收尾（红线 2：终态减记）。
     this.failTurn(new Error('pi adapter disposed'));
     if (channel) await channel.dispose();
@@ -974,7 +972,6 @@ export class PiAdapter implements EngineAdapter {
     this.turnUsage.reset();
     this.streamRepairNoticed = false;
     this.summarizationRetrySeen.clear();
-    this.settledTools.clear();
     this.toolCards.clear();
     // 新回合起点自愈：上一代/上一回合若留下挂起 UI 或暂停原因，先结算清空
     //（上一代属于被放弃的回合 → cancel，不是本轮 turn-end）。
@@ -1217,7 +1214,7 @@ export class PiAdapter implements EngineAdapter {
                 // "submit" 回喂引擎。作答只走自由文本（note/prefill）。
                 [];
         // 开卡单一真源：同一 pending 卡重发是幂等 upsert（不重置已落账作答）。
-        this.questions.open(requestId, {
+        this.questions.openQuestion(requestId, {
           options,
           turnId: this.turnId,
           ...(req.title ? { header: req.title } : {}),
@@ -1673,50 +1670,20 @@ export class PiAdapter implements EngineAdapter {
     this.turnWatchdog.holdTool(id);
   }
 
-  private emitToolStart(id: string, name: string, args: Record<string, unknown>, parentToolCallId?: string): void {
+  private emitToolStart(id: string, name: string, args: Record<string, unknown>, _parentToolCallId?: string): void {
     this.toolArgs.set(id, args);
     const kind = piToolKind(name);
-    const existing = this.toolCards.get(id);
-    this.toolCards.upsert(id, existing?.turnId ?? this.turnId, {
+    const startContent = piToolStartContent(kind, args);
+    this.toolCards.emitOpen({
+      turnId: this.turnId,
+      toolCallId: id,
       toolName: name,
       title: piToolTitle(name, args),
       toolKind: kind,
       status: 'in_progress',
       locations: piToolLocations(args),
-      ...(this.toolStartContent(kind, args) === undefined
-        ? {}
-        : { content: this.toolStartContent(kind, args) }),
+      ...(startContent === undefined ? {} : { content: startContent }),
     });
-    const card = buildToolCard(
-      {
-        turnId: this.turnId,
-        toolCallId: id,
-        toolName: name,
-        title: piToolTitle(name, args),
-        toolKind: kind,
-        status: 'in_progress',
-        locations: piToolLocations(args),
-        content: this.toolStartContent(kind, args),
-        ...(parentToolCallId ? { parentToolCallId } : {}),
-      },
-      { cwd: this.opts.cwd, settled: this.settledTools },
-    );
-    if (card) this.emit(card);
-  }
-
-  private toolStartContent(kind: string, args: Record<string, unknown>): Parameters<typeof buildToolCard>[0]['content'] {
-    if (kind === 'execute') {
-      const command = typeof args.command === 'string' ? args.command : undefined;
-      return command ? { command } : undefined;
-    }
-    if (kind === 'edit') {
-      const diff = piToolDiff(args);
-      const written = piToolWriteContent(args);
-      const path = typeof args.path === 'string' ? args.path : undefined;
-      if (diff && path) return { diff: { path, oldText: diff.oldText, newText: diff.newText } };
-      if (written !== undefined && path) return { diff: { path, newText: written } };
-    }
-    return undefined;
   }
 
   private handleToolUpdate(frame: PiEventFrame): void {
@@ -1730,21 +1697,15 @@ export class PiAdapter implements EngineAdapter {
     const text = piToolResultText(frame.partialResult);
     if (!text) return;
     const name = typeof frame.toolName === 'string' ? frame.toolName : '';
-    const existing = this.toolCards.get(id);
-    this.toolCards.upsert(id, existing?.turnId ?? this.turnId, { content: { text } });
-    const card = buildToolCard(
-      {
-        turnId: this.turnId,
-        toolCallId: id,
-        toolName: name || undefined,
-        toolKind: piToolKind(name),
-        status: 'in_progress',
-        // 数据层不截断（契约 225）：工具进度正文原样下发，收缩交给渲染层折叠/滚动。
-        content: { text },
-      },
-      { cwd: this.opts.cwd, settled: this.settledTools },
-    );
-    if (card) this.emit(card);
+    // 数据层不截断（契约 225）：工具进度正文原样下发，收缩交给渲染层折叠/滚动。
+    this.toolCards.emitOpen({
+      turnId: this.turnId,
+      toolCallId: id,
+      toolName: name || undefined,
+      toolKind: piToolKind(name),
+      status: 'in_progress',
+      content: { text },
+    });
     this.turnWatchdog.feed();
   }
 
@@ -1757,28 +1718,15 @@ export class PiAdapter implements EngineAdapter {
     const name = typeof frame.toolName === 'string' ? frame.toolName : '';
     const isError = frame.isError === true;
     const text = piToolResultText(frame.result);
-    this.settleToolCard(id, piToolStatus(isError), text);
-    const card = buildToolCard(
-      {
-        turnId: this.turnId,
-        toolCallId: id,
-        toolName: name || undefined,
-        toolKind: piToolKind(name),
-        status: piToolStatus(isError),
-        content: text ? { text } : undefined,
-      },
-      { cwd: this.opts.cwd, settled: this.settledTools },
-    );
-    if (card) this.emit(card);
+    this.toolCards.emitSettle({
+      turnId: this.turnId,
+      toolCallId: id,
+      toolName: name || undefined,
+      toolKind: piToolKind(name),
+      status: piToolStatus(isError),
+      content: text ? { text } : undefined,
+    });
     this.turnWatchdog.feed();
-  }
-
-  /** 终态登记：只记状态与结果正文（事件帧仍是补丁语义，形状不变）。 */
-  private settleToolCard(id: string, status: NonNullable<ToolCardPatch['status']>, text: string | undefined): void {
-    const patch: ToolCardPatch = { status, ...(text ? { content: { text } } : {}) };
-    const existing = this.toolCards.get(id);
-    if (existing === undefined) this.toolCards.openAndSettle(id, this.turnId, patch);
-    else this.toolCards.settle(id, existing.turnId, patch);
   }
 
   private settleToolFromResult(result: unknown): void {
@@ -1788,52 +1736,14 @@ export class PiAdapter implements EngineAdapter {
     this.turnWatchdog.releaseTool(id);
     const name = typeof result.toolName === 'string' ? result.toolName : '';
     const text = piToolResultText(result);
-    this.settleToolCard(id, piToolStatus(result.isError === true), text);
-    const card = buildToolCard(
-      {
-        turnId: this.turnId,
-        toolCallId: id,
-        toolName: name || undefined,
-        toolKind: piToolKind(name),
-        status: piToolStatus(result.isError === true),
-        content: text ? { text } : undefined,
-      },
-      { cwd: this.opts.cwd, settled: this.settledTools },
-    );
-    if (card) this.emit(card);
-  }
-
-  // ---------------------------------------------------------------- 附件
-
-  /** 图片内联（Pi `ImageContent`：`{type:'image', data, mimeType}`）。
-   *  非白名单格式 / 读盘失败不丢信息 —— 退化为路径引用文本（见 attachmentNotes）。 */
-  private collectImages(attachments?: string[]): {
-    blocks: Array<{ type: 'image'; data: string; mimeType: string }>;
-    /** **逐项**记录成功内联的路径（不是计数：混合附件按数量切片会把中间的
-     *  失败项错算成已内联、把后面的成功图片错列进未内联清单）。 */
-    inlined: Set<string>;
-  } {
-    const blocks: Array<{ type: 'image'; data: string; mimeType: string }> = [];
-    const inlined = new Set<string>();
-    for (const path of attachments ?? []) {
-      const img = readInlineImageCapped(path);
-      if (img) {
-        blocks.push({ type: 'image', data: img.data, mimeType: img.mediaType });
-        inlined.add(path);
-      }
-    }
-    return { blocks, inlined };
-  }
-
-  /** 未内联的附件以路径告知模型（Pi 的 read 工具能读绝对路径；不静默丢附件）。
-   *  **逐项**按路径集合取差集（图片读盘失败、非白名单格式、PDF 等文档都进清单）。 */
-  private attachmentNotes(attachments: string[] | undefined, inlined: ReadonlySet<string>): string | undefined {
-    const leftover = (attachments ?? []).filter((p) => !inlined.has(p));
-    if (leftover.length === 0) return undefined;
-    return L(
-      `附件（未内联，可用 read 工具读取）：\n${leftover.map((p) => `- ${p}`).join('\n')}`,
-      `Attachments (not inlined; readable with the read tool):\n${leftover.map((p) => `- ${p}`).join('\n')}`,
-    );
+    this.toolCards.emitSettle({
+      turnId: this.turnId,
+      toolCallId: id,
+      toolName: name || undefined,
+      toolKind: piToolKind(name),
+      status: piToolStatus(result.isError === true),
+      content: text ? { text } : undefined,
+    });
   }
 
   // ---------------------------------------------------------------- 事件辅助

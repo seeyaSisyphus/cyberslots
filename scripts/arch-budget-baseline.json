@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-11.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-12.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -61,9 +61,9 @@
       "bytes": 203374
     },
     "src/main/engine/dsh/DshAdapter.ts": {
-      "branches": 691,
-      "statements": 1721,
-      "bytes": 227009
+      "branches": 664,
+      "statements": 1664,
+      "bytes": 221665
     },
     "src/main/engine/dsh/protocol.ts": {
       "branches": 492,
@@ -84,11 +84,6 @@
       "branches": 727,
       "statements": 1703,
       "bytes": 198624
-    },
-    "src/main/engine/pi/PiAdapter.ts": {
-      "branches": 414,
-      "statements": 999,
-      "bytes": 86918
     },
     "src/main/remote/remoteService.ts": {
       "branches": 488,
@@ -7432,6 +7427,54 @@
         "bytes": 358711
       },
       "reason": "并行会话在途移动端改动增长（SessionPage +12 语句/1.4KB）；非本任务代码，接受现状以让整合态门禁可跑"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/dsh/DshAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 691,
+        "statements": 1721,
+        "bytes": 227009
+      },
+      "to": {
+        "branches": 664,
+        "statements": 1664,
+        "bytes": 221665
+      },
+      "reason": "实测下降：branches 691→664, statements 1721→1664, bytes 227009→221665"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/pi/PiAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 414,
+        "statements": 999,
+        "bytes": 86918
+      },
+      "to": {
+        "branches": 391,
+        "statements": 951,
+        "bytes": 82621
+      },
+      "reason": "实测下降：branches 414→391, statements 999→951, bytes 86918→82621"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/pi/PiAdapter.ts",
+      "action": "prune",
+      "from": {
+        "branches": 391,
+        "statements": 951,
+        "bytes": 82621
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
     }
   ],
   "policyHistory": []
