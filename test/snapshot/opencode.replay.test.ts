@@ -125,7 +125,15 @@ describe(`opencode 适配器会话回放（${scenarios.length} 个场景）`, ()
       }
       expect(meta.protocolGen, `${scenario}/snapshot.json 缺少 protocolGen`).toBe('opencode.sse.v2');
 
-      const frames = wireEvents(readWireFrames(ref));
+      // resume 是两段录制：只回放**第二段**（续接后的回合），第一段用于建立会话。
+      const metaWithPhases = meta as { phases?: Array<{ frames: number }> };
+      const allFrames = readWireFrames(ref);
+      const phaseStart = (metaWithPhases.phases ?? [])
+        .slice(0, -1)
+        .reduce((sum, phase) => sum + phase.frames, 0);
+      const frames = wireEvents(
+        (metaWithPhases.phases ?? []).length > 1 ? allFrames.slice(phaseStart) : allFrames,
+      );
       if (scenario === 'todowrite') {
         // 夹具事实校验：真帧的 name 只在 started；success 没有 name。
         const started = frames.find((f) => f.type === 'session.tool.input.started');

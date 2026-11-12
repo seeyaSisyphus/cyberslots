@@ -176,10 +176,12 @@
         "edit",
         "plan",
         "question",
+        "resume",
         "shell",
+        "steer",
         "subagent"
       ],
-      "evidenceSha256": "004bcfd0c737002ec4587f85da7b6bbd81e9b4b3e05aeda2fc888837a620adc6",
+      "evidenceSha256": "3981b560e4f3a08d464211ff41c504336918578048497c7c72f61c2ff6c3c489",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",

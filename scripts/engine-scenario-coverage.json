@@ -27,7 +27,7 @@
     "covered": 79,
     "legacy": 4,
     "n/a": 8,
-    "extra": 16,
+    "extra": 18,
     "blocked": 1,
     "byEngine": {
       "claude": {
@@ -59,9 +59,9 @@
         "total": 14
       },
       "opencode": {
-        "extra": 7,
+        "extra": 9,
         "legacy": 1,
-        "total": 8
+        "total": 10
       },
       "pi": {
         "n/a": 4,
@@ -777,7 +777,21 @@
     },
     {
       "engine": "opencode",
+      "scenario": "resume",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "2.2.7"
+    },
+    {
+      "engine": "opencode",
       "scenario": "shell",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "2.2.7"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "steer",
       "status": "extra",
       "source": "recorded",
       "engineVersion": "2.2.7"

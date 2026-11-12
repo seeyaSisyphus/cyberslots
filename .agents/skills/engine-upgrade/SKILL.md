@@ -311,8 +311,10 @@ node scripts/engine-wire-diff.mjs --old <baselineDir> --new <candidateDir> --cla
   `~/.config/opencode/opencode.json` 的 provider 配置里，必须 `--model-id
   <provider>/<model>` 指定已配置模型（`opencode auth list` 显示空不代表不能用）。
   录出 `opencode/basic-turn @2.2.7`（59 帧）并认证；旧 `todowrite` 仍是 legacy 参照。
-  同一 `--model-id` 下 edit/shell/cancel/plan/question/subagent 均一次录成（extra 7 格）；
-  cancel 要在 `CANCEL_STATES` 注册 `opencode: ['cancelled']`。
+  同一 `--model-id` 下 edit/shell/cancel/plan/question/subagent/steer/resume 均一次录成
+  （extra 9 格）；cancel 要在 `CANCEL_STATES` 注册 `opencode: ['cancelled']`；resume 走
+  服务端会话 id（两段录制），回放侧按 `snapshot.phases` 切第二段。opencode 没有
+  background 事件面，background 场景仍不可录。
   回放器要能吃两种夹具形态（裸 SSE 帧 / `{channel:'ws',direction:'in',payload}` 信封）。
 - **opencode 的录制接缝已就位（`OpencodeAdapterOptions.onSseTap`）**：opencode 走
   `OpencodeServerHost` + HTTP/SSE，直接在 HTTP 流上 tee 要处理分块/重连；改成在
