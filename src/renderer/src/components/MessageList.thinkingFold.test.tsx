@@ -665,11 +665,13 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
     // 展开组：分类明细单独计数（图片不冒充 file）+ 行内常驻图片标识。
     clickButtonWithText(container, 'Used 2 tools');
     expect(container.querySelector('[data-activity-breakdown]')?.textContent).toBe('1 file read · 1 image');
-    expect(container.textContent).toContain('read_image');
+    // 工具行标签已按动宾去重（0022625d）：图片 read 行显示 'Read' + 对象（图片张数），
+    // 原始工具名 read_image 不再出现在行内。
+    expect(container.textContent).toContain('Read1 image');
     expect(container.querySelector('[data-tool-images]')).toBeTruthy();
     expect(container.querySelector('img')).toBeNull();
     // 展开该工具行：图才出现（图片随工具行折叠，不是正文兄弟块）。
-    clickButtonWithText(container, 'read_image');
+    clickButtonWithText(container, 'Read1 image');
     expect(container.querySelector('img')).toBeTruthy();
   });
 
@@ -690,7 +692,7 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
     expect(container.textContent).toContain('Explored 1 image');
     expect(container.querySelector('img')).toBeNull();
     clickButtonWithText(container, 'Explored 1 image');
-    clickButtonWithText(container, 'read_image');
+    clickButtonWithText(container, 'Read1 image');
     expect(container.querySelector('img')).toBeTruthy();
   });
 
@@ -777,7 +779,7 @@ describe('ListAgents 工具行（不是卡片，也不被组摘要吞掉）', ()
     clickButtonWithText(container, 'Used 2 tools');
     expect(container.querySelector('[data-activity-breakdown]')?.textContent).toBe('1 command · 1 image');
     expect(container.querySelector('[data-tool-images]')).toBeTruthy();
-    clickButtonWithText(container, 'read_image');
+    clickButtonWithText(container, 'Read1 image');
     expect(container.querySelector('img')).toBeTruthy();
   });
 });

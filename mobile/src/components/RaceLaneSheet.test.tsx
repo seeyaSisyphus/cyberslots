@@ -253,7 +253,8 @@ describe("RaceLaneSheet 执行过程渲染", () => {
     root = r.root;
     expect(r.host.textContent ?? "").toContain("Running");
     expect(r.host.textContent ?? "").toContain("Thinking");
-    expect(r.host.textContent ?? "").toContain("Bash");
+    // 工具行标签走动宾去重（0022625d）：命令类行显示 "Ran" + 命令原文，不再显示工具名 "Bash"。
+    expect(r.host.textContent ?? "").toContain("Ran");
     // 思考默认单行锁高：完整正文不自动展开，同行预览展示主题（ΔH = 0）。
     expect(r.host.querySelector("[data-thinking-body]")).toBeNull();
     expect(r.host.querySelector("[data-thinking-preview]")?.textContent).toContain("Let me search common dev directories.");
