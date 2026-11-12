@@ -87,6 +87,37 @@ function fixtureSources() {
   return out;
 }
 
+/** 报告用汇总（doctor / candidate-eval 共用）：计数 + 未覆盖格详情（blocked 带解锁单）。 */
+export function coverageSummary() {
+  const coverage = buildCoverage();
+  const blockedCells = coverage.rows
+    .filter((row) => row.status === 'blocked')
+    .map((row) => ({
+      engine: row.engine,
+      scenario: row.scenario,
+      reason: row.reason ?? '',
+      ...(row.unblock === undefined ? {} : { unblock: row.unblock }),
+    }));
+  const naCells = coverage.rows
+    .filter((row) => row.status === 'n/a')
+    .map((row) => ({ engine: row.engine, scenario: row.scenario, reason: row.reason ?? '' }));
+  return {
+    covered: coverage.summary.covered ?? 0,
+    extra: coverage.summary.extra ?? 0,
+    legacy: coverage.summary.legacy ?? 0,
+    plannedScenarios: coverage.summary.plannedScenarios ?? 0,
+    nA: coverage.summary['n/a'] ?? 0,
+    blocked: coverage.summary.blocked ?? 0,
+    notRecordableScenarios: coverage.summary.notRecordableScenarios ?? 0,
+    driftEngines: coverage.summary.driftEngines ?? 0,
+    missing: coverage.summary.missing ?? 0,
+    rows: coverage.rows.length,
+    // 未覆盖格详情：读报告的人不必再跑一次 coverage 或翻 gaps JSON。
+    blockedCells,
+    naCells,
+  };
+}
+
 export function buildCoverage() {
   const tiers = allEngines();
   const engines = tiers.map((item) => item.engine);

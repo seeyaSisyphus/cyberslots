@@ -355,7 +355,9 @@ node scripts/engine-wire-diff.mjs --old <baselineDir> --new <candidateDir> --cla
   `--fail-on-legacy` 没进 CI（当前 legacy=5），需要零容忍时可手工跑。
   **n/a 与 blocked 行自带 `reason`**（读表即可知道为什么录不了，不必翻 gaps JSON）；
   blocked 行还带 `unblock` **解锁检查单**（可照抄的命令，测试要求必须含 `node scripts/`；
-  n/a 是机制不可录，不许有 unblock）。
+  n/a 是机制不可录，不许有 unblock）。`coverageSummary()` 已抽到
+  `engine-scenario-coverage.mjs` 供 doctor / candidate-eval 共用，两份报告的 markdown
+  都会渲染「未覆盖·blocked（含解锁第一行）/ 未覆盖·n/a（只给原因）」。
   覆盖表还有 `blocked`（环境阻塞：缺凭据/缺 CLI）—— 与 n/a（机制上不可能）、
   legacy（只有旧夹具）区分开；当前唯一一条：`opencode/basic-turn`（本机无模型凭据，
   401）。blocked 必须登记 `environmentBlocked` 且真的出现在 blocked 行（反向也查），

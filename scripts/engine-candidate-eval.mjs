@@ -45,7 +45,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { buildReport } from './engine-wire-diff.mjs';
-import { buildCoverage } from './engine-scenario-coverage.mjs';
+import { coverageSummary } from './engine-scenario-coverage.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
@@ -481,21 +481,7 @@ export function evaluateCandidate(args, io = {}) {
     scenarios: rows,
     // 覆盖盘面（引擎 × 场景总表汇总）：候选评估只回答「这次候选跑得怎么样」，
     // 覆盖到哪些场景才是判断「这次评估能证明多少」的前提。
-    coverage: (() => {
-      const coverage = buildCoverage();
-      return {
-        covered: coverage.summary.covered ?? 0,
-        extra: coverage.summary.extra ?? 0,
-        legacy: coverage.summary.legacy ?? 0,
-        plannedScenarios: coverage.summary.plannedScenarios ?? 0,
-      nA: coverage.summary['n/a'] ?? 0,
-      blocked: coverage.summary.blocked ?? 0,
-      notRecordableScenarios: coverage.summary.notRecordableScenarios ?? 0,
-      driftEngines: coverage.summary.driftEngines ?? 0,
-        missing: coverage.summary.missing ?? 0,
-        rows: coverage.rows.length,
-      };
-    })(),
+    coverage: coverageSummary(),
   };
 
   mkdirSync(outDir, { recursive: true });
@@ -515,6 +501,10 @@ export function formatMarkdown(report) {
       ? []
       : [
           `- 覆盖：covered=${report.coverage.covered} / extra=${report.coverage.extra} / legacy=${report.coverage.legacy} / n/a=${report.coverage.nA ?? 0} / notRecordable=${report.coverage.notRecordableScenarios ?? 0} / blocked=${report.coverage.blocked ?? 0} / drift=${report.coverage.driftEngines ?? 0} / missing=${report.coverage.missing}`,
+          ...(report.coverage.blockedCells ?? []).map(
+            (cell) =>
+              `- 未覆盖·blocked：${cell.engine}/${cell.scenario} — ${cell.reason}${cell.unblock === undefined ? '' : `\n  解锁：${cell.unblock.split('\n')[0]}`}`,
+          ),
         ]),
     '- 驱动模式：`CS_SNAPSHOT=eval` + `CS_SNAPSHOT_ROOT=<mkdtemp>`（不写盘）',
     '- 语义层：真实适配器回放候选 wire，是否抛错 / 是否有用例失败',

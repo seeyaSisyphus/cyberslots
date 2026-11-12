@@ -29,7 +29,7 @@ import { fileURLToPath } from 'node:url';
 import { evaluateCandidate } from './engine-candidate-eval.mjs';
 import { evidenceSha256, promote as promoteEvidence } from './engine-evidence.mjs';
 import { buildReport, formatMarkdown } from './engine-wire-diff.mjs';
-import { buildCoverage } from './engine-scenario-coverage.mjs';
+import { buildCoverage, coverageSummary } from './engine-scenario-coverage.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
@@ -84,23 +84,6 @@ function readScenarioExtras() {
 const SCENARIO_EXTRAS = readScenarioExtras();
 
 /** 该引擎的必需场景 = 基础清单 + 它的 extras。 */
-/** 覆盖盘面汇总（总表只给计数，明细在 engine-scenario-coverage.json）。 */
-export function coverageSummary() {
-  const coverage = buildCoverage();
-  return {
-    covered: coverage.summary.covered ?? 0,
-    extra: coverage.summary.extra ?? 0,
-    legacy: coverage.summary.legacy ?? 0,
-    plannedScenarios: coverage.summary.plannedScenarios ?? 0,
-    nA: coverage.summary['n/a'] ?? 0,
-    blocked: coverage.summary.blocked ?? 0,
-    notRecordableScenarios: coverage.summary.notRecordableScenarios ?? 0,
-    driftEngines: coverage.summary.driftEngines ?? 0,
-    missing: coverage.summary.missing ?? 0,
-    rows: coverage.rows.length,
-  };
-}
-
 export function scenariosFor(engine) {
   return [...DOCTOR_SCENARIOS, ...(SCENARIO_EXTRAS[engine] ?? [])];
 }
@@ -672,6 +655,14 @@ export function formatDoctorMarkdown(report) {
       ? []
       : [
           `- 覆盖：covered=${report.coverage.covered} / extra=${report.coverage.extra} / legacy=${report.coverage.legacy} / n/a=${report.coverage.nA ?? 0} / notRecordable=${report.coverage.notRecordableScenarios ?? 0} / blocked=${report.coverage.blocked ?? 0} / drift=${report.coverage.driftEngines ?? 0} / missing=${report.coverage.missing}`,
+          // 未覆盖格详情：blocked 直接给「怎么解」（第一行命令），n/a 只给原因。
+          ...(report.coverage.blockedCells ?? []).map(
+            (cell) =>
+              `- 未覆盖·blocked：${cell.engine}/${cell.scenario} — ${cell.reason}${cell.unblock === undefined ? '' : `\n  解锁：${cell.unblock.split('\n')[0]}`}`,
+          ),
+          ...(report.coverage.naCells ?? []).map(
+            (cell) => `- 未覆盖·n/a：${cell.engine}/${cell.scenario} — ${cell.reason}`,
+          ),
         ]),
     '',
     '| 场景 | 状态 | 引擎版本 | 协议代际 | 新增 | 删除 | 类型变化 | 疑似搬家 | 方差 |',
@@ -875,6 +866,37 @@ function selftest() {
       { scenario: 'edit', status: 'failed', stderr: 'boom' },
     ],
   });
+  // 覆盖盘面：blocked 行必须带原因 + 第一行解锁命令；n/a 只给原因（不许出现「解锁」）。
+  const coverageMarkdown = formatDoctorMarkdown({
+    engine: 'kimi',
+    candidate: '/opt/kimi/bin',
+    generatedAt: '2026-01-01T00:00:00.000Z',
+    outDir: '/tmp/doctor',
+    ok: true,
+    diffChanged: false,
+    scenarios: [],
+    coverage: {
+      covered: 1,
+      extra: 0,
+      legacy: 0,
+      plannedScenarios: 0,
+      nA: 1,
+      blocked: 1,
+      notRecordableScenarios: 0,
+      driftEngines: 0,
+      missing: 0,
+      rows: 2,
+      blockedCells: [
+        { engine: 'opencode', scenario: 'basic-turn', reason: '缺凭据', unblock: 'opencode auth login\nnode x' },
+      ],
+      naCells: [{ engine: 'omp', scenario: 'compact', reason: '引擎 noop' }],
+    },
+  });
+  assert(coverageMarkdown.includes('未覆盖·blocked：opencode/basic-turn'), 'blocked 未覆盖行缺失');
+  assert(coverageMarkdown.includes('解锁：opencode auth login'), 'blocked 解锁命令未体现');
+  assert(coverageMarkdown.includes('未覆盖·n/a：omp/compact'), 'n/a 未覆盖行缺失');
+  assert(!coverageMarkdown.includes('解锁：引擎 noop'), 'n/a 行不该带解锁命令');
+
   assert(markdown.includes('存在录制失败场景'), '失败结论未体现');
   assert(markdown.includes('2.6.0'), '版本未体现');
   assert(markdown.includes('编辑') === false, '不应出现未定义场景');
