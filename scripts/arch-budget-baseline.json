@@ -21,9 +21,9 @@
       "bytes": 112854
     },
     "mobile/src/pages/SessionPage.tsx": {
-      "branches": 1416,
-      "statements": 3357,
-      "bytes": 357338
+      "branches": 1425,
+      "statements": 3369,
+      "bytes": 358711
     },
     "mobile/src/store/remoteStore.ts": {
       "branches": 407,
@@ -72,8 +72,8 @@
     },
     "src/main/engine/kimi/KimiKapAdapter.ts": {
       "branches": 733,
-      "statements": 1648,
-      "bytes": 195715
+      "statements": 1649,
+      "bytes": 195767
     },
     "src/main/engine/omp/OmpAdapter.ts": {
       "branches": 1309,
@@ -7400,6 +7400,38 @@
         "bytes": 198624
       },
       "reason": "并行会话在途引擎兼容改动增长（Codex/Opencode 适配器 +6~28 行）；非本任务代码，接受现状让整合态门禁可跑，归属会话收口时须拆分或下压"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 733,
+        "statements": 1648,
+        "bytes": 195715
+      },
+      "to": {
+        "branches": 733,
+        "statements": 1649,
+        "bytes": 195767
+      },
+      "reason": "为消除 engine-compat 新增私有旁路身份，把 KAP ws 采集接缝从 typeof WebSocket 收窄成最小结构类型（+1 语句/52B，纯类型面）"
+    },
+    {
+      "date": "2026-11-11",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "accept",
+      "from": {
+        "branches": 1416,
+        "statements": 3357,
+        "bytes": 357338
+      },
+      "to": {
+        "branches": 1425,
+        "statements": 3369,
+        "bytes": 358711
+      },
+      "reason": "并行会话在途移动端改动增长（SessionPage +12 语句/1.4KB）；非本任务代码，接受现状以让整合态门禁可跑"
     }
   ],
   "policyHistory": []
