@@ -331,7 +331,9 @@ node scripts/engine-wire-diff.mjs --old <baselineDir> --new <candidateDir> --cla
 - **doctor 现在也能体检 T2 引擎**：`DOCTOR_T2_ENGINES = [pi, opencode, qoder]`；
   不给 `--scenarios` 时**按现场已 recorded 的夹具自动推断**（`recordedScenariosFor`），
   一个夹具都没有的引擎（如 qoder）直接拒绝并提示先录一轮 —— T2 不承担 T1 的 10 场景
-  默认要求，也不会被混进 T1 常备名单。Pi 1.5.2 实测：`--engine pi --scenarios basic-turn
+  默认要求，也不会被混进 T1 常备名单。报告新增 `scenarioSource`（explicit /
+  t1-defaults / recorded-fixtures），读报告即可复核体检范围。另：`--json` 时进度行
+  走 stderr，stdout 只有 JSON（否则 `--json > out.json` 会解析失败）。Pi 1.5.2 实测：`--engine pi --scenarios basic-turn
   --candidate <pi bin 目录>` 能录、能出结构差异报告。此外覆盖盘面现在**同时写进
   report.json / report.md**（以前只在 stdout）。
 - **pi 已接入并真机重录（首个 T2 引擎）**

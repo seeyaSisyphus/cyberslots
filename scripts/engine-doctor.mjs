@@ -192,6 +192,13 @@ export function parseArgs(argv) {
   }
   // 未显式指定场景时按引擎补齐：T1 走常备清单 + extras（例：claude 默认多要求 plan）；
   // T2 只体检**它现场已经录过的场景**（不承担 T1 的 10 场景默认要求）。
+  args.scenarioSource = args.scenariosExplicit
+    ? 'explicit'
+    : args.engine === undefined
+      ? 'explicit'
+      : DOCTOR_T2_ENGINES.includes(args.engine)
+        ? 'recorded-fixtures'
+        : 't1-defaults';
   if (!args.scenariosExplicit && args.engine !== undefined) {
     args.scenarios = DOCTOR_T2_ENGINES.includes(args.engine)
       ? recordedScenariosFor(args.engine)
@@ -543,7 +550,9 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, io }) 
 }
 
 export function runDoctor(args, io = {}) {
-  const log = io.log ?? ((line) => console.log(line));
+  // `--json` 时进度必须走 stderr：stdout 只能有 JSON，否则消费方 `JSON.parse(stdout)`
+  // 会被进度行污染（`--json > out.json` 的常见用法会直接炸）。
+  const log = io.log ?? ((line) => (args.json ? console.error(line) : console.log(line)));
   const spawn = io.spawnSync ?? spawnSync;
   const engine = args.engine;
   const snapshotsRoot = io.snapshotsRoot ?? SNAPSHOTS;
@@ -622,6 +631,8 @@ export function runDoctor(args, io = {}) {
   const report = {
     engine,
     candidate: args.candidate === undefined ? undefined : resolve(args.candidate),
+    // 场景清单从哪来：显式传入 / T1 常备清单 / T2 已录夹具推断（读报告即可复核体检范围）。
+    scenarioSource: args.scenarioSource ?? 'explicit',
     generatedAt: new Date().toISOString(),
     outDir,
     repeat,
@@ -679,6 +690,17 @@ export function formatDoctorMarkdown(report) {
     `- 候选目录：${report.candidate ?? '(当前 PATH)'}`,
     `- 产物：\`${report.outDir}\``,
     `- 生成时间：${report.generatedAt}`,
+    ...(report.scenarioSource === undefined
+      ? []
+      : [
+          `- 场景来源：${
+            report.scenarioSource === 'recorded-fixtures'
+              ? '已录制夹具（自动推断）'
+              : report.scenarioSource === 't1-defaults'
+                ? 'T1 常备清单'
+                : '显式指定'
+          }`,
+        ]),
     `- 结论：${conclusion}`,
     ...(report.coverage === undefined
       ? []
@@ -930,6 +952,38 @@ function selftest() {
       naCells: [{ engine: 'omp', scenario: 'compact', reason: '引擎 noop' }],
     },
   });
+  const explicitSource = formatDoctorMarkdown({
+    engine: 'pi',
+    candidate: undefined,
+    generatedAt: 't',
+    outDir: '/tmp/doctor',
+    ok: true,
+    diffChanged: false,
+    scenarioSource: 'explicit',
+    scenarios: [],
+  });
+  assert(explicitSource.includes('场景来源：显式指定'), '显式场景来源未体现');
+  const autoSource = formatDoctorMarkdown({
+    engine: 'pi',
+    candidate: undefined,
+    generatedAt: 't',
+    outDir: '/tmp/doctor',
+    ok: true,
+    diffChanged: false,
+    scenarioSource: 'recorded-fixtures',
+    scenarios: [],
+  });
+  assert(autoSource.includes('场景来源：已录制夹具（自动推断）'), 'T2 推断来源未体现');
+  assert(
+    parseArgs(['--engine', 'pi']).scenarioSource === 'recorded-fixtures',
+    'T2 默认来源应为 recorded-fixtures',
+  );
+  assert(parseArgs(['--engine', 'kimi']).scenarioSource === 't1-defaults', 'T1 默认来源应为 t1-defaults');
+  assert(
+    parseArgs(['--engine', 'pi', '--scenarios', 'basic-turn']).scenarioSource === 'explicit',
+    '显式场景来源应为 explicit',
+  );
+
   assert(coverageMarkdown.includes('未覆盖·blocked：opencode/basic-turn'), 'blocked 未覆盖行缺失');
   assert(coverageMarkdown.includes('解锁：opencode auth login'), 'blocked 解锁命令未体现');
   assert(coverageMarkdown.includes('未覆盖·n/a：omp/compact'), 'n/a 未覆盖行缺失');
