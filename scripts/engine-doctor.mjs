@@ -11,6 +11,7 @@
  *   npm run engine:doctor -- --engine kimi
  *   node scripts/engine-doctor.mjs --engine omp --candidate /opt/omp-candidate/bin
  *   node scripts/engine-doctor.mjs --engine kimi --scenarios basic-turn,approval --json
+ *   node scripts/engine-doctor.mjs --engine pi --candidate /opt/pi/bin   # T2：场景按已录制夹具推断
  *   node scripts/engine-doctor.mjs --engine kimi --repeat 3 --evaluate
  *   node scripts/engine-doctor.mjs --engine kimi --promote            # 只打印迁移计划
  *   node scripts/engine-doctor.mjs --engine kimi --promote --write    # 真正晋级
@@ -20,7 +21,7 @@
  * 1 = 有场景失败或（--fail-on-verdict）存在 BLOCKING / INCONCLUSIVE / 语义评估 BLOCKED；
  * 2 = 参数/环境错误（含 --promote 的来源/证据不合格）。
  */
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -84,6 +85,26 @@ function readScenarioExtras() {
 const SCENARIO_EXTRAS = readScenarioExtras();
 
 /** 该引擎的必需场景 = 基础清单 + 它的 extras。 */
+/** T2 引擎的体检场景 = 现场已 recorded 的夹具清单（按目录名排序，确定性）。 */
+export function recordedScenariosFor(engine) {
+  const dir = join(SNAPSHOTS, engine);
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .filter((name) => {
+      const snapshot = join(dir, name, 'snapshot.json');
+      if (!existsSync(snapshot)) return false;
+      try {
+        const meta = JSON.parse(readFileSync(snapshot, 'utf8'));
+        return meta.source === 'recorded';
+      } catch {
+        return false;
+      }
+    })
+    .sort();
+}
+
 export function scenariosFor(engine) {
   return [...DOCTOR_SCENARIOS, ...(SCENARIO_EXTRAS[engine] ?? [])];
 }
@@ -157,9 +178,9 @@ export function parseArgs(argv) {
   if (
     args.engine !== undefined &&
     !DOCTOR_ENGINES.includes(args.engine) &&
-    !(args.scenariosExplicit && DOCTOR_T2_ENGINES.includes(args.engine))
+    !DOCTOR_T2_ENGINES.includes(args.engine)
   ) {
-    throw new Error(`--engine 只能是 ${DOCTOR_ENGINES.join('|')}（T2：${DOCTOR_T2_ENGINES.join('|')} 需显式 --scenarios）`);
+    throw new Error(`--engine 只能是 ${DOCTOR_ENGINES.join('|')}（T2：${DOCTOR_T2_ENGINES.join('|')}）`);
   }
   const knownScenarios = new Set([
     ...DOCTOR_SCENARIOS,
@@ -169,9 +190,17 @@ export function parseArgs(argv) {
   if (badScenario !== undefined) {
     throw new Error(`未知场景：${badScenario}（可选 ${[...knownScenarios].join('|')}）`);
   }
-  // 未显式指定场景时按引擎补齐它自己的 extras（例：claude 默认多要求 plan）。
+  // 未显式指定场景时按引擎补齐：T1 走常备清单 + extras（例：claude 默认多要求 plan）；
+  // T2 只体检**它现场已经录过的场景**（不承担 T1 的 10 场景默认要求）。
   if (!args.scenariosExplicit && args.engine !== undefined) {
-    args.scenarios = scenariosFor(args.engine);
+    args.scenarios = DOCTOR_T2_ENGINES.includes(args.engine)
+      ? recordedScenariosFor(args.engine)
+      : scenariosFor(args.engine);
+    if (args.scenarios.length === 0) {
+      throw new Error(
+        `${args.engine} 还没有任何真机录制夹具，无法推断体检场景；请显式 --scenarios（先按录制器录一轮）`,
+      );
+    }
   }
   if (args.write && !args.promote) throw new Error('--write 只能与 --promote 一起使用');
   if (args.acceptStructuralChange !== undefined && !args.promote) {
@@ -803,18 +832,27 @@ function selftest() {
   }
   assert(bad, '非法 scenario 必须拒绝');
 
-  // T2 引擎：不给显式场景必须拒绝（避免把 T2 塞进 T1 常备名单）；显式给了才允许。
+  // T2 引擎：不给显式场景时**按现场已 recorded 的夹具推断**（不承担 T1 的 10 场景要求）；
+  // 一个夹具都没有的 T2（如 qoder）必须拒绝，提示先录一轮。
+  const piAuto = parseArgs(['--engine', 'pi']);
+  assert(
+    piAuto.scenarios.join(',') === recordedScenariosFor('pi').join(','),
+    'T2 未显式场景时应推断为已 recorded 的场景',
+  );
+  assert(piAuto.scenarios.length > 0, 'pi 应有真机场景可推断');
+  assert(
+    parseArgs(['--engine', 'pi', '--scenarios', 'basic-turn']).scenarios.join(',') === 'basic-turn',
+    'T2 显式场景应原样保留',
+  );
+  const qoderAuto = recordedScenariosFor('qoder');
+  assert(qoderAuto.length === 0, 'qoder 目前没有 recorded 夹具（用于验证拒绝路径）');
   bad = false;
   try {
-    parseArgs(['--engine', 'pi']);
+    parseArgs(['--engine', 'qoder']);
   } catch {
     bad = true;
   }
-  assert(bad, 'T2 引擎不带 --scenarios 必须拒绝');
-  assert(
-    parseArgs(['--engine', 'pi', '--scenarios', 'basic-turn']).engine === 'pi',
-    'T2 引擎显式场景应允许',
-  );
+  assert(bad, 'T2 引擎没有任何 recorded 夹具时必须拒绝并提示先录');
   assert(
     DOCTOR_T2_ENGINES.every((engine) => !DOCTOR_ENGINES.includes(engine)),
     'T2 名单不得混进 T1 常备名单',
@@ -1298,7 +1336,7 @@ function main() {
   }
   if (args.help || args.engine === undefined) {
     console.log(
-      `用法：node scripts/engine-doctor.mjs --engine ${DOCTOR_ENGINES.join('|')} [--candidate <bin目录>] ` +
+      `用法：node scripts/engine-doctor.mjs --engine ${DOCTOR_ENGINES.join('|')}（T2：${DOCTOR_T2_ENGINES.join('|')}） [--candidate <bin目录>] ` +
         `[--scenarios ${DOCTOR_SCENARIOS.join(',')}] [--out <dir>] [--engine-version <v>] ` +
         `[--timeout 600] [--repeat 1-${MAX_REPEAT}] [--evaluate] [--promote [--write]] ` +
         `[--accept-structural-change <理由>] [--json] [--fail-on-verdict]\n` +
