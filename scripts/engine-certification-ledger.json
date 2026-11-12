@@ -171,9 +171,15 @@
       "engine": "opencode",
       "version": "2.2.7",
       "scenarios": [
-        "basic-turn"
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "shell",
+        "subagent"
       ],
-      "evidenceSha256": "7a251f6479179294ca3442468fc08cd171c9088b0cd3e6592efa93b44bb86bb9",
+      "evidenceSha256": "004bcfd0c737002ec4587f85da7b6bbd81e9b4b3e05aeda2fc888837a620adc6",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",

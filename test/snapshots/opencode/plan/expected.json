@@ -1,0 +1,239 @@
+[
+  {
+    "text": "<text:length=38>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=82>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=94>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=64>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=95>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=70>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=115>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=73>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=79>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "status": "in_progress",
+    "title": "<text:length=4>",
+    "toolCallId": "call_00_BRkFMyIweQ18Y1JN7I6R9364",
+    "toolKind": "other",
+    "toolName": "<text:length=4>",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "status": "in_progress",
+    "title": "<text:length=4>",
+    "toolCallId": "call_01_X42MIkszbbGuxlCgK3wD6998",
+    "toolKind": "other",
+    "toolName": "<text:length=4>",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "locations": [
+      "<home>/ai-agent/cyberslots"
+    ],
+    "status": "in_progress",
+    "title": "<text:length=7>",
+    "toolCallId": "call_00_BRkFMyIweQ18Y1JN7I6R9364",
+    "toolKind": "other",
+    "toolName": "<text:length=4>",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "locations": [
+      "<home>/ai-agent/cyberslots"
+    ],
+    "status": "in_progress",
+    "title": "<text:length=4>",
+    "toolCallId": "call_01_X42MIkszbbGuxlCgK3wD6998",
+    "toolKind": "other",
+    "toolName": "<text:length=4>",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "text": "<text:length=7185>"
+    },
+    "locations": [
+      "<home>/ai-agent/cyberslots"
+    ],
+    "status": "completed",
+    "title": "<text:length=4>",
+    "toolCallId": "call_01_X42MIkszbbGuxlCgK3wD6998",
+    "toolKind": "other",
+    "toolName": "<text:length=4>",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "text": "<text:length=303>"
+    },
+    "locations": [
+      "<home>/ai-agent/cyberslots"
+    ],
+    "status": "completed",
+    "title": "<text:length=7>",
+    "toolCallId": "call_00_BRkFMyIweQ18Y1JN7I6R9364",
+    "toolKind": "other",
+    "toolName": "<text:length=4>",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 12812
+  },
+  {
+    "text": "<text:length=30>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=99>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=2>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=84>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=62>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=59>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=65>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=76>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=43>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=71>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=82>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=57>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=79>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=81>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=31>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=47>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=84>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "text": "<text:length=33>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 15560
+  },
+  {
+    "costUsd": 0.006177248,
+    "size": 0,
+    "type": "usage.update",
+    "used": 15560
+  },
+  {
+    "backgroundPending": false,
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 2,
+      "cachedInputTokens": 20864,
+      "contextUsed": 15560,
+      "inputTokens": 27794,
+      "outputTokens": 578,
+      "totalTokens": 28372
+    }
+  }
+]

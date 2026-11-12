@@ -27,7 +27,7 @@
     "covered": 79,
     "legacy": 4,
     "n/a": 8,
-    "extra": 10,
+    "extra": 16,
     "blocked": 1,
     "byEngine": {
       "claude": {
@@ -59,9 +59,9 @@
         "total": 14
       },
       "opencode": {
-        "extra": 1,
+        "extra": 7,
         "legacy": 1,
-        "total": 2
+        "total": 8
       },
       "pi": {
         "n/a": 4,
@@ -743,6 +743,48 @@
     {
       "engine": "opencode",
       "scenario": "basic-turn",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "2.2.7"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "cancel",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "2.2.7"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "edit",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "2.2.7"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "plan",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "2.2.7"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "question",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "2.2.7"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "shell",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "2.2.7"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "subagent",
       "status": "extra",
       "source": "recorded",
       "engineVersion": "2.2.7"

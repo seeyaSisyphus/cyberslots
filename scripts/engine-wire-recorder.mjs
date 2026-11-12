@@ -1372,6 +1372,7 @@ export const CANCEL_STATES = Object.freeze({
   codex: Object.freeze(['cancelled', 'interrupted']),
   antigravity: Object.freeze(['cancelled']),
   pi: Object.freeze(['cancelled']),
+  opencode: Object.freeze(['cancelled']),
 });
 
 function acceptedCancelStates(engine) {

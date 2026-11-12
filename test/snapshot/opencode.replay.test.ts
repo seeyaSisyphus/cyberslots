@@ -157,12 +157,18 @@ describe(`opencode 适配器会话回放（${scenarios.length} 个场景）`, ()
         expect(events.filter((e) => e.type === 'tool.upsert')).toHaveLength(0);
         return;
       }
-      // 真机 basic-turn：必须有回合收尾与正文增量（不能是空回放）。
-      expect(events.some((event) => event.type === 'turn.ended'), `${scenario} 没有回合收尾`).toBe(true);
-      expect(
-        events.some((event) => event.type === 'text.delta'),
-        `${scenario} 没有正文增量`,
-      ).toBe(true);
+      // 真机场景的通用锚点：必须有回合收尾（不能是空回放）。
+      const ended = events.filter((event) => event.type === 'turn.ended') as Array<{ reason?: string }>;
+      expect(ended.length, `${scenario} 没有回合收尾`).toBeGreaterThan(0);
+      if (scenario === 'cancel') {
+        // 取消场景的终态必须是 cancelled（不是 end_turn / error），且不要求正文。
+        expect(JSON.stringify(ended)).toContain('cancelled');
+      } else {
+        expect(
+          events.some((event) => event.type === 'text.delta'),
+          `${scenario} 没有正文增量`,
+        ).toBe(true);
+      }
       expect(isRecorded).toBe(meta.source === 'recorded');
     });
   }
