@@ -80,8 +80,10 @@ describe('testedRange：已测区间由证据集合派生（G5）', () => {
   });
 
   it('无认证体系的引擎 → undefined（与 certifiedVersionList 同口径）', () => {
+    // pi 自 2026-11-11 起已建立认证体系（1.5.2 probe 证据），不再是无体系引擎；
+    // 无体系样本改用仍未登记的 opencode / qoder。
     expect(testedRange('opencode')).toBeUndefined();
-    expect(testedRange('pi')).toBeUndefined();
+    expect(testedRange('qoder')).toBeUndefined();
     expect(testedRange('qoder')).toBeUndefined();
   });
 
