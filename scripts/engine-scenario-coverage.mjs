@@ -107,6 +107,12 @@ export function buildCoverage() {
     (gaps.environmentBlocked ?? []).map((item) => [`${item.engine}/${item.scenario}`, item.reason]),
   );
   const environmentBlocked = new Set(blockedReasons.keys());
+  /** 解锁检查单（每条命令可照抄）：随 blocked 行一起输出，避免「知道被卡但不知道怎么解」。 */
+  const unblockHints = new Map(
+    (gaps.environmentBlocked ?? [])
+      .filter((item) => typeof item.unblock === 'string' && item.unblock.length > 0)
+      .map((item) => [`${item.engine}/${item.scenario}`, item.unblock]),
+  );
   /** n/a 格子的解释（unrecordable 逐格理由）也带进表，读表的人不用再翻 gaps JSON。 */
   const unrecordableReasons = new Map(
     (gaps.unrecordable ?? []).map((item) => [`${item.engine}/${item.scenario}`, item.reason]),
@@ -156,6 +162,7 @@ export function buildCoverage() {
         ...(source === undefined ? {} : { source }),
         ...(fixture?.engineVersion === undefined ? {} : { engineVersion: fixture.engineVersion }),
         ...(cellReason === undefined ? {} : { reason: cellReason }),
+        ...(unblockHints.has(cellKey) ? { unblock: unblockHints.get(cellKey) } : {}),
       });
     }
   }

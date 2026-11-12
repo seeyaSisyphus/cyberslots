@@ -72,6 +72,16 @@ describe('引擎×场景 覆盖总表', () => {
         `${row.engine}/${row.scenario} 的 ${row.status} 行缺少解释`,
       ).toBeGreaterThanOrEqual(30);
     }
+    // 环境阻塞必须带「怎么解」：可照抄的命令（n/a 无解，不该有 unblock）。
+    for (const row of explained) {
+      const unblock = (row as { unblock?: string }).unblock;
+      if (row.status === 'blocked') {
+        expect((unblock ?? '').length, `${row.engine} 的 blocked 行缺少解锁检查单`).toBeGreaterThanOrEqual(20);
+        expect(unblock ?? '', `${row.engine} 的解锁检查单里没有可执行命令`).toContain('node scripts/');
+      } else {
+        expect(unblock, `${row.engine}/${row.scenario} 是 n/a（机制不可录），不该有解锁检查单`).toBeUndefined();
+      }
+    }
   });
 
   it('planned / notRecordable 都是全局场景列表（不逐引擎铺行）', () => {
