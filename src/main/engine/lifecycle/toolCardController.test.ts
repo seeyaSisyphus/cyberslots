@@ -12,19 +12,15 @@ import { ToolCardRegistry } from './toolCardRegistry';
 
 describe('toolCardController helpers', () => {
   it('changedToolContent filters unchanged keys, ignores undefined, and treats nested key order equally', () => {
-    const prev = {
-      text: 'ok',
-      exitCode: 0,
-      diff: { path: 'a.ts', newText: 'hi', oldText: 'lo' },
-      locations: undefined,
-    } as unknown as ToolCallContent;
+    const prev: ToolCallContent = Object.assign(
+      { text: 'ok', exitCode: 0, diff: { path: 'a.ts', newText: 'hi', oldText: 'lo' } },
+      { locations: undefined },
+    );
 
-    const sameNext = {
-      text: 'ok',
-      exitCode: 0,
-      diff: { oldText: 'lo', path: 'a.ts', newText: 'hi' },
-      locations: undefined,
-    } as unknown as ToolCallContent;
+    const sameNext: ToolCallContent = Object.assign(
+      { text: 'ok', exitCode: 0, diff: { oldText: 'lo', path: 'a.ts', newText: 'hi' } },
+      { locations: undefined },
+    );
     expect(changedToolContent(prev, sameNext)).toBeUndefined();
 
     const changedNext: ToolCallContent = {
@@ -46,7 +42,7 @@ describe('toolCardController helpers', () => {
       text: 'done',
       diff: { path: 'x.ts', oldText: 'a', newText: 'b' },
     };
-    const declared = { text: 'done', diff: undefined } as unknown as ToolCallContent;
+    const declared: ToolCallContent = { text: 'done', diff: undefined };
     expect(declaredToolContent(merged, declared)).toEqual({ text: 'done' });
     expect(declaredToolContent(merged, undefined)).toBeUndefined();
     expect(declaredToolContent(undefined, declared)).toBeUndefined();
@@ -56,7 +52,7 @@ describe('toolCardController helpers', () => {
     expect(lostToolContentKeys(undefined, { text: 'a' })).toEqual([]);
     expect(
       lostToolContentKeys(
-        { command: 'echo 1', diff: { path: 'a', newText: 'x' }, text: undefined } as unknown as ToolCallContent,
+        { command: 'echo 1', diff: { path: 'a', newText: 'x' }, text: undefined },
         { text: '1', diff: { path: 'a', newText: 'x' } },
       ),
     ).toEqual(['command']);
