@@ -499,12 +499,13 @@ main();
   return { cliEntry, requestsPath, receiptPath, argvPath };
 }
 
-function readJsonLines(path: string): Json[] {
+/** 逐行 JSON 读取；行形状由调用点声明（argv 是 string[][]，帧是 Json[]）。 */
+function readJsonLines<T = Json>(path: string): T[] {
   if (!existsSync(path)) return [];
   return readFileSync(path, 'utf8')
     .split(/\r?\n/)
     .filter((line) => line.trim().length > 0)
-    .map((line) => JSON.parse(line) as Json);
+    .map((line) => JSON.parse(line) as T);
 }
 
 function readReceipt(path: string): { frames: number } | undefined {
@@ -1243,7 +1244,7 @@ for (const scenario of SCENARIOS) {
         expect(resume, 'resume 场景缺少切片信息').toBeDefined();
         expect(resume?.phase1Frames, '第一段必须有帧').toBeGreaterThan(0);
         expect(resume?.phase2Frames, '第二段必须有帧').toBeGreaterThan(0);
-        const argv = readJsonLines(data.cli.argvPath) as string[][];
+        const argv = readJsonLines<string[]>(data.cli.argvPath);
         const args = argv.flat();
         const resumeFlagIndex = args.indexOf('--resume');
         expect(resumeFlagIndex, '假 CLI 的参数里没有 --resume（说明没有走续接路径）').toBeGreaterThanOrEqual(0);
