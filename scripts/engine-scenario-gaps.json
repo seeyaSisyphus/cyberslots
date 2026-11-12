@@ -141,6 +141,16 @@
       "engine": "pi",
       "scenario": "compact",
       "reason": "pi 的 compact 对短会话直接回「会话内容太少，无需压缩」（noop）；单轮写到 900 句仍 noop（阈值看上下文占用而非回答长度），要触发需真实累积 ~10 万 token 的历史，录制成本不可接受。"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "approval",
+      "reason": "opencode 在录制模式（permissionMode=default 的非交互会话）不发出可审批的 permission 请求：实测 shell/编辑回合都未触发 permission.request，引擎自己按默认策略放行，走不到审批路径。"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "background",
+      "reason": "opencode 适配器没有后台任务事件面（不发 background.status / background.task.*），引擎侧也没有可观测的后台派发通道，故 background 场景无法录制。"
     }
   ],
   "versionDrift": [

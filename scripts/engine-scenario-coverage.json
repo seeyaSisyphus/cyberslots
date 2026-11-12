@@ -26,8 +26,8 @@
   "summary": {
     "covered": 79,
     "legacy": 4,
-    "n/a": 8,
-    "extra": 18,
+    "n/a": 10,
+    "extra": 19,
     "blocked": 1,
     "byEngine": {
       "claude": {
@@ -59,9 +59,10 @@
         "total": 14
       },
       "opencode": {
-        "extra": 9,
+        "n/a": 2,
+        "extra": 10,
         "legacy": 1,
-        "total": 10
+        "total": 13
       },
       "pi": {
         "n/a": 4,
@@ -742,6 +743,18 @@
     },
     {
       "engine": "opencode",
+      "scenario": "approval",
+      "status": "n/a",
+      "reason": "opencode 在录制模式（permissionMode=default 的非交互会话）不发出可审批的 permission 请求：实测 shell/编辑回合都未触发 permission.request，引擎自己按默认策略放行，走不到审批路径。"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "background",
+      "status": "n/a",
+      "reason": "opencode 适配器没有后台任务事件面（不发 background.status / background.task.*），引擎侧也没有可观测的后台派发通道，故 background 场景无法录制。"
+    },
+    {
+      "engine": "opencode",
       "scenario": "basic-turn",
       "status": "extra",
       "source": "recorded",
@@ -771,6 +784,13 @@
     {
       "engine": "opencode",
       "scenario": "question",
+      "status": "extra",
+      "source": "recorded",
+      "engineVersion": "2.2.7"
+    },
+    {
+      "engine": "opencode",
+      "scenario": "question-multi",
       "status": "extra",
       "source": "recorded",
       "engineVersion": "2.2.7"

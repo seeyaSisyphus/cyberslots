@@ -314,7 +314,8 @@ node scripts/engine-wire-diff.mjs --old <baselineDir> --new <candidateDir> --cla
   同一 `--model-id` 下 edit/shell/cancel/plan/question/subagent/steer/resume 均一次录成
   （extra 9 格）；cancel 要在 `CANCEL_STATES` 注册 `opencode: ['cancelled']`；resume 走
   服务端会话 id（两段录制），回放侧按 `snapshot.phases` 切第二段。opencode 没有
-  background 事件面，background 场景仍不可录。
+  background 事件面，background 场景仍不可录；`question-multi` 可录（表单多问），
+  但 `approval` 在非交互默认模式不触发（引擎按默认策略放行）—— 两者已登记 n/a。
   回放器要能吃两种夹具形态（裸 SSE 帧 / `{channel:'ws',direction:'in',payload}` 信封）。
 - **opencode 的录制接缝已就位（`OpencodeAdapterOptions.onSseTap`）**：opencode 走
   `OpencodeServerHost` + HTTP/SSE，直接在 HTTP 流上 tee 要处理分块/重连；改成在
