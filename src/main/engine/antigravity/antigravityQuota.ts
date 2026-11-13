@@ -102,8 +102,11 @@ export function antigravityQuotaStatus(
 
 export function antigravityQuotaResetAt(quota: AntigravityAccountQuotaView, channel: KnownQuotaChannel): number | undefined {
   const required = antigravityRequiredQuotaWindows(channel);
-  const times = quota.windows
-    .filter((item) => item.channel === channel && required.includes(item.window))
+  const matching = quota.windows.filter((item) => item.channel === channel && required.includes(item.window));
+  const exhausted = matching.filter((item) => item.remainingFraction <= 0);
+  // 哪个窗口归零就只等哪个窗口重置：5h 耗尽而 weekly 仍有余额时，绝不能把 weekly 的几天重置时间当成冷却期。
+  const source = exhausted.length > 0 ? exhausted : matching;
+  const times = source
     .map((item) => item.resetsAt)
     .filter((value): value is number => value !== undefined);
   return times.length ? Math.max(...times) : undefined;

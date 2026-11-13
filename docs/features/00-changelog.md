@@ -9,6 +9,15 @@
 >
 > 最后更新：2026-11-13（**引擎版本表首屏快照在途统一显示「检查中」** —— 首屏无快照不兜底「无法自动升级」· 已有快照静默刷新不遮读数 · 沿用契约 336 口径 · 定向 48 例全绿，待用户实测）
 
+> 🆕 **2026-11-13 追加（Antigravity 账号冷却双向对账与「只等归零窗口」的冷却终点 —— 5h 耗尽不再锁一周 · `/usage` 确认可用即撤冷却 · 冷启动自愈历史虚高，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-25-antigravity-failover.md](04-features/04-25-antigravity-failover.md) 同日条目）**：用户附用量截图问「有额度啊怎么没识别到」—— 槽 1 / 2 / 4 的 `Claude and GPT models` 明明是 `5h 100%`、`weekly ~48%`，自动切号却报「均没有已坐实的可用额度」。属**功能设计遗漏**（冷却两侧判据都没设计）：①冷却终点取错聚合方向 —— 「任一必需窗口归零即判耗尽」只规划了状态判定，未规划终点取哪个窗口，实现把同通道所有必需窗口的 `resetsAt` 取 `Math.max`，5h 归零 + weekly 有余额时写成 4~7 天后的周重置，账号锁到下周；②冷却只写不撤 —— `/usage` 刷新只更新额度缓存与视图，从不回头校正 `accounts.json` 的 `cooldowns`，一次误写锁死到自然到期。落地：
+> - **① 冷却终点只认已归零窗口（`antigravityQuota.ts`）** —— `antigravityQuotaResetAt` 先筛 `remainingFraction <= 0` 的必需窗口、只在其 `resetsAt` 里取最大；归零窗口缺 `resetsAt` 时返回 `undefined`（走 5 分钟短回退），不借未耗尽窗口的重置时间。
+> - **② 冷却双向对账（`accountPool.ts` 的 `reconcileCooldowns`）** —— `available` 或已过期即删该通道冷却，仍 `exhausted` 但记录晚于真实重置则缩回，`cooldownUntil` 按剩余通道重算，全清则删掉账号状态键。
+> - **③ 两个挂点** —— `loadQuotaCache`（冷启动自愈历史 `accounts.json`）与 `fetchAccount`（每次 `/usage` 成功后对账并持久化），实时证据压过历史记录。
+> - **验证** —— 定向 `npx vitest run src/main/engine/antigravity/{antigravityQuota,accountPool,antigravityRecovery}.test.ts` → **3 文件 / 83 例全绿**；`npm run typecheck` 四配置与治理守卫通过；`npm run lint` 通过；`scope:check` 本对话 4 个文件全在声明面内（并行会话的 `EngineCliVersionSection.*` 未触碰）；按契约 417 **未跑全量**。**待用户实测**：重启后继续用 `Claude Opus 5.5`，某槽额度耗尽应切到仍有 5h 额度的备用槽并续跑。
+> - **行为口诀**：**「谁归零等谁重置，重置时间不取最大；/usage 说了算，冷却只写不撤必锁死」**。
+>
+> 最后更新：2026-11-13（**Antigravity 冷却终点与双向对账** —— 只等归零窗口 · `/usage` 可用即撤冷却 · 冷启动自愈虚高 · 定向 83 例全绿，待用户实测）
+
 > 🆕 **2026-11-13 追加（总控台被打断卡片纵向 Flex 与「继续处理」贴底对齐 —— 同排双卡内容高度不一（有无归属行 / 摘要折行 / 进度与 Goal 条）时恢复按钮仍同水平线，视觉设计收口，详见 [index.md](index.md) 与 [04-features/04-18-mission-control.md](04-features/04-18-mission-control.md) 同日条目）**：用户附总控台截图问「两个卡内容不一样导致恢复按钮都没水平对齐，怎么设计」——同排两张被打断卡（右卡多一行 `rikkahub` 归属行）底部的整宽「继续处理」按钮一高一低。属**视觉设计收口（功能设计遗漏）**：双列等高卡片只规划了内容排布，未规划底部动作行对齐 —— `data-mc-*-grid` 均为 `grid grid-cols-1 gap-2.5 xl:grid-cols-2`（Grid 默认 `items-stretch` 把同排卡拉等高），卡片根是普通块、按钮只是流式子节点（`mt-1.5`），拉伸富余高度全部堆在按钮下方。落地：
 > - **① 卡片根改纵向 Flex（`SessionCard.tsx`）** —— `group relative flex min-w-0 flex-col rounded-xl border bg-bg-panel p-3 …`；`min-w-0` 保证 flex 子项不被标题 `truncate` 撑宽。
 > - **② 动作行贴底（`SessionCard.tsx`）** —— 「继续处理」按钮包一层 `<div className="mt-auto pt-2">`，富余高度收进「内容与动作行之间」，两张卡按钮各自钉在卡片底边同线；按钮自身类名不变。

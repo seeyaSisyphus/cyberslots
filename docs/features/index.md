@@ -9,6 +9,16 @@
 >
 > 最后更新：2026-11-13（**引擎版本表首屏快照在途统一显示「检查中」** —— 首屏无快照不兜底「无法自动升级」· 已有快照静默刷新不遮读数 · 沿用契约 336 口径 · 定向 48 例全绿，待用户实测）
 
+> 🆕 **2026-11-13 追加（Antigravity 账号冷却双向对账与「只等归零窗口」的冷却终点 —— 5h 耗尽不再锁一周 · `/usage` 确认可用即撤冷却 · 冷启动自愈历史虚高，功能设计遗漏补齐，详见 [04-features/04-25-antigravity-failover.md](04-features/04-25-antigravity-failover.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附用量截图问「有额度啊怎么没识别到」—— 槽 1 / 2 / 4 的 `Claude and GPT models` 明明是 `5h 100%`、`weekly ~48%`，硬额度耗尽触发自动切号时却报「当前账号及备用账号均没有已坐实的可用额度」。核对确认属**功能设计遗漏**（冷却的两侧判据都没设计）：①「通道何时恢复」只规划了「任一必需窗口归零即判耗尽」，没规划冷却终点该取哪个窗口 —— 实现把该通道**所有**必需窗口的 `resetsAt` 取 `Math.max`，5h 归零、weekly 还有一半余额时冷却被写成 4~7 天后的 weekly 重置，账号直接锁到下周；②冷却只写不撤 —— `/usage` 每轮刷新只更新额度缓存与视图，从不回头校正 `accounts.json` 里的 `cooldowns`，一次误写就锁死到自然到期，界面上却仍显示「有额度」。落地：
+> - **① 冷却终点只认已归零窗口（`antigravityQuota.ts`）** —— `antigravityQuotaResetAt` 先筛 `remainingFraction <= 0` 的必需窗口，只在其 `resetsAt` 里取最大值；归零窗口缺 `resetsAt` 时返回 `undefined`（走既有 5 分钟短回退），绝不借用未耗尽窗口的重置时间；无归零窗口时保持原口径（取整组 `resetsAt`）。
+> - **② 冷却双向对账（`accountPool.ts` 的 `reconcileCooldowns`）** —— 用已知额度对 `argon` / `gemini` / `thirdParty` 逐通道校正：`available` 或已过期 → 删除该通道冷却；仍 `exhausted` 但记录晚于真实重置 → 缩回 `antigravityQuotaResetAt`（已过期则直接删）；`cooldownUntil` 由剩余通道重算，全部清空则删掉整个账号状态键（不留空壳）。
+> - **③ 两个挂点（冷启动 + 每次实时查询）** —— `loadQuotaCache` 读完 `quota-cache.json` 立即对账（脏则 `persist`），升级后首次启动即自愈历史 `accounts.json` 的虚高冷却；`fetchAccount` 在 `/usage` 成功后对账并持久化，**实时证据永远压过历史记录**。
+> - **关键文件**：`src/main/engine/antigravity/antigravityQuota.ts`、`src/main/engine/antigravity/accountPool.ts`、`src/main/engine/antigravity/{antigravityQuota,accountPool}.test.ts`。
+> - **验证** —— 定向 `npx vitest run src/main/engine/antigravity/{antigravityQuota,accountPool,antigravityRecovery}.test.ts` → **3 文件 / 83 例全绿**（新增锚点：5h 归零 + weekly 有余额时 `resetAt` 取 5h、归零窗口缺 `reset_time` 不借 weekly、weekly 归零才取周重置；`findFailover` 只按 5h 写冷却、`/usage` 恢复后立即可切回、冷启动把历史虚高冷却缩回或清掉）；`npm run typecheck`（node + 治理守卫 / web / mobile / tests）通过；`npm run lint` 通过；`scope:check` 本对话 4 个文件全在声明面内（同工作树另有并行会话的 `EngineCliVersionSection.*`，未触碰）。按契约 417 **未跑全量**。**待用户实测**：重启应用后继续用 `Claude Opus 5.5`，某槽额度耗尽时应切到仍有 5h 额度的备用槽并续跑，不再报「均没有已坐实的可用额度」；账号卡不应再出现「有额度却被冷却跳过」。
+> - **行为口诀**：**「谁归零等谁重置，重置时间不取最大；/usage 说了算，冷却只写不撤必锁死」**。
+>
+> 最后更新：2026-11-13（**Antigravity 冷却终点与双向对账** —— 只等归零窗口 · `/usage` 可用即撤冷却 · 冷启动自愈虚高 · 定向 83 例全绿，待用户实测）
+
 > 🆕 **2026-11-13 追加（总控台被打断卡片纵向 Flex 与「继续处理」贴底对齐 —— 同排双卡内容高度不一时按钮仍落在同一水平线，视觉设计收口，详见 [04-features/04-18-mission-control.md](04-features/04-18-mission-control.md) 与 [00-changelog.md](00-changelog.md) 同日条目）**：用户附总控台截图问「两个卡内容不一样导致恢复按钮都没水平对齐，怎么设计」——同排两张被打断卡（右卡多一行 `rikkahub` 归属行）底部的整宽「继续处理」按钮一高一低。核对确认属**视觉设计收口（功能设计遗漏）**：双列等高卡片只规划了「内容自上而下排」，没规划「底部动作行对齐」——`data-mc-inbox-grid` / `data-mc-interrupted-grid` / `data-mc-running-grid` 都是 `grid grid-cols-1 gap-2.5 xl:grid-cols-2`，Grid 默认 `items-stretch` 会把同排两张卡拉成等高，而卡片根容器是普通块、按钮只是流式子节点（`mt-1.5`），被拉伸出来的富余高度**全部堆在按钮下方**，按钮自然上浮错位。落地：
 > - **① 卡片根容器改纵向 Flex（`SessionCard.tsx`）** —— `group relative ... p-3` → `group relative flex min-w-0 flex-col ... p-3`：借外层 Grid 的同行等高让卡片内部具备纵向伸缩能力；`min-w-0` 保住 flex 子项的最小宽度（标题 `truncate`、底栏不撑宽卡片），其余类名与层级不变。
 > - **② 动作行贴底（`SessionCard.tsx`）** —— `column === 'interrupted'` 的「继续处理」按钮由裸流式 `mt-1.5` 改为包一层 `<div className="mt-auto pt-2">`：富余高度被 `mt-auto` 吸收到「内容与动作行之间」，两张卡的按钮各自锚在卡片底边、落在同一条水平线；按钮自身类名（`bg-warn/15` / `hover:bg-warn/25` / `disabled:opacity-60`）逐字不变，`pt-2` 顶替原 `mt-1.5` 的呼吸间距。

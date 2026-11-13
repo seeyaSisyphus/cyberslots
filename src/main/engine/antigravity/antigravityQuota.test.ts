@@ -151,6 +151,78 @@ describe('antigravityQuota', () => {
     expect(antigravityQuotaResetAt(noResets, 'gemini')).toBeUndefined();
   });
 
+  it('仅 5h 窗口归零且 weekly 仍有余额时，resetAt 只取 5h 重置时间（绝不锁一周）', () => {
+    const fiveHourOnly = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        response: '',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Claude and GPT models',
+                buckets: [
+                  { window: '5h', remaining_fraction: 0, reset_time: '2026-11-09T14:00:00.000Z' },
+                  { window: 'weekly', remaining_fraction: 0.48, reset_time: '2026-11-16T00:00:00.000Z' },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      1,
+    );
+    expect(antigravityQuotaResetAt(fiveHourOnly, 'thirdParty')).toBe(RESET_3P_5H);
+
+    // 5h 归零但缺少 reset_time 时也不能借用 weekly 的重置时间。
+    const fiveHourWithoutReset = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        response: '',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Claude and GPT models',
+                buckets: [
+                  { window: '5h', remaining_fraction: 0 },
+                  { window: 'weekly', remaining_fraction: 0.48, reset_time: '2026-11-16T00:00:00.000Z' },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      1,
+    );
+    expect(antigravityQuotaResetAt(fiveHourWithoutReset, 'thirdParty')).toBeUndefined();
+
+    const weeklyOnly = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        response: '',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Claude and GPT models',
+                buckets: [
+                  { window: '5h', remaining_fraction: 1, reset_time: '2026-11-09T14:00:00.000Z' },
+                  { window: 'weekly', remaining_fraction: 0, reset_time: '2026-11-16T00:00:00.000Z' },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      1,
+    );
+    expect(antigravityQuotaResetAt(weeklyOnly, 'thirdParty')).toBe(RESET_3P_WEEKLY);
+  });
+
   it('普通文本形式的官方额度通知可识别，但正常讨论 quota 不误判', () => {
     expect(isAntigravityQuotaNoticeText('\n⚠ Individual quota reached. Please upgrade your subscription\nto increase your limits. Resets in 12h9m10s.\n')).toBe(true);
     expect(isAntigravityQuotaNoticeText('我先检查文件。\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 59m12s.')).toBe(true);

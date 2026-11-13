@@ -595,6 +595,83 @@ describe('accountPool · findFailover 选号', () => {
     await expect(pool.findFailover(1, 'gemini-3.1-pro-high')).resolves.toEqual({ kind: 'switch', slot: 2 });
     expect(queried).toEqual([1, 2]);
   });
+
+  it('仅 5h 耗尽时冷却取 5h 重置而非 weekly，且 /usage 恢复可用后立即清掉陈旧冷却', async () => {
+    const root = makeRoot();
+    const clock = { now: 1_000 };
+    let slot2FiveHour = 0;
+    const thirdParty = (fiveHour: number, weekly: number): WindowInput[] => [
+      ...GEMINI_READY,
+      ['thirdParty', '5h', fiveHour, 5_000],
+      ['thirdParty', 'weekly', weekly, 900_000],
+      ['argon', 'weekly', 1, 900_000],
+    ];
+    const pool = makePool(
+      root,
+      async (account) => {
+        if (account.slot === 1) return quota(thirdParty(0, 0), clock.now);
+        if (account.slot === 2) return quota(thirdParty(slot2FiveHour, 0.48), clock.now);
+        return quota(thirdParty(1, 0.5), clock.now);
+      },
+      () => clock.now,
+    );
+
+    // 1) 槽 2 仅 5h 耗尽（weekly=0.48），冷却必须记为 5_000（5h），不能记成 900_000（weekly）。
+    await expect(pool.findFailover(1, 'claude-opus-5-5')).resolves.toEqual({ kind: 'switch', slot: 3 });
+    expect(readState(root).accounts?.['2']?.cooldowns).toEqual({ thirdParty: 5_000 });
+    expect(readState(root).accounts?.['2']?.cooldownUntil).toBe(5_000);
+
+    // 2) 在 5_000 到期前，如果实时 /usage 已证明槽 2 恢复可用，必须立刻清除冷却并允许切回槽 2。
+    clock.now = 2_000;
+    slot2FiveHour = 1;
+    await pool.queryAccount(2, true);
+    expect(readState(root).accounts?.['2']).toBeUndefined();
+    await expect(pool.findFailover(1, 'claude-opus-5-5')).resolves.toEqual({ kind: 'switch', slot: 2 });
+  });
+
+  it('冷启动加载 quota-cache.json 时自动修复旧版遗留的虚高周冷却', async () => {
+    const root = makeRoot();
+    // 复现线上故障：accounts.json 留有旧版误写的 weekly 重置冷却，但 quota-cache.json 已证明可用或仅 5h 耗尽。
+    seedState(root, {
+      version: 1,
+      activeSlot: 3,
+      accounts: {
+        1: { cooldownUntil: 900_000, cooldowns: { argon: 600_000, thirdParty: 900_000 } },
+        2: { cooldownUntil: 900_000, cooldowns: { thirdParty: 900_000 } },
+      },
+    });
+    writeFileSync(
+      join(root, 'quota-cache.json'),
+      JSON.stringify({
+        version: 1,
+        accounts: {
+          1: quota([
+            ['argon', 'weekly', 0, 600_000],
+            ['thirdParty', '5h', 1, 5_000],
+            ['thirdParty', 'weekly', 0.48, 900_000],
+          ], 1_500),
+          2: quota([
+            ['thirdParty', '5h', 0, 4_000],
+            ['thirdParty', 'weekly', 0.49, 900_000],
+          ], 1_500),
+        },
+      }),
+    );
+
+    const pool = makePool(
+      root,
+      async (account) => {
+        if (account.slot === 3) return quota([['thirdParty', '5h', 0, 5_000], ['thirdParty', 'weekly', 0, 900_000]], 10_000);
+        return quota([['thirdParty', '5h', 1, 20_000], ['thirdParty', 'weekly', 0.48, 900_000]], 10_000);
+      },
+      () => 10_000,
+    );
+
+    // 槽 1 的 thirdParty 冷却应被清除（只保留仍耗尽的 argon），槽 2 的虚高冷却应缩回 4_000（已过期）。
+    expect(readState(root).accounts?.['1']).toEqual({ cooldownUntil: 600_000, cooldowns: { argon: 600_000 } });
+    expect(readState(root).accounts?.['2']).toBeUndefined();
+    await expect(pool.findFailover(3, 'claude-opus-5-5')).resolves.toEqual({ kind: 'switch', slot: 1 });
+  });
 });
 
 describe('accountPool · 账号错误视图', () => {

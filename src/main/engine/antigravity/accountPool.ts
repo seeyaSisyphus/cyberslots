@@ -199,6 +199,7 @@ export class AntigravityAccountPool {
   private loadQuotaCache(): void {
     const file = this.quotaCacheFile();
     if (!existsSync(file)) return;
+    let stateDirty = false;
     try {
       const raw: unknown = JSON.parse(readFileSync(file, 'utf8'));
       if (!isRecord(raw) || raw.version !== 1 || !isRecord(raw.accounts)) throw new Error('unsupported quota cache');
@@ -210,7 +211,9 @@ export class AntigravityAccountPool {
         this.quotaCache.set(slot, quota);
         this.views.set(slot, { slot, isolated: slot !== 1, status: 'unknown', quota });
         this.queriedAt = Math.max(this.queriedAt, quota.queriedAt);
+        if (this.reconcileCooldowns(slot, quota)) stateDirty = true;
       }
+      if (stateDirty) this.persist();
     } catch (error) {
       retainCorruptCopy(file);
       log.warn('engine.antigravity', 'quota cache ignored', { error: diagnostic(error) });
@@ -277,6 +280,62 @@ export class AntigravityAccountPool {
       cooldownUntil: Math.max(...Object.values(cooldowns)),
     };
     this.persist();
+  }
+
+  /** 按已知额度清除「已恢复可用」或「旧版误将 weekly 重置写成冷却」的陈旧冷却记录。 */
+  private reconcileCooldowns(slot: AntigravityAccountSlotId, quota: AntigravityAccountQuotaView): boolean {
+    const current = this.state.accounts[slot];
+    if (!current || (!current.cooldowns && current.cooldownUntil === undefined)) return false;
+    const now = this.now();
+    let changed = false;
+    const next: AccountState = { ...current };
+
+    if (current.cooldowns) {
+      const nextCooldowns: Partial<Record<AntigravityQuotaChannel, number>> = { ...current.cooldowns };
+      for (const channel of ['argon', 'gemini', 'thirdParty'] as const) {
+        const until = nextCooldowns[channel];
+        if (until === undefined) continue;
+        if (until <= now || antigravityQuotaStatus(quota, channel) === 'available') {
+          delete nextCooldowns[channel];
+          changed = true;
+          continue;
+        }
+        if (antigravityQuotaStatus(quota, channel) === 'exhausted') {
+          const resetAt = antigravityQuotaResetAt(quota, channel);
+          if (resetAt !== undefined && until > resetAt) {
+            if (resetAt <= now) delete nextCooldowns[channel];
+            else nextCooldowns[channel] = resetAt;
+            changed = true;
+          }
+        }
+      }
+      const remaining = Object.values(nextCooldowns).filter((value): value is number => value !== undefined && value > now);
+      if (remaining.length > 0) {
+        const nextUntil = Math.max(...remaining);
+        if (next.cooldownUntil !== nextUntil) changed = true;
+        next.cooldowns = nextCooldowns;
+        next.cooldownUntil = nextUntil;
+      } else {
+        if (next.cooldowns !== undefined || next.cooldownUntil !== undefined) changed = true;
+        delete next.cooldowns;
+        delete next.cooldownUntil;
+      }
+    } else if (next.cooldownUntil !== undefined) {
+      const statuses = (['argon', 'gemini', 'thirdParty'] as const).map((channel) => antigravityQuotaStatus(quota, channel));
+      const allKnownAvailable = statuses.some((status) => status === 'available') && !statuses.some((status) => status === 'exhausted');
+      if (next.cooldownUntil <= now || allKnownAvailable) {
+        delete next.cooldownUntil;
+        changed = true;
+      }
+    }
+
+    if (!changed) return false;
+    if (next.restrictedAt === undefined && next.cooldownUntil === undefined && next.cooldowns === undefined && next.authRequiredAt === undefined) {
+      delete this.state.accounts[slot];
+    } else {
+      this.state.accounts[slot] = next;
+    }
+    return true;
   }
 
   get activeSlot(): AntigravityAccountSlotId {
@@ -528,6 +587,7 @@ export class AntigravityAccountPool {
       this.views.set(slot, view);
       this.queriedAt = this.now();
       this.clearAuthRequired(slot);
+      if (this.reconcileCooldowns(slot, quota)) this.persist();
       // 只缓存额度比例/重置时刻：下次冷启动先画旧值，再由后台刷新覆盖。
       this.persistQuota(slot, { queriedAt: quota.queriedAt, windows: quota.windows.map((window) => ({ ...window })) });
       log.info('engine.antigravity', 'account quota checked', { slot, windows: quota.windows.length });
