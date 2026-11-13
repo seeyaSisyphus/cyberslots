@@ -329,6 +329,7 @@ export default function RaceLaneSheet({
   useBackIntercept(approvalOpen, () => setApprovalOpen(false), { modal: 'race-lane-approval' });
   useBackIntercept(steerOpen, () => setSteerOpen(false), { modal: 'race-lane-steer' });
 
+  const awaiting = laneApprovals.length > 0;
   // 身份必须稳定：每次渲染新建 ctx 会让 RenderItemNode 的 memo 全部失效（契约 315）。
   const ctx = useMemo<StreamRenderContext>(
     () => ({
@@ -346,8 +347,9 @@ export default function RaceLaneSheet({
       },
       hideUndo: true,
       busy: state === 'running',
+      awaiting,
     }),
-    [cfg?.engine, cfg?.modelId, showToast, state, t],
+    [cfg?.engine, cfg?.modelId, showToast, state, awaiting, t],
   );
 
   const stateText =

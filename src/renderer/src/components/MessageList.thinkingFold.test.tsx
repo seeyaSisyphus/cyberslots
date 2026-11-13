@@ -17,11 +17,15 @@ import MessageList from './MessageList';
 const mockChat = vi.hoisted(() => ({
   // 默认 idle：这些用例钉的是**完成态**摘要/折叠呈现，不能让「流尾驻留」把
   // 组永久展开。需要真实在途的用例在 describe 内切换成 running。
-  sessions: [{ id: 's1', status: 'idle' as 'idle' | 'running' }],
+  sessions: [{ id: 's1', status: 'idle' as 'idle' | 'running' | 'awaiting' }],
   sending: {},
   dispatching: {},
   settings: {},
   undoing: {},
+  ui: {} as Record<
+    string,
+    { bgPending?: { alive: number; pending: number }; backgroundTasks?: { tasks: { id: string; status: string }[] } }
+  >,
 }));
 
 const mockChatState = new Proxy(mockChat, {
@@ -187,13 +191,15 @@ describe('thinking expand survives activity collapse', () => {
     });
     expect(container.textContent).toContain('OLD REASONING BODY');
 
-    // 新 thinking 结束、工具组仍驻留在流尾：不切回摘要，旧思考正文保持连续可见。
+    // 新 thinking 结束、工具组仍驻留在流尾：不切回摘要，顶栏平滑收敛到 Working… 且旧思考正文保持连续可见。
     const finishedTool = readTool('t2', 1, 'completed', 1200);
     const finishedThought = thinking('th2', 1, false, 'NEW REASONING BODY', 2000);
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[user('u1', 1), doneTool, oldThought, finishedTool, finishedThought]} />);
     });
-    expect(container.textContent).toContain('Exploring');
+    expect(container.textContent).toContain('Working…');
+    expect(container.textContent).toContain('2 steps');
+    expect(container.textContent).not.toContain('steps ·');
     expect(container.textContent).toContain('OLD REASONING BODY');
   });
 
@@ -215,12 +221,14 @@ describe('thinking expand survives activity collapse', () => {
     });
     expect(container.textContent).toContain('OLD REASONING BODY');
 
-    // 迟到 thinking 结束：组仍驻留（不切摘要），旧思考正文保持展开。
+    // 迟到 thinking 结束：组仍驻留（不切摘要），顶栏显示 Working…，旧思考正文保持展开。
     const finishedThought = thinking('th2', 1, false, 'NEW REASONING BODY', 2000);
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[...initial, finishedThought]} />);
     });
-    expect(container.textContent).toContain('Exploring');
+    expect(container.textContent).toContain('Working…');
+    expect(container.textContent).toContain('1 step');
+    expect(container.textContent).not.toContain('step ·');
     expect(container.textContent).toContain('OLD REASONING BODY');
   });
 
@@ -301,32 +309,45 @@ describe('activity tail hold', () => {
       createdAt,
     }) as UnifiedMessage;
 
-  it('连续工具间隙：组保持活动窗，下一工具续写同一组，不挂 Working…', async () => {
+  it('连续工具间隙：组保持活动窗，Working… 原位并入顶栏且停表停扫光，下一工具续写切回 Exploring', async () => {
     const initial: UnifiedMessage[] = [user('u1', 1), readTool('t1', 1, 'completed', 1000)];
     const { container, root } = await mount(<MessageList sessionId="s1" messages={initial} />);
-    expect(container.textContent).toContain('Exploring');
-    expect(container.textContent).not.toContain('Working…');
+    expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('working');
+    expect(container.querySelectorAll('.activity-text')).toHaveLength(1);
+    expect(container.textContent).toContain('Working…');
+    expect(container.textContent).toContain('1 step');
+    expect(container.textContent).not.toContain('step ·');
+    expect(container.querySelector('.tool-scan')).toBeNull();
+    expect(container.querySelector('[data-tool-divider]')).toBeTruthy();
     expect(container.textContent).not.toContain('Read 1 file');
+    expect(container.textContent).not.toContain('Exploring');
 
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[...initial, readTool('t2', 1, 'in_progress', 1200)]} />);
     });
+    expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('exploring');
     expect(countText(container.textContent ?? '', 'Exploring')).toBe(1);
+    expect(container.textContent).not.toContain('Working…');
+    expect(container.querySelector('.tool-scan')).toBeTruthy();
+    expect(container.textContent).toContain('2 steps ·');
     expect(container.textContent).toContain('t2');
   });
 
-  it('正文首字封口：摘要立即接顶栏，预览窗 220ms 收拢；后续滴漏帧不再重开', async () => {
+  it('正文首字封口：摘要立即接顶栏，预览窗 220ms 收拢（静线分隔）；后续滴漏帧不再重开', async () => {
     const initial: UnifiedMessage[] = [user('u1', 1), readTool('t1', 1, 'completed', 1000)];
     const firstText: UnifiedMessage = { kind: 'text', id: 'tx', turnId: 1, text: '答', streaming: true, createdAt: 2000 } as UnifiedMessage;
     const { container, root } = await mount(<MessageList sessionId="s1" messages={initial} />);
-    expect(container.textContent).toContain('Exploring');
+    expect(container.textContent).toContain('Working…');
 
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[...initial, firstText]} />);
     });
-    // 同帧：顶栏已是可交互摘要，活动窗顶栏不再存在。
+    // 同帧：顶栏已是可交互摘要，活动窗顶栏不再存在，阻尼收拢态用静线不用扫光。
     expect(container.textContent).toContain('Read 1 file');
+    expect(container.textContent).not.toContain('Working…');
     expect(container.textContent).not.toContain('Exploring');
+    expect(container.querySelector('.tool-scan')).toBeNull();
+    expect(container.querySelector('[data-tool-divider]')).toBeTruthy();
 
     await act(async () => {
       vi.advanceTimersByTime(300);
@@ -343,6 +364,7 @@ describe('activity tail hold', () => {
       );
     });
     expect(countText(container.textContent ?? '', 'Read 1 file')).toBe(1);
+    expect(container.textContent).not.toContain('Working…');
     expect(container.textContent).not.toContain('Exploring');
   });
 
@@ -350,6 +372,7 @@ describe('activity tail hold', () => {
     const msgs: UnifiedMessage[] = [user('u1', 1), readTool('t1', 1, 'completed', 1000), turnEnd('e1', 1, 2000)];
     const { container } = await mount(<MessageList sessionId="s1" messages={msgs} />);
     expect(container.textContent).toContain('Worked for');
+    expect(container.textContent).not.toContain('Working…');
     expect(container.textContent).not.toContain('Exploring');
   });
 
@@ -362,11 +385,13 @@ describe('activity tail hold', () => {
     ];
     const { container, root } = await mount(<MessageList sessionId="s1" messages={sealed} />);
     expect(container.textContent).toContain('Worked for');
+    expect(container.textContent).not.toContain('Working…');
     expect(container.textContent).not.toContain('Exploring');
     await act(async () => {
       root.render(<MessageList sessionId="s1" messages={[...sealed]} />);
     });
     expect(countText(container.textContent ?? '', 'Worked for')).toBe(1);
+    expect(container.textContent).not.toContain('Working…');
     expect(container.textContent).not.toContain('Exploring');
   });
 
@@ -442,6 +467,51 @@ describe('activity tail hold', () => {
     expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
     clickButtonWithText(container, 'Thought for 1s');
     expect(container.textContent).toContain('内文');
+  });
+
+  it('亚 50ms 已结束思考：保留小数秒，不再四舍五入显示 Thought for 0s', async () => {
+    const t40 = { ...thinking('th-40', 1, false, '快速思考\n\n细节', 2000), durationMs: 40 } as UnifiedMessage;
+    const t12 = { ...thinking('th-12', 1, false, '极快思考\n\n细节', 2001), durationMs: 12 } as UnifiedMessage;
+    const t2 = { ...thinking('th-2', 1, false, '瞬间思考\n\n细节', 2002), durationMs: 2 } as UnifiedMessage;
+    const t0 = { ...thinking('th-0', 1, false, '零耗时\n\n细节', 2003), durationMs: 0 } as UnifiedMessage;
+    const { container } = await mount(<MessageList sessionId="s1" messages={[user('u1', 1), t40, t12, t2, t0]} />);
+    expect(container.textContent).toContain('Thought for 0.04s');
+    expect(container.textContent).toContain('Thought for 0.01s');
+    expect(container.textContent).toContain('Thought for 0.002s');
+    expect(container.textContent).not.toContain('Thought for 0s');
+  });
+});
+
+describe('ActivityWindow sub-50ms duration formatting', () => {
+  beforeEach(() => {
+    mockChat.sessions[0]!.status = 'running';
+  });
+  afterEach(() => {
+    mockChat.sessions[0]!.status = 'idle';
+  });
+
+  it('活动窗 CompactRow：亚 50ms 显示小数秒，0ms/负值退回单 Thought', async () => {
+    const doneTool = readTool('t1', 1, 'completed', 1000);
+    const fastThought = { ...thinking('th-fast', 1, false, 'FAST', 1100), durationMs: 40 } as UnifiedMessage;
+    const runningTool = readTool('t2', 1, 'in_progress', 1200);
+    const { container, root } = await mount(
+      <MessageList sessionId="s1" messages={[user('u1', 1), doneTool, fastThought, runningTool]} />,
+    );
+    expect(container.textContent).toContain('Thought for 0.04s');
+    expect(container.textContent).not.toContain('Thought for 0s');
+
+    const zeroThought = { ...thinking('th-zero', 1, false, 'ZERO', 1100), durationMs: 0 } as UnifiedMessage;
+    const negThought = { ...thinking('th-neg', 2, false, 'NEG', 1100), durationMs: -5 } as UnifiedMessage;
+    await act(async () => {
+      root.render(<MessageList sessionId="s1" messages={[user('u1', 1), doneTool, zeroThought, runningTool]} />);
+    });
+    expect(container.textContent).not.toContain('Thought for');
+    expect(container.textContent).toContain('Thought');
+
+    await act(async () => {
+      root.render(<MessageList sessionId="s1" messages={[user('u1', 2), readTool('t3', 2, 'completed', 1000), negThought, readTool('t4', 2, 'in_progress', 1200)]} />);
+    });
+    expect(container.textContent).not.toContain('Thought for');
   });
 });
 
@@ -816,5 +886,120 @@ describe('MessageList 终态任务链外层折叠', () => {
     // 最终交付正文在外层之外恒定可见；中间阶段统计行仍保留费用（P1 回归）。
     expect(container.textContent).toContain('阶段 2 汇报');
     expect(container.textContent).toContain('$0.12');
+  });
+});
+
+describe('ActivityWindow 4 态头部与选项 A 计时收敛', () => {
+  beforeEach(() => {
+    mockChat.sessions[0]!.status = 'running';
+    mockChat.ui = {};
+    Object.defineProperty(window, 'cyberslots', {
+      configurable: true,
+      value: { turnUsageCosts: async () => [] },
+    });
+  });
+
+  afterEach(() => {
+    mockChat.sessions[0]!.status = 'idle';
+    mockChat.ui = {};
+  });
+
+  const waitTool = (id: string, status: 'in_progress' | 'completed' = 'in_progress'): UnifiedMessage =>
+    ({
+      kind: 'tool_call',
+      id,
+      turnId: 1,
+      toolCallId: id,
+      title: 'Waiting for background tasks',
+      toolKind: 'other',
+      toolName: 'wait_agent',
+      status,
+      createdAt: 1000,
+    }) as UnifiedMessage;
+
+  it('Running 只跟当前在途命令走：bash 结束后紧跟在途 read 切回 Exploring 并走表', async () => {
+    vi.setSystemTime(1000);
+    const msgs: UnifiedMessage[] = [
+      user('u1', 1),
+      bashTool('b1', 1, { status: 'completed' }),
+      readTool('r1', 1, 'in_progress', 1100),
+    ];
+    const { container } = await mount(<MessageList sessionId="s1" messages={msgs} />);
+    expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('exploring');
+    expect(container.textContent).toContain('Exploring');
+    expect(container.textContent).not.toContain('Running');
+    expect(container.querySelector('.tool-scan')).toBeTruthy();
+    expect(container.textContent).toContain('2 steps · 0s');
+
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(container.textContent).toContain('2 steps · 5s');
+  });
+
+  it('在途 blocking wait 工具（无流式思考）：顶栏切 Waiting…、静线分隔且选项 A 停表', async () => {
+    const msgs: UnifiedMessage[] = [user('u1', 1), bashTool('b1', 1, { status: 'completed' }), waitTool('w1', 'in_progress')];
+    const { container } = await mount(<MessageList sessionId="s1" messages={msgs} />);
+    expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('waiting');
+    expect(container.textContent).toContain('Waiting…');
+    expect(container.querySelector('.tool-scan')).toBeNull();
+    expect(container.querySelector('[data-tool-divider]')).toBeTruthy();
+    expect(container.textContent).toContain('2 steps');
+    expect(container.textContent).not.toContain('2 steps ·');
+
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(container.textContent).not.toContain('5s');
+    expect(container.textContent).not.toContain('steps ·');
+  });
+
+  it('工具全完但 bgPending / backgroundTasks 仍活跃：切 Waiting… 停表；后台清零后原位切回 Working…', async () => {
+    mockChat.ui = { s1: { bgPending: { alive: 1, pending: 0 } } };
+    const msgs: UnifiedMessage[] = [user('u1', 1), bashTool('b1', 1, { status: 'completed' })];
+    const { container, root } = await mount(<MessageList sessionId="s1" messages={msgs} />);
+    expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('waiting');
+    expect(container.textContent).toContain('Waiting…');
+    expect(container.querySelector('[data-tool-divider]')).toBeTruthy();
+    expect(container.textContent).toContain('1 step');
+    expect(container.textContent).not.toContain('step ·');
+
+    // bgPending 清零后，改由 ui.s1.backgroundTasks running 兜住同一 Waiting… 语义
+    mockChat.ui = { s1: { backgroundTasks: { tasks: [{ id: 'bg-1', status: 'running' }] } } };
+    await act(async () => {
+      root.render(<MessageList sessionId="s1" messages={[...msgs]} />);
+    });
+    expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('waiting');
+    expect(container.textContent).toContain('Waiting…');
+
+    // 后台任务结案后，无需增删卡片即原位切为 Working…
+    mockChat.ui = { s1: { backgroundTasks: { tasks: [{ id: 'bg-1', status: 'completed' }] } } };
+    await act(async () => {
+      root.render(<MessageList sessionId="s1" messages={[...msgs]} />);
+    });
+    expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('working');
+    expect(container.textContent).toContain('Working…');
+    expect(container.textContent).not.toContain('Waiting…');
+  });
+
+  it('回合处于 awaiting 审批阻塞：静点 + 无流光 Waiting for approval + 静线 + 停表', async () => {
+    mockChat.sessions[0]!.status = 'awaiting';
+    const pendingBash = { ...bashTool('b-wait', 1, {}), status: 'pending' } as UnifiedMessage;
+    const { container } = await mount(<MessageList sessionId="s1" messages={[user('u1', 1), pendingBash]} />);
+    const header = container.querySelector('[data-activity-mode]');
+    expect(header?.getAttribute('data-activity-mode')).toBe('awaiting');
+    expect(container.querySelector('[data-activity-awaiting-dot]')).toBeTruthy();
+    expect(header?.querySelector('.activity-text')).toBeNull();
+    expect(header?.textContent).toContain('Waiting for approval');
+    expect(header?.textContent).not.toContain('Running');
+    expect(container.querySelector('.tool-scan')).toBeNull();
+    expect(container.querySelector('[data-tool-divider]')).toBeTruthy();
+    expect(container.textContent).toContain('1 step');
+    expect(container.textContent).not.toContain('step ·');
+
+    await act(async () => {
+      vi.advanceTimersByTime(5000);
+    });
+    expect(container.textContent).not.toContain('5s');
   });
 });

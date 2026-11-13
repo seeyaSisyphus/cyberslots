@@ -79,9 +79,5 @@
       "outputTokens": 8,
       "totalTokens": 12463
     }
-  },
-  {
-    "status": "idle",
-    "type": "session.status"
   }
 ]

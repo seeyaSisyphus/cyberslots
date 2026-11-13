@@ -89,6 +89,7 @@ import BackgroundRailPill, {
   type BackgroundRailClock,
 } from '../components/BackgroundRailPill';
 import { isTerminalBackgroundTaskStatus, type BackgroundTaskStatus } from '@shared/backgroundTask';
+import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import GoalStatusPill from '../components/GoalStatusPill';
 import { ChangesStatusPill } from '../components/ChangesStatusPill';
 import { ShadowGitPill } from '../components/ShadowGitPill';
@@ -3605,16 +3606,19 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       [],
     );
 
-  // busy = 真正的进行态；closed 是「只读终态」，不算 busy（否则会出现
-  // 「执行中」胶囊和「会话已关闭」占位同时显示的矛盾 UI）。
-  const busy =
-    sending ||
-    !!session &&
-      (session.status === 'starting' || session.status === 'running' || session.status === 'awaiting' || !!dispatching[sessionId]);
+  const awaiting = session?.status === 'awaiting';
+  // 发送入口的排队边界（与桌面 session.send 预检同口径）：starting 必须直发 ——
+  // 服务端会等引擎启动完成后投递 prompt；若折进队列，新建会话没有 turn.ended
+  // 触发点，首条消息会滞留到引擎 idle 才派发，白白多等一整段启动时间。
+  const queueBusy =
+    !!session && (session.status === 'running' || awaiting || !!dispatching[sessionId]);
   // 桌面同款双轨：turnBusy = 可中止的回合在跑；inFlight = 广义在途（
   // running/awaiting/dispatching/sending —— 排队/停止钮用它；
   // starting 启动期不算在途，直发后台自动投递）。
-  const turnBusy = sending || !!session && (session.status === 'running' || session.status === 'awaiting' || !!dispatching[sessionId]);
+  const turnBusy = sending || queueBusy;
+  // busy = 真正的进行态；closed 是「只读终态」，不算 busy（否则会出现
+  // 「执行中」胶囊和「会话已关闭」占位同时显示的矛盾 UI）。
+  const busy = turnBusy || (!!session && session.status === 'starting');
   const isStarting = !!session && session.status === 'starting' && !dispatching[sessionId];
   const inFlight = turnBusy || (!!session && !!dispatching[sessionId]);
   // 回合已收尾但引擎侧后台任务仍在跑/待接续（与桌面 Composer 同门槛）：不拦输入，
@@ -3626,11 +3630,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 把缺 backgroundKind/backgroundPending 的历史自发回合当作任务链终点。
   // 新消息带精确字段时该位不参与判定。
   const taskRunSettled = !!session && !busy && !(bg && bg.alive + bg.pending > 0);
-  // 发送入口的排队边界（与桌面 session.send 预检同口径）：starting 必须直发 ——
-  // 服务端会等引擎启动完成后投递 prompt；若折进队列，新建会话没有 turn.ended
-  // 触发点，首条消息会滞留到引擎 idle 才派发，白白多等一整段启动时间。
-  const queueBusy =
-    !!session && (session.status === 'running' || session.status === 'awaiting' || !!dispatching[sessionId]);
   // 文案区分启动/执行（同桌面：ChatView 启动期不显「执行中」、总控台投递在途按
   // 「启动中」）：引擎握手或消息投递在途 = 启动中；真正跑回合 = 执行中。
   // ⚠ dispatching 的 active 窗口 = prompt() 进入 → 回合结束（finally 等
@@ -3641,7 +3640,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     sending ||
     (!!session &&
       (session.status === 'starting' ||
-        (!!dispatching[sessionId] && session.status !== 'running' && session.status !== 'awaiting')));
+        (!!dispatching[sessionId] && session.status !== 'running' && !awaiting)));
 
   // 顶栏胶囊的语义标签（屏幕阅读器/长按提示）：视觉位可能被时长数字占用，
   // 无障碍名恒为当前阶段词。
@@ -4993,9 +4992,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 依赖全部经 useCallback/useMemo 收敛；其中 onBusyUndoClick 与 userPreviews 在此
   // 就地 useCallback，且回调体一律走模块级 translate —— useT() 的 t 每次渲染返回
   // 新闭包，进了 deps 就会把本 useMemo 打穿（这是本改动最隐蔽的失效点）。
-  const onBusyUndoClick = useCallback(() => showToast(translate('undoBusyToast')), [showToast]);
-  const userPreviews = useCallback((id: string) => previews[id] ?? userImages[id], [previews, userImages]);
-  const canUndo = !effectiveArchivedView && !busy && !undoing;
+  const onBusyUndoClick = useCallback(() => showToast(translate('undoBusyToast')), [showToast]),
+    userPreviews = useCallback((id: string) => previews[id] ?? userImages[id], [previews, userImages]),
+    canUndo = !effectiveArchivedView && !busy && !undoing,
+    bgActive = hasActiveBackgroundWork(runtime?.bg, runtime?.backgroundTasks);
   // 流项渲染口径统一收在 StreamItems（与赛马执行过程抽屉共用同一出口）：
   // 思考卡 / 活动窗 / 工具卡 / 审批提问行 / Markdown 气泡 / 回合统计行。
   const streamCtx = useMemo<StreamRenderContext>(
@@ -5017,13 +5017,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       onOpenFileRef: canOpenFileRef,
       onOpenSelection: openSelectionView,
       busy,
+      awaiting,
+      bgActive,
       userPreviews,
     }),
     [
       session?.engine, session?.modelId, turnTexts, turnMetrics, turnCosts, showToast, openApprovalFor,
       handleCopyQuestion, handleRequestUndo, canUndo, onBusyUndoClick,
       effectiveArchivedView, handleImplementPlan, canOpenFileRef, openSelectionView,
-      busy, userPreviews,
+      busy, awaiting, bgActive, userPreviews,
     ],
   );
 
@@ -6248,7 +6250,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     <Ic name={queueBusy ? 'clock' : 'send'} size={15} />
                   )}
                 </button>
-              ) : (turnBusy && session && (session.status === 'running' || session.status === 'awaiting')) ? (
+              ) : (turnBusy && session && (session.status === 'running' || awaiting)) ? (
                 <button
                   onClick={() => void stopTurn()}
                   disabled={stopping}

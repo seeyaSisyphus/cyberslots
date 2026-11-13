@@ -49,15 +49,41 @@ function clickText(host: HTMLElement, text: string): void {
 }
 
 describe('桌面子代理转录运行中活动窗', () => {
-  it('尾组显示 Exploring + 3 行视窗；展开思考后仍只保留 3 行', async () => {
+  it('真正在途的 bash 工具显示 Running + 扫光 + 走表', async () => {
+    const entries: SubagentTranscriptEntry[] = [
+      {
+        seq: 1,
+        kind: 'tool_call',
+        toolCallId: 'c-run',
+        toolKind: 'execute',
+        toolName: 'bash',
+        text: 'npm test',
+        streaming: true,
+        ts: 100,
+      },
+    ];
+    const host = await render(entries);
+    expect(host.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('running');
+    expect(host.textContent).toContain('Running');
+    expect(host.querySelector('.tool-scan')).toBeTruthy();
+    expect(host.textContent).toContain('1 step ·');
+  });
+
+  it('工具全完的运行中尾组显示 Working… 停表静线 + 3 行视窗；展开思考后仍只保留 3 行', async () => {
     const entries = [
       ...Array.from({ length: 6 }, (_, i) => pair(i * 2, `f${i}.ts`)).flat(),
       { seq: 100, kind: 'think', text: '**排查思路**\n正文细节', ts: 100 } as SubagentTranscriptEntry,
     ];
     const host = await render(entries);
 
-    // 运行中尾组 = 活动窗（不是摘要行）。
-    expect(host.textContent).toContain('Exploring');
+    // 运行中尾组（工具全部完成等待下一步模型决策）= Working… 活动窗（不是摘要行）。
+    expect(host.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('working');
+    expect(host.textContent).toContain('Working…');
+    expect(host.textContent).toContain('6 steps');
+    expect(host.textContent).not.toContain('steps ·');
+    expect(host.querySelector('.tool-scan')).toBeNull();
+    expect(host.querySelector('[data-tool-divider]')).toBeTruthy();
+    expect(host.textContent).not.toContain('Exploring');
     expect(host.textContent).not.toContain('Read 6 files');
     // 3 行视窗：只挂最后 3 行（f3/f4/f5 + 思考行中取最后 3 个渲染行）。
     expect(host.textContent).toContain('f5.ts');

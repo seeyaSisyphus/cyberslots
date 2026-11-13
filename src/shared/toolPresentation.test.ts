@@ -9,11 +9,15 @@ import {
   activityCategoryOf,
   activityLeadKind,
   formatActivitySummary,
+  formatActivityWindowMeta,
+  hasActiveBackgroundWork,
   hasToolImages,
   isAgentToolName,
   isBackgroundTool,
   isResidentPresentation,
+  isWaitToolEntry,
   joinsActivityGroup,
+  resolveActivityWindowHeader,
   summarizeActivity,
   toolPresentationOf,
   type ActivityCategory,
@@ -502,6 +506,131 @@ describe('activityLeadKind：图标与进行态动词', () => {
     expect(activityLeadKind(counts({ reads: 1, total: 1 }))).toBe('explore');
     expect(activityLeadKind(counts({ agents: 1, total: 1 }))).toBe('explore');
     expect(activityLeadKind(counts({ others: 2, total: 2 }))).toBe('explore');
+  });
+});
+
+describe('resolveActivityWindowHeader：活动窗 4 态头部 + 选项 A 计时/扫描门控', () => {
+  it('进行中动词只看当前活跃条目：前一条 bash 已结束，此刻只有 read 在跑 → Exploring（不粘死 Running）', () => {
+    // 若改回用全组 counts.commands 判断 → 此处误返回 Running，断言红。
+    const hdr = resolveActivityWindowHeader([
+      entry('tool_call', { toolKind: 'execute', toolName: 'bash', status: 'completed' }),
+      entry('tool_call', { toolKind: 'read', toolName: 'read', status: 'in_progress' }),
+    ]);
+    expect(hdr).toEqual({
+      mode: 'exploring',
+      label: 'Exploring',
+      spinning: true,
+      shimmer: true,
+      scanning: true,
+      showElapsed: true,
+    });
+  });
+
+  it('当前活跃条目含命令 → Running + 扫描线 + 显示耗时', () => {
+    const hdr = resolveActivityWindowHeader([
+      entry('tool_call', { toolKind: 'read', toolName: 'read', status: 'completed' }),
+      entry('tool_call', { toolKind: 'execute', toolName: 'bash', status: 'in_progress' }),
+    ]);
+    expect(hdr).toEqual({
+      mode: 'running',
+      label: 'Running',
+      spinning: true,
+      shimmer: true,
+      scanning: true,
+      showElapsed: true,
+    });
+  });
+
+  it('阻塞等待态：① 全部在途都是 wait 类工具 / ② holdOpen 间隙且有后台任务 → Waiting…（停扫描、隐耗时）', () => {
+    // 删掉 isWaitToolEntry 分支 → wait_agent 误判 Exploring + showElapsed: true，断言红。
+    const waitToolHdr = resolveActivityWindowHeader([
+      entry('tool_call', { toolKind: 'execute', toolName: 'bash', status: 'completed' }),
+      entry('tool_call', { toolKind: 'other', toolName: 'wait_agent', status: 'in_progress' }),
+    ]);
+    expect(waitToolHdr).toEqual({
+      mode: 'waiting',
+      label: 'Waiting…',
+      spinning: true,
+      shimmer: true,
+      scanning: false,
+      showElapsed: false,
+    });
+
+    // 混合态：wait 与常规 read 并发 → 以真实在途 read 为准（Exploring），wait 单留后才切 Waiting…。
+    expect(
+      resolveActivityWindowHeader([
+        entry('tool_call', { toolKind: 'other', toolName: 'wait', status: 'in_progress' }),
+        entry('tool_call', { toolKind: 'read', toolName: 'read', status: 'in_progress' }),
+      ]).mode,
+    ).toBe('exploring');
+
+    // 工具已全部结束，仅靠后台任务未清驻留 → Waiting…。
+    const bgGapHdr = resolveActivityWindowHeader(
+      [entry('tool_call', { toolKind: 'execute', toolName: 'bash', status: 'completed' })],
+      { bgActive: true },
+    );
+    expect(bgGapHdr).toEqual(waitToolHdr);
+  });
+
+  it('纯模型间隙（无在途、无后台、非审批）→ Working…（停扫描、隐耗时）', () => {
+    // 删掉 active=0 回落 → 误显示 Running / Exploring，断言红。
+    const hdr = resolveActivityWindowHeader([
+      entry('tool_call', { toolKind: 'execute', toolName: 'bash', status: 'completed' }),
+    ]);
+    expect(hdr).toEqual({
+      mode: 'working',
+      label: 'Working…',
+      spinning: true,
+      shimmer: true,
+      scanning: false,
+      showElapsed: false,
+    });
+  });
+
+  it('等待审批（awaiting）优先于一切运行/等待指示 → 静态琥珀点 + 无流光 + 停扫描 + 隐耗时', () => {
+    const hdr = resolveActivityWindowHeader(
+      [entry('tool_call', { toolKind: 'execute', toolName: 'bash', status: 'pending' })],
+      { awaiting: true, bgActive: true },
+    );
+    expect(hdr).toEqual({
+      mode: 'awaiting',
+      label: 'Waiting for approval',
+      spinning: false,
+      shimmer: false,
+      scanning: false,
+      showElapsed: false,
+    });
+  });
+
+  it('isWaitToolEntry：识别 wait / wait_agent / WaitForMcpServers / TaskOutput / bgWait，不误伤 execute 命令', () => {
+    expect(isWaitToolEntry({ toolName: 'wait', toolKind: 'other' })).toBe(true);
+    expect(isWaitToolEntry({ toolName: 'wait_agent', toolKind: 'other' })).toBe(true);
+    expect(isWaitToolEntry({ toolName: 'WaitForMcpServers', toolKind: 'other' })).toBe(true);
+    expect(isWaitToolEntry({ toolName: 'TaskOutput', toolKind: 'other' })).toBe(true);
+    expect(isWaitToolEntry({ toolName: 'other', toolKind: 'other', content: { bgWait: true } })).toBe(true);
+    // sleep 作为 bash execute 命令时仍是 Running，不是 wait tool；作为独立 toolName='sleep' 才算 wait。
+    expect(isWaitToolEntry({ toolName: 'bash', toolKind: 'execute' })).toBe(false);
+    expect(isWaitToolEntry({ toolName: 'sleep', toolKind: 'execute' })).toBe(false);
+    expect(isWaitToolEntry({ toolName: 'sleep', toolKind: 'other' })).toBe(true);
+    expect(isWaitToolEntry({ toolName: 'read_file', toolKind: 'read' })).toBe(false);
+  });
+
+  it('hasActiveBackgroundWork：认 bgPending（alive+pending>0）与非终态 tasks，忽略已终态任务', () => {
+    expect(hasActiveBackgroundWork(undefined, undefined)).toBe(false);
+    expect(hasActiveBackgroundWork({ alive: 0, pending: 0 }, [{ status: 'completed' }, { status: 'failed' }])).toBe(false);
+    expect(hasActiveBackgroundWork({ alive: 1, pending: 0 }, undefined)).toBe(true);
+    expect(hasActiveBackgroundWork({ alive: 0, pending: 1 }, undefined)).toBe(true);
+    expect(hasActiveBackgroundWork({ alive: 0, pending: 0 }, [{ status: 'running' }])).toBe(true);
+    expect(hasActiveBackgroundWork(null, [{ status: 'waiting' }])).toBe(true);
+  });
+
+  it('formatActivityWindowMeta：进行中显示 steps · Xs，等待/间隙（showElapsed=false）只保留 steps', () => {
+    expect(formatActivityWindowMeta(3, '12s', true)).toBe('3 steps · 12s');
+    expect(formatActivityWindowMeta(1, '5s', true)).toBe('1 step · 5s');
+    expect(formatActivityWindowMeta(0, '5s', true)).toBe('5s');
+    expect(formatActivityWindowMeta(3, '12s', false)).toBe('3 steps');
+    expect(formatActivityWindowMeta(1, '5s', false)).toBe('1 step');
+    expect(formatActivityWindowMeta(0, '5s', false)).toBe('');
   });
 });
 

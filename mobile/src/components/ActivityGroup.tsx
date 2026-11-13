@@ -23,8 +23,11 @@ import {
   activityCategoryOf,
   activityLeadKind,
   formatActivitySummary,
+  formatActivityWindowMeta,
+  resolveActivityWindowHeader,
   summarizeActivity,
   toolPresentationOf,
+  type ActivityWindowHeaderState,
 } from '@shared/toolPresentation';
 import { WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { fmtElapsed } from '@shared/format';
@@ -67,7 +70,17 @@ function SnapshotRun({ row }: { row: CollapsedRow<GroupEntry> }): JSX.Element {
   );
 }
 
-export function ActivityGroup({ group, holdOpen = false }: { group: ToolGroupItem; holdOpen?: boolean }): JSX.Element {
+export function ActivityGroup({
+  group,
+  holdOpen = false,
+  awaiting = false,
+  bgActive = false,
+}: {
+  group: ToolGroupItem;
+  holdOpen?: boolean;
+  awaiting?: boolean;
+  bgActive?: boolean;
+}): JSX.Element {
   const tools = group.entries.filter((e): e is ToolCallMsg => e.kind === 'tool_call');
   const active = group.entries.some((e) =>
     e.kind === 'tool_call' ? e.status === 'in_progress' || e.status === 'pending' : e.streaming,
@@ -115,13 +128,14 @@ export function ActivityGroup({ group, holdOpen = false }: { group: ToolGroupIte
   const rows = useMemo(() => collapseSnapshotRuns(group.entries), [group.entries]);
   const counts = summarizeActivity(group.entries);
   const lead = activityLeadKind(counts);
+  const header = resolveActivityWindowHeader(group.entries, { awaiting, bgActive });
 
   if (windowOpen) {
     return (
       <ActivityWindow
         group={group}
         rows={rows}
-        lead={lead}
+        header={header}
         groupSummary={groupSummary}
         thinkOverrides={thinkOverrides}
         onThinkOverride={setThinkOverride}
@@ -146,7 +160,7 @@ export function ActivityGroup({ group, holdOpen = false }: { group: ToolGroupIte
           onThinkOverride={setThinkOverride}
         />
         <DampedCollapse>
-          <ActivityPreview rows={rows} thinkOverrides={thinkOverrides} onThinkOverride={setThinkOverride} />
+          <ActivityPreview rows={rows} scanning={false} thinkOverrides={thinkOverrides} onThinkOverride={setThinkOverride} />
         </DampedCollapse>
       </>
     );
@@ -227,14 +241,14 @@ export function ActivityGroup({ group, holdOpen = false }: { group: ToolGroupIte
 function ActivityWindow({
   group,
   rows,
-  lead,
+  header,
   groupSummary,
   thinkOverrides,
   onThinkOverride,
 }: {
   group: ToolGroupItem;
   rows: Array<CollapsedRow<GroupEntry>>;
-  lead: 'shell' | 'explore';
+  header: ActivityWindowHeaderState;
   groupSummary?: string;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
@@ -242,25 +256,44 @@ function ActivityWindow({
   const start = group.entries[0]?.createdAt ?? Date.now();
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
+    if (!header.showElapsed) return;
+    setNow(Date.now());
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
-  }, []);
+  }, [header.showElapsed]);
   // 步数按**工具条目**计（不是折叠行数）：`Listed ×N` 仍代表 N 次调用。
   const steps = rows.reduce((n, row) => n + row.entries.filter((e) => e.kind === 'tool_call').length, 0);
+  const meta = formatActivityWindowMeta(steps, fmtElapsed(now - start), header.showElapsed);
 
   return (
     <div className="text-[13px]">
-      <div className="flex items-center gap-2" style={{ height: 22 }}>
+      <div className="flex items-center gap-2" style={{ height: 22 }} data-activity-mode={header.mode}>
         <RowIconSlot>
-          <BrandSpinner size={13} color="var(--accent)" />
+          {header.spinning ? (
+            <BrandSpinner size={13} color="var(--accent)" />
+          ) : (
+            <span
+              className="h-2 w-2 rounded-full"
+              style={{ background: 'var(--warn)' }}
+              aria-hidden="true"
+              data-activity-awaiting-dot
+            />
+          )}
         </RowIconSlot>
-        <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={lead === 'shell' ? 'Running' : 'Exploring'}>
-          {lead === 'shell' ? 'Running' : 'Exploring'}
-        </span>
-        <span className="ml-auto shrink-0 font-mono text-[11px] leading-none tabular-nums" style={{ color: 'var(--ink-faint)' }}>
-          {steps > 0 ? `${steps} ${steps === 1 ? 'step' : 'steps'} · ` : ''}
-          {fmtElapsed(now - start)}
-        </span>
+        {header.shimmer ? (
+          <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={header.label}>
+            {header.label}
+          </span>
+        ) : (
+          <span className="text-[12.5px] font-medium leading-[22px]" style={{ color: 'var(--ink-soft)' }}>
+            {header.label}
+          </span>
+        )}
+        {meta && (
+          <span className="ml-auto shrink-0 font-mono text-[11px] leading-none tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+            {meta}
+          </span>
+        )}
       </div>
       {/* 引擎摘要（第二行，与标题左缘同轴）：一行、可截断；不参与点击。 */}
       {groupSummary && (
@@ -268,7 +301,7 @@ function ActivityWindow({
           {groupSummary}
         </div>
       )}
-      <ActivityPreview rows={rows} thinkOverrides={thinkOverrides} onThinkOverride={onThinkOverride} />
+      <ActivityPreview rows={rows} scanning={header.scanning} thinkOverrides={thinkOverrides} onThinkOverride={onThinkOverride} />
     </div>
   );
 }
@@ -277,10 +310,12 @@ function ActivityWindow({
  *  进行中窗与 220ms 收拢过渡共用这一块 DOM，不新造第二套行渲染。 */
 function ActivityPreview({
   rows,
+  scanning = true,
   thinkOverrides,
   onThinkOverride,
 }: {
   rows: Array<CollapsedRow<GroupEntry>>;
+  scanning?: boolean;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
 }): JSX.Element {
@@ -306,7 +341,11 @@ function ActivityPreview({
 
   return (
     <>
-      <div className="tool-scan my-[3px]" />
+      {scanning ? (
+        <div className="tool-scan my-[3px]" />
+      ) : (
+        <div className="my-[3px] h-px" style={{ background: 'var(--line)' }} data-tool-divider />
+      )}
       <div
         className="overflow-hidden transition-[height] duration-150 ease-out"
         style={{

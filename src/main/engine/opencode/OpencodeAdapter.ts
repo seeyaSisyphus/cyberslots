@@ -686,8 +686,6 @@ export class OpencodeAdapter implements EngineAdapter {
         message: L('opencode server 进程退出，当前回合中断（下次发送自动重启续接）', 'opencode server exited — current turn interrupted (auto-restarts on next send)'),
       });
       this.emit({ type: 'session.status', status: 'error', detail: 'server-exited' });
-      // 自发回合 turnDone 为空，占位收尾且保持 error
-      this.turnDone ??= () => undefined;
       this.finishTurn(this.cancelRequested ? 'cancelled' : 'error');
     } else {
       this.emit({ type: 'session.status', status: 'closed', detail: 'server-stopped' });
@@ -799,8 +797,8 @@ export class OpencodeAdapter implements EngineAdapter {
    * 降级为「插队到队首 / 空闲则直接发送」，与「不支持 steer」的路径完全一致。
    */
   async steer(text: string, attachments?: string[], messageId?: string): Promise<boolean> {
-    // 无在途回合时降级排队；走统一判据 turnActive（含自发回合）
-    if (!this.turnActive) return false;
+    // 无在途回合就没有可注入的对象（调用方据此降级）——与 codex 同款前置判据。
+    if (!this.turnDone) return false;
     // **客户端自带 id（锚点前置）**：实测（v2.0.20）回执精确回显该 id，且只要求
     // `msg_` 前缀（不带前缀 → 400 `Expected a string starting with "msg_"`）。
     // 于是 inboxID 在**任何 await 之前**就已确定：登记先行 ⇒ `delivered` 无论多早到
@@ -1273,7 +1271,7 @@ export class OpencodeAdapter implements EngineAdapter {
    * 回合收尾一律等 `session.execution.*`。
    */
   private async runTurn(path: string, body: Json): Promise<void> {
-    this.closeSpontaneousTurn(false);
+    if (this.spontaneous) this.closeSpontaneousTurn();
     const turnId = ++this.turnId;
     this.turnHadError = false;
     this.cancelRequested = false;
@@ -1471,7 +1469,7 @@ export class OpencodeAdapter implements EngineAdapter {
     this.pendingPermissions.delete(requestId);
     this.childSessionByPermission.delete(requestId);
     this.emit({ type: 'permission.resolved', requestId, optionId: optionId ?? 'reject', note });
-    if (this.turnActive) this.emit({ type: 'session.status', status: 'running' });
+    if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
     void this.api(ocV2SessionRoute(routeSession, `permission/${encodeURIComponent(requestId)}/reply`), {
       method: 'POST',
       body: JSON.stringify(note ? { decision, message: note } : { decision }),
@@ -1919,7 +1917,7 @@ export class OpencodeAdapter implements EngineAdapter {
 
   /** 提问流结算后的状态回收（与审批同口径：回合在跑 → running，否则 idle）。 */
   private emitFormSettled(): void {
-    if (this.turnActive) this.emit({ type: 'session.status', status: 'running' });
+    if (this.turnDone || this.spontaneous) this.emit({ type: 'session.status', status: 'running' });
     else if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
   }
 
@@ -2635,7 +2633,8 @@ export class OpencodeAdapter implements EngineAdapter {
       case 'session.execution.succeeded': {
         // 重试后重新产出成功步骤 = 重试链已恢复（step.started 通常已结算，幂等）。
         this.engineRetry.settle('recovered');
-        this.settleTurn(this.cancelRequested ? 'cancelled' : this.turnHadError ? 'error' : 'end_turn');
+        if (this.spontaneous) this.closeSpontaneousTurn();
+        else this.finishTurn(this.cancelRequested ? 'cancelled' : this.turnHadError ? 'error' : 'end_turn');
         return;
       }
       case 'session.execution.failed': {
@@ -2664,7 +2663,8 @@ export class OpencodeAdapter implements EngineAdapter {
         // 重试链终态：**先落错误卡再结算**，脚注才能挂到刚落的这张卡上
         //（「已自动重试 N 次仍失败」）；用户中止时无卡可挂，只清渲染层状态。
         this.engineRetry.settle(this.cancelRequested ? 'cancelled' : 'exhausted');
-        this.settleTurn(this.cancelRequested ? 'cancelled' : 'error');
+        if (this.spontaneous) this.closeSpontaneousTurn();
+        else this.finishTurn(this.cancelRequested ? 'cancelled' : 'error');
         return;
       }
       case 'session.execution.interrupted': {
@@ -2673,7 +2673,8 @@ export class OpencodeAdapter implements EngineAdapter {
         this.engineRetry.settle(
           this.cancelRequested || reason === 'user' ? 'cancelled' : 'exhausted',
         );
-        this.settleTurn(this.cancelRequested || reason === 'user' ? 'cancelled' : 'error');
+        if (this.spontaneous) this.closeSpontaneousTurn();
+        else this.finishTurn(this.cancelRequested || reason === 'user' ? 'cancelled' : 'error');
         return;
       }
       // 废弃事件（v2 schema 保留定义但**全仓无发布点**）—— 收到即记审计，防协议回退。
@@ -2785,13 +2786,13 @@ export class OpencodeAdapter implements EngineAdapter {
         // 这种干净谎话。**必须在收卡前清** → `after` 诚实显示 `?`，下一个 step 自然刷新。
         this.lastStepTokens = undefined;
         this.emitCompactionCard(true, d);
-        this.closeSpontaneousTurn();
+        if (this.spontaneous) this.closeSpontaneousTurn();
         return;
       }
       case 'session.compaction.failed': {
         this.lastStepTokens = undefined;
         this.emitCompactionCard(false, d);
-        this.closeSpontaneousTurn();
+        if (this.spontaneous) this.closeSpontaneousTurn();
         return;
       }
       // -------------------------------------------- 权限（v2 形状）
@@ -3502,20 +3503,16 @@ export class OpencodeAdapter implements EngineAdapter {
     this.emit({ type: 'session.status', status: 'running' });
   }
 
-  private settleTurn(promptReason: string): void {
-    if (this.spontaneous) this.closeSpontaneousTurn();
-    else this.finishTurn(promptReason);
-  }
-
-  private closeSpontaneousTurn(emitIdle = true): void {
+  private closeSpontaneousTurn(): void {
     if (!this.spontaneous) return;
+    const kind = this.envelopeKind;
     const prev = this.turnDone;
-    // 占位供 finishTurn 消费（其内部同步清 envelopeKind）
+    // 自发回合没有 prompt 在途（turnDone 为空），finishTurn 需要一个占位 resolve。
     this.turnDone = () => undefined;
-    this.finishTurn('background', this.envelopeKind ?? 'task');
+    this.finishTurn('background', kind ?? 'task');
     this.turnDone = prev;
-    // 无在途 prompt 且非抢跑代收时补发 idle
-    if (emitIdle && !prev && !this.disposed) this.emit({ type: 'session.status', status: 'idle' });
+    // 收尾即清细分：否则下一个普通接续回合会继承 'compact'，收尾打出错误的 backgroundKind。
+    this.envelopeKind = undefined;
   }
 
   private emitModels(): void {

@@ -23,6 +23,7 @@
  * 三方包（守门脚本 R2 强制）。
  */
 
+import { isActiveBackgroundTask, type BackgroundTaskStatus } from './backgroundTask';
 import { isCompactionTitle } from './compaction';
 
 /** 工具结果的呈现形态：七类卡片 + 命令卡 + 默认工具行。 */
@@ -178,6 +179,8 @@ export type ActivityCategory = 'command' | 'read' | 'search' | 'fetch' | 'agent'
 /** 活动组条目（turnFold 的组条目带 `kind`）。 */
 export interface ActivityEntryView extends ToolPresentationView {
   kind: string;
+  /** 思考行是否仍在流式写入（仅 `kind === 'thinking'` 使用）。 */
+  streaming?: boolean;
   /** 文件类工具的路径（桌面/手机同字段）；read 去重与标签共用。 */
   locations?: readonly string[];
   diff?: { path?: string };
@@ -406,9 +409,126 @@ export function formatActivitySummary(counts: ActivityCounts, mode: ActivitySumm
   return `Used ${n(counts.total, 'tool', 'tools')}`;
 }
 
-/** 组图标与进行态动词：有命令走 shell（Running），否则 explore（Exploring）。 */
+/** 组图标与进行态动词（已收口折叠头用）：有命令走 shell，否则 explore。 */
 export function activityLeadKind(counts: ActivityCounts): 'shell' | 'explore' {
   return counts.commands > 0 ? 'shell' : 'explore';
+}
+
+/** 会话是否仍有后台工作在跑：引擎挂起计数（alive + pending > 0）或台账存在非终态任务。 */
+export function hasActiveBackgroundWork(
+  bg?: { alive: number; pending: number } | null,
+  tasks?: readonly { status: BackgroundTaskStatus }[] | null,
+): boolean {
+  if (bg && bg.alive + bg.pending > 0) return true;
+  return tasks?.some((t) => isActiveBackgroundTask(t)) ?? false;
+}
+
+/** 阻塞等待型工具名（不是命令执行、也不是文件探索；用于把活动窗头从 Running/Exploring 切到 Waiting…）。 */
+const WAIT_TOOL_RE = /^(?:wait|wait_agents?|wait_tasks?|wait_?for(?:_[a-z0-9_]+)?|waitfor[a-z0-9_]*|task_?output)$/;
+
+/** 判定工具条目是否属于「等待外部/后台任务」而非自主推进（命令始终以 command 为准）。 */
+export function isWaitToolEntry(entry: ToolPresentationView): boolean {
+  if (entry.toolKind === 'execute') return false;
+  if (entry.content?.bgWait === true) return true;
+  const name = (entry.toolName ?? '').trim().toLowerCase();
+  if (!name) return false;
+  return WAIT_TOOL_RE.test(name) || name === 'sleep';
+}
+
+export type ActivityWindowMode = 'running' | 'exploring' | 'waiting' | 'working' | 'awaiting';
+
+export interface ActivityWindowHeaderState {
+  mode: ActivityWindowMode;
+  /** 活动窗顶栏状态词：Running / Exploring / Waiting… / Working… / Waiting for approval。 */
+  label: string;
+  /** 左侧状态槽是否渲染品牌星芒 spinner（awaiting 停用旋转，改为静态琥珀点）。 */
+  spinning: boolean;
+  /** 状态文案是否带 `.activity-text` 双层流光（awaiting 为静态警示，不流光）。 */
+  shimmer: boolean;
+  /** 1px 分隔线是否带 `.tool-scan` 流动光斑（仅真实进行中扫描，等待/间隙/审批退为静态线）。 */
+  scanning: boolean;
+  /** 右侧是否展示并按秒递增活动窗计时（仅真实运行期计时，等待/间隙/审批只保留步数）。 */
+  showElapsed: boolean;
+}
+
+export interface ActivityWindowHeaderOptions {
+  awaiting?: boolean;
+  bgActive?: boolean;
+}
+
+function isActivityEntryActive(e: ActivityEntryView): boolean {
+  return e.kind === 'tool_call' ? e.status === 'in_progress' || e.status === 'pending' : Boolean(e.streaming);
+}
+
+/**
+ * 活动窗顶栏单一真源：按「真实在途条目 + 会话审批 + 后台任务」推导 4 类 5 态，
+ * 避免所有工具已结束仅靠 holdOpen 驻留或阻塞等待时仍假报 Running + 扫描线 + 走表。
+ */
+export function resolveActivityWindowHeader(
+  entries: readonly ActivityEntryView[],
+  options: ActivityWindowHeaderOptions = {},
+): ActivityWindowHeaderState {
+  if (options.awaiting) {
+    return {
+      mode: 'awaiting',
+      label: 'Waiting for approval',
+      spinning: false,
+      shimmer: false,
+      scanning: false,
+      showElapsed: false,
+    };
+  }
+  const activeEntries = entries.filter(isActivityEntryActive);
+  if (activeEntries.length > 0) {
+    const activeTools = activeEntries.filter((e) => e.kind === 'tool_call');
+    const hasStreamingThinking = activeEntries.some((e) => e.kind !== 'tool_call');
+    if (activeTools.length > 0 && !hasStreamingThinking && activeTools.every(isWaitToolEntry)) {
+      return {
+        mode: 'waiting',
+        label: 'Waiting…',
+        spinning: true,
+        shimmer: true,
+        scanning: false,
+        showElapsed: false,
+      };
+    }
+    // 动词只看**当前仍在跑的工具**：前一条 bash 已结束、此刻只剩 read 在跑时
+    // 回落到 Exploring，不再粘死在 Running。
+    const hasActiveCommand = activeTools.some((t) => !isWaitToolEntry(t) && activityCategoryOf(t) === 'command');
+    return {
+      mode: hasActiveCommand ? 'running' : 'exploring',
+      label: hasActiveCommand ? 'Running' : 'Exploring',
+      spinning: true,
+      shimmer: true,
+      scanning: true,
+      showElapsed: true,
+    };
+  }
+  if (options.bgActive) {
+    return {
+      mode: 'waiting',
+      label: 'Waiting…',
+      spinning: true,
+      shimmer: true,
+      scanning: false,
+      showElapsed: false,
+    };
+  }
+  return {
+    mode: 'working',
+    label: 'Working…',
+    spinning: true,
+    shimmer: true,
+    scanning: false,
+    showElapsed: false,
+  };
+}
+
+/** 活动窗右侧计数/计时文案：真实进行中 `N steps · Xs`（0 步仅 `Xs`），等待/间隙只保留步数。 */
+export function formatActivityWindowMeta(steps: number, elapsedText: string, showElapsed: boolean): string {
+  const stepText = steps > 0 ? `${steps} ${steps === 1 ? 'step' : 'steps'}` : '';
+  if (!showElapsed) return stepText;
+  return stepText ? `${stepText} · ${elapsedText}` : elapsedText;
 }
 
 /**

@@ -43,6 +43,7 @@ import {
   activityCategoryOf,
   activityLeadKind,
   formatActivitySummary,
+  hasActiveBackgroundWork,
   summarizeActivity,
   toolPresentationOf,
 } from '@shared/toolPresentation';
@@ -82,6 +83,8 @@ function MessageList({
   // 首条消息到回合真正开始的 1~5s 窗口内界面像死机。
   const sending = useChatStore((s) => !!s.sending[sessionId]);
   const bgPending = useChatStore((s) => s.ui[sessionId]?.bgPending);
+  const bgTaskActive = useChatStore((s) => hasActiveBackgroundWork(undefined, s.ui[sessionId]?.backgroundTasks?.tasks));
+  const bgActive = hasActiveBackgroundWork(bgPending) || bgTaskActive;
   const goalActive = useChatStore((s) => s.goals[sessionId]?.status === 'active');
   const retryState = useChatStore((s) => s.turnRetry[sessionId]);
   const retryPending = !!retryState && retryState.phase !== 'exhausted';
@@ -178,7 +181,7 @@ function MessageList({
           </div>
         ) : it.type === 'tools' ? (
           <div key={it.id} data-msg-id={it.entries[0]!.id} data-message-ids={it.entries.map((e) => e.id).join(' ')}>
-            <ToolGroup entries={it.entries} holdOpen={it.holdOpen} />
+            <ToolGroup entries={it.entries} holdOpen={it.holdOpen} awaiting={status === 'awaiting'} bgActive={bgActive} />
           </div>
         ) : (
           <div
@@ -297,7 +300,17 @@ function WorkedFor({
  *
  *  分类 / 入组 / 摘要 / 快照签名全部读 @shared/toolPresentation 与
  *  @shared/turnFold，端内只做呈现映射（契约 202/431）。 */
-function ToolGroup({ entries, holdOpen = false }: { entries: GroupEntry[]; holdOpen?: boolean }): JSX.Element {
+function ToolGroup({
+  entries,
+  holdOpen = false,
+  awaiting = false,
+  bgActive = false,
+}: {
+  entries: GroupEntry[];
+  holdOpen?: boolean;
+  awaiting?: boolean;
+  bgActive?: boolean;
+}): JSX.Element {
   const tools = entries.filter((e): e is ToolMsg => e.kind === 'tool_call');
   const active = entries.some((e) =>
     e.kind === 'tool_call' ? e.status === 'in_progress' || e.status === 'pending' : e.streaming,
@@ -363,6 +376,8 @@ function ToolGroup({ entries, holdOpen = false }: { entries: GroupEntry[]; holdO
         counts={counts}
         entries={entries}
         groupSummary={groupSummary}
+        awaiting={awaiting}
+        bgActive={bgActive}
         thinkOverrides={thinkOverrides}
         onThinkOverride={setThinkOverride}
         renderImages={(e) => <ToolImages images={e.content?.images} />}
@@ -390,6 +405,7 @@ function ToolGroup({ entries, holdOpen = false }: { entries: GroupEntry[]; holdO
           <ActivityPreview
             rows={rows}
             entries={entries}
+            scanning={false}
             thinkOverrides={thinkOverrides}
             onThinkOverride={setThinkOverride}
             renderImages={(e) => <ToolImages images={e.content?.images} />}
