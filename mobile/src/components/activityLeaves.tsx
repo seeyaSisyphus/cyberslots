@@ -665,7 +665,7 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
 export function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessage, { kind: 'thinking' }>; expanded: boolean; onToggle: () => void }): JSX.Element {
   const running = msg.streaming;
   const hasText = !!msg.text;
-  const verb = running ? 'Thinking' : `Thought${msg.durationMs ? ` for ${fmtDurationShort(msg.durationMs)}` : ''}`;
+  const verb = running ? 'Thinking' : `Thought${msg.durationMs != null && msg.durationMs > 0 ? ` for ${fmtDurationShort(msg.durationMs)}` : ''}`;
   // 同行单行预览（双端单源）：行高恒 20px，流式结束只换文案不换高度（ΔH = 0）。
   const preview = useMemo(() => (expanded ? '' : thinkingPreview(msg.text ?? '', msg.streaming === true)), [expanded, msg]);
   return (
