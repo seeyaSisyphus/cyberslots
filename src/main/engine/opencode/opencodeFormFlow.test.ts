@@ -19,6 +19,7 @@ function makeHarness(opts: HarnessOpts = {}) {
   const questionRequests: QuestionRequestPayload[] = [];
   const apiCalls: Array<{ path: string; init?: { method?: string; body?: string } }> = [];
   let paused = 0;
+  let resumed = 0;
 
   const questions = new QuestionFlowController<PendingFormFlow>({
     emit: (ev) => events.push(ev),
@@ -39,6 +40,9 @@ function makeHarness(opts: HarnessOpts = {}) {
     pauseWatchdog: () => {
       paused += 1;
     },
+    resumeWatchdog: () => {
+      resumed += 1;
+    },
     api: async (path, init) => {
       apiCalls.push({ path, init });
       if (opts.api) return opts.api(path, init);
@@ -46,7 +50,7 @@ function makeHarness(opts: HarnessOpts = {}) {
     },
   });
 
-  return { events, questionRequests, apiCalls, questions, forms, getPaused: () => paused };
+  return { events, questionRequests, apiCalls, questions, forms, getPaused: () => paused, getResumed: () => resumed };
 }
 
 describe('OpencodeFormFlow', () => {
@@ -179,5 +183,28 @@ describe('OpencodeFormFlow', () => {
     expect(h.events.some((e) => e.type === 'error' && e.code === 'form-channel-failed')).toBe(true);
     expect(h.events.some((e) => e.type === 'permission.resolved' && e.requestId === 'frm_orphan#0')).toBe(false);
     expect(h.getPaused()).toBeGreaterThanOrEqual(1);
+  });
+
+  it('resumes watchdog only after all pending form flows settle from SSE', () => {
+    const h = makeHarness();
+
+    h.forms.handleSse('sess_parent', 'form.created', {
+      form: {
+        id: 'frm_a',
+        fields: [{ key: 'q0', title: 'A', type: 'select', options: [{ value: 'ok', label: 'OK' }] }],
+      },
+    });
+    h.forms.handleSse('sess_parent', 'form.created', {
+      form: {
+        id: 'frm_b',
+        fields: [{ key: 'q0', title: 'B', type: 'select', options: [{ value: 'ok', label: 'OK' }] }],
+      },
+    });
+
+    h.forms.handleSse('sess_parent', 'form.replied', { id: 'frm_a', answer: { q0: 'ok' } });
+    expect(h.getResumed()).toBe(0);
+
+    h.forms.handleSse('sess_parent', 'form.cancelled', { id: 'frm_b' });
+    expect(h.getResumed()).toBe(1);
   });
 });

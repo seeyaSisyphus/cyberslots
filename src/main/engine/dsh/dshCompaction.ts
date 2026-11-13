@@ -41,6 +41,7 @@ export function errMsg(err: unknown): string {
 
 export interface DshCompactionHost {
   conn: () => DshConnection | undefined;
+  isDisposed: () => boolean;
   getSessionId: () => string;
   getTurnId: () => number;
   getLastCallTotal: () => number;
@@ -128,22 +129,24 @@ export class DshCompaction {
     this.markAutoCompactionSettled(evt.compactionId);
     if (evt.error !== undefined) {
       this.emitCompactCard(card, 'failed', evt.error);
-      void this.refreshContextPressure();
+      void this.refreshContextPressure().catch(() => {});
       return;
     }
     void (async () => {
       const after = await this.refreshContextPressure();
+      if (this.host.isDisposed()) return;
       const contextMax = this.host.getContextMax();
       this.emitCompactCard(
         card,
         'completed',
         compactionCardTitleText(card.before, after, contextMax > 0 ? contextMax : undefined, true),
       );
-    })();
+    })().catch(() => {});
   }
 
   /** 主动拉取会话投影 `contextPressure` 并回写水位。 */
   async refreshContextPressure(): Promise<number | undefined> {
+    if (this.host.isDisposed()) return undefined;
     const conn = this.host.conn();
     if (!conn) return undefined;
     const call = await dshRpc(
@@ -152,7 +155,7 @@ export class DshCompaction {
       sessionProjectionsArgs(this.host.getSessionId()),
       this.host.controlTimeoutMs,
     ).catch(() => undefined);
-    if (!call?.ok) return undefined;
+    if (this.host.isDisposed() || !call?.ok) return undefined;
     const pressure = parseSessionProjections(call.value);
     if (!pressure) return undefined;
     const { used, size } = pressure;

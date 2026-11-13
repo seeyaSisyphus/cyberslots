@@ -546,7 +546,7 @@ export class CodexSubagents {
           `thread/list timed out after ${SUBAGENT_META_TIMEOUT_MS}ms`,
         );
       } catch (err) {
-        const code = (err as { code?: number }).code;
+        const code = (err as { code?: number } | null | undefined)?.code;
         if (code === -32600) {
           compatAudit.record('codex', 'rejected-method', `thread/list(${parentThreadId}): invalid_request`, {
             code,

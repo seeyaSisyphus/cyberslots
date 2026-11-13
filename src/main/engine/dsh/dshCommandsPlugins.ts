@@ -12,7 +12,6 @@ import { log } from '../../log/logger';
 import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
 import type { EngineEventSink } from '../EngineAdapter';
-import type { DshConnection } from './protocol';
 import {
   COMMANDS_EXECUTE_ENDPOINT,
   COMMANDS_LIST_ENDPOINT,
@@ -23,6 +22,7 @@ import {
   parseCommandExecution,
   parseCommandList,
   PLUGIN_BUNDLES_LIST_ENDPOINT,
+  type DshConnection,
   type DshCommandEntry,
 } from './protocol';
 import type { DshServerHost } from './DshServerHost';
@@ -144,7 +144,12 @@ export class DshCommandsPlugins {
     }
   }
 
-  /** 插件加载失败如实回声；仅当本次刚投递了新的失败公告时返回 `true`。 */
+  /**
+   * 插件加载失败如实回声；仅当本次刚投递了新的失败公告时返回 `true`。
+   *
+   * 判据：`BundleInfo.enabled && error`（如被选中但无 patch 的 `{code:'not-bundle'}`）；
+   * 未选中条目的诊断不报，能力缺失按 rejected-method 记审计。
+   */
   async checkPluginHealth(): Promise<boolean> {
     if (this.host.isDisposed() || !this.host.getSessionId()) return false;
     const sid = this.host.getSessionId();

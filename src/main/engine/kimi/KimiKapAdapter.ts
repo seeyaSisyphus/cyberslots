@@ -32,7 +32,7 @@ import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../E
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import type { BackgroundLedger } from '../backgroundLedger';
 import { ToolCardController } from '../lifecycle/toolCardController';
-import { QuestionFlowController } from '../lifecycle/questionFlowController';
+import { QuestionFlowController, questionAnswerInputFrom } from '../lifecycle/questionFlowController';
 import { L } from '../../i18n';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
@@ -40,6 +40,7 @@ import type { KapServerHost, KapServerInfo } from './KapServerHost';
 import { displayBody, planReviewChoices, recommendedPlanLabel, recommendedPlanOptionId } from './kapApprovalDisplay';
 import { KapAttachmentAssembler, type FileMeta } from './kapAttachments';
 import {
+  asRecord,
   describeSessionLockError,
   errorMessage,
   KapGoalPoller,
@@ -61,6 +62,7 @@ import { KapInteractionIngress } from './kapInteractionIngress';
 import {
   buildQuestionAnswer,
   buildQuestionBody,
+  type KapQuestionAnswer,
 } from './kapInteractionWire';
 import { decideModeSync } from './kapCommon';
 import { mapTaskTerminal } from './kapSubagentPolicy';
@@ -81,7 +83,7 @@ import {
 import { decideTranscriptTurnBinding } from './kapTurnBinding';
 import { assertKimiResumeAllowed, retainTowerInstanceForEngineSession } from './towerBackground';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
-import { KAP_MAIN_AGENT_ID, KapSubagentEvents, type SubagentView } from './kapSubagentEvents';
+import { KAP_MAIN_AGENT_ID, KapSubagentEvents } from './kapSubagentEvents';
 import { KapEventStream, type ActivePrompt } from './kapEventStream';
 import { KapWsClient } from './kapWsClient';
 
@@ -103,7 +105,7 @@ export {
 interface QuestionFlow {
   qid: string;
   items: Json[];
-  answers: Json;
+  answers: Record<string, KapQuestionAnswer>;
 }
 
 /** `QuestionFlowController` ↔ `KapInteractionLifecycle` 的薄适配壳。 */
@@ -257,19 +259,14 @@ export class KimiKapAdapter implements EngineAdapter {
 
   // Private test-bridge accessors (preserved for colocated adapter unit tests)
   private get bg(): BackgroundLedger { return this.subagentEvents.bg; }
-  private get subagents(): Map<string, SubagentView> { return this.subagentEvents.subagents; }
   private get towerMembers(): Map<string, boolean> { return this.subagentEvents.towerMembers; }
   private get towerBackground() { return this.subagentEvents.towerBackground; }
   private get towerToolNames(): Map<string, string> { return this.subagentEvents.towerToolNames; }
   private get agentToolCalls(): Set<string> { return this.subagentEvents.agentToolCalls; }
-  private get agentCallNames(): Map<string, string> { return this.subagentEvents.agentCallNames; }
   private get pendingTaskFrames(): Map<string, KapPendingTaskFrame> { return this.subagentEvents.pendingTaskFrames; }
   private get bgReceiptToolCalls(): Set<string> { return this.subagentEvents.bgReceiptToolCalls; }
-  private get pendingToolTitles(): Map<string, string> { return this.subagentEvents.pendingToolTitles; }
   private get mainAgentId(): string | undefined { return this.eventStream.mainAgentId; }
   private set mainAgentId(v: string | undefined) { this.eventStream.mainAgentId = v; }
-  private get lastCtx(): { used: number; size: number } | undefined { return this.eventStream.lastCtx; }
-  private set lastCtx(v: { used: number; size: number } | undefined) { this.eventStream.lastCtx = v; }
   private get turnUsage() { return this.eventStream.turnUsage; }
   private get server(): KapServerInfo | undefined { return this.wsClient.server; }
   private set server(v: KapServerInfo | undefined) { this.wsClient.server = v; }
@@ -740,10 +737,6 @@ export class KimiKapAdapter implements EngineAdapter {
 
   private syncUsageContext(input?: KapContextUpdateInput): void {
     this.eventStream.syncUsageContext(input);
-  }
-
-  private addStepUsage(u: Json | undefined, opts?: { calls?: number; model?: string }): void {
-    this.eventStream.addStepUsage(u, opts);
   }
 
   async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
@@ -1293,6 +1286,7 @@ export class KimiKapAdapter implements EngineAdapter {
     const item = flow.items[idx] ?? {};
     const subId = String(item.id ?? `q${idx}`);
     const noteText = note?.trim();
+    const normalized = questionAnswerInputFrom(optionId, noteText, { skipOptionId: 'skip' });
     // 关闭整卡（无选项、无自定义答案）走 dismissed，绝不能冒充 skipped。
     if (optionId === undefined && !noteText) {
       this.respondQuestion(flow, buildQuestionBody({ dismissed: true }));
@@ -1300,11 +1294,11 @@ export class KimiKapAdapter implements EngineAdapter {
     }
     // 作答先落 registry：收卡/切换题目/回合终态都从这里回带。「跳过」= 空
     // selected 的显式语义，账上仍是一条答案（不会退化成「没答」）。
-    const selected = (typeof optionId === 'string' ? [optionId] : Array.isArray(optionId) ? optionId : [])
-      .filter((id) => id !== 'skip');
     const answerInput = {
-      selected,
-      ...(noteText === undefined ? {} : { custom: noteText }),
+      selected: normalized.isExplicitSkip
+        ? []
+        : normalized.selectedRaw.filter((id) => id !== 'skip'),
+      ...(noteText === undefined || noteText.length === 0 ? {} : { custom: noteText }),
     };
     flow.answers[subId] = buildQuestionAnswer(item, { optionId, note });
     if (idx + 1 < flow.items.length) {
@@ -1318,7 +1312,7 @@ export class KimiKapAdapter implements EngineAdapter {
     // `resolveInteraction` 从 registry 回带作答，否则单题/末题卡会被折叠层按
     // 裸事件判成「已跳过」（kimi `f3183b76`）。
     this.questions.answerPending(requestId, answerInput);
-    this.respondQuestion(flow, buildQuestionBody({ answers: flow.answers as Record<string, never>, method: 'click' }));
+    this.respondQuestion(flow, buildQuestionBody({ answers: flow.answers, method: 'click' }));
   }
 
   /**
@@ -1420,12 +1414,15 @@ export class KimiKapAdapter implements EngineAdapter {
     if (this.terminatedByEngine) return;
     const item = flow.items[idx] ?? {};
     const requestId = `${flow.qid}#${idx}`;
-    const rawOpts = Array.isArray(item.options) ? (item.options as Json[]) : [];
-    const options: PermissionOptionView[] = rawOpts.map((o) => ({
-      optionId: String(o.id ?? ''),
-      name: String(o.label ?? ''),
-      kind: 'allow_once',
-    }));
+    const rawOpts = Array.isArray(item.options) ? item.options : [];
+    const options: PermissionOptionView[] = rawOpts
+      .map(asRecord)
+      .filter((o): o is Json => o !== undefined)
+      .map((o) => ({
+        optionId: String(o.id ?? ''),
+        name: String(o.label ?? ''),
+        kind: 'allow_once',
+      }));
     options.push({ optionId: 'skip', name: L('跳过', 'Skip'), kind: 'reject_once' });
     const prefix = flow.items.length > 1 ? `(${idx + 1}/${flow.items.length}) ` : '';
     // header/body 是问题的补充说明 — 进富正文区滚动展示。
@@ -1483,10 +1480,6 @@ export class KimiKapAdapter implements EngineAdapter {
     this.interactionResponder.respondQuestion(flow.qid, body, answer);
   }
 
-  private interactionError(id: string, err: unknown): void {
-    this.interactionResponder.interactionError(id, err);
-  }
-
   /**
    * 按 interaction_id 收掉审批/提问全部 step（实现见 kapInteractionResponder.resolve）。
    *
@@ -1500,10 +1493,6 @@ export class KimiKapAdapter implements EngineAdapter {
       interactionId,
       answer ?? this.questions.carryBackAnswer(interactionId, `${interactionId}#`),
     );
-  }
-
-  private requestPendingInteractions(): void {
-    this.wsClient.requestPendingInteractions();
   }
 
   /** 30min 对账（实现见 kapInteractionResponder.reconcile）。 */
@@ -1710,9 +1699,11 @@ export class KimiKapAdapter implements EngineAdapter {
   /** skill 目录 → 斜杠菜单（commands.update，与 ACP available_commands 同位）
    *  + 本地拦截表（/name 命中则走 :activate 而非当普通正文）。 */
   private async refreshSkills(): Promise<void> {
-    const data = await this.api<Json>('GET', `/sessions/${this.sessionId}/skills`);
+    const rawData = await this.api<unknown>('GET', `/sessions/${this.sessionId}/skills`);
     if (this.disposed) return;
-    const skills = (Array.isArray(data.skills) ? data.skills : []) as Json[];
+    const data = asRecord(rawData);
+    const rawSkills = Array.isArray(data?.skills) ? data.skills : [];
+    const skills = rawSkills.map(asRecord).filter((s): s is Json => s !== undefined);
     // 拦截表统一小写（引擎 normalizeSkillName 小写不敏感；prompt 拦截处同小写比对）。
     this.skillNames = new Set(skills.map((s) => String(s.name ?? '').toLowerCase()).filter(Boolean));
     this.emit({
@@ -1733,9 +1724,11 @@ export class KimiKapAdapter implements EngineAdapter {
   }
 
   private async refreshStatus(): Promise<void> {
-    const s = await this.api<Json>('GET', `/sessions/${this.sessionId}/status`);
+    const rawStatus = await this.api<unknown>('GET', `/sessions/${this.sessionId}/status`);
     // 销毁后迟到响应：不得再 emit models/modes/swarm/tower/usage。
     if (this.disposed) return;
+    const s = asRecord(rawStatus);
+    if (!s) return;
     this.curModel = s.model == null ? this.curModel : String(s.model);
     this.emitModels(this.curModel);
     const reported = {
@@ -1787,9 +1780,9 @@ export class KimiKapAdapter implements EngineAdapter {
       },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    let env: { code?: number; msg?: string; data?: unknown; request_id?: string; details?: unknown };
+    let rawEnv: unknown;
     try {
-      env = (await res.json()) as typeof env;
+      rawEnv = await res.json();
     } catch {
       throw new KapApiError(
         res.status,
@@ -1799,7 +1792,29 @@ export class KimiKapAdapter implements EngineAdapter {
         res.status,
       );
     }
-    if (env.code !== 0) throw kapErrorFromEnvelope(env, method, path, res.status);
+    const env = asRecord(rawEnv);
+    if (!env) {
+      throw new KapApiError(
+        res.status,
+        L(`HTTP ${res.status}（响应体非 JSON 对象）`, `HTTP ${res.status} (response body is not a JSON object)`),
+        method,
+        path,
+        res.status,
+      );
+    }
+    if (env.code !== 0) {
+      throw kapErrorFromEnvelope(
+        {
+          code: typeof env.code === 'number' ? env.code : undefined,
+          msg: typeof env.msg === 'string' ? env.msg : undefined,
+          request_id: typeof env.request_id === 'string' ? env.request_id : undefined,
+          details: env.details,
+        },
+        method,
+        path,
+        res.status,
+      );
+    }
     return env.data as T;
   }
 
@@ -1821,7 +1836,7 @@ export class KimiKapAdapter implements EngineAdapter {
         return await this.api<T>(method, path, body);
       } catch (err) {
         const delay = delaysMs[attempt];
-        if (!isKapApiError(err) || !err.occupied || delay === undefined) throw err;
+        if (this.disposed || !isKapApiError(err) || !err.occupied || delay === undefined) throw err;
         log.warn('engine.kimi', 'kap session occupied — backing off', {
           sessionId: this.sessionId,
           method,
@@ -1831,6 +1846,7 @@ export class KimiKapAdapter implements EngineAdapter {
           holder: err.holderLabel(),
         });
         await new Promise<void>((resolve) => setTimeout(resolve, delay));
+        if (this.disposed) throw err;
         attempt += 1;
       }
     }

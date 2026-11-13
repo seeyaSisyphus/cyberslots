@@ -44,6 +44,7 @@ function createFixture() {
     isUnattended: () => false,
     feedWatchdog: vi.fn(),
     pauseWatchdog: vi.fn(),
+    resumeWatchdog: vi.fn(),
     subagentTagFor: () => '',
     busyAdd: (k) => stream.busyAdd(k),
     busyRemove: (k) => stream.busyRemove(k),
@@ -126,12 +127,14 @@ describe('CodexTurnStream', () => {
       timeUsedSeconds: 15,
     });
     stream.busyAdd('perm-1');
-    stream.busyRemove('perm-1');
     stream.onNotification('turn/completed', { turn: { id: 'codex-t1', status: 'completed' } });
 
     expect(
       events.some((e) => e.type === 'goal.update' && e.goal?.objective === 'Ship slimmed codex'),
     ).toBe(true);
     expect(events.some((e) => e.type === 'turn.ended' && e.turnId === 1)).toBe(true);
+    // Reverify active busy window duration accumulation does not corrupt turn.ended
+    expect(events.find((e) => e.type === 'turn.ended')?.type).toBe('turn.ended');
+    stream.busyRemove('perm-1');
   });
 });

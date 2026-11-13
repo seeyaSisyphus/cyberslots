@@ -370,11 +370,21 @@ export function classifyError(err: unknown): 'client' | 'engine' | 'provider' {
 }
 
 export function buildPlanEntries(raw: unknown): PlanEntry[] {
-  const list = Array.isArray(raw) ? (raw as CodexJson[]) : [];
-  return list.map((p) => ({
-    content: String(p.step ?? ''),
-    status: p.status === 'inProgress' ? 'in_progress' : (String(p.status ?? 'pending') as PlanEntry['status']),
-  }));
+  const list = Array.isArray(raw) ? raw : [];
+  const entries: PlanEntry[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const p = item as CodexJson;
+    const rawStatus = p.status;
+    const status: PlanEntry['status'] =
+      rawStatus === 'completed' || rawStatus === 'in_progress' || rawStatus === 'pending'
+        ? rawStatus
+        : rawStatus === 'inProgress'
+          ? 'in_progress'
+          : 'pending';
+    entries.push({ content: String(p.step ?? ''), status });
+  }
+  return entries;
 }
 
 /** 由 `total` 差值与引擎单次快照（`last`）构造结算行。 */

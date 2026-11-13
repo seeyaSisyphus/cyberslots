@@ -54,10 +54,13 @@ import type {
   UsageInfo,
   WorkflowRunView,
 } from '@shared/types';
-import { ASK_BACK_OPTION_ID } from '@shared/types';
 import { buildToolContent, syntheticCardId } from '../toolCard';
 import { ToolCardController } from '../lifecycle/toolCardController';
-import { QuestionFlowController, type QuestionFlowStep } from '../lifecycle/questionFlowController';
+import {
+  QuestionFlowController,
+  questionAnswerInputFrom,
+  type QuestionFlowStep,
+} from '../lifecycle/questionFlowController';
 import { isWorkflowToolName } from '../workflowView';
 import type { Continuable, EngineAdapter, EngineEventSink, InFlightUsageSnapshot, SteerCancelResult } from '../EngineAdapter';
 import { TurnUsageAccumulator } from '../turnUsage';
@@ -375,6 +378,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
     });
     this.compaction = new DshCompaction({
       conn: () => this.host.conn(),
+      isDisposed: () => this.disposed,
       getSessionId: () => this.sessionID,
       getTurnId: () => this.turnId,
       getLastCallTotal: () => this.lastCallTotal,
@@ -1285,16 +1289,24 @@ export class DshAdapter implements EngineAdapter, Continuable {
         // 瀑布撤回（他端已答 / 回合取消）— 本端挂起的同单清账收卡。
         if (this.pendingApprovals.delete(evt.eventId)) {
           this.emit({ type: 'permission.resolved', requestId: evt.eventId });
+          if (this.pendingApprovals.size === 0 && this.questions.pendingCount() === 0) {
+            this.turnWatchdog.resume();
+          }
           if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
           return;
         }
+        let finishedAny = false;
         for (const flow of [...this.questions.flowValues()]) {
           if (flow.eventId !== evt.eventId) continue;
+          finishedAny = true;
           this.questions.finishFlow(flow.uiId, {
             settleOutcome: 'cancelled',
             emitResolved: true,
             skipOptionId: null,
           });
+        }
+        if (finishedAny && this.pendingApprovals.size === 0 && this.questions.pendingCount() === 0) {
+          this.turnWatchdog.resume();
         }
         return;
       }
@@ -1314,6 +1326,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
             skipOptionId: null,
           });
         }
+        this.turnWatchdog.resume();
         // $events 流断线期间的 `commands/change` 广播已丢 —— 重连即重拉命令目录
         //（官方客户端 `connection/reset` → `directory.resetConnected()` 同义）。
         // 幂等：目录没变时只是多推一条同内容 commands.update。
@@ -1636,7 +1649,6 @@ export class DshAdapter implements EngineAdapter, Continuable {
   private answerQuestionStep(step: QuestionFlowStep<DshQuestionFlow>, optionId?: string | string[], note?: string): void {
     const { flow, idx } = step;
     const requestId = `${flow.uiId}#${idx}`;
-    const noteText = note?.trim();
     // 回上一题：收掉当前卡（不带 optionId → 前端按取消收卡），**同一 uiId** 重出
     // 前一题的卡；引擎侧不感知，flow 保持挂起等改答。首题收到回切按取消兜底。
     //
@@ -1645,7 +1657,8 @@ export class DshAdapter implements EngineAdapter, Continuable {
     // 放行的（不走 optionId 白名单），手工构造 RPC 能把它送进来 —— 缺此分支会被
     // 当成字面答案记进 `selected: ['__back__']` 提交给引擎。四家引擎（claude/
     // codex/omp/kimi）同款兜底，此处对齐。
-    if (!noteText && optionId === ASK_BACK_OPTION_ID) {
+    const noteText = note?.trim();
+    if (this.questions.isBack(optionId, noteText)) {
       const back = this.questions.handleBack(requestId, { emitResolved: true });
       if (back) {
         this.surfaceQuestionStep(back.flow, back.prevIdx);
@@ -1653,7 +1666,8 @@ export class DshAdapter implements EngineAdapter, Continuable {
       }
       optionId = undefined; // 首题回切 → 落下方取消支
     }
-    if (!noteText && (!optionId || optionId === 'skip')) {
+    const normalized = questionAnswerInputFrom(optionId, noteText, { skipOptionId: 'skip' });
+    if (!noteText && (normalized.isExplicitSkip || normalized.selectedRaw.length === 0)) {
       // 取消整批（含未出卡步骤）：rejected 支应答。
       this.questions.finishFlow(flow.uiId, { settleOutcome: 'cancelled', emitResolved: false });
       void this.host.respondEvent(flow.eventId, questionCancelOutcome()).catch(() => undefined);
@@ -1661,13 +1675,9 @@ export class DshAdapter implements EngineAdapter, Continuable {
       if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
       return;
     }
-    const selected = noteText ? [] : Array.isArray(optionId) ? optionId : [String(optionId)];
     this.questions.recordAnswer(
       requestId,
-      {
-        selected,
-        ...(noteText ? { custom: noteText } : {}),
-      },
+      noteText ? { selected: [], custom: noteText } : normalized.input,
       'answered',
       null,
     );
@@ -1714,6 +1724,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
     this.turnHadError = false;
     this.cancelRequested = false;
     this.terminalToolCalls.clear();
+    this.toolCards.clear();
     // 新回合起点清主工具卡状态机（同 claude/kimi/codex）：上一回合的后台卡若在本回合
     // 迟到终态，`settle` 前的未开卡判据会走 `openAndSettle` 单帧兜底（不丢卡）；
     // 这里清空只防跨回合 toolCallId 空间与状态无界增长。
@@ -1856,6 +1867,7 @@ export class DshAdapter implements EngineAdapter, Continuable {
     this.turnHadError = false;
     this.cancelRequested = false;
     this.terminalToolCalls.clear();
+    this.toolCards.clear();
     this.turnUsage.reset();
     this.lastCallTotal = 0;
     this.turnStartedAt = Date.now();

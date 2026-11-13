@@ -10,6 +10,7 @@ function createHarness(runSlash: DshCompactionHost['runSlashCommand']) {
 
   const host: DshCompactionHost = {
     conn: () => ({ origin: 'http://127.0.0.1:9999', cookie: 'dsh-auth=test' }),
+    isDisposed: () => false,
     getSessionId: () => 'ses-1',
     getTurnId: () => 4,
     getLastCallTotal: () => lastCallTotal,

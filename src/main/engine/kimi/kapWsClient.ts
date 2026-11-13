@@ -86,6 +86,7 @@ export class KapWsClient {
   private wsBackoff = WS_RECONNECT_MIN_MS;
   private helloTimeouts = 0;
   private pendingResendAt = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   private transcriptTick: NodeJS.Timeout | undefined;
   private readonly globalRefresh: KapRefreshDebouncer;
 
@@ -124,6 +125,10 @@ export class KapWsClient {
   }
 
   closeSocket(): void {
+    if (this.reconnectTimer !== undefined) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
     const ws = this.ws;
     this.ws = undefined;
     try {
@@ -292,9 +297,15 @@ export class KapWsClient {
   }
 
   private scheduleReconnect(): void {
+    if (this.host.isDisposed()) return;
+    if (this.reconnectTimer !== undefined) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
     const delay = this.wsBackoff;
     this.wsBackoff = Math.min(this.wsBackoff * 2, WS_RECONNECT_MAX_MS);
-    setTimeout(() => {
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
       if (this.host.isDisposed() || this.ws) return;
       void this.host
         .getServerHost()
@@ -312,6 +323,7 @@ export class KapWsClient {
           void this.host.reconcileActivePrompt().catch(() => undefined);
         })
         .catch(() => {
+          if (this.host.isDisposed()) return;
           if (this.wire?.transport === 'unsupported') {
             this.host.emit({
               type: 'error',

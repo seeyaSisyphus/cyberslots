@@ -134,7 +134,6 @@ export class CodexAdapter implements EngineAdapter {
    *  这类回合不经 prompt() 发起，此前完全隐身：状态不推进、结束事件被吞，
    *  UI 会卡在「执行中/等待授权」且中止看似无效。 */
   private backgroundTurnActive = false;
-  private backgroundCodexTurnId = '';
   /** 中止点在 turn id 未就绪的空窗期（turn/start 响应未回）— 记账，
    *  id 一到立即补发 turn/interrupt，否则那一下停止等于白点。 */
   private cancelRequested = false;
@@ -248,6 +247,7 @@ export class CodexAdapter implements EngineAdapter {
       isUnattended: () => Boolean(this.opts.unattended),
       feedWatchdog: () => this.turnWatchdog.feed(),
       pauseWatchdog: () => this.turnWatchdog.pause(),
+      resumeWatchdog: () => this.turnWatchdog.resume(),
       subagentTagFor: (params) => this.subagents.subagentTagFor(params),
       busyAdd: (key) => this.turnStream.busyAdd(key),
       busyRemove: (key) => this.turnStream.busyRemove(key),
@@ -542,6 +542,8 @@ export class CodexAdapter implements EngineAdapter {
     this.subagents.dispose();
     this.interactions.dispose();
     this.rpc?.close('disposed');
+    this.turnDone?.();
+    this.turnDone = undefined;
     const child = this.child;
     if (child) {
       killEngineTree(child);

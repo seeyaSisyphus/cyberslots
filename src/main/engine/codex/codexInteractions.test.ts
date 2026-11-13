@@ -20,6 +20,7 @@ function createHost(overrides: Partial<CodexInteractionsHost> = {}): {
     isUnattended: () => false,
     feedWatchdog: vi.fn(),
     pauseWatchdog: vi.fn(),
+    resumeWatchdog: vi.fn(),
     subagentTagFor: () => '',
     busyAdd,
     busyRemove,
@@ -95,6 +96,32 @@ describe('CodexInteractions', () => {
         q2: { answers: ['yes'] },
       },
     });
+    expect(events.filter((e) => e.type === 'permission.resolved')).toHaveLength(2);
+  });
+
+  it('resumes watchdog only after serverRequest/resolved clears all pending approvals and questions', async () => {
+    const resumeWatchdog = vi.fn();
+    const { host, events } = createHost({ resumeWatchdog });
+    const interactions = new CodexInteractions(host);
+
+    const p1 = interactions.onServerRequest(
+      'item/commandExecution/requestApproval',
+      { itemId: 'cmd-10', command: 'echo 1' },
+      10,
+    );
+    const q1 = interactions.onServerRequest(
+      'item/tool/requestUserInput',
+      { itemId: 'q-11', questions: [{ id: 'q1', question: 'Continue?', options: [{ label: 'yes' }] }] },
+      11,
+    );
+
+    interactions.settleResolvedServerRequest({ requestId: 10 });
+    await expect(p1).resolves.toEqual({ decision: 'cancel' });
+    expect(resumeWatchdog).not.toHaveBeenCalled();
+
+    interactions.settleResolvedServerRequest({ requestId: 11 });
+    await expect(q1).resolves.toEqual({ answers: {} });
+    expect(resumeWatchdog).toHaveBeenCalledTimes(1);
     expect(events.filter((e) => e.type === 'permission.resolved')).toHaveLength(2);
   });
 

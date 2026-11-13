@@ -67,7 +67,6 @@ import {
 import { createQoderProcessChannel, QoderTransportError, type QoderChannel, type QoderTransportOptions } from './QoderTransport';
 import {
   probeQoderVersion,
-  qoderCliIdentity,
   qoderVersionAtLeast,
   QODER_MIN_VERSION,
   resolveQoderCli,
@@ -283,7 +282,6 @@ export class QoderAdapter implements EngineAdapter {
   private started = false;
   private disposed = false;
   private sessionId = '';
-  private cliIdentity = '';
   private model = '';
   private modelsAuthoritative = false;
   private models: string[] = [];
@@ -379,7 +377,6 @@ export class QoderAdapter implements EngineAdapter {
     args.push('--permission-mode', this.opts.unattended && !this.planActive ? 'bypass_permissions' : cliPermissionMode(this.planActive, this.permissionMode));
     const resolveSpawn = this.opts.resolveSpawn ?? resolveQoderCli;
     const spec = resolveSpawn(args, this.opts.cliPath);
-    this.cliIdentity = spec.entry ?? qoderCliIdentity(this.opts.cliPath) ?? spec.command;
     const create = this.opts.createChannel ?? createQoderProcessChannel;
     try {
       this.channel = create({
@@ -1134,7 +1131,7 @@ export class QoderAdapter implements EngineAdapter {
 
   private subagentView(
     rawInput: Record<string, unknown> | undefined,
-    update: Record<string, unknown>,
+    _update: Record<string, unknown>,
     status: string | undefined,
   ): NonNullable<ToolCallContent['subagent']> | undefined {
     if (!rawInput) return undefined;
@@ -1622,7 +1619,3 @@ function selectValues(raw: unknown): string[] {
 }
 
 /** 给测试用的内部状态投影（不参与生产路径）。 */
-export const __qoderAdapterInternals = {
-  parseConfigOptions,
-  permissionForModeId,
-};

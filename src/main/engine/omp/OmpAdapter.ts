@@ -39,8 +39,7 @@ import { SettledTools, buildToolCard } from '../toolCard';
 import { OmpApprovalMode } from './approvalMode';
 import { TOOL_APPROVAL_APPROVE } from './approvalTitle';
 import { OmpCompactCards } from './compactCard';
-import type { HostToolCallOutcome } from './hostToolsBridge';
-import type { OmpHostToolsBridge } from './hostToolsBridge';
+import type { HostToolCallOutcome, OmpHostToolsBridge } from './hostToolsBridge';
 import { ompAudit, ompSpawnEnv, resolveOmpCli } from './identity';
 import { prepareOmpPromptFrame, prepareOmpSteerFrame } from './outboundPayload';
 import { createOmpTransport, OmpTransport, type OmpExit, type OmpFrame } from './rpcTransport';
@@ -541,7 +540,7 @@ export class OmpAdapter implements EngineAdapter {
   }
 
   answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
-    const noteText = note?.trim();
+    const noteText = note?.trim() || undefined;
     this.controlPlane.answerPermission(requestId, optionId, noteText, note);
   }
 

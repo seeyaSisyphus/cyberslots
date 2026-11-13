@@ -19,7 +19,7 @@ import type {
 } from '@agentclientprotocol/sdk';
 
 import { antigravityCanonicalModelId, antigravityEffortFromModelId } from '@shared/antigravity';
-import { ASK_BACK_OPTION_ID, type PermissionMode, type PermissionOptionView, type ToolCallContent } from '@shared/types';
+import type { PermissionMode, PermissionOptionView, ToolCallContent } from '@shared/types';
 
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
@@ -658,12 +658,13 @@ export class AntigravityAdapter implements EngineAdapter {
   }
 
   private emitRunningWhenAnswersSettled(): void {
-    if (!this.turnActive || this.core.pendingPermissions.size > 0 || this.questions.pendingCount() > 0) return;
+    if (this.core.pendingPermissions.size > 0 || this.questions.pendingCount() > 0) return;
+    this.turnWatchdog.resume();
+    if (!this.turnActive) return;
     this.emit({ type: 'session.status', status: 'running' });
   }
 
   answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
-    this.turnWatchdog.resume();
     const permission = this.core.pendingPermissions.get(requestId);
     if (permission) {
       this.core.pendingPermissions.delete(requestId);
@@ -681,13 +682,17 @@ export class AntigravityAdapter implements EngineAdapter {
     // 迟到的旧题作答（回切后 UI 仍可能提交上一张卡）：不是当前题就幂等丢弃，
     // 绝不能让旧卡的答案落到当前题上（迁移前会把旧值算到当前字段）。
     if (requestId !== `${elicitation.id}:${elicitation.index}`) return;
-    if (optionId === ASK_BACK_OPTION_ID && elicitation.index > 0) {
-      // 回上一题：当前题按「取消」结清但**不**上抛 resolved（事件形状与迁移前一致），
-      // 上一题由 present 重开新代（旧答案不串到新代）。
-      this.questions.handleBack(requestId, { emitResolved: false });
-      elicitation.index -= 1;
-      this.presentElicitationField(elicitation);
-      return;
+    if (this.questions.isBack(optionId, note)) {
+      if (elicitation.index > 0) {
+        // 回上一题：当前题按「取消」结清但**不**上抛 resolved（事件形状与迁移前一致），
+        // 上一题由 present 重开新代（旧答案不串到新代）。
+        this.questions.handleBack(requestId, { emitResolved: false });
+        elicitation.index -= 1;
+        this.presentElicitationField(elicitation);
+        return;
+      }
+      optionId = undefined;
+      note = undefined;
     }
     const field = elicitation.form.fields[elicitation.index];
     if (!field) {

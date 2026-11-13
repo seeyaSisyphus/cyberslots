@@ -82,6 +82,7 @@ export interface OpencodeFormFlowHost {
   emit: EngineEventSink;
   emitQuestionRequest: (req: QuestionRequestPayload) => void;
   pauseWatchdog: () => void;
+  resumeWatchdog: () => void;
   api: (path: string, init?: { method?: string; body?: string }) => Promise<{ ok: boolean; status: number; json: unknown }>;
 }
 
@@ -150,18 +151,24 @@ export class OpencodeFormFlow {
     form: Json,
     sessionId: string = this.host.getSessionId(),
   ): PendingFormFlow | undefined {
-    const raw = Array.isArray(form.fields) ? (form.fields as Json[]) : [];
+    const raw = Array.isArray(form.fields) ? form.fields : [];
     const questions: FormFieldView[] = [];
-    for (const f of raw) {
+    const asObj = (v: unknown): Json | undefined =>
+      typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Json) : undefined;
+    for (const entry of raw) {
+      const f = asObj(entry);
+      if (!f) continue;
       const key = firstString(f.key);
       if (!key) continue;
-      const opts = Array.isArray(f.options) ? (f.options as Json[]) : [];
+      const opts = Array.isArray(f.options) ? f.options : [];
       questions.push({
         key,
         title: firstString(f.title),
         description: firstString(f.description),
         multiSelect: f.type === 'multiselect',
         options: opts
+          .map(asObj)
+          .filter((o): o is Json => o !== undefined)
           .map((o) => {
             const value = firstString(o.value);
             return value ? { value, label: firstString(o.label) ?? value, description: firstString(o.description) } : undefined;
@@ -495,6 +502,7 @@ export class OpencodeFormFlow {
   }
 
   private emitFormSettled(): void {
+    if (this.host.questions.pendingCount() === 0) this.host.resumeWatchdog();
     if (this.host.isTurnRunning()) this.host.emit({ type: 'session.status', status: 'running' });
     else if (!this.host.isDisposed()) this.host.emit({ type: 'session.status', status: 'idle' });
   }
@@ -503,10 +511,13 @@ export class OpencodeFormFlow {
     try {
       const res = await this.host.api(OC_V2_ROUTES.forms);
       if (!res.ok) return undefined;
-      const j = res.json as Json | undefined;
-      const list = (j?.data ?? j) as unknown;
+      const j =
+        typeof res.json === 'object' && res.json !== null && !Array.isArray(res.json) ? (res.json as Json) : undefined;
+      const list: unknown = j?.data ?? res.json;
       if (!Array.isArray(list)) return undefined;
-      const hit = (list as Json[]).find((f) => String(f.id ?? '') === formId);
+      const hit = list.find(
+        (f): f is Json => typeof f === 'object' && f !== null && !Array.isArray(f) && String((f as Json).id ?? '') === formId,
+      );
       const sid = firstString(hit?.sessionID);
       return sid && sid !== 'global' ? sid : undefined;
     } catch {

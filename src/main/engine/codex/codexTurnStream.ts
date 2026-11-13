@@ -105,6 +105,11 @@ export class CodexTurnStream {
     this.turnBusyMs = 0;
     this.busyKeys.clear();
     this.turnStartedAt = Date.now();
+    this.compactBeforeUsed = undefined;
+    this.compactReportId = undefined;
+    this.compactCardId = undefined;
+    this.compactLocalTurnId = undefined;
+    this.compactCardSettled = false;
   }
 
   emitGoal(raw: CodexJson | null): void {
@@ -113,9 +118,12 @@ export class CodexTurnStream {
       this.host.emitGoalUpdate(null);
       return;
     }
+    const rawStatus = raw.status;
+    const status: GoalInfo['status'] =
+      rawStatus === 'paused' || rawStatus === 'complete' || rawStatus === 'active' ? rawStatus : 'active';
     const goal: GoalInfo = {
       objective: String(raw.objective ?? ''),
-      status: String(raw.status ?? 'active') as GoalInfo['status'],
+      status,
       tokensUsed: Number(raw.tokensUsed ?? 0),
       timeUsedSeconds: Number(raw.timeUsedSeconds ?? 0),
       tokenBudget: raw.tokenBudget == null ? undefined : Number(raw.tokenBudget),
@@ -412,8 +420,11 @@ export class CodexTurnStream {
         return;
       }
       case 'fileChange': {
-        const changes = Array.isArray(item.changes) ? (item.changes as CodexJson[]) : [];
-        const paths = changes.map((c) => String(c.path ?? '')).filter(Boolean);
+        const changes = Array.isArray(item.changes) ? item.changes : [];
+        const paths = changes
+          .filter((c): c is CodexJson => !!c && typeof c === 'object' && !Array.isArray(c))
+          .map((c) => String(c.path ?? ''))
+          .filter(Boolean);
         const status = mapItemStatus(String(item.status ?? 'inProgress'));
         this.toolCards.emitUpsert({
           turnId,

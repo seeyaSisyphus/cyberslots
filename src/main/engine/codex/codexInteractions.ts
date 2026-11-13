@@ -36,6 +36,7 @@ export interface CodexInteractionsHost {
   isUnattended(): boolean;
   feedWatchdog(): void;
   pauseWatchdog(): void;
+  resumeWatchdog(): void;
   subagentTagFor(params: CodexJson): string;
   busyAdd(key: string): void;
   busyRemove(key: string): void;
@@ -88,9 +89,15 @@ export class CodexInteractions {
       if (!flow) return;
       const stepId = this.questions.getStepIdsForFlow(uiId)[0] ?? `${flow.uiId}#0`;
       this.cancelQuestionFlow(flow, stepId);
+      if (this.pendingApprovals.size === 0 && this.questions.pendingCount() === 0) {
+        this.host.resumeWatchdog();
+      }
       return;
     }
     this.answerPermission(ownId);
+    if (this.pendingApprovals.size === 0 && this.questions.pendingCount() === 0) {
+      this.host.resumeWatchdog();
+    }
   }
 
   /** 引擎告警 / 弃用提示 / 自动重试 → 会话内公告（按文案去重，过滤开发中功能自启回执）。 */
@@ -253,24 +260,24 @@ export class CodexInteractions {
   private surfaceQuestionFlow(params: CodexJson, rpcKey = ''): Promise<unknown> {
     const raw = Array.isArray(params.questions) ? params.questions : [];
     const questions: PendingQuestion[] = [];
+    const isCodexObj = (v: unknown): v is CodexJson =>
+      typeof v === 'object' && v !== null && !Array.isArray(v);
     for (const item of raw.slice(0, 3)) {
-      const q = item as CodexJson;
-      const question = String(q.question ?? '');
+      if (!isCodexObj(item)) continue;
+      const question = String(item.question ?? '');
       if (!question) continue;
-      const options = (Array.isArray(q.options) ? q.options : [])
+      const options = (Array.isArray(item.options) ? item.options : [])
         .slice(0, 3)
-        .map((o) => {
-          const opt = o as CodexJson;
-          return {
-            label: String(opt.label ?? ''),
-            description: opt.description == null ? undefined : String(opt.description),
-          };
-        })
+        .filter(isCodexObj)
+        .map((opt) => ({
+          label: String(opt.label ?? ''),
+          description: opt.description == null ? undefined : String(opt.description),
+        }))
         .filter((o) => !!o.label);
       questions.push({
-        questionId: String(q.id ?? question),
+        questionId: String(item.id ?? question),
         question,
-        header: q.header == null ? undefined : String(q.header),
+        header: item.header == null ? undefined : String(item.header),
         options,
       });
     }

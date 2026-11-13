@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 import { ToolCardController } from '../lifecycle/toolCardController';
-import { SettledTools } from '../toolCard';
 import { TurnUsageAccumulator } from '../turnUsage';
 import { ClaudeWorkflows } from './claudeWorkflows';
 
@@ -66,8 +65,6 @@ describe('ClaudeWorkflows', () => {
 
   it('routes Monitor events and settles Monitor card once without failing on unmapped events', () => {
     const { workflows, events, settled } = setup();
-    const settledTools = new SettledTools();
-    expect(settledTools).toBeDefined();
     workflows.monitorCards.set('mon-1', {
       title: 'Watch logs',
       monitor: { kind: 'command', target: 'tail -f app.log', timeoutMs: 30000, startedAt: Date.now() },

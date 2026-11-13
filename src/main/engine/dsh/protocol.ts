@@ -83,6 +83,14 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import {
+  isObj,
+  strOr,
+  numOr,
+  parseContextPressure,
+  type DshContextPressure,
+  type DshModelSelection,
+} from './dshNormalize';
 
 // ---------------------------------------------------------------- envelope
 
@@ -258,14 +266,6 @@ export function parseStreamMessage(text: string): DshStreamMessage | null {
 }
 
 // ------------------------------------------------------------- wire shapes
-import {
-  isObj,
-  strOr,
-  numOr,
-  parseContextPressure,
-  type DshContextPressure,
-  type DshModelSelection,
-} from './dshNormalize';
 export {
   normalizeEventsItem,
   normalizeFollowItem,

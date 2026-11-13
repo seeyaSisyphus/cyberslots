@@ -24,9 +24,6 @@ type AdapterInternals = {
   turnId: number;
   turnDone: (() => void) | undefined;
   toolCallSeen: Set<string>;
-  emittedToolIds: Set<string>;
-  toolProgressSeen: Map<string, number>;
-  toolSummarySeen: Set<string>;
 };
 
 const adapters: ClaudeAdapter[] = [];

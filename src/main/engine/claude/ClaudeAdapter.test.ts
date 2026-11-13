@@ -2439,7 +2439,7 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     }
   });
   it('watchdog 已派杀后忽略迟到 result，直到 child exit 才收尾', async () => {
-    const { adapter, as, events } = makeAdapter();
+    const { adapter, events } = makeAdapter();
     const t = adapter as unknown as TurnInternals;
     const int = adapter as unknown as StopInternals;
     armTurn(t);
@@ -2649,7 +2649,6 @@ type GoalInternals = AdapterInternals & TurnInternals & {
   /** 后台挂起账本（共享件）：`pending` 由 register→settle 的真实路径造就，
    *  账本刻意不提供裸赋值（每次计数变化必发快照，见 `backgroundLedger` 模块头）。 */
   bg: { pending: number; register(key?: string): boolean; settle(o: { onUnderflow: 'compensate' | 'ignore' }): boolean };
-  engineStdinBusy: boolean;
   setGoal: ((obj: string) => Promise<void>) | undefined;
   controlGoal: ((action: string) => Promise<void>) | undefined;
   sendInternalCommand: (cmd: string) => Promise<void>;
@@ -3576,7 +3575,6 @@ type InternalCmdInternals = AdapterInternals & {
   toolCallSeen: Set<string>;
   apiCallIdsByModel: Map<string, Set<string>>;
   expireInternalCommand(): void;
-  isStaleInternalCommandResult(ev: Json): boolean;
   sendInternalCommand(cmd: string): Promise<void>;
 };
 
@@ -4000,7 +3998,6 @@ describe('ClaudeAdapter 内部命令迟到回执（幽灵 turn_end 回归锚点�
  */
 type AgentsInitInternals = AdapterInternals & {
   child: unknown;
-  agentInitRequests: Set<string>;
   agentInitAckTimer: ReturnType<typeof setTimeout> | undefined;
   agentInitAckFor: string | undefined;
   syncAgentsInit(): void;

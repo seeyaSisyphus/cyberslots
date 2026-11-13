@@ -112,6 +112,12 @@ export class OpencodeCompactionUsage {
     this.backgroundDurationMs += ms;
   }
 
+  dispose(): void {
+    this.compactionCardId = '';
+    this.compactionBefore = undefined;
+    this.warnLeftoverBackgroundOnDispose();
+  }
+
   /** dispose 时检查未冲账的携带池：有残量则写入兼容审计 + 告警，不静默丢弃。 */
   warnLeftoverBackgroundOnDispose(): void {
     const leftover = this.backgroundUsage.peek();

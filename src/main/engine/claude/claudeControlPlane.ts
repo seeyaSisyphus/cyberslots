@@ -468,7 +468,7 @@ export class ClaudeControlPlane {
   private answerQuestionStep(step: { flow: PendingQuestionFlow; idx: number }, optionId?: string | string[], note?: string): void {
     const { flow, idx } = step;
     const requestId = `${flow.uiId}#${idx}`;
-    const noteText = note?.trim();
+    const noteText = note?.trim() || undefined;
     if (!noteText && optionId === ASK_BACK_OPTION_ID) {
       if (idx > 0) {
         this.questions.handleBack(requestId, { emitResolved: true });
@@ -491,11 +491,7 @@ export class ClaudeControlPlane {
         message: optionId === 'skip' ? L('用户跳过', 'User skipped') : L('用户取消', 'User cancelled'),
       });
       this.host.emit({ type: 'permission.resolved', requestId, ...(echo ?? {}) });
-      if (this.host.isPromptActive()) {
-        this.host.emit({ type: 'session.status', status: 'running' });
-      } else if (!this.host.isDisposed()) {
-        this.host.emit({ type: 'session.status', status: 'idle' });
-      }
+      this.emitStatusAfterAnswer();
       return;
     }
     const selected = typeof optionId === 'string' ? [optionId] : Array.isArray(optionId) ? [...optionId] : [];

@@ -109,7 +109,6 @@ export class ClaudeAdapter implements EngineAdapter {
   private promptActive = false;
   private modelId: string;
   private resolvedModel: string | undefined;
-  private started = false;
   private cancelRequested = false;
   private engineCapabilities = new Set<string>();
   private announcedMeta = false;
@@ -366,7 +365,6 @@ export class ClaudeAdapter implements EngineAdapter {
     this.announceMeta();
     this.emit({ type: 'goal.update', goal: null });
     this.emit({ type: 'session.status', status: 'idle' });
-    this.started = true;
     return { engineSessionId: this.sessionId };
   }
 
@@ -385,6 +383,7 @@ export class ClaudeAdapter implements EngineAdapter {
   private handleProcessExit(code: number | null, signal: string | null): void {
     if (this.disposed) return;
     this.controlPlane.abandonOpenQuestions('cancel');
+    this.subagents.stopAllOutputPollers();
     this.subagents.cancelOpenSubagentCards();
     this.workflows.cancelOpenWorkflowCards();
     this.subagents.resetBackgroundLedger('spawn');

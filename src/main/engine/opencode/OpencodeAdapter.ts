@@ -437,6 +437,11 @@ export class OpencodeAdapter implements EngineAdapter {
         this.emit({ type: 'permission.request', ...req, isQuestion: true });
       },
       pauseWatchdog: () => this.turnWatchdog.pause(),
+      resumeWatchdog: () => {
+        if (this.pendingPermissions.size === 0 && this.questions.pendingCount() === 0) {
+          this.turnWatchdog.resume();
+        }
+      },
       api: (path, init) => this.api(path, init),
     });
     this.toolEvents = new OpencodeToolEvents({
@@ -604,7 +609,7 @@ export class OpencodeAdapter implements EngineAdapter {
     // 调用方应在 dispose 前 `takeBackgroundUsage()` 冲进台账（SessionManager 的
     // close/rehome/退出三条路都这么做）；走到这里还有残量，说明那条路没接上，
     // 这笔量会随对象消失 —— 用户在「引擎兼容性诊断」里能看到它，而不是凭空少一截。
-    this.usage.warnLeftoverBackgroundOnDispose();
+    this.usage.dispose();
     this.hubUnsub?.();
     this.hubUnsub = undefined;
     this.dirUnsub?.();
@@ -789,15 +794,18 @@ export class OpencodeAdapter implements EngineAdapter {
   private async refreshCommands(): Promise<void> {
     const res = await this.api(OC_V2_ROUTES.commands);
     if (!res.ok) return;
-    const rows = Array.isArray(res.json)
-      ? (res.json as Json[])
-      : (((res.json as Json | undefined)?.data as Json[] | undefined) ?? []);
-    if (!Array.isArray(rows)) return;
-    const commands = rows
+    const rawRows: unknown = Array.isArray(res.json)
+      ? res.json
+      : typeof res.json === 'object' && res.json !== null && !Array.isArray(res.json)
+        ? (res.json as Json).data
+        : undefined;
+    if (!Array.isArray(rawRows)) return;
+    const commands = rawRows
+      .filter((c): c is Json => typeof c === 'object' && c !== null && !Array.isArray(c))
       .map((c) => ({
         name: String(c.name ?? ''),
         description: c.description == null ? undefined : String(c.description),
-        source: c.source as string | undefined,
+        source: typeof c.source === 'string' ? c.source : undefined,
       }))
       .filter((c) => c.name);
     this.serverCommands = new Map(commands.map((c) => [c.name.toLowerCase(), c.name]));
@@ -1490,6 +1498,9 @@ export class OpencodeAdapter implements EngineAdapter {
   private openSpontaneousTurn(): void {
     if (this.spontaneous) return;
     this.spontaneous = true;
+    this.turnHadError = false;
+    this.cancelRequested = false;
+    this.splitter.reset();
     // 认领开络前已到达的包络细分（压缩帧先到的那一半竞态）。
     this.envelopeKind = this.envelopeKindPending;
     this.envelopeKindPending = undefined;
@@ -1695,8 +1706,14 @@ export class OpencodeAdapter implements EngineAdapter {
         } catch {
           return [];
         }
-        const rows = Array.isArray(json) ? json : ((json as Json | undefined)?.data as unknown[] | undefined) ?? [];
-        return rows.map((r) => String((r as Json | undefined)?.id ?? '')).filter(Boolean);
+        const rows = Array.isArray(json)
+          ? json
+          : typeof json === 'object' && json !== null && !Array.isArray(json) && Array.isArray((json as Json).data)
+            ? ((json as Json).data as unknown[])
+            : [];
+        return rows
+          .map((r) => (typeof r === 'object' && r !== null && !Array.isArray(r) ? String((r as Json).id ?? '') : ''))
+          .filter(Boolean);
       },
     };
   }

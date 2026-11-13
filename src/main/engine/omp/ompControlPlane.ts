@@ -530,8 +530,9 @@ export class OmpControlPlane {
     idx: number,
     requestId: string,
     optionId: string | string[] | undefined,
-    noteText: string | undefined,
+    note: string | undefined,
   ): void {
+    const noteText = note?.trim() || undefined;
     if (!this.questions.pendingStep(requestId)) {
       this.questions.dropStep(requestId);
       this.questions.settle(requestId, 'cancelled', { skipOptionId: SKIP_OPTION_ID });

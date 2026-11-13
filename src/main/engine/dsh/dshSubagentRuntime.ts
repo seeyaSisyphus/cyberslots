@@ -284,22 +284,16 @@ export class DshSubagentRuntime {
   /** 开一个子代理的**子会话实时流**（认领时调用一次）。 */
   private startChildStream(childId: string, callId: string, mode: string): void {
     if (this.host.isDisposed() || this.childStreams.has(childId)) return;
-    let state: DshChildStreamState | undefined;
     const stream = new SubagentStream({
       emit: (frame) => {
-        if (state) this.emitChildFrame(childId, state, frame);
+        const cur = this.childStreams.get(childId);
+        if (cur) this.emitChildFrame(childId, cur, frame);
       },
     });
-    const unsub = this.host.subscribeSubagent(
-      this.host.getSessionId(),
-      childId,
-      normalizeSubagentMode(mode),
-      (evt) => this.onChildEvent(childId, evt),
-    );
-    state = {
+    const state: DshChildStreamState = {
       callId,
       stream,
-      unsub,
+      unsub: () => {},
       lastSeq: -1,
       deltaSeen: false,
       thinkDeltaSeen: false,
@@ -309,7 +303,14 @@ export class DshSubagentRuntime {
       sawEntries: false,
       closed: false,
     };
+    // Register state before subscribing so synchronous initial events are never dropped
     this.childStreams.set(childId, state);
+    state.unsub = this.host.subscribeSubagent(
+      this.host.getSessionId(),
+      childId,
+      normalizeSubagentMode(mode),
+      (evt) => this.onChildEvent(childId, evt),
+    );
   }
 
   /** 收一个子代理流：退订 → 先冲刷尾条再停表 → 置关闸。 */

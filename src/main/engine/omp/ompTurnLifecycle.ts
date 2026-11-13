@@ -20,7 +20,6 @@ import {
   TEXT_SINCE_TOOL_CAP,
   TEXT_TOOL_TRANSCRIPT_RETRY_MAX_ATTEMPTS,
   TEXT_TOOL_TRANSCRIPT_RETRY_TEXT,
-  type OmpTextToolTranscriptAnomaly,
 } from '../ompShared/textToolTranscriptGuard';
 import { OmpToolPlaceholderFilter } from '../ompShared/toolPlaceholder';
 
@@ -98,7 +97,6 @@ export class OmpTurnLifecycle {
   private turnTextTail = '';
   private turnTextSinceTool = '';
   private readonly turnToolCallIds = new Set<string>();
-  private textToolAnomaly: OmpTextToolTranscriptAnomaly | undefined;
   private turnFailure: TurnFailure | undefined;
   private turnDurationObservedMs: number | undefined;
   private engineRetryId: string | undefined;
@@ -131,7 +129,6 @@ export class OmpTurnLifecycle {
     this.turnTextTail = '';
     this.turnTextSinceTool = '';
     this.turnToolCallIds.clear();
-    this.textToolAnomaly = undefined;
     this.turnFailure = undefined;
     this.turnDurationObservedMs = undefined;
     this.activeTurn = { id, host, startedAt: Date.now(), backgroundPending: false };
@@ -642,7 +639,6 @@ export class OmpTurnLifecycle {
         stopReason,
       });
       if (transcript) {
-        this.textToolAnomaly = transcript;
         const claimCount = transcript.claims.commit + transcript.claims.tests + transcript.claims.typecheck;
         if (transcript.reason === 'no-real-tool-calls') {
           log.warn('engine.omp', 'text tool transcript detected in turn text', {
@@ -687,7 +683,6 @@ export class OmpTurnLifecycle {
           claims: transcript.claims,
           realToolCalls: this.turnToolCallIds.size,
         });
-        this.textToolAnomaly = undefined;
       }
     }
     if (endsWithToolCallEcho(this.turnTextTail)) {
