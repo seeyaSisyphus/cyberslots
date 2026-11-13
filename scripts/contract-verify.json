@@ -831,6 +831,18 @@
         "mobile/src/pages/messageWindow.ts",
         "mobile/src/pages/prependAnchor.ts"
       ]
+    },
+    "551": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/opencode/OpencodeAdapter.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/opencode/OpencodeAdapter.ts",
+        "src/main/engine/codex/CodexAdapter.ts",
+        "src/main/engine/kimi/KimiKapAdapter.ts",
+        "src/main/engine/antigravity/AntigravityAdapter.ts"
+      ]
     }
   }
 }
