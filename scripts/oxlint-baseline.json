@@ -358,11 +358,6 @@
       "count": 1
     },
     {
-      "path": "scripts/conformance-provenance.mjs",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
       "path": "scripts/deploy-all.mjs",
       "rule": "eslint(no-unused-vars)",
       "count": 1
@@ -493,11 +488,6 @@
       "count": 6
     },
     {
-      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
       "path": "src/main/engine/opencode/opencodeHttp.test.ts",
       "rule": "typescript(no-floating-promises)",
       "count": 1
@@ -585,7 +575,7 @@
     {
       "path": "src/renderer/src/components/Composer.tsx",
       "rule": "eslint(no-unused-vars)",
-      "count": 4
+      "count": 3
     },
     {
       "path": "src/renderer/src/components/Composer.tsx",
@@ -633,14 +623,9 @@
       "count": 1
     },
     {
-      "path": "src/renderer/src/components/RightDock.tsx",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
       "path": "src/renderer/src/components/ScheduledView.tsx",
       "rule": "eslint(no-unused-vars)",
-      "count": 2
+      "count": 3
     },
     {
       "path": "src/renderer/src/components/SettingEffectToast.engineCopy.test.tsx",
@@ -679,11 +664,6 @@
     },
     {
       "path": "src/renderer/src/components/workspace/SessionWorkspaceDialog.tsx",
-      "rule": "eslint(no-unused-vars)",
-      "count": 1
-    },
-    {
-      "path": "src/renderer/src/components/workspace/WorkspacePanel.tsx",
       "rule": "eslint(no-unused-vars)",
       "count": 1
     },

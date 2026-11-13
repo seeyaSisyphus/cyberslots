@@ -41,13 +41,11 @@
     58,
     60,
     61,
-    62,
     63,
     65,
     66,
     67,
     68,
-    69,
     70,
     71,
     72,
@@ -55,7 +53,6 @@
     75,
     77,
     78,
-    79,
     82,
     83,
     84,
@@ -98,7 +95,6 @@
     130,
     131,
     132,
-    133,
     134,
     135,
     136,
@@ -107,20 +103,15 @@
     139,
     140,
     142,
-    143,
-    145,
     146,
     147,
     148,
-    150,
     151,
     152,
     153,
-    154,
     155,
     156,
     157,
-    158,
     159,
     160,
     161,
@@ -131,7 +122,6 @@
     166,
     167,
     168,
-    169,
     170,
     172,
     175,
@@ -147,7 +137,6 @@
     186,
     187,
     188,
-    190,
     191,
     192,
     193,
@@ -161,7 +150,6 @@
     215,
     216,
     217,
-    218,
     222,
     223,
     226,
@@ -176,8 +164,6 @@
     237,
     240,
     242,
-    243,
-    244,
     245,
     246,
     248,
@@ -188,13 +174,9 @@
     255,
     257,
     258,
-    260,
     262,
-    263,
     264,
-    266,
     267,
-    268,
     269,
     271,
     272,
@@ -205,7 +187,6 @@
     281,
     283,
     284,
-    286,
     287,
     288,
     290,
@@ -213,55 +194,36 @@
     292,
     293,
     294,
-    295,
     297,
     299,
     302,
-    304,
-    307,
-    309,
     312,
     313,
     316,
     317,
-    319,
     320,
     321,
     323,
     324,
-    325,
-    326,
     327,
     328,
     329,
     330,
-    333,
     337,
-    338,
     339,
     341,
-    342,
     348,
     353,
-    354,
-    355,
     360,
     361,
-    363,
-    364,
-    371,
-    372,
     373,
     374,
     376,
     378,
     379,
     382,
-    383,
     384,
     385,
-    386,
-    388,
     389,
     390,
     393,
@@ -273,14 +235,9 @@
     410,
     414,
     416,
-    418,
-    419,
     420,
     421,
     422,
-    423,
-    424,
-    426,
     427,
     428,
     429,
@@ -290,40 +247,27 @@
     433,
     434,
     435,
-    436,
-    437,
-    438,
-    440,
-    442,
     444,
     447,
     449,
     451,
     460,
     462,
-    463,
     464,
     466,
     468,
     474,
     475,
     476,
-    477,
     481,
     482,
     484,
     485,
-    486,
-    487,
     488,
-    489,
     490,
     491,
-    493,
     495,
-    497,
     498,
-    499,
     500
   ],
   "history": [
@@ -416,6 +360,363 @@
       "reason": "第三批 7 条引擎契约强绑定",
       "unbound": 325,
       "newlyBound": 0,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 7 条强绑定（173/225/465/471/423/437/497）",
+      "unbound": 322,
+      "newlyBound": 3,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 442 工具卡 progress 判据强绑定",
+      "unbound": 321,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 3 条强绑定（243/333/154）",
+      "unbound": 318,
+      "newlyBound": 3,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 419 强绑定",
+      "unbound": 317,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 218 强绑定",
+      "unbound": 316,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 326 强绑定",
+      "unbound": 315,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 189 强绑定",
+      "unbound": 315,
+      "newlyBound": 0,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 499/426 强绑定",
+      "unbound": 313,
+      "newlyBound": 2,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 354 强绑定",
+      "unbound": 312,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 212 强绑定",
+      "unbound": 312,
+      "newlyBound": 0,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 236 强绑定",
+      "unbound": 312,
+      "newlyBound": 0,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 493/489 强绑定",
+      "unbound": 310,
+      "newlyBound": 2,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 463/388/351 强绑定",
+      "unbound": 308,
+      "newlyBound": 2,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 244/436/305/266 强绑定",
+      "unbound": 305,
+      "newlyBound": 3,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 342/477 强绑定",
+      "unbound": 303,
+      "newlyBound": 2,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 295/300 强绑定",
+      "unbound": 302,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 304 强绑定",
+      "unbound": 301,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 309 强绑定",
+      "unbound": 300,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 386 强绑定",
+      "unbound": 299,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 355/343 强绑定",
+      "unbound": 298,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 438 强绑定",
+      "unbound": 297,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 424 强绑定",
+      "unbound": 296,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 383/260/145 强绑定",
+      "unbound": 293,
+      "newlyBound": 3,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 265 强绑定",
+      "unbound": 293,
+      "newlyBound": 0,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 268 强绑定",
+      "unbound": 292,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 190 强绑定",
+      "unbound": 291,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 307 强绑定",
+      "unbound": 290,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 371 强绑定",
+      "unbound": 289,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 372 强绑定",
+      "unbound": 288,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 62 强绑定",
+      "unbound": 287,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 286 强绑定",
+      "unbound": 286,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 241 强绑定",
+      "unbound": 286,
+      "newlyBound": 0,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 363 强绑定",
+      "unbound": 285,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 325 强绑定",
+      "unbound": 284,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 440 强绑定",
+      "unbound": 283,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 364 强绑定",
+      "unbound": 282,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 418 强绑定",
+      "unbound": 281,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 338 强绑定",
+      "unbound": 280,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 150 强绑定",
+      "unbound": 279,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "补 158 强绑定",
+      "unbound": 278,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-12",
+      "reason": "158 锚点修正",
+      "unbound": 278,
+      "newlyBound": 0,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-13",
+      "reason": "补 263/345 强绑定",
+      "unbound": 277,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-13",
+      "reason": "补 169 强绑定",
+      "unbound": 276,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-13",
+      "reason": "补 319 强绑定",
+      "unbound": 275,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-13",
+      "reason": "补 143 强绑定",
+      "unbound": 274,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-13",
+      "reason": "补 79 强绑定",
+      "unbound": 273,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-13",
+      "reason": "补 69 强绑定",
+      "unbound": 272,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-13",
+      "reason": "补 29 强绑定",
+      "unbound": 272,
+      "newlyBound": 0,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-13",
+      "reason": "补 133 强绑定",
+      "unbound": 271,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-13",
+      "reason": "补 486 强绑定",
+      "unbound": 270,
+      "newlyBound": 1,
+      "regressed": 0
+    },
+    {
+      "date": "2026-11-13",
+      "reason": "补 487 强绑定",
+      "unbound": 269,
+      "newlyBound": 1,
       "regressed": 0
     }
   ]

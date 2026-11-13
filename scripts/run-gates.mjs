@@ -97,6 +97,16 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/hooks-guard.mjs', '--selftest'],
   },
+  'engine-fixture-privacy:guard': {
+    label: '夹具隐私红线（test/snapshots 不得含家目录路径/凭证/Bearer/PEM/邮箱/公网 IP；零基线）',
+    cmd: process.execPath,
+    args: ['scripts/engine-fixture-privacy-guard.mjs'],
+  },
+  'engine-fixture-privacy:selftest': {
+    label: '夹具隐私门禁自检（六类红线各自命中 / 掩码不回显原文 / 只收固定文件名）',
+    cmd: process.execPath,
+    args: ['scripts/engine-fixture-privacy-guard.mjs', '--selftest'],
+  },
   'engine-fixture:guard': {
     label: 'G3 引擎夹具门禁（改适配器必须同批带夹具/测试；基线之后的提交才强制）',
     cmd: process.execPath,
@@ -393,6 +403,8 @@ const AGGREGATES = {
     'lint:selftest',
     'engine-fixture:guard',
     'engine-fixture:selftest',
+    'engine-fixture-privacy:guard',
+    'engine-fixture-privacy:selftest',
     'engine-lifecycle:guard',
     'engine-lifecycle:selftest',
     'engine-contract-binding:guard',

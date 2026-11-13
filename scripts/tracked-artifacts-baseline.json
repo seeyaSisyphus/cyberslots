@@ -7,18 +7,6 @@
       "rule": "oneshot-patch-script"
     },
     {
-      "path": "scripts/probe-agy-goal.mjs",
-      "rule": "oneshot-probe"
-    },
-    {
-      "path": "scripts/probe-agy-quota.mjs",
-      "rule": "oneshot-probe"
-    },
-    {
-      "path": "scripts/probe-agy-turn-gate.mjs",
-      "rule": "oneshot-probe"
-    },
-    {
       "path": "scripts/probe-app-region-inherit.mjs",
       "rule": "oneshot-probe"
     },

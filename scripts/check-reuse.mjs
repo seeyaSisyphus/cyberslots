@@ -80,6 +80,10 @@ const SINGLE_SOURCE_ROOTS = ['src/shared', 'src/main/util', 'src/main/infra'];
  */
 const REPEAT_DENYLIST = [
   // 子代理卡判据（双端渲染层共用同一份口径，端内不许再写一遍比较）
+  // Plan 轴闸口的单一真源（契约 338：能力随 dsh agent preset 分档，其余引擎回落矩阵；
+  // 端内/适配器里再写一份 `engine === 'dsh' && preset !== 'minimal'` 式的判定即第二份实现）。
+  'planModeSupported',
+  'planModeEngineSupported',
   'isSummaryRedundantByTranscript',
   // 结果摘要段三处（卡内 / 大窗 / 宿主）同源谓词（副本已清零，契约 202）
   'shouldRenderSubagentResult',

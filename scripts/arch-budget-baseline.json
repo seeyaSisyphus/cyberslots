@@ -1,5 +1,5 @@
 {
-  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-11.",
+  "$comment": "arch-budget-guard baseline. Metric ts-ast-cf-bytes-v1: TypeScript AST branch nodes (IfStatement, ConditionalExpression, SwitchStatement, CaseClause, For/ForIn/ForOf/While/Do, CatchClause, BinaryExpression with &&/||/??), ts.isStatement statements, and UTF-8 bytes. Universe: src/**/*.{ts,tsx,mts,cts} + mobile/src/**/*.{ts,tsx,mts,cts}, excluding *.test.*, *.spec.*, *.d.ts/*.d.mts/*.d.cts, __fixtures__/**, fixtures/**; symlinks skipped; POSIX repo-relative keys. History is authoritative; grandfathered is its projection and must replay exactly. Ratchet: every lower/prune/accept appends a dated history row; raises and new debt require --accept-regression <path> --reason <text>. Do not seed from a dirty shared worktree. Generated with typescript 5.7.2 on 2026-11-13.",
   "policy": {
     "maxBranches": 400,
     "maxStatements": 2000,
@@ -41,9 +41,9 @@
       "bytes": 71311
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2193,
-      "statements": 5045,
-      "bytes": 695148
+      "branches": 2196,
+      "statements": 5047,
+      "bytes": 695872
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 849,
@@ -61,9 +61,9 @@
       "bytes": 203374
     },
     "src/main/engine/dsh/DshAdapter.ts": {
-      "branches": 691,
+      "branches": 690,
       "statements": 1721,
-      "bytes": 227009
+      "bytes": 226885
     },
     "src/main/engine/dsh/protocol.ts": {
       "branches": 492,
@@ -81,14 +81,9 @@
       "bytes": 266723
     },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
-      "branches": 727,
-      "statements": 1703,
-      "bytes": 198624
-    },
-    "src/main/engine/pi/PiAdapter.ts": {
-      "branches": 414,
-      "statements": 999,
-      "bytes": 86918
+      "branches": 697,
+      "statements": 1645,
+      "bytes": 193851
     },
     "src/main/remote/remoteService.ts": {
       "branches": 488,
@@ -7432,6 +7427,198 @@
         "bytes": 358711
       },
       "reason": "并行会话在途移动端改动增长（SessionPage +12 语句/1.4KB）；非本任务代码，接受现状以让整合态门禁可跑"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/pi/PiAdapter.ts",
+      "action": "accept",
+      "from": {
+        "branches": 414,
+        "statements": 999,
+        "bytes": 86918
+      },
+      "to": {
+        "branches": 407,
+        "statements": 1000,
+        "bytes": 86014
+      },
+      "reason": "P3 抽 piUiCard：适配器多一次纯函数调用语句（statements 999→1000），branches 414→407 / bytes 86918→86014 同步下降"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/pi/PiAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 407,
+        "statements": 1000,
+        "bytes": 86014
+      },
+      "to": {
+        "branches": 393,
+        "statements": 973,
+        "bytes": 85458
+      },
+      "reason": "实测下降：branches 407→393, statements 1000→973, bytes 86014→85458"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/pi/PiAdapter.ts",
+      "action": "prune",
+      "from": {
+        "branches": 393,
+        "statements": 973,
+        "bytes": 85458
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 727,
+        "statements": 1703,
+        "bytes": 198624
+      },
+      "to": {
+        "branches": 719,
+        "statements": 1689,
+        "bytes": 197862
+      },
+      "reason": "实测下降：branches 727→719, statements 1703→1689, bytes 198624→197862"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 719,
+        "statements": 1689,
+        "bytes": 197862
+      },
+      "to": {
+        "branches": 709,
+        "statements": 1663,
+        "bytes": 196640
+      },
+      "reason": "实测下降：branches 719→709, statements 1689→1663, bytes 197862→196640"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 709,
+        "statements": 1663,
+        "bytes": 196640
+      },
+      "to": {
+        "branches": 703,
+        "statements": 1652,
+        "bytes": 194466
+      },
+      "reason": "实测下降：branches 709→703, statements 1663→1652, bytes 196640→194466"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 703,
+        "statements": 1652,
+        "bytes": 194466
+      },
+      "to": {
+        "branches": 700,
+        "statements": 1650,
+        "bytes": 193925
+      },
+      "reason": "实测下降：branches 703→700, statements 1652→1650, bytes 194466→193925"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2193,
+        "statements": 5045,
+        "bytes": 695148
+      },
+      "to": {
+        "branches": 2195,
+        "statements": 5047,
+        "bytes": 695807
+      },
+      "reason": "功能新增：pi/qoder 运行期 wire 采集接线（默认关，开启后才注入 createChannel），SessionManager +2 处条件展开"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2195,
+        "statements": 5047,
+        "bytes": 695807
+      },
+      "to": {
+        "branches": 2196,
+        "statements": 5048,
+        "bytes": 696137
+      },
+      "reason": "功能新增：opencode 运行期 SSE 采集接线（默认关，开启后才注入 onSseTap），SessionManager +330 bytes"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/dsh/DshAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 691,
+        "statements": 1721,
+        "bytes": 227009
+      },
+      "to": {
+        "branches": 690,
+        "statements": 1721,
+        "bytes": 226885
+      },
+      "reason": "实测下降：branches 691→690, bytes 227009→226885"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 700,
+        "statements": 1650,
+        "bytes": 193925
+      },
+      "to": {
+        "branches": 697,
+        "statements": 1645,
+        "bytes": 193851
+      },
+      "reason": "实测下降：branches 700→697, statements 1650→1645, bytes 193925→193851"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "lower",
+      "from": {
+        "branches": 2196,
+        "statements": 5048,
+        "bytes": 696137
+      },
+      "to": {
+        "branches": 2196,
+        "statements": 5047,
+        "bytes": 695872
+      },
+      "reason": "实测下降：statements 5048→5047, bytes 696137→695872"
     }
   ],
   "policyHistory": []
