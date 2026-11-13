@@ -21,7 +21,7 @@
 import type { PricingEntry } from '@shared/types';
 import { isModelVariantSuffix, stripGatewayChain, stripGatewaySegments, stripModelTierSuffix } from '@shared/modelName';
 
-import { pricingFingerprint } from './pricing';
+import { pricingFingerprint, requestPricingRefreshFor } from './pricing';
 
 /** 渠道规则：`field` 决定拿哪个名字匹配（display = 原样展示名，billingKey = 归一裸名）。 */
 interface ChannelRule {
@@ -275,6 +275,11 @@ export class UsageGroupBuckets {
       else if (b.fp !== fp) b.fpMixed = true;
     } else if (seg.input + seg.output + seg.cached > 0) {
       b.hasUnpriced = true;
+      // 有 token 却查不到价 = 费率表落后于上游（新模型发布 / 模型改名）：登记一次
+      // 补价刷新（每模型一次、全局 6h 冷却、单飞）。这是**唯一**的「未定价」汇聚点
+      // ——usageStats / ownUsageCost 都从这里过，故不必在每个查价出口各写一遍。
+      // 登记失败（未登记缓存路径 / 冷却中）静默：展示口径仍是 `—`，不谎报。
+      requestPricingRefreshFor(seg.model || shown);
     }
   }
 

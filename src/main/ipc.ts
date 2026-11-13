@@ -65,7 +65,7 @@ import { listSlashItems } from './slash/slashService';
 import { trustService } from './trust/trustService';
 import { worktreeService } from './worktree/WorktreeService';
 import { getProviderQuotas } from './usage/providerQuota';
-import { effectivePricingTable, setHolidayCalendar, setPricingExcluded, setUserPricing } from './usage/pricing';
+import { effectivePricingTable, pricingRefreshStatus, refreshModelPricing, setHolidayCalendar, setPricingExcluded, setUserPricing } from './usage/pricing';
 import { holidayCalendar, holidayCalendarStatus, refreshHolidayCalendar } from './usage/holidayCalendar';
 import { queryOmpQuota } from './usage/ompQuota';
 import { generateTitle } from './titleGen';
@@ -573,6 +573,14 @@ export function registerIpc(
   handle(IPC.providerQuota, (_e, force?: boolean) => getProviderQuotas(!!force));
   // 当前生效费率表（含来源标记）— 设置页费率管理展示。
   handle(IPC.pricingTable, () => effectivePricingTable());
+  // 在线费率表现状与手动刷新：自动刷新只有「启动后台 + 7 天节流」一条路，
+  // 用户看到用量页费用 `—` 时无从判断是模型上游无价还是本机缓存旧 ——
+  // 故给出状态（更新时刻/在线条目/上次失败）与跳过净流的刷新入口（同节假日日历）。
+  handle(IPC.pricingStatus, () => pricingRefreshStatus());
+  handle(IPC.pricingRefresh, async () => {
+    await refreshModelPricing(join(app.getPath('userData'), 'model-pricing.json'), { force: true });
+    return pricingRefreshStatus();
+  });
   // 非工作日日历（法定节假日 + 调休补班）— 「非工作日全天谷价」的判定依据。
   // 数据源是第三方开放镜像（非官方 API），拿不到时降级为只认周末；状态查询
   // 必须把降级态透出，刷新入口让用户可手动重试（新年份通知未发布时如此）。

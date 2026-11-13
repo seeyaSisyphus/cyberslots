@@ -65,6 +65,7 @@ TowerBranchList,
   TowerInboxView,
 } from './types';
 import type { DevicePerformanceMetrics } from './deviceMetrics';
+import type { PricingRefreshStatus } from './pricingRefresh';
 import type { RemoteFsListing } from './remote';
 import type { BackgroundTaskSnapshot } from './backgroundTask';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
@@ -211,6 +212,9 @@ export const IPC = {
   turnUsageCosts: 'usage:turn-costs',
   providerQuota: 'usage:provider-quota',
   pricingTable: 'pricing:table',
+  /** 在线费率表现状（更新时刻 / 在线条目数 / 在飞态 / 上次失败）与手动刷新。 */
+  pricingStatus: 'pricing:status',
+  pricingRefresh: 'pricing:refresh',
   /** 非工作日日历（法定节假日 + 调休补班）状态查询与手动刷新。 */
   holidayCalendarStatus: 'pricing:holiday-status',
   holidayCalendarRefresh: 'pricing:holiday-refresh',
@@ -1910,6 +1914,12 @@ export interface CyberSlotsApi {
   providerQuota(force?: boolean): Promise<ProviderQuotaInfo[]>;
   /** 当前生效费率表（含来源标记 user/online/builtin）— 设置页费率管理用。 */
   pricingTable(): Promise<PricingSourceEntry[]>;
+  /** 在线费率表刷新状态（更新于何时 / 在线条目数 / 是否在刷新 / 上次失败摘要）。
+   *  自动刷新只有「启动后台 + 7 天节流」一条路，用户看到费用 `—` 时无从判断是
+   *  「模型上游无价」还是「本机缓存旧」—— 故把现状与刷新入口一并给出。 */
+  pricingStatus(): Promise<PricingRefreshStatus>;
+  /** 手动刷新在线费率表（跳过 7 天节流，单飞）；返回刷新后的状态。 */
+  pricingRefresh(): Promise<PricingRefreshStatus>;
   /** 非工作日日历状态（法定节假日/调休补班的收录年份与降级态）— 设置页费率面板。
    *  取不到数据时 currentYearReady=false，此时「非工作日全天谷价」按只认周末降级。 */
   holidayCalendarStatus(): Promise<HolidayCalendarStatus>;
