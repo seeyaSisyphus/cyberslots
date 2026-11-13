@@ -65,6 +65,9 @@ function stepUsage(raw: unknown): UsageInfo | undefined {
   );
 }
 
+/** agy 未登录时的 stderr 特征（见 runAntigravityHeadless 内的注释）。 */
+const AUTH_REQUIRED_OUTPUT_RE = /authentication required|waiting for authentication/i;
+
 export function runAntigravityHeadless(options: AntigravityHeadlessOptions): AntigravityHeadlessController {
   const args = ['-p', options.prompt, '--output-format', 'stream-json', '--print-timeout', options.printTimeout ?? '30m', ...(options.extraArgs ?? [])];
   if (options.conversationId) args.push('--conversation', options.conversationId);
@@ -85,6 +88,7 @@ export function runAntigravityHeadless(options: AntigravityHeadlessOptions): Ant
   const stderrTail: string[] = [];
   let resultFrame: AntigravityHeadlessResult | undefined;
   let settled = false;
+  let authRequired = false;
   let resolveResult: (result: AntigravityHeadlessResult) => void = () => undefined;
   let rejectResult: (error: Error) => void = () => undefined;
   const result = new Promise<AntigravityHeadlessResult>((resolve, reject) => {
@@ -157,6 +161,15 @@ export function runAntigravityHeadless(options: AntigravityHeadlessOptions): Ant
       if (!line.trim()) continue;
       stderrTail.push(line);
       if (stderrTail.length > 60) stderrTail.shift();
+      // agy 未登录时会先打印这两行、**同时拉起系统浏览器**打开 Google OAuth，
+      // 然后死等 60s 授权。后台额度探测必须立刻收手：否则 /usage 每轮都要
+      // 等满超时，界面轮询还会把「弹一次登录页」变成周期性骚扰
+      // （2026-11-12 实测：登录态失效时 agy -p /usage 会 xdg-open 授权 URL）。
+      if (!authRequired && AUTH_REQUIRED_OUTPUT_RE.test(line)) {
+        authRequired = true;
+        log.warn('engine.antigravity', 'headless aborted: CLI requires sign-in (skip 60s browser wait)', { pid: child.pid });
+        killEngineTree(child, { group: process.platform !== 'win32' });
+      }
     }
   });
   child.on('error', (error) => {
@@ -169,6 +182,11 @@ export function runAntigravityHeadless(options: AntigravityHeadlessOptions): Ant
     settled = true;
     if (resultFrame) {
       resolveResult(resultFrame);
+      return;
+    }
+    if (authRequired) {
+      // 结构化错误交给 parseAntigravityUsage 分类成 auth-required。
+      resolveResult({ status: 'ERROR', response: '', error: 'authentication required' });
       return;
     }
     rejectResult(new Error(`Antigravity headless exited without result (code=${String(code)}): ${stderrTail.slice(-8).join('\n')}`));

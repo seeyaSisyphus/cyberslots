@@ -1,0 +1,466 @@
+{
+  "eventTypes": [
+    "session.status",
+    "models.update",
+    "thinking.update",
+    "modes.update",
+    "usage.update",
+    "turn.started",
+    "commands.update",
+    "session.meta",
+    "thinking.delta",
+    "text.delta",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "available": [
+        "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
+        "gemini-3.8-flash",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "gpt-oss-120b-medium"
+      ],
+      "current": "gemini-4-argon",
+      "type": "models.update"
+    },
+    {
+      "available": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "current": "medium",
+      "model": "gemini-4-argon",
+      "type": "thinking.update"
+    },
+    {
+      "available": [
+        "default",
+        "auto",
+        "yolo"
+      ],
+      "current": "default",
+      "planMode": false,
+      "type": "modes.update"
+    },
+    {
+      "available": [
+        "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
+        "gemini-3.8-flash",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "gpt-oss-120b-medium"
+      ],
+      "current": "gemini-3.8-flash",
+      "type": "models.update"
+    },
+    {
+      "available": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "current": "medium",
+      "model": "gemini-3.8-flash",
+      "type": "thinking.update"
+    },
+    {
+      "available": [
+        "default",
+        "auto",
+        "yolo"
+      ],
+      "current": "default",
+      "planMode": false,
+      "type": "modes.update"
+    },
+    {
+      "size": 0,
+      "type": "usage.update",
+      "used": 0
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "available": [
+        "default",
+        "auto",
+        "yolo"
+      ],
+      "current": "default",
+      "planMode": true,
+      "type": "modes.update"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "available": [
+        "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
+        "gemini-3.8-flash",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "gpt-oss-120b-medium"
+      ],
+      "current": "gemini-3.8-flash",
+      "type": "models.update"
+    },
+    {
+      "available": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "current": "medium",
+      "model": "gemini-3.8-flash",
+      "type": "thinking.update"
+    },
+    {
+      "available": [
+        "default",
+        "auto",
+        "yolo"
+      ],
+      "current": "default",
+      "planMode": true,
+      "type": "modes.update"
+    },
+    {
+      "available": [
+        "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
+        "gemini-3.8-flash",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "gpt-oss-120b-medium"
+      ],
+      "current": "gemini-3.8-flash",
+      "type": "models.update"
+    },
+    {
+      "available": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "current": "medium",
+      "model": "gemini-3.8-flash",
+      "type": "thinking.update"
+    },
+    {
+      "available": [
+        "default",
+        "auto",
+        "yolo"
+      ],
+      "current": "default",
+      "planMode": true,
+      "type": "modes.update"
+    },
+    {
+      "count": 22,
+      "type": "commands.update"
+    },
+    {
+      "count": 22,
+      "type": "commands.update"
+    },
+    {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 0
+    },
+    {
+      "count": 22,
+      "type": "commands.update"
+    },
+    {
+      "available": [
+        "default",
+        "auto",
+        "yolo"
+      ],
+      "current": "default",
+      "planMode": true,
+      "type": "modes.update"
+    },
+    {
+      "available": [
+        "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
+        "gemini-3.8-flash",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "gpt-oss-120b-medium"
+      ],
+      "current": "gemini-3.8-flash",
+      "type": "models.update"
+    },
+    {
+      "available": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "current": "medium",
+      "model": "gemini-3.8-flash",
+      "type": "thinking.update"
+    },
+    {
+      "available": [
+        "default",
+        "auto",
+        "yolo"
+      ],
+      "current": "default",
+      "planMode": true,
+      "type": "modes.update"
+    },
+    {
+      "count": 22,
+      "type": "commands.update"
+    },
+    {
+      "patch": {
+        "title": "<text:length=23>"
+      },
+      "type": "session.meta"
+    },
+    {
+      "text": "<text:length=194>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=139><text:length=114><text:length=133><text:length=101>",
+      "turnId": 1,
+      "type": "text.delta"
+    },
+    {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 15196
+    },
+    {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 15196
+    },
+    {
+      "backgroundPending": false,
+      "resolvedModel": "gemini-3.8-flash",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "type": "turn.ended",
+      "usage": {
+        "apiCalls": 1,
+        "apiCallsEstimated": true,
+        "byModel": [
+          {
+            "calls": 1,
+            "inputTokens": 14860,
+            "outputTokens": 336
+          }
+        ],
+        "contextMax": 1048576,
+        "contextUsed": 15196,
+        "inputTokens": 14860,
+        "outputTokens": 336,
+        "totalTokens": 15196
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=194>",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=139><text:length=114><text:length=133><text:length=101>",
+      "turnId": 1
+    },
+    {
+      "backgroundPending": false,
+      "engine": "antigravity",
+      "kind": "turn_end",
+      "modelId": "gemini-3.8-flash",
+      "resolvedModel": "gemini-3.8-flash",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "usage": {
+        "apiCalls": 1,
+        "apiCallsEstimated": true,
+        "byModel": [
+          {
+            "calls": 1,
+            "inputTokens": 14860,
+            "outputTokens": 336
+          }
+        ],
+        "contextMax": 1048576,
+        "contextUsed": 15196,
+        "inputTokens": 14860,
+        "outputTokens": 336,
+        "totalTokens": 15196
+      }
+    }
+  ],
+  "remoteMessages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=194>",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=139><text:length=114><text:length=133><text:length=101>",
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "scenario": "plan",
+  "wire": {
+    "outbound": [
+      {
+        "id": 0,
+        "jsonrpc": "2.0",
+        "method": "initialize",
+        "params": {
+          "clientCapabilities": {
+            "elicitation": {
+              "form": {}
+            },
+            "fs": {
+              "readTextFile": false,
+              "writeTextFile": false
+            },
+            "terminal": false
+          },
+          "clientInfo": {
+            "name": "CyberSlots",
+            "version": "0.1.0"
+          },
+          "protocolVersion": 1
+        }
+      },
+      {
+        "id": 1,
+        "jsonrpc": "2.0",
+        "method": "session/new",
+        "params": {
+          "cwd": "<cwd>",
+          "mcpServers": []
+        }
+      },
+      {
+        "id": 2,
+        "jsonrpc": "2.0",
+        "method": "session/set_model",
+        "params": {
+          "modelId": "gemini-3.8-flash",
+          "sessionId": "<uuid>"
+        }
+      },
+      {
+        "id": 3,
+        "jsonrpc": "2.0",
+        "method": "session/set_config_option",
+        "params": {
+          "configId": "mode",
+          "sessionId": "<uuid>",
+          "value": "default"
+        }
+      },
+      {
+        "id": 4,
+        "jsonrpc": "2.0",
+        "method": "session/set_config_option",
+        "params": {
+          "configId": "mode",
+          "sessionId": "<uuid>",
+          "value": "plan"
+        }
+      },
+      {
+        "id": 5,
+        "jsonrpc": "2.0",
+        "method": "session/prompt",
+        "params": {
+          "prompt": [
+            {
+              "text": "<text:length=205>",
+              "type": "text"
+            }
+          ],
+          "sessionId": "<uuid>"
+        }
+      },
+      {
+        "id": 6,
+        "jsonrpc": "2.0",
+        "method": "session/close",
+        "params": {
+          "sessionId": "<uuid>"
+        }
+      }
+    ],
+    "recorded": {
+      "channels": {
+        "proc:in": 24,
+        "proc:out": 7
+      },
+      "in": {
+        "result": 7,
+        "session/update": 17
+      },
+      "out": {
+        "initialize": 1,
+        "session/close": 1,
+        "session/new": 1,
+        "session/prompt": 1,
+        "session/set_config_option": 2,
+        "session/set_model": 1
+      },
+      "total": 31
+    },
+    "replayed": {
+      "frames": 24,
+      "inbound": 7,
+      "unmatched": []
+    }
+  }
+}

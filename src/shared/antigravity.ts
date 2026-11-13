@@ -22,11 +22,11 @@ export function isAntigravityAccountSlot(value: unknown): value is AntigravityAc
   return typeof value === 'number' && ANTIGRAVITY_ACCOUNT_SLOTS.includes(value as AntigravityAccountSlotId);
 }
 
-const ANTIGRAVITY_EFFORT_SUFFIX = /^(.*)-(low|medium|high)$/i;
-const ANTIGRAVITY_EFFORT_LEVELS = ['low', 'medium', 'high'] as const;
+const ANTIGRAVITY_EFFORT_SUFFIX = /^(.*)-(low|medium|high|xhigh)$/i;
+const ANTIGRAVITY_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh'] as const;
 
 /** 同基名的**另一个**思考档是否在场（`gemini-4-argon-low` 的兄弟是
- *  `gemini-4-argon-medium/high`）。这是「后缀是档位」与「后缀是模型名的一部分」
+ *  `gemini-4-argon-medium/high/xhigh`）。这是「后缀是档位」与「后缀是模型名的一部分」
  *  的唯一可靠区分：`gpt-oss-120b-medium` 没有 `gpt-oss-120b-low/high` 兄弟，
  *  剥后缀会得到一个不存在的模型。 */
 function hasEffortSibling(modelId: string, base: string, available: readonly string[]): boolean {

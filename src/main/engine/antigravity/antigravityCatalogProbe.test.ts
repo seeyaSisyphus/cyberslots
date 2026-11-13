@@ -55,11 +55,18 @@ interface FakeProcessOptions {
   models?: string[];
   /** 只暴露 availableModels 的 variant 矩阵、不提供 configOptions.model 的形态。 */
   variantOnly?: string[];
+  /** 当前模型支持的思考档；缺省保持旧三档。 */
+  efforts?: string[];
+  /** loadSession 后才返回的档位；用于证明逐模型探测确实走加载链路。 */
+  loadEfforts?: string[];
+  loadDefaultEffort?: string;
+  variantNames?: Record<string, string>;
 }
 
 function fakeProcess(options: FakeProcessOptions = {}): AntigravityAcpProcess {
   const models = options.models ?? ['model-a', 'model-b'];
   const advertised = options.variantOnly ?? models;
+  const efforts = options.efforts ?? ['low', 'medium', 'high'];
   const session = {
     sessionId: 'session-probe-1',
     configOptions: [
@@ -78,17 +85,13 @@ function fakeProcess(options: FakeProcessOptions = {}): AntigravityAcpProcess {
         name: 'Thinking',
         category: 'thought_level',
         type: 'select',
-        currentValue: 'medium',
-        options: [
-          { value: 'low', name: 'Low' },
-          { value: 'medium', name: 'Medium' },
-          { value: 'high', name: 'High' },
-        ],
+        currentValue: efforts.includes('medium') ? 'medium' : efforts[0],
+        options: efforts.map((value) => ({ value, name: value })),
       },
     ],
     models: {
       currentModelId: advertised.at(-1),
-      availableModels: advertised.map((slug) => ({ modelId: slug, name: slug })),
+      availableModels: advertised.map((slug) => ({ modelId: slug, name: options.variantNames?.[slug] ?? slug })),
     },
   };
   const connection = {
@@ -98,7 +101,19 @@ function fakeProcess(options: FakeProcessOptions = {}): AntigravityAcpProcess {
       return session;
     },
     unstable_setSessionModel: async () => ({}),
-    loadSession: async () => session,
+    loadSession: async () => {
+      if (!options.loadEfforts) return session;
+      const loadedEfforts = options.loadEfforts;
+      const currentValue = options.loadDefaultEffort ?? (loadedEfforts.includes('medium') ? 'medium' : loadedEfforts[0]);
+      return {
+        ...session,
+        configOptions: session.configOptions.map((option) =>
+          option.id === 'thought_level'
+            ? { ...option, currentValue, options: loadedEfforts.map((value) => ({ value, name: value })) }
+            : option
+        ),
+      };
+    },
     setSessionConfigOption: async () => ({ configOptions: session.configOptions }),
     closeSession: async () => ({}),
   };
@@ -230,5 +245,38 @@ describe('warmAntigravityCatalog · 并发探测按 catalogKey 隔离', () => {
     const catalog = getAntigravityCatalog(key);
     expect(catalog?.models.map((m) => m.slug)).toEqual(['gemini-4-argon', 'gpt-oss-120b-medium']);
     expect(catalog?.models[0]?.efforts).toEqual(['low', 'medium', 'high']);
+  });
+
+  it('agy 1.5.8 的 XHigh variant 折叠到同一模型并保留四档', async () => {
+    const key = uniqueKey('xhigh');
+    const result = await warmAntigravityCatalog({
+      account: account(1, key),
+      force: true,
+      settleMs: 0,
+      timeoutMs: 2_000,
+      resolveSpawn: () => spawn,
+      createProcess: () =>
+        fakeProcess({
+          variantOnly: [
+            'gemini-4-hydrogen-xhigh',
+            'gemini-4-hydrogen-low',
+            'gemini-4-hydrogen-medium',
+            'gemini-4-hydrogen-high',
+          ],
+          efforts: ['low', 'medium', 'high'],
+          loadEfforts: ['low', 'medium', 'high', 'xhigh'],
+          loadDefaultEffort: 'xhigh',
+          variantNames: { 'gemini-4-hydrogen-xhigh': 'Gemini 4 Hydrogen (XHigh)' },
+        }),
+    });
+    expect(result).toMatchObject({ ok: true, cliIdentity: key });
+    expect(getAntigravityCatalog(key)?.models).toEqual([
+      expect.objectContaining({
+        slug: 'gemini-4-hydrogen',
+        displayName: 'Gemini 4 Hydrogen',
+        efforts: ['low', 'medium', 'high', 'xhigh'],
+        defaultEffort: 'xhigh',
+      }),
+    ]);
   });
 });

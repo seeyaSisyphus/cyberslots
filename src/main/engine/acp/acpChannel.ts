@@ -23,6 +23,7 @@ import {
   type PromptRequest,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
+  type ResumeSessionRequest,
   type SessionNotification,
   type SetSessionConfigOptionRequest,
   type SetSessionModeRequest,
@@ -36,6 +37,7 @@ export const ACP_METHOD = {
   initialize: 'initialize',
   sessionNew: 'session/new',
   sessionLoad: 'session/load',
+  sessionResume: 'session/resume',
   sessionPrompt: 'session/prompt',
   sessionCancel: 'session/cancel',
   sessionSetModel: 'session/set_model',
@@ -90,6 +92,7 @@ const REQUESTS: Record<string, (connection: ClientSideConnection, params: unknow
   [ACP_METHOD.initialize]: (connection, params) => connection.initialize(params as InitializeRequest),
   [ACP_METHOD.sessionNew]: (connection, params) => connection.newSession(params as NewSessionRequest),
   [ACP_METHOD.sessionLoad]: (connection, params) => connection.loadSession(params as LoadSessionRequest),
+  [ACP_METHOD.sessionResume]: (connection, params) => connection.resumeSession(params as ResumeSessionRequest),
   [ACP_METHOD.sessionPrompt]: (connection, params) => connection.prompt(params as PromptRequest),
   [ACP_METHOD.sessionSetModel]: (connection, params) => connection.unstable_setSessionModel(params as SetSessionModelRequest),
   [ACP_METHOD.sessionSetConfigOption]: (connection, params) =>

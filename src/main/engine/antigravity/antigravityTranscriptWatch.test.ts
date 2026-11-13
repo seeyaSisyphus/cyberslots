@@ -1,0 +1,533 @@
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+
+import {
+  AntigravityTranscriptWatcher,
+  antigravityTranscriptCandidates,
+  parseAntigravityTranscriptStep,
+} from './antigravityTranscriptWatch';
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function makeTranscriptFile(sessionId = 'sess-1') {
+  const root = mkdtempSync(join(tmpdir(), 'agy-tx-watch-'));
+  dirs.push(root);
+  const geminiDir = join(root, '.gemini');
+  const logsDir = join(geminiDir, 'antigravity-cli', 'brain', sessionId, '.system_generated', 'logs');
+  mkdirSync(logsDir, { recursive: true });
+  const file = join(logsDir, 'transcript_full.jsonl');
+  writeFileSync(file, '', 'utf8');
+  return { root, geminiDir, file, sessionId };
+}
+
+describe('antigravityTranscriptWatch', () => {
+  it('解析隔离槽与默认槽的 transcript_full.jsonl 候选路径', () => {
+    const candidates = antigravityTranscriptCandidates(
+      '69575178-09ee-4870-a091-f525b0391288',
+      ['acp', '--gemini-dir', '/slot2/.gemini', '--app-data-dir', 'antigravity-cli'],
+    );
+    expect(candidates[0]).toBe(
+      '/slot2/.gemini/antigravity-cli/brain/69575178-09ee-4870-a091-f525b0391288/.system_generated/logs/transcript_full.jsonl',
+    );
+  });
+
+  it('精确解析 SYSTEM_MESSAGE、PLANNER_RESPONSE 与 GENERIC 步骤', () => {
+    const sys = parseAntigravityTranscriptStep(JSON.stringify({
+      step_index: 847,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      content: '<SYSTEM_MESSAGE>\n[Message] sender=sess/task-845 content=Task id "sess/task-845" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>',
+    }));
+    expect(sys).toMatchObject({
+      kind: 'system',
+      stepIndex: 847,
+      taskCompletion: { taskId: 'sess/task-845', exitCode: 0 },
+    });
+
+    const planner = parseAntigravityTranscriptStep(JSON.stringify({
+      step_index: 848,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      input_tokens: 2000,
+      cache_read_tokens: 8000,
+      output_tokens: 300,
+      thinking: 'Check next gate',
+      tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test' } }],
+    }));
+    expect(planner).toEqual({
+      kind: 'planner',
+      stepIndex: 848,
+      thinking: 'Check next gate',
+      inputTokens: 2000,
+      cacheReadTokens: 8000,
+      outputTokens: 300,
+      toolCalls: [{ resultStepIndex: 849, name: 'run_command', args: { CommandLine: 'npm test' } }],
+    });
+  });
+
+  it('yolo 模式完整尾随：提取 RUNNING taskId → 结算命令 → 投影思考/工具/正文/用量 → 收尾回合', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile();
+    const events: string[] = [];
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => false,
+      hasBackgroundPending: () => false,
+      onTaskCompletion: (t) => events.push(`task:${t.taskId}:${t.exitCode}`),
+      onSubagentMessage: (m) => events.push(`sub:${m.childId}`),
+      onOpenTurn: () => events.push('open'),
+      onThinking: (t) => events.push(`think:${t}`),
+      onText: (t) => events.push(`text:${t}`),
+      onToolCall: (u, isUp) => events.push(`tool:${isUp ? 'up' : 'new'}:${String(u.toolCallId)}:${String(u.status)}`),
+      onTurnComplete: (s) => events.push(`done:${s.usage?.totalTokens}:${s.usage?.apiCalls}`),
+      onInteractionStall: () => events.push('stall'),
+    });
+
+    watcher.markPromptTurnStart();
+    appendFileSync(file, [
+      JSON.stringify({
+        step_index: 10,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content: `Tool is running as a background task with task id: ${sessionId}/task-10`,
+      }),
+      JSON.stringify({
+        step_index: 11,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'Waiting for background check.',
+      }),
+    ].join('\n') + '\n');
+
+    expect(watcher.collectTurnEndRunningTaskIds()).toEqual([`${sessionId}/task-10`]);
+
+    appendFileSync(file, [
+      JSON.stringify({
+        step_index: 12,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${sessionId}/task-10 content=Task id "${sessionId}/task-10" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>`,
+      }),
+      JSON.stringify({
+        step_index: 13,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        input_tokens: 1000,
+        cache_read_tokens: 4000,
+        output_tokens: 100,
+        thinking: 'Inspecting output',
+        tool_calls: [{ name: 'read_file', args: { Path: '/repo/a.ts' } }],
+      }),
+      JSON.stringify({
+        step_index: 14,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Showing lines 1-5',
+      }),
+      JSON.stringify({
+        step_index: 15,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        input_tokens: 1200,
+        cache_read_tokens: 4500,
+        output_tokens: 80,
+        content: 'All checks passed.',
+      }),
+    ].join('\n') + '\n');
+
+    watcher.pollOnce(1000);
+    expect(events).toEqual([
+      `task:${sessionId}/task-10:0`,
+      'open',
+      'think:Inspecting output',
+      'tool:new:tx_step_14:in_progress',
+      'tool:up:tx_step_14:completed',
+      'text:All checks passed.',
+      'done:10880:2',
+    ]);
+  });
+
+  it('非 yolo 模式工具确认挂起时触发 onInteractionStall，且不提前重复广播思考', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile();
+    const events: string[] = [];
+    const watcher = new AntigravityTranscriptWatcher(
+      {
+        sessionId: () => sessionId,
+        cwd: '/repo',
+        acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+        skipPermissions: () => false,
+        isBusyOnAcp: () => false,
+        hasBackgroundPending: () => true,
+        onTaskCompletion: () => {},
+        onSubagentMessage: () => {},
+        onOpenTurn: () => events.push('open'),
+        onThinking: (t) => events.push(`think:${t}`),
+        onText: (t) => events.push(`text:${t}`),
+        onToolCall: () => events.push('tool'),
+        onTurnComplete: () => events.push('done'),
+        onInteractionStall: () => events.push('stall'),
+      },
+      { stallMs: 100 },
+    );
+
+    watcher.markPromptTurnStart();
+    appendFileSync(
+      file,
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        thinking: 'Need permission for command',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'rm -f tmp.txt' } }],
+      }) + '\n',
+    );
+
+    watcher.pollOnce(1_000);
+    expect(events).toEqual([]);
+    watcher.pollOnce(1_150);
+    expect(events).toEqual(['stall']);
+  });
+
+  it('单回合转录超过 256 KB 时 collectTurnEndRunningTaskIds 读穿至 EOF，不漏末端 task 且后续不重放旧步', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-large');
+    const events: string[] = [];
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => false,
+      hasBackgroundPending: () => true,
+      onTaskCompletion: (task) => events.push(`task:${task.taskId}:${String(task.exitCode)}`),
+      onSubagentMessage: () => {},
+      onOpenTurn: () => events.push('open'),
+      onThinking: (t) => events.push(`think:${t}`),
+      onText: (t) => events.push(`text:${t}`),
+      onToolCall: (u, isUp) => events.push(`tool:${isUp ? 'up' : 'new'}:${String(u.toolCallId)}`),
+      onTurnComplete: (s) => events.push(`done:${s.tailText}`),
+      onInteractionStall: () => events.push('stall'),
+    });
+
+    watcher.markPromptTurnStart();
+    const bulkLines: string[] = [
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content: `Tool is running as a background task with task id: ${sessionId}/task-1`,
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${sessionId}/task-1 content=Task id "${sessionId}/task-1" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>`,
+      }),
+    ];
+    const pad = 'X'.repeat(24 * 1024);
+    for (let s = 3; s <= 15; s += 1) {
+      bulkLines.push(
+        JSON.stringify({
+          step_index: s,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: `step-${s}:${pad}`,
+        }),
+      );
+    }
+    bulkLines.push(
+      JSON.stringify({
+        step_index: 16,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content: `Tool is running as a background task with task id: ${sessionId}/task-16`,
+      }),
+      JSON.stringify({
+        step_index: 17,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'Waiting for tail task.',
+      }),
+    );
+    const payload = bulkLines.join('\n') + '\n';
+    expect(Buffer.byteLength(payload, 'utf8')).toBeGreaterThan(256 * 1024);
+    writeFileSync(file, payload, 'utf8');
+
+    expect(watcher.collectTurnEndRunningTaskIds()).toEqual([`${sessionId}/task-16`]);
+
+    // 紧接着轮询不应把前半程（256 KB 之后）的旧步骤当成新唤醒回合重放。
+    watcher.pollOnce(1_000);
+    expect(events).toEqual([]);
+
+    appendFileSync(
+      file,
+      [
+        JSON.stringify({
+          step_index: 18,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${sessionId}/task-16 content=Task id "${sessionId}/task-16" finished with result:\nCommand exited with code 2.\n</SYSTEM_MESSAGE>`,
+        }),
+        JSON.stringify({
+          step_index: 19,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'Tail task settled.',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    watcher.pollOnce(1_500);
+    expect(events).toEqual([
+      `task:${sessionId}/task-16:2`,
+      'open',
+      'text:Tail task settled.',
+      'done:Tail task settled.',
+    ]);
+  });
+
+  it('单行超过 256 KB 时 tailMaxStepIndex 与 pollOnce 不卡死', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-single-line');
+    const events: string[] = [];
+    const hugePad = 'Y'.repeat(300 * 1024);
+    writeFileSync(
+      file,
+      JSON.stringify({
+        step_index: 42,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: `pre-${hugePad}`,
+      }) + '\n',
+      'utf8',
+    );
+
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => false,
+      hasBackgroundPending: () => true,
+      onTaskCompletion: () => {},
+      onSubagentMessage: () => {},
+      onOpenTurn: () => events.push('open'),
+      onThinking: () => {},
+      onText: (t) => events.push(`text:${t.slice(0, 10)}:${t.length}`),
+      onToolCall: () => {},
+      onTurnComplete: () => events.push('done'),
+      onInteractionStall: () => {},
+    });
+
+    watcher.markPromptTurnStart();
+    // 超长旧行应被 tailMaxStepIndex 正确识别为 maxSeenStepIndex=42。
+    appendFileSync(
+      file,
+      JSON.stringify({
+        step_index: 42,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'duplicate-should-skip',
+      }) + '\n',
+    );
+    watcher.pollOnce(1_000);
+    expect(events).toEqual([]);
+
+    // 再追加一条超过 256 KB 的单行唤醒回复，单次 pollOnce 即透传完成不卡死。
+    const hugeReply = `WAKE_${hugePad}`;
+    appendFileSync(
+      file,
+      JSON.stringify({
+        step_index: 43,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: hugeReply,
+      }) + '\n',
+    );
+    watcher.pollOnce(1_500);
+    expect(events).toEqual(['open', `text:WAKE_YYYYY:${hugeReply.length}`, 'done']);
+  });
+
+  it('pollOnce 批次中途若 isBusyOnAcp 转真，剩余未消费完整行在下一次轮询继续读取而不跳过', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-mid-busy');
+    let busy = false;
+    const events: string[] = [];
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => busy,
+      hasBackgroundPending: () => true,
+      onTaskCompletion: (task) => {
+        events.push(`task:${task.taskId}`);
+        busy = true;
+      },
+      onSubagentMessage: () => {},
+      onOpenTurn: () => events.push('open'),
+      onThinking: () => {},
+      onText: (t) => events.push(`text:${t}`),
+      onToolCall: () => {},
+      onTurnComplete: () => events.push('done'),
+      onInteractionStall: () => {},
+    });
+
+    watcher.markPromptTurnStart();
+    appendFileSync(
+      file,
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${sessionId}/task-1 content=Task id "${sessionId}/task-1" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>`,
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          content: 'Resumed after busy cleared.',
+        }),
+      ].join('\n') + '\n',
+    );
+
+    watcher.pollOnce(1_000);
+    expect(events).toEqual([`task:${sessionId}/task-1`]);
+
+    busy = false;
+    watcher.pollOnce(1_500);
+    expect(events).toEqual([
+      `task:${sessionId}/task-1`,
+      'open',
+      'text:Resumed after busy cleared.',
+      'done',
+    ]);
+  });
+
+  it('ACP 回合末竞态迟到的 GENERIC(RUNNING, task-N) 触发 onBackgroundTaskStarted 回填绑定且不开新回合', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-late-generic');
+    const startedTasks: string[] = [];
+    const events: string[] = [];
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => false,
+      hasBackgroundPending: () => true,
+      onTaskCompletion: () => events.push('task-done'),
+      onSubagentMessage: () => {},
+      onOpenTurn: () => events.push('open'),
+      onThinking: () => {},
+      onText: () => events.push('text'),
+      onToolCall: () => events.push('tool'),
+      onTurnComplete: () => events.push('done'),
+      onInteractionStall: () => {},
+      onBackgroundTaskStarted: (taskId) => startedTasks.push(taskId),
+    });
+
+    watcher.markPromptTurnStart();
+    appendFileSync(
+      file,
+      JSON.stringify({
+        step_index: 10,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm run typecheck' } }],
+      }) + '\n',
+    );
+    expect(watcher.collectTurnEndRunningTaskIds()).toEqual([]);
+
+    appendFileSync(
+      file,
+      JSON.stringify({
+        step_index: 11,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'RUNNING',
+        content: `Tool is running as a background task with task id: ${sessionId}/task-11`,
+      }) + '\n',
+    );
+    watcher.pollOnce(1_000);
+    expect(startedTasks).toEqual([`${sessionId}/task-11`]);
+    expect(events).toEqual([]);
+  });
+
+  it('已由 ACP 消费的子代理通知不回放父回复或重复工具卡', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-consumed-subagent');
+    const childId = '50000000-0000-4000-8000-000000000001';
+    const events: string[] = [];
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => false,
+      hasBackgroundPending: () => false,
+      isSubagentMessageConsumed: (id) => id === childId,
+      onTaskCompletion: () => events.push('task'),
+      onSubagentMessage: () => events.push('subagent'),
+      onOpenTurn: () => events.push('open'),
+      onThinking: () => {},
+      onText: (text) => events.push(`text:${text}`),
+      onToolCall: () => events.push('tool'),
+      onTurnComplete: () => events.push('done'),
+      onInteractionStall: () => {},
+    });
+    watcher.markPromptTurnStart();
+    appendFileSync(file, [
+      {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [{ name: 'invoke_subagent', args: { Prompt: 'audit', Role: 'Auditor', TypeName: 'research' } }],
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        content: `Created the following subagent:\n{\n  "conversationId": "${childId}"\n}`,
+      },
+      {
+        step_index: 3,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${childId} content=done\n</SYSTEM_MESSAGE>`,
+      },
+      { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'PARENT_ONCE' },
+    ].map((step) => JSON.stringify(step)).join('\n') + '\n', 'utf8');
+    watcher.collectTurnEndRunningTaskIds();
+    watcher.pollOnce(1_000);
+    expect(events).toEqual([]);
+  });
+});

@@ -3,9 +3,10 @@
   "entries": [
     {
       "engine": "antigravity",
-      "version": "1.5.5",
+      "version": "1.5.8",
       "scenarios": [
         "approval",
+        "background",
         "basic-turn",
         "cancel",
         "edit",
@@ -18,7 +19,7 @@
         "steer",
         "subagent"
       ],
-      "evidenceSha256": "4a09d9fff370366be7726aa167707f6113d3372a53d495310bce279db5526f97",
+      "evidenceSha256": "9e8dbe4df12a571af7cd6ad5d9c2bf623b6738e60f8b0801403ea06764b71efb",
       "recordedAt": null,
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",

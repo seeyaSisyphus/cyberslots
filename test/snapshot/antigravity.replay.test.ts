@@ -1,6 +1,6 @@
 /**
- * antigravity 真实录制 ACP 回放（basic-turn / question / approval / edit / cancel / subagent）——
- * 用真实 `AntigravityAdapter` 公开 start/prompt/answerPermission/cancel/dispose 回放录制 wire。
+ * antigravity 13 类真实录制 ACP 回放——用真实 `AntigravityAdapter` 公开
+ * start/prompt/answerPermission/cancel/dispose 回放录制 wire。
  *
  * 回放方式（与 codex app-server / claude 的录制回放同构）：
  *   · 假 ACP 服务端是**真实 Node 子进程**，经适配器的 `createProcess` 接缝启动
@@ -83,7 +83,7 @@ import {
 } from './replay';
 
 /** `snapshot.json` 里录制器额外记录的版本来源（probe = 探针实测版本）。 */
-type RecordedMeta = ScenarioMeta & { engineVersionSource?: string };
+type RecordedMeta = ScenarioMeta & { engineVersionSource?: string; modelId?: string };
 
 const ENGINE = 'antigravity';
 const SCENARIOS = [
@@ -96,6 +96,7 @@ const SCENARIOS = [
   'shell',
   'shell-error',
   'plan',
+  'background',
   'steer',
   'resume',
   'subagent',
@@ -115,6 +116,7 @@ const EXPECTED_STOP_REASON: Record<ScenarioName, string> = {
   shell: 'end_turn',
   'shell-error': 'end_turn',
   plan: 'end_turn',
+  background: 'end_turn',
   steer: 'end_turn',
   resume: 'end_turn',
   subagent: 'end_turn',
@@ -354,8 +356,13 @@ const held = [];
 let promptSeen = false;
 let receiptWritten = false;
 
+/**
+ * 写回执。首写之后仍允许覆盖：适配器 dispose 时会再发一帧（session/close），
+ * 而关流/被 SIGTERM 杀的时序可能让回执先落盘 —— 只写一次的话 inbound 会永远比
+ * 真实请求数少一（实测 5 vs 6）。因此后续每处理一帧都刷新一次回执，让它始终反映
+ * 「进程退出前最后处理到的那一帧」。（本段在 JS 模板字面量里，注释中不得出现反引号）
+ */
 function writeReceipt() {
-  if (receiptWritten) return;
   receiptWritten = true;
   fs.writeFileSync(
     RECEIPT,
@@ -422,6 +429,7 @@ function matches(entry, frame) {
 
 function onFrame(frame) {
   inbound += 1;
+  const refreshReceipt = receiptWritten;
   fs.appendFileSync(REQUESTS, JSON.stringify(frame) + '\n');
   if (idx < ENTRIES.length && ENTRIES[idx].direction === 'out' && matches(ENTRIES[idx], frame)) {
     const entry = ENTRIES[idx];
@@ -434,6 +442,14 @@ function onFrame(frame) {
       while (held.length > 0) writePayload(held.shift());
     }
     flushIn();
+    if (refreshReceipt) writeReceipt();
+    return;
+  }
+  // dispose 期的 session/close 是**传输层生命周期帧**，录制器在回合收尾后即停手、
+  // 不会把它写进 wire —— 它出现在回放里属预期，不算「录制未覆盖的出站请求」。
+  if (frame.method === 'session/close') {
+    if (frame.id !== undefined) out({ jsonrpc: '2.0', id: frame.id, result: {} });
+    if (refreshReceipt) writeReceipt();
     return;
   }
   // 录制未覆盖的出站请求：给最小成功应答，不静默挂起。
@@ -441,6 +457,7 @@ function onFrame(frame) {
     unmatched.push(frame.method);
     out({ jsonrpc: '2.0', id: frame.id, result: {} });
   }
+  if (refreshReceipt) writeReceipt();
 }
 
 const rl = readline.createInterface({ input: process.stdin });
@@ -571,7 +588,7 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
   const ref = REF_OF(scenario);
   const meta = readMeta(ref) as RecordedMeta;
   const allFrames = readWireFrames(ref);
-  // resume 是两段式：第二段走 ACP `session/load`（不是 session/new），回放只跑第二段。
+  // resume 是两段式：第二段走 ACP `session/resume`（不回放历史，也不是 session/new），回放只跑第二段。
   const phases = scenario === 'resume' ? meta.phases : undefined;
   if (scenario === 'resume' && (phases === undefined || phases.length !== 2)) {
     throw new Error('resume: 录制缺少 phases 两段边界');
@@ -683,10 +700,10 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
     // 回放必须同源，否则出站序列与摘要都对不上。
     if (scenario === 'plan') await driver.setPlanMode(true);
     await withDeadline(driver.prompt(promptText), `${scenario} prompt`);
-    // PromptResponse 到达时 prompt 即解析，回执可能晚一个调度片才落盘 —— 短暂轮询而非撞运气。
+    // 先 dispose 让 session/close 出站，再读完整回执；否则新增 close 永远等不到。
+    await driver.dispose({ waitForSettle: true });
     const receipt = await waitForReceipt(acp.receiptPath);
     await driver.settleChanges();
-    await driver.dispose({ waitForSettle: true });
     const report = driver.finalize();
     return {
       data: { scenario, cwd, frames, inPayloads, outPayloads, promptText, sessionId, acp, receipt },
@@ -1190,8 +1207,14 @@ for (const scenario of SCENARIOS) {
       // 基线 replay/refresh 钉死录制版本；eval 通道要能评估升级后的候选录制，
       // 只要求版本可审计（否则候选一升版就把「能不能驱动」误判成 BLOCKED）。
       if (snapshotMode() !== 'eval') {
-        expect(meta.engineVersion).toBe('1.5.5');
+        expect(meta.engineVersion).toBe('1.5.8');
         expect(meta.engineVersionSource).toBe('probe');
+        expect(meta.modelId).toBe('gemini-3.8-flash');
+      }
+      if (scenario === 'resume') {
+        expect(meta.phases).toHaveLength(2);
+        expect(meta.phases?.[0]?.frames).toBeGreaterThan(0);
+        expect(meta.phases?.[1]?.frames).toBeGreaterThan(0);
       }
 
       const frames = readWireFrames(ref);
@@ -1247,6 +1270,11 @@ for (const scenario of SCENARIOS) {
             (event as Extract<EngineEvent, { type: 'modes.update' }>).planMode === true,
         );
         expect(planModes.length, 'plan 场景没有 modes.update{planMode:true}').toBeGreaterThan(0);
+        const planOutput =
+          events.some((event) => event.type === 'plan.update' && event.entries.length > 0) ||
+          events.some((event) => event.type === 'tool.upsert' && event.toolKind === 'edit') ||
+          run.driver.messages.some((message) => message.kind === 'text' && message.text.trim().length > 0);
+        expect(planOutput, 'plan 只有模式旗标，没有计划正文、plan.update 或计划产物').toBe(true);
       }
 
       // 回放脚手架真实生效：假 ACP 服务端收到全部录制 out 帧、按序写回全部录制 in 帧。
@@ -1254,7 +1282,13 @@ for (const scenario of SCENARIOS) {
       expect(data.receipt?.frames).toBe(data.inPayloads.length);
       expect(data.receipt?.inbound).toBe(requests.length);
       expect(data.receipt?.unmatched).toEqual([]);
-      expect(requests).toHaveLength(data.outPayloads.length);
+      // dispose 期的 `session/close` 属**传输生命周期**，录制面有无它取决于「录制器停手」与
+      // 「适配器 dispose」的先后（实测两者都出现过：basic-turn 录不到、background/resume 录到了）。
+      // 对齐帧数时**两端各剥掉尾部 close**，对「多录一条」和「少录一条」对称容忍；
+      // 中间的 close（真·协议差异）不受影响。
+      const stripTailClose = (list: readonly Json[]): readonly Json[] =>
+        list.length > 0 && list[list.length - 1]?.method === 'session/close' ? list.slice(0, -1) : list;
+      expect(stripTailClose(requests)).toHaveLength(stripTailClose(data.outPayloads).length);
 
       // 出站帧与录制 out 逐条对齐（同长占位判定）。
       for (let index = 0; index < data.outPayloads.length; index += 1) {
@@ -1266,18 +1300,32 @@ for (const scenario of SCENARIOS) {
         ).toBe(true);
       }
       // 握手参数可核：建会话请求的 cwd 是临时 cwd；prompt 的 sessionId 是录制真实会话。
-      // resume 场景走 `session/load`（没有 session/new），按入口分别核对。
+      // resume 场景走 `session/resume`（不回放历史，也没有 session/new），按入口分别核对。
       const openRequest = requests.find((request) =>
-        scenario === 'resume' ? request.method === 'session/load' : request.method === 'session/new',
+        scenario === 'resume' ? request.method === 'session/resume' : request.method === 'session/new',
       );
       expect(asRecord(openRequest?.params)?.cwd).toBe(data.cwd);
       if (scenario === 'resume') {
-        // 续接的会话 id 必须是第一段那个，且不得重新 session/new。
+        // 续接的会话 id 必须是第一段那个，且不得降级 load/new。
         expect(asRecord(openRequest?.params)?.sessionId).toBe(data.sessionId);
         expect(requests.some((request) => request.method === 'session/new')).toBe(false);
+        expect(requests.some((request) => request.method === 'session/load')).toBe(false);
+        expect(requests.some((request) => request.method === 'session/close')).toBe(true);
       }
       const prompt = requests.find((request) => request.method === 'session/prompt');
       expect(asRecord(prompt?.params)?.sessionId).toBe(data.sessionId);
+      if (scenario === 'steer') {
+        expect(requests.filter((request) => request.method === 'session/prompt')).toHaveLength(2);
+      }
+      const titleUpdates = data.inPayloads
+        .map((payload) => asRecord(asRecord(payload.params)?.update))
+        .filter((update): update is Json => update?.sessionUpdate === 'session_info_update');
+      for (const update of titleUpdates) {
+        expect(
+          events.some((event) => event.type === 'session.meta' && event.patch.title === update.title),
+          'session_info_update.title 必须投影到 session.meta',
+        ).toBe(true);
+      }
 
       // 权限/提问卡：录制里每条服务端请求的每个表单字段都必须真的出卡并被公开路径作答。
       const expectedCards = recordedCardCount(data.inPayloads);
@@ -1303,6 +1351,13 @@ for (const scenario of SCENARIOS) {
       const toolUpserts = events.filter(
         (event): event is Extract<EngineEvent, { type: 'tool.upsert' }> => event.type === 'tool.upsert',
       );
+      const usageUpdates = data.inPayloads
+        .map((payload) => asRecord(asRecord(payload.params)?.update))
+        .filter((update): update is Json => update?.sessionUpdate === 'usage_update');
+      expect(usageUpdates.length, `${scenario} 缺少 agy 1.5.8 上下文水位帧`).toBeGreaterThan(0);
+      const lastUsage = usageUpdates.at(-1)!;
+      expect(ended[0]?.usage?.contextUsed).toBe(asNumber(lastUsage.used));
+      expect(ended[0]?.usage?.contextMax).toBe(asNumber(lastUsage.size));
       if (scenario === 'edit') {
         const editCards = toolUpserts.filter((event) => event.toolKind === 'edit');
         expect(editCards.length).toBeGreaterThan(0);
@@ -1313,10 +1368,42 @@ for (const scenario of SCENARIOS) {
           ),
         ).toBe(true);
       }
+      if (scenario === 'background') {
+        expect(
+          events.some((event) => event.type === 'background.status' && event.change === 'started' && event.alive > 0),
+          'background 没有后台计数快照',
+        ).toBe(true);
+        expect(
+          events.some((event) => event.type === 'background.task.upsert' && event.task.status === 'running'),
+          'background 没有 running 任务明细',
+        ).toBe(true);
+        expect(toolUpserts.some((event) => event.content?.background === true)).toBe(true);
+        expect(ended[0]?.backgroundPending).toBe(true);
+      }
+      if (scenario === 'shell-error') {
+        // agy 的 ACP `tool_call.status` **不把非零退出映射成 failed**：实测失败命令的终态
+        // 仍是 `completed`（错误只在正文，脱敏后不可判）。所以这条夹具只能证明
+        // 「失败命令不打断回合、卡片照样收口」，**不能**证明「卡面显示失败」——
+        // 后者在 agy 上不可测（录制器侧 STATUSLESS_FAILURE_ENGINES 有同样的登记）。
+        const shells = toolUpserts.filter((event) => event.toolKind === 'execute');
+        expect(shells.length, 'shell-error 没有命令卡').toBeGreaterThan(0);
+        expect(shells.at(-1)?.status, 'agy 失败命令的终态语义变了（原为 completed）').toBe('completed');
+        expect(shells.at(-1)?.content?.exitCode, 'rawOutput.exit_code 必须投影到工具卡').toBe(1);
+      }
       if (scenario === 'subagent') {
         const taskCards = toolUpserts.filter((event) => event.toolKind === 'task');
         expect(taskCards.length).toBeGreaterThan(0);
         expect(taskCards.some((event) => event.content?.subagent !== undefined)).toBe(true);
+        // 此录制只有 ACP 空 completed 派发回执，没有子代理结果帧；不得把回执收灰成任务完成。
+        expect(taskCards.at(-1)?.status).toBe('in_progress');
+        expect(taskCards.at(-1)?.content).toMatchObject({ background: true, bgTracking: 'live' });
+        expect(taskCards.at(-1)?.content?.receipt).not.toBe(true);
+        expect(ended[0]?.backgroundPending).toBe(true);
+        const backgroundEvents = events.filter(
+          (event): event is Extract<EngineEvent, { type: 'background.status' }> => event.type === 'background.status',
+        );
+        expect(backgroundEvents.some((event) => event.change === 'started' && event.alive === 1)).toBe(true);
+        expect(backgroundEvents.at(-1)).toMatchObject({ alive: 0, pending: 0 });
         expect(
           run.driver.messages.some(
             (message) =>

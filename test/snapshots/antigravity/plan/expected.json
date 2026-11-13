@@ -9,9 +9,6 @@
     "commands.update",
     "session.meta",
     "thinking.delta",
-    "tool.upsert",
-    "permission.request",
-    "permission.resolved",
     "text.delta",
     "turn.ended"
   ],
@@ -23,6 +20,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -54,6 +53,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -112,6 +113,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -143,6 +146,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -174,6 +179,15 @@
     {
       "count": 22,
       "type": "commands.update"
+    },
+    {
+      "count": 22,
+      "type": "commands.update"
+    },
+    {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 0
     },
     {
       "count": 22,
@@ -192,6 +206,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -219,10 +235,6 @@
       "current": "default",
       "planMode": true,
       "type": "modes.update"
-    },
-    {
-      "count": 22,
-      "type": "commands.update"
     },
     {
       "count": 22,
@@ -230,117 +242,29 @@
     },
     {
       "patch": {
-        "title": "<text:length=22>"
+        "title": "<text:length=23>"
       },
       "type": "session.meta"
     },
     {
-      "text": "<text:length=288>",
+      "text": "<text:length=194>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
-      "command": "<text:length=6>",
-      "status": "in_progress",
-      "toolKind": "execute",
-      "toolName": "<text:length=6>",
-      "turnId": 1,
-      "type": "tool.upsert"
-    },
-    {
-      "command": "<text:length=6>",
-      "status": "pending",
-      "toolKind": "execute",
-      "toolName": "<text:length=6>",
-      "turnId": 1,
-      "type": "tool.upsert"
-    },
-    {
-      "canBack": false,
-      "isQuestion": false,
-      "multiSelect": false,
-      "options": [
-        {
-          "kind": "allow_once",
-          "optionId": "allow"
-        },
-        {
-          "kind": "reject_once",
-          "optionId": "deny"
-        }
-      ],
-      "planReview": false,
-      "type": "permission.request"
-    },
-    {
-      "optionId": "allow",
-      "type": "permission.resolved"
-    },
-    {
-      "status": "running",
-      "type": "session.status"
-    },
-    {
-      "status": "awaiting",
-      "type": "session.status"
-    },
-    {
-      "command": "<text:length=6>",
-      "status": "in_progress",
-      "toolKind": "execute",
-      "toolName": "<text:length=6>",
-      "turnId": 1,
-      "type": "tool.upsert"
-    },
-    {
-      "command": "<text:length=6>",
-      "status": "completed",
-      "text": "<text:length=222>",
-      "toolKind": "execute",
-      "toolName": "<text:length=6>",
-      "turnId": 1,
-      "type": "tool.upsert"
-    },
-    {
-      "text": "<text:length=313>",
-      "turnId": 1,
-      "type": "thinking.delta"
-    },
-    {
-      "locations": [
-        "<home>/.gemini/antigravity-cli/brain/<uuid>/add_readme_plan.md"
-      ],
-      "status": "in_progress",
-      "toolKind": "edit",
-      "toolName": "<text:length=105>",
-      "turnId": 1,
-      "type": "tool.upsert"
-    },
-    {
-      "additions": 1,
-      "deletions": 0,
-      "diff": {
-        "newText": "<text:length=675>",
-        "path": "<home>/.gemini/antigravity-cli/brain/<uuid>/add_readme_plan.md"
-      },
-      "locations": [
-        "<home>/.gemini/antigravity-cli/brain/<uuid>/add_readme_plan.md"
-      ],
-      "status": "completed",
-      "toolKind": "edit",
-      "toolName": "<text:length=105>",
-      "turnId": 1,
-      "type": "tool.upsert"
-    },
-    {
-      "text": "<text:length=37><text:length=136><text:length=115><text:length=136><text:length=137><text:length=97><text:length=31><text:length=72>",
+      "text": "<text:length=139><text:length=114><text:length=133><text:length=101>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
-      "size": 0,
+      "size": 1048576,
       "type": "usage.update",
-      "used": 46386
+      "used": 15196
+    },
+    {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 15196
     },
     {
       "backgroundPending": false,
@@ -349,19 +273,20 @@
       "turnId": 1,
       "type": "turn.ended",
       "usage": {
-        "apiCalls": 3,
+        "apiCalls": 1,
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "calls": 3,
-            "inputTokens": 46386,
-            "outputTokens": 1196
+            "calls": 1,
+            "inputTokens": 14860,
+            "outputTokens": 336
           }
         ],
-        "contextUsed": 46386,
-        "inputTokens": 46386,
-        "outputTokens": 1196,
-        "totalTokens": 47582
+        "contextMax": 1048576,
+        "contextUsed": 15196,
+        "inputTokens": 14860,
+        "outputTokens": 336,
+        "totalTokens": 15196
       }
     },
     {
@@ -373,53 +298,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=288>",
-      "turnId": 1
-    },
-    {
-      "command": "<text:length=6>",
-      "kind": "tool_call",
-      "status": "completed",
-      "text": "<text:length=222>",
-      "toolKind": "execute",
-      "toolName": "<text:length=6>",
-      "turnId": 1
-    },
-    {
-      "answeredOptionId": "allow",
-      "kind": "permission",
-      "optionIds": [
-        "allow",
-        "deny"
-      ],
-      "turnId": 1
-    },
-    {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=313>",
-      "turnId": 1
-    },
-    {
-      "additions": 1,
-      "deletions": 0,
-      "diff": {
-        "newText": "<text:length=675>",
-        "path": "<home>/.gemini/antigravity-cli/brain/<uuid>/add_readme_plan.md"
-      },
-      "kind": "tool_call",
-      "locations": [
-        "<home>/.gemini/antigravity-cli/brain/<uuid>/add_readme_plan.md"
-      ],
-      "status": "completed",
-      "toolKind": "edit",
-      "toolName": "<text:length=105>",
+      "text": "<text:length=194>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=37><text:length=136><text:length=115><text:length=136><text:length=137><text:length=97><text:length=31><text:length=72>",
+      "text": "<text:length=139><text:length=114><text:length=133><text:length=101>",
       "turnId": 1
     },
     {
@@ -431,19 +316,20 @@
       "stopReason": "end_turn",
       "turnId": 1,
       "usage": {
-        "apiCalls": 3,
+        "apiCalls": 1,
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "calls": 3,
-            "inputTokens": 46386,
-            "outputTokens": 1196
+            "calls": 1,
+            "inputTokens": 14860,
+            "outputTokens": 336
           }
         ],
-        "contextUsed": 46386,
-        "inputTokens": 46386,
-        "outputTokens": 1196,
-        "totalTokens": 47582
+        "contextMax": 1048576,
+        "contextUsed": 15196,
+        "inputTokens": 14860,
+        "outputTokens": 336,
+        "totalTokens": 15196
       }
     }
   ],
@@ -451,49 +337,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=288>",
-      "turnId": 1
-    },
-    {
-      "command": "<text:length=6>",
-      "detail": "<text:length=222>",
-      "kind": "tool_call",
-      "status": "completed",
-      "toolKind": "execute",
-      "toolName": "<text:length=6>",
-      "turnId": 1
-    },
-    {
-      "answeredOptionId": "allow",
-      "kind": "permission",
-      "optionIds": [
-        "allow",
-        "deny"
-      ],
-      "turnId": 1
-    },
-    {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=313>",
-      "turnId": 1
-    },
-    {
-      "additions": 1,
-      "deletions": 0,
-      "kind": "tool_call",
-      "locations": [
-        "<home>/.gemini/antigravity-cli/brain/<uuid>/add_readme_plan.md"
-      ],
-      "status": "completed",
-      "toolKind": "edit",
-      "toolName": "<text:length=105>",
+      "text": "<text:length=194>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=37><text:length=136><text:length=115><text:length=136><text:length=137><text:length=97><text:length=31><text:length=72>",
+      "text": "<text:length=139><text:length=114><text:length=133><text:length=101>",
       "turnId": 1
     },
     {
@@ -572,7 +422,7 @@
         "params": {
           "prompt": [
             {
-              "text": "<text:length=131>",
+              "text": "<text:length=205>",
               "type": "text"
             }
           ],
@@ -580,38 +430,35 @@
         }
       },
       {
-        "id": "1",
+        "id": 6,
         "jsonrpc": "2.0",
-        "result": {
-          "outcome": {
-            "optionId": "allow",
-            "outcome": "selected"
-          }
+        "method": "session/close",
+        "params": {
+          "sessionId": "<uuid>"
         }
       }
     ],
     "recorded": {
       "channels": {
-        "proc:in": 33,
+        "proc:in": 24,
         "proc:out": 7
       },
       "in": {
-        "result": 6,
-        "session/request_permission": 1,
-        "session/update": 26
+        "result": 7,
+        "session/update": 17
       },
       "out": {
         "initialize": 1,
-        "result": 1,
+        "session/close": 1,
         "session/new": 1,
         "session/prompt": 1,
         "session/set_config_option": 2,
         "session/set_model": 1
       },
-      "total": 40
+      "total": 31
     },
     "replayed": {
-      "frames": 33,
+      "frames": 24,
       "inbound": 7,
       "unmatched": []
     }

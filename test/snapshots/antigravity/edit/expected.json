@@ -7,6 +7,7 @@
     "usage.update",
     "turn.started",
     "commands.update",
+    "session.meta",
     "thinking.delta",
     "tool.upsert",
     "permission.request",
@@ -22,6 +23,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -53,6 +56,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -101,6 +106,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -132,6 +139,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -165,17 +174,33 @@
       "type": "commands.update"
     },
     {
-      "count": 22,
-      "type": "commands.update"
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 0
     },
     {
       "count": 22,
       "type": "commands.update"
     },
     {
-      "text": "<text:length=218>",
+      "count": 22,
+      "type": "commands.update"
+    },
+    {
+      "patch": {
+        "title": "<text:length=25>"
+      },
+      "type": "session.meta"
+    },
+    {
+      "text": "<text:length=285>",
       "turnId": 1,
       "type": "thinking.delta"
+    },
+    {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 14376
     },
     {
       "locations": [
@@ -253,14 +278,19 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=10><text:length=72><text:length=89><text:length=2>",
+      "text": "<text:length=81><text:length=69><text:length=5>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
-      "size": 0,
+      "size": 1048576,
       "type": "usage.update",
-      "used": 28539
+      "used": 14603
+    },
+    {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 14603
     },
     {
       "backgroundPending": false,
@@ -273,15 +303,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
+            "cachedInputTokens": 12015,
             "calls": 2,
-            "inputTokens": 28539,
-            "outputTokens": 284
+            "inputTokens": 28516,
+            "outputTokens": 463
           }
         ],
-        "contextUsed": 28539,
-        "inputTokens": 28539,
-        "outputTokens": 284,
-        "totalTokens": 28823
+        "cachedInputTokens": 12015,
+        "contextMax": 1048576,
+        "contextUsed": 14603,
+        "inputTokens": 28516,
+        "outputTokens": 463,
+        "totalTokens": 28979
       }
     },
     {
@@ -293,7 +326,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=218>",
+      "text": "<text:length=285>",
       "turnId": 1
     },
     {
@@ -324,7 +357,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=10><text:length=72><text:length=89><text:length=2>",
+      "text": "<text:length=81><text:length=69><text:length=5>",
       "turnId": 1
     },
     {
@@ -340,15 +373,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
+            "cachedInputTokens": 12015,
             "calls": 2,
-            "inputTokens": 28539,
-            "outputTokens": 284
+            "inputTokens": 28516,
+            "outputTokens": 463
           }
         ],
-        "contextUsed": 28539,
-        "inputTokens": 28539,
-        "outputTokens": 284,
-        "totalTokens": 28823
+        "cachedInputTokens": 12015,
+        "contextMax": 1048576,
+        "contextUsed": 14603,
+        "inputTokens": 28516,
+        "outputTokens": 463,
+        "totalTokens": 28979
       }
     }
   ],
@@ -356,7 +392,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=218>",
+      "text": "<text:length=285>",
       "turnId": 1
     },
     {
@@ -383,7 +419,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=10><text:length=72><text:length=89><text:length=2>",
+      "text": "<text:length=81><text:length=69><text:length=5>",
       "turnId": 1
     },
     {
@@ -468,31 +504,40 @@
             "outcome": "selected"
           }
         }
+      },
+      {
+        "id": 5,
+        "jsonrpc": "2.0",
+        "method": "session/close",
+        "params": {
+          "sessionId": "<uuid>"
+        }
       }
     ],
     "recorded": {
       "channels": {
-        "proc:in": 21,
-        "proc:out": 6
+        "proc:in": 25,
+        "proc:out": 7
       },
       "in": {
-        "result": 5,
+        "result": 6,
         "session/request_permission": 1,
-        "session/update": 15
+        "session/update": 18
       },
       "out": {
         "initialize": 1,
         "result": 1,
+        "session/close": 1,
         "session/new": 1,
         "session/prompt": 1,
         "session/set_config_option": 1,
         "session/set_model": 1
       },
-      "total": 27
+      "total": 32
     },
     "replayed": {
-      "frames": 21,
-      "inbound": 6,
+      "frames": 25,
+      "inbound": 7,
       "unmatched": []
     }
   }

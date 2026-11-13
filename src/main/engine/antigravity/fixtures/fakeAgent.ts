@@ -64,6 +64,8 @@ export interface FakeAgentBehavior {
   replayOnLoad?: boolean;
   /** 模拟未提供 mode 配置的旧版/降级 ACP 会话。 */
   omitMode?: boolean;
+  /** 模拟 agy 1.5.8 在模型或思考档变化后推送上下文水位与可选费用。 */
+  usageOnConfigChange?: { used: number; size: number; cost?: { amount: number; currency: string } };
 }
 
 /** 生成 fake ACP agent 的脚本文本（每个请求追加到 `logPath` 供测试核对 wire 面）。 */
@@ -81,6 +83,7 @@ export function fakeAgentSource(logPath: string, behavior: FakeAgentBehavior): s
 const fs = require('node:fs');
 const logPath = ${JSON.stringify(logPath)};
 const state = ${JSON.stringify(state)};
+const usageOnConfigChange = ${JSON.stringify(behavior.usageOnConfigChange)};
 let buffer = '';
 let promptCount = 0;
 let lastPromptId = 0;
@@ -106,6 +109,13 @@ process.stdin.on('data', (chunk) => {
       update({ sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'compact', description: 'Compact now' }, { name: 'goal', description: 'Run a goal' }] });
       continue;
     }
+    if (message.method === 'session/resume') {
+      ${behavior.loadError
+        ? `send({ jsonrpc: '2.0', id: message.id, error: { code: -32001, message: ${JSON.stringify(typeof behavior.loadError === 'string' ? behavior.loadError : 'conversation not found')} } });`
+        : `result(message.id, state);`}
+      continue;
+    }
+    if (message.method === 'session/list') { result(message.id, { sessions: [state] }); continue; }
     if (message.method === 'session/load') {
       ${behavior.loadError
         ? `send({ jsonrpc: '2.0', id: message.id, error: { code: -32001, message: ${JSON.stringify(typeof behavior.loadError === 'string' ? behavior.loadError : 'conversation not found')} } });`
@@ -114,9 +124,14 @@ process.stdin.on('data', (chunk) => {
           : `result(message.id, state);`}
       continue;
     }
-    if (message.method === 'session/set_model') { result(message.id, {}); continue; }
+    if (message.method === 'session/set_model') {
+      if (usageOnConfigChange) update({ sessionUpdate: 'usage_update', ...usageOnConfigChange });
+      result(message.id, {});
+      continue;
+    }
     if (message.method === 'session/set_config_option') {
       for (const option of state.configOptions) if (option.id === message.params.configId) option.currentValue = message.params.value;
+      if (message.params.configId === 'thought_level' && usageOnConfigChange) update({ sessionUpdate: 'usage_update', ...usageOnConfigChange });
       result(message.id, { configOptions: state.configOptions });
       continue;
     }

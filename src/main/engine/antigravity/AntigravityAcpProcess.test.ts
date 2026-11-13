@@ -86,13 +86,19 @@ describe('AntigravityAcpProcess + probeAntigravityAcp', () => {
       if (message.method === 'session/new') {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { sessionId: 'session-1' } }) + '\\n');
       }
+      if (message.method === 'session/list') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { sessions: [{ sessionId: 'session-1', cwd: process.cwd(), title: 'Probe' }] } }) + '\\n');
+      }
       if (message.method === 'session/close') {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: {} }) + '\\n');
       }
     `);
     const result = await probeAntigravityAcp({ cwd: fake.dir, resolveSpawn: fake.resolveSpawn });
     expect(result.status).toBe('session-created');
-    if (result.status === 'session-created') expect(result.session.sessionId).toBe('session-1');
+    if (result.status === 'session-created') {
+      expect(result.session.sessionId).toBe('session-1');
+      expect(result.sessions).toEqual([{ sessionId: 'session-1', cwd: fake.dir, title: 'Probe' }]);
+    }
   });
 
   it('只探测 initialize 时不创建会话', async () => {
@@ -122,6 +128,9 @@ describe('AntigravityAcpProcess + probeAntigravityAcp', () => {
     const fake = fixture(`${respondInitialize}
       if (message.method === 'session/new') {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { sessionId: 'session-1' } }) + '\\n');
+      }
+      if (message.method === 'session/list') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { sessions: [] } }) + '\\n');
       }
       if (message.method === 'session/close') {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'close rejected' } }) + '\\n');

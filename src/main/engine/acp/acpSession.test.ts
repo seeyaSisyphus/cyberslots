@@ -125,4 +125,14 @@ describe('acpSession：session/update 分发骨架', () => {
     expect(h.onUnknown).toHaveBeenNthCalledWith(1, 'brand_new_kind', { sessionUpdate: 'brand_new_kind' });
     expect(h.onUnknown).toHaveBeenNthCalledWith(2, undefined, {});
   });
+
+  it('user_message_chunk 可选 onUserText：非空文本才回调，不影响 onAgentText', () => {
+    const onUserText = vi.fn();
+    const h = handlers({ onUserText });
+    dispatchAcpSessionUpdate({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'system message' } }, h);
+    dispatchAcpSessionUpdate({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '' } }, h);
+    expect(onUserText).toHaveBeenCalledWith('system message');
+    expect(onUserText).toHaveBeenCalledTimes(1);
+    expect(h.onAgentText).not.toHaveBeenCalled();
+  });
 });

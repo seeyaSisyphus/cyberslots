@@ -67,9 +67,9 @@ function thinkingOf(options: SessionConfigOption[]): { efforts: string[]; defaul
   };
 }
 
-/** 模型名去掉尾部「(Low/Medium/High)」——深度由独立选择器承载，不再写进名字。 */
+/** 模型名去掉尾部思考档——深度由独立选择器承载，不再写进名字。 */
 function modelNameWithoutEffort(name: string): string {
-  return name.replace(/\s*\((?:low|medium|high)\)\s*$/i, '').trim() || name;
+  return name.replace(/\s*\((?:low|medium|high|xhigh)\)\s*$/i, '').trim() || name;
 }
 
 /** configOptions.model 的 canonical 选项（ACP 权威模型身份）。 */

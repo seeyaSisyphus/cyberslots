@@ -13,9 +13,8 @@ import type { ToolCallContent } from '@shared/types';
 
 import type { ToolCardState } from '../lifecycle/toolCardRegistry';
 import type { ToolCardFrame } from '../toolCard';
-import { antigravityArg } from './antigravityAcp';
+import { acpSubagentConversationIds, acpSubagentIsDetached, acpSwarmWorkerAction, antigravityArg } from './antigravityAcp';
 import { elicitationValue, type ElicitationForm } from './antigravityElicitation';
-import { isRecord } from './antigravityProtocol';
 
 /** ToolCardState → 帧：undefined 字段一律省略（下游按 key 存在与否判更新）。 */
 export function toolCardFrameOf(state: ToolCardState, turnId: number): ToolCardFrame {
@@ -32,22 +31,26 @@ export function toolCardFrameOf(state: ToolCardState, turnId: number): ToolCardF
 }
 
 /**
- * 子代理视图：agentType 来自 rawInput（三种键名，agy 各版本不同），childId 来自
- * rawOutput（`conversation_id` / `conversationId`）。
- * 只有在**进行中/待启动**时带 `ids` —— 终态不再需要订阅目标，带上去反而让下游以为可跳转。
+ * 子代理视图：agentType 来自 rawInput，子会话 id 同时从结构化 rawOutput 与
+ * agy 的回执正文提取。`ids` 只供运行中取消；`transcriptIds` 保留全部历史寻址键，
+ * 因而终态合并不再把开卡时的空 ids 当成「没有子会话」。
  */
 export function subagentViewOf(
   rawInput: Record<string, unknown> | undefined,
   update: Record<string, unknown>,
   status: string | undefined,
 ): NonNullable<ToolCallContent['subagent']> | undefined {
+  if (acpSwarmWorkerAction(update, rawInput)) {
+    return { agentType: 'swarm-worker', ...(status === 'in_progress' || status === 'pending' ? { ids: [] } : {}) };
+  }
   const agentType = antigravityArg(rawInput, 'subagent_type', 'type_name', 'role');
-  const output = isRecord(update.rawOutput) ? update.rawOutput : undefined;
-  const childId = antigravityArg(output, 'conversation_id', 'conversationId');
-  if (!agentType && !childId) return undefined;
+  const childIds = acpSubagentConversationIds(update);
+  const detached = acpSubagentIsDetached(update, rawInput, status);
+  if (!agentType && childIds.length === 0) return undefined;
   return {
     ...(agentType ? { agentType } : {}),
-    ...(status === 'in_progress' || status === 'pending' ? { ids: childId ? [childId] : [] } : {}),
+    ...(childIds.length > 0 ? { transcriptIds: childIds } : {}),
+    ...(status === 'in_progress' || status === 'pending' ? { ids: detached ? [] : childIds } : {}),
   };
 }
 

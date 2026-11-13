@@ -859,11 +859,11 @@ describe('conformance · 子代理卡字段（后台 / 跟踪能力）', () => {
     await done.dispose();
   });
 
-  it('★ 声明 native 的引擎必须都在本面覆盖（bgTracking：dsh）', () => {
-    // dsh 的 `mode:'unknown'` 子代理无已知终态通道 → 如实标 detached（本包 dsh 锚点已覆盖）。
-    // omp 有真终态通道 → 缺省即 live（**不打** detached 标），故不进 bgTracking 名单。
-    expect(nativesOf('bgTracking')).toEqual(['dsh']);
-    expect(nativesOf('background')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh']);
+  it('★ 声明 native 的引擎必须都在本面覆盖（bgTracking：agy + dsh）', () => {
+    // agy 的 invoke_subagent 由子会话通知结算，swarm/无法绑定才 detached；
+    // dsh 的 `mode:'unknown'` 子代理同理。omp 有真终态通道，缺省即 live。
+    expect(nativesOf('bgTracking')).toEqual(['dsh', 'antigravity']);
+    expect(nativesOf('background')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'antigravity']);
   });
 
   it('★ 变异自检：给无终态通道的卡打 background 必须判红', () => {
@@ -1122,6 +1122,34 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
       expect((c.subagent as Json).model).toBeUndefined();
       expect((c.subagent as Json).name).toBeUndefined();
       cover('antigravity.taskPrompt', 'antigravity.resultText', 'antigravity.agentType');
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('antigravity.subagentCardFields：异步 invoke_subagent 后台生命周期', async () => {
+    const id = 'b411d8e7-3b91-4cf0-a7ff-e0eb31dac841';
+    const h = createAntigravityHarness({
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'task-async', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: '审计 Antigravity', Role: 'Track 1 Antigravity Auditor', TypeName: 'code-auditor' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'task-async', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${id}"\\n}' } }] });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    try {
+      await h.adapter.start();
+      await h.adapter.prompt('派一个子代理');
+      const card = cards(h.events).at(-1)!;
+      expect(card.title).toBe('Track 1 Antigravity Auditor');
+      const c = card.content;
+      expect(card.status).toBe('in_progress');
+      expect(c.taskPrompt).toBe('审计 Antigravity');
+      expect(c.receipt).toBeUndefined();
+      expect(c.bgTracking).toBe('live');
+      expect(c.background).toBe(true);
+      expect((c.subagent as Json).transcriptIds).toEqual([id]);
+      expect(c.text).toContain('Created the following subagent');
+      cover('antigravity.bgTracking', 'antigravity.background');
     } finally {
       await h.cleanup();
     }

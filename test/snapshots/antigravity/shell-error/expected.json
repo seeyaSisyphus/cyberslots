@@ -22,6 +22,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -53,6 +55,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -101,6 +105,8 @@
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -128,18 +134,12 @@
       "current": "default",
       "planMode": false,
       "type": "modes.update"
-    },
-    {
-      "count": 22,
-      "type": "commands.update"
-    },
-    {
-      "count": 22,
-      "type": "commands.update"
     },
     {
       "available": [
         "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -167,6 +167,19 @@
       "current": "default",
       "planMode": false,
       "type": "modes.update"
+    },
+    {
+      "count": 22,
+      "type": "commands.update"
+    },
+    {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 0
+    },
+    {
+      "count": 22,
+      "type": "commands.update"
     },
     {
       "count": 22,
@@ -177,6 +190,11 @@
         "title": "<text:length=23>"
       },
       "type": "session.meta"
+    },
+    {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 14240
     },
     {
       "command": "<text:length=44>",
@@ -233,6 +251,7 @@
     },
     {
       "command": "<text:length=44>",
+      "exitCode": 1,
       "status": "completed",
       "text": "<text:length=181>",
       "toolKind": "execute",
@@ -241,14 +260,19 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=54><text:length=77><text:length=13>",
+      "text": "<text:length=54><text:length=83><text:length=11>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
-      "size": 0,
+      "size": 1048576,
       "type": "usage.update",
-      "used": 28582
+      "used": 14450
+    },
+    {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 14450
     },
     {
       "backgroundPending": false,
@@ -261,15 +285,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
+            "cachedInputTokens": 12037,
             "calls": 2,
-            "inputTokens": 28582,
-            "outputTokens": 276
+            "inputTokens": 28434,
+            "outputTokens": 256
           }
         ],
-        "contextUsed": 28582,
-        "inputTokens": 28582,
-        "outputTokens": 276,
-        "totalTokens": 28858
+        "cachedInputTokens": 12037,
+        "contextMax": 1048576,
+        "contextUsed": 14450,
+        "inputTokens": 28434,
+        "outputTokens": 256,
+        "totalTokens": 28690
       }
     },
     {
@@ -280,6 +307,7 @@
   "messages": [
     {
       "command": "<text:length=44>",
+      "exitCode": 1,
       "kind": "tool_call",
       "status": "completed",
       "text": "<text:length=181>",
@@ -299,7 +327,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=54><text:length=77><text:length=13>",
+      "text": "<text:length=54><text:length=83><text:length=11>",
       "turnId": 1
     },
     {
@@ -315,15 +343,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
+            "cachedInputTokens": 12037,
             "calls": 2,
-            "inputTokens": 28582,
-            "outputTokens": 276
+            "inputTokens": 28434,
+            "outputTokens": 256
           }
         ],
-        "contextUsed": 28582,
-        "inputTokens": 28582,
-        "outputTokens": 276,
-        "totalTokens": 28858
+        "cachedInputTokens": 12037,
+        "contextMax": 1048576,
+        "contextUsed": 14450,
+        "inputTokens": 28434,
+        "outputTokens": 256,
+        "totalTokens": 28690
       }
     }
   ],
@@ -331,6 +362,7 @@
     {
       "command": "<text:length=44>",
       "detail": "<text:length=181>",
+      "exitCode": 1,
       "kind": "tool_call",
       "status": "completed",
       "toolKind": "execute",
@@ -349,7 +381,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=54><text:length=77><text:length=13>",
+      "text": "<text:length=54><text:length=83><text:length=11>",
       "turnId": 1
     },
     {
@@ -434,31 +466,40 @@
             "outcome": "selected"
           }
         }
+      },
+      {
+        "id": 5,
+        "jsonrpc": "2.0",
+        "method": "session/close",
+        "params": {
+          "sessionId": "<uuid>"
+        }
       }
     ],
     "recorded": {
       "channels": {
-        "proc:in": 20,
-        "proc:out": 6
+        "proc:in": 24,
+        "proc:out": 7
       },
       "in": {
-        "result": 5,
+        "result": 6,
         "session/request_permission": 1,
-        "session/update": 14
+        "session/update": 17
       },
       "out": {
         "initialize": 1,
         "result": 1,
+        "session/close": 1,
         "session/new": 1,
         "session/prompt": 1,
         "session/set_config_option": 1,
         "session/set_model": 1
       },
-      "total": 26
+      "total": 31
     },
     "replayed": {
-      "frames": 20,
-      "inbound": 6,
+      "frames": 24,
+      "inbound": 7,
       "unmatched": []
     }
   }

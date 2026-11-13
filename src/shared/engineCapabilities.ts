@@ -1364,8 +1364,8 @@ export const ENGINE_CAPABILITIES = {
       '双端隐藏压缩入口，等待官方 ACP 提供完整压缩能力后再接',
     ),
     swarm: U(
-      'agy ACP 没有会话级 swarm 模式位（initialize/session/new 无该配置项），多代理由工具按需派发',
-      '桌面不渲染 ⚡ Swarm 控件',
+      'agy ACP 没有会话级 swarm 模式位（initialize/session/new 无该配置项）；原生 /swarm 的 action=add 只投影 swarm-worker 子代理卡，没有 Roster/Posts 事件流',
+      '桌面不渲染 ⚡ Swarm 控件与虚构 board；成员复用子代理卡',
     ),
     tower: U(
       'agy ACP 没有控制塔/mission/worktree 成员台账方法，无法投影塔状态',
@@ -1416,9 +1416,10 @@ export const ENGINE_CAPABILITIES = {
     askUserForm: N('test/conformance/capability.anchors.test.ts', 'antigravity.askUserForm：ACP elicitation 逐问出 permission.request 卡'),
     askUserFreeText: N('test/conformance/capability.anchors.test.ts', 'antigravity.askUserFreeText：note 原文按表单字段回喂 elicitation content'),
     planStream: N('test/conformance/capability.anchors.test.ts', 'antigravity.planStream：ACP plan 与 ExitPlanMode 归一为 plan.update/plan.document'),
-    backgroundLedger: U(
-      'agy ACP 没有 task_started/task_notification/background_tasks 生命周期事件族，无法维护可靠后台台账',
-      '后台计数恒 0（UI 不显示后台态），回合边界即结束',
+    backgroundLedger: N(
+      'src/main/engine/antigravity/AntigravityAdapter.continuation.test.ts',
+      'user_message_chunk 触发自起接续并清理后台账',
+      'invoke_subagent 回执中的 conversationId 登记 alive，send_message 后 settle 并进入 pending；父 ACP 在子代理工作期间不被 idle-sweep 回收。',
     ),
     turnEnvelope: N('test/conformance/capability.anchors.test.ts', 'antigravity.turnEnvelope：prompt 结束后 agy 被后台任务唤醒的自起内容帧接管为合成回合，静默收尾 background/task'),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'antigravity.usageMetering：PromptResponse.usage 归一为 turn.ended 用量'),
@@ -1846,25 +1847,27 @@ export const SUBAGENT_CARD_FIELDS = {
       'invoke_subagent 的真实派发入参经 captureTaskPrompt 归一，不用展示摘要代替任务书。',
     ),
     transcript: U(
-      'agy ACP 没有 parent_tool_use_id 或子代理转录帧，拿不到子代理内部过程流',
-      '子代理卡不渲染过程流区（展开只看到任务书与结果）',
+      'agy ACP 父流没有 parent_tool_use_id 或子代理转录帧，拿不到子代理内部过程流',
+      '子代理卡不伪造过程流；展开只展示任务书与协议实际提供的结果或回执说明',
     ),
     resultText: N(
       'test/conformance/capability.subagentCard.test.ts',
       'antigravity.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）',
-      'tool_call_update 的 content/rawOutput 是子代理结果正文，不把派发回执当结果。',
+      '非回执的 tool_call_update content/rawOutput 才是子代理结果正文；Created the following subagent 回执只标 receipt，不冒充结果。',
     ),
     stats: U(
       'agy ACP 没有逐子代理 token/时长/工具次数元数据，不能把主会话累计拆成虚假的子代理统计',
       '子代理卡不显示 stats 微标（statsMissing 缺省即不渲染）',
     ),
-    background: U(
-      'agy ACP 没有跨回合后台子代理终态事件，无法确认子代理是否在父回合后继续运行',
-      '子代理卡不显示后台徽标',
+    background: N(
+      'test/conformance/capability.subagentCard.test.ts',
+      'antigravity.subagentCardFields：异步 invoke_subagent 后台生命周期',
+      'invoke_subagent 的 ACP completed 只代表派发回执；卡片保持 background + in_progress，子会话 SYSTEM_MESSAGE 到达后才收卡并覆盖真实结果。',
     ),
-    bgTracking: U(
-      'agy ACP 只有子代理结果帧，没有跨回合持续跟踪通道；本端不伪造 live 终态',
-      '子代理卡不伪造持续跟踪状态，终态只认引擎结果帧',
+    bgTracking: N(
+      'test/conformance/capability.subagentCard.test.ts',
+      'antigravity.subagentCardFields：异步 invoke_subagent 后台生命周期',
+      '可跟踪的 invoke_subagent 打 bgTracking=live；只有无终态通道的 swarm 或原生关联证据超时缺失时才打 detached，不再把空回执当作任务完成。',
     ),
     agentType: N(
       'test/conformance/capability.subagentCard.test.ts',

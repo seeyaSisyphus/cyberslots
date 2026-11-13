@@ -46,7 +46,14 @@ const EXACT_READ_TOOL = new RegExp(`^(?:${READ_TOOL.source})$`);
  *  `CommandLine` 是命令的硬证据，压过 kind 的缺省/other。`title` 只允许**恰好
  *  等于**已知工具名时兜底 —— 命令原文里出现 `subagent` / `write_to_file` 是内容，
  *  不是工具身份（2026-11-09 误判回归）。 */
-export function acpToolKind(kind: unknown, rawInput?: Record<string, unknown>, title?: string): string {
+export function acpSwarmWorkerAction(update: Record<string, unknown>, rawInput?: Record<string, unknown>): boolean {
+  if (antigravityArg(rawInput, 'action')?.toLowerCase() !== 'add') return false;
+  if (str(update.name)?.toLowerCase() === 'swarm') return true;
+  return antigravityArg(rawInput, 'brief') !== undefined && antigravityArg(rawInput, 'name') !== undefined;
+}
+
+export function acpToolKind(kind: unknown, rawInput?: Record<string, unknown>, title?: string, updateName?: string): string {
+  if (acpSwarmWorkerAction({ name: updateName }, rawInput)) return 'task';
   const name = antigravityArg(rawInput, 'name');
   const toolName = antigravityArg(rawInput, 'toolName');
   if (name && SUBAGENT_TOOL.test(name.toLowerCase())) return 'task';
@@ -92,38 +99,127 @@ function rawOutputText(rawOutput: unknown): string | undefined {
   return str(rawOutput.output) ?? str(rawOutput.text) ?? str(rawOutput.error);
 }
 
-export function acpToolContent(
-  update: Record<string, unknown>,
-  rawInput: Record<string, unknown> | undefined,
-): Parameters<typeof import('../toolCard').buildToolContent>[0] {
-  const out: Parameters<typeof import('../toolCard').buildToolContent>[0] = {};
-  const toolKind = acpToolKind(update.kind, rawInput, str(update.title));
+/** ACP 内容块与 rawOutput 的合并正文。回执识别与卡片正文必须读同一份文本，
+ * 否则会出现「卡上有回执、状态机却没看见」的半接线。 */
+export function acpToolOutputText(update: Record<string, unknown>): string | undefined {
   const texts: string[] = [];
   const content = Array.isArray(update.content) ? update.content as AcpToolCallContent[] : [];
   for (const item of content) {
-    if (!isRecord(item)) continue;
-    if (item.type === 'content') {
-      const text = acpText(item.content);
-      if (text) texts.push(text);
-    } else if (item.type === 'diff') {
-      const path = str(item.path);
-      if (path) {
-        out.diff = {
-          path,
-          ...(str(item.oldText) !== undefined ? { oldText: str(item.oldText) } : {}),
-          ...(str(item.newText) !== undefined ? { newText: str(item.newText) } : {}),
-        };
-      }
-    }
+    if (!isRecord(item) || item.type !== 'content') continue;
+    const text = acpText(item.content);
+    if (text) texts.push(text);
   }
   const output = rawOutputText(update.rawOutput);
   if (output && !texts.includes(output)) texts.push(output);
-  if (texts.length) out.text = texts.join('\n');
+  return texts.length ? texts.join('\n') : undefined;
+}
+
+/** 角色名是用户/模型给这次派发的人写身份；TypeName 往往是 self/code-auditor
+ * 这类技术类型。卡片标题优先取 Role，再回退到协议的角色字段与原始标题。 */
+export function acpSubagentTitle(
+  rawInput: Record<string, unknown> | undefined,
+  fallback: string,
+  toolKind: string,
+): string {
+  const role = toolKind === 'task'
+    ? antigravityArg(rawInput, 'role', 'subagent_type', 'type_name')
+    : undefined;
+  const title = role?.split(/\r?\n/, 1)[0]?.trim();
+  return title || fallback;
+}
+
+const CONVERSATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const CONVERSATION_TEXT_RE = /["']?conversation(?:_id|Id)["']?\s*[:=]\s*["']([0-9a-f-]{36})["']/gi;
+const DISPATCH_RECEIPT_RE = /(?:^|\n)Created the following subagents?:|The subagents? will send you a message/i;
+
+function collectConversationIds(value: unknown, out: Set<string>): void {
+  if (Array.isArray(value)) {
+    for (const item of value) collectConversationIds(item, out);
+    return;
+  }
+  if (!isRecord(value)) return;
+  for (const [key, child] of Object.entries(value)) {
+    if (/^conversation_?id$/i.test(key)) {
+      const id = str(child);
+      // 结构字段由引擎明确命名为 conversationId，兼容测试/旧版本的非 UUID id；
+      // 正文回执仍只认 UUID，避免把普通文本里的同名字段误认领成子会话。
+      if (id && id.length <= 128 && !/\s/.test(id)) out.add(id);
+    } else {
+      collectConversationIds(child, out);
+    }
+  }
+}
+
+/** 子会话 id 只从工具输出认领，绝不从任务书或父会话 id 猜测。 */
+export function acpSubagentConversationIds(update: Record<string, unknown>): string[] {
+  const out = new Set<string>();
+  collectConversationIds(update.rawOutput, out);
+  const text = acpToolOutputText(update);
+  if (text) {
+    for (const match of text.matchAll(CONVERSATION_TEXT_RE)) {
+      const id = match[1];
+      if (id && CONVERSATION_ID_RE.test(id)) out.add(id);
+    }
+  }
+  return [...out];
+}
+
+export function isInvokeSubagent(rawInput: Record<string, unknown> | undefined, update: Record<string, unknown>): boolean {
+  const name = antigravityArg(rawInput, 'name', 'toolName');
+  if (name && /(?:invoke|start)_subagent/i.test(name)) return true;
+  // title 只是兜底：必须恰好等于工具名。命令原文/标题里出现 `invoke_subagent`
+  // 子串是内容，不是工具身份（普通命令不得被认成子代理）。
+  const title = str(update.title)?.trim().toLowerCase();
+  if (title && EXACT_SUBAGENT_TOOL.test(title)) return true;
+  return Boolean(antigravityArg(rawInput, 'TypeName') && antigravityArg(rawInput, 'Prompt'));
+}
+
+/**
+ * 识别 agy 的异步子代理派发。ACP 的 completed 可能只表示派发回执已返回；
+ * 子会话的 SYSTEM_MESSAGE 才承载真实结果。原生转录也可补齐空回执的子会话 id。
+ * 这个旧函数名用于「不暴露不可实现的取消 id」，并不意味着卡片必须 detached：
+ * invoke_subagent 走可结算的 background；只有无终态通道的 swarm 才用 detached。
+ */
+export function acpSubagentIsDetached(
+  update: Record<string, unknown>,
+  rawInput: Record<string, unknown> | undefined,
+  status: string | undefined,
+): boolean {
+  if (acpSwarmWorkerAction(update, rawInput)) return true;
+  if (!isInvokeSubagent(rawInput, update)) return false;
+  const text = acpToolOutputText(update);
+  if (text && DISPATCH_RECEIPT_RE.test(text)) return true;
+  if (acpSubagentConversationIds(update).length > 0) return true;
+  return status === 'completed' && !text;
+}
+
+export function acpToolContent(
+  update: Record<string, unknown>,
+  rawInput: Record<string, unknown> | undefined,
+  updateName?: string,
+): Parameters<typeof import('../toolCard').buildToolContent>[0] {
+  const out: Parameters<typeof import('../toolCard').buildToolContent>[0] = {};
+  const toolKind = acpToolKind(update.kind, rawInput, str(update.title), updateName);
+  const content = Array.isArray(update.content) ? update.content as AcpToolCallContent[] : [];
+  for (const item of content) {
+    if (!isRecord(item) || item.type !== 'diff') continue;
+    const path = str(item.path);
+    if (path) {
+      out.diff = {
+        path,
+        ...(str(item.oldText) !== undefined ? { oldText: str(item.oldText) } : {}),
+        ...(str(item.newText) !== undefined ? { newText: str(item.newText) } : {}),
+      };
+    }
+  }
+  const output = acpToolOutputText(update);
+  if (output) out.text = output;
 
   const input = rawInput ?? {};
   const command = antigravityArg(input, 'CommandLine', 'command');
   if (command) out.command = command;
-  const exitCode = num(input.exitCode) ?? num(isRecord(update.rawOutput) ? update.rawOutput.exitCode : undefined);
+  const rawOutput = isRecord(update.rawOutput) ? update.rawOutput : undefined;
+  const exitCode = num(input.exitCode) ?? num(rawOutput?.exitCode) ?? num(rawOutput?.exit_code);
   if (exitCode !== undefined) out.exitCode = exitCode;
   if (typeof input.content === 'string' && !('old_string' in input)) out.changeKind = 'add';
   else if ('old_string' in input || 'new_string' in input || 'oldText' in input) out.changeKind = 'modify';
@@ -131,7 +227,7 @@ export function acpToolContent(
   // 任务书只在**确认是子代理卡**时捕获：普通命令的 `description` 是命令说明，
   // 不是派发任务书（把它当子代理证据会让命令卡永久逃过历史收敛）。
   if (toolKind === 'task') {
-    const task = captureTaskPrompt(antigravityArg(input, 'prompt', 'task', 'objective', 'description'));
+    const task = captureTaskPrompt(antigravityArg(input, 'prompt', 'task', 'objective', 'description', 'brief'));
     if (task) {
       out.taskPrompt = task.taskPrompt;
       out.taskPromptTruncated = task.taskPromptTruncated;

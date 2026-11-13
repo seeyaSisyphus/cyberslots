@@ -68,6 +68,21 @@ describe('antigravityCanonicalModelId', () => {
     expect(antigravityEffortFromModelId('gpt-oss-120b-medium', variants)).toBeUndefined();
   });
 
+  it('agy 1.5.8 的 XHigh variant 同样归一并还原思考档', () => {
+    const variants = [
+      'gemini-4-hydrogen-low',
+      'gemini-4-hydrogen-medium',
+      'gemini-4-hydrogen-high',
+      'gemini-4-hydrogen-xhigh',
+      'gpt-oss-120b-medium',
+    ];
+    for (const id of variants.slice(0, 4)) {
+      expect(antigravityCanonicalModelId(id, variants)).toBe('gemini-4-hydrogen');
+    }
+    expect(antigravityEffortFromModelId('gemini-4-hydrogen-xhigh', variants)).toBe('xhigh');
+    expect(antigravityCanonicalModelId('gpt-oss-120b-medium', variants)).toBe('gpt-oss-120b-medium');
+  });
+
   it('★ 单个 variant、无同族档位时不得凭空剥后缀', () => {
     const singles = ['gpt-oss-120b-medium', 'unknown-model-low'];
     expect(antigravityCanonicalModelId('gpt-oss-120b-medium', singles)).toBe('gpt-oss-120b-medium');
