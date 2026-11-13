@@ -117,6 +117,12 @@ import type { SessionManager } from '../engine/SessionManager';
 import { RemoteQueueAckTimeoutError } from '../engine/session/remoteQueueAckTracker';
 import { sharesWorktree, WorktreeError, worktreeService } from '../worktree/WorktreeService';
 import { buildCommitPrompt, buildConflictResolutionPrompt } from '@shared/worktreeMergePrompt';
+import { handleSessionMarkRead, handleSessionResumeInterrupted } from './rpcSessionInterrupted';
+
+const META_FLAG_OPS = {
+  pinned: { fn: 'setPinned', on: 'session pinned via remote', off: 'session unpinned via remote' },
+  locked: { fn: 'setLocked', on: 'session locked via remote', off: 'session unlocked via remote' },
+} as const;
 import type { RaceManager } from '../race/RaceManager';
 import { isRaceActive, RACER_ROLES, RACE_ROLES, type RaceAdoptStrategy, type RaceCreateRequest, type RaceGroup, type RacePreJudgeMode, type RaceRole, type RaceRoleConfig, type RacerRole } from '@shared/race';
 import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
@@ -1319,15 +1325,26 @@ export class RpcHandler {
       case 'session.warmUp':
         return this.sessionWarmUp(params, ctx);
       case 'session.markRead':
-        return this.sessionMarkRead(params);
+        return handleSessionMarkRead(params, {
+          sessions: this.deps.sessions,
+          notifications: this.deps.notifications,
+          requireSession: (id) => requireRemoteSession(this.deps.sessions, id),
+        });
+      case 'session.resumeInterrupted':
+        return handleSessionResumeInterrupted(params, {
+          msgLang: () => this.msgLang(),
+          requireSession: (id) => requireRemoteSession(this.deps.sessions, id),
+          parseNonce: (raw) => str(raw, 'nonce', 64),
+          sendPrompt: (meta, text, nonce) => this.sessionSend({ sessionId: meta.id, text, nonce }, ctx),
+        });
       case 'session.setArchived':
         return this.sessionSetArchived(params);
       case 'session.delete':
         return this.sessionDelete(params);
       case 'session.setPinned':
-        return this.sessionSetPinned(params);
+        return this.sessionToggleFlag(params, 'pinned');
       case 'session.setLocked':
-        return this.sessionSetLocked(params);
+        return this.sessionToggleFlag(params, 'locked');
       case 'session.rename':
         return this.sessionRename(params);
       case 'session.setModel':
@@ -3649,15 +3666,6 @@ export class RpcHandler {
     return { propagated: r.propagated, ...(r.warning ? { warning: r.warning } : {}) };
   }
 
-  private sessionMarkRead(params: Record<string, unknown>): Record<string, never> {
-    const sessions = this.deps.sessions;
-    const meta = requireRemoteSession(sessions, params.sessionId);
-    sessions.markRead(meta.id); // closed 会话可用（只读语义）
-    // 手机从对话页查看 = 该会话关联通知在源头上已读，回显到通知 tab。
-    this.deps.notifications.markReadForSession(meta.id);
-    return {};
-  }
-
   /** session.setArchived — 手机端左滑归档与撤销还原。
    *  archived=true 时 busy 拦截同桌面 chatStore.archiveSession 口径：starting/running、
    *  发送在途（dispatching/undoing）、宿主名下有进行中赛马 → 4009，手机端提示后
@@ -3708,21 +3716,13 @@ export class RpcHandler {
     return {};
   }
 
-  /** session.setPinned — 手机端置顶/取消置顶（桌面 ChatView 标题菜单同款能力）。 */
-  private sessionSetPinned(params: Record<string, unknown>): Record<string, never> {
+  /** session.setPinned / session.setLocked — 手机端置顶/锁定状态切换。 */
+  private sessionToggleFlag(params: Record<string, unknown>, field: 'pinned' | 'locked'): Record<string, never> {
     const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
-    const pinned = params.pinned !== undefined ? Boolean(params.pinned) : true;
-    this.deps.sessions.setPinned(meta.id, pinned);
-    log.info(SCOPE, pinned ? 'session pinned via remote' : 'session unpinned via remote', { sessionId: meta.id });
-    return {};
-  }
-
-  /** session.setLocked — 手机端锁定/解锁对话；锁定时禁止归档。 */
-  private sessionSetLocked(params: Record<string, unknown>): Record<string, never> {
-    const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
-    const locked = params.locked !== undefined ? Boolean(params.locked) : true;
-    this.deps.sessions.setLocked(meta.id, locked);
-    log.info(SCOPE, locked ? 'session locked via remote' : 'session unlocked via remote', { sessionId: meta.id });
+    const val = params[field] !== undefined ? Boolean(params[field]) : true;
+    const cfg = META_FLAG_OPS[field];
+    this.deps.sessions[cfg.fn](meta.id, val);
+    log.info(SCOPE, val ? cfg.on : cfg.off, { sessionId: meta.id });
     return {};
   }
 

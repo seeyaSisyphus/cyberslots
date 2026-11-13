@@ -845,6 +845,27 @@
         "src/renderer/src/components/MessageList.tsx",
         "mobile/src/components/ActivityGroup.tsx"
       ]
+    },
+    "561": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/remote/rpcHandler.interrupted.test.ts",
+        "src/main/engine/SessionManager.remoteQueue.test.ts",
+        "mobile/src/components/InterruptedTasksCard.test.tsx",
+        "mobile/src/components/InterruptedResumePill.test.tsx",
+        "mobile/src/components/SessionCard.interrupted.test.tsx",
+        "mobile/src/pages/HomePage.interrupted.test.tsx",
+        "mobile/src/pages/SessionPage.interrupted.test.tsx"
+      ],
+      "owner": [
+        "src/shared/interruptedPrompt.ts",
+        "src/main/engine/session/markReadPatch.ts",
+        "src/main/remote/rpcSessionInterrupted.ts",
+        "mobile/src/store/interruptedTasks.ts",
+        "mobile/src/components/InterruptedTasksCard.tsx",
+        "mobile/src/components/InterruptedResumePill.tsx",
+        "mobile/src/pages/SessionPage.tsx"
+      ]
     }
   }
 }

@@ -24,7 +24,7 @@
 | 4.20 大模型赛马（竞争式规划工作流，DAG 编排） | [04-20-model-racing.md](04-20-model-racing.md) |
 | 4.21 引擎兼容性审计（优雅降级 + 全量记账） | [04-21-compat-audit.md](04-21-compat-audit.md) |
 | 4.22 品牌 loading 动效体系 | [04-22-brand-loading.md](04-22-brand-loading.md) |
-| 4.23 Antigravity 账号池与设置区块（**2026-11-09 随引擎重新接入恢复**，见 4.342） | [04-23-antigravity-accounts.md](04-23-antigravity-accounts.md) |
+| 4.23 Antigravity 账号池与设置区块（**2026-11-09 随引擎重新接入恢复**，含 2026-11-13 agy 1.5.8 原生会话与异步子代理生命周期，见 4.342） | [04-23-antigravity-accounts.md](04-23-antigravity-accounts.md) |
 | 4.24 顶部钉住当前提问（QuestionPin） | [04-24-question-pin.md](04-24-question-pin.md) |
 | 4.25 Antigravity 额度不足自动切号（**2026-11-09 随引擎重新接入恢复**，默认关闭、硬额度坐实后串行切换，见 4.342） | [04-25-antigravity-failover.md](04-25-antigravity-failover.md) |
 | 4.26 kimi KAP（REST+WS 单通道） | [04-26-kimi-kap.md](04-26-kimi-kap.md) |
@@ -333,3 +333,4 @@
 | 4.347 桌面 TopRails 五槽同轴网格与行壳插槽原语（左类别图标 / 右折叠箭头 / 指标列单一垂线 / 隐藏槽恒留 32px · 新增 `railRow.tsx` 原语 + 源码字面量禁令门禁 · 双端类别 chip 去死灰底改细描边，契约 542） | [04-347-desktop-rails-five-slot-grid-and-row-primitives.md](04-347-desktop-rails-five-slot-grid-and-row-primitives.md) |
 | 4.348 双端外部受管产物文档应用内只读预览与写隔离（受管目录白名单 / 敏感凭据拦截 / 相对链接兄弟重写 / 跨端 fs.resolve 与写盘隔离 · 契约 545） | [04-348-external-engine-artifact-in-app-readonly-preview.md](04-348-external-engine-artifact-in-app-readonly-preview.md) |
 | 4.349 文件变更 rail 隐藏后自动重现（编辑活动维度 + settle 三拍补拉 + 双端单一真源收敛：`useChangedFiles`/`useChangesRailState` 提取 · 关闭键带活动段 · 活动缺失按签名段兜底不闪烁复活 · 契约 49 收口） | [04-349-changes-rail-snooze-revive-and-single-source.md](04-349-changes-rail-snooze-revive-and-single-source.md) |
+| 4.350 移动端重启中断任务一键恢复（首页聚合恢复卡（会话 + 定时批量运行 + 批量恢复）· 会话卡标题行就地继续 · 会话详情输入框上方恢复行条 · 赛马条原地续跑 · 已读与 `interrupted` 解耦 · `session.resumeInterrupted` 单一提示词真源，契约 561） | [04-350-mobile-restart-interrupted-resume.md](04-350-mobile-restart-interrupted-resume.md) |

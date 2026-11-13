@@ -78,8 +78,7 @@ import { ExportSheet } from '../components/ExportSheet';
 import { VoiceInputOverlay } from '../components/VoiceInputOverlay';
 import { LiveScreenPill } from '../components/LiveScreenPill';
 import { LiveScreenOverlay } from '../components/LiveScreenOverlay';
-import MobileRaceStatusPill from '../components/RaceStatusPill';
-import { activeMobileRace } from '../components/RaceStatusPill';
+import MobileRaceStatusPill, { activeMobileRace } from '../components/RaceStatusPill';
 import WorkflowRailPill from '../components/WorkflowRailPill';
 import BackgroundRailPill, {
   BACKGROUND_RAIL_TERMINAL_GRACE_MS,
@@ -101,6 +100,8 @@ import { CHANGES_SETTLE_DELAYS_MS, resolveVisibleChanges } from '@shared/changes
 import { shadowRefusalSignature } from '@shared/shadowGitNotice';
 import { useContextOverflowView, ContextOverflowPill } from '../components/ContextOverflowPill';
 import { TowerPill, useTowerPillView } from '../components/TowerPill';
+import { InterruptedResumePill, useInterruptedResumeView } from '../components/InterruptedResumePill';
+import { useSessionReadLedger, visitSessionMarkRead } from '../store/interruptedTasks';
 import { RailChevron, RailIconSlot, RailRow, RailRowButton, RailShell, RAIL_TOP_LINE } from '../components/RailRow';
 import { anyRailSlotActive, RailStack, type RailSlot } from '../components/RailStack';
 import { RaceHorse } from '../components/RaceHorse';
@@ -2503,7 +2504,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     void loadRuntime(sessionId)
       .then((v) => setRuntime(sessionId, v))
       .catch(() => undefined);
-    void client.call('session.markRead', { sessionId }).then(refreshSessions).catch(() => undefined);
+    visitSessionMarkRead(sessionId, refreshSessions);
     void client
       .call<EngineInfo[]>('engine.listAvailable', {})
       .then(setEngines)
@@ -2571,27 +2572,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     void client.call('notification.markReadForSession', { sessionId }, 8_000).catch(() => undefined);
   }, [connState, sessionId, unreadNotifForSession]);
 
-  // ── 本机已读账 ──
-  // 桌面 unread 只反映「回合结束时桌面窗口失焦」：手机正看着会话时回合落地，
-  // 桌面照样置未读并推送 → 返回列表黄点残留。打开期间（含查看中 updatedAt
-  // 跳变）持续记 locallyRead；卸载再记一次 + 补发 markRead 清桌面标志（兜住
-  // 推送迟到）。卡片侧以 locallyRead[id] === updatedAt 判定压掉误标黄点。
-  const sessionUpdatedAt = useRemoteStore((s) => s.sessions.find((x) => x.id === sessionId)?.updatedAt);
-  useEffect(() => {
-    if (sessionUpdatedAt) useRemoteStore.getState().markLocallyRead(sessionId, sessionUpdatedAt);
-  }, [sessionId, sessionUpdatedAt]);
-  useEffect(
-    () => () => {
-      const s = useRemoteStore.getState();
-      const cur = s.sessions.find((x) => x.id === sessionId);
-      if (cur) s.markLocallyRead(sessionId, cur.updatedAt);
-      void client
-        .call('session.markRead', { sessionId })
-        .then(() => s.refreshSessions())
-        .catch(() => undefined);
-    },
-    [sessionId],
-  );
+  useSessionReadLedger(sessionId);
 
   /** 发送后的对账阶梯：落盘被桌面渲染层防抖/锁屏节流拖延时持续补拉，
    *  拉到 messageId 即停（乐观气泡已被真实消息顶替，无感切换）。 */
@@ -5033,6 +5014,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 顺序 = 本数组下标；可见性 = 每条的 active（容器空壳守卫读同一份）；
   // 分隔线由 RailStack 按「上方是否还有可见行条」推导后以 render(separator) 下发 ——
   // 调用点**禁止**再写 `separator={!!a || !!b || ...}` 的 OR 链（那是 O(n²) 的漏改面）。
+  const interruptedResume = useInterruptedResumeView(sessionId, session?.interrupted, busy || effectiveArchivedView);
   const railSlots: RailSlot[] = [
     {
       id: 'merge',
@@ -5403,6 +5385,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onOpen={() => void openChangesSheet()}
         />
       ),
+    },
+    {
+      id: 'interrupted',
+      active: !!interruptedResume,
+      render: (separator) =>
+        interruptedResume ? (
+          <InterruptedResumePill
+            sessionId={sessionId}
+            interruptedAt={interruptedResume.at}
+            separator={separator}
+          />
+        ) : null,
     },
   ];
   const railsVis = useEnterLeave(anyRailSlotActive(railSlots), 200);

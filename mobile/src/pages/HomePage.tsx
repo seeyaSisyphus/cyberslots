@@ -20,10 +20,13 @@ export { sliceSessionTreeRows, DEFAULT_TREE_LIMIT, TREE_ALL_STEP, TREE_STEP_LIMI
 import { PositionGroupHeader, StarGlyph, type GroupNewChatTarget } from '../components/PositionGroupHeader';
 import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, BranchRailWrapper, computeMobileRailProps, sortSessions, type SessionSortKey } from '../components/sessionTree';
 import { baseName, timeAgo } from '@shared/format';
-import { raceTerminalNeedsAttention } from '@shared/race';
+import { raceResumeDirectly, raceTerminalNeedsAttention } from '@shared/race';
 import { raceNoticeSignature, resolveVisibleRaceNotice } from '@shared/raceNotice';
 import { engineLabel, isKnownEngineId, type EngineId } from '@shared/types';
 import { SwipeRail } from '../components/SwipeRail';
+import { InterruptedTasksCard } from '../components/InterruptedTasksCard';
+import { HomeRaceBatchResumeChip, HomeRaceResumeChip } from '../components/HomeRaceResumeChip';
+import { selectInterruptedCronRuns, useInterruptedStoreVersion } from '../store/interruptedTasks';
 import { mobileRaceHintForSession, raceHostSignals } from '../components/RaceStatusPill';
 import { appendEmptyPositionGroups, groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
@@ -287,6 +290,8 @@ export default function HomePage(): JSX.Element {
   const dispatching = useRemoteStore((s) => s.dispatching);
   const approvals = useRemoteStore((s) => s.approvals);
   const crons = useRemoteStore((s) => s.crons);
+  const cronRuns = useRemoteStore((s) => s.cronRuns);
+  useInterruptedStoreVersion();
   // 连接建立中（首连/重连）→ 品牌 logo 播拉霸动效；已连接/掉线 → 静态 mark
   const connState = useRemoteStore((s) => s.connState);
   const connWorking = connState === 'connecting' || connState === 'reconnecting';
@@ -898,7 +903,7 @@ export default function HomePage(): JSX.Element {
   // 运行中的对话应该不受默认展示的对话数量限制：包含运行态、在途派发、后台活跃、赛马进行/待决策中
   const isSessionActive = useCallback(
     (s: SessionSummary): boolean => {
-      if (s.status === 'running' || s.status === 'awaiting') return true;
+      if (s.status === 'running' || s.status === 'awaiting' || s.interrupted) return true;
       if (Boolean(dispatching[s.id])) return true;
       if (Boolean(bgRunning?.has(s.id))) return true;
       if (races && (mobileRaceHintForSession(races, s.id) === 'running' || mobileRaceHintForSession(races, s.id) === 'awaiting')) return true;
@@ -1120,7 +1125,7 @@ export default function HomePage(): JSX.Element {
         {!sessionsLoaded ? (
             /* 连接建立中/列表未同步：等待态或 8s 恢复卡（见 ConnectionRecoveryCard） */
             <HomeConnectState />
-          ) : filtered.length === 0 && approvals.length === 0 && visibleHomeRaces.length === 0 ? (
+          ) : filtered.length === 0 && approvals.length === 0 && visibleHomeRaces.length === 0 && selectInterruptedCronRuns(cronRuns).length === 0 ? (
             <Empty text={t('noSessions')} />
           ) : (
             <>
@@ -1134,9 +1139,11 @@ export default function HomePage(): JSX.Element {
                 let awaitingCount = 0;
                 let failedCount = 0;
                 let interruptedCount = 0;
+                const resumableRaceIds: string[] = [];
                 for (const r of visibleHomeRaces) {
                   if (r.error || raceTerminalNeedsAttention(r)) failedCount += 1;
                   else if (r.interrupted) interruptedCount += 1;
+                  if (raceResumeDirectly(r)) resumableRaceIds.push(r.id);
                   if (r.awaitingDecision || r.awaitingFinalize) awaitingCount += 1;
                   if (isRaceRunning(r)) runningCount += 1;
                 }
@@ -1154,69 +1161,72 @@ export default function HomePage(): JSX.Element {
                     }}
                   >
                     <div className="flex w-full flex-col">
-                      {/* 卡片头部（点击切换展开/收起） */}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          haptics.impact('light');
-                          setRacesExpanded(!racesExpanded);
-                        }}
-                        className="flex w-full items-center justify-between gap-2.5 p-2.5 text-left transition active:opacity-90"
-                        aria-expanded={racesExpanded}
-                      >
-                        <div className="flex min-w-0 flex-1 items-center gap-2">
-                          {/* 赛马图标圆片 */}
-                          <span
-                            className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
-                              runningCount > 0 ? 'ring-1 ring-accent/35 shadow-sm' : ''
-                            }`}
-                            style={{ background: 'color-mix(in srgb, var(--accent) 16%, var(--bg-panel))' }}
-                            aria-hidden
-                          >
-                            <span className="text-[14px] leading-none select-none">🏇</span>
-                            {runningCount > 0 ? (
-                              <PlanetOrbit targetSize={28} />
-                            ) : awaitingCount > 0 ? (
-                              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-accent ring-1.5 ring-bg-panel animate-pulse" />
-                            ) : failedCount > 0 ? (
-                              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-err ring-1.5 ring-bg-panel" />
-                            ) : interruptedCount > 0 ? (
-                              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn ring-1.5 ring-bg-panel" />
-                            ) : null}
-                          </span>
-
-                          {/* 头部标题与徽标：待决策（琥珀，最高优先）> 失败（红）> 打断（琥珀） */}
-                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                            <span className="text-[12.5px] font-semibold text-ink">
-                              {t('raceHomeMultiTitle', { n: visibleHomeRaces.length })}
+                      {/* 卡片头部（点击切换展开/收起；有可直接恢复赛马时右侧并列批量恢复胶囊） */}
+                      <div className="flex w-full items-center gap-1.5 pr-2.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            haptics.impact('light');
+                            setRacesExpanded(!racesExpanded);
+                          }}
+                          className="flex min-w-0 flex-1 items-center justify-between gap-2.5 py-2.5 pl-2.5 text-left transition active:opacity-90"
+                          aria-expanded={racesExpanded}
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            {/* 赛马图标圆片 */}
+                            <span
+                              className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
+                                runningCount > 0 ? 'ring-1 ring-accent/35 shadow-sm' : ''
+                              }`}
+                              style={{ background: 'color-mix(in srgb, var(--accent) 16%, var(--bg-panel))' }}
+                              aria-hidden
+                            >
+                              <span className="text-[14px] leading-none select-none">🏇</span>
+                              {runningCount > 0 ? (
+                                <PlanetOrbit targetSize={28} />
+                              ) : awaitingCount > 0 ? (
+                                <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-accent ring-1.5 ring-bg-panel animate-pulse" />
+                              ) : failedCount > 0 ? (
+                                <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-err ring-1.5 ring-bg-panel" />
+                              ) : interruptedCount > 0 ? (
+                                <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn ring-1.5 ring-bg-panel" />
+                              ) : null}
                             </span>
-                            {awaitingCount > 0 && (
-                              <span className="rounded-md bg-warn/15 px-1.5 py-0.5 text-[10.5px] font-medium text-warn animate-pulse">
-                                {t('raceHomeMultiDecision', { n: awaitingCount })}
-                              </span>
-                            )}
-                            {awaitingCount === 0 && failedCount > 0 && (
-                              <span className="rounded-md bg-err/10 px-1.5 py-0.5 text-[10.5px] font-medium text-err">
-                                {t('raceHomeMultiAttention', { n: failedCount })}
-                              </span>
-                            )}
-                            {awaitingCount === 0 && failedCount === 0 && interruptedCount > 0 && (
-                              <span className="rounded-md bg-warn/15 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">
-                                {t('raceHomeMultiAttention', { n: interruptedCount })}
-                              </span>
-                            )}
-                          </div>
-                        </div>
 
-                        {/* 右侧展开/收起指示 */}
-                        <span className="flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-ink-faint">
-                          <span>{racesExpanded ? t('raceHomeCollapse') : t('raceHomeExpand')}</span>
-                          <ChevronDown
-                            size={13}
-                            className={`transition-transform duration-200 ${racesExpanded ? 'rotate-180' : ''}`}
-                          />
-                        </span>
-                      </button>
+                            {/* 头部标题与徽标：待决策（琥珀，最高优先）> 失败（红）> 打断（琥珀） */}
+                            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                              <span className="text-[12.5px] font-semibold text-ink">
+                                {t('raceHomeMultiTitle', { n: visibleHomeRaces.length })}
+                              </span>
+                              {awaitingCount > 0 && (
+                                <span className="rounded-md bg-warn/15 px-1.5 py-0.5 text-[10.5px] font-medium text-warn animate-pulse">
+                                  {t('raceHomeMultiDecision', { n: awaitingCount })}
+                                </span>
+                              )}
+                              {awaitingCount === 0 && failedCount > 0 && (
+                                <span className="rounded-md bg-err/10 px-1.5 py-0.5 text-[10.5px] font-medium text-err">
+                                  {t('raceHomeMultiAttention', { n: failedCount })}
+                                </span>
+                              )}
+                              {awaitingCount === 0 && failedCount === 0 && interruptedCount > 0 && (
+                                <span className="rounded-md bg-warn/15 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">
+                                  {t('raceHomeMultiAttention', { n: interruptedCount })}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* 右侧展开/收起指示 */}
+                          <span className="flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-ink-faint">
+                            <span>{racesExpanded ? t('raceHomeCollapse') : t('raceHomeExpand')}</span>
+                            <ChevronDown
+                              size={13}
+                              className={`transition-transform duration-200 ${racesExpanded ? 'rotate-180' : ''}`}
+                            />
+                          </span>
+                        </button>
+                        <HomeRaceBatchResumeChip raceIds={resumableRaceIds} />
+                      </div>
 
                       {/* 展开列表：CollapsibleGroup 0fr↔1fr 平滑动画。
                           限高内滚：一是防长列表把下方会话区顶出视口，二是
@@ -1229,44 +1239,50 @@ export default function HomePage(): JSX.Element {
                             const isBusy = isRaceRunning(r);
                             const label = stageLabelForRace(r, t);
                             return (
-                              <button
-                                key={r.id}
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  haptics.impact('light');
-                                  location.hash = `#race/${r.id}`;
-                                }}
-                                className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition active:bg-bg-hover/60"
-                              >
-                                <div className="flex min-w-0 flex-1 items-center gap-2">
-                                  {/* 单项状态指示 */}
-                                  <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-                                    {isBusy ? (
-                                      <BrandSpinner size={12} color="var(--accent)" />
-                                    ) : r.awaitingDecision || r.awaitingFinalize ? (
-                                      <span className="h-2 w-2 rounded-full bg-accent animate-pulse" />
-                                    ) : r.error || raceTerminalNeedsAttention(r) ? (
-                                      <span className="h-2 w-2 rounded-full bg-err" />
-                                    ) : r.interrupted ? (
-                                      <span className="h-2 w-2 rounded-full bg-warn" />
-                                    ) : (
-                                      <span className="h-1.5 w-1.5 rounded-full bg-line" />
-                                    )}
-                                  </span>
-                                  <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink">
-                                    {r.prompt}
-                                  </span>
-                                </div>
-                                <span
-                                  className={`flex shrink-0 items-center gap-0.5 text-[11px] font-semibold ${
-                                    r.awaitingDecision || r.awaitingFinalize ? 'text-warn' : 'text-accent'
-                                  }`}
+                              <div key={r.id} className="flex w-full items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    haptics.impact('light');
+                                    location.hash = `#race/${r.id}`;
+                                  }}
+                                  className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition active:bg-bg-hover/60"
                                 >
-                                  <span>{label}</span>
-                                  <ArrowUpRight size={11} className="opacity-75" />
-                                </span>
-                              </button>
+                                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                                    {/* 单项状态指示 */}
+                                    <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                                      {isBusy ? (
+                                        <BrandSpinner size={12} color="var(--accent)" />
+                                      ) : r.awaitingDecision || r.awaitingFinalize ? (
+                                        <span className="h-2 w-2 rounded-full bg-accent animate-pulse" />
+                                      ) : r.error || raceTerminalNeedsAttention(r) ? (
+                                        <span className="h-2 w-2 rounded-full bg-err" />
+                                      ) : r.interrupted ? (
+                                        <span className="h-2 w-2 rounded-full bg-warn" />
+                                      ) : (
+                                        <span className="h-1.5 w-1.5 rounded-full bg-line" />
+                                      )}
+                                    </span>
+                                    <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink">
+                                      {r.prompt}
+                                    </span>
+                                  </div>
+                                  <span
+                                    className={`flex shrink-0 items-center gap-0.5 text-[11px] font-semibold ${
+                                      r.awaitingDecision || r.awaitingFinalize ? 'text-warn' : 'text-accent'
+                                    }`}
+                                  >
+                                    <span>{label}</span>
+                                    <ArrowUpRight size={11} className="opacity-75" />
+                                  </span>
+                                </button>
+                                {raceResumeDirectly(r) && (
+                                  <div className="pr-1.5 shrink-0">
+                                    <HomeRaceResumeChip raceId={r.id} />
+                                  </div>
+                                )}
+                              </div>
                             );
                           })}
                         </div>
@@ -1290,47 +1306,62 @@ export default function HomePage(): JSX.Element {
                       border: '1px solid color-mix(in srgb, var(--accent) 30%, transparent)',
                     }}
                   >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      haptics.impact('light');
-                      location.hash = `#race/${homeRaceNotice.id}`;
-                    }}
-                    className="flex w-full items-center justify-between gap-2.5 p-2.5 text-left transition active:opacity-90"
-                  >
-                    <div className="flex min-w-0 flex-1 items-center gap-2">
-                      {/* 赛马图标圆片：执行态外圈行星引力星轨公转绕转 */}
-                      <span
-                        className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
-                          raceBusy ? 'ring-1 ring-accent/35 shadow-sm' : ''
-                        }`}
-                        style={{ background: 'color-mix(in srgb, var(--accent) 16%, var(--bg-panel))' }}
-                        aria-hidden
+                  {(() => {
+                    const mainBtn = (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          haptics.impact('light');
+                          location.hash = `#race/${homeRaceNotice.id}`;
+                        }}
+                        className={raceResumeDirectly(homeRaceNotice)
+                          ? 'flex min-w-0 flex-1 items-center justify-between gap-2 text-left transition active:opacity-90'
+                          : 'flex w-full items-center justify-between gap-2.5 p-2.5 text-left transition active:opacity-90'}
                       >
-                        <span className="text-[14px] leading-none select-none">🏇</span>
-                        {raceBusy ? (
-                          <PlanetOrbit targetSize={28} />
-                        ) : homeRaceNotice.error || raceTerminalNeedsAttention(homeRaceNotice) ? (
-                          <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-err ring-1.5 ring-bg-panel" />
-                        ) : homeRaceNotice.interrupted ? (
-                          <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn ring-1.5 ring-bg-panel" />
-                        ) : homeRaceNotice.awaitingDecision || homeRaceNotice.awaitingFinalize ? (
-                          <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-accent ring-1.5 ring-bg-panel animate-pulse" />
-                        ) : null}
-                      </span>
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          {/* 赛马图标圆片：执行态外圈行星引力星轨公转绕转 */}
+                          <span
+                            className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
+                              raceBusy ? 'ring-1 ring-accent/35 shadow-sm' : ''
+                            }`}
+                            style={{ background: 'color-mix(in srgb, var(--accent) 16%, var(--bg-panel))' }}
+                            aria-hidden
+                          >
+                            <span className="text-[14px] leading-none select-none">🏇</span>
+                            {raceBusy ? (
+                              <PlanetOrbit targetSize={28} />
+                            ) : homeRaceNotice.error || raceTerminalNeedsAttention(homeRaceNotice) ? (
+                              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-err ring-1.5 ring-bg-panel" />
+                            ) : homeRaceNotice.interrupted ? (
+                              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn ring-1.5 ring-bg-panel" />
+                            ) : homeRaceNotice.awaitingDecision || homeRaceNotice.awaitingFinalize ? (
+                              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-accent ring-1.5 ring-bg-panel animate-pulse" />
+                            ) : null}
+                          </span>
 
-                      {/* 赛马任务标题：居中独占主要横向视口 */}
-                      <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">
-                        {homeRaceNotice.prompt}
-                      </span>
-                    </div>
+                          {/* 赛马任务标题：居中独占主要横向视口 */}
+                          <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">
+                            {homeRaceNotice.prompt}
+                          </span>
+                        </div>
 
-                    {/* 右侧环节名：精炼呈现当前环节并保留直达箭头 */}
-                    <span className="flex shrink-0 items-center gap-0.5 text-[11.5px] font-semibold text-accent">
-                      <span>{stageLabel}</span>
-                      <ArrowUpRight size={12} className="opacity-75" />
-                    </span>
-                  </button>
+                        {/* 右侧环节名：精炼呈现当前环节并保留直达箭头 */}
+                        <span className="flex shrink-0 items-center gap-0.5 text-[11.5px] font-semibold text-accent">
+                          <span>{stageLabel}</span>
+                          <ArrowUpRight size={12} className="opacity-75" />
+                        </span>
+                      </button>
+                    );
+                    if (raceResumeDirectly(homeRaceNotice)) {
+                      return (
+                        <div className="flex w-full items-center gap-2 p-2.5">
+                          {mainBtn}
+                          <HomeRaceResumeChip raceId={homeRaceNotice.id} />
+                        </div>
+                      );
+                    }
+                    return mainBtn;
+                  })()}
                   </SwipeRail>
                 );
               })() : null}
@@ -1391,6 +1422,13 @@ export default function HomePage(): JSX.Element {
                   </div>
                 </div>
               )}
+
+              {/* 重启中断任务聚合恢复卡：汇总未归档中断会话与未完成的定时批量运行 */}
+              <InterruptedTasksCard
+                onOpenSession={(id) => {
+                  location.hash = `#session/${id}`;
+                }}
+              />
 
             {groupByProject ? (
               <div className="space-y-2">
