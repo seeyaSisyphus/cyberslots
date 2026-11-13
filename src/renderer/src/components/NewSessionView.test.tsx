@@ -83,6 +83,71 @@ describe('NewSessionView Worktree 常驻开关与一步直达', () => {
     expect(localStorage.getItem('cyberslots:new-session-worktree')).toBe('false');
   });
 
+  it('★ 契约 319③：隔离开关是与三入口卡片同轴的整行设置条（不是居中孤儿小药丸）', async () => {
+    const { container } = await mount();
+    const row = container.querySelector('[data-testid="worktree-toggle-row"]') as HTMLDivElement | null;
+    expect(row).toBeTruthy();
+    // 整行宽度 = 下方三入口卡片总宽（3 × w-40:160 + 2 × gap-3:12 = 504），且必须 w-full 撑满，
+    // 严禁退化成居中孤立的小药丸（横向尺寸与上下块悬殊 = 视觉孤儿行）。
+    expect(row!.className).toContain('w-full');
+    expect(row!.className).toContain('max-w-[504px]');
+    // 图标插槽 + 主副标题结构化排版（不是单行文字）。
+    expect(row!.querySelector('svg'), '整行必须带图标插槽').toBeTruthy();
+    const textLines = [...row!.querySelectorAll('div')].filter((d) => d.children.length === 0 && (d.textContent ?? '').trim());
+    expect(textLines.length, '必须有主标题与副标题两行').toBeGreaterThanOrEqual(2);
+    // 右侧开关在场。
+    expect(row!.querySelector('button[role="switch"], button'), '右侧必须有开关按钮').toBeTruthy();
+  });
+
+  it('★ 契约 319③：点开关本体只落一次写（开关区 stopPropagation 挡住整行的重复提交）', async () => {
+    // 关闭态起步。
+    localStorage.setItem('cyberslots:new-session-worktree', 'false');
+    const { container } = await mount();
+    const row = container.querySelector('[data-testid="worktree-toggle-row"]') as HTMLDivElement | null;
+    expect(row).toBeTruthy();
+    const knob = row!.querySelector('button') as HTMLButtonElement | null;
+    expect(knob, '必须能单独点到开关本体').toBeTruthy();
+
+    // 判据不能只看最终值：Toggle 与整行两个 handler 都算 `!worktreeOn`（同一事件里 React 不重渲染，
+    // 两次写入**同一个值**），所以「双击翻回」在状态上不可见 —— 可见的是**写了两次**。
+    // 开关区一旦漏掉 stopPropagation，整行的 onClick 会跟着再跑一遍（= 重复提交/双写）。
+    const writes: string[] = [];
+    const spy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (this: Storage, k: string, v: string) {
+      writes.push(`${k}=${v}`);
+    });
+
+    await act(async () => {
+      knob!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(writes, '点开关本体只许落一次写（整行不得跟着再提交一次）').toEqual([
+      'cyberslots:new-session-worktree=true',
+    ]);
+
+    // 点整行空白处则走整行 handler（一次写），且开关确实翻到关闭。
+    writes.length = 0;
+    await act(async () => {
+      row!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(writes).toEqual(['cyberslots:new-session-worktree=false']);
+    spy.mockRestore();
+  });
+
+  it('★ 契约 319③：关闭态保持中性面板底（不点亮金色），开启态才用 accent', async () => {
+    localStorage.setItem('cyberslots:new-session-worktree', 'false');
+    const { container } = await mount();
+    const row = container.querySelector('[data-testid="worktree-toggle-row"]') as HTMLDivElement | null;
+    expect(row!.className, '关闭态必须是中性面板底').toContain('bg-bg-panel/75');
+    expect(row!.className).toContain('border-line/70');
+    expect(row!.className, '关闭态不得点亮金色').not.toContain('border-accent/50');
+
+    // 开启态：金色边框 + accent 文字。
+    await act(async () => {
+      row!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(row!.className).toContain('border-accent/50');
+    expect(row!.className).toContain('text-accent');
+  });
+
   it('点击项目小块一步直达创建，不展示多余的 target 创建条', async () => {
     localStorage.setItem('cyberslots:new-session-worktree', 'true');
     const createSession = vi.fn().mockResolvedValue({ id: 'new-s' });

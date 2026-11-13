@@ -155,6 +155,35 @@ describe('subagentStream 结构与时序', () => {
     expect(r.ok).toBe(true);
   });
 
+  it('★ 系统行是独立条目：notice 前后都是独立条目，且不被并入相邻正文', () => {
+    vi.useFakeTimers();
+    const { stream, entries } = makeStream({ windowMs: 300 });
+    stream.pushText('第一段');
+    vi.advanceTimersByTime(300);
+    stream.pushNotice('压缩完成，已释放 12k tokens', 'info');
+    stream.pushText('第二段');
+    vi.advanceTimersByTime(300);
+    // 帧里同一 seq 会多次下发（每次全文），按 seq 取最后一次才是渲染层合并视图。
+    const flat = entries();
+    const merged = new Map<number, (typeof flat)[number]>();
+    for (const entry of flat) merged.set(entry.seq, entry);
+    expect([...merged.values()].map((entry) => entry.kind)).toEqual(['text', 'notice', 'text']);
+    expect([...merged.values()].find((entry) => entry.kind === 'notice')).toMatchObject({
+      kind: 'notice',
+      text: '压缩完成，已释放 12k tokens',
+      noticeLevel: 'info',
+    });
+  });
+
+  it('空白 notice 直接丢弃（不产生空系统行）', () => {
+    vi.useFakeTimers();
+    const { stream, entries } = makeStream({ windowMs: 300 });
+    stream.pushNotice('   ');
+    stream.pushNotice('');
+    vi.advanceTimersByTime(300);
+    expect(entries().filter((entry) => entry.kind === 'notice')).toEqual([]);
+  });
+
   it('★ 环形窗口 = 2000 条：只**整条**淘汰最老的，正文永不切半', () => {
     // 这是 **live scrollback 滚动窗口**（防内存/落盘/单帧无界），不是内容刀口 ——
     // 窗口内条目一律逐字全文，绝不出现「某条正文被切成半句」。

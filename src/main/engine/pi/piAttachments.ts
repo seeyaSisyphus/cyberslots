@@ -1,54 +1,50 @@
 /**
- * piAttachments — Pi 工具开卡结构化 content 与附件块整理（纯函数，零状态）。
+ * Pi 附件内联与「未内联清单」（纯函数）。
+ *
+ * 这条规则踩过：**未内联清单必须逐项按路径取差集，绝不能拿 inlined.size 去切数组前缀**。
+ * 混合附件（`[png, pdf, png]`，中间那个不是图片）按数量切片会把中间的失败项错算成
+ * 「已内联」、又把后面成功内联的图片错列进未内联清单 —— 用户看到「这张图没内联」，
+ * 而模型其实已经看到了它。
+ *
+ * 读盘（大小上限、白名单 mime）与文案（i18n）都留在适配器侧注入，本模块只管配对关系。
  */
 
-import { L } from '../../i18n';
-import { readInlineImageCapped } from '../imageCap';
-import type { ToolCardFrame } from '../toolCard';
-import { piToolDiff, piToolWriteContent } from './piProtocol';
-
-export function piToolStartContent(
-  kind: string,
-  args: Record<string, unknown>,
-): ToolCardFrame['content'] {
-  if (kind === 'execute') {
-    const command = typeof args.command === 'string' ? args.command : undefined;
-    return command ? { command } : undefined;
-  }
-  if (kind === 'edit') {
-    const diff = piToolDiff(args);
-    const written = piToolWriteContent(args);
-    const path = typeof args.path === 'string' ? args.path : undefined;
-    if (diff && path) return { diff: { path, oldText: diff.oldText, newText: diff.newText } };
-    if (written !== undefined && path) return { diff: { path, newText: written } };
-  }
-  return undefined;
+export interface PiInlineImage {
+  type: 'image';
+  data: string;
+  mimeType: string;
 }
 
-export function collectPiImages(attachments?: string[]): {
-  blocks: Array<{ type: 'image'; data: string; mimeType: string }>;
+export interface PiInlineResult {
+  blocks: PiInlineImage[];
+  /** **逐项**记录成功内联的路径（刻意是集合而不是计数：见文件头）。 */
   inlined: Set<string>;
-} {
-  const blocks: Array<{ type: 'image'; data: string; mimeType: string }> = [];
+}
+
+/**
+ * 逐项读盘并内联。
+ * @param attachments 用户附件路径（保序）
+ * @param readImage 注入的读盘器：读不了 / 非白名单格式返回 undefined/null
+ */
+export function inlinePiImages(
+  attachments: readonly string[] | undefined,
+  readImage: (path: string) => { data: string; mediaType: string } | undefined,
+): PiInlineResult {
+  const blocks: PiInlineImage[] = [];
   const inlined = new Set<string>();
   for (const path of attachments ?? []) {
-    const img = readInlineImageCapped(path);
-    if (img) {
-      blocks.push({ type: 'image', data: img.data, mimeType: img.mediaType });
-      inlined.add(path);
-    }
+    const img = readImage(path);
+    if (!img) continue;
+    blocks.push({ type: 'image', data: img.data, mimeType: img.mediaType });
+    inlined.add(path);
   }
   return { blocks, inlined };
 }
 
-export function formatPiAttachmentNotes(
-  attachments: string[] | undefined,
+/** 未内联的附件路径（**保序、逐项差集**）。空数组 = 全部已内联。 */
+export function piAttachmentLeftover(
+  attachments: readonly string[] | undefined,
   inlined: ReadonlySet<string>,
-): string | undefined {
-  const leftover = (attachments ?? []).filter((p) => !inlined.has(p));
-  if (leftover.length === 0) return undefined;
-  return L(
-    `附件（未内联，可用 read 工具读取）：\n${leftover.map((p) => `- ${p}`).join('\n')}`,
-    `Attachments (not inlined; readable with the read tool):\n${leftover.map((p) => `- ${p}`).join('\n')}`,
-  );
+): string[] {
+  return (attachments ?? []).filter((path) => !inlined.has(path));
 }

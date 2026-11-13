@@ -29,9 +29,12 @@ import { existsSync, mkdirSync } from 'node:fs';
 import type { PermissionMode } from '@shared/types';
 import { COMPACT_TOO_SMALL_EN, COMPACT_TOO_SMALL_ZH, isPiCompactTooSmallError } from '@shared/compaction';
 import { L } from '../../i18n';
+import { buildPiUiCard } from './piUiCard';
+import { buildPiLaunchArgs, piMessageModelSlug, piToolStartContent } from './piAdapterInputs';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import { readInlineImageCapped } from '../imageCap';
 import { readCommandBody, skillReadInstruction, substituteArgs } from '../../slash/slashService';
 import { ToolCardController } from '../lifecycle/toolCardController';
 import {
@@ -40,7 +43,6 @@ import {
 } from '../lifecycle/questionFlowController';
 import { TurnUsageAccumulator, bucketsToBreakdown, diffBreakdown } from '../turnUsage';
 import { TurnWatchdog } from '../turnWatchdog';
-import { collectPiImages, formatPiAttachmentNotes, piToolStartContent } from './piAttachments';
 import { rememberPiCatalog, setPiCatalogAuthority } from './piCatalog';
 import {
   clampPiThinkingLevel,
@@ -71,6 +73,10 @@ import {
   type PiUsage,
 } from './piProtocol';
 import { PI_NO_TIMEOUT, createPiProcessChannel, type PiChannel, type PiTransportOptions } from './PiTransport';
+import { inlinePiImages, piAttachmentLeftover, type PiInlineResult } from './piAttachments';
+import { decidePiStreamRepair } from './piStreamRepair';
+import { piMessageUsage } from './piTurnAccounting';
+import { buildPiTurnEnd } from './piTurnEnd';
 import {
   PI_MCP_ENV,
   assertPiProtocolVersion,
@@ -364,8 +370,8 @@ export class PiAdapter implements EngineAdapter {
       // 每条 prompt 携带当前界面档（所见即所得）：档位变化经会话级 RPC 生效。
       await this.setThinkingLevel(clampPiThinkingLevel(this.model, effort)).catch(() => undefined);
     }
-    const images = collectPiImages(attachments);
-    const noteText = formatPiAttachmentNotes(attachments, images.inlined);
+    const images = this.collectImages(attachments);
+    const noteText = this.attachmentNotes(attachments, images.inlined);
     const message = noteText ? `${text}\n\n${noteText}` : text;
     this.startTurn(false);
     let response;
@@ -762,8 +768,8 @@ export class PiAdapter implements EngineAdapter {
   async steer(text: string, attachments?: string[], _messageId?: string): Promise<boolean> {
     const channel = this.channel;
     if (!channel || !this.turnActive) return false;
-    const images = collectPiImages(attachments);
-    const noteText = formatPiAttachmentNotes(attachments, images.inlined);
+    const images = this.collectImages(attachments);
+    const noteText = this.attachmentNotes(attachments, images.inlined);
     const message = noteText ? `${text}\n\n${noteText}` : text;
     const res = await channel.request(
       { type: 'steer', message, ...(images.blocks.length ? { images: images.blocks } : {}) },
@@ -804,15 +810,16 @@ export class PiAdapter implements EngineAdapter {
   // ---------------------------------------------------------------- 启动辅助
 
   private buildArgs(resumePath: string | undefined, forkFrom: string | undefined): string[] {
-    const args = ['--mode', 'rpc', '--session-dir', this.opts.sessionDir];
-    if (resumePath) args.push('--session', resumePath);
-    else if (forkFrom) args.push('--fork', forkFrom);
-    const model = this.opts.modelId?.trim();
-    if (model) args.push('--model', model);
-    // 用户口径「默认 max」：未显式给档位时以 max 起跑（Pi 按模型 clamp）。
-    args.push('--thinking', this.opts.effort?.trim() || 'max');
-    if (this.opts.systemPrompt?.trim()) args.push('--append-system-prompt', this.opts.systemPrompt);
-    return args;
+    // 启动参数映射下沉为纯函数（`piAdapterInputs.buildPiLaunchArgs`）：resume 优先于 fork、
+    // 思考档缺省 max、system-prompt 只传原文都在那里单测。
+    return buildPiLaunchArgs({
+      sessionDir: this.opts.sessionDir,
+      ...(this.opts.modelId === undefined ? {} : { modelId: this.opts.modelId }),
+      ...(this.opts.effort === undefined ? {} : { effort: this.opts.effort }),
+      ...(this.opts.systemPrompt === undefined ? {} : { systemPrompt: this.opts.systemPrompt }),
+      ...(resumePath === undefined ? {} : { resumePath }),
+      ...(forkFrom === undefined ? {} : { forkFrom }),
+    });
   }
 
   private requireChannel(): PiChannel {
@@ -1028,15 +1035,18 @@ export class PiAdapter implements EngineAdapter {
         transient: error.transient,
       });
     }
-    this.emit({
-      type: 'turn.ended',
-      turnId,
-      stopReason,
-      usage,
-      durationMs: this.turnStartAt ? Date.now() - this.turnStartAt : undefined,
-      ...(backgroundKind ? { backgroundKind } : {}),
-      ...(backgroundKind === 'compact' ? {} : {}),
-    });
+    // 载荷规则（backgroundKind 有才带 / durationMs 键恒在）落在 piTurnEnd.ts，
+    // 顺带清掉了这里原有的一个空展开（两个分支都是 `{}`，纯死代码）。
+    this.emit(
+      buildPiTurnEnd({
+        turnId,
+        stopReason,
+        usage,
+        turnStartAt: this.turnStartAt,
+        ...(backgroundKind === undefined ? {} : { backgroundKind }),
+        now: Date.now(),
+      }),
+    );
     this.emit({ type: 'session.status', status: 'idle' });
     this.spontaneous = false;
     this.streamText = '';
@@ -1202,37 +1212,16 @@ export class PiAdapter implements EngineAdapter {
           }, req.timeout);
           pending.timer.unref?.();
         }
-        const options =
-          req.method === 'confirm'
-            ? [
-                { optionId: 'confirm', name: L('确认', 'Confirm'), kind: 'allow_once' },
-                { optionId: 'cancel', name: L('取消', 'Cancel'), kind: 'reject_once' },
-              ]
-            : req.method === 'select'
-              ? (req.options ?? []).map((o, i) => ({ optionId: o, name: o, kind: i === 0 ? 'allow_once' : 'reject_once' }))
-              : // input/editor 没有预设选项：合成「提交」按钮会在空输入时把字面量
-                // "submit" 回喂引擎。作答只走自由文本（note/prefill）。
-                [];
+        // 选项合成与卡片载荷下沉为纯函数（`piUiCard.buildPiUiCard`）：confirm/select 的
+        // 选项语义、input/editor 不合成「提交」按钮，都在那里单测。
+        const card = buildPiUiCard(req, this.turnId)!;
         // 开卡单一真源：同一 pending 卡重发是幂等 upsert（不重置已落账作答）。
         this.questions.openQuestion(requestId, {
-          options,
+          options: card.options,
           turnId: this.turnId,
           ...(req.title ? { header: req.title } : {}),
         });
-        this.emit({
-          type: 'permission.request',
-          turnId: this.turnId,
-          requestId,
-          isQuestion: true,
-          title: req.title ?? req.method,
-          body: req.message,
-          // 原生形态不丢：`input` 的占位提示与 `editor` 的预填正文随卡下行
-          //（渲染层提问卡的输入行据此显示/预填；缺省用客户端默认）。
-          ...(req.placeholder ? { placeholder: req.placeholder } : {}),
-          ...(req.prefill ? { prefill: req.prefill } : {}),
-          options,
-          origin: 'engine',
-        });
+        this.emit(card.event);
         if (this.turnActive) this.emit({ type: 'session.status', status: 'awaiting' });
         this.pauseWatchdog('ui');
         return;
@@ -1565,11 +1554,14 @@ export class PiAdapter implements EngineAdapter {
    *  真正的修正需要引擎侧重发或协议提供替换语义。 */
   private repairStream(kind: 'text' | 'thinking', authoritative: string): void {
     const seen = kind === 'text' ? this.streamText : this.streamThinking;
-    if (authoritative === seen) return;
-    if (!authoritative.startsWith(seen)) {
+    // 判定（相等 / 非前缀 / 只补尾巴）落在 piStreamRepair.ts —— 「不拼接错字」那条
+    // 反例在那边有对应用例，适配器只负责留痕与落状态。
+    const decision = decidePiStreamRepair(seen, authoritative);
+    if (decision.kind === 'noop') return;
+    if (decision.kind === 'mismatch') {
       compatAudit.record('pi', 'protocol-mismatch', `${kind}-end-not-prefix`, {
-        seen: seen.length,
-        authoritative: authoritative.length,
+        seen: decision.seenLength,
+        authoritative: decision.authoritativeLength,
       });
       if (!this.streamRepairNoticed) {
         this.streamRepairNoticed = true;
@@ -1586,11 +1578,9 @@ export class PiAdapter implements EngineAdapter {
       else this.streamThinking = authoritative;
       return;
     }
-    const tail = authoritative.slice(seen.length);
-    if (!tail) return;
     if (kind === 'text') this.streamText = authoritative;
     else this.streamThinking = authoritative;
-    this.emit({ type: kind === 'text' ? 'text.delta' : 'thinking.delta', turnId: this.turnId, text: tail });
+    this.emit({ type: kind === 'text' ? 'text.delta' : 'thinking.delta', turnId: this.turnId, text: decision.tail });
   }
 
   private handleMessageEnd(message: unknown): void {
@@ -1600,18 +1590,15 @@ export class PiAdapter implements EngineAdapter {
     const role = message.role;
     if (role !== 'assistant') return;
     const usage = message.usage as PiUsage | undefined;
-    const buckets = piUsageBuckets(usage);
-    const breakdown = buckets ? bucketsToBreakdown(buckets) : undefined;
-    const hasUsage = !!buckets && !!breakdown && (breakdown.inputTokens > 0 || breakdown.outputTokens > 0);
+    // 计费判定（全零帧不计调用；缓存命中的真调用仍要计）落在 piTurnAccounting.ts。
+    const accounted = piMessageUsage(usage);
     const messageModel = this.messageModelSlug(message);
-    if (hasUsage && breakdown) {
-      this.turnUsage.add(breakdown, { calls: 1, model: messageModel });
+    if (accounted.countable && accounted.breakdown) {
+      this.turnUsage.add(accounted.breakdown, { calls: 1, model: messageModel });
       this.turnUsage.clearInFlight();
       this.streamUsage = undefined;
-      const totals = piUsageTotals(usage);
-      if (totals) this.contextUsed = totals.total;
-      const cost = piUsageCost(usage);
-      if (cost !== undefined) this.sessionCostUsd += cost;
+      if (accounted.totals) this.contextUsed = accounted.totals.total;
+      if (accounted.costUsd !== undefined) this.sessionCostUsd += accounted.costUsd;
       this.emit({
         type: 'usage.update',
         used: this.contextUsed,
@@ -1641,10 +1628,7 @@ export class PiAdapter implements EngineAdapter {
   }
 
   private messageModelSlug(message: Record<string, unknown>): string | undefined {
-    const provider = typeof message.provider === 'string' ? message.provider : undefined;
-    const model = typeof message.model === 'string' ? message.model : undefined;
-    if (provider && model) return `${provider}/${model}`;
-    return this.modelSlug || undefined;
+    return piMessageModelSlug(message, this.modelSlug);
   }
 
   /** `queue_update` 只作活性信号（真正的消费确认在 Pi 侧没有 per-message 信号，
@@ -1744,6 +1728,26 @@ export class PiAdapter implements EngineAdapter {
       status: piToolStatus(result.isError === true),
       content: text ? { text } : undefined,
     });
+  }
+
+  // ---------------------------------------------------------------- 附件
+
+  /** 图片内联（Pi `ImageContent`：`{type:'image', data, mimeType}`）。
+   *  非白名单格式 / 读盘失败不丢信息 —— 退化为路径引用文本（见 attachmentNotes）。 */
+  private collectImages(attachments?: string[]): PiInlineResult {
+    return inlinePiImages(attachments, readInlineImageCapped);
+  }
+
+  /** 未内联的附件以路径告知模型（Pi 的 read 工具能读绝对路径；不静默丢附件）。
+   *  **逐项**按路径集合取差集（图片读盘失败、非白名单格式、PDF 等文档都进清单）——
+   *  配对规则落在 `piAttachments.ts`，那里钉住了「按数量切片会错列成功项」的反例。 */
+  private attachmentNotes(attachments: string[] | undefined, inlined: ReadonlySet<string>): string | undefined {
+    const leftover = piAttachmentLeftover(attachments, inlined);
+    if (leftover.length === 0) return undefined;
+    return L(
+      `附件（未内联，可用 read 工具读取）：\n${leftover.map((p) => `- ${p}`).join('\n')}`,
+      `Attachments (not inlined; readable with the read tool):\n${leftover.map((p) => `- ${p}`).join('\n')}`,
+    );
   }
 
   // ---------------------------------------------------------------- 事件辅助

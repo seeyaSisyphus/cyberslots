@@ -47,13 +47,11 @@
 
 import { realpathSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { join } from 'node:path';
 
 import type {
   OpencodeCatalog,
   PermissionMode,
-  PermissionOptionView,
   SteerCancelResult,
   UsageInfo,
 } from '@shared/types';
@@ -66,7 +64,6 @@ import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../E
 import { BackgroundLedger } from '../backgroundLedger';
 import { L } from '../../i18n';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
-import { inlineImageMime, isTextLikePath } from '../attachments';
 import { ThinkSplitter } from '../thinkSplitter';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
@@ -84,6 +81,8 @@ import { OpencodeFormFlow, type PendingFormFlow } from './opencodeFormFlow';
 import { OpencodeSteerController } from './opencodeSteer';
 import { OpencodeSubagents } from './opencodeSubagents';
 import { OpencodeToolEvents } from './opencodeToolEvents';
+import { splitOpencodeAttachments } from './opencodeAttachments';
+import { buildPermissionAskedEvent } from './opencodePermissionCard';
 import { opencodeFetchWithTimeoutBody } from './opencodeHttp';
 import { EngineRetryTracker } from './engineRetry';
 import type { OpencodeServerHost } from './OpencodeServerHost';
@@ -128,13 +127,6 @@ function agentFor(plan: boolean): string {
 }
 
 /** 权限选项现用现算 — 标签随当前界面语言（模块级常量会冻结启动时语言）。 */
-function permissionOptions(): PermissionOptionView[] {
-  return [
-    { optionId: 'once', name: L('允许一次', 'Allow once'), kind: 'allow_once' },
-    { optionId: 'always', name: L('本会话总是允许', 'Always allow in this session'), kind: 'allow_always' },
-    { optionId: 'reject', name: L('拒绝', 'Reject'), kind: 'reject_once' },
-  ];
-}
 
 /**
  * 已知且刻意不渲染的 v2 事件 —— 不进兼容审计（避免正常流量刷爆审计面板）。
@@ -751,15 +743,8 @@ export class OpencodeAdapter implements EngineAdapter {
    * 只给 `uri` + `name`，只保留「该不该发原生附件」这一层判定。
    */
   private buildAttachments(attachments?: string[]): { files: Json[]; pathNotes: string[] } {
-    const files: Json[] = [];
-    const pathNotes: string[] = [];
-    for (const path of attachments ?? []) {
-      const name = basename(path);
-      const uri = pathToFileURL(path).href;
-      if (inlineImageMime(path) || isTextLikePath(path) || /\.pdf$/i.test(path)) files.push({ uri, name });
-      else pathNotes.push(path);
-    }
-    return { files, pathNotes };
+    // 分流下沉为纯函数（`opencodeAttachments.splitOpencodeAttachments`）。
+    return splitOpencodeAttachments(attachments);
   }
 
   /**
@@ -1041,17 +1026,9 @@ export class OpencodeAdapter implements EngineAdapter {
       return;
     }
     this.pendingPermissions.add(id);
-    const resources = Array.isArray(d.resources) ? (d.resources as unknown[]).map((r) => String(r)) : [];
-    this.emit({
-      type: 'permission.request',
-      turnId: this.turnId,
-      requestId: id,
-      isQuestion: false,
-      title: String(d.action ?? L('权限请求', 'Permission request')),
-      // v2 把动作与资源分开（resources 数组）——正文列出供用户判断。
-      body: resources.length ? resources.join('\n') : undefined,
-      options: permissionOptions(),
-    });
+    // 卡片载荷下沉为纯函数（`opencodePermissionCard.buildPermissionAskedEvent`）：
+    // action 作标题、resources 逐行进正文、缺省 body 必须是 undefined。
+    this.emit(buildPermissionAskedEvent(d, id, this.turnId));
     this.emit({ type: 'session.status', status: 'awaiting' });
     this.turnWatchdog.pause();
   }

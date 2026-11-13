@@ -61,6 +61,9 @@ export interface OmpReplayPlan {
   interactions?: readonly { id: string; events: readonly OmpFrame[] }[];
   /** cancel：公开 cancel 发出 abort 之后的事件帧（含 cancelled prompt_result）。 */
   afterAbort?: readonly OmpFrame[];
+  /** compact：公开 compact() 发出 `compact` 请求**之后**的事件帧（压缩卡 + 后台收尾）。
+   *  与 turnEvents 分开，否则压缩事件会抢在第一段回合里到达（卡被回合终态误结）。 */
+  compactEvents?: readonly OmpFrame[];
   /** 测试需要先落盘/等基线时置 true，由公开 `releaseTurnEvents()` 启动回放。 */
   holdTurnEvents?: boolean;
 }
@@ -191,6 +194,9 @@ export class FakeOmpTransport extends OmpTransport {
       ) {
         this.afterAbortReplayed = true;
         this.later(() => this.replayFrames(replay.afterAbort ?? []));
+      } else if (type === 'compact' && replay.compactEvents) {
+        // 压缩卡与后台收尾在 compact 回执之后回放（顺序同录制）。
+        this.later(() => this.replayFrames(replay.compactEvents ?? []));
       }
       return Promise.resolve(response);
     }

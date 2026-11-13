@@ -1189,14 +1189,34 @@ describe('EngineCliVersionSection：当前安装版本未认证徽标', () => {
     expect(BADGE).not.toContain(BLOCKED_NOTICE);
   });
 
-  it('无认证体系的引擎（opencode）→ 不显示徽标', async () => {
+  it('无认证体系的引擎 → 不显示徽标（全部真实引擎已建体系，用未登记 id 守分支）', async () => {
+    // 2026-11-12 qoder 1.1.86 认证后，9 个真实引擎全部有认证体系 —— 「无体系」这条分支
+    // 只能用未登记 id 走同一张查表路径（不是造数据：判据本来就是「清单未命中」）。
     installApi({
-      versions: [base({ engine: 'opencode', state: 'current', current: '1.0.0', latest: '1.0.0' })],
+      versions: [
+        base({
+          engine: 'qoder-legacy' as EngineCliVersionInfo['engine'],
+          state: 'current',
+          current: '1.0.0',
+          latest: '1.0.0',
+        }),
+      ],
       updating: [],
       queued: [],
     });
     const text = await renderSection();
     expect(text).not.toContain(BADGE);
+  });
+
+  it('已建体系但当前版本未认证（qoder 1.0.0）→ 显示徽标', async () => {
+    // 反向锚点：证明上一条的「不显示」不是因为「组件从不显示徽标」。
+    installApi({
+      versions: [base({ engine: 'qoder', state: 'current', current: '1.0.0', latest: '1.0.0' })],
+      updating: [],
+      queued: [],
+    });
+    const text = await renderSection();
+    expect(text).toContain(BADGE);
   });
 
   it('未安装 / current 缺失 → 不显示徽标（读不到 ≠ 未认证）', async () => {

@@ -6,7 +6,11 @@
  * 2. 绑定新建「统一切换到 dsh」：同一套 SlideTabs 可选模式，保存写
  *    switchEngine + agentPreset；
  * 3. 编辑既有任务：手选值（roster 内）优先于设置默认，保存原样保留；
- * 4. 切离 dsh：保存载荷清除 agentPreset（非 dsh 不携带该字段）。
+ * 4. 切离 dsh：保存载荷清除 agentPreset（非 dsh 不携带该字段）；
+ * 5. 引擎选择器的**紧凑同构与滚动条消除**（契约 143）：表单内引擎 `SlideTabs` 必须走
+ *    `small` 紧凑档（`text-[11px] px-2 py-0.5`）、禁用 `scrollable`（否则表单底部会露出
+ *    多余横向滚动条），表单外框保持 `w-[800px] max-w-[calc(100vw-32px)]` 的呼吸留白。
+ *    本文件已渲染过该选择器（第 2 项），故几何断言就近落在这里，不另起重复 harness。
  */
 
 import { act } from 'react';
@@ -284,5 +288,70 @@ describe('ScheduledView · dsh 模式配置与保存', () => {
     await clickByText(body, '保存任务');
     expect(saved).toHaveLength(1);
     expect(saved[0]!.agentPreset).toBeUndefined();
+  });
+});
+
+/**
+ * 契约 143：定时任务编辑表单里「选择引擎」的 SlideTabs 必须紧凑同构、且不得引入横向滚动条。
+ *
+ * 为什么单独钉：`SlideTabs` 有 `small` 与 `scrollable` 两个正交旋钮，漏掉 `small` 会让引擎胶囊
+ * 比同排的「跟随/统一切换」「交接策略」高出一档；误加 `scrollable` 会把它变成 `overflow-x-auto`
+ * —— 表单底部于是常驻一条多余横向滚动条（内容其实放得下）。
+ */
+describe('ScheduledView · 引擎选择器紧凑同构与无横向滚动条（契约 143）', () => {
+  /** 表单里所有 SlideTabs 容器（其 class 恒带 `rounded-lg border border-line bg-bg-panel`）。 */
+  function slideTabContainers(body: HTMLElement): HTMLElement[] {
+    return [...body.querySelectorAll('div')].filter((el) =>
+      typeof el.className === 'string' && el.className.includes('rounded-lg border border-line bg-bg-panel'),
+    ) as HTMLElement[];
+  }
+
+  it('★ 引擎相关 SlideTabs 全走 small 紧凑档；表单内任何选项卡都不得 scrollable', async () => {
+    useChatStore.setState({ cronOpen: true, cronEditTask: null, cronAttachSessionId: 's1' });
+    const body = await mount(<ScheduledView />);
+
+    // 切到「统一切换到」并选一个引擎，露出引擎胶囊 + dsh 模式 + 交接策略三排选择器。
+    await clickByText(body, '统一切换到');
+    await clickByText(body, 'Codex');
+
+    const tabs = slideTabContainers(body);
+    expect(tabs.length, '表单里应有多排 SlideTabs').toBeGreaterThanOrEqual(2);
+
+    /** 引擎相关的几排：引擎方式（跟随/统一切换）、引擎胶囊、dsh 模式、交接策略。 */
+    const engineLabels = ['跟随', '统一切换', 'Codex', '自动', '接力'];
+    const engineTabs = tabs.filter((tab) =>
+      engineLabels.some((label) => (tab.textContent ?? '').includes(label)),
+    );
+    expect(engineTabs.length, '必须识别到引擎相关选择器（至少引擎胶囊一排）').toBeGreaterThanOrEqual(1);
+
+    for (const tab of engineTabs) {
+      // small 档：容器 p-0.5（非 small 是 p-1），按钮 px-2 py-0.5 text-[11px]。
+      expect(tab.className, `引擎选择器必须走 small 紧凑档：${tab.className}`).toContain('p-0.5');
+      const firstBtn = tab.querySelector('button');
+      expect(firstBtn?.className, 'small 档的胶囊必须 px-2 py-0.5 text-[11px]').toContain('text-[11px]');
+      expect(firstBtn?.className).toContain('px-2');
+      expect(firstBtn?.className).toContain('py-0.5');
+    }
+
+    // 滚动条消除的**对象是这些引擎相关行**：一旦它们带 scrollable（`overflow-x-auto` +
+    // `scroll-quiet`），表单底部就会常驻一条多余横向滚动条（内容其实放得下）。
+    // 注意 `cron/CronBuilder` 的「预设」行是**刻意的** scrollable（换行会让胶囊测量跨行失真，
+    // 有就地注释），不属本条禁止面 —— 所以这里只核引擎相关行，不做全表单一刀切。
+    for (const tab of engineTabs) {
+      expect(tab.className, `引擎选择器不得 scrollable：${tab.className}`).not.toContain('overflow-x-auto');
+      expect(tab.className).not.toContain('scroll-quiet');
+    }
+  });
+
+  it('★ 表单外框保持 w-[800px] + max-w-[calc(100vw-32px)] 呼吸留白（窄视口不溢出）', async () => {
+    useChatStore.setState({ cronOpen: true, cronEditTask: null, cronAttachSessionId: 's1' });
+    const body = await mount(<ScheduledView />);
+    const shell = [...body.querySelectorAll('div')].find((el) => {
+      const cls = typeof el.className === 'string' ? el.className : '';
+      return cls.includes('w-[800px]') && cls.includes('flex-col');
+    }) as HTMLElement | undefined;
+    expect(shell, '必须找到定时任务表单外框').toBeTruthy();
+    // 窄视口下的呼吸留白：max-w 必须扣掉 32px（左右各 16px），而不是裸 w-[800px]。
+    expect(shell!.className).toContain('max-w-[calc(100vw-32px)]');
   });
 });

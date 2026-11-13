@@ -199,7 +199,12 @@ function fixtureLabel(file: string, root: string): string {
  *   synthetic        = 按文档/协议形状手工合成；
  *   legacy-unverified = 早期手写或仓外来源、无法复核的旧夹具（可回放，但禁止认证）。
  */
-export type ScenarioSource = 'recorded' | 'derived' | 'synthetic' | 'legacy-unverified';
+export type ScenarioSource =
+  | 'recorded'
+  | 'derived'
+  | 'synthetic'
+  | 'legacy-unverified'
+  | 'runtime-capture';
 
 export interface ScenarioMeta {
   /** 人类可读的说明：这个场景在防什么漂移。 */
@@ -208,7 +213,10 @@ export interface ScenarioMeta {
   engineVersion?: string;
   /** wire 协议代际标识（如 `dsh.follow.v1` / `omp.rpc.v2`）。必填：缺了就无法判断漂移来自哪一代协议。 */
   protocolGen: string;
-  /** 夹具来源；录制器只写 recorded，手写/改写夹具按事实标注。必填：缺省会让「来源不明」冒充录制。 */
+  /**
+   * 夹具来源；录制器只写 recorded，手写/改写夹具按事实标注，运行期采集写
+   * runtime-capture。必填：缺省会让「来源不明」冒充录制。
+   */
   source: ScenarioSource;
   /** 归一化器标识（由各 engine 的 replay 测试解析）。 */
   normalizer: string;
@@ -225,6 +233,12 @@ const SCENARIO_SOURCES: ReadonlySet<string> = new Set([
   'derived',
   'synthetic',
   'legacy-unverified',
+  // 运行期采集（`engineWireRuntime` 开关 + 「导出会话日志」）产出的候选夹具：
+  // 形状与录制器一致，能被本文件读取/回放；但**永远不是认证证据**
+  // （`CERTIFIABLE_SOURCES` 只含 recorded，`engine-evidence` 也只认 recorded+probe）。
+  // 加它是因为 `writeRuntimeWireFixture` 明确承诺「产物可被读取器解析」，
+  // 而旧枚举会让 `readMeta()` 直接抛错 —— 承诺与实现不符（2026-11-12 修）。
+  'runtime-capture',
 ]);
 
 /** 可作为「引擎版本认证」证据的来源：只有原始真机录制。 */
@@ -240,6 +254,8 @@ export function isCertifiableSource(source: ScenarioSource): boolean {
  *
  * `source` / `protocolGen` **必填**：缺省时旧夹具会静默通过 replay，却让
  * 「来源不明」与「真机录制」看起来一样 —— 认证清单就失去了证据基础。
+ * 允许的来源见 `SCENARIO_SOURCES`（含 `runtime-capture`：现场采集可回放、
+ * 但 `isCertifiableSource()` 只认 `recorded`）。
  *
  * 用 JSON 而不是 YAML：本仓 devDeps 里没有 yaml 解析器，为元数据引一个依赖不划算，
  * 而 JSON 足以表达这几个字段。
@@ -268,8 +284,10 @@ export function validateScenarioMeta(raw: unknown, label: string): ScenarioMeta 
     throw new Error(`${label} 缺少 source 字段（recorded / derived / synthetic / legacy-unverified）`);
   }
   if (!SCENARIO_SOURCES.has(meta.source)) {
+    // 允许集合从 `SCENARIO_SOURCES` 派生：硬写字符串会在加来源时忘了同步文案，
+    // 报错信息就开始骗人（2026-11-12 就是这么发现 runtime-capture 缺登记的）。
     throw new Error(
-      `${label} 的 source 非法：${String(meta.source)}（只允许 recorded / derived / synthetic / legacy-unverified）`,
+      `${label} 的 source 非法：${String(meta.source)}（只允许 ${[...SCENARIO_SOURCES].join(' / ')}）`,
     );
   }
   if (typeof meta.protocolGen !== 'string' || meta.protocolGen.trim() === '') {
@@ -401,12 +419,17 @@ export function stableStringify(value: unknown): string {
   return JSON.stringify(sortKeys(value), null, 2);
 }
 
+/** 墙钟派生字段：每次回放都不同（两个 Date.now() 之差），无法作为可比真值。
+ *  归零后**键与类型仍在**，所以「字段被删 / 变成字符串」这类漂移照样会红。 */
+const VOLATILE_MS_KEYS = new Set(['durationMs']);
+
 function sortKeys(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(sortKeys);
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const k of Object.keys(value as Record<string, unknown>).sort()) {
-      out[k] = sortKeys((value as Record<string, unknown>)[k]);
+      const child = (value as Record<string, unknown>)[k];
+      out[k] = VOLATILE_MS_KEYS.has(k) && typeof child === 'number' ? 0 : sortKeys(child);
     }
     return out;
   }

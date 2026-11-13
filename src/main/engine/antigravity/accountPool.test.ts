@@ -608,8 +608,10 @@ describe('accountPool · 账号错误视图', () => {
       () => 1000,
     );
     await expect(auth.queryAccount(1)).resolves.toMatchObject({ slot: 1, status: 'auth-required' });
-    expect(existsSync(join(root, 'accounts.json'))).toBe(false);
+    expect(existsSync(join(root, 'accounts.json'))).toBe(true);
+    expect(readState(root).accounts?.['1']).toMatchObject({ authRequiredAt: 1000 });
 
+    // 同一目录的新实例继承「需要登录」标记：后台探测不得再 spawn（否则又是一次浏览器弹窗）。
     const protocol = makePool(
       root,
       async () => {
@@ -617,8 +619,104 @@ describe('accountPool · 账号错误视图', () => {
       },
       () => 1000,
     );
-    await expect(protocol.queryAccount(1)).resolves.toMatchObject({ slot: 1, status: 'error' });
+    await expect(protocol.queryAccount(1)).resolves.toMatchObject({ status: 'auth-required' });
+    await expect(protocol.queryAccount(1, true)).resolves.toMatchObject({ status: 'error' });
     expect(protocol.snapshot().accounts[0]?.status).toBe('error');
+  });
+});
+
+describe('accountPool · 登录态失效不得变成周期性弹窗', () => {
+  it('auth-required 后自动探测停住（多久都不再 spawn），force 可立即重试', async () => {
+    const root = makeRoot();
+    const clock = { now: 1000 };
+    let calls = 0;
+    const pool = makePool(root, async () => {
+      calls += 1;
+      throw new AntigravityUsageError('auth-required', 'authentication required');
+    }, () => clock.now);
+
+    expect((await pool.queryAccount(1)).status).toBe('auth-required');
+    expect(calls).toBe(1);
+    // 粘性暂停：界面轮询 / 后台刷新一小时都不再 spawn（否则就是定时弹登录页）。
+    for (const step of [1, 5, 20, 60, 300, 3600]) {
+      clock.now = 1000 + step * 1000;
+      expect((await pool.queryAccount(1)).status).toBe('auth-required');
+    }
+    expect(calls).toBe(1);
+    // 用户点刷新/登录：force 立即绕过；失败重新落标记（仍不回到自动循环）。
+    expect((await pool.queryAccount(1, true)).status).toBe('auth-required');
+    expect(calls).toBe(2);
+    clock.now += 3600_000;
+    expect((await pool.queryAccount(1)).status).toBe('auth-required');
+    expect(calls).toBe(2);
+  });
+
+  it('隔离槽的凭据文件变新后，自动探测自行恢复（应用外登录也能识别）', async () => {
+    const root = makeRoot();
+    let calls = 0;
+    seedCredentials(root, 2);
+    // 真实时钟：凭据 mtime 与标记时间必须同源，否则比大小没意义。
+    // 先落凭据再取时钟，让「标记晚于文件」成立。
+    const clock = { now: Date.now() };
+    const pool = makePool(root, async () => {
+      calls += 1;
+      throw new AntigravityUsageError('auth-required', 'authentication required');
+    }, () => clock.now);
+
+    await pool.queryAccount(2);
+    expect(calls).toBe(1);
+    expect((await pool.queryAccount(2)).status).toBe('auth-required');
+    expect(calls).toBe(1);
+    // 模拟用户在终端里重新登录：token 文件 mtime 比标记新。
+    const token = join(root, 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token');
+    const later = new Date(clock.now + 5_000);
+    utimesSync(token, later, later);
+    await pool.queryAccount(2);
+    expect(calls).toBe(2);
+  });
+
+  it('额度查询成功后清除「需要登录」标记', async () => {
+    const root = makeRoot();
+    const clock = { now: 1000 };
+    let fail = true;
+    const pool = makePool(root, async () => {
+      if (fail) throw new AntigravityUsageError('auth-required', 'authentication required');
+      return quota(GEMINI_READY);
+    }, () => clock.now);
+    await pool.queryAccount(1);
+    expect(pool.snapshot().accounts[0]?.status).toBe('auth-required');
+    fail = false;
+    await expect(pool.queryAccount(1, true)).resolves.toMatchObject({ status: 'ready' });
+    expect(readState(root).accounts?.['1']?.authRequiredAt).toBeUndefined();
+    // 标记清掉后自动查询恢复（不再需要 force）。
+    clock.now += 61_000;
+    await expect(pool.queryAccount(1)).resolves.toMatchObject({ status: 'ready' });
+  });
+
+  it('自动整轮刷新有 60s 地板：端上轮询不会无限续命 /usage', async () => {
+    const root = makeRoot();
+    const clock = { now: 1000 };
+    const queried: number[] = [];
+    const pool = makePool(root, async (account) => {
+      queried.push(account.slot);
+      return quota(GEMINI_READY);
+    }, () => clock.now);
+
+    await pool.queryAll(false, true);
+    expect(queried).toEqual([1]);
+    // 一轮刚结束，紧随其后的非强制调用只拿快照。
+    await pool.queryAll(false, true);
+    clock.now += 30_000;
+    await pool.queryAll(false, true);
+    expect(queried).toEqual([1]);
+    expect(pool.snapshot().refreshing).not.toBe(true);
+    // 超过地板后才允许自动再刷。
+    clock.now += 31_000;
+    await pool.queryAll(false, true);
+    expect(queried).toEqual([1, 1]);
+    // force 不受地板限制。
+    await pool.queryAll(true);
+    expect(queried).toEqual([1, 1, 1]);
   });
 });
 

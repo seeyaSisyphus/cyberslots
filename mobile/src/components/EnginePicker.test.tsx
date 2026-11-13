@@ -211,6 +211,16 @@ describe('EnginePicker 公共组件', () => {
     expect(standardBtn?.getAttribute('aria-pressed')).toBe('true');
     expect(host.textContent).not.toContain('处理代码、文件和资料');
 
+    // 契约 325：模式附翼必须**中性色** —— 生效项用 text-ink（不是引擎强调色），
+    // 未生效项 text-ink-soft；生效态只由滑块高亮承载，严禁给模式胶囊打 accent。
+    const ptcBtnForColor = Array.from(host.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'PTC 模式',
+    );
+    expect(standardBtn?.classList.contains('text-ink'), '生效模式胶囊必须是中性色 text-ink').toBe(true);
+    expect(standardBtn?.classList.contains('text-accent'), '模式胶囊不得使用 accent 色').toBe(false);
+    expect(ptcBtnForColor?.classList.contains('text-ink-soft'), '未生效模式胶囊应为 text-ink-soft').toBe(true);
+    expect(ptcBtnForColor?.classList.contains('text-accent'), '未生效模式胶囊同样不得使用 accent 色').toBe(false);
+
     // 点击切换模式
     const ptcBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('PTC 模式'));
     expect(ptcBtn).toBeDefined();

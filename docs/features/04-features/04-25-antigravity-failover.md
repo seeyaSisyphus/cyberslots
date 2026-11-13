@@ -2,6 +2,8 @@
 
 > **当前状态：已恢复（2026-11-09）**。当前实现默认关闭、需用户显式开启；只有硬额度错误与同槽 `/usage` 坐实后才按账号顺序串行切换，403/ToS 熔断整条链，候选成功交接后才提交 `activeSlot`。2026-11-10 补充：agy 把 `⚠ Individual quota reached…` 当普通正文 + `end_turn` 返回时，适配器也会识别为硬额度错误并进入同一恢复链。详见 [04-342-antigravity-acp-boundary.md](04-342-antigravity-acp-boundary.md)。
 >
+> **2026-11-13 补充（按宿主能力门控）**：非隔离平台（Windows/macOS，`agy` 槽 2–4 共享 OS 凭据）账号快照下发 `multiAccountSupported=false`，设置页隐藏「额度耗尽自动切号」开关，恢复链 `autoSwitchEnabled` 强制为 false，`findFailover` 跳过非隔离槽位（残留 `restrictedAt` 不误熔断）；Linux 行为不变。详见 [04-23-antigravity-accounts.md](04-23-antigravity-accounts.md) 的 2026-11-13 小节。
+>
 > 下文为 2026-11-03 退役时的历史记录，仅作沿革参考。
 
 ## 原功能

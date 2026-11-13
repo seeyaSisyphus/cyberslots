@@ -375,6 +375,11 @@ describe('buildTranscriptMessages 子代理 notice / streaming', () => {
     expect(live[0]).toMatchObject({ kind: 'tool_call', status: 'in_progress', content: { text: 'partial output' } });
     const closed = buildTranscriptMessages(entries, { closed: true });
     expect(closed[0]).toMatchObject({ kind: 'tool_call', status: 'completed' });
+    // 契约 150：整段子代理执行严格归属**单一逻辑回合**（turnId: 0），且工具条目 kind
+    // 恒定保持 tool_call（结果就地回填 output/status，不改 kind 导致工具名解绑）。
+    expect(live.every((message) => message.turnId === 0), '所有转录消息都必须归属 turnId 0').toBe(true);
+    expect(closed.every((message) => message.turnId === 0)).toBe(true);
+    expect(closed[0]!.kind).toBe('tool_call');
   });
 
   it('closed=true 无 output 的 dangling 工具 → canceled；live 仍 in_progress；ok:false 仍 failed', () => {

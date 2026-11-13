@@ -22,7 +22,7 @@
  *   · 终态后迟到的 started 不复活计数；
  *   · `finalize()` 无 runtime 违例（含 `background.status.negative`）。
  *
- * pi / qoder / antigravity 结构上没有后台台账（`engineCapabilities.backgroundLedger`
+ * pi / qoder 结构上没有后台台账（`engineCapabilities.backgroundLedger`
  * 显式为 unsupported，见 `src/shared/engineCapabilities.ts`）——本文件写负锚点，
  * 只证明「后台事件确实不存在」，不硬造账本。
  */
@@ -362,9 +362,11 @@ describe('omp 后台任务生命周期（真实 RPC 帧 → fold → ChangeTrack
 
 // ------------------------------------------------- 无后台台账引擎（负锚点）
 
-describe('pi / qoder / antigravity：结构上无后台台账（不硬造）', () => {
+describe('pi / qoder：结构上无后台台账（不硬造）', () => {
   it('能力表显式 unsupported（机制级理由：无 task/background 事件族）', () => {
-    for (const engine of ['pi', 'qoder', 'antigravity'] as const) {
+    // antigravity 已不在列：它的 execute 卡后台回执与 turn-end 晋升都会进 BackgroundLedger，
+    // 能力表声明 native（positive 证据见 capability.conformance 后台账本面）。
+    for (const engine of ['pi', 'qoder'] as const) {
       const declaration = capabilityOf(engine, 'backgroundLedger');
       expect(declaration?.state).toBe('unsupported');
       if (declaration?.state !== 'unsupported') throw new Error(`${engine} backgroundLedger 声明形态不符`);

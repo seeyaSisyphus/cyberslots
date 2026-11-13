@@ -13,6 +13,7 @@
     "type": "thinking.delta"
   },
   {
+    "durationMs": 0,
     "stopReason": "cancelled",
     "turnId": 1,
     "type": "turn.ended"

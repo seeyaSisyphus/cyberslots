@@ -375,9 +375,23 @@ function buildReplayPlan(ref: ScenarioRef, env: ReplayEnv): ReplayPlanInfo {
 
   const firstGateIndex = interactionIndices[0] ?? abortIndex;
   const startupEvents = eventsBetween(0, promptIndex);
+  // compact：两段式录制（turn 段 + 压缩段）；压缩事件必须在 `compact` 回执之后回放，
+  // 否则压缩卡会抢在第一段回合里到达、被 turn.ended 按终态误结。
+  const isCompact = ref.scenario === 'compact';
+  const compactPhases = isCompact ? meta.phases : undefined;
+  if (isCompact && (compactPhases === undefined || compactPhases.length !== 2)) {
+    throw new Error('compact: 录制缺少 phases 两段边界');
+  }
+  const compactEvents = isCompact
+    ? envelopes
+        .slice(compactPhases![0]!.frames)
+        .filter((item) => item.direction === 'in')
+        .map((item) => materializeFrame(item.payload, env))
+        .filter((frame) => frame.type !== 'ready' && frame.type !== 'response')
+    : undefined;
   const turnEvents = eventsBetween(
     promptIndex + 1,
-    firstGateIndex >= 0 ? firstGateIndex : undefined,
+    isCompact ? compactPhases![0]!.frames : firstGateIndex >= 0 ? firstGateIndex : undefined,
   );
   const interactions = interactionIndices.map((index, order) => ({
     id: String(envelopes[index]!.payload.id ?? ''),
@@ -400,6 +414,7 @@ function buildReplayPlan(ref: ScenarioRef, env: ReplayEnv): ReplayPlanInfo {
   };
   if (interactions.length > 0) plan.interactions = interactions;
   if (abortIndex >= 0) plan.afterAbort = afterEvents;
+  if (compactEvents !== undefined) plan.compactEvents = compactEvents;
   return plan;
 }
 
@@ -563,6 +578,7 @@ const SHELL_ERROR_REF: ScenarioRef = { engine: 'omp', scenario: 'shell-error' };
 const STEER_REF: ScenarioRef = { engine: 'omp', scenario: 'steer' };
 const RESUME_REF: ScenarioRef = { engine: 'omp', scenario: 'resume' };
 const BACKGROUND_REF: ScenarioRef = { engine: 'omp', scenario: 'background' };
+const COMPACT_REF: ScenarioRef = { engine: 'omp', scenario: 'compact' };
 
 describe('omp 真实录制回放', () => {
   it('缺失夹具会让回放直接红，而不是空断言通过', () => {
@@ -1269,6 +1285,43 @@ describe('omp 真实录制回放', () => {
     const actual = stableStringify(await buildRichSummary(harness, env));
     if (mode === 'refresh') writeExpected(SUBAGENT_REF, actual);
     else if (mode !== 'eval') expect(actual, 'subagent 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(SUBAGENT_REF)));
+  });
+
+
+  it('compact：长历史回合后公开 compact()，压缩卡成对收口且后台回合收尾', async () => {
+    const mode = snapshotMode();
+    assertRecordAllowed(mode);
+    const env = makeEnv();
+    const plan = buildReplayPlan(COMPACT_REF, env);
+    const harness = makeHarness(env, plan);
+    await harness.start();
+    const fake = harness.fake;
+
+    await harness.driver.prompt('replay compact prompt (recorded with ~70k token history)');
+    await harness.driver.compact();
+
+    const compactRequest = fake.requests.find((request) => request.type === 'compact');
+    expect(compactRequest, 'compact 没有发出 RPC 请求').toBeTruthy();
+    await settleAndDispose(harness);
+
+    // 压缩卡必须**成对**：in_progress 开卡 → 终态收卡（只开不收 = 卡永久转圈）。
+    const cards = eventsOf(harness.driver.events, 'tool.upsert') as Array<{
+      toolKind?: string;
+      status?: string;
+    }>;
+    const compactCards = cards.filter((card) => card.toolKind === 'compact');
+    expect(compactCards.length, 'compact 没有产出压缩卡').toBeGreaterThan(0);
+    expect(compactCards.at(-1)?.status, '压缩卡未收口').toBe('completed');
+
+    // 压缩回合以 background 收尾（与用户新回合区分）。
+    const ends = eventsOf(harness.driver.events, 'turn.ended');
+    expect(ends.at(-1)?.stopReason).toBe('background');
+    expect(eventsOf(harness.driver.events, 'error')).toHaveLength(0);
+    expect(harness.driver.finalize().openTurns).toEqual([]);
+
+    const actual = stableStringify(await buildRichSummary(harness, env));
+    if (mode === 'refresh') writeExpected(COMPACT_REF, actual);
+    else if (mode !== 'eval') expect(actual, 'compact 回放摘要与 expected.json 不一致').toBe(stableStringify(readExpected(COMPACT_REF)));
   });
 
   it('cancel：等真实活动帧后公开 cancel，验证 cancelled 终态且无悬挂', async () => {

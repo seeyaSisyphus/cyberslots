@@ -45,9 +45,12 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
   // pi：首个 T2 引擎认证 —— 1.5.2 有 `pi/basic-turn` 真机录制（probe 版本），
   // 回放走 `test/piSnapshot.replay.test.ts`（旧 1.4.0 legacy 夹具已被重录取代）。
   pi: ['1.5.2'],
-  // opencode：2.2.7 用 `--model-id <已配置 provider 模型>` 真机重录 basic-turn（probe 证据）；
+  // opencode：2.2.7 经 onSseTap 接缝真机录制 13 个场景（probe 证据）；
   // 旧 todowrite 夹具仍是 legacy-unverified（只回放、不计认证）。
   opencode: ['2.2.7'],
+  // qoder：1.1.86 经 `createChannel` 接缝真机录制 7 个 ACP 场景（approval/basic-turn/
+  // cancel/edit/resume/shell/subagent，probe 版本）；回放走 `test/snapshot/qoder.replay.test.ts`。
+  qoder: ['1.1.86'],
 };
 
 /**

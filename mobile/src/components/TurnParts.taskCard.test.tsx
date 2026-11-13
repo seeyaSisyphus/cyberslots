@@ -717,6 +717,28 @@ describe('手机端子代理卡头自适应双行与展开箭头去重', () => {
     expect(emptyRow).toBeNull();
   });
 
+  it('契约 300：紧凑单行（无执行行、未展开）不挂 card-sweep，有执行行才渲染', async () => {
+    // 单行紧凑态：没有 progressLine / activity / 展开详情 ⇒ 卡头下方没有分行内容，
+    // 此时挂 card-sweep 会在外框底边产生「同位重影 + 圆角截断」。
+    const compact: ToolCallMsg = { ...BASE, status: 'in_progress' };
+    const singleLine = await render(compact);
+    expect(singleLine.querySelector('.card-sweep'), '紧凑单行不得挂底缘流光').toBeNull();
+
+    act(() => root.unmount());
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+
+    // 有执行行（progress.line）⇒ 卡头与下方分行之间需要分割金线。
+    const withLine: ToolCallMsg = {
+      ...BASE,
+      status: 'in_progress',
+      task: { progress: { line: 'RUNNING_LINE', transcript: [] } },
+    };
+    const withProgress = await render(withLine);
+    expect(withProgress.querySelector('.card-sweep'), '有执行行时必须挂底缘流光').toBeTruthy();
+  });
+
   it('进行中底缘金线 card-sweep 挂在满宽父容器上，覆盖全宽（包含右侧放大按钮）', async () => {
     const el = await render(RUNNING);
     // card-sweep 必须挂在**卡头满宽父容器**上，而不是仅限左侧 button —— 否则金线在放大
@@ -1025,3 +1047,57 @@ describe('手机端子代理卡展开底部 padding 留白（消除紧挨底边�
   });
 });
 
+/**
+ * 契约 29：子代理任务卡「动效赋能 + 极简紧凑状态机」。
+ *
+ * 两条都在真实用户可见面上：
+ *  · 执行态的表现力**全部**由左侧 Bot 圆片的金色星轨承载（`engine-orbit-ring` + 3 颗
+ *    `brand-sparkle`，几何见 `AgentOrbitRing.test.tsx`），标题行**绝不**再堆
+ *    `Delegating` / `Done` / 免审批（`autoApproved`）这类冗余标签 —— 那会白吃掉
+ *    50~60px 标题宽度；
+ *  · 完成态静默收敛为静态中性浅底（`bg-bg-hover text-ink-faint`），只有异常才显式标红。
+ */
+describe('子代理任务卡 · 动效承载与极简状态机（契约 29）', () => {
+  /** 卡头左侧图标圆片（24px，`aria-hidden`）。 */
+  const iconCircle = (el: HTMLElement): HTMLElement | null =>
+    el.querySelector('span[aria-hidden].rounded-full') as HTMLElement | null;
+
+  it('★ 执行态：星轨只挂在 Bot 圆片上，标题行不出现 Delegating / Done / 免审批冗余标签', async () => {
+    const el = await render({ ...BASE, status: 'in_progress', task: { progress: { line: 'L' } } });
+    expect(el.querySelector('.engine-orbit-ring'), '执行态必须有星轨').toBeTruthy();
+    expect(el.querySelector('[data-ic="bot"]'), '执行态圆片是 Bot').toBeTruthy();
+    // 冗余标签绝迹（中英文都查：这些词一旦回流就是「吃掉标题宽度」的元凶）。
+    for (const word of ['Delegating', 'Done', 'autoApproved', '已委派', '已完成', '免审批']) {
+      expect(el.textContent, `标题行不得出现冗余标签「${word}」`).not.toContain(word);
+    }
+  });
+
+  it('★ 完成态：星轨静默收敛（去动效）、圆片回静态中性浅底，且仍无 Done 标签', async () => {
+    const el = await render({ ...BASE, status: 'completed' });
+    expect(el.querySelector('.engine-orbit-ring'), '完成态不得残留星轨').toBeNull();
+    const circle = iconCircle(el);
+    expect(circle, '圆片必须在（几何不塌）').toBeTruthy();
+    expect(circle!.className, '完成态 = 静态中性浅底').toContain('bg-bg-hover');
+    expect(circle!.className).toContain('text-ink-faint');
+    expect(circle!.className, '完成态不得标红').not.toContain('bg-err/10');
+    expect(el.textContent).not.toContain('Done');
+  });
+
+  it('★ 异常显式标红 / 取消标中性（只有异常才破例上色）', async () => {
+    const failed = await render({ ...BASE, status: 'failed' });
+    expect(failed.querySelector('.engine-orbit-ring'), '失败态无动效').toBeNull();
+    const failedCircle = iconCircle(failed);
+    expect(failedCircle!.className, '失败必须标红').toContain('bg-err/10');
+    expect(failedCircle!.className).toContain('text-err');
+
+    act(() => root.unmount());
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+
+    const canceled = await render({ ...BASE, status: 'canceled' });
+    const canceledCircle = iconCircle(canceled);
+    expect(canceledCircle!.className, '取消只标中性灰，不标红').toContain('bg-bg-hover');
+    expect(canceledCircle!.className).not.toContain('bg-err/10');
+  });
+});

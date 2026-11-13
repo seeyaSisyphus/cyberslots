@@ -21,6 +21,8 @@ type AdapterInternals = {
   onNotification(method: string, params: Json): void;
   onServerRequest(method: string, params: Json): Promise<unknown>;
   resetBackgroundLedger(): void;
+  /** 私有 JSON-RPC 连接（goal 用例注入桩；类型扩展不新增类型断言）。 */
+  rpc: unknown;
 };
 
 function makeAdapter(): { adapter: CodexAdapter; as: AdapterInternals; events: EngineEvent[] } {
@@ -1639,5 +1641,81 @@ describe('CodexAdapter steer 回合中止收尾', () => {
     expect(events.some((e) => e.type === 'steer.cancelled')).toBe(false);
     expect(events.some((e) => e.type === 'turn.ended')).toBe(true);
     void adapter.dispose();
+  });
+});
+
+/** 原生 Goal 运行时替换（Live Edit）回归 —— 契约 158。 */
+const goalUpdates = (events: EngineEvent[]) =>
+  events.filter((event): event is Extract<EngineEvent, { type: 'goal.update' }> => event.type === 'goal.update');
+
+describe('CodexAdapter · setGoal（运行时替换 / Live Edit）', () => {
+  it('★ replace 语义：先 clear 再 set(objective, active)，并广播新 goal 快照', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const calls: Array<{ method: string; params: Json }> = [];
+    as.rpc = {
+      request: (method: string, params: Json) => {
+        calls.push({ method, params });
+        if (method === 'thread/goal/set') {
+          return Promise.resolve({
+            goal: { objective: '新目标', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 },
+          });
+        }
+        return Promise.resolve({});
+      },
+      close: () => undefined,
+    };
+
+    await adapter.setGoal('新目标');
+
+    expect(calls.map((call) => call.method)).toEqual(['thread/goal/clear', 'thread/goal/set']);
+    expect(calls[1]!.params).toMatchObject({ threadId: 'thread-parent', objective: '新目标', status: 'active' });
+    expect(goalUpdates(events).at(-1)?.goal).toMatchObject({ objective: '新目标', status: 'active' });
+  });
+
+  it('★ 替换窗口内吞掉引擎的 cleared（不闪「无目标」）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.rpc = {
+      request: (method: string) => {
+        if (method === 'thread/goal/clear') {
+          // 模拟官方 FIFO：cleared 通知在 clear 响应前后到达（此刻仍在替换窗口内）。
+          as.onNotification('thread/goal/cleared', {});
+          return Promise.resolve({ cleared: true });
+        }
+        return Promise.resolve({ goal: { objective: '新目标', status: 'active' } });
+      },
+      close: () => undefined,
+    };
+
+    await adapter.setGoal('新目标');
+
+    expect(goalUpdates(events).filter((event) => event.goal === null)).toEqual([]);
+    expect(goalUpdates(events).at(-1)?.goal).toMatchObject({ objective: '新目标' });
+  });
+
+  it('窗口外收到 cleared → 按「无 goal」广播（不合成完成公告）', () => {
+    const { as, events } = makeAdapter();
+    as.onNotification('thread/goal/cleared', {});
+    expect(goalUpdates(events)).toEqual([{ type: 'goal.update', goal: null }]);
+  });
+
+  it('clear 方法不存在（老版本）→ 退化 update 语义并留审计，不抛错', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const calls: string[] = [];
+    as.rpc = {
+      request: (method: string) => {
+        calls.push(method);
+        if (method === 'thread/goal/clear') return Promise.reject(new Error('method not found'));
+        return Promise.resolve({ goal: { objective: 'X', status: 'active' } });
+      },
+      close: () => undefined,
+    };
+    await expect(adapter.setGoal('X')).resolves.toBeUndefined();
+    expect(calls).toEqual(['thread/goal/clear', 'thread/goal/set']);
+    expect(goalUpdates(events).at(-1)?.goal).toMatchObject({ objective: 'X' });
+  });
+
+  it('编辑门禁：supportsLiveGoalEdit 为真（运行中可替换，不需要重开会话）', () => {
+    const { adapter } = makeAdapter();
+    expect(adapter.supportsLiveGoalEdit).toBe(true);
   });
 });

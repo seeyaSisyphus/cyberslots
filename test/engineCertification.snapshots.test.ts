@@ -413,6 +413,8 @@ describe('引擎版本认证清单与录制证据', () => {
       derived: false,
       synthetic: false,
       'legacy-unverified': false,
+      // 运行期采集：可回放、可导出，但**不是**认证证据（现场帧没有 probe 版本背书）。
+      'runtime-capture': false,
     };
     for (const source of Object.keys(expected) as ScenarioSource[]) {
       expect(isCertifiableSource(source), `source=${source}`).toBe(expected[source]);

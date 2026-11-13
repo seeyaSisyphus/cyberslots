@@ -715,8 +715,34 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
     await p.adapter.dispose();
   });
 
+  it('antigravity：execute 卡的后台回执（task id）→ started，计数为 1（不硬造 second）', async () => {
+    // agy ≤1.5.0 在 ACP 里给后台命令回 `Tool is running as a background task with task id: …`
+    // （1.5.1+ 改为只在 turn end 晋升 in_progress 卡；两条路都归同一个 BackgroundLedger）。
+    // 这里钉 ACP 文本这条：文本出现即登记 alive=1，且**同一 callId 只登记一次**。
+    const h = createAntigravityHarness({
+      promptHandler: `
+        const callId = 'call-bg-1';
+        update({ sessionUpdate: 'tool_call', toolCallId: callId, name: 'run_command', kind: 'execute', status: 'in_progress', title: 'sleep 30', rawInput: { CommandLine: 'sleep 30', IsDaemon: true } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: callId, status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'Tool is running as a background task with task id: ' + state.sessionId + '/task-7' } }] });
+        // 第二帧同样的文本（终态帧带同一回执）不得重复计数。
+        update({ sessionUpdate: 'tool_call_update', toolCallId: callId, status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'Tool is running as a background task with task id: ' + state.sessionId + '/task-7' } }] });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    try {
+      await h.adapter.start();
+      await h.adapter.prompt('start it in the background');
+      await waitFor(() => of(h.events, 'background.status').length >= 1);
+      const bg = of(h.events, 'background.status');
+      expect(bg.filter((e) => e.change === 'started').map((e) => e.alive)).toEqual([1]);
+      expect(bg.every((e) => e.alive >= 0), '计数不得为负').toBe(true);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'];
+    const covered: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'antigravity'];
     assertFaceCoverage('backgroundLedger', covered);
     // 并集：covered ∪ unsupported（下方负锚点用例）= 全部引擎。
     // 由「声明 unsupported 的引擎必须过负锚点」显式登记 —— 显式清单，不静默漏。
@@ -726,8 +752,10 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无后台账本）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].backgroundLedger.state === 'unsupported');
-    // pi 核心无后台任务（run 结束即静止）；qoder/antigravity 的 ACP 无 task_* 事件族。
-    expect(unsupported.sort()).toEqual(['antigravity', 'pi', 'qoder']);
+    // pi 核心无后台任务（run 结束即静止）；qoder 的 ACP 无 task_* 事件族。
+    // antigravity 不再在列：它的 execute 卡后台回执 / turn-end 晋升都会进 BackgroundLedger
+    // （本面上方那条 positive 用例即证据），能力表已声明 native。
+    expect(unsupported.sort()).toEqual(['pi', 'qoder']);
   });
 
 });

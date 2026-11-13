@@ -20,11 +20,13 @@
     ],
     "antigravity": [
       "plan",
-      "resume"
-    ],
-    "omp": [
       "resume",
       "background"
+    ],
+    "omp": [
+      "background",
+      "compact",
+      "resume"
     ],
     "dsh": [
       "plan",

@@ -77,10 +77,11 @@ async function replayEvents(frames: unknown[]): Promise<unknown[]> {
   }
   await turn.catch(() => undefined);
   await adapter.dispose();
-  // 去掉墙钟字段（durationMs 是 Date.now 差值），其余字段全量保留。
+  // pi 的比对是**直接 toEqual 事件数组**（不经过 stableStringify），所以墙钟字段要在
+  // 这里显式归零；其余字段全量保留（上游多出/少掉事件正是要看的漂移）。
   return events.map((e) => {
     const copy = { ...e } as Record<string, unknown>;
-    delete copy.durationMs;
+    if ('durationMs' in copy) copy.durationMs = 0;
     return copy;
   });
 }

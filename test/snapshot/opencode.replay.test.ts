@@ -69,6 +69,7 @@ function normalizeFrames(frames: unknown[], sessionId?: string): unknown {
   for (const frame of wireEvents(frames)) {
     internals.onSse({ type: frame.type, data: frame.data ?? {} });
   }
+  // 墙钟字段（durationMs）由 `replay.ts` 的 stableStringify 统一归零，这里不再重复处理。
   return events;
 }
 
@@ -116,7 +117,6 @@ describe(`opencode 适配器会话回放（${scenarios.length} 个场景）`, ()
       expect(meta.description.length, `${scenario} 缺少 description`).toBeGreaterThan(0);
       // todowrite 是仓外 mock provider 产出的历史夹具（可回放、不得认证）；
       // basic-turn 起是 recorder 真机录制（probe 证据，可认证）。
-      const isRecorded = meta.source === 'recorded';
       if (scenario === 'todowrite') {
         expect(meta.source, 'todowrite 必须标注 source:legacy-unverified').toBe('legacy-unverified');
       } else {
@@ -125,7 +125,7 @@ describe(`opencode 适配器会话回放（${scenarios.length} 个场景）`, ()
       }
       expect(meta.protocolGen, `${scenario}/snapshot.json 缺少 protocolGen`).toBe('opencode.sse.v2');
 
-      // resume 是两段录制：只回放**第二段**（续接后的回合），第一段用于建立会话。
+      // 两段式录制（resume/compact）按 phase 2 切片取最终会话 id；replayScenario 按完整夹具归一化。
       const metaWithPhases = meta as { phases?: Array<{ frames: number }> };
       const allFrames = readWireFrames(ref);
       const phaseStart = (metaWithPhases.phases ?? [])
@@ -166,18 +166,49 @@ describe(`opencode 适配器会话回放（${scenarios.length} 个场景）`, ()
         return;
       }
       // 真机场景的通用锚点：必须有回合收尾（不能是空回放）。
-      const ended = events.filter((event) => event.type === 'turn.ended') as Array<{ reason?: string }>;
+      const ended = events.filter((event) => event.type === 'turn.ended') as Array<{ stopReason?: string }>;
       expect(ended.length, `${scenario} 没有回合收尾`).toBeGreaterThan(0);
       if (scenario === 'cancel') {
         // 取消场景的终态必须是 cancelled（不是 end_turn / error），且不要求正文。
-        expect(JSON.stringify(ended)).toContain('cancelled');
+        expect(
+          ended.some((event) => event.stopReason === 'cancelled'),
+          'cancel 的终态必须是 cancelled',
+        ).toBe(true);
       } else {
         expect(
           events.some((event) => event.type === 'text.delta'),
           `${scenario} 没有正文增量`,
         ).toBe(true);
       }
-      expect(isRecorded).toBe(meta.source === 'recorded');
+      if (scenario === 'compact') {
+        // 压缩卡必须**成对**：in_progress 开卡 → completed 收卡（引擎侧 `session.compaction.*`
+        // 驱动）。只开不收 = 卡片永久停在「正在压缩上下文」。
+        const cards = events.filter(
+          (event) => event.type === 'tool.upsert' && (event as { toolKind?: string }).toolKind === 'compact',
+        ) as Array<{ status?: string }>;
+        expect(cards.length, `${scenario} 没有压缩卡`).toBeGreaterThan(0);
+        expect(cards.at(-1)?.status, `${scenario} 压缩卡未收口`).toBe('completed');
+      }
+      if (scenario === 'approval') {
+        // 审批面：必须解析出**非提问**的 permission.request（问答走 question 场景）。
+        // 注：回放不代替用户作答，所以这里不要求 permission.resolved —— 应答链路
+        // （`permission/reply` → `permission.replied`）由 OpencodeAdapter 单测覆盖；
+        // 本场景的夹具是在 `configProfile=permission-ask` 下真机录的（见 snapshot.json）。
+        const asks = events.filter(
+          (event) => event.type === 'permission.request' && (event as { isQuestion?: boolean }).isQuestion === false,
+        );
+        expect(asks.length, `${scenario} 没有解析出审批请求`).toBeGreaterThan(0);
+        expect(meta.configProfile, 'approval 夹具必须标注 permission-ask 配置档').toBe('permission-ask');
+      }
+      if (scenario === 'background') {
+        // 适配器直连录制看不到 SessionManager 合成的 `background.tasks` 全量快照，
+        // 看到的是引擎侧增量：`background.status{alive}` / `background.task.upsert`。
+        // 这条断言防「录了但后台通道没被点亮」的空转夹具。
+        const bg = events.filter(
+          (event) => event.type === 'background.status' || event.type === 'background.task.upsert',
+        );
+        expect(bg.length, `${scenario} 没有后台任务事件（后台通道未被点亮）`).toBeGreaterThan(0);
+      }
     });
   }
 });

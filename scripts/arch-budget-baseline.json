@@ -21,9 +21,9 @@
       "bytes": 112854
     },
     "mobile/src/pages/SessionPage.tsx": {
-      "branches": 1425,
-      "statements": 3369,
-      "bytes": 358711
+      "branches": 1419,
+      "statements": 3362,
+      "bytes": 358186
     },
     "mobile/src/store/remoteStore.ts": {
       "branches": 407,
@@ -41,9 +41,9 @@
       "bytes": 71311
     },
     "src/main/engine/SessionManager.ts": {
-      "branches": 2193,
+      "branches": 2195,
       "statements": 5045,
-      "bytes": 695148
+      "bytes": 695806
     },
     "src/main/engine/changeTracker.ts": {
       "branches": 849,
@@ -56,9 +56,9 @@
       "bytes": 104451
     },
     "src/main/remote/rpcHandler.ts": {
-      "branches": 1258,
-      "statements": 2369,
-      "bytes": 261415
+      "branches": 1257,
+      "statements": 2363,
+      "bytes": 261380
     },
     "src/main/webbrowser/WebBrowserService.ts": {
       "branches": 1013,
@@ -76,9 +76,9 @@
       "bytes": 202818
     },
     "src/renderer/src/components/SettingsView.tsx": {
-      "branches": 646,
-      "statements": 1092,
-      "bytes": 221497
+      "branches": 624,
+      "statements": 1076,
+      "bytes": 207091
     },
     "src/renderer/src/components/workspace/FilePreview.tsx": {
       "branches": 643,
@@ -7395,44 +7395,44 @@
     },
     {
       "date": "2026-11-12",
-      "path": "src/main/engine/dsh/DshAdapter.ts",
-      "action": "lower",
-      "from": {
-        "branches": 691,
-        "statements": 1721,
-        "bytes": 227009
-      },
-      "to": {
-        "branches": 664,
-        "statements": 1664,
-        "bytes": 221665
-      },
-      "reason": "实测下降：branches 691→664, statements 1721→1664, bytes 227009→221665"
-    },
-    {
-      "date": "2026-11-12",
       "path": "src/main/engine/pi/PiAdapter.ts",
-      "action": "lower",
+      "action": "accept",
       "from": {
         "branches": 414,
         "statements": 999,
         "bytes": 86918
       },
       "to": {
-        "branches": 391,
-        "statements": 951,
-        "bytes": 82621
+        "branches": 407,
+        "statements": 1000,
+        "bytes": 86014
       },
-      "reason": "实测下降：branches 414→391, statements 999→951, bytes 86918→82621"
+      "reason": "P3 抽 piUiCard：适配器多一次纯函数调用语句（statements 999→1000），branches 414→407 / bytes 86918→86014 同步下降"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/pi/PiAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 407,
+        "statements": 1000,
+        "bytes": 86014
+      },
+      "to": {
+        "branches": 393,
+        "statements": 973,
+        "bytes": 85458
+      },
+      "reason": "实测下降：branches 407→393, statements 1000→973, bytes 86014→85458"
     },
     {
       "date": "2026-11-12",
       "path": "src/main/engine/pi/PiAdapter.ts",
       "action": "prune",
       "from": {
-        "branches": 391,
-        "statements": 951,
-        "bytes": 82621
+        "branches": 393,
+        "statements": 973,
+        "bytes": 85458
       },
       "to": {
         "branches": 0,
@@ -7440,38 +7440,6 @@
         "bytes": 0
       },
       "reason": "已落入政策上限，移出祖父基线"
-    },
-    {
-      "date": "2026-11-12",
-      "path": "src/main/engine/codex/CodexAdapter.ts",
-      "action": "lower",
-      "from": {
-        "branches": 729,
-        "statements": 1603,
-        "bytes": 203374
-      },
-      "to": {
-        "branches": 666,
-        "statements": 1477,
-        "bytes": 190313
-      },
-      "reason": "实测下降：branches 729→666, statements 1603→1477, bytes 203374→190313"
-    },
-    {
-      "date": "2026-11-12",
-      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
-      "action": "lower",
-      "from": {
-        "branches": 733,
-        "statements": 1649,
-        "bytes": 195767
-      },
-      "to": {
-        "branches": 695,
-        "statements": 1571,
-        "bytes": 184901
-      },
-      "reason": "实测下降：branches 733→695, statements 1649→1571, bytes 195767→184901"
     },
     {
       "date": "2026-11-12",
@@ -7483,11 +7451,155 @@
         "bytes": 198624
       },
       "to": {
-        "branches": 705,
-        "statements": 1670,
-        "bytes": 195193
+        "branches": 719,
+        "statements": 1689,
+        "bytes": 197862
       },
-      "reason": "实测下降：branches 727→705, statements 1703→1670, bytes 198624→195193"
+      "reason": "实测下降：branches 727→719, statements 1703→1689, bytes 198624→197862"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 719,
+        "statements": 1689,
+        "bytes": 197862
+      },
+      "to": {
+        "branches": 709,
+        "statements": 1663,
+        "bytes": 196640
+      },
+      "reason": "实测下降：branches 719→709, statements 1689→1663, bytes 197862→196640"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 709,
+        "statements": 1663,
+        "bytes": 196640
+      },
+      "to": {
+        "branches": 703,
+        "statements": 1652,
+        "bytes": 194466
+      },
+      "reason": "实测下降：branches 709→703, statements 1663→1652, bytes 196640→194466"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 703,
+        "statements": 1652,
+        "bytes": 194466
+      },
+      "to": {
+        "branches": 700,
+        "statements": 1650,
+        "bytes": 193925
+      },
+      "reason": "实测下降：branches 703→700, statements 1652→1650, bytes 194466→193925"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2193,
+        "statements": 5045,
+        "bytes": 695148
+      },
+      "to": {
+        "branches": 2195,
+        "statements": 5047,
+        "bytes": 695807
+      },
+      "reason": "功能新增：pi/qoder 运行期 wire 采集接线（默认关，开启后才注入 createChannel），SessionManager +2 处条件展开"
+    },
+    {
+      "date": "2026-11-12",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "accept",
+      "from": {
+        "branches": 2195,
+        "statements": 5047,
+        "bytes": 695807
+      },
+      "to": {
+        "branches": 2196,
+        "statements": 5048,
+        "bytes": 696137
+      },
+      "reason": "功能新增：opencode 运行期 SSE 采集接线（默认关，开启后才注入 onSseTap），SessionManager +330 bytes"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/dsh/DshAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 691,
+        "statements": 1721,
+        "bytes": 227009
+      },
+      "to": {
+        "branches": 690,
+        "statements": 1721,
+        "bytes": 226885
+      },
+      "reason": "实测下降：branches 691→690, bytes 227009→226885"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 700,
+        "statements": 1650,
+        "bytes": 193925
+      },
+      "to": {
+        "branches": 697,
+        "statements": 1645,
+        "bytes": 193851
+      },
+      "reason": "实测下降：branches 700→697, statements 1650→1645, bytes 193925→193851"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "lower",
+      "from": {
+        "branches": 2196,
+        "statements": 5048,
+        "bytes": 696137
+      },
+      "to": {
+        "branches": 2196,
+        "statements": 5047,
+        "bytes": 695872
+      },
+      "reason": "实测下降：statements 5048→5047, bytes 696137→695872"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "mobile/src/pages/SessionPage.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 1425,
+        "statements": 3369,
+        "bytes": 358711
+      },
+      "to": {
+        "branches": 1419,
+        "statements": 3362,
+        "bytes": 358186
+      },
+      "reason": "实测下降：branches 1425→1419, statements 3369→3362, bytes 358711→358186"
     },
     {
       "date": "2026-11-13",
@@ -7499,75 +7611,11 @@
         "bytes": 415454
       },
       "to": {
-        "branches": 1461,
-        "statements": 3248,
-        "bytes": 400346
-      },
-      "reason": "实测下降：branches 1513→1461, statements 3382→3248, bytes 415454→400346"
-    },
-    {
-      "date": "2026-11-13",
-      "path": "src/main/engine/omp/OmpAdapter.ts",
-      "action": "lower",
-      "from": {
-        "branches": 1309,
-        "statements": 2632,
-        "bytes": 266723
-      },
-      "to": {
-        "branches": 1280,
-        "statements": 2580,
-        "bytes": 260323
-      },
-      "reason": "实测下降：branches 1309→1280, statements 2632→2580, bytes 266723→260323"
-    },
-    {
-      "date": "2026-11-13",
-      "path": "src/main/engine/omp/OmpAdapter.ts",
-      "action": "lower",
-      "from": {
-        "branches": 1280,
-        "statements": 2580,
-        "bytes": 260323
-      },
-      "to": {
-        "branches": 130,
-        "statements": 376,
-        "bytes": 34954
-      },
-      "reason": "实测下降：branches 1280→130, statements 2580→376, bytes 260323→34954"
-    },
-    {
-      "date": "2026-11-13",
-      "path": "src/main/engine/omp/OmpAdapter.ts",
-      "action": "prune",
-      "from": {
-        "branches": 130,
-        "statements": 376,
-        "bytes": 34954
-      },
-      "to": {
-        "branches": 0,
-        "statements": 0,
-        "bytes": 0
-      },
-      "reason": "已落入政策上限，移出祖父基线"
-    },
-    {
-      "date": "2026-11-13",
-      "path": "src/main/engine/claude/ClaudeAdapter.ts",
-      "action": "lower",
-      "from": {
-        "branches": 1461,
-        "statements": 3248,
-        "bytes": 400346
-      },
-      "to": {
         "branches": 175,
-        "statements": 643,
-        "bytes": 50731
+        "statements": 642,
+        "bytes": 50644
       },
-      "reason": "实测下降：branches 1461→175, statements 3248→643, bytes 400346→50731"
+      "reason": "实测下降：branches 1513→175, statements 3382→642, bytes 415454→50644"
     },
     {
       "date": "2026-11-13",
@@ -7575,8 +7623,8 @@
       "action": "prune",
       "from": {
         "branches": 175,
-        "statements": 643,
-        "bytes": 50731
+        "statements": 642,
+        "bytes": 50644
       },
       "to": {
         "branches": 0,
@@ -7590,16 +7638,16 @@
       "path": "src/main/engine/codex/CodexAdapter.ts",
       "action": "lower",
       "from": {
-        "branches": 666,
-        "statements": 1477,
-        "bytes": 190313
+        "branches": 729,
+        "statements": 1603,
+        "bytes": 203374
       },
       "to": {
         "branches": 105,
-        "statements": 364,
-        "bytes": 35051
+        "statements": 366,
+        "bytes": 35123
       },
-      "reason": "实测下降：branches 666→105, statements 1477→364, bytes 190313→35051"
+      "reason": "实测下降：branches 729→105, statements 1603→366, bytes 203374→35123"
     },
     {
       "date": "2026-11-13",
@@ -7607,40 +7655,8 @@
       "action": "prune",
       "from": {
         "branches": 105,
-        "statements": 364,
-        "bytes": 35051
-      },
-      "to": {
-        "branches": 0,
-        "statements": 0,
-        "bytes": 0
-      },
-      "reason": "已落入政策上限，移出祖父基线"
-    },
-    {
-      "date": "2026-11-13",
-      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
-      "action": "lower",
-      "from": {
-        "branches": 695,
-        "statements": 1571,
-        "bytes": 184901
-      },
-      "to": {
-        "branches": 238,
-        "statements": 738,
-        "bytes": 94442
-      },
-      "reason": "实测下降：branches 695→238, statements 1571→738, bytes 184901→94442"
-    },
-    {
-      "date": "2026-11-13",
-      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
-      "action": "prune",
-      "from": {
-        "branches": 238,
-        "statements": 738,
-        "bytes": 94442
+        "statements": 366,
+        "bytes": 35123
       },
       "to": {
         "branches": 0,
@@ -7654,25 +7670,25 @@
       "path": "src/main/engine/dsh/DshAdapter.ts",
       "action": "lower",
       "from": {
-        "branches": 664,
-        "statements": 1664,
-        "bytes": 221665
+        "branches": 690,
+        "statements": 1721,
+        "bytes": 226885
       },
       "to": {
-        "branches": 376,
-        "statements": 992,
-        "bytes": 121929
+        "branches": 377,
+        "statements": 1002,
+        "bytes": 122276
       },
-      "reason": "实测下降：branches 664→376, statements 1664→992, bytes 221665→121929"
+      "reason": "实测下降：branches 690→377, statements 1721→1002, bytes 226885→122276"
     },
     {
       "date": "2026-11-13",
       "path": "src/main/engine/dsh/DshAdapter.ts",
       "action": "prune",
       "from": {
-        "branches": 376,
-        "statements": 992,
-        "bytes": 121929
+        "branches": 377,
+        "statements": 1002,
+        "bytes": 122276
       },
       "to": {
         "branches": 0,
@@ -7715,28 +7731,28 @@
     },
     {
       "date": "2026-11-13",
-      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
       "action": "lower",
       "from": {
-        "branches": 705,
-        "statements": 1670,
-        "bytes": 195193
+        "branches": 733,
+        "statements": 1649,
+        "bytes": 195767
       },
       "to": {
-        "branches": 258,
-        "statements": 677,
-        "bytes": 90329
+        "branches": 245,
+        "statements": 742,
+        "bytes": 94520
       },
-      "reason": "实测下降：branches 705→258, statements 1670→677, bytes 195193→90329"
+      "reason": "实测下降：branches 733→245, statements 1649→742, bytes 195767→94520"
     },
     {
       "date": "2026-11-13",
-      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "path": "src/main/engine/kimi/KimiKapAdapter.ts",
       "action": "prune",
       "from": {
-        "branches": 258,
-        "statements": 677,
-        "bytes": 90329
+        "branches": 245,
+        "statements": 742,
+        "bytes": 94520
       },
       "to": {
         "branches": 0,
@@ -7744,6 +7760,118 @@
         "bytes": 0
       },
       "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/omp/OmpAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1309,
+        "statements": 2632,
+        "bytes": 266723
+      },
+      "to": {
+        "branches": 131,
+        "statements": 376,
+        "bytes": 34955
+      },
+      "reason": "实测下降：branches 1309→131, statements 2632→376, bytes 266723→34955"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/omp/OmpAdapter.ts",
+      "action": "prune",
+      "from": {
+        "branches": 131,
+        "statements": 376,
+        "bytes": 34955
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 697,
+        "statements": 1645,
+        "bytes": 193851
+      },
+      "to": {
+        "branches": 261,
+        "statements": 666,
+        "bytes": 90088
+      },
+      "reason": "实测下降：branches 697→261, statements 1645→666, bytes 193851→90088"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/opencode/OpencodeAdapter.ts",
+      "action": "prune",
+      "from": {
+        "branches": 261,
+        "statements": 666,
+        "bytes": 90088
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/SessionManager.ts",
+      "action": "lower",
+      "from": {
+        "branches": 2196,
+        "statements": 5047,
+        "bytes": 695872
+      },
+      "to": {
+        "branches": 2195,
+        "statements": 5045,
+        "bytes": 695806
+      },
+      "reason": "实测下降：branches 2196→2195, statements 5047→5045, bytes 695872→695806"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/remote/rpcHandler.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1258,
+        "statements": 2369,
+        "bytes": 261415
+      },
+      "to": {
+        "branches": 1257,
+        "statements": 2363,
+        "bytes": 261380
+      },
+      "reason": "实测下降：branches 1258→1257, statements 2369→2363, bytes 261415→261380"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/renderer/src/components/SettingsView.tsx",
+      "action": "lower",
+      "from": {
+        "branches": 646,
+        "statements": 1092,
+        "bytes": 221497
+      },
+      "to": {
+        "branches": 624,
+        "statements": 1076,
+        "bytes": 207091
+      },
+      "reason": "实测下降：branches 646→624, statements 1092→1076, bytes 221497→207091"
     }
   ],
   "policyHistory": []

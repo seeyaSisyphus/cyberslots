@@ -6,6 +6,7 @@
  * 而不是在测试里复刻一遍生成逻辑 —— 复刻会让两边各自演化。
  */
 import { execFileSync, spawnSync } from 'node:child_process';
+import { strictFailuresFor } from '../scripts/engine-scenario-coverage.mjs';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -111,11 +112,12 @@ describe('引擎×场景 覆盖总表', () => {
       const sum = statuses.reduce((acc, [, value]) => acc + value, 0);
       expect(bucket.total, `${engine} 的 total 与分状态之和不一致`).toBe(sum);
     }
-    // 已知事实的可执行锚点：opencode/qoder 仍未接上录制（covered=0）；pi 已用
-    // createChannel 通道真机重录（basic-turn @1.5.2），但 T2 引擎不进 G2 基线要求，
-    // 所以它记在 extra 而不是 covered —— 有人偷偷改表或伪造覆盖率会立刻红。
+    // T2 引擎（pi / opencode / qoder）不进 G2 基线要求，因此 covered 恒为 0，
+    // 但各自都有真机录制记入 extra —— 防止退回零录制或错计入 covered。
     expect(byEngine.opencode?.covered ?? 0).toBe(0);
+    expect(byEngine.opencode?.extra ?? 0).toBeGreaterThan(0);
     expect(byEngine.qoder?.covered ?? 0).toBe(0);
+    expect(byEngine.qoder?.extra ?? 0).toBeGreaterThan(0);
     expect(byEngine.pi?.covered ?? 0).toBe(0);
     // pi 已重录六个场景（basic-turn / edit / shell / cancel / steer / resume），全部记
     // extra（T2 不进基线要求）。
@@ -131,13 +133,20 @@ describe('引擎×场景 覆盖总表', () => {
     const legacy = spawnSync(process.execPath, [SCRIPT, '--check', '--fail-on-legacy'], { encoding: 'utf8' });
     expect(legacy.status, '--fail-on-legacy 在存在 legacy 夹具时必须非零').toBe(1);
     expect(legacy.stderr).toContain('严格档未通过');
-    // 发布前档：当前 qoder/basic-turn 是环境阻塞，`--fail-on-blocked` 必须红并点名格子。
+    // 发布前档：当前**已无 blocked 格**（qoder 登录后 5 场景真机录成），所以实跑必须放行；
+    // 「真会红」由下面的纯函数反例证明（脚本内联 if 无法在单测里被证伪）。
     const blocked = spawnSync(process.execPath, [SCRIPT, '--check', '--fail-on-blocked'], {
       encoding: 'utf8',
     });
-    expect(blocked.status, '--fail-on-blocked 在存在环境阻塞时必须非零').toBe(1);
-    expect(blocked.stderr).toContain('blocked=');
-    expect(blocked.stderr).toContain('qoder/basic-turn');
+    expect(blocked.status, `当前没有环境阻塞时 --fail-on-blocked 必须放行：${blocked.stderr}`).toBe(0);
+    const blockedFailures = strictFailuresFor(
+      { blocked: 1, legacy: 0, unregisteredDrift: 0 },
+      [{ engine: 'qoder', scenario: 'basic-turn', status: 'blocked' }],
+      { blocked: true },
+    );
+    expect(blockedFailures).toEqual(['blocked=1（qoder/basic-turn）']);
+    // 开关未开时不得误报（否则发布前档就没法按需关闭）。
+    expect(strictFailuresFor({ blocked: 1 }, [], { blocked: false })).toEqual([]);
 
     // 反向：普通 check 不受影响。
     const plain = spawnSync(process.execPath, [SCRIPT, '--check'], { encoding: 'utf8' });

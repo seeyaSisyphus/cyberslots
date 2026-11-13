@@ -1,0 +1,294 @@
+{
+  "changes": [],
+  "events": {
+    "counts": {
+      "error": 0,
+      "permission.request": 0,
+      "permission.resolved": 0,
+      "text.delta": 1,
+      "thinking.delta": 76,
+      "tool.upsert": 2,
+      "turn.ended": 2,
+      "turn.started": 2
+    },
+    "endings": [
+      {
+        "stopReason": "end_turn",
+        "turnId": 1,
+        "usage": {
+          "apiCalls": 1,
+          "cachedInputTokens": 14208,
+          "contextMax": 1048576,
+          "contextUsed": 12479,
+          "inputTokens": 92456,
+          "outputTokens": 78,
+          "totalTokens": 92534
+        }
+      },
+      {
+        "stopReason": "background",
+        "turnId": 2,
+        "usage": null
+      }
+    ]
+  },
+  "messages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          3,
+          5,
+          2,
+          8,
+          3,
+          7,
+          9,
+          2,
+          3,
+          5,
+          9,
+          9,
+          9,
+          5,
+          6,
+          1,
+          9,
+          3,
+          3,
+          12,
+          1,
+          2,
+          2,
+          1,
+          2,
+          2,
+          1,
+          1,
+          1,
+          2,
+          3,
+          1,
+          2,
+          2,
+          1,
+          2,
+          2,
+          2,
+          2,
+          6,
+          6,
+          2,
+          3,
+          6,
+          3,
+          7,
+          9,
+          1,
+          7,
+          5,
+          6,
+          3,
+          1,
+          4,
+          2,
+          10,
+          1,
+          4,
+          2,
+          5,
+          6,
+          4,
+          2,
+          2,
+          7,
+          5,
+          6,
+          2,
+          2,
+          1,
+          4,
+          4,
+          5,
+          4,
+          6,
+          1
+        ],
+        "placeholders": 76,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          2
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "engine": "omp",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "usage": {
+        "apiCalls": 1,
+        "cachedInputTokens": 14208,
+        "contextMax": 1048576,
+        "contextUsed": 12479,
+        "inputTokens": 92456,
+        "outputTokens": 78,
+        "totalTokens": 92534
+      }
+    },
+    {
+      "additions": null,
+      "changeKind": null,
+      "deletions": null,
+      "diff": null,
+      "kind": "tool_call",
+      "locations": [],
+      "patch": null,
+      "status": "completed",
+      "text": null,
+      "title": {
+        "lengths": [],
+        "placeholders": 0,
+        "residualChars": 52
+      },
+      "toolKind": "compact",
+      "toolName": null,
+      "turnId": 2
+    }
+  ],
+  "remote": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          3,
+          5,
+          2,
+          8,
+          3,
+          7,
+          9,
+          2,
+          3,
+          5,
+          9,
+          9,
+          9,
+          5,
+          6,
+          1,
+          9,
+          3,
+          3,
+          12,
+          1,
+          2,
+          2,
+          1,
+          2,
+          2,
+          1,
+          1,
+          1,
+          2,
+          3,
+          1,
+          2,
+          2,
+          1,
+          2,
+          2,
+          2,
+          2,
+          6,
+          6,
+          2,
+          3,
+          6,
+          3,
+          7,
+          9,
+          1,
+          7,
+          5,
+          6,
+          3,
+          1,
+          4,
+          2,
+          10,
+          1,
+          4,
+          2,
+          5,
+          6,
+          4,
+          2,
+          2,
+          7,
+          5,
+          6,
+          2,
+          2,
+          1,
+          4,
+          4,
+          5,
+          4,
+          6,
+          1
+        ],
+        "placeholders": 76,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          2
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "turnId": 1
+    },
+    {
+      "detail": null,
+      "kind": "tool_call",
+      "locations": [],
+      "status": "completed",
+      "title": {
+        "lengths": [],
+        "placeholders": 0,
+        "residualChars": 52
+      },
+      "toolKind": "compact",
+      "toolName": null,
+      "turnId": 2
+    }
+  ],
+  "terminal": {
+    "ends": 2,
+    "openTurns": [],
+    "starts": 2
+  }
+}

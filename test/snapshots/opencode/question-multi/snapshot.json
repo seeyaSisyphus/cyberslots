@@ -11,5 +11,6 @@
   "isolation": {
     "home": "real",
     "cwd": "temp"
-  }
+  },
+  "modelId": "minimax/MiniMax-M3.1-Flash"
 }

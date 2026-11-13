@@ -1,0 +1,153 @@
+[
+  {
+    "text": "<text:length=81>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=84>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=93>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=85>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=109>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=110>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=85>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=100>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=176>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "status": "in_progress",
+    "title": "subagent",
+    "toolCallId": "chatcmpl-tool-afbf50eec913233d",
+    "toolKind": "task",
+    "toolName": "subagent",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "status": "in_progress",
+    "title": "<text:length=25>",
+    "toolCallId": "chatcmpl-tool-afbf50eec913233d",
+    "toolKind": "task",
+    "toolName": "subagent",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "alive": 1,
+    "change": "started",
+    "pending": 0,
+    "title": "<text:length=25>",
+    "type": "background.status"
+  },
+  {
+    "content": {
+      "background": true,
+      "receipt": true,
+      "subagent": {
+        "agentType": "general"
+      },
+      "taskPrompt": "<text:length=151>",
+      "taskPromptTruncated": false,
+      "text": "已在后台运行，完成后自动汇报 — <text:length=25>"
+    },
+    "status": "in_progress",
+    "title": "<text:length=25>",
+    "toolCallId": "chatcmpl-tool-afbf50eec913233d",
+    "toolKind": "task",
+    "toolName": "subagent",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "subagent": {
+        "model": "<text:length=7>/MiniMax-M3.1-Flash",
+        "modelSource": "engine"
+      }
+    },
+    "toolCallId": "chatcmpl-tool-afbf50eec913233d",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "subagent": {
+        "model": "<text:length=7>/MiniMax-M3.1-Flash",
+        "modelSource": "engine"
+      },
+      "text": "<text:length=495>"
+    },
+    "status": "in_progress",
+    "title": "<text:length=25>",
+    "toolCallId": "chatcmpl-tool-afbf50eec913233d",
+    "toolKind": "task",
+    "toolName": "subagent",
+    "turnId": 1,
+    "type": "tool.upsert"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 12365
+  },
+  {
+    "text": "<text:length=10>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 12501
+  },
+  {
+    "costUsd": 0.00225183,
+    "size": 0,
+    "type": "usage.update",
+    "used": 12501
+  },
+  {
+    "backgroundPending": true,
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 2,
+      "cachedInputTokens": 12032,
+      "contextUsed": 12501,
+      "inputTokens": 24541,
+      "outputTokens": 325,
+      "totalTokens": 24866
+    }
+  }
+]

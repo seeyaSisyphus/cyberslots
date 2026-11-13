@@ -318,8 +318,14 @@ describe('SessionManager.prompt · 「等首次目录」闸门的两条出口', 
 
     // 排空到「闸门已读到适配器信号」：fake timer 的每次 async 推进都会让出事件循环，
     // 因而顺带驱动路由那次真实 fs 扫描的回调（真实宏任务在此完成）。
+    // 每 25 轮让出一次**真实**宏任务：fake timer 的 0ms 推进只排空已入队的微任务，
+    // 真实 fs 扫描的回调在满载（覆盖率 lane）下可能迟迟不落地 —— 纯 fake 排空
+    // 500 轮会把「机器忙」假红成「闸门没读到信号」（2026-11-12 实测）。
     let rounds = 0;
-    while (!gateReadSignal && rounds++ < 500) await vi.advanceTimersByTimeAsync(0);
+    while (!gateReadSignal && rounds++ < 2_000) {
+      await vi.advanceTimersByTimeAsync(0);
+      if (rounds % 25 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+    }
     expect(gateReadSignal, `闸门未走到读适配器信号（排空 ${rounds} 轮）—— 前置不足，非上限出口问题`).toBe(true);
     await vi.advanceTimersByTimeAsync(1_600); // 越过 COMMAND_CATALOG_READY_CAP_MS(1500)
     await expect(pending).resolves.toEqual({ delivered: true });

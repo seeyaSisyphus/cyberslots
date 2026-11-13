@@ -1,34 +1,29 @@
 [
   {
-    "text": "<text:length=70>",
+    "text": "<text:length=41>",
     "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=30>",
-    "turnId": 1,
-    "type": "thinking.delta"
+    "type": "text.delta"
   },
   {
     "status": "in_progress",
-    "title": "<text:length=8>",
-    "toolCallId": "call_00_u3irJSWX4toKoWlFbpu94752",
+    "title": "question",
+    "toolCallId": "call_147ec389c1d6939f4dfd3a2e",
     "toolKind": "other",
-    "toolName": "<text:length=8>",
+    "toolName": "question",
     "turnId": 1,
     "type": "tool.upsert"
   },
   {
     "status": "in_progress",
-    "title": "<text:length=8>",
-    "toolCallId": "call_00_u3irJSWX4toKoWlFbpu94752",
+    "title": "question",
+    "toolCallId": "call_147ec389c1d6939f4dfd3a2e",
     "toolKind": "other",
-    "toolName": "<text:length=8>",
+    "toolName": "question",
     "turnId": 1,
     "type": "tool.upsert"
   },
   {
-    "body": "<text:length=5>\n• <text:length=3> — <text:length=9>\n• <text:length=4> — <text:length=10>",
+    "body": "<text:length=5>\n• <text:length=3> — <text:length=20>\n• <text:length=4> — <text:length=21>",
     "canBack": false,
     "isQuestion": true,
     "options": [
@@ -48,7 +43,7 @@
         "optionId": "skip"
       }
     ],
-    "requestId": "frm_1cd27ecbf001A4c1bP1vzxNLyZ#0",
+    "requestId": "frm_1cf7c65b40010C49ZeX4NqbFit#0",
     "title": "(1/2) <text:length=26>",
     "turnId": 1,
     "type": "permission.request"
@@ -58,7 +53,7 @@
     "type": "session.status"
   },
   {
-    "requestId": "frm_1cd27ecbf001A4c1bP1vzxNLyZ#0",
+    "requestId": "frm_1cf7c65b40010C49ZeX4NqbFit#0",
     "type": "permission.resolved"
   },
   {
@@ -70,33 +65,33 @@
       "text": "<text:length=160>"
     },
     "status": "completed",
-    "title": "<text:length=8>",
-    "toolCallId": "call_00_u3irJSWX4toKoWlFbpu94752",
+    "title": "question",
+    "toolCallId": "call_147ec389c1d6939f4dfd3a2e",
     "toolKind": "other",
-    "toolName": "<text:length=8>",
+    "toolName": "question",
     "turnId": 1,
     "type": "tool.upsert"
   },
   {
     "size": 0,
     "type": "usage.update",
-    "used": 12620
+    "used": 12381
   },
   {
-    "text": "<text:length=14>",
+    "text": "<text:length=42>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
     "size": 0,
     "type": "usage.update",
-    "used": 12676
+    "used": 12449
   },
   {
-    "costUsd": 0.0037665759999999998,
+    "costUsd": 0.0011586,
     "size": 0,
     "type": "usage.update",
-    "used": 12676
+    "used": 12449
   },
   {
     "backgroundPending": false,
@@ -105,11 +100,11 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 2,
-      "cachedInputTokens": 20608,
-      "contextUsed": 12676,
-      "inputTokens": 25130,
-      "outputTokens": 166,
-      "totalTokens": 25296
+      "cachedInputTokens": 19840,
+      "contextUsed": 12449,
+      "inputTokens": 24580,
+      "outputTokens": 250,
+      "totalTokens": 24830
     }
   }
 ]

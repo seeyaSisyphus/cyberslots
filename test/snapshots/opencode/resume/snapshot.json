@@ -15,11 +15,12 @@
   "phases": [
     {
       "phase": 1,
-      "frames": 59
+      "frames": 55
     },
     {
       "phase": 2,
       "frames": 27
     }
-  ]
+  ],
+  "modelId": "minimax/MiniMax-M3.1-Flash"
 }

@@ -34,6 +34,7 @@
     "used": 5825
   },
   {
+    "durationMs": 0,
     "stopReason": "end_turn",
     "turnId": 1,
     "type": "turn.ended",
