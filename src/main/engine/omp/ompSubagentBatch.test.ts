@@ -1,0 +1,49 @@
+import { describe, expect, it, vi } from 'vitest';
+
+import { SettledTools } from '../toolCard';
+import { TurnUsageAccumulator } from '../turnUsage';
+import { OmpSubagentBatch } from './ompSubagentBatch';
+
+function makeBatch() {
+  const settledTools = new SettledTools();
+  const turnUsage = new TurnUsageAccumulator();
+  const emitted: Array<{ cardId: string; status?: string; text?: string }> = [];
+  const batch = new OmpSubagentBatch({
+    settledTools,
+    turnUsage,
+    getTurnId: () => 1,
+    getActiveTurnId: () => 1,
+    isSessionSettled: () => false,
+    emitSubagentStream: vi.fn(),
+    emitSubagentCard: (view, extra) => emitted.push({ cardId: view.cardId, status: extra.status, text: view.resultText ?? extra.text }),
+    emitSubagentDuration: vi.fn(),
+  });
+  return { batch, emitted, settledTools };
+}
+
+describe('OmpSubagentBatch', () => {
+  it('flags concurrent duplicate engine ids as ambiguous and refuses id-only lookup', () => {
+    const { batch } = makeBatch();
+    const v0 = batch.ensureSplitView('call_1', 0, { id: 'Worker' });
+    const v1 = batch.ensureSplitView('call_1', 1, { id: 'Worker' });
+    expect(v0.cardId).toBe('subagent-card:call_1:0');
+    expect(v1.cardId).toBe('subagent-card:call_1:1');
+    expect(batch.ambiguousIds.has('Worker')).toBe(true);
+    expect(batch.findViewByEngineId('Worker')).toBeUndefined();
+  });
+
+  it('rejects stale envelopes from an earlier run after slot rebuild', () => {
+    const { batch, emitted } = makeBatch();
+    const v = batch.ensureSplitView('call_2', 0, { id: 'SubA' });
+    const oldStart = Date.now() - 20_000;
+    v.startedAt = oldStart;
+    v.stats = { totalDurationMs: 5_000 };
+    v.terminated = true;
+    batch.rebuildView(v);
+    expect(batch.applySubagentResult(v, 'OLD', { receivedAt: oldStart + 1000, durationMs: 5000 })).toBe(false);
+    expect(v.resultText).toBeUndefined();
+
+    expect(batch.applySubagentResult(v, 'FRESH', { receivedAt: Date.now() + 100, durationMs: 50 })).toBe(true);
+    expect(emitted.at(-1)).toMatchObject({ cardId: v.cardId, status: 'completed', text: 'FRESH' });
+  });
+});

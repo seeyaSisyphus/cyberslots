@@ -75,11 +75,6 @@
       "statements": 1571,
       "bytes": 184901
     },
-    "src/main/engine/omp/OmpAdapter.ts": {
-      "branches": 1280,
-      "statements": 2580,
-      "bytes": 260323
-    },
     "src/main/engine/opencode/OpencodeAdapter.ts": {
       "branches": 705,
       "statements": 1670,
@@ -7555,6 +7550,38 @@
         "bytes": 260323
       },
       "reason": "实测下降：branches 1309→1280, statements 2632→2580, bytes 266723→260323"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/omp/OmpAdapter.ts",
+      "action": "lower",
+      "from": {
+        "branches": 1280,
+        "statements": 2580,
+        "bytes": 260323
+      },
+      "to": {
+        "branches": 130,
+        "statements": 376,
+        "bytes": 34954
+      },
+      "reason": "实测下降：branches 1280→130, statements 2580→376, bytes 260323→34954"
+    },
+    {
+      "date": "2026-11-13",
+      "path": "src/main/engine/omp/OmpAdapter.ts",
+      "action": "prune",
+      "from": {
+        "branches": 130,
+        "statements": 376,
+        "bytes": 34954
+      },
+      "to": {
+        "branches": 0,
+        "statements": 0,
+        "bytes": 0
+      },
+      "reason": "已落入政策上限，移出祖父基线"
     }
   ],
   "policyHistory": []

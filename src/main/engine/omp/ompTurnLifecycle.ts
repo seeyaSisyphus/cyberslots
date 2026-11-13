@@ -1,0 +1,700 @@
+/**
+ * ompTurnLifecycle —— oh-my-pi 回合状态机、消息流/工具卡路由、自发重试与伪转录守卫。
+ *
+ * 从 `OmpAdapter.ts` 拆出的回合协调层：
+ *  - `openTurn` / `ensureTurn` / `settleTurn` 与宿主 `pendingPrompt` 兑现；
+ *  - `message_start/update/end`（工具占位过滤 + narration 改判 + 逐消息增量入账）；
+ *  - `tool_execution_start/update/end`（拆卡父抑制、标题锁定、`resultScanLens` 与异步作业追踪）；
+ *  - `custom` (`async-result`)、`<task-result>` / `details.jobs` 收口；
+ *  - `turn_end` / `agent_end` / `prompt_result` / `session_settled` / `auto_retry_*` / 伪工具转录改判。
+ */
+
+import type { ToolCallContent, ToolCallStatus, UsageInfo } from '@shared/types';
+import { endsWithToolCallEcho } from '@shared/mdFence';
+import { classifyOmpCompactRejection } from '@shared/compaction';
+import type { captureTaskPrompt as CaptureTaskPromptFn } from '@shared/subagentTranscript';
+import { shellCommandTitle } from '@shared/shellCommand';
+import { ompToolKind } from '@shared/ompTool';
+import {
+  detectOmpTextToolTranscriptStall,
+  TEXT_SINCE_TOOL_CAP,
+  TEXT_TOOL_TRANSCRIPT_RETRY_MAX_ATTEMPTS,
+  TEXT_TOOL_TRANSCRIPT_RETRY_TEXT,
+  type OmpTextToolTranscriptAnomaly,
+} from '../ompShared/textToolTranscriptGuard';
+import { OmpToolPlaceholderFilter } from '../ompShared/toolPlaceholder';
+
+import { L } from '../../i18n';
+import { log } from '../../log/logger';
+import type { EngineEventSink } from '../EngineAdapter';
+import type { BackgroundLedger } from '../backgroundLedger';
+import type { QuestionSettleReason } from '../lifecycle/questionFlowController';
+import type { ToolCardController } from '../lifecycle/toolCardController';
+import { buildToolContent } from '../toolCard';
+import type { TurnUsageAccumulator } from '../turnUsage';
+import type { TurnWatchdog } from '../turnWatchdog';
+import type { OmpApprovalMode } from './approvalMode';
+import { ompAudit } from './identity';
+import type { OmpBackgroundJobs } from './ompBackgroundJobs';
+import type { OmpControlPlane } from './ompControlPlane';
+import type { OmpSubagentBatch } from './ompSubagentBatch';
+import type { OmpSubagentCoordinator } from './ompSubagentCoordinator';
+import {
+  type ActiveTurn,
+  CONTROL_REQUEST_TIMEOUT_MS,
+  GENERATION_FAILED_RE,
+  type TurnFailure,
+  asyncJobOf,
+  batchTaskOf,
+  isRecord,
+  num,
+  parseTaskResultEnvelopes,
+  resolvedToolLocationsFor,
+  str,
+  toolCardContentFor,
+} from './ompWire';
+import type { OmpFrame, OmpTransport } from './rpcTransport';
+import { resultText, toolResultLocationsFor } from './toolResult';
+
+export interface OmpTurnLifecycleHost {
+  readonly emit: EngineEventSink;
+  readonly turnWatchdog: TurnWatchdog;
+  readonly turnUsage: TurnUsageAccumulator;
+  readonly toolCards: ToolCardController;
+  readonly bgLedger: BackgroundLedger;
+  readonly approvalMode: OmpApprovalMode;
+  readonly background: OmpBackgroundJobs;
+  readonly batch: OmpSubagentBatch;
+  readonly subagentCoord: OmpSubagentCoordinator;
+  readonly controlPlane: OmpControlPlane;
+  getCwd: () => string;
+  captureTaskPrompt: typeof CaptureTaskPromptFn;
+  getLastUsageUsed: () => number | undefined;
+  getEffectiveContextWindow: () => number | undefined;
+  requireTransport: () => Pick<OmpTransport, 'request'>;
+  emitError: (
+    source: 'client' | 'engine' | 'provider',
+    message: string,
+    code?: string,
+    status?: number,
+    transient?: boolean,
+    retry?: { text?: string; displayText?: string; maxAttempts?: number },
+  ) => void;
+  refreshContextUsage: (origin: undefined) => Promise<number | undefined>;
+}
+
+export class OmpTurnLifecycle {
+  sessionSettled = false;
+  promptSettled = false;
+  turnId = 0;
+  activeTurn: ActiveTurn | undefined;
+  pendingPrompt:
+    | { id: string; turnId: number; resolve: () => void; reject: (error: Error) => void }
+    | undefined;
+  readonly toolTitles = new Map<string, string>();
+
+  private currentMessageId: string | undefined;
+  private turnTextBuffer = '';
+  private turnTextTail = '';
+  private turnTextSinceTool = '';
+  private readonly turnToolCallIds = new Set<string>();
+  private textToolAnomaly: OmpTextToolTranscriptAnomaly | undefined;
+  private turnFailure: TurnFailure | undefined;
+  private turnDurationObservedMs: number | undefined;
+  private engineRetryId: string | undefined;
+  private engineRetryAttempts = 0;
+  private readonly toolPlaceholders: OmpToolPlaceholderFilter;
+
+  constructor(private readonly host: OmpTurnLifecycleHost) {
+    this.toolPlaceholders = new OmpToolPlaceholderFilter({
+      emit: (event) => this.host.emit(event),
+      accumulateText: (text) => this.accumulateTurnText(text),
+    });
+  }
+
+  dropLateAfterSettle(type: string): boolean {
+    if (!this.promptSettled || this.activeTurn !== undefined) return false;
+    ompAudit('protocol-mismatch', 'frame-after-settle', { frameType: type });
+    return true;
+  }
+
+  ensureTurn(host: boolean): number {
+    if (this.activeTurn) return this.activeTurn.id;
+    return this.openTurn(host);
+  }
+
+  openTurn(host: boolean): number {
+    this.turnId += 1;
+    const id = this.turnId;
+    this.host.turnUsage.reset();
+    this.turnTextBuffer = '';
+    this.turnTextTail = '';
+    this.turnTextSinceTool = '';
+    this.turnToolCallIds.clear();
+    this.textToolAnomaly = undefined;
+    this.turnFailure = undefined;
+    this.turnDurationObservedMs = undefined;
+    this.activeTurn = { id, host, startedAt: Date.now(), backgroundPending: false };
+    this.host.turnWatchdog.arm();
+    this.host.emit({ type: 'turn.started', turnId: id });
+    this.host.emit({ type: 'session.status', status: 'running' });
+    return id;
+  }
+
+  onMessageFrame(frame: OmpFrame): void {
+    const event = isRecord(frame.assistantMessageEvent) ? frame.assistantMessageEvent : undefined;
+    if (!event) return;
+    const eventType = str(event.type);
+    const delta = str(event.delta);
+    if (delta === undefined) return;
+    const turn = this.ensureTurn(false);
+    const messageId = str(frame.messageId);
+    if (messageId !== undefined) this.currentMessageId = messageId;
+    this.toolPlaceholders.push(turn, eventType, this.currentMessageId, delta);
+  }
+
+  onMessageEnd(frame: OmpFrame): void {
+    const message = isRecord(frame.message) ? frame.message : undefined;
+    if (!message) return;
+    if (message.role === 'custom') {
+      this.onCustomMessage(message);
+      return;
+    }
+    if (message.role !== 'assistant') return;
+    this.toolPlaceholders.end(this.turnId, message);
+    this.promoteNarration(this.turnId, str(frame.messageId), message);
+    this.accountUsage(message);
+    void this.host.refreshContextUsage(undefined);
+    const stopReason = str(message.stopReason);
+    if (stopReason === 'error' || num(message.errorStatus) !== undefined) {
+      const errorId = num(message.errorId);
+      this.turnFailure = {
+        message: str(message.errorMessage) ?? L('上游生成失败', 'Upstream generation failed'),
+        code: errorId !== undefined ? `omp-errorId-${errorId}` : 'omp-message-error',
+        status: num(message.errorStatus),
+      };
+    }
+  }
+
+  onToolStart(frame: OmpFrame): void {
+    const toolCallId = str(frame.toolCallId);
+    if (!toolCallId) return;
+    this.toolPlaceholders.discardPending();
+    this.noteRealToolCall(toolCallId);
+    const turn = this.ensureTurn(false);
+    this.host.turnWatchdog.holdTool(toolCallId);
+    const toolName = str(frame.toolName) ?? '';
+    const args = isRecord(frame.args) ? frame.args : undefined;
+    const intent = str(frame.intent);
+    const content = buildToolContent(toolCardContentFor(toolName, args, intent) ?? {});
+    if (toolName === 'task') {
+      const members = this.host.batch.dispatchMembersFromArgs(args);
+      if (members.length > 1) {
+        this.host.batch.batchTaskParents.add(toolCallId);
+        const cardIds: string[] = [];
+        members.forEach((member, index) => {
+          const view = this.host.batch.ensureSplitView(toolCallId, index, member);
+          cardIds.push(view.cardId);
+          this.host.subagentCoord.emitSubagentCard(view, {
+            status: 'in_progress',
+            background: false,
+            receipt: true,
+          });
+        });
+        this.host.batch.batchTaskMembers.set(toolCallId, cardIds);
+        return;
+      }
+    }
+    const readPath = toolName === 'read' ? str(args?.path) : undefined;
+    const title = readPath ?? this.takeToolTitle(toolCallId, intent);
+    if (readPath) this.toolTitles.set(toolCallId, readPath);
+    this.emitToolCard(turn, toolCallId, toolName, args, {
+      ...(title !== undefined ? { title } : {}),
+      status: 'in_progress',
+      ...(content !== undefined ? { content } : {}),
+    });
+  }
+
+  onToolUpdate(frame: OmpFrame): void {
+    const toolCallId = str(frame.toolCallId);
+    if (!toolCallId) return;
+    this.noteRealToolCall(toolCallId);
+    const toolName = str(frame.toolName) ?? '';
+    const text = resultText(frame.partialResult);
+    if (text !== undefined) this.host.background.scanToolResultText(toolCallId, toolName, text, 'update');
+    const title = this.takeToolTitle(toolCallId, text);
+    const railTitle = this.toolTitles.get(toolCallId) ?? title;
+    this.host.background.observeAsyncJob(frame.partialResult, {
+      toolCallId,
+      toolName,
+      ...(railTitle !== undefined ? { title: railTitle } : {}),
+    });
+    const turn = this.ensureTurn(false);
+    const content = text !== undefined ? buildToolContent({ text }) : undefined;
+    this.emitToolCard(turn, toolCallId, toolName, undefined, {
+      ...(title !== undefined ? { title } : {}),
+      status: 'in_progress',
+      ...(content !== undefined ? { content } : {}),
+    });
+  }
+
+  onToolEnd(frame: OmpFrame): void {
+    const toolCallId = str(frame.toolCallId);
+    if (!toolCallId) return;
+    this.noteRealToolCall(toolCallId);
+    this.host.turnWatchdog.releaseTool(toolCallId);
+    const toolName = str(frame.toolName) ?? '';
+    const text = resultText(frame.result);
+    const locations = toolResultLocationsFor(toolName, frame.result) ?? resolvedToolLocationsFor(toolName, frame.result);
+    if (text !== undefined) this.host.background.scanToolResultText(toolCallId, toolName, text, 'end');
+    this.host.batch.applyJobSnapshots(frame.result);
+    const title = this.takeToolTitle(toolCallId, text);
+    const railTitle = this.toolTitles.get(toolCallId) ?? title;
+    this.host.background.observeAsyncJob(frame.result, {
+      toolCallId,
+      toolName,
+      ...(railTitle !== undefined ? { title: railTitle } : {}),
+    });
+    if (this.host.batch.batchTaskParents.has(toolCallId)) {
+      this.host.batch.syncBatchMembersFromAck(toolCallId, frame);
+      this.toolTitles.delete(toolCallId);
+      this.host.background.clearScanLens(toolCallId);
+      return;
+    }
+    const turn = this.ensureTurn(false);
+    const detached = str(asyncJobOf(frame.result)?.state) === 'running';
+    const isLoading = detached && toolName === 'task';
+    const status: ToolCallStatus = frame.isError === true ? 'failed' : isLoading ? 'in_progress' : 'completed';
+    const content = buildToolContent(
+      isLoading
+        ? { ...(text !== undefined ? { text } : {}), background: true, receipt: true }
+        : text !== undefined
+          ? { text }
+          : {},
+    );
+    this.emitToolCard(turn, toolCallId, toolName, undefined, {
+      ...(title !== undefined ? { title } : {}),
+      status,
+      ...(content !== undefined ? { content } : {}),
+      ...(locations !== undefined ? { locations } : {}),
+    });
+    this.toolTitles.delete(toolCallId);
+    this.host.background.clearScanLens(toolCallId);
+  }
+
+  onTurnEnd(frame: OmpFrame): void {
+    const message = isRecord(frame.message) ? frame.message : undefined;
+    if (!message || message.role !== 'assistant') return;
+    const duration = num(message.duration);
+    if (duration !== undefined) this.turnDurationObservedMs = duration;
+  }
+
+  onAgentEnd(frame: OmpFrame): void {
+    const awaiting = frame.awaitingAsyncWork === true;
+    if (this.activeTurn) this.activeTurn.backgroundPending = awaiting;
+    if (awaiting) this.host.background.registerAsyncWork();
+    else if (frame.isTerminal === true) this.host.background.settleBackgroundJobs({ keepLiveAsyncJobs: true });
+  }
+
+  onPromptResult(frame: OmpFrame): void {
+    const id = str(frame.id);
+    const pending = this.pendingPrompt;
+    const turn = this.activeTurn;
+    if (!pending || (id !== undefined && id !== pending.id)) {
+      log.debug('engine.omp', 'prompt_result for unknown prompt id', { id, status: str(frame.status) });
+      return;
+    }
+    if (!turn) return;
+    const status = str(frame.status) ?? 'completed';
+    const error = isRecord(frame.error) ? frame.error : undefined;
+    if (status === 'error' || error) {
+      const message = (error ? str(error.message) : undefined) ?? this.turnFailure?.message ?? L('回合失败', 'Turn failed');
+      const retryable = error && typeof error.retryable === 'boolean' ? error.retryable : undefined;
+      const code = (error ? str(error.code) : undefined) ?? this.turnFailure?.code ?? 'omp-prompt-error';
+      const httpStatus = (error ? num(error.httpStatus) : undefined) ?? this.turnFailure?.status;
+      this.host.emitError('provider', message, code, httpStatus, retryable);
+    }
+    const sessionSettled = frame.sessionSettled !== false;
+    const stopReason = status === 'aborted' ? 'cancelled' : status === 'error' ? 'error' : 'end_turn';
+    this.settleTurn(stopReason, { backgroundPending: !sessionSettled || turn.backgroundPending });
+    this.promptSettled = true;
+  }
+
+  onSessionSettled(): void {
+    this.sessionSettled = true;
+    this.host.background.settleBackgroundJobs();
+    this.host.background.settleLostBackgroundTasks();
+    this.host.batch.onSessionSettled();
+    this.host.background.clearScanLens();
+    const turn = this.activeTurn;
+    if (!turn) return;
+    this.settleTurn(turn.host ? 'end_turn' : 'background', {
+      backgroundPending: false,
+      ...(turn.host ? {} : { backgroundKind: 'task' as const, showStats: true }),
+    });
+  }
+
+  onAutoRetryStart(frame: OmpFrame): void {
+    const turnId = this.ensureTurn(false);
+    const attempt = num(frame.attempt) ?? 1;
+    const maxAttempts = num(frame.maxAttempts) ?? 10;
+    const delayMs = num(frame.delayMs) ?? 0;
+    const message = str(frame.errorMessage) ?? '';
+    const errorId = num(frame.errorId);
+    const retryId = errorId !== undefined ? `omp-retry-${errorId}` : 'omp-retry';
+    this.engineRetryId = retryId;
+    this.engineRetryAttempts = attempt;
+    this.host.emit({
+      type: 'turn.retry.scheduled',
+      turnId,
+      retryId,
+      attempt,
+      maxAttempts,
+      delayMs,
+      nextAt: Date.now() + delayMs,
+      message,
+    });
+  }
+
+  onAutoRetryEnd(frame: OmpFrame): void {
+    if (!this.engineRetryId) return;
+    const retryId = this.engineRetryId;
+    this.engineRetryId = undefined;
+    this.engineRetryAttempts = 0;
+    const attempts = num(frame.attempt) ?? 1;
+    if (frame.success === true) {
+      this.host.emit({ type: 'turn.retry.recovered', turnId: this.ensureTurn(false), retryId, attempts, source: 'engine' });
+      return;
+    }
+    this.host.emit({
+      type: 'turn.retry.exhausted',
+      turnId: this.ensureTurn(false),
+      retryId,
+      attempts,
+      message: str(frame.finalError) ?? L('引擎自动重试失败', 'Engine auto-retry failed'),
+      source: 'engine',
+    });
+  }
+
+  async cancelEngineRetry(): Promise<void> {
+    if (!this.engineRetryId) return;
+    this.settleEngineRetry('cancelled');
+    await this.host.requireTransport()
+      .request({ type: 'abort_retry' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS })
+      .catch((err: unknown) => {
+        log.warn('engine.omp', 'abort_retry failed', { error: String(err) });
+      });
+  }
+
+  settleTurn(
+    stopReason: string,
+    extra: { backgroundPending?: boolean; backgroundKind?: 'compact' | 'goal-idle' | 'task'; showStats?: boolean },
+  ): void {
+    const turn = this.activeTurn;
+    if (!turn) return;
+    this.toolPlaceholders.close(turn.id);
+    let finalStop = stopReason;
+    if (!this.turnFailure) {
+      const textFailure = this.detectTurnTextFailure(stopReason);
+      if (textFailure) {
+        this.turnFailure = textFailure;
+        this.host.emitError('provider', textFailure.message, textFailure.code, textFailure.status, textFailure.transient, {
+          text: textFailure.retryText,
+          displayText: textFailure.retryDisplayText,
+          maxAttempts: textFailure.retryMaxAttempts,
+        });
+        finalStop = 'error';
+      }
+    }
+    this.activeTurn = undefined;
+    this.host.turnWatchdog.disarm();
+    const settleReason: QuestionSettleReason =
+      finalStop === 'cancelled' ? 'cancel' : finalStop === 'error' ? 'error' : 'turn-end';
+    this.host.controlPlane.settleOpenQuestions(settleReason);
+    this.settleEngineRetry(finalStop);
+    this.currentMessageId = undefined;
+    const usage = this.finishUsage();
+    const durationMs = Date.now() - turn.startedAt;
+    this.host.emit({
+      type: 'turn.ended',
+      turnId: turn.id,
+      stopReason: finalStop,
+      ...(usage ? { usage } : {}),
+      durationMs,
+      ...(this.turnDurationObservedMs !== undefined ? { apiDurationMs: this.turnDurationObservedMs } : {}),
+      ...(extra.backgroundPending || this.host.bgLedger.hasPending() ? { backgroundPending: true } : {}),
+      ...(extra.backgroundKind ? { backgroundKind: extra.backgroundKind } : {}),
+      ...(extra.showStats ? { showStats: true } : {}),
+    });
+    this.host.emit({ type: 'session.status', status: 'idle' });
+    const pending = this.pendingPrompt;
+    if (pending && pending.turnId === turn.id) {
+      this.pendingPrompt = undefined;
+      pending.resolve();
+    }
+    this.host.approvalMode.turnSettled();
+    void this.host.refreshContextUsage(undefined);
+  }
+
+  finishUsage(): UsageInfo | undefined {
+    this.host.batch.harvestSubagentUsage();
+    const used = this.host.getLastUsageUsed();
+    const max = this.host.getEffectiveContextWindow();
+    this.host.turnUsage.setContext(used !== undefined || max !== undefined ? { used, max } : undefined);
+    return this.host.turnUsage.finish();
+  }
+
+  dispose(): void {
+    this.toolTitles.clear();
+    this.pendingPrompt = undefined;
+    this.activeTurn = undefined;
+  }
+
+  private accumulateTurnText(text: string): void {
+    if (this.turnTextBuffer.length < 8 * 1024) this.turnTextBuffer = (this.turnTextBuffer + text).slice(0, 8 * 1024);
+    this.turnTextTail = (this.turnTextTail + text).slice(-64 * 1024);
+    this.turnTextSinceTool = (this.turnTextSinceTool + text).slice(-TEXT_SINCE_TOOL_CAP);
+  }
+
+  private promoteNarration(turnId: number, messageId: string | undefined, message: Record<string, unknown>): void {
+    const content = message.content;
+    if (!Array.isArray(content)) return;
+    for (let i = content.length - 1; i >= 0; i--) {
+      const block = content[i];
+      if (!isRecord(block) || block.type !== 'thinking' || block.narration !== true) continue;
+      const text = str(block.thinking);
+      if (text === undefined) continue;
+      this.host.emit({
+        type: 'thinking.promote',
+        turnId,
+        text,
+        ...(messageId !== undefined ? { messageId } : {}),
+      });
+    }
+  }
+
+  private onCustomMessage(message: Record<string, unknown>): void {
+    if (str(message.customType) !== 'async-result') return;
+    const content = str(message.content);
+    const results = content ? parseTaskResultEnvelopes(content) : [];
+    const resultById = new Map(results.map((r) => [r.id, r] as const));
+    const messageTs = num(message.timestamp);
+    for (const r of results) {
+      const view = this.host.batch.findViewByEngineId(r.id);
+      if (!view) {
+        ompAudit(
+          'protocol-mismatch',
+          this.host.batch.ambiguousIds.has(r.id) ? 'subagent-result-ambiguous' : 'task-result-unknown-id',
+          { id: r.id },
+        );
+        continue;
+      }
+      if (messageTs !== undefined && view.startedAt !== undefined && messageTs < view.startedAt) {
+        ompAudit('protocol-mismatch', 'stale-async-result', {
+          id: r.id,
+          messageTs,
+          startedAt: view.startedAt,
+        });
+        continue;
+      }
+      if (this.host.batch.isStaleEnvelope(view, messageTs, r.durationMs)) continue;
+      const toolStatus: ToolCallStatus =
+        r.status === 'failed' ? 'failed' : r.status === 'cancelled' || r.status === 'aborted' ? 'canceled' : 'completed';
+      if (r.output !== undefined) {
+        this.host.batch.applySubagentResult(view, r.output, {
+          status: r.status,
+          receivedAt: messageTs,
+          durationMs: r.durationMs,
+          source: r.source,
+        });
+      } else {
+        view.terminated = true;
+        view.stream.close();
+        this.host.subagentCoord.emitSubagentCard(view, {
+          status: toolStatus,
+          background: false,
+          receipt: false,
+          ...(r.abortReason !== undefined ? { text: r.abortReason } : {}),
+        });
+      }
+      this.host.background.settleSubagentBackgroundTask(view, r.status, {
+        ...(r.abortReason !== undefined ? { error: r.abortReason } : {}),
+      });
+      this.host.background.settleBackgroundJob(this.host.background.asyncTaskId(r.id), 'task');
+    }
+    this.host.batch.applyJobSnapshots(message);
+    const details = isRecord(message.details) ? message.details : undefined;
+    if (details && Array.isArray(details.jobs)) {
+      for (const job of details.jobs) {
+        if (isRecord(job)) {
+          const jobId = str(job.jobId) ?? str(job.id);
+          if (jobId && !this.host.batch.findViewByEngineId(jobId)) {
+            const type = str(job.type);
+            this.host.background.settleBackgroundJob(this.host.background.asyncTaskId(jobId), type);
+            const evidence = resultById.get(jobId)?.status ?? str(job.status);
+            if (evidence !== undefined) this.host.background.settleAsyncBackgroundTask(jobId, evidence);
+          }
+        }
+      }
+    }
+    this.host.batch.harvestSubagentUsage();
+  }
+
+  private accountUsage(message: Record<string, unknown>): void {
+    const usage = isRecord(message.usage) ? message.usage : undefined;
+    if (!usage) return;
+    const provider = str(message.provider);
+    const model = str(message.model);
+    const modelKey = provider && model ? `${provider}/${model}` : model;
+    this.host.turnUsage.addRaw(
+      {
+        input: num(usage.input),
+        cacheRead: num(usage.cacheRead),
+        cacheWrite: num(usage.cacheWrite),
+        output: num(usage.output),
+      },
+      { calls: 1, ...(modelKey ? { model: modelKey } : {}) },
+    );
+  }
+
+  private takeToolTitle(toolCallId: string, candidate: string | undefined): string | undefined {
+    if (this.toolTitles.has(toolCallId)) return undefined;
+    const title = candidate?.split('\n', 1)[0]?.trim();
+    if (!title) return undefined;
+    this.toolTitles.set(toolCallId, title);
+    return title;
+  }
+
+  private noteRealToolCall(toolCallId: string): void {
+    if (!toolCallId || this.turnToolCallIds.has(toolCallId)) return;
+    this.turnToolCallIds.add(toolCallId);
+    this.turnTextSinceTool = '';
+  }
+
+  private emitToolCard(
+    turnId: number,
+    toolCallId: string,
+    toolName: string,
+    args: Record<string, unknown> | undefined,
+    extra: { title?: string; status?: ToolCallStatus; content?: ToolCallContent; locations?: readonly string[] },
+  ): void {
+    if (this.host.batch.batchTaskParents.has(toolCallId)) return;
+    const isTask = toolName === 'task';
+    const rawTitle = extra.title;
+    const cleaned =
+      rawTitle !== undefined && rawTitle !== ''
+        ? shellCommandTitle(rawTitle, { cwd: this.host.getCwd() }) || rawTitle
+        : undefined;
+    let content = extra.content;
+    if (isTask && args) {
+      if (!content?.taskPrompt) {
+        const captured = this.host.captureTaskPrompt(args.task) ?? this.host.captureTaskPrompt(batchTaskOf(args));
+        if (captured) content = { ...(content ?? {}), ...captured };
+      }
+    }
+    const toolKind = ompToolKind(toolName);
+    this.host.toolCards.emitUpsert({
+      turnId,
+      toolCallId,
+      ...(cleaned !== undefined ? { title: cleaned } : {}),
+      toolKind,
+      ...(toolName ? { toolName } : {}),
+      ...(extra.status !== undefined ? { status: extra.status } : {}),
+      ...(content !== undefined ? { content } : {}),
+      ...(extra.locations !== undefined ? { locations: extra.locations } : {}),
+    });
+  }
+
+  private settleEngineRetry(stopReason: string): void {
+    const retryId = this.engineRetryId;
+    if (!retryId) return;
+    const turnId = this.activeTurn?.id ?? this.turnId;
+    const attempts = Math.max(1, this.engineRetryAttempts);
+    if (stopReason === 'cancelled') {
+      this.host.emit({ type: 'turn.retry.cancelled', turnId, retryId });
+    } else if (stopReason === 'error') {
+      this.host.emit({
+        type: 'turn.retry.exhausted',
+        turnId,
+        retryId,
+        attempts,
+        message: L('引擎自动重试未能完成', 'Engine auto-retry did not complete'),
+        source: 'engine',
+      });
+    } else {
+      this.host.emit({ type: 'turn.retry.recovered', turnId, retryId, attempts, source: 'engine' });
+    }
+    this.engineRetryId = undefined;
+    this.engineRetryAttempts = 0;
+  }
+
+  private detectTurnTextFailure(stopReason: string): TurnFailure | undefined {
+    if (stopReason !== 'end_turn' && stopReason !== 'background') return undefined;
+    const head = this.turnTextBuffer.trim();
+    const generation = GENERATION_FAILED_RE.exec(head);
+    if (generation) {
+      return { message: L('上游生成失败（模型未产出可用回复）', 'Upstream generation failed'), code: 'omp-generation-failed' };
+    }
+    if (this.activeTurn?.host) {
+      const transcript = detectOmpTextToolTranscriptStall({
+        textSinceLastTool: this.turnTextSinceTool,
+        realToolCalls: this.turnToolCallIds.size,
+        stopReason,
+      });
+      if (transcript) {
+        this.textToolAnomaly = transcript;
+        const claimCount = transcript.claims.commit + transcript.claims.tests + transcript.claims.typecheck;
+        if (transcript.reason === 'no-real-tool-calls') {
+          log.warn('engine.omp', 'text tool transcript detected in turn text', {
+            turnId: this.activeTurn.id,
+            blocks: transcript.blocks,
+            chars: transcript.chars,
+            claims: claimCount,
+            realToolCalls: this.turnToolCallIds.size,
+          });
+          ompAudit('transcript-anomaly', 'text-tool-transcript', {
+            blocks: transcript.blocks,
+            chars: transcript.chars,
+            claims: transcript.claims,
+            realToolCalls: this.turnToolCallIds.size,
+          });
+          return {
+            message: claimCount > 0
+              ? L(
+                  `模型把工具调用写成了文本，且没有真正执行（检测到 ${transcript.blocks} 处伪工具转录；其中 ${claimCount} 处声称测试/提交已完成，未证实）；将自动重试续跑一次。`,
+                  `The model wrote tool calls as text without executing them (${transcript.blocks} pseudo tool transcripts; ${claimCount} claimed test/commit completion, unverified); retrying once automatically.`,
+                )
+              : L(
+                  `模型把工具调用写成了文本，且没有真正执行（检测到 ${transcript.blocks} 处伪工具转录）；将自动重试续跑一次。`,
+                  `The model wrote tool calls as text without executing them (${transcript.blocks} pseudo tool transcripts); retrying once automatically.`,
+                ),
+            code: 'omp-text-tool-transcript',
+            transient: true,
+            retryText: TEXT_TOOL_TRANSCRIPT_RETRY_TEXT,
+            retryDisplayText: L('自动重试：纠正伪工具转录', 'Auto-retry: correcting pseudo tool transcript'),
+            retryMaxAttempts: TEXT_TOOL_TRANSCRIPT_RETRY_MAX_ATTEMPTS,
+          };
+        }
+        log.warn('engine.omp', 'pseudo tool transcript after real tool calls (audit only)', {
+          turnId: this.activeTurn.id,
+          blocks: transcript.blocks,
+          chars: transcript.chars,
+          realToolCalls: this.turnToolCallIds.size,
+        });
+        ompAudit('transcript-anomaly', 'text-tool-transcript-noise', {
+          blocks: transcript.blocks,
+          chars: transcript.chars,
+          claims: transcript.claims,
+          realToolCalls: this.turnToolCallIds.size,
+        });
+        this.textToolAnomaly = undefined;
+      }
+    }
+    if (endsWithToolCallEcho(this.turnTextTail)) {
+      return { message: L('引擎以工具调用回执收尾（疑似畸形调用被当正文）', 'Turn ended on a tool-call echo dump'), code: 'omp-tool-call-echo' };
+    }
+    return undefined;
+  }
+}
+
+export { classifyOmpCompactRejection };
