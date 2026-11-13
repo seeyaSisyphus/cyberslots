@@ -1109,6 +1109,7 @@ function writeFixture(
         protocolGen: 'demo.v1',
         source,
         normalizer: 'demo',
+        driverType: 'adapter',
         ...(recordedAt === null || recordedAt === undefined ? {} : { recordedAt }),
         ...(modelId === undefined ? {} : { modelId }),
         ...(configProfile === undefined ? {} : { configProfile }),

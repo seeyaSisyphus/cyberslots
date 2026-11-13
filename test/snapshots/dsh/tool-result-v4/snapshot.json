@@ -3,5 +3,6 @@
   "engineVersion": "0.1.7-rc.2",
   "protocolGen": "dsh.follow.v1",
   "source": "recorded",
-  "normalizer": "dsh.normalizeFollowItem"
+  "normalizer": "dsh.normalizeFollowItem",
+  "driverType": "normalize-only"
 }

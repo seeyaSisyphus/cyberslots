@@ -64,16 +64,12 @@ function readJson(path, label) {
 }
 
 const DRIVER_TYPES = new Set(['adapter', 'normalize-only', 'production-composition']);
-const NORMALIZE_ONLY_NORMALIZERS = new Set(['codex.onNotification']);
 
-export function inferDriverType(meta) {
+export function inferDriverType(meta, label = 'snapshot.json') {
   if (typeof meta?.driverType === 'string' && DRIVER_TYPES.has(meta.driverType)) {
     return meta.driverType;
   }
-  if (typeof meta?.normalizer === 'string' && NORMALIZE_ONLY_NORMALIZERS.has(meta.normalizer)) {
-    return 'normalize-only';
-  }
-  return 'adapter';
+  throw new Error(`${label} 缺少合法显式 driverType（禁止缺省推断为 adapter）`);
 }
 
 export function isAdapterEquivalentDriver(driverType) {
@@ -95,7 +91,7 @@ function fixtureSources() {
         out.set(`${engine.name}/${scenario.name}`, {
           source: String(meta.source ?? 'unknown'),
           engineVersion: typeof meta.engineVersion === 'string' ? meta.engineVersion : undefined,
-          driverType: inferDriverType(meta),
+          driverType: inferDriverType(meta, snapshot),
         });
       } catch {
         out.set(`${engine.name}/${scenario.name}`, { source: 'broken' });
@@ -339,8 +335,14 @@ function selftest() {
     mkdirSync(join(root, 'scripts'), { recursive: true });
     mkdirSync(join(root, 'test'), { recursive: true });
     mkdirSync(join(root, 'src', 'shared'), { recursive: true });
-    writeFileSync(join(dirs.snapshots, 'engone', 'a', 'snapshot.json'), JSON.stringify({ source: 'recorded', engineVersion: '1.0.0', normalizer: 'engone.adapter' }));
-    writeFileSync(join(dirs.snapshots, 'engone', 'b', 'snapshot.json'), JSON.stringify({ source: 'legacy-unverified', engineVersion: '0.9.0', normalizer: 'codex.onNotification' }));
+    writeFileSync(
+      join(dirs.snapshots, 'engone', 'a', 'snapshot.json'),
+      JSON.stringify({ source: 'recorded', engineVersion: '1.0.0', normalizer: 'engone.adapter', driverType: 'adapter' }),
+    );
+    writeFileSync(
+      join(dirs.snapshots, 'engone', 'b', 'snapshot.json'),
+      JSON.stringify({ source: 'legacy-unverified', engineVersion: '0.9.0', normalizer: 'codex.onNotification', driverType: 'normalize-only' }),
+    );
     mkdirSync(join(dirs.snapshots, '_archive', 'engone'), { recursive: true });
     writeFileSync(join(dirs.snapshots, '_archive', 'engone', 'snapshot.json'), JSON.stringify({ source: 'recorded', engineVersion: '0.8.0' }));
     writeFileSync(
@@ -379,6 +381,13 @@ function selftest() {
       assertEq(coverage.summary.byDriverType.adapterEquivalent, 1, 'normalize-only 不计入适配器等价数');
       assertEq(isAdapterEquivalentDriver('normalize-only'), false, 'normalize-only 非适配器等价');
       assertEq(coverage.rows.some((row) => row.engine === '_archive'), false, '_archive 不得进入覆盖表');
+      let missingDriverRejected = false;
+      try {
+        inferDriverType({ normalizer: 'kimi.kap.wire' }, 'missing-driver.json');
+      } catch {
+        missingDriverRejected = true;
+      }
+      assertEq(missingDriverRejected, true, '缺 driverType 不得默认推断为 adapter');
 
       // 过期检测：把表写成与现况不同，`--check` 语义必须判不一致。
       writeFileSync(PATHS.output, `${JSON.stringify({ rows: [] }, null, 2)}\n`);

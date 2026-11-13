@@ -262,10 +262,7 @@ export const REPLAY_DRIVER_TYPES: ReadonlySet<ReplayDriverType> = new Set([
   'production-composition',
 ]);
 
-/** 仅按私有入口 / 纯归一化跑的历史 normalizer（未走 `*Adapter` 公开状态机）。 */
-const NORMALIZE_ONLY_NORMALIZERS: ReadonlySet<string> = new Set([
-  'codex.onNotification',
-]);
+/** 仅由各夹具显式声明驱动形态（`adapter` / `normalize-only` / `production-composition`），不再按 normalizer 隐式猜默认 `'adapter'`。 */
 
 export interface ScenarioMeta {
   /** 人类可读的说明：这个场景在防什么漂移。 */
@@ -281,8 +278,8 @@ export interface ScenarioMeta {
   source: ScenarioSource;
   /** 归一化器标识（由各 engine 的 replay 测试解析）。 */
   normalizer: string;
-  /** 可选显式驱动形态；缺省由 `inferDriverType` 按 normalizer 推导。 */
-  driverType?: ReplayDriverType;
+  /** 显式驱动形态；必填：禁止缺省默认推断为 adapter。 */
+  driverType: ReplayDriverType;
   /**
    * 两段式场景（resume）的帧边界：`[{phase:1, frames:N}, {phase:2, frames:M}]`。
    * 回放按帧数切片 —— 不靠猜边界，也不允许把两段合成一段跑（合起来会丢失
@@ -291,9 +288,16 @@ export interface ScenarioMeta {
   phases?: Array<{ phase: number; frames: number }>;
 }
 
-export function inferDriverType(meta: Pick<ScenarioMeta, 'normalizer' | 'driverType'>): ReplayDriverType {
-  if (meta.driverType !== undefined) return meta.driverType;
-  return NORMALIZE_ONLY_NORMALIZERS.has(meta.normalizer) ? 'normalize-only' : 'adapter';
+export function inferDriverType(meta: Pick<ScenarioMeta, 'driverType'> & Partial<Pick<ScenarioMeta, 'normalizer'>>): ReplayDriverType {
+  if (meta.driverType === undefined) {
+    throw new Error('snapshot.json 缺少显式 driverType 字段（禁止隐式推断为 adapter）');
+  }
+  if (!REPLAY_DRIVER_TYPES.has(meta.driverType)) {
+    throw new Error(
+      `snapshot.json 的 driverType 非法：${String(meta.driverType)}（只允许 ${[...REPLAY_DRIVER_TYPES].join(' / ')}）`,
+    );
+  }
+  return meta.driverType;
 }
 
 /** `normalize-only` 只测局部解码/旧私有钩子，不得冒充完整适配器等价回放。 */
@@ -301,7 +305,10 @@ export function isAdapterEquivalentDriver(driverType: ReplayDriverType): boolean
   return driverType === 'adapter' || driverType === 'production-composition';
 }
 
-export function assertAdapterEquivalent(meta: Pick<ScenarioMeta, 'normalizer' | 'driverType'>, label: string): void {
+export function assertAdapterEquivalent(
+  meta: Pick<ScenarioMeta, 'driverType'> & Partial<Pick<ScenarioMeta, 'normalizer'>>,
+  label: string,
+): void {
   const driverType = inferDriverType(meta);
   if (!isAdapterEquivalentDriver(driverType)) {
     throw new Error(`${label} 的 driverType=${driverType}（normalize-only 已排除出适配器等价断言）`);
@@ -373,7 +380,12 @@ export function validateScenarioMeta(raw: unknown, label: string): ScenarioMeta 
   if (typeof meta.protocolGen !== 'string' || meta.protocolGen.trim() === '') {
     throw new Error(`${label} 缺少 protocolGen 字段（wire 协议代际标识）`);
   }
-  if (meta.driverType !== undefined && !REPLAY_DRIVER_TYPES.has(meta.driverType)) {
+  if (meta.driverType === undefined) {
+    throw new Error(
+      `${label} 缺少 driverType 字段（必须显式声明 ${[...REPLAY_DRIVER_TYPES].join(' / ')}）`,
+    );
+  }
+  if (!REPLAY_DRIVER_TYPES.has(meta.driverType)) {
     throw new Error(
       `${label} 的 driverType 非法：${String(meta.driverType)}（只允许 ${[...REPLAY_DRIVER_TYPES].join(' / ')}）`,
     );

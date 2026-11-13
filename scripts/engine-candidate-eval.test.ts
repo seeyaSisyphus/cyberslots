@@ -52,6 +52,7 @@ function writeScenario(
         protocolGen: 'demo.v1',
         source: 'recorded',
         normalizer: 'demo',
+        driverType: 'adapter',
       })}\n`,
     );
   }

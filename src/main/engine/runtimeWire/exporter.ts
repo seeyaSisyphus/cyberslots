@@ -20,6 +20,7 @@ export interface WriteRuntimeWireFixtureInput {
   engineVersion?: string;
   protocolGen?: string;
   normalizer?: string;
+  driverType?: 'adapter' | 'normalize-only' | 'production-composition';
   description?: string;
   /** 已存在时是否覆盖（默认 false：绝不静默覆盖既有夹具）。 */
   force?: boolean;
@@ -61,6 +62,7 @@ export function writeRuntimeWireFixture(
     ...(input.engineVersion === undefined ? {} : { engineVersion: input.engineVersion }),
     ...(input.protocolGen === undefined ? {} : { protocolGen: input.protocolGen }),
     ...(input.normalizer === undefined ? {} : { normalizer: input.normalizer }),
+    ...(input.driverType === undefined ? {} : { driverType: input.driverType }),
     ...(input.description === undefined ? {} : { description: input.description }),
   });
   mkdirSync(input.dir, { recursive: true });

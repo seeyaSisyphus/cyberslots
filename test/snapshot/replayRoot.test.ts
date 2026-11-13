@@ -70,6 +70,7 @@ function writeFixture(
         protocolGen: 'demo.v1',
         source: 'recorded',
         normalizer: 'demo',
+        driverType: 'adapter',
       },
       null,
       2,
@@ -226,9 +227,15 @@ describe('eval 回放语义', () => {
     expect(result.diff).not.toBe('');
   });
 
-  it('driverType 元数据校验与适配器等价排除语义', () => {
-    expect(inferDriverType({ normalizer: 'codex.onNotification' })).toBe('normalize-only');
-    expect(inferDriverType({ normalizer: 'kimi.kap.wire' })).toBe('adapter');
+  it('driverType 元数据校验与适配器等价排除语义（禁止缺省默认推断）', () => {
+    const missingDriverType = JSON.parse('{"normalizer":"kimi.kap.wire"}') as Parameters<
+      typeof inferDriverType
+    >[0];
+    expect(() => inferDriverType(missingDriverType)).toThrow(/缺少显式 driverType/);
+    expect(inferDriverType({ normalizer: 'codex.onNotification', driverType: 'normalize-only' })).toBe(
+      'normalize-only',
+    );
+    expect(inferDriverType({ normalizer: 'kimi.kap.wire', driverType: 'adapter' })).toBe('adapter');
     expect(
       inferDriverType({ normalizer: 'custom', driverType: 'production-composition' }),
     ).toBe('production-composition');
@@ -237,7 +244,10 @@ describe('eval 回放语义', () => {
     expect(isAdapterEquivalentDriver('production-composition')).toBe(true);
     expect(isAdapterEquivalentDriver('normalize-only')).toBe(false);
     expect(() =>
-      assertAdapterEquivalent({ normalizer: 'codex.onNotification' }, 'codex-legacy'),
+      assertAdapterEquivalent(
+        { normalizer: 'codex.onNotification', driverType: 'normalize-only' },
+        'codex-legacy',
+      ),
     ).toThrow(/normalize-only 已排除出适配器等价断言/);
     expect(() =>
       validateScenarioMeta(

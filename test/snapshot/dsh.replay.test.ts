@@ -17,7 +17,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import type { EngineEvent } from '@shared/types';
+import type { EngineEvent, ToolCallContent, UnifiedMessage } from '@shared/types';
+import type { RemoteMessage } from '@shared/remote';
 import { DshAdapter, type DshServerHostLike } from '../../src/main/engine/dsh/DshAdapter';
 import type { DshMuxListener, DshServerInfo } from '../../src/main/engine/dsh/DshServerHost';
 import {
@@ -33,10 +34,13 @@ import {
   assertRecordAllowed,
   inferDriverType,
   listScenarios,
+  normalizeTokens,
+  readExpected,
   readMeta,
   readWireFrames,
   replayScenario,
   snapshotMode,
+  stableStringify,
   writeExpected,
   type ScenarioRef,
 } from './replay';
@@ -434,11 +438,11 @@ function installFetchStub(parsed: ParsedDshWire, httpCalls: HttpCall[], onPrompt
 
 interface DshScenarioRunResult {
   allEvents: EngineEvent[];
+  messages: UnifiedMessage[];
+  remoteMessages: RemoteMessage[];
   httpCalls: HttpCall[];
   respondCalls: RespondCall[];
   violations: ReturnType<EngineTestDriver['finalize']>['violations'];
-  messageCount: number;
-  remoteMessageCount: number;
 }
 
 async function runDshAdapterScenario(scenario: string, cwd: string): Promise<DshScenarioRunResult> {
@@ -598,11 +602,11 @@ async function runDshAdapterScenario(scenario: string, cwd: string): Promise<Dsh
     const report2 = driver2.finalize();
     return {
       allEvents: [...driver.events, ...driver2.events],
+      messages: [...driver.messages, ...driver2.messages],
+      remoteMessages: [...driver.remoteMessages, ...driver2.remoteMessages],
       httpCalls,
       respondCalls: [...host.respondCalls, ...host2.respondCalls],
       violations: report2.violations,
-      messageCount: driver2.messages.length,
-      remoteMessageCount: driver2.remoteMessages.length,
     };
   } else {
     for (let i = turn1End + 1; i < parsed.wsInFrames.length; i += 1) {
@@ -617,11 +621,338 @@ async function runDshAdapterScenario(scenario: string, cwd: string): Promise<Dsh
   const report = driver.finalize();
   return {
     allEvents: [...driver.events],
+    messages: [...driver.messages],
+    remoteMessages: [...driver.remoteMessages],
     httpCalls,
     respondCalls: host.respondCalls,
     violations: report.violations,
-    messageCount: driver.messages.length,
-    remoteMessageCount: driver.remoteMessages.length,
+  };
+}
+
+function normalizeCwdPath(target: string, cwd: string): string {
+  const rel = path.relative(cwd, target);
+  if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+    return `<cwd>/${rel.replace(/\\/g, '/')}`;
+  }
+  if (target === cwd) return '<cwd>';
+  return target.replaceAll(cwd, '<cwd>');
+}
+
+function summarizeDshDiff(diff: ToolCallContent['diff'] | undefined, cwd: string): unknown {
+  if (!diff) return undefined;
+  return {
+    ...(diff.path === undefined ? {} : { path: normalizeCwdPath(diff.path, cwd) }),
+    ...(diff.oldText === undefined ? {} : { oldText: diff.oldText }),
+    ...(diff.newText === undefined ? {} : { newText: diff.newText }),
+  };
+}
+
+function summarizeDshEvents(events: readonly EngineEvent[], cwd: string): unknown[] {
+  const out: unknown[] = [];
+  for (const event of events) {
+    switch (event.type) {
+      case 'turn.started':
+        out.push({ type: event.type, turnId: event.turnId });
+        break;
+      case 'text.delta':
+        out.push({ type: event.type, turnId: event.turnId, text: normalizeCwdPath(event.text, cwd) });
+        break;
+      case 'thinking.delta':
+        out.push({ type: event.type, turnId: event.turnId, text: normalizeCwdPath(event.text, cwd) });
+        break;
+      case 'thinking.promote':
+        out.push({ type: event.type, turnId: event.turnId, text: normalizeCwdPath(event.text, cwd) });
+        break;
+      case 'tool.upsert': {
+        const diff = summarizeDshDiff(event.content?.diff, cwd);
+        out.push({
+          type: event.type,
+          turnId: event.turnId,
+          status: event.status,
+          toolKind: event.toolKind,
+          toolName: event.toolName,
+          ...(event.title === undefined ? {} : { title: normalizeCwdPath(event.title, cwd) }),
+          ...(event.locations === undefined
+            ? {}
+            : { locations: event.locations.map((loc) => normalizeCwdPath(loc, cwd)) }),
+          ...(diff === undefined ? {} : { diff }),
+          ...(event.content?.text === undefined ? {} : { text: normalizeCwdPath(event.content.text, cwd) }),
+          ...(event.content?.taskPrompt === undefined ? {} : { taskPrompt: event.content.taskPrompt }),
+          ...(event.content?.subagent === undefined ? {} : { subagent: event.content.subagent }),
+          ...(event.content?.receipt === undefined ? {} : { receipt: event.content.receipt }),
+          ...(event.content?.background === undefined ? {} : { background: event.content.background }),
+          ...(event.content?.bgTracking === undefined ? {} : { bgTracking: event.content.bgTracking }),
+          ...(event.content?.progress?.transcript === undefined
+            ? {}
+            : {
+                transcript: event.content.progress.transcript.map((entry) => ({
+                  seq: entry.seq,
+                  kind: entry.kind,
+                  ...(entry.text === undefined ? {} : { text: entry.text }),
+                  ...(entry.toolKind === undefined ? {} : { toolKind: entry.toolKind }),
+                  ...(entry.toolName === undefined ? {} : { toolName: entry.toolName }),
+                  ...(entry.streaming === undefined ? {} : { streaming: entry.streaming }),
+                  ...(entry.ok === undefined ? {} : { ok: entry.ok }),
+                })),
+              }),
+        });
+        break;
+      }
+      case 'permission.request':
+        out.push({
+          type: event.type,
+          isQuestion: event.isQuestion === true,
+          multiSelect: event.multiSelect === true,
+          ...(event.planReview ? { planReview: true } : {}),
+          ...(event.planReviewIntent ? { planReviewIntent: true } : {}),
+          optionIds: event.options.map((option) => option.optionId),
+        });
+        break;
+      case 'permission.resolved':
+        out.push({
+          type: event.type,
+          ...(event.optionId === undefined ? {} : { optionId: event.optionId }),
+        });
+        break;
+      case 'plan.update':
+        out.push({
+          type: event.type,
+          turnId: event.turnId,
+          entries: event.entries,
+          ...(event.sessionLevel ? { sessionLevel: true } : {}),
+        });
+        break;
+      case 'plan.document':
+        out.push({
+          type: event.type,
+          turnId: event.turnId,
+          text: event.text,
+        });
+        break;
+      case 'modes.update':
+        out.push({
+          type: event.type,
+          current: event.current,
+          available: event.available,
+          planMode: event.planMode,
+        });
+        break;
+      case 'models.update':
+        out.push({
+          type: event.type,
+          current: event.current,
+          available: event.available,
+        });
+        break;
+      case 'commands.update':
+        out.push({
+          type: event.type,
+          names: event.commands.map((c) => c.name),
+        });
+        break;
+      case 'usage.update':
+        out.push({
+          type: event.type,
+          used: event.used,
+          size: event.size,
+          ...(event.costUsd === undefined ? {} : { costUsd: event.costUsd }),
+          ...(event.origin === undefined ? {} : { origin: event.origin }),
+        });
+        break;
+      case 'background.status':
+        out.push({
+          type: event.type,
+          change: event.change,
+          alive: event.alive,
+          pending: event.pending,
+          ...(event.title === undefined ? {} : { title: event.title }),
+        });
+        break;
+      case 'background.task.upsert':
+        out.push({
+          type: event.type,
+          id: event.task.id,
+          kind: event.task.kind,
+          status: event.task.status,
+        });
+        break;
+      case 'background.task.settled':
+        out.push({
+          type: event.type,
+          taskId: event.taskId,
+          status: event.status,
+          ...(event.exitCode === undefined ? {} : { exitCode: event.exitCode }),
+        });
+        break;
+      case 'background.task.lost':
+      case 'background.task.reset':
+        out.push({ type: event.type });
+        break;
+      case 'subagents.update':
+        out.push({
+          type: event.type,
+          applied: event.applied,
+          ...(event.degraded ? { degraded: true } : {}),
+        });
+        break;
+      case 'turn.ended':
+        out.push({
+          type: event.type,
+          turnId: event.turnId,
+          stopReason: event.stopReason,
+          ...(event.backgroundPending === undefined ? {} : { backgroundPending: event.backgroundPending }),
+          ...(event.backgroundKind === undefined ? {} : { backgroundKind: event.backgroundKind }),
+          ...(event.usage === undefined ? {} : { usage: event.usage }),
+        });
+        break;
+      case 'session.status':
+        out.push({
+          type: event.type,
+          status: event.status,
+          ...(event.detail === undefined ? {} : { detail: event.detail }),
+        });
+        break;
+      case 'system.notice':
+        out.push({ type: event.type, turnId: event.turnId, text: event.text });
+        break;
+      case 'error':
+        out.push({
+          type: event.type,
+          source: event.source,
+          ...(event.code === undefined ? {} : { code: event.code }),
+          message: event.message,
+        });
+        break;
+      case 'session.contextLost':
+        out.push({ type: event.type, reason: event.reason });
+        break;
+      default:
+        out.push(cloneJson(event));
+        break;
+    }
+  }
+  return out;
+}
+
+function summarizeDshMessages(messages: readonly UnifiedMessage[], cwd: string): unknown[] {
+  const out: unknown[] = [];
+  for (const message of messages) {
+    if (message.kind === 'text' || message.kind === 'thinking') {
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        text: normalizeCwdPath(message.text, cwd),
+        streaming: message.streaming,
+        ...(message.kind === 'text' && message.planDoc ? { planDoc: true } : {}),
+      });
+    } else if (message.kind === 'tool_call') {
+      const diff = summarizeDshDiff(message.content?.diff, cwd);
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        toolKind: message.toolKind,
+        toolName: message.toolName,
+        status: message.status,
+        locations: message.locations?.map((loc) => normalizeCwdPath(loc, cwd)),
+        ...(diff === undefined ? {} : { diff }),
+        ...(message.content?.text === undefined ? {} : { text: normalizeCwdPath(message.content.text, cwd) }),
+        ...(message.content?.subagent === undefined ? {} : { subagent: message.content.subagent }),
+        ...(message.content?.receipt === undefined ? {} : { receipt: message.content.receipt }),
+        ...(message.content?.background === undefined ? {} : { background: message.content.background }),
+      });
+    } else if (message.kind === 'permission') {
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        optionIds: message.options.map((option) => option.optionId),
+        ...(message.answeredOptionId === undefined ? {} : { answeredOptionId: message.answeredOptionId }),
+      });
+    } else if (message.kind === 'ask_user') {
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        multiSelect: message.multiSelect === true,
+        answeredOptionId: message.answeredOptionId,
+        optionIds: message.options?.map((option) => option.optionId),
+      });
+    } else if (message.kind === 'plan') {
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        entries: message.entries,
+      });
+    } else if (message.kind === 'turn_end') {
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        stopReason: message.stopReason,
+        engine: message.engine,
+      });
+    } else if (message.kind === 'error' || message.kind === 'system') {
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        text: message.text,
+      });
+    }
+  }
+  return out;
+}
+
+function summarizeDshRemote(messages: readonly RemoteMessage[], cwd: string): unknown[] {
+  const out: unknown[] = [];
+  for (const message of messages) {
+    if (message.kind === 'text' || message.kind === 'thinking') {
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        text: normalizeCwdPath(message.text, cwd),
+        streaming: message.streaming,
+        ...(message.kind === 'text' && message.planDoc ? { planDoc: true } : {}),
+      });
+    } else if (message.kind === 'tool_call') {
+      const diff = summarizeDshDiff(message.diff, cwd);
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        toolKind: message.toolKind,
+        toolName: message.toolName,
+        status: message.status,
+        locations: message.locations?.map((loc) => normalizeCwdPath(loc, cwd)),
+        ...(diff === undefined ? {} : { diff }),
+        ...(message.detail === undefined ? {} : { detail: normalizeCwdPath(message.detail, cwd) }),
+      });
+    } else if (message.kind === 'ask_user' || message.kind === 'permission') {
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        answeredOptionId: message.answeredOptionId,
+        optionIds: message.options?.map((option) => option.optionId),
+      });
+    } else if (message.kind === 'turn_end') {
+      out.push({
+        kind: message.kind,
+        turnId: message.turnId,
+        stopReason: message.stopReason,
+      });
+    }
+  }
+  return out;
+}
+
+function summarizeDshAdapterRun(
+  res: DshScenarioRunResult,
+  frames: unknown[],
+  cwd: string,
+): Record<string, unknown> {
+  return {
+    eventTypes: [...new Set(res.allEvents.map((e) => e.type))],
+    events: summarizeDshEvents(res.allEvents, cwd),
+    messages: summarizeDshMessages(res.messages, cwd),
+    remoteMessages: summarizeDshRemote(res.remoteMessages, cwd),
+    httpEndpoints: res.httpCalls.map((c) => c.endpoint),
+    respondCalls: res.respondCalls.map((c) => ({ kind: c.body.kind, value: c.body.value })),
+    protocolNormalized: normalizeFrames(frames),
   };
 }
 
@@ -638,10 +969,12 @@ describe(`dsh 适配器会话回放（protocol expected + 真实 DshAdapter / En
     fs.rmSync(hoisted.userDataDir, { recursive: true, force: true });
   });
 
-  it('场景目录非空且全部登记为 adapter driverType（防夹具被误删后静默跳过）', () => {
+  it('场景目录非空且按职责显式声明 adapter / normalize-only driverType（防隐式兜底）', () => {
     expect(scenarios.length).toBeGreaterThan(0);
     for (const scenario of scenarios) {
-      expect(inferDriverType(readMeta({ engine: ENGINE, scenario }))).toBe('adapter');
+      expect(inferDriverType(readMeta({ engine: ENGINE, scenario }))).toBe(
+        PROTOCOL_FRAGMENT_SCENARIOS.has(scenario) ? 'normalize-only' : 'adapter',
+      );
     }
   });
 
@@ -680,124 +1013,130 @@ describe(`dsh 适配器会话回放（protocol expected + 真实 DshAdapter / En
   for (const scenario of scenarios) {
     const ref: ScenarioRef = { engine: ENGINE, scenario };
 
-    it(`${scenario}：归一化结果与录制期望一致`, () => {
-      const mode = snapshotMode();
-      assertRecordAllowed(mode);
-      const meta = readMeta(ref);
-      expect(meta.normalizer, `${scenario}/snapshot.json 的 normalizer 与测试不符`).toBe(
-        'dsh.normalizeFollowItem',
-      );
-      expect(meta.description.length, `${scenario} 缺少 description`).toBeGreaterThan(0);
-      expect(meta.source, `${scenario}/snapshot.json 必须标注 source:'recorded'`).toBe('recorded');
-      expect(meta.protocolGen, `${scenario}/snapshot.json 缺少 protocolGen`).toBeTruthy();
+    if (PROTOCOL_FRAGMENT_SCENARIOS.has(scenario)) {
+      it(`${scenario}（normalize-only 协议片段）：归一化结果与录制期望一致`, () => {
+        const mode = snapshotMode();
+        assertRecordAllowed(mode);
+        const meta = readMeta(ref);
+        expect(meta.normalizer, `${scenario}/snapshot.json 的 normalizer 与测试不符`).toBe(
+          'dsh.normalizeFollowItem',
+        );
+        expect(meta.description.length, `${scenario} 缺少 description`).toBeGreaterThan(0);
+        expect(meta.source, `${scenario}/snapshot.json 必须标注 source:'recorded'`).toBe('recorded');
+        expect(meta.protocolGen, `${scenario}/snapshot.json 缺少 protocolGen`).toBeTruthy();
 
-      const result = replayScenario(ref, normalizeFrames);
-      if (mode === 'refresh') {
-        writeExpected(ref, result.actual);
-        return;
-      }
-      if (mode !== 'eval') {
-        expect(result.diff, `${scenario} 归一化结果与期望不符：\n${result.diff}`).toBe('');
-        expect(result.ok).toBe(true);
-      }
+        const result = replayScenario(ref, normalizeFrames);
+        if (mode === 'refresh') {
+          writeExpected(ref, result.actual);
+          return;
+        }
+        if (mode !== 'eval') {
+          expect(result.diff, `${scenario} 归一化结果与期望不符：\n${result.diff}`).toBe('');
+          expect(result.ok).toBe(true);
+        }
 
-      const events = normalizedEventsOf(result.actual);
-      if (scenario === 'background') {
-        const frames = readWireFrames(ref);
-        const text = frames.map((frame) => JSON.stringify(frame)).join('\n');
-        expect(text, 'background 场景没有 subagent/catalog 帧（后台子代理未登记）').toContain('subagent/catalog');
-        expect(text, 'background 场景没有 tool/call 帧（连派发都没有）').toContain('tool/call');
-      }
-      if (scenario === 'plan') {
-        const frames = readWireFrames(ref);
-        const planModes = frames.filter((frame) => {
-          const text = JSON.stringify(frame);
-          return text.includes('"plan/mode"') && text.includes('"active":true');
-        });
-        expect(planModes.length, 'plan 场景没有 plan/mode{active:true} 帧').toBeGreaterThan(0);
-      }
-      if (scenario === 'compact') {
-        const phases = meta.phases;
-        if (phases === undefined || phases.length !== 2) {
-          throw new Error('compact: 录制缺少 phases 两段边界');
+        const events = normalizedEventsOf(result.actual);
+        if (scenario === 'tool-result-v4') {
+          const calls = events.filter((event) => event.kind === 'toolCall');
+          const results = events.filter((event) => event.kind === 'toolResult');
+          expect(calls.length, 'tool-result-v4 缺少 toolCall').toBeGreaterThanOrEqual(1);
+          expect(results.length, 'tool-result-v4 应收敛多个结果形态').toBeGreaterThanOrEqual(2);
+          const callIds = new Set(calls.map((call) => call.callId));
+          expect(
+            results.some((r) => callIds.has(r.callId)),
+            'tool-result-v4 的结果帧没有一个能对上调用卡 callId',
+          ).toBe(true);
         }
-        const frames = readWireFrames(ref);
-        const phase2Text = frames.slice(phases[0]!.frames).map((frame) => JSON.stringify(frame)).join('\n');
-        expect(phase2Text, 'compact 第二段没有 compaction/start').toContain('compaction/start');
-        expect(phase2Text, 'compact 第二段没有 compaction/end').toContain('compaction/end');
-      }
-      if (scenario === 'resume') {
-        const phases = meta.phases;
-        if (phases === undefined || phases.length !== 2) {
-          throw new Error('resume: 录制缺少 phases 两段边界');
+        if (scenario === 'snapshot-projections') {
+          const snapshot = events.find((event) => event.kind === 'followSnapshot');
+          if (snapshot?.kind !== 'followSnapshot') {
+            throw new Error('snapshot-projections 缺少 followSnapshot');
+          }
+          const window = snapshot.events;
+          expect(Array.isArray(window), 'followSnapshot.events 必须是数组').toBe(true);
+          expect(Array.isArray(window) ? window.length : 0, 'followSnapshot 必须带历史窗口').toBeGreaterThan(0);
+          expect(snapshot.contextPressure, 'followSnapshot 缺少 contextPressure 投影').toBeDefined();
         }
-        const frames = readWireFrames(ref);
-        const phase2 = frames.slice(phases[0]!.frames);
-        const outUrls = phase2
-          .filter((frame) => isRecord(frame) && frame.channel === 'http' && frame.direction === 'out')
-          .map((frame) => (isRecord(frame) && isRecord(frame.payload) ? String(frame.payload.url ?? '') : ''));
-        expect(
-          outUrls.some((url) => url.endsWith('/api/session/projections')),
-          'resume 第二段没有做会话存在性探针（session/projections）',
-        ).toBe(true);
-        expect(
-          outUrls.some((url) => url.endsWith('/api/session/create')),
-          'resume 第二段出现了 session/create（等于新建会话）',
-        ).toBe(false);
-      }
-      if (scenario === 'tool-result-v4') {
-        const calls = events.filter((event) => event.kind === 'toolCall');
-        const results = events.filter((event) => event.kind === 'toolResult');
-        expect(calls.length, 'tool-result-v4 缺少 toolCall').toBeGreaterThanOrEqual(1);
-        expect(results.length, 'tool-result-v4 应收敛多个结果形态').toBeGreaterThanOrEqual(2);
-        const callIds = new Set(calls.map((call) => call.callId));
-        expect(
-          results.some((r) => callIds.has(r.callId)),
-          'tool-result-v4 的结果帧没有一个能对上调用卡 callId',
-        ).toBe(true);
-      }
-      if (scenario === 'snapshot-projections') {
-        const snapshot = events.find((event) => event.kind === 'followSnapshot');
-        if (snapshot?.kind !== 'followSnapshot') {
-          throw new Error('snapshot-projections 缺少 followSnapshot');
-        }
-        const window = snapshot.events;
-        expect(Array.isArray(window), 'followSnapshot.events 必须是数组').toBe(true);
-        expect(Array.isArray(window) ? window.length : 0, 'followSnapshot 必须带历史窗口').toBeGreaterThan(0);
-        expect(snapshot.contextPressure, 'followSnapshot 缺少 contextPressure 投影').toBeDefined();
-      }
-      if (scenario === 'approval') {
-        const approval = events.find((event) => event.kind === 'approvalRequested');
-        expect(approval, 'approval 场景缺少 approvalRequested').toBeDefined();
-        expect(approval?.toolName).toBe('bash');
-        expect(
-          events.some((event) => event.kind === 'toolResult'),
-          'approval 场景缺少被审批工具的结果帧',
-        ).toBe(true);
-      }
-      if (scenario === 'subagent') {
-        const rawEvents = normalizedEventsOf(normalizeFrames(readWireFrames(ref)));
-        const catalog = rawEvents.find((event) => event.kind === 'subagentCatalog');
-        const settled = rawEvents.find((event) => event.kind === 'subagentSettled');
-        expect(catalog, 'subagent 场景缺少 subagentCatalog').toBeDefined();
-        expect(settled, 'subagent 场景缺少 subagentSettled').toBeDefined();
-        const catalogChildId = structuralChildId(catalog?.childId, 'subagentCatalog.childId');
-        const settledChildId = structuralChildId(settled?.childId, 'subagentSettled.childId');
-        expect(settledChildId, 'subagentSettled 与 subagentCatalog 应指向同一子代理').toBe(catalogChildId);
-        expect('<text:length=36>').toMatch(WIRE_PLACEHOLDER_RE);
-        expect('<redacted:string:length=36>').toMatch(WIRE_PLACEHOLDER_RE);
-      }
-    });
+      });
+    } else {
+      it(`${scenario}：真实 DshAdapter + EngineTestDriver 行为与 expected.json 全对齐`, async () => {
+        const mode = snapshotMode();
+        assertRecordAllowed(mode);
+        const meta = readMeta(ref);
+        expect(meta.normalizer, `${scenario}/snapshot.json 的 normalizer 与测试不符`).toBe(
+          'dsh.normalizeFollowItem',
+        );
+        expect(meta.description.length, `${scenario} 缺少 description`).toBeGreaterThan(0);
+        expect(meta.source, `${scenario}/snapshot.json 必须标注 source:'recorded'`).toBe('recorded');
+        expect(meta.protocolGen, `${scenario}/snapshot.json 缺少 protocolGen`).toBeTruthy();
 
-    if (!PROTOCOL_FRAGMENT_SCENARIOS.has(scenario)) {
-      it(`${scenario}：真实 DshAdapter + EngineTestDriver 公共生命周期与不变量全过`, async () => {
+        const frames = readWireFrames(ref);
         const res = await runDshAdapterScenario(scenario, cwd);
         expect(res.violations).toEqual([]);
         expect(res.allEvents.length).toBeGreaterThan(0);
-        expect(res.messageCount).toBeGreaterThan(0);
-        expect(res.remoteMessageCount).toBeGreaterThan(0);
+        expect(res.messages.length).toBeGreaterThan(0);
+        expect(res.remoteMessages.length).toBeGreaterThan(0);
 
+        const summary = normalizeTokens(summarizeDshAdapterRun(res, frames, cwd));
+        const serialized = stableStringify(summary);
+        if (mode === 'refresh') {
+          writeExpected(ref, summary);
+        } else if (mode !== 'eval') {
+          const expected = readExpected(ref);
+          expect(serialized, `${scenario} DshAdapter 行为或协议与期望不符`).toBe(
+            stableStringify(expected),
+          );
+        }
+
+        const protocolEvents = normalizedEventsOf(normalizeFrames(frames));
+        if (scenario === 'background') {
+          const text = frames.map((frame) => JSON.stringify(frame)).join('\n');
+          expect(text, 'background 场景没有 subagent/catalog 帧（后台子代理未登记）').toContain('subagent/catalog');
+          expect(text, 'background 场景没有 tool/call 帧（连派发都没有）').toContain('tool/call');
+        }
+        if (scenario === 'plan') {
+          const planModes = frames.filter((frame) => {
+            const text = JSON.stringify(frame);
+            return text.includes('"plan/mode"') && text.includes('"active":true');
+          });
+          expect(planModes.length, 'plan 场景没有 plan/mode{active:true} 帧').toBeGreaterThan(0);
+        }
+        if (scenario === 'compact') {
+          const phases = meta.phases;
+          if (phases === undefined || phases.length !== 2) {
+            throw new Error('compact: 录制缺少 phases 两段边界');
+          }
+          const phase2Text = frames.slice(phases[0]!.frames).map((frame) => JSON.stringify(frame)).join('\n');
+          expect(phase2Text, 'compact 第二段没有 compaction/start').toContain('compaction/start');
+          expect(phase2Text, 'compact 第二段没有 compaction/end').toContain('compaction/end');
+        }
+        if (scenario === 'resume') {
+          const phases = meta.phases;
+          if (phases === undefined || phases.length !== 2) {
+            throw new Error('resume: 录制缺少 phases 两段边界');
+          }
+          const phase2 = frames.slice(phases[0]!.frames);
+          const outUrls = phase2
+            .filter((frame) => isRecord(frame) && frame.channel === 'http' && frame.direction === 'out')
+            .map((frame) => (isRecord(frame) && isRecord(frame.payload) ? String(frame.payload.url ?? '') : ''));
+          expect(
+            outUrls.some((url) => url.endsWith('/api/session/projections')),
+            'resume 第二段没有做会话存在性探针（session/projections）',
+          ).toBe(true);
+          expect(
+            outUrls.some((url) => url.endsWith('/api/session/create')),
+            'resume 第二段出现了 session/create（等于新建会话）',
+          ).toBe(false);
+          expect(res.httpCalls.some((c) => c.endpoint === 'session/projections')).toBe(true);
+        }
         if (scenario === 'approval') {
+          const approval = protocolEvents.find((event) => event.kind === 'approvalRequested');
+          expect(approval, 'approval 场景缺少 approvalRequested').toBeDefined();
+          expect(approval?.toolName).toBe('bash');
+          expect(
+            protocolEvents.some((event) => event.kind === 'toolResult'),
+            'approval 场景缺少被审批工具的结果帧',
+          ).toBe(true);
           expect(res.respondCalls.some((c) => c.body.kind === 'result' && c.body.value === 'allowed-once')).toBe(true);
         }
         if (scenario === 'question' || scenario === 'question-multi') {
@@ -806,8 +1145,16 @@ describe(`dsh 适配器会话回放（protocol expected + 真实 DshAdapter / En
         if (scenario === 'cancel') {
           expect(res.httpCalls.some((c) => c.endpoint === 'session/cancel')).toBe(true);
         }
-        if (scenario === 'resume') {
-          expect(res.httpCalls.some((c) => c.endpoint === 'session/projections')).toBe(true);
+        if (scenario === 'subagent') {
+          const catalog = protocolEvents.find((event) => event.kind === 'subagentCatalog');
+          const settled = protocolEvents.find((event) => event.kind === 'subagentSettled');
+          expect(catalog, 'subagent 场景缺少 subagentCatalog').toBeDefined();
+          expect(settled, 'subagent 场景缺少 subagentSettled').toBeDefined();
+          const catalogChildId = structuralChildId(catalog?.childId, 'subagentCatalog.childId');
+          const settledChildId = structuralChildId(settled?.childId, 'subagentSettled.childId');
+          expect(settledChildId, 'subagentSettled 与 subagentCatalog 应指向同一子代理').toBe(catalogChildId);
+          expect('<text:length=36>').toMatch(WIRE_PLACEHOLDER_RE);
+          expect('<redacted:string:length=36>').toMatch(WIRE_PLACEHOLDER_RE);
         }
       });
     }

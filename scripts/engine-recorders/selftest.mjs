@@ -615,6 +615,7 @@ export async function runSelftest(options = {}) {
         engineVersion: '0.0.0-test',
         protocolGen: 'omp.rpc.v2',
         normalizer: 'omp.rpc.frame',
+        driverType: 'adapter',
         configProfile: 'probe-default',
         assembly: 'public-adapter-direct',
         serverPolicy: 'own-process',
@@ -627,6 +628,7 @@ export async function runSelftest(options = {}) {
       assert(!readdirSync(output).some((name) => name.endsWith('.tmp')), '临时文件未清理');
       const snapshot = JSON.parse(readFileSync(join(output, 'snapshot.json'), 'utf8'));
       assert(snapshot.source === 'recorded', 'snapshot.source 必须为 recorded');
+      assert(snapshot.driverType === 'adapter', 'snapshot 必须写入显式 driverType');
       assert(typeof snapshot.recordedAt === 'string' && snapshot.recordedAt.length > 0, 'snapshot 必须写入 recordedAt');
       assert(snapshot.sanitizerPolicy === SANITIZER_POLICY, 'snapshot 必须写入 sanitizerPolicy');
       assert(snapshot.configProfile === 'probe-default', 'snapshot 必须标注 probe-default');
@@ -1437,6 +1439,7 @@ export async function runSelftest(options = {}) {
         engineVersion: '1.0.0',
         engineVersionSource: 'probe',
         normalizer: 'kimi.kap.wire',
+        driverType: 'adapter',
         recordedAt: '2026-01-01T00:00:00.000Z',
       });
       const failedDir = join(resumeDir, 'shell');

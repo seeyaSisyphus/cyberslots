@@ -11,5 +11,6 @@
   "isolation": {
     "home": "real",
     "cwd": "temp"
-  }
+  },
+  "driverType": "adapter"
 }

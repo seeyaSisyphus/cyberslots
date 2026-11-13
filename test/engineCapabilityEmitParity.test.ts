@@ -20,7 +20,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
-  anchorExists,
   CAPABILITY_FACE_IDS,
   CAPABILITY_FACE_META,
   ENGINE_CAPABILITIES,
@@ -81,24 +80,139 @@ function readEngineNonTestCode(engine: EngineId): string {
     .join('\n');
 }
 
-/** `unsupported` / `emulated` 负向禁排守卫：覆盖 CAPABILITY_FACE_META 全部 event-family 面。 */
+/** `unsupported` / `emulated` 负向禁排守卫：覆盖 EngineEvent `type:` 与 Canonical IR `kind:` 双通道。 */
 const NEGATIVE_EVENT_GUARDS: Record<string, RegExp> = {
-  planStream: /type:\s*['"]plan\.(?:document|update)['"]/,
-  backgroundLedger: /type:\s*['"]background\.status['"]/,
+  planStream: /(?:type:\s*['"]plan\.(?:document|update)['"]|kind:\s*['"]plan\.(?:update|document)['"])/,
+  backgroundLedger: /(?:type:\s*['"]background\.status['"]|kind:\s*['"]background\.(?:status|task\.upsert|task\.settled)['"])/,
   turnEnvelope:
     /stopReason:\s*['"]background['"]|openSpontaneousTurn\(|beginInjectedTurn\(|adoptSelfResumedTurn\(|ensureSpontaneousTurn\(/,
-  usageMetering: /type:\s*['"]usage\.update['"]/,
-  goalState: /type:\s*['"]goal\.update['"]/,
-  swarmState: /type:\s*['"]swarm\.update['"]/,
-  towerState: /type:\s*['"]tower\.update['"]/,
+  usageMetering: /(?:type|kind):\s*['"]usage\.update['"]/,
+  goalState: /(?:type|kind):\s*['"]goal\.update['"]/,
+  swarmState: /(?:type|kind):\s*['"]swarm\.update['"]/,
+  towerState: /(?:type|kind):\s*['"]tower\.update['"]/,
   subagentCards:
-    /toolKind:\s*(?:subagent\s*\?\s*)?['"]task['"]|type:\s*['"]subagents\.(?:update|conflict)['"]/,
+    /toolKind:\s*(?:subagent\s*\?\s*)?['"]task['"]|(?:type|kind):\s*['"]subagents\.(?:update|conflict)['"]/,
   subagentCardFields: /captureTaskPrompt|bgTracking:\s*['"]detached['"]/,
-  thinkingTier: /type:\s*['"]thinking\.update['"]/,
-  steerAck: /type:\s*['"]steer\.confirmed['"]/,
-  contextLostSignal: /type:\s*['"]session\.contextLost['"]/,
+  thinkingTier: /(?:type|kind):\s*['"]thinking\.update['"]/,
+  steerAck: /(?:type|kind):\s*['"]steer\.confirmed['"]/,
+  contextLostSignal: /(?:type:\s*['"]session\.contextLost['"]|kind:\s*['"]context\.lost['"])/,
   askUserForm: /isQuestion:\s*true/,
 };
+
+/** 锚点测试体语义守卫：断言每个 `native` 锚点不只是“标题字符串存在”，而真正在断言对应运行时事件族。 */
+const ANCHOR_FACE_ASSERTION_GUARDS: Record<CapabilityFace, RegExp> = {
+  planStream: /plan\.(?:update|document)|todowrite|ExitPlanMode|plan_doc/i,
+  backgroundLedger: /background\.(?:status|task)|turn\.ended|stopReason/,
+  turnEnvelope: /turn\.(?:started|ended)|stopReason|background/,
+  usageMetering: /usage\.update|turn\.ended|usage/i,
+  goalState: /goal\.update|goal_objective/i,
+  swarmState: /swarm\.update|swarm_mode/i,
+  towerState: /tower\.update|tower_mode/i,
+  subagentCards: /toolKind:\s*['"]task['"]|tool\.upsert|subagents\.|transcript/i,
+  subagentCardFields: /subagent|taskPrompt|transcriptIds|bgTracking|agentType/i,
+  thinkingTier: /thinking\.update|reasoning/i,
+  steerAck: /steer\.confirmed|steer/i,
+  contextLostSignal: /session\.contextLost|contextLost/i,
+  askUserForm: /permission\.request|isQuestion|ask_user|elicitation|questions/i,
+  askUserFreeText: /note|custom|rawNote|placeholder|prefill/i,
+};
+
+/**
+ * 允许暂缺录制场景覆蓋的 `(engine, face)`（必须同时有 verified native anchor，
+ * 且一旦录制快照中出现该事件族就会立刻报「豁免已过期」，防止陈旧豁免残留）。
+ */
+const SNAPSHOT_UNRECORDED_NATIVE_CELLS: Partial<Record<EngineId, Readonly<Partial<Record<CapabilityFace, string>>>>> = {
+  kimi: {
+    planStream: 'KAP wire corpus lacks plan tool write_plan frame; covered by executable anchor',
+    turnEnvelope: 'KAP wire corpus has no spontaneous background turn; covered by executable anchor',
+    goalState: 'KAP wire corpus lacks goal/profile objective flow; covered by executable anchor',
+    swarmState: 'KAP wire corpus lacks swarm toggle; covered by executable anchor',
+    towerState: 'KAP wire corpus lacks tower toggle; covered by executable anchor',
+  },
+  codex: {
+    subagentCardFields: 'codex subagent wire snapshot emits task card without subagent metadata object; covered by subagentCard anchor',
+    steerAck: 'codex steer wire snapshot did not record pending drain steer.confirmed; covered by executable anchor',
+  },
+  opencode: {
+    steerAck: 'opencode steer wire snapshot lacks steer.confirmed ack; covered by executable anchor',
+  },
+  omp: {
+    planStream: 'omp wire corpus lacks todo_write plan frames; covered by executable anchor',
+    goalState: 'omp wire corpus lacks goal_update frames; covered by executable anchor',
+    thinkingTier: 'omp wire corpus lacks get_thinking_levels frames; covered by executable anchor',
+  },
+  antigravity: {
+    planStream: 'antigravity wire corpus lacks todo/plan frames; covered by executable anchor',
+    turnEnvelope: 'antigravity wire corpus has no spontaneous continuation turn; covered by AntigravityAdapter continuation anchor',
+  },
+  claude: {
+    planStream: 'claude plan snapshot only flips permission mode without ExitPlanMode doc; covered by executable anchor',
+    steerAck: 'claude steer wire snapshot lacks steer.confirmed ack; covered by executable anchor',
+  },
+  dsh: {
+    planStream: 'dsh plan snapshot flips plan/mode without plan document/todo items; covered by executable anchor',
+    turnEnvelope: 'dsh wire corpus has no spontaneous background continuation turn; covered by executable anchor',
+    subagentCards: 'dsh wire sanitizer masks subagent toolName token; covered by executable anchor & subagent/catalog protocol test',
+    subagentCardFields: 'dsh wire sanitizer masks subagent toolName token; covered by subagentCard anchor',
+    steerAck: 'dsh steer wire snapshot lacks steer.confirmed ack; covered by executable anchor',
+  },
+  pi: {
+    askUserForm: 'pi 6-scenario wire corpus has no extension_ui question; covered by executable anchor',
+    turnEnvelope: 'pi 6-scenario wire corpus has no async background follow-up turn; covered by executable anchor',
+    thinkingTier: 'pi 6-scenario wire corpus has no set_thinking_level switch; covered by executable anchor',
+  },
+  qoder: {
+    planStream: 'qoder 7-scenario wire corpus has no session/update.plan frame; covered by executable anchor',
+  },
+};
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** 从锚点测试源码中按括号配对完整提取对应的 `it(...)`/`test(...)` 块（支持直接字面量或三元标题）。 */
+function extractAnchorTestBlock(source: string, title: string): string | undefined {
+  const titleRe = new RegExp(`['"\`]${escapeRegExp(title)}['"\`]`);
+  const titleMatch = titleRe.exec(source);
+  if (!titleMatch) return undefined;
+
+  const prefix = source.slice(0, titleMatch.index);
+  const callRe = /\b(?:it|test)(?:\.skip|\.only)?\s*\(/g;
+  let callStart = -1;
+  let callOpenParen = -1;
+  let m: RegExpExecArray | null;
+  while ((m = callRe.exec(prefix)) !== null) {
+    callStart = m.index;
+    callOpenParen = m.index + m[0].length - 1;
+  }
+  if (callStart < 0 || callOpenParen < 0) return undefined;
+
+  let i = callOpenParen + 1;
+  let depth = 1;
+  let inStr: string | null = null;
+  while (i < source.length && depth > 0) {
+    const ch = source[i];
+    if (inStr) {
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === inStr) inStr = null;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      inStr = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth -= 1;
+    i += 1;
+  }
+  if (depth !== 0) return undefined;
+  return source.slice(callStart, i);
+}
 
 const EVENT_FAMILY_FACES: readonly CapabilityFace[] = CAPABILITY_FACE_IDS.filter(
   (f) => CAPABILITY_FACE_META[f].seam === 'event-family',
@@ -109,28 +223,83 @@ interface RawEventLike {
   stopReason?: string;
   toolKind?: string;
   isQuestion?: boolean;
+  usage?: unknown;
   subagent?: Record<string, unknown>;
+  content?: { subagent?: Record<string, unknown> };
 }
 
-/** 从快照 `expected.json` 提取运行时发射的规范化 `EngineEvent`（跳过 dsh 协议归一化/空预期）。 */
+/** 从全 9 引擎快照 `expected.json` 提取运行时发射的规范化 `EngineEvent`（含 array / events[] / eventTypes[] / omp counts+endings / messages）。 */
 function loadSnapshotEngineEvents(engine: EngineId): RawEventLike[] {
   const out: RawEventLike[] = [];
   for (const scenario of listScenarios(engine)) {
     const expPath = path.join(REPO_ROOT, 'test/snapshots', engine, scenario, 'expected.json');
     if (!fs.existsSync(expPath)) continue;
     const parsed: unknown = JSON.parse(fs.readFileSync(expPath, 'utf8'));
-    let arr: unknown[] = [];
     if (Array.isArray(parsed)) {
-      arr = parsed;
-    } else if (typeof parsed === 'object' && parsed !== null && 'events' in parsed && Array.isArray((parsed as { events: unknown }).events)) {
-      arr = (parsed as { events: unknown[] }).events;
+      for (const item of parsed) {
+        if (typeof item !== 'object' || item === null) continue;
+        const obj = item as RawEventLike & { kind?: string };
+        // 仅识别标准化 `EngineEvent`（带 `type` 字段），不把 dsh normalize-only 协议项（带 `kind`）混算
+        if (typeof obj.type === 'string' && !('kind' in obj)) {
+          out.push(obj);
+        }
+      }
+      continue;
     }
-    for (const item of arr) {
-      if (typeof item !== 'object' || item === null) continue;
-      const obj = item as RawEventLike & { kind?: string };
-      // 仅识别标准化 `EngineEvent`（带 `type` 字段），不把 dsh 协议归一化项（带 `kind`）混算
-      if (typeof obj.type === 'string' && !('kind' in obj)) {
-        out.push(obj);
+    if (typeof parsed !== 'object' || parsed === null) continue;
+    const root = parsed as {
+      eventTypes?: unknown;
+      events?: unknown;
+      messages?: unknown;
+    };
+    if (Array.isArray(root.eventTypes)) {
+      for (const t of root.eventTypes) {
+        if (typeof t === 'string') out.push({ type: t });
+      }
+    }
+    if (Array.isArray(root.events)) {
+      for (const item of root.events) {
+        if (typeof item !== 'object' || item === null) continue;
+        const obj = item as RawEventLike & { kind?: string };
+        if (typeof obj.type === 'string' && !('kind' in obj)) out.push(obj);
+      }
+    } else if (typeof root.events === 'object' && root.events !== null) {
+      const ompEvents = root.events as {
+        counts?: Record<string, unknown>;
+        endings?: Array<{ stopReason?: string; usage?: unknown }>;
+      };
+      if (ompEvents.counts && typeof ompEvents.counts === 'object') {
+        for (const [type, count] of Object.entries(ompEvents.counts)) {
+          if (Number(count) > 0) out.push({ type });
+        }
+      }
+      if (Array.isArray(ompEvents.endings)) {
+        for (const ending of ompEvents.endings) {
+          out.push({
+            type: 'turn.ended',
+            stopReason: ending.stopReason,
+            usage: ending.usage,
+          });
+        }
+      }
+    }
+    if (Array.isArray(root.messages)) {
+      for (const msg of root.messages) {
+        if (typeof msg !== 'object' || msg === null) continue;
+        const m = msg as {
+          kind?: string;
+          toolKind?: string;
+          subagent?: Record<string, unknown>;
+        };
+        if (m.kind === 'ask_user') out.push({ type: 'permission.request', isQuestion: true });
+        if (m.kind === 'plan') out.push({ type: 'plan.update' });
+        if (m.kind === 'tool_call' && m.toolKind === 'task') {
+          out.push({
+            type: 'tool.upsert',
+            toolKind: 'task',
+            ...(m.subagent && typeof m.subagent === 'object' ? { subagent: m.subagent } : {}),
+          });
+        }
       }
     }
   }
@@ -142,16 +311,19 @@ function inferObservedEventFaces(events: readonly RawEventLike[]): Set<Capabilit
   const seen = new Set<CapabilityFace>();
   for (const ev of events) {
     if (ev.type === 'plan.update' || ev.type === 'plan.document') seen.add('planStream');
-    if (ev.type === 'background.status') seen.add('backgroundLedger');
+    if (ev.type === 'background.status' || ev.type === 'background.task.upsert') seen.add('backgroundLedger');
     if (ev.type === 'turn.ended' && ev.stopReason === 'background') seen.add('turnEnvelope');
-    if (ev.type === 'usage.update') seen.add('usageMetering');
+    if (ev.type === 'usage.update' || (ev.type === 'turn.ended' && ev.usage !== null && ev.usage !== undefined)) {
+      seen.add('usageMetering');
+    }
     if (ev.type === 'goal.update') seen.add('goalState');
     if (ev.type === 'swarm.update') seen.add('swarmState');
     if (ev.type === 'tower.update') seen.add('towerState');
     if (ev.type === 'subagents.update' || ev.type === 'subagents.conflict') seen.add('subagentCards');
     if (ev.type === 'tool.upsert' && ev.toolKind === 'task') {
       seen.add('subagentCards');
-      if (ev.subagent && typeof ev.subagent === 'object') seen.add('subagentCardFields');
+      const subagentObj = ev.subagent ?? ev.content?.subagent;
+      if (subagentObj && typeof subagentObj === 'object') seen.add('subagentCardFields');
     }
     if (ev.type === 'thinking.update') seen.add('thinkingTier');
     if (ev.type === 'steer.confirmed') seen.add('steerAck');
@@ -198,23 +370,29 @@ describe('事件型面 · 声明 ↔ 运行时行为 / 负向目录禁排对账'
     }
   });
 
-  it('★ 逐格（emulated）：必须声明非空 via；带 anchor 时锚点真实存在', () => {
+  it('★ 逐格（emulated）：必须声明非空 via；带 anchor 时锚点测试体真实存在且未被跳过', () => {
     for (const engine of PARITY_ENGINES) {
       for (const face of CAPABILITY_FACE_IDS) {
         const entry = ENGINE_CAPABILITIES[engine][face];
         if (entry.state !== 'emulated') continue;
         expect(entry.via?.trim(), `${engine}.${face} 声明 emulated 必须写清 via 依据`).toBeTruthy();
         if (entry.anchor) {
+          const src = stripComments(readRepoSource(entry.anchor.file) ?? '');
+          const block = extractAnchorTestBlock(src, entry.anchor.title);
           expect(
-            anchorExists(entry.anchor, readRepoSource),
-            `${engine}.${face} 的 anchor 不存在: ${entry.anchor.file} :: ${entry.anchor.title}`,
-          ).toBe(true);
+            block,
+            `${engine}.${face} 的 anchor 测试块不存在: ${entry.anchor.file} :: ${entry.anchor.title}`,
+          ).toBeDefined();
+          if (block) {
+            expect(block).not.toMatch(/^\s*(?:it|test)\.skip\b/);
+            expect(block).toMatch(/\bexpect\s*\(/);
+          }
         }
       }
     }
   });
 
-  it('★ 逐格（native）：事件族必须绑定真实存在且可执行的运行时行为锚点测试（已解除源码正则锁）', () => {
+  it('★ 逐格（native）：锚点测试体必须真实断言对应事件族，而非仅标题字符串存在', () => {
     for (const engine of PARITY_ENGINES) {
       for (const face of EVENT_FAMILY_FACES) {
         const entry = ENGINE_CAPABILITIES[engine][face];
@@ -223,35 +401,68 @@ describe('事件型面 · 声明 ↔ 运行时行为 / 负向目录禁排对账'
           entry.anchor,
           `${engine}.${face}=native 缺少运行时行为 anchor（不允许裸无锚点放行）`,
         ).toBeDefined();
-        if (entry.anchor) {
+        if (!entry.anchor) continue;
+        const src = stripComments(readRepoSource(entry.anchor.file) ?? '');
+        const block = extractAnchorTestBlock(src, entry.anchor.title);
+        expect(
+          block,
+          `${engine}.${face} 的运行时行为 anchor 测试块缺失: ${entry.anchor.file} :: ${entry.anchor.title}`,
+        ).toBeDefined();
+        if (!block) continue;
+        expect(block, `${engine}.${face} 锚点不得被 skip`).not.toMatch(/^\s*(?:it|test)\.skip\b/);
+        expect(block, `${engine}.${face} 锚点测试体必须含 expect() 断言`).toMatch(/\bexpect\s*\(/);
+        expect(
+          block,
+          `${engine}.${face} 锚点测试体未验证 ${face} 对应事件族或协议特征`,
+        ).toMatch(ANCHOR_FACE_ASSERTION_GUARDS[face]);
+      }
+    }
+  });
+
+  it('★ 运行时快照明细（expected.json）：全 9 引擎均非空且实际发出的事件族绝不能在矩阵中标为 unsupported/emulated；未豁免的 native 面必须真有事件产出', () => {
+    for (const engine of PARITY_ENGINES) {
+      const events = loadSnapshotEngineEvents(engine);
+      expect(events.length, `${engine} 快照 expected.json 解析出的 EngineEvent 集合不得为空（禁止静默跳过）`).toBeGreaterThan(0);
+      const observedFaces = inferObservedEventFaces(events);
+      for (const face of observedFaces) {
+        const state = ENGINE_CAPABILITIES[engine][face].state;
+        expect(
+          state,
+          `${engine} 快照 expected.json 实际发出了 ${face} 事件，矩阵却标为 ${state}`,
+        ).toBe('native');
+      }
+
+      const exemptions = SNAPSHOT_UNRECORDED_NATIVE_CELLS[engine] ?? {};
+      for (const face of EVENT_FAMILY_FACES) {
+        const state = ENGINE_CAPABILITIES[engine][face].state;
+        const exemption = exemptions[face];
+        if (exemption !== undefined) {
+          expect(state, `${engine}.${face} 已不在 matrix 中为 native，请删除快照豁免`).toBe('native');
           expect(
-            anchorExists(entry.anchor, readRepoSource),
-            `${engine}.${face} 的运行时行为 anchor 无效: ${entry.anchor.file} :: ${entry.anchor.title}`,
+            observedFaces.has(face),
+            `${engine}.${face} 已能在录制快照中观测到事件产出，请移除 SNAPSHOT_UNRECORDED_NATIVE_CELLS 中的陈旧豁免`,
+          ).toBe(false);
+          continue;
+        }
+        if (state === 'native') {
+          expect(
+            observedFaces.has(face),
+            `${engine}.${face}=native 且未声明录制缺口豁免，但所有已录制快照 expected.json 均未产出该事件族`,
           ).toBe(true);
         }
       }
     }
   });
 
-  it('★ 运行时快照明细（expected.json）：实际发出的事件族绝不能在能力矩阵中标为 unsupported', () => {
-    for (const engine of PARITY_ENGINES) {
-      const events = loadSnapshotEngineEvents(engine);
-      if (events.length === 0) continue;
-      const observedFaces = inferObservedEventFaces(events);
-      for (const face of observedFaces) {
-        const state = ENGINE_CAPABILITIES[engine][face].state;
-        expect(
-          state,
-          `${engine} 快照 expected.json 实际发出了 ${face} 事件，矩阵却标为 unsupported`,
-        ).toBe('native');
-      }
-    }
-  });
-
-  it('★ 剥注释与负向辨别有效（防「注释里抄一遍」或正则失效导致门禁瞎掉）', () => {
+  it('★ 剥注释与负向辨别有效（覆盖 type: 与 Canonical IR kind: 发射，防正则失效导致门禁瞎掉）', () => {
     expect(NEGATIVE_EVENT_GUARDS.steerAck.test(stripComments("// this.emit({ type: 'steer.confirmed' })"))).toBe(false);
     expect(NEGATIVE_EVENT_GUARDS.steerAck.test(stripComments("/* type: 'steer.confirmed' */"))).toBe(false);
     expect(NEGATIVE_EVENT_GUARDS.steerAck.test(stripComments("this.emit({ type: 'steer.confirmed' });"))).toBe(true);
+    expect(NEGATIVE_EVENT_GUARDS.steerAck.test("frames.push({ kind: 'steer.confirmed', turnId: 1 })")).toBe(true);
+    expect(NEGATIVE_EVENT_GUARDS.planStream.test("frames.push({ kind: 'plan.update', entries: [] })")).toBe(true);
+    expect(NEGATIVE_EVENT_GUARDS.backgroundLedger.test("frames.push({ kind: 'background.status', alive: 1 })")).toBe(true);
+    expect(NEGATIVE_EVENT_GUARDS.goalState.test("frames.push({ kind: 'goal.update', goal: null })")).toBe(true);
+    expect(NEGATIVE_EVENT_GUARDS.contextLostSignal.test("frames.push({ kind: 'context.lost', reason: 'x' })")).toBe(true);
     expect(NEGATIVE_EVENT_GUARDS.subagentCards.test('toolKind: kind,\n  status,')).toBe(false);
     expect(NEGATIVE_EVENT_GUARDS.subagentCards.test("emitTool({ toolKind: 'task', status: 'running' })")).toBe(true);
     expect(NEGATIVE_EVENT_GUARDS.turnEnvelope.test("this.emit({ type: 'turn.ended', stopReason: 'background' });")).toBe(true);

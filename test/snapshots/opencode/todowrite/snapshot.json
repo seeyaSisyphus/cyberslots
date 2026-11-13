@@ -3,5 +3,6 @@
   "engineVersion": "2.2.2",
   "protocolGen": "opencode.sse.v2",
   "source": "legacy-unverified",
-  "normalizer": "opencode.onSse"
+  "normalizer": "opencode.onSse",
+  "driverType": "adapter"
 }

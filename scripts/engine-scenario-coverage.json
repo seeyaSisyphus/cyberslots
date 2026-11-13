@@ -75,10 +75,10 @@
       }
     },
     "byDriverType": {
-      "adapter": 111,
-      "normalize-only": 3,
+      "adapter": 108,
+      "normalize-only": 6,
       "production-composition": 0,
-      "adapterEquivalent": 111
+      "adapterEquivalent": 108
     },
     "plannedScenarios": 0,
     "notRecordableScenarios": 1,
@@ -603,7 +603,7 @@
       "scenario": "assistant-stream-text",
       "status": "extra",
       "source": "recorded",
-      "driverType": "adapter",
+      "driverType": "normalize-only",
       "engineVersion": "0.1.7-rc.2"
     },
     {
@@ -699,7 +699,7 @@
       "scenario": "snapshot-projections",
       "status": "extra",
       "source": "recorded",
-      "driverType": "adapter",
+      "driverType": "normalize-only",
       "engineVersion": "0.1.7-rc.2"
     },
     {
@@ -723,7 +723,7 @@
       "scenario": "tool-result-v4",
       "status": "extra",
       "source": "recorded",
-      "driverType": "adapter",
+      "driverType": "normalize-only",
       "engineVersion": "0.1.7-rc.2"
     },
     {

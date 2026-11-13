@@ -429,6 +429,7 @@ describe('引擎版本认证清单与录制证据', () => {
       protocolGen: 'demo.v1',
       source: 'recorded',
       normalizer: 'demo',
+      driverType: 'adapter',
     } satisfies ScenarioMeta;
     expect(() => validateScenarioMeta(base, 'demo/snapshot.json')).not.toThrow();
     expect(() =>
@@ -455,6 +456,11 @@ describe('引擎版本认证清单与录制证据', () => {
         label: '缺 normalizer',
         raw: { ...base, normalizer: '' },
         pattern: /normalizer/,
+      },
+      {
+        label: '缺 driverType',
+        raw: { ...base, driverType: undefined },
+        pattern: /driverType/,
       },
       {
         label: '非对象',
@@ -618,6 +624,7 @@ describe('认证台账校验器（合成证据，防止空台账让断言空转�
           protocolGen: 'dsh.follow.v1',
           source: options.source ?? 'recorded',
           normalizer: 'dsh.normalizeFollowItem',
+          driverType: 'adapter',
           engineVersionSource: options.engineVersionSource ?? 'probe',
         },
         null,

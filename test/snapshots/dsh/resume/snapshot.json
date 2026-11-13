@@ -21,5 +21,6 @@
       "phase": 2,
       "frames": 59
     }
-  ]
+  ],
+  "driverType": "adapter"
 }

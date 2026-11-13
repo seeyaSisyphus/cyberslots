@@ -51,36 +51,43 @@ export const ENGINE_DEFAULTS = Object.freeze({
   dsh: Object.freeze({
     normalizer: 'dsh.normalizeFollowItem',
     protocolGen: 'dsh.follow.v1',
+    driverType: 'adapter',
     preserveKeys: Object.freeze([]),
   }),
   kimi: Object.freeze({
     normalizer: 'kimi.kap.wire',
     protocolGen: 'kimi.kap.wire.v2',
+    driverType: 'adapter',
     preserveKeys: Object.freeze([]),
   }),
   omp: Object.freeze({
     normalizer: 'omp.rpc.frame',
     protocolGen: 'omp.rpc.v2',
+    driverType: 'adapter',
     preserveKeys: Object.freeze([]),
   }),
   pi: Object.freeze({
     normalizer: 'pi.replayEvents',
     protocolGen: 'pi.rpc.v1',
+    driverType: 'adapter',
     preserveKeys: Object.freeze(['id', 'toolCallId', 'sessionId']),
   }),
   qoder: Object.freeze({
     normalizer: 'qoder.acp',
     protocolGen: 'qoder.acp.v1',
+    driverType: 'adapter',
     preserveKeys: Object.freeze(['sessionId', 'id', 'toolCallId', 'jsonrpc', 'sessionUpdate']),
   }),
   opencode: Object.freeze({
     normalizer: 'opencode.onSse',
     protocolGen: 'opencode.sse.v2',
+    driverType: 'adapter',
     preserveKeys: Object.freeze(['sessionID', 'assistantMessageID', 'messageID', 'id', 'callID']),
   }),
   claude: Object.freeze({
     normalizer: 'claude.streamJson',
     protocolGen: 'claude.stream.v1',
+    driverType: 'adapter',
     preserveKeys: Object.freeze([
       'subtype',
       'terminal_reason',
@@ -102,6 +109,7 @@ export const ENGINE_DEFAULTS = Object.freeze({
   codex: Object.freeze({
     normalizer: 'codex.appServer',
     protocolGen: 'codex.appserver.v1',
+    driverType: 'adapter',
     preserveKeys: Object.freeze([
       'threadId',
       'itemId',
@@ -119,6 +127,7 @@ export const ENGINE_DEFAULTS = Object.freeze({
   antigravity: Object.freeze({
     normalizer: 'antigravity.acp',
     protocolGen: 'antigravity.acp.v1',
+    driverType: 'adapter',
     preserveKeys: Object.freeze([
       'jsonrpc',
       'sessionUpdate',
@@ -290,6 +299,7 @@ export function writeRecording(outputDir, recorder, meta, options = {}) {
     recordedAt: meta.recordedAt ?? new Date().toISOString(),
     sanitizerPolicy: meta.sanitizerPolicy ?? SANITIZER_POLICY,
     normalizer: meta.normalizer,
+    driverType: meta.driverType ?? 'adapter',
     configProfile: meta.configProfile ?? 'probe-default',
     assembly: meta.assembly ?? 'public-adapter-direct',
     ...(meta.serverPolicy ? { serverPolicy: meta.serverPolicy } : {}),

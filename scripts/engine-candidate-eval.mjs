@@ -706,6 +706,7 @@ function writeCandidateFixture(root, engine, scenario, { wire, snapshot } = {}) 
         protocolGen: 'demo.v1',
         source: 'recorded',
         normalizer: 'demo',
+        driverType: 'adapter',
       },
       null,
       2,

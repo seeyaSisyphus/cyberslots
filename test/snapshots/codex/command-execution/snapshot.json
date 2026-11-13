@@ -3,5 +3,6 @@
   "engineVersion": "app-server v2",
   "protocolGen": "codex.app-server.v2",
   "source": "legacy-unverified",
-  "normalizer": "codex.onNotification"
+  "normalizer": "codex.onNotification",
+  "driverType": "normalize-only"
 }

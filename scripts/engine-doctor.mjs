@@ -2085,6 +2085,7 @@ function selftest() {
           protocolGen: 'selftest.v1',
           source: 'recorded',
           normalizer: 'demo',
+          driverType: 'adapter',
           recordedAt: '2026-11-12T00:00:00.000Z',
           configProfile: 'probe-default',
           ...overrides,
@@ -2096,7 +2097,7 @@ function selftest() {
     writeFileSync(join(baselineRoot, 'kimi', 'basic-turn', 'wire.jsonl'), fixtureWire(false));
     writeFileSync(
       join(baselineRoot, 'kimi', 'basic-turn', 'snapshot.json'),
-      `${JSON.stringify({ engineVersion: '1.0.0', protocolGen: 'selftest.v1', source: 'recorded', normalizer: 'demo' })}\n`,
+      `${JSON.stringify({ engineVersion: '1.0.0', protocolGen: 'selftest.v1', source: 'recorded', normalizer: 'demo', driverType: 'adapter' })}\n`,
     );
 
     // --repeat 2：第二次多加一个字段 → 方差 1；基线与 run1 一致（差异 0）→ INCONCLUSIVE。

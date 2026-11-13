@@ -44,6 +44,7 @@ export interface RuntimeWireExportInput {
   engineVersion?: string;
   protocolGen?: string;
   normalizer?: string;
+  driverType?: 'adapter' | 'normalize-only' | 'production-composition';
   description?: string;
 }
 
@@ -247,6 +248,7 @@ export class RuntimeWireRecorder {
       engineVersion: input.engineVersion ?? 'unknown',
       protocolGen: input.protocolGen ?? 'unknown',
       normalizer: input.normalizer ?? 'unknown',
+      driverType: input.driverType ?? 'adapter',
       capturedAt: header.capturedAt,
       frames: this.frames.length,
       dropped: this.droppedFrames,

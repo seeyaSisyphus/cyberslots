@@ -22,5 +22,6 @@
       "frames": 17
     }
   ],
-  "modelId": "minimax/MiniMax-M3.1-Flash"
+  "modelId": "minimax/MiniMax-M3.1-Flash",
+  "driverType": "adapter"
 }

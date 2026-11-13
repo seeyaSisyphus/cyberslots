@@ -415,6 +415,7 @@ async function recordScenario(args, deps = {}) {
           args.engineVersion !== undefined ? 'flag' : engineVersion !== undefined ? 'probe' : 'unknown',
         protocolGen: args.protocolGen ?? defaults.protocolGen,
         normalizer: defaults.normalizer,
+        driverType: defaults.driverType ?? 'adapter',
         configProfile: args.configProfile,
         assembly: 'public-adapter-direct',
         serverPolicy: 'own-process',

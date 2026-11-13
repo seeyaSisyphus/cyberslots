@@ -12,5 +12,6 @@
     "home": "real",
     "cwd": "temp"
   },
-  "modelId": "minimax/MiniMax-M3.1-Flash"
+  "modelId": "minimax/MiniMax-M3.1-Flash",
+  "driverType": "adapter"
 }

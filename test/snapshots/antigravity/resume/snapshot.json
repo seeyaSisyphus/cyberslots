@@ -24,5 +24,6 @@
       "frames": 22
     }
   ],
-  "modelId": "gemini-3.8-flash"
+  "modelId": "gemini-3.8-flash",
+  "driverType": "adapter"
 }

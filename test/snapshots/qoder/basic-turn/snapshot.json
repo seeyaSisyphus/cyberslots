@@ -12,5 +12,6 @@
     "home": "real",
     "cwd": "temp"
   },
-  "modelId": "wb/deepseek-flash"
+  "modelId": "wb/deepseek-flash",
+  "driverType": "adapter"
 }
