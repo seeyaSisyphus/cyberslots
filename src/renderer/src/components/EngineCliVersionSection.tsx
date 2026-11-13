@@ -174,7 +174,8 @@ export function EngineCliVersionSection({
   const compatByEngine = useChatStore((s) => s.compatAudit?.engines);
 
   const [snap, setSnap] = useState<EngineCliVersionsSnapshot | null>(null);
-  const [busy, setBusy] = useState(false);
+  const snapRef = useRef<EngineCliVersionsSnapshot | null>(null);
+  const [busy, setBusy] = useState(true);
   const [pending, setPending] = useState<PendingUpdate | null>(null);
   // 就地失败详情：挂在对应行下（不自动消失，用户看够了自行重试）。
   const [failures, setFailures] = useState<Partial<Record<EngineId, FailureInfo>>>({});
@@ -187,11 +188,11 @@ export function EngineCliVersionSection({
   const [progress, setProgress] = useState<Partial<Record<EngineId, EngineCliUpdateProgress>>>({});
   // 升级终态后正在重拉快照的引擎：期间禁用升级/重试入口（防用旧读数再跑一次安装）。
   const [settling, setSettling] = useState<Set<EngineId>>(() => new Set());
-  // 「检查更新」在途（**全表作用域**）：只由标题栏按钮置位，期间所有行统一显示「检查中」。
+  // 「检查更新」在途（**全表作用域**）：首屏尚无快照时以及标题栏按钮置位期间，所有行统一显示「检查中」。
   // 为什么是布尔而不是逐引擎集合：engineCliVersionsGet 一次 invoke 返回全量快照，
   // 渲染层根本不知道哪个引擎先查完；按「有 current 才算稳定」逐引擎清标记还会把
   // not-installed / unknown / 无版本号的 delegated 永久吞成「检查中」。
-  const [checkingAll, setCheckingAll] = useState(false);
+  const [checkingAll, setCheckingAll] = useState(true);
   // 单行重拉作用域：升级终态 / 取消排队 / 失败卡「重新检查」后的重拉只重查那一行，
   // 别的行保留读数（否则升一个引擎会让整张表都变成「检查中」）。
   const [rechecking, setRechecking] = useState<ReadonlySet<EngineId>>(NO_ENGINES);
@@ -306,15 +307,18 @@ export function EngineCliVersionSection({
       // 卸载后不再发强制探测：omp 的 check 会和正在替换的 exe 抢句柄。
       if (!mounted.current) return;
       const gen = ++loadGen.current;
+      const noSnapYet = snapRef.current === null;
       setBusy(true);
       // 检查态跟**最新一代**请求走：被顶掉的旧请求响应会被丢弃，它的作用域也不该继续
-      // 占着界面。只有显式 force（按钮 / 升级终态后的重拉）进入该态；首屏静默加载不遮
-      // 已有读数。
-      setCheckingAll(force && !only);
-      setRechecking(force && only ? new Set([only]) : NO_ENGINES);
+      // 占着界面。首屏尚无快照时（`order` 已渲染出行，但无 snapshot 兜底会判成
+      // `unmanaged`）以及点标题栏「检查更新」（`force && !only`）均进入全表检查态，
+      // 避免检查过程中整表显示「无法自动升级」。
+      setCheckingAll(noSnapYet || (force && !only));
+      setRechecking(!noSnapYet && force && only ? new Set([only]) : NO_ENGINES);
       try {
         const next = await window.cyberslots.engineCliVersionsGet(force);
         if (!mounted.current || gen !== loadGen.current) return;
+        snapRef.current = next;
         setSnap(next);
       } catch {
         /* 失败保留旧快照（离线/主进程忙时不该把已有信息清空） */

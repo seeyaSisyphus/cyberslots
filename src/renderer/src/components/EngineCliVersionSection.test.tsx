@@ -927,6 +927,43 @@ describe('EngineCliVersionSection：检查更新进行中', () => {
     expect(getMock).toHaveBeenCalledTimes(1);
   });
 
+  it('首屏拉取快照在途（传入 order/statusOf）：各行显示「检查中」，绝不兜底显示「无法自动升级」', async () => {
+    installApi({ versions: [], updating: [], queued: [] });
+    const { release } = holdNextGet();
+    await act(async () => {
+      root.render(
+        <EngineCliVersionSection
+          order={['kimi', 'omp', 'codex']}
+          statusOf={(id) => ({
+            installed: true,
+            version: id === 'kimi' ? '2.5.2' : id === 'omp' ? '18.18.6' : '0.167.0',
+          })}
+        />,
+      );
+    });
+    const pendingText = document.body.textContent ?? '';
+    expect((pendingText.match(/检查中/g) ?? []).length).toBe(3);
+    expect(pendingText).not.toContain('无法自动升级');
+
+    await act(async () => {
+      release({
+        versions: [
+          base({ engine: 'kimi', state: 'current', current: '2.5.2', latest: '2.5.2' }),
+          base({ engine: 'omp', state: 'outdated', current: '18.18.6', latest: '18.19.0' }),
+          base({ engine: 'codex', state: 'current', current: '0.167.0', latest: '0.167.0' }),
+        ],
+        updating: [],
+        queued: [],
+      });
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const settledText = document.body.textContent ?? '';
+    expect(settledText).not.toContain('检查中');
+    expect(settledText).not.toContain('无法自动升级');
+    expect(settledText).toContain('已是最新');
+    expect(settledText).toContain('可更新');
+  });
+
   it('检查在途：所有行显示「检查中」，收起上一轮的 unmanaged 结论 / 目标版本 / 可更新计数', async () => {
     installApi({
       versions: [
