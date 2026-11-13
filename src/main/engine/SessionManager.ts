@@ -122,7 +122,11 @@ import { mergePiMcpServers, piMcpConfigFromAcp, piMcpServersFromRegistry } from 
 import { piSessionsDir } from './pi/resolvePi';
 import { createAntigravitySessionRecovery } from './antigravity/antigravitySessionRecovery';
 import { reconcileAntigravityToolHistory } from './antigravity/antigravityAcp';
-import { antigravityAccountPool, disposeAntigravityAccountPool } from './antigravity/accountPool';
+import {
+  antigravityAccountPool,
+  disposeAntigravityAccountPool,
+  resolveAntigravitySessionAccount,
+} from '../providers/antigravity/accountPool';
 import { AntigravityAdapter } from './antigravity/AntigravityAdapter';
 import { ClaudeAdapter } from './claude/ClaudeAdapter';
 import { DshAdapter } from './dsh/DshAdapter';
@@ -9818,10 +9822,12 @@ export class SessionManager {
     }
     if (meta.engine === 'antigravity') {
       const cliPath = settings.antigravityCliPath || undefined;
-      const pool = antigravityAccountPool({ rootDir: join(this.userDataDir, 'antigravity'), cliPath });
-      meta.antigravityAccountSlot ??= pool.activeSlot;
-      const account = pool.account(meta.antigravityAccountSlot);
-      if (!account.credentialIsolated) throw new Error('当前 agy 使用系统共享凭据，备用槽不是已验证的独立账号，已阻止启动以避免串号');
+      const { account, quota } = resolveAntigravitySessionAccount({
+        rootDir: join(this.userDataDir, 'antigravity'),
+        cliPath,
+        slot: meta.antigravityAccountSlot,
+      });
+      meta.antigravityAccountSlot = account.slot;
       const antigravityMcpServers = [...acpMcpServers, ...registryAcpServers(mcpEntries, 'antigravity')];
       const toolHint = mcpInjectedToolHint({ browser: !!browserTools, computer: !!computerTools });
       browserTools?.prewarm?.();
@@ -9843,6 +9849,7 @@ export class SessionManager {
         acpArgs: account.acpArgs,
         accountSlot: account.slot,
         credentialIsolated: account.credentialIsolated,
+        quota,
         ...(account.env ? { env: account.env } : {}),
         // 运行期 wire 采集（默认关）：ACP 进程层的只读 tap（ondWrite/onRead 原始 NDJSON）。
         ...(runtimeWire

@@ -76,7 +76,8 @@ import {
   type AntigravityFailureLogMark,
 } from './antigravityFailure';
 import { isAntigravityAuthRequired, isRecord, parseAntigravityInitialize, str } from './antigravityProtocol';
-import { antigravityQuotaNotice, classifyAntigravityAccountError } from './antigravityQuota';
+import { DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER } from '../../providers/antigravity/antigravityQuota';
+import type { AntigravityQuotaClassifier } from '../../providers/antigravity/ports';
 import {
   classifyAntigravityTurnError,
   type AntigravityTurnError,
@@ -165,6 +166,8 @@ export interface AntigravityAdapterOptions {
   accountSlot?: 1 | 2 | 3 | 4;
   credentialIsolated?: boolean;
   env?: NodeJS.ProcessEnv;
+  /** Read-only quota/error classifier port from provider layer. */
+  quota?: AntigravityQuotaClassifier;
   unattended?: boolean;
   turnTimeoutMin?: number;
   /** 自起接续回合的静默收口窗口（毫秒，默认 {@link SELF_RESUMED_QUIET_MS}）；测试用。 */
@@ -232,12 +235,14 @@ export class AntigravityAdapter implements EngineAdapter {
   private respawning = false;
   private activeAcpArgs: string[] = [];
   private readonly transcriptWatcher: AntigravityTranscriptWatcher;
+  private readonly quota: AntigravityQuotaClassifier;
   private markCommandsReady: (() => void) | undefined;
 
   constructor(
     private readonly opts: AntigravityAdapterOptions,
     private readonly emit: EngineEventSink,
   ) {
+    this.quota = opts.quota ?? DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER;
     this.selfResumedQuiet = new SelfResumedQuiet(opts.selfResumedQuietMs ?? SELF_RESUMED_QUIET_MS);
     this.background = new BackgroundLedger(
       { emit: (status) => this.emit({ type: 'background.status', ...status }) },
@@ -419,7 +424,7 @@ export class AntigravityAdapter implements EngineAdapter {
     } catch (error) {
       const auth = isAntigravityAuthRequired(error);
       const detail = error instanceof Error ? error.message : String(error);
-      const restricted = classifyAntigravityAccountError(detail) === 'restricted';
+      const restricted = this.quota.classifyAccountError(detail) === 'restricted';
       const stderr = this.process?.stderrTail.slice(-8).join('\n');
       const authHint = this.opts.accountSlot && this.opts.accountSlot > 1
         ? L(`请在设置 → Antigravity → 账号 ${this.opts.accountSlot} 完成隔离账号登录`, `Sign in to isolated account ${this.opts.accountSlot} under Settings → Antigravity`)
@@ -468,7 +473,7 @@ export class AntigravityAdapter implements EngineAdapter {
       preferNativeResume: this.nativeResumeSessions,
       shouldFallback: (error) => {
         const detail = error instanceof Error ? error.message : String(error);
-        return !isAntigravityAuthRequired(error) && classifyAntigravityAccountError(detail) === 'unavailable';
+        return !isAntigravityAuthRequired(error) && this.quota.classifyAccountError(detail) === 'unavailable';
       },
       onResumeStart: () => {
         this.replaySuppression += 1;
@@ -624,7 +629,7 @@ export class AntigravityAdapter implements EngineAdapter {
         const decision = decidePromptStop({
           stopReason: response.stopReason,
           tail: this.turnTextTail,
-          quotaNotice: antigravityQuotaNotice(this.turnTextTail) ?? undefined,
+          quotaNotice: this.quota.quotaNotice(this.turnTextTail) ?? undefined,
           terminalFailure: antigravityTerminalFailure(this.turnTextTail),
         });
         if (decision.kind === 'end') {
@@ -698,7 +703,7 @@ export class AntigravityAdapter implements EngineAdapter {
   }
 
   private classifyTurnError(detail: string): AntigravityTurnError {
-    return classifyAntigravityTurnError(detail);
+    return classifyAntigravityTurnError(detail, this.quota);
   }
 
   async cancel(): Promise<void> {
@@ -1429,7 +1434,7 @@ export class AntigravityAdapter implements EngineAdapter {
     const decision = decidePromptStop({
       stopReason: 'end_turn',
       tail: summary.tailText,
-      quotaNotice: antigravityQuotaNotice(summary.tailText) ?? undefined,
+      quotaNotice: this.quota.quotaNotice(summary.tailText) ?? undefined,
       terminalFailure: antigravityTerminalFailure(summary.tailText),
     });
     if (decision.kind === 'quota') {

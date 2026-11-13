@@ -3,7 +3,7 @@ import { join } from 'node:path';
 
 import type { AntigravityAccountSlotId } from '@shared/antigravity';
 
-import { antigravityCliIdentity } from './resolveAntigravity';
+import { antigravityCliIdentity } from '../../engine/antigravity/resolveAntigravity';
 
 export interface AntigravityAccountEnvironment {
   slot: AntigravityAccountSlotId;

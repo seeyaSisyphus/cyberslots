@@ -4,7 +4,7 @@ import { app } from 'electron';
 
 import { isAntigravityAccountSlot, type AntigravityAccountPoolSnapshot, type AntigravityAccountSlotId } from '@shared/antigravity';
 
-import { antigravityAccountPool } from '../engine/antigravity/accountPool';
+import { antigravityAccountPool } from '../providers/antigravity/accountPool';
 import { warmAntigravityCatalog, antigravityCatalogSnapshotFromProbe } from '../engine/antigravity/antigravityCatalogProbe';
 import { RemoteError } from './deviceRegistry';
 import { log } from '../log/logger';

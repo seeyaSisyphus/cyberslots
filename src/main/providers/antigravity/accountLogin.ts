@@ -3,10 +3,10 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import type { AntigravityLoginView } from '@shared/antigravity';
 import { cutText } from '@shared/text';
 
-import { awaitEngineTreeExit, killEngineTree } from '../killTree';
+import { awaitEngineTreeExit, killEngineTree } from '../../engine/killTree';
 import type { AntigravityAccountEnvironment } from './accountEnvironment';
-import { antigravityDiagnostic } from './antigravityProtocol';
-import { resolveAntigravityCli } from './resolveAntigravity';
+import { antigravityDiagnostic } from '../../engine/antigravity/antigravityProtocol';
+import { resolveAntigravityCli } from '../../engine/antigravity/resolveAntigravity';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 

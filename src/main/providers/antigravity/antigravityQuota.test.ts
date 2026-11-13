@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import type { AntigravityHeadlessResult } from './antigravityHeadless';
+import type { AntigravityHeadlessResult } from '../../engine/antigravity/antigravityHeadless';
 import {
   AntigravityUsageError,
   antigravityChannelForModel,

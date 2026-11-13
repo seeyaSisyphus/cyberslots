@@ -901,4 +901,23 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
       status: 'completed',
     });
   });
+
+  it('consumes injected read-only quota classifier port without coupling to accountPool', async () => {
+    const h = harness({
+      adapter: {
+        quota: {
+          quotaNotice: (text) => (text.includes('CUSTOM_QUOTA') ? 'custom quota notice' : undefined),
+          classifyAccountError: () => 'unavailable',
+        },
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'CUSTOM_QUOTA' } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('hi');
+    const err = of(h.events, 'error').at(-1);
+    expect(err?.quotaExhausted).toBe(true);
+  });
 });

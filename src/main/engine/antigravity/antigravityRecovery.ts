@@ -5,7 +5,7 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { TURN_RETRY_TEXT } from '../turnRetry';
-import type { AntigravityFailoverResult } from './accountPool';
+import type { AntigravityFailoverResult } from '../../providers/antigravity/accountPool';
 
 interface Attempt {
   text: string;

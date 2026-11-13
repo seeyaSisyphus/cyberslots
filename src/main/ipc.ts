@@ -39,7 +39,7 @@ import { readEngineConfigs } from './config/engineConfigs';
 import { warmPiCatalog, piCatalogSnapshotFromProbe } from './engine/pi/piCatalogProbe';
 import { warmQoderCatalog, qoderCatalogSnapshotFromProbe } from './engine/qoder/qoderCatalogProbe';
 import { warmAntigravityCatalog, antigravityCatalogSnapshotFromProbe } from './engine/antigravity/antigravityCatalogProbe';
-import { antigravityAccountPool } from './engine/antigravity/accountPool';
+import { antigravityAccountPool } from './providers/antigravity/accountPool';
 import { isAntigravityAccountSlot, type AntigravityAccountSlotId } from '@shared/antigravity';
 import { probeClaudeSkillProposals } from './engine/claude/claudeSkillProposalProbe';
 import { computeAllEngineCliPlans, cancelEngineCliUpdate, engineCliUpdateQueued, engineCliUpdateRunning, flushQueuedEngineCliUpdate, runEngineCliUpdate, setEngineCliUpdateOutcomeListener, setEngineCliUpdateProgressListener } from './engine/engineCliUpdate';

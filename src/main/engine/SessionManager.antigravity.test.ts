@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, SessionMeta } from '@shared/types';
 
-import { antigravityAccountPool, disposeAntigravityAccountPool } from './antigravity/accountPool';
+import { antigravityAccountPool, disposeAntigravityAccountPool } from '../providers/antigravity/accountPool';
 import type { AntigravityAdapterOptions } from './antigravity/AntigravityAdapter';
 import type { EngineAdapter } from './EngineAdapter';
 import { SessionManager } from './SessionManager';

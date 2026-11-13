@@ -40,7 +40,7 @@ let kimiCatalog: KimiCatalogModel[] = [];
 vi.mock('../engine/ompShared/resolveOmp', () => ({
   fetchOmpCatalogCached: async () => ompCatalog,
 }));
-vi.mock('../engine/antigravity/accountPool', () => ({
+vi.mock('../providers/antigravity/accountPool', () => ({
   antigravityAccountPool: () => ({
     activeSlot: 2,
     account: () => ({ slot: 2, isolated: true, credentialIsolated: true, acpArgs: [], catalogKey: 'test-agy-account-2' }),

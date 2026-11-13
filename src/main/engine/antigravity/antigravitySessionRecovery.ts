@@ -1,7 +1,7 @@
 import type { AntigravityAccountSlotId } from '@shared/antigravity';
 import type { SessionMeta } from '@shared/types';
 
-import { antigravityAccountPool } from './accountPool';
+import { antigravityAccountPool } from '../../providers/antigravity/accountPool';
 import { AntigravityRecovery } from './antigravityRecovery';
 
 export function createAntigravitySessionRecovery(deps: {

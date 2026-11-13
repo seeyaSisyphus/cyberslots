@@ -11,7 +11,7 @@ import {
   type AntigravityAcpProcess,
   type AntigravityAcpProcessOptions,
 } from './AntigravityAcpProcess';
-import type { AntigravityAccountEnvironment } from './accountEnvironment';
+import type { AntigravityCredentialSpec as AntigravityAccountEnvironment } from '../../providers/antigravity/ports';
 import { configOption, configValues } from '../acp/acpWire';
 import {
   antigravityCatalogViews,

@@ -10,7 +10,8 @@
  */
 import { L } from '../../i18n';
 import { isAntigravityAuthRequired } from './antigravityProtocol';
-import { classifyAntigravityAccountError } from './antigravityQuota';
+import { DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER } from '../../providers/antigravity/antigravityQuota';
+import type { AntigravityQuotaClassifier } from '../../providers/antigravity/ports';
 
 export interface AntigravityTurnError {
   message: string;
@@ -19,7 +20,10 @@ export interface AntigravityTurnError {
   quotaExhausted?: boolean;
 }
 
-export function classifyAntigravityTurnError(detail: string): AntigravityTurnError {
+export function classifyAntigravityTurnError(
+  detail: string,
+  quota: AntigravityQuotaClassifier = DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
+): AntigravityTurnError {
   if (isAntigravityAuthRequired({ code: -32000, message: detail })) {
     return {
       message: L(
@@ -29,7 +33,7 @@ export function classifyAntigravityTurnError(detail: string): AntigravityTurnErr
       code: 'antigravity-auth-required',
     };
   }
-  if (classifyAntigravityAccountError(detail) === 'restricted') {
+  if (quota.classifyAccountError(detail) === 'restricted') {
     return {
       message: L(
         `Antigravity 账号已被限制，自动切换链已停止：${detail}`,

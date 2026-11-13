@@ -18,7 +18,7 @@ import type { ClientSideConnection } from '@agentclientprotocol/sdk';
 import { getAntigravityCatalog } from './antigravityCatalog';
 import { warmAntigravityCatalog } from './antigravityCatalogProbe';
 import type { AntigravityAcpProcess } from './AntigravityAcpProcess';
-import type { AntigravityAccountEnvironment } from './accountEnvironment';
+import type { AntigravityCredentialSpec as AntigravityAccountEnvironment } from '../../providers/antigravity/ports';
 import type { AntigravitySpawnSpec } from './resolveAntigravity';
 
 const spawn: AntigravitySpawnSpec = { command: 'agy', args: ['acp'], label: 'agy', installType: 'native' };

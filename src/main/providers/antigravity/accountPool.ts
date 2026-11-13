@@ -17,16 +17,22 @@ import { withDeadline } from '../../util/async';
 import { retainCorruptCopy, writeJsonAtomicSync } from '../../util/atomicFile';
 import { antigravityAccountEnvironment, antigravityCredentialIsolated, type AntigravityAccountEnvironment } from './accountEnvironment';
 import { startAntigravityLogin, type AntigravityLoginProcess } from './accountLogin';
-import { runAntigravityHeadless, type AntigravityHeadlessController } from './antigravityHeadless';
+import { runAntigravityHeadless, type AntigravityHeadlessController } from '../../engine/antigravity/antigravityHeadless';
 import {
   antigravityChannelForModel,
   antigravityQuotaResetAt,
   antigravityQuotaStatus,
+  DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
   type AntigravityQuotaChannel,
   classifyAntigravityAccountError,
   parseAntigravityUsage,
 } from './antigravityQuota';
-import { antigravityDiagnostic as diagnostic, isRecord, num, str } from './antigravityProtocol';
+import { antigravityDiagnostic as diagnostic, isRecord, num, str } from '../../engine/antigravity/antigravityProtocol';
+import type {
+  AntigravityCredentialProvider,
+  AntigravityCredentialSpec,
+  AntigravityQuotaClassifier,
+} from './ports';
 
 interface AccountState {
   restrictedAt?: number;
@@ -859,4 +865,28 @@ export function antigravityAccountPool(options: { rootDir: string; cliPath?: str
 export async function disposeAntigravityAccountPool(): Promise<void> {
   await singleton?.dispose();
   singleton = undefined;
+}
+
+export function antigravityCredentialProvider(
+  pool: Pick<AntigravityAccountPool, 'activeSlot' | 'account'>,
+): AntigravityCredentialProvider {
+  return {
+    activeSlot: () => pool.activeSlot,
+    credential: (slot) => pool.account(slot ?? pool.activeSlot),
+  };
+}
+
+export function resolveAntigravitySessionAccount(options: {
+  rootDir: string;
+  cliPath?: string;
+  slot?: AntigravityAccountSlotId;
+}): { account: AntigravityCredentialSpec; quota: AntigravityQuotaClassifier } {
+  const pool = antigravityAccountPool({ rootDir: options.rootDir, cliPath: options.cliPath });
+  const provider = antigravityCredentialProvider(pool);
+  const slot = options.slot ?? provider.activeSlot();
+  const account = provider.credential(slot);
+  if (!account.credentialIsolated) {
+    throw new Error('当前 agy 使用系统共享凭据，备用槽不是已验证的独立账号，已阻止启动以避免串号');
+  }
+  return { account, quota: DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER };
 }

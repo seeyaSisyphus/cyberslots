@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 
-import type { AntigravityFailoverResult } from './accountPool';
+import type { AntigravityFailoverResult } from '../../providers/antigravity/accountPool';
 import { AntigravityRecovery, type AntigravityRecoveryHost } from './antigravityRecovery';
 
 const quotaError: Extract<EngineEvent, { type: 'error' }> = {

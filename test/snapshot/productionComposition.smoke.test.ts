@@ -32,7 +32,7 @@ import type {
   SessionMeta,
 } from '../../src/shared/types';
 import { SettingsStore } from '../../src/main/config/settings';
-import { disposeAntigravityAccountPool } from '../../src/main/engine/antigravity/accountPool';
+import { disposeAntigravityAccountPool } from '../../src/main/providers/antigravity/accountPool';
 import { DshCatalogService } from '../../src/main/engine/dsh/DshCatalog';
 import { DshServerHost } from '../../src/main/engine/dsh/DshServerHost';
 import { normalizeFollowItem, type DshNormalizedEvent } from '../../src/main/engine/dsh/protocol';

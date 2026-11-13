@@ -5,8 +5,9 @@ import type {
   AntigravityQuotaWindowView,
 } from '@shared/antigravity';
 
-import type { AntigravityHeadlessResult } from './antigravityHeadless';
-import { isRecord, num, str } from './antigravityProtocol';
+import type { AntigravityHeadlessResult } from '../../engine/antigravity/antigravityHeadless';
+import { isRecord, num, str } from '../../engine/antigravity/antigravityProtocol';
+import type { AntigravityQuotaClassifier } from './ports';
 
 export type AntigravityQuotaChannel = KnownQuotaChannel | 'unknown';
 export type AntigravityQuotaWindow = AntigravityQuotaWindowId;
@@ -111,3 +112,8 @@ export function antigravityQuotaResetAt(quota: AntigravityAccountQuotaView, chan
     .filter((value): value is number => value !== undefined);
   return times.length ? Math.max(...times) : undefined;
 }
+
+export const DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER: AntigravityQuotaClassifier = {
+  quotaNotice: antigravityQuotaNotice,
+  classifyAccountError: classifyAntigravityAccountError,
+};
