@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-13 追加（总控台被打断卡片纵向 Flex 与「继续处理」贴底对齐 —— 同排双卡内容高度不一（有无归属行 / 摘要折行 / 进度与 Goal 条）时恢复按钮仍同水平线，视觉设计收口，详见 [index.md](index.md) 与 [04-features/04-18-mission-control.md](04-features/04-18-mission-control.md) 同日条目）**：用户附总控台截图问「两个卡内容不一样导致恢复按钮都没水平对齐，怎么设计」——同排两张被打断卡（右卡多一行 `rikkahub` 归属行）底部的整宽「继续处理」按钮一高一低。属**视觉设计收口（功能设计遗漏）**：双列等高卡片只规划了内容排布，未规划底部动作行对齐 —— `data-mc-*-grid` 均为 `grid grid-cols-1 gap-2.5 xl:grid-cols-2`（Grid 默认 `items-stretch` 把同排卡拉等高），卡片根是普通块、按钮只是流式子节点（`mt-1.5`），拉伸富余高度全部堆在按钮下方。落地：
+> - **① 卡片根改纵向 Flex（`SessionCard.tsx`）** —— `group relative flex min-w-0 flex-col rounded-xl border bg-bg-panel p-3 …`；`min-w-0` 保证 flex 子项不被标题 `truncate` 撑宽。
+> - **② 动作行贴底（`SessionCard.tsx`）** —— 「继续处理」按钮包一层 `<div className="mt-auto pt-2">`，富余高度收进「内容与动作行之间」，两张卡按钮各自钉在卡片底边同线；按钮自身类名不变。
+> - **③ 否决两条路线** —— 归属行强行留空占位（无工作区会话白多一行，且治不了折行 / 进度条有无的高度差）；网格 `items-start`（底部留白没了，但两张卡外框底边参差不齐、按钮仍不齐）。
+> - **验证** —— 定向 `npx vitest run --dir src/renderer/src/components/mission` **11 文件 / 95 例全绿**（新增 1 例断言 `flex flex-col` + `mt-auto pt-2` 包层）；`oxlint` 0 error / 0 warning；`npm run typecheck` 四配置与治理守卫通过；按契约 417 **未跑全量**。**待用户实测**：双列下两张被打断卡（一张带归属行、一张不带）的「继续处理」应贴底且同水平线。
+> - **行为口诀**：**「网格等高靠拉伸，富余留白往回收；卡片竖排 mt-auto，按钮钉底才同线」**。
+>
+> 最后更新：2026-11-13（**总控台被打断卡片纵向 Flex 与「继续处理」贴底对齐** —— 卡片根 `flex min-w-0 flex-col` · 动作行 `mt-auto pt-2` · 契约 562 · 定向 95 例全绿，待用户实测）
+
 > 🆕 **2026-11-13 追加（移动端重启中断任务一键恢复 —— 首页聚合恢复卡 · 会话卡就地「继续」· 会话详情恢复行条 · 赛马原地续跑 · 已读与 `interrupted` 解耦，功能设计遗漏补齐，详见 [index.md](index.md) 与 [04-features/04-350-mobile-restart-interrupted-resume.md](04-features/04-350-mobile-restart-interrupted-resume.md) 同日条目）**：用户附手机端截图问「程序重启中断的任务，桌面是可以一键恢复的，手机端怎么也设计一个这样的交互呢，界面要优雅美观」。属**功能设计遗漏**：重启中断恢复只规划了桌面入口（总控台「继续执行未完成 (N)」、被打断卡整宽按钮、赛马泳道就地继续），手机端只投影状态、未投影动作 —— 普通会话只有一个 6px 琥珀点且被大组 7 条限额折叠，定时任务的「继续剩余 N 项」卡藏在二级抽屉，赛马只能进赛场页点播放键；且打开会话即 `session.markRead` 会连带清 `interrupted`，看完上下文退出后恢复入口静默消失。落地：
 > - **① 首页聚合恢复卡（`InterruptedTasksCard.tsx` / `HomePage.tsx`）** —— 汇聚未归档且非运行中的中断会话 + 每个定时任务最新一次带未完成项的 `interrupted` run；单条展成行动卡（`[▷ 继续]` + `×`），≥2 条折叠成「N 项任务因重启中断」摘要头 + `[▷ 全部恢复]`，展开后 `max-h-[220px]` 内滚；左滑暂退按全部中断项签名落盘，新中断自动重现；`isSessionActive` 纳入 `interrupted`。
 > - **② 会话卡标题行就地继续（`SessionCard.tsx`）** —— 20px 暖琥珀圆钮，门控 `interrupted && !busy && !engineStarting && !bgRunning && !raceAwaiting`；静态只画 `Play`、请求在途才换 `BrandSpinner`，`stopPropagation` 不误开详情。

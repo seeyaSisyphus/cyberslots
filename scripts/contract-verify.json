@@ -1746,6 +1746,16 @@
         "mobile/src/components/InterruptedResumePill.tsx",
         "mobile/src/pages/SessionPage.tsx"
       ]
+    },
+    "562": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/mission/SessionCard.status.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/mission/SessionCard.tsx",
+        "src/renderer/src/components/mission/MissionControl.tsx"
+      ]
     }
   }
 }
