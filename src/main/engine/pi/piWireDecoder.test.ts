@@ -1,0 +1,147 @@
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import type { EngineEvent } from '@shared/types';
+import { CanonicalLifecycleKernel, validateCanonicalFrame, type CanonicalFrame } from '../ir';
+import {
+  decodePiCommandsFrame,
+  decodePiErrorFrame,
+  decodePiModesFrame,
+  decodePiModelsFrame,
+  decodePiNoticeFrame,
+  decodePiRetryExhaustedFrame,
+  decodePiRetryRecoveredFrame,
+  decodePiRetryScheduledFrame,
+  decodePiThinkingFrame,
+  decodePiToolEndFrame,
+  decodePiToolStartFrame,
+  decodePiToolUpdateFrame,
+  decodePiTurnEndFrame,
+  decodePiUsageFrame,
+  decodePiWireRecord,
+} from './piWireDecoder';
+
+const PI_SNAPSHOT_ROOT = join(process.cwd(), 'test', 'snapshots', 'pi');
+
+function readWireLines(scenario: string): unknown[] {
+  const wirePath = join(PI_SNAPSHOT_ROOT, scenario, 'wire.jsonl');
+  return readFileSync(wirePath, 'utf8')
+    .trim()
+    .split('\n')
+    .filter((line) => line.trim().length > 0 && !line.startsWith('//'))
+    .map((line) => JSON.parse(line));
+}
+
+describe('piWireDecoder (pure wire -> CanonicalFrame)', () => {
+  it('converges terminal tool.upsert to explicit snapshot mode while keeping delta updates as patch', () => {
+    const start = decodePiToolStartFrame({
+      turnId: 1,
+      toolCallId: 'tc-pi-1',
+      toolName: 'edit',
+      args: { path: 'src/a.ts', edits: [{ oldText: 'old', newText: 'new' }] },
+    });
+    expect(start).toMatchObject({
+      kind: 'tool.upsert',
+      mode: 'snapshot',
+      toolKind: 'edit',
+      locations: ['src/a.ts'],
+      status: 'in_progress',
+    });
+    expect(validateCanonicalFrame(start)).toEqual({ ok: true });
+
+    const update = decodePiToolUpdateFrame({
+      turnId: 1,
+      toolCallId: 'tc-pi-1',
+      toolName: 'edit',
+      partialResult: { content: [{ type: 'text', text: 'applying...' }] },
+    });
+    expect(update).toMatchObject({
+      kind: 'tool.upsert',
+      mode: 'patch',
+      status: 'in_progress',
+      content: { text: 'applying...' },
+    });
+    expect(validateCanonicalFrame(update)).toEqual({ ok: true });
+
+    const end = decodePiToolEndFrame({
+      turnId: 1,
+      toolCallId: 'tc-pi-1',
+      toolName: 'edit',
+      isError: false,
+      result: { content: [{ type: 'text', text: 'applied' }] },
+    });
+    expect(end).toMatchObject({
+      kind: 'tool.upsert',
+      mode: 'snapshot',
+      status: 'completed',
+      content: { text: 'applied' },
+    });
+    expect(validateCanonicalFrame(end)).toEqual({ ok: true });
+
+    const emitted: EngineEvent[] = [];
+    const kernel = new CanonicalLifecycleKernel({ emit: (ev) => emitted.push(ev) });
+    kernel.ingest(start);
+    if (update) kernel.ingest(update);
+    kernel.ingest(end);
+
+    const terminal = emitted.at(-1);
+    expect(terminal).toMatchObject({
+      type: 'tool.upsert',
+      toolCallId: 'tc-pi-1',
+      status: 'completed',
+      locations: ['src/a.ts'],
+      content: {
+        diff: { path: 'src/a.ts', oldText: 'old', newText: 'new' },
+        text: 'applied',
+      },
+    });
+  });
+
+  it('produces valid CanonicalFrames for models, modes, thinking, usage, commands, retries, errors, and turn.ended', () => {
+    const frames: CanonicalFrame[] = [
+      decodePiModelsFrame('openai/gpt-5', ['openai/gpt-5']),
+      decodePiModesFrame(),
+      decodePiThinkingFrame('max', ['off', 'high', 'max'], 'openai/gpt-5'),
+      decodePiUsageFrame(1200, 200000, 0.02, 'model-switch'),
+      decodePiCommandsFrame([{ name: 'compact', description: 'Compact history' }]),
+      decodePiNoticeFrame(1, 'Retry notice'),
+      decodePiRetryScheduledFrame({ turnId: 1, attempt: 1, maxAttempts: 3, delayMs: 500, nextAt: 1500, message: '429' }),
+      decodePiRetryRecoveredFrame(1, 1),
+      decodePiRetryExhaustedFrame(1, 3, 'gave up'),
+      decodePiErrorFrame({ turnId: 1, source: 'provider', message: 'boom', code: 'E_BOOM', transient: true }),
+      decodePiTurnEndFrame({ turnId: 1, stopReason: 'end_turn', usage: undefined, turnStartAt: 100, now: 350 }),
+    ];
+    for (const frame of frames) {
+      expect(validateCanonicalFrame(frame), `frame ${frame.kind} failed IR validation`).toEqual({ ok: true });
+    }
+  });
+
+  it('decodes all real recorded pi wire.jsonl fixtures into schema-valid CanonicalFrames', () => {
+    expect(existsSync(PI_SNAPSHOT_ROOT)).toBe(true);
+    const scenarios = readdirSync(PI_SNAPSHOT_ROOT, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+    expect(scenarios.length).toBeGreaterThanOrEqual(6);
+
+    for (const scenario of scenarios) {
+      const records = readWireLines(scenario);
+      const frames: CanonicalFrame[] = [];
+      for (const rec of records) {
+        for (const frame of decodePiWireRecord(rec, { turnId: 1, now: 1000 })) {
+          expect(validateCanonicalFrame(frame), `${scenario} -> ${frame.kind}`).toEqual({ ok: true });
+          frames.push(frame);
+        }
+      }
+      expect(frames.some((f) => f.kind === 'turn.ended'), `${scenario} should decode turn.ended`).toBe(true);
+      if (scenario === 'edit' || scenario === 'shell') {
+        const terminalTools = frames.filter(
+          (f): f is Extract<CanonicalFrame, { kind: 'tool.upsert' }> =>
+            f.kind === 'tool.upsert' && f.status === 'completed',
+        );
+        expect(terminalTools.length).toBeGreaterThan(0);
+        expect(terminalTools.every((f) => f.mode === 'snapshot')).toBe(true);
+      }
+    }
+  });
+});

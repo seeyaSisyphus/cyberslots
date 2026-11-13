@@ -30,13 +30,14 @@ import type { PermissionMode } from '@shared/types';
 import { COMPACT_TOO_SMALL_EN, COMPACT_TOO_SMALL_ZH, isPiCompactTooSmallError } from '@shared/compaction';
 import { L } from '../../i18n';
 import { buildPiUiCard } from './piUiCard';
-import { buildPiLaunchArgs, piMessageModelSlug, piToolStartContent } from './piAdapterInputs';
+import { buildPiLaunchArgs, piMessageModelSlug } from './piAdapterInputs';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { readInlineImageCapped } from '../imageCap';
 import { readCommandBody, skillReadInstruction, substituteArgs } from '../../slash/slashService';
-import { ToolCardController } from '../lifecycle/toolCardController';
+import { CanonicalLifecycleKernel } from '../ir';
+import type { ToolCardController } from '../lifecycle/toolCardController';
 import {
   QuestionFlowController,
   type QuestionSettleReason,
@@ -53,11 +54,6 @@ import {
   piModelSlug,
   piThinkingLevels,
   piToolCalls,
-  piToolKind,
-  piToolLocations,
-  piToolResultText,
-  piToolStatus,
-  piToolTitle,
   piUsageBuckets,
   piUsageCost,
   piUsageTotals,
@@ -72,11 +68,32 @@ import {
   type PiThinkingLevel,
   type PiUsage,
 } from './piProtocol';
+import {
+  decodePiCommandsFrame,
+  decodePiErrorFrame,
+  decodePiModesFrame,
+  decodePiModelsFrame,
+  decodePiNoticeFrame,
+  decodePiPermissionResolvedFrame,
+  decodePiRetryExhaustedFrame,
+  decodePiRetryRecoveredFrame,
+  decodePiRetryScheduledFrame,
+  decodePiSessionMetaFrame,
+  decodePiSessionStatusFrame,
+  decodePiStreamDeltaFrame,
+  decodePiThinkingFrame,
+  decodePiToolEndFrame,
+  decodePiToolStartFrame,
+  decodePiToolUpdateFrame,
+  decodePiTurnEndFrame,
+  decodePiTurnStartedFrame,
+  decodePiUiCardToCanonical,
+  decodePiUsageFrame,
+} from './piWireDecoder';
 import { PI_NO_TIMEOUT, createPiProcessChannel, type PiChannel, type PiTransportOptions } from './PiTransport';
 import { inlinePiImages, piAttachmentLeftover, type PiInlineResult } from './piAttachments';
 import { decidePiStreamRepair } from './piStreamRepair';
 import { piMessageUsage } from './piTurnAccounting';
-import { buildPiTurnEnd } from './piTurnEnd';
 import {
   PI_MCP_ENV,
   assertPiProtocolVersion,
@@ -139,7 +156,7 @@ interface PiPendingUi {
 
 export class PiAdapter implements EngineAdapter {
   private readonly opts: PiAdapterOptions;
-  private readonly emit: EngineEventSink;
+  private readonly kernel: CanonicalLifecycleKernel;
   private channel: PiChannel | undefined;
   private started = false;
   private disposed = false;
@@ -164,14 +181,8 @@ export class PiAdapter implements EngineAdapter {
   private turnError: { message: string; code?: string; transient?: boolean } | undefined;
   private spontaneous = false;
   private readonly toolArgs = new Map<string, Record<string, unknown>>();
-  /** 主工具卡控制器（内核件 `lifecycle/toolCardController`）：开卡 upsert、终态只能 settle，
-   *  内持 `SettledTools` 防止终态后迟到非终态帧打回进行中；终态按 patch 形态发出。 */
-  private readonly toolCards = new ToolCardController({
-    emit: (ev) => this.emit(ev),
-    getCwd: () => this.opts.cwd,
-    terminalMode: 'patch',
-    settledGuard: true,
-  });
+  /** 主工具卡控制器（经 CanonicalLifecycleKernel 驱动，开卡与终态均传显式 mode）。 */
+  private readonly toolCards: ToolCardController;
   private readonly toolProgressAt = new Map<string, number>();
   private streamText = '';
   private streamThinking = '';
@@ -201,7 +212,14 @@ export class PiAdapter implements EngineAdapter {
 
   constructor(opts: PiAdapterOptions, emit: EngineEventSink) {
     this.opts = opts;
-    this.emit = emit;
+    this.kernel = new CanonicalLifecycleKernel({
+      emit,
+      toolCardOptions: {
+        getCwd: () => this.opts.cwd,
+        settledGuard: true,
+      },
+    });
+    this.toolCards = this.kernel.toolCards;
     this.turnWatchdog = new TurnWatchdog(
       () => this.opts.turnTimeoutMin,
       (min) => this.onWatchdogFire(min),
@@ -217,7 +235,7 @@ export class PiAdapter implements EngineAdapter {
   async start(): Promise<{ engineSessionId: string }> {
     if (this.started) return { engineSessionId: this.engineSessionId };
     this.toolCards.clear({ keepSettled: true });
-    this.emit({ type: 'session.status', status: 'starting' });
+    this.kernel.ingest(decodePiSessionStatusFrame('starting'));
 
     const probe = this.opts.probeVersion ?? probePiVersion;
     assertPiProtocolVersion(probe(this.opts.cliPath));
@@ -230,34 +248,36 @@ export class PiAdapter implements EngineAdapter {
       // 惰性分叉源缺失（外部删/移）：分支无法原生续接历史。如实告知并让上层补种
       // （resumeDowngraded 是 SessionManager 的补种信号）；不静默新建。
       log.warn('engine.pi', 'fork source missing — starting a fresh branch session', { forkFrom });
-      this.emit({ type: 'session.meta', patch: { resumeDowngraded: true } });
+      this.kernel.ingest(decodePiSessionMetaFrame({ resumeDowngraded: true }));
       if (!this.opts.quietResumeFallback) {
-        this.emit({
-          type: 'error',
-          source: 'engine',
-          message: L(
-            'Pi 分叉源会话文件不存在，已新建分支会话（历史上下文不在引擎侧）',
-            'The Pi fork source session file is missing; started a fresh branch session (history context is not engine-side)',
-          ),
-          code: 'pi-fork-source-missing',
-        });
+        this.kernel.ingest(
+          decodePiErrorFrame({
+            source: 'engine',
+            message: L(
+              'Pi 分叉源会话文件不存在，已新建分支会话（历史上下文不在引擎侧）',
+              'The Pi fork source session file is missing; started a fresh branch session (history context is not engine-side)',
+            ),
+            code: 'pi-fork-source-missing',
+          }),
+        );
       }
     }
     if (resumePath && !canResume) {
       // 恢复目标不存在（宿主数据目录被清/迁移）：**新建会话并如实告知**。
       // 不静默续接一个同 id 的新会话 —— 上层会误以为上下文还在。
       log.warn('engine.pi', 'resume target missing — starting a fresh session', { resumePath });
-      this.emit({ type: 'session.meta', patch: { resumeDowngraded: true } });
+      this.kernel.ingest(decodePiSessionMetaFrame({ resumeDowngraded: true }));
       if (!this.opts.quietResumeFallback) {
-        this.emit({
-          type: 'error',
-          source: 'engine',
-          message: L(
-            '会话恢复失败，已新建 Pi 会话继续（历史上下文不在引擎侧）',
-            'Session resume failed — started a fresh Pi session (history context is not engine-side)',
-          ),
-          code: 'pi-resume-missing',
-        });
+        this.kernel.ingest(
+          decodePiErrorFrame({
+            source: 'engine',
+            message: L(
+              '会话恢复失败，已新建 Pi 会话继续（历史上下文不在引擎侧）',
+              'Session resume failed — started a fresh Pi session (history context is not engine-side)',
+            ),
+            code: 'pi-resume-missing',
+          }),
+        );
       }
     }
 
@@ -284,14 +304,15 @@ export class PiAdapter implements EngineAdapter {
       } catch (err) {
         // 注入失败**不阻断会话**（工具面缺失 ≠ 引擎不可用），但必须留痕 + 用户可见。
         compatAudit.record('pi', 'protocol-mismatch', 'mcp-inject-failed', err instanceof Error ? err.message : String(err));
-        this.emit({
-          type: 'system.notice',
-          turnId: 0,
-          text: L(
-            'Pi 工具服务注入失败，本会话的浏览器/电脑控制工具不可用',
-            'Failed to inject Pi tool servers — browser/computer tools are unavailable in this session',
+        this.kernel.ingest(
+          decodePiNoticeFrame(
+            0,
+            L(
+              'Pi 工具服务注入失败，本会话的浏览器/电脑控制工具不可用',
+              'Failed to inject Pi tool servers — browser/computer tools are unavailable in this session',
+            ),
           ),
-        });
+        );
       }
     }
 
@@ -333,12 +354,12 @@ export class PiAdapter implements EngineAdapter {
     if (this.opts.modelId && this.opts.modelId !== this.modelSlug) {
       await this.applyModel(this.opts.modelId).catch((err) => {
         // 明确失败要可见（模型写错 / 未配置凭据）；不阻断启动（会话可用默认模型）。
-        this.emit({
-          type: 'error',
-          source: 'provider',
-          message: L(`Pi 模型切换失败：${String(err)}`, `Pi model switch failed: ${String(err)}`),
-          code: 'pi-set-model-failed',
-        });
+        this.kernel.ingest(
+          decodePiErrorFrame({
+            message: L(`Pi 模型切换失败：${String(err)}`, `Pi model switch failed: ${String(err)}`),
+            code: 'pi-set-model-failed',
+          }),
+        );
       });
     }
     await this.refreshThinkingLevels().catch(() => undefined);
@@ -352,12 +373,13 @@ export class PiAdapter implements EngineAdapter {
     await this.refreshModels().catch(() => undefined);
     void this.refreshCommands().catch(() => undefined);
     await this.refreshSessionStats().catch(() => undefined);
-    this.emit({
-      type: 'models.update',
-      current: this.modelSlug,
-      available: this.catalog.map((m) => piModelSlug(m)).filter(Boolean),
-    });
-    this.emit({ type: 'session.status', status: 'idle' });
+    this.kernel.ingest(
+      decodePiModelsFrame(
+        this.modelSlug,
+        this.catalog.map((m) => piModelSlug(m)).filter(Boolean),
+      ),
+    );
+    this.kernel.ingest(decodePiSessionStatusFrame('idle'));
     return { engineSessionId: this.engineSessionId };
   }
 
@@ -417,13 +439,14 @@ export class PiAdapter implements EngineAdapter {
         // 引擎明确拒绝中止：**不能假装停了**。如实报错并终止进程（停止是用户
         // 的硬意图；继续跑且无 UI 信号比杀进程更糟）。
         compatAudit.record('pi', 'rejected-method', 'abort rejected', res.error);
-        this.emit({
-          type: 'error',
-          turnId: this.turnId,
-          source: 'engine',
-          message: L(`Pi 拒绝了中止请求（${res.error ?? 'unknown'}），已终止引擎进程`, `Pi rejected the abort (${res.error ?? 'unknown'}); the engine process was terminated`),
-          code: 'pi-abort-rejected',
-        });
+        this.kernel.ingest(
+          decodePiErrorFrame({
+            turnId: this.turnId,
+            source: 'engine',
+            message: L(`Pi 拒绝了中止请求（${res.error ?? 'unknown'}），已终止引擎进程`, `Pi rejected the abort (${res.error ?? 'unknown'}); the engine process was terminated`),
+            code: 'pi-abort-rejected',
+          }),
+        );
         this.finishTurn('cancelled');
         await this.terminate();
       }
@@ -528,10 +551,10 @@ export class PiAdapter implements EngineAdapter {
       }
     }
     this.requireChannel().write(response);
-    this.emit({ type: 'permission.resolved', requestId, optionId, note: noteHasText ? rawNote : undefined });
+    this.kernel.ingest(decodePiPermissionResolvedFrame(requestId, optionId, noteHasText ? rawNote : undefined));
     if (this.pendingUi.size === 0) this.resumeWatchdog('ui');
     if (this.turnActive) {
-      this.emit({ type: 'session.status', status: 'running' });
+      this.kernel.ingest(decodePiSessionStatusFrame('running'));
       this.turnWatchdog.feed();
     }
   }
@@ -652,7 +675,7 @@ export class PiAdapter implements EngineAdapter {
   private adoptSession(path: string): void {
     this.sessionFile = path;
     this.engineSessionId = path;
-    this.emit({ type: 'session.meta', patch: { engineSessionId: path } });
+    this.kernel.ingest(decodePiSessionMetaFrame({ engineSessionId: path }));
   }
 
   /** 惰性分叉源（`fork()` 已实现，本方法只在 clone 被拒时作为兜底 —— 分支首启
@@ -703,12 +726,13 @@ export class PiAdapter implements EngineAdapter {
         throw new Error(L(COMPACT_TOO_SMALL_ZH, COMPACT_TOO_SMALL_EN));
       }
       this.failTurn(err instanceof Error ? err : new Error(String(err)));
-      this.emit({
-        type: 'error',
-        source: 'engine',
-        message: L(`Pi 压缩失败：${String(err)}`, `Pi compaction failed: ${String(err)}`),
-        code: 'pi-compact-failed',
-      });
+      this.kernel.ingest(
+        decodePiErrorFrame({
+          source: 'engine',
+          message: L(`Pi 压缩失败：${String(err)}`, `Pi compaction failed: ${String(err)}`),
+          code: 'pi-compact-failed',
+        }),
+      );
       await this.waitTurnDone();
       throw err;
     }
@@ -796,7 +820,7 @@ export class PiAdapter implements EngineAdapter {
     // 未完成回合的账必须收尾（红线 2：终态减记）。
     this.failTurn(new Error('pi adapter disposed'));
     if (channel) await channel.dispose();
-    this.emit({ type: 'session.status', status: 'closed', detail: 'disposed' });
+    this.kernel.ingest(decodePiSessionStatusFrame('closed', 'disposed'));
   }
 
   setContextWindow(size: number): void {
@@ -872,10 +896,15 @@ export class PiAdapter implements EngineAdapter {
     await this.refreshThinkingLevels().catch(() => undefined);
     const target = clampPiThinkingLevel(this.model, this.thinkingLevel);
     await this.setThinkingLevel(target).catch(() => undefined);
-    this.emit({ type: 'models.update', current: this.modelSlug, available: this.catalog.map((m) => piModelSlug(m)).filter(Boolean) });
+    this.kernel.ingest(
+      decodePiModelsFrame(
+        this.modelSlug,
+        this.catalog.map((m) => piModelSlug(m)).filter(Boolean),
+      ),
+    );
     this.emitThinking();
     // 切模型后的窗口桥接帧（origin 标 model-switch，与其它引擎同口径）。
-    this.emit({ type: 'usage.update', used: this.contextUsed, size: this.contextMax, origin: 'model-switch' });
+    this.kernel.ingest(decodePiUsageFrame(this.contextUsed, this.contextMax, undefined, 'model-switch'));
   }
 
   private async refreshThinkingLevels(): Promise<void> {
@@ -902,14 +931,15 @@ export class PiAdapter implements EngineAdapter {
     if (!res.success) {
       // 引擎明确拒绝：留痕 + 用户可见（不把「发出去」当「已生效」）；不更新本地档。
       compatAudit.record('pi', 'rejected-method', 'set_thinking_level rejected', res.error);
-      this.emit({
-        type: 'system.notice',
-        turnId: this.turnId,
-        text: L(
-          `Pi 思考档未生效（${level}：${res.error ?? 'rejected'}），沿用引擎当前档`,
-          `Pi thinking level was not applied (${level}: ${res.error ?? 'rejected'}); the engine keeps its current level`,
+      this.kernel.ingest(
+        decodePiNoticeFrame(
+          this.turnId,
+          L(
+            `Pi 思考档未生效（${level}：${res.error ?? 'rejected'}），沿用引擎当前档`,
+            `Pi thinking level was not applied (${level}: ${res.error ?? 'rejected'}); the engine keeps its current level`,
+          ),
         ),
-      });
+      );
       throw new Error(res.error ?? 'set_thinking_level rejected');
     }
     this.thinkingLevel = level;
@@ -935,7 +965,7 @@ export class PiAdapter implements EngineAdapter {
       const list = commands
         .filter((c) => typeof c?.name === 'string' && c.name.length > 0)
         .map((c) => ({ name: c.name as string, description: typeof c.description === 'string' ? c.description : undefined }));
-      this.emit({ type: 'commands.update', commands: list });
+      this.kernel.ingest(decodePiCommandsFrame(list));
       return list.map((c) => c.name);
     } finally {
       const mark = this.markCommandsReady;
@@ -955,12 +985,7 @@ export class PiAdapter implements EngineAdapter {
     if (usage && typeof usage.contextWindow === 'number' && usage.contextWindow > 0) this.contextMax = usage.contextWindow;
     if (usage && typeof usage.tokens === 'number' && usage.tokens >= 0) this.contextUsed = usage.tokens;
     if (typeof stats.cost === 'number' && Number.isFinite(stats.cost)) this.sessionCostUsd = stats.cost;
-    this.emit({
-      type: 'usage.update',
-      used: this.contextUsed,
-      size: this.contextMax,
-      ...(this.sessionCostUsd > 0 ? { costUsd: this.sessionCostUsd } : {}),
-    });
+    this.kernel.ingest(decodePiUsageFrame(this.contextUsed, this.contextMax, this.sessionCostUsd));
   }
 
   // ---------------------------------------------------------------- 回合状态机
@@ -986,8 +1011,8 @@ export class PiAdapter implements EngineAdapter {
     this.clearPauseReasons();
     this.toolArgs.clear();
     this.toolProgressAt.clear();
-    this.emit({ type: 'turn.started', turnId: this.turnId });
-    this.emit({ type: 'session.status', status: 'running' });
+    this.kernel.ingest(decodePiTurnStartedFrame(this.turnId));
+    this.kernel.ingest(decodePiSessionStatusFrame('running'));
     this.turnWatchdog.arm();
   }
 
@@ -1025,20 +1050,20 @@ export class PiAdapter implements EngineAdapter {
     const error = this.turnError;
     this.turnError = undefined;
     if (error) {
-      this.emit({
-        type: 'error',
-        turnId,
-        source: 'provider',
-        // 引擎原文放 `code`（语言无关，供自动重试分类）；`message` 按界面语言本地化。
-        message: L(`Pi 引擎错误：${error.message}`, `Pi engine error: ${error.message}`),
-        code: error.code ?? error.message,
-        transient: error.transient,
-      });
+      this.kernel.ingest(
+        decodePiErrorFrame({
+          turnId,
+          // 引擎原文放 `code`（语言无关，供自动重试分类）；`message` 按界面语言本地化。
+          message: L(`Pi 引擎错误：${error.message}`, `Pi engine error: ${error.message}`),
+          code: error.code ?? error.message,
+          transient: error.transient,
+        }),
+      );
     }
     // 载荷规则（backgroundKind 有才带 / durationMs 键恒在）落在 piTurnEnd.ts，
     // 顺带清掉了这里原有的一个空展开（两个分支都是 `{}`，纯死代码）。
-    this.emit(
-      buildPiTurnEnd({
+    this.kernel.ingest(
+      decodePiTurnEndFrame({
         turnId,
         stopReason,
         usage,
@@ -1047,7 +1072,7 @@ export class PiAdapter implements EngineAdapter {
         now: Date.now(),
       }),
     );
-    this.emit({ type: 'session.status', status: 'idle' });
+    this.kernel.ingest(decodePiSessionStatusFrame('idle'));
     this.spontaneous = false;
     this.streamText = '';
     this.streamThinking = '';
@@ -1062,16 +1087,12 @@ export class PiAdapter implements EngineAdapter {
   private ensureSpontaneousTurn(): void {
     if (this.turnActive) return;
     this.startTurn(true);
-    this.emit({
-      type: 'system.notice',
-      turnId: this.turnId,
-      text: L('Pi 引擎自行开始了工作', 'Pi started work on its own'),
-    });
+    this.kernel.ingest(decodePiNoticeFrame(this.turnId, L('Pi 引擎自行开始了工作', 'Pi started work on its own')));
   }
 
   private handleExit(error: Error): void {
     if (this.disposed) return;
-    this.emit({ type: 'session.status', status: 'closed', detail: 'engine-exited' });
+    this.kernel.ingest(decodePiSessionStatusFrame('closed', 'engine-exited'));
     if (this.turnActive) {
       this.turnError = { message: error.message, code: 'pi-process-exited', transient: true };
       this.finishTurn('error');
@@ -1080,14 +1101,15 @@ export class PiAdapter implements EngineAdapter {
 
   private onWatchdogFire(min: number): void {
     if (!this.turnActive) return;
-    this.emit({
-      type: 'system.notice',
-      turnId: this.turnId,
-      text: L(
-        `Pi 回合超过 ${min} 分钟无进展，已请求中断`,
-        `Pi turn made no progress for ${min} minutes — requesting abort`,
+    this.kernel.ingest(
+      decodePiNoticeFrame(
+        this.turnId,
+        L(
+          `Pi 回合超过 ${min} 分钟无进展，已请求中断`,
+          `Pi turn made no progress for ${min} minutes — requesting abort`,
+        ),
       ),
-    });
+    );
     void this.channel?.request({ type: 'abort' }, { timeoutMs: 30_000 }).catch(() => undefined);
   }
 
@@ -1115,7 +1137,7 @@ export class PiAdapter implements EngineAdapter {
     try {
       await channel?.dispose();
     } finally {
-      this.emit({ type: 'session.status', status: 'closed', detail: 'engine-exited' });
+      this.kernel.ingest(decodePiSessionStatusFrame('closed', 'engine-exited'));
     }
   }
 
@@ -1157,7 +1179,7 @@ export class PiAdapter implements EngineAdapter {
     if (this.pendingUi.size === 0) return;
     for (const [requestId, pending] of this.pendingUi) {
       if (pending.timer) clearTimeout(pending.timer);
-      this.emit({ type: 'permission.resolved', requestId });
+      this.kernel.ingest(decodePiPermissionResolvedFrame(requestId));
     }
     this.pendingUi.clear();
     this.resumeWatchdog('ui');
@@ -1203,10 +1225,10 @@ export class PiAdapter implements EngineAdapter {
             this.pendingUi.delete(requestId);
             // 本地结算：卡片落「已跳过」（引擎侧已按默认值继续）。
             this.questions.settle(requestId, 'skipped');
-            this.emit({ type: 'permission.resolved', requestId });
+            this.kernel.ingest(decodePiPermissionResolvedFrame(requestId));
             if (this.pendingUi.size === 0) this.resumeWatchdog('ui');
             if (this.turnActive) {
-              this.emit({ type: 'session.status', status: 'running' });
+              this.kernel.ingest(decodePiSessionStatusFrame('running'));
               this.turnWatchdog.feed();
             }
           }, req.timeout);
@@ -1221,17 +1243,13 @@ export class PiAdapter implements EngineAdapter {
           turnId: this.turnId,
           ...(req.title ? { header: req.title } : {}),
         });
-        this.emit(card.event);
-        if (this.turnActive) this.emit({ type: 'session.status', status: 'awaiting' });
+        this.kernel.ingest(decodePiUiCardToCanonical(card.event));
+        if (this.turnActive) this.kernel.ingest(decodePiSessionStatusFrame('awaiting'));
         this.pauseWatchdog('ui');
         return;
       }
       case 'notify': {
-        this.emit({
-          type: 'system.notice',
-          turnId: this.turnId,
-          text: req.message ?? '',
-        });
+        this.kernel.ingest(decodePiNoticeFrame(this.turnId, req.message ?? ''));
         return;
       }
       case 'setStatus':
@@ -1257,11 +1275,9 @@ export class PiAdapter implements EngineAdapter {
         // 不是终点：自动重试 / 溢出恢复 / 压缩 / 排队输入都可能继续。
         const willRetry = frame.willRetry === true;
         if (willRetry && this.turnActive) {
-          this.emit({
-            type: 'system.notice',
-            turnId: this.turnId,
-            text: L('Pi 将自动重试本次调用', 'Pi will retry this call automatically'),
-          });
+          this.kernel.ingest(
+            decodePiNoticeFrame(this.turnId, L('Pi 将自动重试本次调用', 'Pi will retry this call automatically')),
+          );
         }
         this.turnWatchdog.feed();
         return;
@@ -1332,11 +1348,9 @@ export class PiAdapter implements EngineAdapter {
       case 'compaction_start': {
         const reason = typeof frame.reason === 'string' ? frame.reason : 'unknown';
         if (this.turnActive) {
-          this.emit({
-            type: 'system.notice',
-            turnId: this.turnId,
-            text: L(`Pi 正在压缩上下文（${reason}）`, `Pi is compacting context (${reason})`),
-          });
+          this.kernel.ingest(
+            decodePiNoticeFrame(this.turnId, L(`Pi 正在压缩上下文（${reason}）`, `Pi is compacting context (${reason})`)),
+          );
           this.pauseWatchdog('compaction');
         }
         return;
@@ -1348,26 +1362,25 @@ export class PiAdapter implements EngineAdapter {
           // 自动压缩失败但引擎还会重试（willRetry）：先给可见进展提示，**不**发红错卡
           // （重试成功不会撤回已发出的 error）。只有最终失败才 emit error。
           if (frame.willRetry === true) {
-            this.emit({
-              type: 'system.notice',
-              turnId: this.turnId,
-              text: L(`Pi 压缩失败，将自动重试：${errorMessage}`, `Pi compaction failed and will retry: ${errorMessage}`),
-            });
+            this.kernel.ingest(
+              decodePiNoticeFrame(
+                this.turnId,
+                L(`Pi 压缩失败，将自动重试：${errorMessage}`, `Pi compaction failed and will retry: ${errorMessage}`),
+              ),
+            );
           } else {
-            this.emit({
-              type: 'error',
-              turnId: this.turnId,
-              source: 'provider',
-              message: L(`Pi 压缩失败：${errorMessage}`, `Pi compaction failed: ${errorMessage}`),
-              code: errorMessage,
-            });
+            this.kernel.ingest(
+              decodePiErrorFrame({
+                turnId: this.turnId,
+                message: L(`Pi 压缩失败：${errorMessage}`, `Pi compaction failed: ${errorMessage}`),
+                code: errorMessage,
+              }),
+            );
           }
         } else if (aborted) {
-          this.emit({
-            type: 'system.notice',
-            turnId: this.turnId,
-            text: L('Pi 上下文压缩已中止', 'Pi compaction was aborted'),
-          });
+          this.kernel.ingest(
+            decodePiNoticeFrame(this.turnId, L('Pi 上下文压缩已中止', 'Pi compaction was aborted')),
+          );
         }
         this.resumeWatchdog('compaction');
         if (this.turnActive) {
@@ -1405,16 +1418,16 @@ export class PiAdapter implements EngineAdapter {
         const maxAttempts = typeof frame.maxAttempts === 'number' ? frame.maxAttempts : attempt;
         const delayMs = typeof frame.delayMs === 'number' ? frame.delayMs : 0;
         const message = typeof frame.errorMessage === 'string' ? frame.errorMessage : 'retry';
-        this.emit({
-          type: 'turn.retry.scheduled',
-          turnId: this.turnId,
-          retryId: `pi-retry-${this.turnId}`,
-          attempt,
-          maxAttempts,
-          delayMs,
-          nextAt: Date.now() + delayMs,
-          message,
-        });
+        this.kernel.ingest(
+          decodePiRetryScheduledFrame({
+            turnId: this.turnId,
+            attempt,
+            maxAttempts,
+            delayMs,
+            nextAt: Date.now() + delayMs,
+            message,
+          }),
+        );
         // 只暂停**重试延迟窗**：官方 `auto_retry_end` 在重试真正跑完（成功/失败）
         // 后才到，若一直 pause，重试 attempt 卡死时永远等不到超时保护。
         this.clearRetryTimer();
@@ -1436,16 +1449,10 @@ export class PiAdapter implements EngineAdapter {
           // 重试成功 = 之前的失败已被恢复：清掉「最终错误」，否则回合仍按 error 收尾
           // 且会把 529 的 error 事件发出去（用户看到「重试成功但红卡」）。
           this.turnError = undefined;
-          this.emit({ type: 'turn.retry.recovered', turnId: this.turnId, retryId: `pi-retry-${this.turnId}`, attempts: attempt });
+          this.kernel.ingest(decodePiRetryRecoveredFrame(this.turnId, attempt));
         } else {
           const finalError = typeof frame.finalError === 'string' ? frame.finalError : undefined;
-          this.emit({
-            type: 'turn.retry.exhausted',
-            turnId: this.turnId,
-            retryId: `pi-retry-${this.turnId}`,
-            attempts: attempt,
-            message: finalError,
-          });
+          this.kernel.ingest(decodePiRetryExhaustedFrame(this.turnId, attempt, finalError));
         }
         this.resumeWatchdog('retry');
         this.turnWatchdog.feed();
@@ -1464,14 +1471,15 @@ export class PiAdapter implements EngineAdapter {
         const key = `${attempt}|${message}`;
         if (!this.summarizationRetrySeen.has(key)) {
           this.summarizationRetrySeen.add(key);
-          this.emit({
-            type: 'system.notice',
-            turnId: this.turnId,
-            text: L(
-              `Pi 摘要重试 ${attempt}/${maxAttempts}：${message}（${Math.round(delayMs / 1000)}s 后）`,
-              `Pi summarization retry ${attempt}/${maxAttempts}: ${message} (in ${Math.round(delayMs / 1000)}s)`,
+          this.kernel.ingest(
+            decodePiNoticeFrame(
+              this.turnId,
+              L(
+                `Pi 摘要重试 ${attempt}/${maxAttempts}：${message}（${Math.round(delayMs / 1000)}s 后）`,
+                `Pi summarization retry ${attempt}/${maxAttempts}: ${message} (in ${Math.round(delayMs / 1000)}s)`,
+              ),
             ),
-          });
+          );
         }
         this.turnWatchdog.feed();
         return;
@@ -1489,11 +1497,12 @@ export class PiAdapter implements EngineAdapter {
         const detail = typeof frame.error === 'string' ? frame.error : 'extension error';
         const ext = typeof frame.extensionPath === 'string' ? frame.extensionPath : undefined;
         compatAudit.record('pi', 'unknown-event', `extension-error:${frame.event ?? 'unknown'}`, detail);
-        this.emit({
-          type: 'system.notice',
-          turnId: this.turnId,
-          text: L(`Pi 扩展报错（${ext ?? 'unknown'}）：${detail}`, `Pi extension error (${ext ?? 'unknown'}): ${detail}`),
-        });
+        this.kernel.ingest(
+          decodePiNoticeFrame(
+            this.turnId,
+            L(`Pi 扩展报错（${ext ?? 'unknown'}）：${detail}`, `Pi extension error (${ext ?? 'unknown'}): ${detail}`),
+          ),
+        );
         return;
       }
       default:
@@ -1519,13 +1528,13 @@ export class PiAdapter implements EngineAdapter {
     const type = event.type;
     if (type === 'text_delta' && typeof event.delta === 'string' && event.delta) {
       this.streamText += event.delta;
-      this.emit({ type: 'text.delta', turnId: this.turnId, text: event.delta });
+      this.kernel.ingest(decodePiStreamDeltaFrame(this.turnId, 'text', event.delta));
       this.turnWatchdog.feed();
       return;
     }
     if (type === 'thinking_delta' && typeof event.delta === 'string' && event.delta) {
       this.streamThinking += event.delta;
-      this.emit({ type: 'thinking.delta', turnId: this.turnId, text: event.delta });
+      this.kernel.ingest(decodePiStreamDeltaFrame(this.turnId, 'thinking', event.delta));
       this.turnWatchdog.feed();
       return;
     }
@@ -1565,14 +1574,15 @@ export class PiAdapter implements EngineAdapter {
       });
       if (!this.streamRepairNoticed) {
         this.streamRepairNoticed = true;
-        this.emit({
-          type: 'system.notice',
-          turnId: this.turnId,
-          text: L(
-            'Pi 返回的正文与已显示内容不一致，已保留已显示内容（不拼接错字）',
-            'Pi returned text that does not match what was shown; keeping the displayed text (no fabricated splice)',
+        this.kernel.ingest(
+          decodePiNoticeFrame(
+            this.turnId,
+            L(
+              'Pi 返回的正文与已显示内容不一致，已保留已显示内容（不拼接错字）',
+              'Pi returned text that does not match what was shown; keeping the displayed text (no fabricated splice)',
+            ),
           ),
-        });
+        );
       }
       if (kind === 'text') this.streamText = authoritative;
       else this.streamThinking = authoritative;
@@ -1580,7 +1590,7 @@ export class PiAdapter implements EngineAdapter {
     }
     if (kind === 'text') this.streamText = authoritative;
     else this.streamThinking = authoritative;
-    this.emit({ type: kind === 'text' ? 'text.delta' : 'thinking.delta', turnId: this.turnId, text: decision.tail });
+    this.kernel.ingest(decodePiStreamDeltaFrame(this.turnId, kind, decision.tail));
   }
 
   private handleMessageEnd(message: unknown): void {
@@ -1599,12 +1609,7 @@ export class PiAdapter implements EngineAdapter {
       this.streamUsage = undefined;
       if (accounted.totals) this.contextUsed = accounted.totals.total;
       if (accounted.costUsd !== undefined) this.sessionCostUsd += accounted.costUsd;
-      this.emit({
-        type: 'usage.update',
-        used: this.contextUsed,
-        size: this.contextMax,
-        ...(this.sessionCostUsd > 0 ? { costUsd: this.sessionCostUsd } : {}),
-      });
+      this.kernel.ingest(decodePiUsageFrame(this.contextUsed, this.contextMax, this.sessionCostUsd));
     }
     // 权威全文补缺口（delta-only wire 可能丢帧）。
     const text = piAssistantText(message);
@@ -1656,18 +1661,7 @@ export class PiAdapter implements EngineAdapter {
 
   private emitToolStart(id: string, name: string, args: Record<string, unknown>, _parentToolCallId?: string): void {
     this.toolArgs.set(id, args);
-    const kind = piToolKind(name);
-    const startContent = piToolStartContent(kind, args);
-    this.toolCards.emitOpen({
-      turnId: this.turnId,
-      toolCallId: id,
-      toolName: name,
-      title: piToolTitle(name, args),
-      toolKind: kind,
-      status: 'in_progress',
-      locations: piToolLocations(args),
-      ...(startContent === undefined ? {} : { content: startContent }),
-    });
+    this.kernel.ingest(decodePiToolStartFrame({ turnId: this.turnId, toolCallId: id, toolName: name, args }));
   }
 
   private handleToolUpdate(frame: PiEventFrame): void {
@@ -1678,18 +1672,16 @@ export class PiAdapter implements EngineAdapter {
     const last = this.toolProgressAt.get(id) ?? 0;
     if (now - last < TOOL_PROGRESS_MIN_INTERVAL_MS) return;
     this.toolProgressAt.set(id, now);
-    const text = piToolResultText(frame.partialResult);
-    if (!text) return;
-    const name = typeof frame.toolName === 'string' ? frame.toolName : '';
+    const name = typeof frame.toolName === 'string' ? frame.toolName : undefined;
     // 数据层不截断（契约 225）：工具进度正文原样下发，收缩交给渲染层折叠/滚动。
-    this.toolCards.emitOpen({
+    const updateFrame = decodePiToolUpdateFrame({
       turnId: this.turnId,
       toolCallId: id,
-      toolName: name || undefined,
-      toolKind: piToolKind(name),
-      status: 'in_progress',
-      content: { text },
+      toolName: name,
+      partialResult: frame.partialResult,
     });
+    if (!updateFrame) return;
+    this.kernel.ingest(updateFrame);
     this.turnWatchdog.feed();
   }
 
@@ -1699,17 +1691,17 @@ export class PiAdapter implements EngineAdapter {
     if (!id) return;
     this.turnWatchdog.releaseTool(id);
     this.toolProgressAt.delete(id);
-    const name = typeof frame.toolName === 'string' ? frame.toolName : '';
+    const name = typeof frame.toolName === 'string' ? frame.toolName : undefined;
     const isError = frame.isError === true;
-    const text = piToolResultText(frame.result);
-    this.toolCards.emitSettle({
-      turnId: this.turnId,
-      toolCallId: id,
-      toolName: name || undefined,
-      toolKind: piToolKind(name),
-      status: piToolStatus(isError),
-      content: text ? { text } : undefined,
-    });
+    this.kernel.ingest(
+      decodePiToolEndFrame({
+        turnId: this.turnId,
+        toolCallId: id,
+        toolName: name,
+        isError,
+        result: frame.result,
+      }),
+    );
     this.turnWatchdog.feed();
   }
 
@@ -1718,16 +1710,16 @@ export class PiAdapter implements EngineAdapter {
     const id = typeof result.toolCallId === 'string' ? result.toolCallId : '';
     if (!id) return;
     this.turnWatchdog.releaseTool(id);
-    const name = typeof result.toolName === 'string' ? result.toolName : '';
-    const text = piToolResultText(result);
-    this.toolCards.emitSettle({
-      turnId: this.turnId,
-      toolCallId: id,
-      toolName: name || undefined,
-      toolKind: piToolKind(name),
-      status: piToolStatus(result.isError === true),
-      content: text ? { text } : undefined,
-    });
+    const name = typeof result.toolName === 'string' ? result.toolName : undefined;
+    this.kernel.ingest(
+      decodePiToolEndFrame({
+        turnId: this.turnId,
+        toolCallId: id,
+        toolName: name,
+        isError: result.isError === true,
+        result,
+      }),
+    );
   }
 
   // ---------------------------------------------------------------- 附件
@@ -1754,16 +1746,11 @@ export class PiAdapter implements EngineAdapter {
 
   /** 权限/计划轴的真实值域：Pi 只有一个中性档、没有 plan 模式（不随请求变化）。 */
   private emitModes(): void {
-    this.emit({ type: 'modes.update', current: 'default', available: ['default'], planMode: false });
+    this.kernel.ingest(decodePiModesFrame());
   }
 
   private emitThinking(): void {
-    this.emit({
-      type: 'thinking.update',
-      current: this.thinkingLevel,
-      available: [...this.thinkingLevels],
-      ...(this.modelSlug ? { model: this.modelSlug } : {}),
-    });
+    this.kernel.ingest(decodePiThinkingFrame(this.thinkingLevel, [...this.thinkingLevels], this.modelSlug));
   }
 }
 
