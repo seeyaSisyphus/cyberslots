@@ -32,18 +32,26 @@ import { basename, join } from 'node:path';
 import type { McpServer } from '@agentclientprotocol/sdk';
 import { normalizeErrorRaw, type ErrorRawDetail } from '@shared/errorDetail';
 import type { PermissionMode, PermissionOptionView, ToolCallContent } from '@shared/types';
-import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { QODER_DEFAULT_CONTEXT_WINDOW, qoderContextWindowFromModelId } from '@shared/qoderModel';
 import { L } from '../../i18n';
+import {
+  cliPermissionMode,
+  parseConfigOptions,
+  permissionForModeId,
+  planModeIdOf,
+  resolveQoderSessionState,
+} from './qoderSessionState';
 import { log } from '../../log/logger';
 import { acpInitialize, acpOpenSession } from '../acp/acpHandshake';
 import { compatAudit } from '../compatAudit';
 import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
 import { readInlineImageCapped } from '../imageCap';
 import { buildToolCard, buildToolContent, SettledTools } from '../toolCard';
+import { buildQoderToolPatch } from './qoderToolPatch';
+import { buildQoderErrorEvent } from './qoderTurnError';
+import { isQoderProviderErrorText, stripLeadingProviderErrorBlocks } from './qoderProviderErrorText';
 import {
   ToolCardRegistry,
-  type ToolCardPatch,
   type ToolCardState,
 } from '../lifecycle/toolCardRegistry';
 import { feedUsage, TurnUsageAccumulator } from '../turnUsage';
@@ -116,53 +124,6 @@ const BYOK_PROVIDER_TYPES = new Set(['openai-compatible', 'anthropic-compatible'
  *  官方目录的 modelId 实测均无 `/`（`auto` / `ultimate` / `smodel`…），本表只防
  *  未来官方带命名空间的 id 被误判成 BYOK；**不能**把 `qoder-hub` 放进来。 */
 const OFFICIAL_PROVIDER_PREFIXES = new Set(['qoder', 'qoder-cli']);
-
-/** qodercli 在 provider 失败时，会先把错误正文作为 `agent_message_chunk` 发一次，
- *  再抛 JSON-RPC 错误。若直接投影成 text.delta，友善错误卡上方会多出一条
- *  `[Error] You've reached your usage limit...` 的“正文”。这里只识别已知的
- *  provider 错误前缀，缓冲到回合收尾：错误回合丢弃，成功回合原样补发。 */
-const QODER_PROVIDER_ERROR_PREFIXES = [
-  "[Error] You've reached your usage limit",
-  '[Error] You’ve reached your usage limit',
-  '[Error] Internal server error',
-  '[Error] Sorry, something went wrong',
-  // hub 的排队/限流错误经 qodercli 包装后的正文（native 通道最常见）：
-  //   `[Error] Chat Completions 流内错误: upstream queue busy for this model; retry in 300s`
-  '[Error] Chat Completions 流内错误',
-  '[Error] Chat Completions stream error',
-  'Chat Completions 流内错误',
-  'Chat Completions stream error',
-  "You've reached your usage limit",
-  'You’ve reached your usage limit',
-  'Internal server error.',
-  'Sorry, something went wrong.',
-];
-
-/** true = 这段文本可能是 provider 错误正文（或它的一个分片）。 */
-function isQoderProviderErrorText(text: string): boolean {
-  const t = text.trimStart().toLowerCase();
-  if (!t) return false;
-  return QODER_PROVIDER_ERROR_PREFIXES.some((prefix) => {
-    const p = prefix.toLowerCase();
-    return p.startsWith(t) || t.startsWith(p);
-  });
-}
-
-/** 已知 qodercli provider 错误正文的完整块（可重复出现，也可能与真实正文同帧）。
- *  只剥离开头的错误块，绝不吞掉后面的真实回答。 */
-const QODER_PROVIDER_ERROR_BLOCK_RE =
-  /^\s*(?:\[Error\]\s*)?(?:You['’]ve reached your usage limit[\s\S]*?(?:\[Upgrade Now\]\([^)]*\)|(?:resources|plan)\.)|Internal server error\.?(?:\s*Report Issue\s*\(input \/feedback\))?|Sorry, something went wrong\.?(?:\s*Please try again\.?)?(?:\s*Report Issue\s*\(input \/feedback\))?|Chat Completions (?:流内错误|stream error)[：:]?[^\n]*)\s*/i;
-
-/** 循环剥离开头的 provider 错误块；返回剩余真实正文（可能为空）。 */
-function stripLeadingProviderErrorBlocks(text: string): string {
-  let out = text;
-  for (let i = 0; i < 8; i += 1) {
-    const next = out.replace(QODER_PROVIDER_ERROR_BLOCK_RE, '');
-    if (next === out) break;
-    out = next;
-  }
-  return out;
-}
 
 /** hub 的排队/限流错误（native 通道）——**不是**额度耗尽，必须在同一回合内继续等：
  *   - `upstream queue busy for this model; retry in 300s`（hold 预算耗尽）
@@ -583,39 +544,27 @@ export class QoderAdapter implements EngineAdapter {
 
   /** `session/new` / `session/load` / `session/fork` 的结果归一。 */
   private applySessionState(res: unknown, fallbackSessionId: string | undefined): void {
-    const rec = isRecord(res) ? res : {};
-    const id = str(rec.sessionId) ?? fallbackSessionId;
-    if (!id) throw new Error(L('Qoder 会话未返回 id（协议异常）', 'Qoder did not return a session id (protocol error)'));
-    this.sessionId = id;
-
-    const models = isRecord(rec.models) ? rec.models : undefined;
-    if (models) {
-      this.modelsAuthoritative = true;
-      this.model = str(models.currentModelId) ?? '';
-      const list = Array.isArray(models.availableModels) ? models.availableModels : [];
-      this.models = list
-        .map((m) => (isRecord(m) ? str(m.modelId) : undefined))
-        .filter((m): m is string => !!m);
-    }
-    const modes = isRecord(rec.modes) ? rec.modes : undefined;
-    if (modes) {
-      this.currentModeId = str(modes.currentModeId) ?? '';
-      const list = Array.isArray(modes.availableModes) ? modes.availableModes : [];
-      this.modes = list
-        .map((m) => (isRecord(m) ? { id: str(m.id) ?? '', name: str(m.name) ?? str(m.id) ?? '' } : undefined))
-        .filter((m): m is { id: string; name: string } => !!m && !!m.id);
-    }
-    this.configOptions = parseConfigOptions(rec.configOptions);
-    // 会话实际落在 plan 档时同步本地状态（resume 进计划态不能显示成非计划）。
-    if (this.currentModeId) {
-      if (this.currentModeId === this.planModeId()) {
-        this.planActive = true;
-      } else {
-        this.planActive = false;
-        const mapped = permissionForModeId(this.currentModeId);
-        if (mapped) this.permissionMode = mapped;
-      }
-    }
+    // 纯解析下沉为 `qoderSessionState.resolveQoderSessionState`（模型/模式缺省沿用旧值、
+    // plan 档同步、configOptions 窄化都可在那里单测）；这里只赋值 + 广播。
+    const state = resolveQoderSessionState({
+      res,
+      fallbackSessionId,
+      permissionMode: this.permissionMode,
+      planActive: this.planActive,
+      model: this.model,
+      models: this.models,
+      currentModeId: this.currentModeId,
+      modes: this.modes,
+    });
+    this.sessionId = state.sessionId;
+    this.modelsAuthoritative = state.modelsAuthoritative;
+    this.model = state.model;
+    this.models = state.models;
+    this.currentModeId = state.currentModeId;
+    this.modes = state.modes;
+    this.configOptions = state.configOptions;
+    this.planActive = state.planActive;
+    this.permissionMode = state.permissionMode;
     this.announceModels();
     this.announceModes();
     this.announceThinking();
@@ -1102,18 +1051,13 @@ export class QoderAdapter implements EngineAdapter {
       : this.toolArgs.get(id);
     if (rawInput) this.toolArgs.set(id, rawInput);
 
+    const existing = this.toolCards.get(id);
     const status = toolStatus(update.status) ?? (isUpdate ? undefined : 'in_progress');
     // Qoder 的 ACP `kind` 实测恒为 `other`（Read/Edit/Search 都一样）；工具类型在
     // `name` 前缀里（`Edit <path>`），必须一起传下去，否则编辑卡退化成普通行。
     const kind = toolKind(update.kind, str(update.name) ?? str(update.title));
-    const title = str(update.title) ?? str(update.name) ?? toolSubject(undefined, rawInput) ?? id;
+    const explicitTitle = str(update.title) ?? str(update.name) ?? toolSubject(undefined, rawInput);
     const contentInput = toolContent(update, rawInput);
-    // 任务书走共享捕获器（与 claude/codex/omp/dsh 同口径；不自己 trim/截断）。
-    const captured = captureTaskPrompt(rawInput?.prompt);
-    if (captured) {
-      contentInput.taskPrompt = captured.taskPrompt;
-      if (captured.taskPromptTruncated) contentInput.taskPromptTruncated = true;
-    }
     let content = buildToolContent(contentInput);
     const subagent = this.subagentView(rawInput, update, status);
     if (subagent) content = { ...(content ?? {}), subagent };
@@ -1137,16 +1081,18 @@ export class QoderAdapter implements EngineAdapter {
     // 终态帧只声明本帧新增字段也不会丢（`upsertTool` 的整卡重算只负责渲染，不负责保活）。
     const toolName = str(update.name) ?? str(update.title);
     const locations = toolLocations(update);
-    const patch: ToolCardPatch = {
+    // 补丁规则（update 帧不洗回开卡信息 / 终态判定）落在纯函数里，见 qoderToolPatch.ts。
+    const { patch, terminal } = buildQoderToolPatch({
+      id,
+      isUpdate,
+      hasExisting: existing !== undefined,
+      explicitTitle,
       ...(toolName === undefined ? {} : { toolName }),
-      title,
-      ...(kind === undefined ? {} : { toolKind: subagent ? 'task' : kind }),
+      nextKind: subagent ? 'task' : kind,
       ...(status === undefined ? {} : { status }),
       ...(content === undefined ? {} : { content }),
       ...(locations === undefined ? {} : { locations }),
-    };
-    const existing = this.toolCards.get(id);
-    const terminal = status === 'completed' || status === 'failed' || status === 'canceled';
+    });
     const state: ToolCardState = terminal
       ? existing === undefined
         ? this.toolCards.openAndSettle(id, this.turnId, { ...patch, status })
@@ -1463,23 +1409,8 @@ export class QoderAdapter implements EngineAdapter {
     const error = this.turnError;
     this.turnError = undefined;
     if (error) {
-      // 新分类的文案已是完整用户可读句（含「排队」「额度」语义），不再套引擎前缀 ——
-      // 双重前缀会把「上游排队」读成引擎故障。
-      const noPrefix = error.code === 'qoder-upstream-queue' || error.code === 'qoder-quota-exhausted';
-      this.emit({
-        type: 'error',
-        turnId,
-        source: 'provider',
-        message: noPrefix ? error.message : L(`Qoder 引擎错误：${error.message}`, `Qoder engine error: ${error.message}`),
-        code: error.code ?? error.message,
-        ...(error.transient !== undefined ? { transient: error.transient } : {}),
-        ...(error.quotaExhausted !== undefined ? { quotaExhausted: error.quotaExhausted } : {}),
-        ...(error.retryMaxAttempts !== undefined ? { retryMaxAttempts: error.retryMaxAttempts } : {}),
-        ...(error.retryDelayMs !== undefined ? { retryDelayMs: error.retryDelayMs } : {}),
-        ...(error.retryText !== undefined ? { retryText: error.retryText } : {}),
-        ...(error.retryDisplayText !== undefined ? { retryDisplayText: error.retryDisplayText } : {}),
-        ...(error.raw !== undefined ? { raw: error.raw } : {}),
-      });
+      // 前缀归属规则落在 qoderTurnError.ts（排队/额度免前缀，其余套引擎前缀）。
+      this.emit({ type: 'error', ...buildQoderErrorEvent(turnId, error, L) });
     }
     this.emit({
       type: 'turn.ended',
@@ -1557,7 +1488,7 @@ export class QoderAdapter implements EngineAdapter {
   }
 
   private planModeId(): string | undefined {
-    return this.modes.find((m) => m.id === 'plan' || /plan/i.test(m.name))?.id;
+    return planModeIdOf(this.modes);
   }
 
   private permissionModesFromAcp(): PermissionMode[] {
@@ -1601,73 +1532,6 @@ export class QoderAdapter implements EngineAdapter {
 }
 
 // ---------------------------------------------------------------- 纯辅助
-
-/** app 权限档 × plan 开关 → qodercli `--permission-mode` 值（与 ACP mode id 同词表）。 */
-function cliPermissionMode(planActive: boolean, mode: PermissionMode): string {
-  if (planActive) return 'plan';
-  if (mode === 'yolo') return 'bypass_permissions';
-  if (mode === 'auto') return 'auto';
-  return 'default';
-}
-
-function permissionForModeId(id: string): PermissionMode | undefined {
-  const s = id.toLowerCase();
-  if (/plan/.test(s)) return undefined;
-  if (/bypass|yolo|danger/.test(s)) return 'yolo';
-  if (/auto|accept|dont.?ask|allow/.test(s)) return 'auto';
-  if (/default|ask|manual|normal/.test(s)) return 'default';
-  return undefined;
-}
-
-function parseConfigOptions(raw: unknown): SessionConfigOption[] {
-  if (!Array.isArray(raw)) return [];
-  const out: SessionConfigOption[] = [];
-  for (const item of raw) {
-    if (!isRecord(item)) continue;
-    const id = str(item.id);
-    const name = str(item.name);
-    if (!id || !name) continue;
-    const type = item.type === 'boolean' ? 'boolean' : 'select';
-    const category = str(item.category);
-    if (type === 'boolean') {
-      out.push({
-        id,
-        name,
-        type,
-        ...(category ? { category } : {}),
-        currentValue: item.currentValue === true,
-      });
-      continue;
-    }
-    const values = selectValues(item.options);
-    out.push({
-      id,
-      name,
-      type,
-      ...(category ? { category } : {}),
-      ...(typeof item.currentValue === 'string' ? { currentValue: item.currentValue } : {}),
-      ...(values.length ? { values } : {}),
-    });
-  }
-  return out;
-}
-
-function selectValues(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const out: string[] = [];
-  for (const item of raw) {
-    if (!isRecord(item)) continue;
-    // 分组形态 { group, name, options: [...] }；平铺形态 { value, name }。
-    if (Array.isArray(item.options)) {
-      for (const sub of item.options) {
-        if (isRecord(sub) && typeof sub.value === 'string') out.push(sub.value);
-      }
-    } else if (typeof item.value === 'string') {
-      out.push(item.value);
-    }
-  }
-  return out;
-}
 
 /** 给测试用的内部状态投影（不参与生产路径）。 */
 export const __qoderAdapterInternals = {
