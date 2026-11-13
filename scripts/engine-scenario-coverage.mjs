@@ -68,7 +68,7 @@ function fixtureSources() {
   const out = new Map();
   if (!existsSync(PATHS.snapshots)) return out;
   for (const engine of readdirSync(PATHS.snapshots, { withFileTypes: true })) {
-    if (!engine.isDirectory()) continue;
+    if (!engine.isDirectory() || engine.name.startsWith('_')) continue;
     for (const scenario of readdirSync(join(PATHS.snapshots, engine.name), { withFileTypes: true })) {
       if (!scenario.isDirectory()) continue;
       const snapshot = join(PATHS.snapshots, engine.name, scenario.name, 'snapshot.json');
@@ -116,6 +116,24 @@ export function coverageSummary() {
     blockedCells,
     naCells,
   };
+}
+
+/** 严格档判定（纯函数：main 与测试共用，避免「脚本内联逻辑无法在单测里证明会红」）。 */
+export function strictFailuresFor(summary, rows, flags = {}) {
+  const failures = [];
+  if (flags.drift === true && (summary.unregisteredDrift ?? 0) > 0) {
+    failures.push(`unregisteredDrift=${summary.unregisteredDrift}`);
+  }
+  if (flags.legacy === true && (summary.legacy ?? 0) > 0) {
+    failures.push(`legacy=${summary.legacy}`);
+  }
+  if (flags.blocked === true && (summary.blocked ?? 0) > 0) {
+    const cells = (rows ?? [])
+      .filter((row) => row.status === 'blocked')
+      .map((row) => `${row.engine}/${row.scenario}`);
+    failures.push(`blocked=${summary.blocked}（${cells.join(', ')}）`);
+  }
+  return failures;
 }
 
 export function buildCoverage() {
@@ -293,6 +311,8 @@ function selftest() {
     mkdirSync(join(root, 'src', 'shared'), { recursive: true });
     writeFileSync(join(dirs.snapshots, 'engone', 'a', 'snapshot.json'), JSON.stringify({ source: 'recorded', engineVersion: '1.0.0' }));
     writeFileSync(join(dirs.snapshots, 'engone', 'b', 'snapshot.json'), JSON.stringify({ source: 'legacy-unverified', engineVersion: '0.9.0' }));
+    mkdirSync(join(dirs.snapshots, '_archive', 'engone'), { recursive: true });
+    writeFileSync(join(dirs.snapshots, '_archive', 'engone', 'snapshot.json'), JSON.stringify({ source: 'recorded', engineVersion: '0.8.0' }));
     writeFileSync(
       dirs.matrixTest,
       "const SCENARIOS = [\n  'a',\n  'b',\n] as const;\n",
@@ -324,6 +344,7 @@ function selftest() {
       assertEq(statusOf('c'), 'missing', '被 extras 要求但无夹具 → missing');
       assertEq(coverage.summary.notRecordableScenarios, 1, '全局 notRecordable 计数');
       assertEq(coverage.summary.legacy ?? 0, 0, 'b 归入 n/a 后 legacy 应为 0');
+      assertEq(coverage.rows.some((row) => row.engine === '_archive'), false, '_archive 不得进入覆盖表');
 
       // 过期检测：把表写成与现况不同，`--check` 语义必须判不一致。
       writeFileSync(PATHS.output, `${JSON.stringify({ rows: [] }, null, 2)}\n`);
@@ -370,22 +391,13 @@ if (invokedDirectly && argv.includes('--selftest')) {
       .map(([status, count]) => `${status}=${count}`)
       .join(' / ')}）`,
   );
-  // 严格档（CI 可选）：把「有解释的债」也当失败 —— drift/legacy 非零即退出 1。
-  const strictFailures = [];
-  // 只拦**未登记**的漂移：受控漂移（gaps.versionDrift 里有解释）不算事故。
-  if (argv.includes('--fail-on-drift') && (current.summary.unregisteredDrift ?? 0) > 0) {
-    strictFailures.push(`unregisteredDrift=${current.summary.unregisteredDrift}`);
-  }
-  if (argv.includes('--fail-on-legacy') && (current.summary.legacy ?? 0) > 0) {
-    strictFailures.push(`legacy=${current.summary.legacy}`);
-  }
-  // 发布前档：环境阻塞未清零时不许发版（每条 blocked 都带着 unblock 检查单）。
-  if (argv.includes('--fail-on-blocked') && (current.summary.blocked ?? 0) > 0) {
-    const cells = (current.rows ?? [])
-      .filter((row) => row.status === 'blocked')
-      .map((row) => `${row.engine}/${row.scenario}`);
-    strictFailures.push(`blocked=${current.summary.blocked}（${cells.join(', ')}）`);
-  }
+  // 严格档（CI 可选）：把「有解释的债」也当失败 —— drift/legacy/blocked 非零即退出 1。
+  // 判定抽成 `strictFailuresFor`（纯函数）：脚本内联的 if 无法在单测里证明「真会红」。
+  const strictFailures = strictFailuresFor(current.summary, current.rows, {
+    drift: argv.includes('--fail-on-drift'),
+    legacy: argv.includes('--fail-on-legacy'),
+    blocked: argv.includes('--fail-on-blocked'),
+  });
   if (strictFailures.length > 0) {
     console.error(`[engine-scenario-coverage] 严格档未通过：${strictFailures.join(' / ')}`);
     process.exit(1);

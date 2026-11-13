@@ -133,6 +133,36 @@ describe('promote 唯一合法路径', () => {
     expect(archived[0]).toMatchObject({ engine: 'demo', version: '1.0.0', scenario: 'turn' });
   });
 
+  it('跨版本晋级：已归档的旧 live 台账自动转 superseded', () => {
+    const candidateRoot = join(temp, 'candidate');
+    const liveRoot = join(temp, 'live');
+    const archiveRoot = join(temp, 'archive');
+    const ledgerPath = ledgerFile();
+    fixture(liveRoot, 'demo', 'turn', { version: '1.0.0', provenance: 'probe' });
+    fixture(candidateRoot, 'demo', 'turn', { version: '2.0.0', provenance: 'probe' });
+    appendLedger({
+      engine: 'demo',
+      version: '1.0.0',
+      scenarios: ['turn'],
+      evidenceSha256: evidenceSha256('demo', ['turn'], liveRoot),
+      engineVersionSource: 'probe',
+    }, ledgerPath);
+
+    const result = promote({
+      candidateRoot,
+      liveRoot,
+      archiveRoot,
+      engine: 'demo',
+      verdict: { blocking: [] },
+      ledgerPath,
+    });
+    const entries = readLedger(ledgerPath).entries;
+    expect(entries).toHaveLength(2);
+    expect(entries.find((item: { version: string }) => item.version === '1.0.0')).toMatchObject({ evidenceStatus: 'superseded' });
+    expect(entries.find((item: { version: string }) => item.version === '2.0.0')).toMatchObject({ evidenceStatus: 'live' });
+    expect(result.ledger.entries).toEqual(entries);
+  });
+
   it('拒绝：无 verdict / blocking 非空 / sha 不一致 / flag 来源 / 非 recorded', () => {
     const candidateRoot = join(temp, 'candidate');
     const liveRoot = join(temp, 'live');

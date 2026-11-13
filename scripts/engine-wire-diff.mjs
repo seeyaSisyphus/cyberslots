@@ -56,11 +56,37 @@ export function readWireFrames(file) {
 /** typed-dispatch 帧：`type` 只是信封，真正的语义在 `method`（omp `extension_ui_request` 等）。 */
 const TYPED_DISPATCH_TYPES = new Set(['extension_ui_request', 'extension_ui_response']);
 
+/** 动态位（本地端口）必须归一：每次起服务的端口都不同，否则同版本重录会被判成结构化差异。 */
+function normalizeDynamic(text) {
+  return String(text)
+    .replace(/((?:127\.0\.0\.1|localhost|\[::1\]|::1)):\d{2,5}/g, '$1:<port>')
+    .replace(/session[/_-]?id=[^&]*/gi, 'session_id=<id>')
+    // 会话/消息 id 每次录制都不同（opencode 的 `/api/session/<id>/...` 尤其明显），
+    // 必须归一，否则「同版本重录」永远被判成结构化差异。
+    .replace(/\/api\/session\/[^/?#]+/g, '/api/session/<session>')
+    .replace(/\b(?:ses|msg|call|evt|run|child)_[A-Za-z0-9]{4,}\b/g, '<id>')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<uuid>');
+}
+
+/** HTTP 帧的路径：`path` 字段优先；opencode 一类只给 `url` 的记录要从中取 pathname。 */
+function httpPath(value) {
+  const explicit = value?.path;
+  if (typeof explicit === 'string' && explicit !== '') return explicit;
+  const url = value?.url;
+  if (typeof url === 'string' && url !== '') {
+    try {
+      return new URL(url).pathname || '/';
+    } catch {
+      return url;
+    }
+  }
+  return '?';
+}
+
 function frameLabel(record, value) {
   if (record.channel === 'http') {
     const method = String(record.method ?? value?.method ?? '?');
-    const path = String(record.path ?? value?.path ?? '?');
-    return `${record.direction ?? '?'}:http:${method} ${path}`;
+    return `${record.direction ?? '?'}:http:${method} ${normalizeDynamic(httpPath(value))}`;
   }
   const type =
     (typeof value?.type === 'string' && value.type) ||
@@ -611,13 +637,28 @@ export function classify(report) {
   return report?.byteIdentical === false ? 'REVIEW' : 'CLEAN';
 }
 
-export function buildReport(oldInput, newInput) {
+export function buildReport(oldInput, newInput, options = {}) {
   const oldPath = resolveWire(oldInput);
   const newPath = resolveWire(newInput);
   const oldBytes = readFileSync(oldPath);
   const newBytes = readFileSync(newPath);
-  const oldWire = readWireFrames(oldPath);
-  const newWire = readWireFrames(newPath);
+  const ignoreChannels = new Set(options.ignoreChannels ?? []);
+  const noiseLabels = (options.noiseLabels ?? []).map((pattern) =>
+    pattern instanceof RegExp ? pattern : new RegExp(String(pattern)),
+  );
+  const filter = (wire) => {
+    if (ignoreChannels.size === 0 && noiseLabels.length === 0) return wire;
+    return {
+      ...wire,
+      frames: wire.frames.filter(
+        (frame) =>
+          !ignoreChannels.has(frame.channel) &&
+          !noiseLabels.some((pattern) => pattern.test(frame.label)),
+      ),
+    };
+  };
+  const oldWire = filter(readWireFrames(oldPath));
+  const newWire = filter(readWireFrames(newPath));
   const oldStructure = buildStructure(oldWire.frames);
   const newStructure = buildStructure(newWire.frames);
   const frames = diffStructures(oldStructure, newStructure);

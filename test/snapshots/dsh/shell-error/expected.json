@@ -66,7 +66,7 @@
             }
           },
           "running": false,
-          "sessionId": "wire-mwc66kbh",
+          "sessionId": "wire-mwdk11zj",
           "updatedAt": "<ts>"
         }
       ],
@@ -130,7 +130,7 @@
             }
           },
           "running": false,
-          "sessionId": "wire-mwc66kbh",
+          "sessionId": "wire-mwdk11zj",
           "updatedAt": "<ts>"
         }
       ],
@@ -208,7 +208,7 @@
     "raw": {
       "args": [
         "<text:length=13>",
-        1794404627442
+        1794488350955
       ],
       "event": "api-session/activity",
       "type": "emit"
@@ -264,394 +264,2460 @@
   {
     "contextWindow": 1000000,
     "kind": "requestContext",
-    "model": "deepseek-v4.1-flash",
-    "provider": "trae",
+    "model": "deepseek-flash",
+    "provider": "deepseek-official",
     "seq": 16,
     "sessionId": "<sessionId>",
     "time": "<ts>"
   },
   {
-    "attemptId": "wire-mwc66kbh:1",
-    "kind": "thinkingDelta",
+    "attemptId": "wire-mwdk11zj:1",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:1",
+    "kind": "textDelta",
     "sessionId": "<sessionId>",
     "text": "<text:length=3>"
   },
   {
-    "attemptId": "wire-mwc66kbh:1",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=21>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:1",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=2>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:1",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=27>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:1",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=49>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:1",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=16>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:1",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=28>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:1",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=25>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:1",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=9>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:1",
-    "kind": "thinkingDelta",
+    "attemptId": "wire-mwdk11zj:1",
+    "kind": "textDelta",
     "sessionId": "<sessionId>",
     "text": "<text:length=4>"
   },
   {
-    "attemptId": "wire-mwc66kbh:1",
-    "kind": "thinkingDelta",
+    "attemptId": "wire-mwdk11zj:1",
+    "kind": "textDelta",
     "sessionId": "<sessionId>",
-    "text": "<text:length=13>"
+    "text": "<text:length=4>"
   },
   {
-    "attemptId": "wire-mwc66kbh:1",
-    "kind": "thinkingDelta",
+    "attemptId": "wire-mwdk11zj:1",
+    "kind": "textDelta",
     "sessionId": "<sessionId>",
-    "text": "<text:length=20>"
+    "text": "<text:length=8>"
   },
   {
-    "attemptId": "wire-mwc66kbh:1",
-    "kind": "thinkingDelta",
+    "attemptId": "wire-mwdk11zj:1",
+    "kind": "textDelta",
     "sessionId": "<sessionId>",
-    "text": "<text:length=14>"
+    "text": "<text:length=5>"
   },
   {
-    "attemptId": "wire-mwc66kbh:1",
-    "kind": "thinkingDelta",
+    "attemptId": "wire-mwdk11zj:1",
+    "kind": "textDelta",
     "sessionId": "<sessionId>",
-    "text": "<text:length=11>"
+    "text": "<text:length=3>"
   },
   {
-    "attemptId": "wire-mwc66kbh:1",
-    "kind": "thinkingDelta",
+    "attemptId": "wire-mwdk11zj:1",
+    "kind": "textDelta",
     "sessionId": "<sessionId>",
-    "text": "<text:length=14>"
+    "text": "<text:length=10>"
   },
   {
-    "attemptId": "wire-mwc66kbh:1",
-    "kind": "thinkingDelta",
+    "attemptId": "wire-mwdk11zj:1",
+    "kind": "textDelta",
     "sessionId": "<sessionId>",
-    "text": "<text:length=12>"
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:1",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:1",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:1",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:1",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
   },
   {
     "kind": "usage",
     "sessionId": "<sessionId>",
     "usage": {
-      "cacheRead": 0,
+      "cacheRead": 12672,
       "cacheWrite": 0,
-      "input": 0,
-      "output": 0,
+      "input": 1856,
+      "output": 79,
       "reasoning": 0
     }
   },
   {
     "kind": "assistantSettled",
-    "seq": 20,
+    "seq": 22,
     "sessionId": "<sessionId>",
     "step": 1,
-    "text": "",
-    "thinking": "<text:length=268>",
+    "text": "<text:length=50>",
+    "thinking": "<text:length=0>",
     "time": "<ts>",
     "turn": 1,
     "usage": {
-      "cacheRead": 0,
+      "cacheRead": 12672,
       "cacheWrite": 0,
-      "input": 0,
-      "output": 0,
+      "input": 1856,
+      "output": 79,
       "reasoning": 0
     }
   },
   {
-    "argumentsText": "<text:length=119>",
-    "callId": "call_wpJ7Kje1xbZJiICkcf4fskeI",
+    "argumentsText": "<text:length=106>",
+    "callId": "call_00_ET_igzrVjg0sXSgi7ApQdVz9825",
     "kind": "toolCall",
     "name": "<text:length=4>",
-    "seq": 21,
+    "seq": 23,
     "sessionId": "<sessionId>",
     "time": "<ts>"
   },
   {
-    "callId": "call_wpJ7Kje1xbZJiICkcf4fskeI",
+    "callId": "call_00_ET_igzrVjg0sXSgi7ApQdVz9825",
     "isError": false,
     "kind": "toolResult",
     "meta": {
       "cwd": "<cwd>"
     },
-    "seq": 24,
+    "seq": 26,
     "sessionId": "<sessionId>",
     "text": "<text:length=80>",
     "time": "<ts>"
   },
   {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=3>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=18>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=21>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=39>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=3>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=3>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=5>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=4>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=1>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
+    "attemptId": "wire-mwdk11zj:2",
     "kind": "thinkingDelta",
     "sessionId": "<sessionId>",
     "text": "<text:length=6>"
   },
   {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=13>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=24>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=17>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=5>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=7>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
+    "attemptId": "wire-mwdk11zj:2",
     "kind": "thinkingDelta",
     "sessionId": "<sessionId>",
     "text": "<text:length=4>"
   },
   {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=9>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=12>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=30>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=12>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=3>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=4>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=4>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=3>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
+    "attemptId": "wire-mwdk11zj:2",
     "kind": "thinkingDelta",
     "sessionId": "<sessionId>",
     "text": "<text:length=8>"
   },
   {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=5>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=3>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=2>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=3>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=2>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=2>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=5>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
-    "kind": "thinkingDelta",
-    "sessionId": "<sessionId>",
-    "text": "<text:length=3>"
-  },
-  {
-    "attemptId": "wire-mwc66kbh:2",
+    "attemptId": "wire-mwdk11zj:2",
     "kind": "thinkingDelta",
     "sessionId": "<sessionId>",
     "text": "<text:length=1>"
   },
   {
-    "attemptId": "wire-mwc66kbh:2",
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=7>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=10>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=7>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=8>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=7>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=10>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "thinkingDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
     "kind": "textDelta",
     "sessionId": "<sessionId>",
-    "text": "<text:length=200>"
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=7>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=7>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=7>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=7>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=10>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=5>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=4>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=6>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=3>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=2>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
+  },
+  {
+    "attemptId": "wire-mwdk11zj:2",
+    "kind": "textDelta",
+    "sessionId": "<sessionId>",
+    "text": "<text:length=1>"
   },
   {
     "kind": "usage",
     "sessionId": "<sessionId>",
     "usage": {
-      "cacheRead": 0,
+      "cacheRead": 14464,
       "cacheWrite": 0,
-      "input": 19130,
-      "output": 114,
+      "input": 185,
+      "output": 382,
       "reasoning": 0
     }
   },
   {
     "kind": "assistantSettled",
-    "seq": 27,
+    "seq": 30,
     "sessionId": "<sessionId>",
     "step": 2,
-    "text": "<text:length=200>",
-    "thinking": "<text:length=284>",
+    "text": "<text:length=671>",
+    "thinking": "<text:length=261>",
     "time": "<ts>",
     "turn": 1,
     "usage": {
-      "cacheRead": 0,
+      "cacheRead": 14464,
       "cacheWrite": 0,
-      "input": 19130,
-      "output": 114,
+      "input": 185,
+      "output": 382,
       "reasoning": 0
     }
+  },
+  {
+    "kind": "turnEnd",
+    "reason": "completed",
+    "seq": 32,
+    "sessionId": "<sessionId>",
+    "time": "<ts>",
+    "turn": 1
   },
   {
     "frameType": "follow:emit",
@@ -665,13 +2731,5 @@
       "type": "emit"
     },
     "sessionId": "<sessionId>"
-  },
-  {
-    "kind": "turnEnd",
-    "reason": "completed",
-    "seq": 30,
-    "sessionId": "<sessionId>",
-    "time": "<ts>",
-    "turn": 1
   }
 ]

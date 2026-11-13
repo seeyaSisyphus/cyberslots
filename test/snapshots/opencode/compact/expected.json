@@ -1,0 +1,83 @@
+[
+  {
+    "text": "<text:length=58>",
+    "turnId": 1,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=14>",
+    "turnId": 1,
+    "type": "text.delta"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 12022
+  },
+  {
+    "costUsd": 0.00177954,
+    "size": 0,
+    "type": "usage.update",
+    "used": 12022
+  },
+  {
+    "backgroundPending": false,
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 1,
+      "cachedInputTokens": 256,
+      "contextUsed": 12022,
+      "inputTokens": 11998,
+      "outputTokens": 24,
+      "totalTokens": 12022
+    }
+  },
+  {
+    "turnId": 2,
+    "type": "turn.started"
+  },
+  {
+    "status": "running",
+    "type": "session.status"
+  },
+  {
+    "status": "in_progress",
+    "title": "正在压缩上下文",
+    "toolCallId": "compact-<uuid>",
+    "toolKind": "compact",
+    "turnId": 2,
+    "type": "tool.upsert"
+  },
+  {
+    "content": {
+      "text": "已压缩上下文：12022 → ?"
+    },
+    "status": "completed",
+    "title": "已压缩上下文",
+    "toolCallId": "compact-<uuid>",
+    "toolKind": "compact",
+    "turnId": 2,
+    "type": "tool.upsert"
+  },
+  {
+    "backgroundKind": "compact",
+    "backgroundPending": false,
+    "durationMs": 0,
+    "stopReason": "background",
+    "turnId": 2,
+    "type": "turn.ended",
+    "usage": {
+      "cachedInputTokens": 11776,
+      "contextUsed": 12713,
+      "inputTokens": 12584,
+      "outputTokens": 129,
+      "totalTokens": 12713
+    }
+  },
+  {
+    "status": "idle",
+    "type": "session.status"
+  }
+]

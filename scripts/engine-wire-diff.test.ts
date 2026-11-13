@@ -57,6 +57,55 @@ describe('engine-wire-diff 结构差异', () => {
     );
   });
 
+  it('动态位归一：本地端口 / 会话 id / UUID 不计入结构差异', () => {
+    const base = frame(
+      { method: 'GET', url: 'http://127.0.0.1:46665/api/session/ses_AAAABBBB/model' },
+      'out',
+      'http',
+    );
+    const changed = frame(
+      { method: 'GET', url: 'http://127.0.0.1:52183/api/session/ses_CCCCDDDD/model' },
+      'out',
+      'http',
+    );
+    const sameStructure = buildReport(wire(dir(), [base]), wire(dir(), [changed]));
+    expect(sameStructure.summary.structural).toBe(0);
+
+    // 归一化后**真的变了**的路径仍要报出来（别把归一化写成「一律相等」）。
+    const realChange = frame(
+      { method: 'GET', url: 'http://127.0.0.1:52183/api/models' },
+      'out',
+      'http',
+    );
+    const realReport = buildReport(wire(dir(), [base]), wire(dir(), [realChange]));
+    expect(realReport.summary.structural).toBeGreaterThan(0);
+  });
+
+  it('ignoreChannels：忽略传输层（http）后只比协议帧', () => {
+    const http = frame({ method: 'GET', url: 'http://127.0.0.1:1/api/models' }, 'out', 'http');
+    const wsA = frame({ type: 'turn.started', turnId: 1 });
+    const wsB = frame({ type: 'turn.started', turnId: 1 });
+    const report = buildReport(wire(dir(), [http, wsA]), wire(dir(), [wsB]), {
+      ignoreChannels: ['http'],
+    });
+    expect(report.summary.structural).toBe(0);
+    expect(report.oldFrames).toBe(1);
+    expect(report.newFrames).toBe(1);
+  });
+
+  it('noiseLabels：模型行为可选帧（推理/改名）不计入结构差异', () => {
+    const base = wire(dir(), [
+      frame({ type: 'session.reasoning.delta', delta: 'x' }),
+      frame({ type: 'turn.started', turnId: 1 }),
+    ]);
+    const changed = wire(dir(), [frame({ type: 'turn.started', turnId: 1 })]);
+    const noisy = buildReport(base, changed, { noiseLabels: [/^in:ws:session\.reasoning\./] });
+    expect(noisy.summary.structural).toBe(0);
+    // 不配噪声表时必须报出来（否则「事件消失」这条真信号被吞掉）。
+    const strict = buildReport(base, changed);
+    expect(strict.summary.structural).toBeGreaterThan(0);
+  });
+
   it('字段搬家：一侧删除、另一侧新增同叶子名时标注 movedFrom', () => {
     const before = frame({ type: 'subagent.spawned', model: 'k3' });
     const after = frame({ type: 'subagent.spawned', agent: { model: 'k3' } });

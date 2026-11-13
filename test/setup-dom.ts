@@ -43,3 +43,51 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   // ReferenceError；需要精确值的用例仍自行赋值覆盖。
   if (typeof g.__BUILD_AT__ === 'undefined') g.__BUILD_AT__ = '2026-01-01T00:00:00.000Z';
 }
+
+// FileReader.readAsDataURL：jsdom 29 的实现把 `BlobImpl._bytes` 直接喂给
+// `@exodus/bytes` 的 toBase64，后者用**模块加载时捕获的** `Uint8Array` 做
+// `instanceof` 断言 —— 而 jsdom 自己在 Blob-impl 注释里就写明 `_bytes` 的 realm
+// 「likely do **not** match」，vitest 的 jsdom 全局安装顺序会让两者时而一致、
+// 时而不一致。不一致时异常发生在 jsdom 内部的 `setImmediate` 里，**任何 try/catch 都
+// 拦不到**：用例全绿、退出码 1（2026-11-13 全量实跑 1 次：TypeError: Expected an
+// Uint8Array，来源归因 mobile/src/services/images.test.ts）。
+// 这里用等价实现覆盖该方法：结果语义不变（`data:<mime>;base64,<bytes>`），
+// 走 Blob.arrayBuffer()（跨 realm 安全），异常经 onerror 抛出。用例自己的
+// `FileReader.prototype.readAsDataURL` spy 在 setup 之后执行，天然优先，不受影响。
+if (typeof window !== 'undefined' && typeof FileReader !== 'undefined') {
+  FileReader.prototype.readAsDataURL = function readAsDataURL(this: FileReader, blob: Blob): void {
+    const reader = this as FileReader;
+    // jsdom 把 result / readyState 定义成**只读访问器**（内部槽），直接赋值在严格模式下
+    // 会抛 TypeError；用实例自有属性遮蔽访问器（测试可读，语义与规范一致：读取中/完成后取值）。
+    const define = (key: 'result' | 'readyState', value: unknown): void => {
+      Object.defineProperty(reader, key, { value, configurable: true, writable: true });
+    };
+    const fire = (name: 'load' | 'loadend' | 'error'): void => {
+      const event = new ProgressEvent(name) as ProgressEvent<FileReader>;
+      if (name === 'error') reader.onerror?.call(reader, event);
+      else if (name === 'load') reader.onload?.call(reader, event);
+      else reader.onloadend?.call(reader, event);
+    };
+    define('readyState', 1);
+    void blob
+      .arrayBuffer()
+      .then((buffer) => {
+        const bytes = new Uint8Array(buffer);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        const type = blob.type || 'application/octet-stream';
+        define('result', `data:${type};base64,${btoa(binary)}`);
+        define('readyState', 2);
+        fire('load');
+        fire('loadend');
+      })
+      .catch(() => {
+        define('result', null);
+        define('readyState', 2);
+        fire('error');
+        fire('loadend');
+      });
+  };
+}

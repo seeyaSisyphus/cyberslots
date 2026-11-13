@@ -118,6 +118,12 @@ export default defineConfig({
       // 30 个失败文件里 22 个来自这里，把真失败淹没在校验输出里）。
       'opencode-antigravity-auth/**',
     ],
+    // 关闭 console 拦截：日志由 worker 直接写 stdout，不再经 onUserConsoleLog RPC
+    // 转发给主进程。主进程 logger 会镜像程序行为到 console，用例收尾时仍可能有
+    // 异步日志在途 —— worker 先关闭（覆盖率 lane 更慢、窗口更大）就会抛
+    // EnvironmentTeardownError 并把整条 lane 的退出码打成 1（2026-11-12 实测 13 条）。
+    // 关闭拦截后此类错误不再可能发生；测试内部的 console spy 不受影响。
+    disableConsoleIntercept: true,
     // setup.ts：React act 标志（全局，node 环境无害）；
     // setup-dom.ts：jsdom 缺失 API 补丁（仅在 DOM 环境生效，node 环境自动跳过）。
     setupFiles: ['test/setup.ts', 'test/setup-dom.ts'],

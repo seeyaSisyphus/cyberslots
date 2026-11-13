@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
+import type { EngineId } from './types';
 import { certifiedState, certifiedVersionList, isVersionCertified, testedRange } from './engineCertification';
 
 describe('引擎版本认证清单', () => {
@@ -13,11 +14,18 @@ describe('引擎版本认证清单', () => {
     // 有清单（即使为空）≠ 未建立体系：闸门必须仍然生效。
     expect(certifiedVersionList('kimi')).toEqual(['2.5.2']);
     expect(certifiedVersionList('kimi')).not.toBeUndefined();
-    // 用**当前确实没有认证体系**的引擎做对照：claude 2.1.322 / codex 0.167.0 已认证，
-    // opencode 还没有录到 probe 证据。
-    expect(certifiedVersionList('opencode')).toBeUndefined();
-    expect(isVersionCertified('opencode', undefined)).toBeUndefined();
-    expect(isVersionCertified('opencode', '9.9.9')).toBeUndefined();
+    // 「未建立认证体系」的对照：**9 个引擎现在全部已建体系**（qoder 1.1.86 是最后一个），
+    // 所以只能用未登记的 id 走同一张查表路径 —— 这不是造数据，而是守住「查表未命中原样返回
+    // undefined」这条分支（若哪天有人把未命中改成空数组，未建体系的引擎会被误判成
+    // 「已建体系但零认证」，设置页徽标就从「无体系」变成「未认证」）。
+    const unregistered = 'qoder-legacy' as EngineId;
+    expect(certifiedVersionList(unregistered)).toBeUndefined();
+    expect(isVersionCertified(unregistered, undefined)).toBeUndefined();
+    expect(isVersionCertified(unregistered, '9.9.9')).toBeUndefined();
+    // opencode 已建体系：清单非空、未登记版本 false（与「无体系」区分）。
+    expect(certifiedVersionList('opencode')).toEqual(['2.2.7']);
+    expect(isVersionCertified('opencode', '2.2.7')).toBe(true);
+    expect(isVersionCertified('opencode', '9.9.9')).toBe(false);
   });
 });
 
@@ -39,9 +47,11 @@ describe('certifiedState：当前安装版本的四态（设置页徽标唯一�
   });
 
   it('无认证体系 → no-system（先判体系，current 未知也不落 unknown）', () => {
-    expect(certifiedState('opencode', '1.0.0')).toBe('no-system');
-    expect(certifiedState('opencode', '9.9.9')).toBe('no-system');
-    expect(certifiedState('opencode', undefined)).toBe('no-system');
+    // 同上：真实引擎全部已建体系，用未登记 id 证「先判体系」这条分支。
+    const unregistered = 'qoder-legacy' as EngineId;
+    expect(certifiedState(unregistered, '1.0.0')).toBe('no-system');
+    expect(certifiedState(unregistered, '9.9.9')).toBe('no-system');
+    expect(certifiedState(unregistered, undefined)).toBe('no-system');
   });
 
   it('版本串同源规范化：截断掉预发布尾巴仍认作同版，不同预发布/主版本必须未认证', () => {
@@ -80,11 +90,8 @@ describe('testedRange：已测区间由证据集合派生（G5）', () => {
   });
 
   it('无认证体系的引擎 → undefined（与 certifiedVersionList 同口径）', () => {
-    // pi 自 2026-11-11 起已建立认证体系（1.5.2 probe 证据），不再是无体系引擎；
-    // 无体系样本改用仍未登记的 opencode / qoder。
-    expect(testedRange('opencode')).toBeUndefined();
-    expect(testedRange('qoder')).toBeUndefined();
-    expect(testedRange('qoder')).toBeUndefined();
+    // 全部真实引擎都已建体系（qoder 1.1.86 收起最后一个缺口）：用未登记 id 守分支。
+    expect(testedRange('qoder-legacy' as EngineId)).toBeUndefined();
   });
 
   it('区间不是「字符串范围」：未录过的版本不在 versions 里', () => {

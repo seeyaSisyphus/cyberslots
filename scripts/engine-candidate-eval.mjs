@@ -50,6 +50,24 @@ import { coverageSummary } from './engine-scenario-coverage.mjs';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
 
+/** 结构对比时忽略的「模型行为可选帧」（按引擎）：这些帧的有无不代表协议/适配器退化。 */
+export const DIFF_NOISE_LABELS = Object.freeze({
+  opencode: Object.freeze([/^in:ws:session\.reasoning\./, /^in:ws:session\.renamed$/]),
+});
+
+/** 构造引擎统一的 wire 结构对比选项（忽略瞬时 http 传输与模型行为可选噪声）。 */
+export function diffOptionsFor(engine) {
+  return {
+    ignoreChannels: ['http'],
+    noiseLabels: DIFF_NOISE_LABELS[engine] ?? [],
+  };
+}
+
+/** 构造仅匹配目标场景的 Vitest `--testNamePattern`（防 `question` 误匹配 `question-multi`、`shell` 误匹配 `shell-error`）。 */
+export function scenarioTestPattern(scenario) {
+  return `(?:^|[\\s：>])${escapeRegExp(scenario)}(?:$|[\\s：])`;
+}
+
 /** 基线夹具根（只读；绝不写入）。 */
 export const BASELINE_SNAPSHOTS_ROOT = join(ROOT, 'test', 'snapshots');
 
@@ -73,6 +91,7 @@ export const ENGINE_REPLAY_TESTS = Object.freeze({
   opencode: join(ROOT, 'test', 'snapshot', 'opencode.replay.test.ts'),
   antigravity: join(ROOT, 'test', 'snapshot', 'antigravity.replay.test.ts'),
   pi: join(ROOT, 'test', 'piSnapshot.replay.test.ts'),
+  qoder: join(ROOT, 'test', 'snapshot', 'qoder.replay.test.ts'),
 });
 
 /** 候选场景只允许有这两个文件被装配进临时根（expected 故意不参与）。 */
@@ -240,7 +259,7 @@ export function compareStructure({ baselineRoot, candidateRoot, engine, scenario
     };
   }
   try {
-    const report = buildReport(baselineDir, join(candidateRoot, engine, scenario));
+    const report = buildReport(baselineDir, join(candidateRoot, engine, scenario), diffOptionsFor(engine));
     return {
       skipped: false,
       summary: report.summary,
@@ -295,7 +314,7 @@ export function runReplayScenario({
     vitestEntry,
     'run',
     ...testFiles,
-    `--testNamePattern=${escapeRegExp(scenario)}`,
+    `--testNamePattern=${scenarioTestPattern(scenario)}`,
     '--reporter=json',
     `--outputFile=${reportPath}`,
   ];
@@ -651,6 +670,18 @@ export function runSelftest() {
       { baselineRoot: baseline, log: () => {} },
     );
     assert(blocked.overall.structuralBlocking === true, '结构新增必须计入 blocking');
+
+    // 5) --testNamePattern 锚定边界：question 不得误匹配 question-multi，shell 不得误匹配 shell-error。
+    const qPattern = new RegExp(scenarioTestPattern('question'));
+    assert(qPattern.test('claude 录制回放：question > 夹具存在且元数据可审计'), 'question 模式必须命中自身');
+    assert(!qPattern.test('claude 录制回放：question-multi > 夹具存在且元数据可审计'), 'question 不得误匹配 question-multi');
+    const sPattern = new RegExp(scenarioTestPattern('shell'));
+    assert(sPattern.test('omp 真实录制回放 > shell：两次真实 bash 审批'), 'shell 模式必须命中自身');
+    assert(!sPattern.test('omp 真实录制回放 > shell-error：失败命令回放'), 'shell 不得误匹配 shell-error');
+    const ePattern = new RegExp(scenarioTestPattern('edit'));
+    assert(ePattern.test('omp 真实录制回放 > edit 终态 locations 与 ChangeTracker'), 'edit 模式必须命中空格边界用例');
+    assert(diffOptionsFor('opencode').ignoreChannels.includes('http'), 'diffOptionsFor 必须统一忽略 http 通道');
+    assert(diffOptionsFor('opencode').noiseLabels.length > 0, 'diffOptionsFor(opencode) 必须保留噪声正则表');
     return true;
   } finally {
     rmSync(temp, { recursive: true, force: true });

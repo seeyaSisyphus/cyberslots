@@ -70,7 +70,10 @@ const EMIT_EVIDENCE: Record<string, RegExp> = {
   //   · `type: 'subagents.update'`（角色配置回执族，codex/claude 另有）。
   // ⚠ 不能只认 `'task'`：dsh 的 `'task'` 还出现在 **backgroundKind（回合收尾原因）**
   //   与 `mapToolKind` 之外的地方 —— 但卡面判据只认 `toolKind: 'task'` 这个键值对。
-  subagentCards: /toolKind:\s*(?:subagent\s*\?\s*)?'task'|kind === 'task'|type: 'subagents\.(update|conflict)'/,
+  // `nextKind: subagent ? 'task'` 是 qoder 的判据点（P3 抽取后 qoder 不再直接写
+  // `toolKind: subagent ? 'task'`，而是先归一成 nextKind 交给 qoderToolPatch）——
+  // 变异点搬家了，证据面必须跟着搬，否则「删掉证据」用例会退化成恒绿。
+  subagentCards: /toolKind:\s*(?:subagent\s*\?\s*)?'task'|nextKind:\s*subagent\s*\?\s*'task'|kind === 'task'|type: 'subagents\.(update|conflict)'/,
   // 字段级细化面：证据 = 「该引擎走统一捕获器产出任务书」**或**「该引擎如实标注了
   // 字段缺席」。刻意**不含** `toolKind:'task'`（那会把 dsh 之外的一切都算命中，
   // 失去区分力）也不含 `buildToolContent`（各家都有它 —— 那是普通工具卡构造）。
@@ -95,11 +98,27 @@ const EVIDENCE_EXTRA_FILES: Partial<Record<ParityEngine, readonly string[]>> = {
   // 会被误报成缺席：
   //   · antigravityAcp.ts —— 任务书捕获；
   //   · antigravityToolViews.ts —— 整单回包 elicitationAnswersOf（自由文本回收点）。
+  pi: [
+    // P3 抽取：`isQuestion: true` 的提问卡载荷下沉到 `piUiCard.ts`（2026-11-12）。
+    'src/main/engine/pi/piUiCard.ts',
+  ],
+  qoder: [
+    // P3 抽取：工具卡补丁（含 subagent → 'task' 与「update 帧不洗回开卡信息」）下沉到
+    // `qoderToolPatch.ts`（2026-11-13）。
+    'src/main/engine/qoder/qoderToolPatch.ts',
+  ],
   antigravity: [
     'src/main/engine/antigravity/antigravityAcp.ts',
     'src/main/engine/antigravity/antigravityToolViews.ts',
+    // P3 抽取后发射点/判据随纯函数下沉（2026-11-12）：
+    //   · antigravityToolPatch.ts —— `kind === 'task'` 子代理卡判据；
+    //   · antigravityElicitation.ts —— `isQuestion: true` 提问卡载荷。
     'src/main/engine/antigravity/antigravityToolPatch.ts',
     'src/main/engine/antigravity/antigravityElicitation.ts',
+  ],
+  qoder: [
+    // P3 收口：`captureTaskPrompt` 已归口 `qoderProtocol.ts`（避免 `QoderAdapter.ts` 重复调用）。
+    'src/main/engine/qoder/qoderProtocol.ts',
   ],
 };
 
@@ -172,6 +191,8 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     expect(ENGINE_CAPABILITIES.antigravity.subagentCards.state).toBe('native');
     expect(stripComments(readSrc('antigravity'))).toMatch(/kind === 'task'/);
     expect(EMIT_EVIDENCE.subagentCards!.test('toolKind: kind,\n  status,')).toBe(false);
+    // 判据已随 P3 抽到 `antigravityToolPatch.ts`：变异点必须跟着走，否则替换落空、
+    // 「删掉证据」用例会退化成恒绿。
     const withoutCard = readSrc('antigravity').replace(
       "const subagent = kind === 'task' ? input.subagentOf?.(rawInput, update, status) : undefined;\n  const extraSubagent = kind === 'task' ? input.extraContent?.subagent : undefined;",
       'const subagent = undefined;\n  const extraSubagent = undefined;',

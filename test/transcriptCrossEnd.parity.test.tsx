@@ -117,7 +117,11 @@ function readEntries(n: number): SubagentTranscriptEntry[] {
     text: `Read f${i}.ts`,
     toolCallId: `c${i}`,
     toolKind: 'read',
-    output: 'ok',
+    // 进行态 = **最后一条仍在途**（无 output → `buildTranscriptMessages` 判 in_progress）。
+    // 若每条都带 output，组里就没有在途条目了 —— 那是「工具全完、等模型下一步」的语义，
+    // 顶栏按设计显示 `Working…`（`SubagentTranscript.liveWindow.test.tsx` 钉着），
+    // 本用例要验的是**真在跑**的组，故留一条在途。
+    ...(i === n - 1 ? {} : { output: 'ok' }),
     ts: i + 1,
   }));
 }
@@ -126,7 +130,8 @@ function readEntries(n: number): SubagentTranscriptEntry[] {
 function mixedEntries(): SubagentTranscriptEntry[] {
   return [
     { seq: 1, kind: 'tool_call', text: 'Read f1.ts', toolCallId: 'c1', toolKind: 'read', output: 'ok', ts: 1 },
-    { seq: 2, kind: 'tool_call', text: 'Bash npm test', toolCallId: 'c2', toolKind: 'execute', output: 'ok', ts: 2 },
+    // 命令仍在途（无 output）→ 有在途命令 ⇒ 顶栏动词 Running（不是 Working…）。
+    { seq: 2, kind: 'tool_call', text: 'Bash npm test', toolCallId: 'c2', toolKind: 'execute', ts: 2 },
   ];
 }
 

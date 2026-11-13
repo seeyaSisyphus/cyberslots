@@ -8,8 +8,8 @@
     "tool.upsert",
     "permission.request",
     "permission.resolved",
-    "text.delta",
     "thinking.delta",
+    "text.delta",
     "turn.ended"
   ],
   "events": [
@@ -77,12 +77,17 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=398>",
+      "text": "<text:length=161>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "text": "<text:length=316>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
-      "text": "<text:length=73>",
+      "text": "<text:length=178>",
       "turnId": 1,
       "type": "thinking.delta"
     },
@@ -95,10 +100,10 @@
         "apiCalls": 2,
         "cachedInputTokens": 22272,
         "contextMax": 1048576,
-        "contextUsed": 21234,
-        "inputTokens": 42081,
-        "outputTokens": 198,
-        "totalTokens": 42279
+        "contextUsed": 21258,
+        "inputTokens": 42100,
+        "outputTokens": 222,
+        "totalTokens": 42322
       }
     },
     {
@@ -129,7 +134,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=398>",
+      "text": "<text:length=316>",
       "turnId": 1
     },
     {
@@ -149,15 +154,21 @@
       "turnId": 1
     },
     {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=161>",
+      "turnId": 1
+    },
+    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=398>",
+      "text": "<text:length=316>",
       "turnId": 1
     },
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=73>",
+      "text": "<text:length=178>",
       "turnId": 1
     },
     {
@@ -187,8 +198,8 @@
     },
     "recorded": {
       "ops": {
-        "append": 130,
-        "frame.upsert": 39,
+        "append": 175,
+        "frame.upsert": 28,
         "interaction.upsert": 2,
         "prompt.upsert": 1,
         "step.upsert": 3,
@@ -203,14 +214,14 @@
         "task": 2,
         "task.list": 1,
         "todo": 1,
-        "transcript.ops": 170,
+        "transcript.ops": 204,
         "transcript.reset": 1,
         "usage": 4
       }
     },
     "replayed": {
       "ops": {
-        "frame.upsert": 35,
+        "frame.upsert": 25,
         "interaction.upsert": 2,
         "prompt.upsert": 1,
         "step.upsert": 3,
@@ -225,7 +236,7 @@
         "task": 2,
         "task.list": 1,
         "todo": 1,
-        "transcript.ops": 170,
+        "transcript.ops": 204,
         "transcript.reset": 1,
         "usage": 4
       }

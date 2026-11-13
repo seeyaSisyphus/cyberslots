@@ -326,7 +326,26 @@ export function promote({
     anomalies: verdict.anomalies ?? [],
     evidenceStatus: 'live',
   };
-  const ledger = appendLedger(entry, ledgerPath);
+  const appended = appendLedger(entry, ledgerPath);
+  // 跨版本晋级也要让旧 live 失效；appendLedger 只处理同 engine+version，
+  // 单靠它会留下“旧版本仍 live、但现场已被新版本覆盖”的假证据。
+  const archivedVersions = new Set(archived.map((item) => item.version));
+  const promotedScenarios = new Set(scenarios);
+  let superseded = false;
+  const entries = appended.entries.map((item) => {
+    if (
+      item.engine === engine &&
+      item.version !== version &&
+      archivedVersions.has(item.version) &&
+      (item.evidenceStatus ?? 'live') === 'live' &&
+      item.scenarios.every((scenario) => promotedScenarios.has(scenario))
+    ) {
+      superseded = true;
+      return { ...item, evidenceStatus: 'superseded' };
+    }
+    return item;
+  });
+  const ledger = superseded ? writeLedger({ ...appended, entries }, ledgerPath) : appended;
   return {
     entry,
     ledger,
@@ -427,10 +446,17 @@ export function runSelftest() {
     const archiveRoot = join(temp, 'archive');
     const ledgerPath = join(temp, 'ledger.json');
 
-    // 已有 live：旧版本证据必须先归档，再写新 live。
+    // 已有 live：旧版本证据必须先归档，再写新 live，旧台账同时失效。
     writeFixture(liveRoot, 'demo', 'turn', { version: '1.0.0', provenance: 'probe', source: 'recorded' });
     writeFixture(candidateRoot, 'demo', 'turn', { version: '2.0.0', provenance: 'probe', source: 'recorded' });
-    writeLedger({ version: 1, entries: [] }, ledgerPath);
+    writeLedger({ version: 1, entries: [{
+      engine: 'demo',
+      version: '1.0.0',
+      scenarios: ['turn'],
+      evidenceSha256: evidenceSha256('demo', ['turn'], liveRoot),
+      engineVersionSource: 'probe',
+      evidenceStatus: 'live',
+    }] }, ledgerPath);
 
     const sha = evidenceSha256('demo', ['turn'], candidateRoot);
     assert(sha !== evidenceSha256('demo', ['turn'], liveRoot), '候选与 live 的 sha 不应相同');
@@ -450,13 +476,15 @@ export function runSelftest() {
     );
     const archived = listArchivedEvidence(archiveRoot);
     assert(archived.length === 1 && archived[0].version === '1.0.0', '归档枚举必须能看到旧版本');
-    assert(readLedger(ledgerPath).entries.length === 1, '台账必须追加一条');
-    assert(readLedger(ledgerPath).entries[0].engineVersionSource === 'probe', '晋级条目必须是 probe');
+    assert(readLedger(ledgerPath).entries.length === 2, '跨版本晋级必须保留旧条目并追加新条目');
+    assert(readLedger(ledgerPath).entries[0].evidenceStatus === 'superseded', '归档旧版本必须转 superseded');
+    assert(readLedger(ledgerPath).entries[1].engineVersionSource === 'probe', '晋级条目必须是 probe');
+    assert(readLedger(ledgerPath).entries[1].evidenceStatus === 'live', '新版本必须是唯一 live');
 
     // 幂等：同一批再 append 不新增条目。
     const ledgerBefore = readLedger(ledgerPath);
-    appendLedger(ledgerBefore.entries[0], ledgerPath);
-    assert(readLedger(ledgerPath).entries.length === 1, '相同条目重复 append 必须幂等');
+    appendLedger(ledgerBefore.entries.find((entry) => entry.evidenceStatus === 'live'), ledgerPath);
+    assert(readLedger(ledgerPath).entries.length === 2, '相同条目重复 append 必须幂等');
 
     // 负例 1：flag 来源拒绝。
     const flagRoot = join(temp, 'flag');

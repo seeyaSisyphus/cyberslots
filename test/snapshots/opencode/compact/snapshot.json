@@ -1,0 +1,26 @@
+{
+  "description": "opencode compact: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "2.2.7",
+  "protocolGen": "opencode.sse.v2",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "normalizer": "opencode.onSse",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  },
+  "phases": [
+    {
+      "phase": 1,
+      "frames": 58
+    },
+    {
+      "phase": 2,
+      "frames": 17
+    }
+  ],
+  "modelId": "minimax/MiniMax-M3.1-Flash"
+}
