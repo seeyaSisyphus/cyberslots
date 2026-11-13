@@ -47,7 +47,7 @@
     {
       "scenario": "resume",
       "kind": "deferred-baseline",
-      "reason": "resume 已六家录制：claude（--resume <sessionId>）、codex（thread/resume <threadId>）、kimi（复用 KAP 服务端会话，第二段无 POST /sessions）、omp（--session <会话文件路径>）、dsh（session/projections 探针后直接 follow，第二段无 session/create）、antigravity（ACP session/load，不是 session/new）。录制两段式，边界写 snapshot.phases；回放只跑第二段，并各自断言「续接入口被调用 + 没有降级新建 + 会话 id 一致」。",
+      "reason": "resume 已六家录制：claude（--resume <sessionId>）、codex（thread/resume <threadId>）、kimi（复用 KAP 服务端会话，第二段无 POST /sessions）、omp（--session <会话文件路径>）、dsh（session/projections 探针后直接 follow，第二段无 session/create）、antigravity（ACP session/resume，不回放历史且不是 session/new）。录制两段式，边界写 snapshot.phases；回放只跑第二段，并各自断言「续接入口被调用 + 没有降级新建 + 会话 id 一致」。",
       "evidence": [
         "test/snapshot/antigravity.replay.test.ts",
         "test/snapshot/claude.replay.test.ts",
@@ -68,31 +68,35 @@
     {
       "scenario": "compact",
       "kind": "deferred-baseline",
-      "reason": "compact 四家录制：claude（/compact 回合）、codex（thread/compact/start + 后台压缩回合 + contextCompaction item）、kimi（KAP 压缩接口）、dsh（/compact 命令 + compaction/start|summary|end 事件）。omp 明确不录：引擎对内容不足的会话直接回 noop（「会话内容太少，无需压缩」），长回合也压不出可用证据；antigravity 适配器没有 compact 通道。录制必须等压缩收尾，回放要连第一段一起跑（握手在 phase 1）。",
+      "reason": "compact 已由五个 T1 引擎录制（claude /codex/kimi/dsh/omp：omp 在长历史回合后调用 compact() 录到压缩卡成对收口）；antigravity 无 compact 通道。opencode 在 T2 亦有 compact 录制。两段式场景回放需连 phase 1 握手一并回放。",
       "evidence": [
         "test/snapshot/claude.replay.test.ts",
         "test/snapshot/codex.appServer.replay.test.ts",
         "test/snapshot/dsh.replay.test.ts",
-        "test/snapshot/kimi.replay.test.ts"
+        "test/snapshot/kimi.replay.test.ts",
+        "test/snapshot/omp.replay.test.ts"
       ],
       "requiredBy": [
         "claude",
         "codex",
         "dsh",
-        "kimi"
+        "kimi",
+        "omp"
       ]
     },
     {
       "scenario": "background",
       "kind": "deferred-baseline",
-      "reason": "background 已四家录制：claude（Bash run_in_background）／omp（task 异步子代理，回放先答 task 审批）／dsh（`subagent` + run_in_background，权威证据 `subagent/catalog`）／kimi（**`task` 工具 + run_in_background**，KAP 的 task 帧经适配器转 background.task.upsert）。四家都验证过：模糊提示词（「subagent/task 工具」）不会触发，必须点名具体工具。antigravity 无后台通道。",
+      "reason": "background 已由五个 T1 引擎录制：claude（Bash run_in_background）／omp（task 异步子代理）／dsh（`subagent` + run_in_background）／kimi（`task` 工具 + run_in_background）／antigravity（run_command 的交互命令在 WaitMsBeforeAsync 后转后台）；T2 opencode 亦已用 `task(background:true)` 录制并验证 `background.status`。agy 同步镜像 running/waiting/settled 明细。",
       "evidence": [
+        "test/snapshot/antigravity.replay.test.ts",
         "test/snapshot/claude.replay.test.ts",
         "test/snapshot/dsh.replay.test.ts",
         "test/snapshot/kimi.replay.test.ts",
         "test/snapshot/omp.replay.test.ts"
       ],
       "requiredBy": [
+        "antigravity",
         "claude",
         "dsh",
         "kimi",
@@ -108,19 +112,9 @@
       "reason": "omp 没有 plan 轴：适配器的 setPlanMode 是 no-op，引擎协议面不存在「计划模式」状态，录不出 plan 语义。"
     },
     {
-      "engine": "omp",
-      "scenario": "compact",
-      "reason": "omp 压缩要求真实累积的历史：短回合直接回「会话内容太少，无需压缩」（noop），单轮加长到 800 句仍 noop；录制器拿不到可用的压缩证据。"
-    },
-    {
       "engine": "antigravity",
       "scenario": "compact",
       "reason": "Antigravity 适配器没有 compact 通道（能力面就没有），调用不存在，无法录制压缩场景。"
-    },
-    {
-      "engine": "antigravity",
-      "scenario": "background",
-      "reason": "Antigravity 适配器不发后台任务事件（无 background.status / background.task.*），引擎侧也没有后台派发入口。"
     },
     {
       "engine": "pi",
@@ -140,17 +134,47 @@
     {
       "engine": "pi",
       "scenario": "compact",
-      "reason": "pi 的 compact 对短会话直接回「会话内容太少，无需压缩」（noop）；单轮写到 900 句仍 noop（阈值看上下文占用而非回答长度），要触发需真实累积 ~10 万 token 的历史，录制成本不可接受。"
+      "reason": "pi 的 compact 只按「可压缩的会话内容」判定，单轮长提示词不构成历史：实测单轮 70k / 120k token（335KB / 526KB 提示词）仍回「会话内容太少，无需压缩」，说明阈值看**多轮累积的对话历史**而非单条上下文占用；录制器只跑单轮 prompt，要触发需先有多轮真实会话（成本与稳定性都不可控）。"
+    },
+    {
+      "engine": "qoder",
+      "scenario": "plan",
+      "reason": "qoder 的 ACP `session/new` 只返回 default/acceptEdits/auto/dontAsk/yolo 五个模式，没有 plan 档；适配器的计划模式走模式切换，引擎侧不存在「计划模式」状态，调用直接报错。"
+    },
+    {
+      "engine": "qoder",
+      "scenario": "question",
+      "reason": "qoder 适配器的 permission 通路固定 `isQuestion:false`（QoderAdapter.ts:1263/1270），ACP 侧没有提问帧映射 —— 不是提示词问题，是这条引擎**没有提问面**（与 qoder 的「无提问能力」一致）。"
+    },
+    {
+      "engine": "qoder",
+      "scenario": "steer",
+      "reason": "QoderAdapter 没有 steer 通道（无 steer/补充指令 API），录制器会直接报「该适配器没有 steer 通道」。"
     },
     {
       "engine": "opencode",
-      "scenario": "approval",
-      "reason": "opencode 在录制模式（permissionMode=default 的非交互会话）不发出可审批的 permission 请求：实测 shell/编辑回合都未触发 permission.request，引擎自己按默认策略放行，走不到审批路径。"
+      "scenario": "shell-error",
+      "reason": "opencode 把「命令非零退出」记为 `session.tool.success`（终态卡 status=completed），错误只出现在正文而正文一律脱敏成占位串 —— 失败分支在状态机层不可判，硬录只能产出弱证据。"
     },
     {
-      "engine": "opencode",
+      "engine": "qoder",
+      "scenario": "shell-error",
+      "reason": "qoder 的 ACP `tool_call_update.status` 对非零退出仍回 `completed`（实测），错误只在正文（脱敏后不可判）—— 与 antigravity 同型，失败分支在状态机层不可判。"
+    },
+    {
+      "engine": "pi",
       "scenario": "background",
-      "reason": "opencode 适配器没有后台任务事件面（不发 background.status / background.task.*），引擎侧也没有可观测的后台派发通道，故 background 场景无法录制。"
+      "reason": "PiAdapter 没有后台账本接线（全仓仅 `stopReason:background` 的回合语义，没有 BackgroundLedger / background.status 事件面），引擎侧也没有可观测的后台派发通道；录制器实测提示词点名 task+background 后模型改走 bash，得到 1 条 error 事件与 auto_retry。"
+    },
+    {
+      "engine": "pi",
+      "scenario": "shell-error",
+      "reason": "pi 的 `tool_execution_end` 对非零退出回 `isError:false`（退出码只在 structuredContent 正文里，脱敏后不可判），状态机无法区分成功与失败；与 dsh/agy 同型，录只能产出弱证据。"
+    },
+    {
+      "engine": "pi",
+      "scenario": "subagent",
+      "reason": "PiAdapter 没有子代理卡通道（全文件 0 处 subagent 引用，工具执行只落通用工具卡）；实测提示词点名 task/subagent 后仍无子代理卡，故 pi 的子代理展示未接，录不出该场景。"
     }
   ],
   "versionDrift": [
@@ -184,15 +208,8 @@
     {
       "engine": "opencode",
       "scenario": "todowrite",
-      "reason": "opencode 没有录制通道（录制器只支持 6 个引擎的传输接缝），这条夹具来自早期链路，无法用当前工具重录；保留 legacy 以防该引擎回归时无参照。"
+      "reason": "早先在仓外 mock provider 下录制的遗留夹具：当前录制器虽已支持 opencode（onSseTap），但现代模型在该路径不固定触发相同 `todowrite` 帧，保留本条 legacy 以守护 `session.tool.input.started -> success` 的 toolNames 缓存回归，不计入认证。"
     }
   ],
-  "environmentBlocked": [
-    {
-      "engine": "qoder",
-      "scenario": "basic-turn",
-      "reason": "本机 qodercli 未登录：ACP 握手后 start 挂起约 10 分钟，最终回合以 cancelled 收尾（endTurn=0），录制器拒绝落盘。适配器侧 createChannel 接缝存在，登录后可接录制通道（不要在未登录状态硬录）。",
-      "unblock": "qodercli  # 交互式登录一次（或按官方文档配置凭据）\nnode scripts/engine-wire-recorder.mjs --engine qoder --scenario basic-turn\n# 录成后删掉 environmentBlocked 条目、重跑 coverage --write，并写 qoder 回放测试"
-    }
-  ]
+  "environmentBlocked": []
 }

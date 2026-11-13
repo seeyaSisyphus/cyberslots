@@ -15,22 +15,30 @@
  *   node scripts/engine-doctor.mjs --engine kimi --repeat 3 --evaluate
  *   node scripts/engine-doctor.mjs --engine kimi --promote            # 只打印迁移计划
  *   node scripts/engine-doctor.mjs --engine kimi --promote --write    # 真正晋级
+ *   node scripts/engine-doctor.mjs --engine opencode --keep-wire      # 失败时保留现场（wire.failed.jsonl）
  *   node scripts/engine-doctor.mjs --selftest
+ *
+ * 探针模型：**默认沿用基线夹具 `snapshot.json` 里记的 `modelId`**（显式 `--model-id` 优先）。
+ * 理由是多数引擎的「默认档」走引擎自身 auth，而本机凭据写在 provider 配置里 —— 不指定模型
+ * 往往首回合 401，且即使跑通也会因模型不同被判成 `modelMismatch / REVIEW`。基线当时能录成，
+ * 说明那个模型在本机可用，用它最省事也最可比。
  *
  * 退出码：0 = 全部场景录制成功且（--fail-on-verdict 下）无 BLOCKING / INCONCLUSIVE；
  * 1 = 有场景失败或（--fail-on-verdict）存在 BLOCKING / INCONCLUSIVE / 语义评估 BLOCKED；
  * 2 = 参数/环境错误（含 --promote 的来源/证据不合格）。
  */
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-import { evaluateCandidate } from './engine-candidate-eval.mjs';
+import { DIFF_NOISE_LABELS, diffOptionsFor, evaluateCandidate } from './engine-candidate-eval.mjs';
 import { evidenceSha256, promote as promoteEvidence } from './engine-evidence.mjs';
 import { buildReport, formatMarkdown } from './engine-wire-diff.mjs';
 import { buildCoverage, coverageSummary } from './engine-scenario-coverage.mjs';
+
+export { DIFF_NOISE_LABELS, diffOptionsFor };
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, '..');
@@ -43,6 +51,12 @@ export const DOCTOR_ENGINES = Object.freeze(['dsh', 'kimi', 'omp', 'claude', 'co
  * 它们有录制通道与回放通道，升级验证只需对显式指定的场景负责。
  */
 export const DOCTOR_T2_ENGINES = Object.freeze(['pi', 'opencode', 'qoder']);
+
+/** 两段式录制场景（resume / compact）：doctor 的 spawn 预算要按两倍给。 */
+const TWO_PHASE_SCENARIOS = new Set(['resume', 'compact']);
+
+/** 慢场景：两段式录制，默认不参与自动推断（显式点名或 --include-slow 才跑）。 */
+const SLOW_SCENARIOS = new Set(['resume', 'compact']);
 
 export const DOCTOR_SCENARIOS = Object.freeze([
   'basic-turn',
@@ -105,8 +119,57 @@ export function recordedScenariosFor(engine) {
     .sort();
 }
 
+/** T2 自动推断的拒绝路径（纯函数）：抽出来才能在自检里证明「真会红」——
+ *  否则这条反例依赖「碰巧还有引擎没录」，等某天全部录完就变成恒绿。 */
+export function assertInferredScenarios(engine, scenarios) {
+  if ((scenarios ?? []).length === 0) {
+    throw new Error(
+      `${engine} 还没有任何真机录制夹具，无法推断体检场景；请显式 --scenarios（先按录制器录一轮）`,
+    );
+  }
+  return scenarios;
+}
+
+/**
+ * **非 wire 证据面**：能力是真的、但证据不经过 ACP/RPC 线（因此没有 wire 夹具可录）。
+ *
+ * 数据来自 `scripts/engine-scenario-gaps.json` 的 `unrecordable[]`：只有当该条目
+ * **显式带了 `evidence[]`（EngineEvent 级用例）** 时才认作「非 wire 证据面」——
+ * 光写 `unrecordable` 不算，避免退化成「悄悄不看」。体检据此跳过该场景，
+ * 并在报告里列出理由与证据路径（谁要验证就去跑那些用例）。
+ */
+/** 纯过滤（gaps 对象 → 该引擎的非 wire 证据面），便于自检直接构造反例。 */
+export function wireImpossibleForFrom(gaps, engine) {
+  if (!gaps || !Array.isArray(gaps.unrecordable)) return [];
+  return gaps.unrecordable
+    .filter(
+      (item) =>
+        item?.engine === engine &&
+        typeof item.scenario === 'string' &&
+        Array.isArray(item.evidence) &&
+        item.evidence.length > 0 &&
+        item.evidence.every((p) => typeof p === 'string'),
+    )
+    .map((item) => ({ scenario: item.scenario, reason: item.reason ?? '', evidence: item.evidence }));
+}
+
+/** 读仓库 gaps 后的便捷入口（报告与 scenariosFor 用）。 */
+export function wireImpossibleFor(engine) {
+  const gaps = (() => {
+    try {
+      return JSON.parse(readFileSync(join(ROOT, 'scripts', 'engine-scenario-gaps.json'), 'utf8'));
+    } catch {
+      return undefined;
+    }
+  })();
+  return wireImpossibleForFrom(gaps, engine);
+}
+
 export function scenariosFor(engine) {
-  return [...DOCTOR_SCENARIOS, ...(SCENARIO_EXTRAS[engine] ?? [])];
+  const skip = new Set(wireImpossibleFor(engine).map((item) => item.scenario));
+  return [...DOCTOR_SCENARIOS, ...(SCENARIO_EXTRAS[engine] ?? [])].filter(
+    (scenario) => !skip.has(scenario),
+  );
 }
 
 /** 重复录制上限：再多也只是烧 token，方差地板 n<=5 足够暴露时序/文案抖动。 */
@@ -116,6 +179,12 @@ export function parseArgs(argv) {
   const args = {
     engine: undefined,
     candidate: undefined,
+    modelId: undefined,
+    keepWire: false,
+    /** 是否包含慢场景（resume/compact：两段式录制，单次可到 5–10 分钟）。 */
+    includeSlow: false,
+    /** 显式排除慢场景（T1 默认清单里含 resume/compact，升级体检想快速跑一轮时用）。 */
+    excludeSlow: false,
     scenarios: [...DOCTOR_SCENARIOS],
     /** 用户是否显式传了 --scenarios（决定要不要按引擎补 extras）。 */
     scenariosExplicit: false,
@@ -146,6 +215,14 @@ export function parseArgs(argv) {
         .filter(Boolean);
     } else if (flag === '--out') args.out = argv[++i];
     else if (flag === '--engine-version') args.engineVersion = argv[++i];
+    // 引擎模型透传：opencode 等引擎的默认档会 401，T2 体检必须能指定已配置模型。
+    else if (flag === '--model-id') args.modelId = argv[++i];
+    // 失败现场保留：录制断言失败时默认不落 wire（避免把不完整录制伪装成证据），
+    // 但体检恰恰需要知道「为什么录不到」—— 透传给 recorder 的 `--keep-wire`，
+    // 失败时留下 wire.failed.jsonl 供诊断（成功路径不受影响）。
+    else if (flag === '--keep-wire') args.keepWire = true;
+    else if (flag === '--include-slow') args.includeSlow = true;
+    else if (flag === '--exclude-slow') args.excludeSlow = true;
     else if (flag === '--timeout') {
       const value = Number(argv[++i]);
       if (!Number.isFinite(value) || value <= 0) throw new Error('--timeout 必须是正数（秒）');
@@ -203,11 +280,25 @@ export function parseArgs(argv) {
     args.scenarios = DOCTOR_T2_ENGINES.includes(args.engine)
       ? recordedScenariosFor(args.engine)
       : scenariosFor(args.engine);
-    if (args.scenarios.length === 0) {
-      throw new Error(
-        `${args.engine} 还没有任何真机录制夹具，无法推断体检场景；请显式 --scenarios（先按录制器录一轮）`,
-      );
+    // 慢场景默认不跑：两段式录制（resume/compact）在部分引擎上单次要 5–10 分钟，
+    // 会让一次体检变成半小时。要跑显式 `--include-slow`（或显式 --scenarios 点名）。
+    if (DOCTOR_T2_ENGINES.includes(args.engine) && args.includeSlow !== true) {
+      const slow = args.scenarios.filter((scenario) => SLOW_SCENARIOS.has(scenario));
+      args.scenarios = args.scenarios.filter((scenario) => !SLOW_SCENARIOS.has(scenario));
+      args.skippedSlow = slow;
     }
+    assertInferredScenarios(args.engine, args.scenarios);
+  }
+  // 显式 `--exclude-slow`：任何引擎（含 T1 的 resume/compact extras）都可以跳过慢场景。
+  if (args.excludeSlow === true && args.includeSlow !== true) {
+    const slow = args.scenarios.filter((scenario) => SLOW_SCENARIOS.has(scenario));
+    if (slow.length > 0) {
+      args.scenarios = args.scenarios.filter((scenario) => !SLOW_SCENARIOS.has(scenario));
+      args.skippedSlow = [...(args.skippedSlow ?? []), ...slow];
+    }
+  }
+  if (args.includeSlow && args.excludeSlow) {
+    throw new Error('--include-slow 与 --exclude-slow 互斥');
   }
   if (args.write && !args.promote) throw new Error('--write 只能与 --promote 一起使用');
   if (args.acceptStructuralChange !== undefined && !args.promote) {
@@ -222,6 +313,19 @@ export function parseArgs(argv) {
     );
   }
   return args;
+}
+
+/**
+ * 基线夹具自报的 `modelId`（没有就 undefined）。
+ *
+ * 为什么要拿它当默认探针模型：多数引擎的「默认档」走引擎自身 auth，本机凭据写在
+ * provider 配置里 → 不指定模型必 401（opencode 实测）。而**基线当时就是这么录成的**，
+ * 用它既能跑通，也让结构差异可比（否则还会被判定 `modelMismatch` 降级成 REVIEW）。
+ * 显式 `--model-id` 永远优先。
+ */
+function baselineModelId(baselineDir) {
+  const meta = readJson(join(baselineDir, 'snapshot.json'));
+  return typeof meta?.modelId === 'string' && meta.modelId !== '' ? meta.modelId : undefined;
 }
 
 function readJson(path) {
@@ -239,7 +343,16 @@ function tail(text, max = 1200) {
 
 /** 录一次（`--repeat` 的单个运行）：返回状态、元数据与对基线的结构差异。 */
 function recordOnce({ spawn, engine, scenario, output, baseline, args, env }) {
-  const result = spawn(
+  // recorder 的 stdout/stderr 落文件而不是 pipe：引擎 daemon 会继承管道写端，
+  // pipe 模式下 spawnSync 会一直等「所有写端关闭」。
+  mkdirSync(output, { recursive: true });
+  const outLog = join(output, '_recorder.stdout.log');
+  const errLog = join(output, '_recorder.stderr.log');
+  const outFd = openSync(outLog, 'w');
+  const errFd = openSync(errLog, 'w');
+  let result;
+  try {
+    result = spawn(
     process.execPath,
     [
       RECORDER,
@@ -250,25 +363,95 @@ function recordOnce({ spawn, engine, scenario, output, baseline, args, env }) {
       '--output',
       output,
       ...(args.engineVersion === undefined ? [] : ['--engine-version', args.engineVersion]),
+      // 未显式指定模型时，沿用基线夹具自报的模型（见 baselineModelId 的理由）。
+      ...((args.modelId ?? baselineModelId(baseline)) === undefined
+        ? []
+        : ['--model-id', args.modelId ?? baselineModelId(baseline)]),
+      ...(args.keepWire === true ? ['--keep-wire'] : []),
     ],
-    { cwd: ROOT, env, encoding: 'utf8', timeout: args.timeoutSec * 1000, stdio: 'pipe' },
+    {
+      cwd: ROOT,
+      env,
+      // 时间预算由**文件重定向 + 外层轮询**控制（见下）：两段式场景要起两次会话，
+      // 单段预算不够，翻倍给。
+      timeout: args.timeoutSec * (TWO_PHASE_SCENARIOS.has(scenario) ? 2 : 1) * 1000,
+      // **不能用 'pipe'**：opencode serve 会 double-fork 成常驻 daemon 并继承父进程的
+      // stdout/stderr —— spawnSync 会等到所有写端关闭，daemon 不退就永远等下去
+      // （实测 doctor 卡 20+ 分钟、recorder 明明已经写盘退出）。改成写文件，同步等待
+      // 只依赖 recorder 自身的退出。
+      stdio: ['ignore', outFd, errFd],
+    },
   );
+  } finally {
+    closeSync(outFd);
+    closeSync(errFd);
+  }
+  // 注入的 fake spawn（selftest）没有真实 fd，仍回落到它返回的 stdout/stderr。
+  const stdoutText = (() => {
+    try {
+      return readFileSync(outLog, 'utf8');
+    } catch {
+      return result.stdout ?? '';
+    }
+  })();
+  const stderrText = (() => {
+    try {
+      return readFileSync(errLog, 'utf8');
+    } catch {
+      return result.stderr ?? '';
+    }
+  })();
   const status = result.status === 0 ? 'recorded' : 'failed';
   const meta = status === 'recorded' ? readJson(join(output, 'snapshot.json')) : undefined;
+  // 基线与候选不是同一个模型时，推理/工具帧的有无是**模型行为差异**，不是协议漂移；
+  // 如实记录并使用例降级为 REVIEW（结构性差异不再阻断）。
+  const baselineMeta =
+    status === 'recorded' && existsSync(join(baseline, 'snapshot.json'))
+      ? readJson(join(baseline, 'snapshot.json'))
+      : undefined;
+  const baselineModel = typeof baselineMeta?.modelId === 'string' ? baselineMeta.modelId : undefined;
+  const candidateModel = typeof meta?.modelId === 'string' ? meta.modelId : undefined;
+  const probeModelId = args.modelId ?? baselineModelId(baseline);
+  const probeModelSource = args.modelId !== undefined ? 'flag' : probeModelId !== undefined ? 'baseline' : undefined;
+  const modelMismatch =
+    baselineModel !== undefined && candidateModel !== undefined && baselineModel !== candidateModel
+      ? { baseline: baselineModel, candidate: candidateModel }
+      : undefined;
+  // 同版本重录（版本没变）：结构差异只可能来自模型/时序噪声，不构成升级阻断 ——
+  // 版本升级时的结构差异仍按原口径判 BLOCKING。
+  const baselineVersion =
+    typeof baselineMeta?.engineVersion === 'string' ? baselineMeta.engineVersion : undefined;
+  const sameVersion =
+    baselineVersion !== undefined &&
+    typeof meta?.engineVersion === 'string' &&
+    baselineVersion === meta.engineVersion;
   let diff;
   if (status === 'recorded' && existsSync(join(baseline, 'wire.jsonl'))) {
     try {
-      diff = buildReport(baseline, output);
+      // 传输层（http）与引擎可选噪声统一由 diffOptionsFor 控制（与 candidate-eval / promote / variance 同源）。
+      diff = buildReport(baseline, output, diffOptionsFor(args.engine));
     } catch (err) {
       diff = { error: err instanceof Error ? err.message : String(err) };
     }
   }
+  // spawnSync 超时会带 error.code='ETIMEDOUT'（或被 SIGTERM 杀掉）：必须在报告里
+  // 区分「引擎/协议失败」与「录制太慢被自身预算掐断」。
+  const timedOut =
+    status !== 'recorded' &&
+    (result.error?.code === 'ETIMEDOUT' || result.signal === 'SIGTERM' || result.signal === 'SIGKILL');
   return {
     status,
     meta,
     diff,
+    // 这次探针实际用的模型（显式 --model-id 或基线自报）：报告里如实标出，
+    // 免得「凭据 401」被误读成引擎不兼容。
+    ...(probeModelId === undefined ? {} : { probeModelId }),
+    ...(probeModelSource === undefined ? {} : { probeModelSource }),
+    ...(timedOut ? { timedOut: true } : {}),
+    ...(modelMismatch === undefined ? {} : { modelMismatch }),
+    ...(sameVersion ? { sameVersion: true } : {}),
     ...(status === 'failed'
-      ? { stderr: tail(result.stderr), stdout: tail(result.stdout) }
+      ? { stderr: tail(stderrText), stdout: tail(stdoutText) }
       : {}),
   };
 }
@@ -279,13 +462,13 @@ function recordOnce({ spawn, engine, scenario, output, baseline, args, env }) {
  * 只有「方差 < 本次与基线的差异」时，基线差异才能归因到版本；否则结论必须
  * INCONCLUSIVE（时序/文案抖动足以制造同样大的差异）。
  */
-export function computeVariance(runs) {
+export function computeVariance(runs, engine) {
   const recorded = runs.filter((run) => run.status === 'recorded');
   if (recorded.length < 2) return undefined;
   const first = recorded[0];
   const last = recorded[recorded.length - 1];
   try {
-    const report = buildReport(first.output, last.output);
+    const report = buildReport(first.output, last.output, diffOptionsFor(engine));
     return {
       runs: recorded.length,
       fromRun: first.run,
@@ -434,7 +617,7 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, io }) 
     if (!existsSync(liveWire) || !existsSync(candidateWire)) continue; // 新引擎/新场景没有基线可比
     let report;
     try {
-      report = buildReport(liveWire, candidateWire);
+      report = buildReport(liveWire, candidateWire, diffOptionsFor(engine));
     } catch {
       continue; // 解析失败交给回放阶段判红，这里不重复造错
     }
@@ -515,6 +698,12 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, io }) 
           'CS_SNAPSHOT=refresh CS_SNAPSHOT_ALLOW_WRITE=1 重算、逐条审阅后，再对含三件套的候选目录晋级。',
       );
     }
+    const anomalyEntry =
+      acceptReason === undefined
+        ? undefined
+        : structural.length > 0
+          ? `accepted-structural-change: ${acceptReason} (${structural.map((item) => `${item.scenario}:${item.structural}`).join(', ')})`
+          : `accepted-structural-change: ${acceptReason}`;
     const promote = io.promote ?? promoteEvidence;
     const result = promote({
       candidateRoot: viewRoot,
@@ -524,9 +713,7 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, io }) 
         blocking,
         evidenceSha256: sha,
         engineVersionSource: 'probe',
-        ...(acceptReason === undefined
-          ? {}
-          : { anomalies: [{ kind: 'accepted-structural-change', reason: acceptReason, structural }] }),
+        ...(anomalyEntry === undefined ? {} : { anomalies: [anomalyEntry] }),
       },
       ...(io.ledgerPath === undefined ? {} : { ledgerPath: io.ledgerPath }),
     });
@@ -589,10 +776,16 @@ export function runDoctor(args, io = {}) {
         engineVersionSource: recorded.meta?.engineVersionSource,
         protocolGen: recorded.meta?.protocolGen,
         ...(recorded.diff === undefined ? {} : { diff: recorded.diff }),
+        ...(recorded.sameVersion === true ? { sameVersion: true } : {}),
+        ...(recorded.timedOut === true ? { timedOut: true } : {}),
+        ...(recorded.modelMismatch === undefined ? {} : { modelMismatch: recorded.modelMismatch }),
+        // 探针模型（及其来源）要一路带到报告：`recordOnce` 里算出来的字段不会自动进 runs。
+        ...(recorded.probeModelId === undefined ? {} : { probeModelId: recorded.probeModelId }),
+        ...(recorded.probeModelSource === undefined ? {} : { probeModelSource: recorded.probeModelSource }),
         ...(recorded.stderr === undefined ? {} : { stderr: recorded.stderr, stdout: recorded.stdout }),
       });
       log(
-        `[doctor] ${engine}/${scenario}${runLabel}: ${recorded.status}${
+        `[doctor] ${engine}/${scenario}${runLabel}: ${recorded.status}${recorded.timedOut === true ? '（超时）' : ''}${
           recorded.diff?.frames !== undefined
             ? `（结构差异 ${recorded.diff.frames.length} 个 label）`
             : ''
@@ -602,7 +795,7 @@ export function runDoctor(args, io = {}) {
       if (recorded.status !== 'recorded') break;
     }
     const primary = runs[0];
-    const variance = computeVariance(runs);
+    const variance = computeVariance(runs, args.engine);
     const baselineStructural = primary?.diff?.summary?.structural ?? 0;
     const inconclusive =
       variance === undefined
@@ -620,6 +813,11 @@ export function runDoctor(args, io = {}) {
       protocolGen: primary.protocolGen,
       diff: primary.diff,
       repeats: runs,
+      ...(primary.sameVersion === true ? { sameVersion: true } : {}),
+      ...(primary.timedOut === true ? { timedOut: true } : {}),
+      ...(primary.modelMismatch === undefined ? {} : { modelMismatch: primary.modelMismatch }),
+      ...(primary.probeModelId === undefined ? {} : { probeModelId: primary.probeModelId }),
+      ...(primary.probeModelSource === undefined ? {} : { probeModelSource: primary.probeModelSource }),
       ...(variance === undefined ? {} : { variance }),
       inconclusive,
       ...(primary.stderr === undefined
@@ -628,33 +826,82 @@ export function runDoctor(args, io = {}) {
     });
   }
 
+  // 引擎侧已知异常（登记在认证台账 anomalies 里）：不改本端代码，只在此点名，供下次升级复查。
+  const probedVersions = [...new Set(scenarios.map((item) => item.engineVersion).filter(Boolean))];
+  const ledger = (() => {
+    try {
+      return JSON.parse(readFileSync(join(ROOT, 'scripts', 'engine-certification-ledger.json'), 'utf8'));
+    } catch {
+      return undefined;
+    }
+  })();
+  const knownAnomalies = probedVersions.flatMap((version) =>
+    knownAnomaliesFor(ledger, engine, version).map((note) => ({ version, note })),
+  );
+
   const report = {
     engine,
     candidate: args.candidate === undefined ? undefined : resolve(args.candidate),
     // 场景清单从哪来：显式传入 / T1 常备清单 / T2 已录夹具推断（读报告即可复核体检范围）。
     scenarioSource: args.scenarioSource ?? 'explicit',
+    ...(Array.isArray(args.skippedSlow) && args.skippedSlow.length > 0
+      ? { skippedSlow: args.skippedSlow }
+      : {}),
+    ...(args.modelId === undefined ? {} : { modelId: args.modelId }),
     generatedAt: new Date().toISOString(),
     outDir,
     repeat,
     ok: scenarios.every((item) => item.status === 'recorded'),
     diffChanged: scenarios.some((item) => (item.diff?.frames?.length ?? 0) > 0),
     // 只有 BLOCKING / INCONCLUSIVE 才阻断；REVIEW（仅值/疑似搬家）留人工审阅。
+    // 模型不同的场景只做告知（REVIEW），不因结构差异阻断 —— 那是模型行为差异。
+    // 目录类「纯新增」不计阻断（见 catalogAdditionsOnly：删字段/改类型仍阻断）。
+    // 降级**不静默**：`catalogDrift` 记下来，报告里如实点名「目录新增 N 处，未阻断」。
     diffBlocking: scenarios.some(
-      (item) => item.diff?.verdict === 'BLOCKING' || item.diff?.verdict === 'INCONCLUSIVE',
+      (item) =>
+        item.modelMismatch === undefined &&
+        item.sameVersion !== true &&
+        (item.diff?.verdict === 'BLOCKING' || item.diff?.verdict === 'INCONCLUSIVE') &&
+        !catalogAdditionsOnly(item.diff),
     ),
     // 方差 >= 本次与基线的差异 → 该场景不可归因（n>1 才有方差）。
     inconclusive: scenarios.some((item) => item.inconclusive === true),
+    ...(knownAnomalies.length === 0 ? {} : { knownAnomalies }),
+    // 非 wire 证据面：体检跳过它们，但必须**点名**理由与证据路径，绝不静默。
+    ...(() => {
+      const skipped = wireImpossibleFor(engine).filter((item) => (args.scenarios ?? []).includes(item.scenario) || (SCENARIO_EXTRAS[engine] ?? []).includes(item.scenario));
+      return skipped.length === 0 ? {} : { wireImpossible: skipped };
+    })(),
+    // 被降级的「目录纯新增」场景：报告里要点名，绝不静默当成 CLEAN。
+    catalogDrift: scenarios
+      .filter((item) => catalogAdditionsOnly(item.diff))
+      .map((item) => ({
+        scenario: item.scenario,
+        added: (item.diff?.frames ?? []).reduce((n, f) => n + (f.changes?.length ?? 0), 0),
+      })),
     scenarios,
   };
   // 机读结论：FAILED / BLOCKING / INCONCLUSIVE / REVIEW / CLEAN。
   // INCONCLUSIVE 单独成级（不并进 BLOCKING）：它表示「证据不足以归因」，不是「确认破坏」。
+  // 失败场景的「下一步」：机读也带上（消费方不必再猜 stderr 的含义）。
+  for (const item of scenarios) {
+    if (item.status === 'recorded') continue;
+    const hint = failureHint(item.stderr ?? '');
+    if (hint !== undefined) item.failureHint = hint;
+  }
   report.verdict = !report.ok
     ? 'FAILED'
     : report.diffBlocking
       ? 'BLOCKING'
       : report.inconclusive
         ? 'INCONCLUSIVE'
-        : scenarios.some((item) => item.diff?.verdict === 'REVIEW')
+        : scenarios.some(
+              (item) =>
+                item.diff?.verdict === 'REVIEW' ||
+                // 同版本重录 / 模型不同：结构差异不阻断，但结论必须是 REVIEW（避免读成 CLEAN）。
+                ((item.sameVersion === true || item.modelMismatch !== undefined) &&
+                  (item.diff?.summary?.structural ?? 0) > 0),
+            )
           ? 'REVIEW'
           : 'CLEAN';
   if (args.evaluate === true) {
@@ -676,6 +923,93 @@ export function runDoctor(args, io = {}) {
   return report;
 }
 
+/**
+ * 取「该引擎 + 该版本」在认证台账里登记的引擎侧已知异常（纯函数，selftest 直接钉）。
+ *
+ * 用途（用户 2026-11-13 定策）：**引擎自身的问题不改本端代码，只登记**，等引擎修复；
+ * 下一次升级对接时按登记逐条复查。体检把它打印出来，避免「同一个引擎缺陷每轮重新发现一遍」。
+ *
+ * 匹配口径：同引擎 + 同版本（版本号全等）；`evidenceStatus: 'evicted'` 的条目不参与。
+ */
+export function knownAnomaliesFor(ledger, engine, version) {
+  if (!ledger || !Array.isArray(ledger.entries) || typeof engine !== 'string') return [];
+  if (typeof version !== 'string' || version === '') return [];
+  return ledger.entries
+    // 只认**当前支撑认证**的条目（live 或缺省）：superseded / evicted 是历史账，
+    // 混进「本次体检要复查」的清单会把旧账读成新账。
+    .filter(
+      (entry) =>
+        entry?.engine === engine &&
+        entry?.version === version &&
+        (entry?.evidenceStatus === undefined || entry?.evidenceStatus === 'live'),
+    )
+    .flatMap((entry) => (Array.isArray(entry.anomalies) ? entry.anomalies : []))
+    .filter((note) => typeof note === 'string' && note !== '');
+}
+
+/**
+ * 结构差异是否**只是上游模型目录新增了字段**（纯函数，selftest 直接钉）。
+ *
+ * 为什么单列这一类：`get_available_models` 之类的目录响应带的是**provider 侧演进数据**
+ * （模型清单、价格时段 `cost.timeBased.effectiveRates`、`compat.*` 开关…）。它们只增不减，
+ * 且与本地适配器的协议/解析行为无关 —— 却被结构 diff 一律判成 BLOCKING，于是**每次上游
+ * 加一个字段，升级体检就报「破坏性变更」**（实测 omp 同版本重录即 18 处 added）。
+ *
+ * 判据刻意收得很窄，宁可漏降级也不误放：
+ *   · 每一条变更都是 `added`（**删字段/改类型一律仍算真差异**）；
+ *   · 路径落在目录数组里（`$.data.models…` / `$.models…`）；
+ *   · 帧标签是 RPC/HTTP 的 response（事件流里的 `models.update` 属协议面，仍按原口径）。
+ */
+export function catalogAdditionsOnly(diff) {
+  const frames = Array.isArray(diff?.frames) ? diff.frames : [];
+  let total = 0;
+  for (const frame of frames) {
+    const changes = Array.isArray(frame?.changes) ? frame.changes : [];
+    const label = String(frame?.label ?? '');
+    const isResponse = /(?:^|:)(?:response|http:in)$|:response$/.test(label) || label.includes('response');
+    for (const change of changes) {
+      total += 1;
+      if (change?.change !== 'added') return false;
+      if (!isResponse) return false;
+      if (!/^\$\.(?:data\.)?models(?:\[\]|\.)/.test(String(change?.path ?? ''))) return false;
+    }
+  }
+  return total > 0;
+}
+
+/**
+ * 从 recorder 的失败输出里认出**可行动**的失败类别（纯函数，selftest 直接钉）。
+ *
+ * 动机：升级体检最常见的失败不是「引擎坏了」，而是凭据/模型/网络/端口没就绪 —— 但报告
+ * 以前只给一句 `存在录制失败场景`，操作者要么去翻 stderr，要么直接怀疑引擎。这里把
+ * 已知失败类翻成「下一步做什么」，让体检本身给出解法。
+ *
+ * 顺序有意义：401/403/429 必须先于泛化的 network 匹配（provider 的错误体里常同时出现
+ * 网关字样），否则提示会被归到「网络不通」这种没用的类别。
+ */
+export function failureHint(stderr) {
+  const s = String(stderr ?? '');
+  if (/status=401\b|provider\.auth\b|Unauthorized/i.test(s)) {
+    return '凭据/模型未配置（401）：用 --model-id <provider/model> 指定本机已配置的模型后重试 —— opencode 等引擎的默认档走引擎自身 auth，会直接 401。';
+  }
+  if (/status=403\b|permission[ _]denied|insufficient[ _]scope/i.test(s)) {
+    return '权限被拒（403）：检查账号/密钥的权限范围或代理策略。';
+  }
+  if (/status=429\b|rate[ _]?limit|quota[ _]exhausted|额度/i.test(s)) {
+    return '限流/额度（429）：稍后重试或换模型；这不是引擎缺陷，不要据此改适配器。';
+  }
+  if (/EADDRINUSE|address already in use/i.test(s)) {
+    return '端口被占用（EADDRINUSE）：先清理残留 serve 进程再重试（见端口自愈逻辑）。';
+  }
+  if (/ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|network error/i.test(s)) {
+    return '网络不通：检查代理/DNS 后重试。';
+  }
+  if (/超时|timed out|timeout/i.test(s)) {
+    return '场景超时：加 --timeout（秒）或确认引擎没有卡在启动握手。';
+  }
+  return undefined;
+}
+
 export function formatDoctorMarkdown(report) {
   const conclusion = [
     report.ok ? '全部场景录制成功' : '存在录制失败场景',
@@ -690,6 +1024,9 @@ export function formatDoctorMarkdown(report) {
     `- 候选目录：${report.candidate ?? '(当前 PATH)'}`,
     `- 产物：\`${report.outDir}\``,
     `- 生成时间：${report.generatedAt}`,
+    ...(Array.isArray(report.skippedSlow) && report.skippedSlow.length > 0
+      ? [`- 跳过的慢场景：${report.skippedSlow.join(', ')}（--include-slow 可包含）`]
+      : []),
     ...(report.scenarioSource === undefined
       ? []
       : [
@@ -702,6 +1039,13 @@ export function formatDoctorMarkdown(report) {
           }`,
         ]),
     `- 结论：${conclusion}`,
+    // 探针模型：未显式 --model-id 时沿用基线自报模型（多数引擎默认档走自身 auth，必 401）。
+    ...(() => {
+      const used = [...new Set((report.scenarios ?? []).map((item) => item.probeModelId).filter(Boolean))];
+      // 来源单独标注：显式 --model-id 与「沿用基线夹具」在排障时含义完全不同。
+      const fromBaseline = (report.scenarios ?? []).some((item) => item.probeModelSource === 'baseline');
+      return used.length === 0 ? [] : [`- 探针模型：${used.join(', ')}${fromBaseline ? '（沿用基线夹具）' : ''}`];
+    })(),
     ...(report.coverage === undefined
       ? []
       : [
@@ -729,12 +1073,78 @@ export function formatDoctorMarkdown(report) {
           ? 'error'
           : `${variance.summary?.structural ?? '-'}（run${variance.fromRun} vs run${variance.toRun}）`;
     lines.push(
-      `| ${item.scenario} | ${item.status}${item.inconclusive === true ? '（INCONCLUSIVE）' : ''} | ${
+      `| ${item.scenario} | ${item.status}${item.timedOut === true ? '（超时）' : ''}${item.inconclusive === true ? '（INCONCLUSIVE）' : ''} | ${
         item.engineVersion ?? '-'
       } | ${item.protocolGen ?? '-'} | ${summary?.added ?? '-'} | ${summary?.removed ?? '-'} | ${
         summary?.['type-changed'] ?? '-'
       } | ${summary?.moved ?? '-'} | ${varianceCell} |`,
     );
+  }
+  // 非 wire 证据面：能力是真的，但证据不经 wire（没有可比的线）。如实列出，附证据路径。
+  const wireImpossible = Array.isArray(report.wireImpossible) ? report.wireImpossible : [];
+  if (wireImpossible.length > 0) {
+    lines.push('', '## 非 wire 证据面（体检跳过，改看 EngineEvent 级用例）');
+    for (const item of wireImpossible) {
+      lines.push(`- ${item.scenario}：${item.reason}`, `  - 证据：${item.evidence.join(' / ')}`);
+    }
+  }
+
+  // 引擎侧已知异常：**不改本端代码，只登记**，下次升级对接时逐条复查（用户 2026-11-13 定策）。
+  const knownAnomalies = Array.isArray(report.knownAnomalies) ? report.knownAnomalies : [];
+  if (knownAnomalies.length > 0) {
+    lines.push('', '## 引擎侧已知异常（等引擎修复，下次升级复查）');
+    for (const item of knownAnomalies) {
+      lines.push(`- ${item.version}：${item.note}`);
+    }
+  }
+
+  // 目录类纯新增：不阻断，但当众点名（否则「没红」会被读成「完全没变化」）。
+  const catalogDrift = Array.isArray(report.catalogDrift) ? report.catalogDrift : [];
+  if (catalogDrift.length > 0) {
+    lines.push('', '## 模型目录新增（上游演进，不阻断）');
+    for (const item of catalogDrift) {
+      lines.push(
+        `- ${item.scenario}：目录响应新增 ${item.added} 处字段（只增不减、与本地解析无关 → 不算破坏性变更；` +
+          '若删字段或改类型仍会阻断）',
+      );
+    }
+  }
+
+  // 失败场景的「下一步」：把「存在录制失败场景」拆成可执行的一行一因。
+  const failed = (report.scenarios ?? []).filter((item) => item.status !== 'recorded');
+  if (failed.length > 0) {
+    lines.push('', '## 失败场景与下一步');
+    for (const item of failed) {
+      lines.push(
+        `- ${item.scenario}：${
+          item.failureHint ??
+          '未识别的失败类别 —— 看该场景目录下的 `_recorder.stderr.log`；加 `--keep-wire` 可保留失败现场的 wire.failed.jsonl。'
+        }`,
+      );
+    }
+  }
+
+  // 模型不同：结构差异来自模型行为（推理/工具帧有无），如实点名，避免读成协议漂移。
+  const mismatched = (report.scenarios ?? []).filter(
+    (item) => item.modelMismatch !== undefined,
+  );
+  if (mismatched.length > 0) {
+    lines.push('', '## 模型不同（结构差异不计阻断）');
+    for (const item of mismatched) {
+      lines.push(
+        `- ${item.scenario}：基线 \`${item.modelMismatch.baseline}\` / 候选 \`${item.modelMismatch.candidate}\``,
+      );
+    }
+  }
+  // 同版本重录：结构差异只记录、不阻断（版本没变时差异来自模型/时序噪声）。
+  const sameVersionCells = (report.scenarios ?? []).filter((item) => item.sameVersion === true);
+  if (sameVersionCells.length > 0) {
+    lines.push('', '## 同版本重录（结构差异不阻断）');
+    for (const item of sameVersionCells) {
+      lines.push(
+        `- ${item.scenario}：${item.engineVersion ?? '-'}，结构差异 ${item.diff?.summary?.structural ?? 0} 处（仅记录）`,
+      );
+    }
   }
   const inconclusive = report.scenarios.filter((item) => item.inconclusive === true);
   if (inconclusive.length > 0) {
@@ -839,6 +1249,57 @@ function selftest() {
   assert(parsed.engine === 'kimi', 'engine 解析失败');
   assert(parsed.scenarios.join(',') === 'basic-turn,approval', 'scenarios 解析失败');
   assert(parsed.json === true, 'json 解析失败');
+  // `--keep-wire`：失败现场保留开关必须能解析并默认关闭（体检最常缺的就是「为什么录不到」）。
+  assert(parseArgs(['--engine', 'kimi']).keepWire === false, 'keepWire 默认应为 false');
+  // 非 wire 证据面：只认「unrecordable 且显式给了 evidence[]」的条目（光写 unrecordable 不算），
+  // 并把 evidence 路径存在性也钉住 —— 否则「跳过」会变成没有证据的免检。
+  const gapsFixture = {
+    unrecordable: [
+      { engine: 'agy', scenario: 'background', reason: 'engine evidence only', evidence: ['a.test.ts'] },
+      { engine: 'agy', scenario: 'compact', reason: 'no evidence field' },
+      { engine: 'agy', scenario: 'plan', reason: 'empty evidence', evidence: [] },
+      { engine: 'kimi', scenario: 'background', reason: 'other engine', evidence: ['b.test.ts'] },
+    ],
+  };
+  const wi = wireImpossibleForFrom(gapsFixture, 'agy');
+  assert(wi.length === 1 && wi[0].scenario === 'background', '只认带 evidence 的 unrecordable');
+  assert(wireImpossibleForFrom(undefined, 'agy').length === 0, 'gaps 缺失不得崩');
+  assert(wireImpossibleForFrom(gapsFixture, 'nope').length === 0, '不得跨引擎串号');
+
+  // 引擎侧已知异常：只登记者不修（等引擎修），下次升级对接时按它复查。
+  const ledger = {
+    entries: [
+      { engine: 'agy', version: '1.5.8', anomalies: ['engine-side: daemon command reported completed'] },
+      { engine: 'agy', version: '1.5.7', anomalies: ['older'] },
+      { engine: 'agy', version: '1.6.0', anomalies: ['evicted one'], evidenceStatus: 'evicted' },
+      { engine: 'kimi', version: '1.5.8', anomalies: ['other engine'] },
+    ],
+  };
+  assert(
+    knownAnomaliesFor(ledger, 'agy', '1.5.8').length === 1,
+    '同引擎同版本的 anomalies 必须取到',
+  );
+  assert(knownAnomaliesFor(ledger, 'agy', '1.5.7').includes('older'), '版本必须全等匹配');
+  assert(knownAnomaliesFor(ledger, 'agy', '1.6.0').length === 0, 'evicted 条目不得参与');
+  assert(knownAnomaliesFor(ledger, 'kimi', '1.5.7').length === 0, '不得跨引擎串号');
+  assert(knownAnomaliesFor(ledger, 'agy', undefined).length === 0, '版本未知时不得乱报');
+  assert(knownAnomaliesFor(undefined, 'agy', '1.5.8').length === 0, '台账缺失不得崩');
+
+  // 失败分类：401 必须先于泛化 network 命中（provider 错误体常同时带网关字样）。
+  assert(/凭据\/模型未配置/.test(failureHint('失败：basic-turn: 1 条 error 事件（source=provider status=401 code=provider.auth）')), '401 未识别');
+  assert(/权限被拒/.test(failureHint('status=403 permission_denied')), '403 未识别');
+  assert(/限流\/额度/.test(failureHint('status=429 too many requests')), '429 未识别');
+  assert(/端口被占用/.test(failureHint('listen EADDRINUSE: address already in use')), '端口占用未识别');
+  assert(/网络不通/.test(failureHint('getaddrinfo ENOTFOUND api.example.com')), '网络失败未识别');
+  assert(/场景超时/.test(failureHint('spawnSync 超时')), '超时未识别');
+  // 认不出就**不编**：给 undefined，由报告引导去看 stderr / 加 --keep-wire。
+  assert(failureHint('回合中出现 1 条 error 事件') === undefined, '未识别类别必须返回 undefined');
+  assert(failureHint(undefined) === undefined, '空输出必须返回 undefined');
+  // 401 与 network 同时出现时，必须归到 401（否则提示变成没用的「网络不通」）。
+  assert(
+    /凭据\/模型未配置/.test(failureHint('status=401 Unauthorized via gateway (network error)')),
+    '401+network 混合必须优先归 401',
+  );
   let bad = false;
   try {
     parseArgs(['--engine', 'nope']);
@@ -856,23 +1317,62 @@ function selftest() {
 
   // T2 引擎：不给显式场景时**按现场已 recorded 的夹具推断**（不承担 T1 的 10 场景要求）；
   // 一个夹具都没有的 T2（如 qoder）必须拒绝，提示先录一轮。
+  const piAll = recordedScenariosFor('pi');
+  const piSlow = piAll.filter((scenario) => scenario === 'resume' || scenario === 'compact');
   const piAuto = parseArgs(['--engine', 'pi']);
   assert(
-    piAuto.scenarios.join(',') === recordedScenariosFor('pi').join(','),
-    'T2 未显式场景时应推断为已 recorded 的场景',
+    piAuto.scenarios.join(',') ===
+      piAll.filter((scenario) => !piSlow.includes(scenario)).join(','),
+    'T2 自动推断应排除慢场景（resume/compact）',
   );
   assert(piAuto.scenarios.length > 0, 'pi 应有真机场景可推断');
+  assert(
+    (piAuto.skippedSlow ?? []).join(',') === piSlow.join(','),
+    '被跳过的慢场景必须记录在 skippedSlow',
+  );
+  assert(
+    parseArgs(['--engine', 'pi', '--include-slow']).scenarios.join(',') === piAll.join(','),
+    '--include-slow 应把慢场景加回',
+  );
+  // T1 的 extras 里也有慢场景（claude 的 resume/compact）：显式 --exclude-slow 可跳过。
+  const t1All = parseArgs(['--engine', 'claude']).scenarios;
+  const t1Fast = parseArgs(['--engine', 'claude', '--exclude-slow']);
+  assert(t1All.includes('resume') && t1All.includes('compact'), 'claude 默认应含 resume/compact');
+  assert(
+    !t1Fast.scenarios.includes('resume') && !t1Fast.scenarios.includes('compact'),
+    '--exclude-slow 应跳过 resume/compact',
+  );
+  assert(
+    (t1Fast.skippedSlow ?? []).sort().join(',') === 'compact,resume',
+    '--exclude-slow 跳过的场景要记录在 skippedSlow',
+  );
+  bad = false;
+  try {
+    parseArgs(['--engine', 'claude', '--include-slow', '--exclude-slow']);
+  } catch (err) {
+    bad = /互斥/.test(err instanceof Error ? err.message : String(err));
+  }
+  assert(bad, '--include-slow 与 --exclude-slow 必须互斥');
   assert(
     parseArgs(['--engine', 'pi', '--scenarios', 'basic-turn']).scenarios.join(',') === 'basic-turn',
     'T2 显式场景应原样保留',
   );
+  // 2026-11-12：qoder 登录后已有真机夹具（5 场景），不再能当「零夹具」样本 ——
+  // 拒绝路径改用纯函数反例证明（否则这条断言会随覆盖推进变成恒绿/假红）。
   const qoderAuto = recordedScenariosFor('qoder');
-  assert(qoderAuto.length === 0, 'qoder 目前没有 recorded 夹具（用于验证拒绝路径）');
+  assert(qoderAuto.length > 0, 'qoder 已接入录制，应能推断出场景');
+  // T2 自动推断会跳过慢场景（resume/compact）——qoder 现在有 resume 夹具，
+  // 断言必须按同一口径比较，否则会误判成「推断漏了场景」。
+  const qoderAutoFast = qoderAuto.filter((scenario) => !SLOW_SCENARIOS.has(scenario));
+  assert(
+    parseArgs(['--engine', 'qoder']).scenarios.join(',') === qoderAutoFast.join(','),
+    'qoder 自动推断应与现场夹具一致（慢场景按策略跳过）',
+  );
   bad = false;
   try {
-    parseArgs(['--engine', 'qoder']);
-  } catch {
-    bad = true;
+    assertInferredScenarios('ghost', []);
+  } catch (err) {
+    bad = /还没有任何真机录制夹具/.test(err instanceof Error ? err.message : String(err));
   }
   assert(bad, 'T2 引擎没有任何 recorded 夹具时必须拒绝并提示先录');
   assert(
@@ -1151,6 +1651,47 @@ function selftest() {
       writeMeta(output);
       return { status: 0, stdout: '', stderr: '' };
     };
+    // 探针模型的默认来源：显式 --model-id 优先；否则沿用**基线夹具自报的 modelId**
+    // （多数引擎默认档走自身 auth，本机凭据在 provider 配置里 → 不指定必 401）。
+    const seenModelArgs = [];
+    const modelProbeSpawn = (command, argv) => {
+      seenModelArgs.push(argv.includes('--model-id') ? argv[argv.indexOf('--model-id') + 1] : undefined);
+      return probeSpawn(command, argv);
+    };
+    // 基线目录形态是 <root>/<engine>/<scenario>（与真实 test/snapshots 一致）。
+    const modelBaseline = join(featureDir, 'model-baseline');
+    mkdirSync(join(modelBaseline, 'demo', 'turn'), { recursive: true });
+    writeMeta(join(modelBaseline, 'demo', 'turn'), { modelId: 'baseline/recorded-model' });
+    runDoctor(
+      { engine: 'demo', scenarios: ['turn'], out: join(featureDir, 'model-probe-1'), timeoutSec: 1 },
+      { spawnSync: modelProbeSpawn, snapshotsRoot: modelBaseline, log: () => {} },
+    );
+    assert(
+      seenModelArgs[0] === 'baseline/recorded-model',
+      `未显式指定模型时必须沿用基线夹具的 modelId（实际 ${String(seenModelArgs[0])}）`,
+    );
+    seenModelArgs.length = 0;
+    runDoctor(
+      {
+        engine: 'demo',
+        scenarios: ['turn'],
+        modelId: 'flag/explicit-model',
+        out: join(featureDir, 'model-probe-2'),
+        timeoutSec: 1,
+      },
+      { spawnSync: modelProbeSpawn, snapshotsRoot: modelBaseline, log: () => {} },
+    );
+    assert(seenModelArgs[0] === 'flag/explicit-model', '显式 --model-id 必须优先于基线模型');
+    // 基线没有 modelId（dsh 等不给）→ 不传该参数，绝不编造模型名。
+    seenModelArgs.length = 0;
+    const noModelBaseline = join(featureDir, 'no-model-baseline');
+    mkdirSync(join(noModelBaseline, 'demo', 'turn'), { recursive: true });
+    writeMeta(join(noModelBaseline, 'demo', 'turn'));
+    runDoctor(
+      { engine: 'demo', scenarios: ['turn'], out: join(featureDir, 'model-probe-3'), timeoutSec: 1 },
+      { spawnSync: modelProbeSpawn, snapshotsRoot: noModelBaseline, log: () => {} },
+    );
+    assert(seenModelArgs[0] === undefined, '基线无 modelId 时不得编造 --model-id');
     const liveSnapshotBefore = readFileSync(
       join(baselineRoot, 'kimi', 'basic-turn', 'snapshot.json'),
       'utf8',
@@ -1316,9 +1857,33 @@ function selftest() {
     assert(acceptedReport.promotion?.written === true, '显式接受结构变化后 --write 必须放行');
     assert(acceptedCall?.verdict.blocking.length === 0, '接受后 verdict.blocking 必须清空');
     assert(
-      acceptedCall?.verdict.anomalies?.[0]?.kind === 'accepted-structural-change',
-      '接受结构变化的理由必须写进 verdict.anomalies（进台账）',
+      typeof acceptedCall?.verdict.anomalies?.[0] === 'string' &&
+        acceptedCall.verdict.anomalies[0].startsWith('accepted-structural-change:'),
+      '接受结构变化的理由必须以 string[] 写进 verdict.anomalies（符合 engine-evidence schema）',
     );
+    // 用真实 promoteEvidence 在临时根目录走通闭环（证明 verdict.anomalies 类型真能落台账、不被拒）。
+    const realLiveRoot = join(featureDir, 'real-live');
+    cpSync(baselineRoot, realLiveRoot, { recursive: true });
+    const realLedgerPath = join(featureDir, 'real-ledger.json');
+    writeFileSync(realLedgerPath, JSON.stringify({ version: 1, entries: [] }, null, 2));
+    const realPromoted = runDoctor(
+      {
+        engine: 'kimi',
+        scenarios: ['basic-turn'],
+        out: join(featureDir, 'promote-structural-real'),
+        timeoutSec: 1,
+        promote: true,
+        write: true,
+        acceptStructuralChange: '真实 promoteEvidence 字符串数组 anomalies 联调验证',
+      },
+      {
+        spawnSync: structuralSpawn,
+        snapshotsRoot: realLiveRoot,
+        ledgerPath: realLedgerPath,
+        log: () => {},
+      },
+    );
+    assert(realPromoted.promotion?.written === true, '真实 promoteEvidence 必须接受 accepted-structural-change 字符串数组');
     bad = false;
     try {
       parseArgs(['--engine', 'kimi', '--accept-structural-change', 'x']);
